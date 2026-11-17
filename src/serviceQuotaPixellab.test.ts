@@ -788,6 +788,120 @@ describe("PixelLab v2 quota adapter", () => {
 		}
 	});
 
+	for (const httpStatus of [401, 403]) {
+		test(`${httpStatus} pause ends on restart and server environment changes require rebind or restart`, async () => {
+			const credentialEnv = `OTTR_TEST_QUOTA_${randomUUID().replaceAll("-", "")}`;
+			const credentials = [randomUUID(), randomUUID(), randomUUID()];
+			const configured = { ...source("environment"), credentialEnv };
+			const accounts: number[] = [];
+			let denied = false;
+			const server = await listener((request, response) => {
+				const account = credentials.findIndex(
+					(credential) =>
+						request.headers.authorization === `Bearer ${credential}`,
+				);
+				accounts.push(account);
+				if (denied) response.writeHead(httpStatus);
+				response.end(
+					changed((value) => {
+						value.credits.usd = account + 1;
+					}),
+				);
+			});
+			const adapter = createPixellabQuotaAdapter({ fetch: server.fetch });
+			let now = 1_000;
+			let completed = Promise.withResolvers<void>();
+			let coordinator: ServiceQuotaCoordinator | undefined;
+			const start = () =>
+				createServiceQuotaCoordinator({
+					sources: [configured],
+					registry: new Map([[adapter.id, adapter]]),
+					resolveCredential: (reference) => process.env[reference],
+					now: () => now,
+					onChange: () => {
+						if (coordinator?.getState()[0]?.lastAttemptAt === now)
+							completed.resolve();
+					},
+				});
+			const refresh = async () => {
+				completed = Promise.withResolvers<void>();
+				coordinator?.checkDue();
+				await completed.promise;
+				return coordinator?.getState()[0];
+			};
+			try {
+				process.env[credentialEnv] = credentials[0];
+				coordinator = start();
+				expect(coordinator.getState()[0]).toMatchObject({
+					status: "pending",
+					sample: null,
+					lastAttemptAt: null,
+				});
+				expect(await refresh()).toMatchObject({
+					status: "ok",
+					sample: { observedAt: now, metrics: metrics(1) },
+				});
+				process.env[credentialEnv] = credentials[1];
+				now += 300_000;
+				expect(await refresh()).toMatchObject({
+					status: "ok",
+					sample: { observedAt: now, metrics: metrics(1) },
+				});
+				expect(accounts).toEqual([0, 0]);
+				coordinator.rebind(configured);
+				expect(coordinator.getState()[0]).toMatchObject({
+					status: "pending",
+					sample: null,
+					lastAttemptAt: null,
+					error: null,
+				});
+				const success = await refresh();
+				expect(success?.sample?.metrics).toEqual(metrics(2));
+				denied = true;
+				now += 300_000;
+				expect(await refresh()).toMatchObject({
+					status: "stale",
+					sample: success?.sample,
+					nextAttemptAt: null,
+					error: { code: "authentication", httpStatus, retryAfterAt: null },
+				});
+				process.env[credentialEnv] = credentials[2];
+				now += 3_000_000;
+				coordinator.setSources([configured]);
+				for (let i = 0; i < 10; i++) coordinator.checkDue();
+				expect(accounts).toEqual([0, 0, 1, 1]);
+				expect(coordinator.getState()[0]).toMatchObject({
+					status: "stale",
+					sample: success?.sample,
+					nextAttemptAt: null,
+				});
+				coordinator.dispose();
+				coordinator = start();
+				expect(coordinator.getState()[0]).toMatchObject({
+					status: "pending",
+					lastAttemptAt: null,
+					nextAttemptAt: now,
+					sample: null,
+					error: null,
+				});
+				denied = false;
+				expect(await refresh()).toMatchObject({
+					status: "ok",
+					sample: { observedAt: now, metrics: metrics(3) },
+				});
+				expect(accounts).toEqual([0, 0, 1, 1, 2]);
+				const serialized = JSON.stringify(coordinator.getState());
+				for (const credential of credentials)
+					expect(serialized.includes(credential)).toBe(false);
+				expect(serialized.includes(credentialEnv)).toBe(false);
+			} finally {
+				coordinator?.dispose();
+				delete process.env[credentialEnv];
+				await server.close();
+			}
+		});
+	}
+
 	test("missing credentials create no reader and cause zero requests", async () => {
 		const server = await listener((_request, response) => response.end(json));
 		const adapter = createPixellabQuotaAdapter({ fetch: server.fetch });

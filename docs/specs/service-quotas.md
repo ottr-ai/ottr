@@ -3,6 +3,7 @@
 Status: shared contracts, bounded transport, independent cache, server state integration, and overview display are implemented.
 Step 3 implements the PixelLab v2 adapter, the Z.AI coding-plan adapter, and the built-in registry.
 Approved live activation remains pending.
+The [step 5 acceptance report](service-quotas-acceptance.md) records offline evidence and the unresolved server-secret-to-worker boundary.
 
 This specification implements recommended step 1 from the OTTR-1092 research report carried by OTTR-1101.
 It defines the contract for the later implementation cards.

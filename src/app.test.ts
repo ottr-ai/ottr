@@ -38,6 +38,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { BunRequest, Server } from "bun";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import * as webPush from "web-push";
 
 // The wall-clock bounds that a Stryker dry run can hit scale on this gate
@@ -171,6 +173,7 @@ import {
 } from "./scheduler.ts";
 import { loadSecretBox, type SecretBox } from "./secretBox.ts";
 import { createServiceQuotaHttpReader } from "./serviceQuotaHttp.ts";
+import { createPixellabQuotaAdapter } from "./serviceQuotaPixellab.ts";
 import {
 	STALE_ASK_MARKER,
 	STALE_FIX_PENDING_STEER,
@@ -38935,9 +38938,12 @@ describe("service quota runtime integration", () => {
 		resolveCredential: () => crypto.randomUUID(),
 	});
 	// Unlike mount.call, this never invalidates the state cache for the code under test.
-	const rawState = async (m: { server: Server<undefined> }) => {
+	const rawState = async (
+		m: { server: Server<undefined> },
+		host = "127.0.0.1:0",
+	) => {
 		const response = await fetch(new URL("/api/state", m.server.url), {
-			headers: { Host: "127.0.0.1:0" },
+			headers: { Host: host },
 		});
 		expect(response.status).toBe(200);
 		return (await response.json()) as StateResponse;
@@ -39091,11 +39097,20 @@ describe("service quota runtime integration", () => {
 		expect(requests).toBe(0);
 	});
 
-	test("the real HTTP reader publishes raw balance and window metrics without secret data", async () => {
+	test("real PixelLab balances reach HTTP, WebSocket, and the overview and survive a failed refresh", async () => {
+		let now = Date.now();
+		const firstAt = now;
 		const credential = crypto.randomUUID();
-		const configSource = source("account");
-		const endpoint = "https://quota.example.test/v2/balance";
+		const configSource = {
+			...source("pixellab-account"),
+			adapterId: "pixellab-v2",
+			label: "zai",
+		};
+		const endpoint = "https://api.pixellab.ai/v2/balance";
 		const requests: { method: string; url: string }[] = [];
+		const refresh = Promise.withResolvers<Response>();
+		const refreshEntered = Promise.withResolvers<void>();
+		let listenerReads = 0;
 		const listener = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
@@ -39105,8 +39120,21 @@ describe("service quota runtime integration", () => {
 				expect(req.headers.get("authorization")).toBe(`Bearer ${credential}`);
 				expect(req.headers.get("accept")).toBe("application/json");
 				expect(await req.text()).toBe("");
-				// Synthetic adapter fixture, not a provider-specific schema decoder.
-				return Response.json(metrics);
+				listenerReads++;
+				if (listenerReads > 1) {
+					refreshEntered.resolve();
+					return refresh.promise;
+				}
+				// Documented BalanceResponse, not a normalized metric fixture.
+				return Response.json({
+					credits: { type: "usd", usd: 10.5 },
+					subscription: {
+						status: "active",
+						plan: "Tier 2: Pixel Artisan",
+						generations: 450,
+						total: 2000,
+					},
+				});
 			},
 		});
 		mounted.push(listener);
@@ -39117,51 +39145,195 @@ describe("service quota runtime integration", () => {
 		const error = spyOn(console, "error").mockImplementation((...args) =>
 			logs.push(args),
 		);
-		let readCompleted: Promise<ServiceQuotaReadResult> | undefined;
+		const storage = Object.getOwnPropertyDescriptor(
+			globalThis,
+			"sessionStorage",
+		);
+		Object.defineProperty(globalThis, "sessionStorage", {
+			configurable: true,
+			value: {
+				length: 0,
+				getItem: () => null,
+				setItem: () => {},
+				removeItem: () => {},
+				clear: () => {},
+				key: () => null,
+			},
+		});
+		let socket: WebSocket | undefined;
 		try {
-			const config = options([configSource], ({ credential: bound }) => {
-				const reader = createServiceQuotaHttpReader({
-					endpoint,
-					credential: bound,
-					decode: (body) => body,
-					fetch: Object.assign(
-						(input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-							requests.push({
-								method: init?.method ?? "GET",
-								url: String(input),
-							});
-							expect(String(input)).toBe(endpoint);
-							expect(init?.method).toBe("GET");
-							expect(init?.redirect).toBe("manual");
-							return fetch(new URL("/v2/balance", listener.url), init);
-						},
-						{ preconnect: fetch.preconnect },
-					),
-				});
-				return {
-					read(context) {
-						readCompleted = reader.read(context);
-						return readCompleted;
+			// Static import runs before the sessionStorage fixture required by app.tsx.
+			const { SystemBar } = await import("./ui/app.tsx");
+			const overview = (state: StateResponse) => {
+				const clock = spyOn(Date, "now").mockReturnValue(now);
+				try {
+					return renderToStaticMarkup(
+						createElement(SystemBar, {
+							tasks: state.tasks,
+							maxTotal: state.maxTotal,
+							quota: state.quota,
+							serviceQuotas: state.serviceQuotas,
+							navigate: () => {},
+							hosted: false,
+						}),
+					);
+				} finally {
+					clock.mockRestore();
+				}
+			};
+			const adapter = createPixellabQuotaAdapter({
+				now: () => now,
+				fetch: Object.assign(
+					(input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+						requests.push({
+							method: init?.method ?? "GET",
+							url: String(input),
+						});
+						expect(String(input)).toBe(endpoint);
+						expect(init?.method).toBe("GET");
+						expect(init?.body).toBeUndefined();
+						expect(init?.redirect).toBe("manual");
+						return fetch(new URL("/v2/balance", listener.url), init);
 					},
-				};
+					{ preconnect: fetch.preconnect },
+				),
 			});
-			config.resolveCredential = () => credential;
-			const m = await mount({ serviceQuotas: config });
+			const schedule = mock(() => {});
+			const m = await mount({
+				now: () => now,
+				realPort: true,
+				schedule,
+				serviceQuotas: {
+					sources: [configSource],
+					registry: new Map([[adapter.id, adapter]]),
+					resolveCredential: () => credential,
+				},
+			});
+			const readState = () => rawState(m, m.server.url.host);
+			const ws = socketState(m.server);
+			socket = ws.socket;
+			const before = await ws.state;
+			expect(before.serviceQuotas?.[0]?.status).toBe("pending");
+			const next = ws.nextState(
+				(state) => state.serviceQuotas?.[0]?.status === "ok",
+			);
 			m.app.checkServiceQuotas();
-			expect(readCompleted).toBeDefined();
-			await readCompleted;
-			const state = await rawState(m);
-			expect(state.serviceQuotas?.[0]).toMatchObject({
+			const published = await next;
+			const state = await readState();
+			expect(state.serviceQuotas).toEqual(published.serviceQuotas);
+			expect(state.serviceQuotas?.[0]).toEqual({
+				id: configSource.id,
+				adapterId: "pixellab-v2",
+				label: "zai",
 				status: "ok",
-				sample: { metrics },
+				lastAttemptAt: firstAt,
+				nextAttemptAt: firstAt + interval,
+				error: null,
+				sample: {
+					observedAt: firstAt,
+					metrics: [
+						{
+							id: "usd-credits",
+							label: "USD credits",
+							kind: "balance",
+							unit: { kind: "currency", code: "USD" },
+							remaining: 10.5,
+							reportedTotal: null,
+							resetsAt: null,
+							providerStatus: null,
+							plan: null,
+						},
+						{
+							id: "subscription-generations",
+							label: "Subscription generations",
+							kind: "balance",
+							unit: { kind: "count", name: "generations" },
+							remaining: 450,
+							reportedTotal: 2000,
+							resetsAt: null,
+							providerStatus: "active",
+							plan: "Tier 2: Pixel Artisan",
+						},
+					],
+				},
 			});
-			expect(requests).toEqual([{ method: "GET", url: endpoint }]);
-			const serialized = JSON.stringify({ state, logs });
+			const html = overview(state);
+			expect(html).toContain("USD 10.5 remaining");
+			expect(html).toContain("450 generations remaining");
+			expect(html).toContain("Provider total: 2,000 generations");
+			expect(html).toContain("Provider status: active");
+			expect(html).toContain("Plan: Tier 2: Pixel Artisan");
+			expect(html).toContain("Checking omp usage");
+			expect(html).not.toContain("% used");
+			expect(html).not.toContain("Resets ");
+			now += interval - 1;
+			m.app.checkServiceQuotas();
+			await Promise.all(Array.from({ length: 8 }, readState));
+			expect(listenerReads).toBe(1);
+			now++;
+			m.app.checkServiceQuotas();
+			await refreshEntered.promise;
+			const expired = await readState();
+			expect(expired.serviceQuotas?.[0]).toMatchObject({
+				status: "stale",
+				staleReason: "expired",
+				sample: state.serviceQuotas?.[0]?.sample,
+				error: null,
+			});
+			m.app.checkServiceQuotas();
+			await Promise.all(Array.from({ length: 8 }, readState));
+			expect(listenerReads).toBe(2);
+			const failed = ws.nextState(
+				(frame) => frame.serviceQuotas?.[0]?.error?.code === "http",
+			);
+			refresh.resolve(new Response(credential, { status: 503 }));
+			const stale = await failed;
+			expect((await readState()).serviceQuotas).toEqual(stale.serviceQuotas);
+			expect(stale.serviceQuotas?.[0]).toMatchObject({
+				status: "stale",
+				staleReason: "refresh_error",
+				lastAttemptAt: now,
+				nextAttemptAt: now + interval,
+				sample: state.serviceQuotas?.[0]?.sample,
+				error: { code: "http", httpStatus: 503, retryAfterAt: null },
+			});
+			const staleHtml = overview(stale);
+			expect(staleHtml).toContain("Stale · Observed 5m ago");
+			expect(staleHtml).toContain("USD 10.5 remaining");
+			expect(staleHtml).toContain("450 generations remaining");
+			expect(staleHtml).toContain("HTTP 503");
+			for (const frame of [state, expired, stale]) {
+				expect(frame.quota).toEqual(before.quota);
+				for (const model of ["zai/glm-5.3-flash", "unknown/model"]) {
+					const limits = frame.quota?.limits ?? [];
+					expect(forModel(limits, model)).toEqual([]);
+					expect(tightestFor(limits, model)).toBeNull();
+					expect(usageReset(limits, model, now)).toBeNull();
+				}
+			}
+			expect(schedule).not.toHaveBeenCalled();
+			expect(requests).toEqual([
+				{ method: "GET", url: endpoint },
+				{ method: "GET", url: endpoint },
+			]);
+			const serialized = JSON.stringify({
+				state,
+				published,
+				expired,
+				stale,
+				html,
+				staleHtml,
+				logs,
+			});
 			expect(serialized).not.toContain(credential);
 			expect(serialized).not.toContain(configSource.credentialEnv);
 			expect(serialized).not.toContain("credentialEnv");
 			expect(JSON.stringify(state.serviceQuotas)).not.toContain("revision");
 		} finally {
+			refresh.resolve(new Response(null, { status: 503 }));
+			socket?.close();
+			if (storage) Object.defineProperty(globalThis, "sessionStorage", storage);
+			else Reflect.deleteProperty(globalThis, "sessionStorage");
 			log.mockRestore();
 			error.mockRestore();
 		}
@@ -39269,13 +39441,37 @@ describe("service quota runtime integration", () => {
 		}
 	});
 
-	test("hosted HTTP and development WebSocket omit sources without resolver, factory, or reader calls", async () => {
+	test("hosted HTTP and development WebSocket omit configured PixelLab sources without provider requests", async () => {
 		const secret = crypto.randomUUID();
-		const read = mock(async () => success);
-		const createReader = mock(() => ({ read }));
-		const config = options([source("account")], createReader);
+		let requests = 0;
+		const listener = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch() {
+				requests++;
+				return Response.json({
+					credits: { type: "usd", usd: 10.5 },
+					subscription: { status: "active", generations: 450, total: 2000 },
+				});
+			},
+		});
+		mounted.push(listener);
+		const adapter = createPixellabQuotaAdapter({
+			fetch: Object.assign(
+				(input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+					expect(String(input)).toBe("https://api.pixellab.ai/v2/balance");
+					return fetch(new URL("/v2/balance", listener.url), init);
+				},
+				{ preconnect: fetch.preconnect },
+			),
+		});
+		const createReader = mock(adapter.createReader);
 		const resolveCredential = mock(() => crypto.randomUUID());
-		config.resolveCredential = resolveCredential;
+		const config = {
+			sources: [{ ...source("account"), adapterId: adapter.id }],
+			registry: new Map([[adapter.id, { ...adapter, createReader }]]),
+			resolveCredential,
+		};
 		const m = await mount({
 			realPort: true,
 			serviceQuotas: config,
@@ -39321,7 +39517,7 @@ describe("service quota runtime integration", () => {
 			m.app.checkServiceQuotas();
 			expect(resolveCredential).not.toHaveBeenCalled();
 			expect(createReader).not.toHaveBeenCalled();
-			expect(read).not.toHaveBeenCalled();
+			expect(requests).toBe(0);
 		} finally {
 			ws.socket.close();
 		}
