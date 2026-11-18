@@ -59,6 +59,7 @@ import {
 	signalCgroup,
 } from "./runLimits.ts";
 import type { RunSink } from "./runner.ts";
+import { stripServiceQuotaCredential } from "./serviceQuotaSecrets.ts";
 import { sessionFile } from "./session.ts";
 import {
 	BUSY_MIN_TICKS,
@@ -1477,6 +1478,7 @@ function runChildEnv(
 	Object.assign(env, githubReadEnv);
 	// Apply these after every source, including the secondary request environment.
 	delete env.OTTR_DATABASE_URL;
+	stripServiceQuotaCredential(env);
 	// Same strip as childEnv on the server: the SecretBox master key unseals the
 	// sealed credential store; a turn inherits it from neither the container env
 	// nor a request env.
@@ -1953,9 +1955,13 @@ async function dispatchRun(
 		throw new WorkerConnectError("bad request environment");
 	const env = { ...req.env };
 	delete env.OTTR_DATABASE_URL;
+	stripServiceQuotaCredential(env);
 	const githubReadEnv =
 		req.githubReadEnv === undefined ? undefined : { ...req.githubReadEnv };
-	if (githubReadEnv !== undefined) delete githubReadEnv.OTTR_DATABASE_URL;
+	if (githubReadEnv !== undefined) {
+		delete githubReadEnv.OTTR_DATABASE_URL;
+		stripServiceQuotaCredential(githubReadEnv);
+	}
 	const res = await fetch(`${url}/run`, {
 		method: "POST",
 		headers: {

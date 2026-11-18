@@ -3,7 +3,7 @@
 Status: shared contracts, bounded transport, independent cache, server state integration, and overview display are implemented.
 Step 3 implements the PixelLab v2 adapter, the Z.AI coding-plan adapter, and the built-in registry.
 Approved live activation remains pending.
-The [step 5 acceptance report](service-quotas-acceptance.md) records offline evidence and the unresolved server-secret-to-worker boundary.
+The [step 5 acceptance report](service-quotas-acceptance.md) records offline evidence and the server-secret-to-worker boundary.
 
 This specification implements recommended step 1 from the OTTR-1092 research report carried by OTTR-1101.
 It defines the contract for the later implementation cards.
@@ -23,6 +23,32 @@ This specification adds no operator JSON environment setting, configuration file
 It adds no configuration UI or rebind endpoint.
 Live activation requires an approved server secret source, never worker or project Env.
 No supported secret name follows from the example `OTTR_PIXELLAB_API_KEY` in the research report.
+
+### Approved channel, inactive source
+
+The operator selected the server process environment as the secret channel during OTTR-1107.
+Use `PIXELLAB_API_TOKEN` as the variable name. This name is a recorded gate assumption, not an explicit operator choice.
+The server consumes this reserved variable before startup can spawn child processes.
+It removes the variable from `process.env` and scrubs the Linux startup environment through the existing `scrubProcEnviron` helper.
+If the scrub fails, startup fails without a secret value in the error.
+Only the internal source list can authorize resolution of this reference.
+An empty list retains no credential in the resolver and starts no request.
+The resolver retains an authorized startup value privately, outside published state and worker inputs.
+Rebind uses that startup snapshot. Rotation requires a server restart, not project Env or an ambient environment update.
+
+The local child, classic worker, and microVM boundaries remove the reserved name from explicit environment inputs too.
+This includes secondary `githubReadEnv` inputs and worker-side environment merges.
+Unrelated environment values retain their existing behavior.
+No source, endpoint, credential store, configuration UI, or operator source-list setting is added.
+The production source list remains empty until separate activation approval.
+
+Acceptance adds generated-secret checks for startup capture, unknown-reference refusal, empty configuration, restart, and inherited child environments.
+It also checks local launch, outgoing worker requests, classic worker execution, and microVM execution with explicit primary and secondary inputs.
+The Linux subprocess check inspects its own `/proc/<pid>/environ`, never another process.
+The fault drill must fail without the boundary filters and pass with them.
+The Bun default subprocess environment retains startup values after `process.env` changes.
+Server-side Bun subprocess calls must therefore supply an explicit environment from current state.
+The existing child filters handle explicit worker inputs. Startup capture alone does not make Bun's default environment safe.
 
 The implementation assumes a trusted adapter registry and server-only credential resolution.
 All intervals and transport limits below are Ottr policy, not PixelLab guarantees.
@@ -141,7 +167,7 @@ The coordinator owns source identity, the clock, the cache, and the refresh sche
 The adapter owns the provider request and schema mapping.
 `ServiceQuotaSourceConfig` remains server-only.
 Its `credentialEnv` names an environment variable, not a raw secret.
-The server reads its environment at startup or explicit source rebind.
+The server consumes its environment at startup. Explicit rebind resolves the private startup snapshot.
 An external environment change requires a server restart.
 
 A source ID identifies one connection.
@@ -583,7 +609,7 @@ The failure classes below are Ottr policy, not documented Z.AI guarantees. [P3][
 The environment reference avoids a new plaintext credential field.
 The no-hardcoded-credentials rule prevents secret disclosure through source code, fixtures, and reports.
 This specification needs no credential read or authenticated provider call.
-An approved server secret source remains a prerequisite for live activation, not for offline implementation.
+The server environment channel is approved. Source activation and an authenticated read still require separate approval.
 
 ## Acceptance checks
 
@@ -610,7 +636,7 @@ An approved server secret source remains a prerequisite for live activation, not
    No source refreshes before its interval or valid retry deadline.
    A cached sample becomes stale after five minutes, even while a refresh remains active.
 7. A source rebind or configuration change clears the old sample before replacement reader creation.
-   Startup and explicit rebind read server environment values.
+   Startup consumes the server environment value. Explicit rebind resolves that private startup snapshot.
    An external environment change requires a server restart.
    A `401` or `403` pause retains `nextAttemptAt: null` until rebind or restart.
 
@@ -734,8 +760,8 @@ The README needs no setup change because this step does not activate the feature
 
 Step 4 connects the cache to the shared state builder and independent boot and 30-second due checks.
 The overview separates service balances and windows from model quotas.
-The production source list and adapter registry remain empty.
-No server secret source is approved, so this step enables no live provider reads.
+The production source list remains empty.
+Step 5 secures the server environment channel but enables no live provider reads.
 Tests supply isolated readers and generated credentials through the internal dependency.
 Hosted boards neither create readers nor serialize service state.
 

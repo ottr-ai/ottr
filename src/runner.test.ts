@@ -267,6 +267,46 @@ describe("childEnv", () => {
 			}),
 		).toEqual({ PATH: "/bin", OTHER: "kept" });
 	});
+	test("service quota credentials leave neither ambient nor explicit child environments", () => {
+		const saved = process.env.PIXELLAB_API_TOKEN;
+		const ambient = crypto.randomUUID();
+		const explicit = crypto.randomUUID();
+		process.env.PIXELLAB_API_TOKEN = ambient;
+		try {
+			const base = { PIXELLAB_API_TOKEN: explicit, KEEP_ME: "kept" };
+			for (const env of [childEnv({}), childEnv({ base })]) {
+				expect(env).not.toHaveProperty("PIXELLAB_API_TOKEN");
+				expect(Object.values(env)).not.toContain(ambient);
+				expect(Object.values(env)).not.toContain(explicit);
+			}
+			expect(childEnv({ base })).toEqual({ KEEP_ME: "kept" });
+			expect(base.PIXELLAB_API_TOKEN).toBe(explicit);
+			expect(process.env.PIXELLAB_API_TOKEN).toBe(ambient);
+		} finally {
+			if (saved === undefined) delete process.env.PIXELLAB_API_TOKEN;
+			else process.env.PIXELLAB_API_TOKEN = saved;
+		}
+	});
+
+	test("service quota filtering preserves unrelated explicit environment entries", () => {
+		const example = crypto.randomUUID();
+		fc.assert(
+			fc.property(
+				fc.dictionary(
+					fc.stringMatching(/^QUOTA_TEST_[A-Z]{1,8}$/),
+					fc.string(),
+				),
+				fc.record({ secret: fc.uuid(), projectKey: fc.uuid() }),
+				(ordinary, { secret, projectKey }) => {
+					const kept = { ...ordinary, PIXELLAB_API_KEY: projectKey };
+					const base = { ...kept, PIXELLAB_API_TOKEN: secret };
+					expect(childEnv({ base })).toEqual(kept);
+					expect(base).toEqual({ ...kept, PIXELLAB_API_TOKEN: secret });
+				},
+			),
+			{ examples: [[{}, { secret: example, projectKey: example }]] },
+		);
+	});
 	test("keeps test database variables but never the production URL", async () => {
 		await fc.assert(
 			fc.property(
@@ -5261,6 +5301,119 @@ describe("startRun worker dispatch", () => {
 		}
 	});
 
+	test("service quota credentials never reach classic requests or identity probes", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "ottr-worker-quota-"));
+		const bodies: WorkerRequest[] = [];
+		const server = Bun.serve({
+			port: 0,
+			fetch: async (req) => {
+				bodies.push((await req.json()) as WorkerRequest);
+				return new Response("spawn failed: recorded", { status: 500 });
+			},
+		});
+		const saved = process.env.PIXELLAB_API_TOKEN;
+		const ambient = crypto.randomUUID();
+		process.env.PIXELLAB_API_TOKEN = ambient;
+		try {
+			for (const supplied of [false, true]) {
+				const primary = crypto.randomUUID();
+				const secondary = crypto.randomUUID();
+				const ordinary = crypto.randomUUID();
+				const readToken = crypto.randomUUID();
+				const githubReadEnv = {
+					PIXELLAB_API_TOKEN: secondary,
+					GH_HOST: "github.com",
+					GH_TOKEN: readToken,
+				};
+				const probes: IdentProbeEnv[] = [];
+				await (
+					await startRun({
+						...baseOpts(dir, join(dir, "run.log")),
+						worker: { urls: [`http://127.0.0.1:${server.port}`] },
+						env: {
+							KEEP_ME: ordinary,
+							...(supplied ? { PIXELLAB_API_TOKEN: primary } : {}),
+						},
+						githubReadEnv,
+						gitProbe: async (env) => {
+							probes.push(env);
+							return { name: true, email: true };
+						},
+					})
+				).done;
+				expect(bodies).toHaveLength(supplied ? 2 : 1);
+				const body = bodies.at(-1)!;
+				expect(body.env).not.toHaveProperty("PIXELLAB_API_TOKEN");
+				expect(body.env.KEEP_ME).toBe(ordinary);
+				expect(body.githubReadEnv).toEqual({
+					GH_HOST: "github.com",
+					GH_TOKEN: readToken,
+				});
+				expect(probes).toHaveLength(1);
+				expect(probes[0]!.baseEnv).not.toHaveProperty("PIXELLAB_API_TOKEN");
+				expect(probes[0]!.baseEnv?.KEEP_ME).toBe(ordinary);
+				for (const secret of [ambient, primary, secondary]) {
+					expect(JSON.stringify(body)).not.toContain(secret);
+					expect(JSON.stringify(probes)).not.toContain(secret);
+				}
+				expect(githubReadEnv.PIXELLAB_API_TOKEN).toBe(secondary);
+			}
+		} finally {
+			if (saved === undefined) delete process.env.PIXELLAB_API_TOKEN;
+			else process.env.PIXELLAB_API_TOKEN = saved;
+			server.stop(true);
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("service quota credentials never reach local launches or identity probes", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "ottr-local-quota-"));
+		const saved = process.env.PIXELLAB_API_TOKEN;
+		const ambient = crypto.randomUUID();
+		process.env.PIXELLAB_API_TOKEN = ambient;
+		try {
+			for (const supplied of [false, true]) {
+				const primary = crypto.randomUUID();
+				const secondary = crypto.randomUUID();
+				const ordinary = crypto.randomUUID();
+				const launches: Parameters<RunLauncher>[2][] = [];
+				const probes: IdentProbeEnv[] = [];
+				await (
+					await startRun({
+						...baseOpts(dir, join(dir, "run.log")),
+						env: {
+							KEEP_ME: ordinary,
+							...(supplied ? { PIXELLAB_API_TOKEN: primary } : {}),
+						},
+						githubReadEnv: { PIXELLAB_API_TOKEN: secondary },
+						gitProbe: async (env) => {
+							probes.push(env);
+							return { name: true, email: true };
+						},
+						launcher: (_command, _args, options) => {
+							launches.push(options);
+							const fake = new FakeOmp();
+							queueMicrotask(() => fake.emit("close", 0));
+							return fake as unknown as ChildProcess;
+						},
+					})
+				).done;
+				expect(launches).toHaveLength(1);
+				expect(probes).toHaveLength(1);
+				for (const env of [launches[0]!.env, probes[0]!.baseEnv]) {
+					expect(env).not.toHaveProperty("PIXELLAB_API_TOKEN");
+					expect(env?.KEEP_ME).toBe(ordinary);
+					for (const secret of [ambient, primary, secondary])
+						expect(Object.values(env ?? {})).not.toContain(secret);
+				}
+			}
+		} finally {
+			if (saved === undefined) delete process.env.PIXELLAB_API_TOKEN;
+			else process.env.PIXELLAB_API_TOKEN = saved;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	test("local children exclude inherited and supplied production URLs but retain test variables", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "ottr-local-database-"));
 		const inherited = {
@@ -7929,6 +8082,56 @@ describe("startRun microVM dispatch", () => {
 		} finally {
 			if (saved === undefined) delete process.env.OTTR_DATABASE_URL;
 			else process.env.OTTR_DATABASE_URL = saved;
+			server.stop(true);
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("service quota credentials never reach primary or secondary microVM request environments", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "ottr-vm-quota-"));
+		const tokens = new VmTokens({ file: null });
+		const { server, seen, url } = fakeRunner(tokens, "run");
+		const saved = process.env.PIXELLAB_API_TOKEN;
+		const ambient = crypto.randomUUID();
+		process.env.PIXELLAB_API_TOKEN = ambient;
+		try {
+			for (const supplied of [false, true]) {
+				const primary = crypto.randomUUID();
+				const secondary = crypto.randomUUID();
+				const ordinary = crypto.randomUUID();
+				const readToken = crypto.randomUUID();
+				const opts = vmOpts(dir, tokens, url);
+				const githubReadEnv = {
+					PIXELLAB_API_TOKEN: secondary,
+					GH_HOST: "github.com",
+					GH_TOKEN: readToken,
+				};
+				await (
+					await startRun({
+						...opts,
+						env: {
+							...opts.env,
+							KEEP_ME: ordinary,
+							...(supplied ? { PIXELLAB_API_TOKEN: primary } : {}),
+						},
+						githubReadEnv,
+					})
+				).done;
+				expect(seen).toHaveLength(supplied ? 2 : 1);
+				const body = seen.at(-1)!.body;
+				expect(body.env).not.toHaveProperty("PIXELLAB_API_TOKEN");
+				expect(body.env.KEEP_ME).toBe(ordinary);
+				expect(body.githubReadEnv).toEqual({
+					GH_HOST: "github.com",
+					GH_TOKEN: readToken,
+				});
+				for (const secret of [ambient, primary, secondary])
+					expect(JSON.stringify(body)).not.toContain(secret);
+				expect(githubReadEnv.PIXELLAB_API_TOKEN).toBe(secondary);
+			}
+		} finally {
+			if (saved === undefined) delete process.env.PIXELLAB_API_TOKEN;
+			else process.env.PIXELLAB_API_TOKEN = saved;
 			server.stop(true);
 			rmSync(dir, { recursive: true, force: true });
 		}

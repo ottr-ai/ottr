@@ -24,6 +24,7 @@ import { bootedRunCgroups, type RunLimitsState } from "./runLimits.ts";
 import { createRunSink, type RunSink, trackReport } from "./runner.ts";
 import type { KillExpect } from "./staleTurn.ts";
 import { describeWhen } from "./test/describeWhen.ts";
+import fc from "./test/properties.ts";
 import { uidFixtureDir } from "./test/uidFixture.ts";
 import { SWEEP_CLOCK_SKEW_MS, sweepTmpDirs } from "./tmpsweep.ts";
 import {
@@ -757,6 +758,61 @@ describe("serveWorker", () => {
 			}
 		}
 	}, 30_000);
+
+	test.each(["daemon", "request", "githubReadEnv", "both"])(
+		"service quota credential never enters classic children through %s",
+		async (source) => {
+			const ambient = crypto.randomUUID();
+			const primary = crypto.randomUUID();
+			const secondary = crypto.randomUUID();
+			const readToken = crypto.randomUUID();
+			const saved = process.env.PIXELLAB_API_TOKEN;
+			process.env.PIXELLAB_API_TOKEN = ambient;
+			try {
+				const url = start({ ompPath: process.execPath });
+				const res = await fetch(`${url}/run`, {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({
+						id: `r-service-quota-${source}`,
+						argv: [envDumpPath],
+						cwd: dir,
+						stdin: "",
+						env: {
+							OTTR_PROBE_PRIMARY: "primary",
+							OTTR_PROBE_OVERRIDE: "primary",
+							...(source === "request" || source === "both"
+								? { PIXELLAB_API_TOKEN: primary }
+								: {}),
+						},
+						githubReadEnv: {
+							GH_TOKEN: readToken,
+							OTTR_PROBE_SECONDARY: "secondary",
+							OTTR_PROBE_OVERRIDE: "secondary",
+							...(source === "githubReadEnv" || source === "both"
+								? { PIXELLAB_API_TOKEN: secondary }
+								: {}),
+						},
+					}),
+				});
+				expect(res.status).toBe(200);
+				const output = (await readLines(res))[0] ?? "";
+				const env = JSON.parse(output) as Record<string, string>;
+				expect(env).not.toHaveProperty("PIXELLAB_API_TOKEN");
+				for (const value of [ambient, primary, secondary])
+					expect(output).not.toContain(value);
+				expect(env.OTTR_PROBE_PRIMARY).toBe("primary");
+				expect(env.OTTR_PROBE_SECONDARY).toBe("secondary");
+				expect(env.OTTR_PROBE_OVERRIDE).toBe("secondary");
+				expect(env.GH_TOKEN).toBe(readToken);
+				expect(process.env.PIXELLAB_API_TOKEN).toBe(ambient);
+			} finally {
+				if (saved === undefined) delete process.env.PIXELLAB_API_TOKEN;
+				else process.env.PIXELLAB_API_TOKEN = saved;
+			}
+		},
+		30_000,
+	);
 
 	test("the delivered githubReadEnv reaches omp after the strips and overrides ambient names", async () => {
 		const planted: Record<string, string> = {
@@ -2483,6 +2539,76 @@ process.exit(0);`,
 });
 
 describe("runWorker", () => {
+	test("service quota credential never enters direct worker dispatch and caller environments stay unchanged", async () => {
+		let received = "";
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(req) {
+				received = await req.text();
+				return new Response(
+					`${JSON.stringify({ [WORKER_DONE]: { exitCode: 0, stderrTail: "" } })}\n`,
+				);
+			},
+		});
+		servers.push(server);
+		const unrelatedEnv = fc.dictionary(
+			fc.string({ maxLength: 12 }).map((key) => `OTTR_PROBE_${key}`),
+			fc.string({ maxLength: 40 }),
+			{ maxKeys: 8 },
+		);
+		await fc.assert(
+			fc.asyncProperty(
+				unrelatedEnv,
+				unrelatedEnv,
+				fc.constantFrom("request", "githubReadEnv", "both", "absent"),
+				async (primaryEnv, secondaryEnv, source) => {
+					const primary = crypto.randomUUID();
+					const secondary = crypto.randomUUID();
+					const req: WorkerRequest = Object.freeze({
+						id: "service-quota-dispatch",
+						argv: [],
+						cwd: dir,
+						stdin: "",
+						env: Object.freeze({
+							...primaryEnv,
+							...(source === "request" || source === "both"
+								? { PIXELLAB_API_TOKEN: primary }
+								: {}),
+						}),
+						...(source === "absent"
+							? {}
+							: {
+									githubReadEnv: Object.freeze({
+										...secondaryEnv,
+										...(source === "githubReadEnv" || source === "both"
+											? { PIXELLAB_API_TOKEN: secondary }
+											: {}),
+									}),
+								}),
+					});
+					const original = JSON.stringify(req);
+					const result = await runWorker(
+						req,
+						{ urls: [server.url.origin] },
+						fakeSink(),
+					).done;
+					expect(result.exitCode).toBe(0);
+					expect(received).not.toContain("PIXELLAB_API_TOKEN");
+					expect(received).not.toContain(primary);
+					expect(received).not.toContain(secondary);
+					expect(JSON.parse(received)).toEqual({
+						...req,
+						env: primaryEnv,
+						...(source === "absent" ? {} : { githubReadEnv: secondaryEnv }),
+					});
+					expect(JSON.stringify(req)).toBe(original);
+				},
+			),
+			{ examples: [[{}, {}, "request"]] },
+		);
+	}, 30_000);
+
 	test.each(["sentinel", "lost", "killed"] as const)(
 		"%s completion waits for ordered session and finding persistence",
 		async (ending) => {

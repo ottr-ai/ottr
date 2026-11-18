@@ -99,6 +99,7 @@ import { startRun, vmRunnerFromEnv, workerFromEnv } from "./runner.ts";
 import { RunTokens } from "./runTokens.ts";
 import { archReviewView, blockingReview, lastFullReview } from "./scheduler.ts";
 import { loadSecretBox, type SecretBox } from "./secretBox.ts";
+import { takeServiceQuotaCredential } from "./serviceQuotaSecrets.ts";
 import { sessionFile } from "./session.ts";
 import { settleStaleOps } from "./staleOp.ts";
 import {
@@ -141,7 +142,12 @@ import {
 } from "./turn.ts";
 import { prepareTurnPackages } from "./turnPackages.ts";
 import { AGENT_DIR_MODE, STORE_FILE_MODE } from "./turnUid.ts";
-import type { CheckRoutingSetting, LatestImage, OpenPrsView } from "./types.ts";
+import type {
+	CheckRoutingSetting,
+	LatestImage,
+	OpenPrsView,
+	ServiceQuotaSourceConfig,
+} from "./types.ts";
 import { probeVmRunner } from "./vmHealth.ts";
 import { VmTokens } from "./vmTokens.ts";
 import {
@@ -217,6 +223,11 @@ import {
 } from "./worktree.ts";
 
 const DATABASE = initializeDatabaseConfig();
+// The server channel is reserved, but live source activation still needs approval.
+const SERVICE_QUOTA_SOURCES: readonly ServiceQuotaSourceConfig[] = [];
+const resolveServiceQuotaCredential = takeServiceQuotaCredential(
+	SERVICE_QUOTA_SOURCES,
+);
 
 const PORT = Number(process.env.PORT ?? 4747);
 /** Bind address; set OMP_TRACKER_HOST (e.g. 0.0.0.0) to serve beyond loopback. */
@@ -1635,13 +1646,13 @@ const app = await createApp({
 	runTokens,
 	llmGateway: () => llmGateway,
 	hosted,
-	// No live secret source is approved. Keep internal bindings empty and server-only.
+	// No source is active. The resolver can only use the private startup snapshot.
 	serviceQuotas:
 		hosted === undefined
 			? {
-					sources: [],
+					sources: SERVICE_QUOTA_SOURCES,
 					registry: new Map(),
-					resolveCredential: () => undefined,
+					resolveCredential: resolveServiceQuotaCredential,
 				}
 			: undefined,
 	secretBox,

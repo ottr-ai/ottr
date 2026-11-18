@@ -35,6 +35,7 @@ import { dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
 import { secretsEqual } from "./auth.ts";
 import { childDatabaseEnv } from "./childEnv.ts";
 import { type Dir, openDir, withDir } from "./confine.ts";
+import { stripServiceQuotaCredential } from "./serviceQuotaSecrets.ts";
 import { readCgroup } from "./systemStats.ts";
 import type { SystemVm, VmStateDisk } from "./types.ts";
 import {
@@ -1928,6 +1929,7 @@ export function serveVmRunner(opts: VmRunnerOptions): Bun.Server<never> {
 			};
 			// Neither input may pass the production database URL to the guest.
 			delete env.OTTR_DATABASE_URL;
+			stripServiceQuotaCredential(env);
 			const r = await guestFetch(`${vm.guestUrl}/run`, {
 				method: "POST",
 				headers: {

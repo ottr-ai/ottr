@@ -682,6 +682,49 @@ describe("vm-runner /run", () => {
 		},
 	);
 
+	test.each(["request", "githubReadEnv", "both"])(
+		"service quota credential never enters guest execution through %s",
+		async (source) => {
+			const primary = crypto.randomUUID();
+			const secondary = crypto.randomUUID();
+			const readToken = crypto.randomUUID();
+			const r = startRunner();
+			const body = request();
+			const res = await post(r.url, "/run", {
+				...body,
+				env: {
+					...body.env,
+					OTTR_PROBE_OVERRIDE: "primary",
+					...(source !== "githubReadEnv"
+						? { PIXELLAB_API_TOKEN: primary }
+						: {}),
+				},
+				githubReadEnv: {
+					GH_TOKEN: readToken,
+					OTTR_PROBE_SECONDARY: "secondary",
+					OTTR_PROBE_OVERRIDE: "secondary",
+					...(source !== "request" ? { PIXELLAB_API_TOKEN: secondary } : {}),
+				},
+			});
+			expect(res.status).toBe(200);
+			await res.text();
+			const guest = r.recs[0]!.runBody as {
+				env: Record<string, string>;
+			};
+			expect(guest.env).toEqual({
+				OTTR_PROJECT: "proj",
+				FOO: "bar",
+				GH_TOKEN: readToken,
+				OTTR_PROBE_SECONDARY: "secondary",
+				OTTR_PROBE_OVERRIDE: "secondary",
+			});
+			const serialized = JSON.stringify(guest);
+			expect(serialized).not.toContain("PIXELLAB_API_TOKEN");
+			expect(serialized).not.toContain(primary);
+			expect(serialized).not.toContain(secondary);
+		},
+	);
+
 	test("answers 400 without a vm spec", async () => {
 		const r = startRunner();
 		const { vm: _vm, ...classic } = request();

@@ -2,7 +2,7 @@
 
 ## Result and boundary
 
-Offline checks 1–12 passed. Check 13 passed for transport, logs, state, and missing credentials, but failed the proposed environment-to-worker boundary.
+Offline checks 1–13 passed after the server channel fix. Live approval remains separate.
 Live activation remains blocked. No real credential or authenticated PixelLab request was used.
 The production source list remains empty. This task adds no source-list setting, secret store, configuration UI, or live source.
 
@@ -13,8 +13,10 @@ The [specification](service-quotas.md) defines the contract. The completed prere
 - OTTR-1106: `d4a617f`, real PixelLab decoder and built-in registry.
 
 Assumptions before edits: the existing contract remains authoritative, a new coordinator represents restart, and all provider fixtures stay local.
-A test-only environment resolver proves binding behavior. It does not establish an approved production secret channel.
+The first pass used a test-only environment resolver. The operator then approved a server process environment channel, not live activation.
 Tests generate harmless UUID credentials. This prevents real credentials from entering source, fixtures, or reports.
+The reserved name `PIXELLAB_API_TOKEN` is a gate-proposed assumption, not an explicit operator choice.
+Only the internal source list can authorize its private startup snapshot. The production list remains empty.
 
 ## Commands and observed results
 
@@ -26,8 +28,9 @@ Commands ran from the task worktree. The logs below reside in `/tmp`, not the re
 | A | `bun test src/app.test.ts -t 'service quota runtime integration'` | 11 passed, 0 failed. Log: `/tmp/ottr1107-app-final.log`. |
 | U | `bun test src/ui/app.test.tsx src/ui/settings.test.tsx -t 'service quotas in the overview\|provider sign-in actions'` | 14 passed, 0 failed. Log: `/tmp/ottr1107-ui-tests.log`. |
 | Schema | `bun /tmp/ottr1107-schema-smoke.ts` | Exit 0. This file contained the exact public-schema smoke from the specification. |
-| Install | `bun install --frozen-lockfile` | Exit 0. Bun installed 341 locked packages without a lockfile change. |
-| Worker boundary | `bun /tmp/ottr1107-worker-boundary.ts` | Exit 1. A generated arbitrary environment binding survived `childEnv`. |
+| Install | `bun install --frozen-lockfile` | Exit 0. Bun checked 341 installs across 415 packages without changes on the resumed turn. |
+| Channel | `bun test src/serviceQuotaSecrets.test.ts src/runner.test.ts src/workers.test.ts src/vmRunner.test.ts -t 'service quota'` | 22 passed, 0 failed. |
+| Extended acceptance | `bun test src/serviceQuotaSecrets.test.ts src/serviceQuotaPixellab.test.ts src/serviceQuotaHttp.test.ts src/serviceQuotas.test.ts src/ui/socket.test.ts` | 194 passed, 0 failed. Log: `/tmp/ottr1107-channel-acceptance.log`. |
 
 P means `src/serviceQuotaPixellab.test.ts`. H means `src/serviceQuotaHttp.test.ts`.
 C means `src/serviceQuotas.test.ts`. S means `src/ui/socket.test.ts`.
@@ -146,6 +149,8 @@ They use a generated environment name and three harmless values through the real
 Startup resolves the first value. An external change leaves the current reader bound to that value.
 Rebind clears state and resolves the second value. Authentication failure pauses reads despite another environment change.
 A new coordinator clears the sample and pause, then reads with the third value.
+These P tests inject a resolver that rereads test environment values.
+The production channel instead consumes its environment at startup. Rebind resolves the private snapshot, and rotation requires restart.
 
 C expands `<lifecycle> ignores late <outcome> even when the reader ignores abort` into nine tests.
 Lifecycles are `rebind`, `remove/add`, and `setSources`. Outcomes are `success`, `failure`, and `throw`.
@@ -235,9 +240,9 @@ A separate incomplete Settings browser fixture failed on missing unrelated Git-h
 The sign-in evidence comes from the passing behavioral tests, not that fixture.
 
 No visible UI source changed. The detector, blind-change check, and README screenshot refresh therefore did not apply.
-README lines 100–104 remain accurate: the source list is internal and empty, and live activation requires separate approval.
+The README describes the internal, empty source list, the reserved server channel, and the separate live approval requirement.
 
-### 13. Redirects, logs, workers, state, and missing secrets — partially blocked
+### 13. Redirects, logs, workers, state, and missing secrets — passed offline
 
 P: `refuses redirects to a second origin without forwarding any credential` records zero requests at the destination listener.
 H: `never follows 301, 302, 307 or 308 redirects` checks all four statuses.
@@ -251,38 +256,66 @@ It asserts zero listener requests, then proves the route works after a harmless 
 A: `missing credentials preserve configuration order and send zero requests to the bound listener` provides the application-level negative proof.
 P: `missing credentials create no reader and cause zero requests` adds the fixed-endpoint factory guard.
 
-The worker probe used only a generated reference and value:
+The initial arbitrary-name probe failed. It showed why an undefined environment channel could not qualify as server-only.
+The operator then selected the server process environment channel and asked to secure it before activation.
+The fixed reserved name is `PIXELLAB_API_TOKEN`. The existing project key `PIXELLAB_API_KEY` remains separate.
 
-```ts
-const reference = `SERVICE_QUOTA_ACCEPTANCE_${crypto.randomUUID().replaceAll('-', '')}`;
-const credential = crypto.randomUUID();
-const classic = childEnv({ base: { [reference]: credential } });
-const vm = vmEnv({ boardUrl: 'http://localhost', token: crypto.randomUUID(), layerEnv: null });
-const leaked = classic[reference] === credential;
-console.log(JSON.stringify({
-  classicWorkerWouldReceive: leaked,
-  vmInheritsAmbientSource: Object.hasOwn(vm, reference),
-  realCredentialUsed: false,
-}));
-process.exitCode = leaked ? 1 : 0;
-```
+Before the runtime fix, these generated-secret commands failed:
 
-Observed output, with exit 1:
+| Command | Observed result | Log |
+| --- | --- | --- |
+| `bun test src/runner.test.ts -t 'service quota'` | 0 passed, 5 failed | `/tmp/ottr1107-channel-runner-red.log` |
+| `bun test src/workers.test.ts src/vmRunner.test.ts -t 'service quota credential'` | 0 passed, 8 failed | `/tmp/ottr1107-channel-worker-red.log` |
+| `timeout 30s bun test src/serviceQuotaSecrets.test.ts -t 'real startup capture'` | 0 passed, 1 failed with deletion and scrubbing removed | `/tmp/ottr1107-channel-capture-red.log` |
+| `bun test src/serviceQuotaSecrets.test.ts -t 'real Git helper'` | 0 passed, 1 failed before explicit child environments | `/tmp/ottr1107-channel-git-red.log` |
 
-```json
-{"classicWorkerWouldReceive":true,"vmInheritsAmbientSource":false,"realCredentialUsed":false}
-```
+The subprocesses used an isolated home and an allowlisted environment with a generated reserved value.
+No real credential entered these fault drills.
+The property failures used seed 42. Explicit empty-map examples preserve their failure cases.
+The startup fault drill read only its own `/proc/self/environ`. It could not signal an unrelated process.
 
-`startWorkerRun` spreads `process.env` into `workerBase`, applies `childEnv`, and sends that environment to `runWorker`.
-`childEnv` removes known private names, not an arbitrary future service credential name.
-The probe proves this filter gap. It does not claim an actual credential reached a worker or that a live source exists.
-A private resolver closure in offline tests cannot prove the safety of an undefined operator setup channel.
-No runner behavior changed because the approved channel and credential reference remain undefined.
+The subprocess test found a second gap: Bun's default spawn environment retains startup values after `process.env` deletion.
+A generated-value probe found a leak with Bun defaults, but not with explicit `env: process.env` or Node's child-process default.
+The regression then proved the leak through real synchronous Git helper lookup and asynchronous SSH keyscan execution.
+Their test executables report only presence, never a secret value.
+The fix supplies the current environment explicitly to those helpers and every other server-side Bun call that lacked it.
+This adds the same explicit environment to worker sign-out, Python setup, tool extraction, sandbox Git, and release-line Git scans.
+The separate VM daemon and guest executables never receive this server-only channel.
+
+The new `src/serviceQuotaSecrets.test.ts` tests prove:
+
+- `only the exact internal reference permits the startup snapshot`
+- `empty and unapproved sources neither read nor retain a credential`
+- `filter removes only the reserved name and is idempotent`
+- `capture grants only the exact authorized reference for arbitrary names`
+- `the captured resolver reaches the real PixelLab reader and rebind keeps the snapshot`
+- `an environment value alone activates no source or request`
+- `missing, blank, and control credentials remain safe configuration errors`
+- `real Git helper children use the current environment after startup capture`
+- `real startup capture prevents child inheritance and restart captures a new value`
+
+The negative HTTP fixtures seed their own listener host and port and assert zero requests.
+Positive controls then prove that the same targets accept one generated-credential request.
+The startup test covers configured and empty source lists, fresh subprocesses, child inheritance, and Linux startup memory.
+The private snapshot test uses the documented envelope and asserts the exact fixed GET before its local HTTP bridge.
+
+The caller census covers these paths:
+
+- `server.ts` consumes the reserved name before startup work can spawn children.
+- `childEnv` strips it from local and classic launch environments, including explicit bases.
+- `resolveIdentityEnv` strips it before the Git identity probe.
+- `vmEnv` strips it after the microVM environment merge.
+- `withoutServerSecrets` filters both classic and microVM secondary `githubReadEnv` inputs.
+- `dispatchRun` filters primary and secondary maps before serialization, including direct callers.
+- `runChildEnv` filters the final classic merge, including daemon environment and secondary inputs.
+- `serveVmRunner` filters the final guest merge after `githubReadEnv`.
+
+The production source list remains empty. No real credential reached a worker in this test.
 
 ## Live approval prerequisite
 
-The operator must identify a server-only setup channel that excludes workers, project Env, browser state, and logs.
-That channel needs its own worker-boundary proof before a real read can qualify as accepted.
+The operator approved the server process environment as the channel, but did not approve a real credential read or source activation.
+The operator must supply the credential only to the server through its deployment environment, never through chat or project/worker Env.
 A proposed source identity is `pixellab-primary`, adapter `pixellab-v2`. It is not configured or active.
 Any later authenticated read requires separate explicit approval for exactly `GET https://api.pixellab.ai/v2/balance`.
 The proposed safe report contains HTTP outcome, schema validity, and metric kinds only, without balances, plan, status text, or secrets.

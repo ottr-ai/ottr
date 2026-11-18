@@ -114,7 +114,10 @@ For example, `firecracker` finds the microVM setting.
 The agent overview keeps model quotas separate from external service balances and usage windows.
 External service sources are internal server configuration, not a user setting.
 The default source list is empty.
-Live activation requires a separately approved server secret source.
+The server-only channel uses `PIXELLAB_API_TOKEN`, consumed at startup and excluded from child and worker environments.
+Only the internal source list can resolve it. An empty list retains no credential in the resolver.
+Do not put it in Settings → Env or a worker environment. Rotation requires a server restart.
+Live source activation and an authenticated read still require separate approval.
 See the [service quota specification](docs/specs/service-quotas.md) for the integration boundary.
 
 ## How it works

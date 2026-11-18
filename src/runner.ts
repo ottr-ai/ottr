@@ -68,6 +68,10 @@ import { requirementsListPath } from "./python.ts";
 import { providerOf } from "./quota.ts";
 import type { DeltaRetry } from "./release.ts";
 import { RESUME_AFTER_CAP_MS } from "./resumeWait.ts";
+import {
+	SERVICE_QUOTA_CREDENTIAL_ENV,
+	stripServiceQuotaCredential,
+} from "./serviceQuotaSecrets.ts";
 import { PROGRESS_EVENT, watchProgress } from "./stryker.ts";
 import { formatBytes } from "./tmpsweep.ts";
 import { CARD_ENV_NOTE_NAME } from "./tokens.ts";
@@ -166,17 +170,24 @@ export function childEnv(o: {
 		delete env.OTTR_TASK_ID;
 		delete env.OTTR_RUN_TOKEN;
 	}
+	stripServiceQuotaCredential(env);
 	for (const k of Object.keys(env)) if (env[k] === undefined) delete env[k];
 	return env;
 }
 
-/** Keep the server database URL out of the secondary worker environment too. */
-function withoutDatabaseUrl(
+/** Keep server-only credentials out of the secondary worker environment too. */
+function withoutServerSecrets(
 	env: Record<string, string> | undefined,
 ): Record<string, string> | undefined {
-	if (!env || !Object.hasOwn(env, "OTTR_DATABASE_URL")) return env;
+	if (
+		!env ||
+		(!Object.hasOwn(env, "OTTR_DATABASE_URL") &&
+			!Object.hasOwn(env, SERVICE_QUOTA_CREDENTIAL_ENV))
+	)
+		return env;
 	const clean = { ...env };
 	delete clean.OTTR_DATABASE_URL;
+	stripServiceQuotaCredential(clean);
 	return clean;
 }
 
@@ -2065,6 +2076,7 @@ export function vmEnv(o: {
 	}
 	if (o.layerEnv !== null) Object.assign(env, o.layerEnv);
 	delete env.OTTR_DATABASE_URL;
+	stripServiceQuotaCredential(env);
 	return env;
 }
 
@@ -2350,6 +2362,7 @@ async function resolveIdentityEnv(
 ): Promise<Record<string, string>> {
 	const identBaseEnv = withoutGitAuth(baseEnv ?? { ...process.env, ...o.env });
 	delete identBaseEnv.OTTR_DATABASE_URL;
+	stripServiceQuotaCredential(identBaseEnv);
 	if (o.vm) {
 		return o.commitIdentity != null
 			? commitIdentityEnv(o.commitIdentity, { name: false, email: false })
@@ -2845,7 +2858,7 @@ function startVmRun(
 					layerEnv,
 				}),
 				// Not merged into env here: the vm-runner merges it after its guestEnv strip.
-				githubReadEnv: withoutDatabaseUrl(o.githubReadEnv),
+				githubReadEnv: withoutServerSecrets(o.githubReadEnv),
 				vm: {
 					...spec,
 					providers: vm.providers ?? vmProviders(o.model, stored),
@@ -3008,7 +3021,7 @@ function startWorkerRun(s: RunStart, worker: WorkerTarget): RunHandle {
 				(o.board === null || o.board === undefined
 					? undefined
 					: o.board.project),
-			githubReadEnv: withoutDatabaseUrl(o.githubReadEnv),
+			githubReadEnv: withoutServerSecrets(o.githubReadEnv),
 			...(project === undefined ? {} : { lists: workerTurnLists(project) }),
 			...(o.mainFiles === undefined ? {} : { mainFiles: [...o.mainFiles] }),
 			...(o.canary === true ? { canary: true } : {}),
