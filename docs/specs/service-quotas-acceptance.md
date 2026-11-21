@@ -15,7 +15,7 @@ The [specification](service-quotas.md) defines the contract. The completed prere
 Assumptions before edits: the existing contract remains authoritative, a new coordinator represents restart, and all provider fixtures stay local.
 The first pass used a test-only environment resolver. The operator then approved a server process environment channel, not live activation.
 Tests generate harmless UUID credentials. This prevents real credentials from entering source, fixtures, or reports.
-The reserved name `PIXELLAB_API_TOKEN` is a gate-proposed assumption, not an explicit operator choice.
+The reserved name began as a gate-proposed assumption. The operator later approved `PIXELLAB_API_TOKEN` for one server-side read.
 Only the internal source list can authorize its private startup snapshot. The production list remains empty.
 
 ## Commands and observed results
@@ -314,9 +314,76 @@ The production source list remains empty. No real credential reached a worker in
 
 ## Live approval prerequisite
 
-The operator approved the server process environment as the channel, but did not approve a real credential read or source activation.
-The operator must supply the credential only to the server through its deployment environment, never through chat or project/worker Env.
-A proposed source identity is `pixellab-primary`, adapter `pixellab-v2`. It is not configured or active.
-Any later authenticated read requires separate explicit approval for exactly `GET https://api.pixellab.ai/v2/balance`.
-The proposed safe report contains HTTP outcome, schema validity, and metric kinds only, without balances, plan, status text, or secrets.
-No generation request, deployment, or automatic source activation forms part of this acceptance task.
+The operator approved one authenticated read through `PIXELLAB_API_TOKEN` after server setup.
+The operator selected the command below and will execute it personally. The agent does not receive the credential.
+The fixed source is `pixellab-primary`, adapter `pixellab-v2`.
+The sole approved request is `GET https://api.pixellab.ai/v2/balance`.
+The permitted report contains HTTP outcome, schema validity, and metric kinds only, without balances, plan, status text, or secrets.
+Server provisioning and the actual live result remain pending. Offline tests do not count as a live account read.
+No generation request, deployment, or recurring source activation forms part of this acceptance task.
+
+## Operator command
+
+Prerequisites:
+
+1. Install the committed code through the normal server deployment process. This task does not deploy it.
+2. Provision `PIXELLAB_API_TOKEN` only in the server container's deployment environment through your private operator channel.
+   The capture helper does not inject a token. The current Compose file does not forward this variable automatically.
+   Do not put the token in source code, chat, Settings → Env, worker configuration, or command arguments.
+3. Keep the board's internal source list empty. Do not add a recurring source for this check.
+4. Use an operator terminal on the server host, in the deployment's Compose directory. Do not use an agent or worker terminal.
+5. Disable shell tracing. Use the command without debug flags or environment overrides.
+
+Run once:
+
+```sh
+docker compose exec -T --workdir /app server bun --no-env-file /app/src/serviceQuotaReadOnce.ts
+```
+
+The command inherits only the server container's provisioned environment. It does not inspect another process or read a credential file.
+`--no-env-file` prevents Bun from loading local dotenv files.
+The command consumes the reserved value with the existing private capture helper, then calls the bounded PixelLab reader once.
+It starts no child process, server, scheduler, or worker. It writes no configuration or account state.
+The ten-second deadline and 64-KiB body limit remain active. Redirects and retries remain disabled.
+
+A successful response prints this safe shape, not an account balance:
+
+```json
+{"httpOutcome":{"status":200,"result":"success"},"schemaValidity":"valid","metricKinds":["balance","balance"]}
+```
+
+Exit 0 means a successful, schema-valid response. Exit 1 means failure.
+A missing or invalid token produces `configuration` with a `null` HTTP status and no request.
+Task markers, hosted mode, or command arguments produce `refused` before credential lookup.
+Provider failures report only a fixed result code and the observed HTTP status, if available.
+Raw response bodies, error messages, credentials, labels, units, and amounts never form part of the summary.
+These guards do not prove the origin of an arbitrary host environment. The operator must use the server-only execution path above.
+
+Return only the JSON summary and exit code. Do not return environment output, raw HTTP output, or deployment configuration.
+A further authenticated attempt requires renewed approval. Do not put this command in a scheduled job.
+
+## Operator command offline checks
+
+`bun test src/serviceQuotaReadOnce.test.ts src/serviceQuotas.test.ts` passed 64 tests with zero failures.
+The tests use generated credentials and the documented `BalanceResponse` fixture.
+They exercise the real private capture helper, PixelLab reader, and bounded transport through isolated local listeners.
+The request assertion checks exactly `GET https://api.pixellab.ai/v2/balance`, bearer binding, no body, and manual redirects.
+Negative fixtures seed their own listener target and prove zero requests. A positive control proves the same target works.
+
+Behavioral regressions include:
+
+- `the real reader sends one exact GET and returns only the approved summary`
+- `missing and invalid credentials send zero requests to their seeded listener`
+- `arguments, task markers, and hosted mode refuse before credential access`
+- `HTTP %s returns a safe failure without retry`, for 401, 403, 429, and 503
+- `%s response exposes no body or partial values`, for malformed and oversized bodies
+- `redirects never reach the second listener`
+- `network and capture exceptions expose no exception text`
+- `an ignored abort still ends once at the transport deadline`
+- `provider text and numeric variations cannot change the safe summary`, with the fixed property seed
+- `the CLI prints only safe JSON and exits without another read`
+- `the CLI ignores dotenv and refuses task execution without any request`
+
+The subprocess tests run the actual Bun command with an isolated synthetic environment and a test-only local transport.
+They check stdout, stderr, exit codes, and request counts. No real token or authenticated PixelLab call enters these tests.
+The Docker execution wrapper and the live account result require the operator's server. They remain unverified here.

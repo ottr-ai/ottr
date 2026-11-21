@@ -118,6 +118,7 @@ The server-only channel uses `PIXELLAB_API_TOKEN`, consumed at startup and exclu
 Only the internal source list can resolve it. An empty list retains no credential in the resolver.
 Do not put it in Settings → Env or a worker environment. Rotation requires a server restart.
 Live source activation and an authenticated read still require separate approval.
+An approved one-time read uses the [operator command](docs/specs/service-quotas-acceptance.md#operator-command), without recurring activation.
 See the [service quota specification](docs/specs/service-quotas.md) for the integration boundary.
 
 ## How it works

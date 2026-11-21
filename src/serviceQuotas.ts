@@ -162,7 +162,7 @@ function validSource(source: ServiceQuotaSourceConfig): boolean {
 	);
 }
 
-function validCredential(value: unknown): value is string {
+export function validServiceQuotaCredential(value: unknown): value is string {
 	if (typeof value !== "string" || !value.trim()) return false;
 	for (let index = 0; index < value.length; index++) {
 		const code = value.charCodeAt(index);
@@ -291,7 +291,7 @@ export function createServiceQuotaCoordinator(
 			const adapter = options.registry.get(source.adapterId);
 			if (!adapter || adapter.id !== source.adapterId) return;
 			const credential = options.resolveCredential(source.credentialEnv);
-			if (!current(binding) || !validCredential(credential)) return;
+			if (!current(binding) || !validServiceQuotaCredential(credential)) return;
 			const reader = adapter.createReader({ credential });
 			if (!current(binding) || !reader || typeof reader.read !== "function")
 				return;

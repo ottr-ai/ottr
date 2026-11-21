@@ -27,7 +27,7 @@ No supported secret name follows from the example `OTTR_PIXELLAB_API_KEY` in the
 ### Approved channel, inactive source
 
 The operator selected the server process environment as the secret channel during OTTR-1107.
-Use `PIXELLAB_API_TOKEN` as the variable name. This name is a recorded gate assumption, not an explicit operator choice.
+The operator approved `PIXELLAB_API_TOKEN` and one authenticated read after server setup.
 The server consumes this reserved variable before startup can spawn child processes.
 It removes the variable from `process.env` and scrubs the Linux startup environment through the existing `scrubProcEnviron` helper.
 If the scrub fails, startup fails without a secret value in the error.
@@ -49,6 +49,38 @@ The fault drill must fail without the boundary filters and pass with them.
 The Bun default subprocess environment retains startup values after `process.env` changes.
 Server-side Bun subprocess calls must therefore supply an explicit environment from current state.
 The existing child filters handle explicit worker inputs. Startup capture alone does not make Bun's default environment safe.
+
+### Operator-run one-shot acceptance
+
+The operator selected a reviewed command, not agent access to the server credential.
+`src/serviceQuotaReadOnce.ts` uses one internal source: `pixellab-primary`, adapter `pixellab-v2`, reference `PIXELLAB_API_TOKEN`.
+It consumes the provisioned server environment through `takeServiceQuotaCredential`.
+It reuses the existing credential validator, PixelLab decoder, and bounded HTTP reader.
+It issues at most one `GET https://api.pixellab.ai/v2/balance`, without retries, redirects, or a request body.
+The existing ten-second deadline and 64-KiB response limit apply.
+It starts no server, scheduler, worker, child process, or recurring quota source.
+It writes no account state or credential file.
+
+The command accepts no arguments, token values, endpoint overrides, or environment-file options.
+The operator invokes Bun with `--no-env-file` to disable automatic dotenv reads.
+Task environment markers and hosted mode cause refusal before any credential lookup.
+Missing, blank, or invalid credentials cause a configuration failure without a request.
+These guards supplement the operator's server-only execution boundary. They do not authenticate an arbitrary host environment.
+
+Standard output contains one JSON object with only `httpOutcome`, `schemaValidity`, and `metricKinds`.
+`httpOutcome` contains an observed HTTP status or `null`, plus a fixed result code.
+`schemaValidity` is `valid`, `invalid`, or `not_checked`.
+`metricKinds` contains only validated kind names. It contains no units, values, labels, plan, or provider status text.
+Exit 0 means a successful, schema-valid response. Every failure exits 1, including safe internal errors.
+Errors never print raw exception messages, response bodies, or credentials.
+
+Acceptance covers real reader calls through a local listener, exact endpoint and bearer binding, safe output, and zero-request refusals.
+It covers malformed and oversized responses, redirects, 401, 403, 429, network errors, timeout, and secret-capture errors without retries.
+Generated-secret subprocess tests exercise the actual CLI output and exit status.
+The operator must install the committed command through the normal deployment process and provision the server-only variable before execution.
+The current Compose file does not forward this variable automatically. This task does not deploy or add secret provisioning.
+An operator command inside the server container inherits its provisioned environment, not the board process's consumed snapshot.
+No command inspects another process's environment.
 
 The implementation assumes a trusted adapter registry and server-only credential resolution.
 All intervals and transport limits below are Ottr policy, not PixelLab guarantees.
