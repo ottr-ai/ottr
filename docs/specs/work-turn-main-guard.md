@@ -10,54 +10,75 @@ main checkout from work turns; the operator reset main by hand both times.
 - At each guarded work turn start (the same variant set the OTTR-708 cross-project
   guard covers: plain work and research turns, not release, interview, retro,
   board-check, grill, or scout), the board records the main checkout's target ref tip
-  when the target branch is the checked-out branch. The value lands in two places: the
-  run's in-memory state (`mainBefore`) and the task row (`tasks.main_base`), written
-  before the agent starts.
-- At the work turn settle, the board compares the live ref with the recorded value.
-  The head the board's own merge machinery left (OTTR-708's `boardPushedHeads`) and a
-  merge turn still in flight for the same project are discounted.
-  - Unmoved or unreadable ref: nothing happens.
-  - Moved tip is on the card branch (it is an ancestor of `refs/heads/<card branch>`):
-    the board resets the branch back to the recorded value with `git reset --keep`
+  into the run's in-memory state (`mainBefore`) and the task row (`tasks.main_base`),
+  written before the agent starts. The read is independent of the checkout state, so a
+  turn that moves main and then detaches the main checkout still leaves a comparable
+  record. When a latched unresolved tip sits on the ref, the row keeps its older base:
+  recording the unresolved tip would bless it for a card that starts or resumes while
+  the violation pends.
+- The guard runs at every guarded work settle — the normal settle and the killed-run
+  settle (stopped, cancelled) alike, also when the card already parks. The illicit
+  fast-forward under an integrated report parks with "Work turns do not merge" and
+  must still go back. The card branch for the containment check comes from the run's
+  location (`loc.branch`), which prepare fills on a card's first turn.
+  - Unmoved, unreadable ref, or the head a merge turn of the same project left in
+    flight: nothing happens (the in-flight merge machinery owns the checkout).
+  - Moved tip is on the card branch (it is an ancestor of the card branch head): the
+    board resets the branch back to the recorded value with `git reset --keep`
     (`resetBranchTo`) and logs one event line on the card. The card branch keeps every
-    commit.
-  - Moved tip is not on the card branch, or the reset refuses (`reset --keep` never
-    overwrites uncommitted changes in the main checkout): the card parks `needs_you`
-    with a question. The board forces no reset.
+    commit. The restore does not depend on the main checkout still having the branch
+    checked out; when the reset refuses — uncommitted changes, or the checkout no
+    longer names the branch — the board forces nothing and treats it as a hold.
+  - Moved tip is not on the card branch, or the reset refused: the ask replaces the
+    card's park reason (the ask is the actionable one; the turn row and log keep the
+    old text) and the tip is latched as an unresolved project violation.
 - Before a merge turn starts (at claim time, git reads outside the store claim
-  transaction), the board compares the live ref with the card's recorded value under
-  the same discounts. The board's in-memory merge head and the origin tracking ref are
-  discounts, so a merge that landed and pushed, or one that left main unpushed (the
-  push-hold machinery owns that state), never reads as a move.
-  - Moved tip on the card branch: reset back, log the event, claim proceeds.
-  - Moved tip not on the card branch, or a refused reset: the claim is denied with the
-    question as the card's reason. Every queued merge of the project is denied the same
-    way while main sits at the moved tip, so the project holds until the user resolves
-    main.
-- The settle records the head a merge left into the card row (`main_base` = that head),
-  so a re-merge of the same card never sees the board's own advance as a move.
+  transaction), two holds run in order:
+  1. The project latch: a parked ask (reason starts with the ask prefix — durable,
+     survives a restart) or the in-memory stray-tip map marks an unresolved tip. While
+     the live tip still matches, every queued merge of the project denies with the
+     hold question, whatever its own recorded base is (a card whose work turn ran
+     after the violation, or a legacy row without a base, must not inherit the
+     violation). When main moved off the latched tip, the user resolved it and the
+     hold lifts.
+  2. The card's own recorded base, compared under the same discounts as the settle:
+     the head the board's own merge machinery left (in-memory) and the origin tracking
+     ref. A moved tip on the card branch resets back, is logged, and the claim
+     proceeds; anything else latches and denies with the question. `mainUnpushed` is
+     no skip: it proves only that main has local-only commits, not that the board made
+     them, so a push-retry merge cannot start over an unexplained advance. The settle
+     refreshed the merging card's base to the head its merge left, so a re-merge reads
+     unmoved.
+- The merge settle refreshes the card's recorded base only when the board provably set
+  the head: the live target ref equals the card branch tip (the fast-forward landed)
+  or a hold-mismatch reset just pinned it. A live head matching neither is a
+  concurrent work turn's advance; recording it would launder that advance into a
+  board-owned head, so the refresh skips and the stale base keeps the next guard
+  honest.
 
 The user question names the moved tip, the card branch, and the recorded value, and
-asks the user to reset the main checkout back or approve the commit, then reply.
+asks the user to reset the main checkout back or resolve the commit, then reply.
 
 ## State
 
 New nullable task column `main_base` (TEXT). Null reads as "no recorded base": rows
 from older builds, cards that never ran a guarded work turn, and release, review, and
 other non-work cards. Only the guarded work turn dispatch writes it from the recorded
-tip, and only the merge settle refreshes it to the head the merge left.
+tip, and only the merge settle refreshes it to a head the board provably set. The
+unresolved-violation latch lives in the parked ask reasons (tracked state) plus an
+in-process map as the fast path; no schema beyond `main_base`.
 
 ## Boundaries and error cases
 
-- Gitless projects and main checkouts whose target branch is not the checked-out
-  branch are skipped (nothing provable to protect; `resetBranchTo` refuses those
-  anyway).
+- Gitless projects and unreadable refs are skipped (nothing provable to compare).
 - A cancelled card never claims; a reset that already ran for a claim that then fails
   is harmless (it restores the recorded value).
-- A work turn of another card that starts while main sits at an unexplained tip
-  records that tip as its own base. The parked question stays open and the merge denials
-  continue until the user resolves main; the task scope is the compare-restore-or-hold
-  rule, not a work-start block.
+- A work turn that runs while another card's violation is latched keeps its own row
+  base (the dispatch skips the write), its settle re-asks, and its merge claim is
+  denied by the latch until the user resolves main.
+- A failed push leaves main at the board's own merged head: the settle refreshed the
+  merging card's base, and the in-memory or origin discounts cover other cards, so the
+  push-hold flow behaves as before.
 
 ## Acceptance checks
 
@@ -67,15 +88,32 @@ tip, and only the merge settle refreshes it to the head the merge left.
 2. A fake work turn moves main to a commit not on the card branch: the card parks with
    the question, main stays untouched, and a queued merge of another card is denied at
    claim with the same question (the project holds).
-3. A move on the card branch whose `git reset --keep` refuses (uncommitted changes in
-   the main checkout) parks the card with the refusal question and no forced reset.
+3. A move on the card branch whose `git reset --keep` refuses (staged changes in the
+   main checkout) parks the card with the refusal question and no forced reset.
+4. An integrated report over an on-card fast-forward still restores main before the
+   "Work turns do not merge" park stands.
+5. A first-turn card (no branch when claimed) restores against the branch its worktree
+   step created, not the null claim snapshot.
+6. A killed run (stopped) restores or latches the same way, and the stop park carries
+   the ask when main moved stray.
+7. A turn that moves main and detaches the main checkout still parks with the ask.
+8. A legacy queued merge without a recorded base is denied while a violation is
+   latched, as is a push-retry merge while `mainUnpushed` is true.
+9. A work turn that starts or resumes while a violation is latched does not record the
+   latched tip as its new base.
+10. A merge settle never records a head the board's machinery did not provably set.
 
 ## Non-goals
 
 - No change to merge turns or to the push flow.
-- No work-turn start block for cards that begin on an already-moved main.
-- Making the ref unwritable for the turn uid (task change 2): server and worker
-  processes share the uid on the shared mount, git ref updates go through a lockfile
-  rename that a file mode does not stop, and a `reference-transaction` hook would be
-  worker-planted and so would guard nothing. Not implementable on this platform
-  without breaking the board's own merge writes.
+- No work-turn start block for cards that begin on an already-moved main (their merge
+  claims hold via the latch; their settles re-ask).
+- Making the ref unwritable for the turn uid (task change 2): the turn uid can differ
+  from the server uid (root worker daemons spawn each turn under its project's uid,
+  docs/specs/worker-turn-uid-isolation.md), so a mode bit could in principle separate
+  them — but git updates refs through a lockfile create plus rename inside the shared
+  `refs/heads/` directory, and a rename ignores the target file's mode: any
+  writability that lets a worktree commit its card branch also lets a writer move
+  main. Selective non-writability of one ref in a shared directory is not expressible
+  without breaking worktree commits, and a `reference-transaction` hook would be
+  worker-planted and so would guard nothing.

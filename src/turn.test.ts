@@ -6330,9 +6330,13 @@ describe("turn ci watch pinning", () => {
 		});
 		await loop.runTurn(store.name, task.id);
 		expect(shaCalls).toEqual([
-			// The push refusal reads the local tip first (OTTR-326), then the Done write stamps
-			// the mergeHead anchor, then CI watch pins from the local and origin tips.
+			// The push refusal reads the local tip first (OTTR-326), then the merge settle's
+			// OTTR-1226 guard proves the head the machinery set (the target ref and the card
+			// branch tip), then the Done write stamps the mergeHead anchor, then CI watch
+			// pins from the local and origin tips.
 			[store.path, "refs/heads/main"],
+			[store.path, "refs/heads/main"],
+			[store.path, "refs/heads/ott/m"],
 			[store.path, "origin/main"],
 			[store.path, "origin/main"],
 			[store.path, "refs/remotes/origin/main"],
@@ -35396,7 +35400,13 @@ describe("work turn main guard (own project)", () => {
 		run(["checkout", "-q", "main"]);
 		const record = baseRecord();
 		const task = await store.createTask("work please");
-		await store.updateTask(task.id, { stage: "in_progress", branch: "ott/x" });
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			// A second-turn card shape: branch and worktree stamped, so prepare keeps this
+			// branch and the settle's verdict reads it from the run location.
+			worktree: "wt-x",
+		});
 		const loop = holdFollowUps(
 			new Map([[store.name, fakeProject(store)]]),
 			fakeOps(record, {
@@ -35432,7 +35442,13 @@ describe("work turn main guard (own project)", () => {
 		const project = fakeProject(store);
 		project.target = "origin/main";
 		const task = await store.createTask("work please");
-		await store.updateTask(task.id, { stage: "in_progress", branch: "ott/x" });
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			// A second-turn card shape: branch and worktree stamped, so prepare keeps this
+			// branch and the settle's verdict reads it from the run location.
+			worktree: "wt-x",
+		});
 		// A second card already waits in the merge queue: the project must hold it.
 		const merger = await store.createTask("merge other work");
 		await store.updateTask(merger.id, {
@@ -35480,7 +35496,13 @@ describe("work turn main guard (own project)", () => {
 		run(["add", "base.txt"]);
 		const record = baseRecord();
 		const task = await store.createTask("work please");
-		await store.updateTask(task.id, { stage: "in_progress", branch: "ott/x" });
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			// A second-turn card shape: branch and worktree stamped, so prepare keeps this
+			// branch and the settle's verdict reads it from the run location.
+			worktree: "wt-x",
+		});
 		const loop = holdFollowUps(
 			new Map([[store.name, fakeProject(store)]]),
 			fakeOps(record, {
@@ -35498,5 +35520,489 @@ describe("work turn main guard (own project)", () => {
 		expect(after.needsReason).toContain("uncommitted changes");
 		// No forced reset: main keeps the moved tip.
 		expect(await refTip(store.path, "refs/heads/main")).toBe(cardTip);
+	});
+
+	// OTTR-1226 send-back: the guard must run on every guarded work settle — also under
+	// an integrated report, on the card's first turn (loc.branch, not the null claim
+	// snapshot), on a killed run, and after a checkout switch — and the project hold
+	// must cover legacy rows, push retries, and cards that start after the violation.
+	test("an integrated report over an on-card fast-forward still restores main", async () => {
+		const { store, run, base } = await guardRepo();
+		run(["checkout", "-q", "-b", "ott/x"]);
+		writeFileSync(join(store.path, "card.txt"), "card work\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "card work"]);
+		const cardTip = run(["rev-parse", "ott/x"]);
+		run(["checkout", "-q", "main"]);
+		const record = baseRecord();
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+		});
+		const loop = holdFollowUps(
+			new Map([[store.name, fakeProject(store)]]),
+			fakeOps(record, {
+				...realReads(),
+				// The rejection park: isIntegrated false makes the integrated report park
+				// with "Work turns do not merge" — and the guard must still restore main.
+				isIntegrated: async () => false,
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					run(["update-ref", "refs/heads/main", cardTip]);
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "landed",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+
+		expect(await refTip(store.path, "refs/heads/main")).toBe(base);
+		const after = (await store.getTask(task.id))!;
+		expect(after.needsReason).toBe("Work turns do not merge; report ready.");
+		const log = readFileSync(await store.logPath(task.id), "utf8");
+		expect(log).toContain("reset back to");
+	});
+
+	test("a first-turn card restores against the branch its worktree step created", async () => {
+		const { store, run, base } = await guardRepo();
+		const record = baseRecord();
+		const task = await store.createTask("work please");
+		// No updateTask: the claim snapshot holds no branch. prepare creates
+		// ott/<id>-work-please and stamps the row; the verdict must read the location.
+		const fresh = `ott/${task.id.toLowerCase()}-work-please`;
+		run(["checkout", "-q", "-b", fresh]);
+		writeFileSync(join(store.path, "card.txt"), "card work\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "card work"]);
+		const cardTip = run(["rev-parse", fresh]);
+		run(["checkout", "-q", "main"]);
+		const loop = holdFollowUps(
+			new Map([[store.name, fakeProject(store)]]),
+			fakeOps(record, {
+				...realReads(),
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					run(["update-ref", "refs/heads/main", cardTip]);
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "answered",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+
+		expect(await refTip(store.path, "refs/heads/main")).toBe(base);
+		expect(await refTip(store.path, `refs/heads/${fresh}`)).toBe(cardTip);
+		expect((await store.getTask(task.id))!.needsReason).toBeNull();
+	});
+
+	test("a killed run restores an on-card move before the killed settle writes", async () => {
+		const { store, run, base } = await guardRepo();
+		run(["checkout", "-q", "-b", "ott/x"]);
+		writeFileSync(join(store.path, "card.txt"), "card work\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "card work"]);
+		const cardTip = run(["rev-parse", "ott/x"]);
+		run(["checkout", "-q", "main"]);
+		const record = baseRecord();
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+		});
+		const loop = holdFollowUps(
+			new Map([[store.name, fakeProject(store)]]),
+			fakeOps(record, {
+				...realReads(),
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					run(["update-ref", "refs/heads/main", cardTip]);
+					return {
+						pid: 4242,
+						done: Promise.resolve(runResult({ killed: true })),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+
+		expect(await refTip(store.path, "refs/heads/main")).toBe(base);
+		const log = readFileSync(await store.logPath(task.id), "utf8");
+		expect(log).toContain("reset back to");
+	});
+
+	test("a turn that moves main stray and detaches the checkout still parks with the ask", async () => {
+		const { store, run } = await guardRepo();
+		run(["checkout", "-q", "-b", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "stray\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray work"]);
+		const strayTip = run(["rev-parse", "stray"]);
+		run(["checkout", "-q", "main"]);
+		const record = baseRecord();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+		});
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					run(["update-ref", "refs/heads/main", strayTip]);
+					// The checkout switch: HEAD no longer names main, and the guard must
+					// not use that as a skip.
+					run(["checkout", "--detach", "-q"]);
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "answered",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("not on the card branch");
+		expect(await refTip(store.path, "refs/heads/main")).toBe(strayTip);
+	});
+
+	test("a queued merge without a recorded base is denied while a violation is parked", async () => {
+		const { store, run, base } = await guardRepo();
+		run(["checkout", "-q", "-b", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "stray\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray work"]);
+		const strayTip = run(["rev-parse", "stray"]);
+		run(["checkout", "-q", "main"]);
+		const record = baseRecord();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+		});
+		// The legacy row: a queued merge whose work turn predates the guard, so its
+		// main_base is null. The project hold must cover it.
+		const merger = await store.createTask("merge legacy work");
+		await store.updateTask(merger.id, {
+			stage: "merging",
+			branch: "ott/y",
+			worktree: "wt-y",
+		});
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					run(["update-ref", "refs/heads/main", strayTip]);
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "answered",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+
+		await loop.runTurn(store.name, merger.id);
+		const held = (await store.getTask(merger.id))!;
+		expect(held.state).toBe("queued");
+		expect(held.needsReason).toContain("holds merges");
+		expect(held.needsReason).toContain(strayTip.slice(0, 7));
+		expect(base).not.toBeNull();
+	});
+
+	test("a card that starts while a violation is latched does not record the stray tip as its base", async () => {
+		const { store, run } = await guardRepo();
+		run(["checkout", "-q", "-b", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "stray\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray work"]);
+		const strayTip = run(["rev-parse", "stray"]);
+		run(["checkout", "-q", "main"]);
+		const record = baseRecord();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+		});
+		let runs = 0;
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					if (runs === 0) run(["update-ref", "refs/heads/main", strayTip]);
+					runs += 1;
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "answered",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+
+		// The next work turn runs on the unresolved main: its row must not bless the
+		// stray tip, and its settle must not park it for the other card's violation.
+		const next = await store.createTask("more work");
+		await store.updateTask(next.id, {
+			stage: "in_progress",
+			branch: "ott/z",
+			worktree: "wt-z",
+		});
+		await loop.runTurn(store.name, next.id);
+		await flushPromises();
+
+		const after = (await store.getTask(next.id))!;
+		expect(after.mainBase).toBeNull();
+		expect(after.needsReason).toBeNull();
+	});
+
+	test("a push-retry merge on an unpushed main is denied while a violation is parked", async () => {
+		const { store, run, base } = await guardRepo();
+		run(["checkout", "-q", "-b", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "stray\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray work"]);
+		const strayTip = run(["rev-parse", "stray"]);
+		run(["checkout", "-q", "main"]);
+		const record = baseRecord();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		// The push-hold git fact is true, and the queued merge is the shape pushHold
+		// admits (a rebase retry): the main guard must still deny it.
+		project.mainUnpushed = true;
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+		});
+		const merger = await store.createTask("rebase retry merge");
+		await store.updateTask(merger.id, {
+			stage: "merging",
+			branch: "ott/y",
+			worktree: "wt-y",
+			mainBase: base,
+			pushRetries: 1,
+		});
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					run(["update-ref", "refs/heads/main", strayTip]);
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "answered",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+
+		await loop.runTurn(store.name, merger.id);
+		const held = (await store.getTask(merger.id))!;
+		expect(held.state).toBe("queued");
+		expect(held.needsReason).toContain("holds merges");
+	});
+
+	test("a merge settle records only a head the board's machinery provably set", async () => {
+		const { store, run, base } = await guardRepo();
+		// The merging card's branch carries one commit the target does not hold yet.
+		run(["checkout", "-q", "-b", "ott/m"]);
+		writeFileSync(join(store.path, "merge.txt"), "merge work\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "merge work"]);
+		const branchTip = run(["rev-parse", "ott/m"]);
+		run(["checkout", "-q", "main"]);
+		// A stray tip the machinery never set.
+		run(["branch", "stray", "main"]);
+		run(["checkout", "-q", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "stray\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray work"]);
+		const strayTip = run(["rev-parse", "stray"]);
+		run(["checkout", "-q", "main"]);
+		const record = baseRecord();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+
+		const mkMerge = async (mid: string) => {
+			const merge = await store.createTask("merge work");
+			await store.updateTask(merge.id, {
+				stage: "merging",
+				branch: "ott/m",
+				worktree: "wt-m",
+				mainBase: base,
+			});
+			const loop = holdFollowUps(
+				new Map([[store.name, project]]),
+				fakeOps(record, {
+					...realReads(),
+					isIntegrated: async () => true,
+					serverMergePush: async () => ({
+						status: "pushed" as const,
+						output: "",
+					}),
+					startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+						record.runs.push(o);
+						await o.onSession?.("sess-1");
+						run(["update-ref", "refs/heads/main", mid]);
+						return {
+							pid: 4242,
+							done: Promise.resolve(
+								runResult({
+									outcome: {
+										status: "integrated",
+										summary: "landed",
+									} satisfies Outcome,
+								}),
+							),
+							kill: async () => {},
+						};
+					},
+				}),
+			);
+			await loop.runTurn(store.name, merge.id);
+			await flushPromises();
+			return merge;
+		};
+
+		// The machinery's fast-forward landed: the settle records that head.
+		const landed = await mkMerge(branchTip);
+		expect((await store.getTask(landed.id))!.mainBase).toBe(branchTip);
+
+		// A stray tip moved after the push is never recorded as board-owned.
+		const laundered = await store.createTask("merge work again");
+		await store.updateTask(laundered.id, {
+			stage: "merging",
+			branch: "ott/m",
+			worktree: "wt-m",
+			mainBase: branchTip,
+		});
+		const record2 = baseRecord();
+		const loop2 = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record2, {
+				...realReads(),
+				isIntegrated: async () => true,
+				serverMergePush: async () => ({
+					status: "pushed" as const,
+					output: "",
+				}),
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record2.runs.push(o);
+					await o.onSession?.("sess-1");
+					run(["update-ref", "refs/heads/main", strayTip]);
+					return {
+						pid: 4243,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "landed",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		await loop2.runTurn(store.name, laundered.id);
+		await flushPromises();
+
+		expect((await store.getTask(laundered.id))!.mainBase).toBe(branchTip);
+		expect(await refTip(store.path, "refs/heads/main")).toBe(strayTip);
 	});
 });
