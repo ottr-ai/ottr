@@ -337,6 +337,13 @@ export const projectMigrations: readonly PostgresMigration[] = [
 					await db.run(CONVERGE_LEAD_WAIT_SQL, [row.id]);
 		}
 	},
+	// OTTR-1226: the main checkout's target ref tip a guarded work turn recorded at its
+	// start (docs/specs/work-turn-main-guard.md); the settle and the merge claim compare
+	// the live ref against it. Null reads as "no recorded base", the state of every older
+	// row and of cards without a guarded work turn.
+	async (db) => {
+		await db.exec("ALTER TABLE tasks ADD COLUMN main_base text");
+	},
 ];
 
 /** One legacy backlog lead row's convergence write (OTTR-1252): the waiting

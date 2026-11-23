@@ -614,6 +614,12 @@ export interface Task {
 	branch: string | null;
 	/** Commit sha the worktree branched from. */
 	base: string | null;
+	/** OTTR-1226: the main checkout's target ref tip this card's guarded work turn recorded
+	 * at its start, refreshed by the settle to the head a merge left. Null reads as "no
+	 * recorded base" (older rows, cards without a guarded work turn). The settle and the
+	 * merge claim compare the live ref against it: a move whose tip sits on the card branch
+	 * is reset back, anything else holds the project's merges (docs/specs/work-turn-main-guard.md). */
+	mainBase: string | null;
 	/** Absolute worktree path. */
 	worktree: string | null;
 	sessionId: string | null;

@@ -232,6 +232,7 @@ function task(p: Partial<Task> = {}): Task {
 		shots: [],
 		branch: null,
 		base: null,
+		mainBase: null,
 		worktree: null,
 		sessionId: null,
 		summary: null,

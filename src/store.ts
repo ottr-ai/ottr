@@ -374,6 +374,7 @@ interface TaskRow {
 	push_retries: number;
 	branch: string | null;
 	base: string | null;
+	main_base: string | null;
 	worktree: string | null;
 	session_id: string | null;
 	summary: string | null;
@@ -712,6 +713,7 @@ function toListedTask(
 		pushRetries: r.push_retries,
 		branch: r.branch,
 		base: r.base,
+		mainBase: r.main_base,
 		worktree: r.worktree,
 		sessionId: r.session_id,
 		summary: r.summary,
@@ -1155,6 +1157,7 @@ const TASK_COLUMNS: Record<keyof TaskPatch, string> = {
 	pushRetries: "push_retries",
 	branch: "branch",
 	base: "base",
+	mainBase: "main_base",
 	worktree: "worktree",
 	sessionId: "session_id",
 	summary: "summary",
@@ -2917,6 +2920,17 @@ export class ProjectStore {
 				);
 				await ProjectStore.convergeSourceIssues(db, store.queue);
 				await ProjectStore.convergeProposalReasons(db, store.queue);
+				// OTTR-1226: the main checkout's target ref tip a guarded work turn recorded at
+				// its start (docs/specs/work-turn-main-guard.md). The settle and the merge claim
+				// compare the live ref against it. Null reads as "no recorded base", the state of
+				// every older row and of cards without a guarded work turn. ALTER-only after both
+				// CHECK rebuilds, same reason as source_issue above.
+				await ProjectStore.addColumn(
+					db,
+					cols,
+					"main_base",
+					"ALTER TABLE tasks ADD COLUMN main_base TEXT",
+				);
 				// posted_url landed after the first pr_review release: CREATE TABLE IF NOT EXISTS never
 				// updates a live table, so converge additively like the tasks columns above.
 				const prCols = (

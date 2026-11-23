@@ -149,6 +149,8 @@ import {
 	isClean as gitIsClean,
 	PUSH_LANDED_BEFORE_ATTEMPT,
 	pushBranch as pushBranchReal,
+	checkedOutBranch as realCheckedOutBranch,
+	resetBranchTo as realResetBranchTo,
 	checkoutState as realCheckoutState,
 	cleanMergeTree as realCleanMergeTree,
 	commitsAhead as realCommitsAhead,
@@ -35291,5 +35293,210 @@ describe("turn code scanning fallback file", () => {
 		expect(
 			exclude.split("\n").filter((l) => l === `/${CODE_SCAN_ALERTS_FILE}`),
 		).toHaveLength(1);
+	});
+});
+
+// OTTR-1226: the own-project main guard. Only a merge turn moves the main checkout's
+// target ref; a work turn that moves it anyway is undone or holds the project before
+// anything merges (docs/specs/work-turn-main-guard.md). Real git throughout: the
+// verdict's ref read, the containment check and the reset run against a real
+// repository, the way the server wires them.
+describe("work turn main guard (own project)", () => {
+	/** The ref tip the way server.ts's targetSha reads it: rev-parse --verify --quiet
+	 * with the commit peeler, null when the ref does not resolve. */
+	async function refTip(dir: string, ref: string): Promise<string | null> {
+		const r = Bun.spawnSync(
+			["git", "rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
+			{ cwd: dir, stdout: "pipe", stderr: "pipe", env: fixtureGitEnv() },
+		);
+		const out = r.stdout.toString().trim();
+		return r.exitCode === 0 && out !== "" ? out : null;
+	}
+
+	/** The guard's git reads against a real repo: the real checkedOutBranch,
+	 * targetContains and resetBranchTo implementations, and a targetSha that reads the
+	 * repo through refTip. */
+	function realReads(): FixtureOps {
+		return {
+			checkedOutBranch: realCheckedOutBranch,
+			resetBranchTo: realResetBranchTo,
+			targetContains: realTargetContains,
+			targetSha: refTip,
+		};
+	}
+
+	/** A real repository with one base commit on main: the store's own project dir, so
+	 * e.path is the checkout the guard reads. */
+	async function guardRepo(): Promise<{
+		store: ProjectStore;
+		dir: string;
+		run: (args: string[]) => string;
+		base: string;
+	}> {
+		const store = await freshStore();
+		const dir = store.path;
+		const run = (args: string[]): string => {
+			const r = Bun.spawnSync(["git", ...args], {
+				cwd: dir,
+				stdout: "pipe",
+				stderr: "pipe",
+				env: fixtureGitEnv(),
+			});
+			if (r.exitCode !== 0)
+				throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
+			return r.stdout.toString().trim();
+		};
+		run(["init", "-q", "-b", "main"]);
+		run(["config", "user.email", "t@t"]);
+		run(["config", "user.name", "t"]);
+		writeFileSync(join(dir, "base.txt"), "one\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "base"]);
+		return { store, dir, run, base: run(["rev-parse", "main"]) };
+	}
+
+	/** An answered work run whose agent moves refs/heads/main to `tip` mid-run: the
+	 * shared-.git ref write a linked worktree's fast-forward makes. */
+	function movingRun(
+		record: Recorded,
+		run: (args: string[]) => string,
+		tip: string,
+	): Partial<TurnOps> {
+		return {
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				record.runs.push(o);
+				await o.onSession?.("sess-1");
+				run(["update-ref", "refs/heads/main", tip]);
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome: {
+								status: "answered",
+								summary: "did it",
+							} satisfies Outcome,
+						}),
+					),
+					kill: async () => {
+						record.killed = true;
+					},
+				};
+			},
+		};
+	}
+
+	test("a work turn that fast-forwards main onto its own branch restores the recorded ref and logs the event", async () => {
+		const { store, run, base } = await guardRepo();
+		// The card branch: one commit past the base, then main stays checked out.
+		run(["checkout", "-q", "-b", "ott/x"]);
+		writeFileSync(join(store.path, "card.txt"), "card work\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "card work"]);
+		const cardTip = run(["rev-parse", "ott/x"]);
+		run(["checkout", "-q", "main"]);
+		const record = baseRecord();
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, { stage: "in_progress", branch: "ott/x" });
+		const loop = holdFollowUps(
+			new Map([[store.name, fakeProject(store)]]),
+			fakeOps(record, {
+				...realReads(),
+				...movingRun(record, run, cardTip),
+			}),
+		);
+
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+
+		// Main returned to the recorded ref; the card branch keeps every commit.
+		expect(await refTip(store.path, "refs/heads/main")).toBe(base);
+		expect(await refTip(store.path, "refs/heads/ott/x")).toBe(cardTip);
+		const after = (await store.getTask(task.id))!;
+		expect(after.needsReason).toBeNull();
+		// The card got the event line.
+		const log = readFileSync(await store.logPath(task.id), "utf8");
+		expect(log).toContain("main moved during the work turn");
+		expect(log).toContain("reset back to");
+	});
+
+	test("a work turn that moves main off the card branch parks with a question and holds the project's merges", async () => {
+		const { store, run, base } = await guardRepo();
+		// A stray branch main will be moved to: its commit sits on no card branch.
+		run(["checkout", "-q", "-b", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "stray\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray work"]);
+		const strayTip = run(["rev-parse", "stray"]);
+		run(["checkout", "-q", "main"]);
+		const record = baseRecord();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, { stage: "in_progress", branch: "ott/x" });
+		// A second card already waits in the merge queue: the project must hold it.
+		const merger = await store.createTask("merge other work");
+		await store.updateTask(merger.id, {
+			stage: "merging",
+			branch: "ott/y",
+			mainBase: base,
+		});
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				...movingRun(record, run, strayTip),
+			}),
+		);
+
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("not on the card branch");
+		expect(after.needsReason).toContain(strayTip.slice(0, 7));
+		// No forced reset: main stays where the turn left it.
+		expect(await refTip(store.path, "refs/heads/main")).toBe(strayTip);
+
+		// The project holds: the queued merge is denied at claim with the same question.
+		await loop.runTurn(store.name, merger.id);
+		const held = (await store.getTask(merger.id))!;
+		expect(held.state).toBe("queued");
+		expect(held.needsReason).toContain("not on the card branch");
+	});
+
+	test("a reset that refuses over uncommitted main-checkout changes parks with the refusal question", async () => {
+		const { store, run } = await guardRepo();
+		// The card commit changes a tracked file, then main stays checked out.
+		run(["checkout", "-q", "-b", "ott/x"]);
+		writeFileSync(join(store.path, "base.txt"), "card work\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "card work"]);
+		const cardTip = run(["rev-parse", "ott/x"]);
+		run(["checkout", "-q", "main"]);
+		// The main checkout holds the same file staged: reset --keep refuses an entry
+		// the reset would overwrite, and the board must not force the reset.
+		writeFileSync(join(store.path, "base.txt"), "dirty local edit\n");
+		run(["add", "base.txt"]);
+		const record = baseRecord();
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, { stage: "in_progress", branch: "ott/x" });
+		const loop = holdFollowUps(
+			new Map([[store.name, fakeProject(store)]]),
+			fakeOps(record, {
+				...realReads(),
+				...movingRun(record, run, cardTip),
+			}),
+		);
+
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("refused");
+		expect(after.needsReason).toContain("uncommitted changes");
+		// No forced reset: main keeps the moved tip.
+		expect(await refTip(store.path, "refs/heads/main")).toBe(cardTip);
 	});
 });

@@ -1065,6 +1065,7 @@ describe("handoffMarkdown research report", () => {
 		title: "Research question",
 		prompt: "ask it",
 		proposalSummary: null,
+		mainBase: null,
 		stage: "done" as const,
 		state: "idle" as const,
 		needsReason: null,

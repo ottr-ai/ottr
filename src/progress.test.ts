@@ -10,6 +10,7 @@ function done(id: string, project: string, commits: number | null): Task {
 		prompt: "",
 		proposalSummary: null,
 		kind: "work",
+		mainBase: null,
 		stage: "done",
 		state: "idle",
 		needsReason: null,
