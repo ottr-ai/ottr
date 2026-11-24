@@ -34,13 +34,16 @@ main checkout from work turns; the operator reset main by hand both times.
     old text) and the tip is latched as an unresolved project violation.
 - Before a merge turn starts (at claim time, git reads outside the store claim
   transaction), two holds run in order:
-  1. The project latch: a parked ask (reason starts with the ask prefix — durable,
-     survives a restart) or the in-memory stray-tip map marks an unresolved tip. While
-     the live tip still matches, every queued merge of the project denies with the
-     hold question, whatever its own recorded base is (a card whose work turn ran
-     after the violation, or a legacy row without a base, must not inherit the
-     violation). When main moved off the latched tip, the user resolved it and the
-     hold lifts.
+  1. The project latch: the unresolved tip the guard latched lives in the project
+     settings kv (`getMainHoldTip`, the same board-internal mark pattern as the
+     board-check key), so it survives replies, cancellations, and restarts. While the
+     live tip still matches the latched one, every queued merge of the project denies
+     with the hold question, whatever its own recorded base is (a card whose work turn
+     ran after the violation, or a legacy row without a base, must not inherit the
+     violation). When main moved off the latched tip, the user resolved it: the latch
+     clears and the hold lifts. Park reasons are never parsed; the dispatch that
+     records a work turn's base checks the same latch and keeps the row's older base
+     while it holds.
   2. The card's own recorded base, compared under the same discounts as the settle:
      the head the board's own merge machinery left (in-memory) and the origin tracking
      ref. A moved tip on the card branch resets back, is logged, and the claim
@@ -49,12 +52,15 @@ main checkout from work turns; the operator reset main by hand both times.
      them, so a push-retry merge cannot start over an unexplained advance. The settle
      refreshed the merging card's base to the head its merge left, so a re-merge reads
      unmoved.
-- The merge settle refreshes the card's recorded base only when the board provably set
-  the head: the live target ref equals the card branch tip (the fast-forward landed)
-  or a hold-mismatch reset just pinned it. A live head matching neither is a
-  concurrent work turn's advance; recording it would launder that advance into a
-  board-owned head, so the refresh skips and the stale base keeps the next guard
-  honest.
+- The merge settle records the head into the cross-project discount map and the card's
+  recorded base only when the board provably set it: the hold-mismatch reset counts
+  only when it actually landed (`resetTip` — the mismatch flag alone is set before the
+  reset and kept when it refused), the fast-forward only when the target ref sits at
+  the card branch tip, and a rebased target when it sits at the origin tip (the rebase
+  recovery moves main onto origin without moving the card branch further). A live head
+  matching none of these is a concurrent work turn's advance; recording it would
+  launder that advance into a board-owned head, so both writes skip and the stale base
+  keeps the next guard honest.
 
 The user question names the moved tip, the card branch, and the recorded value, and
 asks the user to reset the main checkout back or resolve the commit, then reply.
@@ -64,18 +70,20 @@ asks the user to reset the main checkout back or resolve the commit, then reply.
 New nullable task column `main_base` (TEXT). Null reads as "no recorded base": rows
 from older builds, cards that never ran a guarded work turn, and release, review, and
 other non-work cards. Only the guarded work turn dispatch writes it from the recorded
-tip, and only the merge settle refreshes it to a head the board provably set. The
-unresolved-violation latch lives in the parked ask reasons (tracked state) plus an
-in-process map as the fast path; no schema beyond `main_base`.
+tip (skipped while the latch holds the tip), and only the merge settle refreshes it to
+a head the board provably set. The unresolved-violation latch is the project settings
+kv row `main-hold` (tracked state; the cleared state is the JSON null value, so no
+settings row is ever deleted). Park reasons are display text only.
 
 ## Boundaries and error cases
 
 - Gitless projects and unreadable refs are skipped (nothing provable to compare).
 - A cancelled card never claims; a reset that already ran for a claim that then fails
-  is harmless (it restores the recorded value).
-- A work turn that runs while another card's violation is latched keeps its own row
-  base (the dispatch skips the write), its settle re-asks, and its merge claim is
-  denied by the latch until the user resolves main.
+  is harmless (it restores the recorded value). Cancelling the violating card does not
+  lift the latch: main itself is still unresolved.
+- A work turn that runs while a violation is latched keeps its own row base (the
+  dispatch skips the write), its settle re-asks, and its merge claim is denied by the
+  latch until the user resolves main.
 - A failed push leaves main at the board's own merged head: the settle refreshed the
   merging card's base, and the in-memory or origin discounts cover other cards, so the
   push-hold flow behaves as before.
@@ -102,6 +110,8 @@ in-process map as the fast path; no schema beyond `main_base`.
 9. A work turn that starts or resumes while a violation is latched does not record the
    latched tip as its new base.
 10. A merge settle never records a head the board's machinery did not provably set.
+11. The latch survives a reply that clears the parked ask and the cancellation of the
+    violating card; resetting main to a trusted commit lifts it on the next claim.
 
 ## Non-goals
 

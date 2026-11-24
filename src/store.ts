@@ -3531,6 +3531,52 @@ export class ProjectStore {
 		});
 	}
 
+	/** OTTR-1226: the unresolved stray tip the work-turn main guard latched for this
+	 * project's main checkout, else null. Stored in the project settings kv like
+	 * board-check (a board-internal mark the Settings route never edits), so the hold
+	 * survives replies, cancellations, and restarts. The cleared state is the JSON null
+	 * value written by clearMainHoldTip — a settings row is never deleted.
+	 * docs/specs/work-turn-main-guard.md. */
+	async getMainHoldTip(): Promise<string | null> {
+		return this.queue.run(async () => {
+			const row = await this.db
+				.query<{ value: string }, []>(
+					"SELECT value FROM settings WHERE key = 'main-hold'",
+				)
+				.get();
+			if (row === null) return null;
+			const parsed: unknown = JSON.parse(row.value);
+			if (typeof parsed === "string" && parsed !== "") return parsed;
+			if (
+				typeof parsed === "object" &&
+				parsed !== null &&
+				"tip" in parsed &&
+				typeof parsed.tip === "string" &&
+				parsed.tip !== ""
+			)
+				return parsed.tip;
+			return null;
+		});
+	}
+
+	async setMainHoldTip(tip: string, at: number): Promise<void> {
+		return this.queue.run(async () => {
+			await this.db.run(
+				"INSERT INTO settings (key, value) VALUES ('main-hold', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+				[JSON.stringify({ tip, at })],
+			);
+		});
+	}
+
+	async clearMainHoldTip(): Promise<void> {
+		return this.queue.run(async () => {
+			await this.db.run(
+				"INSERT INTO settings (key, value) VALUES ('main-hold', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+				["null"],
+			);
+		});
+	}
+
 	/** Pids of turns that never ended: the orphan scan must not kill live processes. */
 	async runningPids(): Promise<number[]> {
 		return this.queue.run(async () => {

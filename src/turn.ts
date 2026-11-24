@@ -637,9 +637,9 @@ function localTargetBranch(target: string | null | undefined): string | null {
 	return name === "" ? null : name;
 }
 
-/** OTTR-1226: every main-guard ask starts with this prefix, so the merge claim can find
- * an unresolved violation on any parked card of the project by the reason alone (the
- * durable, restart-safe latch; the in-memory map is only the fast path). */
+/** OTTR-1226: every main-guard ask starts with this prefix, so the reasons read alike.
+ * The machinery never parses them: the unresolved tip it acts on lives in the project
+ * settings kv (getMainHoldTip), which survives replies, cancellations, and restarts. */
 const MAIN_ASK_PREFIX = "Main moved to ";
 
 /** OTTR-1226: what the main checkout's target ref did since `base`. "none" when the ref
@@ -2024,6 +2024,9 @@ type TurnSettle = {
 	holdReason: string | null;
 	/** OTTR-766: a merge-hold park deferred until the work check passed (planMergeHolds). */
 	holdPark: Next | null;
+	/** OTTR-1226: the audited tip a hold-mismatch reset actually landed (null when the
+	 * reset never ran or refused); the ownership proof of the settle's base refresh. */
+	resetTip: string | null;
 	// checks
 	workCard: boolean;
 	reviewFindings: RecordedFinding[];
@@ -2097,11 +2100,6 @@ export function createTurnLoop(
 	// whose own merge turn is in flight: merges of other projects run concurrently with
 	// this project's work turns by design.
 	const boardPushedHeads = new Map<string, string>();
-	// OTTR-1226: the stray tips the main guard saw and could not explain (no card branch
-	// owns them, no board merge recorded them). The fast, in-process half of the project
-	// hold; the durable half is the parked ask reasons the merge claim scans for
-	// (MAIN_ASK_PREFIX), so a restart keeps holding merges while main sits unresolved.
-	const strayMainTips = new Map<string, string>();
 	// OTTR-763: the ambiguous cross-checkout changes the guard saw (no card parked):
 	// the bell shows one notice per change, deduped by the change key, bounded and
 	// expiring. The state response reads them through checkoutNotices().
@@ -4701,25 +4699,16 @@ export function createTurnLoop(
 					.targetSha(e.path, `refs/heads/${claimBranch}`)
 					.catch(() => null);
 				if (tip !== null) {
-					const latched = strayMainTips.get(name);
-					const parkedAsk = (await store.listTasks()).find(
-						(t) =>
-							t.cancelledAt === null &&
-							t.needsReason !== null &&
-							t.needsReason.startsWith(MAIN_ASK_PREFIX),
-					);
-					const latchedTip =
-						latched ??
-						(parkedAsk !== undefined &&
-						(parkedAsk.needsReason ?? "").includes(tip.slice(0, 7))
-							? tip
-							: null);
-					if (latchedTip !== null) {
-						if (tip === latchedTip) {
+					// OTTR-1226: the tracked latch (project settings kv) holds across
+					// replies, cancellations, and restarts; main moving off the latched
+					// tip is the user's resolution and lifts the hold.
+					const latched = await store.getMainHoldTip();
+					if (latched !== null) {
+						if (tip === latched) {
 							mainHoldReason = mainHeldAsk(tip, pre.branch);
 							mainHoldBase = pre.mainBase;
 						} else {
-							strayMainTips.delete(name);
+							await store.clearMainHoldTip();
 						}
 					}
 					if (mainHoldReason === null && pre.mainBase !== null) {
@@ -4745,7 +4734,7 @@ export function createTurnLoop(
 									`! main moved after the work turn to ${move.tip.slice(0, 7)} (on ${pre.branch}); reset back to ${pre.mainBase.slice(0, 7)} before the merge`,
 								);
 							else {
-								strayMainTips.set(name, move.tip);
+								await store.setMainHoldTip(move.tip, Date.now());
 								mainHoldReason = mainResetRefusedAsk(
 									move.tip,
 									pre.branch,
@@ -4754,7 +4743,7 @@ export function createTurnLoop(
 								mainHoldBase = pre.mainBase;
 							}
 						} else if (move.kind === "stray") {
-							strayMainTips.set(name, move.tip);
+							await store.setMainHoldTip(move.tip, Date.now());
 							mainHoldReason = mainMovedAsk(move.tip, pre.branch, pre.mainBase);
 							mainHoldBase = pre.mainBase;
 						}
@@ -6996,8 +6985,12 @@ export function createTurnLoop(
 			mx.mainBefore = await ops
 				.targetSha(e.path, `refs/heads/${guardBranch}`)
 				.catch(() => null);
-			if (mx.mainBefore !== null && strayMainTips.get(name) !== mx.mainBefore)
+			const latched =
+				mx.mainBefore === null ? null : await store.getMainHoldTip();
+			if (mx.mainBefore !== null && latched !== mx.mainBefore) {
+				if (latched !== null) await store.clearMainHoldTip();
 				await store.updateTask(id, { mainBase: mx.mainBefore });
+			}
 		}
 		// The work or merge run resolves its model from the default role, also when the card
 		// or session names its own model (docs/specs/hosted-mode.md section 4). It is the
@@ -7342,6 +7335,11 @@ export function createTurnLoop(
 			keptFiles: undefined,
 			holdReason: null,
 			holdPark: null,
+			// OTTR-1226: the audited tip a hold-mismatch reset actually moved the target
+			// ref to (parkHeldMismatch); the merge settle's base refresh trusts only this,
+			// not the mismatch flag alone, which parkHeldMismatch sets before the reset
+			// and keeps when the reset failed.
+			resetTip: null,
 			workCard: false,
 			reviewFindings: [],
 			checkWillRun: false,
@@ -8999,6 +8997,10 @@ export function createTurnLoop(
 			(await ops
 				.resetBranchTo(st.e.path, branch, auditedTip)
 				.catch(() => false));
+		// OTTR-1226: only a reset that landed pins the audited tip; the merge settle's base
+		// refresh uses this, not the mismatch flag alone (parkHeldMismatch sets that before
+		// the reset and keeps it when the reset refused).
+		if (reset) st.resetTip = auditedTip;
 		if (!reset)
 			await st.log(
 				"! merge-hold park kept the held patches on the local target branch; resolve it by hand before any merge",
@@ -9757,13 +9759,8 @@ export function createTurnLoop(
 	/** OTTR-708: records the head the merge machinery left in the project's main checkout,
 	 * so the checkout guard of a concurrent work turn in another project discounts the
 	 * board's own advance. Merge turns only; the interview, grill, and release variants
-	 * touch no merge machinery.
-	 * OTTR-1226: the row's recorded base refreshes to the head the board's own machinery
-	 * provably set — the live target ref only when it equals the card branch tip (the
-	 * fast-forward landed) or a hold-mismatch reset just pinned it. A live head that
-	 * matches neither is a concurrent work turn's advance (it moved main after the push,
-	 * before this settle): recording it would launder the advance into a board-owned
-	 * head, so the refresh skips and the stale base keeps the next guard honest. */
+	 * touch no merge machinery. OTTR-1226 gates the recording (and the row's recorded
+	 * base) on ownership — see the proof inside. */
 	async function recordBoardPushedHead(st: TurnSettle): Promise<void> {
 		if (
 			st.kind !== "merge" ||
@@ -9774,29 +9771,46 @@ export function createTurnLoop(
 			return;
 		const s = await ops.checkoutState(st.e.path).catch(() => null);
 		if (s === null || s.head === null) return;
-		boardPushedHeads.set(st.name, s.head);
 		const branch = localTargetBranch(st.header.target);
 		if (branch === null) return;
 		const targetTip = await ops
 			.targetSha(st.e.path, `refs/heads/${branch}`)
 			.catch(() => null);
 		if (targetTip === null) return;
+		// OTTR-1226: record only a head the board's machinery provably set. The
+		// hold-mismatch reset counts only when it actually landed (resetTip — the
+		// mismatch flag is set before the reset and kept when it refused), the
+		// fast-forward only when the target ref sits at the card branch tip, and a
+		// rebased target when it sits at the origin tip (the rebase recovery moves main
+		// onto origin without moving the card branch further). A live head matching none
+		// of these is a concurrent work turn's advance: recording it in boardPushedHeads
+		// or main_base would launder that advance into a board-owned head, so both
+		// writes skip and the stale base keeps the guards honest.
 		const cardBranch = st.loc.special
 			? (st.task.branch ?? null)
 			: st.loc.branch;
-		const branchTip =
-			st.holdMismatch !== null
-				? targetTip
-				: cardBranch === null || cardBranch === ""
+		let owned =
+			st.holdMismatch !== null &&
+			st.resetTip !== null &&
+			targetTip === st.resetTip;
+		if (!owned && st.holdMismatch === null) {
+			const branchTip =
+				cardBranch === null || cardBranch === ""
 					? null
 					: await ops
 							.targetSha(st.e.path, `refs/heads/${cardBranch}`)
 							.catch(() => null);
-		if (
-			st.holdMismatch !== null ||
-			(branchTip !== null && branchTip === targetTip)
-		)
-			await st.store.updateTask(st.id, { mainBase: targetTip });
+			owned = branchTip !== null && branchTip === targetTip;
+			if (!owned) {
+				const originTip = await ops
+					.targetSha(st.e.path, `refs/remotes/origin/${branch}`)
+					.catch(() => null);
+				owned = originTip !== null && originTip === targetTip;
+			}
+		}
+		if (!owned) return;
+		boardPushedHeads.set(st.name, s.head);
+		await st.store.updateTask(st.id, { mainBase: targetTip });
 	}
 
 	/** OTTR-1226: the settle side of the work turn's main guard, shared by the normal
@@ -9837,10 +9851,10 @@ export function createTurnLoop(
 				);
 				return null;
 			}
-			strayMainTips.set(st.name, move.tip);
+			await st.store.setMainHoldTip(move.tip, Date.now());
 			return mainResetRefusedAsk(move.tip, cardBranch, base);
 		}
-		strayMainTips.set(st.name, move.tip);
+		await st.store.setMainHoldTip(move.tip, Date.now());
 		return mainMovedAsk(move.tip, cardBranch, base);
 	}
 
