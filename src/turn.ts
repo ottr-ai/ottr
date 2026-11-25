@@ -6991,18 +6991,20 @@ export function createTurnLoop(
 			mx.mainBefore = await ops
 				.targetSha(e.path, `refs/heads/${guardBranch}`)
 				.catch(() => null);
-			// OTTR-1226 send-back 3: while the latch holds the tip, that tip is no
-			// trusted comparison base — a user who restores main during this turn would
-			// otherwise be reset back to the unresolved tip at the settle. Disarm the
-			// guard for the turn and leave the row's older base; the latch holds merges
-			// and the settle re-asks on its own.
+			// OTTR-1226: while the latch holds the live tip, that tip is no trusted
+			// comparison base — disarm the guard for the turn and leave the row's older
+			// base; the latch holds merges and the settle re-asks on its own. When main
+			// moved OFF the latched tip (the user resolved it), the fresh tip is a
+			// trusted baseline again: clear the latch, record it, and keep the guard
+			// armed (OTTR-1226 send-back 4).
 			const latched =
 				mx.mainBefore === null ? null : await store.getMainHoldTip();
-			if (latched !== null) {
-				if (latched !== mx.mainBefore) await store.clearMainHoldTip();
+			if (latched !== null && latched === mx.mainBefore) {
 				mx.mainBefore = null;
-			} else if (mx.mainBefore !== null) {
-				await store.updateTask(id, { mainBase: mx.mainBefore });
+			} else {
+				if (latched !== null) await store.clearMainHoldTip();
+				if (mx.mainBefore !== null)
+					await store.updateTask(id, { mainBase: mx.mainBefore });
 			}
 		}
 		// The work or merge run resolves its model from the default role, also when the card
@@ -8020,40 +8022,54 @@ export function createTurnLoop(
 		| { status: "pushed"; output: string }
 		| { status: "failed" | "rejected"; error: string; output?: string }
 	> {
-		return st.refused !== null
-			? Promise.resolve({
+		if (st.refused !== null)
+			return { status: "failed" as const, error: st.refused };
+		// OTTR-1226 send-back 4: the project hold guards the active merge too. A latch on
+		// the live target tip means the tip is unexplained — a concurrent work turn's
+		// advance that this merge would otherwise publish. Refuse the push: the settle
+		// parks the card, and the latch stays until main is resolved.
+		const latched = await st.store.getMainHoldTip();
+		if (latched !== null) {
+			const short = st.header.target.startsWith("origin/")
+				? st.header.target.slice("origin/".length)
+				: st.header.target;
+			const tip = await ops
+				.targetSha(st.e.path, `refs/heads/${short}`)
+				.catch(() => null);
+			if (tip === latched) {
+				await st.log(`! ${mainHeldAsk(latched, st.task.branch)}`);
+				return {
 					status: "failed" as const,
-					error: st.refused,
-				})
-			: ops
-					.serverMergePush(
-						st.e.path,
-						st.loc.wt,
-						st.header.target,
-						st.task.branch ?? "",
-						st.holdTip,
-						st.header.settings.originUrl,
-						// The board's own fast-forward integrates only a merged-verdict turn: a
-						// needs_you or ask-paused report must not publish its branch (OTTR-987).
-						st.result.outcome?.status === "integrated",
-					)
-					.then(async (p) =>
-						(p.status === "failed" || p.status === "rejected") &&
-						typeof st.header.settings.originUrl === "string" &&
-						st.header.settings.originUrl !== ""
-							? {
-									...p,
-									error: await withAuthHint(
-										st.header.settings.originUrl,
-										p.error,
-									),
-								}
-							: p,
-					)
-					.catch((err: unknown) => ({
-						status: "failed" as const,
-						error: errmsg(err),
-					}));
+					error: `main sits at the latched unresolved tip ${latched.slice(0, 7)}; resolve main before this merge can push`,
+				};
+			}
+		}
+		return ops
+			.serverMergePush(
+				st.e.path,
+				st.loc.wt,
+				st.header.target,
+				st.task.branch ?? "",
+				st.holdTip,
+				st.header.settings.originUrl,
+				// The board's own fast-forward integrates only a merged-verdict turn: a
+				// needs_you or ask-paused report must not publish its branch (OTTR-987).
+				st.result.outcome?.status === "integrated",
+			)
+			.then(async (p) =>
+				(p.status === "failed" || p.status === "rejected") &&
+				typeof st.header.settings.originUrl === "string" &&
+				st.header.settings.originUrl !== ""
+					? {
+							...p,
+							error: await withAuthHint(st.header.settings.originUrl, p.error),
+						}
+					: p,
+			)
+			.catch((err: unknown) => ({
+				status: "failed" as const,
+				error: errmsg(err),
+			}));
 	}
 
 	/** A cancel owns the card after an await, even when its kept path clears cancelledAt. */
@@ -9651,6 +9667,10 @@ export function createTurnLoop(
 		st.resetTip = await ops
 			.targetSha(st.e.path, `refs/heads/${branch}`)
 			.catch(() => null);
+		// OTTR-1226 send-back 4: record the recovery landing at once, so a concurrent work
+		// turn's settle during the gates window discounts the replayed tip instead of
+		// latching it as stray (recordBoardPushedHead re-records after the push).
+		if (st.resetTip !== null) boardPushedHeads.set(st.name, st.resetTip);
 		return await runRebaseGates(st, branch, retries, ruleHint, next);
 	}
 

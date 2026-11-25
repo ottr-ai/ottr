@@ -36511,4 +36511,249 @@ describe("work turn main guard (own project)", () => {
 		expect(await store.getMainHoldTip()).toBe(strayTip);
 		expect(base).not.toBeNull();
 	});
+
+	// OTTR-1226 send-back 4: the active merge obeys the project hold, a resolved latch
+	// preserves the trusted baseline with the guard armed, and the in-flight merger's
+	// rebase tip discounts concurrent honest work.
+	test("an active merge refuses to push while main sits at the latched tip", async () => {
+		const { store, run, base } = await guardRepo();
+		run(["checkout", "-q", "-b", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "stray\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray work"]);
+		const strayTip = run(["rev-parse", "stray"]);
+		run(["checkout", "-q", "main"]);
+		const record = baseRecord();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const merger = await store.createTask("merge work");
+		await store.updateTask(merger.id, {
+			stage: "merging",
+			branch: "ott/m",
+			worktree: "wt-m",
+			mainBase: base,
+		});
+		let pushCalls = 0;
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				isIntegrated: async () => true,
+				serverMergePush: async () => {
+					pushCalls += 1;
+					return { status: "pushed" as const, output: "" };
+				},
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					// The concurrent work turn's latch lands while the merger runs: main
+					// moves to the stray tip and the hold latches it.
+					run(["update-ref", "refs/heads/main", strayTip]);
+					await store.setMainHoldTip(strayTip, Date.now());
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "landed",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+
+		await loop.runTurn(store.name, merger.id);
+		await flushPromises();
+
+		// The push never ran: the latch refused it, and the card parks with the hold.
+		expect(pushCalls).toBe(0);
+		const after = (await store.getTask(merger.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("latched unresolved tip");
+		expect(await store.getMainHoldTip()).toBe(strayTip);
+		expect(base).not.toBeNull();
+	});
+
+	test("a resolved latch keeps the fresh turn's baseline with the guard armed", async () => {
+		const { store, run, base } = await guardRepo();
+		run(["checkout", "-q", "-b", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "stray\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray work"]);
+		const strayTip = run(["rev-parse", "stray"]);
+		run(["checkout", "-q", "main"]);
+		run(["checkout", "-q", "-b", "stray2"]);
+		writeFileSync(join(store.path, "stray2.txt"), "stray two\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray two"]);
+		const stray2Tip = run(["rev-parse", "stray2"]);
+		run(["checkout", "-q", "main"]);
+		const record = baseRecord();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+		});
+		let runs = 0;
+		let movedTo: string | null = null;
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					if (runs === 0) run(["update-ref", "refs/heads/main", strayTip]);
+					if (movedTo !== null)
+						run(["update-ref", "refs/heads/main", movedTo]);
+					runs += 1;
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "answered",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+		expect(await store.getMainHoldTip()).toBe(strayTip);
+
+		// The user restores main to the trusted base; the fresh turn keeps that
+		// baseline, clears the latch, and its guard stays armed.
+		run(["update-ref", "refs/heads/main", base]);
+		const next = await store.createTask("work more");
+		await store.updateTask(next.id, {
+			stage: "in_progress",
+			branch: "ott/z",
+			worktree: "wt-z",
+		});
+		movedTo = stray2Tip;
+		await loop.runTurn(store.name, next.id);
+		await flushPromises();
+
+		const after = (await store.getTask(next.id))!;
+		expect(after.mainBase).toBe(base);
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("not on the card branch");
+		expect(await store.getMainHoldTip()).toBe(stray2Tip);
+	});
+
+	test("an in-flight merger's rebase tip discounts concurrent honest work", async () => {
+		const record = baseRecord();
+		const store = await freshStore();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		await store.setSettings({ originUrl: "https://github.com/x/y" });
+		let mainTip = "rejected9";
+		const perRef = async (_p: string, ref: string): Promise<string | null> => {
+			if (ref === "refs/heads/main") return mainTip;
+			if (ref === "refs/remotes/origin/main") return "origin9";
+			if (ref === "refs/heads/ott/m") return "branch9";
+			return null;
+		};
+		const gates = Promise.withResolvers<{ ok: boolean; output: string }>();
+		const workDone = Promise.withResolvers<RunResult>();
+		let pushes = 0;
+		const work = await store.createTask("work please");
+		await store.updateTask(work.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+			mainBase: "rejected9",
+		});
+		const merger = await store.createTask("merge work");
+		await store.updateTask(merger.id, {
+			stage: "merging",
+			branch: "ott/m",
+			worktree: "wt-m",
+			mainBase: "rejected9",
+		});
+		let runs = 0;
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				targetSha: perRef,
+				fetchOriginBranch: async () => null,
+				rebaseTargetBranch: async () => {
+					// The recovery replays the target's local commits onto the fetched tip.
+					mainTip = "rebase9";
+					return { ok: true as const };
+				},
+				runMergeGates: async () => await gates.promise,
+				serverMergePush: async () => {
+					pushes += 1;
+					return pushes === 1
+						? {
+								status: "rejected" as const,
+								error: "! [rejected] main -> main (non-fast-forward)",
+							}
+						: { status: "pushed" as const, output: "" };
+				},
+				isIntegrated: async () => true,
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					runs += 1;
+					if (runs === 1) {
+						// The work turn suspends: its settle runs after the merger's rebase.
+						return {
+							pid: 4242,
+							done: workDone.promise,
+							kill: async () => {},
+						};
+					}
+					return {
+						pid: 4243,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "landed",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		const workTurn = loop.runTurn(store.name, work.id);
+		const mergerTurn = loop.runTurn(store.name, merger.id);
+		await flushPromises();
+
+		// The merger's recovery landed the replayed tip mid-run; the suspended work
+		// turn settles against it now. The recovery landing discounts it: no park,
+		// no latch, and the recorded base stays the work turn's own trusted one.
+		workDone.resolve(
+			runResult({
+				outcome: { status: "answered", summary: "did it" } satisfies Outcome,
+			}),
+		);
+		await flushPromises();
+		const workAfter = (await store.getTask(work.id))!;
+		expect(workAfter.state).not.toBe("needs_you");
+		expect(await store.getMainHoldTip()).toBeNull();
+
+		gates.resolve({ ok: true, output: "" });
+		await flushPromises();
+		await Promise.allSettled([workTurn, mergerTurn]);
+		const mergeAfter = (await store.getTask(merger.id))!;
+		expect(mergeAfter.mainBase).toBe("rebase9");
+		expect(mergeAfter.stage).toBe("done");
+	});
 });

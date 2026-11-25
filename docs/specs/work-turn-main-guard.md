@@ -46,12 +46,19 @@ main checkout from work turns; the operator reset main by hand both times.
      with the hold question, whatever its own recorded base is (a card whose work turn
      ran after the violation, or a legacy row without a base, must not inherit the
      violation). When main moved off the latched tip, the user resolved it: the latch
-     clears and the hold lifts. Park reasons are never parsed; the dispatch that
-     records a work turn's base checks the same latch and keeps the row's older base
-     while it holds.
+     clears and the hold lifts. The active merge obeys the latch too: `serverPush`
+     refuses to push while the live target tip equals the latched one, so an in-flight
+     merger cannot publish a concurrent work turn's advance; the settle parks the card
+     with the hold and the latch stays until main is resolved. Park reasons are never
+     parsed; the dispatch that records a work turn's base checks the same latch:
+     while it holds the live tip, the guard disarms for the turn and the row keeps its
+     older base; when main moved off the latched tip, the fresh tip is a trusted
+     baseline again — the latch clears, the base is recorded, and the guard stays
+     armed.
   2. The card's own recorded base, compared under the same discounts as the settle:
-     the head the board's own merge machinery left (in-memory) and the origin tracking
-     ref. A moved tip on the card branch resets back, is logged, and the claim
+     the head the board's own merge machinery left — the cross-project discount map,
+     which the recovery stamps the moment it lands, plus the origin tracking ref. A
+     moved tip on the card branch resets back, is logged, and the claim
      proceeds; anything else latches and denies with the question. `mainUnpushed` is
      no skip: it proves only that main has local-only commits, not that the board made
      them, so a push-retry merge cannot start over an unexplained advance. The settle
@@ -62,7 +69,9 @@ main checkout from work turns; the operator reset main by hand both times.
   target ref — the hold-mismatch reset (`resetTip` is stamped only when `resetBranchTo`
   landed; the mismatch flag alone is set before the reset and kept when it refused) or
   the automatic rebase recovery (which replays the target's local commits onto the
-  fetched tip, landing at a head that matches neither origin nor the card branch) —
+  fetched tip, landing at a head that matches neither origin nor the card branch; the
+  landing is recorded at once, so concurrent honest work during the gates window
+  discounts it) —
   the fast-forward only when the target ref sits at the card branch tip, and a target
   at the origin tip (the canonical pushed state). A live head matching none of these is
   a concurrent work turn's advance; recording it would launder that advance into a
