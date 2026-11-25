@@ -659,12 +659,13 @@ async function mainMoveVerdict(
 	branch: string,
 	base: string,
 	cardBranch: string | null,
-	discount: string | null,
+	discounts: readonly (string | null | undefined)[],
 ): Promise<MainMoveVerdict> {
 	const now = await ops
 		.targetSha(mainPath, `refs/heads/${branch}`)
 		.catch(() => null);
-	if (now === null || now === base || now === discount) return { kind: "none" };
+	if (now === null || now === base || discounts.includes(now))
+		return { kind: "none" };
 	const onCard =
 		cardBranch !== null &&
 		cardBranch !== "" &&
@@ -2024,8 +2025,11 @@ type TurnSettle = {
 	holdReason: string | null;
 	/** OTTR-766: a merge-hold park deferred until the work check passed (planMergeHolds). */
 	holdPark: Next | null;
-	/** OTTR-1226: the audited tip a hold-mismatch reset actually landed (null when the
-	 * reset never ran or refused); the ownership proof of the settle's base refresh. */
+	/** OTTR-1226: the tip a recovery of the merge machinery actually landed on the local
+	 * target branch — the hold-mismatch reset (resetBranchTo in parkHeldMismatch) and the
+	 * automatic rebase recovery (after rebaseTargetBranch converges). Null when neither
+	 * ran or both failed; the merge settle's ownership proof compares the live target
+	 * ref against it. */
 	resetTip: string | null;
 	// checks
 	workCard: boolean;
@@ -4718,10 +4722,12 @@ export function createTurnLoop(
 							claimBranch,
 							pre.mainBase,
 							pre.branch,
-							boardPushedHeads.get(name) ??
-								(await ops
+							[
+								boardPushedHeads.get(name),
+								await ops
 									.targetSha(e.path, `refs/remotes/origin/${claimBranch}`)
-									.catch(() => null)),
+									.catch(() => null),
+							],
 						);
 						if (move.kind === "card") {
 							const reset = await ops
@@ -6985,10 +6991,17 @@ export function createTurnLoop(
 			mx.mainBefore = await ops
 				.targetSha(e.path, `refs/heads/${guardBranch}`)
 				.catch(() => null);
+			// OTTR-1226 send-back 3: while the latch holds the tip, that tip is no
+			// trusted comparison base — a user who restores main during this turn would
+			// otherwise be reset back to the unresolved tip at the settle. Disarm the
+			// guard for the turn and leave the row's older base; the latch holds merges
+			// and the settle re-asks on its own.
 			const latched =
 				mx.mainBefore === null ? null : await store.getMainHoldTip();
-			if (mx.mainBefore !== null && latched !== mx.mainBefore) {
-				if (latched !== null) await store.clearMainHoldTip();
+			if (latched !== null) {
+				if (latched !== mx.mainBefore) await store.clearMainHoldTip();
+				mx.mainBefore = null;
+			} else if (mx.mainBefore !== null) {
 				await store.updateTask(id, { mainBase: mx.mainBefore });
 			}
 		}
@@ -9630,6 +9643,14 @@ export function createTurnLoop(
 		await st.log(
 			`- automatic rebase of ${branch} onto the fetched origin tip converged; running the merge gates (bun run check, bun test)`,
 		);
+		// OTTR-1226 send-back 3: the recovery moved the target branch onto the fetched tip
+		// (replaying its local commits), so the landed tip matches neither origin nor the
+		// card branch. Stamp it as the recovery's own landing: the merge settle's ownership
+		// proof refreshes the recorded base from it even when the gates then fail and the
+		// retry runs after a restart.
+		st.resetTip = await ops
+			.targetSha(st.e.path, `refs/heads/${branch}`)
+			.catch(() => null);
 		return await runRebaseGates(st, branch, retries, ruleHint, next);
 	}
 
@@ -9777,22 +9798,20 @@ export function createTurnLoop(
 			.targetSha(st.e.path, `refs/heads/${branch}`)
 			.catch(() => null);
 		if (targetTip === null) return;
-		// OTTR-1226: record only a head the board's machinery provably set. The
-		// hold-mismatch reset counts only when it actually landed (resetTip — the
-		// mismatch flag is set before the reset and kept when it refused), the
-		// fast-forward only when the target ref sits at the card branch tip, and a
-		// rebased target when it sits at the origin tip (the rebase recovery moves main
-		// onto origin without moving the card branch further). A live head matching none
-		// of these is a concurrent work turn's advance: recording it in boardPushedHeads
-		// or main_base would launder that advance into a board-owned head, so both
-		// writes skip and the stale base keeps the guards honest.
+		// OTTR-1226: record only a head the board's machinery provably set. The recovery
+		// tip counts whenever the target ref sits exactly at it: the hold-mismatch reset
+		// (resetTip is stamped only when resetBranchTo landed — the mismatch flag alone
+		// is set before the reset and kept when it refused) and the rebase recovery
+		// (which replays the target's local commits onto the fetched tip, landing at a
+		// head that matches neither origin nor the card branch). The fast-forward counts
+		// only when the target ref sits at the card branch tip. A live head matching
+		// none of these is a concurrent work turn's advance: recording it in
+		// boardPushedHeads or main_base would launder that advance into a board-owned
+		// head, so both writes skip and the stale base keeps the guards honest.
 		const cardBranch = st.loc.special
 			? (st.task.branch ?? null)
 			: st.loc.branch;
-		let owned =
-			st.holdMismatch !== null &&
-			st.resetTip !== null &&
-			targetTip === st.resetTip;
+		let owned = st.resetTip !== null && targetTip === st.resetTip;
 		if (!owned && st.holdMismatch === null) {
 			const branchTip =
 				cardBranch === null || cardBranch === ""
@@ -9816,16 +9835,24 @@ export function createTurnLoop(
 	/** OTTR-1226: the settle side of the work turn's main guard, shared by the normal
 	 * settle and the killed-run settle. Restores an on-card fast-forward to the recorded
 	 * ref and logs the event; latches and returns the ask for anything else. Null when
-	 * nothing moved, a merge turn of this project is in flight (its machinery owns the
-	 * main checkout right now), or the ref is unreadable. */
+	 * nothing moved or the ref is unreadable.
+	 * OTTR-1226 send-back 3: a merge turn of this project in flight is no longer a skip —
+	 * its machinery legitimately moves the target to the merger's branch tip, so that tip
+	 * is a discount; any other tip this turn produced still restores or latches before
+	 * the merger's push can run over it. */
 	async function applyMainGuard(st: TurnSettle): Promise<string | null> {
 		if (st.mx.mainBefore === null) return null;
-		if (
-			(await st.store.listTasks()).some(
-				(t) => t.stage === "merging" && t.state === "running",
-			)
-		)
-			return null;
+		const inFlight = (await st.store.listTasks()).find(
+			(t) => t.stage === "merging" && t.state === "running",
+		);
+		const mergerTip =
+			inFlight === undefined ||
+			inFlight.branch === null ||
+			inFlight.branch === ""
+				? null
+				: await ops
+						.targetSha(st.e.path, `refs/heads/${inFlight.branch}`)
+						.catch(() => null);
 		const branch = localTargetBranch(st.header.target);
 		if (branch === null) return null;
 		const cardBranch = st.loc.special
@@ -9838,7 +9865,7 @@ export function createTurnLoop(
 			branch,
 			base,
 			cardBranch,
-			boardPushedHeads.get(st.name) ?? null,
+			[boardPushedHeads.get(st.name), mergerTip],
 		);
 		if (move.kind === "none") return null;
 		if (move.kind === "card") {

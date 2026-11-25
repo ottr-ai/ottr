@@ -13,16 +13,21 @@ main checkout from work turns; the operator reset main by hand both times.
   into the run's in-memory state (`mainBefore`) and the task row (`tasks.main_base`),
   written before the agent starts. The read is independent of the checkout state, so a
   turn that moves main and then detaches the main checkout still leaves a comparable
-  record. When a latched unresolved tip sits on the ref, the row keeps its older base:
-  recording the unresolved tip would bless it for a card that starts or resumes while
-  the violation pends.
+  record. While the latched unresolved tip sits on the ref, the latch is no trusted
+  base: the guard disarms for the turn (in-memory base null) and the row keeps its
+  older base — recording or comparing against the unresolved tip would bless it, and a
+  user who restores main during the turn would otherwise be reset back to it at the
+  settle. Main moving off the latched tip clears the latch here.
 - The guard runs at every guarded work settle — the normal settle and the killed-run
   settle (stopped, cancelled) alike, also when the card already parks. The illicit
   fast-forward under an integrated report parks with "Work turns do not merge" and
   must still go back. The card branch for the containment check comes from the run's
-  location (`loc.branch`), which prepare fills on a card's first turn.
-  - Unmoved, unreadable ref, or the head a merge turn of the same project left in
-    flight: nothing happens (the in-flight merge machinery owns the checkout).
+  location (`loc.branch`), which prepare fills on a card's first turn. A merge turn of
+  the same project in flight is no skip: its machinery legitimately moves the target
+  to the merger's branch tip, so that tip is a discount, and any other tip the work
+  turn produced still restores or latches before the merger's push can run over it.
+  - Unmoved, unreadable ref, the head the board's merge machinery recorded, or the
+    in-flight merger's branch tip: nothing happens.
   - Moved tip is on the card branch (it is an ancestor of the card branch head): the
     board resets the branch back to the recorded value with `git reset --keep`
     (`resetBranchTo`) and logs one event line on the card. The card branch keeps every
@@ -53,14 +58,16 @@ main checkout from work turns; the operator reset main by hand both times.
      refreshed the merging card's base to the head its merge left, so a re-merge reads
      unmoved.
 - The merge settle records the head into the cross-project discount map and the card's
-  recorded base only when the board provably set it: the hold-mismatch reset counts
-  only when it actually landed (`resetTip` — the mismatch flag alone is set before the
-  reset and kept when it refused), the fast-forward only when the target ref sits at
-  the card branch tip, and a rebased target when it sits at the origin tip (the rebase
-  recovery moves main onto origin without moving the card branch further). A live head
-  matching none of these is a concurrent work turn's advance; recording it would
-  launder that advance into a board-owned head, so both writes skip and the stale base
-  keeps the next guard honest.
+  recorded base only when the board provably set it: the recovery tip equals the live
+  target ref — the hold-mismatch reset (`resetTip` is stamped only when `resetBranchTo`
+  landed; the mismatch flag alone is set before the reset and kept when it refused) or
+  the automatic rebase recovery (which replays the target's local commits onto the
+  fetched tip, landing at a head that matches neither origin nor the card branch) —
+  the fast-forward only when the target ref sits at the card branch tip, and a target
+  at the origin tip (the canonical pushed state). A live head matching none of these is
+  a concurrent work turn's advance; recording it would launder that advance into a
+  board-owned head, so both writes skip and the stale base keeps the next guard
+  honest.
 
 The user question names the moved tip, the card branch, and the recorded value, and
 asks the user to reset the main checkout back or resolve the commit, then reply.

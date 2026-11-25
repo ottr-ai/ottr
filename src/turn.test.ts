@@ -36208,6 +36208,7 @@ describe("work turn main guard (own project)", () => {
 		// Per-ref target tip: the held patches pin refs/heads/main, the card branch sits
 		// elsewhere, and origin is unreachable. Ownership then needs resetTip.
 		let mainTip = "held9";
+		let advanceAfterReset = false;
 		const perRef = async (_p: string, ref: string): Promise<string | null> => {
 			if (ref === "refs/heads/main") return mainTip;
 			if (ref === "refs/remotes/origin/main") return "origin9";
@@ -36237,8 +36238,13 @@ describe("work turn main guard (own project)", () => {
 						auditedTip: "audited9",
 					}),
 					resetBranchTo: async () => {
-						// The reset lands: the target ref moves to the audited tip.
-						mainTip = "audited9";
+						// The reset lands: the target ref moves to the audited tip. A
+						// concurrent advance lands after the reset, before the settle
+						// records — the ownership proof must see it as unexplained.
+						if (resetLands) {
+							mainTip = "audited9";
+							if (advanceAfterReset) mainTip = "advance9";
+						}
 						return resetLands;
 					},
 					isIntegrated: async () => true,
@@ -36276,8 +36282,9 @@ describe("work turn main guard (own project)", () => {
 		const landed = await mkMerge();
 		expect((await store.getTask(landed))!.mainBase).toBe("audited9");
 
-		// A concurrent advance after the reset is not board-owned: the base stays.
-		mainTip = "advance9";
+		// A concurrent advance lands after the reset (the reset mock moves the tip to
+		// the audited one, then the advance moves it on): not board-owned, base stays.
+		advanceAfterReset = true;
 		const advanced = await mkMerge();
 		expect((await store.getTask(advanced))!.mainBase).toBe("audited9");
 	});
@@ -36333,5 +36340,175 @@ describe("work turn main guard (own project)", () => {
 		await flushPromises();
 
 		expect((await store.getTask(merge.id))!.mainBase).toBe("origin9");
+	});
+
+	// OTTR-1226 send-back 3: the rebase recovery replays the target's local commits onto
+	// the fetched tip, landing at a head that matches neither origin nor the card branch —
+	// the recovery's own landing is the provenance, and an in-flight merge's tip is the
+	// legitimate main position its machinery moves the target to.
+	test("a merge settle records the automatic rebase's landed tip as the base", async () => {
+		const record = baseRecord();
+		const store = await freshStore();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		// The recovery fetches from the pinned origin; without it the settle bails
+		// before the rebase.
+		await store.setSettings({ originUrl: "https://github.com/x/y" });
+		// Per-ref tips: main carries the replayed local commits, origin moved ahead, and
+		// the card branch is unchanged — no equality besides the recovery's own landing.
+		let mainTip = "rejected9";
+		const perRef = async (_p: string, ref: string): Promise<string | null> => {
+			if (ref === "refs/heads/main") return mainTip;
+			if (ref === "refs/remotes/origin/main") return "origin9";
+			if (ref === "refs/heads/ott/m") return "branch9";
+			return null;
+		};
+		let pushes = 0;
+		const mkMerge = async (base: string): Promise<string> => {
+			const merge = await store.createTask("merge work");
+			await store.updateTask(merge.id, {
+				stage: "merging",
+				branch: "ott/m",
+				worktree: "wt-m",
+				mainBase: base,
+			});
+			const loop = holdFollowUps(
+				new Map([[store.name, project]]),
+				fakeOps(record, {
+					targetSha: perRef,
+					fetchOriginBranch: async () => null,
+					rebaseTargetBranch: async () => {
+						// The recovery replays the target's local commits onto the fetched
+						// tip: main lands at a head origin and the card branch both lack.
+						mainTip = "rebased9";
+						return { ok: true as const };
+					},
+					runMergeGates: async () => ({ ok: true as const, output: "" }),
+					serverMergePush: async () => {
+						pushes += 1;
+						return pushes === 1
+							? {
+									status: "rejected" as const,
+									output: "! [rejected] main -> main (fetch first)",
+									error: "! [rejected]",
+								}
+							: { status: "pushed" as const, output: "" };
+					},
+					isIntegrated: async () => true,
+					startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+						record.runs.push(o);
+						await o.onSession?.("sess-1");
+						return {
+							pid: 4242,
+							done: Promise.resolve(
+								runResult({
+									outcome: {
+										status: "integrated",
+										summary: "landed",
+									} satisfies Outcome,
+								}),
+							),
+							kill: async () => {},
+						};
+					},
+				}),
+			);
+			await loop.runTurn(store.name, merge.id);
+			await flushPromises();
+			return merge.id;
+		};
+
+		// The recovery landed and the gates passed: the landed tip is the recorded base,
+		// so a later retry (even after a restart) does not read it as a stray.
+		const first = await mkMerge("rejected9");
+		expect((await store.getTask(first))!.mainBase).toBe("rebased9");
+		const retry = await mkMerge("rebased9");
+		const after = (await store.getTask(retry))!;
+		expect(after.stage).toBe("done");
+		expect(after.state).toBe("idle");
+		expect(await store.getMainHoldTip()).toBeNull();
+	});
+
+	test("an in-flight merge's own tip discounts the work settle; a stray tip still latches", async () => {
+		const { store, run, base } = await guardRepo();
+		// The in-flight merger: its machinery moves main to its branch tip.
+		run(["checkout", "-q", "-b", "ott/m"]);
+		writeFileSync(join(store.path, "merge.txt"), "merge work\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "merge work"]);
+		const mergerTip = run(["rev-parse", "ott/m"]);
+		run(["checkout", "-q", "main"]);
+		run(["checkout", "-q", "-b", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "stray\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray work"]);
+		const strayTip = run(["rev-parse", "stray"]);
+		run(["checkout", "-q", "main"]);
+		const record = baseRecord();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const merger = await store.createTask("merge work");
+		await store.updateTask(merger.id, {
+			stage: "merging",
+			state: "running",
+			branch: "ott/m",
+			worktree: "wt-m",
+		});
+		const work = await store.createTask("work please");
+		await store.updateTask(work.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+		});
+		let movedTo: string | null = null;
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					if (movedTo !== null) run(["update-ref", "refs/heads/main", movedTo]);
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "answered",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+
+		// The machinery's own move: main at the merger's tip discounts, no park.
+		movedTo = mergerTip;
+		await loop.runTurn(store.name, work.id);
+		await flushPromises();
+		const clean = (await store.getTask(work.id))!;
+		expect(clean.state).not.toBe("needs_you");
+		expect(clean.needsReason).toBeNull();
+		expect(await store.getMainHoldTip()).toBeNull();
+
+		// A tip beyond the merger's is the work turn's own: stray, park, latch — before
+		// the merger's push machinery can run over it.
+		const next = await store.createTask("work more");
+		await store.updateTask(next.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+		});
+		movedTo = strayTip;
+		await loop.runTurn(store.name, next.id);
+		await flushPromises();
+		const after = (await store.getTask(next.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("not on the card branch");
+		expect(await store.getMainHoldTip()).toBe(strayTip);
+		expect(base).not.toBeNull();
 	});
 });
