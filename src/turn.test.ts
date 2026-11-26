@@ -36756,4 +36756,179 @@ describe("work turn main guard (own project)", () => {
 		expect(mergeAfter.mainBase).toBe("rebase9");
 		expect(mergeAfter.stage).toBe("done");
 	});
+
+	// OTTR-1226 send-back 5: a turn that starts at the latched unresolved tip keeps
+	// change detection — the guard stays armed with the latched tip, and its own
+	// advance re-latches the new tip and parks instead of skipping. The active merge's
+	// push refuses a live tip that merely contains the latched tip, not only an exact
+	// match.
+	test("a turn that starts at the latched tip re-latches its own advance", async () => {
+		const { store, run, base } = await guardRepo();
+		run(["checkout", "-q", "-b", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "stray\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray work"]);
+		const strayTip = run(["rev-parse", "stray"]);
+		run(["checkout", "-q", "main"]);
+		const record = baseRecord();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+		});
+		let runs = 0;
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					runs += 1;
+					if (runs === 1) run(["update-ref", "refs/heads/main", strayTip]);
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "answered",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+		console.log("PROBE2", strayTip, await store.getMainHoldTip());
+		const parked = (await store.getTask(task.id))!;
+		console.log("PROBE3", parked.state, JSON.stringify(parked.needsReason));
+		expect(await store.getMainHoldTip()).toBe(strayTip);
+
+		// The reply turn starts AT the latched tip: the guard stays armed with it, and
+		// the turn's own advance re-latches the new tip and parks — it never restores
+		// to the untrusted latched base and never skips the compare.
+		const next = await store.createTask("work more");
+		await store.updateTask(next.id, {
+			stage: "in_progress",
+			branch: "ott/z",
+			worktree: "wt-z",
+		});
+		const loop2 = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					// The turn's own advance: a commit on top of the latched tip.
+					run(["checkout", "-q", "--detach", strayTip]);
+					writeFileSync(join(store.path, "advance.txt"), "advance\n");
+					run(["add", "."]);
+					run(["commit", "-q", "-m", "advance work"]);
+					run(["update-ref", "refs/heads/main", "HEAD"]);
+					return {
+						pid: 4243,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "answered",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		await loop2.runTurn(store.name, next.id);
+		await flushPromises();
+
+		const after = (await store.getTask(next.id))!;
+		// The advance commit is main's own head after the turn.
+		const advanceTip = await refTip(store.path, "refs/heads/main");
+		expect(advanceTip).not.toBeNull();
+		expect(advanceTip).not.toBe(strayTip);
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("latched unresolved tip");
+		expect(after.needsReason).toContain(advanceTip?.slice(0, 7) ?? "");
+		expect(await store.getMainHoldTip()).toBe(advanceTip);
+		expect(base).not.toBeNull();
+	});
+
+	test("the active merge refuses a live tip that contains the latched tip", async () => {
+		const { store, run, base } = await guardRepo();
+		// The stray chain: base -> S1 (latched) -> T (the live tip, containing S1).
+		run(["checkout", "-q", "-b", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "stray\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray work"]);
+		const latchedTip = run(["rev-parse", "stray"]);
+		run(["checkout", "-q", "--detach", "stray"]);
+		writeFileSync(join(store.path, "advance.txt"), "advance\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "advance work"]);
+		const liveTip = run(["rev-parse", "HEAD"]);
+		run(["checkout", "-q", "main"]);
+		const record = baseRecord();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const merger = await store.createTask("merge work");
+		await store.updateTask(merger.id, {
+			stage: "merging",
+			branch: "ott/m",
+			worktree: "wt-m",
+			mainBase: base,
+		});
+		let pushCalls = 0;
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				isIntegrated: async () => true,
+				serverMergePush: async () => {
+					pushCalls += 1;
+					return { status: "pushed" as const, output: "" };
+				},
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					// The stale pre-settle window: main moved to the descendant T while
+					// the latch still names its parent S1.
+					run(["update-ref", "refs/heads/main", liveTip]);
+					await store.setMainHoldTip(latchedTip, Date.now());
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "landed",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+
+		await loop.runTurn(store.name, merger.id);
+		await flushPromises();
+
+		// The containment refusal: an exact-match check alone would publish T.
+		expect(pushCalls).toBe(0);
+		const after = (await store.getTask(merger.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("latched unresolved tip");
+		expect(await refTip(store.path, "refs/heads/main")).toBe(liveTip);
+		expect(await store.getMainHoldTip()).toBe(latchedTip);
+	});
 });

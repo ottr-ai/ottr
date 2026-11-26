@@ -703,6 +703,18 @@ function mainHeldAsk(tip: string, branch: string | null): string {
 	return `${MAIN_ASK_PREFIX}${tip.slice(0, 7)}, which is not on the card branch ${named}. The board holds merges until main is resolved: check the commit, reset the main checkout back to a commit you trust, and reply to resume this card.`;
 }
 
+/** OTTR-1226: the question when a turn that started at the latched unresolved tip
+ * moved main during the turn. The latched tip is no trusted restore base, so the board
+ * never resets back to it: the new tip is re-latched and the user resolves main. */
+function mainMovedUnderHoldAsk(
+	tip: string,
+	branch: string | null,
+	latched: string,
+): string {
+	const named = branch === null || branch === "" ? "none" : branch;
+	return `${MAIN_ASK_PREFIX}${tip.slice(0, 7)} (from the latched unresolved tip ${latched.slice(0, 7)}), on the card branch ${named}. The board left main untouched and holds merges: check the commits, reset the main checkout back to a commit you trust, and reply to resume this card.`;
+}
+
 /** OTTR-763: one commit the guard saw land in another project's main checkout. */
 type GuardCommit = {
 	sha: string;
@@ -6991,18 +7003,17 @@ export function createTurnLoop(
 			mx.mainBefore = await ops
 				.targetSha(e.path, `refs/heads/${guardBranch}`)
 				.catch(() => null);
-			// OTTR-1226: while the latch holds the live tip, that tip is no trusted
-			// comparison base — disarm the guard for the turn and leave the row's older
-			// base; the latch holds merges and the settle re-asks on its own. When main
-			// moved OFF the latched tip (the user resolved it), the fresh tip is a
-			// trusted baseline again: clear the latch, record it, and keep the guard
-			// armed (OTTR-1226 send-back 4).
+			// OTTR-1226 send-back 5: when the latch holds the live tip, that tip is no
+			// trusted restore base — but the turn still needs change detection. Keep the
+			// guard armed with it; the settle's verdict is latch-aware (a move under the
+			// hold re-latches the new tip and parks, never restoring to the untrusted
+			// base). When main moved OFF the latched tip (the user resolved it), the
+			// fresh tip is a trusted baseline again: clear the latch, record it, and the
+			// guard runs as always.
 			const latched =
 				mx.mainBefore === null ? null : await store.getMainHoldTip();
-			if (latched !== null && latched === mx.mainBefore) {
-				mx.mainBefore = null;
-			} else {
-				if (latched !== null) await store.clearMainHoldTip();
+			if (latched !== null && latched !== mx.mainBefore) {
+				await store.clearMainHoldTip();
 				if (mx.mainBefore !== null)
 					await store.updateTask(id, { mainBase: mx.mainBefore });
 			}
@@ -7581,9 +7592,13 @@ export function createTurnLoop(
 		// cancelled run cannot leave main advanced: the helper restores an on-card tip
 		// (logged), and an ask latches the project hold and replaces a stop park's reason
 		// (the stop's cause stays on the turn row and in the log; a cancel write below
-		// keeps owning the card).
+		// keeps owning the card). The dead check gates the call — a live run's settle
+		// runs the guard once, in planSettleWrite, and the helper must not classify
+		// twice (the first run's latch would re-classify the second's verdict).
+		const deadBefore =
+			st.result.killed || (await st.store.getTask(st.id))?.cancelledAt !== null;
 		const mainAsk =
-			st.kind === "work" && st.mx.mainBefore !== null
+			deadBefore && st.kind === "work" && st.mx.mainBefore !== null
 				? await applyMainGuard(st)
 				: null;
 		let logAsk: string | null = null;
@@ -8027,7 +8042,9 @@ export function createTurnLoop(
 		// OTTR-1226 send-back 4: the project hold guards the active merge too. A latch on
 		// the live target tip means the tip is unexplained — a concurrent work turn's
 		// advance that this merge would otherwise publish. Refuse the push: the settle
-		// parks the card, and the latch stays until main is resolved.
+		// parks the card, and the latch stays until main is resolved. Send-back 5: the
+		// live tip containing the latched tip (a descendant the guard has not re-latched
+		// yet) is the same unexplained advance, so it refuses too.
 		const latched = await st.store.getMainHoldTip();
 		if (latched !== null) {
 			const short = st.header.target.startsWith("origin/")
@@ -8036,11 +8053,17 @@ export function createTurnLoop(
 			const tip = await ops
 				.targetSha(st.e.path, `refs/heads/${short}`)
 				.catch(() => null);
-			if (tip === latched) {
+			if (
+				tip !== null &&
+				(tip === latched ||
+					(await ops
+						.targetContains(st.e.path, latched, `refs/heads/${short}`)
+						.catch(() => false)))
+			) {
 				await st.log(`! ${mainHeldAsk(latched, st.task.branch)}`);
 				return {
 					status: "failed" as const,
-					error: `main sits at the latched unresolved tip ${latched.slice(0, 7)}; resolve main before this merge can push`,
+					error: `main sits at or beyond the latched unresolved tip ${latched.slice(0, 7)}; resolve main before this merge can push`,
 				};
 			}
 		}
@@ -9888,6 +9911,13 @@ export function createTurnLoop(
 			[boardPushedHeads.get(st.name), mergerTip],
 		);
 		if (move.kind === "none") return null;
+		// OTTR-1226 send-back 5: when the turn started at the latched unresolved tip,
+		// that tip is no trusted restore base — restore nothing. Re-latch the turn's
+		// own tip (change detection stays intact) and park with the hold question.
+		if ((await st.store.getMainHoldTip().catch(() => null)) === base) {
+			await st.store.setMainHoldTip(move.tip, Date.now());
+			return mainMovedUnderHoldAsk(move.tip, cardBranch, base);
+		}
 		if (move.kind === "card") {
 			const reset = await ops
 				.resetBranchTo(st.e.path, branch, base)

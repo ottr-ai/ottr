@@ -14,10 +14,11 @@ main checkout from work turns; the operator reset main by hand both times.
   written before the agent starts. The read is independent of the checkout state, so a
   turn that moves main and then detaches the main checkout still leaves a comparable
   record. While the latched unresolved tip sits on the ref, the latch is no trusted
-  base: the guard disarms for the turn (in-memory base null) and the row keeps its
-  older base — recording or comparing against the unresolved tip would bless it, and a
-  user who restores main during the turn would otherwise be reset back to it at the
-  settle. Main moving off the latched tip clears the latch here.
+  restore base: the guard stays armed with it, but the settle never resets back to it —
+  a move under the hold re-latches the turn's own tip and parks with the hold question
+  (change detection is preserved for turns that start under a hold). Main moving off
+  the latched tip clears the latch here, and the fresh tip is recorded as a trusted
+  baseline with the guard running as always.
 - The guard runs at every guarded work settle — the normal settle and the killed-run
   settle (stopped, cancelled) alike, also when the card already parks. The illicit
   fast-forward under an integrated report parks with "Work turns do not merge" and
@@ -47,12 +48,15 @@ main checkout from work turns; the operator reset main by hand both times.
      ran after the violation, or a legacy row without a base, must not inherit the
      violation). When main moved off the latched tip, the user resolved it: the latch
      clears and the hold lifts. The active merge obeys the latch too: `serverPush`
-     refuses to push while the live target tip equals the latched one, so an in-flight
-     merger cannot publish a concurrent work turn's advance; the settle parks the card
-     with the hold and the latch stays until main is resolved. Park reasons are never
+     refuses to push while the live target tip equals the latched one or contains it
+     (a descendant the settle has not re-latched yet is the same unexplained advance),
+     so an in-flight merger cannot publish a concurrent work turn's advance; the
+     settle parks the card with the hold and the latch stays until main is resolved.
+     Park reasons are never
      parsed; the dispatch that records a work turn's base checks the same latch:
-     while it holds the live tip, the guard disarms for the turn and the row keeps its
-     older base; when main moved off the latched tip, the fresh tip is a trusted
+     while it holds the live tip, the guard stays armed with it and the row keeps its
+     older base (the settle re-latches any move, never restoring to it); when main
+     moved off the latched tip, the fresh tip is a trusted
      baseline again — the latch clears, the base is recorded, and the guard stays
      armed.
   2. The card's own recorded base, compared under the same discounts as the settle:
@@ -128,6 +132,10 @@ settings row is ever deleted). Park reasons are display text only.
 10. A merge settle never records a head the board's machinery did not provably set.
 11. The latch survives a reply that clears the parked ask and the cancellation of the
     violating card; resetting main to a trusted commit lifts it on the next claim.
+12. A turn that starts at the latched tip keeps change detection: its own advance
+    re-latches the new tip and parks, and never restores to the latched base.
+13. The active merge's push refuses a live target tip that contains the latched tip,
+    not only an exact match.
 
 ## Non-goals
 
