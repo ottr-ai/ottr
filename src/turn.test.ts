@@ -28283,7 +28283,7 @@ describe("turn checkout guard (other projects)", () => {
 				record.runs.push(o);
 				await o.onSession?.("sess-1");
 				if (!workRun) return integrated();
-				states.set(other.path, { head: "merged9", status: "" });
+				states.set(other.path, { head: "sha-pushed", status: "" });
 				return {
 					pid: 4243,
 					done: Promise.resolve(
@@ -28302,7 +28302,7 @@ describe("turn checkout guard (other projects)", () => {
 		});
 		// The other project's merge turn lands first: its settle push records the head the
 		// board itself moved the main checkout to.
-		states.set(other.path, { head: "merged9", status: "" });
+		states.set(other.path, { head: "sha-pushed", status: "" });
 		const mergeTask = await other.createTask("merge please");
 		await other.updateTask(mergeTask.id, {
 			stage: "merging",
@@ -28352,7 +28352,7 @@ describe("turn checkout guard (other projects)", () => {
 				record.runs.push(o);
 				await o.onSession?.("sess-1");
 				if (!workRun) return integrated();
-				states.set(other.path, { head: "failed9", status: "" });
+				states.set(other.path, { head: "sha-pushed", status: "" });
 				return {
 					pid: 4243,
 					done: Promise.resolve(
@@ -28369,7 +28369,7 @@ describe("turn checkout guard (other projects)", () => {
 				};
 			},
 		});
-		states.set(other.path, { head: "failed9", status: "" });
+		states.set(other.path, { head: "sha-pushed", status: "" });
 		const mergeTask = await other.createTask("merge please");
 		await other.updateTask(mergeTask.id, {
 			stage: "merging",
@@ -28445,7 +28445,7 @@ describe("turn checkout guard (other projects)", () => {
 				record.runs.push(o);
 				await o.onSession?.("sess-1");
 				if (!workRun) return integrated();
-				states.set(other.path, { head: "refused9", status: "" });
+				states.set(other.path, { head: "sha-pushed", status: "" });
 				return {
 					pid: 4243,
 					done: Promise.resolve(
@@ -28464,7 +28464,7 @@ describe("turn checkout guard (other projects)", () => {
 		});
 		// The merge agent's fast-forward result, plus a parked held merge whose holdHead
 		// pins the branch tip the settle reads.
-		states.set(other.path, { head: "refused9", status: "" });
+		states.set(other.path, { head: "sha-pushed", status: "" });
 		const parked = await other.createTask("held please");
 		await other.updateTask(parked.id, {
 			state: "needs_you",
@@ -28603,7 +28603,7 @@ describe("turn checkout guard (other projects)", () => {
 				record.runs.push(o);
 				await o.onSession?.("sess-1");
 				if (!workRun) return integrated();
-				states.set(other.path, { head: "threw9", status: "" });
+				states.set(other.path, { head: "sha-pushed", status: "" });
 				return {
 					pid: 4243,
 					done: Promise.resolve(
@@ -28620,7 +28620,7 @@ describe("turn checkout guard (other projects)", () => {
 				};
 			},
 		});
-		states.set(other.path, { head: "threw9", status: "" });
+		states.set(other.path, { head: "sha-pushed", status: "" });
 		const mergeTask = await other.createTask("merge please");
 		await other.updateTask(mergeTask.id, {
 			stage: "merging",

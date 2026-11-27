@@ -9903,10 +9903,10 @@ export function createTurnLoop(
 			}
 		}
 		if (!owned) return;
-		// The cross-guard discount keeps the checkout HEAD (it compares checkout
-		// heads); the guard's own consumers read the proven target tip, so a foreign
-		// detached head is never exempted as board-owned.
-		boardPushedHeads.set(st.name, s.head);
+		// The cross-guard discount caches the value the board's own operation produced
+		// (the proven target tip), never a later read of the shared checkout head: a
+		// foreign detached head must not be exempted as board-owned.
+		boardPushedHeads.set(st.name, targetTip);
 		boardProvenTips.set(st.name, targetTip);
 		await st.store.updateTask(st.id, { mainBase: targetTip });
 	}
