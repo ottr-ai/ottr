@@ -36819,6 +36819,9 @@ describe("work turn main guard (own project)", () => {
 			stage: "in_progress",
 			branch: "ott/z",
 			worktree: "wt-z",
+			// A card whose earlier turn ran before the violation: its recorded base is
+			// the trusted point the under-hold comparison arms with.
+			mainBase: base,
 		});
 		const loop2 = holdFollowUps(
 			new Map([[store.name, project]]),
@@ -36930,5 +36933,266 @@ describe("work turn main guard (own project)", () => {
 		expect(after.needsReason).toContain("latched unresolved tip");
 		expect(await refTip(store.path, "refs/heads/main")).toBe(liveTip);
 		expect(await store.getMainHoldTip()).toBe(latchedTip);
+	});
+
+	// OTTR-1226 send-back 6 (work check blockers 1-4): the dispatch decision table must
+	// record the trusted baseline without a latch, keep the latch on descendants,
+	// never bless a descendant tip, and never restore a turn that started under the
+	// hold to the latched tip.
+	test("a fresh card without a hold records its baseline at dispatch", async () => {
+		const { store, run, base } = await guardRepo();
+		const record = baseRecord();
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, { stage: "in_progress" });
+		const loop = holdFollowUps(
+			new Map([[store.name, fakeProject(store)]]),
+			fakeOps(record, {
+				...realReads(),
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "answered",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+
+		// No latch anywhere: the dispatch records the live tip as the row's base, so
+		// the merge claim's compare has a baseline instead of skipping.
+		const after = (await store.getTask(task.id))!;
+		expect(after.mainBase).toBe(base);
+		expect(await store.getMainHoldTip()).toBeNull();
+	});
+
+	test("an extended unresolved advance keeps the latch and holds the legacy merge", async () => {
+		const { store, run, base } = await guardRepo();
+		// The latched tip S and its descendant T: main sits at T, the latch at S.
+		run(["checkout", "-q", "-b", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "stray\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray work"]);
+		const latchedTip = run(["rev-parse", "stray"]);
+		run(["checkout", "-q", "--detach", "stray"]);
+		writeFileSync(join(store.path, "advance.txt"), "advance\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "advance work"]);
+		const liveTip = run(["rev-parse", "HEAD"]);
+		// Main sits at the descendant tip T; the latch still names its parent S1.
+		run(["update-ref", "refs/heads/main", liveTip]);
+		run(["checkout", "-q", "main"]);
+		await store.setMainHoldTip(latchedTip, Date.now());
+		const record = baseRecord();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+			mainBase: base,
+		});
+		const merger = await store.createTask("merge legacy work");
+		await store.updateTask(merger.id, {
+			stage: "merging",
+			branch: "ott/y",
+			worktree: "wt-y",
+		});
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "answered",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+
+		// The dispatch tracked the extended tip as unresolved (latch moved to T, the
+		// row base untouched), the under-hold settle parked, and the legacy queued
+		// merge (no recorded base) is denied at claim — no skip, no push.
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(await store.getMainHoldTip()).toBe(liveTip);
+		expect(after.mainBase).toBe(base);
+		const held = (await store.getTask(merger.id))!;
+		expect(held.state).toBe("queued");
+		expect(held.needsReason).toContain("holds merges");
+	});
+
+	test("a dispatch under the hold tracks the descendant without blessing it", async () => {
+		const { store, run, base } = await guardRepo();
+		run(["checkout", "-q", "-b", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "stray\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray work"]);
+		const latchedTip = run(["rev-parse", "stray"]);
+		run(["checkout", "-q", "--detach", "stray"]);
+		writeFileSync(join(store.path, "advance.txt"), "advance\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "advance work"]);
+		const liveTip = run(["rev-parse", "HEAD"]);
+		// Main sits at the descendant tip T; the latch still names its parent S1.
+		run(["update-ref", "refs/heads/main", liveTip]);
+		run(["checkout", "-q", "main"]);
+		await store.setMainHoldTip(latchedTip, Date.now());
+		const record = baseRecord();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+			mainBase: base,
+		});
+		let latchAtRun: string | null = "unset";
+		let baseAtRun: string | null = "unset";
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					// Observed at dispatch time, before the settle can rewrite anything.
+					latchAtRun = await store.getMainHoldTip();
+					baseAtRun = (await store.getTask(task.id))!.mainBase;
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "answered",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+
+		// The dispatch sequence must not clear the latch and must not record the
+		// descendant tip as a trusted base.
+		expect(latchAtRun).toBe(liveTip);
+		expect(baseAtRun).toBe(base);
+		expect(baseAtRun).not.toBe(liveTip);
+		const after = (await store.getTask(task.id))!;
+		expect(after.mainBase).toBe(base);
+		expect(await store.getMainHoldTip()).toBe(liveTip);
+	});
+
+	test("a second under-hold turn re-latches its own tip without restoring to the latch", async () => {
+		const { store, run, base } = await guardRepo();
+		run(["checkout", "-q", "-b", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "stray\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray work"]);
+		const latchedTip = run(["rev-parse", "stray"]);
+		run(["checkout", "-q", "-b", "ott/y"]);
+		writeFileSync(join(store.path, "y.txt"), "y work\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "y work"]);
+		const yTip = run(["rev-parse", "ott/y"]);
+		// Both turns start while the hold latches S: main sits at S.
+		run(["update-ref", "refs/heads/main", latchedTip]);
+		await store.setMainHoldTip(latchedTip, Date.now());
+		const project = fakeProject(store);
+		project.target = "origin/main";
+
+		const mkCard = async (
+			title: string,
+			branch: string,
+			move: () => void,
+		): Promise<string> => {
+			const card = await store.createTask(title);
+			await store.updateTask(card.id, {
+				stage: "in_progress",
+				branch,
+				worktree: `wt-${branch}`,
+				mainBase: base,
+			});
+			const record = baseRecord();
+			const loop = holdFollowUps(
+				new Map([[store.name, project]]),
+				fakeOps(record, {
+					...realReads(),
+					startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+						record.runs.push(o);
+						await o.onSession?.("sess-1");
+						move();
+						return {
+							pid: 4242,
+							done: Promise.resolve(
+								runResult({
+									outcome: {
+										status: "answered",
+										summary: "did it",
+									} satisfies Outcome,
+								}),
+							),
+							kill: async () => {},
+						};
+					},
+				}),
+			);
+			await loop.runTurn(store.name, card.id);
+			await flushPromises();
+			return card.id;
+		};
+
+		// Turn one advances main from the latched S to its own T: the under-hold
+		// settle re-latches T and parks.
+		const x = await mkCard("turn one", "ott/y", () => {
+			run(["checkout", "-q", "--detach", latchedTip]);
+			writeFileSync(join(store.path, "t.txt"), "t work\n");
+			run(["add", "."]);
+			run(["commit", "-q", "-m", "t work"]);
+			run(["update-ref", "refs/heads/main", "HEAD"]);
+		});
+		const tTip = run(["rev-parse", "refs/heads/main"]);
+		expect(await store.getMainHoldTip()).toBe(tTip);
+		expect((await store.getTask(x))!.state).toBe("needs_you");
+
+		// Turn two starts under the re-latched T and advances main to its own branch
+		// tip U: the under-hold settle re-latches U and parks — never restoring main
+		// to the stale latched tip.
+		const y = await mkCard("turn two", "ott/y", () => {
+			run(["update-ref", "refs/heads/main", yTip]);
+		});
+		const yAfter = (await store.getTask(y))!;
+		expect(yAfter.state).toBe("needs_you");
+		expect(await refTip(store.path, "refs/heads/main")).toBe(yTip);
+		expect(await store.getMainHoldTip()).toBe(yTip);
 	});
 });

@@ -1907,6 +1907,11 @@ type TurnRunShared = {
 	 * checked-out branch, or the ref was unreadable. The settle compares it and the row
 	 * holds it for the merge claim (docs/specs/work-turn-main-guard.md). */
 	mainBefore: string | null;
+	/** OTTR-1226 send-back 5: true when the run started while the main hold latched the
+	 * live tip (or its descendant) — the settle's verdict then re-latches any move and
+	 * parks instead of restoring, because the turn's comparison base may itself be
+	 * stale relative to the violation. */
+	mainStartUnderHold: boolean;
 	/** OTTR-1142: the claim took a microVM inflight count; the finally releases it. */
 	vmClaimed: boolean;
 	/** OTTR-1142: vm-runner accepted this run; its settle probes the pool before the wake. */
@@ -4266,6 +4271,7 @@ export function createTurnLoop(
 			checkTakenOver: false,
 			guardBefore: null,
 			mainBefore: null,
+			mainStartUnderHold: false,
 			vmClaimed: claim.vm,
 			vmStarted: false,
 		};
@@ -4717,10 +4723,17 @@ export function createTurnLoop(
 				if (tip !== null) {
 					// OTTR-1226: the tracked latch (project settings kv) holds across
 					// replies, cancellations, and restarts; main moving off the latched
-					// tip is the user's resolution and lifts the hold.
+					// tip is the user's resolution and lifts the hold. A live tip that
+					// contains the latched tip is the same unresolved advance, extended:
+					// it holds too (send-back 5).
 					const latched = await store.getMainHoldTip();
 					if (latched !== null) {
-						if (tip === latched) {
+						if (
+							tip === latched ||
+							(await ops
+								.targetContains(e.path, latched, `refs/heads/${claimBranch}`)
+								.catch(() => false))
+						) {
 							mainHoldReason = mainHeldAsk(tip, pre.branch);
 							mainHoldBase = pre.mainBase;
 						} else {
@@ -6995,28 +7008,49 @@ export function createTurnLoop(
 		// runs, and keep it on the card row for the merge claim's compare (the settle
 		// compares against this in-memory value). The ref read is checkout-independent:
 		// a turn that moves main and then detaches the main checkout must still leave a
-		// comparable record. When a latched stray tip sits on the ref, the row keeps its
-		// older base: recording the unresolved tip would bless it (a card that starts or
-		// resumes while the violation pends must not make it the new normal).
+		// comparable record. The latch decides which tip is the trusted baseline
+		// (send-back 5): no latch — the live tip is trusted and recorded. Latch on the
+		// live tip — that tip is unresolved, so compare against the row's older recorded
+		// base and re-latch any move at the settle, never the unresolved tip itself.
+		// Latch behind the live tip (the unresolved advance was extended) — track the
+		// new tip as unresolved and compare against the row's older base. Latch off the
+		// live tip (the user resolved main) — the fresh tip is trusted again: clear the
+		// latch and record it. A card with no recorded base under a hold runs unguarded
+		// (nothing trusted to compare) while the latch and the push containment still
+		// hold its merges.
 		const guardBranch = localTargetBranch(header.target);
 		if (checkoutGuard && guardBranch !== null) {
 			mx.mainBefore = await ops
 				.targetSha(e.path, `refs/heads/${guardBranch}`)
 				.catch(() => null);
-			// OTTR-1226 send-back 5: when the latch holds the live tip, that tip is no
-			// trusted restore base — but the turn still needs change detection. Keep the
-			// guard armed with it; the settle's verdict is latch-aware (a move under the
-			// hold re-latches the new tip and parks, never restoring to the untrusted
-			// base). When main moved OFF the latched tip (the user resolved it), the
-			// fresh tip is a trusted baseline again: clear the latch, record it, and the
-			// guard runs as always.
-			const latched =
-				mx.mainBefore === null ? null : await store.getMainHoldTip();
-			if (latched !== null && latched !== mx.mainBefore) {
-				await store.clearMainHoldTip();
-				if (mx.mainBefore !== null)
-					await store.updateTask(id, { mainBase: mx.mainBefore });
+			const live = mx.mainBefore;
+			const latched = live === null ? null : await store.getMainHoldTip();
+			let underHold = false;
+			if (live !== null && latched !== null) {
+				if (latched === live) {
+					underHold = true;
+				} else if (
+					await ops
+						.targetContains(e.path, latched, `refs/heads/${guardBranch}`)
+						.catch(() => false)
+				) {
+					underHold = true;
+					await store.setMainHoldTip(live, Date.now());
+				} else {
+					await store.clearMainHoldTip();
+				}
+				if (underHold) {
+					mx.mainBefore =
+						task.mainBase !== null && task.mainBase !== live
+							? task.mainBase
+							: null;
+				} else {
+					await store.updateTask(id, { mainBase: live });
+				}
+			} else if (live !== null) {
+				await store.updateTask(id, { mainBase: live });
 			}
+			mx.mainStartUnderHold = underHold;
 		}
 		// The work or merge run resolves its model from the default role, also when the card
 		// or session names its own model (docs/specs/hosted-mode.md section 4). It is the
@@ -9911,12 +9945,14 @@ export function createTurnLoop(
 			[boardPushedHeads.get(st.name), mergerTip],
 		);
 		if (move.kind === "none") return null;
-		// OTTR-1226 send-back 5: when the turn started at the latched unresolved tip,
-		// that tip is no trusted restore base — restore nothing. Re-latch the turn's
-		// own tip (change detection stays intact) and park with the hold question.
-		if ((await st.store.getMainHoldTip().catch(() => null)) === base) {
+		// OTTR-1226 send-back 5: when the turn started while the hold latched the live
+		// tip (or its descendant), the comparison base may be stale relative to the
+		// violation — restore nothing. Re-latch the turn's own tip (change detection
+		// stays intact) and park with the hold question.
+		if (st.mx.mainStartUnderHold) {
+			const prior = await st.store.getMainHoldTip().catch(() => null);
 			await st.store.setMainHoldTip(move.tip, Date.now());
-			return mainMovedUnderHoldAsk(move.tip, cardBranch, base);
+			return mainMovedUnderHoldAsk(move.tip, cardBranch, prior ?? base);
 		}
 		if (move.kind === "card") {
 			const reset = await ops

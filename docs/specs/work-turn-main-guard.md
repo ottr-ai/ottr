@@ -13,11 +13,14 @@ main checkout from work turns; the operator reset main by hand both times.
   into the run's in-memory state (`mainBefore`) and the task row (`tasks.main_base`),
   written before the agent starts. The read is independent of the checkout state, so a
   turn that moves main and then detaches the main checkout still leaves a comparable
-  record. While the latched unresolved tip sits on the ref, the latch is no trusted
-  restore base: the guard stays armed with it, but the settle never resets back to it —
-  a move under the hold re-latches the turn's own tip and parks with the hold question
-  (change detection is preserved for turns that start under a hold). Main moving off
-  the latched tip clears the latch here, and the fresh tip is recorded as a trusted
+  record. The latch decides which tip is the trusted baseline. No latch: the live
+  tip is trusted and recorded as the row's base. Latch on the live tip: that tip is
+  unresolved, so the settle compares against the row's older recorded base and
+  re-latches any move, never the unresolved tip itself — a card with no recorded base
+  runs unguarded while the latch and the push containment still hold its merges.
+  Latch behind the live tip (the unresolved advance was extended): the latch tracks
+  the new tip and the compare uses the row's older base. Latch off the live tip (the
+  user resolved main): the latch clears and the fresh tip is recorded as a trusted
   baseline with the guard running as always.
 - The guard runs at every guarded work settle — the normal settle and the killed-run
   settle (stopped, cancelled) alike, also when the card already parks. The illicit
@@ -47,7 +50,9 @@ main checkout from work turns; the operator reset main by hand both times.
      with the hold question, whatever its own recorded base is (a card whose work turn
      ran after the violation, or a legacy row without a base, must not inherit the
      violation). When main moved off the latched tip, the user resolved it: the latch
-     clears and the hold lifts. The active merge obeys the latch too: `serverPush`
+     clears and the hold lifts. A live tip that contains the latched tip is the same
+     unresolved advance, extended: it holds too. The active merge obeys the latch
+     too: `serverPush`
      refuses to push while the live target tip equals the latched one or contains it
      (a descendant the settle has not re-latched yet is the same unexplained advance),
      so an in-flight merger cannot publish a concurrent work turn's advance; the
