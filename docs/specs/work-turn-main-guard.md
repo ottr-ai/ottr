@@ -13,14 +13,16 @@ main checkout from work turns; the operator reset main by hand both times.
   into the run's in-memory state (`mainBefore`) and the task row (`tasks.main_base`),
   written before the agent starts. The read is independent of the checkout state, so a
   turn that moves main and then detaches the main checkout still leaves a comparable
-  record. The latch decides which tip is the trusted baseline. No latch: the live
-  tip is trusted and recorded as the row's base. Latch on the live tip: that tip is
-  unresolved, so the settle compares against the row's older recorded base and
-  re-latches any move, never the unresolved tip itself — a card with no recorded base
-  runs unguarded while the latch and the push containment still hold its merges.
-  Latch behind the live tip (the unresolved advance was extended): the latch tracks
-  the new tip and the compare uses the row's older base. Latch off the live tip (the
-  user resolved main): the latch clears and the fresh tip is recorded as a trusted
+  record. Send-back 6 replaced the baseline model: `mainBefore` is the pre-run tip —
+  a change-detection fact, never a trust claim. The latch decides only whether the
+  turn runs under a hold (latch on the live tip or on a descendant of it), and the
+  row's base records the live tip only outside a hold, so it never carries an
+  unexplained tip. Under a hold the settle never restores from `mainBefore`; it only
+  answers "did main move during this turn", and any move — from the latched tip, or
+  from a card with no recorded base at all — re-latches the new tip and parks with
+  the hold question (an inert guard let a held card's move reach a merge claim that
+  treated the new tip as resolution). Main moving off the latched tip to an
+  unrelated commit clears the latch here, and the fresh tip is recorded as a trusted
   baseline with the guard running as always.
 - The guard runs at every guarded work settle — the normal settle and the killed-run
   settle (stopped, cancelled) alike, also when the card already parks. The illicit
@@ -73,19 +75,18 @@ main checkout from work turns; the operator reset main by hand both times.
      them, so a push-retry merge cannot start over an unexplained advance. The settle
      refreshed the merging card's base to the head its merge left, so a re-merge reads
      unmoved.
-- The merge settle records the head into the cross-project discount map and the card's
-  recorded base only when the board provably set it: the recovery tip equals the live
-  target ref — the hold-mismatch reset (`resetTip` is stamped only when `resetBranchTo`
-  landed; the mismatch flag alone is set before the reset and kept when it refused) or
-  the automatic rebase recovery (which replays the target's local commits onto the
-  fetched tip, landing at a head that matches neither origin nor the card branch; the
-  landing is recorded at once, so concurrent honest work during the gates window
-  discounts it) —
-  the fast-forward only when the target ref sits at the card branch tip, and a target
-  at the origin tip (the canonical pushed state). A live head matching none of these is
-  a concurrent work turn's advance; recording it would launder that advance into a
-  board-owned head, so both writes skip and the stale base keeps the next guard
-  honest.
+- The merge settle records the head into two caches only when the board provably set
+  it: the cross-project discount map keeps the checkout HEAD (it compares checkout
+  heads), while the guard's own consumers read the proven target tip
+  (`boardProvenTips`) — the hold-mismatch reset counts only when it actually landed
+  (`resetTip` is stamped only when `resetBranchTo` landed; the mismatch flag alone is
+  set before the reset and kept when it refused), the fast-forward only when the
+  target ref sits at the card branch tip, and a target at the origin tip (the
+  canonical pushed state). The card's recorded base also refreshes to the proven
+  target tip. A live head matching none of these is a concurrent work turn's advance;
+  recording it would launder that advance into a board-owned head, so the writes skip
+  and the stale base keeps the next guard honest. A foreign detached head is never
+  exempted as board-owned.
 
 The user question names the moved tip, the card branch, and the recorded value, and
 asks the user to reset the main checkout back or resolve the commit, then reply.

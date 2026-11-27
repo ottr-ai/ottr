@@ -2121,6 +2121,11 @@ export function createTurnLoop(
 	// whose own merge turn is in flight: merges of other projects run concurrently with
 	// this project's work turns by design.
 	const boardPushedHeads = new Map<string, string>();
+	// OTTR-1226 send-back 6: the target-ref tips the board's merge machinery provably
+	// set (ownership-gated, unlike boardPushedHeads which caches the checkout HEAD and
+	// can hold a foreign detached head). The own-project main guard's discounts read
+	// this map, so a work-turn move to a foreign head is never exempted as board-owned.
+	const boardProvenTips = new Map<string, string>();
 	// OTTR-763: the ambiguous cross-checkout changes the guard saw (no card parked):
 	// the bell shows one notice per change, deduped by the change key, bounded and
 	// expiring. The state response reads them through checkoutNotices().
@@ -4748,7 +4753,7 @@ export function createTurnLoop(
 							pre.mainBase,
 							pre.branch,
 							[
-								boardPushedHeads.get(name),
+								boardProvenTips.get(name),
 								await ops
 									.targetSha(e.path, `refs/remotes/origin/${claimBranch}`)
 									.catch(() => null),
@@ -7008,16 +7013,14 @@ export function createTurnLoop(
 		// runs, and keep it on the card row for the merge claim's compare (the settle
 		// compares against this in-memory value). The ref read is checkout-independent:
 		// a turn that moves main and then detaches the main checkout must still leave a
-		// comparable record. The latch decides which tip is the trusted baseline
-		// (send-back 5): no latch — the live tip is trusted and recorded. Latch on the
-		// live tip — that tip is unresolved, so compare against the row's older recorded
-		// base and re-latch any move at the settle, never the unresolved tip itself.
-		// Latch behind the live tip (the unresolved advance was extended) — track the
-		// new tip as unresolved and compare against the row's older base. Latch off the
-		// live tip (the user resolved main) — the fresh tip is trusted again: clear the
-		// latch and record it. A card with no recorded base under a hold runs unguarded
-		// (nothing trusted to compare) while the latch and the push containment still
-		// hold its merges.
+		// comparable record.
+		// OTTR-1226 send-back 6: mainBefore is the pre-run tip — a change-detection
+		// fact, never a trust claim. Under a hold the settle never restores from it;
+		// it only answers "did main move during this turn", and any move re-latches
+		// the new tip and parks (send-back 5's blocker: an inert guard let a held
+		// card's move reach a merge claim that treated the new tip as resolution).
+		// The row's base records only tips outside a hold, so it never carries an
+		// unexplained tip.
 		const guardBranch = localTargetBranch(header.target);
 		if (checkoutGuard && guardBranch !== null) {
 			mx.mainBefore = await ops
@@ -7027,27 +7030,19 @@ export function createTurnLoop(
 			const latched = live === null ? null : await store.getMainHoldTip();
 			let underHold = false;
 			if (live !== null && latched !== null) {
-				if (latched === live) {
-					underHold = true;
-				} else if (
-					await ops
+				if (
+					latched === live ||
+					(await ops
 						.targetContains(e.path, latched, `refs/heads/${guardBranch}`)
-						.catch(() => false)
+						.catch(() => false))
 				) {
 					underHold = true;
 					await store.setMainHoldTip(live, Date.now());
 				} else {
 					await store.clearMainHoldTip();
 				}
-				if (underHold) {
-					mx.mainBefore =
-						task.mainBase !== null && task.mainBase !== live
-							? task.mainBase
-							: null;
-				} else {
-					await store.updateTask(id, { mainBase: live });
-				}
-			} else if (live !== null) {
+			}
+			if (live !== null && !underHold) {
 				await store.updateTask(id, { mainBase: live });
 			}
 			mx.mainStartUnderHold = underHold;
@@ -9727,7 +9722,10 @@ export function createTurnLoop(
 		// OTTR-1226 send-back 4: record the recovery landing at once, so a concurrent work
 		// turn's settle during the gates window discounts the replayed tip instead of
 		// latching it as stray (recordBoardPushedHead re-records after the push).
-		if (st.resetTip !== null) boardPushedHeads.set(st.name, st.resetTip);
+		if (st.resetTip !== null) {
+			boardPushedHeads.set(st.name, st.resetTip);
+			boardProvenTips.set(st.name, st.resetTip);
+		}
 		return await runRebaseGates(st, branch, retries, ruleHint, next);
 	}
 
@@ -9905,7 +9903,11 @@ export function createTurnLoop(
 			}
 		}
 		if (!owned) return;
+		// The cross-guard discount keeps the checkout HEAD (it compares checkout
+		// heads); the guard's own consumers read the proven target tip, so a foreign
+		// detached head is never exempted as board-owned.
 		boardPushedHeads.set(st.name, s.head);
+		boardProvenTips.set(st.name, targetTip);
 		await st.store.updateTask(st.id, { mainBase: targetTip });
 	}
 
@@ -9942,7 +9944,7 @@ export function createTurnLoop(
 			branch,
 			base,
 			cardBranch,
-			[boardPushedHeads.get(st.name), mergerTip],
+			[boardProvenTips.get(st.name), mergerTip],
 		);
 		if (move.kind === "none") return null;
 		// OTTR-1226 send-back 5: when the turn started while the hold latched the live
