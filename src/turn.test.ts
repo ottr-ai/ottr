@@ -150,15 +150,15 @@ import {
 	PUSH_LANDED_BEFORE_ATTEMPT,
 	pushBranch as pushBranchReal,
 	checkedOutBranch as realCheckedOutBranch,
-	resetBranchTo as realResetBranchTo,
-	rebaseTargetBranch as realRebaseTargetBranch,
 	checkoutState as realCheckoutState,
 	cleanMergeTree as realCleanMergeTree,
 	commitsAhead as realCommitsAhead,
 	fetchOriginBranch as realFetchOriginBranch,
 	fetchPrHead as realFetchPrHead,
 	prIntegrated as realPrIntegrated,
+	rebaseTargetBranch as realRebaseTargetBranch,
 	removeWorktree as realRemoveWorktree,
+	resetBranchTo as realResetBranchTo,
 	resolveTarget as realResolveTarget,
 	revListCount as realRevListCount,
 	saveDoneFiles as realSaveDoneFiles,
@@ -36597,8 +36597,7 @@ describe("work turn main guard (own project)", () => {
 					record.runs.push(o);
 					await o.onSession?.("sess-1");
 					if (runs === 0) run(["update-ref", "refs/heads/main", strayTip]);
-					if (movedTo !== null)
-						run(["update-ref", "refs/heads/main", movedTo]);
+					if (movedTo !== null) run(["update-ref", "refs/heads/main", movedTo]);
 					runs += 1;
 					return {
 						pid: 4242,
@@ -36923,7 +36922,7 @@ describe("work turn main guard (own project)", () => {
 	// never bless a descendant tip, and never restore a turn that started under the
 	// hold to the latched tip.
 	test("a fresh card without a hold records its baseline at dispatch", async () => {
-		const { store, run, base } = await guardRepo();
+		const { store, base } = await guardRepo();
 		const record = baseRecord();
 		const task = await store.createTask("work please");
 		await store.updateTask(task.id, { stage: "in_progress" });
@@ -37170,7 +37169,9 @@ describe("work turn main guard (own project)", () => {
 				outcome: { status: "answered", summary: "did it" } satisfies Outcome,
 			}),
 		);
-		await eventually(async () => (await store.getTask(x))!.state === "needs_you");
+		await eventually(
+			async () => (await store.getTask(x))!.state === "needs_you",
+		);
 		expect(await store.getMainHoldTip()).toBe(tTip);
 
 		// Turn two started under the re-latched T and advances main to its own branch
@@ -37182,7 +37183,9 @@ describe("work turn main guard (own project)", () => {
 				outcome: { status: "answered", summary: "did it" } satisfies Outcome,
 			}),
 		);
-		await eventually(async () => (await store.getTask(y))!.state === "needs_you");
+		await eventually(
+			async () => (await store.getTask(y))!.state === "needs_you",
+		);
 		await flushPromises();
 
 		const yAfter = (await store.getTask(y))!;
@@ -37195,7 +37198,7 @@ describe("work turn main guard (own project)", () => {
 	});
 
 	test("a fresh held card moving main to a sibling tip re-latches and parks", async () => {
-		const { store, run, base } = await guardRepo();
+		const { store, run } = await guardRepo();
 		// The held state: latch S, main at S, and the fresh card has no recorded base.
 		run(["checkout", "-q", "-b", "stray"]);
 		writeFileSync(join(store.path, "stray.txt"), "stray\n");
@@ -37500,7 +37503,10 @@ describe("work turn main guard (own project)", () => {
 			else await mergeTurn;
 			workDone.resolve(
 				runResult({
-					outcome: { status: "answered", summary: "complete" } satisfies Outcome,
+					outcome: {
+						status: "answered",
+						summary: "complete",
+					} satisfies Outcome,
 				}),
 			);
 			await workTurn;
@@ -37606,7 +37612,9 @@ describe("work turn main guard (own project)", () => {
 		);
 		await workTurn;
 		expect((await store.getTask(merger.id))!.mainBase).toBe(merged);
-		expect((await store.getTask(merger.id))!.needsReason).toContain("merge receipt");
+		expect((await store.getTask(merger.id))!.needsReason).toContain(
+			"merge receipt",
+		);
 		expect(gates).toBe(0);
 		expect(pushes).toBe(1);
 		expect(await refTip(store.path, "refs/heads/main")).toBe(foreign);
