@@ -328,7 +328,7 @@ services:
   # only workers that present the client certificate (mTLS). Podman has no
   # systempaths=unconfined, so the profile is Docker-only (README, Podman).
   buildkit:
-    # Digest-pinned 2026-11-10 (multiarch index). The image runs as uid 1000; its
+    # Digest-pinned 2026-11-28 (multiarch index). The image runs as uid 1000; its
     # rootlesskit entrypoint sets up the user namespace, so build steps never run as
     # real root on the host.
     image: moby/buildkit:v0.35.1-rootless@sha256:7d02292556e66feea6d2d89b7ec143503b57e4f59a4efc6b7ece8547e4d3e5be
