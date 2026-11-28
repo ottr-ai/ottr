@@ -244,6 +244,9 @@ export function prepareMergeHome(
 		symlinkSync(stateDir(name), join(agent, name));
 	for (const name of ROOT_STATE)
 		symlinkSync(stateDir(name), join(home, ".omp", name));
+	symlinkSync(stateDir("android-sdk"), join(home, "android-sdk"));
+	symlinkSync(stateDir("android"), join(home, ".android"));
+	symlinkSync(stateDir("gradle"), join(home, ".gradle"));
 	for (const name of [
 		"last-changelog-version",
 		"secret-placeholder.key",
@@ -273,6 +276,11 @@ export function prepareMergeHome(
 	])
 		configDirectory(join(home, name));
 	env.HOME = home;
+	env.ANDROID_HOME = join(home, "android-sdk");
+	env.ANDROID_SDK_ROOT = env.ANDROID_HOME;
+	env.ANDROID_USER_HOME = join(home, ".android");
+	env.ANDROID_SDK_HOME = home;
+	env.GRADLE_USER_HOME = join(home, ".gradle");
 	env.PI_CODING_AGENT_DIR = agent;
 	env.PI_CONFIG_DIR = ".omp";
 	env.XDG_CONFIG_HOME = join(home, ".config");

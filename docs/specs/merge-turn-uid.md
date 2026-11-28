@@ -24,6 +24,13 @@ The root board must make the agent's scratch writable by the project uid. It mus
 
 Per-run state copies live on server-local storage. They never enter worker-shared volumes. They exclude stored provider credentials.
 
+The protected HOME links `android-sdk`, `.android`, and `.gradle` to fresh state for each run.
+The project uid owns each target with mode `0700`.
+Fixed Android and Gradle environment paths replace inherited values.
+The board copies no shared SDK.
+The existing scratch cleanup and live markers cover these server-local targets.
+See [Android tool state](merge-android-tool-state.md).
+
 The existing board auth broker supplies provider access and retains OAuth refresh state in the private board store. Merge agents use this broker through explicit connection settings. Per-run state never replaces the board's provider credentials.
 
 Startup failure and board exit stop the service's own daemons, even before readiness.

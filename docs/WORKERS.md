@@ -872,6 +872,11 @@ stay on the board host. Each agent receives a fresh, protected configuration
 view from the board's trusted home or layer. Worker turn homes and project
 layer copies never supply merge configuration, plugins, extensions, or skills.
 Writable operational state stays separate from these configuration paths.
+Fixed HOME links `android-sdk`, `.android`, and `.gradle` lead to fresh,
+server-local state for each run. The project uid owns each target with mode
+`0700`. Android and Gradle environment paths name these links.
+The board copies no shared SDK. Run cleanup removes this state.
+See [Android tool state](specs/merge-android-tool-state.md).
 The board keeps its own uid and GitHub push credentials for integration.
 The isolated merge child receives no inherited board GitHub token.
 Provider credentials and OAuth refresh state stay in the private board store.

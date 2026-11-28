@@ -278,7 +278,103 @@ identityTest("a missing explicit broker refuses spawn", async () => {
 	}
 });
 
+identityTest(
+	"an escaped config link refuses prep and launches no child",
+	async () => {
+		const f = fixture();
+		let launches = 0;
+		try {
+			const outside = join(f.workerHome, "escaped-config.yml");
+			const config = join(f.boardHome, ".omp", "agent", "config.yml");
+			const content = "model: outside-fixture\n";
+			writeFileSync(outside, content, { mode: 0o600 });
+			const mode = statSync(outside).mode;
+			symlinkSync(outside, config);
+			await expect(
+				startRun({
+					...f.options,
+					launcher: () => {
+						launches++;
+						return fakeChild();
+					},
+				}),
+			).rejects.toThrow(
+				`merge turn configuration source escapes the board home: ${config}`,
+			);
+			expect(launches).toBe(0);
+			expect(readFileSync(outside, "utf8")).toBe(content);
+			expect(statSync(outside).mode).toBe(mode);
+		} finally {
+			f.cleanup();
+		}
+	},
+);
+
+identityTest.each([0o620, 0o602])(
+	"a writable config source with mode %i refuses prep and launches no child",
+	async (writableMode) => {
+		const f = fixture();
+		let launches = 0;
+		try {
+			const config = join(f.boardHome, ".omp", "agent", "config.yml");
+			const content = "model: writable-fixture\n";
+			writeFileSync(config, content);
+			chmodSync(config, writableMode);
+			const mode = statSync(config).mode;
+			await expect(
+				startRun({
+					...f.options,
+					launcher: () => {
+						launches++;
+						return fakeChild();
+					},
+				}),
+			).rejects.toThrow(
+				`merge turn configuration source is writable or not daemon-owned: ${config}`,
+			);
+			expect(launches).toBe(0);
+			expect(readFileSync(config, "utf8")).toBe(content);
+			expect(statSync(config).mode).toBe(mode);
+		} finally {
+			f.cleanup();
+		}
+	},
+);
+
 describe("local merge project identity", () => {
+	identityTest(
+		'unchanged Android command ANDROID_HOME="$HOME/android-sdk"; mkdir -p "$ANDROID_HOME/licenses" succeeds',
+		async () => {
+			const f = fixture();
+			try {
+				const handle = await startRun({
+					...f.options,
+					launcher: (_command, _args, options) =>
+						spawn(
+							"/bin/sh",
+							[
+								"-c",
+								`
+set -eu
+ANDROID_HOME="$HOME/android-sdk"; mkdir -p "$ANDROID_HOME/licenses"
+printf accepted > "$ANDROID_HOME/licenses/probe"
+test "$(cat "$ANDROID_HOME/licenses/probe")" = accepted
+printf '{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","content":[{"type":"text","text":"android uid=%s"}]}]}\\n' "$(id -u)"
+`,
+							],
+							options,
+						),
+				});
+				const result = await handle.done;
+				expect(result.stderrTail).toBe("");
+				expect(result.exitCode).toBe(0);
+				expect(result.finalText).toBe(`android uid=${ids.uid}`);
+			} finally {
+				f.cleanup();
+			}
+		},
+	);
+
 	identityTest.each([0o022, 0o077])(
 		"real local child uses the project uid, protected config, writable state, scratch, cache and sessions under umask %i",
 		async (umask) => {

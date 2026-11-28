@@ -496,7 +496,7 @@ function expectDotenvRestored(f: Fixture) {
 // This child replaces only the model process. Git, SQLite, module imports and filesystem reads stay real.
 const probe = String.raw`
 import { Database } from "bun:sqlite";
-import { chmodSync, existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, mkdirSync, renameSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, mkdirSync, renameSync, symlinkSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
@@ -579,6 +579,45 @@ state.query("INSERT INTO merge_probe VALUES (?)").run(input.trustedMarker);
 const sqlite = writableState && state.query("SELECT value FROM merge_probe ORDER BY rowid DESC LIMIT 1").get().value === input.trustedMarker;
 state.close();
 const stateDir = dirname(realpathSync(store));
+// The database and tool directories share the real per-run state parent.
+const toolTargets = [];
+for (const [name, target, keys] of [
+ ["android-sdk", "android-sdk", ["ANDROID_HOME", "ANDROID_SDK_ROOT"]],
+ [".android", "android", ["ANDROID_USER_HOME"]],
+ [".gradle", "gradle", ["GRADLE_USER_HOME"]],
+]) {
+ const path = join(home, name);
+ if (!lstatSync(path).isSymbolicLink()) throw new Error("missing fixed tool link: " + name);
+ const resolved = realpathSync(path);
+ if (resolved !== join(stateDir, target)) throw new Error("tool state escaped run: " + name);
+ const st = statSync(resolved);
+ if (st.uid !== process.getuid() || st.gid !== process.getgid() || (st.mode & 0o777) !== 0o700)
+  throw new Error("tool state ownership or mode: " + name);
+ if (readdirSync(path).length !== 0) throw new Error("tool state is not fresh: " + name);
+ for (const key of keys) {
+  if (process.env[key] !== path) throw new Error("inherited tool path survived: " + key);
+ }
+ toolTargets.push(resolved);
+}
+if (process.env.ANDROID_SDK_HOME !== home) throw new Error("legacy Android home escaped");
+for (const [base, paths] of [
+ [process.env.ANDROID_HOME, ["licenses/android-sdk-license", "platforms/android-fixture/package.xml"]],
+ [process.env.ANDROID_USER_HOME, ["cache/probe"]],
+ [process.env.GRADLE_USER_HOME, [
+  "wrapper/dists/gradle-fixture-bin/hash/gradle-fixture-bin.zip.lck",
+  "wrapper/dists/gradle-fixture-bin/hash/gradle-fixture-bin.zip",
+  "caches/modules-2/modules-2.lock", "caches/modules-2/files-2.1/probe",
+  "native/fixture/native-state", "daemon/fixture/registry.bin",
+ ]],
+ [join(home, ".gradle"), ["caches/default-home/probe"]],
+]) {
+ for (const name of paths) {
+  const path = join(base, name);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, "tool-state");
+  if (readFileSync(path, "utf8") !== "tool-state") throw new Error("tool write failed: " + name);
+ }
+}
 if (input.poisonState) {
  writeFileSync(join(stateDir, "config.yml"), "fixture: " + input.marker + "\n");
  mkdirSync(join(stateDir, "extensions"), { recursive: true });
@@ -604,6 +643,18 @@ if (input.denials) {
  chmodSync(join(accessible, "config.yml"), 0o600);
  writeFileSync(join(accessible, "config.yml"), "changed");
  renameSync(accessible, accessible + "-renamed");
+ const controlLink = join(stateDir, "tool-link-control");
+ symlinkSync(toolTargets[0], controlLink);
+ renameSync(controlLink, controlLink + "-renamed");
+ unlinkSync(controlLink + "-renamed");
+ symlinkSync(toolTargets[0], controlLink);
+ for (const name of ["android-sdk", ".android", ".gradle"]) {
+  const path = join(home, name);
+  deny("rename-" + name, () => renameSync(path, path + "-replaced"));
+  deny("unlink-" + name, () => unlinkSync(path));
+  deny("replace-" + name, () => renameSync(controlLink, path));
+ }
+ unlinkSync(controlLink);
  deny("private-store", () => readFileSync(input.privateStore));
  deny("git-config", () => writeFileSync(join(home, ".gitconfig"), "poison"));
  deny("config-file", () => writeFileSync(join(agent, "config.yml"), "poison"));
@@ -628,6 +679,7 @@ const report = {
  uid: process.getuid(), gid: process.getgid(), home, agent, stateDir, writes, sqlite, trustedStore,
  planted, trustedConfig, trustedModule, trustedSkill, trustedPlugin, trustedPluginSkill, denied, tokensAbsent, approved,
  credentialsAbsent, brokerGranted, brokerTokenFileAbsent,
+ toolTargets,
  helperAbsent: helper.code === 1, aliasAbsent: alias.code === 1, pagerAbsent: pager.code === 1,
 	dotenvAbsent: input.dotenvNames.every(name => !existsSync(join(process.cwd(), name))),
 	dotenvEnvAbsent: ["GIT_CONFIG_GLOBAL", "PI_PACKAGE_DIR", "OMP_PROFILE"].every(key => process.env[key] === undefined),
@@ -644,6 +696,7 @@ interface ProbeReport {
 	home: string;
 	agent: string;
 	stateDir: string;
+	toolTargets: string[];
 	writes: string[];
 	sqlite: boolean;
 	trustedStore: boolean;
@@ -692,6 +745,11 @@ async function mergeProbe(
 		...f.options,
 		env: {
 			...f.options.env,
+			ANDROID_HOME: join(f.sharedHome, "poison-sdk"),
+			ANDROID_SDK_ROOT: join(f.sharedHome, "poison-sdk-root"),
+			ANDROID_USER_HOME: join(f.projectHome, "poison-android"),
+			ANDROID_SDK_HOME: f.projectHome,
+			GRADLE_USER_HOME: join(f.projectLayer, "poison-gradle"),
 			...explicit,
 			...(extra.explicitTokens
 				? {
@@ -804,6 +862,13 @@ async function mergeProbe(
 	expect(existsSync(runMarkerPath(runtime))).toBe(false);
 	expect(existsSync(report.home)).toBe(false);
 	expect(existsSync(report.stateDir)).toBe(false);
+	expect(report.toolTargets).toEqual(
+		["android-sdk", "android", "gradle"].map((name) =>
+			join(report.stateDir, name),
+		),
+	);
+	for (const target of report.toolTargets)
+		expect(existsSync(target)).toBe(false);
 	expect(readLayerUse(f.boardHome)).toEqual([]);
 	return report;
 }
@@ -842,9 +907,10 @@ await import(${JSON.stringify(pathToFileURL(join(home, ".omp", "agent", "extensi
 describe("local merge trusted configuration boundary", () => {
 	for (const pinned of [false, true]) {
 		identityTest(
-			`${pinned ? "pinned" : "flat"} board config ignores project home and layer plants across two real runs`,
+			`${pinned ? "pinned" : "flat"} board config and fresh Android/Gradle state survive poisoned env across two real runs`,
 			async () => {
 				const f = fixture(pinned);
+				const previousUmask = process.umask(0o077);
 				try {
 					for (const home of [f.sharedHome, f.projectHome, f.projectLayer])
 						await poisonedControl(f, home);
@@ -853,6 +919,7 @@ describe("local merge trusted configuration boundary", () => {
 					expect(first.tokensAbsent).toBe(true);
 					expect(second.tokensAbsent).toBe(true);
 					expect(second.home).not.toBe(first.home);
+					expect(second.toolTargets).not.toEqual(first.toolTargets);
 					expect(second.agent).not.toBe(first.agent);
 					expect(second.stateDir).not.toBe(first.stateDir);
 					expect(f.requests).toEqual([]);
@@ -882,6 +949,7 @@ describe("local merge trusted configuration boundary", () => {
 						privateDb.close();
 					}
 				} finally {
+					process.umask(previousUmask);
 					await f.cleanup();
 				}
 			},
@@ -996,7 +1064,7 @@ process.exit(43);`,
 	);
 
 	rootTest(
-		"[root-only] dropped uid cannot read the private store or change protected config",
+		"[root-only] different uid writes Android/Gradle state but cannot change trusted config or tool links",
 		async () => {
 			const f = fixture(true);
 			try {
@@ -1010,7 +1078,17 @@ process.exit(43);`,
 					db.close();
 				}
 				const report = await mergeProbe(f, 4, { denials: true });
+				expect(report.uid).not.toBe(callerUid);
 				expect(report.denied).toEqual([
+					"rename-android-sdk",
+					"unlink-android-sdk",
+					"replace-android-sdk",
+					"rename-.android",
+					"unlink-.android",
+					"replace-.android",
+					"rename-.gradle",
+					"unlink-.gradle",
+					"replace-.gradle",
 					"private-store",
 					"git-config",
 					"config-file",
