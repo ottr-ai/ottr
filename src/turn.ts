@@ -2042,12 +2042,8 @@ type TurnSettle = {
 	holdReason: string | null;
 	/** OTTR-766: a merge-hold park deferred until the work check passed (planMergeHolds). */
 	holdPark: Next | null;
-	/** OTTR-1226: the tip a recovery of the merge machinery actually landed on the local
-	 * target branch — the hold-mismatch reset (resetBranchTo in parkHeldMismatch) and the
-	 * automatic rebase recovery (after rebaseTargetBranch converges). Null when neither
-	 * ran or both failed; the merge settle's ownership proof compares the live target
-	 * ref against it. */
-	resetTip: string | null;
+	/** The exact commit the last successful target-ref operation applies. */
+	mainTip: string | null;
 	// checks
 	workCard: boolean;
 	reviewFindings: RecordedFinding[];
@@ -2112,20 +2108,9 @@ export function createTurnLoop(
 ): TurnLoop {
 	notifyHook = ops.notifyLog;
 	const running = new Map<string, RunEntry>();
-	// OTTR-708: the main-checkout heads the board's own merge machinery advanced, per
-	// project — recorded once at the end of a merge settle, whatever path it took (the
-	// merge agent fast-forwards the main checkout before the push; the settle may reset
-	// the branch on a hold park; the push can fail, be rejected, be skipped, or be
-	// refused by a held merge). The cross-project checkout guard discounts a HEAD change
-	// whose new value is recorded here and leaves the tree clean, and skips a project
-	// whose own merge turn is in flight: merges of other projects run concurrently with
-	// this project's work turns by design.
+	// One receipt record feeds both guards. Only a successful ref operation writes
+	// its pinned result here, never a later observation of the shared checkout.
 	const boardPushedHeads = new Map<string, string>();
-	// OTTR-1226 send-back 6: the target-ref tips the board's merge machinery provably
-	// set (ownership-gated, unlike boardPushedHeads which caches the checkout HEAD and
-	// can hold a foreign detached head). The own-project main guard's discounts read
-	// this map, so a work-turn move to a foreign head is never exempted as board-owned.
-	const boardProvenTips = new Map<string, string>();
 	// OTTR-763: the ambiguous cross-checkout changes the guard saw (no card parked):
 	// the bell shows one notice per change, deduped by the change key, bounded and
 	// expiring. The state response reads them through checkoutNotices().
@@ -4753,7 +4738,7 @@ export function createTurnLoop(
 							pre.mainBase,
 							pre.branch,
 							[
-								boardProvenTips.get(name),
+								boardPushedHeads.get(name),
 								await ops
 									.targetSha(e.path, `refs/remotes/origin/${claimBranch}`)
 									.catch(() => null),
@@ -7390,11 +7375,7 @@ export function createTurnLoop(
 			keptFiles: undefined,
 			holdReason: null,
 			holdPark: null,
-			// OTTR-1226: the audited tip a hold-mismatch reset actually moved the target
-			// ref to (parkHeldMismatch); the merge settle's base refresh trusts only this,
-			// not the mismatch flag alone, which parkHeldMismatch sets before the reset
-			// and keeps when the reset failed.
-			resetTip: null,
+			mainTip: null,
 			workCard: false,
 			reviewFindings: [],
 			checkWillRun: false,
@@ -8107,6 +8088,7 @@ export function createTurnLoop(
 				// The board's own fast-forward integrates only a merged-verdict turn: a
 				// needs_you or ask-paused report must not publish its branch (OTTR-987).
 				st.result.outcome?.status === "integrated",
+				(tip) => recordMainUpdate(st, tip),
 			)
 			.then(async (p) =>
 				(p.status === "failed" || p.status === "rejected") &&
@@ -9078,10 +9060,7 @@ export function createTurnLoop(
 			(await ops
 				.resetBranchTo(st.e.path, branch, auditedTip)
 				.catch(() => false));
-		// OTTR-1226: only a reset that landed pins the audited tip; the merge settle's base
-		// refresh uses this, not the mismatch flag alone (parkHeldMismatch sets that before
-		// the reset and keeps it when the reset refused).
-		if (reset) st.resetTip = auditedTip;
+		if (reset && auditedTip !== null) recordMainUpdate(st, auditedTip);
 		if (!reset)
 			await st.log(
 				"! merge-hold park kept the held patches on the local target branch; resolve it by hand before any merge",
@@ -9708,24 +9687,10 @@ export function createTurnLoop(
 				needsReason: `Server push to origin failed: ${st.pushError}\nthe automatic rebase failed: ${rb.error}${ruleHint}`,
 			};
 		}
+		recordMainUpdate(st, rb.tip);
 		await st.log(
 			`- automatic rebase of ${branch} onto the fetched origin tip converged; running the merge gates (bun run check, bun test)`,
 		);
-		// OTTR-1226 send-back 3: the recovery moved the target branch onto the fetched tip
-		// (replaying its local commits), so the landed tip matches neither origin nor the
-		// card branch. Stamp it as the recovery's own landing: the merge settle's ownership
-		// proof refreshes the recorded base from it even when the gates then fail and the
-		// retry runs after a restart.
-		st.resetTip = await ops
-			.targetSha(st.e.path, `refs/heads/${branch}`)
-			.catch(() => null);
-		// OTTR-1226 send-back 4: record the recovery landing at once, so a concurrent work
-		// turn's settle during the gates window discounts the replayed tip instead of
-		// latching it as stray (recordBoardPushedHead re-records after the push).
-		if (st.resetTip !== null) {
-			boardPushedHeads.set(st.name, st.resetTip);
-			boardProvenTips.set(st.name, st.resetTip);
-		}
 		return await runRebaseGates(st, branch, retries, ruleHint, next);
 	}
 
@@ -9849,89 +9814,23 @@ export function createTurnLoop(
 		return next;
 	}
 
-	/** The verdict fixes after classify and recovery: hold parks, the lost-worktree rewrite,
-	 * the dispatch-context log, image quarantine, the model-restore requeue, mid-run steering,
-	 * reported dependencies, and the review/scout card parks. */
-	/** OTTR-708: records the head the merge machinery left in the project's main checkout,
-	 * so the checkout guard of a concurrent work turn in another project discounts the
-	 * board's own advance. Merge turns only; the interview, grill, and release variants
-	 * touch no merge machinery. OTTR-1226 gates the recording (and the row's recorded
-	 * base) on ownership — see the proof inside. */
-	async function recordBoardPushedHead(st: TurnSettle): Promise<void> {
-		if (
-			st.kind !== "merge" ||
-			st.idn.interview ||
-			st.idn.grill ||
-			st.idn.releaseCard
-		)
-			return;
-		const s = await ops.checkoutState(st.e.path).catch(() => null);
-		if (s === null || s.head === null) return;
-		const branch = localTargetBranch(st.header.target);
-		if (branch === null) return;
-		const targetTip = await ops
-			.targetSha(st.e.path, `refs/heads/${branch}`)
-			.catch(() => null);
-		if (targetTip === null) return;
-		// OTTR-1226: record only a head the board's machinery provably set. The recovery
-		// tip counts whenever the target ref sits exactly at it: the hold-mismatch reset
-		// (resetTip is stamped only when resetBranchTo landed — the mismatch flag alone
-		// is set before the reset and kept when it refused) and the rebase recovery
-		// (which replays the target's local commits onto the fetched tip, landing at a
-		// head that matches neither origin nor the card branch). The fast-forward counts
-		// only when the target ref sits at the card branch tip. A live head matching
-		// none of these is a concurrent work turn's advance: recording it in
-		// boardPushedHeads or main_base would launder that advance into a board-owned
-		// head, so both writes skip and the stale base keeps the guards honest.
-		const cardBranch = st.loc.special
-			? (st.task.branch ?? null)
-			: st.loc.branch;
-		let owned = st.resetTip !== null && targetTip === st.resetTip;
-		if (!owned && st.holdMismatch === null) {
-			const branchTip =
-				cardBranch === null || cardBranch === ""
-					? null
-					: await ops
-							.targetSha(st.e.path, `refs/heads/${cardBranch}`)
-							.catch(() => null);
-			owned = branchTip !== null && branchTip === targetTip;
-			if (!owned) {
-				const originTip = await ops
-					.targetSha(st.e.path, `refs/remotes/origin/${branch}`)
-					.catch(() => null);
-				owned = originTip !== null && originTip === targetTip;
-			}
-		}
-		if (!owned) return;
-		// The cross-guard discount caches the value the board's own operation produced
-		// (the proven target tip), never a later read of the shared checkout head: a
-		// foreign detached head must not be exempted as board-owned.
-		boardPushedHeads.set(st.name, targetTip);
-		boardProvenTips.set(st.name, targetTip);
-		await st.store.updateTask(st.id, { mainBase: targetTip });
+	/** Operation receipts are the only source of ownership for either guard. */
+	function recordMainUpdate(st: TurnSettle, tip: string): void {
+		st.mainTip = tip;
+		boardPushedHeads.set(st.name, tip);
 	}
 
-	/** OTTR-1226: the settle side of the work turn's main guard, shared by the normal
-	 * settle and the killed-run settle. Restores an on-card fast-forward to the recorded
-	 * ref and logs the event; latches and returns the ask for anything else. Null when
-	 * nothing moved or the ref is unreadable.
-	 * OTTR-1226 send-back 3: a merge turn of this project in flight is no longer a skip —
-	 * its machinery legitimately moves the target to the merger's branch tip, so that tip
-	 * is a discount; any other tip this turn produced still restores or latches before
-	 * the merger's push can run over it. */
+	/** Preserve the operation's result across a restart without adopting a later
+	 * ref value from a concurrent work turn or a foreign detached checkout. */
+	async function recordMainBase(st: TurnSettle): Promise<void> {
+		if (st.kind === "merge" && st.mainTip !== null)
+			await st.store.updateTask(st.id, { mainBase: st.mainTip });
+	}
+
+	/** The main guard restores an on-card move or holds an unexplained move.
+	 * An active merge exempts only its operation receipt, not its mutable branch. */
 	async function applyMainGuard(st: TurnSettle): Promise<string | null> {
 		if (st.mx.mainBefore === null) return null;
-		const inFlight = (await st.store.listTasks()).find(
-			(t) => t.stage === "merging" && t.state === "running",
-		);
-		const mergerTip =
-			inFlight === undefined ||
-			inFlight.branch === null ||
-			inFlight.branch === ""
-				? null
-				: await ops
-						.targetSha(st.e.path, `refs/heads/${inFlight.branch}`)
-						.catch(() => null);
 		const branch = localTargetBranch(st.header.target);
 		if (branch === null) return null;
 		const cardBranch = st.loc.special
@@ -9944,7 +9843,7 @@ export function createTurnLoop(
 			branch,
 			base,
 			cardBranch,
-			[boardProvenTips.get(st.name), mergerTip],
+			[boardPushedHeads.get(st.name)],
 		);
 		if (move.kind === "none") return null;
 		// OTTR-1226 send-back 5: when the turn started while the hold latched the live
@@ -9987,13 +9886,9 @@ export function createTurnLoop(
 				state: "needs_you",
 				needsReason: st.holdMismatch,
 			};
-		// OTTR-708: the merge machinery has done all it will do to the main checkout —
-		// the merge agent fast-forwarded it before the push, the settle may have reset
-		// the branch (resetBranchTo on a hold park), and the push attempt ended pushed,
-		// failed, rejected, or skipped, or was refused outright, or never ran. Record
-		// the head it left behind, whatever the path took, so the checkout guard of a
-		// concurrent work turn in another project discounts the board's own advance.
-		await recordBoardPushedHead(st);
+		// Preserve the last operation receipt even when the push fails. A later
+		// shared-ref value cannot replace it.
+		await recordMainBase(st);
 		if (
 			st.fromMain &&
 			!facts.integrated &&

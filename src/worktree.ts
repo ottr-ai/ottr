@@ -2020,6 +2020,7 @@ async function serverFastForward(
 	worktreePath: string,
 	target: string,
 	taskBranch: string,
+	onTargetUpdate?: (tip: string) => void,
 ): Promise<
 	| { status: "done"; output: string }
 	| { status: "failed"; error: string; output?: string }
@@ -2051,9 +2052,13 @@ async function serverFastForward(
 					redactUrlCredentials(`${r.stdout}${r.stderr}`).trim(),
 				),
 			};
+		onTargetUpdate?.(head);
 		return { status: "done", output: `${r.stdout}${r.stderr}`.trim() };
 	}
-	if (local === head) return { status: "done", output: "" };
+	if (local === head) {
+		onTargetUpdate?.(head);
+		return { status: "done", output: "" };
+	}
 	const holds = await git(
 		["merge-base", "--is-ancestor", head, local],
 		mainPath,
@@ -2090,6 +2095,7 @@ async function serverFastForward(
 			),
 		};
 	}
+	onTargetUpdate?.(head);
 	return { status: "done", output: `${r.stdout}${r.stderr}`.trim() };
 }
 
@@ -2227,6 +2233,8 @@ export async function serverMergePush(
 	 * ask-paused turn must not publish its branch. False keeps the old contract, where
 	 * only proof of a merge the agent already made reaches the push. */
 	fastForward = false,
+	/** Reports only the pinned commit the local fast-forward applies or verifies. */
+	onTargetUpdate?: (tip: string) => void,
 ): Promise<
 	| { status: "skipped" }
 	| { status: "pushed"; output: string }
@@ -2256,6 +2264,7 @@ export async function serverMergePush(
 			worktreePath,
 			target,
 			taskBranch,
+			onTargetUpdate,
 		);
 		if (ff.status === "failed") return ff;
 		ffOutput = ff.output;
@@ -2856,13 +2865,19 @@ export async function fetchPrHead(
  * of <branch>, which plain git performed on the real HEAD: the checkout now runs sealed and
  * the real HEAD file is repointed, so the branch never moves under a detached or stale
  * checkout (send-back 1).
+ * OTTR-1226: the replay runs on a private detached HEAD at the branch tip it read, and the
+ * branch moves by one compare-and-swap from that tip to the replayed commit. That commit is
+ * the receipt (`tip`) the merge settle records: a later read of main never becomes a result
+ * (docs/specs/work-turn-main-guard.md).
  */
 export async function rebaseTargetBranch(
 	mainPath: string,
 	branch: string,
 	/** OTTR-693: the Settings commit identity; null keeps the built-in Ottr one. */
 	identity: CommitIdentity | null = null,
-): Promise<{ ok: true } | { ok: false; conflict: boolean; error: string }> {
+): Promise<
+	{ ok: true; tip: string } | { ok: false; conflict: boolean; error: string }
+> {
 	const s = await openGitStub(mainPath, true);
 	if (!("run" in s))
 		return {
@@ -2916,16 +2931,41 @@ export async function rebaseTargetBranch(
 				};
 			}
 		}
+		const failed = (r: GitResult) => ({
+			ok: false as const,
+			conflict: false,
+			error: `${r.stdout}${r.stderr}`.trim() || `git exited ${r.code}`,
+		});
+		const ref = `refs/heads/${branch}`;
+		const tips = await git(
+			[
+				"rev-parse",
+				`${ref}^{commit}`,
+				`refs/remotes/origin/${branch}^{commit}`,
+			],
+			mainPath,
+		);
+		const [before = "", upstream = ""] = tips.stdout.trim().split("\n");
+		if (tips.code !== 0 || before === "" || upstream === "") return failed(tips);
+		// Only this operation writes the stub HEAD, so no shared ref can change the replay.
+		writeFileSync(path.join(s.dir, "HEAD"), `${before}\n`);
 		const r = await s.run([
 			// The replay re-creates commits, so it needs a committer identity; pin the board's
 			// own (the same app.ts pins) so a checkout without git config cannot wedge the
 			// automatic retry.
 			...identityArgs(identity),
 			"rebase",
-			`refs/remotes/origin/${branch}`,
-			branch,
+			upstream,
 		]);
-		if (r.code === 0) return { ok: true };
+		if (r.code === 0) {
+			const result = await s.run(["rev-parse", "--verify", "HEAD^{commit}"]);
+			if (result.code !== 0) return failed(result);
+			const tip = result.stdout.trim();
+			// The receipt is the exact argument this update applies, not a later read
+			// of main. Refuse a concurrent writer instead of replacing its commit.
+			const update = await s.run(["update-ref", "--no-deref", ref, tip, before]);
+			return update.code === 0 ? { ok: true, tip } : failed(update);
+		}
 		const out = `${r.stdout}${r.stderr}`;
 		const mergePath = await s.run(["rev-parse", "--git-path", "rebase-merge"]);
 		const applyPath = await s.run(["rev-parse", "--git-path", "rebase-apply"]);

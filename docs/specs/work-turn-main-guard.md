@@ -28,12 +28,10 @@ main checkout from work turns; the operator reset main by hand both times.
   settle (stopped, cancelled) alike, also when the card already parks. The illicit
   fast-forward under an integrated report parks with "Work turns do not merge" and
   must still go back. The card branch for the containment check comes from the run's
-  location (`loc.branch`), which prepare fills on a card's first turn. A merge turn of
-  the same project in flight is no skip: its machinery legitimately moves the target
-  to the merger's branch tip, so that tip is a discount, and any other tip the work
-  turn produced still restores or latches before the merger's push can run over it.
-  - Unmoved, unreadable ref, the head the board's merge machinery recorded, or the
-    in-flight merger's branch tip: nothing happens.
+  location (`loc.branch`), which prepare fills on a card's first turn. The receipt
+  of an active merge explains only its exact commit. A later read of its branch
+  cannot create a discount.
+  - Unmoved, unreadable ref, or the board's exact operation receipt: nothing happens.
   - Moved tip is on the card branch (it is an ancestor of the card branch head): the
     board resets the branch back to the recorded value with `git reset --keep`
     (`resetBranchTo`) and logs one event line on the card. The card branch keeps every
@@ -66,27 +64,42 @@ main checkout from work turns; the operator reset main by hand both times.
      moved off the latched tip, the fresh tip is a trusted
      baseline again — the latch clears, the base is recorded, and the guard stays
      armed.
-  2. The card's own recorded base, compared under the same discounts as the settle:
-     the head the board's own merge machinery left — the cross-project discount map,
-     which the recovery stamps the moment it lands, plus the origin tracking ref. A
-     moved tip on the card branch resets back, is logged, and the claim
-     proceeds; anything else latches and denies with the question. `mainUnpushed` is
-     no skip: it proves only that main has local-only commits, not that the board made
-     them, so a push-retry merge cannot start over an unexplained advance. The settle
-     refreshed the merging card's base to the head its merge left, so a re-merge reads
-     unmoved.
-- The merge settle records the head into two caches only when the board provably set
-  it: the cross-project discount map keeps the checkout HEAD (it compares checkout
-  heads), while the guard's own consumers read the proven target tip
-  (`boardProvenTips`) — the hold-mismatch reset counts only when it actually landed
-  (`resetTip` is stamped only when `resetBranchTo` landed; the mismatch flag alone is
-  set before the reset and kept when it refused), the fast-forward only when the
-  target ref sits at the card branch tip, and a target at the origin tip (the
-  canonical pushed state). The card's recorded base also refreshes to the proven
-  target tip. A live head matching none of these is a concurrent work turn's advance;
-  recording it would launder that advance into a board-owned head, so the writes skip
-  and the stale base keeps the next guard honest. A foreign detached head is never
-  exempted as board-owned.
+  2. The card's recorded base uses the same receipt as the settle, plus the origin
+     tracking ref. A moved tip on the card branch resets back and the claim
+     proceeds. Other moves latch the tip and deny the claim with the question.
+     `mainUnpushed` does not prove ownership and cannot bypass this check.
+- Both guards use one record of the board's target-ref update. The record contains
+  the exact commit that the operation applies. The merge card's base uses that
+  same commit. A later checkout HEAD or branch read cannot create an ownership
+  record.
+
+## Receipt invariant
+
+The bug class is **TOCTOU provenance laundering**: code treats a later observation
+of shared state as the result of its own earlier operation. Operation success
+proves no ownership of a subsequent ref value.
+
+Assumptions:
+
+- A work turn can change shared refs between any two asynchronous calls.
+- The board's private Git directory is outside the worker workspace.
+- A receipt identifies the target commit, not the checkout HEAD.
+
+The board records receipts at the operation boundary:
+
+- A fast-forward reports its pinned integration commit after success. A target
+  that already contains that commit produces no receipt for its unknown descendant.
+- A reset reports its requested commit only after success.
+- A rebase computes its result with a detached HEAD in a private Git directory.
+  It uses the existing index and object database without a second repository copy.
+  It then applies that known result with an expected-old-value ref update.
+  Its receipt contains the applied commit, never a later read of shared main.
+- One helper stores the receipt for both guards. The merge settle copies that
+  receipt into the card's base without new ownership checks against shared refs.
+
+A concurrent move cannot enter either guard's receipt record. A foreign detached
+checkout HEAD cannot enter it either. Receipts survive a failed push in the current
+loop. The card's base preserves the receipt across a restart.
 
 The user question names the moved tip, the card branch, and the recorded value, and
 asks the user to reset the main checkout back or resolve the commit, then reply.
@@ -113,6 +126,10 @@ settings row is ever deleted). Park reasons are display text only.
 - A failed push leaves main at the board's own merged head: the settle refreshed the
   merging card's base, and the in-memory or origin discounts cover other cards, so the
   push-hold flow behaves as before.
+- A rebase requires the target branch in the main checkout. An existing rebase
+  or a dirty checkout refuses the operation. A concurrent target-ref move fails
+  the expected-old-value update without a receipt or a forced reset.
+
 
 ## Acceptance checks
 
@@ -142,10 +159,20 @@ settings row is ever deleted). Park reasons are display text only.
     re-latches the new tip and parks, and never restores to the latched base.
 13. The active merge's push refuses a live target tip that contains the latched tip,
     not only an exact match.
+14. A concurrent work turn changes main after a rebase result. The board records
+    only the rebase receipt and the work guard holds the unexplained move.
+15. One loop observes the actual foreign detached HEAD during the merge settle.
+    A later work turn moves main there and the same loop holds the move.
+16. For fast-forward, reset, and rebase receipts, a subsequent foreign ref value
+    never becomes a guard exemption or the merge card's base.
+17. A fixed-seed property applies 100 real rebases. A foreign write follows each
+    successful ref update, before the operation returns. Each receipt keeps the
+    applied commit, while main keeps the foreign commit.
+
 
 ## Non-goals
 
-- No change to merge turns or to the push flow.
+- No change to the merge or push workflow. Internal operations return exact receipts.
 - No work-turn start block for cards that begin on an already-moved main (their merge
   claims hold via the latch; their settles re-ask).
 - Making the ref unwritable for the turn uid (task change 2): the turn uid can differ

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
 	appendFileSync,
@@ -375,6 +375,7 @@ describe("serverMergePush", () => {
 				chmodSync(p, 0o755);
 			}
 			const workTip = run(f.wt, "rev-parse", "HEAD");
+			const updates: string[] = [];
 			expect(
 				(
 					await serverMergePush(
@@ -385,11 +386,13 @@ describe("serverMergePush", () => {
 						null,
 						f.bare,
 						true,
+						(tip) => updates.push(tip),
 					)
 				).status,
 			).toBe("pushed");
 			expect(run(f.main, "rev-parse", "refs/heads/main")).toBe(workTip);
 			expect(run(f.bare, "rev-parse", "main")).toBe(workTip);
+			expect(updates).toEqual([workTip]);
 			// No hook fired: the fast-forward ran under git()'s argv pins.
 			expect(existsSync(marker)).toBe(false);
 			// Control: plain shell git in the same gitdir does run the hooks, so the
@@ -702,7 +705,11 @@ describe("serverMergePush", () => {
 			run(f.main, ...id, "add", ".");
 			run(f.main, ...id, "commit", "-qm", "local work");
 			expect(await fetchOriginBranch(f.main, "main", f.bare)).toBeNull();
-			expect(await rebaseTargetBranch(f.main, "main")).toEqual({ ok: true });
+			const rebased = await rebaseTargetBranch(f.main, "main");
+			expect(rebased).toEqual({
+				ok: true,
+				tip: run(f.main, "rev-parse", "refs/heads/main"),
+			});
 			run(
 				f.main,
 				"merge-base",
@@ -717,6 +724,109 @@ describe("serverMergePush", () => {
 			rmSync(f.dir, { recursive: true, force: true });
 		}
 	});
+
+	test("rebaseTargetBranch refuses a concurrent main move instead of issuing its receipt", async () => {
+		const f = fixture();
+		try {
+			const twin = join(f.dir, "twin");
+			run(f.dir, "clone", "-q", f.bare, twin);
+			const id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+			writeFileSync(join(twin, "move.txt"), "moved");
+			run(twin, ...id, "add", ".");
+			run(twin, ...id, "commit", "-qm", "another writer");
+			run(twin, "push", "-q", "origin", "main");
+			writeFileSync(join(f.main, "local.txt"), "local");
+			run(f.main, ...id, "add", ".");
+			run(f.main, ...id, "commit", "-qm", "local work");
+			const before = run(f.main, "rev-parse", "main");
+			const foreign = run(
+				f.main,
+				...id,
+				"commit-tree",
+				"HEAD^{tree}",
+				"-p",
+				before,
+				"-m",
+				"concurrent work",
+			);
+			expect(await fetchOriginBranch(f.main, "main", f.bare)).toBeNull();
+			const spawn = Bun.spawn;
+			let moved = false;
+			const intercept = spyOn(Bun, "spawn").mockImplementation((...args) => {
+				const argv = args[0];
+				if (Array.isArray(argv) && argv.includes("--no-deref")) {
+					run(f.main, "update-ref", "refs/heads/main", foreign, before);
+					moved = true;
+				}
+				return Reflect.apply(spawn, Bun, args);
+			});
+			try {
+				const result = await rebaseTargetBranch(f.main, "main");
+				expect(moved).toBe(true);
+				if (result.ok)
+					throw new Error("a concurrent ref move must refuse the rebase");
+				expect(result.conflict).toBe(false);
+				expect(result.error).toContain("cannot lock ref");
+				expect(run(f.main, "rev-parse", "main")).toBe(foreign);
+			} finally {
+				intercept.mockRestore();
+			}
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	});
+
+	test("rebaseTargetBranch receipts exclude every later shared-ref value", async () => {
+		const f = fixture(false);
+		const spawn = Bun.spawn;
+		const base = run(f.main, "rev-parse", "main");
+		const tree = run(f.main, "rev-parse", "main^{tree}");
+		const id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+		try {
+			await fc.assert(
+				fc.asyncProperty(fc.uuid(), async (nonce) => {
+					const commit = (name: string) =>
+						run(f.main, ...id, "commit-tree", tree, "-p", base, "-m", name);
+					const before = commit(`local-${nonce}`);
+					const upstream = commit(`upstream-${nonce}`);
+					const foreign = commit(`foreign-${nonce}`);
+					run(f.main, "update-ref", "refs/heads/main", before);
+					run(f.main, "update-ref", "refs/remotes/origin/main", upstream);
+					const applied = { tip: "" };
+					let move = Promise.resolve();
+					const intercept = spyOn(Bun, "spawn").mockImplementation(
+						(...args) => {
+							const child = Reflect.apply(spawn, Bun, args);
+							const argv = args[0];
+							if (Array.isArray(argv) && argv.includes("--no-deref")) {
+								applied.tip = argv[argv.indexOf("refs/heads/main") + 1] ?? "";
+								// Register before the caller awaits exit. The foreign write
+								// follows the successful update, before the operation returns.
+								move = child.exited.then((code: number) => {
+									if (code === 0)
+										run(f.main, "update-ref", "refs/heads/main", foreign);
+								});
+							}
+							return child;
+						},
+					);
+					try {
+						const result = await rebaseTargetBranch(f.main, "main");
+						await move;
+						expect(result).toEqual({ ok: true, tip: applied.tip });
+						expect(applied.tip).not.toBe("");
+						expect(applied.tip).not.toBe(foreign);
+						expect(run(f.main, "rev-parse", "main")).toBe(foreign);
+					} finally {
+						intercept.mockRestore();
+					}
+				}),
+				{ numRuns: 100 },
+			);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
 
 	test("rebaseTargetBranch replays commits with the identity the board pins", async () => {
 		const f = fixture();
@@ -749,7 +859,10 @@ describe("serverMergePush", () => {
 					name: "Board Bot",
 					email: "board@ottr.dev",
 				}),
-			).toEqual({ ok: true });
+			).toEqual({
+				ok: true,
+				tip: run(f.main, "rev-parse", "refs/heads/main"),
+			});
 			const who = run(
 				f.main,
 				"log",
@@ -860,7 +973,11 @@ describe("serverMergePush", () => {
 			run(twin, "push", "-q", "origin", "main");
 			expect(await fetchOriginBranch(f.main, "main", f.bare)).toBeNull();
 
-			expect(await rebaseTargetBranch(f.main, "main")).toEqual({ ok: true });
+			const recovered = await rebaseTargetBranch(f.main, "main");
+			expect(recovered).toEqual({
+				ok: true,
+				tip: run(f.main, "rev-parse", "refs/heads/main"),
+			});
 			expect(run(f.main, "symbolic-ref", "--short", "HEAD")).toBe("main");
 			expect(run(f.main, "rev-parse", "HEAD")).toBe(
 				run(f.main, "rev-parse", "refs/heads/main"),
@@ -2587,7 +2704,11 @@ describe("planted git drivers (OTTR-1038)", () => {
 			run(twin, ...id, "commit", "-qm", "another writer");
 			run(twin, "push", "-q", "origin", "main");
 			expect(await fetchOriginBranch(f.main, "main", f.bare)).toBeNull();
-			expect(await rebaseTargetBranch(f.main, "main")).toEqual({ ok: true });
+			const replayed = await rebaseTargetBranch(f.main, "main");
+			expect(replayed).toEqual({
+				ok: true,
+				tip: run(f.main, "rev-parse", "refs/heads/main"),
+			});
 			run(
 				f.main,
 				"merge-base",

@@ -118,6 +118,9 @@ See the [service quota specification](docs/specs/service-quotas.md) for the inte
 | Review | A read-only card runs the full verification, mutation tests, a security audit and a UI/UX check, and files its findings as task cards. |
 | Release | **Create release** runs the review since the last tag, tags the reviewed commit and creates the GitHub release. |
 
+Ottr checks the main ref after each work turn. It restores an on-card move or holds
+the project's merges for a user decision. See the [main guard specification](docs/specs/work-turn-main-guard.md).
+
 [docs/how-it-works.md](docs/how-it-works.md) has the architecture, the task life cycle and the diagrams.
 
 ## Learn more
