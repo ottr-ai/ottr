@@ -128,10 +128,11 @@ settings row is ever deleted). Park reasons are display text only.
 - A failed push leaves main at the board's own merged head: the settle refreshed the
   merging card's base, and the in-memory or origin discounts cover other cards, so the
   push-hold flow behaves as before.
-- A rebase requires the target branch in the main checkout and a non-null receipt.
-  An existing rebase, a dirty checkout, or a live main that differs from the
-  receipt refuses recovery. A later ref move fails the expected-old-value update
-  without a receipt or a forced reset.
+- A rebase requires a non-null receipt. A leftover rebase state in the main checkout is
+  recovered first, and a checkout that sits on another branch is switched to the target
+  branch (OTTR-1038), both sealed. After that, a dirty checkout or a live main that
+  differs from the receipt refuses recovery. A later ref move fails the
+  expected-old-value update without a receipt or a forced reset.
 
 
 ## Acceptance checks
