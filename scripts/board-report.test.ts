@@ -532,7 +532,7 @@ describe("report", () => {
 			releaseVersion: null,
 			// The findings hold anchors at doneAt, else createdAt (OTTR-1253): the
 			// note names the review and the held time.
-			createdAt: F.now - 3_600_000,
+			createdAt: F.now - 60_000,
 		}),
 		card({
 			id: "T-11",
@@ -674,7 +674,7 @@ describe("report", () => {
 
 	test("renders the table, the questions and the checkouts over a real-state shape", async () => {
 		const out = await report(s, F.now);
-		// Header with the open count (8 open: T-8 done and T-10 cancelled drop out).
+		// Header with the open count (9 open: T-8 done and T-10 cancelled drop out).
 		expect(out).toContain(
 			"Board at 2025-10-09T08:53:20.000Z: 9 open, 2 running, maxTotal 3, drain none.",
 		);
@@ -682,15 +682,17 @@ describe("report", () => {
 		expect(out).not.toContain("WARNING:");
 		// Stuck rows sort first; the question row follows the stuck one.
 		expect(out.indexOf("p/T-7")).toBeLessThan(out.indexOf("p/T-1"));
-		// The queued merge names both the review hold and the active merge slot.
-		const mergeRow = out
-			.split("\n")
-			.find((row) => row.startsWith("| br-fixt-a1/T-5 T |"));
-		expect(mergeRow).toContain("| merging/queued | OK |");
-		expect(mergeRow).toContain("review T-6");
-		expect(mergeRow).toContain("T-11");
+		// T-5 is a queued merge behind the review parked at merging: the real
+		// mergeHold names the findings hold in its note, and T-11's merge turn
+		// of the same project adds the merge-slot hold.
+		expect(out).toContain(
+			"| br-fixt-a1/T-5 T | merging/queued | OK | waiting for the review's findings to be implemented (review T-6, held 1m, cap frees at 2025-10-11T08:52:20.000Z); a merge runs: T-11 |  |",
+		);
 		expect(out).toContain(
 			"| br-fixt-a1/T-6 T | merging/idle | OK | release waits for its findings | waiting for the review's findings",
+		);
+		expect(out).toContain(
+			'- br-fixt-a1/T-6: holds 1 queued merge — "waiting for the review\'s findings to be implemented" held 1m (cap: 2025-10-11T08:52:20.000Z).',
 		);
 		// T-3's dep T-12 is done and lives only in allCards (OTTR-1255): depsOpen
 		// resolves it as done, so the note names only the everywhere-missing T-9.
