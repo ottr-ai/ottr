@@ -363,8 +363,8 @@ export function ensureLayerCopy(
  * and of whether alate still holds the source layer. Markers whose holders
  * are gone age out the same way. Runs inside the caller's decision lock, so
  * every read-decide-delete below is atomic across the workers and re-reads
- * the current marker state. Runtime migration fails closed before deletion;
- * removal itself stays best effort.
+ * the current marker state. Runtime migration preserves collisions before
+ * deletion. Unsafe paths and I/O errors fail closed; removal stays best effort.
  */
 function pruneLayerCopies(
 	layerDir: string,
@@ -411,7 +411,7 @@ function pruneLayerCopies(
 		if (marker !== null && marker.mtimeMs >= staleCutoff) continue;
 		// Old copies can still hold local runtime files from before OTTR-1339.
 		// Migrate only a final copy that this locked retention pass can delete.
-		// A migration error must preserve the copy and stop the new start.
+		// Unsafe paths or I/O errors must preserve the copy and stop the new start.
 		if (entry.isDirectory())
 			setupTurnHome(path, workerHome, ids, false, turnHome.home);
 		try {

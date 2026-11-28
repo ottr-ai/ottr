@@ -853,7 +853,19 @@ Writable directories stay below `<turn home>/home/.omp`.
 A pinned copy links its runtime directories to these permanent project paths.
 Layer pruning cannot remove pending outbox entries, blobs, or session files.
 Setup moves old project-owned runtime files without overwrites.
-If files conflict, setup preserves both files and fails the start.
+
+If paths conflict, setup keeps the canonical entries and permits the start.
+It preserves the legacy entries below
+`<turn home>/home/.omp/runtime-conflicts/<copy-id>/<kind>-<device>-<inode>/<relative-path>`.
+The worker log names this private recovery root.
+
+This policy also covers file/directory collisions and owned symlinks inside runtime trees.
+Setup never reads through these nested symlinks.
+Only relative links inside their runtime tree become active.
+Absolute links and links outside that tree go to recovery.
+Repeated starts reuse the same inode-specific recovery target.
+Foreign ownership, unsafe private paths, and I/O errors still fail the start.
+
 The spawn removes inherited `PI_CONFIG_DIR`, `OMP_DAEMON_DIR`, `XDG_DATA_HOME`,
 `XDG_STATE_HOME`, and `XDG_CACHE_HOME` overrides.
 Defaults then derive from the private `HOME`.

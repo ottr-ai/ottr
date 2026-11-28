@@ -186,15 +186,32 @@ Its `.omp` and `.omp/agent` directories retain the pinned configuration.
 Layer pruning removes only the copy and its links, never the project runtime.
 Setup moves existing project-owned runtime files to the permanent paths.
 It never imports shared runtime data or overwrites a different existing file.
-If two files conflict, setup fails and preserves both files.
+
+Canonical entries win ordinary path collisions.
+Setup preserves conflicting legacy entries below
+`<turn home>/home/.omp/runtime-conflicts/<copy-id>/<kind>-<device>-<inode>/<relative-path>`.
+Device and inode values use exact integers.
+`kind` separates directories from other entry types.
+Relative paths retain their `.omp/` prefix.
+
+Setup preserves both versions and permits the new start.
+The worker log names the recovery root.
+
+This policy covers cache files, durable files, and file/directory collisions.
+Setup preserves owned symlinks within runtime trees without a read through their targets.
+Only relative links inside their runtime tree become active.
+Absolute links and links outside that tree go to recovery.
+Repeated or overlapping migrations reuse the same inode-specific recovery target.
+Conflicting outbox entries remain available for inspection rather than duplicate dispatch.
+
 Before prune deletes an eligible old copy, setup migrates its private runtime.
 Live-marker copies and temporary copies do not enter this migration.
-A migration error blocks both the deletion and the new start.
+Foreign ownership, unsafe private paths, and I/O errors still block deletion and the new start.
 
 Setup migrates an existing trusted flat `.omp` link as the project uid.
 It also repairs startup paths in new and reused layer copies as that uid.
 Root never creates, chowns, or chmods through nested uid-mutable paths.
-Setup rejects foreign symlinks instead of a write through their targets.
+Setup rejects foreign symlinks at required private paths instead of a write through their targets.
 Setup errors reach the caller before omp starts.
 
 Root's runtime directories need no shared write access. They can keep `0755`
@@ -445,7 +462,14 @@ Other local agent kinds retain their current identity.
   through a pinned copy. It releases that copy, then prepares a new layer.
   The old copy disappears, but the project files remain available through the new copy.
 - A legacy copy with local runtime files and no live marker migrates before
-  prune removes it. A conflicting destination blocks deletion and preserves both files.
+  prune removes it. An ordinary collision preserves both versions without a start failure.
+- Two old layer versions with fixed-name cache files migrate without an operator repair.
+  The canonical bytes remain unchanged, and the recovery directory retains each legacy version.
+  Repeated starts succeed after prune removes both old copies.
+- File/directory collisions and owned nested symlinks preserve their contents without a read outside the private tree.
+  The recovery directories remain private to the project uid.
+- Overlapping migrations preserve both versions and start both clients without duplicate recovery files.
+- A real peer archives a symlink after the directory read. The first setup still completes.
 - After deployment, check each worker that receives the test turns.
   If the interim repair remains, restore root ownership on all seven repaired directories listed above.
   Restore `0700` on `/root/.omp/run` and `/root/.omp/run/daemons`.

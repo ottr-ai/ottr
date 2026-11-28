@@ -37,13 +37,15 @@ const PRIVATE_HOME_SETUP = `
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-const uid = process.getuid();
+const uid = BigInt(process.getuid());
 const flags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
 const fds = [];
+let recoveryRoot;
+let recovered = false;
 const at = (fd, name) => "/proc/self/fd/" + fd + "/" + name;
 const stat = (entry) => {
 	try {
-		return fs.lstatSync(entry);
+		return fs.lstatSync(entry, { bigint: true });
 	} catch (error) {
 		if (error.code !== "ENOENT") throw error;
 		return null;
@@ -52,7 +54,7 @@ const stat = (entry) => {
 const pin = (entry) => {
 	const fd = fs.openSync(entry, flags);
 	fds.push(fd);
-	if (fs.fstatSync(fd).uid !== uid)
+	if (fs.fstatSync(fd, { bigint: true }).uid !== uid)
 		throw new Error("turn-uid: refusing foreign directory " + entry);
 	fs.fchmodSync(fd, 0o700);
 	return fd;
@@ -78,15 +80,18 @@ const removeRuntimeLink = (entry, rel, home, canonical = null) => {
 		}
 	}
 };
-const directory = (parent, name, rel, home) => {
-	const entry = at(parent, name);
-	removeRuntimeLink(entry, rel, home);
+const ownedDirectory = (entry) => {
 	try {
 		fs.mkdirSync(entry, { mode: 0o700 });
 	} catch (error) {
 		if (error.code !== "EEXIST") throw error;
 	}
 	return pin(entry);
+};
+const directory = (parent, name, rel, home) => {
+	const entry = at(parent, name);
+	removeRuntimeLink(entry, rel, home);
+	return ownedDirectory(entry);
 };
 const link = (parent, name, rel, always = false) => {
 	const entry = at(parent, name);
@@ -103,28 +108,46 @@ const closeFrom = (start) => {
 };
 const sameInode = (a, b) => a !== null && b !== null && a.dev === b.dev && a.ino === b.ino;
 const conflict = (rel) => new Error("turn-uid: runtime migration conflict " + rel);
-const mergeRuntime = (source, target, rel) => {
-	let names;
+const recoveryTarget = (before, rel) => {
+	const kind = before.isDirectory() ? "dir" : "entry";
+	const parts = [path.basename(options.home), kind + "-" + before.dev + "-" + before.ino, ...rel.split("/")];
+	let parent = recoveryRoot;
+	let prefix = ".omp/runtime-conflicts";
+	for (const name of parts.slice(0, -1)) {
+		prefix += "/" + name;
+		parent = directory(parent, name, prefix, options.runtimeHome);
+	}
+	recovered = true;
+	const name = parts[parts.length - 1];
+	return { parent, name, rel: prefix + "/" + name };
+};
+const linkFile = (from, to, before) => {
 	try {
-		names = fs.readdirSync("/proc/self/fd/" + source);
+		fs.linkSync(from, to);
+	} catch (error) {
+		if ((error.code !== "EEXIST" && error.code !== "ENOENT") || !sameInode(before, stat(to)))
+			throw error;
+	}
+};
+const mergeRuntime = (source, target, rel) => {
+	let entries;
+	try {
+		entries = fs.readdirSync("/proc/self/fd/" + source, { withFileTypes: true });
 	} catch (error) {
 		// A completed migration can remove the empty source before this read.
 		if (error.code !== "ENOENT" || fs.fstatSync(source).nlink !== 0 || fs.fstatSync(target).nlink === 0)
 			throw error;
 		return;
 	}
-	for (const name of names) {
+	for (const entry of entries) {
+		const name = entry.name;
 		const from = at(source, name);
 		const to = at(target, name);
 		const childRel = rel + "/" + name;
 		const before = stat(from);
 		if (before === null) {
-			// Another setup removes a source entry only after it preserves the target.
-			if (stat(to) === null) throw conflict(childRel);
-			continue;
-		}
-		if (before.isSymbolicLink()) {
-			removeRuntimeLink(from, childRel, options.home);
+			// An archived symlink intentionally has no canonical entry.
+			if (stat(to) === null && !entry.isSymbolicLink()) throw conflict(childRel);
 			continue;
 		}
 		if (before.uid !== uid) throw new Error("turn-uid: refusing foreign runtime entry " + childRel);
@@ -136,10 +159,17 @@ const mergeRuntime = (source, target, rel) => {
 					child = pin(from);
 				} catch (error) {
 					// A concurrent migration can remove the now-empty source directory.
-					if (error.code === "ENOENT" && stat(to)?.isDirectory()) continue;
+					if (error.code === "ENOENT" && stat(to) !== null) continue;
 					throw error;
 				}
-				const destination = directory(target, name, childRel, options.runtimeHome);
+				let destination;
+				try {
+					destination = ownedDirectory(to);
+				} catch (error) {
+					if (error.code !== "ENOTDIR" && error.code !== "ELOOP") throw error;
+					const recovery = recoveryTarget(before, childRel);
+					destination = directory(recovery.parent, recovery.name, recovery.rel, options.runtimeHome);
+				}
 				mergeRuntime(child, destination, childRel);
 				try {
 					fs.rmdirSync(from);
@@ -151,23 +181,48 @@ const mergeRuntime = (source, target, rel) => {
 				closeFrom(start);
 			}
 		} else {
-			if (!before.isFile() && !before.isSocket() && !before.isFIFO()) throw conflict(childRel);
-			try {
-				// Hard links preserve the inode and never overwrite an existing file.
-				fs.linkSync(from, to);
-			} catch (error) {
-				// EEXIST or a removed source is safe only for the same migrated inode.
-				if (error.code !== "EEXIST" && error.code !== "ENOENT") throw error;
-				if (!sameInode(before, stat(to))) throw conflict(childRel);
-			}
-			const current = stat(from);
-			if (!sameInode(before, stat(to)) || (current !== null && !sameInode(before, current)))
+			if (!before.isFile() && !before.isSymbolicLink() && !before.isSocket() && !before.isFIFO())
 				throw conflict(childRel);
+			const start = fds.length;
 			try {
-				fs.unlinkSync(from);
-			} catch (error) {
-				// The matching target inode proves another setup already moved this file.
-				if (error.code !== "ENOENT") throw error;
+				let destination = to;
+				if (before.isSymbolicLink()) {
+					let linkTarget;
+					try {
+						linkTarget = fs.readlinkSync(from);
+					} catch (error) {
+						if (error.code !== "ENOENT") throw error;
+						if (sameInode(before, stat(to))) continue;
+					}
+					const parts = childRel.split("/");
+					const root = path.join(options.home, ...parts.slice(0, parts[1] === "agent" ? 3 : 2));
+					const resolved = linkTarget === undefined ? null
+						: path.resolve(path.dirname(path.join(options.home, childRel)), linkTarget);
+					if (linkTarget === undefined || path.isAbsolute(linkTarget)
+						|| (resolved !== root && !resolved.startsWith(root + path.sep))) {
+						const recovery = recoveryTarget(before, childRel);
+						destination = at(recovery.parent, recovery.name);
+					}
+				}
+				try {
+					linkFile(from, destination, before);
+				} catch (error) {
+					if (error.code !== "EEXIST" && error.code !== "ENOENT") throw error;
+					const recovery = recoveryTarget(before, childRel);
+					destination = at(recovery.parent, recovery.name);
+					linkFile(from, destination, before);
+				}
+				const current = stat(from);
+				if (!sameInode(before, stat(destination)) || (current !== null && !sameInode(before, current)))
+					throw conflict(childRel);
+				try {
+					fs.unlinkSync(from);
+				} catch (error) {
+					// The preserved inode proves another setup already moved this entry.
+					if (error.code !== "ENOENT") throw error;
+				}
+			} finally {
+				closeFrom(start);
 			}
 		}
 	}
@@ -257,6 +312,7 @@ const prepare = (homePath, flat) => {
 };
 try {
 	const canonical = prepare(options.runtimeHome, true);
+	recoveryRoot = directory(canonical.omp, "runtime-conflicts", ".omp/runtime-conflicts", options.runtimeHome);
 	const destinations = new Map();
 	for (const [parent, prefix, names] of [
 		[canonical.omp, ".omp", ompRuntime],
@@ -282,6 +338,8 @@ try {
 			}
 		}
 	}
+	if (recovered)
+		console.warn("turn-uid: runtime conflicts preserved at " + JSON.stringify(path.join(options.runtimeHome, ".omp/runtime-conflicts")));
 } finally {
 	closeFrom(0);
 }
@@ -343,4 +401,6 @@ export function setupTurnHome(
 		throw new Error(
 			`turn-uid: private HOME setup failed: ${result.stderr.trim() || `exit ${result.status}, signal ${result.signal}`}`,
 		);
+	const warnings = result.stderr.trim();
+	if (warnings) console.warn(warnings);
 }

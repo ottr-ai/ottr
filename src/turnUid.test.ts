@@ -576,25 +576,61 @@ function seedRuntimeConflict(
 	);
 }
 
-function assertRuntimeConflict(
-	copy: string,
+function runtimeRecoveryEntries(
+	runtimeHome: string,
+	ids: TurnIdentity,
+): { path: string; kind: string; content: string; dev: string; ino: string }[] {
+	return JSON.parse(
+		runRuntimeChild(
+			ids,
+			`
+			const fs = require("node:fs");
+			const path = require("node:path");
+			const root = path.join(process.env.HOME, ".omp/runtime-conflicts");
+			const uid = BigInt(process.getuid());
+			const entries = [];
+			const visit = (dir, rel) => {
+				const directory = fs.lstatSync(dir, { bigint: true });
+				if (directory.uid !== uid || (directory.mode & 0o077n) !== 0n)
+					throw new Error("recovery directory is not private");
+				for (const name of fs.readdirSync(dir)) {
+					const entry = path.join(dir, name);
+					const child = path.join(rel, name);
+					const st = fs.lstatSync(entry, { bigint: true });
+					if (st.uid !== uid) throw new Error("wrong recovery owner");
+					if (st.isDirectory()) visit(entry, child);
+					else {
+						const kind = st.isSymbolicLink() ? "symlink" : st.isFile() ? "file"
+							: st.isSocket() ? "socket" : st.isFIFO() ? "fifo" : null;
+						if (kind === null) throw new Error("unsupported recovery entry");
+						const content = kind === "file" ? fs.readFileSync(entry, "utf8")
+							: kind === "symlink" ? fs.readlinkSync(entry) : "";
+						entries.push({ path: child, kind, content, dev: String(st.dev), ino: String(st.ino) });
+					}
+				}
+			};
+			visit(root, "");
+			console.log(JSON.stringify(entries.sort((a, b) => a.path.localeCompare(b.path))));
+			`,
+			[],
+			runtimeHome,
+		),
+	);
+}
+
+function assertRecoveredRuntimeConflict(
 	runtimeHome: string,
 	ids: TurnIdentity,
 ): void {
 	const pending = ".omp/agent/hindsight-outbox/pending";
-	for (const [home, content] of [
-		[copy, "old pending"],
-		[runtimeHome, "permanent pending"],
-	] as const) {
-		expect(
-			runRuntimeChild(
-				ids,
-				`console.log(require("node:fs").readFileSync(process.argv[1], "utf8"));`,
-				[join(home, pending)],
-			),
-		).toBe(`${content}\n`);
-		expect(statSync(join(home, pending)).uid).toBe(ids.uid);
-	}
+	expect(readFileSync(join(runtimeHome, pending), "utf8")).toBe(
+		"permanent pending",
+	);
+	const recovered = runtimeRecoveryEntries(runtimeHome, ids).filter((entry) =>
+		entry.path.endsWith(`/${pending}`),
+	);
+	expect(recovered).toHaveLength(1);
+	expect(recovered[0]?.content).toBe("old pending");
 }
 
 function assertPrivateStartup(
@@ -968,19 +1004,25 @@ describe("OTTR-1339: private omp startup paths", () => {
 			);
 			seedRuntimeConflict(old, turnHome.home, ids);
 			const before = sharedRuntimeSnapshot(fixture.workerHome);
-			expect(() =>
+			const current = ensureLayerCopy(
+				prune ? layerB : layerA,
+				turnHome,
+				fixture.workerHome,
+				ids,
+			);
+			expect(existsSync(old)).toBe(!prune);
+			assertRecoveredRuntimeConflict(turnHome.home, ids);
+			const recovered = runtimeRecoveryEntries(turnHome.home, ids);
+			expect(
 				ensureLayerCopy(
 					prune ? layerB : layerA,
 					turnHome,
 					fixture.workerHome,
 					ids,
 				),
-			).toThrow(/conflict/i);
-			expect(existsSync(old)).toBe(true);
-			expect(
-				lstatSync(join(old, ".omp/agent/hindsight-outbox")).isDirectory(),
-			).toBe(true);
-			assertRuntimeConflict(old, turnHome.home, ids);
+			).toBe(current);
+			expect(runtimeRecoveryEntries(turnHome.home, ids)).toEqual(recovered);
+			assertRecoveredRuntimeConflict(turnHome.home, ids);
 			expect(sharedRuntimeSnapshot(fixture.workerHome)).toEqual(before);
 		});
 
@@ -1122,6 +1164,7 @@ describe("OTTR-1339: private omp startup paths", () => {
 			".omp/agent",
 			...OMP_RUNTIME_DIRS,
 			".omp/run/daemons",
+			".omp/runtime-conflicts",
 		].entries()) {
 			for (const kind of ["symlink", "file"]) {
 				const turnHome = prepareTurnHome(
@@ -1191,9 +1234,10 @@ describe("OTTR-1339: private omp startup paths", () => {
 	});
 
 	test("overlapping starts migrate legacy flat homes and reused pinned runtime links", () => {
-		for (const variant of ["flat", "pinned", "conflict"]) {
+		for (const variant of ["flat", "pinned", "conflict", "archive-direct"]) {
 			const pinned = variant !== "flat";
-			const conflict = variant === "conflict";
+			const direct = variant === "archive-direct";
+			const conflict = variant === "conflict" || direct;
 			const fixture = runtimeFixture();
 			const ids = selfIds();
 			const project = "overlapping-runtime";
@@ -1221,9 +1265,23 @@ describe("OTTR-1339: private omp startup paths", () => {
 				);
 			}
 			const saved = pinned ? JSON.parse(privateRuntimeSnapshot(home, ids)) : [];
+			const archivalLinks = 1024;
+			if (conflict)
+				runRuntimeChild(
+					ids,
+					`
+					const fs = require("node:fs");
+					const path = require("node:path");
+					for (let index = 0; index < Number(process.argv[2]); index++)
+						fs.symlinkSync("/outside-runtime/" + index,
+							path.join(process.argv[1], ".omp/cache/archival-link-" + index));
+					`,
+					[home, String(archivalLinks)],
+				);
 			const before = sharedRuntimeSnapshot(fixture.workerHome);
 			const startScript = `
 				import { prepareTurnHome, applyTurnHomeEnv } from ${JSON.stringify(new URL("./turnUid.ts", import.meta.url).href)};
+				import { setupTurnHome } from ${JSON.stringify(new URL("./turnHomeSetup.ts", import.meta.url).href)};
 				const fs = require("node:fs");
 				const path = require("node:path");
 				const [data, index] = process.argv.slice(1);
@@ -1236,22 +1294,19 @@ describe("OTTR-1339: private omp startup paths", () => {
 				});
 				process.send("ready");
 				await barrier.promise;
-				let result;
-				try {
-					result = applyTurnHomeEnv(
+				let home;
+				if (fixture.direct) {
+					setupTurnHome(fixture.home, fixture.workerHome, fixture.ids, false, turnHome.home);
+					home = fixture.home;
+				} else {
+					home = applyTurnHomeEnv(
 						{ HOME: fixture.pinned ? fixture.layer : fixture.workerHome },
 						{ workerHome: fixture.workerHome, turnHome, ids: fixture.ids },
-					);
-				} catch (error) {
-					if (!fixture.conflict || !/conflict/i.test(String(error))) throw error;
+					).home;
 				}
-				if (fixture.conflict) {
-					if (result) throw new Error("conflicting runtime files must fail");
-				} else {
-					const clients = path.join(result.home, ".omp/run/daemons/concurrent-" + index, "clients");
-					fs.mkdirSync(clients, { recursive: true, mode: 0o700 });
-					fs.writeFileSync(path.join(clients, "client"), "turn:" + index);
-				}
+				const clients = path.join(home, ".omp/run/daemons/concurrent-" + index, "clients");
+				fs.mkdirSync(clients, { recursive: true, mode: 0o700 });
+				fs.writeFileSync(path.join(clients, "client"), "turn:" + index);
 				process.disconnect();
 			`;
 			runRuntimeChild(
@@ -1285,26 +1340,55 @@ describe("OTTR-1339: private omp startup paths", () => {
 				}
 				`,
 				[
-					JSON.stringify({ ...fixture, ids, project, pinned, conflict, layer }),
+					JSON.stringify({
+						...fixture,
+						ids,
+						project,
+						pinned,
+						conflict,
+						layer,
+						home,
+						direct,
+					}),
 					startScript,
 				],
 			);
 			if (conflict) {
-				assertRuntimeConflict(home, turnHome.home, ids);
-			} else {
-				for (const index of ["0", "1"])
-					expect(
-						readFileSync(
-							join(home, `.omp/run/daemons/concurrent-${index}/clients/client`),
-							"utf8",
-						),
-					).toBe(`turn:${index}`);
-				for (const base of [home, turnHome.home])
-					expect(JSON.parse(privateRuntimeSnapshot(base, ids))).toEqual(
-						expect.arrayContaining(saved),
+				assertRecoveredRuntimeConflict(turnHome.home, ids);
+				const recovered = runtimeRecoveryEntries(turnHome.home, ids);
+				for (let index = 0; index < archivalLinks; index++) {
+					const rel = `.omp/cache/archival-link-${index}`;
+					const entries = recovered.filter((entry) =>
+						entry.path.endsWith(`/${rel}`),
 					);
-				assertPrivateStartup(home, fixture.workerHome, ids, turnHome.home);
+					expect(entries).toHaveLength(1);
+					expect(entries[0]).toMatchObject({
+						kind: "symlink",
+						content: `/outside-runtime/${index}`,
+					});
+					expect(readdirSync(join(turnHome.home, ".omp/cache"))).not.toContain(
+						`archival-link-${index}`,
+					);
+				}
 			}
+			for (const index of ["0", "1"])
+				expect(
+					readFileSync(
+						join(home, `.omp/run/daemons/concurrent-${index}/clients/client`),
+						"utf8",
+					),
+				).toBe(`turn:${index}`);
+			const expected = conflict
+				? saved.filter(
+						([rel]: [string]) => rel !== ".omp/agent/hindsight-outbox/pending",
+					)
+				: saved;
+			for (const base of [home, turnHome.home])
+				expect(JSON.parse(privateRuntimeSnapshot(base, ids))).toEqual(
+					expect.arrayContaining(expected),
+				);
+			if (!conflict)
+				assertPrivateStartup(home, fixture.workerHome, ids, turnHome.home);
 			expect(sharedRuntimeSnapshot(fixture.workerHome)).toEqual(before);
 		}
 	}, 30_000);
@@ -3192,4 +3276,383 @@ rootTest("a turn uid can fork twelve parallel children", () => {
 	);
 	expect(probe.stderr.toString()).not.toContain("Cannot fork");
 	expect(probe.exitCode).toBe(0);
+});
+
+describe("OTTR-1339: non-blocking runtime recovery", () => {
+	test("two legacy cache versions preserve all bytes and permit later starts", () => {
+		const fixture = runtimeFixture();
+		const ids = isRoot ? projectTurnUid("cache-recovery") : selfIds();
+		const turnHome = prepareTurnHome(fixture.homesRoot, "cache-recovery", ids);
+		const layers = ["cache-a", "cache-b", "cache-c", "cache-d"].map((id) =>
+			join(fixture.workerHome, ".alate/layers", id),
+		);
+		for (const layer of layers) seedRuntimeLayer(layer, fixture.workerHome);
+		const old = ["cache-a", "cache-b"].map((id) =>
+			seedLegacyRuntimeCopy(turnHome, id, fixture.workerHome, ids),
+		);
+		applyTurnHomeEnv(
+			{ HOME: fixture.workerHome },
+			{ ...fixture, turnHome, ids },
+		);
+		const paths = [
+			".omp/puppeteer/package.json",
+			".omp/puppeteer/node_modules/module/package.json",
+			".omp/natives/native-index.json",
+			".omp/cache/native-diff.cache",
+			".omp/webcache/index.json",
+			".omp/logs/omp.log",
+			".omp/run/daemon-info.json",
+			".omp/sessions/session.json",
+			".omp/agent/blobs/blob",
+			".omp/agent/hindsight-outbox/pending",
+		];
+		const versions = ["old-a", "old-b", "current"];
+		const bases = [...old, turnHome.home];
+		runRuntimeChild(
+			ids,
+			`
+			const fs = require("node:fs");
+			const path = require("node:path");
+			const [bases, versions, paths] = process.argv.slice(1).map(JSON.parse);
+			for (let index = 0; index < bases.length; index++)
+				for (const rel of paths) {
+					const file = path.join(bases[index], rel);
+					fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+					fs.writeFileSync(file, JSON.stringify({ version: versions[index], rel }), { mode: 0o600 });
+				}
+			`,
+			[JSON.stringify(bases), JSON.stringify(versions), JSON.stringify(paths)],
+		);
+		const original = old.map((home) =>
+			paths.map((rel) => lstatSync(join(home, rel), { bigint: true })),
+		);
+		const before = sharedRuntimeSnapshot(fixture.workerHome);
+		const current = ensureLayerCopy(
+			layers[2]!,
+			turnHome,
+			fixture.workerHome,
+			ids,
+		);
+		for (const home of old) expect(existsSync(home)).toBe(false);
+		const recovered = runtimeRecoveryEntries(turnHome.home, ids);
+		for (const [index, rel] of paths.entries()) {
+			expect(readFileSync(join(turnHome.home, rel), "utf8")).toBe(
+				JSON.stringify({ version: "current", rel }),
+			);
+			for (const [version, id] of ["cache-a", "cache-b"].entries()) {
+				const entries = recovered.filter(
+					(entry) =>
+						entry.path.startsWith(`${id}/`) && entry.path.endsWith(`/${rel}`),
+				);
+				expect(entries).toHaveLength(1);
+				expect(entries[0]).toMatchObject({
+					kind: "file",
+					content: JSON.stringify({ version: versions[version], rel }),
+					dev: String(original[version]?.[index]?.dev),
+					ino: String(original[version]?.[index]?.ino),
+				});
+			}
+		}
+		expect(ensureLayerCopy(layers[2]!, turnHome, fixture.workerHome, ids)).toBe(
+			current,
+		);
+		const next = ensureLayerCopy(layers[3]!, turnHome, fixture.workerHome, ids);
+		runRuntimeChild(
+			ids,
+			`require("node:fs").mkdirSync(process.argv[1], { recursive: true, mode: 0o700 });`,
+			[join(next, ".omp/run/daemons/recovered/clients")],
+		);
+		expect(statSync(join(next, ".omp/run/daemons/recovered/clients")).uid).toBe(
+			ids.uid,
+		);
+		expect(runtimeRecoveryEntries(turnHome.home, ids)).toEqual(recovered);
+		expect(sharedRuntimeSnapshot(fixture.workerHome)).toEqual(before);
+	});
+
+	for (const [sourceKind, targetKind] of [
+		["directory", "file"],
+		["file", "directory"],
+		["symlink", "file"],
+		["file", "symlink"],
+	] as const) {
+		test(`${sourceKind}/${targetKind} collisions preserve both entries and permit prune`, () => {
+			const fixture = runtimeFixture();
+			const project = `recovery-${sourceKind}-${targetKind}`;
+			const ids = isRoot ? projectTurnUid(project) : selfIds();
+			const turnHome = prepareTurnHome(fixture.homesRoot, project, ids);
+			const layerA = join(fixture.workerHome, ".alate/layers/shape-a");
+			const layerB = join(fixture.workerHome, ".alate/layers/shape-b");
+			seedRuntimeLayer(layerA, fixture.workerHome);
+			seedRuntimeLayer(layerB, fixture.workerHome);
+			const old = seedLegacyRuntimeCopy(
+				turnHome,
+				"shape-a",
+				fixture.workerHome,
+				ids,
+			);
+			applyTurnHomeEnv(
+				{ HOME: fixture.workerHome },
+				{ ...fixture, turnHome, ids },
+			);
+			const rel = ".omp/cache/collision";
+			runRuntimeChild(
+				ids,
+				`
+				const fs = require("node:fs");
+				const path = require("node:path");
+				const [source, target, sourceKind, targetKind] = process.argv.slice(1);
+				for (const [entry, kind, content] of [
+					[source, sourceKind, "legacy bytes"], [target, targetKind, "current bytes"],
+				]) {
+					if (kind === "directory") {
+						fs.mkdirSync(entry, { mode: 0o700 });
+						fs.writeFileSync(path.join(entry, "payload"), content, { mode: 0o600 });
+					} else if (kind === "symlink") fs.symlinkSync(content, entry);
+					else fs.writeFileSync(entry, content, { mode: 0o600 });
+				}
+				`,
+				[join(old, rel), join(turnHome.home, rel), sourceKind, targetKind],
+			);
+			const sourceRel = sourceKind === "directory" ? `${rel}/payload` : rel;
+			const original = lstatSync(join(old, sourceRel), { bigint: true });
+			const before = sharedRuntimeSnapshot(fixture.workerHome);
+			ensureLayerCopy(layerB, turnHome, fixture.workerHome, ids);
+			expect(existsSync(old)).toBe(false);
+			const entries = runtimeRecoveryEntries(turnHome.home, ids).filter(
+				(entry) => entry.path.endsWith(`/${sourceRel}`),
+			);
+			expect(entries).toHaveLength(1);
+			expect(entries[0]).toMatchObject({
+				kind: sourceKind === "symlink" ? "symlink" : "file",
+				content: "legacy bytes",
+				dev: String(original.dev),
+				ino: String(original.ino),
+			});
+			const canonical = join(turnHome.home, rel);
+			if (targetKind === "symlink")
+				expect(readlinkSync(canonical)).toBe("current bytes");
+			else
+				expect(
+					readFileSync(
+						targetKind === "directory" ? join(canonical, "payload") : canonical,
+						"utf8",
+					),
+				).toBe("current bytes");
+			expect(sharedRuntimeSnapshot(fixture.workerHome)).toEqual(before);
+		});
+	}
+
+	test("legacy node_modules symlinks retain their private package targets", () => {
+		const fixture = runtimeFixture();
+		const ids = isRoot ? projectTurnUid("runtime-package-links") : selfIds();
+		const turnHome = prepareTurnHome(
+			fixture.homesRoot,
+			"runtime-package-links",
+			ids,
+		);
+		const layer = join(fixture.workerHome, ".alate/layers/package-links");
+		seedRuntimeLayer(layer, fixture.workerHome);
+		const old = seedLegacyRuntimeCopy(
+			turnHome,
+			"package-links",
+			fixture.workerHome,
+			ids,
+		);
+		runRuntimeChild(
+			ids,
+			`
+			const fs = require("node:fs");
+			const path = require("node:path");
+			const base = path.join(process.argv[1], ".omp/puppeteer/node_modules");
+			for (const name of [".bin", "pkg"]) fs.mkdirSync(path.join(base, name), { recursive: true, mode: 0o700 });
+			fs.writeFileSync(path.join(base, "pkg/tool.js"), "private package", { mode: 0o600 });
+			fs.symlinkSync("../pkg/tool.js", path.join(base, ".bin/tool"));
+			`,
+			[old],
+		);
+		const current = ensureLayerCopy(layer, turnHome, fixture.workerHome, ids);
+		const link = join(current, ".omp/puppeteer/node_modules/.bin/tool");
+		expect(lstatSync(link).isSymbolicLink()).toBe(true);
+		expect(readlinkSync(link)).toBe("../pkg/tool.js");
+		expect(readFileSync(link, "utf8")).toBe("private package");
+		expect(runtimeRecoveryEntries(turnHome.home, ids)).toEqual([]);
+	});
+
+	test("a peer archive after readdir does not block the original setup", () => {
+		const fixture = runtimeFixture();
+		const ids = selfIds();
+		const turnHome = prepareTurnHome(
+			fixture.homesRoot,
+			"archive-interleave",
+			ids,
+		);
+		const old = seedLegacyRuntimeCopy(
+			turnHome,
+			"archive-interleave",
+			fixture.workerHome,
+			ids,
+		);
+		const rel = ".omp/cache/peer-link";
+		symlinkSync("/outside-runtime/peer", join(old, rel));
+		const marker = join(turnHome.home, ".peer-finished");
+		const cache = realpathSync(join(old, ".omp/cache"));
+		const hook = `
+			const io = require("node:fs");
+			const read = io.readdirSync;
+			let fired = false;
+			io.readdirSync = (entry, ...rest) => {
+				const entries = read(entry, ...rest);
+				if (!fired && io.realpathSync(entry) === ${JSON.stringify(cache)}) {
+					fired = true;
+					const peer = require("node:child_process").spawnSync(process.execPath,
+						["--eval", peerProgram],
+						{ cwd: "/", env: { HOME: ${JSON.stringify(old)} }, encoding: "utf8", timeout: 10000 });
+					if (peer.error) throw peer.error;
+					if (peer.status !== 0) throw new Error("peer migration failed: " + peer.stderr);
+					io.writeFileSync(${JSON.stringify(marker)}, "peer finished", { flag: "wx", mode: 0o600 });
+				}
+				return entries;
+			};
+		`;
+		const before = sharedRuntimeSnapshot(fixture.workerHome);
+		runRuntimeChild(
+			ids,
+			`
+			const child = require("node:child_process");
+			const spawn = child.spawnSync;
+			child.spawnSync = (command, args, options) => {
+				const wrapper = "const peerProgram = " + JSON.stringify(args[1]) + ";\\n"
+					+ ${JSON.stringify(hook)}
+					+ "\\nawait import('data:text/javascript;base64,' + Buffer.from(peerProgram).toString('base64'));";
+				return spawn(command, [args[0], wrapper, ...args.slice(2)], options);
+			};
+			// Import after the spawn hook. A static import bypasses this test boundary.
+			const { setupTurnHome } = await import(${JSON.stringify(new URL("./turnHomeSetup.ts", import.meta.url).href)});
+			setupTurnHome(${JSON.stringify(old)}, ${JSON.stringify(fixture.workerHome)}, ${JSON.stringify(ids)}, false, ${JSON.stringify(turnHome.home)});
+			require("node:fs").mkdirSync(${JSON.stringify(join(old, ".omp/run/daemons/interleaved/clients"))}, { recursive: true });
+			`,
+			[],
+		);
+		expect(readFileSync(marker, "utf8")).toBe("peer finished");
+		const entries = runtimeRecoveryEntries(turnHome.home, ids).filter((entry) =>
+			entry.path.endsWith(`/${rel}`),
+		);
+		expect(entries).toHaveLength(1);
+		expect(entries[0]).toMatchObject({
+			kind: "symlink",
+			content: "/outside-runtime/peer",
+		});
+		expect(readdirSync(join(turnHome.home, ".omp/cache"))).not.toContain(
+			"peer-link",
+		);
+		expect(
+			statSync(join(old, ".omp/run/daemons/interleaved/clients")).uid,
+		).toBe(ids.uid);
+		expect(sharedRuntimeSnapshot(fixture.workerHome)).toEqual(before);
+	});
+
+	test("property: runtime recovery preserves filenames and confines symlinks", () => {
+		const fixture = runtimeFixture();
+		const ids = selfIds();
+		const turnHome = prepareTurnHome(
+			fixture.homesRoot,
+			"recovery-property",
+			ids,
+		);
+		applyTurnHomeEnv(
+			{ HOME: fixture.workerHome },
+			{ ...fixture, turnHome, ids },
+		);
+		let sequence = 0;
+		const names = fc
+			.array(
+				fc.constantFrom(
+					"a",
+					"Z",
+					"0",
+					"-",
+					"_",
+					".",
+					" ",
+					"'",
+					"[",
+					"]",
+					"κ",
+					"\\",
+				),
+				{
+					minLength: 1,
+					maxLength: 12,
+				},
+			)
+			.map((chars) => `file-${chars.join("")}.cache`);
+		fc.assert(
+			fc.property(
+				names,
+				fc.constantFrom("internal", "absolute", "escape"),
+				(name, kind) => {
+					const id = `property-${sequence++}`;
+					const layer = join(fixture.workerHome, ".alate/layers", id);
+					const old = join(turnHome.layers, id);
+					const rel = `.omp/cache/${name}`;
+					const linkRel = `.omp/cache/${id}-${name}.link`;
+					const target =
+						kind === "internal"
+							? `./${name}`
+							: kind === "absolute"
+								? join(old, rel)
+								: `../../${name}`;
+					mkdirSync(layer, { recursive: true });
+					mkdirSync(join(old, ".omp/cache"), { recursive: true, mode: 0o700 });
+					const legacy = `legacy:${id}`;
+					writeFileSync(join(old, rel), legacy, { mode: 0o600 });
+					writeFileSync(join(turnHome.home, rel), "canonical", { mode: 0o600 });
+					const original = lstatSync(join(old, rel), { bigint: true });
+					symlinkSync(target, join(old, linkRel));
+					const originalLink = lstatSync(join(old, linkRel), { bigint: true });
+					ensureLayerCopy(layer, turnHome, fixture.workerHome, ids);
+					expect(readFileSync(join(turnHome.home, rel), "utf8")).toBe(
+						"canonical",
+					);
+					const recovered = runtimeRecoveryEntries(turnHome.home, ids);
+					const entries = recovered.filter(
+						(entry) =>
+							entry.dev === String(original.dev) &&
+							entry.ino === String(original.ino),
+					);
+					expect(entries).toHaveLength(1);
+					expect(entries[0]?.content).toBe(legacy);
+					expect(entries[0]?.path.endsWith(`/${rel}`)).toBe(true);
+					const root = realpathSync(
+						join(turnHome.home, ".omp/runtime-conflicts"),
+					);
+					expect(
+						realpathSync(join(root, entries[0]!.path)).startsWith(`${root}/`),
+					).toBe(true);
+					const links = recovered.filter(
+						(entry) =>
+							entry.dev === String(originalLink.dev) &&
+							entry.ino === String(originalLink.ino),
+					);
+					if (kind === "internal") {
+						expect(readlinkSync(join(turnHome.home, linkRel))).toBe(target);
+						expect(readFileSync(join(turnHome.home, linkRel), "utf8")).toBe(
+							"canonical",
+						);
+						expect(links).toHaveLength(0);
+					} else {
+						expect(
+							readdirSync(join(turnHome.home, ".omp/cache")),
+						).not.toContain(`${id}-${name}.link`);
+						expect(links).toHaveLength(1);
+						expect(links[0]).toMatchObject({
+							kind: "symlink",
+							content: target,
+						});
+					}
+				},
+			),
+			{ seed: 1339, numRuns: 100 },
+		);
+	}, 60_000);
 });
