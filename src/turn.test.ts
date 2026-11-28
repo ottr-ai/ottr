@@ -36718,7 +36718,9 @@ describe("work turn main guard (own project)", () => {
 			}),
 		);
 		const workTurn = loop.runTurn(store.name, work.id);
+		await eventually(() => record.runs.length === 1);
 		const mergerTurn = loop.runTurn(store.name, merger.id);
+		await eventually(() => mainTip === "rebase9");
 		await flushPromises();
 
 		// The merger's recovery landed the replayed tip mid-run; the suspended work
@@ -36729,7 +36731,7 @@ describe("work turn main guard (own project)", () => {
 				outcome: { status: "answered", summary: "did it" } satisfies Outcome,
 			}),
 		);
-		await flushPromises();
+		await workTurn;
 		const workAfter = (await store.getTask(work.id))!;
 		expect(workAfter.state).not.toBe("needs_you");
 		expect(await store.getMainHoldTip()).toBeNull();
