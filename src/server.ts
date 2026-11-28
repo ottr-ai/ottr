@@ -945,8 +945,8 @@ const loop = createTurnLoop(projects, {
 	pushAuthKind: (url) => app.pushAuthKind(url),
 	githubAuthHint: (url) => app.githubAuthHint(url),
 	fetchOriginBranch,
-	rebaseTargetBranch: (mainPath, branch) =>
-		rebaseTargetBranch(mainPath, branch, shared.commitIdentity),
+	rebaseTargetBranch: (mainPath, branch, expectedTip) =>
+		rebaseTargetBranch(mainPath, branch, expectedTip, shared.commitIdentity),
 	// OTTR-693: the commit identity every turn falls back to when its home names none.
 	commitIdentity: () => shared.commitIdentity,
 	// OTTR-876: the read-only GitHub token a turn may hold (docs/specs/turn-read-token.md);

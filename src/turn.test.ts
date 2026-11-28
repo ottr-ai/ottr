@@ -151,6 +151,7 @@ import {
 	pushBranch as pushBranchReal,
 	checkedOutBranch as realCheckedOutBranch,
 	resetBranchTo as realResetBranchTo,
+	rebaseTargetBranch as realRebaseTargetBranch,
 	checkoutState as realCheckoutState,
 	cleanMergeTree as realCleanMergeTree,
 	commitsAhead as realCommitsAhead,
@@ -35345,6 +35346,7 @@ describe("work turn main guard (own project)", () => {
 		run(["config", "user.email", "t@t"]);
 		run(["config", "user.name", "t"]);
 		writeFileSync(join(dir, "base.txt"), "one\n");
+		writeFileSync(join(dir, ".gitignore"), ".tasks/\n");
 		run(["add", "."]);
 		run(["commit", "-q", "-m", "base"]);
 		return { store, dir, run, base: run(["rev-parse", "main"]) };
@@ -37406,7 +37408,7 @@ describe("work turn main guard (own project)", () => {
 		expect(await store.getMainHoldTip()).toBe("foreign");
 		expect((await store.getTask(merger.id))!.mainBase).toBe("replayed");
 	});
-	test("operation receipts never adopt later shared ref values", async () => {
+	test("operation receipts exclude shared ref writes after their updates", async () => {
 		for (const operation of ["fast-forward", "reset", "rebase"] as const) {
 			const store = await freshStore();
 			const record = baseRecord();
@@ -37508,5 +37510,108 @@ describe("work turn main guard (own project)", () => {
 			expect((await store.getTask(work.id))!.state).toBe("needs_you");
 			expect(await store.getMainHoldTip()).toBe("foreign");
 		}
+	});
+
+	test("a foreign main move during fetch refuses real rebase recovery", async () => {
+		const { store, run, base } = await guardRepo();
+		run(["checkout", "-q", "-b", "ott/m"]);
+		writeFileSync(join(store.path, "merge.txt"), "merge\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "card work"]);
+		const merged = run(["rev-parse", "HEAD"]);
+		run(["checkout", "-q", "-b", "foreign"]);
+		writeFileSync(join(store.path, "foreign.txt"), "foreign\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "foreign work"]);
+		const foreign = run(["rev-parse", "HEAD"]);
+		run(["checkout", "-q", "-b", "upstream", base]);
+		writeFileSync(join(store.path, "upstream.txt"), "upstream\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "upstream work"]);
+		const upstream = run(["rev-parse", "HEAD"]);
+		run(["checkout", "-q", "main"]);
+		run(["update-ref", "refs/remotes/origin/main", upstream]);
+
+		const record = baseRecord();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		await store.setSettings({ originUrl: "https://github.com/x/y" });
+		const work = await store.createTask("work please");
+		await store.updateTask(work.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+		});
+		const merger = await store.createTask("merge work");
+		await store.updateTask(merger.id, {
+			stage: "merging",
+			branch: "ott/m",
+			worktree: "wt-m",
+			mainBase: base,
+		});
+		const workDone = Promise.withResolvers<RunResult>();
+		let pushes = 0;
+		let gates = 0;
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				isIntegrated: async () => true,
+				rebaseTargetBranch: realRebaseTargetBranch,
+				serverMergePush: async (...args) => {
+					pushes += 1;
+					run(["merge", "--ff-only", merged]);
+					args[7]?.(merged);
+					return {
+						status: "rejected" as const,
+						error: "! [rejected] main -> main (non-fast-forward)",
+					};
+				},
+				fetchOriginBranch: async () => {
+					run(["merge", "--ff-only", foreign]);
+					return null;
+				},
+				runMergeGates: async () => {
+					gates += 1;
+					return { ok: false, output: "unexpected replay" };
+				},
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done:
+							record.runs.length === 1
+								? workDone.promise
+								: Promise.resolve(
+										runResult({
+											outcome: {
+												status: "integrated",
+												summary: "complete",
+											} satisfies Outcome,
+										}),
+									),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		const workTurn = loop.runTurn(store.name, work.id);
+		await eventually(() => record.runs.length === 1);
+		await loop.runTurn(store.name, merger.id);
+		workDone.resolve(
+			runResult({
+				outcome: { status: "answered", summary: "complete" } satisfies Outcome,
+			}),
+		);
+		await workTurn;
+		expect((await store.getTask(merger.id))!.mainBase).toBe(merged);
+		expect((await store.getTask(merger.id))!.needsReason).toContain("merge receipt");
+		expect(gates).toBe(0);
+		expect(pushes).toBe(1);
+		expect(await refTip(store.path, "refs/heads/main")).toBe(foreign);
+		expect((await store.getTask(merger.id))!.state).toBe("needs_you");
+		expect((await store.getTask(work.id))!.state).toBe("needs_you");
+		expect(await store.getMainHoldTip()).toBe(foreign);
 	});
 });

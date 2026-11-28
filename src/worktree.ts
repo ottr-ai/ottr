@@ -2865,19 +2865,28 @@ export async function fetchPrHead(
  * of <branch>, which plain git performed on the real HEAD: the checkout now runs sealed and
  * the real HEAD file is repointed, so the branch never moves under a detached or stale
  * checkout (send-back 1).
- * OTTR-1226: the replay runs on a private detached HEAD at the branch tip it read, and the
- * branch moves by one compare-and-swap from that tip to the replayed commit. That commit is
- * the receipt (`tip`) the merge settle records: a later read of main never becomes a result
+ * OTTR-1226: the merge's receipt (`expectedTip`) is both the replay's input and the expected
+ * old value of its one ref update. The replay runs on a private detached HEAD at that commit,
+ * and the branch moves by one compare-and-swap from it to the replayed commit, which is the
+ * receipt (`tip`) the merge settle records. A missing or different live tip refuses the
+ * rebase before any replay: a later read of main never becomes an input or a result
  * (docs/specs/work-turn-main-guard.md).
  */
 export async function rebaseTargetBranch(
 	mainPath: string,
 	branch: string,
+	expectedTip: string | null,
 	/** OTTR-693: the Settings commit identity; null keeps the built-in Ottr one. */
 	identity: CommitIdentity | null = null,
 ): Promise<
 	{ ok: true; tip: string } | { ok: false; conflict: boolean; error: string }
 > {
+	if (expectedTip === null)
+		return {
+			ok: false,
+			conflict: false,
+			error: "cannot rebase without the merge receipt",
+		};
 	const s = await openGitStub(mainPath, true);
 	if (!("run" in s))
 		return {
@@ -2946,9 +2955,16 @@ export async function rebaseTargetBranch(
 			mainPath,
 		);
 		const [before = "", upstream = ""] = tips.stdout.trim().split("\n");
-		if (tips.code !== 0 || before === "" || upstream === "") return failed(tips);
-		// Only this operation writes the stub HEAD, so no shared ref can change the replay.
-		writeFileSync(path.join(s.dir, "HEAD"), `${before}\n`);
+		if (tips.code !== 0 || before === "" || upstream === "")
+			return failed(tips);
+		if (before !== expectedTip)
+			return {
+				ok: false,
+				conflict: false,
+				error: "cannot rebase: main no longer matches the merge receipt",
+			};
+		// The receipt supplies the input. Only this operation writes the stub HEAD.
+		writeFileSync(path.join(s.dir, "HEAD"), `${expectedTip}\n`);
 		const r = await s.run([
 			// The replay re-creates commits, so it needs a committer identity; pin the board's
 			// own (the same app.ts pins) so a checkout without git config cannot wedge the
@@ -2963,7 +2979,13 @@ export async function rebaseTargetBranch(
 			const tip = result.stdout.trim();
 			// The receipt is the exact argument this update applies, not a later read
 			// of main. Refuse a concurrent writer instead of replacing its commit.
-			const update = await s.run(["update-ref", "--no-deref", ref, tip, before]);
+			const update = await s.run([
+				"update-ref",
+				"--no-deref",
+				ref,
+				tip,
+				expectedTip,
+			]);
 			return update.code === 0 ? { ok: true, tip } : failed(update);
 		}
 		const out = `${r.stdout}${r.stderr}`;

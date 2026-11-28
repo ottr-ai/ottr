@@ -9666,7 +9666,7 @@ export function createTurnLoop(
 			`- push rejected and origin moved: trying the automatic rebase of ${branch} onto the fetched tip first`,
 		);
 		const rb = await ops
-			.rebaseTargetBranch(st.e.path, branch)
+			.rebaseTargetBranch(st.e.path, branch, st.mainTip)
 			.catch((err: unknown) => ({
 				ok: false as const,
 				conflict: false,

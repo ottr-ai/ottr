@@ -90,16 +90,18 @@ The board records receipts at the operation boundary:
 - A fast-forward reports its pinned integration commit after success. A target
   that already contains that commit produces no receipt for its unknown descendant.
 - A reset reports its requested commit only after success.
-- A rebase computes its result with a detached HEAD in a private Git directory.
-  It uses the existing index and object database without a second repository copy.
-  It then applies that known result with an expected-old-value ref update.
-  Its receipt contains the applied commit, never a later read of shared main.
+- A rebase requires this merge's receipt (`st.mainTip`) as its expected base.
+  A null receipt or a different live main refuses recovery before replay.
+  The private detached HEAD starts from the receipt, not from shared main.
+  The operation applies its result with the receipt as the expected old ref value.
+  A live ref read can check equality, but cannot supply the expected base.
 - One helper stores the receipt for both guards. The merge settle copies that
   receipt into the card's base without new ownership checks against shared refs.
 
-A concurrent move cannot enter either guard's receipt record. A foreign detached
-checkout HEAD cannot enter it either. Receipts survive a failed push in the current
-loop. The card's base preserves the receipt across a restart.
+The receipt fixes the rebase input and its expected old ref value. The private
+HEAD fixes its output. Tests cover foreign writes before replay, before the ref
+update, and after the ref update. Receipts survive a failed push in the current loop.
+The card's base preserves the receipt across a restart.
 
 The user question names the moved tip, the card branch, and the recorded value, and
 asks the user to reset the main checkout back or resolve the commit, then reply.
@@ -126,9 +128,10 @@ settings row is ever deleted). Park reasons are display text only.
 - A failed push leaves main at the board's own merged head: the settle refreshed the
   merging card's base, and the in-memory or origin discounts cover other cards, so the
   push-hold flow behaves as before.
-- A rebase requires the target branch in the main checkout. An existing rebase
-  or a dirty checkout refuses the operation. A concurrent target-ref move fails
-  the expected-old-value update without a receipt or a forced reset.
+- A rebase requires the target branch in the main checkout and a non-null receipt.
+  An existing rebase, a dirty checkout, or a live main that differs from the
+  receipt refuses recovery. A later ref move fails the expected-old-value update
+  without a receipt or a forced reset.
 
 
 ## Acceptance checks
@@ -165,9 +168,13 @@ settings row is ever deleted). Park reasons are display text only.
     A later work turn moves main there and the same loop holds the move.
 16. For fast-forward, reset, and rebase receipts, a subsequent foreign ref value
     never becomes a guard exemption or the merge card's base.
-17. A fixed-seed property applies 100 real rebases. A foreign write follows each
-    successful ref update, before the operation returns. Each receipt keeps the
-    applied commit, while main keeps the foreign commit.
+17. A fixed-seed property covers 100 real-Git cases. Foreign writes occur before
+    replay, before the ref update, and after the ref update. The first two cases
+    refuse recovery. The last case preserves the exact applied receipt.
+18. A real rebase helper runs through the turn loop after a rejected push.
+    A foreign main move during the fetch refuses recovery. No merge gate or retry
+    push runs, and the work guard holds the foreign tip.
+19. A missing merge receipt refuses recovery without a ref update.
 
 
 ## Non-goals
