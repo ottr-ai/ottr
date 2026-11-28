@@ -22299,7 +22299,7 @@ describe(
 					{
 						pid,
 						started: expect.any(Number),
-						cmd: `bun omp -p --mode json --session-dir ${ostore.sessionsDir}`,
+						cmd,
 						project: "orph",
 						card: null,
 						kind: null,
