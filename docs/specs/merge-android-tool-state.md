@@ -64,3 +64,26 @@ The existing run markers protect these paths from a sweep during a live run.
 - No Clipshelf file, Gradle version, lint gate, or CLIP-177 dependency change.
 - No shared SDK cache, downloaded tool distribution, new dependency, schema, prompt, or visible UI change.
 - No change to worker, microVM, non-root board, or other local agent routes.
+
+## Verification record
+
+The work turn verified implementation commit `abb4659cc8` on 2026-11-28.
+The saved task transcript records these commands and results.
+
+| Command | Exit | Result |
+| --- | --- | --- |
+| `bun install --frozen-lockfile` | 0 | 342 packages installed |
+| `bun test src/mergeTurnUid.test.ts src/mergeTurnUid.security.test.ts` | 0 | 22 passed, 2 skipped, 0 failed |
+| `bun run check` | 0 | Type checks, lint, boot smoke, and project guards passed |
+| `TMPDIR=/turn-homes/ottr/home/.tmp-OTTR-1356-NVhjAw timeout -k 60 1800 bun test` | 0 | 8813 passed, 35 skipped, 0 failed across 207 files |
+
+### Verification limits
+
+- Two focused tests require root and did not run. The runner uses the project uid and cannot change uid.
+- The skipped test `[root-only] different uid writes Android/Gradle state but cannot change trusted config or tool links` contains the different-uid assertions.
+  This run does not prove the different-uid denial boundary.
+- No real Gradle process ran. The equivalent integration test uses `startRun()` and a real child process.
+  It writes synthetic wrapper, cache, lock, native, and daemon state under `GRADLE_USER_HOME` and `$HOME/.gradle`.
+- `agent-data-sync` skipped because `/workspace/agent-data` was absent.
+- The work-turn rules exclude mutation tests.
+- The tests use synthetic files and do not copy real credentials into the evidence.
