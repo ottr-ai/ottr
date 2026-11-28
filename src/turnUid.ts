@@ -34,6 +34,7 @@ import {
 	sep,
 } from "node:path";
 import { type HeldLock, holdLock } from "./layerLeaseLock.ts";
+import { copyTurnHomeEntry, setupTurnHome } from "./turnHomeSetup.ts";
 
 /**
  * Per-project turn identity for classic workers (OTTR-994,
@@ -56,15 +57,6 @@ export const TURN_UID_SPACE = 1 << 24;
 
 /** Layer links retargeted into the per-project turn home: caches, not state. */
 export const RETARGET_LINKS = [".cache", ".npm", ".bun", ".local"] as const;
-
-/** Flat-home links an unpinned turn's HOME carries (the legacy identity). */
-const FLAT_LINK_ALWAYS = [".omp"] as const;
-const FLAT_LINK_IF_EXISTS = [
-	".gitconfig",
-	".config",
-	".ssh",
-	".claude",
-] as const;
 
 export interface TurnIdentity {
 	uid: number;
@@ -155,9 +147,21 @@ export function prepareTurnHome(
 	mkdirSync(dir, { recursive: true });
 	chmodSync(dir, 0o755);
 	const home = join(dir, "home");
-	mkdirSync(home, { recursive: true });
-	chownSync(home, ids.uid, ids.gid);
-	chmodSync(home, 0o700);
+	try {
+		mkdirSync(home);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+	}
+	const homeFd = openPinned(home);
+	try {
+		if (!fstatSync(homeFd).isDirectory())
+			throw new Error(`turn-uid: refusing non-directory home ${home}`);
+		const pinnedHome = `/proc/self/fd/${homeFd}`;
+		chownSync(pinnedHome, ids.uid, ids.gid);
+		chmodSync(pinnedHome, 0o700);
+	} finally {
+		closeSync(homeFd);
+	}
 	const layers = join(dir, "layers");
 	mkdirSync(layers, { recursive: true });
 	chmodSync(layers, 0o755);
@@ -303,23 +307,31 @@ export function ensureLayerCopy(
 ): string {
 	const id = basename(layerDir);
 	const final = join(turnHome.layers, id);
+	let reusable = false;
 	const lock = holdLock(
 		join(realpathSync(turnHome.layers), LAYERS_LOCK_NAME),
 		lockWaitMs,
 	);
 	try {
 		markLayerInUse(turnHome.layers, id, token);
-		pruneLayerCopies(layerDir, turnHome);
-		if (existsSync(final)) return final;
+		pruneLayerCopies(layerDir, turnHome, workerHome, ids);
+		reusable = existsSync(final);
 	} finally {
 		lock.release();
+	}
+	if (reusable) {
+		setupTurnHome(final, workerHome, ids, false, turnHome.home);
+		return final;
 	}
 	const tmp = join(
 		turnHome.layers,
 		`.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`,
 	);
 	try {
-		cpSync(layerDir, tmp, { recursive: true });
+		cpSync(layerDir, tmp, {
+			recursive: true,
+			filter: (source) => copyTurnHomeEntry(source, layerDir),
+		});
 		retargetCacheLinks(tmp, turnHome.home, workerHome);
 		chownTree(tmp, ids);
 		chmodSync(tmp, 0o700);
@@ -327,7 +339,12 @@ export function ensureLayerCopy(
 	} catch (err) {
 		// A concurrent run of the same project won the rename: both copied the
 		// same immutable source, so its final dir is this run's copy too.
-		if (existsSync(final)) return final;
+		const code = (err as NodeJS.ErrnoException).code;
+		if ((code === "EEXIST" || code === "ENOTEMPTY") && existsSync(final)) {
+			rmSync(tmp, { recursive: true, force: true });
+			setupTurnHome(final, workerHome, ids, false, turnHome.home);
+			return final;
+		}
 		try {
 			rmSync(tmp, { recursive: true, force: true });
 		} catch {
@@ -335,6 +352,7 @@ export function ensureLayerCopy(
 		}
 		throw err;
 	}
+	setupTurnHome(final, workerHome, ids, false, turnHome.home);
 	return final;
 }
 
@@ -345,9 +363,15 @@ export function ensureLayerCopy(
  * and of whether alate still holds the source layer. Markers whose holders
  * are gone age out the same way. Runs inside the caller's decision lock, so
  * every read-decide-delete below is atomic across the workers and re-reads
- * the current marker state. Best effort.
+ * the current marker state. Runtime migration fails closed before deletion;
+ * removal itself stays best effort.
  */
-function pruneLayerCopies(layerDir: string, turnHome: TurnHome): void {
+function pruneLayerCopies(
+	layerDir: string,
+	turnHome: TurnHome,
+	workerHome: string,
+	ids: TurnIdentity,
+): void {
 	const staleCutoff = Date.now() - LAYER_STALE_MS;
 	let entries: Dirent[];
 	try {
@@ -385,6 +409,11 @@ function pruneLayerCopies(layerDir: string, turnHome: TurnHome): void {
 		const markerPath = join(turnHome.layers, entry.name + LAYER_INUSE_SUFFIX);
 		const marker = statOf(markerPath);
 		if (marker !== null && marker.mtimeMs >= staleCutoff) continue;
+		// Old copies can still hold local runtime files from before OTTR-1339.
+		// Migrate only a final copy that this locked retention pass can delete.
+		// A migration error must preserve the copy and stop the new start.
+		if (entry.isDirectory())
+			setupTurnHome(path, workerHome, ids, false, turnHome.home);
 		try {
 			rmSync(path, { recursive: true, force: true });
 			if (marker !== null) rmSync(markerPath, { force: true });
@@ -407,8 +436,8 @@ function statOf(path: string): Stats | null {
  * per-project cache entries (`.cache`, `.npm`, `.bun`, `.local`) are pointed
  * at the turn home's writable home instead. The cache dirs themselves the
  * turn creates through those links, as its own uid: root never writes below
- * the uid-owned home. State links (agent.db, sessions, oauth, logs) keep
- * their flat targets, and a missing or non-link entry stays layer content.
+ * the uid-owned home. omp runtime and generated agent state stay private;
+ * configuration and the shared agent.db link keep their flat targets.
  */
 export function retargetCacheLinks(
 	copyDir: string,
@@ -704,6 +733,8 @@ export function applyTurnHomeEnv(
 		ids: TurnIdentity;
 		copyLayer?: (layerDir: string) => string;
 		resolveLayer?: (home: unknown) => string | null;
+		/** Test seam for pure env transforms with no filesystem. */
+		setupHome?: (home: string) => void;
 		/** The run's holder token for the copy's marker line (OTTR-1179). */
 		copyToken?: string;
 	},
@@ -723,52 +754,33 @@ export function applyTurnHomeEnv(
 		ctx.resolveLayer ??
 		((home: unknown) => resolvePinnedLayer(ctx.workerHome, home));
 	const layerDir = resolveLayer(env.HOME);
+	const setupHome =
+		ctx.setupHome ??
+		((home: string) =>
+			setupTurnHome(home, ctx.workerHome, ctx.ids, true, ctx.turnHome.home));
 	if (layerDir === null) {
-		linkFlatHome(ctx.turnHome.home, ctx.workerHome);
+		setupHome(ctx.turnHome.home);
 		env.HOME = ctx.turnHome.home;
+		applyPrivateOmpEnv(env, ctx.turnHome.home);
 		return { pinned: false, home: ctx.turnHome.home };
 	}
 	const copy = copyLayer(layerDir);
 	env.HOME = copy;
-	const agentDir = env.PI_CODING_AGENT_DIR;
-	env.PI_CODING_AGENT_DIR =
-		typeof agentDir === "string" && agentDir.startsWith(layerDir)
-			? copy + agentDir.slice(layerDir.length)
-			: join(copy, ".omp", "agent");
+	applyPrivateOmpEnv(env, copy);
 	return { pinned: true, home: copy };
 }
 
-/**
- * An unpinned turn keeps the legacy flat identity through links in its
- * writable home: `.omp` (config, agent dir, store, plugins, logs) always,
- * the flat git, gh and ssh state when the flat home has it. Root creates a
- * link only when the entry is missing; an entry a turn planted stays, and a
- * planted link only redirects the turn's own reads.
- */
-function linkFlatHome(homeDir: string, workerHome: string): void {
-	for (const rel of FLAT_LINK_ALWAYS)
-		linkIfMissing(homeDir, rel, workerHome, rel);
-	for (const rel of FLAT_LINK_IF_EXISTS) {
-		if (existsSync(join(workerHome, rel)))
-			linkIfMissing(homeDir, rel, workerHome, rel);
-	}
-}
-
-function linkIfMissing(
-	homeDir: string,
-	rel: string,
-	workerHome: string,
-	sourceRel: string,
+/** Discard inherited pointers that can redirect omp startup state outside HOME. */
+function applyPrivateOmpEnv(
+	env: Record<string, string | undefined>,
+	home: string,
 ): void {
-	const linkPath = join(homeDir, rel);
-	const st = statOf(linkPath);
-	if (st !== null) return;
-	try {
-		symlinkSync(join(workerHome, sourceRel), linkPath);
-	} catch {
-		// Best effort, like the pin's prepare: a failed link degrades to the
-		// turn-home-local path, never fails the run.
-	}
+	env.PI_CODING_AGENT_DIR = join(home, ".omp", "agent");
+	delete env.PI_CONFIG_DIR;
+	delete env.OMP_DAEMON_DIR;
+	delete env.XDG_DATA_HOME;
+	delete env.XDG_STATE_HOME;
+	delete env.XDG_CACHE_HOME;
 }
 
 /**

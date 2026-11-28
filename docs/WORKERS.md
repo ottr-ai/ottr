@@ -832,18 +832,40 @@ Each project gets a turn home, `<OTTR_TURN_HOMES>/<project>` (compose: the
 other's way: `home/` is the project uid's writable HOME (mode `0700`),
 `layers/` holds the project's own copies of the pinned agent layer, and
 `ottr/` holds what provisioning installs (tools, python venv, PATH link
-dirs, root-owned, readable by the turn). A turn's HOME is `home/` — with the
-flat identity linked in (`.omp`, git, gh, ssh, claude state) when the stack
-runs without a layer pin — or the project's own layer copy. The copy keeps
-the shared-state links of the pin (`agent.db`, `sessions`, `oauth`, `logs`)
-pointed at the flat shared home and moves the cache links (`.cache`, `.npm`,
-`.bun`, `.local`) into `home/`; the turn creates the cache dirs itself
-through those links, so one project's caches are not another project's
-write surface. Everything root touches in the turn home lives under the
-root-owned shell dirs, and every recursive chown anchors its listings and
-chowns to `/proc/self/fd` descriptors of the directories it opened once, so
-a turn cannot redirect a root chown by renaming or planting symlinks
-mid-walk.
+dirs, root-owned, readable by the turn). A turn's HOME is `home/` without a
+layer pin, or the project's own layer copy with a pin.
+Both use real private `.omp` and `.omp/agent` directories.
+Shared configuration remains readable through links.
+The credential links, including `.omp/agent/agent.db` and `.omp/oauth`,
+keep their shared targets. Git, gh, ssh, and claude links keep their existing behavior.
+Runtime state never copies from the shared home.
+
+Private paths include `.omp/run` and its daemon and client directories,
+`.omp/logs`, `.omp/sessions`, `.omp/cache`, `.omp/puppeteer`,
+`.omp/agent/sessions`, `.omp/agent/cache`, `.omp/agent/blobs`, and `.omp/agent/hindsight-outbox`.
+Other omp-generated agent files, such as model and history databases, stay in the private agent directory.
+The private writable browser cache starts empty.
+omp creates `.omp/puppeteer/package.json` before its Puppeteer import.
+Setup neither copies shared browser cache content nor downloads a browser.
+The cache links (`.cache`, `.npm`, `.bun`, `.local`) target `home/`.
+Turns of different projects do not share these writable paths.
+Writable directories stay below `<turn home>/home/.omp`.
+A pinned copy links its runtime directories to these permanent project paths.
+Layer pruning cannot remove pending outbox entries, blobs, or session files.
+Setup moves old project-owned runtime files without overwrites.
+If files conflict, setup preserves both files and fails the start.
+The spawn removes inherited `PI_CONFIG_DIR`, `OMP_DAEMON_DIR`, `XDG_DATA_HOME`,
+`XDG_STATE_HOME`, and `XDG_CACHE_HOME` overrides.
+Defaults then derive from the private `HOME`.
+It sets `PI_CODING_AGENT_DIR` to `$HOME/.omp/agent`.
+Inherited overrides cannot redirect startup writes to root runtime paths.
+
+Before each start, setup migrates trusted flat `.omp` links and repairs
+new or reused layer copies as the project uid.
+A foreign symlink or non-directory at a required private path fails the start.
+Setup errors reach the caller before omp starts.
+Root never creates, chowns, or chmods through uid-mutable paths below these homes.
+Root confines its work to protected paths and descriptor-anchored operations.
 
 The daemon also closes the project's dirs on the shared volumes: the project
 dir under `/workspace` and the whole `/data/<project>` tree get the project
@@ -853,13 +875,14 @@ become uid-owned, so the turn's git can write. A turn can no longer read
 another project's process env, traverse another project's checkout or task
 data, or plant anything a different project's turn later loads.
 
-What stays shared, on purpose: the credential store (`agent.db`), the pinned
-agent layer tree that alate provisions, and the sticky `.omp/agent`,
-`sessions` and `logs` dirs the pin links back to the flat home (`1733`:
-write-only for others, each uid keeps its own entries private). One stack,
-one store — the spec's residuals list what that leaves open, including the
-mounted-store case: when `agent.db` is a host bind mount, the boot skips its
-mode change and a turn-side store write degrades to the cause omp reports.
+The credential store (`agent.db`) and the source agent layer remain shared.
+Each private agent directory links to the same trusted shared `agent.db`.
+OTTR-1291's store modes and access checks remain unchanged.
+The shared sticky directories remain for shared-home callers, not project runtime state.
+One stack keeps one store.
+The spec's residuals include the mounted-store case:
+when `agent.db` is a host bind mount, boot skips its mode change
+and a turn-side store write degrades to the cause omp reports.
 When the build profile is on, the boot also gives the BuildKit client key and
 certs a turn-readable mode, which the root-only image previously withheld. A
 project's own turns share one uid and one home: one project is one trust
@@ -892,6 +915,51 @@ read of a uid-owned checkout survives a roll that recreates the server
 before the new boot seeds the gitconfig (OTTR-1176). Host-side
 tools see the turn uid numbers on the volume files; backups run on the
 server as root and stay unaffected.
+
+### Operator report and post-deployment checks
+
+The 2026-11-28 operator report states that the turn HOME's `.omp` link still targeted `/root/.omp`.
+Root cache mode `0755` caused the native diff-cache failure in `commit.draft`.
+Other reported failures involved daemon clients, the memory outbox, temporary blobs, Puppeteer metadata, and session persistence at shutdown.
+The operator applied interim `1777` modes to `/root/.omp/run`, `/root/.omp/run/daemons`, `/root/.omp/cache`, `/root/.omp/sessions`,
+`/root/.omp/agent/blobs`, and `/root/.omp/agent/hindsight-outbox`.
+The operator also applied `a+rX` to `/root/.omp/puppeteer`.
+These reported repairs are not the permanent design or results from this work turn.
+
+After deployment, perform these operator checks on each worker that receives the test turns:
+
+1. If the interim repair remains, restore root ownership on all seven directories above.
+2. Restore mode `0700` on `/root/.omp/run` and `/root/.omp/run/daemons`.
+3. Restore mode `0755` or `0700` on the other five directories.
+   Do not change `.omp/agent`, `agent.db`, or its siblings under this procedure.
+   OTTR-1291's shared-store handling remains unchanged.
+4. Record all seven directories with `stat -c '%u:%g %a %n' /root/.omp/{run,run/daemons,cache,sessions,agent/blobs,agent/hindsight-outbox,puppeteer}`.
+   Each must report `0:0` and its selected mode.
+5. Start one work turn in each of two projects with distinct project uids.
+6. In each turn, record `id -u` and `printf '%s\n' "$HOME"`.
+   Confirm that the uid matches the project and HOME names its private home or layer copy.
+7. Check `.omp` and `.omp/agent` with `stat -c '%F %u:%g %a %n' "$HOME/.omp" "$HOME/.omp/agent"`.
+   Both must be real directories owned by the project uid.
+8. Check actual client directories with `find "$HOME/.omp/run/daemons" -type d -name clients -exec stat -c '%u:%g %a %n' {} \;`.
+   Confirm that each client directory belongs to that project's uid, not root or the other project.
+9. In each turn, confirm successful writes for `agent/hindsight-outbox/<id>`, `agent/blobs/<tmp>`, and the native diff cache through `commit.draft`.
+   Confirm that omp creates and reads the private `puppeteer/package.json`.
+   All paths in this step are below `$HOME/.omp`.
+10. After each turn shuts down, confirm its session file persists below its private `.omp/sessions`.
+11. Confirm that neither project uid can read or write the other project's runtime paths.
+12. Repeat the root mode check for all seven directories after both turns finish.
+
+These checks require the deployed image and worker access.
+This document does not claim that these live checks occurred.
+
+From the source checkout in a root-capable test environment, run
+`TMPDIR=/tmp bun test src/turnUid.test.ts --test-name-pattern 'OTTR-1339'` as root.
+The root regression must run, not skip:
+`two project uids create private daemon clients while root runtime stays 0700`.
+This fixture test does not replace the live checks above.
+The focused check needs a TMPDIR whose ancestors each project uid can traverse.
+Do not use a project-private TMPDIR for this root check.
+The HOME-only TMPDIR rule applies to full suites, not this focused check.
 
 Spec: [docs/specs/worker-turn-uid-isolation.md](specs/worker-turn-uid-isolation.md).
 
@@ -1648,9 +1716,12 @@ protected view of that trusted source instead. Other local processes retain
 the board home: release review and release turns, `omp models`, `omp usage`,
 `omp login`, `omp token`, and the fork-analysis gateway (`src/login.ts`
 `boardOmpEnv`). The agent dir above lies in this directory.
-The entry script creates the directory and copies nothing into it. It refuses to start when the variable points into
-the shared home. A worker dispatch removes the variable from the turn env, so a work turn
-keeps the shared home. The board's own reads of the shared home keep
+
+The entry script creates the directory and copies nothing into it.
+It refuses to start when the variable points into the shared home.
+A worker dispatch removes the variable from the turn env.
+A project-uid work turn uses its private home or layer copy.
+The board's own reads of the shared home keep
 `/root`: the apt lists, the shared credential store, and the shared `config.yml` (its
 memory backend is inert there; the spawn-time overlay decides).
 
@@ -1675,6 +1746,12 @@ creates the target through the link):
 - `.omp/oauth`: the provider token cache.
 - `.omp/logs`: the http-400 logs stay in one place.
 - `.cache`: test and package caches stay shared.
+
+These links describe the source layer and server-side callers.
+Before a project-uid work turn starts, setup gives its copy private runtime,
+session, log, and cache paths as described in [Turn identity](#turn-identity-per-project-uid-and-home).
+Only credential and configuration links retain shared targets.
+The private agent directory keeps its shared `agent.db` link.
 
 When the flat home has one of `.gitconfig`, `.config/git`, `.config/gh`, `.ssh`,
 `.claude`, `.npm`, `.bun`, `.local`, the layer links it too; a missing one stays missing,

@@ -46,6 +46,7 @@ export default {
     "!src/mergeTurnUid.ts",
     "!src/mergeHome.ts",
     "!src/turnPackages.ts",
+    "!src/turnHomeSetup.ts",
     "!src/turnGithubToken.ts",
     "!src/confine.ts",
     "!src/session.ts",
