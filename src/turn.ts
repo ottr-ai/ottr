@@ -129,6 +129,15 @@ import {
 import { auditProvisioned, rulesDirEntries } from "./provision.ts";
 import type { commentOnPullRequest, openPullRequest } from "./prs.ts";
 import { providerBlocked, providerOf, usageReset } from "./quota.ts";
+import {
+	dispatchChain,
+	fallbackReason,
+	pickDispatchModel,
+	type QuotaPick,
+	samePick,
+	sameProvider,
+	turnChainKey,
+} from "./quotaDispatch.ts";
 import type {
 	landPostReleaseCommand,
 	PostReleaseResult,
@@ -1476,7 +1485,24 @@ interface UsageHold {
 	window: string | null;
 	/** True when the hold waits out a rate limit's retry-after; false for a usage hold. */
 	rate: boolean;
+	/** OTTR-1364: the chain key the hold was evaluated against (tasks.hold_role): the check
+	 * role for a check usage hold; null for a rate hold. */
+	role: string | null;
 }
+
+/** A queued user message overrides a usage hold: the hold's text promises "Send a message to
+ * run it now". Supervisor-authored pending text (a park's own instruction) waits. */
+const userOverridesHold = (live: Task): boolean =>
+	live.pendingPrompt !== null && live.pendingBy !== "supervisor";
+
+/** OTTR-1364: a turn start's quota pick (the early pick in routeTurnRun): the chain key, the
+ * primary and chain it picked over, and the pick the late re-check compares with. */
+type TurnStartPick = {
+	key: string;
+	primary: string | null;
+	chain: readonly string[];
+	pick: QuotaPick;
+};
 
 // OTTR-847: a rate-limit wait longer than this holds the check through the wait; a
 // shorter wait keeps today's immediate retry.
@@ -1979,6 +2005,9 @@ type TurnRoute = {
 	runModel: string | null;
 	restoreFailed: boolean;
 	turnEnv: TurnEnvValues;
+	/** OTTR-1364: why the turn runs on a chain fallback (turns.model_reason); null for the
+	 * role or card model. */
+	modelReason: string | null;
 };
 
 /** The started run plus its metering handle, the HTTP-400 correlation window start, and the
@@ -2150,29 +2179,38 @@ export function createTurnLoop(
 	function checkoutNoticeEntries(): Array<{ at: number; text: string }> {
 		return guardNotices.map((n) => ({ at: n.at, text: n.text }));
 	}
+	/** The check hold for an exhausted window the quota report shows: the reactive hold below
+	 * and the pick before the first check attempt (OTTR-1364) share its text. */
+	function reportedUsageHold(
+		hit: { provider: string; resetsAt: number; window: string | null },
+		role: string,
+	): UsageHold {
+		const at = new Date(hit.resetsAt)
+			.toISOString()
+			.slice(0, 16)
+			.replace("T", " ");
+		return {
+			holdUntil: hit.resetsAt,
+			needsReason: `The check hit the ${hit.provider} usage limit. The board runs it again after the limit resets at ${at} UTC. Send a message to run it now, or cancel the card.`,
+			pendingPrompt: `The board's check run stopped at the ${hit.provider} usage limit, and the limit has reset. Report the same outcome again so the board runs the check again. A review records each finding again with propose_task first.`,
+			provider: hit.provider,
+			window: hit.window,
+			rate: false,
+			role,
+		};
+	}
 	/** The queued write for a check that hit a usage limit: the reported reset, else the
 	 * error's own reset time when it names a zone, else a probe wait that grows with the
-	 * card's consecutive usage holds (OTTR-880) — a check never parks for a usage limit. */
+	 * card's consecutive usage holds (OTTR-880) — a check never parks for a usage limit.
+	 * `role`: the check role, stored as the hold's chain key (OTTR-1364). */
 	async function usageHold(
 		result: RunResult,
 		model: string | null,
 		attempts: number,
+		role: string,
 	): Promise<UsageHold> {
 		const hit = await usageResetFor(model);
-		if (hit !== null) {
-			const at = new Date(hit.resetsAt)
-				.toISOString()
-				.slice(0, 16)
-				.replace("T", " ");
-			return {
-				holdUntil: hit.resetsAt,
-				needsReason: `The check hit the ${hit.provider} usage limit. The board runs it again after the limit resets at ${at} UTC. Send a message to run it now, or cancel the card.`,
-				pendingPrompt: `The board's check run stopped at the ${hit.provider} usage limit, and the limit has reset. Report the same outcome again so the board runs the check again. A review records each finding again with propose_task first.`,
-				provider: hit.provider,
-				window: hit.window,
-				rate: false,
-			};
-		}
+		if (hit !== null) return reportedUsageHold(hit, role);
 		const provider = providerOf(model);
 		const named = usageLimitResetMs(result);
 		if (named !== null && named > Date.now()) {
@@ -2184,6 +2222,7 @@ export function createTurnLoop(
 				provider,
 				window: null,
 				rate: false,
+				role,
 			};
 		}
 		const wait = usageProbeWaitMs(attempts);
@@ -2198,6 +2237,7 @@ export function createTurnLoop(
 			provider,
 			window: null,
 			rate: false,
+			role,
 		};
 	}
 	/** The hold for a check that hit a provider rate limit with a long retry-after wait
@@ -2216,6 +2256,7 @@ export function createTurnLoop(
 			provider: null,
 			window: null,
 			rate: true,
+			role: null,
 		};
 	}
 	/** The dispatched model's provider's exhausted-window reset from the board's quota state
@@ -2234,6 +2275,29 @@ export function createTurnLoop(
 	async function knownQuotaLimits(): Promise<QuotaLimit[] | null> {
 		const q = await ops.quota?.().catch(() => null);
 		return q === undefined || q === null || q.error !== null ? null : q.limits;
+	}
+	/** OTTR-1364: the quota-aware pick of one dispatch point (pickDispatchModel over the
+	 * board's trusted report): the primary, a chain fallback, or a hold. An unknown report
+	 * runs the primary. */
+	async function quotaPickFor(
+		primary: string | null,
+		chain: readonly string[],
+	): Promise<QuotaPick> {
+		return pickDispatchModel(
+			await knownQuotaLimits(),
+			primary,
+			chain,
+			Date.now(),
+		);
+	}
+	/** OTTR-1364: the dispatch candidates of chain key `key` over the board's model roles and
+	 * fallback chains. */
+	function chainFor(key: string) {
+		return dispatchChain(
+			key,
+			(ops.modelRoles ?? modelRoles)(),
+			(ops.modelFallbacks ?? modelFallbacks)(),
+		);
 	}
 	/** The check fallback for a role whose check provider hit its usage limit: the first
 	 * selector of the role's chain (`retry.fallbackChains.<role>`) whose provider differs
@@ -2258,6 +2322,29 @@ export function createTurnLoop(
 		}
 		return null;
 	}
+	/** OTTR-1364: the check role's quota pick before the first check attempt: a chain fallback
+	 * to run the check on (logged), a hold built from the pick (no attempt runs; `failed` is
+	 * the check's failure text), or null to run the role's own model. The reactive fallback
+	 * above stays for a limit the report did not show. */
+	async function checkQuotaPick(
+		checkRole: string,
+		log: (line: string) => void | Promise<void>,
+	): Promise<
+		{ hold: UsageHold; failed: string } | { hold: null; model: string } | null
+	> {
+		const { primary, chain } = chainFor(checkRole);
+		const pick = await quotaPickFor(primary, chain);
+		if (pick.hold)
+			return {
+				hold: reportedUsageHold(pick, checkRole),
+				failed: `the check provider ${pick.provider} is at its usage limit`,
+			};
+		if (pick.fallback === null) return null;
+		await log(
+			`- check provider ${pick.fallback.provider} is at its limit; the check runs on ${pick.model}`,
+		);
+		return { hold: null, model: pick.model };
+	}
 	/** The write that holds card `id`, or null when the card is no longer this run's: a cancel or
 	 * kept-worktree cancel may land during the quota await and owns the state then. Text the user
 	 * queued meanwhile stays ahead of the hold's own prompt. */
@@ -2276,6 +2363,7 @@ export function createTurnLoop(
 			holdUntil: hold.holdUntil,
 			holdProvider: hold.provider,
 			holdWindow: hold.window,
+			holdRole: hold.role,
 			// A usage hold counts the card's consecutive usage-limit holds (the probe wait
 			// grows with it); a rate hold keeps the count.
 			holdAttempts: hold.rate ? cur.holdAttempts : cur.holdAttempts + 1,
@@ -2342,6 +2430,7 @@ export function createTurnLoop(
 						holdUntil: Date.now() + CREDIT_RETRY_MS,
 						holdProvider: null,
 						holdWindow: null,
+						holdRole: null,
 						needsReason: CREDIT_CHECK_FAILED,
 						asked: claimed.asked,
 					});
@@ -2355,6 +2444,7 @@ export function createTurnLoop(
 						holdUntil: null,
 						holdProvider: null,
 						holdWindow: null,
+						holdRole: null,
 						asked: claimed.asked,
 					});
 				} else {
@@ -5278,6 +5368,34 @@ export function createTurnLoop(
 		});
 	}
 
+	/** OTTR-1364: the prompt gate's quota pick on the plan key, before the gate's model call:
+	 * the chain fallback the gate calls (logged), null for the plan role, or false when every
+	 * candidate is at its limit and the card went back to the queue held (no park). A queued
+	 * user message overrides the hold, as at the turn start: the gate runs on the plan role. */
+	async function promptGatePick(
+		store: ProjectStore,
+		id: string,
+		kind: TurnKind,
+		live: Task,
+		log: (line: string) => void | Promise<void>,
+	): Promise<string | null | false> {
+		const { key, primary, chain } = chainFor("plan");
+		const pick = await quotaPickFor(primary, chain);
+		if (!pick.hold) {
+			if (pick.fallback === null) return null;
+			await log(`- prompt gate model ${pick.model}: ${fallbackReason(pick)}`);
+			return pick.model;
+		}
+		if (userOverridesHold(live)) {
+			await log(
+				"- user message queued: the usage-limit start gate does not hold",
+			);
+			return null;
+		}
+		await writeStartHold(store, id, kind, pick, key, log);
+		return false;
+	}
+
 	/** OTTR-823 comprehension gate, phase before the worktree: false parks the card needs_you
 	 * (no worktree, no file change, no omp spawn); true proceeds. Runs only on gated work turns. */
 	async function promptGateTurnStart(
@@ -5354,6 +5472,9 @@ export function createTurnLoop(
 			// same seam the evaluation uses); the call never judges readiness and never
 			// stamps the fingerprint.
 			if (parsed.questions.some((q) => q.options.length === 0)) {
+				// OTTR-1364: the plan role's quota pick before this model call.
+				const selector = await promptGatePick(store, id, kind, live, log);
+				if (selector === false) return false;
 				// Hosted credit stop: the identity reads awaited, so re-check at this
 				// model dispatch; a stop parks the card with the credit reason instead.
 				if (await creditBlockedRun(store, id, `${store.name}/${id}`, log))
@@ -5363,6 +5484,7 @@ export function createTurnLoop(
 						prompt: judged,
 						userMessages: null,
 						skills: null,
+						...(selector === null ? {} : { selector }),
 					});
 					asked = asked.map((a, i) => {
 						const q = parsed.questions[i]!;
@@ -5442,6 +5564,10 @@ export function createTurnLoop(
 		} catch (e) {
 			await log(`! prompt gate: skill list unreadable: ${errmsg(e)}`);
 		}
+		// OTTR-1364: the plan role's quota pick before the gate's model call; the retry
+		// below reuses it.
+		const selector = await promptGatePick(store, id, kind, live, log);
+		if (selector === false) return false;
 		// Model evaluation; one immediate retry on any failure.
 		// Hosted credit stop: the reads since the between-gates check awaited, so
 		// re-check right before the gate's model dispatch.
@@ -5455,6 +5581,7 @@ export function createTurnLoop(
 					prompt: judged,
 					userMessages: gateUserText(pending, seen),
 					skills,
+					...(selector === null ? {} : { selector }),
 				});
 				err = null;
 				break;
@@ -6400,12 +6527,31 @@ export function createTurnLoop(
 		// vm-runner and nowhere else; everything else keeps today's routing.
 		const picked = pickTurnWorker(e, kind, header, idn, loc, task);
 		const prep = await prepareTurnPackages(name, picked.local, kind, log);
-		const execModel = resolveExecModel(
+		const resolved = resolveExecModel(
 			store,
 			input.live,
 			input.plan,
 			picked.worker,
 		);
+		// OTTR-1364: the early quota pick runs before the env lends a token, so a worker
+		// turn's fallback gets its own provider's token.
+		const quota = await earlyQuotaPick(
+			store,
+			id,
+			kind,
+			input.live,
+			picked.worker,
+			resolved,
+			creditBlocked,
+			log,
+		);
+		if (quota === null) return null;
+		// A fallback replaces a worker turn's execution model, or becomes a local run's
+		// explicit --model (resolveRunModel).
+		const quotaModel =
+			quota.pick.hold || quota.pick.fallback === null ? null : quota.pick.model;
+		const execModel =
+			picked.worker !== null && quotaModel !== null ? quotaModel : resolved;
 		const start = await gateTurnStart(
 			store,
 			id,
@@ -6441,6 +6587,7 @@ export function createTurnLoop(
 			input.plan,
 			picked.worker,
 			execModel,
+			quotaModel,
 			log,
 		);
 		if (
@@ -6449,7 +6596,7 @@ export function createTurnLoop(
 				id,
 				kind,
 				input.live,
-				runModel,
+				quota,
 				creditBlocked,
 				log,
 			)
@@ -6465,6 +6612,7 @@ export function createTurnLoop(
 			runModel,
 			restoreFailed,
 			turnEnv,
+			modelReason: fallbackReason(quota.pick),
 		};
 	}
 
@@ -6712,7 +6860,8 @@ export function createTurnLoop(
 	 * provider has no sign-in on the board): an explicit --model skips that restore, so a
 	 * board turn on the default role reruns with the board's default role. The card's model
 	 * stays. The model that runs (and that the turn row records): a worker turn's execution
-	 * model, else the restore fallback or the card's model of a local run. */
+	 * model, else the quota fallback (OTTR-1364), the restore fallback, or the card's model of
+	 * a local run. */
 	async function resolveRunModel(
 		store: ProjectStore,
 		id: string,
@@ -6720,6 +6869,7 @@ export function createTurnLoop(
 		plan: TurnPlan,
 		worker: WorkerTarget | null,
 		execModel: string | null,
+		quotaModel: string | null,
 		log: (line: string) => void | Promise<void>,
 	): Promise<{ restoreFailed: boolean; runModel: string | null }> {
 		const restoreFailed =
@@ -6731,10 +6881,11 @@ export function createTurnLoop(
 		const runModel =
 			worker !== null
 				? execModel
-				: restoreFailed
-					? ((ops.modelRoles ?? modelRoles)().default ?? null)
-					: live.model;
-		if (restoreFailed)
+				: (quotaModel ??
+					(restoreFailed
+						? ((ops.modelRoles ?? modelRoles)().default ?? null)
+						: live.model));
+		if (restoreFailed && quotaModel === null)
 			await log(
 				runModel === null
 					? "! the board has no default model role to replace the session's model"
@@ -6743,15 +6894,84 @@ export function createTurnLoop(
 		return { restoreFailed, runModel };
 	}
 
-	/** Start gate: the dispatched model's provider is out of quota with a known reset.
-	 * Starting now would die at the provider's first answer, so requeue with the reset
-	 * as holdUntil — the scheduler starts the card when the limit resets. A reply or
-	 * steer queued meanwhile stays pending: this start consumed nothing. A cancel
-	 * landing during the quota await owns the card; only a still-claimed card requeues.
-	 * A queued user message is the override the hold's text promises ("Send a message
-	 * to run it now"): the steer and reply routes cleared holdUntil, so only this gate
-	 * would re-hold — stale quota data must not trap the user's message until the
-	 * reset. Supervisor-authored pending text (a park's own instruction) waits.
+	/** OTTR-1364 turn start, early pick (before the env lends a token): the chain key (the
+	 * card model, else default), the primary (a worker turn's execution model, else the card
+	 * model or the default role), and the chain, picked on the quota report. A fallback is
+	 * logged. A hold requeues the card held and gives null, unless a queued user message
+	 * overrides it: then the primary runs, and gateUsageStart logs the override. */
+	async function earlyQuotaPick(
+		store: ProjectStore,
+		id: string,
+		kind: TurnKind,
+		live: Task,
+		worker: WorkerTarget | null,
+		execModel: string | null,
+		creditBlocked: () => boolean | Promise<boolean>,
+		log: (line: string) => void | Promise<void>,
+	): Promise<TurnStartPick | null> {
+		const { key, chain } = chainFor(turnChainKey(live.model));
+		const primary =
+			worker !== null
+				? execModel
+				: (live.model ?? (ops.modelRoles ?? modelRoles)().default ?? null);
+		const pick = await quotaPickFor(primary, chain);
+		if (pick.hold && !userOverridesHold(live)) {
+			// A credit stop that landed during the quota await owns the card over a hold.
+			if (!(await creditBlocked()))
+				await writeStartHold(store, id, kind, pick, key, log);
+			return null;
+		}
+		if (!pick.hold && pick.fallback !== null)
+			await log(`- model ${pick.model}: ${fallbackReason(pick)}`);
+		return { key, primary, chain, pick };
+	}
+
+	/** The queued write of a start usage hold, shared by the turn start's early pick, its late
+	 * re-check, and the prompt gate (OTTR-1364): the card goes back to the queue until the
+	 * reset, with the hold's provider, window, and chain key (holdRole), so the quota refresh
+	 * can release it early. A reply or steer queued meanwhile stays pending: the start consumed
+	 * nothing. A cancel landing during the quota await owns the card; only a still-claimed
+	 * (preparing) card requeues. */
+	async function writeStartHold(
+		store: ProjectStore,
+		id: string,
+		kind: TurnKind,
+		hold: { provider: string; resetsAt: number; window: string | null },
+		role: string,
+		log: (line: string) => void | Promise<void>,
+	): Promise<void> {
+		const at = new Date(hold.resetsAt)
+			.toISOString()
+			.slice(0, 16)
+			.replace("T", " ");
+		await log(
+			`- ${kind} turn held until ${at} UTC: ${hold.provider} usage limit`,
+		);
+		await store.transaction(async () => {
+			const cur = await store.getTask(id);
+			if (cur && cur.cancelledAt === null && cur.state === "preparing")
+				await store.updateTask(id, {
+					state: "queued",
+					queuedAt: Date.now(),
+					holdUntil: hold.resetsAt,
+					holdProvider: hold.provider,
+					holdWindow: hold.window,
+					holdRole: role,
+					holdSetAt: Date.now(),
+					needsReason: `The ${hold.provider} usage limit is reached. The board starts the task again after the limit resets at ${at} UTC. Send a message to run it now, or cancel the card.`,
+				});
+		});
+		ops.publishSoon();
+	}
+
+	/** Start gate, late re-check (OTTR-1364): the quota pick runs again on the early pick's
+	 * primary and chain. Starting on a model whose provider is out of quota would die at the
+	 * provider's first answer, so when the answer changed during the prepare awaits the card
+	 * goes back to the queue: held (writeStartHold) when the new answer is a hold, unheld
+	 * otherwise, so the next tick routes it again. A queued user message is the override the
+	 * hold's text promises ("Send a message to run it now"): the steer and reply routes
+	 * cleared holdUntil, so only this gate would re-hold — stale quota data must not trap the
+	 * user's message until the reset. It does not override a fallback.
 	 * The last await before the spawn: a credit stop that landed in any prepare await parks
 	 * the card here, before the usage-limit hold could requeue it or omp could start.
 	 * True: the turn stopped. */
@@ -6760,44 +6980,20 @@ export function createTurnLoop(
 		id: string,
 		kind: TurnKind,
 		live: Task,
-		runModel: string | null,
+		early: TurnStartPick,
 		creditBlocked: () => boolean | Promise<boolean>,
 		log: (line: string) => void | Promise<void>,
 	): Promise<boolean> {
-		const userOverride =
-			live.pendingPrompt !== null && live.pendingBy !== "supervisor";
-		const startHold = userOverride
-			? null
-			: await usageResetFor(
-					runModel ?? (ops.modelRoles ?? modelRoles)().default ?? null,
-				);
+		const userOverride = userOverridesHold(live);
+		const late = await quotaPickFor(early.primary, early.chain);
 		if (await creditBlocked()) return true;
 		if (userOverride)
 			await log(
 				"- user message queued: the usage-limit start gate does not hold",
 			);
-		if (startHold !== null) {
-			const at = new Date(startHold.resetsAt)
-				.toISOString()
-				.slice(0, 16)
-				.replace("T", " ");
-			await log(
-				`- ${kind} turn held until ${at} UTC: ${startHold.provider} usage limit`,
-			);
-			await store.transaction(async () => {
-				const cur = await store.getTask(id);
-				if (cur && cur.cancelledAt === null && cur.state === "preparing")
-					await store.updateTask(id, {
-						state: "queued",
-						queuedAt: Date.now(),
-						holdUntil: startHold.resetsAt,
-						holdProvider: startHold.provider,
-						holdWindow: startHold.window,
-						holdSetAt: Date.now(),
-						needsReason: `The ${startHold.provider} usage limit is reached. The board starts the task again after the limit resets at ${at} UTC. Send a message to run it now, or cancel the card.`,
-					});
-			});
-			ops.publishSoon();
+		if (samePick(early.pick, late) || (late.hold && userOverride)) return false;
+		if (late.hold) {
+			await writeStartHold(store, id, kind, late, early.key, log);
 			return true;
 		}
 		return false;
@@ -7287,6 +7483,10 @@ export function createTurnLoop(
 			runStartedAt,
 		);
 		mx.turn = turn;
+		// OTTR-1364: why the turn runs on a chain fallback, on the row from its start, so a
+		// failed turn keeps it too.
+		if (route.modelReason !== null)
+			await store.finishTurnState(turn.id, { modelReason: route.modelReason });
 		return turn;
 	}
 
@@ -9477,7 +9677,11 @@ export function createTurnLoop(
 	 * still-exhausted provider. The hold time is the provider's reported reset, else the
 	 * error's own reset time when it names a zone, else a probe wait that grows with the
 	 * card's consecutive usage holds up to 6 h (OTTR-880): the report may only lag, and a
-	 * retry that never waits would spin or park. */
+	 * retry that never waits would spin or park. OTTR-1364: when the report shows the
+	 * provider blocked and the turn's chain has an entry with quota on another provider, no
+	 * hold: the continue stays queued, and the next start picks the fallback. When the whole
+	 * chain is blocked, the hold runs to the earliest reset over it. The hold records the
+	 * chain key (holdRole). */
 	async function stampUsageHold(st: TurnSettle, next: Next): Promise<Next> {
 		if (
 			!(
@@ -9488,7 +9692,27 @@ export function createTurnLoop(
 		)
 			return next;
 		const model = st.result.model ?? st.route.runModel ?? null;
-		const hit = await usageResetFor(model);
+		const key = turnChainKey(st.task.model);
+		let hit = await usageResetFor(model);
+		if (hit !== null) {
+			const limits = await knownQuotaLimits();
+			const pick =
+				limits === null
+					? null
+					: pickDispatchModel(limits, model, chainFor(key).chain, Date.now());
+			if (pick?.hold) hit = pick;
+			else if (
+				pick !== null &&
+				!pick.hold &&
+				pick.model !== null &&
+				!sameProvider(providerOf(pick.model), hit.provider)
+			) {
+				await st.log(
+					`- ${hit.provider} is at its limit; the next turn runs on ${pick.model}`,
+				);
+				return next;
+			}
+		}
 		const attempts = st.task.holdAttempts + 1;
 		if (hit !== null) {
 			const at = new Date(hit.resetsAt)
@@ -9500,6 +9724,7 @@ export function createTurnLoop(
 				holdUntil: hit.resetsAt,
 				holdProvider: hit.provider,
 				holdWindow: hit.window,
+				holdRole: key,
 				holdAttempts: attempts,
 				needsReason: `${QUOTA_LIMIT} - the board continues the task after the ${hit.provider} limit resets at ${at} UTC. Cancel to stop it instead.`,
 			};
@@ -9513,6 +9738,7 @@ export function createTurnLoop(
 				holdUntil: named,
 				holdProvider: provider,
 				holdWindow: null,
+				holdRole: key,
 				holdAttempts: attempts,
 				needsReason: `${QUOTA_LIMIT} - the error names the ${provider ?? "provider"} limit's reset at ${at} UTC. The board continues the task then. Cancel to stop it instead.`,
 			};
@@ -9527,6 +9753,7 @@ export function createTurnLoop(
 			holdUntil: Date.now() + wait,
 			holdProvider: provider,
 			holdWindow: null,
+			holdRole: key,
 			holdAttempts: attempts,
 			needsReason: `${QUOTA_LIMIT} - the quota report shows no exhausted window, and the error names no reset time. The board tries again at ${at} UTC. Cancel to stop it instead.`,
 		};
@@ -11703,6 +11930,7 @@ export function createTurnLoop(
 				holdProvider?: string | null;
 				holdWindow?: string | null;
 				holdAttempts?: number;
+				holdRole?: string | null;
 		  }
 		| Record<string, never> {
 		if (st.checkWillRun) return {};
@@ -11720,6 +11948,7 @@ export function createTurnLoop(
 						holdProvider: next.holdProvider ?? null,
 						holdWindow: next.holdWindow ?? null,
 						holdAttempts: next.holdAttempts,
+						holdRole: next.holdRole ?? null,
 						holdSetAt: st.now,
 					}
 				: { holdAttempts: 0 }),
@@ -12234,7 +12463,19 @@ export function createTurnLoop(
 		let checkModel = built.checkModel;
 		let checkWarn = built.checkWarn;
 		const tried = new Set<string>();
-		for (let attempt = 1; attempt <= 2; attempt++) {
+		// OTTR-1364: the check role's quota pick before the first attempt.
+		const pre = await checkQuotaPick(built.checkRole, st.log);
+		if (pre?.hold) {
+			hold = pre.hold;
+			checkFailed = pre.failed;
+			limitHit = true;
+		} else if (pre) {
+			selector = pre.model;
+			checkModel = pre.model;
+			checkWarn = checkModelWarning(st.result.model, pre.model);
+			tried.add(pre.model);
+		}
+		for (let attempt = 1; hold === null && attempt <= 2; attempt++) {
 			const ran = await awaitCheckAttempt(
 				st,
 				built.input,
@@ -12277,6 +12518,7 @@ export function createTurnLoop(
 					ran.result,
 					ran.result.model ?? selector ?? null,
 					st.task.holdAttempts,
+					built.checkRole,
 				);
 				break;
 			}
@@ -12989,6 +13231,18 @@ export function createTurnLoop(
 		let checkModel = roles.checkModel;
 		let warn = roles.warn;
 		const tried = new Set<string>();
+		// OTTR-1364: the check role's quota pick before the first attempt.
+		const pre = await checkQuotaPick(roles.checkRole, st.log);
+		if (pre?.hold) {
+			hold = pre.hold;
+			checkFailed = pre.failed;
+			limitHit = true;
+		} else if (pre) {
+			selector = pre.model;
+			checkModel = pre.model;
+			warn = checkWarnFields(st.result.model, pre.model);
+			tried.add(pre.model);
+		}
 		// The last failure's board validator message: the retry input's feedback. Set only
 		// from workAttemptOutcome's formatError (board-generated strings), so provider,
 		// diff, transcript, and verdict text never reach a retry input (OTTR-1265).
@@ -12999,7 +13253,7 @@ export function createTurnLoop(
 		// The base two-attempt bound. Only a granted format retry extends it, so the
 		// usage-limit fallback and the plain re-run never gain an attempt.
 		let maxAttempts = 2;
-		for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+		for (let attempt = 1; hold === null && attempt <= maxAttempts; attempt++) {
 			const ran = await awaitWorkCheckAttempt(
 				st,
 				feedback === null
@@ -13071,6 +13325,7 @@ export function createTurnLoop(
 					ran.result,
 					ran.result.model ?? selector ?? null,
 					st.task.holdAttempts,
+					roles.checkRole,
 				);
 				break;
 			}

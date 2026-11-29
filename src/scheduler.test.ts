@@ -257,6 +257,7 @@ function task(p: Partial<Task> = {}): Task {
 		holdWindow: null,
 		holdAttempts: 0,
 		holdSetAt: null,
+		holdRole: null,
 		doneAt: null,
 		cancelledAt: null,
 		commits: null,

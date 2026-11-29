@@ -763,6 +763,10 @@ export interface Task {
 	/** When the current hold was stamped (epoch ms); null without a hold. The quota refresh
 	 * counts only sightings after it as early-release evidence (OTTR-880). */
 	holdSetAt: number | null;
+	/** The chain key the usage hold was evaluated against (OTTR-1364): "default", a card model
+	 * selector, a check role, or "plan". The quota refresh releases the hold early when that
+	 * key's fallback chain has quota on another provider. Null for legacy and rate-limit holds. */
+	holdRole: string | null;
 	/** Manual triage rank; null = unrated. Overview triage sorts P0 first, unrated last. */
 	priority: Priority | null;
 	/** Close-candidate nomination: the reason this card is a duplicate, superseded, or drifted; null = not nominated. */
@@ -985,6 +989,9 @@ export interface Turn {
 	 *  different model: the provider errored and omp's retry chain fell back (the timeline
 	 *  notes the swap on the turn). Null when dispatch and served model agree. */
 	dispatchedModel: string | null;
+	/** Why the run used a quota fallback instead of the role or card model (OTTR-1364), e.g.
+	 *  "fallback: zai/glm-5.3-flash:max is at the zai 7d limit until ..."; null for the role or card model. */
+	modelReason: string | null;
 	/** Agent layer id (the `.alate/layers/<id>` folder name) this turn's omp run pinned; null when the run stayed on the flat home or the row predates the field. */
 	layer: string | null;
 	/** Where the run executed, recorded at settle: `worker <url hostname> (<container hostname>)`
@@ -1107,6 +1114,8 @@ export interface Next {
 	 * can then never release the hold early. Absent keeps the columns. */
 	holdProvider?: string | null;
 	holdWindow?: string | null;
+	/** The chain key the usage hold was evaluated against (OTTR-1364); set with holdProvider. */
+	holdRole?: string | null;
 	/** The consecutive-hold count a usage-limit hold stamps (OTTR-880); it makes the next
 	 * probe wait longer. A settle without a hold clears the column to 0. */
 	holdAttempts?: number;

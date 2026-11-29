@@ -6576,6 +6576,52 @@ describe("hold provider columns", () => {
 		expect((await store.getTask(task.id))?.holdSetAt).toBeNull();
 		await store.close();
 	});
+
+	test("open adds hold_role and model_reason to a pre-existing database and they round-trip", async () => {
+		const dir = join(root, "legacy-quota-dispatch");
+		mkdirSync(join(dir, ".tasks"), { recursive: true });
+		const db = new Database(join(dir, ".tasks", "tasks.db"), { create: true });
+		// Schemas as they were before OTTR-1364 added the hold role and the turn's model reason.
+		db.exec(
+			"CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, prompt TEXT, stage TEXT NOT NULL, state TEXT NOT NULL, needs_reason TEXT, pending_prompt TEXT, branch TEXT, base TEXT, worktree TEXT, session_id TEXT, summary TEXT, details TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, queued_at INTEGER, cancelled_at INTEGER, images TEXT NOT NULL DEFAULT '[]', pending_images TEXT NOT NULL DEFAULT '[]', hold_until INTEGER, hold_provider TEXT, hold_window TEXT)",
+		);
+		db.exec(
+			"CREATE TABLE turns (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, kind TEXT NOT NULL, prompt TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER, pid INTEGER, exit_code INTEGER, outcome TEXT, summary TEXT, details TEXT, question TEXT, error TEXT, model TEXT, dispatched_model TEXT)",
+		);
+		db.run(
+			"INSERT INTO tasks (id, title, prompt, stage, state, created_at, updated_at, hold_until, hold_provider) VALUES ('old1', 'held', 'p', 'todo', 'queued', 1, 1, 5000, 'zai')",
+		);
+		db.run(
+			"INSERT INTO turns (task_id, kind, prompt, started_at, model) VALUES ('old1', 'work', 'p', 1, 'zai/glm-5.3')",
+		);
+		db.close();
+		const store = await open(dir);
+		// The old rows converge: a legacy hold has no role, a legacy turn no reason.
+		expect((await store.getTask("old1"))?.holdRole).toBeNull();
+		expect((await store.listTurns("old1"))[0]?.modelReason).toBeNull();
+		const task = await store.createTask("quota held");
+		expect(task.holdRole).toBeNull();
+		await store.updateTask(task.id, {
+			holdUntil: 9000,
+			holdProvider: "zai",
+			holdRole: "default",
+		});
+		expect((await store.getTask(task.id))?.holdRole).toBe("default");
+		// Clearing the hold clears its role with it.
+		await store.releasePromptHold(task.id);
+		expect((await store.getTask(task.id))?.holdRole).toBeNull();
+		const turn = await store.startTurn(task.id, "work", "p", null);
+		expect(turn.modelReason).toBeNull();
+		const reason =
+			"fallback: zai/glm-5.3-flash:max is at the zai 7d limit until 2026-11-29 17:50 UTC";
+		const finished = await store.finishTurnState(turn.id, {
+			endedAt: turn.startedAt + 1000,
+			modelReason: reason,
+		});
+		expect(finished.modelReason).toBe(reason);
+		expect((await store.listTurns(task.id))[0]?.modelReason).toBe(reason);
+		await store.close();
+	});
 });
 
 describe("turn log offset", () => {

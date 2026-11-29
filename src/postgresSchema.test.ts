@@ -266,6 +266,13 @@ describe("PostgreSQL migration surface", () => {
 			db.executed.filter((statement) => statement === CONVERGE_LEAD_WAIT_SQL),
 			"the probe's SELECT returns no rows, so no convergence write may run",
 		).toEqual([]);
+		// The OTTR-1364 step really ran both additive ALTERs.
+		expect(db.executed).toContain(
+			"ALTER TABLE tasks ADD COLUMN hold_role text",
+		);
+		expect(db.executed).toContain(
+			"ALTER TABLE turns ADD COLUMN model_reason text",
+		);
 		// The OTTR-1368 step really ran: the retro_batch column joins old schemas.
 		expect(db.executed).toContain(
 			"ALTER TABLE tasks ADD COLUMN retro_batch text",

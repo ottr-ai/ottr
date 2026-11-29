@@ -323,6 +323,12 @@ import {
 	providerOf,
 } from "./quota.ts";
 import {
+	dispatchChain,
+	pickDispatchModel,
+	quotaWarnings,
+	sameProvider,
+} from "./quotaDispatch.ts";
+import {
 	cachedLatestGhRelease,
 	includedTasks,
 	type LatestGhRelease,
@@ -640,15 +646,34 @@ export type Entry = TurnProject;
  * report that made a probe hold must not release it at the next refresh, or the retry would
  * loop every 5 minutes; a probe hold becomes releasable once a refresh has seen its provider
  * blocked and a later one sees it free. `prev` is the report the previous refresh processed
- * (null on the first refresh after a start: no evidence yet, nothing releases). Returns the
+ * (null on the first refresh after a start: no evidence yet, nothing releases). OTTR-1364:
+ * with `chains` (the roles and retry.fallbackChains), a hold that records its chain key
+ * (holdRole) also clears when the report has no error and the pick over that key's chain
+ * runs a model of another provider; that release needs no earlier sighting. Returns the
  * released card count. */
 export async function releaseUsageHolds(
 	q: QuotaState,
 	projects: Iterable<{ store: ProjectStore }>,
 	now: number,
 	prev: QuotaState | null = null,
+	chains: {
+		roles: Record<string, string>;
+		fallbacks: Record<string, string[]>;
+	} | null = null,
 ): Promise<number> {
 	const counts = new Map<string, number>();
+	const fallbackCounts = new Map<string, number>();
+	// OTTR-1364: true when the hold's chain has a model of another provider with quota.
+	const fallbackFree = (role: string | null, provider: string): boolean => {
+		if (chains === null || role === null || q.error !== null) return false;
+		const dc = dispatchChain(role, chains.roles, chains.fallbacks);
+		const pick = pickDispatchModel(q.limits, dc.primary, dc.chain, now);
+		return (
+			!pick.hold &&
+			pick.model !== null &&
+			!sameProvider(providerOf(pick.model), provider)
+		);
+	};
 	let released = 0;
 	for (const p of projects)
 		await p.store.transaction(async () => {
@@ -661,29 +686,41 @@ export async function releaseUsageHolds(
 				)
 					continue;
 				const provider = t.holdProvider;
-				const rows = forProvider(q.limits, provider);
-				if (rows.length === 0 || providerBlocked(rows, provider, now) !== null)
-					continue;
-				// Only a blocked sighting after this hold can prove recovery.
-				if (
-					prev === null ||
-					prev.at < (t.holdSetAt ?? 0) ||
-					providerBlocked(prev.limits, provider, prev.at) === null
-				)
-					continue;
+				const viaChain = fallbackFree(t.holdRole, provider);
+				if (!viaChain) {
+					const rows = forProvider(q.limits, provider);
+					if (
+						rows.length === 0 ||
+						providerBlocked(rows, provider, now) !== null
+					)
+						continue;
+					// Only a blocked sighting after this hold can prove recovery.
+					if (
+						prev === null ||
+						prev.at < (t.holdSetAt ?? 0) ||
+						providerBlocked(prev.limits, provider, prev.at) === null
+					)
+						continue;
+				}
 				await p.store.updateTask(t.id, {
 					holdUntil: null,
 					holdProvider: null,
 					holdWindow: null,
 					holdSetAt: null,
+					holdRole: null,
 				});
-				counts.set(provider, (counts.get(provider) ?? 0) + 1);
+				const m = viaChain ? fallbackCounts : counts;
+				m.set(provider, (m.get(provider) ?? 0) + 1);
 				released++;
 			}
 		});
 	for (const [provider, count] of counts)
 		console.log(
 			`[quota] released ${count} cards held for ${provider}: the limit reports free again`,
+		);
+	for (const [provider, count] of fallbackCounts)
+		console.log(
+			`[quota] released ${count} cards held for ${provider}: a fallback has quota`,
 		);
 	return released;
 }
@@ -783,7 +820,7 @@ interface AppDeps {
 	/** OTTR-1181: the model route's resume gate reads the cached quota report through
 	 * this seam; unset reads the refresh loop's `quota` closure like production. Tests
 	 * inject a stub so no test spawns `omp usage`; a null answer counts as unknown and
-	 * the resume fails open. */
+	 * the resume fails open. OTTR-1364: the state build's 80% quota notice reads it too. */
 	quotaSnapshot?: () => QuotaState | null;
 	serverVersion: string;
 	port: number;
@@ -7092,6 +7129,8 @@ export async function createApp(deps: AppDeps) {
 			// An unreadable or missing store counts as no active sign-in.
 		}
 		const roles = modelRoles();
+		// OTTR-1364: the 80% notice reads the report through the same seam as the resume gate.
+		const quotaNow = deps.quotaSnapshot ? deps.quotaSnapshot() : quota;
 		const dead = deadSignIns(list, roles);
 		const projects = (
 			await Promise.all(
@@ -7175,6 +7214,11 @@ export async function createApp(deps: AppDeps) {
 				...(memoryHealth?.reason !== null && memoryHealth !== null
 					? [`The omp process runs with no memory: ${memoryHealth.reason}`]
 					: []),
+				// OTTR-1364: one notice per blocking window at 80% or more of its quota, keyed
+				// on the reset first seen, so a rolling reset does not warn again.
+				...(quotaNow === null
+					? []
+					: quotaWarnings(quotaNow.limits, now, quotaSeen)),
 			],
 			updates: await updatesView(),
 			alatePendingSince,
@@ -8517,6 +8561,8 @@ export async function createApp(deps: AppDeps) {
 		publish(message);
 	}
 	let quota: QuotaState | null = null;
+	/** OTTR-1364: the reset first seen per provider window, for the 80% bell notice. */
+	const quotaSeen = new Map<string, number>();
 	let refreshingQuota = false;
 	const serviceQuotas =
 		deps.hosted === undefined && deps.serviceQuotas !== undefined
@@ -9094,6 +9140,8 @@ export async function createApp(deps: AppDeps) {
 									deps.projects.values(),
 									Date.now(),
 									prev,
+									// OTTR-1364: a hold with a chain key also clears when a fallback has quota.
+									{ roles: modelRoles(), fallbacks: modelFallbacks() },
 								)) > 0
 							) {
 								await deps.schedule();
@@ -10028,6 +10076,7 @@ export async function createApp(deps: AppDeps) {
 						holdProvider: null,
 						holdWindow: null,
 						holdSetAt: null,
+						holdRole: null,
 						needsReason: null,
 					}
 				: { model },

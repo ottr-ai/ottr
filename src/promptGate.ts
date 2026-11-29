@@ -389,8 +389,13 @@ export async function promptGateCheck(o: {
 	timeoutMs?: number;
 	/** OTTR-1212: the retry.fallbackChains map keyed by role; tests pass {} to pin. */
 	fallbacks?: Record<string, string[]>;
+	/** OTTR-1364: the quota pick's fallback selector; the gateway's error fallback is then
+	 * the plan chain after it. Absent: `@plan` with the whole plan chain. */
+	selector?: string;
 }): Promise<GateCheck> {
-	const chain = (o.fallbacks ?? modelFallbacks()).plan ?? [];
+	const plan = (o.fallbacks ?? modelFallbacks()).plan ?? [];
+	const chain =
+		o.selector === undefined ? plan : plan.slice(plan.indexOf(o.selector) + 1);
 	const raw = await runGatewayWithFallbacks(
 		[
 			{ role: "system", content: gateSystem },
@@ -399,7 +404,7 @@ export async function promptGateCheck(o: {
 				content: gatePrompt(o.prompt, o.userMessages, o.skills ?? null),
 			},
 		],
-		"@plan",
+		o.selector ?? "@plan",
 		chain,
 		o.spawn,
 		o.timeoutMs ?? 120_000,

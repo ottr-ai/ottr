@@ -1,0 +1,128 @@
+// Quota-aware dispatch (docs/specs/quota-aware-dispatch.md): which model a dispatch point
+// runs, given the quota report and the role's fallback chain. Pure; the UI never imports it.
+import { providerOf, usageReset } from "./quota.ts";
+import type { QuotaLimit } from "./types.ts";
+
+/** One dispatch point's candidates: the chain key, the primary model, and the chain. */
+export interface DispatchChain {
+	key: string;
+	primary: string | null;
+	chain: readonly string[];
+}
+
+/** The chain key of a work, merge, or retro turn: the card model, else the default role. */
+export const turnChainKey = (cardModel: string | null): string =>
+	cardModel?.trim() || "default";
+
+/** The candidates for `key`: the role's selector, else the key itself when it is a model
+ * selector, else the default role; the chain is `retry.fallbackChains[key]`. */
+export function dispatchChain(
+	key: string,
+	roles: Readonly<Record<string, string | undefined>>,
+	chains: Readonly<Record<string, readonly string[] | undefined>>,
+): DispatchChain {
+	const primary =
+		roles[key] ?? (providerOf(key) !== null ? key : (roles.default ?? null));
+	return { key, primary, chain: chains[key] ?? [] };
+}
+
+/** A blocked candidate: its provider's binding window and reset. */
+export interface BlockedEntry {
+	model: string;
+	provider: string;
+	resetsAt: number;
+	window: string | null;
+}
+
+/** What a dispatch point does: run the primary, run a fallback, or hold. */
+export type QuotaPick =
+	| { hold: false; model: string | null; fallback: null }
+	| { hold: false; model: string; fallback: BlockedEntry }
+	| {
+			hold: true;
+			provider: string;
+			resetsAt: number;
+			window: string | null;
+	  };
+
+/** The pick: the primary while it is not blocked (or the report is unknown); else the first
+ * chain entry with a provider part, other than the primary, that is not blocked; else a
+ * hold until the earliest reset over the blocked candidates. `fallback` names the blocked
+ * primary. A report silent for a provider counts as quota left. */
+export function pickDispatchModel(
+	limits: readonly QuotaLimit[] | null,
+	primary: string | null,
+	chain: readonly string[],
+	now: number,
+): QuotaPick {
+	const blockedAt = (model: string): BlockedEntry | null => {
+		const r = usageReset(limits as QuotaLimit[], model, now);
+		return r === null ? null : { model, ...r };
+	};
+	const first = limits === null || primary === null ? null : blockedAt(primary);
+	if (first === null) return { hold: false, model: primary, fallback: null };
+	let earliest = first;
+	for (const model of chain) {
+		if (model === primary || providerOf(model) === null) continue;
+		const b = blockedAt(model);
+		if (b === null) return { hold: false, model, fallback: first };
+		if (b.resetsAt < earliest.resetsAt) earliest = b;
+	}
+	return {
+		hold: true,
+		provider: earliest.provider,
+		resetsAt: earliest.resetsAt,
+		window: earliest.window,
+	};
+}
+
+/** True when two provider ids name one sign-in (a prefix family like google ->
+ * google-antigravity counts as the same, as in forProvider). */
+export const sameProvider = (a: string | null, b: string | null): boolean =>
+	a !== null &&
+	b !== null &&
+	(a === b || a.startsWith(`${b}-`) || b.startsWith(`${a}-`));
+
+const utc = (ms: number): string =>
+	new Date(ms).toISOString().slice(0, 16).replace("T", " ");
+
+/** The turn record's reason line for a fallback (turns.model_reason); null for the primary. */
+export const fallbackReason = (pick: QuotaPick): string | null =>
+	pick.hold || pick.fallback === null
+		? null
+		: `fallback: ${pick.fallback.model} is at the ${pick.fallback.provider}${pick.fallback.window === null ? "" : ` ${pick.fallback.window}`} limit until ${utc(pick.fallback.resetsAt)} UTC`;
+
+/** True when two picks dispatch the same way (same hold state and same model). */
+export const samePick = (a: QuotaPick, b: QuotaPick): boolean =>
+	a.hold === b.hold && (a.hold || b.hold || a.model === b.model);
+
+/** The bell warnings for blocking windows at 80% or more and below 100% with a future reset,
+ * one per provider and window. `seen` keeps the reset first seen per window, so a rolling
+ * reset does not make a new warning; an entry whose reset passed is dropped, and the next
+ * window can warn again. Mutates `seen`. */
+export function quotaWarnings(
+	limits: readonly QuotaLimit[],
+	now: number,
+	seen: Map<string, number>,
+): string[] {
+	for (const [k, at] of seen) if (at <= now) seen.delete(k);
+	const out: string[] = [];
+	const shown = new Set<string>();
+	for (const l of limits) {
+		if (l.usedPct < 80 || l.usedPct >= 100) continue;
+		if (l.resetsAt === null || l.resetsAt <= now) continue;
+		const name = l.window ?? l.label;
+		const key = `${l.provider}\u0000${name}`;
+		if (shown.has(key)) continue;
+		shown.add(key);
+		let at = seen.get(key);
+		if (at === undefined) {
+			at = l.resetsAt;
+			seen.set(key, at);
+		}
+		out.push(
+			`The ${l.provider} ${name} quota is at 80% or more. It resets at ${utc(at)} UTC. At the limit, new turns move to the role's fallback model.`,
+		);
+	}
+	return out;
+}

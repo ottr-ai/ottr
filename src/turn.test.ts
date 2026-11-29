@@ -14515,12 +14515,16 @@ describe("review findings check", () => {
 		record.recorded = [finding("Bug A", 1)];
 		const resetsAt = Date.now() + 3_600_000;
 		const ref: { id: string; store?: ProjectStore } = { id: "" };
-		let quotaCalls = 0;
+		// The hold's quota await: the first quota read after the check attempt ran (the turn
+		// start and the check's pick read the quota before it, OTTR-1364).
+		let fired = false;
 		const { store, loop } = await setupWith(record, {
 			commitsAhead: async () => 0,
 			quota: async () => {
-				quotaCalls++;
-				if (quotaCalls === 2) await duringQuota(ref.store!, ref.id);
+				if (record.runs.length === 2 && !fired) {
+					fired = true;
+					await duringQuota(ref.store!, ref.id);
+				}
 				return {
 					limits: [
 						{
@@ -14599,7 +14603,10 @@ describe("review findings check", () => {
 						label: "5 hours",
 						window: "5h",
 						plan: null,
-						usedPct: 100,
+						// OTTR-1364: the report shows the limit only once the check attempt
+						// started, so the check's pick runs zai and the reactive fallback
+						// (OTTR-1203) handles the limit the report did not show.
+						usedPct: record.runs.length >= 2 ? 100 : 40,
 						resetsAt,
 					},
 					{
@@ -16764,7 +16771,9 @@ describe("work card check", () => {
 							label: "5 hours",
 							window: "5h",
 							plan: null,
-							usedPct: 100,
+							// OTTR-1364: shown only after the check attempt started, so the
+							// check's pick runs the role and the reactive path meets the limit.
+							usedPct: record.runs.length >= 2 ? 100 : 40,
 							resetsAt,
 						},
 					],
@@ -16838,7 +16847,8 @@ describe("work card check", () => {
 							label: "5 hours",
 							window: "5h",
 							plan: null,
-							usedPct: 100,
+							// OTTR-1364: shown only after the check attempt started.
+							usedPct: record.runs.length >= 2 ? 100 : 40,
 							resetsAt,
 						},
 						{
@@ -16905,7 +16915,8 @@ describe("work card check", () => {
 							label: "5 hours",
 							window: "5h",
 							plan: null,
-							usedPct: 100,
+							// OTTR-1364: shown only after the check attempt started.
+							usedPct: record.runs.length >= 2 ? 100 : 40,
 							resetsAt,
 						},
 						{
@@ -16976,7 +16987,8 @@ describe("work card check", () => {
 							label: "5 hours",
 							window: "5h",
 							plan: null,
-							usedPct: 100,
+							// OTTR-1364: shown only after the check attempt started.
+							usedPct: record.runs.length >= 2 ? 100 : 40,
 							resetsAt,
 						},
 						{

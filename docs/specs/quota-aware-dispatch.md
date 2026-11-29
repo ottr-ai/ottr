@@ -1,0 +1,179 @@
+# Quota-aware dispatch (OTTR-1364)
+
+A provider at its usage limit never holds a card while another entry of the
+role's fallback chain has quota. The operator never moves cards between models
+by hand.
+
+## Measurement: why the start gate held cards with a fallback
+
+On 2026-11-29 new cards got "The zai usage limit is reached. The board starts
+the task again after the limit resets" while Anthropic 7d was at 0% and the
+default role had a fallback chain. The code at 9b6a8f84 explains it:
+
+1. `gateUsageStart` (src/turn.ts) calls `usageResetFor(runModel ?? roles.default)`.
+   It reads only the dispatched model's provider. It never reads
+   `retry.fallbackChains`. A blocked provider always gives a hold.
+2. `stampUsageHold` (the settle of a run that died at the limit) has the same
+   shape: it stamps a hold on the run's provider and never reads the chain.
+3. OTTR-1203 (`checkFallbackSelector`) walks the chain only for check runs, and
+   only after a check attempt died at the limit.
+4. Commit 9071776e (`runGatewayWithFallbacks`) walks the chain only for one-shot
+   gateway calls (prompt gate, deepen, duplicate gate), and only after a
+   provider error. It does not read the quota report first.
+5. `releaseUsageHolds` (src/app.ts) releases a hold only when the held provider
+   itself recovers. A free fallback never releases a hold.
+
+So no dispatch point that starts an omp turn consulted the chain before it
+started or held the card. The fallback chain in config.yml had no effect on
+turn starts.
+
+## Terms
+
+- Chain key: the role or model key whose chain applies.
+  - A work, merge, or retro turn: the card model when the card sets one, else
+    `default`.
+  - A check run (review check, work check): the check role (`checkRoleFor`).
+  - The prompt gate: `plan`.
+- Primary: `roles[key]`, else the key itself when it is a model selector
+  (it has a provider part), else `roles.default`. A worker turn's primary is
+  its execution model (`resolveExecModel`: card model, else the saved
+  session model on a resume, else `roles.default`).
+- Chain: `retry.fallbackChains[key]`, else empty.
+- Blocked: `usageReset(limits, selector, now)` is not null (a window of the
+  provider is at 100% with a future reset). This is the test that the start
+  gate, `providerBlocked`, and OTTR-1203 use today.
+
+## Behavior
+
+### The pick (`pickDispatchModel`, src/quotaDispatch.ts, pure)
+
+Input: the quota limits (null when the report is absent or has an error), the
+primary, the chain, and the time.
+
+1. No limits, or the primary is not blocked: run the primary. Reason: role
+   model.
+2. The primary is blocked: walk the chain in order. Skip an entry that has no
+   provider part, an entry that equals the primary, and a blocked entry. The
+   first other entry runs. Reason: fallback because of quota, with the primary,
+   its provider, and its reset.
+3. No entry runs: hold. The hold time is the earliest reset over the blocked
+   primary and the blocked chain entries. The hold names that entry's provider
+   and window.
+
+A report that is silent for a provider (no rows, or every row below 100%)
+counts as quota left, as in the start gate today.
+
+### Dispatch points
+
+Each point runs the pick itself, right before it dispatches:
+
+1. Turn start (work, merge, retro; worker and local runs), in `routeTurnRun`:
+   - Early pick, before the env lends a token: a fallback replaces the
+     execution model of a worker turn, or becomes the explicit `--model` of a
+     local run. A hold requeues the card with the hold (as `gateUsageStart`
+     does today) and stops.
+   - Late re-check in `gateUsageStart` (the last await before the spawn):
+     the pick runs again on the same primary and chain. When its answer differs
+     from the early pick (the quota changed during the prepare awaits), the card
+     goes back to the queue: held when the new answer is a hold, unheld
+     otherwise, so that the next tick routes it again.
+   - A queued user message still overrides a hold (the hold text promises
+     it). It does not override a fallback: the turn runs on the fallback.
+2. Turn settle (`stampUsageHold`): a run that died at the usage limit while
+   the report shows its provider blocked and a chain entry with quota stamps no
+   hold. The continue stays queued, and the next start picks the fallback. A
+   silent report keeps today's hold (the reported reset, the reset named in the
+   error, or the probe wait), so a provider that the report does not show as
+   blocked is not retried in a loop.
+3. Check runs (review check, work check): the pick runs before the first
+   attempt on the check role's primary and chain. A fallback runs the check on
+   that selector. A hold holds the card without a check attempt. The reactive
+   fallback of OTTR-1203 stays for a limit that the report did not show.
+4. Prompt gate: the pick runs on the `plan` key before the gate's model call.
+   A fallback calls the gateway with that selector (the rest of the chain stays
+   the gateway's error fallback). A hold holds the card like the start gate.
+5. Retro: a retro turn is a local turn start (point 1).
+
+### Hold role
+
+Every usage hold that a dispatch point stamps records its chain key in the new
+`tasks.hold_role` column (null for older holds and for rate-limit holds).
+
+### Early release (`releaseUsageHolds`)
+
+At each quota refresh (5 min), for each usage-held card with a `holdRole`:
+when the refresh report has no error and the pick over that key's chain runs a
+model whose provider is not the held provider, the hold clears. The scheduler
+starts the card at the next tick, and the start gate picks the fallback.
+The release for the held provider's own recovery (OTTR-688, OTTR-880) stays
+as it is. A hold without `holdRole` releases only by that rule.
+
+### Turn record
+
+The new `turns.model_reason` column records why the turn ran on its model:
+null for the role or card model, else one line, for example
+`fallback: zai/glm-5.3-flash:max is at the zai 7d limit until 2026-11-29 17:50 UTC`.
+`turns.model` keeps the model. The card log gets the same line. The card
+drawer shows a "quota fallback" tag on the turn, with the reason as its title.
+
+### 80% notice
+
+The board bell shows one warning for each blocking window (provider and window)
+at 80% or more and below 100% with a future reset:
+
+`The <provider> <window> quota is at 80% or more. It resets at <YYYY-MM-DD HH:MM> UTC. At the limit, new turns move to the role's fallback model.`
+
+"Once per window": the board keeps the reset that it first saw for each
+provider and window, and the text uses that reset. A rolling reset time that
+moves between refreshes does not make a new warning. After that reset passes,
+the next window can warn again. The text is not in src/prompts.ts.
+
+## Store
+
+- `tasks.hold_role TEXT` (nullable).
+- `turns.model_reason TEXT` (nullable).
+- SQLite: `ProjectStore.addColumn` in `ProjectStore.open`.
+- PostgreSQL: one numbered project migration step with both `ADD COLUMN`
+  statements, plus the columns in the fresh DDL.
+
+## Acceptance
+
+- Sequence tests with the real store:
+  - zai at 100% plus a chain entry with quota: the turn starts on the
+    fallback, and the turn row records the model and the reason.
+  - Every entry at its limit: the card holds with the earliest reset.
+  - A hold ends at the next refresh when a chain entry gets quota.
+- One test for each dispatch point: work turn on a worker, local turn,
+  retro, settle, review check, work check, prompt gate.
+- `pickDispatchModel` property test: a picked model is never blocked, a hold
+  happens only when every entry with a provider is blocked, and its time is
+  the earliest reset.
+
+## Non-goals
+
+- No change to how limits are read from providers (`fetchQuota`).
+- No change to src/prompts.ts.
+- No in-memory record of providers that died at the limit while the report
+  was silent.
+
+## Alternatives considered
+
+- Make the scheduler skip a hold when the chain has quota: the scheduler is
+  pure and has no quota input. A release write at the refresh gives the same
+  result with a smaller change.
+- Remember providers that died at the limit in memory: it covers a silent
+  report, but it is lost at restart and adds shared state. Rejected for now.
+  A silent report keeps today's probe hold.
+- Run the pick only in the late gate: a worker turn's token is lent for the
+  execution model before that gate, so a late switch lends the wrong token.
+
+## Risks
+
+- A gated work turn reads the quota up to three times: the prompt gate, the
+  early pick, and the late re-check. Each `ops.quota` call runs `omp usage`.
+  Today's gate reads it once.
+- The release uses the board's cached report, and the start gate a fresh one.
+  When they differ, the start gate holds the card again, and the next refresh
+  decides again. The loop is bounded by the 5-minute refresh.
+- A fallback on a resumed session runs with an explicit `--model`. omp then
+  skips the session model restore, as on today's restore-failure path.

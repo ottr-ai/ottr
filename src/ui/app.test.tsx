@@ -7720,8 +7720,12 @@ describe("Drawer research report button", () => {
 		};
 	};
 
-	/** One settled run row for R-1; only the id and dispatched model vary. */
-	const turnRow = (id: number, dispatchedModel: string | null) => ({
+	/** One settled run row for R-1; only the id, dispatched model, and quota-fallback reason vary. */
+	const turnRow = (
+		id: number,
+		dispatchedModel: string | null,
+		modelReason: string | null = null,
+	) => ({
 		id,
 		taskId: "R-1",
 		kind: "work",
@@ -7738,6 +7742,7 @@ describe("Drawer research report button", () => {
 		error: null,
 		model: "zai/glm-5.3",
 		dispatchedModel,
+		modelReason,
 	});
 
 	/** Mounts the done research row R-1 and opens the drawer. */
@@ -8060,6 +8065,43 @@ describe("Drawer research report button", () => {
 			const head = container.querySelector(".turn-head")?.textContent ?? "";
 			expect(head).toContain("glm-5.3");
 			expect(container.textContent).not.toContain("dispatched");
+		} finally {
+			await act(async () => {
+				detailBody.turns = [];
+			});
+			await unmount();
+		}
+	});
+
+	test("a turn that ran on a quota fallback shows the tag with the reason as its title", async () => {
+		// OTTR-1364: the drawer names the fallback, and the title carries the reason line.
+		const reason =
+			"fallback: zai/glm-5.3-flash:max is at the zai 7d limit until 2026-11-29 17:50 UTC";
+		detailBody.turns = [
+			turnRow(1, null, reason),
+		] as unknown as typeof detailBody.turns;
+		const { container, unmount } = await mountDoneRow();
+		try {
+			const tag = [...container.querySelectorAll(".turn-sum")].find((el) =>
+				el.textContent?.includes("quota fallback"),
+			);
+			expect(tag?.getAttribute("title")).toBe(reason);
+		} finally {
+			await act(async () => {
+				detailBody.turns = [];
+			});
+			await unmount();
+		}
+	});
+
+	test("a turn on the role model renders no quota fallback tag", async () => {
+		detailBody.turns = [turnRow(2, null)] as unknown as typeof detailBody.turns;
+		const { container, unmount } = await mountDoneRow();
+		try {
+			expect(container.querySelector(".turn-head")?.textContent).toContain(
+				"glm-5.3",
+			);
+			expect(container.textContent).not.toContain("quota fallback");
 		} finally {
 			await act(async () => {
 				detailBody.turns = [];

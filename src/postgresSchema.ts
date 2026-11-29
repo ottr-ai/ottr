@@ -357,6 +357,15 @@ export const projectMigrations: readonly PostgresMigration[] = [
 	async (db) => {
 		await db.exec("ALTER TABLE tasks ADD COLUMN retro_batch text");
 	},
+	// OTTR-1364 quota-aware dispatch (docs/specs/quota-aware-dispatch.md): the chain key a
+	// usage hold was evaluated against, and why a turn ran on a quota fallback. The same
+	// additive convergence the SQLite ProjectStore.addColumn path runs; outside
+	// projectStepOne for the duplicate_column reason above. Null reads as "no role" and
+	// "role or card model", the state of every older row.
+	async (db) => {
+		await db.exec("ALTER TABLE tasks ADD COLUMN hold_role text");
+		await db.exec("ALTER TABLE turns ADD COLUMN model_reason text");
+	},
 ];
 
 /** One legacy backlog lead row's convergence write (OTTR-1252): the waiting

@@ -12908,6 +12908,13 @@ function TurnStep(p: {
 						{displayModel(catalog?.models ?? [], t.model)}
 					</div>
 				)}
+				{/* OTTR-1364: the role's model was at its usage limit, so the dispatch picked a
+				fallback from the chain; the reason names the blocked model and its reset. */}
+				{t.modelReason != null && (
+					<div className="dim turn-sum" title={t.modelReason}>
+						<Mark kind="warn" /> quota fallback
+					</div>
+				)}
 				<TurnLinks
 					s={s}
 					idx={idx}

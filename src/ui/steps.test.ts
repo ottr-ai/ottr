@@ -25,6 +25,7 @@ const turn = (id: number, kind: TurnKind, startedAt: number): TurnView => ({
 	error: null,
 	model: null,
 	dispatchedModel: null,
+	modelReason: null,
 	layer: null,
 	ranOn: null,
 	logOffset: null,

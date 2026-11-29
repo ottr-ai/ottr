@@ -33062,6 +33062,7 @@ describe("releaseUsageHolds (OTTR-688)", () => {
 			holdProvider: string | null;
 			holdWindow?: string | null;
 			holdSetAt?: number | null;
+			holdRole?: string | null;
 		},
 	) => {
 		const t = await store.createTask(title);
@@ -33389,6 +33390,50 @@ describe("releaseUsageHolds (OTTR-688)", () => {
 		expect(await releaseUsageHolds(full, [a], NOW + 600_000, silent)).toBe(0);
 		expect((await a.store.getTask(t.id))?.holdUntil).toBe(NOW + 86_400_000);
 		await closeTestStore(a.store);
+	});
+});
+
+describe("quota 80% notice (OTTR-1364)", () => {
+	afterEach(() => {
+		quotaSnapshotImpl = null;
+	});
+
+	test("OTTR-1364: the state warnings name a window at 85% once, with the first reset seen", async () => {
+		const resetsAt = Date.UTC(2099, 0, 2, 3, 4);
+		const report = (at: number): QuotaState => ({
+			limits: [
+				{
+					provider: "ottr1364",
+					label: "Weekly",
+					window: "7d",
+					plan: null,
+					usedPct: 85,
+					resetsAt: at,
+				},
+				// A second row of the same window does not make a second notice.
+				{
+					provider: "ottr1364",
+					label: "Weekly (model)",
+					window: "7d",
+					plan: null,
+					usedPct: 90,
+					resetsAt: at,
+				},
+			],
+			error: null,
+			at: Date.now(),
+		});
+		const text =
+			"The ottr1364 7d quota is at 80% or more. It resets at 2099-01-02 03:04 UTC. At the limit, new turns move to the role's fallback model.";
+		const notices = async () =>
+			(
+				(await (await get("/api/state")).json()) as { warnings: string[] }
+			).warnings.filter((w) => w.startsWith("The ottr1364 "));
+		quotaSnapshotImpl = () => report(resetsAt);
+		expect(await notices()).toEqual([text]);
+		// A rolling reset that moves keeps the first reset: no new notice.
+		quotaSnapshotImpl = () => report(resetsAt + 60_000);
+		expect(await notices()).toEqual([text]);
 	});
 });
 

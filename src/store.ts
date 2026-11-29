@@ -228,6 +228,8 @@ CREATE TABLE IF NOT EXISTS turns (
   -- The --model selector the run was dispatched with, stored only when the run served a
   -- different model (the provider-error fallback); null when dispatch and served agree.
   dispatched_model TEXT,
+  -- Why the turn ran on a quota fallback (OTTR-1364); null for the role or card model.
+  model_reason TEXT,
   layer TEXT,
   ran_on TEXT,
   tokens_in INTEGER,
@@ -446,6 +448,7 @@ interface TaskRow {
 	hold_window: string | null;
 	hold_attempts: number;
 	hold_set_at: number | null;
+	hold_role: string | null;
 	proposal_summary: string | null;
 	production_check: string | null;
 	production_check_state: string | null;
@@ -698,6 +701,7 @@ interface TurnRow {
 	error: string | null;
 	model: string | null;
 	dispatched_model: string | null;
+	model_reason: string | null;
 	layer: string | null;
 	ran_on: string | null;
 	log_offset: number | null;
@@ -790,6 +794,7 @@ function toListedTask(
 		holdWindow: r.hold_window,
 		holdAttempts: r.hold_attempts,
 		holdSetAt: r.hold_set_at,
+		holdRole: r.hold_role,
 		proposalSummary: parseProposalSummary(r.proposal_summary),
 		retroBatch: parseRetroBatch(r.retro_batch),
 		findingsCheckedAt: r.findings_checked_at,
@@ -1217,6 +1222,7 @@ function toTurn(r: TurnRow): Turn {
 		error: r.error,
 		model: r.model,
 		dispatchedModel: r.dispatched_model,
+		modelReason: r.model_reason,
 		layer: r.layer,
 		ranOn: r.ran_on,
 		logOffset: r.log_offset,
@@ -1332,6 +1338,7 @@ const TASK_COLUMNS: Record<keyof TaskPatch, string> = {
 	holdWindow: "hold_window",
 	holdAttempts: "hold_attempts",
 	holdSetAt: "hold_set_at",
+	holdRole: "hold_role",
 	proposalSummary: "proposal_summary",
 	retroBatch: "retro_batch",
 	findingsCheckedAt: "findings_checked_at",
@@ -1378,6 +1385,7 @@ const TURN_COLUMNS: Record<keyof TurnPatch, string> = {
 	error: "error",
 	model: "model",
 	dispatchedModel: "dispatched_model",
+	modelReason: "model_reason",
 	input: "input",
 	inputBy: "input_by",
 	layer: "layer",
@@ -2676,6 +2684,13 @@ export class ProjectStore {
 					"dispatched_model",
 					"ALTER TABLE turns ADD COLUMN dispatched_model TEXT",
 				);
+				// OTTR-1364: why the turn ran on a quota fallback; nullable, so plain ADD COLUMN converges.
+				await ProjectStore.addColumn(
+					db,
+					turnCols,
+					"model_reason",
+					"ALTER TABLE turns ADD COLUMN model_reason TEXT",
+				);
 				// Where the turn's run executed; null for turns recorded before OTTR-503.
 				await ProjectStore.addColumn(
 					db,
@@ -2793,6 +2808,14 @@ export class ProjectStore {
 					cols,
 					"hold_set_at",
 					"ALTER TABLE tasks ADD COLUMN hold_set_at INTEGER",
+				);
+				// OTTR-1364: the chain key a usage hold was evaluated against; null for legacy and
+				// rate-limit holds. Nullable TEXT, ALTER-only after every rebuild like hold_set_at.
+				await ProjectStore.addColumn(
+					db,
+					cols,
+					"hold_role",
+					"ALTER TABLE tasks ADD COLUMN hold_role TEXT",
 				);
 				await ProjectStore.addColumn(
 					db,
@@ -5106,6 +5129,7 @@ export class ProjectStore {
 					holdUntil: null,
 					holdProvider: null,
 					holdWindow: null,
+					holdRole: null,
 				},
 				expectedRevision,
 			);
@@ -5223,7 +5247,7 @@ export class ProjectStore {
 		return this.queue.run(async () => {
 			return await this.runTaskUpdate(
 				id,
-				{ holdUntil, holdProvider: null, holdWindow: null },
+				{ holdUntil, holdProvider: null, holdWindow: null, holdRole: null },
 				expectedRevision ?? undefined,
 				false,
 			);
