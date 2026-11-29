@@ -279,6 +279,8 @@ export const probeWrapperSource = `import {
 	renameSync,
 	writeFileSync,
 } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 // argv: <wrapper> <binRel> <targetPkgDir>. /target is a read-only mount, so
 // the tree is materialized in a writable /tmp scratch.
 const binRel = process.argv[2];
@@ -293,8 +295,10 @@ if (home === "") {
 	process.exit(3);
 }
 // Unique per run: a fresh VM's /tmp is fresh anyway, and tests can run the
-// wrapper many times on one machine.
-const scratch = mkdtempSync("/tmp/ottr-probe-");
+// wrapper many times on one machine. tmpdir() honors TMPDIR: the guest job
+// env carries no TMPDIR, so the guest scratch stays under /tmp, while the
+// tests pin TMPDIR to their own run dir (OTTR-1372).
+const scratch = mkdtempSync(join(tmpdir(), "ottr-probe-"));
 mkdirSync(scratch + "/pkg", { recursive: true });
 // One package name: optional scope, then a name that cannot be "." or "..".
 const NAME = /^(@[A-Za-z0-9][\\w.-]*\\/)?[A-Za-z0-9][\\w.-]*$/;

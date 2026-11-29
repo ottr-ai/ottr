@@ -613,6 +613,15 @@ function lockedPayload(pkgs: LockedPkg[]) {
 	mkdirSync(dirname(storeDb), { recursive: true });
 	writeFileSync(storeDb, "store bytes");
 	let scratch = "";
+	// The wrapper honors TMPDIR for its scratch. The guest job env carries no
+	// TMPDIR, so the production scratch stays at /tmp/ottr-probe-*; tests pin
+	// TMPDIR to this run-only dir, so scratch detection reads a dir nothing
+	// else writes. The old detection scanned the host's shared /tmp, where a
+	// sibling card's run of this same suite (or a crashed run's leftovers)
+	// added a second ottr-probe-* entry mid-run and failed every scratch()
+	// assertion (OTTR-1372).
+	const scratchRoot = join(tmp, "scratch-root");
+	mkdirSync(scratchRoot, { recursive: true });
 	/** The catalog as the guest promotes it: the real promotion walk over the
 	 * transport's collect name, with the guest root under tmp. */
 	const promoted = (): string => {
@@ -627,8 +636,9 @@ function lockedPayload(pkgs: LockedPkg[]) {
 	return {
 		targetPkg,
 		home,
+		scratchRoot,
 		run() {
-			const before = new Set(readdirSync("/tmp"));
+			const before = new Set(readdirSync(scratchRoot));
 			chmodSync(targetPkg, 0o555);
 			chmodSync(join(targetPkg, "registry"), 0o555);
 			try {
@@ -645,6 +655,7 @@ function lockedPayload(pkgs: LockedPkg[]) {
 							HOME: home,
 							LANG: "C.UTF-8",
 							OMP_PROBE_STORE: storeDb,
+							TMPDIR: scratchRoot,
 						},
 						stdout: "pipe",
 						stderr: "pipe",
@@ -654,13 +665,12 @@ function lockedPayload(pkgs: LockedPkg[]) {
 			} finally {
 				chmodSync(targetPkg, 0o755);
 				chmodSync(join(targetPkg, "registry"), 0o755);
-				// The wrapper's scratch sits under the real /tmp (a fresh VM's
-				// /tmp in production); this run's is the one new entry.
-				const added = readdirSync("/tmp").filter(
+				// This run's scratch is the one new entry in the pinned TMPDIR.
+				const added = readdirSync(scratchRoot).filter(
 					(d) => d.startsWith("ottr-probe-") && !before.has(d),
 				);
 				if (added.length === 1) {
-					scratch = join("/tmp", added[0]!);
+					scratch = join(scratchRoot, added[0]!);
 					tmps.push(scratch);
 				}
 			}
@@ -1257,7 +1267,12 @@ describe("ompProbeTransport", () => {
 			),
 			{ seed: 42, numRuns: 100 },
 		);
-	});
+		// Bun-level ceiling, measured (OTTR-1372): the 100 fixed-seed runs need
+		// well under the old 5s default when idle, but 64-106s while sibling
+		// cards' test runs keep this host at load 20-26, where the 5s default
+		// and a first 60s ceiling both timed this test out. 180s covers that
+		// measured worst case; idle runs finish in seconds.
+	}, 180_000);
 
 	test("probeJobArgv: the wrapper gets the bin path and the payload dir", () => {
 		expect(probeJobArgv("dist/cli.js")).toEqual([
@@ -1557,6 +1572,27 @@ describe("ompProbeTransport", () => {
 		);
 		expect(junk.stdout.length).toBe(0);
 		expect(existsSync(join(w.home, "catalog.json"))).toBe(false);
+	}, 60_000);
+
+	test("the wrapper: the scratch lands under the run's own TMPDIR", () => {
+		// OTTR-1372: the wrapper hardcoded /tmp, so every card's test runs
+		// wrote ottr-probe-* entries into the host's shared /tmp, and the
+		// old one-new-entry-in-/tmp detection failed whenever a sibling run
+		// or a crashed run's leftover added an entry inside a run's window.
+		// The wrapper now honors TMPDIR; the guest job env carries no TMPDIR,
+		// so the production scratch stays under /tmp and only tests pin it.
+		const w = lockedPayload([
+			{
+				key: CAND,
+				name: CAND,
+				version: "18.16.0",
+				cli: "process.stdout.write('not a catalog');\n",
+			},
+		]);
+		expect(w.run().exitCode).toBe(3);
+		expect(w.scratch().startsWith(join(w.scratchRoot, "ottr-probe-"))).toBe(
+			true,
+		);
 	}, 60_000);
 
 	test("bin escape guard: a bin outside the package rejects the candidate", async () => {
