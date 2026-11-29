@@ -39,12 +39,17 @@ import {
 	ensureLayerCopy,
 	ensureProjectIdentity,
 	ensureTurnStoreAccess,
+	fixLayoutOwners,
 	isolationEnabled,
+	layoutOwnerDrift,
+	layoutRole,
+	MAIN_PROTECTED_MARKER,
 	newLayerToken,
 	openPinned,
 	prepareRunWorkspace,
 	prepareTurnHome,
 	projectTurnUid,
+	protectMainCheckout,
 	releaseLayerCopyUse,
 	resolvePinnedLayer,
 	retargetCacheLinks,
@@ -2059,15 +2064,25 @@ rootTest("prepareRunWorkspace chowns cwd and the project git dir", () => {
 	prepareRunWorkspace(cwd, ids, ws);
 	expect(statSync(cwd).uid).toBe(ids.uid);
 	expect(statSync(cwd).mode & 0o777).toBe(0o700);
-	// The project dir (the git dir's parent) is closed for other projects.
-	expect(statSync(main).mode & 0o777).toBe(0o700);
-	expect(statSync(main).uid).toBe(ids.uid);
-	// The uid owns the git dir it must write into, worktree gitdir included.
-	expect(statSync(join(main, ".git")).uid).toBe(ids.uid);
+	// The project dir (the git dir's parent) is closed for other projects: the
+	// protected layout makes it root:gid 0750, so only the turn gid traverses it.
+	expect(statSync(main).mode & 0o7777).toBe(0o750);
+	expect(statSync(main).uid).toBe(0);
+	expect(statSync(main).gid).toBe(ids.gid);
+	expect(statSync(join(main, ".git")).uid).toBe(0);
+	expect(statSync(join(main, ".git")).mode & 0o7777).toBe(0o750);
+	// The uid owns the git parts it must write into, worktree gitdir included.
+	expect(statSync(join(main, ".git", "objects")).uid).toBe(ids.uid);
 	const wtGitDir = readFileSync(join(cwd, ".git"), "utf8")
 		.replace("gitdir: ", "")
 		.trim();
 	expect(statSync(wtGitDir).uid).toBe(ids.uid);
+	// A main-writable run (cwd is the project dir) keeps the old layout.
+	prepareRunWorkspace(main, ids, ws);
+	expect(statSync(main).uid).toBe(ids.uid);
+	expect(statSync(main).mode & 0o777).toBe(0o700);
+	expect(statSync(join(main, ".git")).uid).toBe(ids.uid);
+	expect(statSync(join(main, ".git", "HEAD")).uid).toBe(ids.uid);
 	// A planted `.git` pointer is never followed: the common dir comes from the
 	// board layout (<workspace>/<project>/.git), so this stays uid-owned only.
 	expect(existsSync(join(main, ".git", "planted-marker"))).toBe(false);

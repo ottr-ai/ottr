@@ -10,6 +10,8 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
+import type { MainFinding, MainOp } from "./mainCheckout.ts";
+import { mainCheckoutOps } from "./mainCheckoutOps.ts";
 import { liveImageHolds } from "./productionProbe.ts";
 import { ARCH_REVIEW_MARKER, RULES_INTERVIEW_MARKER } from "./prompts.ts";
 import { classify } from "./runner.ts";
@@ -37,6 +39,7 @@ import {
 	createSupervisor,
 	dependabotPrompt,
 	failedCheckNames,
+	type MainCheckoutOps,
 	type PrFeedbackItem,
 	prConflictReason,
 	prFeedbackPrompt,
@@ -49,6 +52,7 @@ import {
 } from "./supervisor.ts";
 import fc from "./test/properties.ts";
 import { replyPatch } from "./turn.ts";
+import type { LayoutDrift } from "./turnUid.ts";
 import type {
 	ListedTask,
 	ProductionCheck,

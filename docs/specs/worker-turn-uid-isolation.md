@@ -256,15 +256,19 @@ exposure, not a silent downgrade of a board dispatch.
 
 ### Workspace and task data
 
-- Before the spawn, the daemon chowns the run's cwd tree and the project's
-  git dir (`<workspaceRoot>/<project>/.git`, the board's own layout) to the
-  project uid, so git writes (index, objects, worktree files) work under the
-  uid. The project dir under the workspace root gets the project uid and
-  mode `0700`, so a turn of another project cannot traverse into this
-  project's checkout or worktrees. The daemon never follows the worktree's
-  planted `.git` pointer for the chown: it derives the git dir from the
-  board layout, and a cwd outside the workspace root, or a project without a
-  git dir, fails the run (fail closed).
+- Before the spawn, the daemon chowns the run's cwd tree to the project uid
+  with mode `0700`. Then it applies the protected layout of
+  [main-checkout-guard.md](main-checkout-guard.md) to the project dir and
+  its git dir (`<workspaceRoot>/<project>/.git`, the board's own layout).
+  The uid owns its worktree and the turn parts of the git dir. Root owns the
+  main working tree and the target ref. The project dir is root-owned with
+  the project gid and mode `0750`, so a turn of another project cannot go
+  into this project's checkout or worktrees. A main-writable run (the cwd
+  is the project dir, or the push-retry rebase turn) gives the whole project
+  tree to the project uid. The daemon never follows the worktree's planted
+  `.git` pointer: it derives the git dir from the board layout. A cwd
+  outside the workspace root, or a project without a git dir, fails the run
+  (fail closed).
 - At boot, the daemon walks `/workspace` and `/data` (the compose mount
   points) and gives every project dir the project uid and mode `0700`. Per
   run, `/data/<project>` is chowned as a whole tree, so the turn's session
@@ -512,10 +516,12 @@ Other local agent kinds retain their current identity.
 - A spawn under the feature runs with the project uid (observable with `id
   -u`), and a process of project A's uid cannot read `/proc/<pid>/environ` of
   a process of project B's uid (live smoke).
-- After `prepareRunWorkspace`, the cwd, the project git dir and the project
-  top dir are owned by the project uid with mode `0700`; a symlink planted
-  in the tree is lchowned and its target is untouched; a cwd outside the
-  workspace root fails the run.
+- After `prepareRunWorkspace` with a worktree cwd, the cwd is owned by the
+  project uid with mode `0700`, and the project dir and its git dir have the
+  protected layout of [main-checkout-guard.md](main-checkout-guard.md). With
+  a main-writable run, the project uid owns the project tree. A symlink
+  planted in the tree is lchowned and its target is untouched. A cwd outside
+  the workspace root fails the run.
 - The rename race has a regression test in the blocker's order: the root is
   pinned by fd first, then renamed twice with an impostor directory planted
   at each old path before the walk runs; the fd-anchored walk chowns the

@@ -7090,6 +7090,7 @@ export function createTurnLoop(
 		kind: TurnKind,
 		mx: TurnRunShared,
 		marks: Record<string, string>,
+		pushRetries: number,
 	): Promise<Parameters<TurnOps["startRun"]>[0]> {
 		// OTTR-876: the served read-only token joins the run's redaction secrets and, on
 		// worker/VM dispatch, rides githubReadEnv (applied after the strips on the target);
@@ -7137,7 +7138,13 @@ export function createTurnLoop(
 			sessionName: idn.sessionName,
 			worker: route.vmTurn ? null : route.liveWorker,
 			...(kind === "merge" && {
-				localMerge: { workspaceRoot: dirname(e.path) },
+				// The push-retry rebase turn rebases the local target in the main
+				// checkout by prompt, so it runs main-writable
+				// (docs/specs/main-checkout-guard.md section 1).
+				localMerge: {
+					workspaceRoot: dirname(e.path),
+					...(pushRetries > 0 && { mainWritable: true }),
+				},
 			}),
 			vm:
 				vm === null
@@ -7349,6 +7356,7 @@ export function createTurnLoop(
 			kind,
 			mx,
 			marks,
+			task.pushRetries,
 		);
 		const started = ops.startRun(options);
 		const handle = await started;

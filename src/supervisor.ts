@@ -4,6 +4,11 @@ import { readRegular, TASK_LOG_MAX_BYTES, writeBelow } from "./confine.ts";
 import { errmsg } from "./errmsg.ts";
 import { clean, hasCredentialShape } from "./forkAnalysis.ts";
 import { githubHost } from "./githubHost.ts";
+import {
+	describeFinding,
+	type MainFinding,
+	type MainOp,
+} from "./mainCheckout.ts";
 import { WATCH_MS } from "./productionCheck.ts";
 import {
 	lineageExclude,
@@ -49,6 +54,7 @@ import {
 	parseReleaseVersion,
 	queuedReply,
 } from "./turn.ts";
+import type { LayoutDrift } from "./turnUid.ts";
 import type {
 	GitFacts,
 	ListedTask,
@@ -83,6 +89,7 @@ export interface SupervisorEntry {
 	store: ProjectStore;
 	github: string | null; // HTTPS remote URL, null = none
 	target: string | null; // integration target branch, null = unknown
+	gitless?: boolean; // no git repo with a commit: the main checkout pass skips it
 }
 export interface SupervisorOps {
 	appendLog(
@@ -160,6 +167,25 @@ export interface SupervisorOps {
 	productionNotices?(
 		kind: ProductionNoticeKind,
 	): Array<{ at: number; text: string }>;
+	/** OTTR-1365 main checkout pass (docs/specs/main-checkout-guard.md section 2). Absent
+	 * skips the pass, so existing fakes stay valid. */
+	mainCheckout?: MainCheckoutOps;
+}
+
+/** The reads and the safe repairs of the main checkout pass (OTTR-1365). */
+export interface MainCheckoutOps {
+	/** Read-only findings of the main checkout for the target branch (no origin/ prefix). */
+	inspect(mainPath: string, branch: string): Promise<MainFinding[]>;
+	/** git's own abort of the operation; null on success, else the error text. */
+	abort(mainPath: string, op: MainOp): Promise<string | null>;
+	/** Paths whose owner differs from the layout the turn uid of `project` needs. */
+	ownerDrift(project: string, mainPath: string): LayoutDrift[];
+	/** Sets the layout owner of every drifted path; the count fixed. */
+	fixOwners(project: string, mainPath: string): number;
+	/** The work-turn main guard's latched stray tip, else null. */
+	mainHoldTip(store: ProjectStore): Promise<string | null>;
+	/** The Push to origin path (serverMergePush, no task branch, the pinned origin). */
+	push(e: SupervisorEntry): Promise<{ status: string; error?: string }>;
 }
 
 /** A live run entry the stale-turn pass acts on (OTTR-1261); url/runId route the probe
@@ -187,6 +213,21 @@ const CI_LOG_LINES = 200; // tail kept per failed run in a follow-up handoff; fu
 // Fetchable GitHub owner/name slug: the same shape forks.ts's prepareForkFetch requires
 // before it builds a fetch URL from the string.
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+// OTTR-1365 main checkout pass (docs/specs/main-checkout-guard.md section 2).
+const MAIN_OP_STALE_MS = 2 * 60_000; // an older operation state with no older live turn is a leftover
+const MAIN_NOTICE_TTL_MS = 24 * 60 * 60_000;
+const MAIN_NOTICE_MAX = 20;
+
+/** A finding text plus one sentence; adds the full stop the finding text may lack. Pure. */
+function withNote(text: string, note: string): string {
+	return `${/[.!?]$/.test(text) ? text : `${text}.`} ${note}`;
+}
+
+/** A thrown read of the main checkout as its error finding. Pure. */
+function mainError(err: unknown): MainFinding {
+	return { kind: "error", error: errmsg(err) };
+}
 
 /** One GitHub Actions workflow run from the head_sha query; `id` feeds `gh run view --log-failed`. */
 interface WorkflowRun {
@@ -736,7 +777,11 @@ export function createSupervisor(
 	projects: Map<string, SupervisorEntry>,
 	ops: SupervisorOps,
 	workers: WorkerTarget | null = null,
-): { tick(opts?: { manual?: string }): Promise<void> } {
+): {
+	tick(opts?: { manual?: string }): Promise<void>;
+	/** OTTR-1365 main checkout notices, oldest first; the app shows them in warnings. */
+	notices(): string[];
+} {
 	let running = false;
 	const cleanup = new Map<string, CleanupState>();
 	const ghFails = new Map<string, number>();
@@ -746,6 +791,8 @@ export function createSupervisor(
 	const dependabotPolls = new Map<string, number>();
 	// project -> last open-PR poll; memory only, so the first tick after a start polls.
 	const prPolls = new Map<string, number>();
+	// OTTR-1365 main checkout notice ring; memory only, like the other notice rings.
+	const mainNotices: { at: number; key: string; text: string }[] = [];
 
 	// One failure bookkeeping path for both retry points: the count and spacing live in
 	// `cleanup`, and the card's log names the reason once, at the give-up try.
@@ -3887,6 +3934,7 @@ export function createSupervisor(
 			await retroPass(e, t, settings, tasks);
 			await productionCheckPass(e, t);
 		}
+		await mainCheckoutPass(e);
 		if (settings.autoTend) await tendPass(e, tasks, settings);
 		await dependabotPass(e);
 		await prPass(e, settings);
@@ -3909,6 +3957,10 @@ export function createSupervisor(
 			} finally {
 				running = false;
 			}
+		},
+		notices(): string[] {
+			pruneMainNotices(ops.now());
+			return mainNotices.map((n) => n.text);
 		},
 	};
 }

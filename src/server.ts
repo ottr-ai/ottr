@@ -55,6 +55,7 @@ import {
 	startRunWithBroker,
 } from "./llmGateway.ts";
 import { agentDir, boardOmpEnv, boardOmpHome, turnListHome } from "./login.ts";
+import { mainCheckoutOps } from "./mainCheckoutOps.ts";
 import { mergeTurnIsolationEnabled } from "./mergeTurnUid.ts";
 import {
 	createOmpStatsDashboard,
@@ -1293,6 +1294,8 @@ const supervisor = createSupervisor(
 			kind === "checkout-guard"
 				? loop.checkoutNoticeEntries()
 				: devNullGuard.entries(),
+		// OTTR-1365: finds and repairs a blocked main checkout each tick.
+		mainCheckout: mainCheckoutOps(projects),
 	},
 	workerTarget,
 );
@@ -1417,6 +1420,8 @@ const app = await createApp({
 	checkoutNotices: () => loop.checkoutNotices(),
 	// OTTR-1215: the /dev/null guard's repair notices for the bell.
 	devNullNotices: () => devNullGuard.notices(),
+	// OTTR-1365: the supervisor's main checkout findings and repairs for the bell.
+	mainCheckoutNotices: () => supervisor.notices(),
 	// The /system view's live runs: the loop keys entries `${project}/${id}`; split at the first "/".
 	liveRuns: () =>
 		[...loop.running].map(([key, e]) => {

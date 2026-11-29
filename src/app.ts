@@ -879,6 +879,9 @@ interface AppDeps {
 	/** OTTR-1215: the /dev/null guard's repair notices (one per incident, with the evidence);
 	 * absent = none. */
 	devNullNotices?: () => string[];
+	/** OTTR-1365: the supervisor's main checkout notices (a finding it did not repair, or a
+	 * repair it made, with the exact state); absent = none. */
+	mainCheckoutNotices?: () => string[];
 	/** The board's live runs (project, id, runner hostname or "server", Stryker progress), so the
 	 * /system view can name the runs waiting on a runner's mutation lock; absent = none. */
 	liveRuns?: () => LiveRun[];
@@ -7202,6 +7205,9 @@ export async function createApp(deps: AppDeps) {
 				// OTTR-1215: the /dev/null guard's repair notices; one per incident, with
 				// the evidence of what the broken file held.
 				...(deps.devNullNotices?.() ?? []),
+				// OTTR-1365: the main checkout guard's findings and repairs; deduped and
+				// expiring in the supervisor.
+				...(deps.mainCheckoutNotices?.() ?? []),
 				// OTTR-942: the PR watcher's skipped-review notices; one per PR and head.
 				...prWatcher.skipNotices(),
 				...(githubApp === null ? [] : [appCheckWarning(appCheck)]).filter(

@@ -9432,6 +9432,28 @@ describe("package list", () => {
 		});
 	});
 
+	test("OTTR-1365: only the push-retry rebase merge turn runs main-writable", async () => {
+		const { store, record, loop } = await setup({ holdFollowUps: true });
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, { stage: "merging", state: "queued" });
+		await loop.runTurn(store.name, task.id);
+		// The rebase turn queueRebaseTurn files: pushRetries counts its attempt.
+		await store.updateTask(task.id, {
+			stage: "merging",
+			state: "queued",
+			pushRetries: 1,
+		});
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs).toHaveLength(2);
+		expect(record.runs[0]).toHaveProperty("localMerge", {
+			workspaceRoot: dirname(store.path),
+		});
+		expect(record.runs[1]).toHaveProperty("localMerge", {
+			workspaceRoot: dirname(store.path),
+			mainWritable: true,
+		});
+	});
+
 	test.skipIf(
 		process.platform !== "linux" ||
 			(process.getuid?.() !== 0 &&
@@ -9517,6 +9539,11 @@ describe("package list", () => {
 							});
 							const handle = await realStartRun({
 								...options,
+								// A non-root run only fakes getuid: the protected main
+								// layout (OTTR-1365) chowns to uid 0 and needs real root,
+								// so this run prepares a main-writable cwd instead. The
+								// root tests in turnUid.test.ts cover the protected layout.
+								...(rootView !== null && { cwd: projectPath }),
 								authBroker: {
 									url: "http://127.0.0.1:1",
 									token: "synthetic-dispatch-broker-grant",

@@ -183,12 +183,9 @@ settings row is ever deleted). Park reasons are display text only.
 - No change to the merge or push workflow. Internal operations return exact receipts.
 - No work-turn start block for cards that begin on an already-moved main (their merge
   claims hold via the latch; their settles re-ask).
-- Making the ref unwritable for the turn uid (task change 2): the turn uid can differ
-  from the server uid (root worker daemons spawn each turn under its project's uid,
-  docs/specs/worker-turn-uid-isolation.md), so a mode bit could in principle separate
-  them — but git updates refs through a lockfile create plus rename inside the shared
-  `refs/heads/` directory, and a rename ignores the target file's mode: any
-  writability that lets a worktree commit its card branch also lets a writer move
-  main. Selective non-writability of one ref in a shared directory is not expressible
-  without breaking worktree commits, and a `reference-transaction` hook would be
-  worker-planted and so would guard nothing.
+- Making the ref unwritable for the turn uid (task change 2) in this card. Git updates
+  refs through a lockfile create plus rename inside `refs/heads/`, and a rename ignores
+  the target file's mode, so a mode bit on one ref file guards nothing. OTTR-1365
+  ([main-checkout-guard.md](main-checkout-guard.md)) closes this differently: card refs
+  live in `refs/heads/ott/`, so the root daemon makes `refs/heads/` itself server-owned
+  and gives the turn uid only `refs/heads/ott/`.

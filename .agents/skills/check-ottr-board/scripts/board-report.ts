@@ -2,7 +2,8 @@
 // the holds, the log ages, the asked questions and the main checkouts. Prints markdown.
 // Board mode: bun <skill-dir>/scripts/board-report.ts (inside ottr-server-1). Host mode:
 //   docker exec -i ottr-server-1 bun - < <skill-dir>/scripts/board-report.ts
-// Read-only: only GET requests, stat and git status. SKILL.md step 3 holds the verdict
+// Read-only: only GET requests, stat, git status and the read-only inspectMainCheckout
+// (src/mainCheckout.ts). SKILL.md step 3 holds the verdict
 // table this file implements — change both in the same commit.
 import { existsSync, statSync } from "node:fs";
 
@@ -44,6 +45,8 @@ export type Project = {
 	name: string;
 	path: string;
 	gitless?: boolean;
+	/** The resolved integration target (src/types.ts ProjectView), e.g. "origin/main"; null = unresolved. */
+	target?: string | null;
 	/** The project's configured id handle (src/types.ts taskPrefix): the fact
 	 * the dependency resolver matches, never inferred from card ids. */
 	taskPrefix: string;
@@ -270,6 +273,47 @@ export const SCHEDULER_CANDIDATES: string[] = [
 	"/app/src/scheduler.ts",
 	new URL("../../../../src/scheduler.ts", import.meta.url).href,
 ];
+
+/** Same layouts as SCHEDULER_CANDIDATES, for the main checkout findings; the
+ * import is dynamic for the same reason: the specifier is runtime-selected. */
+export const MAIN_CHECKOUT_CANDIDATES: string[] = [
+	"/app/src/mainCheckout.ts",
+	new URL("../../../../src/mainCheckout.ts", import.meta.url).href,
+];
+
+/** inspectMainCheckout's and describeFinding's shapes (src/mainCheckout.ts); the findings
+ * stay opaque here: only describeFinding reads them. */
+type MainCheckout = {
+	inspect: (mainPath: string, branch: string) => Promise<unknown[]>;
+	describe: (project: string, f: unknown) => string;
+};
+
+/** Loads the main checkout reads from the first candidate that exports both; the
+ * collected errors when none does. */
+async function resolveMainCheckout(
+	candidates: readonly string[],
+): Promise<MainCheckout | { error: string }> {
+	const errors: string[] = [];
+	for (const c of candidates) {
+		try {
+			const mod = (await import(c)) as Record<string, unknown>;
+			if (
+				typeof mod.inspectMainCheckout !== "function" ||
+				typeof mod.describeFinding !== "function"
+			) {
+				errors.push(`${c}: no inspectMainCheckout/describeFinding export`);
+				continue;
+			}
+			return {
+				inspect: mod.inspectMainCheckout as MainCheckout["inspect"],
+				describe: mod.describeFinding as MainCheckout["describe"],
+			};
+		} catch (e) {
+			errors.push(`${c}: ${String(e).slice(0, 120)}`);
+		}
+	}
+	return { error: errors.join("; ") };
+}
 
 /** mergeHold's shape (src/scheduler.ts); the cards here are the report's loose Card view. */
 export type MergeHold = (
@@ -620,6 +664,7 @@ export async function report(s: BoardState, now: number): Promise<string> {
 	if (holdByReview.size > 0) out.push(...openReviewsSection(holdByReview, now));
 	out.push("", "## Main checkouts");
 	for (const p of s.projects) out.push(checkoutLine(p));
+	out.push(...(await mainFindingsSection(s.projects)));
 	if (questions.length > 0) out.push("", "## Questions", ...questions);
 	return out.join("\n");
 }

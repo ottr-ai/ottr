@@ -68,6 +68,8 @@ For one card, `GET /api/projects/<project>/tasks/<id>` gives the card and its `t
 
 Then read the `## Main checkouts` section. `git status --porcelain --branch` lists the files, and its first line shows `[ahead N]` or `[behind N]` against the last fetch of origin.
 
+The `## Main checkout findings` section shows the supervisor's own read of each main checkout (`inspectMainCheckout` in `src/mainCheckout.ts`): an operation in progress (for example `CHERRY_PICK_HEAD`), ahead or diverged against origin, and uncommitted files, one line for each finding. The script repairs nothing. The supervisor tick repairs the safe cases and shows the other cases as board notices (docs/specs/main-checkout-guard.md).
+
 A project whose main checkout has uncommitted files is a finding on its own: the board banner warns that a pull or a stash on the main checkout can collide with commits from tasks. The files are usually scratch that an earlier turn left in the main checkout, or the user's own edits. Never delete or move them yourself: name the files, and ask the user.
 
 A main checkout that is `ahead` of origin while no merge turn of that project runs is a stop for the whole project: a server push failed, and each later merge lands only on the local `main` (2026-11-04: ottr `main` went to 12 ahead and 1 behind). In host mode, fetch with a token and compare with `git log --oneline origin/main..main` and `main..origin/main`; `git cherry origin/main main` marks duplicates with `-`. Go to step 4, row "local main diverged".

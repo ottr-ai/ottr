@@ -7,6 +7,7 @@ import {
 	type Card,
 	type CardRef,
 	type Facts,
+	MAIN_CHECKOUT_CANDIDATES,
 	report,
 	resolveMergeHold,
 	SCHEDULER_CANDIDATES,
@@ -478,6 +479,28 @@ describe("report", () => {
 	);
 	mkdirSync(join(tmp, "dirty", "sub"), { recursive: true });
 	writeFileSync(join(tmp, "dirty", "scratch.txt"), "leftover\n");
+	// OTTR-1365: a third clone with a real conflicting cherry-pick in progress, so the
+	// findings section reads a real CHERRY_PICK_HEAD.
+	const pick = join(tmp, "pick");
+	const ident = ["-c", "user.name=t", "-c", "user.email=t@t"];
+	git(["git", "clone", "-q", join(tmp, "up"), pick], tmp);
+	writeFileSync(join(pick, "a.txt"), "base\n");
+	git(["git", "add", "a.txt"], pick);
+	git(["git", ...ident, "commit", "-q", "-m", "base"], pick);
+	git(["git", "branch", "side"], pick);
+	writeFileSync(join(pick, "a.txt"), "main\n");
+	git(["git", ...ident, "commit", "-q", "-am", "main"], pick);
+	git(["git", "checkout", "-q", "side"], pick);
+	writeFileSync(join(pick, "a.txt"), "side\n");
+	git(["git", ...ident, "commit", "-q", "-am", "side"], pick);
+	git(["git", "checkout", "-q", "main"], pick);
+	const conflict = Bun.spawnSync(["git", ...ident, "cherry-pick", "side"], {
+		cwd: pick,
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	if (conflict.exitCode === 0)
+		throw new Error("the planted cherry-pick did not conflict");
 
 	afterAll(() => {
 		rmSync(tmp, { recursive: true, force: true });
@@ -667,6 +690,21 @@ describe("report", () => {
 				mainUnpushed: false,
 				github: null,
 			},
+			{
+				name: "pick-proj",
+				taskPrefix: "PP",
+				icon: null,
+				remote: null,
+				path: pick,
+				sessionsDir: join(pick, ".tasks", "sessions"),
+				hasRules: true,
+				target: "origin/main",
+				gitless: false,
+				dirty: true,
+				mainBranch: "main",
+				mainUnpushed: true,
+				github: null,
+			},
 		],
 		maxTotal: 3,
 		drainUntil: null,
@@ -725,6 +763,20 @@ describe("report", () => {
 			"**ahead: check for a failed server push (skill step 4)**",
 		);
 		expect(out).toContain("DIRTY: ?? scratch.txt");
+		// Main checkout findings (OTTR-1365): one line per finding of each git project,
+		// read through the real inspectMainCheckout; gitless projects are skipped.
+		const findings = out.slice(out.indexOf("## Main checkout findings"));
+		expect(findings).toContain(
+			"- ahead-proj: main checkout main is 1 commit(s) ahead of origin/main",
+		);
+		expect(findings).toContain(
+			"- dirty-proj: main checkout has uncommitted files: scratch.txt",
+		);
+		expect(findings).toMatch(
+			/- pick-proj: main checkout has CHERRY_PICK_HEAD since \d{4}-\d\d-\d\dT/,
+		);
+		expect(findings).not.toContain("- gp:");
+		expect(findings).not.toContain("- qq:");
 	});
 
 	test("a merge-hold import failure warns loudly and still renders", async () => {
@@ -743,6 +795,29 @@ describe("report", () => {
 			expect(out).toContain("## Main checkouts");
 		} finally {
 			SCHEDULER_CANDIDATES.splice(0, SCHEDULER_CANDIDATES.length, ...original);
+		}
+	});
+
+	test("a main checkout import failure prints one warning line in its section", async () => {
+		const original = [...MAIN_CHECKOUT_CANDIDATES];
+		try {
+			MAIN_CHECKOUT_CANDIDATES.splice(
+				0,
+				MAIN_CHECKOUT_CANDIDATES.length,
+				"/nonexistent/m.ts",
+			);
+			const out = await report(s, F.now);
+			const section = out.slice(out.indexOf("## Main checkout findings"));
+			expect(section).toContain(
+				"WARNING: main checkout findings unknown (mainCheckout import failed: /nonexistent/m.ts",
+			);
+			expect(section).not.toContain("- pick-proj:");
+		} finally {
+			MAIN_CHECKOUT_CANDIDATES.splice(
+				0,
+				MAIN_CHECKOUT_CANDIDATES.length,
+				...original,
+			);
 		}
 	});
 

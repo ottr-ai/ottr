@@ -648,7 +648,7 @@ async function copyPromisorConfig(
 	return null;
 }
 
-async function openGitStub(
+export async function openGitStub(
 	worktreePath: string,
 	liveRefs: boolean,
 ): Promise<GitStub | GitResult> {
@@ -3030,7 +3030,7 @@ export async function rebaseTargetBranch(
  * The temp name is removed first and written with wx, so a worker-planted file or
  * symlink at that name cannot redirect the write; the window left is an active race on
  * a recovery path the old plain-git code ran with far wider holes. */
-function writeRepoHead(gitdir: string, content: string): void {
+export function writeRepoHead(gitdir: string, content: string): void {
 	const tmp = path.join(gitdir, "HEAD.ottr-recovery");
 	rmSync(tmp, { force: true });
 	writeFileSync(tmp, content, { flag: "wx" });
@@ -3062,7 +3062,7 @@ async function realRebaseState(mainPath: string): Promise<string[]> {
  * abort's own run did). The caller points the real HEAD at the branch afterwards. Null on
  * success; else the failure text, and the real state stays, so the next retry sees it
  * again. */
-async function abortRealRebase(
+export async function abortRealRebase(
 	s: GitStub,
 	dirs: readonly string[],
 ): Promise<string | null> {

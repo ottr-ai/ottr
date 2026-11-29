@@ -51,9 +51,11 @@ banner. `ProjectView` carries `mainBranch` and `mainUnpushed` for this:
   landed push. A `pushed` result clears `e.mainUnpushed` at once (the hold lifts without
   waiting for the tick). Responses: 404 unknown project; 409 gitless or no target; else
   `{status: "pushed" | "skipped" | "failed" | "rejected", error?}`.
-- Only a click on the button pushes. The board never pushes the local target branch on its
-  own: the push takes every commit on it, also commits that no card made and no check
-  reviewed.
+- Only a click on the button pushes a main with commits that no card made. The board never
+  pushes such a local target branch on its own: the push takes every commit on it, also
+  commits that no check reviewed. Exception since OTTR-1365
+  ([main-checkout-guard.md](main-checkout-guard.md)): the supervisor pushes an ahead main
+  whose tip is a merge receipt, because the board itself set that head.
 - Removed 2026-11-19: the project setting `pushSyncCommits` (a standing approval that pushed
   on the false-to-true edge of `mainUnpushed`). A stored `pushSyncCommits` row stays in the
   settings table, and the board ignores it, like any key without a settings shape.

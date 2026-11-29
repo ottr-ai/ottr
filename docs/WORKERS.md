@@ -1924,10 +1924,13 @@ token from the board store. Ottr has no OAuth refresh code of its own.
 
 #### Residuals
 
-What still trusts what: a main checkout's `.git/config` stays worker-writable, by
-construction of linked worktrees — worktrees share the common gitdir (per-worktree index
-writes, ref updates), so no read-only mount can wall the config off without breaking git
-inside the worktrees, and projects are onboarded at run time, so compose cannot pre-mount
+What still trusts what: a main checkout's `.git/config` stays worker-writable during a
+main-writable run (interview, grill, scout and sweep turns in the main checkout, and the
+push-retry rebase turn). On a root deployment every other run gets the protected layout
+of [main-checkout-guard.md](specs/main-checkout-guard.md): the root daemon makes
+`.git/config`, `HEAD`, `packed-refs`, `refs/heads/<target>` and the main working tree
+server-owned, and the turn uid keeps only the shared parts that worktree git needs.
+Projects are onboarded at run time, so compose cannot pre-mount
 each config. The board's network subcommands still read `credential.helper`,
 `core.sshCommand` and `url.*.insteadOf` from that file. Turn processes run shell git with
 whatever the turn's env holds: no env-scope git pin exists, because a pin cannot be
