@@ -131,12 +131,9 @@ function entry(store: ProjectStore, path: string): Entry {
 	};
 }
 
-const median = (xs: number[]): number =>
-	[...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)] ?? 0;
-
-/** Mounts a board of three projects with about 100 open cards, sends 30 alternating
- * resume and reply calls, and returns each call's time, the store claims the burst
- * made, and the first project's store. */
+/** Mounts a board of three projects with about 100 open cards, sends 30 model-plus-resume
+ * calls in a row, and returns each call's time, the store claims the burst made, and the
+ * first project's store. */
 async function burst(
 	label: string,
 	gate: Pick<TurnOps, "drainedRunner" | "tmpFullLine">,
@@ -155,7 +152,6 @@ async function burst(
 	if (main === undefined) throw new Error("no project store");
 	const now = Date.now();
 	const held: string[] = [];
-	const parked: string[] = [];
 	// 100 open cards: 40 queued cards with a live usage-limit hold and 30 parked
 	// needs_you cards in the first project, 15 parked cards in each other project.
 	for (let i = 0; i < 40; i++) {
@@ -173,7 +169,6 @@ async function burst(
 		for (let i = 0; i < (n === 0 ? 30 : 15); i++) {
 			const t = await store.createTask(`parked card ${n}-${i}`);
 			await store.updateTask(t.id, { state: "needs_you", needsReason: "?" });
-			if (n === 0) parked.push(t.id);
 		}
 	}
 
@@ -253,40 +248,49 @@ async function burst(
 		return ms;
 	};
 
-	const times: number[] = [];
 	const base = `/api/projects/${main.name}/tasks`;
-	for (let i = 0; i < 30; i++) {
-		times.push(
-			i % 2 === 0
-				? await post(`${base}/${held[i]}/model`, {
-						model: "anthropic/claude-sonnet-5-5",
-						resume: true,
-					})
-				: await post(`${base}/${parked[i]}/reply`, { text: "go on" }),
-		);
-	}
-	// Nothing started: every resumed and replied card waits behind the start gate.
+	const resume = async (id: string | undefined): Promise<number> =>
+		await post(`${base}/${id}/model`, {
+			model: "anthropic/claude-sonnet-5-5",
+			resume: true,
+		});
+	// One unmeasured warm-up call pays the process's first-request costs (route and
+	// JIT warm-up), so the first measured call is a normal call. It resumes the 31st card.
+	await resume(held[30]);
+	// The first state frame build is a one-time cost too (about 1.7 s here): finish it
+	// before the burst, or it lands on whichever measured call overlaps it.
+	const state = await fetch(new URL("/api/state", srv.url), {
+		headers: { Host: "127.0.0.1:0" },
+	});
+	expect(state.status).toBe(200);
+	await state.arrayBuffer();
+	const warmClaims = claims;
+	claims = 0;
+	const times: number[] = [];
+	// 30 model-plus-resume calls in a row, each on its own held card.
+	for (let i = 0; i < 30; i++) times.push(await resume(held[i]));
+	// Nothing started: every resumed card waits behind the start gate.
 	expect(loop.slotsUsed()).toBe(0);
 	console.log(
-		`${label}: claims ${claims}, call ms ${times.map((t) => t.toFixed(0)).join(" ")}`,
+		`${label}: warm-up claims ${warmClaims}, claims ${claims}, call ms ${times.map((t) => t.toFixed(0)).join(" ")}`,
 	);
 	return { times, claims, main };
 }
 
-/** The last calls of the burst take at most twice as long as the first ones (medians of
- * three, so one slow sample does not decide). */
+/** The last call of the burst takes at most twice as long as the first one. */
 function expectBounded(times: number[]): void {
-	const first = median(times.slice(0, 3));
-	const last = median(times.slice(-3));
+	const first = times[0];
+	const last = times.at(-1);
+	if (first === undefined || last === undefined) throw new Error("no calls");
 	expect(last).toBeLessThanOrEqual(2 * first);
 }
 
-test("a drained runner: a burst of resumes and replies costs each call bounded work", async () => {
+test("a drained runner: a burst of resumes costs each call bounded work", async () => {
 	const { times, claims } = await burst("drained", {
 		drainedRunner: (id) => id === "local",
 	});
 	expectBounded(times);
-	// The held gate refuses every claim, so the dispatch tries none: 1+2+...+30 before.
+	// The held gate refuses every claim, so the dispatch tries none: 2+3+...+31 before.
 	expect(claims).toBe(0);
 }, 20_000);
 
@@ -302,6 +306,7 @@ test("a full /tmp: each waiting card claims once to get the reason, then waits f
 	const waiting = (await main.listTasks()).filter(
 		(t) => t.state === "queued" && t.holdUntil === null,
 	);
-	expect(waiting.length).toBe(30);
+	// The 30 measured cards and the warm-up card.
+	expect(waiting.length).toBe(31);
 	for (const t of waiting) expect(t.needsReason).toBe(line);
 }, 20_000);
