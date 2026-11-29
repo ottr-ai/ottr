@@ -874,6 +874,79 @@ function parseProposalSummary(raw: string | null): ProposalSummary | null {
 	}
 }
 
+/** Parses the stored production check (OTTR-1367) through the one parser; bad JSON or a
+ * check the parser rejects reads as null, like an absent check. */
+function parseStoredProductionCheck(
+	raw: string | null,
+): ProductionCheck | null {
+	if (raw === null) return null;
+	try {
+		const check = parseProductionCheck(JSON.parse(raw));
+		return "error" in check ? null : check;
+	} catch {
+		return null;
+	}
+}
+
+const PRODUCTION_CHECK_STATUSES: readonly string[] = [
+	"watching",
+	"verified",
+	"returned",
+];
+
+/** Parses the stored production-check watch record (OTTR-1367); bad JSON, an unknown
+ * status or a non-number since/lastRunAt/runs reads as null. A wrong-shaped optional
+ * hit or followUpId is dropped alone, so the watch record itself stays readable. */
+function parseProductionCheckState(
+	raw: string | null,
+): ProductionCheckState | null {
+	if (raw === null) return null;
+	try {
+		const value: unknown = JSON.parse(raw);
+		if (typeof value !== "object" || value === null) return null;
+		const { status, since, lastRunAt, runs, hit, followUpId } = value as Record<
+			string,
+			unknown
+		>;
+		if (
+			typeof status !== "string" ||
+			!PRODUCTION_CHECK_STATUSES.includes(status) ||
+			typeof since !== "number" ||
+			typeof lastRunAt !== "number" ||
+			typeof runs !== "number"
+		)
+			return null;
+		const state: ProductionCheckState = {
+			status: status as ProductionCheckState["status"],
+			since,
+			lastRunAt,
+			runs,
+		};
+		const parsedHit = parseProductionHit(hit);
+		if (parsedHit !== null) state.hit = parsedHit;
+		if (typeof followUpId === "string") state.followUpId = followUpId;
+		return state;
+	} catch {
+		return null;
+	}
+}
+
+/** One stored probe hit, or null when it is absent or wrong-shaped. */
+function parseProductionHit(
+	value: unknown,
+): ProductionCheckState["hit"] | null {
+	if (typeof value !== "object" || value === null) return null;
+	const { at, count, evidence } = value as Record<string, unknown>;
+	if (
+		typeof at !== "number" ||
+		typeof count !== "number" ||
+		!Array.isArray(evidence) ||
+		!evidence.every((line) => typeof line === "string")
+	)
+		return null;
+	return { at, count, evidence };
+}
+
 /** Parses the stored ask JSON via the shared normalizer; invalid or absent -> null. */
 function parseAsked(raw: string | null): AskQuestion[] | null {
 	if (raw === null) return null;

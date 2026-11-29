@@ -792,6 +792,36 @@ export type ListedTask = Omit<
 export const PRIORITIES = ["P0", "P1", "P2", "P3"] as const;
 export type Priority = (typeof PRIORITIES)[number];
 
+/** OTTR-1367: the notice kinds a production check can count; each names one bell source
+ * whose entries carry the time they were recorded (docs/specs/production-check.md). */
+export const PRODUCTION_NOTICE_KINDS = [
+	"checkout-guard",
+	"dev-null-guard",
+] as const;
+export type ProductionNoticeKind = (typeof PRODUCTION_NOTICE_KINDS)[number];
+
+/** OTTR-1367: one read-only probe from the fixed list. A pattern is a literal substring,
+ * matched case-insensitively; never a regex and never shell text. */
+export type ProductionCheck =
+	| { kind: "needsReason"; pattern: string }
+	| { kind: "log"; pattern: string }
+	| { kind: "notice"; notice: ProductionNoticeKind };
+
+/** OTTR-1367: the watch record of one production check. */
+export interface ProductionCheckState {
+	status: "watching" | "verified" | "returned";
+	/** Epoch ms the watch window opened: the later of the live server's start and doneAt. */
+	since: number;
+	/** Epoch ms of the newest probe run. */
+	lastRunAt: number;
+	/** Probe runs so far. */
+	runs: number;
+	/** The run that found the symptom (status "returned" only). */
+	hit?: { at: number; count: number; evidence: string[] };
+	/** The follow-up card filed for the hit (status "returned" only). */
+	followUpId?: string;
+}
+
 /** One blocker the second-model work check raised; an empty quote demotes it to a note. */
 export interface WorkCheckBlocker {
 	/** What is wrong, one to three sentences. */

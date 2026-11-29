@@ -7347,3 +7347,210 @@ describe("stale-turn pass", () => {
 		await store.close();
 	});
 });
+
+// ---- production check pass (OTTR-1367) -------------------------------------
+
+describe("production check pass (OTTR-1367)", () => {
+	const MERGE = "a".repeat(40);
+	const HOUR = 3600_000;
+	const quota: ProductionCheck = {
+		kind: "needsReason",
+		pattern: "disk quota exceeded",
+	};
+	const guard: ProductionCheck = { kind: "notice", notice: "checkout-guard" };
+
+	/** A done fix card with a check and a merge head on its own real store. The fake clock
+	 * starts at the real time, because the store stamps doneAt and events with Date.now(). */
+	async function watchFixture(
+		name: string,
+		check: ProductionCheck,
+		holds: boolean | null = true,
+	) {
+		const store = await ProjectStore.open(join(root, name));
+		const fix = await store.createTask("Fix the quota park");
+		await store.updateTask(fix.id, {
+			stage: "done",
+			mergeHead: MERGE,
+			productionCheck: check,
+		});
+		const base = Date.now();
+		const holdsCalls: Array<{ mainPath: string; sha: string }> = [];
+		const noticeCalls: string[] = [];
+		const ops = fakeOps({
+			time: base,
+			serverStartedAt: base,
+			liveImageHolds: async (mainPath, sha) => {
+				holdsCalls.push({ mainPath, sha });
+				return holds;
+			},
+			productionNotices: (kind) => {
+				noticeCalls.push(kind);
+				return [];
+			},
+		});
+		const state = async () =>
+			(await store.getTask(fix.id))?.productionCheckState ?? null;
+		const children = async () =>
+			(await store.listTasks()).filter((t) => t.followUpOf === fix.id);
+		return { store, fix, base, ops, holdsCalls, noticeCalls, state, children };
+	}
+
+	test("a later park with the pattern files exactly one follow-up card and returns the watch", async () => {
+		const f = await watchFixture("prod-hit", quota);
+		await tickProj(f.store, f.ops);
+		expect(f.holdsCalls).toEqual([
+			{ mainPath: join(root, "main"), sha: MERGE },
+		]);
+		expect(await f.state()).toEqual({
+			status: "watching",
+			since: f.base,
+			lastRunAt: f.base,
+			runs: 1,
+		});
+		const reason = "Push failed: Disk quota exceeded on /data";
+		const parked = await f.store.createTask("deploy the data volume");
+		await f.store.updateTask(parked.id, {
+			state: "needs_you",
+			needsReason: reason,
+		});
+		f.ops.time += HOUR;
+		await tickProj(f.store, f.ops);
+		const children = await f.children();
+		expect(children).toHaveLength(1);
+		const child = children[0] as ListedTask;
+		expect(child.stage).toBe("todo");
+		expect(await f.state()).toEqual({
+			status: "returned",
+			since: f.base,
+			lastRunAt: f.base + HOUR,
+			runs: 2,
+			hit: {
+				at: f.base + HOUR,
+				count: 1,
+				evidence: [`proj/${parked.id}: ${reason}`],
+			},
+			followUpId: child.id,
+		});
+		const prompt = (await f.store.getTask(child.id))?.prompt ?? "";
+		expect(prompt).toContain(`Production check returned for ${f.fix.id}`);
+		expect(prompt).toContain(`<<<DATA\nproj/${parked.id}: ${reason}\nDATA>>>`);
+		const log = await Bun.file(await f.store.logPath(f.fix.id)).text();
+		expect(log).toContain("supervisor: production check watching since");
+		expect(log).toContain(
+			`supervisor: production check returned: 1 hits since ${new Date(f.base).toISOString()}; filed ${child.id}`,
+		);
+		// A returned watch is over: later ticks file no second card.
+		f.ops.time += HOUR;
+		await tickProj(f.store, f.ops);
+		f.ops.time += 5 * HOUR;
+		await tickProj(f.store, f.ops);
+		expect(await f.children()).toHaveLength(1);
+		expect((await f.state())?.runs).toBe(2);
+		await f.store.close();
+	});
+
+	test("no hit across the 48 h window sets verified and files no card", async () => {
+		const f = await watchFixture("prod-verified", quota);
+		await tickProj(f.store, f.ops);
+		for (let h = 1; h <= 47; h++) {
+			f.ops.time = f.base + h * HOUR;
+			await tickProj(f.store, f.ops);
+		}
+		expect(await f.state()).toEqual({
+			status: "watching",
+			since: f.base,
+			lastRunAt: f.base + 47 * HOUR,
+			runs: 48,
+		});
+		f.ops.time = f.base + 48 * HOUR;
+		await tickProj(f.store, f.ops);
+		const verified = {
+			status: "verified" as const,
+			since: f.base,
+			lastRunAt: f.base + 48 * HOUR,
+			runs: 49,
+		};
+		expect(await f.state()).toEqual(verified);
+		f.ops.time += HOUR;
+		await tickProj(f.store, f.ops);
+		expect(await f.state()).toEqual(verified);
+		expect(await f.children()).toEqual([]);
+		const log = await Bun.file(await f.store.logPath(f.fix.id)).text();
+		expect(log).toContain(
+			"supervisor: production check verified: no hit in 48 h (49 runs)",
+		);
+		await f.store.close();
+	});
+
+	test("a live image that does not hold the merge commit keeps the card waiting, no probe", async () => {
+		for (const holds of [false, null]) {
+			const f = await watchFixture(`prod-waits-${holds}`, guard, holds);
+			await tickProj(f.store, f.ops);
+			f.ops.time += HOUR;
+			await tickProj(f.store, f.ops);
+			expect(await f.state()).toBeNull();
+			expect(f.holdsCalls).toHaveLength(2);
+			expect(f.noticeCalls).toEqual([]);
+			await f.store.close();
+		}
+	});
+
+	test("the probe runs again only when one hour passed since lastRunAt", async () => {
+		const f = await watchFixture("prod-hourly", guard);
+		await tickProj(f.store, f.ops);
+		expect(f.noticeCalls).toEqual(["checkout-guard"]);
+		f.ops.time = f.base + HOUR - 1;
+		await tickProj(f.store, f.ops);
+		expect(f.noticeCalls).toHaveLength(1);
+		expect((await f.state())?.runs).toBe(1);
+		f.ops.time = f.base + HOUR;
+		await tickProj(f.store, f.ops);
+		expect(f.noticeCalls).toHaveLength(2);
+		expect(await f.state()).toEqual({
+			status: "watching",
+			since: f.base,
+			lastRunAt: f.base + HOUR,
+			runs: 2,
+		});
+		// The image check runs only before the watch opens.
+		expect(f.holdsCalls).toHaveLength(1);
+		await f.store.close();
+	});
+
+	test("a probe that throws logs one card line and keeps the state for the next tick", async () => {
+		const f = await watchFixture("prod-throws", guard);
+		f.ops.productionNotices = () => {
+			throw new Error("ring unreadable");
+		};
+		await tickProj(f.store, f.ops);
+		expect(await f.state()).toBeNull();
+		const log = await Bun.file(await f.store.logPath(f.fix.id)).text();
+		expect(log).toContain(
+			"supervisor: production check probe failed, retrying next tick: ring unreadable",
+		);
+		f.ops.time += HOUR;
+		await tickProj(f.store, f.ops);
+		expect(f.holdsCalls).toHaveLength(2);
+		await f.store.close();
+	});
+
+	test("only done, live cards with a check and a merge head are watched", async () => {
+		const f = await watchFixture("prod-skips", guard);
+		await f.store.updateTask(f.fix.id, { cancelledAt: f.base });
+		const open = await f.store.createTask("open");
+		await f.store.updateTask(open.id, {
+			mergeHead: MERGE,
+			productionCheck: guard,
+		});
+		const noHead = await f.store.createTask("no head");
+		await f.store.updateTask(noHead.id, {
+			stage: "done",
+			productionCheck: guard,
+		});
+		const noCheck = await f.store.createTask("no check");
+		await f.store.updateTask(noCheck.id, { stage: "done", mergeHead: MERGE });
+		await tickProj(f.store, f.ops);
+		expect(f.holdsCalls).toEqual([]);
+		await f.store.close();
+	});
+});
