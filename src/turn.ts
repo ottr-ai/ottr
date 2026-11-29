@@ -300,6 +300,7 @@ import type {
 	isClean,
 	isIntegrated,
 	landFileOnTarget,
+	MergePushOptions,
 	mergeHoldLanded,
 	mergeHoldMismatch,
 	pushBranch,
@@ -8487,9 +8488,11 @@ export function createTurnLoop(
 
 	/** The merge push and the OTTR-510 automatic rebase retry push through the same helper.
 	 * `refused` stays null for every non-merge turn: only a merge settle pays for the hold-tip
-	 * read. */
+	 * read. `opts` reaches serverMergePush (OTTR-1353: the rebased head, or the recovery
+	 * receipt). */
 	async function serverPush(
 		st: TurnSettle,
+		opts: MergePushOptions = {},
 	): Promise<
 		| { status: "skipped" }
 		| { status: "pushed"; output: string }
@@ -8539,6 +8542,7 @@ export function createTurnLoop(
 				// needs_you or ask-paused report must not publish its branch (OTTR-987).
 				st.result.outcome?.status === "integrated",
 				(tip) => recordMainUpdate(st, tip),
+				opts,
 			)
 			.then(async (p) =>
 				(p.status === "failed" || p.status === "rejected") &&
@@ -9576,8 +9580,14 @@ export function createTurnLoop(
 		branch: string | null,
 	): Promise<void> {
 		st.postMergeBase = await mainTipBeforePush(st);
-		let p = await serverPush(st);
+		// OTTR-1353: a recovery turn rebased the card branch in its own worktree, so the
+		// local target still sits at the board's receipt; that receipt lets the server move
+		// the target to the worktree head.
+		const opts: MergePushOptions =
+			st.task.pushRetries > 0 && st.task.mainBase !== null
 				? { replaceTip: st.task.mainBase }
+				: {};
+		let p = await serverPush(st, opts);
 		let authLogged = false;
 		for (let attempt = 1; ; attempt++) {
 			if (p.status === "skipped") break;
@@ -9592,7 +9602,7 @@ export function createTurnLoop(
 				await logPushAuthKind(st);
 			}
 			if (!(await retryFailedPush(st, branch, attempt))) break;
-			p = await serverPush(st);
+			p = await serverPush(st, opts);
 		}
 	}
 
@@ -10263,10 +10273,11 @@ export function createTurnLoop(
 		await st.log(
 			`- automatic rebase of ${branch} onto the fetched origin tip converged; running the merge gates (bun run check, bun test)`,
 		);
-		return await runRebaseGates(st, branch, retries, ruleHint, next);
+		return await runRebaseGates(st, branch, retries, ruleHint, next, rb.tip);
 	}
 
-	/** Queues the rebase recovery merge turn (OTTR-510). The gates can run minutes: re-fetch
+	/** Queues the rebase recovery merge turn (OTTR-510); the agent rebases in its own
+	 * worktree and the server moves the target afterward (OTTR-1353). The gates can run minutes: re-fetch
 	 * so the prompt's "the server has fetched origin" stays true when the recovery turn
 	 * starts. Steering that landed mid-run rides the rebase turn, its authorship leading —
 	 * the same rule a hold park follows under queued user text. */
@@ -10328,14 +10339,15 @@ export function createTurnLoop(
 		return result;
 	}
 
-	/** The merge gates on the rebased branch: pass pushes the target again, fail queues the
-	 * recovery turn. */
+	/** The merge gates on the rebased branch: pass pushes the rebased `tip` (the worktree
+	 * HEAD still holds the rejected head, OTTR-1353), fail queues the recovery turn. */
 	async function runRebaseGates(
 		st: TurnSettle,
 		branch: string,
 		retries: number,
 		ruleHint: string,
 		next: Next,
+		tip: string,
 	): Promise<Next> {
 		const gates = await ops
 			.runMergeGates(st.e.path)
@@ -10351,7 +10363,7 @@ export function createTurnLoop(
 		await st.log(
 			`- merge gates passed on the rebased ${branch}; retrying the server push`,
 		);
-		const p2 = await serverPush(st);
+		const p2 = await serverPush(st, { head: tip });
 		if (p2.status === "pushed") {
 			st.pushError = null;
 			st.pushOutput = null;

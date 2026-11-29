@@ -2013,7 +2013,10 @@ export async function integrationSha(
  * carries the merge output for the card log, or "" for a no-op. A fast-forward git
  * refuses (the branch is not ahead of the target, an unconcluded merge in the main
  * checkout) returns `failed` with git's reason and full output — the same parking shape
- * as a failed push.
+ * as a failed push. `opts.head` lands that head instead of the integration head (the
+ * rebased tip of a converged automatic rebase). `opts.replaceTip` lets a recovery turn's
+ * head replace a local target that cannot fast-forward, but only from the board's own
+ * receipt and only onto a head that contains origin (OTTR-1353).
  */
 async function serverFastForward(
 	mainPath: string,
@@ -2021,6 +2024,7 @@ async function serverFastForward(
 	target: string,
 	taskBranch: string,
 	onTargetUpdate?: (tip: string) => void,
+	opts: MergePushOptions = {},
 ): Promise<
 	| { status: "done"; output: string }
 	| { status: "failed"; error: string; output?: string }
@@ -2035,7 +2039,8 @@ async function serverFastForward(
 		);
 		return r.code === 0 ? r.stdout.trim() : null;
 	};
-	const head = await integrationHead(worktreePath, taskBranch, sha);
+	const head =
+		opts.head ?? (await integrationHead(worktreePath, taskBranch, sha));
 	if (head === null) return { status: "done", output: "" };
 	const local = await sha(`refs/heads/${branch}`);
 	if (local === null) {
@@ -2071,14 +2076,28 @@ async function serverFastForward(
 		["merge-base", "--is-ancestor", local, head],
 		mainPath,
 	);
-	if (ffable.code !== 0)
-		return {
-			status: "failed",
-			error: redactUrlCredentials(
-				`the target branch ${branch} cannot fast-forward to the integration head ${head}`,
-			),
-		};
 	const checkedOut = await checkedOutBranch(mainPath);
+	if (ffable.code !== 0) {
+		const refused = `the target branch ${branch} cannot fast-forward to the integration head ${head}`;
+		if (opts.replaceTip === undefined)
+			return { status: "failed", error: redactUrlCredentials(refused) };
+		const reason = await replaceTarget(
+			mainPath,
+			target,
+			branch,
+			local,
+			head,
+			opts.replaceTip,
+			checkedOut === branch,
+		);
+		if (reason !== null)
+			return {
+				status: "failed",
+				error: redactUrlCredentials(`${refused}; ${reason}`),
+			};
+		onTargetUpdate?.(head);
+		return { status: "done", output: "" };
+	}
 	const r =
 		checkedOut === branch
 			? await git(["merge", "--ff-only", head], mainPath)
@@ -2098,6 +2117,46 @@ async function serverFastForward(
 	onTargetUpdate?.(head);
 	return { status: "done", output: `${r.stdout}${r.stderr}`.trim() };
 }
+
+/**
+ * OTTR-1353: the recovery turn rebases the card branch in its own worktree, so the local
+ * target (still at the board's receipt of its own fast-forward or rebase) cannot
+ * fast-forward to that head. The board moves it only from that receipt and only onto a
+ * head that contains origin, so no local-only commit and no unfetched origin state is
+ * lost. Null when moved, else the refusal reason.
+ */
+async function replaceTarget(
+	mainPath: string,
+	target: string,
+	branch: string,
+	local: string,
+	head: string,
+	replaceTip: string,
+	checkedOut: boolean,
+): Promise<string | null> {
+	if (local !== replaceTip)
+		return `it no longer sits at the recovery receipt ${replaceTip}`;
+	const contains = target.startsWith("origin/")
+		? await git(
+				["merge-base", "--is-ancestor", `refs/remotes/origin/${branch}`, head],
+				mainPath,
+			)
+		: null;
+	if (contains?.code !== 0)
+		return `the integration head does not contain origin/${branch}`;
+	// The checked-out branch moves on the sealed stub with --keep (resetBranchTo); any
+	// other branch moves by update-ref with the receipt as the old value, so a racing
+	// writer fails the move instead of being overwritten.
+	const moved = checkedOut
+		? await resetBranchTo(mainPath, branch, head)
+		: (await git(["update-ref", `refs/heads/${branch}`, head, local], mainPath))
+				.code === 0;
+	return moved ? null : "the move refused";
+}
+
+/** OTTR-1353: serverMergePush overrides. `head` lands instead of the integration head;
+ * `replaceTip` is the recovery receipt that allows replacing a non-fast-forward target. */
+export type MergePushOptions = { head?: string; replaceTip?: string };
 
 /** Result of serverMergePush and its helpers. */
 type MergePushResult =
@@ -2167,6 +2226,7 @@ async function mergePushPreflight(
 	taskBranch: string,
 	leaseTip: string | null,
 	originUrl: string | null,
+	headOverride?: string,
 ): Promise<
 	| { branch: string; local: string; base: string | null; originUrl: string }
 	| MergePushResult
@@ -2187,7 +2247,8 @@ async function mergePushPreflight(
 		const gate = await holdGate(mainPath, leaseTip, `refs/heads/${branch}`);
 		if (gate !== null) return gate;
 	}
-	const head = await integrationHead(worktreePath, taskBranch, sha);
+	const head =
+		headOverride ?? (await integrationHead(worktreePath, taskBranch, sha));
 	if (head !== null) {
 		const merged = await git(
 			["merge-base", "--is-ancestor", head, local],
@@ -2235,6 +2296,7 @@ export async function serverMergePush(
 	fastForward = false,
 	/** Reports only the pinned commit the local fast-forward applies or verifies. */
 	onTargetUpdate?: (tip: string) => void,
+	opts: MergePushOptions = {},
 ): Promise<
 	| { status: "skipped" }
 	| { status: "pushed"; output: string }
@@ -2253,7 +2315,8 @@ export async function serverMergePush(
 		// exist locally yet, `leaseTip ⊆ refs/heads/<branch>` fails a valid held merge
 		// before the branch creation can run (OTTR-274, OTTR-987).
 		if (leaseTip !== null && target.startsWith("origin/")) {
-			const proposed = await integrationSha(worktreePath, taskBranch);
+			const proposed =
+				opts.head ?? (await integrationSha(worktreePath, taskBranch));
 			if (proposed !== null) {
 				const gate = await holdGate(mainPath, leaseTip, proposed);
 				if (gate !== null) return gate;
@@ -2265,6 +2328,7 @@ export async function serverMergePush(
 			target,
 			taskBranch,
 			onTargetUpdate,
+			opts,
 		);
 		if (ff.status === "failed") return ff;
 		ffOutput = ff.output;
@@ -2276,6 +2340,7 @@ export async function serverMergePush(
 		taskBranch,
 		leaseTip,
 		originUrl,
+		opts.head,
 	);
 	if ("status" in pre) return pre;
 	const { branch, local, originUrl: pinnedUrl, base } = pre;
