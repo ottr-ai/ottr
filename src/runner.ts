@@ -1066,6 +1066,8 @@ export interface EventState {
 		decision?: string | null;
 		/** The board project the card files on; null files on the retro's own project. */
 		project: string | null;
+		/** The call's raw productionCheck arg; the retro settle parses it. Absent when none. */
+		productionCheck?: unknown;
 	} | null;
 	/** Every succeeded `propose_task` call, in order: a retro records at most one, a review one per finding. */
 	recorded: RecordedFinding[];
@@ -1203,6 +1205,9 @@ function recordProposal(state: EventState, args: AnyRec): void {
 				typeof args.project === "string" && args.project.trim() !== ""
 					? args.project.trim()
 					: null,
+			...(args.productionCheck === undefined
+				? {}
+				: { productionCheck: args.productionCheck }),
 		};
 	}
 }

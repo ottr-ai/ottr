@@ -207,7 +207,8 @@ try {
     const leadDb = await getPostgresDatabase(projectSchemaName('legacy lead upgrade'));
     try {
       await leadDb.exec('CREATE SCHEMA "' + leadDb.schema + '"');
-      await applyPostgresMigrations(leadDb, projectMigrations.slice(0, projectMigrationCount - 1));
+      // Every step before the lead-wait step (version 8); later steps add columns only.
+      await applyPostgresMigrations(leadDb, projectMigrations.slice(0, 7));
       await leadDb.createQueue().transaction(async () => {
         await leadDb.run("INSERT INTO tasks (id, title, prompt, stage, state, kind, created_at, updated_at, follow_up_of) VALUES ('legacy-lead', 'lead card', 'Needs validation: suspicious retry loop', 'backlog', 'idle', 'work', 100, 500, 'legacy-review')");
         await leadDb.run("INSERT INTO tasks (id, title, prompt, stage, state, kind, created_at, updated_at, follow_up_of, validated_at, details) VALUES ('legacy-parked', 'parked confirmed lead', 'Needs validation: confirmed finding', 'backlog', 'idle', 'work', 200, 600, 'legacy-review', 700, E'Unverified lead from review legacy-review.\\nValidated by validation run #9 on 2026-11-20: confirmed.')");

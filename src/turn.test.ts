@@ -232,6 +232,7 @@ interface Recorded {
 		summary: ProposalSummary | null;
 		decision?: string | null;
 		project: string | null;
+		productionCheck?: unknown;
 	} | null;
 	/** The fake run resolves `done` with these findings (a review run's propose_task calls). */
 	recorded: RecordedFinding[];
@@ -1008,6 +1009,53 @@ describe("turn loop", () => {
 		).toHaveLength(0);
 		expect(await logText(store, retro.id)).toContain(
 			"retro: proposal dropped: cap of 3 open proposals reached",
+		);
+	});
+
+	test("a retro proposal's production check rides to the filed card; an invalid one drops with a log line", async () => {
+		const { store, record, loop } = await setup({
+			commitsAhead: async () => 0,
+		});
+		const kidOf = async (retroId: string) =>
+			(await store.listTasks()).find((t) => t.followUpOf === retroId);
+		const first = await store.createTask(
+			`${RETRO_MARKER}the retro`,
+			null,
+			"retro",
+		);
+		record.proposal = {
+			prompt: "Fix the parked reason",
+			model: null,
+			summary: null,
+			project: null,
+			productionCheck: { kind: "needsReason", pattern: "  stale lock  " },
+		};
+		await loop.runTurn(store.name, first.id);
+		const filed = await store.getTask((await kidOf(first.id))!.id);
+		// The settle stores the parsed (trimmed) check.
+		expect(filed?.productionCheck).toEqual({
+			kind: "needsReason",
+			pattern: "stale lock",
+		});
+
+		const second = await store.createTask(
+			`${RETRO_MARKER}the second retro`,
+			null,
+			"retro",
+		);
+		record.proposal = {
+			prompt: "Fix another thing",
+			model: null,
+			summary: null,
+			project: null,
+			productionCheck: { kind: "shell", pattern: "rm -rf" },
+		};
+		await loop.runTurn(store.name, second.id);
+		// The card still files, without the check; the drop is logged.
+		const kid = await store.getTask((await kidOf(second.id))!.id);
+		expect(kid?.productionCheck).toBeNull();
+		expect(await logText(store, second.id)).toContain(
+			"retro: proposal production check dropped: productionCheck.kind must be needsReason, log or notice",
 		);
 	});
 

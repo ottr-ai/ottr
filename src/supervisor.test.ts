@@ -47,7 +47,13 @@ import {
 } from "./supervisor.ts";
 import fc from "./test/properties.ts";
 import { replyPatch } from "./turn.ts";
-import type { ListedTask, ProjectSettings, RunResult, Task } from "./types.ts";
+import type {
+	ListedTask,
+	ProductionCheck,
+	ProjectSettings,
+	RunResult,
+	Task,
+} from "./types.ts";
 import type { SweptProcess } from "./workers.ts";
 
 const root = mkdtempSync(join(tmpdir(), "supervisor-"));

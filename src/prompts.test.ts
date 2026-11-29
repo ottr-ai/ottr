@@ -1143,6 +1143,8 @@ describe("handoffMarkdown research report", () => {
 		validatedAt: null,
 		leadAtDone: false,
 		waitsValidation: false,
+		productionCheck: null,
+		productionCheckState: null,
 		revision: 1,
 		promptAuthor: "user" as const,
 		gate: null,

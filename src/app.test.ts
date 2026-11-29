@@ -95,6 +95,7 @@ import type { DashboardState, OmpStatsDashboard } from "./ompStatsDashboard.ts";
 import { mirrorFolderName } from "./ompStatsMirror.ts";
 import { OMP_PACKAGE_URL } from "./ompWatch.ts";
 import { summarizeCmd } from "./orphans.ts";
+import { PRODUCTION_CHECK_HINT } from "./productionCheck.ts";
 import {
 	gateCompareText,
 	gateFingerprint,
@@ -1094,6 +1095,35 @@ describe("task routes", () => {
 		});
 		expect(res.status).toBe(400);
 		expect(await errorOf(res)).toBe("dependsOn must be an array of task ids");
+	});
+
+	test("create stores a valid productionCheck; the task read returns it", async () => {
+		const res = await post("/api/projects/p1/tasks", {
+			prompt: "fix the parked reason",
+			productionCheck: { kind: "needsReason", pattern: "  stale lock " },
+		});
+		expect(res.status).toBe(200);
+		const { id } = (await res.json()) as { id: string };
+		const detail = (await (
+			await get(`/api/projects/p1/tasks/${id}`)
+		).json()) as { productionCheck?: unknown };
+		expect(detail.productionCheck).toEqual({
+			kind: "needsReason",
+			pattern: "stale lock",
+		});
+	});
+
+	test("create rejects an invalid productionCheck with 400 and files no card", async () => {
+		const before = (await store.listTasks()).length;
+		const res = await post("/api/projects/p1/tasks", {
+			prompt: "bad check",
+			productionCheck: { kind: "shell", pattern: "rm -rf /" },
+		});
+		expect(res.status).toBe(400);
+		expect(await errorOf(res)).toBe(
+			"productionCheck.kind must be needsReason, log or notice",
+		);
+		expect((await store.listTasks()).length).toBe(before);
 	});
 
 	test("create dedupes dependsOn ids", async () => {
@@ -12772,7 +12802,7 @@ describe("sandbox endpoint", () => {
 				"};",
 				"const pi = {",
 				"\tzod: {",
-				"\t\tobject: (shape) => shape,",
+				"\t\tobject: (shape) => Object.defineProperties(shape, { optional: { value: () => shape }, describe: { value: (text) => Object.assign(shape, { description: text }) } }),",
 				"\t\tenum: (values) => Object.assign(chain(), { values }),",
 				"\t\tstring: () => chain(),",
 				"\t\tnumber: () => chain(),",
@@ -18203,6 +18233,80 @@ describe("triage route", () => {
 				: null;
 		expect(cview?.priority).toBeNull();
 		expect(cview?.closeCandidate).toBe("dup of OTTR-7");
+	});
+
+	test("sets and clears a production check; a body with only the check is valid", async () => {
+		const task = await store.createTask("triage a check");
+		const set = await post(`/api/projects/p1/tasks/${task.id}/triage`, {
+			productionCheck: { kind: "log", pattern: " ENOSPC " },
+		});
+		expect(set.status).toBe(200);
+		expect((await store.getTask(task.id))?.productionCheck).toEqual({
+			kind: "log",
+			pattern: "ENOSPC",
+		});
+		const bad = await post(`/api/projects/p1/tasks/${task.id}/triage`, {
+			productionCheck: { kind: "log" },
+		});
+		expect(bad.status).toBe(400);
+		expect(await errorOf(bad)).toBe(
+			"a log productionCheck holds only kind and pattern",
+		);
+		const clear = await post(`/api/projects/p1/tasks/${task.id}/triage`, {
+			productionCheck: null,
+		});
+		expect(clear.status).toBe(200);
+		expect((await store.getTask(task.id))?.productionCheck).toBeNull();
+	});
+
+	test("a started watch fixes the check: a change is 409, the same check passes", async () => {
+		const task = await store.createTask("watched fix");
+		const check = { kind: "needsReason" as const, pattern: "stale lock" };
+		await store.updateTask(task.id, {
+			productionCheck: check,
+			productionCheckState: {
+				status: "watching",
+				since: 1,
+				lastRunAt: 1,
+				runs: 1,
+			},
+		});
+		for (const productionCheck of [
+			null,
+			{ kind: "needsReason", pattern: "other symptom" },
+		]) {
+			const res = await post(`/api/projects/p1/tasks/${task.id}/triage`, {
+				productionCheck,
+			});
+			expect(res.status).toBe(409);
+			expect(await errorOf(res)).toBe(
+				"the production check watch already started",
+			);
+		}
+		expect((await store.getTask(task.id))?.productionCheck).toEqual(check);
+		// A priority-only triage and a repeat of the same check stay allowed.
+		const same = await post(`/api/projects/p1/tasks/${task.id}/triage`, {
+			priority: "P2",
+			productionCheck: check,
+		});
+		expect(same.status).toBe(200);
+	});
+
+	test("a P1 card without a check gets the hint; with a check it gets none", async () => {
+		const task = await store.createTask("urgent fix");
+		const bare = await post(`/api/projects/p1/tasks/${task.id}/triage`, {
+			priority: "P1",
+		});
+		expect(bare.status).toBe(200);
+		const bareBody = (await bare.json()) as { id?: string; hint?: string };
+		expect(bareBody.id).toBe(task.id);
+		expect(bareBody.hint).toBe(PRODUCTION_CHECK_HINT);
+		const checked = await post(`/api/projects/p1/tasks/${task.id}/triage`, {
+			productionCheck: { kind: "notice", notice: "dev-null-guard" },
+		});
+		expect(checked.status).toBe(200);
+		const checkedBody = (await checked.json()) as { hint?: string };
+		expect("hint" in checkedBody).toBe(false);
 	});
 });
 

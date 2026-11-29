@@ -273,6 +273,11 @@ import {
 	parseReviewDraft,
 	reviewPayloadComments,
 } from "./prInline.ts";
+import {
+	needsProductionCheckHint,
+	PRODUCTION_CHECK_HINT,
+	parseProductionCheck,
+} from "./productionCheck.ts";
 import { mergeProjectOrder, rankInOrder } from "./projectOrder.ts";
 import {
 	gateCompareText,
@@ -472,6 +477,7 @@ import {
 	type PerfRange,
 	PRIORITIES,
 	type Priority,
+	type ProductionCheck,
 	type ProjectSettings,
 	type ProjectView,
 	type ProvisioningResponse,
@@ -15029,29 +15035,54 @@ export async function createApp(deps: AppDeps) {
 			return json({ error: "closeCandidate must be 1-200 characters" }, 400);
 		return reason;
 	}
+	/** The triage production check: absent, null (clear), or the parsed check; a Response
+	 * is the 400 (docs/specs/production-check.md). */
+	function triageProductionCheck(
+		v: unknown,
+	): ProductionCheck | null | undefined | Response {
+		if (v === undefined || v === null) return v;
+		const parsed = parseProductionCheck(v);
+		return "error" in parsed ? json({ error: parsed.error }, 400) : parsed;
+	}
+	type TriageFields = {
+		priority?: Priority | null;
+		closeCandidate?: string | null;
+		productionCheck?: ProductionCheck | null;
+	};
 	/** The triage patch fields; a Response is the 400. */
-	function triagePatch(body: Record<string, unknown>):
-		| Response
-		| {
-				patch: {
-					priority?: Priority | null;
-					closeCandidate?: string | null;
-				};
-		  } {
-		const { priority, closeCandidate } = body;
-		if (priority === undefined && closeCandidate === undefined)
-			return json({ error: "set priority, closeCandidate, or both" }, 400);
+	function triagePatch(
+		body: Record<string, unknown>,
+	): Response | { patch: TriageFields } {
+		const { priority, closeCandidate, productionCheck } = body;
+		if (
+			priority === undefined &&
+			closeCandidate === undefined &&
+			productionCheck === undefined
+		)
+			return json(
+				{ error: "set priority, closeCandidate, productionCheck, or several" },
+				400,
+			);
 		const p = triagePriority(body);
 		if (p instanceof Response) return p;
 		const reason = triageCloseReason(closeCandidate);
 		if (reason instanceof Response) return reason;
-		const patch: {
-			priority?: Priority | null;
-			closeCandidate?: string | null;
-		} = {};
+		const check = triageProductionCheck(productionCheck);
+		if (check instanceof Response) return check;
+		const patch: TriageFields = {};
 		if (p !== undefined) patch.priority = p;
 		if (closeCandidate !== undefined) patch.closeCandidate = reason;
+		if (check !== undefined) patch.productionCheck = check;
 		return { patch };
+	}
+	/** After the watch started, the check it watches is fixed: a change is the 409. */
+	function productionCheckLocked(task: Task, patch: TriageFields): boolean {
+		return (
+			patch.productionCheck !== undefined &&
+			task.productionCheckState !== null &&
+			JSON.stringify(patch.productionCheck) !==
+				JSON.stringify(task.productionCheck)
+		);
 	}
 	async function handlePOSTProjectsTasksTriageByProjectAndId(
 		req: BunRequest<"/api/projects/:project/tasks/:id/triage">,
@@ -15063,8 +15094,15 @@ export async function createApp(deps: AppDeps) {
 		const { e, task } = found;
 		const made = triagePatch(r.body);
 		if (made instanceof Response) return made;
+		if (productionCheckLocked(task, made.patch))
+			return json({ error: "the production check watch already started" }, 409);
 		const updated = await updateSnapshot(e, task, made.patch);
-		return json(await taskView(e, updated));
+		const view = await taskView(e, updated);
+		return json(
+			needsProductionCheckHint(updated)
+				? { ...view, hint: PRODUCTION_CHECK_HINT }
+				: view,
+		);
 	}
 
 	/** The prompt-edit gate: only an unclaimed queued/parked card with no turns may edit. */
@@ -15643,6 +15681,7 @@ export async function createApp(deps: AppDeps) {
 				updateIds: string[];
 				dependsOn: string[];
 				model: string | null;
+				productionCheck: ProductionCheck | null;
 		  }
 		| Response
 	> {
@@ -15686,6 +15725,12 @@ export async function createApp(deps: AppDeps) {
 		if (model instanceof Response) return model;
 		const badModel = await cardModelResponse(model);
 		if (badModel !== null) return badModel;
+		let productionCheck: ProductionCheck | null = null;
+		if (body.productionCheck != null) {
+			const parsed = parseProductionCheck(body.productionCheck);
+			if ("error" in parsed) return json({ error: parsed.error }, 400);
+			productionCheck = parsed;
+		}
 		return {
 			prompt: promptRes,
 			followUpOf,
@@ -15693,6 +15738,7 @@ export async function createApp(deps: AppDeps) {
 			updateIds,
 			dependsOn,
 			model,
+			productionCheck,
 		};
 	}
 
@@ -15750,6 +15796,10 @@ export async function createApp(deps: AppDeps) {
 			// (OTTR-1318, the dependency writers' one-writer rule).
 			if (prep.dependsOn.length > 0)
 				await e.store.updateTask(t.id, { dependsOn: prep.dependsOn });
+			if (prep.productionCheck !== null)
+				await e.store.updateTask(t.id, {
+					productionCheck: prep.productionCheck,
+				});
 			return {
 				task: await e.store.updateTask(t.id, { holdUntil: PROMPT_EDIT_HELD }),
 				decoded: result,

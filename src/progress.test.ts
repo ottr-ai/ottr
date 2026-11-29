@@ -49,6 +49,8 @@ function done(id: string, project: string, commits: number | null): Task {
 		validatedAt: null,
 		leadAtDone: false,
 		waitsValidation: false,
+		productionCheck: null,
+		productionCheckState: null,
 		research: false,
 		steps: "unknown",
 		starred: false,

@@ -28,6 +28,11 @@ import type { ModelOption } from "../models.ts";
 import { opsEvents, shortKey, taskEntryKey } from "../notifications.ts";
 import { derivedTaskPrefix } from "../prefix.ts";
 import { parseReviewDraft } from "../prInline.ts";
+import {
+	needsProductionCheckHint,
+	PRODUCTION_CHECK_HINT,
+	WATCH_MS,
+} from "../productionCheck.ts";
 import { commitDeltas } from "../progress.ts";
 import {
 	DEEPEN_POINTS,
@@ -75,6 +80,8 @@ import {
 	type PerfResponse,
 	type PerfStat,
 	PRIORITIES,
+	type ProductionCheck,
+	type ProductionCheckState,
 	type ProjectView,
 	type ProvisioningResponse,
 	type PrReviewView,
@@ -11306,6 +11313,116 @@ function DrawerLineage(p: {
 	);
 }
 
+/** The one line a production check reads as, e.g. `log contains "ENOENT"`. */
+function productionCheckLine(c: ProductionCheck): string {
+	return c.kind === "notice"
+		? `notice: ${c.notice}`
+		: `${c.kind} contains "${c.pattern}"`;
+}
+
+/** The drawer's production-check state; the hint stands in on a P0/P1 card without a check. */
+type ProductionView = "hint" | "waiting" | "watching" | "verified" | "returned";
+
+function productionView(
+	check: ProductionCheck | null,
+	state: ProductionCheckState | null,
+): ProductionView {
+	if (check === null) return "hint";
+	return state === null ? "waiting" : state.status;
+}
+
+/** The state words and the shape that carries them: the text holds the meaning, and only a
+ * return spends the alarm hue (WCAG 2.1 AA, Redundant-Coding as in RankBadges). */
+function productionStateLine(state: ProductionCheckState | null): {
+	text: string;
+	mark: "queued" | "running" | "done" | "needs";
+} {
+	if (state === null) return { text: "Waits for deploy", mark: "queued" };
+	if (state.status === "watching")
+		return {
+			text: `Watching: ${state.runs} run${state.runs === 1 ? "" : "s"}, until ${stamp(state.since + WATCH_MS)}`,
+			mark: "running",
+		};
+	if (state.status === "verified")
+		return { text: "Verified: no hit in 48 h", mark: "done" };
+	const count = state.hit?.count ?? 0;
+	return {
+		text: `Returned: ${count} hit${count === 1 ? "" : "s"}`,
+		mark: "needs",
+	};
+}
+
+/** Drawer Production check section (OTTR-1367): the card's check and its watch state, the
+ * evidence and the follow-up card of a return; on a P0/P1 card without a check, the hint.
+ * Evidence is untrusted board text, so it renders as plain text only. */
+function DrawerProductionCheck(p: {
+	row: TaskCard;
+	cardIndex: CardIndex;
+	onOpenTask: (id: string, project?: string) => void;
+}) {
+	const { row, cardIndex, onOpenTask } = p;
+	// A frame from a server that predates OTTR-1367 (the reload window of an update)
+	// carries neither field; that reads as no check.
+	const check = row.productionCheck ?? null;
+	const state = row.productionCheckState ?? null;
+	if (
+		check === null &&
+		!needsProductionCheckHint({
+			priority: row.priority,
+			productionCheck: check,
+		})
+	)
+		return null;
+	const view = productionView(check, state);
+	const line = productionStateLine(state);
+	const followUpId = state?.followUpId;
+	// The follow-up lands in the fix card's own project (spec "The follow-up card").
+	const followUp =
+		followUpId === undefined
+			? null
+			: lookupCardIn(cardIndex, followUpId, row.project);
+	return (
+		<DrawerSec id="drawer-prodcheck" label="Production check">
+			<div className="prodcheck" data-state={view}>
+				{check === null ? (
+					<p className="hint">{PRODUCTION_CHECK_HINT}</p>
+				) : (
+					<>
+						<p className="prodcheck-check">{productionCheckLine(check)}</p>
+						<p className="prodcheck-state">
+							<Mark kind={line.mark} />
+							{line.text}
+						</p>
+						{state?.hit !== undefined && state.hit.evidence.length > 0 && (
+							<ul className="prodcheck-evidence" aria-label="Evidence">
+								{state.hit.evidence.map((e, i) => (
+									// Evidence lines can repeat, so the static order is the key.
+									<li key={i}>{e}</li>
+								))}
+							</ul>
+						)}
+						{followUpId !== undefined && (
+							<p className="prodcheck-follow">
+								Follow-up card:{" "}
+								<a
+									className="reason-card-link"
+									href={taskPath(row.project, followUpId)}
+									title={followUp?.sessionTitle}
+									onClick={(e) =>
+										navClick(e, () => onOpenTask(followUpId, row.project))
+									}
+								>
+									{followUpId}
+								</a>
+							</p>
+						)}
+					</>
+				)}
+			</div>
+		</DrawerSec>
+	);
+}
+
 /** Drawer LateCommits section: extracted verbatim from the drawer body. */
 function DrawerLateCommits(p: { task: TaskView; cancelled: boolean }) {
 	const { task, cancelled } = p;
@@ -16335,6 +16452,11 @@ export function Drawer({
 						cardIndex={cardIndex}
 						onOpenTask={onOpenTask}
 						stateRow={lineageStateOf}
+					/>
+					<DrawerProductionCheck
+						row={row}
+						cardIndex={cardIndex}
+						onOpenTask={onOpenTask}
 					/>
 					<DrawerLateCommits task={task} cancelled={cancelled} />
 					<DrawerAskPanel

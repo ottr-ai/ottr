@@ -4,6 +4,13 @@ import { readRegular, TASK_LOG_MAX_BYTES, writeBelow } from "./confine.ts";
 import { errmsg } from "./errmsg.ts";
 import { clean, hasCredentialShape } from "./forkAnalysis.ts";
 import { githubHost } from "./githubHost.ts";
+import { WATCH_MS } from "./productionCheck.ts";
+import {
+	lineageExclude,
+	productionFollowUpPrompt,
+	RUN_EVERY_MS,
+	runProductionProbe,
+} from "./productionProbe.ts";
 import { followUpPrompt, handoffMarkdown, retroPrompt } from "./prompts.ts";
 import {
 	dependabotCannotRebase,
@@ -46,6 +53,9 @@ import type {
 	ListedTask,
 	Next,
 	OutcomeStatus,
+	ProductionCheck,
+	ProductionCheckState,
+	ProductionNoticeKind,
 	ProjectSettings,
 	RunResult,
 	Task,
@@ -132,6 +142,17 @@ export interface SupervisorOps {
 		run: StaleTurnRun,
 		fix: StaleFixAction,
 	): Promise<{ ok: boolean; reason?: string }>;
+	/** OTTR-1367 production-check pass: whether the live server image holds `sha` (the
+	 * card's mergeHead) per the project's main checkout; null when unknown. An absent op
+	 * skips the pass, so existing fakes stay valid. */
+	liveImageHolds?(mainPath: string, sha: string): Promise<boolean | null>;
+	/** OTTR-1367: epoch ms the server started; a watch window never opens earlier. */
+	serverStartedAt?: number;
+	/** OTTR-1367: the entries of one bell notice source with their record time, for a
+	 * `notice` production check; absent reads as no entries. */
+	productionNotices?(
+		kind: ProductionNoticeKind,
+	): Array<{ at: number; text: string }>;
 }
 
 /** A live run entry the stale-turn pass acts on (OTTR-1261); url/runId route the probe
@@ -3692,6 +3713,133 @@ export function createSupervisor(
 		}
 	}
 
+	/** OTTR-1367 production-check pass (docs/specs/production-check.md, Watch): opens the
+	 * watch once the live image holds the card's merge commit, runs the probe hourly, files
+	 * one follow-up card on a hit, and sets `verified` when the 48 h window closes clean. */
+	async function productionCheckPass(
+		e: SupervisorEntry,
+		t: ListedTask,
+	): Promise<void> {
+		const holds = ops.liveImageHolds;
+		const check = t.productionCheck;
+		const prev = t.productionCheckState;
+		if (holds === undefined || t.stage !== "done" || t.cancelledAt !== null)
+			return;
+		if (check === null || t.mergeHead === null) return;
+		if (prev !== null && prev.status !== "watching") return;
+		const now = ops.now();
+		if (prev !== null && prev.lastRunAt + RUN_EVERY_MS > now) return;
+		if (prev === null && (await holds(e.path, t.mergeHead)) !== true) return;
+		const since =
+			prev?.since ?? Math.max(ops.serverStartedAt ?? now, t.doneAt ?? now);
+		let hit: { count: number; evidence: string[] };
+		try {
+			hit = await runProductionProbe(check, {
+				projects: projects.values(),
+				since,
+				exclude: await productionLineage(e.name, t.id),
+				notices: (kind) => ops.productionNotices?.(kind) ?? [],
+			});
+		} catch (err) {
+			await ops.appendLog(
+				e.store,
+				t.id,
+				`supervisor: production check probe failed, retrying next tick: ${errmsg(err)}`,
+			);
+			return;
+		}
+		const runs = (prev?.runs ?? 0) + 1;
+		if (hit.count > 0)
+			return await productionReturned(e, t, check, prev, {
+				status: "returned",
+				since,
+				lastRunAt: now,
+				runs,
+				hit: { at: now, ...hit },
+			});
+		const next: ProductionCheckState = {
+			status: now >= since + WATCH_MS ? "verified" : "watching",
+			since,
+			lastRunAt: now,
+			runs,
+		};
+		const written = await e.store.transaction(async () => {
+			if (!(await productionStateCurrent(e, t.id, prev))) return false;
+			await e.store.updateTask(t.id, { productionCheckState: next });
+			return true;
+		});
+		if (!written) return;
+		if (prev === null)
+			await ops.appendLog(
+				e.store,
+				t.id,
+				`supervisor: production check watching since ${new Date(since).toISOString()} (live image holds ${t.mergeHead.slice(0, 12)})`,
+			);
+		if (next.status === "verified")
+			await ops.appendLog(
+				e.store,
+				t.id,
+				`supervisor: production check verified: no hit in 48 h (${runs} runs)`,
+			);
+	}
+
+	/** The fix card's follow-up lineage across every board: those cards never count. */
+	async function productionLineage(
+		project: string,
+		id: string,
+	): Promise<Set<string>> {
+		const boards: Array<{ name: string; tasks: ListedTask[] }> = [];
+		for (const p of projects.values())
+			boards.push({ name: p.name, tasks: await p.store.listTasks() });
+		return lineageExclude({ project, id }, boards);
+	}
+
+	/** True while the card is still a done, live card whose watch record is the one the
+	 * pass read (status and lastRunAt): a concurrent write makes the pass skip its own. */
+	async function productionStateCurrent(
+		e: SupervisorEntry,
+		id: string,
+		prev: ProductionCheckState | null,
+	): Promise<boolean> {
+		const cur = await e.store.getTask(id);
+		if (cur === null || cur.stage !== "done" || cur.cancelledAt !== null)
+			return false;
+		const s = cur.productionCheckState;
+		if (s === null || prev === null) return s === prev;
+		return s.status === prev.status && s.lastRunAt === prev.lastRunAt;
+	}
+
+	/** A hit: files the follow-up card and writes `returned` in one store transaction, so
+	 * one hit files exactly one card; a second tick sees `returned` and stops. */
+	async function productionReturned(
+		e: SupervisorEntry,
+		t: ListedTask,
+		check: ProductionCheck,
+		prev: ProductionCheckState | null,
+		next: ProductionCheckState & { hit: { count: number; evidence: string[] } },
+	): Promise<void> {
+		const prompt = productionFollowUpPrompt(t, check, next.since, next.hit);
+		const child = await e.store.transaction(async () => {
+			if (!(await productionStateCurrent(e, t.id, prev))) return null;
+			const child = await e.store.createTask(prompt);
+			await e.store.updateTask(child.id, {
+				followUpOf: t.id,
+				promptAuthor: "board",
+			});
+			await e.store.updateTask(t.id, {
+				productionCheckState: { ...next, followUpId: child.id },
+			});
+			return child;
+		});
+		if (child === null) return;
+		await ops.schedule();
+		await ops.appendLog(
+			e.store,
+			t.id,
+			`supervisor: production check returned: ${next.hit.count} hits since ${new Date(next.since).toISOString()}; filed ${child.id}`,
+		);
+	}
+
 	/** All per-project passes in order. A manual kick from a forwarded GitHub event runs only
 	 * the matching project; a pass throw is one console.error, not a tick abort. */
 	async function projectPasses(
@@ -3710,6 +3858,7 @@ export function createSupervisor(
 			await staleTurnPass(e, t);
 			await ciPass(e, t);
 			await retroPass(e, t, settings, tasks);
+			await productionCheckPass(e, t);
 		}
 		if (settings.autoTend) await tendPass(e, tasks, settings);
 		await dependabotPass(e);

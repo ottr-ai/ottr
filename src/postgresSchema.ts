@@ -344,6 +344,13 @@ export const projectMigrations: readonly PostgresMigration[] = [
 	async (db) => {
 		await db.exec("ALTER TABLE tasks ADD COLUMN main_base text");
 	},
+	// OTTR-1367: the card's production check and the supervisor's watch record
+	// (docs/specs/production-check.md), nullable JSON text. Null reads as "no check" and
+	// "the watch has not started", the state of every older row.
+	async (db) => {
+		await db.exec("ALTER TABLE tasks ADD COLUMN production_check text");
+		await db.exec("ALTER TABLE tasks ADD COLUMN production_check_state text");
+	},
 ];
 
 /** One legacy backlog lead row's convergence write (OTTR-1252): the waiting

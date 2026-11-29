@@ -68,6 +68,8 @@ function retroTask(p: Partial<Task> = {}): Task {
 		validatedAt: null,
 		leadAtDone: false,
 		waitsValidation: false,
+		productionCheck: null,
+		productionCheckState: null,
 		research: false,
 		steps: "unknown",
 		starred: false,

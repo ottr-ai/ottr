@@ -64,6 +64,7 @@ import { orphanPids } from "./orphans.ts";
 import { platform } from "./platform/index.ts";
 import { initializeDatabaseConfig } from "./postgresConfig.ts";
 import { closePostgresBackend, getPostgresDatabase } from "./postgresDriver.ts";
+import { liveImageHolds } from "./productionProbe.ts";
 import { replayGateParks } from "./promptGate.ts";
 import {
 	commentOnPullRequest,
@@ -615,6 +616,9 @@ const SELF_ROOT = resolve(import.meta.dir, "..");
 /** Shipped on every /api/state; stale tabs compare it against the first version they saw and reload once.
  * The image's OTTR_VERSION stamp, else the release tag HEAD carries, else short sha on dev, else boot time. */
 const serverVersion = await describeVersion(SELF_ROOT);
+/** OTTR-1367: this process's start; a production-check watch window never opens earlier,
+ * because the bell notice sources keep their entries in memory only. */
+const serverStartedAt = Date.now();
 
 if (
 	DATABASE.backend === "sqlite" &&
@@ -1277,6 +1281,15 @@ const supervisor = createSupervisor(
 		probeStale: (run, sessionId) =>
 			probeStaleRun(projects, workerTarget, run, sessionId),
 		staleFix: (run, fix) => applyStaleFix(projects, workerTarget, run, fix),
+		// OTTR-1367 production check: the live image is this server's version stamp, read
+		// against each project's main checkout; the notice probes read the bell sources.
+		liveImageHolds: (mainPath, sha) =>
+			liveImageHolds(mainPath, serverVersion, sha),
+		serverStartedAt,
+		productionNotices: (kind) =>
+			kind === "checkout-guard"
+				? loop.checkoutNoticeEntries()
+				: devNullGuard.entries(),
 	},
 	workerTarget,
 );

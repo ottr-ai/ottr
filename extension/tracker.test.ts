@@ -81,7 +81,16 @@ function fakePi(
 	};
 	const pi = {
 		zod: {
-			object: (shape: Record<string, unknown>) => shape,
+			// A nested object node (productionCheck) chains optional/describe; the methods
+			// stay non-enumerable, so top-level key assertions see only the shape.
+			object: (shape: Record<string, unknown>) =>
+				Object.defineProperties(shape, {
+					optional: { value: () => shape },
+					describe: {
+						value: (text: unknown) =>
+							Object.assign(shape, { description: text }),
+					},
+				}),
 			enum: (values: unknown[]) => Object.assign(chain(), { values }),
 			string: () => chain(),
 			number: () => chain(),
@@ -410,7 +419,7 @@ describe("create_task tool", () => {
 		expect(text(out)).toContain("abc12345");
 	});
 
-	test("omits the model key when none given", async () => {
+	test("omits the model and productionCheck keys when none given", async () => {
 		setEnv({
 			OTTR_BOARD_URL: "http://localhost:4747",
 			OTTR_PROJECT: "p",
@@ -423,6 +432,31 @@ describe("create_task tool", () => {
 		}) as unknown as typeof fetch;
 		await fakePi().create_task!.execute("t1", { prompt: `p${acceptance}` });
 		expect(body).toEqual({ prompt: `p${acceptance}`, followUpOf: "t" });
+	});
+
+	test("sends a given productionCheck in the POST body as the agent passed it", async () => {
+		setEnv({
+			OTTR_BOARD_URL: "http://localhost:4747",
+			OTTR_PROJECT: "p",
+			OTTR_TASK_ID: "t",
+		});
+		let seen: { url: string; init: RequestInit } | null = null;
+		globalThis.fetch = (async (url: string | URL, init: RequestInit) => {
+			seen = { url: String(url), init };
+			return new Response(JSON.stringify({ id: "x" }), { status: 200 });
+		}) as unknown as typeof fetch;
+		const productionCheck = { kind: "needsReason", pattern: "stale lock" };
+		await fakePi().create_task!.execute("t1", {
+			prompt: `p${acceptance}`,
+			productionCheck,
+		});
+		expect(seen!.url).toBe("http://localhost:4747/api/projects/p/tasks");
+		expect(seen!.init.method).toBe("POST");
+		expect(JSON.parse(String(seen!.init.body))).toEqual({
+			prompt: `p${acceptance}`,
+			followUpOf: "t",
+			productionCheck,
+		});
 	});
 
 	test("refuses a model that is an agent type, not a model id, and fetches nothing", async () => {
@@ -778,7 +812,7 @@ describe("propose_task tool", () => {
 		expect(tool?.loadMode).toBe("essential");
 	});
 
-	test("declares exactly prompt, model, project, the five summary fields and decision", () => {
+	test("declares exactly prompt, model, project, the five summary fields, decision and productionCheck", () => {
 		process.env.OTTR_RETRO = "1";
 		expect(Object.keys(fakePi().propose_task?.parameters ?? {})).toEqual([
 			"prompt",
@@ -790,6 +824,7 @@ describe("propose_task tool", () => {
 			"risk",
 			"check",
 			"decision",
+			"productionCheck",
 		]);
 	});
 
@@ -920,6 +955,25 @@ describe("propose_task tool", () => {
 		);
 		const ok = await tools.propose_task!.execute("t2", {
 			prompt: `p${acceptance}`,
+		});
+		expect(text(ok)).toBe(
+			"Recorded. Ottr files it as a held card when this retro ends.",
+		);
+	});
+
+	test("refuses an invalid productionCheck and spends nothing; a valid one records", async () => {
+		process.env.OTTR_RETRO = "1";
+		const tools = await freshTools();
+		const refused = await tools.propose_task!.execute("t1", {
+			prompt: `p${acceptance}`,
+			productionCheck: { kind: "log", pattern: "ab" },
+		});
+		expect(text(refused)).toBe(
+			"Error: productionCheck.pattern must hold 3 to 200 characters.",
+		);
+		const ok = await tools.propose_task!.execute("t2", {
+			prompt: `p${acceptance}`,
+			productionCheck: { kind: "notice", notice: "checkout-guard" },
 		});
 		expect(text(ok)).toBe(
 			"Recorded. Ottr files it as a held card when this retro ends.",
@@ -1206,13 +1260,24 @@ describe("arch-review changed-line coverage", () => {
 		expect(setSessionNameCalls).toEqual([]);
 	});
 
-	test("create_task declares exactly prompt, model, project and dependsOn", () => {
-		expect(Object.keys(fakePi().create_task?.parameters ?? {})).toEqual([
+	test("create_task declares exactly prompt, model, project, dependsOn and productionCheck", () => {
+		const params = fakePi().create_task?.parameters ?? {};
+		expect(Object.keys(params)).toEqual([
 			"prompt",
 			"model",
 			"project",
 			"dependsOn",
+			"productionCheck",
 		]);
+		// unchecked cast: the fake schema shape is built in this file's harness, not external input
+		const check = params.productionCheck as {
+			kind?: { values?: string[] };
+			notice?: { values?: string[] };
+			description?: string;
+		};
+		expect(check.kind?.values).toEqual(["needsReason", "log", "notice"]);
+		expect(check.notice?.values).toEqual(["checkout-guard", "dev-null-guard"]);
+		expect(check.description).toContain("P0/P1 fix");
 	});
 
 	test("report_outcome status accepts exactly the five tracker statuses", () => {

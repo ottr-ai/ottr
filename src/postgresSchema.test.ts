@@ -267,8 +267,9 @@ describe("PostgreSQL migration surface", () => {
 			"the probe's SELECT returns no rows, so no convergence write may run",
 		).toEqual([]);
 		// Every step version carries its record; the count derives from the real
-		// step list, so a new store step never desyncs the pin.
-		expect([...db.applied].sort()).toEqual(
+		// step list, so a new store step never desyncs the pin. Numeric sort: the
+		// default sort orders 10 before 2.
+		expect([...db.applied].sort((a, b) => a - b)).toEqual(
 			Array.from({ length: projectMigrationCount }, (_, index) => index + 1),
 		);
 		// A recorded version skips its step: the re-run only re-ensures the

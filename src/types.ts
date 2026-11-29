@@ -771,6 +771,13 @@ export interface Task {
 	 * Cleared by a confirmed result or the user's applies answer. Store column
 	 * waits_validation; caller-settable so update patches can set and clear it. */
 	waitsValidation: boolean;
+	/** OTTR-1367: the card's production check (docs/specs/production-check.md); null = none.
+	 * Store column production_check (JSON). Caller-settable until the watch starts. */
+	productionCheck: ProductionCheck | null;
+	/** OTTR-1367: the supervisor's watch record for productionCheck; null = the watch has not
+	 * started (the drawer shows "waits for deploy"). Store column production_check_state
+	 * (JSON); only the supervisor's production-check pass writes it. */
+	productionCheckState: ProductionCheckState | null;
 }
 
 /** A task from a list read (ProjectStore.listTasks): every field but diffText, details,
@@ -979,6 +986,9 @@ export interface RunResult {
 		/** The question the user must answer before the card starts; absent or null when none. */
 		decision?: string | null;
 		project: string | null;
+		/** OTTR-1367: the call's raw productionCheck arg; fileRetroProposal parses it and
+		 * drops an invalid one. Absent when the call sent none. */
+		productionCheck?: unknown;
 	} | null;
 	/** Every valid `propose_task` call of the run, in order: a retro records at most one (the
 	 * extension refuses a second), a review records one per finding. */

@@ -281,6 +281,9 @@ export interface DevNullGuard {
 	check(): DevNullResult;
 	/** The recorded notice lines, oldest first; the bell reads these. */
 	notices(): string[];
+	/** The same notices with their record time, oldest first; the production check's
+	 * `dev-null-guard` probe counts the entries inside its watch window (OTTR-1367). */
+	entries(): Array<{ at: number; text: string }>;
 }
 
 export function createDevNullGuard(
@@ -296,6 +299,13 @@ export function createDevNullGuard(
 		while (ring.length >= NOTICE_MAX) ring.shift();
 		ring.push({ at: now, key, text });
 		return true;
+	};
+	/** The ring after the expired entries drop, oldest first. */
+	const live = (): RecordedNotice[] => {
+		const now = ops.now();
+		while (ring.length > 0 && now - (ring[0]?.at ?? now) > NOTICE_TTL_MS)
+			ring.shift();
+		return ring;
 	};
 	return {
 		check(): DevNullResult {
@@ -330,10 +340,10 @@ export function createDevNullGuard(
 			};
 		},
 		notices(): string[] {
-			const now = ops.now();
-			while (ring.length > 0 && now - (ring[0]?.at ?? now) > NOTICE_TTL_MS)
-				ring.shift();
-			return ring.map((n) => n.text);
+			return live().map((n) => n.text);
+		},
+		entries(): Array<{ at: number; text: string }> {
+			return live().map((n) => ({ at: n.at, text: n.text }));
 		},
 	};
 }

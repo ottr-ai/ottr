@@ -3272,6 +3272,39 @@ mark as text — hue only repeats what the word says (WCAG 2.1 AA, use of color 
 	gap: 4px;
 	color: var(--alarm);
 }
+/* OTTR-1367 Production check: the state words carry the meaning, the mark repeats them in
+   shape, and only a return spends the alarm hue (Redundant-Coding). */
+.prodcheck {
+	display: grid;
+	gap: 6px;
+}
+.prodcheck p {
+	margin: 0;
+}
+.prodcheck-check {
+	font-family: var(--mono);
+	font-size: 12px;
+	overflow-wrap: anywhere;
+}
+.prodcheck-state {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	font-variant-numeric: tabular-nums;
+}
+.prodcheck[data-state="returned"] .prodcheck-state {
+	color: var(--alarm);
+}
+.prodcheck-evidence {
+	margin: 0;
+	padding-left: 18px;
+	display: grid;
+	gap: 4px;
+	color: var(--dim);
+	font-family: var(--mono);
+	font-size: 12px;
+	overflow-wrap: anywhere;
+}
 .advisory {
 	display: flex;
 	flex-wrap: wrap;

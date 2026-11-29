@@ -2,13 +2,17 @@
 // Loaded per run via `--extension <abs path>`; the task runner reads the tool call
 // from omp's JSON event stream.
 
+// The production check parser: a leaf module (no node or server imports).
+import { parseProductionCheck } from "../src/productionCheck.ts";
 // The sandbox_run tool's client: a leaf module (node builtins + the shared
 // validation contract only), so the extension keeps loading standalone.
 import { runSandboxViaBoard, sandboxRequestError } from "../src/sandboxRun.ts";
 
 // ponytail: minimal structural typing of omp's extension API; @oh-my-pi packages not installed
 interface ZodBuilder {
-	object(shape: Record<string, unknown>): unknown;
+	object(shape: Record<string, unknown>): {
+		optional(): { describe(hint: string): unknown };
+	};
 	enum(values: readonly string[]): {
 		optional(): { describe(hint: string): unknown };
 		describe(hint: string): unknown;
@@ -52,6 +56,7 @@ interface CreateTaskParams {
 	risk?: unknown;
 	check?: unknown;
 	decision?: unknown;
+	productionCheck?: unknown;
 }
 interface TrendingParams {
 	repo?: unknown;
@@ -113,6 +118,33 @@ function parseDependsOn(params: CreateTaskParams): string[] {
 		: [];
 }
 
+// The optional productionCheck param of create_task and the retro's propose_task
+// (docs/specs/production-check.md). The board's parser decides validity.
+function productionCheckParam(z: ZodBuilder): unknown {
+	return z
+		.object({
+			kind: z
+				.enum(["needsReason", "log", "notice"])
+				.describe(
+					"needsReason: parked cards' reasons; log: turn logs; notice: a bell notice source",
+				),
+			pattern: z
+				.string()
+				.optional()
+				.describe(
+					"needsReason and log only: a literal substring, 3-200 characters, one line",
+				),
+			notice: z
+				.enum(["checkout-guard", "dev-null-guard"])
+				.optional()
+				.describe("notice only: the notice source to count"),
+		})
+		.optional()
+		.describe(
+			"Production check for a P0/P1 fix: one probe that counts the symptom on the live board after the fix deploys; omit when none",
+		);
+}
+
 // POST the card to the board and interpret the response. Returns the filed id
 // or a ready-to-show error text; the tool's own validation runs before this.
 async function fileCard(args: {
@@ -123,8 +155,10 @@ async function fileCard(args: {
 	prompt: string;
 	model: string;
 	dependsOn: string[];
+	productionCheck: unknown;
 }): Promise<{ ok: true; id: string } | { ok: false; text: string }> {
 	const { base, project, parent, token, prompt, model, dependsOn } = args;
+	const productionCheck = args.productionCheck;
 	let res: Response;
 	try {
 		// The origin header satisfies the board's allowlist (non-browser clients send none).
@@ -142,6 +176,7 @@ async function fileCard(args: {
 					followUpOf: parent,
 					...(model !== "" ? { model } : {}),
 					...(dependsOn.length > 0 ? { dependsOn } : {}),
+					...(productionCheck !== undefined ? { productionCheck } : {}),
 				}),
 			},
 		);
@@ -374,6 +409,16 @@ export function sweepRecordValidationError(prompt: unknown): string | null {
 		: `Error: prompts starting with "${hit.trim()}" are board-written sweep records and refuse here. Record verdicts with a first line of "Sweep: #<card id> <verdict>".`;
 }
 
+// An optional productionCheck must parse: the retro files its proposal after the run,
+// past any board answer, so the refusal must come here. Returns the error text or null.
+function productionCheckValidationError(
+	params: CreateTaskParams,
+): string | null {
+	if (params.productionCheck === undefined) return null;
+	const parsed = parseProductionCheck(params.productionCheck);
+	return "error" in parsed ? `Error: ${parsed.error}.` : null;
+}
+
 // Shared validation of propose_task params; returns the error text or null.
 // The prompt/model messages keep the propose_task wording (not create_task's).
 function proposeValidationError(
@@ -387,7 +432,8 @@ function proposeValidationError(
 		modelValidationError(params) ??
 		projectValidationError(params, knownProjects) ??
 		summaryFieldsValidationError(params) ??
-		rankValidationError(params, reviewMode)
+		rankValidationError(params, reviewMode) ??
+		productionCheckValidationError(params)
 	);
 }
 
@@ -1018,6 +1064,7 @@ export default function (pi: Pi) {
 				.describe(
 					"Task ids of cards that must be done before this card starts: this project's ids, or another project's PROJECT-N id (its task-id prefix); the scheduler holds the new card in the queue until then. File dependency cards first to learn their ids.",
 				),
+			productionCheck: productionCheckParam(z),
 		}),
 		loadMode: "essential",
 		approval: "read",
@@ -1036,6 +1083,7 @@ export default function (pi: Pi) {
 				prompt: trimmed(params.prompt),
 				model: trimmed(params.model),
 				dependsOn: parseDependsOn(params),
+				productionCheck: params.productionCheck,
 			});
 			if (!filed.ok) return textResult(filed.text);
 			return textResult(createTaskResultText(filed.id, target, project));
@@ -1114,6 +1162,7 @@ export default function (pi: Pi) {
 								.describe(
 									"The question the user must answer before the task can start; omit when none (1-400 characters)",
 								),
+							productionCheck: productionCheckParam(z),
 						}
 					: sweepMode
 						? {

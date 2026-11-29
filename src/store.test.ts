@@ -47,6 +47,7 @@ import { type StoreChildHandle, spawnStoreChild } from "./test/storeChild.ts";
 import {
 	answeredCard,
 	PR_REVIEW_POSTED,
+	type ProductionCheckState,
 	type PromptGateState,
 	type RecordedFinding,
 	type Task,
@@ -1896,6 +1897,133 @@ describe("proposal summary column", () => {
 		const task = await store.getTask("abc12345");
 		expect(task?.proposalSummary).toBeNull();
 		await store.close();
+	});
+});
+
+describe("production check columns (OTTR-1367)", () => {
+	/** Writes one raw column value past the store, the way an older or corrupt row looks. */
+	const writeRaw = (dir: string, id: string, column: string, value: string) => {
+		const db = new Database(join(dir, ".tasks", "tasks.db"));
+		db.run(`UPDATE tasks SET ${column} = ? WHERE id = ?`, [value, id]);
+		db.close();
+	};
+
+	test("a check and a watch record round-trip through getTask and listTasks; null clears both", async () => {
+		const dir = join(root, "production-check");
+		const store = await open(dir);
+		const task = await store.createTask("fix the parked loop");
+		expect((await store.getTask(task.id))?.productionCheck).toBeNull();
+		expect((await store.getTask(task.id))?.productionCheckState).toBeNull();
+		const check = { kind: "needsReason", pattern: "push rejected" } as const;
+		const state = {
+			status: "watching",
+			since: 1_000,
+			lastRunAt: 2_000,
+			runs: 1,
+		} as const;
+		await store.updateTask(task.id, {
+			productionCheck: check,
+			productionCheckState: state,
+		});
+		const got = await store.getTask(task.id);
+		const listed = (await store.listTasks()).find((t) => t.id === task.id);
+		expect(got?.productionCheck).toEqual(check);
+		expect(got?.productionCheckState).toEqual(state);
+		expect(listed?.productionCheck).toEqual(check);
+		expect(listed?.productionCheckState).toEqual(state);
+		// A returned record keeps its hit and follow-up card.
+		const returned: ProductionCheckState = {
+			status: "returned",
+			since: 1_000,
+			lastRunAt: 3_000,
+			runs: 2,
+			hit: { at: 3_000, count: 2, evidence: ["ottr/a1: push rejected"] },
+			followUpId: "OTTR-9",
+		};
+		await store.updateTask(task.id, { productionCheckState: returned });
+		expect((await store.getTask(task.id))?.productionCheckState).toEqual(
+			returned,
+		);
+		await store.updateTask(task.id, {
+			productionCheck: null,
+			productionCheckState: null,
+		});
+		const cleared = await store.getTask(task.id);
+		expect(cleared?.productionCheck).toBeNull();
+		expect(cleared?.productionCheckState).toBeNull();
+	});
+
+	test("a malformed stored check or watch record reads as null", async () => {
+		const dir = join(root, "production-check-corrupt");
+		const store = await open(dir);
+		const task = await store.createTask("corrupt check");
+		await store.close();
+		const readBack = async () => {
+			const reopened = await open(dir);
+			const got = await reopened.getTask(task.id);
+			const listed = (await reopened.listTasks()).find((t) => t.id === task.id);
+			await reopened.close();
+			expect(listed?.productionCheck).toEqual(got?.productionCheck ?? null);
+			expect(listed?.productionCheckState).toEqual(
+				got?.productionCheckState ?? null,
+			);
+			return got;
+		};
+		for (const raw of [
+			"not json",
+			'{"kind":"shell","pattern":"rm -rf"}',
+			'{"kind":"log","pattern":"ab"}',
+			'{"kind":"notice","notice":"made-up"}',
+			"null",
+		]) {
+			writeRaw(dir, task.id, "production_check", raw);
+			expect((await readBack())?.productionCheck).toBeNull();
+		}
+		for (const raw of [
+			"not json",
+			'{"status":"done","since":1,"lastRunAt":1,"runs":0}',
+			'{"status":"watching","since":"1","lastRunAt":1,"runs":0}',
+			'{"status":"watching","since":1,"runs":0}',
+			"[]",
+		]) {
+			writeRaw(dir, task.id, "production_check_state", raw);
+			expect((await readBack())?.productionCheckState).toBeNull();
+		}
+		// A wrong-shaped optional hit drops alone; the watch record stays readable.
+		writeRaw(
+			dir,
+			task.id,
+			"production_check_state",
+			'{"status":"returned","since":1,"lastRunAt":2,"runs":1,"hit":{"at":2,"count":"x","evidence":[]},"followUpId":7}',
+		);
+		expect((await readBack())?.productionCheckState).toEqual({
+			status: "returned",
+			since: 1,
+			lastRunAt: 2,
+			runs: 1,
+		});
+	});
+
+	test("an older database without the columns converges on open and reads null", async () => {
+		const dir = join(root, "production-check-legacy");
+		const store = await open(dir);
+		const task = await store.createTask("older card");
+		await store.close();
+		const db = new Database(join(dir, ".tasks", "tasks.db"));
+		db.exec("ALTER TABLE tasks DROP COLUMN production_check");
+		db.exec("ALTER TABLE tasks DROP COLUMN production_check_state");
+		db.close();
+		const reopened = await open(dir);
+		const got = await reopened.getTask(task.id);
+		expect(got?.productionCheck).toBeNull();
+		expect(got?.productionCheckState).toBeNull();
+		await reopened.updateTask(task.id, {
+			productionCheck: { kind: "notice", notice: "dev-null-guard" },
+		});
+		expect((await reopened.getTask(task.id))?.productionCheck).toEqual({
+			kind: "notice",
+			notice: "dev-null-guard",
+		});
 	});
 });
 

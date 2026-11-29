@@ -33,6 +33,7 @@ import {
 	selectAppliedValidationOutcomeRows,
 } from "./postgresSchema.ts";
 import { derivedTaskPrefix } from "./prefix.ts";
+import { parseProductionCheck } from "./productionCheck.ts";
 import {
 	ARCH_REVIEW_MARKER,
 	FORK_PROPOSED_REASON_PREFIX,
@@ -81,6 +82,8 @@ import type {
 	GateAssumption,
 	ListedTask,
 	OutcomeStatus,
+	ProductionCheck,
+	ProductionCheckState,
 	ProjectSettings,
 	PromptGateState,
 	ProposalSummary,
@@ -443,6 +446,8 @@ interface TaskRow {
 	hold_attempts: number;
 	hold_set_at: number | null;
 	proposal_summary: string | null;
+	production_check: string | null;
+	production_check_state: string | null;
 	findings_checked_at: number | null;
 	validated_at: number | null;
 	lead_at_done: number | null;
@@ -788,6 +793,8 @@ function toListedTask(
 		validatedAt: r.validated_at,
 		leadAtDone: r.lead_at_done === 1,
 		waitsValidation: r.waits_validation === 1,
+		productionCheck: parseStoredProductionCheck(r.production_check),
+		productionCheckState: parseProductionCheckState(r.production_check_state),
 	};
 }
 
@@ -1225,6 +1232,8 @@ const TASK_COLUMNS: Record<keyof TaskPatch, string> = {
 	findingsCheckedAt: "findings_checked_at",
 	validatedAt: "validated_at",
 	waitsValidation: "waits_validation",
+	productionCheck: "production_check",
+	productionCheckState: "production_check_state",
 };
 
 // Wide text columns the list read never selects (OTTR-866): diff_text alone is up to
@@ -2931,6 +2940,17 @@ export class ProjectStore {
 					"main_base",
 					"ALTER TABLE tasks ADD COLUMN main_base TEXT",
 				);
+				// OTTR-1367: the card's production check and the supervisor's watch record
+				// (docs/specs/production-check.md), nullable JSON text. Null reads as "no check"
+				// and "the watch has not started", the state of every older row. ALTER-only after
+				// both CHECK rebuilds, same reason as source_issue above.
+				for (const col of ["production_check", "production_check_state"])
+					await ProjectStore.addColumn(
+						db,
+						cols,
+						col,
+						`ALTER TABLE tasks ADD COLUMN ${col} TEXT`,
+					);
 				// posted_url landed after the first pr_review release: CREATE TABLE IF NOT EXISTS never
 				// updates a live table, so converge additively like the tasks columns above.
 				const prCols = (

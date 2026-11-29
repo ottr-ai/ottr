@@ -76,6 +76,7 @@ import {
 	mergeTurnProvisionHome,
 } from "./mergeTurnUid.ts";
 import { modelFallbacks, modelList, modelRoles } from "./models.ts";
+import { parseProductionCheck } from "./productionCheck.ts";
 import type { GateCheck } from "./promptGate.ts";
 import {
 	GATE_REASON,
@@ -1852,6 +1853,9 @@ export interface TurnLoop {
 	/** OTTR-763: the cross-project checkout guard's ambiguous-change notices for the bell
 	 * (one per change; names the commit and the running cards), oldest first. */
 	checkoutNotices(): string[];
+	/** OTTR-1367: the same notices with their record time, oldest first; the production
+	 * check's `checkout-guard` probe counts the entries inside its watch window. */
+	checkoutNoticeEntries(): Array<{ at: number; text: string }>;
 	/** Boot restart sweep: settle open rows left by a dead tracker process and requeue. */
 	recoverRestarted(): Promise<void>;
 }
@@ -2132,6 +2136,10 @@ export function createTurnLoop(
 	/** The bell's notice lines for the guard's ambiguous changes, oldest first. */
 	function checkoutNotices(): string[] {
 		return guardNotices.map((n) => n.text);
+	}
+	/** The guard's notices with their record time, oldest first (production check probe). */
+	function checkoutNoticeEntries(): Array<{ at: number; text: string }> {
+		return guardNotices.map((n) => ({ at: n.at, text: n.text }));
 	}
 	/** The queued write for a check that hit a usage limit: the reported reset, else the
 	 * error's own reset time when it names a zone, else a probe wait that grows with the
@@ -11729,6 +11737,16 @@ export function createTurnLoop(
 		});
 	}
 
+	/** The proposal's production check (docs/specs/production-check.md); null when the
+	 * call sent none. An invalid one drops with one log line and never fails the settle. */
+	async function retroProductionCheck(st: TurnSettle, raw: unknown) {
+		if (raw === undefined || raw === null) return null;
+		const parsed = parseProductionCheck(raw);
+		if (!("error" in parsed)) return parsed;
+		await st.log(`retro: proposal production check dropped: ${parsed.error}`);
+		return null;
+	}
+
 	/** A retro's proposal is filed as a card that follows up this retro: held at needs_you,
 	 * or queued when the target project starts proposals without asking and the proposal
 	 * carries no decision (docs/specs/retro-auto-start.md). The settle recheck above
@@ -11760,6 +11778,10 @@ export function createTurnLoop(
 		}
 		const proposed = st.result.proposed;
 		const decision = proposed.decision ?? null;
+		const productionCheck = await retroProductionCheck(
+			st,
+			proposed.productionCheck,
+		);
 		const sourceTask = (await st.store.getTask(st.id)) ?? st.task;
 		const turns = await st.store.listTurns(st.id);
 		const parent =
@@ -11808,6 +11830,7 @@ export function createTurnLoop(
 						}
 					: {}),
 				proposalSummary: summary,
+				...(productionCheck === null ? {} : { productionCheck }),
 			});
 			return { card, held };
 		});
@@ -14135,5 +14158,6 @@ export function createTurnLoop(
 		runnerTurns,
 		slotsUsed,
 		checkoutNotices,
+		checkoutNoticeEntries,
 	};
 }

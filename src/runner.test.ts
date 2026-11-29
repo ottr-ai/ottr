@@ -2431,6 +2431,23 @@ describe("applyEvent", () => {
 		expect(t.proposed?.project).toBeNull();
 	});
 
+	test("a propose_task productionCheck rides raw on the proposal; the settle parses it", () => {
+		const check = { kind: "log", pattern: "ENOSPC" };
+		const s = newEventState();
+		feed(
+			s,
+			proposeStart("p1", { prompt: "P", productionCheck: check }),
+			proposeEnd("p1"),
+		);
+		expect(s.proposed).toEqual({
+			prompt: "P",
+			model: null,
+			summary: null,
+			project: null,
+			productionCheck: check,
+		});
+	});
+
 	test("a model-less or non-string model propose becomes null", () => {
 		const s = newEventState();
 		feed(s, proposeStart("p1", { prompt: "P", model: 42 }), proposeEnd("p1"));

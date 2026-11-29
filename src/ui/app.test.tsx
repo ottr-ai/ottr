@@ -838,6 +838,8 @@ const cardFixture = (
 		pendingPrompt: null,
 		updatedAt: 0,
 		priority: null,
+		productionCheck: null,
+		productionCheckState: null,
 		closeCandidate: null,
 		...over,
 		// ponytail: render test reads only the fields above; the cast keeps the fixture short.
@@ -5898,6 +5900,116 @@ describe("Drawer file-section loading placeholders", () => {
 		const html = renderToStaticMarkup(<Drawer {...base} task={task} />);
 		expect(html).not.toContain('id="drawer-diff"');
 		expect(html).not.toContain('id="drawer-wt"');
+	});
+});
+
+describe("Drawer production check", () => {
+	// OTTR-1367 (docs/specs/production-check.md "Drawer"): the section shows the check and one
+	// of four watch states in words; a P0/P1 card without a check shows the hint instead.
+	const since = Date.UTC(2026, 10, 27, 9, 30);
+	const doneCard = (over: Partial<TaskCard>): TaskCard =>
+		cardFixture({ ...drawerFields, stage: "done", state: "idle", ...over });
+	/** The rendered Production check section, or null when the drawer has none. */
+	const section = (task: TaskCard): string | null => {
+		const html = renderToStaticMarkup(<Drawer {...drawerBase} task={task} />);
+		const at = html.indexOf('id="drawer-prodcheck"');
+		if (at < 0) return null;
+		const start = html.lastIndexOf("<section", at);
+		return html.slice(start, html.indexOf("</section>", at));
+	};
+
+	test("production check: no watch state yet reads Waits for deploy", () => {
+		const html = section(
+			doneCard({
+				productionCheck: { kind: "needsReason", pattern: "push rejected" },
+			}),
+		);
+		expect(html).toContain(">Production check</button>");
+		expect(html).toContain('data-state="waiting"');
+		expect(html).toContain("needsReason contains &quot;push rejected&quot;");
+		expect(html).toContain("Waits for deploy");
+	});
+
+	test("production check: a watch reads its runs and the window end", () => {
+		const html = section(
+			doneCard({
+				productionCheck: { kind: "log", pattern: "ENOENT" },
+				productionCheckState: {
+					status: "watching",
+					since,
+					lastRunAt: since + 3600000,
+					runs: 3,
+				},
+			}),
+		);
+		expect(html).toContain('data-state="watching"');
+		expect(html).toContain("log contains &quot;ENOENT&quot;");
+		expect(html).toContain(
+			`Watching: 3 runs, until ${stamp(since + 48 * 3600000)}`,
+		);
+	});
+
+	test("production check: a closed window without a hit reads Verified", () => {
+		const html = section(
+			doneCard({
+				productionCheck: { kind: "notice", notice: "checkout-guard" },
+				productionCheckState: {
+					status: "verified",
+					since,
+					lastRunAt: since + 48 * 3600000,
+					runs: 49,
+				},
+			}),
+		);
+		expect(html).toContain('data-state="verified"');
+		expect(html).toContain("notice: checkout-guard");
+		expect(html).toContain("Verified: no hit in 48 h");
+		expect(html).not.toContain("Waits for deploy");
+	});
+
+	test("production check: a return lists the evidence as text and links the follow-up", () => {
+		const html = section(
+			doneCard({
+				productionCheck: { kind: "needsReason", pattern: "push rejected" },
+				productionCheckState: {
+					status: "returned",
+					since,
+					lastRunAt: since + 7200000,
+					runs: 2,
+					hit: {
+						at: since + 7200000,
+						count: 2,
+						evidence: [
+							"proj/t7: push rejected <b>bold</b>",
+							"other/t8: push rejected again",
+						],
+					},
+					followUpId: "t9",
+				},
+			}),
+		);
+		expect(html).toContain('data-state="returned"');
+		expect(html).toContain("Returned: 2 hits");
+		// Evidence is untrusted board text: markup in it renders as text, never as HTML.
+		expect(html).toContain(
+			"<li>proj/t7: push rejected &lt;b&gt;bold&lt;/b&gt;</li>",
+		);
+		expect(html).not.toContain("<b>bold</b>");
+		expect(html).toContain("<li>other/t8: push rejected again</li>");
+		expect(html).toContain('href="/projects/proj/tasks/t9"');
+		expect(html).toContain(">t9</a>");
+	});
+
+	test("production check: a P1 card without a check shows the hint", () => {
+		const html = section(doneCard({ priority: "P1" }));
+		expect(html).toContain('data-state="hint"');
+		expect(html).toContain(
+			"P0 and P1 fix cards should carry a production check (docs/specs/production-check.md).",
+		);
+	});
+
+	test("production check: a P3 card without a check has no section", () => {
+		expect(section(doneCard({ priority: "P3" }))).toBeNull();
 	});
 });
 
