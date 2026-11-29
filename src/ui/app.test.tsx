@@ -12893,6 +12893,209 @@ describe("ProjectBoard PR-mode suggestion action", () => {
 	});
 });
 
+describe("ProjectBoard main hold advisory", () => {
+	const { window } = installBrowserGlobals([
+		"HTMLElement",
+		"HTMLInputElement",
+		"requestAnimationFrame",
+		"cancelAnimationFrame",
+	]);
+	void window;
+	const holdProject = (over: Record<string, unknown>): ProjectView =>
+		({
+			name: "proj",
+			hasRules: true,
+			github: null,
+			gitless: false,
+			dirty: false,
+			mainBranch: null,
+			mainUnpushed: false,
+			target: "origin/main",
+			archReview: null,
+			latestRelease: null,
+			latestImage: null,
+			doneTotal: 0,
+			settings: { setupChecklist: false },
+			sessionsDir: "/tmp/s",
+			mainHold: null,
+			...over,
+		}) as unknown as ProjectView;
+
+	const renderBoard = (project: ProjectView): string => {
+		const tasks = [cardFixture({ id: "t1", title: "Fix bug" })];
+		return renderToStaticMarkup(
+			<ProjectBoard
+				project={project}
+				tasks={tasks}
+				cardIndex={buildCardIndex(tasks)}
+				open={() => {}}
+				seenAnswers={new Set()}
+				seenDoneSince={0}
+				compose={() => {}}
+				composeDraft={() => {}}
+				act={async () => true}
+				onNotice={() => {}}
+				draining={false}
+			/>,
+		);
+	};
+
+	test("a latched main hold renders the advisory with the Trust this tip button", () => {
+		const html = renderBoard(
+			holdProject({
+				mainHold: { tip: "abc1234def5678", at: 1730000000000 },
+			}),
+		);
+		expect(html).toContain("Main holds at <code>abc1234</code>");
+		expect(html).toContain("Merges of this project wait.");
+		expect(html).toContain("Trust this tip");
+	});
+
+	test("no main hold renders neither the advisory nor the button", () => {
+		const html = renderBoard(holdProject({}));
+		expect(html).not.toContain("Main holds at");
+		expect(html).not.toContain("Trust this tip");
+	});
+
+	test("Trust this tip posts the latched tip to the main-trust endpoint", async () => {
+		const posts: { url: string; body: unknown }[] = [];
+		const { restore } = stubFetch(async (url, init) => {
+			if (String(url).endsWith("/api/projects/proj/main-trust")) {
+				posts.push({
+					url: String(url),
+					body: JSON.parse(String(init?.body ?? "{}")),
+				});
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			}
+			return new Response("{}", { status: 404 });
+		});
+		const tasks = [cardFixture({ id: "t1", title: "Fix bug" })];
+		const { container, unmount } = await mount(
+			<ProjectBoard
+				project={holdProject({
+					mainHold: { tip: "abc1234def5678", at: 1730000000000 },
+				})}
+				tasks={tasks}
+				cardIndex={buildCardIndex(tasks)}
+				open={() => {}}
+				seenAnswers={new Set()}
+				seenDoneSince={0}
+				compose={() => {}}
+				composeDraft={() => {}}
+				act={async (fn) => {
+					await fn();
+					return true;
+				}}
+				onNotice={() => {}}
+				draining={false}
+			/>,
+		);
+		try {
+			const btn = Array.from(container.querySelectorAll("button")).find(
+				(b) => b.textContent === "Trust this tip",
+			);
+			if (btn === undefined) throw new Error("no Trust this tip button");
+			await act(async () => {
+				onClickOf(btn)({});
+			});
+			await act(async () => {});
+			const post = posts.at(-1);
+			expect(post?.url).toContain("/api/projects/proj/main-trust");
+			expect(post?.body).toEqual({ tip: "abc1234def5678" });
+		} finally {
+			restore();
+			await unmount();
+		}
+	});
+});
+
+describe("Drawer main hold ask", () => {
+	const { window } = installBrowserGlobals([
+		"HTMLElement",
+		"HTMLInputElement",
+		"requestAnimationFrame",
+		"cancelAnimationFrame",
+	]);
+	void window;
+	const base = drawerBase;
+	const holdReason =
+		'Main moved to abc1234, which is not on the card branch ott/x. The board left main untouched: check the commit, reset the main checkout back, and reply to resume this card. Or accept the tip with the board\'s "Trust this tip" action.';
+	const holdTask = cardFixture({
+		...drawerFields,
+		stage: "in_progress",
+		state: "needs_you",
+		needsReason: holdReason,
+		holdHead: null,
+		// The loaded drawer body feeds these straight to Markdown; null crashes it.
+		summary: "",
+		prompt: "",
+	});
+	const holdProject = {
+		...drawerProject,
+		mainHold: { tip: "abc1234def5678", at: 1730000000000 },
+	} as unknown as ProjectView;
+	const runAct = async (fn: () => Promise<void>): Promise<boolean> => {
+		try {
+			await fn();
+			return true;
+		} catch {
+			return false;
+		}
+	};
+
+	test("a main-guard park under a latched hold renders the trust button and posts the tip", async () => {
+		const posts: { url: string; body: unknown }[] = [];
+		const { restore } = stubFetch(async (url, init) => {
+			if (String(url).endsWith("/api/projects/proj/main-trust")) {
+				posts.push({
+					url: String(url),
+					body: JSON.parse(String(init?.body ?? "{}")),
+				});
+				return new Response("{}", { status: 200 });
+			}
+			// The detail fetch serves the row back loaded (OTTR-965).
+			if (String(url).endsWith("/tasks/t1"))
+				return new Response(JSON.stringify({ ...holdTask, turns: [] }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				});
+			return new Response("{}", { status: 404 });
+		});
+		const { container, unmount } = await mount(
+			<Drawer {...base} act={runAct} project={holdProject} task={holdTask} />,
+		);
+		try {
+			await act(async () => {});
+			const btn = Array.from(container.querySelectorAll("button")).find(
+				(b) => b.textContent === "Trust this tip",
+			);
+			if (btn === undefined) throw new Error("no Trust this tip button");
+			// A main-guard park carries no holdHead: the bar shows the trust action,
+			// never the merge approve button.
+			expect(container.textContent).not.toContain("Approve merge");
+			await act(async () => {
+				onClickOf(btn)({});
+			});
+			await act(async () => {});
+			const post = posts.at(-1);
+			expect(post?.url).toContain("/api/projects/proj/main-trust");
+			expect(post?.body).toEqual({ tip: "abc1234def5678" });
+		} finally {
+			restore();
+			await unmount();
+		}
+	});
+
+	test("the same park without a latched hold renders no trust button", () => {
+		const html = renderToStaticMarkup(
+			<Drawer {...base} project={drawerProject} task={holdTask} />,
+		);
+		// The ask text itself names the action; the button is the only element that
+		// carries the bar's title.
+		expect(html).not.toContain('title="Accepts the latched main tip');
+	});
+});
+
 describe("AddProjectModal board GitHub token reuse", () => {
 	const { window } = installBrowserGlobals([
 		"localStorage",

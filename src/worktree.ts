@@ -2109,10 +2109,12 @@ async function serverFastForward(
  * HEAD still holds the rejected head, so `head` lands the rebased tip instead. */
 export type MergePushOptions = { head?: string };
 
-/** Result of serverMergePush and its helpers. */
+/** Result of serverMergePush and its helpers. `tip` on a landed result names the
+ * exact commit the operation published to origin (OTTR-1375): the caller's
+ * receipt record reads it instead of a later ref read. */
 type MergePushResult =
 	| { status: "skipped" }
-	| { status: "pushed"; output: string }
+	| { status: "pushed"; output: string; tip?: string }
 	| { status: "failed"; error: string; output?: string }
 	| { status: "rejected"; error: string; output?: string };
 
@@ -2140,7 +2142,7 @@ async function lockRefAlreadyLanded(
 	branch: string,
 	originUrl: string,
 	local: string,
-): Promise<MergePushResult | null> {
+): Promise<(MergePushResult & { tip?: string }) | null> {
 	const fetchError = await fetchOriginBranch(mainPath, branch, originUrl);
 	if (fetchError !== null) return null;
 	const tip = await git(
@@ -2162,6 +2164,9 @@ async function lockRefAlreadyLanded(
 	await recordLandedPush(mainPath, branch, remoteTip);
 	return {
 		status: "pushed",
+		// OTTR-1375: the board fetched and verified origin's tip itself; the fetch's
+		// own tracking-ref update is the receipt's proof, not a later ref read.
+		tip: remoteTip,
 		output: `${PUSH_LANDED_BEFORE_ATTEMPT}: the remote ref moved while the push ran ("cannot lock ref"), and the fetched ${branch} already contains the pushed head ${local}`,
 	};
 }
@@ -2250,7 +2255,7 @@ export async function serverMergePush(
 	opts: MergePushOptions = {},
 ): Promise<
 	| { status: "skipped" }
-	| { status: "pushed"; output: string }
+	| { status: "pushed"; output: string; tip?: string }
 	| { status: "failed"; error: string; output?: string }
 	| { status: "rejected"; error: string; output?: string }
 > {
@@ -2327,9 +2332,14 @@ export async function serverMergePush(
 		// derivation came from origin/HEAD loses nothing), so origin/<branch> stays the
 		// resolved target after "Push to origin".
 		await recordLandedPush(mainPath, branch, local);
+		// OTTR-1375: the landed push is the receipt for the published tip, also when the
+		// fast-forward above was a no-op because the merge agent had already moved the
+		// local target (a project whose AGENTS.md keeps the agent-side merge).
+		onTargetUpdate?.(local);
 		const pushOut = `${r.stdout}${r.stderr}`.trim();
 		return {
 			status: "pushed",
+			tip: local,
 			output: ffOutput === "" ? pushOut : `${ffOutput}\n${pushOut}`.trim(),
 		};
 	}
@@ -2355,7 +2365,12 @@ export async function serverMergePush(
 			pinnedUrl,
 			local,
 		);
-		if (landed !== null) return landed;
+		if (landed !== null) {
+			// OTTR-1375: the fetched-and-verified tip is the receipt for this
+			// operation too — the board wrote the tracking ref itself.
+			onTargetUpdate?.(landed.tip ?? local);
+			return landed;
+		}
 	}
 	return { status: "failed", error, output };
 }

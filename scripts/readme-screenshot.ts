@@ -84,6 +84,9 @@ const chrome = Bun.spawn(
 		// sandbox needs user namespaces, which some hosts deny to non-root users
 		// (Ubuntu 23.10+ AppArmor), so the flag is unconditional.
 		"--no-sandbox",
+		// A host whose crashpad database path is unwritable dies before the
+		// DevTools socket opens; the flag keeps the proof shot runnable there.
+		`--crash-databases-dir-parent=${userDir}`,
 		"about:blank",
 	],
 	{
@@ -91,8 +94,12 @@ const chrome = Bun.spawn(
 		stderr: "pipe",
 		// Chrome's crashpad needs a writable HOME and XDG dirs; the host's may be
 		// read-only for the board user, so pin them into the throwaway profile dir.
+		// Chrome builds its singleton socket from TMPDIR: a long run-home path
+		// overflows the unix socket name (process_singleton_posix.cc), so the
+		// browser's temp dir stays in short real /tmp.
 		env: {
 			...process.env,
+			TMPDIR: "/tmp",
 			HOME: userDir,
 			XDG_CONFIG_HOME: join(userDir, ".config"),
 			XDG_CACHE_HOME: join(userDir, ".cache"),

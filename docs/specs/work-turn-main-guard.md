@@ -73,6 +73,111 @@ main checkout from work turns; the operator reset main by hand both times.
   same commit. A later checkout HEAD or branch read cannot create an ownership
   record.
 
+## A merge turn's own fast-forward is not a violation (OTTR-1375)
+
+On 2026-11-29 the agent-data merge turn of AGEN-183 fast-forwarded that project's
+main checkout itself (`git merge --ff-only`, as its AGENTS.md tells it) while the
+work turn of AGEN-168 ran. The work settle saw the move, had no receipt for it,
+and latched the pushed tip. The latch's only release was "main moved off the
+latched tip", so a correct, pushed commit held every later merge for about ten
+hours until the operator rewound main by hand.
+
+Rule: a move of main during a work turn is not a violation when the new tip is at
+or before the project's trusted-tip receipt (below), or when the board's own
+in-memory receipt names it exactly. A work turn's own move still latches: a move
+past the receipt tip is a violation as before.
+
+### The trusted-tip receipt
+
+One record per project: the settings kv row `main-receipt`, JSON
+`{tip, branch, at, by?}` (`by` is `"operator"` on the Trust action, absent on a
+board write). It names the exact commit and branch of the last tip the board's
+own merge machinery landed:
+
+- `serverFastForward` reports the pinned commit it applied or verified (the
+  no-op "the target already holds the head" case included — the case where the
+  merge agent still merges per its project's AGENTS.md).
+- A landed push reports the exact local tip it published (`serverMergePush`
+  fires its `onTargetUpdate` callback on the pushed path and on the
+  landed-before-attempt path, and returns the tip as `result.tip`).
+- The operator's "Trust this tip" action writes the tip it accepted.
+
+A raw read of `refs/remotes/origin/<branch>` is never the record: the agent can
+rewrite refs in the worker-writable common gitdir (a planted fetch refspec), so
+a fresh tracking-ref read proves nothing. The receipt is written only by the
+store queue from the board's own operation results, and the agent cannot write
+it. Exemption compares with ancestry against the receipt tip, never with a new
+ref read.
+
+The merge settle persists the receipt in `recordMainBase` next to the card's
+`main_base` row, so it survives a restart like the row does. The in-memory
+`boardPushedHeads` exact receipts stay the first discount; the receipt kv adds
+the restart-surviving, ancestor-or-equal discount.
+
+### The verdict and release rule
+
+- Work settle (`applyMainGuard`): a moved tip at or before the receipt tip (same
+  branch) is "none" — no reset, no latch. The receipt check runs before the
+  on-card reset: a receipt-covered tip is never rewound.
+- Merge claim: while the latch holds, a live tip at or before the receipt tip
+  clears the latch (the server published that state) and the claim proceeds.
+  The claim's base compare discounts the receipt the same way.
+- Active merge (`serverPush`): the same release replaces the refusal, so a
+  latched state that origin already holds can push.
+- A tip past the receipt tip stays a violation everywhere: the exemption is
+  ancestor-or-equal only.
+
+### The hold question names the mover
+
+When the settle latches a stray tip, the board scans the project's turn rows
+(`openOrRecentTurns(runStartedAt)`) for a merge turn (`kind === "merge"`) whose
+window `[startedAt, endedAt or now]` overlaps the guard window
+`[runStartedAt, now]`, the settling turn excluded. When one exists, the latch
+record carries `by` (the card id) and the ask names it; when none exists, the
+ask stays unnamed. The held-merge ask reads `by` from the latch record. No park
+reason is ever parsed: `by` travels in the kv record.
+
+### Trust this tip
+
+The operator clears a hold without a rewind:
+
+- The project view carries the latch (`ProjectView.mainHold`) on `/api/state`,
+  so the project advisories strip shows it while it stands.
+- The board action `POST /api/projects/:project/main-trust` with `{tip}`:
+  refuses with 409 when no latch stands, when the latch names another tip, or
+  when main no longer sits exactly at that tip. On success it writes the
+  receipt (`by: "operator"`), clears the latch for exactly that tip, appends
+  one log line to every parked card of the project whose park reason is the
+  hold ask, and returns the fresh project view. Queued merges proceed at the
+  next claim: the receipt exemption covers the live tip, and the claim's base
+  compare discounts it, so no card's recorded base needs a rewrite.
+- The card drawer shows the same action on a card parked with the hold ask when
+  `ProjectView.mainHold` stands. The drawer gates the button on the state field
+  and the ask prefix, never on parsed park reasons; the route re-validates the
+  tip, so a stale button can only get a 409.
+
+### The board report wait reason
+
+A queued merge that the latch denies reads the hold in the board report instead
+of "queued with no hold found": `/api/state` ships `mainHold` on the project
+view, `queuedHolds` in the check-ottr-board report adds a `main hold at <tip>`
+note while it stands, and the skill's verdict table names it.
+
+### Wording (board copy, not src/prompts.ts)
+
+No `src/prompts.ts` change: the main-guard asks live in `src/turn.ts` and no
+agent-facing prompt changes. Added board copy:
+
+- Ask, mover known, inserted after the first sentence of the settle ask:
+  `A merge turn of card <id> ran in this window and may have moved main.`
+- Held-merge ask, mover known, inserted after the first sentence:
+  `(card <id> moved it)`
+- Project advisory: `Main holds at <code><tip></code>: a work turn moved main
+  and the tip is not resolved. Merges of this project wait.` with the
+  `Trust this tip` button.
+- Drawer button title: `Accepts the latched main tip and lifts the hold; the
+  queued merges start at the next tick.`
+
 ## Receipt invariant
 
 The bug class is **TOCTOU provenance laundering**: code treats a later observation
@@ -176,6 +281,16 @@ settings row is ever deleted). Park reasons are display text only.
     A foreign main move during the fetch refuses recovery. No merge gate or retry
     push runs, and the work guard holds the foreign tip.
 19. A missing merge receipt refuses recovery without a ref update.
+20. Sequence (real git repos, real store, fails before the change): a merge turn
+    fast-forwards main while a work turn of another card runs; the work settle
+    does not latch, and the next merge starts.
+21. A work turn's own stray move past the receipt tip still latches, with the
+    receipt present.
+22. Trust this tip: the latch clears for that commit only; a later foreign move
+    latches again. A tip mismatch and a moved main refuse with 409.
+23. The latch release fires only when the live tip is at or before the receipt
+    tip of the same branch; a descendant of the receipt tip holds.
+24. A queued merge under the latch reads the main hold in the board report.
 
 
 ## Non-goals

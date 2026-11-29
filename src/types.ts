@@ -1417,6 +1417,10 @@ export interface ProjectView {
 	/** OTTR-965: the project's done and cancelled card count. The Done lane's first
 	 * "Show more" derives the hidden count from it before any page fetch. */
 	doneTotal: number;
+	/** OTTR-1375: the work-turn main guard's unresolved hold for this project, else
+	 * null. The advisories strip shows it with the "Trust this tip" action, and a
+	 * queued merge denied by the latch reads it as its wait reason. */
+	mainHold: { tip: string; at: number; by?: string } | null;
 }
 
 export interface TaskView extends Omit<Task, "diffText"> {

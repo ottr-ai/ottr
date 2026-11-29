@@ -477,6 +477,7 @@ import {
 	type FinishKeptOutcome,
 	FORK_HOLD_REASON,
 	isKeptReason,
+	MAIN_ASK_PREFIX,
 	MERGE_HOLD_MISMATCH_REASON,
 	queuedReply,
 	replyPatch,
@@ -6476,6 +6477,8 @@ export async function createApp(deps: AppDeps) {
 			dirty: e.dirty,
 			mainBranch: e.mainBranch,
 			mainUnpushed: e.mainUnpushed,
+			// OTTR-1375: the main guard's unresolved hold; null while none stands.
+			mainHold: await e.store.getMainHold().catch(() => null),
 			github: e.github,
 			vmRunner: vmState.health,
 			githubHostNotice: gheNoticeHost(e.remote, configuredGithubHostname()),
@@ -11061,6 +11064,65 @@ export async function createApp(deps: AppDeps) {
 			await refreshRemote(e);
 		}
 		return json(result);
+	}
+
+	// OTTR-1375: the operator's "Trust this tip" — accept the latched main tip
+	// without a rewind. Writes the receipt, clears the latch for exactly that
+	// commit, records the decision on every parked card that carries the hold ask,
+	// and returns the fresh project view; queued merges start at the next claim.
+	async function handlePOSTProjectsTrustByProject(
+		req: BunRequest<"/api/projects/:project/main-trust">,
+	): Promise<Response> {
+		const e = deps.projects.get(req.params.project);
+		if (!e) return json({ error: "unknown project" }, 404);
+		const parsed = await readJson(req);
+		if ("error" in parsed) return parsed.error;
+		const tip = typeof parsed.body.tip === "string" ? parsed.body.tip : "";
+		if (!/^[0-9a-f]{40}$/.test(tip))
+			return json({ error: "tip must name the latched commit" }, 400);
+		const hold = await e.store.getMainHold().catch(() => null);
+		if (hold === null) return json({ error: "no main hold stands" }, 409);
+		if (hold.tip !== tip)
+			return json(
+				{
+					error: `the hold names ${hold.tip.slice(0, 7)} now; trust that tip instead`,
+				},
+				409,
+			);
+		const branch =
+			e.target !== null && e.target.startsWith("origin/")
+				? e.target.slice("origin/".length)
+				: null;
+		// The action accepts exactly the commit main still sits at: a stale question
+		// (main moved since the latch) refuses instead of blessing the wrong state.
+		if (branch !== null) {
+			const live = await git(
+				["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`],
+				e.path,
+			).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+			const liveTip = live.code === 0 ? live.stdout.trim() : null;
+			if (liveTip !== tip)
+				return json(
+					{
+						error: `main no longer sits at ${tip.slice(0, 7)}; resolve main and answer the hold question instead`,
+					},
+					409,
+				);
+		}
+		await e.store.setMainReceipt(tip, branch ?? "", Date.now(), "operator");
+		await e.store.clearMainHoldTip();
+		const parked = await e.store.listTasks();
+		for (const t of parked) {
+			if (t.cancelledAt !== null || t.stage === "done") continue;
+			if (!t.needsReason?.startsWith(MAIN_ASK_PREFIX)) continue;
+			await appendLog(
+				e.store,
+				t.id,
+				`- operator accepted main tip ${tip.slice(0, 7)} with "Trust this tip"; the main hold lifts`,
+			);
+		}
+		publishSoon();
+		return json(await projectView(e));
 	}
 
 	async function handleDELETEProjectsIconByProject(
@@ -17823,6 +17885,19 @@ export async function createApp(deps: AppDeps) {
 				await api(req, async () => await handlePOSTProjectsPushByProject(req), {
 					costly: true,
 				}),
+		},
+		// OTTR-1375: the operator's "Trust this tip" — accept the latched main tip
+		// without a rewind; the receipt lifts the hold and the queued merges start
+		// at the next claim.
+		"/api/projects/:project/main-trust": {
+			POST: async (req) =>
+				await api(
+					req,
+					async () => await handlePOSTProjectsTrustByProject(req),
+					{
+						costly: true,
+					},
+				),
 		},
 		// The board's Diagrams button: docs/how-it-works.md as committed on the target branch.
 		"/api/projects/:project/how-it-works": {

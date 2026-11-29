@@ -53,6 +53,10 @@ export type Project = {
 	/** The project's configured id handle (src/types.ts taskPrefix): the fact
 	 * the dependency resolver matches, never inferred from card ids. */
 	taskPrefix: string;
+	/** The main guard's hold per project (src/types.ts ProjectView.mainHold):
+	 * the tip `main` waits on and the card that moved it. Absent on older
+	 * servers. */
+	mainHold?: { tip: string; at: number; by?: string } | null;
 };
 
 /** The compact card index the state ships next to tasks: every card
@@ -107,6 +111,10 @@ export type Facts = {
 	/** leadValidationHold's text for this card, computed in report(); null
 	 * when the card is no queued pending sandbox lead (or the scheduler import failed). */
 	leadHold: string | null;
+	/** The project's main hold (ProjectView.mainHold on GET /api/state),
+	 * computed in report() as the note text; null when the project is
+	 * unknown or holds nothing. */
+	mainHold: string | null;
 	depsOpen: string[];
 	drain: boolean;
 	capFull: boolean;
@@ -250,6 +258,7 @@ function queuedHolds(c: Card, f: Facts): string[] {
 		f.hold,
 		f.leadHold,
 		runsMerge && `a merge runs: ${runsMerge.id}`,
+		f.mainHold,
 	].filter((h): h is string => Boolean(h));
 }
 
@@ -700,6 +709,21 @@ export async function report(s: BoardState, now: number): Promise<string> {
 		string,
 		{ count: number; d: ReviewHoldDetail; project: string }
 	>();
+	// The main guard's hold per project (ProjectView.mainHold), one note per
+	// project that every queued card it gates shares. A project without the
+	// field (an older server) reads as no hold.
+	const mainHoldOf = new Map(
+		s.projects.map((p): [string, string | null] => [
+			p.name,
+			p.mainHold
+				? `main hold at ${p.mainHold.tip.slice(0, 7)}${
+						p.mainHold.by !== undefined
+							? ` (card ${p.mainHold.by} moved it)`
+							: ""
+					}`
+				: null,
+		]),
+	);
 	const rows = open
 		.map((c) => {
 			// The complete project set from allCards, shaped for
@@ -735,6 +759,7 @@ export async function report(s: BoardState, now: number): Promise<string> {
 				logAgeS: logAgeSeconds(c, now),
 				hold,
 				leadHold: leadHoldFor(c, leadHoldOf),
+				mainHold: mainHoldOf.get(c.project) ?? null,
 				depsOpen: openDeps(c, byId, prefixOf),
 				drain,
 				capFull: s.maxTotal !== null && running >= s.maxTotal,

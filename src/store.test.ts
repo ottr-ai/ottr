@@ -9304,3 +9304,62 @@ describe("PostgreSQL project discovery", () => {
 		).toEqual([join(dir, "registered")]);
 	});
 });
+
+// OTTR-1375: the main guard's latch record and the trusted-tip receipt round-trip
+// through the settings kv. The cleared state is the JSON null value; a row is never
+// deleted, and getMainHoldTip keeps reading the pre-1375 string shape.
+describe("main hold and receipt records", () => {
+	test("the latch round-trips tip, at and the mover, and clears to null", async () => {
+		const store = await open(join(root, "main-hold-kv"));
+		expect(await store.getMainHoldTip()).toBeNull();
+		expect(await store.getMainHold()).toBeNull();
+		await store.setMainHoldTip("a".repeat(40), 1234);
+		expect(await store.getMainHoldTip()).toBe("a".repeat(40));
+		expect(await store.getMainHold()).toEqual({
+			tip: "a".repeat(40),
+			at: 1234,
+		});
+		await store.setMainHoldTip("b".repeat(40), 5678, "t-183");
+		expect(await store.getMainHold()).toEqual({
+			tip: "b".repeat(40),
+			at: 5678,
+			by: "t-183",
+		});
+		await store.clearMainHoldTip();
+		expect(await store.getMainHoldTip()).toBeNull();
+		expect(await store.getMainHold()).toBeNull();
+	});
+
+	test("a pre-1375 string-shaped latch value still reads", async () => {
+		const store = await open(join(root, "main-hold-legacy"));
+		// The legacy row writer: the settings kv has no public generic setter, so the
+		// pre-1375 shape reaches the private queue the same way the store itself writes.
+		const raw = store as unknown as {
+			db: { run(sql: string, params?: readonly unknown[]): Promise<unknown> };
+		};
+		await raw.db.run(
+			"INSERT INTO settings (key, value) VALUES ('main-hold', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+			[JSON.stringify("c".repeat(40))],
+		);
+		expect(await store.getMainHoldTip()).toBe("c".repeat(40));
+		expect(await store.getMainHold()).toEqual({ tip: "c".repeat(40), at: 0 });
+	});
+
+	test("the receipt round-trips tip, branch, at and the operator mark", async () => {
+		const store = await open(join(root, "main-receipt-kv"));
+		expect(await store.getMainReceipt()).toBeNull();
+		await store.setMainReceipt("d".repeat(40), "main", 99);
+		expect(await store.getMainReceipt()).toEqual({
+			tip: "d".repeat(40),
+			branch: "main",
+			at: 99,
+		});
+		await store.setMainReceipt("e".repeat(40), "main", 100, "operator");
+		expect(await store.getMainReceipt()).toEqual({
+			tip: "e".repeat(40),
+			branch: "main",
+			at: 100,
+			by: "operator",
+		});
+	});
+});

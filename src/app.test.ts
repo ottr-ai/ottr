@@ -16745,6 +16745,152 @@ describe("push-main route (OTTR-531)", () => {
 	});
 });
 
+// OTTR-1375: the operator's "Trust this tip" clears the main hold for exactly the
+// latched commit, records the decision on the parked cards, and refuses a stale
+// question. Real repo, real store; the same mount harness as the push-main describe.
+describe("main-trust route (OTTR-1375)", () => {
+	const run = (dir: string, cmd: string): string =>
+		execSync(cmd, { cwd: dir, stdio: "pipe", env: fixtureGitEnv() })
+			.toString()
+			.trim();
+
+	const setup = async (
+		name: string,
+	): Promise<{
+		dir: string;
+		store: ProjectStore;
+		entry: Entry;
+		projects: Map<string, Entry>;
+		mainTip: string;
+		taskId: string;
+		cleanup: () => void;
+	}> => {
+		const dir = join(root, name);
+		run(root, `git init -q -b main ${dir}`);
+		run(dir, "git config user.email t@t && git config user.name t");
+		writeFileSync(join(dir, "base.txt"), "x");
+		run(dir, "git add base.txt && git commit -qm base");
+		// The stray tip main sits at while the hold stands: the incident's state.
+		run(dir, "git checkout -qb stray");
+		writeFileSync(join(dir, "stray.txt"), "x");
+		run(dir, 'git add stray.txt && git commit -qm "stray work"');
+		const strayTip = run(dir, "git rev-parse stray");
+		run(dir, "git checkout -q main");
+		run(dir, `git update-ref refs/heads/main ${strayTip}`);
+		const store = await ProjectStore.open(dir);
+		const entry: Entry = {
+			path: dir,
+			name,
+			store,
+			target: "origin/main",
+			gitless: false,
+			github: null,
+			protectedTarget: false,
+			remote: null,
+			dirty: false,
+			mainUnpushed: false,
+			mainBranch: "main",
+			latestRelease: null,
+			latestImage: null,
+			archReview: null,
+		};
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+			needsReason: `Main moved to ${strayTip.slice(0, 7)}, which is not on the card branch ott/x. The board left main untouched: check the commit, reset the main checkout back, and reply to resume this card.`,
+		});
+		await store.setMainHoldTip(strayTip, Date.now());
+		return {
+			dir,
+			store,
+			entry,
+			projects: new Map([[name, entry]]),
+			mainTip: strayTip,
+			taskId: task.id,
+			cleanup: () => {
+				rmSync(dir, { recursive: true, force: true });
+			},
+		};
+	};
+
+	test("trusting the latched tip clears the hold, writes the receipt and the card log line", async () => {
+		const s = await setup("p-maintrust");
+		try {
+			const m = await mount({ projects: s.projects });
+			const res = await m.call("/api/projects/p-maintrust/main-trust", {
+				tip: s.mainTip,
+			});
+			expect(res.status).toBe(200);
+			const view = (await res.json()) as { mainHold: unknown };
+			expect(view.mainHold).toBeNull();
+			// The latch cleared; the receipt names the operator's decision.
+			expect(await s.store.getMainHoldTip()).toBeNull();
+			expect(await s.store.getMainReceipt()).toMatchObject({
+				tip: s.mainTip,
+				branch: "main",
+				by: "operator",
+			});
+			// The decision is on the parked card's log, with the commit id.
+			const log = readFileSync(await s.store.logPath(s.taskId), "utf8");
+			expect(log).toContain(`accepted main tip ${s.mainTip.slice(0, 7)}`);
+			// No rewind: main keeps the tip the operator accepted.
+			expect(run(s.dir, "git rev-parse refs/heads/main")).toBe(s.mainTip);
+		} finally {
+			s.cleanup();
+		}
+	});
+
+	test("a tip mismatch, a moved main and a missing hold refuse with 409", async () => {
+		const s = await setup("p-maintrust2");
+		try {
+			const m = await mount({ projects: s.projects });
+			const other = "b".repeat(40);
+			const mismatch = await m.call("/api/projects/p-maintrust2/main-trust", {
+				tip: other,
+			});
+			expect(mismatch.status).toBe(409);
+			expect(await errorOf(mismatch)).toContain("the hold names");
+			// A stale question: main moved off the latched tip after the latch formed.
+			run(s.dir, "git update-ref refs/heads/main HEAD~1");
+			const stale = await m.call("/api/projects/p-maintrust2/main-trust", {
+				tip: s.mainTip,
+			});
+			expect(stale.status).toBe(409);
+			expect(await errorOf(stale)).toContain("no longer sits at");
+			// No hold at all: the store resets the hold row, then the route refuses.
+			await s.store.clearMainHoldTip();
+			const none = await m.call("/api/projects/p-maintrust2/main-trust", {
+				tip: s.mainTip,
+			});
+			expect(none.status).toBe(409);
+			expect(await errorOf(none)).toContain("no main hold stands");
+		} finally {
+			s.cleanup();
+		}
+	});
+
+	test("a bad tip is 400 and an unknown project is 404", async () => {
+		const s = await setup("p-maintrust3");
+		try {
+			const m = await mount({ projects: s.projects });
+			const bad = await m.call("/api/projects/p-maintrust3/main-trust", {
+				tip: "not-a-sha",
+			});
+			expect(bad.status).toBe(400);
+			const none = await m.call("/api/projects/nope/main-trust", {
+				tip: s.mainTip,
+			});
+			expect(none.status).toBe(404);
+			// The hold still stands; nothing was cleared.
+			expect(await s.store.getMainHoldTip()).toBe(s.mainTip);
+		} finally {
+			s.cleanup();
+		}
+	});
+});
+
 // OTTR-605: a project whose origin exists but has no branch for the local main yet (the
 // new-project wizard pointed at an empty repo, the local Initial commit never pushed).
 // The board must show the aspirational origin/main target with mainUnpushed, the button

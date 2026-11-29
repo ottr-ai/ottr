@@ -677,8 +677,10 @@ function localTargetBranch(target: string | null | undefined): string | null {
 
 /** OTTR-1226: every main-guard ask starts with this prefix, so the reasons read alike.
  * The machinery never parses them: the unresolved tip it acts on lives in the project
- * settings kv (getMainHoldTip), which survives replies, cancellations, and restarts. */
-const MAIN_ASK_PREFIX = "Main moved to ";
+ * settings kv (getMainHoldTip), which survives replies, cancellations, and restarts.
+ * Exported for the board's "Trust this tip" surfaces: the route and the drawer gate the
+ * action on the ask prefix plus the state field, and the route re-validates the tip. */
+export const MAIN_ASK_PREFIX = "Main moved to ";
 
 /** OTTR-1226: what the main checkout's target ref did since `base`. "none" when the ref
  * is unreadable, still at `base`, or at `discount` (the head the board's own merge
@@ -698,11 +700,17 @@ async function mainMoveVerdict(
 	base: string,
 	cardBranch: string | null,
 	discounts: readonly (string | null | undefined)[],
+	receipt: { tip: string; branch: string } | null = null,
 ): Promise<MainMoveVerdict> {
 	const now = await ops
 		.targetSha(mainPath, `refs/heads/${branch}`)
 		.catch(() => null);
 	if (now === null || now === base || discounts.includes(now))
+		return { kind: "none" };
+	// OTTR-1375: a tip at or before the trusted receipt is the state the board's
+	// own machinery landed (or the operator accepted) — never a violation, and
+	// never a reset target. The check runs before the on-card reset.
+	if (await receiptCoversTip(ops, mainPath, branch, now, receipt))
 		return { kind: "none" };
 	const onCard =
 		cardBranch !== null &&
@@ -711,15 +719,38 @@ async function mainMoveVerdict(
 	return onCard ? { kind: "card", tip: now } : { kind: "stray", tip: now };
 }
 
+/** OTTR-1375: true when `tip` sits at or before the receipt's tip on the same
+ * branch — a state the board's own merge machinery landed or the operator
+ * accepted. A descendant of the receipt tip stays a violation. */
+async function receiptCoversTip(
+	ops: TurnOps,
+	mainPath: string,
+	branch: string,
+	tip: string,
+	receipt: { tip: string; branch: string } | null,
+): Promise<boolean> {
+	if (receipt === null || receipt.branch !== branch) return false;
+	if (tip === receipt.tip) return true;
+	return await ops
+		.targetContains(mainPath, tip, receipt.tip)
+		.catch(() => false);
+}
+
 /** OTTR-1226: the question a moved main parks on the card: name the moved tip, the card
- * branch, and the recorded base, and ask the user to resolve main, then reply. */
+ * branch, and the recorded base, and ask the user to resolve main, then reply.
+ * OTTR-1375: when the board knows a merge turn ran in the guard window, the ask names
+ * its card (`mover`), so the question points at the likely mover. */
 function mainMovedAsk(
 	tip: string,
 	branch: string | null,
 	base: string,
+	mover?: string | null,
 ): string {
 	const named = branch === null || branch === "" ? "none" : branch;
-	return `${MAIN_ASK_PREFIX}${tip.slice(0, 7)}, which is not on the card branch ${named} (the recorded base is ${base.slice(0, 7)}). The board left main untouched: check the commit, reset the main checkout back to ${base.slice(0, 7)}, and reply to resume this card.`;
+	const by = mover
+		? ` A merge turn of card ${mover} ran in this window and may have moved main.`
+		: "";
+	return `${MAIN_ASK_PREFIX}${tip.slice(0, 7)}, which is not on the card branch ${named} (the recorded base is ${base.slice(0, 7)}).${by} The board left main untouched: check the commit, reset the main checkout back to ${base.slice(0, 7)}, and reply to resume this card. Or accept the tip with the board's "Trust this tip" action.`;
 }
 
 /** OTTR-1226: the question when the reset refused: `git reset --keep` never overwrites
@@ -735,10 +766,16 @@ function mainResetRefusedAsk(
 
 /** OTTR-1226: the hold a queued merge reads while another card's main violation is
  * unresolved. The tip must still match, so a user who reset main lifts the hold on the
- * next claim without touching the parked card. */
-function mainHeldAsk(tip: string, branch: string | null): string {
+ * next claim without touching the parked card. OTTR-1375: the ask names the card the
+ * latch blames when it knows one. */
+function mainHeldAsk(
+	tip: string,
+	branch: string | null,
+	mover?: string | null,
+): string {
 	const named = branch === null || branch === "" ? "none" : branch;
-	return `${MAIN_ASK_PREFIX}${tip.slice(0, 7)}, which is not on the card branch ${named}. The board holds merges until main is resolved: check the commit, reset the main checkout back to a commit you trust, and reply to resume this card.`;
+	const by = mover ? ` (card ${mover} moved it)` : "";
+	return `${MAIN_ASK_PREFIX}${tip.slice(0, 7)}, which is not on the card branch ${named}${by}. The board holds merges until main is resolved: check the commit, reset the main checkout back to a commit you trust, and reply to resume this card. Or accept the tip with the board's "Trust this tip" action.`;
 }
 
 /** OTTR-1226: the question when a turn that started at the latched unresolved tip
@@ -2206,6 +2243,22 @@ function pickLeadMatch(
  * this, so a running card with no live proof beyond it is lost (AGEN-120). */
 const CHECK_MAX_TIME = "1800";
 const CHECK_LIMIT_MS = 30 * 60 * 1000;
+
+/** OTTR-1375: the card whose merge turn ran inside this turn's guard window — the
+ * agent of such a turn may have moved main per its project's AGENTS.md, so the
+ * latch ask names it. Null when no merge turn's window overlaps. The latest
+ * started overlapping merge turn wins. */
+async function mergeMoverInWindow(st: TurnSettle): Promise<string | null> {
+	const start = st.dispatch.runStartedAt;
+	let mover: string | null = null;
+	for (const t of await st.store.openOrRecentTurns(start)) {
+		if (t.kind !== "merge") continue;
+		if (t.id === st.dispatch.turn?.id) continue;
+		const end = t.endedAt ?? Number.POSITIVE_INFINITY;
+		if (t.startedAt <= st.now && end >= start) mover = t.taskId;
+	}
+	return mover;
+}
 
 export function createTurnLoop(
 	projects: Map<string, TurnProject>,
@@ -4961,22 +5014,31 @@ export function createTurnLoop(
 					// replies, cancellations, and restarts; main moving off the latched
 					// tip is the user's resolution and lifts the hold. A live tip that
 					// contains the latched tip is the same unresolved advance, extended:
-					// it holds too (send-back 5).
+					// it holds too (send-back 5). OTTR-1375: a live tip at or before the
+					// trusted receipt is the state the board's own machinery landed (or
+					// the operator accepted) — the hold lifts without a rewind.
 					const latched = await store.getMainHoldTip();
 					if (latched !== null) {
+						const receipt = await store.getMainReceipt().catch(() => null);
 						if (
+							await receiptCoversTip(ops, e.path, claimBranch, tip, receipt)
+						) {
+							await store.clearMainHoldTip();
+						} else if (
 							tip === latched ||
 							(await ops
 								.targetContains(e.path, latched, `refs/heads/${claimBranch}`)
 								.catch(() => false))
 						) {
-							mainHoldReason = mainHeldAsk(tip, pre.branch);
+							const hold = await store.getMainHold();
+							mainHoldReason = mainHeldAsk(tip, pre.branch, hold?.by ?? null);
 							mainHoldBase = pre.mainBase;
 						} else {
 							await store.clearMainHoldTip();
 						}
 					}
 					if (mainHoldReason === null && pre.mainBase !== null) {
+						const receipt = await store.getMainReceipt().catch(() => null);
 						const move = await mainMoveVerdict(
 							ops,
 							e.path,
@@ -4989,6 +5051,7 @@ export function createTurnLoop(
 									.targetSha(e.path, `refs/remotes/origin/${claimBranch}`)
 									.catch(() => null),
 							],
+							receipt,
 						);
 						if (move.kind === "card") {
 							const reset = await ops
@@ -8629,18 +8692,28 @@ export function createTurnLoop(
 			const tip = await ops
 				.targetSha(st.e.path, `refs/heads/${short}`)
 				.catch(() => null);
-			if (
-				tip !== null &&
-				(tip === latched ||
+			if (tip !== null) {
+				// OTTR-1375: a live tip at or before the trusted receipt is the state
+				// the board's own machinery landed (or the operator accepted) — the
+				// hold lifts and this push proceeds.
+				const receipt = await st.store.getMainReceipt().catch(() => null);
+				if (await receiptCoversTip(ops, st.e.path, short, tip, receipt))
+					await st.store.clearMainHoldTip();
+				else if (
+					tip === latched ||
 					(await ops
 						.targetContains(st.e.path, latched, `refs/heads/${short}`)
-						.catch(() => false)))
-			) {
-				await st.log(`! ${mainHeldAsk(latched, st.task.branch)}`);
-				return {
-					status: "failed" as const,
-					error: `main sits at or beyond the latched unresolved tip ${latched.slice(0, 7)}; resolve main before this merge can push`,
-				};
+						.catch(() => false))
+				) {
+					const hold = await st.store.getMainHold();
+					await st.log(
+						`! ${mainHeldAsk(latched, st.task.branch, hold?.by ?? null)}`,
+					);
+					return {
+						status: "failed" as const,
+						error: `main sits at or beyond the latched unresolved tip ${latched.slice(0, 7)}; resolve main before this merge can push`,
+					};
+				}
 			}
 		}
 		if (st.result.outcome?.status === "integrated")
@@ -10558,14 +10631,22 @@ export function createTurnLoop(
 	}
 
 	/** Preserve the operation's result across a restart without adopting a later
-	 * ref value from a concurrent work turn or a foreign detached checkout. */
+	 * ref value from a concurrent work turn or a foreign detached checkout.
+	 * OTTR-1375: the receipt rides the same persist, so the guard's exemption
+	 * survives a restart like the card's base row does. */
 	async function recordMainBase(st: TurnSettle): Promise<void> {
-		if (st.kind === "merge" && st.mainTip !== null)
+		if (st.kind === "merge" && st.mainTip !== null) {
 			await st.store.updateTask(st.id, { mainBase: st.mainTip });
+			const branch = localTargetBranch(st.header.target);
+			if (branch !== null)
+				await st.store.setMainReceipt(st.mainTip, branch, Date.now());
+		}
 	}
 
 	/** The main guard restores an on-card move or holds an unexplained move.
-	 * An active merge exempts only its operation receipt, not its mutable branch. */
+	 * An active merge exempts only its operation receipt, not its mutable branch.
+	 * OTTR-1375: the trusted-tip receipt exempts its own state, and the latch ask
+	 * names the merge card whose turn ran in the window when one did. */
 	async function applyMainGuard(st: TurnSettle): Promise<string | null> {
 		if (st.mx.mainBefore === null) return null;
 		const branch = localTargetBranch(st.header.target);
@@ -10574,6 +10655,7 @@ export function createTurnLoop(
 			? (st.task.branch ?? null)
 			: st.loc.branch;
 		const base = st.mx.mainBefore;
+		const receipt = await st.store.getMainReceipt().catch(() => null);
 		const move = await mainMoveVerdict(
 			ops,
 			st.e.path,
@@ -10581,6 +10663,7 @@ export function createTurnLoop(
 			base,
 			cardBranch,
 			[boardPushedHeads.get(st.name)],
+			receipt,
 		);
 		if (move.kind === "none") return null;
 		// OTTR-1226 send-back 5: when the turn started while the hold latched the live
@@ -10605,8 +10688,9 @@ export function createTurnLoop(
 			await st.store.setMainHoldTip(move.tip, Date.now());
 			return mainResetRefusedAsk(move.tip, cardBranch, base);
 		}
-		await st.store.setMainHoldTip(move.tip, Date.now());
-		return mainMovedAsk(move.tip, cardBranch, base);
+		const mover = await mergeMoverInWindow(st);
+		await st.store.setMainHoldTip(move.tip, Date.now(), mover ?? undefined);
+		return mainMovedAsk(move.tip, cardBranch, base, mover);
 	}
 
 	async function stabilizeNext(

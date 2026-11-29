@@ -15,6 +15,7 @@ const facts: Facts = {
 	logAgeS: null,
 	hold: null,
 	leadHold: null,
+	mainHold: null,
 	depsOpen: [],
 	drain: false,
 	capFull: false,
@@ -54,6 +55,31 @@ describe("verdict waitsValidation", () => {
 		expect(verdict(card({ followUpOf: "r1" }), facts)).toEqual({
 			verdict: "check",
 			note: "queued with no hold found",
+		});
+	});
+
+	test("a queued card behind the main hold reads OK with the hold note", () => {
+		expect(
+			verdict(card({ followUpOf: "r1" }), {
+				...facts,
+				mainHold: "main hold at abc1234",
+			}),
+		).toEqual({
+			verdict: "OK",
+			note: "main hold at abc1234",
+		});
+	});
+
+	test("the main hold joins the other holds in the note", () => {
+		expect(
+			verdict(card({ followUpOf: "r1" }), {
+				...facts,
+				drain: true,
+				mainHold: "main hold at abc1234 (card t9 moved it)",
+			}),
+		).toEqual({
+			verdict: "OK",
+			note: "drain; main hold at abc1234 (card t9 moved it)",
 		});
 	});
 });

@@ -3764,6 +3764,16 @@ export class ProjectStore {
 	 * value written by clearMainHoldTip — a settings row is never deleted.
 	 * docs/specs/work-turn-main-guard.md. */
 	async getMainHoldTip(): Promise<string | null> {
+		return (await this.getMainHold())?.tip ?? null;
+	}
+
+	/** OTTR-1375: the full latch record the asks read. `by` names the card whose
+	 * merge turn the board blames for the move, when it knows one. */
+	async getMainHold(): Promise<{
+		tip: string;
+		at: number;
+		by?: string;
+	} | null> {
 		return this.queue.run(async () => {
 			const row = await this.db
 				.query<{ value: string }, []>(
@@ -3772,24 +3782,31 @@ export class ProjectStore {
 				.get();
 			if (row === null) return null;
 			const parsed: unknown = JSON.parse(row.value);
-			if (typeof parsed === "string" && parsed !== "") return parsed;
+			if (typeof parsed === "string" && parsed !== "")
+				return { tip: parsed, at: 0 };
 			if (
 				typeof parsed === "object" &&
 				parsed !== null &&
 				"tip" in parsed &&
 				typeof parsed.tip === "string" &&
 				parsed.tip !== ""
-			)
-				return parsed.tip;
+			) {
+				const r = parsed as { tip: string; at?: unknown; by?: unknown };
+				return {
+					tip: r.tip,
+					at: typeof r.at === "number" ? r.at : 0,
+					...(typeof r.by === "string" && r.by !== "" ? { by: r.by } : {}),
+				};
+			}
 			return null;
 		});
 	}
 
-	async setMainHoldTip(tip: string, at: number): Promise<void> {
+	async setMainHoldTip(tip: string, at: number, by?: string): Promise<void> {
 		return this.queue.run(async () => {
 			await this.db.run(
 				"INSERT INTO settings (key, value) VALUES ('main-hold', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-				[JSON.stringify({ tip, at })],
+				[JSON.stringify({ tip, at, ...(by !== undefined ? { by } : {}) })],
 			);
 		});
 	}
@@ -3799,6 +3816,74 @@ export class ProjectStore {
 			await this.db.run(
 				"INSERT INTO settings (key, value) VALUES ('main-hold', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 				["null"],
+			);
+		});
+	}
+
+	/** OTTR-1375: the trusted-tip receipt — the exact commit and branch of the last
+	 * tip the board's own merge machinery landed, or the tip the operator accepted
+	 * with "Trust this tip" (`by: "operator"`). A moved main tip at or before
+	 * `tip` on `branch` is not a violation. The agent cannot write this row: the
+	 * worker-writable gitdir holds no settings. Null while the board never landed
+	 * a tip and no operator trusted one. */
+	async getMainReceipt(): Promise<{
+		tip: string;
+		branch: string;
+		at: number;
+		by?: string;
+	} | null> {
+		return this.queue.run(async () => {
+			const row = await this.db
+				.query<{ value: string }, []>(
+					"SELECT value FROM settings WHERE key = 'main-receipt'",
+				)
+				.get();
+			if (row === null) return null;
+			const parsed: unknown = JSON.parse(row.value);
+			if (
+				typeof parsed === "object" &&
+				parsed !== null &&
+				"tip" in parsed &&
+				"branch" in parsed &&
+				typeof parsed.tip === "string" &&
+				parsed.tip !== "" &&
+				typeof parsed.branch === "string" &&
+				parsed.branch !== ""
+			) {
+				const r = parsed as {
+					tip: string;
+					branch: string;
+					at?: unknown;
+					by?: unknown;
+				};
+				return {
+					tip: r.tip,
+					branch: r.branch,
+					at: typeof r.at === "number" ? r.at : 0,
+					...(typeof r.by === "string" && r.by !== "" ? { by: r.by } : {}),
+				};
+			}
+			return null;
+		});
+	}
+
+	async setMainReceipt(
+		tip: string,
+		branch: string,
+		at: number,
+		by?: string,
+	): Promise<void> {
+		return this.queue.run(async () => {
+			await this.db.run(
+				"INSERT INTO settings (key, value) VALUES ('main-receipt', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+				[
+					JSON.stringify({
+						tip,
+						branch,
+						at,
+						...(by !== undefined ? { by } : {}),
+					}),
+				],
 			);
 		});
 	}

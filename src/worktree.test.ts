@@ -272,6 +272,94 @@ describe("serverMergePush", () => {
 		}
 	});
 
+	// OTTR-1375: the landed push is the receipt for the published tip, so the main
+	// guard can exempt a merge agent's own fast-forward. The receipt names the exact
+	// commit the operation published, never a later ref read.
+	test("a landed push reports the published tip as the receipt", async () => {
+		const f = fixture();
+		try {
+			const seen: string[] = [];
+			const r = await serverMergePush(
+				f.main,
+				f.wt,
+				"origin/main",
+				"ott/x",
+				null,
+				f.bare,
+				false,
+				(tip) => seen.push(tip),
+			);
+			if (r.status !== "pushed")
+				throw new Error(
+					`push failed: ${r.status} ${"error" in r ? r.error : ""}`,
+				);
+			const local = run(f.main, "rev-parse", "refs/heads/main");
+			expect(r.tip).toBe(local);
+			expect(seen).toEqual([local]);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a merge agent's own fast-forward (target already at the head) still reports the receipt", async () => {
+		const f = fixture(); // mergeIt: the agent's ff-only already landed the work tip
+		try {
+			const seen: string[] = [];
+			const r = await serverMergePush(
+				f.main,
+				f.wt,
+				"origin/main",
+				"ott/x",
+				null,
+				f.bare,
+				true,
+				(tip) => seen.push(tip),
+			);
+			if (r.status !== "pushed")
+				throw new Error(
+					`push failed: ${r.status} ${"error" in r ? r.error : ""}`,
+				);
+			const head = run(f.wt, "rev-parse", "HEAD");
+			expect(r.tip).toBe(head);
+			// The fast-forward verification fires once, the landed push with the same tip.
+			expect(seen).toEqual([head, head]);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a merge agent that removed the worktree and branch still reports the pushed tip", async () => {
+		// The agent-data shape (OTTR-1375): the merge agent fast-forwards main itself,
+		// removes the worktree link and the task branch, then reports. The integration
+		// head is null, so the fast-forward early-returns; the landed push is the
+		// receipt — the exact tip the board published to origin.
+		const f = fixture();
+		try {
+			run(f.main, "worktree", "remove", "--force", f.wt);
+			run(f.main, "branch", "-D", "ott/x");
+			const seen: string[] = [];
+			const r = await serverMergePush(
+				f.main,
+				f.wt,
+				"origin/main",
+				"ott/x",
+				null,
+				f.bare,
+				true,
+				(tip) => seen.push(tip),
+			);
+			if (r.status !== "pushed")
+				throw new Error(
+					`push failed: ${r.status} ${"error" in r ? r.error : ""}`,
+				);
+			const local = run(f.main, "rev-parse", "refs/heads/main");
+			expect(r.tip).toBe(local);
+			expect(seen).toEqual([local]);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	});
+
 	test("a local target moved past the integration head refuses to publish the extra commits", async () => {
 		// OTTR-1039 (validation #OTTR-1232): the ancestry proof (the task head is an
 		// ancestor of the local target) does not bind the pushed commit set. A worker
@@ -393,7 +481,9 @@ describe("serverMergePush", () => {
 			).toBe("pushed");
 			expect(run(f.main, "rev-parse", "refs/heads/main")).toBe(workTip);
 			expect(run(f.bare, "rev-parse", "main")).toBe(workTip);
-			expect(updates).toEqual([workTip]);
+			// OTTR-1375: the fast-forward reports its head and the landed push reports
+			// the same tip again — both receipts name the exact published commit.
+			expect(updates).toEqual([workTip, workTip]);
 			// No hook fired: the fast-forward ran under git()'s argv pins.
 			expect(existsSync(marker)).toBe(false);
 			// Control: plain shell git in the same gitdir does run the hooks, so the

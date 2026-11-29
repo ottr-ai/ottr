@@ -4679,6 +4679,7 @@ function ProjectAdvisories(p: {
 	q: string;
 	shown: readonly TaskCard[];
 	pushMain: () => Promise<boolean>;
+	trustMain: () => Promise<boolean>;
 	saveCheck: (patchBody: Record<string, unknown>) => Promise<boolean>;
 	interview: (path: string, body: Record<string, unknown>) => Promise<boolean>;
 	/** Creates the git repository (POST /init); no interview verdict to report since
@@ -4712,6 +4713,15 @@ function ProjectAdvisories(p: {
 					Local {short} has commits origin lacks. Merges wait until it reaches
 					origin.
 					<BusyButton run={p.pushMain}>Push to origin</BusyButton>
+				</p>
+			)}
+			{project.mainHold != null && (
+				<p className="advisory">
+					<Icon name="info" size={14} />
+					Main holds at <code>{project.mainHold.tip.slice(0, 7)}</code>: a work
+					turn moved main and the tip is not resolved. Merges of this project
+					wait.
+					<BusyButton run={p.trustMain}>Trust this tip</BusyButton>
 				</p>
 			)}
 			{project.prModeSuggestion && (
@@ -5077,6 +5087,19 @@ export function ProjectBoard({
 				{},
 			);
 		});
+	/** One main-trust endpoint call (OTTR-1375): accepts the latched tip, so the
+	 *  unresolved main hold lifts. Only the hold surfaces call it, so the tip is
+	 *  present; without a hold it refuses without a request, so no empty tip posts. */
+	const trustMain = (): Promise<boolean> => {
+		const tip = project.mainHold?.tip;
+		if (tip === undefined) return Promise.resolve(false);
+		return act(async () => {
+			await post(
+				`/api/projects/${encodeURIComponent(project.name)}/main-trust`,
+				{ tip },
+			);
+		});
+	};
 	/** One project interview endpoint call; its verdict becomes a board notice. */
 	const interview = (path: string, body: Record<string, unknown>) =>
 		act(async () => {
@@ -5383,6 +5406,7 @@ export function ProjectBoard({
 				q={q}
 				shown={shown}
 				pushMain={pushMain}
+				trustMain={trustMain}
 				saveCheck={saveCheck}
 				interview={interview}
 				initGit={initGit}
@@ -13533,21 +13557,43 @@ function DrawerDepends(p: {
 	);
 }
 
+/** MAIN_ASK_PREFIX (src/turn.ts): the work-turn main guard parks a card with a
+ *  reason that starts with this literal. The UI keeps the string local — it never
+ *  imports server code. */
+const MAIN_ASK_PREFIX = "Main moved to ";
+
 /** Drawer HoldBar section: extracted verbatim from the drawer body. */
 function DrawerHoldBar(p: {
 	task: TaskView;
 	askedNow: boolean;
 	diffFiles: NonNullable<TaskView["diffFiles"]>;
 	sendReply: (text: string, draft?: boolean) => Promise<boolean>;
+	project: ProjectView;
+	trustMain: () => Promise<boolean>;
 }) {
-	const { task, askedNow, diffFiles, sendReply } = p;
+	const { task, askedNow, diffFiles, sendReply, project } = p;
+	// OTTR-1375: a work card the main guard parked (reason starts with MAIN_ASK_PREFIX
+	// — src/turn.ts; the string stays local because the UI never imports server code)
+	// carries no holdHead, so the bar's merge gate misses it. While the project's hold
+	// still latches, the bar renders with the trust action: accepting the tip lifts the
+	// hold without a reply.
+	const mainHoldAsk =
+		task.state === "needs_you" &&
+		!askedNow &&
+		task.needsReason !== null &&
+		task.needsReason.startsWith(MAIN_ASK_PREFIX) &&
+		project.mainHold != null;
 	return (
 		<>
 			{" "}
 			{/* A parked merge hold (update, fork, mismatch) approves by reply; the fixed bar
 					    carries the hold message's actions and pins to the drawer's bottom edge while
-					    the report scrolls. The server still gates the approval. */}
-			{task.state === "needs_you" && task.holdHead !== null && !askedNow && (
+					    the report scrolls. The server still gates the approval. A main-guard park
+					    (mainHoldAsk) renders the same bar with only the trust action. */}
+			{(mainHoldAsk ||
+				(task.state === "needs_you" &&
+					task.holdHead !== null &&
+					!askedNow)) && (
 				<div className="hold-actions">
 					{/* The summary is the ready report an update card parks on; it always
 								    exists, so the button rides the bar's first paint. Before the fetch
@@ -13582,14 +13628,26 @@ function DrawerHoldBar(p: {
 								Read the diff
 							</button>
 						)}
-					<BusyButton
-						className="primary"
-						title="Sends the approving reply, so the parked merge can land"
-						run={() => sendReply(APPROVE_REPLY)}
-					>
-						<Icon name="check" />
-						Approve merge
-					</BusyButton>
+					{mainHoldAsk && (
+						<BusyButton
+							title="Accepts the latched main tip and lifts the hold; the queued merges start at the next tick."
+							run={p.trustMain}
+						>
+							Trust this tip
+						</BusyButton>
+					)}
+					{/* The approve reply belongs to a merge hold's parked head only; a
+								    main-guard park resumes by reply text or by trusting the tip. */}
+					{task.holdHead !== null && (
+						<BusyButton
+							className="primary"
+							title="Sends the approving reply, so the parked merge can land"
+							run={() => sendReply(APPROVE_REPLY)}
+						>
+							<Icon name="check" />
+							Approve merge
+						</BusyButton>
+					)}
 				</div>
 			)}
 		</>
@@ -15763,6 +15821,19 @@ export function Drawer({
 			return false;
 		}
 	};
+	// OTTR-1375: accepts the latched main tip (POST /main-trust), so the hold lifts
+	// and the queued merges resume. DrawerHoldBar's trust button calls it; without
+	// a hold it refuses without a request, so no empty tip ever posts.
+	const trustMain = (): Promise<boolean> => {
+		const tip = project.mainHold?.tip;
+		if (tip === undefined) return Promise.resolve(false);
+		return act(async () => {
+			await post(
+				`/api/projects/${encodeURIComponent(project.name)}/main-trust`,
+				{ tip },
+			);
+		});
+	};
 	// OTTR-781: a cancelled Dependabot card can be refiled — the fresh card copies the
 	// prompt and source-PR fields, so the ship step adopts the PR instead of opening a
 	// duplicate. Available only on a cancelled card whose prompt head names a Dependabot PR.
@@ -16632,6 +16703,8 @@ export function Drawer({
 						askedNow={askedNow}
 						diffFiles={diffFiles}
 						sendReply={sendReply}
+						project={project}
+						trustMain={trustMain}
 					/>
 					<DrawerComposer
 						followUp={followUp}

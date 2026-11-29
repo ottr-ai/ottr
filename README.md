@@ -122,7 +122,9 @@ See the [service quota specification](docs/specs/service-quotas.md) for the inte
 | Release | **Create release** runs the review since the last tag, tags the reviewed commit and creates the GitHub release. |
 
 Ottr checks the main ref after each work turn. It restores an on-card move or holds
-the project's merges for a user decision. See the [main guard specification](docs/specs/work-turn-main-guard.md).
+the project's merges for a user decision. A merge turn's own fast-forward and the
+operator's "Trust this tip" action lift the hold without a rewind. See the
+[main guard specification](docs/specs/work-turn-main-guard.md).
 
 A fix card can carry a production check. After the image that holds the fix is live,
 the supervisor runs the check each hour for 48 hours. When the symptom comes back, it

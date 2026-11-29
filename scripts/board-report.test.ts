@@ -20,6 +20,7 @@ const F: Facts = {
 	logAgeS: 10,
 	hold: null,
 	leadHold: null,
+	mainHold: null,
 	depsOpen: [],
 	drain: false,
 	capFull: false,
