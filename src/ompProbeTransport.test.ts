@@ -462,6 +462,9 @@ function makePinnedDb(
 	rmSync(path, { force: true });
 	const db = new Database(path);
 	try {
+		// One transaction: per-statement fsyncs on a loaded machine stall each
+		// fixture build for seconds the test budget cannot spare.
+		db.exec("BEGIN");
 		db.exec(
 			"CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, disabled_cause TEXT, identity_key TEXT, created_at INTEGER, updated_at INTEGER)",
 		);
@@ -486,6 +489,7 @@ function makePinnedDb(
 					row.disabled_cause ?? null,
 				],
 			);
+		db.exec("COMMIT");
 	} finally {
 		db.close();
 	}
@@ -1229,11 +1233,15 @@ describe("ompProbeTransport", () => {
 					makePinnedDb(pinned, []);
 					const source = new Database(pinned);
 					try {
+						// One transaction: the property builds a source per run, and
+						// per-statement fsyncs would stall each run under load.
+						source.exec("BEGIN");
 						source.exec("ALTER TABLE auth_credentials ADD COLUMN salt TEXT");
 						source.run(
 							"INSERT INTO auth_credentials (provider, credential_type, data, salt) VALUES (?, ?, ?, ?)",
 							["zai", "api_key", sealed.data, sealed.salt],
 						);
+						source.exec("COMMIT");
 					} finally {
 						source.close();
 					}

@@ -533,24 +533,15 @@ printf '{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","c
 					fc.asyncProperty(text, text, async (name, address) => {
 						const expectedName = `Merge ${name}`;
 						const expectedEmail = `${address}@example.invalid`;
-						for (const [key, value] of [
-							["user.name", expectedName],
-							["user.email", expectedEmail],
-						] as const) {
-							execFileSync(
-								"git",
-								[
-									"config",
-									"--file",
-									f.options.env.GIT_CONFIG_GLOBAL,
-									key,
-									value,
-								],
-								{
-									env: fixtureGitEnv(),
-								},
-							);
-						}
+						// Write the global config INI directly: spawning `git config`
+						// twice per property run costs two subprocess starts on a
+						// machine whose steady load turns each into tens of ms, and
+						// the test's subject is the identity values, not the config
+						// tool. The generated strings draw from an INI-safe charset.
+						writeFileSync(
+							f.options.env.GIT_CONFIG_GLOBAL,
+							`[user]\n\tname = ${expectedName}\n\temail = ${expectedEmail}\n`,
+						);
 						const child = fakeChild();
 						let launch: SpawnOptions | undefined;
 						const handle = await startRun({
