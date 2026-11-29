@@ -109,6 +109,14 @@ function configDirectory(path: string): void {
 	}
 }
 
+/** Alate links runtime state that may not exist yet. A link without a target carries no configuration. */
+function danglingLink(path: string, error: unknown): boolean {
+	return (
+		(error as NodeJS.ErrnoException).code === "ENOENT" &&
+		lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() === true
+	);
+}
+
 /** Copy links as data, never as links to code outside the private board source. */
 function copyConfig(
 	boardHome: string,
@@ -118,7 +126,14 @@ function copyConfig(
 	active = new Set<string>(),
 ): void {
 	if (skip.has(target)) return;
-	const real = trustedMergeSource(boardHome, source);
+	let real: string;
+	try {
+		real = trustedMergeSource(boardHome, source);
+	} catch (error) {
+		if (!danglingLink(source, error)) throw error;
+		console.warn(`merge turn configuration skips a dangling link: ${source}`);
+		return;
+	}
 	const st = lstatSync(real);
 	if (st.isDirectory()) {
 		if (active.has(real))
