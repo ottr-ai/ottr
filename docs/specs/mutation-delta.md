@@ -14,8 +14,9 @@ a project shows Review due, the supervisor files the full review card itself.
 
 ## 1. The delta gate script
 
-Package script: `"test:mutation:delta": "bun scripts/mutation-delta.ts"`.
+Package script: `"test:mutation:delta": "bun scripts/mutation-preflight.ts && bun scripts/mutation-delta.ts"`.
 Usage: `bun run test:mutation:delta <base> [head]`.
+The [mutation preflight](mutation-preflight.md) checks resources and the lock before the delta script starts.
 
 - `<base>` required; `[head]` optional, default `HEAD`. The script resolves
   `git merge-base <base> <head>` first, so a moving branch name works as a base.
