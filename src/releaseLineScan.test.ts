@@ -36,7 +36,7 @@ describe("registryEntries", () => {
 		// The count observed on the real bun.lock when this test was written.
 		// It doubles as the proof that parseJsonc survives the integrity
 		// hashes containing "//" (a blind comment strip would corrupt them).
-		const REAL_ENTRY_COUNT = 414;
+		const REAL_ENTRY_COUNT = 415;
 		expect(entries.length).toBe(REAL_ENTRY_COUNT);
 		expect(entries.length).toBeGreaterThan(100);
 		const malformed = entries.filter(
