@@ -5,9 +5,13 @@
  * reverted by the sync (OTTR-492). The machine copy must match the tracked
  * source, and the checkout must sit on main.
  */
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync, type Stats, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import {
+	AGENT_DATA_SYNC_HEADER,
+	AGENT_DATA_SYNC_OK,
+	agentDataProblems,
+} from "../src/agentDataSync.ts";
 
 export interface AgentDataResult {
 	ok: boolean;
@@ -51,7 +55,6 @@ export function checkAgentData(
 	if (probe !== "present") {
 		return { ok: true, skipped: true, problems: [], skipReason: probe };
 	}
-	const problems: string[] = [];
 	const branch = Bun.spawnSync(
 		["git", "-C", agentRoot, "branch", "--show-current"],
 		{
@@ -59,32 +62,17 @@ export function checkAgentData(
 			stderr: "pipe",
 		},
 	);
-	const current = branch.stdout.toString().trim();
-	if (current !== "main") {
-		problems.push(
-			`agent-data checkout is on branch "${current}", not main — switch it back to main; never merge or rebase it from here (OTTR-516, OTTR-527)`,
-		);
-	}
-	const machineCopy = join(mainRoot, "AGENTS.md");
-	const sourceCopy = join(agentRoot, "projects", "ottr", "AGENTS.md");
-	for (const path of [machineCopy, sourceCopy]) {
-		if (!existsSync(path)) {
-			problems.push(`missing AGENTS.md copy: ${path}`);
-		}
-	}
-	if (problems.length === 0) {
-		const machineHash = createHash("sha256")
-			.update(readFileSync(machineCopy))
-			.digest("hex");
-		const sourceHash = createHash("sha256")
-			.update(readFileSync(sourceCopy))
-			.digest("hex");
-		if (machineHash !== sourceHash) {
-			problems.push(
-				`AGENTS.md differs from its agent-data source — capture the machine copy with alate's sync-projects.mjs or take the agent-data source (${sourceCopy}) (OTTR-492)`,
-			);
-		}
-	}
+	const machinePath = join(mainRoot, "AGENTS.md");
+	const sourcePath = join(agentRoot, "projects", "ottr", "AGENTS.md");
+	const bytes = (path: string): Uint8Array | null =>
+		existsSync(path) ? readFileSync(path) : null;
+	const problems = agentDataProblems({
+		branch: branch.stdout.toString().trim(),
+		machine: bytes(machinePath),
+		source: bytes(sourcePath),
+		machinePath,
+		sourcePath,
+	});
 	return { ok: problems.length === 0, skipped: false, problems };
 }
 
@@ -112,13 +100,11 @@ function main(): number {
 		return 0;
 	}
 	if (!result.ok) {
-		console.error("agent-data-sync problems:");
+		console.error(AGENT_DATA_SYNC_HEADER);
 		for (const problem of result.problems) console.error(" ", problem);
 		return 1;
 	}
-	console.log(
-		"agent-data-sync: ok (checkout on main, AGENTS.md matches source)",
-	);
+	console.log(AGENT_DATA_SYNC_OK);
 	return 0;
 }
 

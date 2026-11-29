@@ -1177,6 +1177,66 @@ describe("task routes", () => {
 		expect(await errorOf(res)).toBe("unknown dependsOn task: P2-99999");
 	});
 
+	// Acceptance reach (docs/specs/server-run-gates.md): a card's turn cannot read
+	// another project's checkout, so the route refuses such an acceptance path.
+	test("create refuses an acceptance path in another project's checkout and files it without the path", async () => {
+		const foreign = join(projectDir2, "src", "x.ts");
+		const refused = await post("/api/projects/p1/tasks", {
+			prompt: `Fix x\n\n## Acceptance\n- bun test ${foreign} passes.`,
+		});
+		expect(refused.status).toBe(400);
+		expect(await errorOf(refused)).toBe(
+			`The Acceptance section names ${foreign}, which is in the checkout of project p2. The turn of a card in project p1 cannot read that path. No gate covers it: file that check as a card in project p2 with create_task (project "p2").`,
+		);
+		// The card's own checkout and a path outside the section stay fine.
+		const ok = await post("/api/projects/p1/tasks", {
+			prompt: `Fix x in ${foreign}\n\n## Acceptance\n- bun test ${join(projectDir, "x.test.ts")} passes.`,
+		});
+		expect(ok.status).toBe(200);
+		const { id } = (await ok.json()) as { id: string };
+		expect((await store.getTask(id))?.prompt).toContain("## Acceptance");
+	});
+
+	test("create on agent-data names the sync_gate gate for a foreign path, and passes when the line names sync_gate", async () => {
+		const agentDir = join(root, "reach-agent-data", "agent-data");
+		const agentStore = await ProjectStore.open(agentDir);
+		const prev = projects.get("agent-data");
+		projects.set("agent-data", {
+			path: agentDir,
+			name: "agent-data",
+			store: agentStore,
+			target: null,
+			gitless: false,
+			github: null,
+			protectedTarget: false,
+			remote: null,
+			dirty: false,
+			mainUnpushed: false,
+			mainBranch: null,
+			latestRelease: null,
+			latestImage: null,
+			archReview: null,
+		});
+		try {
+			const foreign = join(projectDir2, "AGENTS.md");
+			const refused = await post("/api/projects/agent-data/tasks", {
+				prompt: `Sync p2\n\n**Acceptance**: sha256sum ${foreign} matches the source`,
+			});
+			expect(refused.status).toBe(400);
+			expect(await errorOf(refused)).toContain(
+				`Name sync_gate with gate "sync-projects" and project "p2" on that Acceptance line`,
+			);
+			const covered = await post("/api/projects/agent-data/tasks", {
+				prompt: `Sync p2\n\n**Acceptance**: sync_gate gate "sync-projects" project "p2" shows ${foreign} match`,
+			});
+			expect(covered.status).toBe(200);
+		} finally {
+			if (prev === undefined) projects.delete("agent-data");
+			else projects.set("agent-data", prev);
+			await closeTestStore(agentStore);
+		}
+	});
+
 	const get = async (path: string) =>
 		fetch(new URL(path, server.url), {
 			headers: { Host: "127.0.0.1:0", Origin: "http://127.0.0.1:0" },
@@ -13315,6 +13375,302 @@ describe("sync-gate endpoint", () => {
 		expect(res.status).toBe(409);
 		expect(await errorOf(res)).toContain("no worktree");
 		await agentStore!.updateTask(card.id, { cancelledAt: Date.now() });
+	});
+
+	// The read gates (docs/specs/server-run-gates.md, OTTR-1362): each case runs
+	// through the real route against the fixture worktree and checks the exact
+	// record the board stored. The agent-data main checkout becomes a git repo on
+	// main, and a registered ottr checkout carries the AGENTS.md machine copy.
+	describe("read gates", () => {
+		const sha = (text: string): string =>
+			createHash("sha256").update(text).digest("hex");
+		const git = (cwd: string, cmd: string): string =>
+			execSync(cmd, { cwd, env: fixtureGitEnv() }).toString().trim();
+		let ottrDir = "";
+		let ottrStore: ProjectStore | null = null;
+		let prevOttr: Entry | undefined;
+
+		/** Runs one gate request and returns the answered record, which must be
+		 *  the record the card's syncGateLog stored last. */
+		const runGate = async (
+			id: string,
+			runToken: string,
+			body: Record<string, string>,
+		): Promise<SyncGateRun> => {
+			const res = await post(
+				"/api/projects/agent-data/sync-gate",
+				body,
+				asRunHeaders(runToken),
+			);
+			expect(res.status).toBe(200);
+			const record = (await res.json()) as SyncGateRun;
+			const task = await agentStore!.getTask(id);
+			expect(task?.syncGateLog.at(-1)).toEqual(record);
+			await agentStore!.updateTask(id, { cancelledAt: Date.now() });
+			return record;
+		};
+
+		beforeAll(async () => {
+			execSync("git init -q -b main", {
+				cwd: join(gateRoot, "agent-data"),
+				stdio: "ignore",
+				env: fixtureGitEnv(),
+			});
+			ottrDir = join(gateRoot, "ottr-checkout");
+			mkdirSync(ottrDir, { recursive: true });
+			ottrStore = await ProjectStore.open(ottrDir);
+			prevOttr = projects.get("ottr");
+			projects.set("ottr", {
+				path: ottrDir,
+				name: "ottr",
+				store: ottrStore,
+				target: null,
+				gitless: false,
+				github: null,
+				protectedTarget: false,
+				remote: null,
+				dirty: false,
+				mainUnpushed: false,
+				mainBranch: null,
+				latestRelease: null,
+				latestImage: null,
+				archReview: null,
+			});
+		});
+
+		afterAll(async () => {
+			if (prevOttr === undefined) projects.delete("ottr");
+			else projects.set("ottr", prevOttr);
+			if (ottrStore !== null) await closeTestStore(ottrStore);
+			rmSync(join(gateRoot, "agent-data", ".git"), {
+				recursive: true,
+				force: true,
+			});
+		});
+
+		test("sync-projects at head records each file's pair and changes no twin", async () => {
+			const { id, runToken, worktree } = await seedCard();
+			mkdirSync(join(worktree, "projects/alate"), { recursive: true });
+			writeFileSync(join(worktree, "projects/ottr/notes.md"), "notes\n");
+			// Another project's file: the gate hashes only the named project.
+			writeFileSync(join(worktree, "projects/alate/other.md"), "other\n");
+			git(worktree, "git add -A && git commit -qm notes");
+			mkdirSync(join(gateRoot, "ottr"), { recursive: true });
+			writeFileSync(join(gateRoot, "ottr/AGENTS.md"), "installed agents\n");
+			writeFileSync(join(gateRoot, "ottr/notes.md"), "notes\n");
+			const head = git(worktree, "git rev-parse HEAD");
+			const record = await runGate(id, runToken, {
+				gate: "sync-projects",
+				ref: "head",
+				project: "ottr",
+			});
+			expect(record).toEqual({
+				at: expect.any(Number),
+				durationMs: expect.any(Number),
+				gate: "sync-projects",
+				ref: "head",
+				project: "ottr",
+				head,
+				code: 1,
+				output: [
+					`differ projects/ottr/AGENTS.md source=${sha("card agents\n")} installed=${sha("installed agents\n")}`,
+					`match projects/ottr/notes.md source=${sha("notes\n")} installed=${sha("notes\n")}`,
+					`sync-projects ottr at head ${head}: 2 files, 1 differ`,
+					"",
+				].join("\n"),
+				truncated: false,
+				files: [
+					{
+						path: "projects/ottr/AGENTS.md",
+						sourceSha256: sha("card agents\n"),
+						installedSha256: sha("installed agents\n"),
+						match: false,
+					},
+					{
+						path: "projects/ottr/notes.md",
+						sourceSha256: sha("notes\n"),
+						installedSha256: sha("notes\n"),
+						match: true,
+					},
+				],
+			});
+			// A read gate: the live twins keep their bytes.
+			expect(readFileSync(join(gateRoot, "ottr/AGENTS.md"), "utf8")).toBe(
+				"installed agents\n",
+			);
+			expect(readFileSync(join(gateRoot, "ottr/notes.md"), "utf8")).toBe(
+				"notes\n",
+			);
+		});
+
+		test("sync-projects at main reads refs/heads/main, also from a dirty worktree", async () => {
+			const { id, runToken, worktree } = await seedCard();
+			// ref main reads no worktree state, so the clean-tree guard does not apply.
+			writeFileSync(join(worktree, "uncommitted.txt"), "wip\n");
+			mkdirSync(join(gateRoot, "ottr"), { recursive: true });
+			writeFileSync(join(gateRoot, "ottr/AGENTS.md"), "base agents\n");
+			const main = git(worktree, "git rev-parse refs/heads/main");
+			expect(main).not.toBe(git(worktree, "git rev-parse HEAD"));
+			const record = await runGate(id, runToken, {
+				gate: "sync-projects",
+				ref: "main",
+				project: "ottr",
+			});
+			expect(record).toEqual({
+				at: expect.any(Number),
+				durationMs: expect.any(Number),
+				gate: "sync-projects",
+				ref: "main",
+				project: "ottr",
+				head: main,
+				code: 0,
+				output: [
+					`match projects/ottr/AGENTS.md source=${sha("base agents\n")} installed=${sha("base agents\n")}`,
+					`sync-projects ottr at main ${main}: 1 files, 0 differ`,
+					"",
+				].join("\n"),
+				truncated: false,
+				files: [
+					{
+						path: "projects/ottr/AGENTS.md",
+						sourceSha256: sha("base agents\n"),
+						installedSha256: sha("base agents\n"),
+						match: true,
+					},
+				],
+			});
+			expect(readFileSync(join(gateRoot, "ottr/AGENTS.md"), "utf8")).toBe(
+				"base agents\n",
+			);
+		});
+
+		test("sync-projects for a project with no files records an error", async () => {
+			const { id, runToken, worktree } = await seedCard();
+			const head = git(worktree, "git rev-parse HEAD");
+			const record = await runGate(id, runToken, {
+				gate: "sync-projects",
+				project: "nope",
+			});
+			expect(record).toEqual({
+				at: expect.any(Number),
+				durationMs: expect.any(Number),
+				gate: "sync-projects",
+				ref: "head",
+				project: "nope",
+				head,
+				code: null,
+				output: "",
+				truncated: false,
+				files: [],
+				error: `no files under projects/nope/ at head ${head}`,
+			});
+		});
+
+		test("agent-data-sync at head passes when the source matches the ottr copy", async () => {
+			const { id, runToken, worktree } = await seedCard();
+			writeFileSync(join(ottrDir, "AGENTS.md"), "card agents\n");
+			const head = git(worktree, "git rev-parse HEAD");
+			const record = await runGate(id, runToken, {
+				gate: "agent-data-sync",
+				ref: "head",
+			});
+			expect(record).toEqual({
+				at: expect.any(Number),
+				durationMs: expect.any(Number),
+				gate: "agent-data-sync",
+				ref: "head",
+				head,
+				code: 0,
+				output:
+					"agent-data-sync: ok (checkout on main, AGENTS.md matches source)\n",
+				truncated: false,
+				files: [
+					{
+						path: "projects/ottr/AGENTS.md",
+						sourceSha256: sha("card agents\n"),
+						installedSha256: sha("card agents\n"),
+						match: true,
+					},
+				],
+			});
+			expect(readFileSync(join(ottrDir, "AGENTS.md"), "utf8")).toBe(
+				"card agents\n",
+			);
+		});
+
+		test("agent-data-sync at main reports the check's problem lines", async () => {
+			const { id, runToken, worktree } = await seedCard();
+			writeFileSync(join(ottrDir, "AGENTS.md"), "card agents\n");
+			const main = git(worktree, "git rev-parse refs/heads/main");
+			const record = await runGate(id, runToken, {
+				gate: "agent-data-sync",
+				ref: "main",
+			});
+			expect(record).toEqual({
+				at: expect.any(Number),
+				durationMs: expect.any(Number),
+				gate: "agent-data-sync",
+				ref: "main",
+				head: main,
+				code: 1,
+				output: [
+					"agent-data-sync problems:",
+					`  AGENTS.md differs from its agent-data source — capture the machine copy with alate's sync-projects.mjs or take the agent-data source (${main}:projects/ottr/AGENTS.md) (OTTR-492)`,
+					"",
+				].join("\n"),
+				truncated: false,
+				files: [
+					{
+						path: "projects/ottr/AGENTS.md",
+						sourceSha256: sha("base agents\n"),
+						installedSha256: sha("card agents\n"),
+						match: false,
+					},
+				],
+			});
+			expect(readFileSync(join(ottrDir, "AGENTS.md"), "utf8")).toBe(
+				"card agents\n",
+			);
+		});
+
+		test("agent-data-sync without a registered ottr project records an error", async () => {
+			const { id, runToken } = await seedCard();
+			const entry = projects.get("ottr");
+			projects.delete("ottr");
+			try {
+				const record = await runGate(id, runToken, {
+					gate: "agent-data-sync",
+				});
+				expect(record.gate).toBe("agent-data-sync");
+				expect(record.code).toBe(null);
+				expect(record.error).toContain("the ottr project is not registered");
+			} finally {
+				if (entry !== undefined) projects.set("ottr", entry);
+			}
+		});
+
+		test("a bad gate choice refuses with 400 before any record exists", async () => {
+			const { id, runToken } = await seedCard();
+			const refusals: [Record<string, string>, string][] = [
+				[{ gate: "sync", ref: "main" }, "ref main needs a read gate"],
+				[{ gate: "sync-projects" }, "gate sync-projects needs project"],
+				[{ gate: "sync-projects", project: "../ottr" }, "needs project"],
+				[{ gate: "agent-data-sync", project: "ottr" }, "project applies only"],
+				[{ gate: "install" }, "gate must be"],
+				[{ gate: "sync-projects", ref: "tip", project: "ottr" }, "ref must be"],
+			];
+			for (const [body, error] of refusals) {
+				const res = await post(
+					"/api/projects/agent-data/sync-gate",
+					body,
+					asRunHeaders(runToken),
+				);
+				expect(res.status).toBe(400);
+				expect(await errorOf(res)).toContain(error);
+			}
+			expect((await agentStore!.getTask(id))?.syncGateLog.length).toBe(0);
+			await agentStore!.updateTask(id, { cancelledAt: Date.now() });
+		});
 	});
 });
 

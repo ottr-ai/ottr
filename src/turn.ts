@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
+import { acceptanceReachError, projectRootsFor } from "./acceptanceReach.ts";
 import type { ensureProjectPackages } from "./apt.ts";
 import { leadFingerprint, leadTitleKey } from "./auditLeads.ts";
 import { ensureCheckGuardOverlay } from "./checkGuard.ts";
@@ -7358,7 +7359,7 @@ export function createTurnLoop(
 			idn.validation ||
 			idn.scout ||
 			idn.sweep
-				? await retroEnvMarks(idn)
+				? await retroEnvMarks(idn, store)
 				: {};
 
 		const options = await turnRunStartOptions(
@@ -7555,14 +7556,21 @@ export function createTurnLoop(
 	 * project check must fail the call with the list, not the settle (OTTR-787). A
 	 * retro and a review carry the board's model catalog (OTTR_MODELS): their
 	 * proposals file after the run, past the card-filing routes' catalog check, so
-	 * propose_task must apply the full model rule at record time. */
+	 * propose_task must apply the full model rule at record time. A retro also carries
+	 * each project's roots (OTTR_PROJECT_ROOTS) and its own project (OTTR_RETRO_PROJECT,
+	 * the target of a proposal without a project; the stripped board env has no
+	 * OTTR_PROJECT): propose_task refuses an acceptance path the target project's turn
+	 * cannot read (docs/specs/server-run-gates.md). */
 	async function retroEnvMarks(
 		idn: TurnIdentity,
+		store: ProjectStore,
 	): Promise<Record<string, string>> {
 		if (idn.retroCard)
 			return {
 				OTTR_RETRO: "1",
 				OTTR_PROJECTS: [...projects.keys()].join("\n"),
+				OTTR_PROJECT_ROOTS: JSON.stringify(projectRootsFor(projects.values())),
+				OTTR_RETRO_PROJECT: store.name,
 				...(await retroModelsEnv()),
 			};
 		if (idn.reviewCard)
@@ -12268,6 +12276,18 @@ export function createTurnLoop(
 				return;
 			}
 			store = tp.store;
+		}
+		// Acceptance reach backstop (docs/specs/server-run-gates.md): propose_task refuses
+		// these at the call; a proposal past that check (no target known there, an old
+		// extension) must not become a card no turn can pass.
+		const unreachable = acceptanceReachError(
+			st.result.proposed.prompt,
+			targetName ?? st.store.name,
+			projectRootsFor(projects.values()),
+		);
+		if (unreachable !== null) {
+			await st.log(`retro: proposal dropped: ${unreachable}`);
+			return;
 		}
 		const proposed = st.result.proposed;
 		const decision = proposed.decision ?? null;

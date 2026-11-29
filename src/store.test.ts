@@ -2626,6 +2626,28 @@ describe("sync gate log", () => {
 					],
 					durationMs: 4300,
 				},
+				// OTTR-1362 gate fields round-trip with known values only.
+				{
+					at: 3000,
+					gate: "sync-projects",
+					ref: "main",
+					project: "ottr",
+					code: 1,
+					output: "",
+					truncated: false,
+					files: [],
+					durationMs: 5,
+				},
+				{
+					at: 4000,
+					gate: "bogus",
+					ref: "tip",
+					code: 0,
+					output: "",
+					truncated: false,
+					files: [],
+					durationMs: 5,
+				} as unknown as (typeof task)["syncGateLog"][number],
 				// A wrong-shaped record drops on parse; the others survive.
 				{ nope: true } as unknown as (typeof task)["syncGateLog"][number],
 			],
@@ -2633,7 +2655,7 @@ describe("sync gate log", () => {
 		await store.close();
 		const reopened = await open(join(root, "sg-log"));
 		const log = (await reopened.getTask(task.id))?.syncGateLog ?? [];
-		expect(log).toHaveLength(2);
+		expect(log).toHaveLength(4);
 		expect(log[0]?.code).toBe(null);
 		expect(log[0]?.error).toContain("worktree not committed");
 		expect(log[1]?.code).toBe(0);
@@ -2641,6 +2663,15 @@ describe("sync gate log", () => {
 		expect(log[1]?.truncated).toBe(true);
 		expect(log[1]?.files[0]?.match).toBe(false);
 		expect(log[1]?.files[0]?.installedSha256).toBe(null);
+		// An old record carries no gate: it reads as the OTTR-1267 sync gate.
+		expect(log[0]?.gate).toBeUndefined();
+		expect(log[2]?.gate).toBe("sync-projects");
+		expect(log[2]?.ref).toBe("main");
+		expect(log[2]?.project).toBe("ottr");
+		// An unknown gate or ref drops the field, never the record.
+		expect(log[3]?.code).toBe(0);
+		expect(log[3]?.gate).toBeUndefined();
+		expect(log[3]?.ref).toBeUndefined();
 		await reopened.close();
 	});
 

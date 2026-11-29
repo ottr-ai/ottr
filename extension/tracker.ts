@@ -4,9 +4,18 @@
 
 // The production check parser: a leaf module (no node or server imports).
 import { parseProductionCheck } from "../src/productionCheck.ts";
+// The OTTR-850 Acceptance grammar and the acceptance reach check: a leaf module (no
+// node builtins), shared with the board's tasks route and the retro settle.
+import {
+	acceptanceReachError,
+	hasAcceptanceSection,
+	parseProjectRoots,
+} from "../src/acceptanceReach.ts";
 // The sandbox_run tool's client: a leaf module (node builtins + the shared
 // validation contract only), so the extension keeps loading standalone.
 import { runSandboxViaBoard, sandboxRequestError } from "../src/sandboxRun.ts";
+
+export { hasAcceptanceSection };
 
 // ponytail: minimal structural typing of omp's extension API; @oh-my-pi packages not installed
 interface ZodBuilder {
@@ -74,6 +83,9 @@ interface SandboxRunParams {
 }
 interface SyncGateParams {
 	files?: unknown;
+	gate?: unknown;
+	ref?: unknown;
+	project?: unknown;
 }
 interface Pi {
 	zod: ZodBuilder;
@@ -338,57 +350,36 @@ function rankValidationError(
 	return null;
 }
 
-// The trimmed rest of a bold `**Acceptance**` line after the marker, or null when the
-// line is not bold: non-empty rest carries the check inline, empty rest opens the section.
-function boldAcceptanceRest(line: string): string | null {
-	const bold = /^\*\*acceptance\*\*:?\s*(.*)$/i.exec(line.trim());
-	return bold === null ? null : (bold[1] ?? "").trim();
-}
-
-// One prompt line's effect on the Acceptance scan: "done" when the line carries its
-// check inline, "open"/"closed" when it starts or ends the section, "body" for a
-// checked line inside the section, null when the line changes nothing.
-function acceptanceLineVerdict(
-	line: string,
-	open: boolean,
-): "body" | "closed" | "done" | "open" | null {
-	const boldRest = boldAcceptanceRest(line);
-	if (boldRest !== null || /^#{1,6}\s+acceptance\b/i.test(line)) {
-		return boldRest !== null && boldRest !== "" ? "done" : "open";
-	}
-	if (open && /^#{1,6}\s/.test(line)) return "closed";
-	if (open && line.trim() !== "") return "body";
-	return null;
-}
-
-// OTTR-850: true when the prompt carries an "Acceptance" section with at least one
-// non-empty line. A `#`-`######` heading or a bold `**Acceptance**` line opens the
-// section; the section ends at the next heading. Every filed card then names its
-// outside check, so it passes the prompt gate on its own.
-export function hasAcceptanceSection(prompt: string): boolean {
-	let open = false;
-	for (const line of prompt.split("\n")) {
-		switch (acceptanceLineVerdict(line, open)) {
-			case "done":
-			case "body":
-				return true;
-			case "open":
-				open = true;
-				break;
-			case "closed":
-				open = false;
-				break;
-		}
-	}
-	return false;
-}
-
 // The refusal a create_task or propose_task call without the section gets, so the
 // agent fixes the prompt in the same turn.
 function acceptanceError(prompt: string, tool: string): string | null {
 	return hasAcceptanceSection(prompt)
 		? null
 		: `Error: the prompt needs an "Acceptance" section with at least one observable check (a command to run or a result to see). Add it and call ${tool} again.`;
+}
+
+// Acceptance reach (docs/specs/server-run-gates.md): a retro proposal whose Acceptance
+// names a path its target project's turn cannot read fails the call, so the retro fixes
+// it before its run ends. OTTR_PROJECT_ROOTS is read per call like retroKnownProjects.
+// A proposal without a project targets the retro's own project: OTTR_RETRO_PROJECT,
+// since the stripped retro env has no OTTR_PROJECT. Absent or malformed roots, or no
+// known target, skip the check here: the settle's backstop in src/turn.ts still drops
+// a refused proposal.
+function reachValidationError(params: CreateTaskParams): string | null {
+	const roots = parseProjectRoots(process.env.OTTR_PROJECT_ROOTS);
+	const target =
+		params.project !== undefined
+			? trimmed(params.project)
+			: (
+					process.env.OTTR_RETRO_PROJECT ??
+					process.env.OTTR_PROJECT ??
+					""
+				).trim();
+	if (roots === null || target === "") return null;
+	const why = acceptanceReachError(trimmed(params.prompt), target, roots);
+	return why === null
+		? null
+		: `Error: ${why} Fix the Acceptance section and call propose_task again.`;
 }
 
 // The board's own sweep record namespaces (src/app.ts): applied and filed-draft
@@ -431,6 +422,7 @@ function proposeValidationError(
 		acceptanceError(trimmed(params.prompt), "propose_task") ??
 		modelValidationError(params) ??
 		projectValidationError(params, knownProjects) ??
+		reachValidationError(params) ??
 		summaryFieldsValidationError(params) ??
 		rankValidationError(params, reviewMode) ??
 		productionCheckValidationError(params)
@@ -604,7 +596,7 @@ const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 // board records the run before it answers, so the text cites tracked data.
 async function runSyncGateViaBoard(
 	env: BoardEnv,
-	files: string[],
+	request: Record<string, string | string[]>,
 ): Promise<string> {
 	let res: Response;
 	try {
@@ -618,9 +610,7 @@ async function runSyncGateViaBoard(
 					...(env.token !== "" ? { "x-board-token": env.token } : {}),
 					"x-run-token": env.runToken,
 				},
-				body: JSON.stringify({
-					...(files.length > 0 ? { files } : {}),
-				}),
+				body: JSON.stringify(request),
 			},
 		);
 	} catch (err) {
@@ -1379,14 +1369,33 @@ export default function (pi: Pi) {
 			name: "sync_gate",
 			label: "Sync gate",
 			description:
-				"Run this agent-data card's sync gate with the board's rights: the board installs an immutable archive of this card's committed HEAD and executes `node <alate checkout>/sync.mjs --data .` inside it, then records the run (the commit sha, exit code, output, and the sha256 of each installed file the agent-data contract maps: projects/<name>/<file> into the project checkout, user/<path> below the home, and a root <name>.md rule into the home's .omp/agent/rules) on the card. " +
-				"files: optional data-repo-relative paths whose installed twins to hash in addition to the branch's changed files (for example a project context file the card did not touch), at most 16. Commit your work first, then call it when the card's acceptance names the sync gate, and cite the returned record's code, head and file hashes in report_outcome — the board stores the record, so the citation is tracked data, not your text.",
+				'Run a gate on this agent-data card with the board\'s rights and record it on the card. gate (default "sync"): "sync" installs an immutable archive of this card\'s committed HEAD and executes `node <alate checkout>/sync.mjs --data .` inside it, then records the run (the commit sha, exit code, output, and the sha256 of each installed file the agent-data contract maps: projects/<name>/<file> into the project checkout, user/<path> below the home, and a root <name>.md rule into the home\'s .omp/agent/rules); "sync-projects" with project "<name>" records the source and installed sha256 pair for each file below projects/<name>/ and changes nothing; "agent-data-sync" runs the agent-data-sync step of ottr\'s check against the source AGENTS.md at the ref and changes nothing. ' +
+				'ref (default "head"): "head" reads this card\'s committed HEAD (in a merge turn, the rebased head); "main" reads the agent-data main branch, for example after the ff-merge. Gate "sync" takes only "head". ' +
+				"files: optional data-repo-relative paths whose installed twins to hash in addition to the branch's changed files (for example a project context file the card did not touch), at most 16; gate \"sync\" only. Commit your work first, then call it when the card's acceptance names a gate, and cite the returned record's gate, ref, code, head and file hashes in report_outcome — the board stores the record, so the citation is tracked data, not your text. Do not ask the operator to run a gate.",
 			parameters: z.object({
 				files: z
 					.array(z.string())
 					.optional()
 					.describe(
 						'Data-repo-relative paths to hash in addition to the branch\'s changed files, for example ["projects/ottr/AGENTS.md"]',
+					),
+				gate: z
+					.enum(["sync", "sync-projects", "agent-data-sync"])
+					.optional()
+					.describe(
+						'Which gate to run: "sync" (default), "sync-projects", or "agent-data-sync"',
+					),
+				ref: z
+					.enum(["head", "main"])
+					.optional()
+					.describe(
+						'The commit to read: "head" (default, this card\'s committed HEAD) or "main"',
+					),
+				project: z
+					.string()
+					.optional()
+					.describe(
+						'The project for gate "sync-projects": the <name> in projects/<name>/, for example "ottr"',
 					),
 			}),
 			loadMode: "essential",
@@ -1401,7 +1410,15 @@ export default function (pi: Pi) {
 				const files = Array.isArray(params.files)
 					? params.files.filter((x) => typeof x === "string" && x.trim() !== "")
 					: [];
-				return textResult(await runSyncGateViaBoard(env, files));
+				// Only the given choices ride the body: the board applies the defaults.
+				const request: Record<string, string | string[]> = {
+					...(files.length > 0 ? { files } : {}),
+				};
+				for (const key of ["gate", "ref", "project"] as const) {
+					const value = params[key];
+					if (typeof value === "string") request[key] = value;
+				}
+				return textResult(await runSyncGateViaBoard(env, request));
 			},
 		});
 	}

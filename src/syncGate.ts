@@ -4,14 +4,38 @@
 // and must not be able to steer the installed bytes from the worktree disk. The
 // record lands in the store before the turn sees it, so a report cites tracked
 // data it cannot forge.
+//
+// The read gates (docs/specs/server-run-gates.md) answer the checks the install
+// gate does not: `sync-projects` records the source and installed sha256 pair of
+// every file of one project, and `agent-data-sync` runs ottr's agent-data-sync
+// check against a commit. Both read a ref (the card's HEAD or main) and change
+// no live file.
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { copyFile, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import {
+	copyFile,
+	mkdtemp,
+	readdir,
+	readFile,
+	rm,
+	stat,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
-import type { SyncGateFileHash, SyncGateRun, SyncGateSkip } from "./types.ts";
+import {
+	AGENT_DATA_SYNC_HEADER,
+	AGENT_DATA_SYNC_OK,
+	agentDataProblems,
+} from "./agentDataSync.ts";
+import type {
+	SyncGateFileHash,
+	SyncGateKind,
+	SyncGateRef,
+	SyncGateRun,
+	SyncGateSkip,
+} from "./types.ts";
 import { GIT_CONFIG_PINS, NO_EXT_DIFF } from "./worktree.ts";
 
 /** The only project whose cards may run the gate: the data repo the sync installs. */
@@ -35,6 +59,13 @@ export const SYNC_GATE_FILES_CAP = 16;
 export const STALE_SOURCE_SKIP_REASON =
 	"stale source: unchanged in branch, twin differs";
 
+/** A `sync-projects` target name: one plain directory name below projects/. */
+export const SYNC_PROJECT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** The data-repo source of ottr's AGENTS.md: the file the agent-data-sync check
+ *  compares against the ottr machine copy. */
+const OTTR_AGENTS_SOURCE = "projects/ottr/AGENTS.md";
+
 /** The gate target the route composes from its own deps: no path or name is
  *  hardcoded, so tests point every member at temp fixtures. */
 export interface SyncGateTarget {
@@ -56,6 +87,39 @@ export interface SyncGateTarget {
 	 *  changed files (validated by syncGateFilesError before the run). */
 	extraFiles?: string[];
 }
+
+/** The members every read gate needs: the calling run's project (the queue key,
+ *  must be `agent-data`), the card worktree whose object store holds both refs,
+ *  the pinned child env (alate dir and home), and the ref to read. */
+interface ReadGateTarget {
+	project: string;
+	worktree: string;
+	alateDir: string;
+	home: string;
+	ref: SyncGateRef;
+}
+
+/** The `sync-projects` target: the hash pair of every file below
+ *  projects/<dataProject>/ against its installed twin under workspaceRoot. */
+export interface SyncProjectsTarget extends ReadGateTarget {
+	workspaceRoot: string;
+	dataProject: string;
+}
+
+/** The `agent-data-sync` target: the agent-data main checkout (its branch) and
+ *  the ottr main checkout (its AGENTS.md machine copy). A null ottrDir means the
+ *  ottr project is not registered; the gate records that refusal. */
+export interface AgentDataSyncTarget extends ReadGateTarget {
+	agentDataDir: string;
+	ottrDir: string | null;
+}
+
+/** One gate request, as the route queues it. A target without `gate` is the
+ *  OTTR-1267 install gate. */
+export type SyncGateRequest =
+	| (SyncGateTarget & { gate?: "sync" })
+	| (SyncProjectsTarget & { gate: "sync-projects" })
+	| (AgentDataSyncTarget & { gate: "agent-data-sync" });
 
 /** The installed twin of one data-repo file, per the documented agent-data
  *  install contract (projects/<name>/<file> to the project checkout, user/<path>
@@ -107,6 +171,45 @@ export function syncGateFilesError(files: unknown): string | null {
 	return null;
 }
 
+/** The gate a request asked for, after parseSyncGateChoice validated it. */
+export type SyncGateChoice =
+	| { gate: Exclude<SyncGateKind, "sync-projects">; ref: SyncGateRef }
+	| { gate: "sync-projects"; ref: SyncGateRef; project: string };
+
+/** Validates the request body's gate choice (docs/specs/server-run-gates.md):
+ *  `gate` defaults to `sync` and `ref` to `head`; the install gate takes only
+ *  `head`; `project` is required for `sync-projects` and refused otherwise.
+ *  Route level: a bad choice refuses the request before any record exists. */
+export function parseSyncGateChoice(
+	body: Record<string, unknown>,
+): SyncGateChoice | { error: string } {
+	const gate = body.gate ?? "sync";
+	if (gate !== "sync" && gate !== "sync-projects" && gate !== "agent-data-sync")
+		return { error: "gate must be sync, sync-projects or agent-data-sync" };
+	const ref = body.ref ?? "head";
+	if (ref !== "head" && ref !== "main")
+		return { error: "ref must be head or main" };
+	if (gate === "sync" && ref !== "head")
+		return {
+			error:
+				"gate sync installs this card's HEAD only; ref main needs a read gate",
+		};
+	if (gate !== "sync-projects") {
+		if (body.project !== undefined)
+			return { error: "project applies only to gate sync-projects" };
+		return { gate, ref };
+	}
+	if (
+		typeof body.project !== "string" ||
+		!SYNC_PROJECT_NAME_RE.test(body.project)
+	)
+		return {
+			error:
+				"gate sync-projects needs project: one name matching ^[A-Za-z0-9][A-Za-z0-9._-]*$",
+		};
+	return { gate, ref, project: body.project };
+}
+
 /** Appends one run to a task's log, keeping the newest SYNC_GATE_LOG_CAP records. */
 export function appendSyncGateRun(
 	log: readonly SyncGateRun[],
@@ -150,15 +253,15 @@ function gateEnv(alateDir: string, home: string): NodeJS.ProcessEnv {
 	return env;
 }
 
-/** One pinned-env git query in the worktree: stdout, or null when git fails
- *  (no repo, unknown ref). Null never fails the gate step that tolerates it. */
-function gitOut(
+/** One pinned-env git query: stdout bytes, or null when git fails (no repo,
+ *  unknown ref, missing path). Null never fails the gate step that tolerates it. */
+function gitBytes(
 	cwd: string,
 	args: string[],
 	alateDir: string,
 	home: string,
-): Promise<string | null> {
-	const { promise, resolve } = Promise.withResolvers<string | null>();
+): Promise<Buffer | null> {
+	const { promise, resolve } = Promise.withResolvers<Buffer | null>();
 	// The R5-1 pins ride every spawn: the worktree's .git/config is turn-writable,
 	// and an unpinned `git status` here would execute a planted fsmonitor command
 	// as the server uid (the board's own git pins the same list, src/worktree.ts).
@@ -167,13 +270,25 @@ function gitOut(
 		env: gateEnv(alateDir, home),
 		stdio: ["ignore", "pipe", "pipe"],
 	});
-	let out = "";
+	const chunks: Buffer[] = [];
 	child.stdout?.on("data", (chunk: Buffer) => {
-		out += chunk.toString();
+		chunks.push(chunk);
 	});
 	child.on("error", () => resolve(null));
-	child.on("close", (code) => resolve(code === 0 ? out : null));
+	child.on("close", (code) =>
+		resolve(code === 0 ? Buffer.concat(chunks) : null),
+	);
 	return promise;
+}
+
+/** gitBytes decoded as text, for queries whose output is a name or a sha. */
+async function gitOut(
+	cwd: string,
+	args: string[],
+	alateDir: string,
+	home: string,
+): Promise<string | null> {
+	return (await gitBytes(cwd, args, alateDir, home))?.toString() ?? null;
 }
 
 /** Guards that run before the gate spawns. `status` carries `git status --porcelain`
@@ -264,7 +379,7 @@ async function extractSnapshot(
  *  against its installed twin. A path the install contract maps nowhere yields
  *  null twins and match false — the record shows why the evidence is missing. */
 async function fileHashes(
-	target: SyncGateTarget,
+	target: Pick<SyncGateTarget, "workspaceRoot" | "home">,
 	snapshot: string,
 	paths: readonly string[],
 ): Promise<SyncGateFileHash[]> {
@@ -373,20 +488,53 @@ async function changedFiles(
 	return out.split("\0").filter((path) => path !== "");
 }
 
-/** Every projects/ file the snapshot carries: the staleness guard's candidate
- *  set, independent of the branch's changed files. */
-async function snapshotProjectPaths(snapshot: string): Promise<string[]> {
+/** Every file the snapshot carries below one directory (`projects` for the
+ *  staleness guard's candidate set, `projects/<name>` for sync-projects), as
+ *  data-repo-relative paths; empty when the directory is absent. */
+async function snapshotFiles(
+	snapshot: string,
+	root: string,
+): Promise<string[]> {
 	const out: string[] = [];
 	const walk = async (rel: string): Promise<void> => {
 		const entries = await readdir(join(snapshot, rel), { withFileTypes: true });
 		for (const entry of entries) {
-			const child = rel === "" ? entry.name : `${rel}/${entry.name}`;
+			const child = `${rel}/${entry.name}`;
 			if (entry.isDirectory()) await walk(child);
-			else if (entry.isFile() && child.startsWith("projects/")) out.push(child);
+			else if (entry.isFile()) out.push(child);
 		}
 	};
-	await walk("");
+	const top = await stat(join(snapshot, root)).catch(() => null);
+	if (top?.isDirectory()) await walk(root);
 	return out;
+}
+
+/** A record builder for one gate run: it stamps the gate's identity fields, the
+ *  start time and the duration onto every record the run returns. */
+function gateRecorder(
+	tag: Pick<SyncGateRun, "gate" | "ref" | "project">,
+): (
+	run: Omit<SyncGateRun, "at" | "durationMs" | "gate" | "ref" | "project">,
+) => SyncGateRun {
+	const startedAt = Date.now();
+	return (run) => ({
+		...tag,
+		...run,
+		at: startedAt,
+		durationMs: Date.now() - startedAt,
+	});
+}
+
+/** The record body of a gate that never reached its check. */
+function refusal(error: string, head?: string) {
+	return {
+		...(head !== undefined ? { head } : {}),
+		code: null,
+		output: "",
+		truncated: false,
+		files: [],
+		error,
+	};
 }
 
 /** One gate step: guards, an immutable HEAD snapshot, the sync.mjs run inside it,
@@ -395,14 +543,7 @@ async function snapshotProjectPaths(snapshot: string): Promise<string[]> {
 export async function runSyncGate(
 	target: SyncGateTarget,
 ): Promise<SyncGateRun> {
-	const startedAt = Date.now();
-	const record = (
-		run: Omit<SyncGateRun, "at" | "durationMs">,
-	): SyncGateRun => ({
-		...run,
-		at: startedAt,
-		durationMs: Date.now() - startedAt,
-	});
+	const record = gateRecorder({ gate: "sync", ref: "head" });
 	if (target.project !== SYNC_GATE_PROJECT)
 		return record({
 			code: null,
@@ -468,7 +609,7 @@ export async function runSyncGate(
 		// twin's own bytes. user/ files and root rules keep the plain behavior.
 		const skipped: SyncGateSkip[] = [];
 		const skipFiles: SyncGateFileHash[] = [];
-		for (const path of await snapshotProjectPaths(snapshot)) {
+		for (const path of await snapshotFiles(snapshot, "projects")) {
 			if (changed.has(path)) continue;
 			const twin = installedTwin(path, target.workspaceRoot, target.home);
 			if (twin === null) continue;
@@ -520,22 +661,186 @@ export async function runSyncGate(
 	}
 }
 
+/** Resolves a read gate's ref to a commit sha. `head` keeps the clean-worktree
+ *  guard (the evidence must describe a commit); `main` reads no worktree state,
+ *  so no guard applies. */
+async function resolveGateRef(
+	t: ReadGateTarget,
+): Promise<{ head: string } | { error: string }> {
+	if (t.ref === "head") {
+		const clean = await checkCleanWorktree(t.worktree, t.alateDir, t.home);
+		if (!clean.ok)
+			return {
+				error: clean.status ? `${clean.error}:\n${clean.status}` : clean.error,
+			};
+	}
+	const rev = t.ref === "head" ? "HEAD" : "refs/heads/main";
+	const out = await gitOut(t.worktree, ["rev-parse", rev], t.alateDir, t.home);
+	const head = out?.trim().split("\n")[0]?.trim() ?? "";
+	if (!/^[0-9a-f]{40}$/.test(head))
+		return { error: `cannot resolve ${rev} to a commit; nothing to read` };
+	return { head };
+}
+
+/** A read gate's output: one line each with a trailing newline, as a child
+ *  prints it, under the install gate's cap. */
+function gateOutput(lines: readonly string[]): {
+	output: string;
+	truncated: boolean;
+} {
+	const output = `${lines.join("\n")}\n`;
+	return output.length > GATE_OUTPUT_CAP
+		? { output: output.slice(0, GATE_OUTPUT_CAP), truncated: true }
+		: { output, truncated: false };
+}
+
+/** The `sync-projects` gate: the source and installed sha256 pair of every file
+ *  below projects/<dataProject>/ at the ref's commit. It reads an archive of the
+ *  commit and the installed twins, and writes nothing outside its temp dir. */
+export async function runSyncProjectsGate(
+	target: SyncProjectsTarget,
+): Promise<SyncGateRun> {
+	const record = gateRecorder({
+		gate: "sync-projects",
+		ref: target.ref,
+		project: target.dataProject,
+	});
+	if (target.project !== SYNC_GATE_PROJECT)
+		return record(refusal(`sync_gate runs only on ${SYNC_GATE_PROJECT} cards`));
+	const resolved = await resolveGateRef(target);
+	if ("error" in resolved) return record(refusal(resolved.error));
+	const { head } = resolved;
+	const snapshot = await extractSnapshot(
+		target.worktree,
+		head,
+		target.alateDir,
+		target.home,
+	);
+	try {
+		const root = `projects/${target.dataProject}`;
+		const paths = (await snapshotFiles(snapshot, root)).sort();
+		if (paths.length === 0)
+			return record(
+				refusal(`no files under ${root}/ at ${target.ref} ${head}`, head),
+			);
+		const files = await fileHashes(target, snapshot, paths);
+		const lines = files.map((f) => {
+			const status = f.match
+				? "match"
+				: f.installedSha256 === null
+					? "missing"
+					: "differ";
+			return `${status} ${f.path} source=${f.sourceSha256} installed=${f.installedSha256 ?? "missing"}`;
+		});
+		const differ = files.filter((f) => !f.match).length;
+		lines.push(
+			`sync-projects ${target.dataProject} at ${target.ref} ${head}: ${files.length} files, ${differ} differ`,
+		);
+		return record({
+			head,
+			code: differ === 0 ? 0 : 1,
+			...gateOutput(lines),
+			files,
+		});
+	} finally {
+		await rm(snapshot, { recursive: true, force: true }).catch(() => {});
+	}
+}
+
+/** The `agent-data-sync` gate: ottr's agent-data-sync check (the shared
+ *  agentDataProblems), with the source bytes read from the ref's commit instead
+ *  of the live agent-data checkout. It only reads. */
+export async function runAgentDataSyncGate(
+	target: AgentDataSyncTarget,
+): Promise<SyncGateRun> {
+	const record = gateRecorder({ gate: "agent-data-sync", ref: target.ref });
+	if (target.project !== SYNC_GATE_PROJECT)
+		return record(refusal(`sync_gate runs only on ${SYNC_GATE_PROJECT} cards`));
+	if (target.ottrDir === null)
+		return record(
+			refusal(
+				"the ottr project is not registered; no AGENTS.md machine copy to compare",
+			),
+		);
+	const resolved = await resolveGateRef(target);
+	if ("error" in resolved) return record(refusal(resolved.error));
+	const { head } = resolved;
+	const machinePath = join(target.ottrDir, "AGENTS.md");
+	const sourcePath = `${head}:${OTTR_AGENTS_SOURCE}`;
+	const [branch, source, machine] = await Promise.all([
+		gitOut(
+			target.agentDataDir,
+			["branch", "--show-current"],
+			target.alateDir,
+			target.home,
+		),
+		gitBytes(
+			target.worktree,
+			["show", ...NO_EXT_DIFF, sourcePath],
+			target.alateDir,
+			target.home,
+		),
+		readFile(machinePath).catch(() => null),
+	]);
+	const problems = agentDataProblems({
+		branch: branch?.trim() ?? "",
+		machine,
+		source,
+		machinePath,
+		sourcePath,
+	});
+	const sourceSha256 =
+		source === null ? null : createHash("sha256").update(source).digest("hex");
+	const installedSha256 =
+		machine === null
+			? null
+			: createHash("sha256").update(machine).digest("hex");
+	return record({
+		head,
+		code: problems.length === 0 ? 0 : 1,
+		// The check's own console lines: the ok line, or the header and each
+		// problem indented as `console.error(" ", problem)` prints it.
+		...gateOutput(
+			problems.length === 0
+				? [AGENT_DATA_SYNC_OK]
+				: [AGENT_DATA_SYNC_HEADER, ...problems.map((p) => `  ${p}`)],
+		),
+		files: [
+			{
+				path: OTTR_AGENTS_SOURCE,
+				sourceSha256,
+				installedSha256,
+				match: sourceSha256 !== null && sourceSha256 === installedSha256,
+			},
+		],
+	});
+}
+
 /** Gate runs serialize per project: sync.mjs installs into live state, so two
- *  concurrent runs for one project would race its manifests. In-process only;
- *  the board is one server process. */
+ *  concurrent runs for one project would race its manifests, and a read gate
+ *  must never hash a half install. In-process only; the board is one server
+ *  process. */
 const chains = new Map<string, Promise<unknown>>();
 
-/** Serialized entry point: queues this run behind the project's previous one. */
+/** Serialized entry point: queues this run behind the project's previous one,
+ *  whichever gate either run is. */
 export function runSyncGateQueued(
-	target: SyncGateTarget,
+	request: SyncGateRequest,
 ): Promise<SyncGateRun> {
-	const previous = chains.get(target.project) ?? Promise.resolve();
-	const next = previous.then(
-		() => runSyncGate(target),
-		() => runSyncGate(target),
-	);
+	const run = (): Promise<SyncGateRun> => {
+		switch (request.gate) {
+			case "sync-projects":
+				return runSyncProjectsGate(request);
+			case "agent-data-sync":
+				return runAgentDataSyncGate(request);
+			default:
+				return runSyncGate(request);
+		}
+	};
+	const previous = chains.get(request.project) ?? Promise.resolve();
+	const next = previous.then(run, run);
 	chains.set(
-		target.project,
+		request.project,
 		next.then(
 			() => undefined,
 			() => undefined,

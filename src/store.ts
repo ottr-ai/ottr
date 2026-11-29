@@ -1170,6 +1170,18 @@ function parseSyncGateRun(r: unknown): SyncGateRun | null {
 		: [];
 	return {
 		at: e.at,
+		// The OTTR-1362 gate fields round-trip only with a known value: an unknown
+		// gate or ref drops the field, never the record, and an absent gate reads
+		// as the OTTR-1267 `sync` gate.
+		...(e.gate === "sync" ||
+		e.gate === "sync-projects" ||
+		e.gate === "agent-data-sync"
+			? { gate: e.gate }
+			: {}),
+		...(e.ref === "head" || e.ref === "main" ? { ref: e.ref } : {}),
+		...(typeof e.project === "string" && e.project !== ""
+			? { project: e.project }
+			: {}),
 		head: typeof e.head === "string" ? e.head : undefined,
 		code: typeof e.code === "number" ? e.code : null,
 		output: typeof e.output === "string" ? e.output : "",

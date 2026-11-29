@@ -788,6 +788,12 @@ describe("turn loop", () => {
 		expect(run.env).toEqual({
 			OTTR_RETRO: "1",
 			OTTR_PROJECTS: store.name,
+			// The roots the proposal's acceptance reach is checked against at record time,
+			// and the target of a proposal that names no project.
+			OTTR_PROJECT_ROOTS: JSON.stringify([
+				{ project: store.name, roots: [store.path, store.tasksDir] },
+			]),
+			OTTR_RETRO_PROJECT: store.name,
 			// The catalog the proposal's model is checked against at record time.
 			OTTR_MODELS: "zai/glm-5.3-flash",
 		});
@@ -1613,6 +1619,47 @@ describe("turn loop", () => {
 			`retro: proposal dropped: unknown project "no-such-project" (known projects: ${store.name})`,
 		);
 		// The retro itself still settles done.
+		expect((await store.getTask(retro.id))!.stage).toBe("done");
+	});
+
+	test("a retro proposal whose acceptance names another project's checkout drops with the gate to use", async () => {
+		// The extension refuses such a proposal at the call when the run carries
+		// OTTR_PROJECT_ROOTS; this settle check is the backstop for a proposal past it.
+		const store = await freshStore();
+		const record = baseRecord();
+		const root = mkdtempSync(join(tmpdir(), "turn-test-"));
+		dirs.push(root);
+		const agent = await ProjectStore.open(join(root, "agent-data"));
+		stores.push(agent);
+		const projects = new Map([
+			[store.name, fakeProject(store)],
+			[agent.name, fakeProject(agent)],
+		]);
+		const loop = holdFollowUps(
+			projects,
+			fakeOps(record, { commitsAhead: async () => 0 }),
+		);
+		const foreign = join(store.path, "AGENTS.md");
+		record.proposal = {
+			prompt: `Sync the rule\n\n## Acceptance\n- sha256sum ${foreign} matches the source`,
+			model: null,
+			summary: null,
+			project: agent.name,
+		};
+		const retro = await store.createTask(
+			`${RETRO_MARKER}the retro`,
+			null,
+			"retro",
+		);
+
+		await loop.runTurn(store.name, retro.id);
+
+		expect(
+			(await agent.listTasks()).filter((t) => t.followUpOf === retro.id),
+		).toHaveLength(0);
+		expect(await logText(store, retro.id)).toContain(
+			`retro: proposal dropped: The Acceptance section names ${foreign}, which is in the checkout of project ${store.name}. The turn of a card in project agent-data cannot read that path. Name sync_gate with gate "sync-projects" and project "${store.name}" on that Acceptance line: the board runs the check.`,
+		);
 		expect((await store.getTask(retro.id))!.stage).toBe("done");
 	});
 
@@ -21335,6 +21382,10 @@ describe("turn survivor round 5 — run setup", () => {
 		expect(record.runs[0]!.env).toEqual({
 			OTTR_RETRO: "1",
 			OTTR_PROJECTS: store.name,
+			OTTR_PROJECT_ROOTS: JSON.stringify([
+				{ project: store.name, roots: [store.path, store.tasksDir] },
+			]),
+			OTTR_RETRO_PROJECT: store.name,
 		});
 	});
 

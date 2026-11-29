@@ -31,6 +31,7 @@ import { promisify } from "node:util";
 import { brotliCompress, gzip, gzipSync } from "node:zlib";
 import type { BunRequest, Serve, Server, ServerWebSocket } from "bun";
 import { generateVAPIDKeys, sendNotification, setVapidDetails } from "web-push";
+import { acceptanceReachError, projectRootsFor } from "./acceptanceReach.ts";
 import {
 	type AlateHealthResult,
 	type AlateOut,
@@ -426,6 +427,7 @@ import {
 import { prFeedbackReason } from "./supervisor.ts";
 import {
 	appendSyncGateRun,
+	parseSyncGateChoice,
 	runSyncGateQueued,
 	SYNC_GATE_PROJECT,
 	syncGateFilesError,
@@ -15603,6 +15605,10 @@ export async function createApp(deps: AppDeps) {
 					(x): x is string => typeof x === "string",
 				)
 			: undefined;
+		// The gate choice (docs/specs/server-run-gates.md): body-level, so a bad
+		// choice refuses before any record exists, like a bad files entry.
+		const choice = parseSyncGateChoice(r.body);
+		if ("error" in choice) return json({ error: choice.error }, 400);
 		const e = deps.projects.get(req.params.project);
 		if (!e) return json({ error: "unknown project" }, 404);
 		const grant = deps.runTokens?.check(req.headers.get("x-run-token")) ?? null;
@@ -15626,22 +15632,47 @@ export async function createApp(deps: AppDeps) {
 			return json({ error: `unknown task ${grant.taskId}` }, 403);
 		if (task.kind !== "work")
 			return json({ error: "sync_gate runs only in work runs" }, 403);
+		// Only the install gate runs alate's sync.mjs; the read gates use the alate
+		// path only as the pinned child env's ALATE_HOME.
 		const alate = deps.projects.get("alate");
-		if (!alate)
+		if (!alate && choice.gate === "sync")
 			return json({ error: "the alate project is not registered" }, 400);
 		const wt = task.worktree ?? join(e.store.worktreesDir, task.id);
 		if (!existsSync(wt)) return json({ error: `no worktree at ${wt}` }, 409);
-		const run = await runSyncGateQueued({
+		const common = {
 			project: grant.project,
 			worktree: wt,
-			alateDir: alate.path,
-			workspaceRoot: workspaceRootFor(e.path),
+			alateDir: alate?.path ?? "",
 			// The child's install target must equal the twin base: the server's own
 			// home (compose: /root on the shared worker home volume).
 			home: process.env.HOME ?? "",
-			base: task.base,
-			...(extraFiles !== undefined ? { extraFiles } : {}),
-		});
+		};
+		const run = await runSyncGateQueued(
+			choice.gate === "sync-projects"
+				? {
+						...common,
+						gate: choice.gate,
+						ref: choice.ref,
+						workspaceRoot: workspaceRootFor(e.path),
+						dataProject: choice.project,
+					}
+				: choice.gate === "agent-data-sync"
+					? {
+							...common,
+							gate: choice.gate,
+							ref: choice.ref,
+							// The agent-data main checkout (its branch) and the ottr main
+							// checkout (its AGENTS.md); an unregistered ottr records a refusal.
+							agentDataDir: e.path,
+							ottrDir: deps.projects.get("ottr")?.path ?? null,
+						}
+					: {
+							...common,
+							workspaceRoot: workspaceRootFor(e.path),
+							base: task.base,
+							...(extraFiles !== undefined ? { extraFiles } : {}),
+						},
+		);
 		// The record lands in the store before the turn sees it: tracked data the
 		// report can cite without the agent forging it. Re-read the current log so
 		// the append never drops a record a concurrent write added.
@@ -15800,6 +15831,15 @@ export async function createApp(deps: AppDeps) {
 	> {
 		const promptRes = validateTaskPrompt(body);
 		if (promptRes instanceof Response) return promptRes;
+		// Acceptance reach (docs/specs/server-run-gates.md): the card's turn must be able
+		// to run every check its acceptance names, so a path under another project's
+		// checkout or task data dir refuses here, with the gate or card that covers it.
+		const unreachable = acceptanceReachError(
+			promptRes,
+			e.name,
+			projectRootsFor(deps.projects.values()),
+		);
+		if (unreachable !== null) return json({ error: unreachable }, 400);
 		// Agents filing cards from another task's run pass that task here; the link renders in both drawers.
 		let followUpOf: string | null = null;
 		let followUpOfProject: string | null = null;

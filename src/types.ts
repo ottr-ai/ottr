@@ -944,6 +944,15 @@ export interface SyncGateSkip {
 	reason: string;
 }
 
+/** The gates the sync_gate tool runs (docs/specs/server-run-gates.md): `sync`
+ *  installs the card's HEAD with alate's sync.mjs; `sync-projects` and
+ *  `agent-data-sync` only read and record hash evidence. */
+export type SyncGateKind = "sync" | "sync-projects" | "agent-data-sync";
+
+/** The commit a gate reads: the card worktree's committed HEAD, or the data
+ *  repo's `refs/heads/main`. */
+export type SyncGateRef = "head" | "main";
+
 /** One run of the agent-data sync gate the board executed for a work card
  *  (docs/specs/agent-data-sync-gate.md). Board-written tracked data: the record
  *  lands in the store before the turn sees it, so a report can cite it without
@@ -951,6 +960,13 @@ export interface SyncGateSkip {
 export interface SyncGateRun {
 	/** Epoch milliseconds when the gate run started. */
 	at: number;
+	/** Which gate ran; absent means `sync` (records written before OTTR-1362). */
+	gate?: SyncGateKind;
+	/** The ref the gate read (its sha rides in `head`); absent on records written
+	 *  before OTTR-1362, which always ran on the card's HEAD. */
+	ref?: SyncGateRef;
+	/** The `projects/<project>/` target of a `sync-projects` run. */
+	project?: string;
 	/** The commit sha the gate ran against: sync installs an immutable archive of
 	 *  HEAD, never the worktree's disk bytes. Absent on refusal records that
 	 *  never resolved a head and on records written before this field existed. */

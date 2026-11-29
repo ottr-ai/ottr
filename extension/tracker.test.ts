@@ -145,6 +145,8 @@ const envKeys = [
 	"OTTR_MODELS",
 	"OTTR_VM_RUNNER_URL",
 	"OTTR_CARD_ENV_NOTE",
+	"OTTR_PROJECT_ROOTS",
+	"OTTR_RETRO_PROJECT",
 ] as const;
 function setEnv(v: Partial<Record<(typeof envKeys)[number], string>>) {
 	for (const k of envKeys) if (v[k] !== undefined) process.env[k] = v[k];
@@ -977,6 +979,53 @@ describe("propose_task tool", () => {
 		});
 		expect(text(ok)).toBe(
 			"Recorded. Ottr files it as a held card when this retro ends.",
+		);
+	});
+
+	test("refuses a proposal whose acceptance names another project's checkout and spends nothing", async () => {
+		// docs/specs/server-run-gates.md: the retro run env carries every project's
+		// roots; an agent-data card cannot read /workspace/alate, so the call names
+		// the gate that runs that check on the board.
+		process.env.OTTR_RETRO = "1";
+		process.env.OTTR_PROJECT_ROOTS = JSON.stringify([
+			{ project: "alate", roots: ["/workspace/alate"] },
+			{ project: "agent-data", roots: ["/workspace/agent-data"] },
+		]);
+		const tools = await freshTools();
+		const refused = await tools.propose_task!.execute("t1", {
+			prompt:
+				"Fix the rule\n\n## Acceptance\n- `node /workspace/alate/sync.mjs` passes",
+			project: "agent-data",
+		});
+		expect(text(refused)).toBe(
+			'Error: The Acceptance section names /workspace/alate/sync.mjs, which is in the checkout of project alate. The turn of a card in project agent-data cannot read that path. Name sync_gate (gate "sync") on that Acceptance line: the board runs the check. Fix the Acceptance section and call propose_task again.',
+		);
+		// The fixed proposal names the gate on that line and records: the refusal
+		// left the one-proposal lock unspent.
+		const ok = await tools.propose_task!.execute("t2", {
+			prompt:
+				'Fix the rule\n\n## Acceptance\n- sync_gate gate "sync" runs /workspace/alate/sync.mjs with code 0',
+			project: "agent-data",
+		});
+		expect(text(ok)).toBe(
+			"Recorded. Ottr files it as a held card when this retro ends.",
+		);
+	});
+
+	test("a proposal without a project checks reach against the retro's own project", async () => {
+		// The stripped retro env has no OTTR_PROJECT: OTTR_RETRO_PROJECT names the
+		// project a proposal without one files on.
+		process.env.OTTR_RETRO = "1";
+		process.env.OTTR_RETRO_PROJECT = "agent-data";
+		process.env.OTTR_PROJECT_ROOTS = JSON.stringify([
+			{ project: "alate", roots: ["/workspace/alate"] },
+			{ project: "agent-data", roots: ["/workspace/agent-data"] },
+		]);
+		const refused = await (await freshTools()).propose_task!.execute("t1", {
+			prompt: "Fix the rule\n\n## Acceptance\n- /workspace/alate is clean",
+		});
+		expect(text(refused)).toBe(
+			'Error: The Acceptance section names /workspace/alate, which is in the checkout of project alate. The turn of a card in project agent-data cannot read that path. Name sync_gate (gate "sync") on that Acceptance line: the board runs the check. Fix the Acceptance section and call propose_task again.',
 		);
 	});
 });
@@ -2015,13 +2064,18 @@ describe("sync_gate tool", () => {
 		expect(fakePi().sync_gate).toBeUndefined();
 	});
 
-	test("present for work runs on agent-data cards, headless-safe, files-only parameter", () => {
+	test("present for work runs on agent-data cards, headless-safe, gate choice parameters", () => {
 		setEnv(gateEnv);
 		const tool = fakePi().sync_gate;
 		expect(tool).toBeDefined();
 		expect(tool?.approval).toBe("read");
 		expect(tool?.loadMode).toBe("essential");
-		expect(Object.keys(tool?.parameters ?? {})).toEqual(["files"]);
+		expect(Object.keys(tool?.parameters ?? {})).toEqual([
+			"files",
+			"gate",
+			"ref",
+			"project",
+		]);
 	});
 
 	test("missing run token refuses before any call", async () => {
@@ -2070,6 +2124,27 @@ describe("sync_gate tool", () => {
 		expect(JSON.parse(String(seen!.init.body))).toEqual({
 			files: ["projects/ottr/AGENTS.md", "guard.md"],
 		});
+	});
+
+	// docs/specs/server-run-gates.md: the gate choice rides the body as given, and
+	// the board applies the defaults, so an absent choice stays absent.
+	test("gate, ref and project ride the body only when given", async () => {
+		setEnv(gateEnv);
+		const bodies: unknown[] = [];
+		globalThis.fetch = (async (_url: string | URL, init: RequestInit) => {
+			bodies.push(JSON.parse(String(init.body)));
+			return new Response(JSON.stringify(record), { status: 200 });
+		}) as unknown as typeof fetch;
+		await fakePi().sync_gate!.execute("t1", {
+			gate: "sync-projects",
+			ref: "main",
+			project: "ottr",
+		});
+		await fakePi().sync_gate!.execute("t1", { gate: "agent-data-sync" });
+		expect(bodies).toEqual([
+			{ gate: "sync-projects", ref: "main", project: "ottr" },
+			{ gate: "agent-data-sync" },
+		]);
 	});
 
 	test("an error envelope surfaces the board's reason", async () => {

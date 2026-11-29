@@ -1,6 +1,8 @@
 # Agent-data sync gate: a turn runs the alate sync acceptance step itself
 
-Status: proposed (OTTR-1267).
+Status: proposed (OTTR-1267). OTTR-1362 adds the read gates
+`sync-projects` and `agent-data-sync`, the `ref` parameter, and the
+acceptance reach refusal: docs/specs/server-run-gates.md.
 
 ## Problem
 
