@@ -5,7 +5,9 @@
  * first failure: a passed step prints `canary-step <step> ok` on stdout, a failed one
  * prints one `canary-fail <step>: <error>` line on stderr and exits 1.
  *
- * Imports only `node:` modules and `bun:sqlite`: the turn uid reads no node_modules.
+ * Imports only `node:` modules and `bun:sqlite`, so the turn uid reads no repo
+ * node_modules. The commit step loads omp's own commit helper from the installed omp
+ * package, which the turn uid already reads to run omp.
  */
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
@@ -14,12 +16,13 @@ import {
 	closeSync,
 	mkdirSync,
 	openSync,
+	realpathSync,
 	rmSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 /** The absolute path of this script: the worker spawns it with process.execPath. */
 export const CANARY_SCRIPT: string = import.meta.path;
@@ -101,13 +104,58 @@ function git(args: string[]): string {
 	return r.stderr;
 }
 
-function commit(): void {
+/** The parts of omp's selective commit helper (the eval `commit.draft()` and
+ *  `draft.commit()` path) the commit step calls; no model takes part. */
+interface OmpCommitHelper {
+	createDraft(source: {
+		cwd: string;
+		journal: null;
+		caller: string;
+	}): Promise<{ take(target: { path: string }): string }>;
+	commitSelection(
+		draft: unknown,
+		request: { subject: string },
+		context: { journal: null; agent: { agent: string } },
+	): Promise<{ sha: string }>;
+}
+
+/** omp's commit helper from the installed omp package: `omp` (or OMP_BIN) resolves to
+ *  `<package>/dist/cli.js`, and the package ships its sources (scripts/eval-bridge-contract.ts
+ *  finds the bundle the same way). */
+async function ompCommitHelper(): Promise<OmpCommitHelper> {
+	const bin = process.env.OMP_BIN?.trim() || Bun.which("omp");
+	if (!bin)
+		throw new Error("omp is not on PATH: its commit helper cannot load");
+	const pkg = dirname(dirname(realpathSync(bin)));
+	const selective = join(pkg, "src", "commit", "selective");
+	const draft = await import(join(selective, "draft.ts"));
+	const apply = await import(join(selective, "apply.ts"));
+	return {
+		createDraft: draft.createDraft,
+		commitSelection: apply.commitSelection,
+	};
+}
+
+/** A commit through omp's commit helper path, the one a turn's commits take, with the
+ *  turn's git env and the repo's hooks. */
+async function commit(): Promise<void> {
 	writeFileSync(
 		".ottr-canary",
 		`${process.pid} ${randomBytes(8).toString("hex")}\n`,
 	);
-	git(["add", ".ottr-canary"]);
-	git(["commit", "-q", "-m", "canary"]);
+	const helper = await ompCommitHelper();
+	const draft = await helper.createDraft({
+		cwd: process.cwd(),
+		journal: null,
+		caller: "canary",
+	});
+	// No change journal: nothing is attributed, so the step takes its own file.
+	draft.take({ path: ".ottr-canary" });
+	await helper.commitSelection(
+		draft,
+		{ subject: "canary" },
+		{ journal: null, agent: { agent: "canary" } },
+	);
 }
 
 /** git exits 0 when it cannot read the turn HOME's git config dir: only a warning shows it. */

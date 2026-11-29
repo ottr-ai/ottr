@@ -205,6 +205,12 @@ interface FakeOptions {
 	imageIdCode?: number;
 	/** Exit code of `image tag` (the rollback's tag). */
 	tagCode?: number;
+	/** Exit code of the canary-rollback record write (`printf %s '<json>' >
+	 *  /etc/ottr/canary-rollback`). Unset = 0. */
+	canaryRollbackWriteCode?: number;
+	/** The runner whose hold renewal the board refuses: every POST /api/drain for it
+	 *  after its first one exits 1. */
+	refuseRenew?: string;
 	/** Runs after each poll wait: work that lands in the checkout mid-hold. */
 	onWait?: () => void;
 }
@@ -273,6 +279,8 @@ interface PollCounters {
 	detach: number;
 	dlist: number;
 	canaryGet: number;
+	/** The runners that got a hold POST already (a later POST for one is a renewal). */
+	held: Set<string>;
 }
 
 /** The scripted answer lists (the last entry repeats; an absent list answers its fallback). */
@@ -392,6 +400,11 @@ function recordExec(
 	o: FakeOptions,
 	rec: FakeRecord,
 ): ExecResult | null {
+	// The canary-rollback record write: checked first, as its stop text is free text.
+	if (line.endsWith("> /etc/ottr/canary-rollback")) {
+		rec.calls.push(line);
+		return { code: o.canaryRollbackWriteCode ?? 0, out: "" };
+	}
 	if (line.includes("seed-failed")) {
 		rec.calls.push(line);
 		if (line.includes("cat "))
@@ -614,9 +627,22 @@ function freesExec(a: PollAnswers, n: PollCounters): ExecResult {
 	return code ? { code, out: "HTTP 404\n" } : { code: 0, out: "" };
 }
 
-/** The hold itself (POST /api/drain): the scripted exit codes in call order. */
-function holdsExec(a: PollAnswers, n: PollCounters): ExecResult {
+/** The hold itself (POST /api/drain): the scripted exit codes in call order; a renewal
+ *  of `refuseRenew` (its hold POST after the first) exits 1. */
+function holdsExec(
+	line: string,
+	o: FakeOptions,
+	a: PollAnswers,
+	n: PollCounters,
+): ExecResult {
 	const code = a.holds[Math.min(n.hold++, a.holds.length - 1)] ?? 0;
+	const runner = /\\"runner\\":\\"([^\\"]*)\\"/.exec(line)?.[1];
+	if (runner !== undefined) {
+		const renewal = n.held.has(runner);
+		n.held.add(runner);
+		if (renewal && runner === o.refuseRenew)
+			return { code: 1, out: "HTTP 409\n" };
+	}
 	return code ? { code, out: "HTTP 404\n" } : { code: 0, out: "" };
 }
 
@@ -690,6 +716,7 @@ function canaryExec(
 
 /** The poll-style exec answers, in the drain flow's order; null when the line is none of them. */
 function pollExec(
+	line: string,
 	f: DockerFlags,
 	a: PollAnswers,
 	o: FakeOptions,
@@ -699,7 +726,7 @@ function pollExec(
 	if (f.wt) return waitTurnsExec(o);
 	if (f.get) return getsExec(a, n);
 	if (f.free) return freesExec(a, n);
-	if (f.drain) return holdsExec(a, n);
+	if (f.drain) return holdsExec(line, o, a, n);
 	if (f.detach) return detachExec(a, n);
 	if (f.dlist) return dlistExec(a, n);
 	return canaryExec(f, o, n);
@@ -743,7 +770,7 @@ function postExec(
 	if (built !== null) return built;
 	const query = queryExec(args, line, o);
 	if (query !== null) return query;
-	const poll = pollExec(dockerFlags(line), a, o, n);
+	const poll = pollExec(line, dockerFlags(line), a, o, n);
 	if (poll !== null) return poll;
 	if (args.includes("restart")) return restartExec(o);
 	if (args.includes("exec"))
@@ -809,6 +836,7 @@ function fakes(o: FakeOptions = {}): FakeRun {
 		detach: 0,
 		dlist: 0,
 		canaryGet: 0,
+		held: new Set(),
 	};
 	// A real epoch, not 0: the hold limit must measure the time since the hold, not the clock.
 	let clock = Date.UTC(2026, 9, 16);
@@ -1050,6 +1078,9 @@ const ROLLBACK_SVC = (s: string): [string, string, string] => [
 	`image tag sha256:0ld-${s} ottr-worker:local`,
 	UP_SVC(s),
 ];
+/** The canary-rollback record write: the rollback's real outcome for the board. */
+const ROLLBACK_RECORD = (record: { ok: boolean; text: string }) =>
+	`compose -f c.yml exec -T server sh -c printf %s '${JSON.stringify(record)}' > /etc/ottr/canary-rollback`;
 /** A GET /api/drain answer: worker-a and worker-b turn counts, `preparing` total. */
 const st = (a: number, b: number, preparing = 0) =>
 	JSON.stringify({
@@ -2035,6 +2066,9 @@ describe("rolling restart", () => {
 			HEALTH,
 			// The canary runs on both rolled workers and passes; then both holds end.
 			CANARY,
+			// The canary poll's 5 s pause renews the hold of each rolled worker.
+			HOLD,
+			HOLD,
 			CANARY_GET,
 			FREE,
 			FREE,
@@ -2052,14 +2086,17 @@ describe("rolling restart", () => {
 			PRUNE,
 		]);
 		// Each hold names only its own runner, and the renewal re-holds worker-a;
-		// the server step holds local first, then the workers. No board-wide hold
-		// with commit subjects exists any more, and COUNT_TURNS never runs.
+		// the canary poll renews both rolled workers; the server step holds local
+		// first, then the workers. No board-wide hold with commit subjects exists
+		// any more, and COUNT_TURNS never runs.
 		expect(postBody(f, 0)).toEqual({ runner: "worker-a" });
 		expect(postBody(f, 1)).toEqual({ runner: "worker-a" });
 		expect(postBody(f, 2)).toEqual({ runner: "worker-b" });
-		expect(postBody(f, 3)).toEqual({ runner: "local" });
-		expect(postBody(f, 4)).toEqual({ runner: "worker-a" });
-		expect(postBody(f, 5)).toEqual({ runner: "worker-b" });
+		expect(postBody(f, 3)).toEqual({ runner: "worker-a" });
+		expect(postBody(f, 4)).toEqual({ runner: "worker-b" });
+		expect(postBody(f, 5)).toEqual({ runner: "local" });
+		expect(postBody(f, 6)).toEqual({ runner: "worker-a" });
+		expect(postBody(f, 7)).toEqual({ runner: "worker-b" });
 		expect(f.calls).not.toContain(COUNT);
 		const deletes = f.drains.filter((l) => l.includes("'DELETE'"));
 		expect(deletes.some((l) => l.includes("worker-a"))).toBe(true);
@@ -2100,6 +2137,8 @@ describe("rolling restart", () => {
 			UP_SVC("worker-b"),
 			HEALTH,
 			CANARY,
+			HOLD,
+			HOLD,
 			CANARY_GET,
 			FREE,
 			FREE,
@@ -2116,10 +2155,12 @@ describe("rolling restart", () => {
 			DEPLOYED(main),
 			PRUNE,
 		]);
-		// The roll holds each worker until the canary, then the restart window
-		// holds local first, then the workers.
+		// The roll holds each worker until the canary (its poll renews both), then
+		// the restart window holds local first, then the workers.
 		const posts = f.drains.filter((l) => l.includes("'POST'"));
 		expect(posts.map((_, i) => postBody(f, i))).toEqual([
+			{ runner: "worker-a" },
+			{ runner: "worker-b" },
 			{ runner: "worker-a" },
 			{ runner: "worker-b" },
 			{ runner: "local" },
@@ -2145,9 +2186,10 @@ describe("rolling restart", () => {
 		});
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
 		// The busy runner is never held; the idle one is held only from its
-		// recreate to the canary's end.
+		// recreate to the canary's end, and the canary poll renews it.
 		const posts = f.drains.filter((l) => l.includes("'POST'"));
 		expect(posts.map((_, i) => postBody(f, i))).toEqual([
+			{ runner: "worker-b" },
 			{ runner: "worker-b" },
 		]);
 		expect(f.calls).toEqual([
@@ -2168,6 +2210,7 @@ describe("rolling restart", () => {
 			// The canary checks the rolled worker-b even though worker-a keeps
 			// the server step waiting.
 			CANARY,
+			HOLD,
 			CANARY_GET,
 			FREE,
 			// The run still prunes, then the skipped runner's turn streams through
@@ -2214,6 +2257,8 @@ describe("rolling restart", () => {
 			UP_SVC("worker-b"),
 			HEALTH,
 			CANARY,
+			HOLD,
+			HOLD,
 			CANARY_GET,
 			FREE,
 			FREE,
@@ -2234,7 +2279,8 @@ describe("rolling restart", () => {
 		const { main, ci } = checkout();
 		bump(ci, "1.1.0");
 		// Exactly 6 h: the hold phase has not started, so the busy runner is
-		// skipped with no hold (only the idle worker-b is held for its roll).
+		// skipped with no hold (only the idle worker-b is held for its roll, and
+		// the canary poll renews that hold).
 		const f = fakes({
 			newImage: true,
 			running: RUNNING3,
@@ -2244,6 +2290,7 @@ describe("rolling restart", () => {
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
 		const posts = f.drains.filter((l) => l.includes("'POST'"));
 		expect(posts.map((_, i) => postBody(f, i))).toEqual([
+			{ runner: "worker-b" },
 			{ runner: "worker-b" },
 		]);
 		expect(f.logs.join("\n")).toContain(
@@ -2311,6 +2358,8 @@ describe("rolling restart", () => {
 			UP_SVC("worker-b"),
 			HEALTH,
 			CANARY,
+			HOLD,
+			HOLD,
 			CANARY_GET,
 			FREE,
 			FREE,
@@ -2339,7 +2388,7 @@ describe("rolling restart", () => {
 		// The board counts no turn, but the worker's own /detached still runs one:
 		// the idle-first check asks the worker, and the runner is skipped like a
 		// busy one. worker-a is never held; only the idle worker-b is held for
-		// its roll.
+		// its roll, and the canary poll renews that hold.
 		const f = fakes({
 			newImage: true,
 			running: RUNNING3,
@@ -2351,6 +2400,7 @@ describe("rolling restart", () => {
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
 		const posts = f.drains.filter((l) => l.includes("'POST'"));
 		expect(posts.map((_, i) => postBody(f, i))).toEqual([
+			{ runner: "worker-b" },
 			{ runner: "worker-b" },
 		]);
 		expect(f.calls).not.toContain(UP_SVC("worker-a"));
@@ -2785,6 +2835,8 @@ describe("rolling restart", () => {
 			...COMPARE_SVC("worker-b"),
 			UP_SVC("worker-b"),
 			CANARY,
+			// Only the held worker-a gets its hold renewed in the canary poll.
+			HOLD,
 			CANARY_GET,
 			FREE,
 			...COMPARE_SVC("server"),
@@ -2981,6 +3033,8 @@ describe("rolling restart", () => {
 			UP_SVC("worker-b"),
 			HEALTH,
 			CANARY,
+			HOLD,
+			HOLD,
 			CANARY_GET,
 			FREE,
 			FREE,
@@ -3299,6 +3353,8 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			...IDLE_ROLL,
 			CANARY,
+			HOLD,
+			HOLD,
 			CANARY_GET,
 			// Each worker gets its own saved image id back under the compose
 			// image name, recreates, and answers its healthz again.
@@ -3306,6 +3362,8 @@ describe("rolling restart", () => {
 			HEALTH,
 			...ROLLBACK_SVC("worker-b"),
 			HEALTH,
+			// The board learns that every rollback succeeded.
+			ROLLBACK_RECORD({ ok: true, text: "" }),
 			// Then the holds end; no server step, no deploy record, no prune.
 			FREE,
 			FREE,
@@ -3340,7 +3398,12 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			...IDLE_ROLL,
 			CANARY,
+			// Each 5 s canary poll pause renews both rolled workers' holds.
+			HOLD,
+			HOLD,
 			CANARY_GET,
+			HOLD,
+			HOLD,
 			CANARY_GET,
 			FREE,
 			FREE,
@@ -3421,8 +3484,15 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			...IDLE_ROLL,
 			CANARY,
+			HOLD,
+			HOLD,
 			CANARY_GET,
 			...ROLLBACK_SVC("worker-a").slice(0, 2),
+			// The board learns that the rollback failed, with the stop text.
+			ROLLBACK_RECORD({
+				ok: false,
+				text: "the rollback of worker-a to sha256:0ld-worker-a failed: Error: No such image",
+			}),
 		]);
 		expect(f.logs.join("\n")).toContain(
 			"stopped: the rollback of worker-a to sha256:0ld-worker-a failed: Error: No such image",
@@ -3523,9 +3593,240 @@ describe("rolling restart", () => {
 		);
 		expect(f.logs.join("\n")).not.toContain("cannot end");
 		// One POST holds 30 min: worker-a's initial hold, three renewals, worker-b's
-		// initial hold, and the server step's holds for local and both workers.
+		// initial hold, the canary poll's renewal of both rolled workers, and the
+		// server step's holds for local and both workers.
 		const posts = f.drains.filter((l) => l.includes("'POST'"));
-		expect(posts).toHaveLength(8);
+		expect(posts).toHaveLength(10);
+	}, 60_000);
+
+	test("every wait after a worker rolls renews its hold until the canary, past the 30 min one POST holds", async () => {
+		const { main, ci } = checkout();
+		bump(ci, "1.1.0");
+		// The hold phase: worker-a is idle and rolls at once; worker-b keeps a turn
+		// for 70 polls of 30 s (35 min, longer than one POST holds), then idles.
+		const f = fakes({
+			newImage: true,
+			running: RUNNING3,
+			gets: [...Array<string>(70).fill(st(0, 1)), st(0, 0)],
+			waitSince: String(Date.UTC(2026, 9, 16) - 7 * 60 * 60_000),
+		});
+		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
+		const poll = [HOLD, GET, HOLD];
+		expect(f.calls).toEqual([
+			PS,
+			BUILD,
+			CFGJSON,
+			GET,
+			CAT_WAIT,
+			...COMPARE_SVC("worker-a"),
+			HOLD,
+			DETACHED_SVC("worker-a"),
+			...IMAGE_ID_SVC("worker-a"),
+			UP_SVC("worker-a"),
+			HEALTH,
+			...COMPARE_SVC("worker-b"),
+			HOLD,
+			// Each of worker-b's polls: the pause renews worker-a, then the read,
+			// then worker-b's own renewal.
+			...Array<string[]>(70).fill(poll).flat(),
+			DETACHED_SVC("worker-b"),
+			...IMAGE_ID_SVC("worker-b"),
+			UP_SVC("worker-b"),
+			HEALTH,
+			CANARY,
+			HOLD,
+			HOLD,
+			CANARY_GET,
+			// worker-a's hold ends only after the canary.
+			FREE,
+			FREE,
+			...SERVER_STEP(main),
+		]);
+		expect(f.waits).toEqual([...Array<number>(70).fill(30_000), 5_000]);
+		// worker-a's hold POSTs: its first hold, one after each of worker-b's 70
+		// poll waits, one after the canary poll, and the server step's window hold.
+		const posts = f.drains.filter((l) => l.includes("'POST'"));
+		expect(posts.map((_, i) => postBody(f, i))).toEqual(
+			[
+				"worker-a",
+				"worker-b",
+				...Array<string[]>(70).fill(["worker-a", "worker-b"]).flat(),
+				"worker-a",
+				"worker-b",
+				"local",
+				"worker-a",
+				"worker-b",
+			].map((runner) => ({ runner })),
+		);
+		expect(posts.filter((l) => l.includes("worker-a"))).toHaveLength(73);
+		const deletes = f.drains.filter((l) => l.includes("'DELETE'"));
+		expect(deletes[0]).toContain("worker-a");
+	}, 60_000);
+
+	test("a refused hold renewal of a rolled worker fails a passed canary: both workers roll back, and the server does not roll", async () => {
+		const { main, ci } = checkout();
+		bump(ci, "1.1.0");
+		// The hold phase: worker-a rolls at once; worker-b waits two polls, and
+		// the board refuses each renewal of worker-a's hold in those pauses.
+		const f = fakes({
+			newImage: true,
+			running: RUNNING3,
+			gets: [st(0, 1), st(0, 1), st(0, 0)],
+			waitSince: String(Date.UTC(2026, 9, 16) - 7 * 60 * 60_000),
+			refuseRenew: "worker-a",
+		});
+		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
+		expect(f.calls).toEqual([
+			PS,
+			BUILD,
+			CFGJSON,
+			GET,
+			CAT_WAIT,
+			...COMPARE_SVC("worker-a"),
+			HOLD,
+			DETACHED_SVC("worker-a"),
+			...IMAGE_ID_SVC("worker-a"),
+			UP_SVC("worker-a"),
+			HEALTH,
+			...COMPARE_SVC("worker-b"),
+			HOLD,
+			HOLD,
+			GET,
+			HOLD,
+			HOLD,
+			GET,
+			HOLD,
+			DETACHED_SVC("worker-b"),
+			...IMAGE_ID_SVC("worker-b"),
+			UP_SVC("worker-b"),
+			HEALTH,
+			// The canary passes, but worker-a was free to take turns on the
+			// untested image: both rolled workers run their previous image again.
+			CANARY,
+			HOLD,
+			HOLD,
+			CANARY_GET,
+			...ROLLBACK_SVC("worker-a"),
+			HEALTH,
+			...ROLLBACK_SVC("worker-b"),
+			HEALTH,
+			ROLLBACK_RECORD({ ok: true, text: "" }),
+			FREE,
+			FREE,
+		]);
+		const log = f.logs.join("\n");
+		expect(log).toContain(
+			"the board refused to renew the hold of worker-a: it may have taken turns on the untested image",
+		);
+		expect(log).toContain(
+			"stopped: the canary failed: the rolled workers run their previous image again, and the server does not roll",
+		);
+		expect(f.calls).not.toContain(UP_SVC("server"));
+		expect(log).not.toContain("the stack runs main at");
+	}, 60_000);
+
+	test("a failed rollback recreate writes its stop text to the canary-rollback record, cleaned and cut to 500 characters", async () => {
+		const { main, ci } = checkout();
+		bump(ci, "1.1.0");
+		const f = fakes({
+			newImage: true,
+			running: RUNNING3,
+			gets: [st(0, 0)],
+			canary: "fail",
+		});
+		// worker-a's first recreate (the roll) works; its second (the rollback)
+		// fails with output that holds a single quote, control characters (a run
+		// of two becomes one space), and more than 500 characters.
+		const out = `it's\tbroken\r\n${"x".repeat(600)}`;
+		let ups = 0;
+		const docker: Deps["docker"] = (...a) => {
+			if (a.at(-1) === "worker-a" && a.includes("up") && ++ups === 2) {
+				// The fake records the failed recreate like any other call.
+				f.calls.push(UP_SVC("worker-a"));
+				return Promise.resolve({ code: 1, out });
+			}
+			return f.deps.docker(...a);
+		};
+		expect(
+			await updateImage(main, ["-f", "c.yml"], { ...f.deps, docker }),
+		).toBe(1);
+		const text = `docker compose up --wait worker-a failed: its broken ${"x".repeat(600)}`;
+		expect(f.calls).toEqual([
+			...IDLE_ROLL,
+			CANARY,
+			HOLD,
+			HOLD,
+			CANARY_GET,
+			...ROLLBACK_SVC("worker-a"),
+			// The record names the failed step; worker-b never rolls back, and the
+			// holds lapse.
+			ROLLBACK_RECORD({ ok: false, text: text.slice(0, 500) }),
+		]);
+		expect(f.logs.join("\n")).toContain(
+			`stopped: docker compose up --wait worker-a failed: ${out}`,
+		);
+		expect(f.drains.some((l) => l.includes("'DELETE'"))).toBe(false);
+	}, 60_000);
+
+	test("a failed canary writes the ok rollback record after every rollback and before the holds end; a failed write only logs", async () => {
+		const { main, ci } = checkout();
+		bump(ci, "1.1.0");
+		const f = fakes({
+			newImage: true,
+			running: RUNNING3,
+			gets: [st(0, 0)],
+			canary: "fail",
+			canaryRollbackWriteCode: 1,
+		});
+		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
+		// The ok record follows worker-b's rollback (its healthz probe is the
+		// last one) and comes before both holds end.
+		const record = f.calls.indexOf(ROLLBACK_RECORD({ ok: true, text: "" }));
+		expect(record).toBeGreaterThan(
+			f.calls.lastIndexOf(ROLLBACK_SVC("worker-b")[2]),
+		);
+		expect(record).toBe(f.calls.lastIndexOf(HEALTH) + 1);
+		expect(f.calls.slice(record + 1)).toEqual([FREE, FREE]);
+		const log = f.logs.join("\n");
+		expect(log).toContain(
+			"the canary-rollback record write failed: the board cannot show the rollback result",
+		);
+		expect(log).toContain(
+			"stopped: the canary failed: the rolled workers run their previous image again, and the server does not roll",
+		);
+	}, 60_000);
+
+	test("a passed canary ends the roll holds: the server step's polls renew only local", async () => {
+		const { main, ci } = checkout();
+		bump(ci, "1.1.0");
+		// The hold phase: both workers roll at once and the canary passes; then
+		// local keeps a turn over two server-step polls.
+		const f = fakes({
+			newImage: true,
+			running: RUNNING3,
+			gets: [st(0, 0), stl(0, 0, 1), stl(0, 0, 1), stl(0, 0, 0)],
+			waitSince: String(Date.UTC(2026, 9, 16) - 7 * 60 * 60_000),
+		});
+		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
+		expect(f.waits).toEqual([5_000, 30_000, 30_000]);
+		const posts = f.drains.filter((l) => l.includes("'POST'"));
+		expect(posts.map((_, i) => postBody(f, i))).toEqual(
+			[
+				"worker-a",
+				"worker-b",
+				// The canary poll renews both rolled workers.
+				"worker-a",
+				"worker-b",
+				// The server step: local's hold and its two renewals, then the
+				// restart window's worker holds. No pause renews a rolled worker.
+				"local",
+				"local",
+				"local",
+				"worker-a",
+				"worker-b",
+			].map((runner) => ({ runner })),
+		);
+		expect(f.calls).toContain(UP_SVC("server"));
 	}, 60_000);
 
 	test("a runner body that is no JSON keeps the whole-board flow", async () => {
@@ -4174,10 +4475,11 @@ describe("rolling restart", () => {
 		expect(f.calls).not.toContain(RESTART);
 		expect(f.calls).not.toContain(UP_SVC("server"));
 		expect(f.calls).not.toContain(UP);
-		// The roll holds worker-a and worker-b until the canary; then the local
-		// hold is the server step's first act, before the fresh read.
-		expect(postBody(f, 2)).toEqual({ runner: "local" });
-		expect(f.drains.filter((l) => l.includes("'POST'"))).toHaveLength(3);
+		// The roll holds worker-a and worker-b until the canary, and the canary
+		// poll renews both; then the local hold is the server step's first act,
+		// before the fresh read.
+		expect(postBody(f, 4)).toEqual({ runner: "local" });
+		expect(f.drains.filter((l) => l.includes("'POST'"))).toHaveLength(5);
 		expect(f.logs.join("\n")).toContain(
 			"local runs turns: the restart waits for an idle run",
 		);
@@ -4236,6 +4538,8 @@ describe("rolling restart", () => {
 			UP_SVC("worker-b"),
 			HEALTH,
 			CANARY,
+			HOLD,
+			HOLD,
 			CANARY_GET,
 			FREE,
 			FREE,
@@ -4257,10 +4561,10 @@ describe("rolling restart", () => {
 		expect(f.calls).not.toContain(RESTART);
 		expect(f.calls).not.toContain(UP_SVC("server"));
 		expect(f.calls).not.toContain(UP);
-		// The canary's roll holds come first; the local hold was the server
-		// step's first act, before the fresh read.
-		expect(postBody(f, 2)).toEqual({ runner: "local" });
-		expect(f.drains.filter((l) => l.includes("'POST'"))).toHaveLength(3);
+		// The canary's roll holds and their renewal in the canary poll come first;
+		// the local hold was the server step's first act, before the fresh read.
+		expect(postBody(f, 4)).toEqual({ runner: "local" });
+		expect(f.drains.filter((l) => l.includes("'POST'"))).toHaveLength(5);
 		expect(f.logs.join("\n")).toContain(
 			"local runs turns: the restart waits for an idle run",
 		);

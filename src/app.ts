@@ -78,6 +78,7 @@ import { acceptsGzip, boardBundle, bundleResponse } from "./boardBundle.ts";
 import { lookupBranchRules } from "./branchRules.ts";
 import {
 	CANARY_RECORD,
+	CANARY_ROLLBACK_RECORD,
 	canaryController,
 	canaryWarnings,
 	type StartRun,
@@ -7260,7 +7261,10 @@ export async function createApp(deps: AppDeps) {
 					? []
 					: quotaWarnings(quotaNow.limits, now, quotaSeen)),
 				// The post-roll canary's failed-turn notice (docs/specs/post-roll-canary.md).
-				...canaryWarnings(readBoardHomeFile(CANARY_RECORD)),
+				...canaryWarnings(
+					readBoardHomeFile(CANARY_RECORD),
+					readBoardHomeFile(CANARY_ROLLBACK_RECORD),
+				),
 			],
 			updates: await updatesView(),
 			alatePendingSince,

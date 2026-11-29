@@ -1989,16 +1989,54 @@ async function rollBack(
 }
 
 /**
+ * The rollback record next to the board home (docs/specs/post-roll-canary.md): the board
+ * shows the rollback's real outcome, never a claim it made before the rollback ran. The
+ * board removes the record when it writes a canary result, so it always belongs to the
+ * newest failed canary. Advisory: a failed write keeps the "runs now" line.
+ */
+async function rollbackRecord(
+	d: Deps,
+	compose: string[],
+	ok: boolean,
+	text: string,
+): Promise<void> {
+	// Control characters become spaces and single quotes go: they would end the printf's
+	// shell string (the seed-failed record does the same).
+	const clean = text
+		.replace(/[\p{Cc}]+/gu, " ")
+		.replaceAll("'", "")
+		.trim()
+		.slice(0, 500);
+	const w = await d.docker(
+		"compose",
+		...compose,
+		"exec",
+		"-T",
+		"server",
+		"sh",
+		"-c",
+		`printf %s '${JSON.stringify({ ok, text: clean })}' > /etc/ottr/canary-rollback`,
+	);
+	if (w.code !== 0)
+		d.log(
+			"the canary-rollback record write failed: the board cannot show the rollback result",
+		);
+}
+
+/**
  * The post-roll canary (docs/specs/post-roll-canary.md): the board runs one canary turn
  * for each project on each rolled worker. Null when it passes or the board has no canary
  * route: the holds end, and the server step follows. On a fail every rolled worker runs
  * its previous image again, the holds end, and the run stops before the server rolls.
+ * A rolled worker whose hold renewal the board refused (`unheld`) may have taken turns on
+ * the untested image, so it fails the gate like a failed canary.
  */
 async function canaryGate(
 	d: Deps,
 	compose: string[],
 	exec: (code: string) => Promise<{ code: number; out: string }>,
 	rolled: Rolled[],
+	unheld: ReadonlySet<string>,
 	stop: (why: string) => number,
 ): Promise<number | null> {
 	const verdict = await runCanary(
@@ -2006,14 +2044,27 @@ async function canaryGate(
 		exec,
 		rolled.map((r) => r.service),
 	);
-	if (verdict !== "fail") {
+	// No canary route: nothing was tested, so a lapsed hold changes nothing.
+	if (verdict === "skip" || (verdict === "pass" && unheld.size === 0)) {
 		await freeRolled(d, exec, rolled);
 		return null;
 	}
+	if (unheld.size > 0)
+		d.log(
+			`the board refused to renew the hold of ${[...unheld].join(", ")}: it may have taken turns on the untested image`,
+		);
 	for (const r of rolled) {
-		const early = await rollBack(d, compose, exec, r, stop);
-		if (early !== null) return early;
+		const failed: string[] = [];
+		const early = await rollBack(d, compose, exec, r, (why) => {
+			failed.push(why);
+			return stop(why);
+		});
+		if (early !== null) {
+			await rollbackRecord(d, compose, false, failed.join(" ") || r.service);
+			return early;
+		}
 	}
+	await rollbackRecord(d, compose, true, "");
 	await freeRolled(d, exec, rolled);
 	return stop(
 		"the canary failed: the rolled workers run their previous image again, and the server does not roll",
@@ -2443,10 +2494,25 @@ async function rollAndRestart(
 	// most HOLD_LIMIT_MS).
 	const holdTurns = (await pendingWaitMs(d, compose)) > RESTART_WAIT_WARN_MS;
 	let stuck = false;
+	// The workers that rolled and wait for the canary. Each one stays held until the
+	// canary ends: every poll pause after its roll (a later worker's turns wait and
+	// connect probe, the canary poll, the rollback) renews its hold, so no hold lapses
+	// (DRAIN_MS, 30 min) while a later runner keeps the roll waiting up to 1 h.
 	const rolled: Rolled[] = [];
+	const unheld = new Set<string>();
+	const dr: Deps = {
+		...d,
+		wait: async (ms) => {
+			await d.wait(ms);
+			for (const r of rolled) {
+				const renewed = await exec(holdRunner(r.service));
+				if (renewed.code !== 0) unheld.add(r.service);
+			}
+		},
+	};
 	for (const service of services.filter((s) => s !== "server")) {
 		const step = await rollWorkerService(
-			d,
+			dr,
 			compose,
 			exec,
 			service,
@@ -2465,8 +2531,9 @@ async function rollAndRestart(
 	}
 	// The canary checks the rolled workers before anything else: a stuck runner
 	// defers only the server step.
+	// The server step below gets the plain `d`: its polls renew no worker hold.
 	if (rolled.length > 0) {
-		const early = await canaryGate(d, compose, exec, rolled, stop);
+		const early = await canaryGate(dr, compose, exec, rolled, unheld, stop);
 		if (early !== null) return { early };
 	}
 	// The server is the last runner: a restart kills every turn it runs itself and every

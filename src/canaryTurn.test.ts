@@ -19,7 +19,13 @@ import { serveWorker } from "./workers.ts";
 // Root ignores file modes: the mode faults run without root, the second-uid test with it.
 const isRoot = process.getuid?.() === 0;
 const userTest = isRoot ? test.skip : test;
-const rootTest = isRoot ? test : test.skip;
+// A test that passes the commit step needs the installed omp: that step loads omp's own
+// commit helper. The worker image and the dev host have omp; the CI runner has none, like
+// scripts/eval-bridge-contract.ts skips there.
+const hasOmp = Bun.which("omp") !== null;
+const ompTest = hasOmp ? test : test.skip;
+const ompUserTest = hasOmp ? userTest : test.skip;
+const ompRootTest = isRoot && hasOmp ? test : test.skip;
 
 const roots: string[] = [];
 const servers: Bun.Server<never>[] = [];
@@ -182,7 +188,7 @@ describe("parseCanaryFailure", () => {
 });
 
 describe("canary turn through the classic dispatch path", () => {
-	userTest(
+	ompUserTest(
 		"a healthy turn HOME passes every step",
 		async () => {
 			const fx = fixture();
@@ -226,10 +232,11 @@ describe("canary turn through the classic dispatch path", () => {
 		30_000,
 	);
 
-	// git exits 0 without access to its XDG config dir and only warns: commit passes, and
-	// the git-status step fails on the warning line.
-	userTest(
-		"a git config dir without access fails git-status",
+	// Without access to its XDG config dir, omp's commit helper cannot create its diff
+	// cache: the commit.draft failure of the operator report (docs/WORKERS.md, "Operator
+	// report and post-deployment checks"). The commit step fails before git-status runs.
+	ompUserTest(
+		"a git config dir without access fails the commit helper",
 		async () => {
 			const fx = fixture();
 			const config = join(fx.home, ".config");
@@ -237,8 +244,8 @@ describe("canary turn through the classic dispatch path", () => {
 			writeFileSync(join(config, "git", "config"), "[core]\n");
 			const r = await withMode(config, 0o000, () => dispatch(fx));
 			const fail = parseCanaryFailure(r.stderrTail);
-			expect(fail?.step).toBe("git-status");
-			expect(fail?.error).toStartWith("warning: unable to access ");
+			expect(fail?.step).toBe("commit");
+			expect(fail?.error).toContain("diff-cache");
 			expect(r.exitCode).toBe(1);
 		},
 		30_000,
@@ -246,7 +253,7 @@ describe("canary turn through the classic dispatch path", () => {
 });
 
 describe("canary turn script", () => {
-	userTest(
+	ompUserTest(
 		"a process cap below the fork count fails fork",
 		async () => {
 			const fx = fixture();
@@ -265,56 +272,60 @@ describe("canary turn script", () => {
 		30_000,
 	);
 
-	test("the sync gate step passes only on HTTP 200 with canary true", async () => {
-		const answers: Record<string, Response> = {};
-		const seen: Headers[] = [];
-		const board = Bun.serve({
-			port: 0,
-			hostname: "127.0.0.1",
-			fetch: (req) => {
-				seen.push(req.headers);
-				const token = req.headers.get("x-run-token") ?? "";
-				return answers[token] ?? new Response("no answer", { status: 500 });
-			},
-		});
-		servers.push(board);
-		const base = `http://127.0.0.1:${board.port}`;
-		answers.pass = Response.json({ canary: true });
-		answers.denied = Response.json({ canary: true }, { status: 403 });
-		answers.synced = Response.json({ ok: true });
-		// One fixture per run: the three commit steps run at the same time.
-		const run = (token: string) => {
-			const fx = fixture();
-			return runCanary(fx.repo, {
-				...directEnv(fx.home),
-				OTTR_PROJECT: "agent-data",
-				OTTR_BOARD_URL: base,
-				OTTR_BOARD_TOKEN: "board-secret",
-				OTTR_RUN_TOKEN: token,
+	ompTest(
+		"the sync gate step passes only on HTTP 200 with canary true",
+		async () => {
+			const answers: Record<string, Response> = {};
+			const seen: Headers[] = [];
+			const board = Bun.serve({
+				port: 0,
+				hostname: "127.0.0.1",
+				fetch: (req) => {
+					seen.push(req.headers);
+					const token = req.headers.get("x-run-token") ?? "";
+					return answers[token] ?? new Response("no answer", { status: 500 });
+				},
 			});
-		};
-		const [pass, denied, synced] = await Promise.all([
-			run("pass"),
-			run("denied"),
-			run("synced"),
-		]);
-		expect(pass.stderr).toBe("");
-		expect(pass.exitCode).toBe(0);
-		expect(pass.stdout).toContain("canary-step sync-gate ok\n");
-		expect(parseCanaryFailure(denied.stderr)?.step).toBe("sync-gate");
-		expect(parseCanaryFailure(synced.stderr)?.step).toBe("sync-gate");
-		expect(seen.length).toBe(3);
-		for (const h of seen) {
-			expect(h.get("origin")).toBe(base);
-			expect(h.get("x-board-token")).toBe("board-secret");
-		}
-	}, 30_000);
+			servers.push(board);
+			const base = `http://127.0.0.1:${board.port}`;
+			answers.pass = Response.json({ canary: true });
+			answers.denied = Response.json({ canary: true }, { status: 403 });
+			answers.synced = Response.json({ ok: true });
+			// One fixture per run: the three commit steps run at the same time.
+			const run = (token: string) => {
+				const fx = fixture();
+				return runCanary(fx.repo, {
+					...directEnv(fx.home),
+					OTTR_PROJECT: "agent-data",
+					OTTR_BOARD_URL: base,
+					OTTR_BOARD_TOKEN: "board-secret",
+					OTTR_RUN_TOKEN: token,
+				});
+			};
+			const [pass, denied, synced] = await Promise.all([
+				run("pass"),
+				run("denied"),
+				run("synced"),
+			]);
+			expect(pass.stderr).toBe("");
+			expect(pass.exitCode).toBe(0);
+			expect(pass.stdout).toContain("canary-step sync-gate ok\n");
+			expect(parseCanaryFailure(denied.stderr)?.step).toBe("sync-gate");
+			expect(parseCanaryFailure(synced.stderr)?.step).toBe("sync-gate");
+			expect(seen.length).toBe(3);
+			for (const h of seen) {
+				expect(h.get("origin")).toBe(base);
+				expect(h.get("x-board-token")).toBe("board-secret");
+			}
+		},
+		30_000,
+	);
 });
 
 // The real second uid: serveWorker drops the turn to the project's hashed uid in its turn
 // home (fixture shape of workers.test.ts "serveWorker turn identity"). bun and this
 // checkout must be readable for that uid, as they are in the worker image.
-rootTest(
+ompRootTest(
 	"a canary turn under a real second uid passes and names the historic faults [requires uid 0]",
 	async () => {
 		const workerHome = uidFixtureDir("ottr-canary-worker-");
@@ -395,11 +406,12 @@ rootTest(
 			chmodSync(omp, 0o755);
 		}
 
-		// The git config dir of another owner (OTTR-1339).
+		// The git config dir of another owner (OTTR-1339): omp's commit helper cannot
+		// create its diff cache, so the commit step fails first.
 		chmodSync(config, 0o700);
 		try {
 			const status = await turn();
-			expect(parseCanaryFailure(status.stderrTail)?.step).toBe("git-status");
+			expect(parseCanaryFailure(status.stderrTail)?.step).toBe("commit");
 		} finally {
 			chmodSync(config, 0o755);
 		}

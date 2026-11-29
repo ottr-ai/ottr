@@ -45,9 +45,10 @@ board notice that names the project, the worker, the step and the error.
 
 ## The canary script (`src/canaryTurn.ts`)
 
-The script uses only `node:` modules and `bun:sqlite`, so it reads no
-`node_modules` as the turn uid. It runs these steps in this order and stops at
-the first failure:
+The script uses only `node:` modules and `bun:sqlite`, so it reads no repo
+`node_modules` as the turn uid. The `commit` step also loads the commit helper
+of the installed omp package, which the turn uid already reads to run omp. The
+script runs these steps in this order and stops at the first failure:
 
 | Step | What it does |
 |---|---|
@@ -56,7 +57,7 @@ the first failure:
 | `sessions` | The same probe in `$HOME/.omp/sessions`, `<agent dir>/sessions`, and the `--session-dir` value of its argv. The agent dir is `$PI_CODING_AGENT_DIR`, else `$HOME/.omp/agent`, as in `store`. |
 | `blobs` | The same probe in `<agent dir>/blobs` and `<agent dir>/hindsight-outbox`. |
 | `cache` | The same probe in `$HOME/.omp/cache` (the native diff cache of `commit.draft`) and `<agent dir>/cache`. |
-| `commit` | Writes one file in the cwd (the scratch worktree), then runs `git add` and `git commit` with the turn env (`GIT_CONFIG_GLOBAL`, the commit identity, and the hooks of the repo). |
+| `commit` | Writes one file in the cwd (the scratch worktree), then commits it through omp's own commit helper path: `createDraft` and `commitSelection` from `<omp package>/src/commit/selective/` (the code behind the eval `commit.draft()` and `draft.commit()`). The package is the one that `omp` (or `OMP_BIN`) resolves to. The helper runs with the turn env (`GIT_CONFIG_GLOBAL`, the commit identity, the hooks of the repo) and builds its native diff cache. No model takes part. |
 | `git-status` | Runs `git status --porcelain` with the turn env (the turn `HOME`, so git reads `$HOME/.config/git`). |
 | `fork` | Starts 300 `sleep 2` children at the same time and waits for all of them. A spawn error fails the step, and the script stops the children it started. |
 | `sync-gate` | Only when `OTTR_PROJECT` is `agent-data` (`SYNC_GATE_PROJECT`): `POST $OTTR_BOARD_URL/api/projects/agent-data/sync-gate` with `x-board-token` and `x-run-token`, like the `sync_gate` tool. The step passes only on HTTP 200 with `{"canary":true}`. |
@@ -66,9 +67,11 @@ step that passes prints `canary-step <step> ok` on stdout. A step that fails
 prints `canary-fail <step>: <error>` on stderr (one line, at most 500
 characters) and the script exits 1. The script exits 0 when every step passes.
 
-The omp `commit.draft` helper needs a model session, so the `commit` step
-cannot call it. The canary covers the paths that the helper touches: the git
-commit with the turn git env, and the native diff cache dir in the `cache` step.
+The helper call needs no model session: a draft without a change journal
+takes the probe file with `take()`, and `commitSelection` commits it. When the
+turn uid cannot read its git config dir, the helper fails with
+`Could not create diff-cache for similarity checks`, which is the
+`commit.draft` failure of the 2026-11-28 operator report.
 
 ## Worker (`src/workers.ts`)
 
@@ -125,13 +128,21 @@ commit with the turn git env, and the native diff cache dir in the `cache` step.
 - The notice: a failed run writes `canary-failed` next to the board home
   (`dirname(boardOmpHome())`, the dir of `seed-failed`) as JSON
   `{ since, source, failures: [{ project, worker, step, error }] }`, with at
-  most 20 failures. A passing run removes the file. The state frame adds one
-  warning for each failure (at most five):
-  `Canary turn failed for <project> on <worker> at step <step>: <error>`. A
-  `roll` record adds the warning
-  `The update rolled the workers back to the previous image.` The view
-  sanitizes the record like `seedFailedView` (no control characters, capped
-  lengths). A record that fails to sanitize shows no notice.
+  most 20 failures. A passing run removes the file. Each canary result also
+  removes `canary-rollback` (below). The state frame adds one warning for each
+  failure (at most five):
+  `Canary turn failed for <project> on <worker> at step <step>: <error>`.
+- A `roll` record adds one rollback warning. The board writes the canary
+  record before the rollback starts, so the line states only what the update
+  script's record `canary-rollback` (`{ ok, text }`, beside `canary-failed`)
+  proves:
+  - no record, or an unreadable one:
+    `The update rolls the workers back to the previous image now. Its result is not known yet.`
+  - `ok: true`: `The update rolled the workers back to the previous image.`
+  - `ok: false`: `The rollback of the workers to the previous image failed: <text>`
+- The view sanitizes both records like `seedFailedView` (no control
+  characters, capped lengths). A canary record that fails to sanitize shows no
+  notice.
 
 ## Board action
 
@@ -149,7 +160,13 @@ each failure (project, worker, step, error) or the pass count.
    not safe.
 2. Each rolled worker stays held from its recreate until the canary ends. In
    the hold phase the script keeps the hold that it already posted. In the
-   idle-first phase it posts the hold just before the recreate.
+   idle-first phase it posts the hold just before the recreate. A hold lapses
+   30 min after its last POST, and a later worker can keep the roll waiting
+   for up to 1 h. So after each poll pause of the run (a later worker's turn
+   wait and connect probe, the canary poll, the rollback), the script renews
+   the hold of every worker that rolled before. When the board refuses a
+   renewal, that worker may have taken turns on the untested image: the script
+   treats the canary as failed and rolls back.
 3. After the worker loop and before the server step, when at least one worker
    rolled, the script posts `{ workers: [<rolled ids>], source: "roll" }` to
    `/api/canary` inside the server container, then polls `GET /api/canary`
@@ -160,8 +177,9 @@ each failure (project, worker, step, error) or the pass count.
    404): for each rolled worker the script tags its saved image id with the
    compose image name (`docker image tag <id> <name>`), recreates the worker
    (`docker compose up -d --no-deps --wait <svc>`), and waits for its healthz.
-   Then it ends the holds and stops with exit 1. The server does not roll. The
-   board notice comes from the route (step 3).
+   After the last rollback the script writes `canary-rollback` with
+   `{"ok":true}`, then it ends the holds and stops with exit 1. The server does
+   not roll. The board notice comes from the route (step 3).
 6. An old server without the route answers 404. The script logs
    `the board has no canary route: the canary is skipped`, ends the holds, and
    goes on. The first roll of this feature takes this path, because the server
@@ -175,8 +193,9 @@ clears it on the next run.
 
 ## Boundaries and error cases
 
-- A rollback step that fails stops the run with exit 1 and the docker output.
-  The holds then lapse 30 min after the last renewal.
+- A rollback step that fails writes `canary-rollback` with `{"ok":false}` and
+  the stop line, then stops the run with exit 1 and the docker output. The
+  holds then lapse 30 min after the last renewal.
 - A canary run on the board action never rolls anything back. It only reports.
 - The canary does not run on microVM targets. They have no project uid. The
   update script leaves the `vm-runner` service out of the canary list, and the
@@ -189,23 +208,32 @@ clears it on the next run.
   owner:
   - the store file with mode 000 fails `store`,
   - the omp run dir with mode 000 fails `run`,
-  - the git config dir with mode 000 fails `git-status` (git only warns on an
-    unreadable XDG config, so `commit` passes and `git-status` fails on the
-    warning line),
+  - the git config dir with mode 000 fails `commit`: omp's commit helper
+    cannot create its diff cache, the `commit.draft` failure of the operator
+    report,
   - a process cap below the fork count (`ulimit -u`) fails `fork`.
   The store, run and config faults go through the real dispatch path
-  (`startRun` to `serveWorker`).
+  (`startRun` to `serveWorker`). Every test that reaches the `commit` step
+  needs the installed omp and skips without it, like
+  `scripts/eval-bridge-contract.ts`. The worker image and the dev host have
+  omp.
 - The root-only test runs the canary through the real dispatch path under a
   real second uid (the worker's `turnUid` option). The worker now repairs the
   original faults before each turn: a root-owned `agent.db` with mode 600 and a
   root-owned shared `.omp/run` with mode 700 pass (OTTR-1291, OTTR-1339). The
   test then plants the faults that the worker does not repair: a root-owned
   shared `.omp` with mode 700 fails `store`, and a root-owned shared `.config`
-  with mode 700 fails `git-status`.
+  with mode 700 fails `commit`.
 - `scripts/update-image.test.ts`: a sequence test where a failing canary leaves
   the previous image in place (the tag and recreate calls), writes no server
-  roll, and ends with exit 1. A sequence test where a passing canary ends the
-  holds and rolls the server.
+  roll, records `canary-rollback`, and ends with exit 1. A sequence test where
+  a passing canary ends the holds and rolls the server. A sequence test where a
+  later worker keeps the roll waiting past 30 min, and the hold of the earlier
+  rolled worker is renewed after each poll until the canary ends. A sequence
+  test where the board refuses a renewal, and the passed canary rolls back.
+- `src/canary.test.ts`: the rollback line names only what `canary-rollback`
+  proves (running, done, failed), and a new canary result removes an earlier
+  rollback record.
 - `src/canary.test.ts`: two overlapping `POST /api/canary` calls start exactly
   one run, a failed run writes the notice record and the warning, and a passing
   run removes it.
