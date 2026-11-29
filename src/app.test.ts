@@ -33391,6 +33391,149 @@ describe("releaseUsageHolds (OTTR-688)", () => {
 		expect((await a.store.getTask(t.id))?.holdUntil).toBe(NOW + 86_400_000);
 		await closeTestStore(a.store);
 	});
+
+	// OTTR-1364: the chain release. The default role runs on zai with an anthropic fallback.
+	const chains = {
+		roles: { default: "zai/glm" },
+		fallbacks: { default: ["anthropic/opus"] },
+	};
+	const zaiHold = {
+		holdUntil: NOW + 86_400_000,
+		holdProvider: "zai",
+		holdWindow: "7d",
+		holdSetAt: NOW - 5_000,
+	};
+	const zaiFull = window({ provider: "zai", usedPct: 100 });
+	const anthropicAt = (usedPct: number) =>
+		window({
+			provider: "anthropic",
+			usedPct,
+			resetsAt: NOW + 3_600_000,
+		});
+
+	test("OTTR-1364: a fallback with quota releases a hold with a chain key on the first refresh", async () => {
+		const a = {
+			store: await ProjectStore.open(join(root, "quota-chain-free")),
+			name: "a",
+		};
+		const t = await held(a.store, "chain free", {
+			...zaiHold,
+			holdRole: "default",
+		});
+		// No previous report: the chain release needs no earlier sighting.
+		expect(
+			await releaseUsageHolds(
+				quota([zaiFull, anthropicAt(10)]),
+				[a],
+				NOW,
+				null,
+				chains,
+			),
+		).toBe(1);
+		const after = (await a.store.getTask(t.id))!;
+		expect(after.holdUntil).toBeNull();
+		expect(after.holdProvider).toBeNull();
+		expect(after.holdWindow).toBeNull();
+		expect(after.holdSetAt).toBeNull();
+		expect(after.holdRole).toBeNull();
+		await closeTestStore(a.store);
+	});
+
+	test("OTTR-1364: a chain with every entry at its limit keeps the hold", async () => {
+		const a = {
+			store: await ProjectStore.open(join(root, "quota-chain-full")),
+			name: "a",
+		};
+		const t = await held(a.store, "chain full", {
+			...zaiHold,
+			holdRole: "default",
+		});
+		expect(
+			await releaseUsageHolds(
+				quota([zaiFull, anthropicAt(100)]),
+				[a],
+				NOW,
+				null,
+				chains,
+			),
+		).toBe(0);
+		const after = (await a.store.getTask(t.id))!;
+		expect(after.holdUntil).toBe(zaiHold.holdUntil);
+		expect(after.holdProvider).toBe("zai");
+		expect(after.holdRole).toBe("default");
+		await closeTestStore(a.store);
+	});
+
+	test("OTTR-1364: a hold without a chain key releases only by the recovery rule", async () => {
+		const a = {
+			store: await ProjectStore.open(join(root, "quota-chain-legacy")),
+			name: "a",
+		};
+		const t = await held(a.store, "legacy hold", {
+			...zaiHold,
+			holdRole: null,
+		});
+		expect(
+			await releaseUsageHolds(
+				quota([zaiFull, anthropicAt(10)]),
+				[a],
+				NOW,
+				null,
+				chains,
+			),
+		).toBe(0);
+		expect((await a.store.getTask(t.id))?.holdUntil).toBe(zaiHold.holdUntil);
+		await closeTestStore(a.store);
+	});
+
+	test("OTTR-1364: a report with an error never releases by the chain", async () => {
+		const a = {
+			store: await ProjectStore.open(join(root, "quota-chain-error")),
+			name: "a",
+		};
+		const t = await held(a.store, "error report", {
+			...zaiHold,
+			holdRole: "default",
+		});
+		const q = quota([zaiFull, anthropicAt(10)]);
+		q.error = "omp usage exited with 1";
+		expect(await releaseUsageHolds(q, [a], NOW, null, chains)).toBe(0);
+		const after = (await a.store.getTask(t.id))!;
+		expect(after.holdUntil).toBe(zaiHold.holdUntil);
+		expect(after.holdRole).toBe("default");
+		await closeTestStore(a.store);
+	});
+
+	test("OTTR-1364: a start-gate hold ends at the next refresh that shows a fallback with quota, and the scheduler picks the card", async () => {
+		const a = {
+			store: await ProjectStore.open(join(root, "quota-chain-sequence")),
+			name: "a",
+		};
+		const t = await a.store.createTask("held at the start gate");
+		// The fields the start gate writes for a usage hold on the default chain.
+		await a.store.updateTask(t.id, {
+			state: "queued",
+			...zaiHold,
+			holdRole: "default",
+		});
+		const runnable = async () =>
+			pickRunnable(await a.store.listTasks(), {
+				maxParallel: null,
+				hasRules: true,
+				now: NOW,
+			}).map((c) => c.id);
+		expect(await runnable()).not.toContain(t.id);
+		// First refresh: the fallback is full too, so the hold stays.
+		const full = quota([zaiFull, anthropicAt(100)]);
+		expect(await releaseUsageHolds(full, [a], NOW, null, chains)).toBe(0);
+		expect(await runnable()).not.toContain(t.id);
+		// Next refresh: anthropic has quota again while zai stays full.
+		const next = quota([zaiFull, anthropicAt(30)]);
+		next.at = NOW + 300_000;
+		expect(await releaseUsageHolds(next, [a], NOW, full, chains)).toBe(1);
+		expect(await runnable()).toContain(t.id);
+		await closeTestStore(a.store);
+	});
 });
 
 describe("quota 80% notice (OTTR-1364)", () => {

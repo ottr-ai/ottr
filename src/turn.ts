@@ -6996,7 +6996,16 @@ export function createTurnLoop(
 			await writeStartHold(store, id, kind, late, early.key, log);
 			return true;
 		}
-		return false;
+		await log(
+			"- quota changed during prepare: the board routes the turn again",
+		);
+		await store.transaction(async () => {
+			const cur = await store.getTask(id);
+			if (cur && cur.cancelledAt === null && cur.state === "preparing")
+				await store.updateTask(id, { state: "queued", queuedAt: Date.now() });
+		});
+		ops.publishSoon();
+		return true;
 	}
 
 	/** The microVM grant a vm-runner dispatch carries (null for every other run): the lent

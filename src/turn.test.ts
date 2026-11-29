@@ -15150,6 +15150,467 @@ describe("review findings check", () => {
 		});
 	});
 
+	// OTTR-1364 (docs/specs/quota-aware-dispatch.md): every dispatch point picks over the role's
+	// fallback chain before it dispatches, so a provider at its limit never holds a card while
+	// a chain entry has quota.
+	describe("quota-aware dispatch", () => {
+		type Row = [provider: string, usedPct: number, resetsAt: number];
+		const quotaOf = (rows: Row[]) => async () => ({
+			limits: rows.map(([provider, usedPct, resetsAt]) => ({
+				provider,
+				label: "5 hours",
+				window: "5h",
+				plan: null,
+				usedPct,
+				resetsAt,
+			})),
+			error: null,
+			at: Date.now(),
+		});
+		const utc = (ms: number) =>
+			new Date(ms).toISOString().slice(0, 16).replace("T", " ");
+		// The plan role sits on a provider the report never shows, so the prompt gate's own
+		// pick runs it and only the turn start meets the blocked default provider.
+		const roles = () => ({ default: "fake/glm", plan: "free/plan" });
+		const chains = () => ({ default: ["other/model"] });
+		const lentEnv =
+			(lent: (string | null)[]) =>
+			async (_project: string, model: string | null) => {
+				lent.push(model);
+				return { env: {}, missing: [] };
+			};
+		const expectFallbackTurn = async (
+			store: ProjectStore,
+			id: string,
+			resetsAt: number,
+		) => {
+			const reason = `fallback: fake/glm is at the fake 5h limit until ${utc(resetsAt)} UTC`;
+			const turns = await store.listTurns(id);
+			expect(turns).toHaveLength(1);
+			expect(turns[0]!.modelReason).toBe(reason);
+			expect(await logText(store, id)).toContain(
+				`- model other/model: ${reason}`,
+			);
+		};
+
+		test("OTTR-1364: a worker turn at the default provider's limit starts on the chain fallback, with its token", async () => {
+			const resetsAt = Date.now() + 3_600_000;
+			const lent: (string | null)[] = [];
+			const { store, record, loop } = await setup({
+				commitsAhead: async () => 0,
+				workerTarget: { urls: ["http://worker-a:8787"] },
+				modelRoles: roles,
+				modelFallbacks: chains,
+				quota: quotaOf([["fake", 100, resetsAt]]),
+				turnEnv: lentEnv(lent),
+			});
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+
+			expect(record.runs).toHaveLength(1);
+			expect(record.runs[0]!.worker).toEqual({
+				urls: ["http://worker-a:8787"],
+			});
+			expect(record.runs[0]!.model).toBe("other/model");
+			// The env lends the fallback provider's token, not the blocked one's.
+			expect(lent).toEqual(["other/model"]);
+			expect((await store.listTurns(task.id))[0]!.model).toBe("m");
+			await expectFallbackTurn(store, task.id, resetsAt);
+			expect((await store.getTask(task.id))!.holdUntil).toBeNull();
+		});
+
+		test("OTTR-1364: a local turn at the default provider's limit runs the chain fallback as its model", async () => {
+			const resetsAt = Date.now() + 3_600_000;
+			const { store, record, loop } = await setup({
+				commitsAhead: async () => 0,
+				modelRoles: roles,
+				modelFallbacks: chains,
+				quota: quotaOf([["fake", 100, resetsAt]]),
+				// The served model is the fallback, so the settled row keeps it.
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								model: "other/model",
+								outcome: { status: "answered", summary: "done" },
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			});
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+
+			expect(record.runs).toHaveLength(1);
+			expect(record.runs[0]!.worker).toBeNull();
+			expect(record.runs[0]!.model).toBe("other/model");
+			expect((await store.listTurns(task.id))[0]!.model).toBe("other/model");
+			await expectFallbackTurn(store, task.id, resetsAt);
+		});
+
+		test("OTTR-1364: a retro turn at the default provider's limit runs on the chain fallback", async () => {
+			const resetsAt = Date.now() + 3_600_000;
+			const { store, record, loop } = await setup({
+				commitsAhead: async () => 0,
+				modelRoles: roles,
+				modelFallbacks: chains,
+				quota: quotaOf([["fake", 100, resetsAt]]),
+			});
+			const task = await store.createTask("look back", null, "retro");
+			await loop.runTurn(store.name, task.id);
+
+			expect(record.runs).toHaveLength(1);
+			expect(record.runs[0]!.worker).toBeNull();
+			expect(record.runs[0]!.model).toBe("other/model");
+			await expectFallbackTurn(store, task.id, resetsAt);
+		});
+
+		test("OTTR-1364: every chain entry at its limit holds the card until the earliest reset", async () => {
+			const resetsAt = Date.now() + 3_600_000;
+			const { store, record, loop } = await setup({
+				commitsAhead: async () => 0,
+				modelRoles: roles,
+				modelFallbacks: chains,
+				quota: quotaOf([
+					["fake", 100, resetsAt],
+					["other", 100, resetsAt - 600_000],
+				]),
+			});
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+
+			expect(record.runs).toHaveLength(0);
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("queued");
+			expect(after.holdUntil).toBe(resetsAt - 600_000);
+			expect(after.holdProvider).toBe("other");
+			expect(after.holdWindow).toBe("5h");
+			expect(after.holdRole).toBe("default");
+			expect(after.needsReason).toContain("The other usage limit is reached");
+		});
+
+		test("OTTR-1364: a quota change during the prepare awaits requeues the card at the late re-check", async () => {
+			const resetsAt = Date.now() + 3_600_000;
+			// The env seam runs between the early pick and the late re-check.
+			let rows: Row[] = [];
+			const { store, record, loop } = await setup({
+				commitsAhead: async () => 0,
+				modelRoles: roles,
+				modelFallbacks: chains,
+				quota: async () => quotaOf(rows)(),
+				turnEnv: async () => {
+					rows = [["fake", 100, resetsAt]];
+					return { env: {}, missing: [] };
+				},
+			});
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+
+			// The fallback has quota: back to the queue unheld, so the next tick routes it again.
+			expect(record.runs).toHaveLength(0);
+			let after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("queued");
+			expect(after.holdUntil).toBeNull();
+			expect(await logText(store, task.id)).toContain(
+				"- quota changed during prepare: the board routes the turn again",
+			);
+
+			// Every entry blocked at the re-check: held until the earliest reset.
+			rows = [];
+			const held = await setup({
+				commitsAhead: async () => 0,
+				modelRoles: roles,
+				modelFallbacks: chains,
+				quota: async () => quotaOf(rows)(),
+				turnEnv: async () => {
+					rows = [
+						["fake", 100, resetsAt],
+						["other", 100, resetsAt + 600_000],
+					];
+					return { env: {}, missing: [] };
+				},
+			});
+			const second = await held.store.createTask("work please");
+			await held.loop.runTurn(held.store.name, second.id);
+			expect(held.record.runs).toHaveLength(0);
+			after = (await held.store.getTask(second.id))!;
+			expect(after.state).toBe("queued");
+			expect(after.holdUntil).toBe(resetsAt);
+			expect(after.holdRole).toBe("default");
+		});
+
+		test("OTTR-1364: a run that dies at its limit with a chain entry free stamps no hold; a silent report keeps the hold", async () => {
+			const resetsAt = Date.now() + 3_600_000;
+			// The report turns blocked while the run runs, so the start ran the primary.
+			let rows: Row[] = [];
+			// Only the first run dies; a continue (on the fallback) answers, so a chained
+			// continue cannot loop.
+			const dying =
+				(record: Recorded, blocked: Row[]) =>
+				async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess");
+					rows = blocked;
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							record.runs.length === 1
+								? runResult({
+										exitCode: 1,
+										model: "fake/glm",
+										providerError: "429 quota exhausted",
+									})
+								: runResult({
+										model: o.model ?? null,
+										outcome: { status: "answered", summary: "continued" },
+									}),
+						),
+						kill: async () => {},
+					};
+				};
+			const record = baseRecord();
+			const { store, loop } = await setupWith(record, {
+				modelRoles: roles,
+				modelFallbacks: chains,
+				quota: async () => quotaOf(rows)(),
+				startRun: dying(record, [["fake", 100, resetsAt]]),
+			});
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+
+			expect(record.runs).toHaveLength(1);
+			// The start ran the primary: a local turn without a card model passes no --model.
+			expect(record.runs[0]!.model).toBeNull();
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("queued");
+			expect(after.holdUntil).toBeNull();
+			expect(after.pendingPrompt).toBe(".");
+			expect(await logText(store, task.id)).toContain(
+				"- fake is at its limit; the next turn runs on other/model",
+			);
+
+			// A silent report (60% used) keeps today's probe hold, now with its chain key.
+			rows = [];
+			const silent = baseRecord();
+			const s = await setupWith(silent, {
+				modelRoles: roles,
+				modelFallbacks: chains,
+				quota: async () => quotaOf(rows)(),
+				startRun: dying(silent, [["fake", 60, resetsAt]]),
+			});
+			const before = Date.now();
+			const card = await s.store.createTask("work please");
+			await s.loop.runTurn(s.store.name, card.id);
+			const held = (await s.store.getTask(card.id))!;
+			expect(held.state).toBe("queued");
+			expect(held.holdUntil).toBeGreaterThanOrEqual(before + 30 * 60_000);
+			expect(held.holdProvider).toBe("fake");
+			expect(held.holdRole).toBe("default");
+		});
+
+		const reviewRun =
+			(record: Recorded) => async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				record.runs.push(o);
+				await o.onSession?.("sess");
+				const result =
+					record.runs.length === 1
+						? runResult({
+								outcome: { status: "answered", summary: "review done" },
+								model: "anthropic/claude-opus-work",
+								recorded: record.recorded,
+							})
+						: runResult({ finalText: '[{"id":1,"keep":true,"reason":""}]' });
+				return {
+					pid: 4242,
+					done: Promise.resolve(result),
+					kill: async () => {},
+				};
+			};
+		const checkRoles = () => ({
+			default: "anthropic/claude-opus-work",
+			critic: "zai/glm-check",
+		});
+
+		test("OTTR-1364: a review check whose provider the report shows at its limit runs its first attempt on the chain fallback", async () => {
+			const resetsAt = Date.now() + 3_600_000;
+			const record = baseRecord();
+			record.recorded = [finding("Bug A", 1)];
+			const { store, loop } = await setupWith(record, {
+				commitsAhead: async () => 0,
+				modelRoles: checkRoles,
+				modelFallbacks: () => ({ critic: ["openai/gpt-check"] }),
+				quota: quotaOf([["zai", 100, resetsAt]]),
+				startRun: reviewRun(record),
+			});
+			const review = await reviewCard(store);
+			await loop.runTurn(store.name, review.id);
+
+			// Review + one check attempt, already on the fallback.
+			expect(record.runs).toHaveLength(2);
+			expect(record.runs[1]!.model).toBe("openai/gpt-check");
+			expect(await logText(store, review.id)).toContain(
+				"- check provider zai is at its limit; the check runs on openai/gpt-check",
+			);
+			const after = (await store.getTask(review.id))!;
+			expect(after.holdUntil).toBeNull();
+			expect(
+				(await store.listTasks()).filter((t) => t.followUpOf === review.id),
+			).toHaveLength(1);
+		});
+
+		test("OTTR-1364: a review check with every chain entry at its limit holds without a check attempt", async () => {
+			const resetsAt = Date.now() + 3_600_000;
+			const record = baseRecord();
+			record.recorded = [finding("Bug A", 1)];
+			const { store, loop } = await setupWith(record, {
+				commitsAhead: async () => 0,
+				modelRoles: checkRoles,
+				modelFallbacks: () => ({ critic: ["openai/gpt-check"] }),
+				quota: quotaOf([
+					["zai", 100, resetsAt],
+					["openai", 100, resetsAt - 600_000],
+				]),
+				startRun: reviewRun(record),
+			});
+			const review = await reviewCard(store);
+			await loop.runTurn(store.name, review.id);
+
+			expect(record.runs).toHaveLength(1); // the review only: zero check attempts
+			const after = (await store.getTask(review.id))!;
+			expect(after.state).toBe("queued");
+			expect(after.holdUntil).toBe(resetsAt - 600_000);
+			expect(after.holdProvider).toBe("openai");
+			expect(after.holdRole).toBe("critic");
+			expect(after.needsReason).toContain("openai usage limit");
+			expect(
+				(await store.listTasks()).filter((t) => t.followUpOf === review.id),
+			).toEqual([]);
+		});
+
+		const workCheckSetup = (record: Recorded, overrides: FixtureOps) =>
+			setupWith(record, {
+				holdFollowUps: true,
+				commitsAhead: async () => 1,
+				targetSha: async () => "sha1",
+				startRun: checkedRun(record, [pass()]),
+				workCheck: () => true,
+				modelRoles: () => ({
+					default: "anthropic/claude-opus-work",
+					adversary: "openai-codex/gpt-5.5",
+				}),
+				...overrides,
+			});
+
+		test("OTTR-1364: a work check whose provider the report shows at its limit runs its first attempt on the chain fallback", async () => {
+			const resetsAt = Date.now() + 3_600_000;
+			const record = baseRecord();
+			const { store, loop } = await workCheckSetup(record, {
+				modelFallbacks: () => ({ adversary: ["anthropic/claude-check"] }),
+				quota: quotaOf([["openai-codex", 100, resetsAt]]),
+			});
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+
+			expect(record.runs).toHaveLength(2);
+			expect(record.runs[1]!.model).toBe("anthropic/claude-check");
+			const after = (await store.getTask(task.id))!;
+			expect(after.stage).toBe("merging");
+			expect(after.holdUntil).toBeNull();
+			expect(after.workCheckLog[0]!.outcome).toBe("pass");
+			expect(after.workCheckLog[0]!.model).toBe("anthropic/claude-check");
+		});
+
+		test("OTTR-1364: a work check with every chain entry at its limit holds without a check attempt", async () => {
+			const resetsAt = Date.now() + 3_600_000;
+			const record = baseRecord();
+			const { store, loop } = await workCheckSetup(record, {
+				modelFallbacks: () => ({ adversary: ["zai/glm-check"] }),
+				quota: quotaOf([
+					["openai-codex", 100, resetsAt],
+					["zai", 100, resetsAt + 600_000],
+				]),
+			});
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+
+			expect(record.runs).toHaveLength(1); // the work run only: zero check attempts
+			const after = (await store.getTask(task.id))!;
+			expect(after.stage).toBe("in_progress");
+			expect(after.state).toBe("queued");
+			expect(after.holdUntil).toBe(resetsAt);
+			expect(after.holdProvider).toBe("openai-codex");
+			expect(after.holdRole).toBe("adversary");
+			expect(after.workCheckLog[0]!.outcome).toBe("error");
+		});
+
+		const gateRoles = () => ({ default: "fake/glm", plan: "fake/plan" });
+		const gateChains = () => ({
+			default: ["other/model"],
+			plan: ["other/plan"],
+		});
+
+		test("OTTR-1364: the prompt gate at the plan provider's limit calls its model on the chain fallback", async () => {
+			const resetsAt = Date.now() + 3_600_000;
+			const selectors: (string | undefined)[] = [];
+			const { store, record, loop } = await setup({
+				commitsAhead: async () => 0,
+				modelRoles: gateRoles,
+				modelFallbacks: gateChains,
+				quota: quotaOf([["fake", 100, resetsAt]]),
+				gateCheck: async (o) => {
+					selectors.push(o.selector);
+					return {
+						builds: "the task",
+						checks: "the recorded run",
+						points: DEEPEN_POINTS.map(() => ({
+							covered: true,
+							reason: "fine",
+						})),
+						questions: [],
+					};
+				},
+			});
+			const task = await store.createTask("clear work");
+			await loop.runTurn(store.name, task.id);
+
+			expect(selectors).toEqual(["other/plan"]);
+			expect(record.runs).toHaveLength(1);
+			expect(record.runs[0]!.model).toBe("other/model");
+		});
+
+		test("OTTR-1364: the prompt gate with every plan chain entry at its limit holds the card instead of parking it", async () => {
+			const resetsAt = Date.now() + 3_600_000;
+			let calls = 0;
+			const { store, record, loop } = await setup({
+				commitsAhead: async () => 0,
+				modelRoles: gateRoles,
+				modelFallbacks: gateChains,
+				quota: quotaOf([
+					["fake", 100, resetsAt],
+					["other", 100, resetsAt + 600_000],
+				]),
+				gateCheck: async () => {
+					calls++;
+					throw new Error("the gate model must not run");
+				},
+			});
+			const task = await store.createTask("clear work");
+			await loop.runTurn(store.name, task.id);
+
+			expect(calls).toBe(0);
+			expect(record.runs).toHaveLength(0);
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("queued");
+			expect(after.holdUntil).toBe(resetsAt);
+			expect(after.holdRole).toBe("plan");
+			expect(after.gate?.parked ?? false).toBe(false);
+		});
+	});
+
 	test("the check holds a global cap slot while it runs", async () => {
 		const record = baseRecord();
 		record.recorded = [finding("Bug A", 1)];

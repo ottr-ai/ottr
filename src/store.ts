@@ -5259,7 +5259,12 @@ export class ProjectStore {
 		return this.queue.run(async () => {
 			await this.runTaskUpdate(
 				id,
-				{ holdUntil: null, holdProvider: null, holdWindow: null },
+				{
+					holdUntil: null,
+					holdProvider: null,
+					holdWindow: null,
+					holdRole: null,
+				},
 				undefined,
 				false,
 			);
