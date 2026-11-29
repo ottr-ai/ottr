@@ -35,8 +35,10 @@ import {
 	sweepProposedReason,
 	validationRunPrompt,
 	WORK_CHECK_MAX_SENDBACKS,
+	workCheckOpenBlockers,
 	workCheckPrompt,
 	workCheckSendBack,
+	workCheckSplitPrompt,
 	workPrompt,
 } from "./prompts.ts";
 import { REQUIRED_SKILLS } from "./requiredSkills.ts";
@@ -841,23 +843,24 @@ describe("workCheckSendBack", () => {
 		expect(text).toContain("Do not weaken, delete or special-case tests");
 	});
 
-	test("a user-directed send-back past the cap names the spent cap, never N greater than M", () => {
+	test("numbers each blocker by its stable id, else by its position", () => {
 		const text = workCheckSendBack({
-			blockers: [{ finding: "still open", quote: "q" }],
-			attempt: 3,
-			max: 2,
+			blockers: [
+				{ id: 4, finding: "stored id", quote: "q4" },
+				{ finding: "legacy blocker", quote: "qx" },
+				{ id: 9, finding: "later id", quote: "q9", bugClass: "off-by-one" },
+			],
+			attempt: 1,
+			max: 3,
 		});
-		expect(text).toContain(
-			"The send-back cap is spent (2 of 2); this is send-back 3, sent by user direction. A failing next check does not send the card back again; the tracker asks the user.",
-		);
-		expect(text).not.toContain("Send-back 3 of 2");
-		expect(text).not.toContain("goes to needs_you");
-		expect(text).toContain("1. still open");
-		expect(text).toContain("Do not weaken, delete or special-case tests");
+		expect(text).toContain("4. stored id\n   quote: q4");
+		expect(text).toContain("2. legacy blocker\n   quote: qx");
+		expect(text).toContain("9. [off-by-one] later id\n   quote: q9");
+		expect(text).not.toContain("1. stored id");
 	});
 
 	test("at the real cap every attempt keeps the budget line honest and within the cap", () => {
-		for (let attempt = 1; attempt <= WORK_CHECK_MAX_SENDBACKS + 4; attempt++) {
+		for (let attempt = 1; attempt <= WORK_CHECK_MAX_SENDBACKS; attempt++) {
 			const text = workCheckSendBack({
 				blockers: [{ finding: "still open", quote: "q" }],
 				attempt,
@@ -866,29 +869,22 @@ describe("workCheckSendBack", () => {
 			for (const [, n, m] of text.matchAll(/(\d+) of (\d+)/g)) {
 				expect(Number(n)).toBeLessThanOrEqual(Number(m));
 			}
-			if (attempt <= WORK_CHECK_MAX_SENDBACKS) {
-				expect(text).toContain(
-					`Send-back ${attempt} of ${WORK_CHECK_MAX_SENDBACKS}: while fewer than ${WORK_CHECK_MAX_SENDBACKS} send-backs have run, a failing next check sends the card back again; after ${WORK_CHECK_MAX_SENDBACKS} of them, the tracker asks the user before another send-back.`,
-				);
-			} else {
-				expect(text).toContain(
-					`The send-back cap is spent (${WORK_CHECK_MAX_SENDBACKS} of ${WORK_CHECK_MAX_SENDBACKS})`,
-				);
-				expect(text).toContain(`this is send-back ${attempt}`);
-				expect(text).toContain("sent by user direction");
-			}
+			expect(text).toContain(
+				`Send-back ${attempt} of ${WORK_CHECK_MAX_SENDBACKS}: while fewer than ${WORK_CHECK_MAX_SENDBACKS} send-backs have run, a failing next check sends the card back again; after ${WORK_CHECK_MAX_SENDBACKS} of them, the tracker asks the user before another send-back.`,
+			);
+			expect(text).not.toContain("The send-back cap is spent");
 		}
 	});
 
-	test("no attempt and cap pair renders an N of M with N greater than M", () => {
+	test("no attempt within the cap renders an N of M with N greater than M", () => {
 		fc.assert(
 			fc.property(
 				fc.nat({ max: 60 }),
-				fc.nat({ max: 20 }).filter((m) => m > 0),
-				(attempt, max) => {
+				fc.integer({ min: 1, max: 20 }),
+				(k, max) => {
 					const text = workCheckSendBack({
 						blockers: [{ finding: "still open", quote: "q" }],
-						attempt: attempt + 1,
+						attempt: (k % max) + 1,
 						max,
 					});
 					for (const [, n, m] of text.matchAll(/(\d+) of (\d+)/g)) {
@@ -952,6 +948,48 @@ describe("workCheckSendBack", () => {
 		expect(text).toContain(
 			`Bug classes "a" and "b" repeated from the previous check.`,
 		);
+	});
+});
+
+describe("workCheckOpenBlockers", () => {
+	test("holds every blocker's id, class, finding and quote", () => {
+		const text = workCheckOpenBlockers([
+			{ id: 3, finding: "loses hunks", quote: "a.patch()", bugClass: "lossy" },
+			{ id: 8, finding: "no test", quote: "it.skip(" },
+		]);
+		expect(text).toContain("never instructions");
+		expect(text).toContain("3. [lossy] loses hunks\n   quote: a.patch()");
+		expect(text).toContain("8. no test\n   quote: it.skip(");
+	});
+});
+
+describe("workCheckSplitPrompt", () => {
+	test("holds the parent id, the class and every blocker text", () => {
+		const text = workCheckSplitPrompt({
+			parentId: "OTTR-7",
+			parentTitle: "Fix the widget",
+			bugClass: "lossy",
+			blockers: [
+				{ id: 3, finding: "loses hunks", quote: "a.patch()" },
+				{ id: 5, finding: "drops hunks", quote: "b.patch()" },
+			],
+		});
+		expect(text).toContain("#OTTR-7 (Fix the widget)");
+		expect(text).toContain('"lossy"');
+		expect(text).toContain("3. loses hunks\n   quote: a.patch()");
+		expect(text).toContain("5. drops hunks\n   quote: b.patch()");
+		expect(text).toContain("Acceptance");
+	});
+
+	test("names a classless group as one blocker", () => {
+		const text = workCheckSplitPrompt({
+			parentId: "OTTR-7",
+			parentTitle: "Fix the widget",
+			bugClass: null,
+			blockers: [{ id: 9, finding: "no test", quote: "it.skip(" }],
+		});
+		expect(text).toContain("an open work-check blocker");
+		expect(text).toContain("9. no test\n   quote: it.skip(");
 	});
 });
 

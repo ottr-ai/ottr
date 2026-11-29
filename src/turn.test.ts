@@ -74,6 +74,7 @@ import {
 	rulesSizeReprompt,
 	validationRunPrompt,
 	WORK_CHECK_MAX_SENDBACKS,
+	workCheckOpenBlockers,
 	workCheckSendBack,
 } from "./prompts.ts";
 import { openPullRequest } from "./prs.ts";
@@ -100,8 +101,11 @@ import {
 	pickRunnable,
 	reviewBlocked,
 	UNCHECKED_FINDINGS_HOLD,
-	WORK_CHECK_ASK_BLOCK,
-	WORK_CHECK_ASK_DIVERGE,
+	WORK_CHECK_ASK_CANCEL,
+	WORK_CHECK_ASK_LIMIT,
+	WORK_CHECK_ASK_MERGE,
+	WORK_CHECK_ASK_NEW_APPROACH,
+	WORK_CHECK_ASK_SPLIT,
 } from "./scheduler.ts";
 import { DEFAULT_SETTINGS, ProjectStore } from "./store.ts";
 import { createSupervisor } from "./supervisor.ts";
@@ -16551,7 +16555,7 @@ describe("work card check", () => {
 		});
 	}
 
-	test("an omitted earlier blocker retries and never enters the merge queue", async () => {
+	test("a verdict that still omits an earlier blocker after the format retries sends the card back with it", async () => {
 		const head = { sha: "sha1" };
 		const { store, record, loop } = await workCheckCase(
 			head,
@@ -16569,27 +16573,29 @@ describe("work card check", () => {
 
 		const reason = "the work check did not account for earlier blocker 1";
 		const after = (await store.getTask(task.id))!;
-		expect(after.stage).toBe("in_progress");
-		expect(after.state).toBe("needs_you");
 		expect(record.runs).toHaveLength(6);
-		expect(after.workCheckHead).toBe(blocked.workCheckHead);
+		// The board keeps the omitted blocker open and sends the card back: no park.
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("queued");
+		expect(after.needsReason).toBeNull();
+		expect(after.workCheckSendbacks).toBe(blocked.workCheckSendbacks + 1);
+		expect(after.workCheckHead).toBe("sha2");
 		expect(after.workCheckReport).toBe(blocked.workCheckReport);
-		expect(after.workCheckSendbacks).toBe(blocked.workCheckSendbacks);
-		expect(after.workCheckLog).toHaveLength(2);
-		expect(after.workCheckLog[0]).toEqual(blocked.workCheckLog[0]);
-		expect(after.workCheckLog[0]!.blockers[0]!.status).toBeUndefined();
-		expect(after.workCheckLog[1]!.outcome).toBe("error");
-		expect(after.workCheckLog[1]!.error).toBeTruthy();
-		expect(after.workCheckLog[1]!.blockers).toEqual([]);
-		expect(after.needsReason).toContain(
-			`The work check failed after 3 attempts: ${reason}. The board re-ran it 2 times with its validator message, and every attempt was rejected for its format.`,
+		expect(after.pendingPrompt).toContain(
+			"1. tests were weakened\n   quote: const x = 1;",
 		);
+		expect(after.workCheckLog).toHaveLength(2);
+		expect(after.workCheckLog[0]!.blockers[0]!.status).toBeUndefined();
+		expect(after.workCheckLog[1]!.outcome).toBe("blockers");
+		expect(after.workCheckLog[1]!.blockers).toEqual([
+			{ finding: "tests were weakened", quote: "const x = 1;", id: 1 },
+		]);
 		const text = await logText(store, task.id);
-		expect(text).toContain(`work check attempt 1 failed: ${reason}`);
-		expect(text).toContain(`work check attempt 2 failed: ${reason}`);
 		expect(text).toContain(`work check attempt 3 failed: ${reason}`);
-		expect(text).toContain(`work check format retry 1/2: ${reason}`);
 		expect(text).toContain(`work check format retry 2/2: ${reason}`);
+		expect(text).toContain(
+			"- work check: verdict still did not account for blocker 1 after 2 format retries; the board keeps them open",
+		);
 	});
 
 	test("two format-rejected re-checks retry with the validator message, then a valid verdict continues", async () => {
@@ -16690,26 +16696,50 @@ describe("work card check", () => {
 		expect(retryPrompt).not.toContain("Merge the card now");
 	});
 
-	test("a still-open reference for a known class parks the diverging loop", async () => {
+	test("a repeated bug class with a falling count sends the card back and names the class", async () => {
 		const head = { sha: "sha1" };
 		const { store, record, loop } = await workCheckCase(
 			head,
 			[
-				block("tests were weakened", "const x = 1;", "test-tampering"),
-				stillOpenRef([
-					{
-						id: 1,
-						quote: "const retry = backoff(attempt);",
-						reason: "the retry loop still drops the last attempt",
-					},
-				]),
+				runResult({
+					finalText: JSON.stringify({
+						blockers: [
+							{
+								finding: "tests were weakened",
+								quote: "const x = 1;",
+								bugClass: "test-tampering",
+							},
+							{
+								finding: "missing validation",
+								quote: "const z = 3;",
+								bugClass: "input-validation",
+							},
+						],
+						fixed: [],
+						notes: [],
+					}),
+				}),
+				runResult({
+					finalText: JSON.stringify({
+						blockers: [],
+						fixed: [{ id: 2, reason: "the input is validated before use" }],
+						stillOpen: [
+							{
+								id: 1,
+								quote: "const retry = backoff(attempt);",
+								reason: "the retry loop still drops the last attempt",
+							},
+						],
+						notes: [],
+					}),
+				}),
 			],
-			{ diffText: async () => "const x = 1;\n" },
+			{ diffText: async () => "const x = 1;\nconst z = 3;\n" },
 		);
 		const task = await store.createTask("work please");
 		await loop.runTurn(store.name, task.id);
 		const blocked = (await store.getTask(task.id))!;
-		expect(blocked.workCheckLog[0]!.outcome).toBe("blockers");
+		expect(blocked.workCheckLog[0]!.blockers.map((b) => b.id)).toEqual([1, 2]);
 		expect(blocked.workCheckSendbacks).toBe(1);
 
 		head.sha = "sha2";
@@ -16717,36 +16747,35 @@ describe("work card check", () => {
 
 		const after = (await store.getTask(task.id))!;
 		expect(record.runs).toHaveLength(4);
-		// The unresolved class repeats across two consecutive blocking checks: the
-		// recorded divergence rule parks for the user instead of another work turn.
+		// The class repeats across two blocking checks, but a repeated class alone never
+		// parks: the card goes back, and the send-back names the class.
 		expect(after.stage).toBe("in_progress");
-		expect(after.state).toBe("needs_you");
-		expect(after.workCheckSendbacks).toBe(1);
-		expect(after.workCheckLog[1]!.outcome).toBe("blockers");
-		// The carried entry keeps the original bugClass, and the blocker stays open.
+		expect(after.state).toBe("queued");
+		expect(after.needsReason).toBeNull();
+		expect(after.asked).toBeNull();
+		expect(after.workCheckSendbacks).toBe(2);
+		// The carried entry keeps its id and bugClass; the fix marks blocker 2 by id.
 		expect(after.workCheckLog[1]!.blockers).toEqual([
 			{
 				finding: "tests were weakened",
 				quote: "const x = 1;",
 				bugClass: "test-tampering",
+				id: 1,
 			},
 		]);
-		expect(after.workCheckLog[1]!.blockers[0]!.status).toBeUndefined();
-		expect(after.workCheckLog[0]!.blockers[0]!.status).toBeUndefined();
-		expect(after.needsReason).toContain(
-			'it re-raises the bug class "test-tampering"',
-		);
-		expect(after.needsReason).toContain(
-			"Reply with a new direction to send the card back with it",
-		);
-		expect(after.asked?.[0]?.options.map((o) => o.label)).toEqual([
-			"Send back with a new approach",
-			"Merge anyway",
-			"Cancel",
+		expect(after.workCheckLog[0]!.blockers.map((b) => b.status)).toEqual([
+			undefined,
+			"fixed",
 		]);
+		expect(after.pendingPrompt).toContain(
+			"1. [test-tampering] tests were weakened\n   quote: const x = 1;",
+		);
+		expect(after.pendingPrompt).toContain(
+			'Bug class "test-tampering" repeated from the previous check.',
+		);
 	});
 
-	test("a still-open reference rides beside a new blocker in one send-back", async () => {
+	test("a still-open reference keeps its id beside a new blocker in one send-back", async () => {
 		const head = { sha: "sha1" };
 		const { store, record, loop } = await workCheckCase(
 			head,
@@ -16774,6 +16803,8 @@ describe("work card check", () => {
 		);
 		const task = await store.createTask("work please");
 		await loop.runTurn(store.name, task.id);
+		const first = (await store.getTask(task.id))!;
+		expect(first.workCheckLog[0]!.blockers[0]!.id).toBe(1);
 
 		head.sha = "sha2";
 		await loop.runTurn(store.name, task.id);
@@ -16782,12 +16813,13 @@ describe("work card check", () => {
 		expect(record.runs).toHaveLength(4);
 		expect(after.stage).toBe("in_progress");
 		expect(after.state).toBe("queued");
+		expect(after.needsReason).toBeNull();
 		expect(after.workCheckSendbacks).toBe(2);
 		expect(after.workCheckLog[1]!.outcome).toBe("blockers");
-		// The carried blocker keeps the lowest id, so its numbering stays stable.
+		// The carried blocker keeps its id 1; the new blocker gets the next id on the card.
 		expect(after.workCheckLog[1]!.blockers).toEqual([
-			{ finding: "tests were weakened", quote: "const x = 1;" },
-			{ finding: "missing validation", quote: "const z = 3;" },
+			{ finding: "tests were weakened", quote: "const x = 1;", id: 1 },
+			{ finding: "missing validation", quote: "const z = 3;", id: 2 },
 		]);
 		expect(after.pendingPrompt).toContain(
 			"1. tests were weakened\n   quote: const x = 1;",
@@ -16815,14 +16847,18 @@ describe("work card check", () => {
 		]);
 	});
 
-	test("repeated incomplete re-checks retain open blockers at the history cap", async () => {
+	test("repeated unparseable re-checks retain open blockers at the history cap", async () => {
 		const head = { sha: "sha1" };
 		const rechecks = 21;
 		const { store, record, loop } = await workCheckCase(
 			head,
 			[
 				block("tests were weakened", "const x = 1;"),
-				...Array.from({ length: rechecks * 3 }, () => pass()),
+				// No JSON at all: a parse failure still parks (OTTR-1363 keeps only
+				// incomplete accounts open), so each re-check adds one error run.
+				...Array.from({ length: rechecks * 3 }, () =>
+					runResult({ finalText: "no verdict here" }),
+				),
 			],
 			{ diffText: async () => "const x = 1;\n" },
 		);
@@ -16860,7 +16896,7 @@ describe("work card check", () => {
 		).toBeLessThanOrEqual(20);
 	});
 
-	test("a partial omission rejects fixes and new blockers without a partial update", async () => {
+	test("a partial omission after the format retries keeps the omitted blocker open beside the fix and the new blocker", async () => {
 		const head = { sha: "sha1" };
 		const initial = runResult({
 			finalText: JSON.stringify({
@@ -16895,20 +16931,33 @@ describe("work card check", () => {
 		const after = (await store.getTask(task.id))!;
 		expect(record.runs).toHaveLength(6);
 		expect(after.stage).toBe("in_progress");
-		expect(after.state).toBe("needs_you");
-		expect(after.workCheckHead).toBe(blocked.workCheckHead);
+		expect(after.state).toBe("queued");
+		expect(after.needsReason).toBeNull();
+		expect(after.workCheckHead).toBe("sha2");
 		expect(after.workCheckReport).toBe(blocked.workCheckReport);
-		expect(after.workCheckSendbacks).toBe(blocked.workCheckSendbacks);
+		expect(after.workCheckSendbacks).toBe(blocked.workCheckSendbacks + 1);
 		expect(after.workCheckLog).toHaveLength(2);
-		expect(after.workCheckLog[0]).toEqual(blocked.workCheckLog[0]);
+		// The valid fix applies by id; the omitted blocker 2 stays open.
 		expect(after.workCheckLog[0]!.blockers.map((b) => b.status)).toEqual([
-			undefined,
+			"fixed",
 			undefined,
 		]);
-		expect(after.workCheckLog[1]!.outcome).toBe("error");
-		expect(after.workCheckLog[1]!.blockers).toEqual([]);
-		expect(after.workCheckLog[1]!.notes).toEqual([]);
-		expect(after.workCheckLog[1]!.error).toBeTruthy();
+		expect(after.workCheckLog[1]!.outcome).toBe("blockers");
+		// The kept blocker keeps id 2; the new blocker gets the next id, 3.
+		expect(after.workCheckLog[1]!.blockers).toEqual([
+			{ finding: "missing validation", quote: "const y = 2;", id: 2 },
+			{ finding: "new issue", quote: "const z = 3;", id: 3 },
+		]);
+		expect(after.workCheckLog[1]!.notes).toEqual(["a new note"]);
+		expect(after.pendingPrompt).toContain(
+			"2. missing validation\n   quote: const y = 2;",
+		);
+		expect(after.pendingPrompt).toContain(
+			"3. new issue\n   quote: const z = 3;",
+		);
+		expect(await logText(store, task.id)).toContain(
+			"- work check: verdict still did not account for blocker 2 after 2 format retries; the board keeps them open",
+		);
 	});
 
 	test("a complete retry after a partial omission applies only the valid verdict", async () => {
@@ -16956,12 +17005,14 @@ describe("work card check", () => {
 			{
 				finding: "weak tests",
 				quote: "const x = 1;",
+				id: 1,
 				status: "fixed",
 				statusReason: "the tests cover the branch",
 			},
 			{
 				finding: "missing validation",
 				quote: "const y = 2;",
+				id: 2,
 				status: "fixed",
 				statusReason: "the code validates the input",
 			},
@@ -17030,7 +17081,7 @@ describe("work card check", () => {
 		expect(after.workCheckLog[0]!.warn).toBeUndefined();
 	});
 
-	test("a blocker whose quote is in the diff sends the card back to the work agent", async () => {
+	test("a check with one open blocker queues a work turn whose prompt holds the blocker", async () => {
 		const { store, loop } = await workCheckCase(
 			{ sha: "sha1" },
 			[block("tests were weakened", "const x = 1;")],
@@ -17045,9 +17096,14 @@ describe("work card check", () => {
 		expect(after.workCheckSendbacks).toBe(1);
 		expect(after.workCheckHead).toBe("sha1");
 		expect(after.needsReason).toBeNull();
-		expect(after.pendingPrompt).toContain("tests were weakened");
-		expect(after.pendingPrompt).toContain("const x = 1;");
+		expect(after.pendingPrompt).toContain(
+			"1. tests were weakened\n   quote: const x = 1;",
+		);
 		expect(after.workCheckLog[0]!.outcome).toBe("blockers");
+		// The first blocker on the card gets the stable id 1.
+		expect(after.workCheckLog[0]!.blockers).toEqual([
+			{ finding: "tests were weakened", quote: "const x = 1;", id: 1 },
+		]);
 	});
 
 	test("a nit or pre-existing severity never blocks, even with a good quote", async () => {
@@ -17123,6 +17179,7 @@ describe("work card check", () => {
 			quote: "const x = 1;",
 			severity: "important",
 			bugClass: "off-by-one",
+			id: 1,
 		});
 	});
 
@@ -17208,13 +17265,14 @@ describe("work card check", () => {
 		expect(after.workCheckLog[1]!.outcome).toBe("pass");
 	});
 
-	test("a fifth blocking check parks the card on needs_you with the findings", async () => {
+	test("the fourth blocking round asks the user once with four answers", async () => {
 		const head = { sha: "sha1" };
 		const { store, record, loop } = await workCheckCase(
 			head,
 			[
-				// Counts 2,1,2,1,2 with fresh bug classes each round keep the loop off the
-				// divergence park, so the send-back cap is what parks the card here.
+				// Counts 2,1,2,1 with fresh bug classes each round keep the flat rule off,
+				// so the send-back cap is what asks here. Blocker ids stay stable: a
+				// re-quote keeps id 2, the re-raised test blocker gets id 3.
 				runResult({
 					finalText: JSON.stringify({
 						blockers: [
@@ -17268,25 +17326,12 @@ describe("work card check", () => {
 					finalText: JSON.stringify({
 						blockers: [
 							{
-								finding: "scope creep",
+								finding: `${"long finding ".repeat(40).trim()} end`,
 								quote: "also touched README",
 								bugClass: "round-4",
 							},
 						],
-						fixed: [{ id: 1, reason: "the tests cover the new case" }],
-						notes: [],
-					}),
-				}),
-				runResult({
-					finalText: JSON.stringify({
-						blockers: [
-							{ finding: "scope creep", quote: "also touched README" },
-							{
-								finding: `${"long finding ".repeat(40).trim()} end`,
-								quote: "also touched README",
-							},
-						],
-						fixed: [],
+						fixed: [{ id: 3, reason: "the tests cover the new case" }],
 						notes: [],
 					}),
 				}),
@@ -17305,37 +17350,43 @@ describe("work card check", () => {
 
 		head.sha = "sha3";
 		await loop.runTurn(store.name, task.id);
-		expect((await store.getTask(task.id))!.workCheckSendbacks).toBe(3);
-
-		head.sha = "sha4";
-		await loop.runTurn(store.name, task.id);
 		expect((await store.getTask(task.id))!.workCheckSendbacks).toBe(
 			WORK_CHECK_MAX_SENDBACKS,
 		);
 
-		head.sha = "sha5";
+		head.sha = "sha4";
 		await loop.runTurn(store.name, task.id);
 
 		const after = (await store.getTask(task.id))!;
-		expect(record.runs).toHaveLength(10); // five work runs, five checks
+		expect(record.runs).toHaveLength(8); // four work runs, four checks
 		expect(after.stage).toBe("in_progress");
 		expect(after.state).toBe("needs_you");
-		expect(after.needsReason).toContain(
-			`blocked the merge ${WORK_CHECK_MAX_SENDBACKS + 1} times`,
-		);
-		expect(after.needsReason).toContain("scope creep");
-		const longFinding = `${"long finding ".repeat(40).trim()} end`;
-		expect(after.needsReason).toContain(longFinding);
-		expect(after.workCheckHead).toBe("sha5");
-		// The user gets clickable choices, not only a reason text.
-		expect(after.asked![0]!.question).toContain("scope creep");
-		expect(after.asked![0]!.options.map((o) => o.label)).toEqual([
-			"Send it back",
-			"Merge anyway",
+		expect(after.workCheckSendbacks).toBe(WORK_CHECK_MAX_SENDBACKS);
+		expect(after.workCheckLog.map((r) => r.blockers.length)).toEqual([
+			2, 1, 2, 1,
 		]);
+		expect(after.workCheckLog[2]!.blockers.map((b) => b.id)).toEqual([3, 2]);
+		expect(after.needsReason!.startsWith(WORK_CHECK_ASK_LIMIT)).toBe(true);
+		expect(after.needsReason).toContain(
+			`${WORK_CHECK_MAX_SENDBACKS} send-backs went out and the check still finds open blockers`,
+		);
+		const longFinding = `${"long finding ".repeat(40).trim()} end`;
+		expect(after.needsReason).toContain(`2. ${longFinding}`);
+		expect(after.workCheckHead).toBe("sha4");
+		// The user gets clickable choices, not only a reason text.
+		expect(after.asked![0]!.question).toContain('"round-4" (1)');
+		expect(after.asked![0]!.options.map((o) => o.label)).toEqual([
+			WORK_CHECK_ASK_NEW_APPROACH,
+			WORK_CHECK_ASK_SPLIT,
+			WORK_CHECK_ASK_MERGE,
+			WORK_CHECK_ASK_CANCEL,
+		]);
+		expect(await logText(store, task.id)).toContain(
+			`- work check: send-back limit reached (${WORK_CHECK_MAX_SENDBACKS} send-backs); asked the user`,
+		);
 	});
 
-	test("an OTTR-809-shaped loop parks after the third check, not the fifth", async () => {
+	test("an OTTR-809-shaped loop asks after the third check when the count does not fall", async () => {
 		const head = { sha: "sha1" };
 		const { store, record, loop } = await workCheckCase(
 			head,
@@ -17396,25 +17447,30 @@ describe("work card check", () => {
 		await loop.runTurn(store.name, task.id);
 
 		const after = (await store.getTask(task.id))!;
-		expect(record.runs).toHaveLength(6); // three work runs, three checks; 4 and 5 never run
+		expect(record.runs).toHaveLength(6); // three work runs, three checks; no fourth runs
 		expect(after.stage).toBe("in_progress");
 		expect(after.state).toBe("needs_you");
 		expect(after.workCheckSendbacks).toBe(2);
-		expect(after.needsReason!.startsWith(WORK_CHECK_ASK_DIVERGE)).toBe(true);
-		expect(after.needsReason!.startsWith(WORK_CHECK_ASK_BLOCK)).toBe(false);
-		expect(after.needsReason).toContain("blockers per check: 1, 2, 2");
+		// Re-quoted blockers keep their ids across rounds.
+		expect(after.workCheckLog[2]!.blockers.map((b) => b.id)).toEqual([1, 2]);
+		expect(after.needsReason!.startsWith(WORK_CHECK_ASK_LIMIT)).toBe(true);
 		expect(after.needsReason).toContain(
-			'the blocker count did not drop over the last send-backs. It also re-raises the bug class "lossy-patch-compare"',
+			"the blocker count did not fall for 2 rounds (blockers per check: 1, 2, 2)",
 		);
 		expect(after.needsReason).toContain(
-			'; bug class "false-stranded-park": 1. park judged stranded again',
+			'Open blockers by class: "lossy-patch-compare" (1), "false-stranded-park" (1).',
 		);
+		expect(after.needsReason).toContain("2. park judged stranded again");
 		expect(after.asked).toHaveLength(1);
 		expect(after.asked![0]!.options.map((o) => o.label)).toEqual([
-			"Send back with a new approach",
-			"Merge anyway",
-			"Cancel",
+			WORK_CHECK_ASK_NEW_APPROACH,
+			WORK_CHECK_ASK_SPLIT,
+			WORK_CHECK_ASK_MERGE,
+			WORK_CHECK_ASK_CANCEL,
 		]);
+		expect(await logText(store, task.id)).toContain(
+			"- work check: send-back limit reached (counts 1, 2, 2 did not fall); asked the user",
+		);
 	});
 
 	test("with the switch off no check run starts and the card stays merging/queued", async () => {
@@ -17433,7 +17489,7 @@ describe("work card check", () => {
 		expect(after.workCheckLog).toEqual([]);
 	});
 
-	test("a re-ready at an unchanged head after a send-back reruns the check, and a flat loop parks after the third check", async () => {
+	test("a re-ready at an unchanged head after a send-back reruns the check, and flat counts for 2 rounds ask after the third check", async () => {
 		const head = { sha: "sha1" };
 		const diffs: string[] = [];
 		const { store, record, loop } = await workCheckCase(
@@ -17478,28 +17534,36 @@ describe("work card check", () => {
 		expect(after.state).toBe("queued");
 		expect(after.workCheckLog).toHaveLength(2);
 		expect(after.workCheckLog[1]!.outcome).toBe("blockers");
-		// The rerun re-cited the quote, so the first blocker stays open.
+		// The rerun re-cited the quote, so the first blocker stays open and keeps id 1.
 		expect(after.workCheckLog[0]!.blockers[0]!.status).toBeUndefined();
+		expect(after.workCheckLog[1]!.blockers[0]!.id).toBe(1);
 
-		// A third identical check diverges: park now, not at the cap.
+		// A third identical check: counts 1, 1, 1 did not fall for 2 rounds, so the board
+		// asks now, before the send-back cap.
 		await loop.runTurn(store.name, task.id);
-		expect(record.runs).toHaveLength(6); // three work runs, three checks; 4 and 5 never run
+		expect(record.runs).toHaveLength(6); // three work runs, three checks; no fourth runs
 		const parked = (await store.getTask(task.id))!;
 		expect(parked.state).toBe("needs_you");
 		expect(parked.stage).toBe("in_progress");
 		expect(parked.workCheckSendbacks).toBe(2);
-		expect(parked.needsReason!.startsWith(WORK_CHECK_ASK_DIVERGE)).toBe(true);
-		expect(parked.needsReason!.startsWith(WORK_CHECK_ASK_BLOCK)).toBe(false);
-		expect(parked.needsReason).toContain("blockers per check: 1, 1, 1");
+		expect(parked.needsReason!.startsWith(WORK_CHECK_ASK_LIMIT)).toBe(true);
+		expect(parked.needsReason).toContain(
+			"the blocker count did not fall for 2 rounds (blockers per check: 1, 1, 1)",
+		);
+		expect(parked.needsReason).toContain("1. tests were weakened");
 		expect(parked.asked).toHaveLength(1);
 		expect(parked.asked![0]!.options.map((o) => o.label)).toEqual([
-			"Send back with a new approach",
-			"Merge anyway",
-			"Cancel",
+			WORK_CHECK_ASK_NEW_APPROACH,
+			WORK_CHECK_ASK_SPLIT,
+			WORK_CHECK_ASK_MERGE,
+			WORK_CHECK_ASK_CANCEL,
 		]);
 		expect(parked.workCheckLog).toHaveLength(3);
 		expect(parked.workCheckLog.every((run) => run.outcome === "blockers")).toBe(
 			true,
+		);
+		expect(await logText(store, task.id)).toContain(
+			"- work check: send-back limit reached (counts 1, 1, 1 did not fall); asked the user",
 		);
 	});
 
@@ -24109,7 +24173,7 @@ describe("turn survivor round 5 — work card to merging", () => {
 		expect((await store.getTask(task.id))!.workCheckHead).toBe("sha1");
 	});
 
-	test("after an errored check, an empty verdict leaves open blockers unresolved and parks the card", async () => {
+	test("after an errored check, an empty verdict keeps the legacy open blocker by its run position and sends the card back", async () => {
 		const { store, record, loop } = await checkCase([
 			verdict({}),
 			verdict({}),
@@ -24143,17 +24207,29 @@ describe("turn survivor round 5 — work card to merging", () => {
 
 		const prompt = checkPrompts(record)[0]!.prompt;
 		expect(prompt).toContain("Diff of the branch");
-		expect(prompt).toContain("\n1. weak tests\n   quote: const x = 1;");
+		// A legacy blocker without an id reads as its one-based position in its run.
+		expect(prompt).toContain("\n2. weak tests\n   quote: const x = 1;");
 		const after = (await store.getTask(task.id))!;
 		expect(checkPrompts(record)).toHaveLength(3);
+		// The omitted blocker stays open after the format retries: a send-back, no park.
 		expect(after.stage).toBe("in_progress");
-		expect(after.state).toBe("needs_you");
-		expect(after.workCheckSendbacks).toBe(1);
+		expect(after.state).toBe("queued");
+		expect(after.workCheckSendbacks).toBe(2);
+		expect(after.pendingPrompt).toContain(
+			"2. weak tests\n   quote: const x = 1;",
+		);
 		expect(after.workCheckLog).toHaveLength(3);
-		expect(after.workCheckLog[0]!.blockers).toEqual([settled, open]);
-		expect(after.workCheckLog[1]!.blockers).toEqual([]);
-		expect(after.workCheckLog[2]!.outcome).toBe("error");
-		expect(after.workCheckLog[2]!.error).toBeTruthy();
+		// The rewritten legacy run persists its ids; no status changes.
+		expect(after.workCheckLog[0]!.blockers).toEqual([
+			{ ...settled, id: 1 },
+			{ ...open, id: 2 },
+		]);
+		expect(after.workCheckLog[1]!.outcome).toBe("error");
+		expect(after.workCheckLog[2]!.outcome).toBe("blockers");
+		expect(after.workCheckLog[2]!.blockers).toEqual([{ ...open, id: 2 }]);
+		expect(await logText(store, task.id)).toContain(
+			"- work check: verdict still did not account for blocker 2 after 2 format retries; the board keeps them open",
+		);
 	});
 
 	test("a human message from the last check's start instant is not reply data, and the re-check runs anyway", async () => {
@@ -24278,7 +24354,7 @@ describe("turn survivor round 5 — work card to merging", () => {
 		);
 	});
 
-	test("the fifth block numbers every finding in the needs_you reason", async () => {
+	test("a block at the send-back cap numbers every finding by id in the needs_you reason", async () => {
 		const { store, loop } = await checkCase(
 			[
 				verdict({
@@ -24298,7 +24374,10 @@ describe("turn survivor round 5 — work card to merging", () => {
 
 		const after = (await store.getTask(task.id))!;
 		expect(after.state).toBe("needs_you");
-		expect(after.needsReason).toContain("1. first finding 2. second finding.");
+		expect(after.needsReason!.startsWith(WORK_CHECK_ASK_LIMIT)).toBe(true);
+		expect(after.needsReason).toContain(
+			"1. first finding 2. second finding Reply with a new direction",
+		);
 	});
 
 	test("a transcript quote blocks: the check gets the session file and reads it", async () => {
@@ -35197,6 +35276,188 @@ describe("prompt gate", () => {
 		});
 		await loop.runTurn(store.name, task.id);
 		expect(calls).toBe(2);
+	});
+
+	// OTTR-1363: the card's open work-check blockers ride verbatim to every work turn and
+	// to the gate model, never into the gate fingerprint.
+	const openBlockers: WorkCheckRun["blockers"] = [
+		{
+			id: 4,
+			finding: "The retry loop never stops on a 4xx answer.",
+			quote: "while (true) await send();",
+			bugClass: "unbounded retry",
+		},
+		{
+			id: 7,
+			finding: "The test drops the 404 case.",
+			quote: '-\ttest("rejects 404", reject404);',
+		},
+	];
+	const resolvedBlockers: WorkCheckRun["blockers"] = [
+		{
+			id: 2,
+			finding: "A fixed blocker.",
+			quote: "fixedQuote()",
+			status: "fixed",
+			statusReason: "the re-check saw the fix",
+		},
+		{
+			id: 3,
+			finding: "An overridden blocker.",
+			quote: "overriddenQuote()",
+			status: "overridden",
+			statusReason: "Merge anyway: out of scope",
+		},
+	];
+	const blockersRun = (blockers: WorkCheckRun["blockers"]): WorkCheckRun => ({
+		at: 1,
+		model: null,
+		outcome: "blockers",
+		blockers,
+		notes: [],
+		durationMs: 0,
+	});
+	const OPEN_BLOCK_4 =
+		"4. [unbounded retry] The retry loop never stops on a 4xx answer.\n   quote: while (true) await send();";
+	const OPEN_BLOCK_7 =
+		'7. The test drops the 404 case.\n   quote: -\ttest("rejects 404", reject404);';
+	const OPEN_BLOCK_HEAD = "Open work-check blockers on this card";
+	/** A "clear work" card with `log` as its work-check log; with `pending`, queued as a
+	 * reply into its saved session. */
+	async function blockerCard(
+		store: ProjectStore,
+		log: WorkCheckRun[],
+		pending?: { text: string; by: "user" | "supervisor" },
+	) {
+		const task = await store.createTask("clear work");
+		await store.updateTask(task.id, {
+			workCheckLog: log,
+			...(pending === undefined
+				? {}
+				: {
+						stage: "in_progress",
+						state: "queued",
+						queuedAt: Date.now(),
+						sessionId: "s1",
+						pendingPrompt: pending.text,
+						pendingBy: pending.by,
+					}),
+		});
+		if (pending !== undefined) saveSession(store, "s1");
+		return task;
+	}
+
+	test("a work turn on a card with open work-check blockers lists each one verbatim with its id", async () => {
+		const { store, record, loop } = await setup({
+			commitsAhead: async () => 0,
+			gateCheck: async () => clearCheck(),
+		});
+		const log = [blockersRun([...openBlockers, ...resolvedBlockers])];
+		const reply = await blockerCard(store, log, {
+			text: "use Postgres",
+			by: "user",
+		});
+		await loop.runTurn(store.name, reply.id);
+		const fresh = await blockerCard(store, log);
+		await loop.runTurn(store.name, fresh.id);
+
+		expect(record.runs).toHaveLength(2);
+		const [replyText, freshText] = record.runs.map((r) => r.prompt);
+		expect(replyText).toContain("use Postgres");
+		// The reply into the session and the fresh work prompt both end their own text
+		// with the block: every open blocker, its id, class, finding, and quote.
+		for (const prompt of [replyText!, freshText!]) {
+			expect(prompt).toContain(OPEN_BLOCK_4);
+			expect(prompt).toContain(OPEN_BLOCK_7);
+			expect(prompt).toContain(`\n\n${workCheckOpenBlockers(openBlockers)}`);
+			expect(prompt).not.toContain("A fixed blocker.");
+			expect(prompt).not.toContain("An overridden blocker.");
+		}
+	});
+
+	test("a queued send-back carries the blockers once: no second open-blockers block", async () => {
+		const { store, record, loop } = await setup({
+			commitsAhead: async () => 0,
+			gateCheck: async () => clearCheck(),
+		});
+		const sendBack = workCheckSendBack({
+			blockers: openBlockers,
+			attempt: 1,
+			max: WORK_CHECK_MAX_SENDBACKS,
+		});
+		const task = await blockerCard(store, [blockersRun(openBlockers)], {
+			text: sendBack,
+			by: "supervisor",
+		});
+		await loop.runTurn(store.name, task.id);
+
+		expect(record.runs).toHaveLength(1);
+		const prompt = record.runs[0]!.prompt;
+		expect(prompt).toContain(OPEN_BLOCK_4);
+		expect(prompt).not.toContain(OPEN_BLOCK_HEAD);
+		expect(prompt.split(OPEN_BLOCK_4)).toHaveLength(2);
+		expect(prompt.split(OPEN_BLOCK_7)).toHaveLength(2);
+	});
+
+	test("the gate model reads the open blockers on a user reply; the fingerprint leaves them out", async () => {
+		const inputs: { prompt: string; userMessages: string | null }[] = [];
+		const { store, loop } = await setup({
+			commitsAhead: async () => 0,
+			gateCheck: async (input) => {
+				inputs.push({ prompt: input.prompt, userMessages: input.userMessages });
+				return clearCheck();
+			},
+		});
+		const reply = "fix blocker 7 with a real 404 test";
+		const task = await blockerCard(
+			store,
+			[blockersRun([...openBlockers, ...resolvedBlockers])],
+			{ text: reply, by: "user" },
+		);
+		await loop.runTurn(store.name, task.id);
+
+		expect(inputs).toHaveLength(1);
+		expect(inputs[0]!.prompt).toBe(
+			`clear work\n\n${workCheckOpenBlockers(openBlockers)}`,
+		);
+		expect(inputs[0]!.prompt).toContain(OPEN_BLOCK_4);
+		expect(inputs[0]!.prompt).toContain(OPEN_BLOCK_7);
+		expect(inputs[0]!.userMessages).toBe(reply);
+		const after = (await store.getTask(task.id))!;
+		expect(after.gate?.hash).toBe(
+			gateFingerprint(gateCompareText("clear work", reply, null)),
+		);
+		expect(after.gate?.seen).toBe(reply);
+	});
+
+	test("a card without open work-check blockers gets no block in the work prompt or the gate input", async () => {
+		const prompts: string[] = [];
+		const { store, record, loop } = await setup({
+			commitsAhead: async () => 0,
+			gateCheck: async (input) => {
+				prompts.push(input.prompt);
+				return clearCheck();
+			},
+		});
+		const empty = await blockerCard(store, [], {
+			text: "use Postgres",
+			by: "user",
+		});
+		await loop.runTurn(store.name, empty.id);
+		const resolved = await blockerCard(store, [blockersRun(resolvedBlockers)], {
+			text: "use Postgres",
+			by: "user",
+		});
+		await loop.runTurn(store.name, resolved.id);
+
+		expect(record.runs).toHaveLength(2);
+		expect(prompts).toEqual(["clear work", "clear work"]);
+		for (const run of record.runs) {
+			expect(run.prompt).toContain("use Postgres");
+			expect(run.prompt).not.toContain(OPEN_BLOCK_HEAD);
+			expect(run.prompt).not.toContain("A fixed blocker.");
+			expect(run.prompt).not.toContain("An overridden blocker.");
+		}
 	});
 
 	test("a user reply on a queued send-back runs the gate", async () => {

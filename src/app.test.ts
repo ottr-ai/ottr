@@ -137,12 +137,14 @@ import {
 	SILENT_LOG_MS,
 	WORK_CHECK_ASK_BLOCK,
 	WORK_CHECK_ASK_CANCEL,
+	WORK_CHECK_ASK_DIVERGE,
+	WORK_CHECK_ASK_LIMIT,
 	WORK_CHECK_ASK_MERGE,
 	WORK_CHECK_ASK_NEW_APPROACH,
 	WORK_CHECK_ASK_SEND_BACK,
-	workCheckAsk,
-	workCheckDivergeAsk,
-	workCheckDivergeReason,
+	WORK_CHECK_ASK_SPLIT,
+	workCheckLimitAsk,
+	workCheckLimitReason,
 } from "./scheduler.ts";
 import { loadSecretBox, type SecretBox } from "./secretBox.ts";
 import { createServiceQuotaHttpReader } from "./serviceQuotaHttp.ts";
@@ -15376,18 +15378,38 @@ describe("merge anyway (OTTR-28)", () => {
 		expect(await errorOf(res)).toBe("the work turn is still running");
 	});
 
+	// A cap park an older build stored (before OTTR-1363: cap 4, `workCheckAsk`); the
+	// reply route still answers it, so the stored ask is built here as that build wrote it.
 	const parked = async () => {
 		const t = await inProgress([blockersRun()]);
 		await store.updateTask(t.id, {
 			state: "needs_you",
 			needsReason: `${WORK_CHECK_ASK_BLOCK}: 1. still open.`,
-			asked: workCheckAsk([{ finding: "still open", quote: "q1" }]),
-			workCheckSendbacks: WORK_CHECK_MAX_SENDBACKS,
+			asked: [
+				{
+					question: `${WORK_CHECK_ASK_BLOCK}: 1. still open. How do you want to continue?`,
+					options: [
+						{
+							label: WORK_CHECK_ASK_SEND_BACK,
+							description:
+								"The agent gets the blockers once more, fixes them, and the check runs again.",
+						},
+						{
+							label: WORK_CHECK_ASK_MERGE,
+							description: "Override the open blockers and queue the merge.",
+						},
+					],
+					multi: false,
+					recommended: 0,
+					text: false,
+				},
+			],
+			workCheckSendbacks: 4,
 		});
 		return t;
 	};
 
-	test("the fifth block's Merge anyway answer overrides the blockers and queues the merge", async () => {
+	test("a legacy cap park's Merge anyway answer overrides the blockers and queues the merge", async () => {
 		const t = await parked();
 		const res = await post(`/api/projects/p1/tasks/${t.id}/reply`, {
 			text: "Merge anyway",
@@ -15401,7 +15423,7 @@ describe("merge anyway (OTTR-28)", () => {
 		expect(row.workCheckLog[0]!.blockers[0]!.status).toBe("overridden");
 	});
 
-	test("the fifth block's Send it back answer resends the open blockers to the agent", async () => {
+	test("a legacy cap park's Send it back answer resends the open blockers and opens a new window", async () => {
 		const t = await parked();
 		const res = await post(`/api/projects/p1/tasks/${t.id}/reply`, {
 			text: "Send it back",
@@ -15411,17 +15433,20 @@ describe("merge anyway (OTTR-28)", () => {
 		expect(row.stage).toBe("in_progress");
 		expect(row.state).toBe("queued");
 		expect(row.asked).toBeNull();
-		expect(row.workCheckSendbacks).toBe(WORK_CHECK_MAX_SENDBACKS + 1);
+		expect(row.needsReason).toBeNull();
+		// A user's send-back counts as the first send-back of a new window (OTTR-1363).
+		expect(row.workCheckSendbacks).toBe(1);
 		// A tracker send-back, so the next check does not count it as a human reply.
 		expect(row.pendingPrompt).toStartWith(WORK_CHECK_SENDBACK_OPENING);
-		// The cap is spent and the text names that state: it never renders an
-		// "N of M" count with N greater than M.
 		expect(row.pendingPrompt).toContain(
-			`The send-back cap is spent (${WORK_CHECK_MAX_SENDBACKS} of ${WORK_CHECK_MAX_SENDBACKS}); this is send-back ${WORK_CHECK_MAX_SENDBACKS + 1}, sent by user direction. A failing next check does not send the card back again; the tracker asks the user.`,
+			`Send-back 1 of ${WORK_CHECK_MAX_SENDBACKS}:`,
 		);
-		expect(row.pendingPrompt).not.toContain("goes to needs_you");
+		expect(row.pendingPrompt).not.toContain("cap is spent");
 		expect(row.pendingPrompt).toContain("still open");
 		expect(row.pendingPrompt).not.toContain("already fixed");
+		// A plain click on a legacy cap park carries no direction, so no window stamp.
+		expect(row.pendingPrompt).not.toContain("New direction for the approach:");
+		expect(row.workCheckLog[0]!.direction).toBeUndefined();
 	});
 
 	test("a send-back under a queued user steer keeps the user title", async () => {
@@ -15466,7 +15491,7 @@ describe("merge anyway (OTTR-28)", () => {
 		expect(res.status).toBe(200);
 		const row = (await store.getTask(t.id))!;
 		expect(row.stage).toBe("in_progress");
-		expect(row.workCheckSendbacks).toBe(WORK_CHECK_MAX_SENDBACKS + 1);
+		expect(row.workCheckSendbacks).toBe(1);
 		expect(row.pendingPrompt).toStartWith(WORK_CHECK_SENDBACK_OPENING);
 		expect(row.pendingPrompt).toContain("still open");
 		expect(row.pendingPrompt).toContain("use rev-list");
@@ -15484,7 +15509,7 @@ describe("merge anyway (OTTR-28)", () => {
 	});
 });
 
-describe("diverging work-check ask", () => {
+describe("legacy diverging work-check ask", () => {
 	const run = (classes: string[]) => ({
 		at: Date.now(),
 		model: null,
@@ -15506,19 +15531,37 @@ describe("diverging work-check ask", () => {
 		});
 		return t;
 	};
+	// A diverging park an older build stored (before OTTR-1363); the reply route still
+	// answers it, so the stored reason and ask are built here as that build wrote them.
+	const legacyDiverge = async (id: string) => {
+		const counts = (await store.getTask(id))!.workCheckLog.map(
+			(r) => r.blockers.length,
+		);
+		await store.updateTask(id, {
+			state: "needs_you",
+			needsReason: `${WORK_CHECK_ASK_DIVERGE} (blockers per check: ${counts.join(", ")})`,
+			asked: [
+				{
+					question: `${WORK_CHECK_ASK_DIVERGE}. How do you want to continue?`,
+					options: [
+						{ label: WORK_CHECK_ASK_NEW_APPROACH, description: "Rethink." },
+						{ label: WORK_CHECK_ASK_MERGE, description: "Merge." },
+						{ label: WORK_CHECK_ASK_CANCEL, description: "Cancel." },
+					],
+					multi: false,
+					recommended: 0,
+					text: false,
+				},
+			],
+			workCheckSendbacks: 2,
+		});
+	};
 	const divergePark = async () => {
 		const t = await inProgress([
 			run(["lossy-patch-compare", "false-stranded-park"]),
 			run(["lossy-patch-compare", "false-stranded-park"]),
 		]);
-		await store.updateTask(t.id, {
-			state: "needs_you",
-			needsReason: workCheckDivergeReason(
-				(await store.getTask(t.id))!.workCheckLog,
-			),
-			asked: workCheckDivergeAsk((await store.getTask(t.id))!.workCheckLog),
-			workCheckSendbacks: 2,
-		});
+		await legacyDiverge(t.id);
 		return t;
 	};
 
@@ -15535,7 +15578,7 @@ describe("diverging work-check ask", () => {
 			`Bug classes "lossy-patch-compare" and "false-stranded-park" repeated from the previous check.`,
 		);
 		expect(row.pendingPrompt).toContain("write down the premise");
-		expect(row.workCheckSendbacks).toBe(3);
+		expect(row.workCheckSendbacks).toBe(1);
 		expect(row.asked).toBeNull();
 	});
 
@@ -15571,14 +15614,7 @@ describe("diverging work-check ask", () => {
 			durationMs: 1,
 		});
 		const t = await inProgress([classless(1), classless(2), classless(2)]);
-		await store.updateTask(t.id, {
-			state: "needs_you",
-			needsReason: workCheckDivergeReason(
-				(await store.getTask(t.id))!.workCheckLog,
-			),
-			asked: workCheckDivergeAsk((await store.getTask(t.id))!.workCheckLog),
-			workCheckSendbacks: 2,
-		});
+		await legacyDiverge(t.id);
 		const res = await post(`/api/projects/p1/tasks/${t.id}/reply`, {
 			text: WORK_CHECK_ASK_NEW_APPROACH,
 		});
@@ -15650,7 +15686,7 @@ describe("diverging work-check ask", () => {
 		});
 		expect(res.status).toBe(200);
 		const row = (await store.getTask(t.id))!;
-		expect(row.workCheckSendbacks).toBe(3);
+		expect(row.workCheckSendbacks).toBe(1);
 		expect(row.pendingPrompt).toStartWith(WORK_CHECK_SENDBACK_OPENING);
 		expect(row.pendingPrompt).toContain("New direction for the approach:");
 		const log = row.workCheckLog;
@@ -15702,6 +15738,269 @@ describe("diverging work-check ask", () => {
 		} finally {
 			cancelImpl = previousCancel;
 		}
+	});
+
+	test("a Split answer is a plain reply: a legacy park never offered it", async () => {
+		const t = await divergePark();
+		const res = await post(`/api/projects/p1/tasks/${t.id}/reply`, {
+			text: WORK_CHECK_ASK_SPLIT,
+		});
+		expect(res.status).toBe(200);
+		const row = (await store.getTask(t.id))!;
+		expect(row.stage).toBe("in_progress");
+		expect(row.pendingPrompt).toBe(WORK_CHECK_ASK_SPLIT);
+		expect(row.workCheckSendbacks).toBe(2);
+		expect((await store.listTasks()).some((c) => c.followUpOf === t.id)).toBe(
+			false,
+		);
+	});
+});
+
+describe("work-check limit ask (OTTR-1363)", () => {
+	const blockers = () => [
+		{
+			id: 1,
+			finding: "alpha finding one",
+			quote: "alphaQuoteOne",
+			bugClass: "alpha",
+		},
+		{
+			id: 2,
+			finding: "alpha finding two",
+			quote: "alphaQuoteTwo",
+			bugClass: "alpha",
+		},
+		{ id: 3, finding: "beta finding", quote: "betaQuote", bugClass: "beta" },
+	];
+	const run = () => ({
+		at: Date.now(),
+		model: null,
+		outcome: "blockers" as const,
+		blockers: blockers(),
+		notes: [],
+		durationMs: 1,
+	});
+	// Three blocking checks with a flat count (3, 3, 3): the limit park as turn.ts stores it.
+	const limitPark = async () => {
+		const log = [run(), run(), run()] as Task["workCheckLog"];
+		const t = await store.createTask("limit card");
+		await store.updateTask(t.id, {
+			stage: "in_progress",
+			state: "needs_you",
+			workCheckLog: log,
+			needsReason: workCheckLimitReason(log, "flat", blockers()),
+			asked: workCheckLimitAsk(log, "flat", blockers()),
+			workCheckSendbacks: 2,
+		});
+		return t;
+	};
+	const reply = (id: string, text: string) =>
+		post(`/api/projects/p1/tasks/${id}/reply`, { text });
+	const lastBlockersRun = (row: Task) =>
+		row.workCheckLog[
+			row.workCheckLog.findLastIndex((r) => r.outcome === "blockers")
+		]!;
+
+	test("the new-approach click sends every open blocker back with the rethink direction and opens a new window", async () => {
+		const t = await limitPark();
+		const res = await reply(t.id, WORK_CHECK_ASK_NEW_APPROACH);
+		expect(res.status).toBe(200);
+		const row = (await store.getTask(t.id))!;
+		expect(row.stage).toBe("in_progress");
+		expect(row.state).toBe("queued");
+		expect(row.asked).toBeNull();
+		expect(row.needsReason).toBeNull();
+		expect(row.workCheckSendbacks).toBe(1);
+		expect(row.pendingPrompt).toStartWith(WORK_CHECK_SENDBACK_OPENING);
+		expect(row.pendingPrompt).toContain(
+			`Send-back 1 of ${WORK_CHECK_MAX_SENDBACKS}:`,
+		);
+		for (const b of blockers()) {
+			expect(row.pendingPrompt).toContain(
+				`${b.id}. [${b.bugClass}] ${b.finding}`,
+			);
+			expect(row.pendingPrompt).toContain(`quote: ${b.quote}`);
+		}
+		expect(row.pendingPrompt).toContain("New direction for the approach:");
+		expect(row.pendingPrompt).toContain(
+			"did not drop over the last send-backs (blockers per check: 3, 3, 3)",
+		);
+		// The rethink direction stamps the last blockers run only: the window starts there.
+		expect(lastBlockersRun(row).direction).toContain(
+			"did not drop over the last send-backs (blockers per check: 3, 3, 3)",
+		);
+		expect(row.workCheckLog[0]!.direction).toBeUndefined();
+		expect(row.workCheckLog[1]!.direction).toBeUndefined();
+	});
+
+	test("on a cap limit with a falling count, the rethink click never claims the count did not drop", async () => {
+		const log = [run(), run(), run()] as Task["workCheckLog"];
+		// Counts 3, 2, 1: the cap fired, not the flat rule.
+		log[1]!.blockers = blockers().slice(0, 2);
+		log[2]!.blockers = blockers().slice(0, 1);
+		const open = blockers().slice(0, 1);
+		const t = await store.createTask("cap limit card");
+		await store.updateTask(t.id, {
+			stage: "in_progress",
+			state: "needs_you",
+			workCheckLog: log,
+			needsReason: workCheckLimitReason(log, "cap", open),
+			asked: workCheckLimitAsk(log, "cap", open),
+			workCheckSendbacks: WORK_CHECK_MAX_SENDBACKS,
+		});
+		const res = await reply(t.id, WORK_CHECK_ASK_NEW_APPROACH);
+		expect(res.status).toBe(200);
+		const row = (await store.getTask(t.id))!;
+		expect(row.workCheckSendbacks).toBe(1);
+		expect(row.pendingPrompt).toContain(
+			`The check still finds open blockers after ${WORK_CHECK_MAX_SENDBACKS} send-backs (blockers per check: 3, 2, 1)`,
+		);
+		expect(row.pendingPrompt).not.toContain("did not drop");
+		expect(lastBlockersRun(row).direction).toContain(
+			"still finds open blockers",
+		);
+	});
+
+	test("a typed reply sends the blockers back with the text as the direction", async () => {
+		const t = await limitPark();
+		const res = await reply(t.id, "pin the base commit before the diff");
+		expect(res.status).toBe(200);
+		const row = (await store.getTask(t.id))!;
+		expect(row.state).toBe("queued");
+		expect(row.workCheckSendbacks).toBe(1);
+		expect(row.pendingPrompt).toStartWith(WORK_CHECK_SENDBACK_OPENING);
+		expect(row.pendingPrompt).toContain("beta finding");
+		expect(row.pendingPrompt).toContain(
+			"New direction for the approach:\npin the base commit before the diff",
+		);
+		expect(row.pendingPrompt).not.toContain("did not drop over the last");
+		expect(lastBlockersRun(row).direction).toBe(
+			"pin the base commit before the diff",
+		);
+	});
+
+	test("a noted new-approach click sends the note as the direction", async () => {
+		const t = await limitPark();
+		const res = await reply(
+			t.id,
+			askAnswerWithNote(WORK_CHECK_ASK_NEW_APPROACH, "drop the cache"),
+		);
+		expect(res.status).toBe(200);
+		const row = (await store.getTask(t.id))!;
+		expect(row.workCheckSendbacks).toBe(1);
+		expect(row.pendingPrompt).toContain(
+			"New direction for the approach:\ndrop the cache",
+		);
+		expect(lastBlockersRun(row).direction).toBe("drop the cache");
+	});
+
+	test("Split files one follow-up card per bug class and queues the merge with the blockers overridden", async () => {
+		const t = await limitPark();
+		const res = await reply(t.id, WORK_CHECK_ASK_SPLIT);
+		expect(res.status).toBe(200);
+		const children = (await store.listTasks()).filter(
+			(c) => c.followUpOf === t.id,
+		);
+		expect(children).toHaveLength(2);
+		const alpha = children.find((c) => c.prompt.includes('class "alpha"'))!;
+		const beta = children.find((c) => c.prompt.includes('class "beta"'))!;
+		expect(alpha).toBeDefined();
+		expect(beta).toBeDefined();
+		for (const child of [alpha, beta]) {
+			expect(child.dependsOn).toEqual([t.id]);
+			expect(child.promptAuthor).toBe("board");
+			expect(child.stage).toBe("todo");
+			expect(child.prompt).toContain(`card #${t.id} (limit card)`);
+		}
+		expect(alpha.prompt).toContain(
+			"1. alpha finding one\n   quote: alphaQuoteOne",
+		);
+		expect(alpha.prompt).toContain(
+			"2. alpha finding two\n   quote: alphaQuoteTwo",
+		);
+		expect(alpha.prompt).not.toContain("beta finding");
+		expect(beta.prompt).toContain("3. beta finding\n   quote: betaQuote");
+		expect(beta.prompt).not.toContain("alpha finding");
+		const row = (await store.getTask(t.id))!;
+		expect(row.stage).toBe("merging");
+		expect(row.state).toBe("queued");
+		expect(row.asked).toBeNull();
+		expect(row.needsReason).toBeNull();
+		expect(row.pendingPrompt).toBeNull();
+		const last = lastBlockersRun(row).blockers;
+		expect(last.every((b) => b.status === "overridden")).toBe(true);
+		for (const b of last) {
+			expect(b.statusReason).toContain("Split into");
+			expect(b.statusReason).toContain(`#${alpha.id}`);
+			expect(b.statusReason).toContain(`#${beta.id}`);
+		}
+	});
+
+	test("a noted Split keeps the note on the overridden blockers", async () => {
+		const t = await limitPark();
+		const res = await reply(
+			t.id,
+			askAnswerWithNote(WORK_CHECK_ASK_SPLIT, "ship the core fix first"),
+		);
+		expect(res.status).toBe(200);
+		const row = (await store.getTask(t.id))!;
+		expect(row.stage).toBe("merging");
+		expect(lastBlockersRun(row).blockers[0]!.statusReason).toContain(
+			"ship the core fix first",
+		);
+	});
+
+	test("Merge anyway overrides the blockers and queues the merge", async () => {
+		const t = await limitPark();
+		const res = await reply(t.id, WORK_CHECK_ASK_MERGE);
+		expect(res.status).toBe(200);
+		const row = (await store.getTask(t.id))!;
+		expect(row.stage).toBe("merging");
+		expect(row.state).toBe("queued");
+		expect(row.asked).toBeNull();
+		expect(
+			lastBlockersRun(row).blockers.every((b) => b.status === "overridden"),
+		).toBe(true);
+		expect((await store.listTasks()).some((c) => c.followUpOf === t.id)).toBe(
+			false,
+		);
+	});
+
+	test("a noted Cancel cancels the card and keeps the note as its reason", async () => {
+		const t = await limitPark();
+		const previousCancel = cancelImpl;
+		let cancels = 0;
+		cancelImpl = async (_e, id) => {
+			cancels += 1;
+			await store.updateTask(id, { cancelledAt: Date.now(), state: "idle" });
+			return { removed: true };
+		};
+		try {
+			const res = await reply(
+				t.id,
+				askAnswerWithNote(WORK_CHECK_ASK_CANCEL, "obsolete"),
+			);
+			expect(res.status).toBe(200);
+			expect(cancels).toBe(1);
+			const row = (await store.getTask(t.id))!;
+			expect(row.cancelledAt).not.toBeNull();
+			expect(row.pendingPrompt).toBeNull();
+			expect(row.needsReason).toContain("obsolete");
+		} finally {
+			cancelImpl = previousCancel;
+		}
+	});
+
+	test("the reason and the ask start with the limit opening the reply route reads", async () => {
+		const t = await limitPark();
+		const row = (await store.getTask(t.id))!;
+		expect(row.needsReason).toStartWith(WORK_CHECK_ASK_LIMIT);
+		expect(row.asked![0]!.options.map((o) => o.label)).toEqual([
+			WORK_CHECK_ASK_NEW_APPROACH,
+			WORK_CHECK_ASK_SPLIT,
+			WORK_CHECK_ASK_MERGE,
+			WORK_CHECK_ASK_CANCEL,
+		]);
 	});
 });
 

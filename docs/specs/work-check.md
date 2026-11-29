@@ -56,43 +56,42 @@ classes, and the strict-JSON verdict format are unchanged.
 ## Earlier blocker accounts
 
 - A re-check must account for every earlier open blocker before the board accepts its verdict.
-- An explicit `fixed` entry must name a valid one-based blocker ID and give a non-empty reason.
+- An explicit `fixed` entry must name the stable ID of an open blocker and give a non-empty reason.
 - A blocker stays unresolved when the new grounded blockers repeat its exact quote.
-- A `stillOpen` entry also leaves the blocker unresolved: it must name a valid one-based
-  blocker ID and give a non-empty fresh quote and a non-empty reason. The carried blocker
-  keeps its `bugClass`, so a still-open class across two consecutive blocking checks parks
-  the diverging loop under the recorded repeated-class rule.
+- A `stillOpen` entry also leaves the blocker unresolved: it must name a valid blocker ID
+  and give a non-empty fresh quote and a non-empty reason. The carried blocker keeps its
+  `bugClass` and its stable `id` (`docs/specs/work-check-auto-sendback.md`).
 - An omitted blocker is not fixed. Notes, malformed fixes, and demoted quotes do not resolve it.
 - An incomplete account uses the retry path of `docs/specs/work-check-format-retry.md`
   (OTTR-1265): a verdict the board's validators reject for its format re-runs with the
-  validator message as feedback, at most two automatic retries. If the attempts then
-  still end in a format rejection, the card parks at `needs_you`, outside the merge
-  queue; a provider-side failure keeps the two plain attempts and today's park.
-- An incomplete verdict changes no earlier blocker status, completed head, original report, or
-  send-back count. Earlier completed statuses stay unchanged.
+  validator message as feedback, at most two automatic retries. When the account is still
+  incomplete after the retries, the board keeps every unaccounted blocker open and sends
+  the card back (OTTR-1363). A verdict with no parseable JSON after the retries parks the
+  card at `needs_you`; a provider-side failure keeps the two plain attempts and today's park.
+- An incomplete verdict that the board rejects changes no earlier blocker status, completed
+  head, original report, or send-back count. Earlier completed statuses stay unchanged.
 - Repeated check errors must not evict the latest open blockers from the 20-run history.
 - The existing **Merge anyway** action still overrides open blockers with the user's reason.
 - Cancellation and takeover guards still control all check state changes.
 
-## Send-backs and the cap
+## Send-backs and the limit
 
-- A blocked check sends the card back to the work agent with the blockers; the count
-  `workCheckSendbacks` increments. `WORK_CHECK_MAX_SENDBACKS` (4) still counts every send-back.
-- Past the cap, the card asks the user: **Send it back** (one more send-back, still counted) or
-  **Merge anyway** (override with a reason). Unchanged. A user-directed round past the cap
-  renders the spent cap (`The send-back cap is spent (4 of 4); this is send-back N, sent by
-  user direction`), never an `N of M` count with N greater than M.
+`docs/specs/work-check-auto-sendback.md` (OTTR-1363) owns this section's rules:
+
+- A blocked check sends the card back to the work agent with the blockers, numbered by
+  their stable ids; `workCheckSendbacks` counts the send-backs since the last user
+  decision.
+- After `WORK_CHECK_MAX_SENDBACKS` (3) send-backs, or when the blocker count did not fall
+  for 2 rounds, the board asks the user once: **Send back with a new approach**,
+  **Split**, **Merge anyway**, or **Cancel**. A repeated bug class alone does not park;
+  the send-back names it.
 - Human replies since the last check still ride along as numbered data; a tracker send-back
   text is not a human reply, full stop — no carve-out. A directed send-back (a typed reply
-  on a diverging park, or the board's rethink direction on a counts-only park) carries the
-  direction to the work agent in its `New direction for the approach:` section, and the
-  board stamps the direction onto the send-back round's entry in `workCheckLog`; the next
-  check reads it from there — the sent-back text is never parsed, so a quote cannot forge
-  a human direction.
-- A diverging loop parks at once when the blocker count did not drop over two consecutive
-  send-backs or one bug class repeats in two consecutive checks; the park asks **Send back
-  with a new approach** (a typed reply carries the user's direction; the click alone attaches
-  the board's rethink direction), **Merge anyway**, or **Cancel**.
+  on the question, or the board's rethink direction on a click) carries the direction to
+  the work agent in its `New direction for the approach:` section, and the board stamps the
+  direction onto the send-back round's entry in `workCheckLog`; the next check reads it
+  from there — the sent-back text is never parsed, so a quote cannot forge a human
+  direction.
 
 ## Error cases
 
@@ -100,10 +99,11 @@ classes, and the strict-JSON verdict format are unchanged.
   message) still parks the card at `needs_you` after two plain attempts; a usage-limit
   hold parks the card until the provider resets (both unchanged).
 - A format-rejected verdict (no valid verdict JSON, or an accounting rejection) runs up
-  to two automatic retries with the board's validator message as feedback; when they
-  also end in a format rejection, the card parks at `needs_you` with a reason that
-  names the validator message and the attempt count
-  (`docs/specs/work-check-format-retry.md`).
+  to two automatic retries with the board's validator message as feedback
+  (`docs/specs/work-check-format-retry.md`). When they also end in a format rejection:
+  no valid JSON parks the card at `needs_you` with a reason that names the validator
+  message and the attempt count; an accounting rejection keeps the unaccounted blockers
+  open and sends the card back (`docs/specs/work-check-auto-sendback.md`).
 - No transcript file on disk: the check works from the report and the diff.
 - `workCheckHead` is null (checks ran but none completed): the run is treated as a first check
   with the full branch diff.

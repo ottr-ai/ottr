@@ -302,6 +302,7 @@ import {
 	WORK_CHECK_MAX_SENDBACKS,
 	workCheckSendBack,
 	workCheckSendBackDirection,
+	workCheckSplitPrompt,
 } from "./prompts.ts";
 import {
 	asRecord,
@@ -391,11 +392,16 @@ import {
 	WORK_CHECK_ASK_BLOCK,
 	WORK_CHECK_ASK_CANCEL,
 	WORK_CHECK_ASK_DIVERGE,
+	WORK_CHECK_ASK_LIMIT,
 	WORK_CHECK_ASK_MERGE,
 	WORK_CHECK_ASK_NEW_APPROACH,
 	WORK_CHECK_ASK_SEND_BACK,
+	WORK_CHECK_ASK_SPLIT,
 	withDepWriteLock,
+	workBlockerGroups,
 	workCheckBlockerCounts,
+	workCheckCountsDiverged,
+	workCheckWindow,
 } from "./scheduler.ts";
 import { migrateSealedConfig, sealStoredConfigRow } from "./sealedConfig.ts";
 import { isSealed, type SecretBox } from "./secretBox.ts";
@@ -505,6 +511,7 @@ import {
 	type UpdateRecord,
 	type UpdatesView,
 	VERSION_RE,
+	type WorkCheckBlocker,
 } from "./types.ts";
 import board from "./ui/index.html";
 import { matchesQuery, SLOT_STAGES, slotUse } from "./ui/queue.ts";
@@ -14201,49 +14208,56 @@ export async function createApp(deps: AppDeps) {
 		return await prReviewRereview(found.e, found.task);
 	}
 	/** Queues the work-check send-back under any pending steer. A null direction
-	 * is a plain send-back; on a diverging park, any other text is the user's new
-	 * direction and goes out with it. On a diverging park a click without text
-	 * attaches the board's rethink direction, so the send-back always pushes the
-	 * rethink. The direction goes out with the send-back for the agent and into
-	 * the log for the next check. */
+	 * is a plain send-back; on a limit or diverging park, any other text is the user's
+	 * new direction and goes out with it. On a limit park (and on a diverging park with
+	 * no repeated class) a click without text attaches the board's rethink direction.
+	 * The direction goes out with the send-back for the agent and into the log for the
+	 * next check. A user's send-back opens a new window (OTTR-1363): it counts as the
+	 * first send-back since the user's decision. */
 	async function applyWorkCheckSendBack(
 		e: Entry,
 		task: Task,
-		open: ReturnType<typeof openWorkBlockers>,
+		open: WorkCheckBlocker[],
 		direction: string | null = null,
 	): Promise<Response> {
-		const n = task.workCheckSendbacks + 1;
 		const repeated = repeatedBugClasses(task.workCheckLog);
+		const limitPark =
+			task.needsReason?.startsWith(WORK_CHECK_ASK_LIMIT) === true;
 		const divergePark =
 			task.needsReason?.startsWith(WORK_CHECK_ASK_DIVERGE) === true;
-		const rethink = `The blocker count did not drop over the last send-backs (blockers per check: ${workCheckBlockerCounts(task.workCheckLog).join(", ")}), so the fixes share a wrong premise. Before you fix one more instance: write down the premise that your fixes share, test the premise against the blockers above, and replace the approach when the premise is wrong.`;
-		const directionSection =
+		// The rethink states only what the log shows: a flat window says the count did not
+		// drop; a limit park reached by the send-back cap says the blockers are still open.
+		const win = workCheckWindow(task.workCheckLog);
+		const counts = workCheckBlockerCounts(
+			limitPark ? win : task.workCheckLog,
+		).join(", ");
+		const rethink = `${
+			limitPark && !workCheckCountsDiverged(win)
+				? `The check still finds open blockers after ${WORK_CHECK_MAX_SENDBACKS} send-backs (blockers per check: ${counts}), so the fixes may share a wrong premise.`
+				: `The blocker count did not drop over the last send-backs (blockers per check: ${counts}), so the fixes share a wrong premise.`
+		} Before you fix one more instance: write down the premise that your fixes share, test the premise against the blockers above, and replace the approach when the premise is wrong.`;
+		const stamp =
 			direction !== null
-				? workCheckSendBackDirection(direction)
-				: divergePark && repeated.length === 0
-					? workCheckSendBackDirection(rethink)
+				? direction
+				: limitPark || (divergePark && repeated.length === 0)
+					? rethink
 					: null;
 		// The direction goes out with the send-back for the work agent and into the log
 		// for the next check: it stamps the send-back round's entry so the check reads it
-		// out of band, never by parsing the sent-back text (a copy, so the store's change
-		// detection sees the update).
+		// out of band, never by parsing the sent-back text, and workCheckWindow starts
+		// there (a copy, so the store's change detection sees the update).
 		const lastIdx = task.workCheckLog.findLastIndex(
 			(r) => r.outcome === "blockers",
 		);
 		const stampedLog =
-			directionSection === null || lastIdx === -1
+			stamp === null || lastIdx === -1
 				? null
 				: task.workCheckLog.map((r, i) =>
-						i === lastIdx
-							? {
-									...r,
-									direction: direction !== null ? direction : rethink,
-								}
-							: r,
+						i === lastIdx ? { ...r, direction: stamp } : r,
 					);
 		const text = workCheckSendBack({
 			blockers: open,
-			attempt: n,
+			attempt: 1,
 			max: WORK_CHECK_MAX_SENDBACKS,
 			repeatedClasses: repeated,
 		});
@@ -14251,7 +14265,7 @@ export async function createApp(deps: AppDeps) {
 			// A steer queued before the stop stays: the send-back goes under it.
 			pendingPrompt: queuedReply(
 				task.pendingPrompt,
-				directionSection === null ? text : `${text}\n${directionSection}`,
+				stamp === null ? text : `${text}\n${workCheckSendBackDirection(stamp)}`,
 			),
 			...(stampedLog === null ? {} : { workCheckLog: stampedLog }),
 			// A send-back under a queued user steer keeps "user": the queue
@@ -14259,7 +14273,7 @@ export async function createApp(deps: AppDeps) {
 			// Only a fresh queue (no pending text) is supervisor-authored.
 			pendingBy:
 				task.pendingPrompt === null ? "supervisor" : (task.pendingBy ?? "user"),
-			workCheckSendbacks: n,
+			workCheckSendbacks: 1,
 			state: "queued",
 			holdUntil: null,
 			queuedAt: Date.now(),
@@ -14269,21 +14283,63 @@ export async function createApp(deps: AppDeps) {
 		await deps.schedule();
 		return await taskResponse(e, task.id);
 	}
-	/** A click on the cap-exceeded work-check block's ask: the send-back or the merge. On a
-	 * diverging park, a click does the chosen action; any other text is the user's new
-	 * direction and sends the card back with it. Null is a plain reply. */
+	/** Split in the work-check limit ask (OTTR-1363): one child card per bug class of the
+	 * open blockers, each a board-authored follow-up that depends on this card, and this
+	 * card's merge with its blockers overridden. One transaction: all children or none. */
+	async function workCheckSplit(
+		e: Entry,
+		task: Task,
+		open: WorkCheckBlocker[],
+		note: string,
+	): Promise<Response> {
+		await withTask(e, task, async () => {
+			const ids: string[] = [];
+			for (const g of workBlockerGroups(open)) {
+				const child = await e.store.createTask(
+					workCheckSplitPrompt({
+						parentId: task.id,
+						parentTitle: task.title,
+						bugClass: g.bugClass,
+						blockers: g.blockers,
+					}),
+				);
+				// A new card has no dependents, so this dependency can not close a cycle.
+				await e.store.updateTask(child.id, {
+					promptAuthor: "board",
+					followUpOf: task.id,
+					dependsOn: [task.id],
+				});
+				ids.push(child.id);
+			}
+			await e.store.updateTask(
+				task.id,
+				mergeAnywayPatch(
+					task,
+					`Split into ${ids.map((id) => `#${id}`).join(", ")}, chosen in the work-check ask${note === "" ? "" : `. The user's note: ${note}`}`,
+				),
+			);
+		});
+		await deps.schedule();
+		return await taskResponse(e, task.id);
+	}
+	/** A click on a work-check ask: the limit park (OTTR-1363), or a legacy cap or diverging
+	 * park that an older build stored. A click does the chosen action; on a limit or diverging
+	 * park any other text is the user's new direction and sends the card back with it. Null
+	 * is a plain reply. */
 	async function workCheckAskReply(
 		e: Entry,
 		task: Task,
 		trimmed: string,
-		open: ReturnType<typeof openWorkBlockers>,
+		open: WorkCheckBlocker[],
 		hasImages: boolean,
 	): Promise<Response | null> {
+		const limitPark =
+			task.needsReason?.startsWith(WORK_CHECK_ASK_LIMIT) === true;
 		const capPark = task.needsReason?.startsWith(WORK_CHECK_ASK_BLOCK) === true;
 		const divergePark =
 			task.needsReason?.startsWith(WORK_CHECK_ASK_DIVERGE) === true;
 		if (
-			!(capPark || divergePark) ||
+			!(limitPark || capPark || divergePark) ||
 			task.asked === null ||
 			open.length === 0 ||
 			hasImages
@@ -14304,34 +14360,32 @@ export async function createApp(deps: AppDeps) {
 			await deps.schedule();
 			return await taskResponse(e, task.id);
 		}
-		if (capPark && pick === WORK_CHECK_ASK_SEND_BACK)
-			return await applyWorkCheckSendBack(
-				e,
-				task,
-				open,
-				note === "" ? null : note,
-			);
-		if (divergePark) {
-			if (pick === WORK_CHECK_ASK_CANCEL) {
-				const out = await deps.cancel(e, task.id, false);
-				if ("error" in out) return json({ error: out.error }, out.status);
-				if ("kept" in out) return json({ ok: false, kept: out.kept });
-				if (note !== "")
-					await e.store.updateTask(task.id, {
-						needsReason: `Cancelled in the work-check ask. The user's note: ${note}`,
-					});
-				return await taskResponse(e, task.id);
-			}
-			// A note on the new-approach pick is the user's new direction.
-			const direction =
-				pick === WORK_CHECK_ASK_NEW_APPROACH
-					? note === ""
-						? null
-						: note
-					: trimmed;
-			return await applyWorkCheckSendBack(e, task, open, direction);
+		if (capPark)
+			return pick === WORK_CHECK_ASK_SEND_BACK
+				? await applyWorkCheckSendBack(e, task, open, note === "" ? null : note)
+				: null;
+		// Split is offered on the limit park only; on a legacy park it is a plain reply.
+		if (pick === WORK_CHECK_ASK_SPLIT)
+			return limitPark ? await workCheckSplit(e, task, open, note) : null;
+		if (pick === WORK_CHECK_ASK_CANCEL) {
+			const out = await deps.cancel(e, task.id, false);
+			if ("error" in out) return json({ error: out.error }, out.status);
+			if ("kept" in out) return json({ ok: false, kept: out.kept });
+			if (note !== "")
+				await e.store.updateTask(task.id, {
+					needsReason: `Cancelled in the work-check ask. The user's note: ${note}`,
+				});
+			return await taskResponse(e, task.id);
 		}
-		return null;
+		// A note on the new-approach pick is the user's new direction; any other text
+		// is the direction itself.
+		const direction =
+			pick === WORK_CHECK_ASK_NEW_APPROACH
+				? note === ""
+					? null
+					: note
+				: trimmed;
+		return await applyWorkCheckSendBack(e, task, open, direction);
 	}
 	/** Which parked merge holds the card carries: update, fork, or none. */
 	function holdKinds(task: Task): {
@@ -14950,9 +15004,9 @@ export async function createApp(deps: AppDeps) {
 		const payload = await replyRefusal(e, task, text, body.images);
 		if (payload instanceof Response) return payload;
 		const { trimmed, images } = payload;
-		// A click on the cap-exceeded work-check block's ask, or on a diverging
-		// work-check park: the chosen action, done here. Any other text, or a
-		// picture, is a plain reply to the agent below.
+		// A reply on a work-check ask (the limit park, or a legacy cap or diverging
+		// park): the chosen action or the user's direction, done here. Any other
+		// reply, or a picture, is a plain reply to the agent below.
 		const open = openWorkBlockers(task.workCheckLog);
 		const ask = await workCheckAskReply(
 			e,

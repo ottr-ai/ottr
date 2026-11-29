@@ -122,6 +122,7 @@ import {
 	WORK_CHECK_MAX_SENDBACKS,
 	WORK_CHECK_SENDBACK_OPENING,
 	workCheckFormatRetryFeedback,
+	workCheckOpenBlockers,
 	workCheckPrompt,
 	workCheckSendBack,
 	workPrompt,
@@ -183,8 +184,10 @@ import {
 	FINDINGS_HOLD,
 	findDep,
 	findingsHold,
+	idWorkBlockers,
 	isRetro,
 	isReview,
+	keepUnaccountedOpen,
 	LEAD_APPLIES_OPTION,
 	LEAD_COMMITS_REASON,
 	LEAD_NO_REVIEW_REASON,
@@ -196,6 +199,7 @@ import {
 	leadValidationOutcome,
 	leadValidationStartRefusal,
 	mergeHold,
+	nextWorkBlockerId,
 	openWorkBlockers,
 	parseCheckVerdicts,
 	parseWorkCheck,
@@ -208,15 +212,13 @@ import {
 	UNCHECKED_FINDINGS_HOLD,
 	validatableReview,
 	validationOutcomes,
-	WORK_CHECK_ASK_BLOCK,
 	withDepWriteLock,
 	workCheckAccountingError,
-	workCheckAsk,
 	workCheckBlockerCounts,
-	workCheckCountsDiverged,
-	workCheckDivergeAsk,
-	workCheckDiverged,
-	workCheckDivergeReason,
+	workCheckLimit,
+	workCheckLimitAsk,
+	workCheckLimitReason,
+	workCheckWindow,
 } from "./scheduler.ts";
 import {
 	cleanTitle,
@@ -5450,6 +5452,14 @@ export function createTurnLoop(
 		for (const reason of handoff.reasons)
 			await log(`! prompt gate: handoff not judged: ${reason}`);
 		const judged = gateJudgedPrompt(live.prompt, handoff);
+		// OTTR-1363: the model also reads the card's open work-check blockers, so a reply
+		// such as "fix blocker 3 another way" is judged with the blocker text. The
+		// fingerprint and the stored gate state stay computed from judged alone.
+		const open = openWorkBlockers(live.workCheckLog);
+		const modelPrompt =
+			open.length === 0
+				? judged
+				: `${judged}\n\n${workCheckOpenBlockers(open)}`;
 		// Skip rule: the gate passed for exactly this compared text. A Start anyway
 		// reply that queued the user's note (OTTR-1281) already folded that queued text
 		// into seen, so the approval compares it once, not twice, until the run consumes it.
@@ -5497,7 +5507,7 @@ export function createTurnLoop(
 					return false;
 				try {
 					const check = await (ops.gateCheck ?? promptGateCheck)({
-						prompt: judged,
+						prompt: modelPrompt,
 						userMessages: null,
 						skills: null,
 						...(selector === null ? {} : { selector }),
@@ -5594,7 +5604,7 @@ export function createTurnLoop(
 				return false;
 			try {
 				check = await (ops.gateCheck ?? promptGateCheck)({
-					prompt: judged,
+					prompt: modelPrompt,
 					userMessages: gateUserText(pending, seen),
 					skills,
 					...(selector === null ? {} : { selector }),
@@ -6352,9 +6362,17 @@ export function createTurnLoop(
 		// whose gate state carries them, as one untrusted data block; the gate's raw
 		// seen text never reaches the omp session.
 		const gateBlock = kind === "work" ? gateAssumptionsBlock(live.gate) : "";
-		const withGate =
-			gateBlock === "" ? ownPrompt : `${ownPrompt}\n\n${gateBlock}`;
-		const prompt = suffix === "" ? withGate : `${withGate}\n\n${suffix}`;
+		// OTTR-1363: every work turn on a card with open work-check blockers gets them
+		// verbatim as one data block; a queued send-back already carries them.
+		const open =
+			kind === "work" && !pending?.includes(WORK_CHECK_SENDBACK_OPENING)
+				? openWorkBlockers(live.workCheckLog)
+				: [];
+		const blockersBlock = open.length === 0 ? "" : workCheckOpenBlockers(open);
+		const prompt = [
+			ownPrompt,
+			...[gateBlock, blockersBlock, suffix].filter((b) => b !== ""),
+		].join("\n\n");
 		const turnImages = turnRunImages(kind, live, pending, plan);
 		const imagesDir = await store.imagesDir(id);
 		const imagePaths = turnImages.map((n) => join(imagesDir, n));
@@ -13279,11 +13297,11 @@ export function createTurnLoop(
 		return false;
 	}
 
-	/** Send the blockers back to the work agent, or ask the user once the cap is spent: only
-	 * a fresh verdict reaches this, and a send-back counts as an attempt against the same
-	 * WORK_CHECK_MAX_SENDBACKS cap. A block after the cap asks the user: the reply
-	 * route turns a click into the send-back or the merge (no board check skill needed to
-	 * unstick it). */
+	/** Send the blockers back to the work agent, or ask the user once at the send-back limit
+	 * (OTTR-1363): only a fresh verdict reaches this. WORK_CHECK_MAX_SENDBACKS send-backs since
+	 * the last user decision, or a blocker count that did not fall for 2 rounds, ask one
+	 * question; the reply route turns the answer into a send-back, a split, the merge, or a
+	 * cancel. A repeated bug class alone never parks: the send-back names it. */
 	async function sendWorkCheckBack(
 		st: TurnSettle,
 		cur: Task,
@@ -13298,52 +13316,26 @@ export function createTurnLoop(
 		const readyReport = readyReportText(st.result.outcome, st.result.finalText);
 		const reportStamp =
 			cur.workCheckReport === null ? { workCheckReport: readyReport } : {};
-		// The divergence park precedes the cap: a loop whose counts never drop, or
-		// that keeps re-raising one bug class, signals a wrong shared premise
-		// (GUARDRAILS 14a), so no further send-back goes out and the user picks the
-		// new direction, a merge, or a cancel. The cap stays the outer bound for
-		// loops that still improve.
-		if (workCheckDiverged(runs)) {
+		const limit = workCheckLimit(runs, sendbacks);
+		if (limit !== null) {
 			await st.store.updateTask(st.id, {
 				stage: "in_progress",
 				state: "needs_you",
-				needsReason: workCheckDivergeReason(runs),
-				asked: workCheckDivergeAsk(runs),
+				needsReason: workCheckLimitReason(runs, limit, blockers),
+				asked: workCheckLimitAsk(runs, limit, blockers),
 				// The check ran past the limit: the probe count clears.
 				holdAttempts: 0,
 				workCheckLog: runs,
 				workCheckHead: head,
 				...reportStamp,
 			});
-			const counts = workCheckBlockerCounts(runs);
-			const repeated = repeatedBugClasses(runs);
-			const why = [
-				workCheckCountsDiverged(runs)
-					? `counts ${counts.join(", ")} did not drop`
-					: null,
-				repeated.length > 0
-					? `repeated bug class${repeated.length > 1 ? "es" : ""} ${repeated.map((c) => `"${c}"`).join(", ")}`
-					: null,
-			].filter((part) => part !== null);
-			await st.log(`- work check: diverging loop parked (${why.join("; ")})`);
-			return;
-		}
-		if (sendbacks >= WORK_CHECK_MAX_SENDBACKS) {
-			await st.store.updateTask(st.id, {
-				stage: "in_progress",
-				state: "needs_you",
-				needsReason: `${WORK_CHECK_ASK_BLOCK}: ${blockers
-					.map((b, i) => `${i + 1}. ${b.finding}`)
-					.join(
-						" ",
-					)}. Reply to send it back anyway, run Merge anyway, or cancel the card.`,
-				asked: workCheckAsk(blockers),
-				// The check ran past the limit: the probe count clears.
-				holdAttempts: 0,
-				workCheckLog: runs,
-				workCheckHead: head,
-				...reportStamp,
-			});
+			const why =
+				limit === "cap"
+					? `${WORK_CHECK_MAX_SENDBACKS} send-backs`
+					: `counts ${workCheckBlockerCounts(workCheckWindow(runs)).slice(-3).join(", ")} did not fall`;
+			await st.log(
+				`- work check: send-back limit reached (${why}); asked the user`,
+			);
 			return;
 		}
 		await st.store.updateTask(st.id, {
@@ -13354,6 +13346,7 @@ export function createTurnLoop(
 				blockers,
 				attempt: sendbacks + 1,
 				max: WORK_CHECK_MAX_SENDBACKS,
+				repeatedClasses: repeatedBugClasses(runs),
 			}),
 			pendingBy: "supervisor",
 			needsReason: null,
@@ -13432,6 +13425,12 @@ export function createTurnLoop(
 		let lastFormat: string | null = null;
 		let formatRetries = 0;
 		let attempts = 0;
+		// The last attempt's parsed verdict when the board rejected its account of the
+		// earlier blockers; null after any other failure.
+		let unaccounted: {
+			verdict: WorkCheckVerdict;
+			split: WorkCheckSplit;
+		} | null = null;
 		// The base two-attempt bound. Only a granted format retry extends it, so the
 		// usage-limit fallback and the plain re-run never gain an attempt.
 		let maxAttempts = 2;
@@ -13469,6 +13468,7 @@ export function createTurnLoop(
 			checkMs += ran.checkMs;
 			attempts = attempt;
 			const out = workAttemptOutcome(ran.result);
+			unaccounted = null;
 			if (out.verdict !== null) {
 				const split = demoteUnquoted(
 					out.verdict,
@@ -13498,6 +13498,7 @@ export function createTurnLoop(
 					);
 					return false;
 				}
+				unaccounted = { verdict: out.verdict, split };
 				out.failed = accountingError;
 				out.formatError = accountingError;
 			}
@@ -13562,6 +13563,37 @@ export function createTurnLoop(
 			}
 			if (attempt < 2) continue;
 			break;
+		}
+		// An account still incomplete after the format retries parks nothing (OTTR-1363):
+		// the board keeps every unaccounted blocker open and applies the verdict as valid,
+		// so the card goes back with them. Parse, provider, and hold failures park below.
+		if (checkFailed !== null && hold === null && unaccounted !== null) {
+			const keep = keepUnaccountedOpen(
+				unaccounted.verdict,
+				open,
+				unaccounted.split.blockers,
+			);
+			const retries = `${formatRetries} format ${formatRetries === 1 ? "retry" : "retries"}`;
+			await st.log(
+				keep.kept.length > 0
+					? `- work check: verdict still did not account for blocker ${keep.kept.join(", ")} after ${retries}; the board keeps them open`
+					: `- work check: verdict still held invalid fixed or stillOpen entries after ${retries}; the board dropped them`,
+			);
+			await applyWorkCheckVerdict(
+				st,
+				cur,
+				head,
+				checkModel,
+				fromRole,
+				open,
+				priorLog,
+				warn,
+				checkStart,
+				checkMs,
+				keep.verdict,
+				unaccounted.split,
+			);
+			return false;
 		}
 		if (checkFailed !== null)
 			await parkFailedWorkCheck(
@@ -13645,8 +13677,9 @@ export function createTurnLoop(
 			report: readyReport,
 			originalReport: cur.workCheckReport ?? undefined,
 			transcriptPath: transcriptText === "" ? undefined : transcriptPath,
+			// openWorkBlockers fills every id; the position is only the type's fallback.
 			earlier: open.map((b, i) => ({
-				id: i + 1,
+				id: b.id ?? i + 1,
 				finding: b.finding,
 				quote: b.quote,
 			})),
@@ -13717,9 +13750,10 @@ export function createTurnLoop(
 	/** Applies a valid work-check verdict. Explicit fixes take precedence over repeated
 	 * quotes and still-open references. A still-open reference keeps the earlier blocker
 	 * active in the new run: the card returns to the work agent and never merges past an
-	 * unresolved blocker, and the carried class still feeds the repeated-class divergence
-	 * rule. Copies, never in place. A pass stamps the card (the deferred write below
-	 * stores merging/queued). Blockers return to the work agent. */
+	 * unresolved blocker. Blockers match by stable id (OTTR-1363): a carried or re-quoted
+	 * blocker keeps its id, a new one gets the next id on the card. Copies, never in place.
+	 * A pass stamps the card (the deferred write below stores merging/queued). Blockers
+	 * return to the work agent. */
 	async function applyWorkCheckVerdict(
 		st: TurnSettle,
 		cur: Task,
@@ -13759,32 +13793,43 @@ export function createTurnLoop(
 					st.result.finalText,
 				);
 				const fixedById = new Map(verdict.fixed.map((f) => [f.id, f.reason]));
-				// A still-open reference rides into the new run as an active blocker, so the
-				// card returns to the work agent with it instead of merging past it. The
-				// carried entry keeps its bugClass: an unresolved class across two consecutive
-				// blocking checks is the recorded repeated-class divergence signal, the same
-				// as a re-quote (docs/specs/work-check.md). A re-quote already carries the
-				// problem, so only un-quoted references carry.
+				// A still-open reference rides into the new run as an active blocker with its
+				// id and bugClass, so the card returns to the work agent with it instead of
+				// merging past it. A re-quote already carries the problem, so only un-quoted
+				// references carry; the re-quoted blocker takes the earlier id instead.
 				const stillIds = new Set(verdict.stillOpen.map((s) => s.id));
 				const newQuotes = new Set(split.blockers.map((b) => b.quote));
-				const carried = open.flatMap((b, i) =>
-					stillIds.has(i + 1) &&
-					!fixedById.has(i + 1) &&
+				const carried = open.flatMap((b) =>
+					b.id !== undefined &&
+					stillIds.has(b.id) &&
+					!fixedById.has(b.id) &&
 					!newQuotes.has(b.quote)
 						? [{ ...b }]
 						: [],
 				);
-				const active = [...carried, ...split.blockers];
+				const requotable = open.filter(
+					(b) => b.id !== undefined && !fixedById.has(b.id),
+				);
+				let nextId = nextWorkBlockerId(priorLog);
+				const raised = split.blockers.map((b) => {
+					const i = requotable.findIndex((o) => o.quote === b.quote);
+					const earlier = i === -1 ? undefined : requotable.splice(i, 1)[0];
+					return { ...b, id: earlier?.id ?? nextId++ };
+				});
+				const active = [...carried, ...raised];
 				const runs = [...priorLog];
 				const lastIdx = runs.findLastIndex((r) => r.outcome === "blockers");
 				const prev = lastIdx === -1 ? undefined : runs[lastIdx];
+				// The previous run's ids persist (a legacy run gets its positions), so later
+				// rounds and the fixed marks below match by id, never by position.
 				if (prev !== undefined)
 					runs[lastIdx] = {
 						...prev,
-						blockers: prev.blockers.map((b) => {
-							const oi = open.indexOf(b);
-							if (oi === -1) return b;
-							const reason = fixedById.get(oi + 1);
+						blockers: idWorkBlockers(prev.blockers).map((b) => {
+							const reason =
+								b.status === undefined && b.id !== undefined
+									? fixedById.get(b.id)
+									: undefined;
 							if (reason !== undefined)
 								return {
 									...b,

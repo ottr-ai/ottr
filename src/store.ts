@@ -1063,6 +1063,10 @@ function parseWorkCheckBlocker(b: unknown): WorkCheckBlocker | null {
 	const blocker = b as Record<string, unknown>;
 	if (typeof blocker.finding !== "string") return null;
 	return {
+		id:
+			Number.isInteger(blocker.id) && (blocker.id as number) > 0
+				? (blocker.id as number)
+				: undefined,
 		finding: blocker.finding,
 		quote: typeof blocker.quote === "string" ? blocker.quote : "",
 		severity:

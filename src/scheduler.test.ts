@@ -26,8 +26,10 @@ import {
 	findDep,
 	findingsHold,
 	findingsSettledAt,
+	idWorkBlockers,
 	isRetro,
 	isReview,
+	keepUnaccountedOpen,
 	LEAD_APPLIES_OPTION,
 	LEAD_APPLIES_OPTION_LEGACY,
 	LEAD_NOT_APPLY_OPTION,
@@ -47,6 +49,7 @@ import {
 	liveCardOf,
 	mergeAnywayPatch,
 	mergeHold,
+	nextWorkBlockerId,
 	openWorkBlockers,
 	overrideWorkBlockers,
 	PUSH_HOLD,
@@ -70,18 +73,27 @@ import {
 	type ValidationOutcomeRow,
 	validatableReview,
 	validationOutcomes,
+	WORK_CHECK_ASK_CANCEL,
+	WORK_CHECK_ASK_LIMIT,
+	WORK_CHECK_ASK_MERGE,
+	WORK_CHECK_ASK_NEW_APPROACH,
+	WORK_CHECK_ASK_SPLIT,
+	WORK_CHECK_KEPT_OPEN_REASON,
+	type WorkCheckVerdict,
 	waitingOn,
+	workBlockerGroups,
 	workCheckAccountingError,
 	workCheckBlockerCounts,
 	workCheckCountsDiverged,
-	workCheckDivergeAsk,
-	workCheckDiverged,
-	workCheckDivergeReason,
+	workCheckLimit,
+	workCheckLimitAsk,
+	workCheckLimitReason,
+	workCheckWindow,
 } from "./scheduler.ts";
 import { type NewCodeScanAlert, ProjectStore } from "./store.ts";
 import { leadOutcomeCases } from "./test/leadOutcomeCases.ts";
 import fc from "./test/properties.ts";
-import type { CardRef, Task, WorkCheckRun } from "./types.ts";
+import type { CardRef, Task, WorkCheckBlocker, WorkCheckRun } from "./types.ts";
 import { buildCardIndex } from "./ui/cardIndex.ts";
 import { projectGraph } from "./ui/status.ts";
 import { modelVendor } from "./vendor.ts";
@@ -2752,13 +2764,14 @@ describe("work check helpers", () => {
 	});
 
 	describe("workCheckAccountingError", () => {
+		// Stable ids (OTTR-1363), not positions: 3 and 7 are valid, 1 and 2 are not.
 		const open = [
-			{ finding: "first", quote: "first quote" },
-			{ finding: "second", quote: "second quote" },
+			{ id: 3, finding: "first", quote: "first quote" },
+			{ id: 7, finding: "second", quote: "second quote" },
 		];
 		const fixed = [
-			{ id: 1, reason: "the code now rejects it" },
-			{ id: 2, reason: "the regression test covers it" },
+			{ id: 3, reason: "the code now rejects it" },
+			{ id: 7, reason: "the regression test covers it" },
 		];
 
 		test("accepts complete fixes, with no account needed when no blockers precede the check", () => {
@@ -2781,7 +2794,7 @@ describe("work check helpers", () => {
 					{
 						blockers: [],
 						notes: [],
-						fixed: [{ id: 1, reason: " \tfix\n" }],
+						fixed: [{ id: 3, reason: " \tfix\n" }],
 						stillOpen: [],
 					},
 					open.slice(0, 1),
@@ -2793,12 +2806,12 @@ describe("work check helpers", () => {
 		test.each([
 			["empty account", []],
 			["partial account", fixed.slice(0, 1)],
-			...[-1, 0, 3, 1.5, Number.NaN, Number.POSITIVE_INFINITY].map(
+			...[-1, 0, 1, 2, 4, 1.5, Number.NaN, Number.POSITIVE_INFINITY].map(
 				(id) =>
 					[`invalid ID ${id}`, [...fixed, { id, reason: "fix" }]] as const,
 			),
 			...["", " \t\n"].map(
-				(reason) => ["empty reason", [...fixed, { id: 1, reason }]] as const,
+				(reason) => ["empty reason", [...fixed, { id: 3, reason }]] as const,
 			),
 		] as const)("rejects %s", (_name, account) => {
 			expect(
@@ -2813,9 +2826,9 @@ describe("work check helpers", () => {
 		test.each([
 			null,
 			7,
-			{ id: "2", reason: "fix" },
-			{ id: 2.5, reason: "fix" },
-			{ id: 2, reason: 7 },
+			{ id: "7", reason: "fix" },
+			{ id: 7.5, reason: "fix" },
+			{ id: 7, reason: 7 },
 			{ reason: "fix" },
 		])(
 			"a malformed parsed fix cannot account for the second blocker: %j",
@@ -2857,7 +2870,7 @@ describe("work check helpers", () => {
 					fixed: [fixed[0]],
 					stillOpen: [
 						{
-							id: 2,
+							id: 7,
 							quote: "const retry = backoff(attempt);",
 							reason: "the retry loop still drops the last attempt",
 						},
@@ -2868,7 +2881,7 @@ describe("work check helpers", () => {
 			// The parser carries the still-open references through.
 			expect(parsed.stillOpen).toEqual([
 				{
-					id: 2,
+					id: 7,
 					quote: "const retry = backoff(attempt);",
 					reason: "the retry loop still drops the last attempt",
 				},
@@ -2876,7 +2889,7 @@ describe("work check helpers", () => {
 			// Blocker 2 is neither fixed nor re-quoted: the check passes, and the
 			// blocker stays open (applyWorkCheckVerdict stamps only fixed ids).
 			expect(workCheckAccountingError(parsed, open, [])).toBeNull();
-			expect(parsed.fixed.map((f) => f.id)).toEqual([1]);
+			expect(parsed.fixed.map((f) => f.id)).toEqual([3]);
 		});
 
 		test("still rejects a verdict that leaves an earlier blocker out", () => {
@@ -2885,19 +2898,22 @@ describe("work check helpers", () => {
 					blockers: [],
 					fixed: [],
 					stillOpen: [
-						{ id: 1, quote: "fresh evidence", reason: "still broken" },
+						{ id: 3, quote: "fresh evidence", reason: "still broken" },
 					],
 				}),
 			)!;
 			expect(workCheckAccountingError(parsed, open, [])).toBe(
-				"the work check did not account for earlier blocker 2",
+				"the work check did not account for earlier blocker 7",
 			);
 		});
 
 		test.each([
-			["an out-of-range id", { id: 3, quote: "q", reason: "r" }],
-			["an empty quote", { id: 2, quote: "  ", reason: "r" }],
-			["an empty reason", { id: 2, quote: "q", reason: " \t\n" }],
+			[
+				"a positional id outside the open set",
+				{ id: 2, quote: "q", reason: "r" },
+			],
+			["an empty quote", { id: 7, quote: "  ", reason: "r" }],
+			["an empty reason", { id: 7, quote: "q", reason: " \t\n" }],
 		] as const)("rejects a still-open reference with %s", (_name, bad) => {
 			const parsed = parseWorkCheck(
 				JSON.stringify({ blockers: [], fixed: [fixed[0]], stillOpen: [bad] }),
@@ -2909,10 +2925,10 @@ describe("work check helpers", () => {
 		test.each([
 			null,
 			7,
-			{ id: "2", quote: "q", reason: "r" },
-			{ id: 2, quote: 7, reason: "r" },
-			{ id: 2, quote: "q" },
-			{ id: 2, reason: "r" },
+			{ id: "7", quote: "q", reason: "r" },
+			{ id: 7, quote: 7, reason: "r" },
+			{ id: 7, quote: "q" },
+			{ id: 7, reason: "r" },
 		])(
 			"a malformed parsed still-open entry cannot account for the second blocker: %j",
 			(bad) => {
@@ -2963,6 +2979,7 @@ describe("work check helpers", () => {
 						const earlier = accounts.map((_, i) => ({
 							finding: `finding ${i}`,
 							quote: `quote ${i}`,
+							id: i + 1,
 						}));
 						const parsed = parseWorkCheck(
 							JSON.stringify({
@@ -2995,6 +3012,7 @@ describe("work check helpers", () => {
 						const earlier = reasons.map((_, i) => ({
 							finding: `finding ${i}`,
 							quote: `quote ${i}`,
+							id: i + 1,
 						}));
 						const bad = {
 							omitted: null,
@@ -3032,6 +3050,7 @@ describe("work check helpers", () => {
 						const earlier = modes.map((_, i) => ({
 							finding: `finding ${i}`,
 							quote: `quote ${i}`,
+							id: i + 1,
 						}));
 						const fixed: { id: number; reason: string }[] = [];
 						const stillOpen: { id: number; quote: string; reason: string }[] =
@@ -3100,8 +3119,192 @@ describe("work check helpers", () => {
 				durationMs: 1,
 			},
 		];
-		expect(openWorkBlockers(runs)).toEqual([{ finding: "live", quote: "q2" }]);
+		// The legacy record has no stored id: "live" reads as its position, 1.
+		expect(openWorkBlockers(runs)).toEqual([
+			{ id: 1, finding: "live", quote: "q2" },
+		]);
 		expect(openWorkBlockers([])).toEqual([]);
+	});
+
+	const idRun = (blockers: WorkCheckBlocker[]): WorkCheckRun => ({
+		at: 1,
+		model: null,
+		outcome: "blockers",
+		blockers,
+		notes: [],
+		durationMs: 1,
+	});
+
+	test("idWorkBlockers fills a missing id with the position and keeps a stored id", () => {
+		const blockers = [
+			{ finding: "a", quote: "qa" },
+			{ id: 9, finding: "b", quote: "qb" },
+			{ finding: "c", quote: "qc" },
+		];
+		expect(idWorkBlockers(blockers)).toEqual([
+			{ id: 1, finding: "a", quote: "qa" },
+			{ id: 9, finding: "b", quote: "qb" },
+			{ id: 3, finding: "c", quote: "qc" },
+		]);
+		expect(blockers[0]).toEqual({ finding: "a", quote: "qa" });
+	});
+
+	test("openWorkBlockers keeps stored ids and fills legacy ids by position", () => {
+		const log = [
+			idRun([{ id: 1, finding: "old", quote: "q1" }]),
+			idRun([
+				{ id: 4, finding: "fixed", quote: "q4", status: "fixed" },
+				{ id: 6, finding: "stored", quote: "q6" },
+				{ finding: "legacy", quote: "qx" },
+			]),
+		];
+		expect(openWorkBlockers(log)).toEqual([
+			{ id: 6, finding: "stored", quote: "q6" },
+			{ id: 3, finding: "legacy", quote: "qx" },
+		]);
+	});
+
+	test("nextWorkBlockerId is one more than the highest stored or positional id", () => {
+		expect(nextWorkBlockerId([])).toBe(1);
+		const legacy = idRun([
+			{ finding: "a", quote: "qa" },
+			{ finding: "b", quote: "qb" },
+			{ finding: "c", quote: "qc" },
+			{ finding: "d", quote: "qd" },
+		]);
+		const stored = idRun([
+			{ id: 2, finding: "e", quote: "qe" },
+			{ id: 5, finding: "f", quote: "qf", status: "fixed" },
+		]);
+		expect(nextWorkBlockerId([legacy, stored])).toBe(6);
+		expect(nextWorkBlockerId([stored, legacy, idRun([])])).toBe(6);
+		expect(nextWorkBlockerId([legacy])).toBe(5);
+	});
+
+	describe("keepUnaccountedOpen", () => {
+		const open = [3, 5, 7, 9, 11].map((id) => ({
+			id,
+			finding: `finding ${id}`,
+			quote: `quote ${id}`,
+		}));
+		const requoted = [{ finding: "again", quote: "quote 7" }];
+		const verdict: WorkCheckVerdict = {
+			blockers: requoted,
+			notes: ["a note"],
+			fixed: [
+				{ id: 3, reason: "real fix" },
+				{ id: 2, reason: "a positional id outside the open set" },
+				{ id: 5, reason: " \t" },
+			],
+			stillOpen: [
+				{ id: 9, quote: "fresh evidence", reason: "still broken" },
+				{ id: 4, quote: "q", reason: "an id outside the open set" },
+			],
+		};
+
+		test("drops invalid entries and keeps every unaccounted blocker open with its stored quote", () => {
+			expect(workCheckAccountingError(verdict, open, requoted)).not.toBeNull();
+			const { verdict: out, kept } = keepUnaccountedOpen(
+				verdict,
+				open,
+				requoted,
+			);
+			expect(kept).toEqual([5, 11]);
+			expect(out).toEqual({
+				blockers: requoted,
+				notes: ["a note"],
+				fixed: [{ id: 3, reason: "real fix" }],
+				stillOpen: [
+					{ id: 9, quote: "fresh evidence", reason: "still broken" },
+					{ id: 5, quote: "quote 5", reason: WORK_CHECK_KEPT_OPEN_REASON },
+					{ id: 11, quote: "quote 11", reason: WORK_CHECK_KEPT_OPEN_REASON },
+				],
+			});
+			expect(workCheckAccountingError(out, open, requoted)).toBeNull();
+		});
+
+		test("leaves a complete account as it is", () => {
+			const complete: WorkCheckVerdict = {
+				blockers: [],
+				notes: [],
+				fixed: open.map((b) => ({ id: b.id, reason: "fixed" })),
+				stillOpen: [],
+			};
+			expect(keepUnaccountedOpen(complete, open, [])).toEqual({
+				verdict: complete,
+				kept: [],
+			});
+		});
+
+		test("property: the result always passes the account, and only a valid fix clears a blocker", () => {
+			const id = fc.integer({ min: -1, max: 13 });
+			fc.assert(
+				fc.property(
+					fc.uniqueArray(
+						fc.record({
+							id: fc.integer({ min: 1, max: 12 }),
+							quote: fc
+								.string({ minLength: 1 })
+								.map((s) => s.trim())
+								.filter((s) => s !== ""),
+						}),
+						{ selector: (r) => r.id, maxLength: 6 },
+					),
+					fc.array(
+						fc.record({ id, reason: fc.constantFrom("", " \t", "fix") }),
+						{ maxLength: 6 },
+					),
+					fc.array(
+						fc.record({
+							id,
+							quote: fc.constantFrom("", " ", "fresh"),
+							reason: fc.constantFrom("", "still"),
+						}),
+						{ maxLength: 6 },
+					),
+					fc.array(fc.nat(), { maxLength: 4 }),
+					(rows, fixed, stillOpen, requote) => {
+						const earlier = rows.map((r) => ({
+							id: r.id,
+							finding: `finding ${r.id}`,
+							quote: r.quote,
+						}));
+						const blockers =
+							earlier.length === 0
+								? []
+								: requote.map((n) => ({
+										finding: "again",
+										quote: earlier[n % earlier.length]!.quote,
+									}));
+						const input = { blockers, notes: [], fixed, stillOpen };
+						const { verdict: out, kept } = keepUnaccountedOpen(
+							input,
+							earlier,
+							blockers,
+						);
+						expect(workCheckAccountingError(out, earlier, blockers)).toBeNull();
+						const validFix = new Set(
+							fixed
+								.filter(
+									(f) =>
+										earlier.some((b) => b.id === f.id) &&
+										f.reason.trim() !== "",
+								)
+								.map((f) => f.id),
+						);
+						for (const f of out.fixed) expect(validFix.has(f.id)).toBe(true);
+						for (const k of kept) {
+							expect(validFix.has(k)).toBe(false);
+							expect(out.stillOpen).toContainEqual({
+								id: k,
+								quote: earlier.find((b) => b.id === k)!.quote,
+								reason: WORK_CHECK_KEPT_OPEN_REASON,
+							});
+						}
+					},
+				),
+			);
+		});
 	});
 });
 
@@ -3128,33 +3331,19 @@ describe("work-check divergence trend", () => {
 		...(outcome === "error" ? { error: "quota" } : {}),
 	});
 
-	test("flat counts 1,2,2 diverge", () => {
+	test("workCheckCountsDiverged: flat counts 1,2,2 diverge", () => {
 		const log = [blockersRun(1), blockersRun(2), blockersRun(2)];
-		expect(workCheckDiverged(log)).toBe(true);
+		expect(workCheckCountsDiverged(log)).toBe(true);
 	});
 
-	test("dropping counts 3,2,1 do not diverge", () => {
+	test("workCheckCountsDiverged: dropping counts 3,2,1 do not diverge", () => {
 		const log = [blockersRun(3), blockersRun(2), blockersRun(1)];
-		expect(workCheckDiverged(log)).toBe(false);
+		expect(workCheckCountsDiverged(log)).toBe(false);
 	});
 
-	test("the same bugClass in two consecutive checks diverges even with dropping counts", () => {
-		const log = [
-			blockersRun(1, ["off-by-one"]),
-			blockersRun(1, ["off-by-one"]),
-		];
-		expect(workCheckDiverged(log)).toBe(true);
-	});
-
-	test("a new class each round never diverges; that loop parks on the cap instead", () => {
-		const log = [
-			blockersRun(2, ["r1a", "r1b"]),
-			blockersRun(1, ["r2"]),
-			blockersRun(2, ["r3a", "r3b"]),
-			blockersRun(1, ["r4"]),
-			blockersRun(2, ["r5a", "r5b"]),
-		];
-		expect(workCheckDiverged(log)).toBe(false);
+	test("workCheckCountsDiverged needs three blocking checks", () => {
+		const log = [blockersRun(1, ["x"]), blockersRun(2, ["x", "y"])];
+		expect(workCheckCountsDiverged(log)).toBe(false);
 	});
 
 	test("workCheckBlockerCounts skips pass and error runs", () => {
@@ -3177,106 +3366,106 @@ describe("work-check divergence trend", () => {
 		expect(repeatedBugClasses(log)).toEqual([]);
 	});
 
-	test("workCheckDivergeReason names the counts, the repeated class and the finding, and invites a reply", () => {
+	const directed = (n: number, direction: string, classes?: string[]) => ({
+		...blockersRun(n, classes),
+		direction,
+	});
+
+	test("workCheckWindow starts at the last blocking run with a direction", () => {
 		const log = [
+			directed(4, "first"),
+			blockersRun(3),
+			directed(2, "second"),
+			otherRun("error"),
 			blockersRun(1),
-			blockersRun(2, ["lossy-patch-compare", "lossy-patch-compare"]),
-			{
-				...blockersRun(2, ["lossy-patch-compare", "lossy-patch-compare"]),
-				blockers: [
-					{
-						finding: "patch compare loses hunks",
-						quote: "q0",
-						bugClass: "lossy-patch-compare",
-					},
-					{
-						finding: "patch compare drops hunks",
-						quote: "q1",
-						bugClass: "lossy-patch-compare",
-					},
-				],
-			},
 		];
-		const reason = workCheckDivergeReason(log);
-		expect(
-			reason.startsWith(
-				"The work-check loop is diverging (blockers per check: 1, 2, 2)",
-			),
-		).toBe(true);
-		expect(reason).toContain(
-			': the blocker count did not drop over the last send-backs. It also re-raises the bug class "lossy-patch-compare": 1. patch compare loses hunks',
-		);
-		expect(
-			reason.endsWith(
-				". Reply with a new direction to send the card back with it, or click Merge anyway or Cancel.",
-			),
-		).toBe(true);
+		expect(workCheckWindow(log)).toEqual([log[2]!, log[4]!]);
 	});
 
-	test("the reason names the class rule alone when the counts dropped", () => {
-		const log = [
-			{
-				...blockersRun(3, ["off-by-one", "off-by-one", "off-by-one"]),
-				blockers: [
-					{
-						finding: "off by one in the loop",
-						quote: "q0",
-						bugClass: "off-by-one",
-					},
-					{
-						finding: "off by one in the loop",
-						quote: "q1",
-						bugClass: "off-by-one",
-					},
-					{
-						finding: "off by one in the loop",
-						quote: "q2",
-						bugClass: "off-by-one",
-					},
-				],
-			},
-			{
-				...blockersRun(1, ["off-by-one"]),
-				blockers: [
-					{
-						finding: "off by one again",
-						quote: "q0",
-						bugClass: "off-by-one",
-					},
-				],
-			},
+	test("workCheckWindow holds every blocking run when no run has a direction", () => {
+		const log = [blockersRun(3), otherRun("error"), blockersRun(2)];
+		expect(workCheckWindow(log)).toEqual([log[0]!, log[2]!]);
+	});
+
+	test("workCheckLimit is the cap at 3 send-backs, even with falling counts", () => {
+		const log = [blockersRun(3), blockersRun(2), blockersRun(1)];
+		expect(workCheckLimit(log, 3)).toBe("cap");
+		expect(workCheckLimit(log, 2)).toBeNull();
+	});
+
+	test("workCheckLimit is flat when the counts 2, 2, 3 in the window do not fall", () => {
+		const log = [blockersRun(2), blockersRun(2), blockersRun(3)];
+		expect(workCheckLimit(log, 2)).toBe("flat");
+		expect(workCheckLimit(log, 3)).toBe("cap");
+	});
+
+	test("workCheckLimit ignores the counts before the last direction run", () => {
+		const before = [blockersRun(2), blockersRun(2), directed(3, "rethink")];
+		expect(workCheckCountsDiverged(before)).toBe(true);
+		expect(workCheckLimit(before, 1)).toBeNull();
+		const after = [
+			blockersRun(5),
+			directed(2, "rethink"),
+			blockersRun(2),
+			blockersRun(3),
 		];
-		expect(workCheckCountsDiverged(log)).toBe(false);
-		expect(workCheckDiverged(log)).toBe(true);
-		const reason = workCheckDivergeReason(log);
-		expect(reason).toContain("(blockers per check: 3, 1)");
-		expect(reason).toContain(
-			': it re-raises the bug class "off-by-one": 1. off by one again',
-		);
-		expect(reason).not.toContain("did not drop");
+		expect(workCheckLimit(after, 2)).toBe("flat");
 	});
 
-	test("the counts clause needs three blocking checks", () => {
-		const log = [blockersRun(1, ["x"]), blockersRun(2, ["x", "y"])];
-		expect(workCheckCountsDiverged(log)).toBe(false);
-		expect(workCheckDiverged(log)).toBe(true);
-		const reason = workCheckDivergeReason(log);
-		expect(reason).toContain('it re-raises the bug class "x"');
-		expect(reason).not.toContain("did not drop");
+	test("workBlockerGroups groups by class in first-seen order, a classless blocker alone", () => {
+		const a = { id: 1, finding: "a", quote: "qa", bugClass: "x" };
+		const b = { id: 2, finding: "b", quote: "qb" };
+		const c = { id: 3, finding: "c", quote: "qc", bugClass: "y" };
+		const d = { id: 4, finding: "d", quote: "qd", bugClass: "x" };
+		const e = { id: 5, finding: "e", quote: "qe" };
+		expect(workBlockerGroups([a, b, c, d, e])).toEqual([
+			{ bugClass: "x", blockers: [a, d] },
+			{ bugClass: null, blockers: [b] },
+			{ bugClass: "y", blockers: [c] },
+			{ bugClass: null, blockers: [e] },
+		]);
+		expect(workBlockerGroups([])).toEqual([]);
 	});
 
-	test("workCheckDivergeAsk asks one question with the three options, new approach recommended", () => {
-		const ask = workCheckDivergeAsk([blockersRun(1), blockersRun(2)]);
+	const limitBlockers = [
+		{ id: 4, finding: "loses hunks", quote: "q4", bugClass: "lossy-patch" },
+		{ id: 6, finding: "drops hunks", quote: "q6", bugClass: "lossy-patch" },
+		{ id: 9, finding: "no test", quote: "q9" },
+	];
+
+	test("workCheckLimitAsk asks one question with the four options, new approach recommended", () => {
+		const log = [blockersRun(3), blockersRun(3), blockersRun(3)];
+		const ask = workCheckLimitAsk(log, "cap", limitBlockers);
 		expect(ask).toHaveLength(1);
 		expect(ask[0]!.options.map((o) => o.label)).toEqual([
-			"Send back with a new approach",
-			"Merge anyway",
-			"Cancel",
+			WORK_CHECK_ASK_NEW_APPROACH,
+			WORK_CHECK_ASK_SPLIT,
+			WORK_CHECK_ASK_MERGE,
+			WORK_CHECK_ASK_CANCEL,
 		]);
 		expect(ask[0]!.recommended).toBe(0);
-		expect(ask[0]!.options[0]!.description).toBe(
-			"Send the blockers back once more; the send-back asks the agent to rethink the approach instead of fixing one more instance, and names the repeated class when there is one.",
-		);
+		expect(ask[0]!.question.startsWith(WORK_CHECK_ASK_LIMIT)).toBe(true);
+		expect(ask[0]!.question).toContain('"lossy-patch" (2)');
+		expect(ask[0]!.question).toContain("unclassed (1)");
+		expect(ask[0]!.question).toContain("3 send-backs went out");
+	});
+
+	test("workCheckLimitAsk names the window's counts on a flat limit", () => {
+		const log = [
+			blockersRun(9),
+			directed(2, "rethink"),
+			blockersRun(2),
+			blockersRun(3),
+		];
+		const [question] = workCheckLimitAsk(log, "flat", limitBlockers);
+		expect(question!.question).toContain("blockers per check: 2, 2, 3)");
+	});
+
+	test("workCheckLimitReason lists each open blocker by its stable id", () => {
+		const reason = workCheckLimitReason([blockersRun(3)], "cap", limitBlockers);
+		expect(reason.startsWith(WORK_CHECK_ASK_LIMIT)).toBe(true);
+		expect(reason).toContain('"lossy-patch" (2), unclassed (1)');
+		expect(reason).toContain("4. loses hunks 6. drops hunks 9. no test");
 	});
 });
 

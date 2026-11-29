@@ -1319,91 +1319,111 @@ export function parseWorkCheck(text: string): WorkCheckVerdict | null {
 	return { blockers, notes, fixed, stillOpen };
 }
 
-/** Open blockers from the latest blockers run. Earlier runs remain as history,
- * so recurring quotes count once. Pure. */
+/** A run's blockers with their stable ids: the stored id, else the one-based position in
+ * the run (records written before OTTR-1363 numbered blockers by position). Copies only
+ * where an id is missing, so callers match blockers by id, never by identity. Pure. */
+export function idWorkBlockers(
+	blockers: readonly WorkCheckBlocker[],
+): WorkCheckBlocker[] {
+	return blockers.map((b, i) => (b.id === undefined ? { ...b, id: i + 1 } : b));
+}
+
+/** Open blockers from the latest blockers run, each with its stable id. Earlier runs
+ * remain as history, so recurring quotes count once. Pure. */
 export function openWorkBlockers(
 	log: readonly WorkCheckRun[],
 ): WorkCheckBlocker[] {
 	for (let i = log.length - 1; i >= 0; i--) {
 		const run = log[i];
 		if (run === undefined || run.outcome !== "blockers") continue;
-		return run.blockers.filter((b) => b.status === undefined);
+		return idWorkBlockers(run.blockers).filter((b) => b.status === undefined);
 	}
 	return [];
 }
 
+/** The id a new blocker on the card gets: one more than the highest id in the log
+ * (positional ids of old records included), so an id is never reused. Pure. */
+export function nextWorkBlockerId(log: readonly WorkCheckRun[]): number {
+	let max = 0;
+	for (const run of log)
+		for (const b of idWorkBlockers(run.blockers))
+			if ((b.id ?? 0) > max) max = b.id ?? 0;
+	return max + 1;
+}
+
 /** Rejects a verdict unless each earlier blocker has an explicit fix, a grounded recurrence,
- * or an explicit still-open reference with fresh evidence. A blocker is never cleared
- * without an explicit fix reason. Pure. */
+ * or an explicit still-open reference with fresh evidence. Ids are the open blockers'
+ * stable ids (openWorkBlockers). A blocker is never cleared without an explicit fix
+ * reason. Pure. */
 export function workCheckAccountingError(
 	verdict: WorkCheckVerdict,
 	open: readonly WorkCheckBlocker[],
 	blockers: readonly WorkCheckBlocker[],
 ): string | null {
+	const ids = new Set(open.map((b) => b.id));
 	const fixed = new Set<number>();
 	for (const f of verdict.fixed) {
-		if (
-			!Number.isInteger(f.id) ||
-			f.id < 1 ||
-			f.id > open.length ||
-			f.reason.trim() === ""
-		)
+		if (!ids.has(f.id) || f.reason.trim() === "")
 			return "the work check used an invalid fixed blocker ID or an empty fix reason";
 		fixed.add(f.id);
 	}
 	const still = new Set<number>();
 	for (const s of verdict.stillOpen) {
-		if (
-			!Number.isInteger(s.id) ||
-			s.id < 1 ||
-			s.id > open.length ||
-			s.quote.trim() === "" ||
-			s.reason.trim() === ""
-		)
+		if (!ids.has(s.id) || s.quote.trim() === "" || s.reason.trim() === "")
 			return "the work check used an invalid stillOpen blocker ID or an empty quote or reason";
 		still.add(s.id);
 	}
 	const requoted = new Set(blockers.map((b) => b.quote));
-	for (const [i, b] of open.entries()) {
-		if (!fixed.has(i + 1) && !requoted.has(b.quote) && !still.has(i + 1))
-			return `the work check did not account for earlier blocker ${i + 1}`;
+	for (const b of open) {
+		const id = b.id ?? 0;
+		if (!fixed.has(id) && !requoted.has(b.quote) && !still.has(id))
+			return `the work check did not account for earlier blocker ${id}`;
 	}
 	return null;
 }
 
-/** Opening of the needs_you reason the work-check block at the send-back cap sets; the reply
- * route reads the ask answers below only on a card parked with it. The count derives from
- * WORK_CHECK_MAX_SENDBACKS so the wording cannot drift from the cap. */
-export const WORK_CHECK_ASK_BLOCK = `The work check blocked the merge ${WORK_CHECK_MAX_SENDBACKS + 1} times`;
+/** The stillOpen reason the board writes for an earlier blocker a verdict did not account
+ * for after the format retries (OTTR-1363). */
+export const WORK_CHECK_KEPT_OPEN_REASON =
+	"the work check did not account for this blocker after its format retries, so the board keeps it open";
+
+/** The verdict the board applies when the account is still incomplete after the format
+ * retries (OTTR-1363): each invalid fixed or stillOpen entry drops, and every earlier
+ * blocker the verdict does not account for stays open as a stillOpen entry with its stored
+ * quote. Nothing clears without a valid fix reason (OTTR-1113). `kept` names the ids the
+ * board kept open. Pure. */
+export function keepUnaccountedOpen(
+	verdict: WorkCheckVerdict,
+	open: readonly WorkCheckBlocker[],
+	blockers: readonly WorkCheckBlocker[],
+): { verdict: WorkCheckVerdict; kept: number[] } {
+	const ids = new Set(open.map((b) => b.id));
+	const fixed = verdict.fixed.filter(
+		(f) => ids.has(f.id) && f.reason.trim() !== "",
+	);
+	const stillOpen = verdict.stillOpen.filter(
+		(s) => ids.has(s.id) && s.quote.trim() !== "" && s.reason.trim() !== "",
+	);
+	const accounted = new Set([
+		...fixed.map((f) => f.id),
+		...stillOpen.map((s) => s.id),
+	]);
+	const requoted = new Set(blockers.map((b) => b.quote));
+	const kept: number[] = [];
+	for (const b of open) {
+		const id = b.id ?? 0;
+		if (accounted.has(id) || requoted.has(b.quote)) continue;
+		kept.push(id);
+		stillOpen.push({ id, quote: b.quote, reason: WORK_CHECK_KEPT_OPEN_REASON });
+	}
+	return { verdict: { ...verdict, fixed, stillOpen }, kept };
+}
+
+/** Opening of the needs_you reason the work-check block at the old send-back cap set
+ * (before OTTR-1363, cap 4); the reply route still answers a card parked with it. */
+export const WORK_CHECK_ASK_BLOCK = "The work check blocked the merge 5 times";
 export const WORK_CHECK_ASK_SEND_BACK = "Send it back";
 export const WORK_CHECK_ASK_MERGE = "Merge anyway";
-
-/** The clickable question the cap-exceeded work-check block puts on the card. The reply route
- * turns a click into the send-back or the merge; any other text is a plain reply to the agent. */
-export function workCheckAsk(
-	blockers: readonly WorkCheckBlocker[],
-): AskQuestion[] {
-	return [
-		{
-			question: `${WORK_CHECK_ASK_BLOCK}: ${blockers.map((b, i) => `${i + 1}. ${b.finding}`).join(" ")}. How do you want to continue?`,
-			options: [
-				{
-					label: WORK_CHECK_ASK_SEND_BACK,
-					description:
-						"The agent gets the blockers once more, fixes them, and the check runs again.",
-				},
-				{
-					label: WORK_CHECK_ASK_MERGE,
-					description:
-						"Override the open blockers and queue the merge, for example when a blocker only asks for a human review.",
-				},
-			],
-			multi: false,
-			recommended: 0,
-			text: false,
-		},
-	];
-}
 
 /** Blocker counts of the blocking checks, oldest first. The trend datum for the divergence
  * rule below; error and pass runs contribute nothing (a pass ends the loop anyway). Pure. */
@@ -1437,8 +1457,8 @@ export function repeatedBugClasses(log: readonly WorkCheckRun[]): string[] {
 	return out;
 }
 
-/** The counts clause of workCheckDiverged: the blocker count did not drop across the last
- * two send-backs (three blocking checks, each not lower than the one before). Pure. */
+/** The flat-count rule of the send-back limit: the blocker count did not fall for 2
+ * rounds (three blocking checks, each not lower than the one before). Pure. */
 export function workCheckCountsDiverged(log: readonly WorkCheckRun[]): boolean {
 	const counts = workCheckBlockerCounts(log);
 	if (counts.length < 3) return false;
@@ -1448,16 +1468,8 @@ export function workCheckCountsDiverged(log: readonly WorkCheckRun[]): boolean {
 	);
 }
 
-/** A diverging loop: the blocker count did not drop across the last two send-backs, or one
- * bugClass repeats in two consecutive checks. Both signal a shared wrong premise the agent
- * keeps patching around (GUARDRAILS 14a), so the board parks instead of sending back again.
- * Pure. */
-export function workCheckDiverged(log: readonly WorkCheckRun[]): boolean {
-	return workCheckCountsDiverged(log) || repeatedBugClasses(log).length > 0;
-}
-
-/** Opening of the needs_you reason a diverging work-check loop sets; the reply route reads
- * the ask answers below only on a card parked with it. */
+/** Opening of the needs_you reason a diverging work-check loop set before OTTR-1363; the
+ * reply route still answers a card parked with it. */
 export const WORK_CHECK_ASK_DIVERGE = "The work-check loop is diverging";
 export const WORK_CHECK_ASK_NEW_APPROACH = "Send back with a new approach";
 export const WORK_CHECK_ASK_CANCEL = "Cancel";
@@ -1773,48 +1785,104 @@ export function legacyLeadWaits(
 	return validatedAt === null;
 }
 
-/** The needs_you reason for a diverging loop: the blocker counts per round, then the rule(s)
- * that fired — the did-not-drop claim only when the counts rule fired, plus each repeated
- * bug class with its blockers. Pure. */
-export function workCheckDivergeReason(log: readonly WorkCheckRun[]): string {
-	const counts = workCheckBlockerCounts(log);
-	const repeated = repeatedBugClasses(log);
-	const countsDiverged = workCheckCountsDiverged(log);
-	let text = `${WORK_CHECK_ASK_DIVERGE} (blockers per check: ${counts.join(", ")})`;
-	if (countsDiverged)
-		text += ": the blocker count did not drop over the last send-backs";
-	if (repeated.length > 0) {
-		const runs = log.filter((r) => r.outcome === "blockers");
-		const last = runs.at(-1);
-		const list = repeated
-			.map((cls) => {
-				const bs = (last?.blockers ?? []).filter((b) => b.bugClass === cls);
-				return `bug class "${cls}": ${bs
-					.map((b, i) => `${i + 1}. ${b.finding}`)
-					.join(" ")}`;
-			})
-			.join("; ");
-		text += countsDiverged
-			? `. It also re-raises the ${list}`
-			: `: it re-raises the ${list}`;
-	}
-	return `${text}. Reply with a new direction to send the card back with it, or click Merge anyway or Cancel.`;
+/** The blocking runs since the last user decision: from the last blockers run that carries
+ * a user or rethink direction (that round's send-back opened the window), else all blocking
+ * runs. Pure. */
+export function workCheckWindow(log: readonly WorkCheckRun[]): WorkCheckRun[] {
+	const runs = log.filter((r) => r.outcome === "blockers");
+	const start = runs.findLastIndex((r) => r.direction !== undefined);
+	return start === -1 ? runs : runs.slice(start);
 }
 
-/** The clickable question a diverging loop puts on the card. A reply with other text is the
- * user's new direction and sends the card back with it (app.ts). */
-export function workCheckDivergeAsk(
-	log: readonly WorkCheckRun[],
+/** Why a blocking check asks the user instead of sending the card back (OTTR-1363), or
+ * null for an automatic send-back. `runs` holds the new blocking run; `sendbacks` counts
+ * the send-backs since the last user decision. "cap": WORK_CHECK_MAX_SENDBACKS went out.
+ * "flat": the blocker count did not fall for 2 rounds inside the window. Pure. */
+export function workCheckLimit(
+	runs: readonly WorkCheckRun[],
+	sendbacks: number,
+): "cap" | "flat" | null {
+	if (sendbacks >= WORK_CHECK_MAX_SENDBACKS) return "cap";
+	return workCheckCountsDiverged(workCheckWindow(runs)) ? "flat" : null;
+}
+
+/** Opening of the needs_you reason the send-back limit sets (OTTR-1363); the reply route
+ * reads the ask answers only on a card parked with it (or with a legacy opening above). */
+export const WORK_CHECK_ASK_LIMIT = "The work-check loop needs a decision";
+export const WORK_CHECK_ASK_SPLIT = "Split";
+
+/** Open blockers grouped by bug class, in first-seen order; a blocker without a class is
+ * its own group (class null). One group is one Split child card. Pure. */
+export function workBlockerGroups(
+	blockers: readonly WorkCheckBlocker[],
+): { bugClass: string | null; blockers: WorkCheckBlocker[] }[] {
+	const groups: { bugClass: string | null; blockers: WorkCheckBlocker[] }[] =
+		[];
+	for (const b of blockers) {
+		const cls = b.bugClass ?? null;
+		const group =
+			cls === null ? undefined : groups.find((g) => g.bugClass === cls);
+		if (group === undefined) groups.push({ bugClass: cls, blockers: [b] });
+		else group.blockers.push(b);
+	}
+	return groups;
+}
+
+/** The limit's trigger and the open blockers by class: the shared head of the question and
+ * the needs_you reason. Pure. */
+function workCheckLimitHead(
+	runs: readonly WorkCheckRun[],
+	limit: "cap" | "flat",
+	blockers: readonly WorkCheckBlocker[],
+): string {
+	const trigger =
+		limit === "cap"
+			? `${WORK_CHECK_MAX_SENDBACKS} send-backs went out and the check still finds open blockers`
+			: `the blocker count did not fall for 2 rounds (blockers per check: ${workCheckBlockerCounts(workCheckWindow(runs)).join(", ")})`;
+	const classes = workBlockerGroups(blockers)
+		.map((g) =>
+			g.bugClass === null
+				? `unclassed (${g.blockers.length})`
+				: `"${g.bugClass}" (${g.blockers.length})`,
+		)
+		.join(", ");
+	return `${WORK_CHECK_ASK_LIMIT}: ${trigger}. Open blockers by class: ${classes}.`;
+}
+
+/** The needs_you reason of the send-back limit: the head, each open blocker by id, and the
+ * reply hint. Pure. */
+export function workCheckLimitReason(
+	runs: readonly WorkCheckRun[],
+	limit: "cap" | "flat",
+	blockers: readonly WorkCheckBlocker[],
+): string {
+	return `${workCheckLimitHead(runs, limit, blockers)} ${blockers
+		.map((b) => `${b.id}. ${b.finding}`)
+		.join(
+			" ",
+		)} Reply with a new direction to send the card back with it, or choose Split, Merge anyway, or Cancel.`;
+}
+
+/** The one clickable question of the send-back limit (OTTR-1363). A reply with other text
+ * is the user's new direction and sends the card back with it (app.ts). Pure. */
+export function workCheckLimitAsk(
+	runs: readonly WorkCheckRun[],
+	limit: "cap" | "flat",
+	blockers: readonly WorkCheckBlocker[],
 ): AskQuestion[] {
-	const repeated = repeatedBugClasses(log);
 	return [
 		{
-			question: `${WORK_CHECK_ASK_DIVERGE} (blockers per check: ${workCheckBlockerCounts(log).join(", ")}${repeated.length > 0 ? `; repeated class${repeated.length > 1 ? "es" : ""}: ${repeated.map((c) => `"${c}"`).join(", ")}` : ""}). Reply with your new direction to send the card back with it, or choose below. How do you want to continue?`,
+			question: `${workCheckLimitHead(runs, limit, blockers)} How do you want to continue?`,
 			options: [
 				{
 					label: WORK_CHECK_ASK_NEW_APPROACH,
 					description:
-						"Send the blockers back once more; the send-back asks the agent to rethink the approach instead of fixing one more instance, and names the repeated class when there is one.",
+						"Send the blockers back once more with a new approach: a typed note is your direction; a click alone asks the agent to rethink the premise its fixes share.",
+				},
+				{
+					label: WORK_CHECK_ASK_SPLIT,
+					description:
+						"File one child card per blocker class with the blockers, and merge this card. The children start after this card merged.",
 				},
 				{
 					label: WORK_CHECK_ASK_MERGE,

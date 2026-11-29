@@ -4,6 +4,11 @@ Decided 2026-11-26 (OTTR-1265). Depends on OTTR-1245 (merged: a verdict may mark
 earlier blocker still open by id). This spec extends `docs/specs/work-check.md`; that
 file's "if both attempts fail, the card parks" wording changes with this card.
 
+Changed 2026-11-29 (OTTR-1363, `docs/specs/work-check-auto-sendback.md`): when the
+retries end in an accounting rejection, the card no longer parks. The board keeps the
+unaccounted blockers open and sends the card back. Section 4 below now applies only to
+a verdict with no parseable JSON.
+
 ## Problem
 
 A work check that runs to completion but returns a verdict the board's own validators

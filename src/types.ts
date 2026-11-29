@@ -741,7 +741,7 @@ export interface Task {
 	/** Agent-data sync gate runs the board executed for this card, oldest first, capped at
 	 *  the newest 20 runs (docs/specs/agent-data-sync-gate.md). Empty on every other project. */
 	syncGateLog: SyncGateRun[];
-	/** Work-check send-backs to the work agent so far; once WORK_CHECK_MAX_SENDBACKS have run, every failing check asks the user (send it back, merge anyway, or cancel) before another send-back. */
+	/** Work-check send-backs since the last user decision (OTTR-1363); once WORK_CHECK_MAX_SENDBACKS have run, a blocking check asks the user once (send back with a new approach, split, merge anyway, or cancel). A user's send-back sets it to 1. */
 	workCheckSendbacks: number;
 	/** Branch head the last completed check saw; the re-check's diff starts here (empty when the head did not move). */
 	workCheckHead: string | null;
@@ -842,6 +842,10 @@ export interface ProductionCheckState {
 
 /** One blocker the second-model work check raised; an empty quote demotes it to a note. */
 export interface WorkCheckBlocker {
+	/** Stable id on the card (OTTR-1363): unique, never reused, kept when a re-check carries
+	 * the blocker. Absent on records written before it; those read as their one-based
+	 * position in their run (openWorkBlockers). */
+	id?: number;
 	/** What is wrong, one to three sentences. */
 	finding: string;
 	/** A verbatim part of the diff or of the work transcript that shows the problem. */

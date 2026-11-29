@@ -2522,6 +2522,47 @@ describe("work check log", () => {
 		expect(log[3]?.role).toBe("reviewer");
 		await reopened.close();
 	});
+
+	test("a blocker's stable id survives a reopen; a non-integer or non-positive id reads as absent", async () => {
+		const store = await open(join(root, "wc-log-ids"));
+		const task = await store.createTask("checked work");
+		const bad = [2.5, 0, -3, "4" as unknown as number];
+		await store.updateTask(task.id, {
+			workCheckLog: [
+				{
+					at: 1000,
+					model: null,
+					outcome: "blockers",
+					blockers: [
+						{ id: 7, finding: "stored", quote: "q7", bugClass: "lossy" },
+						{ finding: "legacy", quote: "qx" },
+						...bad.map((id) => ({ id, finding: `bad ${id}`, quote: "q" })),
+					],
+					notes: [],
+					durationMs: 1,
+				},
+			],
+		});
+		await store.close();
+		const reopened = await open(join(root, "wc-log-ids"));
+		const blockers =
+			(await reopened.getTask(task.id))?.workCheckLog[0]?.blockers ?? [];
+		expect(blockers.map((b) => b.finding)).toEqual([
+			"stored",
+			"legacy",
+			...bad.map((id) => `bad ${id}`),
+		]);
+		expect(blockers.map((b) => b.id)).toEqual([
+			7,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+		]);
+		expect(blockers[0]?.bugClass).toBe("lossy");
+		await reopened.close();
+	});
 });
 
 describe("sync gate log", () => {
