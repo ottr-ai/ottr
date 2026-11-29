@@ -33,12 +33,23 @@ describe("registryEntries", () => {
 			"utf8",
 		);
 		const entries = registryEntries(lockText);
-		// The count observed on the real bun.lock when this test was written.
-		// It doubles as the proof that parseJsonc survives the integrity
-		// hashes containing "//" (a blind comment strip would corrupt them).
-		const REAL_ENTRY_COUNT = 415;
-		expect(entries.length).toBe(REAL_ENTRY_COUNT);
-		expect(entries.length).toBeGreaterThan(100);
+		// Use Bun's parser as an independent oracle, including integrity strings.
+		const parsed = Bun.JSONC.parse(lockText) as {
+			packages: Record<string, [string, ...unknown[]]>;
+		};
+		const expected = Object.entries(parsed.packages).flatMap(([key, [id]]) => {
+			const separator = id.lastIndexOf("@");
+			const name = id.slice(0, separator);
+			const version = id.slice(separator + 1);
+			if (
+				separator <= 0 ||
+				!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)
+			) {
+				return [];
+			}
+			return [{ key, name, version }];
+		});
+		expect(entries).toEqual(expected);
 		const malformed = entries.filter(
 			(entry) =>
 				!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(entry.version) ||
