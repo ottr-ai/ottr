@@ -14,6 +14,10 @@ import { type Subprocess, stripANSI } from "bun";
 import { childDatabaseEnv } from "./childEnv.ts";
 import { errmsg } from "./errmsg.ts";
 import { pinnedAgentLayer } from "./layers.ts";
+import {
+	type CredentialKeyReader,
+	revealOmpCredentials,
+} from "./ompCredentials.ts";
 
 interface LoginView {
 	provider: string;
@@ -261,7 +265,7 @@ export function providerLogin({
 	): Promise<void> {
 		if (worker === null) return;
 		try {
-			for (const r of activeCredentials(boardDb)) {
+			for (const r of await activeCredentials(boardDb)) {
 				if (r.loginAt < startedAt) continue;
 				if (!lendable(r))
 					l.step.raw += `\nWorker turns do not get ${r.provider} from the board: they keep their own sign-in, or set its env key under Settings, Env.\n`;
@@ -496,10 +500,13 @@ export function openStoreReadOnly(
 }
 
 /** omp's stored sign-ins, one per provider: its current credential (see currentCredential); a failed one only when none is active. One connection per call. */
-export function signIns(dbPath = agentDb()): SignIn[] {
+export async function signIns(
+	dbPath = agentDb(),
+	readKey?: CredentialKeyReader,
+): Promise<SignIn[]> {
 	const db = openStoreReadOnly(dbPath);
 	const by = new Map<string, SignIn>();
-	let current: Map<string, ActiveCredential>;
+	let rows: StoredCredential[];
 	try {
 		const failed = db
 			.query(
@@ -520,10 +527,11 @@ export function signIns(dbPath = agentDb()): SignIn[] {
 				lent: false,
 			});
 		}
-		current = newestPerProvider(readActive(db));
+		rows = readActiveRows(db);
 	} finally {
 		db.close();
 	}
+	const current = newestPerProvider(await readActive(rows, readKey));
 	for (const r of current.values())
 		by.set(r.provider, {
 			provider: r.provider,
@@ -536,14 +544,17 @@ export function signIns(dbPath = agentDb()): SignIn[] {
 }
 
 /** The board store's sign-ins; `signIns` is null and `error` says why when the board cannot read the store. */
-export function boardSignIns(dbPath = agentDb()): {
+export async function boardSignIns(
+	dbPath = agentDb(),
+	readKey?: CredentialKeyReader,
+): Promise<{
 	signIns: SignIn[] | null;
 	error: string | null;
-} {
+}> {
 	try {
 		// A readonly open of a missing path fails with a message that names no file.
 		if (!existsSync(dbPath)) throw new Error(`${dbPath} does not exist`);
-		return { signIns: signIns(dbPath), error: null };
+		return { signIns: await signIns(dbPath, readKey), error: null };
 	} catch (err) {
 		return {
 			signIns: null,
@@ -567,63 +578,82 @@ interface ActiveCredential {
 	loginAt: number;
 }
 
+interface StoredCredential {
+	id: number;
+	provider: string;
+	credential_type: string;
+	data: string;
+	salt?: string | null;
+	created_at: number | null;
+	updated_at: number | null;
+}
+
 /** The store's active rows with their login moments; empty when the store or its table is missing. */
-function activeCredentials(
+async function activeCredentials(
 	dbPath: string,
 	timeoutMs = STORE_BUSY_TIMEOUT_MS,
-): ActiveCredential[] {
+	readKey?: CredentialKeyReader,
+): Promise<ActiveCredential[]> {
 	// A readonly open of a missing path fails with a message that names no file.
 	if (!existsSync(dbPath)) return [];
 	const db = openStoreReadOnly(dbPath, timeoutMs);
+	let rows: StoredCredential[];
 	try {
-		return readActive(db);
+		rows = readActiveRows(db);
 	} finally {
 		db.close();
 	}
+	return readActive(rows, readKey);
 }
 
-/** The active rows of an open store; empty when it has no auth_credentials table. */
-function readActive(db: Database): ActiveCredential[] {
+/** Copies active rows before the caller closes the store and reads the vault. */
+function readActiveRows(db: Database): StoredCredential[] {
 	try {
-		const rows = db
+		const columns = db
+			.query("PRAGMA table_info(auth_credentials)")
+			.all() as Array<{ name: string }>;
+		const salt = columns.some((column) => column.name === "salt")
+			? ", salt"
+			: "";
+		return db
 			.query(
-				"SELECT id, provider, credential_type, data, created_at, updated_at FROM auth_credentials WHERE disabled_cause IS NULL ORDER BY id",
+				`SELECT id, provider, credential_type, data, created_at, updated_at${salt} FROM auth_credentials WHERE disabled_cause IS NULL ORDER BY id`,
 			)
-			.all() as Array<{
-			id: number;
-			provider: string;
-			credential_type: string;
-			data: string;
-			created_at: number | null;
-			updated_at: number | null;
-		}>;
-		return rows.map((r) => {
-			let authorizedAt: unknown;
-			try {
-				authorizedAt = (JSON.parse(r.data) as { authorizedAt?: unknown } | null)
-					?.authorizedAt;
-			} catch {
-				authorizedAt = undefined; // junk data: fall back to the row's own time
-			}
-			const loginAt =
-				r.credential_type === "oauth"
-					? typeof authorizedAt === "number" && Number.isFinite(authorizedAt)
-						? authorizedAt
-						: (r.created_at ?? 0) * 1000
-					: (r.updated_at ?? 0) * 1000 + 999;
-			return {
-				id: r.id,
-				provider: r.provider,
-				credential_type: r.credential_type,
-				data: r.data,
-				loginAt,
-			};
-		});
+			.all() as StoredCredential[];
 	} catch (err) {
 		// No auth_credentials table: not an omp store. Anything else (a locked store) surfaces.
 		if (errmsg(err).includes("no such table")) return [];
 		throw err;
 	}
+}
+
+/** Decrypts before JSON parsing and login-order selection. */
+async function readActive(
+	rows: StoredCredential[],
+	readKey?: CredentialKeyReader,
+): Promise<ActiveCredential[]> {
+	return (await revealOmpCredentials(rows, readKey)).map((r) => {
+		let authorizedAt: unknown;
+		try {
+			authorizedAt = (JSON.parse(r.data) as { authorizedAt?: unknown } | null)
+				?.authorizedAt;
+		} catch {
+			authorizedAt = undefined; // junk data: fall back to the row's own time
+		}
+		const loginAt =
+			r.credential_type === "oauth"
+				? typeof authorizedAt === "number" && Number.isFinite(authorizedAt)
+					? authorizedAt
+					: (r.created_at ?? 0) * 1000
+				: (r.updated_at ?? 0) * 1000 + 999;
+		return {
+			id: r.id,
+			provider: r.provider,
+			credential_type: r.credential_type,
+			data: r.data,
+			loginAt,
+		};
+	});
 }
 
 /** Each provider's current credential: the active row of its newest login (ties: the higher id). */
@@ -643,12 +673,15 @@ function newestPerProvider(
  * after an OAuth login is current even while the OAuth row stays active, so the board lends
  * nothing for it.
  */
-export const currentCredential = (
+export const currentCredential = async (
 	dbPath: string,
 	provider: string,
 	timeoutMs = STORE_BUSY_TIMEOUT_MS,
-): ActiveCredential | null =>
-	newestPerProvider(activeCredentials(dbPath, timeoutMs)).get(provider) ?? null;
+	readKey?: CredentialKeyReader,
+): Promise<ActiveCredential | null> =>
+	newestPerProvider(await activeCredentials(dbPath, timeoutMs, readKey)).get(
+		provider,
+	) ?? null;
 
 /** The board lends this credential to worker turns: OAuth, of a LENT_ENV provider. */
 const lendable = (r: ActiveCredential): boolean =>

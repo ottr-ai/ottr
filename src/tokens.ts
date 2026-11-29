@@ -15,6 +15,7 @@ import {
 	openStoreReadOnly,
 	STORE_BUSY_TIMEOUT_MS,
 } from "./login.ts";
+import type { CredentialKeyReader } from "./ompCredentials.ts";
 import { turnEnvValues } from "./tools.ts";
 
 const TOKEN_REFRESH_MARGIN_MS = 30 * 60_000;
@@ -66,17 +67,18 @@ function noCredential(
  * API key is reported as such: the board never lends one. Everything else is an error with its
  * cause: a missing or unreadable store, no sign-in, a disabled sign-in, or a damaged row.
  */
-function readToken(
+async function readToken(
 	dbPath: string,
 	provider: string,
 	timeoutMs = STORE_BUSY_TIMEOUT_MS,
-): Read {
+	readKey?: CredentialKeyReader,
+): Promise<Read> {
 	// A readonly open of a missing path fails with a message that names no file (login.ts).
 	if (!existsSync(dbPath))
 		return { kind: "error", cause: `the board store ${dbPath} does not exist` };
 	let data: string;
 	try {
-		const row = currentCredential(dbPath, provider, timeoutMs);
+		const row = await currentCredential(dbPath, provider, timeoutMs, readKey);
 		if (row === null)
 			return {
 				kind: "error",
@@ -209,6 +211,7 @@ export async function lentProviderEnv(
 		command?: string[];
 		/** Only for tests: how long a store read waits out a concurrent write. */
 		busyTimeoutMs?: number;
+		readKey?: CredentialKeyReader;
 	} = {},
 ): Promise<Lent> {
 	if (model === null || model === undefined || model.trim() === "")
@@ -228,7 +231,12 @@ export async function lentProviderEnv(
 	const now = opts.now ?? Date.now();
 	const dbPath = opts.dbPath ?? join(agentDir(), "agent.db");
 
-	const before = readToken(dbPath, provider, opts.busyTimeoutMs);
+	const before = await readToken(
+		dbPath,
+		provider,
+		opts.busyTimeoutMs,
+		opts.readKey,
+	);
 	if (before.kind === "api_key") return { env: {}, error: null };
 	if (before.kind === "error")
 		return { env: {}, error: before.cause, busy: before.busy };
@@ -243,14 +251,23 @@ async function refreshedLent(
 	provider: string,
 	dbPath: string,
 	now: number,
-	opts: { busyTimeoutMs?: number; command?: string[] },
+	opts: {
+		busyTimeoutMs?: number;
+		command?: string[];
+		readKey?: CredentialKeyReader;
+	},
 ): Promise<Lent> {
 	const cause = await sharedRefresh(
 		provider,
 		dirname(dbPath),
 		opts.command ?? ["omp", "token"],
 	);
-	const after = readToken(dbPath, provider, opts.busyTimeoutMs);
+	const after = await readToken(
+		dbPath,
+		provider,
+		opts.busyTimeoutMs,
+		opts.readKey,
+	);
 	// A login during the refresh made an API key current: as before the refresh, lend nothing.
 	if (after.kind === "api_key") return { env: {}, error: null };
 	if (after.kind === "token" && after.expires - now > TOKEN_REFRESH_MARGIN_MS)

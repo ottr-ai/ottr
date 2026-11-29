@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
+import { createCipheriv, hkdfSync, randomBytes } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
@@ -31,7 +32,7 @@ const args = process.argv.slice(2);
 const agentDir = process.env.PI_CODING_AGENT_DIR;
 appendFileSync(${JSON.stringify(RUNS)}, JSON.stringify({ args, agentDir, home: process.env.HOME }) + "\\n");
 const modeFile = agentDir + "/fake-mode.json";
-const { mode, expires } = existsSync(modeFile) ? JSON.parse(readFileSync(modeFile, "utf8")) : { mode: "fail" };
+const { mode, expires, data, salt } = existsSync(modeFile) ? JSON.parse(readFileSync(modeFile, "utf8")) : { mode: "fail" };
 if (mode === "fail") {
 	console.error("\\x1b[31mError: token refresh failed: 400 invalid_grant\\x1b[0m");
 	process.exit(1);
@@ -50,7 +51,10 @@ if (mode === "api-key-login") {
 }
 const db = new Database(agentDir + "/agent.db");
 const row = db.query("SELECT id, data FROM auth_credentials WHERE provider = ? AND credential_type = 'oauth' AND disabled_cause IS NULL ORDER BY id DESC LIMIT 1").get(args[0]);
-db.query("UPDATE auth_credentials SET data = ? WHERE id = ?").run(JSON.stringify({ ...JSON.parse(row.data), access: "access-new", refresh: "refresh-new", expires }), row.id);
+if (mode === "sealed-ok")
+	db.query("UPDATE auth_credentials SET data = ?, salt = ? WHERE id = ?").run(data, salt, row.id);
+else
+	db.query("UPDATE auth_credentials SET data = ? WHERE id = ?").run(JSON.stringify({ ...JSON.parse(row.data), access: "access-new", refresh: "refresh-new", expires }), row.id);
 db.close();
 console.log("access-new");
 `,
@@ -94,13 +98,14 @@ const HOUR = 3_600_000;
 const command = [process.execPath, fake];
 
 /** A fresh board agent dir holding an omp store; returns the store path. */
-function store(): string {
+function store(sealed = false): string {
 	const agent = mkdtempSync(join(dir, "agent-"));
 	const path = join(agent, "agent.db");
 	const db = new Database(path);
 	db.exec(
 		"CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, disabled_cause TEXT, identity_key TEXT, created_at INTEGER, updated_at INTEGER)",
 	);
+	if (sealed) db.exec("ALTER TABLE auth_credentials ADD COLUMN salt TEXT");
 	db.close();
 	return path;
 }
@@ -127,6 +132,42 @@ function rowData(path: string, id: number): unknown {
 		.get(id) as { data: string };
 	db.close();
 	return JSON.parse(row.data);
+}
+
+// omp 19.3.0 credential-cipher.ts: the final 16 bytes hold the AES-GCM tag.
+function sealCredential(data: string, masterKey: Buffer) {
+	const salt = randomBytes(16);
+	const derived = Buffer.from(
+		hkdfSync("sha256", masterKey, salt, "omp credential v1", 44),
+	);
+	const cipher = createCipheriv(
+		"aes-256-gcm",
+		derived.subarray(0, 32),
+		derived.subarray(32),
+	);
+	return {
+		data: Buffer.concat([
+			cipher.update(data, "utf8"),
+			cipher.final(),
+			cipher.getAuthTag(),
+		]).toString("base64"),
+		salt: salt.toString("base64"),
+	};
+}
+
+function sealRow(path: string, id: number, data: object, masterKey: Buffer) {
+	const sealed = sealCredential(JSON.stringify(data), masterKey);
+	const db = new Database(path);
+	try {
+		db.query("UPDATE auth_credentials SET data = ?, salt = ? WHERE id = ?").run(
+			sealed.data,
+			sealed.salt,
+			id,
+		);
+	} finally {
+		db.close();
+	}
+	return sealed;
 }
 
 /** Sets what the fake omp does for the store at `path`. */
@@ -492,6 +533,244 @@ describe("lentProviderEnv", () => {
 			}),
 		);
 		db.close();
+	});
+});
+
+describe("encrypted token loans", () => {
+	test("a sealed OAuth row lends only the access token and leaves the store sealed", async () => {
+		const path = store(true);
+		const masterKey = randomBytes(32);
+		const access = randomBytes(32).toString("base64");
+		const refresh = randomBytes(32).toString("base64");
+		const data = {
+			access,
+			refresh,
+			expires: NOW + 8 * HOUR,
+			authorizedAt: NOW,
+		};
+		const id = addRow(path, "anthropic", {});
+		const sealed = sealRow(path, id, data, masterKey);
+		let keyReads = 0;
+		expect(
+			await lentProviderEnv("anthropic/claude-opus-5-5", {
+				dbPath: path,
+				now: NOW,
+				command,
+				readKey: async () => {
+					keyReads++;
+					return masterKey.toString("base64");
+				},
+			}),
+		).toEqual({ env: { ANTHROPIC_OAUTH_TOKEN: access }, error: null });
+		expect(keyReads).toBe(1);
+		expect(runs(path)).toEqual([]);
+		const db = new Database(path, { readonly: true });
+		try {
+			expect(
+				db
+					.query("SELECT data, salt FROM auth_credentials WHERE id = ?")
+					.get(id),
+			).toEqual(sealed);
+		} finally {
+			db.close();
+		}
+	});
+
+	test("an encrypted expired token refreshes through omp and reads the key again", async () => {
+		const path = store(true);
+		const masterKey = randomBytes(32);
+		const access = randomBytes(32).toString("base64");
+		const nextAccess = randomBytes(32).toString("base64");
+		const data = {
+			access,
+			refresh: randomBytes(32).toString("base64"),
+			expires: NOW - 1000,
+			authorizedAt: NOW - HOUR,
+		};
+		const id = addRow(path, "openai-codex", {});
+		sealRow(path, id, data, masterKey);
+		const next = sealCredential(
+			JSON.stringify({ ...data, access: nextAccess, expires: NOW + 8 * HOUR }),
+			masterKey,
+		);
+		writeFileSync(
+			join(dirname(path), "fake-mode.json"),
+			JSON.stringify({ mode: "sealed-ok", ...next }),
+		);
+		let keyReads = 0;
+		expect(
+			await lentProviderEnv("openai-codex/gpt-6", {
+				dbPath: path,
+				now: NOW,
+				command,
+				readKey: async () => {
+					keyReads++;
+					return masterKey.toString("base64");
+				},
+			}),
+		).toEqual({ env: { OPENAI_CODEX_OAUTH_TOKEN: nextAccess }, error: null });
+		expect(keyReads).toBe(2);
+		expect(runs(path)).toEqual([
+			{
+				args: ["openai-codex", "--force-refresh"],
+				agentDir: dirname(path),
+				home: boardOmpHome(),
+			},
+		]);
+	});
+
+	test("a later encrypted API-key login prevents an older refreshed OAuth loan", async () => {
+		const path = store(true);
+		const masterKey = randomBytes(32);
+		const id = addRow(path, "anthropic", {});
+		sealRow(
+			path,
+			id,
+			{
+				access: randomBytes(32).toString("base64"),
+				refresh: randomBytes(32).toString("base64"),
+				expires: NOW + 8 * HOUR,
+				authorizedAt: NOW - HOUR,
+			},
+			masterKey,
+		);
+		const key = sealCredential(
+			JSON.stringify({ key: randomBytes(32).toString("base64") }),
+			masterKey,
+		);
+		const db = new Database(path);
+		try {
+			db.query("UPDATE auth_credentials SET updated_at = ? WHERE id = ?").run(
+				NOW / 1000 + 60,
+				id,
+			);
+			db.query(
+				"INSERT INTO auth_credentials (provider, credential_type, data, salt, created_at, updated_at) VALUES ('anthropic', 'api_key', ?, ?, ?, ?)",
+			).run(key.data, key.salt, NOW / 1000, NOW / 1000);
+		} finally {
+			db.close();
+		}
+		expect(
+			await lentProviderEnv("anthropic/claude-opus-5-5", {
+				dbPath: path,
+				now: NOW,
+				command,
+				readKey: async () => masterKey.toString("base64"),
+			}),
+		).toEqual({ env: {}, error: null });
+		expect(runs(path)).toEqual([]);
+	});
+
+	test("missing keys, wrong keys, and altered ciphertext lend nothing and reveal no secret values", async () => {
+		const path = store(true);
+		const masterKey = randomBytes(32);
+		const wrongKey = randomBytes(32).toString("base64");
+		const access = randomBytes(32).toString("base64");
+		const refresh = randomBytes(32).toString("base64");
+		const id = addRow(path, "anthropic", {});
+		const sealed = sealRow(
+			path,
+			id,
+			{ access, refresh, expires: NOW + 8 * HOUR },
+			masterKey,
+		);
+		const fail = async (readKey: () => Promise<string | null>) => {
+			const lent = await lentProviderEnv("anthropic/claude-opus-5-5", {
+				dbPath: path,
+				now: NOW,
+				command,
+				readKey,
+			});
+			expect(lent.env).toEqual({});
+			expect(lent.error).toBeString();
+			for (const secret of [
+				access,
+				refresh,
+				masterKey.toString("base64"),
+				wrongKey,
+				sealed.data,
+				sealed.salt,
+			])
+				expect(lent.error).not.toContain(secret);
+			expect(runs(path)).toEqual([]);
+		};
+		await fail(async () => null);
+		await fail(async () => wrongKey);
+		await fail(async () => {
+			throw new Error(refresh);
+		});
+		const altered = Buffer.from(sealed.data, "base64");
+		altered[altered.length - 1] = altered[altered.length - 1]! ^ 1;
+		const db = new Database(path);
+		db.query("UPDATE auth_credentials SET data = ? WHERE id = ?").run(
+			altered.toString("base64"),
+			id,
+		);
+		db.close();
+		await fail(async () => masterKey.toString("base64"));
+	});
+
+	test("old schemas never read a key", async () => {
+		const path = store();
+		const access = randomBytes(32).toString("base64");
+		addRow(path, "anthropic", { access, expires: NOW + 8 * HOUR });
+		let keyReads = 0;
+		expect(
+			await lentProviderEnv("anthropic/claude-opus-5-5", {
+				dbPath: path,
+				now: NOW,
+				command,
+				readKey: async () => {
+					keyReads++;
+					throw new Error("unexpected vault read");
+				},
+			}),
+		).toEqual({ env: { ANTHROPIC_OAUTH_TOKEN: access }, error: null });
+		expect(keyReads).toBe(0);
+	});
+
+	test("sealed access tokens retain their exact value for every generated payload", async () => {
+		const path = store(true);
+		const masterKey = randomBytes(32);
+		const id = addRow(path, "anthropic", {});
+		const db = new Database(path);
+		db.exec("PRAGMA synchronous = OFF");
+		const set = db.query(
+			"UPDATE auth_credentials SET data = ?, salt = ? WHERE id = ?",
+		);
+		try {
+			await fc.assert(
+				fc.asyncProperty(
+					fc
+						.string({ minLength: 1, maxLength: 100 })
+						.filter((s) => s.trim() !== ""),
+					fc.integer({ min: 31 * 60_000, max: 8 * HOUR }),
+					async (access, lifetime) => {
+						const sealed = sealCredential(
+							JSON.stringify({
+								access,
+								refresh: randomBytes(32).toString("base64"),
+								expires: NOW + lifetime,
+							}),
+							masterKey,
+						);
+						set.run(sealed.data, sealed.salt, id);
+						expect(
+							await lentProviderEnv("anthropic/claude-opus-5-5", {
+								dbPath: path,
+								now: NOW,
+								command,
+								readKey: async () => masterKey.toString("base64"),
+							}),
+						).toEqual({ env: { ANTHROPIC_OAUTH_TOKEN: access }, error: null });
+					},
+				),
+				{ seed: 1357, numRuns: 100 },
+			);
+		} finally {
+			db.close();
+		}
+		expect(runs(path)).toEqual([]);
 	});
 });
 

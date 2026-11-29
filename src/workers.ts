@@ -291,7 +291,7 @@ export function serveWorker(opts: {
 		isMounted?: (path: string) => boolean;
 	} | null;
 	/** Only for tests: the sign-ins GET /signins reports instead of reading the worker's own store. */
-	readSignIns?: () => SignIn[];
+	readSignIns?: () => Promise<SignIn[]> | SignIn[];
 	/** Only for tests: the cgroup v2 directory GET /stats and the runs' OOM snapshots
 	 * read instead of /sys/fs/cgroup (docs/specs/worker-oom-continue.md). */
 	cgroupRoot?: string;
@@ -354,14 +354,14 @@ export function serveWorker(opts: {
 			// with a message that names no file.
 			const read =
 				opts.readSignIns ??
-				(() => {
+				(async () => {
 					if (!existsSync(dbPath)) throw new Error(`${dbPath} does not exist`);
-					return signIns(dbPath);
+					return await signIns(dbPath);
 				});
 			// OTTR-754: the board's /tmp gate reads the worker's self-reported space on
 			// both response shapes; null only when statfs itself failed.
 			return Response.json({
-				signIns: read(),
+				signIns: await read(),
 				tmp: tmpDiskSpace("/tmp"),
 			});
 		} catch (err) {
@@ -1635,7 +1635,7 @@ async function consumeRun(
 }
 
 export function runWorker(
-	req: WorkerRequest,
+	req: WorkerRequest | Promise<WorkerRequest>,
 	target: WorkerTarget,
 	sink: RunSink,
 ): {
@@ -1674,7 +1674,9 @@ export function runWorker(
 	(async () => {
 		let res: Response;
 		try {
-			res = await dispatchRun(url, req, target, controller);
+			const request = await req;
+			if (controller.signal.aborted) return;
+			res = await dispatchRun(url, request, target, controller);
 		} catch (err) {
 			if (controller.signal.aborted) return; // kill() already settled
 			fail(

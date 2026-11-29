@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
+import { createCipheriv, hkdfSync, randomBytes } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
@@ -12,6 +13,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
 	boardOmpEnv,
+	boardSignIns,
+	currentCredential,
 	deadSignIns,
 	type LoginStores,
 	loginProviders,
@@ -22,6 +25,7 @@ import {
 	signOutEverywhere,
 	signOutWorkerStore,
 } from "./login.ts";
+import fc from "./test/properties.ts";
 import { lentProviderEnv } from "./tokens.ts";
 
 // A stand-in for `omp login <provider>`: the same output shape (sign-in URL with its loopback
@@ -457,7 +461,7 @@ describe("worker store: supersede on sign-in, sign-out everywhere", () => {
 		expect(v?.output).toContain(
 			"Worker turns do not get zai from the board: they keep their own sign-in, or set its env key under Settings, Env.",
 		);
-		expect(signIns(t.boardDb)).toEqual([
+		expect(await signIns(t.boardDb)).toEqual([
 			{
 				provider: "zai",
 				kind: "api_key",
@@ -478,9 +482,9 @@ describe("worker store: supersede on sign-in, sign-out everywhere", () => {
 		expect(v?.output).toContain(
 			"Worker turns do not get cursor from the board",
 		);
-		expect(signIns(t.boardDb).map((s) => [s.provider, s.lent])).toEqual([
-			["cursor", false],
-		]);
+		expect((await signIns(t.boardDb)).map((s) => [s.provider, s.lent])).toEqual(
+			[["cursor", false]],
+		);
 	}, 30_000);
 
 	test("a login id that stores under another id supersedes the stored provider's worker rows", async () => {
@@ -530,7 +534,7 @@ describe("worker store: supersede on sign-in, sign-out everywhere", () => {
 		expect(rows(t.workerDb)).toEqual(before);
 		expect(v?.output).toContain("Worker turns do not get zai from the board");
 		// The current zai credential is the API key: not lent, and the old OAuth token is not lent.
-		expect(signIns(t.boardDb)).toEqual([
+		expect(await signIns(t.boardDb)).toEqual([
 			{
 				provider: "zai",
 				kind: "api_key",
@@ -689,9 +693,9 @@ describe("signIns and signOut", () => {
 		return path;
 	}
 
-	test("one entry per provider: active wins, failed shows as inactive, logged-out and replaced stay hidden", () => {
+	test("one entry per provider: active wins, failed shows as inactive, logged-out and replaced stay hidden", async () => {
 		// Only an active OAuth row of a LENT_ENV provider is lent; an API key and a failed row are not.
-		expect(signIns(store())).toEqual([
+		expect(await signIns(store())).toEqual([
 			{
 				provider: "anthropic",
 				kind: "oauth",
@@ -716,11 +720,11 @@ describe("signIns and signOut", () => {
 		]);
 	});
 
-	test("sign-out removes the provider, failed rows included, and leaves the others", () => {
+	test("sign-out removes the provider, failed rows included, and leaves the others", async () => {
 		const path = store();
 		expect(signOut("anthropic", path)).toBe(2);
 		expect(signOut("kimi-code", path)).toBe(1);
-		expect(signIns(path)).toEqual([
+		expect(await signIns(path)).toEqual([
 			{
 				provider: "deepseek",
 				kind: "api_key",
@@ -741,8 +745,8 @@ describe("signIns and signOut", () => {
 		expect(causes).toEqual([{ disabled_cause: "deleted by user" }]);
 	});
 
-	test("signIns mirrors the disabled cause; an active row has none", () => {
-		const list = signIns(store());
+	test("signIns mirrors the disabled cause; an active row has none", async () => {
+		const list = await signIns(store());
 		const kimi = list.find((s) => s.provider === "kimi-code");
 		expect(kimi?.cause).toBe("oauth refresh failed: invalid_grant");
 		expect(list.find((s) => s.provider === "anthropic")?.cause).toBeNull();
@@ -849,6 +853,232 @@ describe("signIns and signOut", () => {
 				{},
 			),
 		).toEqual([]);
+	});
+});
+
+// omp 19.3.0 credential-cipher.ts: HKDF yields the AES key and nonce, with the tag last.
+function sealCredential(data: string, masterKey: Buffer) {
+	const salt = randomBytes(16);
+	const derived = Buffer.from(
+		hkdfSync("sha256", masterKey, salt, "omp credential v1", 44),
+	);
+	const cipher = createCipheriv(
+		"aes-256-gcm",
+		derived.subarray(0, 32),
+		derived.subarray(32),
+	);
+	return {
+		data: Buffer.concat([
+			cipher.update(data, "utf8"),
+			cipher.final(),
+			cipher.getAuthTag(),
+		]).toString("base64"),
+		salt: salt.toString("base64"),
+	};
+}
+
+describe("encrypted sign-ins", () => {
+	function store() {
+		const path = join(dir, `sealed-${crypto.randomUUID()}.db`);
+		const db = new Database(path);
+		db.exec(`${OMP_DDL}; ALTER TABLE auth_credentials ADD COLUMN salt TEXT`);
+		db.close();
+		return path;
+	}
+
+	test("the login moment beats refresh time, including an OAuth login that reuses its row", async () => {
+		const path = store();
+		const masterKey = randomBytes(32);
+		const readKey = async () => masterKey.toString("base64");
+		const now = 1_700_000_000_000;
+		const access = randomBytes(32).toString("base64");
+		const oauth = { access, authorizedAt: now - 60_000 };
+		const sealed = sealCredential(JSON.stringify(oauth), masterKey);
+		const api = sealCredential(
+			JSON.stringify({ key: randomBytes(32).toString("base64") }),
+			masterKey,
+		);
+		const db = new Database(path);
+		try {
+			db.query(
+				"INSERT INTO auth_credentials (provider, credential_type, data, salt, created_at, updated_at) VALUES ('anthropic', 'oauth', ?, ?, 1, ?)",
+			).run(sealed.data, sealed.salt, now / 1000 + 60);
+			db.query(
+				"INSERT INTO auth_credentials (provider, credential_type, data, salt, created_at, updated_at) VALUES ('anthropic', 'api_key', ?, ?, ?, ?)",
+			).run(api.data, api.salt, now / 1000, now / 1000);
+			db.query(
+				"INSERT INTO auth_credentials (provider, credential_type, data, salt, disabled_cause) VALUES ('kimi-code', 'oauth', ?, ?, 'oauth refresh failed: invalid_grant')",
+			).run(
+				randomBytes(32).toString("base64"),
+				randomBytes(16).toString("base64"),
+			);
+		} finally {
+			db.close();
+		}
+		const failed = {
+			provider: "kimi-code",
+			kind: "oauth",
+			active: false,
+			cause: "oauth refresh failed: invalid_grant",
+			lent: false,
+		};
+		expect(await signIns(path, readKey)).toEqual([
+			{
+				provider: "anthropic",
+				kind: "api_key",
+				active: true,
+				cause: null,
+				lent: false,
+			},
+			failed,
+		]);
+		expect(
+			(await currentCredential(path, "anthropic", undefined, readKey))
+				?.credential_type,
+		).toBe("api_key");
+
+		const newer = sealCredential(
+			JSON.stringify({ ...oauth, authorizedAt: now + 60_000 }),
+			masterKey,
+		);
+		const update = new Database(path);
+		try {
+			update
+				.query(
+					"UPDATE auth_credentials SET data = ?, salt = ? WHERE credential_type = 'oauth' AND provider = 'anthropic'",
+				)
+				.run(newer.data, newer.salt);
+		} finally {
+			update.close();
+		}
+		expect(await boardSignIns(path, readKey)).toEqual({
+			signIns: [
+				{
+					provider: "anthropic",
+					kind: "oauth",
+					active: true,
+					cause: null,
+					lent: true,
+				},
+				failed,
+			],
+			error: null,
+		});
+		expect(
+			await currentCredential(path, "anthropic", undefined, readKey),
+		).toMatchObject({
+			id: 1,
+			data: JSON.stringify({ ...oauth, authorizedAt: now + 60_000 }),
+			loginAt: now + 60_000,
+		});
+	});
+
+	test("login order uses decrypted authorizedAt for every generated login moment", async () => {
+		const path = store();
+		const masterKey = randomBytes(32);
+		const token = randomBytes(32).toString("base64");
+		const db = new Database(path);
+		db.exec("PRAGMA synchronous = OFF");
+		db.query(
+			"INSERT INTO auth_credentials (provider, credential_type, data, created_at, updated_at) VALUES ('anthropic', 'oauth', '{}', 1, 3000), ('anthropic', 'api_key', '{}', 2, 2)",
+		).run();
+		const set = db.query(
+			"UPDATE auth_credentials SET data = ?, salt = ? WHERE id = 1",
+		);
+		try {
+			await fc.assert(
+				fc.asyncProperty(
+					fc.integer({ min: 1000, max: 5000 }),
+					async (authorizedAt) => {
+						const sealed = sealCredential(
+							JSON.stringify({ access: token, authorizedAt }),
+							masterKey,
+						);
+						set.run(sealed.data, sealed.salt);
+						const row = await currentCredential(
+							path,
+							"anthropic",
+							undefined,
+							async () => masterKey.toString("base64"),
+						);
+						expect(row?.credential_type).toBe(
+							authorizedAt >= 3000 ? "oauth" : "api_key",
+						);
+						expect(row?.loginAt).toBe(
+							authorizedAt >= 3000 ? authorizedAt : 2999,
+						);
+					},
+				),
+				{ seed: 1357, numRuns: 100, examples: [[2999], [3000]] },
+			);
+		} finally {
+			db.close();
+		}
+	});
+
+	test("an unreadable sealed row fails closed without secret values", async () => {
+		const path = store();
+		const masterKey = randomBytes(32);
+		const access = randomBytes(32).toString("base64");
+		const sealed = sealCredential(JSON.stringify({ access }), masterKey);
+		const db = new Database(path);
+		db.query(
+			"INSERT INTO auth_credentials (provider, credential_type, data, salt) VALUES ('anthropic', 'oauth', ?, ?)",
+		).run(sealed.data, sealed.salt);
+		db.close();
+		for (const readKey of [
+			async () => null,
+			async () => randomBytes(32).toString("base64"),
+			async () => {
+				throw new Error(access);
+			},
+		]) {
+			const result = await boardSignIns(path, readKey);
+			expect(result.signIns).toBeNull();
+			expect(result.error).toBeString();
+			for (const secret of [
+				access,
+				masterKey.toString("base64"),
+				sealed.data,
+				sealed.salt,
+			])
+				expect(result.error).not.toContain(secret);
+			await expect(signIns(path, readKey)).rejects.toThrow();
+		}
+	});
+
+	test("an old schema reads no key and keeps the stored metadata", async () => {
+		const path = join(dir, `plain-${crypto.randomUUID()}.db`);
+		const db = new Database(path);
+		db.exec(OMP_DDL);
+		db.query(
+			"INSERT INTO auth_credentials (provider, credential_type, data, created_at, updated_at) VALUES ('anthropic', 'oauth', ?, 1, 2)",
+		).run(JSON.stringify({ authorizedAt: 3456 }));
+		db.close();
+		let reads = 0;
+		const readKey = async () => {
+			reads++;
+			throw new Error("unexpected vault read");
+		};
+		expect(
+			await currentCredential(path, "anthropic", undefined, readKey),
+		).toEqual({
+			id: 1,
+			provider: "anthropic",
+			credential_type: "oauth",
+			data: JSON.stringify({ authorizedAt: 3456 }),
+			loginAt: 3456,
+		});
+		expect(await signIns(path, readKey)).toEqual([
+			{
+				provider: "anthropic",
+				kind: "oauth",
+				active: true,
+				cause: null,
+				lent: true,
+			},
+		]);
+		expect(reads).toBe(0);
 	});
 });
 

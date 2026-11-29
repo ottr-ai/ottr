@@ -237,7 +237,7 @@ async function setup(
 		token: () => "test-token",
 		creditHoldActive: o.creditHoldActive,
 		apiBase: () => `${API}/`,
-		signIns: () => signedIn,
+		signIns: async () => signedIn,
 		// The probe tests run through a fake worker/VM transport; production wires none.
 		...(o.probe === false ? {} : { probeTransport: model.probeTransport }),
 	});

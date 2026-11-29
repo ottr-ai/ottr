@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
@@ -16,6 +17,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { aptListPath } from "./apt.ts";
 import { requirementsListPath } from "./python.ts";
+import fc from "./test/properties.ts";
 import { buildToolsPath, parseToolsJson, toolsListPath } from "./tools.ts";
 import { exec, type GuestOptions, serveGuest } from "./vmGuest.ts";
 import {
@@ -526,6 +528,7 @@ describe("POST /run", () => {
 		const bare = makeRemote(branch);
 		const agentDir = fresh("agent");
 		mkdirSync(agentDir, { recursive: true });
+		const customAuthorization = randomBytes(24).toString("hex");
 		writeFileSync(
 			join(agentDir, "models.yml"),
 			`theme: dark
@@ -533,9 +536,33 @@ providers:
   other:
     baseUrl: https://example.invalid/v1
     apiKey: OTHER_KEY
+    headers:
+      Authorization: ${customAuthorization}
   anthropic:
+    api: anthropic-messages
+    compat:
+      supportsStore: false
+    headers:
+      Authorization: ${customAuthorization}
+      authorization: ${customAuthorization}
+      aUtHoRiZaTiOn: ${customAuthorization}
+      X-Provider: keep-provider
     models:
       - id: claude-x
+        contextWindow: 123456
+        headers:
+          Authorization: ${customAuthorization}
+          authorization: ${customAuthorization}
+          aUtHoRiZaTiOn: ${customAuthorization}
+          X-Model: keep-model
+    modelOverrides:
+      claude-x:
+        maxTokens: 4321
+        headers:
+          Authorization: ${customAuthorization}
+          authorization: ${customAuthorization}
+          aUtHoRiZaTiOn: ${customAuthorization}
+          X-Override: keep-override
 `,
 		);
 		const url = start();
@@ -564,8 +591,30 @@ providers:
 		).toEqual({
 			theme: "dark",
 			providers: {
-				other: { baseUrl: "https://example.invalid/v1", apiKey: "OTHER_KEY" },
-				anthropic: { models: [{ id: "claude-x" }], ...route },
+				other: {
+					baseUrl: "https://example.invalid/v1",
+					apiKey: "OTHER_KEY",
+					headers: { Authorization: customAuthorization },
+				},
+				anthropic: {
+					api: "anthropic-messages",
+					compat: { supportsStore: false },
+					headers: { "X-Provider": "keep-provider" },
+					models: [
+						{
+							id: "claude-x",
+							contextWindow: 123456,
+							headers: { "X-Model": "keep-model" },
+						},
+					],
+					modelOverrides: {
+						"claude-x": {
+							maxTokens: 4321,
+							headers: { "X-Override": "keep-override" },
+						},
+					},
+					...route,
+				},
 				openai: route,
 			},
 		});
@@ -583,6 +632,74 @@ providers:
 		// The guest's own env never reaches the turn.
 		expect(env.OTTR_VMGUEST_TEST_SECRET).toBeUndefined();
 	}, 30_000);
+
+	test("gateway authorization ignores every custom header casing", async () => {
+		const branch = "ott/header-casing";
+		const bare = makeRemote(branch);
+		const url = start();
+		const customAuthorization = randomBytes(24).toString("hex");
+		const casing = fc
+			.array(fc.boolean(), { minLength: 13, maxLength: 13 })
+			.map((upper) =>
+				[..."authorization"]
+					.map((char, i) => (upper[i] ? char.toUpperCase() : char))
+					.join(""),
+			);
+		await fc.assert(
+			fc.asyncProperty(casing, async (header) => {
+				const agentDir = fresh("header-casing");
+				mkdirSync(agentDir, { recursive: true });
+				const headers = {
+					[header]: customAuthorization,
+					"X-Keep": "unchanged",
+				};
+				writeFileSync(
+					join(agentDir, "models.yml"),
+					Bun.YAML.stringify({
+						providers: {
+							anthropic: {
+								headers,
+								models: [{ id: "claude-x", headers }],
+								modelOverrides: { "claude-x": { headers } },
+							},
+						},
+					}),
+				);
+				const { done } = await runTurn(url, {
+					gitUrl: bare,
+					branch,
+					argv: [envPath],
+					env: { PI_CODING_AGENT_DIR: agentDir },
+					providers: ["anthropic"],
+					boardUrl: "http://ottr:8080/",
+				});
+				expect(done.exitCode).toBe(0);
+				const output = Bun.YAML.parse(
+					readFileSync(join(agentDir, "models.yml"), "utf8"),
+				) as {
+					providers: {
+						anthropic: {
+							apiKey: string;
+							headers: Record<string, string>;
+							models: { headers: Record<string, string> }[];
+							modelOverrides: Record<
+								string,
+								{ headers: Record<string, string> }
+							>;
+						};
+					};
+				};
+				const provider = output.providers.anthropic;
+				expect(provider.apiKey).toBe("OTTR_VM_TOKEN");
+				expect(provider.headers).toEqual({ "X-Keep": "unchanged" });
+				expect(provider.models[0]?.headers).toEqual({ "X-Keep": "unchanged" });
+				expect(provider.modelOverrides["claude-x"]?.headers).toEqual({
+					"X-Keep": "unchanged",
+				});
+			}),
+			{ seed: 42, numRuns: 100 },
+		);
+	}, 120_000);
 
 	test("POST /kill ends the turn; a second /run is refused while it runs", async () => {
 		const branch = "ott/t-8";

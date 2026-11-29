@@ -42,6 +42,7 @@ import {
 	sweepWorker,
 	WORKER_DONE,
 	WorkerConnectError,
+	type WorkerRequest,
 	type WorkerTarget,
 } from "./workers.ts";
 
@@ -1454,7 +1455,10 @@ describe("GET /signins", () => {
 			["anthropic", null],
 			["cursor", null],
 		]);
-		const url = start({ token: "tok", readSignIns: () => signIns(dbPath) });
+		const url = start({
+			token: "tok",
+			readSignIns: async () => await signIns(dbPath),
+		});
 		const res = await fetch(`${url}/signins`, {
 			headers: { "x-otwr-token": "tok" },
 		});
@@ -1483,6 +1487,29 @@ describe("GET /signins", () => {
 		// OTTR-754: the success branch carries the worker's real /tmp statfs numbers.
 		expect(body.tmp.freeBytes).toBeGreaterThan(0);
 		expect(body.tmp.totalBytes).toBeGreaterThan(body.tmp.freeBytes);
+	});
+
+	test("a rejected async reader answers the existing failure envelope", async () => {
+		const token = crypto.randomUUID();
+		const url = start({
+			token,
+			readSignIns: async () => {
+				await Promise.resolve();
+				throw new Error("credential store is unavailable");
+			},
+		});
+		const res = await fetch(`${url}/signins`, {
+			headers: { "x-otwr-token": token },
+		});
+		expect(res.status).toBe(200);
+		const body = (await res.json()) as {
+			signIns: null;
+			error: string;
+			tmp: { freeBytes: number; totalBytes: number } | null;
+		};
+		expect(body.signIns).toBeNull();
+		expect(body.error).toContain("credential store is unavailable");
+		expect(body.tmp?.freeBytes).toBeGreaterThan(0);
 	});
 
 	test("an unreadable store answers 200 {signIns: null, error} naming the path", async () => {
@@ -1834,7 +1861,13 @@ describe("runWorker", () => {
 		const url = start({ ompPath: process.execPath });
 		const sink = fakeSink();
 		const { pid, done } = runWorker(
-			{ id: "c1", argv: [errPath], cwd: dir, stdin: "hi", env: {} },
+			Promise.resolve({
+				id: "c1",
+				argv: [errPath],
+				cwd: dir,
+				stdin: "hi",
+				env: {},
+			}),
 			{ urls: [url] },
 			sink,
 		);
@@ -2059,6 +2092,64 @@ describe("runWorker", () => {
 		expect(result.killed).toBe(true);
 		expect(result.workerLost).toBeUndefined();
 	}, 15000);
+
+	test("kill before a deferred request resolves prevents dispatch", async () => {
+		const requests: string[] = [];
+		const server = Bun.serve({
+			port: 0,
+			fetch: (request) => {
+				requests.push(`${request.method} ${request.url}`);
+				return new Response(
+					`${JSON.stringify({ [WORKER_DONE]: { exitCode: 0, stderrTail: "" } })}\n`,
+				);
+			},
+		});
+		servers.push(server);
+		const request = Promise.withResolvers<WorkerRequest>();
+		const handle = runWorker(
+			request.promise,
+			{ urls: [server.url.origin] },
+			fakeSink(),
+		);
+		expect(handle.url).toBe(server.url.origin);
+		handle.kill();
+		expect(await handle.accepted).toBe(false);
+		expect((await handle.done).killed).toBe(true);
+		let envReads = 0;
+		request.resolve({
+			id: "deferred-kill",
+			argv: [],
+			cwd: dir,
+			stdin: "",
+			get env() {
+				envReads += 1;
+				return {};
+			},
+		});
+		await request.promise;
+		expect(envReads).toBe(0);
+		expect(requests).toEqual([]);
+	});
+
+	test("a rejected deferred request settles without acceptance or dispatch", async () => {
+		const requests: string[] = [];
+		const server = Bun.serve({
+			port: 0,
+			fetch: (request) => {
+				requests.push(`${request.method} ${request.url}`);
+				return new Response("unexpected dispatch", { status: 500 });
+			},
+		});
+		servers.push(server);
+		const handle = runWorker(
+			Promise.reject(new Error("credential read failed")),
+			{ urls: [server.url.origin] },
+			fakeSink(),
+		);
+		expect(await handle.accepted).toBe(false);
+		await expect(handle.done).rejects.toThrow("credential read failed");
+		expect(requests).toEqual([]);
+	});
 
 	test("lost connection without sentinel settles workerLost", async () => {
 		// Daemon that streams one line then dies with the child gone silent: use a

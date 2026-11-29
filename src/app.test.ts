@@ -29983,10 +29983,13 @@ describe("board warnings", () => {
 		'The board\'s agent layer is not seeded: the board runs without rules and config.yml until a seed fills /etc/ottr/home (docs/WORKERS.md, "Seed the board config").';
 
 	// What stateResponse passes: the store's sign-ins ([] when unreadable) and the configured roles.
-	function warnings(dir: string, env: Record<string, string | undefined>) {
+	async function warnings(
+		dir: string,
+		env: Record<string, string | undefined>,
+	) {
 		let list: SignIn[] = [];
 		try {
-			list = signIns(join(dir, "agent.db"));
+			list = await signIns(join(dir, "agent.db"));
 		} catch {
 			// A missing store is no sign-in, as in stateResponse.
 		}
@@ -29995,7 +29998,7 @@ describe("board warnings", () => {
 
 	test("an empty agent dir warns unseeded, in boardWarnings and in the state payload", async () =>
 		withAgentDir(async (dir) => {
-			expect(warnings(dir, {})).toEqual([UNSEEDED]);
+			expect(await warnings(dir, {})).toEqual([UNSEEDED]);
 			const state = (await (await get("/api/state")).json()) as {
 				warnings: string[];
 			};
@@ -30038,12 +30041,12 @@ describe("board warnings", () => {
 					"No active sign-in for anthropic (role default): sign in under Settings - Provider sign-in, or set its API key in the environment.",
 				];
 				// A fixed env: the host shell may export the provider's key.
-				expect(warnings(dir, {})).toEqual(expected);
+				expect(await warnings(dir, {})).toEqual(expected);
 				credStore(join(dir, "agent.db"), [["anthropic", null]]);
-				expect(warnings(dir, {})).toEqual([]);
+				expect(await warnings(dir, {})).toEqual([]);
 				// A signed-out row counts as no active sign-in.
 				credStore(join(dir, "agent.db"), [["anthropic", "replaced by"]]);
-				expect(warnings(dir, {})).toEqual(expected);
+				expect(await warnings(dir, {})).toEqual(expected);
 			}),
 		60_000,
 	);
@@ -30064,7 +30067,7 @@ describe("board warnings", () => {
 			expect(state.deadSignIns.map((d) => d.provider)).toEqual(["anthropic"]);
 			expect(state.warnings.some((w) => w.includes("anthropic"))).toBe(false);
 			// The other provider still warns: the skip covers only the dead one.
-			expect(warnings(dir, {})).toEqual([
+			expect(await warnings(dir, {})).toEqual([
 				"No active sign-in for zai (role smol): sign in under Settings - Provider sign-in, or set its API key in the environment.",
 			]);
 		}));

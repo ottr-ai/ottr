@@ -284,7 +284,7 @@ const SYNC_TIMEOUT_MS = 10_000;
 /**
  * Routes each provider through the board's /llm proxy in `<agentDir>/models.yml`: the VM holds no
  * provider secret, only the per-turn token omp reads from OTTR_VM_TOKEN. Every other key of the
- * file (other providers, a provider's own model list) stays as the layer shipped it.
+ * file stays as the layer shipped it, except Authorization headers at each config level.
  */
 function writeProviderOverrides(
 	agentDir: string,
@@ -302,8 +302,35 @@ function writeProviderOverrides(
 	const next: Record<string, unknown> = { ...current };
 	for (const id of providers) {
 		const own = current[id];
+		const routed = isMapping(own) ? { ...own } : {};
+		const stripAuthorization = (config: Record<string, unknown>): void => {
+			if (isMapping(config.headers))
+				config.headers = Object.fromEntries(
+					Object.entries(config.headers).filter(
+						([name]) => name.toLowerCase() !== "authorization",
+					),
+				);
+		};
+		// omp merges provider, custom-model, and model-override headers.
+		stripAuthorization(routed);
+		if (Array.isArray(routed.models))
+			routed.models = routed.models.map((model: unknown) => {
+				if (!isMapping(model)) return model;
+				const nextModel = { ...model };
+				stripAuthorization(nextModel);
+				return nextModel;
+			});
+		if (isMapping(routed.modelOverrides))
+			routed.modelOverrides = Object.fromEntries(
+				Object.entries(routed.modelOverrides).map(([model, override]) => {
+					if (!isMapping(override)) return [model, override];
+					const nextOverride = { ...override };
+					stripAuthorization(nextOverride);
+					return [model, nextOverride];
+				}),
+			);
 		next[id] = {
-			...(isMapping(own) ? own : {}),
+			...routed,
 			baseUrl: llmUrl,
 			apiKey: "OTTR_VM_TOKEN",
 			transport: "pi-native",

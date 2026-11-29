@@ -2401,24 +2401,13 @@ function startVmRun(
 		layerId,
 		unregisterLayer,
 	} = s;
-	let stored: { provider: string; active: boolean }[] | null = null;
-	if (vm.providers === undefined)
-		try {
-			stored = signIns(join(agentDir(), "agent.db"));
-		} catch (err) {
-			// An unreadable store still routes the turn model's provider and the env keys.
-			sink.logMark(
-				`! microVM: cannot read the board's sign-ins (${err instanceof Error ? err.message : err})\n`,
-			);
-		}
-	const spec: VmSpec = {
+	const spec: Omit<VmSpec, "providers"> = {
 		project: vm.grant.project,
 		taskId: vm.grant.taskId,
 		branch: vm.grant.branch,
 		base: vm.base,
 		boardUrl: vm.boardUrl,
 		token,
-		providers: vm.providers ?? vmProviders(o.model, stored),
 		hindsight:
 			vm.hindsight ?? memoryBackendFromEnv(process.env).backend === "hindsight",
 		layerDir,
@@ -2455,25 +2444,40 @@ function startVmRun(
 		if (value !== undefined) testEnv[key] = value;
 	}
 	const vmHandle = runWorker(
-		{
-			id: crypto.randomUUID(),
-			argv: args,
-			cwd: o.cwd,
-			stdin: o.prompt,
-			env: vmEnv({
-				env: { ...testEnv, ...o.env, ...identityEnv },
-				secrets: o.secrets,
-				sessionName: o.sessionName,
-				board: o.board ?? null,
-				stripBoard: o.stripBoard,
-				boardUrl: vm.boardUrl,
-				token,
-				layerEnv,
-			}),
-			// Not merged into env here: the vm-runner merges it after its guestEnv strip.
-			githubReadEnv: withoutDatabaseUrl(o.githubReadEnv),
-			vm: spec,
-		},
+		(async () => {
+			let stored: { provider: string; active: boolean }[] | null = null;
+			if (vm.providers === undefined)
+				try {
+					stored = await signIns(join(agentDir(), "agent.db"));
+				} catch (err) {
+					// An unreadable store still routes the turn model's provider and the env keys.
+					sink.logMark(
+						`! microVM: cannot read the board's sign-ins (${err instanceof Error ? err.message : err})\n`,
+					);
+				}
+			return {
+				id: crypto.randomUUID(),
+				argv: args,
+				cwd: o.cwd,
+				stdin: o.prompt,
+				env: vmEnv({
+					env: { ...testEnv, ...o.env, ...identityEnv },
+					secrets: o.secrets,
+					sessionName: o.sessionName,
+					board: o.board ?? null,
+					stripBoard: o.stripBoard,
+					boardUrl: vm.boardUrl,
+					token,
+					layerEnv,
+				}),
+				// Not merged into env here: the vm-runner merges it after its guestEnv strip.
+				githubReadEnv: withoutDatabaseUrl(o.githubReadEnv),
+				vm: {
+					...spec,
+					providers: vm.providers ?? vmProviders(o.model, stored),
+				},
+			};
+		})(),
 		vm.target,
 		sink,
 	);

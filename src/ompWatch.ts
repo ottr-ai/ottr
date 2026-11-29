@@ -507,7 +507,7 @@ export function createOmpWatcher(deps: {
 	 * src/login.ts, active rows only). An unreadable credential store yields no providers:
 	 * a version then never fast-tracks, and the age gate keeps its normal path.
 	 */
-	signIns?: () => string[];
+	signIns?: () => string[] | Promise<string[]>;
 }): { tick(): Promise<void> } {
 	const doFetch = withGithubRetry(deps.fetch ?? fetch);
 	const now = deps.now ?? Date.now;
@@ -588,8 +588,8 @@ export function createOmpWatcher(deps: {
 	}
 
 	/** The sorted active sign-in providers right now: the snapshot's credential context. */
-	const signedInProviders = (): string[] =>
-		[...new Set(deps.signIns?.() ?? [])].sort();
+	const signedInProviders = async (): Promise<string[]> =>
+		[...new Set((await deps.signIns?.()) ?? [])].sort();
 
 	/** Runs and records the version's model set when the state has none (OTTR-1287). */
 	async function recordModelSet(
@@ -601,7 +601,10 @@ export function createOmpWatcher(deps: {
 		if (state.modelSets[version] !== undefined) return;
 		const pairs = await modelSet(project, version, warn);
 		if (pairs !== null)
-			state.modelSets[version] = { providers: signedInProviders(), pairs };
+			state.modelSets[version] = {
+				providers: await signedInProviders(),
+				pairs,
+			};
 	}
 
 	async function watchProject(project: ForkProject): Promise<void> {
@@ -765,7 +768,7 @@ export function createOmpWatcher(deps: {
 		// taken under a different sign-in set says nothing about now: drop it and re-read
 		// under the current context (OTTR-1287; otherwise a sign-in added after the pin's
 		// snapshot would fast-track an identical catalog as new models).
-		const providers = signedInProviders();
+		const providers = await signedInProviders();
 		dropStaleSnapshots(state, providers);
 		const signedIn = new Set(providers);
 		// The fast track compares against the live baseline (the pin's set) and only counts

@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
+import { createCipheriv, hkdfSync, randomBytes } from "node:crypto";
 import {
 	chmodSync,
 	cpSync,
@@ -15,6 +16,7 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import fc from "fast-check";
 import {
 	buildRedactedStore,
 	CATALOG_ARTIFACT,
@@ -489,6 +491,28 @@ function makePinnedDb(
 	}
 }
 
+/** The published omp 19.3.0 HKDF and AES-GCM row format. */
+function sealProbeCredential(
+	value: unknown,
+	masterKey: Buffer,
+): { data: string; salt: string } {
+	const salt = randomBytes(16);
+	const derived = Buffer.from(
+		hkdfSync("sha256", masterKey, salt, Buffer.from("omp credential v1"), 44),
+	);
+	const cipher = createCipheriv(
+		"aes-256-gcm",
+		derived.subarray(0, 32),
+		derived.subarray(32),
+	);
+	const data = Buffer.concat([
+		cipher.update(JSON.stringify(value), "utf8"),
+		cipher.final(),
+		cipher.getAuthTag(),
+	]);
+	return { data: data.toString("base64"), salt: salt.toString("base64") };
+}
+
 const CAND = "@oh-my-pi/pi-coding-agent";
 /** One locked package of a wrapper fixture: its lockfile key (install path),
  * name, version and dependency ranges; `cli` makes it the candidate. */
@@ -885,7 +909,7 @@ describe("ompProbeTransport", () => {
 		expect(h.payloadProviders[0]).toEqual([]);
 	}, 30_000);
 
-	test("buildRedactedStore: key shapes survive, values do not", () => {
+	test("buildRedactedStore: key shapes survive, values do not", async () => {
 		const tmp = newTmp();
 		const pinned = join(tmp, "pinned", "agent.db");
 		makePinnedDb(
@@ -918,7 +942,7 @@ describe("ompProbeTransport", () => {
 		);
 		const fixedNow = 1_800_000_000_000;
 		const out = join(tmp, "out", "agent.db");
-		const { providers } = buildRedactedStore(pinned, out, () => fixedNow);
+		const { providers } = await buildRedactedStore(pinned, out, () => fixedNow);
 		expect(existsSync(out)).toBe(true);
 		expect(providers).toEqual(["openai-codex", "zai"]);
 		// No secret value survives anywhere in the out file's raw bytes — and
@@ -996,6 +1020,243 @@ describe("ompProbeTransport", () => {
 				? revisionRow.revision
 				: null,
 		).toBe(1);
+	});
+
+	test("buildRedactedStore: encrypted active rows retain redacted catalog shapes", async () => {
+		const tmp = newTmp();
+		const pinned = join(tmp, "pinned.db");
+		const out = join(tmp, "redacted.db");
+		const masterKey = randomBytes(32);
+		const access = randomBytes(32).toString("hex");
+		const refresh = randomBytes(32).toString("hex");
+		const apiKey = randomBytes(32).toString("hex");
+		const plainKey = randomBytes(32).toString("hex");
+		const oauth = sealProbeCredential(
+			{ access, refresh, expires: 123 },
+			masterKey,
+		);
+		const api = sealProbeCredential({ key: apiKey, source: "user" }, masterKey);
+		makePinnedDb(pinned, [
+			{
+				provider: "plain",
+				credential_type: "api_key",
+				data: { key: plainKey },
+			},
+		]);
+		const source = new Database(pinned);
+		try {
+			source.exec("ALTER TABLE auth_credentials ADD COLUMN salt TEXT");
+			for (const [provider, type, sealed, disabled] of [
+				["openai-codex", "oauth", oauth, null],
+				["zai", "api_key", api, null],
+				["disabled", "oauth", { data: "invalid", salt: "invalid" }, "retired"],
+			] as const) {
+				source.run(
+					"INSERT INTO auth_credentials (provider, credential_type, data, salt, disabled_cause) VALUES (?, ?, ?, ?, ?)",
+					[provider, type, sealed.data, sealed.salt, disabled],
+				);
+			}
+		} finally {
+			source.close();
+		}
+		let keyReads = 0;
+		const fixedNow = 1_800_000_000_000;
+		const result = await buildRedactedStore(
+			pinned,
+			out,
+			() => fixedNow,
+			async () => {
+				keyReads++;
+				return masterKey.toString("base64");
+			},
+		);
+		expect(result.providers).toEqual(["openai-codex", "plain", "zai"]);
+		expect(keyReads).toBe(1);
+		const copy = new Database(out, { readonly: true });
+		try {
+			const rows = copy
+				.query<{ provider: string; data: string }, []>(
+					"SELECT provider, data FROM auth_credentials ORDER BY provider",
+				)
+				.all();
+			expect(rows.map((row) => [row.provider, JSON.parse(row.data)])).toEqual([
+				[
+					"openai-codex",
+					{
+						access: "ottr-probe-redacted",
+						refresh: "ottr-probe-redacted",
+						expires: fixedNow + 365 * 24 * 3600 * 1000,
+					},
+				],
+				["plain", { key: "ottr-probe-redacted" }],
+				["zai", { key: "ottr-probe-redacted", source: "ottr-probe-redacted" }],
+			]);
+			expect(
+				copy
+					.query<{ name: string }, []>("PRAGMA table_info(auth_credentials)")
+					.all()
+					.some((column) => column.name === "salt"),
+			).toBe(false);
+		} finally {
+			copy.close();
+		}
+		const bytes = readFileSync(out);
+		for (const value of [
+			masterKey,
+			masterKey.toString("base64"),
+			access,
+			refresh,
+			apiKey,
+			plainKey,
+			oauth.data,
+			oauth.salt,
+			api.data,
+			api.salt,
+			Buffer.from(oauth.data, "base64"),
+			Buffer.from(oauth.salt, "base64"),
+			Buffer.from(api.data, "base64"),
+			Buffer.from(api.salt, "base64"),
+		])
+			expect(bytes.includes(value)).toBe(false);
+	});
+
+	test("buildRedactedStore: unavailable keys and altered ciphertext fail without an artifact", async () => {
+		const tmp = newTmp();
+		const pinned = join(tmp, "pinned.db");
+		const masterKey = randomBytes(32);
+		const secret = randomBytes(32).toString("hex");
+		const sealed = sealProbeCredential({ key: secret }, masterKey);
+		makePinnedDb(pinned, []);
+		const source = new Database(pinned);
+		try {
+			source.exec("ALTER TABLE auth_credentials ADD COLUMN salt TEXT");
+			source.run(
+				"INSERT INTO auth_credentials (provider, credential_type, data, salt) VALUES (?, ?, ?, ?)",
+				["zai", "api_key", sealed.data, sealed.salt],
+			);
+			const wrongKey = randomBytes(32).toString("base64");
+			const vaultError = randomBytes(32).toString("hex");
+			for (const [name, readKey] of [
+				["missing", async () => null],
+				["wrong", async () => wrongKey],
+				[
+					"unavailable",
+					async () => {
+						throw new Error(vaultError);
+					},
+				],
+				["altered", async () => masterKey.toString("base64")],
+			] as const) {
+				if (name === "altered") {
+					const altered = Buffer.from(sealed.data, "base64");
+					altered[0] = altered[0]! ^ 1;
+					source.run("UPDATE auth_credentials SET data = ?", [
+						altered.toString("base64"),
+					]);
+				}
+				const out = join(tmp, `${name}.db`);
+				const error = await buildRedactedStore(
+					pinned,
+					out,
+					Date.now,
+					readKey,
+				).then(
+					() => null,
+					(cause: unknown) => cause,
+				);
+				expect(error).toBeInstanceOf(Error);
+				for (const value of [
+					secret,
+					sealed.data,
+					sealed.salt,
+					masterKey.toString("base64"),
+					wrongKey,
+					vaultError,
+				])
+					expect(String(error)).not.toContain(value);
+				expect(existsSync(out)).toBe(false);
+			}
+		} finally {
+			source.close();
+		}
+	});
+
+	test("buildRedactedStore: v8 plaintext needs no vault", async () => {
+		const tmp = newTmp();
+		const pinned = join(tmp, "v8.db");
+		const out = join(tmp, "redacted.db");
+		makePinnedDb(
+			pinned,
+			[
+				{
+					provider: "zai",
+					credential_type: "api_key",
+					data: { key: randomBytes(32).toString("hex") },
+				},
+			],
+			8,
+		);
+		const result = await buildRedactedStore(pinned, out, Date.now, async () => {
+			throw new Error("plaintext must not read the vault");
+		});
+		expect(result.providers).toEqual(["zai"]);
+	});
+
+	test("buildRedactedStore: encrypted API-key values never enter the artifact", async () => {
+		const tmp = newTmp();
+		const masterKey = randomBytes(32);
+		await fc.assert(
+			fc.asyncProperty(
+				fc.string({ minLength: 32, maxLength: 128 }),
+				async (sourceValue) => {
+					const pinned = join(tmp, "property-source.db");
+					const out = join(tmp, "property-redacted.db");
+					const key = randomBytes(32).toString("hex");
+					const sealed = sealProbeCredential(
+						{ key, source: sourceValue },
+						masterKey,
+					);
+					makePinnedDb(pinned, []);
+					const source = new Database(pinned);
+					try {
+						source.exec("ALTER TABLE auth_credentials ADD COLUMN salt TEXT");
+						source.run(
+							"INSERT INTO auth_credentials (provider, credential_type, data, salt) VALUES (?, ?, ?, ?)",
+							["zai", "api_key", sealed.data, sealed.salt],
+						);
+					} finally {
+						source.close();
+					}
+					expect(
+						await buildRedactedStore(pinned, out, Date.now, async () =>
+							masterKey.toString("base64"),
+						),
+					).toEqual({ providers: ["zai"] });
+					const copy = new Database(out, { readonly: true });
+					try {
+						const row = copy
+							.query<{ data: string }, []>("SELECT data FROM auth_credentials")
+							.get();
+						expect(JSON.parse(row!.data)).toEqual({
+							key: "ottr-probe-redacted",
+							source: "ottr-probe-redacted",
+						});
+					} finally {
+						copy.close();
+					}
+					const bytes = readFileSync(out);
+					for (const value of [
+						key,
+						sourceValue,
+						sealed.data,
+						sealed.salt,
+						masterKey.toString("base64"),
+					])
+						expect(bytes.includes(value)).toBe(false);
+				},
+			),
+			{ seed: 42, numRuns: 100 },
+		);
 	});
 
 	test("probeJobArgv: the wrapper gets the bin path and the payload dir", () => {
@@ -1313,7 +1574,7 @@ describe("ompProbeTransport", () => {
 	// catalog. Skipped where omp is not installed.
 	test.skipIf(!Bun.which("omp"))(
 		"real omp cli: the redacted store lists the pinned providers",
-		() => {
+		async () => {
 			const tmp = newTmp();
 			const pinned = join(tmp, "pinned", "agent.db");
 			makePinnedDb(pinned, [
@@ -1334,7 +1595,10 @@ describe("ompProbeTransport", () => {
 			mkdirSync(emptyAgentDir, { recursive: true });
 			const home = join(tmp, "home");
 			mkdirSync(home, { recursive: true });
-			const built = buildRedactedStore(pinned, join(agentDir, "agent.db"));
+			const built = await buildRedactedStore(
+				pinned,
+				join(agentDir, "agent.db"),
+			);
 			expect(built.providers.sort()).toEqual(["openai-codex", "zai"]);
 			const cliPath = realpathSync(Bun.which("omp")!);
 			const run = (dir: string) =>

@@ -4090,11 +4090,9 @@ export async function createApp(deps: AppDeps) {
 	// omp watch: reviews new omp releases per opted-in project; state lives in gstore.
 	// Active sign-ins feed the model fast track (OTTR-1287). An unreadable credential
 	// store counts as no sign-ins: the fast track stays off, the age gate stays normal.
-	const activeSignInProviders = () => {
+	const activeSignInProviders = async () => {
 		try {
-			return signIns()
-				.filter((s) => s.active)
-				.map((s) => s.provider);
+			return (await signIns()).filter((s) => s.active).map((s) => s.provider);
 		} catch {
 			return [];
 		}
@@ -7083,7 +7081,7 @@ export async function createApp(deps: AppDeps) {
 		// Advisory only: a sick credential store yields no sign-in advisories, not a failed state.
 		let list: SignIn[] = [];
 		try {
-			list = signIns();
+			list = await signIns();
 		} catch {
 			// An unreadable or missing store counts as no active sign-in.
 		}
@@ -11035,7 +11033,7 @@ export async function createApp(deps: AppDeps) {
 
 	async function handleGETProvider(): Promise<Response> {
 		return json({
-			...boardSignIns(),
+			...(await boardSignIns()),
 			pending: logins.pending(),
 			providers: loginProviders(),
 		});
@@ -17273,9 +17271,9 @@ export async function createApp(deps: AppDeps) {
 								ro: await folderSaveVerdictLive(f.body.path),
 								// One sign-in, on the board (docs/specs/provider-credentials.md): the
 								// board store's active providers; null when it cannot be read.
-								signIns: (() => {
+								signIns: await (async () => {
 									try {
-										return signIns()
+										return (await signIns())
 											.filter((a) => a.active)
 											.map((a) => a.provider);
 									} catch {

@@ -42,6 +42,10 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { agentDir } from "./login.ts";
+import {
+	type CredentialKeyReader,
+	revealOmpCredentials,
+} from "./ompCredentials.ts";
 import { OMP_PACKAGE_URL } from "./ompWatch.ts";
 import type { ProcSpawn } from "./sandboxRun.ts";
 import { type ValidateResponse, VM_VALIDATE } from "./vmValidateShared.ts";
@@ -79,20 +83,23 @@ const REDACT_MAX_DEPTH = 4;
  * value a placeholder. Rows with a disabled_cause are dropped. A pinned store
  * that is missing or unreadable yields an empty store (providers: []): the
  * probe then lists no providers, exactly like a board with no sign-ins.
+ * Vault and decryption failures throw before redaction or output writes.
  */
-export function buildRedactedStore(
+export async function buildRedactedStore(
 	pinnedDbPath: string,
 	outPath: string,
 	now: () => number = Date.now,
-): { providers: string[] } {
+	readKey?: CredentialKeyReader,
+): Promise<{ providers: string[] }> {
 	const expiresAt = now() + REDACT_TTL_MS;
-	// The pinned read and the whole write share one try/catch: any unreadable
-	// or wrongly-shaped pinned store degrades to an empty copy, never throws.
+	// Source read failures retain the empty-store behavior. Decryption below
+	// this catch must fail closed before the output file exists.
 	let pinnedVersion = 8;
 	let rows: {
 		provider: string;
 		credential_type: string;
 		data: string;
+		salt: string | null;
 		identity_key: string | null;
 		created_at: number | null;
 		updated_at: number | null;
@@ -113,9 +120,15 @@ export function buildRedactedStore(
 				typeof versionRow.version === "number"
 			)
 				pinnedVersion = versionRow.version;
+			const columns = pinned
+				.query<{ name: string }, []>("PRAGMA table_info(auth_credentials)")
+				.all();
+			const saltColumn = columns.some((column) => column.name === "salt")
+				? "salt"
+				: "NULL AS salt";
 			const pinnedRows: unknown[] = pinned
 				.query(
-					"SELECT provider, credential_type, data, identity_key, created_at, updated_at, disabled_cause FROM auth_credentials",
+					`SELECT provider, credential_type, data, ${saltColumn}, identity_key, created_at, updated_at, disabled_cause FROM auth_credentials`,
 				)
 				.all();
 			rows = pinnedRows.flatMap((row) => {
@@ -132,6 +145,12 @@ export function buildRedactedStore(
 						provider: r.provider,
 						credential_type: r.credential_type,
 						data: r.data,
+						salt:
+							r.salt === null || r.salt === undefined
+								? null
+								: typeof r.salt === "string"
+									? r.salt
+									: "",
 						identity_key:
 							typeof r.identity_key === "string" ? r.identity_key : null,
 						created_at: typeof r.created_at === "number" ? r.created_at : null,
@@ -147,6 +166,10 @@ export function buildRedactedStore(
 	} catch {
 		rows = [];
 	}
+	rows = await revealOmpCredentials(
+		rows.filter((row) => row.disabled_cause === null),
+		readKey,
+	);
 
 	rmSync(outPath, { force: true });
 	mkdirSync(dirname(outPath), { recursive: true });
@@ -907,7 +930,7 @@ export function createOmpProbeTransport(
 			// the probe then lists no providers, like a board with no sign-ins.
 			const storeDir = join(runDir, "payload", "store");
 			mkdirSync(storeDir, { recursive: true });
-			buildRedactedStore(
+			await buildRedactedStore(
 				join(agentDir(), "agent.db"),
 				join(storeDir, "agent.db"),
 			);
