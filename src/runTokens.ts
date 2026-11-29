@@ -4,6 +4,9 @@ import { createHash, randomBytes } from "node:crypto";
 export interface RunGrant {
 	project: string;
 	taskId: string;
+	/** A canary turn's grant (docs/specs/post-roll-canary.md): the sync gate answers
+	 * `{ canary: true }` and runs no sync. */
+	canary?: boolean;
 }
 
 /** Both a raw token (32 bytes hex) and its sha256 digest are 64 lowercase hex chars. */

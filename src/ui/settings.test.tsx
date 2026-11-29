@@ -5,6 +5,8 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import type {
 	AppCheck,
+	CanaryReport,
+	CanaryView,
 	CheckRoutingSetting,
 	ProjectView,
 	TaskCard,
@@ -18,6 +20,7 @@ import {
 	AppCheckLines,
 	appChip,
 	asError,
+	CanaryBlock,
 	capValue,
 	dashboardLink,
 	EnvSection,
@@ -2834,6 +2837,7 @@ async function mountPage(
 		projects?: ProjectView[];
 		view?: string;
 		hosted?: boolean;
+		canary?: CanaryView;
 	} = {},
 ): Promise<{
 	container: HTMLDivElement;
@@ -2867,6 +2871,7 @@ async function mountPage(
 				view={view}
 				openTask={() => {}}
 				hosted={options.hosted}
+				canary={options.canary}
 			/>,
 		);
 	await act(async () => {
@@ -3731,6 +3736,149 @@ describe("General settings trending scan", () => {
 			expect(box?.checked).toBe(true);
 		} finally {
 			await unmount();
+		}
+	});
+});
+
+describe("Settings canary block", () => {
+	const report = (over: Partial<CanaryReport>): CanaryReport => ({
+		source: "manual",
+		startedAt: 1_730_634_000_000,
+		finishedAt: 1_730_634_090_000,
+		ok: true,
+		results: [
+			{
+				project: "ottr",
+				worker: "w1",
+				ok: true,
+				step: null,
+				error: null,
+				ms: 9,
+			},
+			{
+				project: "alate",
+				worker: "w1",
+				ok: true,
+				step: null,
+				error: null,
+				ms: 7,
+			},
+		],
+		...over,
+	});
+	const runButton = (container: HTMLElement): HTMLButtonElement | undefined =>
+		[...container.querySelectorAll("button")].find(
+			(b) => b.textContent?.trim() === "Run canary",
+		);
+	const status = (container: HTMLElement): string =>
+		container.querySelector("#canary-block [role='status']")?.textContent ?? "";
+
+	test("canary: the Runners card shows the block only when the state carries a canary view", async () => {
+		const none = await mountPage(undefined, undefined, undefined, {});
+		try {
+			expect(none.container.querySelector("#canary-block")).toBeNull();
+		} finally {
+			await none.unmount();
+		}
+		const { container, unmount } = await mountPage(
+			undefined,
+			undefined,
+			undefined,
+			{ canary: { running: false, last: null } },
+		);
+		try {
+			const block = container.querySelector("#runners-section #canary-block");
+			expect(block?.querySelector("h4")?.textContent).toBe("Canary turn");
+			expect(status(container)).toBe("No canary run yet.");
+			expect(runButton(container)?.disabled).toBe(false);
+		} finally {
+			await unmount();
+		}
+	});
+
+	test("canary: a pass shows the turn count and time; a failure lists each failed turn", async () => {
+		const pass = report({});
+		expect(
+			renderToStaticMarkup(
+				<CanaryBlock canary={{ running: false, last: pass }} />,
+			),
+		).toContain(
+			`Last canary run passed for 2 turns at ${stamp(pass.finishedAt)}.`,
+		);
+		const { container, unmount } = await mount(
+			<CanaryBlock
+				canary={{
+					running: false,
+					last: report({
+						ok: false,
+						results: [
+							{
+								project: "ottr",
+								worker: "w1",
+								ok: true,
+								step: null,
+								error: null,
+								ms: 9,
+							},
+							{
+								project: "alate",
+								worker: "w2",
+								ok: false,
+								step: "commit",
+								error: "EACCES: permission denied",
+								ms: 4,
+							},
+						],
+					}),
+				}}
+			/>,
+		);
+		try {
+			expect(status(container)).toStartWith("Last canary run failed:");
+			const items = [
+				...container.querySelectorAll("#canary-block [role='status'] li"),
+			].map((li) => li.textContent);
+			expect(items).toEqual([
+				"alate on w2 at step commit: EACCES: permission denied",
+			]);
+		} finally {
+			await unmount();
+		}
+	});
+
+	test("canary: a running canary disables Run canary and says so", async () => {
+		const { container, unmount } = await mount(
+			<CanaryBlock canary={{ running: true, last: report({}) }} />,
+		);
+		try {
+			expect(status(container)).toBe("A canary run runs now.");
+			expect(runButton(container)?.disabled).toBe(true);
+		} finally {
+			await unmount();
+		}
+	});
+
+	test("canary: Run canary posts {} to /api/canary and shows a refusal as an alert", async () => {
+		const calls: { url: string; body: unknown }[] = [];
+		const { restore } = stubFetch((url, init) => {
+			calls.push({ url, body: JSON.parse(String(init?.body)) });
+			return new Response(
+				JSON.stringify({ error: "a canary run already runs" }),
+				{ status: 409 },
+			);
+		});
+		const { container, unmount } = await mount(
+			<CanaryBlock canary={{ running: false, last: null }} />,
+		);
+		try {
+			await act(async () => runButton(container)?.click());
+			expect(calls).toEqual([{ url: "/api/canary", body: {} }]);
+			expect(
+				container.querySelector("#canary-block [role='alert']")?.textContent,
+			).toContain("a canary run already runs");
+		} finally {
+			await unmount();
+			restore();
 		}
 	});
 });

@@ -1847,6 +1847,9 @@ export interface StateResponse {
 	 *  home); null when no record exists, the seed succeeded, or the record fails to
 	 *  sanitize. */
 	seedPartial: SeedPartialView | null;
+	/** The post-roll canary (docs/specs/post-roll-canary.md): the run that runs now and the
+	 *  newest report; absent on frames from an older server. */
+	canary?: CanaryView;
 	/** Advisory: the last failed alate provision attempt (the U9 trigger or the manual
 	 *  button); null after a success, or when alate reports no pending import. */
 	alateProvisionError: string | null;
@@ -1870,6 +1873,34 @@ export interface RestartWaitView {
 	 *  script's server step runs, with the deployment's own compose arguments);
 	 *  the canonical plain form when the record names none. */
 	command: string;
+}
+
+/** One canary turn's result: one project on one worker (docs/specs/post-roll-canary.md). */
+export interface CanaryResult {
+	project: string;
+	/** The runner id as GET /api/drain lists it (the worker hostname). */
+	worker: string;
+	ok: boolean;
+	/** The failed step (a canaryTurn.ts step, `prepare` or `dispatch`); null on a pass. */
+	step: string | null;
+	/** The redacted error, at most 500 characters; null on a pass. */
+	error: string | null;
+	ms: number;
+}
+
+/** One canary run: every project on every target worker. */
+export interface CanaryReport {
+	source: "manual" | "roll";
+	startedAt: number;
+	finishedAt: number;
+	ok: boolean;
+	results: CanaryResult[];
+}
+
+/** The canary state the board serves (GET /api/canary and the state frame). */
+export interface CanaryView {
+	running: boolean;
+	last: CanaryReport | null;
 }
 
 /** A failed board seed of the agent layer the update script records next to the board

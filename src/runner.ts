@@ -1798,6 +1798,9 @@ interface StartOptions {
 	 * `stripBoard` removes OTTR_PROJECT from the env, so retro and proposal
 	 * runs keep their per-project turn identity on the worker. */
 	project?: string | null;
+	/** A canary turn (docs/specs/post-roll-canary.md): the worker runs src/canaryTurn.ts in
+	 * place of omp. Needs a classic worker target. */
+	canary?: boolean;
 	logPath: string;
 	/** Anchor for the log write (src/confine.ts). */
 	dataRoot: string;
@@ -2642,6 +2645,7 @@ function startWorkerRun(s: RunStart, worker: WorkerTarget): RunHandle {
 			githubReadEnv: withoutDatabaseUrl(o.githubReadEnv),
 			...(project === undefined ? {} : { lists: workerTurnLists(project) }),
 			...(o.mainFiles === undefined ? {} : { mainFiles: [...o.mainFiles] }),
+			...(o.canary === true ? { canary: true } : {}),
 		},
 		worker,
 		sink,
@@ -2719,6 +2723,8 @@ export async function startRun(o: StartOptions): Promise<RunHandle> {
 	if (dn.broken && !dn.repaired)
 		throw new Error(dn.notice ?? "devnull: /dev/null is not the null device");
 	if (dn.first) console.error(`devnull: ${dn.notice}`);
+	if (o.canary === true && (!o.worker || o.vm))
+		throw new Error("a canary turn needs a classic worker");
 	// Issued before the sink exists so the log redacts the raw token like any other secret.
 	// The grant carries the spec's base so the git endpoint keeps that ref fetchable.
 	const vmToken = o.vm

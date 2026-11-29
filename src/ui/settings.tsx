@@ -25,6 +25,7 @@ import { liveCardOf } from "../scheduler.ts";
 import type {
 	AppCheck,
 	ArchReview,
+	CanaryView,
 	CheckRoutingSetting,
 	GitHubAppView,
 	GithubFacts,
@@ -1095,13 +1096,76 @@ export function runCeiling(
 /** How long the runner cap waits after the last click or keystroke before it saves. */
 const CAP_SAVE_DELAY_MS = 500;
 
+/** The canary block (docs/specs/post-roll-canary.md, "Board action"): a button that runs
+ *  one canary turn for each project on each worker, and the state of the last run. */
+export function CanaryBlock({ canary }: { canary: CanaryView }) {
+	const [error, setError] = useState<string | null>(null);
+	const { running, last } = canary;
+	const failed = last?.results.filter((r) => !r.ok) ?? [];
+	return (
+		<div className="sec-block" id="canary-block" tabIndex={-1}>
+			<h4>Canary turn</h4>
+			<p className="hint">
+				Runs one canary turn for each project on each worker. The update runs it
+				after each image roll.
+			</p>
+			<div role="status">
+				{running ? (
+					"A canary run runs now."
+				) : last === null ? (
+					"No canary run yet."
+				) : last.ok ? (
+					`Last canary run passed for ${last.results.length} turn${last.results.length === 1 ? "" : "s"} at ${stamp(last.finishedAt)}.`
+				) : (
+					<>
+						Last canary run failed:
+						<ul>
+							{failed.map((r) => (
+								<li key={`${r.worker}/${r.project}`}>
+									{r.project} on {r.worker} at step {r.step}: {r.error}
+								</li>
+							))}
+						</ul>
+					</>
+				)}
+			</div>
+			<div>
+				<BusyButton
+					disabled={running}
+					run={async () => {
+						setError(null);
+						try {
+							await post("/api/canary", {});
+							refreshState();
+							return true;
+						} catch (e) {
+							setError(e instanceof Error ? e.message : String(e));
+							return false;
+						}
+					}}
+				>
+					Run canary
+				</BusyButton>
+			</div>
+			{error !== null && (
+				<p className="auth-error" role="alert">
+					{error}
+				</p>
+			)}
+		</div>
+	);
+}
+
 function TotalRunnersForm({
 	maxTotal,
 	projects,
+	canary,
 	act,
 }: {
 	maxTotal: number | null;
 	projects: ProjectView[];
+	/** Undefined while the board serves no canary state: the block stays hidden. */
+	canary: CanaryView | undefined;
 	act: Act;
 }) {
 	// No cap reads "0", as on the project caps; the field may still be cleared.
@@ -1215,6 +1279,7 @@ function TotalRunnersForm({
 					</span>
 				</div>
 			</form>
+			{canary !== undefined && <CanaryBlock canary={canary} />}
 		</SettingsCard>
 	);
 }
@@ -8749,6 +8814,7 @@ function GeneralSettingsContent({
 	host,
 	projects,
 	maxTotal,
+	canary,
 	reviewCheck,
 	workCheck,
 	idleReviews,
@@ -8762,6 +8828,7 @@ function GeneralSettingsContent({
 	host: boolean;
 	projects: ProjectView[];
 	maxTotal: number | null;
+	canary: CanaryView | undefined;
 	reviewCheck: boolean;
 	workCheck: boolean;
 	idleReviews: boolean;
@@ -8815,6 +8882,7 @@ function GeneralSettingsContent({
 					{shown("runners-section") && (
 						<TotalRunnersForm
 							maxTotal={maxTotal}
+							canary={canary}
 							projects={projects}
 							act={act}
 						/>
@@ -8903,6 +8971,7 @@ export function SettingsPage({
 	tasks,
 	cardIndex,
 	maxTotal,
+	canary,
 	reviewCheck,
 	workCheck,
 	idleReviews,
@@ -8920,6 +8989,8 @@ export function SettingsPage({
 	 * review card here, outside the Done window included. */
 	cardIndex: CardIndex;
 	maxTotal: number | null;
+	/** The canary state from the state frame (docs/specs/post-roll-canary.md). */
+	canary?: CanaryView;
 	reviewCheck: boolean;
 	workCheck: boolean;
 	idleReviews: boolean;
@@ -9148,6 +9219,7 @@ export function SettingsPage({
 						host={host}
 						projects={projects}
 						maxTotal={maxTotal}
+						canary={canary}
 						reviewCheck={reviewCheck}
 						workCheck={workCheck}
 						idleReviews={idleReviews}

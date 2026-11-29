@@ -20,6 +20,7 @@ import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { ensurePackages as ensureAptPackages, parseAptTxt } from "./apt.ts";
 import { prepareTurnCache } from "./cachesweep.ts";
+import { CANARY_SCRIPT } from "./canaryTurn.ts";
 import { pidAlive } from "./dblock.ts";
 import { devNullGuard } from "./devNullGuard.ts";
 import { acquireLayerUse } from "./layers.ts";
@@ -129,6 +130,9 @@ export interface WorkerRequest {
 	/** Set only for a vm-runner dispatch (docs/adr/0009-microvm-workers.md); classic workers
 	 * are never sent one and ignore it. */
 	vm?: VmSpec;
+	/** A canary turn (docs/specs/post-roll-canary.md): every per-turn step runs, then the
+	 * worker spawns src/canaryTurn.ts with bun in place of omp. */
+	canary?: boolean;
 }
 
 /**
@@ -822,7 +826,11 @@ export function serveWorker(opts: {
 					);
 				}
 			}
-			child = spawn(opts.ompPath ?? "omp", body.argv, {
+			const [cmd, args]: [string, string[]] =
+				body.canary === true
+					? [process.execPath, [CANARY_SCRIPT, ...body.argv]]
+					: [opts.ompPath ?? "omp", body.argv];
+			child = spawn(cmd, args, {
 				cwd: body.cwd,
 				env,
 				stdio: ["pipe", "pipe", "pipe"],
@@ -1001,7 +1009,8 @@ function runIdSegment(id: string): string {
 }
 
 /** A /run request is well-formed when argv is all strings, cwd is an existing absolute
- * directory, the lists are texts, and mainFiles is absent or an array of strings. */
+ * directory, the lists are texts, mainFiles is absent or an array of strings, and a
+ * canary flag is a boolean. */
 function validRunBody(body: WorkerRequest): boolean {
 	return (
 		typeof body === "object" &&
@@ -1018,7 +1027,8 @@ function validRunBody(body: WorkerRequest): boolean {
 		validLists(body.lists) &&
 		(body.mainFiles === undefined ||
 			(Array.isArray(body.mainFiles) &&
-				body.mainFiles.every((f) => typeof f === "string")))
+				body.mainFiles.every((f) => typeof f === "string"))) &&
+		(body.canary === undefined || typeof body.canary === "boolean")
 	);
 }
 

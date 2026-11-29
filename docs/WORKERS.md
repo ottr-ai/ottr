@@ -265,6 +265,28 @@ omp. Two parts do the work:
    board's bell notice after 6 h of waiting (`RESTART_WAIT_WARN_MS` in the
    script).
 
+   After the workers roll and before the server step, the script runs the
+   post-roll canary (spec: `docs/specs/post-roll-canary.md`). Each rolled worker
+   stays held from its recreate until the canary ends. For each project, the
+   board dispatches one canary turn to each rolled worker through the normal
+   dispatch path (`POST /api/canary`). The worker prepares the turn as for a
+   real turn, then runs the fixed script `src/canaryTurn.ts` in place of omp
+   under the project uid. The script writes the omp store and the omp run,
+   session, blob and cache dirs, makes a commit, runs `git status`, starts 300
+   processes, and, for `agent-data`, calls the sync gate route.
+
+   - Pass: the script ends the holds and goes to the server step.
+   - Fail: the script tags each rolled worker's previous image id with the
+     compose image name again, recreates the worker, ends the holds, and stops
+     with exit 1. The server does not roll. The **Notices** show
+     `Canary turn failed for <project> on <worker> at step <step>: <error>`.
+     The next run builds main again and tries again.
+   - A server without the canary route (the first roll of this feature) answers
+     404, and the script skips the canary.
+
+   To run the same canary by hand, open Settings, Runners, and select
+   **Run canary**.
+
    The server rolls last, only when no worker is stuck, and with no board-wide
    hold. The server step is idle-first too: it restarts only when no turn needs
    it, so the server's own runner (`local`) must run no turn. The step holds

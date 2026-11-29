@@ -76,6 +76,12 @@ import {
 } from "./auth.ts";
 import { acceptsGzip, boardBundle, bundleResponse } from "./boardBundle.ts";
 import { lookupBranchRules } from "./branchRules.ts";
+import {
+	CANARY_RECORD,
+	canaryController,
+	canaryWarnings,
+	type StartRun,
+} from "./canary.ts";
 import { createCodeScanWatcher } from "./codeScanWatch.ts";
 import {
 	type Dir,
@@ -901,6 +907,8 @@ interface AppDeps {
 	 * its GET /stats like a worker's and joins the VM fleet onto that row. Null, absent or empty
 	 * = no vm-runner row. */
 	vmTarget?: WorkerTarget | null;
+	/** Only for tests: the canary's startRun (docs/specs/post-roll-canary.md); defaults to runner.ts startRun. */
+	canaryStartRun?: StartRun;
 	/** Only for tests: the transcript usage scan GET /api/settings/omp-stats runs instead of
 	 * the incremental scanner, so a test can count scans and serve fixture stores. The
 	 * answer may be sync or a promise; the report build awaits it either way. */
@@ -6590,6 +6598,27 @@ export async function createApp(deps: AppDeps) {
 	 * in-memory like drainUntil, no commit subjects, never shown in the notice bar. */
 	const runnerDrains = new Map<string, number>();
 	const updateCycle = new UpdateCycleController();
+	/** The post-roll canary (docs/specs/post-roll-canary.md): only the classic pool workers,
+	 *  never local or vm-runner; null without a worker pool (or, in narrow test mounts,
+	 *  without the board coordinates and run tokens a turn carries). */
+	const workerTarget = deps.workerTarget;
+	const canary =
+		workerTarget && workerTarget.urls.length > 0 && deps.board && deps.runTokens
+			? canaryController({
+					workers: (deps.runners ?? []).flatMap((r) =>
+						r.url !== null && workerTarget.urls.includes(r.url)
+							? [{ id: r.id, url: r.url }]
+							: [],
+					),
+					projects: () => [...deps.projects.values()].filter((e) => !e.gitless),
+					workerToken: workerTarget.token,
+					board: deps.board,
+					runTokens: deps.runTokens,
+					commitIdentity: () => deps.shared.commitIdentity,
+					recordDir: () => dirname(boardOmpHome()),
+					...(deps.canaryStartRun && { startRun: deps.canaryStartRun }),
+				})
+			: null;
 
 	/** A failed reader is not proof that the board is idle. */
 	function runnerCountsIdle(): boolean {
@@ -7230,6 +7259,8 @@ export async function createApp(deps: AppDeps) {
 				...(quotaNow === null
 					? []
 					: quotaWarnings(quotaNow.limits, now, quotaSeen)),
+				// The post-roll canary's failed-turn notice (docs/specs/post-roll-canary.md).
+				...canaryWarnings(readBoardHomeFile(CANARY_RECORD)),
 			],
 			updates: await updatesView(),
 			alatePendingSince,
@@ -7238,6 +7269,7 @@ export async function createApp(deps: AppDeps) {
 			restartWait: restartWaitView(),
 			seedFailed: seedFailedView(),
 			seedPartial: seedPartialView(),
+			canary: canary?.view() ?? { running: false, last: null },
 			updateCycle: cycle,
 			// Read at frame assembly, not at build start: the card loop spans seconds
 			// (OTTR-866), so a count taken early goes stale before the frame ships (OTTR-1143).
@@ -15627,6 +15659,9 @@ export async function createApp(deps: AppDeps) {
 				{ error: `sync_gate runs only on ${SYNC_GATE_PROJECT} cards` },
 				403,
 			);
+		// A canary turn (docs/specs/post-roll-canary.md) proves the route reaches the board
+		// with the run's credential; it runs no gate.
+		if (grant.canary === true) return json({ canary: true });
 		const task = await e.store.getTask(grant.taskId);
 		if (task === null)
 			return json({ error: `unknown task ${grant.taskId}` }, 403);
@@ -16526,6 +16561,35 @@ export async function createApp(deps: AppDeps) {
 		}
 		drainUntil = Date.now() + DRAIN_MS;
 		return json({ drainUntil });
+	}
+
+	async function handlePOSTCanary(req: Request): Promise<Response> {
+		if (canary === null)
+			return json({ error: "the canary needs a classic worker pool" }, 400);
+		const r = await readJson(req);
+		if ("error" in r) return r.error;
+		const { workers, source = "manual" } = r.body;
+		if (source !== "manual" && source !== "roll")
+			return json({ error: 'source must be "manual" or "roll"' }, 400);
+		if (workers !== undefined) {
+			if (
+				!Array.isArray(workers) ||
+				workers.length === 0 ||
+				workers.some((w) => typeof w !== "string")
+			)
+				return json(
+					{ error: "workers must be a non-empty array of strings" },
+					400,
+				);
+			const unknown = workers.find(
+				(w) => !canary.workers.some((x) => x.id === w),
+			);
+			if (unknown !== undefined)
+				return json({ error: `unknown worker ${unknown}` }, 400);
+		}
+		return canary.start(source, workers) === "started"
+			? json({ started: true }, 202)
+			: json({ error: "a canary run is already running" }, 409);
 	}
 
 	function boolSetting(
@@ -17431,6 +17495,17 @@ export async function createApp(deps: AppDeps) {
 				await api(req, async () => await handlePOSTDrain(req)),
 			DELETE: async (req) =>
 				await api(req, async () => await handleDELETEDrain(req)),
+		},
+		// The post-roll canary (docs/specs/post-roll-canary.md): the update script starts it
+		// after a roll and polls GET; Settings → Runners starts it by hand. Same wall as
+		// /api/drain.
+		"/api/canary": {
+			GET: async (req) =>
+				await api(req, async () =>
+					json(canary?.view() ?? { running: false, last: null }),
+				),
+			POST: async (req) =>
+				await api(req, async () => await handlePOSTCanary(req)),
 		},
 		"/api/alate": {
 			GET: async (req) => await api(req, async () => json(alateView())),

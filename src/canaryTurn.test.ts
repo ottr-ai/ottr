@@ -1,0 +1,408 @@
+import { Database } from "bun:sqlite";
+import { afterAll, describe, expect, test } from "bun:test";
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CANARY_SCRIPT, parseCanaryFailure } from "./canaryTurn.ts";
+import { fixtureGitEnv } from "./gitRepoEnv.ts";
+import { startRun } from "./runner.ts";
+import { uidFixtureDir } from "./test/uidFixture.ts";
+import { serveWorker } from "./workers.ts";
+
+// Root ignores file modes: the mode faults run without root, the second-uid test with it.
+const isRoot = process.getuid?.() === 0;
+const userTest = isRoot ? test.skip : test;
+const rootTest = isRoot ? test : test.skip;
+
+const roots: string[] = [];
+const servers: Bun.Server<never>[] = [];
+afterAll(() => {
+	for (const s of servers) s.stop(true);
+	for (const r of roots) rmSync(r, { recursive: true, force: true });
+});
+
+function sqliteStore(path: string): void {
+	const db = new Database(path);
+	db.run("PRAGMA user_version = 3");
+	db.close();
+}
+
+function gitInit(repo: string): void {
+	mkdirSync(repo, { recursive: true });
+	const r = Bun.spawnSync(["git", "-C", repo, "init", "-q", "-b", "main"], {
+		env: fixtureGitEnv(),
+	});
+	if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+}
+
+interface Fixture {
+	root: string;
+	home: string;
+	repo: string;
+}
+
+/** A healthy turn HOME (a real sqlite store, the omp run dir, a name-and-email git config:
+ * the fixture supplies the commit identity itself) and a git repo as the turn cwd. */
+function fixture(): Fixture {
+	const root = mkdtempSync(join(tmpdir(), "ottr-canary-"));
+	roots.push(root);
+	const home = join(root, "home");
+	mkdirSync(join(home, ".omp", "agent"), { recursive: true });
+	mkdirSync(join(home, ".omp", "run"));
+	sqliteStore(join(home, ".omp", "agent", "agent.db"));
+	writeFileSync(
+		join(home, ".gitconfig"),
+		"[user]\n\tname = Canary Fixture\n\temail = canary@fixture.test\n",
+	);
+	const repo = join(root, "repo");
+	gitInit(repo);
+	return { root, home, repo };
+}
+
+/** One canary turn through the real classic dispatch path: startRun to serveWorker's /run. */
+async function dispatch(fx: Fixture) {
+	// The board and the worker both read this process's env: the turn HOME is the fixture,
+	// and no XDG pointer moves git's config dir away from it.
+	process.env.HOME = fx.home;
+	delete process.env.XDG_CONFIG_HOME;
+	const server = serveWorker({ port: 0, home: fx.home });
+	servers.push(server);
+	const handle = await startRun({
+		cwd: fx.repo,
+		prompt: "",
+		sessionDir: join(fx.root, "sessions"),
+		extensionPath: null,
+		resumeId: null,
+		logPath: join(fx.root, "run.log"),
+		dataRoot: fx.root,
+		worker: { urls: [`http://127.0.0.1:${server.port}`] },
+		canary: true,
+	});
+	return await handle.done;
+}
+
+/** Plants a mode fault for one call and restores the mode, so temp cleanup works. */
+async function withMode<T>(
+	path: string,
+	mode: number,
+	run: () => Promise<T>,
+): Promise<T> {
+	chmodSync(path, mode);
+	try {
+		return await run();
+	} finally {
+		chmodSync(path, 0o755);
+	}
+}
+
+/** Runs the script directly, optionally behind a wrapper command. */
+async function runCanary(
+	cwd: string,
+	env: Record<string, string>,
+	prefix: string[] = [],
+) {
+	const proc = Bun.spawn([...prefix, process.execPath, CANARY_SCRIPT], {
+		cwd,
+		env,
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+		proc.exited,
+	]);
+	return { stdout, stderr, exitCode };
+}
+
+function directEnv(home: string): Record<string, string> {
+	const env = fixtureGitEnv();
+	delete env.XDG_CONFIG_HOME;
+	delete env.GIT_CONFIG_GLOBAL;
+	return { ...env, HOME: home };
+}
+
+// dash names the process cap -p, bash -u.
+const CAP =
+	'ulimit -u "$0" 2>/dev/null || ulimit -p "$0" || exit 99; exec "$@"';
+const capped = (limit: number, cmd: string[]): string[] => [
+	"/bin/sh",
+	"-c",
+	CAP,
+	String(limit),
+	...cmd,
+];
+
+/** The processes the kernel counts for this uid. RLIMIT_NPROC also counts the uid's
+ * processes in other pid namespaces (sibling containers), which /proc does not list, so
+ * a binary search finds the lowest cap under which one more fork still works. `timeout`
+ * forks once and fails at once when the fork fails. */
+function nprocInUse(): number {
+	const forks = (limit: number): boolean =>
+		Bun.spawnSync(capped(limit, ["timeout", "5", "true"]), {
+			stdout: "ignore",
+			stderr: "ignore",
+		}).exitCode === 0;
+	const hard = /^Max processes\s+\S+\s+(\d+)/m.exec(
+		readFileSync("/proc/self/limits", "utf8"),
+	)?.[1];
+	let lo = 0;
+	let hi = hard === undefined ? 1 << 22 : Number(hard);
+	if (!forks(hi)) throw new Error(`no fork under the hard process cap ${hi}`);
+	while (hi - lo > 1) {
+		const mid = Math.floor((lo + hi) / 2);
+		if (forks(mid)) hi = mid;
+		else lo = mid;
+	}
+	return hi;
+}
+
+describe("parseCanaryFailure", () => {
+	test("takes the step and error of the last canary-fail line", () => {
+		const tail = [
+			"canary-fail store: an old line",
+			"some noise canary-fail run: not at a line start",
+			"canary-fail fork: EAGAIN: resource temporarily unavailable, posix_spawn 'sleep'\r",
+			"trailing noise",
+			"",
+		].join("\n");
+		expect(parseCanaryFailure(tail)).toEqual({
+			step: "fork",
+			error: "EAGAIN: resource temporarily unavailable, posix_spawn 'sleep'",
+		});
+		expect(parseCanaryFailure("canary-step store ok\nnoise\n")).toBeNull();
+	});
+});
+
+describe("canary turn through the classic dispatch path", () => {
+	userTest(
+		"a healthy turn HOME passes every step",
+		async () => {
+			const fx = fixture();
+			const r = await dispatch(fx);
+			expect(parseCanaryFailure(r.stderrTail)).toBeNull();
+			expect(r.exitCode).toBe(0);
+			// The commit step ran in the dispatched cwd.
+			const log = Bun.spawnSync(
+				["git", "-C", fx.repo, "log", "-1", "--format=%s"],
+				{ env: fixtureGitEnv() },
+			);
+			expect(log.stdout.toString().trim()).toBe("canary");
+		},
+		30_000,
+	);
+
+	userTest(
+		"a store without access fails store",
+		async () => {
+			const fx = fixture();
+			const db = join(fx.home, ".omp", "agent", "agent.db");
+			const r = await withMode(db, 0o000, () => dispatch(fx));
+			expect(parseCanaryFailure(r.stderrTail)).toEqual({
+				step: "store",
+				error: `EACCES: permission denied, open '${db}'`,
+			});
+			expect(r.exitCode).toBe(1);
+		},
+		30_000,
+	);
+
+	userTest(
+		"an omp run dir without access fails run",
+		async () => {
+			const fx = fixture();
+			const run = join(fx.home, ".omp", "run");
+			const r = await withMode(run, 0o000, () => dispatch(fx));
+			expect(parseCanaryFailure(r.stderrTail)?.step).toBe("run");
+			expect(r.exitCode).toBe(1);
+		},
+		30_000,
+	);
+
+	// git exits 0 without access to its XDG config dir and only warns: commit passes, and
+	// the git-status step fails on the warning line.
+	userTest(
+		"a git config dir without access fails git-status",
+		async () => {
+			const fx = fixture();
+			const config = join(fx.home, ".config");
+			mkdirSync(join(config, "git"), { recursive: true });
+			writeFileSync(join(config, "git", "config"), "[core]\n");
+			const r = await withMode(config, 0o000, () => dispatch(fx));
+			const fail = parseCanaryFailure(r.stderrTail);
+			expect(fail?.step).toBe("git-status");
+			expect(fail?.error).toStartWith("warning: unable to access ");
+			expect(r.exitCode).toBe(1);
+		},
+		30_000,
+	);
+});
+
+describe("canary turn script", () => {
+	userTest(
+		"a process cap below the fork count fails fork",
+		async () => {
+			const fx = fixture();
+			// About 10 of the 100 go to bun and git; the 300 sleeps overrun the rest.
+			const r = await runCanary(
+				fx.repo,
+				directEnv(fx.home),
+				capped(nprocInUse() + 100, []),
+			);
+			const fail = parseCanaryFailure(r.stderr);
+			expect(fail?.step).toBe("fork");
+			expect(fail?.error).toContain("EAGAIN");
+			expect(r.stdout).toContain("canary-step git-status ok\n");
+			expect(r.exitCode).toBe(1);
+		},
+		30_000,
+	);
+
+	test("the sync gate step passes only on HTTP 200 with canary true", async () => {
+		const answers: Record<string, Response> = {};
+		const seen: Headers[] = [];
+		const board = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch: (req) => {
+				seen.push(req.headers);
+				const token = req.headers.get("x-run-token") ?? "";
+				return answers[token] ?? new Response("no answer", { status: 500 });
+			},
+		});
+		servers.push(board);
+		const base = `http://127.0.0.1:${board.port}`;
+		answers.pass = Response.json({ canary: true });
+		answers.denied = Response.json({ canary: true }, { status: 403 });
+		answers.synced = Response.json({ ok: true });
+		// One fixture per run: the three commit steps run at the same time.
+		const run = (token: string) => {
+			const fx = fixture();
+			return runCanary(fx.repo, {
+				...directEnv(fx.home),
+				OTTR_PROJECT: "agent-data",
+				OTTR_BOARD_URL: base,
+				OTTR_BOARD_TOKEN: "board-secret",
+				OTTR_RUN_TOKEN: token,
+			});
+		};
+		const [pass, denied, synced] = await Promise.all([
+			run("pass"),
+			run("denied"),
+			run("synced"),
+		]);
+		expect(pass.stderr).toBe("");
+		expect(pass.exitCode).toBe(0);
+		expect(pass.stdout).toContain("canary-step sync-gate ok\n");
+		expect(parseCanaryFailure(denied.stderr)?.step).toBe("sync-gate");
+		expect(parseCanaryFailure(synced.stderr)?.step).toBe("sync-gate");
+		expect(seen.length).toBe(3);
+		for (const h of seen) {
+			expect(h.get("origin")).toBe(base);
+			expect(h.get("x-board-token")).toBe("board-secret");
+		}
+	}, 30_000);
+});
+
+// The real second uid: serveWorker drops the turn to the project's hashed uid in its turn
+// home (fixture shape of workers.test.ts "serveWorker turn identity"). bun and this
+// checkout must be readable for that uid, as they are in the worker image.
+rootTest(
+	"a canary turn under a real second uid passes and names the historic faults [requires uid 0]",
+	async () => {
+		const workerHome = uidFixtureDir("ottr-canary-worker-");
+		const homesRoot = uidFixtureDir("ottr-canary-homes-");
+		const ws = uidFixtureDir("ottr-canary-ws-");
+		const sessions = uidFixtureDir("ottr-canary-sessions-");
+		roots.push(workerHome, homesRoot, ws, sessions);
+		chmodSync(sessions, 0o1777);
+		const passwd = join(homesRoot, "passwd");
+		const group = join(homesRoot, "group");
+		writeFileSync(passwd, "root:x:0:0:root:/root:/bin/bash\n");
+		writeFileSync(group, "root:x:0:\n");
+		const project = "canary-proj";
+		const repo = join(ws, project);
+		gitInit(repo);
+		// The healthy boot state of the shared store (bootTurnIsolation, OTTR-1291).
+		const omp = join(workerHome, ".omp");
+		const agentDir = join(omp, "agent");
+		mkdirSync(agentDir, { recursive: true });
+		chmodSync(agentDir, 0o1777);
+		const db = join(agentDir, "agent.db");
+		sqliteStore(db);
+		chmodSync(db, 0o666);
+		// The flat turn home links the worker home's git config dir.
+		const config = join(workerHome, ".config");
+		mkdirSync(join(config, "git"), { recursive: true });
+		writeFileSync(join(config, "git", "config"), "[core]\n");
+		process.env.HOME = workerHome;
+		delete process.env.XDG_CONFIG_HOME;
+		const server = serveWorker({
+			port: 0,
+			home: workerHome,
+			turnUid: {
+				homesRoot,
+				workerHome,
+				dataRoots: [],
+				workspaceRoot: ws,
+				provisionPaths: { passwd, group },
+			},
+		});
+		servers.push(server);
+		const turn = async () => {
+			const handle = await startRun({
+				cwd: repo,
+				prompt: "",
+				sessionDir: sessions,
+				extensionPath: null,
+				resumeId: null,
+				logPath: join(homesRoot, "run.log"),
+				dataRoot: homesRoot,
+				worker: { urls: [`http://127.0.0.1:${server.port}`] },
+				project,
+				canary: true,
+			});
+			return await handle.done;
+		};
+
+		const healthy = await turn();
+		expect(parseCanaryFailure(healthy.stderrTail)).toBeNull();
+		expect(healthy.exitCode).toBe(0);
+
+		// The 11-21 and 11-25 faults: a root omp run left the store root-owned 600 and the
+		// shared run dir root-owned 700. The worker restores the store modes before each turn
+		// (OTTR-1291), and the turn's run dir is its own (OTTR-1339): the canary passes.
+		chmodSync(db, 0o600);
+		mkdirSync(join(omp, "run"), { recursive: true });
+		chmodSync(join(omp, "run"), 0o700);
+		const repaired = await turn();
+		expect(parseCanaryFailure(repaired.stderrTail)).toBeNull();
+		expect(repaired.exitCode).toBe(0);
+
+		// A store chain dir the worker does not repair: the turn uid cannot reach the store.
+		chmodSync(omp, 0o700);
+		try {
+			const store = await turn();
+			expect(parseCanaryFailure(store.stderrTail)?.step).toBe("store");
+		} finally {
+			chmodSync(omp, 0o755);
+		}
+
+		// The git config dir of another owner (OTTR-1339).
+		chmodSync(config, 0o700);
+		try {
+			const status = await turn();
+			expect(parseCanaryFailure(status.stderrTail)?.step).toBe("git-status");
+		} finally {
+			chmodSync(config, 0o755);
+		}
+	},
+	30_000,
+);

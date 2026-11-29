@@ -1,0 +1,344 @@
+/**
+ * The post-roll canary (docs/specs/post-roll-canary.md): one canary turn for each pair of a
+ * project and a classic worker, dispatched through the normal worker path with `canary: true`.
+ * The worker runs every per-turn step, then src/canaryTurn.ts in place of omp. The board
+ * keeps the newest report and a `canary-failed` notice record next to its home.
+ */
+import { randomBytes } from "node:crypto";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseCanaryFailure } from "./canaryTurn.ts";
+import { errmsg } from "./errmsg.ts";
+import type { CommitIdentity } from "./gitIdentity.ts";
+import { deathLine, type RunHandle, startRun } from "./runner.ts";
+import type { RunTokens } from "./runTokens.ts";
+import type {
+	CanaryReport,
+	CanaryResult,
+	CanaryView,
+	RunResult,
+} from "./types.ts";
+import { git, gitSecrets, redact } from "./worktree.ts";
+
+/** At most this many canary turns run at the same time. */
+const CONCURRENCY = 4;
+/** The error text of one result is cut to this length. */
+const ERROR_MAX = 500;
+/** The notice record keeps at most this many failures. */
+const RECORD_FAILURES_MAX = 20;
+/** The state frame shows at most this many failure lines. */
+const WARNING_LINES_MAX = 5;
+/** The notice record's file name next to the board home (beside `seed-failed`). */
+export const CANARY_RECORD = "canary-failed";
+/** A canary turn that runs longer than this is killed and fails at step `timeout`. */
+export const CANARY_TURN_LIMIT_MS = 5 * 60_000;
+
+export type CanarySource = CanaryReport["source"];
+export type StartRun = typeof startRun;
+
+export interface CanaryProject {
+	name: string;
+	path: string;
+	store: { worktreesDir: string; sessionsDir: string };
+}
+
+/** A classic pool worker: the runner id GET /api/drain lists and its url. */
+export interface CanaryWorker {
+	id: string;
+	url: string;
+}
+
+export interface CanaryDeps {
+	projects: () => Iterable<CanaryProject>;
+	/** The classic worker pool's shared token (workerFromEnv refuses a pool without one). */
+	workerToken?: string;
+	board: { url: string; token: string };
+	runTokens: RunTokens;
+	commitIdentity: () => CommitIdentity | null;
+	/** Test seam; defaults to runner.ts startRun. */
+	startRun?: StartRun;
+	/** Test seam; defaults to CANARY_TURN_LIMIT_MS. */
+	turnLimitMs?: number;
+}
+
+/** One canary run: every project on every worker in `workers`, four turns at a time. */
+export async function runCanaries(
+	deps: CanaryDeps,
+	workers: readonly CanaryWorker[],
+): Promise<CanaryResult[]> {
+	const pairs = [...deps.projects()].flatMap((p) =>
+		workers.map((w) => [p, w] as const),
+	);
+	const results: CanaryResult[] = new Array(pairs.length);
+	let next = 0;
+	const lane = async (): Promise<void> => {
+		while (next < pairs.length) {
+			const i = next++;
+			const [project, worker] = pairs[i] as (typeof pairs)[number];
+			results[i] = await canaryTurn(deps, project, worker);
+		}
+	};
+	await Promise.all(
+		Array.from({ length: Math.min(CONCURRENCY, pairs.length) }, lane),
+	);
+	return results;
+}
+
+async function canaryTurn(
+	deps: CanaryDeps,
+	project: CanaryProject,
+	worker: CanaryWorker,
+): Promise<CanaryResult> {
+	const started = Date.now();
+	const taskId = `canary-${randomBytes(6).toString("hex")}`;
+	const wt = join(project.store.worktreesDir, taskId);
+	const secrets = [...gitSecrets(), deps.board.token];
+	if (deps.workerToken !== undefined) secrets.push(deps.workerToken);
+	const result = (step: string | null, error = ""): CanaryResult => ({
+		project: project.name,
+		worker: worker.id,
+		ok: step === null,
+		step,
+		// One line: a multi-line git or stderr text must not fail the notice sanitizer.
+		error:
+			step === null
+				? null
+				: redact(error, secrets)
+						.replace(/[\p{Cc}]+/gu, " ")
+						.trim()
+						.slice(0, ERROR_MAX),
+		ms: Date.now() - started,
+	});
+	let added = false;
+	let dir: string | null = null;
+	try {
+		let runToken: string;
+		try {
+			const add = await git(
+				["worktree", "add", "--detach", wt, "HEAD"],
+				project.path,
+			);
+			if (add.code !== 0)
+				return result(
+					"prepare",
+					add.stderr.trim() || `git worktree add exited ${add.code}`,
+				);
+			added = true;
+			dir = await mkdtemp(join(tmpdir(), "ottr-canary-"));
+			runToken = deps.runTokens.issue({
+				project: project.name,
+				taskId,
+				canary: true,
+			});
+			secrets.push(runToken);
+		} catch (err) {
+			return result("prepare", errmsg(err));
+		}
+		const limitMs = deps.turnLimitMs ?? CANARY_TURN_LIMIT_MS;
+		let handle: RunHandle;
+		let run: RunResult | null;
+		try {
+			handle = await (deps.startRun ?? startRun)({
+				cwd: wt,
+				prompt: "",
+				sessionDir: project.store.sessionsDir,
+				resumeId: null,
+				extensionPath: null,
+				board: { ...deps.board, project: project.name, taskId, runToken },
+				project: project.name,
+				logPath: join(dir, "run.log"),
+				dataRoot: dir,
+				worker: { urls: [worker.url], token: deps.workerToken },
+				canary: true,
+				memoryConfigPath: null,
+				commitIdentity: deps.commitIdentity(),
+				secrets: [deps.board.token, runToken],
+			});
+			// A hung turn must not hold the single-flight controller busy forever.
+			const limit = Promise.withResolvers<null>();
+			const timer = setTimeout(() => limit.resolve(null), limitMs);
+			try {
+				run = await Promise.race([handle.done, limit.promise]);
+			} finally {
+				clearTimeout(timer);
+			}
+		} catch (err) {
+			return result("dispatch", errmsg(err));
+		}
+		if (run === null) {
+			const text = `the canary turn ran longer than ${limitMs / 1000} s`;
+			try {
+				await handle.kill();
+			} catch (err) {
+				return result("timeout", `${text}; the kill failed: ${errmsg(err)}`);
+			}
+			return result("timeout", text);
+		}
+		const failed = parseCanaryFailure(run.stderrTail);
+		if (failed !== null) return result(failed.step, failed.error);
+		if (run.workerLost === true)
+			return result("dispatch", "the worker stream ended without a result");
+		if (run.exitCode !== 0)
+			return result(
+				"dispatch",
+				deathLine(run.stderrTail) ?? `the run exited with ${run.exitCode}`,
+			);
+		return result(null);
+	} finally {
+		if (added) {
+			const rmWt = await git(
+				["worktree", "remove", "--force", wt],
+				project.path,
+			);
+			if (rmWt.code !== 0)
+				console.error(
+					`canary: git worktree remove ${wt} failed: ${redact(rmWt.stderr.trim(), secrets)}`,
+				);
+		}
+		if (dir !== null) await rm(dir, { recursive: true, force: true });
+	}
+}
+
+export interface CanaryController {
+	/** The classic pool workers a run targets when the caller names none. */
+	readonly workers: readonly CanaryWorker[];
+	/** Starts a run in the background; "busy" while another run runs. */
+	start(
+		source: CanarySource,
+		workerIds?: readonly string[],
+	): "started" | "busy";
+	view(): CanaryView;
+	/** Resolves when the current run (if any) has settled; tests await it. */
+	settled(): Promise<void>;
+}
+
+/**
+ * The single-flight canary run. Each finished run replaces `last` and rewrites the notice
+ * record in `recordDir()`: a failed run writes it (the earlier record's `since` stays), a
+ * passing run removes it.
+ */
+export function canaryController(
+	deps: CanaryDeps & {
+		workers: readonly CanaryWorker[];
+		recordDir: () => string;
+	},
+): CanaryController {
+	let running: Promise<void> | null = null;
+	let last: CanaryReport | null = null;
+	const run = async (
+		source: CanarySource,
+		workers: readonly CanaryWorker[],
+	): Promise<void> => {
+		const startedAt = Date.now();
+		const results = await runCanaries(deps, workers);
+		last = {
+			source,
+			startedAt,
+			finishedAt: Date.now(),
+			ok: results.every((r) => r.ok),
+			results,
+		};
+		writeRecord(join(deps.recordDir(), CANARY_RECORD), last);
+	};
+	return {
+		workers: deps.workers,
+		start(source, workerIds) {
+			if (running !== null) return "busy";
+			const workers =
+				workerIds === undefined
+					? deps.workers
+					: deps.workers.filter((w) => workerIds.includes(w.id));
+			running = run(source, workers)
+				.catch((err) => console.error(`canary run failed: ${errmsg(err)}`))
+				.finally(() => {
+					running = null;
+				});
+			return "started";
+		},
+		view: () => ({ running: running !== null, last }),
+		settled: async () => {
+			await running;
+		},
+	};
+}
+
+function writeRecord(path: string, report: CanaryReport): void {
+	const failures = report.results
+		.filter((r) => !r.ok)
+		.slice(0, RECORD_FAILURES_MAX)
+		.map(({ project, worker, step, error }) => ({
+			project,
+			worker,
+			step,
+			error,
+		}));
+	if (failures.length === 0) {
+		rmSync(path, { force: true });
+		return;
+	}
+	let since = report.finishedAt;
+	try {
+		const prev = JSON.parse(readFileSync(path, "utf8")) as { since?: unknown };
+		if (typeof prev.since === "number" && Number.isInteger(prev.since))
+			since = prev.since;
+	} catch {
+		// No earlier record (or an unreadable one): this run starts the notice.
+	}
+	writeFileSync(
+		path,
+		JSON.stringify({ since, source: report.source, failures }),
+	);
+}
+
+const cleanText = (v: unknown, max: number): v is string =>
+	typeof v === "string" && v.length <= max && !/[\p{Cc}]/u.test(v);
+
+/**
+ * The state frame warnings of the `canary-failed` record: one line per failure (at most
+ * five), plus the rollback line for a roll. Like seedFailedView, any parse, shape, length or
+ * control-character failure shows no notice.
+ */
+export function canaryWarnings(raw: string | null): string[] {
+	if (raw === null || raw.length > 20_000) return [];
+	let record: unknown;
+	try {
+		record = JSON.parse(raw);
+	} catch {
+		return [];
+	}
+	if (record === null || typeof record !== "object") return [];
+	const { since, source, failures } = record as Record<string, unknown>;
+	if (
+		typeof since !== "number" ||
+		!Number.isInteger(since) ||
+		since <= 0 ||
+		(source !== "manual" && source !== "roll") ||
+		!Array.isArray(failures) ||
+		failures.length === 0 ||
+		failures.length > RECORD_FAILURES_MAX
+	)
+		return [];
+	const lines: string[] = [];
+	for (const f of failures) {
+		if (f === null || typeof f !== "object") return [];
+		const { project, worker, step, error } = f as Record<string, unknown>;
+		if (
+			!cleanText(project, 200) ||
+			!cleanText(worker, 200) ||
+			!cleanText(step, 200) ||
+			!cleanText(error, ERROR_MAX)
+		)
+			return [];
+		lines.push(
+			`Canary turn failed for ${project} on ${worker} at step ${step}: ${error}`,
+		);
+	}
+	return [
+		...lines.slice(0, WARNING_LINES_MAX),
+		...(source === "roll"
+			? ["The update rolled the workers back to the previous image."]
+			: []),
+	];
+}

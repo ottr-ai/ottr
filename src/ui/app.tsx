@@ -19111,6 +19111,7 @@ function AppMainContent(p: {
 			tasks={tasks}
 			cardIndex={cardIndex}
 			maxTotal={state.maxTotal}
+			canary={state.canary}
 			reviewCheck={state.reviewCheck}
 			workCheck={state.workCheck}
 			idleReviews={state.idleReviews}

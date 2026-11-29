@@ -3,17 +3,21 @@ import { createHash } from "node:crypto";
 // Deploys main to a compose stack. Run it on a schedule from a clean `main` checkout
 // (docs/WORKERS.md, "Updates"): it fast-forwards main, builds the image, and rolls the
 // stack one runner at a time. The restart is idle-first: a runner that runs no turn at
-// this moment recreates with the new image at once and without a hold, and a busy runner
+// this moment recreates with the new image at once, and a busy runner
 // is skipped — it stays on the old image, and a later run rolls it. Only when a pending
 // restart has waited longer than RESTART_WAIT_WARN_MS (6 h) does a run hold new turns
 // again: it holds one worker's new turns, recreates that worker with the new image,
-// waits until it is healthy and connected, releases it, and goes to the next worker.
+// waits until it is healthy and connected, and goes to the next worker. Each rolled
+// worker stays held from its recreate until the canary below ends.
 // The server rolls last without a board-wide hold: when no turn needs the server, it
 // holds local and the workers for the seconds of the restart window and recreates; in
 // the hold phase it also holds the server's own turns, waits them out, and tells each
 // busy worker to detach its running turn (the turn survives the restart, and the new
 // server re-binds it). A runner that keeps a turn past 1 h in the hold phase is released, and
-// the step waits for a later run. A board without the runner API holds the whole board
+// the step waits for a later run. Before the server step, the board runs one canary turn for
+// each project on each rolled worker (docs/specs/post-roll-canary.md); a failed canary tags
+// each rolled worker's previous image back, recreates it, and stops before the server rolls.
+// A board without the runner API holds the whole board
 // and restarts it at once. With ALATE_DATA or ALATE_DATA_REPO in the env file
 // it also seeds the board's agent layer (docs/WORKERS.md, "Seed the board config"). The omp
 // pin moves on main only
@@ -35,6 +39,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { $ } from "bun";
+import type { CanaryView } from "../src/types.ts";
 import { type GitResult, git, redact } from "../src/worktree.ts";
 
 export interface Deps {
@@ -100,6 +105,23 @@ const freeRunner = (runner: string): string =>
 const probeRunner = (url: string): string =>
 	`const r = await fetch(${JSON.stringify(`${url}/healthz`)});` +
 	"if (!r.ok) { console.log('HTTP ' + r.status); process.exit(1); }";
+// Starts the post-roll canary on the rolled workers (POST /api/canary), with the same
+// origin and double-encoded body as holdTurns. It prints the HTTP status and exits 0:
+// 202 starts the run, and a board older than the canary route answers 404.
+const startCanary = (workers: string[]): string => {
+	const body = JSON.stringify(JSON.stringify({ workers, source: "roll" }));
+	return (
+		"const u = 'http://127.0.0.1:' + process.env.PORT;" +
+		`const r = await fetch(u + '/api/canary', { method: 'POST', headers: { origin: u, 'content-type': 'application/json' }, body: ${body} });` +
+		"console.log(r.status);"
+	);
+};
+// The canary state (GET /api/canary, a CanaryView): a GET needs no origin.
+const READ_CANARY =
+	"const u = 'http://127.0.0.1:' + process.env.PORT;" +
+	"const r = await fetch(u + '/api/canary');" +
+	"if (!r.ok) { console.log('HTTP ' + r.status); process.exit(1); }" +
+	"console.log(await r.text());";
 // Tells a busy worker to release its /run streams and keep its omp children (POST
 // /detach, token-gated like /run): the server's death then drops only the streams,
 // and the new server's boot recovery re-binds the runs. It runs inside the worker's
@@ -135,6 +157,10 @@ const RESTART_WAIT_WARN_MS = 6 * 60 * 60_000;
 // A rolled worker must answer its healthz soon: at most 5 min, then the roll stops and
 // keeps the not-yet-rolled containers on the old image.
 const CONNECT_LIMIT_MS = HOLD_LIMIT_MS / 12;
+// The canary poll reads the board's canary state every 5 s, and a canary that still runs
+// after 20 min counts as failed: the rolled workers roll back.
+const CANARY_POLL_MS = 5_000;
+const CANARY_LIMIT_MS = 20 * 60_000;
 
 /** The real docker dep puts stderr first: compose warnings come before the answer's last line. */
 const lastLine = (out: string): string =>
@@ -1512,14 +1538,16 @@ async function legacyDrainAndRestart(
 
 /**
  * Rolls the stack one runner at a time, idle-first: a runner that runs no turn
- * at this moment recreates alone (`up -d --no-deps --wait`) with no hold, and a
+ * at this moment recreates alone (`up -d --no-deps --wait`) with no turns wait, and a
  * busy runner is skipped with one log line — it stays on the old image, and a
  * later run rolls it. Only when a pending restart has waited past
  * RESTART_WAIT_WARN_MS does a run hold new turns again: each running worker
  * whose image changed holds its runner (POST /api/drain {runner}), waits until
- * its turns end, recreates, waits until it answers its healthz, and releases
- * its hold; a runner that keeps a turn past HOLD_LIMIT_MS is released, left on
- * the old image, and rolled by a later run. The server rolls last and only when
+ * its turns end, recreates, and waits until it answers its healthz; a runner
+ * that keeps a turn past HOLD_LIMIT_MS is released, left on
+ * the old image, and rolled by a later run. Each rolled runner stays held until
+ * the post-roll canary ends; a failed canary rolls it back to its previous image.
+ * The server rolls last and only when
  * no runner is stuck, because a server restart kills the stuck worker's turn.
  * A board without the runner API (GET /api/drain answers nothing) keeps the
  * legacy whole-board flow, and a board that is not running just starts. Returns
@@ -1549,11 +1577,38 @@ async function recreate(
 		: stop(`docker compose up --wait ${service} failed: ${up.out.trim()}`);
 }
 
-/** One listed runner's roll: the run stops early, the runner is stuck, or the service rolled. */
+/**
+ * The image id a service's container runs, read before its recreate: the canary's
+ * rollback target. A failed read stops the run, because a roll without a rollback
+ * target is not safe; the early exit code then.
+ */
+async function runningImage(
+	d: Deps,
+	compose: string[],
+	service: string,
+	stop: (why: string) => number,
+): Promise<string | number> {
+	const ps = await d.docker("compose", ...compose, "ps", "-q", service);
+	const id =
+		ps.code === 0
+			? await d.docker("inspect", "-f", "{{.Image}}", lastLine(ps.out))
+			: ps;
+	if (id.code !== 0 || lastLine(id.out) === "")
+		return stop(
+			`the image ${service} runs cannot be read, so it has no rollback target: ${id.out.trim()}`,
+		);
+	return lastLine(id.out);
+}
+
+/** A worker this run recreated: its runner id is the service name; `image` is the id it ran before. */
+type Rolled = { service: string; url: string | null; image: string };
+
+/** One listed runner's roll: the run stops early, the runner is stuck, or the service
+ * rolled from `image` (null: no canary target, so no rollback target). */
 type RollOne =
 	| { kind: "stop"; early: number }
 	| { kind: "stuck" }
-	| { kind: "rolled" };
+	| { kind: "rolled"; image: string | null };
 
 /** One wait-poll step's outcome: the run stops early, the hold ran out with a
  * turn still on it, the runner idles (the roll goes on), or the poll keeps
@@ -1757,13 +1812,14 @@ async function awaitConnected(
 }
 
 /**
- * Rolls one listed runner. Idle-first (no pending-restart wait past the limit): no hold —
- * the runner that runs no turn at this moment recreates at once, and a busy runner is
- * skipped with one log line, left on the old image, and rolled by a later run. In the
- * hold phase (the restart has waited past the limit): the runner is held, its turns are
- * waited out (the wait renews the hold each poll), and a turn that runs past HOLD_LIMIT_MS
- * releases the hold and waits for a later run. `board` carries the live runner state and
- * is refreshed in place.
+ * Rolls one listed runner. Idle-first (no pending-restart wait past the limit): no turns
+ * wait — the runner that runs no turn at this moment is held and recreates at once, and a
+ * busy runner is skipped with one log line, left on the old image, and rolled by a later
+ * run. In the hold phase (the restart has waited past the limit): the runner is held, its
+ * turns are waited out (the wait renews the hold each poll), and a turn that runs past
+ * HOLD_LIMIT_MS releases the hold and waits for a later run. A rolled runner keeps its
+ * hold: the canary ends it. `board` carries the live runner state and is refreshed in
+ * place.
  */
 async function rollRunner(
 	d: Deps,
@@ -1782,8 +1838,8 @@ async function rollRunner(
 		if (waited.kind === "stop") return waited;
 		if (waited.kind === "stuck") return keepTurnStuck(d, exec, service);
 	} else {
-		// No hold: the runner is rolled only when it is idle at this moment. The
-		// check is the wait poll's head, so it also asks the worker's own
+		// No turns wait: the runner is rolled only when it is idle at this moment.
+		// The check is the wait poll's head, so it also asks the worker's own
 		// /detached for runs the board cannot see.
 		const head = await waitPollHead(d, compose, service, board, stop);
 		if (head.kind === "stop") return head;
@@ -1791,6 +1847,20 @@ async function rollRunner(
 			d.log(`${service} runs turns: the restart waits for an idle run`);
 			return { kind: "stuck" };
 		}
+	}
+	// No canary on microVM targets (spec Boundaries): vm-runner has no project uid, so
+	// it needs no rollback target and keeps no hold past its own roll.
+	const canary = service !== "vm-runner";
+	let image: string | null = null;
+	if (canary) {
+		const read = await runningImage(d, compose, service, stop);
+		if (typeof read === "number") return { kind: "stop", early: read };
+		image = read;
+	}
+	if (canary && !holdTurns) {
+		// The hold keeps new turns off the new image until the canary passes.
+		const held = await holdForRoll(exec, service, stop);
+		if (held !== null) return held;
 	}
 	// --wait waits for the worker's own compose healthcheck; a failed recreate is a
 	// failed health check: the roll stops, and the other containers stay on the old image.
@@ -1800,16 +1870,154 @@ async function rollRunner(
 		const early = await awaitConnected(d, exec, service, runner.url, stop);
 		if (early !== null) return { kind: "stop", early };
 	}
-	if (holdTurns) {
-		const freed = await exec(freeRunner(service));
-		if (freed.code !== 0)
-			d.log(
-				`the board cannot end ${service}'s hold (${lastLine(freed.out)}): it lapses 30 min after the last renewal`,
-			);
+	if (!canary && holdTurns) await freeHold(d, exec, service);
+	return { kind: "rolled", image };
+}
+
+/** Ends one runner's hold; a refused end only logs, and the hold lapses. */
+async function freeHold(
+	d: Deps,
+	exec: (code: string) => Promise<{ code: number; out: string }>,
+	service: string,
+): Promise<void> {
+	const freed = await exec(freeRunner(service));
+	if (freed.code !== 0)
+		d.log(
+			`the board cannot end ${service}'s hold (${lastLine(freed.out)}): it lapses 30 min after the last renewal`,
+		);
+}
+
+/** Ends the hold of each rolled worker. */
+async function freeRolled(
+	d: Deps,
+	exec: (code: string) => Promise<{ code: number; out: string }>,
+	rolled: Rolled[],
+): Promise<void> {
+	for (const r of rolled) await freeHold(d, exec, r.service);
+}
+
+/**
+ * Starts the board's canary on the rolled workers and polls it to its end. "skip" when
+ * the board has no canary route (404); "fail" for a failed report, a run past
+ * CANARY_LIMIT_MS, or any other answer. It logs the report and each failed result.
+ */
+async function runCanary(
+	d: Deps,
+	exec: (code: string) => Promise<{ code: number; out: string }>,
+	workers: string[],
+): Promise<"pass" | "skip" | "fail"> {
+	const started = await exec(startCanary(workers));
+	const status = lastLine(started.out);
+	if (started.code === 0 && status === "404") {
+		d.log("the board has no canary route: the canary is skipped");
+		return "skip";
 	}
-	// ponytail: the caller treats any non-stop/non-stuck tag as rolled, so an
-	// empty or mislabeled kind cannot change the flow.
-	return { kind: "rolled" };
+	if (started.code !== 0 || status !== "202") {
+		d.log(`the board cannot start the canary: ${status}`);
+		return "fail";
+	}
+	const since = d.now();
+	for (;;) {
+		await d.wait(CANARY_POLL_MS);
+		const r = await exec(READ_CANARY);
+		const view = canaryView(r);
+		if (view === null) {
+			d.log(`the canary state cannot be read: ${lastLine(r.out)}`);
+			return "fail";
+		}
+		if (view.running !== true) return canaryVerdict(d, view.last);
+		if (d.now() - since >= CANARY_LIMIT_MS) {
+			d.log(`the canary still runs after ${CANARY_LIMIT_MS / 60_000} min`);
+			return "fail";
+		}
+	}
+}
+
+/** A GET /api/canary answer; null when the read failed or the body is no JSON object. */
+function canaryView(r: { code: number; out: string }): CanaryView | null {
+	if (r.code !== 0) return null;
+	try {
+		const v = JSON.parse(lastLine(r.out)) as unknown;
+		return typeof v === "object" && v !== null ? (v as CanaryView) : null;
+	} catch {
+		return null;
+	}
+}
+
+/** The verdict of a finished canary report; it logs the report and each failed result. */
+function canaryVerdict(d: Deps, last: CanaryView["last"]): "pass" | "fail" {
+	d.log(`canary report: ${JSON.stringify(last)}`);
+	if (last?.ok === true) return "pass";
+	for (const r of last?.results ?? [])
+		if (r.ok !== true)
+			d.log(
+				`canary turn failed for ${r.project} on ${r.worker} at step ${r.step}: ${r.error}`,
+			);
+	return "fail";
+}
+
+/**
+ * Rolls one worker back after a failed canary: tags its saved image id with the compose
+ * image name, recreates it, and waits until the server reaches it. Null when it is up;
+ * else the run's exit code with the docker output (its hold then lapses).
+ */
+async function rollBack(
+	d: Deps,
+	compose: string[],
+	exec: (code: string) => Promise<{ code: number; out: string }>,
+	r: Rolled,
+	stop: (why: string) => number,
+): Promise<number | null> {
+	const name = await d.docker(
+		"compose",
+		...compose,
+		"config",
+		"--images",
+		r.service,
+	);
+	const tag =
+		name.code === 0
+			? await d.docker("image", "tag", r.image, lastLine(name.out))
+			: name;
+	if (tag.code !== 0)
+		return stop(
+			`the rollback of ${r.service} to ${r.image} failed: ${tag.out.trim()}`,
+		);
+	const failed = await recreate(d, compose, r.service, stop);
+	if (failed !== null || r.url === null) return failed;
+	return awaitConnected(d, exec, r.service, r.url, stop);
+}
+
+/**
+ * The post-roll canary (docs/specs/post-roll-canary.md): the board runs one canary turn
+ * for each project on each rolled worker. Null when it passes or the board has no canary
+ * route: the holds end, and the server step follows. On a fail every rolled worker runs
+ * its previous image again, the holds end, and the run stops before the server rolls.
+ */
+async function canaryGate(
+	d: Deps,
+	compose: string[],
+	exec: (code: string) => Promise<{ code: number; out: string }>,
+	rolled: Rolled[],
+	stop: (why: string) => number,
+): Promise<number | null> {
+	const verdict = await runCanary(
+		d,
+		exec,
+		rolled.map((r) => r.service),
+	);
+	if (verdict !== "fail") {
+		await freeRolled(d, exec, rolled);
+		return null;
+	}
+	for (const r of rolled) {
+		const early = await rollBack(d, compose, exec, r, stop);
+		if (early !== null) return early;
+	}
+	await freeRolled(d, exec, rolled);
+	return stop(
+		"the canary failed: the rolled workers run their previous image again, and the server does not roll",
+	);
 }
 
 /**
@@ -2122,17 +2330,18 @@ async function startWithoutBoard(
 }
 
 /** One worker service's step of the roll: the run stops early, the runner keeps
- * its turn, or the step moved on. */
+ * its turn, or the step moved on (`rolled` names a runner it recreated, which the
+ * canary then checks). */
 type ServiceStep =
 	| { kind: "stop"; early: number }
 	| { kind: "stuck" }
-	| { kind: "next" };
+	| { kind: "next"; rolled?: Rolled };
 
 /**
  * Rolls one worker service: compares its image with the build, recreates it
- * without a hold when no runner lists it, or rolls its runner — idle-first
- * without a hold, or through the hold-wait-recreate-release phases in the hold
- * phase (`holdTurns`).
+ * without a hold when no runner lists it, or rolls its runner — idle-first with
+ * a hold from the recreate on, or through the hold-wait-recreate phases in the
+ * hold phase (`holdTurns`).
  */
 async function rollWorkerService(
 	d: Deps,
@@ -2172,7 +2381,11 @@ async function rollWorkerService(
 	);
 	if (one.kind === "stop") return { kind: "stop", early: one.early };
 	if (one.kind === "stuck") return { kind: "stuck" };
-	return { kind: "next" };
+	if (one.image === null) return { kind: "next" };
+	return {
+		kind: "next",
+		rolled: { service, url: runner.url, image: one.image },
+	};
 }
 
 /**
@@ -2230,6 +2443,7 @@ async function rollAndRestart(
 	// most HOLD_LIMIT_MS).
 	const holdTurns = (await pendingWaitMs(d, compose)) > RESTART_WAIT_WARN_MS;
 	let stuck = false;
+	const rolled: Rolled[] = [];
 	for (const service of services.filter((s) => s !== "server")) {
 		const step = await rollWorkerService(
 			d,
@@ -2240,8 +2454,20 @@ async function rollAndRestart(
 			stop,
 			holdTurns,
 		);
-		if (step.kind === "stop") return { early: step.early };
+		if (step.kind === "stop") {
+			// The workers that rolled before the stop got no canary; their holds
+			// end, as they did before the canary existed.
+			await freeRolled(d, exec, rolled);
+			return { early: step.early };
+		}
 		if (step.kind === "stuck") stuck = true;
+		else if (step.rolled !== undefined) rolled.push(step.rolled);
+	}
+	// The canary checks the rolled workers before anything else: a stuck runner
+	// defers only the server step.
+	if (rolled.length > 0) {
+		const early = await canaryGate(d, compose, exec, rolled, stop);
+		if (early !== null) return { early };
 	}
 	// The server is the last runner: a restart kills every turn it runs itself and every
 	// turn a worker streams to it, so a stuck runner's turn forbids the restart.
