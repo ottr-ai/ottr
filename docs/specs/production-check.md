@@ -51,7 +51,9 @@ most 5 evidence lines.
 
 The watch starts when the image that holds the card's merge commit is live.
 
-- The merge commit is `Task.mergeHead` (the integration target head at settle).
+- The merge commit is `Task.mergeHead`. Every path that finishes a card as integrated
+  stamps it: the turn settle and the restart recovery (the target head), the stale-park
+  recovery in the supervisor (the target head), and a PR merge (the PR's merge commit).
 - The live commit comes from the running server's version stamp (`describeVersion`,
   `src/worktree.ts`): a `-g<hex>` suffix names the commit, a bare 7 to 40 character hex
   string is a commit, and a `vX.Y.Z` tag resolves through `git rev-parse --verify
@@ -77,6 +79,10 @@ state that is `null` or `watching`.
 4. No hit after the window closes (`now >= since + 48 h`, checked after the probe run)
    sets `verified`.
 5. A probe that throws logs one card line and keeps the state, so the next tick retries.
+6. Each state write re-reads the card inside its transaction. When the card is no
+   longer done and live, or its check, merge head or watch state changed during the
+   probe awaits (for example a triage replaced or cleared the check), the pass drops its
+   result: no state write and no card.
 
 The state is `Task.productionCheckState`, the nullable JSON column
 `tasks.production_check_state`. Only the pass writes it.

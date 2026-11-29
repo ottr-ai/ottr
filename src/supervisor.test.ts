@@ -5381,6 +5381,39 @@ describe("prPass", () => {
 		expect(after.pendingPrompt).toBeNull();
 		await store.close();
 	});
+
+	test("OTTR-1367: a fix card a PR merge finishes gets the merge commit as head and is watched", async () => {
+		const store = await prModeProject("prod-pr-merged");
+		await store.setSettings({
+			originUrl: "https://github.com/acme/widget.git",
+		});
+		const fix = await prCard(store);
+		await store.updateTask(fix.id, {
+			productionCheck: { kind: "notice", notice: "checkout-guard" },
+		});
+		const holds: string[] = [];
+		// The origin tip moved past the merge: pushSha stays null, the head still lands.
+		const ops = fakeOps({
+			apiResult: pullRead(7, MERGED_CARD),
+			targetShas: { "refs/remotes/origin/main": "c".repeat(40) },
+			serverStartedAt: Date.now(),
+			liveImageHolds: async (_mainPath, sha) => {
+				holds.push(sha);
+				return true;
+			},
+		});
+		await tickProj(store, ops, "origin/main");
+		const done = (await store.getTask(fix.id))!;
+		expect(done.stage).toBe("done");
+		expect(done.pushSha).toBeNull();
+		expect(done.mergeHead).toBe(MERGE_SHA);
+		await tickProj(store, ops, "origin/main");
+		expect(holds).toEqual([MERGE_SHA]);
+		expect((await store.getTask(fix.id))?.productionCheckState?.status).toBe(
+			"watching",
+		);
+		await store.close();
+	});
 });
 
 // ---- CI watch on the PR head ------------------------------------------------
@@ -7552,5 +7585,84 @@ describe("production check pass (OTTR-1367)", () => {
 		await tickProj(f.store, f.ops);
 		expect(f.holdsCalls).toEqual([]);
 		await f.store.close();
+	});
+
+	test("a check replaced while the image check awaits files nothing and writes no state", async () => {
+		const f = await watchFixture("prod-replaced", quota);
+		const parked = await f.store.createTask("deploy the data volume");
+		await f.store.updateTask(parked.id, {
+			state: "needs_you",
+			needsReason: "Push failed: disk quota exceeded",
+		});
+		const other: ProductionCheck = { kind: "log", pattern: "ENOSPC on /data" };
+		// The triage write lands inside the pass's await, as a live request would.
+		f.ops.liveImageHolds = async () => {
+			await f.store.updateTask(f.fix.id, { productionCheck: other });
+			return true;
+		};
+		await tickProj(f.store, f.ops);
+		expect(await f.children()).toEqual([]);
+		expect(await f.state()).toBeNull();
+		expect((await f.store.getTask(f.fix.id))?.productionCheck).toEqual(other);
+		// The next tick watches the replacement check, which has no hit.
+		f.ops.liveImageHolds = async () => true;
+		await tickProj(f.store, f.ops);
+		expect((await f.state())?.status).toBe("watching");
+		expect(await f.children()).toEqual([]);
+		await f.store.close();
+	});
+
+	test("a check cleared while the image check awaits opens no watch", async () => {
+		const f = await watchFixture("prod-cleared", guard);
+		f.ops.liveImageHolds = async () => {
+			await f.store.updateTask(f.fix.id, { productionCheck: null });
+			return true;
+		};
+		await tickProj(f.store, f.ops);
+		expect(await f.state()).toBeNull();
+		await f.store.close();
+	});
+
+	test("a fix card the stale-park recovery finishes gets its merge head and is watched", async () => {
+		const dir = join(root, "prod-reclassify");
+		mkdirSync(join(dir, ".wt"), { recursive: true });
+		const store = await ProjectStore.open(dir);
+		const fix = await store.createTask("Fix the quota park");
+		await store.updateTask(fix.id, {
+			state: "needs_you",
+			needsReason:
+				"Reported ready, but git shows 0 commit(s) ahead of the base and uncommitted changes.",
+			branch: "ottr/w",
+			base: "aaaabbbb",
+			worktree: join(dir, ".wt"),
+			productionCheck: guard,
+		});
+		const turn = await store.startTurn(fix.id, "work", "w", null);
+		await store.finishTurn(turn.id, {
+			endedAt: 999,
+			outcome: "ready",
+			summary: "did it",
+		});
+		const holds: string[] = [];
+		const ops = fakeOps({
+			cleanNow: false,
+			integratedNow: true,
+			targetShas: { main: MERGE },
+			serverStartedAt: Date.now(),
+			liveImageHolds: async (_mainPath, sha) => {
+				holds.push(sha);
+				return true;
+			},
+		});
+		await tickProj(store, ops);
+		const done = (await store.getTask(fix.id))!;
+		expect(done.stage).toBe("done");
+		expect(done.mergeHead).toBe(MERGE);
+		await tickProj(store, ops);
+		expect(holds).toEqual([MERGE]);
+		expect((await store.getTask(fix.id))?.productionCheckState?.status).toBe(
+			"watching",
+		);
+		await store.close();
 	});
 });

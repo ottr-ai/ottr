@@ -1027,6 +1027,9 @@ export function createSupervisor(
 			await ops.schedule();
 		} else if (next.stage === "done") {
 			const commits = await ops.targetCommits(e.path, target);
+			// The integration head, as the turn settle stamps it: release attribution and
+			// the production check's deploy anchor (OTTR-1367) read it.
+			const mergeHead = await ops.targetSha(e.path, target).catch(() => null);
 			// The tracked changes that kept this card parked stay in the worktree (only
 			// untracked scratch was quarantined above): capture them for the done drawer
 			// before cleanupPass can remove the tree, like the turn settle does.
@@ -1048,6 +1051,7 @@ export function createSupervisor(
 						state: "idle",
 						needsReason: null,
 						commits,
+						mergeHead,
 						uncommittedFiles: uncommitted,
 					},
 					currentTurn,
@@ -2790,6 +2794,10 @@ export function createSupervisor(
 				pendingPrompt: null,
 				pendingFeedback: false,
 				pushSha: onOrigin && mergeCommit !== null ? mergeCommit : null,
+				// The PR's merge commit is the card's integration head: release attribution
+				// and the production check's deploy anchor (OTTR-1367) read it. A
+				// superseded close (null) merged nothing and stamps none, like the settle.
+				mergeHead: mergeCommit,
 				uncommittedFiles: uncommitted,
 			});
 		});
@@ -3764,7 +3772,7 @@ export function createSupervisor(
 			runs,
 		};
 		const written = await e.store.transaction(async () => {
-			if (!(await productionStateCurrent(e, t.id, prev))) return false;
+			if (!(await productionStateCurrent(e, t, prev))) return false;
 			await e.store.updateTask(t.id, { productionCheckState: next });
 			return true;
 		});
@@ -3794,15 +3802,22 @@ export function createSupervisor(
 		return lineageExclude({ project, id }, boards);
 	}
 
-	/** True while the card is still a done, live card whose watch record is the one the
-	 * pass read (status and lastRunAt): a concurrent write makes the pass skip its own. */
+	/** True while the card is still a done, live card whose check, merge head and watch
+	 * record (status and lastRunAt) are the ones the pass read: a concurrent write (a
+	 * triage that replaced or cleared the check during the probe awaits) makes the pass
+	 * drop its now obsolete result. */
 	async function productionStateCurrent(
 		e: SupervisorEntry,
-		id: string,
+		t: ListedTask,
 		prev: ProductionCheckState | null,
 	): Promise<boolean> {
-		const cur = await e.store.getTask(id);
+		const cur = await e.store.getTask(t.id);
 		if (cur === null || cur.stage !== "done" || cur.cancelledAt !== null)
+			return false;
+		if (
+			cur.mergeHead !== t.mergeHead ||
+			JSON.stringify(cur.productionCheck) !== JSON.stringify(t.productionCheck)
+		)
 			return false;
 		const s = cur.productionCheckState;
 		if (s === null || prev === null) return s === prev;
@@ -3820,7 +3835,7 @@ export function createSupervisor(
 	): Promise<void> {
 		const prompt = productionFollowUpPrompt(t, check, next.since, next.hit);
 		const child = await e.store.transaction(async () => {
-			if (!(await productionStateCurrent(e, t.id, prev))) return null;
+			if (!(await productionStateCurrent(e, t, prev))) return null;
 			const child = await e.store.createTask(prompt);
 			await e.store.updateTask(child.id, {
 				followUpOf: t.id,
