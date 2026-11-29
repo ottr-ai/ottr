@@ -7232,6 +7232,8 @@ describe("alate routes", () => {
 		alateStatus = 500;
 		alateBody = { error: "boom" };
 		try {
+			// OTTR-1354: provisioning reuses a probe younger than 30 s; a config save drops it.
+			await post("/api/alate", { url: alateUrl, key: "alate_secret" });
 			const res = await get("/api/provisioning");
 			expect(res.status).toBe(200);
 			const body = (await res.json()) as { server: { health: unknown } };
@@ -7245,6 +7247,7 @@ describe("alate routes", () => {
 		const prev = alateBody;
 		alateBody = { version: 7, pending: "yes", update: "x" };
 		try {
+			await post("/api/alate", { url: alateUrl, key: "alate_secret" });
 			const res = await get("/api/provisioning");
 			expect(res.status).toBe(200);
 			const body = (await res.json()) as { server: { health: unknown } };
@@ -7258,6 +7261,91 @@ describe("alate routes", () => {
 		} finally {
 			alateBody = prev;
 		}
+	});
+
+	// OTTR-1354: a slow or hung alate must not hold the board's read views. The fake
+	// alate counts its /health requests; `delay` null hangs /health forever.
+	const withHealthFake = async (
+		delay: number | null,
+		run: (fake: { hits: number }) => Promise<void>,
+	) => {
+		const fake = { hits: 0 };
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: async (req) => {
+				if (new URL(req.url).pathname !== "/health") return Response.json({});
+				fake.hits++;
+				if (delay === null) return new Promise<Response>(() => {});
+				// A real delay: the probe crosses a real socket, so only wall-clock time keeps
+				// the first probe open while the concurrent caller arrives.
+				if (delay > 0) await Bun.sleep(delay);
+				return Response.json({ version: "9.9.9" });
+			},
+		});
+		try {
+			// The save also drops the cached probe of the earlier tests.
+			await post("/api/alate", {
+				url: `http://127.0.0.1:${server.port}`,
+				key: "alate_secret",
+			});
+			await run(fake);
+		} finally {
+			server.stop(true);
+			await post("/api/alate", { url: alateUrl, key: "alate_secret" });
+		}
+	};
+	type ProvHealth = { server: { health: unknown } };
+
+	test("a hung alate /health never holds GET /api/state", async () => {
+		await withHealthFake(null, async (fake) => {
+			const t0 = performance.now();
+			let provMs: number | null = null;
+			const prov = get("/api/provisioning").then((res) => {
+				provMs = performance.now() - t0;
+				return res;
+			});
+			const state = await get("/api/state");
+			const stateMs = performance.now() - t0;
+			expect(state.status).toBe(200);
+			expect(stateMs).toBeLessThan(1000);
+			expect(provMs).toBeNull(); // provisioning still waits on the alate timeout
+			const res = await prov;
+			expect(res.status).toBe(200);
+			expect(((await res.json()) as ProvHealth).server.health).toEqual({
+				state: "down",
+			});
+			expect(provMs!).toBeGreaterThan(stateMs);
+			expect(fake.hits).toBe(1);
+		});
+	}, 15_000);
+
+	test("concurrent GET /api/provisioning calls share one alate /health probe", async () => {
+		await withHealthFake(300, async (fake) => {
+			const [a, b] = await Promise.all([
+				get("/api/provisioning"),
+				get("/api/provisioning"),
+			]);
+			for (const res of [a, b])
+				expect(((await res.json()) as ProvHealth).server.health).toMatchObject({
+					state: "ok",
+					version: "9.9.9",
+				});
+			expect(fake.hits).toBe(1);
+		});
+	});
+
+	test("a second GET /api/provisioning within the TTL reuses the last probe", async () => {
+		await withHealthFake(0, async (fake) => {
+			const first = await get("/api/provisioning");
+			expect(fake.hits).toBe(1);
+			const second = await get("/api/provisioning");
+			expect(await second.json()).toEqual(await first.json());
+			expect(fake.hits).toBe(1);
+			// The live proxy route still probes alate.
+			expect((await get("/api/alate/health")).status).toBe(200);
+			expect(fake.hits).toBe(2);
+		});
 	});
 });
 

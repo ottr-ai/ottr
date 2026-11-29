@@ -3473,8 +3473,31 @@ export function createTurnLoop(
 			prMode: settings.prMode === true,
 			crossDeps: (did) => findDep(did, depProjects, ownDeps),
 		});
+		// Read after the task snapshot, and only when a card can start: an extra await
+		// before listTasks would move which writes this pass sees.
+		const boardCheckId =
+			runnable.length > 0 ? await e.store.boardCheckId() : null;
 		for (const t of runnable) {
 			if (cap !== null && active() >= cap) return true;
+			// OTTR-1354: a held start gate refuses the claim anyway. Skip the claim's
+			// board-wide reads, or every pass pays them once per waiting card. The claim
+			// still runs when it has a new tmp reason to write on the card.
+			const gate = cardStartGate(
+				settings,
+				t,
+				boardCheckId,
+				`${e.store.name}/${t.id}`,
+			);
+			if (gate.holds) {
+				const reason = startGateTmpReason(
+					settings,
+					t,
+					gate.kind,
+					gate.retro,
+					gate.boardCheck,
+				);
+				if (reason === null || reason === t.needsReason) continue;
+			}
 			await dispatchTurn(e.store.name, t.id);
 		}
 		// The release command's process takes a cap slot too: do not overbook the tick.
@@ -4806,24 +4829,14 @@ export function createTurnLoop(
 								? !otherScout && pickLowPriority(tasks, options)?.id === id
 								: pickRunnable(tasks, options).some((t) => t.id === id);
 						if (!candidate) return { allow: false };
-						const kind: TurnKind =
-							current.stage === "merging" ? "merge" : "work";
-						const retro = isRetro(current);
-						const boardCheck = boardCheckId === id;
-						const vm = microVmTurn({
-							microVm: settings.microVm === true,
-							kind,
-							retro,
-							boardCheck,
-							task: current,
-						});
-						if (startGatesHold(vm, kind, retro, boardCheck, key)) {
+						const gate = cardStartGate(settings, current, boardCheckId, key);
+						if (gate.holds) {
 							const reason = startGateTmpReason(
 								settings,
 								current,
-								kind,
-								retro,
-								boardCheck,
+								gate.kind,
+								gate.retro,
+								gate.boardCheck,
 							);
 							return {
 								allow: false,
@@ -4832,7 +4845,7 @@ export function createTurnLoop(
 						}
 						preparing.add(key);
 						creditStopped.delete(key);
-						if (vm) {
+						if (gate.vm) {
 							claimedVm = true;
 							vmState.inflight += 1;
 						}
@@ -4885,6 +4898,34 @@ export function createTurnLoop(
 	): boolean {
 		if (vm) return vmStartGateHolds(key);
 		return poolStartGateHolds(kind, preRetro, preBoardCheck);
+	}
+
+	/** The claim's start-gate flags for one card, and whether the gate holds it. The
+	 * dispatch loop asks it before the claim too (OTTR-1354); the claim asks again. */
+	function cardStartGate(
+		settings: ProjectSettings,
+		task: Pick<Task, "id" | "kind" | "stage">,
+		boardCheckId: string | null,
+		key: string,
+	): {
+		kind: TurnKind;
+		retro: boolean;
+		boardCheck: boolean;
+		vm: boolean;
+		holds: boolean;
+	} {
+		const kind: TurnKind = task.stage === "merging" ? "merge" : "work";
+		const retro = isRetro(task);
+		const boardCheck = boardCheckId === task.id;
+		const vm = microVmTurn({
+			microVm: settings.microVm === true,
+			kind,
+			retro,
+			boardCheck,
+			task,
+		});
+		const holds = startGatesHold(vm, kind, retro, boardCheck, key);
+		return { kind, retro, boardCheck, vm, holds };
 	}
 
 	/** The microVM start gate: a down or unconfigured runner, a drain, or a full pool
@@ -4943,7 +4984,7 @@ export function createTurnLoop(
 	 * names the runner and its free space exactly like the bell notice. */
 	function startGateTmpReason(
 		settings: ProjectSettings,
-		task: Task,
+		task: Pick<Task, "kind" | "stage">,
 		kind: TurnKind,
 		preRetro: boolean,
 		preBoardCheck: boolean,

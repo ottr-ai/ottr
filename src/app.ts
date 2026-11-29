@@ -32,6 +32,7 @@ import { brotliCompress, gzip, gzipSync } from "node:zlib";
 import type { BunRequest, Serve, Server, ServerWebSocket } from "bun";
 import { generateVAPIDKeys, sendNotification, setVapidDetails } from "web-push";
 import {
+	type AlateHealthResult,
 	type AlateOut,
 	alateHealth,
 	alateRotateKey,
@@ -3886,6 +3887,54 @@ export async function createApp(deps: AppDeps) {
 	/** Epoch ms when the provider's current pending episode was first seen; cleared when it reports
 	 *  pending false. Health-check errors keep the last known value, so the advisory survives a blip. */
 	let alatePendingSince: number | null = null;
+	/** OTTR-1354: one shared alate /health probe at a time. A slow or hung alate made every
+	 *  caller wait its own 5 s timeout, and parallel callers each opened a probe. Keyed by
+	 *  the url, so a probe of an old url never answers for a new one. */
+	let alateHealthInflight: {
+		url: string;
+		probe: Promise<AlateHealthResult>;
+	} | null = null;
+	/** The last finished probe (ok or failed) with its epoch ms and url. */
+	let alateHealthLast: {
+		url: string;
+		at: number;
+		h: AlateHealthResult;
+	} | null = null;
+	/** A live probe: joins the in-flight one, else starts one; every answer refreshes alateHealthLast. */
+	function probeAlateHealth(): Promise<AlateHealthResult> {
+		const url = alate.url;
+		if (url === null) return alateHealth(alate);
+		if (alateHealthInflight?.url === url) return alateHealthInflight.probe;
+		const entry = {
+			url,
+			probe: alateHealth(alate)
+				.then((h) => {
+					// A config save in flight drops this entry: its answer may use the old key.
+					if (alateHealthInflight === entry)
+						alateHealthLast = { url, at: Date.now(), h };
+					return h;
+				})
+				.finally(() => {
+					if (alateHealthInflight === entry) alateHealthInflight = null;
+				}),
+		};
+		alateHealthInflight = entry;
+		return entry.probe;
+	}
+	/** Read-only views (GET /api/provisioning): the last probe when it is younger than 30 s,
+	 *  else the shared live probe. 30 s is half the UI's 60 s provisioning poll, so each poll
+	 *  still gets a fresh probe, while a burst of reads or parallel tabs costs one probe. A
+	 *  failed probe is kept as failed, so the view shows "down" exactly as a live probe would. */
+	function recentAlateHealth(): Promise<AlateHealthResult> {
+		const last = alateHealthLast;
+		if (
+			last !== null &&
+			last.url === alate.url &&
+			Date.now() - last.at < 30_000
+		)
+			return Promise.resolve(last.h);
+		return probeAlateHealth();
+	}
 	/** Last good upstream pull (U5); loaded once at boot, replaced only by a validated refresh. */
 	let updates: {
 		checkedAt: string;
@@ -4378,7 +4427,7 @@ export async function createApp(deps: AppDeps) {
 		error: string;
 		running?: true;
 	}> {
-		const h = await alateHealth(alate);
+		const h = await probeAlateHealth();
 		if (h.ok && h.body.running === true)
 			return {
 				ok: false,
@@ -4700,7 +4749,7 @@ export async function createApp(deps: AppDeps) {
 		if (alate.url === null) return;
 		// The health poll runs before the gates so the bell's pending-episode tracking keeps
 		// working on a busy board — when the provision gates below would defer the attempt.
-		const h = await alateHealth(alate);
+		const h = await probeAlateHealth();
 		if (h.ok) applyProvisionHealth(h);
 		// The health poll moves the bell's pending/error bookkeeping (applyProvisionHealth,
 		// and provisionGateBlocks' failed-probe record below): publish now, not on the sweep.
@@ -10373,7 +10422,7 @@ export async function createApp(deps: AppDeps) {
 	async function handleGETProvisioning(): Promise<Response> {
 		let server: ProvisioningResponse["server"] = null;
 		if (alate.url !== null) {
-			const h = await alateHealth(alate);
+			const h = await recentAlateHealth();
 			const upd = h.ok ? h.body.update : undefined;
 			server = {
 				url: alate.url,
@@ -11053,7 +11102,7 @@ export async function createApp(deps: AppDeps) {
 	}
 
 	async function handleGETAlateHealth(): Promise<Response> {
-		const h = await alateHealth(alate);
+		const h = await probeAlateHealth();
 		return h.ok ? json(h.body, 200) : json({ error: h.error }, h.status);
 	}
 
@@ -16227,6 +16276,9 @@ export async function createApp(deps: AppDeps) {
 		// kept-unreadable blob (ADR-0011).
 		if (patch.key === null && body.key !== undefined) clearSecret("alateKey");
 		alate = { ...alate, ...patch };
+		// A saved config gets a fresh probe on the next provisioning read, not the cached one.
+		alateHealthLast = null;
+		alateHealthInflight = null;
 		await saveConfig();
 		return json(alateView());
 	}
@@ -16495,7 +16547,7 @@ export async function createApp(deps: AppDeps) {
 	): Promise<{ path: string; cause: "plain" | "mount" } | null> {
 		const stored = folderSaveVerdict(path);
 		if (!stored) return null;
-		const h = await alateHealth(alate);
+		const h = await probeAlateHealth();
 		if (h.ok && h.body.git === true && h.body.writable === true) {
 			folderSaveVerdicts.delete(stored.path);
 			return null;

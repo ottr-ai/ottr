@@ -89,13 +89,13 @@ export async function noRedirectFetch(
 	return res;
 }
 
-/** GET <alate.url>/health shared by the proxy route and the U9 trigger. A redirect is an error, never a hop (internal call; a proxy bounce must name NO_PROXY). */
-export async function alateHealth(
-	alate: Alate,
-): Promise<
+/** The answer of alateHealth: the /health body, or the failure with its status. */
+export type AlateHealthResult =
 	| { ok: true; body: Record<string, unknown> }
-	| { ok: false; status: number; error: string }
-> {
+	| { ok: false; status: number; error: string };
+
+/** GET <alate.url>/health shared by the proxy route and the U9 trigger. A redirect is an error, never a hop (internal call; a proxy bounce must name NO_PROXY). */
+export async function alateHealth(alate: Alate): Promise<AlateHealthResult> {
 	if (alate.url === null)
 		return {
 			ok: false,
