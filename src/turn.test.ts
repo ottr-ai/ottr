@@ -14,6 +14,7 @@ import {
 	execFileSync,
 	execSync,
 	type SpawnOptions,
+	spawnSync,
 } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
@@ -142,7 +143,7 @@ import {
 	VM_BUSY_RETRY_MS,
 	writeVmFiles,
 } from "./turn.ts";
-import { projectTurnUid } from "./turnUid.ts";
+import { prepareRunWorkspace, projectTurnUid } from "./turnUid.ts";
 import type {
 	Outcome,
 	ProposalSummary,
@@ -8620,6 +8621,55 @@ describe("turn ci watch pinning", () => {
 			"Server push to origin failed: fatal: denied\norigin re-check failed: ssh: token refresh failed",
 		);
 		expect(pushes).toBe(1);
+	});
+
+	test("a fetch failure returned as a value fails the origin re-check closed (OTTR-1353)", async () => {
+		let pushes = 0;
+		const { store, loop, task } = await mergeDoneSetup({
+			serverMergePush: async () => {
+				pushes += 1;
+				return { status: "failed" as const, error: "fatal: denied" };
+			},
+			fetchOriginBranch: async () => "fatal: could not read from remote",
+			pushRetryDelayMs: 0,
+		});
+		await store.setSettings({
+			originUrl: "ssh://git.example.com/a/r.git",
+			maxParallel: 1,
+		});
+		await loop.runTurn(store.name, task.id);
+		const t = (await store.getTask(task.id))!;
+		expect(t.state).toBe("needs_you");
+		expect(t.needsReason).toBe(
+			"Server push to origin failed: fatal: denied\norigin re-check failed: fatal: could not read from remote",
+		);
+		expect(pushes).toBe(1);
+	});
+
+	test("a fetch failure returned as a value queues no recovery turn after a rejected push (OTTR-1353)", async () => {
+		let rebases = 0;
+		const { store, loop, task } = await mergeDoneSetup({
+			serverMergePush: async () => ({
+				status: "rejected" as const,
+				error: "! [rejected] main -> main (non-fast-forward)",
+			}),
+			fetchOriginBranch: async () => "fatal: could not read from remote",
+			rebaseTargetBranch: async () => {
+				rebases += 1;
+				return { ok: true as const, tip: "rebased" };
+			},
+		});
+		await store.setSettings({
+			originUrl: "ssh://git.example.com/a/r.git",
+			maxParallel: 1,
+		});
+		await loop.runTurn(store.name, task.id);
+		const t = (await store.getTask(task.id))!;
+		expect(t.stage).toBe("merging");
+		expect(t.state).toBe("needs_you");
+		expect(t.pushRetries).toBe(0);
+		expect(t.pendingPrompt).toBeNull();
+		expect(rebases).toBe(0);
 	});
 
 	test("origin moved: the failed push does not retry", async () => {
@@ -39679,4 +39729,323 @@ describe("work turn main guard (own project)", () => {
 		expect((await store.getTask(work.id))!.state).toBe("needs_you");
 		expect(await store.getMainHoldTip()).toBe(foreign);
 	});
+});
+
+describe("rebase recovery turn writes only its worktree (OTTR-1353)", () => {
+	const isRootLinux = process.platform === "linux" && process.getuid?.() === 0;
+	if (!isRootLinux)
+		console.warn(
+			"skip: the second-uid rebase recovery test (OTTR-1353) needs a root runner on Linux to chown its fixture to the project uid",
+		);
+
+	const identity = {
+		GIT_AUTHOR_NAME: "Recovery Fixture",
+		GIT_AUTHOR_EMAIL: "recovery@example.invalid",
+		GIT_COMMITTER_NAME: "Recovery Fixture",
+		GIT_COMMITTER_EMAIL: "recovery@example.invalid",
+	};
+
+	/** The test's own git. Under a root runner it acts on uid-owned repos, so git's
+	 * ownership check is off for these fixture calls (the board's git() pins the same). */
+	function fixtureGit(cwd: string, args: string[]): string {
+		const r = Bun.spawnSync(
+			["git", "-c", "safe.directory=*", "-c", "commit.gpgsign=false", ...args],
+			{
+				cwd,
+				stdout: "pipe",
+				stderr: "pipe",
+				env: { ...fixtureGitEnv(), ...identity },
+			},
+		);
+		if (r.exitCode !== 0)
+			throw new Error(
+				`git ${args.join(" ")} in ${cwd}: ${r.stderr.toString()}`,
+			);
+		return r.stdout.toString().trim();
+	}
+
+	/** server.ts's targetSha read (rev-parse with the commit peeler, null when the ref
+	 * does not resolve), with the same ownership pin as fixtureGit. */
+	async function refTip(dir: string, ref: string): Promise<string | null> {
+		const r = Bun.spawnSync(
+			[
+				"git",
+				"-c",
+				"safe.directory=*",
+				"rev-parse",
+				"--verify",
+				"--quiet",
+				`${ref}^{commit}`,
+			],
+			{ cwd: dir, stdout: "pipe", stderr: "pipe", env: fixtureGitEnv() },
+		);
+		const out = r.stdout.toString().trim();
+		return r.exitCode === 0 && out !== "" ? out : null;
+	}
+
+	type Agent = { uid: number; gid: number } | null;
+
+	/** One command as the recovery agent: the project uid/gid, or the current user. */
+	function agentRun(
+		agent: Agent,
+		env: Record<string, string>,
+		cwd: string,
+		cmd: string,
+		args: string[],
+	): { status: number | null; out: string } {
+		const r = spawnSync(cmd, args, {
+			cwd,
+			env,
+			encoding: "utf8",
+			...(agent === null ? {} : { uid: agent.uid, gid: agent.gid }),
+		});
+		if (r.error) throw r.error;
+		return { status: r.status, out: `${r.stdout}${r.stderr}` };
+	}
+
+	type RecoveryFacts = {
+		main: string;
+		root: string;
+		cardTip: string;
+		agentEnv: Record<string, string>;
+	};
+
+	/** The whole recovery: a real bare origin, the main checkout (the store path), and
+	 * the card's real linked worktree at the path the turn derives (task.worktree). The
+	 * merge turn's push is rejected because origin moved with a conflicting commit, the
+	 * board's automatic rebase conflicts, and the recovery turn's agent rebases in its
+	 * worktree only. The server then moves local main to the worktree head and pushes.
+	 * `after` runs on the settled fixture before the cleanup. */
+	async function recoverySequence(
+		agent: Agent,
+		after?: (f: RecoveryFacts) => void,
+	): Promise<void> {
+		const root = mkdtempSync("/tmp/ottr-recovery-turn-");
+		// Every ancestor of the checkout stays traversable for a second uid.
+		chmodSync(root, 0o755);
+		const workspaceRoot = join(root, "workspace");
+		const main = join(workspaceRoot, "recovery");
+		const bare = join(root, "origin.git");
+		const other = join(root, "other");
+		const agentHome = join(root, "agent-home");
+		mkdirSync(main, { recursive: true });
+		chmodSync(workspaceRoot, 0o755);
+		mkdirSync(agentHome, { mode: 0o700 });
+		let opened: ProjectStore | null = null;
+		try {
+			const store = await ProjectStore.open(main);
+			opened = store;
+			fixtureGit(main, ["init", "-q", "-b", "main"]);
+			mkdirSync(join(main, "src"));
+			writeFileSync(join(main, "src", "conflict.txt"), "base\n");
+			writeFileSync(join(main, ".gitignore"), ".tasks/\n.worktrees/\n");
+			fixtureGit(main, ["add", "."]);
+			fixtureGit(main, ["commit", "-q", "-m", "base"]);
+			const base = fixtureGit(main, ["rev-parse", "HEAD"]);
+			fixtureGit(root, ["clone", "-q", "--bare", main, bare]);
+			fixtureGit(main, ["update-ref", "refs/remotes/origin/main", base]);
+			// Origin moves while the card merges: a conflicting commit from another clone.
+			fixtureGit(root, ["clone", "-q", bare, other]);
+			writeFileSync(join(other, "src", "conflict.txt"), "upstream\n");
+			fixtureGit(other, ["commit", "-q", "-am", "upstream work"]);
+			fixtureGit(other, ["push", "-q", "origin", "main"]);
+			const upstream = fixtureGit(other, ["rev-parse", "HEAD"]);
+
+			const task = await store.createTask("merge the conflicting card");
+			// The worktree path the turn reads back as the run location (loc.wt).
+			const wt = join(store.worktreesDir, task.id);
+			mkdirSync(store.worktreesDir, { recursive: true });
+			fixtureGit(main, ["worktree", "add", "-q", "-b", "ott/x", wt, base]);
+			writeFileSync(join(wt, "src", "conflict.txt"), "card\n");
+			fixtureGit(wt, ["commit", "-q", "-am", "card work"]);
+			const cardTip = fixtureGit(wt, ["rev-parse", "HEAD"]);
+			await store.updateTask(task.id, {
+				stage: "merging",
+				state: "queued",
+				branch: "ott/x",
+				worktree: wt,
+				base,
+			});
+			await store.setSettings({ originUrl: bare, maxParallel: 1 });
+			if (agent !== null) {
+				// The checkout as earlier turns left it: uid-owned, except src/, which the
+				// server's root git created.
+				execFileSync("chown", [
+					"-R",
+					`${agent.uid}:${agent.gid}`,
+					main,
+					agentHome,
+				]);
+				execFileSync("chown", ["-R", "0:0", join(main, "src")]);
+			}
+			const agentEnv: Record<string, string> = {
+				...fixtureGitEnv(),
+				...identity,
+				GIT_EDITOR: "true",
+				...(agent === null
+					? {}
+					: {
+							HOME: agentHome,
+							XDG_CONFIG_HOME: join(agentHome, ".config"),
+							GIT_CONFIG_GLOBAL: join(agentHome, ".gitconfig"),
+						}),
+			};
+			const mainSnapshot = async () => ({
+				tip: await refTip(main, "refs/heads/main"),
+				status: fixtureGit(main, [
+					"--no-optional-locks",
+					"status",
+					"--porcelain",
+				]),
+				file: readFileSync(join(main, "src", "conflict.txt"), "utf8"),
+			});
+			const resolved = "upstream\ncard\n";
+
+			/** The recovery agent as the prompt directs it: rebase the card branch onto
+			 * origin/main in the worktree, resolve keeping both intents, never touch the
+			 * main checkout. */
+			const recoveryAgent = async (cwd: string): Promise<void> => {
+				expect(cwd).toBe(wt);
+				const before = await mainSnapshot();
+				const rebase = agentRun(agent, agentEnv, wt, "git", [
+					"rebase",
+					"origin/main",
+				]);
+				expect(rebase.status).not.toBe(0);
+				expect(rebase.out).toContain("CONFLICT");
+				const write = agentRun(agent, agentEnv, wt, "sh", [
+					"-c",
+					`printf 'upstream\\ncard\\n' > src/conflict.txt`,
+				]);
+				expect(write).toEqual({ status: 0, out: "" });
+				for (const args of [
+					["add", "src/conflict.txt"],
+					["-c", "core.editor=true", "rebase", "--continue"],
+				]) {
+					const r = agentRun(agent, agentEnv, wt, "git", args);
+					if (r.status !== 0)
+						throw new Error(`agent git ${args.join(" ")}: ${r.out}`);
+				}
+				expect(await mainSnapshot()).toEqual(before);
+			};
+
+			const record = baseRecord();
+			const project = fakeProject(store);
+			project.target = "origin/main";
+			let agentError: unknown = null;
+			const loop = holdFollowUps(
+				new Map([[store.name, project]]),
+				fakeOps(record, {
+					holdFollowUps: true,
+					checkedOutBranch: realCheckedOutBranch,
+					resetBranchTo: realResetBranchTo,
+					targetContains: realTargetContains,
+					targetSha: refTip,
+					isIntegrated: async () => true,
+					serverMergePush: realServerMergePush,
+					fetchOriginBranch: realFetchOriginBranch,
+					rebaseTargetBranch: realRebaseTargetBranch,
+					startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+						record.runs.push(o);
+						await o.onSession?.("sess-1");
+						// The per-run handoff the local launcher makes (OTTR-994): the run's
+						// worktree and the project's .git become the uid's; src/ stays root's.
+						if (agent !== null)
+							prepareRunWorkspace(o.cwd, agent, workspaceRoot, store.name);
+						if (record.runs.length === 2)
+							await recoveryAgent(o.cwd).catch((err: unknown) => {
+								agentError = err;
+							});
+						return {
+							pid: 4242,
+							done: Promise.resolve(
+								runResult({
+									outcome: {
+										status: "integrated",
+										summary: "rebased and merged",
+									} satisfies Outcome,
+								}),
+							),
+							kill: async () => {},
+						};
+					},
+				}),
+			);
+
+			// Turn 1: the merge turn. The server fast-forwards local main to the card,
+			// the push is rejected, and the automatic rebase onto the fetched tip conflicts.
+			await loop.runTurn(store.name, task.id);
+			const queued = (await store.getTask(task.id))!;
+			expect(queued.needsReason).toBeNull();
+			expect(queued.stage).toBe("merging");
+			expect(queued.state).toBe("queued");
+			expect(queued.pushRetries).toBe(1);
+			expect(queued.pendingPrompt).toContain(
+				"In your worktree, rebase this card's branch onto origin/main",
+			);
+			expect(queued.pendingPrompt).toContain(
+				"Do not run git in the main checkout",
+			);
+			// The board's receipt: its own fast-forward, which the conflicted rebase kept.
+			expect(queued.mainBase).toBe(cardTip);
+			expect(await refTip(main, "refs/heads/main")).toBe(cardTip);
+			expect(await refTip(main, "refs/remotes/origin/main")).toBe(upstream);
+
+			// Turn 2: the recovery turn. The agent rebases in its worktree; the server
+			// moves local main from the receipt to the worktree head and pushes.
+			await loop.runTurn(store.name, task.id);
+			if (agentError !== null) throw agentError;
+			expect(record.runs).toHaveLength(2);
+			expect(record.runs[1]!.cwd).toBe(wt);
+			const done = (await store.getTask(task.id))!;
+			expect(done.needsReason).toBeNull();
+			expect(done.stage).toBe("done");
+			const head = await refTip(wt, "HEAD");
+			expect(head).not.toBeNull();
+			expect(head).not.toBe(cardTip);
+			expect(fixtureGit(main, ["rev-parse", `${head}^`])).toBe(upstream);
+			expect(await refTip(main, "refs/heads/main")).toBe(head);
+			expect(await refTip(bare, "refs/heads/main")).toBe(head);
+			expect(readFileSync(join(main, "src", "conflict.txt"), "utf8")).toBe(
+				resolved,
+			);
+			after?.({ main, root, cardTip, agentEnv });
+		} finally {
+			await opened?.close();
+			rmSync(root, { recursive: true, force: true });
+		}
+	}
+
+	test("the recovery agent rebases in its worktree and the server moves main and pushes", async () => {
+		await recoverySequence(null);
+	}, 60_000);
+
+	test.skipIf(!isRootLinux)(
+		"under a root runner, a second-uid recovery agent never needs the root-owned main checkout dir (skips without a root runner)",
+		async () => {
+			const agent = projectTurnUid("recovery");
+			expect(agent.uid).not.toBe(0);
+			await recoverySequence(agent, ({ main, root, cardTip, agentEnv }) => {
+				expect(statSync(join(main, "src")).uid).toBe(0);
+				// Negative control: the same checkout, with main diverged from origin/main,
+				// so a rebase in it must rewrite src/. The uid cannot.
+				const copy = join(root, "workspace", "copy");
+				execFileSync("cp", ["-a", main, copy]);
+				fixtureGit(copy, ["reset", "-q", "--hard", cardTip]);
+				execFileSync("chown", [
+					"-R",
+					`${agent.uid}:${agent.gid}`,
+					join(copy, ".git"),
+				]);
+				expect(statSync(join(copy, "src")).uid).toBe(0);
+				const r = agentRun(agent, agentEnv, copy, "git", [
+					"rebase",
+					"origin/main",
+				]);
+				expect(r.status).not.toBe(0);
+				expect(r.out).toContain("Permission denied");
+			});
+		},
+		60_000,
+	);
 });

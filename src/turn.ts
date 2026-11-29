@@ -8471,6 +8471,20 @@ export function createTurnLoop(
 		}
 	}
 
+	/** fetchOriginBranch returns a failed fetch (or a pin refusal) as its result and throws
+	 * only on a spawn fault: both must fail closed, or "the server has fetched origin"
+	 * would rest on a stale origin ref (OTTR-1353). Null when the fetch landed. */
+	async function originFetchError(
+		st: TurnSettle,
+		branch: string,
+		originUrl: string,
+	): Promise<string | null> {
+		const error = await ops
+			.fetchOriginBranch(st.e.path, branch, originUrl)
+			.catch((err: unknown) => errmsg(err));
+		return error === null ? null : await withAuthHint(originUrl, error);
+	}
+
 	/** The merge push and the OTTR-510 automatic rebase retry push through the same helper.
 	 * `refused` stays null for every non-merge turn: only a merge settle pays for the hold-tip
 	 * read. */
@@ -9563,6 +9577,7 @@ export function createTurnLoop(
 	): Promise<void> {
 		st.postMergeBase = await mainTipBeforePush(st);
 		let p = await serverPush(st);
+				? { replaceTip: st.task.mainBase }
 		let authLogged = false;
 		for (let attempt = 1; ; attempt++) {
 			if (p.status === "skipped") break;
@@ -9722,12 +9737,7 @@ export function createTurnLoop(
 			return false;
 		}
 		const originUrl = st.header.settings.originUrl;
-		const fetchError = await ops
-			.fetchOriginBranch(st.e.path, branch, originUrl)
-			.then(() => null)
-			.catch(
-				async (err: unknown) => await withAuthHint(originUrl, errmsg(err)),
-			);
+		const fetchError = await originFetchError(st, branch, originUrl);
 		if (fetchError !== null) {
 			// The re-check's own reason (a network error, a token-refresh failure)
 			// rides the park reason; the retry stays off without a proven origin tip.
@@ -10217,16 +10227,7 @@ export function createTurnLoop(
 		const fetchError =
 			st.header.settings.originUrl === null
 				? "no pinned origin URL to fetch the moved tip from"
-				: await ops
-						.fetchOriginBranch(st.e.path, branch, st.header.settings.originUrl)
-						.then(() => null)
-						.catch(
-							async (err: unknown) =>
-								await withAuthHint(
-									st.header.settings.originUrl ?? "",
-									errmsg(err),
-								),
-						);
+				: await originFetchError(st, branch, st.header.settings.originUrl);
 		if (fetchError !== null)
 			return {
 				stage: "merging",
@@ -10278,16 +10279,7 @@ export function createTurnLoop(
 		const refetchError =
 			st.header.settings.originUrl === null
 				? "no pinned origin URL to fetch the moved tip from"
-				: await ops
-						.fetchOriginBranch(st.e.path, branch, st.header.settings.originUrl)
-						.then(() => null)
-						.catch(
-							async (err: unknown) =>
-								await withAuthHint(
-									st.header.settings.originUrl ?? "",
-									errmsg(err),
-								),
-						);
+				: await originFetchError(st, branch, st.header.settings.originUrl);
 		if (refetchError !== null) {
 			await st.log(
 				`! origin re-fetch before the recovery turn failed: ${refetchError}`,
