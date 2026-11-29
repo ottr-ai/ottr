@@ -176,6 +176,11 @@ export async function buildRedactedStore(
 	const providers = new Set<string>();
 	const out = new Database(outPath);
 	try {
+		// One transaction for the whole build: every autocommit statement
+		// would fsync separately, and the artifact is written once and packed
+		// once, so per-statement durability buys nothing. A failed statement
+		// rolls back at close, so no half-built copy survives.
+		out.exec("BEGIN");
 		out.exec(
 			"CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, disabled_cause TEXT, identity_key TEXT, created_at INTEGER, updated_at INTEGER)",
 		);
@@ -209,6 +214,7 @@ export async function buildRedactedStore(
 				],
 			);
 		}
+		out.exec("COMMIT");
 	} finally {
 		// Close before returning: the copy is one single file (no -wal residue),
 		// which is exactly what the payload tar packs.
