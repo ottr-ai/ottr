@@ -214,6 +214,11 @@ Root never creates, chowns, or chmods through nested uid-mutable paths.
 Setup rejects foreign symlinks at required private paths instead of a write through their targets.
 Setup errors reach the caller before omp starts.
 
+Root Linux merge turns use `prepareMergeHome` for a separate protected configuration view.
+Each named omp startup path links to uid-owned state in that view.
+Top-level caches and sessions stay separate from agent caches and sessions.
+The view excludes shared outbox contents.
+
 Root's runtime directories need no shared write access. They can keep `0755`
 or `0700`, with `0700` on `.omp/run` and `.omp/run/daemons`.
 After deployment, the operator restores these modes if the interim repair
@@ -470,6 +475,9 @@ Other local agent kinds retain their current identity.
   The recovery directories remain private to the project uid.
 - Overlapping migrations preserve both versions and start both clients without duplicate recovery files.
 - A real peer archives a symlink after the directory read. The first setup still completes.
+- A real merge-home test writes all omp startup paths through a read-only view as a non-root uid.
+  Top-level and agent cache/session files retain different bytes.
+  The view imports no shared outbox entries.
 - After deployment, check each worker that receives the test turns.
   If the interim repair remains, restore root ownership on all seven repaired directories listed above.
   Restore `0700` on `/root/.omp/run` and `/root/.omp/run/daemons`.

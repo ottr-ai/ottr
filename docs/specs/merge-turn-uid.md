@@ -7,6 +7,7 @@ A merge turn stays on the board host, as ADR 0002 requires. On Linux, a root boa
 The agent uses a fresh configuration view from the board's trusted home or its pinned layer. The board owns the view. The project uid cannot change its code-bearing files or directories. Merge agents never reuse a worker turn home or a project layer copy.
 
 The project uid owns the merge agent's cache, scratch, and operational state. These writable paths do not supply configuration, plugins, extensions, skills, or Git configuration. The board retains its own uid for Git integration and push operations.
+All omp startup paths follow [the runtime path contract](worker-turn-uid-isolation.md#private-omp-startup-paths-ottr-1339).
 
 A non-root development board retains its current process identity. Worker and microVM routes keep their current behavior. Other local agent kinds keep their current behavior.
 

@@ -43,13 +43,27 @@ const DATABASES = [
 const AGENT_STATE = [
 	"sessions",
 	"blobs",
+	"hindsight-outbox",
 	"predict",
 	"cache",
 	"memories",
 	"terminal-sessions",
 	"custom-session-files",
 ];
-const ROOT_STATE = ["logs", "oauth", "run", "reports", "update", "security"];
+// Top-level caches and sessions must not share agent state.
+const ROOT_STATE = [
+	["logs", "logs"],
+	["oauth", "oauth"],
+	["run", "run"],
+	["reports", "reports"],
+	["update", "update"],
+	["security", "security"],
+	["cache", "root-cache"],
+	["sessions", "root-sessions"],
+	["puppeteer", "puppeteer"],
+	["natives", "natives"],
+	["webcache", "webcache"],
+] as const;
 const ROOT_DATABASES = ["stats.db", "autoqa.db"];
 
 /** A private board source cannot import a worker-owned link or writable code. */
@@ -183,7 +197,7 @@ export function prepareMergeHome(
 			skip.add(join(agent, name + suffix));
 	}
 	for (const name of AGENT_STATE) skip.add(join(agent, name));
-	for (const name of ROOT_STATE) skip.add(join(home, ".omp", name));
+	for (const [name] of ROOT_STATE) skip.add(join(home, ".omp", name));
 	for (const name of ROOT_DATABASES)
 		for (const suffix of ["", "-wal", "-shm", "-journal"])
 			skip.add(join(home, ".omp", name + suffix));
@@ -242,8 +256,8 @@ export function prepareMergeHome(
 	}
 	for (const name of AGENT_STATE)
 		symlinkSync(stateDir(name), join(agent, name));
-	for (const name of ROOT_STATE)
-		symlinkSync(stateDir(name), join(home, ".omp", name));
+	for (const [name, stateName] of ROOT_STATE)
+		symlinkSync(stateDir(stateName), join(home, ".omp", name));
 	symlinkSync(stateDir("android-sdk"), join(home, "android-sdk"));
 	symlinkSync(stateDir("android"), join(home, ".android"));
 	symlinkSync(stateDir("gradle"), join(home, ".gradle"));
