@@ -66,6 +66,7 @@ import {
 	parseToolsJson,
 	type ToolEntry,
 } from "./tools.ts";
+import { probeTurnHome } from "./turnHomeProbe.ts";
 import {
 	applyTurnGitEnv,
 	applyTurnHomeEnv,
@@ -803,6 +804,17 @@ export function serveWorker(opts: {
 		};
 		let child: ChildProcess;
 		try {
+			if (ids !== null) {
+				const faults = probeTurnHome(body.cwd, env, ids);
+				if (faults.length > 0) {
+					release();
+					removeScratch();
+					return new Response(
+						`${JSON.stringify({ [WORKER_DONE]: { exitCode: 1, stderrTail: `${faults.join("\n")}\n` } })}\n`,
+						{ headers: { "content-type": "text/plain; charset=utf-8" } },
+					);
+				}
+			}
 			child = spawn(opts.ompPath ?? "omp", body.argv, {
 				cwd: body.cwd,
 				env,

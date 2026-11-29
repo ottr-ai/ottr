@@ -3447,10 +3447,11 @@ if (process.env.HANDSHAKE_URL) {
 			},
 		});
 		expect(res.status).toBe(200);
-		const dumped = JSON.parse((await readLines(res))[0] ?? "") as Record<
-			string,
-			string | undefined
-		>;
+		const envLine = (await readLines(res)).find((line) =>
+			line.startsWith('{"GIT_CONFIG_GLOBAL":'),
+		);
+		expect(envLine).toBeDefined();
+		const dumped = JSON.parse(envLine!) as Record<string, string | undefined>;
 		const gitconfig = join(homesRoot, "git-env-proj", "ottr", "gitconfig");
 		expect(dumped.GIT_CONFIG_GLOBAL).toBe(gitconfig);
 		expect(dumped.A_NAME).toBeUndefined();

@@ -879,6 +879,13 @@ Setup errors reach the caller before omp starts.
 Root never creates, chowns, or chmods through uid-mutable paths below these homes.
 Root confines its work to protected paths and descriptor-anchored operations.
 
+After workspace setup, the classic worker probes the turn home as the project uid and gid, with the final environment and cwd.
+It creates and deletes one temporary file in the agent's `blobs` directory.
+One Git process resolves the author identity and config, then the probe reads the explicit ignore file.
+On a fault, the worker releases its layer-copy marker and refuses to start omp.
+The failure sentinel preserves every check, quoted path, and errno without the HTTP error limit, or the Git exit status when no errno applies.
+The probe makes no repairs.
+
 The daemon also closes the project's dirs on the shared volumes: the project
 dir under `/workspace` and the whole `/data/<project>` tree get the project
 uid and mode `0700`, and the run's cwd plus the project's git dir
