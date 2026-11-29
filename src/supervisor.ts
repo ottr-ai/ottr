@@ -3914,6 +3914,208 @@ export function createSupervisor(
 		);
 	}
 
+	/** Records one main checkout notice (OTTR-1365) unless the same project, kind and text
+	 * is already in the ring; drops entries past the 24 h TTL and keeps the newest 20. */
+	function mainNotice(project: string, kind: string, text: string): void {
+		const now = ops.now();
+		pruneMainNotices(now);
+		const key = `${project}|${kind}|${text}`;
+		if (mainNotices.some((n) => n.key === key)) return;
+		while (mainNotices.length >= MAIN_NOTICE_MAX) mainNotices.shift();
+		mainNotices.push({ at: now, key, text });
+	}
+
+	function pruneMainNotices(now: number): void {
+		while (
+			mainNotices.length > 0 &&
+			now - (mainNotices[0]?.at ?? now) > MAIN_NOTICE_TTL_MS
+		)
+			mainNotices.shift();
+	}
+
+	/** Why an operation state that appeared at `since` must stay; null when it is a
+	 * leftover: older than MAIN_OP_STALE_MS and no live turn of the project started before
+	 * it. A live card's start is its newest open turn row; a card with no open row yet
+	 * (prepare runs before startTurn writes it) counts from its last row write, which is
+	 * at or before the spawn. */
+	async function mainOpKeep(
+		e: SupervisorEntry,
+		tasks: readonly ListedTask[],
+		since: number,
+	): Promise<string | null> {
+		const now = ops.now();
+		if (now - since < MAIN_OP_STALE_MS) return "it is younger than 2 minutes";
+		const live = tasks.filter(
+			(t) =>
+				t.cancelledAt === null &&
+				(t.state === "running" || t.state === "preparing"),
+		);
+		if (live.length === 0) return null;
+		const open = (await e.store.openOrRecentTurns(now)).filter(
+			(r) => r.endedAt === null,
+		);
+		for (const t of live) {
+			const rows = open.filter((r) => r.taskId === t.id);
+			const start =
+				rows.length > 0
+					? Math.max(...rows.map((r) => r.startedAt))
+					: t.updatedAt;
+			if (start <= since)
+				return `the turn of ${t.id} started before it and still runs`;
+		}
+		return null;
+	}
+
+	async function mainOperation(
+		e: SupervisorEntry,
+		mc: MainCheckoutOps,
+		tasks: readonly ListedTask[],
+		f: Extract<MainFinding, { kind: "operation" }>,
+	): Promise<void> {
+		const text = describeFinding(e.name, f);
+		const keep = await mainOpKeep(e, tasks, f.since);
+		if (keep !== null) {
+			mainNotice(
+				e.name,
+				f.kind,
+				withNote(text, `The supervisor did not abort it: ${keep}.`),
+			);
+			return;
+		}
+		const err = await mc.abort(e.path, f.op).catch((x: unknown) => errmsg(x));
+		if (err === null)
+			mainNotice(
+				e.name,
+				"repaired-operation",
+				`repaired: ${withNote(text, `The supervisor ran git ${f.op} --abort (${f.file}).`)}`,
+			);
+		else
+			mainNotice(
+				e.name,
+				f.kind,
+				withNote(text, `The supervisor abort failed: ${err}`),
+			);
+	}
+
+	/** Why an ahead main must not be pushed; null when every push condition of the spec
+	 * holds: no merge turn runs or prepares, no main-hold latch, and the tip is the merge
+	 * receipt (mainBase) of a done or merging card. */
+	async function mainAheadKeep(
+		e: SupervisorEntry,
+		mc: MainCheckoutOps,
+		tasks: readonly ListedTask[],
+		local: string,
+	): Promise<string | null> {
+		const merge = tasks.find(
+			(t) =>
+				t.stage === "merging" &&
+				t.cancelledAt === null &&
+				(t.state === "running" || t.state === "preparing"),
+		);
+		if (merge !== undefined) return `the merge turn of ${merge.id} runs`;
+		// Any latched tip holds: the latch covers the tip itself and every descendant of it,
+		// and the board clears it once main is resolved (work-turn-main-guard.md).
+		const hold = await mc.mainHoldTip(e.store);
+		if (hold !== null) return `the main-hold latch holds ${hold}`;
+		const receipt = tasks.some(
+			(t) =>
+				(t.stage === "done" || t.stage === "merging") && t.mainBase === local,
+		);
+		if (!receipt)
+			return "no done or merging card has this tip as its merge receipt (mainBase)";
+		return null;
+	}
+
+	async function mainAhead(
+		e: SupervisorEntry,
+		mc: MainCheckoutOps,
+		tasks: readonly ListedTask[],
+		f: Extract<MainFinding, { kind: "ahead" }>,
+	): Promise<void> {
+		const text = describeFinding(e.name, f);
+		const keep = await mainAheadKeep(e, mc, tasks, f.local);
+		if (keep !== null) {
+			mainNotice(
+				e.name,
+				f.kind,
+				withNote(text, `The supervisor did not push: ${keep}.`),
+			);
+			return;
+		}
+		const r = await mc
+			.push(e)
+			.catch((x: unknown) => ({ status: "failed", error: errmsg(x) }));
+		if (r.status === "pushed") {
+			mainNotice(
+				e.name,
+				"repaired-ahead",
+				`repaired: ${withNote(text, `The supervisor pushed ${f.local} to origin.`)}`,
+			);
+			// The push frees merges a rejected server push held (mainUnpushed).
+			await ops.schedule();
+			return;
+		}
+		mainNotice(
+			e.name,
+			f.kind,
+			withNote(
+				text,
+				`The supervisor push ended ${r.status}${r.error === undefined ? "" : `: ${r.error}`}`,
+			),
+		);
+	}
+
+	/** Wrong owners (uid 0 board only): one repair for every drifted path, one notice. */
+	function mainOwners(e: SupervisorEntry, mc: MainCheckoutOps): void {
+		let drift: LayoutDrift[];
+		let fixed: number;
+		try {
+			drift = mc.ownerDrift(e.name, e.path);
+		} catch (err) {
+			mainNotice(e.name, "error", describeFinding(e.name, mainError(err)));
+			return;
+		}
+		const first = drift[0];
+		if (first === undefined) return;
+		const text = describeFinding(e.name, { kind: "owner", ...first });
+		try {
+			fixed = mc.fixOwners(e.name, e.path);
+		} catch (err) {
+			mainNotice(
+				e.name,
+				"owner",
+				withNote(text, `The owner repair failed: ${errmsg(err)}`),
+			);
+			return;
+		}
+		mainNotice(
+			e.name,
+			"repaired-owner",
+			`repaired: ${withNote(text, `The supervisor set the layout owner of ${fixed} path${fixed === 1 ? "" : "s"}, first ${first.path}.`)}`,
+		);
+	}
+
+	/** OTTR-1365: finds and repairs a blocked main checkout (docs/specs/main-checkout-guard.md
+	 * section 2). Reads the tasks fresh: the push guard must see a merge that started
+	 * during the earlier passes of this tick. */
+	async function mainCheckoutPass(e: SupervisorEntry): Promise<void> {
+		const mc = ops.mainCheckout;
+		if (mc === undefined || e.gitless === true) return;
+		if (e.target === null || !e.target.startsWith("origin/")) return;
+		const branch = e.target.slice("origin/".length);
+		const tasks = await e.store.listTasks();
+		const findings = await mc
+			.inspect(e.path, branch)
+			.catch((err: unknown) => [mainError(err)]);
+		for (const f of findings) {
+			if (f.kind === "operation") await mainOperation(e, mc, tasks, f);
+			else if (f.kind === "ahead") await mainAhead(e, mc, tasks, f);
+			// Diverged, dirty, owner (from inspect) and git errors: a notice, never a push.
+			else mainNotice(e.name, f.kind, describeFinding(e.name, f));
+		}
+		mainOwners(e, mc);
+	}
+
 	/** All per-project passes in order. A manual kick from a forwarded GitHub event runs only
 	 * the matching project; a pass throw is one console.error, not a tick abort. */
 	async function projectPasses(

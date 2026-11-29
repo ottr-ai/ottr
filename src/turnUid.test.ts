@@ -2141,6 +2141,323 @@ rootTest(
 	},
 );
 
+describe("main checkout guard layout (OTTR-1365)", () => {
+	test("layoutRole classifies paths relative to the project dir", () => {
+		const table: [string, string][] = [
+			["", "closed"],
+			[".worktrees", "closed"],
+			[".worktrees/c1/src/a.ts", "turn"],
+			[".git", "closed"],
+			[".git/refs", "sticky"],
+			[".git/logs", "sticky"],
+			[".git/logs/refs", "sticky"],
+			[".git/refs/heads", "closed"],
+			[".git/logs/refs/heads", "closed"],
+			[".git/refs/heads/main", "server"],
+			[".git/refs/heads/ott", "turn"],
+			[".git/refs/heads/ott/x", "turn"],
+			[".git/refs/heads/ottx", "server"],
+			[".git/logs/refs/heads/ott/x", "turn"],
+			[".git/refs/remotes/origin/main", "turn"],
+			[".git/logs/refs/remotes/origin/main", "turn"],
+			[".git/refs/tags/v1", "server"],
+			[".git/refs/stash", "server"],
+			[".git/objects/ab", "turn"],
+			[".git/objects", "turn"],
+			[".git/lfs/objects/x", "turn"],
+			[".git/rr-cache/x", "turn"],
+			[".git/worktrees/x/logs/HEAD", "turn"],
+			[".git/HEAD", "server"],
+			[".git/config", "server"],
+			[".git/index", "server"],
+			[".git/packed-refs", "server"],
+			[".git/logs/HEAD", "server"],
+			[".git/hooks/pre-commit", "server"],
+			[`.git/${MAIN_PROTECTED_MARKER}`, "server"],
+			["src/a.ts", "server"],
+			["objects/ab", "server"],
+			["constructor", "server"],
+		];
+		for (const [rel, role] of table)
+			expect([rel, layoutRole(rel)]).toEqual([rel, role]);
+	});
+
+	(isRoot ? test.skip : test)(
+		"layoutOwnerDrift returns [] when not root",
+		() => {
+			const dir = freshDir("drift-nonroot");
+			mkdirSync(join(dir, ".git", "refs", "heads"), { recursive: true });
+			writeFileSync(join(dir, ".git", "HEAD"), "ref: refs/heads/main\n");
+			// This uid owns everything, which is drift under either layout for any
+			// turn uid; a non-root caller still reports nothing.
+			expect(layoutOwnerDrift(dir, projectTurnUid("drift-nonroot"))).toEqual(
+				[],
+			);
+		},
+	);
+
+	/** Fixture git as this process's uid: explicit cwd and identity, never the
+	 * code under test. */
+	function fixtureGit(cwd: string, ...argv: string[]): string {
+		const r = Bun.spawnSync(
+			[
+				"git",
+				"-c",
+				"user.name=fixture",
+				"-c",
+				"user.email=fixture@localhost",
+				...argv,
+			],
+			{
+				cwd,
+				stdout: "pipe",
+				stderr: "pipe",
+				env: {
+					...fixtureGitEnv(),
+					GIT_CONFIG_GLOBAL: "/dev/null",
+					GIT_CONFIG_NOSYSTEM: "1",
+				},
+			},
+		);
+		if (r.exitCode !== 0)
+			throw new Error(`git ${argv.join(" ")} failed: ${r.stderr.toString()}`);
+		return r.stdout.toString().trim();
+	}
+
+	/** A command as the turn uid, the same setpriv drop the runtime tests use. */
+	function asTurn(
+		ids: TurnIdentity,
+		cwd: string,
+		argv: string[],
+	): { exitCode: number; stderr: string } {
+		const r = Bun.spawnSync(
+			[
+				"setpriv",
+				"--reuid",
+				String(ids.uid),
+				"--regid",
+				String(ids.gid),
+				"--clear-groups",
+				...argv,
+			],
+			{
+				cwd,
+				stdout: "pipe",
+				stderr: "pipe",
+				env: {
+					PATH: process.env.PATH ?? "/usr/bin:/bin",
+					HOME: "/nonexistent",
+					GIT_CONFIG_GLOBAL: "/dev/null",
+					GIT_CONFIG_NOSYSTEM: "1",
+				},
+			},
+		);
+		return { exitCode: r.exitCode, stderr: r.stderr.toString() };
+	}
+
+	/** The turn's git as a real turn runs it: no safe.directory, because the
+	 * pinned turn gitconfig sets none. In a card worktree git checks only the
+	 * worktree, its `.git` file and `.git/worktrees/<id>`, all uid-owned. */
+	function turnGit(ids: TurnIdentity, cwd: string, ...argv: string[]) {
+		return asTurn(ids, cwd, [
+			"git",
+			"-c",
+			"user.name=turn",
+			"-c",
+			"user.email=turn@localhost",
+			...argv,
+		]);
+	}
+
+	/** A turn's commit in the protected main checkout fails and main does not
+	 * move. Without safe.directory git's dubious-ownership check (root-owned
+	 * main) can refuse first, so a second try with the trust pin proves the
+	 * file layout refuses it too. */
+	function expectMainCommitRefused(
+		ids: TurnIdentity,
+		main: string,
+		tip: (ref: string) => string,
+	): void {
+		const before = tip("refs/heads/main");
+		const plain = turnGit(ids, main, "commit", "--allow-empty", "-m", "stray");
+		expect(plain.exitCode).not.toBe(0);
+		expect(tip("refs/heads/main")).toBe(before);
+		const trusted = turnGit(
+			ids,
+			main,
+			"-c",
+			"safe.directory=*",
+			"commit",
+			"--allow-empty",
+			"-m",
+			"stray",
+		);
+		expect(trusted.exitCode).not.toBe(0);
+		expect(trusted.stderr).toContain("Permission denied");
+		expect(tip("refs/heads/main")).toBe(before);
+	}
+
+	/** A real repo with a main branch and a linked worktree at .worktrees/c1
+	 * on ott/c1, under a cross-uid workspace root. */
+	function layoutFixture(project: string) {
+		const ws = freshDir(`layout-${project}`, true);
+		const main = join(ws, project);
+		mkdirSync(main);
+		fixtureGit(main, "init", "-b", "main");
+		writeFileSync(join(main, "f.txt"), "x\n");
+		fixtureGit(main, "add", "f.txt");
+		fixtureGit(main, "commit", "-m", "init");
+		const wt = join(main, ".worktrees", "c1");
+		fixtureGit(main, "worktree", "add", "-b", "ott/c1", wt);
+		const tip = (ref: string) => fixtureGit(main, "rev-parse", ref);
+		return { ws, main, wt, ids: projectTurnUid(project), tip };
+	}
+
+	rootTest(
+		"the turn uid commits on its card branch but cannot move main",
+		() => {
+			const f = layoutFixture("layout-proj");
+			chownTree(f.wt, f.ids);
+			protectMainCheckout(f.main, f.ids);
+			expect(statSync(join(f.main, ".git", MAIN_PROTECTED_MARKER)).uid).toBe(0);
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+			const mainTip = f.tip("refs/heads/main");
+			const cardTip = f.tip("refs/heads/ott/c1");
+
+			const commit = turnGit(
+				f.ids,
+				f.wt,
+				"commit",
+				"--allow-empty",
+				"-m",
+				"card",
+			);
+			expect(commit.exitCode).toBe(0);
+			expect(f.tip("refs/heads/ott/c1")).not.toBe(cardTip);
+
+			const update = turnGit(
+				f.ids,
+				f.wt,
+				"update-ref",
+				"refs/heads/main",
+				"HEAD",
+			);
+			expect(update.exitCode).not.toBe(0);
+			expect(update.stderr).toContain("refs/heads/main");
+			expect(f.tip("refs/heads/main")).toBe(mainTip);
+
+			expectMainCommitRefused(f.ids, f.main, f.tip);
+
+			expect(
+				asTurn(f.ids, f.main, ["sh", "-c", "printf y > f.txt"]).exitCode,
+			).not.toBe(0);
+			expect(
+				asTurn(f.ids, f.main, ["sh", "-c", "printf y > new.txt"]).exitCode,
+			).not.toBe(0);
+			expect(readFileSync(join(f.main, "f.txt"), "utf8")).toBe("x\n");
+			expect(existsSync(join(f.main, "new.txt"))).toBe(false);
+		},
+	);
+
+	rootTest(
+		"agent-data: a protected run refuses a commit on main, a main-writable run lifts it, the next run restores it",
+		() => {
+			const f = layoutFixture("agent-data");
+			const marker = join(f.main, ".git", MAIN_PROTECTED_MARKER);
+			const mainTip = f.tip("refs/heads/main");
+
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "agent-data");
+			expect(existsSync(marker)).toBe(true);
+			expectMainCommitRefused(f.ids, f.main, f.tip);
+			expect(f.tip("refs/heads/main")).toBe(mainTip);
+
+			prepareRunWorkspace(f.main, f.ids, f.ws, "agent-data");
+			expect(existsSync(marker)).toBe(false);
+			expect(
+				turnGit(f.ids, f.main, "commit", "--allow-empty", "-m", "interview")
+					.exitCode,
+			).toBe(0);
+			const movedTip = f.tip("refs/heads/main");
+			expect(movedTip).not.toBe(mainTip);
+
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "agent-data");
+			expect(statSync(marker).uid).toBe(0);
+			// The working tree the main-writable run handed over is root's again.
+			expect(statSync(join(f.main, "f.txt")).uid).toBe(0);
+			expectMainCommitRefused(f.ids, f.main, f.tip);
+			expect(f.tip("refs/heads/main")).toBe(movedTip);
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+		},
+	);
+
+	rootTest(
+		"a main-writable worktree run (push-retry rebase) hands the main checkout back to the uid",
+		() => {
+			const f = layoutFixture("rebase-proj");
+			const marker = join(f.main, ".git", MAIN_PROTECTED_MARKER);
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "rebase-proj");
+			expect(statSync(join(f.main, "f.txt")).uid).toBe(0);
+
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "rebase-proj", {
+				mainWritable: true,
+			});
+			expect(existsSync(marker)).toBe(false);
+			expect(statSync(f.main).uid).toBe(f.ids.uid);
+			expect(statSync(join(f.main, "f.txt")).uid).toBe(f.ids.uid);
+			expect(statSync(join(f.main, ".git", "HEAD")).uid).toBe(f.ids.uid);
+			const mainTip = f.tip("refs/heads/main");
+			expect(
+				turnGit(f.ids, f.main, "commit", "--allow-empty", "-m", "rebase")
+					.exitCode,
+			).toBe(0);
+			expect(f.tip("refs/heads/main")).not.toBe(mainTip);
+		},
+	);
+
+	rootTest(
+		"layoutOwnerDrift finds wrong owners and fixLayoutOwners sets the layout's",
+		() => {
+			const f = layoutFixture("drift-proj");
+			chownTree(f.wt, f.ids);
+			protectMainCheckout(f.main, f.ids);
+			// OTTR-1255: a root-owned file in a card gitdir blocks the card's commits.
+			const cardLog = join(f.main, ".git", "worktrees", "c1", "logs", "HEAD");
+			chownSync(cardLog, 0, 0);
+			// A turn-owned target ref in the protected layout.
+			const mainRef = join(f.main, ".git", "refs", "heads", "main");
+			chownSync(mainRef, f.ids.uid, f.ids.gid);
+			chmodSync(mainRef, 0o664);
+
+			const drift = layoutOwnerDrift(f.main, f.ids);
+			expect(drift).toContainEqual({ path: cardLog, uid: 0, want: f.ids.uid });
+			expect(drift).toContainEqual({ path: mainRef, uid: f.ids.uid, want: 0 });
+			expect(drift).toHaveLength(2);
+			expect(layoutOwnerDrift(f.main, f.ids, 1)).toHaveLength(1);
+
+			expect(fixLayoutOwners(f.main, f.ids)).toBe(2);
+			expect(statSync(cardLog).uid).toBe(f.ids.uid);
+			expect(statSync(mainRef).uid).toBe(0);
+			// A path made root's loses group write like the layout's server parts.
+			expect(statSync(mainRef).mode & 0o022).toBe(0);
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+			expect(fixLayoutOwners(f.main, f.ids)).toBe(0);
+		},
+	);
+
+	rootTest(
+		"protectMainCheckout refuses a planted symlink for a sticky dir",
+		() => {
+			const f = layoutFixture("plant-logs");
+			const outside = freshDir("plant-logs-outside");
+			rmSync(join(f.main, ".git", "logs"), { recursive: true });
+			symlinkSync(outside, join(f.main, ".git", "logs"));
+			expect(() => protectMainCheckout(f.main, f.ids)).toThrow(/planted/);
+			expect(statSync(outside).uid).not.toBe(f.ids.uid);
+			expect(readdirSync(outside)).toEqual([]);
+		},
+	);
+});
+
 rootTest("chownTree leaves symlink targets untouched", () => {
 	const tree = freshDir("chown-tree");
 	const target = freshDir("chown-outside");

@@ -1,0 +1,363 @@
+/**
+ * OTTR-1365: read-only inspection of a project's main checkout and git's own abort of an
+ * operation left in it (docs/specs/main-checkout-guard.md). The supervisor tick and the board
+ * report read the findings; only the supervisor repairs, and only the safe cases.
+ */
+import {
+	cpSync,
+	existsSync,
+	lstatSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+} from "node:fs";
+import path from "node:path";
+import {
+	abortRealRebase,
+	type GitResult,
+	git,
+	openGitStub,
+	sealedGit,
+	writeRepoHead,
+} from "./worktree.ts";
+
+export type MainOp = "merge" | "cherry-pick" | "revert" | "rebase";
+
+export type MainFinding =
+	| { kind: "operation"; op: MainOp; file: string; since: number }
+	| {
+			kind: "ahead";
+			branch: string;
+			local: string;
+			origin: string;
+			ahead: number;
+	  }
+	| {
+			kind: "diverged";
+			branch: string;
+			local: string;
+			origin: string;
+			ahead: number;
+			behind: number;
+	  }
+	| { kind: "dirty"; files: string[] }
+	| { kind: "owner"; path: string; uid: number; want: number }
+	| { kind: "error"; error: string };
+
+/** The state each operation leaves in the gitdir, in report order. */
+const OP_STATE: ReadonlyArray<readonly [string, MainOp]> = [
+	["MERGE_HEAD", "merge"],
+	["CHERRY_PICK_HEAD", "cherry-pick"],
+	["REVERT_HEAD", "revert"],
+	["rebase-merge", "rebase"],
+	["rebase-apply", "rebase"],
+];
+
+/** Every state file a merge, cherry-pick or revert abort may remove (git's
+ * remove_branch_state and sequencer cleanup). */
+const BRANCH_STATE = [
+	"MERGE_HEAD",
+	"MERGE_MSG",
+	"MERGE_MODE",
+	"MERGE_RR",
+	"AUTO_MERGE",
+	"MERGE_AUTOSTASH",
+	"CHERRY_PICK_HEAD",
+	"REVERT_HEAD",
+	"SQUASH_MSG",
+	"sequencer",
+];
+
+const DIRTY_CAP = 20;
+const LINE_CAP = 300;
+/** Same cap as abortRealRebase: a planted oversized state fails closed. */
+const STATE_CAP = 16 * 1024 * 1024;
+
+const gitError = (r: GitResult, what: string): string =>
+	r.stderr.trim() || `${what} exited ${r.code}`;
+
+/** Absolute real paths of gitdir entries (one rev-parse; plain reads, no driver runs). */
+async function gitPaths(
+	mainPath: string,
+	names: readonly string[],
+): Promise<string[] | { error: string }> {
+	const r = await git(
+		["rev-parse", ...names.flatMap((n) => ["--git-path", n])],
+		mainPath,
+	);
+	const lines = r.stdout.trim().split("\n");
+	if (r.code !== 0 || lines.length !== names.length)
+		return { error: gitError(r, "git rev-parse --git-path") };
+	return lines.map((l) => path.resolve(mainPath, l));
+}
+
+/** lstat that maps a missing path to null; any other failure throws. */
+function lstatOrNull(p: string) {
+	try {
+		return lstatSync(p);
+	} catch (e) {
+		if (e instanceof Error && "code" in e && e.code === "ENOENT") return null;
+		throw e;
+	}
+}
+
+async function operationFindings(
+	mainPath: string,
+): Promise<MainFinding[] | { error: string }> {
+	const paths = await gitPaths(
+		mainPath,
+		OP_STATE.map(([name]) => name),
+	);
+	if (!Array.isArray(paths)) return paths;
+	const out: MainFinding[] = [];
+	OP_STATE.forEach(([file, op], i) => {
+		const st = lstatOrNull(paths[i] as string);
+		if (st !== null)
+			out.push({ kind: "operation", op, file, since: st.mtimeMs });
+	});
+	return out;
+}
+
+async function refFindings(
+	mainPath: string,
+	branch: string,
+): Promise<MainFinding[] | { error: string }> {
+	const localRef = `refs/heads/${branch}`;
+	const originRef = `refs/remotes/origin/${branch}`;
+	// for-each-ref also matches refs below a pattern, so only exact names count; a missing
+	// ref prints nothing and exits 0.
+	const refs = await git(
+		[
+			"for-each-ref",
+			"--format=%(refname)%00%(objectname)",
+			localRef,
+			originRef,
+		],
+		mainPath,
+	);
+	if (refs.code !== 0) return { error: gitError(refs, "git for-each-ref") };
+	const sha = new Map(
+		refs.stdout
+			.split("\n")
+			.filter(Boolean)
+			.map((l) => l.split("\0") as [string, string]),
+	);
+	const local = sha.get(localRef);
+	const origin = sha.get(originRef);
+	if (local === undefined || origin === undefined || local === origin)
+		return [];
+	const count = await git(
+		["rev-list", "--left-right", "--count", `${local}...${origin}`],
+		mainPath,
+	);
+	const m = /^(\d+)\s+(\d+)$/.exec(count.stdout.trim());
+	if (count.code !== 0 || m === null)
+		return { error: gitError(count, "git rev-list --left-right --count") };
+	const ahead = Number(m[1]);
+	const behind = Number(m[2]);
+	if (ahead === 0) return [];
+	return behind === 0
+		? [{ kind: "ahead", branch, local, origin, ahead }]
+		: [{ kind: "diverged", branch, local, origin, ahead, behind }];
+}
+
+/** Sealed status, so no planted filter or fsmonitor runs on the main working tree. */
+async function dirtyFindings(
+	mainPath: string,
+): Promise<MainFinding[] | { error: string }> {
+	const r = await sealedGit(
+		[
+			"status",
+			"--porcelain",
+			"-z",
+			"--untracked-files=all",
+			"--ignore-submodules=dirty",
+		],
+		mainPath,
+	);
+	if (r.code !== 0) return { error: gitError(r, "git status") };
+	const recs = r.stdout.split("\0");
+	const files: string[] = [];
+	for (let i = 0; i < recs.length && files.length < DIRTY_CAP; i++) {
+		const rec = recs[i];
+		if (rec === undefined || rec === "") continue;
+		files.push(rec.slice(3));
+		// -z: a rename/copy record is followed by its original path.
+		if (/[RC]/.test(rec.slice(0, 2))) i++;
+	}
+	return files.length === 0 ? [] : [{ kind: "dirty", files }];
+}
+
+/**
+ * Read-only reads of the main checkout at mainPath for target branch `branch` (no origin/
+ * prefix). Never throws: the first failed read ends the inspection with one error finding
+ * after the findings already read.
+ */
+export async function inspectMainCheckout(
+	mainPath: string,
+	branch: string,
+): Promise<MainFinding[]> {
+	const out: MainFinding[] = [];
+	try {
+		for (const read of [
+			() => operationFindings(mainPath),
+			() => refFindings(mainPath, branch),
+			() => dirtyFindings(mainPath),
+		]) {
+			const r = await read();
+			if (!Array.isArray(r)) {
+				out.push({ kind: "error", error: r.error });
+				break;
+			}
+			out.push(...r);
+		}
+	} catch (e) {
+		out.push({
+			kind: "error",
+			error: e instanceof Error ? e.message : String(e),
+		});
+	}
+	return out;
+}
+
+const short = (sha: string) => sha.slice(0, 7);
+
+/** One line, exact state, starts with `${project}: main checkout`. */
+export function describeFinding(project: string, f: MainFinding): string {
+	const head = `${project}: main checkout`;
+	let line: string;
+	switch (f.kind) {
+		case "operation":
+			line = `${head} has ${f.file} since ${new Date(f.since).toISOString()}`;
+			break;
+		case "ahead":
+			line = `${head} ${f.branch} is ${f.ahead} commit(s) ahead of origin/${f.branch} (local ${short(f.local)}, origin ${short(f.origin)})`;
+			break;
+		case "diverged":
+			line = `${head} ${f.branch} has diverged from origin/${f.branch}: ${f.ahead} commit(s) ahead, ${f.behind} behind (local ${short(f.local)}, origin ${short(f.origin)})`;
+			break;
+		case "dirty":
+			line = `${head} has uncommitted files: ${f.files.join("; ")}`;
+			break;
+		case "owner":
+			line = `${head} file ${f.path} is owned by uid ${f.uid}, want ${f.want}`;
+			break;
+		case "error":
+			line = `${head} cannot be read: ${f.error.replace(/\s+/g, " ").trim()}`;
+			break;
+	}
+	return line.length > LINE_CAP ? `${line.slice(0, LINE_CAP - 1)}…` : line;
+}
+
+/** Bytes under the given state paths; throws on a symlink anywhere, so a planted link
+ * cannot make root read another file into the stub. */
+function stateSize(paths: readonly string[]): number {
+	let total = 0;
+	const walk = (p: string) => {
+		const st = lstatSync(p);
+		if (st.isSymbolicLink()) throw new Error(`refusing the symlink ${p}`);
+		if (st.isDirectory()) for (const e of readdirSync(p)) walk(path.join(p, e));
+		else total += st.size;
+	};
+	for (const p of paths) walk(p);
+	return total;
+}
+
+/**
+ * A merge, cherry-pick or revert abort on the live-refs stub, like the sealed rebase recovery:
+ * plain `git <op> --abort` would check files out through the repo's own config, so a planted
+ * filter driver would run as root. The state files are copied into the stub, git aborts
+ * there (the reset reaches the real index, working tree and branch through the stub), and
+ * every state entry the abort removed from the stub is removed from the real gitdir too.
+ */
+async function abortBranchOp(
+	mainPath: string,
+	stub: { dir: string; run(args: string[]): Promise<GitResult> },
+	op: Exclude<MainOp, "rebase">,
+): Promise<string | null> {
+	const paths = await gitPaths(mainPath, BRANCH_STATE);
+	if (!Array.isArray(paths)) return paths.error;
+	const present = BRANCH_STATE.flatMap((name, i) =>
+		lstatOrNull(paths[i] as string) !== null
+			? [{ name, real: paths[i] as string }]
+			: [],
+	);
+	try {
+		if (stateSize(present.map((p) => p.real)) > STATE_CAP)
+			return `the ${op} state is over 16 MiB; sealed abort refuses it`;
+		for (const p of present)
+			cpSync(p.real, path.join(stub.dir, p.name), { recursive: true });
+	} catch (e) {
+		return `cannot copy the ${op} state: ${e instanceof Error ? e.message : String(e)}`;
+	}
+	const abort = await stub.run([op, "--abort"]);
+	if (abort.code !== 0)
+		return `git ${op} --abort failed: ${gitError(abort, `git ${op} --abort`)}`;
+	for (const p of present)
+		if (!existsSync(path.join(stub.dir, p.name)))
+			rmSync(p.real, { recursive: true, force: true });
+	return null;
+}
+
+/** The sealed rebase recovery (abortRealRebase), then the real HEAD takes the stub's HEAD:
+ * a plain abort restores HEAD to the branch the rebase started on (or its detached commit). */
+async function abortRebase(
+	mainPath: string,
+	stub: Parameters<typeof abortRealRebase>[0],
+): Promise<string | null> {
+	const paths = await gitPaths(mainPath, [
+		"rebase-merge",
+		"rebase-apply",
+		"HEAD",
+	]);
+	if (!Array.isArray(paths)) return paths.error;
+	const [merge = "", apply = "", head = ""] = paths;
+	const dirs = [merge, apply].filter((d) => lstatOrNull(d) !== null);
+	if (dirs.length === 0) return "no rebase in progress";
+	const err = await abortRealRebase(stub, dirs);
+	if (err !== null) return err;
+	const content = readFileSync(path.join(stub.dir, "HEAD"), "utf8");
+	if (!/^(ref: refs\/heads\/\S+|[0-9a-f]{40}|[0-9a-f]{64})\n?$/.test(content))
+		return `the aborted rebase left an unexpected HEAD: ${content.trim()}`;
+	try {
+		writeRepoHead(
+			path.dirname(head),
+			content.endsWith("\n") ? content : `${content}\n`,
+		);
+	} catch (e) {
+		return `cannot restore HEAD after the rebase abort: ${String(e)}`;
+	}
+	return null;
+}
+
+/** git's own abort of the operation, sealed (see abortBranchOp and abortRebase); null on
+ * success, else the error text. Success also requires the operation's state to be gone. */
+export async function abortOperation(
+	mainPath: string,
+	op: MainOp,
+): Promise<string | null> {
+	try {
+		const stub = await openGitStub(mainPath, true);
+		if (!("run" in stub)) return gitError(stub, "git rev-parse");
+		try {
+			const err =
+				op === "rebase"
+					? await abortRebase(mainPath, stub)
+					: await abortBranchOp(mainPath, stub, op);
+			if (err !== null) return err;
+		} finally {
+			stub.close();
+		}
+		const names = OP_STATE.filter(([, o]) => o === op).map(([n]) => n);
+		const paths = await gitPaths(mainPath, names);
+		if (!Array.isArray(paths)) return paths.error;
+		const left = names.filter(
+			(_, i) => lstatOrNull(paths[i] as string) !== null,
+		);
+		return left.length === 0
+			? null
+			: `${left.join(", ")} still present after git ${op} --abort`;
+	} catch (e) {
+		return e instanceof Error ? e.message : String(e);
+	}
+}

@@ -7783,3 +7783,439 @@ describe("production check pass (OTTR-1367)", () => {
 		await f.store.close();
 	});
 });
+
+// ---- main checkout pass (OTTR-1365) ------------------------------------------
+
+/** The main checkout ops of the policy tests: canned findings, recorded repairs. */
+interface FakeMain extends MainCheckoutOps {
+	findings: MainFinding[];
+	hold: string | null;
+	drift: LayoutDrift[];
+	abortErr: string | null;
+	pushStatus: string;
+	inspects: number;
+	aborts: MainOp[];
+	pushes: number;
+	fixes: number;
+}
+
+function fakeMain(p: Partial<FakeMain> = {}): FakeMain {
+	const m: FakeMain = {
+		findings: [],
+		hold: null,
+		drift: [],
+		abortErr: null,
+		pushStatus: "pushed",
+		inspects: 0,
+		aborts: [],
+		pushes: 0,
+		fixes: 0,
+		inspect: async () => {
+			m.inspects += 1;
+			return m.findings;
+		},
+		abort: async (_mainPath, op) => {
+			m.aborts.push(op);
+			return m.abortErr;
+		},
+		ownerDrift: () => m.drift,
+		fixOwners: () => {
+			m.fixes += 1;
+			return m.drift.length;
+		},
+		mainHoldTip: async () => m.hold,
+		push: async () => {
+			m.pushes += 1;
+			return { status: m.pushStatus };
+		},
+		...p,
+	};
+	return m;
+}
+
+const LOCAL = "a".repeat(40);
+const ORIGIN = "b".repeat(40);
+const ahead: MainFinding = {
+	kind: "ahead",
+	branch: "main",
+	local: LOCAL,
+	origin: ORIGIN,
+	ahead: 1,
+};
+
+/** One "proj" project on origin/main with the given main ops; the supervisor persists
+ * across ticks, so its notice ring does too. */
+async function mainProject(
+	name: string,
+	main: FakeMain,
+	target = "origin/main",
+) {
+	const store = await ProjectStore.open(join(root, name));
+	const ops = fakeOps({ mainCheckout: main });
+	const sv = createSupervisor(
+		new Map([["proj", entry(store, { target })]]),
+		ops,
+	);
+	return { store, ops, sv };
+}
+
+/** A card whose turn runs, with its open turn row started at `startedAt`. */
+async function liveTurn(
+	store: ProjectStore,
+	startedAt: number,
+	patch: TaskPatch = {},
+): Promise<Task> {
+	const t = await store.createTask("live");
+	await store.updateTask(t.id, {
+		stage: "in_progress",
+		state: "running",
+		...patch,
+	});
+	await store.startTurn(
+		t.id,
+		"work",
+		"w",
+		null,
+		null,
+		null,
+		null,
+		null,
+		null,
+		startedAt,
+	);
+	return (await store.getTask(t.id))!;
+}
+
+describe("main checkout pass", () => {
+	test("an operation that a live turn started before it may own stays, with a notice", async () => {
+		const main = fakeMain();
+		const { store, ops, sv } = await mainProject("main-op-live", main);
+		main.findings = [
+			{
+				kind: "operation",
+				op: "cherry-pick",
+				file: "CHERRY_PICK_HEAD",
+				since: ops.time - 10 * 60_000,
+			},
+		];
+		const t = await liveTurn(store, ops.time - 20 * 60_000);
+		await sv.tick();
+		expect(main.aborts).toEqual([]);
+		expect(sv.notices()).toHaveLength(1);
+		expect(sv.notices()[0]).toStartWith(
+			"proj: main checkout has CHERRY_PICK_HEAD",
+		);
+		expect(sv.notices()[0]).toContain(
+			`did not abort it: the turn of ${t.id} started before it and still runs`,
+		);
+		await store.close();
+	});
+
+	test("an operation younger than 2 minutes stays, with a notice", async () => {
+		const main = fakeMain();
+		const { store, ops, sv } = await mainProject("main-op-young", main);
+		main.findings = [
+			{
+				kind: "operation",
+				op: "merge",
+				file: "MERGE_HEAD",
+				since: ops.time - 30_000,
+			},
+		];
+		await sv.tick();
+		expect(main.aborts).toEqual([]);
+		expect(sv.notices()[0]).toContain("it is younger than 2 minutes");
+		await store.close();
+	});
+
+	test("a stale operation is aborted, also while a turn that started after it runs", async () => {
+		const main = fakeMain();
+		const { store, ops, sv } = await mainProject("main-op-stale", main);
+		main.findings = [
+			{
+				kind: "operation",
+				op: "cherry-pick",
+				file: "CHERRY_PICK_HEAD",
+				since: ops.time - 10 * 60_000,
+			},
+		];
+		await liveTurn(store, ops.time - 5 * 60_000);
+		await sv.tick();
+		expect(main.aborts).toEqual(["cherry-pick"]);
+		expect(sv.notices()).toHaveLength(1);
+		expect(sv.notices()[0]).toStartWith(
+			"repaired: proj: main checkout has CHERRY_PICK_HEAD",
+		);
+		expect(sv.notices()[0]).toContain(
+			"git cherry-pick --abort (CHERRY_PICK_HEAD)",
+		);
+		await store.close();
+	});
+
+	test("a failed abort gives a notice with git's error", async () => {
+		const main = fakeMain({ abortErr: "error: boom" });
+		const { store, ops, sv } = await mainProject("main-op-abort-fail", main);
+		main.findings = [
+			{
+				kind: "operation",
+				op: "revert",
+				file: "REVERT_HEAD",
+				since: ops.time - 10 * 60_000,
+			},
+		];
+		await sv.tick();
+		expect(main.aborts).toEqual(["revert"]);
+		expect(sv.notices()[0]).not.toStartWith("repaired:");
+		expect(sv.notices()[0]).toContain(
+			"The supervisor abort failed: error: boom",
+		);
+		await store.close();
+	});
+
+	test("an ahead main whose tip is a done card's merge receipt is pushed", async () => {
+		const main = fakeMain({ findings: [ahead] });
+		const { store, ops, sv } = await mainProject("main-ahead-receipt", main);
+		const done = await store.createTask("merged");
+		await store.updateTask(done.id, { stage: "done", mainBase: LOCAL });
+		await sv.tick();
+		expect(main.pushes).toBe(1);
+		expect(ops.calls.scheduled).toBe(1);
+		expect(sv.notices()).toEqual([
+			`repaired: proj: main checkout main is 1 commit(s) ahead of origin/main (local aaaaaaa, origin bbbbbbb). The supervisor pushed ${LOCAL} to origin.`,
+		]);
+		await store.close();
+	});
+
+	test("an ahead main with no merge receipt is never pushed", async () => {
+		const main = fakeMain({ findings: [ahead] });
+		const { store, sv } = await mainProject("main-ahead-no-receipt", main);
+		const done = await store.createTask("other");
+		await store.updateTask(done.id, { stage: "done", mainBase: ORIGIN });
+		await sv.tick();
+		expect(main.pushes).toBe(0);
+		expect(sv.notices()[0]).toContain(
+			"did not push: no done or merging card has this tip as its merge receipt (mainBase)",
+		);
+		await store.close();
+	});
+
+	test("an ahead main is never pushed while a merge turn of the project runs", async () => {
+		const main = fakeMain({ findings: [ahead] });
+		const { store, ops, sv } = await mainProject("main-ahead-merging", main);
+		const done = await store.createTask("merged");
+		await store.updateTask(done.id, { stage: "done", mainBase: LOCAL });
+		const m = await liveTurn(store, ops.time - 60_000, { stage: "merging" });
+		await sv.tick();
+		expect(main.pushes).toBe(0);
+		expect(sv.notices()[0]).toContain(
+			`did not push: the merge turn of ${m.id} runs`,
+		);
+		await store.close();
+	});
+
+	test("an ahead main is never pushed while the main-hold latch is set", async () => {
+		const main = fakeMain({ findings: [ahead], hold: LOCAL });
+		const { store, sv } = await mainProject("main-ahead-hold", main);
+		const done = await store.createTask("merged");
+		await store.updateTask(done.id, { stage: "done", mainBase: LOCAL });
+		await sv.tick();
+		expect(main.pushes).toBe(0);
+		expect(sv.notices()[0]).toContain(
+			`did not push: the main-hold latch holds ${LOCAL}`,
+		);
+		await store.close();
+	});
+
+	test("a diverged main gives a notice and no push", async () => {
+		const main = fakeMain({
+			findings: [
+				{
+					kind: "diverged",
+					branch: "main",
+					local: LOCAL,
+					origin: ORIGIN,
+					ahead: 1,
+					behind: 2,
+				},
+			],
+		});
+		const { store, sv } = await mainProject("main-diverged", main);
+		const done = await store.createTask("merged");
+		await store.updateTask(done.id, { stage: "done", mainBase: LOCAL });
+		await sv.tick();
+		expect(main.pushes).toBe(0);
+		expect(main.aborts).toEqual([]);
+		expect(sv.notices()).toEqual([
+			"proj: main checkout main has diverged from origin/main: 1 commit(s) ahead, 2 behind (local aaaaaaa, origin bbbbbbb)",
+		]);
+		await store.close();
+	});
+
+	test("the same finding on two ticks gives one notice; the notice expires after 24 hours", async () => {
+		const main = fakeMain({ findings: [{ kind: "dirty", files: ["a.txt"] }] });
+		const { store, ops, sv } = await mainProject("main-dedupe", main);
+		await sv.tick();
+		await sv.tick();
+		expect(main.inspects).toBe(2);
+		expect(sv.notices()).toEqual([
+			"proj: main checkout has uncommitted files: a.txt",
+		]);
+		main.findings = [];
+		ops.time += 24 * 60 * 60_000 + 1;
+		expect(sv.notices()).toEqual([]);
+		await store.close();
+	});
+
+	test("drifted owners are repaired with one notice naming the count and the first path", async () => {
+		const main = fakeMain({
+			drift: [
+				{ path: "/p/.git/logs/HEAD", uid: 0, want: 70000 },
+				{ path: "/p/.git/index", uid: 70000, want: 0 },
+			],
+		});
+		const { store, sv } = await mainProject("main-owner", main);
+		await sv.tick();
+		expect(main.fixes).toBe(1);
+		expect(sv.notices()).toEqual([
+			"repaired: proj: main checkout file /p/.git/logs/HEAD is owned by uid 0, want 70000. The supervisor set the layout owner of 2 paths, first /p/.git/logs/HEAD.",
+		]);
+		await store.close();
+	});
+
+	test("a target without origin/ skips the pass", async () => {
+		const main = fakeMain({ findings: [ahead] });
+		const { store, sv } = await mainProject("main-no-origin", main, "main");
+		await sv.tick();
+		expect(main.inspects).toBe(0);
+		expect(sv.notices()).toEqual([]);
+		await store.close();
+	});
+});
+
+describe("main checkout pass on real git", () => {
+	// Fixtures use their own spawn with an explicit cwd, never the code under test.
+	const run = (cwd: string, ...args: string[]): string => {
+		const r = Bun.spawnSync(["git", ...args], {
+			cwd,
+			env: fixtureGitEnv(),
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+		return r.stdout.toString().trim();
+	};
+	const id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+
+	/** A bare origin and a clone whose main is one merged commit ahead of it. */
+	const fixture = (name: string) => {
+		const dir = join(root, name);
+		mkdirSync(dir, { recursive: true });
+		const bare = join(dir, "origin.git");
+		run(dir, "init", "-q", "--bare", "-b", "main", bare);
+		const main = join(dir, "main");
+		run(dir, "clone", "-q", bare, main);
+		writeFileSync(join(main, "a.txt"), "base\n");
+		run(main, "add", "a.txt");
+		run(main, ...id, "commit", "-q", "-m", "base");
+		run(main, "push", "-q", "origin", "main");
+		run(main, "branch", "side");
+		writeFileSync(join(main, "a.txt"), "merged\n");
+		run(main, ...id, "commit", "-q", "-am", "merged card");
+		return {
+			dir,
+			bare,
+			main,
+			local: run(main, "rev-parse", "refs/heads/main"),
+		};
+	};
+
+	/** The board's wiring (mainCheckoutOps) over one project entry; the owner ops are
+	 * no-ops so a root test run never re-owns the fixture to a turn uid. */
+	async function boardProject(name: string, mainPath: string, bare: string) {
+		const store = await ProjectStore.open(join(root, name, "store"));
+		await store.setSettings({ originUrl: bare });
+		const e = {
+			...entry(store, { path: mainPath, target: "origin/main" }),
+			mainUnpushed: true,
+		};
+		const projects = new Map([["proj", e]]);
+		const ops = fakeOps({
+			time: Date.now(),
+			mainCheckout: {
+				...mainCheckoutOps(projects),
+				ownerDrift: () => [],
+				fixOwners: () => 0,
+			},
+		});
+		return { store, e, sv: createSupervisor(projects, ops) };
+	}
+
+	test("a stale conflicting cherry-pick is aborted and the receipt tip is pushed", async () => {
+		const f = fixture("real-main-cherry");
+		// A real conflict: side changes a.txt against the merged commit.
+		run(f.main, "checkout", "-q", "side");
+		writeFileSync(join(f.main, "a.txt"), "side\n");
+		run(f.main, ...id, "commit", "-q", "-am", "side");
+		run(f.main, "checkout", "-q", "main");
+		const pick = Bun.spawnSync(["git", ...id, "cherry-pick", "side"], {
+			cwd: f.main,
+			env: fixtureGitEnv(),
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		expect(pick.exitCode).not.toBe(0);
+		const pickHead = join(f.main, ".git", "CHERRY_PICK_HEAD");
+		expect(existsSync(pickHead)).toBe(true);
+		const old = new Date(Date.now() - 10 * 60_000);
+		utimesSync(pickHead, old, old);
+		const { store, e, sv } = await boardProject(
+			"real-main-cherry",
+			f.main,
+			f.bare,
+		);
+		const done = await store.createTask("merged card");
+		await store.updateTask(done.id, { stage: "done", mainBase: f.local });
+		await sv.tick();
+		expect(existsSync(pickHead)).toBe(false);
+		expect(run(f.bare, "rev-parse", "main")).toBe(f.local);
+		expect(e.mainUnpushed).toBe(false);
+		const notices = sv.notices();
+		expect(
+			notices.some((n) =>
+				n.startsWith("repaired: proj: main checkout has CHERRY_PICK_HEAD"),
+			),
+		).toBe(true);
+		expect(
+			notices.some((n) =>
+				n.startsWith("repaired: proj: main checkout main is 1 commit(s) ahead"),
+			),
+		).toBe(true);
+		await store.close();
+	});
+
+	test("a diverged main gives the notice and origin does not move", async () => {
+		const f = fixture("real-main-diverged");
+		// Origin moves on its own: a second clone pushes a commit main lacks.
+		const other = join(f.dir, "other");
+		run(f.dir, "clone", "-q", f.bare, other);
+		writeFileSync(join(other, "b.txt"), "other\n");
+		run(other, "add", "b.txt");
+		run(other, ...id, "commit", "-q", "-m", "other");
+		run(other, "push", "-q", "origin", "main");
+		run(f.main, "fetch", "-q", "origin");
+		const originTip = run(f.bare, "rev-parse", "main");
+		const { store, sv } = await boardProject(
+			"real-main-diverged",
+			f.main,
+			f.bare,
+		);
+		const done = await store.createTask("merged card");
+		await store.updateTask(done.id, { stage: "done", mainBase: f.local });
+		await sv.tick();
+		expect(run(f.bare, "rev-parse", "main")).toBe(originTip);
+		expect(sv.notices()).toEqual([
+			`proj: main checkout main has diverged from origin/main: 1 commit(s) ahead, 1 behind (local ${f.local.slice(0, 7)}, origin ${originTip.slice(0, 7)})`,
+		]);
+		await store.close();
+	});
+});

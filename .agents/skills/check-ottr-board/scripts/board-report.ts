@@ -539,6 +539,49 @@ function checkoutLine(p: Project): string {
 	return `- ${p.name}: ${head}${files.length > 0 ? ` DIRTY: ${files.join(" ; ")}` : " clean"}${flag}`;
 }
 
+/** The branch the findings read: the board's resolved origin/<branch> target; a state
+ * without the field falls back to the checked-out branch. Null = no origin target. */
+function findingBranch(p: Project): string | null {
+	if (p.target !== undefined) {
+		const t = p.target ?? "";
+		return t.startsWith("origin/") ? t.slice("origin/".length) : null;
+	}
+	const r = Bun.spawnSync([
+		"git",
+		"-C",
+		p.path,
+		"symbolic-ref",
+		"--short",
+		"HEAD",
+	]);
+	return r.exitCode === 0 ? r.stdout.toString().trim() : null;
+}
+
+/** The "Main checkout findings" section: the supervisor's own read of each
+ * git project's main checkout, one line per finding. It repairs nothing. */
+async function mainFindingsSection(projects: Project[]): Promise<string[]> {
+	const out = ["", "## Main checkout findings"];
+	const mc = await resolveMainCheckout(MAIN_CHECKOUT_CANDIDATES);
+	if ("error" in mc) {
+		out.push(
+			`WARNING: main checkout findings unknown (mainCheckout import failed: ${mc.error.slice(0, 120)})`,
+		);
+		return out;
+	}
+	for (const p of projects) {
+		if (p.gitless) continue;
+		const branch = findingBranch(p);
+		if (branch === null) {
+			out.push(`- ${p.name}: no origin target, not inspected`);
+			continue;
+		}
+		const findings = await mc.inspect(p.path, branch);
+		if (findings.length === 0) out.push(`- ${p.name}: no findings`);
+		for (const f of findings) out.push(`- ${mc.describe(p.name, f)}`);
+	}
+	return out;
+}
+
 /** The "Open reviews holding merges" section: per holding review, the count of queued
  * merges it gates, its hold string, how long it has held, and when the cap frees the
  * merges (the review-hold cap). Empty while no queued merge names a holding review. */

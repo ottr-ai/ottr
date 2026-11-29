@@ -650,7 +650,142 @@ export function prepareRunWorkspace(
 		// must be a real directory; a planted `.git` symlink is refused).
 		const projectFd = pinUnder(rootFd, [firstSegment]);
 		try {
-			const gitFd = pinUnder(projectFd, [".git"]);
+			if (mainWritable) openMainCheckout(projectFd, ids, segments.length === 1);
+			else protectPinned(projectFd, ids);
+		} finally {
+			closeSync(projectFd);
+		}
+	} finally {
+		closeSync(rootFd);
+	}
+}
+
+/** The old layout for a main-writable run: the uid owns the whole project
+ * tree, working tree and git dir included (`walked`: the run's cwd walk was
+ * the project dir and already did it), and the marker goes so the next
+ * protected run walks the working tree again. */
+function openMainCheckout(
+	projectFd: number,
+	ids: TurnIdentity,
+	walked: boolean,
+): void {
+	const gitFd = pinChild(projectFd, ".git");
+	try {
+		if (!walked) chownTreeFd(projectFd, ids);
+		chownSync(`/proc/self/fd/${gitFd}`, ids.uid, ids.gid);
+		chmodSync(`/proc/self/fd/${gitFd}`, 0o700);
+		try {
+			unlinkSync(`/proc/self/fd/${gitFd}/${MAIN_PROTECTED_MARKER}`);
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+		}
+	} finally {
+		closeSync(gitFd);
+	}
+	chownSync(`/proc/self/fd/${projectFd}`, ids.uid, ids.gid);
+	chmodSync(`/proc/self/fd/${projectFd}`, 0o700);
+}
+
+/** Root-owned file inside `<project>/.git`: present, the main working tree
+ * already carries the protected layout, so later runs walk only `.git`. A
+ * turn cannot create a root-owned file, so a uid-owned marker counts as absent. */
+export const MAIN_PROTECTED_MARKER = "ottr-main-protected";
+
+/** One path whose owner differs from the one the current layout requires. */
+export type LayoutDrift = { path: string; uid: number; want: number };
+
+/**
+ * The protected layout's roles (docs/specs/main-checkout-guard.md section 1):
+ * a server part is root-owned without group or other write; a turn part is
+ * the project uid's, recursively; a sticky dir (1770, root:gid) lets a turn
+ * add an entry but not move or remove one it does not own; a closed dir
+ * (0750, root:gid) is only traversable.
+ */
+export type LayoutRole = "server" | "turn" | "sticky" | "closed";
+
+const TURN_PARTS = [
+	".git/objects",
+	".git/worktrees",
+	".git/lfs",
+	".git/rr-cache",
+	".git/refs/heads/ott",
+	".git/logs/refs/heads/ott",
+	".git/refs/remotes",
+	".git/logs/refs/remotes",
+	// The run cwds; protectMainCheckout never walks below `.worktrees`.
+	".worktrees",
+] as const;
+const STICKY_DIRS: ReadonlySet<string> = new Set([
+	".git/refs",
+	".git/logs",
+	".git/logs/refs",
+]);
+const CLOSED_DIRS: ReadonlySet<string> = new Set([
+	"",
+	".git",
+	".worktrees",
+	".git/refs/heads",
+	".git/logs/refs/heads",
+]);
+/** Turn dirs the daemon creates when absent (below `.git`), so a turn never
+ * needs to create one in a dir it cannot write. */
+const CREATED_TURN_DIRS = [
+	["refs", "heads", "ott"],
+	["refs", "remotes"],
+	["logs", "refs", "heads", "ott"],
+	["logs", "refs", "remotes"],
+] as const;
+const EMPTY_PACKED_REFS = "# pack-refs with: peeled fully-peeled sorted \n";
+/** Project-dir entries the main working-tree walk leaves to their own rules. */
+const MAIN_TREE_SKIP: ReadonlySet<string> = new Set([".git", ".worktrees"]);
+
+/** The layout role of a path relative to the project dir (`/`-separated,
+ * "" is the project dir itself). */
+export function layoutRole(rel: string): LayoutRole {
+	if (CLOSED_DIRS.has(rel)) return "closed";
+	if (STICKY_DIRS.has(rel)) return "sticky";
+	for (const part of TURN_PARTS)
+		if (rel === part || rel.startsWith(`${part}/`)) return "turn";
+	return "server";
+}
+
+/** Root only. Applies the protected layout to `projectDir`. */
+export function protectMainCheckout(
+	projectDir: string,
+	ids: TurnIdentity,
+): void {
+	const projectFd = openPinnedDir(projectDir);
+	try {
+		protectPinned(projectFd, ids);
+	} finally {
+		closeSync(projectFd);
+	}
+}
+
+/** openPinned that refuses anything but a real directory. */
+function openPinnedDir(dir: string): number {
+	const fd = openPinned(dir);
+	if (!fstatSync(fd).isDirectory()) {
+		closeSync(fd);
+		throw new Error(`turn-uid: ${dir} is not a directory; refusing`);
+	}
+	return fd;
+}
+
+function protectPinned(projectFd: number, ids: TurnIdentity): void {
+	// Top-down: each dir is closed before its entries are walked, so a running
+	// turn of the same uid cannot rename an entry of a dir the walk passed.
+	closeDirFd(projectFd, layoutRole(""), ids);
+	const gitFd = pinChild(projectFd, ".git");
+	try {
+		closeDirFd(gitFd, layoutRole(".git"), ids);
+		// Read before the `.git` walk: the walk makes any marker root-owned.
+		const marked = rootOwnedMarker(gitFd);
+		ensureTurnDirs(gitFd);
+		ensurePackedRefs(gitFd);
+		layoutTree(gitFd, ".git", ids);
+		const worktreesFd = pinChildIfPresent(projectFd, ".worktrees");
+		if (worktreesFd !== null) {
 			try {
 				closeDirFd(worktreesFd, layoutRole(".worktrees"), ids);
 			} finally {
@@ -785,6 +920,193 @@ function layoutTree(
 	} finally {
 		for (const dir of dirs) if (dir.fd !== rootFd) closeSync(dir.fd);
 	}
+}
+
+/** One entry of layoutTree; returns the pinned fd of a dir to descend into. */
+function layoutEntry(
+	child: string,
+	rel: string,
+	ids: TurnIdentity,
+): number | null {
+	const role = layoutRole(rel);
+	const owner = role === "turn" ? ids.uid : 0;
+	let fd: number;
+	try {
+		fd = openSync(child, oPath | oNoFollow);
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException).code;
+		if (code === "ENOENT") return null;
+		if (code !== "ELOOP") throw err;
+		layoutLink(child, rel, role, owner, ids);
+		return null;
+	}
+	// The fd goes to the caller only for a dir to descend into; every other
+	// path, a throw included, closes it here exactly once.
+	let descend = false;
+	try {
+		const st = fstatSync(fd);
+		if (st.isSymbolicLink()) {
+			layoutLink(child, rel, role, owner, ids);
+			return null;
+		}
+		const via = `/proc/self/fd/${fd}`;
+		if (role === "turn") {
+			chownSync(via, ids.uid, ids.gid);
+			if (st.isDirectory()) chownTreeFd(fd, ids);
+			return null;
+		}
+		if (role !== "server") {
+			if (!st.isDirectory())
+				throw new Error(
+					`turn-uid: refusing planted non-directory ${rel} in the main checkout`,
+				);
+			closeDirFd(fd, role, ids);
+		} else {
+			chownSync(via, 0, ids.gid);
+			const mode = st.mode & 0o1755;
+			if (mode !== (st.mode & 0o7777)) chmodSync(via, mode);
+		}
+		descend = st.isDirectory();
+		return descend ? fd : null;
+	} finally {
+		if (!descend) closeSync(fd);
+	}
+}
+
+/** A symlink entry: the link itself is lchowned through its pinned parent;
+ * a symlink where a closed or sticky dir belongs fails the run. */
+function layoutLink(
+	child: string,
+	rel: string,
+	role: LayoutRole,
+	owner: number,
+	ids: TurnIdentity,
+): void {
+	if (role === "closed" || role === "sticky")
+		throw new Error(
+			`turn-uid: refusing planted symlink ${rel} in the main checkout`,
+		);
+	lchownSync(child, owner, ids.gid);
+}
+
+/**
+ * Read-only. The paths of the layout whose owner differs from the current
+ * mode's. A root-owned marker means the protected layout: the project dir,
+ * `.worktrees`, the top-level main working-tree entries and every `.git`
+ * entry must be root's, except the turn parts, which must be the uid's.
+ * Without the marker (a main-writable run left the old layout) the project
+ * dir and every `.git` entry must be the uid's; the working tree is not
+ * checked. Non-root returns []. At most `limit` entries.
+ */
+export function layoutOwnerDrift(
+	projectDir: string,
+	ids: TurnIdentity,
+	limit = 50,
+): LayoutDrift[] {
+	if (process.getuid?.() !== 0) return [];
+	const protectedMode = markerIsRootOwned(projectDir);
+	const found: LayoutDrift[] = [];
+	/** Records a drifted entry; true once the cap is reached. */
+	const check = (rel: string, st: Stats): boolean => {
+		const want = protectedMode && layoutRole(rel) !== "turn" ? 0 : ids.uid;
+		if (st.uid !== want)
+			found.push({ path: join(projectDir, rel), uid: st.uid, want });
+		return found.length >= limit;
+	};
+	const top = statOf(projectDir);
+	if (top === null || check("", top)) return found;
+	if (protectedMode) {
+		for (const entry of readdirSync(projectDir)) {
+			if (entry === ".git") continue;
+			const st = statOf(join(projectDir, entry));
+			if (st !== null && check(entry, st)) return found;
+		}
+	}
+	const pending = [".git"];
+	for (let rel = pending.pop(); rel !== undefined; rel = pending.pop()) {
+		const st = statOf(join(projectDir, rel));
+		if (st === null) continue;
+		if (check(rel, st)) return found;
+		if (!st.isDirectory()) continue;
+		let entries: string[];
+		try {
+			entries = readdirSync(join(projectDir, rel));
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+			throw err;
+		}
+		for (const entry of entries) pending.push(`${rel}/${entry}`);
+	}
+	return found;
+}
+
+function markerIsRootOwned(projectDir: string): boolean {
+	const st = statOf(join(projectDir, ".git", MAIN_PROTECTED_MARKER));
+	return st !== null && st.isFile() && st.uid === 0;
+}
+
+/**
+ * Root only. Sets the owner of every drifted path to its `want`. Each path is
+ * resolved per component from the pinned project dir (a planted symlink in a
+ * middle part fails), and the final part is never followed. A path made
+ * root's also loses group and other write, like protectMainCheckout's server
+ * parts. Returns the count fixed.
+ */
+export function fixLayoutOwners(projectDir: string, ids: TurnIdentity): number {
+	const drift = layoutOwnerDrift(projectDir, ids, Number.POSITIVE_INFINITY);
+	if (drift.length === 0) return 0;
+	const projectFd = openPinnedDir(projectDir);
+	try {
+		let fixed = 0;
+		for (const d of drift) {
+			const parts = relative(projectDir, d.path).split(sep).filter(Boolean);
+			const name = parts.pop();
+			if (name === undefined) {
+				setOwnerFd(projectFd, d.want, ids);
+				fixed++;
+				continue;
+			}
+			const parentFd = pinUnder(projectFd, parts);
+			try {
+				if (setOwnerAt(`/proc/self/fd/${parentFd}/${name}`, d.want, ids))
+					fixed++;
+			} finally {
+				if (parentFd !== projectFd) closeSync(parentFd);
+			}
+		}
+		return fixed;
+	} finally {
+		closeSync(projectFd);
+	}
+}
+
+/** Owner `want`:gid for one anchored child; false when it is gone. */
+function setOwnerAt(child: string, want: number, ids: TurnIdentity): boolean {
+	let fd: number;
+	try {
+		fd = openSync(child, oPath | oNoFollow);
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException).code;
+		if (code === "ENOENT") return false;
+		if (code !== "ELOOP") throw err;
+		lchownSync(child, want, ids.gid);
+		return true;
+	}
+	try {
+		if (fstatSync(fd).isSymbolicLink()) lchownSync(child, want, ids.gid);
+		else setOwnerFd(fd, want, ids);
+		return true;
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function setOwnerFd(fd: number, want: number, ids: TurnIdentity): void {
+	const via = `/proc/self/fd/${fd}`;
+	chownSync(via, want, ids.gid);
+	if (want !== 0) return;
+	const mode = fstatSync(fd).mode;
+	if ((mode & 0o7777) !== (mode & 0o1755)) chmodSync(via, mode & 0o1755);
 }
 
 /** Open `name` below a pinned directory fd as a real directory, refusing

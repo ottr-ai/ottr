@@ -1,0 +1,290 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fixtureGitEnv } from "./gitRepoEnv.ts";
+import {
+	abortOperation,
+	describeFinding,
+	inspectMainCheckout,
+	type MainFinding,
+} from "./mainCheckout.ts";
+
+const dirs: string[] = [];
+afterAll(() => {
+	for (const d of dirs) rmSync(d, { recursive: true, force: true });
+});
+
+/** Fixture git with an explicit cwd and identity; never the code under test. */
+function g(cwd: string, args: string[], allowFail = false): string {
+	const r = Bun.spawnSync(
+		[
+			"git",
+			"-c",
+			"user.name=Fixture",
+			"-c",
+			"user.email=fixture@localhost",
+			"-c",
+			"commit.gpgsign=false",
+			...args,
+		],
+		{ cwd, env: fixtureGitEnv() },
+	);
+	if (r.exitCode !== 0 && !allowFail)
+		throw new Error(`git ${args.join(" ")} failed: ${r.stderr.toString()}`);
+	return r.stdout.toString().trim();
+}
+
+function tmp(): string {
+	const d = mkdtempSync(join(tmpdir(), "ottr-main-checkout-"));
+	dirs.push(d);
+	return d;
+}
+
+function commit(cwd: string, file: string, content: string, msg: string) {
+	writeFileSync(join(cwd, file), content);
+	g(cwd, ["add", file]);
+	g(cwd, ["commit", "-q", "-m", msg]);
+}
+
+function repo(): string {
+	const d = tmp();
+	g(d, ["init", "-q", "-b", "main"]);
+	commit(d, "a.txt", "base\n", "base");
+	return d;
+}
+
+/** main and `other` both change a.txt, so picking, merging or rebasing conflicts. */
+function conflicting(): { dir: string; head: string } {
+	const dir = repo();
+	g(dir, ["checkout", "-q", "-b", "other"]);
+	commit(dir, "a.txt", "other\n", "other");
+	g(dir, ["checkout", "-q", "main"]);
+	commit(dir, "a.txt", "main\n", "main");
+	return { dir, head: g(dir, ["rev-parse", "HEAD"]) };
+}
+
+/** A bare origin with one commit and a clone of it. */
+function cloned(): { origin: string; clone: string } {
+	const root = tmp();
+	const origin = join(root, "origin.git");
+	g(root, ["init", "-q", "--bare", "-b", "main", origin]);
+	const seed = join(root, "seed");
+	g(root, ["clone", "-q", origin, seed]);
+	commit(seed, "a.txt", "base\n", "base");
+	g(seed, ["push", "-q", "origin", "main"]);
+	const clone = join(root, "clone");
+	g(root, ["clone", "-q", origin, clone]);
+	return { origin, clone };
+}
+
+function expectCleanAt(dir: string, head: string) {
+	expect(g(dir, ["status", "--porcelain", "--untracked-files=all"])).toBe("");
+	expect(g(dir, ["rev-parse", "HEAD"])).toBe(head);
+	expect(g(dir, ["symbolic-ref", "HEAD"])).toBe("refs/heads/main");
+}
+
+describe("inspectMainCheckout and abortOperation", () => {
+	test("a conflicting cherry-pick is reported and aborted clean", async () => {
+		const { dir, head } = conflicting();
+		const before = Date.now();
+		g(dir, ["cherry-pick", "other"], true);
+		expect(existsSync(join(dir, ".git", "CHERRY_PICK_HEAD"))).toBe(true);
+		const found = await inspectMainCheckout(dir, "main");
+		const op = found.find((f) => f.kind === "operation");
+		expect(op).toMatchObject({ op: "cherry-pick", file: "CHERRY_PICK_HEAD" });
+		expect(op?.kind === "operation" && op.since).toBeGreaterThan(before - 5000);
+		expect(found.some((f) => f.kind === "dirty")).toBe(true);
+		expect(await abortOperation(dir, "cherry-pick")).toBeNull();
+		expect(existsSync(join(dir, ".git", "CHERRY_PICK_HEAD"))).toBe(false);
+		expectCleanAt(dir, head);
+		expect(await inspectMainCheckout(dir, "main")).toEqual([]);
+	});
+
+	test("a conflicting merge is reported and aborted clean", async () => {
+		const { dir, head } = conflicting();
+		g(dir, ["merge", "other"], true);
+		const found = await inspectMainCheckout(dir, "main");
+		expect(found).toContainEqual(
+			expect.objectContaining({
+				kind: "operation",
+				op: "merge",
+				file: "MERGE_HEAD",
+			}),
+		);
+		expect(await abortOperation(dir, "merge")).toBeNull();
+		for (const f of ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"])
+			expect(existsSync(join(dir, ".git", f))).toBe(false);
+		expectCleanAt(dir, head);
+		expect(await inspectMainCheckout(dir, "main")).toEqual([]);
+	});
+
+	test("the abort runs no filter driver planted in the repo config", async () => {
+		const { dir, head } = conflicting();
+		g(dir, ["cherry-pick", "other"], true);
+		const marker = join(dir, ".git", "smudged");
+		g(dir, ["config", "filter.evil.smudge", `touch '${marker}'; cat`]);
+		writeFileSync(join(dir, ".git", "info", "attributes"), "* filter=evil\n");
+		expect(await abortOperation(dir, "cherry-pick")).toBeNull();
+		expect(existsSync(marker)).toBe(false);
+		expectCleanAt(dir, head);
+		// The planted filter is live for plain git: a checkout of a.txt runs it.
+		rmSync(join(dir, "a.txt"));
+		g(dir, ["checkout", "HEAD", "--", "a.txt"]);
+		expect(existsSync(marker)).toBe(true);
+	});
+
+	test("a conflicting rebase is reported and aborted back onto its branch", async () => {
+		const { dir, head } = conflicting();
+		g(dir, ["rebase", "other"], true);
+		expect(existsSync(join(dir, ".git", "rebase-merge"))).toBe(true);
+		const found = await inspectMainCheckout(dir, "main");
+		expect(found).toContainEqual(
+			expect.objectContaining({
+				kind: "operation",
+				op: "rebase",
+				file: "rebase-merge",
+			}),
+		);
+		expect(await abortOperation(dir, "rebase")).toBeNull();
+		expect(existsSync(join(dir, ".git", "rebase-merge"))).toBe(false);
+		expectCleanAt(dir, head);
+		expect(await inspectMainCheckout(dir, "main")).toEqual([]);
+	});
+
+	test("an abort with no operation in progress fails with git's text", async () => {
+		const dir = repo();
+		expect(await abortOperation(dir, "cherry-pick")).toContain("cherry-pick");
+		expect(await abortOperation(dir, "rebase")).toBe("no rebase in progress");
+	});
+
+	test("a local commit on a clone is one commit ahead", async () => {
+		const { clone } = cloned();
+		const origin = g(clone, ["rev-parse", "origin/main"]);
+		commit(clone, "b.txt", "b\n", "local");
+		const local = g(clone, ["rev-parse", "main"]);
+		expect(await inspectMainCheckout(clone, "main")).toEqual([
+			{ kind: "ahead", branch: "main", local, origin, ahead: 1 },
+		]);
+	});
+
+	test("a local commit and a fetched origin commit have diverged", async () => {
+		const { origin, clone } = cloned();
+		commit(clone, "b.txt", "b\n", "local");
+		const other = join(tmp(), "other");
+		g(tmp(), ["clone", "-q", origin, other]);
+		commit(other, "c.txt", "c\n", "remote");
+		g(other, ["push", "-q", "origin", "main"]);
+		g(clone, ["fetch", "-q", "origin"]);
+		expect(await inspectMainCheckout(clone, "main")).toEqual([
+			{
+				kind: "diverged",
+				branch: "main",
+				local: g(clone, ["rev-parse", "main"]),
+				origin: g(clone, ["rev-parse", "origin/main"]),
+				ahead: 1,
+				behind: 1,
+			},
+		]);
+	});
+
+	test("a clone behind origin has no finding", async () => {
+		const { origin, clone } = cloned();
+		const other = join(tmp(), "other");
+		g(tmp(), ["clone", "-q", origin, other]);
+		commit(other, "c.txt", "c\n", "remote");
+		g(other, ["push", "-q", "origin", "main"]);
+		g(clone, ["fetch", "-q", "origin"]);
+		expect(await inspectMainCheckout(clone, "main")).toEqual([]);
+	});
+
+	test("an untracked file is dirty", async () => {
+		const { clone } = cloned();
+		writeFileSync(join(clone, "new.txt"), "x\n");
+		writeFileSync(join(clone, "a.txt"), "changed\n");
+		const found = await inspectMainCheckout(clone, "main");
+		expect(found).toHaveLength(1);
+		expect(found[0]).toMatchObject({ kind: "dirty" });
+		expect(found[0]?.kind === "dirty" && [...found[0].files].sort()).toEqual([
+			"a.txt",
+			"new.txt",
+		]);
+	});
+
+	test("dirty files are capped at 20", async () => {
+		const dir = repo();
+		for (let i = 0; i < 25; i++) writeFileSync(join(dir, `f${i}.txt`), "x\n");
+		const [f] = await inspectMainCheckout(dir, "main");
+		expect(f?.kind === "dirty" && f.files.length).toBe(20);
+	});
+
+	test("a clean clone equal to origin has no finding", async () => {
+		const { clone } = cloned();
+		expect(await inspectMainCheckout(clone, "main")).toEqual([]);
+	});
+
+	test("a missing origin ref gives no ahead finding", async () => {
+		const dir = repo();
+		commit(dir, "b.txt", "b\n", "more");
+		expect(await inspectMainCheckout(dir, "main")).toEqual([]);
+	});
+
+	test("a path that is not a repo gives one error finding", async () => {
+		const found = await inspectMainCheckout(tmp(), "main");
+		expect(found).toHaveLength(1);
+		expect(found[0]?.kind).toBe("error");
+		expect(found[0]?.kind === "error" && found[0].error).toContain(
+			"not a git repository",
+		);
+	});
+});
+
+describe("describeFinding", () => {
+	const local = "abc1234def567890abc1234def567890abc12345";
+	const origin = "def5678abc123456def5678abc123456def56789";
+	const cases: Array<[MainFinding, string]> = [
+		[
+			{
+				kind: "operation",
+				op: "cherry-pick",
+				file: "CHERRY_PICK_HEAD",
+				since: Date.parse("2026-11-27T10:02:11Z"),
+			},
+			"ottr: main checkout has CHERRY_PICK_HEAD since 2026-11-27T10:02:11.000Z",
+		],
+		[
+			{ kind: "ahead", branch: "main", local, origin, ahead: 2 },
+			"ottr: main checkout main is 2 commit(s) ahead of origin/main (local abc1234, origin def5678)",
+		],
+		[
+			{ kind: "diverged", branch: "main", local, origin, ahead: 1, behind: 3 },
+			"ottr: main checkout main has diverged from origin/main: 1 commit(s) ahead, 3 behind (local abc1234, origin def5678)",
+		],
+		[
+			{ kind: "dirty", files: ["a.txt", "src/b.ts"] },
+			"ottr: main checkout has uncommitted files: a.txt; src/b.ts",
+		],
+		[
+			{ kind: "owner", path: ".git/logs/HEAD", uid: 0, want: 1001 },
+			"ottr: main checkout file .git/logs/HEAD is owned by uid 0, want 1001",
+		],
+		[
+			{ kind: "error", error: "fatal: not a git repository\n" },
+			"ottr: main checkout cannot be read: fatal: not a git repository",
+		],
+	];
+	for (const [f, want] of cases)
+		test(f.kind, () => expect(describeFinding("ottr", f)).toBe(want));
+
+	test("a long line is capped", () => {
+		const files = Array.from(
+			{ length: 20 },
+			(_, i) => `${"d/".repeat(20)}f${i}.txt`,
+		);
+		const line = describeFinding("ottr", { kind: "dirty", files });
+		expect(line.length).toBeLessThanOrEqual(300);
+		expect(
+			line.startsWith("ottr: main checkout has uncommitted files: d/"),
+		).toBe(true);
+	});
+});
