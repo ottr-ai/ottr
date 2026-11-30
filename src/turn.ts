@@ -8488,8 +8488,8 @@ export function createTurnLoop(
 
 	/** The merge push and the OTTR-510 automatic rebase retry push through the same helper.
 	 * `refused` stays null for every non-merge turn: only a merge settle pays for the hold-tip
-	 * read. `opts` reaches serverMergePush (OTTR-1353: the rebased head, or the recovery
-	 * receipt). */
+	 * read. `opts` reaches serverMergePush (OTTR-1353: the rebased head of a converged
+	 * automatic rebase). */
 	async function serverPush(
 		st: TurnSettle,
 		opts: MergePushOptions = {},
@@ -9580,14 +9580,7 @@ export function createTurnLoop(
 		branch: string | null,
 	): Promise<void> {
 		st.postMergeBase = await mainTipBeforePush(st);
-		// OTTR-1353: a recovery turn rebased the card branch in its own worktree, so the
-		// local target still sits at the board's receipt; that receipt lets the server move
-		// the target to the worktree head.
-		const opts: MergePushOptions =
-			st.task.pushRetries > 0 && st.task.mainBase !== null
-				? { replaceTip: st.task.mainBase }
-				: {};
-		let p = await serverPush(st, opts);
+		let p = await serverPush(st);
 		let authLogged = false;
 		for (let attempt = 1; ; attempt++) {
 			if (p.status === "skipped") break;
@@ -9602,7 +9595,7 @@ export function createTurnLoop(
 				await logPushAuthKind(st);
 			}
 			if (!(await retryFailedPush(st, branch, attempt))) break;
-			p = await serverPush(st, opts);
+			p = await serverPush(st);
 		}
 	}
 
@@ -10276,8 +10269,7 @@ export function createTurnLoop(
 		return await runRebaseGates(st, branch, retries, ruleHint, next, rb.tip);
 	}
 
-	/** Queues the rebase recovery merge turn (OTTR-510); the agent rebases in its own
-	 * worktree and the server moves the target afterward (OTTR-1353). The gates can run minutes: re-fetch
+	/** Queues the rebase recovery merge turn (OTTR-510). The gates can run minutes: re-fetch
 	 * so the prompt's "the server has fetched origin" stays true when the recovery turn
 	 * starts. Steering that landed mid-run rides the rebase turn, its authorship leading —
 	 * the same rule a hold park follows under queued user text. */

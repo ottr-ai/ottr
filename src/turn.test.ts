@@ -39981,7 +39981,7 @@ describe("rebase recovery turn writes only its worktree (OTTR-1353)", () => {
 			expect(queued.state).toBe("queued");
 			expect(queued.pushRetries).toBe(1);
 			expect(queued.pendingPrompt).toContain(
-				"In your worktree, rebase this card's branch onto origin/main",
+				"In your worktree, rebase ott/x onto origin/main",
 			);
 			expect(queued.pendingPrompt).toContain(
 				"Do not run git in the main checkout",
@@ -39992,7 +39992,8 @@ describe("rebase recovery turn writes only its worktree (OTTR-1353)", () => {
 			expect(await refTip(main, "refs/remotes/origin/main")).toBe(upstream);
 
 			// Turn 2: the recovery turn. The agent rebases in its worktree; the server
-			// moves local main from the receipt to the worktree head and pushes.
+			// resets local main from the receipt to origin, fast-forwards it to the
+			// worktree head, and pushes (OTTR-1365).
 			await loop.runTurn(store.name, task.id);
 			if (agentError !== null) throw agentError;
 			expect(record.runs).toHaveLength(2);

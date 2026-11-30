@@ -76,30 +76,26 @@ Git environment tests do not assume that the caller lacks `GIT_CONFIG_COUNT`. Re
 ## Non-goals
 
 - No change to merge location, integration order, or push authority.
-- No new dependency, schema, prompt wording, or visible UI. The OTTR-1353 recovery prompt below is the one approved wording change.
+- No new dependency, schema, prompt wording, or visible UI.
 - No weaker filesystem or uid-isolation checks.
 - No change to other local agent kinds or the general omp run-directory design.
 
 ## Rebase recovery turn (OTTR-1353)
 
-The server's own git runs as root in the main checkout: the fast-forward and the automatic rebase. A file or directory that this git creates is root-owned. The merge agent runs as the project uid, so it cannot replace a file inside a root-owned directory of the main checkout. The user chose this behavior on 2026-11-29:
+The server's own git runs as root in the main checkout: the fast-forward and the automatic rebase. A file or directory that this git creates is root-owned. The merge agent runs as the project uid, so it cannot replace a file inside a root-owned directory of the main checkout. The user chose this behavior on 2026-11-29: the recovery turn rebases in its worktree, and the server moves main.
 
-1. The recovery turn never writes the main checkout. `rebaseRetryPrompt` tells the agent to rebase the card branch onto `origin/<branch>` in its own worktree, run the gates, and report integrated. The prompt also tells the agent not to run git in the main checkout.
-2. After the integrated report, the server moves the local target branch to the worktree HEAD, and then pushes it. The move needs all of these conditions:
-   - The card has a recovery turn (`pushRetries` is more than 0).
-   - The local target branch is at the card's receipt (`mainBase`). Only the board writes this receipt, after its own fast-forward or rebase.
-   - `refs/remotes/origin/<branch>` is an ancestor of the worktree HEAD.
-3. When the local target branch is an ancestor of the worktree HEAD, the normal fast-forward runs. When a condition fails, the server moves nothing, and the card parks at `needs_you` with the reason.
-4. A checked-out target branch moves with `git reset --keep` on the sealed live-refs stub, as `resetBranchTo` does. A target branch that is not checked out moves with `git update-ref` and the receipt as the old value.
-5. The push and its retry budget do not change. If origin moves again before the push, the push is rejected and the automatic rebase runs. If that rebase or its gates fail, the server queues one more recovery turn. When the budget (2) is spent, the card parks at `needs_you`.
+OTTR-1365 implements the prompt and the server move. See "Server steps" in [the main checkout guard spec](main-checkout-guard.md). This section adds these rules:
 
-The automatic rebase moves the local target branch, but the worktree HEAD stays at the old head. Thus the retry push after a converged automatic rebase lands the rebased tip as its integration head, not the worktree HEAD. Before this fix, that push failed with `cannot fast-forward to the integration head`, and every converged automatic rebase queued a recovery turn.
+1. The automatic rebase moves the local target branch, but the worktree HEAD stays at the rejected head. Thus the retry push after a converged automatic rebase lands the rebased tip, not the worktree HEAD. Before this fix, that push failed with `cannot fast-forward to the integration head`, and every converged automatic rebase queued a recovery turn.
+2. `fetchOriginBranch` returns a failed fetch as its result. The origin re-check and both recovery fetches treat that result as a failure. Thus no recovery turn starts on a stale origin ref.
+3. If origin moves again after the agent rebases, the push is rejected and the automatic rebase runs. If that rebase or its gates fail, the server queues one more recovery turn. When the budget (2) is spent, the card parks at `needs_you`.
 
 Acceptance checks:
 
 - A turn test with a real git repo queues the recovery turn after an automatic rebase conflict. The recovery agent rebases in its worktree, and the server moves the local target branch and pushes. The main checkout does not change while the agent runs.
 - Under a root runner, the same test runs the agent with a second uid, and the main checkout holds a root-owned directory. A negative control shows that `git rebase` in the main checkout fails for that uid. Without a root runner, this test skips and its name says so.
-- `serverMergePush` tests cover each move condition and the head of a converged automatic rebase.
+- A `serverMergePush` test lands the rebased tip of a converged automatic rebase.
+- Turn tests show that a fetch error result parks the card and queues no recovery turn.
 
 ## Known limits
 

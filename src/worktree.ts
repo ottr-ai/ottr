@@ -2014,9 +2014,7 @@ export async function integrationSha(
  * refuses (the branch is not ahead of the target, an unconcluded merge in the main
  * checkout) returns `failed` with git's reason and full output — the same parking shape
  * as a failed push. `opts.head` lands that head instead of the integration head (the
- * rebased tip of a converged automatic rebase). `opts.replaceTip` lets a recovery turn's
- * head replace a local target that cannot fast-forward, but only from the board's own
- * receipt and only onto a head that contains origin (OTTR-1353).
+ * rebased tip of a converged automatic rebase, OTTR-1353).
  */
 async function serverFastForward(
 	mainPath: string,
@@ -2076,28 +2074,14 @@ async function serverFastForward(
 		["merge-base", "--is-ancestor", local, head],
 		mainPath,
 	);
+	if (ffable.code !== 0)
+		return {
+			status: "failed",
+			error: redactUrlCredentials(
+				`the target branch ${branch} cannot fast-forward to the integration head ${head}`,
+			),
+		};
 	const checkedOut = await checkedOutBranch(mainPath);
-	if (ffable.code !== 0) {
-		const refused = `the target branch ${branch} cannot fast-forward to the integration head ${head}`;
-		if (opts.replaceTip === undefined)
-			return { status: "failed", error: redactUrlCredentials(refused) };
-		const reason = await replaceTarget(
-			mainPath,
-			target,
-			branch,
-			local,
-			head,
-			opts.replaceTip,
-			checkedOut === branch,
-		);
-		if (reason !== null)
-			return {
-				status: "failed",
-				error: redactUrlCredentials(`${refused}; ${reason}`),
-			};
-		onTargetUpdate?.(head);
-		return { status: "done", output: "" };
-	}
 	const r =
 		checkedOut === branch
 			? await git(["merge", "--ff-only", head], mainPath)
@@ -2118,45 +2102,9 @@ async function serverFastForward(
 	return { status: "done", output: `${r.stdout}${r.stderr}`.trim() };
 }
 
-/**
- * OTTR-1353: the recovery turn rebases the card branch in its own worktree, so the local
- * target (still at the board's receipt of its own fast-forward or rebase) cannot
- * fast-forward to that head. The board moves it only from that receipt and only onto a
- * head that contains origin, so no local-only commit and no unfetched origin state is
- * lost. Null when moved, else the refusal reason.
- */
-async function replaceTarget(
-	mainPath: string,
-	target: string,
-	branch: string,
-	local: string,
-	head: string,
-	replaceTip: string,
-	checkedOut: boolean,
-): Promise<string | null> {
-	if (local !== replaceTip)
-		return `it no longer sits at the recovery receipt ${replaceTip}`;
-	const contains = target.startsWith("origin/")
-		? await git(
-				["merge-base", "--is-ancestor", `refs/remotes/origin/${branch}`, head],
-				mainPath,
-			)
-		: null;
-	if (contains?.code !== 0)
-		return `the integration head does not contain origin/${branch}`;
-	// The checked-out branch moves on the sealed stub with --keep (resetBranchTo); any
-	// other branch moves by update-ref with the receipt as the old value, so a racing
-	// writer fails the move instead of being overwritten.
-	const moved = checkedOut
-		? await resetBranchTo(mainPath, branch, head)
-		: (await git(["update-ref", `refs/heads/${branch}`, head, local], mainPath))
-				.code === 0;
-	return moved ? null : "the move refused";
-}
-
-/** OTTR-1353: serverMergePush overrides. `head` lands instead of the integration head;
- * `replaceTip` is the recovery receipt that allows replacing a non-fast-forward target. */
-export type MergePushOptions = { head?: string; replaceTip?: string };
+/** OTTR-1353: serverMergePush override. After a converged automatic rebase the worktree
+ * HEAD still holds the rejected head, so `head` lands the rebased tip instead. */
+export type MergePushOptions = { head?: string };
 
 /** Result of serverMergePush and its helpers. */
 type MergePushResult =

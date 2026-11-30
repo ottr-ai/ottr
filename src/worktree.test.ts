@@ -730,20 +730,6 @@ describe("serverMergePush", () => {
 		}
 	});
 
-	/** OTTR-1353: origin moved during the merge (a twin pushes move.txt) after the clone's
-	 * local main merged the card's work; origin/main is fetched. */
-	const movedOrigin = async (f: ReturnType<typeof fixture>) => {
-		const twin = join(f.dir, "twin");
-		run(f.dir, "clone", "-q", f.bare, twin);
-		const id = ["-c", "user.name=t", "-c", "user.email=t@t"];
-		writeFileSync(join(twin, "move.txt"), "moved");
-		run(twin, "add", ".");
-		run(twin, ...id, "commit", "-qm", "another writer");
-		run(twin, "push", "-q", "origin", "main");
-		expect(await fetchOriginBranch(f.main, "main", f.bare)).toBeNull();
-		return id;
-	};
-
 	test("the retry push after a converged automatic rebase lands the rebased tip", async () => {
 		const f = fixture();
 		try {
@@ -801,101 +787,6 @@ describe("serverMergePush", () => {
 			expect(r.status).toBe("pushed");
 			expect(run(f.bare, "rev-parse", "main")).toBe(rb.tip);
 			expect(tips).toEqual([rb.tip]);
-		} finally {
-			rmSync(f.dir, { recursive: true, force: true });
-		}
-	});
-
-	for (const checkedOut of [true, false])
-		test(`a recovery turn's rebased worktree head replaces the local main at the receipt (${checkedOut ? "checked out" : "not checked out"})`, async () => {
-			const f = fixture();
-			try {
-				const receipt = run(f.main, "rev-parse", "refs/heads/main");
-				const id = await movedOrigin(f);
-				run(f.wt, ...id, "rebase", "-q", "origin/main");
-				const head = run(f.wt, "rev-parse", "HEAD");
-				if (!checkedOut) run(f.main, "checkout", "-q", "--detach");
-				const tips: string[] = [];
-				const r = await serverMergePush(
-					f.main,
-					f.wt,
-					"origin/main",
-					"ott/x",
-					null,
-					f.bare,
-					true,
-					(tip) => tips.push(tip),
-					{ replaceTip: receipt },
-				);
-				expect(r.status).toBe("pushed");
-				expect(run(f.main, "rev-parse", "refs/heads/main")).toBe(head);
-				expect(run(f.bare, "rev-parse", "main")).toBe(head);
-				expect(tips).toEqual([head]);
-				// A checked-out main moves its files too; a detached checkout stays put.
-				expect(existsSync(join(f.main, "move.txt"))).toBe(checkedOut);
-			} finally {
-				rmSync(f.dir, { recursive: true, force: true });
-			}
-		});
-
-	test("a local main off the recovery receipt refuses the move", async () => {
-		const f = fixture();
-		try {
-			const id = await movedOrigin(f);
-			run(f.wt, ...id, "rebase", "-q", "origin/main");
-			const local = run(f.main, "rev-parse", "refs/heads/main");
-			const origin = run(f.bare, "rev-parse", "main");
-			const r = await serverMergePush(
-				f.main,
-				f.wt,
-				"origin/main",
-				"ott/x",
-				null,
-				f.bare,
-				true,
-				undefined,
-				{ replaceTip: run(f.main, "rev-parse", "main~1") },
-			);
-			if (r.status !== "failed")
-				throw new Error(`expected failed, got ${r.status}`);
-			expect(r.error).toContain("cannot fast-forward");
-			expect(r.error).toContain("no longer sits at the recovery receipt");
-			expect(run(f.main, "rev-parse", "refs/heads/main")).toBe(local);
-			expect(run(f.bare, "rev-parse", "main")).toBe(origin);
-		} finally {
-			rmSync(f.dir, { recursive: true, force: true });
-		}
-	});
-
-	test("a recovery head without origin/main refuses the move", async () => {
-		const f = fixture();
-		try {
-			await movedOrigin(f);
-			// The board's automatic rebase moved local main (the receipt); the worktree
-			// was never rebased, so its head lacks the fetched origin commit.
-			const rb = await rebaseTargetBranch(
-				f.main,
-				"main",
-				run(f.main, "rev-parse", "refs/heads/main"),
-			);
-			if (!rb.ok) throw new Error(`rebase failed: ${rb.error}`);
-			const origin = run(f.bare, "rev-parse", "main");
-			const r = await serverMergePush(
-				f.main,
-				f.wt,
-				"origin/main",
-				"ott/x",
-				null,
-				f.bare,
-				true,
-				undefined,
-				{ replaceTip: rb.tip },
-			);
-			if (r.status !== "failed")
-				throw new Error(`expected failed, got ${r.status}`);
-			expect(r.error).toContain("does not contain origin/main");
-			expect(run(f.main, "rev-parse", "refs/heads/main")).toBe(rb.tip);
-			expect(run(f.bare, "rev-parse", "main")).toBe(origin);
 		} finally {
 			rmSync(f.dir, { recursive: true, force: true });
 		}
