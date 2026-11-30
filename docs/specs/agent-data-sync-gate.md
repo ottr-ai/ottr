@@ -73,9 +73,11 @@ to the calling run's own card and project.
      path the contract maps nowhere refuses the request (HTTP 400) before
      any record exists; the tool accepts at most 16.
   7. The gate installs an immutable snapshot of HEAD: `git rev-parse HEAD`
-     pins the commit (recorded as `head`), `git archive <head>` piped into
-     `tar -x` fills a fresh root-owned 0700 temp dir the turn uid cannot
-     reach, and the gate runs `node <alate checkout>/sync.mjs --data .`
+     pins the commit (recorded as `head`), `git archive <head>` — run on the
+     sealed git path, so a planted `filter.<driver>.smudge` cannot execute at
+     extract time — piped into `tar -x` fills a fresh root-owned 0700 temp
+     dir the turn uid cannot reach, and the gate runs
+     `node <alate checkout>/sync.mjs --data .`
      with cwd at that snapshot. The command is the documented one; the
      data it reads is the archive, so worktree disk tricks cannot change
      what sync installs. Env pinning: the child env takes `ALATE_HOME`

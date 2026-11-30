@@ -93,7 +93,9 @@ The source and installed sha256 pair for every file of one project.
 
 1. Resolve the ref to a commit sha (`git rev-parse HEAD` or
    `git rev-parse refs/heads/main` in the worktree, pinned git env).
-2. Extract `git archive <sha>` into a fresh 0700 temp dir (the OTTR-1267
+2. Extract `git archive <sha>` on the board's sealed git path (a stub gitdir
+   with no repo config and no `info/attributes`, so a planted filter driver
+   cannot run at extract time) into a fresh 0700 temp dir (the OTTR-1267
    snapshot step).
 3. For each file below `projects/<project>/` in the snapshot, hash the
    source and the installed twin (`<workspace>/<project>/<rest>`, the

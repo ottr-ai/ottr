@@ -36,7 +36,7 @@ import type {
 	SyncGateRun,
 	SyncGateSkip,
 } from "./types.ts";
-import { GIT_CONFIG_PINS, NO_EXT_DIFF } from "./worktree.ts";
+import { GIT_CONFIG_PINS, NO_EXT_DIFF, openGitStub } from "./worktree.ts";
 
 /** The only project whose cards may run the gate: the data repo the sync installs. */
 export const SYNC_GATE_PROJECT = "agent-data";
@@ -324,7 +324,14 @@ export async function checkCleanWorktree(
 /** Extracts an immutable snapshot of one commit into a fresh root-owned 0700
  *  temp dir: `git archive <sha>` piped into `tar -x`. The worktree's disk bytes
  *  never reach the snapshot, so assume-unchanged edits and ignored files cannot
- *  change what sync installs. The caller removes the dir. */
+ *  change what sync installs. The archive runs on the board's sealed git path
+ *  (a stub gitdir from openGitStub, like sealedGit): the shared gitdir is
+ *  turn-writable (R5-1) and `git archive` applies conversion filters, so a
+ *  planted `filter.<driver>.smudge` plus a committed `.gitattributes` naming
+ *  that driver would otherwise run the planted command as the server uid at
+ *  extract time. The stub holds no repo config and no info/attributes, so the
+ *  planted driver name resolves to nothing and the committed blob bytes reach
+ *  the snapshot unchanged. The caller removes the dir. */
 async function extractSnapshot(
 	worktree: string,
 	head: string,
@@ -332,12 +339,28 @@ async function extractSnapshot(
 	home: string,
 ): Promise<string> {
 	const dir = await mkdtemp(join(tmpdir(), "ottr-syncgate-snap-"));
-	await new Promise<void>((resolve, reject) => {
-		const archive = spawn("git", [...GIT_CONFIG_PINS, "archive", head], {
-			cwd: worktree,
-			env: gateEnv(alateDir, home),
-			stdio: ["ignore", "pipe", "pipe"],
-		});
+	const stub = await openGitStub(worktree, false);
+	if (!("run" in stub))
+		throw new Error(`sealed archive failed: ${stub.stderr.trim()}`);
+	// GIT_NO_LAZY_FETCH stays prohibited: a missing blob must fail the gate, not
+	// start a promisor fetch whose transport the planted config could steer.
+	const env: NodeJS.ProcessEnv = {
+		...gateEnv(alateDir, home),
+		GIT_DIR: stub.dir,
+		GIT_OBJECT_DIRECTORY: stub.objectsDir,
+		GIT_NO_LAZY_FETCH: "1",
+	};
+	try {
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		const archive = spawn(
+			"git",
+			[...stub.pins, ...GIT_CONFIG_PINS, "archive", head],
+			{
+				cwd: worktree,
+				env,
+				stdio: ["ignore", "pipe", "pipe"],
+			},
+		);
 		const tar = spawn("tar", ["-x", "-C", dir], {
 			stdio: ["pipe", "ignore", "pipe"],
 		});
@@ -374,7 +397,10 @@ async function extractSnapshot(
 			tarCode = code;
 			settle();
 		});
-	});
+		await promise;
+	} finally {
+		stub.close();
+	}
 	return dir;
 }
 

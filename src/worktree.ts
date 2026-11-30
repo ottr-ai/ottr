@@ -539,6 +539,13 @@ const PROBED_CORE =
 interface GitStub {
 	/** The stub gitdir; an in-progress rebase state copy lands here for the abort path. */
 	dir: string;
+	/** The repo's real object store: the stub holds no objects of its own. A caller
+	 *  that spawns its own git child on the stub gitdir (the sync gate's sealed
+	 *  archive) passes it as GIT_OBJECT_DIRECTORY, exactly like run() does. */
+	objectsDir: string;
+	/** The argv prefix every run() call rides before the caller's args; the same
+	 *  child-spawning callers pass it too. */
+	pins: readonly string[];
 	/** One git call on the stub; never throws for a non-zero exit. */
 	run(args: string[]): Promise<GitResult>;
 	/** Deletes the stub. Every caller runs it, on every path. */
@@ -711,8 +718,17 @@ export async function openGitStub(
 			worktreePath,
 		);
 		if (pc !== null) return pc;
+		const pins: readonly string[] = [
+			"--no-optional-locks",
+			...keep,
+			// git-lfs finds its object cache through the gitdir, which is now the stub.
+			"-c",
+			`lfs.storage=${path.join(common, "lfs")}`,
+		];
 		built = {
 			dir: stub,
+			objectsDir: path.join(common, "objects"),
+			pins,
 			run: (args) =>
 				git(
 					[
