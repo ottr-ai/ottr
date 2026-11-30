@@ -6,21 +6,50 @@
  * source, and the checkout must sit on main.
  */
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, type Stats, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 export interface AgentDataResult {
 	ok: boolean;
 	skipped: boolean;
 	problems: string[];
+	/** Set only when skipped: "absent" (no checkout) or "unreadable" (present,
+	 *  permission denied for this uid) — OTTR-1358. */
+	skipReason?: "absent" | "unreadable";
+}
+
+/**
+ * Tells a missing checkout from one this uid cannot read: existsSync reports
+ * EACCES the same as ENOENT, so the old guard read an unreadable checkout as
+ * "not found" (OTTR-1358). Decision: an unreadable checkout still skips with
+ * exit 0 — on per-turn-uid workers /workspace holds other turns' mode-700
+ * agent-data checkouts as a matter of course, and a hard failure would turn
+ * every ottr turn's check red — but the skip names the real reason. Codes the
+ * probe does not know rethrow: a foreign stat failure must not read as a skip.
+ */
+function probeGitDir(
+	path: string,
+	stat: (path: string) => Stats,
+): "absent" | "unreadable" | "present" {
+	try {
+		stat(path);
+		return "present";
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return "absent";
+		if (code === "EACCES" || code === "EPERM") return "unreadable";
+		throw error;
+	}
 }
 
 export function checkAgentData(
 	agentRoot: string,
 	mainRoot: string,
+	stat: (path: string) => Stats = statSync,
 ): AgentDataResult {
-	if (!existsSync(join(agentRoot, ".git"))) {
-		return { ok: true, skipped: true, problems: [] };
+	const probe = probeGitDir(join(agentRoot, ".git"), stat);
+	if (probe !== "present") {
+		return { ok: true, skipped: true, problems: [], skipReason: probe };
 	}
 	const problems: string[] = [];
 	const branch = Bun.spawnSync(
@@ -75,7 +104,11 @@ function main(): number {
 		process.env.OTTR_AGENT_DATA_ROOT ?? join(mainRoot, "..", "agent-data");
 	const result = checkAgentData(agentRoot, mainRoot);
 	if (result.skipped) {
-		console.log(`agent-data-sync: skipped (${agentRoot} not found)`);
+		const reason =
+			result.skipReason === "unreadable"
+				? "unreadable: permission denied"
+				: "not found";
+		console.log(`agent-data-sync: skipped (${agentRoot} ${reason})`);
 		return 0;
 	}
 	if (!result.ok) {

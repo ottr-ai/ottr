@@ -91,6 +91,7 @@ describe("checkAgentData", () => {
 		const r = checkAgentData(join(f.agentRoot, "absent"), f.mainRoot);
 		expect(r.ok).toBe(true);
 		expect(r.skipped).toBe(true);
+		expect(r.skipReason).toBe("absent");
 	});
 
 	test("missing source copy fails and names the path", () => {
@@ -100,5 +101,36 @@ describe("checkAgentData", () => {
 		expect(
 			r.problems.some((p) => p.includes(join("projects", "ottr", "AGENTS.md"))),
 		).toBe(true);
+	});
+
+	test("unreadable checkout is a designed skip naming the reason (OTTR-1358)", () => {
+		const f = fixture("main", AGENTS);
+		// Injected fs error, not real chmod: root ignores chmod, and tests can
+		// run as root. statSync of <root>/.git failing EACCES is the observed
+		// worker layout (a mode-700 checkout owned by another turn uid).
+		const denied = (): never => {
+			const e = new Error("Permission denied") as NodeJS.ErrnoException;
+			e.code = "EACCES";
+			throw e;
+		};
+		const r = checkAgentData(f.agentRoot, f.mainRoot, denied);
+		expect(r).toEqual({
+			ok: true,
+			skipped: true,
+			problems: [],
+			skipReason: "unreadable",
+		});
+	});
+
+	test("a stat failure the probe does not know rethrows", () => {
+		const f = fixture("main", AGENTS);
+		const eio = (): never => {
+			const e = new Error("Input/output error") as NodeJS.ErrnoException;
+			e.code = "EIO";
+			throw e;
+		};
+		expect(() => checkAgentData(f.agentRoot, f.mainRoot, eio)).toThrow(
+			"Input/output error",
+		);
 	});
 });
