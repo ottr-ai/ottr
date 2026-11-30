@@ -37,6 +37,14 @@ x-worker: &worker
   # ponytail: estimate (Chrome + bun test + agent turns), not a measured peak. Run
   # `docker stats` under load and set about 2x the peak in the compose env file.
   mem_limit: ${OTTR_WORKER_MEM_LIMIT:-8g}
+  # Run limits (docs/specs/turn-resource-limits.md): a private cgroup namespace with
+  # the container's own subtree writable (Docker Engine 28.0 and later), so each run
+  # gets its own CPU and process cap. Podman and an older Docker do not know
+  # writable-cgroups: remove that line there. Run cgroups then stay off, and the
+  # board shows the limits-off finding (docs/WORKERS.md, "Run limits").
+  cgroup: private
+  security_opt:
+    - writable-cgroups=true
   # Stateless: task data for workers (sessions, logs, images) lives on the ottr-data
   # volume, clones and worktrees on workspace. Both mount at the server's paths, so
   # the absolute paths in a run request resolve the same. A dead worker is replaced

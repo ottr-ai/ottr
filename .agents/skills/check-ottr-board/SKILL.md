@@ -57,7 +57,7 @@ const post = (path, body) => fetch(base + path, { method: 'POST', headers: { ori
 
 ## 2. Run the board report
 
-The script `scripts/board-report.ts` in this skill's folder (`<skill-dir>` below) does steps 2 and 3 in one run. It reads only `GET /api/state`, the log mtimes, `mergeHold` from `src/scheduler.ts` and `git status`. It prints one markdown table (card, stage/state, verdict, note, reason), the main checkouts with an `ahead` flag, and the asked questions. Options appear next to each question; `*` marks the recommended one.
+The script `scripts/board-report.ts` in this skill's folder (`<skill-dir>` below) does steps 2 and 3 in one run. It reads only `GET /api/state`, the log mtimes, `mergeHold` from `src/scheduler.ts` and `git status`. It prints one markdown table (card, stage/state, verdict, note, reason), the main checkouts with an `ahead` flag, the host faults, and the asked questions. Options appear next to each question; `*` marks the recommended one.
 
 - Board mode: `bun <skill-dir>/scripts/board-report.ts`
 - Host mode: `docker exec -i ottr-server-1 bun - < <skill-dir>/scripts/board-report.ts`
@@ -73,6 +73,8 @@ The `## Main checkout findings` section shows the supervisor's own read of each 
 A project whose main checkout has uncommitted files is a finding on its own: the board banner warns that a pull or a stash on the main checkout can collide with commits from tasks. The files are usually scratch that an earlier turn left in the main checkout, or the user's own edits. Never delete or move them yourself: name the files, and ask the user.
 
 A main checkout that is `ahead` of origin while no merge turn of that project runs is a stop for the whole project: a server push failed, and each later merge lands only on the local `main` (2026-11-04: ottr `main` went to 12 ahead and 1 behind). In host mode, fetch with a token and compare with `git log --oneline origin/main..main` and `main..origin/main`; `git cherry origin/main main` marks duplicates with `-`. Go to step 4, row "local main diverged".
+
+Then read the `## Host faults` section. Each line is one finding of the supervisor's host checks (docs/specs/turn-resource-limits.md): `- <host> <kind>: <text>`. The text names the fault, the cause, and the repair or the operator action. A line that ends with `(repaired)` shows a repair that a host check did in the last 24 hours. It needs no action. Do the operator action for each other line, or name it in the report. `none` means that no check found a fault. `unknown (the board sends no hostFaults)` means that the board server is older than the host checks.
 
 ## 3. Sort each card
 

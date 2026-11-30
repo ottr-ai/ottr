@@ -77,6 +77,14 @@ export type CardRef = {
 	dependsOn?: string[];
 };
 
+/** One supervisor host-fault finding (src/types.ts HostFault), the fields the report prints. */
+export type HostFault = {
+	host: string;
+	kind: string;
+	text: string;
+	repaired: boolean;
+};
+
 /** The fields of GET /api/state the report reads; the real answer carries more. */
 export type BoardState = {
 	tasks: Card[];
@@ -85,6 +93,8 @@ export type BoardState = {
 	projects: Project[];
 	maxTotal: number | null;
 	drainUntil: number | null;
+	/** The supervisor's host-fault findings; absent on an older server. */
+	hostFaults?: HostFault[];
 };
 
 export type Facts = {
@@ -620,6 +630,19 @@ function openReviewsSection(
 	return out;
 }
 
+/** The "Host faults" section: one line per finding, "none" for an empty list, and
+ * "unknown" when an older board sends no hostFaults field. */
+function hostFaultsSection(faults: HostFault[] | undefined): string[] {
+	const out = ["", "## Host faults"];
+	if (faults === undefined) out.push("unknown (the board sends no hostFaults)");
+	else if (faults.length === 0) out.push("none");
+	for (const f of faults ?? [])
+		out.push(
+			`- ${f.host} ${f.kind}: ${f.text}${f.repaired ? " (repaired)" : ""}`,
+		);
+	return out;
+}
+
 export async function report(s: BoardState, now: number): Promise<string> {
 	const open = s.tasks.filter(
 		(t) =>
@@ -720,6 +743,7 @@ export async function report(s: BoardState, now: number): Promise<string> {
 	out.push("", "## Main checkouts");
 	for (const p of s.projects) out.push(checkoutLine(p));
 	out.push(...(await mainFindingsSection(s.projects)));
+	out.push(...hostFaultsSection(s.hostFaults));
 	if (questions.length > 0) out.push("", "## Questions", ...questions);
 	return out.join("\n");
 }

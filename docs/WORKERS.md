@@ -1017,6 +1017,54 @@ The HOME-only TMPDIR rule applies to full suites, not this focused check.
 
 Spec: [docs/specs/worker-turn-uid-isolation.md](specs/worker-turn-uid-isolation.md).
 
+## Run limits
+
+Each worker run gets its own limits, and the worker kills every process that
+a run leaves when the run ends.
+Spec: [docs/specs/turn-resource-limits.md](specs/turn-resource-limits.md).
+
+| Env (worker daemon) | Default | Limit |
+|---|---|---|
+| `OTTR_RUN_CPU_MAX` | half of the host CPUs, at least 2 | CPU cap of one run, in CPUs (decimal, `cpu.max`) |
+| `OTTR_RUN_PIDS_MAX` | `4096` | Process cap of one run, in tasks (`pids.max`, the kernel counts threads) |
+| `OTTR_RUN_SCRATCH_MAX` | `8g` | Scratch cap: bytes in the run's `TMPDIR` (bytes, or `512m`, `8g`) |
+
+- A value of `0` turns that limit off.
+- When a value does not parse, the worker logs one line at boot and uses the default.
+- The CPU cap and the process cap need run cgroups. The worker compose services set
+  `cgroup: private` and `security_opt: [writable-cgroups=true]` for them. This option
+  needs Docker Engine 28.0 or later.
+- Podman and Docker before 28.0 do not know `writable-cgroups`. There, remove that line
+  from `docker-compose.yml`. Run cgroups then stay off: the scratch cap still works,
+  but the run end kills no process past omp. The board shows the `limits-off` host
+  fault (follow-up card OTTR-1395 owns this case).
+- At boot, the worker log shows one `run limits:` line. It tells if run cgroups are on,
+  or why they are off.
+- When the scratch cap stops a run, the card goes to `needs_you` with the reason. Free
+  space or raise `OTTR_RUN_SCRATCH_MAX`, then reply.
+- The scratch cap is a stop rule, not a quota. The worker checks the run's `TMPDIR`
+  every 5 s and at run end. A write burst inside one 5 s sample can pass the cap. The
+  worst case is the 20 GB `/tmp` fallback, which one burst can fill.
+- A run ends when its own process exits. With run cgroups on, the worker then kills
+  every process of the run, also one that holds the run's output pipes. A pipe that a
+  process still holds after 5 s is closed, and the run's stderr tail says so. Then the
+  run's scratch goes.
+- When `/tmp` is more than 90% full, the board shows a host fault. The worker deletes
+  nothing in `/tmp` by itself: free space by hand.
+
+To prove the limits in a worker container with writable cgroups, run the drill from a
+source checkout. The image has `src/` but no `scripts/`, so copy the drill in first:
+
+```sh
+docker compose exec worker-a mkdir -p /app/scripts
+docker compose cp scripts/drill-run-limits.ts worker-a:/app/scripts/drill-run-limits.ts
+docker compose exec worker-a bun /app/scripts/drill-run-limits.ts
+```
+
+The drill runs a fork bomb and a normal run side by side with a process cap of 32. It
+prints `PASS` or `FAIL` for each case and exits 1 when a case fails. When run cgroups
+are not writable, it prints the reason and exits 2.
+
 ## Env settings
 
 - Server: `OTTR_WORKER_URLS` (comma-separated, e.g.

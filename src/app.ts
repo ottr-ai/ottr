@@ -492,6 +492,7 @@ import {
 	type CheckRoutingSetting,
 	DONE_PAGE,
 	doneReadKey,
+	type HostFault,
 	type ListedTask,
 	newestLanded,
 	type OrphanProcess,
@@ -899,6 +900,9 @@ interface AppDeps {
 	/** OTTR-1365: the supervisor's main checkout notices (a finding it did not repair, or a
 	 * repair it made, with the exact state); absent = none. */
 	mainCheckoutNotices?: () => string[];
+	/** OTTR-1366: the supervisor's host-fault findings for the state frame and the bell;
+	 * absent = none. */
+	hostFaults?: () => HostFault[];
 	/** The board's live runs (project, id, runner hostname or "server", Stryker progress), so the
 	 * /system view can name the runs waiting on a runner's mutation lock; absent = none. */
 	liveRuns?: () => LiveRun[];
@@ -7159,6 +7163,7 @@ export async function createApp(deps: AppDeps) {
 			await yieldLoop();
 		}
 		const scan = await currentOrphanScan();
+		const hostFaults = deps.hostFaults?.() ?? [];
 
 		// Advisory only: a sick credential store yields no sign-in advisories, not a failed state.
 		let list: SignIn[] = [];
@@ -7226,6 +7231,7 @@ export async function createApp(deps: AppDeps) {
 			inboxSeen: await loadInboxSeen(),
 			orphans: scan.orphans,
 			orphansError: scan.error,
+			hostFaults,
 			keptWorktrees: { held: keptHeld, stale: keptStale, cards: keptCards },
 			drainUntil: drainUntil > now ? drainUntil : null,
 			drainCommits: drainUntil > now ? drainCommits : null,
@@ -7248,6 +7254,11 @@ export async function createApp(deps: AppDeps) {
 				// OTTR-1365: the main checkout guard's findings and repairs; deduped and
 				// expiring in the supervisor.
 				...(deps.mainCheckoutNotices?.() ?? []),
+				// OTTR-1366: one line per supervisor host-fault finding. The server's own
+				// /dev/null finding is left out: the guard's notice line above names it.
+				...hostFaults
+					.filter((f) => !(f.host === "server" && f.kind === "devnull"))
+					.map((f) => f.text),
 				// OTTR-942: the PR watcher's skipped-review notices; one per PR and head.
 				...prWatcher.skipNotices(),
 				...(githubApp === null ? [] : [appCheckWarning(appCheck)]).filter(

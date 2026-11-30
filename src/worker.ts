@@ -6,7 +6,12 @@ import {
 	sweepCacheRootsLog,
 } from "./cachesweep.ts";
 import { auditProvisioned, rulesDirEntries } from "./provision.ts";
-import { sweepTmpDirsLogged, touchRunMarkers } from "./tmpsweep.ts";
+import { bootRunCgroups, parseRunLimits } from "./runLimits.ts";
+import {
+	formatBytes,
+	sweepTmpDirsLogged,
+	touchRunMarkers,
+} from "./tmpsweep.ts";
 import {
 	bootTurnIsolation,
 	ensureForkCapacity,
@@ -42,7 +47,21 @@ if (import.meta.main) {
 		const forkNote = ensureForkCapacity();
 		if (forkNote !== null) console.log(`turn-uid: ${forkNote}`);
 	}
+	// OTTR-1366 (docs/specs/turn-resource-limits.md): each run gets its own cgroup with
+	// a CPU cap and a process cap when this container's cgroup is writable; the run
+	// tag and the scratch cap work either way.
+	const { limits: runLimits, notes: limitNotes } = parseRunLimits(process.env);
+	for (const note of limitNotes) console.log(note);
+	const runCgroups = await bootRunCgroups();
+	const capsText = `cpu ${runLimits.cpuMax || "off"}, pids ${runLimits.pidsMax || "off"}, scratch ${runLimits.scratchMaxBytes ? formatBytes(runLimits.scratchMaxBytes) : "off"}`;
+	console.log(
+		runCgroups.enabled
+			? `run limits: run cgroups on (${capsText})`
+			: `run limits: run cgroups off (${runCgroups.reason}); the run tag and the scratch cap stay on (${capsText})`,
+	);
 	const server = serveWorker({
+		runCgroups,
+		runLimits,
 		port: Number(process.env.WORKER_PORT) || 8787,
 		token,
 		// The provision guard audits this container's shared home when a run settles

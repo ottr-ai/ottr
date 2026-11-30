@@ -165,6 +165,7 @@ import {
 	rateLimitWaitMs,
 	rejectedReport,
 	resumePlan,
+	runLimitReason,
 	usageLimitResetMs,
 	WORKER_BUSY,
 } from "./runner.ts";
@@ -2613,12 +2614,23 @@ export function createTurnLoop(
 
 	/** Settles a re-bound row whose detached run finished (at recovery or on a later sweep): the
 	 * same lost-and-resume route as sweepLostTurns, but the reason names the restart, and a
-	 * detached completion is not a worker failure. */
+	 * detached completion is not a worker failure. A run the worker stopped at a run limit
+	 * parks at needs_you instead (runLimitRule's reason): a resume would hit the same cap. */
 	async function settleDetached(
 		e: TurnProject,
 		t: ListedTask,
 		turnId: number | null,
+		limitStop: string | undefined,
 	): Promise<void> {
+		if (limitStop)
+			return settleLostTurn(
+				e,
+				t,
+				turnId,
+				`the turn stopped at its run limit on the worker: ${limitStop}`,
+				runLimitReason(limitStop),
+				true,
+			);
 		await settleLostTurn(
 			e,
 			t,
@@ -2666,13 +2678,14 @@ export function createTurnLoop(
 	 * settled — nothing to finish), then queue the continue reply through restartResumePrompt
 	 * (a clean tree gets the unchanged-tree hint, an unknown tree collapses to "."). A cancel
 	 * that landed meanwhile owns the card: the row is settled, the card is left for cancelTask
-	 * to finish. */
+	 * to finish. `park` parks the card at needs_you with the reason and queues nothing. */
 	async function settleLostTurn(
 		e: TurnProject,
 		t: ListedTask,
 		turnId: number | null,
 		error: string,
 		needsReason: string,
+		park = false,
 	): Promise<void> {
 		const store = e.store;
 		await appendLog(
@@ -2728,6 +2741,10 @@ export function createTurnLoop(
 				(current.state !== "running" && current.state !== "preparing")
 			)
 				return;
+			if (park) {
+				await store.updateTask(t.id, { state: "needs_you", needsReason });
+				return;
+			}
 			const currentBase = current.pendingPrompt ?? resume;
 			await store.updateTask(t.id, {
 				state: "queued",
@@ -2823,7 +2840,7 @@ export function createTurnLoop(
 					);
 					return true;
 				}
-				await settleDetached(e, t, turn.id);
+				await settleDetached(e, t, turn.id, match.run.result?.limitStop);
 				return true;
 			}
 		}
@@ -3077,7 +3094,8 @@ export function createTurnLoop(
 		);
 		// Probe failure is not proof of a loss: leave the row open and retry next tick.
 		if (runs === null) return false;
-		if (runs.find((r) => r.id === watch.runId)?.running) return false;
+		const run = runs.find((r) => r.id === watch.runId);
+		if (run?.running) return false;
 		const sep = key.indexOf("/");
 		const e = projects.get(key.slice(0, sep));
 		const t = await e?.store.getTask(key.slice(sep + 1));
@@ -3089,7 +3107,7 @@ export function createTurnLoop(
 			return false;
 		}
 		try {
-			await settleDetached(e, t, turn.id);
+			await settleDetached(e, t, turn.id, run?.result?.limitStop);
 			detached.delete(key);
 			// The settle wrote the card's frame (OTTR-884): report the edge so the
 			// sweep's publish covers it like a lost-row settle.

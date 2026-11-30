@@ -14,7 +14,7 @@ import {
 import { dirname, join, relative, resolve } from "node:path";
 import type { TurnIdentity } from "./turnUid.ts";
 
-const CONFIG_ROOTS = [
+export const CONFIG_ROOTS = [
 	".omp/agent",
 	".omp/plugins",
 	".omp/modules",
@@ -33,14 +33,14 @@ const CONFIG_ROOTS = [
 	".gemini",
 	".opencode",
 ];
-const DATABASES = [
+export const DATABASES = [
 	"agent.db",
 	"history.db",
 	"transcripts.db",
 	"models.db",
 	"skill-descriptions.db",
 ];
-const AGENT_STATE = [
+export const AGENT_STATE = [
 	"sessions",
 	"blobs",
 	"hindsight-outbox",

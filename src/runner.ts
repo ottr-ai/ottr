@@ -782,6 +782,19 @@ const oomRule: ClassifyRule = (o, stage) => {
 			};
 };
 
+/** The needs_you reason of a run that the worker stopped at a run limit. */
+export function runLimitReason(limitStop: string): string {
+	return `The run stopped at its run limit: ${limitStop}. Free space or raise the limit on the worker, then reply.`;
+}
+
+/** The worker stopped the run at a run limit, for example the scratch cap
+ * (docs/specs/turn-resource-limits.md). No auto-continue: the same turn hits the
+ * same cap again, so a human frees space or raises the limit first. */
+const runLimitRule: ClassifyRule = (o, stage) =>
+	o.result.limitStop
+		? needsAt(stage, runLimitReason(o.result.limitStop))
+		: null;
+
 /** The death block: omp exited without a terminal report; every sub-rule shares the
  * `last` context for the final generic failure. */
 function deathRule(o: ClassifyInput, stage: Next["stage"]): Next | null {
@@ -977,6 +990,7 @@ const mergeOutcomeRule: ClassifyRule = (o, stage) => {
 const CLASSIFY_RULES: ClassifyRule[] = [
 	provisionRule,
 	killedRule,
+	runLimitRule,
 	backgroundWaitRule,
 	storeMountRule,
 	workerLostRule,

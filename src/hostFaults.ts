@@ -1,0 +1,319 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { hostname, uptime } from "node:os";
+import { join } from "node:path";
+import { type DevNullResult, devNullGuard } from "./devNullGuard.ts";
+import { redirectProxyHint } from "./proxyHint.ts";
+import { killCgroup as killRunCgroup } from "./runLimits.ts";
+import { type TmpDiskSpace, tmpDiskSpace } from "./tmpsweep.ts";
+
+/*
+ * OTTR-1366 worker-side host-fault checks (docs/specs/turn-resource-limits.md,
+ * Part 2). Each call runs every check and its safe repair: the kill of run
+ * cgroups of ended runs and the /dev/null guard. /tmp above TMP_USED_LIMIT and a
+ * hung `sync` get a notice only.
+ */
+
+export const TMP_USED_LIMIT = 0.9;
+export const STUCK_SYNC_MS = 10 * 60_000;
+
+export interface HostFaultReport {
+	host: string;
+	runLimits: { enabled: boolean; reason: string | null };
+	tmp: { freeBytes: number; totalBytes: number; usedRatio: number } | null;
+	/** Processes of ended runs' cgroups that the check killed. */
+	leftovers: {
+		pid: number;
+		command: string;
+		cgroup: string;
+		killed: boolean;
+	}[];
+	stuckSync: { pid: number; ageS: number; command: string; mounts: string[] }[];
+	devNull: { broken: boolean; repaired: boolean; notice: string | null };
+}
+
+type Leftover = HostFaultReport["leftovers"][number];
+
+const COMMAND_MAX = 200;
+
+function readText(path: string): string | null {
+	try {
+		return readFileSync(path, "utf8");
+	} catch {
+		return null;
+	}
+}
+
+function readCommand(procRoot: string, pid: number): string {
+	const raw = readText(join(procRoot, String(pid), "cmdline"));
+	if (raw === null) return "";
+	return raw.replace(/\0+$/, "").replaceAll("\0", " ").slice(0, COMMAND_MAX);
+}
+
+function pidDirs(procRoot: string): number[] {
+	let names: string[];
+	try {
+		names = readdirSync(procRoot);
+	} catch {
+		return [];
+	}
+	return names.filter((n) => /^\d+$/.test(n)).map(Number);
+}
+
+/** comm, state and starttime of one /proc/<pid>/stat line; null when unreadable.
+ * comm sits between the first '(' and the last ')' and may hold spaces or ')'. */
+function parseStat(
+	text: string,
+): { comm: string; state: string; startTicks: number } | null {
+	const open = text.indexOf("(");
+	const close = text.lastIndexOf(")");
+	if (open < 0 || close < open) return null;
+	const rest = text
+		.slice(close + 1)
+		.trim()
+		.split(/\s+/);
+	// rest[0] is field 3 (state); starttime is field 22.
+	const startTicks = Number(rest[19]);
+	if (rest[0] === undefined || !Number.isFinite(startTicks)) return null;
+	return { comm: text.slice(open + 1, close), state: rest[0], startTicks };
+}
+
+/** True when the pid is gone or only a zombie is left of it. */
+function pidGone(procRoot: string, pid: number): boolean {
+	const text = readText(join(procRoot, String(pid), "stat"));
+	if (text === null) return true;
+	const st = parseStat(text);
+	return st !== null && (st.state === "Z" || st.state === "X");
+}
+
+function bootTimeS(procRoot: string, now: number): number {
+	const m = /^btime\s+(\d+)$/m.exec(readText(join(procRoot, "stat")) ?? "");
+	return m?.[1] !== undefined
+		? Number(m[1])
+		: Math.floor(now / 1000 - uptime());
+}
+
+/** mountinfo escapes space, tab, newline and backslash as \ooo octal. */
+function unescapeMount(s: string): string {
+	return s.replace(/\\([0-7]{3})/g, (_, oct: string) =>
+		String.fromCharCode(Number.parseInt(oct, 8)),
+	);
+}
+
+/** Mount points of every fuse* filesystem in one mountinfo file. */
+function fuseMounts(mountinfoPath: string): string[] {
+	const mounts: string[] = [];
+	for (const line of (readText(mountinfoPath) ?? "").split("\n")) {
+		const sep = line.indexOf(" - ");
+		if (sep < 0) continue;
+		const mountPoint = line.slice(0, sep).split(" ")[4];
+		const fstype = line.slice(sep + 3).split(" ")[0] ?? "";
+		if (mountPoint !== undefined && fstype.startsWith("fuse"))
+			mounts.push(unescapeMount(mountPoint));
+	}
+	return mounts;
+}
+
+/** `sync` processes in state D for longer than STUCK_SYNC_MS. Never kills. */
+export function stuckSyncProcesses(opts?: {
+	procRoot?: string;
+	mountinfoPath?: string;
+	now?: number;
+	btimeS?: number;
+	clockTicks?: number;
+}): HostFaultReport["stuckSync"] {
+	const procRoot = opts?.procRoot ?? "/proc";
+	const now = opts?.now ?? Date.now();
+	const ticks = opts?.clockTicks ?? 100;
+	let btimeS = opts?.btimeS;
+	let mounts: string[] | null = null;
+	const stuck: HostFaultReport["stuckSync"] = [];
+	for (const pid of pidDirs(procRoot)) {
+		const text = readText(join(procRoot, String(pid), "stat"));
+		const st = text === null ? null : parseStat(text);
+		if (st === null || st.comm !== "sync" || st.state !== "D") continue;
+		btimeS ??= bootTimeS(procRoot, now);
+		const ageMs = now - (btimeS * 1000 + (st.startTicks / ticks) * 1000);
+		if (ageMs <= STUCK_SYNC_MS) continue;
+		mounts ??= fuseMounts(
+			opts?.mountinfoPath ?? join(procRoot, "self", "mountinfo"),
+		);
+		stuck.push({
+			pid,
+			ageS: Math.round(ageMs / 1000),
+			command: readCommand(procRoot, pid),
+			mounts,
+		});
+	}
+	return stuck;
+}
+
+export interface CollectHostFaultsOpts {
+	procRoot?: string;
+	tmpRoot?: string;
+	statfs?: (path: string) => TmpDiskSpace | null;
+	runLimits: { enabled: boolean; reason: string | null };
+	runsCgroupDir: string | null;
+	/** Cgroup dirs (full paths) of live runs under runsCgroupDir. */
+	liveCgroups: ReadonlySet<string>;
+	killCgroup?: (dir: string) => Promise<number[]>;
+	devNull?: { check(): DevNullResult };
+	now?: number;
+	mountinfoPath?: string;
+	host?: string;
+}
+
+function checkTmp(opts: CollectHostFaultsOpts): HostFaultReport["tmp"] {
+	const s = (opts.statfs ?? tmpDiskSpace)(opts.tmpRoot ?? "/tmp");
+	if (s === null) return null;
+	return {
+		freeBytes: s.freeBytes,
+		totalBytes: s.totalBytes,
+		usedRatio: s.totalBytes > 0 ? 1 - s.freeBytes / s.totalBytes : 0,
+	};
+}
+
+function leftoverCgroups(opts: CollectHostFaultsOpts): string[] {
+	const root = opts.runsCgroupDir;
+	if (root === null) return [];
+	let entries: { name: string; isDirectory(): boolean }[];
+	try {
+		entries = readdirSync(root, { withFileTypes: true });
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw err;
+	}
+	// A bare name in liveCgroups also guards its dir: a live run is never a target.
+	return entries
+		.filter((e) => e.isDirectory() && !opts.liveCgroups.has(e.name))
+		.map((e) => join(root, e.name))
+		.filter((dir) => !opts.liveCgroups.has(dir));
+}
+
+/** Runs every host-fault check and its safe repair once. */
+export async function collectHostFaults(
+	opts: CollectHostFaultsOpts,
+): Promise<HostFaultReport> {
+	const procRoot = opts.procRoot ?? "/proc";
+	const tmp = checkTmp(opts);
+	// Listed before the first await, so a run cgroup created later is never a target.
+	const cgroups = leftoverCgroups(opts);
+	const killCgroup = opts.killCgroup ?? killRunCgroup;
+	const leftovers: Leftover[] = [];
+	for (const dir of cgroups) {
+		// Commands are read before the kill: a killed pid has no cmdline.
+		const commands = new Map<number, string>();
+		for (const line of (readText(join(dir, "cgroup.procs")) ?? "").split(
+			"\n",
+		)) {
+			const pid = Number(line);
+			if (line !== "" && Number.isInteger(pid))
+				commands.set(pid, readCommand(procRoot, pid));
+		}
+		for (const pid of await killCgroup(dir))
+			leftovers.push({
+				pid,
+				command: commands.get(pid) ?? readCommand(procRoot, pid),
+				cgroup: dir,
+				killed: pidGone(procRoot, pid),
+			});
+	}
+	const stuckSync = stuckSyncProcesses({
+		procRoot,
+		mountinfoPath: opts.mountinfoPath,
+		now: opts.now,
+	});
+	const d = (opts.devNull ?? devNullGuard).check();
+	return {
+		host: opts.host ?? hostname(),
+		runLimits: {
+			enabled: opts.runLimits.enabled,
+			reason: opts.runLimits.reason,
+		},
+		tmp,
+		leftovers,
+		stuckSync,
+		devNull: { broken: d.broken, repaired: d.repaired, notice: d.notice },
+	};
+}
+
+function isObj(v: unknown): v is Record<string, unknown> {
+	return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+const isNum = (v: unknown): v is number =>
+	typeof v === "number" && Number.isFinite(v);
+const isStrOrNull = (v: unknown): boolean =>
+	v === null || typeof v === "string";
+
+function isTmp(v: unknown): boolean {
+	if (v === null) return true;
+	return (
+		isObj(v) && isNum(v.freeBytes) && isNum(v.totalBytes) && isNum(v.usedRatio)
+	);
+}
+
+function isLeftover(v: unknown): boolean {
+	return (
+		isObj(v) &&
+		isNum(v.pid) &&
+		typeof v.command === "string" &&
+		typeof v.cgroup === "string" &&
+		typeof v.killed === "boolean"
+	);
+}
+
+function isStuckSync(v: unknown): boolean {
+	return (
+		isObj(v) &&
+		isNum(v.pid) &&
+		isNum(v.ageS) &&
+		typeof v.command === "string" &&
+		Array.isArray(v.mounts) &&
+		v.mounts.every((m) => typeof m === "string")
+	);
+}
+
+/** Shape check of an untrusted /hostfaults answer. */
+export function isHostFaultReport(v: unknown): v is HostFaultReport {
+	if (!isObj(v) || typeof v.host !== "string") return false;
+	const { runLimits, devNull } = v;
+	return (
+		isObj(runLimits) &&
+		typeof runLimits.enabled === "boolean" &&
+		isStrOrNull(runLimits.reason) &&
+		isTmp(v.tmp) &&
+		Array.isArray(v.leftovers) &&
+		v.leftovers.every(isLeftover) &&
+		Array.isArray(v.stuckSync) &&
+		v.stuckSync.every(isStuckSync) &&
+		isObj(devNull) &&
+		typeof devNull.broken === "boolean" &&
+		typeof devNull.repaired === "boolean" &&
+		isStrOrNull(devNull.notice)
+	);
+}
+
+/** POST /hostfaults on one worker: runs its checks and repairs, returns the report. */
+export async function fetchHostFaults(
+	url: string,
+	token: string | undefined,
+): Promise<HostFaultReport> {
+	const res = await fetch(`${url}/hostfaults`, {
+		method: "POST",
+		headers: { ...(token ? { "x-otwr-token": token } : {}) },
+		// redirect: "manual": the worker token must never follow a redirect off-host.
+		redirect: "manual",
+		signal: AbortSignal.timeout(10_000),
+	});
+	if (res.status !== 200) {
+		const redirected = res.status >= 300 && res.status < 400;
+		const body = (await res.text()).trim().slice(0, 300);
+		throw new Error(
+			`worker ${url}/hostfaults responded ${res.status}${redirected ? ` (redirect not followed${redirectProxyHint(url, res)})` : ""}${body ? `: ${body}` : ""}`,
+		);
+	}
+	const report = (await res.json()) as unknown;
+	if (!isHostFaultReport(report))
+		throw new Error(`worker ${url}/hostfaults sent a malformed report`);
+	return report;
+}

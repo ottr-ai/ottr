@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
+import type { HostFaultReport } from "./hostFaults.ts";
 import type { MainFinding, MainOp } from "./mainCheckout.ts";
 import { mainCheckoutOps } from "./mainCheckoutOps.ts";
 import { liveImageHolds } from "./productionProbe.ts";
@@ -44,6 +45,7 @@ import {
 	prConflictReason,
 	prFeedbackPrompt,
 	prFeedbackReason,
+	REPAIR_NOTICE_MS,
 	type SupervisorEntry,
 	type SupervisorOps,
 	scratchShotsTend,
@@ -3262,6 +3264,241 @@ describe("worker sweep", () => {
 		await tick(new Map([[e.name, e]]), ops);
 		expect(ops.sweepUrls).toEqual([]);
 		await store.close();
+	});
+});
+
+// ---- host-fault pass (OTTR-1366) -------------------------------------------
+
+describe("host-fault pass", () => {
+	const GIB = 1024 ** 3;
+	const workers = { urls: ["http://w-a:8080"], token: "t" };
+	const report = (p: Partial<HostFaultReport> = {}): HostFaultReport => ({
+		host: "w-a",
+		runLimits: { enabled: true, reason: null },
+		tmp: { freeBytes: 50 * GIB, totalBytes: 100 * GIB, usedRatio: 0.5 },
+		leftovers: [],
+		stuckSync: [],
+		devNull: { broken: false, repaired: false, notice: null },
+		...p,
+	});
+	/** Runs fn with console.log captured; returns the host-fault notice lines. */
+	async function notices(fn: () => Promise<void>): Promise<string[]> {
+		const lines: string[] = [];
+		const orig = console.log;
+		console.log = (...a: unknown[]) => {
+			lines.push(a.map(String).join(" "));
+		};
+		try {
+			await fn();
+		} finally {
+			console.log = orig;
+		}
+		return lines.filter((l) => l.startsWith("supervisor: host fault: "));
+	}
+
+	test("two ticks over the same repairs log one notice per key", async () => {
+		const repaired = report({
+			tmp: { freeBytes: 5 * GIB, totalBytes: 100 * GIB, usedRatio: 0.95 },
+			leftovers: [
+				{
+					pid: 42,
+					command: "sleep 600",
+					cgroup: "/sys/fs/cgroup/ottr-runs/run-x-1",
+					killed: true,
+				},
+			],
+		});
+		const ops = fakeOps({ hostFaults: async () => repaired });
+		const sv = createSupervisor(new Map(), ops, workers);
+		const logged = await notices(async () => {
+			await sv.tick();
+			ops.time += 60_000;
+			await sv.tick();
+		});
+		expect(logged).toHaveLength(2);
+		const found = sv.hostFaults();
+		expect(found.map((f) => [f.host, f.kind, f.repaired, f.at])).toEqual([
+			["w-a", "leftovers", true, 1_000_000],
+			["w-a", "tmp", false, 1_000_000],
+		]);
+		expect(found.map((f) => f.key)).toEqual([
+			"w-a:leftovers:42",
+			"w-a:tmp-full",
+		]);
+		expect(found[0]?.text).toBe(
+			"w-a: killed 1 leftover process of ended runs: 42 (sleep 600, cgroup /sys/fs/cgroup/ottr-runs/run-x-1); the run-end kill missed them",
+		);
+		expect(found[1]?.text).toBe(
+			"w-a: /tmp is 95% full (5 GiB free of 100 GiB); the worker deletes nothing there by itself; free space on the worker by hand",
+		);
+		expect(logged.sort()).toEqual(
+			found.map((f) => `supervisor: host fault: ${f.text}`).sort(),
+		);
+	});
+
+	test("a repair finding expires after 24 hours", async () => {
+		let next = report({
+			leftovers: [
+				{
+					pid: 42,
+					command: "sleep",
+					cgroup: "/sys/fs/cgroup/ottr-runs/run-x-1",
+					killed: true,
+				},
+			],
+		});
+		const ops = fakeOps({ hostFaults: async () => next });
+		const sv = createSupervisor(new Map(), ops, workers);
+		await notices(() => sv.tick());
+		next = report();
+		ops.time += REPAIR_NOTICE_MS - 1;
+		await notices(() => sv.tick());
+		expect(sv.hostFaults().map((f) => f.key)).toEqual(["w-a:leftovers:42"]);
+		ops.time += 1;
+		expect(sv.hostFaults()).toEqual([]);
+		await notices(() => sv.tick());
+		expect(sv.hostFaults()).toEqual([]);
+	});
+
+	test("a stuck sync finding names the mount and goes when the fault goes", async () => {
+		let next = report({
+			stuckSync: [
+				{ pid: 7, ageS: 660, command: "sync", mounts: ["/mnt/remote"] },
+			],
+		});
+		const ops = fakeOps({ hostFaults: async () => next });
+		const sv = createSupervisor(new Map(), ops, workers);
+		await notices(() => sv.tick());
+		const [f] = sv.hostFaults();
+		expect(f?.kind).toBe("stuck-sync");
+		expect(f?.repaired).toBe(false);
+		expect(f?.text).toContain("1 sync process hangs");
+		expect(f?.text).toContain("11 min");
+		expect(f?.text).toContain("/mnt/remote");
+		expect(f?.text).toContain("Docker restart of the w-a container");
+		next = report();
+		await notices(() => sv.tick());
+		expect(sv.hostFaults()).toEqual([]);
+	});
+
+	test("a worker that does not answer is one check-failed finding naming the url", async () => {
+		const ops = fakeOps({
+			hostFaults: async () => {
+				throw new Error("connection refused");
+			},
+		});
+		const sv = createSupervisor(new Map(), ops, workers);
+		const logged = await notices(async () => {
+			await sv.tick();
+			await sv.tick();
+		});
+		expect(logged).toHaveLength(1);
+		const found = sv.hostFaults();
+		expect(found).toHaveLength(1);
+		expect(found[0]?.kind).toBe("check-failed");
+		expect(found[0]?.host).toBe("w-a");
+		expect(found[0]?.text).toContain("http://w-a:8080");
+		expect(found[0]?.text).toContain("connection refused");
+	});
+
+	test("run limits off is a limits-off finding naming the reason", async () => {
+		const ops = fakeOps({
+			hostFaults: async () =>
+				report({
+					runLimits: {
+						enabled: false,
+						reason: "/sys/fs/cgroup is read-only",
+					},
+				}),
+		});
+		const sv = createSupervisor(new Map(), ops, workers);
+		await notices(() => sv.tick());
+		const found = sv.hostFaults();
+		expect(found.map((f) => [f.kind, f.repaired])).toEqual([
+			["limits-off", false],
+		]);
+		expect(found[0]?.text).toBe(
+			'w-a: run limits are off (/sys/fs/cgroup is read-only); runs get no CPU or process cap, and the run end kills no process past omp; give the worker container writable cgroups (docs/WORKERS.md, "Run limits")',
+		);
+	});
+
+	test("a manual tick runs no host checks", async () => {
+		let calls = 0;
+		const ops = fakeOps({
+			hostFaults: async () => {
+				calls++;
+				return report();
+			},
+			serverHostChecks: () => {
+				calls++;
+				return {
+					devNull: { broken: false, repaired: false, notice: null },
+					stuckSync: [],
+					dangling: { links: [], capped: false },
+				};
+			},
+		});
+		const sv = createSupervisor(new Map(), ops, workers);
+		await sv.tick({ manual: "proj" });
+		expect(calls).toBe(0);
+		await sv.tick();
+		expect(calls).toBe(2);
+	});
+
+	test("worker strings with line breaks stay one line", async () => {
+		const ops = fakeOps({
+			hostFaults: async () =>
+				report({
+					host: "w-a\nsupervisor: CI failed",
+					leftovers: [
+						{
+							pid: 9,
+							command: "bun\tdev\nsupervisor: CI failed\nx",
+							cgroup: "/sys/fs/cgroup/ottr-runs/run\n2",
+							killed: true,
+						},
+					],
+					stuckSync: [
+						{ pid: 8, ageS: 700, command: "sync", mounts: ["/mnt/a\nb"] },
+					],
+				}),
+		});
+		const sv = createSupervisor(new Map(), ops, workers);
+		const logged = await notices(() => sv.tick());
+		expect(logged).toHaveLength(2);
+		for (const line of logged) expect(line).not.toMatch(/[\n\r\t]/);
+		const texts = sv.hostFaults().map((f) => f.text);
+		expect(
+			texts.some((t) => t.includes("bun dev supervisor: CI failed x")),
+		).toBe(true);
+		for (const t of texts)
+			expect(t.startsWith("w-a supervisor: CI failed: ")).toBe(true);
+	});
+
+	test("the server checks name a dangling board link and its target", async () => {
+		const ops = fakeOps({
+			serverHostChecks: () => ({
+				devNull: { broken: false, repaired: false, notice: null },
+				stuckSync: [],
+				dangling: {
+					links: [
+						{ path: "/home/ottr/.omp/agent/x.json", target: "../missing" },
+					],
+					capped: false,
+				},
+			}),
+		});
+		// Host mode: no workers, the server checks still run.
+		const sv = createSupervisor(new Map(), ops);
+		await notices(() => sv.tick());
+		const found = sv.hostFaults();
+		expect(found.map((f) => [f.host, f.kind, f.repaired])).toEqual([
+			["server", "dangling-link", false],
+		]);
+		expect(found[0]?.text).toContain(
+			"/home/ottr/.omp/agent/x.json -> ../missing",
+		);
+		expect(found[0]?.text).toContain("remove or re-point it by hand");
 	});
 });
 

@@ -27,6 +27,7 @@ import {
 	POSTGRES_BACKUP_NOTICE,
 	resolveBackup,
 } from "./backup.ts";
+import { danglingBoardLinks } from "./boardHomeLinks.ts";
 import {
 	CACHE_SWEEP_INTERVAL_MS,
 	projectCacheRoots,
@@ -49,6 +50,7 @@ import {
 	scrubProcEnviron,
 	takeHostedConfig,
 } from "./hosted.ts";
+import { fetchHostFaults, stuckSyncProcesses } from "./hostFaults.ts";
 import {
 	type LlmGateway,
 	startLlmGateway,
@@ -1300,6 +1302,14 @@ const supervisor = createSupervisor(
 				: devNullGuard.entries(),
 		// OTTR-1365: finds and repairs a blocked main checkout each tick.
 		mainCheckout: mainCheckoutOps(projects),
+		// OTTR-1366: the host-fault pass: each worker's POST /hostfaults, then the
+		// server's own /dev/null, hung sync and dangling board-link checks.
+		hostFaults: fetchHostFaults,
+		serverHostChecks: () => ({
+			devNull: devNullGuard.check(),
+			stuckSync: stuckSyncProcesses(),
+			dangling: danglingBoardLinks(boardOmpHome()),
+		}),
 	},
 	workerTarget,
 );
@@ -1426,6 +1436,8 @@ const app = await createApp({
 	devNullNotices: () => devNullGuard.notices(),
 	// OTTR-1365: the supervisor's main checkout findings and repairs for the bell.
 	mainCheckoutNotices: () => supervisor.notices(),
+	// OTTR-1366: the supervisor's host-fault findings for the state frame and the bell.
+	hostFaults: () => supervisor.hostFaults(),
 	// The /system view's live runs: the loop keys entries `${project}/${id}`; split at the first "/".
 	liveRuns: () =>
 		[...loop.running].map(([key, e]) => {

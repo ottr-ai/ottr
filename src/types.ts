@@ -1118,6 +1118,9 @@ export interface RunResult {
 	/** The worker container's memory.max byte limit read beside the oom_kill counters;
 	 * null when the container has no limit ("max") or the cgroup files were unreadable. */
 	memoryLimitBytes?: number | null;
+	/** Why the worker stopped the run at a run limit, for example the scratch cap
+	 * (docs/specs/turn-resource-limits.md); classify parks the card with it. */
+	limitStop?: string;
 }
 
 /** Git checks the tracker runs in the worktree after a turn. */
@@ -1761,6 +1764,28 @@ export interface HostedCreditsView {
 	accountUrl: string;
 }
 
+/** OTTR-1366: one supervisor host-fault finding (docs/specs/turn-resource-limits.md). */
+export interface HostFault {
+	/** Stable identity of the finding: one console notice per key. */
+	key: string;
+	/** The worker hostname, or "server". */
+	host: string;
+	kind:
+		| "tmp"
+		| "leftovers"
+		| "stuck-sync"
+		| "devnull"
+		| "dangling-link"
+		| "limits-off"
+		| "check-failed";
+	/** One line: the fault, its cause, and the repair or the operator action. */
+	text: string;
+	/** A repair finding stays 24 hours; a condition finding stays while the fault does. */
+	repaired: boolean;
+	/** First seen, epoch ms. */
+	at: number;
+}
+
 export interface StateResponse {
 	projects: ProjectView[];
 	/** Every project's open cards plus its Done window (OTTR-965): the newest DONE_PAGE
@@ -1814,6 +1839,8 @@ export interface StateResponse {
 	orphans: OrphanProcess[];
 	/** Error from the last orphan process scan; null when the scan succeeded. Advisory only. */
 	orphansError: string | null;
+	/** OTTR-1366: the supervisor's current host-fault findings, oldest first. */
+	hostFaults: HostFault[];
 	/** Cancelled cards still holding a kept worktree: held total, stale past the keptWorktreeDays threshold,
 	 *  cards naming each held card so the advisory can link it (absent on frames from an older server). */
 	keptWorktrees: {

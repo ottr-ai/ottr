@@ -5,6 +5,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	readlinkSync,
 	rmSync,
@@ -18,6 +19,7 @@ import { basename, dirname, join } from "node:path";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { readLayerUse, rebuildLayerUse } from "./layers.ts";
 import { signIns } from "./login.ts";
+import { bootedRunCgroups } from "./runLimits.ts";
 import { createRunSink, type RunSink } from "./runner.ts";
 import type { KillExpect } from "./staleTurn.ts";
 import { uidFixtureDir } from "./test/uidFixture.ts";
@@ -171,6 +173,10 @@ afterAll(() => {
 
 // Port 0: the OS picks a free port. Fixed ports collided when two suites ran at once
 // (Stryker runs 16), and the EADDRINUSE failure counted as a killed mutant.
+// An empty fake /proc for the host-fault checks, so no run of this file reads the
+// real one.
+const emptyProc = join(dir, "empty-proc");
+mkdirSync(emptyProc);
 function start(opts: Parameters<typeof serveWorker>[0] = {}) {
 	const server = serveWorker({ port: 0, ...opts });
 	servers.push(server);
@@ -1747,6 +1753,269 @@ describe("run OOM detection", () => {
 		expect(sentinel.stderrTail).toBe("");
 		expect(sentinel.oomKilled).toBeUndefined();
 		expect(sentinel.memoryLimitBytes).toBeUndefined();
+	}, 30_000);
+});
+
+describe("run limits", () => {
+	// docs/specs/turn-resource-limits.md. A detached grandchild (spawn detached: true
+	// is setsid, a new session, reparented away from the run) that beats a file every
+	// 50 ms; it ends on a stop file or after 25 s, so a failed test leaves nothing
+	// behind for long.
+	const outliveKidPath = join(dir, "outlive-kid.js");
+	writeFileSync(
+		outliveKidPath,
+		`const fs = require("node:fs");
+const [beat, stop] = process.argv.slice(2);
+let n = 0;
+setInterval(() => {
+	if (fs.existsSync(stop)) process.exit(0);
+	fs.writeFileSync(beat, String(++n));
+}, 50);
+setTimeout(() => process.exit(0), 25000);`,
+	);
+	// Writes 1 MiB into its TMPDIR, then stays alive until killed (25 s bound).
+	const scratchFillPath = join(dir, "scratch-fill-omp.js");
+	writeFileSync(
+		scratchFillPath,
+		`require("node:fs").writeFileSync(require("node:path").join(process.env.TMPDIR, "fill"), Buffer.alloc(1024 * 1024));
+process.stdout.write('{"type":"tick"}\\n');
+setTimeout(() => process.exit(0), 25000);`,
+	);
+	const shortPath = join(dir, "short-omp.js");
+	writeFileSync(shortPath, `setTimeout(() => process.exit(0), 300);`);
+	// Prints its run tag and pid.
+	const tagOmpPath = join(dir, "tag-omp.js");
+	writeFileSync(
+		tagOmpPath,
+		`process.stdout.write(JSON.stringify({ tag: process.env.OTTR_RUN_TAG, pid: process.pid }) + "\\n");`,
+	);
+
+	interface LimitDone {
+		exitCode: number | null;
+		stderrTail: string;
+		limitStop?: string;
+	}
+	const runBody = (id: string, argv: string[]): string =>
+		JSON.stringify({ id, argv, cwd: dir, stdin: "", env: {} });
+	async function runOnce(
+		url: string,
+		id: string,
+		argv: string[],
+	): Promise<{ lines: string[]; done: LimitDone }> {
+		const res = await fetch(`${url}/run`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: runBody(id, argv),
+		});
+		expect(res.status).toBe(200);
+		const lines = await readLines(res);
+		const last = JSON.parse(lines.at(-1) ?? "{}") as Record<string, LimitDone>;
+		return { lines, done: last[WORKER_DONE]! };
+	}
+
+	test("a full scratch dir stops only its own run, with limitStop", async () => {
+		const url = start({
+			ompPath: process.execPath,
+			runLimits: { scratchMaxBytes: 64 * 1024 },
+			scratchPollMs: 100,
+		});
+		const [full, calm] = await Promise.all([
+			runOnce(url, "scratch-full", [scratchFillPath]),
+			runOnce(url, "scratch-calm", [shortPath]),
+		]);
+		expect(full.done.exitCode).toBeNull();
+		expect(full.done.limitStop).toMatch(
+			/^scratch dir holds [\d.]+ MiB, above the 64 KiB cap \(OTTR_RUN_SCRATCH_MAX\)$/,
+		);
+		expect(calm.done.exitCode).toBe(0);
+		expect(calm.done.limitStop).toBeUndefined();
+	}, 30_000);
+
+	test("a run that bursts past the scratch cap and exits before a tick still stops", async () => {
+		// A 1 KiB cap, a 1 MiB write, exit 0 long before the first poll.
+		const burstPath = join(dir, "scratch-burst-omp.js");
+		writeFileSync(
+			burstPath,
+			`require("node:fs").writeFileSync(require("node:path").join(process.env.TMPDIR, "fill"), Buffer.alloc(1024 * 1024));`,
+		);
+		const url = start({
+			ompPath: process.execPath,
+			runLimits: { scratchMaxBytes: 1024 },
+			scratchPollMs: 60_000,
+		});
+		const burst = await runOnce(url, "scratch-burst", [burstPath]);
+		expect(burst.done.exitCode).toBe(0);
+		expect(burst.done.limitStop).toMatch(
+			/^scratch dir holds 1(\.0)? MiB, above the 1 KiB cap \(OTTR_RUN_SCRATCH_MAX\)$/,
+		);
+	}, 30_000);
+
+	test("with run cgroups on, each run gets its own cgroup with its caps", async () => {
+		// A plain temp dir stands in for the cgroup root: the kernel's enforcement is
+		// out of reach here, the files the daemon writes are not.
+		const runsDir = join(dir, "fake-cgroup", "ottr-runs");
+		mkdirSync(runsDir, { recursive: true });
+		const url = start({
+			ompPath: process.execPath,
+			runCgroups: { enabled: true, reason: null, runsDir },
+			runLimits: { pidsMax: 32, cpuMax: 1.5, scratchMaxBytes: 0 },
+		});
+		const runs = await Promise.all([
+			runOnce(url, "cg-a", [tagOmpPath]),
+			runOnce(url, "cg-b", [tagOmpPath]),
+		]);
+		const tags = runs.map(({ lines, done }) => {
+			expect(done.exitCode).toBe(0);
+			const { tag, pid } = JSON.parse(lines[0]!) as {
+				tag: string;
+				pid: number;
+			};
+			const runDir = join(runsDir, tag);
+			expect(readFileSync(join(runDir, "pids.max"), "utf8")).toBe("32");
+			expect(readFileSync(join(runDir, "cpu.max"), "utf8")).toBe(
+				"150000 100000",
+			);
+			// The gate joined the cgroup before it exec'd omp: the same pid.
+			expect(readFileSync(join(runDir, "cgroup.procs"), "utf8")).toBe(
+				String(pid),
+			);
+			return tag;
+		});
+		expect(tags[0]).toMatch(/^cg-a-[0-9a-f]{8}$/);
+		expect(tags[1]).toMatch(/^cg-b-[0-9a-f]{8}$/);
+		expect(readdirSync(runsDir).sort()).toEqual([...tags].sort());
+	}, 30_000);
+
+	test("a run cgroup the daemon cannot create fails the run before it starts", async () => {
+		const url = start({
+			ompPath: process.execPath,
+			runCgroups: {
+				enabled: true,
+				reason: null,
+				runsDir: join(dir, "no-such-runs-dir"),
+			},
+		});
+		const res = await fetch(`${url}/run`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: runBody("cg-fail", [tagOmpPath]),
+		});
+		expect(res.status).toBe(500);
+		expect(await res.text()).toMatch(/^run cgroup: ENOENT/);
+	});
+
+	// The kernel case needs run cgroups a daemon of this container booted and this
+	// process may write: a worker container with writable cgroups, run as root.
+	const realRunCgroups = bootedRunCgroups();
+	test.skipIf(realRunCgroups === null)(
+		"a fork bomb hits its own process cap while the run beside it ends with exit 0",
+		async () => {
+			const url = start({
+				ompPath: "/bin/sh",
+				runCgroups: realRunCgroups ?? undefined,
+				runLimits: { pidsMax: 32, cpuMax: 1, scratchMaxBytes: 0 },
+			});
+			const [bomb, calm] = await Promise.all([
+				runOnce(url, "bomb", [
+					"-c",
+					"i=0; while [ $i -lt 200 ]; do sleep 30 & i=$((i+1)); done; wait",
+				]),
+				runOnce(url, "calm", ["-c", "sleep 1; echo ok"]),
+			]);
+			expect(bomb.done.stderrTail).toContain(
+				"ottr run limit: the run reached its process cap (pids.max=32)",
+			);
+			expect(calm.done.exitCode).toBe(0);
+			expect(calm.done.stderrTail).not.toContain("process cap");
+		},
+		60_000,
+	);
+
+	const quietDevNull = {
+		check: () => ({
+			broken: false,
+			repaired: false,
+			keptAs: null,
+			notice: null,
+			first: false,
+		}),
+	};
+
+	test("POST /hostfaults needs the token and answers the report", async () => {
+		const tmpRoot = join(dir, "hostfaults-tmp");
+		mkdirSync(tmpRoot, { recursive: true });
+		const killed: string[] = [];
+		const url = start({
+			token: "sekrit",
+			hostFaults: {
+				procRoot: emptyProc,
+				tmpRoot,
+				statfs: () => null,
+				killCgroup: async (cgroup) => {
+					killed.push(cgroup);
+					return [];
+				},
+				devNull: quietDevNull,
+			},
+		});
+		expect((await fetch(`${url}/hostfaults`, { method: "POST" })).status).toBe(
+			401,
+		);
+		const res = await fetch(`${url}/hostfaults`, {
+			method: "POST",
+			headers: { "x-otwr-token": "sekrit" },
+		});
+		expect(res.status).toBe(200);
+		const report = (await res.json()) as Record<string, unknown>;
+		expect(typeof report.host).toBe("string");
+		expect(report.runLimits).toEqual({
+			enabled: false,
+			reason: "the daemon did not boot run cgroups",
+		});
+		expect(report.tmp).toBeNull();
+		expect(report.leftovers).toEqual([]);
+		expect(killed).toEqual([]);
+	});
+
+	// The run: starts the beating grandchild with the run's env AND the run's own
+	// stdout/stderr pipes, waits for its first beat, then exits 0.
+	const inheritOmpPath = join(dir, "inherit-omp.js");
+	writeFileSync(
+		inheritOmpPath,
+		`const fs = require("node:fs");
+const [kidPath, beat, stop] = process.argv.slice(2);
+const kid = require("node:child_process").spawn(process.execPath, [kidPath, beat, stop], { detached: true, stdio: ["ignore", "inherit", "inherit"] });
+kid.unref();
+const deadline = Date.now() + 15000;
+while (!fs.existsSync(beat) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+process.stdout.write('{"type":"tick"}\\n');
+process.exit(0);`,
+	);
+
+	test("a descendant that holds the run's pipes is cut off after the drain window, and the run ends", async () => {
+		const beat = join(dir, "inherit-beat-b");
+		const stop = join(dir, "inherit-stop-b");
+		const url = start({
+			ompPath: process.execPath,
+			runDrainMs: 300,
+		});
+		try {
+			const startedAt = Date.now();
+			const { done } = await runOnce(url, "inherit-b", [
+				inheritOmpPath,
+				outliveKidPath,
+				beat,
+				stop,
+			]);
+			// The descendant ends by itself only after 25 s: the drain window ended the run.
+			expect(Date.now() - startedAt).toBeLessThan(15_000);
+			expect(done.exitCode).toBe(0);
+			expect(done.stderrTail).toContain(
+				"ottr run end: a process outside the run's kill held the output pipes; the worker closed them",
+			);
+		} finally {
+			writeFileSync(stop, "");
+		}
 	}, 30_000);
 });
 

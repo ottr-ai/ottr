@@ -1567,6 +1567,32 @@ describe("classify", () => {
 		});
 	});
 
+	test("2k. a run stopped at its run limit parks with the limit, no auto-continue", () => {
+		const limitStop =
+			"scratch dir holds 8.2 GiB, above the 8 GiB cap (OTTR_RUN_SCRATCH_MAX)";
+		const parked = {
+			state: "needs_you" as const,
+			needsReason: `The run stopped at its run limit: ${limitStop}. Free space or raise the limit on the worker, then reply.`,
+		};
+		// A SIGKILLed run (no exit code) would otherwise take the generic death park.
+		expect(run("work", result({ exitCode: null, limitStop }))).toEqual({
+			stage: "in_progress",
+			...parked,
+		});
+		// A report the run sent before the stop does not win over the stop.
+		expect(
+			run("merge", result({ exitCode: 0, outcome: outcome(), limitStop })),
+		).toEqual({ stage: "merging", ...parked });
+		// A cancel still wins: the tracker stopped it first.
+		expect(
+			run("work", result({ killed: true, exitCode: null, limitStop })),
+		).toEqual({
+			stage: "in_progress",
+			state: "needs_you",
+			needsReason: "Stopped by the tracker.",
+		});
+	});
+
 	test("2j. a worker OOM kill continues once, then parks", () => {
 		// A signal death with the cgroup oom_kill counter grown: the limit lands in the reason.
 		const oom = run(

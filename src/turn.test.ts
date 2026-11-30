@@ -26355,6 +26355,60 @@ describe("detached re-bind after the restart", () => {
 		expect(await store.listTurns(task.id)).toHaveLength(1);
 	});
 
+	// OTTR-1366: a run the worker stopped at its run limit parks with the cause on
+	// both detached settle paths; a resume would hit the same cap again.
+	const LIMIT =
+		"scratch dir holds 9 GiB, above the 8 GiB cap (OTTR_RUN_SCRATCH_MAX)";
+	const LIMIT_REASON = `The run stopped at its run limit: ${LIMIT}. Free space or raise the limit on the worker, then reply.`;
+
+	test("a detached run that stopped at its run limit before recovery parks at needs_you", async () => {
+		const { store, loop } = await rebindSetup(() => [
+			{
+				id: "run-1",
+				cwd: WT,
+				pid: null,
+				running: false,
+				startedAt: 1,
+				result: { exitCode: null, stderrTail: "", limitStop: LIMIT },
+			},
+		]);
+		const task = await seededWorkerRow(store);
+		await loop.recoverRestarted();
+		const turn = (await store.listTurns(task.id))[0]!;
+		expect(turn.endedAt).not.toBeNull();
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe(LIMIT_REASON);
+		expect(after.pendingPrompt).toBeNull();
+	});
+
+	test("a re-bound run that later stops at its run limit parks at needs_you", async () => {
+		let running = true;
+		const { store, loop } = await rebindSetup(() => [
+			running
+				? { id: "run-1", cwd: WT, pid: null, running, startedAt: 1 }
+				: {
+						id: "run-1",
+						cwd: WT,
+						pid: null,
+						running,
+						startedAt: 1,
+						result: { exitCode: null, stderrTail: "", limitStop: LIMIT },
+					},
+		]);
+		const task = await seededWorkerRow(store);
+		await loop.recoverRestarted();
+		expect((await store.getTask(task.id))!.state).toBe("running");
+
+		running = false;
+		await loop.schedule();
+		await flushPromises();
+		expect((await store.listTurns(task.id))[0]!.endedAt).not.toBeNull();
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe(LIMIT_REASON);
+	});
+
 	test("cancel of a re-bound row kills the detached run and drops the watcher", async () => {
 		const killed: { id: string; token: string | undefined }[] = [];
 		const { store, projects, loop } = await rebindSetup(

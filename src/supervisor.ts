@@ -1,9 +1,11 @@
 import { existsSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
+import type { DanglingLink } from "./boardHomeLinks.ts";
 import { readRegular, TASK_LOG_MAX_BYTES, writeBelow } from "./confine.ts";
 import { errmsg } from "./errmsg.ts";
 import { clean, hasCredentialShape } from "./forkAnalysis.ts";
 import { githubHost } from "./githubHost.ts";
+import { type HostFaultReport, TMP_USED_LIMIT } from "./hostFaults.ts";
 import {
 	describeFinding,
 	type MainFinding,
@@ -48,6 +50,7 @@ import {
 	tickMap,
 } from "./staleTurn.ts";
 import type { ProjectStore, TaskPatch } from "./store.ts";
+import { formatBytes } from "./tmpsweep.ts";
 import {
 	dependabotHead,
 	isKeptReason,
@@ -57,6 +60,7 @@ import {
 import type { LayoutDrift } from "./turnUid.ts";
 import type {
 	GitFacts,
+	HostFault,
 	ListedTask,
 	Next,
 	OutcomeStatus,
@@ -170,6 +174,12 @@ export interface SupervisorOps {
 	/** OTTR-1365 main checkout pass (docs/specs/main-checkout-guard.md section 2). Absent
 	 * skips the pass, so existing fakes stay valid. */
 	mainCheckout?: MainCheckoutOps;
+	/** OTTR-1366 host-fault pass: one worker's checks and safe repairs (POST /hostfaults).
+	 * Absent op: the pass skips the workers; existing fakes stay valid. */
+	hostFaults?(url: string, token: string | undefined): Promise<HostFaultReport>;
+	/** OTTR-1366 host-fault pass: the server's own /dev/null, hung sync and dangling
+	 * board-link checks. Absent op: the pass skips the server. */
+	serverHostChecks?(): ServerHostChecks | Promise<ServerHostChecks>;
 }
 
 /** The reads and the safe repairs of the main checkout pass (OTTR-1365). */
@@ -186,6 +196,13 @@ export interface MainCheckoutOps {
 	mainHoldTip(store: ProjectStore): Promise<string | null>;
 	/** The Push to origin path (serverMergePush, no task branch, the pinned origin). */
 	push(e: SupervisorEntry): Promise<{ status: string; error?: string }>;
+}
+
+/** The server's own host checks (OTTR-1366); the /dev/null result repairs, the rest notice. */
+export interface ServerHostChecks {
+	devNull: HostFaultReport["devNull"];
+	stuckSync: HostFaultReport["stuckSync"];
+	dangling: { links: DanglingLink[]; capped: boolean };
 }
 
 /** A live run entry the stale-turn pass acts on (OTTR-1261); url/runId route the probe
@@ -773,6 +790,196 @@ export function churnTend(
 	};
 }
 
+/** OTTR-1366: a repair finding (killed processes of ended run cgroups, a repaired
+ * /dev/null) stays this long, then expires. */
+export const REPAIR_NOTICE_MS = 24 * 60 * 60_000;
+
+/** A host-fault finding before the pass stamps its first-seen time. */
+type HostFinding = Omit<HostFault, "at">;
+
+/** Worker-supplied text (/proc argv, hostnames, error lines) is untrusted: control
+ * characters and line separators become spaces and the text is capped, so one log
+ * line or notice stays one line. */
+function oneLine(s: string, max = 200): string {
+	return s
+		.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ")
+		.trim()
+		.slice(0, max);
+}
+
+/** The first `max` items, then "and N more", so a notice stays short. */
+function listSome(items: string[], max = 5): string {
+	const shown = items.slice(0, max).join(", ");
+	return items.length > max ? `${shown} and ${items.length - max} more` : shown;
+}
+
+function urlHost(url: string): string {
+	try {
+		return new URL(url).hostname || oneLine(url);
+	} catch {
+		return oneLine(url);
+	}
+}
+
+function stuckSyncFindings(
+	host: string,
+	procs: HostFaultReport["stuckSync"],
+): HostFinding[] {
+	if (procs.length === 0) return [];
+	const oldestMin = Math.round(Math.max(...procs.map((p) => p.ageS)) / 60);
+	const mounts = [
+		...new Set(procs.flatMap((p) => p.mounts.map((m) => oneLine(m)))),
+	];
+	const cause =
+		mounts.length > 0
+			? `the likely cause is a dead FUSE mount: ${listSome(mounts)}`
+			: "no FUSE mount is listed, so the cause is unknown";
+	const count =
+		procs.length === 1
+			? "1 sync process hangs"
+			: `${procs.length} sync processes hang`;
+	return [
+		{
+			// One key per host: a new hung sync on the same host is the same fault.
+			key: `${host}:stuck-sync`,
+			host,
+			kind: "stuck-sync",
+			repaired: false,
+			text: `${host}: ${count} in D state, the oldest for ${oldestMin} min; ${cause}; a D-state process cannot be killed, so a Docker restart of the ${host} container clears them`,
+		},
+	];
+}
+
+function devNullFindings(
+	host: string,
+	d: HostFaultReport["devNull"],
+): HostFinding[] {
+	if (!d.broken) return [];
+	const notice = oneLine(
+		d.notice ?? "/dev/null is not the character device 1:3",
+		400,
+	);
+	// The guard's notice names the unique keep-aside path, so each repair is a new key.
+	return d.repaired
+		? [
+				{
+					key: `${host}:devnull-repaired:${notice}`,
+					host,
+					kind: "devnull",
+					repaired: true,
+					text: `${host}: ${notice}`,
+				},
+			]
+		: [
+				{
+					key: `${host}:devnull`,
+					host,
+					kind: "devnull",
+					repaired: false,
+					text: `${host}: ${notice}; recreate it by hand as root: mknod -m 666 /dev/null c 1 3`,
+				},
+			];
+}
+
+function leftoverFindings(
+	host: string,
+	leftovers: HostFaultReport["leftovers"],
+): HostFinding[] {
+	const label = (p: HostFaultReport["leftovers"][number]): string =>
+		`${p.pid} (${oneLine(p.command, 80)}, cgroup ${oneLine(p.cgroup, 80)})`;
+	const out: HostFinding[] = [];
+	for (const killed of [true, false]) {
+		const procs = leftovers
+			.filter((p) => p.killed === killed)
+			.sort((a, b) => a.pid - b.pid);
+		if (procs.length === 0) continue;
+		const pids = procs.map((p) => p.pid).join(",");
+		const what =
+			procs.length === 1
+				? "1 leftover process"
+				: `${procs.length} leftover processes`;
+		out.push(
+			killed
+				? {
+						key: `${host}:leftovers:${pids}`,
+						host,
+						kind: "leftovers",
+						repaired: true,
+						text: `${host}: killed ${what} of ended runs: ${listSome(procs.map(label))}; the run-end kill missed them`,
+					}
+				: {
+						key: `${host}:leftovers-alive:${pids}`,
+						host,
+						kind: "leftovers",
+						repaired: false,
+						text: `${host}: ${what} of ended runs survived the kill: ${listSome(procs.map(label))}; stop them on the worker by hand`,
+					},
+		);
+	}
+	return out;
+}
+
+function tmpFindings(host: string, tmp: HostFaultReport["tmp"]): HostFinding[] {
+	if (tmp === null || tmp.usedRatio <= TMP_USED_LIMIT) return [];
+	return [
+		{
+			key: `${host}:tmp-full`,
+			host,
+			kind: "tmp",
+			repaired: false,
+			text: `${host}: /tmp is ${Math.round(tmp.usedRatio * 100)}% full (${formatBytes(tmp.freeBytes)} free of ${formatBytes(tmp.totalBytes)}); the worker deletes nothing there by itself; free space on the worker by hand`,
+		},
+	];
+}
+
+/** One worker's host-fault report as findings (OTTR-1366). */
+function workerFindings(r: HostFaultReport, url: string): HostFinding[] {
+	const host = oneLine(r.host) || urlHost(url);
+	const out: HostFinding[] = [];
+	if (!r.runLimits.enabled)
+		out.push({
+			key: `${host}:limits-off`,
+			host,
+			kind: "limits-off",
+			repaired: false,
+			text: `${host}: run limits are off (${oneLine(r.runLimits.reason ?? "no reason given")}); runs get no CPU or process cap, and the run end kills no process past omp; give the worker container writable cgroups (docs/WORKERS.md, "Run limits")`,
+		});
+	out.push(
+		...tmpFindings(host, r.tmp),
+		...leftoverFindings(host, r.leftovers),
+		...stuckSyncFindings(host, r.stuckSync),
+		...devNullFindings(host, r.devNull),
+	);
+	return out;
+}
+
+/** The server's own checks as findings (OTTR-1366); host "server". */
+function serverFindings(c: ServerHostChecks): HostFinding[] {
+	const out = [
+		...devNullFindings("server", c.devNull),
+		...stuckSyncFindings("server", c.stuckSync),
+	];
+	for (const l of c.dangling.links) {
+		const path = oneLine(l.path, 400);
+		out.push({
+			key: `server:dangling-link:${path}`,
+			host: "server",
+			kind: "dangling-link",
+			repaired: false,
+			text: `server: dangling link ${path} -> ${oneLine(l.target, 400)} in the board home; its target is missing, so a merge turn skips it (or fails, for agent.db); remove or re-point it by hand`,
+		});
+	}
+	if (c.dangling.capped)
+		out.push({
+			key: "server:dangling-link-cap",
+			host: "server",
+			kind: "dangling-link",
+			repaired: false,
+			text: "server: the dangling-link check of the board home stopped at its entry cap, so later links stay unchecked; remove old files under the merge roots of the board home",
+		});
+	return out;
+}
+
 export function createSupervisor(
 	projects: Map<string, SupervisorEntry>,
 	ops: SupervisorOps,
@@ -781,6 +988,8 @@ export function createSupervisor(
 	tick(opts?: { manual?: string }): Promise<void>;
 	/** OTTR-1365 main checkout notices, oldest first; the app shows them in warnings. */
 	notices(): string[];
+	/** OTTR-1366: the current host-fault findings, expired repairs removed, oldest first. */
+	hostFaults(): HostFault[];
 } {
 	let running = false;
 	const cleanup = new Map<string, CleanupState>();
@@ -793,6 +1002,9 @@ export function createSupervisor(
 	const prPolls = new Map<string, number>();
 	// OTTR-1365 main checkout notice ring; memory only, like the other notice rings.
 	const mainNotices: { at: number; key: string; text: string }[] = [];
+	// key -> host-fault finding (OTTR-1366); memory only, so a restart notices each
+	// open fault once more.
+	const hostFaultFindings = new Map<string, HostFault>();
 
 	// One failure bookkeeping path for both retry points: the count and spacing live in
 	// `cleanup`, and the card's log names the reason once, at the give-up try.
@@ -3746,13 +3958,7 @@ export function createSupervisor(
 			if (e === undefined) continue;
 			const task = (await e.store.listTasks()).find((t) => t.id === p.cardId);
 			if (task === undefined) continue;
-			// /proc argv is worker-supplied and untrusted: control characters and line
-			// separators become spaces and the command is capped, so one appendLog call
-			// stays one log line (the cleaning dependabotPrompt applies to GitHub titles).
-			const command = p.command
-				.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ")
-				.trim()
-				.slice(0, 200);
+			const command = oneLine(p.command);
 			await ops.appendLog(
 				e.store,
 				task.id,
@@ -4116,6 +4322,60 @@ export function createSupervisor(
 		mainOwners(e, mc);
 	}
 
+	/** OTTR-1366: one round of host checks per normal tick. A new key logs one console
+	 * notice; a condition finding goes when the next round no longer sees it, a repair
+	 * finding expires after REPAIR_NOTICE_MS. A worker that does not answer is a finding. */
+	async function hostFaultPass(): Promise<void> {
+		if (ops.hostFaults === undefined && ops.serverHostChecks === undefined)
+			return;
+		const found: HostFinding[] = [];
+		if (workers !== null && ops.hostFaults !== undefined)
+			for (const url of workers.urls) {
+				try {
+					found.push(
+						...workerFindings(await ops.hostFaults(url, workers.token), url),
+					);
+				} catch (err) {
+					const host = urlHost(url);
+					found.push({
+						key: `check-failed:${url}`,
+						host,
+						kind: "check-failed",
+						repaired: false,
+						text: `${host}: the host-fault check failed (${oneLine(url)}): ${oneLine(errmsg(err))}; the faults of this worker stay unknown until it answers`,
+					});
+				}
+			}
+		if (ops.serverHostChecks !== undefined) {
+			try {
+				found.push(...serverFindings(await ops.serverHostChecks()));
+			} catch (err) {
+				found.push({
+					key: "check-failed:server",
+					host: "server",
+					kind: "check-failed",
+					repaired: false,
+					text: `server: the host checks of the server failed: ${oneLine(errmsg(err))}`,
+				});
+			}
+		}
+		const now = ops.now();
+		const seen = new Set(found.map((f) => f.key));
+		for (const [key, f] of hostFaultFindings)
+			if (f.repaired ? now - f.at >= REPAIR_NOTICE_MS : !seen.has(key))
+				hostFaultFindings.delete(key);
+		for (const f of found) {
+			const known = hostFaultFindings.get(f.key);
+			if (known !== undefined) {
+				// A condition keeps its first-seen time; its text follows the latest round.
+				known.text = f.text;
+				continue;
+			}
+			hostFaultFindings.set(f.key, { ...f, at: now });
+			console.log(`supervisor: host fault: ${f.text}`);
+		}
+	}
+
 	/** All per-project passes in order. A manual kick from a forwarded GitHub event runs only
 	 * the matching project; a pass throw is one console.error, not a tick abort. */
 	async function projectPasses(
@@ -4155,7 +4415,10 @@ export function createSupervisor(
 					}
 				}
 				// Periodic shared-pool maintenance, not project work an event kick should run.
-				if (opts?.manual === undefined) await workerSweepPass();
+				if (opts?.manual === undefined) {
+					await workerSweepPass();
+					await hostFaultPass();
+				}
 			} finally {
 				running = false;
 			}
@@ -4163,6 +4426,13 @@ export function createSupervisor(
 		notices(): string[] {
 			pruneMainNotices(ops.now());
 			return mainNotices.map((n) => n.text);
+		},
+		hostFaults(): HostFault[] {
+			const now = ops.now();
+			return [...hostFaultFindings.values()]
+				.filter((f) => !f.repaired || now - f.at < REPAIR_NOTICE_MS)
+				.sort((a, b) => a.at - b.at || a.key.localeCompare(b.key))
+				.map((f) => ({ ...f }));
 		},
 	};
 }

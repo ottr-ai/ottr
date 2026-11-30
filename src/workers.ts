@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
 	chownSync,
 	closeSync,
@@ -18,11 +19,13 @@ import {
 } from "node:fs";
 import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import type { Writable } from "node:stream";
 import { ensurePackages as ensureAptPackages, parseAptTxt } from "./apt.ts";
 import { prepareTurnCache } from "./cachesweep.ts";
 import { CANARY_SCRIPT } from "./canaryTurn.ts";
 import { pidAlive } from "./dblock.ts";
 import { devNullGuard } from "./devNullGuard.ts";
+import { type CollectHostFaultsOpts, collectHostFaults } from "./hostFaults.ts";
 import { acquireLayerUse } from "./layers.ts";
 import { type SignIn, signIns } from "./login.ts";
 import { platform } from "./platform/index.ts";
@@ -33,6 +36,19 @@ import {
 	parseRequirements,
 	type RequirementLine,
 } from "./python.ts";
+import {
+	createRunCgroup,
+	defaultRunLimits,
+	joinCgroup,
+	killCgroup,
+	pidsCapHits,
+	RUN_GATE_SCRIPT,
+	RUN_TAG_ENV,
+	type RunLimits,
+	type RunLimitsState,
+	SCRATCH_POLL_MS,
+	signalCgroup,
+} from "./runLimits.ts";
 import type { RunSink } from "./runner.ts";
 import { sessionFile } from "./session.ts";
 import {
@@ -60,7 +76,13 @@ import {
 } from "./staleTurn.ts";
 import { watchProgress } from "./stryker.ts";
 import { readCgroup } from "./systemStats.ts";
-import { runMarkerPath, tmpDiskSpace, touchRunMarker } from "./tmpsweep.ts";
+import {
+	formatBytes,
+	runMarkerPath,
+	sumFileBytes,
+	tmpDiskSpace,
+	touchRunMarker,
+} from "./tmpsweep.ts";
 import {
 	buildToolsPath,
 	installTools,
@@ -212,6 +234,10 @@ interface ActiveRun extends DetachedRun {
 	 * liveness marker at it, so a sibling worker sharing the turn-homes volume
 	 * keeps the dir. */
 	scratch: string;
+	/** The run's OTTR_RUN_TAG value, and its run cgroup dir when run cgroups are on
+	 * (docs/specs/turn-resource-limits.md): /hostfaults keeps both of a live run. */
+	tag: string;
+	cgroup: string | null;
 }
 
 export interface DetachedRun {
@@ -238,6 +264,8 @@ export interface DetachedRun {
 		/** The container's memory.max byte limit read beside the oom_kill counters;
 		 * null without a limit ("max") or when the cgroup files were unreadable. */
 		memoryLimitBytes?: number | null;
+		/** Why the worker stopped the run at a run limit (the scratch cap). */
+		limitStop?: string;
 	};
 	killed?: boolean;
 }
@@ -319,6 +347,20 @@ export function serveWorker(opts: {
 	/** Only for tests: the signal call /stalefix kill uses instead of process.kill, so
 	 * a test can never signal a process it did not create (OTTR-1261). */
 	staleKill?: typeof process.kill;
+	/** The run cgroups state of the daemon's boot (bootRunCgroups,
+	 * docs/specs/turn-resource-limits.md); src/worker.ts injects it. Absent: run
+	 * cgroups stay off, and every run keeps its tag and scratch cap. */
+	runCgroups?: RunLimitsState;
+	/** Each run's limits over the defaults; src/worker.ts injects the parsed env. */
+	runLimits?: Partial<RunLimits>;
+	/** Only for tests: the scratch watch interval instead of SCRATCH_POLL_MS. */
+	scratchPollMs?: number;
+	/** Only for tests: how long the run end waits for the output pipes to close
+	 * after the run's processes were killed, instead of RUN_DRAIN_MS. */
+	runDrainMs?: number;
+	/** Only for tests: overrides of the /hostfaults checks' inputs (proc and tmp roots,
+	 * kill, /dev/null guard), so a test never touches the host. */
+	hostFaults?: Partial<CollectHostFaultsOpts>;
 }): Bun.Server<never> & {
 	runStarts(): number[];
 	runScratches(): string[];
@@ -416,6 +458,39 @@ export function serveWorker(opts: {
 			});
 		}
 	};
+	// Run limits (docs/specs/turn-resource-limits.md): the boot's run cgroups state and
+	// each run's caps.
+	const runCgroups: RunLimitsState = opts.runCgroups ?? {
+		enabled: false,
+		reason: "the daemon did not boot run cgroups",
+		runsDir: null,
+	};
+	const limits: RunLimits = { ...defaultRunLimits(), ...opts.runLimits };
+	// The host-fault checks and their safe repairs (Part 2 of the same spec). A live
+	// run's cgroup stays: only cgroups of ended runs are leftovers.
+	const handleHostFaults = async (request: Request): Promise<Response> => {
+		if (!tokenOk(request)) return new Response("unauthorized", { status: 401 });
+		const live = [...active.values(), ...detached.values()].filter(
+			(e) => e.running,
+		);
+		try {
+			const report = await collectHostFaults({
+				runLimits: { enabled: runCgroups.enabled, reason: runCgroups.reason },
+				runsCgroupDir: runCgroups.runsDir,
+				liveCgroups: new Set(
+					live.flatMap((e) => (e.cgroup === null ? [] : [e.cgroup])),
+				),
+				killCgroup,
+				devNull: devNullGuard,
+				...opts.hostFaults,
+			});
+			return Response.json(report);
+		} catch (err) {
+			return new Response(err instanceof Error ? err.message : String(err), {
+				status: 500,
+			});
+		}
+	};
 	const handleDetachKill = async (request: Request): Promise<Response> => {
 		pruneDetached();
 		let body: { id?: string };
@@ -458,9 +533,16 @@ export function serveWorker(opts: {
 			pruneDetached();
 			return Response.json(
 				[...detached.values()].map(
-					// The internal detach flag, the stream closure, and the run's scratch
-					// path (OTTR-1295, daemon-internal) stay off the wire.
-					({ closeStream: _c, detached: _d, scratch: _s, ...entry }) => entry,
+					// The internal detach flag, the stream closure, the run's scratch path
+					// (OTTR-1295, daemon-internal), and its run tag and cgroup stay off the wire.
+					({
+						closeStream: _c,
+						detached: _d,
+						scratch: _s,
+						tag: _t,
+						cgroup: _g,
+						...entry
+					}) => entry,
 				),
 			);
 		}
@@ -813,6 +895,24 @@ export function serveWorker(opts: {
 				// A stale marker expires under the sweep's age rule.
 			}
 		};
+		// Run limits (docs/specs/turn-resource-limits.md): every run carries its tag, and
+		// with run cgroups on it gets its own cgroup with the CPU and process caps.
+		const tag = `${runIdSegment(body.id)}-${randomBytes(4).toString("hex")}`;
+		env[RUN_TAG_ENV] = tag;
+		let cgroup: string | null = null;
+		if (runCgroups.enabled && runCgroups.runsDir !== null) {
+			try {
+				cgroup = createRunCgroup(runCgroups.runsDir, tag, limits);
+			} catch (err) {
+				release();
+				removeScratch();
+				return new Response(
+					`run cgroup: ${err instanceof Error ? err.message : String(err)}`,
+					{ status: 500 },
+				);
+			}
+		}
+		const omp = opts.ompPath ?? "omp";
 		let child: ChildProcess;
 		try {
 			if (ids !== null) {
@@ -820,6 +920,7 @@ export function serveWorker(opts: {
 				if (faults.length > 0) {
 					release();
 					removeScratch();
+					if (cgroup !== null) void killCgroup(cgroup);
 					return new Response(
 						`${JSON.stringify({ [WORKER_DONE]: { exitCode: 1, stderrTail: `${faults.join("\n")}\n` } })}\n`,
 						{ headers: { "content-type": "text/plain; charset=utf-8" } },
@@ -829,29 +930,58 @@ export function serveWorker(opts: {
 			const [cmd, args]: [string, string[]] =
 				body.canary === true
 					? [process.execPath, [CANARY_SCRIPT, ...body.argv]]
-					: [opts.ompPath ?? "omp", body.argv];
-			child = spawn(cmd, args, {
-				cwd: body.cwd,
-				env,
-				stdio: ["pipe", "pipe", "pipe"],
-				windowsHide: true,
-				...(ids ? { uid: ids.uid, gid: ids.gid } : {}),
-			});
+					: [omp, body.argv];
+			// With a run cgroup, the gate shell waits on fd 3 until the daemon moved it
+			// into the cgroup, then execs the command: no process of the run starts outside it.
+			child = spawn(
+				cgroup === null ? cmd : "/bin/sh",
+				cgroup === null ? args : ["-c", RUN_GATE_SCRIPT, cmd, ...args],
+				{
+					cwd: body.cwd,
+					env,
+					stdio:
+						cgroup === null
+							? ["pipe", "pipe", "pipe"]
+							: ["pipe", "pipe", "pipe", "pipe"],
+					windowsHide: true,
+					...(ids ? { uid: ids.uid, gid: ids.gid } : {}),
+				},
+			);
 		} catch (err) {
 			release();
 			removeScratch();
+			if (cgroup !== null) void killCgroup(cgroup);
 			return new Response(`spawn failed: ${String(err)}`, { status: 500 });
+		}
+		if (cgroup !== null && child.pid !== undefined) {
+			const gate = child.stdio[3] as Writable;
+			gate.on("error", () => {}); // a gate that died first must not crash us
+			try {
+				joinCgroup(cgroup, child.pid);
+			} catch (err) {
+				// The run never starts unlimited: kill the waiting gate and fail the run.
+				child.on("error", () => {});
+				child.kill("SIGKILL");
+				release();
+				removeScratch();
+				void killCgroup(cgroup);
+				return new Response(
+					`run cgroup: ${err instanceof Error ? err.message : String(err)}`,
+					{ status: 500 },
+				);
+			}
+			gate.end("go\n");
 		}
 		// A live child can emit "error" after spawn. Only a no-child spawn error releases
 		// before "close"; a live child's lease must remain held.
 		child.on("error", () => {
 			if (child.pid === undefined) {
+				// "close" never fires without a pid
 				release();
-				removeScratch(); // "close" never fires without a pid
+				removeScratch();
+				if (cgroup !== null) void killCgroup(cgroup);
 			}
 		});
-		child.on("close", release);
-		child.on("close", removeScratch);
 		const forgetChild = (): void => {
 			if (child.pid !== undefined) runChildren.delete(child.pid);
 		};
@@ -867,6 +997,8 @@ export function serveWorker(opts: {
 			dataDir: body.env?.OTTR_DATA_DIR ?? null,
 			detached: false,
 			scratch,
+			tag,
+			cgroup,
 			closeStream: (): void => {},
 		};
 		active.set(entry.id, entry);
@@ -889,17 +1021,67 @@ export function serveWorker(opts: {
 			dropping: false,
 			stderrTail: "",
 		};
-		child.stderr?.on("data", (chunk: Buffer) => {
-			state.stderrTail = `${state.stderrTail}${chunk.toString("utf8")}`
+		const appendStderr = (text: string): void => {
+			state.stderrTail = `${state.stderrTail}${text}`
 				.replace(/\r\n/g, "\n")
 				.slice(-4000);
-		});
+		};
+		child.stderr?.on("data", (chunk: Buffer) =>
+			appendStderr(chunk.toString("utf8")),
+		);
 		child.on("error", (err: Error) => {
 			forgetEntry();
-			state.stderrTail = `${state.stderrTail}${err.message}\n`
-				.replace(/\r\n/g, "\n")
-				.slice(-4000);
+			appendStderr(`${err.message}\n`);
 		});
+		// The kill of every process the run has or left: the run cgroup. Without run
+		// cgroups there is no run-end kill past omp itself.
+		const killRunProcesses = async (): Promise<void> => {
+			if (cgroup === null) return;
+			try {
+				await killCgroup(cgroup);
+			} catch (err) {
+				appendStderr(
+					`ottr run limit: the kill of the run's processes failed: ${err instanceof Error ? err.message : String(err)}\n`,
+				);
+			}
+		};
+		// The scratch cap: above it the run stops with limitStop on its result. A stop
+		// rule, not a quota (no per-run quota without CAP_SYS_ADMIN in the container):
+		// a burst between two samples can pass the cap first. The run's end samples
+		// once more, so a run that bursts and exits before a tick still stops here.
+		const overScratch = (): boolean => {
+			if (state.limitStop !== undefined) return false;
+			const bytes = sumFileBytes(scratch);
+			if (bytes <= limits.scratchMaxBytes) return false;
+			state.limitStop = `scratch dir holds ${formatBytes(bytes)}, above the ${formatBytes(limits.scratchMaxBytes)} cap (OTTR_RUN_SCRATCH_MAX)`;
+			return true;
+		};
+		const scratchCapped = limits.scratchMaxBytes > 0 && child.pid !== undefined;
+		const scratchWatch = scratchCapped
+			? setInterval(() => {
+					if (!overScratch()) return;
+					if (cgroup !== null) signalCgroup(cgroup);
+					else if (child.pid !== undefined) platform.killTree(child.pid);
+				}, opts.scratchPollMs ?? SCRATCH_POLL_MS)
+			: undefined;
+		// Run end: the one place a run ends, called on the run's own process exit (not
+		// on the pipes' close, which an inherited stdout can hold open forever). With a
+		// run cgroup every process of the run dies first; then the lease and the
+		// scratch go. Without run cgroups the worker kills nothing past omp, and a pipe
+		// holder is cut off after the drain window (the cleanup of such processes
+		// moved to the follow-up card named in docs/specs/turn-resource-limits.md).
+		const endRun = async (): Promise<void> => {
+			clearInterval(scratchWatch);
+			const capHits = cgroup === null ? 0 : pidsCapHits(cgroup);
+			await killRunProcesses();
+			if (scratchCapped) overScratch();
+			if (capHits > 0)
+				appendStderr(
+					`ottr run limit: the run reached its process cap (pids.max=${limits.pidsMax}) ${capHits} times\n`,
+				);
+			release();
+			removeScratch();
+		};
 		const stream = openRunStream({
 			child,
 			entry,
@@ -909,6 +1091,8 @@ export function serveWorker(opts: {
 			killTree,
 			forgetChild,
 			forgetEntry,
+			endRun,
+			drainMs: opts.runDrainMs ?? RUN_DRAIN_MS,
 			auditProvisioned: opts.auditProvisioned,
 			rulesAtStart,
 			cgroupRoot: opts.cgroupRoot,
@@ -936,6 +1120,8 @@ export function serveWorker(opts: {
 			return handleStats(request);
 		if (request.method === "POST" && url.pathname === "/sweep")
 			return handleSweep(request);
+		if (request.method === "POST" && url.pathname === "/hostfaults")
+			return handleHostFaults(request);
 		if (request.method === "POST" && url.pathname === "/runprobe")
 			return handleRunProbe(request);
 		if (request.method === "POST" && url.pathname === "/stalefix")
@@ -1263,14 +1449,15 @@ export function flushCappedLines(
 }
 
 /** Mutable state of one /run: the stream's closed flag, the stryker watch stopper,
- * omp's unterminated stdout tail (capped by feedCappedLines), and the reserved
- * stderr tail. */
+ * omp's unterminated stdout tail (capped by feedCappedLines), the reserved
+ * stderr tail, and the run limit that stopped the run (the scratch cap). */
 interface RunStreamState {
 	closed: boolean;
 	stopWatch(): void;
 	partial: string;
 	dropping: boolean;
 	stderrTail: string;
+	limitStop?: string;
 }
 
 /** What openRunStream needs to wire one run's stream to its child and lifecycle helpers. */
@@ -1283,6 +1470,10 @@ interface RunStreamArgs {
 	killTree(): void;
 	forgetChild(): void;
 	forgetEntry(): void;
+	/** Kills what the run left and frees its scratch and lease; the result reports after. */
+	endRun(): Promise<void>;
+	/** How long the end waits for the output pipes to close after endRun. */
+	drainMs: number;
 	auditProvisioned?: (
 		sinceMs: number,
 		rulesAtStart?: readonly string[],
@@ -1331,6 +1522,10 @@ function oomSnapshot(cgroupRoot: string | undefined): OomSnapshot | null {
 	};
 }
 
+/** How long a run's end waits for its output pipes to close after its processes
+ * were killed: the stdout tail drains in this window. */
+const RUN_DRAIN_MS = 5_000;
+
 /** The run's end: forget the child, audit the shared home's drift, then either park the
  * result on the detached entry or flush the stdout tail and the done sentinel. */
 function finishRun(
@@ -1357,6 +1552,8 @@ function finishRun(
 	// null snapshot keeps today's shape. Sync reads only (readCgroup is readFileSync
 	// based), so finishRun stays sync.
 	let oomField: { oomKilled: true; memoryLimitBytes: number | null } | {} = {};
+	const limitField =
+		state.limitStop === undefined ? {} : { limitStop: state.limitStop };
 	if (code === null && args.oomBefore !== null) {
 		const after = oomSnapshot(args.cgroupRoot);
 		if (after !== null && after.oomKill > args.oomBefore.oomKill)
@@ -1371,12 +1568,13 @@ function finishRun(
 			stderrTail: state.stderrTail,
 			...driftField,
 			...oomField,
+			...limitField,
 		};
 		return;
 	}
 	if (state.partial.length > 0) push(`${state.partial}\n`);
 	push(
-		`${JSON.stringify({ [WORKER_DONE]: { exitCode: code ?? null, stderrTail: state.stderrTail, host: hostname(), ...driftField, ...oomField } })}\n`,
+		`${JSON.stringify({ [WORKER_DONE]: { exitCode: code ?? null, stderrTail: state.stderrTail, host: hostname(), ...driftField, ...oomField, ...limitField } })}\n`,
 	);
 	closeController();
 }
@@ -1422,11 +1620,40 @@ function openRunStream(args: RunStreamArgs): ReadableStream<Uint8Array> {
 			args.child.stdin?.on("error", () => {});
 			args.child.stdin?.write(args.stdin, "utf8");
 			args.child.stdin?.end();
-			args.child.on("close", (code) =>
-				finishRun(args, code, push, () => {
-					if (!state.closed) controller.close(); // else the client aborted; the stream is gone
-				}),
-			);
+			// The run ends when its own process exits. The pipes' close cannot mark the
+			// end: a descendant that inherited stdout or stderr holds them open. endRun
+			// kills every process of the run, which closes the pipes; the stdout tail
+			// then drains. A pipe still open after drainMs belongs to a process the kill
+			// could not reach: it is closed, and the result names that. A spawn that
+			// made no process fires "close" without "exit": that close ends the run.
+			const closed = Promise.withResolvers<boolean>();
+			let ending = false;
+			const end = (code: number | null): void => {
+				if (ending) return;
+				ending = true;
+				void args
+					.endRun()
+					.then(async () => {
+						const timer = setTimeout(() => closed.resolve(false), args.drainMs);
+						const drained = await closed.promise;
+						clearTimeout(timer);
+						if (!drained) {
+							args.child.stdout?.destroy();
+							args.child.stderr?.destroy();
+							args.state.stderrTail = `${args.state.stderrTail}ottr run end: a process outside the run's kill held the output pipes; the worker closed them\n`;
+						}
+					})
+					.finally(() =>
+						finishRun(args, code, push, () => {
+							if (!state.closed) controller.close(); // else the client aborted; the stream is gone
+						}),
+					);
+			};
+			args.child.on("close", (code) => {
+				closed.resolve(true);
+				end(code);
+			});
+			args.child.on("exit", end);
 		},
 		cancel() {
 			state.closed = true;
@@ -1453,6 +1680,7 @@ function parseSentinel(line: string): {
 	provisionDrift?: string[];
 	oomKilled?: boolean;
 	memoryLimitBytes?: number | null;
+	limitStop?: string;
 } | null {
 	const stringList = (v: unknown): v is string[] =>
 		Array.isArray(v) && v.length > 0 && v.every((l) => typeof l === "string");
@@ -1484,6 +1712,9 @@ function parseSentinel(line: string): {
 					: {}),
 				...(byteLimit(done.memoryLimitBytes)
 					? { memoryLimitBytes: done.memoryLimitBytes }
+					: {}),
+				...(typeof done.limitStop === "string" && done.limitStop !== ""
+					? { limitStop: done.limitStop }
 					: {}),
 			};
 	} catch {
@@ -1603,6 +1834,9 @@ function settleSentinel(
 				: {}),
 			...(sentinel.memoryLimitBytes !== undefined
 				? { memoryLimitBytes: sentinel.memoryLimitBytes }
+				: {}),
+			...(sentinel.limitStop !== undefined
+				? { limitStop: sentinel.limitStop }
 				: {}),
 		}),
 	);

@@ -889,6 +889,53 @@ describe("report", () => {
 		expect(section).toContain("- ahead-proj: no findings");
 	});
 
+	test("the host faults section lists each finding, none, or unknown (OTTR-1366)", async () => {
+		const withFaults = await report(
+			{
+				...s,
+				hostFaults: [
+					{
+						host: "w-a",
+						kind: "leftovers",
+						text: "w-a: killed 1 leftover process of ended runs: 42 (sleep 600, run r-1); the run-end kill missed them",
+						repaired: true,
+					},
+					{
+						host: "server",
+						kind: "dangling-link",
+						text: "server: dangling link /h/.omp/agent/x.json -> ../missing in the board home",
+						repaired: false,
+					},
+				],
+			},
+			F.now,
+		);
+		const section = (out: string): string =>
+			out.slice(out.indexOf("## Host faults")).split("\n## ")[0] ?? "";
+		// After the checkouts, before the questions.
+		expect(withFaults.indexOf("## Main checkouts")).toBeLessThan(
+			withFaults.indexOf("## Host faults"),
+		);
+		expect(withFaults.indexOf("## Host faults")).toBeLessThan(
+			withFaults.indexOf("## Questions"),
+		);
+		expect(section(withFaults)).toBe(
+			[
+				"## Host faults",
+				"- w-a leftovers: w-a: killed 1 leftover process of ended runs: 42 (sleep 600, run r-1); the run-end kill missed them (repaired)",
+				"- server dangling-link: server: dangling link /h/.omp/agent/x.json -> ../missing in the board home",
+				"",
+			].join("\n"),
+		);
+		expect(section(await report({ ...s, hostFaults: [] }, F.now))).toBe(
+			"## Host faults\nnone\n",
+		);
+		// An older server sends no field: the report says so instead of "none".
+		expect(section(await report(s, F.now))).toBe(
+			"## Host faults\nunknown (the board sends no hostFaults)\n",
+		);
+	});
+
 	test("the merge note names the holding review, the held time and the cap (OTTR-1253)", async () => {
 		// Pin the checkout scheduler: candidates[0] is this container's /app image copy,
 		// which predates OTTR-1253 and has no reviewHoldsFor. The server container's /app

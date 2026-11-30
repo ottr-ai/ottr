@@ -173,6 +173,7 @@ import {
 } from "./turn.ts";
 import type {
 	HostedCreditsView,
+	HostFault,
 	QuotaLimit,
 	QuotaState,
 	ServerMessage,
@@ -522,6 +523,8 @@ let fakeProgress: { text: string; at?: number } | null = null;
 // OTTR-763: the cross-project checkout guard's bell notices; the tests swap the impl
 // per case and the shared app reads it per state build.
 let checkoutNoticesImpl: () => string[] = () => [];
+// OTTR-1366: the supervisor's host-fault findings; tests swap the impl per case.
+let hostFaultsImpl: () => HostFault[] = () => [];
 // OTTR-675: the branch-rules probe seam; tests swap branchRulesImpl per case. The
 // default answers 404, so an unstubbed probe keeps the advisory off.
 let branchRulesImpl: (url: string, init?: RequestInit) => Promise<Response> =
@@ -554,6 +557,7 @@ const app = await createTestApp({
 	},
 	progressOf: () => fakeProgress,
 	checkoutNotices: () => checkoutNoticesImpl(),
+	hostFaults: () => hostFaultsImpl(),
 	// The local /tmp probe is host state: stubbed, so exact warning assertions in the
 	// state payload never depend on the machine's free space (OTTR-754).
 	tmpSpace: () => null,
@@ -30787,6 +30791,34 @@ describe("checkout guard notices (OTTR-763)", () => {
 		} finally {
 			checkoutNoticesImpl = () => [];
 		}
+	});
+});
+
+describe("host faults (OTTR-1366)", () => {
+	test("the state frame carries the findings and one warning line each", async () => {
+		const finding: HostFault = {
+			key: "w1:leftovers:42",
+			host: "w1",
+			kind: "leftovers",
+			text: "w1: killed 1 leftover process of ended runs: 42 (sleep 600, run r-1); the run-end kill missed them",
+			repaired: true,
+			at: 1_000,
+		};
+		hostFaultsImpl = () => [finding];
+		try {
+			const body = (await (await get("/api/state")).json()) as {
+				hostFaults: HostFault[];
+				warnings: string[];
+			};
+			expect(body.hostFaults).toEqual([finding]);
+			expect(body.warnings.filter((w) => w === finding.text)).toHaveLength(1);
+		} finally {
+			hostFaultsImpl = () => [];
+		}
+		const empty = (await (await get("/api/state")).json()) as {
+			hostFaults: HostFault[];
+		};
+		expect(empty.hostFaults).toEqual([]);
 	});
 });
 
