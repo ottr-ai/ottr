@@ -7670,4 +7670,112 @@ describe("production check pass (OTTR-1367)", () => {
 		);
 		await store.close();
 	});
+
+	/** A real git repo with one empty commit, returning its sha. Fixtures spawn git
+	 * themselves (never the code under test), with their own identity. */
+	function runGit(cwd: string, ...args: string[]): string {
+		const r = Bun.spawnSync(["git", ...args], {
+			cwd,
+			env: fixtureGitEnv(),
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		if (r.exitCode !== 0)
+			throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
+		return r.stdout.toString().trim();
+	}
+	const gitId = ["-c", "user.name=t", "-c", "user.email=t@t"];
+	function gitCommit(repo: string, msg: string): string {
+		runGit(repo, ...gitId, "commit", "-q", "--allow-empty", "-m", msg);
+		return runGit(repo, "rev-parse", "HEAD");
+	}
+
+	test("OTTR-1369: a planted v1.0.0 tag in another project's repo opens no watch", async () => {
+		// The server's own repo: the fix commit, a release commit on top, tag v1.0.0.
+		const srv = join(root, "prod-forgery-srv");
+		mkdirSync(srv, { recursive: true });
+		runGit(srv, "init", "-q", "-b", "main");
+		const mergeHead = gitCommit(srv, "fix");
+		gitCommit(srv, "release");
+		runGit(srv, ...gitId, "tag", "-a", "v1.0.0", "-m", "release");
+		// The foreign repo planted the same tag over a fetched copy of the fix's
+		// history: the stamp resolved in this repo would pass the gate. That call
+		// site is gone; the assertion pins the forged setup as a real one.
+		const evilRepo = join(root, "prod-forgery-evil");
+		mkdirSync(evilRepo, { recursive: true });
+		runGit(evilRepo, "init", "-q", "-b", "main");
+		runGit(evilRepo, "fetch", "-q", srv, "main");
+		runGit(evilRepo, "checkout", "-q", "-b", "forge", "FETCH_HEAD");
+		gitCommit(evilRepo, "planted");
+		runGit(evilRepo, ...gitId, "tag", "-a", "v1.0.0", "-m", "planted");
+		expect(await liveImageHolds(evilRepo, "v1.0.0", mergeHead)).toBe(true);
+
+		const serverStore = await ProjectStore.open(
+			join(root, "prod-forgery-ottr"),
+		);
+		const evilStore = await ProjectStore.open(evilRepo);
+		const fix = await serverStore.createTask("Fix the real symptom");
+		await serverStore.updateTask(fix.id, {
+			stage: "done",
+			mergeHead,
+			productionCheck: { kind: "notice", notice: "checkout-guard" },
+		});
+		const forged = await evilStore.createTask("Fix the forged symptom");
+		await evilStore.updateTask(forged.id, {
+			stage: "done",
+			mergeHead,
+			productionCheck: quota,
+		});
+		// A matching park in the forged project: a watch that opened would read every
+		// board store, hit this card and file a follow-up.
+		const parked = await evilStore.createTask("deploy the data volume");
+		await evilStore.updateTask(parked.id, {
+			state: "needs_you",
+			needsReason: "Push failed: Disk quota exceeded on /data",
+		});
+		const base = Date.now();
+		const holdsCalls: Array<{ mainPath: string; sha: string }> = [];
+		const ops = fakeOps({
+			time: base,
+			serverStartedAt: base,
+			serverRepoPath: srv,
+			// The server wiring: the stamp resolves in the server's own checkout only.
+			liveImageHolds: async (mainPath, sha) => {
+				holdsCalls.push({ mainPath, sha });
+				return liveImageHolds(srv, "v1.0.0", sha);
+			},
+			productionNotices: () => [],
+		});
+		await tick(
+			new Map([
+				["ottr", entry(serverStore, { name: "ottr", path: srv })],
+				["evil", entry(evilStore, { name: "evil", path: evilRepo })],
+			]),
+			ops,
+		);
+		// The server project's card watches; the forged project's never opens one.
+		expect(
+			(await serverStore.getTask(fix.id))?.productionCheckState?.status,
+		).toBe("watching");
+		expect(
+			(await evilStore.getTask(forged.id))?.productionCheckState,
+		).toBeNull();
+		// The gate ran for the server project only, so the forged project's probe
+		// never ran and read no other project's store.
+		expect(holdsCalls).toEqual([{ mainPath: srv, sha: mergeHead }]);
+		expect(
+			(await evilStore.listTasks()).filter((t) => t.followUpOf === forged.id),
+		).toEqual([]);
+		await serverStore.close();
+		await evilStore.close();
+	});
+
+	test("OTTR-1369: no serverRepoPath op opens no watch for any project", async () => {
+		const f = await watchFixture("prod-unbound", guard);
+		delete f.ops.serverRepoPath;
+		await tickProj(f.store, f.ops);
+		expect(await f.state()).toBeNull();
+		expect(f.holdsCalls).toEqual([]);
+		await f.store.close();
+	});
 });
