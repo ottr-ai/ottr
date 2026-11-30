@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { type ChildProcess, spawn } from "node:child_process";
 import {
 	existsSync,
 	lstatSync,
@@ -23,6 +24,7 @@ import {
 	STUCK_SYNC_MS,
 	stuckSyncProcesses,
 } from "./hostFaults.ts";
+import { serveWorker, WORKER_DONE } from "./workers.ts";
 
 const dirs: string[] = [];
 const tempDir = (prefix: string): string => {
@@ -44,6 +46,127 @@ const healthyDevNull = {
 	}),
 };
 
+// OTTR-1395 acceptance: a full /tmp with a live listener socket in an ended run's
+// scratch. The run goes through the real daemon code path (serveWorker) with run
+// cgroups off, so the run end kills nothing past omp and the scratch stays; the
+// repair then must leave the scratch and the listener alone.
+describe("a full /tmp repair with a live listener in an ended run's scratch", () => {
+	const beat = () => join(tempDir("hf-run-"), "beat");
+	// The descendant: binds a Unix listener inside the run's scratch, inherits the
+	// run's stdout (holds the pipes open past the run's exit), beats every 50 ms,
+	// ends on the stop file or after 25 s.
+	const kidPath = join(tempDir("hf-kid-"), "listener-kid.js");
+	writeFileSync(
+		kidPath,
+		`const net = require("node:net");
+const fs = require("node:fs");
+const path = require("node:path");
+const [beat, stop] = process.argv.slice(2);
+const s = net.createServer((c) => c.end("ok"));
+s.on("error", () => process.exit(3));
+s.listen(path.join(process.env.TMPDIR, "repair.sock"), () => fs.writeFileSync(beat, "1"));
+let n = 1;
+const t = setInterval(() => {
+	if (fs.existsSync(stop)) process.exit(0);
+	fs.writeFileSync(beat, String(++n));
+}, 50);
+setTimeout(() => process.exit(0), 25000);
+t.unref();`,
+	);
+	// The run: starts the detached descendant, waits for its first beat, exits 0.
+	const ompPath = join(tempDir("hf-omp-"), "listener-omp.js");
+	writeFileSync(
+		ompPath,
+		`const fs = require("node:fs");
+const cp = require("node:child_process");
+const [kidPath, beat, stop] = process.argv.slice(2);
+const kid = cp.spawn(process.execPath, [kidPath, beat, stop], { detached: true, stdio: ["ignore", "inherit", "inherit"] });
+kid.unref();
+const deadline = Date.now() + 15000;
+while (!fs.existsSync(beat) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+process.stdout.write('{"type":"tick"}\\n');
+process.exit(0);`,
+	);
+
+	const stopFiles: string[] = [];
+	afterAll(() => {
+		for (const f of stopFiles) writeFileSync(f, "");
+	});
+
+	test("after the repair, the listener still accepts a connection", async () => {
+		const stop = `${beat()}-stop`;
+		stopFiles.push(stop);
+		const dir = tempDir("hf-run-");
+		const token = "hf-token";
+		const server = serveWorker({
+			port: 0,
+			token,
+			ompPath: process.execPath,
+			runDrainMs: 300,
+			hostFaults: {
+				tmpRoot: tempDir("hf-tmp-"),
+				statfs: () => ({ freeBytes: 5, totalBytes: 100 }),
+				devNull: healthyDevNull,
+			},
+		});
+		try {
+			const res = await fetch(`http://127.0.0.1:${server.port}/run`, {
+				method: "POST",
+				headers: { "content-type": "application/json", "x-otwr-token": token },
+				body: JSON.stringify({
+					id: "hf-listener",
+					argv: [ompPath, kidPath, beat(), stop],
+					cwd: dir,
+					stdin: "",
+					env: {},
+				}),
+			});
+			expect(res.status).toBe(200);
+			const lines = (await res.text()).split("\n").filter((l) => l !== "");
+			const done = JSON.parse(lines.at(-1) ?? "{}")[WORKER_DONE] as {
+				exitCode: number | null;
+				stderrTail: string;
+			};
+			expect(done.exitCode).toBe(0);
+			expect(done.stderrTail).toContain(
+				"ottr run end: run cgroups are off, so processes the run left behind were not killed",
+			);
+			expect(done.stderrTail).toContain(
+				"ottr run end: run cgroups are off, so the worker keeps the scratch dir",
+			);
+			// The run's entry is gone at run end, so the kept-scratch line is the
+			// daemon's own record of the path.
+			const kept = /keeps the scratch dir (\S+) \(nothing proves/.exec(
+				done.stderrTail,
+			);
+			const scratch = kept?.[1] ?? "";
+			expect(scratch).not.toBe("");
+			expect(existsSync(scratch)).toBe(true);
+			const report = (await (
+				await fetch(`http://127.0.0.1:${server.port}/hostfaults`, {
+					method: "POST",
+					headers: { "x-otwr-token": token },
+				})
+			).json()) as HostFaultReport;
+			expect(report.tmp?.usedRatioBefore).toBeCloseTo(0.95);
+			expect(report.tmp?.swept).toEqual([]);
+			expect(existsSync(scratch)).toBe(true);
+			const reply = Promise.withResolvers<string>();
+			const c = connect(join(scratch, "repair.sock"));
+			let text = "";
+			c.on("data", (d) => {
+				text += d.toString();
+			});
+			c.on("end", () => reply.resolve(text));
+			c.on("error", reply.reject);
+			expect(await reply.promise).toBe("ok");
+		} finally {
+			writeFileSync(stop, "");
+			server.stop(true);
+		}
+	}, 30_000);
+});
+
 /** Opts that touch nothing of the host: empty fixture /proc, no cgroups, fake
  * /dev/null guard, a statfs at 50% used. */
 function baseOpts(
@@ -53,6 +176,7 @@ function baseOpts(
 		procRoot: tempDir("hf-proc-"),
 		tmpRoot: tempDir("hf-tmp-"),
 		statfs: () => ({ freeBytes: 50, totalBytes: 100 }),
+		removeEndedScratch: () => [],
 		runLimits: { enabled: true, reason: null },
 		runsCgroupDir: null,
 		liveCgroups: new Set(),
@@ -84,8 +208,20 @@ describe("worker /tmp above 90%", () => {
 			utimesSync(p, fourHoursAgo, fourHoursAgo);
 		return { tmpRoot, looksEnded, other };
 	};
-	// The worker deletes nothing in /tmp: a full /tmp only reports.
-	test("a full /tmp is a notice only: nothing is deleted and a live listener still answers", async () => {
+	/** 95% used at the first read, 50% after the repair. */
+	const fullThenHalf = (tmpRoot: string): CollectHostFaultsOpts["statfs"] => {
+		let calls = 0;
+		return (path) => {
+			expect(path).toBe(tmpRoot);
+			calls++;
+			return calls === 1
+				? { freeBytes: 5, totalBytes: 100 }
+				: { freeBytes: 50, totalBytes: 100 };
+		};
+	};
+
+	// Send-back 2, blocker 1: the repair deleted a live Unix listener's socket.
+	test("a live listener's socket inside an ended-looking run scratch survives the repair", async () => {
 		const { tmpRoot, looksEnded, other } = setup();
 		const sock = join(looksEnded, "dev.sock");
 		const server = createServer((c) => c.end("ok"));
@@ -93,24 +229,19 @@ describe("worker /tmp above 90%", () => {
 		server.listen(sock, listening.resolve);
 		await listening.promise;
 		try {
+			const recorded = [{ name: "/srv/turn-homes/p/tmp/run-x-1", bytes: 7 }];
 			const report = await collectHostFaults(
 				baseOpts({
 					tmpRoot,
-					statfs: (path) => {
-						expect(path).toBe(tmpRoot);
-						return { freeBytes: 5, totalBytes: 100 };
-					},
+					statfs: fullThenHalf(tmpRoot),
+					removeEndedScratch: () => recorded,
 					now,
 				}),
 			);
-			expect(report.tmp?.freeBytes).toBe(5);
-			expect(report.tmp?.totalBytes).toBe(100);
-			expect(report.tmp?.usedRatio).toBeCloseTo(0.95);
-			expect(Object.keys(report.tmp ?? {}).sort()).toEqual([
-				"freeBytes",
-				"totalBytes",
-				"usedRatio",
-			]);
+			// The repair reports what the daemon's record removed, and nothing else goes.
+			expect(report.tmp?.swept).toEqual(recorded);
+			expect(report.tmp?.usedRatioBefore).toBeCloseTo(0.95);
+			expect(report.tmp?.usedRatio).toBeCloseTo(0.5);
 			for (const p of [looksEnded, `${looksEnded}.live`, other])
 				expect(existsSync(p)).toBe(true);
 			const reply = Promise.withResolvers<string>();
@@ -129,13 +260,23 @@ describe("worker /tmp above 90%", () => {
 		}
 	});
 
-	test("at 50% used the report says so", async () => {
+	test("at 50% used the repair does not run", async () => {
 		const { tmpRoot, looksEnded } = setup();
-		const report = await collectHostFaults(baseOpts({ tmpRoot, now }));
+		const report = await collectHostFaults(
+			baseOpts({
+				tmpRoot,
+				removeEndedScratch: () => {
+					throw new Error("the repair ran below the limit");
+				},
+				now,
+			}),
+		);
 		expect(report.tmp).toEqual({
 			freeBytes: 50,
 			totalBytes: 100,
 			usedRatio: 0.5,
+			usedRatioBefore: 0.5,
+			swept: [],
 		});
 		expect(existsSync(looksEnded)).toBe(true);
 	});
@@ -146,7 +287,58 @@ describe("worker /tmp above 90%", () => {
 	});
 });
 
-describe("processes of ended runs", () => {
+/** Our own spawn helper: a tagged `sleep 30` that the test kills itself. */
+function spawnTagged(tag: string): ChildProcess {
+	return spawn("sleep", ["30"], {
+		env: { ...process.env, OTTR_RUN_TAG: tag },
+		stdio: "ignore",
+	});
+}
+
+/** Polls: the kernel gives no event for a child's exec, so a short loop waits. */
+async function waitFor(cond: () => boolean, ms: number): Promise<boolean> {
+	const end = Date.now() + ms;
+	while (Date.now() < end) {
+		if (cond()) return true;
+		await Bun.sleep(20);
+	}
+	return cond();
+}
+
+const execed = (pid: number): boolean => {
+	try {
+		return readFileSync(`/proc/${pid}/cmdline`, "utf8").startsWith("sleep");
+	} catch {
+		return false;
+	}
+};
+
+describe("cgroups and tagged processes of ended runs", () => {
+	// OTTR-1395: the run cgroup is the only ownership proof, so a tagged process
+	// without a cgroup is never a target, even with an ended run's tag.
+	test("a tagged process with no leftover cgroup is not killed and not reported", async () => {
+		const tagged = spawnTagged("ended-1");
+		try {
+			const taggedPid = tagged.pid as number;
+			expect(await waitFor(() => execed(taggedPid), 2000)).toBe(true);
+			// A fixture /proc holding only our child: the check never sees another
+			// tagged process of this host.
+			const procRoot = tempDir("hf-proc-");
+			mkdirSync(join(procRoot, String(taggedPid)));
+			for (const f of ["environ", "cmdline"])
+				writeFileSync(
+					join(procRoot, String(taggedPid), f),
+					readFileSync(`/proc/${taggedPid}/${f}`),
+				);
+			const report = await collectHostFaults(baseOpts({ procRoot }));
+			expect(report.leftovers).toEqual([]);
+			expect(tagged.exitCode).toBeNull();
+			expect(tagged.signalCode).toBeNull();
+		} finally {
+			tagged.kill("SIGKILL");
+		}
+	});
+
 	test("kills only the leftover cgroups; an empty one reports nothing", async () => {
 		const runs = tempDir("hf-cg-");
 		const procRoot = tempDir("hf-proc-");
@@ -225,20 +417,14 @@ describe("hung sync", () => {
 	});
 
 	test("collectHostFaults reports it and kills nothing", async () => {
-		const killed: string[] = [];
 		const report = await collectHostFaults(
 			baseOpts({
 				procRoot: fixture(),
 				now,
-				killCgroup: async (dir) => {
-					killed.push(dir);
-					return [];
-				},
 			}),
 		);
 		expect(report.stuckSync.map((s) => s.pid)).toEqual([500]);
 		expect(report.stuckSync[0]?.mounts).toEqual(["/mnt/remote share"]);
-		expect(killed).toEqual([]);
 		expect(report.leftovers).toEqual([]);
 	});
 });
@@ -305,12 +491,18 @@ describe("/dev/null", () => {
 const VALID: HostFaultReport = {
 	host: "w1",
 	runLimits: { enabled: false, reason: "cgroup root not writable" },
-	tmp: { freeBytes: 1, totalBytes: 2, usedRatio: 0.5 },
+	tmp: {
+		freeBytes: 1,
+		totalBytes: 2,
+		usedRatio: 0.5,
+		usedRatioBefore: 0.95,
+		swept: [{ name: "turn-x", bytes: 3 }],
+	},
 	leftovers: [
 		{
 			pid: 9,
 			command: "sleep 30",
-			cgroup: "/sys/fs/cgroup/ottr-runs/run-x",
+			cgroup: "/sys/fs/cgroup/ottr-runs/t",
 			killed: true,
 		},
 	],
@@ -330,12 +522,6 @@ describe("isHostFaultReport", () => {
 		expect(isHostFaultReport({ ...VALID, leftovers: [{ pid: "9" }] })).toBe(
 			false,
 		);
-		expect(
-			isHostFaultReport({
-				...VALID,
-				leftovers: [{ ...VALID.leftovers[0], cgroup: null }],
-			}),
-		).toBe(false);
 		expect(
 			isHostFaultReport({
 				...VALID,

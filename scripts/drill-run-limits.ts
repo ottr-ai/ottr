@@ -89,17 +89,18 @@ try {
 		`exit ${normal.done.exitCode}, stderr tail: ${JSON.stringify(normal.done.stderrTail.slice(-400))}`,
 	);
 	const tag = bomb.lines.find((l) => l.startsWith("tag="))?.slice(4) ?? "";
-	// killCgroup removes the run cgroup only once it holds no process.
-	const left =
+	// The run cgroup is the ownership proof: killCgroup removes it only once
+	// cgroup.procs is empty, so a gone cgroup dir proves every process died.
+	const cgroupGone =
 		tag !== "" &&
 		state.runsDir !== null &&
-		existsSync(join(state.runsDir, tag));
+		!existsSync(join(state.runsDir, tag));
 	check(
 		"the run end killed every process of the fork bomb",
-		tag !== "" && !left,
+		cgroupGone,
 		tag === ""
 			? "the bomb printed no tag"
-			: `the run cgroup ${tag} still exists`,
+			: `the run cgroup ${join(state.runsDir ?? "", tag)} still exists`,
 	);
 } catch (err) {
 	check(

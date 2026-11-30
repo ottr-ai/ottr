@@ -905,14 +905,14 @@ function leftoverFindings(
 						host,
 						kind: "leftovers",
 						repaired: true,
-						text: `${host}: killed ${what} of ended runs: ${listSome(procs.map(label))}; the run-end kill missed them`,
+						text: `${host}: killed ${what} of ended runs: ${listSome(procs.map(label))}; the run cgroup outlived its run`,
 					}
 				: {
 						key: `${host}:leftovers-alive:${pids}`,
 						host,
 						kind: "leftovers",
 						repaired: false,
-						text: `${host}: ${what} of ended runs survived the kill: ${listSome(procs.map(label))}; stop them on the worker by hand`,
+						text: `${host}: ${what} of ended runs survived the cgroup kill: ${listSome(procs.map(label))}; stop them on the worker by hand`,
 					},
 		);
 	}
@@ -920,16 +920,29 @@ function leftoverFindings(
 }
 
 function tmpFindings(host: string, tmp: HostFaultReport["tmp"]): HostFinding[] {
-	if (tmp === null || tmp.usedRatio <= TMP_USED_LIMIT) return [];
-	return [
-		{
+	if (tmp === null) return [];
+	const out: HostFinding[] = [];
+	if (tmp.swept.length > 0) {
+		const names = tmp.swept.map((s) => oneLine(s.name)).sort();
+		const bytes = tmp.swept.reduce((n, s) => n + s.bytes, 0);
+		const what = names.length === 1 ? "1 entry" : `${names.length} entries`;
+		out.push({
+			key: `${host}:tmp-swept:${names.join("/")}`,
+			host,
+			kind: "tmp",
+			repaired: true,
+			text: `${host}: /tmp was ${Math.round(tmp.usedRatioBefore * 100)}% full; swept ${what} of ended runs (${formatBytes(bytes)}: ${listSome(names, 3)}), now ${Math.round(tmp.usedRatio * 100)}% full`,
+		});
+	}
+	if (tmp.usedRatio > TMP_USED_LIMIT)
+		out.push({
 			key: `${host}:tmp-full`,
 			host,
 			kind: "tmp",
 			repaired: false,
-			text: `${host}: /tmp is ${Math.round(tmp.usedRatio * 100)}% full (${formatBytes(tmp.freeBytes)} free of ${formatBytes(tmp.totalBytes)}); the worker deletes nothing there by itself; free space on the worker by hand`,
-		},
-	];
+			text: `${host}: /tmp is ${Math.round(tmp.usedRatio * 100)}% full (${formatBytes(tmp.freeBytes)} free of ${formatBytes(tmp.totalBytes)}) after the sweep of ended runs; live runs or other files hold the space; free space on the worker by hand`,
+		});
+	return out;
 }
 
 /** One worker's host-fault report as findings (OTTR-1366). */
@@ -942,7 +955,7 @@ function workerFindings(r: HostFaultReport, url: string): HostFinding[] {
 			host,
 			kind: "limits-off",
 			repaired: false,
-			text: `${host}: run limits are off (${oneLine(r.runLimits.reason ?? "no reason given")}); runs get no CPU or process cap, and the run end kills no process past omp; give the worker container writable cgroups (docs/WORKERS.md, "Run limits")`,
+			text: `${host}: run limits are off (${oneLine(r.runLimits.reason ?? "no reason given")}); runs get no CPU, process or scratch cap, the worker kills nothing past omp at run end, and every scratch stays until the aged sweep; give the worker container writable cgroups (docs/WORKERS.md, "Run limits")`,
 		});
 	out.push(
 		...tmpFindings(host, r.tmp),

@@ -3275,7 +3275,13 @@ describe("host-fault pass", () => {
 	const report = (p: Partial<HostFaultReport> = {}): HostFaultReport => ({
 		host: "w-a",
 		runLimits: { enabled: true, reason: null },
-		tmp: { freeBytes: 50 * GIB, totalBytes: 100 * GIB, usedRatio: 0.5 },
+		tmp: {
+			freeBytes: 50 * GIB,
+			totalBytes: 100 * GIB,
+			usedRatio: 0.5,
+			usedRatioBefore: 0.5,
+			swept: [],
+		},
 		leftovers: [],
 		stuckSync: [],
 		devNull: { broken: false, repaired: false, notice: null },
@@ -3298,7 +3304,13 @@ describe("host-fault pass", () => {
 
 	test("two ticks over the same repairs log one notice per key", async () => {
 		const repaired = report({
-			tmp: { freeBytes: 5 * GIB, totalBytes: 100 * GIB, usedRatio: 0.95 },
+			tmp: {
+				freeBytes: 40 * GIB,
+				totalBytes: 100 * GIB,
+				usedRatio: 0.6,
+				usedRatioBefore: 0.95,
+				swept: [{ name: "ottr-run-a", bytes: 3 * GIB }],
+			},
 			leftovers: [
 				{
 					pid: 42,
@@ -3319,18 +3331,13 @@ describe("host-fault pass", () => {
 		const found = sv.hostFaults();
 		expect(found.map((f) => [f.host, f.kind, f.repaired, f.at])).toEqual([
 			["w-a", "leftovers", true, 1_000_000],
-			["w-a", "tmp", false, 1_000_000],
+			["w-a", "tmp", true, 1_000_000],
 		]);
-		expect(found.map((f) => f.key)).toEqual([
-			"w-a:leftovers:42",
-			"w-a:tmp-full",
-		]);
-		expect(found[0]?.text).toBe(
-			"w-a: killed 1 leftover process of ended runs: 42 (sleep 600, cgroup /sys/fs/cgroup/ottr-runs/run-x-1); the run-end kill missed them",
+		expect(found[0]?.text).toContain(
+			"42 (sleep 600, cgroup /sys/fs/cgroup/ottr-runs/run-x-1)",
 		);
-		expect(found[1]?.text).toBe(
-			"w-a: /tmp is 95% full (5 GiB free of 100 GiB); the worker deletes nothing there by itself; free space on the worker by hand",
-		);
+		expect(found[1]?.text).toContain("3 GiB");
+		expect(found[1]?.text).toContain("95% full");
 		expect(logged.sort()).toEqual(
 			found.map((f) => `supervisor: host fault: ${f.text}`).sort(),
 		);

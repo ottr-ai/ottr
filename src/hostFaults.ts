@@ -4,13 +4,19 @@ import { join } from "node:path";
 import { type DevNullResult, devNullGuard } from "./devNullGuard.ts";
 import { redirectProxyHint } from "./proxyHint.ts";
 import { killCgroup as killRunCgroup } from "./runLimits.ts";
-import { type TmpDiskSpace, tmpDiskSpace } from "./tmpsweep.ts";
+import {
+	type SweptTmpEntry,
+	type TmpDiskSpace,
+	tmpDiskSpace,
+} from "./tmpsweep.ts";
 
 /*
  * OTTR-1366 worker-side host-fault checks (docs/specs/turn-resource-limits.md,
- * Part 2). Each call runs every check and its safe repair: the kill of run
- * cgroups of ended runs and the /dev/null guard. /tmp above TMP_USED_LIMIT and a
- * hung `sync` get a notice only.
+ * Part 2). Each call runs every check and its safe repair: a /tmp sweep above
+ * TMP_USED_LIMIT, cgroup.kill of cgroups of ended runs, the /dev/null guard.
+ * A hung `sync` gets a notice only: a D-state process cannot be killed. The
+ * run cgroup is the only ownership proof, so the check kills cgroups, never
+ * single processes that a /proc scan guessed at.
  */
 
 export const TMP_USED_LIMIT = 0.9;
@@ -19,8 +25,14 @@ export const STUCK_SYNC_MS = 10 * 60_000;
 export interface HostFaultReport {
 	host: string;
 	runLimits: { enabled: boolean; reason: string | null };
-	tmp: { freeBytes: number; totalBytes: number; usedRatio: number } | null;
-	/** Processes of ended runs' cgroups that the check killed. */
+	tmp: {
+		freeBytes: number;
+		totalBytes: number;
+		/** After the sweep when one ran. */
+		usedRatio: number;
+		usedRatioBefore: number;
+		swept: { name: string; bytes: number }[];
+	} | null;
 	leftovers: {
 		pid: number;
 		command: string;
@@ -151,6 +163,12 @@ export interface CollectHostFaultsOpts {
 	procRoot?: string;
 	tmpRoot?: string;
 	statfs?: (path: string) => TmpDiskSpace | null;
+	/** The /tmp repair: removes the scratch dirs the worker daemon itself recorded
+	 * as ended runs' scratch and proved free of live processes (the run cgroup
+	 * empty). The check never picks a path to delete by itself: a path's name,
+	 * age or marker cannot prove that no live process uses it (a listening socket
+	 * shows in no fd link). */
+	removeEndedScratch: () => SweptTmpEntry[];
 	runLimits: { enabled: boolean; reason: string | null };
 	runsCgroupDir: string | null;
 	/** Cgroup dirs (full paths) of live runs under runsCgroupDir. */
@@ -162,13 +180,32 @@ export interface CollectHostFaultsOpts {
 	host?: string;
 }
 
+function usedRatio(s: TmpDiskSpace): number {
+	return s.totalBytes > 0 ? 1 - s.freeBytes / s.totalBytes : 0;
+}
+
 function checkTmp(opts: CollectHostFaultsOpts): HostFaultReport["tmp"] {
-	const s = (opts.statfs ?? tmpDiskSpace)(opts.tmpRoot ?? "/tmp");
-	if (s === null) return null;
+	const root = opts.tmpRoot ?? "/tmp";
+	const statfs = opts.statfs ?? tmpDiskSpace;
+	const before = statfs(root);
+	if (before === null) return null;
+	const usedRatioBefore = usedRatio(before);
+	if (usedRatioBefore <= TMP_USED_LIMIT)
+		return {
+			freeBytes: before.freeBytes,
+			totalBytes: before.totalBytes,
+			usedRatio: usedRatioBefore,
+			usedRatioBefore,
+			swept: [],
+		};
+	const swept = opts.removeEndedScratch();
+	const after = statfs(root) ?? before;
 	return {
-		freeBytes: s.freeBytes,
-		totalBytes: s.totalBytes,
-		usedRatio: s.totalBytes > 0 ? 1 - s.freeBytes / s.totalBytes : 0,
+		freeBytes: after.freeBytes,
+		totalBytes: after.totalBytes,
+		usedRatio: usedRatio(after),
+		usedRatioBefore,
+		swept,
 	};
 }
 
@@ -209,13 +246,14 @@ export async function collectHostFaults(
 			if (line !== "" && Number.isInteger(pid))
 				commands.set(pid, readCommand(procRoot, pid));
 		}
-		for (const pid of await killCgroup(dir))
+		for (const pid of await killCgroup(dir)) {
 			leftovers.push({
 				pid,
 				command: commands.get(pid) ?? readCommand(procRoot, pid),
 				cgroup: dir,
 				killed: pidGone(procRoot, pid),
 			});
+		}
 	}
 	const stuckSync = stuckSyncProcesses({
 		procRoot,
@@ -248,7 +286,15 @@ const isStrOrNull = (v: unknown): boolean =>
 function isTmp(v: unknown): boolean {
 	if (v === null) return true;
 	return (
-		isObj(v) && isNum(v.freeBytes) && isNum(v.totalBytes) && isNum(v.usedRatio)
+		isObj(v) &&
+		isNum(v.freeBytes) &&
+		isNum(v.totalBytes) &&
+		isNum(v.usedRatio) &&
+		isNum(v.usedRatioBefore) &&
+		Array.isArray(v.swept) &&
+		v.swept.every(
+			(e) => isObj(e) && typeof e.name === "string" && isNum(e.bytes),
+		)
 	);
 }
 

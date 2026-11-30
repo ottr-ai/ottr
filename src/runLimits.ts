@@ -18,11 +18,12 @@ import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { pidAlive } from "./dblock.ts";
 
-/** Every run's env carries it: a unique run id the run cgroup is named after. */
-export const RUN_TAG_ENV = "OTTR_RUN_TAG";
-
 /** How often the scratch watch sums a run's TMPDIR; the run's end samples once more. */
 export const SCRATCH_POLL_MS = 5_000;
+
+/** Every run's env carries this tag; the run cgroup has the same name. Identification
+ * in logs and dumps only: no cleanup path reads it (docs/specs/turn-resource-limits.md). */
+export const RUN_TAG_ENV = "OTTR_RUN_TAG";
 
 /** The gate holds the run's first process until the daemon moved it into the run
  * cgroup and wrote one line to fd 3; only then does it exec omp. */

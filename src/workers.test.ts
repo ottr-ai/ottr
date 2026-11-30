@@ -19,7 +19,7 @@ import { basename, dirname, join } from "node:path";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { readLayerUse, rebuildLayerUse } from "./layers.ts";
 import { signIns } from "./login.ts";
-import { bootedRunCgroups } from "./runLimits.ts";
+import { bootedRunCgroups, type RunLimitsState } from "./runLimits.ts";
 import { createRunSink, type RunSink } from "./runner.ts";
 import type { KillExpect } from "./staleTurn.ts";
 import { uidFixtureDir } from "./test/uidFixture.ts";
@@ -173,10 +173,17 @@ afterAll(() => {
 
 // Port 0: the OS picks a free port. Fixed ports collided when two suites ran at once
 // (Stryker runs 16), and the EADDRINUSE failure counted as a killed mutant.
-// An empty fake /proc for the host-fault checks, so no run of this file reads the
-// real one.
 const emptyProc = join(dir, "empty-proc");
 mkdirSync(emptyProc);
+// A fake run-cgroups state: a plain dir stands for `ottr-runs/`. The daemon's
+// reads (`cgroup.procs`) and rmdir run for real; the kill fallback only ever
+// sees pids the run itself spawned into the file.
+let runsSeq = 0;
+const cgroupsOn = (): RunLimitsState => {
+	const runsDir = join(dir, `fake-runs-${runsSeq++}`);
+	mkdirSync(runsDir);
+	return { enabled: true, reason: null, runsDir };
+};
 function start(opts: Parameters<typeof serveWorker>[0] = {}) {
 	const server = serveWorker({ port: 0, ...opts });
 	servers.push(server);
@@ -429,7 +436,7 @@ describe("serveWorker", () => {
 	});
 
 	test("stdout streams verbatim; sentinel carries exit code and stderr tail; request arrives intact", async () => {
-		const url = start({ ompPath: process.execPath });
+		const url = start({ ompPath: process.execPath, runCgroups: cgroupsOn() });
 		const res = await fetch(`${url}/run`, {
 			method: "POST",
 			headers: { "content-type": "application/json" },
@@ -707,7 +714,10 @@ describe("serveWorker", () => {
 			errPath,
 			`process.stderr.write("boom one\\r\\nboom two\\n");process.exit(1);`,
 		);
-		const url = start({ ompPath: process.execPath });
+		const url = start({
+			ompPath: process.execPath,
+			runCgroups: cgroupsOn(),
+		});
 		const res = await fetch(`${url}/run`, {
 			method: "POST",
 			headers: { "content-type": "application/json" },
@@ -737,6 +747,7 @@ describe("serveWorker", () => {
 		const asked: string[][] = [];
 		const url = start({
 			ompPath: process.execPath,
+			runCgroups: cgroupsOn(),
 			ensurePackages: async (names) => {
 				asked.push(names);
 				return ["apt: installed libnss3"];
@@ -1215,7 +1226,10 @@ describe("serveWorker", () => {
 		const savedHomes = process.env.OTTR_TURN_HOMES;
 		process.env.OTTR_TURN_HOMES = homes;
 		try {
-			const url = start({ ompPath: process.execPath });
+			const url = start({
+				ompPath: process.execPath,
+				runCgroups: cgroupsOn(),
+			});
 			const controller = new AbortController();
 			const res = await fetch(`${url}/run`, {
 				method: "POST",
@@ -1282,7 +1296,10 @@ describe("serveWorker", () => {
 		const savedHomes = process.env.OTTR_TURN_HOMES;
 		process.env.OTTR_TURN_HOMES = homes;
 		try {
-			const url = start({ ompPath: process.execPath });
+			const url = start({
+				ompPath: process.execPath,
+				runCgroups: cgroupsOn(),
+			});
 			const envOf = async (
 				id: string,
 				project: string,
@@ -1351,7 +1368,11 @@ describe("serveWorker", () => {
 		const savedHomes = process.env.OTTR_TURN_HOMES;
 		process.env.OTTR_TURN_HOMES = homes;
 		try {
-			const server = serveWorker({ port: 0, ompPath: process.execPath });
+			const server = serveWorker({
+				port: 0,
+				ompPath: process.execPath,
+				runCgroups: cgroupsOn(),
+			});
 			servers.push(server);
 			const url = `http://127.0.0.1:${server.port}`;
 			const controller = new AbortController();
@@ -1746,6 +1767,7 @@ describe("run OOM detection", () => {
 		// Degraded, never thrown: both snapshots null, today's sentinel shape.
 		const url = start({
 			ompPath: process.execPath,
+			runCgroups: cgroupsOn(),
 			cgroupRoot: join(dir, "oom-cgroup-missing"),
 		});
 		const sentinel = await runOom(url, "oom4", [oomKillPath]);
@@ -1773,6 +1795,20 @@ setInterval(() => {
 }, 50);
 setTimeout(() => process.exit(0), 25000);`,
 	);
+	// The run: starts the grandchild with the run's env, waits for its first beat,
+	// then exits 0 and leaves it running.
+	const outliveOmpPath = join(dir, "outlive-omp.js");
+	writeFileSync(
+		outliveOmpPath,
+		`const fs = require("node:fs");
+const [kidPath, beat, stop] = process.argv.slice(2);
+const kid = require("node:child_process").spawn(process.execPath, [kidPath, beat, stop], { detached: true, stdio: "ignore" });
+kid.unref();
+const deadline = Date.now() + 15000;
+while (!fs.existsSync(beat) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+process.stdout.write('{"type":"tick"}\\n');
+process.exit(0);`,
+	);
 	// Writes 1 MiB into its TMPDIR, then stays alive until killed (25 s bound).
 	const scratchFillPath = join(dir, "scratch-fill-omp.js");
 	writeFileSync(
@@ -1783,11 +1819,12 @@ setTimeout(() => process.exit(0), 25000);`,
 	);
 	const shortPath = join(dir, "short-omp.js");
 	writeFileSync(shortPath, `setTimeout(() => process.exit(0), 300);`);
-	// Prints its run tag and pid.
+	// Prints its run tag and pid; with a hold argument it stays alive until killed.
 	const tagOmpPath = join(dir, "tag-omp.js");
 	writeFileSync(
 		tagOmpPath,
-		`process.stdout.write(JSON.stringify({ tag: process.env.OTTR_RUN_TAG, pid: process.pid }) + "\\n");`,
+		`process.stdout.write(JSON.stringify({ tag: process.env.OTTR_RUN_TAG, pid: process.pid }) + "\\n");
+if (process.argv[2] === "hold") setTimeout(() => process.exit(0), 25000);`,
 	);
 
 	interface LimitDone {
@@ -1812,6 +1849,39 @@ setTimeout(() => process.exit(0), 25000);`,
 		const last = JSON.parse(lines.at(-1) ?? "{}") as Record<string, LimitDone>;
 		return { lines, done: last[WORKER_DONE]! };
 	}
+
+	// OTTR-1395: without run cgroups nothing proves which processes belong to the
+	// run, so the run end kills nothing past omp. The stderr tail says so, and the
+	// scratch stays (nothing proves that no process still uses it).
+	test("a child that outlives its run stays alive when run cgroups are off, and the stderr tail says so", async () => {
+		const beat = join(dir, "outlive-beat");
+		const stop = join(dir, "outlive-stop");
+		const url = start({ ompPath: process.execPath });
+		try {
+			const { done } = await runOnce(url, "outlive-a", [
+				outliveOmpPath,
+				outliveKidPath,
+				beat,
+				stop,
+			]);
+			expect(done.exitCode).toBe(0);
+			expect(readBeat(beat)).not.toBe("");
+			expect(done.stderrTail).toContain(
+				"ottr run end: run cgroups are off, so processes the run left behind were not killed",
+			);
+			expect(done.stderrTail).toContain(
+				"ottr run end: run cgroups are off, so the worker keeps the scratch dir",
+			);
+			// The outliving child beats on: the kill did not reach it.
+			await awaitBeatAdvance(
+				beat,
+				readBeat(beat),
+				"the outliving child's next beat",
+			);
+		} finally {
+			writeFileSync(stop, "");
+		}
+	}, 30_000);
 
 	test("a full scratch dir stops only its own run, with limitStop", async () => {
 		const url = start({
@@ -1944,17 +2014,12 @@ setTimeout(() => process.exit(0), 25000);`,
 	test("POST /hostfaults needs the token and answers the report", async () => {
 		const tmpRoot = join(dir, "hostfaults-tmp");
 		mkdirSync(tmpRoot, { recursive: true });
-		const killed: string[] = [];
 		const url = start({
 			token: "sekrit",
 			hostFaults: {
 				procRoot: emptyProc,
 				tmpRoot,
 				statfs: () => null,
-				killCgroup: async (cgroup) => {
-					killed.push(cgroup);
-					return [];
-				},
 				devNull: quietDevNull,
 			},
 		});
@@ -1974,7 +2039,6 @@ setTimeout(() => process.exit(0), 25000);`,
 		});
 		expect(report.tmp).toBeNull();
 		expect(report.leftovers).toEqual([]);
-		expect(killed).toEqual([]);
 	});
 
 	// The run: starts the beating grandchild with the run's env AND the run's own
@@ -1992,30 +2056,149 @@ process.stdout.write('{"type":"tick"}\\n');
 process.exit(0);`,
 	);
 
-	test("a descendant that holds the run's pipes is cut off after the drain window, and the run ends", async () => {
-		const beat = join(dir, "inherit-beat-b");
-		const stop = join(dir, "inherit-stop-b");
-		const url = start({
+	// OTTR-1395: the descendant holds the run's stdout, so the stream can only end
+	// after the drain window cuts the pipes. With run cgroups off the descendant
+	// stays alive: no scan proves it belongs to the run, and the stderr tail says
+	// that nothing past omp was killed and that the scratch stays.
+	test("a pipe-holding descendant outlives a cgroups-off run; the drain cuts the pipes", async () => {
+		const beat = join(dir, "inherit-beat");
+		const stop = join(dir, "inherit-stop");
+		const server = serveWorker({
+			port: 0,
 			ompPath: process.execPath,
 			runDrainMs: 300,
 		});
+		servers.push(server);
 		try {
 			const startedAt = Date.now();
-			const { done } = await runOnce(url, "inherit-b", [
-				inheritOmpPath,
-				outliveKidPath,
-				beat,
-				stop,
-			]);
-			// The descendant ends by itself only after 25 s: the drain window ended the run.
+			const { done } = await runOnce(
+				`http://127.0.0.1:${server.port}`,
+				"inherit-a",
+				[inheritOmpPath, outliveKidPath, beat, stop],
+			);
+			// The descendant ends by itself only after 25 s: a run that ends well
+			// before that ended on the run's own process exit plus the drain.
 			expect(Date.now() - startedAt).toBeLessThan(15_000);
 			expect(done.exitCode).toBe(0);
 			expect(done.stderrTail).toContain(
 				"ottr run end: a process outside the run's kill held the output pipes; the worker closed them",
 			);
+			expect(done.stderrTail).toContain(
+				"ottr run end: run cgroups are off, so processes the run left behind were not killed",
+			);
+			expect(done.stderrTail).toContain(
+				"ottr run end: run cgroups are off, so the worker keeps the scratch dir",
+			);
+			expect(server.runStarts()).toEqual([]);
+			// The pipe-holding descendant beats on.
+			await awaitBeatAdvance(
+				beat,
+				readBeat(beat),
+				"the pipe-holding descendant's next beat",
+			);
 		} finally {
 			writeFileSync(stop, "");
 		}
+	}, 30_000);
+
+	// The class behind both blockers: cleanup acted on an inferred run end (a pipe
+	// close, a /tmp path's name and age). Now a run's scratch goes only on the
+	// daemon's own record that the run ended and its run cgroup proves that no
+	// process of the run lives. The fake cgroup root is a plain dir: the daemon's
+	// reads of cgroup.procs and its rmdir run for real.
+	test("a run's scratch goes only once its run cgroup is empty, never earlier", async () => {
+		const runsDir = join(dir, "held-scratch-runs");
+		mkdirSync(runsDir, { recursive: true });
+		const where = join(dir, "held-scratch-where");
+		const go = join(dir, "held-scratch-go");
+		const heldOmpPath = join(dir, "held-omp.js");
+		writeFileSync(
+			heldOmpPath,
+			`const fs = require("node:fs");
+const [where, go] = process.argv.slice(2);
+fs.writeFileSync(require("node:path").join(process.env.TMPDIR, "data"), "12345");
+fs.writeFileSync(where, process.env.TMPDIR);
+const deadline = Date.now() + 15000;
+while (!fs.existsSync(go) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+process.exit(0);`,
+		);
+		const url = start({
+			ompPath: process.execPath,
+			runCgroups: { enabled: true, reason: null, runsDir },
+			hostFaults: {
+				tmpRoot: emptyProc,
+				statfs: () => ({ freeBytes: 5, totalBytes: 100 }),
+				devNull: quietDevNull,
+			},
+		});
+		const running = runOnce(url, "held-scratch", [heldOmpPath, where, go]);
+		const deadline = Date.now() + 15_000;
+		while (readBeat(where) === "" && Date.now() < deadline) await Bun.sleep(20);
+		const scratch = readBeat(where);
+		expect(scratch).not.toBe("");
+		// A live pid in the run's cgroup.procs: the proof that the scratch can
+		// still be used. The test's own pid stands for a process the run-end kill
+		// could not take (the cgroup kill never signals the daemon itself).
+		const cgroup = readdirSync(runsDir, { withFileTypes: true }).find((e) =>
+			e.isDirectory(),
+		);
+		expect(cgroup).toBeDefined();
+		writeFileSync(
+			join(runsDir, cgroup!.name, "cgroup.procs"),
+			`${process.pid}\n`,
+		);
+		writeFileSync(go, "");
+		const { done } = await running;
+		expect(done.exitCode).toBe(0);
+		expect(done.stderrTail).toContain(
+			"ottr run end: the scratch dir stays because a process of the run's cgroup is still alive",
+		);
+		expect(existsSync(scratch)).toBe(true);
+		type Tmp = { tmp: { swept: { name: string; bytes: number }[] } };
+		const repair = async (): Promise<Tmp> =>
+			(await (
+				await fetch(`${url}/hostfaults`, { method: "POST" })
+			).json()) as Tmp;
+		// Still held: the full-/tmp repair leaves it.
+		expect((await repair()).tmp.swept).toEqual([]);
+		expect(existsSync(scratch)).toBe(true);
+		// The cgroup is empty: the next repair removes the recorded scratch, once.
+		rmSync(join(runsDir, cgroup!.name, "cgroup.procs"));
+		expect((await repair()).tmp.swept).toEqual([{ name: scratch, bytes: 5 }]);
+		expect(existsSync(scratch)).toBe(false);
+		expect((await repair()).tmp.swept).toEqual([]);
+	}, 30_000);
+
+	// The cross-uid descendant cases (uid 65534) live in scripts/drill-run-cleanup.ts
+	// and the root-gated acceptance test in src/hostFaults.test.ts: the work
+	// container is not root, so setpriv cannot run here.
+
+	// OTTR-1395: the /hostfaults check kills only leftover run cgroups. A tagged
+	// process with an ended run's tag has no cgroup, so nothing proves it belongs
+	// to the ended run: the check must not kill it.
+	test("/hostfaults never kills a tagged process without its run cgroup", async () => {
+		const procRoot = join(dir, "hostfaults-untagged-proc");
+		mkdirSync(procRoot, { recursive: true });
+		const url = start({
+			ompPath: process.execPath,
+			hostFaults: {
+				procRoot,
+				tmpRoot: emptyProc,
+				statfs: () => null,
+				devNull: quietDevNull,
+			},
+		});
+		// A fake /proc entry: a real pid would be a live process this file did not
+		// create, so the fixture pid has no real /proc entry at all.
+		fakeProcEntry(procRoot, { pid: 4243, cmd: ["sleep", "300"] });
+		writeFileSync(
+			join(procRoot, "4243", "environ"),
+			`PATH=/bin\0OTTR_RUN_TAG=hf-ended-0000\0`,
+		);
+		const report = (await (
+			await fetch(`${url}/hostfaults`, { method: "POST" })
+		).json()) as { leftovers: unknown[] };
+		expect(report.leftovers).toEqual([]);
 	}, 30_000);
 });
 
@@ -2792,7 +2975,7 @@ describe("detach protocol", () => {
 	}
 
 	test("POST /detach closes the stream, keeps the child, and captures the result", async () => {
-		const url = start({ ompPath: process.execPath });
+		const url = start({ ompPath: process.execPath, runCgroups: cgroupsOn() });
 		const res = await run(url, undefined, "d1", [lingerPath]);
 		expect(res.status).toBe(200);
 		const reader = res.body!.getReader();
@@ -3744,11 +3927,10 @@ if (process.env.HANDSHAKE_URL) {
 			},
 		});
 		expect(res.status).toBe(200);
-		const envLine = (await readLines(res)).find((line) =>
-			line.startsWith('{"GIT_CONFIG_GLOBAL":'),
-		);
-		expect(envLine).toBeDefined();
-		const dumped = JSON.parse(envLine!) as Record<string, string | undefined>;
+		const dumped = JSON.parse((await readLines(res))[0] ?? "") as Record<
+			string,
+			string | undefined
+		>;
 		const gitconfig = join(homesRoot, "git-env-proj", "ottr", "gitconfig");
 		expect(dumped.GIT_CONFIG_GLOBAL).toBe(gitconfig);
 		expect(dumped.A_NAME).toBeUndefined();

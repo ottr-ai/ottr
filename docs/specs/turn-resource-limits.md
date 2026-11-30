@@ -6,12 +6,21 @@ process or a stale lock) and the `/dev/null` guard of OTTR-1215
 (`src/devNullGuard.ts`). Those specs stay in force. This spec adds two things:
 
 1. Each worker run gets its own CPU share, process cap and scratch cap. With
-   run cgroups on, the worker kills every process of the run when it ends.
+   run cgroups on, the worker kills every process that the run left, and it
+   removes the run's scratch only once the cgroup proves that no process of
+   the run lives. With run cgroups off, the worker kills nothing past omp and
+   keeps the scratch, and the run's stderr tail says so.
 2. The supervisor checks the hosts on each tick. It repairs the faults where a
    repair is safe, and it shows one notice for each finding with its cause.
 
-Parts that the first design also had are on the follow-up card OTTR-1395:
-see "Moved to a follow-up card".
+The cleanup design follows the operator decision of 2026-11-30 (OTTR-1395):
+a scan of `/proc` cannot prove which processes belong to a run. A root
+daemon without `CAP_SYS_PTRACE` (Docker's default) cannot read another uid's
+`/proc/<pid>/environ` or fd links, a same-uid helper does not fix all cases
+(non-dumpable processes, a non-root daemon), and a listening Unix socket
+shows in no fd link at all. The run cgroup is the only ownership proof.
+Without it, cleanup does not run, and the finding and the run's stderr tail
+say so. See "Alternatives considered".
 
 ## Incidents of record (2026-11-22 to 2026-11-29)
 
@@ -87,8 +96,18 @@ the default. `0` turns that one limit off.
   When the move fails, the daemon kills the gate, removes the cgroup and the
   scratch, and answers `500 run cgroup: <cause>`. The run never starts
   unlimited when limits are on.
-- **Run tag**: every run's env carries `OTTR_RUN_TAG=<run-id-segment>-<random>`.
-  The run cgroup has the same name.
+- **Run tag**: every run's env carries `OTTR_RUN_TAG=<run-id-segment>-<random>`,
+  and the run cgroup has the same name. The tag identifies the run's
+  processes in logs and dumps. It is not a cleanup proof: an environ read
+  cannot prove which processes belong to a run (see the operator decision
+  above), so no cleanup path reads it.
+- **Ownership proof**: the run cgroup is the only proof of which processes
+  belong to a run. The kernel tracks the membership: a run's first process
+  enters the cgroup before its first instruction (the spawn gate), and every
+  descendant inherits it. `cgroup.procs` empty after the run-end kill is
+  the proof that no process of the run lives. `src/procScan.ts` and the
+  `/proc` scans it fed (tag lookup, held-path lookup, unreadable report)
+  are removed; no cleanup path reads another process's `/proc` state.
 - **Scratch cap**: a per-run watch sums the regular-file bytes of the run's
   `TMPDIR` every 5 s (`SCRATCH_POLL_MS`, `sumFileBytes` in `src/tmpsweep.ts`),
   and the run end samples one more time. Above the cap, the worker stops the
@@ -111,16 +130,27 @@ the default. `0` turns that one limit off.
 - **Run end**: the run ends when its own process exits (the `exit` event),
   or on cancel or scratch stop, which make it exit. The end never waits for
   the output pipes' `close`: a descendant that inherited stdout or stderr
-  holds them open after the run's process is gone. With run cgroups on, the
-  worker first kills every process of the run: it writes `1` to
+  holds them open after the run's process is gone. At the end, the worker
+  kills the run's processes. With run cgroups on, it writes `1` to
   `cgroup.kill` (kernel 5.14 and later, else `SIGKILL` to each pid in
   `cgroup.procs`) and removes the cgroup when it is empty. The kill closes
   the inherited pipes, and the stdout tail drains. With run cgroups off, the
-  worker kills no process past omp (moved, see below). A pipe that is still
-  open after 5 s (`RUN_DRAIN_MS`) belongs to a process that no kill reached:
-  the worker closes it, and the result's stderr tail says so. Then the lease
-  and the run's scratch go. A detached run (`/detach`) keeps its processes
-  until its own process exits.
+  worker kills nothing past omp: no scan can prove which processes belong to
+  the run, so the stderr tail gets one line that says the run's left-behind
+  processes were not killed. A pipe that is still open after 5 s
+  (`RUN_DRAIN_MS`) belongs to a process no kill reached: the worker closes
+  it, and the result's stderr tail says so. A detached run (`/detach`) keeps
+  its processes until its own process exits.
+- **Scratch removal**: after the kill, the worker removes the run's scratch
+  only when the run cgroup proves that no process of the run lives
+  (`cgroup.procs` empty). Else the worker records the scratch in its own
+  list of ended runs (`heldScratch`), keeps it, and adds one stderr line
+  that names the cause. Without run cgroups there is no proof, so the
+  worker never removes the scratch at run end: the stderr tail gets one
+  line that names the scratch and the reason. The pre-existing aged sweep
+  (`sweepTmpDirs`, the 24 h rule of OTTR-754) stays the second line for
+  scratches that a run without cgroups leaves. The `/tmp` repair
+  (below) removes a recorded scratch once its cgroup is empty.
 - **Process cap hit**: at run end, a `pids.events` `max` count above zero adds
   one stderr line: `ottr run limit: the run reached its process cap
   (pids.max=<n>) <m> times`. The run itself decides whether a failed fork
@@ -163,21 +193,27 @@ the checks and the safe repairs. The answer is a `HostFaultReport`
 interface HostFaultReport {
 	host: string; // os.hostname()
 	runLimits: { enabled: boolean; reason: string | null };
-	tmp: { freeBytes: number; totalBytes: number; usedRatio: number } | null; // null: statfs failed
+	tmp: {
+		freeBytes: number;
+		totalBytes: number;
+		usedRatio: number; // after the sweep when one ran
+		usedRatioBefore: number;
+		swept: { name: string; bytes: number }[];
+	} | null; // null: statfs failed
 	leftovers: { pid: number; command: string; cgroup: string; killed: boolean }[];
 	stuckSync: { pid: number; ageS: number; command: string; mounts: string[] }[];
 	devNull: { broken: boolean; repaired: boolean; notice: string | null };
 }
 ```
 
-`collectHostFaults(opts)` computes it. Every input is injectable: `procRoot`,
-`tmpRoot`, the statfs reader, `runsCgroupDir`, `liveCgroups`, the cgroup kill,
-the `/dev/null` guard and the clock. The checks:
+`collectHostFaults(opts)` computes it. Every input is injectable: `tmpRoot`,
+the statfs reader, `removeEndedScratch`, `runsCgroupDir`, `liveCgroups`, the
+cgroup kill, the `/dev/null` guard and the clock. The checks:
 
 | Check | Rule | Repair |
 |---|---|---|
-| Worker `/tmp` | used share above 90% (`TMP_USED_LIMIT = 0.9`) | None: notice only. The worker deletes nothing in `/tmp` by itself. The finding tells the operator to free space by hand. |
-| Processes of ended runs | a cgroup under `ottr-runs/` that is not a live run's cgroup | `cgroup.kill`, then `rmdir`. Each killed pid is reported. |
+| Worker `/tmp` | used share above 90% (`TMP_USED_LIMIT = 0.9`) | `removeEndedScratch`: the daemon removes the scratch dirs in its own list of ended runs (`heldScratch`) whose run cgroup is now empty. The check never selects a path by itself: no name, age or marker rule can prove that no live process uses a path (a listening Unix socket shows in no fd link). Without run cgroups no recorded scratch ever reaches the proof, so the repair removes nothing there. When the share stays above 90%, the finding stays and tells the operator to free space by hand. |
+| Cgroups of ended runs | A cgroup under `ottr-runs/` that is not a live run's cgroup | `cgroup.kill`, then `rmdir`. Without run cgroups there are no run cgroups, so there is nothing to kill; the `limits-off` finding makes that state visible. |
 | Hung `sync` | `/proc/<pid>/stat` state `D`, comm `sync`, age above 10 min (`STUCK_SYNC_MS`) | None: notice only. A D-state process cannot be killed. The notice names the FUSE mounts (`fuse*` types in `/proc/self/mountinfo`) as the likely cause. |
 | `/dev/null` | not a character device 1:3 | `devNullGuard.check()` (the OTTR-1215 repair). |
 
@@ -216,12 +252,12 @@ interface HostFault {
 - **One notice for each finding**: the supervisor keeps findings by `key`. A
   key seen for the first time logs one `supervisor: host fault: <text>`
   console line. A key that stays present logs nothing more.
-- A condition finding (`tmp` above 90%, `stuck-sync`, `dangling-link`,
-  `limits-off`, `check-failed`) stays while the next tick still sees it, and
-  goes when the fault goes.
-- A repair finding (killed processes of ended run cgroups, a repaired
+- A condition finding (`tmp` still above 90% after the sweep, `stuck-sync`,
+  `dangling-link`, `limits-off`, `check-failed`) stays while the next tick
+  still sees it, and goes when the fault goes.
+- A repair finding (swept `/tmp` entries, killed cgroups, a repaired
   `/dev/null`) stays for 24 hours (`REPAIR_NOTICE_MS`) and then expires. Its
-  key names the repair (for example the killed pids), so a new repair is a
+  key names the repair (for example the killed cgroup), so a new repair is a
   new notice.
 - A worker that does not answer becomes a `check-failed` finding with the
   error. It is never a silent skip.
@@ -250,22 +286,35 @@ the field (an older server) prints `unknown (the board sends no hostFaults)`.
     the cap while the other run ends with exit 0. On a host without them, the
     test checks the per-run cgroup files in a fake cgroup root, and the host
     drill below runs the real case.
+  - A child that outlives its run is killed: a real run starts a detached
+    child (`setsid`, new session, reparented away from the run) that writes
+    a beat file, and exits. The test checks that the beats stop after the
+    run ends. `src/workers.test.ts` allows no pid or `/proc` probes.
   - A full scratch dir fails only its own run: two real runs, one writes past
     a small scratch cap. That run ends with `limitStop`. The other run ends
-    with exit 0 and no `limitStop`. A run that writes past the cap and exits
-    before the first sample also ends with `limitStop`.
-  - A descendant that inherited the run's stdout and stderr does not keep the
-    run open: the run ends on its own process exit, the pipes are cut off
-    after the drain window, the stderr tail names it, and the stream ends long
-    before the descendant would end by itself.
+    with exit 0 and no `limitStop`.
+  - A descendant that inherited the run's stdout and stderr dies when the
+    run's process exits and the run cgroups are on, and the run's stream ends
+    long before the descendant would end by itself. With run cgroups off,
+    the descendant lives on, the pipe is cut off after the drain window, and
+    the stderr tail names the pipe holder and says that the run's left-behind
+    processes were not killed.
+  - A run's scratch whose run cgroup still holds a live pid stays at run end,
+    a `/tmp` repair keeps it while the pid lives, and the next repair after
+    the cgroup empties removes it once. A run's scratch with no run cgroup
+    stays at run end, the stderr tail says so, and a full-`/tmp` repair with
+    a live Unix listener's socket inside it never touches the scratch: after
+    the repair, the listener still accepts a connection
+    (`bun test src/hostFaults.test.ts`).
 - Drills, one for each supervisor check (tests that plant the real fault
   where the container allows it):
   - `/tmp` above 90%: a statfs reader that reports 95% used and a temp root
     with a `run-*` dir that looks ended by name, age and marker, holding a
-    live Unix listener's socket. The report says 95% used, nothing is
-    deleted, and the listener still accepts a connection.
-  - Processes of ended runs: a fake `ottr-runs/` with a live and an ended run
-    cgroup. Only the ended cgroup is killed and reported.
+    live Unix listener's socket. The repair removes only what the daemon's
+    record returns. The dir stays, and the listener still accepts a
+    connection.
+  - Cgroups of ended runs: a leftover cgroup under `ottr-runs/` that is not a
+    live run's cgroup. The check kills it and reports it.
   - Hung `sync`: a fixture `/proc` with a `sync` process in state `D` that
     started 11 minutes ago and a FUSE mount in `mountinfo`. The finding names
     the mount and nothing is killed.
@@ -280,22 +329,16 @@ the field (an older server) prints `unknown (the board sends no hostFaults)`.
   with writable cgroups. It starts the worker daemon code path with a small
   process cap, runs a fork bomb and a normal run side by side, and prints
   `PASS`/`FAIL` for each case. Run it as in docs/WORKERS.md, "Run limits".
-
-## Moved to a follow-up card (OTTR-1395)
-
-The pre-merge check sent this card back four times on these parts, and the
-operator moved them to OTTR-1395 on 2026-11-30. This card does not ship them:
-
-- The run-end kill of the run's processes when run cgroups are off (by
-  `OTTR_RUN_TAG` in `/proc/<pid>/environ`). Without run cgroups, the run end
-  now kills no process past omp.
-- Scratch removal only with proof that no process uses the scratch (the
-  `heldScratch` record). The run's scratch now goes at run end without a
-  check.
-- The full-`/tmp` repair. The `/tmp` check is now a notice only.
-- The `/hostfaults` kill of tagged leftover processes of ended runs. The
-  check now kills only processes in leftover run cgroups.
-- The cross-uid process scan (`src/procScan.ts`, removed).
+- `scripts/drill-run-cleanup.ts`: a host-runnable drill for the run cleanup
+  of OTTR-1395. It needs a root host, because a descendant runs as uid 65534.
+  It starts the worker daemon code path and runs, one per case: a run whose
+  uid-65534 descendant inherits its stdout, with run cgroups off (the run
+  ends, the stderr tail names the not-killed processes and the kept scratch,
+  and the descendant stays alive), and with run cgroups on (the descendant
+  dies at run end even cross-uid, the cgroup empties, and the scratch goes);
+  and a full-`/tmp` repair over a recorded scratch that holds a live
+  uid-65534 Unix listener (the listener still accepts a connection after the
+  repair). It prints `PASS`/`FAIL` for each case.
 
 ## Non-goals
 
@@ -306,6 +349,9 @@ operator moved them to OTTR-1395 on 2026-11-30. This card does not ship them:
   (docs/specs/worker-oom-continue.md) stay as they are.
 - Automatic removal or re-pointing of a dangling link.
 - Killing a D-state process.
+- A pid namespace per run, a subreaper orphan registry, or any other new
+  mechanism that infers run membership outside the run cgroup (see
+  "Alternatives considered").
 
 ## Gate assumptions used
 
@@ -323,17 +369,43 @@ operator moved them to OTTR-1395 on 2026-11-30. This card does not ship them:
   Both need `CAP_SYS_ADMIN` in the worker container.
 - **Kill by process group at run end**: rejected. OTTR-1244 leftovers left the
   group (`setsid`) and were reparented to pid 1.
-- **Infer a run's end or a path's owner from side signals** (rejected after
-  four review rounds): the first design ended a run on its pipes' `close` and
-  let the `/tmp` repair pick "ended runs' entries" by name, age, `.live`
-  marker and `/proc` holds. Later designs found a run's processes by the
-  `OTTR_RUN_TAG` in `/proc/<pid>/environ`, also through a helper that read
-  `/proc` as each uid. Every one of these failed a real probe: an inherited
-  stdout keeps the pipes open, a listening Unix socket shows in no fd link,
-  and a root daemon without `CAP_SYS_PTRACE` cannot read another uid's
-  `environ` (`EACCES`). The shared premise was "a `/proc` scan by the daemon
-  can prove which processes and paths belong to a run". It is false. On this
-  card, the run cgroup is the only proof of ownership that any cleanup uses.
+- **Infer a run's end from side signals** (rejected after two review rounds):
+  the first design ended a run on its pipes' `close` and let the `/tmp`
+  repair pick "ended runs' entries" by name, age, `.live` marker and `/proc`
+  holds. Both inferences fail: an inherited stdout keeps the pipes open after
+  the run's process exits, and a listening Unix socket shows in no fd link,
+  so the repair deleted a live listener's socket. The design rule since then:
+  a run ends only on its own process exit, the daemon records each ended run,
+  and every cleanup (kill, scratch removal, the `/tmp` repair) acts only on
+  that record. Nothing deletes a path that the daemon did not create for a
+  run and record as ended.
+- **Prove run membership from `/proc` scans** (the design of the first four
+  review rounds, removed by the operator decision of 2026-11-30, OTTR-1395):
+  the scan read each process's `environ` for the run tag and its fd links
+  for held paths, and ran a helper as each unreadable uid. The premise
+  fails: a root daemon without `CAP_SYS_PTRACE` cannot read another uid's
+  `environ` or fd links, the helper misses non-dumpable processes and a
+  non-root daemon cannot run it at all, and a listening Unix socket shows in
+  no fd link. Every consumer of an incomplete scan either killed the wrong
+  set or mistook "could not read" for "not the run's". The drills caught
+  each case with a real uid-65534 descendant: it escaped the run-end kill,
+  its scratch was deleted under its open file, and the `/hostfaults` repair
+  neither saw nor killed it. The scans are gone; the run cgroup is the only
+  membership proof.
+- **A pid namespace per run**: rejected. Creating one needs
+  `clone(CLONE_NEWPID)` with `CAP_SYS_ADMIN`, and the operator decision of
+  2026-11-30 adds no worker privilege.
+- **A per-run private scratch that the run cannot share**: rejected. The
+  scratch is already per run, but permissions cannot make it unsharable:
+  all runs of one project share the turn uid (OTTR-994), so a sibling run's
+  process can open any path in the scratch, and no permission proves that
+  no process holds an fd into it.
+- **A child-subreaper orphan registry** (`prctl(PR_SET_CHILD_SUBREAPER)`,
+  orphans attributed by `/proc/<pid>/stat` ppid chains): rejected. It needs
+  a new syscall path in the daemon, orphan reparenting races the run-end
+  scan, orphans of a dead daemon escape to pid 1, and the work container
+  (no root) cannot test the cross-uid cases. It replaces one inference of
+  run membership with another.
 
 ## Risks
 
@@ -341,12 +413,24 @@ operator moved them to OTTR-1395 on 2026-11-30. This card does not ship them:
   above). The worst case is the 20 GB `/tmp` fallback, which one burst can
   fill. The `/tmp` host check and the board's tmp-full hold stay the second
   line.
-- With run cgroups off (Podman, Docker before 28.0), the run end kills no
-  process past omp, and a leftover process of the run keeps running. The
-  `limits-off` finding makes this state visible. The follow-up card OTTR-1395
-  owns this case.
-- The `/tmp` check is a notice only. A full `/tmp` stays full until the
-  operator frees space. The pre-existing hourly sweep (24 h age rule,
-  OTTR-754) still runs.
+- With run cgroups off (Podman, Docker before 28.0), the worker kills nothing
+  past omp, and a descendant that the run leaves keeps running until it ends
+  by itself. The run's stderr tail and the `limits-off` finding make this
+  visible; the scratch cap stop still ends the run's own process at once.
+- Without run cgroups, every run's scratch stays until the aged sweep takes
+  it (the 24 h age rule of OTTR-754) or the operator removes it. A host
+  without writable cgroups therefore holds up to a day of scratch, and the
+  `limits-off` finding asks the operator to turn run cgroups on.
+- The run cgroup proves that no process of the run lives. It cannot prove
+  anything about a process outside the run that found the scratch path (by
+  listing the scratch parent): the cgroup never contained it. The scratch
+  path is per run and unique (`mkdtemp`), the daemon holds no fd into it,
+  and the run marker beside it covers sibling daemons (OTTR-1295). The
+  residual risk is a hostile process of the same uid that hunts the path; a
+  run that hostile already owns the turn home.
+- The `/tmp` repair frees only scratch that the daemon recorded. A `/tmp`
+  filled by other files (or by a previous daemon's runs before a restart)
+  stays full: the finding stays and asks the operator. The pre-existing
+  hourly sweep (24 h age rule, OTTR-754) still runs.
 - `cpu.max` throttles a `check` burst above the cap. The measured burst lasts
   seconds, so the cost is small.

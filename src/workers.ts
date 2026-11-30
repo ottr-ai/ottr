@@ -42,6 +42,7 @@ import {
 	joinCgroup,
 	killCgroup,
 	pidsCapHits,
+	readPids,
 	RUN_GATE_SCRIPT,
 	RUN_TAG_ENV,
 	type RunLimits,
@@ -80,6 +81,7 @@ import {
 	formatBytes,
 	runMarkerPath,
 	sumFileBytes,
+	type SweptTmpEntry,
 	tmpDiskSpace,
 	touchRunMarker,
 } from "./tmpsweep.ts";
@@ -234,9 +236,9 @@ interface ActiveRun extends DetachedRun {
 	 * liveness marker at it, so a sibling worker sharing the turn-homes volume
 	 * keeps the dir. */
 	scratch: string;
-	/** The run's OTTR_RUN_TAG value, and its run cgroup dir when run cgroups are on
-	 * (docs/specs/turn-resource-limits.md): /hostfaults keeps both of a live run. */
-	tag: string;
+	/** The run cgroup's dir under `ottr-runs/` when run cgroups are on; null
+	 * without them. It is the cleanup proof at run end and in /hostfaults
+	 * (docs/specs/turn-resource-limits.md, "Ownership proof"). */
 	cgroup: string | null;
 }
 
@@ -359,7 +361,7 @@ export function serveWorker(opts: {
 	 * after the run's processes were killed, instead of RUN_DRAIN_MS. */
 	runDrainMs?: number;
 	/** Only for tests: overrides of the /hostfaults checks' inputs (proc and tmp roots,
-	 * kill, /dev/null guard), so a test never touches the host. */
+	 * cgroup kill, /dev/null guard), so a test never touches the host. */
 	hostFaults?: Partial<CollectHostFaultsOpts>;
 }): Bun.Server<never> & {
 	runStarts(): number[];
@@ -466,6 +468,24 @@ export function serveWorker(opts: {
 		runsDir: null,
 	};
 	const limits: RunLimits = { ...defaultRunLimits(), ...opts.runLimits };
+	// The daemon's own record of ended runs whose scratch it could not remove yet:
+	// a process of the run was still alive in its cgroup at run end. Only these
+	// paths are ever removed later; the daemon never infers that some other path
+	// belongs to an ended run. A run without a cgroup is never recorded: without
+	// the cgroup nothing can ever prove that its scratch is unused.
+	const heldScratch = new Map<string, EndedRun>();
+	const removeHeldScratch = (): SweptTmpEntry[] => {
+		const removed: SweptTmpEntry[] = [];
+		for (const [scratch, run] of heldScratch) {
+			if (runEndBlocker(run) !== null) continue;
+			const bytes = sumFileBytes(scratch);
+			rmSync(scratch, { recursive: true, force: true });
+			rmSync(runMarkerPath(scratch), { force: true });
+			heldScratch.delete(scratch);
+			removed.push({ name: scratch, bytes });
+		}
+		return removed;
+	};
 	// The host-fault checks and their safe repairs (Part 2 of the same spec). A live
 	// run's cgroup stays: only cgroups of ended runs are leftovers.
 	const handleHostFaults = async (request: Request): Promise<Response> => {
@@ -475,6 +495,7 @@ export function serveWorker(opts: {
 		);
 		try {
 			const report = await collectHostFaults({
+				removeEndedScratch: removeHeldScratch,
 				runLimits: { enabled: runCgroups.enabled, reason: runCgroups.reason },
 				runsCgroupDir: runCgroups.runsDir,
 				liveCgroups: new Set(
@@ -534,12 +555,11 @@ export function serveWorker(opts: {
 			return Response.json(
 				[...detached.values()].map(
 					// The internal detach flag, the stream closure, the run's scratch path
-					// (OTTR-1295, daemon-internal), and its run tag and cgroup stay off the wire.
+					// (OTTR-1295, daemon-internal), and its run cgroup stay off the wire.
 					({
 						closeStream: _c,
 						detached: _d,
 						scratch: _s,
-						tag: _t,
 						cgroup: _g,
 						...entry
 					}) => entry,
@@ -997,7 +1017,6 @@ export function serveWorker(opts: {
 			dataDir: body.env?.OTTR_DATA_DIR ?? null,
 			detached: false,
 			scratch,
-			tag,
 			cgroup,
 			closeStream: (): void => {},
 		};
@@ -1033,10 +1052,18 @@ export function serveWorker(opts: {
 			forgetEntry();
 			appendStderr(`${err.message}\n`);
 		});
-		// The kill of every process the run has or left: the run cgroup. Without run
-		// cgroups there is no run-end kill past omp itself.
+		// The kill of every process the run has or left: the run cgroup's kill when
+		// run cgroups are on. Without a cgroup there is no kill: no scan can prove
+		// which processes belong to the run (docs/specs/turn-resource-limits.md,
+		// "Ownership proof"), so the stderr tail says that nothing past omp was
+		// killed, and the pipes' drain window cuts the output off.
 		const killRunProcesses = async (): Promise<void> => {
-			if (cgroup === null) return;
+			if (cgroup === null) {
+				appendStderr(
+					`ottr run end: run cgroups are off, so processes the run left behind were not killed; only a run cgroup proves which processes belong to a run\n`,
+				);
+				return;
+			}
 			try {
 				await killCgroup(cgroup);
 			} catch (err) {
@@ -1065,11 +1092,12 @@ export function serveWorker(opts: {
 				}, opts.scratchPollMs ?? SCRATCH_POLL_MS)
 			: undefined;
 		// Run end: the one place a run ends, called on the run's own process exit (not
-		// on the pipes' close, which an inherited stdout can hold open forever). With a
-		// run cgroup every process of the run dies first; then the lease and the
-		// scratch go. Without run cgroups the worker kills nothing past omp, and a pipe
-		// holder is cut off after the drain window (the cleanup of such processes
-		// moved to the follow-up card named in docs/specs/turn-resource-limits.md).
+		// on the pipes' close, which an inherited stdout can hold open forever). The
+		// run's cgroup kill runs first, then the lease goes. The scratch goes only
+		// when the run cgroup proves that no process of the run is left; without a
+		// cgroup there is no proof, so the scratch stays and the stderr tail says so.
+		// A cgroup that still holds a process records the scratch for the /tmp repair
+		// (heldScratch), which removes it once the cgroup is empty.
 		const endRun = async (): Promise<void> => {
 			clearInterval(scratchWatch);
 			const capHits = cgroup === null ? 0 : pidsCapHits(cgroup);
@@ -1080,7 +1108,21 @@ export function serveWorker(opts: {
 					`ottr run limit: the run reached its process cap (pids.max=${limits.pidsMax}) ${capHits} times\n`,
 				);
 			release();
-			removeScratch();
+			if (cgroup === null) {
+				appendStderr(
+					`ottr run end: run cgroups are off, so the worker keeps the scratch dir ${scratch} (nothing proves that no process still uses it)\n`,
+				);
+				return;
+			}
+			const run: EndedRun = { cgroup, scratch };
+			const blocker = runEndBlocker(run);
+			if (blocker === null) removeScratch();
+			else {
+				heldScratch.set(scratch, run);
+				appendStderr(
+					`ottr run end: the scratch dir stays because ${blocker}; the worker removes it once that ends\n`,
+				);
+			}
 		};
 		const stream = openRunStream({
 			child,
@@ -1525,6 +1567,23 @@ function oomSnapshot(cgroupRoot: string | undefined): OomSnapshot | null {
 /** How long a run's end waits for its output pipes to close after its processes
  * were killed: the stdout tail drains in this window. */
 const RUN_DRAIN_MS = 5_000;
+
+/** An ended run as the daemon recorded it: what proves its processes are gone.
+ * Only a run with a cgroup is recorded; without run cgroups nothing proves
+ * which processes belong to the run, so nothing is ever recorded or removed. */
+interface EndedRun {
+	cgroup: string;
+	scratch: string;
+}
+
+/** Why the ended run's scratch cannot go yet, or null when the run cgroup proves
+ * that no process of the run lives: `cgroup.procs` empty. The cgroup is the only
+ * ownership proof, so nothing else can block or allow the removal. */
+function runEndBlocker(run: EndedRun): string | null {
+	if (readPids(join(run.cgroup, "cgroup.procs")).some(pidAlive))
+		return "a process of the run's cgroup is still alive";
+	return null;
+}
 
 /** The run's end: forget the child, audit the shared home's drift, then either park the
  * result on the detached entry or flush the stdout tail and the done sentinel. */
