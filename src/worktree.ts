@@ -730,35 +730,22 @@ export async function openGitStub(
 			objectsDir: path.join(common, "objects"),
 			pins,
 			run: (args) =>
-				git(
-					[
-						"--no-optional-locks",
-						...keep,
-						// git-lfs finds its object cache through the gitdir, which is now the stub.
-						"-c",
-						`lfs.storage=${path.join(common, "lfs")}`,
-						...args,
-					],
-					worktreePath,
-					undefined,
-					undefined,
-					{
-						GIT_DIR: stub,
-						GIT_WORK_TREE: worktreePath,
-						GIT_INDEX_FILE: path.join(gitDir, "index"),
-						GIT_OBJECT_DIRECTORY: path.join(common, "objects"),
-						// gitEnv now prohibits the lazy fetch for plain local calls (OTTR-1001); the
-						// stub's copied promisor remote and the pins below are the allowed path.
-						GIT_NO_LAZY_FETCH: "0",
-						// The lazy promisor fetch shells out to ssh (gitEnv stripped GIT_SSH_COMMAND),
-						// and ssh reads ~/.ssh/config from the passwd home (/root), which the shared
-						// home volume makes worker-writable: a planted ProxyCommand would run here.
-						// gitAuthEnv pins the same way (OTTR-264); GIT_ALLOW_PROTOCOL pins the fetch
-						// transport.
-						GIT_SSH_COMMAND: "ssh -F /dev/null -o BatchMode=yes",
-						GIT_ALLOW_PROTOCOL: "https:ssh",
-					},
-				),
+				git([...pins, ...args], worktreePath, undefined, undefined, {
+					GIT_DIR: stub,
+					GIT_WORK_TREE: worktreePath,
+					GIT_INDEX_FILE: path.join(gitDir, "index"),
+					GIT_OBJECT_DIRECTORY: path.join(common, "objects"),
+					// gitEnv now prohibits the lazy fetch for plain local calls (OTTR-1001); the
+					// stub's copied promisor remote and the pins below are the allowed path.
+					GIT_NO_LAZY_FETCH: "0",
+					// The lazy promisor fetch shells out to ssh (gitEnv stripped GIT_SSH_COMMAND),
+					// and ssh reads ~/.ssh/config from the passwd home (/root), which the shared
+					// home volume makes worker-writable: a planted ProxyCommand would run here.
+					// gitAuthEnv pins the same way (OTTR-264); GIT_ALLOW_PROTOCOL pins the fetch
+					// transport.
+					GIT_SSH_COMMAND: "ssh -F /dev/null -o BatchMode=yes",
+					GIT_ALLOW_PROTOCOL: "https:ssh",
+				}),
 			close: () => rmSync(stub, { recursive: true, force: true }),
 		};
 		return built;

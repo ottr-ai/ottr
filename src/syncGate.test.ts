@@ -23,6 +23,7 @@ import {
 	GATE_OUTPUT_CAP,
 	runSyncGate,
 	runSyncGateQueued,
+	runSyncProjectsGate,
 	STALE_SOURCE_SKIP_REASON,
 	SYNC_GATE_LOG_CAP,
 	syncGateFilesError,
@@ -566,6 +567,100 @@ describe("runSyncGate", () => {
 		expect(record.truncated).toBe(true);
 		expect(record.output.length).toBe(GATE_OUTPUT_CAP);
 		expect(record.output).not.toContain("tail");
+	});
+});
+
+/** The snapshot extract runs `git archive` over a turn-writable gitdir (R5-1):
+ *  a planted `filter.<driver>.smudge` in the shared gitdir config plus a
+ *  committed `.gitattributes` naming that driver would run the planted command
+ *  as the board server uid while the gate extracts the snapshot. The install
+ *  gate and the sync-projects gate (the post-merge check's extract path)
+ *  extract the same way, so both get the same plant. */
+describe("planted filter driver at the snapshot extract (R5-1)", () => {
+	/** Commits a `.gitattributes` naming filter driver x and plants the
+	 *  driver's smudge command in the worktree's own gitdir config; the script
+	 *  and its marker live outside the worktree, so the clean-tree guard sees a
+	 *  committed tree. Returns the marker path. */
+	const plantFilter = (root: string, wt: string): string => {
+		sh(
+			"printf '* filter=x\\n' > .gitattributes && git add .gitattributes && git commit -qm attrs",
+			wt,
+		);
+		const script = join(root, "smudge.sh");
+		writeFileSync(
+			script,
+			"#!/bin/sh\ncat >/dev/null\ntouch " +
+				JSON.stringify(join(root, "planted.smudge")) +
+				"\n",
+		);
+		chmodSync(script, 0o755);
+		sh("git config filter.x.smudge " + JSON.stringify(script), wt);
+		return join(root, "planted.smudge");
+	};
+
+	/** The plant is live: plain `git archive` runs the smudge command for the
+	 *  committed attributes (probe 2026-11-30, git 2.47.3). */
+	const provePlant = (wt: string, marker: string): void => {
+		execSync("git archive HEAD", {
+			cwd: wt,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		expect(existsSync(marker)).toBe(true);
+		rmSync(marker);
+	};
+
+	test("the install gate's archive never runs the planted smudge command", async () => {
+		const root = freshDir("filter");
+		const wt = join(root, "wt");
+		mkdirSync(wt, { recursive: true });
+		seedWorktree(wt);
+		const alateDir = join(root, "alate");
+		const home = join(root, "home");
+		seedProbe(alateDir);
+		const marker = plantFilter(root, wt);
+		provePlant(wt, marker);
+		const record = await runSyncGate(
+			targetFor({ root, worktree: wt, base: null, alateDir, home }),
+		);
+		expect(record.code).toBe(0);
+		expect(existsSync(marker)).toBe(false);
+		// The child saw the committed blob bytes, not a smudged rewrite.
+		const shaLine = record.output
+			.split("\n")
+			.find((l) => l.startsWith("probe sha256 "));
+		expect(shaLine).toBeDefined();
+		expect(shaLine!.trim().split(" ").at(-1)).toBe(shaOf("card agents\n"));
+	});
+
+	test("the sync-projects gate's archive never runs the planted smudge command", async () => {
+		const root = freshDir("filter-sp");
+		const wt = join(root, "wt");
+		mkdirSync(wt, { recursive: true });
+		seedWorktree(wt);
+		const alateDir = join(root, "alate");
+		const home = join(root, "home");
+		const marker = plantFilter(root, wt);
+		provePlant(wt, marker);
+		// The installed twin matches the committed bytes (the install contract
+		// maps projects/ottr/AGENTS.md to the ottr project checkout beside the
+		// agent-data checkout), so the run can only pass when the snapshot
+		// carries the committed blob bytes.
+		mkdirSync(join(root, "ottr"), { recursive: true });
+		writeFileSync(join(root, "ottr/AGENTS.md"), "card agents\n");
+		const record = await runSyncProjectsGate({
+			project: "agent-data",
+			worktree: wt,
+			alateDir,
+			home,
+			workspaceRoot: workspaceRootFor(join(root, "agent-data")),
+			dataProject: "ottr",
+			ref: "head",
+		});
+		expect(record.code).toBe(0);
+		expect(existsSync(marker)).toBe(false);
+		const file = record.files.find((f) => f.path === "projects/ottr/AGENTS.md");
+		expect(file?.sourceSha256).toBe(shaOf("card agents\n"));
 	});
 });
 
