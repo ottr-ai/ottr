@@ -366,6 +366,12 @@ export const projectMigrations: readonly PostgresMigration[] = [
 		await db.exec("ALTER TABLE tasks ADD COLUMN hold_role text");
 		await db.exec("ALTER TABLE turns ADD COLUMN model_reason text");
 	},
+	// OTTR-1371 (docs/specs/quota-aware-dispatch.md, dispatch point 2): the known reset of
+	// a usage-limit stop whose immediate fallback the settle queued. Same additive
+	// convergence as the SQLite ProjectStore.addColumn path; null for every older row.
+	async (db) => {
+		await db.exec("ALTER TABLE turns ADD COLUMN usage_reset_at bigint");
+	},
 ];
 
 /** One legacy backlog lead row's convergence write (OTTR-1252): the waiting

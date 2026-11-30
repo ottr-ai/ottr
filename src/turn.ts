@@ -1489,6 +1489,17 @@ const usageProbeWaitMs = (attempts: number): number =>
 	USAGE_PROBE_WAITS_MS[Math.min(attempts, USAGE_PROBE_WAITS_MS.length - 1)] ??
 	0;
 
+/** OTTR-1371: the earliest of the known resets still ahead of `now`; null when none is. */
+const earliestReset = (
+	resets: readonly (number | null | undefined)[],
+	now: number,
+): number | null => {
+	const ahead = resets.filter(
+		(r): r is number => typeof r === "number" && r > now,
+	);
+	return ahead.length === 0 ? null : Math.min(...ahead);
+};
+
 /** The queued write that holds a check run until its provider's usage limit resets, or
  * until a rate limit's retry-after wait ends (OTTR-847). */
 interface UsageHold {
@@ -1519,11 +1530,16 @@ type TurnStartPick = {
 	key: string;
 	primary: string | null;
 	chain: readonly string[];
-	/** OTTR-1371: the model the previous turn stopped on when its settle queued the one
-	 * immediate fallback (QUOTA_FALLBACK); null otherwise. */
-	stopped: string | null;
+	/** OTTR-1371: the stop whose one immediate fallback the previous turn's settle queued
+	 * (QUOTA_FALLBACK), while it is still in force and the primary is on its provider: the
+	 * stopped model and the time the stop ends (its known reset, else the probe wait after
+	 * the stop). Null otherwise. */
+	stopped: StartStop | null;
 	pick: QuotaPick;
 };
+
+/** OTTR-1371: a usage-limit stop that the next turn start counts as blocked. */
+type StartStop = { model: string; until: number };
 
 // OTTR-847: a rate-limit wait longer than this holds the check through the wait; a
 // shorter wait keeps today's immediate retry.
@@ -2306,24 +2322,31 @@ export function createTurnLoop(
 	}
 	/** OTTR-1364: the quota-aware pick of one dispatch point (pickDispatchModel over the
 	 * board's trusted report): the primary, a chain fallback, or a hold. An unknown report
-	 * runs the primary. OTTR-1371: when the previous turn stopped at `stopped`'s usage limit
-	 * and the primary is on that provider, the stop's immediate fallback (stopFallback) runs
-	 * instead, when the chain has one. */
+	 * runs the primary. OTTR-1371: while the previous turn's usage-limit stop is in force
+	 * (`stopped`, on the primary's provider), the stop's immediate fallback (stopFallback)
+	 * runs; with no such entry the pick holds until the stop ends or an earlier reset of a
+	 * blocked chain entry, and never runs the stopped provider again on a silent report. */
 	async function quotaPickFor(
 		primary: string | null,
 		chain: readonly string[],
-		stopped: string | null = null,
+		stopped: StartStop | null = null,
 	): Promise<QuotaPick> {
 		const limits = await knownQuotaLimits();
 		const now = Date.now();
-		if (
-			stopped !== null &&
-			sameProvider(providerOf(primary), providerOf(stopped))
-		) {
-			const fb = stopFallback(limits, stopped, chain, now);
-			if (fb !== null) return fb;
+		if (stopped === null) return pickDispatchModel(limits, primary, chain, now);
+		const fb = stopFallback(limits, stopped.model, chain, now);
+		if (fb !== null) return fb;
+		let hold: QuotaPick & { hold: true } = {
+			hold: true,
+			provider: providerOf(stopped.model) ?? "provider",
+			resetsAt: stopped.until,
+			window: null,
+		};
+		for (const model of chain) {
+			const b = usageReset(limits ?? [], model, now);
+			if (b !== null && b.resetsAt < hold.resetsAt) hold = { hold: true, ...b };
 		}
-		return pickDispatchModel(limits, primary, chain, now);
+		return hold;
 	}
 	/** OTTR-1364: the dispatch candidates of chain key `key` over the board's model roles and
 	 * fallback chains. */
@@ -6989,16 +7012,32 @@ export function createTurnLoop(
 			worker !== null
 				? execModel
 				: live.model?.trim() || restored || fallbackDefault;
-		// OTTR-1371: the previous turn's settle queued the stop's one immediate fallback.
+		// OTTR-1371: the previous turn's settle queued the stop's one immediate fallback. The
+		// stop holds until its known reset, else the first probe wait after the stop ends.
+		const stopEnd =
+			last?.usageResetAt ??
+			(last?.endedAt ?? last?.startedAt ?? 0) + usageProbeWaitMs(0);
 		const stopped =
-			last?.error?.startsWith(QUOTA_FALLBACK) === true
-				? (last.model ?? null)
+			last?.error?.startsWith(QUOTA_FALLBACK) === true &&
+			last.model !== null &&
+			sameProvider(providerOf(primary), providerOf(last.model)) &&
+			stopEnd > Date.now()
+				? { model: last.model, until: stopEnd }
 				: null;
 		const pick = await quotaPickFor(primary, chain, stopped);
 		if (pick.hold && !userOverridesHold(live)) {
-			// A credit stop that landed during the quota await owns the card over a hold.
+			// A credit stop that landed during the quota await owns the card over a hold. A
+			// hold for a stop in force records no chain key: the quota refresh would release
+			// it at once on the silent report the stop overrides (OTTR-1371).
 			if (!(await creditBlocked()))
-				await writeStartHold(store, id, kind, pick, key, log);
+				await writeStartHold(
+					store,
+					id,
+					kind,
+					pick,
+					stopped === null ? key : null,
+					log,
+				);
 			return null;
 		}
 		if (!pick.hold && pick.fallback !== null)
@@ -7017,7 +7056,7 @@ export function createTurnLoop(
 		id: string,
 		kind: TurnKind,
 		hold: { provider: string; resetsAt: number; window: string | null },
-		role: string,
+		role: string | null,
 		log: (line: string) => void | Promise<void>,
 	): Promise<void> {
 		const at = new Date(hold.resetsAt)
@@ -7073,7 +7112,14 @@ export function createTurnLoop(
 			);
 		if (samePick(early.pick, late) || (late.hold && userOverride)) return false;
 		if (late.hold) {
-			await writeStartHold(store, id, kind, late, early.key, log);
+			await writeStartHold(
+				store,
+				id,
+				kind,
+				late,
+				early.stopped === null ? early.key : null,
+				log,
+			);
 			return true;
 		}
 		await log(
@@ -9989,15 +10035,18 @@ export function createTurnLoop(
 	/** A run the provider stopped at its usage limit continues automatically (classify's
 	 * queued continue). OTTR-1371: each stop gets one immediate fallback: when the turn's
 	 * chain has an entry on another provider that the report does not show blocked
-	 * (stopFallback), no hold, and the notice names that model; the next start reads the
-	 * notice from this turn row and runs the fallback. Otherwise — no such entry, or this
-	 * run was that fallback turn (the previous turn row carries the notice) — stamp the hold
-	 * so the continue fires later instead of against the still-exhausted provider. The hold
-	 * time is the earliest reported reset over the run's provider, the earlier stop's
-	 * provider, and a fully blocked chain (OTTR-1364; the hold records the chain key,
-	 * holdRole), else the error's own reset time when it names a zone, else a probe wait
-	 * that grows with the card's consecutive usage holds up to 6 h (OTTR-880): the report
-	 * may only lag, and a retry that never waits would spin or park. */
+	 * (stopFallback), no hold, and the notice names that model; this turn row records the
+	 * stop's known reset (usageResetAt: the report's, else the one the error names), and the
+	 * next start reads the notice and runs the fallback. Otherwise — no such entry, or this
+	 * run was that fallback turn (the previous turn row carries the notice and another
+	 * provider) — stamp the hold so the continue fires later instead of against the
+	 * still-exhausted provider. The hold time is the reported reset (OTTR-1364: the earliest
+	 * over a fully blocked chain), else the error's own reset time when it names a zone;
+	 * after a fallback stop, the earlier stop's recorded or reported reset wins when it is
+	 * earlier, and the hold records no chain key, so a third provider with quota never
+	 * releases it early. Else a probe wait that grows with the card's consecutive usage
+	 * holds up to 6 h (OTTR-880): the report may only lag, and a retry that never waits
+	 * would spin or park. */
 	async function stampUsageHold(st: TurnSettle, next: Next): Promise<Next> {
 		if (
 			!(
@@ -10007,6 +10056,7 @@ export function createTurnLoop(
 			)
 		)
 			return next;
+		const now = Date.now();
 		const model = st.result.model ?? st.route.runModel ?? null;
 		const key = turnChainKey(st.task.model);
 		const { chain } = chainFor(key);
@@ -10014,12 +10064,24 @@ export function createTurnLoop(
 		const prior = (await st.store.listTurns(st.id))
 			.filter((t) => t.id !== st.dispatch.turn.id)
 			.at(-1);
-		// This run was the stop's one immediate fallback: hold, never a second fallback.
-		const fallbackStopped = prior?.error?.startsWith(QUOTA_FALLBACK) === true;
-		const earlierStop = fallbackStopped ? (prior?.model ?? null) : null;
-		if (!fallbackStopped && model !== null) {
-			const fb = stopFallback(limits, model, chain, Date.now());
+		// This run was the stop's one immediate fallback: hold, never a second fallback. A
+		// later stop on the earlier stop's own provider is a new stop.
+		const earlier =
+			prior?.error?.startsWith(QUOTA_FALLBACK) === true &&
+			prior.model !== null &&
+			!sameProvider(providerOf(prior.model), providerOf(model))
+				? { model: prior.model, resetAt: prior.usageResetAt }
+				: null;
+		const namedMs = usageLimitResetMs(st.result);
+		const named = namedMs !== null && namedMs > now ? namedMs : null;
+		if (earlier === null && model !== null) {
+			const fb = stopFallback(limits, model, chain, now);
 			if (fb !== null) {
+				const known = earliestReset([fb.fallback.resetsAt, named], now);
+				if (known !== null)
+					await st.store.finishTurnState(st.dispatch.turn.id, {
+						usageResetAt: known,
+					});
 				await st.log(
 					`- ${fb.fallback.provider} stopped the run at its usage limit; the next turn runs on ${fb.model} now`,
 				);
@@ -10029,48 +10091,57 @@ export function createTurnLoop(
 				};
 			}
 		}
-		let hit = await usageResetFor(model);
-		if (hit !== null && limits !== null) {
-			const pick = pickDispatchModel(limits, model, chain, Date.now());
-			if (pick.hold) hit = pick;
+		let hit: {
+			provider: string | null;
+			resetsAt: number;
+			window: string | null;
+			named: boolean;
+		} | null = null;
+		const reported = await usageResetFor(model);
+		if (reported !== null) {
+			const pick =
+				limits === null ? null : pickDispatchModel(limits, model, chain, now);
+			hit = { ...(pick?.hold ? pick : reported), named: false };
+		} else if (named !== null)
+			hit = {
+				provider: providerOf(model),
+				resetsAt: named,
+				window: null,
+				named: true,
+			};
+		if (earlier !== null) {
+			const seen = usageReset(limits ?? [], earlier.model, now);
+			const first = earliestReset([earlier.resetAt, seen?.resetsAt], now);
+			if (first !== null && (hit === null || first < hit.resetsAt))
+				hit = {
+					provider: providerOf(earlier.model),
+					resetsAt: first,
+					window: seen?.resetsAt === first ? seen.window : null,
+					named: false,
+				};
 		}
-		const first =
-			earlierStop === null || limits === null
-				? null
-				: usageReset(limits, earlierStop, Date.now());
-		if (first !== null && (hit === null || first.resetsAt < hit.resetsAt))
-			hit = first;
 		const attempts = st.task.holdAttempts + 1;
 		if (hit !== null) {
 			const at = new Date(hit.resetsAt)
 				.toISOString()
 				.slice(0, 16)
 				.replace("T", " ");
+			const provider = hit.provider ?? "provider";
 			return {
 				...next,
 				holdUntil: hit.resetsAt,
 				holdProvider: hit.provider,
 				holdWindow: hit.window,
-				holdRole: key,
+				// OTTR-1364: only a report that saw the provider blocked gives a chain key (see
+				// usageHold); OTTR-1371: a fallback stop's hold has none either.
+				holdRole: hit.named || earlier !== null ? null : key,
 				holdAttempts: attempts,
-				needsReason: `${QUOTA_LIMIT} - the board continues the task after the ${hit.provider} limit resets at ${at} UTC. Cancel to stop it instead.`,
+				needsReason: hit.named
+					? `${QUOTA_LIMIT} - the error names the ${provider} limit's reset at ${at} UTC. The board continues the task then. Cancel to stop it instead.`
+					: `${QUOTA_LIMIT} - the board continues the task after the ${provider} limit resets at ${at} UTC. Cancel to stop it instead.`,
 			};
 		}
 		const provider = providerOf(model);
-		const named = usageLimitResetMs(st.result);
-		if (named !== null && named > Date.now()) {
-			const at = new Date(named).toISOString().slice(0, 16).replace("T", " ");
-			return {
-				...next,
-				holdUntil: named,
-				holdProvider: provider,
-				holdWindow: null,
-				// OTTR-1364: no report saw the provider blocked: no chain key (see usageHold).
-				holdRole: null,
-				holdAttempts: attempts,
-				needsReason: `${QUOTA_LIMIT} - the error names the ${provider ?? "provider"} limit's reset at ${at} UTC. The board continues the task then. Cancel to stop it instead.`,
-			};
-		}
 		const wait = usageProbeWaitMs(st.task.holdAttempts);
 		const at = new Date(Date.now() + wait)
 			.toISOString()

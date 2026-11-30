@@ -273,6 +273,10 @@ describe("PostgreSQL migration surface", () => {
 		expect(db.executed).toContain(
 			"ALTER TABLE turns ADD COLUMN model_reason text",
 		);
+		// The OTTR-1371 step really ran its additive ALTER.
+		expect(db.executed).toContain(
+			"ALTER TABLE turns ADD COLUMN usage_reset_at bigint",
+		);
 		// The OTTR-1368 step really ran: the retro_batch column joins old schemas.
 		expect(db.executed).toContain(
 			"ALTER TABLE tasks ADD COLUMN retro_batch text",

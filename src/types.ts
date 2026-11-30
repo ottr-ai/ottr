@@ -1020,6 +1020,10 @@ export interface Turn {
 	/** Why the run used a quota fallback instead of the role or card model (OTTR-1364), e.g.
 	 *  "fallback: zai/glm-5.3-flash:max is at the zai 7d limit until ..."; null for the role or card model. */
 	modelReason: string | null;
+	/** OTTR-1371: the known reset (epoch ms) of the usage-limit stop this turn ended on, recorded
+	 *  when the settle queued the stop's immediate fallback; null when no source named one or
+	 *  no fallback was queued. The fallback turn's settle and the next start read it. */
+	usageResetAt: number | null;
 	/** Agent layer id (the `.alate/layers/<id>` folder name) this turn's omp run pinned; null when the run stayed on the flat home or the row predates the field. */
 	layer: string | null;
 	/** Where the run executed, recorded at settle: `worker <url hostname> (<container hostname>)`

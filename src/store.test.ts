@@ -6724,6 +6724,36 @@ describe("hold provider columns", () => {
 		expect((await store.listTurns(task.id))[0]?.modelReason).toBe(reason);
 		await store.close();
 	});
+
+	test("open adds usage_reset_at to a pre-existing turns table and it round-trips", async () => {
+		const dir = join(root, "legacy-usage-reset");
+		mkdirSync(join(dir, ".tasks"), { recursive: true });
+		const db = new Database(join(dir, ".tasks", "tasks.db"), { create: true });
+		// The turns schema as it was before OTTR-1371 added the stop's known reset.
+		db.exec(
+			"CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, prompt TEXT, stage TEXT NOT NULL, state TEXT NOT NULL, needs_reason TEXT, pending_prompt TEXT, branch TEXT, base TEXT, worktree TEXT, session_id TEXT, summary TEXT, details TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, queued_at INTEGER, cancelled_at INTEGER, images TEXT NOT NULL DEFAULT '[]', pending_images TEXT NOT NULL DEFAULT '[]')",
+		);
+		db.exec(
+			"CREATE TABLE turns (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, kind TEXT NOT NULL, prompt TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER, pid INTEGER, exit_code INTEGER, outcome TEXT, summary TEXT, details TEXT, question TEXT, error TEXT, model TEXT, dispatched_model TEXT, model_reason TEXT)",
+		);
+		db.run(
+			"INSERT INTO tasks (id, title, prompt, stage, state, created_at, updated_at) VALUES ('old1', 't', 'p', 'todo', 'queued', 1, 1)",
+		);
+		db.run(
+			"INSERT INTO turns (task_id, kind, prompt, started_at, model) VALUES ('old1', 'work', 'p', 1, 'zai/glm-5.3')",
+		);
+		db.close();
+		const store = await open(dir);
+		expect((await store.listTurns("old1"))[0]?.usageResetAt).toBeNull();
+		const task = await store.createTask("stopped");
+		const turn = await store.startTurn(task.id, "work", "p", null);
+		expect(turn.usageResetAt).toBeNull();
+		await store.finishTurnState(turn.id, { usageResetAt: 1_796_000_000_000 });
+		expect((await store.listTurns(task.id))[0]?.usageResetAt).toBe(
+			1_796_000_000_000,
+		);
+		await store.close();
+	});
 });
 
 describe("turn log offset", () => {

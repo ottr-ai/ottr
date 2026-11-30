@@ -98,17 +98,29 @@ Each point runs the pick itself, right before it dispatches:
    the continue stays queued, and the card notice names the fallback model:
    `The run stopped at the provider's usage limit - the board continues the
    task now on the fallback model <model>. Cancel to stop it instead.`
+   The settle also records the stop's known reset on the stopped turn row
+   (`turns.usage_reset_at`): the earlier of the report's reset and the reset
+   that the error names. It is null when neither source names one.
    The next turn start reads that notice from the previous turn row
-   (`turns.error`) and counts the provider of that turn's model as blocked
-   in the early pick and in the late re-check. The turn row records
+   (`turns.error`). While the stop is in force, the start counts the stopped
+   provider as blocked in the early pick and in the late re-check. The stop
+   is in force until `usage_reset_at`, else until the first probe wait (30
+   min) after the stop turn ended. The turn row records
    `fallback: <model> stopped at the <provider> usage limit` when the report
-   names no reset for it.
-   When the chain has no such entry, or when the previous turn row already
-   carries the fallback notice (the fallback turn stopped too), the settle
-   stamps today's hold: the earliest reset over the run's provider, the
-   provider of the earlier stop, and a fully blocked chain, else the reset
-   named in the error, else the probe wait. The provider is never retried in
-   a loop: each stop gets at most one fallback turn.
+   names no reset for it. When no chain entry on another provider has quota
+   at the start (the fallback reached its limit meanwhile), the start holds
+   the card until the stop ends or until an earlier reset of a blocked chain
+   entry. It never runs the stopped provider on a silent report. This hold
+   has no chain key, because the refresh would release it at once on the
+   silent report.
+   When the chain has no such entry, or when the previous turn row carries
+   the fallback notice and another provider (the fallback turn stopped too),
+   the settle stamps a hold: the reported reset (the earliest over a fully
+   blocked chain), else the reset named in the error, else the probe wait.
+   After a fallback stop, the earlier stop's `usage_reset_at` or its current
+   reported reset replaces that time when it is earlier. That hold has no
+   chain key, so a third chain provider with quota does not release it. Each
+   stop gets at most one fallback turn.
 3. Check runs (review check, work check): the pick runs before each attempt,
    the retries included, on the attempt's selector and the check role's chain
    (minus the entries this check already ran). A fallback runs the attempt on
@@ -163,6 +175,8 @@ the next window can warn again. The text is not in src/prompts.ts.
 
 - `tasks.hold_role TEXT` (nullable).
 - `turns.model_reason TEXT` (nullable).
+- OTTR-1371: `turns.usage_reset_at INTEGER` (nullable; PostgreSQL `bigint`,
+  in its own numbered migration step).
 - SQLite: `ProjectStore.addColumn` in `ProjectStore.open`.
 - PostgreSQL: one numbered project migration step with both `ADD COLUMN`
   statements, plus the columns in the fresh DDL.
@@ -195,7 +209,9 @@ the next window can warn again. The text is not in src/prompts.ts.
 - Remember providers that died at the limit in memory: it covers a silent
   report, but it is lost at restart and adds shared state. Rejected.
   OTTR-1371 reads the stop from the previous turn row instead, which persists
-  and names the stopped model. It needs no new column.
+  and names the stopped model. The stop's known reset is the
+  `turns.usage_reset_at` column, so a later report that omits the provider
+  does not lose it.
 - Run the pick only in the late gate: a worker turn's token is lent for the
   execution model before that gate, so a late switch lends the wrong token.
 

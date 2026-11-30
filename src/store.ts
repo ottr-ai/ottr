@@ -230,6 +230,9 @@ CREATE TABLE IF NOT EXISTS turns (
   dispatched_model TEXT,
   -- Why the turn ran on a quota fallback (OTTR-1364); null for the role or card model.
   model_reason TEXT,
+  -- The known reset of the usage-limit stop whose immediate fallback the turn's settle
+  -- queued (OTTR-1371); null when no source named one or no fallback was queued.
+  usage_reset_at INTEGER,
   layer TEXT,
   ran_on TEXT,
   tokens_in INTEGER,
@@ -702,6 +705,7 @@ interface TurnRow {
 	model: string | null;
 	dispatched_model: string | null;
 	model_reason: string | null;
+	usage_reset_at: number | null;
 	layer: string | null;
 	ran_on: string | null;
 	log_offset: number | null;
@@ -1244,6 +1248,7 @@ function toTurn(r: TurnRow): Turn {
 		model: r.model,
 		dispatchedModel: r.dispatched_model,
 		modelReason: r.model_reason,
+		usageResetAt: r.usage_reset_at,
 		layer: r.layer,
 		ranOn: r.ran_on,
 		logOffset: r.log_offset,
@@ -1407,6 +1412,7 @@ const TURN_COLUMNS: Record<keyof TurnPatch, string> = {
 	model: "model",
 	dispatchedModel: "dispatched_model",
 	modelReason: "model_reason",
+	usageResetAt: "usage_reset_at",
 	input: "input",
 	inputBy: "input_by",
 	layer: "layer",
@@ -2711,6 +2717,14 @@ export class ProjectStore {
 					turnCols,
 					"model_reason",
 					"ALTER TABLE turns ADD COLUMN model_reason TEXT",
+				);
+				// OTTR-1371: the known reset of a usage-limit stop that queued its immediate
+				// fallback; nullable, so plain ADD COLUMN converges.
+				await ProjectStore.addColumn(
+					db,
+					turnCols,
+					"usage_reset_at",
+					"ALTER TABLE turns ADD COLUMN usage_reset_at INTEGER",
 				);
 				// Where the turn's run executed; null for turns recorded before OTTR-503.
 				await ProjectStore.addColumn(

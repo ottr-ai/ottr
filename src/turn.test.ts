@@ -36,7 +36,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { deflateSync } from "node:zlib";
-import { applyInboxSweepRows, createApp } from "./app.ts";
+import { applyInboxSweepRows, createApp, releaseUsageHolds } from "./app.ts";
 import {
 	CODE_SCAN_ALERTS_FILE,
 	CODE_SCAN_FALLBACK_MARKER,
@@ -16210,13 +16210,26 @@ describe("review findings check", () => {
 			// The earlier of the two resets, not a second immediate fallback.
 			expect(held.holdUntil).toBe(fakeReset);
 			expect(held.holdProvider).toBe("fake");
-			expect(held.holdRole).toBe("default");
+			// No chain key: the quota refresh never releases the hold for the unused third
+			// provider that still has quota.
+			expect(held.holdRole).toBeNull();
 			expect(held.holdAttempts).toBe(1);
 			expect(held.needsReason).toContain(
 				`the board continues the task after the fake limit resets at ${utc(fakeReset)} UTC`,
 			);
 			expect(await runnableIds(store)).not.toContain(task.id);
 			expect(await runnableIds(store, fakeReset + 1)).toContain(task.id);
+			const report = await quotaOf([
+				["fake", 100, fakeReset],
+				["other", 100, otherReset],
+			])();
+			expect(
+				await releaseUsageHolds(report, [{ store }], Date.now(), report, {
+					roles: roles(),
+					fallbacks: { default: ["other/model", "third/model"] },
+				}),
+			).toBe(0);
+			expect((await store.getTask(task.id))!.holdUntil).toBe(fakeReset);
 		});
 
 		test("OTTR-1371: a fallback turn that stops while the report stays silent holds a probe wait", async () => {
@@ -16245,6 +16258,135 @@ describe("review findings check", () => {
 			expect(held.holdProvider).toBe("other");
 			// No report saw a provider blocked: no chain key, so the refresh cannot loop it.
 			expect(held.holdRole).toBeNull();
+		});
+
+		test("OTTR-1371: a fallback stop keeps the first stop's reported reset when the later report omits it", async () => {
+			const fakeReset = Date.now() + 3_600_000;
+			const otherReset = fakeReset + 7_200_000;
+			let rows: Row[] = [];
+			const record = baseRecord();
+			const { store, loop } = await setupWith(record, {
+				modelRoles: roles,
+				modelFallbacks: chains,
+				quota: async () => quotaOf(rows)(),
+				startRun: scriptedRuns(
+					record,
+					[() => stop("fake/glm"), stop],
+					// The second report no longer lists fake at all.
+					[[["fake", 100, fakeReset]], [["other", 100, otherReset]]],
+					(r) => {
+						rows = r;
+					},
+				),
+			});
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+			expect((await store.listTurns(task.id))[0]!.usageResetAt).toBe(fakeReset);
+			await loop.runTurn(store.name, task.id);
+			expect(record.runs).toHaveLength(2);
+			const held = (await store.getTask(task.id))!;
+			expect(held.holdUntil).toBe(fakeReset);
+			expect(held.holdProvider).toBe("fake");
+			expect(held.holdRole).toBeNull();
+		});
+
+		test("OTTR-1371: a fallback stop keeps the first error's named reset when the reports stay silent", async () => {
+			const at = (ms: number) =>
+				`${new Date(ms).toISOString().slice(0, 19).replace("T", " ")} UTC`;
+			const sec = (ms: number) => Math.floor(ms / 1000) * 1000;
+			const firstReset = sec(Date.now() + 3_600_000);
+			const secondReset = sec(Date.now() + 3 * 3_600_000);
+			const named = (reset: number) => (model: string | null) =>
+				runResult({
+					exitCode: 1,
+					model,
+					providerError: `429 usage limit reached, will reset at ${at(reset)}`,
+				});
+			const record = baseRecord();
+			const { store, loop } = await setupWith(record, {
+				modelRoles: roles,
+				modelFallbacks: chains,
+				quota: async () => quotaOf([])(),
+				startRun: scriptedRuns(
+					record,
+					[() => named(firstReset)("fake/glm"), named(secondReset)],
+					[],
+					() => {},
+				),
+			});
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+			expect((await store.getTask(task.id))!.holdUntil).toBeNull();
+			await loop.runTurn(store.name, task.id);
+			expect(record.runs).toHaveLength(2);
+			expect(record.runs[1]!.model).toBe("other/model");
+			const held = (await store.getTask(task.id))!;
+			expect(held.holdUntil).toBe(firstReset);
+			expect(held.holdProvider).toBe("fake");
+			expect(held.holdRole).toBeNull();
+		});
+
+		test("OTTR-1371: a stop whose fallback reached its limit before the next start holds instead of rerunning the stopped provider", async () => {
+			const fakeReset = Date.now() + 3_600_000;
+			const otherReset = fakeReset + 3_600_000;
+			let rows: Row[] = [];
+			const record = baseRecord();
+			const { store, loop } = await setupWith(record, {
+				modelRoles: roles,
+				modelFallbacks: chains,
+				quota: async () => quotaOf(rows)(),
+				startRun: scriptedRuns(
+					record,
+					[() => stop("fake/glm"), answer],
+					[[["fake", 100, fakeReset]]],
+					(r) => {
+						rows = r;
+					},
+				),
+			});
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+			// Before the next start, fake turns silent and the fallback reaches its limit.
+			rows = [["other", 100, otherReset]];
+			await loop.runTurn(store.name, task.id);
+			expect(record.runs).toHaveLength(1);
+			const held = (await store.getTask(task.id))!;
+			expect(held.state).toBe("queued");
+			expect(held.holdUntil).toBe(fakeReset);
+			expect(held.holdProvider).toBe("fake");
+			expect(held.holdRole).toBeNull();
+			// The refresh on the same silent report does not release it.
+			const report = await quotaOf(rows)();
+			expect(
+				await releaseUsageHolds(report, [{ store }], Date.now(), report, {
+					roles: roles(),
+					fallbacks: chains(),
+				}),
+			).toBe(0);
+
+			// With no known reset, the stop holds for the first probe wait after it ended.
+			rows = [];
+			const silent = baseRecord();
+			const s = await setupWith(silent, {
+				modelRoles: roles,
+				modelFallbacks: chains,
+				quota: async () => quotaOf(rows)(),
+				startRun: scriptedRuns(
+					silent,
+					[() => stop("fake/glm"), answer],
+					[],
+					() => {},
+				),
+			});
+			const card = await s.store.createTask("work please");
+			await s.loop.runTurn(s.store.name, card.id);
+			const ended = (await s.store.listTurns(card.id))[0]!.endedAt!;
+			rows = [["other", 100, Date.now() + 7_200_000]];
+			await s.loop.runTurn(s.store.name, card.id);
+			expect(silent.runs).toHaveLength(1);
+			expect((await s.store.getTask(card.id))!.holdUntil).toBe(
+				ended + 30 * 60_000,
+			);
 		});
 
 		const reviewRun =
