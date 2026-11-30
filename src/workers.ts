@@ -42,11 +42,11 @@ import {
 	joinCgroup,
 	killCgroup,
 	pidsCapHits,
-	readPids,
 	RUN_GATE_SCRIPT,
 	RUN_TAG_ENV,
 	type RunLimits,
 	type RunLimitsState,
+	readPids,
 	SCRATCH_POLL_MS,
 	signalCgroup,
 } from "./runLimits.ts";
@@ -80,8 +80,8 @@ import { readCgroup } from "./systemStats.ts";
 import {
 	formatBytes,
 	runMarkerPath,
-	sumFileBytes,
 	type SweptTmpEntry,
+	sumFileBytes,
 	tmpDiskSpace,
 	touchRunMarker,
 } from "./tmpsweep.ts";

@@ -3425,7 +3425,7 @@ describe("host-fault pass", () => {
 			["limits-off", false],
 		]);
 		expect(found[0]?.text).toBe(
-			'w-a: run limits are off (/sys/fs/cgroup is read-only); runs get no CPU or process cap, and the run end kills no process past omp; give the worker container writable cgroups (docs/WORKERS.md, "Run limits")',
+			'w-a: run limits are off (/sys/fs/cgroup is read-only); runs get no CPU, process or scratch cap, the worker kills nothing past omp at run end, and every scratch stays until the aged sweep; give the worker container writable cgroups (docs/WORKERS.md, "Run limits")',
 		);
 	});
 
