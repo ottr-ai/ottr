@@ -904,6 +904,63 @@ export function sweepProposedReason(source: { id: string }): string {
 	return `${SWEEP_PROPOSED_REASON_PREFIX}#${source.id}. ${PROPOSED_ACTIONS}`;
 }
 
+/** The line limit a retro batch turn keeps every changed projects/<name>/AGENTS.md
+ * under (docs/specs/retro-rule-batches.md). */
+export const RULES_FILE_LINE_LIMIT = 200;
+
+/** The header of a weekly retro rule batch card (docs/specs/retro-rule-batches.md);
+ * wording approved by the operator on 2026-11-30 (hard stop 3). */
+export function retroBatchPrompt(project: string, week: string): string {
+	return `Apply the retro rule proposals for project ${project}, week ${week}.
+
+Each entry below is one retro proposal for a rules, skill or AGENTS.md source in this repo, with its source card and its evidence. Do these steps:
+- Apply the entries in one commit series on this card's branch.
+- Drop an entry that contradicts another entry. Drop an entry that a newer rule in the repo already covers. Keep the newer rule.
+- Before you add text to a projects/<name>/AGENTS.md file, count its lines. When the file has more than ${RULES_FILE_LINE_LIMIT} lines, condense it to ${RULES_FILE_LINE_LIMIT} lines or fewer first, then add. At the end, the file must have ${RULES_FILE_LINE_LIMIT} lines or fewer.
+- In the report details, list each dropped entry with its number and the reason.`;
+}
+
+/** One entry block of a retro rule batch card; the decision and handoff lines appear
+ * only when set. */
+export function retroBatchEntry(
+	n: number,
+	e: {
+		sourceProject: string;
+		retroId: string;
+		retroTitle: string;
+		prompt: string;
+		decision: string | null;
+		handoffPath: string | null;
+	},
+): string {
+	const lines = [
+		`## Entry ${n}: from ${e.sourceProject} card ${e.retroId} ("${e.retroTitle}")`,
+		e.prompt,
+	];
+	if (e.decision !== null)
+		lines.push(`Decision to make before you apply it: ${e.decision}`);
+	if (e.handoffPath !== null)
+		lines.push(`Evidence: read the handoff file first: @${e.handoffPath}`);
+	return lines.join("\n\n");
+}
+
+const rulesFilesListed = (files: { path: string; lines: number }[]): string =>
+	files.map((f) => `${f.path} (${f.lines} lines)`).join(", ");
+
+/** The size check's first-fail resume of a retro batch turn. */
+export function rulesSizeReprompt(
+	files: { path: string; lines: number }[],
+): string {
+	return `Your last turn left these files above the limit of ${RULES_FILE_LINE_LIMIT} lines: ${rulesFilesListed(files)}. Condense each file to ${RULES_FILE_LINE_LIMIT} lines or fewer, commit, and call report_outcome again. Keep each rule that an entry of this batch added, unless a newer rule covers it.`;
+}
+
+/** The size check's second-fail park reason. */
+export function rulesSizeParkReason(
+	files: { path: string; lines: number }[],
+): string {
+	return `AGENTS.md size check: ${rulesFilesListed(files)} still above ${RULES_FILE_LINE_LIMIT} lines after the automatic resume. Reply to resume the session and have it condense the files, or cancel the card.`;
+}
+
 /** True when a stored needsReason marks a retro proposal, new or legacy wording. */
 export function isRetroProposalReason(reason: string | null): boolean {
 	return (

@@ -266,6 +266,10 @@ describe("PostgreSQL migration surface", () => {
 			db.executed.filter((statement) => statement === CONVERGE_LEAD_WAIT_SQL),
 			"the probe's SELECT returns no rows, so no convergence write may run",
 		).toEqual([]);
+		// The OTTR-1368 step really ran: the retro_batch column joins old schemas.
+		expect(db.executed).toContain(
+			"ALTER TABLE tasks ADD COLUMN retro_batch text",
+		);
 		// Every step version carries its record; the count derives from the real
 		// step list, so a new store step never desyncs the pin. Numeric sort: the
 		// default sort orders 10 before 2.

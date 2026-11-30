@@ -2027,6 +2027,57 @@ describe("production check columns (OTTR-1367)", () => {
 	});
 });
 
+describe("retro batch column", () => {
+	test("an old database without the column converges, round-trips a batch, and reads malformed JSON as null", async () => {
+		const dir = join(root, "retro-batch-legacy");
+		const file = join(dir, ".tasks", "tasks.db");
+		// Old schema: a fully opened store with the retro_batch column dropped again.
+		const fresh = await open(dir);
+		const task = await fresh.createTask("old card");
+		expect(task.retroBatch).toBeNull();
+		await fresh.close();
+		const legacy = new Database(file);
+		legacy.exec("ALTER TABLE tasks DROP COLUMN retro_batch");
+		legacy.close();
+
+		const store = await open(dir);
+		expect((await store.getTask(task.id))?.retroBatch).toBeNull();
+		const batch = {
+			project: "p",
+			week: "2026-W48",
+			entries: [{ source: "P-1", sourceProject: "p" }],
+		};
+		await store.updateTask(task.id, { retroBatch: batch });
+		expect((await store.getTask(task.id))?.retroBatch).toEqual(batch);
+		await store.close();
+		const reopened = await open(dir);
+		expect((await reopened.getTask(task.id))?.retroBatch).toEqual(batch);
+		await reopened.close();
+
+		const read = async (raw: string) => {
+			const db = new Database(file);
+			db.run("UPDATE tasks SET retro_batch = ? WHERE id = ?", [raw, task.id]);
+			db.close();
+			const s = await open(dir);
+			const value = (await s.getTask(task.id))?.retroBatch;
+			await s.close();
+			return value;
+		};
+		expect(await read("not json")).toBeNull();
+		expect(await read('{"project":"p","week":"2026-W48"}')).toBeNull();
+		expect(
+			await read('{"project":1,"week":"2026-W48","entries":[]}'),
+		).toBeNull();
+		expect(await read("null")).toBeNull();
+		// A wrong-shaped entry drops only that entry.
+		expect(
+			await read(
+				'{"project":"p","week":"2026-W48","entries":[{"source":"P-1","sourceProject":"p"},{"source":2},null]}',
+			),
+		).toEqual(batch);
+	});
+});
+
 describe("speaker attribution", () => {
 	test("pendingBy and turn inputBy persist across a reopen; legacy rows read as null", async () => {
 		const dir = join(root, "pending-by");

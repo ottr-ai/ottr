@@ -45,6 +45,7 @@ function retroTask(p: Partial<Task> = {}): Task {
 		proposalSummary: null,
 		kind: p.kind ?? "work",
 		mainBase: null,
+		retroBatch: null,
 		project: "proj",
 		title: `task ${seq}`,
 		prompt: `prompt ${seq}`,

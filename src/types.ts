@@ -66,6 +66,17 @@ export interface ProposalSummary {
 	decision?: string;
 }
 
+/** docs/specs/retro-rule-batches.md: the weekly batch key and entries of a batch card that
+ * collects retro rule proposals for the data-repo project. */
+export interface RetroBatch {
+	/** Source project: the project of the retro card that filed the proposal. */
+	project: string;
+	/** ISO week of the filing time in UTC, for example "2026-W48". */
+	week: string;
+	/** The retro card ids, in filing order. */
+	entries: { source: string; sourceProject: string }[];
+}
+
 /** One question of the agent's outstanding `ask` call; the UI renders options as click-to-answer
  * buttons, and a text question (`text`, no options) as a single-line typed answer. */
 export interface AskQuestion {
@@ -596,6 +607,9 @@ export interface Task {
 	/** Retro proposals only: the five decision facts the propose_task call carried; null on
 	 * older proposals (the drawer falls back to the prompt's first paragraph). */
 	proposalSummary: ProposalSummary | null;
+	/** Retro rule batch cards only (docs/specs/retro-rule-batches.md): the batch key and its
+	 * entries; null on every other card. The board finds the open batch by this field. */
+	retroBatch: RetroBatch | null;
 	/** Reply text waiting to be sent with the next turn. */
 	pendingPrompt: string | null;
 	/** Who authored pendingPrompt: "user" (steer/reply routes) or "supervisor" (tracker-parked:

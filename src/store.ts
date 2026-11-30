@@ -90,6 +90,7 @@ import type {
 	PrReviewRow,
 	PrState,
 	RecordedFinding,
+	RetroBatch,
 	RunState,
 	Stage,
 	SyncGateFileHash,
@@ -448,6 +449,7 @@ interface TaskRow {
 	proposal_summary: string | null;
 	production_check: string | null;
 	production_check_state: string | null;
+	retro_batch: string | null;
 	findings_checked_at: number | null;
 	validated_at: number | null;
 	lead_at_done: number | null;
@@ -789,6 +791,7 @@ function toListedTask(
 		holdAttempts: r.hold_attempts,
 		holdSetAt: r.hold_set_at,
 		proposalSummary: parseProposalSummary(r.proposal_summary),
+		retroBatch: parseRetroBatch(r.retro_batch),
 		findingsCheckedAt: r.findings_checked_at,
 		validatedAt: r.validated_at,
 		leadAtDone: r.lead_at_done === 1,
@@ -836,6 +839,34 @@ function parseDiffFiles(raw: string | null): DiffFileStat[] | null {
 			files.push(stat);
 		}
 		return files;
+	} catch {
+		return null;
+	}
+}
+
+/** Parses the stored retro-batch JSON (docs/specs/retro-rule-batches.md); null when absent,
+ * invalid JSON, or a wrong-shaped key. Entries keep only objects with a string source and
+ * sourceProject. Never throws. */
+function parseRetroBatch(raw: string | null): RetroBatch | null {
+	if (raw === null) return null;
+	try {
+		const value: unknown = JSON.parse(raw);
+		if (typeof value !== "object" || value === null) return null;
+		const { project, week, entries } = value as Record<string, unknown>;
+		if (
+			typeof project !== "string" ||
+			typeof week !== "string" ||
+			!Array.isArray(entries)
+		)
+			return null;
+		const kept: RetroBatch["entries"] = [];
+		for (const entry of entries as unknown[]) {
+			if (typeof entry !== "object" || entry === null) continue;
+			const { source, sourceProject } = entry as Record<string, unknown>;
+			if (typeof source === "string" && typeof sourceProject === "string")
+				kept.push({ source, sourceProject });
+		}
+		return { project, week, entries: kept };
 	} catch {
 		return null;
 	}
@@ -1302,6 +1333,7 @@ const TASK_COLUMNS: Record<keyof TaskPatch, string> = {
 	holdAttempts: "hold_attempts",
 	holdSetAt: "hold_set_at",
 	proposalSummary: "proposal_summary",
+	retroBatch: "retro_batch",
 	findingsCheckedAt: "findings_checked_at",
 	validatedAt: "validated_at",
 	waitsValidation: "waits_validation",
@@ -3024,6 +3056,15 @@ export class ProjectStore {
 						col,
 						`ALTER TABLE tasks ADD COLUMN ${col} TEXT`,
 					);
+				// OTTR-1368: the weekly batch key and entries of a retro rule batch card
+				// (docs/specs/retro-rule-batches.md). Null on every other card and on every older
+				// row. ALTER-only after both CHECK rebuilds, same reason as main_base above.
+				await ProjectStore.addColumn(
+					db,
+					cols,
+					"retro_batch",
+					"ALTER TABLE tasks ADD COLUMN retro_batch TEXT",
+				);
 				// posted_url landed after the first pr_review release: CREATE TABLE IF NOT EXISTS never
 				// updates a live table, so converge additively like the tasks columns above.
 				const prCols = (

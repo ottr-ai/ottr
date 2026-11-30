@@ -69,6 +69,9 @@ import {
 	RULES_INTERVIEW_MARKER,
 	replyPrompt,
 	restartResumePrompt,
+	retroBatchPrompt,
+	rulesSizeParkReason,
+	rulesSizeReprompt,
 	validationRunPrompt,
 	WORK_CHECK_MAX_SENDBACKS,
 	workCheckSendBack,
@@ -123,6 +126,7 @@ import {
 	parseDependabotHeadLine,
 	parseReleaseVersion,
 	parseTopicReport,
+	RULES_SIZE_WARNING,
 	replyPatch,
 	tmpEnrichNeedsReason,
 	turnModel,
@@ -548,6 +552,7 @@ async function freshStore(): Promise<ProjectStore> {
 afterEach(async () => {
 	for (const s of stores.splice(0)) await s.close();
 	for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+	setSystemTime(); // batchBoard fixes the clock to one ISO week
 });
 
 describe("turn loop", () => {
@@ -1168,11 +1173,11 @@ describe("turn loop", () => {
 	test("a retro proposal with a project files the card on that project's store", async () => {
 		const store = await freshStore();
 		const record = baseRecord();
-		// A second board project named by the proposal, like agent-data for a
-		// rules, skills or AGENTS.md change.
+		// A second board project named by the proposal. Not agent-data: a proposal for the
+		// data repo goes into a weekly batch card (docs/specs/retro-rule-batches.md).
 		const root = mkdtempSync(join(tmpdir(), "turn-test-"));
 		dirs.push(root);
-		const agent = await ProjectStore.open(join(root, "agent-data"));
+		const agent = await ProjectStore.open(join(root, "rules-repo"));
 		stores.push(agent);
 		const projects = new Map([
 			[store.name, fakeProject(store)],
@@ -1231,6 +1236,304 @@ describe("turn loop", () => {
 		expect(await logText(store, retro.id)).toContain(
 			`filed proposal ${kid.id} in project ${agent.name} (held for approval)`,
 		);
+	});
+
+	/** A board with the retro's project and the data-repo project agent-data, filing one
+	 * retro proposal per call (docs/specs/retro-rule-batches.md). */
+	async function batchBoard() {
+		const store = await freshStore();
+		const record = baseRecord();
+		const root = mkdtempSync(join(tmpdir(), "turn-test-"));
+		dirs.push(root);
+		const agent = await ProjectStore.open(join(root, "agent-data"));
+		stores.push(agent);
+		const loop = holdFollowUps(
+			new Map([
+				[store.name, fakeProject(store)],
+				[agent.name, fakeProject(agent)],
+			]),
+			fakeOps(record, { commitsAhead: async () => 0 }),
+		);
+		const file = async (
+			prompt: string,
+			project: string | null = agent.name,
+			decision?: string,
+		) => {
+			record.proposal = {
+				prompt,
+				model: null,
+				summary: null,
+				decision: decision ?? null,
+				project,
+			};
+			const retro = await store.createTask(
+				`${RETRO_MARKER}retro for ${prompt}`,
+				null,
+				"retro",
+			);
+			await loop.runTurn(store.name, retro.id);
+			return retro;
+		};
+		const batches = async () =>
+			(await agent.listTasks()).filter((t) => t.retroBatch !== null);
+		// One fixed ISO week (2026-W49); the file's afterEach restores the clock.
+		setSystemTime(new Date("2026-11-30T12:00:00Z"));
+		return { store, agent, file, batches };
+	}
+
+	test("rule proposals of one project and ISO week go into one held batch card, in order", async () => {
+		const { store, agent, file, batches } = await batchBoard();
+		setSystemTime(new Date("2026-11-30T12:00:00Z")); // Monday of 2026-W49
+		try {
+			const r1 = await file("rule one");
+			setSystemTime(new Date("2026-12-03T08:00:00Z"));
+			const r2 = await file(
+				"rule two",
+				agent.name,
+				"Keep or drop the old rule?",
+			);
+			setSystemTime(new Date("2026-12-06T23:59:00Z")); // Sunday, same week
+			const r3 = await file("rule three");
+
+			const all = await batches();
+			expect(all).toHaveLength(1);
+			const batch = (await agent.getTask(all[0]!.id))!;
+			expect(batch.retroBatch).toEqual({
+				project: store.name,
+				week: "2026-W49",
+				entries: [r1, r2, r3].map((r) => ({
+					source: r.id,
+					sourceProject: store.name,
+				})),
+			});
+			// Held like a single proposal, linked to the first retro.
+			expect(batch.state).toBe("needs_you");
+			expect(batch.needsReason?.startsWith(PROPOSED_REASON_PREFIX)).toBe(true);
+			expect(batch.followUpOf).toBe(r1.id);
+			expect(batch.followUpOfProject).toBe(store.name);
+			expect(batch.promptAuthor).toBe("board");
+			expect(batch.proposalSummary).toBeNull();
+			// The prompt is the header, then one block per entry in filing order.
+			const p = batch.prompt;
+			expect(p.startsWith(retroBatchPrompt(store.name, "2026-W49"))).toBe(true);
+			const at = [r1, r2, r3].map((r, i) =>
+				p.indexOf(`## Entry ${i + 1}: from ${store.name} card ${r.id} (`),
+			);
+			expect(at[0]).toBeGreaterThan(0);
+			expect(at[1]).toBeGreaterThan(at[0]!);
+			expect(at[2]).toBeGreaterThan(at[1]!);
+			for (const text of ["rule one", "rule two", "rule three"])
+				expect(p).toContain(text);
+			expect(p).toContain(
+				"Decision to make before you apply it: Keep or drop the old rule?",
+			);
+			// Each entry has its own handoff file under the data-repo store.
+			const handoffs = [
+				`${batch.id}.md`,
+				`${batch.id}-2.md`,
+				`${batch.id}-3.md`,
+			].map((f) => join(agent.tasksDir, "handoffs", f));
+			for (const h of handoffs) {
+				expect(existsSync(h)).toBe(true);
+				expect(p).toContain(`Evidence: read the handoff file first: @${h}`);
+			}
+			expect(readFileSync(handoffs[1]!, "utf8")).toContain("rule two");
+			// The retro's own store holds no proposal card.
+			expect(
+				(await store.listTasks()).filter((t) => t.followUpOf !== null),
+			).toHaveLength(0);
+			expect(await logText(store, r1.id)).toContain(
+				`- filed proposal ${batch.id} in project agent-data (held for approval, batch ${store.name} 2026-W49)`,
+			);
+			expect(await logText(store, r3.id)).toContain(
+				`retro: proposal added to batch ${batch.id} in project agent-data (entry 3)`,
+			);
+
+			// The next ISO week opens a second batch card.
+			setSystemTime(new Date("2026-12-07T00:01:00Z"));
+			const r4 = await file("rule four");
+			const next = (await batches()).filter((t) => t.id !== batch.id);
+			expect(next).toHaveLength(1);
+			expect(next[0]!.retroBatch).toEqual({
+				project: store.name,
+				week: "2026-W50",
+				entries: [{ source: r4.id, sourceProject: store.name }],
+			});
+			expect((await agent.getTask(batch.id))!.retroBatch?.entries).toHaveLength(
+				3,
+			);
+		} finally {
+			setSystemTime();
+		}
+	});
+
+	test("a code proposal in the batch week stays its own card in the retro's project", async () => {
+		const { store, file, batches } = await batchBoard();
+		await file("rule one");
+		const code = await file("Add a benchmark for the merge path", null);
+		const kids = (await store.listTasks()).filter(
+			(t) => t.followUpOf === code.id,
+		);
+		expect(kids).toHaveLength(1);
+		expect(kids[0]!.retroBatch).toBeNull();
+		expect(kids[0]!.prompt).toContain("Add a benchmark for the merge path");
+		const all = await batches();
+		expect(all).toHaveLength(1);
+		expect(all[0]!.retroBatch?.entries).toHaveLength(1);
+		expect(all[0]!.prompt).not.toContain("benchmark");
+	});
+
+	test("an accepted batch card is closed: the next rule proposal opens a new batch", async () => {
+		const { agent, file, batches } = await batchBoard();
+		await file("rule one");
+		const [first] = await batches();
+		await agent.updateTask(first!.id, { state: "queued", needsReason: null });
+		const r2 = await file("rule two");
+		const all = await batches();
+		expect(all).toHaveLength(2);
+		expect((await agent.getTask(first!.id))!.retroBatch?.entries).toHaveLength(
+			1,
+		);
+		const second = all.find((t) => t.id !== first!.id)!;
+		expect(second.retroBatch?.entries).toEqual([
+			{ source: r2.id, sourceProject: first!.retroBatch!.project },
+		]);
+		expect(second.state).toBe("needs_you");
+	});
+
+	test("a batch card is held with retroAutoStart on", async () => {
+		const { agent, file, batches } = await batchBoard();
+		await agent.setSettings({ retroAutoStart: true });
+		await file("rule one");
+		await file("rule two");
+		const all = await batches();
+		expect(all).toHaveLength(1);
+		expect(all[0]!.state).toBe("needs_you");
+		expect(all[0]!.needsReason?.startsWith(PROPOSED_REASON_PREFIX)).toBe(true);
+		expect(all[0]!.retroBatch?.entries).toHaveLength(2);
+	});
+
+	test("the cap of 3 open proposals stops a new batch card but not an append", async () => {
+		const { store, agent, file, batches } = await batchBoard();
+		await file("rule one");
+		const [batch] = await batches();
+		const held = async (text: string) => {
+			const t = await agent.createTask(text);
+			await agent.updateTask(t.id, {
+				state: "needs_you",
+				needsReason: `${PROPOSED_REASON_PREFIX}an older retro.`,
+			});
+		};
+		await held("older proposal 1");
+		await held("older proposal 2");
+		// Three open proposals, the batch among them: the entry still joins the batch.
+		await file("rule two");
+		expect((await agent.getTask(batch!.id))!.retroBatch?.entries).toHaveLength(
+			2,
+		);
+		// Declined batch, a third older proposal: the cap is full, so no new batch.
+		await agent.updateTask(batch!.id, { cancelledAt: Date.now() });
+		await held("older proposal 3");
+		const dropped = await file("rule three");
+		expect(await batches()).toHaveLength(1);
+		expect(await logText(store, dropped.id)).toContain(
+			"retro: proposal dropped: cap of 3 open proposals reached",
+		);
+	});
+
+	test("a failed batch handoff write keeps the entry without its handoff line", async () => {
+		const { store, agent, file, batches } = await batchBoard();
+		// A file where the handoffs directory belongs: every handoff write fails.
+		mkdirSync(agent.tasksDir, { recursive: true });
+		writeFileSync(join(agent.tasksDir, "handoffs"), "");
+		const r1 = await file("rule one");
+		const [batch] = await batches();
+		expect(batch!.retroBatch?.entries).toHaveLength(1);
+		expect(batch!.prompt).toContain("rule one");
+		expect(batch!.prompt).not.toContain("Evidence:");
+		expect(batch!.prompt.endsWith("rule one")).toBe(true);
+		expect(await logText(store, r1.id)).toContain("! handoff write failed: ");
+	});
+
+	/** A work card whose worktree holds projects/x/AGENTS.md with `lines` lines; a batch
+	 * card when `batch` is set (docs/specs/retro-rule-batches.md, size check). */
+	async function rulesCard(store: ProjectStore, lines: number, batch: boolean) {
+		const task = await store.createTask("apply the batch");
+		if (batch)
+			await store.updateTask(task.id, {
+				retroBatch: {
+					project: "p",
+					week: "2026-W49",
+					entries: [{ source: "P-1", sourceProject: "p" }],
+				},
+			});
+		const dir = join(store.worktreesDir, task.id, "projects", "x");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(
+			join(dir, "AGENTS.md"),
+			Array.from({ length: lines }, (_, i) => `rule ${i}\n`).join(""),
+		);
+		return task;
+	}
+	const rulesChanged = {
+		holdFollowUps: true,
+		changedFiles: async () => ["projects/x/AGENTS.md", "README.md"],
+	};
+	const over201 = [{ path: "projects/x/AGENTS.md", lines: 201 }];
+
+	test("a batch turn that leaves a changed AGENTS.md above 200 lines resumes with the size reprompt", async () => {
+		const { store, loop } = await setup(rulesChanged);
+		const task = await rulesCard(store, 201, true);
+		await loop.runTurn(store.name, task.id);
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("queued");
+		expect(after.pendingPrompt).toBe(rulesSizeReprompt(over201));
+		expect(after.needsReason).toBe(
+			"AGENTS.md above the line limit - resuming automatically to condense it. Cancel to stop it instead.",
+		);
+		expect(await logText(store, task.id)).toContain(
+			`${RULES_SIZE_WARNING}: projects/x/AGENTS.md (201 lines)`,
+		);
+	});
+
+	test("a second AGENTS.md size fail parks the batch card", async () => {
+		const { store, loop } = await setup(rulesChanged);
+		const task = await rulesCard(store, 201, true);
+		// The marker of the first fail: the automatic resume already ran.
+		await appendLog(
+			store,
+			task.id,
+			`${RULES_SIZE_WARNING}: projects/x/AGENTS.md (230 lines)`,
+		);
+		await loop.runTurn(store.name, task.id);
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe(rulesSizeParkReason(over201));
+		expect(after.pendingPrompt).toBeNull();
+	});
+
+	test("a batch turn with a 200-line AGENTS.md settles without the size check", async () => {
+		const { store, loop } = await setup(rulesChanged);
+		const task = await rulesCard(store, 200, true);
+		await loop.runTurn(store.name, task.id);
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("done");
+		expect(after.needsReason).toBeNull();
+		expect(after.pendingPrompt).toBeNull();
+		expect(await logText(store, task.id)).not.toContain(RULES_SIZE_WARNING);
+	});
+
+	test("a card without retroBatch skips the AGENTS.md size check", async () => {
+		const { store, loop } = await setup(rulesChanged);
+		const task = await rulesCard(store, 201, false);
+		await loop.runTurn(store.name, task.id);
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("done");
+		expect(after.needsReason).toBeNull();
+		expect(after.pendingPrompt).toBeNull();
+		expect(await logText(store, task.id)).not.toContain(RULES_SIZE_WARNING);
 	});
 
 	test("a retro proposal naming an unknown project drops with the known project names", async () => {

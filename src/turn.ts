@@ -111,8 +111,12 @@ import {
 	rebaseRetryPrompt,
 	replyPrompt,
 	restartResumePrompt,
+	retroBatchEntry,
+	retroBatchPrompt,
 	retroReplyPrompt,
 	reviewCheckPrompt,
+	rulesSizeParkReason,
+	rulesSizeReprompt,
 	type SweepCardBlock,
 	validationRunPrompt,
 	WORK_CHECK_MAX_SENDBACKS,
@@ -135,6 +139,7 @@ import type {
 } from "./release.ts";
 import { hostedGh, ownerRepo } from "./release.ts";
 import { releaseLineBlocked } from "./releaseLineScan.ts";
+import { isoWeek, openBatch, oversizedRulesFiles } from "./retroBatch.ts";
 import type { startRun, WorkerTarget } from "./runner.ts";
 import {
 	classify,
@@ -218,6 +223,7 @@ import {
 	type TaskPatch,
 } from "./store.ts";
 import { progressKey } from "./stryker.ts";
+import { SYNC_GATE_PROJECT } from "./syncGate.ts";
 import { type SkillEntry, skillCatalog } from "./tools.ts";
 import type {
 	ArchReview,
@@ -588,6 +594,9 @@ class LeadFilingRefused extends Error {}
 /** Log marker of the UI-shot guard; a second miss is recognized by finding it in the task log. */
 export const UI_SHOT_WARNING =
 	"! UI files changed but no screenshot was attached — pass one in report_outcome's shots field";
+/** Log marker of the retro batch size check (docs/specs/retro-rule-batches.md); a second
+ * fail is recognized by finding it in the task log. */
+export const RULES_SIZE_WARNING = "! AGENTS.md size check failed";
 const STYLE_MARKUP_COMPONENT =
 	/\.(css|scss|sass|less|html|tsx|jsx|vue|svelte|astro)$/i;
 const UI_FOLDER_CODE = /(^|\/)ui\/.+\.(ts|js|mjs)$/i;
@@ -7440,7 +7449,7 @@ export function createTurnLoop(
 		const { facts, next } = await classifyTurnEnd(st);
 		const recovered = await recoverMergePush(st, next);
 		const stabilized = await stabilizeNext(st, facts, recovered);
-		const guarded = await guardUiShot(st, stabilized);
+		const guarded = await guardRulesSize(st, await guardUiShot(st, stabilized));
 		const planned = await planSettleWrite(st, guarded);
 		await recordSyncFindings(st);
 		const swap = modelSwap(st.result.model, st.route.runModel);
@@ -11146,23 +11155,10 @@ export function createTurnLoop(
 			.catch(() => [] as string[]);
 		const ui = uiFiles(changed);
 		if (ui.length === 0) return next;
-		let priorLog = "";
-		try {
-			priorLog = readRegular(
-				await st.store.logPath(st.id),
-				TASK_LOG_MAX_BYTES,
-			).toString("utf8");
-		} catch (err) {
-			if (isSizeRefusal(err))
-				// an over-cap log cannot show its prior warning, so treat the warning as
-				// present: auto-resuming on an unreadable log would loop forever (the
-				// marker in it is unreadable too)
-				priorLog = UI_SHOT_WARNING;
-			// else: a missing log holds no known prior warning
-		}
+		const warned = await logHolds(st, UI_SHOT_WARNING);
 		await appendLog(st.store, st.id, `${UI_SHOT_WARNING}: ${listed(ui)}`);
 		if (next.needsReason !== null || st.steered) return next;
-		if (!priorLog.includes(UI_SHOT_WARNING))
+		if (!warned)
 			return {
 				stage: "in_progress",
 				state: "queued",
@@ -11175,6 +11171,70 @@ export function createTurnLoop(
 			stage: "in_progress",
 			state: "needs_you",
 			needsReason: `UI files changed (${listed(ui)}) but still no screenshot was attached. The card cannot finish without one: reply to resume the session and have it capture the shot (report_outcome's shots field), or cancel the card.`,
+		};
+	}
+
+	/** True when the card's task log already holds `marker`: a guard's second miss. */
+	async function logHolds(st: TurnSettle, marker: string): Promise<boolean> {
+		try {
+			return readRegular(await st.store.logPath(st.id), TASK_LOG_MAX_BYTES)
+				.toString("utf8")
+				.includes(marker);
+		} catch (err) {
+			// an over-cap log cannot show its prior marker, so treat the marker as present:
+			// auto-resuming on an unreadable log would loop forever (the marker in it is
+			// unreadable too). A missing log holds no known prior marker.
+			return isSizeRefusal(err);
+		}
+	}
+
+	/** Size check of a retro batch card's work turn (docs/specs/retro-rule-batches.md): a
+	 * changed projects/<name>/AGENTS.md above RULES_FILE_LINE_LIMIT resumes the session once
+	 * with the size reprompt; a second fail parks the card. */
+	async function guardRulesSize(st: TurnSettle, next: Next): Promise<Next> {
+		if (
+			st.kind !== "work" ||
+			st.task.retroBatch === null ||
+			next.needsReason !== null ||
+			st.steered
+		)
+			return next;
+		const changed = await ops
+			.changedFiles(st.loc.wt, st.header.base, st.header.target)
+			.catch(() => [] as string[]);
+		let over: { path: string; lines: number }[];
+		try {
+			over = oversizedRulesFiles(st.loc.wt, changed);
+		} catch (err) {
+			// A changed rules file the check cannot read (a symlink, a huge file) holds the
+			// card: the result is unproven.
+			await appendLog(st.store, st.id, `${RULES_SIZE_WARNING}: ${errmsg(err)}`);
+			return {
+				stage: "in_progress",
+				state: "needs_you",
+				needsReason: `AGENTS.md size check could not read a changed file: ${errmsg(err)}. Reply to resume the session, or cancel the card.`,
+			};
+		}
+		if (over.length === 0) return next;
+		const warned = await logHolds(st, RULES_SIZE_WARNING);
+		await appendLog(
+			st.store,
+			st.id,
+			`${RULES_SIZE_WARNING}: ${over.map((f) => `${f.path} (${f.lines} lines)`).join(", ")}`,
+		);
+		if (!warned)
+			return {
+				stage: "in_progress",
+				state: "queued",
+				needsReason:
+					"AGENTS.md above the line limit - resuming automatically to condense it. Cancel to stop it instead.",
+				pendingPrompt: rulesSizeReprompt(over),
+				pendingBy: "supervisor",
+			};
+		return {
+			stage: "in_progress",
+			state: "needs_you",
+			needsReason: rulesSizeParkReason(over),
 		};
 	}
 
@@ -11788,24 +11848,27 @@ export function createTurnLoop(
 			st.task.followUpOf === null
 				? null
 				: await st.store.getTask(st.task.followUpOf);
+		const writeHandoff = (path: string): void => {
+			const savedDir = join(st.store.tasksDir, "quarantine", st.id);
+			writeBelow(
+				store.dataRoot,
+				path,
+				handoffMarkdown({
+					task: sourceTask,
+					turns,
+					sessionsDir: st.store.sessionsDir,
+					savedDir: existsSync(savedDir) ? savedDir : null,
+				}),
+			);
+		};
+		if (store.name === SYNC_GATE_PROJECT)
+			return fileRetroBatchEntry(st, store, proposed, parent, writeHandoff);
 		const child = await store.transaction(async () => {
 			// docs/specs/retro-auto-start.md: the filing project's setting decides; a
 			// decision always holds. A started card is no open proposal, so the cap skips it.
 			const held =
 				!(await store.getSettings()).retroAutoStart || decision !== null;
-			if (held) {
-				let openProposals = 0;
-				for (const task of await store.listTasks()) {
-					if (
-						task.cancelledAt === null &&
-						task.state === "needs_you" &&
-						isRetroProposalReason(task.needsReason) &&
-						(await store.listTurns(task.id)).length === 0
-					)
-						openProposals++;
-				}
-				if (openProposals >= 3) return null;
-			}
+			if (held && (await openRetroProposals(store)) >= 3) return null;
 			const created = await store.createTask(proposed.prompt);
 			const handoffPath = join(store.tasksDir, "handoffs", `${created.id}.md`);
 			const summary =
@@ -11839,19 +11902,8 @@ export function createTurnLoop(
 			return;
 		}
 		const { card, held } = child;
-		const handoffPath = join(store.tasksDir, "handoffs", `${card.id}.md`);
 		try {
-			const savedDir = join(st.store.tasksDir, "quarantine", st.id);
-			writeBelow(
-				store.dataRoot,
-				handoffPath,
-				handoffMarkdown({
-					task: sourceTask,
-					turns,
-					sessionsDir: st.store.sessionsDir,
-					savedDir: existsSync(savedDir) ? savedDir : null,
-				}),
-			);
+			writeHandoff(join(store.tasksDir, "handoffs", `${card.id}.md`));
 		} catch (err) {
 			await store.transaction(async () => {
 				const current = await store.getTask(card.id);
@@ -11865,6 +11917,108 @@ export function createTurnLoop(
 			held
 				? `- filed proposal ${card.id}${where} (held for approval)`
 				: `retro: proposal started without asking: ${card.id}${where}`,
+		);
+	}
+
+	/** The open retro proposals of a store: held at needs_you, not cancelled, no turn yet.
+	 * The cap of 3 counts them. */
+	async function openRetroProposals(store: ProjectStore): Promise<number> {
+		let open = 0;
+		for (const task of await store.listTasks()) {
+			if (
+				task.cancelledAt === null &&
+				task.state === "needs_you" &&
+				isRetroProposalReason(task.needsReason) &&
+				(await store.listTurns(task.id)).length === 0
+			)
+				open++;
+		}
+		return open;
+	}
+
+	/** A rule proposal for the data repo joins the open batch card of its source project and
+	 * ISO week, or opens a new held one (docs/specs/retro-rule-batches.md). A batch card
+	 * always waits for Accept, also with retroAutoStart on. An append adds the entry to
+	 * retroBatch and its block to the prompt as it stands, so an operator edit stays. */
+	async function fileRetroBatchEntry(
+		st: TurnSettle,
+		store: ProjectStore,
+		proposed: NonNullable<RunResult["proposed"]>,
+		parent: Task | null,
+		writeHandoff: (path: string) => void,
+	): Promise<void> {
+		const project = st.store.name;
+		const week = isoWeek(Date.now());
+		const handoffFor = (id: string, n: number): string =>
+			join(store.tasksDir, "handoffs", n === 1 ? `${id}.md` : `${id}-${n}.md`);
+		const entryBlock = (n: number, handoffPath: string | null): string =>
+			retroBatchEntry(n, {
+				sourceProject: project,
+				retroId: st.id,
+				retroTitle: st.task.title,
+				prompt: proposed.prompt,
+				decision: proposed.decision ?? null,
+				handoffPath,
+			});
+		const entry = { source: st.id, sourceProject: project };
+		const filed = await store.transaction(async () => {
+			const open = await openBatch(
+				await store.listTasks(),
+				project,
+				week,
+				async (id) => (await store.listTurns(id)).length,
+			);
+			if (open?.retroBatch) {
+				const n = open.retroBatch.entries.length + 1;
+				const block = entryBlock(n, handoffFor(open.id, n));
+				const card = await store.updateTask(open.id, {
+					prompt: `${open.prompt}\n\n${block}`,
+					retroBatch: {
+						...open.retroBatch,
+						entries: [...open.retroBatch.entries, entry],
+					},
+				});
+				return { card, n, block };
+			}
+			if ((await openRetroProposals(store)) >= 3) return null;
+			const header = retroBatchPrompt(project, week);
+			const created = await store.createTask(header);
+			const block = entryBlock(1, handoffFor(created.id, 1));
+			const card = await store.updateTask(created.id, {
+				prompt: `${header}\n\n${block}`,
+				followUpOf: st.id,
+				promptAuthor: "board",
+				followUpOfProject: store === st.store ? null : st.store.name,
+				model: proposed.model,
+				state: "needs_you",
+				needsReason: proposedReason(parent ?? { id: st.task.id }),
+				proposalSummary: null,
+				retroBatch: { project, week, entries: [entry] },
+			});
+			return { card, n: 1, block };
+		});
+		if (filed === null) {
+			await st.log("retro: proposal dropped: cap of 3 open proposals reached");
+			return;
+		}
+		const { card, n, block } = filed;
+		try {
+			writeHandoff(handoffFor(card.id, n));
+		} catch (err) {
+			// The entry stays, without its handoff line; a later write to the card wins.
+			await store.transaction(async () => {
+				const current = await store.getTask(card.id);
+				if (current?.revision === card.revision)
+					await store.updateTask(card.id, {
+						prompt: `${current.prompt.slice(0, -block.length)}${entryBlock(n, null)}`,
+					});
+			});
+			await st.log(`! handoff write failed: ${errmsg(err)}`);
+		}
+		await st.log(
+			n === 1
+				? `- filed proposal ${card.id} in project ${store.name} (held for approval, batch ${project} ${week})`
+				: `retro: proposal added to batch ${card.id} in project ${store.name} (entry ${n})`,
 		);
 	}
 

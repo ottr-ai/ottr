@@ -233,6 +233,7 @@ function task(p: Partial<Task> = {}): Task {
 		branch: null,
 		base: null,
 		mainBase: null,
+		retroBatch: null,
 		worktree: null,
 		sessionId: null,
 		summary: null,

@@ -351,6 +351,12 @@ export const projectMigrations: readonly PostgresMigration[] = [
 		await db.exec("ALTER TABLE tasks ADD COLUMN production_check text");
 		await db.exec("ALTER TABLE tasks ADD COLUMN production_check_state text");
 	},
+	// OTTR-1368: the weekly batch key and entries of a retro rule batch card
+	// (docs/specs/retro-rule-batches.md), as JSON. Null on every other card and on
+	// every older row.
+	async (db) => {
+		await db.exec("ALTER TABLE tasks ADD COLUMN retro_batch text");
+	},
 ];
 
 /** One legacy backlog lead row's convergence write (OTTR-1252): the waiting
