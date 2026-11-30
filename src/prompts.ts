@@ -480,7 +480,7 @@ ${premise}Do not weaken, delete or special-case tests to make them pass: fix the
 
 /** The open work-check blockers as one data block (OTTR-1363): appended to the work prompt
  * of every turn on a card with open blockers, and to the prompt gate's model input, so a
- * later turn never lacks the blocker text. Draft wording, docs/specs/work-check-auto-sendback.md. */
+ * later turn never lacks the blocker text. Wording approved 2026-11-30, docs/specs/work-check-auto-sendback.md. */
 export function workCheckOpenBlockers(
 	blockers: {
 		id?: number;
@@ -494,7 +494,7 @@ ${blockers.map((b, i) => `${b.id ?? i + 1}. ${b.bugClass ? `[${b.bugClass}] ` : 
 }
 
 /** The card text of one Split child (OTTR-1363): the open blockers of one bug class from a
- * card the operator split in the work-check ask. Draft wording,
+ * card the operator split in the work-check ask. Wording approved 2026-11-30,
  * docs/specs/work-check-auto-sendback.md. */
 export function workCheckSplitPrompt(o: {
 	parentId: string;

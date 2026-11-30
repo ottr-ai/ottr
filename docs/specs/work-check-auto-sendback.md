@@ -115,11 +115,10 @@ the open blockers grouped by bug class, and offers four answers:
 A card parked by an older build (`WORK_CHECK_ASK_BLOCK` or `WORK_CHECK_ASK_DIVERGE`
 reason) keeps its stored question, and the reply route still answers it.
 
-## Wording (draft, waits for operator approval)
+## Wording (approved by the operator 2026-11-30)
 
-The AGENTS.md hard stop applies to new or changed text in `src/prompts.ts`. The texts
-below ship on the task branch as drafts. The card does not merge before the operator
-approves them.
+The AGENTS.md hard stop applies to new or changed text in `src/prompts.ts`. The operator
+approved the texts below on 2026-11-30, as drafted.
 
 Open-blockers data block, appended to the work prompt and to the gate input
 (`workCheckOpenBlockers` in `src/prompts.ts`):
