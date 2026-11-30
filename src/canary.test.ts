@@ -18,6 +18,7 @@ import {
 	type CanaryProject,
 	canaryController,
 	canaryWarnings,
+	rollbackWarnings,
 	runCanaries,
 	type StartRun,
 } from "./canary.ts";
@@ -32,9 +33,9 @@ const root = mkdtempSync(join(tmpdir(), "ottr-canary-"));
 const WORKER_TOKEN = "worker-token-canary-7f3e";
 const BOARD = { url: "http://127.0.0.1:0", token: "board-token-canary-91ab" };
 const WORKER = { id: "worker-a", url: "http://worker-a:8787" };
-/** The rollback line of a roll canary before the update script records its outcome. */
-const ROLLBACK_RUNS =
-	"The update rolls the workers back to the previous image now. Its result is not known yet.";
+/** A canary-rollback record as the update script writes it. */
+const rollbackRecord = (state: string, why: string, text = "") =>
+	JSON.stringify({ since: 1, state, why, text });
 
 const gitFixture = (args: string[], cwd: string): string =>
 	execFileSync("git", args, { cwd, env: fixtureGitEnv() }).toString().trim();
@@ -281,17 +282,17 @@ describe("canary controller", () => {
 			workers: [WORKER],
 			recordDir: () => dir,
 		});
-		// A rollback record of an earlier roll must not describe this run.
+		// The rollback record is the update script's own: a canary result of the board
+		// never removes it, so a rollback for another reason keeps its notice.
 		const rollback = join(dir, CANARY_ROLLBACK_RECORD);
-		writeFileSync(rollback, JSON.stringify({ ok: true, text: "" }));
+		writeFileSync(rollback, rollbackRecord("running", "the canary failed"));
 		expect(c.start("roll")).toBe("started");
 		await c.settled();
 		expect(c.view().last?.ok).toBe(false);
-		expect(existsSync(rollback)).toBe(false);
+		expect(existsSync(rollback)).toBe(true);
 		const first = JSON.parse(readFileSync(record, "utf8")) as { since: number };
-		expect(canaryWarnings(readFileSync(record, "utf8"), null)).toEqual([
+		expect(canaryWarnings(readFileSync(record, "utf8"))).toEqual([
 			`Canary turn failed for ${project.name} on worker-a at step fork: spawn EAGAIN`,
-			ROLLBACK_RUNS,
 		]);
 		// A second failure keeps the first record's since.
 		expect(c.start("manual")).toBe("started");
@@ -307,41 +308,50 @@ describe("canary controller", () => {
 		await c.settled();
 		expect(c.view().last?.ok).toBe(true);
 		expect(existsSync(record)).toBe(false);
+		expect(existsSync(rollback)).toBe(true);
+	});
+});
+
+describe("rollbackWarnings", () => {
+	test("each rollback state names its reason, also with no canary record", () => {
+		const why = "the canary state cannot be read: HTTP 502";
+		expect(rollbackWarnings(rollbackRecord("running", why))).toEqual([
+			`The update rolls the workers back to the previous image now: ${why}`,
+		]);
+		expect(rollbackWarnings(rollbackRecord("done", why))).toEqual([
+			`The update rolled the workers back to the previous image: ${why}`,
+		]);
+		expect(
+			rollbackWarnings(
+				rollbackRecord("failed", why, "image tag failed: no such image"),
+			),
+		).toEqual([
+			`The update could not roll the workers back to the previous image: image tag failed: no such image (rollback reason: ${why})`,
+		]);
+	});
+
+	test("a record that fails to sanitize shows no notice", () => {
+		expect(rollbackWarnings(null)).toEqual([]);
+		expect(rollbackWarnings("not json")).toEqual([]);
+		expect(rollbackWarnings(rollbackRecord("other", "x"))).toEqual([]);
+		expect(rollbackWarnings(rollbackRecord("done", ""))).toEqual([]);
+		expect(rollbackWarnings(rollbackRecord("done", "bad\u001b[31m"))).toEqual(
+			[],
+		);
+		expect(rollbackWarnings(rollbackRecord("done", "x".repeat(501)))).toEqual(
+			[],
+		);
+		expect(rollbackWarnings(rollbackRecord("failed", "x", "one\ntwo"))).toEqual(
+			[],
+		);
+		// The old `{ ok }` shape is no record of this script.
+		expect(rollbackWarnings(JSON.stringify({ ok: true, text: "" }))).toEqual(
+			[],
+		);
 	});
 });
 
 describe("canaryWarnings", () => {
-	test("the rollback line states only what the update script's record proves", () => {
-		const rec = JSON.stringify({
-			since: 1,
-			source: "roll",
-			failures: [
-				{ project: "ottr", worker: "worker-a", step: "store", error: "x" },
-			],
-		});
-		const last = (rollback: string | null) =>
-			canaryWarnings(rec, rollback).at(-1);
-		expect(last(null)).toBe(ROLLBACK_RUNS);
-		expect(last("not json")).toBe(ROLLBACK_RUNS);
-		expect(last(JSON.stringify({ ok: true, text: "" }))).toBe(
-			"The update rolled the workers back to the previous image.",
-		);
-		expect(
-			last(
-				JSON.stringify({ ok: false, text: "image tag failed: no such image" }),
-			),
-		).toBe(
-			"The rollback of the workers to the previous image failed: image tag failed: no such image",
-		);
-		// A manual run rolls nothing back and shows no rollback line.
-		expect(
-			canaryWarnings(
-				rec.replace('"roll"', '"manual"'),
-				JSON.stringify({ ok: true, text: "" }),
-			),
-		).toHaveLength(1);
-	});
-
 	const failure = (error: string) => ({
 		project: "ottr",
 		worker: "worker-a",
@@ -358,25 +368,22 @@ describe("canaryWarnings", () => {
 					source: "manual",
 					failures: [failure("bad\u001b[31m")],
 				}),
-				null,
 			),
 		).toEqual([]);
 		expect(
 			canaryWarnings(
 				raw({ since: 1, source: "manual", failures: [failure("one\ntwo")] }),
-				null,
 			),
 		).toEqual([]);
 	});
 
 	test("bad shapes show no notice, and at most five failure lines show", () => {
-		expect(canaryWarnings(null, null)).toEqual([]);
-		expect(canaryWarnings("not json", null)).toEqual([]);
-		expect(canaryWarnings(raw([failure("x")]), null)).toEqual([]);
+		expect(canaryWarnings(null)).toEqual([]);
+		expect(canaryWarnings("not json")).toEqual([]);
+		expect(canaryWarnings(raw([failure("x")]))).toEqual([]);
 		expect(
 			canaryWarnings(
 				raw({ since: 1, source: "other", failures: [failure("x")] }),
-				null,
 			),
 		).toEqual([]);
 		expect(
@@ -386,19 +393,16 @@ describe("canaryWarnings", () => {
 					source: "manual",
 					failures: [failure("x".repeat(501))],
 				}),
-				null,
 			),
 		).toEqual([]);
 		const many = Array.from({ length: 7 }, (_, i) => failure(`e${i}`));
 		const lines = canaryWarnings(
 			raw({ since: 1, source: "roll", failures: many }),
-			null,
 		);
-		expect(lines).toHaveLength(6);
+		expect(lines).toHaveLength(5);
 		expect(lines[4]).toBe(
 			"Canary turn failed for ottr on worker-a at step store: e4",
 		);
-		expect(lines[5]).toBe(ROLLBACK_RUNS);
 	});
 });
 
@@ -544,13 +548,13 @@ describe("canary routes", async () => {
 		expect(state.warnings).toContain(
 			"Canary turn failed for agent-data on worker-a at step fork: spawn EAGAIN",
 		);
-		expect(state.warnings).toContain(ROLLBACK_RUNS);
 		expect(existsSync(join(root, "board", CANARY_RECORD))).toBe(true);
-		// The update script records the rollback's outcome; only then does the notice
-		// say the workers run the previous image.
+		// A rollback whose reason the board's canary record does not show (here a
+		// state read that failed on the update side) still shows from the script's own
+		// record.
 		writeFileSync(
 			join(root, "board", CANARY_ROLLBACK_RECORD),
-			JSON.stringify({ ok: true, text: "" }),
+			rollbackRecord("done", "the canary state cannot be read: HTTP 502"),
 		);
 		// File-driven state republishes on the 5 s sweep in production; here a refused
 		// POST (400, a mutation through the route wall) opens the same rebuild gate.
@@ -559,9 +563,8 @@ describe("canary routes", async () => {
 			warnings: string[];
 		};
 		expect(rolledBack.warnings).toContain(
-			"The update rolled the workers back to the previous image.",
+			"The update rolled the workers back to the previous image: the canary state cannot be read: HTTP 502",
 		);
-		expect(rolledBack.warnings).not.toContain(ROLLBACK_RUNS);
 
 		answer = runResult({});
 		gate = Promise.withResolvers<void>();
@@ -569,6 +572,14 @@ describe("canary routes", async () => {
 		gate.resolve();
 		expect((await untilIdle()).last?.ok).toBe(true);
 		expect(existsSync(join(root, "board", CANARY_RECORD))).toBe(false);
+		// The board's passing run leaves the script's rollback notice in place.
+		expect((await call("/api/canary", { source: "bad" })).status).toBe(400);
+		const after = (await (await call("/api/state")).json()) as {
+			warnings: string[];
+		};
+		expect(after.warnings).toContain(
+			"The update rolled the workers back to the previous image: the canary state cannot be read: HTTP 502",
+		);
 	});
 
 	test("the sync gate answers a canary grant with {canary:true} and runs no gate", async () => {

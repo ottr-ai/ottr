@@ -128,21 +128,20 @@ turn uid cannot read its git config dir, the helper fails with
 - The notice: a failed run writes `canary-failed` next to the board home
   (`dirname(boardOmpHome())`, the dir of `seed-failed`) as JSON
   `{ since, source, failures: [{ project, worker, step, error }] }`, with at
-  most 20 failures. A passing run removes the file. Each canary result also
-  removes `canary-rollback` (below). The state frame adds one warning for each
-  failure (at most five):
+  most 20 failures. A passing run removes the file. The state frame adds one
+  warning for each failure (at most five):
   `Canary turn failed for <project> on <worker> at step <step>: <error>`.
-- A `roll` record adds one rollback warning. The board writes the canary
-  record before the rollback starts, so the line states only what the update
-  script's record `canary-rollback` (`{ ok, text }`, beside `canary-failed`)
-  proves:
-  - no record, or an unreadable one:
-    `The update rolls the workers back to the previous image now. Its result is not known yet.`
-  - `ok: true`: `The update rolled the workers back to the previous image.`
-  - `ok: false`: `The rollback of the workers to the previous image failed: <text>`
+- The rollback notice: the update script owns the record `canary-rollback`
+  beside `canary-failed`, as JSON `{ since, state, why, text }`. `why` names the
+  reason for the rollback, and `text` names a failed rollback step. The board
+  never writes or removes it, so a canary result of the board cannot hide a
+  rollback that the update ran for another reason. The state frame adds one
+  warning:
+  - `running`: `The update rolls the workers back to the previous image now: <why>`
+  - `done`: `The update rolled the workers back to the previous image: <why>`
+  - `failed`: `The update could not roll the workers back to the previous image: <text> (rollback reason: <why>)`
 - The view sanitizes both records like `seedFailedView` (no control
-  characters, capped lengths). A canary record that fails to sanitize shows no
-  notice.
+  characters, capped lengths). A record that fails to sanitize shows no notice.
 
 ## Board action
 
@@ -171,20 +170,34 @@ each failure (project, worker, step, error) or the pass count.
    rolled, the script posts `{ workers: [<rolled ids>], source: "roll" }` to
    `/api/canary` inside the server container, then polls `GET /api/canary`
    every 5 s until `running` is false, for at most 20 min.
-4. Pass: the script ends the hold of each rolled worker and goes to the server
-   step.
-5. Fail (a failed report, a poll past 20 min, or an error answer other than
-   404): for each rolled worker the script tags its saved image id with the
-   compose image name (`docker image tag <id> <name>`), recreates the worker
+4. Pass: the script removes `canary-rollback` (an earlier rollback notice), ends
+   the hold of each rolled worker, and goes to the server step.
+5. Fail: the script rolls back every rolled worker. It treats these cases as a
+   failure, each with its own `why`:
+   - a failed report (`the canary failed`),
+   - a start answer other than 202 or 404,
+   - a state that it cannot read,
+   - a poll past 20 min,
+   - a refused hold renewal with a passed canary.
+
+   The script first writes `canary-rollback` with `state: "running"`. Then, for
+   each rolled worker, it tags the saved image id with the compose image name
+   (`docker image tag <id> <name>`), recreates the worker
    (`docker compose up -d --no-deps --wait <svc>`), and waits for its healthz.
-   After the last rollback the script writes `canary-rollback` with
-   `{"ok":true}`, then it ends the holds and stops with exit 1. The server does
-   not roll. The board notice comes from the route (step 3).
-6. An old server without the route answers 404. The script logs
+   After the last rollback it writes `state: "done"`, ends the holds, and stops
+   with exit 1. The server does not roll.
+6. A roll that stops in the worker loop (a later worker's failed recreate, a
+   failed connect probe, a failed image id read, a refused hold) never ends a
+   hold on an untested image. The workers that rolled before the stop get no
+   canary, so the script rolls them back as in step 5, with the `why`
+   `the roll stopped before the canary: <stop line>`. A worker that stopped at
+   its recreate or its connect probe can already run the new image, so it rolls
+   back too. Then the run stops with the stop's exit code.
+7. An old server without the route answers 404. The script logs
    `the board has no canary route: the canary is skipped`, ends the holds, and
    goes on. The first roll of this feature takes this path, because the server
    rolls last.
-7. The whole-board path for old boards and the start of a stopped stack run no
+8. The whole-board path for old boards and the start of a stopped stack run no
    canary: no board runs, or the board has no runner API.
 
 The next hourly run builds main again. When main still breaks the canary, the
@@ -193,8 +206,8 @@ clears it on the next run.
 
 ## Boundaries and error cases
 
-- A rollback step that fails writes `canary-rollback` with `{"ok":false}` and
-  the stop line, then stops the run with exit 1 and the docker output. The
+- A rollback step that fails writes `canary-rollback` with `state: "failed"`
+  and the stop line, then stops the run with exit 1 and the docker output. The
   holds then lapse 30 min after the last renewal.
 - A canary run on the board action never rolls anything back. It only reports.
 - The canary does not run on microVM targets. They have no project uid. The
@@ -226,17 +239,20 @@ clears it on the next run.
   with mode 700 fails `commit`.
 - `scripts/update-image.test.ts`: a sequence test where a failing canary leaves
   the previous image in place (the tag and recreate calls), writes no server
-  roll, records `canary-rollback`, and ends with exit 1. A sequence test where
-  a passing canary ends the holds and rolls the server. A sequence test where a
-  later worker keeps the roll waiting past 30 min, and the hold of the earlier
-  rolled worker is renewed after each poll until the canary ends. A sequence
-  test where the board refuses a renewal, and the passed canary rolls back.
-- `src/canary.test.ts`: the rollback line names only what `canary-rollback`
-  proves (running, done, failed), and a new canary result removes an earlier
-  rollback record.
-- `src/canary.test.ts`: two overlapping `POST /api/canary` calls start exactly
-  one run, a failed run writes the notice record and the warning, and a passing
-  run removes it.
+  roll, records `canary-rollback` (`running`, then `done`), and ends with exit
+  1. Each failure path records its own `why`. A sequence test where a passing
+  canary removes the rollback record, ends the holds and rolls the server. A
+  sequence test where a later worker keeps the roll waiting past 30 min, and
+  the hold of the earlier rolled worker is renewed after each poll until the
+  canary ends. A sequence test where the board refuses a renewal, and the
+  passed canary rolls back. Sequence tests where a later worker's recreate,
+  connect probe or image id read stops the roll, and the earlier rolled
+  workers (and the half-rolled one) run their previous image again before
+  their holds end.
+- `src/canary.test.ts`: the rollback notice shows each state with its reason
+  without a canary record, a board canary result never removes the rollback
+  record, two overlapping `POST /api/canary` calls start exactly one run, and a
+  failed run writes the notice record that a passing run removes.
 
 ## Interim operator state
 

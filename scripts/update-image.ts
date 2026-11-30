@@ -1604,9 +1604,11 @@ async function runningImage(
 type Rolled = { service: string; url: string | null; image: string };
 
 /** One listed runner's roll: the run stops early, the runner is stuck, or the service
- * rolled from `image` (null: no canary target, so no rollback target). */
+ * rolled from `image` (null: no canary target, so no rollback target). A stop after the
+ * recreate began carries the half-rolled service (`rolled`), so it runs its previous
+ * image again too. */
 type RollOne =
-	| { kind: "stop"; early: number }
+	| { kind: "stop"; early: number; rolled?: Rolled }
 	| { kind: "stuck" }
 	| { kind: "rolled"; image: string | null };
 
@@ -1864,11 +1866,15 @@ async function rollRunner(
 	}
 	// --wait waits for the worker's own compose healthcheck; a failed recreate is a
 	// failed health check: the roll stops, and the other containers stay on the old image.
+	// The recreate may already run the new image, so a stop from here on names the
+	// service with its rollback target.
+	const half =
+		image === null ? {} : { rolled: { service, url: runner.url, image } };
 	const failed = await recreate(d, compose, service, stop);
-	if (failed !== null) return { kind: "stop", early: failed };
+	if (failed !== null) return { kind: "stop", early: failed, ...half };
 	if (runner.url !== null) {
 		const early = await awaitConnected(d, exec, service, runner.url, stop);
-		if (early !== null) return { kind: "stop", early };
+		if (early !== null) return { kind: "stop", early, ...half };
 	}
 	if (!canary && holdTurns) await freeHold(d, exec, service);
 	return { kind: "rolled", image };
@@ -1896,6 +1902,12 @@ async function freeRolled(
 	for (const r of rolled) await freeHold(d, exec, r.service);
 }
 
+/** The canary's outcome; a fail names why, for the log and the board's rollback notice. */
+type CanaryOutcome =
+	| { verdict: "pass" }
+	| { verdict: "skip" }
+	| { verdict: "fail"; why: string };
+
 /**
  * Starts the board's canary on the rolled workers and polls it to its end. "skip" when
  * the board has no canary route (404); "fail" for a failed report, a run past
@@ -1905,31 +1917,34 @@ async function runCanary(
 	d: Deps,
 	exec: (code: string) => Promise<{ code: number; out: string }>,
 	workers: string[],
-): Promise<"pass" | "skip" | "fail"> {
+): Promise<CanaryOutcome> {
+	const fail = (why: string): CanaryOutcome => {
+		d.log(why);
+		return { verdict: "fail", why };
+	};
 	const started = await exec(startCanary(workers));
 	const status = lastLine(started.out);
 	if (started.code === 0 && status === "404") {
 		d.log("the board has no canary route: the canary is skipped");
-		return "skip";
+		return { verdict: "skip" };
 	}
-	if (started.code !== 0 || status !== "202") {
-		d.log(`the board cannot start the canary: ${status}`);
-		return "fail";
-	}
+	if (started.code !== 0 || status !== "202")
+		return fail(`the board cannot start the canary: ${status}`);
 	const since = d.now();
 	for (;;) {
 		await d.wait(CANARY_POLL_MS);
 		const r = await exec(READ_CANARY);
 		const view = canaryView(r);
-		if (view === null) {
-			d.log(`the canary state cannot be read: ${lastLine(r.out)}`);
-			return "fail";
-		}
-		if (view.running !== true) return canaryVerdict(d, view.last);
-		if (d.now() - since >= CANARY_LIMIT_MS) {
-			d.log(`the canary still runs after ${CANARY_LIMIT_MS / 60_000} min`);
-			return "fail";
-		}
+		if (view === null)
+			return fail(`the canary state cannot be read: ${lastLine(r.out)}`);
+		if (view.running !== true)
+			return canaryVerdict(d, view.last)
+				? { verdict: "pass" }
+				: { verdict: "fail", why: "the canary failed" };
+		if (d.now() - since >= CANARY_LIMIT_MS)
+			return fail(
+				`the canary still runs after ${CANARY_LIMIT_MS / 60_000} min`,
+			);
 	}
 }
 
@@ -1944,16 +1959,16 @@ function canaryView(r: { code: number; out: string }): CanaryView | null {
 	}
 }
 
-/** The verdict of a finished canary report; it logs the report and each failed result. */
-function canaryVerdict(d: Deps, last: CanaryView["last"]): "pass" | "fail" {
+/** Whether a finished canary report passed; it logs the report and each failed result. */
+function canaryVerdict(d: Deps, last: CanaryView["last"]): boolean {
 	d.log(`canary report: ${JSON.stringify(last)}`);
-	if (last?.ok === true) return "pass";
+	if (last?.ok === true) return true;
 	for (const r of last?.results ?? [])
 		if (r.ok !== true)
 			d.log(
 				`canary turn failed for ${r.project} on ${r.worker} at step ${r.step}: ${r.error}`,
 			);
-	return "fail";
+	return false;
 }
 
 /**
@@ -1988,39 +2003,83 @@ async function rollBack(
 	return awaitConnected(d, exec, r.service, r.url, stop);
 }
 
+/** The rollback record's states: written before the rollback starts, then its result. */
+type RollbackState = "running" | "done" | "failed";
+
+/** Runs `sh -c` in the server container; the canary-rollback record lives next to the
+ *  board home there, like seed-failed. */
+const serverSh = (d: Deps, compose: string[], code: string) =>
+	d.docker("compose", ...compose, "exec", "-T", "server", "sh", "-c", code);
+
 /**
- * The rollback record next to the board home (docs/specs/post-roll-canary.md): the board
- * shows the rollback's real outcome, never a claim it made before the rollback ran. The
- * board removes the record when it writes a canary result, so it always belongs to the
- * newest failed canary. Advisory: a failed write keeps the "runs now" line.
+ * The rollback record next to the board home (docs/specs/post-roll-canary.md). Only this
+ * script writes it: `running` before the first rollback step, then `done` or `failed`. It
+ * names why the update rolled back (`why`), so every rollback path shows a board notice,
+ * also one where the board wrote no canary failure (a failed start, an unreadable state,
+ * a canary past its limit, a refused hold renewal, a roll stopped before its canary). A
+ * passed canary removes it. Advisory: a failed write only logs.
  */
 async function rollbackRecord(
 	d: Deps,
 	compose: string[],
-	ok: boolean,
-	text: string,
+	state: RollbackState,
+	why: string,
+	text = "",
 ): Promise<void> {
 	// Control characters become spaces and single quotes go: they would end the printf's
 	// shell string (the seed-failed record does the same).
-	const clean = text
-		.replace(/[\p{Cc}]+/gu, " ")
-		.replaceAll("'", "")
-		.trim()
-		.slice(0, 500);
-	const w = await d.docker(
-		"compose",
-		...compose,
-		"exec",
-		"-T",
-		"server",
-		"sh",
-		"-c",
-		`printf %s '${JSON.stringify({ ok, text: clean })}' > /etc/ottr/canary-rollback`,
+	const clean = (s: string) =>
+		s
+			.replace(/[\p{Cc}]+/gu, " ")
+			.replaceAll("'", "")
+			.trim()
+			.slice(0, 500);
+	const record = { since: d.now(), state, why: clean(why), text: clean(text) };
+	const w = await serverSh(
+		d,
+		compose,
+		`printf %s '${JSON.stringify(record)}' > /etc/ottr/canary-rollback`,
 	);
 	if (w.code !== 0)
 		d.log(
-			"the canary-rollback record write failed: the board cannot show the rollback result",
+			"the canary-rollback record write failed: the board cannot show the rollback",
 		);
+}
+
+/**
+ * Puts every rolled worker back on its previous image, recording the rollback on the
+ * board, then ends the holds. Null when every worker runs its previous image again; else
+ * the run's exit code (the failed worker's hold and the later ones lapse after 30 min).
+ */
+async function restoreRolled(
+	d: Deps,
+	compose: string[],
+	exec: (code: string) => Promise<{ code: number; out: string }>,
+	rolled: Rolled[],
+	why: string,
+	stop: (why: string) => number,
+): Promise<number | null> {
+	await rollbackRecord(d, compose, "running", why);
+	for (const r of rolled) {
+		const failed: string[] = [];
+		const early = await rollBack(d, compose, exec, r, (line) => {
+			failed.push(line);
+			return stop(line);
+		});
+		if (early !== null) {
+			await rollbackRecord(
+				d,
+				compose,
+				"failed",
+				why,
+				failed.join(" ") || r.service,
+			);
+			return early;
+		}
+	}
+	await rollbackRecord(d, compose, "done", why);
+	await freeRolled(d, exec, rolled);
+	return null;
 }
 
 /**
@@ -2039,33 +2098,33 @@ async function canaryGate(
 	unheld: ReadonlySet<string>,
 	stop: (why: string) => number,
 ): Promise<number | null> {
-	const verdict = await runCanary(
+	const outcome = await runCanary(
 		d,
 		exec,
 		rolled.map((r) => r.service),
 	);
 	// No canary route: nothing was tested, so a lapsed hold changes nothing.
-	if (verdict === "skip" || (verdict === "pass" && unheld.size === 0)) {
+	if (outcome.verdict === "skip") {
 		await freeRolled(d, exec, rolled);
 		return null;
 	}
-	if (unheld.size > 0)
-		d.log(
-			`the board refused to renew the hold of ${[...unheld].join(", ")}: it may have taken turns on the untested image`,
-		);
-	for (const r of rolled) {
-		const failed: string[] = [];
-		const early = await rollBack(d, compose, exec, r, (why) => {
-			failed.push(why);
-			return stop(why);
-		});
-		if (early !== null) {
-			await rollbackRecord(d, compose, false, failed.join(" ") || r.service);
-			return early;
-		}
+	const why =
+		outcome.verdict === "fail"
+			? outcome.why
+			: unheld.size > 0
+				? `the board refused to renew the hold of ${[...unheld].join(", ")}: it may have taken turns on the untested image`
+				: null;
+	if (why === null) {
+		// A pass ends an earlier rollback notice.
+		const rm = await serverSh(d, compose, "rm -f /etc/ottr/canary-rollback");
+		if (rm.code !== 0)
+			d.log("the canary-rollback record cannot be removed: its notice stays");
+		await freeRolled(d, exec, rolled);
+		return null;
 	}
-	await rollbackRecord(d, compose, true, "");
-	await freeRolled(d, exec, rolled);
+	if (outcome.verdict === "pass") d.log(why);
+	const early = await restoreRolled(d, compose, exec, rolled, why, stop);
+	if (early !== null) return early;
 	return stop(
 		"the canary failed: the rolled workers run their previous image again, and the server does not roll",
 	);
@@ -2384,7 +2443,7 @@ async function startWithoutBoard(
  * its turn, or the step moved on (`rolled` names a runner it recreated, which the
  * canary then checks). */
 type ServiceStep =
-	| { kind: "stop"; early: number }
+	| { kind: "stop"; early: number; rolled?: Rolled }
 	| { kind: "stuck" }
 	| { kind: "next"; rolled?: Rolled };
 
@@ -2430,7 +2489,7 @@ async function rollWorkerService(
 		stop,
 		holdTurns,
 	);
-	if (one.kind === "stop") return { kind: "stop", early: one.early };
+	if (one.kind === "stop") return one;
 	if (one.kind === "stuck") return { kind: "stuck" };
 	if (one.image === null) return { kind: "next" };
 	return {
@@ -2511,19 +2570,34 @@ async function rollAndRestart(
 		},
 	};
 	for (const service of services.filter((s) => s !== "server")) {
+		let stopLine = "";
 		const step = await rollWorkerService(
 			dr,
 			compose,
 			exec,
 			service,
 			board,
-			stop,
+			(why) => {
+				stopLine = why;
+				return stop(why);
+			},
 			holdTurns,
 		);
 		if (step.kind === "stop") {
-			// The workers that rolled before the stop got no canary; their holds
-			// end, as they did before the canary existed.
-			await freeRolled(d, exec, rolled);
+			// The workers that rolled before the stop got no canary, and the stopped
+			// one may run the new image after a failed health check: none of them ends
+			// its hold on an untested image, all run their previous image again.
+			if (step.rolled !== undefined) rolled.push(step.rolled);
+			// A failed rollback stops with its own line; both exits are 1.
+			if (rolled.length > 0)
+				await restoreRolled(
+					dr,
+					compose,
+					exec,
+					rolled,
+					`the roll stopped before the canary: ${stopLine}`,
+					stop,
+				);
 			return { early: step.early };
 		}
 		if (step.kind === "stuck") stuck = true;

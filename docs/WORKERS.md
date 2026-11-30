@@ -280,14 +280,20 @@ omp. Two parts do the work:
 
    - Pass: the script ends the holds and goes to the server step.
    - Fail: the script tags each rolled worker's previous image id with the
-     compose image name again and recreates the worker. It writes the rollback
-     result to `/etc/ottr/canary-rollback`, ends the holds, and stops with
-     exit 1. The server does not roll. The **Notices** show
+     compose image name again and recreates the worker. It records the
+     rollback in `/etc/ottr/canary-rollback` (running, then done or failed,
+     with the reason), ends the holds, and stops with exit 1. The server does
+     not roll. The **Notices** show
      `Canary turn failed for <project> on <worker> at step <step>: <error>`
-     and the rollback state: running, done, or failed with its error.
-     The next run builds main again and tries again.
+     and the rollback line with its reason, also when the board recorded no
+     failed turn (a failed start, an unreadable canary state, a canary past
+     20 min). The next run builds main again and tries again.
    - The board refuses to renew a hold: that worker may have taken turns on the
      untested image, so the script rolls back as for a failed canary.
+   - A later worker stops the roll before the canary (a failed recreate,
+     connect probe or image id read): the workers that rolled before it, and
+     the stopped worker when its recreate began, roll back to their previous
+     image before their holds end.
    - A server without the canary route (the first roll of this feature) answers
      404, and the script skips the canary.
 

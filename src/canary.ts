@@ -32,8 +32,10 @@ const RECORD_FAILURES_MAX = 20;
 const WARNING_LINES_MAX = 5;
 /** The notice record's file name next to the board home (beside `seed-failed`). */
 export const CANARY_RECORD = "canary-failed";
-/** The update script's rollback outcome record, beside the canary record: `{ ok, text }`.
- *  Each canary result removes it, so it always belongs to the newest failed roll canary. */
+/** The update script's rollback record, beside the canary record:
+ *  `{ since, state: "running" | "done" | "failed", why, text }`. Only the script writes
+ *  and removes it (a passed roll canary removes it), so a canary result of the board never
+ *  hides a rollback the update ran for another reason. */
 export const CANARY_ROLLBACK_RECORD = "canary-rollback";
 /** A canary turn that runs longer than this is killed and fails at step `timeout`. */
 export const CANARY_TURN_LIMIT_MS = 5 * 60_000;
@@ -243,9 +245,7 @@ export function canaryController(
 			ok: results.every((r) => r.ok),
 			results,
 		};
-		const dir = deps.recordDir();
-		rmSync(join(dir, CANARY_ROLLBACK_RECORD), { force: true });
-		writeRecord(join(dir, CANARY_RECORD), last);
+		writeRecord(join(deps.recordDir(), CANARY_RECORD), last);
 	};
 	return {
 		workers: deps.workers,
@@ -302,14 +302,10 @@ const cleanText = (v: unknown, max: number): v is string =>
 
 /**
  * The state frame warnings of the `canary-failed` record: one line per failure (at most
- * five), plus the rollback line for a roll. Like seedFailedView, any parse, shape, length or
- * control-character failure shows no notice. The rollback line states only what the
- * update script's `canary-rollback` record proves: done, failed, or still running.
+ * five). Like seedFailedView, any parse, shape, length or control-character failure shows
+ * no notice.
  */
-export function canaryWarnings(
-	raw: string | null,
-	rollbackRaw: string | null,
-): string[] {
+export function canaryWarnings(raw: string | null): string[] {
 	if (raw === null || raw.length > 20_000) return [];
 	let record: unknown;
 	try {
@@ -344,24 +340,37 @@ export function canaryWarnings(
 			`Canary turn failed for ${project} on ${worker} at step ${step}: ${error}`,
 		);
 	}
-	return [
-		...lines.slice(0, WARNING_LINES_MAX),
-		...(source === "roll" ? [rollbackLine(rollbackRaw)] : []),
-	];
+	return lines.slice(0, WARNING_LINES_MAX);
 }
 
-/** The rollback line of a roll canary's notice, from the update script's record. */
-function rollbackLine(raw: string | null): string {
-	let record: unknown = null;
+/**
+ * The state frame warning of the update script's `canary-rollback` record: why the update
+ * rolled the workers back and how far the rollback got. It stands alone, so a rollback
+ * the board's canary record does not explain (a failed start, an unreadable state, a
+ * canary past its limit, a refused hold renewal, a roll stopped before its canary) still
+ * shows. A record that fails to sanitize shows no notice.
+ */
+export function rollbackWarnings(raw: string | null): string[] {
+	if (raw === null || raw.length > 4_000) return [];
+	let record: unknown;
 	try {
-		record = raw === null ? null : JSON.parse(raw);
+		record = JSON.parse(raw);
 	} catch {
-		// An unreadable record proves nothing: the rollback still counts as running.
+		return [];
 	}
-	const { ok, text } = (record ?? {}) as Record<string, unknown>;
-	if (ok === true)
-		return "The update rolled the workers back to the previous image.";
-	if (ok === false && cleanText(text, ERROR_MAX))
-		return `The rollback of the workers to the previous image failed: ${text}`;
-	return "The update rolls the workers back to the previous image now. Its result is not known yet.";
+	if (record === null || typeof record !== "object") return [];
+	const { state, why, text } = record as Record<string, unknown>;
+	if (!cleanText(why, ERROR_MAX) || why === "" || !cleanText(text, ERROR_MAX))
+		return [];
+	if (state === "running")
+		return [
+			`The update rolls the workers back to the previous image now: ${why}`,
+		];
+	if (state === "done")
+		return [`The update rolled the workers back to the previous image: ${why}`];
+	if (state === "failed")
+		return [
+			`The update could not roll the workers back to the previous image: ${text} (rollback reason: ${why})`,
+		];
+	return [];
 }

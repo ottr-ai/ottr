@@ -81,6 +81,7 @@ import {
 	CANARY_ROLLBACK_RECORD,
 	canaryController,
 	canaryWarnings,
+	rollbackWarnings,
 	type StartRun,
 } from "./canary.ts";
 import { createCodeScanWatcher } from "./codeScanWatch.ts";
@@ -7260,11 +7261,10 @@ export async function createApp(deps: AppDeps) {
 				...(quotaNow === null
 					? []
 					: quotaWarnings(quotaNow.limits, now, quotaSeen)),
-				// The post-roll canary's failed-turn notice (docs/specs/post-roll-canary.md).
-				...canaryWarnings(
-					readBoardHomeFile(CANARY_RECORD),
-					readBoardHomeFile(CANARY_ROLLBACK_RECORD),
-				),
+				// The post-roll canary's failed-turn notice and the update script's
+				// rollback notice (docs/specs/post-roll-canary.md).
+				...canaryWarnings(readBoardHomeFile(CANARY_RECORD)),
+				...rollbackWarnings(readBoardHomeFile(CANARY_ROLLBACK_RECORD)),
 			],
 			updates: await updatesView(),
 			alatePendingSince,

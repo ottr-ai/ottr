@@ -170,8 +170,9 @@ interface FakeOptions {
 	up?: number;
 	/** Output of a failing `up` (its error text). */
 	upOut?: string;
-	/** Exit code and output of `up -d --no-deps --wait <service>`, per service. */
-	upBy?: Record<string, { code?: number; out?: string }>;
+	/** Exit code and output of `up -d --no-deps --wait <service>`, per service; a code
+	 *  list answers the service's recreates in call order, the last one repeating. */
+	upBy?: Record<string, { code?: number | number[]; out?: string }>;
 	/** Exit code and output of `compose restart server` (a failed seed-only restart). */
 	restart?: number;
 	restartOut?: string;
@@ -203,11 +204,16 @@ interface FakeOptions {
 	canaryGets?: string[];
 	/** Exit code of `inspect -f {{.Image}}` (the rollback target read). */
 	imageIdCode?: number;
+	/** Exit code of that read for the named services only; it wins over `imageIdCode`. */
+	imageIdCodeBy?: Record<string, number>;
 	/** Exit code of `image tag` (the rollback's tag). */
 	tagCode?: number;
 	/** Exit code of the canary-rollback record write (`printf %s '<json>' >
 	 *  /etc/ottr/canary-rollback`). Unset = 0. */
 	canaryRollbackWriteCode?: number;
+	/** Exit code of a passed canary's record removal (`rm -f
+	 *  /etc/ottr/canary-rollback`). Unset = 0. */
+	canaryRollbackRmCode?: number;
 	/** The runner whose hold renewal the board refuses: every POST /api/drain for it
 	 *  after its first one exits 1. */
 	refuseRenew?: string;
@@ -281,6 +287,8 @@ interface PollCounters {
 	canaryGet: number;
 	/** The runners that got a hold POST already (a later POST for one is a renewal). */
 	held: Set<string>;
+	/** The recreates (`up --wait <service>`) so far, per service. */
+	ups: Map<string, number>;
 }
 
 /** The scripted answer lists (the last entry repeats; an absent list answers its fallback). */
@@ -405,6 +413,10 @@ function recordExec(
 		rec.calls.push(line);
 		return { code: o.canaryRollbackWriteCode ?? 0, out: "" };
 	}
+	if (line.endsWith("-c rm -f /etc/ottr/canary-rollback")) {
+		rec.calls.push(line);
+		return { code: o.canaryRollbackRmCode ?? 0, out: "" };
+	}
 	if (line.includes("seed-failed")) {
 		rec.calls.push(line);
 		if (line.includes("cat "))
@@ -507,10 +519,12 @@ function queryExec(
 	if (line.includes("Config.Image"))
 		return { code: 0, out: `${o.alateInspect ?? ""}\n` };
 	// The rollback target read: the image id the container (named like its service) runs.
-	if (line.includes("{{.Image}}"))
-		return o.imageIdCode
-			? { code: o.imageIdCode, out: "Error: No such object" }
+	if (line.includes("{{.Image}}")) {
+		const code = o.imageIdCodeBy?.[args.at(-1)!] ?? o.imageIdCode;
+		return code
+			? { code, out: "Error: No such object" }
 			: { code: 0, out: `sha256:0ld-${args.at(-1)}\n` };
+	}
 	if (args[0] === "image" && args[1] === "tag")
 		return o.tagCode
 			? { code: o.tagCode, out: "Error: No such image" }
@@ -740,14 +754,19 @@ function restartExec(o: FakeOptions): ExecResult {
 }
 
 /** `up -d --no-deps --wait <service>`: the per-service script, or the generic/sidecar exit. */
-function upExec(args: string[], o: FakeOptions): ExecResult {
+function upExec(args: string[], o: FakeOptions, n: PollCounters): ExecResult {
 	const svc = args.at(-1)!;
 	const by = o.upBy?.[svc];
-	if (by)
+	if (by) {
+		const nth = n.ups.get(svc) ?? 0;
+		n.ups.set(svc, nth + 1);
+		const codes = typeof by.code === "number" ? [by.code] : (by.code ?? [0]);
+		const code = codes[Math.min(nth, codes.length - 1)] ?? 0;
 		return {
-			code: by.code ?? 0,
-			out: by.out ?? (by.code ? `container ${svc} is unhealthy` : ""),
+			code,
+			out: by.out ?? (code ? `container ${svc} is unhealthy` : ""),
 		};
+	}
 	return args.at(-1) === o.sidecar?.name
 		? {
 				code: o.sidecarUp ?? 0,
@@ -778,9 +797,12 @@ function postExec(
 			code: 0,
 			out: a.turns[Math.min(n.counted++, a.turns.length - 1)] ?? "0",
 		};
-	if (args.includes("up")) return upExec(args, o);
+	if (args.includes("up")) return upExec(args, o, n);
 	return { code: 0, out: "" };
 }
+
+/** The fake clock's start. */
+const CLOCK0 = Date.UTC(2026, 9, 16);
 
 /** Fake docker; `calls` records each call with the exec'd script shortened to <count>, <hold> or <free>. */
 function fakes(o: FakeOptions = {}): FakeRun {
@@ -837,9 +859,10 @@ function fakes(o: FakeOptions = {}): FakeRun {
 		dlist: 0,
 		canaryGet: 0,
 		held: new Set(),
+		ups: new Map(),
 	};
 	// A real epoch, not 0: the hold limit must measure the time since the hold, not the clock.
-	let clock = Date.UTC(2026, 9, 16);
+	let clock = CLOCK0;
 	const deps: Deps = {
 		docker: async (...raw) => {
 			// The sidecar build's extra compose file gets a fresh temp name each run,
@@ -1078,9 +1101,22 @@ const ROLLBACK_SVC = (s: string): [string, string, string] => [
 	`image tag sha256:0ld-${s} ottr-worker:local`,
 	UP_SVC(s),
 ];
-/** The canary-rollback record write: the rollback's real outcome for the board. */
-const ROLLBACK_RECORD = (record: { ok: boolean; text: string }) =>
-	`compose -f c.yml exec -T server sh -c printf %s '${JSON.stringify(record)}' > /etc/ottr/canary-rollback`;
+/** The canary-rollback record write: the rollback's state and why, stamped with the fake
+ *  clock at the write (`since`). */
+const ROLLBACK_RECORD = (
+	since: number,
+	state: "running" | "done" | "failed",
+	why: string,
+	text = "",
+) =>
+	`compose -f c.yml exec -T server sh -c printf %s '${JSON.stringify({ since, state, why, text })}' > /etc/ottr/canary-rollback`;
+/** A passed canary's removal of an earlier rollback record. */
+const RM_ROLLBACK =
+	"compose -f c.yml exec -T server sh -c rm -f /etc/ottr/canary-rollback";
+/** The fake clock after the run: its start plus every wait. A rollback with no waits of
+ *  its own stamps its records with it. */
+const clockAfter = (f: FakeRun) =>
+	f.waits.reduce((sum, ms) => sum + ms, CLOCK0);
 /** A GET /api/drain answer: worker-a and worker-b turn counts, `preparing` total. */
 const st = (a: number, b: number, preparing = 0) =>
 	JSON.stringify({
@@ -2070,6 +2106,7 @@ describe("rolling restart", () => {
 			HOLD,
 			HOLD,
 			CANARY_GET,
+			RM_ROLLBACK,
 			FREE,
 			FREE,
 			...COMPARE_SVC("server"),
@@ -2140,6 +2177,7 @@ describe("rolling restart", () => {
 			HOLD,
 			HOLD,
 			CANARY_GET,
+			RM_ROLLBACK,
 			FREE,
 			FREE,
 			...COMPARE_SVC("server"),
@@ -2212,6 +2250,7 @@ describe("rolling restart", () => {
 			CANARY,
 			HOLD,
 			CANARY_GET,
+			RM_ROLLBACK,
 			FREE,
 			// The run still prunes, then the skipped runner's turn streams through
 			// the server, so the server step waits for a later run, and the run
@@ -2260,6 +2299,7 @@ describe("rolling restart", () => {
 			HOLD,
 			HOLD,
 			CANARY_GET,
+			RM_ROLLBACK,
 			FREE,
 			FREE,
 			...COMPARE_SVC("server"),
@@ -2361,6 +2401,7 @@ describe("rolling restart", () => {
 			HOLD,
 			HOLD,
 			CANARY_GET,
+			RM_ROLLBACK,
 			FREE,
 			FREE,
 			...COMPARE_SVC("server"),
@@ -2728,16 +2769,21 @@ describe("rolling restart", () => {
 		);
 	}, 60_000);
 
-	test("a failed recreate of a worker stops the roll, and no other container gets a call", async () => {
+	test("a failed recreate of a worker stops the roll, runs the worker's previous image again, and no other container gets a call", async () => {
 		const { main, ci } = checkout();
 		bump(ci, "1.1.0");
+		// The roll's recreate fails; the rollback's recreate works.
 		const f = fakes({
 			newImage: true,
 			running: RUNNING3,
 			gets: [st(0, 0)],
-			upBy: { "worker-a": { code: 1, out: "container worker-a exited (1)" } },
+			upBy: {
+				"worker-a": { code: [1, 0], out: "container worker-a exited (1)" },
+			},
 		});
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
+		const why =
+			"the roll stopped before the canary: docker compose up --wait worker-a failed: container worker-a exited (1)";
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
@@ -2749,33 +2795,49 @@ describe("rolling restart", () => {
 			...IMAGE_ID_SVC("worker-a"),
 			HOLD,
 			UP_SVC("worker-a"),
+			// A failed health check may leave the new image running: worker-a
+			// gets its saved image back before its hold ends.
+			ROLLBACK_RECORD(CLOCK0, "running", why),
+			...ROLLBACK_SVC("worker-a"),
+			HEALTH,
+			ROLLBACK_RECORD(CLOCK0, "done", why),
+			FREE,
 		]);
 		expect(f.logs.join("\n")).toContain(
 			"stopped: docker compose up --wait worker-a failed: container worker-a exited (1)",
 		);
-		// The failed worker keeps no hold (it lapses on its own), and no undrain ran.
-		expect(f.drains.some((l) => l.includes("'DELETE'"))).toBe(false);
 	}, 60_000);
 
-	test("a worker that never answers its healthz stops the roll like a failed health check", async () => {
+	test("a worker that never answers its healthz stops the roll like a failed health check, and runs its previous image again", async () => {
 		const { main, ci } = checkout();
 		bump(ci, "1.1.0");
+		// 11 failed probes stop the roll; the rollback's probe answers.
 		const f = fakes({
 			newImage: true,
 			running: RUNNING3,
 			gets: [st(0, 0)],
-			health: 1,
+			health: [...Array<number>(11).fill(1), 0],
 		});
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
 		// 10 waits of 30 s fill the 5 min connected limit; the 11th probe stops the run.
-		expect(f.waits).toHaveLength(10);
-		expect(f.calls.slice(-11)).toEqual(Array(11).fill(HEALTH));
+		expect(f.waits).toEqual(Array(10).fill(30_000));
+		const why =
+			"the roll stopped before the canary: worker-a never answers http://worker-a:8787/healthz: HTTP 500";
+		expect(f.calls.slice(-19)).toEqual([
+			UP_SVC("worker-a"),
+			...Array(11).fill(HEALTH),
+			ROLLBACK_RECORD(clockAfter(f), "running", why),
+			...ROLLBACK_SVC("worker-a"),
+			HEALTH,
+			ROLLBACK_RECORD(clockAfter(f), "done", why),
+			FREE,
+		]);
 		expect(f.calls).not.toContain(UP);
 		expect(f.calls).not.toContain(UP_SVC("worker-b"));
+		expect(f.calls).not.toContain(CANARY);
 		expect(f.logs.join("\n")).toContain(
 			"stopped: worker-a never answers http://worker-a:8787/healthz: HTTP 500",
 		);
-		expect(f.drains.some((l) => l.includes("'DELETE'"))).toBe(false);
 	}, 60_000);
 
 	test("a board one version older keeps the whole-board flow", async () => {
@@ -2838,6 +2900,7 @@ describe("rolling restart", () => {
 			// Only the held worker-a gets its hold renewed in the canary poll.
 			HOLD,
 			CANARY_GET,
+			RM_ROLLBACK,
 			FREE,
 			...COMPARE_SVC("server"),
 			// The server step holds local for the restart window, reads the
@@ -3036,6 +3099,7 @@ describe("rolling restart", () => {
 			HOLD,
 			HOLD,
 			CANARY_GET,
+			RM_ROLLBACK,
 			FREE,
 			FREE,
 			...COMPARE_SVC("server"),
@@ -3105,7 +3169,7 @@ describe("rolling restart", () => {
 		expect(f.calls).toContain(UP_SVC("worker-a"));
 	}, 60_000);
 
-	test("a refused runner hold stops the roll before that worker rolls", async () => {
+	test("a refused runner hold stops the roll before that worker rolls, and the worker that rolled before runs its previous image again", async () => {
 		const { main, ci } = checkout();
 		bump(ci, "1.1.0");
 		const f = fakes({
@@ -3130,7 +3194,20 @@ describe("rolling restart", () => {
 			HEALTH,
 			...COMPARE_SVC("worker-b"),
 			HOLD,
-			// The stop ends the hold of the already rolled worker-a, with no canary.
+			// The stop rolls back the already rolled worker-a, which got no
+			// canary; its hold ends only after the rollback.
+			ROLLBACK_RECORD(
+				CLOCK0,
+				"running",
+				"the roll stopped before the canary: the board cannot hold worker-b: HTTP 404",
+			),
+			...ROLLBACK_SVC("worker-a"),
+			HEALTH,
+			ROLLBACK_RECORD(
+				CLOCK0,
+				"done",
+				"the roll stopped before the canary: the board cannot hold worker-b: HTTP 404",
+			),
 			FREE,
 		]);
 		expect(f.drains.filter((l) => l.includes("'DELETE'"))[0]).toContain(
@@ -3356,6 +3433,8 @@ describe("rolling restart", () => {
 			HOLD,
 			HOLD,
 			CANARY_GET,
+			// The board learns that the rollback runs before its first step.
+			ROLLBACK_RECORD(clockAfter(f), "running", "the canary failed"),
 			// Each worker gets its own saved image id back under the compose
 			// image name, recreates, and answers its healthz again.
 			...ROLLBACK_SVC("worker-a"),
@@ -3363,7 +3442,7 @@ describe("rolling restart", () => {
 			...ROLLBACK_SVC("worker-b"),
 			HEALTH,
 			// The board learns that every rollback succeeded.
-			ROLLBACK_RECORD({ ok: true, text: "" }),
+			ROLLBACK_RECORD(clockAfter(f), "done", "the canary failed"),
 			// Then the holds end; no server step, no deploy record, no prune.
 			FREE,
 			FREE,
@@ -3405,6 +3484,7 @@ describe("rolling restart", () => {
 			HOLD,
 			HOLD,
 			CANARY_GET,
+			RM_ROLLBACK,
 			FREE,
 			FREE,
 			...SERVER_STEP(main),
@@ -3487,12 +3567,15 @@ describe("rolling restart", () => {
 			HOLD,
 			HOLD,
 			CANARY_GET,
+			ROLLBACK_RECORD(clockAfter(f), "running", "the canary failed"),
 			...ROLLBACK_SVC("worker-a").slice(0, 2),
 			// The board learns that the rollback failed, with the stop text.
-			ROLLBACK_RECORD({
-				ok: false,
-				text: "the rollback of worker-a to sha256:0ld-worker-a failed: Error: No such image",
-			}),
+			ROLLBACK_RECORD(
+				clockAfter(f),
+				"failed",
+				"the canary failed",
+				"the rollback of worker-a to sha256:0ld-worker-a failed: Error: No such image",
+			),
 		]);
 		expect(f.logs.join("\n")).toContain(
 			"stopped: the rollback of worker-a to sha256:0ld-worker-a failed: Error: No such image",
@@ -3637,6 +3720,7 @@ describe("rolling restart", () => {
 			HOLD,
 			HOLD,
 			CANARY_GET,
+			RM_ROLLBACK,
 			// worker-a's hold ends only after the canary.
 			FREE,
 			FREE,
@@ -3706,11 +3790,20 @@ describe("rolling restart", () => {
 			HOLD,
 			HOLD,
 			CANARY_GET,
+			ROLLBACK_RECORD(
+				clockAfter(f),
+				"running",
+				"the board refused to renew the hold of worker-a: it may have taken turns on the untested image",
+			),
 			...ROLLBACK_SVC("worker-a"),
 			HEALTH,
 			...ROLLBACK_SVC("worker-b"),
 			HEALTH,
-			ROLLBACK_RECORD({ ok: true, text: "" }),
+			ROLLBACK_RECORD(
+				clockAfter(f),
+				"done",
+				"the board refused to renew the hold of worker-a: it may have taken turns on the untested image",
+			),
 			FREE,
 			FREE,
 		]);
@@ -3757,10 +3850,16 @@ describe("rolling restart", () => {
 			HOLD,
 			HOLD,
 			CANARY_GET,
+			ROLLBACK_RECORD(clockAfter(f), "running", "the canary failed"),
 			...ROLLBACK_SVC("worker-a"),
 			// The record names the failed step; worker-b never rolls back, and the
 			// holds lapse.
-			ROLLBACK_RECORD({ ok: false, text: text.slice(0, 500) }),
+			ROLLBACK_RECORD(
+				clockAfter(f),
+				"failed",
+				"the canary failed",
+				text.slice(0, 500),
+			),
 		]);
 		expect(f.logs.join("\n")).toContain(
 			`stopped: docker compose up --wait worker-a failed: ${out}`,
@@ -3768,7 +3867,7 @@ describe("rolling restart", () => {
 		expect(f.drains.some((l) => l.includes("'DELETE'"))).toBe(false);
 	}, 60_000);
 
-	test("a failed canary writes the ok rollback record after every rollback and before the holds end; a failed write only logs", async () => {
+	test("a failed canary writes the running rollback record before the first rollback and the done one after the last, before the holds end; a failed write only logs", async () => {
 		const { main, ci } = checkout();
 		bump(ci, "1.1.0");
 		const f = fakes({
@@ -3779,20 +3878,268 @@ describe("rolling restart", () => {
 			canaryRollbackWriteCode: 1,
 		});
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
-		// The ok record follows worker-b's rollback (its healthz probe is the
+		// The running record comes right after the last canary poll, before
+		// worker-a's rollback starts.
+		const running = f.calls.indexOf(
+			ROLLBACK_RECORD(clockAfter(f), "running", "the canary failed"),
+		);
+		expect(running).toBe(f.calls.lastIndexOf(CANARY_GET) + 1);
+		expect(f.calls[running + 1]).toBe(ROLLBACK_SVC("worker-a")[0]);
+		// The done record follows worker-b's rollback (its healthz probe is the
 		// last one) and comes before both holds end.
-		const record = f.calls.indexOf(ROLLBACK_RECORD({ ok: true, text: "" }));
+		const record = f.calls.indexOf(
+			ROLLBACK_RECORD(clockAfter(f), "done", "the canary failed"),
+		);
 		expect(record).toBeGreaterThan(
 			f.calls.lastIndexOf(ROLLBACK_SVC("worker-b")[2]),
 		);
 		expect(record).toBe(f.calls.lastIndexOf(HEALTH) + 1);
 		expect(f.calls.slice(record + 1)).toEqual([FREE, FREE]);
+		// Both failed writes only log, and the rollback goes on.
+		expect(
+			f.logs.filter(
+				(l) =>
+					l ===
+					"the canary-rollback record write failed: the board cannot show the rollback",
+			),
+		).toHaveLength(2);
 		const log = f.logs.join("\n");
 		expect(log).toContain(
-			"the canary-rollback record write failed: the board cannot show the rollback result",
-		);
-		expect(log).toContain(
 			"stopped: the canary failed: the rolled workers run their previous image again, and the server does not roll",
+		);
+	}, 60_000);
+
+	test("each canary failure writes the running and then the done rollback record with its own why, and the holds end after them", async () => {
+		const { main, ci } = checkout();
+		bump(ci, "1.1.0");
+		const idle = { newImage: true, running: RUNNING3, gets: [st(0, 0)] };
+		const cases: { options: FakeOptions; why: string }[] = [
+			{ options: { ...idle, canary: "fail" }, why: "the canary failed" },
+			{
+				options: { ...idle, canary: 500 },
+				why: "the board cannot start the canary: 500",
+			},
+			{
+				options: { ...idle, canary: "!fail" },
+				why: "the board cannot start the canary: TypeError: fetch failed",
+			},
+			{
+				options: { ...idle, canaryGets: ["!fail"] },
+				why: "the canary state cannot be read: HTTP 500",
+			},
+			{
+				options: {
+					...idle,
+					canaryGets: [JSON.stringify({ running: true, last: null })],
+				},
+				why: "the canary still runs after 20 min",
+			},
+			{
+				// The hold phase: the board refuses worker-a's renewals while
+				// worker-b waits two polls; the canary itself passes.
+				options: {
+					newImage: true,
+					running: RUNNING3,
+					gets: [st(0, 1), st(0, 1), st(0, 0)],
+					waitSince: String(Date.UTC(2026, 9, 16) - 7 * 60 * 60_000),
+					refuseRenew: "worker-a",
+				},
+				why: "the board refused to renew the hold of worker-a: it may have taken turns on the untested image",
+			},
+		];
+		for (const { options, why } of cases) {
+			const f = fakes(options);
+			expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
+			// The only record calls are the two writes (no rm): running before
+			// worker-a's rollback, done after worker-b's, then the holds end.
+			const records = f.calls.filter((l) =>
+				l.endsWith("/etc/ottr/canary-rollback"),
+			);
+			const running = ROLLBACK_RECORD(clockAfter(f), "running", why);
+			const done = ROLLBACK_RECORD(clockAfter(f), "done", why);
+			expect(records).toEqual([running, done]);
+			const at = f.calls.indexOf(running);
+			expect(f.calls.slice(at + 1, at + 2)).toEqual([
+				ROLLBACK_SVC("worker-a")[0],
+			]);
+			expect(f.calls.slice(-7)).toEqual([
+				...ROLLBACK_SVC("worker-b"),
+				HEALTH,
+				done,
+				FREE,
+				FREE,
+			]);
+			expect(f.calls).not.toContain(UP_SVC("server"));
+		}
+	}, 60_000);
+
+	test("a passed canary removes the rollback record before the holds end, a failed removal only logs, and a skipped canary removes nothing", async () => {
+		const { main, ci } = checkout();
+		bump(ci, "1.1.0");
+		const f = fakes({
+			newImage: true,
+			running: RUNNING3,
+			gets: [st(0, 0)],
+			canaryRollbackRmCode: 1,
+		});
+		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
+		expect(f.calls.slice(0, IDLE_ROLL.length + 7)).toEqual([
+			...IDLE_ROLL,
+			CANARY,
+			HOLD,
+			HOLD,
+			CANARY_GET,
+			RM_ROLLBACK,
+			FREE,
+			FREE,
+		]);
+		expect(f.logs).toContain(
+			"the canary-rollback record cannot be removed: its notice stays",
+		);
+		expect(f.logs.join("\n")).toContain("the stack runs main at");
+		// No canary route: nothing was tested, so an earlier notice stays.
+		const skip = fakes({
+			newImage: true,
+			running: RUNNING3,
+			gets: [st(0, 0)],
+			canary: 404,
+		});
+		expect(await updateImage(main, ["-f", "c.yml"], skip.deps)).toBe(0);
+		expect(
+			skip.calls.filter((l) => l.endsWith("/etc/ottr/canary-rollback")),
+		).toEqual([]);
+	}, 60_000);
+
+	test("a failed recreate of a later worker rolls back every rolled worker and the failed one, then ends the holds, with no canary", async () => {
+		const { main, ci } = checkout();
+		bump(ci, "1.1.0");
+		// worker-b's roll recreate fails; its rollback recreate works.
+		const f = fakes({
+			newImage: true,
+			running: RUNNING3,
+			gets: [st(0, 0)],
+			upBy: { "worker-b": { code: [1, 0] } },
+		});
+		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
+		const why =
+			"the roll stopped before the canary: docker compose up --wait worker-b failed: container worker-b is unhealthy";
+		expect(f.calls).toEqual([
+			...IDLE_ROLL.slice(0, -1),
+			ROLLBACK_RECORD(CLOCK0, "running", why),
+			// Each worker gets its own saved image id back: worker-a first, the
+			// stopped worker-b last.
+			...ROLLBACK_SVC("worker-a"),
+			HEALTH,
+			...ROLLBACK_SVC("worker-b"),
+			HEALTH,
+			ROLLBACK_RECORD(CLOCK0, "done", why),
+			FREE,
+			FREE,
+		]);
+		const deletes = f.drains.filter((l) => l.includes("'DELETE'"));
+		expect(deletes).toHaveLength(2);
+		expect(deletes[0]).toContain("worker-a");
+		expect(deletes[1]).toContain("worker-b");
+		expect(f.calls).not.toContain(CANARY);
+		expect(f.calls).not.toContain(UP_SVC("server"));
+		expect(f.logs.join("\n")).toContain(
+			"stopped: docker compose up --wait worker-b failed: container worker-b is unhealthy",
+		);
+	}, 60_000);
+
+	test("a later worker that never answers its healthz rolls back with every rolled worker, then the holds end, with no canary", async () => {
+		const { main, ci } = checkout();
+		bump(ci, "1.1.0");
+		// worker-a answers its first probe; worker-b fails its 11; the rollback
+		// probes answer.
+		const f = fakes({
+			newImage: true,
+			running: RUNNING3,
+			gets: [st(0, 0)],
+			health: [0, ...Array<number>(11).fill(1), 0],
+		});
+		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
+		const why =
+			"the roll stopped before the canary: worker-b never answers http://worker-b:8787/healthz: HTTP 500";
+		expect(f.calls).toEqual([
+			...IDLE_ROLL.slice(0, -1),
+			// worker-b's 11 failed probes; each 30 s pause renews worker-a's hold.
+			...Array.from({ length: 10 }, () => [HEALTH, HOLD]).flat(),
+			HEALTH,
+			ROLLBACK_RECORD(clockAfter(f), "running", why),
+			...ROLLBACK_SVC("worker-a"),
+			HEALTH,
+			...ROLLBACK_SVC("worker-b"),
+			HEALTH,
+			ROLLBACK_RECORD(clockAfter(f), "done", why),
+			FREE,
+			FREE,
+		]);
+		const deletes = f.drains.filter((l) => l.includes("'DELETE'"));
+		expect(deletes).toHaveLength(2);
+		expect(deletes[0]).toContain("worker-a");
+		expect(deletes[1]).toContain("worker-b");
+		expect(f.calls).not.toContain(CANARY);
+		expect(f.calls).not.toContain(UP_SVC("server"));
+	}, 60_000);
+
+	test("an image id read that fails for a later worker rolls back only the worker that rolled before", async () => {
+		const { main, ci } = checkout();
+		bump(ci, "1.1.0");
+		const f = fakes({
+			newImage: true,
+			running: RUNNING3,
+			gets: [st(0, 0)],
+			imageIdCodeBy: { "worker-b": 1 },
+		});
+		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
+		const why =
+			"the roll stopped before the canary: the image worker-b runs cannot be read, so it has no rollback target: Error: No such object";
+		expect(f.calls).toEqual([
+			...IDLE_ROLL.slice(0, -3),
+			// worker-b never got its hold or its recreate: only worker-a rolls back.
+			ROLLBACK_RECORD(CLOCK0, "running", why),
+			...ROLLBACK_SVC("worker-a"),
+			HEALTH,
+			ROLLBACK_RECORD(CLOCK0, "done", why),
+			FREE,
+		]);
+		const deletes = f.drains.filter((l) => l.includes("'DELETE'"));
+		expect(deletes).toHaveLength(1);
+		expect(deletes[0]).toContain("worker-a");
+	}, 60_000);
+
+	test("a failed rollback after a stopped roll writes the failed record with the stop text, a cleaned why cut to 500 characters, and ends no hold", async () => {
+		const { main, ci } = checkout();
+		bump(ci, "1.1.0");
+		// worker-b's failed recreate prints a single quote, control characters (a
+		// run of two becomes one space), and more than 500 characters.
+		const out = `it's\tbroken\r\n${"x".repeat(600)}`;
+		const f = fakes({
+			newImage: true,
+			running: RUNNING3,
+			gets: [st(0, 0)],
+			upBy: { "worker-b": { code: 1, out } },
+			tagCode: 1,
+		});
+		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
+		const stopLine = `the roll stopped before the canary: docker compose up --wait worker-b failed: its broken ${"x".repeat(600)}`;
+		const why = stopLine.slice(0, 500);
+		expect(f.calls).toEqual([
+			...IDLE_ROLL.slice(0, -1),
+			ROLLBACK_RECORD(CLOCK0, "running", why),
+			...ROLLBACK_SVC("worker-a").slice(0, 2),
+			// worker-a's tag fails: worker-b never rolls back, and the holds lapse.
+			ROLLBACK_RECORD(
+				CLOCK0,
+				"failed",
+				why,
+				"the rollback of worker-a to sha256:0ld-worker-a failed: Error: No such image",
+			),
+		]);
+		expect(f.drains.some((l) => l.includes("'DELETE'"))).toBe(false);
+		expect(f.logs.join("\n")).toContain(
+			"stopped: the rollback of worker-a to sha256:0ld-worker-a failed: Error: No such image",
 		);
 	}, 60_000);
 
@@ -4541,6 +4888,7 @@ describe("rolling restart", () => {
 			HOLD,
 			HOLD,
 			CANARY_GET,
+			RM_ROLLBACK,
 			FREE,
 			FREE,
 			...COMPARE_SVC("server"),
