@@ -14,25 +14,31 @@ asked "What is blocker 1 from earlier?", because the text lived only in the log.
 ## Measurement: which code path parked the five cards
 
 The five cards (ALAT-225, AGEN-192, VELV-308, ALAT-219, AGEN-113) belong to other
-projects. This turn can not read their stores or logs:
-`ls /workspace/alate/.tasks/tasks.db` (and the same for `agent-data`, `velvarr`) answers
-`Permission denied`, and the board token of a turn files cards only (`agentRefusal` in
-`src/app.ts` answers 403 to every read). So the record below maps each park text that
-the operator copied to the code path that writes it, at the build that was live after
-OTTR-1245 (`a1341a8e`, 2026-11-26) and OTTR-1265 (`37aed9a6`, 2026-11-27). The per-card
-assignment is an inference from the park text, not a read of the card log.
+projects, and a turn cannot read their logs (`Permission denied` on their `.tasks`
+folders, 403 for the turn's board token). The operator read the card logs on
+2026-11-30 and supplied the lines below verbatim.
 
-| Park text | Code path (build after OTTR-1265) | Can the live build write it? |
+| Card | Card log and park text (operator, verbatim) | Code path that parked it |
 |---|---|---|
-| "The work check failed twice: the work check did not account for earlier blocker N" | `parkFailedWorkCheck` in `src/turn.ts`, non-format branch, with the `workCheckAccountingError` message | No. After `37aed9a6` an accounting rejection always takes the format branch ("The work check failed after 3 attempts: ..."). This exact text comes from a server that ran a build older than `37aed9a6`. |
-| "The work check failed after 3 attempts: the work check did not account for earlier blocker N. The board re-ran it 2 times ..." | `parkFailedWorkCheck`, format branch (OTTR-1265) | Yes: the check model omits an earlier blocker in all three attempts. |
-| "The work check blocked the merge a third time" | the cap ask of `16b33261` (2026-10-30) | No. `b89e2e88` (2026-11-09) moved the cap to the fifth block: `WORK_CHECK_ASK_BLOCK` ("The work check blocked the merge 5 times"), `sendWorkCheckBack` cap branch. |
-| "The work-check loop is diverging" | `sendWorkCheckBack` divergence branch: `workCheckDiverged` is true when the counts did not drop over two send-backs, or when one bug class repeats in two consecutive checks (`repeatedBugClasses`) | Yes. The repeated-class clause fires on the second blocking check already, because the check tags every instance of a class and a partial fix keeps the class. |
+| ALAT-225 | Three times: "! work check attempt 1 failed: the work check did not account for earlier blocker 1", "! work check attempt 2 failed: ...", "- work check failed: the work check did not account for earlier blocker 1". Park: "The work check failed twice: the work check did not account for earlier blocker 1. Reply to re-run it, or cancel the card." | Accounting failure: `workCheckAccountingError` rejects the verdict, `parkFailedWorkCheck` parks (non-format "failed twice" branch). |
+| AGEN-192 | "- work check: sent back to the work agent (1 of 4)", "(2 of 4)", then "- work check: diverging loop parked (counts 1, 1, 1 did not drop)", later "(counts 1, 1, 1, 1 did not drop)". Park: "The work-check loop is diverging (blockers per check: 1, 1, 1) ..." | Divergence park, flat-count clause (`sendWorkCheckBack`, `workCheckDiverged` via `workCheckCountsDiverged`). |
+| VELV-308 | Twice "! work check attempt 1 failed: the work check did not account for earlier blocker 1", then "- work check: diverging loop parked (repeated bug class ...)" twice. Parks: "The work-check loop is diverging (blockers per check: 1, 9, 2, 1; repeated class: unaddressed-send-back)", later "The work check blocked the merge 5 times: ..." | Accounting failure (retried), then the divergence park, repeated-class clause (`repeatedBugClasses`), then the cap ask (`WORK_CHECK_ASK_BLOCK`). |
+| ALAT-219 | "- work check: diverging loop parked (counts 2, 1, 3, 5 did not drop)" and "- work check: diverging loop parked (repeated bug class ...)". Parks: "The work-check loop is diverging (blockers per check: 2, 1, 3, 5)", later "The work check blocked the merge 5 times: ..." | Divergence park, both clauses, then the cap ask. |
+| AGEN-113 | "sent back to the work agent (1 of 4)", "(3 of 4)", "(4 of 4)", then "- work check: diverging loop parked (repeated bug class ...)". Parks: "The work check blocked the merge 5 times: ...", later "The work-check loop is diverging (blockers per check: 7, 7, 3, 1, 2, 1, 1, 2)" | Cap ask after 4 send-backs, then the divergence park, repeated-class clause. |
 
-Result: with OTTR-1245 and OTTR-1265 live, three paths still park a card that has open
-blockers: the format park after an accounting rejection, the repeated-class or flat-count
-divergence park, and the cap park. This card replaces all three with an automatic
-send-back, up to the limit below.
+Result: two code paths parked these cards after OTTR-1245 and OTTR-1265 were live:
+
+- the earlier-blocker accounting failure (ALAT-225, VELV-308);
+- the diverging-loop park plus the "blocked the merge 5 times" cap question (AGEN-192,
+  VELV-308, ALAT-219, AGEN-113).
+
+Observation: the ALAT-225 and VELV-308 logs show two plain attempts and no
+`- work check format retry <n>/2` line, so the server that checked them ran without the
+OTTR-1265 retry path at that time. On the current code the same verdict takes the
+format retries and then the format park; this card replaces that park too.
+
+This card replaces each of these parks with an automatic send-back, up to the limit
+below.
 
 ## Behavior
 
