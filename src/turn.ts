@@ -2322,18 +2322,25 @@ export function createTurnLoop(
 		}
 		return null;
 	}
-	/** OTTR-1364: the check role's quota pick before the first check attempt: a chain fallback
+	/** OTTR-1364: the check role's quota pick before each check attempt: a chain fallback
 	 * to run the check on (logged), a hold built from the pick (no attempt runs; `failed` is
-	 * the check's failure text), or null to run the role's own model. The reactive fallback
-	 * above stays for a limit the report did not show. */
+	 * the check's failure text), or null to keep `current` (the attempt's selector; undefined
+	 * runs the role's own model). A chain entry this flow already ran (`tried`) is skipped,
+	 * so a provider that died while the report was silent is not picked again. The reactive
+	 * fallback above stays for a limit the report did not show. */
 	async function checkQuotaPick(
 		checkRole: string,
+		current: string | undefined,
+		tried: ReadonlySet<string>,
 		log: (line: string) => void | Promise<void>,
 	): Promise<
 		{ hold: UsageHold; failed: string } | { hold: null; model: string } | null
 	> {
 		const { primary, chain } = chainFor(checkRole);
-		const pick = await quotaPickFor(primary, chain);
+		const pick = await quotaPickFor(
+			current ?? primary,
+			chain.filter((m) => !tried.has(m)),
+		);
 		if (pick.hold)
 			return {
 				hold: reportedUsageHold(pick, checkRole),
@@ -5564,18 +5571,18 @@ export function createTurnLoop(
 		} catch (e) {
 			await log(`! prompt gate: skill list unreadable: ${errmsg(e)}`);
 		}
-		// OTTR-1364: the plan role's quota pick before the gate's model call; the retry
-		// below reuses it.
-		const selector = await promptGatePick(store, id, kind, live, log);
-		if (selector === false) return false;
 		// Model evaluation; one immediate retry on any failure.
-		// Hosted credit stop: the reads since the between-gates check awaited, so
-		// re-check right before the gate's model dispatch.
-		if (await creditBlockedRun(store, id, `${store.name}/${id}`, log))
-			return false;
 		let check: GateCheck | null = null;
 		let err: Error | null = null;
 		for (let attempt = 0; attempt < 2; attempt++) {
+			// OTTR-1364: the plan role's quota pick before each gate model call, the retry
+			// included: a limit reached during the first call holds the card (no park).
+			const selector = await promptGatePick(store, id, kind, live, log);
+			if (selector === false) return false;
+			// Hosted credit stop: the reads since the between-gates check awaited, so
+			// re-check right before each gate model dispatch.
+			if (await creditBlockedRun(store, id, `${store.name}/${id}`, log))
+				return false;
 			try {
 				check = await (ops.gateCheck ?? promptGateCheck)({
 					prompt: judged,
@@ -12472,19 +12479,27 @@ export function createTurnLoop(
 		let checkModel = built.checkModel;
 		let checkWarn = built.checkWarn;
 		const tried = new Set<string>();
-		// OTTR-1364: the check role's quota pick before the first attempt.
-		const pre = await checkQuotaPick(built.checkRole, st.log);
-		if (pre?.hold) {
-			hold = pre.hold;
-			checkFailed = pre.failed;
-			limitHit = true;
-		} else if (pre) {
-			selector = pre.model;
-			checkModel = pre.model;
-			checkWarn = checkModelWarning(st.result.model, pre.model);
-			tried.add(pre.model);
-		}
 		for (let attempt = 1; hold === null && attempt <= 2; attempt++) {
+			// OTTR-1364: the check role's quota pick before each attempt, the retry included:
+			// a limit the report shows after the first attempt moves the retry to the chain.
+			const pre = await checkQuotaPick(
+				built.checkRole,
+				selector,
+				tried,
+				st.log,
+			);
+			if (pre?.hold) {
+				hold = pre.hold;
+				checkFailed = pre.failed;
+				limitHit = true;
+				break;
+			}
+			if (pre) {
+				selector = pre.model;
+				checkModel = pre.model;
+				checkWarn = checkModelWarning(st.result.model, pre.model);
+				tried.add(pre.model);
+			}
 			const ran = await awaitCheckAttempt(
 				st,
 				built.input,
@@ -13240,18 +13255,6 @@ export function createTurnLoop(
 		let checkModel = roles.checkModel;
 		let warn = roles.warn;
 		const tried = new Set<string>();
-		// OTTR-1364: the check role's quota pick before the first attempt.
-		const pre = await checkQuotaPick(roles.checkRole, st.log);
-		if (pre?.hold) {
-			hold = pre.hold;
-			checkFailed = pre.failed;
-			limitHit = true;
-		} else if (pre) {
-			selector = pre.model;
-			checkModel = pre.model;
-			warn = checkWarnFields(st.result.model, pre.model);
-			tried.add(pre.model);
-		}
 		// The last failure's board validator message: the retry input's feedback. Set only
 		// from workAttemptOutcome's formatError (board-generated strings), so provider,
 		// diff, transcript, and verdict text never reach a retry input (OTTR-1265).
@@ -13263,6 +13266,27 @@ export function createTurnLoop(
 		// usage-limit fallback and the plain re-run never gain an attempt.
 		let maxAttempts = 2;
 		for (let attempt = 1; hold === null && attempt <= maxAttempts; attempt++) {
+			// OTTR-1364: the check role's quota pick before each attempt, the retries
+			// included: a limit the report shows after an attempt moves the next one to the
+			// chain, or holds the card when every candidate is at its limit.
+			const pre = await checkQuotaPick(
+				roles.checkRole,
+				selector,
+				tried,
+				st.log,
+			);
+			if (pre?.hold) {
+				hold = pre.hold;
+				checkFailed = pre.failed;
+				limitHit = true;
+				break;
+			}
+			if (pre) {
+				selector = pre.model;
+				checkModel = pre.model;
+				warn = checkWarnFields(st.result.model, pre.model);
+				tried.add(pre.model);
+			}
 			const ran = await awaitWorkCheckAttempt(
 				st,
 				feedback === null

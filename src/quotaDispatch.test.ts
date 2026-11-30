@@ -34,7 +34,7 @@ describe("dispatchChain", () => {
 		expect(dispatchChain("default", roles, chains)).toEqual({
 			key: "default",
 			primary: "zai/glm-5.3-flash:max",
-			chain: ["anthropic/opus"],
+			chain: ["zai/glm-5.3-flash:max", "anthropic/opus"],
 		});
 	});
 	test("a model key is its own primary; a missing role falls back to the default role", () => {
@@ -44,7 +44,7 @@ describe("dispatchChain", () => {
 		expect(dispatchChain("critic", roles, chains)).toEqual({
 			key: "critic",
 			primary: "zai/glm-5.3-flash:max",
-			chain: [],
+			chain: ["zai/glm-5.3-flash:max"],
 		});
 	});
 	test("turnChainKey: the card model, else default", () => {
@@ -192,14 +192,14 @@ describe("pickDispatchModel", () => {
 });
 
 describe("quotaWarnings", () => {
-	test("one warning per window at 80% or more below 100%, at the first seen reset", () => {
+	test("one warning per window at 80% or more, at the first seen reset", () => {
 		const seen = new Map<string, number>();
 		const first = quotaWarnings(
 			[
 				limit("zai", 85, NOW + 3_600_000),
 				limit("zai", 81, NOW + 3_600_000),
 				limit("anthropic", 79, NOW + 60_000),
-				limit("openai-codex", 100, NOW + 60_000),
+				limit("openai-codex", 50, NOW + 60_000),
 			],
 			NOW,
 			seen,
@@ -217,6 +217,13 @@ describe("quotaWarnings", () => {
 			quotaWarnings([limit("zai", 90, later + 7_200_000)], later, seen),
 		).toEqual([
 			"The zai 7d quota is at 80% or more. It resets at 2026-11-29 15:00 UTC. At the limit, new turns move to the role's fallback model.",
+		]);
+	});
+	test("a window first seen at its limit warns: it can jump from below 80% to 100%", () => {
+		expect(
+			quotaWarnings([limit("openai-codex", 100, NOW + 60_000)], NOW, new Map()),
+		).toEqual([
+			"The openai-codex 7d quota is at 80% or more. It resets at 2026-11-29 12:01 UTC. At the limit, new turns move to the role's fallback model.",
 		]);
 	});
 });

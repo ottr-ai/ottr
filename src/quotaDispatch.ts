@@ -15,7 +15,10 @@ export const turnChainKey = (cardModel: string | null): string =>
 	cardModel?.trim() || "default";
 
 /** The candidates for `key`: the role's selector, else the key itself when it is a model
- * selector, else the default role; the chain is `retry.fallbackChains[key]`. */
+ * selector, else the default role; the chain is that primary, then
+ * `retry.fallbackChains[key]`. The primary leads the chain so that a dispatch whose own
+ * primary differs (a resume on a saved fallback, a run that died on a fallback) can return
+ * to the role model; pickDispatchModel skips the entry that equals its own primary. */
 export function dispatchChain(
 	key: string,
 	roles: Readonly<Record<string, string | undefined>>,
@@ -23,7 +26,12 @@ export function dispatchChain(
 ): DispatchChain {
 	const primary =
 		roles[key] ?? (providerOf(key) !== null ? key : (roles.default ?? null));
-	return { key, primary, chain: chains[key] ?? [] };
+	const chain = chains[key] ?? [];
+	return {
+		key,
+		primary,
+		chain: primary === null ? chain : [primary, ...chain],
+	};
 }
 
 /** A blocked candidate: its provider's binding window and reset. */
@@ -96,8 +104,9 @@ export const fallbackReason = (pick: QuotaPick): string | null =>
 export const samePick = (a: QuotaPick, b: QuotaPick): boolean =>
 	a.hold === b.hold && (a.hold || b.hold || a.model === b.model);
 
-/** The bell warnings for blocking windows at 80% or more and below 100% with a future reset,
- * one per provider and window. `seen` keeps the reset first seen per window, so a rolling
+/** The bell warnings for blocking windows at 80% or more with a future reset, an exhausted
+ * window (100%) included: a refresh can see a window jump from below 80% to the limit. One
+ * per provider and window. `seen` keeps the reset first seen per window, so a rolling
  * reset does not make a new warning; an entry whose reset passed is dropped, and the next
  * window can warn again. Mutates `seen`. */
 export function quotaWarnings(
@@ -109,7 +118,7 @@ export function quotaWarnings(
 	const out: string[] = [];
 	const shown = new Set<string>();
 	for (const l of limits) {
-		if (l.usedPct < 80 || l.usedPct >= 100) continue;
+		if (l.usedPct < 80) continue;
 		if (l.resetsAt === null || l.resetsAt <= now) continue;
 		const name = l.window ?? l.label;
 		const key = `${l.provider}\u0000${name}`;

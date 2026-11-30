@@ -15609,6 +15609,155 @@ describe("review findings check", () => {
 			expect(after.holdRole).toBe("plan");
 			expect(after.gate?.parked ?? false).toBe(false);
 		});
+
+		test("OTTR-1364: a prompt gate retry re-checks the quota and holds the card when every plan entry reached its limit meanwhile", async () => {
+			const resetsAt = Date.now() + 3_600_000;
+			let rows: Row[] = [];
+			let calls = 0;
+			const { store, record, loop } = await setup({
+				commitsAhead: async () => 0,
+				modelRoles: gateRoles,
+				modelFallbacks: gateChains,
+				quota: async () => quotaOf(rows)(),
+				gateCheck: async () => {
+					calls++;
+					// Both plan candidates reach their limit during the first call.
+					rows = [
+						["fake", 100, resetsAt],
+						["other", 100, resetsAt + 600_000],
+					];
+					throw new Error("gateway status 429: quota exhausted");
+				},
+			});
+			const task = await store.createTask("clear work");
+			await loop.runTurn(store.name, task.id);
+
+			expect(calls).toBe(1);
+			expect(record.runs).toHaveLength(0);
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("queued");
+			expect(after.holdUntil).toBe(resetsAt);
+			expect(after.holdRole).toBe("plan");
+			expect(after.gate?.parked ?? false).toBe(false);
+		});
+
+		test("OTTR-1364: a worker resume on a saved fallback returns to the role model when the fallback is at its limit", async () => {
+			const resetsAt = Date.now() + 3_600_000;
+			const lent: (string | null)[] = [];
+			const { store, record, loop } = await setup({
+				commitsAhead: async () => 0,
+				workerTarget: { urls: ["http://worker-a:8787"] },
+				modelRoles: roles,
+				modelFallbacks: chains,
+				// The role model's provider recovered; the saved fallback is exhausted.
+				quota: quotaOf([
+					["fake", 10, resetsAt],
+					["other", 100, resetsAt],
+				]),
+				turnEnv: lentEnv(lent),
+			});
+			const task = await store.createTask("work please");
+			mkdirSync(store.sessionsDir, { recursive: true });
+			writeFileSync(
+				join(store.sessionsDir, "1_s-fallback.jsonl"),
+				`${JSON.stringify({ type: "model_change", model: "other/model" })}\n`,
+			);
+			await store.updateTask(task.id, {
+				sessionId: "s-fallback",
+				pendingPrompt: "go on",
+				pendingBy: "supervisor",
+			});
+			await loop.runTurn(store.name, task.id);
+
+			expect(record.runs).toHaveLength(1);
+			expect(record.runs[0]!.resumeId).toBe("s-fallback");
+			expect(record.runs[0]!.model).toBe("fake/glm");
+			expect(lent).toEqual(["fake/glm"]);
+			expect((await store.getTask(task.id))!.holdUntil).toBeNull();
+		});
+
+		test("OTTR-1364: a review check retry re-checks the quota and runs on the chain fallback", async () => {
+			const resetsAt = Date.now() + 3_600_000;
+			let rows: Row[] = [];
+			const record = baseRecord();
+			record.recorded = [finding("Bug A", 1)];
+			const { store, loop } = await setupWith(record, {
+				commitsAhead: async () => 0,
+				modelRoles: checkRoles,
+				modelFallbacks: () => ({ critic: ["openai/gpt-check"] }),
+				quota: async () => quotaOf(rows)(),
+				startRun: async (o) => {
+					record.runs.push(o);
+					await o.onSession?.("sess");
+					const n = record.runs.length;
+					// The first check attempt fails without a usage limit, and zai
+					// reaches its limit meanwhile.
+					if (n === 2) rows = [["zai", 100, resetsAt]];
+					const result =
+						n === 1
+							? runResult({
+									outcome: { status: "answered", summary: "review done" },
+									model: "anthropic/claude-opus-work",
+									recorded: record.recorded,
+								})
+							: n === 2
+								? runResult({ finalText: "not json" })
+								: runResult({
+										finalText: '[{"id":1,"keep":true,"reason":""}]',
+									});
+					return {
+						pid: 4242,
+						done: Promise.resolve(result),
+						kill: async () => {},
+					};
+				},
+			});
+			const review = await reviewCard(store);
+			await loop.runTurn(store.name, review.id);
+
+			expect(record.runs.map((r) => r.model)).toEqual([
+				null,
+				"zai/glm-check",
+				"openai/gpt-check",
+			]);
+			const after = (await store.getTask(review.id))!;
+			expect(after.state).not.toBe("needs_you");
+			expect(
+				(await store.listTasks()).filter((t) => t.followUpOf === review.id),
+			).toHaveLength(1);
+		});
+
+		test("OTTR-1364: a work check retry re-checks the quota and runs on the chain fallback", async () => {
+			const resetsAt = Date.now() + 3_600_000;
+			let rows: Row[] = [];
+			const record = baseRecord();
+			const inner = checkedRun(record, [
+				runResult({ exitCode: 1, stderrTail: "connection reset" }),
+				pass(),
+			]);
+			const { store, loop } = await workCheckSetup(record, {
+				modelFallbacks: () => ({ adversary: ["anthropic/claude-check"] }),
+				quota: async () => quotaOf(rows)(),
+				startRun: async (o) => {
+					// The first check attempt fails on transport, and the check
+					// provider reaches its limit meanwhile.
+					if (record.runs.length === 1)
+						rows = [["openai-codex", 100, resetsAt]];
+					return inner(o);
+				},
+			});
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+
+			expect(record.runs.map((r) => r.model)).toEqual([
+				null,
+				"openai-codex/gpt-5.5",
+				"anthropic/claude-check",
+			]);
+			const after = (await store.getTask(task.id))!;
+			expect(after.stage).toBe("merging");
+			expect(after.workCheckLog[0]!.outcome).toBe("pass");
+		});
 	});
 
 	test("the check holds a global cap slot while it runs", async () => {

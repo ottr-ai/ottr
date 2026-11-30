@@ -38,7 +38,11 @@ turn starts.
   (it has a provider part), else `roles.default`. A worker turn's primary is
   its execution model (`resolveExecModel`: card model, else the saved
   session model on a resume, else `roles.default`).
-- Chain: `retry.fallbackChains[key]`, else empty.
+- Chain: the role's own primary, then `retry.fallbackChains[key]`. The role
+  primary leads, so a dispatch whose primary differs (a worker resume on a
+  saved fallback session model, a run that died on a fallback) can return to
+  the role model when it has quota. The pick skips the entry that equals its
+  own primary.
 - Blocked: `usageReset(limits, selector, now)` is not null (a window of the
   provider is at 100% with a future reset). This is the test that the start
   gate, `providerBlocked`, and OTTR-1203 use today.
@@ -85,13 +89,15 @@ Each point runs the pick itself, right before it dispatches:
    silent report keeps today's hold (the reported reset, the reset named in the
    error, or the probe wait), so a provider that the report does not show as
    blocked is not retried in a loop.
-3. Check runs (review check, work check): the pick runs before the first
-   attempt on the check role's primary and chain. A fallback runs the check on
-   that selector. A hold holds the card without a check attempt. The reactive
+3. Check runs (review check, work check): the pick runs before each attempt,
+   the retries included, on the attempt's selector and the check role's chain
+   (minus the entries this check already ran). A fallback runs the attempt on
+   that selector. A hold holds the card without another attempt. The reactive
    fallback of OTTR-1203 stays for a limit that the report did not show.
-4. Prompt gate: the pick runs on the `plan` key before the gate's model call.
-   A fallback calls the gateway with that selector (the rest of the chain stays
-   the gateway's error fallback). A hold holds the card like the start gate.
+4. Prompt gate: the pick runs on the `plan` key before each gate model call,
+   the retry included. A fallback calls the gateway with that selector (the
+   rest of the chain stays the gateway's error fallback). A hold holds the card
+   like the start gate, also when the limit came during the first call.
 5. Retro: a retro turn is a local turn start (point 1).
 
 ### Hold role
@@ -119,7 +125,8 @@ drawer shows a "quota fallback" tag on the turn, with the reason as its title.
 ### 80% notice
 
 The board bell shows one warning for each blocking window (provider and window)
-at 80% or more and below 100% with a future reset:
+at 80% or more with a future reset. A window at 100% counts too, because a
+refresh can see a window jump from below 80% to the limit:
 
 `The <provider> <window> quota is at 80% or more. It resets at <YYYY-MM-DD HH:MM> UTC. At the limit, new turns move to the role's fallback model.`
 
