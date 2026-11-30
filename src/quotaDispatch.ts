@@ -34,11 +34,12 @@ export function dispatchChain(
 	};
 }
 
-/** A blocked candidate: its provider's binding window and reset. */
+/** A blocked candidate: its provider's binding window and reset. A null reset: a run stopped
+ * at the provider's usage limit while the report named no reset for it (OTTR-1371). */
 export interface BlockedEntry {
 	model: string;
 	provider: string;
-	resetsAt: number;
+	resetsAt: number | null;
 	window: string | null;
 }
 
@@ -63,7 +64,8 @@ export function pickDispatchModel(
 	chain: readonly string[],
 	now: number,
 ): QuotaPick {
-	const blockedAt = (model: string): BlockedEntry | null => {
+	type Known = BlockedEntry & { resetsAt: number };
+	const blockedAt = (model: string): Known | null => {
 		const r = usageReset(limits as QuotaLimit[], model, now);
 		return r === null ? null : { model, ...r };
 	};
@@ -84,6 +86,40 @@ export function pickDispatchModel(
 	};
 }
 
+/** OTTR-1371: the one immediate fallback after a run stopped at `stopped`'s usage limit — the
+ * pick a Resume makes when the report shows the stopped provider blocked: the first chain
+ * entry with a provider part on another provider that the report does not show blocked. A
+ * null report counts as quota left, because the stop itself is the evidence against the
+ * stopped provider. `fallback` names the stopped model, with the report's reset when it has
+ * one. Null: no such entry (the caller holds). */
+export function stopFallback(
+	limits: readonly QuotaLimit[] | null,
+	stopped: string,
+	chain: readonly string[],
+	now: number,
+): { hold: false; model: string; fallback: BlockedEntry } | null {
+	const provider = providerOf(stopped);
+	if (provider === null) return null;
+	const known = (limits ?? []) as QuotaLimit[];
+	for (const model of chain) {
+		const p = providerOf(model);
+		if (p === null || sameProvider(p, provider)) continue;
+		if (usageReset(known, model, now) !== null) continue;
+		const r = usageReset(known, stopped, now);
+		return {
+			hold: false,
+			model,
+			fallback: {
+				model: stopped,
+				provider,
+				resetsAt: r?.resetsAt ?? null,
+				window: r?.window ?? null,
+			},
+		};
+	}
+	return null;
+}
+
 /** True when two provider ids name one sign-in (a prefix family like google ->
  * google-antigravity counts as the same, as in forProvider). */
 export const sameProvider = (a: string | null, b: string | null): boolean =>
@@ -98,7 +134,9 @@ const utc = (ms: number): string =>
 export const fallbackReason = (pick: QuotaPick): string | null =>
 	pick.hold || pick.fallback === null
 		? null
-		: `fallback: ${pick.fallback.model} is at the ${pick.fallback.provider}${pick.fallback.window === null ? "" : ` ${pick.fallback.window}`} limit until ${utc(pick.fallback.resetsAt)} UTC`;
+		: pick.fallback.resetsAt === null
+			? `fallback: ${pick.fallback.model} stopped at the ${pick.fallback.provider} usage limit`
+			: `fallback: ${pick.fallback.model} is at the ${pick.fallback.provider}${pick.fallback.window === null ? "" : ` ${pick.fallback.window}`} limit until ${utc(pick.fallback.resetsAt)} UTC`;
 
 /** True when two picks dispatch the same way (same hold state and same model). */
 export const samePick = (a: QuotaPick, b: QuotaPick): boolean =>

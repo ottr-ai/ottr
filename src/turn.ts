@@ -138,6 +138,7 @@ import {
 	type QuotaPick,
 	samePick,
 	sameProvider,
+	stopFallback,
 	turnChainKey,
 } from "./quotaDispatch.ts";
 import type {
@@ -159,6 +160,7 @@ import {
 	hitUsageLimit,
 	MODEL_RESTORE,
 	OOM_KILL,
+	QUOTA_FALLBACK,
 	QUOTA_LIMIT,
 	rateLimitWaitMs,
 	rejectedReport,
@@ -1517,6 +1519,9 @@ type TurnStartPick = {
 	key: string;
 	primary: string | null;
 	chain: readonly string[];
+	/** OTTR-1371: the model the previous turn stopped on when its settle queued the one
+	 * immediate fallback (QUOTA_FALLBACK); null otherwise. */
+	stopped: string | null;
 	pick: QuotaPick;
 };
 
@@ -2301,17 +2306,24 @@ export function createTurnLoop(
 	}
 	/** OTTR-1364: the quota-aware pick of one dispatch point (pickDispatchModel over the
 	 * board's trusted report): the primary, a chain fallback, or a hold. An unknown report
-	 * runs the primary. */
+	 * runs the primary. OTTR-1371: when the previous turn stopped at `stopped`'s usage limit
+	 * and the primary is on that provider, the stop's immediate fallback (stopFallback) runs
+	 * instead, when the chain has one. */
 	async function quotaPickFor(
 		primary: string | null,
 		chain: readonly string[],
+		stopped: string | null = null,
 	): Promise<QuotaPick> {
-		return pickDispatchModel(
-			await knownQuotaLimits(),
-			primary,
-			chain,
-			Date.now(),
-		);
+		const limits = await knownQuotaLimits();
+		const now = Date.now();
+		if (
+			stopped !== null &&
+			sameProvider(providerOf(primary), providerOf(stopped))
+		) {
+			const fb = stopFallback(limits, stopped, chain, now);
+			if (fb !== null) return fb;
+		}
+		return pickDispatchModel(limits, primary, chain, now);
 	}
 	/** OTTR-1364: the dispatch candidates of chain key `key` over the board's model roles and
 	 * fallback chains. */
@@ -6966,11 +6978,10 @@ export function createTurnLoop(
 	): Promise<TurnStartPick | null> {
 		const { key, chain } = chainFor(turnChainKey(live.model));
 		const fallbackDefault = (ops.modelRoles ?? modelRoles)().default ?? null;
+		const last = (await store.listTurns(id)).at(-1);
 		const restored =
 			worker === null && !live.model?.trim() && plan.resumeId !== null
-				? (await store.listTurns(id))
-						.at(-1)
-						?.error?.startsWith(MODEL_RESTORE) === true
+				? last?.error?.startsWith(MODEL_RESTORE) === true
 					? null
 					: sessionModel(store.sessionsDir, plan.resumeId)
 				: null;
@@ -6978,7 +6989,12 @@ export function createTurnLoop(
 			worker !== null
 				? execModel
 				: live.model?.trim() || restored || fallbackDefault;
-		const pick = await quotaPickFor(primary, chain);
+		// OTTR-1371: the previous turn's settle queued the stop's one immediate fallback.
+		const stopped =
+			last?.error?.startsWith(QUOTA_FALLBACK) === true
+				? (last.model ?? null)
+				: null;
+		const pick = await quotaPickFor(primary, chain, stopped);
 		if (pick.hold && !userOverridesHold(live)) {
 			// A credit stop that landed during the quota await owns the card over a hold.
 			if (!(await creditBlocked()))
@@ -6987,7 +7003,7 @@ export function createTurnLoop(
 		}
 		if (!pick.hold && pick.fallback !== null)
 			await log(`- model ${pick.model}: ${fallbackReason(pick)}`);
-		return { key, primary, chain, pick };
+		return { key, primary, chain, stopped, pick };
 	}
 
 	/** The queued write of a start usage hold, shared by the turn start's early pick, its late
@@ -7049,7 +7065,7 @@ export function createTurnLoop(
 		log: (line: string) => void | Promise<void>,
 	): Promise<boolean> {
 		const userOverride = userOverridesHold(live);
-		const late = await quotaPickFor(early.primary, early.chain);
+		const late = await quotaPickFor(early.primary, early.chain, early.stopped);
 		if (await creditBlocked()) return true;
 		if (userOverride)
 			await log(
@@ -9971,15 +9987,17 @@ export function createTurnLoop(
 	}
 
 	/** A run the provider stopped at its usage limit continues automatically (classify's
-	 * queued continue): stamp the hold so the continue fires later instead of against the
-	 * still-exhausted provider. The hold time is the provider's reported reset, else the
-	 * error's own reset time when it names a zone, else a probe wait that grows with the
-	 * card's consecutive usage holds up to 6 h (OTTR-880): the report may only lag, and a
-	 * retry that never waits would spin or park. OTTR-1364: when the report shows the
-	 * provider blocked and the turn's chain has an entry with quota on another provider, no
-	 * hold: the continue stays queued, and the next start picks the fallback. When the whole
-	 * chain is blocked, the hold runs to the earliest reset over it. The hold records the
-	 * chain key (holdRole). */
+	 * queued continue). OTTR-1371: each stop gets one immediate fallback: when the turn's
+	 * chain has an entry on another provider that the report does not show blocked
+	 * (stopFallback), no hold, and the notice names that model; the next start reads the
+	 * notice from this turn row and runs the fallback. Otherwise — no such entry, or this
+	 * run was that fallback turn (the previous turn row carries the notice) — stamp the hold
+	 * so the continue fires later instead of against the still-exhausted provider. The hold
+	 * time is the earliest reported reset over the run's provider, the earlier stop's
+	 * provider, and a fully blocked chain (OTTR-1364; the hold records the chain key,
+	 * holdRole), else the error's own reset time when it names a zone, else a probe wait
+	 * that grows with the card's consecutive usage holds up to 6 h (OTTR-880): the report
+	 * may only lag, and a retry that never waits would spin or park. */
 	async function stampUsageHold(st: TurnSettle, next: Next): Promise<Next> {
 		if (
 			!(
@@ -9991,26 +10009,37 @@ export function createTurnLoop(
 			return next;
 		const model = st.result.model ?? st.route.runModel ?? null;
 		const key = turnChainKey(st.task.model);
-		let hit = await usageResetFor(model);
-		if (hit !== null) {
-			const limits = await knownQuotaLimits();
-			const pick =
-				limits === null
-					? null
-					: pickDispatchModel(limits, model, chainFor(key).chain, Date.now());
-			if (pick?.hold) hit = pick;
-			else if (
-				pick !== null &&
-				!pick.hold &&
-				pick.model !== null &&
-				!sameProvider(providerOf(pick.model), hit.provider)
-			) {
+		const { chain } = chainFor(key);
+		const limits = await knownQuotaLimits();
+		const prior = (await st.store.listTurns(st.id))
+			.filter((t) => t.id !== st.dispatch.turn.id)
+			.at(-1);
+		// This run was the stop's one immediate fallback: hold, never a second fallback.
+		const fallbackStopped = prior?.error?.startsWith(QUOTA_FALLBACK) === true;
+		const earlierStop = fallbackStopped ? (prior?.model ?? null) : null;
+		if (!fallbackStopped && model !== null) {
+			const fb = stopFallback(limits, model, chain, Date.now());
+			if (fb !== null) {
 				await st.log(
-					`- ${hit.provider} is at its limit; the next turn runs on ${pick.model}`,
+					`- ${fb.fallback.provider} stopped the run at its usage limit; the next turn runs on ${fb.model} now`,
 				);
-				return next;
+				return {
+					...next,
+					needsReason: `${QUOTA_FALLBACK} ${fb.model}. Cancel to stop it instead.`,
+				};
 			}
 		}
+		let hit = await usageResetFor(model);
+		if (hit !== null && limits !== null) {
+			const pick = pickDispatchModel(limits, model, chain, Date.now());
+			if (pick.hold) hit = pick;
+		}
+		const first =
+			earlierStop === null || limits === null
+				? null
+				: usageReset(limits, earlierStop, Date.now());
+		if (first !== null && (hit === null || first.resetsAt < hit.resetsAt))
+			hit = first;
 		const attempts = st.task.holdAttempts + 1;
 		if (hit !== null) {
 			const at = new Date(hit.resetsAt)

@@ -457,6 +457,10 @@ export const MODEL_RESTORE = "This board cannot load the session's model";
 /** Opens the usage-limit continue reason; classify matches it in the previous turn's error. */
 export const QUOTA_LIMIT = "The run stopped at the provider's usage limit";
 
+/** Opens the immediate-fallback notice of a usage-limit stop (OTTR-1371); the next turn start
+ * and the next stop's settle match it in the previous turn row's error. */
+export const QUOTA_FALLBACK = `${QUOTA_LIMIT} - the board continues the task now on the fallback model`;
+
 /** Opens the worker OOM kill reason; classify matches it in the previous turn's error, and
  * the settle log in turn.ts matches it to add the worker name. */
 export const OOM_KILL = "The worker ran out of memory (OOM kill";

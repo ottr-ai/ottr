@@ -5,6 +5,11 @@ itself, also when the quota report shows no exhausted window.
 
 ## Behavior
 
+OTTR-1371: before any hold, a turn run gets one immediate fallback turn on
+another provider of its role's chain (docs/specs/quota-aware-dispatch.md,
+dispatch point 2). The hold below applies when the chain has no such entry,
+or when that fallback turn stops at a usage limit too.
+
 The settle of a run that `hitUsageLimit` matches stamps a hold on the queued
 card. The hold time comes from the first source that applies:
 

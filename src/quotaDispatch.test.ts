@@ -5,6 +5,7 @@ import {
 	fallbackReason,
 	pickDispatchModel,
 	quotaWarnings,
+	stopFallback,
 	turnChainKey,
 } from "./quotaDispatch.ts";
 import type { QuotaLimit } from "./types.ts";
@@ -188,6 +189,48 @@ describe("pickDispatchModel", () => {
 			numRuns: 200,
 			examples: [[[], "bare", []]],
 		});
+	});
+});
+
+// OTTR-1371: the one immediate fallback after a usage-limit stop.
+describe("stopFallback", () => {
+	test("a stop runs the first entry on another provider, also with a silent or absent report", () => {
+		const chain = ["zai/glm", "zai/glm-flash", "anthropic/opus", "openai/gpt"];
+		for (const ls of [null, [limit("zai", 40, NOW + 60_000)]]) {
+			const fb = stopFallback(ls, "zai/glm", chain, NOW);
+			expect(fb?.model).toBe("anthropic/opus");
+			expect(fb?.fallback).toEqual({
+				model: "zai/glm",
+				provider: "zai",
+				resetsAt: null,
+				window: null,
+			});
+			expect(fallbackReason(fb!)).toBe(
+				"fallback: zai/glm stopped at the zai usage limit",
+			);
+		}
+		// A blocked entry is skipped, and the report's reset for the stop is kept.
+		const ls = [
+			limit("zai", 100, NOW + 60_000),
+			limit("anthropic", 100, NOW + 120_000),
+		];
+		const fb = stopFallback(ls, "zai/glm", chain, NOW);
+		expect(fb?.model).toBe("openai/gpt");
+		expect(fb?.fallback.resetsAt).toBe(NOW + 60_000);
+		expect(fb?.fallback.window).toBe("7d");
+	});
+
+	test("no entry on another provider with quota gives null", () => {
+		expect(stopFallback(null, "zai/glm", ["zai/glm", "bare"], NOW)).toBeNull();
+		expect(
+			stopFallback(
+				[limit("anthropic", 100, NOW + 60_000)],
+				"zai/glm",
+				["anthropic/opus"],
+				NOW,
+			),
+		).toBeNull();
+		expect(stopFallback(null, "bare", ["anthropic/opus"], NOW)).toBeNull();
 	});
 });
 

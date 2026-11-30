@@ -87,12 +87,28 @@ Each point runs the pick itself, right before it dispatches:
      otherwise, so that the next tick routes it again.
    - A queued user message still overrides a hold (the hold text promises
      it). It does not override a fallback: the turn runs on the fallback.
-2. Turn settle (`stampUsageHold`): a run that died at the usage limit while
-   the report shows its provider blocked and a chain entry with quota stamps no
-   hold. The continue stays queued, and the next start picks the fallback. A
-   silent report keeps today's hold (the reported reset, the reset named in the
-   error, or the probe wait), so a provider that the report does not show as
-   blocked is not retried in a loop.
+2. Turn settle (`stampUsageHold`), changed by OTTR-1371: a run that died at
+   the usage limit gets one immediate fallback for each stop. The settle
+   counts the stopped provider as blocked and takes the first chain entry on
+   another provider that the report does not show blocked
+   (`stopFallback`, src/quotaDispatch.ts). This is the pick that a Resume
+   steer makes when the report shows the provider blocked. A silent or
+   absent report counts as quota left for the other entry: the stop itself
+   is the evidence against the stopped provider. The settle stamps no hold,
+   the continue stays queued, and the card notice names the fallback model:
+   `The run stopped at the provider's usage limit - the board continues the
+   task now on the fallback model <model>. Cancel to stop it instead.`
+   The next turn start reads that notice from the previous turn row
+   (`turns.error`) and counts the provider of that turn's model as blocked
+   in the early pick and in the late re-check. The turn row records
+   `fallback: <model> stopped at the <provider> usage limit` when the report
+   names no reset for it.
+   When the chain has no such entry, or when the previous turn row already
+   carries the fallback notice (the fallback turn stopped too), the settle
+   stamps today's hold: the earliest reset over the run's provider, the
+   provider of the earlier stop, and a fully blocked chain, else the reset
+   named in the error, else the probe wait. The provider is never retried in
+   a loop: each stop gets at most one fallback turn.
 3. Check runs (review check, work check): the pick runs before each attempt,
    the retries included, on the attempt's selector and the check role's chain
    (minus the entries this check already ran). A fallback runs the attempt on
@@ -177,8 +193,9 @@ the next window can warn again. The text is not in src/prompts.ts.
   pure and has no quota input. A release write at the refresh gives the same
   result with a smaller change.
 - Remember providers that died at the limit in memory: it covers a silent
-  report, but it is lost at restart and adds shared state. Rejected for now.
-  A silent report keeps today's probe hold.
+  report, but it is lost at restart and adds shared state. Rejected.
+  OTTR-1371 reads the stop from the previous turn row instead, which persists
+  and names the stopped model. It needs no new column.
 - Run the pick only in the late gate: a worker turn's token is lent for the
   execution model before that gate, so a late switch lends the wrong token.
 
