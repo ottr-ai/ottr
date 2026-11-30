@@ -163,7 +163,10 @@ file`.
 
 A card's turn must be able to run every check its acceptance names. The
 board refuses a prompt whose acceptance section names a path under another
-project's checkout or task data dir, unless a gate on the list covers it.
+project's checkout or task data dir. No wording on the line covers such a
+path: an agent-data card cites the stored `sync_gate` record instead, for
+example `the sync_gate gate "sync-projects" project "ottr" record shows
+code 0`.
 
 - Acceptance section: the OTTR-850 grammar (`#`-`###### Acceptance`
   heading or a bold `**Acceptance**` line, up to the next heading). One
@@ -177,23 +180,18 @@ project's checkout or task data dir, unless a gate on the list covers it.
   `/workspace/agent-data/../ottr/AGENTS.md` counts as a path in the ottr
   checkout. A path is foreign when it equals a foreign root or starts
   with that root plus `/`.
-- Covered: `T` is `agent-data`, a gate on the list reads the path, and
-  the same line names that gate's call. The words outside the path
-  tokens must name these items:
-  - `alate` checkout root or `sync.mjs` in it: `sync_gate` (gate `sync`
-    runs sync.mjs);
-  - `AGENTS.md` at the `ottr` checkout root: `sync_gate` and
-    `agent-data-sync`, or `sync_gate`, `sync-projects` and `ottr`;
-  - another file below another project's checkout: `sync_gate`,
-    `sync-projects` and the project name `<P>`.
-- Not covered, with any words on the line: another project's checkout
-  root (for example a command that runs in `/workspace/ottr`), an alate
-  file other than `sync.mjs`, a task data dir, and any foreign path on a
-  card whose target is not `agent-data`. No gate runs a command in a
-  checkout or reads task data.
-- The refusal text names the gate call to add, or, when no gate covers
-  the path, says: file that check as a card in project `<P>` with
-  `create_task`.
+- Every foreign path refuses, whatever else the line names.
+- The refusal text gives the fix:
+  - On an agent-data card, for a path that a gate reads, it names the
+    gate record to cite without the path:
+    - the `alate` checkout root or `sync.mjs` in it: gate `sync`;
+    - `AGENTS.md` at the `ottr` checkout root: gate `agent-data-sync`;
+    - another file below another project's checkout: gate
+      `sync-projects` with project `<P>`.
+  - For every other foreign path (a checkout root, an alate file other
+    than `sync.mjs`, a task data dir, or any foreign path on a card whose
+    target is not `agent-data`): no gate covers it; file that check as a
+    card in project `<P>` with `create_task`.
 - Paths that apply the refusal:
   - `POST /api/projects/:project/tasks` (create_task and the New task
     form): HTTP 400 with the refusal text. The extension shows it to the
@@ -208,6 +206,23 @@ project's checkout or task data dir, unless a gate on the list covers it.
     checks it against that project. `fileRetroProposal` (src/turn.ts)
     applies the same check to every proposal as a backstop and drops a
     refused proposal with a log line.
+
+### Moved to OTTR-1386
+
+The operator moved one part to card OTTR-1386 on 2026-11-30, after five
+pre-merge send-backs that did not converge (blockers per check: 1, 2, 1,
+2, 3):
+
+- The coverage exemption: a foreign path passed when the same acceptance
+  line named the gate that reads it.
+
+All five attempts shared one premise: the words on an acceptance line can
+prove that the line's check is only what a gate records. The blockers
+disproved it. One line can name a gate and also run another command on
+the same path, for example `Run sync_gate gate "sync-projects" project
+"ottr" and bun test --timeout=20000 in /workspace/ottr/src`. OTTR-1386
+holds the blocker texts and decides if a structured form, not free text,
+is needed.
 
 ## Prompt wording (approved by the operator on 2026-11-30)
 
@@ -237,16 +252,15 @@ only when the project is `agent-data`:
   the old main. The board runs the post-merge check instead.
 - Read access for the agent-data uid to the alate or ottr checkout:
   rejected (out of scope; it weakens OTTR-994).
-- Refuse every foreign path, also on agent-data cards that name
-  `sync_gate`: rejected. The gate runs the check, so the card can pass.
+- Let an agent-data acceptance line name a foreign path when it also
+  names the gate that reads it: moved to OTTR-1386 (section "Moved to
+  OTTR-1386"). Free text cannot prove coverage.
 
 ## Risks
 
-- A line that names `sync_gate`, `sync-projects` and the project covers
-  any file below that project's checkout, also a file that the data repo
-  does not map. The gate record then shows the file as missing, so the
-  result stays honest. A command that runs in a subdirectory of a
-  checkout on such a line also passes the filing check.
+- An agent-data card that wants a check on another project's file must
+  cite the gate record, not the path. This is stricter than the earlier
+  design. OTTR-1386 decides if a structured exemption is needed.
 - Relative paths (`../alate`) and `~` paths are not detected. The retro
   cases named absolute paths.
 - The refusal also applies to the operator's New task form. The operator

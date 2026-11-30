@@ -117,13 +117,14 @@ function owningRoot(path: string, roots: ProjectRoots): RootHit | null {
 	return best;
 }
 
-// The gate on the list that reads this foreign path, or null when none does. Only an
-// agent-data card has gates, and no gate reads a task data dir or runs a command in a
-// checkout:
+// The gate on the list whose record answers a check on this foreign path, or null when
+// none does. Only an agent-data card has gates, and no gate reads a task data dir or
+// runs a command in a checkout:
 // - "sync" runs the alate checkout's sync.mjs;
 // - "agent-data-sync" reads the ottr checkout's AGENTS.md;
-// - "sync-projects" with a project reads one file below that project's checkout.
-function coveringGate(
+// - "sync-projects" with a project reads the files below that project's checkout.
+// The gate only shapes the refusal's hint: a foreign path always refuses.
+function hintGate(
 	path: string,
 	hit: RootHit,
 	target: string,
@@ -136,53 +137,27 @@ function coveringGate(
 	return path === hit.root ? null : "sync-projects";
 }
 
-// True when the line's words outside its path tokens name `word` whole: a project
-// name inside the checked path itself never counts as naming the gate's project.
-function namesWord(words: string, word: string): boolean {
-	const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	return new RegExp(`(^|[^A-Za-z0-9._-])${escaped}([^A-Za-z0-9._-]|$)`).test(
-		words,
-	);
-}
-
-// True when the line names the covering gate's call: sync_gate, the gate (for
-// agent-data-sync and sync-projects) and, for sync-projects, the project. A bare
-// sync_gate on a line that also runs a command elsewhere covers nothing.
-function lineCovers(
-	line: string,
-	gate: CoveringGate,
-	project: string,
-): boolean {
-	const words = line.replace(PATH_TOKEN, " ");
-	if (!namesWord(words, "sync_gate")) return false;
-	if (gate === "sync") return true;
-	if (gate === "agent-data-sync")
-		return (
-			namesWord(words, "agent-data-sync") ||
-			(namesWord(words, "sync-projects") && namesWord(words, project))
-		);
-	return namesWord(words, "sync-projects") && namesWord(words, project);
-}
-
-// The fix for one foreign path: the gate call that runs the check on the board, or the
-// card to file in the owning project when no gate covers it.
+// The fix for one foreign path: the sync_gate record to cite instead of the path, or the
+// card to file in the owning project when no gate answers the check.
 function reachFix(hit: RootHit, gate: CoveringGate | null): string {
 	const p = hit.project;
-	const onLine = "on that Acceptance line: the board runs the check.";
 	if (gate === null)
 		return `No gate covers it: file that check as a card in project ${p} with create_task (project "${p}").`;
-	if (gate === "sync") return `Name sync_gate (gate "sync") ${onLine}`;
-	if (gate === "agent-data-sync")
-		return `Name sync_gate with gate "agent-data-sync" ${onLine}`;
-	return `Name sync_gate with gate "sync-projects" and project "${p}" ${onLine}`;
+	const call =
+		gate === "sync"
+			? 'gate "sync"'
+			: gate === "agent-data-sync"
+				? 'gate "agent-data-sync"'
+				: `gate "sync-projects" project "${p}"`;
+	return `Write the check without the path, as the stored sync_gate record: for example "the sync_gate ${call} record shows code 0".`;
 }
 
 /** The refusal for the first acceptance path the target project's card cannot reach, or
- * null when every path is reachable. Paths compare after `.`/`..` resolution. A path is
- * foreign when another project's root holds it. A foreign path passes only when a gate
- * on the list reads it (coveringGate) and the same line names that gate's call
- * (lineCovers). The text is plain sentences; callers add their own prefix and retry
- * hint. */
+ * null when every path is reachable. Paths compare after `.`/`..` resolution. Every
+ * foreign path (another project's root holds it) refuses, whatever else the line says:
+ * line text cannot prove that its check is only what a gate records (OTTR-1362
+ * send-backs 1-5), so a card cites the gate record instead of the path. The text is
+ * plain sentences; callers add their own prefix and retry hint. */
 export function acceptanceReachError(
 	prompt: string,
 	target: string,
@@ -194,11 +169,9 @@ export function acceptanceReachError(
 			const path = normalizeAbsolute(written);
 			const hit = owningRoot(path, roots);
 			if (hit === null || hit.project === target) continue;
-			const gate = coveringGate(path, hit, target);
-			if (gate !== null && lineCovers(line, gate, hit.project)) continue;
 			const where = hit.dataDir ? "task data dir" : "checkout";
 			const shown = written === path ? path : `${written} (${path})`;
-			return `The Acceptance section names ${shown}, which is in the ${where} of project ${hit.project}. The turn of a card in project ${target} cannot read that path. ${reachFix(hit, gate)}`;
+			return `The Acceptance section names ${shown}, which is in the ${where} of project ${hit.project}. The turn of a card in project ${target} cannot read that path. ${reachFix(hit, hintGate(path, hit, target))}`;
 		}
 	}
 	return null;

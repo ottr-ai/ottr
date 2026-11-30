@@ -65,7 +65,7 @@ describe("acceptanceLines", () => {
 });
 
 describe("acceptanceReachError", () => {
-	test("names gate sync for the alate checkout on an agent-data card", () => {
+	test("hints gate sync for the alate checkout on an agent-data card", () => {
 		expect(
 			acceptanceReachError(
 				withAcceptance("`node /workspace/alate/sync.mjs` passes."),
@@ -73,23 +73,21 @@ describe("acceptanceReachError", () => {
 				roots,
 			),
 		).toBe(
-			'The Acceptance section names /workspace/alate/sync.mjs, which is in the checkout of project alate. The turn of a card in project agent-data cannot read that path. Name sync_gate (gate "sync") on that Acceptance line: the board runs the check.',
+			'The Acceptance section names /workspace/alate/sync.mjs, which is in the checkout of project alate. The turn of a card in project agent-data cannot read that path. Write the check without the path, as the stored sync_gate record: for example "the sync_gate gate "sync" record shows code 0".',
 		);
 	});
 
-	test("names gate agent-data-sync for AGENTS.md at the ottr checkout root", () => {
+	test("hints gate agent-data-sync for AGENTS.md at the ottr checkout root", () => {
 		expect(
 			acceptanceReachError(
 				withAcceptance("/workspace/ottr/AGENTS.md matches the source."),
 				"agent-data",
 				roots,
 			),
-		).toContain(
-			'Name sync_gate with gate "agent-data-sync" on that Acceptance line',
-		);
+		).toContain('"the sync_gate gate "agent-data-sync" record shows code 0"');
 	});
 
-	test("names gate sync-projects with the project for another checkout file", () => {
+	test("hints gate sync-projects with the project for another checkout file", () => {
 		const error = acceptanceReachError(
 			withAcceptance("sha256sum (/workspace/ottr/docs/x.md) matches"),
 			"agent-data",
@@ -99,7 +97,7 @@ describe("acceptanceReachError", () => {
 			"names /workspace/ottr/docs/x.md, which is in the checkout of project ottr.",
 		);
 		expect(error).toContain(
-			'Name sync_gate with gate "sync-projects" and project "ottr" on that Acceptance line',
+			'"the sync_gate gate "sync-projects" project "ottr" record shows code 0"',
 		);
 	});
 
@@ -130,21 +128,27 @@ describe("acceptanceReachError", () => {
 		);
 	});
 
-	test("sync_gate on the same line covers an agent-data card; on another line it does not", () => {
+	test("a foreign path refuses whatever the line names; the gate record without the path passes", () => {
+		// Line text cannot prove its check is only what a gate records (OTTR-1362
+		// send-backs 1-5), so no wording on the line covers a foreign path.
+		for (const line of [
+			'sync_gate gate "sync" runs /workspace/alate/sync.mjs',
+			"Run sync_gate and run bun test --timeout=20000 in /workspace/ottr",
+			'Run sync_gate gate "sync-projects" project "ottr" and bun test --timeout=20000 in /workspace/ottr/src',
+			'sync_gate gate "agent-data-sync": /workspace/ottr/AGENTS.md matches',
+		])
+			expect(
+				acceptanceReachError(withAcceptance(line), "agent-data", roots),
+			).toContain("cannot read that path");
 		expect(
 			acceptanceReachError(
-				withAcceptance('sync_gate gate "sync" runs /workspace/alate/sync.mjs'),
+				withAcceptance(
+					'the sync_gate gate "sync-projects" project "ottr" record shows code 0',
+				),
 				"agent-data",
 				roots,
 			),
 		).toBeNull();
-		expect(
-			acceptanceReachError(
-				"x\n\n## Acceptance\n- call sync_gate\n- /workspace/alate is clean",
-				"agent-data",
-				roots,
-			),
-		).toContain("names /workspace/alate,");
 	});
 
 	test("own-project paths, unregistered paths and paths outside the section pass", () => {
@@ -178,8 +182,7 @@ describe("acceptanceReachError", () => {
 		).toBeNull();
 	});
 
-	test("a bare sync_gate covers no command in a checkout; the line must name the covering gate's call", () => {
-		// No listed gate runs a suite in a checkout or reads its root.
+	test("no gate is hinted for a checkout root or an alate file other than sync.mjs", () => {
 		expect(
 			acceptanceReachError(
 				withAcceptance(
@@ -193,56 +196,11 @@ describe("acceptanceReachError", () => {
 		);
 		expect(
 			acceptanceReachError(
-				withAcceptance(
-					'sync_gate gate "sync-projects" project "ottr" on /workspace/ottr',
-				),
-				"agent-data",
-				roots,
-			),
-		).toContain("No gate covers it");
-		// A file below another checkout needs sync-projects and its project on the line;
-		// the project name inside the path itself does not count.
-		expect(
-			acceptanceReachError(
-				withAcceptance("sync_gate shows /workspace/web/a.md matches"),
-				"agent-data",
-				roots,
-			),
-		).toContain('Name sync_gate with gate "sync-projects" and project "web"');
-		expect(
-			acceptanceReachError(
-				withAcceptance(
-					'sync_gate gate "sync-projects" project "web" shows /workspace/web/a.md matches',
-				),
-				"agent-data",
-				roots,
-			),
-		).toBeNull();
-		// An alate path other than sync.mjs: gate "sync" runs only sync.mjs.
-		expect(
-			acceptanceReachError(
 				withAcceptance("sync_gate then bun test in /workspace/alate/src"),
 				"agent-data",
 				roots,
 			),
 		).toContain("No gate covers it");
-		// ottr's AGENTS.md needs agent-data-sync on the line.
-		expect(
-			acceptanceReachError(
-				withAcceptance("sync_gate: /workspace/ottr/AGENTS.md matches"),
-				"agent-data",
-				roots,
-			),
-		).toContain('Name sync_gate with gate "agent-data-sync"');
-		expect(
-			acceptanceReachError(
-				withAcceptance(
-					'sync_gate gate "agent-data-sync": /workspace/ottr/AGENTS.md matches',
-				),
-				"agent-data",
-				roots,
-			),
-		).toBeNull();
 	});
 
 	test("paths compare after . and .. resolution", () => {
@@ -253,7 +211,7 @@ describe("acceptanceReachError", () => {
 				roots,
 			),
 		).toBe(
-			'The Acceptance section names /workspace/agent-data/../ottr/AGENTS.md (/workspace/ottr/AGENTS.md), which is in the checkout of project ottr. The turn of a card in project agent-data cannot read that path. Name sync_gate with gate "agent-data-sync" on that Acceptance line: the board runs the check.',
+			'The Acceptance section names /workspace/agent-data/../ottr/AGENTS.md (/workspace/ottr/AGENTS.md), which is in the checkout of project ottr. The turn of a card in project agent-data cannot read that path. Write the check without the path, as the stored sync_gate record: for example "the sync_gate gate "agent-data-sync" record shows code 0".',
 		);
 		expect(
 			acceptanceReachError(

@@ -1659,7 +1659,7 @@ describe("turn loop", () => {
 			(await agent.listTasks()).filter((t) => t.followUpOf === retro.id),
 		).toHaveLength(0);
 		expect(await logText(store, retro.id)).toContain(
-			`retro: proposal dropped: The Acceptance section names ${foreign}, which is in the checkout of project ${store.name}. The turn of a card in project agent-data cannot read that path. Name sync_gate with gate "sync-projects" and project "${store.name}" on that Acceptance line: the board runs the check.`,
+			`retro: proposal dropped: The Acceptance section names ${foreign}, which is in the checkout of project ${store.name}. The turn of a card in project agent-data cannot read that path. Write the check without the path, as the stored sync_gate record: for example "the sync_gate gate "sync-projects" project "${store.name}" record shows code 0".`,
 		);
 		expect((await store.getTask(retro.id))!.stage).toBe("done");
 	});

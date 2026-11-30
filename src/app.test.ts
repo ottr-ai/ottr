@@ -1197,7 +1197,7 @@ describe("task routes", () => {
 		expect((await store.getTask(id))?.prompt).toContain("## Acceptance");
 	});
 
-	test("create on agent-data names the sync_gate gate for a foreign path, and passes when the line names sync_gate", async () => {
+	test("create on agent-data refuses a foreign path with the gate record to cite, and files the record wording", async () => {
 		const agentDir = join(root, "reach-agent-data", "agent-data");
 		const agentStore = await ProjectStore.open(agentDir);
 		const prev = projects.get("agent-data");
@@ -1224,10 +1224,15 @@ describe("task routes", () => {
 			});
 			expect(refused.status).toBe(400);
 			expect(await errorOf(refused)).toContain(
-				`Name sync_gate with gate "sync-projects" and project "p2" on that Acceptance line`,
+				`Write the check without the path, as the stored sync_gate record: for example "the sync_gate gate "sync-projects" project "p2" record shows code 0"`,
 			);
-			const covered = await post("/api/projects/agent-data/tasks", {
+			// Naming the gate on the line does not cover the path (OTTR-1362 send-backs).
+			const named = await post("/api/projects/agent-data/tasks", {
 				prompt: `Sync p2\n\n**Acceptance**: sync_gate gate "sync-projects" project "p2" shows ${foreign} match`,
+			});
+			expect(named.status).toBe(400);
+			const covered = await post("/api/projects/agent-data/tasks", {
+				prompt: `Sync p2\n\n**Acceptance**: the sync_gate gate "sync-projects" project "p2" record shows code 0`,
 			});
 			expect(covered.status).toBe(200);
 		} finally {

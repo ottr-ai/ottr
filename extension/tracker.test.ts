@@ -985,7 +985,7 @@ describe("propose_task tool", () => {
 	test("refuses a proposal whose acceptance names another project's checkout and spends nothing", async () => {
 		// docs/specs/server-run-gates.md: the retro run env carries every project's
 		// roots; an agent-data card cannot read /workspace/alate, so the call names
-		// the gate that runs that check on the board.
+		// the gate record to cite instead of the path.
 		process.env.OTTR_RETRO = "1";
 		process.env.OTTR_PROJECT_ROOTS = JSON.stringify([
 			{ project: "alate", roots: ["/workspace/alate"] },
@@ -998,13 +998,13 @@ describe("propose_task tool", () => {
 			project: "agent-data",
 		});
 		expect(text(refused)).toBe(
-			'Error: The Acceptance section names /workspace/alate/sync.mjs, which is in the checkout of project alate. The turn of a card in project agent-data cannot read that path. Name sync_gate (gate "sync") on that Acceptance line: the board runs the check. Fix the Acceptance section and call propose_task again.',
+			'Error: The Acceptance section names /workspace/alate/sync.mjs, which is in the checkout of project alate. The turn of a card in project agent-data cannot read that path. Write the check without the path, as the stored sync_gate record: for example "the sync_gate gate "sync" record shows code 0". Fix the Acceptance section and call propose_task again.',
 		);
-		// The fixed proposal names the gate on that line and records: the refusal
-		// left the one-proposal lock unspent.
+		// The fixed proposal cites the gate record without the path and records: the
+		// refusal left the one-proposal lock unspent.
 		const ok = await tools.propose_task!.execute("t2", {
 			prompt:
-				'Fix the rule\n\n## Acceptance\n- sync_gate gate "sync" runs /workspace/alate/sync.mjs with code 0',
+				'Fix the rule\n\n## Acceptance\n- the sync_gate gate "sync" record shows code 0',
 			project: "agent-data",
 		});
 		expect(text(ok)).toBe(
@@ -1025,7 +1025,7 @@ describe("propose_task tool", () => {
 			prompt: "Fix the rule\n\n## Acceptance\n- /workspace/alate is clean",
 		});
 		expect(text(refused)).toBe(
-			'Error: The Acceptance section names /workspace/alate, which is in the checkout of project alate. The turn of a card in project agent-data cannot read that path. Name sync_gate (gate "sync") on that Acceptance line: the board runs the check. Fix the Acceptance section and call propose_task again.',
+			'Error: The Acceptance section names /workspace/alate, which is in the checkout of project alate. The turn of a card in project agent-data cannot read that path. Write the check without the path, as the stored sync_gate record: for example "the sync_gate gate "sync" record shows code 0". Fix the Acceptance section and call propose_task again.',
 		);
 	});
 });
