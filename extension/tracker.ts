@@ -2,8 +2,6 @@
 // Loaded per run via `--extension <abs path>`; the task runner reads the tool call
 // from omp's JSON event stream.
 
-// The production check parser: a leaf module (no node or server imports).
-import { parseProductionCheck } from "../src/productionCheck.ts";
 // The OTTR-850 Acceptance grammar and the acceptance reach check: a leaf module (no
 // node builtins), shared with the board's tasks route and the retro settle.
 import {
@@ -11,6 +9,8 @@ import {
 	hasAcceptanceSection,
 	parseProjectRoots,
 } from "../src/acceptanceReach.ts";
+// The production check parser: a leaf module (no node or server imports).
+import { parseProductionCheck } from "../src/productionCheck.ts";
 // The sandbox_run tool's client: a leaf module (node builtins + the shared
 // validation contract only), so the extension keeps loading standalone.
 import { runSandboxViaBoard, sandboxRequestError } from "../src/sandboxRun.ts";
