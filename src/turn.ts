@@ -235,7 +235,12 @@ import {
 	type TaskPatch,
 } from "./store.ts";
 import { progressKey } from "./stryker.ts";
-import { SYNC_GATE_PROJECT } from "./syncGate.ts";
+import {
+	appendSyncGateRun,
+	runPostMergeGates,
+	SYNC_GATE_PROJECT,
+	workspaceRootFor,
+} from "./syncGate.ts";
 import { type SkillEntry, skillCatalog } from "./tools.ts";
 import type {
 	ArchReview,
@@ -256,6 +261,7 @@ import type {
 	QuotaState,
 	RecordedFinding,
 	RunResult,
+	SyncGateRun,
 	Task,
 	Turn,
 	TurnKind,
@@ -9550,12 +9556,14 @@ export function createTurnLoop(
 		st: TurnSettle,
 		branch: string | null,
 	): Promise<void> {
+		const before = await mainTipBeforePush(st);
 		let p = await serverPush(st);
 		let authLogged = false;
 		for (let attempt = 1; ; attempt++) {
 			if (p.status === "skipped") break;
 			if (p.status === "pushed") {
 				await markPushedRun(st, p);
+				await postMergeGates(st, before);
 				break;
 			}
 			await logPushFailure(st, p);
@@ -9566,6 +9574,58 @@ export function createTurnLoop(
 			if (!(await retryFailedPush(st, branch, attempt))) break;
 			p = await serverPush(st);
 		}
+	}
+
+	/** The local target tip before the server's fast-forward: the post-merge check's
+	 * diff base. Read only on the agent-data project, the one project with gates. */
+	async function mainTipBeforePush(st: TurnSettle): Promise<string | null> {
+		if (st.name !== SYNC_GATE_PROJECT) return null;
+		const branch = localTargetBranch(st.header.target);
+		if (branch === null) return null;
+		return await ops
+			.targetSha(st.e.path, `refs/heads/${branch}`)
+			.catch(() => null);
+	}
+
+	/** The post-merge check (docs/specs/server-run-gates.md): the server's own
+	 * fast-forward runs after the merge agent's integrated report, so no turn can
+	 * check main after it. The board runs the read gates at the merged tip itself and
+	 * appends the records to the card's syncGateLog. Main is already pushed, so a
+	 * failing gate is logged evidence on the card, not a park. */
+	async function postMergeGates(
+		st: TurnSettle,
+		before: string | null,
+	): Promise<void> {
+		if (st.name !== SYNC_GATE_PROJECT || st.mainTip === null) return;
+		let runs: SyncGateRun[];
+		try {
+			runs = await runPostMergeGates({
+				repo: st.e.path,
+				alateDir: projects.get("alate")?.path ?? "",
+				home: process.env.HOME ?? "",
+				workspaceRoot: workspaceRootFor(st.e.path),
+				ottrDir: projects.get("ottr")?.path ?? null,
+				before: before ?? st.task.base,
+				tip: st.mainTip,
+			});
+		} catch (err) {
+			await st.log(`! post-merge gates failed to run: ${errmsg(err)}`);
+			return;
+		}
+		if (runs.length === 0) {
+			await st.log("- post-merge gates: the merge changed no project file");
+			return;
+		}
+		let log = (await st.store.getTask(st.id))?.syncGateLog ?? [];
+		for (const run of runs) {
+			log = appendSyncGateRun(log, run);
+			const what = `${run.gate}${run.project === undefined ? "" : ` ${run.project}`}`;
+			const result = run.error ?? `exit ${run.code}`;
+			await st.log(
+				`${run.code === 0 ? "-" : "!"} post-merge gate ${what} at main ${(run.head ?? "unresolved").slice(0, 12)}: ${result}`,
+			);
+		}
+		await st.store.updateTask(st.id, { syncGateLog: log });
 	}
 
 	/** A retry that landed erases the earlier failure: the card lands instead of parking on an
@@ -10289,6 +10349,7 @@ export function createTurnLoop(
 		await st.log(
 			`- merge gates passed on the rebased ${branch}; retrying the server push`,
 		);
+		const before = await mainTipBeforePush(st);
 		const p2 = await serverPush(st);
 		if (p2.status === "pushed") {
 			st.pushError = null;
@@ -10300,6 +10361,7 @@ export function createTurnLoop(
 			// OTTR-743: the same recovery reason line rides a retry push.
 			if (p2.output.startsWith(PUSH_LANDED_BEFORE_ATTEMPT))
 				await st.log(`- ${p2.output}`);
+			await postMergeGates(st, before);
 		} else if (p2.status === "skipped") {
 			st.pushError = null;
 			st.pushOutput = null;

@@ -7111,6 +7111,137 @@ describe("turn ci watch pinning", () => {
 		);
 	});
 
+	test("an agent-data merge runs the read gates at the merged tip after the server's fast-forward", async () => {
+		// docs/specs/server-run-gates.md: the fast-forward runs after the agent's
+		// integrated report, so the board itself checks main after it. Real git: the
+		// fake push fast-forwards refs/heads/main to the card head, as serverMergePush does.
+		const sha256 = (s: string) =>
+			new Bun.CryptoHasher("sha256").update(s).digest("hex");
+		const git = (cwd: string, ...args: string[]): string => {
+			const r = Bun.spawnSync(["git", ...args], {
+				cwd,
+				stdout: "pipe",
+				stderr: "pipe",
+				env: fixtureGitEnv(),
+			});
+			if (r.exitCode !== 0)
+				throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+			return r.stdout.toString().trim();
+		};
+		const root = mkdtempSync(join(tmpdir(), "turn-test-"));
+		dirs.push(root);
+		const agent = await ProjectStore.open(join(root, "agent-data"));
+		stores.push(agent);
+		const ottr = await ProjectStore.open(join(root, "ottr"));
+		stores.push(ottr);
+		const dir = agent.path;
+		git(dir, "init", "-q", "-b", "main");
+		git(dir, "config", "user.email", "t@t");
+		git(dir, "config", "user.name", "t");
+		mkdirSync(join(dir, "projects/velvarr"), { recursive: true });
+		writeFileSync(join(dir, "projects/velvarr/a.md"), "old\n");
+		git(dir, "add", "projects");
+		git(dir, "commit", "-q", "-m", "seed");
+		const before = git(dir, "rev-parse", "HEAD");
+		git(dir, "checkout", "-q", "-b", "ott/m");
+		mkdirSync(join(dir, "projects/ottr"), { recursive: true });
+		writeFileSync(join(dir, "projects/velvarr/a.md"), "new\n");
+		writeFileSync(join(dir, "projects/ottr/AGENTS.md"), "agents v2\n");
+		git(dir, "add", "projects");
+		git(dir, "commit", "-q", "-m", "the card's work");
+		const tip = git(dir, "rev-parse", "HEAD");
+		git(dir, "checkout", "-q", "main");
+		// The installed twins: velvarr carries the merged bytes, ottr's machine copy
+		// still holds the old AGENTS.md (alate has not provisioned yet).
+		mkdirSync(join(root, "velvarr"), { recursive: true });
+		writeFileSync(join(root, "velvarr/a.md"), "new\n");
+		writeFileSync(join(ottr.path, "AGENTS.md"), "agents v1\n");
+		const record = baseRecord();
+		const order: string[] = [];
+		const loop = holdFollowUps(
+			new Map([
+				[agent.name, fakeProject(agent)],
+				[ottr.name, fakeProject(ottr)],
+			]),
+			fakeOps(record, {
+				isIntegrated: async () => true,
+				targetSha: async (mainPath: string, ref: string) => {
+					const r = Bun.spawnSync(
+						["git", "rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
+						{ cwd: mainPath, stdout: "pipe", env: fixtureGitEnv() },
+					);
+					return r.exitCode === 0 ? r.stdout.toString().trim() : null;
+				},
+				serverMergePush: async (
+					...args: Parameters<TurnOps["serverMergePush"]>
+				) => {
+					order.push("ff");
+					git(dir, "update-ref", "refs/heads/main", tip, before);
+					args[7]?.(tip);
+					return { status: "pushed" as const, output: "" };
+				},
+				startRun: async (o: {
+					prompt: string;
+					onSession?: (sid: string) => void;
+				}) => {
+					record.runs.push(o as never);
+					order.push("agent");
+					// The agent's turn ends before the fast-forward: main still holds
+					// the seed commit here.
+					expect(git(dir, "rev-parse", "refs/heads/main")).toBe(before);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "landed",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		const task = await agent.createTask("merge please");
+		await agent.updateTask(task.id, {
+			stage: "merging",
+			worktree: "wt-m",
+			branch: "ott/m",
+		});
+		await loop.runTurn(agent.name, task.id);
+		expect(order).toEqual(["agent", "ff"]);
+		const log = (await agent.getTask(task.id))!.syncGateLog;
+		expect(log.map((r) => [r.gate, r.ref, r.project, r.head, r.code])).toEqual([
+			["sync-projects", "main", "ottr", tip, 1],
+			["sync-projects", "main", "velvarr", tip, 0],
+			["agent-data-sync", "main", undefined, tip, 1],
+		]);
+		expect(log[1]!.files).toEqual([
+			{
+				path: "projects/velvarr/a.md",
+				sourceSha256: sha256("new\n"),
+				installedSha256: sha256("new\n"),
+				match: true,
+			},
+		]);
+		expect(log[2]!.files[0]).toMatchObject({
+			path: "projects/ottr/AGENTS.md",
+			sourceSha256: sha256("agents v2\n"),
+			installedSha256: sha256("agents v1\n"),
+			match: false,
+		});
+		const text = await logText(agent, task.id);
+		expect(text).toContain(
+			`- post-merge gate sync-projects velvarr at main ${tip.slice(0, 12)}: exit 0`,
+		);
+		expect(text).toContain(
+			`! post-merge gate agent-data-sync at main ${tip.slice(0, 12)}: exit 1`,
+		);
+	});
+
 	test("a held merge with patches beyond the approved head parks instead of pushing", async () => {
 		const pushes: string[] = [];
 		const { store, loop, task } = await mergeDoneSetup({

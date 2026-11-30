@@ -42,7 +42,7 @@ Classes known from the retro facts before the per-card read:
 | sync-projects pair for one project | the tool runs `sync.mjs` only and hashes only changed or named files | `sync-projects` |
 | agent-data-sync step of ottr's check | not covered: the tool never reads `/workspace/ottr/AGENTS.md` | `agent-data-sync` |
 | run on a rebased head | the tool runs on the card's HEAD; the merge turn's HEAD is the rebased head, so the merge turn calls the same gate | any gate, `ref: "head"` in the merge turn |
-| run against `main` after the ff-merge | not covered: the tool reads only the card's HEAD | `sync-projects` or `agent-data-sync` with `ref: "main"` |
+| run against `main` after the ff-merge | not covered: the tool reads only the card's HEAD, and the server's fast-forward runs after the merge turn ends | the post-merge check (section "Post-merge check") |
 | acceptance names `/workspace/alate` or `/workspace/ottr` | not a tool gap: the check is outside the card's reach, and nothing refused the card when it was filed | refused at filing (section "Acceptance reach") |
 
 ## Behavior
@@ -59,8 +59,10 @@ the calling run's own agent-data card, task kind `work`, worktree exists).
 - `ref`: `"head"` (default) or `"main"`. `head` is the card worktree's
   committed HEAD; in a merge turn that is the rebased head. `main` is
   `refs/heads/main` of the agent-data repo (the worktree shares the object
-  store and refs with the main checkout). The `sync` gate accepts only
-  `head`: the route answers 400 for `ref: "main"`.
+  store and refs with the main checkout). In a turn, `main` is the main
+  before this card's merge: the server fast-forwards main only after the
+  merge turn reports integrated. The `sync` gate accepts only `head`: the
+  route answers 400 for `ref: "main"`.
 - `project`: required for `sync-projects`, refused (400) for the other
   gates. It must match `^[A-Za-z0-9][A-Za-z0-9._-]*$`.
 
@@ -117,6 +119,34 @@ before the route answers, as in OTTR-1267. The log is a JSON column, so
 the change needs no schema migration. All gates of one project serialize
 on the OTTR-1267 per-project chain, so a read gate never sees a half
 install.
+
+### Post-merge check
+
+The server fast-forwards agent-data main after the merge turn reports
+`integrated` (src/prompts.ts mergePrompt, src/turn.ts serverPush). No turn
+runs after that point, so the board runs the check itself.
+
+1. Before the server push, the settle reads the local target tip
+   (`before`).
+2. When the push succeeds and the fast-forward recorded the merged tip
+   (`mainTip`), the settle calls `runPostMergeGates` (src/syncGate.ts).
+   The automatic rebase retry push does the same.
+3. The check lists the files that `before..tip` changed. It runs
+   `sync-projects` with `ref: "main"` for each project below `projects/`
+   that changed, and `agent-data-sync` when `projects/ottr/AGENTS.md`
+   changed. Each gate reads the pinned merged tip (`at`), not the live
+   ref, so a later move of main cannot change the record.
+4. Each record goes into the card's `syncGateLog`. The card log gets one
+   line for each record: `- post-merge gate <gate> [<project>] at main
+   <sha>: exit 0`, or a line that starts with `!` for a non-zero exit or
+   an error.
+5. Main is already pushed, so a failed gate does not park the card. The
+   record and the log line are the evidence. When the check cannot list
+   the changed files, it records an error run, never an empty pass.
+
+Only the agent-data project runs the check. A merge that changes no
+project file logs `- post-merge gates: the merge changed no project
+file`.
 
 ### Acceptance reach
 
@@ -180,9 +210,11 @@ only when the project is `agent-data`:
   copies the installed bytes into the data dir, so a hash pair after the
   run is equal by construction and proves nothing. Its CLI also lives in
   the mode-700 alate checkout, which this repo can neither read nor test.
-- A separate gate for the rebased head and for main after the ff-merge:
-  rejected. The same two read gates take a `ref`, and the merge turn's
-  HEAD already is the rebased head.
+- A separate gate for the rebased head: rejected. The merge turn's HEAD
+  already is the rebased head, so `ref: "head"` covers it.
+- `ref: "main"` in the merge turn for the run after the ff-merge:
+  rejected. The fast-forward runs after the turn ends, so the turn reads
+  the old main. The board runs the post-merge check instead.
 - Read access for the agent-data uid to the alate or ottr checkout:
   rejected (out of scope; it weakens OTTR-994).
 - Refuse every foreign path, also on agent-data cards that name

@@ -97,6 +97,9 @@ interface ReadGateTarget {
 	alateDir: string;
 	home: string;
 	ref: SyncGateRef;
+	/** With ref main: the commit to read instead of the live refs/heads/main
+	 *  (the post-merge check pins the merged tip). */
+	at?: string;
 }
 
 /** The `sync-projects` target: the hash pair of every file below
@@ -663,7 +666,9 @@ export async function runSyncGate(
 
 /** Resolves a read gate's ref to a commit sha. `head` keeps the clean-worktree
  *  guard (the evidence must describe a commit); `main` reads no worktree state,
- *  so no guard applies. */
+ *  so no guard applies. A pinned `at` sha (the post-merge check's merged tip)
+ *  replaces the live ref read, so a later move of main cannot change what the
+ *  record describes. */
 async function resolveGateRef(
 	t: ReadGateTarget,
 ): Promise<{ head: string } | { error: string }> {
@@ -674,7 +679,12 @@ async function resolveGateRef(
 				error: clean.status ? `${clean.error}:\n${clean.status}` : clean.error,
 			};
 	}
-	const rev = t.ref === "head" ? "HEAD" : "refs/heads/main";
+	const rev =
+		t.ref === "main" && t.at !== undefined
+			? `${t.at}^{commit}`
+			: t.ref === "head"
+				? "HEAD"
+				: "refs/heads/main";
 	const out = await gitOut(t.worktree, ["rev-parse", rev], t.alateDir, t.home);
 	const head = out?.trim().split("\n")[0]?.trim() ?? "";
 	if (!/^[0-9a-f]{40}$/.test(head))
@@ -852,4 +862,83 @@ export function runSyncGateQueued(
 /** The workspace root for a registered project checkout: its parent dir. */
 export function workspaceRootFor(projectPath: string): string {
 	return dirname(projectPath);
+}
+
+/** The post-merge check (docs/specs/server-run-gates.md): after the board's own
+ *  fast-forward of agent-data main, the read gates run at the merged tip. One
+ *  `sync-projects` run for each project the merge changed below projects/, and
+ *  `agent-data-sync` when the merge changed projects/ottr/AGENTS.md. Empty when
+ *  the merge changed no project file. A changed set the gate cannot list records
+ *  an error run, never an empty pass. */
+export async function runPostMergeGates(o: {
+	/** The agent-data main checkout: its object store holds the merged tip. */
+	repo: string;
+	alateDir: string;
+	home: string;
+	workspaceRoot: string;
+	ottrDir: string | null;
+	/** The main tip before the fast-forward; null when unknown. */
+	before: string | null;
+	/** The merged tip the fast-forward recorded. */
+	tip: string;
+}): Promise<SyncGateRun[]> {
+	const out =
+		o.before === null
+			? null
+			: await gitOut(
+					o.repo,
+					[
+						"diff",
+						...NO_EXT_DIFF,
+						"--name-only",
+						"-z",
+						`${o.before}..${o.tip}`,
+					],
+					o.alateDir,
+					o.home,
+				);
+	if (out === null)
+		return [
+			gateRecorder({ gate: "sync-projects", ref: "main" })(
+				refusal(
+					`cannot list the files the merge changed (${o.before ?? "unknown base"}..${o.tip})`,
+					o.tip,
+				),
+			),
+		];
+	const paths = out.split("\0").filter((path) => path !== "");
+	const changed = new Set<string>();
+	for (const path of paths) {
+		const name = /^projects\/([^/]+)\//.exec(path)?.[1];
+		if (name !== undefined && SYNC_PROJECT_NAME_RE.test(name))
+			changed.add(name);
+	}
+	const common = {
+		project: SYNC_GATE_PROJECT,
+		worktree: o.repo,
+		alateDir: o.alateDir,
+		home: o.home,
+		ref: "main" as const,
+		at: o.tip,
+	};
+	const runs: SyncGateRun[] = [];
+	for (const dataProject of [...changed].sort())
+		runs.push(
+			await runSyncGateQueued({
+				...common,
+				gate: "sync-projects",
+				workspaceRoot: o.workspaceRoot,
+				dataProject,
+			}),
+		);
+	if (paths.includes(OTTR_AGENTS_SOURCE))
+		runs.push(
+			await runSyncGateQueued({
+				...common,
+				gate: "agent-data-sync",
+				agentDataDir: o.repo,
+				ottrDir: o.ottrDir,
+			}),
+		);
+	return runs;
 }
