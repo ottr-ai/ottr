@@ -26,10 +26,10 @@ import type { SessionContext } from "./types.ts";
  * build resolves against that snapshot, and files created mid-build appear on the
  * next build. Everything outside the board build keeps the uncached `sessionFile`. */
 export interface SessionDirCache {
-	/** Name per `_<sessionId>.jsonl` suffix; undefined until the first lookup,
-	 * null when the dir is missing (memoized, so a missing dir costs one syscall
-	 * per build). */
-	bySuffix?: Map<string, string> | null;
+	/** The dir's snapshot; undefined until the first lookup, null when the dir is
+	 * missing (memoized, so a missing dir costs one syscall per build). `bySuffix`
+	 * maps the text after a name's last underscore to the first name that has it. */
+	listing?: { names: string[]; bySuffix: Map<string, string> } | null;
 }
 
 /** `<ts>_<sessionId>.jsonl` in the sessions dir, or null when omp hasn't written it
@@ -43,21 +43,31 @@ export function sessionFile(
 	if (sessionId === null) return null; // skip the listing; no omp file ends in `_null.jsonl`
 	const suffix = `_${sessionId}.jsonl`;
 	if (cache !== undefined) {
-		if (cache.bySuffix === undefined) {
+		if (cache.listing === undefined) {
 			let names: string[];
 			try {
 				names = readdirSync(dir);
 			} catch {
-				cache.bySuffix = null; // missing sessions dir
+				cache.listing = null; // missing sessions dir
 				return null;
 			}
 			const bySuffix = new Map<string, string>();
-			for (const n of names) bySuffix.set(n.slice(n.lastIndexOf("_")), n);
-			cache.bySuffix = bySuffix;
+			for (const n of names) {
+				// First match wins, like the per-call find below: the snapshot must
+				// pick the same file the uncached lookup picks.
+				const key = n.slice(n.lastIndexOf("_"));
+				if (!bySuffix.has(key)) bySuffix.set(key, n);
+			}
+			cache.listing = { names, bySuffix };
 		}
-		const listing = cache.bySuffix;
+		const listing = cache.listing;
 		if (listing === null) return null;
-		const hit = listing.get(suffix);
+		// The map key is the text after a name's last underscore: the whole suffix
+		// only for an id without an underscore. An id with one scans the snapshot's
+		// names with the per-call rule, so the snapshot never changes which file is picked.
+		const hit = sessionId.includes("_")
+			? listing.names.find((n) => n.endsWith(suffix))
+			: listing.bySuffix.get(suffix);
 		return hit === undefined ? null : join(dir, hit);
 	}
 	let names: string[];

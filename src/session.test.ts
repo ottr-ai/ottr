@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import fc from "fast-check";
 import {
 	cleanTitle,
 	firstSessionTitle,
@@ -553,5 +554,60 @@ describe("OTTR-1379 board-build dir snapshot", () => {
 		// snapshot) sees the new transcript.
 		expect(firstSessionTitle(d, sid2, cache)).toBe(null);
 		expect(firstSessionTitle(d, sid2)).toBe("Second");
+	});
+
+	test("a session id holding an underscore resolves through the snapshot", () => {
+		const d = dir("snapshot-underscore");
+		const sid = "under_score-id";
+		const f = join(d, `2026-09-27T10-00-00-000Z_${sid}.jsonl`);
+		writeFileSync(f, '{"type":"title","title":"Underscored"}\n');
+		// The suffix map keys on the text after a name's last underscore, which is
+		// not the whole suffix for this id: the snapshot must still find the file.
+		expect(sessionFile(d, sid, {})).toBe(f);
+		expect(firstSessionTitle(d, sid, {})).toBe("Underscored");
+	});
+
+	test("the snapshot picks the same file as the per-call lookup when two files share a session id", () => {
+		const d = dir("snapshot-duplicates");
+		const sid = "dup-0000-0000-0000-000000000001";
+		writeFileSync(join(d, `2026-09-27T10-00-00-000Z_${sid}.jsonl`), "{}\n");
+		writeFileSync(join(d, `2026-09-27T10-00-01-000Z_${sid}.jsonl`), "{}\n");
+		// The per-call lookup takes the first match in listing order; the snapshot
+		// must not flip that to the last match.
+		expect(sessionFile(d, sid, {})).toBe(sessionFile(d, sid));
+	});
+
+	test("property: the snapshot lookup always equals the per-call lookup", () => {
+		// The sessions dir is worker-writable, so file names are untrusted input to
+		// the suffix map. Oracle: the uncached lookup (the pre-snapshot behavior).
+		// Files are built from the id, so most runs hit a match: ids with
+		// underscores, several files per id, and unrelated noise names.
+		const text = (min: number, max: number) =>
+			fc
+				.array(fc.constantFrom("a", "b", "_", "-", "0", "Z"), {
+					minLength: min,
+					maxLength: max,
+				})
+				.map((a) => a.join(""));
+		fc.assert(
+			fc.property(
+				text(1, 5),
+				fc.uniqueArray(text(0, 4), { minLength: 0, maxLength: 4 }),
+				fc.uniqueArray(
+					text(1, 8).map((n) => `${n}.jsonl`),
+					{ minLength: 0, maxLength: 5 },
+				),
+				(sid, prefixes, noise) => {
+					const d = mkdtempSync(join(root, "prop-snapshot-"));
+					const names = new Set([
+						...prefixes.map((p) => `${p}_${sid}.jsonl`),
+						...noise,
+					]);
+					for (const n of names) writeFileSync(join(d, n), "{}\n");
+					expect(sessionFile(d, sid, {})).toBe(sessionFile(d, sid));
+				},
+			),
+			{ seed: 1379, numRuns: 150 },
+		);
 	});
 });
