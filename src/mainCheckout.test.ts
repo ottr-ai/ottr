@@ -1,5 +1,14 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	lchownSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
@@ -8,7 +17,9 @@ import {
 	describeFinding,
 	inspectMainCheckout,
 	type MainFinding,
+	ownerFindings,
 } from "./mainCheckout.ts";
+import { projectTurnUid } from "./turnUid.ts";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -287,4 +298,42 @@ describe("describeFinding", () => {
 			line.startsWith("ottr: main checkout has uncommitted files: d/"),
 		).toBe(true);
 	});
+});
+
+describe("ownerFindings", () => {
+	const isRoot = process.geteuid?.() === 0;
+	const project = "owner-findings-proj";
+
+	/** Plain lchown of every entry under dir, so the fixture never runs the code under test. */
+	function chownAll(dir: string, uid: number, gid: number): void {
+		lchownSync(dir, uid, gid);
+		if (!lstatSync(dir).isDirectory()) return;
+		for (const e of readdirSync(dir)) chownAll(join(dir, e), uid, gid);
+	}
+
+	(isRoot ? test.skip : test)(
+		"returns [] off root: layoutOwnerDrift needs root",
+		() => {
+			// This uid owns every entry, a drift for any turn uid under root.
+			expect(ownerFindings(project, repo())).toEqual([]);
+		},
+	);
+
+	(isRoot ? test : test.skip)(
+		"a root-owned card gitdir log is one owner finding",
+		() => {
+			const dir = repo();
+			const ids = projectTurnUid(project);
+			const cardLog = join(dir, ".git", "worktrees", "c1", "logs", "HEAD");
+			mkdirSync(join(dir, ".git", "worktrees", "c1", "logs"), {
+				recursive: true,
+			});
+			writeFileSync(cardLog, "0 1 x\n");
+			chownAll(dir, ids.uid, ids.gid);
+			lchownSync(cardLog, 0, 0);
+			expect(ownerFindings(project, dir)).toEqual([
+				{ kind: "owner", path: cardLog, uid: 0, want: ids.uid },
+			]);
+		},
+	);
 });

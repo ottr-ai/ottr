@@ -1927,9 +1927,9 @@ token from the board store. Ottr has no OAuth refresh code of its own.
 What still trusts what: on a root deployment every run gets the protected git dir of
 [main-checkout-guard.md](specs/main-checkout-guard.md): the root daemon makes
 `.git/config`, `HEAD`, `packed-refs` and `refs/heads/<target>` server-owned, and the turn
-uid keeps only the shared parts that worktree git needs. A worktree run also gets a
-server-owned main working tree. A run in the main checkout (interview, grill, scout and
-sweep) can edit the working tree files, but it cannot commit there.
+uid keeps only the shared parts that worktree git needs. The main working tree is
+server-owned too. A run in the main checkout (interview, grill, scout and sweep) cannot
+write it, except the files the board lists for the run (only `AGENTS.md`, for the interview).
 Projects are onboarded at run time, so compose cannot pre-mount
 each config. The board's network subcommands still read `credential.helper`,
 `core.sshCommand` and `url.*.insteadOf` from that file. Turn processes run shell git with

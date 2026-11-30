@@ -958,6 +958,34 @@ describe("serveWorker", () => {
 		}
 	});
 
+	test("a mainFiles field that is not a list of strings answers 400", async () => {
+		const url = start();
+		for (const mainFiles of [
+			"AGENTS.md",
+			5,
+			[5],
+			{ a: 1 },
+			null,
+		] as unknown[]) {
+			expect(
+				(
+					await fetch(`${url}/run`, {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({
+							id: "main-files-shape",
+							argv: [echoPath],
+							cwd: dir,
+							stdin: "",
+							env: { OTTR_PROJECT: "p" },
+							mainFiles,
+						}),
+					})
+				).status,
+			).toBe(400);
+		}
+	});
+
 	test("a broken list ends the run with the parser's message naming the list", async () => {
 		const url = start({ ompPath: process.execPath });
 		const res = await fetch(`${url}/run`, {

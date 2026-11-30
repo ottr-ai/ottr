@@ -264,8 +264,8 @@ exposure, not a silent downgrade of a board dispatch.
   main working tree and the target ref. The project dir is root-owned with
   the project gid and mode `0750`, so a turn of another project cannot go
   into this project's checkout or worktrees. A run whose cwd is the project
-  dir gives the main working tree to the project uid, and the git dir keeps
-  the protected layout. The daemon never follows the worktree's planted
+  dir gets the same layout. The turn uid can write only the main files that
+  the run request lists (`mainFiles`). The daemon never follows the worktree's planted
   `.git` pointer: it derives the git dir from the board layout. A cwd
   outside the workspace root, or a project without a git dir, fails the run
   (fail closed).
@@ -519,7 +519,7 @@ Other local agent kinds retain their current identity.
 - After `prepareRunWorkspace` with a worktree cwd, the cwd is owned by the
   project uid with mode `0700`, and the project dir and its git dir have the
   protected layout of [main-checkout-guard.md](main-checkout-guard.md). With
-  a cwd that is the project dir, the project uid owns the working tree and the git dir stays protected. A symlink
+  a cwd that is the project dir, the turn uid can write only the listed main files. A symlink
   planted in the tree is lchowned and its target is untouched. A cwd outside
   the workspace root fails the run.
 - The rename race has a regression test in the blocker's order: the root is

@@ -13,6 +13,7 @@ import {
 	SCHEDULER_CANDIDATES,
 	verdict,
 } from "../.agents/skills/check-ottr-board/scripts/board-report.ts";
+import { describeFinding } from "../src/mainCheckout.ts";
 
 const F: Facts = {
 	now: 1_760_000_000_000,
@@ -819,6 +820,73 @@ describe("report", () => {
 				...original,
 			);
 		}
+	});
+
+	/** A stand-in mainCheckout module in the fixture dir: no findings from inspect,
+	 * the real describeFinding, and (when `owners`) one owner finding per project. */
+	function fakeMainCheckout(name: string, owners: boolean): string {
+		const real = new URL("../src/mainCheckout.ts", import.meta.url).pathname;
+		const file = join(tmp, `${name}.ts`);
+		writeFileSync(
+			file,
+			[
+				`export { describeFinding } from ${JSON.stringify(real)};`,
+				"export async function inspectMainCheckout() { return []; }",
+				owners
+					? 'export function ownerFindings(project, mainPath) { return [{ kind: "owner", path: mainPath + "/.git/worktrees/c1/logs/HEAD", uid: 0, want: 2000 }]; }'
+					: "",
+			].join("\n"),
+		);
+		return file;
+	}
+
+	/** The report's main checkout findings section with `module` as the only candidate. */
+	async function findingsWith(module: string): Promise<string> {
+		const original = [...MAIN_CHECKOUT_CANDIDATES];
+		try {
+			MAIN_CHECKOUT_CANDIDATES.splice(
+				0,
+				MAIN_CHECKOUT_CANDIDATES.length,
+				module,
+			);
+			const out = await report(s, F.now);
+			return out.slice(out.indexOf("## Main checkout findings"));
+		} finally {
+			MAIN_CHECKOUT_CANDIDATES.splice(
+				0,
+				MAIN_CHECKOUT_CANDIDATES.length,
+				...original,
+			);
+		}
+	}
+
+	test("an owner finding prints its describeFinding line for each git project", async () => {
+		const section = await findingsWith(fakeMainCheckout("owners", true));
+		const owner = {
+			kind: "owner" as const,
+			path: join(tmp, "ahead", ".git", "worktrees", "c1", "logs", "HEAD"),
+			uid: 0,
+			want: 2000,
+		};
+		expect(section).toContain(`- ${describeFinding("ahead-proj", owner)}`);
+		expect(section).toContain(
+			`- pick-proj: main checkout file ${pick}/.git/worktrees/c1/logs/HEAD is owned by uid 0, want 2000`,
+		);
+		// The owner finding replaces the "no findings" line; gitless projects stay out.
+		expect(section).not.toContain("- ahead-proj: no findings");
+		expect(section).not.toContain("- gp:");
+		expect(section).not.toContain("WARNING:");
+	});
+
+	test("a module without ownerFindings prints one owner warning line", async () => {
+		const section = await findingsWith(fakeMainCheckout("no-owners", false));
+		expect(section.split("\n").filter((l) => l.startsWith("WARNING:"))).toEqual(
+			[
+				"WARNING: owner checks unavailable (the mainCheckout module has no ownerFindings export)",
+			],
+		);
+		// The inspect reads still print.
+		expect(section).toContain("- ahead-proj: no findings");
 	});
 
 	test("the merge note names the holding review, the held time and the cap (OTTR-1253)", async () => {

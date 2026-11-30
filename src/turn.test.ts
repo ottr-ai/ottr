@@ -204,6 +204,8 @@ interface Recorded {
 		model?: string | null;
 		maxTime?: string | null;
 		memoryConfigPath?: string | null;
+		/** OTTR-1365: the main-checkout files the protected layout grants the turn. */
+		mainFiles?: readonly string[];
 		worker?: WorkerTarget | null;
 		board?: {
 			url: string;
@@ -852,6 +854,8 @@ describe("turn loop", () => {
 		expect(run.stripGithubToken).toBe(true);
 		expect(run.prompt).toBe(task.prompt);
 		expect(run.env).toEqual({ OTTR_TRENDING: "1" });
+		// OTTR-1365: only the interview gets a writable main-checkout file.
+		expect(run.mainFiles).toBeUndefined();
 		expect(run.tools).toBe(
 			"read,grep,glob,report_outcome,propose_repo,judge_repo",
 		);
@@ -1671,6 +1675,8 @@ describe("turn loop", () => {
 		expect(record.removeWorktree).toHaveLength(0);
 		expect(record.runs[0]!.cwd).toBe(store.path);
 		expect(record.runs[0]!.prompt).toBe(task.prompt);
+		// OTTR-1365: the protected layout grants the interview its one rules file.
+		expect(record.runs[0]!.mainFiles).toEqual(["AGENTS.md"]);
 		// unsavedWork never gated the main checkout.
 		expect(after.keptFiles).toEqual([]);
 		// A ready outcome is normalized to answered and still settles done.
@@ -1991,7 +1997,7 @@ describe("turn loop", () => {
 			[
 				store.path,
 				"AGENTS.md",
-				"main",
+				"origin/main",
 				branch,
 				{
 					add: "docs: add AGENTS.md for tracker agents",
@@ -2072,6 +2078,59 @@ describe("turn loop", () => {
 		const after = (await store.getTask(task.id))!;
 		expect(after.stage).toBe("done");
 		expect(after.branch).toBeNull();
+		expect(after.mainBase).toBeNull();
+	});
+
+	test("OTTR-1365: a local-only target lands the rules file on the local branch and pushes nothing", async () => {
+		const landed: unknown[][] = [];
+		const { store, loop, task } = await landInterviewSetup({
+			resolveTarget: async () => ({
+				target: "main",
+				sha: "sha0",
+				warning: null,
+			}),
+			landFileOnTarget: async (...args: unknown[]) => {
+				landed.push(args);
+				return { kind: "landed" as const, sha: "sha-landed", old: "sha-old" };
+			},
+			serverMergePush: async () => {
+				throw new Error("serverMergePush must not run on a local-only target");
+			},
+		});
+		const branch = `ott/${task.id.toLowerCase()}-${slugify(task.title)}`;
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("done");
+		expect(after.state).toBe("idle");
+		expect(after.branch).toBe(branch);
+		expect(after.mainBase).toBe("sha-landed");
+		expect(landed.map((args) => args[2])).toEqual(["main"]);
+		expect(await logText(store, task.id)).toContain(
+			"- committed the rules file on main at sha-lan; the target has no origin branch, so nothing is pushed",
+		);
+	});
+
+	test("OTTR-1365: an interview without a target branch parks with the reason", async () => {
+		const { store, loop, task } = await landInterviewSetup({
+			resolveTarget: async () => ({ target: "", sha: "sha0", warning: null }),
+			landFileOnTarget: async () => {
+				throw new Error("landFileOnTarget must not run without a target");
+			},
+			serverMergePush: async () => {
+				throw new Error("serverMergePush must not run without a target");
+			},
+		});
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe(
+			"The board has no target branch to commit the rules file on. Set the project's target branch and reply.",
+		);
 		expect(after.mainBase).toBeNull();
 	});
 
@@ -2178,6 +2237,7 @@ describe("turn loop", () => {
 		expect(record.createWorktree).toHaveLength(0);
 		expect(record.removeWorktree).toHaveLength(0);
 		expect(record.runs[0]!.cwd).toBe(store.path);
+		expect(record.runs[0]!.mainFiles).toBeUndefined();
 		// The user's prompt is pristine in the card; grillPrompt wraps it per turn.
 		expect(after.prompt).toBe("an idea");
 		expect(record.runs[0]!.prompt).toContain("grilling session");

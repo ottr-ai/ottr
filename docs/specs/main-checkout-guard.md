@@ -62,15 +62,24 @@ layout. The layout:
 | `.worktrees` | 0, group = turn gid | `0750` |
 | `.worktrees/<id>` of the run (the run cwd) | turn uid | `0700` (as today) |
 | `.git` | 0, group = turn gid | `0750` |
-| every `.git` entry not named below (`HEAD`, `config`, `index`, `packed-refs`, `hooks`, `info`, `refs/heads/<target>`, `refs/tags`, `logs/HEAD`, ...) | 0 | group and other write bits cleared |
+| every `.git` entry not named below (`HEAD`, `config`, `index`, `hooks`, `info`, `refs/heads/<target>`, `refs/tags`, `logs/HEAD`, ...) | 0 | group and other write bits cleared |
+| `.git/packed-refs` | 0 | a symlink to `ottr-packed/packed-refs` |
+| `.git/ottr-packed` | 0, group = turn gid | `1770` (sticky: a turn can create and remove its own `packed-refs.lock`, but it cannot rename it over root's file) |
+| `.git/ottr-packed/packed-refs` | 0 | group and other write bits cleared |
 | `.git/info/exclude` | turn uid | unchanged (a local-only `AGENTS.md` goes in this file; it only changes what git ignores) |
 | `.git/refs`, `.git/logs`, `.git/logs/refs` | 0, group = turn gid | `1770` (sticky: a turn can add a new entry, for example `refs/stash`, but it cannot rename or remove an entry it does not own) |
 | `.git/refs/heads`, `.git/logs/refs/heads` | 0, group = turn gid | `0750` |
 | `.git/objects`, `.git/worktrees`, `.git/lfs`, `.git/rr-cache`, `.git/refs/heads/ott`, `.git/logs/refs/heads/ott`, `.git/refs/remotes`, `.git/logs/refs/remotes` | turn uid (recursive) | as git writes them |
 
 The daemon creates `refs/heads/ott`, `logs/refs/heads/ott`, `refs/remotes` and
-`logs/refs/remotes` when they are absent. It creates a header-only `packed-refs` when it is
-absent, because a turn could otherwise create one.
+`logs/refs/remotes` when they are absent. It moves `packed-refs` into `ottr-packed/` and
+leaves a symlink in its place (`relocatePackedRefs`). Git follows the symlink for its
+lock and its rename, and `git pack-refs` keeps the symlink. A worktree command that
+deletes a ref (for example the removal of `CHERRY_PICK_HEAD` after a cherry-pick) takes
+`packed-refs.lock`. Without the separate sticky dir, that lock fails in the root-owned
+`.git`, and git leaves the pseudo-ref in place. The next merge then fails with "You have
+not concluded your cherry-pick". Entries whose name ends in `.lock` are never chowned or
+reported: a lock belongs to a live git.
 
 Consequences for the turn uid:
 
@@ -78,32 +87,33 @@ Consequences for the turn uid:
   `git cherry-pick` in the main checkout, and `git branch <name>` outside `ott/` fail. Git
   prints the refusal with the path, for example `cannot lock ref 'refs/heads/main':
   Unable to create '.../refs/heads/main.lock': Permission denied`. That is the clear error.
-- A commit in the card worktree works. Git also prints the harmless line
-  `error: Unable to create '.../packed-refs.lock': Permission denied`, because the commit
-  clears its pseudo-refs through a packed-refs transaction. The commit exits 0.
+- A commit, cherry-pick or merge in the card worktree works, and git clears its
+  pseudo-refs. A deletion of a server ref (for example a packed tag) still fails, because
+  the turn cannot replace root's `ottr-packed/packed-refs`.
 - `git fetch` updates `refs/remotes`. `git stash` works through the sticky `refs`.
 
 The deep walk of the main working tree runs once. The daemon then writes the root-owned
 marker `.git/ottr-main-protected`. A turn cannot create a file in the root-owned working
-tree dirs, so later runs walk only `.git`. A main-checkout run (below) removes the marker.
+tree dirs, so later runs walk only `.git`. A run that opens a main file (below) removes the marker.
 
 At worker boot, `closeRootProjectDirs` keeps a project dir with the root-owned marker at
 root:gid `0750`. A uid-owned project dir would let a turn rename `.git` before the next
 protected run.
 
 Main-checkout runs: a run whose cwd is the project dir itself (interview, grill, trending
-scout, inbox sweep) gets an open working tree, and `.git` stays protected:
+scout, inbox sweep) gets the same protected layout, with no write access to the main
+working tree. The board lists the files a run may write in `mainFiles` (the worker request
+field). Only the interview sets it, to `AGENTS.md`:
 
-| Path | Owner | Mode |
-|---|---|---|
-| project dir | 0, group = turn gid | `1770` (sticky: the interview can create `AGENTS.md`, but it cannot rename or remove `.git` or `.worktrees`) |
-| main working tree: every entry except `.git` and `.worktrees` | turn uid (recursive) | unchanged |
-| `.git`, `.worktrees` | as in the protected layout | as in the protected layout |
+- When the file exists as a regular file with one link, the daemon gives it to the turn uid
+  for the run.
+- The project dir becomes root:gid `1770` for the run (sticky). The turn can create the
+  file, or save it through a temp file and a rename over its own file. It cannot rename or
+  remove `.git`, `.worktrees` or another root-owned entry.
+- A symlink, a dir or an invalid name fails the run.
 
-The marker goes, so the next worktree run walks the working tree back to uid 0. A turn of
-a main-checkout run therefore can edit files, but it cannot commit, merge, cherry-pick or
-move a ref other than its own `ott/` branches. No run gives the turn uid
-`refs/heads/<target>` any more.
+A run with `mainFiles` removes the marker, so the next worktree run walks the working tree
+back to uid 0. No run gives the turn uid other main files or `refs/heads/<target>`.
 
 Concurrent runs: a worktree run of one card restores the root-owned working tree while a
 main-checkout run of the same project can still run. That run then loses write access to
@@ -149,10 +159,11 @@ hours, and keep at most 20 entries, like the other notice rings. The app shows t
 
 ### 3. Board report
 
-`scripts/board-report.ts` of the check-ottr-board skill imports `inspectMainCheckout` and
-`describeFinding` from the same candidates as the scheduler import and prints a
-`## Main checkout findings` section with one line per finding. The report stays
-read-only: it repairs nothing.
+`scripts/board-report.ts` of the check-ottr-board skill imports `inspectMainCheckout`,
+`ownerFindings` and `describeFinding` from the same candidates as the scheduler import
+and prints a `## Main checkout findings` section with one line per finding. The owner
+findings are the same `layoutOwnerDrift` read that the supervisor uses, so a wrong owner
+in a card gitdir shows in the report too. The report stays read-only: it repairs nothing.
 
 ## Boundaries and error cases
 
@@ -202,7 +213,9 @@ The operator approved both prompt drafts. The two turns no longer write main:
   from `origin/<branch>`, or a checkout on another branch, gets no commit and parks the
   card with the reason. An ignored file (local-only, `.git/info/exclude`) or an unchanged
   file gives no commit. The card records the landed commit as its `mainBase`, so a failed
-  push is retried by the supervisor's ahead-main repair.
+  push is retried by the supervisor's ahead-main repair. A local-only target (a bare
+  branch name, no `origin/`) gets the commit on that local branch and no push. A project
+  with no target parks the card with the reason.
 
 Prompt text after the change:
 

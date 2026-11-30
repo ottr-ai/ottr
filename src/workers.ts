@@ -116,6 +116,11 @@ export interface WorkerRequest {
 	/** The board's confirmed read-only GitHub token env (docs/specs/turn-read-token.md),
 	 * applied after the strips — the only GitHub token names a turn may hold. */
 	githubReadEnv?: Record<string, string>;
+	/** Top-level names of the project dir a main-checkout run opens to the turn
+	 * (an interview's `AGENTS.md`, docs/specs/main-checkout-guard.md section 1).
+	 * prepareRunWorkspace validates each name and ignores the list for a
+	 * worktree run. */
+	mainFiles?: string[];
 	/** The board's trusted provisioning lists, read from the board home and carried on the
 	 * request (docs/specs/worker-list-isolation.md). A worker never reads the shared-home
 	 * copies. Classic worker turns carry them here; the vm-runner dispatch carries the
@@ -728,7 +733,9 @@ export function serveWorker(opts: {
 					applyTurnGitEnv(env, project, turnHome);
 					for (const root of turnUid.dataRoots)
 						closeProjectDir(join(root, project), ids);
-					prepareRunWorkspace(body.cwd, ids, turnUid.workspaceRoot, project);
+					prepareRunWorkspace(body.cwd, ids, turnUid.workspaceRoot, project, {
+						mainFiles: body.mainFiles,
+					});
 				} catch (err) {
 					return new Response(`turn-uid: ${String(err)}`, { status: 500 });
 				}
@@ -994,7 +1001,7 @@ function runIdSegment(id: string): string {
 }
 
 /** A /run request is well-formed when argv is all strings, cwd is an existing absolute
- * directory, and the lists are texts. */
+ * directory, the lists are texts, and mainFiles is absent or an array of strings. */
 function validRunBody(body: WorkerRequest): boolean {
 	return (
 		typeof body === "object" &&
@@ -1008,7 +1015,10 @@ function validRunBody(body: WorkerRequest): boolean {
 		statSync(body.cwd).isDirectory() &&
 		validWorkerEnv(body.env) &&
 		(body.githubReadEnv === undefined || validWorkerEnv(body.githubReadEnv)) &&
-		validLists(body.lists)
+		validLists(body.lists) &&
+		(body.mainFiles === undefined ||
+			(Array.isArray(body.mainFiles) &&
+				body.mainFiles.every((f) => typeof f === "string")))
 	);
 }
 

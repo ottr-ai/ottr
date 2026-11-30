@@ -6630,7 +6630,7 @@ describe("landFileOnTarget (OTTR-1365)", () => {
 		const r = await landFileOnTarget(
 			main,
 			"AGENTS.md",
-			"main",
+			"origin/main",
 			"ott/rules",
 			messages,
 		);
@@ -6664,7 +6664,7 @@ describe("landFileOnTarget (OTTR-1365)", () => {
 		const r = await landFileOnTarget(
 			main,
 			"AGENTS.md",
-			"main",
+			"origin/main",
 			"ott/rules",
 			messages,
 		);
@@ -6689,7 +6689,13 @@ describe("landFileOnTarget (OTTR-1365)", () => {
 		writeFileSync(join(main, "AGENTS.md"), "local-only rules");
 
 		expect(
-			await landFileOnTarget(main, "AGENTS.md", "main", "ott/rules", messages),
+			await landFileOnTarget(
+				main,
+				"AGENTS.md",
+				"origin/main",
+				"ott/rules",
+				messages,
+			),
 		).toEqual({ kind: "same" });
 		expect(await refs(main)).toEqual([base, base]);
 	});
@@ -6703,7 +6709,7 @@ describe("landFileOnTarget (OTTR-1365)", () => {
 		writeFileSync(join(main, "AGENTS.md"), "rules v1");
 
 		await expect(
-			landFileOnTarget(main, "AGENTS.md", "main", "ott/rules", messages),
+			landFileOnTarget(main, "AGENTS.md", "origin/main", "ott/rules", messages),
 		).rejects.toThrow("is not origin/main");
 		expect(await refs(main)).toEqual([ahead, base]);
 		expect(await must(main, "status", "--porcelain")).toBe("?? AGENTS.md");
@@ -6715,10 +6721,70 @@ describe("landFileOnTarget (OTTR-1365)", () => {
 		writeFileSync(join(main, "AGENTS.md"), "rules v1");
 
 		await expect(
-			landFileOnTarget(main, "AGENTS.md", "main", "ott/rules", messages),
+			landFileOnTarget(main, "AGENTS.md", "origin/main", "ott/rules", messages),
 		).rejects.toThrow("does not have main checked out");
 		expect(await refs(main)).toEqual([base, base]);
 		expect(await must(main, "rev-parse", "HEAD")).toBe(base);
+	});
+
+	// A local-only target: a plain repo with no remote, the board target a bare "main".
+	async function localRepo(): Promise<{ main: string; base: string }> {
+		const main = join(repo(), "main");
+		await must(dirname(main), "init", "-q", "-b", "main", main);
+		await must(main, "config", "core.excludesFile", "");
+		writeFileSync(join(main, "src.txt"), "s");
+		await must(main, "add", ".");
+		await must(main, "commit", "-q", "-m", "init");
+		return { main, base: await must(main, "rev-parse", "HEAD") };
+	}
+
+	test("a local-only target lands an untracked file on refs/heads/main and leaves the checkout clean", async () => {
+		const { main, base } = await localRepo();
+		writeFileSync(join(main, "AGENTS.md"), "rules v1");
+
+		const r = await landFileOnTarget(
+			main,
+			"AGENTS.md",
+			"main",
+			"ott/rules",
+			messages,
+		);
+
+		expect(r).toEqual({ kind: "landed", sha: expect.any(String), old: base });
+		if (r.kind !== "landed") return;
+		expect(await must(main, "rev-parse", "refs/heads/main")).toBe(r.sha);
+		expect(await must(main, "rev-parse", "HEAD")).toBe(r.sha);
+		expect(await must(main, "rev-parse", `${r.sha}^`)).toBe(base);
+		expect(await must(main, "show", `${r.sha}:AGENTS.md`)).toBe("rules v1");
+		expect(await must(main, "log", "-1", "--format=%s", r.sha)).toBe(
+			messages.add,
+		);
+		expect(await must(main, "status", "--porcelain")).toBe("");
+	});
+
+	test("a local-only target with the checkout on another branch throws and moves nothing", async () => {
+		const { main, base } = await localRepo();
+		await must(main, "checkout", "-q", "-b", "side");
+		writeFileSync(join(main, "AGENTS.md"), "rules v1");
+
+		await expect(
+			landFileOnTarget(main, "AGENTS.md", "main", "ott/rules", messages),
+		).rejects.toThrow("does not have main checked out");
+		expect(await must(main, "rev-parse", "refs/heads/main")).toBe(base);
+		expect(await must(main, "rev-parse", "HEAD")).toBe(base);
+		expect(await must(main, "status", "--porcelain")).toBe("?? AGENTS.md");
+	});
+
+	test("an empty target throws and moves nothing", async () => {
+		const { main, base } = await localRepo();
+		writeFileSync(join(main, "AGENTS.md"), "rules v1");
+
+		for (const target of ["", "origin/"])
+			await expect(
+				landFileOnTarget(main, "AGENTS.md", target, "ott/rules", messages),
+			).rejects.toThrow("no target branch");
+		expect(await must(main, "rev-parse", "refs/heads/main")).toBe(base);
+		expect(await must(main, "status", "--porcelain")).toBe("?? AGENTS.md");
 	});
 });
 

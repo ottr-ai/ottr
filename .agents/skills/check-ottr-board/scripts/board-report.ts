@@ -3,7 +3,7 @@
 // Board mode: bun <skill-dir>/scripts/board-report.ts (inside ottr-server-1). Host mode:
 //   docker exec -i ottr-server-1 bun - < <skill-dir>/scripts/board-report.ts
 // Read-only: only GET requests, stat, git status and the read-only inspectMainCheckout
-// (src/mainCheckout.ts). SKILL.md step 3 holds the verdict
+// and ownerFindings (src/mainCheckout.ts). SKILL.md step 3 holds the verdict
 // table this file implements — change both in the same commit.
 import { existsSync, statSync } from "node:fs";
 
@@ -281,10 +281,12 @@ export const MAIN_CHECKOUT_CANDIDATES: string[] = [
 	new URL("../../../../src/mainCheckout.ts", import.meta.url).href,
 ];
 
-/** inspectMainCheckout's and describeFinding's shapes (src/mainCheckout.ts); the findings
- * stay opaque here: only describeFinding reads them. */
+/** inspectMainCheckout's, ownerFindings' and describeFinding's shapes (src/mainCheckout.ts);
+ * the findings stay opaque here: only describeFinding reads them. `owners` is null when the
+ * module predates ownerFindings. */
 type MainCheckout = {
 	inspect: (mainPath: string, branch: string) => Promise<unknown[]>;
+	owners: ((project: string, mainPath: string) => unknown[]) | null;
 	describe: (project: string, f: unknown) => string;
 };
 
@@ -306,6 +308,10 @@ async function resolveMainCheckout(
 			}
 			return {
 				inspect: mod.inspectMainCheckout as MainCheckout["inspect"],
+				owners:
+					typeof mod.ownerFindings === "function"
+						? (mod.ownerFindings as NonNullable<MainCheckout["owners"]>)
+						: null,
 				describe: mod.describeFinding as MainCheckout["describe"],
 			};
 		} catch (e) {
@@ -557,8 +563,9 @@ function findingBranch(p: Project): string | null {
 	return r.exitCode === 0 ? r.stdout.toString().trim() : null;
 }
 
-/** The "Main checkout findings" section: the supervisor's own read of each
- * git project's main checkout, one line per finding. It repairs nothing. */
+/** The "Main checkout findings" section: the supervisor's own reads of each git
+ * project's main checkout (inspectMainCheckout, then the owner read), one line per
+ * finding. It repairs nothing. */
 async function mainFindingsSection(projects: Project[]): Promise<string[]> {
 	const out = ["", "## Main checkout findings"];
 	const mc = await resolveMainCheckout(MAIN_CHECKOUT_CANDIDATES);
@@ -568,15 +575,20 @@ async function mainFindingsSection(projects: Project[]): Promise<string[]> {
 		);
 		return out;
 	}
+	if (mc.owners === null)
+		out.push(
+			"WARNING: owner checks unavailable (the mainCheckout module has no ownerFindings export)",
+		);
 	for (const p of projects) {
 		if (p.gitless) continue;
 		const branch = findingBranch(p);
-		if (branch === null) {
+		const findings: unknown[] = [
+			...(branch === null ? [] : await mc.inspect(p.path, branch)),
+			...(mc.owners?.(p.name, p.path) ?? []),
+		];
+		if (branch === null)
 			out.push(`- ${p.name}: no origin target, not inspected`);
-			continue;
-		}
-		const findings = await mc.inspect(p.path, branch);
-		if (findings.length === 0) out.push(`- ${p.name}: no findings`);
+		else if (findings.length === 0) out.push(`- ${p.name}: no findings`);
 		for (const f of findings) out.push(`- ${mc.describe(p.name, f)}`);
 	}
 	return out;

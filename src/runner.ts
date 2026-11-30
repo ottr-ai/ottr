@@ -1812,6 +1812,11 @@ interface StartOptions {
 	worker?: WorkerTarget | null;
 	/** Merge agents stay local but drop to the project uid on a root Linux board. */
 	localMerge?: LocalMergeIdentity;
+	/** Top-level names of the project dir a main-checkout run opens to the turn
+	 * uid (an interview's `AGENTS.md`, docs/specs/main-checkout-guard.md
+	 * section 1). Rides only the classic worker request; a local or microVM run
+	 * ignores it. */
+	mainFiles?: readonly string[];
 	/** Host grant for isolated local merges; never forwarded to workers or microVMs. */
 	authBroker?: { url: string; token: string } | null;
 	/** Set: run the turn in a fresh microVM on vm-runner (docs/adr/0009-microvm-workers.md);
@@ -2636,6 +2641,7 @@ function startWorkerRun(s: RunStart, worker: WorkerTarget): RunHandle {
 					: o.board.project),
 			githubReadEnv: withoutDatabaseUrl(o.githubReadEnv),
 			...(project === undefined ? {} : { lists: workerTurnLists(project) }),
+			...(o.mainFiles === undefined ? {} : { mainFiles: [...o.mainFiles] }),
 		},
 		worker,
 		sink,

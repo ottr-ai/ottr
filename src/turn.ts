@@ -1189,9 +1189,9 @@ export interface TurnOps {
 	 * not-wired reason. */
 	commitFileOnBranch?: typeof commitFileOnBranch;
 	/** OTTR-1365, a non-PR project's rules interview: lands the saved file on the target
-	 * (commit on origin/<branch>, local <branch> moved with the expected old value, index
-	 * entry reset). Optional like commitFileOnBranch: absent parks with the not-wired
-	 * reason. */
+	 * (commit on origin/<branch>, or on the local branch for a local-only target; local
+	 * <branch> moved with the expected old value, index entry reset). Optional like
+	 * commitFileOnBranch: absent parks with the not-wired reason. */
 	landFileOnTarget?: typeof landFileOnTarget;
 	/** OTTR-800: deletes the pushed remote card branch when a PR-mode card ends (git() adds the host auth). */
 	deleteRemoteBranch?: typeof deleteRemoteBranch;
@@ -7142,6 +7142,9 @@ export function createTurnLoop(
 			model: route.runModel,
 			sessionName: idn.sessionName,
 			worker: route.vmTurn ? null : route.liveWorker,
+			// OTTR-1365: the interview saves AGENTS.md in the protected main checkout, so
+			// the layout grants the turn that one file (docs/specs/main-checkout-guard.md).
+			...(idn.interview && { mainFiles: ["AGENTS.md"] }),
 			...(kind === "merge" && {
 				localMerge: { workspaceRoot: dirname(e.path) },
 			}),
@@ -8325,18 +8328,23 @@ export function createTurnLoop(
 
 	/** OTTR-1365: a non-PR project's rules interview saves AGENTS.md and never commits
 	 * (the turn cannot write the main checkout's refs). The board lands the file on the
-	 * target itself and pushes it like the Push to origin route. The landed commit is the
-	 * card's receipt (mainBase), so a failed push stays retryable by the supervisor's
-	 * ahead-main repair; the card still settles. A local main that is not exactly
-	 * origin/<branch> parks the card with the reason (docs/specs/main-checkout-guard.md
-	 * "Server steps"). */
+	 * target itself. An origin/<branch> target pushes it like the Push to origin route;
+	 * a local-only target keeps the commit local. The landed commit is the card's receipt
+	 * (mainBase), so a failed push stays retryable by the supervisor's ahead-main repair;
+	 * the card still settles. No target, or a main checkout that is not on the target
+	 * (or, for origin/<branch>, not exactly at it), parks the card with the reason
+	 * (docs/specs/main-checkout-guard.md "Server steps"). */
 	async function landInterviewFile(st: TurnSettle): Promise<void> {
 		if (st.result.outcome?.status !== "answered") return;
 		if (!(await canShipPr(st))) return;
-		if (!st.header.target.startsWith("origin/")) {
-			await st.log(
-				`! the rules file stays uncommitted: the target ${st.header.target || "(none)"} is no origin/ branch the board can push`,
-			);
+		const target = localTargetBranch(st.header.target);
+		if (target === null) {
+			st.prNext = {
+				stage: "merging",
+				state: "needs_you",
+				needsReason:
+					"The board has no target branch to commit the rules file on. Set the project's target branch and reply.",
+			};
 			return;
 		}
 		const landOp = ops.landFileOnTarget;
@@ -8349,12 +8357,11 @@ export function createTurnLoop(
 			};
 			return;
 		}
-		const target = st.header.target.slice("origin/".length);
 		const cardBranch = `ott/${st.id.toLowerCase()}-${slugify(st.task.title)}`;
 		const landed = await landOp(
 			st.e.path,
 			"AGENTS.md",
-			target,
+			st.header.target,
 			cardBranch,
 			{
 				add: "docs: add AGENTS.md for tracker agents",
@@ -8376,6 +8383,12 @@ export function createTurnLoop(
 			branch: cardBranch,
 			mainBase: landed.sha,
 		});
+		if (!st.header.target.startsWith("origin/")) {
+			await st.log(
+				`- committed the rules file on ${target} at ${landed.sha.slice(0, 7)}; the target has no origin branch, so nothing is pushed`,
+			);
+			return;
+		}
 		await st.log(
 			`- committed the rules file on ${target} at ${landed.sha.slice(0, 7)} (was ${landed.old.slice(0, 7)})`,
 		);

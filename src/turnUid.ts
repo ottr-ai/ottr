@@ -589,11 +589,13 @@ export function chownTreeFd(
  * project's checkout, and the project dir and its git dir get the protected
  * layout: the turn can commit on its card branch but cannot move the target
  * ref or write the main working tree. A main-checkout run (cwd is the
- * project dir itself): `.git` and `.worktrees` keep the protected layout,
- * the main working tree becomes the uid's, and the project dir goes to
- * root:gid 01770, so the turn can edit and add files but cannot commit on
- * main or rename `.git`. The cwd walk is skipped there: it would hand `.git`
- * and every `.worktrees/<id>` to the uid.
+ * project dir itself) gets exactly the same protected layout, so the turn
+ * has no write access to the main working tree, except the `mainFiles` of
+ * the request (an interview's `AGENTS.md`): an existing one becomes the
+ * uid's, an absent one makes the project dir root:gid 01770 for the run, so
+ * the turn can create it but cannot rename or remove root's entries. The
+ * cwd walk is skipped there: it would hand `.git` and every
+ * `.worktrees/<id>` to the uid.
  *
  * Every path below the workspace root is resolved per component from a
  * pinned root fd with O_NOFOLLOW|O_DIRECTORY: a uid-owned dir would let the
@@ -610,7 +612,10 @@ export function prepareRunWorkspace(
 	ids: TurnIdentity,
 	workspaceRoot: string,
 	project?: string,
+	opts?: { mainFiles?: readonly string[] },
 ): void {
+	const mainFiles = opts?.mainFiles ?? [];
+	for (const name of mainFiles) assertMainFileName(name);
 	const rel = relative(workspaceRoot, cwd);
 	if (rel === "" || isAbsolute(rel) || rel.startsWith(".."))
 		throw new Error(
@@ -657,7 +662,10 @@ export function prepareRunWorkspace(
 		// must be a real directory; a planted `.git` symlink is refused).
 		const projectFd = pinUnder(rootFd, [firstSegment]);
 		try {
-			if (privileged) protectPinned(projectFd, ids, mode);
+			// Only a main-checkout run opens its mainFiles; a worktree run
+			// ignores them.
+			if (privileged)
+				protectPinned(projectFd, ids, mode === "main" ? mainFiles : []);
 			else {
 				const gitFd = pinChild(projectFd, ".git");
 				try {
@@ -682,6 +690,28 @@ function ownTreeFd(fd: number, ids: TurnIdentity): void {
 	chownSync(`/proc/self/fd/${fd}`, ids.uid, ids.gid);
 	chownTreeFd(fd, ids);
 	chmodSync(`/proc/self/fd/${fd}`, 0o700);
+}
+
+/** Names a main-checkout run may open: one plain entry of the project dir,
+ * never a path, `.git`, `.worktrees` or a dot name. */
+const RESERVED_MAIN_FILES: ReadonlySet<string> = new Set([
+	".",
+	"..",
+	".git",
+	".worktrees",
+]);
+function assertMainFileName(name: unknown): void {
+	if (
+		typeof name !== "string" ||
+		name === "" ||
+		name.includes("/") ||
+		name.includes("\0") ||
+		RESERVED_MAIN_FILES.has(name) ||
+		Buffer.byteLength(name) > 255
+	)
+		throw new Error(
+			`turn-uid: invalid main file name ${JSON.stringify(name)}; refusing`,
+		);
 }
 
 /** Root-owned file inside `<project>/.git`: present, the main working tree
@@ -719,6 +749,10 @@ const STICKY_DIRS: ReadonlySet<string> = new Set([
 	".git/refs",
 	".git/logs",
 	".git/logs/refs",
+	// The dir that holds the real packed-refs (relocatePackedRefs): the turn
+	// creates and unlinks its own packed-refs.lock here, but the sticky bit
+	// denies a rename over root's packed-refs.
+	".git/ottr-packed",
 ]);
 const CLOSED_DIRS: ReadonlySet<string> = new Set([
 	"",
@@ -736,6 +770,10 @@ const CREATED_TURN_DIRS = [
 	["logs", "refs", "remotes"],
 ] as const;
 const EMPTY_PACKED_REFS = "# pack-refs with: peeled fully-peeled sorted \n";
+/** The root-owned dir and the link target relocatePackedRefs gives
+ * `packed-refs`. */
+const PACKED_DIR = "ottr-packed";
+const PACKED_TARGET = `${PACKED_DIR}/packed-refs`;
 /** Project-dir entries the main working-tree walk leaves to their own rules. */
 const MAIN_TREE_SKIP: ReadonlySet<string> = new Set([".git", ".worktrees"]);
 
@@ -743,6 +781,8 @@ const MAIN_TREE_SKIP: ReadonlySet<string> = new Set([".git", ".worktrees"]);
  * "" is the project dir itself). */
 export function layoutRole(rel: string): LayoutRole {
 	if (CLOSED_DIRS.has(rel)) return "closed";
+	if (rel.startsWith(`.git/${PACKED_DIR}/`))
+		return rel === `.git/${PACKED_TARGET}` ? "server" : "turn";
 	if (STICKY_DIRS.has(rel)) return "sticky";
 	for (const part of TURN_PARTS)
 		if (rel === part || rel.startsWith(`${part}/`)) return "turn";
@@ -756,7 +796,7 @@ export function protectMainCheckout(
 ): void {
 	const projectFd = openPinnedDir(projectDir);
 	try {
-		protectPinned(projectFd, ids, "worktree");
+		protectPinned(projectFd, ids, []);
 	} finally {
 		closeSync(projectFd);
 	}
@@ -773,27 +813,26 @@ function openPinnedDir(dir: string): number {
 }
 
 /**
- * `.git` and `.worktrees` get the protected layout in both modes. A worktree
- * run also closes the project dir (0750) and, once per marker, walks the
- * main working tree to root. A main-checkout run makes the project dir
- * sticky (01770: the turn can add an entry, but cannot rename `.git`),
- * removes the marker, and hands every working-tree entry to the uid.
+ * The protected layout: `.git` and `.worktrees` get their roles, the project
+ * dir is closed (0750), and, once per marker, the walk takes the main
+ * working tree to root. `mainFiles` (a main-checkout run only) then opens
+ * those top-level names to the turn: see openMainFiles.
  */
 function protectPinned(
 	projectFd: number,
 	ids: TurnIdentity,
-	mode: "worktree" | "main",
+	mainFiles: readonly string[],
 ): void {
 	// Top-down: each dir is closed before its entries are walked, so a running
 	// turn of the same uid cannot rename an entry of a dir the walk passed.
-	closeDirFd(projectFd, mode === "main" ? "sticky" : layoutRole(""), ids);
+	closeDirFd(projectFd, layoutRole(""), ids);
 	const gitFd = pinChild(projectFd, ".git");
 	try {
 		closeDirFd(gitFd, layoutRole(".git"), ids);
 		// Read before the `.git` walk: the walk makes any marker root-owned.
 		const marked = rootOwnedMarker(gitFd);
 		ensureTurnDirs(gitFd);
-		ensurePackedRefs(gitFd);
+		relocatePackedRefs(gitFd);
 		ensureExclude(gitFd, ids);
 		layoutTree(gitFd, ".git", ids);
 		const worktreesFd = pinChildIfPresent(projectFd, ".worktrees");
@@ -804,24 +843,62 @@ function protectPinned(
 				closeSync(worktreesFd);
 			}
 		}
-		if (mode === "main") {
-			// The marker goes before the working tree changes owner: a run that
-			// fails midway still makes the next worktree run walk it back.
-			removeMarker(gitFd);
-			const viaProject = `/proc/self/fd/${projectFd}`;
-			chownTreeFd(projectFd, ids, (p) =>
-				p === viaProject
-					? readdirSync(p).filter((e) => !MAIN_TREE_SKIP.has(e))
-					: readdirSync(p),
-			);
-		} else if (!marked) {
+		if (!marked) {
 			layoutTree(projectFd, "", ids, MAIN_TREE_SKIP);
 			removeMarker(gitFd);
 			createExclusive(`/proc/self/fd/${gitFd}/${MAIN_PROTECTED_MARKER}`, "");
 		}
+		if (mainFiles.length > 0) {
+			// The marker goes before any name opens: a run that fails midway
+			// still makes the next worktree run walk the working tree back to
+			// root, the file this run's turn wrote included.
+			removeMarker(gitFd);
+			openMainFiles(projectFd, mainFiles, ids);
+		}
 	} finally {
 		closeSync(gitFd);
 	}
+}
+
+/**
+ * Opens each top-level name of a main-checkout run to the turn. An existing
+ * regular file becomes the uid's (anchored, never followed; a hard-linked one
+ * is refused, as its other names would change owner too). An absent name
+ * makes the project dir root:gid 01770 for the run: the turn can create it,
+ * but the sticky bit denies a rename or removal of root's entries (`.git`).
+ * A symlink, a dir or another type at the name fails the run.
+ */
+function openMainFiles(
+	projectFd: number,
+	mainFiles: readonly string[],
+	ids: TurnIdentity,
+): void {
+	// Always sticky for a listed file: a tool that saves through a temp file
+	// plus a rename needs to create the temp name and replace the uid-owned
+	// file; sticky still denies the uid a rename or removal of root's entries.
+	for (const name of mainFiles) {
+		let fd: number;
+		try {
+			fd = openSync(`/proc/self/fd/${projectFd}/${name}`, oPath | oNoFollow);
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException).code;
+			if (code === "ENOENT") continue;
+			if (code === "ELOOP")
+				throw new Error(`turn-uid: refusing planted symlink ${name}`);
+			throw err;
+		}
+		try {
+			const st = fstatSync(fd);
+			if (!st.isFile() || st.nlink !== 1)
+				throw new Error(
+					`turn-uid: refusing main file ${name}: not a plain regular file`,
+				);
+			chownSync(`/proc/self/fd/${fd}`, ids.uid, ids.gid);
+		} finally {
+			closeSync(fd);
+		}
+	}
+	if (mainFiles.length > 0) closeDirFd(projectFd, "sticky", ids);
 }
 
 /** Owner root:gid and the fixed mode of a closed or sticky dir. */
@@ -923,13 +1000,63 @@ function ensureTurnDirs(gitFd: number): void {
 	}
 }
 
-/** A header-only `packed-refs` when absent: the turn cannot create the file
- * in the closed git dir, and the server's git finds the same empty set. */
-function ensurePackedRefs(gitFd: number): void {
+/**
+ * Moves `.git/packed-refs` into the dir `.git/ottr-packed` and leaves a
+ * symlink `packed-refs -> ottr-packed/packed-refs` (OTTR-1365). Git takes
+ * the packed-refs lock beside the link's target and renames the lock over
+ * the target, and `git pack-refs` keeps the link. In the closed git dir the
+ * turn could not create `.git/packed-refs.lock`, so every ref deletion of a
+ * card worktree failed: a cherry-pick left `CHERRY_PICK_HEAD`, and the next
+ * merge refused. The sticky `ottr-packed` dir lets the turn take and drop
+ * that lock, but never replace root's file. An absent file becomes a
+ * header-only one, so the turn cannot create it. Changes no owner or mode:
+ * the layout walk does that. A planted link target, a non-dir
+ * `ottr-packed`, or a second copy of the file fails the run.
+ */
+export function relocatePackedRefs(gitFd: number): void {
+	const via = `/proc/self/fd/${gitFd}`;
+	let dirFd = pinChildIfPresent(gitFd, PACKED_DIR);
+	if (dirFd === null) {
+		try {
+			mkdirSync(`${via}/${PACKED_DIR}`, 0o700);
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+		}
+		dirFd = pinChild(gitFd, PACKED_DIR);
+	}
 	try {
-		createExclusive(`/proc/self/fd/${gitFd}/packed-refs`, EMPTY_PACKED_REFS);
+		const link = `${via}/packed-refs`;
+		const target = `/proc/self/fd/${dirFd}/packed-refs`;
+		const linkSt = lstatIfPresent(link);
+		const targetSt = lstatIfPresent(target);
+		if (targetSt !== null && !targetSt.isFile())
+			throw new Error(`turn-uid: refusing planted ${PACKED_TARGET}`);
+		if (linkSt?.isSymbolicLink()) {
+			if (readlinkSync(link) !== PACKED_TARGET)
+				throw new Error("turn-uid: refusing planted packed-refs symlink");
+			if (targetSt === null) createExclusive(target, EMPTY_PACKED_REFS);
+			return;
+		}
+		if (linkSt !== null) {
+			if (!linkSt.isFile() || targetSt !== null)
+				throw new Error(
+					`turn-uid: refusing planted packed-refs beside ${PACKED_TARGET}`,
+				);
+			renameSync(link, target);
+		} else if (targetSt === null) createExclusive(target, EMPTY_PACKED_REFS);
+		symlinkSync(PACKED_TARGET, link);
+	} finally {
+		closeSync(dirFd);
+	}
+}
+
+/** lstat that returns null only for an absent entry. */
+function lstatIfPresent(path: string): Stats | null {
+	try {
+		return lstatSync(path);
 	} catch (err) {
-		if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw err;
 	}
 }
 
@@ -956,7 +1083,7 @@ function layoutTree(
 			try {
 				for (const entry of readdirSync(viaDir)) {
 					const rel = dir.rel === "" ? entry : `${dir.rel}/${entry}`;
-					if (skip.has(rel)) continue;
+					if (skip.has(rel) || isGitLock(rel)) continue;
 					const sub = layoutEntry(`${viaDir}/${entry}`, rel, ids);
 					if (sub !== null) dirs.push({ fd: sub, rel });
 				}
@@ -967,6 +1094,18 @@ function layoutTree(
 	} finally {
 		for (const dir of dirs) if (dir.fd !== rootFd) closeSync(dir.fd);
 	}
+}
+
+/**
+ * A git lock file below `.git` (`packed-refs.lock`, `refs/stash.lock`, ...):
+ * the layout walk and the drift check leave it as it is. A lock in flight
+ * belongs to a live git: a chown to root would make the lock of a turn's
+ * git one the turn cannot rename or unlink in a sticky dir, and a chown of
+ * root's lock to the uid would let the turn rename it over a server file.
+ * Working-tree files such as `bun.lock` are not git locks.
+ */
+function isGitLock(rel: string): boolean {
+	return rel.startsWith(".git/") && rel.endsWith(".lock");
 }
 
 /** One entry of layoutTree; returns the pinned fd of a dir to descend into. */
@@ -1041,10 +1180,11 @@ function layoutLink(
  * layout requires. A root-owned marker means the protected layout of a
  * worktree run: the project dir, `.worktrees`, the top-level main
  * working-tree entries and every `.git` entry must be root's, except the
- * turn parts, which must be the uid's. Without the marker (an open
- * main-checkout run, or a project never protected yet) only the turn parts
- * below `.git` are checked, so a root-owned file in a card gitdir
- * (OTTR-1255) still counts. Non-root returns []. At most `limit` entries.
+ * turn parts, which must be the uid's. Without the marker (a main-checkout
+ * run that opened its mainFiles, or a project never protected yet) only the
+ * turn parts below `.git` are checked, so a root-owned file in a card gitdir
+ * (OTTR-1255) still counts. Git lock files are skipped (isGitLock).
+ * Non-root returns []. At most `limit` entries.
  */
 export function layoutOwnerDrift(
 	projectDir: string,
@@ -1085,7 +1225,8 @@ export function layoutOwnerDrift(
 			if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
 			throw err;
 		}
-		for (const entry of entries) pending.push(`${rel}/${entry}`);
+		for (const entry of entries)
+			if (!isGitLock(`${rel}/${entry}`)) pending.push(`${rel}/${entry}`);
 	}
 	return found;
 }

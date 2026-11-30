@@ -3824,22 +3824,28 @@ export async function commitFileOnBranch(
 
 /**
  * OTTR-1365, the rules interview on a non-PR project: the turn saves `file` and never
- * commits, so the board lands it on the target itself. The commit is built on
- * `origin/<branch>` with commitFileOnBranch (on `cardBranch`), then local `<branch>`
- * moves to it with the expected old value, and the file's index entry follows HEAD, so
- * the checkout reads clean. The main checkout must have `<branch>` checked out at
- * exactly `origin/<branch>`: any other state throws with the reason and moves nothing.
+ * commits, so the board lands it on the target itself. `target` is the board target as-is:
+ * - `origin/<b>`: the main checkout must have `<b>` checked out at exactly `origin/<b>`;
+ *   the commit is built on `refs/remotes/origin/<b>`.
+ * - a bare `<b>` (a local-only target with no origin branch): the main checkout must have
+ *   `<b>` checked out; the commit is built on the current `refs/heads/<b>`.
+ * commitFileOnBranch builds the commit (on `cardBranch`), then local `<b>` moves to it with
+ * the expected old value, and the file's index entry follows HEAD, so the checkout reads
+ * clean. An empty target or any other state throws with the reason and moves nothing.
  * "same" when the file is ignored (local-only), missing, or unchanged. Ref writes and
  * the index reset run on the live-refs stub, like resetBranchTo.
  */
 export async function landFileOnTarget(
 	mainPath: string,
 	file: string,
-	branch: string,
+	target: string,
 	cardBranch: string,
 	messages: { add: string; update: string },
 	identity: CommitIdentity | null = null,
 ): Promise<{ kind: "same" } | { kind: "landed"; sha: string; old: string }> {
+	const tracked = target.startsWith("origin/");
+	const branch = tracked ? target.slice("origin/".length) : target;
+	if (branch === "") throw new Error("the board has no target branch");
 	const s = await openGitStub(mainPath, true);
 	if (!("run" in s))
 		throw new Error(`cannot open the main checkout: ${s.stderr.trim()}`);
@@ -3849,27 +3855,31 @@ export async function landFileOnTarget(
 			throw new Error(
 				`the main checkout does not have ${branch} checked out (HEAD is ${head.stdout.trim() || "detached"})`,
 			);
+		const refs = [`refs/heads/${branch}`];
+		if (tracked) refs.push(`refs/remotes/origin/${branch}`);
 		const [old = null, origin = null] = await Promise.all(
-			[`refs/heads/${branch}`, `refs/remotes/origin/${branch}`].map(
-				async (ref) => {
-					const r = await s.run([
-						"rev-parse",
-						"--verify",
-						"--quiet",
-						`${ref}^{commit}`,
-					]);
-					return r.code === 0 ? r.stdout.trim() : null;
-				},
-			),
+			refs.map(async (ref) => {
+				const r = await s.run([
+					"rev-parse",
+					"--verify",
+					"--quiet",
+					`${ref}^{commit}`,
+				]);
+				return r.code === 0 ? r.stdout.trim() : null;
+			}),
 		);
-		if (old === null || origin === null || old !== origin)
+		if (old === null)
+			throw new Error(`local ${branch} has no commit to build on`);
+		if (tracked && old !== origin)
 			throw new Error(
-				`local ${branch} (${old?.slice(0, 7) ?? "missing"}) is not origin/${branch} (${origin?.slice(0, 7) ?? "missing"})`,
+				`local ${branch} (${old.slice(0, 7)}) is not origin/${branch} (${origin?.slice(0, 7) ?? "missing"})`,
 			);
 		const built = await commitFileOnBranch(
 			mainPath,
 			file,
-			`refs/remotes/origin/${branch}`,
+			// The local-only base is the tip read above, so the guarded move below fails
+			// rather than drop a commit that lands on <b> in between.
+			tracked ? `refs/remotes/origin/${branch}` : old,
 			cardBranch,
 			messages,
 			identity,

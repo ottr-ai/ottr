@@ -12,6 +12,7 @@ import {
 	rmSync,
 } from "node:fs";
 import path from "node:path";
+import { layoutOwnerDrift, projectTurnUid } from "./turnUid.ts";
 import {
 	abortRealRebase,
 	type GitResult,
@@ -218,6 +219,26 @@ export async function inspectMainCheckout(
 		});
 	}
 	return out;
+}
+
+/**
+ * Read-only: the supervisor's owner read (layoutOwnerDrift for the project's turn uid) as
+ * findings. Never throws: a failed read is one error finding. Non-root returns [], like
+ * layoutOwnerDrift.
+ */
+export function ownerFindings(
+	project: string,
+	mainPath: string,
+): MainFinding[] {
+	try {
+		return layoutOwnerDrift(mainPath, projectTurnUid(project)).map(
+			(d): MainFinding => ({ kind: "owner", ...d }),
+		);
+	} catch (e) {
+		return [
+			{ kind: "error", error: e instanceof Error ? e.message : String(e) },
+		];
+	}
 }
 
 const short = (sha: string) => sha.slice(0, 7);

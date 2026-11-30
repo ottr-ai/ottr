@@ -6,6 +6,7 @@ import {
 	closeSync,
 	existsSync,
 	fstatSync,
+	linkSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
@@ -51,6 +52,7 @@ import {
 	projectTurnUid,
 	protectMainCheckout,
 	releaseLayerCopyUse,
+	relocatePackedRefs,
 	resolvePinnedLayer,
 	retargetCacheLinks,
 	STORE_MOUNT_BLOCKED,
@@ -2077,18 +2079,19 @@ rootTest("prepareRunWorkspace chowns cwd and the project git dir", () => {
 		.replace("gitdir: ", "")
 		.trim();
 	expect(statSync(wtGitDir).uid).toBe(ids.uid);
-	// A main-checkout run (cwd is the project dir): `.git` keeps the protected
-	// layout, the working tree becomes the uid's, the project dir is sticky.
+	// A main-checkout run (cwd is the project dir) without mainFiles gets the
+	// same protected layout: a closed project dir, a root-owned working tree.
 	prepareRunWorkspace(main, ids, ws);
 	expect(statSync(main).uid).toBe(0);
 	expect(statSync(main).gid).toBe(ids.gid);
-	expect(statSync(main).mode & 0o7777).toBe(0o1770);
+	expect(statSync(main).mode & 0o7777).toBe(0o750);
 	expect(statSync(join(main, ".git")).uid).toBe(0);
 	expect(statSync(join(main, ".git")).gid).toBe(ids.gid);
 	expect(statSync(join(main, ".git")).mode & 0o7777).toBe(0o750);
 	expect(statSync(join(main, ".git", "HEAD")).uid).toBe(0);
-	expect(statSync(join(main, "f.txt")).uid).toBe(ids.uid);
+	expect(statSync(join(main, "f.txt")).uid).toBe(0);
 	expect(statSync(join(main, ".worktrees")).uid).toBe(0);
+	expect(statSync(join(main, ".git", MAIN_PROTECTED_MARKER)).uid).toBe(0);
 	// A planted `.git` pointer is never followed: the common dir comes from the
 	// board layout (<workspace>/<project>/.git), so this stays uid-owned only.
 	expect(existsSync(join(main, ".git", "planted-marker"))).toBe(false);
@@ -2224,6 +2227,11 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			[".git/config", "server"],
 			[".git/index", "server"],
 			[".git/packed-refs", "server"],
+			[".git/ottr-packed", "sticky"],
+			[".git/ottr-packed/packed-refs", "server"],
+			[".git/ottr-packed/packed-refs.lock", "turn"],
+			[".git/ottr-packed/x", "turn"],
+			[".git/ottr-packedx", "server"],
 			[".git/logs/HEAD", "server"],
 			[".git/hooks/pre-commit", "server"],
 			[".git/info", "server"],
@@ -2253,8 +2261,8 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 	);
 
 	/** Fixture git as this process's uid: explicit cwd and identity, never the
-	 * code under test. */
-	function fixtureGit(cwd: string, ...argv: string[]): string {
+	 * code under test. Reports instead of throwing. */
+	function gitResult(cwd: string, ...argv: string[]) {
 		const r = Bun.spawnSync(
 			[
 				"git",
@@ -2275,9 +2283,19 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 				},
 			},
 		);
+		return {
+			exitCode: r.exitCode,
+			stdout: r.stdout.toString(),
+			stderr: r.stderr.toString(),
+		};
+	}
+
+	/** gitResult that throws on a failure and returns the trimmed stdout. */
+	function fixtureGit(cwd: string, ...argv: string[]): string {
+		const r = gitResult(cwd, ...argv);
 		if (r.exitCode !== 0)
-			throw new Error(`git ${argv.join(" ")} failed: ${r.stderr.toString()}`);
-		return r.stdout.toString().trim();
+			throw new Error(`git ${argv.join(" ")} failed: ${r.stderr}`);
+		return r.stdout.trim();
 	}
 
 	/** A command as the turn uid, the same setpriv drop the runtime tests use. */
@@ -2416,50 +2434,355 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 	);
 
 	rootTest(
-		"agent-data: a protected run refuses a commit on main, a main-checkout run opens only the working tree, the next run restores it",
+		"agent-data: a main-checkout run opens only its mainFiles, and the next worktree run takes them back",
 		() => {
 			const f = layoutFixture("agent-data");
 			const marker = join(f.main, ".git", MAIN_PROTECTED_MARKER);
 			const mainTip = f.tip("refs/heads/main");
+			const agents = join(f.main, "AGENTS.md");
+			const write = (text: string, name: string) =>
+				asTurn(f.ids, f.main, [
+					"sh",
+					"-c",
+					'printf "%s" "$1" > "$2"',
+					"sh",
+					text,
+					name,
+				]).exitCode;
+			const interview = () =>
+				prepareRunWorkspace(f.main, f.ids, f.ws, "agent-data", {
+					mainFiles: ["AGENTS.md"],
+				});
 
 			prepareRunWorkspace(f.wt, f.ids, f.ws, "agent-data");
 			expect(existsSync(marker)).toBe(true);
 			expectMainCommitRefused(f.ids, f.main, f.tip);
-			expect(f.tip("refs/heads/main")).toBe(mainTip);
 
-			// The interview turn runs in the main checkout: it can write a new
-			// AGENTS.md and edit a tracked file, but main and `.git` stay closed.
+			// A grill, scout or inbox run (no mainFiles): the main working tree
+			// stays closed, and the marker stays.
 			prepareRunWorkspace(f.main, f.ids, f.ws, "agent-data");
-			expect(existsSync(marker)).toBe(false);
-			expect(statSync(join(f.main, ".git")).uid).toBe(0);
-			expect(
-				asTurn(f.ids, f.main, ["sh", "-c", "printf rules > AGENTS.md"])
-					.exitCode,
-			).toBe(0);
-			expect(
-				asTurn(f.ids, f.main, ["sh", "-c", "printf y > f.txt"]).exitCode,
-			).toBe(0);
-			expect(readFileSync(join(f.main, "f.txt"), "utf8")).toBe("y");
+			expect(statSync(marker).uid).toBe(0);
+			expect(statSync(f.main).mode & 0o7777).toBe(0o750);
+			expect(write("y", "f.txt")).not.toBe(0);
+			expect(write("n", "new.txt")).not.toBe(0);
+			expect(existsSync(join(f.main, "new.txt"))).toBe(false);
 			expectMainCommitRefused(f.ids, f.main, f.tip);
-			expect(f.tip("refs/heads/main")).toBe(mainTip);
+
+			// An interview with AGENTS.md absent: the sticky project dir lets the
+			// turn create it, but not write a tracked file or rename `.git`.
+			interview();
+			expect(existsSync(marker)).toBe(false);
+			expect(statSync(f.main).uid).toBe(0);
+			expect(statSync(f.main).mode & 0o7777).toBe(0o1770);
+			expect(write("rules", "AGENTS.md")).toBe(0);
+			expect(write("y", "f.txt")).not.toBe(0);
 			expect(asTurn(f.ids, f.main, ["mv", ".git", "x"]).exitCode).not.toBe(0);
 			expect(existsSync(join(f.main, ".git", "HEAD"))).toBe(true);
 			expect(existsSync(join(f.main, "x"))).toBe(false);
+			expectMainCommitRefused(f.ids, f.main, f.tip);
 
+			// The next worktree run walks the working tree back to root.
 			prepareRunWorkspace(f.wt, f.ids, f.ws, "agent-data");
 			expect(statSync(marker).uid).toBe(0);
-			// The working tree the main-checkout run handed over is root's again.
-			expect(statSync(join(f.main, "f.txt")).uid).toBe(0);
-			expect(statSync(join(f.main, "AGENTS.md")).uid).toBe(0);
+			expect(statSync(f.main).mode & 0o7777).toBe(0o750);
+			expect(statSync(agents).uid).toBe(0);
+			expect(write("z", "AGENTS.md")).not.toBe(0);
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+
+			// An interview with AGENTS.md present: only that file opens. The
+			// project dir is sticky, so a save through a temp file plus a rename
+			// works, but root's entries cannot be replaced or removed.
+			interview();
+			expect(existsSync(marker)).toBe(false);
+			expect(statSync(f.main).mode & 0o7777).toBe(0o1770);
+			expect(statSync(agents).uid).toBe(f.ids.uid);
+			expect(write("more", "AGENTS.md")).toBe(0);
+			expect(write("y", "f.txt")).not.toBe(0);
 			expect(
-				asTurn(f.ids, f.main, ["sh", "-c", "printf z > f.txt"]).exitCode,
+				asTurn(f.ids, f.main, [
+					"sh",
+					"-c",
+					"printf more > .AGENTS.tmp && mv -f .AGENTS.tmp AGENTS.md",
+				]).exitCode,
+			).toBe(0);
+			expect(
+				asTurn(f.ids, f.main, [
+					"sh",
+					"-c",
+					"printf y > .f.tmp && mv -f .f.tmp f.txt",
+				]).exitCode,
 			).not.toBe(0);
-			expect(readFileSync(join(f.main, "f.txt"), "utf8")).toBe("y");
+			expect(readFileSync(join(f.main, "f.txt"), "utf8")).toBe("x\n");
 			expectMainCommitRefused(f.ids, f.main, f.tip);
+
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "agent-data");
+			expect(statSync(agents).uid).toBe(0);
+			expect(readFileSync(agents, "utf8")).toBe("more");
 			expect(f.tip("refs/heads/main")).toBe(mainTip);
 			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+
+			// A symlink or a hard-linked file at the name fails the run, and
+			// neither the link target nor the other name changes owner.
+			const config = join(f.main, ".git", "config");
+			rmSync(agents);
+			symlinkSync(config, agents);
+			expect(interview).toThrow(/turn-uid/);
+			expect(statSync(config).uid).toBe(0);
+			rmSync(agents);
+			linkSync(config, agents);
+			expect(interview).toThrow(/plain regular file/);
+			expect(statSync(config).uid).toBe(0);
 		},
 	);
+
+	/** A repo with ott/c1 at .worktrees/c1, a tag `t`, a branch `other` one
+	 * commit (b.txt) ahead of the first commit, main one commit (c.txt) ahead
+	 * of it, and every ref packed. */
+	function packedFixture(main: string) {
+		mkdirSync(main);
+		fixtureGit(main, "init", "-b", "main");
+		writeFileSync(join(main, "f.txt"), "x\n");
+		fixtureGit(main, "add", "f.txt");
+		fixtureGit(main, "commit", "-m", "init");
+		fixtureGit(main, "tag", "t");
+		const wt = join(main, ".worktrees", "c1");
+		fixtureGit(main, "worktree", "add", "-b", "ott/c1", wt);
+		fixtureGit(main, "checkout", "-b", "other");
+		writeFileSync(join(main, "b.txt"), "b\n");
+		fixtureGit(main, "add", "b.txt");
+		fixtureGit(main, "commit", "-m", "b");
+		const pick = fixtureGit(main, "rev-parse", "HEAD");
+		fixtureGit(main, "checkout", "main");
+		writeFileSync(join(main, "c.txt"), "c\n");
+		fixtureGit(main, "add", "c.txt");
+		fixtureGit(main, "commit", "-m", "c");
+		fixtureGit(main, "pack-refs", "--all");
+		// pack-refs prunes the emptied loose dirs; the daemon recreates
+		// refs/heads/ott the same way (ensureTurnDirs).
+		mkdirSync(join(main, ".git", "refs", "heads", "ott"), { recursive: true });
+		return { wt, pick, gitDir: join(main, ".git") };
+	}
+
+	/** `.git`, `.git/refs` and `.git/refs/heads` read-only for this uid, as
+	 * the closed dirs are for a turn uid; restored after `fn`. */
+	function withClosedGitDirs<T>(gitDir: string, fn: () => T): T {
+		const closed = [
+			gitDir,
+			join(gitDir, "refs"),
+			join(gitDir, "refs", "heads"),
+		];
+		for (const d of closed) chmodSync(d, 0o555);
+		try {
+			return fn();
+		} finally {
+			for (const d of closed) chmodSync(d, 0o755);
+		}
+	}
+
+	(isRoot ? test.skip : test)(
+		"control: without relocatePackedRefs a closed git dir leaves CHERRY_PICK_HEAD",
+		() => {
+			const main = join(freshDir("packed-control"), "proj");
+			const f = packedFixture(main);
+			const pick = withClosedGitDirs(f.gitDir, () =>
+				gitResult(f.wt, "cherry-pick", f.pick),
+			);
+			expect(pick.stderr).toContain("packed-refs.lock");
+			expect(
+				existsSync(join(f.gitDir, "worktrees", "c1", "CHERRY_PICK_HEAD")),
+			).toBe(true);
+		},
+	);
+
+	/** relocatePackedRefs on an fd this test opens on its own git dir. */
+	function relocateAt(gitDir: string): void {
+		const fd = openPinned(gitDir);
+		try {
+			relocatePackedRefs(fd);
+		} finally {
+			closeSync(fd);
+		}
+	}
+
+	test("relocatePackedRefs lets a worktree conclude a cherry-pick and a merge under a closed git dir", () => {
+		const main = join(freshDir("packed-relocate"), "proj");
+		const f = packedFixture(main);
+		const link = join(f.gitDir, "packed-refs");
+		const target = join(f.gitDir, "ottr-packed", "packed-refs");
+		const packedBefore = readFileSync(link, "utf8");
+		relocateAt(f.gitDir);
+		expect(lstatSync(link).isSymbolicLink()).toBe(true);
+		expect(readlinkSync(link)).toBe("ottr-packed/packed-refs");
+		expect(readFileSync(target, "utf8")).toBe(packedBefore);
+		expect(fixtureGit(main, "rev-parse", "refs/tags/t")).not.toBe("");
+		expect(fixtureGit(main, "rev-parse", "other")).toBe(f.pick);
+		// Idempotent: a second run keeps the link and the file.
+		relocateAt(f.gitDir);
+		expect(readlinkSync(link)).toBe("ottr-packed/packed-refs");
+		expect(readFileSync(target, "utf8")).toBe(packedBefore);
+
+		const [pick, merge] = withClosedGitDirs(f.gitDir, () => [
+			gitResult(f.wt, "cherry-pick", f.pick),
+			gitResult(f.wt, "merge", "--no-edit", "main"),
+		]);
+		for (const r of [pick, merge]) {
+			expect([r?.exitCode, r?.stderr]).toEqual([0, r?.stderr]);
+			expect(r?.stderr).not.toContain("packed-refs.lock");
+		}
+		const cardDir = join(f.gitDir, "worktrees", "c1");
+		expect(existsSync(join(cardDir, "CHERRY_PICK_HEAD"))).toBe(false);
+		expect(existsSync(join(cardDir, "MERGE_HEAD"))).toBe(false);
+		expect(existsSync(join(f.wt, "b.txt"))).toBe(true);
+		expect(existsSync(join(f.wt, "c.txt"))).toBe(true);
+
+		// The server's pack-refs keeps the link and writes the target.
+		fixtureGit(main, "pack-refs", "--all");
+		expect(readlinkSync(link)).toBe("ottr-packed/packed-refs");
+		const packed = readFileSync(target, "utf8");
+		expect(packed).toContain("refs/heads/ott/c1");
+		expect(packed).toContain(fixtureGit(main, "rev-parse", "ott/c1"));
+	});
+
+	test("relocatePackedRefs creates an absent file and refuses planted entries", () => {
+		// Absent: a header-only file behind the link.
+		const fresh = join(freshDir("packed-fresh"), ".git");
+		mkdirSync(fresh);
+		relocateAt(fresh);
+		expect(readlinkSync(join(fresh, "packed-refs"))).toBe(
+			"ottr-packed/packed-refs",
+		);
+		expect(
+			readFileSync(join(fresh, "ottr-packed", "packed-refs"), "utf8"),
+		).toBe("# pack-refs with: peeled fully-peeled sorted \n");
+
+		// A link to another target.
+		const planted = join(freshDir("packed-planted"), ".git");
+		mkdirSync(planted);
+		writeFileSync(join(planted, "elsewhere"), "");
+		symlinkSync("elsewhere", join(planted, "packed-refs"));
+		expect(() => relocateAt(planted)).toThrow(
+			/refusing planted packed-refs symlink/,
+		);
+		expect(readlinkSync(join(planted, "packed-refs"))).toBe("elsewhere");
+
+		// A regular file beside a second copy in the dir.
+		const both = join(freshDir("packed-both"), ".git");
+		mkdirSync(join(both, "ottr-packed"), { recursive: true });
+		writeFileSync(join(both, "packed-refs"), "a\n");
+		writeFileSync(join(both, "ottr-packed", "packed-refs"), "b\n");
+		expect(() => relocateAt(both)).toThrow(/refusing planted/);
+		expect(readFileSync(join(both, "packed-refs"), "utf8")).toBe("a\n");
+
+		// A symlinked ottr-packed dir.
+		const linkedDir = join(freshDir("packed-linked"), ".git");
+		mkdirSync(linkedDir);
+		symlinkSync(freshDir("packed-linked-out"), join(linkedDir, "ottr-packed"));
+		expect(() => relocateAt(linkedDir)).toThrow(/refusing planted entry/);
+	});
+
+	rootTest(
+		"the turn uid concludes a cherry-pick and a merge in its worktree but cannot delete a packed tag",
+		() => {
+			const project = "packed-root-proj";
+			const main = join(freshDir("packed-root", true), project);
+			const f = packedFixture(main);
+			const ids = projectTurnUid(project);
+			chownTree(f.wt, ids);
+			protectMainCheckout(main, ids);
+			const target = join(f.gitDir, "ottr-packed", "packed-refs");
+			expect(readlinkSync(join(f.gitDir, "packed-refs"))).toBe(
+				"ottr-packed/packed-refs",
+			);
+			expect(statSync(join(f.gitDir, "ottr-packed")).mode & 0o7777).toBe(
+				0o1770,
+			);
+			expect(statSync(target).uid).toBe(0);
+			const packedBefore = readFileSync(target, "utf8");
+
+			for (const argv of [
+				["cherry-pick", f.pick],
+				["merge", "--no-edit", "main"],
+			]) {
+				const r = turnGit(ids, f.wt, ...argv);
+				expect([r.exitCode, r.stderr]).toEqual([0, r.stderr]);
+				expect(r.stderr).not.toContain("packed-refs.lock");
+			}
+			const cardDir = join(f.gitDir, "worktrees", "c1");
+			expect(existsSync(join(cardDir, "CHERRY_PICK_HEAD"))).toBe(false);
+			expect(existsSync(join(cardDir, "MERGE_HEAD"))).toBe(false);
+
+			const del = turnGit(ids, f.wt, "update-ref", "-d", "refs/tags/t");
+			expect(del.exitCode).not.toBe(0);
+			expect(fixtureGit(main, "rev-parse", "refs/tags/t")).not.toBe("");
+			expect(readFileSync(target, "utf8")).toBe(packedBefore);
+			expect(layoutOwnerDrift(main, ids)).toEqual([]);
+		},
+	);
+
+	test("prepareRunWorkspace refuses an invalid main file name before any change", () => {
+		const ws = freshDir("ws-mainfiles");
+		const main = join(ws, "mf-proj");
+		mkdirSync(join(main, ".git"), { recursive: true });
+		chmodSync(main, 0o755);
+		const run = (name: string) =>
+			prepareRunWorkspace(main, selfIds(), ws, "mf-proj", {
+				mainFiles: [name],
+			});
+		for (const name of [
+			"",
+			".",
+			"..",
+			".git",
+			".worktrees",
+			"../x",
+			"a/b",
+			"a\0b",
+			"x".repeat(256),
+			"\u00e9".repeat(128),
+		])
+			expect(() => run(name)).toThrow(/invalid main file name/);
+		expect(statSync(main).mode & 0o7777).toBe(0o755);
+	});
+
+	test("property: a main file name passes only as one plain entry name", () => {
+		const ws = freshDir("ws-mainfiles-prop");
+		const main = join(ws, "mfp-proj");
+		mkdirSync(join(main, ".git"), { recursive: true });
+		const reserved = [".", "..", ".git", ".worktrees"];
+		fc.assert(
+			fc.property(
+				fc.oneof(
+					fc.constantFrom(
+						...reserved,
+						"",
+						"a/b",
+						"x".repeat(255),
+						"x".repeat(256),
+					),
+					fc.string({ maxLength: 300, unit: "binary" }),
+				),
+				(name) => {
+					const valid =
+						name !== "" &&
+						!name.includes("/") &&
+						!name.includes("\0") &&
+						!reserved.includes(name) &&
+						Buffer.byteLength(name) <= 255;
+					let threw = false;
+					try {
+						prepareRunWorkspace(main, selfIds(), ws, "mfp-proj", {
+							mainFiles: [name],
+						});
+					} catch (err) {
+						threw = /invalid main file name/.test(String(err));
+						if (!threw) throw err;
+					}
+					return threw === !valid;
+				},
+			),
+			{ numRuns: 150, examples: [["x".repeat(255)], ["\u00e9".repeat(128)]] },
+		);
+	});
 
 	rootTest(
 		"the turn uid can append to .git/info/exclude in both modes but cannot write .git/config",

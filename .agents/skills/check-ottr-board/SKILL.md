@@ -68,7 +68,7 @@ For one card, `GET /api/projects/<project>/tasks/<id>` gives the card and its `t
 
 Then read the `## Main checkouts` section. `git status --porcelain --branch` lists the files, and its first line shows `[ahead N]` or `[behind N]` against the last fetch of origin.
 
-The `## Main checkout findings` section shows the supervisor's own read of each main checkout (`inspectMainCheckout` in `src/mainCheckout.ts`): an operation in progress (for example `CHERRY_PICK_HEAD`), ahead or diverged against origin, and uncommitted files, one line for each finding. The script repairs nothing. The supervisor tick repairs the safe cases and shows the other cases as board notices (docs/specs/main-checkout-guard.md).
+The `## Main checkout findings` section shows the supervisor's own read of each main checkout (`inspectMainCheckout` and `ownerFindings` in `src/mainCheckout.ts`): an operation in progress (for example `CHERRY_PICK_HEAD`), ahead or diverged against origin, uncommitted files, and files in the git dir with the wrong owner (root only), one line for each finding. A `WARNING: owner checks unavailable` line means that the loaded module is too old for the owner read. The script repairs nothing. The supervisor tick repairs the safe cases and shows the other cases as board notices (docs/specs/main-checkout-guard.md).
 
 A project whose main checkout has uncommitted files is a finding on its own: the board banner warns that a pull or a stash on the main checkout can collide with commits from tasks. The files are usually scratch that an earlier turn left in the main checkout, or the user's own edits. Never delete or move them yourself: name the files, and ask the user.
 
