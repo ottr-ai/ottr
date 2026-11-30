@@ -276,5 +276,5 @@ describe("probeTurnHome", () => {
 				examples: [['ignore-quote"=\nnext-line\\é']],
 			},
 		);
-	});
+	}, 30000); // 100 runs at 3 process spawns each (2 probeTurnHome calls plus git config) measured 14.9 s at load 16; twice the measured time, above the 5 s default.
 });
