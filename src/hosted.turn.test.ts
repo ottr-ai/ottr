@@ -133,6 +133,9 @@ function fakeOps(record: Recorded, overrides: FixtureOps = {}): TurnOps {
 		drained: () => false,
 		drainedRunner: () => false,
 		modelRoles: () => ({ default: "fake/default-model" }),
+		// No fallback chains unless a test sets one: the real modelFallbacks reads this
+		// machine's omp config.yml, whose chains would move the quota pick (OTTR-1364).
+		modelFallbacks: () => ({}),
 		// An empty catalog unless a test sets one: the real modelList spawns this
 		// machine's omp and caches its answer process-wide, which would leak into
 		// every other modelList call and stall the flushPromises-driven tests.

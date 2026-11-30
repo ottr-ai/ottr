@@ -614,6 +614,9 @@ async function mountBoard(
 		modelRoles:
 			o.modelRoles ??
 			(() => ({ default: WORK_MODEL, [CHECK_ROLE]: CHECK_MODEL })),
+		// No fallback chains: the real modelFallbacks reads this machine's omp config.yml,
+		// whose chains would move the quota pick (OTTR-1364).
+		modelFallbacks: () => ({}),
 		// An empty catalog: the real modelList spawns this machine's omp and caches
 		// its answer process-wide, which would leak into the other test files here.
 		modelList: async () => [],
