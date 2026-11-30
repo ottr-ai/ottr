@@ -178,10 +178,105 @@ describe("acceptanceReachError", () => {
 		).toBeNull();
 	});
 
+	test("a bare sync_gate covers no command in a checkout; the line must name the covering gate's call", () => {
+		// No listed gate runs a suite in a checkout or reads its root.
+		expect(
+			acceptanceReachError(
+				withAcceptance(
+					"Run sync_gate and run bun test --timeout=20000 in /workspace/ottr",
+				),
+				"agent-data",
+				roots,
+			),
+		).toBe(
+			'The Acceptance section names /workspace/ottr, which is in the checkout of project ottr. The turn of a card in project agent-data cannot read that path. No gate covers it: file that check as a card in project ottr with create_task (project "ottr").',
+		);
+		expect(
+			acceptanceReachError(
+				withAcceptance(
+					'sync_gate gate "sync-projects" project "ottr" on /workspace/ottr',
+				),
+				"agent-data",
+				roots,
+			),
+		).toContain("No gate covers it");
+		// A file below another checkout needs sync-projects and its project on the line;
+		// the project name inside the path itself does not count.
+		expect(
+			acceptanceReachError(
+				withAcceptance("sync_gate shows /workspace/web/a.md matches"),
+				"agent-data",
+				roots,
+			),
+		).toContain('Name sync_gate with gate "sync-projects" and project "web"');
+		expect(
+			acceptanceReachError(
+				withAcceptance(
+					'sync_gate gate "sync-projects" project "web" shows /workspace/web/a.md matches',
+				),
+				"agent-data",
+				roots,
+			),
+		).toBeNull();
+		// An alate path other than sync.mjs: gate "sync" runs only sync.mjs.
+		expect(
+			acceptanceReachError(
+				withAcceptance("sync_gate then bun test in /workspace/alate/src"),
+				"agent-data",
+				roots,
+			),
+		).toContain("No gate covers it");
+		// ottr's AGENTS.md needs agent-data-sync on the line.
+		expect(
+			acceptanceReachError(
+				withAcceptance("sync_gate: /workspace/ottr/AGENTS.md matches"),
+				"agent-data",
+				roots,
+			),
+		).toContain('Name sync_gate with gate "agent-data-sync"');
+		expect(
+			acceptanceReachError(
+				withAcceptance(
+					'sync_gate gate "agent-data-sync": /workspace/ottr/AGENTS.md matches',
+				),
+				"agent-data",
+				roots,
+			),
+		).toBeNull();
+	});
+
+	test("paths compare after . and .. resolution", () => {
+		expect(
+			acceptanceReachError(
+				withAcceptance("Read /workspace/agent-data/../ottr/AGENTS.md"),
+				"agent-data",
+				roots,
+			),
+		).toBe(
+			'The Acceptance section names /workspace/agent-data/../ottr/AGENTS.md (/workspace/ottr/AGENTS.md), which is in the checkout of project ottr. The turn of a card in project agent-data cannot read that path. Name sync_gate with gate "agent-data-sync" on that Acceptance line: the board runs the check.',
+		);
+		expect(
+			acceptanceReachError(
+				withAcceptance("Read /workspace/ottr/./../agent-data//x.md"),
+				"agent-data",
+				roots,
+			),
+		).toBeNull();
+		expect(
+			acceptanceReachError(
+				withAcceptance("Read /workspace/ottr/../alate/sync.mjs"),
+				"ottr",
+				roots,
+			),
+		).toContain("in the checkout of project alate");
+	});
+
 	// For any suffix: a path under a foreign root on an uncovered line is refused, and a
 	// path under no foreign root never is.
 	test("property: foreign roots refuse, other paths pass", () => {
-		const segment = fc.stringMatching(/^[A-Za-z0-9._-]{1,12}$/);
+		const segment = fc
+			.stringMatching(/^[A-Za-z0-9._-]{1,12}$/)
+			.filter((s) => !/^\.+$/.test(s));
 		const suffix = fc.array(segment, { maxLength: 4 }).map((s) => s.join("/"));
 		fc.assert(
 			fc.property(

@@ -172,22 +172,28 @@ project's checkout or task data dir, unless a gate on the list covers it.
 - Foreign roots: for the target project `T` (the project the card lands
   in), every other registered project's checkout path and its task data
   dir (`store.tasksDir`).
-- A path is an absolute path token on an acceptance line. It is foreign
-  when it equals a foreign root or starts with that root plus `/`.
-- Covered: `T` is `agent-data`, the path is in another project's
-  checkout, and the same acceptance line names `sync_gate`. Only
-  agent-data cards have server-run gates, and no gate reads a task data
-  dir, so a task data dir path refuses even when the line names
-  `sync_gate`.
-- The refusal text names the gate to use:
-  - the `alate` checkout: `sync_gate` (gate `sync`);
-  - `AGENTS.md` in the `ottr` checkout: `sync_gate` with gate
-    `agent-data-sync`;
-  - any other file in another project's checkout: `sync_gate` with gate
-    `sync-projects` and project `<P>`;
-  - another project's task data dir, or any foreign path on a card whose
-    target is not `agent-data`: no gate covers it; file that check as a
-    card in project `<P>` with `create_task`.
+- A path is an absolute path token on an acceptance line. The check
+  resolves `.` and `..` before it compares, so
+  `/workspace/agent-data/../ottr/AGENTS.md` counts as a path in the ottr
+  checkout. A path is foreign when it equals a foreign root or starts
+  with that root plus `/`.
+- Covered: `T` is `agent-data`, a gate on the list reads the path, and
+  the same line names that gate's call. The words outside the path
+  tokens must name these items:
+  - `alate` checkout root or `sync.mjs` in it: `sync_gate` (gate `sync`
+    runs sync.mjs);
+  - `AGENTS.md` at the `ottr` checkout root: `sync_gate` and
+    `agent-data-sync`, or `sync_gate`, `sync-projects` and `ottr`;
+  - another file below another project's checkout: `sync_gate`,
+    `sync-projects` and the project name `<P>`.
+- Not covered, with any words on the line: another project's checkout
+  root (for example a command that runs in `/workspace/ottr`), an alate
+  file other than `sync.mjs`, a task data dir, and any foreign path on a
+  card whose target is not `agent-data`. No gate runs a command in a
+  checkout or reads task data.
+- The refusal text names the gate call to add, or, when no gate covers
+  the path, says: file that check as a card in project `<P>` with
+  `create_task`.
 - Paths that apply the refusal:
   - `POST /api/projects/:project/tasks` (create_task and the New task
     form): HTTP 400 with the refusal text. The extension shows it to the
@@ -236,9 +242,11 @@ only when the project is `agent-data`:
 
 ## Risks
 
-- A gate name on the acceptance line covers any foreign path on that line.
-  A line that names `sync_gate` and an uncovered path passes the filing
-  check and fails in the turn. The record still shows the real result.
+- A line that names `sync_gate`, `sync-projects` and the project covers
+  any file below that project's checkout, also a file that the data repo
+  does not map. The gate record then shows the file as missing, so the
+  result stays honest. A command that runs in a subdirectory of a
+  checkout on such a line also passes the filing check.
 - Relative paths (`../alate`) and `~` paths are not detected. The retro
   cases named absolute paths.
 - The refusal also applies to the operator's New task form. The operator

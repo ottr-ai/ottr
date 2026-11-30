@@ -84,14 +84,31 @@ const PATH_TOKEN = /(?<=^|[\s`'"([{<,;=:])\/[^\s`'"()[\]{}<>,;]+/g;
 
 type RootHit = { project: string; root: string; dataDir: boolean };
 
+/** The server-run gate (docs/specs/server-run-gates.md) that reads a foreign path. */
+type CoveringGate = "sync" | "agent-data-sync" | "sync-projects";
+
+// The absolute path with `.`, `..` and repeated or trailing slashes resolved, without
+// touching the disk: `/workspace/agent-data/../ottr/AGENTS.md` names ottr's checkout,
+// so the owner check must see `/workspace/ottr/AGENTS.md`.
+function normalizeAbsolute(path: string): string {
+	const parts: string[] = [];
+	for (const part of path.split("/")) {
+		if (part === "" || part === ".") continue;
+		if (part === "..") parts.pop();
+		else parts.push(part);
+	}
+	return `/${parts.join("/")}`;
+}
+
 // The registered root that holds the path, the longest one when roots nest (a
 // `<checkout>/.tasks` data dir inside its checkout); null when no root holds it.
 function owningRoot(path: string, roots: ProjectRoots): RootHit | null {
 	let best: RootHit | null = null;
 	for (const { project, roots: list } of roots) {
 		for (const [i, raw] of list.entries()) {
-			const root = raw.replace(/\/+$/, "");
-			if (root === "") continue;
+			if (raw.trim() === "") continue;
+			const root = normalizeAbsolute(raw);
+			if (root === "/") continue;
 			if (path !== root && !path.startsWith(`${root}/`)) continue;
 			if (best === null || root.length > best.root.length)
 				best = { project, root, dataDir: i > 0 };
@@ -100,39 +117,88 @@ function owningRoot(path: string, roots: ProjectRoots): RootHit | null {
 	return best;
 }
 
-// The fix for one foreign path: the gate that runs the check on the board, or the card
-// to file in the owning project when no gate covers it.
-function reachFix(path: string, hit: RootHit, target: string): string {
+// The gate on the list that reads this foreign path, or null when none does. Only an
+// agent-data card has gates, and no gate reads a task data dir or runs a command in a
+// checkout:
+// - "sync" runs the alate checkout's sync.mjs;
+// - "agent-data-sync" reads the ottr checkout's AGENTS.md;
+// - "sync-projects" with a project reads one file below that project's checkout.
+function coveringGate(
+	path: string,
+	hit: RootHit,
+	target: string,
+): CoveringGate | null {
+	if (target !== "agent-data" || hit.dataDir) return null;
+	if (hit.project === "alate")
+		return path === hit.root || path === `${hit.root}/sync.mjs` ? "sync" : null;
+	if (hit.project === "ottr" && path === `${hit.root}/AGENTS.md`)
+		return "agent-data-sync";
+	return path === hit.root ? null : "sync-projects";
+}
+
+// True when the line's words outside its path tokens name `word` whole: a project
+// name inside the checked path itself never counts as naming the gate's project.
+function namesWord(words: string, word: string): boolean {
+	const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	return new RegExp(`(^|[^A-Za-z0-9._-])${escaped}([^A-Za-z0-9._-]|$)`).test(
+		words,
+	);
+}
+
+// True when the line names the covering gate's call: sync_gate, the gate (for
+// agent-data-sync and sync-projects) and, for sync-projects, the project. A bare
+// sync_gate on a line that also runs a command elsewhere covers nothing.
+function lineCovers(
+	line: string,
+	gate: CoveringGate,
+	project: string,
+): boolean {
+	const words = line.replace(PATH_TOKEN, " ");
+	if (!namesWord(words, "sync_gate")) return false;
+	if (gate === "sync") return true;
+	if (gate === "agent-data-sync")
+		return (
+			namesWord(words, "agent-data-sync") ||
+			(namesWord(words, "sync-projects") && namesWord(words, project))
+		);
+	return namesWord(words, "sync-projects") && namesWord(words, project);
+}
+
+// The fix for one foreign path: the gate call that runs the check on the board, or the
+// card to file in the owning project when no gate covers it.
+function reachFix(hit: RootHit, gate: CoveringGate | null): string {
 	const p = hit.project;
 	const onLine = "on that Acceptance line: the board runs the check.";
-	if (target !== "agent-data" || hit.dataDir)
+	if (gate === null)
 		return `No gate covers it: file that check as a card in project ${p} with create_task (project "${p}").`;
-	if (p === "alate") return `Name sync_gate (gate "sync") ${onLine}`;
-	if (p === "ottr" && path === `${hit.root}/AGENTS.md`)
+	if (gate === "sync") return `Name sync_gate (gate "sync") ${onLine}`;
+	if (gate === "agent-data-sync")
 		return `Name sync_gate with gate "agent-data-sync" ${onLine}`;
 	return `Name sync_gate with gate "sync-projects" and project "${p}" ${onLine}`;
 }
 
 /** The refusal for the first acceptance path the target project's card cannot reach, or
- * null when every path is reachable. A path is foreign when another project's root holds
- * it. Only a path in another project's checkout can be covered: an agent-data card
- * covers it by naming sync_gate on the same line (a gate reads checkouts). No gate reads
- * a task data dir, so such a path refuses even when the line names sync_gate. The text
- * is plain sentences; callers add their own prefix and retry hint. */
+ * null when every path is reachable. Paths compare after `.`/`..` resolution. A path is
+ * foreign when another project's root holds it. A foreign path passes only when a gate
+ * on the list reads it (coveringGate) and the same line names that gate's call
+ * (lineCovers). The text is plain sentences; callers add their own prefix and retry
+ * hint. */
 export function acceptanceReachError(
 	prompt: string,
 	target: string,
 	roots: ProjectRoots,
 ): string | null {
 	for (const line of acceptanceLines(prompt)) {
-		const namesGate = target === "agent-data" && line.includes("sync_gate");
 		for (const token of line.match(PATH_TOKEN) ?? []) {
-			const path = token.replace(/[.:]+$/, "");
+			const written = token.replace(/[.:]+$/, "");
+			const path = normalizeAbsolute(written);
 			const hit = owningRoot(path, roots);
 			if (hit === null || hit.project === target) continue;
-			if (namesGate && !hit.dataDir) continue;
+			const gate = coveringGate(path, hit, target);
+			if (gate !== null && lineCovers(line, gate, hit.project)) continue;
 			const where = hit.dataDir ? "task data dir" : "checkout";
-			return `The Acceptance section names ${path}, which is in the ${where} of project ${hit.project}. The turn of a card in project ${target} cannot read that path. ${reachFix(path, hit, target)}`;
+			const shown = written === path ? path : `${written} (${path})`;
+			return `The Acceptance section names ${shown}, which is in the ${where} of project ${hit.project}. The turn of a card in project ${target} cannot read that path. ${reachFix(hit, gate)}`;
 		}
 	}
 	return null;
