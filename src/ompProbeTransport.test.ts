@@ -3,6 +3,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { createCipheriv, hkdfSync, randomBytes } from "node:crypto";
 import {
 	chmodSync,
+	copyFileSync,
 	cpSync,
 	existsSync,
 	mkdirSync,
@@ -11,6 +12,7 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
@@ -1217,8 +1219,34 @@ describe("ompProbeTransport", () => {
 	});
 
 	test("buildRedactedStore: encrypted API-key values never enter the artifact", async () => {
-		const tmp = newTmp();
+		// Each run builds and reads small SQLite databases, and every fixture
+		// transaction's fsync costs ~10 ms on disk-backed temp: 100 runs swing
+		// from 11.6 s at load 3 to 36.8 s at load 5 (OTTR-1360). The loop's
+		// fixture work runs on a cross-mount /dev/shm when one exists, with
+		// newTmp() as the fallback; the pinned schema (salt column included)
+		// is built once and each run copies it. The per-test timeout covers
+		// the fallback path: ~12 s measured there unloaded.
+		const crossMount =
+			existsSync("/dev/shm") &&
+			statSync("/dev/shm").dev !== statSync(tmpdir()).dev;
+		let tmp: string;
+		if (crossMount) {
+			tmp = mkdtempSync(join("/dev/shm", "ottr-omp-probe-prop-"));
+			tmps.push(tmp);
+		} else {
+			tmp = newTmp();
+		}
 		const masterKey = randomBytes(32);
+		const template = join(tmp, "property-template.db");
+		makePinnedDb(template, []);
+		{
+			const db = new Database(template);
+			try {
+				db.exec("ALTER TABLE auth_credentials ADD COLUMN salt TEXT");
+			} finally {
+				db.close();
+			}
+		}
 		await fc.assert(
 			fc.asyncProperty(
 				fc.string({ minLength: 32, maxLength: 128 }),
@@ -1230,18 +1258,13 @@ describe("ompProbeTransport", () => {
 						{ key, source: sourceValue },
 						masterKey,
 					);
-					makePinnedDb(pinned, []);
+					copyFileSync(template, pinned);
 					const source = new Database(pinned);
 					try {
-						// One transaction: the property builds a source per run, and
-						// per-statement fsyncs would stall each run under load.
-						source.exec("BEGIN");
-						source.exec("ALTER TABLE auth_credentials ADD COLUMN salt TEXT");
 						source.run(
 							"INSERT INTO auth_credentials (provider, credential_type, data, salt) VALUES (?, ?, ?, ?)",
 							["zai", "api_key", sealed.data, sealed.salt],
 						);
-						source.exec("COMMIT");
 					} finally {
 						source.close();
 					}
@@ -1275,12 +1298,13 @@ describe("ompProbeTransport", () => {
 			),
 			{ seed: 42, numRuns: 100 },
 		);
-		// Bun-level ceiling, measured (OTTR-1372): the 100 fixed-seed runs need
-		// well under the old 5s default when idle, but 64-106s while sibling
-		// cards' test runs keep this host at load 20-26, where the 5s default
-		// and a first 60s ceiling both timed this test out. 180s covers that
-		// measured worst case; idle runs finish in seconds.
-	}, 180_000);
+		// Bun-level ceiling, measured (OTTR-1372): disk-bound runs needed
+		// 64-106s while sibling cards' test runs kept the host at load 20-26,
+		// past the 5s default and a first 60s ceiling; 180s covers that
+		// measured worst case on the newTmp() fallback below. The tmpfs loop
+		// runs its fixture work memory-fast, so the cross-mount path keeps
+		// the tight ceiling.
+	}, crossMount ? 20_000 : 180_000);
 
 	test("probeJobArgv: the wrapper gets the bin path and the payload dir", () => {
 		expect(probeJobArgv("dist/cli.js")).toEqual([
