@@ -367,9 +367,38 @@ ompRootTest(
 			},
 		});
 		servers.push(server);
+		// One fresh scratch worktree per turn, the layout runCanaries dispatches into
+		// (`<project>/.worktrees/canary-<n>`, detached at HEAD): a turn never writes the
+		// protected main checkout. All four exist before the first turn: that turn chowns
+		// the git dir to the project uid, and root's git then refuses the repo as one of
+		// dubious ownership.
+		const fixtureGit = (args: string[]) => {
+			const r = Bun.spawnSync(
+				[
+					"git",
+					"-c",
+					"user.name=canary",
+					"-c",
+					"user.email=canary@example.invalid",
+					"-C",
+					repo,
+					...args,
+				],
+				{ env: fixtureGitEnv() },
+			);
+			if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+		};
+		fixtureGit(["commit", "-q", "--allow-empty", "-m", "base"]);
+		const scratches = [1, 2, 3, 4].map((n) => {
+			const scratch = join(repo, ".worktrees", `canary-${n}`);
+			fixtureGit(["worktree", "add", "-q", "--detach", scratch, "HEAD"]);
+			return scratch;
+		});
 		const turn = async () => {
+			const scratch = scratches.shift();
+			if (scratch === undefined) throw new Error("no scratch worktree left");
 			const handle = await startRun({
-				cwd: repo,
+				cwd: scratch,
 				prompt: "",
 				sessionDir: sessions,
 				extensionPath: null,
