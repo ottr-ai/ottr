@@ -9,6 +9,7 @@ import {
 	cpSync,
 	existsSync,
 	fchmodSync,
+	fchownSync,
 	fstatSync,
 	lchownSync,
 	lstatSync,
@@ -582,32 +583,33 @@ export function chownTreeFd(
 }
 
 /**
- * Per-run workspace handoff: the run's cwd tree becomes the project uid's and
- * goes to mode 0700, so a turn of another project cannot traverse into this
- * project's checkout. The project dir and its git dir then get the protected
- * layout (protectMainCheckout, docs/specs/main-checkout-guard.md): the turn
- * can commit on its card branch but cannot move the target ref or write the
- * main working tree. A main-writable run (cwd is the project dir itself, or
- * `opts.mainWritable` for the push-retry rebase turn) keeps the old layout:
- * the whole git dir becomes the uid's and the protection marker goes, so the
- * next protected run walks the main working tree again.
+ * Per-run workspace handoff (docs/specs/main-checkout-guard.md section 1).
+ * A worktree run: the run's cwd tree becomes the project uid's and goes to
+ * mode 0700, so a turn of another project cannot traverse into this
+ * project's checkout, and the project dir and its git dir get the protected
+ * layout: the turn can commit on its card branch but cannot move the target
+ * ref or write the main working tree. A main-checkout run (cwd is the
+ * project dir itself): `.git` and `.worktrees` keep the protected layout,
+ * the main working tree becomes the uid's, and the project dir goes to
+ * root:gid 01770, so the turn can edit and add files but cannot commit on
+ * main or rename `.git`. The cwd walk is skipped there: it would hand `.git`
+ * and every `.worktrees/<id>` to the uid.
  *
  * Every path below the workspace root is resolved per component from a
- * pinned root fd with O_NOFOLLOW|O_DIRECTORY: a uid-owned project dir would
- * let the uid rename an intermediate dir (`.worktrees`) and plant a symlink
- * whose middle part a plain-path open would follow — handing the
- * root-privileged chown another project's tree. A symlink or non-dir
- * component below the workspace root fails the run instead. The git dir is
- * derived structurally (`<workspaceRoot>/<project>/.git`, the board's own
- * layout), never from the worktree's planted `.git` pointer. Any step that
- * cannot be proven fails the run.
+ * pinned root fd with O_NOFOLLOW|O_DIRECTORY: a uid-owned dir would let the
+ * uid rename an intermediate dir and plant a symlink whose middle part a
+ * plain-path open would follow — handing the root-privileged chown another
+ * project's tree. A symlink or non-dir component below the workspace root
+ * fails the run instead. The git dir is derived structurally
+ * (`<workspaceRoot>/<project>/.git`, the board's own layout), never from the
+ * worktree's planted `.git` pointer. Any step that cannot be proven fails
+ * the run.
  */
 export function prepareRunWorkspace(
 	cwd: string,
 	ids: TurnIdentity,
 	workspaceRoot: string,
 	project?: string,
-	opts: { mainWritable?: boolean } = {},
 ): void {
 	const rel = relative(workspaceRoot, cwd);
 	if (rel === "" || isAbsolute(rel) || rel.startsWith(".."))
@@ -632,26 +634,40 @@ export function prepareRunWorkspace(
 		throw new Error(
 			`turn-uid: run cwd ${cwd} does not belong to project ${project}`,
 		);
-	const mainWritable = segments.length === 1 || opts.mainWritable === true;
+	const mode = segments.length === 1 ? "main" : "worktree";
+	// Only root can give a path to uid 0: a non-root board (development, or
+	// a same-uid host) applies no layout and keeps the old handoff, where the
+	// uid owns the cwd tree, the git dir and the project dir. The effective
+	// uid decides, as it is the one the kernel checks for chown.
+	const privileged = process.geteuid?.() === 0;
 	const rootFd = openPinned(workspaceRoot);
 	try {
-		// The cwd tree, resolved component by component below the pinned root:
-		// a planted symlink or a non-dir at any level fails the run before any
-		// chown happens.
-		const cwdFd = pinUnder(rootFd, segments);
-		try {
-			chownSync(`/proc/self/fd/${cwdFd}`, ids.uid, ids.gid);
-			chownTreeFd(cwdFd, ids);
-			chmodSync(`/proc/self/fd/${cwdFd}`, 0o700);
-		} finally {
-			closeSync(cwdFd);
+		if (mode === "worktree" || !privileged) {
+			// The cwd tree, resolved component by component below the pinned
+			// root: a planted symlink or a non-dir at any level fails the run
+			// before any chown happens.
+			const cwdFd = pinUnder(rootFd, segments);
+			try {
+				ownTreeFd(cwdFd, ids);
+			} finally {
+				closeSync(cwdFd);
+			}
 		}
 		// The project dir and its git dir, anchored the same way (the git dir
 		// must be a real directory; a planted `.git` symlink is refused).
 		const projectFd = pinUnder(rootFd, [firstSegment]);
 		try {
-			if (mainWritable) openMainCheckout(projectFd, ids, segments.length === 1);
-			else protectPinned(projectFd, ids);
+			if (privileged) protectPinned(projectFd, ids, mode);
+			else {
+				const gitFd = pinChild(projectFd, ".git");
+				try {
+					ownTreeFd(gitFd, ids);
+				} finally {
+					closeSync(gitFd);
+				}
+				chownSync(`/proc/self/fd/${projectFd}`, ids.uid, ids.gid);
+				chmodSync(`/proc/self/fd/${projectFd}`, 0o700);
+			}
 		} finally {
 			closeSync(projectFd);
 		}
@@ -660,30 +676,12 @@ export function prepareRunWorkspace(
 	}
 }
 
-/** The old layout for a main-writable run: the uid owns the whole project
- * tree, working tree and git dir included (`walked`: the run's cwd walk was
- * the project dir and already did it), and the marker goes so the next
- * protected run walks the working tree again. */
-function openMainCheckout(
-	projectFd: number,
-	ids: TurnIdentity,
-	walked: boolean,
-): void {
-	const gitFd = pinChild(projectFd, ".git");
-	try {
-		if (!walked) chownTreeFd(projectFd, ids);
-		chownSync(`/proc/self/fd/${gitFd}`, ids.uid, ids.gid);
-		chmodSync(`/proc/self/fd/${gitFd}`, 0o700);
-		try {
-			unlinkSync(`/proc/self/fd/${gitFd}/${MAIN_PROTECTED_MARKER}`);
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-		}
-	} finally {
-		closeSync(gitFd);
-	}
-	chownSync(`/proc/self/fd/${projectFd}`, ids.uid, ids.gid);
-	chmodSync(`/proc/self/fd/${projectFd}`, 0o700);
+/** The pinned dir and everything below it become the uid's; the dir goes to
+ * 0700, so a turn of another project cannot traverse into it. */
+function ownTreeFd(fd: number, ids: TurnIdentity): void {
+	chownSync(`/proc/self/fd/${fd}`, ids.uid, ids.gid);
+	chownTreeFd(fd, ids);
+	chmodSync(`/proc/self/fd/${fd}`, 0o700);
 }
 
 /** Root-owned file inside `<project>/.git`: present, the main working tree
@@ -712,7 +710,9 @@ const TURN_PARTS = [
 	".git/logs/refs/heads/ott",
 	".git/refs/remotes",
 	".git/logs/refs/remotes",
-	// The run cwds; protectMainCheckout never walks below `.worktrees`.
+	// A local-only ignore list a turn may extend (`AGENTS.md`, for example).
+	".git/info/exclude",
+	// The run cwds; protectPinned never walks below `.worktrees`.
 	".worktrees",
 ] as const;
 const STICKY_DIRS: ReadonlySet<string> = new Set([
@@ -749,14 +749,14 @@ export function layoutRole(rel: string): LayoutRole {
 	return "server";
 }
 
-/** Root only. Applies the protected layout to `projectDir`. */
+/** Root only. Applies the protected layout of a worktree run to `projectDir`. */
 export function protectMainCheckout(
 	projectDir: string,
 	ids: TurnIdentity,
 ): void {
 	const projectFd = openPinnedDir(projectDir);
 	try {
-		protectPinned(projectFd, ids);
+		protectPinned(projectFd, ids, "worktree");
 	} finally {
 		closeSync(projectFd);
 	}
@@ -772,10 +772,21 @@ function openPinnedDir(dir: string): number {
 	return fd;
 }
 
-function protectPinned(projectFd: number, ids: TurnIdentity): void {
+/**
+ * `.git` and `.worktrees` get the protected layout in both modes. A worktree
+ * run also closes the project dir (0750) and, once per marker, walks the
+ * main working tree to root. A main-checkout run makes the project dir
+ * sticky (01770: the turn can add an entry, but cannot rename `.git`),
+ * removes the marker, and hands every working-tree entry to the uid.
+ */
+function protectPinned(
+	projectFd: number,
+	ids: TurnIdentity,
+	mode: "worktree" | "main",
+): void {
 	// Top-down: each dir is closed before its entries are walked, so a running
 	// turn of the same uid cannot rename an entry of a dir the walk passed.
-	closeDirFd(projectFd, layoutRole(""), ids);
+	closeDirFd(projectFd, mode === "main" ? "sticky" : layoutRole(""), ids);
 	const gitFd = pinChild(projectFd, ".git");
 	try {
 		closeDirFd(gitFd, layoutRole(".git"), ids);
@@ -783,6 +794,7 @@ function protectPinned(projectFd: number, ids: TurnIdentity): void {
 		const marked = rootOwnedMarker(gitFd);
 		ensureTurnDirs(gitFd);
 		ensurePackedRefs(gitFd);
+		ensureExclude(gitFd, ids);
 		layoutTree(gitFd, ".git", ids);
 		const worktreesFd = pinChildIfPresent(projectFd, ".worktrees");
 		if (worktreesFd !== null) {
@@ -792,9 +804,20 @@ function protectPinned(projectFd: number, ids: TurnIdentity): void {
 				closeSync(worktreesFd);
 			}
 		}
-		if (!marked) {
+		if (mode === "main") {
+			// The marker goes before the working tree changes owner: a run that
+			// fails midway still makes the next worktree run walk it back.
+			removeMarker(gitFd);
+			const viaProject = `/proc/self/fd/${projectFd}`;
+			chownTreeFd(projectFd, ids, (p) =>
+				p === viaProject
+					? readdirSync(p).filter((e) => !MAIN_TREE_SKIP.has(e))
+					: readdirSync(p),
+			);
+		} else if (!marked) {
 			layoutTree(projectFd, "", ids, MAIN_TREE_SKIP);
-			writeMarker(gitFd);
+			removeMarker(gitFd);
+			createExclusive(`/proc/self/fd/${gitFd}/${MAIN_PROTECTED_MARKER}`, "");
 		}
 	} finally {
 		closeSync(gitFd);
@@ -827,19 +850,21 @@ function rootOwnedMarker(gitFd: number): boolean {
 	}
 }
 
-function writeMarker(gitFd: number): void {
-	const path = `/proc/self/fd/${gitFd}/${MAIN_PROTECTED_MARKER}`;
+function removeMarker(gitFd: number): void {
 	try {
-		unlinkSync(path);
+		unlinkSync(`/proc/self/fd/${gitFd}/${MAIN_PROTECTED_MARKER}`);
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
 	}
-	createExclusive(path, "");
 }
 
-/** Create a new root-owned 0644 file; O_EXCL|O_NOFOLLOW never opens a
- * planted entry. Throws EEXIST when the name is taken. */
-function createExclusive(path: string, content: string): void {
+/** Create a new 0644 file, root-owned or `owner`'s; O_EXCL|O_NOFOLLOW never
+ * opens a planted entry. Throws EEXIST when the name is taken. */
+function createExclusive(
+	path: string,
+	content: string,
+	owner?: TurnIdentity,
+): void {
 	const fd = openSync(
 		path,
 		fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | oNoFollow,
@@ -848,8 +873,30 @@ function createExclusive(path: string, content: string): void {
 	try {
 		writeFileSync(fd, content);
 		fchmodSync(fd, 0o644);
+		if (owner !== undefined) fchownSync(fd, owner.uid, owner.gid);
 	} finally {
 		closeSync(fd);
+	}
+}
+
+/** An empty uid-owned `info/exclude` when absent (with a server `info` dir
+ * when that is absent too): the turn cannot create it in the closed dir. */
+function ensureExclude(gitFd: number, ids: TurnIdentity): void {
+	let infoFd = pinChildIfPresent(gitFd, "info");
+	if (infoFd === null) {
+		try {
+			mkdirSync(`/proc/self/fd/${gitFd}/info`, 0o755);
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+		}
+		infoFd = pinChild(gitFd, "info");
+	}
+	try {
+		createExclusive(`/proc/self/fd/${infoFd}/exclude`, "", ids);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+	} finally {
+		closeSync(infoFd);
 	}
 }
 
@@ -990,13 +1037,14 @@ function layoutLink(
 }
 
 /**
- * Read-only. The paths of the layout whose owner differs from the current
- * mode's. A root-owned marker means the protected layout: the project dir,
- * `.worktrees`, the top-level main working-tree entries and every `.git`
- * entry must be root's, except the turn parts, which must be the uid's.
- * Without the marker (a main-writable run left the old layout) the project
- * dir and every `.git` entry must be the uid's; the working tree is not
- * checked. Non-root returns []. At most `limit` entries.
+ * Read-only. The paths of the layout whose owner differs from the one the
+ * layout requires. A root-owned marker means the protected layout of a
+ * worktree run: the project dir, `.worktrees`, the top-level main
+ * working-tree entries and every `.git` entry must be root's, except the
+ * turn parts, which must be the uid's. Without the marker (an open
+ * main-checkout run, or a project never protected yet) only the turn parts
+ * below `.git` are checked, so a root-owned file in a card gitdir
+ * (OTTR-1255) still counts. Non-root returns []. At most `limit` entries.
  */
 export function layoutOwnerDrift(
 	projectDir: string,
@@ -1008,7 +1056,9 @@ export function layoutOwnerDrift(
 	const found: LayoutDrift[] = [];
 	/** Records a drifted entry; true once the cap is reached. */
 	const check = (rel: string, st: Stats): boolean => {
-		const want = protectedMode && layoutRole(rel) !== "turn" ? 0 : ids.uid;
+		const role = layoutRole(rel);
+		if (!protectedMode && role !== "turn") return false;
+		const want = role === "turn" ? ids.uid : 0;
 		if (st.uid !== want)
 			found.push({ path: join(projectDir, rel), uid: st.uid, want });
 		return found.length >= limit;
@@ -1605,11 +1655,25 @@ function closeRootProjectDirs(root: string): string[] {
 		try {
 			const dir = join(root, entry.name);
 			const ids = projectTurnUid(entry.name);
-			// A protected main checkout (OTTR-1365) keeps its root-owned project dir: a
-			// uid-owned one would let the turn rename .git before the next protected run.
-			const protectedMain = markerIsRootOwned(dir);
-			chownSync(dir, protectedMain ? 0 : ids.uid, ids.gid);
-			chmodSync(dir, protectedMain ? 0o750 : 0o700);
+			// A protected main checkout (OTTR-1365) keeps its root-owned project dir,
+			// and so does the root:gid dir a main-checkout run left (01770) or a
+			// worktree run left (0750): a uid-owned one would let the turn rename
+			// .git before the next protected run.
+			if (markerIsRootOwned(dir)) {
+				chownSync(dir, 0, ids.gid);
+				chmodSync(dir, 0o750);
+				continue;
+			}
+			const st = lstatSync(dir);
+			const mode = st.mode & 0o7777;
+			if (
+				st.uid === 0 &&
+				st.gid === ids.gid &&
+				(mode === 0o1770 || mode === 0o750)
+			)
+				continue;
+			chownSync(dir, ids.uid, ids.gid);
+			chmodSync(dir, 0o700);
 		} catch (err) {
 			notes.push(`${join(root, entry.name)} close failed: ${String(err)}`);
 		}

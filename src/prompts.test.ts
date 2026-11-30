@@ -20,6 +20,7 @@ import {
 	RETRO_MARKER,
 	REVIEW_PROPOSE_TOOL_DESCRIPTION,
 	RULES_INTERVIEW_MARKER,
+	rebaseRetryPrompt,
 	releasePrompt,
 	replyPrompt,
 	restartResumePrompt,
@@ -371,6 +372,26 @@ describe("restartResumePrompt", () => {
 	});
 });
 
+describe("rebaseRetryPrompt", () => {
+	test("OTTR-1365: the retry turn rebases its card branch in its worktree, never the main checkout", () => {
+		const p = rebaseRetryPrompt({
+			branch: "main",
+			cardBranch: "ott/ottr-7-fix",
+			attempt: 1,
+			max: 2,
+		});
+		expect(p).toContain(
+			"In your worktree, rebase ott/ottr-7-fix onto origin/main",
+		);
+		expect(p).toContain("Do not run git in the main checkout");
+		expect(p).toContain(
+			"the server fast-forwards main to your branch head and pushes it again",
+		);
+		expect(p).toContain("automatic rebase retry 1 of 2");
+		expect(p).not.toContain("rebase the local target branch");
+	});
+});
+
 describe("releasePrompt", () => {
 	test("asks the fresh session to title itself, like work, merge and reply prompts", () => {
 		const prompt = releasePrompt({
@@ -450,22 +471,29 @@ describe("rulesInterviewPrompt", () => {
 				shipsThroughPr: true,
 			});
 			expect(prompt).not.toContain("commit the fix");
-			expect(prompt).not.toContain("commit it only if we agreed");
+			expect(prompt).not.toContain("the board commits it on the target branch");
 			expect(prompt).toContain("never commit");
 			expect(prompt).toContain(
 				"the board commits it on a card branch and opens the pull request",
 			);
 			expect(prompt).toContain("call report_outcome with status answered");
 		}
-		const fresh = rulesInterviewPrompt({ projectName: "demo" });
-		expect(fresh).toContain("commit it only if we agreed");
-		const aligned = rulesInterviewPrompt({
-			projectName: "demo",
-			existing: true,
-		});
-		expect(aligned).toContain(
-			"commit the fix with a conventional docs: message",
-		);
+	});
+
+	test("OTTR-1365: a non-PR interview saves the file only: the board commits and pushes it", () => {
+		for (const existing of [false, true]) {
+			const prompt = rulesInterviewPrompt({ projectName: "demo", existing });
+			expect(prompt).toContain("Save the file only and do not commit");
+			expect(prompt).toContain(
+				"the board commits it on the target branch and pushes it",
+			);
+			expect(prompt).toContain(
+				"add /AGENTS.md to .git/info/exclude, and the board commits nothing",
+			);
+			expect(prompt).not.toContain("commit the fix");
+			expect(prompt).not.toContain("commit it only if we agreed");
+			expect(prompt).toContain("call report_outcome with status answered");
+		}
 	});
 
 	test("both modes describe the current pipeline: the merge push and read-only reviews", () => {

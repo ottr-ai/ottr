@@ -290,6 +290,7 @@ import type {
 	integrationSha,
 	isClean,
 	isIntegrated,
+	landFileOnTarget,
 	mergeHoldLanded,
 	mergeHoldMismatch,
 	pushBranch,
@@ -1187,6 +1188,11 @@ export interface TurnOps {
 	 * the target's copy. Optional like the other PR-mode ops: absent parks with the
 	 * not-wired reason. */
 	commitFileOnBranch?: typeof commitFileOnBranch;
+	/** OTTR-1365, a non-PR project's rules interview: lands the saved file on the target
+	 * (commit on origin/<branch>, local <branch> moved with the expected old value, index
+	 * entry reset). Optional like commitFileOnBranch: absent parks with the not-wired
+	 * reason. */
+	landFileOnTarget?: typeof landFileOnTarget;
 	/** OTTR-800: deletes the pushed remote card branch when a PR-mode card ends (git() adds the host auth). */
 	deleteRemoteBranch?: typeof deleteRemoteBranch;
 	/** PR mode: adopts or opens the pull request for the card branch (gh via runGh). */
@@ -7090,7 +7096,6 @@ export function createTurnLoop(
 		kind: TurnKind,
 		mx: TurnRunShared,
 		marks: Record<string, string>,
-		pushRetries: number,
 	): Promise<Parameters<TurnOps["startRun"]>[0]> {
 		// OTTR-876: the served read-only token joins the run's redaction secrets and, on
 		// worker/VM dispatch, rides githubReadEnv (applied after the strips on the target);
@@ -7138,13 +7143,7 @@ export function createTurnLoop(
 			sessionName: idn.sessionName,
 			worker: route.vmTurn ? null : route.liveWorker,
 			...(kind === "merge" && {
-				// The push-retry rebase turn rebases the local target in the main
-				// checkout by prompt, so it runs main-writable
-				// (docs/specs/main-checkout-guard.md section 1).
-				localMerge: {
-					workspaceRoot: dirname(e.path),
-					...(pushRetries > 0 && { mainWritable: true }),
-				},
+				localMerge: { workspaceRoot: dirname(e.path) },
 			}),
 			vm:
 				vm === null
@@ -7356,7 +7355,6 @@ export function createTurnLoop(
 			kind,
 			mx,
 			marks,
-			task.pushRetries,
 		);
 		const started = ops.startRun(options);
 		const handle = await started;
@@ -8230,11 +8228,12 @@ export function createTurnLoop(
 	 * merges it. An interview that ignored the prompt and committed on the main checkout
 	 * never settles: the card parks with the repair. A protected target without PR mode
 	 * parks too: the board holds no PR to open until the setting is on. A non-PR project
-	 * keeps the old flow: the interview commits on main (classify stays exempt) and the
-	 * next merge turn pushes it. */
+	 * gets the file landed on the target by the board (landInterviewFile, OTTR-1365). */
 	async function shipInterviewCard(st: TurnSettle): Promise<void> {
-		if (st.header.settings.prMode !== true && st.e.protectedTarget !== true)
+		if (st.header.settings.prMode !== true && st.e.protectedTarget !== true) {
+			await landInterviewFile(st);
 			return;
+		}
 		const outcome = st.result.outcome;
 		// An ask-pause keeps prNext null: classify parks the card on the agent's question.
 		if (outcome?.status !== "answered") return;
@@ -8324,6 +8323,88 @@ export function createTurnLoop(
 		await pushPrBranch(st, branch, built.sha, pushBranchOp, openPrOp);
 	}
 
+	/** OTTR-1365: a non-PR project's rules interview saves AGENTS.md and never commits
+	 * (the turn cannot write the main checkout's refs). The board lands the file on the
+	 * target itself and pushes it like the Push to origin route. The landed commit is the
+	 * card's receipt (mainBase), so a failed push stays retryable by the supervisor's
+	 * ahead-main repair; the card still settles. A local main that is not exactly
+	 * origin/<branch> parks the card with the reason (docs/specs/main-checkout-guard.md
+	 * "Server steps"). */
+	async function landInterviewFile(st: TurnSettle): Promise<void> {
+		if (st.result.outcome?.status !== "answered") return;
+		if (!(await canShipPr(st))) return;
+		if (!st.header.target.startsWith("origin/")) {
+			await st.log(
+				`! the rules file stays uncommitted: the target ${st.header.target || "(none)"} is no origin/ branch the board can push`,
+			);
+			return;
+		}
+		const landOp = ops.landFileOnTarget;
+		if (landOp === undefined) {
+			st.prNext = {
+				stage: "merging",
+				state: "needs_you",
+				needsReason:
+					"The server's rules-file commit step is not wired; restart the board",
+			};
+			return;
+		}
+		const target = st.header.target.slice("origin/".length);
+		const cardBranch = `ott/${st.id.toLowerCase()}-${slugify(st.task.title)}`;
+		const landed = await landOp(
+			st.e.path,
+			"AGENTS.md",
+			target,
+			cardBranch,
+			{
+				add: "docs: add AGENTS.md for tracker agents",
+				update: "docs: update AGENTS.md for tracker agents",
+			},
+			(await ops.commitIdentity?.()) ?? null,
+		).catch((err: unknown) => {
+			st.prNext = {
+				stage: "merging",
+				state: "needs_you",
+				needsReason: `The board could not commit the rules file on ${target}: ${errmsg(err)}. Fix the main checkout and reply.`,
+			};
+			return null;
+		});
+		// Local-only (ignored), missing, or unchanged: nothing to land.
+		if (landed === null || landed.kind === "same") return;
+		recordMainUpdate(st, landed.sha);
+		await st.store.updateTask(st.id, {
+			branch: cardBranch,
+			mainBase: landed.sha,
+		});
+		await st.log(
+			`- committed the rules file on ${target} at ${landed.sha.slice(0, 7)} (was ${landed.old.slice(0, 7)})`,
+		);
+		const pushed = await ops
+			.serverMergePush(
+				st.e.path,
+				st.e.path,
+				st.header.target,
+				"",
+				null,
+				st.header.settings.originUrl,
+			)
+			.catch((err: unknown) => ({
+				status: "failed" as const,
+				error: errmsg(err),
+			}));
+		if (pushed.status === "pushed") {
+			st.e.mainUnpushed = false;
+			await st.log(`- pushed ${st.header.target} from the server`);
+			return;
+		}
+		st.e.mainUnpushed = true;
+		await st.log(
+			pushed.status === "skipped"
+				? `! the push of ${st.header.target} skipped; the supervisor retries it`
+				: `! the push of ${st.header.target} failed: ${pushed.error}; the supervisor retries it`,
+		);
+	}
+
 	/** Appends the GitHub-API hint under a bare 401/403; the git error stands alone
 	 * when the probe cannot say more. Never throws. */
 	async function withAuthHint(url: string, error: string): Promise<string> {
@@ -8375,6 +8456,8 @@ export function createTurnLoop(
 				};
 			}
 		}
+		if (st.result.outcome?.status === "integrated")
+			await rewindForRebasedCard(st);
 		return ops
 			.serverMergePush(
 				st.e.path,
@@ -8402,6 +8485,54 @@ export function createTurnLoop(
 				status: "failed" as const,
 				error: errmsg(err),
 			}));
+	}
+
+	/** OTTR-1365: the push-retry rebase turn rebases its card branch onto origin in its
+	 * worktree and never writes the main checkout, so local main still sits at the
+	 * rejected merge (the card's receipt). The server moves it back to origin/<branch>
+	 * first, and the normal fast-forward then lands the rebased card head. Only that exact
+	 * state moves main: any other state takes the normal push, which fails closed when it
+	 * cannot fast-forward (docs/specs/main-checkout-guard.md "Server steps"). */
+	async function rewindForRebasedCard(st: TurnSettle): Promise<void> {
+		if (!st.header.target.startsWith("origin/")) return;
+		const branch = st.header.target.slice("origin/".length);
+		const row = await st.store.getTask(st.id);
+		const cardBranch = row?.branch ?? st.task.branch;
+		if (
+			row === null ||
+			row.pushRetries === 0 ||
+			row.mainBase === null ||
+			cardBranch === null
+		)
+			return;
+		const local = `refs/heads/${branch}`;
+		const cardRef = `refs/heads/${cardBranch}`;
+		const [live, origin] = await Promise.all([
+			ops.targetSha(st.e.path, local).catch(() => null),
+			ops
+				.targetSha(st.e.path, `refs/remotes/origin/${branch}`)
+				.catch(() => null),
+		]);
+		if (live === null || origin === null || live !== row.mainBase) return;
+		// A failed read moves nothing: no origin proof, or the live tip counts as held.
+		const [hasOrigin, hasLive] = await Promise.all([
+			ops.targetContains(st.e.path, origin, cardRef).catch(() => false),
+			ops.targetContains(st.e.path, live, cardRef).catch(() => true),
+		]);
+		if (!hasOrigin || hasLive) return;
+		const reset = await ops
+			.resetBranchTo(st.e.path, branch, origin)
+			.catch(() => false);
+		if (!reset) {
+			await st.log(
+				`! rebased card branch: the reset of local ${branch} to origin ${origin.slice(0, 7)} refused; the normal push runs`,
+			);
+			return;
+		}
+		recordMainUpdate(st, origin);
+		await st.log(
+			`- rebased card branch: reset local ${branch} from ${live.slice(0, 7)} to origin ${origin.slice(0, 7)} before the fast-forward`,
+		);
 	}
 
 	/** A cancel owns the card after an await, even when its kept path clears cancelledAt. */
@@ -10056,6 +10187,7 @@ export function createTurnLoop(
 		}
 		const prompt = rebaseRetryPrompt({
 			branch,
+			cardBranch: st.task.branch ?? "your card branch",
 			attempt: retries + 1,
 			max: MERGE_PUSH_RETRIES,
 		});

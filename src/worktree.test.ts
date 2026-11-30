@@ -55,6 +55,7 @@ import {
 	ignoreInMain,
 	isClean,
 	isIntegrated,
+	landFileOnTarget,
 	mergeHoldLanded,
 	mergeHoldMismatch,
 	originRemoteUrl,
@@ -6589,6 +6590,135 @@ describe("commitFileOnBranch (OTTR-1064)", () => {
 		expect((await must(main, "rev-parse", `${r.sha}:src.txt`)).trim()).toBe(
 			(await must(main, "rev-parse", `${base}:src.txt`)).trim(),
 		);
+	});
+});
+
+// OTTR-1365: the non-PR rules interview's landing step. Real git: a bare origin, a clone
+// on main, and the file the interview saved in the clone's working tree.
+describe("landFileOnTarget (OTTR-1365)", () => {
+	const messages = {
+		add: "docs: add AGENTS.md for tracker agents",
+		update: "docs: update AGENTS.md for tracker agents",
+	};
+
+	async function cloneRepo(): Promise<{ main: string; base: string }> {
+		const dir = repo();
+		const bare = join(dir, "origin.git");
+		const seed = join(dir, "seed");
+		const main = join(dir, "main");
+		await must(dir, "init", "-q", "--bare", "-b", "main", bare);
+		await must(dir, "init", "-q", "-b", "main", seed);
+		writeFileSync(join(seed, "src.txt"), "s");
+		await must(seed, "add", ".");
+		await must(seed, "commit", "-q", "-m", "init");
+		await must(seed, "push", "-q", bare, "main");
+		await must(dir, "clone", "-q", bare, main);
+		await must(main, "config", "core.excludesFile", "");
+		return { main, base: await must(main, "rev-parse", "HEAD") };
+	}
+
+	const refs = (main: string) =>
+		Promise.all([
+			must(main, "rev-parse", "refs/heads/main"),
+			must(main, "rev-parse", "refs/remotes/origin/main"),
+		]);
+
+	test("lands an untracked file on main from origin and leaves the checkout clean", async () => {
+		const { main, base } = await cloneRepo();
+		writeFileSync(join(main, "AGENTS.md"), "rules v1");
+
+		const r = await landFileOnTarget(
+			main,
+			"AGENTS.md",
+			"main",
+			"ott/rules",
+			messages,
+		);
+
+		expect(r).toEqual({ kind: "landed", sha: expect.any(String), old: base });
+		if (r.kind !== "landed") return;
+		expect(await must(main, "rev-parse", "refs/heads/main")).toBe(r.sha);
+		expect(await must(main, "rev-parse", "HEAD")).toBe(r.sha);
+		expect(await must(main, "rev-parse", `${r.sha}^`)).toBe(base);
+		expect(await must(main, "show", `${r.sha}:AGENTS.md`)).toBe("rules v1");
+		expect(await must(main, "log", "-1", "--format=%s", r.sha)).toBe(
+			messages.add,
+		);
+		// The index follows the moved HEAD: nothing staged, nothing untracked.
+		expect(await must(main, "status", "--porcelain")).toBe("");
+		// origin stays where it was until the server pushes.
+		expect(await must(main, "rev-parse", "refs/remotes/origin/main")).toBe(
+			base,
+		);
+	});
+
+	test("lands an edit of a tracked file with the update subject", async () => {
+		const { main } = await cloneRepo();
+		writeFileSync(join(main, "AGENTS.md"), "old rules");
+		await must(main, "add", ".");
+		await must(main, "commit", "-q", "-m", "rules");
+		await must(main, "push", "-q", "origin", "main");
+		const tracked = await must(main, "rev-parse", "HEAD");
+		writeFileSync(join(main, "AGENTS.md"), "rules v2");
+
+		const r = await landFileOnTarget(
+			main,
+			"AGENTS.md",
+			"main",
+			"ott/rules",
+			messages,
+		);
+
+		expect(r).toEqual({
+			kind: "landed",
+			sha: expect.any(String),
+			old: tracked,
+		});
+		if (r.kind !== "landed") return;
+		expect(await must(main, "rev-parse", "refs/heads/main")).toBe(r.sha);
+		expect(await must(main, "log", "-1", "--format=%s", r.sha)).toBe(
+			messages.update,
+		);
+		expect(await must(main, "show", `${r.sha}:AGENTS.md`)).toBe("rules v2");
+		expect(await must(main, "status", "--porcelain")).toBe("");
+	});
+
+	test("an ignored file (local-only) lands nothing", async () => {
+		const { main, base } = await cloneRepo();
+		appendFileSync(join(main, ".git", "info", "exclude"), "/AGENTS.md\n");
+		writeFileSync(join(main, "AGENTS.md"), "local-only rules");
+
+		expect(
+			await landFileOnTarget(main, "AGENTS.md", "main", "ott/rules", messages),
+		).toEqual({ kind: "same" });
+		expect(await refs(main)).toEqual([base, base]);
+	});
+
+	test("a local main ahead of origin throws and moves nothing", async () => {
+		const { main, base } = await cloneRepo();
+		writeFileSync(join(main, "other.txt"), "o");
+		await must(main, "add", ".");
+		await must(main, "commit", "-q", "-m", "local only");
+		const ahead = await must(main, "rev-parse", "HEAD");
+		writeFileSync(join(main, "AGENTS.md"), "rules v1");
+
+		await expect(
+			landFileOnTarget(main, "AGENTS.md", "main", "ott/rules", messages),
+		).rejects.toThrow("is not origin/main");
+		expect(await refs(main)).toEqual([ahead, base]);
+		expect(await must(main, "status", "--porcelain")).toBe("?? AGENTS.md");
+	});
+
+	test("a checkout on another branch throws and moves nothing", async () => {
+		const { main, base } = await cloneRepo();
+		await must(main, "checkout", "-q", "-b", "side");
+		writeFileSync(join(main, "AGENTS.md"), "rules v1");
+
+		await expect(
+			landFileOnTarget(main, "AGENTS.md", "main", "ott/rules", messages),
+		).rejects.toThrow("does not have main checked out");
+		expect(await refs(main)).toEqual([base, base]);
+		expect(await must(main, "rev-parse", "HEAD")).toBe(base);
 	});
 });
 

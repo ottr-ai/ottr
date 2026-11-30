@@ -39,8 +39,8 @@ board is root. The same layout applies to every board project, the data repo
 | Interview plumbing commit (PR mode) | `commitFileOnBranch` | `objects`, a card ref | server (0) |
 | Per-run ownership | `prepareRunWorkspace` (worker daemon, local merge prepare) | owner and mode of the project dir, `.git`, the run's cwd | daemon (0) |
 | Work turn, merge turn | the agent's own git in its worktree | `objects`, its card ref, `.git/worktrees/<id>` | turn uid |
-| Interview turn, non-PR project | the agent commits `AGENTS.md` on main (prompt `interviewPrompt`) | main working tree, `refs/heads/<target>` | turn uid |
-| Push-retry rebase turn | the agent rebases the local target in the main checkout (prompt `rebaseRetryPrompt`) | main working tree, `refs/heads/<target>` | turn uid |
+| Interview turn, non-PR project | before 2026-11-30 the agent committed `AGENTS.md` on main; now the server lands it (`landFileOnTarget`) | main working tree, `refs/heads/<target>` | server (0) |
+| Push-retry rebase turn | before 2026-11-30 the agent rebased the local target in the main checkout; now the agent rebases its card branch in its worktree and the server moves main | `refs/heads/<target>` | server (0) |
 | Grill, trending scout, inbox sweep | run in the main checkout, read-only by prompt | nothing by design | turn uid |
 | Stray work turn (the incidents) | `git` in the main checkout against the rules | anything | turn uid |
 
@@ -63,6 +63,7 @@ layout. The layout:
 | `.worktrees/<id>` of the run (the run cwd) | turn uid | `0700` (as today) |
 | `.git` | 0, group = turn gid | `0750` |
 | every `.git` entry not named below (`HEAD`, `config`, `index`, `packed-refs`, `hooks`, `info`, `refs/heads/<target>`, `refs/tags`, `logs/HEAD`, ...) | 0 | group and other write bits cleared |
+| `.git/info/exclude` | turn uid | unchanged (a local-only `AGENTS.md` goes in this file; it only changes what git ignores) |
 | `.git/refs`, `.git/logs`, `.git/logs/refs` | 0, group = turn gid | `1770` (sticky: a turn can add a new entry, for example `refs/stash`, but it cannot rename or remove an entry it does not own) |
 | `.git/refs/heads`, `.git/logs/refs/heads` | 0, group = turn gid | `0750` |
 | `.git/objects`, `.git/worktrees`, `.git/lfs`, `.git/rr-cache`, `.git/refs/heads/ott`, `.git/logs/refs/heads/ott`, `.git/refs/remotes`, `.git/logs/refs/remotes` | turn uid (recursive) | as git writes them |
@@ -84,25 +85,29 @@ Consequences for the turn uid:
 
 The deep walk of the main working tree runs once. The daemon then writes the root-owned
 marker `.git/ottr-main-protected`. A turn cannot create a file in the root-owned working
-tree dirs, so later runs walk only `.git`. A main-writable run (below) removes the marker.
+tree dirs, so later runs walk only `.git`. A main-checkout run (below) removes the marker.
 
 At worker boot, `closeRootProjectDirs` keeps a project dir with the root-owned marker at
 root:gid `0750`. A uid-owned project dir would let a turn rename `.git` before the next
 protected run.
 
-Concurrent runs: a protected run of one card restores the layout while a main-writable
-run of the same project can still run. That main-writable run then loses write access to
-the main checkout. This is the intended order: the protected layout wins.
+Main-checkout runs: a run whose cwd is the project dir itself (interview, grill, trending
+scout, inbox sweep) gets an open working tree, and `.git` stays protected:
 
-Main-writable runs keep the old layout (the project uid owns everything) for the run:
+| Path | Owner | Mode |
+|---|---|---|
+| project dir | 0, group = turn gid | `1770` (sticky: the interview can create `AGENTS.md`, but it cannot rename or remove `.git` or `.worktrees`) |
+| main working tree: every entry except `.git` and `.worktrees` | turn uid (recursive) | unchanged |
+| `.git`, `.worktrees` | as in the protected layout | as in the protected layout |
 
-- a run whose cwd is the project dir itself (interview, grill, trending scout, inbox
-  sweep), because the interview on a non-PR project commits on main by prompt;
-- the push-retry rebase turn (`pushRetries > 0` on a merging card), because its prompt
-  rebases the local target in the main checkout.
+The marker goes, so the next worktree run walks the working tree back to uid 0. A turn of
+a main-checkout run therefore can edit files, but it cannot commit, merge, cherry-pick or
+move a ref other than its own `ott/` branches. No run gives the turn uid
+`refs/heads/<target>` any more.
 
-These two exceptions stay until the operator approves the prompt drafts below. The next
-protected run restores the layout.
+Concurrent runs: a worktree run of one card restores the root-owned working tree while a
+main-checkout run of the same project can still run. That run then loses write access to
+the working tree. This is the intended order: the protected layout wins.
 
 ### 2. Supervisor tick
 
@@ -176,25 +181,42 @@ read-only: it repairs nothing.
    layout, and the tick's notice names nothing to repair.
 6. `scripts/board-report.test.ts` shows the findings section for a planted operation.
 
-## Prompt drafts (hard stop: operator approval before any change)
+## Server steps that replace the old turn writes (approved 2026-11-30)
 
-These drafts remove the two main-writable exceptions. src/prompts.ts does not change in
-this card.
+The operator approved both prompt drafts. The two turns no longer write main:
 
-- `rebaseRetryPrompt`, line 2, now: "In the main checkout, rebase the local target branch
-  onto origin/<branch> (resolve conflicts keeping both intents), run the gates again, and
-  report integrated (summary is one line). After your report, the normal server push runs
-  again." Draft: "In your worktree, rebase <card branch> onto origin/<branch> (resolve
-  conflicts keeping both intents), run the gates again, and report integrated (summary is
-  one line). Do not run git in the main checkout: after your report, the server
-  fast-forwards <branch> to your branch head and pushes it again."
-- `interviewPrompt`, non-PR project, now: "If the file is tracked, commit the fix with a
-  conventional docs: message; if it is untracked, just save it." Draft: "Save the file
-  only and do not commit: the board commits it on the target branch and pushes it."
-  The server then ships the file with `commitFileOnBranch` and the normal server push.
+- **Push-retry rebase turn** (`rebaseRetryPrompt`): the turn rebases its card branch onto
+  `origin/<branch>` in its worktree, runs the gates, and reports integrated. Local main
+  stays at the rejected merge until then, so the push hold keeps the other merges out as
+  before. At the push, the server moves local main only when all of these hold: the card
+  has `pushRetries > 0`, live local main equals the card's merge receipt (`mainBase`), the
+  card head contains `origin/<branch>`, and the card head is no descendant of local main.
+  Then the server resets local main to `origin/<branch>` (`resetBranchTo`, recorded as a
+  receipt), and the normal server push fast-forwards it to the card head and pushes. Any
+  other state takes the normal push path, which fails closed when it cannot fast-forward.
+- **Interview, non-PR project** (`rulesInterviewPrompt`): the turn saves `AGENTS.md` and
+  does not commit. After an answered report, the server lands the file on the target with
+  `landFileOnTarget`: it builds the commit on `origin/<branch>` (`commitFileOnBranch` on
+  the card branch), moves local `<branch>` to it with the expected old value, resets the
+  index entry of the file, and pushes through `serverMergePush`. A local main that differs
+  from `origin/<branch>`, or a checkout on another branch, gets no commit and parks the
+  card with the reason. An ignored file (local-only, `.git/info/exclude`) or an unchanged
+  file gives no commit. The card records the landed commit as its `mainBase`, so a failed
+  push is retried by the supervisor's ahead-main repair.
+
+Prompt text after the change:
+
+- `rebaseRetryPrompt`: "In your worktree, rebase <card branch> onto origin/<branch>
+  (resolve conflicts keeping both intents), run the gates again, and report integrated
+  (summary is one line). Do not run git in the main checkout: after your report, the
+  server fast-forwards <branch> to your branch head and pushes it again."
+- `rulesInterviewPrompt`, non-PR project: "Save the file only and do not commit: the board
+  commits it on the target branch and pushes it. If we agree the file stays local-only,
+  add /AGENTS.md to .git/info/exclude, and the board commits nothing." The last sentence
+  keeps the local-only choice that the old prompt gave.
 
 ## Non-goals
 
 - No change to the merge order or to review holds.
 - No new npm dependency, no schema change.
-- No change to src/prompts.ts wording in this card.
+- No change to src/prompts.ts wording beyond the two approved texts above.

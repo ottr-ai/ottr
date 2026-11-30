@@ -25,9 +25,6 @@ export interface LocalMergeIdentity {
 	/** Test fixtures replace shared roots and account files, never the uid. */
 	homesRoot?: string;
 	provisionPaths?: ProvisionPaths;
-	/** The push-retry rebase turn rebases the local target in the main checkout,
-	 * so it keeps the old, main-writable layout (docs/specs/main-checkout-guard.md). */
-	mainWritable?: boolean;
 }
 
 export function mergeTurnIsolationEnabled(): boolean {
@@ -129,9 +126,7 @@ export async function prepareLocalMerge(
 		}
 	};
 	try {
-		prepareRunWorkspace(cwd, ids, request.workspaceRoot, project, {
-			mainWritable: request.mainWritable === true,
-		});
+		prepareRunWorkspace(cwd, ids, request.workspaceRoot, project);
 		env.GIT_CONFIG_SYSTEM = "/etc/gitconfig";
 		env.XDG_CONFIG_HOME = join(sourceHome, ".config");
 		if (env.GIT_CONFIG_GLOBAL !== undefined)

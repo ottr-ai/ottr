@@ -110,16 +110,18 @@ ${ONE_SHOT}`;
 }
 
 /** The reply the server queues on a card whose merge push origin rejected (OTTR-394): the
- * merge agent rebases the local target branch onto the fetched origin tip, runs the gates
- * again, and reports integrated again; the server push then runs once more. attempt/max is
- * the card's automatic retry budget. */
+ * merge agent rebases its card branch onto the fetched origin tip in its worktree, runs the
+ * gates again, and reports integrated again; the server then moves the local target to the
+ * rebased head and pushes once more (OTTR-1365: no turn writes the main checkout).
+ * attempt/max is the card's automatic retry budget. */
 export function rebaseRetryPrompt(o: {
 	branch: string;
+	cardBranch: string;
 	attempt: number;
 	max: number;
 }): string {
 	return `The server push of origin/${o.branch} was rejected because origin moved while this card was merging (automatic rebase retry ${o.attempt} of ${o.max}); the server has fetched origin, so origin/${o.branch} here is current.
-In the main checkout, rebase the local target branch onto origin/${o.branch} (resolve conflicts keeping both intents), run the gates again, and report integrated (summary is one line). After your report, the normal server push runs again.
+In your worktree, rebase ${o.cardBranch} onto origin/${o.branch} (resolve conflicts keeping both intents), run the gates again, and report integrated (summary is one line). Do not run git in the main checkout: after your report, the server fast-forwards ${o.branch} to your branch head and pushes it again.
 Do not push: the server pushes with its stored credentials.`;
 }
 
@@ -744,8 +746,9 @@ export function rulesInterviewPrompt(o: {
 	/** Alignment mode: AGENTS.md exists and contradicting rules must be fixed in place. */
 	existing?: boolean;
 	/** The project ships through pull requests (PR mode on, or the target's branch rule
-	 * requires them): the interview never commits on the main checkout; the board ships
-	 * the written file itself on a card branch and opens the pull request. */
+	 * requires them): the board ships the written file itself on a card branch and opens
+	 * the pull request. Otherwise the board commits it on the target and pushes it
+	 * (OTTR-1365). The interview never commits on the main checkout. */
 	shipsThroughPr?: boolean;
 }): string {
 	const mission = o.existing
@@ -753,12 +756,11 @@ export function rulesInterviewPrompt(o: {
 		: `This project has no AGENTS.md. The local task tracker (omp-task-tracker) will run autonomous omp agents on it without human review, so the rules must be strict and self-verifying.
 
 Interview me with the ask tool (a few questions per round, each with a recommended answer), and look up facts in the repository yourself (build/test commands, CI workflows, release process) instead of asking.`;
+	const where = `This interview runs as a tracker card in the project's main checkout (no worktree, no merge turn): ${o.existing ? "edit AGENTS.md at the repository root in place" : "write AGENTS.md at the repository root"}.`;
 	const closing =
 		o.shipsThroughPr === true
-			? `This interview runs as a tracker card in the project's main checkout (no worktree, no merge turn): ${o.existing ? "edit AGENTS.md at the repository root in place" : "write AGENTS.md at the repository root"}. The project ships through pull requests, so never commit: save the file only. If we agree the file stays local-only, add /AGENTS.md to .git/info/exclude; otherwise leave it untracked, and the board commits it on a card branch and opens the pull request itself. When the file is in place, call report_outcome with status answered.`
-			: o.existing
-				? `This interview runs as a tracker card in the project's main checkout (no worktree, no merge turn): edit AGENTS.md at the repository root in place. If the file is tracked, commit the fix with a conventional docs: message; if it is untracked, just save it. When the file is in place, call report_outcome with status answered.`
-				: `This interview runs as a tracker card in the project's main checkout (no worktree, no merge turn): write AGENTS.md at the repository root, and commit it only if we agreed it should be tracked. When the file is in place, call report_outcome with status answered.`;
+			? `${where} The project ships through pull requests, so never commit: save the file only. If we agree the file stays local-only, add /AGENTS.md to .git/info/exclude; otherwise leave it untracked, and the board commits it on a card branch and opens the pull request itself. When the file is in place, call report_outcome with status answered.`
+			: `${where} Save the file only and do not commit: the board commits it on the target branch and pushes it. If we agree the file stays local-only, add /AGENTS.md to .git/info/exclude, and the board commits nothing. When the file is in place, call report_outcome with status answered.`;
 	return `${RULES_INTERVIEW_MARKER}${o.projectName}
 
 ${mission}

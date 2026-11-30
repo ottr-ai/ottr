@@ -3822,6 +3822,78 @@ export async function commitFileOnBranch(
 	return { kind: "committed", sha };
 }
 
+/**
+ * OTTR-1365, the rules interview on a non-PR project: the turn saves `file` and never
+ * commits, so the board lands it on the target itself. The commit is built on
+ * `origin/<branch>` with commitFileOnBranch (on `cardBranch`), then local `<branch>`
+ * moves to it with the expected old value, and the file's index entry follows HEAD, so
+ * the checkout reads clean. The main checkout must have `<branch>` checked out at
+ * exactly `origin/<branch>`: any other state throws with the reason and moves nothing.
+ * "same" when the file is ignored (local-only), missing, or unchanged. Ref writes and
+ * the index reset run on the live-refs stub, like resetBranchTo.
+ */
+export async function landFileOnTarget(
+	mainPath: string,
+	file: string,
+	branch: string,
+	cardBranch: string,
+	messages: { add: string; update: string },
+	identity: CommitIdentity | null = null,
+): Promise<{ kind: "same" } | { kind: "landed"; sha: string; old: string }> {
+	const s = await openGitStub(mainPath, true);
+	if (!("run" in s))
+		throw new Error(`cannot open the main checkout: ${s.stderr.trim()}`);
+	try {
+		const head = await s.run(["symbolic-ref", "--quiet", "HEAD"]);
+		if (head.code !== 0 || head.stdout.trim() !== `refs/heads/${branch}`)
+			throw new Error(
+				`the main checkout does not have ${branch} checked out (HEAD is ${head.stdout.trim() || "detached"})`,
+			);
+		const [old = null, origin = null] = await Promise.all(
+			[`refs/heads/${branch}`, `refs/remotes/origin/${branch}`].map(
+				async (ref) => {
+					const r = await s.run([
+						"rev-parse",
+						"--verify",
+						"--quiet",
+						`${ref}^{commit}`,
+					]);
+					return r.code === 0 ? r.stdout.trim() : null;
+				},
+			),
+		);
+		if (old === null || origin === null || old !== origin)
+			throw new Error(
+				`local ${branch} (${old?.slice(0, 7) ?? "missing"}) is not origin/${branch} (${origin?.slice(0, 7) ?? "missing"})`,
+			);
+		const built = await commitFileOnBranch(
+			mainPath,
+			file,
+			`refs/remotes/origin/${branch}`,
+			cardBranch,
+			messages,
+			identity,
+		);
+		if (built.kind === "same") return built;
+		const moved = await s.run([
+			"update-ref",
+			`refs/heads/${branch}`,
+			built.sha,
+			old,
+		]);
+		if (moved.code !== 0)
+			throw new Error(`git update-ref failed: ${moved.stderr.trim()}`);
+		const reset = await s.run(["reset", "-q", "--", file]);
+		if (reset.code !== 0)
+			throw new Error(
+				`${branch} moved to ${built.sha.slice(0, 7)}, but the index reset of ${file} failed: ${reset.stderr.trim()}`,
+			);
+		return { kind: "landed", sha: built.sha, old };
+	} finally {
+		s.close();
+	}
+}
+
 /** The branch's unified diff (same base as diffStat), or null when git fails. */
 export async function diffText(
 	worktreePath: string,

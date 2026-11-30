@@ -472,7 +472,10 @@ printf '{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","c
 				);
 				expect(launched?.env?.HOME).toBe(join(runtime, "home"));
 				expect(launched?.env?.OTTR_TMP_ROOT).toBe("/tmp");
-				expect(statSync(join(f.cwd, ".git")).uid).toBe(ids.uid);
+				// A root board keeps the git dir server-owned (main-checkout-guard.md).
+				expect(statSync(join(f.cwd, ".git")).uid).toBe(
+					process.geteuid?.() === 0 ? 0 : ids.uid,
+				);
 				expect(readFileSync(join(f.sessionDir, "merge-probe"), "utf8")).toBe(
 					"probe",
 				);

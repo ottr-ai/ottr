@@ -162,6 +162,7 @@ import {
 	isClean,
 	isGitRepoWithCommit,
 	isIntegrated,
+	landFileOnTarget,
 	mergeHoldLanded,
 	mergeHoldMismatch,
 	originRemoteUrl,
@@ -935,6 +936,9 @@ const loop = createTurnLoop(projects, {
 	// OTTR-1064: the rules-interview ship step builds the one-file commit on the card
 	// branch itself (the agent was told to never commit on a PR-shipped project).
 	commitFileOnBranch,
+	// OTTR-1365: a non-PR project's rules interview saves the file only; the settle lands
+	// it on the target (commit on origin/<branch>, local branch moved) and pushes it.
+	landFileOnTarget,
 	openPr: openPullRequest,
 	// OTTR-800: when a PR-mode card ends (PR merged, cancel), the server deletes the remote
 	// card branch the ship step pushed; the target branch and a source-PR head are refused.

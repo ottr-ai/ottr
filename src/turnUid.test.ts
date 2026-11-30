@@ -2077,12 +2077,18 @@ rootTest("prepareRunWorkspace chowns cwd and the project git dir", () => {
 		.replace("gitdir: ", "")
 		.trim();
 	expect(statSync(wtGitDir).uid).toBe(ids.uid);
-	// A main-writable run (cwd is the project dir) keeps the old layout.
+	// A main-checkout run (cwd is the project dir): `.git` keeps the protected
+	// layout, the working tree becomes the uid's, the project dir is sticky.
 	prepareRunWorkspace(main, ids, ws);
-	expect(statSync(main).uid).toBe(ids.uid);
-	expect(statSync(main).mode & 0o777).toBe(0o700);
-	expect(statSync(join(main, ".git")).uid).toBe(ids.uid);
-	expect(statSync(join(main, ".git", "HEAD")).uid).toBe(ids.uid);
+	expect(statSync(main).uid).toBe(0);
+	expect(statSync(main).gid).toBe(ids.gid);
+	expect(statSync(main).mode & 0o7777).toBe(0o1770);
+	expect(statSync(join(main, ".git")).uid).toBe(0);
+	expect(statSync(join(main, ".git")).gid).toBe(ids.gid);
+	expect(statSync(join(main, ".git")).mode & 0o7777).toBe(0o750);
+	expect(statSync(join(main, ".git", "HEAD")).uid).toBe(0);
+	expect(statSync(join(main, "f.txt")).uid).toBe(ids.uid);
+	expect(statSync(join(main, ".worktrees")).uid).toBe(0);
 	// A planted `.git` pointer is never followed: the common dir comes from the
 	// board layout (<workspace>/<project>/.git), so this stays uid-owned only.
 	expect(existsSync(join(main, ".git", "planted-marker"))).toBe(false);
@@ -2098,6 +2104,53 @@ rootTest("prepareRunWorkspace chowns cwd and the project git dir", () => {
 		/missing workspace entry/,
 	);
 });
+
+(isRoot ? test.skip : test)(
+	"prepareRunWorkspace as the project uid itself (non-root) applies no layout",
+	() => {
+		const ws = freshDir("ws-self");
+		const ids = selfIds();
+		const main = join(ws, "self-proj");
+		mkdirSync(main);
+		const git = (...argv: string[]) => {
+			const r = Bun.spawnSync(
+				[
+					"git",
+					"-C",
+					main,
+					"-c",
+					"user.name=fixture",
+					"-c",
+					"user.email=fixture@localhost",
+					...argv,
+				],
+				{
+					stdout: "pipe",
+					stderr: "pipe",
+					env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" },
+				},
+			);
+			if (r.exitCode !== 0)
+				throw new Error(`git ${argv.join(" ")} failed: ${r.stderr.toString()}`);
+		};
+		git("init", "-b", "main");
+		writeFileSync(join(main, "f.txt"), "x\n");
+		git("add", ".");
+		git("commit", "-m", "init", "--no-gpg-sign");
+		const wt = join(main, ".worktrees", "c1");
+		git("worktree", "add", "-b", "ott/c1", wt);
+
+		for (const cwd of [main, wt]) {
+			prepareRunWorkspace(cwd, ids, ws, "self-proj");
+			expect(statSync(main).uid).toBe(ids.uid);
+			expect(statSync(main).mode & 0o7777).toBe(0o700);
+			expect(statSync(join(main, ".git")).uid).toBe(ids.uid);
+			expect(statSync(join(main, ".git")).mode & 0o7777).toBe(0o700);
+			expect(statSync(cwd).mode & 0o7777).toBe(0o700);
+			expect(existsSync(join(main, ".git", MAIN_PROTECTED_MARKER))).toBe(false);
+		}
+	},
+);
 
 rootTest(
 	"a planted .worktrees symlink fails the run and is never chowned",
@@ -2173,6 +2226,9 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			[".git/packed-refs", "server"],
 			[".git/logs/HEAD", "server"],
 			[".git/hooks/pre-commit", "server"],
+			[".git/info", "server"],
+			[".git/info/exclude", "turn"],
+			[".git/info/excludes", "server"],
 			[`.git/${MAIN_PROTECTED_MARKER}`, "server"],
 			["src/a.ts", "server"],
 			["objects/ab", "server"],
@@ -2360,7 +2416,7 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 	);
 
 	rootTest(
-		"agent-data: a protected run refuses a commit on main, a main-writable run lifts it, the next run restores it",
+		"agent-data: a protected run refuses a commit on main, a main-checkout run opens only the working tree, the next run restores it",
 		() => {
 			const f = layoutFixture("agent-data");
 			const marker = join(f.main, ".git", MAIN_PROTECTED_MARKER);
@@ -2371,46 +2427,72 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			expectMainCommitRefused(f.ids, f.main, f.tip);
 			expect(f.tip("refs/heads/main")).toBe(mainTip);
 
+			// The interview turn runs in the main checkout: it can write a new
+			// AGENTS.md and edit a tracked file, but main and `.git` stay closed.
 			prepareRunWorkspace(f.main, f.ids, f.ws, "agent-data");
 			expect(existsSync(marker)).toBe(false);
+			expect(statSync(join(f.main, ".git")).uid).toBe(0);
 			expect(
-				turnGit(f.ids, f.main, "commit", "--allow-empty", "-m", "interview")
+				asTurn(f.ids, f.main, ["sh", "-c", "printf rules > AGENTS.md"])
 					.exitCode,
 			).toBe(0);
-			const movedTip = f.tip("refs/heads/main");
-			expect(movedTip).not.toBe(mainTip);
+			expect(
+				asTurn(f.ids, f.main, ["sh", "-c", "printf y > f.txt"]).exitCode,
+			).toBe(0);
+			expect(readFileSync(join(f.main, "f.txt"), "utf8")).toBe("y");
+			expectMainCommitRefused(f.ids, f.main, f.tip);
+			expect(f.tip("refs/heads/main")).toBe(mainTip);
+			expect(asTurn(f.ids, f.main, ["mv", ".git", "x"]).exitCode).not.toBe(0);
+			expect(existsSync(join(f.main, ".git", "HEAD"))).toBe(true);
+			expect(existsSync(join(f.main, "x"))).toBe(false);
 
 			prepareRunWorkspace(f.wt, f.ids, f.ws, "agent-data");
 			expect(statSync(marker).uid).toBe(0);
-			// The working tree the main-writable run handed over is root's again.
+			// The working tree the main-checkout run handed over is root's again.
 			expect(statSync(join(f.main, "f.txt")).uid).toBe(0);
+			expect(statSync(join(f.main, "AGENTS.md")).uid).toBe(0);
+			expect(
+				asTurn(f.ids, f.main, ["sh", "-c", "printf z > f.txt"]).exitCode,
+			).not.toBe(0);
+			expect(readFileSync(join(f.main, "f.txt"), "utf8")).toBe("y");
 			expectMainCommitRefused(f.ids, f.main, f.tip);
-			expect(f.tip("refs/heads/main")).toBe(movedTip);
+			expect(f.tip("refs/heads/main")).toBe(mainTip);
 			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
 		},
 	);
 
 	rootTest(
-		"a main-writable worktree run (push-retry rebase) hands the main checkout back to the uid",
+		"the turn uid can append to .git/info/exclude in both modes but cannot write .git/config",
 		() => {
-			const f = layoutFixture("rebase-proj");
-			const marker = join(f.main, ".git", MAIN_PROTECTED_MARKER);
-			prepareRunWorkspace(f.wt, f.ids, f.ws, "rebase-proj");
-			expect(statSync(join(f.main, "f.txt")).uid).toBe(0);
+			const f = layoutFixture("exclude-proj");
+			const exclude = join(f.main, ".git", "info", "exclude");
+			const config = join(f.main, ".git", "config");
+			const configBefore = readFileSync(config, "utf8");
+			const append = (line: string, path: string) =>
+				asTurn(f.ids, f.main, [
+					"sh",
+					"-c",
+					'printf "%s\\n" "$1" >> "$2"',
+					"sh",
+					line,
+					path,
+				]).exitCode;
 
-			prepareRunWorkspace(f.wt, f.ids, f.ws, "rebase-proj", {
-				mainWritable: true,
-			});
-			expect(existsSync(marker)).toBe(false);
-			expect(statSync(f.main).uid).toBe(f.ids.uid);
-			expect(statSync(join(f.main, "f.txt")).uid).toBe(f.ids.uid);
-			expect(statSync(join(f.main, ".git", "HEAD")).uid).toBe(f.ids.uid);
-			const mainTip = f.tip("refs/heads/main");
-			expect(
-				turnGit(f.ids, f.main, "commit", "--allow-empty", "-m", "rebase")
-					.exitCode,
-			).toBe(0);
-			expect(f.tip("refs/heads/main")).not.toBe(mainTip);
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "exclude-proj");
+			expect(statSync(exclude).uid).toBe(f.ids.uid);
+			expect(append("worktree-run", exclude)).toBe(0);
+			expect(append("x", config)).not.toBe(0);
+
+			// An absent info dir: the run creates a server dir and an empty,
+			// uid-owned exclude.
+			rmSync(join(f.main, ".git", "info"), { recursive: true });
+			prepareRunWorkspace(f.main, f.ids, f.ws, "exclude-proj");
+			expect(statSync(join(f.main, ".git", "info")).uid).toBe(0);
+			expect(statSync(exclude).uid).toBe(f.ids.uid);
+			expect(append("AGENTS.md", exclude)).toBe(0);
+			expect(append("x", config)).not.toBe(0);
+			expect(readFileSync(exclude, "utf8")).toBe("AGENTS.md\n");
+			expect(readFileSync(config, "utf8")).toBe(configBefore);
 		},
 	);
 
@@ -2441,6 +2523,29 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			expect(statSync(mainRef).mode & 0o022).toBe(0);
 			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
 			expect(fixLayoutOwners(f.main, f.ids)).toBe(0);
+		},
+	);
+
+	rootTest(
+		"layoutOwnerDrift without the marker flags only root-owned turn parts",
+		() => {
+			const f = layoutFixture("drift-open");
+			// A project never protected: the uid owns everything, server parts
+			// included, and one card gitdir file is root's (OTTR-1255).
+			chownTree(f.main, f.ids);
+			const cardLog = join(f.main, ".git", "worktrees", "c1", "logs", "HEAD");
+			chownSync(cardLog, 0, 0);
+			expect(existsSync(join(f.main, ".git", MAIN_PROTECTED_MARKER))).toBe(
+				false,
+			);
+			expect(statSync(join(f.main, ".git", "HEAD")).uid).toBe(f.ids.uid);
+
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([
+				{ path: cardLog, uid: 0, want: f.ids.uid },
+			]);
+			expect(fixLayoutOwners(f.main, f.ids)).toBe(1);
+			expect(statSync(cardLog).uid).toBe(f.ids.uid);
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
 		},
 	);
 

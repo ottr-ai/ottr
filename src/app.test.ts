@@ -3684,7 +3684,9 @@ describe("interview routes", () => {
 			expect(task!.prompt).toContain("never commit");
 			expect(task!.prompt).toContain("opens the pull request");
 			expect(task!.prompt).not.toContain("commit the fix");
-			expect(task!.prompt).not.toContain("commit it only if we agreed");
+			expect(task!.prompt).not.toContain(
+				"the board commits it on the target branch",
+			);
 		} finally {
 			await store.setSettings({ prMode: false });
 		}

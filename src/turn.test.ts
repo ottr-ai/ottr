@@ -452,6 +452,8 @@ function fakeOps(record: Recorded, overrides: FixtureOps = {}): TurnOps {
 		}),
 		mergeHoldLanded: async () => false,
 		resetBranchTo: async () => true,
+		// OTTR-1365: the default non-PR interview saved nothing new, so nothing lands.
+		landFileOnTarget: async () => ({ kind: "same" as const }),
 		pidAlive: () => true,
 		startRun: async (o: {
 			cwd: string;
@@ -1941,6 +1943,136 @@ describe("turn loop", () => {
 		expect(after.stage).toBe("merging");
 		expect(after.state).toBe("idle");
 		expect(after.prNumber).toBe(7);
+	});
+
+	/** OTTR-1365: a non-PR rules interview (PR mode off, unprotected target), the
+	 * default answered run. */
+	async function landInterviewSetup(overrides: FixtureOps = {}) {
+		const setup = await setupWith(baseRecord(), overrides);
+		await setup.store.setSettings({
+			originUrl: "ssh://git.example.com/a/r.git",
+		});
+		const task = await setup.store.createTask(
+			`${RULES_INTERVIEW_MARKER}demo`,
+			null,
+			"interview",
+		);
+		return { ...setup, task };
+	}
+
+	test("OTTR-1365: a non-PR interview's file is landed on the target by the board and pushed", async () => {
+		const order: string[] = [];
+		const landed: unknown[][] = [];
+		const pushes: unknown[][] = [];
+		const { store, loop, task } = await landInterviewSetup({
+			landFileOnTarget: async (...args: unknown[]) => {
+				order.push("land");
+				landed.push(args);
+				return { kind: "landed" as const, sha: "sha-landed", old: "sha-old" };
+			},
+			serverMergePush: async (...args: unknown[]) => {
+				order.push("push");
+				pushes.push(args);
+				return { status: "pushed" as const, output: "" };
+			},
+		});
+		const branch = `ott/${task.id.toLowerCase()}-${slugify(task.title)}`;
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("done");
+		expect(after.state).toBe("idle");
+		expect(after.branch).toBe(branch);
+		// The landed commit is the card's receipt for the supervisor's ahead-main repair.
+		expect(after.mainBase).toBe("sha-landed");
+		expect(order).toEqual(["land", "push"]);
+		expect(landed).toEqual([
+			[
+				store.path,
+				"AGENTS.md",
+				"main",
+				branch,
+				{
+					add: "docs: add AGENTS.md for tracker agents",
+					update: "docs: update AGENTS.md for tracker agents",
+				},
+				null,
+			],
+		]);
+		expect(pushes).toEqual([
+			[
+				store.path,
+				store.path,
+				"origin/main",
+				"",
+				null,
+				"ssh://git.example.com/a/r.git",
+			],
+		]);
+		const log = await logText(store, task.id);
+		expect(log).toContain("committed the rules file on main at sha-lan");
+		expect(log).toContain("pushed origin/main from the server");
+	});
+
+	test("OTTR-1365: a failed push of the landed rules file still settles with the receipt", async () => {
+		const { store, loop, task } = await landInterviewSetup({
+			landFileOnTarget: async () => ({
+				kind: "landed" as const,
+				sha: "sha-landed",
+				old: "sha-old",
+			}),
+			serverMergePush: async () => ({
+				status: "failed" as const,
+				error: "fatal: unable to access",
+			}),
+		});
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("done");
+		expect(after.mainBase).toBe("sha-landed");
+		expect(await logText(store, task.id)).toContain(
+			"the push of origin/main failed: fatal: unable to access",
+		);
+	});
+
+	test("OTTR-1365: a refused landing parks the interview with the reason", async () => {
+		const { store, loop, task } = await landInterviewSetup({
+			landFileOnTarget: async () => {
+				throw new Error("local main (abc1234) is not origin/main (def5678)");
+			},
+			serverMergePush: async () => {
+				throw new Error("serverMergePush must not run after a refused landing");
+			},
+		});
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe(
+			"The board could not commit the rules file on main: local main (abc1234) is not origin/main (def5678). Fix the main checkout and reply.",
+		);
+		expect(after.mainBase).toBeNull();
+	});
+
+	test("OTTR-1365: a non-PR interview with nothing to land pushes nothing and settles done", async () => {
+		const { store, loop, task } = await landInterviewSetup({
+			landFileOnTarget: async () => ({ kind: "same" as const }),
+			serverMergePush: async () => {
+				throw new Error("serverMergePush must not run when nothing landed");
+			},
+		});
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("done");
+		expect(after.branch).toBeNull();
+		expect(after.mainBase).toBeNull();
 	});
 
 	test("the turn row records the agent layer the run pinned", async () => {
@@ -7399,7 +7531,7 @@ describe("turn ci watch pinning", () => {
 			"main@ssh://git.example.com/a/r.git",
 		]);
 		expect(after.pendingPrompt).toContain(
-			"rebase the local target branch onto origin/main",
+			"In your worktree, rebase ott/m onto origin/main",
 		);
 		expect(after.pendingPrompt).toContain("automatic rebase retry 1 of 2");
 		expect(after.pendingBy).toBe("supervisor");
@@ -7412,10 +7544,205 @@ describe("turn ci watch pinning", () => {
 		expect((await store.getTask(task.id))!.stage).toBe("done");
 		expect(pushes).toBe(2);
 		expect(record.runs[1]!.prompt).toContain(
-			"rebase the local target branch onto origin/main",
+			"In your worktree, rebase ott/m onto origin/main",
 		);
 		expect((await store.listTurns(task.id))[1]!.inputBy).toBe("supervisor");
 		expect(record.removeWorktree).toHaveLength(1);
+	});
+
+	/** OTTR-1365: the push-retry rebase turn's settle. Local main still holds the rejected
+	 * merge (the receipt sha-merge); origin moved to sha-origin, and the turn rebased its
+	 * card branch ott/m onto it. `live` is the local main the fake ref reads return, and a
+	 * successful reset moves it. */
+	async function rebasedRetrySetup(o: {
+		live: string;
+		cardHoldsLive: boolean;
+		order: string[];
+		resets: unknown[][];
+	}) {
+		let live = o.live;
+		const setup = await mergeDoneSetup({
+			targetSha: async (_mainPath: string, ref: string) =>
+				ref === "refs/heads/main"
+					? live
+					: ref === "refs/remotes/origin/main"
+						? "sha-origin"
+						: null,
+			targetContains: async (_mainPath: string, sha: string, ref: string) =>
+				ref === "refs/heads/ott/m" &&
+				(sha === "sha-origin" || (sha === live && o.cardHoldsLive)),
+			resetBranchTo: async (...args: [string, string, string]) => {
+				o.order.push("reset");
+				o.resets.push(args);
+				live = args[2];
+				return true;
+			},
+			serverMergePush: async () => {
+				o.order.push("push");
+				return { status: "pushed" as const, output: "" };
+			},
+		});
+		await setup.store.updateTask(setup.task.id, {
+			pushRetries: 1,
+			mainBase: "sha-merge",
+		});
+		return setup;
+	}
+
+	test("OTTR-1365: a push-retry settle resets local main to origin before the push of the rebased card", async () => {
+		const order: string[] = [];
+		const resets: unknown[][] = [];
+		const { store, loop, task } = await rebasedRetrySetup({
+			live: "sha-merge",
+			cardHoldsLive: false,
+			order,
+			resets,
+		});
+
+		await loop.runTurn(store.name, task.id);
+
+		expect(resets).toEqual([[store.path, "main", "sha-origin"]]);
+		expect(order).toEqual(["reset", "push"]);
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("done");
+		// The reset is a board operation: its tip is the receipt the settle records.
+		expect(after.mainBase).toBe("sha-origin");
+		expect(await logText(store, task.id)).toContain(
+			"- rebased card branch: reset local main from sha-mer to origin sha-ori before the fast-forward",
+		);
+	});
+
+	test("OTTR-1365: a push-retry settle leaves local main alone when it is not the receipt", async () => {
+		const order: string[] = [];
+		const resets: unknown[][] = [];
+		const { store, loop, task } = await rebasedRetrySetup({
+			live: "sha-stray",
+			cardHoldsLive: false,
+			order,
+			resets,
+		});
+
+		await loop.runTurn(store.name, task.id);
+
+		expect(resets).toEqual([]);
+		expect(order).toContain("push");
+	});
+
+	test("OTTR-1365: a push-retry settle whose card head holds local main (a plain merge) resets nothing", async () => {
+		const order: string[] = [];
+		const resets: unknown[][] = [];
+		const { store, loop, task } = await rebasedRetrySetup({
+			live: "sha-merge",
+			cardHoldsLive: true,
+			order,
+			resets,
+		});
+
+		await loop.runTurn(store.name, task.id);
+
+		expect(resets).toEqual([]);
+		expect(order).toEqual(["push"]);
+	});
+
+	test("OTTR-1365: real git: a push-retry settle lands the card branch the turn rebased onto origin", async () => {
+		// Fixture git with its own spawn and identity, never the code under test.
+		const run = (cwd: string, ...args: string[]): string => {
+			const r = Bun.spawnSync(
+				["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args],
+				{ cwd, stdout: "pipe", stderr: "pipe", env: fixtureGitEnv() },
+			);
+			if (r.exitCode !== 0)
+				throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+			return r.stdout.toString().trim();
+		};
+		const store = await freshStore();
+		const dir = store.path;
+		const origin = mkdtempSync(join(tmpdir(), "turn-test-origin-"));
+		const other = mkdtempSync(join(tmpdir(), "turn-test-other-"));
+		dirs.push(origin, other);
+		run(origin, "init", "-q", "--bare", "-b", "main");
+		run(dir, "init", "-q", "-b", "main");
+		run(dir, "commit", "-q", "--allow-empty", "-m", "seed");
+		run(dir, "remote", "add", "origin", origin);
+		run(dir, "push", "-q", "origin", "main:main");
+		await store.setSettings({ originUrl: origin });
+		// The card's work, and the merge whose push origin rejected: local main holds it.
+		const wt = join(dir, "wt-card");
+		run(dir, "branch", "ott/m");
+		run(dir, "worktree", "add", "-q", wt, "ott/m");
+		writeFileSync(join(wt, "card.txt"), "card\n");
+		run(wt, "add", "card.txt");
+		run(wt, "commit", "-q", "-m", "card work");
+		run(dir, "merge", "-q", "--ff-only", "ott/m");
+		const merged = run(dir, "rev-parse", "refs/heads/main");
+		// Origin moved meanwhile; the server fetched it before it queued the retry.
+		run(other, "clone", "-q", origin, ".");
+		writeFileSync(join(other, "other.txt"), "other\n");
+		run(other, "add", "other.txt");
+		run(other, "commit", "-q", "-m", "other work");
+		run(other, "push", "-q", "origin", "main");
+		run(dir, "fetch", "-q", "origin");
+		const originTip = run(dir, "rev-parse", "refs/remotes/origin/main");
+		// The retry turn's work: the card branch rebased onto origin in its worktree.
+		run(wt, "rebase", "-q", "origin/main");
+		const cardHead = run(wt, "rev-parse", "HEAD");
+		const task = await store.createTask("merge please");
+		await store.updateTask(task.id, {
+			stage: "merging",
+			worktree: wt,
+			branch: "ott/m",
+			pushRetries: 1,
+			mainBase: merged,
+		});
+		const record = baseRecord();
+		const loop = holdFollowUps(
+			new Map([[store.name, { ...fakeProject(store), target: "origin/main" }]]),
+			fakeOps(record, {
+				serverMergePush: realServerMergePush,
+				resetBranchTo: realResetBranchTo,
+				targetContains: realTargetContains,
+				targetSha: async (mainPath: string, ref: string) => {
+					const r = Bun.spawnSync(
+						["git", "rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
+						{
+							cwd: mainPath,
+							stdout: "pipe",
+							stderr: "pipe",
+							env: fixtureGitEnv(),
+						},
+					);
+					return r.exitCode === 0 ? r.stdout.toString().trim() : null;
+				},
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "rebased",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+
+		await loop.runTurn(store.name, task.id);
+
+		expect(run(origin, "rev-parse", "refs/heads/main")).toBe(cardHead);
+		expect(run(dir, "rev-parse", "refs/heads/main")).toBe(cardHead);
+		expect(run(dir, "rev-parse", `${cardHead}~1`)).toBe(originTip);
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("done");
+		expect(after.mainBase).toBe(cardHead);
+		expect(await logText(store, task.id)).toContain(
+			`reset local main from ${merged.slice(0, 7)} to origin ${originTip.slice(0, 7)}`,
+		);
 	});
 
 	test("origin moved while a card merges: the automatic rebase and gates converge and no steer goes out", async () => {
@@ -9432,7 +9759,7 @@ describe("package list", () => {
 		});
 	});
 
-	test("OTTR-1365: only the push-retry rebase merge turn runs main-writable", async () => {
+	test("OTTR-1365: the push-retry rebase merge turn gets the same protected localMerge", async () => {
 		const { store, record, loop } = await setup({ holdFollowUps: true });
 		const task = await store.createTask("work please");
 		await store.updateTask(task.id, { stage: "merging", state: "queued" });
@@ -9445,13 +9772,10 @@ describe("package list", () => {
 		});
 		await loop.runTurn(store.name, task.id);
 		expect(record.runs).toHaveLength(2);
-		expect(record.runs[0]).toHaveProperty("localMerge", {
-			workspaceRoot: dirname(store.path),
-		});
-		expect(record.runs[1]).toHaveProperty("localMerge", {
-			workspaceRoot: dirname(store.path),
-			mainWritable: true,
-		});
+		for (const run of record.runs)
+			expect(run).toHaveProperty("localMerge", {
+				workspaceRoot: dirname(store.path),
+			});
 	});
 
 	test.skipIf(
