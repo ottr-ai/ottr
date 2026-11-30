@@ -85,6 +85,10 @@ classes, and the strict-JSON verdict format are unchanged.
   for 2 rounds, the board asks the user once: **Send back with a new approach**,
   **Split**, **Merge anyway**, or **Cancel**. A repeated bug class alone does not park;
   the send-back names it.
+- From round 2, each send-back directs the agent to name the shared bug class across rounds and cite the shared files.
+  The pattern can share a file, symbol, or derived state.
+  The directive requires one fail-safe design change and one regression test per blocker, not per-instance fixes.
+  Round 1 stays unchanged.
 - Human replies since the last check still ride along as numbered data; a tracker send-back
   text is not a human reply, full stop — no carve-out. A directed send-back (a typed reply
   on the question, or the board's rethink direction on a click) carries the direction to
@@ -111,8 +115,7 @@ classes, and the strict-JSON verdict format are unchanged.
 ## Non-goals
 
 - No change to blocker classes, severities, or the JSON verdict format.
-- No change to the post-cap ask route (`src/app.ts`) or to `workCheckSendBack` wording beyond
-  what the cap semantics need.
+- No change to the post-cap ask route (`src/app.ts`) or the send-back cap.
 - No board UI change: the drawer renders `workCheckLog` as data.
 - OTTR-726 (park a byte-identical replay) targets the resend path this card removes. At the
   time of writing, OTTR-726 has not merged; its replay park must adapt or drop when it lands.
@@ -124,6 +127,7 @@ classes, and the strict-JSON verdict format are unchanged.
   only the new diff (empty at an unchanged head).
 - The first check input holds no earlier blockers and no original report.
 - The cap still asks the user after `WORK_CHECK_MAX_SENDBACKS` send-backs.
+- Round 1 keeps its full message. Later rounds require shared-file citations, one class-level design fix, and one regression test per blocker.
 - A retracted claim in an earlier report is not part of the re-check input as a current claim.
 - A sequence creates a blocker through a work-check event, then returns empty `fixed` and
   `blockers` arrays. The card stays outside the merge queue, and the blocker stays unresolved.
