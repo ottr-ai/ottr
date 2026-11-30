@@ -35734,6 +35734,51 @@ describe("allCards in the state frame (docs/specs/card-lookup-scope.md)", () => 
 		expect(windowIds.has(renameId)).toBe(false);
 	});
 
+	test("a release hold derives over every row: a hidden settled ancestor does not hold its finding", async () => {
+		const { st, projects } = await slimBoard("allcards-release-holds");
+		const m = await mount({ projects });
+		// Past the boot baseline, so the window cut applies to the done stamps.
+		const base = Date.now() + 10_000;
+		// 21 plain done cards fill and overflow the cut; the completed finding sits
+		// behind all of them, so the Done window hides it.
+		for (let i = 0; i < 21; i++)
+			await seedDone(st, `plain done ${i}`, base - 1_000 + i);
+		// The release runs open with a version: its card stamps the held merges.
+		const release = await st.createTask("release v0.3.0");
+		await st.updateTask(release.id, {
+			releaseVersion: "v0.3.0",
+			stage: "merging",
+			state: "needs_you",
+		});
+		// The completed finding links to the release; its queued child is the
+		// finding chain's next hop, so the child is exempt from the hold.
+		const parent = await st.createTask("release finding");
+		await st.updateTask(parent.id, {
+			stage: "done",
+			state: "idle",
+		});
+		await st.updateTask(parent.id, { followUpOf: release.id });
+		const child = await st.createTask("open-descendant");
+		await st.updateTask(child.id, {
+			followUpOf: parent.id,
+			stage: "merging",
+			state: "queued",
+		});
+
+		const b = JSON.parse(await (await m.call("/api/state")).text()) as {
+			tasks: Array<{ id: string; heldMerges?: string[] }>;
+		};
+		// Both chain members ride as built cards; only the parent is hidden.
+		expect(b.tasks.some((t) => t.id === release.id)).toBe(true);
+		expect(b.tasks.some((t) => t.id === child.id)).toBe(true);
+		// Before the row-derived derivation, the window dropped the completed
+		// parent out of releaseHeldMerges' set, the child left the release's
+		// finding closure, and the card wrongly held it.
+		expect(
+			b.tasks.find((t) => t.id === release.id)?.heldMerges,
+		).toBeUndefined();
+	});
+
 	test("the event-loop monitor's jam notice rides the state warnings", async () => {
 		const { projects } = await slimBoard("allcards-loop-notice");
 		// The wiring reads the live monitor at frame assembly; the test swaps it

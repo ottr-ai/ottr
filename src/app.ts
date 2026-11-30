@@ -6838,12 +6838,17 @@ export async function createApp(deps: AppDeps) {
 				: {}),
 		};
 	}
-	/** Names the queued merges each open release holds on the release card, so the board
-	 * can link held cards to it and offer the re-release once the findings are done. */
-	function stampReleaseHolds(cards: TaskCard[]): void {
+	/** The release holds (OTTR-506): the derivation reads every row — the Done
+	 * window hides settled ancestors a finding chain runs through, and a chain
+	 * walked over the built cards alone marks an exempt finding held (send-back:
+	 * releaseHeldMerges returned ["open-descendant"] once its completed parent
+	 * dropped out of the set). Names the queued merges each open release holds on
+	 * the release card, so the board can link held cards to it and offer the
+	 * re-release once the findings are done. Only the built cards get stamped. */
+	function stampReleaseHolds(rows: ListedTask[], cards: TaskCard[]): void {
 		for (const card of cards) {
 			if (card.releaseVersion === null || card.cancelledAt !== null) continue;
-			const held = releaseHeldMerges(cards, card);
+			const held = releaseHeldMerges(rows, card);
 			if (held.length > 0) card.heldMerges = held.map((h) => h.id);
 		}
 	}
@@ -7089,7 +7094,7 @@ export async function createApp(deps: AppDeps) {
 					cards.push(await taskCardOf(e, t, ctx, now));
 					if (++built % 100 === 0) await yieldLoop();
 				}
-				stampReleaseHolds(cards);
+				stampReleaseHolds(rows, cards);
 				await stampPushHolds(e, cards);
 				await stampVmHolds(e, cards);
 				// The index (OTTR-1255) collects inside the same try/catch: a sick
