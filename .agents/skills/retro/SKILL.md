@@ -41,6 +41,7 @@ Read the handoff's queued lessons before you write the prompt. Use them to state
 A change to rules, skills or AGENTS.md sources targets the board project that holds the agent data repo (the repo that Alate provisions). Set propose_task's project to that project, and name the data repo and its paths in the prompt. Never edit the data repo checkout from your card.
 Write the prompt as a self-contained task: the problem with its evidence, the change, the target repo and paths, the acceptance check, and the expected gain. If the fix belongs in another repo, name that repo in the first line.
 Write each acceptance check so a work turn can meet it before the merge. On a data-repo card that changes a `projects/<name>/` snapshot, accept the source commit, the sync gate exit 0, and the source sha256. Mark the project install and the installed-copy sha256 as pending until the server push, the Alate import, and the provision. Accept the commit on the card branch, and write no ready-time item that demands a commit on main or a clean main-checkout status: the merge turn's fast-forward meets a main-side check, and a ready-time main-side item pushes the work turn to run git in the main checkout.
+- Do not write an acceptance item that names the card's own merge turn's checks: a data-repo merge turn runs only its own flow's gates, so the target project's checks can never appear in its report. Write the work-turn substitute probe, run it, and name its output as the proof.
 Otherwise propose nothing, and give the reason.
 
 ## 8. Report
