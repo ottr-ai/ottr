@@ -42,6 +42,12 @@ const newTmp = (): string => {
 	tmps.push(dir);
 	return dir;
 };
+// True when /dev/shm is a different filesystem than the default temp dir:
+// the redacted-store property runs its fixture loop there, and its
+// per-test ceiling is sized from that path (registration scope, so it
+// cannot live inside the test body).
+const shmCrossMount =
+	existsSync("/dev/shm") && statSync("/dev/shm").dev !== statSync(tmpdir()).dev;
 // The transport reads the board store through agentDir(), which resolves
 // process.env.PI_CODING_AGENT_DIR directly (not through the env seam): each
 // harness pins it. The pinner keeps each name's value from before its FIRST
@@ -1218,93 +1224,95 @@ describe("ompProbeTransport", () => {
 		expect(result.providers).toEqual(["zai"]);
 	});
 
-	test("buildRedactedStore: encrypted API-key values never enter the artifact", async () => {
-		// Each run builds and reads small SQLite databases, and every fixture
-		// transaction's fsync costs ~10 ms on disk-backed temp: 100 runs swing
-		// from 11.6 s at load 3 to 36.8 s at load 5 (OTTR-1360). The loop's
-		// fixture work runs on a cross-mount /dev/shm when one exists, with
-		// newTmp() as the fallback; the pinned schema (salt column included)
-		// is built once and each run copies it. The per-test timeout covers
-		// the fallback path: ~12 s measured there unloaded.
-		const crossMount =
-			existsSync("/dev/shm") &&
-			statSync("/dev/shm").dev !== statSync(tmpdir()).dev;
-		let tmp: string;
-		if (crossMount) {
-			tmp = mkdtempSync(join("/dev/shm", "ottr-omp-probe-prop-"));
-			tmps.push(tmp);
-		} else {
-			tmp = newTmp();
-		}
-		const masterKey = randomBytes(32);
-		const template = join(tmp, "property-template.db");
-		makePinnedDb(template, []);
-		{
-			const db = new Database(template);
-			try {
-				db.exec("ALTER TABLE auth_credentials ADD COLUMN salt TEXT");
-			} finally {
-				db.close();
+	test(
+		"buildRedactedStore: encrypted API-key values never enter the artifact",
+		async () => {
+			// Each run builds and reads small SQLite databases, and every fixture
+			// transaction's fsync costs ~10 ms on disk-backed temp: 100 runs swing
+			// from 11.6 s at load 3 to 36.8 s at load 5 (OTTR-1360). The loop's
+			// fixture work runs on a cross-mount /dev/shm when one exists, with
+			// newTmp() as the fallback; the pinned schema (salt column included)
+			// is built once and each run copies it.
+			let tmp: string;
+			if (shmCrossMount) {
+				tmp = mkdtempSync(join("/dev/shm", "ottr-omp-probe-prop-"));
+				tmps.push(tmp);
+			} else {
+				tmp = newTmp();
 			}
-		}
-		await fc.assert(
-			fc.asyncProperty(
-				fc.string({ minLength: 32, maxLength: 128 }),
-				async (sourceValue) => {
-					const pinned = join(tmp, "property-source.db");
-					const out = join(tmp, "property-redacted.db");
-					const key = randomBytes(32).toString("hex");
-					const sealed = sealProbeCredential(
-						{ key, source: sourceValue },
-						masterKey,
-					);
-					copyFileSync(template, pinned);
-					const source = new Database(pinned);
-					try {
-						source.run(
-							"INSERT INTO auth_credentials (provider, credential_type, data, salt) VALUES (?, ?, ?, ?)",
-							["zai", "api_key", sealed.data, sealed.salt],
+			const masterKey = randomBytes(32);
+			const template = join(tmp, "property-template.db");
+			makePinnedDb(template, []);
+			{
+				const db = new Database(template);
+				try {
+					db.exec("ALTER TABLE auth_credentials ADD COLUMN salt TEXT");
+				} finally {
+					db.close();
+				}
+			}
+			await fc.assert(
+				fc.asyncProperty(
+					fc.string({ minLength: 32, maxLength: 128 }),
+					async (sourceValue) => {
+						const pinned = join(tmp, "property-source.db");
+						const out = join(tmp, "property-redacted.db");
+						const key = randomBytes(32).toString("hex");
+						const sealed = sealProbeCredential(
+							{ key, source: sourceValue },
+							masterKey,
 						);
-					} finally {
-						source.close();
-					}
-					expect(
-						await buildRedactedStore(pinned, out, Date.now, async () =>
+						copyFileSync(template, pinned);
+						const source = new Database(pinned);
+						try {
+							source.run(
+								"INSERT INTO auth_credentials (provider, credential_type, data, salt) VALUES (?, ?, ?, ?)",
+								["zai", "api_key", sealed.data, sealed.salt],
+							);
+						} finally {
+							source.close();
+						}
+						expect(
+							await buildRedactedStore(pinned, out, Date.now, async () =>
+								masterKey.toString("base64"),
+							),
+						).toEqual({ providers: ["zai"] });
+						const copy = new Database(out, { readonly: true });
+						try {
+							const row = copy
+								.query<{ data: string }, []>(
+									"SELECT data FROM auth_credentials",
+								)
+								.get();
+							expect(JSON.parse(row!.data)).toEqual({
+								key: "ottr-probe-redacted",
+								source: "ottr-probe-redacted",
+							});
+						} finally {
+							copy.close();
+						}
+						const bytes = readFileSync(out);
+						for (const value of [
+							key,
+							sourceValue,
+							sealed.data,
+							sealed.salt,
 							masterKey.toString("base64"),
-						),
-					).toEqual({ providers: ["zai"] });
-					const copy = new Database(out, { readonly: true });
-					try {
-						const row = copy
-							.query<{ data: string }, []>("SELECT data FROM auth_credentials")
-							.get();
-						expect(JSON.parse(row!.data)).toEqual({
-							key: "ottr-probe-redacted",
-							source: "ottr-probe-redacted",
-						});
-					} finally {
-						copy.close();
-					}
-					const bytes = readFileSync(out);
-					for (const value of [
-						key,
-						sourceValue,
-						sealed.data,
-						sealed.salt,
-						masterKey.toString("base64"),
-					])
-						expect(bytes.includes(value)).toBe(false);
-				},
-			),
-			{ seed: 42, numRuns: 100 },
-		);
-		// Bun-level ceiling, measured (OTTR-1372): disk-bound runs needed
-		// 64-106s while sibling cards' test runs kept the host at load 20-26,
-		// past the 5s default and a first 60s ceiling; 180s covers that
-		// measured worst case on the newTmp() fallback below. The tmpfs loop
-		// runs its fixture work memory-fast, so the cross-mount path keeps
-		// the tight ceiling.
-	}, crossMount ? 20_000 : 180_000);
+						])
+							expect(bytes.includes(value)).toBe(false);
+					},
+				),
+				{ seed: 42, numRuns: 100 },
+			);
+			// Bun-level ceiling, measured (OTTR-1372): disk-bound runs needed
+			// 64-106s while sibling cards' test runs kept the host at load 20-26,
+			// past the 5s default and a first 60s ceiling; 180s covers that
+			// measured worst case on the newTmp() fallback below. The tmpfs loop
+			// runs its fixture work memory-fast, so the cross-mount path keeps
+			// the tight ceiling.
+		},
+		shmCrossMount ? 20_000 : 180_000,
+	);
 
 	test("probeJobArgv: the wrapper gets the bin path and the payload dir", () => {
 		expect(probeJobArgv("dist/cli.js")).toEqual([
