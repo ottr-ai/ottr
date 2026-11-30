@@ -57,18 +57,28 @@ The watch starts when the image that holds the card's merge commit is live.
 - The live commit comes from the running server's version stamp (`describeVersion`,
   `src/worktree.ts`): a `-g<hex>` suffix names the commit, a bare 7 to 40 character hex
   string is a commit, and a `vX.Y.Z` tag resolves through `git rev-parse --verify
-  <tag>^{commit}` in the project's main checkout.
+  <tag>^{commit}` in the server's own checkout. The gate never runs git in the fix
+  card's project repo: a turn can plant a `vX.Y.Z` tag in its own repo, and a ref match
+  there would open the watch (OTTR-1369).
+- The supervisor op `serverRepoPath` names the server's own checkout (the repo the
+  running image builds from; the server wiring passes its own checkout root). The pass
+  opens a watch only for a card whose project main checkout is that path
+  (`sameCheckout` in `src/productionProbe.ts` compares the two paths through
+  `realpath`). A card of any other project stays in "waits for deploy", and the pass
+  never calls the gate for it. When no `serverRepoPath` op is set, no project watches.
 - `liveImageHolds(repo, version, sha)` in `src/productionProbe.ts` returns `true` when
   `git merge-base --is-ancestor <sha> <live>` exits 0, `false` when it exits 1, and
-  `null` when the stamp does not parse or a git call fails otherwise.
-- `null` and `false` keep the card in "waits for deploy". A project whose repo does not
-  hold the live commit (every project but the one the server builds from) stays there.
+  `null` when the stamp does not parse or a git call fails otherwise. The server wiring
+  calls it with the server's own checkout only, so a foreign project's merge commit,
+  tag or branch cannot influence the gate.
 
 ## Watch
 
 The supervisor's production-check pass (`src/supervisor.ts`) handles each card that is in
 stage `done`, not cancelled, has a `productionCheck` and a `mergeHead`, and has a watch
-state that is `null` or `watching`.
+state that is `null` or `watching`. Before it calls the deploy gate, the pass requires the
+card's project main checkout to be the server's own checkout (`serverRepoPath`, above), so
+only the project the server image builds from can open a watch.
 
 1. State `null`: the pass asks `ops.liveImageHolds`. On `true`, it opens the window with
    `since = max(server start time, doneAt)`, runs the probe once, and writes the state.
@@ -184,6 +194,10 @@ numbered migration step. The shared schema comparison test covers both.
   tick files exactly one follow-up card, linked through `followUpOf`, and sets `returned`.
   A further tick files no second card.
 - Sequence test with the real store: no hit across the window leads to `verified`.
+- Real-git forgery test (OTTR-1369): a fix card of a project whose repo holds a fetched
+  copy of the merge commit under a planted `v1.0.0` tag, where that project is not the
+  `serverRepoPath` project, never opens a watch; the pass calls the gate for the server's
+  own project only, and the forged project's probe never runs.
 - `liveImageHolds` runs against a real git repo: an ancestor, a non-ancestor, a tag
   stamp, and an unparsable stamp.
 - Parser property test: every accepted check round-trips through `JSON.stringify` and the
@@ -194,7 +208,8 @@ numbered migration step. The shared schema comparison test covers both.
 
 - No automatic revert.
 - No free shell text, regex or HTTP probe.
-- No production check on projects the server image does not build from.
+- No production check on projects the server image does not build from: the pass refuses
+  every project whose main checkout is not the server's own checkout (OTTR-1369).
 - No change to `src/prompts.ts`.
 
 ## Alternatives considered
@@ -210,6 +225,9 @@ numbered migration step. The shared schema comparison test covers both.
 
 - A deploy that never rolls keeps cards in "waits for deploy". The drawer shows that state,
   so the operator sees it.
+- A server that does not run from a registered project's main checkout (a dev checkout)
+  binds to no project, so no watch opens and every card stays in "waits for deploy". The
+  drawer shows that state, so the operator sees it.
 - The notice sources keep their entries in server memory for 24 hours. A server restart
   inside the window loses older entries. The hourly probe limits the loss to entries made
   in the last hour before the restart.

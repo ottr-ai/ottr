@@ -1281,10 +1281,13 @@ const supervisor = createSupervisor(
 		probeStale: (run, sessionId) =>
 			probeStaleRun(projects, workerTarget, run, sessionId),
 		staleFix: (run, fix) => applyStaleFix(projects, workerTarget, run, fix),
-		// OTTR-1367 production check: the live image is this server's version stamp, read
-		// against each project's main checkout; the notice probes read the bell sources.
-		liveImageHolds: (mainPath, sha) =>
-			liveImageHolds(mainPath, serverVersion, sha),
+		// OTTR-1367/1369 production check: the live image is this server's version stamp,
+		// resolved in this server's own checkout only (never in a card's project repo — a
+		// turn can plant a vX.Y.Z tag there); the notice probes read the bell sources.
+		// serverRepoPath binds the watch to the project whose main checkout is SELF_ROOT.
+		liveImageHolds: (_mainPath, sha) =>
+			liveImageHolds(SELF_ROOT, serverVersion, sha),
+		serverRepoPath: SELF_ROOT,
 		serverStartedAt,
 		productionNotices: (kind) =>
 			kind === "checkout-guard"

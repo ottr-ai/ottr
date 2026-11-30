@@ -10,6 +10,7 @@ import {
 	productionFollowUpPrompt,
 	RUN_EVERY_MS,
 	runProductionProbe,
+	sameCheckout,
 } from "./productionProbe.ts";
 import { followUpPrompt, handoffMarkdown, retroPrompt } from "./prompts.ts";
 import {
@@ -143,9 +144,15 @@ export interface SupervisorOps {
 		fix: StaleFixAction,
 	): Promise<{ ok: boolean; reason?: string }>;
 	/** OTTR-1367 production-check pass: whether the live server image holds `sha` (the
-	 * card's mergeHead) per the project's main checkout; null when unknown. An absent op
-	 * skips the pass, so existing fakes stay valid. */
+	 * card's mergeHead). The wiring reads only the server's own checkout, never the card's
+	 * project repo; null when unknown. An absent op skips the pass, so existing fakes stay
+	 * valid. */
 	liveImageHolds?(mainPath: string, sha: string): Promise<boolean | null>;
+	/** OTTR-1369: the server's own checkout (the repo the running image builds from). A
+	 * production check watch opens only for the project whose main checkout is this path,
+	 * so a turn-planted tag in another project's repo can never pass the deploy gate;
+	 * every other project stays in "waits for deploy". Absent = no project watches. */
+	serverRepoPath?: string;
 	/** OTTR-1367: epoch ms the server started; a watch window never opens earlier. */
 	serverStartedAt?: number;
 	/** OTTR-1367: the entries of one bell notice source with their record time, for a
@@ -3735,6 +3742,11 @@ export function createSupervisor(
 			return;
 		if (check === null || t.mergeHead === null) return;
 		if (prev !== null && prev.status !== "watching") return;
+		// OTTR-1369: the deploy gate belongs to the server's own repo. A card of any other
+		// project never opens a watch, so a turn-planted tag in its repo cannot pass the
+		// gate and its probe never reads another project's store.
+		const serverRepo = ops.serverRepoPath;
+		if (serverRepo === undefined || !sameCheckout(e.path, serverRepo)) return;
 		const now = ops.now();
 		if (prev !== null && prev.lastRunAt + RUN_EVERY_MS > now) return;
 		if (prev === null && (await holds(e.path, t.mergeHead)) !== true) return;

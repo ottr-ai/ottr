@@ -2,9 +2,10 @@
 // deploy detection, the three read-only probes, the lineage exclusion and the follow-up
 // prompt. The pure parser lives in productionCheck.ts, which the UI imports too; this file
 // reads git and the stores, so only the server imports it.
-import { closeSync, fstatSync, readSync } from "node:fs";
+import { closeSync, fstatSync, readSync, realpathSync } from "node:fs";
 import { openRegular, TASK_LOG_MAX_BYTES } from "./confine.ts";
 import { clean } from "./forkAnalysis.ts";
+import { platform } from "./platform/index.ts";
 import type { ProjectStore } from "./store.ts";
 import type { ProductionCheck, ProductionNoticeKind, Turn } from "./types.ts";
 import { git } from "./worktree.ts";
@@ -50,6 +51,20 @@ export async function liveImageHolds(
 	).catch(() => null);
 	if (r === null) return null;
 	return r.code === 0 ? true : r.code === 1 ? false : null;
+}
+
+/** OTTR-1369: whether two paths name the same checkout, read through symlinks (a missing
+ * dir compares as written). The production check pass binds a card's project to the
+ * server's own checkout with this, so a turn cannot move the binding. */
+export function sameCheckout(a: string, b: string): boolean {
+	const real = (p: string): string => {
+		try {
+			return realpathSync(p);
+		} catch {
+			return p;
+		}
+	};
+	return platform.samePath(real(a), real(b));
 }
 
 /** One bell notice entry with its record time. */

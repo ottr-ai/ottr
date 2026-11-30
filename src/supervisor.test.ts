@@ -9,6 +9,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fixtureGitEnv } from "./gitRepoEnv.ts";
+import { liveImageHolds } from "./productionProbe.ts";
 import { ARCH_REVIEW_MARKER, RULES_INTERVIEW_MARKER } from "./prompts.ts";
 import { classify } from "./runner.ts";
 import { mergeHold, pickRunnable } from "./scheduler.ts";
@@ -5397,6 +5399,7 @@ describe("prPass", () => {
 			apiResult: pullRead(7, MERGED_CARD),
 			targetShas: { "refs/remotes/origin/main": "c".repeat(40) },
 			serverStartedAt: Date.now(),
+			serverRepoPath: join(root, "main"),
 			liveImageHolds: async (_mainPath, sha) => {
 				holds.push(sha);
 				return true;
@@ -7412,6 +7415,7 @@ describe("production check pass (OTTR-1367)", () => {
 		const ops = fakeOps({
 			time: base,
 			serverStartedAt: base,
+			serverRepoPath: join(root, "main"),
 			liveImageHolds: async (mainPath, sha) => {
 				holdsCalls.push({ mainPath, sha });
 				return holds;
@@ -7649,6 +7653,7 @@ describe("production check pass (OTTR-1367)", () => {
 			integratedNow: true,
 			targetShas: { main: MERGE },
 			serverStartedAt: Date.now(),
+			serverRepoPath: join(root, "main"),
 			liveImageHolds: async (_mainPath, sha) => {
 				holds.push(sha);
 				return true;

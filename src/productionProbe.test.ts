@@ -1,5 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
@@ -11,6 +17,7 @@ import {
 	type ProbeContext,
 	productionFollowUpPrompt,
 	runProductionProbe,
+	sameCheckout,
 } from "./productionProbe.ts";
 import { ProjectStore } from "./store.ts";
 import fc from "./test/properties.ts";
@@ -58,6 +65,22 @@ describe("liveCommitRef", () => {
 		expect(liveCommitRef("v1.2")).toBeNull();
 		expect(liveCommitRef("abc12")).toBeNull();
 		expect(liveCommitRef("--upload-pack=x")).toBeNull();
+	});
+});
+
+describe("sameCheckout (OTTR-1369)", () => {
+	const dir = join(root, "checkout-binding");
+	const link = join(root, "checkout-binding-link");
+	mkdirSync(dir, { recursive: true });
+	symlinkSync(dir, link);
+	test("binds a card's main checkout to the server's own checkout", () => {
+		expect(sameCheckout(dir, dir)).toBe(true);
+		// a path through a symlink names the same checkout
+		expect(sameCheckout(dir, link)).toBe(true);
+		expect(sameCheckout(dir, join(root, "other-checkout"))).toBe(false);
+		// missing dirs compare as written (the fixtures' main checkout never exists)
+		expect(sameCheckout("/no/such/dir", "/no/such/dir")).toBe(true);
+		expect(sameCheckout("/no/such/dir", "/no/such/other")).toBe(false);
 	});
 });
 
