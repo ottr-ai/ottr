@@ -61,6 +61,7 @@ import {
 	queueOrder,
 	validationOutcomes,
 } from "./scheduler.ts";
+import type { SessionDirCache } from "./session.ts";
 import {
 	cleanTitle,
 	firstSessionTitle,
@@ -3538,6 +3539,7 @@ export class ProjectStore {
 		task: ListedTask,
 		storedTitle: string | null,
 		persist: boolean,
+		cache?: SessionDirCache,
 	): Promise<string | null> {
 		if (storedTitle) {
 			const cleaned = cleanTitle(storedTitle);
@@ -3548,14 +3550,23 @@ export class ProjectStore {
 				state.stage !== "done" &&
 				state.cancelledAt === null
 			) {
-				const work = firstWorkTitle(this.sessionsDir, task.sessionId, cleaned);
+				const work = firstWorkTitle(
+					this.sessionsDir,
+					task.sessionId,
+					cleaned,
+					cache,
+				);
 				if (work !== null && (await this.writeWorkTitle(task.id, work)))
 					return cleanTitle(work);
 			}
 			return cleaned;
 		}
 		if (await this.titleHold(task.id)) return null;
-		const fromSession = firstSessionTitle(this.sessionsDir, task.sessionId);
+		const fromSession = firstSessionTitle(
+			this.sessionsDir,
+			task.sessionId,
+			cache,
+		);
 		if (fromSession === null) return null;
 		const title = cleanTitle(fromSession);
 		return this.queue.transaction(async () => {
@@ -3618,9 +3629,10 @@ export class ProjectStore {
 	async frozenTitleFrom(
 		task: ListedTask,
 		storedTitle: string | null,
+		cache?: SessionDirCache,
 	): Promise<string> {
 		return (
-			(await this.resolveTitle(task, storedTitle, true)) ??
+			(await this.resolveTitle(task, storedTitle, true, cache)) ??
 			shortTitle(task.title)
 		);
 	}

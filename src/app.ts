@@ -418,6 +418,7 @@ import {
 	createServiceQuotaCoordinator,
 	type ServiceQuotaCoordinatorOptions,
 } from "./serviceQuotas.ts";
+import type { SessionDirCache } from "./session.ts";
 import { sessionContext } from "./session.ts";
 import {
 	isStaleAskReason,
@@ -6758,6 +6759,7 @@ export async function createApp(deps: AppDeps) {
 			medians: Map<string, number>;
 			trendingRepos: Map<string, string>;
 			settings: ProjectSettings;
+			sessions: SessionDirCache;
 		},
 		now: number,
 	): Promise<TaskCard> {
@@ -6788,6 +6790,7 @@ export async function createApp(deps: AppDeps) {
 			sessionTitle: await e.store.frozenTitleFrom(
 				t,
 				ctx.facts.titles.get(t.id) ?? null,
+				ctx.sessions,
 			),
 			answered:
 				t.stage === "done" && !isRetro(t) && tf?.lastWorkOutcome === "answered",
@@ -6884,6 +6887,10 @@ export async function createApp(deps: AppDeps) {
 			facts: await e.store.boardCardFacts(),
 			medians: turnMedians(await e.store.turnDurations()),
 			trendingRepos: await trendingReposOf(e),
+			// One sessions-dir snapshot per project per build (OTTR-1379): the
+			// card loop resolves one transcript file per card against it, so the
+			// build costs one `readdirSync` per project instead of one per card.
+			sessions: {} as SessionDirCache,
 		};
 	}
 

@@ -18,19 +18,55 @@ import { isSizeRefusal, readBoundedFile, readRegular } from "./confine.ts";
 
 import type { SessionContext } from "./types.ts";
 
-/** `<ts>_<sessionId>.jsonl` in the sessions dir, or null when omp hasn't written it (yet). */
+/** Per-call snapshot cache for the board build's title resolution (OTTR-1379): the
+ * board build resolves one transcript file per card — without it, the build ran one
+ * full `readdirSync` of the sessions dir per card and pinned the main thread (the
+ * before profile in docs/specs/server-main-thread-jam.md: 78% readdirSync). One
+ * instance per project per build: the first lookup lists the dir, the rest of the
+ * build resolves against that snapshot, and files created mid-build appear on the
+ * next build. Everything outside the board build keeps the uncached `sessionFile`. */
+export interface SessionDirCache {
+	/** Name per `_<sessionId>.jsonl` suffix; undefined until the first lookup,
+	 * null when the dir is missing (memoized, so a missing dir costs one syscall
+	 * per build). */
+	bySuffix?: Map<string, string> | null;
+}
+
+/** `<ts>_<sessionId>.jsonl` in the sessions dir, or null when omp hasn't written it
+ * (yet). Resolves against the snapshot when the caller carries a board-build cache;
+ * lists the dir per call otherwise. */
 export function sessionFile(
 	dir: string,
 	sessionId: string | null,
+	cache?: SessionDirCache,
 ): string | null {
 	if (sessionId === null) return null; // skip the listing; no omp file ends in `_null.jsonl`
+	const suffix = `_${sessionId}.jsonl`;
+	if (cache !== undefined) {
+		if (cache.bySuffix === undefined) {
+			let names: string[];
+			try {
+				names = readdirSync(dir);
+			} catch {
+				cache.bySuffix = null; // missing sessions dir
+				return null;
+			}
+			const bySuffix = new Map<string, string>();
+			for (const n of names) bySuffix.set(n.slice(n.lastIndexOf("_")), n);
+			cache.bySuffix = bySuffix;
+		}
+		const listing = cache.bySuffix;
+		if (listing === null) return null;
+		const hit = listing.get(suffix);
+		return hit === undefined ? null : join(dir, hit);
+	}
 	let names: string[];
 	try {
 		names = readdirSync(dir);
 	} catch {
 		return null; // missing sessions dir
 	}
-	const f = names.find((n) => n.endsWith(`_${sessionId}.jsonl`));
+	const f = names.find((n) => n.endsWith(suffix));
 	return f === undefined ? null : join(dir, f);
 }
 
@@ -427,9 +463,10 @@ function latestTitle(file: string): string | null {
 export function firstSessionTitle(
 	dir: string,
 	sessionId: string | null,
+	cache?: SessionDirCache,
 ): string | null {
 	if (sessionId === null) return null;
-	const file = sessionFile(dir, sessionId);
+	const file = sessionFile(dir, sessionId, cache);
 	if (file === null) return null;
 	const latest = latestTitle(file);
 	// First top-level `title_change`, else the line-1 latest; null when the file has neither.
@@ -502,8 +539,9 @@ export function firstWorkTitle(
 	dir: string,
 	sessionId: string | null,
 	current: string,
+	cache?: SessionDirCache,
 ): string | null {
-	const file = sessionFile(dir, sessionId);
+	const file = sessionFile(dir, sessionId, cache);
 	if (file === null) return null;
 	for (const raw of topTitleChanges(file)) {
 		const title = cleanTitle(raw);

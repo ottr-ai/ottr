@@ -18,6 +18,7 @@ import {
 	firstSessionTitle,
 	firstWorkTitle,
 	readTranscript,
+	type SessionDirCache,
 	sessionContext,
 	sessionFile,
 	sessionHoldsPrompt,
@@ -524,5 +525,33 @@ describe("readTranscript", () => {
 		truncateSync(mainFile(d), TRANSCRIPT_MAX_BYTES + 1);
 		// topTitleChanges refuses the file -> []; the line-1 latest title is the fallback.
 		expect(firstSessionTitle(d, sid)).toBe("Add Task Priority Flag");
+	});
+});
+
+// OTTR-1379: the board build resolves one transcript file per card against a
+// per-build snapshot of the sessions dir, so the build costs one readdirSync
+// per project instead of one per card (the before profile's 78% frame).
+describe("OTTR-1379 board-build dir snapshot", () => {
+	test("a board build's snapshot does not see files created mid-build", () => {
+		const d = dir("snapshot");
+		const sid1 = "snap-0000-0000-0000-000000000001";
+		const sid2 = "snap-0000-0000-0000-000000000002";
+		writeFileSync(
+			join(d, `2026-09-27T10-00-00-000Z_${sid1}.jsonl`),
+			'{"type":"title","title":"First"}\n',
+		);
+		const cache: SessionDirCache = {};
+		// The build's first resolution lists the dir once; the rest of the
+		// build resolves against that snapshot.
+		expect(firstSessionTitle(d, sid1, cache)).toBe("First");
+		// A card's transcript lands mid-build (omp writes it while the build runs).
+		writeFileSync(
+			join(d, `2026-09-27T10-00-01-000Z_${sid2}.jsonl`),
+			'{"type":"title","title":"Second"}\n',
+		);
+		// Inside the same build the snapshot stays still; the next build (a new
+		// snapshot) sees the new transcript.
+		expect(firstSessionTitle(d, sid2, cache)).toBe(null);
+		expect(firstSessionTitle(d, sid2)).toBe("Second");
 	});
 });

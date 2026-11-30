@@ -35920,3 +35920,166 @@ describe("hindsight memory binding (OTTR-1006)", () => {
 		expect(hs.status).toBe(200);
 	}, 30_000);
 });
+
+// OTTR-1379 (docs/specs/server-main-thread-jam.md): the state build resolves one
+// transcript per card through sessionFile, and a draft-title card rescans its
+// transcript every rebuild. With uptime-grown session data (thousands of dir
+// entries, multi-MB growing transcripts) the whole-listing and whole-file reads
+// pinned the main thread; the board bound is a 2 s GET /api/state.
+// OTTR-1379 (docs/specs/server-main-thread-jam.md): the state build resolves one
+// transcript per card through sessionFile, and a draft-title card rescans its
+// transcript every rebuild. With uptime-grown session data (thousands of dir
+// entries, multi-MB growing transcripts, cards whose stored title never resolves)
+// the whole-listing and whole-file reads pinned the main thread; the board bound
+// is a 2 s GET /api/state. The shape mirrors the live board at jam time: 100 open
+// cards, 2300 done, ~7.8k session files, 20 transcripts growing per turn.
+describe("OTTR-1379: GET /api/state stays bounded under uptime-grown session data", () => {
+	const GROW_MB = 16;
+	const GROWING = 20;
+	const growFiles: string[] = [];
+	let jamStore: ProjectStore;
+
+	beforeAll(async () => {
+		const jamDir = join(root, "jam");
+		jamStore = await ProjectStore.open(jamDir);
+		projects.set("jam", {
+			path: jamDir,
+			name: "jam",
+			store: jamStore,
+			target: null,
+			gitless: true,
+			github: null,
+			protectedTarget: false,
+			remote: null,
+			dirty: false,
+			mainUnpushed: false,
+			mainBranch: null,
+			latestRelease: null,
+			latestImage: null,
+			archReview: null,
+		});
+		const sessions = jamStore.sessionsDir;
+		mkdirSync(sessions, { recursive: true });
+		const filler = `{"type":"message","text":"${"m".repeat(500)}"}\n`;
+		// One transcript per running card, at the size hours of uptime grow it to.
+		// Draft titles: this card state rescans its transcript on every rebuild
+		// (resolveTitle's OTTR-912 work-title branch) until a valid rename lands.
+		for (let i = 0; i < GROWING; i++) {
+			const sid = `jam-grow-${i}`;
+			const t = await jamStore.createTask(`jam running ${i}`, null, "work");
+			await jamStore.updateTask(t.id, {
+				stage: "in_progress",
+				state: "running",
+				sessionId: sid,
+			});
+			await jamStore.nameTask(t.id, `jam running ${i} draft`, "draft");
+			const f = join(sessions, `20261129T10-00-00-000Z_${sid}.jsonl`);
+			writeFileSync(
+				f,
+				`${`{"type":"title","title":"jam running ${i}"}\n${filler}`.repeat(Math.ceil((GROW_MB * 1024 * 1024) / filler.length))}`,
+			);
+			growFiles.push(f);
+		}
+		// The other open cards: preparing/review/needs-you with draft titles over
+		// static transcripts (cache hits), and queued cards with no session yet.
+		const openStatic: Array<{
+			state: "preparing" | "needs_you" | "idle";
+			kind?: "pr_review";
+			title: string;
+		}> = [
+			...Array.from({ length: 10 }, (_, i) => ({
+				state: "preparing" as const,
+				title: `jam preparing ${i}`,
+			})),
+			...Array.from({ length: 20 }, (_, i) => ({
+				state: "needs_you" as const,
+				title: `jam needs you ${i}`,
+			})),
+			...Array.from({ length: 10 }, (_, i) => ({
+				state: "idle" as const,
+				kind: "pr_review" as const,
+				title: `jam pr review ${i}`,
+			})),
+			...Array.from({ length: 10 }, (_, i) => ({
+				state: "idle" as const,
+				title: `jam review ${i}`,
+			})),
+		];
+		for (const card of openStatic) {
+			const sid = `jam-open-${card.title.replace(/\s+/g, "-")}`;
+			const t = await jamStore.createTask(
+				card.title,
+				null,
+				card.kind ?? "work",
+			);
+			await jamStore.updateTask(t.id, {
+				stage: "in_progress",
+				state: card.state,
+				sessionId: sid,
+			});
+			await jamStore.nameTask(t.id, `${card.title} draft`, "draft");
+			writeFileSync(
+				join(sessions, `20261129T10-01-00-000Z_${sid}.jsonl`),
+				`{"type":"title","title":"${card.title}"}\n{"type":"title_change","title":"${card.title} rename"}\n`,
+			);
+		}
+		for (let i = 0; i < 30; i++) {
+			const t = await jamStore.createTask(`jam queued ${i}`, null, "work");
+			await jamStore.updateTask(t.id, { stage: "todo", state: "queued" });
+		}
+		// Done history in the live board's shape: most cards hold a stored title
+		// (the stored path reads no file), but a slice never resolves one — their
+		// transcript names no title, so every rebuild re-walks the fs for them
+		// (the storm population the before profile caught in readdirSync).
+		for (let i = 0; i < 2300; i++) {
+			const sid = `jam-done-${i}`;
+			const t = await jamStore.createTask(`jam done ${i}`, null, "work");
+			await jamStore.updateTask(t.id, {
+				stage: "done",
+				state: "idle",
+				sessionId: sid,
+			});
+			if (i < 300)
+				writeFileSync(
+					join(sessions, `20261129T10-02-00-000Z_${sid}.jsonl`),
+					'{"type":"session"}\n',
+				);
+			else await jamStore.nameTask(t.id, `jam done ${i} stored`, "draft");
+		}
+		// The stale session files uptime leaves behind — the dir-growth axis.
+		for (let i = 0; i < 7500; i++)
+			writeFileSync(
+				join(
+					sessions,
+					`20261101T00-${String(Math.floor(i / 60) % 60).padStart(2, "0")}-${String(i % 60).padStart(2, "0")}-00-000Z_stale-${i}.jsonl`,
+				),
+				"{}\n",
+			);
+	}, 90_000);
+
+	afterAll(async () => {
+		projects.delete("jam");
+		await jamStore.close();
+		rmSync(join(root, "jam"), {
+			recursive: true,
+			force: true,
+			maxRetries: 5,
+		});
+	}, 60_000);
+
+	test("a rebuild after the transcripts grew answers under the 2 s bound", async () => {
+		// Warm rebuild: every transcript is read once; scans and the dir listing cache.
+		const warm = await get("/api/state");
+		expect(warm.status).toBe(200);
+		// Simulated uptime: every live turn appends to its transcript (size and
+		// mtime move, so the per-file title scans must not re-read whole files).
+		const chunk = `{"type":"message","text":"${"u".repeat(4096)}"}\n`;
+		for (const f of growFiles) appendFileSync(f, chunk.repeat(256));
+		// The timed read: a full rebuild (the get publishes first) over grown files.
+		const t0 = performance.now();
+		const res = await get("/api/state");
+		const ms = performance.now() - t0;
+		expect(res.status).toBe(200);
+		expect(ms).toBeLessThan(2000);
+	}, 30_000);
+});
