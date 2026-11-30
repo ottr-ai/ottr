@@ -6355,6 +6355,7 @@ export function createTurnLoop(
 			plan,
 			siblings,
 			replyRejected,
+			store.name === SYNC_GATE_PROJECT,
 		);
 		// Hosted wording (docs/specs/hosted-mode.md section 1) rides after the prompt, so
 		// prompts.ts stays untouched: the resume text on a reply into a session, else by kind.
@@ -6423,10 +6424,11 @@ export function createTurnLoop(
 		plan: TurnPlan,
 		siblings: { title: string; stage: Task["stage"]; branch: string | null }[],
 		replyRejected: string | null,
+		syncGate: boolean,
 	): string {
 		return pending && plan.resumeId
 			? replyTurnPrompt(kind, idn, pending, replyRejected)
-			: rawTurnPrompt(task, kind, header, idn, loc, plan, siblings);
+			: rawTurnPrompt(task, kind, header, idn, loc, plan, siblings, syncGate);
 	}
 
 	/** The reply into a resumed session: a retro's verdict-aware reply, else the plain reply. */
@@ -6461,6 +6463,7 @@ export function createTurnLoop(
 		loc: RunLocation,
 		plan: TurnPlan,
 		siblings: { title: string; stage: Task["stage"]; branch: string | null }[],
+		syncGate: boolean,
 	): string {
 		// A fresh session (resumePlan folds the reply into its note) must not swallow a pending
 		// reply: workPrompt carries the note inside its text; the raw release/interview prompt
@@ -6475,12 +6478,14 @@ export function createTurnLoop(
 						branch: loc.branch, // loc.special is false here, so branch holds the card's branch
 						siblings,
 						note: plan.note,
+						syncGate,
 					})
 				: withNote(
 						mergePrompt({
 							branch: loc.branch,
 							target: header.target,
 							pr: header.settings.prMode === true,
+							syncGate,
 						}),
 					);
 	}

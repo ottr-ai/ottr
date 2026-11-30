@@ -159,12 +159,12 @@ project's checkout or task data dir, unless a gate on the list covers it.
     applies the same check to every proposal as a backstop and drops a
     refused proposal with a log line.
 
-## Prompt wording (held: needs operator approval)
+## Prompt wording (approved by the operator on 2026-11-30)
 
 AGENTS.md hard stop 3: no wording change in src/prompts.ts without the
-operator's approval. The work turn ships no prompt change. Drafted text,
-added to the work prompt and the merge prompt only when the project is
-`agent-data`:
+operator's approval. The operator approved this text. `SYNC_GATE_RULE` in
+src/prompts.ts holds it, and the work prompt and the merge prompt add it
+only when the project is `agent-data`:
 
 > Checks outside this card's reach run on the board, never by the
 > operator: call sync_gate. gate "sync" installs this card's HEAD with
@@ -202,7 +202,7 @@ added to the work prompt and the merge prompt only when the project is
 
 - No read access for a turn uid to another project's checkout.
 - No new npm dependency and no schema change.
-- No src/prompts.ts wording change in this card.
+- No other src/prompts.ts wording change.
 
 ## Acceptance checks
 

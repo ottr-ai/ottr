@@ -37,6 +37,12 @@ const NO_DESTRUCTION =
 const README_RULE =
 	"Check the project's README against the task's result: if what it describes (features, setup, screenshots) is stale, update it in this task and commit it with the work. If the task changes what the board shows (src/ui layout, styles, or visible copy), also run `bun run readme-screenshot` and commit the new `.github/assets/screenshot.png`. Behaviour-only or off-screen UI changes need no new shot.";
 
+/** OTTR-1362 (docs/specs/server-run-gates.md): agent-data cards run cross-project checks
+ * through the board's sync_gate, never through the operator. Work and merge turns of the
+ * agent-data project only. */
+export const SYNC_GATE_RULE =
+	'Checks outside this card\'s reach run on the board, never by the operator: call sync_gate. gate "sync" installs this card\'s HEAD with alate\'s sync.mjs; gate "sync-projects" with project "<name>" records the source and installed sha256 pair for each file of that project; gate "agent-data-sync" runs the agent-data-sync step of ottr\'s check. Pass ref "main" to check main instead of this card\'s HEAD. Cite the stored record in report_outcome. Do not ask the operator to run a gate.';
+
 /** Note for a fresh omp session on a task whose own session can't be resumed (New session, or never saved). */
 export const LOST_SESSION =
 	"Your previous omp session for this task was lost and could not be resumed. Continue the task from where the worktree stands: inspect git log and git status first, then finish it following AGENTS.md and call report_outcome.";
@@ -46,6 +52,8 @@ export function workPrompt(o: {
 	branch: string;
 	siblings: { title: string; stage: Stage; branch: string | null }[];
 	note?: string | null;
+	/** The agent-data project: the turn gets SYNC_GATE_RULE. */
+	syncGate?: boolean;
 }): string {
 	const note = o.note ? `\n\nNote from the user: ${o.note}` : "";
 	const siblings = o.siblings.length
@@ -63,7 +71,7 @@ A task that writes a spec or implements code is not architecture work, even when
 In a fresh worktree, run the project's dependency install in locked/frozen mode before the gates (bun: \`bun install --frozen-lockfile\`).
 When a commit replaces an earlier commit's change instead of fixing it, reference the earlier commit with a \`Supersedes: <sha>\` body line. The release notes drop the named commit's bullet.
 Do not merge, push, tag or release: the tracker runs integration as a separate turn when this project's merge slot is free.
-To change another project, file a card there with create_task (project parameter) and, if this card must wait, pass its id in dependsOn; never edit or commit in another project's checkout.
+To change another project, file a card there with create_task (project parameter) and, if this card must wait, pass its id in dependsOn; never edit or commit in another project's checkout.${o.syncGate === true ? `\n${SYNC_GATE_RULE}` : ""}
 If this task only researches a topic or answers a question — no code changes needed — do not implement: write the complete report as a markdown file named ${RESEARCH_REPORT} at the repository root of your worktree, do not commit it, do not create or modify any other file except image files you pass in report_outcome's shots field, and report answered (never ready: there is nothing to integrate). The tracker archives the report with the card and removes the worktree.
 If the report recommends steps to take, list them under a heading named exactly \`## Recommended steps\`. Leave that heading out when there is nothing to do.
 Other tasks in flight for this project:
@@ -87,6 +95,8 @@ export function mergePrompt(o: {
 	branch: string;
 	target: string;
 	pr?: boolean;
+	/** The agent-data project: the turn gets SYNC_GATE_RULE. */
+	syncGate?: boolean;
 }): string {
 	const targetBranch = o.target.startsWith("origin/")
 		? o.target.slice("origin/".length)
@@ -100,7 +110,7 @@ ${
 		? `Do not merge and do not push: after you report integrated, the server pushes ${o.branch} and opens the pull request (base ${targetBranch}, head ${o.branch}) on GitHub. Put the pull request body in report_outcome's prBody field: write it from the repo's pull request template (.github/pull_request_template.md) when one exists, and describe the change, never the push.`
 		: `Do not run git in the main checkout: after you report integrated, the server fast-forwards ${targetBranch} to the head of ${o.branch} with its own pinned git and pushes it. An AGENTS.md rule that names different integration commands is superseded by this step.
 Do not push: the server pushes with its stored credentials after you report integrated.`
-} If a project rule or hook forbids an integration step, do not finish silently: call report_outcome with needs_you and the exact rule that blocks it.
+} If a project rule or hook forbids an integration step, do not finish silently: call report_outcome with needs_you and the exact rule that blocks it.${o.syncGate === true ? `\n${SYNC_GATE_RULE}` : ""}
 ${RENAME}
 Call rename with a 3-8 word title before your first report_outcome.
 ${NO_DESTRUCTION}

@@ -31,6 +31,7 @@ import {
 	rulesInterviewPrompt,
 	SWEEP_PROPOSE_TOOL_DESCRIPTION,
 	SWEEP_PROPOSED_REASON_PREFIX,
+	SYNC_GATE_RULE,
 	shortTitle,
 	sweepProposedReason,
 	validationRunPrompt,
@@ -68,6 +69,23 @@ describe("no-destruction rule", () => {
 			expect(p).toContain("never kill or force-stop a process");
 			expect(p).toContain("Never remove or delete files or directories");
 		}
+	});
+});
+
+describe("sync gate rule", () => {
+	test("work and merge prompts carry it only when the flag is set", () => {
+		const work = (syncGate?: boolean) =>
+			workPrompt({ text: "t", branch: "b", siblings: [], syncGate });
+		const merge = (syncGate?: boolean) =>
+			mergePrompt({ branch: "b", target: "main", syncGate });
+		for (const p of [work(true), merge(true)]) {
+			expect(p).toContain(SYNC_GATE_RULE);
+			expect(p).toContain('gate "sync-projects"');
+			expect(p).toContain('gate "agent-data-sync"');
+			expect(p).toContain('ref "main"');
+		}
+		for (const p of [work(), merge(), work(false), merge(false)])
+			expect(p).not.toContain("sync_gate");
 	});
 });
 

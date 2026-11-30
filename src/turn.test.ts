@@ -72,6 +72,7 @@ import {
 	retroBatchPrompt,
 	rulesSizeParkReason,
 	rulesSizeReprompt,
+	SYNC_GATE_RULE,
 	validationRunPrompt,
 	WORK_CHECK_MAX_SENDBACKS,
 	workCheckOpenBlockers,
@@ -21162,6 +21163,28 @@ describe("turn survivor round 5 — run setup", () => {
 		expect(record.runs[0]!.prompt).toContain(
 			"Other tasks in flight for this project:\n- none\n",
 		);
+	});
+
+	test("an agent-data work turn names the server-run gates; another project's does not", async () => {
+		// docs/specs/server-run-gates.md: agent-data cards run cross-project checks through
+		// sync_gate, so their turn prompt says so; other projects carry no such tool.
+		const root = mkdtempSync(join(tmpdir(), "turn-test-"));
+		dirs.push(root);
+		const agent = await ProjectStore.open(join(root, "agent-data"));
+		stores.push(agent);
+		const other = await freshStore();
+		const record = baseRecord();
+		const projects = new Map([
+			[agent.name, fakeProject(agent)],
+			[other.name, fakeProject(other)],
+		]);
+		const loop = holdFollowUps(projects, fakeOps(record));
+		const a = await agent.createTask("sync a rule");
+		await loop.runTurn(agent.name, a.id);
+		const o = await other.createTask("work please");
+		await loop.runTurn(other.name, o.id);
+		expect(record.runs[0]!.prompt).toContain(SYNC_GATE_RULE);
+		expect(record.runs[1]!.prompt).not.toContain("sync_gate");
 	});
 
 	test("the settled turn records its logOffset at the turn header", async () => {
