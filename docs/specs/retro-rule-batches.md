@@ -10,7 +10,9 @@ A retro files one proposal card for each finding. Most findings add one sentence
 
 ### Which proposals go into a batch
 
-A retro proposal goes into a batch when its target store is the data-repo project. The data-repo project is the project named `agent-data` (`SYNC_GATE_PROJECT` in `src/syncGate.ts`). A retro sends a change to a rules, skill or AGENTS.md source to that project (`fileRetroProposal` in `src/turn.ts`, OTTR-787), so the target project is the signal.
+A retro proposal goes into a batch when its `propose_task` call names the data-repo project as its `project`. The data-repo project is the project named `agent-data` (`SYNC_GATE_PROJECT` in `src/syncGate.ts`). A retro sends a change to a rules, skill or AGENTS.md source to that project by name (`fileRetroProposal` in `src/turn.ts`, OTTR-787), so the named project is the signal.
+
+A proposal that omits `project` is a code proposal of the retro's own project. This is also true for a retro of a card in the data-repo project: that proposal files as a single card, and only a call that names `agent-data` joins a batch.
 
 All other retro proposals (code proposals) do not change. They file as single cards, as `docs/specs/retro-auto-start.md` says.
 
@@ -129,6 +131,7 @@ New functions in `src/prompts.ts`. No existing wording changes.
 - Sequence test with the real store: three retros of project `p` in one week file rule proposals. The data-repo store holds one batch card with three entries, in order, and each entry's text is in the prompt.
 - A fourth rule proposal of `p` in the next week opens a second batch card.
 - A code proposal (target is the retro's own project) in the same week stays its own card.
+- A retro of an agent-data card whose proposal omits `project` files a single card. The same retro with `project: "agent-data"` joins a batch.
 - When the batch card is accepted (queued), the next rule proposal of the same week opens a new batch card.
 - With `retroAutoStart` on, the batch card is still held.
 - Size check: a batch turn that leaves a changed `projects/x/AGENTS.md` with 201 lines resumes with the reprompt; the second fail parks. 200 lines settles. A non-batch card with the same file does not run the check.

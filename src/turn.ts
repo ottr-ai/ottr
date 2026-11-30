@@ -11861,7 +11861,10 @@ export function createTurnLoop(
 				}),
 			);
 		};
-		if (store.name === SYNC_GATE_PROJECT)
+		// docs/specs/retro-rule-batches.md: only a proposal that names the data-repo
+		// project is a rule proposal. An omitted project files on the retro's own store as
+		// a code proposal, also for a retro of an agent-data card.
+		if (targetName === SYNC_GATE_PROJECT)
 			return fileRetroBatchEntry(st, store, proposed, parent, writeHandoff);
 		const child = await store.transaction(async () => {
 			// docs/specs/retro-auto-start.md: the filing project's setting decides; a

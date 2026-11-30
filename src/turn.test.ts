@@ -1383,6 +1383,44 @@ describe("turn loop", () => {
 		expect(all[0]!.prompt).not.toContain("benchmark");
 	});
 
+	test("an agent-data retro's proposal with no project stays a single card; one naming agent-data joins a batch", async () => {
+		const { agent, batches } = await batchBoard();
+		const record = baseRecord();
+		const loop = holdFollowUps(
+			new Map([[agent.name, fakeProject(agent)]]),
+			fakeOps(record, { commitsAhead: async () => 0 }),
+		);
+		const fileOnAgent = async (prompt: string, project: string | null) => {
+			record.proposal = {
+				prompt,
+				model: null,
+				summary: null,
+				decision: null,
+				project,
+			};
+			const retro = await agent.createTask(
+				`${RETRO_MARKER}retro for ${prompt}`,
+				null,
+				"retro",
+			);
+			await loop.runTurn(agent.name, retro.id);
+			return retro;
+		};
+		const code = await fileOnAgent("Fix the sync script exit code", null);
+		const kids = (await agent.listTasks()).filter(
+			(t) => t.followUpOf === code.id,
+		);
+		expect(kids).toHaveLength(1);
+		expect(kids[0]!.retroBatch).toBeNull();
+		expect(kids[0]!.prompt).toContain("Fix the sync script exit code");
+		expect(await batches()).toHaveLength(0);
+		await fileOnAgent("Add a rule to projects/x/AGENTS.md", agent.name);
+		const all = await batches();
+		expect(all).toHaveLength(1);
+		expect(all[0]!.retroBatch?.project).toBe(agent.name);
+		expect(all[0]!.prompt).toContain("Add a rule to projects/x/AGENTS.md");
+	});
+
 	test("an accepted batch card is closed: the next rule proposal opens a new batch", async () => {
 		const { agent, file, batches } = await batchBoard();
 		await file("rule one");
