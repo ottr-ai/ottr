@@ -16057,7 +16057,43 @@ describe("review findings check", () => {
 			expect(after.holdRole).toBe("default");
 		});
 
-		test("OTTR-1364: a run that dies at its limit with a chain entry free stamps no hold; a silent report keeps the hold", async () => {
+		// OTTR-1371: the run's death and every later run share one stub; `results` scripts
+		// each run's end, and `blockedAfter` scripts the report each run leaves behind.
+		const scriptedRuns =
+			(
+				record: Recorded,
+				results: ((model: string | null) => RunResult)[],
+				blockedAfter: Row[][],
+				setRows: (rows: Row[]) => void,
+			) =>
+			async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				record.runs.push(o);
+				await o.onSession?.("sess");
+				const n = record.runs.length - 1;
+				setRows(blockedAfter[n] ?? []);
+				return {
+					pid: 4242,
+					done: Promise.resolve(results[n]!(o.model ?? null)),
+					kill: async () => {},
+				};
+			};
+		const stop = (model: string | null) =>
+			runResult({ exitCode: 1, model, providerError: "429 quota exhausted" });
+		const answer = (model: string | null) =>
+			runResult({
+				model,
+				outcome: { status: "answered", summary: "continued" },
+			});
+		const runnableIds = async (store: ProjectStore, now?: number) =>
+			pickRunnable(await store.listTasks(), {
+				maxParallel: null,
+				hasRules: true,
+				now,
+			}).map((t) => t.id);
+		const fallbackNotice =
+			"The run stopped at the provider's usage limit - the board continues the task now on the fallback model other/model. Cancel to stop it instead.";
+
+		test("OTTR-1364: a run that dies at its limit with a chain entry free stamps no hold", async () => {
 			const resetsAt = Date.now() + 3_600_000;
 			// The report turns blocked while the run runs, so the start ran the primary.
 			let rows: Row[] = [];
