@@ -574,10 +574,14 @@ printf '{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","c
 					// runs. Measured pace: 200 runs in 75s isolated (load 18),
 					// 137 runs in 120s in-suite under sibling load 15-42, so the
 					// gate's full 200 runs fit the 240s budget in the load band
-					// this host normally sees; only a worse load sheds runs, and
-					// markInterruptAsFailure stays false, so a real counterexample
-					// still fails the test.
-					{ interruptAfterTimeLimit: 240_000, markInterruptAsFailure: false },
+					// this host normally sees. failOnInterrupt keeps an incomplete
+					// check loud: an interrupted property fails the test, it can
+					// never pass on a shed run.
+					{
+						plugins: [
+							fc.interruptAfterTimeLimit(240_000, { failOnInterrupt: true }),
+						],
+					},
 				);
 			} finally {
 				f.cleanup();
