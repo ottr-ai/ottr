@@ -103,21 +103,18 @@ describe("acceptanceReachError", () => {
 		);
 	});
 
-	test("a task data dir path has no gate, even when nested in the checkout", () => {
+	test("a task data dir path has no gate, even nested in the checkout or with sync_gate on the line", () => {
 		for (const path of [
 			"/data/ottr/logs/OTTR-1.log",
 			"/workspace/web/.tasks/x",
 		]) {
 			const project = path.startsWith("/data") ? "ottr" : "web";
-			expect(
-				acceptanceReachError(
-					withAcceptance(`read ${path}`),
-					"agent-data",
-					roots,
-				),
-			).toBe(
-				`The Acceptance section names ${path}, which is in the task data dir of project ${project}. The turn of a card in project agent-data cannot read that path. No gate covers it: file that check as a card in project ${project} with create_task (project "${project}").`,
-			);
+			for (const line of [`read ${path}`, `Run sync_gate and read ${path}`])
+				expect(
+					acceptanceReachError(withAcceptance(line), "agent-data", roots),
+				).toBe(
+					`The Acceptance section names ${path}, which is in the task data dir of project ${project}. The turn of a card in project agent-data cannot read that path. No gate covers it: file that check as a card in project ${project} with create_task (project "${project}").`,
+				);
 		}
 	});
 

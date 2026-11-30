@@ -174,8 +174,11 @@ project's checkout or task data dir, unless a gate on the list covers it.
   dir (`store.tasksDir`).
 - A path is an absolute path token on an acceptance line. It is foreign
   when it equals a foreign root or starts with that root plus `/`.
-- Covered: `T` is `agent-data` and the same acceptance line names
-  `sync_gate`. Only agent-data cards have server-run gates.
+- Covered: `T` is `agent-data`, the path is in another project's
+  checkout, and the same acceptance line names `sync_gate`. Only
+  agent-data cards have server-run gates, and no gate reads a task data
+  dir, so a task data dir path refuses even when the line names
+  `sync_gate`.
 - The refusal text names the gate to use:
   - the `alate` checkout: `sync_gate` (gate `sync`);
   - `AGENTS.md` in the `ottr` checkout: `sync_gate` with gate

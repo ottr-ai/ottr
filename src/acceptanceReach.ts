@@ -115,19 +115,22 @@ function reachFix(path: string, hit: RootHit, target: string): string {
 
 /** The refusal for the first acceptance path the target project's card cannot reach, or
  * null when every path is reachable. A path is foreign when another project's root holds
- * it. An agent-data card covers a foreign path by naming sync_gate on the same line. The
- * text is plain sentences; callers add their own prefix and retry hint. */
+ * it. Only a path in another project's checkout can be covered: an agent-data card
+ * covers it by naming sync_gate on the same line (a gate reads checkouts). No gate reads
+ * a task data dir, so such a path refuses even when the line names sync_gate. The text
+ * is plain sentences; callers add their own prefix and retry hint. */
 export function acceptanceReachError(
 	prompt: string,
 	target: string,
 	roots: ProjectRoots,
 ): string | null {
 	for (const line of acceptanceLines(prompt)) {
-		if (target === "agent-data" && line.includes("sync_gate")) continue;
+		const namesGate = target === "agent-data" && line.includes("sync_gate");
 		for (const token of line.match(PATH_TOKEN) ?? []) {
 			const path = token.replace(/[.:]+$/, "");
 			const hit = owningRoot(path, roots);
 			if (hit === null || hit.project === target) continue;
+			if (namesGate && !hit.dataDir) continue;
 			const where = hit.dataDir ? "task data dir" : "checkout";
 			return `The Acceptance section names ${path}, which is in the ${where} of project ${hit.project}. The turn of a card in project ${target} cannot read that path. ${reachFix(path, hit, target)}`;
 		}
