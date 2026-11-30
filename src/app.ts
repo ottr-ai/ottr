@@ -100,6 +100,7 @@ import { checkDeepened, type DeepenCheck, deepenDraft } from "./deepen.ts";
 import { type DependabotState, dependabotAlertsState } from "./dependabot.ts";
 import { devNullGuard } from "./devNullGuard.ts";
 import { errmsg, requestFailed } from "./errmsg.ts";
+import { eventLoop } from "./eventLoop.ts";
 import type { SpawnFn } from "./forkAnalysis.ts";
 import {
 	createForkWatcher,
@@ -307,6 +308,7 @@ import {
 	releasePrompt,
 	reviewPrompt,
 	rulesInterviewPrompt,
+	shortTitle,
 	sweepProposedReason,
 	WORK_CHECK_MAX_SENDBACKS,
 	workCheckSendBack,
@@ -419,7 +421,7 @@ import {
 	type ServiceQuotaCoordinatorOptions,
 } from "./serviceQuotas.ts";
 import type { SessionDirCache } from "./session.ts";
-import { sessionContext } from "./session.ts";
+import { cleanTitle, sessionContext } from "./session.ts";
 import {
 	isStaleAskReason,
 	STALE_FIX_PENDING_STEER,
@@ -6122,10 +6124,18 @@ export async function createApp(deps: AppDeps) {
 				withTaskMutation(req, fn, opts.reservation),
 			).finally(() => {
 				const ms = performance.now() - started;
-				if (ms >= slowApiMs)
+				if (ms >= slowApiMs) {
+					const pattern = routePattern(new URL(req.url).pathname);
 					console.warn(
-						`api slow: ${req.method} ${routePattern(new URL(req.url).pathname)} took ${Math.round(ms)}ms`,
+						`api slow: ${req.method} ${pattern} took ${Math.round(ms)}ms`,
 					);
+					// OTTR-1393 (carried from OTTR-1379): the same observation feeds the
+					// event-loop notice, so a jam names the route the board waited behind.
+					eventLoop().recordSlowRoute(
+						`${req.method} ${pattern}`,
+						Math.round(ms),
+					);
+				}
 			});
 		};
 		if (deps.hosted !== undefined) {
@@ -6896,24 +6906,88 @@ export async function createApp(deps: AppDeps) {
 
 	/** The server's mirror of the client's unread rule (ui/queue.ts isUnread): a settled
 	 * card with something to read whose read mark is absent. The Done window keeps such
-	 * cards behind the cut, so an unread answer never hides from the board. */
-	function settledUnread(c: TaskCard, seen: ReadonlySet<string>): boolean {
-		if (c.cancelledAt !== null) return false;
-		if (
-			!(
-				c.answered ||
-				c.kind === "pr_review" ||
-				(c.research && c.stage === "done" && c.steps !== "unknown")
-			)
-		)
-			return false;
-		if (c.stage === "done" && c.kind !== "retro") {
-			// A done work card keys the mark per completion (OTTR-566); a card done at
-			// or before the baseline counts as read, so history lights nothing.
-			if (c.doneAt === null || c.doneAt <= seenDoneSince) return false;
-			return !seen.has(doneReadKey({ id: c.id, doneAt: c.doneAt }));
+	 * cards behind the cut, so an unread answer never hides from the board. Row form
+	 * (OTTR-1393, carried from OTTR-1379): read before the card build. Only a legacy
+	 * research row whose steps harvested `unknown` needs the wide read (viewSteps
+	 * resolves `unknown` against the stored report); every other input is a row or
+	 * batched-facts field. */
+	async function settledRowUnread(
+		e: Entry,
+		t: ListedTask,
+		facts: ReadonlyMap<string, BoardTurnFacts>,
+		seen: ReadonlySet<string>,
+	): Promise<boolean> {
+		if (t.cancelledAt !== null) return false;
+		const tf = facts.get(t.id);
+		const answered =
+			t.stage === "done" && !isRetro(t) && tf?.lastWorkOutcome === "answered";
+		let researchUnread = false;
+		if (t.research && t.stage === "done") {
+			const steps =
+				t.steps !== "unknown"
+					? t.steps
+					: viewSteps((await e.store.getTask(t.id)) ?? t);
+			researchUnread = steps !== "unknown";
 		}
-		return !seen.has(c.id);
+		if (!(answered || t.kind === "pr_review" || researchUnread)) return false;
+		if (t.stage === "done" && t.kind !== "retro") {
+			if (t.doneAt === null || t.doneAt <= seenDoneSince) return false;
+			return !seen.has(doneReadKey({ id: t.id, doneAt: t.doneAt }));
+		}
+		return !seen.has(t.id);
+	}
+
+	/** The index ref of a settled row the Done window hides: row and batched-facts
+	 * fields only — the stored session title (cleaned, prompt-cut fallback like
+	 * frozenTitleFrom's fallback) and the PR occurrence stamp the bell reads. No
+	 * file-system work and no per-row store queries. */
+	function settledRowCardRef(
+		e: Entry,
+		t: ListedTask,
+		ctx: {
+			facts: {
+				titles: Map<string, string | null>;
+				pr: Map<
+					string,
+					{
+						draft: number | null;
+						comments: number | null;
+						posted: { number: number; head: string } | null;
+					}
+				>;
+			};
+			settings: ProjectSettings;
+		},
+	): CardRef {
+		const stored = ctx.facts.titles.get(t.id) ?? null;
+		const pr =
+			t.kind === "pr_review" &&
+			ctx.settings.prReviewNotify === true &&
+			ctx.facts.pr.has(t.id)
+				? prOccurrenceOf(e, ctx.facts.pr.get(t.id)!)
+				: undefined;
+		return {
+			id: t.id,
+			project: t.project,
+			sessionTitle: stored !== null ? cleanTitle(stored) : shortTitle(t.title),
+			kind: t.kind,
+			stage: t.stage,
+			state: t.state,
+			cancelledAt: t.cancelledAt,
+			createdAt: t.createdAt,
+			updatedAt: t.updatedAt,
+			doneAt: t.doneAt,
+			followUpOf: t.followUpOf,
+			followUpOfProject: t.followUpOfProject,
+			asked: t.asked,
+			dependsOn: t.dependsOn,
+			commits: t.commits,
+			releaseVersion: t.releaseVersion,
+			queuedAt: t.queuedAt,
+			...(isLead(t) ? { lead: true as const } : {}),
+			leadAtDone: t.leadAtDone,
+			...(pr !== undefined && { prOccurrence: pr }),
+		};
 	}
 
 	/** One CardRef (OTTR-1255): the lookup fields picked off the built card — no
@@ -6970,50 +7044,65 @@ export async function createApp(deps: AppDeps) {
 			try {
 				const ctx = await projectCardCtx(e);
 				const days = ctx.settings.keptWorktreeDays;
-				const cards: TaskCard[] = [];
-
-				let built = 0;
-				for (const t of await e.store.listTasks()) {
+				const rows = await e.store.listTasks();
+				// The Done window cuts before the card build (OTTR-1393, carried from
+				// OTTR-1379): done and cancelled cards outside the window never reach
+				// taskCardOf, so one rebuild's per-card work stops growing with the
+				// done history. The window sorts and pins on row fields only; the
+				// facts and titles ride the batched context.
+				const openRows: ListedTask[] = [];
+				const settledRows: ListedTask[] = [];
+				for (const t of rows) {
 					const kept = keptCounts(t, now, days);
 					keptHeld += kept.held;
 					keptStale += kept.stale;
 					// One kept card is one held worktree (keptCounts), so its id names the advisory's link.
 					if (kept.held === 1) keptCards.push({ id: t.id, project: t.project });
 					summaries.set(t.id, t.summary);
-					// Cancelled cards ride in the list too: the done lane shows them with a
-					// "Cancelled" chip. Every counter (slots, alarms, holds, coverage) either
-					// filters cancelledAt or reads state/stage facts a cancelled card no longer has.
-					const card = await taskCardOf(e, t, ctx, now);
-					cards.push(card);
-					// The index (OTTR-1255) collects inside the same try/catch: a sick
-					// store's cards are simply absent, like the windowed tasks.
-					allCards.push(cardRefOf(card));
+					(t.stage === "done" || t.cancelledAt !== null
+						? settledRows
+						: openRows
+					).push(t);
+				}
+				settledRows.sort((a, b) => newestLanded(a, b));
+				const visibleRows: ListedTask[] = [];
+				for (let i = 0; i < settledRows.length; i++) {
+					const t = settledRows[i]!;
+					if (
+						i < DONE_PAGE ||
+						(await settledRowUnread(e, t, ctx.facts.turns, seen)) ||
+						(t.starred && t.cancelledAt === null)
+					)
+						visibleRows.push(t);
+					if ((i + 1) % 100 === 0) await yieldLoop();
+				}
+				const cards: TaskCard[] = [];
+				let built = 0;
+				// Cancelled cards ride in the list too: the done lane shows them with a
+				// "Cancelled" chip. Every counter (slots, alarms, holds, coverage) either
+				// filters cancelledAt or reads state/stage facts a cancelled card no longer has.
+				for (const t of openRows) {
+					cards.push(await taskCardOf(e, t, ctx, now));
+					if (++built % 100 === 0) await yieldLoop();
+				}
+				for (const t of visibleRows) {
+					cards.push(await taskCardOf(e, t, ctx, now));
 					if (++built % 100 === 0) await yieldLoop();
 				}
 				stampReleaseHolds(cards);
 				await stampPushHolds(e, cards);
 				await stampVmHolds(e, cards);
-				// The Done window (OTTR-965): open cards always ride; done and cancelled
-				// cards ride when they land in the newest DONE_PAGE or stay pinned — an
-				// unread answer or a starred card never hides behind the cut.
-				const open: TaskCard[] = [];
-				const settled: TaskCard[] = [];
-				for (const c of cards)
-					(c.stage === "done" || c.cancelledAt !== null ? settled : open).push(
-						c,
-					);
-				settled.sort((a, b) => newestLanded(a, b));
-				const visible: TaskCard[] = [];
-				for (let i = 0; i < settled.length; i++) {
-					const c = settled[i]!;
-					if (
-						i < DONE_PAGE ||
-						settledUnread(c, seen) ||
-						(c.starred && c.cancelledAt === null)
-					)
-						visible.push(c);
+				// The index (OTTR-1255) collects inside the same try/catch: a sick
+				// store's cards are simply absent, like the windowed tasks. Hidden
+				// settled rows ship a row-derived ref (stored title, no fs, no store
+				// queries) so the index still covers every card without building them.
+				for (const card of cards) allCards.push(cardRefOf(card));
+				const visibleIds = new Set(visibleRows.map((t) => t.id));
+				for (const t of settledRows) {
+					if (visibleIds.has(t.id)) continue;
+					allCards.push(settledRowCardRef(e, t, ctx));
 				}
-				tasks.push(...open, ...visible);
+				tasks.push(...cards);
 			} catch (err) {
 				// A sick store skips its own cards; the rest of the board still renders.
 				logStoreError(e.store.name, err);
@@ -7087,6 +7176,9 @@ export async function createApp(deps: AppDeps) {
 							sessionTitle: await e.store.frozenTitleFrom(
 								t,
 								searchCtx.facts.titles.get(t.id) ?? null,
+								// The board's search rides the same hot path as the card build
+								// (OTTR-1379): one cached listing per pass, not one per row.
+								{ cached: true },
 							),
 							title: t.title,
 						},
@@ -7171,6 +7263,9 @@ export async function createApp(deps: AppDeps) {
 		}
 		const scan = await currentOrphanScan();
 		const hostFaults = deps.hostFaults?.() ?? [];
+		// OTTR-1393 (carried from OTTR-1379): the event-loop monitor's jam notice; one
+		// line while five straight minutes held above 1 s, naming the window's slowest route.
+		const loopNotice = eventLoop().notice();
 
 		// Advisory only: a sick credential store yields no sign-in advisories, not a failed state.
 		let list: SignIn[] = [];
@@ -7255,6 +7350,9 @@ export async function createApp(deps: AppDeps) {
 				// OTTR-763: the checkout guard's ambiguous-change notices; one per change,
 				// naming the commit and the running cards; bounded and expiring in the loop.
 				...(deps.checkoutNotices?.() ?? []),
+				// OTTR-1379: the event-loop monitor's jam notice; one line while five
+				// straight minutes held above 1 s, naming the window's slowest route.
+				...(loopNotice === null ? [] : [loopNotice]),
 				// OTTR-1215: the /dev/null guard's repair notices; one per incident, with
 				// the evidence of what the broken file held.
 				...(deps.devNullNotices?.() ?? []),

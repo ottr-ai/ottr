@@ -110,6 +110,7 @@ import {
 	WORK_CHECK_ASK_NEW_APPROACH,
 	WORK_CHECK_ASK_SPLIT,
 } from "./scheduler.ts";
+import { firstSessionTitle } from "./session.ts";
 import { DEFAULT_SETTINGS, ProjectStore } from "./store.ts";
 import { createSupervisor } from "./supervisor.ts";
 import { leadOutcomeCases } from "./test/leadOutcomeCases.ts";
@@ -10537,6 +10538,13 @@ describe("prepareTurn", () => {
 		/** A card whose saved session ran zai, with a pending reply. */
 		const resumable = async (sid: string) => {
 			const task = await store.createTask("work please", "zai/glm-5.3-flash");
+			// Prime the board path's cached listing while this card's transcript is
+			// absent (send-back 2, blocker 2; OTTR-1393 keeps the regression without
+			// the old cache-reset seam): the dispatch decision must still resolve the
+			// just-planted session file, so model lending cannot serve a stale miss.
+			expect(
+				firstSessionTitle(store.sessionsDir, `prime-${sid}`, { cached: true }),
+			).toBe(null);
 			mkdirSync(store.sessionsDir, { recursive: true });
 			writeFileSync(
 				join(store.sessionsDir, `1_${sid}.jsonl`),
@@ -11427,6 +11435,51 @@ describe("turn ownership, cap and settle regressions", () => {
 		);
 		await loop.recoverRestarted();
 
+		const after = (await store.getTask(task.id))!;
+		expect(after.pendingPrompt).toContain("please also bump the chart");
+		expect(after.pendingPrompt).toContain("Tracker restarted.");
+
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs[0]!.prompt).toContain("please also bump the chart");
+	});
+
+	test("a restart re-sends an interrupted prompt whose transcript lands after a primed cached miss", async () => {
+		const { store, record, loop } = await setup({
+			// The crashed predecessor's agent pid died with it.
+			pidAlive: (pid: number) => pid !== 4344,
+			targetSha: async (_p: string, ref: string) =>
+				ref === "HEAD" ? "abc123def" : null,
+		});
+		const lost = replyPrompt({
+			text: "please also bump the chart",
+			kind: "work",
+		});
+		const task = await store.createTask("work then reply");
+		await store.updateTask(task.id, {
+			state: "running",
+			branch: "ott/x",
+			base: "sha0",
+			worktree: "wt-x",
+			sessionId: "sess-9",
+		});
+		await store.startTurn(task.id, "work", lost, 4344);
+		// Prime the board path's cached listing while no transcript exists
+		// (OTTR-1393: the primed stale listing stays primed — no cache reset).
+		expect(
+			firstSessionTitle(store.sessionsDir, "sess-9", { cached: true }),
+		).toBe(null);
+		// The crashed omp saved its session right after the primed miss, without
+		// the interrupted prompt: the file exists, so the resend guard must find
+		// it (fresh) and still prepend the lost text.
+		mkdirSync(store.sessionsDir, { recursive: true });
+		writeFileSync(
+			join(store.sessionsDir, `1_sess-9.jsonl`),
+			`{"type":"message","message":{"role":"user","content":"unrelated earlier text"}}\n`,
+		);
+		await loop.recoverRestarted();
+
+		// The stale-listing bug skipped the resend entirely: the resume note rode
+		// alone and the agent never saw what the turn was asked to do.
 		const after = (await store.getTask(task.id))!;
 		expect(after.pendingPrompt).toContain("please also bump the chart");
 		expect(after.pendingPrompt).toContain("Tracker restarted.");

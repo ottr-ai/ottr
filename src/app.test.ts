@@ -70,6 +70,10 @@ import {
 } from "./auth.ts";
 import { mkdirBelow, writeBelow } from "./confine.ts";
 import type { DeepenCheck } from "./deepen.ts";
+import {
+	type EventLoopMonitor,
+	setEventLoopMonitorForTests,
+} from "./eventLoop.ts";
 import type { SpawnFn } from "./forkAnalysis.ts";
 import type { GhFn } from "./forks.ts";
 import { defaultSshDir, GIT_URL_ERROR, type Keyscan } from "./gitHosts.ts";
@@ -113,6 +117,7 @@ import {
 	RELEASE_SUMMARY_INSTRUCTIONS,
 	RETRO_MARKER,
 	RULES_INTERVIEW_MARKER,
+	shortTitle,
 	WORK_CHECK_MAX_SENDBACKS,
 	WORK_CHECK_SENDBACK_OPENING,
 } from "./prompts.ts";
@@ -35664,6 +35669,105 @@ describe("allCards in the state frame (docs/specs/card-lookup-scope.md)", () => 
 			expect(windowIds.has(id)).toBe(false);
 			expect(allIds.has(id)).toBe(true);
 		}
+	});
+
+	test("hidden settled rows ship row-derived index refs without touching their transcripts", async () => {
+		const { st, projects } = await slimBoard("allcards-hidden-refs");
+		const m = await mount({ projects });
+		// Past the boot baseline, so the unread rule applies (the drift guard's seam).
+		const base = Date.now() + 10_000;
+		const openIds: string[] = [];
+		for (let i = 0; i < 2; i++)
+			openIds.push((await st.createTask(`open card ${i}`)).id);
+		// Settled rows: 22 plain done cards fill the window; three specials sit
+		// older than every one of them, so the cut hides all three.
+		const plainIds: string[] = [];
+		for (let i = 0; i < 22; i++)
+			plainIds.push(await seedDone(st, `plain done ${i}`, base - 1_000 + i));
+		// The oldest settled card carries a session whose transcript renamed the
+		// work. The Done window hides it; the build must not read that transcript
+		// (the pre-window build resolved "Real Rename" into the index ref).
+		const renameId = await seedDone(st, "hidden rename card", base - 1_003);
+		const renameSid = "cccc0000-0000-0000-0000-000000000001";
+		await st.updateTask(renameId, { sessionId: renameSid });
+		mkdirSync(st.sessionsDir, { recursive: true });
+		writeFileSync(
+			join(st.sessionsDir, `2026-09-27T10-00-00-000Z_${renameSid}.jsonl`),
+			'{"type":"title","v":1,"title":"hidden rename card"}\n{"type":"session"}\n{"type":"title_change","title":"Real Rename"}\n',
+		);
+		// Two pinned rows beyond the cut: an unread answered card and a starred
+		// card (OTTR-965 keeps both visible; the row-form window must too).
+		const answeredId = await seedDone(st, "answered behind cut", base - 1_002);
+		const turn = await st.startTurn(answeredId, "work", ".", null);
+		await st.finishTurn(turn.id, {
+			outcome: "answered",
+			endedAt: Date.now(),
+			exitCode: 0,
+		});
+		const starredId = await seedDone(st, "starred behind cut", base - 1_001);
+		await st.updateTask(starredId, { starred: true });
+
+		const b = JSON.parse(await (await m.call("/api/state")).text()) as {
+			tasks: Array<{ id: string; stage: string }>;
+			allCards?: Array<{ id: string; sessionTitle: string; stage: string }>;
+		};
+		// The index still covers every card: hidden settled rows ship too.
+		const all = b.allCards ?? [];
+		expect(all).toHaveLength(openIds.length + plainIds.length + 3);
+		// The hidden rename card's ref derives from the row: no stored title, so
+		// the short prompt line — never the transcript's rename, and the store row
+		// gained nothing (no fs read, no per-row store work for hidden rows).
+		const ref = all.find((c) => c.id === renameId)!;
+		expect(ref.stage).toBe("done");
+		expect(ref.sessionTitle).toBe(shortTitle("hidden rename card"));
+		// Nothing persisted for the hidden row: its stored title slot is still empty.
+		expect((await st.boardCardFacts()).titles.get(renameId) ?? null).toBeNull();
+		// tasks carries the open cards, the DONE_PAGE window, and the two pins;
+		// the hidden rename card rides only in the index.
+		const windowIds = new Set(b.tasks.map((c) => c.id));
+		for (const id of openIds) expect(windowIds.has(id)).toBe(true);
+		expect(windowIds.has(answeredId)).toBe(true);
+		expect(windowIds.has(starredId)).toBe(true);
+		expect(b.tasks.filter((t) => t.stage === "done").length).toBe(
+			DONE_PAGE + 2,
+		);
+		expect(windowIds.has(renameId)).toBe(false);
+	});
+
+	test("the event-loop monitor's jam notice rides the state warnings", async () => {
+		const { projects } = await slimBoard("allcards-loop-notice");
+		// The wiring reads the live monitor at frame assembly; the test swaps it
+		// for a stub whose notice is a fixed line (src/eventLoop.ts's own tests
+		// pin the latch math; this pins only the state's ship path).
+		const stub: EventLoopMonitor = {
+			start() {},
+			stop() {},
+			recordSlowRoute() {},
+			sample() {},
+			notice: () => "event loop probe warning",
+		};
+		const restore = setEventLoopMonitorForTests(stub);
+		let warnings: string[];
+		try {
+			const m = await mount({ projects });
+			warnings = (
+				(await (await m.call("/api/state")).json()) as {
+					warnings: string[];
+				}
+			).warnings;
+		} finally {
+			restore();
+		}
+		expect(warnings).toContain("event loop probe warning");
+		// The real monitor (restored, never started) warns nothing.
+		const m2 = await mount({ projects });
+		expect(
+			(
+				(await (await m2.call("/api/state")).json()) as {
+					warnings: string[];
+				}
+			).warnings,
+		).not.toContain("event loop probe warning");
 	});
 
 	test("the served allCards bytes parse and deep-compare against the cards' refs", async () => {

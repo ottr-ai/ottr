@@ -611,3 +611,167 @@ describe("OTTR-1379 board-build dir snapshot", () => {
 		);
 	});
 });
+
+// OTTR-1393 carried regressions from the OTTR-1379 send-backs (the moved parts
+// this branch lands). The priming below goes through the board build's explicit
+// snapshot (a SessionDirCache), so the stale state really stays primed while the
+// fresh caller reads: a test that never retains the stale state proves nothing
+// (the send-back's test-only cache resets hid it).
+describe("OTTR-1393 fresh lookups for decision and capture callers", () => {
+	test("sessionHoldsPrompt sees a transcript created after a primed snapshot", async () => {
+		const d = dir("fresh-holds");
+		const sid = "fresh-0000-0000-0000-000000000001";
+		const cache: SessionDirCache = {};
+		expect(sessionFile(d, sid, cache)).toBe(null); // primes the board build's (empty) snapshot
+		const f = join(d, `2026-09-27T10-00-00-000Z_${sid}.jsonl`);
+		writeFileSync(
+			f,
+			'{"type":"title","title":"t"}\n{"type":"message"}\n{"type":"user","message":{"role":"user","content":"merge the branches now"}}\n',
+		);
+		// The resume resend guard is a decision caller: it never takes the
+		// snapshot, so the primed stale state cannot hide the transcript.
+		expect(await sessionHoldsPrompt(d, sid, "merge the branches now")).toBe(
+			true,
+		);
+	});
+
+	test("readTranscript sees a transcript created after a primed snapshot", async () => {
+		const d = dir("fresh-transcript");
+		const sid = "fresh-0000-0000-0000-000000000002";
+		const cache: SessionDirCache = {};
+		expect(sessionFile(d, sid, cache)).toBe(null); // primes the board build's (empty) snapshot
+		const f = join(d, `2026-09-27T10-00-00-000Z_${sid}.jsonl`);
+		writeFileSync(
+			f,
+			'{"type":"title","title":"captured"}\n{"type":"message"}\n',
+		);
+		const texts = await readTranscript(d, sid);
+		expect(texts.sessionText).toContain("captured");
+	});
+
+	test("firstSessionTitle reads fresh for the title-generation decision", () => {
+		const d = dir("fresh-session-title");
+		const sid = "fresh-0000-0000-0000-000000000003";
+		const cache: SessionDirCache = {};
+		expect(firstSessionTitle(d, sid, cache)).toBe(null); // primes the board build's (empty) snapshot
+		const f = join(d, `2026-09-27T10-00-00-000Z_${sid}.jsonl`);
+		writeFileSync(
+			f,
+			'{"type":"title","title":"Real session name"}\n{"type":"session"}\n',
+		);
+		// The uncached lookup feeds the title-generation decision (store.sessionTitle
+		// at the turn's first prompt): the primed snapshot cannot delay it.
+		expect(firstSessionTitle(d, sid)).toBe("Real session name");
+	});
+
+	test("firstWorkTitle reads fresh for the draft-rename persistence", () => {
+		const d = dir("fresh-work-title");
+		const sid = "fresh-0000-0000-0000-000000000004";
+		const cache: SessionDirCache = {};
+		// Primed miss through the board build's snapshot, then the rename lands.
+		// resolveTitle's draft branch persists the rename via writeWorkTitle: a
+		// stale lookup here froze "Draft name" on the card forever (send-back 3).
+		expect(firstWorkTitle(d, sid, "Draft name", cache)).toBe(null);
+		const f = join(d, `2026-09-27T10-00-00-000Z_${sid}.jsonl`);
+		writeFileSync(
+			f,
+			'{"type":"title","title":"Draft name"}\n{"type":"session"}\n{"type":"title_change","title":"Real work name"}\n',
+		);
+		expect(firstWorkTitle(d, sid, "Draft name")).toBe("Real work name");
+	});
+
+	test("sessionModel reads a fresh listing (model lending decision)", () => {
+		const d = dir("fresh-model");
+		const sid = "fresh-0000-0000-0000-000000000005";
+		const cache: SessionDirCache = {};
+		expect(firstSessionTitle(d, sid, cache)).toBe(null); // primes the board build's (empty) snapshot
+		const f = join(d, `2026-09-27T10-00-00-000Z_${sid}.jsonl`);
+		writeFileSync(
+			f,
+			'{"type":"title","title":"t"}\n{"type":"model_change","model":"zai/glm-5.3-flash"}\n',
+		);
+		// resolveExecModel lends the saved model from this lookup: it must see
+		// the just-written transcript, not a primed snapshot.
+		expect(sessionModel(d, sid)).toBe("zai/glm-5.3-flash");
+	});
+});
+
+// Send-back 1 regressions on the title scans (OTTR-1393 carries them): any size
+// or mtime change rescans the whole transcript, and a rewrite can preserve any
+// tail bytes, so no cheap proof makes a partial rescan sound.
+describe("OTTR-1393 carried title-scan regressions (send-back 1)", () => {
+	test("a title_change appended after a scan is found on the next scan", () => {
+		const d = dir("append-scan");
+		const sid = "incr-0000-0000-0000-000000000001";
+		const f = join(d, `2026-09-27T10-00-00-000Z_${sid}.jsonl`);
+		writeFileSync(f, '{"type":"title","title":"First"}\n{"type":"message"}\n');
+		expect(firstSessionTitle(d, sid)).toBe("First");
+		// Hours later the turn appended a rename: the grown file rescans on its
+		// next size+mtime change and finds it.
+		appendFileSync(
+			f,
+			'{"type":"message"}\n{"type":"title_change","title":"Renamed later"}\n',
+		);
+		expect(firstWorkTitle(d, sid, "First")).toBe("Renamed later");
+		// An unchanged file keeps its cache hit (same answer, no rescan).
+		expect(firstWorkTitle(d, sid, "First")).toBe("Renamed later");
+	});
+
+	test("a title_change whose line completed after a scan is still found", () => {
+		const d = dir("partial-line-scan");
+		const sid = "part-0000-0000-0000-000000000001";
+		const f = join(d, `2026-09-27T10-00-00-000Z_${sid}.jsonl`);
+		// The previous scan ran while the writer was mid-line: the last line has no \n yet.
+		writeFileSync(
+			f,
+			'{"type":"title","title":"First"}\n{"type":"message"}\n{"type":"mess',
+		);
+		expect(firstSessionTitle(d, sid)).toBe("First");
+		appendFileSync(
+			f,
+			'age"}\n{"type":"title_change","title":"Completed line"}\n',
+		);
+		expect(firstWorkTitle(d, sid, "First")).toBe("Completed line");
+	});
+
+	test("a rewrite that preserves the cached tail bytes still serves fresh titles", () => {
+		const d = dir("rewrite-scan");
+		const sid = "rw-0000-0000-0000-0000000000001";
+		const f = join(d, `2026-09-27T10-00-00-000Z_${sid}.jsonl`);
+		// Send-back 1, blocker 3: a boundary-checked merge treated the cached 64
+		// tail bytes as proof the prefix was unchanged. This fixture preserves
+		// those bytes exactly (same-length title swap at the head, the 64-byte
+		// tail at the same offsets) while growing the file and renaming earlier,
+		// so the broken merge served "Old title" and the full rescan must serve
+		// "New title".
+		const pad64 = "T".repeat(64);
+		writeFileSync(
+			f,
+			`{"type":"title","title":"Old title"}\n{"type":"title_change","title":"Old title"}\n${pad64}`,
+		);
+		expect(firstSessionTitle(d, sid)).toBe("Old title");
+		writeFileSync(
+			f,
+			`{"type":"title","title":"New title"}\n{"type":"title_change","title":"New title"}\n${pad64}\n{"type":"title_change","title":"New rename"}\n`,
+		);
+		expect(firstSessionTitle(d, sid)).toBe("New title");
+		expect(firstWorkTitle(d, sid, "New title")).toBe("New rename");
+	});
+
+	test("a shrunken transcript rescans fully instead of serving merged titles", () => {
+		const d = dir("shrink-scan");
+		const sid = "shrink-0000-0000-0000-000000000001";
+		const f = join(d, `2026-09-27T10-00-00-000Z_${sid}.jsonl`);
+		writeFileSync(
+			f,
+			'{"type":"title","title":"First"}\n{"type":"title_change","title":"Big history"}\n{"type":"message"}\n',
+		);
+		expect(firstSessionTitle(d, sid)).toBe("Big history");
+		// A replaced (shorter) file: the cache must not merge the old history.
+		writeFileSync(
+			f,
+			'{"type":"title","title":"Fresh"}\n{"type":"title_change","title":"Fresh rename"}\n',
+		);
+		expect(firstSessionTitle(d, sid)).toBe("Fresh rename");
+	});
+});

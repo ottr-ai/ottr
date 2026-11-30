@@ -1014,6 +1014,47 @@ describe("frozenTitle", () => {
 		await store.close();
 	});
 
+	test("a rename in a transcript created after a primed cached miss still persists (send-back 3)", async () => {
+		const store = await open(join(root, "frozen-title-stale"));
+		const sid = "bbbb0000-0000-0000-0000-000000000401";
+		const task = await store.updateTask(
+			(await store.createTask("still untitled")).id,
+			{
+				sessionId: sid,
+			},
+		);
+		// The card holds a stored draft name, like a prepare-phase generation.
+		await store.nameTask(task.id, "Draft name");
+		// The board build primes its cached listing while the transcript is absent:
+		// the cached miss must stay primed, or this test hides the bug again.
+		expect(
+			await store.frozenTitleFrom(
+				task,
+				(await store.boardCardFacts()).titles.get(task.id) ?? null,
+				{ cached: true },
+			),
+		).toBe("Draft name");
+		// The run agent's transcript lands after the cached miss.
+		mkdirSync(store.sessionsDir, { recursive: true });
+		writeFileSync(
+			join(store.sessionsDir, `2026-09-27T10-00-00-000Z_${sid}.jsonl`),
+			'{"type":"title","v":1,"title":"Draft name"}\n{"type":"session"}\n{"type":"title_change","title":"Real work name"}\n',
+		);
+		// The per-card title path (a decision and persistence caller) reads fresh:
+		// it must resolve the rename at once, not wait out the listing TTL — a
+		// cached miss here froze "Draft name" on the card forever (OTTR-1393).
+		expect(await store.frozenTitle(task)).toBe("Real work name");
+		// The rename persisted as the final work title, so no later build falls
+		// back to the draft name.
+		expect(await store.sessionTitle((await store.getTask(task.id))!)).toBe(
+			"Real work name",
+		);
+		expect(await store.frozenTitle((await store.getTask(task.id))!)).toBe(
+			"Real work name",
+		);
+		await store.close();
+	});
+
 	test("a Markdown-wrapped title displays and persists clean, from transcript and stored row", async () => {
 		const store = await open(join(root, "frozen-title-markdown"));
 		const sid = "bbbb0000-0000-0000-0000-000000000201";

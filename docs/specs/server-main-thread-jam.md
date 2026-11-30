@@ -95,17 +95,58 @@ is a parameter, not module state:
 Non-goals: no rewrite in another language; no second server process; no new npm
 dependency; no schema change.
 
-## Moved to OTTR-1393 (not on this card)
+## Carried by OTTR-1393 (this branch lands them)
 
-- The Done window cut before the card build (`boardCards` restructure,
-  `settledRowUnread`/`settledRowCardRef`) — the "incomplete-acceptance" blocker.
-- The event-loop self-measure (src/eventLoop.ts, the per-minute delay log, the
-  five-minute board advisory, server wiring) — the "window-accounting" blocker.
-- Decision-path freshness defaults (model lending, the resume resend guard, the
-  check-turn capture) and the removal of the test-only cache resets in
-  src/store.test.ts and src/turn.test.ts — the "stale-session-cache" and
-  "test-tampering"/"weak-regression-test" blockers.
+The operator's send-back 3 split moved four parts here. This branch carries
+them; the sections above stay this card's (OTTR-1379's) record.
 
+1. The Done window cuts before the card build (src/app.ts boardCards): the rows
+   partition into open and settled first, settled rows sort by `newestLanded`,
+   and only the visible rows (newest DONE_PAGE, unread answers via
+   `settledRowUnread`, starred) reach `taskCardOf`, so one rebuild's per-card
+   work stops growing with the done history. The row-form unread rule reads row
+   and batched-facts fields; only a legacy research row whose steps harvested
+   `unknown` takes the wide read (viewSteps resolves it against the stored
+   report). Hidden settled rows ship an index ref (`settledRowCardRef`: row
+   fields, the stored session title, the PR occurrence stamp the bell reads)
+   with no file-system work and no per-row store queries. OTTR-965's window
+   rule and OTTR-1255's full index stay. The release-hold derivation
+   (`stampReleaseHolds`) reads every row, because a finding chain can run
+   through a hidden settled ancestor.
+2. The event-loop self-measure (new src/eventLoop.ts, started by src/server.ts,
+   read by the state build): a 250 ms ticker records loop drift; each minute
+   the server logs `event loop delay: <max>ms`; five consecutive minutes above
+   1 s ship one board warning naming the slowest api route of the trailing five
+   minutes (a ring pruned with the window); the server republishes the state
+   once on a notice change. Window accounting: `worst` clears only when a
+   window closes, a stall inside an open minute survives to its window's log,
+   and a stall outlasting several windows closes them one by one and credits
+   each with its exact share of the stall interval.
+3. Decision-path freshness regressions: every session-transcript lookup that
+   feeds a decision or a persistence write reads the directory names fresh.
+   The snapshot design above already makes this structural (the cache is a
+   parameter; only the board build passes one); this branch pins the
+   separation with the send-back probes as tests: the resume resend guard
+   (`sessionHoldsPrompt`), the model lend (`sessionModel`), the title-generation
+   decision (`firstSessionTitle` uncached), the draft-rename persistence
+   (`firstWorkTitle` uncached), and the transcript capture (`readTranscript`)
+   each resolve a transcript created after a primed snapshot, plus the carried
+   title-scan regressions from send-back 1 (full rescan on any size or mtime
+   change).
+4. No test-only cache resets: the frozenTitle, resume, and lending tests in
+   src/store.test.ts and src/turn.test.ts keep the primed snapshot in place and
+   prove the fresh path resolves it.
+
+## Acceptance (OTTR-1393's parts)
+
+- Each carried part has at least one test that fails before that part lands
+  and passes after; the ready report records the command and its output for
+  each.
+- The state-cache design (stateEntry's TTL frame, OTTR-866/OTTR-884) is a
+  non-goal: a quiet board's rebuild cadence is unchanged.
+- No new npm dependency; no schema change.
+
+## Acceptance
 ## Acceptance
 
 - The jam test (src/app.test.ts, "a rebuild after the transcripts grew answers under
@@ -126,16 +167,15 @@ dependency; no schema change.
 - Production check: after deploy, no `api slow: GET /api/state` line above 5000 ms in
   48 hours (tracked with the follow-up card's deploy).
 
-## Measuring (regenerate the profiles)
 
-Harness (throwaway, outside the repo): `$HOME/.tmp-ottr-1379/harness` — fixture.ts
-seeds a project store (2390 cards, ~7.5k session files, 30 growing transcripts/logs)
-through ProjectStore; prof-server.ts boots the real src/server.ts against it with
-`node:inspector` Profiler around the main thread; grow.ts appends to the transcripts
-like live turns; driver.ts polls GET /api/state and logs per-call ms.
+## Risks (OTTR-1393's parts)
 
-## Risks
-
+- The board warning is advisory: the board never restarts on it, and the
+  monitor's timer is unref'd, so a stopped server exits cleanly.
+- Only the board build passes a snapshot, so a session-file create, rename or
+  delete is visible to every decision and capture caller at once; the carried
+  tests pin the resume guard, the model lend, the resend path, and the title
+  persistence against a primed snapshot.
 - The snapshot is per build: a transcript created while a build runs resolves on the
   next build (a card title may lag one rebuild). Pinned by the snapshot test.
 - The snapshot memoizes a missing dir per build: a project dir created mid-build is

@@ -38,6 +38,7 @@ import { logError, trapCrashes } from "./crash.ts";
 import { pidAlive, StoreLockedError } from "./dblock.ts";
 import { devNullGuard } from "./devNullGuard.ts";
 import { errmsg } from "./errmsg.ts";
+import { eventLoop } from "./eventLoop.ts";
 import { defaultSshDir } from "./gitHosts.ts";
 import { syncWorktreeTo } from "./gitHttp.ts";
 import { githubHost } from "./githubHost.ts";
@@ -402,6 +403,7 @@ export async function shutdown(exitCode: number): Promise<void> {
 	if (shuttingDown) return;
 	shuttingDown = true;
 	for (const timer of timers) clearInterval(timer);
+	eventLoop().stop();
 	let failed = false;
 	for (const h of loopRef?.running.values() ?? []) {
 		if (h.pid === null) continue;
@@ -1487,6 +1489,10 @@ const app = await createApp({
 	ompStats: { info: ompStatsInfo, dashboard: ompStatsDashboard },
 });
 appRef = app;
+// OTTR-1379: the server measures its own event loop (docs/specs/server-main-thread-jam.md):
+// the per-minute delay log and the board notice; a notice change republishes the state.
+eventLoop().onChange = () => app.publishSoon();
+eventLoop().start();
 // OTTR-1088: warm the transcript usage scan once at boot, so the first Settings
 // visit answers from the report cache or the single-flight build, never a cold walk.
 app.ompStatsWarm();
