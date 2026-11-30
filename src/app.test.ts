@@ -13566,6 +13566,47 @@ describe("sync-gate endpoint", () => {
 			});
 		});
 
+		test("sync-projects refuses a commit whose projects path is a symlink, and skips linked entries", async () => {
+			// A commit can carry `projects` as a symlink to a directory outside the
+			// commit: the gate must not hash those external bytes as committed source.
+			const { id, runToken, worktree } = await seedCard();
+			const outside = mkdtempSync(join(gateRoot, "outside-"));
+			mkdirSync(join(outside, "ottr"), { recursive: true });
+			writeFileSync(join(outside, "ottr/context.md"), "outside bytes\n");
+			git(worktree, "git rm -r -q projects");
+			symlinkSync(outside, join(worktree, "projects"));
+			git(worktree, "git add projects");
+			git(worktree, "git commit -q -m link-projects");
+			const head = git(worktree, "git rev-parse HEAD");
+			const record = await runGate(id, runToken, {
+				gate: "sync-projects",
+				project: "ottr",
+			});
+			expect(record.files).toEqual([]);
+			expect(record.code).toBeNull();
+			expect(record.error).toBe(
+				`projects is a symlink at head ${head}; the gate reads only committed files, never a link target`,
+			);
+			// A real projects/ottr dir with a linked entry inside: the walk skips the
+			// link and hashes only the committed regular file.
+			git(worktree, "git rm -q projects");
+			mkdirSync(join(worktree, "projects/ottr"), { recursive: true });
+			writeFileSync(join(worktree, "projects/ottr/real.md"), "real\n");
+			symlinkSync(
+				join(outside, "ottr/context.md"),
+				join(worktree, "projects/ottr/context.md"),
+			);
+			symlinkSync(join(outside, "ottr"), join(worktree, "projects/ottr/sub"));
+			git(worktree, "git add projects");
+			git(worktree, "git commit -q -m inner-links");
+			const inner = await runGate(id, runToken, {
+				gate: "sync-projects",
+				project: "ottr",
+			});
+			expect(inner.files.map((f) => f.path)).toEqual(["projects/ottr/real.md"]);
+			expect(inner.files[0]?.sourceSha256).toBe(sha("real\n"));
+		});
+
 		test("agent-data-sync at head passes when the source matches the ottr copy", async () => {
 			const { id, runToken, worktree } = await seedCard();
 			writeFileSync(join(ottrDir, "AGENTS.md"), "card agents\n");

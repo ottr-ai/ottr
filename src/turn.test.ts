@@ -7111,12 +7111,11 @@ describe("turn ci watch pinning", () => {
 		);
 	});
 
-	test("an agent-data merge runs the read gates at the merged tip after the server's fast-forward", async () => {
-		// docs/specs/server-run-gates.md: the fast-forward runs after the agent's
-		// integrated report, so the board itself checks main after it. Real git: the
-		// fake push fast-forwards refs/heads/main to the card head, as serverMergePush does.
-		const sha256 = (s: string) =>
-			new Bun.CryptoHasher("sha256").update(s).digest("hex");
+	/** docs/specs/server-run-gates.md post-merge check fixture: a real agent-data repo
+	 * whose card commit changes projects/velvarr/a.md (installed twin matches) and
+	 * projects/ottr/AGENTS.md (the ottr machine copy still holds v1), plus a merge loop
+	 * whose agent run asserts main still holds the seed commit. */
+	async function agentDataMergeFixture() {
 		const git = (cwd: string, ...args: string[]): string => {
 			const r = Bun.spawnSync(["git", ...args], {
 				cwd,
@@ -7158,66 +7157,69 @@ describe("turn ci watch pinning", () => {
 		writeFileSync(join(ottr.path, "AGENTS.md"), "agents v1\n");
 		const record = baseRecord();
 		const order: string[] = [];
-		const loop = holdFollowUps(
-			new Map([
-				[agent.name, fakeProject(agent)],
-				[ottr.name, fakeProject(ottr)],
-			]),
-			fakeOps(record, {
-				isIntegrated: async () => true,
-				targetSha: async (mainPath: string, ref: string) => {
-					const r = Bun.spawnSync(
-						["git", "rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
-						{ cwd: mainPath, stdout: "pipe", env: fixtureGitEnv() },
-					);
-					return r.exitCode === 0 ? r.stdout.toString().trim() : null;
-				},
-				serverMergePush: async (
-					...args: Parameters<TurnOps["serverMergePush"]>
-				) => {
-					order.push("ff");
-					git(dir, "update-ref", "refs/heads/main", tip, before);
-					args[7]?.(tip);
-					return { status: "pushed" as const, output: "" };
-				},
-				startRun: async (o: {
-					prompt: string;
-					onSession?: (sid: string) => void;
-				}) => {
-					record.runs.push(o as never);
-					order.push("agent");
-					// The agent's turn ends before the fast-forward: main still holds
-					// the seed commit here.
-					expect(git(dir, "rev-parse", "refs/heads/main")).toBe(before);
-					await o.onSession?.("sess-1");
-					return {
-						pid: 4242,
-						done: Promise.resolve(
-							runResult({
-								outcome: {
-									status: "integrated",
-									summary: "landed",
-								} satisfies Outcome,
-							}),
-						),
-						kill: async () => {},
-					};
-				},
-			}),
-		);
+		const loopWith = (ops: FixtureOps) =>
+			holdFollowUps(
+				new Map([
+					[agent.name, fakeProject(agent)],
+					[ottr.name, fakeProject(ottr)],
+				]),
+				fakeOps(record, {
+					isIntegrated: async () => true,
+					targetSha: async (mainPath: string, ref: string) => {
+						const r = Bun.spawnSync(
+							["git", "rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
+							{ cwd: mainPath, stdout: "pipe", env: fixtureGitEnv() },
+						);
+						return r.exitCode === 0 ? r.stdout.toString().trim() : null;
+					},
+					startRun: async (o: {
+						prompt: string;
+						onSession?: (sid: string) => void;
+					}) => {
+						record.runs.push(o as never);
+						order.push("agent");
+						// The agent's turn ends before the fast-forward: main still holds
+						// the seed commit here.
+						expect(git(dir, "rev-parse", "refs/heads/main")).toBe(before);
+						await o.onSession?.("sess-1");
+						return {
+							pid: 4242,
+							done: Promise.resolve(
+								runResult({
+									outcome: {
+										status: "integrated",
+										summary: "landed",
+									} satisfies Outcome,
+								}),
+							),
+							kill: async () => {},
+						};
+					},
+					...ops,
+				}),
+			);
 		const task = await agent.createTask("merge please");
 		await agent.updateTask(task.id, {
 			stage: "merging",
 			worktree: "wt-m",
 			branch: "ott/m",
 		});
-		await loop.runTurn(agent.name, task.id);
-		expect(order).toEqual(["agent", "ff"]);
-		const log = (await agent.getTask(task.id))!.syncGateLog;
+		return { agent, dir, git, before, tip, order, loopWith, task };
+	}
+
+	/** The three post-merge records the fixture's card commit produces at `head`. */
+	async function expectPostMergeRecords(
+		store: ProjectStore,
+		id: string,
+		head: string,
+	): Promise<void> {
+		const sha256 = (s: string) =>
+			new Bun.CryptoHasher("sha256").update(s).digest("hex");
+		const log = (await store.getTask(id))!.syncGateLog;
 		expect(log.map((r) => [r.gate, r.ref, r.project, r.head, r.code])).toEqual([
-			["sync-projects", "main", "ottr", tip, 1],
-			["sync-projects", "main", "velvarr", tip, 0],
-			["agent-data-sync", "main", undefined, tip, 1],
+			["sync-projects", "main", "ottr", head, 1],
+			["sync-projects", "main", "velvarr", head, 0],
+			["agent-data-sync", "main", undefined, head, 1],
 		]);
 		expect(log[1]!.files).toEqual([
 			{
@@ -7233,13 +7235,80 @@ describe("turn ci watch pinning", () => {
 			installedSha256: sha256("agents v1\n"),
 			match: false,
 		});
-		const text = await logText(agent, task.id);
+		const text = await logText(store, id);
 		expect(text).toContain(
-			`- post-merge gate sync-projects velvarr at main ${tip.slice(0, 12)}: exit 0`,
+			`- post-merge gate sync-projects velvarr at main ${head.slice(0, 12)}: exit 0`,
 		);
 		expect(text).toContain(
-			`! post-merge gate agent-data-sync at main ${tip.slice(0, 12)}: exit 1`,
+			`! post-merge gate agent-data-sync at main ${head.slice(0, 12)}: exit 1`,
 		);
+	}
+
+	test("an agent-data merge runs the read gates at the merged tip after the server's fast-forward", async () => {
+		// The fast-forward runs after the agent's integrated report, so the board itself
+		// checks main after it. The fake push fast-forwards refs/heads/main to the card
+		// head, as serverMergePush does.
+		const fx = await agentDataMergeFixture();
+		const loop = fx.loopWith({
+			serverMergePush: async (
+				...args: Parameters<TurnOps["serverMergePush"]>
+			) => {
+				fx.order.push("ff");
+				fx.git(fx.dir, "update-ref", "refs/heads/main", fx.tip, fx.before);
+				args[7]?.(fx.tip);
+				return { status: "pushed" as const, output: "" };
+			},
+		});
+		await loop.runTurn(fx.agent.name, fx.task.id);
+		expect(fx.order).toEqual(["agent", "ff"]);
+		await expectPostMergeRecords(fx.agent, fx.task.id, fx.tip);
+	});
+
+	test("an agent-data merge after the automatic rebase checks from the base read before the first push", async () => {
+		// The first push fast-forwards local main and is rejected (origin moved); the
+		// automatic rebase rewrites local main onto origin's new commit before the retry
+		// push. A base read at the retry would equal the merged tip and record nothing.
+		const fx = await agentDataMergeFixture();
+		const { git, dir } = fx;
+		git(dir, "checkout", "-q", "-b", "origin-moved", fx.before);
+		writeFileSync(join(dir, "README.md"), "origin moved\n");
+		git(dir, "add", "README.md");
+		git(dir, "commit", "-q", "-m", "origin's own commit");
+		git(dir, "cherry-pick", fx.tip);
+		const rebased = git(dir, "rev-parse", "HEAD");
+		git(dir, "checkout", "-q", "main");
+		let pushes = 0;
+		const loop = fx.loopWith({
+			serverMergePush: async (
+				...args: Parameters<TurnOps["serverMergePush"]>
+			) => {
+				pushes += 1;
+				if (pushes === 1) {
+					git(dir, "update-ref", "refs/heads/main", fx.tip, fx.before);
+					args[7]?.(fx.tip);
+					return {
+						status: "rejected" as const,
+						error: "! [rejected] main -> main (non-fast-forward)",
+					};
+				}
+				args[7]?.(rebased);
+				return { status: "pushed" as const, output: "" };
+			},
+			fetchOriginBranch: async () => null,
+			rebaseTargetBranch: async () => {
+				git(dir, "update-ref", "refs/heads/main", rebased);
+				return { ok: true as const, tip: rebased };
+			},
+			runMergeGates: async () => ({ ok: true, output: "" }),
+		});
+		await fx.agent.setSettings({
+			originUrl: "ssh://git.example.com/a/r.git",
+			maxParallel: 1,
+		});
+		await loop.runTurn(fx.agent.name, fx.task.id);
+		expect(pushes).toBe(2);
+		expect((await fx.agent.getTask(fx.task.id))!.stage).toBe("done");
+		await expectPostMergeRecords(fx.agent, fx.task.id, rebased);
 	});
 
 	test("a held merge with patches beyond the approved head parks instead of pushing", async () => {

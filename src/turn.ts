@@ -2101,6 +2101,10 @@ type TurnSettle = {
 	holdPark: Next | null;
 	/** The exact commit the last successful target-ref operation applies. */
 	mainTip: string | null;
+	/** The post-merge check's diff base (docs/specs/server-run-gates.md), read once
+	 * before the settle's first server push: the automatic rebase rewrites the local
+	 * target before its retry push, so a base read there equals the merged tip. */
+	postMergeBase: string | null;
 	// checks
 	workCard: boolean;
 	reviewFindings: RecordedFinding[];
@@ -7712,6 +7716,7 @@ export function createTurnLoop(
 			holdReason: null,
 			holdPark: null,
 			mainTip: null,
+			postMergeBase: null,
 			workCard: false,
 			reviewFindings: [],
 			checkWillRun: false,
@@ -9556,14 +9561,14 @@ export function createTurnLoop(
 		st: TurnSettle,
 		branch: string | null,
 	): Promise<void> {
-		const before = await mainTipBeforePush(st);
+		st.postMergeBase = await mainTipBeforePush(st);
 		let p = await serverPush(st);
 		let authLogged = false;
 		for (let attempt = 1; ; attempt++) {
 			if (p.status === "skipped") break;
 			if (p.status === "pushed") {
 				await markPushedRun(st, p);
-				await postMergeGates(st, before);
+				await postMergeGates(st);
 				break;
 			}
 			await logPushFailure(st, p);
@@ -9576,15 +9581,23 @@ export function createTurnLoop(
 		}
 	}
 
-	/** The local target tip before the server's fast-forward: the post-merge check's
-	 * diff base. Read only on the agent-data project, the one project with gates. */
+	/** The post-merge check's diff base: origin's tip as the board last saw it (the
+	 * remote-tracking ref every server push and fetch records), else the local target
+	 * tip. Read before the settle's first push: a queued rebase turn has already
+	 * rewritten the local target, and the in-settle automatic rebase rewrites it
+	 * before its retry push, but neither moves origin's recorded tip past the card's
+	 * work. Read only on the agent-data project, the one project with gates. */
 	async function mainTipBeforePush(st: TurnSettle): Promise<string | null> {
 		if (st.name !== SYNC_GATE_PROJECT) return null;
 		const branch = localTargetBranch(st.header.target);
 		if (branch === null) return null;
-		return await ops
-			.targetSha(st.e.path, `refs/heads/${branch}`)
-			.catch(() => null);
+		const read = (ref: string) =>
+			ops.targetSha(st.e.path, ref).catch(() => null);
+		return (
+			(st.header.target.startsWith("origin/")
+				? await read(`refs/remotes/origin/${branch}`)
+				: null) ?? (await read(`refs/heads/${branch}`))
+		);
 	}
 
 	/** The post-merge check (docs/specs/server-run-gates.md): the server's own
@@ -9592,10 +9605,7 @@ export function createTurnLoop(
 	 * check main after it. The board runs the read gates at the merged tip itself and
 	 * appends the records to the card's syncGateLog. Main is already pushed, so a
 	 * failing gate is logged evidence on the card, not a park. */
-	async function postMergeGates(
-		st: TurnSettle,
-		before: string | null,
-	): Promise<void> {
+	async function postMergeGates(st: TurnSettle): Promise<void> {
 		if (st.name !== SYNC_GATE_PROJECT || st.mainTip === null) return;
 		let runs: SyncGateRun[];
 		try {
@@ -9605,7 +9615,7 @@ export function createTurnLoop(
 				home: process.env.HOME ?? "",
 				workspaceRoot: workspaceRootFor(st.e.path),
 				ottrDir: projects.get("ottr")?.path ?? null,
-				before: before ?? st.task.base,
+				before: st.postMergeBase ?? st.task.base,
 				tip: st.mainTip,
 			});
 		} catch (err) {
@@ -10349,7 +10359,6 @@ export function createTurnLoop(
 		await st.log(
 			`- merge gates passed on the rebased ${branch}; retrying the server push`,
 		);
-		const before = await mainTipBeforePush(st);
 		const p2 = await serverPush(st);
 		if (p2.status === "pushed") {
 			st.pushError = null;
@@ -10361,7 +10370,9 @@ export function createTurnLoop(
 			// OTTR-743: the same recovery reason line rides a retry push.
 			if (p2.output.startsWith(PUSH_LANDED_BEFORE_ATTEMPT))
 				await st.log(`- ${p2.output}`);
-			await postMergeGates(st, before);
+			// The base the settle read before its first push: the rebase above already
+			// rewrote the local target, so a read here would equal the merged tip.
+			await postMergeGates(st);
 		} else if (p2.status === "skipped") {
 			st.pushError = null;
 			st.pushOutput = null;

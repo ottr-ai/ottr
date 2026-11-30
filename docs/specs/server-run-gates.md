@@ -92,6 +92,13 @@ The gate writes nothing outside its temp dir: no live copy changes. When
 record (`code: null`, `error: "no files under projects/<project>/ at
 <ref> <sha>"`).
 
+The gates never follow a symlink in the commit. When `projects` or
+`projects/<project>` is a symlink at the sha, the record is an error
+record that names the link. The walk skips linked files and linked
+directories below the project directory. A requested source path through
+a link hashes as null. Thus the record never shows bytes from outside the
+commit as committed source.
+
 #### `agent-data-sync`
 
 The check that ottr's `bun run check` runs (`scripts/agent-data-sync.ts`),
@@ -126,8 +133,12 @@ The server fast-forwards agent-data main after the merge turn reports
 `integrated` (src/prompts.ts mergePrompt, src/turn.ts serverPush). No turn
 runs after that point, so the board runs the check itself.
 
-1. Before the server push, the settle reads the local target tip
-   (`before`).
+1. Before the settle's first server push, it reads the diff base
+   (`before`) once: origin's tip as the board last recorded it
+   (`refs/remotes/origin/<branch>`), else the local target tip. The
+   automatic rebase rewrites the local target before its retry push, and
+   a queued rebase turn rewrites it before the settle. A base read after
+   that would equal the merged tip, so the settle keeps the first read.
 2. When the push succeeds and the fast-forward recorded the merged tip
    (`mainTip`), the settle calls `runPostMergeGates` (src/syncGate.ts).
    The automatic rebase retry push does the same.

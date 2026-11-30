@@ -16,11 +16,11 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
 	copyFile,
+	lstat,
 	mkdtemp,
 	readdir,
 	readFile,
 	rm,
-	stat,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
@@ -380,7 +380,9 @@ async function extractSnapshot(
 
 /** sha256 comparison for each requested data-repo path: the snapshot source
  *  against its installed twin. A path the install contract maps nowhere yields
- *  null twins and match false — the record shows why the evidence is missing. */
+ *  null twins and match false — the record shows why the evidence is missing.
+ *  A source path through a symlink in the commit hashes as null: the bytes
+ *  behind it are not committed source. */
 async function fileHashes(
 	target: Pick<SyncGateTarget, "workspaceRoot" | "home">,
 	snapshot: string,
@@ -390,7 +392,9 @@ async function fileHashes(
 		paths.map(async (path) => {
 			const twin = installedTwin(path, target.workspaceRoot, target.home);
 			const [sourceSha256, installedSha256] = await Promise.all([
-				sha256File(join(snapshot, path)),
+				(await symlinkedComponent(snapshot, path)) === null
+					? sha256File(join(snapshot, path))
+					: Promise.resolve(null),
 				twin === null ? Promise.resolve(null) : sha256File(twin),
 			]);
 			return {
@@ -491,13 +495,35 @@ async function changedFiles(
 	return out.split("\0").filter((path) => path !== "");
 }
 
-/** Every file the snapshot carries below one directory (`projects` for the
- *  staleness guard's candidate set, `projects/<name>` for sync-projects), as
- *  data-repo-relative paths; empty when the directory is absent. */
+/** The first component of a data-repo-relative path that is a symlink in the
+ *  snapshot, or null when none is (missing components count as none). A commit
+ *  can carry a symlink (`projects` -> /elsewhere), and a gate that followed it
+ *  would hash or overwrite files outside the commit and record them as
+ *  committed source. */
+async function symlinkedComponent(
+	snapshot: string,
+	rel: string,
+): Promise<string | null> {
+	let prefix = "";
+	for (const part of rel.split("/")) {
+		prefix = prefix === "" ? part : `${prefix}/${part}`;
+		const info = await lstat(join(snapshot, prefix)).catch(() => null);
+		if (info === null) return null;
+		if (info.isSymbolicLink()) return prefix;
+	}
+	return null;
+}
+
+/** Every regular file the snapshot carries below one directory (`projects` for
+ *  the staleness guard's candidate set, `projects/<name>` for sync-projects), as
+ *  data-repo-relative paths; empty when the directory is absent or a component
+ *  of it is a symlink. The walk never follows a symlink: directory entries come
+ *  from lstat-type dirents, so a linked file or directory is skipped. */
 async function snapshotFiles(
 	snapshot: string,
 	root: string,
 ): Promise<string[]> {
+	if ((await symlinkedComponent(snapshot, root)) !== null) return [];
 	const out: string[] = [];
 	const walk = async (rel: string): Promise<void> => {
 		const entries = await readdir(join(snapshot, rel), { withFileTypes: true });
@@ -507,7 +533,7 @@ async function snapshotFiles(
 			else if (entry.isFile()) out.push(child);
 		}
 	};
-	const top = await stat(join(snapshot, root)).catch(() => null);
+	const top = await lstat(join(snapshot, root)).catch(() => null);
 	if (top?.isDirectory()) await walk(root);
 	return out;
 }
@@ -728,6 +754,14 @@ export async function runSyncProjectsGate(
 	);
 	try {
 		const root = `projects/${target.dataProject}`;
+		const linked = await symlinkedComponent(snapshot, root);
+		if (linked !== null)
+			return record(
+				refusal(
+					`${linked} is a symlink at ${target.ref} ${head}; the gate reads only committed files, never a link target`,
+					head,
+				),
+			);
 		const paths = (await snapshotFiles(snapshot, root)).sort();
 		if (paths.length === 0)
 			return record(
