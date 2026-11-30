@@ -6700,6 +6700,25 @@ describe("landFileOnTarget (OTTR-1365)", () => {
 		expect(await refs(main)).toEqual([base, base]);
 	});
 
+	test("a symlinked file is refused and its target never enters the repo", async () => {
+		const { main, base } = await cloneRepo();
+		const secret = join(dirname(main), "secret.txt");
+		writeFileSync(secret, "root-only secret");
+		symlinkSync(secret, join(main, "AGENTS.md"));
+
+		await expect(
+			landFileOnTarget(main, "AGENTS.md", "origin/main", "ott/rules", messages),
+		).rejects.toThrow("refusing");
+		expect(await refs(main)).toEqual([base, base]);
+		const leaked = Bun.spawnSync(["git", "hash-object", "--stdin"], {
+			cwd: main,
+			stdin: Buffer.from("root-only secret"),
+		});
+		const blob = leaked.stdout.toString().trim();
+		const has = Bun.spawnSync(["git", "cat-file", "-e", blob], { cwd: main });
+		expect(has.exitCode).not.toBe(0);
+	});
+
 	test("a local main ahead of origin throws and moves nothing", async () => {
 		const { main, base } = await cloneRepo();
 		writeFileSync(join(main, "other.txt"), "o");

@@ -3768,8 +3768,20 @@ export async function commitFileOnBranch(
 	if (ignore.code !== 0 && ignore.code !== 1)
 		throw new Error(`git check-ignore failed: ${ignore.stderr.trim()}`);
 	if (ignore.code === 0) return { kind: "same" };
-	if (!existsSync(path.join(mainPath, file))) return { kind: "same" };
-	const hash = await git(["hash-object", "-w", "--", file], mainPath);
+	// The main checkout's root can hold a turn-planted symlink in place of `file`
+	// (an interview owns it in a sticky project dir), so the root board reads it
+	// confined: no symlink followed, regular files only, capped. The raw bytes go
+	// through stdin, so no planted filter driver runs and no path is reopened.
+	const content = readBelow(mainPath, path.join(mainPath, file), 1024 * 1024);
+	if (content === null) return { kind: "same" };
+	const hash = await git(
+		["hash-object", "-w", "--stdin"],
+		mainPath,
+		undefined,
+		undefined,
+		undefined,
+		content.toString("utf8"),
+	);
 	if (hash.code !== 0)
 		throw new Error(`git hash-object failed: ${hash.stderr.trim()}`);
 	const blob = hash.stdout.trim();

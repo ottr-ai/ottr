@@ -215,7 +215,9 @@ The operator approved both prompt drafts. The two turns no longer write main:
   file gives no commit. The card records the landed commit as its `mainBase`, so a failed
   push is retried by the supervisor's ahead-main repair. A local-only target (a bare
   branch name, no `origin/`) gets the commit on that local branch and no push. A project
-  with no target parks the card with the reason.
+  with no target parks the card with the reason. The server reads the file without a
+  symlink follow (a regular file, at most 1 MiB) and hashes the bytes through stdin, so a
+  turn that swaps `AGENTS.md` for a symlink to a root-only file gets a refusal and no blob.
 
 Prompt text after the change:
 
