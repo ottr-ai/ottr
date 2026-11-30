@@ -565,12 +565,27 @@ printf '{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","c
 							await handle.done;
 						}
 					}),
+					// OTTR-1383: settle before bun's own per-test ceiling can fire
+					// mid-run. A timed-out body keeps running while bun starts the
+					// next test; that test's fixture then overwrites
+					// process.env.OTTR_BOARD_OMP_HOME, prepareLocalMerge reads it
+					// live, and trustedMergeSource rejects the crossed pair as an
+					// escape — that late unhandled rejection failed full-suite
+					// runs. Measured pace: 200 runs in 75s isolated (load 18),
+					// 137 runs in 120s in-suite under sibling load 15-42, so the
+					// gate's full 200 runs fit the 240s budget in the load band
+					// this host normally sees; only a worse load sheds runs, and
+					// markInterruptAsFailure stays false, so a real counterexample
+					// still fails the test.
+					{ interruptAfterTimeLimit: 240_000, markInterruptAsFailure: false },
 				);
 			} finally {
 				f.cleanup();
 			}
 		},
-		120_000,
+		// Ceiling = budget plus headroom for one in-flight run, so the timeout
+		// stays a backstop instead of the normal stop path.
+		300_000,
 	);
 
 	identityTest(
