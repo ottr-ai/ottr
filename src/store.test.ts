@@ -2563,6 +2563,36 @@ describe("work check log", () => {
 		expect(blockers[0]?.bugClass).toBe("lossy");
 		await reopened.close();
 	});
+	test("a run's userDecision and lastBlockerId survive a reopen; wrong shapes read as absent", async () => {
+		const store = await open(join(root, "wc-log-window"));
+		const task = await store.createTask("checked work");
+		const run = (extra: Record<string, unknown>) =>
+			({
+				at: 1000,
+				model: null,
+				outcome: "error",
+				blockers: [],
+				notes: [],
+				durationMs: 1,
+				...extra,
+			}) as Task["workCheckLog"][number];
+		await store.updateTask(task.id, {
+			workCheckLog: [
+				run({ userDecision: true, lastBlockerId: 9 }),
+				run({ userDecision: "yes", lastBlockerId: 0 }),
+				run({ lastBlockerId: 2.5 }),
+			],
+		});
+		await store.close();
+		const reopened = await open(join(root, "wc-log-window"));
+		const log = (await reopened.getTask(task.id))?.workCheckLog ?? [];
+		expect(log.map((r) => [r.userDecision, r.lastBlockerId])).toEqual([
+			[true, 9],
+			[undefined, undefined],
+			[undefined, undefined],
+		]);
+		await reopened.close();
+	});
 });
 
 describe("sync gate log", () => {

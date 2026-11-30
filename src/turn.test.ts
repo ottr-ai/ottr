@@ -97,6 +97,7 @@ import {
 	LEAD_UNSURE_OPTION,
 	liveCard,
 	mergeHold,
+	openWorkBlockers,
 	PROMPT_EDIT_HELD,
 	pickRunnable,
 	reviewBlocked,
@@ -16894,6 +16895,60 @@ describe("work card check", () => {
 		expect(
 			(await store.getTask(task.id))!.workCheckLog.length,
 		).toBeLessThanOrEqual(20);
+	});
+
+	test("a blocker id stays unused after the 20-run history cap evicts its run", async () => {
+		const head = { sha: "sha1" };
+		const errors = 20;
+		const { store, loop } = await workCheckCase(
+			head,
+			[
+				block("tests were weakened", "const x = 1;"),
+				runResult({
+					finalText: JSON.stringify({
+						blockers: [],
+						fixed: [{ id: 1, reason: "the test is strict again" }],
+						notes: [],
+					}),
+				}),
+				// Parse failures: each re-check flow records one error run.
+				...Array.from({ length: errors * 3 }, () =>
+					runResult({ finalText: "no verdict here" }),
+				),
+				block("a new issue", "const y = 2;"),
+			],
+			{ diffText: async () => "const x = 1;\nconst y = 2;\n" },
+		);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+		expect(
+			openWorkBlockers((await store.getTask(task.id))!.workCheckLog).map(
+				(b) => b.id,
+			),
+		).toEqual([1]);
+		head.sha = "sha2";
+		await loop.runTurn(store.name, task.id);
+		expect((await store.getTask(task.id))!.stage).toBe("merging");
+		// Later work on the card: each check fails to parse, until the 20-run cap evicted
+		// the run that issued blocker 1.
+		for (let i = 0; i <= errors; i++) {
+			await store.updateTask(task.id, {
+				stage: "in_progress",
+				state: "queued",
+				needsReason: null,
+				pendingPrompt: "More work on the card.",
+			});
+			head.sha = `sha${i + 3}`;
+			await loop.runTurn(store.name, task.id);
+		}
+		const after = (await store.getTask(task.id))!;
+		const runs = after.workCheckLog;
+		expect(runs.some((r) => r.blockers.some((b) => b.id === 1))).toBe(false);
+		const last = runs.at(-1)!;
+		expect(last.outcome).toBe("blockers");
+		expect(last.blockers.map((b) => [b.id, b.finding])).toEqual([
+			[2, "a new issue"],
+		]);
 	});
 
 	test("a partial omission after the format retries keeps the omitted blocker open beside the fix and the new blocker", async () => {

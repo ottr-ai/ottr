@@ -13877,11 +13877,17 @@ export function createTurnLoop(
 		}
 	}
 
-	/** Keeps the latest unresolved blockers run within the 20-run history cap. */
+	/** Keeps the latest unresolved blockers run within the 20-run history cap. Every run
+	 * stamps the card's blocker-id high-water mark, so an evicted run's ids are never
+	 * issued again (OTTR-1363). */
 	function appendWorkCheckRun(
 		log: readonly WorkCheckRun[],
-		run: WorkCheckRun,
+		next: WorkCheckRun,
 	): WorkCheckRun[] {
+		const run = {
+			...next,
+			lastBlockerId: nextWorkBlockerId([...log, next]) - 1,
+		};
 		const runs = [...log, run];
 		if (runs.length <= 20) return runs;
 		const kept = runs.slice(-20);

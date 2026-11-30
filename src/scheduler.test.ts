@@ -3181,6 +3181,21 @@ describe("work check helpers", () => {
 		expect(nextWorkBlockerId([legacy])).toBe(5);
 	});
 
+	test("nextWorkBlockerId keeps the high-water mark of runs whose blockers are gone", () => {
+		const errorRun = {
+			...idRun([]),
+			outcome: "error" as const,
+			lastBlockerId: 4,
+		};
+		expect(nextWorkBlockerId([errorRun])).toBe(5);
+		expect(
+			nextWorkBlockerId([
+				errorRun,
+				idRun([{ id: 2, finding: "a", quote: "q" }]),
+			]),
+		).toBe(5);
+	});
+
 	describe("keepUnaccountedOpen", () => {
 		const open = [3, 5, 7, 9, 11].map((id) => ({
 			id,
@@ -3385,6 +3400,17 @@ describe("work-check divergence trend", () => {
 	test("workCheckWindow holds every blocking run when no run has a direction", () => {
 		const log = [blockersRun(3), otherRun("error"), blockersRun(2)];
 		expect(workCheckWindow(log)).toEqual([log[0]!, log[2]!]);
+	});
+
+	test("workCheckWindow starts at a user decision that carries no direction", () => {
+		const log = [
+			blockersRun(2),
+			blockersRun(1),
+			{ ...blockersRun(2), userDecision: true as const },
+			blockersRun(2),
+		];
+		expect(workCheckWindow(log)).toEqual([log[2]!, log[3]!]);
+		expect(workCheckLimit(log, 1)).toBeNull();
 	});
 
 	test("workCheckLimit is the cap at 3 send-backs, even with falling counts", () => {

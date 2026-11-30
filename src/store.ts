@@ -1119,6 +1119,11 @@ function parseWorkCheckRun(r: unknown): WorkCheckRun | null {
 		error: typeof e.error === "string" ? e.error : undefined,
 		warn: typeof e.warn === "string" ? e.warn : undefined,
 		direction: typeof e.direction === "string" ? e.direction : undefined,
+		userDecision: e.userDecision === true ? true : undefined,
+		lastBlockerId:
+			Number.isInteger(e.lastBlockerId) && (e.lastBlockerId as number) > 0
+				? (e.lastBlockerId as number)
+				: undefined,
 	};
 }
 

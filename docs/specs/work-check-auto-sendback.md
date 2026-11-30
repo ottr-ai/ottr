@@ -41,8 +41,9 @@ send-back, up to the limit below.
 - Every blocker in `workCheckLog` carries `id` (a positive integer). The id is unique on
   the card and never changes. A blocker that a re-check carries (still open, re-raised by
   the same quote, or kept open by the board) keeps its id.
-- A new blocker gets the next id: one more than the highest id in the card's
-  `workCheckLog`.
+- A new blocker gets the next id: one more than the highest id the card has issued.
+  Every recorded run stores that high-water mark as `lastBlockerId`, so an id stays
+  used after the 20-run history cap evicts the run that held it.
 - A stored blocker without `id` (written before this card) reads as its one-based
   position in its run.
 - The re-check prompt numbers the earlier blockers by their ids. The verdict's `fixed`
@@ -114,6 +115,11 @@ the open blockers grouped by bug class, and offers four answers:
 
 A card parked by an older build (`WORK_CHECK_ASK_BLOCK` or `WORK_CHECK_ASK_DIVERGE`
 reason) keeps its stored question, and the reply route still answers it.
+
+Every send-back that the user chooses, on any park and with or without a direction,
+sets `userDecision: true` on the last blockers run. The count window
+(`workCheckWindow`) starts at that run, so the counts before it never trigger the
+flat rule again. Records that predate the field mark the window by `direction`.
 
 ## Wording (approved by the operator 2026-11-30)
 

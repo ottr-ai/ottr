@@ -1341,13 +1341,17 @@ export function openWorkBlockers(
 	return [];
 }
 
-/** The id a new blocker on the card gets: one more than the highest id in the log
- * (positional ids of old records included), so an id is never reused. Pure. */
+/** The id a new blocker on the card gets: one more than the highest id the log shows —
+ * blocker ids (positional ids of old records included) and each run's lastBlockerId
+ * high-water mark, which outlives the runs the 20-run cap evicts — so an id is never
+ * reused. Pure. */
 export function nextWorkBlockerId(log: readonly WorkCheckRun[]): number {
 	let max = 0;
-	for (const run of log)
+	for (const run of log) {
+		if ((run.lastBlockerId ?? 0) > max) max = run.lastBlockerId ?? 0;
 		for (const b of idWorkBlockers(run.blockers))
 			if ((b.id ?? 0) > max) max = b.id ?? 0;
+	}
 	return max + 1;
 }
 
@@ -1785,12 +1789,14 @@ export function legacyLeadWaits(
 	return validatedAt === null;
 }
 
-/** The blocking runs since the last user decision: from the last blockers run that carries
- * a user or rethink direction (that round's send-back opened the window), else all blocking
- * runs. Pure. */
+/** The blocking runs since the last user decision: from the last blockers run after which
+ * the user sent the card back (`userDecision`, or a `direction` on records that predate
+ * it), else all blocking runs. That run's count is the window's baseline. Pure. */
 export function workCheckWindow(log: readonly WorkCheckRun[]): WorkCheckRun[] {
 	const runs = log.filter((r) => r.outcome === "blockers");
-	const start = runs.findLastIndex((r) => r.direction !== undefined);
+	const start = runs.findLastIndex(
+		(r) => r.userDecision === true || r.direction !== undefined,
+	);
 	return start === -1 ? runs : runs.slice(start);
 }
 

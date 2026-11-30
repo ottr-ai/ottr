@@ -14244,16 +14244,24 @@ export async function createApp(deps: AppDeps) {
 					: null;
 		// The direction goes out with the send-back for the work agent and into the log
 		// for the next check: it stamps the send-back round's entry so the check reads it
-		// out of band, never by parsing the sent-back text, and workCheckWindow starts
-		// there (a copy, so the store's change detection sees the update).
+		// out of band, never by parsing the sent-back text. Every user send-back also
+		// marks that entry as the start of a new count window (`userDecision`), with or
+		// without a direction, so workCheckWindow drops the earlier counts (a copy, so the
+		// store's change detection sees the update).
 		const lastIdx = task.workCheckLog.findLastIndex(
 			(r) => r.outcome === "blockers",
 		);
 		const stampedLog =
-			stamp === null || lastIdx === -1
+			lastIdx === -1
 				? null
 				: task.workCheckLog.map((r, i) =>
-						i === lastIdx ? { ...r, direction: stamp } : r,
+						i === lastIdx
+							? {
+									...r,
+									userDecision: true as const,
+									...(stamp === null ? {} : { direction: stamp }),
+								}
+							: r,
 					);
 		const text = workCheckSendBack({
 			blockers: open,

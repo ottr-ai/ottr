@@ -910,6 +910,14 @@ export interface WorkCheckRun {
 	 *  check judges the directed approach without parsing the sent-back text. Absent on plain
 	 *  rounds and on old records. */
 	direction?: string;
+	/** True when a user's send-back went out after this run (OTTR-1363): the send-back limit's
+	 *  count window starts here (workCheckWindow), with or without a direction. Absent on
+	 *  automatic rounds and on old records (those mark the window by `direction`). */
+	userDecision?: true;
+	/** The highest blocker id the card had issued when this run was recorded (OTTR-1363).
+	 *  Every run carries it, so the 20-run history cap never lets an evicted id come back
+	 *  (nextWorkBlockerId). Absent on old records. */
+	lastBlockerId?: number;
 }
 
 /** One sha256 comparison the sync gate recorded: the card's changed `projects/` file

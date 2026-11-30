@@ -143,6 +143,7 @@ import {
 	WORK_CHECK_ASK_NEW_APPROACH,
 	WORK_CHECK_ASK_SEND_BACK,
 	WORK_CHECK_ASK_SPLIT,
+	workCheckLimit,
 	workCheckLimitAsk,
 	workCheckLimitReason,
 } from "./scheduler.ts";
@@ -15444,9 +15445,34 @@ describe("merge anyway (OTTR-28)", () => {
 		expect(row.pendingPrompt).not.toContain("cap is spent");
 		expect(row.pendingPrompt).toContain("still open");
 		expect(row.pendingPrompt).not.toContain("already fixed");
-		// A plain click on a legacy cap park carries no direction, so no window stamp.
+		// A plain click on a legacy cap park carries no direction, but it still opens a
+		// new count window, so the earlier counts no longer feed the flat rule.
 		expect(row.pendingPrompt).not.toContain("New direction for the approach:");
 		expect(row.workCheckLog[0]!.direction).toBeUndefined();
+		expect(row.workCheckLog[0]!.userDecision).toBe(true);
+	});
+
+	test("a legacy cap park's plain Send it back drops the earlier counts from the limit", async () => {
+		const counted = (n: number) => ({
+			...blockersRun(),
+			blockers: Array.from({ length: n }, (_, i) => ({
+				finding: `still open ${i}`,
+				quote: `q${i}`,
+			})),
+		});
+		const t = await parked();
+		await store.updateTask(t.id, {
+			workCheckLog: [2, 1, 2, 1, 2].map(counted) as Task["workCheckLog"],
+		});
+		const res = await post(`/api/projects/p1/tasks/${t.id}/reply`, {
+			text: "Send it back",
+		});
+		expect(res.status).toBe(200);
+		const row = (await store.getTask(t.id))!;
+		expect(row.workCheckSendbacks).toBe(1);
+		// The first check after the user's send-back finds 2 blockers again: no question.
+		const next = [...row.workCheckLog, counted(2)] as Task["workCheckLog"];
+		expect(workCheckLimit(next, row.workCheckSendbacks)).toBeNull();
 	});
 
 	test("a send-back under a queued user steer keeps the user title", async () => {
@@ -15580,6 +15606,18 @@ describe("legacy diverging work-check ask", () => {
 		expect(row.pendingPrompt).toContain("write down the premise");
 		expect(row.workCheckSendbacks).toBe(1);
 		expect(row.asked).toBeNull();
+		// A repeated class and no note: no direction, but the user's send-back still opens
+		// a new count window, so the first check after it asks nothing.
+		const lastIdx = row.workCheckLog.findLastIndex(
+			(r) => r.outcome === "blockers",
+		);
+		expect(row.workCheckLog[lastIdx]!.direction).toBeUndefined();
+		expect(row.workCheckLog[lastIdx]!.userDecision).toBe(true);
+		const next = [
+			...row.workCheckLog,
+			run(["lossy-patch-compare", "false-stranded-park"]),
+		] as Task["workCheckLog"];
+		expect(workCheckLimit(next, row.workCheckSendbacks)).toBeNull();
 	});
 
 	test("a typed reply becomes the new direction", async () => {
