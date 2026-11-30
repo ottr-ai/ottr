@@ -72,10 +72,13 @@ Full capture: `docs/specs/profiles/after.cpuprofile`.
 ## Change (this card's scope)
 
 `sessionFile` resolves against a per-build snapshot when the caller carries one
-(src/session.ts): `SessionDirCache` holds a suffix Map of the dir's names; the first
-lookup lists the dir once, the rest of the build resolves against that snapshot
-(O(1) per card), and files created mid-build appear on the next build. The cache is
-a parameter, not module state:
+(src/session.ts): `SessionDirCache` holds the dir's names and a suffix Map of them
+(the first name per suffix wins, like the uncached `find`); the first lookup lists the
+dir once, the rest of the build resolves against that snapshot (O(1) per card; an id
+holding an underscore scans the snapshot's names with the uncached rule, because the
+map keys on the text after a name's last underscore), and files created mid-build
+appear on the next build. The snapshot never changes which file is picked. The cache
+is a parameter, not module state:
 
 - The board build creates one snapshot per project per build (`projectCardCtx` in
   src/app.ts) and threads it through `taskCardOf` → `frozenTitleFrom` →
@@ -114,6 +117,11 @@ dependency; no schema change.
   created mid-build") fails before the change: against the base, a mid-build
   transcript resolves immediately; with the snapshot it stays invisible until the
   next build.
+- Three equivalence tests (src/session.test.ts, "OTTR-1379 board-build dir snapshot")
+  fail against the first snapshot commit (d9a9d6c4) and pass at the head: an id
+  holding an underscore resolves through the snapshot, two files sharing an id pick
+  the same file as the uncached lookup, and a seeded property over worker-writable
+  file names checks that the snapshot lookup always equals the uncached lookup.
 - The ready report holds both profiles.
 - Production check: after deploy, no `api slow: GET /api/state` line above 5000 ms in
   48 hours (tracked with the follow-up card's deploy).
