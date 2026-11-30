@@ -326,7 +326,6 @@ import {
 	dispatchChain,
 	pickDispatchModel,
 	quotaWarnings,
-	sameProvider,
 } from "./quotaDispatch.ts";
 import {
 	cachedLatestGhRelease,
@@ -649,8 +648,9 @@ export type Entry = TurnProject;
  * (null on the first refresh after a start: no evidence yet, nothing releases). OTTR-1364:
  * with `chains` (the roles and retry.fallbackChains), a hold that records its chain key
  * (holdRole) also clears when the report has no error and the pick over that key's chain
- * runs a model of another provider; that release needs no earlier sighting. Returns the
- * released card count. */
+ * is not a hold: some candidate, the held provider's own model included, has quota. Only
+ * holds stamped from a report that showed the provider blocked carry a chain key, so that
+ * release needs no earlier sighting. Returns the released card count. */
 export async function releaseUsageHolds(
 	q: QuotaState,
 	projects: Iterable<{ store: ProjectStore }>,
@@ -663,16 +663,12 @@ export async function releaseUsageHolds(
 ): Promise<number> {
 	const counts = new Map<string, number>();
 	const fallbackCounts = new Map<string, number>();
-	// OTTR-1364: true when the hold's chain has a model of another provider with quota.
-	const fallbackFree = (role: string | null, provider: string): boolean => {
+	// OTTR-1364: true when a candidate of the hold's chain has quota.
+	const fallbackFree = (role: string | null): boolean => {
 		if (chains === null || role === null || q.error !== null) return false;
 		const dc = dispatchChain(role, chains.roles, chains.fallbacks);
 		const pick = pickDispatchModel(q.limits, dc.primary, dc.chain, now);
-		return (
-			!pick.hold &&
-			pick.model !== null &&
-			!sameProvider(providerOf(pick.model), provider)
-		);
+		return !pick.hold && pick.model !== null;
 	};
 	let released = 0;
 	for (const p of projects)
@@ -686,7 +682,7 @@ export async function releaseUsageHolds(
 				)
 					continue;
 				const provider = t.holdProvider;
-				const viaChain = fallbackFree(t.holdRole, provider);
+				const viaChain = fallbackFree(t.holdRole);
 				if (!viaChain) {
 					const rows = forProvider(q.limits, provider);
 					if (
@@ -720,7 +716,7 @@ export async function releaseUsageHolds(
 		);
 	for (const [provider, count] of fallbackCounts)
 		console.log(
-			`[quota] released ${count} cards held for ${provider}: a fallback has quota`,
+			`[quota] released ${count} cards held for ${provider}: a chain model has quota`,
 		);
 	return released;
 }

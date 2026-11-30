@@ -15393,7 +15393,9 @@ describe("review findings check", () => {
 				"- fake is at its limit; the next turn runs on other/model",
 			);
 
-			// A silent report (60% used) keeps today's probe hold, now with its chain key.
+			// A silent report (60% used) keeps today's probe hold. No report saw the
+			// provider blocked, so the hold carries no chain key: the refresh must not
+			// release it by the chain at once (the retry would loop every refresh).
 			rows = [];
 			const silent = baseRecord();
 			const s = await setupWith(silent, {
@@ -15409,7 +15411,7 @@ describe("review findings check", () => {
 			expect(held.state).toBe("queued");
 			expect(held.holdUntil).toBeGreaterThanOrEqual(before + 30 * 60_000);
 			expect(held.holdProvider).toBe("fake");
-			expect(held.holdRole).toBe("default");
+			expect(held.holdRole).toBeNull();
 		});
 
 		const reviewRun =
@@ -15639,6 +15641,47 @@ describe("review findings check", () => {
 			expect(after.holdUntil).toBe(resetsAt);
 			expect(after.holdRole).toBe("plan");
 			expect(after.gate?.parked ?? false).toBe(false);
+		});
+
+		test("OTTR-1364: a local resume on a saved fallback runs the role model explicitly when the fallback is at its limit", async () => {
+			const resetsAt = Date.now() + 3_600_000;
+			let rows: Row[] = [["fake", 100, resetsAt]];
+			const { store, record, loop } = await setup({
+				commitsAhead: async () => 0,
+				modelRoles: roles,
+				modelFallbacks: chains,
+				quota: async () => quotaOf(rows)(),
+			});
+			// First turn: the role provider is full, so the run goes to the fallback.
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+			expect(record.runs[0]!.model).toBe("other/model");
+			// omp saved the fallback as the session model; then the fallback's provider
+			// reaches its limit and the role provider recovers.
+			mkdirSync(store.sessionsDir, { recursive: true });
+			writeFileSync(
+				join(store.sessionsDir, "1_s-fallback.jsonl"),
+				`${JSON.stringify({ type: "model_change", model: "other/model" })}\n`,
+			);
+			rows = [
+				["fake", 10, resetsAt],
+				["other", 100, resetsAt],
+			];
+			await store.updateTask(task.id, {
+				stage: "in_progress",
+				state: "queued",
+				sessionId: "s-fallback",
+				pendingPrompt: "go on",
+				pendingBy: "supervisor",
+			});
+			await loop.runTurn(store.name, task.id);
+
+			// The resume names the role model with --model instead of restoring the
+			// exhausted session model.
+			expect(record.runs).toHaveLength(2);
+			expect(record.runs[1]!.resumeId).toBe("s-fallback");
+			expect(record.runs[1]!.model).toBe("fake/glm");
+			expect((await store.getTask(task.id))!.holdUntil).toBeNull();
 		});
 
 		test("OTTR-1364: a worker resume on a saved fallback returns to the role model when the fallback is at its limit", async () => {

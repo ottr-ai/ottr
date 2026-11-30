@@ -2202,7 +2202,8 @@ export function createTurnLoop(
 	/** The queued write for a check that hit a usage limit: the reported reset, else the
 	 * error's own reset time when it names a zone, else a probe wait that grows with the
 	 * card's consecutive usage holds (OTTR-880) — a check never parks for a usage limit.
-	 * `role`: the check role, stored as the hold's chain key (OTTR-1364). */
+	 * `role`: the check role, stored as the hold's chain key only on a reported-reset hold
+	 * (OTTR-1364): the chain release trusts that a report saw the provider blocked. */
 	async function usageHold(
 		result: RunResult,
 		model: string | null,
@@ -2222,7 +2223,9 @@ export function createTurnLoop(
 				provider,
 				window: null,
 				rate: false,
-				role,
+				// OTTR-1364: no report saw this provider blocked, so the hold has no chain
+				// key: only the recovery rule (OTTR-880) may release it early.
+				role: null,
 			};
 		}
 		const wait = usageProbeWaitMs(attempts);
@@ -2237,7 +2240,7 @@ export function createTurnLoop(
 			provider,
 			window: null,
 			rate: false,
-			role,
+			role: null,
 		};
 	}
 	/** The hold for a check that hit a provider rate limit with a long retry-after wait
@@ -6547,6 +6550,7 @@ export function createTurnLoop(
 			id,
 			kind,
 			input.live,
+			input.plan,
 			picked.worker,
 			resolved,
 			creditBlocked,
@@ -6902,25 +6906,37 @@ export function createTurnLoop(
 	}
 
 	/** OTTR-1364 turn start, early pick (before the env lends a token): the chain key (the
-	 * card model, else default), the primary (a worker turn's execution model, else the card
-	 * model or the default role), and the chain, picked on the quota report. A fallback is
-	 * logged. A hold requeues the card held and gives null, unless a queued user message
-	 * overrides it: then the primary runs, and gateUsageStart logs the override. */
+	 * card model, else default), the primary (the model the run would use: a worker turn's
+	 * execution model; a local turn's card model, else on a resume the saved session model
+	 * omp restores — the default role when that restore failed last time — else the default
+	 * role), and the chain, picked on the quota report. A fallback is logged. A hold requeues
+	 * the card held and gives null, unless a queued user message overrides it: then the
+	 * primary runs, and gateUsageStart logs the override. */
 	async function earlyQuotaPick(
 		store: ProjectStore,
 		id: string,
 		kind: TurnKind,
 		live: Task,
+		plan: TurnPlan,
 		worker: WorkerTarget | null,
 		execModel: string | null,
 		creditBlocked: () => boolean | Promise<boolean>,
 		log: (line: string) => void | Promise<void>,
 	): Promise<TurnStartPick | null> {
 		const { key, chain } = chainFor(turnChainKey(live.model));
+		const fallbackDefault = (ops.modelRoles ?? modelRoles)().default ?? null;
+		const restored =
+			worker === null && !live.model?.trim() && plan.resumeId !== null
+				? (await store.listTurns(id))
+						.at(-1)
+						?.error?.startsWith(MODEL_RESTORE) === true
+					? null
+					: sessionModel(store.sessionsDir, plan.resumeId)
+				: null;
 		const primary =
 			worker !== null
 				? execModel
-				: (live.model ?? (ops.modelRoles ?? modelRoles)().default ?? null);
+				: live.model?.trim() || restored || fallbackDefault;
 		const pick = await quotaPickFor(primary, chain);
 		if (pick.hold && !userOverridesHold(live)) {
 			// A credit stop that landed during the quota await owns the card over a hold.
@@ -9754,7 +9770,8 @@ export function createTurnLoop(
 				holdUntil: named,
 				holdProvider: provider,
 				holdWindow: null,
-				holdRole: key,
+				// OTTR-1364: no report saw the provider blocked: no chain key (see usageHold).
+				holdRole: null,
 				holdAttempts: attempts,
 				needsReason: `${QUOTA_LIMIT} - the error names the ${provider ?? "provider"} limit's reset at ${at} UTC. The board continues the task then. Cancel to stop it instead.`,
 			};
@@ -9769,7 +9786,7 @@ export function createTurnLoop(
 			holdUntil: Date.now() + wait,
 			holdProvider: provider,
 			holdWindow: null,
-			holdRole: key,
+			holdRole: null,
 			holdAttempts: attempts,
 			needsReason: `${QUOTA_LIMIT} - the quota report shows no exhausted window, and the error names no reset time. The board tries again at ${at} UTC. Cancel to stop it instead.`,
 		};

@@ -35,9 +35,13 @@ turn starts.
   - A check run (review check, work check): the check role (`checkRoleFor`).
   - The prompt gate: `plan`.
 - Primary: `roles[key]`, else the key itself when it is a model selector
-  (it has a provider part), else `roles.default`. A worker turn's primary is
-  its execution model (`resolveExecModel`: card model, else the saved
-  session model on a resume, else `roles.default`).
+  (it has a provider part), else `roles.default`. A turn start's primary is
+  the model the run uses: a worker turn's execution model (`resolveExecModel`:
+  card model, else the saved session model on a resume, else
+  `roles.default`); a local turn's card model, else on a resume the saved
+  session model that omp restores (the default role when the last turn failed
+  that restore), else `roles.default`. When the pick moves a local resume off
+  its session model, the run names the picked model with `--model`.
 - Chain: the role's own primary, then `retry.fallbackChains[key]`. The role
   primary leads, so a dispatch whose primary differs (a worker resume on a
   saved fallback session model, a run that died on a fallback) can return to
@@ -102,17 +106,21 @@ Each point runs the pick itself, right before it dispatches:
 
 ### Hold role
 
-Every usage hold that a dispatch point stamps records its chain key in the new
-`tasks.hold_role` column (null for older holds and for rate-limit holds).
+A usage hold that a dispatch point stamps from a report that showed the
+provider blocked records its chain key in the new `tasks.hold_role` column.
+Holds that no report confirmed (the reset named in the error text, the probe
+wait) have no chain key, and also older holds and rate-limit holds.
 
 ### Early release (`releaseUsageHolds`)
 
 At each quota refresh (5 min), for each usage-held card with a `holdRole`:
-when the refresh report has no error and the pick over that key's chain runs a
-model whose provider is not the held provider, the hold clears. The scheduler
-starts the card at the next tick, and the start gate picks the fallback.
-The release for the held provider's own recovery (OTTR-688, OTTR-880) stays
-as it is. A hold without `holdRole` releases only by that rule.
+when the refresh report has no error and the pick over that key's chain is not
+a hold, the hold clears. The held provider's own model counts too: when every
+candidate was full, the hold names the earliest reset, and that provider can
+recover first. The scheduler starts the card at the next tick, and the start
+gate picks again on a fresh report. The release for the held provider's own
+recovery (OTTR-688, OTTR-880) stays as it is. A hold without `holdRole`
+releases only by that rule, so a probe hold does not loop every refresh.
 
 ### Turn record
 

@@ -33464,6 +33464,36 @@ describe("releaseUsageHolds (OTTR-688)", () => {
 		await closeTestStore(a.store);
 	});
 
+	test("OTTR-1364: a chain hold on the fallback's provider releases when that provider recovers", async () => {
+		const a = {
+			store: await ProjectStore.open(join(root, "quota-chain-same")),
+			name: "a",
+		};
+		// Both full at the start: the earliest reset named anthropic as the hold provider.
+		// The previous report predates the hold, so the recovery rule has no evidence.
+		const t = await held(a.store, "chain same provider", {
+			holdUntil: NOW + 3_600_000,
+			holdProvider: "anthropic",
+			holdWindow: "7d",
+			holdSetAt: NOW - 5_000,
+			holdRole: "default",
+		});
+		const older = { ...quota([zaiFull, anthropicAt(100)]), at: NOW - 60_000 };
+		expect(
+			await releaseUsageHolds(
+				quota([zaiFull, anthropicAt(10)]),
+				[a],
+				NOW,
+				older,
+				chains,
+			),
+		).toBe(1);
+		const after = (await a.store.getTask(t.id))!;
+		expect(after.holdUntil).toBeNull();
+		expect(after.holdRole).toBeNull();
+		await closeTestStore(a.store);
+	});
+
 	test("OTTR-1364: a hold without a chain key releases only by the recovery rule", async () => {
 		const a = {
 			store: await ProjectStore.open(join(root, "quota-chain-legacy")),
