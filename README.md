@@ -126,6 +126,12 @@ the project's merges for a user decision. A merge turn's own fast-forward and th
 operator's "Trust this tip" action lift the hold without a rewind. See the
 [main guard specification](docs/specs/work-turn-main-guard.md).
 
+Heavy gates serialize on one per-host gate slot. A turn takes the slot with the `gate_slot`
+tool before a full test suite or a mutation run and releases it after. While another gate
+holds the slot, the tool reports the queue position; when a turn's wait budget is spent, the
+card joins the board queue for the slot and restarts by itself when the slot frees — it never
+parks for the operator over host load. See the [gate slot specification](docs/specs/full-suite-slot.md).
+
 A fix card can carry a production check. After the image that holds the fix is live,
 the supervisor runs the check each hour for 48 hours. When the symptom comes back, it
 files a follow-up card. See the [production check specification](docs/specs/production-check.md).

@@ -887,6 +887,9 @@ const loop = createTurnLoop(projects, {
 	extensionPath: EXTENSION,
 	board,
 	maxTotalRuns: () => shared.maxTotalRuns,
+	// OTTR-1387: the gate-slot hooks (settle/lost/boot release, cancel drop, tick stamp/reap)
+	// read the host slot through the global store; absent, every hook skips.
+	gateGlobal: () => gstore,
 	reviewCheck: () => shared.reviewCheck,
 	workCheck: () => shared.workCheck,
 	checkRouting: () => shared.checkRouting ?? null,

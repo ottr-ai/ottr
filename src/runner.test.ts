@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
+import { GATE_SLOT_WAIT } from "./gateSlot.ts";
 import type { IdentProbeEnv } from "./gitIdentity.ts";
 import { readLayerUse } from "./layers.ts";
 import { agentDir } from "./login.ts";
@@ -5050,6 +5051,85 @@ describe("classify store mount refusal", () => {
 		});
 		expect(next.state).toBe("queued");
 		expect(next.pendingPrompt).toBe(".");
+	});
+});
+
+describe("classify gate slot wait", () => {
+	const marker = `${GATE_SLOT_WAIT} position=2`;
+	const queuedForSlot: Next = {
+		stage: "in_progress",
+		state: "queued",
+		needsReason: `${GATE_SLOT_WAIT} - the card is queued for the host gate slot and restarts when the slot frees.`,
+		pendingPrompt: ".",
+	};
+
+	test("a needs_you outcome whose question carries the marker queues the card", () => {
+		expect(
+			classify({
+				kind: "work",
+				result: result({
+					outcome: outcome({
+						status: "needs_you",
+						summary: "slot busy",
+						question: marker,
+					}),
+				}),
+				git: git(),
+				target: "origin/main",
+				previousError: null,
+			}),
+		).toEqual(queuedForSlot);
+	});
+
+	test("a needs_you outcome without the marker is untouched", () => {
+		expect(
+			classify({
+				kind: "work",
+				result: result({
+					outcome: outcome({
+						status: "needs_you",
+						summary: "stuck",
+						question: "which shape do you want?",
+					}),
+				}),
+				git: git(),
+				target: "origin/main",
+				previousError: null,
+			}),
+		).toEqual({
+			stage: "in_progress",
+			state: "needs_you",
+			needsReason: "which shape do you want?",
+		});
+	});
+
+	test("the rule order stays: the marker outranks an outstanding ask", () => {
+		const ask = [
+			{
+				question: "Which way?",
+				options: [{ label: "A" }, { label: "B" }],
+				multi: false,
+				recommended: null,
+				text: false,
+			},
+		];
+		// askedRule sits after gateSlotWaitRule: a queued card never parks on the ask.
+		expect(
+			classify({
+				kind: "work",
+				result: result({
+					asked: ask,
+					outcome: outcome({
+						status: "needs_you",
+						summary: "slot busy",
+						question: marker,
+					}),
+				}),
+				git: git(),
+				target: "origin/main",
+				previousError: null,
+			}),
+		).toEqual(queuedForSlot);
 	});
 });
 

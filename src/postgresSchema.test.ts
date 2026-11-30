@@ -9,6 +9,7 @@ import type { PostgresDatabase } from "./postgresDriver.ts";
 import {
 	applyPostgresMigrations,
 	CONVERGE_LEAD_WAIT_SQL,
+	globalMigrations,
 	projectMigrationCount,
 	projectMigrations,
 	projectStepFour,
@@ -281,6 +282,10 @@ describe("PostgreSQL migration surface", () => {
 		expect(db.executed).toContain(
 			"ALTER TABLE tasks ADD COLUMN retro_batch text",
 		);
+		// The OTTR-1387 step really ran: the hold_kind column joins old schemas.
+		expect(db.executed).toContain(
+			"ALTER TABLE tasks ADD COLUMN hold_kind text",
+		);
 		// Every step version carries its record; the count derives from the real
 		// step list, so a new store step never desyncs the pin. Numeric sort: the
 		// default sort orders 10 before 2.
@@ -462,5 +467,39 @@ describe("PostgreSQL migration surface", () => {
 		expect(converged.sort()).toEqual(expected.sort());
 		expect(converged).not.toContain("X1");
 		expect(converged).not.toContain("X2");
+	});
+
+	test("the global steps create the gate slot tables and record their versions", async () => {
+		const db = new MigrationProbeDb();
+		await applyPostgresMigrations(db.asDatabase(), globalMigrations);
+		// Step 1 stays the kv + registry pair; step 2 (OTTR-1387) carries the two
+		// gate slot tables, so a step that stops consuming its statements fails here.
+		expect(db.executed).toContain(
+			"CREATE TABLE gate_slots (id text PRIMARY KEY, holder_project text, holder_task text, holder_turn bigint, holder_class text, acquired_at bigint, updated_at bigint NOT NULL)",
+		);
+		expect(db.executed).toContain(
+			"CREATE TABLE gate_slot_queue (slot_id text NOT NULL, project text NOT NULL, task_id text NOT NULL, turn bigint NOT NULL, class text NOT NULL, mode text NOT NULL, requested_at bigint NOT NULL, claimed_at bigint, PRIMARY KEY (slot_id, project, task_id))",
+		);
+		// Step order: the slot tables come after the registry table exists.
+		const slots = db.executed.indexOf(
+			"CREATE TABLE gate_slots (id text PRIMARY KEY, holder_project text, holder_task text, holder_turn bigint, holder_class text, acquired_at bigint, updated_at bigint NOT NULL)",
+		);
+		expect(
+			db.executed
+				.slice(0, slots)
+				.some((statement) =>
+					statement.startsWith("CREATE TABLE project_registry"),
+				),
+		).toBe(true);
+		// Both steps recorded their versions; a re-run runs no step statement.
+		expect([...db.applied].sort((a, b) => a - b)).toEqual([1, 2]);
+		db.executed.length = 0;
+		await applyPostgresMigrations(db.asDatabase(), globalMigrations);
+		// Only the migrations-table re-ensure runs; no step statement repeats.
+		expect(
+			db.executed.filter((statement) =>
+				statement.includes("CREATE TABLE gate_"),
+			),
+		).toEqual([]);
 	});
 });

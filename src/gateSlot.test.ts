@@ -1,0 +1,665 @@
+// The gate-slot helpers (src/gateSlot.ts) against a real GlobalStore and real
+// ProjectStores, plus a fixed-seed property over random acquire/stamp/release
+// interleaves (docs/specs/full-suite-slot.md).
+
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import fc from "fast-check";
+import {
+	acquireGateSlot,
+	GATE_SLOT_WAIT,
+	type GateSlotGlobalStore,
+	type GateSlotOps,
+	reapGateSlotClaims,
+	releaseGateSlotForTask,
+	stampGateSlotHolds,
+} from "./gateSlot.ts";
+import { GlobalStore } from "./globalStore.ts";
+import { ProjectStore } from "./store.ts";
+
+const root = mkdtempSync(join(tmpdir(), "gate-slot-"));
+/** Every store lands here too, so a failing run still closes them in afterAll. */
+const opened: Array<GlobalStore | ProjectStore> = [];
+let seq = 0;
+
+const openGlobal = async () => {
+	const g = await GlobalStore.open(join(root, `g-${seq++}`));
+	opened.push(g);
+	return g;
+};
+
+const openProject = async (name: string) => {
+	const p = await ProjectStore.open(join(root, name));
+	opened.push(p);
+	return p;
+};
+
+afterAll(async () => {
+	for (const store of opened.splice(0)) await store.close(); // double close is a no-op
+	rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+});
+
+const opsFor = (
+	g: GlobalStore,
+	stores: Record<string, ProjectStore>,
+	log: string[] = [],
+	scheduleCalls: number[] = [],
+	now?: () => number,
+): GateSlotOps => ({
+	global: g,
+	storeFor: (project) => stores[project],
+	schedule: () => {
+		scheduleCalls.push(1);
+	},
+	log: (line) => {
+		log.push(line);
+	},
+	...(now !== undefined ? { now } : {}),
+});
+
+/** A global store whose every gate-slot call fails: only the release path's
+ * catch/continue behavior is under test, so nothing here touches a real db. */
+const brokenGlobal = (): GateSlotGlobalStore => {
+	const boom = async () => {
+		throw new Error("store down");
+	};
+	return {
+		gateSlotView: boom,
+		gateSlotAcquire: boom,
+		gateSlotQueueStamp: boom,
+		gateSlotReleaseForTask: boom,
+		gateSlotClaimExpire: boom,
+		gateSlotDropTask: boom,
+	};
+};
+
+describe("gate slot helpers", () => {
+	test("GATE_SLOT_WAIT keeps the marker the classifier maps to the queued stage", () => {
+		expect(GATE_SLOT_WAIT).toBe("GATE_SLOT_WAIT");
+	});
+
+	test("release claims the queue head, clears its hold, and schedules", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-release-${seq}`);
+		const a = await p.createTask("gate holder");
+		const b = await p.createTask("gate waiter");
+		// The card the classifier queued carries the board-queue hold and reason;
+		// the holder counts as place 1, so the first waiter reads position 2.
+		await p.updateTask(b.id, {
+			holdKind: "gate-slot",
+			holdUntil: 3_000,
+			needsReason: "waiting for the host gate slot (position 2)",
+		});
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: a.id,
+				turn: 7,
+				class: "suite",
+				now: 1_000,
+			}),
+		).toEqual({ status: "granted" });
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: b.id,
+			turn: 9,
+			class: "mutation",
+			now: 2_000,
+		});
+		const scheduleCalls: number[] = [];
+		const log: string[] = [];
+		const out = await releaseGateSlotForTask(
+			opsFor(g, { proj: p }, log, scheduleCalls),
+			"proj",
+			a.id,
+		);
+		expect(out).toEqual({ freed: true });
+		expect(scheduleCalls).toHaveLength(1);
+		const view = await g.gateSlotView();
+		// The queue-mode head keeps its row and gains the claim; the slot itself
+		// stays free until the scheduler starts the card and it acquires.
+		expect(view.holder).toBeNull();
+		expect(view.queue).toHaveLength(1);
+		expect(view.queue[0]).toMatchObject({
+			project: "proj",
+			task: b.id,
+			mode: "queue",
+			claimedAt: expect.any(Number),
+		});
+		const held = await p.getTask(b.id);
+		expect(held?.holdUntil).toBeNull();
+		expect(held?.holdKind).toBeNull();
+		expect(held?.holdProvider).toBeNull();
+		expect(held?.holdWindow).toBeNull();
+		// The pinned clear patch names the four hold fields only: the reason text
+		// stays until the restarted card's own turn writes a new outcome.
+		expect(held?.needsReason).toBe(
+			"waiting for the host gate slot (position 2)",
+		);
+		expect(log.join("\n")).toContain(`handed to proj/${b.id}`);
+	});
+
+	test("release by a non-holder frees nothing and stays silent", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-nonholder-${seq}`);
+		const a = await p.createTask("gate holder");
+		const b = await p.createTask("gate other");
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: a.id,
+			turn: 3,
+			class: "suite",
+			now: 1_000,
+		});
+		const scheduleCalls: number[] = [];
+		const log: string[] = [];
+		const out = await releaseGateSlotForTask(
+			opsFor(g, { proj: p }, log, scheduleCalls),
+			"proj",
+			b.id,
+		);
+		expect(out).toEqual({ freed: false });
+		expect(scheduleCalls).toHaveLength(0);
+		expect(log).toHaveLength(0);
+		expect((await g.gateSlotView()).holder).toMatchObject({ task: a.id });
+	});
+
+	test("the hold clear only touches a card that still waits as queued", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-stale-${seq}`);
+		const a = await p.createTask("gate holder");
+		const b = await p.createTask("gate moved on");
+		await p.updateTask(b.id, {
+			state: "needs_you",
+			holdKind: "gate-slot",
+			holdUntil: 3_000,
+		});
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: a.id,
+			turn: 4,
+			class: "suite",
+			now: 1_000,
+		});
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: b.id,
+			turn: 5,
+			class: "suite",
+			now: 2_000,
+		});
+		const scheduleCalls: number[] = [];
+		const log: string[] = [];
+		await releaseGateSlotForTask(
+			opsFor(g, { proj: p }, log, scheduleCalls),
+			"proj",
+			a.id,
+		);
+		// The row is claimed (the head was taken), but the card left the queued
+		// state meanwhile: its holds stay exactly as they are now.
+		const held = await p.getTask(b.id);
+		expect(held?.holdUntil).toBe(3_000);
+		expect(held?.holdKind).toBe("gate-slot");
+	});
+
+	test("stamp refreshes the holds of queued unclaimed rows only", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-stamp-${seq}`);
+		const a = await p.createTask("gate holder");
+		const b = await p.createTask("gate claimed waiter");
+		const c = await p.createTask("gate waiting waiter");
+		const d = await p.createTask("gate left the queue");
+		await p.updateTask(d.id, { state: "needs_you" });
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: a.id,
+			turn: 1,
+			class: "suite",
+			now: 1_000,
+		});
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: b.id,
+			turn: 2,
+			class: "suite",
+			now: 2_000,
+		});
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: c.id,
+			turn: 3,
+			class: "suite",
+			now: 2_000,
+		});
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: d.id,
+			turn: 4,
+			class: "suite",
+			now: 2_000,
+		});
+		const scheduleCalls: number[] = [];
+		// The release claims b, the head queue row, so the stamp pass must skip it.
+		await releaseGateSlotForTask(
+			opsFor(g, { proj: p }, [], scheduleCalls),
+			"proj",
+			a.id,
+		);
+		const ops = opsFor(g, { proj: p }, [], [], () => 10_000);
+		await stampGateSlotHolds(ops);
+		expect(scheduleCalls).toHaveLength(1); // the release, never the stamp pass
+		const claimed = await p.getTask(b.id);
+		expect(claimed?.holdUntil).toBeNull();
+		const stamped = await p.getTask(c.id);
+		expect(stamped?.holdKind).toBe("gate-slot");
+		expect(stamped?.holdUntil).toBe(20_000);
+		// Position counts every row, claimed ones included, like an acquire answer:
+		// the release left the slot free (the queue-mode head only gains a claim),
+		// so c's position is its plain rank 2.
+		expect(stamped?.needsReason).toBe(
+			"waiting for the host gate slot (position 2)",
+		);
+		const skipped = await p.getTask(d.id);
+		expect(skipped?.holdUntil).toBeNull();
+		expect(skipped?.needsReason).toBeNull();
+	});
+
+	test("a failing task write logs and the stamp pass continues", async () => {
+		const g = await openGlobal();
+		const sick = await openProject(`p-sick-${seq}`);
+		const well = await openProject(`p-well-${seq}`);
+		const b = await sick.createTask("gate sick waiter");
+		const c = await well.createTask("gate well waiter");
+		await g.gateSlotQueueStamp({
+			project: "sick",
+			task: b.id,
+			turn: 1,
+			class: "suite",
+			now: 1_000,
+		});
+		await g.gateSlotQueueStamp({
+			project: "well",
+			task: c.id,
+			turn: 2,
+			class: "suite",
+			now: 1_000,
+		});
+		const log: string[] = [];
+		const ops: GateSlotOps = {
+			global: g,
+			storeFor: (project) =>
+				project === "sick"
+					? {
+							getTask: (id) => sick.getTask(id),
+							updateTask: async () => {
+								throw new Error("disk full");
+							},
+						}
+					: well,
+			schedule: () => {},
+			log: (line) => {
+				log.push(line);
+			},
+			now: () => 5_000,
+		};
+		await stampGateSlotHolds(ops);
+		expect(log.join("\n")).toContain(`gate-slot stamp failed for sick/${b.id}`);
+		expect(log.join("\n")).toContain("disk full");
+		const stamped = await well.getTask(c.id);
+		expect(stamped?.holdKind).toBe("gate-slot");
+		// No holder holds the slot here, so the row's position is its plain rank:
+		// sick/b waits first, well/c second.
+		expect(stamped?.needsReason).toBe(
+			"waiting for the host gate slot (position 2)",
+		);
+	});
+
+	test("reap unclaims stale claims and never throws on a missing task", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-reap-${seq}`);
+		const a = await p.createTask("gate holder");
+		const b = await p.createTask("gate stuck waiter");
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: a.id,
+			turn: 1,
+			class: "suite",
+			now: 1_000,
+		});
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: b.id,
+			turn: 2,
+			class: "suite",
+			now: 2_000,
+		});
+		// The release claims b at clock 1000 (ops clock), so the claim is 1000 ms old.
+		const ops = opsFor(g, { proj: p }, [], [], () => 1_000);
+		await releaseGateSlotForTask(ops, "proj", a.id);
+		expect((await g.gateSlotView()).queue[0]?.claimedAt).toBe(1_000);
+		// A claim exactly at maxAge stays; one ms older expires.
+		await reapGateSlotClaims(opsFor(g, {}, [], [], () => 1_000 + 600_000));
+		expect((await g.gateSlotView()).queue[0]?.claimedAt).toBe(1_000);
+		const log: string[] = [];
+		await reapGateSlotClaims(opsFor(g, {}, log, [], () => 1_000 + 600_000 + 1));
+		expect((await g.gateSlotView()).queue[0]?.claimedAt).toBeNull();
+		expect(log.join("\n")).toContain(`claim expired for proj/${b.id}`);
+		// The re-stamp of an expired claim whose project is gone must not throw.
+		await stampGateSlotHolds(opsFor(g, {}, [], [], () => 2_000));
+		expect((await g.gateSlotView()).queue[0]).toMatchObject({
+			task: b.id,
+			claimedAt: null,
+		});
+	});
+
+	test("a failing store release logs and answers freed:false without throwing", async () => {
+		const log: string[] = [];
+		const scheduleCalls: number[] = [];
+		const out = await releaseGateSlotForTask(
+			{
+				global: brokenGlobal(),
+				storeFor: () => undefined,
+				schedule: () => {
+					scheduleCalls.push(1);
+				},
+				log: (line) => {
+					log.push(line);
+				},
+			},
+			"proj",
+			"gone",
+		);
+		expect(out).toEqual({ freed: false });
+		expect(scheduleCalls).toHaveLength(0);
+		expect(log.join("\n")).toContain("gate-slot release failed for proj/gone");
+		expect(log.join("\n")).toContain("store down");
+	});
+
+	test("a failing hold clear logs and the release still hands off", async () => {
+		const log: string[] = [];
+		const scheduleCalls: number[] = [];
+		const global = brokenGlobal();
+		const out = await releaseGateSlotForTask(
+			{
+				global: {
+					...global,
+					gateSlotReleaseForTask: async () => ({
+						freed: true,
+						nextQueue: { project: "proj", task: "b" },
+					}),
+				},
+				storeFor: () => ({
+					getTask: async () => ({
+						id: "b",
+						state: "queued",
+						cancelledAt: null,
+					}),
+					updateTask: async () => {
+						throw new Error("disk full");
+					},
+				}),
+				schedule: () => {
+					scheduleCalls.push(1);
+				},
+				log: (line) => {
+					log.push(line);
+				},
+			},
+			"proj",
+			"a",
+		);
+		expect(out).toEqual({ freed: true });
+		expect(scheduleCalls).toHaveLength(1);
+		expect(log.join("\n")).toContain(
+			"gate-slot release could not clear proj/b",
+		);
+		expect(log.join("\n")).toContain("disk full");
+	});
+
+	test("three concurrent acquires serialize in request order", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-sequence-${seq}`);
+		const a = await p.createTask("gate sequence a");
+		const b = await p.createTask("gate sequence b");
+		const c = await p.createTask("gate sequence c");
+		let clock = 1_000;
+		const ops = opsFor(g, { proj: p }, [], [], () => (clock += 25));
+		// The pause only yields between store attempts (no real timer: the clock
+		// budget below bounds the loop, so a broken wake still ends deterministically).
+		const pause = () => Promise.resolve();
+		// The calls run in order, so the store queue takes their first attempts in
+		// call order: the requested order of the rows is the grant order.
+		const fa = acquireGateSlot(
+			ops,
+			{ project: "proj", task: a.id, turn: 11, class: "suite" },
+			5_000,
+			pause,
+		);
+		const fb = acquireGateSlot(
+			ops,
+			{ project: "proj", task: b.id, turn: 12, class: "suite" },
+			5_000,
+			pause,
+		);
+		const fc2 = acquireGateSlot(
+			ops,
+			{ project: "proj", task: c.id, turn: 13, class: "suite" },
+			5_000,
+			pause,
+		);
+		expect(await fa).toEqual({ status: "granted" });
+		let view = await g.gateSlotView();
+		expect(view.holder).toMatchObject({ task: a.id, turn: 11 });
+		// The other two wait in requested order, as live poll rows.
+		expect(view.queue.map((r) => r.task)).toEqual([b.id, c.id]);
+		expect(view.queue.map((r) => r.mode)).toEqual(["poll", "poll"]);
+		// The release hands the slot to the poll head; its own next attempt grants.
+		clock += 25;
+		await g.gateSlotReleaseForTask("proj", a.id, clock);
+		expect(await fb).toEqual({ status: "granted" });
+		view = await g.gateSlotView();
+		expect(view.holder).toMatchObject({ task: b.id, turn: 12 });
+		expect(view.queue.map((r) => r.task)).toEqual([c.id]);
+		clock += 25;
+		await g.gateSlotReleaseForTask("proj", b.id, clock);
+		expect(await fc2).toEqual({ status: "granted" });
+		view = await g.gateSlotView();
+		expect(view.holder).toMatchObject({ task: c.id, turn: 13 });
+		clock += 25;
+		await g.gateSlotReleaseForTask("proj", c.id, clock);
+		view = await g.gateSlotView();
+		expect(view.holder).toBeNull();
+		expect(view.queue).toHaveLength(0);
+		// No card left the queued state on the way: no needs_you outcome happened.
+		for (const card of [a, b, c]) {
+			const row = await p.getTask(card.id);
+			expect(row?.state).toBe("queued");
+			expect(row?.needsReason).toBeNull();
+		}
+	}, 30_000);
+
+	test("random acquire/stamp/release interleaves keep FIFO and one holder", async () => {
+		const commandsArb = fc.array(
+			fc.oneof(
+				fc.record({
+					kind: fc.constant("acquire" as const),
+					who: fc.nat(2),
+					turn: fc.nat(4),
+				}),
+				fc.record({
+					kind: fc.constant("queue" as const),
+					who: fc.nat(2),
+					turn: fc.nat(4),
+				}),
+				fc.record({ kind: fc.constant("release" as const), who: fc.nat(2) }),
+				fc.record({ kind: fc.constant("stamp" as const) }),
+			),
+			{ minLength: 1, maxLength: 30 },
+		);
+		await fc.assert(
+			fc.asyncProperty(commandsArb, async (commands) => {
+				const name = `p-prop-${seq++}`;
+				const g = await openGlobal();
+				const p = await openProject(name);
+				try {
+					const cards = [
+						await p.createTask("gate prop zero"),
+						await p.createTask("gate prop one"),
+						await p.createTask("gate prop two"),
+					];
+					type ModelRow = {
+						task: string;
+						turn: number;
+						mode: "poll" | "queue";
+						claimed: boolean;
+					};
+					const PROJECT = "proj";
+					let holder: { project: string; task: string; turn: number } | null =
+						null;
+					const rows: ModelRow[] = [];
+					let clock = 1;
+					const ops = opsFor(g, { [PROJECT]: p }, [], [], () => clock);
+					const rankOf = (task: string) =>
+						rows.findIndex((r) => r.task === task) + 1;
+					const rowOf = (task: string) => rows.find((r) => r.task === task);
+					for (const cmd of commands) {
+						clock += 1;
+						if (cmd.kind === "stamp") {
+							await stampGateSlotHolds(ops);
+						} else if (cmd.kind === "queue") {
+							const card = cards[cmd.who]!.id;
+							const row = rowOf(card);
+							if (row === undefined)
+								rows.push({
+									task: card,
+									turn: cmd.turn,
+									mode: "queue",
+									claimed: false,
+								});
+							else row.mode = "queue";
+							await g.gateSlotQueueStamp({
+								project: PROJECT,
+								task: card,
+								turn: cmd.turn,
+								class: "suite",
+								now: clock,
+							});
+						} else if (cmd.kind === "release") {
+							const card = cards[cmd.who]!.id;
+							const head = rows[0];
+							if (holder !== null && holder.task === card) {
+								if (head === undefined) holder = null;
+								else if (head.mode === "poll") {
+									// A live-poll head: its row is gone and its turn becomes
+									// the holder turn, so its own next attempt grants.
+									rows.splice(0, 1);
+									holder = {
+										project: PROJECT,
+										task: head.task,
+										turn: head.turn,
+									};
+								} else {
+									// A board-queue head keeps its row with the claim; the
+									// slot itself stays free until the card starts.
+									head.claimed = true;
+									holder = null;
+								}
+								const out = await g.gateSlotReleaseForTask(
+									PROJECT,
+									card,
+									clock,
+								);
+								expect(out).toEqual({
+									freed: true,
+									nextQueue:
+										head !== undefined && head.mode === "queue"
+											? { project: PROJECT, task: head.task }
+											: null,
+								});
+							} else {
+								const out = await g.gateSlotReleaseForTask(
+									PROJECT,
+									card,
+									clock,
+								);
+								expect(out).toEqual({ freed: false, nextQueue: null });
+							}
+						} else {
+							const card = cards[cmd.who]!.id;
+							const own = rowOf(card);
+							// The holder match is the full triple (project, task, turn):
+							// turn ids collide across projects, so a turn-only match
+							// would hand a phantom grant to another project's card.
+							const idempotent =
+								holder !== null &&
+								holder.project === PROJECT &&
+								holder.task === card &&
+								holder.turn === cmd.turn;
+							const headGrants =
+								holder === null &&
+								(rows.length === 0 ||
+									(rows[0]!.task === card && rows[0]!.claimed));
+							const res = await g.gateSlotAcquire({
+								project: PROJECT,
+								task: card,
+								turn: cmd.turn,
+								class: "suite",
+								now: clock,
+							});
+							if (idempotent || headGrants) {
+								expect(res).toEqual({ status: "granted" });
+								if (!idempotent) {
+									const at = rows.findIndex((r) => r.task === card);
+									if (at !== -1) rows.splice(at, 1);
+									holder = { project: PROJECT, task: card, turn: cmd.turn };
+								}
+							} else {
+								if (own === undefined)
+									rows.push({
+										task: card,
+										turn: cmd.turn,
+										mode: "poll",
+										claimed: false,
+									});
+								else own.mode = "poll";
+								// The store counts the holder as place 1, so the answer
+								// is the row's rank plus one while a holder keeps the slot.
+								expect(res).toEqual({
+									status: "queued",
+									position: rankOf(card) + (holder === null ? 0 : 1),
+								});
+							}
+						}
+						// Every command leaves the store on exactly the model state.
+						const view = await g.gateSlotView();
+						if (holder === null) expect(view.holder).toBeNull();
+						else
+							expect(view.holder).toMatchObject({
+								project: PROJECT,
+								task: holder.task,
+								turn: holder.turn,
+							});
+						expect(
+							view.queue.map((r) => [
+								r.task,
+								r.turn,
+								r.mode,
+								r.claimedAt !== null,
+							]),
+						).toEqual(rows.map((r) => [r.task, r.turn, r.mode, r.claimed]));
+						expect(new Set(view.queue.map((r) => r.task)).size).toBe(
+							view.queue.length,
+						);
+					}
+				} finally {
+					await g.close();
+					await p.close();
+				}
+			}),
+			// Fixed seed and count: the gate run sees the same inputs every time.
+			{ seed: 20261130, numRuns: 100 },
+		);
+	}, 120_000);
+});

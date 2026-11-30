@@ -89,6 +89,12 @@ interface SyncGateParams {
 	ref?: unknown;
 	project?: unknown;
 }
+interface GateSlotParams {
+	action?: unknown;
+	class?: unknown;
+	budgetSeconds?: unknown;
+	waitSeconds?: unknown;
+}
 interface Pi {
 	zod: ZodBuilder;
 	registerTool(def: Record<string, unknown>): void;
@@ -631,6 +637,141 @@ async function runSyncGateViaBoard(
 	return JSON.stringify(body, null, 2);
 }
 
+// The gate-slot wire shapes. src/gateSlot.ts holds the board's own copy; the
+// extension loads standalone, so these stay local.
+interface GateSlotHolder {
+	project: string;
+	task: string;
+	turn: number;
+	class: "suite" | "mutation";
+	acquiredAt: number;
+}
+interface GateSlotQueueRow {
+	slotId: string;
+	project: string;
+	task: string;
+	turn: number;
+	class: "suite" | "mutation";
+	mode: "poll" | "queue";
+	requestedAt: number;
+	claimedAt: number | null;
+}
+
+// One gate-slot request against the board. The routes wall on the run token
+// only (x-run-token, like sandbox_run and sync_gate): the server resolves the
+// project, card and turn from that token grant, never from client-named
+// fields. Returns the parsed JSON body or a ready-to-show error text.
+type GateSlotReply =
+	| { ok: true; body: Record<string, unknown> }
+	| { ok: false; text: string };
+
+async function gateSlotFetch(
+	env: BoardEnv,
+	method: "GET" | "POST",
+	path: string,
+	body?: unknown,
+): Promise<GateSlotReply> {
+	let res: Response;
+	try {
+		res = await fetch(`${env.base}${path}`, {
+			method,
+			headers: {
+				...(body !== undefined ? { "content-type": "application/json" } : {}),
+				origin: env.base,
+				...(env.token !== "" ? { "x-board-token": env.token } : {}),
+				"x-run-token": env.runToken,
+			},
+			...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+		});
+	} catch (err) {
+		const why = err instanceof Error ? err.message : String(err);
+		return {
+			ok: false,
+			text: `Error: the board at ${env.base} is unreachable (${why}). Report the blocker.`,
+		};
+	}
+	const parsed = (await res.json().catch(() => null)) as Record<
+		string,
+		unknown
+	> | null;
+	if (!res.ok || parsed === null) {
+		const why =
+			parsed !== null && typeof parsed.error === "string"
+				? ` — ${parsed.error}`
+				: "";
+		return {
+			ok: false,
+			text: `Error: gate slot request failed (HTTP ${res.status}${why}). Fix the cause or report the blocker.`,
+		};
+	}
+	return { ok: true, body: parsed };
+}
+
+// The acquire loop (docs/specs/full-suite-slot.md): each request long-polls at
+// most stepMs server-side (the client adds no sleep), and a queued answer
+// costs its stepMs against budgetMs, so every request stays bounded and the
+// budget is the loop's only other bound. On grant it returns the granted
+// line; when the budget is spent it stamps the board-queue hold (idempotent)
+// and returns the GATE_SLOT_WAIT marker the runner's classifier maps to a
+// queued card.
+async function gateSlotAcquire(
+	env: BoardEnv,
+	gateClass: "suite" | "mutation",
+	budgetMs: number,
+	stepMs: number,
+): Promise<string> {
+	let waitedMs = 0;
+	let position: number | null = null;
+	while (true) {
+		const out = await gateSlotFetch(env, "POST", "/api/gate-slot/acquire", {
+			class: gateClass,
+			waitMs: stepMs,
+		});
+		if (!out.ok) return out.text;
+		if (out.body.status === "granted")
+			return `gate slot granted (class ${gateClass})`;
+		if (typeof out.body.position === "number") position = out.body.position;
+		waitedMs += stepMs;
+		if (waitedMs >= budgetMs) {
+			const stamp = await gateSlotFetch(env, "POST", "/api/gate-slot/queue", {
+				class: gateClass,
+			});
+			if (!stamp.ok) return stamp.text;
+			return `GATE_SLOT_WAIT position=${position ?? "?"} — this card is queued for the host gate slot. End the turn now: report needs_you with this marker line as the reason text and no question; the board restarts the card when the slot frees.`;
+		}
+		// One progress line per loop on the run's stdout stream: the runner logs
+		// any non-event line verbatim (src/runner.ts handleEventLine), so a
+		// waiting turn never looks idle to the supervisor's stale pass.
+		process.stdout.write(`gate slot queued, position ${position ?? "?"}\n`);
+	}
+}
+
+// The status answer: one line for the holder and one per queued entry.
+function gateSlotStatusText(body: Record<string, unknown>): string {
+	const holder = body.holder;
+	const queue = Array.isArray(body.queue) ? body.queue : [];
+	const lines: string[] = [];
+	if (typeof holder !== "object" || holder === null) {
+		lines.push("gate slot: idle (no holder)");
+	} else {
+		// The server's own wire shape; only its presence is checked here.
+		const h = holder as GateSlotHolder;
+		lines.push(
+			`gate slot: held by ${h.project}/${h.task} (turn ${h.turn}, ${h.class}, since ${new Date(h.acquiredAt).toISOString()})`,
+		);
+	}
+	if (queue.length === 0) lines.push("queue: empty");
+	queue.forEach((row, i) => {
+		// The server's own wire shape, one pinned row per queued card.
+		const r = row as GateSlotQueueRow;
+		const claimed = r.claimedAt !== null ? ", claimed" : "";
+		lines.push(
+			`queue ${i + 1}: ${r.project}/${r.task} (${r.class}, ${r.mode}${claimed})`,
+		);
+	});
+	return lines.join("\n");
+}
+
 async function postVerdict(
 	tool: string,
 	body: {
@@ -1091,6 +1232,102 @@ export default function (pi: Pi) {
 			});
 			if (!filed.ok) return textResult(filed.text);
 			return textResult(createTaskResultText(filed.id, target, project));
+		},
+	});
+
+	// The per-host heavy-gate slot (docs/specs/full-suite-slot.md): one full bun
+	// test suite run or mutation run per host at a time. A turn takes the slot
+	// before its first heavy gate and releases it after the last one; the turn
+	// settle releases the slot anyway, so a skipped release cannot leak it.
+	// Registered for every run kind: work, merge, review and release turns all
+	// run heavy gates.
+	pi.registerTool({
+		name: "gate_slot",
+		label: "Gate slot",
+		description:
+			"Take, release, or inspect the board's per-host gate slot for heavy gates. " +
+			"Run action acquire with class 'suite' before a full bun test suite run, or class 'mutation' before any bun run test:mutation* run, and action release after the turn's last heavy gate. " +
+			"While the slot is busy, acquire waits in bounded steps and reports its queue position. " +
+			"If it returns a GATE_SLOT_WAIT marker, the board has queued this card: end the turn and report needs_you with that marker line as the reason text, without a question — the card restarts automatically when the slot frees.",
+		parameters: z.object({
+			action: z
+				.enum(["acquire", "release", "status"])
+				.describe(
+					"acquire before a heavy gate, release after the turn's last one, status for the holder and queue",
+				),
+			class: z
+				.enum(["suite", "mutation"])
+				.optional()
+				.describe(
+					"acquire only: 'suite' for a full bun test suite run, 'mutation' for any bun run test:mutation* run",
+				),
+			budgetSeconds: z
+				.number()
+				.optional()
+				.describe(
+					"acquire only: the total wait the loop may spend before it queues this card, default 2400, cap 7200",
+				),
+			waitSeconds: z
+				.number()
+				.optional()
+				.describe(
+					"acquire only: one request's long-poll bound, default 600, cap 600",
+				),
+		}),
+		loadMode: "essential",
+		approval: "read",
+		async execute(_toolCallId: string, params: GateSlotParams) {
+			const env = requireBoardEnv("gate_slot");
+			if ("error" in env) return textResult(env.error);
+			if (env.runToken === "")
+				return textResult(
+					"Error: gate_slot is unavailable — this session carries no OTTR_RUN_TOKEN.",
+				);
+			const action = params.action;
+			if (action !== "acquire" && action !== "release" && action !== "status")
+				return textResult("Error: action must be acquire, release or status.");
+			if (action === "release") {
+				const out = await gateSlotFetch(
+					env,
+					"POST",
+					"/api/gate-slot/release",
+					{},
+				);
+				if (!out.ok) return textResult(out.text);
+				return textResult(
+					out.body.freed === true
+						? "gate slot released"
+						: "gate slot not held by this turn",
+				);
+			}
+			if (action === "status") {
+				const out = await gateSlotFetch(env, "GET", "/api/gate-slot");
+				if (!out.ok) return textResult(out.text);
+				return textResult(gateSlotStatusText(out.body));
+			}
+			const gateClass = params.class;
+			if (gateClass !== "suite" && gateClass !== "mutation")
+				return textResult("Error: class must be suite or mutation.");
+			// Junk and non-finite numbers fall back to the defaults; the wait step
+			// keeps a one-second floor so a zero wait cannot spin the loop without
+			// ever spending the budget.
+			const waitSeconds =
+				typeof params.waitSeconds === "number" &&
+				Number.isFinite(params.waitSeconds)
+					? params.waitSeconds
+					: 600;
+			const budgetSeconds =
+				typeof params.budgetSeconds === "number" &&
+				Number.isFinite(params.budgetSeconds)
+					? params.budgetSeconds
+					: 2400;
+			const stepMs = Math.round(Math.min(Math.max(waitSeconds, 1), 600) * 1000);
+			const budgetMs = Math.round(
+				Math.min(Math.max(budgetSeconds, 0), 7200) * 1000,
+			);
+			return textResult(
+				await gateSlotAcquire(env, gateClass, budgetMs, stepMs),
+			);
 		},
 	});
 

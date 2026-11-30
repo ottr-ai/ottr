@@ -108,6 +108,33 @@ import type {
 } from "./types.ts";
 import { askQuestions, PR_REVIEW_POSTED, PR_REVIEW_WAITING } from "./types.ts";
 
+// The heavy-gate slot's shared row types (OTTR-1387, docs/specs/full-suite-slot.md).
+// One slot per board host, global across projects; the slot lives in the global store
+// (tracker.db / the PostgreSQL global schema) and src/gateSlot.ts carries the matching
+// tool-side type shapes the routes and helpers use.
+export type GateSlotClass = "suite" | "mutation";
+export interface GateSlotHolder {
+	project: string;
+	task: string;
+	turn: number;
+	class: GateSlotClass;
+	acquiredAt: number;
+}
+export interface GateSlotQueueRow {
+	slotId: string;
+	project: string;
+	task: string;
+	turn: number;
+	class: GateSlotClass;
+	mode: "poll" | "queue";
+	requestedAt: number;
+	claimedAt: number | null;
+}
+export interface GateSlotView {
+	holder: GateSlotHolder | null;
+	queue: GateSlotQueueRow[];
+}
+
 export const DEFAULT_SETTINGS: ProjectSettings = {
 	// No per-project cap: the board-wide runner cap is the one limit by default.
 	maxParallel: null,
@@ -193,7 +220,8 @@ const TASKS_DDL = `CREATE TABLE IF NOT EXISTS tasks (
   update_ids TEXT NOT NULL DEFAULT '[]',
   update_merge_approved INTEGER NOT NULL DEFAULT 0,
   revision INTEGER NOT NULL DEFAULT 1,
-  insertion_ordinal INTEGER
+  insertion_ordinal INTEGER,
+  hold_kind TEXT
 )`;
 /** The pr_review_runs table DDL, kept separate so the shape migration below reuses the exact shape. */
 const PR_REVIEW_RUNS_DDL = `CREATE TABLE IF NOT EXISTS pr_review_runs (
@@ -455,6 +483,7 @@ interface TaskRow {
 	hold_role: string | null;
 	resume_after: number | null;
 	resume_when_done: string | null;
+	hold_kind: string | null;
 	proposal_summary: string | null;
 	production_check: string | null;
 	production_check_state: string | null;
@@ -804,6 +833,7 @@ function toListedTask(
 		holdRole: r.hold_role,
 		resumeAfter: r.resume_after,
 		resumeWhenDone: r.resume_when_done,
+		holdKind: r.hold_kind,
 		proposalSummary: parseProposalSummary(r.proposal_summary),
 		retroBatch: parseRetroBatch(r.retro_batch),
 		findingsCheckedAt: r.findings_checked_at,
@@ -1372,6 +1402,7 @@ const TASK_COLUMNS: Record<keyof TaskPatch, string> = {
 	holdRole: "hold_role",
 	resumeAfter: "resume_after",
 	resumeWhenDone: "resume_when_done",
+	holdKind: "hold_kind",
 	proposalSummary: "proposal_summary",
 	retroBatch: "retro_batch",
 	findingsCheckedAt: "findings_checked_at",
@@ -2874,6 +2905,19 @@ export class ProjectStore {
 					cols,
 					"resume_when_done",
 					"ALTER TABLE tasks ADD COLUMN resume_when_done TEXT",
+				);
+				// OTTR-1387: which hold kind holds the card ('gate-slot' = the host gate-slot
+				// queue, docs/specs/full-suite-slot.md; null = a legacy usage, provider, or VM
+				// hold). Nullable TEXT, so plain ADD COLUMN converges. Also lives in TASKS_DDL
+				// (fresh databases get it from the CREATE TABLE), and its ALTER runs after both
+				// CHECK rebuilds like hold_role above: a rebuild recreates the table from
+				// TASKS_DDL, which already carries the column, so the refreshed cols list never
+				// re-runs the ALTER (revision-column precedent).
+				await ProjectStore.addColumn(
+					db,
+					cols,
+					"hold_kind",
+					"ALTER TABLE tasks ADD COLUMN hold_kind TEXT",
 				);
 				await ProjectStore.addColumn(
 					db,

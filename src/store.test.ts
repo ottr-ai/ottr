@@ -23,6 +23,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StoreLockedError } from "./dblock.ts";
+import { GlobalStore } from "./globalStore.ts";
 import {
 	ARCH_REVIEW_MARKER,
 	RETRO_MARKER,
@@ -43,6 +44,7 @@ import {
 import { prConflictReason } from "./supervisor.ts";
 import { deploymentQuestionRecovery } from "./test/deploymentQuestions.ts";
 import { leadOutcomeCases } from "./test/leadOutcomeCases.ts";
+import fc from "./test/properties.ts";
 import { type StoreChildHandle, spawnStoreChild } from "./test/storeChild.ts";
 import {
 	answeredCard,
@@ -839,6 +841,556 @@ describe("revision (optimistic locking)", () => {
 		expect(((await reopened.getTask("seed1")) as Task).revision).toBe(2);
 		await reopened.close();
 	});
+});
+
+/** One fresh tracker.db per property run: the runs must not share queue state. */
+let propertyRuns = 0;
+
+describe("gate slot store (OTTR-1387)", () => {
+	test("three cards acquire the gate slot at once and serialize in request order", async () => {
+		const global = await GlobalStore.open(join(root, "gate-slot-sequence"));
+		try {
+			const t = 1_000_000_000_000;
+			// The queue serializes the burst in call order, so the outcomes are exact:
+			// one holder, the others queued at their line positions. The store layer
+			// answers granted/queued only — needs_you is a turn outcome the classifier
+			// layer derives, never a store answer.
+			const results = await Promise.all([
+				global.gateSlotAcquire({
+					project: "p-alpha",
+					task: "t-1",
+					turn: 101,
+					class: "suite",
+					now: t,
+				}),
+				global.gateSlotAcquire({
+					project: "p-beta",
+					task: "t-2",
+					turn: 102,
+					class: "mutation",
+					now: t + 1,
+				}),
+				global.gateSlotAcquire({
+					project: "p-gamma",
+					task: "t-3",
+					turn: 103,
+					class: "suite",
+					now: t + 2,
+				}),
+			]);
+			expect(results).toEqual([
+				{ status: "granted" },
+				{ status: "queued", position: 2 },
+				{ status: "queued", position: 3 },
+			]);
+			// Regression: turn ids are per-project autoincrements (every card's first
+			// turn is 1), so only the full (project, task, turn) triple re-acquires.
+			// Another project's card carrying the holder's turn number queues instead
+			// of stealing the grant, and the holder row stays.
+			expect(
+				await global.gateSlotAcquire({
+					project: "p-zeta",
+					task: "t-9",
+					turn: 101,
+					class: "mutation",
+					now: t + 3,
+				}),
+			).toEqual({ status: "queued", position: 4 });
+			expect((await global.gateSlotView()).holder).toEqual({
+				project: "p-alpha",
+				task: "t-1",
+				turn: 101,
+				class: "suite",
+				acquiredAt: t,
+			});
+			await global.gateSlotDropTask("p-zeta", "t-9");
+			let view = await global.gateSlotView();
+			expect(view.holder).toEqual({
+				project: "p-alpha",
+				task: "t-1",
+				turn: 101,
+				class: "suite",
+				acquiredAt: t,
+			});
+			expect(view.queue).toEqual([
+				{
+					slotId: "host",
+					project: "p-beta",
+					task: "t-2",
+					turn: 102,
+					class: "mutation",
+					mode: "poll",
+					requestedAt: t + 1,
+					claimedAt: null,
+				},
+				{
+					slotId: "host",
+					project: "p-gamma",
+					task: "t-3",
+					turn: 103,
+					class: "suite",
+					mode: "poll",
+					requestedAt: t + 2,
+					claimedAt: null,
+				},
+			]);
+			// Release hands the slot to the poll head: its row is deleted and becomes
+			// the holder with the row's own turn.
+			expect(
+				await global.gateSlotReleaseForTask("p-alpha", "t-1", t + 3),
+			).toEqual({ freed: true, nextQueue: null });
+			view = await global.gateSlotView();
+			expect(view.holder).toEqual({
+				project: "p-beta",
+				task: "t-2",
+				turn: 102,
+				class: "mutation",
+				acquiredAt: t + 3,
+			});
+			expect(view.queue).toEqual([
+				{
+					slotId: "host",
+					project: "p-gamma",
+					task: "t-3",
+					turn: 103,
+					class: "suite",
+					mode: "poll",
+					requestedAt: t + 2,
+					claimedAt: null,
+				},
+			]);
+			// A release by a non-holder changes nothing.
+			expect(
+				await global.gateSlotReleaseForTask("p-alpha", "t-1", t + 4),
+			).toEqual({ freed: false, nextQueue: null });
+			// The holding turn re-acquires idempotently. The next acquire while held
+			// queues behind the still-waiting t-3: holder is place 1, t-3 place 2,
+			// the new waiter place 3 (the deleted poll head no longer ranks).
+			expect(
+				await global.gateSlotAcquire({
+					project: "p-beta",
+					task: "t-2",
+					turn: 102,
+					class: "mutation",
+					now: t + 5,
+				}),
+			).toEqual({ status: "granted" });
+			expect(
+				await global.gateSlotAcquire({
+					project: "p-beta",
+					task: "t-2b",
+					turn: 105,
+					class: "suite",
+					now: t + 6,
+				}),
+			).toEqual({ status: "queued", position: 3 });
+			// The board-queue fallback: the stamp marks the row mode "queue" and keeps
+			// the oldest requestedAt and the original turn of a row that already waits.
+			await global.gateSlotQueueStamp({
+				project: "p-delta",
+				task: "t-4",
+				turn: 106,
+				class: "suite",
+				now: t + 7,
+			});
+			await global.gateSlotQueueStamp({
+				project: "p-beta",
+				task: "t-2b",
+				turn: 999,
+				class: "mutation",
+				now: t + 8,
+			});
+			view = await global.gateSlotView();
+			expect(view.queue).toEqual([
+				{
+					slotId: "host",
+					project: "p-gamma",
+					task: "t-3",
+					turn: 103,
+					class: "suite",
+					mode: "poll",
+					requestedAt: t + 2,
+					claimedAt: null,
+				},
+				{
+					slotId: "host",
+					project: "p-beta",
+					task: "t-2b",
+					turn: 105,
+					class: "mutation",
+					mode: "queue",
+					requestedAt: t + 6,
+					claimedAt: null,
+				},
+				{
+					slotId: "host",
+					project: "p-delta",
+					task: "t-4",
+					turn: 106,
+					class: "suite",
+					mode: "queue",
+					requestedAt: t + 7,
+					claimedAt: null,
+				},
+			]);
+			// Release hands the slot to the next poll head in request order.
+			expect(
+				await global.gateSlotReleaseForTask("p-beta", "t-2", t + 9),
+			).toEqual({ freed: true, nextQueue: null });
+			view = await global.gateSlotView();
+			expect(view.holder).toEqual({
+				project: "p-gamma",
+				task: "t-3",
+				turn: 103,
+				class: "suite",
+				acquiredAt: t + 9,
+			});
+			// A queue-mode head keeps its row and takes a claim when the slot frees;
+			// the scheduler then starts it and its first acquire grants.
+			expect(
+				await global.gateSlotReleaseForTask("p-gamma", "t-3", t + 10),
+			).toEqual({
+				freed: true,
+				nextQueue: { project: "p-beta", task: "t-2b" },
+			});
+			view = await global.gateSlotView();
+			expect(view.holder).toBeNull();
+			expect(view.queue[0]).toEqual({
+				slotId: "host",
+				project: "p-beta",
+				task: "t-2b",
+				turn: 105,
+				class: "mutation",
+				mode: "queue",
+				requestedAt: t + 6,
+				claimedAt: t + 10,
+			});
+			// The claimed head grants a restarted card immediately: the requester is
+			// the queue head with a claim and no holder holds the slot.
+			expect(
+				await global.gateSlotAcquire({
+					project: "p-beta",
+					task: "t-2b",
+					turn: 110,
+					class: "mutation",
+					now: t + 11,
+				}),
+			).toEqual({ status: "granted" });
+			view = await global.gateSlotView();
+			expect(view.holder).toEqual({
+				project: "p-beta",
+				task: "t-2b",
+				turn: 110,
+				class: "mutation",
+				acquiredAt: t + 11,
+			});
+			// Claim expiry: a fresh claim survives the sweep, an old one unclaims.
+			expect(await global.gateSlotClaimExpire(t + 12, 600_000)).toEqual([]);
+			expect(
+				await global.gateSlotReleaseForTask("p-beta", "t-2b", t + 13),
+			).toEqual({
+				freed: true,
+				nextQueue: { project: "p-delta", task: "t-4" },
+			});
+			expect(await global.gateSlotClaimExpire(t + 13, 600_000)).toEqual([]);
+			expect(
+				await global.gateSlotClaimExpire(t + 13 + 600_001, 600_000),
+			).toEqual(["p-delta/t-4"]);
+			expect((await global.gateSlotView()).queue[0]?.claimedAt).toBeNull();
+			// Drop removes every queue row of the task.
+			await global.gateSlotDropTask("p-delta", "t-4");
+			expect(await global.gateSlotView()).toEqual({ holder: null, queue: [] });
+		} finally {
+			await global.close();
+		}
+	}, 30_000);
+
+	test("an old-schema tasks.db without hold_kind converges on open and keeps writing revisions", async () => {
+		const dir = join(root, "hold-kind-migration");
+		// A fresh store writes the current shape; dropping the new column plays a
+		// database created before hold_kind existed (mirrors the revision fixture).
+		const reference = await open(dir);
+		const seeded = await reference.createTask("seeded");
+		await reference.close();
+		const legacy = new Database(join(reference.serverDir, "tasks.db"));
+		legacy.exec("ALTER TABLE tasks DROP COLUMN hold_kind");
+		legacy.close();
+		const store = await open(dir);
+		// The seeded row survives and reads the default null (a legacy hold).
+		expect((await store.getTask(seeded.id))?.holdKind).toBeNull();
+		// The first guarded write still moves the revision.
+		const result = await store.updateTaskIfCurrent(
+			seeded.id,
+			{ prompt: "edited" },
+			1,
+		);
+		expect(result.ok).toBe(true);
+		expect(result.task.revision).toBe(2);
+		// The patch builder binds the new column and the row mapping reads it back.
+		await store.updateTask(seeded.id, { holdKind: "gate-slot" });
+		expect((await store.getTask(seeded.id))?.holdKind).toBe("gate-slot");
+		await store.close();
+		// Convergence is done: the next open neither re-adds nor loses the column.
+		const reopened = await open(dir);
+		expect((await reopened.getTask(seeded.id))?.holdKind).toBe("gate-slot");
+		await reopened.close(); // the raw read below needs the exclusive lock released
+		const raw = new Database(join(reopened.serverDir, "tasks.db"));
+		const columns = raw
+			.query<{ name: string }, []>("PRAGMA table_info(tasks)")
+			.all()
+			.map((column) => column.name);
+		raw.close();
+		expect(columns.filter((name) => name === "hold_kind")).toEqual([
+			"hold_kind",
+		]);
+	}, 60_000);
+
+	test("arbitrary acquire, stamp, release, expire, and drop interleaves keep FIFO, one holder, and contiguous positions", async () => {
+		// The model mirrors the store's pinned contract exactly and is the oracle:
+		// the store view must equal the model after every command (fixed seed and
+		// runs come from src/test/properties.ts).
+		interface ModelRow {
+			slotId: "host";
+			project: string;
+			task: string;
+			turn: number;
+			class: "suite" | "mutation";
+			mode: "poll" | "queue";
+			requestedAt: number;
+			claimedAt: number | null;
+		}
+		const tasks = ["t-0", "t-1", "t-2", "t-3"];
+		const projects = ["p-0", "p-1", "p-2", "p-3"];
+		const commandArb = fc.oneof(
+			fc.record({
+				op: fc.constant("acquire"),
+				task: fc.nat(3),
+				kind: fc.constantFrom("suite", "mutation"),
+				at: fc.nat(20),
+			}),
+			fc.record({
+				op: fc.constant("stamp"),
+				task: fc.nat(3),
+				kind: fc.constantFrom("suite", "mutation"),
+				at: fc.nat(20),
+			}),
+			fc.record({
+				op: fc.constant("release"),
+				task: fc.nat(3),
+				at: fc.nat(20),
+			}),
+			fc.record({ op: fc.constant("expire"), at: fc.nat(20) }),
+			fc.record({ op: fc.constant("drop"), task: fc.nat(3) }),
+		);
+		await fc.assert(
+			fc.asyncProperty(
+				fc.array(commandArb, { maxLength: 40 }),
+				async (commands) => {
+					const runDir = join(root, `gate-slot-property-${propertyRuns++}`);
+					const global = await GlobalStore.open(runDir);
+					const base = 2_000_000_000_000;
+					const maxAge = 5_000;
+					let holder: {
+						project: string;
+						task: string;
+						turn: number;
+						class: "suite" | "mutation";
+						acquiredAt: number;
+					} | null = null;
+					let queue: ModelRow[] = [];
+					const attempts = [0, 0, 0, 0];
+					const at = (command: { at: number }): number =>
+						base + command.at * 1000;
+					try {
+						for (const command of commands) {
+							const index = "task" in command ? command.task : 0;
+							const project = projects[index]!;
+							const task = tasks[index]!;
+							switch (command.op) {
+								case "acquire":
+								case "stamp": {
+									attempts[index] = (attempts[index] ?? 0) + 1;
+									const turn = 100 + attempts[index]!;
+									const now = at(command);
+									let status: "granted" | "queued" | undefined;
+									let position = 0;
+									if (command.op === "acquire") {
+										const mine = queue.find(
+											(row) => row.project === project && row.task === task,
+										);
+										const head = queue[0];
+										const ownClaimedHead =
+											head !== undefined &&
+											head.project === project &&
+											head.task === task &&
+											head.claimedAt !== null;
+										if (
+											holder !== null &&
+											holder.project === project &&
+											holder.task === task &&
+											holder.turn === turn
+										) {
+											status = "granted";
+										} else if (
+											holder === null &&
+											(head === undefined || ownClaimedHead)
+										) {
+											queue = queue.filter(
+												(row) =>
+													!(row.project === project && row.task === task),
+											);
+											holder = {
+												project,
+												task,
+												turn,
+												class: command.kind,
+												acquiredAt: now,
+											};
+											status = "granted";
+										} else {
+											if (mine === undefined)
+												queue.push({
+													slotId: "host",
+													project,
+													task,
+													turn,
+													class: command.kind,
+													mode: "poll",
+													requestedAt: now,
+													claimedAt: null,
+												});
+											else {
+												mine.mode = "poll";
+												mine.class = command.kind;
+												mine.claimedAt = null;
+											}
+											queue.sort(
+												(a, b) =>
+													a.requestedAt - b.requestedAt ||
+													(a.task < b.task ? -1 : 1),
+											);
+											position =
+												queue.findIndex((row) => row.task === task) + 1;
+											if (holder !== null) position += 1;
+											status = "queued";
+										}
+										const answer = await global.gateSlotAcquire({
+											project,
+											task,
+											turn,
+											class: command.kind,
+											now,
+										});
+										expect(answer).toEqual(
+											status === "granted"
+												? { status: "granted" }
+												: { status: "queued", position },
+										);
+									} else {
+										const mine = queue.find(
+											(row) => row.project === project && row.task === task,
+										);
+										if (mine === undefined)
+											queue.push({
+												slotId: "host",
+												project,
+												task,
+												turn,
+												class: command.kind,
+												mode: "queue",
+												requestedAt: now,
+												claimedAt: null,
+											});
+										else {
+											mine.mode = "queue";
+											mine.class = command.kind;
+										}
+										queue.sort(
+											(a, b) =>
+												a.requestedAt - b.requestedAt ||
+												(a.task < b.task ? -1 : 1),
+										);
+										await global.gateSlotQueueStamp({
+											project,
+											task,
+											turn,
+											class: command.kind,
+											now,
+										});
+									}
+									break;
+								}
+								case "release": {
+									const now = at(command);
+									let freed = false;
+									let nextQueue: { project: string; task: string } | null =
+										null;
+									if (
+										holder !== null &&
+										holder.project === project &&
+										holder.task === task
+									) {
+										freed = true;
+										holder = null;
+										const head = queue[0];
+										if (head !== undefined) {
+											if (head.mode === "queue") {
+												head.claimedAt = now;
+												nextQueue = { project: head.project, task: head.task };
+											} else {
+												queue = queue.slice(1);
+												holder = {
+													project: head.project,
+													task: head.task,
+													turn: head.turn,
+													class: head.class,
+													acquiredAt: now,
+												};
+											}
+										}
+									}
+									expect(
+										await global.gateSlotReleaseForTask(project, task, now),
+									).toEqual({ freed, nextQueue });
+									break;
+								}
+								case "expire": {
+									const cutoff = at(command) - maxAge;
+									const stale = queue.filter(
+										(row) => row.claimedAt !== null && row.claimedAt < cutoff,
+									);
+									for (const row of stale) row.claimedAt = null;
+									// The sweep's answer is a set: its SELECT has no ORDER BY, so
+									// both sides sort before the comparison.
+									const answer = await global.gateSlotClaimExpire(
+										at(command),
+										maxAge,
+									);
+									expect([...answer].sort()).toEqual(
+										stale.map((row) => `${row.project}/${row.task}`).sort(),
+									);
+									break;
+								}
+								case "drop": {
+									queue = queue.filter(
+										(row) => !(row.project === project && row.task === task),
+									);
+									await global.gateSlotDropTask(project, task);
+									break;
+								}
+							}
+							// Full-state oracle: one holder at most, the queue exactly the
+							// requestedAt-sorted model (FIFO), so positions stay contiguous.
+							expect(await global.gateSlotView()).toEqual({ holder, queue });
+						}
+					} finally {
+						await global.close();
+						rmSync(runDir, { recursive: true, force: true });
+					}
+				},
+			),
+		);
+	}, 120_000);
 });
 
 describe("deriveTitle", () => {

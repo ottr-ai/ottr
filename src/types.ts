@@ -775,6 +775,11 @@ export interface Task {
 	resumeAfter: number | null;
 	/** Tracked card id whose done state releases this park; null = none. */
 	resumeWhenDone: string | null;
+	/** OTTR-1387: which hold kind holds the queued card. "gate-slot" = the host gate-slot
+	 * queue (docs/specs/full-suite-slot.md); null = a legacy usage, provider, or VM hold.
+	 * The usage-hold and provider-hold passes leave gate-slot holds alone; the release
+	 * that frees the slot clears it. Store column hold_kind. */
+	holdKind: string | null;
 	/** Manual triage rank; null = unrated. Overview triage sorts P0 first, unrated last. */
 	priority: Priority | null;
 	/** Close-candidate nomination: the reason this card is a duplicate, superseded, or drifted; null = not nominated. */

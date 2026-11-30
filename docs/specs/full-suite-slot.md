@@ -1,0 +1,368 @@
+# One heavy-gate slot per host (OTTR-1387)
+
+Spec status: draft for implementation on this card. The measured table fills in
+during this card's verification runs.
+
+## Why
+
+On 2026-11-30 six ottr cards parked `needs_you` within the same window, each
+naming the others' suites ("Suites still run for OTTR-1369, OTTR-1362, and
+OTTR-1353", "two sibling bun test suites are running right now"). Each turn
+followed the AGENTS.md load rule: check `uptime` and `pgrep`, defer the full
+suite while a sibling runs, bound the deferral to two checks ten minutes apart,
+then stop. With more than two heavy cards on one host, every card sees the
+others and all of them stop. A mutation gate of another project (ALAT-260) held
+the load at 11 to 27 for hours, so "quiet" never came. The same class cost
+OTTR-1360 a day: the operator had to stop ALAT-260 by hand so a suite could
+run. The operator then ran the six cards in series by hand, watching a process
+list.
+
+The board already owns the host: it dispatches every turn, knows every run, and
+holds the merge slots and the microVM pool. The heavy-gate slot belongs there,
+next to them.
+
+## Terms
+
+- Heavy gate: the full `bun test` suite, and every Stryker mutation run
+  (`bun run test:mutation`, `bun run test:mutation:delta`). `bun run check`,
+  `tsc`, `biome`, and the focused test files of a normal turn are not heavy
+  gates.
+- Gate slot: one per board host. The board server owns it. It is global across
+  projects, because the workers of every project share the host's CPU, memory,
+  and temp disk. A second worker host is out of scope; the store keeps a `host`
+  column so a later board can key slots by host.
+- Holder: the (project, task, turn) triple that acquired the slot and has not
+  released it.
+- Waiter: a card that waits for the slot. Two wait shapes:
+  - live poll: the card's turn is running and its `gate_slot` tool call
+    long-polls the server inside a bounded request;
+  - board queue: the turn's wait budget is spent, the card is queued with a
+    hold, and no live turn waits.
+
+## Decision: one slot, both classes, FIFO
+
+The suite and the mutation runs share one slot per host; the measured numbers
+and the class rationale are in "Measured numbers" and "Class decision" below.
+The rule is mutual exclusion: while any heavy gate holds the slot, every other
+heavy-gate acquire waits, in first-requested order, regardless of class. One
+shared slot makes the AGENTS.md deferral rule automatic and FIFO-fair.
+
+## Behavior
+
+### Who calls the slot tool
+
+Every turn that runs a heavy gate: a work turn before its step-3 suite, a merge
+turn before its re-run gates, a review or release turn before its suite and
+mutation gate. The call wraps the turn's heavy gates: acquire before the first
+one, release after the last one. The turn settle releases the slot anyway, so a
+skipped explicit release cannot leak the slot.
+
+### The turn-side tool
+
+A tracker extension tool, `gate_slot`, next to `create_task` and `sandbox_run`
+in `extension/tracker.ts`. It works on worker turns, microVM turns, and local
+turns, because it rides the same board HTTP channel those tools use. The
+request carries the turn's `x-run-token`; the server resolves the project,
+card, and turn from that token grant (`runTokens.issue({project, taskId})` at
+claim time), never from client-named fields.
+
+```
+gate_slot { action: "acquire", class: "suite" | "mutation", budgetSeconds?: 2400, waitSeconds?: 600 }
+gate_slot { action: "release" }
+gate_slot { action: "status" }
+```
+
+- `acquire`: the tool loops over `POST /api/gate-slot/acquire`; one request
+  long-polls at most `waitSeconds` (default 600). On `granted` the tool
+  returns `gate slot granted (class <class>)`. On `queued` it returns the
+  position as its progress text and loops, never with an unbounded call. When
+  the total wait crosses `budgetSeconds` (default 2400) without a grant, the
+  tool POSTs `POST /api/gate-slot/queue` (stamps the board-queue hold,
+  idempotent) and returns the marker text `GATE_SLOT_WAIT position=<n>` with a
+  note that the card is queued and must end the turn with that marker as its
+  `needs_you` reason.
+- Each loop returns one progress line, so a waiting turn never looks idle to
+  the supervisor's stale pass (30-minute idle threshold; 600-second requests
+  stay far below it). A normal turn has no wall-clock kill; the loop's own
+  budget is the only bound.
+- `release`: idempotent `POST /api/gate-slot/release`. Returns the freed or
+  not-holder state; the turn settle releases the slot anyway, so a skipped
+  release cannot leak the slot.
+- `status`: returns the holder and the queue, for logs.
+
+The turn that receives `GATE_SLOT_WAIT` reports `needs_you` with that marker
+line as the reason text. The classifier maps that outcome to a queued card
+(below). The turn does not ask a question.
+
+### Server routes
+
+- `POST /api/gate-slot/acquire` — body `{class, waitMs}`; the run-token grant
+  supplies project, task, and turn. Answers `{status:"granted"}` at once or
+  after a wake; answers `{status:"queued", position}` when `waitMs` elapsed
+  without a grant. The waiter row is written before the wait, so a client that
+  dies mid-wait keeps its place.
+- `POST /api/gate-slot/queue` — body `{class}`. Stamps the board-queue hold and
+  upserts the waiter row. Idempotent.
+- `POST /api/gate-slot/release` — no body fields; the grant's turn is the
+  caller. Frees the slot when the caller's turn is the holder; then runs the
+  grant step. Idempotent.
+- `GET /api/gate-slot` — `{holder, queue}` for logs and the card drawer.
+
+Turn identity and authentication ride the per-run token wall the sandbox and
+sync-gate routes already use: `deps.runTokens.check(req.headers.get("x-run-token"))`
+returns the `{project, taskId}` grant, and the route rejects requests without a
+valid grant (401/403 like the sibling routes).
+
+### Grant and queue order
+
+Waiters are ordered by their oldest `requested_at` per (project, task). One
+card per freed slot.
+
+Acquire grants only when the slot is free and the requester is the queue head:
+either no waiter rows exist, or the requester's own row is the oldest and
+carries a fresh claim. This closes the jump-in window between a release and the
+started card's first acquire.
+
+Release runs one transaction, then wakes:
+
+1. Free the slot.
+2. Take the head waiter row.
+3. A live-poll waiter: remove its row, wake its request with `granted`, set the
+   holder to it.
+4. A board-queue waiter (no live request): keep its row with a claim stamp,
+   clear its hold, and let the scheduler start it; its first acquire then
+   grants immediately.
+5. No waiter: done, the slot stays free.
+
+### The board-queue fallback never parks
+
+- Classifier rule (between `approvalRefusedRule` and `askedRule` in
+  `CLASSIFY_RULES`, src/runner.ts): a `needs_you` outcome whose reason
+  starts with the `GATE_SLOT_WAIT` marker maps to base stage + `queued`, a
+  stamped hold (`hold_kind = 'gate-slot'`, `holdUntil` refreshed by the tick
+  while the unclaimed row exists), and the reason `waiting for the host gate
+  slot (position N)`. No question, no `asked` field. The card renders through
+  the existing queued-card hold display.
+- `pickRunnable` keeps its existing `holdUntil` check; no new scheduler rule.
+- `releaseUsageHolds` and the provider-hold paths ignore rows whose
+  `hold_kind` is `'gate-slot'`.
+- When the slot frees, the release clears the head held card's hold; the next
+  scheduler tick starts it; its first acquire grants.
+
+### Death, end, restart
+
+- The settle of the holder's turn releases the slot, for every outcome and
+  every turn kind (work, merge, review, release): the hook joins
+  `settleTurnRun` (src/turn.ts), which every turn end passes through.
+- The lost-run sweep frees the slot of a holder whose turn is dead:
+  `sweepLostTurns` detects the dead run and `settleLostTurn` settles it; the
+  release joins the settle. Boot recovery (`recoverRestarted`) frees holders
+  whose turn is not live, before the first schedule.
+- Cancelling the holder's card releases the slot (the cancel route).
+- A waiter whose turn dies keeps its queue row and its place (oldest
+  `requested_at`); when its card restarts and acquires again, the row is
+  claimed in its turn.
+- A claim older than 10 minutes whose card is not preparing or running is
+  dropped by the minute supervisor pass; the card keeps waiting with its
+  original place.
+- Loop bound: a card that reaches the board-queue fallback three times in a
+  row (its `hold_attempts` count under `hold_kind='gate-slot'` grows each
+  time, cleared by any turn that ends another way) parks `needs_you` with the
+  holder named in the reason. A slot that never frees after three restarts is
+  a jam an operator must see; the stale-turn supervisor owns a merely hung
+  holder turn before that.
+
+## Store
+
+The slot lives in the global store (SQLite `.tasks/tracker.db`, the
+`GlobalStore`; the PostgreSQL global schema), because the slot is per host
+across projects. The PostgreSQL global side gains one ordered migration step in
+the global migration list; the SQLite side gains the tables in the global DDL
+with an ordered convergence check, the same pattern the project store uses.
+The parity comparator excludes `learnings`, `sqlite_sequence`,
+`project_registry`, and `schema_migrations`; the two new tables exist on both
+sides, so the comparison stays green.
+
+```sql
+CREATE TABLE IF NOT EXISTS gate_slots (
+  id TEXT PRIMARY KEY,
+  holder_project TEXT, holder_task TEXT, holder_turn TEXT, holder_class TEXT,
+  acquired_at INTEGER, updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS gate_slot_queue (
+  slot_id TEXT NOT NULL, project TEXT NOT NULL, task_id TEXT NOT NULL,
+  turn_id TEXT, class TEXT NOT NULL,
+  requested_at INTEGER NOT NULL, claimed_at INTEGER,
+  PRIMARY KEY (slot_id, project, task_id)
+);
+```
+
+The project store gains one column, `tasks.hold_kind TEXT` (nullable): null is
+a legacy usage, provider, or VM hold; `'gate-slot'` is this spec's hold. Every
+application schema change ships both migration paths: the SQLite ordered
+convergence in the store open path, and one numbered PostgreSQL migration step
+that commits its DDL and schema-version record atomically. The fresh `CREATE
+TABLE` text gains the column and the two tables. The shared parity test that
+compares fresh SQLite and PostgreSQL table and column sets covers the new
+tables and column.
+
+## Measured numbers
+
+| measurement | value |
+| --- | --- |
+| suite alone, this tree and host | 970 s, 9192 pass / 0 fail (green gate run, 2026-11-30) |
+| suite beside one bounded mutation run | 915 s, 9192 pass / 0 fail, green — beside a delta-gate Stryker run with 12 test runners over 2371 mutants |
+| run-to-run variance | about 6% (970 s vs 915 s across the two runs above) |
+| full mutation run (record) | 3–4.5 h per release review (OTTR-213/314/345) |
+| Stryker memory (record) | 12 slots ≈ 4222 MiB; one slot ≈ 300 MiB |
+| ALAT-260 mutation run on this host | load 11–27 for hours (2026-11-30) |
+
+The delta-gate mutation run itself crashed in both attempts (dry run:
+`server.sweepSeen.test.ts:75` SQLITE_CANTOPEN on the sandbox's tracker.db,
+exit 2). The identical fault reproduces solo on a clean origin/main checkout
+(154 s to failure), so it is base-inherited and not this card's change; it is
+filed as its own card (OTTR-1399). The suite's own numbers above stand: 9192
+tests, green in both runs.
+
+## Class decision (with the numbers)
+
+One bounded mutation run beside the suite did not measurably slow the suite
+(915 s beside versus 970 s alone, inside the 6% variance band), but one bounded
+run is not the class the slot exists for: a full mutation run holds 12 test
+runners for 3 to 4.5 hours, held this host at load 11 to 27 for hours
+(ALAT-260), and costs about 300 MiB per Stryker slot. Mutual exclusion on one
+shared slot stays the rule: the suite is timing-sensitive (OTTR-1029 measured
+4.4x slowdown from tmp contention alone), the recorded sharing failures
+(OTTR-1360, the six parked cards) are all full-run magnitude, and one FIFO
+queue needs no second tuning knob. Both classes take the same slot, FIFO by
+request time.
+
+## Prompt wording (owner-approved 2026-11-30)
+
+`src/prompts.ts` carries two constants, `GATE_SLOT_RULE` and
+`GATE_SLOT_REVIEW_RULE`, inserted exactly as follows:
+
+- `workPrompt()` and the work branch of `replyPrompt()` get
+  `GATE_SLOT_RULE`: "Before a full \`bun test\` suite or a \`bun run
+  test:mutation*\` run, take the host gate slot with the \`gate_slot\` tracker
+  tool: acquire before the run, release after it. When it returns
+  \`GATE_SLOT_WAIT\`, end the turn and put that marker line as the whole
+  \`needs_you\` reason text, with no question: the board queues the card and
+  restarts it when the slot frees."
+- `reviewBody()` (both the review and the release kind) gets
+  `GATE_SLOT_REVIEW_RULE` after the architecture sentence: "The full suite and
+  any \`bun run test:mutation*\` run take the host gate slot with the
+  \`gate_slot\` tool: acquire before the run, release after it; on
+  \`GATE_SLOT_WAIT\` end the turn with that marker as the needs_you reason
+  (the board queues the card)."
+
+The turn-facing rule text also lives in the ottr AGENTS.md (agent-data card
+AGEN-230, filed from this turn). Draft for the agent-data step-3 bullet:
+
+> Before a heavy gate (the full `bun test` suite, or any `bun run
+> test:mutation*`), take the host gate slot with the tracker tool:
+> `gate_slot { action: "acquire", class: "suite" }` (class `"mutation"` for
+> mutation runs). While it reports queue positions, keep waiting; it never
+> runs unbounded. When it returns `GATE_SLOT_WAIT position=<n>`, end the
+> turn: report `needs_you` with that marker line as the reason text and no
+> question — the board queues the card and restarts it when the slot frees.
+> After the turn's last heavy gate, call
+> `gate_slot { action: "release" }`. The turn settle releases the slot even
+> without the release call.
+
+`src/prompts.ts` wording: decided and landed as above (the owner approved the
+work + reply + review/release insertions on 2026-11-30; hard stop 3 is
+satisfied).
+
+## Acceptance
+
+1. Sequence test with the real store that fails before the change: three cards
+   ask for the slot at once; the grants serialize one after another in request
+   order; no card ends in `needs_you`.
+2. A test that a dead turn frees the slot: the holder's turn dies through the
+   real lost-run sweep; the slot frees and the head waiter proceeds.
+3. Queue-mode end-to-end: a budget-exhausted turn ends with the marker
+   outcome; the card lands `queued` with a `gate-slot` hold, never
+   `needs_you`; the slot frees; the hold clears; the scheduler starts the
+   card; its acquire grants.
+4. Sequence tests for the new state on every existing path that acts on it:
+   settle of the holder releases; cancel of the holder releases; boot with a
+   dead holder frees; a stale claim is reaped; `releaseUsageHolds` leaves
+   `gate-slot` holds alone; a second acquire while the slot is held is denied
+   and queued (fault drill, the guard observed red).
+5. Interleaving census: concurrent acquires serialize; release races a death;
+   cancel races an acquire; two board-queue cards keep FIFO order; a claimed
+   head that never starts lets the next waiter pass after the claim expires.
+6. Migration parity: fresh SQLite and fresh PostgreSQL stores expose the same
+   application table and column sets, including the two new tables and
+   `tasks.hold_kind`.
+7. The ready report names the measured suite times.
+
+## Non-goals
+
+- Faster tests; a second worker host; cross-host slot federation.
+- Changing what the gates run, or any threshold or mutate set.
+- Removing the per-worker Stryker lock (it stays; the slot sits above it).
+- UI work: the hold reason renders through the existing queued-card reason.
+- Provider quota handling (usage holds) — unchanged.
+
+## Alternatives considered
+
+- Per-project slots (each project's own store): rejected — ALAT-260 versus
+  OTTR-1360 is exactly the cross-project case; per-project slots would not
+  have prevented it.
+- A host file lock, like the Stryker lock: rejected — FIFO fairness, the board
+  queue, death detection, and board visibility all need the server; worker
+  sandboxes do not share one host tmp dir.
+- Two slots, one per class: rejected by the numbers above — the suite is
+  timing-sensitive, and sharing the host with a Stryker run is the recorded
+  failure.
+- Mutation runs bypass the slot: rejected — they are the heaviest host load;
+  today's AGENTS.md rule already defers suites while they run. The slot turns
+  that manual rule into an automatic queue.
+- A new omp harness tool: rejected — ottr does not own the omp tool set; the
+  board owns the routes and the repo CLI.
+
+## Risks
+
+- A turn that dies while polling (budget kill, OOM) takes today's death path
+  and parks. The acquire budget must fit the turn's remaining wall clock; the
+  agent-data card says how to size it. Residual: a crashed waiter parks, the
+  same as any crashed turn today.
+- The queue is advisory to the agent layer: a turn that skips the tool runs
+  its gate without the slot, as today. The AGENTS.md change and the prompts
+  pointer are the enforcement; the slot cannot physically stop a `bun test`
+  process.
+- The grant path trusts the board's own turn liveness reads; a worker whose
+  run entry is missing frees the slot at boot, which can double-grant after an
+  unclean restart where a suite survives its run entry. Accepted: the same
+  window exists for every lost-run recovery today, and the gates themselves
+  detect flaky timing failures.
+
+## Detailed Implementation Plan
+
+- `src/gateSlot.ts` (new): types, the `GATE_SLOT_WAIT` marker constant, and the
+  pure grant/queue/release decision helpers over store rows.
+- Global store (`src/store.ts`): the two tables in the global DDL and the
+  ordered convergence; transactional `gateSlotAcquire`, `gateSlotQueue`,
+  `gateSlotRelease`, `gateSlotStatus` methods; the PostgreSQL global migration
+  step in `src/postgresSchema.ts`; parity test update in
+  `src/postgresStore.test.ts`.
+- Project store: `tasks.hold_kind` in the DDL, `TaskRow`, `TaskPatch`, and the
+  additive column convergence; the PostgreSQL project migration step gains the
+  column.
+- `src/app.ts`: the four routes behind the run-token wall; the settle hook
+  (release on turn end); the cancel hook; boot reconciliation wiring.
+- `src/turn.ts`: `settleLostTurn` and the lost sweep free a dead holder's
+  slot; the tick stamp pass refreshes `holdUntil` on unclaimed queue rows (next
+  to the VM hold stamp pass); the claim-reap in the minute pass; the mark-side
+  `hold_attempts` handling for the loop bound.
+- `src/runner.ts`: the `GATE_SLOT_WAIT` classify rule between
+  `approvalRefusedRule` and `askedRule`.
+- `extension/tracker.ts`: the `gate_slot` tool (acquire, release, status) with
+  its loop and the `x-run-token` channel.
+- Tests: `src/gateSlot.test.ts` (unit + property), store sequence tests,
+  route tests, classify test, `extension/tracker.test.ts` tool tests, parity
+  migration test.
+- Docs: this spec; README paragraph on the gate slot; the agent-data card for
+  the AGENTS.md rule.

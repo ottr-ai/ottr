@@ -21,6 +21,7 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 const imports = `
 import assert from "node:assert/strict";
+import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { ProjectStore } from ${JSON.stringify(new URL("./store.ts", import.meta.url).href)};
@@ -42,6 +43,51 @@ try {
   assert.deepEqual(await global.get('unicode'), { text: "O'Brien λ\n", flag: false, empty: null });
   await Promise.all(Array.from({ length: 8 }, () => global.update('counter', value => (value ?? 0) + 1)));
   assert.equal(await global.get('counter'), 8);
+  // OTTR-1387 gate slot: acquire, queue, claim, and release on the global store,
+  // the same sequence on both engines. Timestamps stay pinned, so the FIFO order
+  // and the positions are exact.
+  const gateNow = 4294967296130;
+  assert.deepEqual(await global.gateSlotAcquire({ project, task: 'z-first', turn: 51, class: 'suite', now: gateNow }), { status: 'granted' });
+  // A second acquire while held queues with position 2: the holder is first place.
+  assert.deepEqual(await global.gateSlotAcquire({ project, task: 'a-second', turn: 52, class: 'mutation', now: gateNow + 1 }), { status: 'queued', position: 2 });
+  assert.deepEqual(await global.gateSlotAcquire({ project: 'gate other', task: 'g-third', turn: 53, class: 'suite', now: gateNow + 2 }), { status: 'queued', position: 3 });
+  assert.deepEqual(await global.gateSlotView(), {
+    holder: { project, task: 'z-first', turn: 51, class: 'suite', acquiredAt: gateNow },
+    queue: [
+      { slotId: 'host', project, task: 'a-second', turn: 52, class: 'mutation', mode: 'poll', requestedAt: gateNow + 1, claimedAt: null },
+      { slotId: 'host', project: 'gate other', task: 'g-third', turn: 53, class: 'suite', mode: 'poll', requestedAt: gateNow + 2, claimedAt: null },
+    ],
+  });
+  // The holding turn re-acquires idempotently, without queueing again.
+  assert.deepEqual(await global.gateSlotAcquire({ project, task: 'z-first', turn: 51, class: 'suite', now: gateNow + 3 }), { status: 'granted' });
+  // Release hands the slot to the poll head in request order.
+  assert.deepEqual(await global.gateSlotReleaseForTask(project, 'z-first', gateNow + 4), { freed: true, nextQueue: null });
+  assert.deepEqual((await global.gateSlotView()).holder, { project, task: 'a-second', turn: 52, class: 'mutation', acquiredAt: gateNow + 4 });
+  // A non-holder release changes nothing.
+  assert.deepEqual(await global.gateSlotReleaseForTask(project, 'z-first', gateNow + 5), { freed: false, nextQueue: null });
+  // The board-queue fallback: the stamp keeps the oldest requestedAt and its original
+  // turn, and a queue-mode head keeps its row with a claim when the slot frees.
+  await global.gateSlotQueueStamp({ project, task: 'g-queued', turn: 54, class: 'suite', now: gateNow + 6 });
+  await global.gateSlotQueueStamp({ project: 'gate other', task: 'g-third', turn: 99, class: 'mutation', now: gateNow + 7 });
+  assert.deepEqual((await global.gateSlotView()).queue.map(row => [row.task, row.mode, row.requestedAt, row.turn, row.class]), [
+    ['g-third', 'queue', gateNow + 2, 53, 'mutation'],
+    ['g-queued', 'queue', gateNow + 6, 54, 'suite'],
+  ]);
+  assert.deepEqual(await global.gateSlotReleaseForTask(project, 'a-second', gateNow + 8), { freed: true, nextQueue: { project: 'gate other', task: 'g-third' } });
+  const claimedView = await global.gateSlotView();
+  assert.deepEqual(claimedView.holder, null);
+  assert.deepEqual(claimedView.queue.map(row => [row.task, row.mode, row.claimedAt]), [
+    ['g-third', 'queue', gateNow + 8],
+    ['g-queued', 'queue', null],
+  ]);
+  // Claim expiry: a fresh claim survives the sweep, an old one unclaims.
+  assert.deepEqual(await global.gateSlotClaimExpire(gateNow + 9, 600_000), []);
+  assert.deepEqual(await global.gateSlotClaimExpire(gateNow + 600_010, 600_000), ['gate other/g-third']);
+  assert.deepEqual((await global.gateSlotView()).queue[0].claimedAt, null);
+  // Drop removes every queue row of the task and leaves the slot free.
+  await global.gateSlotDropTask('gate other', 'g-third');
+  await global.gateSlotDropTask(project, 'g-queued');
+  assert.deepEqual(await global.gateSlotView(), { holder: null, queue: [] });
   await store.setSettings({ displayName: 'λ', maxParallel: 4, copyExtra: ["O'Brien"] });
   await store.setSettings({ displayName: 'changed' });
   assert.equal((await store.getSettings()).displayName, 'changed');
@@ -174,6 +220,30 @@ try {
   const indexRows = backend === 'postgres'
     ? (await store.db.query('SELECT i.indexname, i.indexdef FROM pg_catalog.pg_indexes i JOIN pg_catalog.pg_class c ON c.relname = i.indexname JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace AND n.nspname = i.schemaname LEFT JOIN pg_catalog.pg_constraint con ON con.conindid = c.oid WHERE i.schemaname = ? AND i.tablename = ? AND con.oid IS NULL ORDER BY i.indexname').all(store.db.schema, 'code_scan_alert')).map(row => ({ name: row.indexname, sql: row.indexdef }))
     : await store.db.query("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'code_scan_alert' AND sql IS NOT NULL ORDER BY name").all();
+  // The global schema rides the same parity comparison: kv and the two OTTR-1387
+  // gate slot tables must expose identical table and column names on both engines.
+  // SQLite holds tracker.db under its exclusive lock, so the snapshot goes through
+  // the public backupTo (VACUUM INTO) and the copy is read unlocked.
+  const globalSchemaRows = backend === 'postgres'
+    ? await (async () => {
+      const globalDb = await getPostgresDatabase('ottr_global');
+      try {
+        return await globalDb.query('SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = ? ORDER BY table_name, ordinal_position').all(globalDb.schema);
+      } finally { await globalDb.close(); }
+    })()
+    : await (async () => {
+      const snapshot = join(root, 'global-schema-snapshot.db');
+      await global.backupTo(snapshot);
+      const raw = new Database(snapshot);
+      try {
+        const tables = await raw.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all();
+        const rows = [];
+        for (const table of tables)
+          for (const column of await raw.query('PRAGMA table_info("' + table.name + '")').all())
+            rows.push({ table_name: table.name, column_name: column.name });
+        return rows;
+      } finally { raw.close(); }
+    })();
   if (backend === 'postgres') {
     const upgradeDb = await getPostgresDatabase(projectSchemaName('legacy migration upgrade'));
     try {
@@ -331,7 +401,7 @@ try {
   assert.equal(findingInsert.changes, 1);
   assert.ok(BigInt(findingInsert.lastInsertRowid) > 6001n);
   assert.equal((await importedDb.query("SELECT id FROM review_findings WHERE prompt = 'after imported finding'").get()).id, findingInsert.lastInsertRowid);
-  console.log(JSON.stringify({ schemaRows, indexRows, tasks: (await store.listTasks()).length }));
+  console.log(JSON.stringify({ schemaRows, indexRows, globalSchemaRows, tasks: (await store.listTasks()).length }));
 } finally {
   await store.close();
   await global.close();
@@ -349,6 +419,7 @@ interface SchemaRow {
 interface ScenarioResult {
 	schemaRows: SchemaRow[];
 	indexRows: { name: string; sql: string }[];
+	globalSchemaRows: { table_name: string; column_name: string }[];
 	tasks: number;
 }
 
@@ -433,7 +504,9 @@ async function runScenarios(
 	return JSON.parse(stdout) as ScenarioResult;
 }
 
-function schemaMap(rows: SchemaRow[]): ApplicationSchema {
+function schemaMap(
+	rows: readonly { table_name: string; column_name: string }[],
+): ApplicationSchema {
 	const result = new Map<string, string[]>();
 	for (const row of rows) {
 		const columns = result.get(row.table_name) ?? [];
@@ -492,6 +565,19 @@ describe("shared real-driver store behavior", () => {
 				const expected = schemaMap(sqlite.schemaRows);
 				const actual = schemaMap(postgres.schemaRows);
 				expect(applicationSchemaDifferences(expected, actual)).toEqual([]);
+				// OTTR-1387: the global schema rides the same name parity — kv plus the
+				// two gate slot tables on both engines (the comparator excludes the
+				// PostgreSQL-only registry and version tables).
+				const expectedGlobal = schemaMap(sqlite.globalSchemaRows);
+				const actualGlobal = schemaMap(postgres.globalSchemaRows);
+				expect(
+					applicationSchemaDifferences(expectedGlobal, actualGlobal),
+				).toEqual([]);
+				expect([...expectedGlobal.keys()].sort()).toEqual([
+					"gate_slot_queue",
+					"gate_slots",
+					"kv",
+				]);
 				for (const column of sqlite.schemaRows) {
 					if (
 						column.table_name === "learnings" ||

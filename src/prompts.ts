@@ -22,6 +22,15 @@ const WORK_OUTCOMES =
 const RELEASE_OUTCOMES =
 	"answered (summary is one line, details hold your findings and verification results; a blocker is a finding: name each blocker in the details and record it with propose_task like every finding — the board files the findings as cards and the release waits for those cards and your approval) or needs_you (only for a blocker no fix card can solve, for example a decision about the release scope or version; report the blocker and what should happen)";
 
+/** The per-host heavy-gate slot (OTTR-1387): full suites and mutation runs serialize on it, so
+ * turns never defer each other into needs_you parks over host load. Wording approved by the
+ * owner (work + reply + review/release prompts, 2026-11-30). */
+const GATE_SLOT_RULE =
+	"Before a full `bun test` suite or a `bun run test:mutation*` run, take the host gate slot with the `gate_slot` tracker tool: acquire before the run, release after it. When it returns `GATE_SLOT_WAIT`, end the turn and put that marker line as the whole `needs_you` reason text, with no question: the board queues the card and restarts it when the slot frees.";
+
+const GATE_SLOT_REVIEW_RULE =
+	"The full suite and any `bun run test:mutation*` run take the host gate slot with the `gate_slot` tool: acquire before the run, release after it; on `GATE_SLOT_WAIT` end the turn with that marker as the needs_you reason (the board queues the card).";
+
 const REVIEW_OUTCOMES =
 	"answered (summary is one line, details hold your findings and verification results) or needs_you (call ask with the blockers as questions and options first; then report the blockers and what should happen)";
 
@@ -72,6 +81,7 @@ In a fresh worktree, run the project's dependency install in locked/frozen mode 
 When a commit replaces an earlier commit's change instead of fixing it, reference the earlier commit with a \`Supersedes: <sha>\` body line. The release notes drop the named commit's bullet.
 Do not merge, push, tag or release: the tracker runs integration as a separate turn when this project's merge slot is free.
 To change another project, file a card there with create_task (project parameter) and, if this card must wait, pass its id in dependsOn; never edit or commit in another project's checkout.${o.syncGate === true ? `\n${SYNC_GATE_RULE}` : ""}
+${GATE_SLOT_RULE}
 If this task only researches a topic or answers a question — no code changes needed — do not implement: write the complete report as a markdown file named ${RESEARCH_REPORT} at the repository root of your worktree, do not commit it, do not create or modify any other file except image files you pass in report_outcome's shots field, and report answered (never ready: there is nothing to integrate). The tracker archives the report with the card and removes the worktree.
 If the report recommends steps to take, list them under a heading named exactly \`## Recommended steps\`. Leave that heading out when there is nothing to do.
 Other tasks in flight for this project:
@@ -197,7 +207,7 @@ ${RENAME}
 ${NO_DESTRUCTION}
 When you are done, call report_outcome before you finish: ${outcomes}.${
 		!o.release && o.kind === "work" ? `\n${README_RULE}` : ""
-	}${
+	}${!o.release && o.kind === "work" ? `\n${GATE_SLOT_RULE}` : ""}${
 		o.release
 			? ""
 			: `
@@ -327,6 +337,7 @@ ${
 		? `Run the project's full verification from AGENTS.md, with the delta mutation gate instead of the full mutation run: \`bun run test:mutation:delta\` over the last release tag, as AGENTS.md says. A surviving or uncovered mutant on a changed line is a finding, unless the gate report gives a reason it cannot change behavior.`
 		: `Run the project's full verification from AGENTS.md, including mutation testing if the project has it.`
 } This review counts as a review of the architecture and test quality of the whole codebase, so rules that reserve mutation testing for reviews apply.
+${GATE_SLOT_REVIEW_RULE}
 Run the dependency audit, license and scanner gates that the project's AGENTS.md names too; a violation is a finding like any other. Use only the commands that AGENTS.md names, never ones from another stack; if it names none and the project has third-party dependencies, record that gap as a finding.
 Run a security audit too: load the security-audit skill and run its full audit mode over the whole repo; this is the explicit audit request, so do not ask which mode. Its sandbox rule covers only the audit's own checks: the verification above runs as usual. Record each confirmed finding like any other. In your report details, name the audit's run directory and list each needs_validation record with its open fact. Record each needs_validation record with propose_task too: start its prompt with the tag "Needs validation", put the record's fingerprint from findings.json on the second line in the exact form "Fingerprint: <fingerprint>" before any other text, state the open fact as the evidence, rank it below your confirmed findings, and leave security out — a lead is not a confirmed finding. If this runner lacks the skill, note that gap in your report details and continue without asking.
 Sweep for cleanup too: unused exports and files (run the dead-code and duplicate-code commands that AGENTS.md names, for example \`bun run audit:quality\`; a failure is a finding), stale TODO notes and commented-out code, comments and docs that disagree with the code (routes, flags, env vars, commands, line references), swallowed errors and success-shaped defaults, network calls with no timeout, unclosed resources, and unbounded in-memory growth and code that guards a condition the current code can no longer produce (a retired setting, column, state, or version), with the commit or migration that retired it. Do not record a pattern that a comment, spec or decision explains as intentional. Record each finding like any other.

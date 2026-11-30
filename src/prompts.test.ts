@@ -89,6 +89,50 @@ describe("sync gate rule", () => {
 	});
 });
 
+describe("gate slot rule (OTTR-1387)", () => {
+	const SLOT = "take the host gate slot with the `gate_slot` tracker tool";
+	test("work prompts and work replies carry it", () => {
+		expect(workPrompt({ text: "t", branch: "b", siblings: [] })).toContain(
+			SLOT,
+		);
+		expect(replyPrompt({ text: "t", kind: "work" })).toContain(SLOT);
+	});
+	test("the GATE_SLOT_WAIT ending is pinned", () => {
+		expect(workPrompt({ text: "t", branch: "b", siblings: [] })).toContain(
+			"put that marker line as the whole `needs_you` reason text, with no question",
+		);
+	});
+	test("merge and release replies do not carry it", () => {
+		expect(replyPrompt({ text: "t", kind: "merge" })).not.toContain(
+			"gate_slot",
+		);
+		expect(
+			replyPrompt({ text: "t", kind: "work", release: true }),
+		).not.toContain("gate_slot");
+	});
+	test("review and release prompts carry the review rule", () => {
+		const review = reviewPrompt({
+			target: "main",
+			sha: "abc",
+			from: "def",
+			commits: 5,
+			alerts: "test alert summary",
+		});
+		const release = releasePrompt({
+			version: "v1.0.0",
+			from: null,
+			sha: "abc",
+			commits: 1,
+			notes: "- n",
+			alerts: "test alert summary",
+		});
+		const sentence =
+			"The full suite and any `bun run test:mutation*` run take the host gate slot with the `gate_slot` tool";
+		expect(review).toContain(sentence);
+		expect(release).toContain(sentence);
+	});
+});
+
 describe("mergePrompt PR variant", () => {
 	test("the PR variant opens the pull request instead of merging", () => {
 		const p = mergePrompt({
@@ -1248,6 +1292,7 @@ describe("handoffMarkdown research report", () => {
 		holdRole: null,
 		resumeAfter: null,
 		resumeWhenDone: null,
+		holdKind: null,
 		pendingBy: null,
 		pushRetries: 0,
 		findingsCheckedAt: null,

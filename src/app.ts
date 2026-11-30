@@ -109,6 +109,12 @@ import {
 	listForks,
 } from "./forks.ts";
 import {
+	acquireGateSlot,
+	type GateSlotClass,
+	type GateSlotOps,
+	releaseGateSlotForTask,
+} from "./gateSlot.ts";
+import {
 	checkHostKey,
 	createHostedGitAuth,
 	defaultSshDir,
@@ -2729,6 +2735,18 @@ export async function createApp(deps: AppDeps) {
 	const { gh, latestReleaseOf, githubAppFetch, rerunFetch } =
 		createAppNetworkDefaults(deps);
 	const { now, slowApiMs } = createAppClockDefaults(deps);
+	// The gate-slot helpers' app seams (docs/specs/full-suite-slot.md): slot writes go
+	// through the global store, task writes through the card's own project store, and
+	// the scheduler kick lets a freed slot start the handed-off card at once.
+	const gateSlotOps: GateSlotOps = {
+		global: deps.gstore,
+		storeFor: (project) => deps.projects.get(project)?.store,
+		schedule: () => {
+			void deps.schedule();
+		},
+		now,
+		log: (line) => console.log(`[gate-slot] ${line}`),
+	};
 	// The hosted credits chip's link (docs/specs/hosted-mode.md section 7). Computed once:
 	// the state frame reads it each time, and controlUrl is boot-validated without a
 	// trailing slash.
@@ -5984,8 +6002,9 @@ export async function createApp(deps: AppDeps) {
 
 	/**
 	 * A card starts an agent run, so the turns' host files cards (and the trending scout's
-	 * verdicts, which file proposal cards, and the sandbox_run tool's one validation POST to
-	 * the board's sandbox endpoint) and nothing else, and only with the boot token every
+	 * verdicts, which file proposal cards, the sandbox_run tool's one validation POST to
+	 * the board's sandbox endpoint, the sync_gate tool's POST, and the gate_slot tool's
+	 * three POSTs) and nothing else, and only with the boot token every
 	 * task session carries (OTTR_BOARD_TOKEN): anyone else who reaches the port gets 401. A
 	 * microVM turn (OTTR-532) holds no boot token: its live per-turn VM token files cards in
 	 * its own project only, as follow-ups of its own task (OTTR-1009, validateTaskCreate),
@@ -6013,10 +6032,25 @@ export async function createApp(deps: AppDeps) {
 			/^\/api\/projects\/([^/]+)\/(tasks|trending\/verdicts|sandbox|sync-gate)$/.exec(
 				path,
 			);
-		if (req.method !== "POST" || m === null)
+		// The gate_slot tool's three POSTs ride the same turns' channel (the GET
+		// view stays on the standard admin wall): a classic worker turn passes
+		// with the boot token, and the route's run-token wall binds the call to
+		// the run's own card. A live VM token gets the sandbox refusal, since it
+		// holds no run-token grant to acquire the slot with.
+		const gateSlot =
+			req.method === "POST"
+				? /^\/api\/gate-slot\/(acquire|queue|release)$/.exec(path)
+				: null;
+		if (req.method !== "POST" || (m === null && gateSlot === null))
 			return json({ error: "this host only files cards" }, 403);
 		if (vm !== null) {
-			const refused = vmCardRefusal(m, vm.project);
+			const refused =
+				m === null
+					? json(
+							{ error: "this token files cards only in its own project" },
+							403,
+						)
+					: vmCardRefusal(m, vm.project);
 			if (refused !== null) return refused;
 			admittedVmGrants.set(req, vm);
 		}
@@ -15904,6 +15938,126 @@ export async function createApp(deps: AppDeps) {
 		return json(run);
 	}
 
+	// The gate_slot tool's board leg (docs/specs/full-suite-slot.md): the run-token wall
+	// binds every request to the calling run's own project and card (the grant the
+	// dispatch issued), so a body never names them. Acquire long-polls inside one
+	// bounded request and writes the waiter row on its first attempt, so a client
+	// that dies mid-wait keeps its place.
+
+	/** The acquire/queue body's class; null when it is not a gate class. */
+	function gateSlotClassOf(
+		body: Record<string, unknown>,
+	): GateSlotClass | null {
+		const cls = body.class;
+		return cls === "suite" || cls === "mutation" ? cls : null;
+	}
+
+	/** The acquire body's wait budget: default 600 s, capped at one hour; null = bad body. */
+	function gateSlotWaitMs(body: Record<string, unknown>): number | null {
+		const v = body.waitMs;
+		if (v === undefined) return 600_000;
+		if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return null;
+		return Math.min(Math.round(v), 3_600_000);
+	}
+
+	/** The grant's open turn id (the last turn row with ended_at null); 0 when none. */
+	async function gateSlotTurnOf(e: Entry, taskId: string): Promise<number> {
+		const turns = await e.store.listTurns(taskId);
+		let turn = 0;
+		for (const t of turns) if (t.endedAt === null) turn = t.id;
+		return turn;
+	}
+
+	async function handlePOSTGateSlotAcquire(
+		req: BunRequest<"/api/gate-slot/acquire">,
+	): Promise<Response> {
+		const r = await readJson(req);
+		if ("error" in r) return r.error;
+		const cls = gateSlotClassOf(r.body);
+		if (cls === null)
+			return json({ error: `class must be "suite" or "mutation"` }, 400);
+		const waitMs = gateSlotWaitMs(r.body);
+		if (waitMs === null)
+			return json(
+				{ error: "waitMs must be a non-negative number of milliseconds" },
+				400,
+			);
+		const grant = deps.runTokens?.check(req.headers.get("x-run-token")) ?? null;
+		if (grant === null)
+			return json(
+				{ error: "gate_slot needs this run's own credential (OTTR_RUN_TOKEN)" },
+				403,
+			);
+		const e = deps.projects.get(grant.project);
+		if (!e) return json({ error: `unknown project ${grant.project}` }, 403);
+		const task = await e.store.getTask(grant.taskId);
+		if (task === null)
+			return json({ error: `unknown task ${grant.taskId}` }, 403);
+		return json(
+			await acquireGateSlot(
+				gateSlotOps,
+				{
+					project: grant.project,
+					task: grant.taskId,
+					turn: await gateSlotTurnOf(e, grant.taskId),
+					class: cls,
+				},
+				waitMs,
+			),
+		);
+	}
+
+	async function handlePOSTGateSlotQueue(
+		req: BunRequest<"/api/gate-slot/queue">,
+	): Promise<Response> {
+		const r = await readJson(req);
+		if ("error" in r) return r.error;
+		const cls = gateSlotClassOf(r.body);
+		if (cls === null)
+			return json({ error: `class must be "suite" or "mutation"` }, 400);
+		const grant = deps.runTokens?.check(req.headers.get("x-run-token")) ?? null;
+		if (grant === null)
+			return json(
+				{ error: "gate_slot needs this run's own credential (OTTR_RUN_TOKEN)" },
+				403,
+			);
+		const e = deps.projects.get(grant.project);
+		if (!e) return json({ error: `unknown project ${grant.project}` }, 403);
+		const task = await e.store.getTask(grant.taskId);
+		if (task === null)
+			return json({ error: `unknown task ${grant.taskId}` }, 403);
+		await deps.gstore.gateSlotQueueStamp({
+			project: grant.project,
+			task: grant.taskId,
+			turn: await gateSlotTurnOf(e, grant.taskId),
+			class: cls,
+			now: now(),
+		});
+		return json({ ok: true });
+	}
+
+	async function handlePOSTGateSlotRelease(
+		req: BunRequest<"/api/gate-slot/release">,
+	): Promise<Response> {
+		const grant = deps.runTokens?.check(req.headers.get("x-run-token")) ?? null;
+		if (grant === null)
+			return json(
+				{ error: "gate_slot needs this run's own credential (OTTR_RUN_TOKEN)" },
+				403,
+			);
+		// No body: the grant names the caller, and the release is idempotent.
+		const out = await releaseGateSlotForTask(
+			gateSlotOps,
+			grant.project,
+			grant.taskId,
+		);
+		return json({ freed: out.freed });
+	}
+
+	async function handleGETGateSlot(): Promise<Response> {
+		return json(await deps.gstore.gateSlotView());
+	}
+
 	async function resolveFollowUpOf(
 		project: string,
 		value: unknown,
@@ -18037,6 +18191,31 @@ export async function createApp(deps: AppDeps) {
 					{ costly: true },
 				);
 			},
+		},
+		// The gate_slot tool's board leg (docs/specs/full-suite-slot.md): acquire
+		// long-polls up to the body's waitMs inside one request, so it rides the
+		// costly lane like the sandbox and drops the idle request timeout. Queue and
+		// release answer at once; the GET view is behind the standard api() wall.
+		"/api/gate-slot/acquire": {
+			POST: async (req, server) => {
+				server.timeout(req, 0);
+				return await api(
+					req,
+					async () => await handlePOSTGateSlotAcquire(req),
+					{ costly: true },
+				);
+			},
+		},
+		"/api/gate-slot/queue": {
+			POST: async (req) =>
+				await api(req, async () => await handlePOSTGateSlotQueue(req)),
+		},
+		"/api/gate-slot/release": {
+			POST: async (req) =>
+				await api(req, async () => await handlePOSTGateSlotRelease(req)),
+		},
+		"/api/gate-slot": {
+			GET: async (req) => await api(req, async () => await handleGETGateSlot()),
 		},
 		"/api/projects/:project/tasks/:id": {
 			GET: async (req) =>

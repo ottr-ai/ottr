@@ -36294,6 +36294,204 @@ describe("hindsight memory binding (OTTR-1006)", () => {
 	}, 30_000);
 });
 
+// The gate_slot tool's board leg (docs/specs/full-suite-slot.md): the run-token
+// wall binds every request to the calling run's own project and card, exactly
+// like the sandbox endpoint above.
+describe("gate-slot endpoint", () => {
+	const asTurn = (token: string | null) => ({
+		Host: "ottr:4852",
+		Origin: "http://ottr:4852",
+		...(token === null ? {} : { "x-board-token": token }),
+	});
+	const asRun = (runToken: string) => ({
+		...asTurn(BOARD_TOKEN),
+		"x-run-token": runToken,
+	});
+
+	test("the walls hold: no boot token is 401, a boot token without the run's own credential is 403", async () => {
+		expect(
+			(await post("/api/gate-slot/acquire", { class: "suite" }, asTurn(null)))
+				.status,
+		).toBe(401);
+		const noGrant = await post(
+			"/api/gate-slot/acquire",
+			{ class: "suite" },
+			asTurn(BOARD_TOKEN),
+		);
+		expect(noGrant.status).toBe(403);
+		expect(await errorOf(noGrant)).toContain("OTTR_RUN_TOKEN");
+		const noGrantRelease = await post(
+			"/api/gate-slot/release",
+			{},
+			asTurn(BOARD_TOKEN),
+		);
+		expect(noGrantRelease.status).toBe(403);
+		const noGrantQueue = await post(
+			"/api/gate-slot/queue",
+			{ class: "suite" },
+			asTurn(BOARD_TOKEN),
+		);
+		expect(noGrantQueue.status).toBe(403);
+		// The three POSTs ride the turns' allowlist (the boot token opens the wall,
+		// the route's run-token wall binds the call), but a live VM token holds no
+		// run-token grant, so it gets the sandbox refusal.
+		const vmCard = await store.createTask("gate slot vm pin", null);
+		const vm = vmTokens.issue({
+			project: "p1",
+			taskId: vmCard.id,
+			branch: `ott/${vmCard.id.toLowerCase()}`,
+			repoPath: projectDir,
+			worktree: join(projectDir, ".worktrees", vmCard.id),
+		});
+		const vmGate = await post(
+			"/api/gate-slot/acquire",
+			{ class: "suite" },
+			asTurn(vm),
+		);
+		expect(vmGate.status).toBe(403);
+		expect(await errorOf(vmGate)).toBe(
+			"this token files cards only in its own project",
+		);
+		// The GET view stays on the standard admin wall: the turns' host refuses it.
+		const gateGet = await fetch(new URL("/api/gate-slot", server.url), {
+			headers: asTurn(BOARD_TOKEN),
+		});
+		expect(gateGet.status).toBe(403);
+		expect(await errorOf(gateGet)).toBe("this host only files cards");
+	});
+
+	test("a wrong class or a negative waitMs refuse before the wall is consulted", async () => {
+		const token = runTokens.issue({ project: "p1", taskId: "P1-1" });
+		const badClass = await post(
+			"/api/gate-slot/acquire",
+			{ class: "other" },
+			asRun(token),
+		);
+		expect(badClass.status).toBe(400);
+		expect(await errorOf(badClass)).toBe(`class must be "suite" or "mutation"`);
+		const badWait = await post(
+			"/api/gate-slot/acquire",
+			{ class: "suite", waitMs: -1 },
+			asRun(token),
+		);
+		expect(badWait.status).toBe(400);
+		expect(await errorOf(badWait)).toBe(
+			"waitMs must be a non-negative number of milliseconds",
+		);
+		const badQueueClass = await post("/api/gate-slot/queue", {}, asRun(token));
+		expect(badQueueClass.status).toBe(400);
+	});
+
+	test("a free slot grants at once and the GET view names the holder", async () => {
+		const card = await store.createTask("gate slot holder", null);
+		const token = runTokens.issue({ project: "p1", taskId: card.id });
+		try {
+			const res = await post(
+				"/api/gate-slot/acquire",
+				{ class: "suite" },
+				asRun(token),
+			);
+			expect(res.status).toBe(200);
+			expect(await res.json()).toEqual({ status: "granted" });
+			const view = (await (await get("/api/gate-slot")).json()) as {
+				holder: {
+					project: string;
+					task: string;
+					turn: number;
+					class: string;
+				} | null;
+				queue: unknown[];
+			};
+			expect(view.holder).toMatchObject({
+				project: "p1",
+				task: card.id,
+				class: "suite",
+			});
+			expect(view.queue).toEqual([]);
+		} finally {
+			// The release is idempotent; the finally keeps the slot free for the
+			// next test even when an assertion above failed.
+			const rel = await post("/api/gate-slot/release", {}, asRun(token));
+			expect(rel.status).toBe(200);
+			expect(await rel.json()).toEqual({ freed: true });
+		}
+	});
+
+	test("waiters queue in request order while held, and a non-holder's release is harmless", async () => {
+		const holder = await store.createTask("gate slot held", null);
+		const first = await store.createTask("gate slot first waiter", null);
+		const second = await store.createTask("gate slot second waiter", null);
+		// Each caller acquires inside its own live turn, as production does: the
+		// route resolves the grant's open turn id, and distinct turn ids keep the
+		// holder match exact (a turnless card would read turn 0 for every caller).
+		const holderTurn = await store.startTurn(holder.id, "work", "gate", null);
+		const firstTurn = await store.startTurn(first.id, "work", "gate", null);
+		const secondTurn = await store.startTurn(second.id, "work", "gate", null);
+		const hTok = runTokens.issue({ project: "p1", taskId: holder.id });
+		const fTok = runTokens.issue({ project: "p1", taskId: first.id });
+		const sTok = runTokens.issue({ project: "p1", taskId: second.id });
+		try {
+			const grant = await post(
+				"/api/gate-slot/acquire",
+				{ class: "mutation" },
+				asRun(hTok),
+			);
+			expect(await grant.json()).toEqual({ status: "granted" });
+			// The budget-exhausted card stamps its board-queue row (idempotent).
+			const q = await post(
+				"/api/gate-slot/queue",
+				{ class: "mutation" },
+				asRun(fTok),
+			);
+			expect(q.status).toBe(200);
+			expect(await q.json()).toEqual({ ok: true });
+			// waitMs 0: the waiter row is written on the first attempt, then the
+			// empty budget ends the wait with the queue position. The store counts
+			// the holder as place 1, so the second waiter reads position 3.
+			const wait = await post(
+				"/api/gate-slot/acquire",
+				{ class: "mutation", waitMs: 0 },
+				asRun(sTok),
+			);
+			expect(await wait.json()).toEqual({ status: "queued", position: 3 });
+			// A non-holder's release answers the not-holder state and frees nothing.
+			const wrong = await post("/api/gate-slot/release", {}, asRun(sTok));
+			expect(wrong.status).toBe(200);
+			expect(await wrong.json()).toEqual({ freed: false });
+			// The route's JSON: a shape the store defines; cast once to a named const.
+			const held = (await (await get("/api/gate-slot")).json()) as {
+				holder: { task: string; turn: number } | null;
+			};
+			expect(held.holder).toMatchObject({
+				task: holder.id,
+				turn: holderTurn.id,
+			});
+			// The holder's release hands the claim to the board-queue head.
+			const right = await post("/api/gate-slot/release", {}, asRun(hTok));
+			expect(await right.json()).toEqual({ freed: true });
+			const view = (await (await get("/api/gate-slot")).json()) as {
+				holder: unknown;
+				queue: Array<{
+					task: string;
+					mode: string;
+					claimedAt: number | null;
+				}>;
+			};
+			expect(view.holder).toBeNull();
+			expect(view.queue.map((r) => [r.task, r.mode])).toEqual([
+				[first.id, "queue"],
+				[second.id, "poll"],
+			]);
+			expect(view.queue[0]?.claimedAt).not.toBeNull();
+		} finally {
+			for (const tok of [hTok, fTok, sTok])
+				await post("/api/gate-slot/release", {}, asRun(tok));
+			for (const turn of [holderTurn, firstTurn, secondTurn])
+				await store.finishTurn(turn.id, { endedAt: Date.now() });
+		}
+	});
+});
+
 // OTTR-1379 (docs/specs/server-main-thread-jam.md): the state build resolves one
 // transcript per card through sessionFile, and a draft-title card rescans its
 // transcript every rebuild. With uptime-grown session data (thousands of dir

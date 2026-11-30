@@ -22,6 +22,7 @@ import { stripServerChildEnv } from "./childEnv.ts";
 import { mkdirBelow, touchBelow, writeBelow } from "./confine.ts";
 import { devNullGuard } from "./devNullGuard.ts";
 import { errmsg } from "./errmsg.ts";
+import { GATE_SLOT_WAIT } from "./gateSlot.ts";
 import {
 	type CommitIdentity,
 	commitIdentityEnv,
@@ -844,6 +845,21 @@ const approvalRefusedRule: ClassifyRule = (o, stage) =>
 			)
 		: null;
 
+/** OTTR-1387: the gate-slot tool's budget ran out, so the card is queued for the host
+ * gate slot: it must not ask or park, the board restarts it when the slot frees. Runs
+ * before askedRule, so an ask the agent made after the marker cannot outweigh the queue. */
+const gateSlotWaitRule: ClassifyRule = (o, stage) => {
+	const oc = o.result.outcome;
+	if (oc === null || oc.status !== "needs_you") return null;
+	if (!(oc.question ?? "").startsWith(GATE_SLOT_WAIT)) return null;
+	return {
+		stage,
+		state: "queued",
+		needsReason: `${GATE_SLOT_WAIT} - the card is queued for the host gate slot and restarts when the slot frees.`,
+		pendingPrompt: ".",
+	};
+};
+
 /** The agent asked the user a question via the ask tool and paused: surface it as the "?" state.
  * If it went on to finish the turn on its own (ready/answered/integrated), the ask is moot. */
 const askedRule: ClassifyRule = (o, stage) => {
@@ -1008,6 +1024,7 @@ const CLASSIFY_RULES: ClassifyRule[] = [
 	workerLostRule,
 	deathRule,
 	approvalRefusedRule,
+	gateSlotWaitRule,
 	askedRule,
 	grillIdleRule,
 	integratedRule,

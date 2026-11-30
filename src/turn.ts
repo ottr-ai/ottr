@@ -37,10 +37,19 @@ import {
 } from "./duplicateGate.ts";
 import { errmsg } from "./errmsg.ts";
 import { runGatewayWithFallbacks, type SpawnFn } from "./forkAnalysis.ts";
+import {
+	GATE_SLOT_WAIT,
+	type GateSlotHolder,
+	type GateSlotOps,
+	reapGateSlotClaims,
+	releaseGateSlotForTask,
+	stampGateSlotHolds,
+} from "./gateSlot.ts";
 import { BRANCH_RULE_REJECTION, GIT_AUTH_FAILURE } from "./gitHosts.ts";
 import { GIT_HTTP_AUTH_STATUS } from "./githubAuthHint.ts";
 import { ghEnvFor, githubHost } from "./githubHost.ts";
 import type { CommitIdentity } from "./gitIdentity.ts";
+import type { GlobalStore } from "./globalStore.ts";
 import {
 	DEFAULT_CREDIT_REASON,
 	type Hosted,
@@ -1300,6 +1309,11 @@ export interface TurnOps {
 	vmTokens?: VmTokens;
 	/** OTTR-1197: the board's one per-run credential store; startRun issues, the sandbox endpoint checks. */
 	runTokens?: RunTokens;
+	/** OTTR-1387: the board's global store, so the loop's gate-slot hooks free, stamp and reap
+	 * the host slot. server.ts TODO(OTTR-1387): pass the store it opened at boot here, like
+	 * vmTokens (`gateGlobal: () => global`). Absent (test fakes, until wired): every hook
+	 * skips and nothing touches the slot. */
+	gateGlobal?: () => GlobalStore | null;
 	/** OTTR-532: resets the server worktree to the head a microVM pushed (src/gitHttp.ts). */
 	syncWorktreeTo?: (worktree: string, sha: string) => Promise<void>;
 	/** OTTR-454: asks a worker for the runs its restart detached; absent (tests, local spawn) keeps the re-bind off. */
@@ -2265,6 +2279,31 @@ async function mergeMoverInWindow(st: TurnSettle): Promise<string | null> {
 	}
 	return mover;
 }
+/** OTTR-1387: the holdUntil a marker settle stamps on a gate-slot-held card. The tick's
+ * stamp pass refreshes it while the card's unclaimed queue row exists, so the hold
+ * expires (and the scheduler may start the card) only after the row is gone. */
+const GATE_SLOT_HOLD_MS = 60_000;
+/** OTTR-1387: consecutive marker ends (holdAttempts under hold_kind='gate-slot') before
+ * the card parks needs_you with the holder named instead of requeueing: a slot that
+ * never frees across this many restarts is a jam an operator must see. */
+const GATE_SLOT_MAX_RESTARTS = 3;
+/** OTTR-1387: the gate-slot reap cadence inside the 5 s tick (the supervisor minute). */
+const GATE_SLOT_REAP_MS = 60_000;
+/** OTTR-1387: true when the card's stored reason marks a gate-slot wait — the settle's
+ * own marker text, or the tick stamp's position text. The release keeps needsReason
+ * while it clears the hold columns, so this is the one signal that survives a restart
+ * and lets the consecutive-marker count grow. */
+function isGateSlotWaitReason(reason: string | null | undefined): boolean {
+	return (
+		reason !== null &&
+		reason !== undefined &&
+		(reason.startsWith(GATE_SLOT_WAIT) ||
+			reason.startsWith("waiting for the host gate slot"))
+	);
+}
+/** OTTR-1387: the bound park's reason prefix. Single producer: gateSlotParkReason.
+ * stampGateSlotHold matches it to recognize the bound park and drop the card's rows. */
+const GATE_SLOT_PARK_PREFIX = "The host gate slot stayed busy across";
 
 export function createTurnLoop(
 	projects: Map<string, TurnProject>,
@@ -2774,6 +2813,9 @@ export function createTurnLoop(
 			`! ${error}; ${turnId === null ? "requeueing the card" : "settling the turn"}`,
 		);
 		ops.vmTokens?.revokeTask(e.name, t.id);
+		// OTTR-1387: a dead holder's slot must free with its settle, whatever the requeue
+		// recheck below decides (a cancel that landed keeps the card but the slot still frees).
+		await releaseGateSlot(e.name, t.id);
 		const original = await store.getTask(t.id);
 		const sourceMatches =
 			original !== null &&
@@ -3096,6 +3138,9 @@ export function createTurnLoop(
 			return;
 		}
 		if (await rebindDetachedRestart(e, t, turn)) return;
+		// OTTR-1387: past the live-run re-binds this card's turn is dead — free its slot
+		// before the boot finish or the requeue settles it (both paths free it; idempotent).
+		await releaseGateSlot(e.name, t.id);
 		// A merge card the crash window left unrecorded (the push landed after the
 		// tracker died, the settle write never ran) finishes integrated here instead
 		// of spending a resume turn on commits origin already holds.
@@ -3474,6 +3519,68 @@ export function createTurnLoop(
 				// Same isolation as the lost-row settle: a locked store rejects into the log.
 				logStoreError(e.store.name, err);
 			}
+		}
+	}
+
+	// ---- OTTR-1387: the host gate slot's turn-side hooks ----
+
+	/** The gate-slot ops the hooks share, from the loop's own wiring. Null while server.ts
+	 * has not wired ops.gateGlobal (TODO(OTTR-1387)): every hook then skips, so a missing
+	 * or faulty wiring can never throw into the settle paths. */
+	function gateOps(): GateSlotOps | null {
+		try {
+			const global = ops.gateGlobal?.();
+			if (global === undefined || global === null) return null;
+			return {
+				global,
+				storeFor: (project) => projects.get(project)?.store,
+				schedule,
+				now: ops.now,
+				// Their log lines are release/stamp failures and hand-offs: surface them.
+				log: (line) => console.error(line),
+			};
+		} catch {
+			return null;
+		}
+	}
+
+	/** Frees the slot when this card holds it (every settle release; idempotent). */
+	async function releaseGateSlot(project: string, id: string): Promise<void> {
+		const gate = gateOps();
+		if (gate === null) return;
+		await releaseGateSlotForTask(gate, project, id);
+	}
+
+	/** Drops the card's queue rows and frees its slot (a cancel or a loop-bound park;
+	 * idempotent). The row drop rides the global store directly: the raw store method
+	 * can reject on a sick store, so it logs instead of failing the caller. */
+	async function dropGateSlot(project: string, id: string): Promise<void> {
+		const gate = gateOps();
+		if (gate === null) return;
+		try {
+			await gate.global.gateSlotDropTask(project, id);
+		} catch (err) {
+			logStoreError(project, err);
+		}
+		await releaseGateSlotForTask(gate, project, id);
+	}
+
+	let lastGateSlotReap = 0;
+
+	/** The tick's gate-slot pass: refresh every gate-slot hold while its unclaimed queue row
+	 * exists, and once a minute reap claimed rows whose card never started. Never rejects:
+	 * scheduleTick voids this pass, so a fault logs instead of crashing the tick. */
+	async function gateSlotTick(): Promise<void> {
+		const gate = gateOps();
+		if (gate === null) return;
+		try {
+			await stampGateSlotHolds(gate);
+			const now = (ops.now ?? Date.now)();
+			if (now - lastGateSlotReap < GATE_SLOT_REAP_MS) return;
+			lastGateSlotReap = now;
+			await reapGateSlotClaims(gate);
+		} catch (err) {
+			logStoreError("gate-slot", err);
 		}
 	}
 
@@ -3875,6 +3982,8 @@ export function createTurnLoop(
 	 * one tick, the same bound the removed unconditional publish gave. */
 	async function scheduleTick(): Promise<void> {
 		if (ops.stopping?.() === true) return;
+		// OTTR-1387: the tick's gate-slot pass (hold refresh; the reap keeps its minute cadence).
+		void gateSlotTick();
 		if (boardWritesLanded()) ops.publishSoon();
 		await scheduleDispatch();
 	}
@@ -7927,7 +8036,10 @@ export function createTurnLoop(
 		const recovered = await recoverMergePush(st, next);
 		const stabilized = await stabilizeNext(st, facts, recovered);
 		const guarded = await guardRulesSize(st, await guardUiShot(st, stabilized));
-		const planned = await planSettleWrite(st, guarded);
+		const planned0 = await planSettleWrite(st, guarded);
+		// OTTR-1387: the gate-slot loop bound turns a third-straight marker end into a
+		// holder-naming park; the hold stamp itself rides the write below.
+		const planned = await planGateSlotBound(st, planned0);
 		await recordSyncFindings(st);
 		const swap = modelSwap(st.result.model, st.route.runModel);
 		if (swap !== null)
@@ -7935,9 +8047,15 @@ export function createTurnLoop(
 				`! model swap: dispatched ${swap} but the run served ${turnModel(st.result.model, st.route.runModel)}${st.result.providerError ? ` (${st.result.providerError})` : ""} — the card keeps ${swap} for its next turn`,
 			);
 		const cancelled = await st.store.transaction(async () => {
+			// OTTR-1387: every settle release frees the slot when this turn held it, so a
+			// skipped explicit release cannot leak it. First write: it runs for every outcome.
+			await releaseGateSlot(e.name, st.id);
 			if (await finishTurnRow(st, planned)) return true;
 			await planTurnChecks(st, planned);
 			await writeSettledCard(st, planned);
+			// OTTR-1387: after the card write (a plain queue clears the count), the marker
+			// end stamps its gate-slot hold, another end clears a spent one.
+			await stampGateSlotHold(st, planned);
 			if (planned.stage === "done" && st.sweepState !== undefined)
 				await st.store.setInboxSweep(st.id, st.sweepState);
 			return false;
@@ -12251,6 +12369,100 @@ export function createTurnLoop(
 		return final;
 	}
 
+	/** OTTR-1387: the park reason when the gate-slot loop bound trips: it names the holder
+	 * the operator must see (or says none is recorded when the read failed). */
+	function gateSlotParkReason(
+		attempts: number,
+		holder: GateSlotHolder | null,
+	): string {
+		const held =
+			holder === null
+				? "no holder is recorded"
+				: `held by ${holder.project}/${holder.task}`;
+		return `${GATE_SLOT_PARK_PREFIX} ${attempts} restarts; ${held}.`;
+	}
+
+	/** OTTR-1387: the gate-slot loop bound on the classify Next. A marker end (the
+	 * GATE_SLOT_WAIT reason the classifier queued) keeps its queued Next while the
+	 * consecutive marker count stays under the bound; past the bound the Next becomes a
+	 * needs_you park that names the current holder, so a jammed slot asks the operator
+	 * instead of restart-looping. Any other end keeps the Next; the stamp below clears the
+	 * spent count. Returns the Next to write. */
+	async function planGateSlotBound(st: TurnSettle, next: Next): Promise<Next> {
+		if (next.needsReason?.startsWith(GATE_SLOT_WAIT) !== true) return next;
+		// The count rides needsReason (the release keeps it; holdKind does not survive
+		// the release's four-field clear): a gate-slot wait before this end grows the
+		// count, any other prior end starts it at 1. Keep this expression in lockstep
+		// with the stamp's below — the park decides on the count the stamp writes.
+		const attempts = isGateSlotWaitReason(st.task.needsReason)
+			? st.task.holdAttempts + 1
+			: 1;
+		if (attempts < GATE_SLOT_MAX_RESTARTS) return next;
+		const gate = gateOps();
+		let holder: GateSlotHolder | null = null;
+		if (gate !== null) {
+			try {
+				holder = (await gate.global.gateSlotView()).holder;
+			} catch {
+				holder = null; // A global-store fault parks without a holder name.
+			}
+		}
+		return {
+			stage: next.stage,
+			state: "needs_you",
+			needsReason: gateSlotParkReason(attempts, holder),
+			pendingPrompt: next.pendingPrompt,
+		};
+	}
+
+	/** OTTR-1387: the gate-slot hold columns for the settle write, after writeSettledCard
+	 * (a plain queue writes holdAttempts 0). A queued marker end stamps the gate-slot hold
+	 * and counts the consecutive restarts. Any other end clears a spent gate-slot hold's
+	 * kind — so a later usage hold releases normally — and never touches a usage hold's
+	 * own columns. A parked marker end drops the card's queue rows and clears the hold. */
+	async function stampGateSlotHold(st: TurnSettle, next: Next): Promise<void> {
+		if (
+			next.state === "needs_you" &&
+			next.needsReason?.startsWith(GATE_SLOT_PARK_PREFIX) === true
+		) {
+			// Parked past the bound (gateSlotParkReason wrote this reason): the card waits
+			// for the operator, so its queue rows and its spent hold must go (the release
+			// ran at the transaction's start).
+			await dropGateSlot(st.store.name, st.id);
+			await st.store.updateTask(st.id, {
+				holdKind: null,
+				holdUntil: null,
+				holdSetAt: null,
+			});
+			return;
+		}
+		if (next.needsReason?.startsWith(GATE_SLOT_WAIT) !== true) {
+			if (st.task.holdKind !== "gate-slot") return;
+			// A usage hold this settle stamped keeps its fresh columns; only the stale
+			// kind clears, so the quota refresh treats it as a plain usage hold.
+			await st.store.updateTask(
+				st.id,
+				next.holdUntil !== undefined
+					? { holdKind: null }
+					: { holdKind: null, holdUntil: null, holdSetAt: null },
+			);
+			return;
+		}
+		if (next.state !== "queued") return; // a guard rewrote the marker Next: no stamp
+		await st.store.updateTask(st.id, {
+			holdUntil: st.now + GATE_SLOT_HOLD_MS,
+			holdProvider: null,
+			holdWindow: null,
+			holdRole: null,
+			// The park's count (planGateSlotBound) — keep the two expressions in lockstep.
+			holdAttempts: isGateSlotWaitReason(st.task.needsReason)
+				? st.task.holdAttempts + 1
+				: 1,
+			holdSetAt: st.now,
+			holdKind: "gate-slot",
+		});
+	}
+
 	/** A research card's deliverable is the report file: archive it before the worktree goes,
 	 * and park a done card whose file never landed. OTTR-488: harvest the steps recommendation
 	 * with the report — 'yes' when the report recommends steps by the same detection the drawer
@@ -15084,6 +15296,9 @@ export function createTurnLoop(
 			return await store.updateTask(id, { cancelledAt });
 		});
 		if (!claimed) return { error: "release already publishing", status: 409 };
+		// OTTR-1387: the cancel owns the card now — its gate-slot queue rows and its
+		// slot must go with it, whatever the later steps return.
+		await dropGateSlot(e.name, id);
 		await killDetachedWatch(e, id);
 		const handle = running.get(`${store.name}/${id}`);
 		if (handle) {

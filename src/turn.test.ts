@@ -41,6 +41,7 @@ import {
 	CODE_SCAN_ALERTS_FILE,
 	CODE_SCAN_FALLBACK_MARKER,
 } from "./codeScanWatch.ts";
+import { GATE_SLOT_WAIT } from "./gateSlot.ts";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { GlobalStore } from "./globalStore.ts";
 import { SWEEP_DRAFT_SEP, sweepResult } from "./inboxSweep.ts";
@@ -10095,6 +10096,303 @@ describe("lost-process sweep", () => {
 		// No resume prompt is left behind to replace the next turn's own prompt (a merge turn got
 		// "Tracker restarted..." instead of its merge prompt and re-reported ready).
 		expect(after?.pendingPrompt).toBeNull();
+	});
+});
+
+describe("turn gate slot", () => {
+	/** A GlobalStore beside the fresh project stores, inside their temp cleanup. */
+	async function freshGlobal(): Promise<GlobalStore> {
+		const dir = mkdtempSync(join(tmpdir(), "turn-gate-"));
+		dirs.push(dir);
+		return await GlobalStore.open(join(dir, "g"));
+	}
+
+	/** The outcome the gate-slot tool returns when the wait budget ran out. */
+	const markerOutcome = (): Outcome => ({
+		status: "needs_you",
+		summary: "slot busy",
+		question: `${GATE_SLOT_WAIT} position=1`,
+	});
+
+	/** One run that ends on the marker: the budget-exhausted board-queue fallback. */
+	const markerRun =
+		(record: Recorded) => async (o: Parameters<TurnOps["startRun"]>[0]) => {
+			record.runs.push(o);
+			await o.onSession?.("sess-1");
+			return {
+				pid: 4242,
+				done: Promise.resolve(runResult({ outcome: markerOutcome() })),
+				kill: async () => {},
+			};
+		};
+
+	/** A running card with an open turn row on a dead pid: the lost-run sweep's shape. */
+	async function deadHolder(store: ProjectStore, prompt: string) {
+		const task = await store.createTask(prompt);
+		await store.updateTask(task.id, { state: "running", sessionId: "sess-9" });
+		const turn = await store.startTurn(task.id, "work", prompt, 4242);
+		return { task, turnId: turn.id };
+	}
+
+	test("a dead holder's sweep frees the slot, claims the queued head, and clears its hold", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+					// Cap 0: the tick sweeps but starts nothing.
+					maxTotalRuns: () => 0,
+					pidAlive: (pid: number) => pid !== 4242,
+				}),
+			);
+			// A real acquire through the global store makes the card the holder.
+			const holder = await deadHolder(store, "heavy gates");
+			expect(
+				await g.gateSlotAcquire({
+					project: store.name,
+					task: holder.task.id,
+					turn: holder.turnId,
+					class: "suite",
+					now: 1_000,
+				}),
+			).toEqual({ status: "granted" });
+			// The queue head waits in board-queue mode with a stamped gate-slot hold.
+			const head = await store.createTask("next in line");
+			await g.gateSlotQueueStamp({
+				project: store.name,
+				task: head.id,
+				turn: 0,
+				class: "suite",
+				now: 2_000,
+			});
+			await store.updateTask(head.id, {
+				state: "queued",
+				holdUntil: 60_000,
+				holdSetAt: 1_000,
+				holdAttempts: 1,
+				holdKind: "gate-slot",
+			});
+
+			await loop.schedule();
+			await flushPromises();
+
+			// The holder settled and freed the slot; the head kept its row with a claim.
+			const view = await g.gateSlotView();
+			expect(view.holder).toBeNull();
+			expect(view.queue).toHaveLength(1);
+			expect(view.queue[0]).toMatchObject({ task: head.id, mode: "queue" });
+			expect(view.queue[0]!.claimedAt).not.toBeNull();
+			// The release cleared the head card's hold through its project store.
+			expect((await store.getTask(head.id))!.holdUntil).toBeNull();
+			// The dead holder's turn settled and its card requeued.
+			expect(
+				(await store.listTurns(holder.task.id))[0]!.endedAt,
+			).not.toBeNull();
+			expect((await store.getTask(holder.task.id))!.state).toBe("queued");
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("a holder turn's settle releases the slot for a normal outcome", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+				}),
+			);
+			const task = await store.createTask("run gates then finish");
+			expect(
+				await g.gateSlotAcquire({
+					project: store.name,
+					task: task.id,
+					turn: 0,
+					class: "mutation",
+					now: 1_000,
+				}),
+			).toEqual({ status: "granted" });
+
+			await loop.runTurn(store.name, task.id);
+
+			// Every settle releases, whatever outcome the turn ended on.
+			expect((await g.gateSlotView()).holder).toBeNull();
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("a cancel drops the card's queue rows and frees its slot", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const projects = new Map([[store.name, fakeProject(store)]]);
+			const loop = holdFollowUps(
+				projects,
+				fakeOps(record, { gateGlobal: () => g }),
+			);
+			const task = await store.createTask("holding the slot");
+			await g.gateSlotAcquire({
+				project: store.name,
+				task: task.id,
+				turn: 0,
+				class: "suite",
+				now: 1_000,
+			});
+			await g.gateSlotQueueStamp({
+				project: store.name,
+				task: task.id,
+				turn: 0,
+				class: "suite",
+				now: 2_000,
+			});
+
+			await loop.cancel(projects.get(store.name)!, task.id, false);
+
+			const view = await g.gateSlotView();
+			expect(view.holder).toBeNull();
+			expect(view.queue).toHaveLength(0);
+			expect((await store.getTask(task.id))!.cancelledAt).not.toBeNull();
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("a marker outcome queues the card and stamps the gate-slot hold once", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+					startRun: markerRun(record),
+				}),
+			);
+			const task = await store.createTask("budget spent");
+
+			await loop.runTurn(store.name, task.id);
+
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("queued");
+			expect(after.needsReason).toBe(
+				`${GATE_SLOT_WAIT} - the card is queued for the host gate slot and restarts when the slot frees.`,
+			);
+			expect(after.pendingPrompt).toBe(".");
+			expect(after.holdKind).toBe("gate-slot");
+			expect(after.holdAttempts).toBe(1);
+			expect(after.holdUntil).not.toBeNull();
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("three consecutive marker ends park needs_you naming the holder", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+					startRun: markerRun(record),
+				}),
+			);
+			// Another card jams the slot across all three restarts. State running (no live
+			// entry here) so the settle tail's schedule never starts a turn for it: a jam
+			// turn would release the slot and clear the waiter's hold mid-test.
+			const jam = await store.createTask("the jammed holder");
+			await store.updateTask(jam.id, { state: "running", sessionId: "sess-9" });
+			await g.gateSlotAcquire({
+				project: store.name,
+				task: jam.id,
+				turn: 0,
+				class: "suite",
+				now: 1_000,
+			});
+			const task = await store.createTask("restart loop");
+			await g.gateSlotQueueStamp({
+				project: store.name,
+				task: task.id,
+				turn: 0,
+				class: "suite",
+				now: 2_000,
+			});
+
+			await loop.runTurn(store.name, task.id);
+			// The restart a freed slot drives: the release clears the four hold fields
+			// and keeps needsReason; the scheduler then starts the card again.
+			const restartLikeRelease = async (): Promise<void> => {
+				await store.updateTask(task.id, {
+					holdUntil: null,
+					holdKind: null,
+					holdProvider: null,
+					holdWindow: null,
+				});
+			};
+			await restartLikeRelease();
+			await loop.runTurn(store.name, task.id);
+			expect((await store.getTask(task.id))!.state).toBe("queued");
+			expect((await store.getTask(task.id))!.holdAttempts).toBe(2);
+			await restartLikeRelease();
+
+			await loop.runTurn(store.name, task.id);
+
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("needs_you");
+			expect(after.needsReason).toBe(
+				`The host gate slot stayed busy across 3 restarts; held by ${store.name}/${jam.id}.`,
+			);
+			// The park clears the spent hold and drops the card's queue rows.
+			expect(after.holdKind).toBeNull();
+			expect(after.holdUntil).toBeNull();
+			expect(after.holdAttempts).toBe(0);
+			const view = await g.gateSlotView();
+			expect(view.holder).not.toBeNull(); // the jamming holder stays named
+			expect(view.queue.some((row) => row.task === task.id)).toBe(false);
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("a non-marker end clears a gate-slot hold's count, kind and hold", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+				}),
+			);
+			const task = await store.createTask("held then fine");
+			await store.updateTask(task.id, {
+				holdUntil: 60_000,
+				holdSetAt: 1_000,
+				holdAttempts: 2,
+				holdKind: "gate-slot",
+			});
+
+			await loop.runTurn(store.name, task.id);
+
+			// The turn ended another way: the gate-slot hold is spent and cleared.
+			const after = (await store.getTask(task.id))!;
+			expect(after.holdAttempts).toBe(0);
+			expect(after.holdKind).toBeNull();
+			expect(after.holdUntil).toBeNull();
+		} finally {
+			await g.close();
+		}
 	});
 });
 

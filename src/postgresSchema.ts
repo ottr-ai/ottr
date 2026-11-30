@@ -88,13 +88,27 @@ export async function reseedPostgresIdentities(
 	});
 }
 
-const globalMigrations: readonly PostgresMigration[] = [
+/** The global schema's numbered steps, in order; version = index + 1. Exported
+ *  for src/postgresSchema.test.ts, which runs them against a recording stub. */
+export const globalMigrations: readonly PostgresMigration[] = [
 	async (db) => {
 		await db.exec(
 			"CREATE TABLE kv (key text PRIMARY KEY, value text NOT NULL)",
 		);
 		await db.exec(
 			"CREATE TABLE project_registry (project_name text PRIMARY KEY, schema_name text NOT NULL UNIQUE)",
+		);
+	},
+	// OTTR-1387 the host gate slot (docs/specs/full-suite-slot.md): one slot row
+	// (id 'host') plus its waiters, keyed per project and task. The SQLite global
+	// open converges the same two tables additively; the fresh-DDL parity holds
+	// because fresh databases run every step. Timestamps are bigint epoch ms.
+	async (db) => {
+		await db.exec(
+			"CREATE TABLE gate_slots (id text PRIMARY KEY, holder_project text, holder_task text, holder_turn bigint, holder_class text, acquired_at bigint, updated_at bigint NOT NULL)",
+		);
+		await db.exec(
+			"CREATE TABLE gate_slot_queue (slot_id text NOT NULL, project text NOT NULL, task_id text NOT NULL, turn bigint NOT NULL, class text NOT NULL, mode text NOT NULL, requested_at bigint NOT NULL, claimed_at bigint, PRIMARY KEY (slot_id, project, task_id))",
 		);
 	},
 ];
@@ -378,6 +392,14 @@ export const projectMigrations: readonly PostgresMigration[] = [
 	async (db) => {
 		await db.exec("ALTER TABLE tasks ADD COLUMN resume_after bigint");
 		await db.exec("ALTER TABLE tasks ADD COLUMN resume_when_done text");
+	},
+	// OTTR-1387 the host gate slot (docs/specs/full-suite-slot.md): which hold kind
+	// holds the card. 'gate-slot' = the host gate-slot queue; null = a legacy usage,
+	// provider, or VM hold. The same additive convergence the SQLite
+	// ProjectStore.addColumn path runs; outside projectStepOne for the
+	// duplicate_column reason above. The SQLite fresh DDL carries the column too.
+	async (db) => {
+		await db.exec("ALTER TABLE tasks ADD COLUMN hold_kind text");
 	},
 ];
 

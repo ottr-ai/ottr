@@ -2172,6 +2172,324 @@ describe("sync_gate tool", () => {
 	});
 });
 
+// The per-host heavy-gate slot tool (docs/specs/full-suite-slot.md): acquire
+// wraps a turn's heavy gates, release frees the slot, status reads it. The
+// routes wall on the run token only, like sandbox_run and sync_gate.
+describe("gate_slot tool", () => {
+	// The board coordinates the runner injects into every card session.
+	const slotEnv = {
+		OTTR_BOARD_URL: "http://ottr:8080",
+		OTTR_PROJECT: "p1",
+		OTTR_TASK_ID: "P1-42",
+		OTTR_BOARD_TOKEN: "boot-token",
+		OTTR_RUN_TOKEN: "run-token",
+	};
+	// The loop emits one progress line per queued request onto the run's stdout
+	// stream; the stub captures what the runner's log would receive.
+	function captureProgress(): { lines: string[]; restore(): void } {
+		const lines: string[] = [];
+		const realWrite = process.stdout.write.bind(process.stdout);
+		process.stdout.write = ((chunk: string | Uint8Array) => {
+			lines.push(String(chunk));
+			return true;
+		}) as typeof process.stdout.write;
+		return {
+			lines,
+			restore: () => {
+				process.stdout.write = realWrite;
+			},
+		};
+	}
+
+	test("registers for every run kind, headless-safe, with the four parameters", () => {
+		// No mode env, no board env: the tool is present from load on.
+		const tool = fakePi().gate_slot;
+		expect(tool).toBeDefined();
+		expect(tool?.approval).toBe("read");
+		expect(tool?.loadMode).toBe("essential");
+		expect(Object.keys(tool?.parameters ?? {})).toEqual([
+			"action",
+			"class",
+			"budgetSeconds",
+			"waitSeconds",
+		]);
+		expect(tool?.description).toContain("GATE_SLOT_WAIT");
+		expect(tool?.description).toContain("needs_you");
+	});
+
+	test("acquire grants after one bounded request and carries the run token", async () => {
+		setEnv(slotEnv);
+		let seen: { url: string; init: RequestInit } | null = null;
+		let calls = 0;
+		globalThis.fetch = (async (url: string | URL, init: RequestInit) => {
+			calls += 1;
+			seen = { url: String(url), init };
+			return new Response(JSON.stringify({ status: "granted" }), {
+				status: 200,
+			});
+		}) as unknown as typeof fetch;
+		const out = await fakePi().gate_slot!.execute("t1", {
+			action: "acquire",
+			class: "suite",
+		});
+		expect(text(out)).toBe("gate slot granted (class suite)");
+		expect(calls).toBe(1);
+		expect(seen!.url).toBe("http://ottr:8080/api/gate-slot/acquire");
+		expect(seen!.init.method).toBe("POST");
+		expect(seen!.init.headers).toMatchObject({
+			"x-run-token": "run-token",
+			origin: "http://ottr:8080",
+		});
+		// The default step is one 600 s long-poll; the server holds the wait.
+		expect(JSON.parse(String(seen!.init.body))).toEqual({
+			class: "suite",
+			waitMs: 600000,
+		});
+	});
+
+	test("queued path loops, emits one progress line per step, and never a wait above the cap", async () => {
+		setEnv(slotEnv);
+		const progress = captureProgress();
+		try {
+			// The stub's own bodies: the loop must keep every waitMs at the cap.
+			const waits: Array<{ waitMs: number }> = [];
+			let n = 0;
+			globalThis.fetch = (async (_url: string | URL, init: RequestInit) => {
+				waits.push(JSON.parse(String(init.body)));
+				n += 1;
+				return new Response(
+					JSON.stringify(
+						n === 1
+							? { status: "queued", position: 2 }
+							: n === 2
+								? { status: "queued", position: 1 }
+								: { status: "granted" },
+					),
+					{ status: 200 },
+				);
+			}) as unknown as typeof fetch;
+			// waitSeconds far above the cap: the per-request bound still holds.
+			const out = await fakePi().gate_slot!.execute("t1", {
+				action: "acquire",
+				class: "mutation",
+				waitSeconds: 100000,
+			});
+			expect(text(out)).toBe("gate slot granted (class mutation)");
+			expect(n).toBe(3);
+			for (const body of waits) expect(body.waitMs).toBe(600000);
+			expect(progress.lines).toEqual([
+				"gate slot queued, position 2\n",
+				"gate slot queued, position 1\n",
+			]);
+		} finally {
+			progress.restore();
+		}
+	});
+
+	test("budget exhausted stamps the queue hold and returns the exact marker", async () => {
+		setEnv(slotEnv);
+		const progress = captureProgress();
+		try {
+			const urls: string[] = [];
+			const bodies: unknown[] = [];
+			globalThis.fetch = (async (url: string | URL, init: RequestInit) => {
+				urls.push(String(url));
+				bodies.push(JSON.parse(String(init.body)));
+				return new Response(JSON.stringify({ status: "queued", position: 3 }), {
+					status: 200,
+				});
+			}) as unknown as typeof fetch;
+			// A 2 s budget is spent by the first queued 600 s step.
+			const out = await fakePi().gate_slot!.execute("t1", {
+				action: "acquire",
+				class: "mutation",
+				budgetSeconds: 2,
+			});
+			expect(text(out)).toBe(
+				"GATE_SLOT_WAIT position=3 — this card is queued for the host gate slot. End the turn now: report needs_you with this marker line as the reason text and no question; the board restarts the card when the slot frees.",
+			);
+			expect(urls).toEqual([
+				"http://ottr:8080/api/gate-slot/acquire",
+				"http://ottr:8080/api/gate-slot/queue",
+			]);
+			expect(bodies[0]).toEqual({ class: "mutation", waitMs: 600000 });
+			expect(bodies[1]).toEqual({ class: "mutation" });
+			// The marker is the answer; no stray progress line rides along.
+			expect(progress.lines).toEqual([]);
+		} finally {
+			progress.restore();
+		}
+	});
+
+	test("release returns both answer shapes and posts the run token", async () => {
+		setEnv(slotEnv);
+		let seen: { url: string; init: RequestInit } | null = null;
+		globalThis.fetch = (async (url: string | URL, init: RequestInit) => {
+			seen = { url: String(url), init };
+			return new Response(JSON.stringify({ freed: true }), { status: 200 });
+		}) as unknown as typeof fetch;
+		const held = await fakePi().gate_slot!.execute("t1", { action: "release" });
+		expect(text(held)).toBe("gate slot released");
+		expect(seen!.url).toBe("http://ottr:8080/api/gate-slot/release");
+		expect(seen!.init.method).toBe("POST");
+		expect(String(seen!.init.body)).toBe("{}");
+		const headers = seen!.init.headers as Record<string, string>;
+		expect(headers["x-run-token"]).toBe("run-token");
+		expect(headers["x-board-token"]).toBe("boot-token");
+		globalThis.fetch = (async () =>
+			new Response(JSON.stringify({ freed: false }), {
+				status: 200,
+			})) as unknown as typeof fetch;
+		const free = await fakePi().gate_slot!.execute("t2", { action: "release" });
+		expect(text(free)).toBe("gate slot not held by this turn");
+	});
+
+	test("status renders one line for the holder and one per queued entry", async () => {
+		setEnv(slotEnv);
+		let seen: { url: string; init: RequestInit } | null = null;
+		globalThis.fetch = (async (url: string | URL, init: RequestInit) => {
+			seen = { url: String(url), init };
+			return new Response(
+				JSON.stringify({
+					holder: {
+						project: "p1",
+						task: "P1-9",
+						turn: 2,
+						class: "suite",
+						acquiredAt: 1764000000000,
+					},
+					queue: [
+						{
+							slotId: "host",
+							project: "p1",
+							task: "P1-42",
+							turn: 7,
+							class: "mutation",
+							mode: "poll",
+							requestedAt: 1764000001000,
+							claimedAt: null,
+						},
+					],
+				}),
+				{ status: 200 },
+			);
+		}) as unknown as typeof fetch;
+		const out = await fakePi().gate_slot!.execute("t1", { action: "status" });
+		expect(seen!.url).toBe("http://ottr:8080/api/gate-slot");
+		expect(seen!.init.method).toBe("GET");
+		expect(seen!.init.headers).toMatchObject({
+			"x-run-token": "run-token",
+			origin: "http://ottr:8080",
+		});
+		expect(text(out)).toBe(
+			[
+				`gate slot: held by p1/P1-9 (turn 2, suite, since ${new Date(1764000000000).toISOString()})`,
+				"queue 1: p1/P1-42 (mutation, poll)",
+			].join("\n"),
+		);
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({
+					holder: null,
+					queue: [
+						{
+							slotId: "host",
+							project: "p2",
+							task: "P2-3",
+							turn: 1,
+							class: "suite",
+							mode: "queue",
+							requestedAt: 1764000002000,
+							claimedAt: 1764000003000,
+						},
+					],
+				}),
+				{ status: 200 },
+			)) as unknown as typeof fetch;
+		const next = await fakePi().gate_slot!.execute("t2", { action: "status" });
+		expect(text(next)).toBe(
+			[
+				"gate slot: idle (no holder)",
+				"queue 1: p2/P2-3 (suite, queue, claimed)",
+			].join("\n"),
+		);
+	});
+
+	test("an empty queue answers with its own line", async () => {
+		setEnv(slotEnv);
+		globalThis.fetch = (async () =>
+			new Response(JSON.stringify({ holder: null, queue: [] }), {
+				status: 200,
+			})) as unknown as typeof fetch;
+		const out = await fakePi().gate_slot!.execute("t1", { action: "status" });
+		expect(text(out)).toBe("gate slot: idle (no holder)\nqueue: empty");
+	});
+
+	test("refuses before any call without the run token, the coordinates, or valid params", async () => {
+		setEnv(slotEnv);
+		delete process.env.OTTR_RUN_TOKEN;
+		let called = false;
+		globalThis.fetch = (async () => {
+			called = true;
+			return new Response("{}", { status: 200 });
+		}) as unknown as typeof fetch;
+		const tools = fakePi();
+		expect(
+			text(
+				await tools.gate_slot!.execute("t1", {
+					action: "acquire",
+					class: "suite",
+				}),
+			),
+		).toContain("no OTTR_RUN_TOKEN");
+		delete process.env.OTTR_BOARD_URL;
+		expect(
+			text(await tools.gate_slot!.execute("t2", { action: "status" })),
+		).toContain("gate_slot is unavailable");
+		expect(
+			text(await tools.gate_slot!.execute("t3", { action: "status" })),
+		).toContain("OTTR_BOARD_URL");
+		setEnv(slotEnv);
+		expect(text(await tools.gate_slot!.execute("t4", { action: "grab" }))).toBe(
+			"Error: action must be acquire, release or status.",
+		);
+		expect(
+			text(await tools.gate_slot!.execute("t5", { action: "acquire" })),
+		).toBe("Error: class must be suite or mutation.");
+		expect(called).toBe(false);
+	});
+
+	test("an unreachable board fails without the marker or a queue stamp", async () => {
+		setEnv(slotEnv);
+		let calls = 0;
+		globalThis.fetch = (async () => {
+			calls += 1;
+			throw new Error("connection refused");
+		}) as unknown as typeof fetch;
+		const out = await fakePi().gate_slot!.execute("t1", {
+			action: "acquire",
+			class: "suite",
+		});
+		expect(text(out)).toContain("is unreachable");
+		expect(text(out)).not.toContain("GATE_SLOT_WAIT");
+		expect(calls).toBe(1);
+	});
+
+	test("the board's refusal surfaces its reason", async () => {
+		setEnv(slotEnv);
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({ error: "gate slot needs a valid run token" }),
+				{ status: 403 },
+			)) as unknown as typeof fetch;
+		const out = await fakePi().gate_slot!.execute("t1", {
+			action: "release",
+		});
+		expect(text(out)).toContain("HTTP 403");
+		expect(text(out)).toContain("gate slot needs a valid run token");
+	});
+});
+
 // The card-env guidance must reach the model, not only the process env: turnEnv sets
 // OTTR_CARD_ENV_NOTE and the extension's before_agent_start handler puts the guidance
 // into the session system prompt on its presence (OTTR-1099).

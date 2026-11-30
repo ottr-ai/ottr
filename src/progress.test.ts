@@ -67,6 +67,7 @@ function done(id: string, project: string, commits: number | null): Task {
 		holdRole: null,
 		resumeAfter: null,
 		resumeWhenDone: null,
+		holdKind: null,
 		doneAt: null,
 		cancelledAt: null,
 		commits,
