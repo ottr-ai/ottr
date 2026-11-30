@@ -10065,11 +10065,14 @@ export function createTurnLoop(
 			.filter((t) => t.id !== st.dispatch.turn.id)
 			.at(-1);
 		// This run was the stop's one immediate fallback: hold, never a second fallback. A
-		// later stop on the earlier stop's own provider is a new stop.
+		// later stop on the earlier stop's own provider is a new stop, and so is a stop after
+		// the earlier stop's known reset passed: that provider has quota again, so this stop
+		// gets its own immediate fallback (back to it) instead of a hold to a later reset.
 		const earlier =
 			prior?.error?.startsWith(QUOTA_FALLBACK) === true &&
 			prior.model !== null &&
-			!sameProvider(providerOf(prior.model), providerOf(model))
+			!sameProvider(providerOf(prior.model), providerOf(model)) &&
+			(prior.usageResetAt === null || prior.usageResetAt > now)
 				? { model: prior.model, resetAt: prior.usageResetAt }
 				: null;
 		const namedMs = usageLimitResetMs(st.result);

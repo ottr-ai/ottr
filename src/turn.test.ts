@@ -16290,6 +16290,51 @@ describe("review findings check", () => {
 			expect(held.holdRole).toBeNull();
 		});
 
+		test("OTTR-1371: a fallback stop after the first stop's reset passed continues at once on the recovered provider", async () => {
+			const fakeReset = Date.now() + 3_600_000;
+			const otherReset = Date.now() + 3 * 3_600_000;
+			let rows: Row[] = [];
+			const record = baseRecord();
+			const { store, loop } = await setupWith(record, {
+				commitsAhead: async () => 0,
+				modelRoles: roles,
+				modelFallbacks: chains,
+				quota: async () => quotaOf(rows)(),
+				startRun: scriptedRuns(
+					record,
+					[() => stop("fake/glm"), stop, answer],
+					// The second report omits fake and shows other blocked until +3h.
+					[[["fake", 100, fakeReset]], [["other", 100, otherReset]], []],
+					(r) => {
+						rows = r;
+					},
+				),
+			});
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+			const first = (await store.listTurns(task.id))[0]!;
+			expect(first.usageResetAt).toBe(fakeReset);
+			// The fallback turn runs past the first reset (+1h then +1h+1s): age the
+			// recorded reset into the past, as the clock would.
+			await store.finishTurnState(first.id, { usageResetAt: Date.now() - 1 });
+			await loop.runTurn(store.name, task.id);
+			expect(record.runs).toHaveLength(2);
+			expect(record.runs[1]!.model).toBe("other/model");
+			const queued = (await store.getTask(task.id))!;
+			// No hold until other's +3h reset: fake has quota again.
+			expect(queued.state).toBe("queued");
+			expect(queued.holdUntil).toBeNull();
+			expect(queued.needsReason).toBe(
+				"The run stopped at the provider's usage limit - the board continues the task now on the fallback model fake/glm. Cancel to stop it instead.",
+			);
+			expect(await runnableIds(store)).toContain(task.id);
+			await loop.runTurn(store.name, task.id);
+			expect(record.runs).toHaveLength(3);
+			// The role model fake/glm runs again: a local turn on its role model passes no --model.
+			expect(record.runs[2]!.model).toBeNull();
+			expect((await store.getTask(task.id))!.holdUntil).toBeNull();
+		});
+
 		test("OTTR-1371: a fallback stop keeps the first error's named reset when the reports stay silent", async () => {
 			const at = (ms: number) =>
 				`${new Date(ms).toISOString().slice(0, 19).replace("T", " ")} UTC`;

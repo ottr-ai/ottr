@@ -120,7 +120,11 @@ Each point runs the pick itself, right before it dispatches:
    After a fallback stop, the earlier stop's `usage_reset_at` or its current
    reported reset replaces that time when it is earlier. That hold has no
    chain key, so a third chain provider with quota does not release it. Each
-   stop gets at most one fallback turn.
+   stop gets at most one fallback turn. When the earlier stop's
+   `usage_reset_at` passed before the fallback turn stopped, that provider has
+   quota again: the fallback stop counts as a new stop and gets its own
+   immediate fallback, which goes back to the recovered provider. It does not
+   hold until the later reset.
 3. Check runs (review check, work check): the pick runs before each attempt,
    the retries included, on the attempt's selector and the check role's chain
    (minus the entries this check already ran). A fallback runs the attempt on
