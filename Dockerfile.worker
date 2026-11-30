@@ -20,10 +20,10 @@ ARG RTK_SHA256_AMD64=75f64525711be935657a6b228d929c24bd9d1ab7d640ea374a8b913e5b5
 ARG RTK_SHA256_ARM64=5fd75151feeae2b81b1844fca9889610cc77408361653ef3f95d4b9d3e278f4f
 # ripwire (redhat-et) — call-graph CLI for structure questions before shared-code edits
 # (map, --impact, --affected). A wrong pin 404s the download (fails the build loudly).
-ARG RIPWIRE_VERSION=0.6.10
+ARG RIPWIRE_VERSION=0.7.0
 # Release archive digests, one per target architecture.
-ARG RIPWIRE_SHA256_AMD64=84346e9d487d94c1021810ecb3169ae125bc15529d1662a3463070e851f3be87
-ARG RIPWIRE_SHA256_ARM64=c30c28df31357b648d58d2796d64a5c63e5f1e71d0940bafd007b2dd7c8d15f2
+ARG RIPWIRE_SHA256_AMD64=480494c9a0606088bec95f9fcceca82add9e5c9e3e98b60961fba012773117a3
+ARG RIPWIRE_SHA256_ARM64=127e79428f0f0b7eeffedeee7b462c041c7066e8c645702999be8903ea659f6d
 # gitleaks secret scanner: review gates that name it (e.g. ottr-cloud's AGENTS.md) run
 # `gitleaks git .` on workers. Keep the version and amd64 checksum equal to the CI pin in
 # .github/workflows/ci.yml ("Install gitleaks 8.30.1"). A bump changes both places.
@@ -58,10 +58,10 @@ ARG CURL_VERSION=8.14.1-2+deb13u7
 # Chrome for Testing for the agent layer's chrome-devtools MCP server, which starts the stable
 # channel from /opt/google/chrome/chrome. Its shared libraries come from the projects' package
 # lists (see below). A wrong pin 404s the download (fails the build loudly).
-ARG CHROME_VERSION=154.0.8037.92
+ARG CHROME_VERSION=158.0.8127.88
 # Computed archive digests: Chrome for Testing publishes no checksums.
-ARG CHROME_SHA256_AMD64=ff43322f335e436b2f4dcdfeeec5db032299e335a7e8c1c618b326e100ce8732
-ARG CHROME_SHA256_ARM64=c0af361aab66b24c72e36a4326dce4d7edf4bc23f9aede8af988c2cb6ea3fec0
+ARG CHROME_SHA256_AMD64=59e3b43f8b3aaa292238fbdcfb36a93127debd53e212510dcdc2cc8812b4b57e
+ARG CHROME_SHA256_ARM64=91669b5de79af808d498037dd974e4b09461776a1b5240b3bb656abd17e5d3ab
 # Debian trixie git-lfs version. Projects can keep binary assets in LFS, and the
 # server checks worktrees out through its filters before any package list installs, so it
 # is in the image. A wrong pin fails the build loudly (D1).
