@@ -126,18 +126,28 @@ process.exit(0);`,
 			const done = JSON.parse(lines.at(-1) ?? "{}")[WORKER_DONE] as {
 				exitCode: number | null;
 				stderrTail: string;
+				workerNotes?: string[];
 			};
 			expect(done.exitCode).toBe(0);
-			expect(done.stderrTail).toContain(
-				"ottr run end: run cgroups are off, so processes the run left behind were not killed",
+			expect(done.workerNotes).toContain(
+				"ottr run end: run cgroups are off, so processes the run left behind were not killed; only a run cgroup proves which processes belong to a run",
 			);
-			expect(done.stderrTail).toContain(
-				"ottr run end: run cgroups are off, so the worker keeps the scratch dir",
+			expect(
+				done.workerNotes?.some((l) =>
+					l.startsWith(
+						"ottr run end: run cgroups are off, so the worker keeps the scratch dir ",
+					),
+				),
+			).toBe(true);
+			// omp's stderr stays exact for classify: only the rare drain-fault line,
+			// never the unconditional cleanup notices.
+			expect(done.stderrTail).toBe(
+				"ottr run end: a process outside the run's kill held the output pipes; the worker closed them\n",
 			);
-			// The run's entry is gone at run end, so the kept-scratch line is the
+			// The run's entry is gone at run end, so the kept-scratch note is the
 			// daemon's own record of the path.
 			const kept = /keeps the scratch dir (\S+) \(nothing proves/.exec(
-				done.stderrTail,
+				(done.workerNotes ?? []).join("\n"),
 			);
 			const scratch = kept?.[1] ?? "";
 			expect(scratch).not.toBe("");

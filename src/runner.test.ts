@@ -1347,6 +1347,47 @@ describe("classify", () => {
 		});
 	});
 
+	// OTTR-1395 send-back: the worker daemon's own cleanup notices ride the
+	// sentinel's workerNotes, never omp's stderr. A notice on stderrTail would
+	// break the rejection shape above (a silent cgroups-off death parked at
+	// needs_you instead of queueing the text-only retry).
+	test("2d-b. workerNotes keep the provider-rejection shape exact", () => {
+		const dead = {
+			exitCode: 1,
+			sessionId: null,
+			sawTerminalEnd: false,
+			finalText: "",
+		};
+		const notes = [
+			"ottr run end: run cgroups are off, so processes the run left behind were not killed; only a run cgroup proves which processes belong to a run",
+			"ottr run end: run cgroups are off, so the worker keeps the scratch dir /tmp/run-x-1 (nothing proves that no process still uses it)",
+		];
+		const call = (over: Partial<RunResult> = {}, images?: number) =>
+			classify({
+				kind: "work",
+				result: result({ ...dead, ...over }),
+				git: git(),
+				target: "origin/main",
+				previousError: null,
+				images,
+			});
+		// The notes are on workerNotes: the rejection shape holds, images quarantine.
+		expect(call({ workerNotes: notes }, 2)).toEqual({
+			stage: "in_progress",
+			state: "queued",
+			needsReason:
+				"The provider rejected the attached images (the run died before any output). Quarantining them and retrying text-only.",
+			quarantineImages: true,
+		});
+		// The same notes on the stderr tail would not: the run parks at needs_you
+		// (the death rule reads the notes as omp stderr) instead of queueing.
+		const onStderr = call({ stderrTail: `${notes.join("\n")}\n` }, 2);
+		expect(onStderr.state).toBe("needs_you");
+		expect(onStderr.needsReason).toContain(
+			"omp exited with code 1 before finishing:",
+		);
+	});
+
 	test("2e. a text pre-event exit with a logged HTTP 400 names the evidence file", () => {
 		const dead = {
 			exitCode: 1,

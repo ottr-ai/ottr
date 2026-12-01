@@ -1669,6 +1669,12 @@ export function createRunSink(o: {
 				...r,
 				// After the spread: a caller's raw tail (a worker's sentinel) is redacted too.
 				stderrTail: redact(r.stderrTail, liveSecrets()),
+				// The worker's notices get the same treatment as the tail they mirror.
+				...(r.workerNotes
+					? {
+							workerNotes: r.workerNotes.map((l) => redact(l, liveSecrets())),
+						}
+					: {}),
 			};
 		},
 	};

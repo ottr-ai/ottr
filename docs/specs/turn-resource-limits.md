@@ -9,7 +9,7 @@ process or a stale lock) and the `/dev/null` guard of OTTR-1215
    run cgroups on, the worker kills every process that the run left, and it
    removes the run's scratch only once the cgroup proves that no process of
    the run lives. With run cgroups off, the worker kills nothing past omp and
-   keeps the scratch, and the run's stderr tail says so.
+   keeps the scratch, and the result's workerNotes say so.
 2. The supervisor checks the hosts on each tick. It repairs the faults where a
    repair is safe, and it shows one notice for each finding with its cause.
 
@@ -19,8 +19,8 @@ daemon without `CAP_SYS_PTRACE` (Docker's default) cannot read another uid's
 `/proc/<pid>/environ` or fd links, a same-uid helper does not fix all cases
 (non-dumpable processes, a non-root daemon), and a listening Unix socket
 shows in no fd link at all. The run cgroup is the only ownership proof.
-Without it, cleanup does not run, and the finding and the run's stderr tail
-say so. See "Alternatives considered".
+Without it, cleanup does not run, and the result's workerNotes and the
+finding say so. See "Alternatives considered".
 
 ## Incidents of record (2026-11-22 to 2026-11-29)
 
@@ -136,20 +136,28 @@ the default. `0` turns that one limit off.
   `cgroup.procs`) and removes the cgroup when it is empty. The kill closes
   the inherited pipes, and the stdout tail drains. With run cgroups off, the
   worker kills nothing past omp: no scan can prove which processes belong to
-  the run, so the stderr tail gets one line that says the run's left-behind
-  processes were not killed. A pipe that is still open after 5 s
-  (`RUN_DRAIN_MS`) belongs to a process no kill reached: the worker closes
-  it, and the result's stderr tail says so. A detached run (`/detach`) keeps
-  its processes until its own process exits.
+  the run, so the result carries that fact as one workerNotes line. A pipe
+  that is still open after 5 s (`RUN_DRAIN_MS`) belongs to a process no kill
+  reached: the worker closes it, and the stderr tail says so (a rare fault,
+  like the cap-hit line). A detached run (`/detach`) keeps its processes
+  until its own process exits.
+- **Worker notes**: the daemon's own run-end facts ride the done sentinel's
+  `workerNotes` (and a detached result's `workerNotes`), never omp's stderr:
+  classify's no-stderr death rules need an exact stderr, and a notice on
+  every cgroups-off run would turn a silent provider rejection into a
+  `needs_you`. The client logs each note in the run's log (`! ...` lines) and
+  carries `workerNotes` on the run result. The rare fault lines (a pipe
+  holder the kill could not reach, a cap hit, a failed kill, a cgroup that
+  stayed busy at run end) keep their place on the stderr tail.
 - **Scratch removal**: after the kill, the worker removes the run's scratch
   only when the run cgroup proves that no process of the run lives
   (`cgroup.procs` empty). Else the worker records the scratch in its own
   list of ended runs (`heldScratch`), keeps it, and adds one stderr line
   that names the cause. Without run cgroups there is no proof, so the
-  worker never removes the scratch at run end: the stderr tail gets one
-  line that names the scratch and the reason. The pre-existing aged sweep
-  (`sweepTmpDirs`, the 24 h rule of OTTR-754) stays the second line for
-  scratches that a run without cgroups leaves. The `/tmp` repair
+  worker never removes the scratch at run end: the result's workerNotes get
+  one line that names the scratch and the reason. The pre-existing aged
+  sweep (`sweepTmpDirs`, the 24 h rule of OTTR-754) stays the second line
+  for scratches that a run without cgroups leaves. The `/tmp` repair
   (below) removes a recorded scratch once its cgroup is empty.
 - **Process cap hit**: at run end, a `pids.events` `max` count above zero adds
   one stderr line: `ottr run limit: the run reached its process cap
@@ -296,15 +304,15 @@ the field (an older server) prints `unknown (the board sends no hostFaults)`.
   - A descendant that inherited the run's stdout and stderr dies when the
     run's process exits and the run cgroups are on, and the run's stream ends
     long before the descendant would end by itself. With run cgroups off,
-    the descendant lives on, the pipe is cut off after the drain window, and
-    the stderr tail names the pipe holder and says that the run's left-behind
-    processes were not killed.
+    the descendant lives on, the pipe is cut off after the drain window and
+    named on the stderr tail, and the result's workerNotes say that the
+    run's left-behind processes were not killed.
   - A run's scratch whose run cgroup still holds a live pid stays at run end,
     a `/tmp` repair keeps it while the pid lives, and the next repair after
     the cgroup empties removes it once. A run's scratch with no run cgroup
-    stays at run end, the stderr tail says so, and a full-`/tmp` repair with
-    a live Unix listener's socket inside it never touches the scratch: after
-    the repair, the listener still accepts a connection
+    stays at run end, the result's workerNotes say so, and a full-`/tmp`
+    repair with a live Unix listener's socket inside it never touches the
+    scratch: after the repair, the listener still accepts a connection
     (`bun test src/hostFaults.test.ts`).
 - Drills, one for each supervisor check (tests that plant the real fault
   where the container allows it):
@@ -333,9 +341,10 @@ the field (an older server) prints `unknown (the board sends no hostFaults)`.
   of OTTR-1395. It needs a root host, because a descendant runs as uid 65534.
   It starts the worker daemon code path and runs, one per case: a run whose
   uid-65534 descendant inherits its stdout, with run cgroups off (the run
-  ends, the stderr tail names the not-killed processes and the kept scratch,
-  and the descendant stays alive), and with run cgroups on (the descendant
-  dies at run end even cross-uid, the cgroup empties, and the scratch goes);
+  ends, the result's workerNotes name the not-killed processes and the kept
+  scratch, and the descendant stays alive), and with run cgroups on (the
+  descendant dies at run end even cross-uid, the cgroup empties, and the
+  scratch goes);
   and a full-`/tmp` repair over a recorded scratch that holds a live
   uid-65534 Unix listener (the listener still accepts a connection after the
   repair). It prints `PASS`/`FAIL` for each case.
@@ -415,7 +424,7 @@ the field (an older server) prints `unknown (the board sends no hostFaults)`.
   line.
 - With run cgroups off (Podman, Docker before 28.0), the worker kills nothing
   past omp, and a descendant that the run leaves keeps running until it ends
-  by itself. The run's stderr tail and the `limits-off` finding make this
+  by itself. The result's workerNotes and the `limits-off` finding make this
   visible; the scratch cap stop still ends the run's own process at once.
 - Without run cgroups, every run's scratch stays until the aged sweep takes
   it (the 24 h age rule of OTTR-754) or the operator removes it. A host

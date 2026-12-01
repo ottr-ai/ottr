@@ -268,6 +268,9 @@ export interface DetachedRun {
 		memoryLimitBytes?: number | null;
 		/** Why the worker stopped the run at a run limit (the scratch cap). */
 		limitStop?: string;
+		/** The daemon's own run-end notices (docs/specs/turn-resource-limits.md); they
+		 * never enter omp's stderr. */
+		workerNotes?: string[];
 	};
 	killed?: boolean;
 }
@@ -1039,11 +1042,17 @@ export function serveWorker(opts: {
 			partial: "",
 			dropping: false,
 			stderrTail: "",
+			notes: [],
 		};
 		const appendStderr = (text: string): void => {
 			state.stderrTail = `${state.stderrTail}${text}`
 				.replace(/\r\n/g, "\n")
 				.slice(-4000);
+		};
+		// The daemon's own notices: they never enter omp's stderr (classify's
+		// no-stderr death rules need an exact tail); they ride the sentinel.
+		const appendNote = (text: string): void => {
+			state.notes.push(text.replace(/\n$/, ""));
 		};
 		child.stderr?.on("data", (chunk: Buffer) =>
 			appendStderr(chunk.toString("utf8")),
@@ -1055,12 +1064,13 @@ export function serveWorker(opts: {
 		// The kill of every process the run has or left: the run cgroup's kill when
 		// run cgroups are on. Without a cgroup there is no kill: no scan can prove
 		// which processes belong to the run (docs/specs/turn-resource-limits.md,
-		// "Ownership proof"), so the stderr tail says that nothing past omp was
-		// killed, and the pipes' drain window cuts the output off.
+		// "Ownership proof"). The fact rides the sentinel's workerNotes: omp's
+		// stderr stays exact for classify, and the pipes' drain window cuts the
+		// output off.
 		const killRunProcesses = async (): Promise<void> => {
 			if (cgroup === null) {
-				appendStderr(
-					`ottr run end: run cgroups are off, so processes the run left behind were not killed; only a run cgroup proves which processes belong to a run\n`,
+				appendNote(
+					`ottr run end: run cgroups are off, so processes the run left behind were not killed; only a run cgroup proves which processes belong to a run`,
 				);
 				return;
 			}
@@ -1095,9 +1105,10 @@ export function serveWorker(opts: {
 		// on the pipes' close, which an inherited stdout can hold open forever). The
 		// run's cgroup kill runs first, then the lease goes. The scratch goes only
 		// when the run cgroup proves that no process of the run is left; without a
-		// cgroup there is no proof, so the scratch stays and the stderr tail says so.
-		// A cgroup that still holds a process records the scratch for the /tmp repair
-		// (heldScratch), which removes it once the cgroup is empty.
+		// cgroup there is no proof, so the scratch stays (the sentinel's workerNotes
+		// say so). A cgroup that still holds a process records the scratch for the
+		// /tmp repair (heldScratch), which removes it once the cgroup is empty; that
+		// fault is rare, so its line rides the stderr tail like the cap-hit line.
 		const endRun = async (): Promise<void> => {
 			clearInterval(scratchWatch);
 			const capHits = cgroup === null ? 0 : pidsCapHits(cgroup);
@@ -1109,8 +1120,8 @@ export function serveWorker(opts: {
 				);
 			release();
 			if (cgroup === null) {
-				appendStderr(
-					`ottr run end: run cgroups are off, so the worker keeps the scratch dir ${scratch} (nothing proves that no process still uses it)\n`,
+				appendNote(
+					`ottr run end: run cgroups are off, so the worker keeps the scratch dir ${scratch} (nothing proves that no process still uses it)`,
 				);
 				return;
 			}
@@ -1499,6 +1510,10 @@ interface RunStreamState {
 	partial: string;
 	dropping: boolean;
 	stderrTail: string;
+	/** The daemon's own run-end notices (docs/specs/turn-resource-limits.md): they ride
+	 * the done sentinel's `workerNotes`, never omp's stderr, so classify's no-stderr
+	 * rules stay exact. */
+	notes: string[];
 	limitStop?: string;
 }
 
@@ -1613,6 +1628,8 @@ function finishRun(
 	let oomField: { oomKilled: true; memoryLimitBytes: number | null } | {} = {};
 	const limitField =
 		state.limitStop === undefined ? {} : { limitStop: state.limitStop };
+	const notesField =
+		state.notes.length > 0 ? { workerNotes: [...state.notes] } : {};
 	if (code === null && args.oomBefore !== null) {
 		const after = oomSnapshot(args.cgroupRoot);
 		if (after !== null && after.oomKill > args.oomBefore.oomKill)
@@ -1628,12 +1645,13 @@ function finishRun(
 			...driftField,
 			...oomField,
 			...limitField,
+			...notesField,
 		};
 		return;
 	}
 	if (state.partial.length > 0) push(`${state.partial}\n`);
 	push(
-		`${JSON.stringify({ [WORKER_DONE]: { exitCode: code ?? null, stderrTail: state.stderrTail, host: hostname(), ...driftField, ...oomField, ...limitField } })}\n`,
+		`${JSON.stringify({ [WORKER_DONE]: { exitCode: code ?? null, stderrTail: state.stderrTail, host: hostname(), ...driftField, ...oomField, ...limitField, ...notesField } })}\n`,
 	);
 	closeController();
 }
@@ -1740,6 +1758,7 @@ function parseSentinel(line: string): {
 	oomKilled?: boolean;
 	memoryLimitBytes?: number | null;
 	limitStop?: string;
+	workerNotes?: string[];
 } | null {
 	const stringList = (v: unknown): v is string[] =>
 		Array.isArray(v) && v.length > 0 && v.every((l) => typeof l === "string");
@@ -1774,6 +1793,9 @@ function parseSentinel(line: string): {
 					: {}),
 				...(typeof done.limitStop === "string" && done.limitStop !== ""
 					? { limitStop: done.limitStop }
+					: {}),
+				...(stringList(done.workerNotes)
+					? { workerNotes: done.workerNotes }
 					: {}),
 			};
 	} catch {
@@ -1874,6 +1896,10 @@ function settleSentinel(
 ): void {
 	for (const l of sentinel.stderrTail.split("\n"))
 		if (l.trim()) sink.stderrLine(l);
+	// The daemon's own notices: they show in the run log like stderr lines, but
+	// they never enter result.stderrTail (classify's no-stderr rules need an
+	// exact omp stderr).
+	for (const l of sentinel.workerNotes ?? []) if (l.trim()) sink.stderrLine(l);
 	finish(
 		sink.result({
 			exitCode: sentinel.exitCode,
@@ -1896,6 +1922,9 @@ function settleSentinel(
 				: {}),
 			...(sentinel.limitStop !== undefined
 				? { limitStop: sentinel.limitStop }
+				: {}),
+			...(sentinel.workerNotes !== undefined
+				? { workerNotes: sentinel.workerNotes }
 				: {}),
 		}),
 	);

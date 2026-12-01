@@ -1048,9 +1048,9 @@ Spec: [docs/specs/turn-resource-limits.md](specs/turn-resource-limits.md).
   every process of the run, also one that holds the run's output pipes, and removes the
   run's scratch once the run's cgroup is empty. Else it keeps the scratch, names the
   cause in the run's stderr tail, and removes it in a later `/tmp` repair. Without run
-  cgroups the worker kills nothing past omp, keeps every scratch until the aged sweep
-  or the operator removes it, and the run's stderr tail says both. The `/tmp` repair
-  never deletes any other path.
+  cgroups the worker kills nothing past omp and keeps every scratch until the aged sweep
+  or the operator removes it; the run's `workerNotes` (shown in the run log) say both.
+  The `/tmp` repair never deletes any other path.
 
 To prove the limits in a worker container with writable cgroups, run the drill from a
 source checkout. The image has `src/` but no `scripts/`, so copy the drill in first:
@@ -1075,7 +1075,7 @@ docker compose exec worker-a bun /app/scripts/drill-run-cleanup.ts
 ```
 
 The drill runs a run whose descendant runs as uid 65534, with run cgroups off (the
-descendant survives, the stderr tail names the not-killed processes and the kept
+descendant survives, the run's `workerNotes` name the not-killed processes and the kept
 scratch) and with run cgroups on (the descendant dies at run end, the scratch goes),
 and a full-`/tmp` repair over a live uid-65534 Unix listener inside a scratch (the
 listener still accepts a connection). It prints `PASS` or `FAIL` for each case, exits

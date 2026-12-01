@@ -38,6 +38,7 @@ const UID = 65534;
 interface Done {
 	exitCode: number | null;
 	stderrTail: string;
+	workerNotes?: string[];
 }
 
 let failed = false;
@@ -158,25 +159,34 @@ try {
 				"drill-cleanup-off",
 				descendantScript(pidFile, beat),
 			);
-			const scratch1 = offBase.server.runScratches().at(-1) ?? "";
+			// The run's entry is gone at run end; the kept-scratch note is the
+			// daemon's own record of the path.
+			const scratch1 =
+				/keeps the scratch dir (\S+) \(nothing proves/.exec(
+					(r1.done.workerNotes ?? []).join("\n"),
+				)?.[1] ?? "";
 			check(
 				"case 1: the run ends with exit 0",
 				r1.done.exitCode === 0,
 				`exit ${r1.done.exitCode}`,
 			);
 			check(
-				"case 1: the stderr tail says the left-behind processes were not killed",
-				r1.done.stderrTail.includes(
-					"run cgroups are off, so processes the run left behind were not killed",
+				"case 1: the workerNotes say the left-behind processes were not killed",
+				(r1.done.workerNotes ?? []).some((l) =>
+					l.includes(
+						"run cgroups are off, so processes the run left behind were not killed",
+					),
 				),
-				`stderr tail: ${JSON.stringify(r1.done.stderrTail.slice(-400))}`,
+				`workerNotes: ${JSON.stringify(r1.done.workerNotes)}`,
 			);
 			check(
-				"case 1: the stderr tail says the scratch stays",
-				r1.done.stderrTail.includes(
-					"run cgroups are off, so the worker keeps the scratch dir",
+				"case 1: the workerNotes say the scratch stays",
+				(r1.done.workerNotes ?? []).some((l) =>
+					l.includes(
+						"run cgroups are off, so the worker keeps the scratch dir",
+					),
 				),
-				`stderr tail: ${JSON.stringify(r1.done.stderrTail.slice(-400))}`,
+				`workerNotes: ${JSON.stringify(r1.done.workerNotes)}`,
 			);
 			check(
 				"case 1: the scratch stays on disk",
@@ -199,18 +209,21 @@ try {
 		{
 			// Case 3: cgroups off, a uid-65534 Unix listener inside the scratch
 			// survives a full-/tmp repair.
-			const sock = join(offBase.cwd, "case3.sock");
 			const script =
 				`chmod 757 "$TMPDIR"; setpriv --reuid=${UID} --regid=${UID} --clear-groups ` +
-				`python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(5); time.sleep(300)' ` +
-				`sh "${sock}" & wait`;
+				`python3 -c 'import socket,os,time; s=socket.socket(socket.AF_UNIX); s.bind(os.path.join(os.environ["TMPDIR"],"repair.sock")); s.listen(5); time.sleep(300)' ` +
+				`& wait`;
 			const r3 = await run(offBase, "drill-cleanup-listener", script);
 			check(
 				"case 3: the run ends with exit 0",
 				r3.done.exitCode === 0,
 				`exit ${r3.done.exitCode}`,
 			);
-			const scratch3 = offBase.server.runScratches().at(-1) ?? "";
+			const scratch3 =
+				/keeps the scratch dir (\S+) \(nothing proves/.exec(
+					(r3.done.workerNotes ?? []).join("\n"),
+				)?.[1] ?? "";
+			const sock = join(scratch3, "repair.sock");
 			const repaired = await (async () => {
 				const res = await fetch(
 					`http://127.0.0.1:${offBase.server.port}/hostfaults`,
@@ -272,7 +285,6 @@ try {
 				"drill-cleanup-on",
 				descendantScript(pidFile, beat),
 			);
-			const scratch2 = onBase.server.runScratches().at(-1) ?? "";
 			check(
 				"case 2: the run ends with exit 0",
 				r2.done.exitCode === 0,
@@ -283,19 +295,12 @@ try {
 				existsSync(beat) && (await beatsStalled(beat)),
 				"the descendant's beats continue",
 			);
+			// No cleanup notes: the kill emptied the cgroup, so the scratch went
+			// and nothing was left behind.
 			check(
-				"case 2: the scratch went with the run",
-				scratch2 === "" || !existsSync(scratch2),
-				`scratch ${scratch2} stayed`,
-			);
-			check(
-				"case 2: the run cgroup went with the run",
-				!(
-					cgroupsOn.runsDir !== null &&
-					scratch2 !== "" &&
-					existsSync(join(cgroupsOn.runsDir, scratch2))
-				),
-				"the run cgroup stayed",
+				"case 2: the workerNotes stay empty",
+				(r2.done.workerNotes ?? []).length === 0,
+				`workerNotes: ${JSON.stringify(r2.done.workerNotes)}`,
 			);
 		} finally {
 			onBase.server.stop(true);

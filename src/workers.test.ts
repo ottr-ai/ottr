@@ -1831,6 +1831,7 @@ if (process.argv[2] === "hold") setTimeout(() => process.exit(0), 25000);`,
 		exitCode: number | null;
 		stderrTail: string;
 		limitStop?: string;
+		workerNotes?: string[];
 	}
 	const runBody = (id: string, argv: string[]): string =>
 		JSON.stringify({ id, argv, cwd: dir, stdin: "", env: {} });
@@ -1851,9 +1852,10 @@ if (process.argv[2] === "hold") setTimeout(() => process.exit(0), 25000);`,
 	}
 
 	// OTTR-1395: without run cgroups nothing proves which processes belong to the
-	// run, so the run end kills nothing past omp. The stderr tail says so, and the
-	// scratch stays (nothing proves that no process still uses it).
-	test("a child that outlives its run stays alive when run cgroups are off, and the stderr tail says so", async () => {
+	// run, so the run end kills nothing past omp. The facts ride the sentinel's
+	// workerNotes (omp's stderr stays exact for classify), and the scratch stays
+	// (nothing proves that no process still uses it).
+	test("a child that outlives its run stays alive when run cgroups are off, and the workerNotes say so", async () => {
 		const beat = join(dir, "outlive-beat");
 		const stop = join(dir, "outlive-stop");
 		const url = start({ ompPath: process.execPath });
@@ -1866,12 +1868,18 @@ if (process.argv[2] === "hold") setTimeout(() => process.exit(0), 25000);`,
 			]);
 			expect(done.exitCode).toBe(0);
 			expect(readBeat(beat)).not.toBe("");
-			expect(done.stderrTail).toContain(
-				"ottr run end: run cgroups are off, so processes the run left behind were not killed",
+			expect(done.workerNotes).toContain(
+				"ottr run end: run cgroups are off, so processes the run left behind were not killed; only a run cgroup proves which processes belong to a run",
 			);
-			expect(done.stderrTail).toContain(
-				"ottr run end: run cgroups are off, so the worker keeps the scratch dir",
-			);
+			expect(
+				done.workerNotes?.some((l) =>
+					l.startsWith(
+						"ottr run end: run cgroups are off, so the worker keeps the scratch dir ",
+					),
+				),
+			).toBe(true);
+			// omp's stderr stays empty: the notices never enter it.
+			expect(done.stderrTail).toBe("");
 			// The outliving child beats on: the kill did not reach it.
 			await awaitBeatAdvance(
 				beat,
@@ -2080,15 +2088,21 @@ process.exit(0);`,
 			// before that ended on the run's own process exit plus the drain.
 			expect(Date.now() - startedAt).toBeLessThan(15_000);
 			expect(done.exitCode).toBe(0);
-			expect(done.stderrTail).toContain(
-				"ottr run end: a process outside the run's kill held the output pipes; the worker closed them",
+			// The rare drain fault keeps its stderr line; the unconditional cleanup
+			// facts ride workerNotes instead of omp's stderr.
+			expect(done.stderrTail).toBe(
+				"ottr run end: a process outside the run's kill held the output pipes; the worker closed them\n",
 			);
-			expect(done.stderrTail).toContain(
-				"ottr run end: run cgroups are off, so processes the run left behind were not killed",
+			expect(done.workerNotes).toContain(
+				"ottr run end: run cgroups are off, so processes the run left behind were not killed; only a run cgroup proves which processes belong to a run",
 			);
-			expect(done.stderrTail).toContain(
-				"ottr run end: run cgroups are off, so the worker keeps the scratch dir",
-			);
+			expect(
+				done.workerNotes?.some((l) =>
+					l.startsWith(
+						"ottr run end: run cgroups are off, so the worker keeps the scratch dir ",
+					),
+				),
+			).toBe(true);
 			expect(server.runStarts()).toEqual([]);
 			// The pipe-holding descendant beats on.
 			await awaitBeatAdvance(

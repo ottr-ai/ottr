@@ -1086,6 +1086,10 @@ export interface RunResult {
 	killed: boolean;
 	/** Last 4000 chars of stderr. */
 	stderrTail: string;
+	/** The worker daemon's own run-end notices (`workerNotes` on the done sentinel,
+	 * docs/specs/turn-resource-limits.md): cleanup facts that must stay out of omp's
+	 * stderr, because classify's no-stderr death rules need an exact tail. */
+	workerNotes?: string[];
 	/** Where the run executed: `worker <url hostname> (<container hostname>)` for a worker dispatch
 	 * (the container hostname rides the worker's done sentinel), `board (<server hostname>)` for a
 	 * local spawn. Absent when the run never started (lost worker, dispatch failure). */
