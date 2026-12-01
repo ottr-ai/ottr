@@ -1173,6 +1173,12 @@ export interface Next {
 	/** The turn died in the provider-rejects-images shape: the caller moves the attached files to
 	 * .tasks/quarantine/<task>/ and the queued state retries text-only. */
 	quarantineImages?: boolean;
+	/** True only on the two classify parks that speak for the agent's own report — the
+	 * needs_you receipt (report_outcome) and askedRule's ask park. It alone lets a tracked
+	 * resume wait (docs/specs/resume-waits.md) land on the park: every guard rule's park
+	 * (run shape, limits, deaths, drift) omits it, so no guard inherits a wait by default.
+	 * Never persisted: the settle reads it before any write. */
+	resumeWaitOrigin?: true;
 }
 
 // ---- Fork research ----

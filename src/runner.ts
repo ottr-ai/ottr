@@ -445,7 +445,7 @@ export function renderEvent(ev: unknown): string {
 }
 
 /** Opens every background-wait reason; classify matches it in the previous turn's error. */
-const BACKGROUND_WAIT =
+export const BACKGROUND_WAIT =
 	"The agent ended its turn while waiting on a background job";
 
 /** Opens the worker-lost reason; classify matches it in the previous turn's error. */
@@ -615,6 +615,15 @@ const needsAt = (stage: Next["stage"], reason: string): Next => ({
 	stage,
 	state: "needs_you",
 	needsReason: reason,
+});
+
+/** The park that speaks for the agent's own report — the needs_you receipt or the ask —
+ * with `resumeWaitOrigin` set: the only parks a tracked resume wait may land on
+ * (docs/specs/resume-waits.md). Guard rules build plain needsAt parks, which never
+ * carry the marker, so no run-shape guard inherits a wait. */
+const receiptPark = (stage: Next["stage"], reason: string): Next => ({
+	...needsAt(stage, reason),
+	resumeWaitOrigin: true,
 });
 
 /** The provision guard outweighs every other rule: a run that left the alate-provisioned
@@ -851,6 +860,9 @@ const askedRule: ClassifyRule = (o, stage) => {
 		state: "needs_you",
 		needsReason: `Wants your answer: ${q.length > 160 ? `${q.slice(0, 160)}…` : q}${asked.length > 1 ? ` (+${asked.length - 1} more)` : ""}`,
 		asked,
+		// The ask park speaks for the agent's own pause: it may carry a tracked
+		// resume wait, which the resume then spends (docs/specs/resume-waits.md).
+		resumeWaitOrigin: true,
 	};
 };
 
@@ -1019,7 +1031,10 @@ export function classify(o: ClassifyInput): Next {
 	}
 	const oc = o.result.outcome;
 	if (oc === null) return receiptFallback(o, stage);
-	return needsAt(stage, oc.question?.trim() ? oc.question.trim() : oc.summary);
+	return receiptPark(
+		stage,
+		oc.question?.trim() ? oc.question.trim() : oc.summary,
+	);
 }
 
 /** The ready refusal's tail for an unclean tree: a microVM's tree is gone after the run, so

@@ -83,6 +83,9 @@ import { openPullRequest } from "./prs.ts";
 import { publishRelease as realPublishRelease } from "./release.ts";
 import {
 	hitUsageLimit,
+	MODEL_RESTORE,
+	OOM_KILL,
+	BACKGROUND_WAIT as RUNNER_BACKGROUND_WAIT,
 	startRun as realStartRun,
 	WORKER_LOST,
 } from "./runner.ts";
@@ -20594,10 +20597,219 @@ describe("turn resume wait (report_outcome resumeAfter/resumeWhenDone)", () => {
 		expect(after.resumeAfter).toBeNull();
 		expect(after.resumeWhenDone).toBeNull();
 	});
-});
 
-// OTTR-45: while a second-model check runs, the card must stay in_progress/running so the
-// schedule tick neither starts the chained merge turn nor settles a parked review early.
+	// Send-back 3, one test per classify guard rule that outranks the receipt:
+	// each park speaks for run shape, not for the agent's report, so the wait
+	// must clear and the guard's reason must stand. No tick may queue over it.
+	/** resumeCase whose run reports the plain needs_you receipt with a past wait
+	 * plus one run-shape trigger — a guard rule's park must drop the wait. */
+	async function guardCase(run: Partial<RunResult>) {
+		const { store, loop } = await resumeCase(
+			() => ({
+				status: "needs_you",
+				summary: "waiting for the window",
+				resumeAfter: new Date(Date.now() - 1000).toISOString(),
+			}),
+			{
+				startRun: async (_o: Parameters<TurnOps["startRun"]>[0]) => ({
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome: {
+								status: "needs_you",
+								summary: "waiting for the window",
+								resumeAfter: new Date(Date.now() - 1000).toISOString(),
+							} satisfies Outcome,
+							...run,
+						}),
+					),
+					kill: async () => {},
+				}),
+			},
+		);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+		return { store, task };
+	}
+
+	/** One guard-rule assertion: the guard's reason stands, the agent's summary is
+	 * gone, and both resume columns stay null. */
+	async function expectGuardClears(
+		run: Partial<RunResult>,
+		reasonPrefix: string,
+	): Promise<void> {
+		const { store, task } = await guardCase(run);
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason!.startsWith(reasonPrefix)).toBe(true);
+		expect(after.needsReason).not.toContain("waiting for the window");
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+		await store.close();
+	}
+
+	/** Plants two finished turn rows so the run's previousError carries `error`. */
+	async function plantPreviousError(
+		store: ProjectStore,
+		taskId: string,
+		error: string,
+	): Promise<void> {
+		const t1 = await store.startTurn(taskId, "work", "p", 1);
+		await store.finishTurn(t1.id, {
+			endedAt: Date.now(),
+			error: "earlier failure",
+		});
+		const t2 = await store.startTurn(taskId, "work", "p", 2);
+		await store.finishTurn(t2.id, { endedAt: Date.now(), error });
+	}
+
+	test("a provision-drift park clears the tracked wait", async () => {
+		await expectGuardClears(
+			{ provisionDrift: ["AGENTS.md"] },
+			"A turn changed the alate-provisioned agent layer",
+		);
+	});
+
+	test("a run-limit park clears the tracked wait", async () => {
+		await expectGuardClears(
+			{ limitStop: "the scratch cap is full" },
+			"The run stopped at its run limit",
+		);
+	});
+
+	test("an approval-refused park clears the tracked wait", async () => {
+		await expectGuardClears(
+			{ approvalRefused: true },
+			"A tool call needed approval",
+		);
+	});
+
+	test("a death exit clears the tracked wait", async () => {
+		await expectGuardClears(
+			{ exitCode: 1 },
+			"omp exited with code 1 before finishing",
+		);
+	});
+
+	test("a repeated background-wait park clears the tracked wait", async () => {
+		const { store, loop } = await resumeCase(
+			() => ({
+				status: "needs_you",
+				summary: "waiting for the window",
+				resumeAfter: new Date(Date.now() - 1000).toISOString(),
+			}),
+			{
+				startRun: async (_o: Parameters<TurnOps["startRun"]>[0]) => ({
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome: {
+								status: "needs_you",
+								summary: "waiting for the window",
+								resumeAfter: new Date(Date.now() - 1000).toISOString(),
+							} satisfies Outcome,
+							sawTerminalEnd: false,
+						}),
+					),
+					kill: async () => {},
+				}),
+			},
+		);
+		const task = await store.createTask("work please");
+		await plantPreviousError(store, task.id, RUNNER_BACKGROUND_WAIT);
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(
+			after.needsReason!.startsWith(`${RUNNER_BACKGROUND_WAIT} again`),
+		).toBe(true);
+		expect(after.needsReason).not.toContain("waiting for the window");
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+		await store.close();
+	});
+
+	/** The repeat-shape guardCase: the run triggers one of the previous-error
+	 * guards and the card's earlier turn row carries that guard's opening line. */
+	async function repeatGuardCase(
+		run: Partial<RunResult>,
+		previousError: string,
+	) {
+		const { store, loop } = await resumeCase(
+			() => ({
+				status: "needs_you",
+				summary: "waiting for the window",
+				resumeAfter: new Date(Date.now() - 1000).toISOString(),
+			}),
+			{
+				startRun: async (_o: Parameters<TurnOps["startRun"]>[0]) => ({
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome: {
+								status: "needs_you",
+								summary: "waiting for the window",
+								resumeAfter: new Date(Date.now() - 1000).toISOString(),
+							} satisfies Outcome,
+							...run,
+						}),
+					),
+					kill: async () => {},
+				}),
+			},
+		);
+		const task = await store.createTask("work please");
+		await plantPreviousError(store, task.id, previousError);
+		await loop.runTurn(store.name, task.id);
+		return { store, task };
+	}
+
+	/** The repeat guards share the assertion body: the rule's own park stands and
+	 * both resume columns stay null. */
+	async function expectRepeatGuardClears(
+		run: Partial<RunResult>,
+		previousError: string,
+		reasonPrefix: string,
+	): Promise<void> {
+		const { store, task } = await repeatGuardCase(run, previousError);
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason!.startsWith(reasonPrefix)).toBe(true);
+		expect(after.needsReason).not.toContain("waiting for the window");
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+		await store.close();
+	}
+
+	test("a lost-worker repeat park clears the tracked wait", async () => {
+		await expectRepeatGuardClears(
+			{ workerLost: true },
+			WORKER_LOST,
+			`${WORKER_LOST} again`,
+		);
+	});
+
+	test("an OOM repeat park clears the tracked wait", async () => {
+		await expectRepeatGuardClears(
+			{ oomKilled: true, memoryLimitBytes: null, exitCode: null },
+			OOM_KILL,
+			`${OOM_KILL}) again`,
+		);
+	});
+
+	test("a failed model-restore retry clears the tracked wait", async () => {
+		await expectRepeatGuardClears(
+			{
+				exitCode: 1,
+				providerError: "Could not restore model zai/glm-5.3-flash",
+			},
+			MODEL_RESTORE,
+			MODEL_RESTORE,
+		);
+	});
+});
 describe("card state while a second-model check runs", () => {
 	const passVerdict = () =>
 		runResult({

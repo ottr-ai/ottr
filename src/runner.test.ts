@@ -1829,6 +1829,7 @@ describe("classify", () => {
 			state: "needs_you",
 			needsReason: "Wants your answer: Which way?",
 			asked: ask,
+			resumeWaitOrigin: true,
 		});
 		// A long question truncates in the reason; the payload stays whole.
 		expect(
@@ -1854,6 +1855,7 @@ describe("classify", () => {
 			state: "needs_you",
 			needsReason: "Wants your answer: Which way?",
 			asked: textAsk,
+			resumeWaitOrigin: true,
 		});
 	});
 
@@ -1875,6 +1877,9 @@ describe("classify", () => {
 			state: "needs_you",
 			needsReason: "Wants your answer: Which way?",
 			asked: ask,
+			// The ask park speaks for the agent's own pause: it may carry a
+			// tracked resume wait (docs/specs/resume-waits.md).
+			resumeWaitOrigin: true,
 		});
 		// The agent asked, then finished ready on its own: the merge queue logic owns the card again.
 		expect(run("work", result({ asked: ask, outcome: outcome() }))).toEqual({
@@ -2198,6 +2203,8 @@ describe("classify", () => {
 			stage: "in_progress",
 			state: "needs_you",
 			needsReason: "Which key?",
+			// The plain needs_you receipt may carry a tracked resume wait.
+			resumeWaitOrigin: true,
 		});
 		expect(
 			run(
@@ -2210,6 +2217,7 @@ describe("classify", () => {
 			stage: "merging",
 			state: "needs_you",
 			needsReason: "conflict",
+			resumeWaitOrigin: true,
 		});
 	});
 });

@@ -9952,14 +9952,16 @@ export function createTurnLoop(
 					dir: ops.http400Dir,
 				}),
 		});
-		// OTTR-1401 send-back 2: mark classify's park as the resume wait's only
-		// possible home, by reference. The wait's origin is never derived from
-		// reason text — a guard park built before or after validation (a merge-hold
-		// mismatch, a failed push, a main-guard ask) is a different object, and an
-		// ask park (askedRule) is this exact object, so both forge and loss fail
-		// safe. settleResumeWait checks the mark; planSettleWrite re-checks it
-		// against the settle's final park.
-		st.resumeWaitPark = next;
+		// OTTR-1401 send-backs: the resume wait's only possible home is a park that
+		// DECLARES receipt origin (receiptPark — the needs_you receipt and askedRule's
+		// ask park). Classify's guard rules outrank the receipt fallback, so the
+		// returned park can be a run-shape guard (provision drift, run limit, approval
+		// refusal, death, background-wait repeat, worker lost, OOM, model restore);
+		// those parks carry no marker and must never inherit the agent's wait. The
+		// origin is object identity from here on: settleResumeWait checks the mark,
+		// planSettleWrite re-checks it against the settle's final park. No reason text
+		// ever decides the wait's origin.
+		st.resumeWaitPark = next.resumeWaitOrigin === true ? next : null;
 		// OTTR-1056: without this divert, classify queues a merge turn whose ship
 		// pins the same head and the CI watch re-answers the same failure. The tree
 		// is the already-verified shipped tree, so the card settles merging/idle:

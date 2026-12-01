@@ -77,18 +77,22 @@ runs after `settleReportedDeps` and before `parkCardKind`:
 - refusal: both null and the park reason becomes the refusal text.
 - valid: the epoch ms and the id.
 
-The wait's origin is object identity, never reason text. `classifyTurnEnd`
-marks classify's park at its birth (`st.resumeWaitPark`); `settleResumeWait`
+The wait's origin is a structural declaration plus object identity, never
+reason text. Classify's two receipt parks — the `needs_you` receipt and
+`askedRule`'s ask park — set `resumeWaitOrigin` on the `Next` they build;
+every guard rule's park omits it. `classifyTurnEnd` marks the park as the
+wait's only possible home only when that flag is set, `settleResumeWait`
 honors the fields only on that exact object, and `planSettleWrite` re-checks
 the identity against the settle's final park after every park-replacing step
 (the unreadable report park, the kept-files park, the cross-project and
 own-project main guards, and `planMergeHolds` with its deferred `holdPark`).
-A guard park built before the transform (a failed merge push, a merge-hold
-mismatch) or after it is a different object, so its wait clears to nulls — a
-guard ask outranks the agent's wait, and a summary that happens to quote a
-guard's fixed reason text cannot forge the wait onto it. An ask park
-(`askedRule`) is classify's own product, so a park that carries an outstanding
-ask keeps the wait; the resume spends the ask.
+So a guard park can never inherit the wait — not the run-shape guards that
+outrank the receipt (provision drift, run limit, approval refusal, death,
+background-wait repeat, worker lost, OOM, model restore), not the guards that
+replace the park later — and an outcome summary that happens to quote a
+guard's fixed reason text cannot forge the wait onto it. An ask park is
+classify's own product, so a park that carries an outstanding ask keeps the
+wait; the resume spends the ask.
 
 `settledCardState` spreads `st.resumeWait` when the check does not defer the
 write; `writePostCheckState` spreads it into the deferred patch. The transform
@@ -171,6 +175,11 @@ Sequence tests with the real store, each failing before the change:
 11. An outcome whose summary text equals a guard's fixed park reason (the
     merge-hold mismatch text) cannot carry the wait onto the guard park: the
     columns stay null when the merge guard replaces the park.
+12. Every classify guard rule that outranks the receipt keeps its park
+    wait-free: provision drift, a run-limit stop, a refused approval, a death
+    exit, a repeated background wait, a lost worker, an OOM repeat, and a
+    failed model-restore retry all park needs_you with both columns null —
+    only a park that declares receipt origin may carry the wait.
 
 ## Non-goals
 
