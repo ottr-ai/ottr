@@ -715,19 +715,39 @@ export const RESUME_AFTER_CAP_MS = 14 * 24 * 60 * 60 * 1000;
 
 /** The ISO 8601 shapes report_outcome's resumeAfter accepts: a plain date or a date-time
  * with an explicit zone (`Z` or `±HH:MM`). A zoneless date-time is refused: the worker's
- * zone is not the board's. */
+ * zone is not the board's. Capture groups feed the calendar check. */
 const RESUME_AFTER_RE =
-	/^\d{4}-\d{2}-\d{2}([Tt]\d{2}:\d{2}(:\d{2}(\.\d+)?)?([Zz]|[+-]\d{2}:\d{2}))?$/;
+	/^(\d{4})-(\d{2})-(\d{2})(?:[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|z|[+-]\d{2}:\d{2}))?$/;
+
+/** Days in a month, leap years included: every 4th year except century years not
+ * divisible by 400. */
+const MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
 
 /** Validates one report_outcome resumeAfter against `now` (pure, docs/specs/resume-waits.md):
  * `at` is the epoch ms (a date-only value parses as UTC midnight), `invalid` names a value
- * outside the accepted shapes or one Date.parse cannot read, `distant` a time more than the
- * cap ahead. A past or present time is valid and resumes at the next tick. */
+ * outside the accepted shapes, with impossible calendar parts, or one Date.parse cannot
+ * read (`2026-02-30` must not roll over into March), `distant` a time more than the cap
+ * ahead. A past or present time is valid and resumes at the next tick. */
 export function parseResumeAfter(
 	value: string,
 	now: number,
 ): { ok: true; at: number } | { ok: false; why: "invalid" | "distant" } {
-	if (!RESUME_AFTER_RE.test(value)) return { ok: false, why: "invalid" };
+	const m = RESUME_AFTER_RE.exec(value);
+	if (m === null) return { ok: false, why: "invalid" };
+	const year = Number(m[1]);
+	const month = Number(m[2]);
+	const day = Number(m[3]);
+	if (month < 1 || month > 12) return { ok: false, why: "invalid" };
+	const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+	const monthDays = month === 2 && leap ? 29 : (MONTH_DAYS[month - 1] ?? 0);
+	if (day < 1 || day > monthDays) return { ok: false, why: "invalid" };
+	if (m[4] !== undefined) {
+		const hour = Number(m[4]);
+		const minute = Number(m[5]!);
+		const second = m[6] !== undefined ? Number(m[6]) : 0;
+		if (hour > 23 || minute > 59 || second > 59)
+			return { ok: false, why: "invalid" };
+	}
 	const at = Date.parse(value);
 	if (!Number.isFinite(at)) return { ok: false, why: "invalid" };
 	if (at > now + RESUME_AFTER_CAP_MS) return { ok: false, why: "distant" };

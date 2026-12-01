@@ -6920,43 +6920,43 @@ describe("turn survivor rounds", () => {
 	});
 });
 
-describe("turn ci watch pinning", () => {
-	async function mergeDoneSetup(overrides: FixtureOps) {
-		const record = baseRecord();
-		const setup = await setupWith(record, {
-			holdFollowUps: true,
-			isIntegrated: async () => true,
-			targetSha: async () => "sha-pushed",
-			startRun: async (o: {
-				prompt: string;
-				onSession?: (sid: string) => void;
-			}) => {
-				record.runs.push(o as never);
-				await o.onSession?.("sess-1");
-				return {
-					pid: 4242,
-					done: Promise.resolve(
-						runResult({
-							outcome: {
-								status: "integrated",
-								summary: "landed",
-							} satisfies Outcome,
-						}),
-					),
-					kill: async () => {},
-				};
-			},
-			...overrides,
-		});
-		const task = await setup.store.createTask("merge please");
-		await setup.store.updateTask(task.id, {
-			stage: "merging",
-			worktree: "wt-m",
-			branch: "ott/m",
-		});
-		return { ...setup, task };
-	}
+async function mergeDoneSetup(overrides: FixtureOps) {
+	const record = baseRecord();
+	const setup = await setupWith(record, {
+		holdFollowUps: true,
+		isIntegrated: async () => true,
+		targetSha: async () => "sha-pushed",
+		startRun: async (o: {
+			prompt: string;
+			onSession?: (sid: string) => void;
+		}) => {
+			record.runs.push(o as never);
+			await o.onSession?.("sess-1");
+			return {
+				pid: 4242,
+				done: Promise.resolve(
+					runResult({
+						outcome: {
+							status: "integrated",
+							summary: "landed",
+						} satisfies Outcome,
+					}),
+				),
+				kill: async () => {},
+			};
+		},
+		...overrides,
+	});
+	const task = await setup.store.createTask("merge please");
+	await setup.store.updateTask(task.id, {
+		stage: "merging",
+		worktree: "wt-m",
+		branch: "ott/m",
+	});
+	return { ...setup, task };
+}
 
+describe("turn ci watch pinning", () => {
 	test("matching local and pushed tips pin the push sha", async () => {
 		const { store, record, loop, task } = await mergeDoneSetup({
 			targetSha: async (_mainPath: string, ref: string) =>
@@ -20399,6 +20399,102 @@ describe("turn resume wait (report_outcome resumeAfter/resumeWhenDone)", () => {
 		const after = (await store.getTask(task.id))!;
 		expect(after.stage).toBe("merging");
 		expect(after.state).toBe("queued");
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+	});
+
+	// Send-back: a guard that replaces the outcome park must spend the wait. The
+	// own-project main guard's ask fires on every guarded work settle; here main
+	// moved to a stray tip during the run, so the ask wins and no column stores.
+	test("a main-guard ask replaces the park and clears the tracked wait", async () => {
+		let mainReads = 0;
+		const { store, loop } = await resumeCase(
+			() => ({
+				status: "needs_you",
+				summary: "waiting for the window",
+				resumeAfter: new Date(Date.now() - 1000).toISOString(),
+			}),
+			{
+				targetSha: async (_mainPath: string, ref: string) => {
+					if (ref !== "refs/heads/main") return null;
+					mainReads += 1;
+					// The dispatch read records the base; the settle's guard read sees main moved.
+					return mainReads === 1 ? "base-sha" : "moved-sha";
+				},
+			},
+		);
+		const task = await store.createTask("work please");
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("Main moved to ");
+		expect(after.needsReason).not.toContain("waiting for the window");
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+	});
+
+	// A second replacement site, on merge turns: a hold-approved merge whose push
+	// set carries patches beyond the head parks on the mismatch reason instead of
+	// the agent's wait, so the wait must clear with the park it replaced.
+	test("a merge-hold mismatch replaces the park and clears the tracked wait", async () => {
+		const { store, loop, task } = await mergeDoneSetup({
+			mergeHoldMismatch: async () => ({
+				mismatch: true,
+				pushDiff: "diff --git a/evil.txt b/evil.txt",
+				auditedTip: null,
+			}),
+			startRun: async (_o: {
+				prompt: string;
+				onSession?: (sid: string) => void;
+			}) => {
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome: {
+								status: "needs_you",
+								summary: "waiting for the review",
+								resumeAfter: new Date(Date.now() - 1000).toISOString(),
+							} satisfies Outcome,
+						}),
+					),
+					kill: async () => {},
+				};
+			},
+		});
+		// The approved hold head the audit judges the push set against.
+		await store.updateTask(task.id, {
+			updateIds: ["x@1"],
+			updateMergeHead: "sha-approved",
+		});
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).not.toContain("waiting for the review");
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+	});
+
+	// Send-back: an impossible calendar date must refuse, not roll over (Date.parse
+	// reads 2026-02-30 as March 2 on this runtime).
+	test("an impossible calendar date parks naming resumeAfter, columns null", async () => {
+		const { store, loop } = await resumeCase(() => ({
+			status: "needs_you",
+			summary: "waiting",
+			resumeAfter: "2026-02-30T12:00:00Z",
+		}));
+		const task = await store.createTask("work please");
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("resumeAfter");
+		expect(after.needsReason).toContain("not a valid ISO time");
 		expect(after.resumeAfter).toBeNull();
 		expect(after.resumeWhenDone).toBeNull();
 	});

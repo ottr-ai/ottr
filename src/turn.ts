@@ -2133,8 +2133,15 @@ type TurnSettle = {
 	holdPark: Next | null;
 	/** OTTR-1401 (docs/specs/resume-waits.md): the tracked resume wait this settle stores.
 	 * Both keys always present; null when the park carries no wait — every settle write
-	 * carries both columns, so a leave-from-park clears the spent wait. */
+	 * carries both columns, so a leave-from-park clears the spent wait. planSettleWrite
+	 * finalizes it once the settle's park replacements have run (see resumeWaitPark). */
 	resumeWait: { resumeAfter: number | null; resumeWhenDone: string | null };
+	/** OTTR-1401 send-back: the exact park object the validated wait applies to —
+	 * the outcome's needs_you park as settleResumeWait saw it. Null when no wait
+	 * was validated. planSettleWrite compares the settle's final park against it,
+	 * so a guard that replaced the park (main-guard ask, kept files, failed push,
+	 * hold mismatch, a merge hold) clears the wait instead of storing it. */
+	resumeWaitPark: Next | null;
 	/** The exact commit the last successful target-ref operation applies. */
 	mainTip: string | null;
 	/** The post-merge check's diff base (docs/specs/server-run-gates.md), read once
@@ -7822,6 +7829,7 @@ export function createTurnLoop(
 			holdReason: null,
 			holdPark: null,
 			resumeWait: { resumeAfter: null, resumeWhenDone: null },
+			resumeWaitPark: null,
 			mainTip: null,
 			postMergeBase: null,
 			workCard: false,
@@ -10885,6 +10893,18 @@ export function createTurnLoop(
 		const outcome = st.result.outcome;
 		if (outcome?.status !== "needs_you" || next.state !== "needs_you") {
 			st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
+			st.resumeWaitPark = null;
+			return next;
+		}
+		// The fields honor only the outcome's own park. A guard that replaced the
+		// park before this transform runs — a failed merge push, a merge-hold
+		// mismatch (both build their park ahead of this chain) — carries a reason
+		// the agent never wrote, so the wait refuses here instead of riding the
+		// guard park. classify's plain receipt park carries the trimmed question,
+		// else the summary.
+		if (next.needsReason !== (outcome.question?.trim() || outcome.summary)) {
+			st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
+			st.resumeWaitPark = null;
 			return next;
 		}
 		if (
@@ -10892,6 +10912,7 @@ export function createTurnLoop(
 			outcome.resumeWhenDone === undefined
 		) {
 			st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
+			st.resumeWaitPark = null;
 			return next;
 		}
 		// planSettleWrite stamps st.now after this chain, so the settle's clock here is
@@ -10902,6 +10923,7 @@ export function createTurnLoop(
 			const parsed = parseResumeAfter(outcome.resumeAfter, now);
 			if (!parsed.ok) {
 				st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
+				st.resumeWaitPark = null;
 				return parkBadDep(
 					next,
 					parsed.why === "invalid"
@@ -10915,6 +10937,7 @@ export function createTurnLoop(
 		if (outcome.resumeWhenDone !== undefined) {
 			if (outcome.resumeWhenDone === st.id) {
 				st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
+				st.resumeWaitPark = null;
 				return parkBadDep(
 					next,
 					`report_outcome's resumeWhenDone names #${outcome.resumeWhenDone}, which is this card itself. Reply to continue, or cancel the card.`,
@@ -10928,6 +10951,7 @@ export function createTurnLoop(
 			const r = resolveDep(outcome.resumeWhenDone, depProjects, ownDep);
 			if (!("task" in r)) {
 				st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
+				st.resumeWaitPark = null;
 				return parkBadDep(
 					next,
 					resumeWhenMissReason(outcome.resumeWhenDone, r, ownDep.name),
@@ -10936,6 +10960,10 @@ export function createTurnLoop(
 			resumeWhenDone = outcome.resumeWhenDone;
 		}
 		st.resumeWait = { resumeAfter, resumeWhenDone };
+		// The wait rides this exact park object: planSettleWrite compares its final
+		// park against it, so a later guard replacement (main-guard ask, kept files,
+		// a merge hold) spends the wait instead of storing it over the guard park.
+		st.resumeWaitPark = next;
 		return next;
 	}
 
@@ -12057,7 +12085,15 @@ export function createTurnLoop(
 				};
 		}
 		await measureSettleGit(st, planned);
-		return await planMergeHolds(st, planned);
+		const final = await planMergeHolds(st, planned);
+		// OTTR-1401 send-back: the validated wait applies only to the outcome park.
+		// A guard that replaced the park — the main-guard ask, kept files, an
+		// unreadable report, a failed push, a hold mismatch, a UI-shot refusal, or
+		// planMergeHolds' hold (its deferred holdPark included) — spent the agent's
+		// park, so the wait clears: no tick may queue over the guard question.
+		if ((st.holdPark ?? final) !== st.resumeWaitPark)
+			st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
+		return final;
 	}
 
 	/** A research card's deliverable is the report file: archive it before the worktree goes,

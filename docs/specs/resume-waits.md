@@ -40,9 +40,12 @@ agent's own reason is replaced by the refusal.
 
 - `resumeAfter` must parse as ISO 8601: `YYYY-MM-DD` (UTC midnight) or
   date-time with an explicit zone (`Z` or `±HH:MM`). A zoneless date-time is
-  refused (the worker's zone is not the board's). A time in the past or
-  present is valid and resumes at the next tick. A time more than 14 days
-  ahead of the settle's clock is refused.
+  refused (the worker's zone is not the board's). The calendar parts must be
+  real: a month outside 1-12, a day outside the month's length (leap years
+  included), an hour over 23, or a minute or second over 59 is refused, so
+  `2026-02-30` never rolls over into March. A time in the past or present is
+  valid and resumes at the next tick. A time more than 14 days ahead of the
+  settle's clock is refused.
 - `resumeWhenDone` must name an existing card in this or another project and
   must not name the reporting card itself. A target already `done` or
   cancelled when the park lands is valid: the pass queues the card at the next
@@ -72,7 +75,17 @@ runs after `settleReportedDeps` and before `parkCardKind`:
 
 - outcome not `needs_you` or final state not a `needs_you` park: both null.
 - refusal: both null and the park reason becomes the refusal text.
-- valid: the epoch ms and the id.
+- valid: the epoch ms and the id, plus the park object itself, marked on the
+  settle (`st.resumeWaitPark`).
+
+The wait lands only when the settle's FINAL park is still the marked outcome
+park. `planSettleWrite` decides after every park-replacing step (the unreadable
+report park, the kept-files park, the cross-project and own-project main
+guards, and `planMergeHolds` with its deferred `holdPark`): when the final park
+is a different object — a guard ask, a kept reason, a failed push, a hold
+mismatch, a UI-shot refusal, or a merge hold — the wait clears to nulls. A
+guard ask outranks the agent's wait: the card stays parked on the guard
+question, and the next tick cannot queue over it.
 
 `settledCardState` spreads `st.resumeWait` when the check does not defer the
 write; `writePostCheckState` spreads it into the deferred patch. The transform
@@ -138,14 +151,18 @@ Sequence tests with the real store, each failing before the change:
    `done`, then queues with the done message.
 4. A park whose target is already `done` (or cancelled) at park time queues at
    the next tick with the matching message.
-5. An invalid (zoneless, unparseable) or more-than-14-days-ahead `resumeAfter`
-   is refused: the card parks on the refusal, no column is stored.
+5. An invalid (zoneless, unparseable, impossible calendar date) or
+   more-than-14-days-ahead `resumeAfter` is refused: the card parks on the
+   refusal, no column is stored.
 6. A `resumeWhenDone` that names an unknown card or the card itself is
    refused.
 7. A reason text that only quotes a date (no fields) parks and never resumes:
    ticks do not requeue it.
 8. A reply from the operator queues the parked card at once and clears the
    columns.
+9. A guard that replaces the outcome park (the own-project main guard's ask,
+   kept files, a merge hold) leaves both columns null: the final park is not
+   the agent's wait, and no tick queues over the guard question.
 
 ## Non-goals
 

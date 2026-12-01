@@ -54,6 +54,7 @@ import {
 	overrideWorkBlockers,
 	PUSH_HOLD,
 	parseCheckVerdicts,
+	parseResumeAfter,
 	parseWorkCheck,
 	pickLowPriority,
 	pickRunnable,
@@ -3924,5 +3925,64 @@ describe("OTTR-1252: one outcome selector for every validation reader", () => {
 			},
 		];
 		expect(validationOutcomes("R", rows).size).toBe(0);
+	});
+});
+
+// OTTR-1401 send-back: Date.parse rolls impossible calendar dates over on this
+// runtime (2026-02-30 reads as March 2), so the validator checks the parts itself.
+describe("parseResumeAfter refuses impossible calendar dates", () => {
+	const now = Date.parse("2026-02-27T00:00:00Z");
+	const ok = (value: string) => parseResumeAfter(value, now);
+	const invalid = (value: string) =>
+		expect(ok(value)).toEqual({ ok: false, why: "invalid" });
+
+	test("February 30 does not roll into March", () => {
+		invalid("2026-02-30T12:00:00Z");
+		invalid("2026-02-30");
+	});
+
+	test("a day beyond the month's length refuses", () => {
+		invalid("2026-04-31");
+		invalid("2026-06-31T00:00:00Z");
+		invalid("2026-01-32");
+		invalid("2026-01-00");
+	});
+
+	test("February 29 refuses off a leap year and accepts a leap year", () => {
+		invalid("2025-02-29T00:00:00Z");
+		invalid("2100-02-29T00:00:00Z");
+		// `now` sits inside the 14-day cap for the accepted leap date.
+		expect(
+			parseResumeAfter(
+				"2028-02-29T00:00:00Z",
+				Date.parse("2028-02-20T00:00:00Z"),
+			),
+		).toEqual({ ok: true, at: Date.parse("2028-02-29T00:00:00Z") });
+		expect(ok("2000-02-29")).toEqual({
+			ok: true,
+			at: Date.parse("2000-02-29"),
+		});
+	});
+
+	test("a month outside 1-12 refuses", () => {
+		invalid("2026-13-01");
+		invalid("2026-00-10T00:00:00Z");
+	});
+
+	test("time parts over their range refuse", () => {
+		invalid("2026-03-01T24:00:00Z");
+		invalid("2026-03-01T12:60:00Z");
+		invalid("2026-03-01T12:00:60Z");
+	});
+
+	test("real dates keep parsing, past and future", () => {
+		expect(ok("2026-02-28T12:00:00Z")).toEqual({
+			ok: true,
+			at: Date.parse("2026-02-28T12:00:00Z"),
+		});
+		expect(ok("2026-02-26")).toEqual({
+			ok: true,
+			at: Date.parse("2026-02-26"),
+		});
 	});
 });
