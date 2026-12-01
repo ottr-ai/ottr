@@ -88,8 +88,9 @@ try {
   assert.deepEqual(await global.gateSlotClaimExpire(gateNow + 9, 600_000), []);
   assert.deepEqual(await global.gateSlotClaimExpire(gateNow + 600_010, 600_000), ['gate other/g-third']);
   assert.deepEqual((await global.gateSlotView()).queue[0].claimedAt, null);
-  // The sweep drops entries whose run is not live; drop removes every row of a task.
-  await global.gateSlotSweep([{ project: 'gate other', task: 'g-third', turn: 99 }]);
+  // The sweep drops entries whose run is not live, re-validated at commit time
+  // against the row's current turn AND mode; drop removes every row of a task.
+  await global.gateSlotSweep([{ project: 'gate other', task: 'g-third', turn: 99, mode: 'queue' }]);
   assert.deepEqual((await global.gateSlotView()).queue.map(row => row.task), ['g-queued']);
   await global.gateSlotDropTask(project, 'g-queued');
   assert.deepEqual(await global.gateSlotView(), { holder: null, queue: [] });

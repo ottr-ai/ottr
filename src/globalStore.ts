@@ -439,13 +439,48 @@ export class GlobalStore {
 	 * matches one dead entry on all three fields. The service layer resolves
 	 * liveness outside this transaction; the sweep only deletes what it named. */
 	async gateSlotSweep(
-		dead: readonly { project: string; task: string; turn: number }[],
+		dead: readonly {
+			project: string;
+			task: string;
+			turn: number;
+			mode: string;
+		}[],
 	): Promise<{ droppedRows: number; freedHolder: boolean }> {
 		return this.transaction(async () => {
 			const holder = await this.gateSlotHolder();
 			let droppedRows = 0;
 			let freedHolder = false;
 			for (const entry of dead) {
+				if (entry.mode === "holder") {
+					// The holder entry frees on the exact triple, which the holder
+					// row itself proves — no waiter row to re-read.
+					if (
+						holder !== null &&
+						holder.project === entry.project &&
+						holder.task === entry.task &&
+						holder.turn === entry.turn
+					) {
+						await this.db.run("DELETE FROM gate_slots WHERE id = ?", [
+							GATE_SLOT_ID,
+						]);
+						freedHolder = true;
+					}
+					continue;
+				}
+				// Commit-time revalidation (the sweep-transition blocker): the
+				// judgment rode a snapshot, and the row may have transitioned while
+				// the liveness reads ran — a poll row that stamped itself to
+				// queue-mode, or one whose turn a restart refreshed. Re-read the
+				// row and delete only when its turn AND mode still match the
+				// judged shape; a transitioned row is alive under another rule,
+				// and the next read re-judges it.
+				const row = await this.db
+					.query<{ turn: number; mode: string }, [string, string, string]>(
+						"SELECT turn, mode FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ?",
+					)
+					.get(GATE_SLOT_ID, entry.project, entry.task);
+				if (row === null || row.turn !== entry.turn || row.mode !== entry.mode)
+					continue;
 				const res = await this.db.run(
 					"DELETE FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ? AND turn = ?",
 					[GATE_SLOT_ID, entry.project, entry.task, entry.turn],

@@ -687,7 +687,7 @@ async function gateSlotFetch(
 		const why = err instanceof Error ? err.message : String(err);
 		return {
 			ok: false,
-			text: `Error: the board at ${env.base} is unreachable (${why}). Report the blocker.`,
+			text: `Error: the board at ${env.base} is unreachable (${why}).`,
 		};
 	}
 	const parsed = (await res.json().catch(() => null)) as Record<
@@ -1301,7 +1301,15 @@ export default function (pi: Pi) {
 				);
 			}
 			if (action === "status") {
-				const out = await gateSlotFetch(env, "GET", "/api/gate-slot");
+				// Blocker [unreachable-tool-route]: the GET view stays on the admin
+				// wall, which a turn can never pass — the status rides the same
+				// grant-bound POST channel as acquire, queue, and release.
+				const out = await gateSlotFetch(
+					env,
+					"POST",
+					"/api/gate-slot/status",
+					{},
+				);
 				if (!out.ok) return textResult(out.text);
 				return textResult(gateSlotStatusText(out.body));
 			}

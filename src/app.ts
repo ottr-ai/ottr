@@ -6039,7 +6039,7 @@ export async function createApp(deps: AppDeps) {
 		// holds no run-token grant to acquire the slot with.
 		const gateSlot =
 			req.method === "POST"
-				? /^\/api\/gate-slot\/(acquire|queue|release)$/.exec(path)
+				? /^\/api\/gate-slot\/(acquire|queue|release|status)$/.exec(path)
 				: null;
 		if (req.method !== "POST" || (m === null && gateSlot === null))
 			return json({ error: "this host only files cards" }, 403);
@@ -16077,6 +16077,22 @@ export async function createApp(deps: AppDeps) {
 		return json({ ok: true });
 	}
 
+	async function handlePOSTGateSlotStatus(
+		req: BunRequest<"/api/gate-slot/status">,
+	): Promise<Response> {
+		// Blocker [unreachable-tool-route]: the tool's status action rides the
+		// same grant-bound POST channel as acquire, queue, and release — the GET
+		// view stays on the admin wall, which a turn can never pass. Read-only:
+		// any valid grant (bound or not) may see the holder and the queue.
+		const grant = gateSlotGrantOf(req);
+		if (grant === null)
+			return json(
+				{ error: "gate_slot needs this run's own credential (OTTR_RUN_TOKEN)" },
+				403,
+			);
+		return json(await gateSlotOps.global.gateSlotView());
+	}
+
 	async function handlePOSTGateSlotRelease(
 		req: BunRequest<"/api/gate-slot/release">,
 	): Promise<Response> {
@@ -18263,6 +18279,13 @@ export async function createApp(deps: AppDeps) {
 		"/api/gate-slot/release": {
 			POST: async (req) =>
 				await api(req, async () => await handlePOSTGateSlotRelease(req)),
+		},
+		"/api/gate-slot/status": {
+			// Blocker [unreachable-tool-route]: the tool's status action rides the
+			// same grant-bound POST channel as the other actions — the GET view
+			// stays on the admin wall, which a turn can never pass.
+			POST: async (req) =>
+				await api(req, async () => await handlePOSTGateSlotStatus(req)),
 		},
 		"/api/gate-slot": {
 			GET: async (req) => await api(req, async () => await handleGETGateSlot()),

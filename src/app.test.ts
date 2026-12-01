@@ -36408,6 +36408,59 @@ describe("gate-slot endpoint", () => {
 		}
 	});
 
+	test("the status action rides the grant-bound POST channel", async () => {
+		// Blocker [unreachable-tool-route]: the tool's status action GETs the
+		// admin wall, which a turn can never pass — production always answered
+		// 403 while the stubbed extension tests passed. The POST /status route
+		// gives the action the same grant-bound channel as acquire and release.
+		const noGrant = await post(
+			"/api/gate-slot/status",
+			{},
+			asTurn(BOARD_TOKEN),
+		);
+		expect(noGrant.status).toBe(403);
+		const holder = await store.createTask("gate slot status holder", null);
+		// The turn row lands before the grant issues, as production does: the
+		// grant binds its own turn (the identity the handlers use).
+		const turn = await store.startTurn(holder.id, "work", "gate", null);
+		const token = runTokens.issue({
+			project: "p1",
+			taskId: holder.id,
+			turn: turn.id,
+		});
+		try {
+			const acq = await post(
+				"/api/gate-slot/acquire",
+				{ class: "suite" },
+				asRun(token),
+			);
+			expect(await acq.json()).toEqual({ status: "granted" });
+			const status = await post("/api/gate-slot/status", {}, asRun(token));
+			expect(status.status).toBe(200);
+			const view = (await status.json()) as {
+				holder: { task: string; turn: number } | null;
+				queue: unknown[];
+			};
+			expect(view.holder).toMatchObject({ task: holder.id, turn: turn.id });
+			expect(view.queue).toEqual([]);
+			// The VM path reaches the same channel.
+			const vmCard = await store.createTask("gate slot status vm", null);
+			const vm = vmTokens.issue({
+				project: "p1",
+				taskId: vmCard.id,
+				branch: `ott/${vmCard.id.toLowerCase()}`,
+				repoPath: projectDir,
+				worktree: join(projectDir, ".worktrees", vmCard.id),
+			});
+			const vmStatus = await post("/api/gate-slot/status", {}, asTurn(vm));
+			expect(vmStatus.status).toBe(200);
+			vmTokens.revoke(vm);
+		} finally {
+			await store.finishTurn(turn.id, { endedAt: Date.now() });
+			await post("/api/gate-slot/release", {}, asRun(token));
+		}
+	});
+
 	test("a microVM turn acquires and releases the slot through its vm grant", async () => {
 		// Blocker [unsupported-turn-path]: a microVM turn holds no run token — its
 		// vm grant binds the same project and task, and the wall admits it for the

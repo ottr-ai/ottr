@@ -167,9 +167,20 @@ Liveness is MODE-AWARE, and the mode decides the rule:
   turn into the board queue): it stays while its card is queued and
   uncancelled. Mode-blind turn liveness would delete a waiting card's
   reservation, orphan its hold, and let a newcomer jump the FIFO.
+- A read FAULT is unknown, and unknown preserves: the resolver is
+  three-valued (live / dead / unknown), and only a definite negative sweeps.
+  Sweeping on a fault freed a live holder while its turn stayed open (the
+  fail-open-liveness blocker); a preserved entry is bounded by the claim
+  expiry and retried by the tick, and a preserved-but-dead entry self-heals
+  through its card's own restart and acquire.
 
 A race between a liveness snapshot and a commit self-heals, because every
-settle path releases by exact turn id.
+settle path releases by exact turn id — and the sweep itself is
+commit-validated: `gateSlotSweep` re-reads each named row inside its
+transaction and deletes only when the row's current turn AND mode still match
+the judged shape. A row that transitioned while the liveness reads ran (a
+poll row that stamped itself to queue-mode, or one whose turn a restart
+refreshed) is skipped, and the next read re-judges its current shape.
 
 The gate-slot POSTs accept two caller credentials, and both bind the caller to
 ONE turn at issue: this run's token (classic worker and local turns) and this
@@ -178,7 +189,9 @@ x-board-token). The handlers take the caller's identity turn from the grant —
 never from the card's current open turn — so a predecessor run can neither
 acquire-grant nor release against its replacement's holder. A grant whose
 turn was never bound cannot prove identity: acquire and queue answer 403, and
-release answers freed:false (the sweep owns a dead holder). MicroVM turns
+release answers freed:false (the sweep owns a dead holder). The status action
+rides the same grant-bound POST channel (`POST /api/gate-slot/status`);
+read-only, any valid grant may see the holder and the queue. MicroVM turns
 take the slot like every other turn.
 
 ### Death, end, restart

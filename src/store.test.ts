@@ -1352,13 +1352,14 @@ describe("gate slot store (OTTR-1387)", () => {
 				{ status: "queued", position: 2 },
 				{ status: "queued", position: 3 },
 			]);
-			// The sweep is one transaction of pure deletes named by the exact
-			// (project, task, turn) of each dead entry.
+			// The sweep is one transaction of pure deletes, re-validated at commit
+			// time against the row's current turn AND mode: only entries whose row
+			// still matches the judged shape drop (the sweep-transition blocker).
 			expect(
 				await global.gateSlotSweep([
-					{ project: "p-1", task: "t-1", turn: 5 },
-					{ project: "p-2", task: "t-2", turn: 6 },
-					{ project: "p-3", task: "t-3", turn: 7 },
+					{ project: "p-1", task: "t-1", turn: 5, mode: "holder" },
+					{ project: "p-2", task: "t-2", turn: 6, mode: "poll" },
+					{ project: "p-3", task: "t-3", turn: 7, mode: "poll" },
 				]),
 			).toEqual({ droppedRows: 2, freedHolder: true });
 			expect(await global.gateSlotView()).toEqual({ holder: null, queue: [] });
@@ -1375,7 +1376,9 @@ describe("gate slot store (OTTR-1387)", () => {
 			// The identity stays exact on the holder too: a wrong turn frees
 			// nothing, and a repeat sweep of the same entry is idempotent.
 			expect(
-				await global.gateSlotSweep([{ project: "p-4", task: "t-4", turn: 7 }]),
+				await global.gateSlotSweep([
+					{ project: "p-4", task: "t-4", turn: 7, mode: "holder" },
+				]),
 			).toEqual({ droppedRows: 0, freedHolder: false });
 			expect((await global.gateSlotView()).holder).toMatchObject({
 				project: "p-4",
@@ -1383,7 +1386,9 @@ describe("gate slot store (OTTR-1387)", () => {
 				turn: 8,
 			});
 			expect(
-				await global.gateSlotSweep([{ project: "p-4", task: "t-4", turn: 8 }]),
+				await global.gateSlotSweep([
+					{ project: "p-4", task: "t-4", turn: 8, mode: "holder" },
+				]),
 			).toEqual({ droppedRows: 0, freedHolder: true });
 			expect(await global.gateSlotView()).toEqual({ holder: null, queue: [] });
 		} finally {

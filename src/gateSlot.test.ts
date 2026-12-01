@@ -186,6 +186,120 @@ describe("gate slot helpers", () => {
 		expect((await g.gateSlotView()).holder).toMatchObject({ task: a.id });
 	});
 
+	test("a sweep that raced a poll-to-queue stamp keeps the reservation", async () => {
+		// Blocker [queue-transition-sweep-race]: the sweep judged a SNAPSHOT. A
+		// waiter whose budget ended stamps its row to queue-mode and its turn
+		// ends while the sweep's liveness reads are in flight — the stale
+		// poll/turn judgment then deleted a live board-queue reservation and
+		// orphaned its hold. The store now revalidates turn AND mode at commit
+		// time: a transitioned row is skipped, and the next read re-judges it.
+		const g = await openGlobal();
+		const p = await openProject(`p-race-${seq}`);
+		const holder = await p.createTask("race holder");
+		const waiter = await p.createTask("race waiter");
+		const hTurn = await p.startTurn(holder.id, "work", "holder turn", null);
+		const wTurn = await p.startTurn(waiter.id, "work", "waiter turn", null);
+		await p.updateTask(waiter.id, {
+			holdKind: "gate-slot",
+			holdUntil: 3_000,
+			needsReason: "waiting for the host gate slot (position 2)",
+		});
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: holder.id,
+				turn: hTurn.id,
+				class: "suite",
+				now: 1_000,
+			}),
+		).toEqual({ status: "granted" });
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: waiter.id,
+				turn: wTurn.id,
+				class: "suite",
+				now: 1_001,
+			}),
+		).toEqual({ status: "queued", position: 2 });
+		// Gate the sweep's liveness read, and land the budget-end transition
+		// while the read is in flight: the row stamps to queue-mode (the same
+		// turn, as the budget-end stamp does) and the turn ends.
+		const gate = Promise.withResolvers<void>();
+		const gatedStore = {
+			getTask: (id: string) => p.getTask(id),
+			updateTask: (id: string, patch: Record<string, unknown>) =>
+				p.updateTask(id, patch),
+			listTurns: async (id: string) => {
+				await gate.promise;
+				return p.listTurns(id);
+			},
+		};
+		const raceOps: GateSlotOps = {
+			global: g,
+			storeFor: (project) =>
+				project === "proj" ? (gatedStore as never) : undefined,
+			schedule: () => {},
+			log: () => {},
+		};
+		const sweep = sweepGateSlot(raceOps);
+		// The sweep's liveness read is blocked on the gate. Land the budget-end
+		// transition while it waits: the row stamps to queue-mode (the same turn,
+		// as the budget-end stamp does) and the turn ends. Only then does the
+		// read resume — it must judge the row by its CURRENT shape, not the
+		// snapshot's.
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: waiter.id,
+			turn: wTurn.id,
+			class: "suite",
+			now: 2_000,
+		});
+		await p.finishTurn(wTurn.id, { endedAt: 2_500 });
+		gate.resolve();
+		await sweep;
+		// The transitioned reservation survived: the stale poll judgment did not
+		// delete it, and the hold is not orphaned. The holder itself is live and
+		// stays held (fail-closed kept it through the faulted read).
+		const view = await g.gateSlotView();
+		expect(view.holder).toMatchObject({ task: holder.id, turn: hTurn.id });
+		expect(view.queue).toHaveLength(1);
+		expect(view.queue[0]).toMatchObject({
+			task: waiter.id,
+			mode: "queue",
+			turn: wTurn.id,
+		});
+		// The holder's service release then frees the slot; the tick-shaped
+		// advance claims the surviving reservation, clears the hold, and kicks
+		// the scheduler — the FIFO place is kept.
+		const scheduleCalls: number[] = [];
+		const out = await releaseGateSlotForTask(
+			opsFor(g, { proj: p }, [], scheduleCalls),
+			"proj",
+			holder.id,
+			hTurn.id,
+		);
+		expect(out).toEqual({ freed: true });
+		expect(scheduleCalls).toHaveLength(1);
+		const held = await p.getTask(waiter.id);
+		expect(held?.holdKind).toBeNull();
+		const claimedView = await g.gateSlotView();
+		expect(claimedView.holder).toBeNull();
+		expect(claimedView.queue[0]).toMatchObject({
+			task: waiter.id,
+			claimedAt: expect.any(Number),
+		});
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: waiter.id,
+				turn: wTurn.id,
+				class: "suite",
+				now: 4_000,
+			}),
+		).toEqual({ status: "granted" });
+	});
+
 	test("the release sweeps poll waiters whose turn is closed or whose store is gone", async () => {
 		const g = await openGlobal();
 		const p = await openProject(`p-dead-${seq}`);

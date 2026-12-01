@@ -2375,8 +2375,11 @@ describe("gate_slot tool", () => {
 			);
 		}) as unknown as typeof fetch;
 		const out = await fakePi().gate_slot!.execute("t1", { action: "status" });
-		expect(seen!.url).toBe("http://ottr:8080/api/gate-slot");
-		expect(seen!.init.method).toBe("GET");
+		// Blocker [unreachable-tool-route]: the status rides the grant-bound POST
+		// channel (the GET view stays on the admin wall, which a turn can never
+		// pass) — same headers, JSON body, the /status path.
+		expect(seen!.url).toBe("http://ottr:8080/api/gate-slot/status");
+		expect(seen!.init.method).toBe("POST");
 		expect(seen!.init.headers).toMatchObject({
 			"x-run-token": "run-token",
 			origin: "http://ottr:8080",
