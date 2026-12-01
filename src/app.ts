@@ -6044,13 +6044,18 @@ export async function createApp(deps: AppDeps) {
 		if (req.method !== "POST" || (m === null && gateSlot === null))
 			return json({ error: "this host only files cards" }, 403);
 		if (vm !== null) {
+			// A VM turn runs heavy gates too, so the gate-slot POSTs ride its own
+			// token: the vm grant binds project and task exactly like a run token,
+			// and the route's identity resolution reads it (gateSlotGrantOf).
 			const refused =
-				m === null
+				m === null && gateSlot === null
 					? json(
 							{ error: "this token files cards only in its own project" },
 							403,
 						)
-					: vmCardRefusal(m, vm.project);
+					: m !== null
+						? vmCardRefusal(m, vm.project)
+						: null;
 			if (refused !== null) return refused;
 			admittedVmGrants.set(req, vm);
 		}
@@ -15968,6 +15973,26 @@ export async function createApp(deps: AppDeps) {
 		return turn;
 	}
 
+	/** The gate-slot POSTs' caller identity: this run's token when the turn
+	 * holds one (classic worker and local turns), else this turn's VM grant (a
+	 * microVM turn holds no boot token, so its vm token rides x-board-token —
+	 * vmTokens.check answers null for the real boot token, so the fallback is
+	 * safe). Either grant binds the same project and task. Null when neither
+	 * credential resolves. */
+	function gateSlotGrantOf(
+		req: BunRequest<
+			| "/api/gate-slot/acquire"
+			| "/api/gate-slot/queue"
+			| "/api/gate-slot/release"
+		>,
+	): { project: string; taskId: string } | null {
+		const run = deps.runTokens?.check(req.headers.get("x-run-token")) ?? null;
+		if (run !== null) return { project: run.project, taskId: run.taskId };
+		const vm = deps.vmTokens?.check(req.headers.get("x-board-token")) ?? null;
+		if (vm !== null) return { project: vm.project, taskId: vm.taskId };
+		return null;
+	}
+
 	async function handlePOSTGateSlotAcquire(
 		req: BunRequest<"/api/gate-slot/acquire">,
 	): Promise<Response> {
@@ -15982,7 +16007,7 @@ export async function createApp(deps: AppDeps) {
 				{ error: "waitMs must be a non-negative number of milliseconds" },
 				400,
 			);
-		const grant = deps.runTokens?.check(req.headers.get("x-run-token")) ?? null;
+		const grant = gateSlotGrantOf(req);
 		if (grant === null)
 			return json(
 				{ error: "gate_slot needs this run's own credential (OTTR_RUN_TOKEN)" },
@@ -16015,7 +16040,7 @@ export async function createApp(deps: AppDeps) {
 		const cls = gateSlotClassOf(r.body);
 		if (cls === null)
 			return json({ error: `class must be "suite" or "mutation"` }, 400);
-		const grant = deps.runTokens?.check(req.headers.get("x-run-token")) ?? null;
+		const grant = gateSlotGrantOf(req);
 		if (grant === null)
 			return json(
 				{ error: "gate_slot needs this run's own credential (OTTR_RUN_TOKEN)" },
@@ -16039,7 +16064,7 @@ export async function createApp(deps: AppDeps) {
 	async function handlePOSTGateSlotRelease(
 		req: BunRequest<"/api/gate-slot/release">,
 	): Promise<Response> {
-		const grant = deps.runTokens?.check(req.headers.get("x-run-token")) ?? null;
+		const grant = gateSlotGrantOf(req);
 		if (grant === null)
 			return json(
 				{ error: "gate_slot needs this run's own credential (OTTR_RUN_TOKEN)" },

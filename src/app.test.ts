@@ -36333,26 +36333,10 @@ describe("gate-slot endpoint", () => {
 		);
 		expect(noGrantQueue.status).toBe(403);
 		// The three POSTs ride the turns' allowlist (the boot token opens the wall,
-		// the route's run-token wall binds the call), but a live VM token holds no
-		// run-token grant, so it gets the sandbox refusal.
-		const vmCard = await store.createTask("gate slot vm pin", null);
-		const vm = vmTokens.issue({
-			project: "p1",
-			taskId: vmCard.id,
-			branch: `ott/${vmCard.id.toLowerCase()}`,
-			repoPath: projectDir,
-			worktree: join(projectDir, ".worktrees", vmCard.id),
-		});
-		const vmGate = await post(
-			"/api/gate-slot/acquire",
-			{ class: "suite" },
-			asTurn(vm),
-		);
-		expect(vmGate.status).toBe(403);
-		expect(await errorOf(vmGate)).toBe(
-			"this token files cards only in its own project",
-		);
-		// The GET view stays on the standard admin wall: the turns' host refuses it.
+		// the route's identity resolution binds the call). A live VM token is
+		// admitted too: its vm grant binds project and task exactly like a run
+		// token (OTTR-1387 blocker: microVM turns run heavy gates and must reach
+		// the slot), and the dedicated VM test below pins the admitted path.
 		const gateGet = await fetch(new URL("/api/gate-slot", server.url), {
 			headers: asTurn(BOARD_TOKEN),
 		});
@@ -36419,6 +36403,44 @@ describe("gate-slot endpoint", () => {
 			expect(rel.status).toBe(200);
 			expect(await rel.json()).toEqual({ freed: true });
 			await store.finishTurn(turn.id, { endedAt: Date.now() });
+		}
+	});
+
+	test("a microVM turn acquires and releases the slot through its vm grant", async () => {
+		// Blocker [unsupported-turn-path]: a microVM turn holds no run token — its
+		// vm grant binds the same project and task, and the wall admits it for the
+		// gate-slot POSTs. Before the fix the wall refused it with the sandbox
+		// refusal and microVM turns could never take the slot.
+		const card = await store.createTask("gate slot vm holder", null);
+		const turn = await store.startTurn(card.id, "work", "gate", null);
+		const vm = vmTokens.issue({
+			project: "p1",
+			taskId: card.id,
+			branch: `ott/${card.id.toLowerCase()}`,
+			repoPath: projectDir,
+			worktree: join(projectDir, ".worktrees", card.id),
+		});
+		try {
+			const res = await post(
+				"/api/gate-slot/acquire",
+				{ class: "suite" },
+				asTurn(vm),
+			);
+			expect(res.status).toBe(200);
+			expect(await res.json()).toEqual({ status: "granted" });
+			const view = (await (await get("/api/gate-slot")).json()) as {
+				holder: { project: string; task: string; turn: number } | null;
+			};
+			expect(view.holder).toMatchObject({
+				project: "p1",
+				task: card.id,
+				turn: turn.id,
+			});
+			const rel = await post("/api/gate-slot/release", {}, asTurn(vm));
+			expect(await rel.json()).toEqual({ freed: true });
+		} finally {
+			await store.finishTurn(turn.id, { endedAt: Date.now() });
+			vmTokens.revoke(vm);
 		}
 	});
 
@@ -36494,6 +36516,12 @@ describe("gate-slot endpoint", () => {
 				await post("/api/gate-slot/release", {}, asRun(tok));
 			for (const turn of [holderTurn, firstTurn, secondTurn])
 				await store.finishTurn(turn.id, { endedAt: Date.now() });
+			// The claimed queue row and the second's poll row outlive their turns
+			// (the harness runs no scheduler to start the claimed head), so this
+			// test drops its own leftovers: a later test's acquire must not wait
+			// behind reservations nobody will consume.
+			await gstore.gateSlotDropTask("p1", first.id);
+			await gstore.gateSlotDropTask("p1", second.id);
 		}
 	});
 

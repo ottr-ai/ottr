@@ -422,6 +422,86 @@ describe("gate slot helpers", () => {
 		expect(skipped?.needsReason).toBeNull();
 	});
 
+	test("an intentional board-queue wait survives its turn's end", async () => {
+		// Blocker [board-queue-liveness]: a queue-mode row is an INTENTIONAL wait
+		// without a live turn (the card ended its turn into the board queue), so
+		// mode-blind turn liveness swept it away, orphaned its hold, and let a
+		// newcomer jump the FIFO. The queue entry's liveness is the card's queued
+		// state, not its dead turn id.
+		const g = await openGlobal();
+		const p = await openProject(`p-queuewait-${seq}`);
+		const holder = await p.createTask("queue wait holder");
+		const waiter = await p.createTask("queue wait card");
+		const newcomer = await p.createTask("queue wait newcomer");
+		const hTurn = await p.startTurn(holder.id, "work", "holder turn", null);
+		await p.startTurn(newcomer.id, "work", "newcomer turn", null);
+		await p.updateTask(waiter.id, {
+			holdKind: "gate-slot",
+			holdUntil: 3_000,
+			needsReason: "waiting for the host gate slot (position 1)",
+		});
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: holder.id,
+				turn: hTurn.id,
+				class: "suite",
+				now: 1_000,
+			}),
+		).toEqual({ status: "granted" });
+		// The board-queue reservation names a turn that has already ended: the
+		// wait is the card's queued state, not a live run.
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: waiter.id,
+			turn: 999_999,
+			class: "suite",
+			now: 2_000,
+		});
+		const scheduleCalls: number[] = [];
+		const log: string[] = [];
+		const out = await releaseGateSlotForTask(
+			opsFor(g, { proj: p }, log, scheduleCalls),
+			"proj",
+			holder.id,
+			hTurn.id,
+		);
+		expect(out).toEqual({ freed: true });
+		// The reservation survived the sweep and the queue advanced to it: the
+		// head is claimed, its hold cleared, and the scheduler kicked.
+		const view = await g.gateSlotView();
+		expect(view.holder).toBeNull();
+		expect(view.queue).toHaveLength(1);
+		expect(view.queue[0]).toMatchObject({
+			task: waiter.id,
+			claimedAt: expect.any(Number),
+		});
+		const stamped = await p.getTask(waiter.id);
+		expect(stamped?.holdKind).toBeNull();
+		expect(scheduleCalls).toHaveLength(1);
+		// The restarted card's own acquire grants: it is the claimed head and the
+		// slot is free — before a newcomer can take the slot.
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: waiter.id,
+				turn: 999_999,
+				class: "suite",
+				now: 4_000,
+			}),
+		).toEqual({ status: "granted" });
+		const after = await g.gateSlotAcquire({
+			project: "proj",
+			task: newcomer.id,
+			turn: (await p.listTurns(newcomer.id))
+				.filter((t) => t.endedAt === null)
+				.at(-1)!.id,
+			class: "suite",
+			now: 4_001,
+		});
+		expect(after).toEqual({ status: "queued", position: 2 });
+	});
+
 	test("a failing task write logs and the stamp pass continues", async () => {
 		const g = await openGlobal();
 		const sick = await openProject(`p-sick-${seq}`);

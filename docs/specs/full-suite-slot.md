@@ -153,15 +153,28 @@ Release runs one transaction, then wakes:
 
 The slot names its holder and every waiter by the run identity the board
 already tracks: the `(project, task, turn)` triple, where `turn` is the turn
-row id. Liveness of an entry means the task's open turn row id equals the
-entry's turn. Liveness is resolved only by the service layer
+row id. Liveness is resolved only by the service layer
 (`src/gateSlot.ts`), in small batches, OUTSIDE any global-store transaction;
 the store's transactions never await another store (a global-transaction
 project read deadlocks against a settle's own project transaction). Every
 service read sweeps first: entries whose run is not live are deleted
 (waiters) or freed (holder) by one small global transaction of pure deletes.
+Liveness is MODE-AWARE, and the mode decides the rule:
+
+- A holder or poll entry is a live run: it stays while its turn is the task's
+  open turn.
+- A queue entry is an INTENTIONAL wait without a live turn (the card ended its
+  turn into the board queue): it stays while its card is queued and
+  uncancelled. Mode-blind turn liveness would delete a waiting card's
+  reservation, orphan its hold, and let a newcomer jump the FIFO.
+
 A race between a liveness snapshot and a commit self-heals, because every
 settle path releases by exact turn id.
+
+The gate-slot POSTs accept two caller credentials: this run's token (classic
+worker and local turns) or this turn's VM grant (a microVM turn holds no boot
+token, so its VM token rides x-board-token and binds the same project and
+task). MicroVM turns take the slot like every other turn.
 
 ### Death, end, restart
 
