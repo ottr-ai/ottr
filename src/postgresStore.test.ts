@@ -61,19 +61,20 @@ try {
   // The holding turn re-acquires idempotently, without queueing again.
   assert.deepEqual(await global.gateSlotAcquire({ project, task: 'z-first', turn: 51, class: 'suite', now: gateNow + 3 }), { status: 'granted' });
   // Release hands the slot to the poll head in request order.
-  assert.deepEqual(await global.gateSlotReleaseForTask(project, 'z-first', gateNow + 4), { freed: true, nextQueue: null });
+  assert.deepEqual(await global.gateSlotReleaseForTask(project, 'z-first', gateNow + 4, async () => true), { freed: true, nextQueue: null });
   assert.deepEqual((await global.gateSlotView()).holder, { project, task: 'a-second', turn: 52, class: 'mutation', acquiredAt: gateNow + 4 });
   // A non-holder release changes nothing.
-  assert.deepEqual(await global.gateSlotReleaseForTask(project, 'z-first', gateNow + 5), { freed: false, nextQueue: null });
-  // The board-queue fallback: the stamp keeps the oldest requestedAt and its original
-  // turn, and a queue-mode head keeps its row with a claim when the slot frees.
+  assert.deepEqual(await global.gateSlotReleaseForTask(project, 'z-first', gateNow + 5, async () => true), { freed: false, nextQueue: null });
+  // The board-queue fallback: the stamp keeps the oldest requestedAt (the place)
+  // and refreshes the row's turn id, and a queue-mode head keeps its row with a
+  // claim when the slot frees.
   await global.gateSlotQueueStamp({ project, task: 'g-queued', turn: 54, class: 'suite', now: gateNow + 6 });
   await global.gateSlotQueueStamp({ project: 'gate other', task: 'g-third', turn: 99, class: 'mutation', now: gateNow + 7 });
   assert.deepEqual((await global.gateSlotView()).queue.map(row => [row.task, row.mode, row.requestedAt, row.turn, row.class]), [
-    ['g-third', 'queue', gateNow + 2, 53, 'mutation'],
+    ['g-third', 'queue', gateNow + 2, 99, 'mutation'],
     ['g-queued', 'queue', gateNow + 6, 54, 'suite'],
   ]);
-  assert.deepEqual(await global.gateSlotReleaseForTask(project, 'a-second', gateNow + 8), { freed: true, nextQueue: { project: 'gate other', task: 'g-third' } });
+  assert.deepEqual(await global.gateSlotReleaseForTask(project, 'a-second', gateNow + 8, async () => true), { freed: true, nextQueue: { project: 'gate other', task: 'g-third' } });
   const claimedView = await global.gateSlotView();
   assert.deepEqual(claimedView.holder, null);
   assert.deepEqual(claimedView.queue.map(row => [row.task, row.mode, row.claimedAt]), [

@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { closeLocked, openLocked, vacuumInto } from "./dblock.ts";
+import type { GateSlotTurnOpen } from "./gateSlot.ts";
 import { databaseConfig } from "./postgresConfig.ts";
 import {
 	getPostgresDatabase,
@@ -220,10 +221,12 @@ export class GlobalStore {
 		return row === null ? null : toGateSlotHolder(row);
 	}
 
-	/** Upserts one waiter row, keeping the oldest requestedAt and its original
-	 * turn: a restarted card keeps its place in the queue (OTTR-1387). The poll
-	 * upsert clears a stale claim; the queue stamp leaves a claim alone, because
-	 * a claimed head's first acquire grants through it. */
+	/** Upserts one waiter row, keeping the oldest requestedAt (the restarted
+	 * card's place) while the re-request refreshes the row's turn id: the turn
+	 * always names the card's live turn, so the release's liveness gate reads a
+	 * fresh id (OTTR-1387). The poll upsert clears a stale claim; the queue
+	 * stamp leaves a claim alone, because a claimed head's first acquire grants
+	 * through it. */
 	private async upsertGateSlotWaiter(g: {
 		project: string;
 		task: string;
@@ -238,7 +241,8 @@ export class GlobalStore {
 			VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
 			ON CONFLICT(slot_id, project, task_id) DO UPDATE SET
 				mode = excluded.mode,
-				class = excluded.class${g.mode === "poll" ? ",\n\t\t\t\tclaimed_at = NULL" : ""}`,
+				class = excluded.class,
+				turn = excluded.turn${g.mode === "poll" ? ",\n\t\t\t\tclaimed_at = NULL" : ""}`,
 			[GATE_SLOT_ID, g.project, g.task, g.turn, g.class, g.mode, g.now],
 		);
 	}
@@ -333,7 +337,8 @@ export class GlobalStore {
 	}
 
 	/** Stamps the board-queue hold's waiter row (mode "queue"), keeping the
-	 * oldest requestedAt and its original turn. Idempotent; never grants. */
+	 * oldest requestedAt (the card's place) while the stamp refreshes the row's
+	 * turn id to the stamping card's live turn. Idempotent; never grants. */
 	async gateSlotQueueStamp(g: {
 		project: string;
 		task: string;
@@ -348,13 +353,19 @@ export class GlobalStore {
 
 	/** One transaction: frees the slot when the caller's (project, task) is the
 	 * holder, then takes the queue head — a live poll waiter's row becomes the
-	 * new holder; a board-queue waiter keeps its row with a claim stamp so the
-	 * scheduler can start it (its first acquire then grants); no waiter leaves
-	 * the slot free. A non-holder release changes nothing. */
+	 * new holder; a dead poll waiter (its turn is no longer open, `isTurnOpen`
+	 * says false) has its row deleted and the next head is tried, so an ENDED
+	 * waiter never takes the slot; a board-queue waiter keeps its row with a
+	 * claim stamp so the scheduler can start it (its first acquire then grants;
+	 * no liveness gate — the scheduler start and the restarted card's own
+	 * acquire handle it); no waiter leaves the slot free. Every dead-head skip
+	 * deletes one row, so the skip loop is bounded by the queue length. A
+	 * non-holder release changes nothing. */
 	async gateSlotReleaseForTask(
 		project: string,
 		task: string,
 		now: number,
+		isTurnOpen: GateSlotTurnOpen,
 	): Promise<{
 		freed: boolean;
 		nextQueue: { project: string; task: string } | null;
@@ -364,9 +375,22 @@ export class GlobalStore {
 			if (holder === null || holder.project !== project || holder.task !== task)
 				return { freed: false, nextQueue: null };
 			await this.db.run("DELETE FROM gate_slots WHERE id = ?", [GATE_SLOT_ID]);
-			const head = await this.db
+			let head = await this.db
 				.query<GateSlotQueueDbRow, [string]>(QUEUE_HEAD_SQL)
 				.get(GATE_SLOT_ID);
+			while (
+				head !== null &&
+				head.mode === "poll" &&
+				!(await isTurnOpen(head.project, head.task_id, head.turn))
+			) {
+				await this.db.run(
+					"DELETE FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ?",
+					[GATE_SLOT_ID, head.project, head.task_id],
+				);
+				head = await this.db
+					.query<GateSlotQueueDbRow, [string]>(QUEUE_HEAD_SQL)
+					.get(GATE_SLOT_ID);
+			}
 			if (head === null) return { freed: true, nextQueue: null };
 			if (head.mode === "queue") {
 				await this.db.run(

@@ -151,17 +151,27 @@ Release runs one transaction, then wakes:
 
 ### Death, end, restart
 
-- The settle of the holder's turn releases the slot, for every outcome and
-  every turn kind (work, merge, review, release): the hook joins
-  `settleTurnRun` (src/turn.ts), which every turn end passes through.
+- Every settle path releases the slot when the settled turn held it: the
+  settle transaction for ordinary ends, the killed-run settle, the
+  tracker-error settle (`settleTurnError`), the detached-run stop, the lost-run
+  sweep (`settleLostTurn`), and boot recovery (`recoverRestarted`). The
+  `releaseRunClaim` belt releases again after every run, so a future settle
+  path that skips its own release cannot leak the slot. Cancel drops the
+  card's queue rows and releases.
 - The lost-run sweep frees the slot of a holder whose turn is dead:
   `sweepLostTurns` detects the dead run and `settleLostTurn` settles it; the
   release joins the settle. Boot recovery (`recoverRestarted`) frees holders
   whose turn is not live, before the first schedule.
-- Cancelling the holder's card releases the slot (the cancel route).
 - A waiter whose turn dies keeps its queue row and its place (oldest
-  `requested_at`); when its card restarts and acquires again, the row is
-  claimed in its turn.
+  `requested_at`); when its card restarts and acquires again, the row's turn
+  id refreshes to the new turn in the same upsert, so the place survives the
+  restart and the identity is current.
+- Release promotes only liveness-confirmed poll waiters: the grant checks the
+  head row's turn is still the task's open turn, and a dead poll head's row is
+  deleted inside the release transaction before the next head is considered.
+  A deleted live card self-heals: its settle left it queued with no hold, so
+  the scheduler starts it fresh and its re-acquire re-inserts the row with its
+  original place.
 - A claim older than 10 minutes whose card is not preparing or running is
   dropped by the minute supervisor pass; the card keeps waiting with its
   original place.
@@ -208,34 +218,44 @@ tables and column.
 
 ## Measured numbers
 
-| measurement | value |
-| --- | --- |
-| suite alone, this tree and host | 970 s, 9192 pass / 0 fail (green gate run, 2026-11-30) |
-| suite beside one bounded mutation run | 915 s, 9192 pass / 0 fail, green — beside a delta-gate Stryker run with 12 test runners over 2371 mutants |
-| run-to-run variance | about 6% (970 s vs 915 s across the two runs above) |
-| full mutation run (record) | 3–4.5 h per release review (OTTR-213/314/345) |
-| Stryker memory (record) | 12 slots ≈ 4222 MiB; one slot ≈ 300 MiB |
-| ALAT-260 mutation run on this host | load 11–27 for hours (2026-11-30) |
+All runs on the final tree of this card, one host, quiet otherwise, full suite
+green every time:
 
-The delta-gate mutation run itself crashed in both attempts (dry run:
-`server.sweepSeen.test.ts:75` SQLITE_CANTOPEN on the sandbox's tracker.db,
-exit 2). The identical fault reproduces solo on a clean origin/main checkout
-(154 s to failure), so it is base-inherited and not this card's change; it is
-filed as its own card (OTTR-1399). The suite's own numbers above stand: 9192
-tests, green in both runs.
+| run | context | wall |
+| --- | --- | --- |
+| suite alone, run 1 | no other heavy process | 727 s (9427 pass / 0 fail) |
+| suite alone, run 2 | no other heavy process | 605 s (9427 pass / 0 fail) |
+| suite beside active mutation workers | a real Stryker run over `src/globalStore.ts` + a `src/store.ts` slice, 1004 mutants, 12 test runners, active for the suite's first ~13 of 16.3 min | 979 s (9427 pass / 0 fail) |
+
+The beside-run's suite is 35% to 62% slower than the two alone runs. An
+earlier "no measurable degradation" claim on this card was invalid: its
+mutation side died in Stryker's dry run before any mutant executed, so no
+workers overlapped that suite. Two alone runs are a thin variance base; the
+numbers above are single runs each, reported as measured.
+
+A scoped Stryker run over the gate-slot store code alone (no suite running)
+scored 98.46 with 130 mutants, 0 survived. The overlap run's own score (72.41
+under break 76, exit 1) is invalid as a gate verdict: host contention produced
+timeouts and survivors, which is itself evidence that mutation gates must not
+share the host. The delta-gate dry-run crash of the first measurement attempt
+reproduces solo on a clean origin/main checkout and is filed as OTTR-1399.
+
+| record | value |
+| --- | --- |
+| full mutation run | 3–4.5 h per release review (OTTR-213/314/345) |
+| Stryker memory | 12 slots ≈ 4222 MiB; one slot ≈ 300 MiB |
+| ALAT-260 mutation run on this host | load 11–27 for hours (2026-11-30) |
 
 ## Class decision (with the numbers)
 
-One bounded mutation run beside the suite did not measurably slow the suite
-(915 s beside versus 970 s alone, inside the 6% variance band), but one bounded
-run is not the class the slot exists for: a full mutation run holds 12 test
-runners for 3 to 4.5 hours, held this host at load 11 to 27 for hours
-(ALAT-260), and costs about 300 MiB per Stryker slot. Mutual exclusion on one
-shared slot stays the rule: the suite is timing-sensitive (OTTR-1029 measured
-4.4x slowdown from tmp contention alone), the recorded sharing failures
-(OTTR-1360, the six parked cards) are all full-run magnitude, and one FIFO
-queue needs no second tuning knob. Both classes take the same slot, FIFO by
-request time.
+The measured overlap confirms the rule: beside active mutation workers the
+suite ran 35% to 62% slower, and a full mutation run holds 12 runners for 3 to
+4.5 hours (OTTR-213/314/345), held this host at load 11 to 27 for hours
+(ALAT-260), and costs about 300 MiB per Stryker slot. The suite is
+timing-sensitive (OTTR-1029 measured 4.4x slowdown from tmp contention alone).
+Mutual exclusion on one shared slot, both classes, FIFO by request time: one
+queue, no second tuning knob, and the recorded failures (OTTR-1360, the six
+parked cards) cannot recur.
 
 ## Prompt wording (owner-approved 2026-11-30)
 

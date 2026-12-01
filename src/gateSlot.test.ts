@@ -166,6 +166,114 @@ describe("gate slot helpers", () => {
 		expect((await g.gateSlotView()).holder).toMatchObject({ task: a.id });
 	});
 
+	test("the release skips poll waiters whose turn is closed or whose store is gone", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-dead-${seq}`);
+		const a = await p.createTask("gate holder");
+		const b = await p.createTask("gate ended waiter");
+		const aTurn = await p.startTurn(a.id, "work", "holder turn", null);
+		const bTurn = await p.startTurn(b.id, "work", "ended waiter turn", null);
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: a.id,
+			turn: aTurn.id,
+			class: "suite",
+			now: 1_000,
+		});
+		// A ghost project's row waits first: no store backs it, which counts as
+		// not-open, so the release deletes that row too.
+		await g.gateSlotAcquire({
+			project: "ghost",
+			task: "g-1",
+			turn: 1,
+			class: "suite",
+			now: 1_500,
+		});
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: b.id,
+			turn: bTurn.id,
+			class: "mutation",
+			now: 2_000,
+		});
+		// The waiter's turn ENDS before the release: its row names a turn no
+		// live settle will ever release the slot with, so promoting it would
+		// leak the slot.
+		await p.finishTurn(bTurn.id, { endedAt: 2_500 });
+		const scheduleCalls: number[] = [];
+		const log: string[] = [];
+		const out = await releaseGateSlotForTask(
+			opsFor(g, { proj: p }, log, scheduleCalls),
+			"proj",
+			a.id,
+		);
+		expect(out).toEqual({ freed: true });
+		expect(scheduleCalls).toHaveLength(1);
+		// Both dead heads are gone and the slot stays free; the skipped cards
+		// self-heal (their settle left them queued with no hold, so the
+		// scheduler starts them fresh and their re-acquire re-inserts the row).
+		expect(await g.gateSlotView()).toEqual({ holder: null, queue: [] });
+		expect(log.join("\n")).toContain(`released by proj/${a.id}`);
+	});
+
+	test("a restarted card's refreshed turn wins the promotion", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-heal-${seq}`);
+		const a = await p.createTask("gate holder");
+		const b = await p.createTask("gate restarted waiter");
+		const aTurn = await p.startTurn(a.id, "work", "holder turn", null);
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: a.id,
+			turn: aTurn.id,
+			class: "suite",
+			now: 1_000,
+		});
+		// The first waiter names turn 7, whose card then died with no turn row.
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: b.id,
+			turn: 7,
+			class: "mutation",
+			now: 2_000,
+		});
+		// The restart opens a real turn and re-acquires: the upsert refreshes
+		// the row's turn and keeps the oldest requestedAt (the row's place).
+		const bTurn = await p.startTurn(b.id, "work", "restarted turn", null);
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: b.id,
+			turn: bTurn.id,
+			class: "mutation",
+			now: 3_000,
+		});
+		let view = await g.gateSlotView();
+		expect(view.queue).toHaveLength(1);
+		expect(view.queue[0]).toMatchObject({
+			task: b.id,
+			turn: bTurn.id,
+			mode: "poll",
+			requestedAt: 2_000,
+		});
+		// The release confirms the refreshed turn open through the real
+		// predicate and promotes the restarted card with it.
+		const scheduleCalls: number[] = [];
+		const out = await releaseGateSlotForTask(
+			opsFor(g, { proj: p }, [], scheduleCalls),
+			"proj",
+			a.id,
+		);
+		expect(out).toEqual({ freed: true });
+		view = await g.gateSlotView();
+		expect(view.holder).toMatchObject({
+			project: "proj",
+			task: b.id,
+			turn: bTurn.id,
+		});
+		expect(view.queue).toHaveLength(0);
+		expect(scheduleCalls).toHaveLength(1);
+	});
+
 	test("the hold clear only touches a card that still waits as queued", async () => {
 		const g = await openGlobal();
 		const p = await openProject(`p-stale-${seq}`);
@@ -296,6 +404,7 @@ describe("gate slot helpers", () => {
 							updateTask: async () => {
 								throw new Error("disk full");
 							},
+							listTurns: (id) => sick.listTurns(id),
 						}
 					: well,
 			schedule: () => {},
@@ -399,6 +508,7 @@ describe("gate slot helpers", () => {
 					updateTask: async () => {
 						throw new Error("disk full");
 					},
+					listTurns: async () => [],
 				}),
 				schedule: () => {
 					scheduleCalls.push(1);
@@ -426,6 +536,9 @@ describe("gate slot helpers", () => {
 		const c = await p.createTask("gate sequence c");
 		let clock = 1_000;
 		const ops = opsFor(g, { proj: p }, [], [], () => (clock += 25));
+		// The store's liveness seam: this fixture opens no turn rows, so every
+		// poll head counts as live for the release.
+		const turnOpen = async (): Promise<boolean> => true;
 		// The pause only yields between store attempts (no real timer: the clock
 		// budget below bounds the loop, so a broken wake still ends deterministically).
 		const pause = () => Promise.resolve();
@@ -457,18 +570,18 @@ describe("gate slot helpers", () => {
 		expect(view.queue.map((r) => r.mode)).toEqual(["poll", "poll"]);
 		// The release hands the slot to the poll head; its own next attempt grants.
 		clock += 25;
-		await g.gateSlotReleaseForTask("proj", a.id, clock);
+		await g.gateSlotReleaseForTask("proj", a.id, clock, turnOpen);
 		expect(await fb).toEqual({ status: "granted" });
 		view = await g.gateSlotView();
 		expect(view.holder).toMatchObject({ task: b.id, turn: 12 });
 		expect(view.queue.map((r) => r.task)).toEqual([c.id]);
 		clock += 25;
-		await g.gateSlotReleaseForTask("proj", b.id, clock);
+		await g.gateSlotReleaseForTask("proj", b.id, clock, turnOpen);
 		expect(await fc2).toEqual({ status: "granted" });
 		view = await g.gateSlotView();
 		expect(view.holder).toMatchObject({ task: c.id, turn: 13 });
 		clock += 25;
-		await g.gateSlotReleaseForTask("proj", c.id, clock);
+		await g.gateSlotReleaseForTask("proj", c.id, clock, turnOpen);
 		view = await g.gateSlotView();
 		expect(view.holder).toBeNull();
 		expect(view.queue).toHaveLength(0);
@@ -538,7 +651,12 @@ describe("gate slot helpers", () => {
 									mode: "queue",
 									claimed: false,
 								});
-							else row.mode = "queue";
+							else {
+								row.mode = "queue";
+								// The upsert refreshes the row's turn id; the
+								// requestedAt (the place) stays.
+								row.turn = cmd.turn;
+							}
 							await g.gateSlotQueueStamp({
 								project: PROJECT,
 								task: card,
@@ -570,6 +688,9 @@ describe("gate slot helpers", () => {
 									PROJECT,
 									card,
 									clock,
+									// The model holds only live waiters: every poll head
+									// counts as open, so the promotion stays exact.
+									async () => true,
 								);
 								expect(out).toEqual({
 									freed: true,
@@ -583,6 +704,7 @@ describe("gate slot helpers", () => {
 									PROJECT,
 									card,
 									clock,
+									async () => true,
 								);
 								expect(out).toEqual({ freed: false, nextQueue: null });
 							}
@@ -623,7 +745,12 @@ describe("gate slot helpers", () => {
 										mode: "poll",
 										claimed: false,
 									});
-								else own.mode = "poll";
+								else {
+									own.mode = "poll";
+									// The upsert refreshes the row's turn id; the
+									// requestedAt (the place) stays.
+									own.turn = cmd.turn;
+								}
 								// The store counts the holder as place 1, so the answer
 								// is the row's rank plus one while a holder keeps the slot.
 								expect(res).toEqual({

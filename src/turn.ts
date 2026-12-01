@@ -4869,6 +4869,9 @@ export function createTurnLoop(
 			// logging must not mask the error path
 		}
 		await store.transaction(async () => {
+			// OTTR-1387: the tracker-error settle frees the slot when this turn held it; the
+			// release never throws, so the error path stays safe.
+			await releaseGateSlot(name, id);
 			if (mx.turn)
 				await store.finishTurnState(mx.turn.id, {
 					endedAt: Date.now(),
@@ -4977,6 +4980,10 @@ export function createTurnLoop(
 		}
 		if (mx.vmClaimed) vmState.inflight -= 1;
 		publishing.delete(key);
+		// OTTR-1387: the belt for the slot: a path that reaches this finally without a
+		// settle (a null route or dispatch) still frees it. Idempotent and non-throwing,
+		// so the finally stays safe.
+		await releaseGateSlot(name, id);
 		for (const interim of interims) interim.close();
 		if (ops.hosted !== undefined && mx.turn !== null) {
 			// M10: the outcome is the state the board shows after this settle; see
@@ -8024,6 +8031,11 @@ export function createTurnLoop(
 			reviewFindings: [],
 			checkWillRun: false,
 		};
+		// OTTR-1387: every settle release frees the slot when this turn held it, so a skipped
+		// explicit release cannot leak it. First write of the settle, before every early
+		// return: the killed settle and a sweep-owned late resolution both return below, and
+		// the release is idempotent (the sweep's own release is a harmless no-op here).
+		await releaseGateSlot(e.name, st.id);
 		if (await readTurnOutcome(st, result0)) return true;
 		await readRunReport(st, result0);
 		running.delete(key);
@@ -8047,9 +8059,6 @@ export function createTurnLoop(
 				`! model swap: dispatched ${swap} but the run served ${turnModel(st.result.model, st.route.runModel)}${st.result.providerError ? ` (${st.result.providerError})` : ""} — the card keeps ${swap} for its next turn`,
 			);
 		const cancelled = await st.store.transaction(async () => {
-			// OTTR-1387: every settle release frees the slot when this turn held it, so a
-			// skipped explicit release cannot leak it. First write: it runs for every outcome.
-			await releaseGateSlot(e.name, st.id);
 			if (await finishTurnRow(st, planned)) return true;
 			await planTurnChecks(st, planned);
 			await writeSettledCard(st, planned);
@@ -12427,7 +12436,7 @@ export function createTurnLoop(
 		) {
 			// Parked past the bound (gateSlotParkReason wrote this reason): the card waits
 			// for the operator, so its queue rows and its spent hold must go (the release
-			// ran at the transaction's start).
+			// ran at the settle's start).
 			await dropGateSlot(st.store.name, st.id);
 			await st.store.updateTask(st.id, {
 				holdKind: null,
@@ -14944,6 +14953,9 @@ export function createTurnLoop(
 		}
 		let turnId: number | null = null;
 		await store.transaction(async () => {
+			// OTTR-1387: the detached stop frees the slot when this turn held it; the
+			// release never throws, so the stop path stays safe.
+			await releaseGateSlot(store.name, id);
 			const turn = (await store.listTurns(id)).at(-1);
 			if (turn?.endedAt === null) {
 				turnId = turn.id;

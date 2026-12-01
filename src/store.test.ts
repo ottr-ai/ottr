@@ -851,6 +851,10 @@ describe("gate slot store (OTTR-1387)", () => {
 		const global = await GlobalStore.open(join(root, "gate-slot-sequence"));
 		try {
 			const t = 1_000_000_000_000;
+			// The liveness seam the release now requires: this fixture has no real
+			// turn rows, so every poll head counts as live and the promotion order
+			// is the plain request order.
+			const turnOpen = async (): Promise<boolean> => true;
 			// The queue serializes the burst in call order, so the outcomes are exact:
 			// one holder, the others queued at their line positions. The store layer
 			// answers granted/queued only — needs_you is a turn outcome the classifier
@@ -937,7 +941,7 @@ describe("gate slot store (OTTR-1387)", () => {
 			// Release hands the slot to the poll head: its row is deleted and becomes
 			// the holder with the row's own turn.
 			expect(
-				await global.gateSlotReleaseForTask("p-alpha", "t-1", t + 3),
+				await global.gateSlotReleaseForTask("p-alpha", "t-1", t + 3, turnOpen),
 			).toEqual({ freed: true, nextQueue: null });
 			view = await global.gateSlotView();
 			expect(view.holder).toEqual({
@@ -961,7 +965,7 @@ describe("gate slot store (OTTR-1387)", () => {
 			]);
 			// A release by a non-holder changes nothing.
 			expect(
-				await global.gateSlotReleaseForTask("p-alpha", "t-1", t + 4),
+				await global.gateSlotReleaseForTask("p-alpha", "t-1", t + 4, turnOpen),
 			).toEqual({ freed: false, nextQueue: null });
 			// The holding turn re-acquires idempotently. The next acquire while held
 			// queues behind the still-waiting t-3: holder is place 1, t-3 place 2,
@@ -984,8 +988,9 @@ describe("gate slot store (OTTR-1387)", () => {
 					now: t + 6,
 				}),
 			).toEqual({ status: "queued", position: 3 });
-			// The board-queue fallback: the stamp marks the row mode "queue" and keeps
-			// the oldest requestedAt and the original turn of a row that already waits.
+			// The board-queue fallback: the stamp marks the row mode "queue" and
+			// keeps the oldest requestedAt (the row's place) while the stamp's
+			// re-request refreshes the row's turn id to the card's live turn.
 			await global.gateSlotQueueStamp({
 				project: "p-delta",
 				task: "t-4",
@@ -1016,7 +1021,7 @@ describe("gate slot store (OTTR-1387)", () => {
 					slotId: "host",
 					project: "p-beta",
 					task: "t-2b",
-					turn: 105,
+					turn: 999,
 					class: "mutation",
 					mode: "queue",
 					requestedAt: t + 6,
@@ -1035,7 +1040,7 @@ describe("gate slot store (OTTR-1387)", () => {
 			]);
 			// Release hands the slot to the next poll head in request order.
 			expect(
-				await global.gateSlotReleaseForTask("p-beta", "t-2", t + 9),
+				await global.gateSlotReleaseForTask("p-beta", "t-2", t + 9, turnOpen),
 			).toEqual({ freed: true, nextQueue: null });
 			view = await global.gateSlotView();
 			expect(view.holder).toEqual({
@@ -1048,7 +1053,7 @@ describe("gate slot store (OTTR-1387)", () => {
 			// A queue-mode head keeps its row and takes a claim when the slot frees;
 			// the scheduler then starts it and its first acquire grants.
 			expect(
-				await global.gateSlotReleaseForTask("p-gamma", "t-3", t + 10),
+				await global.gateSlotReleaseForTask("p-gamma", "t-3", t + 10, turnOpen),
 			).toEqual({
 				freed: true,
 				nextQueue: { project: "p-beta", task: "t-2b" },
@@ -1059,7 +1064,7 @@ describe("gate slot store (OTTR-1387)", () => {
 				slotId: "host",
 				project: "p-beta",
 				task: "t-2b",
-				turn: 105,
+				turn: 999,
 				class: "mutation",
 				mode: "queue",
 				requestedAt: t + 6,
@@ -1087,7 +1092,7 @@ describe("gate slot store (OTTR-1387)", () => {
 			// Claim expiry: a fresh claim survives the sweep, an old one unclaims.
 			expect(await global.gateSlotClaimExpire(t + 12, 600_000)).toEqual([]);
 			expect(
-				await global.gateSlotReleaseForTask("p-beta", "t-2b", t + 13),
+				await global.gateSlotReleaseForTask("p-beta", "t-2b", t + 13, turnOpen),
 			).toEqual({
 				freed: true,
 				nextQueue: { project: "p-delta", task: "t-4" },
@@ -1100,6 +1105,174 @@ describe("gate slot store (OTTR-1387)", () => {
 			// Drop removes every queue row of the task.
 			await global.gateSlotDropTask("p-delta", "t-4");
 			expect(await global.gateSlotView()).toEqual({ holder: null, queue: [] });
+		} finally {
+			await global.close();
+		}
+	}, 30_000);
+
+	test("a release skips a dead poll waiter whose turn already ended", async () => {
+		const global = await GlobalStore.open(join(root, "gate-slot-dead-head"));
+		try {
+			const t = 3_000_000_000_000;
+			// The review's repro (OTTR-1387): A holds the slot, B waits as a poll
+			// row for turn 2, B's turn ENDS, then A releases. Before the liveness
+			// gate the dead B row became the holder with no live turn left to
+			// release it; now the release deletes the row and the slot stays free.
+			await global.gateSlotAcquire({
+				project: "p-alpha",
+				task: "t-1",
+				turn: 1,
+				class: "suite",
+				now: t,
+			});
+			await global.gateSlotAcquire({
+				project: "p-beta",
+				task: "t-2",
+				turn: 2,
+				class: "mutation",
+				now: t + 1,
+			});
+			// The liveness seam the helper passes: A's own context stays live,
+			// B's ended turn 2 does not.
+			const openTurns: Record<string, boolean> = { "p-alpha/t-1/1": true };
+			const turnOpen = async (p: string, task: string, turn: number) =>
+				openTurns[`${p}/${task}/${turn}`] === true;
+			expect(
+				await global.gateSlotReleaseForTask("p-alpha", "t-1", t + 2, turnOpen),
+			).toEqual({ freed: true, nextQueue: null });
+			expect(await global.gateSlotView()).toEqual({ holder: null, queue: [] });
+			// The freed slot grants the next comer directly.
+			expect(
+				await global.gateSlotAcquire({
+					project: "p-gamma",
+					task: "t-3",
+					turn: 3,
+					class: "suite",
+					now: t + 3,
+				}),
+			).toEqual({ status: "granted" });
+		} finally {
+			await global.close();
+		}
+	}, 30_000);
+
+	test("a release skips every dead poll head and promotes the first live one", async () => {
+		const global = await GlobalStore.open(join(root, "gate-slot-two-dead"));
+		try {
+			const t = 3_100_000_000_000;
+			await global.gateSlotAcquire({
+				project: "p-alpha",
+				task: "t-1",
+				turn: 1,
+				class: "suite",
+				now: t,
+			});
+			await global.gateSlotAcquire({
+				project: "p-beta",
+				task: "t-2",
+				turn: 2,
+				class: "suite",
+				now: t + 1,
+			});
+			await global.gateSlotAcquire({
+				project: "p-gamma",
+				task: "t-3",
+				turn: 3,
+				class: "suite",
+				now: t + 2,
+			});
+			await global.gateSlotAcquire({
+				project: "p-delta",
+				task: "t-4",
+				turn: 4,
+				class: "mutation",
+				now: t + 3,
+			});
+			// B's and C's turns died; only D's turn 4 is still open.
+			const openTurns: Record<string, boolean> = {
+				"p-alpha/t-1/1": true,
+				"p-delta/t-4/4": true,
+			};
+			const turnOpen = async (p: string, task: string, turn: number) =>
+				openTurns[`${p}/${task}/${turn}`] === true;
+			expect(
+				await global.gateSlotReleaseForTask("p-alpha", "t-1", t + 4, turnOpen),
+			).toEqual({ freed: true, nextQueue: null });
+			// Both dead heads are gone and D holds the slot with its own turn.
+			expect(await global.gateSlotView()).toEqual({
+				holder: {
+					project: "p-delta",
+					task: "t-4",
+					turn: 4,
+					class: "mutation",
+					acquiredAt: t + 4,
+				},
+				queue: [],
+			});
+		} finally {
+			await global.close();
+		}
+	}, 30_000);
+
+	test("a restarted card refreshes its row's turn and keeps its place", async () => {
+		const global = await GlobalStore.open(join(root, "gate-slot-heal"));
+		try {
+			const t = 3_200_000_000_000;
+			await global.gateSlotAcquire({
+				project: "p-alpha",
+				task: "t-1",
+				turn: 1,
+				class: "suite",
+				now: t,
+			});
+			// B waits for turn 2, whose card then dies; the restart re-acquires
+			// with turn 3: the upsert refreshes the row's turn and keeps the
+			// oldest requestedAt, so B keeps its place at the head.
+			await global.gateSlotAcquire({
+				project: "p-beta",
+				task: "t-2",
+				turn: 2,
+				class: "mutation",
+				now: t + 1,
+			});
+			expect(
+				await global.gateSlotAcquire({
+					project: "p-beta",
+					task: "t-2",
+					turn: 3,
+					class: "mutation",
+					now: t + 5,
+				}),
+			).toEqual({ status: "queued", position: 2 });
+			expect((await global.gateSlotView()).queue).toEqual([
+				{
+					slotId: "host",
+					project: "p-beta",
+					task: "t-2",
+					turn: 3,
+					class: "mutation",
+					mode: "poll",
+					requestedAt: t + 1,
+					claimedAt: null,
+				},
+			]);
+			// The release confirms the refreshed turn 3 open and promotes B with it.
+			const openTurns: Record<string, boolean> = {
+				"p-alpha/t-1/1": true,
+				"p-beta/t-2/3": true,
+			};
+			const turnOpen = async (p: string, task: string, turn: number) =>
+				openTurns[`${p}/${task}/${turn}`] === true;
+			expect(
+				await global.gateSlotReleaseForTask("p-alpha", "t-1", t + 6, turnOpen),
+			).toEqual({ freed: true, nextQueue: null });
+			expect((await global.gateSlotView()).holder).toEqual({
+				project: "p-beta",
+				task: "t-2",
+				turn: 3,
+				class: "mutation",
+				acquiredAt: t + 6,
+			});
 		} finally {
 			await global.close();
 		}
@@ -1262,6 +1435,9 @@ describe("gate slot store (OTTR-1387)", () => {
 											else {
 												mine.mode = "poll";
 												mine.class = command.kind;
+												// The upsert refreshes the row's turn id; the
+												// requestedAt (the place) stays.
+												mine.turn = turn;
 												mine.claimedAt = null;
 											}
 											queue.sort(
@@ -1304,6 +1480,7 @@ describe("gate slot store (OTTR-1387)", () => {
 										else {
 											mine.mode = "queue";
 											mine.class = command.kind;
+											mine.turn = turn;
 										}
 										queue.sort(
 											(a, b) =>
@@ -1350,7 +1527,14 @@ describe("gate slot store (OTTR-1387)", () => {
 										}
 									}
 									expect(
-										await global.gateSlotReleaseForTask(project, task, now),
+										await global.gateSlotReleaseForTask(
+											project,
+											task,
+											now,
+											// The model holds only live waiters: every poll head
+											// counts as open, so the promotion stays exact.
+											async () => true,
+										),
 									).toEqual({ freed, nextQueue });
 									break;
 								}

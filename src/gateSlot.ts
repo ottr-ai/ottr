@@ -43,6 +43,14 @@ export type GateSlotAcquireResult =
 	| { status: "granted" }
 	| { status: "queued"; position: number };
 
+/** Turn liveness the release checks before it promotes a poll waiter: true when
+ * the named turn is still the task's latest open turn. */
+export type GateSlotTurnOpen = (
+	project: string,
+	task: string,
+	turn: number,
+) => Promise<boolean>;
+
 /** The gate-slot surface of the global store (GlobalStore satisfies it). */
 export interface GateSlotGlobalStore {
 	gateSlotView(): Promise<GateSlotView>;
@@ -52,6 +60,7 @@ export interface GateSlotGlobalStore {
 		project: string,
 		task: string,
 		now: number,
+		isTurnOpen: GateSlotTurnOpen,
 	): Promise<{
 		freed: boolean;
 		nextQueue: { project: string; task: string } | null;
@@ -75,6 +84,9 @@ export interface GateSlotOps {
 					state: string;
 					cancelledAt: number | null;
 				} | null>;
+				listTurns(
+					taskId: string,
+				): Promise<{ id: number; endedAt: number | null }[]>;
 		  }
 		| undefined;
 	schedule: () => void;
@@ -96,10 +108,17 @@ function isQueued(t: { state: string; cancelledAt: number | null }): boolean {
 }
 
 /**
- * Releases the caller's slot and hands it to the head waiter. When the head is a
- * board-queue card, its gate-slot hold clears here (only while the card still waits
- * as queued) and the scheduler kick starts it. Never throws: the settle paths call
- * this on every turn end, so a broken release must only log, never fail a settle.
+ * Releases the caller's slot and hands it to the head waiter. The release
+ * confirms a poll head's liveness through the project store first: a waiter
+ * whose turn is not the task's latest open turn has its row deleted and the
+ * next head is tried (an ENDED turn never settles, so promoting it would leak
+ * the slot). A missing store or a store fault counts as not-open; the skipped
+ * card self-heals (its settle left it queued with no hold, so the scheduler
+ * starts it fresh and its re-acquire re-inserts the row with its place). When
+ * the head is a board-queue card, its gate-slot hold clears here (only while
+ * the card still waits as queued) and the scheduler kick starts it. Never
+ * throws: the settle paths call this on every turn end, so a broken release
+ * must only log, never fail a settle.
  */
 export async function releaseGateSlotForTask(
 	ops: GateSlotOps,
@@ -107,8 +126,27 @@ export async function releaseGateSlotForTask(
 	task: string,
 ): Promise<{ freed: boolean }> {
 	const now = ops.now ?? Date.now;
+	// The store's liveness seam: the head poll row is only live when its turn is
+	// the project store's latest open turn.
+	const isTurnOpen: GateSlotTurnOpen = async (p, t, turn) => {
+		const store = ops.storeFor(p);
+		if (store === undefined) return false;
+		try {
+			const open = (await store.listTurns(t))
+				.filter((x) => x.endedAt === null)
+				.at(-1);
+			return open !== undefined && open.id === turn;
+		} catch {
+			return false;
+		}
+	};
 	try {
-		const out = await ops.global.gateSlotReleaseForTask(project, task, now());
+		const out = await ops.global.gateSlotReleaseForTask(
+			project,
+			task,
+			now(),
+			isTurnOpen,
+		);
 		if (!out.freed) return { freed: false };
 		const next = out.nextQueue;
 		if (next !== null) {

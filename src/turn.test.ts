@@ -10394,6 +10394,203 @@ describe("turn gate slot", () => {
 			await g.close();
 		}
 	});
+
+	test("a killed holder run's early settle frees the slot", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+					startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+						record.runs.push(o);
+						await o.onSession?.("sess-1");
+						return {
+							pid: 4242,
+							done: Promise.resolve(runResult({ killed: true })),
+							kill: async () => {},
+						};
+					},
+				}),
+			);
+			const task = await store.createTask("holding through a kill");
+			expect(
+				await g.gateSlotAcquire({
+					project: store.name,
+					task: task.id,
+					turn: 0,
+					class: "suite",
+					now: 1_000,
+				}),
+			).toEqual({ status: "granted" });
+
+			await loop.runTurn(store.name, task.id);
+			await flushPromises();
+
+			// settleKilledRun owned the exit: the row reads cancelled and the slot is free.
+			const row = (await store.listTurns(task.id))[0]!;
+			expect(row.endedAt).not.toBeNull();
+			expect(row.error).toBe("cancelled");
+			expect((await g.gateSlotView()).holder).toBeNull();
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("a tracker-error settle frees the slot and parks the card", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+					startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+						record.runs.push(o);
+						await o.onSession?.("sess-1");
+						return {
+							pid: 4242,
+							done: Promise.reject(new Error("boom")),
+							kill: async () => {},
+						};
+					},
+				}),
+			);
+			const task = await store.createTask("holding through a fault");
+			expect(
+				await g.gateSlotAcquire({
+					project: store.name,
+					task: task.id,
+					turn: 0,
+					class: "suite",
+					now: 1_000,
+				}),
+			).toEqual({ status: "granted" });
+
+			await loop.runTurn(store.name, task.id);
+			await flushPromises();
+
+			// The error settle owned the exit: the card waits for you and the slot is free.
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("needs_you");
+			expect(after.needsReason).toBe("Tracker error: boom");
+			expect((await g.gateSlotView()).holder).toBeNull();
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("a detached stop frees the slot and parks the card stopped", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const killed: { id: string; token: string | undefined }[] = [];
+			const wt = "/srv/wt-gate";
+			const e = fakeProject(store);
+			const loop = holdFollowUps(
+				new Map([[store.name, e]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+					// Cap 0: the restart sweep re-binds but starts no resumed run.
+					maxTotalRuns: () => 0,
+					workerTarget: { urls: ["http://worker-a:8787"], token: "tok" },
+					targetSha: async (_mainPath: string, ref: string) =>
+						ref === "HEAD" ? "abc123def" : null,
+					isClean: async () => true,
+					detachedRuns: async () => [
+						{ id: "run-1", cwd: wt, pid: null, running: true, startedAt: 1 },
+					],
+					killDetached: async (_url: string, token, id) => {
+						killed.push({ id, token });
+					},
+				}),
+			);
+			const task = await store.createTask("re-bound and holding");
+			await store.updateTask(task.id, {
+				state: "running",
+				stage: "in_progress",
+				sessionId: "sess-9",
+				worktree: wt,
+				branch: "ott/x",
+			});
+			const turn = await store.startTurn(task.id, "work", "old prompt", null);
+			await loop.recoverRestarted();
+			expect(
+				await g.gateSlotAcquire({
+					project: store.name,
+					task: task.id,
+					turn: turn.id,
+					class: "suite",
+					now: 1_000,
+				}),
+			).toEqual({ status: "granted" });
+
+			await expect(loop.stopTurn(e, task.id)).resolves.toEqual({ ok: true });
+
+			// The detached stop owned the exit: the run died on the worker, the card
+			// waits for you with the stop reason, and the slot is free.
+			expect(killed).toEqual([{ id: "run-1", token: "tok" }]);
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("needs_you");
+			expect(after.needsReason).toBe(
+				"Turn stopped. Reply to continue the session, Resume to rerun it, or cancel the card.",
+			);
+			const row = (await store.listTurns(task.id)).at(-1)!;
+			expect(row.endedAt).not.toBeNull();
+			expect(row.error).toBe("stopped");
+			expect((await g.gateSlotView()).holder).toBeNull();
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("a before-run park frees the slot through the release belt alone", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+					// A credential fault parks the card before a dispatch and returns null,
+					// so runTurn reaches no settle — only the finally's belt remains.
+					turnEnv: async () => ({
+						env: {},
+						missing: [],
+						credentialError: "no provider token",
+					}),
+				}),
+			);
+			const task = await store.createTask("holding through a sign-in park");
+			expect(
+				await g.gateSlotAcquire({
+					project: store.name,
+					task: task.id,
+					turn: 0,
+					class: "suite",
+					now: 1_000,
+				}),
+			).toEqual({ status: "granted" });
+
+			await loop.runTurn(store.name, task.id);
+			await flushPromises();
+
+			// No run dispatched, the park owns the card, and the slot is free.
+			expect(record.runs).toHaveLength(0);
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("needs_you");
+			expect(after.needsReason).toContain("Sign-in: no provider token");
+			expect(after.needsReason).toContain("The turn did not start");
+			expect((await g.gateSlotView()).holder).toBeNull();
+		} finally {
+			await g.close();
+		}
+	});
 });
 
 describe("package list", () => {
