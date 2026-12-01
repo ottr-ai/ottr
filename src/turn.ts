@@ -4142,6 +4142,7 @@ export function createTurnLoop(
 					mainPath: e.path,
 					version: releaseVersion,
 					target,
+					allowEnv: settings.releaseEnv,
 					log: async (l) => await log(`| ${l}`),
 					onSpawn: (h) => {
 						entry = h;

@@ -57,6 +57,14 @@ from that release. Today a person must remember this step after each release.
 - `OTTR_RELEASE_VERSION` and `OTTR_RELEASE_COMMIT` (the released tag's commit)
   come from the shared `releaseEnv`. `OTTR_RELEASE_NOTES_FILE` is not set for
   this command (the release is already published; there is no notes file).
+- The `releaseEnv` allowlist (`settings.releaseEnv`) now applies to this
+  command too, with the same names-only rule as the release command.
+- `releaseEnv` pins `safe.directory` for the command's worktree and the main
+  checkout (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n`, `GIT_CONFIG_VALUE_n`,
+  docs/specs/release-worktree-ownership.md): the command's git runs with the
+  server's uid against worktrees a turn uid owns. For this command the pins
+  name its scratch worktree and the main checkout; the scratch is
+  server-created, so the pins are belt and braces here.
 
 ## Boundaries and errors
 

@@ -1181,7 +1181,10 @@ function releaseArgv(command: string): string[] {
  * so the ambient repo-relocating vars are stripped (OTTR-1162). Exported for the strip test.
  * The base env holds PATH, HOME, LANG, TERM and the safe PG env, plus the operator's
  * releaseEnv allowlist (names only — values always come from the server env at spawn
- * time), so no setting value and no other server env var reaches the command. */
+ * time), so no setting value and no other server env var reaches the command. When the
+ * caller passes repoPaths, the env pins safe.directory for exactly those paths
+ * (OTTR-1404: the command's git runs as the server uid against worktrees a turn uid
+ * owns, and git refuses a foreign-owned repository). */
 export function releaseEnv(o: {
 	sha: string;
 	version: string;
@@ -1189,6 +1192,9 @@ export function releaseEnv(o: {
 	notesFile?: string;
 	archReview?: { delta: number } | null;
 	allowEnv?: string | null;
+	/** The repos the command's git must trust: the worktree the command runs in and
+	 * the main checkout. Derived from the release's own paths, never from server env. */
+	repoPaths?: readonly [string, string];
 }): Record<string, string | undefined> {
 	const env: Record<string, string | undefined> = {};
 	for (const name of [
@@ -1205,6 +1211,17 @@ export function releaseEnv(o: {
 	// OTTR-1162: the command's git names its repos with path arguments, so an inherited
 	// GIT_DIR (a git-hook launch) would redirect its tag/commit into a foreign repository.
 	stripRepoRelocatingEnv(env);
+	// OTTR-1404: safe.directory is read from protected config only, and the
+	// GIT_CONFIG_COUNT/KEY/VALUE env pair is command-line config, so it outranks every
+	// config file (a planted root .gitconfig included). Set after the allowlist merge,
+	// so an allowlisted GIT_CONFIG_COUNT or KEY_n name cannot shadow the board's pins.
+	if (o.repoPaths !== undefined) {
+		env.GIT_CONFIG_COUNT = String(o.repoPaths.length);
+		o.repoPaths.forEach((path, i) => {
+			env[`GIT_CONFIG_KEY_${i}`] = "safe.directory";
+			env[`GIT_CONFIG_VALUE_${i}`] = resolve(path);
+		});
+	}
 	return childDatabaseEnv(env);
 }
 
@@ -1352,7 +1369,26 @@ export async function runReleaseCommand(o: {
 		throw new Error(
 			`the release worktree is at ${headSha.slice(0, 7)}, not the reviewed commit ${o.sha.slice(0, 7)}; publication refused`,
 		);
-	const proc = spawnRelease(argv, o.cwd, releaseEnv(o));
+	// The preflight runs one git call with the command's exact env (releaseEnv, pins
+	// included) and uid (the spawn inherits the server's uid, like the command): an env
+	// fault — VELV-315's dubious-ownership refusal — stops the release before the
+	// command starts, with git's own reason instead of the command's output.
+	const env = releaseEnv({ ...o, repoPaths: [o.cwd, o.mainPath] });
+	const preflight = spawnRelease(
+		["git", "rev-parse", "--show-toplevel"],
+		o.cwd,
+		env,
+	);
+	const [preflightCode, preflightOut, preflightErr] = await Promise.all([
+		preflight.exited,
+		new Response(preflight.stdout).text(),
+		new Response(preflight.stderr).text(),
+	]);
+	if (preflightCode !== 0)
+		throw new Error(
+			`the release command's git cannot read the release worktree; the preflight ran the command's exact env and uid: ${preflightErr.trim() || preflightOut.trim() || `git rev-parse exited ${preflightCode}`}`,
+		);
+	const proc = spawnRelease(argv, o.cwd, env);
 	const pid = proc.pid;
 	o.onSpawn?.({
 		pid,
@@ -1422,6 +1458,8 @@ export async function runPostReleaseCommand(o: {
 	version: string;
 	/** Base the worktree at this target's head (for example "origin/main") when it resolves; without it the worktree bases at the tag's commit. */
 	target?: string;
+	/** The raw releaseEnv setting: extra env var names the command may keep from the server env. */
+	allowEnv?: string | null;
 	log: (line: string) => void | Promise<void>;
 	/** Lets Cancel and shutdown stop the command's process tree. */
 	onSpawn?: (h: {
@@ -1466,7 +1504,15 @@ export async function runPostReleaseCommand(o: {
 	try {
 		const argv = releaseArgv(o.command);
 		const proc = spawnRelease(argv, scratch, {
-			...releaseEnv({ sha: releasedSha, version: o.version }),
+			...releaseEnv({
+				sha: releasedSha,
+				version: o.version,
+				allowEnv: o.allowEnv ?? null,
+				// The scratch is server-created, so the fault class cannot occur here as
+				// it stands; the pins mirror the release command's trust in case the
+				// server's temp dir ever lands on a foreign-owned path (OTTR-1404).
+				repoPaths: [scratch, o.mainPath],
+			}),
 			OTTR_RELEASE_TAG: o.version,
 		});
 		o.onSpawn?.({

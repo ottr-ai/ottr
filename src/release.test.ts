@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import {
 	chmodSync,
 	existsSync,
@@ -1439,6 +1440,9 @@ writeFileSync(record, JSON.stringify({ v, c, notes: readFileSync(n, "utf8"), hea
 if (mode === "fail") { console.error("boom"); process.exit(3); }
 if (mode === "leak") { console.log("gh=" + (process.env.GH_TOKEN ?? "")); process.exit(7); }
 console.log("releasing " + v);
+// OTTR-1404: the ownership probe and the tag write are the calls a foreign-owned
+// worktree refuses; the printed toplevel proves the probe ran in the worktree.
+if (mode === "trust") { console.log("toplevel " + git("rev-parse", "--show-toplevel")); git("tag", v); }
 if (mode === "sidetag") { git("tag", v, c + "~1"); git("push", "-q", "origin", "refs/tags/" + v); }
 if (mode === "ok" || mode === "offmain" || mode === "local") {
   git("commit", "-q", "--allow-empty", "-m", "chore(release): " + v);
@@ -1519,6 +1523,15 @@ describe("runReleaseCommand against real repos", () => {
 			...(extra.allowEnv !== undefined && { allowEnv: extra.allowEnv }),
 			log: extra.log ?? (() => {}),
 		});
+
+	// The second-uid test needs a root runner on Linux to chown its fixture worktree
+	// (same guard as the OTTR-1353 recovery tests in turn.test.ts); the forced-foreign
+	// test below carries the same code path on every other runner.
+	const isRootLinux = process.platform === "linux" && process.getuid?.() === 0;
+	if (!isRootLinux)
+		console.warn(
+			"skip: the second-uid release-worktree test (OTTR-1404) needs a root runner on Linux to chown its fixture to a second uid",
+		);
 
 	test("runs in the worktree with the release env; a pushed tag on the target that holds the commit passes", async () => {
 		const { sha, wt } = reviewed();
@@ -1650,6 +1663,116 @@ describe("runReleaseCommand against real repos", () => {
 			target: "main",
 		});
 		expect(out).toMatch(/^release command published v2\.0\.0 at /);
+	}, 60_000);
+
+	test("a foreign-owned worktree is trusted for exactly the release paths (forced-owner env)", async () => {
+		const solo = join(root, "solo-trust");
+		must(root, "init", "-q", "-b", "main", solo);
+		must(solo, "commit", "-q", "--allow-empty", "-m", "a");
+		const { sha, wt } = reviewed(solo, false);
+		// GIT_TEST_ASSUME_DIFFERENT_OWNER is git's own hook for this check: the
+		// child's git treats every repository as foreign, so the pins in the
+		// command's env are the only trust it gets (the board's own git carries
+		// safe.directory=*). Forwarded through the allowlist, like a credential.
+		const saved = process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
+		process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
+		try {
+			const lines: string[] = [];
+			await run("trust", sha, wt, "v3.1.0", {
+				mainPath: solo,
+				target: "main",
+				allowEnv: "GIT_TEST_ASSUME_DIFFERENT_OWNER",
+				log: (l) => {
+					lines.push(l);
+				},
+			});
+			// The probe ran in the worktree and the tag write reached the main repo.
+			expect(lines).toContain(`toplevel ${wt}`);
+		} finally {
+			if (saved === undefined)
+				delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
+			else process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = saved;
+		}
+		// Outside the forced-foreign env: the fixture's own git must read the tag.
+		expect(must(solo, "rev-parse", "refs/tags/v3.1.0^{commit}")).toBe(sha);
+	}, 60_000);
+
+	test.skipIf(!isRootLinux)(
+		"a release worktree owned by a real second uid does not stop the command",
+		async () => {
+			const solo = join(root, "solo-uid");
+			must(root, "init", "-q", "-b", "main", solo);
+			must(solo, "commit", "-q", "--allow-empty", "-m", "a");
+			const { sha, wt } = reviewed(solo, false);
+			// 65534 (nobody): a real uid that is neither root (0) nor a turn uid
+			// (turn uids start at 65536). The command runs as this root process, so
+			// its git sees the foreign worktree exactly like the VELV-315 release
+			// did, and the run must still publish.
+			execFileSync("chown", ["-R", "65534:65534", wt]);
+			const lines: string[] = [];
+			try {
+				await run("trust", sha, wt, "v3.2.0", {
+					mainPath: solo,
+					target: "main",
+					log: (l) => {
+						lines.push(l);
+					},
+				});
+			} finally {
+				execFileSync("chown", ["-R", "0:0", wt]);
+			}
+			expect(lines).toContain(`toplevel ${wt}`);
+			expect(must(solo, "rev-parse", "refs/tags/v3.2.0^{commit}")).toBe(sha);
+		},
+		60_000,
+	);
+
+	test("the preflight runs the command's exact env and stops the release before the command starts", async () => {
+		const { sha, wt } = reviewed();
+		const marker = join(root, "preflight-marker.out");
+		const script = join(root, "preflight-release.sh");
+		writeFileSync(script, `#!/bin/sh\ntouch ${marker}\n`);
+		chmodSync(script, 0o755);
+		// A stub git first on PATH refuses the probe call the preflight makes and
+		// execs the real git for every other call. The board's own git spawns
+		// resolve git by absolute path, so only the command's env sees the stub;
+		// PATH rides RELEASE_ENV_BASE, so the stub proves the preflight used the
+		// command's exact env.
+		const stubBin = join(root, "preflight-stub-bin");
+		mkdirSync(stubBin);
+		const stub = join(stubBin, "git");
+		writeFileSync(
+			stub,
+			`#!/bin/sh\n` +
+				`if [ "$1 $2" = "rev-parse --show-toplevel" ]; then\n` +
+				`  echo "fatal: detected dubious ownership in repository at '${wt}'" >&2\n` +
+				`  exit 128\n` +
+				`fi\n` +
+				`exec "${gitExe()}" "$@"\n`,
+		);
+		chmodSync(stub, 0o755);
+		const savedPath = process.env.PATH;
+		process.env.PATH = `${stubBin}:${savedPath}`;
+		try {
+			await expect(
+				runReleaseCommand({
+					command: script,
+					cwd: wt,
+					mainPath: main,
+					originUrl: null,
+					target: "main",
+					sha,
+					version: "v3.3.0",
+					notesFile,
+					log: () => {},
+				}),
+			).rejects.toThrow(
+				/the release command's git cannot read the release worktree.*dubious ownership/s,
+			);
+		} finally {
+			process.env.PATH = savedPath;
+		}
+		expect(existsSync(marker)).toBe(false);
 	}, 60_000);
 
 	test("a tag the origin already holds runs no git lfs command: the scan range is empty", async () => {
@@ -1859,6 +1982,38 @@ describe("runPostReleaseCommand against real repos", () => {
 		await expect(run("fail", "v1.1.5")).rejects.toThrow(
 			"post-release command exited with code 3: boom",
 		);
+	}, 60_000);
+
+	test("a foreign-owned scratch is trusted for exactly the release paths (forced-owner env)", async () => {
+		seed("v1.4.0", "artifact.txt", Buffer.from("seed v1.4.0\n"));
+		// The scratch worktree is server-created, so no real-uid fixture can make
+		// its git refuse it; git's forced-foreign hook drives the same check
+		// (ensure_valid_ownership) on every runner. Forwarded through the allowlist.
+		const saved = process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
+		process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
+		try {
+			const lines: string[] = [];
+			const res = await runPostReleaseCommand({
+				command: "git rev-parse --show-toplevel",
+				mainPath: main,
+				version: "v1.4.0",
+				target: "origin/main",
+				allowEnv: "GIT_TEST_ASSUME_DIFFERENT_OWNER",
+				log: (l) => {
+					lines.push(l);
+				},
+			});
+			// The command's git probed the scratch worktree (printed as its
+			// toplevel) and changed nothing.
+			expect(lines).toHaveLength(1);
+			expect(lines[0]).toMatch(/ottr-post-release-.*\/wt$/);
+			expect(res.files).toEqual([]);
+			expect(res.commitSha).toBeNull();
+		} finally {
+			if (saved === undefined)
+				delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
+			else process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = saved;
+		}
 	}, 60_000);
 
 	test("binary changes survive in the commit", async () => {
@@ -2470,6 +2625,25 @@ test("releaseEnv strips the repo-relocating vars (OTTR-1162)", () => {
 	}
 });
 
+test("releaseEnv pins safe.directory for exactly the given repo paths (OTTR-1404)", () => {
+	const env = releaseEnv({
+		sha: "a".repeat(40),
+		version: "v1.2.3",
+		repoPaths: ["/srv/proj/.worktrees/R-1", "/srv/proj"],
+	});
+	expect(env.GIT_CONFIG_COUNT).toBe("2");
+	expect(env.GIT_CONFIG_KEY_0).toBe("safe.directory");
+	expect(env.GIT_CONFIG_VALUE_0).toBe("/srv/proj/.worktrees/R-1");
+	expect(env.GIT_CONFIG_KEY_1).toBe("safe.directory");
+	expect(env.GIT_CONFIG_VALUE_1).toBe("/srv/proj");
+	// Without repoPaths none of the pin names appear, so no other releaseEnv
+	// caller gains trust.
+	const bare = releaseEnv({ sha: "a".repeat(40), version: "v1.2.3" });
+	expect(bare.GIT_CONFIG_COUNT).toBeUndefined();
+	expect(bare.GIT_CONFIG_KEY_0).toBeUndefined();
+	expect(bare.GIT_CONFIG_VALUE_1).toBeUndefined();
+});
+
 describe("releaseEnvNames", () => {
 	test("null and empty parse to no extra names", () => {
 		expect(releaseEnvNames(null)).toEqual([]);
@@ -2618,6 +2792,8 @@ describe.skipIf(process.platform === "win32")(
 				"OTTR_REQUIRE_PG_TESTS",
 			].filter((k) => process.env[k] !== undefined);
 			// Bun.spawn adds PWD for the child's cwd; it is not a leaked server env var.
+			// The five GIT_CONFIG names are the safe.directory pins for the worktree and
+			// the main checkout (OTTR-1404), derived from the release's own paths.
 			expect(keys.sort()).toEqual(
 				[
 					...base,
@@ -2626,6 +2802,11 @@ describe.skipIf(process.platform === "win32")(
 					"OTTR_RELEASE_COMMIT",
 					"OTTR_RELEASE_NOTES_FILE",
 					"OTTR_RELEASE_VERSION",
+					"GIT_CONFIG_COUNT",
+					"GIT_CONFIG_KEY_0",
+					"GIT_CONFIG_KEY_1",
+					"GIT_CONFIG_VALUE_0",
+					"GIT_CONFIG_VALUE_1",
 				].sort(),
 			);
 		}, 60_000);
