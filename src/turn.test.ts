@@ -110,7 +110,7 @@ import {
 	WORK_CHECK_ASK_NEW_APPROACH,
 	WORK_CHECK_ASK_SPLIT,
 } from "./scheduler.ts";
-import { firstSessionTitle } from "./session.ts";
+import { firstSessionTitle, type SessionDirCache } from "./session.ts";
 import { DEFAULT_SETTINGS, ProjectStore } from "./store.ts";
 import { createSupervisor } from "./supervisor.ts";
 import { leadOutcomeCases } from "./test/leadOutcomeCases.ts";
@@ -10538,13 +10538,15 @@ describe("prepareTurn", () => {
 		/** A card whose saved session ran zai, with a pending reply. */
 		const resumable = async (sid: string) => {
 			const task = await store.createTask("work please", "zai/glm-5.3-flash");
-			// Prime the board path's cached listing while this card's transcript is
-			// absent (send-back 2, blocker 2; OTTR-1393 keeps the regression without
-			// the old cache-reset seam): the dispatch decision must still resolve the
-			// just-planted session file, so model lending cannot serve a stale miss.
-			expect(
-				firstSessionTitle(store.sessionsDir, `prime-${sid}`, { cached: true }),
-			).toBe(null);
+			// Prime the board build's per-build snapshot while this card's
+			// transcript is absent (send-back 2, blocker 2; OTTR-1393 keeps the
+			// regression without the old cache-reset seam): the dispatch decision
+			// must still resolve the just-planted session file, so model lending
+			// cannot serve a stale snapshot.
+			const prime: SessionDirCache = {};
+			expect(firstSessionTitle(store.sessionsDir, `prime-${sid}`, prime)).toBe(
+				null,
+			);
 			mkdirSync(store.sessionsDir, { recursive: true });
 			writeFileSync(
 				join(store.sessionsDir, `1_${sid}.jsonl`),
@@ -11463,11 +11465,10 @@ describe("turn ownership, cap and settle regressions", () => {
 			sessionId: "sess-9",
 		});
 		await store.startTurn(task.id, "work", lost, 4344);
-		// Prime the board path's cached listing while no transcript exists
-		// (OTTR-1393: the primed stale listing stays primed — no cache reset).
-		expect(
-			firstSessionTitle(store.sessionsDir, "sess-9", { cached: true }),
-		).toBe(null);
+		// Prime the board build's per-build snapshot while no transcript exists
+		// (OTTR-1393: the primed stale snapshot stays primed — no cache reset).
+		const prime: SessionDirCache = {};
+		expect(firstSessionTitle(store.sessionsDir, "sess-9", prime)).toBe(null);
 		// The crashed omp saved its session right after the primed miss, without
 		// the interrupted prompt: the file exists, so the resend guard must find
 		// it (fresh) and still prepend the lost text.

@@ -7181,9 +7181,9 @@ export async function createApp(deps: AppDeps) {
 							sessionTitle: await e.store.frozenTitleFrom(
 								t,
 								searchCtx.facts.titles.get(t.id) ?? null,
-								// The board's search rides the same hot path as the card build
-								// (OTTR-1379): one cached listing per pass, not one per row.
-								{ cached: true },
+								// The board's search rides the same per-build snapshot as the
+								// card build (OTTR-1379): one listing per pass, not one per row.
+								searchCtx.sessions,
 							),
 							title: t.title,
 						},

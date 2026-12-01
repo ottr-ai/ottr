@@ -29,7 +29,7 @@ import {
 	RULES_INTERVIEW_MARKER,
 } from "./prompts.ts";
 import { FINDINGS_HOLD, mergeHold } from "./scheduler.ts";
-import { TRANSCRIPT_MAX_BYTES } from "./session.ts";
+import { type SessionDirCache, TRANSCRIPT_MAX_BYTES } from "./session.ts";
 import { SQLiteDatabase } from "./sqliteDriver.ts";
 import {
 	adoptSharedProjectData,
@@ -1025,13 +1025,14 @@ describe("frozenTitle", () => {
 		);
 		// The card holds a stored draft name, like a prepare-phase generation.
 		await store.nameTask(task.id, "Draft name");
-		// The board build primes its cached listing while the transcript is absent:
-		// the cached miss must stay primed, or this test hides the bug again.
+		// The board build primes its per-build snapshot while the transcript is
+		// absent: the snapshot miss must stay primed, or this test hides the bug.
+		const boardCache: SessionDirCache = {};
 		expect(
 			await store.frozenTitleFrom(
 				task,
 				(await store.boardCardFacts()).titles.get(task.id) ?? null,
-				{ cached: true },
+				boardCache,
 			),
 		).toBe("Draft name");
 		// The run agent's transcript lands after the cached miss.
