@@ -4,7 +4,6 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { closeLocked, openLocked, vacuumInto } from "./dblock.ts";
-import type { GateSlotTurnOpen } from "./gateSlot.ts";
 import { databaseConfig } from "./postgresConfig.ts";
 import {
 	getPostgresDatabase,
@@ -248,7 +247,9 @@ export class GlobalStore {
 	}
 
 	/** The gate slot state for logs and the card drawer (OTTR-1387): the single
-	 * holder row, plus every waiter in first-requested order (ties break by task). */
+	 * holder row, plus every waiter in first-requested order (ties break by task).
+	 * One transaction over the global database only (no cross-store awaits — see
+	 * gateSlotRelease). */
 	async gateSlotView(): Promise<GateSlotView> {
 		return this.queue.run(async () => {
 			const holder = await this.gateSlotHolder();
@@ -263,15 +264,19 @@ export class GlobalStore {
 		});
 	}
 
-	/** One transaction: the holder's own (project, task, turn) re-acquires
+	/** One transaction, over the global database only — it never takes a
+	 * callback, never awaits another store, and never promotes a waiter (the
+	 * service layer owns liveness and the queue advance, outside every
+	 * transaction; see docs/specs/full-suite-slot.md "Identity, liveness, and
+	 * sweeps"). The holder's own (project, task, turn) re-acquires
 	 * idempotently — turn ids are per-project autoincrements, so the turn number
-	 * alone never identifies the holder across projects; a free slot grants when
-	 * no waiter waits or the requester is the claimed queue head (this closes
-	 * the jump-in window between a release and the restarted card's first
-	 * acquire); everything else upserts a poll waiter and answers queued. The
-	 * position counts the holder as first place, then the queue's
-	 * (requestedAt, task) order, so the first waiter of a held slot reads
-	 * position 2. */
+	 * alone never identifies the holder across projects. A free slot grants when
+	 * no waiter waits or the requester's own row is the current head, any mode,
+	 * claimed or not (a claim only marks the scheduler's hand-off; it never
+	 * gates the grant, so an expired claim cannot stall the head). Everything
+	 * else upserts a poll waiter and answers queued. The position counts the
+	 * holder as first place, then the queue's (requestedAt, task) order, so the
+	 * first waiter of a held slot reads position 2. */
 	async gateSlotAcquire(g: {
 		project: string;
 		task: string;
@@ -289,17 +294,13 @@ export class GlobalStore {
 			)
 				return { status: "granted" };
 			const head = await this.db
-				.query<
-					Pick<GateSlotQueueDbRow, "project" | "task_id" | "claimed_at">,
-					[string]
-				>(QUEUE_HEAD_SQL)
+				.query<Pick<GateSlotQueueDbRow, "project" | "task_id">, [string]>(
+					QUEUE_HEAD_SQL,
+				)
 				.get(GATE_SLOT_ID);
-			const ownClaimedHead =
-				head !== null &&
-				head.project === g.project &&
-				head.task_id === g.task &&
-				head.claimed_at !== null;
-			if (holder === null && (head === null || ownClaimedHead)) {
+			const ownHead =
+				head !== null && head.project === g.project && head.task_id === g.task;
+			if (holder === null && (head === null || ownHead)) {
 				await this.db.run(
 					"DELETE FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ?",
 					[GATE_SLOT_ID, g.project, g.task],
@@ -338,7 +339,9 @@ export class GlobalStore {
 
 	/** Stamps the board-queue hold's waiter row (mode "queue"), keeping the
 	 * oldest requestedAt (the card's place) while the stamp refreshes the row's
-	 * turn id to the stamping card's live turn. Idempotent; never grants. */
+	 * turn id to the stamping card's live turn. Idempotent; never grants. One
+	 * transaction over the global database only (no cross-store awaits — see
+	 * gateSlotRelease). */
 	async gateSlotQueueStamp(g: {
 		project: string;
 		task: string;
@@ -351,77 +354,125 @@ export class GlobalStore {
 		});
 	}
 
-	/** One transaction: frees the slot when the caller's (project, task) is the
-	 * holder, then takes the queue head — a live poll waiter's row becomes the
-	 * new holder; a dead poll waiter (its turn is no longer open, `isTurnOpen`
-	 * says false) has its row deleted and the next head is tried, so an ENDED
-	 * waiter never takes the slot; a board-queue waiter keeps its row with a
-	 * claim stamp so the scheduler can start it (its first acquire then grants;
-	 * no liveness gate — the scheduler start and the restarted card's own
-	 * acquire handle it); no waiter leaves the slot free. Every dead-head skip
-	 * deletes one row, so the skip loop is bounded by the queue length. A
-	 * non-holder release changes nothing. */
-	async gateSlotReleaseForTask(
+	/** One transaction, over the global database only — like every gate-slot
+	 * store method it never awaits another store, so a settle path may call it
+	 * while holding its own project transaction without a lock inversion (see
+	 * docs/specs/full-suite-slot.md "Identity, liveness, and sweeps"). Frees the
+	 * slot only when the holder matches project, task AND turn exactly, so a
+	 * replacement turn's slot is never freed by a predecessor's late settle.
+	 * Frees only: it never promotes a waiter and never sweeps rows — the
+	 * service layer owns liveness and the queue advance. A non-holder or
+	 * wrong-turn release changes nothing. */
+	async gateSlotRelease(
+		project: string,
+		task: string,
+		turn: number,
+		now: number,
+	): Promise<{ freed: boolean }> {
+		void now; // Pinned signature: the delete needs no clock.
+		return this.transaction(async () => {
+			const holder = await this.gateSlotHolder();
+			if (
+				holder === null ||
+				holder.project !== project ||
+				holder.task !== task ||
+				holder.turn !== turn
+			)
+				return { freed: false };
+			await this.db.run("DELETE FROM gate_slots WHERE id = ?", [GATE_SLOT_ID]);
+			return { freed: true };
+		});
+	}
+
+	/** One transaction, over the global database only (no cross-store awaits —
+	 * see gateSlotRelease). Cancel-only release: frees the slot when the holder
+	 * matches project and task, any turn, because a cancelled card can never
+	 * have a live replacement turn to name. */
+	async gateSlotReleaseHolderOfTask(
 		project: string,
 		task: string,
 		now: number,
-		isTurnOpen: GateSlotTurnOpen,
-	): Promise<{
-		freed: boolean;
-		nextQueue: { project: string; task: string } | null;
-	}> {
+	): Promise<{ freed: boolean }> {
+		void now; // Pinned signature: the delete needs no clock.
 		return this.transaction(async () => {
 			const holder = await this.gateSlotHolder();
 			if (holder === null || holder.project !== project || holder.task !== task)
-				return { freed: false, nextQueue: null };
+				return { freed: false };
 			await this.db.run("DELETE FROM gate_slots WHERE id = ?", [GATE_SLOT_ID]);
-			let head = await this.db
+			return { freed: true };
+		});
+	}
+
+	/** One transaction, over the global database only (no cross-store awaits —
+	 * see gateSlotRelease). Compare-and-set: claims the queue's current head row
+	 * (rank 1, mode "queue", unclaimed) by stamping claimed_at, so the tick's
+	 * queue pass hands the freed slot to exactly one card. Any other shape
+	 * answers unclaimed and changes nothing. */
+	async gateSlotClaimHead(
+		project: string,
+		task: string,
+		now: number,
+	): Promise<{ claimed: boolean }> {
+		return this.transaction(async () => {
+			const head = await this.db
 				.query<GateSlotQueueDbRow, [string]>(QUEUE_HEAD_SQL)
 				.get(GATE_SLOT_ID);
-			while (
-				head !== null &&
-				head.mode === "poll" &&
-				!(await isTurnOpen(head.project, head.task_id, head.turn))
-			) {
-				await this.db.run(
-					"DELETE FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ?",
-					[GATE_SLOT_ID, head.project, head.task_id],
-				);
-				head = await this.db
-					.query<GateSlotQueueDbRow, [string]>(QUEUE_HEAD_SQL)
-					.get(GATE_SLOT_ID);
-			}
-			if (head === null) return { freed: true, nextQueue: null };
-			if (head.mode === "queue") {
-				await this.db.run(
-					"UPDATE gate_slot_queue SET claimed_at = ? WHERE slot_id = ? AND project = ? AND task_id = ?",
-					[now, GATE_SLOT_ID, head.project, head.task_id],
-				);
-				return {
-					freed: true,
-					nextQueue: { project: head.project, task: head.task_id },
-				};
-			}
+			if (
+				head === null ||
+				head.project !== project ||
+				head.task_id !== task ||
+				head.mode !== "queue" ||
+				head.claimed_at !== null
+			)
+				return { claimed: false };
 			await this.db.run(
-				"DELETE FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ?",
-				[GATE_SLOT_ID, head.project, head.task_id],
+				"UPDATE gate_slot_queue SET claimed_at = ? WHERE slot_id = ? AND project = ? AND task_id = ?",
+				[now, GATE_SLOT_ID, project, task],
 			);
-			await this.db.run(HOLDER_UPSERT_SQL, [
-				GATE_SLOT_ID,
-				head.project,
-				head.task_id,
-				head.turn,
-				head.class,
-				now,
-				now,
-			]);
-			return { freed: true, nextQueue: null };
+			return { claimed: true };
+		});
+	}
+
+	/** One transaction of pure deletes, over the global database only (no
+	 * cross-store awaits — see gateSlotRelease): deletes every named dead waiter
+	 * row by its exact (project, task, turn), and frees the holder when it
+	 * matches one dead entry on all three fields. The service layer resolves
+	 * liveness outside this transaction; the sweep only deletes what it named. */
+	async gateSlotSweep(
+		dead: readonly { project: string; task: string; turn: number }[],
+	): Promise<{ droppedRows: number; freedHolder: boolean }> {
+		return this.transaction(async () => {
+			const holder = await this.gateSlotHolder();
+			let droppedRows = 0;
+			let freedHolder = false;
+			for (const entry of dead) {
+				const res = await this.db.run(
+					"DELETE FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ? AND turn = ?",
+					[GATE_SLOT_ID, entry.project, entry.task, entry.turn],
+				);
+				droppedRows += res.changes;
+				if (
+					!freedHolder &&
+					holder !== null &&
+					holder.project === entry.project &&
+					holder.task === entry.task &&
+					holder.turn === entry.turn
+				) {
+					await this.db.run("DELETE FROM gate_slots WHERE id = ?", [
+						GATE_SLOT_ID,
+					]);
+					freedHolder = true;
+				}
+			}
+			return { droppedRows, freedHolder };
 		});
 	}
 
 	/** Clears claims older than maxAgeMs and returns the affected
 	 * "project/task" pairs: a claimed head whose card never started stops
-	 * blocking the grant path (OTTR-1387's stale-claim reap). */
+	 * blocking the grant path (OTTR-1387's stale-claim reap). One transaction
+	 * over the global database only (no cross-store awaits — see
+	 * gateSlotRelease). */
 	async gateSlotClaimExpire(now: number, maxAgeMs: number): Promise<string[]> {
 		return this.transaction(async () => {
 			const cutoff = now - maxAgeMs;
@@ -442,7 +493,9 @@ export class GlobalStore {
 	}
 
 	/** Deletes every queue row of the task (a cancelled or settled card never
-	 * waits for the slot again). The holder row is the turn settle's business. */
+	 * waits for the slot again). The holder row is the cancel release's
+	 * business (`gateSlotReleaseHolderOfTask`). One transaction over the global
+	 * database only (no cross-store awaits — see gateSlotRelease). */
 	async gateSlotDropTask(project: string, task: string): Promise<void> {
 		return this.transaction(async () => {
 			await this.db.run(

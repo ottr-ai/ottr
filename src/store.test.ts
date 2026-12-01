@@ -851,14 +851,12 @@ describe("gate slot store (OTTR-1387)", () => {
 		const global = await GlobalStore.open(join(root, "gate-slot-sequence"));
 		try {
 			const t = 1_000_000_000_000;
-			// The liveness seam the release now requires: this fixture has no real
-			// turn rows, so every poll head counts as live and the promotion order
-			// is the plain request order.
-			const turnOpen = async (): Promise<boolean> => true;
-			// The queue serializes the burst in call order, so the outcomes are exact:
-			// one holder, the others queued at their line positions. The store layer
-			// answers granted/queued only — needs_you is a turn outcome the classifier
-			// layer derives, never a store answer.
+			// The store answers granted/queued only and owns no liveness (design v2:
+			// the service layer resolves liveness outside every transaction), so
+			// this fixture needs no turn rows and no liveness seam. The queue
+			// serializes the burst in call order, so the outcomes are exact:
+			// one holder, the others queued at their line positions. needs_you is
+			// a turn outcome the classifier layer derives, never a store answer.
 			const results = await Promise.all([
 				global.gateSlotAcquire({
 					project: "p-alpha",
@@ -938,20 +936,26 @@ describe("gate slot store (OTTR-1387)", () => {
 					claimedAt: null,
 				},
 			]);
-			// Release hands the slot to the poll head: its row is deleted and becomes
-			// the holder with the row's own turn.
+			// Release frees only (design v2): the holder row goes, every waiter row
+			// keeps its place, and nobody is promoted inside the transaction — the
+			// poll head grants through its own next acquire, a queue-mode head
+			// through the tick's claim.
 			expect(
-				await global.gateSlotReleaseForTask("p-alpha", "t-1", t + 3, turnOpen),
-			).toEqual({ freed: true, nextQueue: null });
+				await global.gateSlotRelease("p-alpha", "t-1", 101, t + 3),
+			).toEqual({ freed: true });
 			view = await global.gateSlotView();
-			expect(view.holder).toEqual({
-				project: "p-beta",
-				task: "t-2",
-				turn: 102,
-				class: "mutation",
-				acquiredAt: t + 3,
-			});
+			expect(view.holder).toBeNull();
 			expect(view.queue).toEqual([
+				{
+					slotId: "host",
+					project: "p-beta",
+					task: "t-2",
+					turn: 102,
+					class: "mutation",
+					mode: "poll",
+					requestedAt: t + 1,
+					claimedAt: null,
+				},
 				{
 					slotId: "host",
 					project: "p-gamma",
@@ -965,11 +969,21 @@ describe("gate slot store (OTTR-1387)", () => {
 			]);
 			// A release by a non-holder changes nothing.
 			expect(
-				await global.gateSlotReleaseForTask("p-alpha", "t-1", t + 4, turnOpen),
-			).toEqual({ freed: false, nextQueue: null });
-			// The holding turn re-acquires idempotently. The next acquire while held
-			// queues behind the still-waiting t-3: holder is place 1, t-3 place 2,
-			// the new waiter place 3 (the deleted poll head no longer ranks).
+				await global.gateSlotRelease("p-alpha", "t-1", 101, t + 4),
+			).toEqual({ freed: false });
+			// The poll head's own next acquire grants through the head rule (its row
+			// is first in line, any mode, claimed or not).
+			expect(
+				await global.gateSlotAcquire({
+					project: "p-beta",
+					task: "t-2",
+					turn: 102,
+					class: "mutation",
+					now: t + 5,
+				}),
+			).toEqual({ status: "granted" });
+			// The holding turn re-acquires idempotently: the exact (project, task,
+			// turn) triple matches the holder, so no second row and no re-queue.
 			expect(
 				await global.gateSlotAcquire({
 					project: "p-beta",
@@ -1038,25 +1052,46 @@ describe("gate slot store (OTTR-1387)", () => {
 					claimedAt: null,
 				},
 			]);
-			// Release hands the slot to the next poll head in request order.
+			// Release frees only: the three waiter rows all keep their place and the
+			// slot reads free — no promotion, no claim written by the release.
+			expect(await global.gateSlotRelease("p-beta", "t-2", 102, t + 9)).toEqual(
+				{
+					freed: true,
+				},
+			);
+			view = await global.gateSlotView();
+			expect(view.holder).toBeNull();
+			expect(view.queue.map((row) => [row.task, row.mode])).toEqual([
+				["t-3", "poll"],
+				["t-2b", "queue"],
+				["t-4", "queue"],
+			]);
+			// The live poll head's own next acquire grants through the head rule.
 			expect(
-				await global.gateSlotReleaseForTask("p-beta", "t-2", t + 9, turnOpen),
-			).toEqual({ freed: true, nextQueue: null });
+				await global.gateSlotAcquire({
+					project: "p-gamma",
+					task: "t-3",
+					turn: 103,
+					class: "suite",
+					now: t + 10,
+				}),
+			).toEqual({ status: "granted" });
 			view = await global.gateSlotView();
 			expect(view.holder).toEqual({
 				project: "p-gamma",
 				task: "t-3",
 				turn: 103,
 				class: "suite",
-				acquiredAt: t + 9,
+				acquiredAt: t + 10,
 			});
-			// A queue-mode head keeps its row and takes a claim when the slot frees;
-			// the scheduler then starts it and its first acquire grants.
+			// The next release frees again, and this time the tick's queue pass
+			// claims the queue-mode head explicitly: the claim marks the scheduler's
+			// hand-off while the row keeps its place.
 			expect(
-				await global.gateSlotReleaseForTask("p-gamma", "t-3", t + 10, turnOpen),
-			).toEqual({
-				freed: true,
-				nextQueue: { project: "p-beta", task: "t-2b" },
+				await global.gateSlotRelease("p-gamma", "t-3", 103, t + 11),
+			).toEqual({ freed: true });
+			expect(await global.gateSlotClaimHead("p-beta", "t-2b", t + 12)).toEqual({
+				claimed: true,
 			});
 			view = await global.gateSlotView();
 			expect(view.holder).toBeNull();
@@ -1068,17 +1103,17 @@ describe("gate slot store (OTTR-1387)", () => {
 				class: "mutation",
 				mode: "queue",
 				requestedAt: t + 6,
-				claimedAt: t + 10,
+				claimedAt: t + 12,
 			});
 			// The claimed head grants a restarted card immediately: the requester is
-			// the queue head with a claim and no holder holds the slot.
+			// the queue head, any mode, claimed or not, and no holder holds the slot.
 			expect(
 				await global.gateSlotAcquire({
 					project: "p-beta",
 					task: "t-2b",
 					turn: 110,
 					class: "mutation",
-					now: t + 11,
+					now: t + 13,
 				}),
 			).toEqual({ status: "granted" });
 			view = await global.gateSlotView();
@@ -1087,19 +1122,20 @@ describe("gate slot store (OTTR-1387)", () => {
 				task: "t-2b",
 				turn: 110,
 				class: "mutation",
-				acquiredAt: t + 11,
+				acquiredAt: t + 13,
 			});
-			// Claim expiry: a fresh claim survives the sweep, an old one unclaims.
-			expect(await global.gateSlotClaimExpire(t + 12, 600_000)).toEqual([]);
-			expect(
-				await global.gateSlotReleaseForTask("p-beta", "t-2b", t + 13, turnOpen),
-			).toEqual({
-				freed: true,
-				nextQueue: { project: "p-delta", task: "t-4" },
+			// The remaining queue-mode head claims too, and claim expiry: a fresh
+			// claim survives the reap, an old one unclaims.
+			expect(await global.gateSlotClaimHead("p-delta", "t-4", t + 14)).toEqual({
+				claimed: true,
 			});
-			expect(await global.gateSlotClaimExpire(t + 13, 600_000)).toEqual([]);
+			expect(await global.gateSlotClaimExpire(t + 14, 600_000)).toEqual([]);
 			expect(
-				await global.gateSlotClaimExpire(t + 13 + 600_001, 600_000),
+				await global.gateSlotRelease("p-beta", "t-2b", 110, t + 15),
+			).toEqual({ freed: true });
+			expect(await global.gateSlotClaimExpire(t + 15, 600_000)).toEqual([]);
+			expect(
+				await global.gateSlotClaimExpire(t + 15 + 600_001, 600_000),
 			).toEqual(["p-delta/t-4"]);
 			expect((await global.gateSlotView()).queue[0]?.claimedAt).toBeNull();
 			// Drop removes every queue row of the task.
@@ -1110,45 +1146,50 @@ describe("gate slot store (OTTR-1387)", () => {
 		}
 	}, 30_000);
 
-	test("a release skips a dead poll waiter whose turn already ended", async () => {
-		const global = await GlobalStore.open(join(root, "gate-slot-dead-head"));
+	test("a release frees only on the exact holder identity (project, task, turn)", async () => {
+		const global = await GlobalStore.open(join(root, "gate-slot-exact-turn"));
 		try {
-			const t = 3_000_000_000_000;
-			// The review's repro (OTTR-1387): A holds the slot, B waits as a poll
-			// row for turn 2, B's turn ENDS, then A releases. Before the liveness
-			// gate the dead B row became the holder with no live turn left to
-			// release it; now the release deletes the row and the slot stays free.
-			await global.gateSlotAcquire({
-				project: "p-alpha",
-				task: "t-1",
-				turn: 1,
-				class: "suite",
-				now: t,
-			});
-			await global.gateSlotAcquire({
-				project: "p-beta",
-				task: "t-2",
-				turn: 2,
-				class: "mutation",
-				now: t + 1,
-			});
-			// The liveness seam the helper passes: A's own context stays live,
-			// B's ended turn 2 does not.
-			const openTurns: Record<string, boolean> = { "p-alpha/t-1/1": true };
-			const turnOpen = async (p: string, task: string, turn: number) =>
-				openTurns[`${p}/${task}/${turn}`] === true;
-			expect(
-				await global.gateSlotReleaseForTask("p-alpha", "t-1", t + 2, turnOpen),
-			).toEqual({ freed: true, nextQueue: null });
-			expect(await global.gateSlotView()).toEqual({ holder: null, queue: [] });
-			// The freed slot grants the next comer directly.
+			const t = 4_000_000_000_000;
 			expect(
 				await global.gateSlotAcquire({
-					project: "p-gamma",
-					task: "t-3",
-					turn: 3,
+					project: "p-x",
+					task: "t-1",
+					turn: 6,
 					class: "suite",
-					now: t + 3,
+					now: t,
+				}),
+			).toEqual({ status: "granted" });
+			// BLOCKER 3 (pre-merge review): a release matched the holder by project
+			// and task alone, so a predecessor's late settle freed a replacement
+			// turn's slot. Each identity field must match exactly.
+			expect(await global.gateSlotRelease("p-x", "t-1", 5, t + 1)).toEqual({
+				freed: false,
+			});
+			expect(await global.gateSlotRelease("p-x", "t-2", 6, t + 2)).toEqual({
+				freed: false,
+			});
+			expect(await global.gateSlotRelease("p-y", "t-1", 6, t + 3)).toEqual({
+				freed: false,
+			});
+			expect((await global.gateSlotView()).holder).toEqual({
+				project: "p-x",
+				task: "t-1",
+				turn: 6,
+				class: "suite",
+				acquiredAt: t,
+			});
+			// The exact triple frees, and the slot is reusable at once.
+			expect(await global.gateSlotRelease("p-x", "t-1", 6, t + 4)).toEqual({
+				freed: true,
+			});
+			expect((await global.gateSlotView()).holder).toBeNull();
+			expect(
+				await global.gateSlotAcquire({
+					project: "p-x",
+					task: "t-1",
+					turn: 7,
+					class: "suite",
+					now: t + 5,
 				}),
 			).toEqual({ status: "granted" });
 		} finally {
@@ -1156,59 +1197,195 @@ describe("gate slot store (OTTR-1387)", () => {
 		}
 	}, 30_000);
 
-	test("a release skips every dead poll head and promotes the first live one", async () => {
-		const global = await GlobalStore.open(join(root, "gate-slot-two-dead"));
+	test("an expired claim cannot stall the queue head's own acquire", async () => {
+		const global = await GlobalStore.open(join(root, "gate-slot-expiry-stall"));
 		try {
-			const t = 3_100_000_000_000;
-			await global.gateSlotAcquire({
-				project: "p-alpha",
+			const t = 4_100_000_000_000;
+			await global.gateSlotQueueStamp({
+				project: "p-a",
 				task: "t-1",
 				turn: 1,
 				class: "suite",
 				now: t,
 			});
-			await global.gateSlotAcquire({
-				project: "p-beta",
-				task: "t-2",
+			expect(await global.gateSlotClaimHead("p-a", "t-1", t + 1)).toEqual({
+				claimed: true,
+			});
+			expect((await global.gateSlotView()).queue[0]?.claimedAt).toBe(t + 1);
+			// BLOCKER 4 (pre-merge review): the claimed card never starts, the reap
+			// unclaims the stale claim, and the old claimed-only grant rule stalled
+			// the head forever. The head rule grants claimed or not, so A's own
+			// acquire grants with no claim and no holder.
+			expect(
+				await global.gateSlotClaimExpire(t + 1 + 600_001, 600_000),
+			).toEqual(["p-a/t-1"]);
+			expect((await global.gateSlotView()).queue[0]?.claimedAt).toBeNull();
+			expect(
+				await global.gateSlotAcquire({
+					project: "p-a",
+					task: "t-1",
+					turn: 2,
+					class: "suite",
+					now: t + 2,
+				}),
+			).toEqual({ status: "granted" });
+			expect(await global.gateSlotView()).toEqual({
+				holder: {
+					project: "p-a",
+					task: "t-1",
+					turn: 2,
+					class: "suite",
+					acquiredAt: t + 2,
+				},
+				queue: [],
+			});
+		} finally {
+			await global.close();
+		}
+	}, 30_000);
+
+	test("dropping a claimed head hands the slot to the next queue row", async () => {
+		const global = await GlobalStore.open(join(root, "gate-slot-drop-stall"));
+		try {
+			const t = 4_200_000_000_000;
+			expect(
+				await global.gateSlotAcquire({
+					project: "p-x",
+					task: "t-x",
+					turn: 1,
+					class: "suite",
+					now: t,
+				}),
+			).toEqual({ status: "granted" });
+			await global.gateSlotQueueStamp({
+				project: "p-a",
+				task: "t-1",
 				turn: 2,
 				class: "suite",
 				now: t + 1,
 			});
-			await global.gateSlotAcquire({
-				project: "p-gamma",
+			await global.gateSlotQueueStamp({
+				project: "p-c",
 				task: "t-3",
 				turn: 3,
 				class: "suite",
 				now: t + 2,
 			});
-			await global.gateSlotAcquire({
-				project: "p-delta",
-				task: "t-4",
-				turn: 4,
-				class: "mutation",
-				now: t + 3,
+			expect(await global.gateSlotClaimHead("p-a", "t-1", t + 3)).toEqual({
+				claimed: true,
 			});
-			// B's and C's turns died; only D's turn 4 is still open.
-			const openTurns: Record<string, boolean> = {
-				"p-alpha/t-1/1": true,
-				"p-delta/t-4/4": true,
-			};
-			const turnOpen = async (p: string, task: string, turn: number) =>
-				openTurns[`${p}/${task}/${turn}`] === true;
+			// BLOCKER 5 (pre-merge review): the cancel drop removes only the
+			// dropped task's rows; the holder stays, and the next queue row becomes
+			// the claimable head instead of stalling behind a dropped claim.
+			await global.gateSlotDropTask("p-a", "t-1");
+			const view = await global.gateSlotView();
+			expect(view.holder).toMatchObject({ project: "p-x", task: "t-x" });
+			expect(view.queue.map((row) => [row.project, row.task])).toEqual([
+				["p-c", "t-3"],
+			]);
+			expect(await global.gateSlotClaimHead("p-a", "t-1", t + 4)).toEqual({
+				claimed: false,
+			});
+			// The cancel path frees the holder of the task regardless of turn.
 			expect(
-				await global.gateSlotReleaseForTask("p-alpha", "t-1", t + 4, turnOpen),
-			).toEqual({ freed: true, nextQueue: null });
-			// Both dead heads are gone and D holds the slot with its own turn.
-			expect(await global.gateSlotView()).toEqual({
-				holder: {
-					project: "p-delta",
-					task: "t-4",
-					turn: 4,
-					class: "mutation",
-					acquiredAt: t + 4,
-				},
-				queue: [],
+				await global.gateSlotReleaseHolderOfTask("p-x", "t-other", t + 5),
+			).toEqual({ freed: false });
+			expect(
+				await global.gateSlotReleaseHolderOfTask("p-x", "t-x", t + 6),
+			).toEqual({ freed: true });
+			// C behind the dropped head claims, and its own acquire grants.
+			expect(await global.gateSlotClaimHead("p-c", "t-3", t + 7)).toEqual({
+				claimed: true,
 			});
+			expect(
+				await global.gateSlotAcquire({
+					project: "p-c",
+					task: "t-3",
+					turn: 4,
+					class: "suite",
+					now: t + 8,
+				}),
+			).toEqual({ status: "granted" });
+			expect((await global.gateSlotView()).holder).toEqual({
+				project: "p-c",
+				task: "t-3",
+				turn: 4,
+				class: "suite",
+				acquiredAt: t + 8,
+			});
+		} finally {
+			await global.close();
+		}
+	}, 30_000);
+
+	test("one sweep drops dead rows and frees the holder in a single call", async () => {
+		const global = await GlobalStore.open(join(root, "gate-slot-sweep"));
+		try {
+			const t = 4_300_000_000_000;
+			// One holder and two poll waiters; every run went away, so all three
+			// entries are dead at once.
+			const results = await Promise.all([
+				global.gateSlotAcquire({
+					project: "p-1",
+					task: "t-1",
+					turn: 5,
+					class: "suite",
+					now: t,
+				}),
+				global.gateSlotAcquire({
+					project: "p-2",
+					task: "t-2",
+					turn: 6,
+					class: "suite",
+					now: t + 1,
+				}),
+				global.gateSlotAcquire({
+					project: "p-3",
+					task: "t-3",
+					turn: 7,
+					class: "suite",
+					now: t + 2,
+				}),
+			]);
+			expect(results).toEqual([
+				{ status: "granted" },
+				{ status: "queued", position: 2 },
+				{ status: "queued", position: 3 },
+			]);
+			// The sweep is one transaction of pure deletes named by the exact
+			// (project, task, turn) of each dead entry.
+			expect(
+				await global.gateSlotSweep([
+					{ project: "p-1", task: "t-1", turn: 5 },
+					{ project: "p-2", task: "t-2", turn: 6 },
+					{ project: "p-3", task: "t-3", turn: 7 },
+				]),
+			).toEqual({ droppedRows: 2, freedHolder: true });
+			expect(await global.gateSlotView()).toEqual({ holder: null, queue: [] });
+			// A fresh card acquires at once after the sweep.
+			expect(
+				await global.gateSlotAcquire({
+					project: "p-4",
+					task: "t-4",
+					turn: 8,
+					class: "mutation",
+					now: t + 9,
+				}),
+			).toEqual({ status: "granted" });
+			// The identity stays exact on the holder too: a wrong turn frees
+			// nothing, and a repeat sweep of the same entry is idempotent.
+			expect(
+				await global.gateSlotSweep([{ project: "p-4", task: "t-4", turn: 7 }]),
+			).toEqual({ droppedRows: 0, freedHolder: false });
+			expect((await global.gateSlotView()).holder).toMatchObject({
+				project: "p-4",
+				task: "t-4",
+				turn: 8,
+			});
+			expect(
+				await global.gateSlotSweep([{ project: "p-4", task: "t-4", turn: 8 }]),
+			).toEqual({ droppedRows: 0, freedHolder: true });
+			expect(await global.gateSlotView()).toEqual({ holder: null, queue: [] });
 		} finally {
 			await global.close();
 		}
@@ -1256,22 +1433,29 @@ describe("gate slot store (OTTR-1387)", () => {
 					claimedAt: null,
 				},
 			]);
-			// The release confirms the refreshed turn 3 open and promotes B with it.
-			const openTurns: Record<string, boolean> = {
-				"p-alpha/t-1/1": true,
-				"p-beta/t-2/3": true,
-			};
-			const turnOpen = async (p: string, task: string, turn: number) =>
-				openTurns[`${p}/${task}/${turn}`] === true;
+			// The release frees only (design v2); the restarted card's own next
+			// acquire then grants through the head rule, with the refreshed turn
+			// as the holder identity.
+			expect(await global.gateSlotRelease("p-alpha", "t-1", 1, t + 6)).toEqual({
+				freed: true,
+			});
+			expect((await global.gateSlotView()).holder).toBeNull();
+			expect((await global.gateSlotView()).queue).toHaveLength(1);
 			expect(
-				await global.gateSlotReleaseForTask("p-alpha", "t-1", t + 6, turnOpen),
-			).toEqual({ freed: true, nextQueue: null });
+				await global.gateSlotAcquire({
+					project: "p-beta",
+					task: "t-2",
+					turn: 3,
+					class: "mutation",
+					now: t + 7,
+				}),
+			).toEqual({ status: "granted" });
 			expect((await global.gateSlotView()).holder).toEqual({
 				project: "p-beta",
 				task: "t-2",
 				turn: 3,
 				class: "mutation",
-				acquiredAt: t + 6,
+				acquiredAt: t + 7,
 			});
 		} finally {
 			await global.close();
@@ -1392,11 +1576,13 @@ describe("gate slot store (OTTR-1387)", () => {
 											(row) => row.project === project && row.task === task,
 										);
 										const head = queue[0];
-										const ownClaimedHead =
+										// Design v2 grant rule: the requester's own row as the
+										// current head grants, any mode, claimed or not — a
+										// claim only marks the scheduler's hand-off.
+										const ownHead =
 											head !== undefined &&
 											head.project === project &&
-											head.task === task &&
-											head.claimedAt !== null;
+											head.task === task;
 										if (
 											holder !== null &&
 											holder.project === project &&
@@ -1406,7 +1592,7 @@ describe("gate slot store (OTTR-1387)", () => {
 											status = "granted";
 										} else if (
 											holder === null &&
-											(head === undefined || ownClaimedHead)
+											(head === undefined || ownHead)
 										) {
 											queue = queue.filter(
 												(row) =>
@@ -1499,43 +1685,27 @@ describe("gate slot store (OTTR-1387)", () => {
 								}
 								case "release": {
 									const now = at(command);
-									let freed = false;
-									let nextQueue: { project: string; task: string } | null =
-										null;
-									if (
+									// Design v2: the release frees only, on the exact
+									// (project, task, turn) holder identity. It never
+									// promotes and never touches the queue rows — a live
+									// poll head grants through its own next acquire, a
+									// queue-mode head through the tick's claim.
+									const holderTurn =
 										holder !== null &&
 										holder.project === project &&
 										holder.task === task
-									) {
-										freed = true;
-										holder = null;
-										const head = queue[0];
-										if (head !== undefined) {
-											if (head.mode === "queue") {
-												head.claimedAt = now;
-												nextQueue = { project: head.project, task: head.task };
-											} else {
-												queue = queue.slice(1);
-												holder = {
-													project: head.project,
-													task: head.task,
-													turn: head.turn,
-													class: head.class,
-													acquiredAt: now,
-												};
-											}
-										}
-									}
-									expect(
-										await global.gateSlotReleaseForTask(
-											project,
-											task,
-											now,
-											// The model holds only live waiters: every poll head
-											// counts as open, so the promotion stays exact.
-											async () => true,
-										),
-									).toEqual({ freed, nextQueue });
+											? holder.turn
+											: null;
+									const answer = await global.gateSlotRelease(
+										project,
+										task,
+										holderTurn ?? 0,
+										now,
+									);
+									if (holderTurn !== null) holder = null;
+									expect(answer).toEqual({
+										freed: holderTurn !== null,
+									});
 									break;
 								}
 								case "expire": {
