@@ -1211,17 +1211,27 @@ export function releaseEnv(o: {
 	// OTTR-1162: the command's git names its repos with path arguments, so an inherited
 	// GIT_DIR (a git-hook launch) would redirect its tag/commit into a foreign repository.
 	stripRepoRelocatingEnv(env);
-	// OTTR-1404: safe.directory is read from protected config only, and the
-	// GIT_CONFIG_COUNT/KEY/VALUE env pair is command-line config, so it outranks every
-	// config file (a planted root .gitconfig included). Set after the allowlist merge,
-	// so an allowlisted GIT_CONFIG_COUNT or KEY_n name cannot shadow the board's pins.
+	// OTTR-1404: safe.directory is multivalued and read across scopes (system, global,
+	// local, command line), so the pins must replace the accumulated list, not add to
+	// it: an empty safe.directory entry resets the list (git's safe_directory_cb treats
+	// an empty value as safe nowhere), and the two paths after it are the only trust
+	// left. The GIT_CONFIG_COUNT/KEY/VALUE env pair is command-line config, so the
+	// reset also clears system and global entries. Set after the allowlist merge, so
+	// an allowlisted GIT_CONFIG_COUNT or KEY_n name cannot shadow the board's pins.
 	if (o.repoPaths !== undefined) {
-		env.GIT_CONFIG_COUNT = String(o.repoPaths.length);
+		env.GIT_CONFIG_COUNT = String(o.repoPaths.length + 1);
+		env.GIT_CONFIG_KEY_0 = "safe.directory";
+		env.GIT_CONFIG_VALUE_0 = "";
 		o.repoPaths.forEach((path, i) => {
-			env[`GIT_CONFIG_KEY_${i}`] = "safe.directory";
-			env[`GIT_CONFIG_VALUE_${i}`] = resolve(path);
+			env[`GIT_CONFIG_KEY_${i + 1}`] = "safe.directory";
+			env[`GIT_CONFIG_VALUE_${i + 1}`] = resolve(path);
 		});
 	}
+	// GIT_CONFIG_PARAMETERS is a config channel of its own whose entries the reset
+	// entry cannot clear, so the release env never carries it — an allowlisted name
+	// cannot bring it back (OTTR-1404 send-back: 'safe.directory=*' in it widened the
+	// trust beyond the two pinned paths).
+	delete env.GIT_CONFIG_PARAMETERS;
 	return childDatabaseEnv(env);
 }
 
@@ -1386,7 +1396,12 @@ export async function runReleaseCommand(o: {
 	]);
 	if (preflightCode !== 0)
 		throw new Error(
-			`the release command's git cannot read the release worktree; the preflight ran the command's exact env and uid: ${preflightErr.trim() || preflightOut.trim() || `git rev-parse exited ${preflightCode}`}`,
+			`the release command's git cannot read the release worktree; the preflight ran the command's exact env and uid: ${redact(
+				preflightErr.trim() ||
+					preflightOut.trim() ||
+					`git rev-parse exited ${preflightCode}`,
+				gitSecrets(),
+			)}`,
 		);
 	const proc = spawnRelease(argv, o.cwd, env);
 	const pid = proc.pid;
@@ -1522,7 +1537,11 @@ export async function runPostReleaseCommand(o: {
 		});
 		let last = "";
 		const emit = async (raw: string): Promise<void> => {
-			const line = raw.replace(/\r$/, "");
+			// Same rule as the release command's emit (OTTR-1019): the command runs with
+			// allowlisted server env, so its output can echo a credential, and this log
+			// reaches the card log unredacted. Redact before the line or the thrown
+			// error carries it (OTTR-1404 send-back).
+			const line = redact(raw.replace(/\r$/, ""), gitSecrets());
 			if (line.trim() === "") return;
 			await o.log(line);
 			last = line.trim();

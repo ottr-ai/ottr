@@ -32,26 +32,39 @@ every config file and carries no credential by itself.
 ## Decision
 
 The release command's env pins `safe.directory` for exactly two paths: the
-worktree the command runs in and the main checkout. `releaseEnv` gains
-`repoPaths` and sets `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0/1` and
-`GIT_CONFIG_VALUE_0/1` after the repo-relocating strip. The paths are derived
-from the release's own arguments (resolved), never from a server env value or
-a setting value. No other trust is granted; there is no `safe.directory=*`
-anywhere in this change, and no file under the root home is written.
+worktree the command runs in and the main checkout. `safe.directory` is
+multivalued and read across config scopes, so the pins replace the
+accumulated list instead of adding to it: the first entry carries an empty
+value (git treats an empty `safe.directory` as safe nowhere), and the two
+resolved paths follow it. `releaseEnv` gains `repoPaths` and sets
+`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0/1/2` and `GIT_CONFIG_VALUE_0/1/2`
+after the repo-relocating strip. The paths are derived from the release's
+own arguments (resolved), never from a server env value or a setting value.
+No other trust is granted; there is no `safe.directory=*` anywhere in this
+change, and no file under the root home is written.
+
+The empty reset entry rides command-line config, which git reads after
+system, global and local config, so entries there (a planted root
+`.gitconfig` included) cannot widen the trust. `GIT_CONFIG_PARAMETERS`, the
+environment config channel whose entries the reset cannot clear, is deleted
+from the command env unconditionally; an allowlisted name cannot bring it
+back.
 
 The pins are set after the allowlist merge and after
 `stripRepoRelocatingEnv`, so an allowlisted `GIT_CONFIG_COUNT` or
-`GIT_CONFIG_KEY_n` name cannot shadow them: the board's pins win those names.
-An operator who allowlists those names to inject own config entries gets the
-board's pins instead; the spec lists this as a known limit.
+`GIT_CONFIG_KEY_n` name cannot shadow them: the board's pins win those names,
+and an allowlisted name with an index at or above the board's count reads no
+entry. An operator who allowlists those names to inject own config entries
+gets the board's pins instead; the spec lists this as a known limit.
 
 The release preflight (`runReleaseCommand`) runs one git call,
 `git rev-parse --show-toplevel`, in the worktree, with the command's exact
 env (the same `releaseEnv` result, pins included) and the command's uid (the
 spawn inherits the server's uid, like the command). When that call fails, the
 release stops before the command starts, and the error names the preflight
-and carries git's own stderr, so an env fault surfaces with a clear reason
-instead of inside the operator's command output.
+and carries git's own stderr, redacted like every other output path, so an
+env fault surfaces with a clear reason instead of inside the operator's
+command output.
 
 ## Alternatives considered
 
@@ -77,10 +90,11 @@ instead of inside the operator's command output.
 
 The narrowed env rule keeps: the env still copies only `RELEASE_ENV_BASE`,
 the allowlist names and the release facts, and still strips the
-repo-relocating vars. The change adds five derived env values (a count and
-two key/value pairs) built from the release's own paths, plus one derived
-count. No secret, no setting value and no other server env var reaches the
-command; the exact-env test stays and now names the five pin names too.
+repo-relocating vars. The change adds seven derived env values (a count, the
+reset entry and the two key/value pairs) built from the release's own paths,
+and deletes one name (`GIT_CONFIG_PARAMETERS`) from the command env. No
+secret, no setting value and no other server env var reaches the command;
+the exact-env test stays and now names the seven pin names too.
 
 ## Post-release command
 
@@ -92,36 +106,50 @@ scratch and the main checkout, so the pins are already correct if the temp
 dir ever lands on a foreign-owned path. It also gains the `allowEnv` name
 list (`settings.releaseEnv`), which mirrors the release command's env inputs
 and lets a test forward git's own forced-foreign hook
-(`GIT_TEST_ASSUME_DIFFERENT_OWNER`) to the child. The post-release command
+(`GIT_TEST_ASSUME_DIFFERENT_OWNER`) to the child. The allowlist carries
+credentials, so the command's log lines and thrown errors go through the
+same redaction as the release command's output. The post-release command
 keeps no preflight of its own: its worktree is server-created, so it has no
 foreign-owned-worktree fault to catch.
 
 ## Test plan
 
 1. `releaseEnv` pins unit test: with `repoPaths`, the env holds
-   `GIT_CONFIG_COUNT=2` and the two `safe.directory` key/value pairs with the
-   resolved paths; without `repoPaths`, none of the names appear.
-2. Release command, git's forced-foreign hook (runs on every runner): a solo
+   `GIT_CONFIG_COUNT=3`, the empty reset entry (`safe.directory` with an
+   empty value) and the two `safe.directory` key/value pairs with the
+   resolved paths; `GIT_CONFIG_PARAMETERS` never appears, allowlisted or
+   not; without `repoPaths`, none of the pin names appear.
+2. Trust-limit test (runs on every runner): a solo repo and worktree, an
+   unrelated repository, a global config that names the unrelated
+   repository, `GIT_CONFIG_PARAMETERS` set to `'safe.directory=*'`, and
+   git's forced-foreign hook; a command that probes the worktree and then
+   the unrelated repository. The worktree probe succeeds (the pins hold),
+   the unrelated probe fails the release with the unrelated repository
+   named, and no tag lands.
+3. Release command, git's forced-foreign hook (runs on every runner): a solo
    repo, a release worktree, a command that runs `git rev-parse
    --show-toplevel` and `git tag`, `GIT_TEST_ASSUME_DIFFERENT_OWNER=1`
    forwarded through the allowlist; the run publishes. Before the pins the
    command's git refuses the worktree.
-3. Release command, real second uid (root-gated, same guard as the
+4. Release command, real second uid (root-gated, same guard as the
    OTTR-1353 tests): the worktree chowned to uid 65534, the command runs
    `git rev-parse --show-toplevel` and `git tag` as root through
    `runReleaseCommand`, and the run publishes. Skips with a warning on
    non-root runners; the forced-foreign test carries the same path there.
-4. Post-release command, git's forced-foreign hook (runs on every runner):
+5. Post-release command, git's forced-foreign hook (runs on every runner):
    the command runs `git rev-parse --show-toplevel` in the scratch worktree
    and the run returns no changed files. Before the pins the command's git
    refuses the scratch.
-5. Preflight: a `git` stub first on PATH answers `rev-parse --show-toplevel`
+6. Preflight: a `git` stub first on PATH answers `rev-parse --show-toplevel`
    with the dubious-ownership refusal and execs the real git for every other
    call (the board's own git spawns resolve git by absolute path, so they are
    unaffected). The release refuses with the preflight reason, and the
    command script never runs.
-6. Exact env test: the command's env keys stay exactly the base, the
-   allowlist names, the release facts and the five pin names.
+7. Exact env test: the command's env keys stay exactly the base, the
+   allowlist names, the release facts and the seven pin names.
+8. Post-release redaction test: with `GH_TOKEN` allowlisted, a command that
+   prints it and fails leaves only `gh=[REDACTED]` in the log lines and in
+   the thrown error.
 
 ## Acceptance checks
 
@@ -129,19 +157,28 @@ foreign-owned-worktree fault to catch.
   exits 0, the same for the post-release command (its forced-foreign form,
   since its scratch is server-created and cannot be foreign), and the command
   still gets no other server env var.
+- The trust limit holds: the command's git accepts nothing beyond the two
+  pinned paths even when ambient config carries entries for another
+  repository.
 - Gates: `bun run check`, `bun test`.
 
 ## Risks
 
 - An operator allowlist that names `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n` or
-  `GIT_CONFIG_VALUE_n` is overwritten by the board's pins. Git accepts the
-  names, so the settings route cannot reject them today; the pins win, and
-  the operator's entries are ignored.
+  `GIT_CONFIG_VALUE_n` is overwritten by the board's pins (and any entry at
+  or above the board's count is inert). Git accepts the names, so the
+  settings route cannot reject them today; the pins win, and the operator's
+  entries are ignored. `GIT_CONFIG_PARAMETERS` is dropped even when
+  allowlisted.
 - `resolve` on the two paths must match git's own view (symlinks resolved on
   both sides: git compares the entry's `real_pathdup` with the worktree's
   `real_pathdup`), so a path that only exists after a later mount change
   would need a restart of the release run; the preflight turns that into a
   clear refusal.
+- The empty reset entry also removes a legitimately configured global
+  `safe.directory` for the pinned repositories themselves. That is the
+  intent (exactly two paths), and the release card's log names the pins
+  through the preflight if a path goes wrong.
 
 ## Non-goals
 

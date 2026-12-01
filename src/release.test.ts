@@ -1443,6 +1443,9 @@ console.log("releasing " + v);
 // OTTR-1404: the ownership probe and the tag write are the calls a foreign-owned
 // worktree refuses; the printed toplevel proves the probe ran in the worktree.
 if (mode === "trust") { console.log("toplevel " + git("rev-parse", "--show-toplevel")); git("tag", v); }
+// The trust limit: the worktree probe must succeed (the pins hold), the unrelated
+// repository probe must fail (nothing beyond the two paths is trusted).
+if (mode === "trustlimit") { console.log("toplevel " + git("rev-parse", "--show-toplevel")); git("-C", process.argv[4], "rev-parse", "--show-toplevel"); git("tag", v); }
 if (mode === "sidetag") { git("tag", v, c + "~1"); git("push", "-q", "origin", "refs/tags/" + v); }
 if (mode === "ok" || mode === "offmain" || mode === "local") {
   git("commit", "-q", "--allow-empty", "-m", "chore(release): " + v);
@@ -1775,6 +1778,67 @@ describe("runReleaseCommand against real repos", () => {
 		expect(existsSync(marker)).toBe(false);
 	}, 60_000);
 
+	test("the pins reset ambient trust: the command's git accepts nothing beyond the two paths", async () => {
+		const solo = join(root, "solo-limit");
+		must(root, "init", "-q", "-b", "main", solo);
+		must(solo, "commit", "-q", "--allow-empty", "-m", "a");
+		const { sha, wt } = reviewed(solo, false);
+		// An unrelated repository the ambient config tries to trust: a global
+		// safe.directory entry and an environment-parameters entry name it, and
+		// forced-foreign makes every path foreign, so only the pins can trust.
+		const other = join(root, "other-repo");
+		must(root, "init", "-q", "-b", "main", other);
+		must(other, "commit", "-q", "--allow-empty", "-m", "a");
+		const globalConfig = join(root, "limit.gitconfig");
+		writeFileSync(globalConfig, `[safe]\n\tdirectory = ${other}\n`);
+		const saved = {
+			owner: process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER,
+			global: process.env.GIT_CONFIG_GLOBAL,
+			params: process.env.GIT_CONFIG_PARAMETERS,
+		};
+		process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
+		process.env.GIT_CONFIG_GLOBAL = globalConfig;
+		process.env.GIT_CONFIG_PARAMETERS = "'safe.directory=*'";
+		const lines: string[] = [];
+		let err: unknown = null;
+		try {
+			await runReleaseCommand({
+				command: `"${process.execPath}" "${fake}" trustlimit "${record}" "${other}"`,
+				cwd: wt,
+				mainPath: solo,
+				originUrl: null,
+				target: "main",
+				sha,
+				version: "v3.4.0",
+				notesFile,
+				allowEnv:
+					"GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CONFIG_GLOBAL GIT_CONFIG_PARAMETERS",
+				log: (l) => {
+					lines.push(l);
+				},
+			}).catch((e) => {
+				err = e;
+			});
+		} finally {
+			if (saved.owner === undefined)
+				delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
+			else process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = saved.owner;
+			if (saved.global === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+			else process.env.GIT_CONFIG_GLOBAL = saved.global;
+			if (saved.params === undefined)
+				delete process.env.GIT_CONFIG_PARAMETERS;
+			else process.env.GIT_CONFIG_PARAMETERS = saved.params;
+		}
+		// The worktree probe ran first and succeeded: the pins still trust the two
+		// paths. The unrelated probe failed the release, and its error names the
+		// unrelated repository, not one of the pinned ones.
+		expect(lines).toContain(`toplevel ${wt}`);
+		expect(String(err)).toContain(other);
+		expect(String(err)).not.toContain(wt);
+		// The release did not publish: no tag exists in the main repo.
+		expect(must(solo, "tag", "-l")).toBe("");
+	}, 60_000);
+
 	test("a tag the origin already holds runs no git lfs command: the scan range is empty", async () => {
 		// The sprite is pushed: origin holds the pointer blob (its LFS object lives in
 		// the project's LFS store, never in the bare repo). A tag at that tip scans an
@@ -2014,6 +2078,48 @@ describe("runPostReleaseCommand against real repos", () => {
 				delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
 			else process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = saved;
 		}
+	}, 60_000);
+
+	test("an allowlisted token redacts out of the log lines and the error", async () => {
+		// The allowlist is names-only, so a leaked credential can only reach the
+		// command's env when the operator names it; the same rule as the release
+		// command (OTTR-1019) then applies to both output paths: the log lines and
+		// the thrown error carry only [REDACTED], never the raw value.
+		seed("v1.5.0", "artifact.txt", Buffer.from("seed v1.5.0\n"));
+		const dummy = "ott-dummy-post-token-0123456789abcdef";
+		const script = join(root, "post-leak.mjs");
+		writeFileSync(
+			script,
+			`console.log("gh=" + (process.env.GH_TOKEN ?? ""));\nprocess.exit(7);\n`,
+		);
+		const previous = gitSecrets();
+		const savedToken = process.env.GH_TOKEN;
+		process.env.GH_TOKEN = dummy;
+		setGitSecrets([...previous, dummy]);
+		const lines: string[] = [];
+		try {
+			await expect(
+				runPostReleaseCommand({
+					command: `"${process.execPath}" "${script}"`,
+					mainPath: main,
+					version: "v1.5.0",
+					target: "origin/main",
+					allowEnv: "GH_TOKEN",
+					log: (l) => {
+						lines.push(l);
+					},
+				}),
+			).rejects.toThrow(
+				"post-release command exited with code 7: gh=[REDACTED]",
+			);
+		} finally {
+			setGitSecrets(previous);
+			if (savedToken === undefined) delete process.env.GH_TOKEN;
+			else process.env.GH_TOKEN = savedToken;
+		}
+		// The child really received the token, so the assertion is not vacuous:
+		// the log line carries only [REDACTED], never the raw value.
+		expect(lines).toEqual(["gh=[REDACTED]"]);
 	}, 60_000);
 
 	test("binary changes survive in the commit", async () => {
@@ -2625,23 +2731,47 @@ test("releaseEnv strips the repo-relocating vars (OTTR-1162)", () => {
 	}
 });
 
-test("releaseEnv pins safe.directory for exactly the given repo paths (OTTR-1404)", () => {
+test("releaseEnv resets safe.directory and pins exactly the given repo paths (OTTR-1404)", () => {
 	const env = releaseEnv({
 		sha: "a".repeat(40),
 		version: "v1.2.3",
 		repoPaths: ["/srv/proj/.worktrees/R-1", "/srv/proj"],
 	});
-	expect(env.GIT_CONFIG_COUNT).toBe("2");
+	// safe.directory is multivalued across config scopes: the empty first entry
+	// resets every system/global/local entry, so only the two paths stay trusted.
+	expect(env.GIT_CONFIG_COUNT).toBe("3");
 	expect(env.GIT_CONFIG_KEY_0).toBe("safe.directory");
-	expect(env.GIT_CONFIG_VALUE_0).toBe("/srv/proj/.worktrees/R-1");
+	expect(env.GIT_CONFIG_VALUE_0).toBe("");
 	expect(env.GIT_CONFIG_KEY_1).toBe("safe.directory");
-	expect(env.GIT_CONFIG_VALUE_1).toBe("/srv/proj");
+	expect(env.GIT_CONFIG_VALUE_1).toBe("/srv/proj/.worktrees/R-1");
+	expect(env.GIT_CONFIG_KEY_2).toBe("safe.directory");
+	expect(env.GIT_CONFIG_VALUE_2).toBe("/srv/proj");
+	// The environment-parameters config channel is never carried, allowlisted or
+	// not: its entries cannot be reset by the pins.
+	expect(env.GIT_CONFIG_PARAMETERS).toBeUndefined();
 	// Without repoPaths none of the pin names appear, so no other releaseEnv
 	// caller gains trust.
 	const bare = releaseEnv({ sha: "a".repeat(40), version: "v1.2.3" });
 	expect(bare.GIT_CONFIG_COUNT).toBeUndefined();
 	expect(bare.GIT_CONFIG_KEY_0).toBeUndefined();
 	expect(bare.GIT_CONFIG_VALUE_1).toBeUndefined();
+});
+
+test("releaseEnv drops GIT_CONFIG_PARAMETERS even when allowlisted (OTTR-1404)", () => {
+	const previous = process.env.GIT_CONFIG_PARAMETERS;
+	process.env.GIT_CONFIG_PARAMETERS = "'safe.directory=*'";
+	try {
+		const env = releaseEnv({
+			sha: "a".repeat(40),
+			version: "v1.2.3",
+			allowEnv: "GIT_CONFIG_PARAMETERS",
+			repoPaths: ["/srv/wt", "/srv/main"],
+		});
+		expect(env.GIT_CONFIG_PARAMETERS).toBeUndefined();
+	} finally {
+		if (previous === undefined) delete process.env.GIT_CONFIG_PARAMETERS;
+		else process.env.GIT_CONFIG_PARAMETERS = previous;
+	}
 });
 
 describe("releaseEnvNames", () => {
@@ -2792,8 +2922,9 @@ describe.skipIf(process.platform === "win32")(
 				"OTTR_REQUIRE_PG_TESTS",
 			].filter((k) => process.env[k] !== undefined);
 			// Bun.spawn adds PWD for the child's cwd; it is not a leaked server env var.
-			// The five GIT_CONFIG names are the safe.directory pins for the worktree and
-			// the main checkout (OTTR-1404), derived from the release's own paths.
+			// The GIT_CONFIG names are the safe.directory pins for the worktree and the
+			// main checkout (OTTR-1404): a count, the empty reset entry, and the two
+			// resolved paths.
 			expect(keys.sort()).toEqual(
 				[
 					...base,
@@ -2805,8 +2936,10 @@ describe.skipIf(process.platform === "win32")(
 					"GIT_CONFIG_COUNT",
 					"GIT_CONFIG_KEY_0",
 					"GIT_CONFIG_KEY_1",
+					"GIT_CONFIG_KEY_2",
 					"GIT_CONFIG_VALUE_0",
 					"GIT_CONFIG_VALUE_1",
+					"GIT_CONFIG_VALUE_2",
 				].sort(),
 			);
 		}, 60_000);
