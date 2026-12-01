@@ -75,17 +75,20 @@ runs after `settleReportedDeps` and before `parkCardKind`:
 
 - outcome not `needs_you` or final state not a `needs_you` park: both null.
 - refusal: both null and the park reason becomes the refusal text.
-- valid: the epoch ms and the id, plus the park object itself, marked on the
-  settle (`st.resumeWaitPark`).
+- valid: the epoch ms and the id.
 
-The wait lands only when the settle's FINAL park is still the marked outcome
-park. `planSettleWrite` decides after every park-replacing step (the unreadable
-report park, the kept-files park, the cross-project and own-project main
-guards, and `planMergeHolds` with its deferred `holdPark`): when the final park
-is a different object — a guard ask, a kept reason, a failed push, a hold
-mismatch, a UI-shot refusal, or a merge hold — the wait clears to nulls. A
-guard ask outranks the agent's wait: the card stays parked on the guard
-question, and the next tick cannot queue over it.
+The wait's origin is object identity, never reason text. `classifyTurnEnd`
+marks classify's park at its birth (`st.resumeWaitPark`); `settleResumeWait`
+honors the fields only on that exact object, and `planSettleWrite` re-checks
+the identity against the settle's final park after every park-replacing step
+(the unreadable report park, the kept-files park, the cross-project and
+own-project main guards, and `planMergeHolds` with its deferred `holdPark`).
+A guard park built before the transform (a failed merge push, a merge-hold
+mismatch) or after it is a different object, so its wait clears to nulls — a
+guard ask outranks the agent's wait, and a summary that happens to quote a
+guard's fixed reason text cannot forge the wait onto it. An ask park
+(`askedRule`) is classify's own product, so a park that carries an outstanding
+ask keeps the wait; the resume spends the ask.
 
 `settledCardState` spreads `st.resumeWait` when the check does not defer the
 write; `writePostCheckState` spreads it into the deferred patch. The transform
@@ -163,6 +166,11 @@ Sequence tests with the real store, each failing before the change:
 9. A guard that replaces the outcome park (the own-project main guard's ask,
    kept files, a merge hold) leaves both columns null: the final park is not
    the agent's wait, and no tick queues over the guard question.
+10. An ask park (the ask tool ran, `askedRule` parks) keeps the wait: the
+    columns store and the ask stays until the resume spends it.
+11. An outcome whose summary text equals a guard's fixed park reason (the
+    merge-hold mismatch text) cannot carry the wait onto the guard park: the
+    columns stay null when the merge guard replaces the park.
 
 ## Non-goals
 

@@ -20498,6 +20498,102 @@ describe("turn resume wait (report_outcome resumeAfter/resumeWhenDone)", () => {
 		expect(after.resumeAfter).toBeNull();
 		expect(after.resumeWhenDone).toBeNull();
 	});
+
+	// Send-back 2: the ask park (askedRule) is classify's own product, so its wait
+	// stores and the ask stays; the resume spends the ask. The origin check must
+	// never compare reason text — askedRule's reason differs from the summary.
+	test("an ask park keeps the tracked wait", async () => {
+		const record = baseRecord();
+		const store = await freshStore();
+		const projects = new Map([[store.name, fakeProject(store)]]);
+		const loop = holdFollowUps(
+			projects,
+			fakeOps(record, {
+				commitsAhead: async () => 0,
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "needs_you",
+									summary: "needs a decision",
+									resumeAfter: new Date(Date.now() - 1000).toISOString(),
+								} satisfies Outcome,
+								asked: [
+									{
+										question: "which db?",
+										options: [],
+										multi: false,
+										recommended: null,
+										text: true,
+									},
+								],
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		const task = await store.createTask("work please");
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("Wants your answer:");
+		expect(after.asked).not.toBeNull();
+		expect(after.resumeAfter).not.toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+	});
+
+	// Send-back 2: a summary that happens to quote a guard's fixed park reason is
+	// not the guard park. The merge-hold mismatch replaces the park with text the
+	// outcome also carries, so only object identity can tell them apart — the
+	// wait must clear, and no tick may queue over the approval requirement.
+	test("a summary quoting the mismatch reason cannot carry the wait onto the guard park", async () => {
+		const { store, loop, task } = await mergeDoneSetup({
+			mergeHoldMismatch: async () => ({
+				mismatch: true,
+				pushDiff: null,
+				auditedTip: null,
+			}),
+			startRun: async (_o: {
+				prompt: string;
+				onSession?: (sid: string) => void;
+			}) => {
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome: {
+								status: "needs_you",
+								summary: MERGE_HOLD_MISMATCH_REASON,
+								resumeAfter: new Date(Date.now() - 1000).toISOString(),
+							} satisfies Outcome,
+						}),
+					),
+					kill: async () => {},
+				};
+			},
+		});
+		// The approved hold head the audit judges the push set against.
+		await store.updateTask(task.id, {
+			updateIds: ["x@1"],
+			updateMergeHead: "sha-approved",
+		});
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe(MERGE_HOLD_MISMATCH_REASON);
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+	});
 });
 
 // OTTR-45: while a second-model check runs, the card must stay in_progress/running so the

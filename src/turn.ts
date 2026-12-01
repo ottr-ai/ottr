@@ -2136,11 +2136,12 @@ type TurnSettle = {
 	 * carries both columns, so a leave-from-park clears the spent wait. planSettleWrite
 	 * finalizes it once the settle's park replacements have run (see resumeWaitPark). */
 	resumeWait: { resumeAfter: number | null; resumeWhenDone: string | null };
-	/** OTTR-1401 send-back: the exact park object the validated wait applies to —
-	 * the outcome's needs_you park as settleResumeWait saw it. Null when no wait
-	 * was validated. planSettleWrite compares the settle's final park against it,
-	 * so a guard that replaced the park (main-guard ask, kept files, failed push,
-	 * hold mismatch, a merge hold) clears the wait instead of storing it. */
+	/** OTTR-1401 send-back 2: the exact park object the validated wait may land on —
+	 * classify's product, marked at its birth in classifyTurnEnd. Null once a settle
+	 * proves the park is not the marked one. No reason text ever decides the wait's
+	 * origin: every guard replacement (failed push, merge-hold mismatch before this
+	 * transform; main-guard ask, kept files, a merge hold after it) is a different
+	 * object, and settleResumeWait plus planSettleWrite compare identity. */
 	resumeWaitPark: Next | null;
 	/** The exact commit the last successful target-ref operation applies. */
 	mainTip: string | null;
@@ -9951,6 +9952,14 @@ export function createTurnLoop(
 					dir: ops.http400Dir,
 				}),
 		});
+		// OTTR-1401 send-back 2: mark classify's park as the resume wait's only
+		// possible home, by reference. The wait's origin is never derived from
+		// reason text — a guard park built before or after validation (a merge-hold
+		// mismatch, a failed push, a main-guard ask) is a different object, and an
+		// ask park (askedRule) is this exact object, so both forge and loss fail
+		// safe. settleResumeWait checks the mark; planSettleWrite re-checks it
+		// against the settle's final park.
+		st.resumeWaitPark = next;
 		// OTTR-1056: without this divert, classify queues a merge turn whose ship
 		// pins the same head and the CI watch re-answers the same failure. The tree
 		// is the already-verified shipped tree, so the card settles merging/idle:
@@ -10896,13 +10905,13 @@ export function createTurnLoop(
 			st.resumeWaitPark = null;
 			return next;
 		}
-		// The fields honor only the outcome's own park. A guard that replaced the
-		// park before this transform runs — a failed merge push, a merge-hold
-		// mismatch (both build their park ahead of this chain) — carries a reason
-		// the agent never wrote, so the wait refuses here instead of riding the
-		// guard park. classify's plain receipt park carries the trimmed question,
-		// else the summary.
-		if (next.needsReason !== (outcome.question?.trim() || outcome.summary)) {
+		// The fields honor only classify's own park, by object identity — never by
+		// reason text. A guard park built before this transform runs — a failed
+		// merge push, a merge-hold mismatch (their parks can even share the
+		// outcome's summary text) — is a different object, so the wait refuses
+		// here instead of riding the guard park. An ask park (askedRule) is this
+		// exact object, so a park that carries an outstanding ask keeps the wait.
+		if (next !== st.resumeWaitPark) {
 			st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
 			st.resumeWaitPark = null;
 			return next;
