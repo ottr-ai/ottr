@@ -2027,7 +2027,11 @@ What still trusts what: on a root deployment every run gets the protected git di
 [main-checkout-guard.md](specs/main-checkout-guard.md): the root daemon makes
 `.git/config`, `HEAD`, `packed-refs` and `refs/heads/<target>` server-owned, and the turn
 uid keeps only the shared parts that worktree git needs. The main working tree is
-server-owned too. A run in the main checkout (interview, grill, scout and sweep) cannot
+server-owned too. The release command's scratch admin entry (`ottr-rel-*` under
+`.git/worktrees`) stays server-owned in the sticky worktrees dir, so a turn can neither
+rewrite its `commondir` nor move it while the release or post-release command runs
+(docs/specs/release-admin-entry-seal.md). A run in the main checkout (interview, grill,
+scout and sweep) cannot
 write it, except the files the board lists for the run (only `AGENTS.md`, for the interview).
 Projects are onboarded at run time, so compose cannot pre-mount
 each config. The board's network subcommands still read `credential.helper`,

@@ -2,6 +2,7 @@ import {
 	existsSync,
 	lstatSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
@@ -9,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { childDatabaseEnv } from "./childEnv.ts";
+import { removeBelow, trustedAnchor } from "./confine.ts";
 import { gitAuthEnv, parseGitToken, parseGitUrl } from "./gitHosts.ts";
 import { ghEnvFor, githubHost, hostMatcher } from "./githubHost.ts";
 import { DEFAULT_COMMIT_EMAIL, DEFAULT_COMMIT_NAME } from "./gitIdentity.ts";
@@ -16,11 +18,13 @@ import { stripRepoRelocatingEnv } from "./gitRepoEnv.ts";
 import { keepCommitFiles, nonProductGlobs } from "./nonProductPaths.ts";
 import { platform } from "./platform/index.ts";
 import { type ReviewTask, reviewBlocked } from "./scheduler.ts";
+import { RELEASE_SCRATCH_PREFIX } from "./turnUid.ts";
 import type { LateCommit, LatestImage, ReleasePlan, Task } from "./types.ts";
 import { VERSION_RE } from "./types.ts";
 import {
 	checkPinnedRemote,
 	git,
+	gitCommonDir,
 	gitSecrets,
 	hostedGitAuth,
 	pushLfsObjects,
@@ -1379,13 +1383,110 @@ function adminEntryProblem(adminDir: string, commonDir: string): string | null {
 }
 
 /**
+ * The sealed scratch worktrees of the release and post-release commands
+ * (docs/specs/release-admin-entry-seal.md). The server's git creates the admin
+ * entry below the reserved `ottr-rel-` prefix, so the protected layout keeps it
+ * root-owned for the whole run: a same-uid process can neither rewrite its
+ * `commondir` (no write on a root-owned entry) nor move or replace it (rename
+ * and rmdir of a directory need write permission on the directory itself, and
+ * the sticky worktrees parent denies removing an entry the turn does not own).
+ * The entry is checked once right after creation; the layout roles make that
+ * one check hold while the command runs.
+ */
+async function openSealedScratch(o: {
+	mainPath: string;
+	/** The commit the scratch checks out (detached). */
+	sha: string;
+	/** The admin-entry and checkout dir name; must carry the reserved prefix. */
+	name: string;
+	/** Label for the thrown error and the cleanup log line. */
+	label: string;
+	/** The landing scratch checks out nothing (`--no-checkout`). */
+	noCheckout?: boolean;
+	log: (line: string) => void | Promise<void>;
+}): Promise<{ parent: string; dir: string }> {
+	if (!o.name.startsWith(RELEASE_SCRATCH_PREFIX))
+		throw new Error(
+			`the ${o.label} scratch name ${o.name} lacks the reserved ${RELEASE_SCRATCH_PREFIX} prefix`,
+		);
+	const parent = mkdtempSync(join(tmpdir(), RELEASE_SCRATCH_PREFIX));
+	const dir = join(parent, o.name);
+	const args = ["worktree", "add", "--quiet", "--detach", dir, o.sha];
+	if (o.noCheckout === true) args.splice(2, 0, "--no-checkout");
+	const add = await git(args, o.mainPath);
+	if (add.code !== 0) {
+		// No checkout ever existed, so the empty scratch dir goes now; only a worktree
+		// that hosted a run gets the logged, kept failure below.
+		rmSync(parent, { recursive: true, force: true });
+		throw new Error(`git worktree add failed: ${add.stderr.trim()}`);
+	}
+	let problem = adminEntryProblem(
+		join(o.mainPath, ".git", "worktrees", basename(dir)),
+		join(o.mainPath, ".git"),
+	);
+	const head = problem === null ? await git(["rev-parse", "HEAD"], dir) : null;
+	if (problem === null && head !== null) {
+		if (head.code !== 0)
+			problem = `there is no HEAD to read (${head.stderr.trim()})`;
+		else if (head.stdout.trim() !== o.sha)
+			problem = `it is at ${head.stdout.trim().slice(0, 7)}, not ${o.sha.slice(0, 7)}`;
+	}
+	if (problem !== null) {
+		await removeSealedScratch({ ...o, parent, dir });
+		throw new Error(`the ${o.label} scratch is unsafe: ${problem}`);
+	}
+	return { parent, dir };
+}
+
+/** Removes a sealed scratch: the admin entry and the checkout dir. A failed
+ * removal is logged and kept for the next run's sweep, never thrown. */
+async function removeSealedScratch(o: {
+	mainPath: string;
+	parent: string;
+	dir: string;
+	label: string;
+	log: (line: string) => void | Promise<void>;
+}): Promise<void> {
+	const rm = await git(["worktree", "remove", "--force", o.dir], o.mainPath);
+	if (rm.code === 0) rmSync(o.parent, { recursive: true, force: true });
+	else
+		await o.log(
+			`! ${o.label}: scratch worktree cleanup failed: ${rm.stderr.trim()}`,
+		);
+}
+
+/**
+ * Removes every reserved (`ottr-rel-`) admin entry of the project — a crashed
+ * run's residue, or a fake entry a work turn planted (the layout walk strips
+ * its write bits; the sweep removes it). The publishing claim is held while a
+ * release or post-release command runs, so no live scratch of this project
+ * exists and every reserved entry at sweep time is stale. Never follows an
+ * entry's `gitdir` file. Returns the removed names.
+ */
+async function sweepReleaseScratches(mainPath: string): Promise<string[]> {
+	const anchor = trustedAnchor(mainPath);
+	const dir = join(await gitCommonDir(mainPath), "worktrees");
+	const st = lstatSync(dir, { throwIfNoEntry: false });
+	if (!st?.isDirectory()) return [];
+	const removed: string[] = [];
+	for (const name of readdirSync(dir))
+		if (name.startsWith(RELEASE_SCRATCH_PREFIX)) {
+			removeBelow(anchor, join(dir, name));
+			removed.push(name);
+		}
+	return removed;
+}
+
+/**
  * Runs the project's release command instead of Ottr's tag, push and GitHub release, then checks its claim
  * with git: the tag is on origin (a local tag without origin), holds the reviewed commit, and is on the
  * target. A reply to a failed release card runs the command again, so the command must be idempotent.
  */
 export async function runReleaseCommand(o: {
 	command: string;
-	/** The release card's worktree: the board's own linked checkout, clean, at the reviewed commit. */
+	/** The release card's worktree: the board's own linked checkout, clean, at the reviewed
+	 * commit. It gates the release; the command itself runs in a sealed scratch at the
+	 * reviewed commit (docs/specs/release-admin-entry-seal.md). */
 	cwd: string;
 	mainPath: string;
 	/** The server-pinned origin URL (docs/specs/pinned-origin-url.md); null fails the check. */
@@ -1455,73 +1556,101 @@ export async function runReleaseCommand(o: {
 		throw new Error(
 			`the release worktree is at ${headSha.slice(0, 7)}, not the reviewed commit ${o.sha.slice(0, 7)}; publication refused`,
 		);
-	// The preflight runs one git call with the command's exact env (releaseEnv, pins
-	// included) and uid (the spawn inherits the server's uid, like the command): an env
-	// fault — VELV-315's dubious-ownership refusal — stops the release before the
-	// command starts, with git's own reason instead of the command's output.
-	const env = releaseEnv({ ...o, repoPaths: [o.cwd, o.mainPath] });
-	const preflight = spawnRelease(
-		["git", "rev-parse", "--show-toplevel"],
-		o.cwd,
-		env,
-	);
-	const [preflightCode, preflightOut, preflightErr] = await Promise.all([
-		preflight.exited,
-		new Response(preflight.stdout).text(),
-		new Response(preflight.stderr).text(),
-	]);
-	if (preflightCode !== 0)
-		throw new Error(
-			`the release command's git cannot read the release worktree; the preflight ran the command's exact env and uid: ${redact(
-				preflightErr.trim() ||
-					preflightOut.trim() ||
-					`git rev-parse exited ${preflightCode}`,
-				gitSecrets(),
-			)}`,
+	// The seal (docs/specs/release-admin-entry-seal.md): the checks above gate the
+	// release, and the command itself runs in a server-created scratch at the
+	// reviewed commit whose admin entry is root-owned in the reserved namespace
+	// for the whole run, so a same-uid process cannot rewrite its commondir or
+	// swap it while the command runs. Stale reserved entries go first: the
+	// publishing claim is held, so none of them is live.
+	const swept = await sweepReleaseScratches(o.mainPath);
+	if (swept.length > 0)
+		await o.log(
+			`release: removed stale scratch admin entries: ${swept.join(", ")}`,
 		);
-	const proc = spawnRelease(argv, o.cwd, env);
-	const pid = proc.pid;
-	o.onSpawn?.({
-		pid,
-		done: proc.exited,
-		kill: async () => platform.killTree(pid),
+	const { parent, dir: scratch } = await openSealedScratch({
+		mainPath: o.mainPath,
+		sha: o.sha,
+		name: "ottr-rel-run",
+		label: "release",
+		log: o.log,
 	});
-	let last = "";
-	const emit = async (raw: string): Promise<void> => {
-		// The command runs with the server's env (releaseEnv), so its output can echo a
-		// credential; the run writer's redaction (runner.ts) never sees this path (OTTR-1019).
-		const line = redact(raw.replace(/\r$/, ""), gitSecrets());
-		if (line.trim() === "") return;
-		await o.log(line);
-		last = line.trim();
-	};
-	const [code] = await Promise.all([
-		proc.exited,
-		pumpLines(proc.stdout, emit),
-		pumpLines(proc.stderr, emit),
-	]);
-	if (code !== 0)
-		throw new Error(
-			`release command exited with code ${code}${last ? `: ${last}` : ""}`,
+	try {
+		// The preflight runs one git call with the command's exact env (releaseEnv, pins
+		// included) and uid (the spawn inherits the server's uid, like the command): an env
+		// fault — VELV-315's dubious-ownership refusal — stops the release before the
+		// command starts, with git's own reason instead of the command's output.
+		const env = releaseEnv({ ...o, repoPaths: [scratch, o.mainPath] });
+		const preflight = spawnRelease(
+			["git", "rev-parse", "--show-toplevel"],
+			scratch,
+			env,
 		);
+		const [preflightCode, preflightOut, preflightErr] = await Promise.all([
+			preflight.exited,
+			new Response(preflight.stdout).text(),
+			new Response(preflight.stderr).text(),
+		]);
+		if (preflightCode !== 0)
+			throw new Error(
+				`the release command's git cannot read the release worktree; the preflight ran the command's exact env and uid: ${redact(
+					preflightErr.trim() ||
+						preflightOut.trim() ||
+						`git rev-parse exited ${preflightCode}`,
+					gitSecrets(),
+				)}`,
+			);
+		const proc = spawnRelease(argv, scratch, env);
+		const pid = proc.pid;
+		o.onSpawn?.({
+			pid,
+			done: proc.exited,
+			kill: async () => platform.killTree(pid),
+		});
+		let last = "";
+		const emit = async (raw: string): Promise<void> => {
+			// The command runs with the server's env (releaseEnv), so its output can echo a
+			// credential; the run writer's redaction (runner.ts) never sees this path (OTTR-1019).
+			const line = redact(raw.replace(/\r$/, ""), gitSecrets());
+			if (line.trim() === "") return;
+			await o.log(line);
+			last = line.trim();
+		};
+		const [code] = await Promise.all([
+			proc.exited,
+			pumpLines(proc.stdout, emit),
+			pumpLines(proc.stderr, emit),
+		]);
+		if (code !== 0)
+			throw new Error(
+				`release command exited with code ${code}${last ? `: ${last}` : ""}`,
+			);
 
-	const at = await claimedTagSha(o.mainPath, o.originUrl, o.version);
-	const short = at.slice(0, 7);
-	if (
-		(await git(["merge-base", "--is-ancestor", o.sha, at], o.mainPath)).code !==
-		0
-	) {
-		throw new Error(
-			`tag ${o.version} (${short}) does not contain the reviewed commit ${o.sha.slice(0, 7)}`,
-		);
+		const at = await claimedTagSha(o.mainPath, o.originUrl, o.version);
+		const short = at.slice(0, 7);
+		if (
+			(await git(["merge-base", "--is-ancestor", o.sha, at], o.mainPath))
+				.code !== 0
+		) {
+			throw new Error(
+				`tag ${o.version} (${short}) does not contain the reviewed commit ${o.sha.slice(0, 7)}`,
+			);
+		}
+		if (
+			(await git(["merge-base", "--is-ancestor", at, o.target], o.mainPath))
+				.code !== 0
+		) {
+			throw new Error(`tag ${o.version} (${short}) is not on ${o.target}`);
+		}
+		return `release command published ${o.version} at ${short}`;
+	} finally {
+		await removeSealedScratch({
+			mainPath: o.mainPath,
+			parent,
+			dir: scratch,
+			label: "release",
+			log: o.log,
+		});
 	}
-	if (
-		(await git(["merge-base", "--is-ancestor", at, o.target], o.mainPath))
-			.code !== 0
-	) {
-		throw new Error(`tag ${o.version} (${short}) is not on ${o.target}`);
-	}
-	return `release command published ${o.version} at ${short}`;
 }
 
 export interface PostReleaseResult {
@@ -1580,20 +1709,24 @@ export async function runPostReleaseCommand(o: {
 		if (h.code === 0) baseSha = h.stdout.trim();
 	}
 
-	const parent = mkdtempSync(join(tmpdir(), "ottr-post-release-"));
-	const scratch = join(parent, "wt");
-	const add = await git(
-		["worktree", "add", "--quiet", "--detach", scratch, baseSha],
-		o.mainPath,
-	);
-	if (add.code !== 0) {
-		// No checkout ever existed, so the empty scratch dir goes now; only a worktree
-		// that hosted a run gets the logged, kept failure below.
-		rmSync(parent, { recursive: true, force: true });
-		throw new Error(`git worktree add failed: ${add.stderr.trim()}`);
-	}
+	// The seal (docs/specs/release-admin-entry-seal.md): the scratch is
+	// server-created in the reserved namespace, so its admin entry stays
+	// root-owned for the whole run, and stale reserved entries go first — the
+	// publishing claim is held, so none of them is live.
+	const swept = await sweepReleaseScratches(o.mainPath);
+	if (swept.length > 0)
+		await o.log(
+			`post-release: removed stale scratch admin entries: ${swept.join(", ")}`,
+		);
+	const { parent, dir: scratch } = await openSealedScratch({
+		mainPath: o.mainPath,
+		sha: baseSha,
+		name: "ottr-rel-wt",
+		label: "post-release",
+		log: o.log,
+	});
+	const argv = releaseArgv(o.command);
 	try {
-		const argv = releaseArgv(o.command);
 		const proc = spawnRelease(argv, scratch, {
 			...releaseEnv({
 				sha: releasedSha,
@@ -1670,15 +1803,13 @@ export async function runPostReleaseCommand(o: {
 			.sort();
 		return { releasedSha, baseSha, commitSha, files };
 	} finally {
-		const rm = await git(
-			["worktree", "remove", "--force", scratch],
-			o.mainPath,
-		);
-		if (rm.code === 0) rmSync(parent, { recursive: true, force: true });
-		else
-			await o.log(
-				`! post-release: worktree cleanup failed: ${rm.stderr.trim()}`,
-			);
+		await removeSealedScratch({
+			mainPath: o.mainPath,
+			parent,
+			dir: scratch,
+			label: "post-release",
+			log: o.log,
+		});
 	}
 }
 
@@ -1724,31 +1855,29 @@ export async function landPostReleaseCommand(o: {
 	// (integrationHead): mainPath would report the checked-out target instead of the
 	// landing branch, so the branch rides its own no-checkout worktree. Reading HEAD
 	// needs no checkout; the worktree is gone again before the status returns.
-	const parent = mkdtempSync(join(tmpdir(), "ottr-post-release-land-"));
-	const scratch = join(parent, "wt");
-	const linked = await git(
-		[
-			"worktree",
-			"add",
-			"--quiet",
-			"--no-checkout",
-			"--detach",
-			scratch,
-			o.commitSha,
-		],
-		o.mainPath,
-	);
+	// The landing scratch rides the same seal (docs/specs/release-admin-entry-seal.md):
+	// its admin entry is root-owned in the reserved namespace while the push runs.
+	let parent: string;
+	let scratch: string;
 	try {
-		if (linked.code !== 0) {
-			rmSync(parent, { recursive: true, force: true });
-			return {
-				status: "failed",
-				error: redactUrlCredentials(
-					linked.stderr.trim().split("\n").filter(Boolean).pop() ??
-						`git worktree add exited ${linked.code}`,
-				),
-			};
-		}
+		({ parent, dir: scratch } = await openSealedScratch({
+			mainPath: o.mainPath,
+			sha: o.commitSha,
+			name: "ottr-rel-land",
+			label: "post-release landing",
+			noCheckout: true,
+			log: o.log,
+		}));
+	} catch (e) {
+		return {
+			status: "failed",
+			error: redactUrlCredentials(
+				(e as Error).message.split("\n").filter(Boolean).pop() ??
+					`${(e as Error).message}`,
+			),
+		};
+	}
+	try {
 		const pushed = await serverMergePush(
 			o.mainPath,
 			scratch,
@@ -1765,15 +1894,13 @@ export async function landPostReleaseCommand(o: {
 			};
 		return pushed;
 	} finally {
-		const drop = await git(
-			["worktree", "remove", "--force", scratch],
-			o.mainPath,
-		);
-		if (drop.code === 0) rmSync(parent, { recursive: true, force: true });
-		else
-			await o.log(
-				`! post-release: worktree cleanup failed: ${drop.stderr.trim()}`,
-			);
+		await removeSealedScratch({
+			mainPath: o.mainPath,
+			parent,
+			dir: scratch,
+			label: "post-release landing",
+			log: o.log,
+		});
 		const rm = await git(["branch", "-D", o.branchName], o.mainPath);
 		if (rm.code !== 0)
 			await o.log(`! post-release: branch cleanup failed: ${rm.stderr.trim()}`);

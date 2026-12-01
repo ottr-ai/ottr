@@ -2222,6 +2222,12 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			[".git/objects", "turn"],
 			[".git/lfs/objects/x", "turn"],
 			[".git/rr-cache/x", "turn"],
+			[".git/worktrees", "sticky"],
+			[".git/worktrees/ottr-rel-run", "server"],
+			[".git/worktrees/ottr-rel-run/commondir", "server"],
+			[".git/worktrees/ottr-rel-run/deep/x", "server"],
+			[".git/worktrees/ottr-relx", "turn"],
+			[".git/worktrees/c1", "turn"],
 			[".git/worktrees/x/logs/HEAD", "turn"],
 			[".git/HEAD", "server"],
 			[".git/config", "server"],
@@ -2430,6 +2436,82 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			).not.toBe(0);
 			expect(readFileSync(join(f.main, "f.txt"), "utf8")).toBe("x\n");
 			expect(existsSync(join(f.main, "new.txt"))).toBe(false);
+		},
+	);
+
+	rootTest(
+		"the reserved release-scratch admin entry stays root's through a worktree run (OTTR-1407)",
+		() => {
+			const f = layoutFixture("layout-seal");
+			// A fake reserved entry, planted the way a work turn could (it can
+			// create names in the group-writable parent) and owned by the turn uid
+			// before any layout run.
+			const reserved = join(f.main, ".git", "worktrees", "ottr-rel-fake");
+			mkdirSync(reserved, { recursive: true });
+			writeFileSync(join(reserved, "commondir"), "../..\n");
+			chownTree(reserved, f.ids);
+			protectMainCheckout(f.main, f.ids);
+			const worktrees = join(f.main, ".git", "worktrees");
+			const wtSt = statSync(worktrees);
+			expect(wtSt.uid).toBe(0);
+			expect(wtSt.gid).toBe(f.ids.gid);
+			expect(wtSt.mode & 0o7777).toBe(0o1770);
+			// The walk claimed the planted reserved entry for the server and
+			// stripped group and other write; the card entry stays the uid's.
+			expect(statSync(reserved).uid).toBe(0);
+			expect(statSync(join(reserved, "commondir")).uid).toBe(0);
+			expect(statSync(join(reserved, "commondir")).mode & 0o777).toBe(0o644);
+			expect(statSync(join(worktrees, "c1")).uid).toBe(f.ids.uid);
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+			// The turn uid can neither rewrite the reserved entry's commondir nor
+			// move or remove the entry, in the sticky root-owned parent.
+			expect(
+				asTurn(f.ids, f.main, [
+					"sh",
+					"-c",
+					`echo decoy > ${join(reserved, "commondir")}`,
+				]).exitCode,
+			).not.toBe(0);
+			expect(
+				asTurn(f.ids, f.main, ["sh", "-c", `mv ${reserved} ${reserved}.swiped`])
+					.exitCode,
+			).not.toBe(0);
+			expect(
+				asTurn(f.ids, f.main, ["sh", "-c", `rmdir ${reserved}`]).exitCode,
+			).not.toBe(0);
+			// ...but it still creates and removes its own worktree, twice over:
+			// once beside the residue, once after the reserved entry is gone.
+			const turnSpace = join(f.ws, "turn-space");
+			mkdirSync(turnSpace);
+			chownTree(turnSpace, f.ids);
+			const pin = ["-c", `safe.directory=${f.main}`];
+			for (const name of ["tw1", "tw2"]) {
+				const turnWt = join(turnSpace, name);
+				const add = turnGit(
+					f.ids,
+					f.main,
+					...pin,
+					"worktree",
+					"add",
+					"-q",
+					"--detach",
+					turnWt,
+					f.tip("refs/heads/ott/c1"),
+				);
+				expect(add.exitCode).toBe(0);
+				expect(statSync(join(worktrees, name)).uid).toBe(f.ids.uid);
+				const rm = turnGit(
+					f.ids,
+					f.main,
+					...pin,
+					"worktree",
+					"remove",
+					"--force",
+					turnWt,
+				);
+				expect(rm.exitCode).toBe(0);
+				expect(existsSync(join(worktrees, name))).toBe(false);
+			}
 		},
 	);
 

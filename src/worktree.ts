@@ -4368,7 +4368,7 @@ export function worktreeAnchor(mainPath: string, worktreePath: string): string {
 }
 
 /** The main checkout's git dir. A worker can point .git at any git dir, so one outside the checkout is refused. */
-async function gitCommonDir(mainPath: string): Promise<string> {
+export async function gitCommonDir(mainPath: string): Promise<string> {
 	const common = await git(["rev-parse", "--git-common-dir"], mainPath);
 	if (common.code !== 0)
 		throw new Error(

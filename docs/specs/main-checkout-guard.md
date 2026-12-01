@@ -69,7 +69,9 @@ layout. The layout:
 | `.git/info/exclude` | turn uid | unchanged (a local-only `AGENTS.md` goes in this file; it only changes what git ignores) |
 | `.git/refs`, `.git/logs`, `.git/logs/refs` | 0, group = turn gid | `1770` (sticky: a turn can add a new entry, for example `refs/stash`, but it cannot rename or remove an entry it does not own) |
 | `.git/refs/heads`, `.git/logs/refs/heads` | 0, group = turn gid | `0750` |
-| `.git/objects`, `.git/worktrees`, `.git/lfs`, `.git/rr-cache`, `.git/refs/heads/ott`, `.git/logs/refs/heads/ott`, `.git/refs/remotes`, `.git/logs/refs/remotes` | turn uid (recursive) | as git writes them |
+| `.git/worktrees` | 0, group = turn gid | `1770` (sticky: a turn adds and removes its own card entries, but it cannot rename or remove an entry it does not own) |
+| `.git/worktrees/ottr-rel-*` and their contents | 0 | group and other write bits cleared (the release and post-release scratch entries; a turn can neither rewrite their `commondir` nor move them while a release command runs — docs/specs/release-admin-entry-seal.md) |
+| `.git/objects`, `.git/worktrees/<card id>`, `.git/lfs`, `.git/rr-cache`, `.git/refs/heads/ott`, `.git/logs/refs/heads/ott`, `.git/refs/remotes`, `.git/logs/refs/remotes` | turn uid (recursive) | as git writes them |
 
 The daemon creates `refs/heads/ott`, `logs/refs/heads/ott`, `refs/remotes` and
 `logs/refs/remotes` when they are absent. It moves `packed-refs` into `ottr-packed/` and

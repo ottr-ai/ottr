@@ -753,6 +753,11 @@ const STICKY_DIRS: ReadonlySet<string> = new Set([
 	// creates and unlinks its own packed-refs.lock here, but the sticky bit
 	// denies a rename over root's packed-refs.
 	".git/ottr-packed",
+	// The worktree admin entries (release-admin-entry-seal spec): the turn adds
+	// and removes its own card entries here, but the sticky bit denies a rename
+	// or removal of a root-owned entry, so the release command's scratch entry
+	// (reserved prefix below) stays the server's for the whole run.
+	".git/worktrees",
 ]);
 const CLOSED_DIRS: ReadonlySet<string> = new Set([
 	"",
@@ -777,6 +782,16 @@ const PACKED_TARGET = `${PACKED_DIR}/packed-refs`;
 /** Project-dir entries the main working-tree walk leaves to their own rules. */
 const MAIN_TREE_SKIP: ReadonlySet<string> = new Set([".git", ".worktrees"]);
 
+/**
+ * The admin-entry name prefix of the release and post-release command's scratch
+ * worktrees (`docs/specs/release-admin-entry-seal.md`): entries named like this
+ * under `.git/worktrees` are a server role — root-owned, group and other write
+ * stripped — so a work turn can neither rewrite their `commondir` nor move the
+ * entry while a release command runs. The commands sweep stale entries with
+ * this prefix before they create their own.
+ */
+export const RELEASE_SCRATCH_PREFIX = "ottr-rel-";
+
 /** The layout role of a path relative to the project dir (`/`-separated,
  * "" is the project dir itself). */
 export function layoutRole(rel: string): LayoutRole {
@@ -784,6 +799,10 @@ export function layoutRole(rel: string): LayoutRole {
 	if (rel.startsWith(`.git/${PACKED_DIR}/`))
 		return rel === `.git/${PACKED_TARGET}` ? "server" : "turn";
 	if (STICKY_DIRS.has(rel)) return "sticky";
+	if (rel.startsWith(".git/worktrees/")) {
+		const entry = rel.slice(".git/worktrees/".length).split("/")[0] ?? "";
+		if (entry.startsWith(RELEASE_SCRATCH_PREFIX)) return "server";
+	}
 	for (const part of TURN_PARTS)
 		if (rel === part || rel.startsWith(`${part}/`)) return "turn";
 	return "server";

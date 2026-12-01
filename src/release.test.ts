@@ -40,6 +40,7 @@ import {
 	runReleaseCommand,
 } from "./release.ts";
 import fc from "./test/properties.ts";
+import { protectMainCheckout } from "./turnUid.ts";
 import { gitExe, gitSecrets, setGitSecrets } from "./worktree.ts";
 
 describe("releaseBlocked", () => {
@@ -1426,8 +1427,8 @@ describe("releasePushAuth", () => {
 /** Stand-in release command: records what it got, then does what the mode says. Runs with bun. */
 const FAKE_COMMAND = `
 import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
-const [mode, record] = process.argv.slice(2);
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const [mode, record, ready, go] = process.argv.slice(2);
 const { OTTR_RELEASE_VERSION: v, OTTR_RELEASE_COMMIT: c, OTTR_RELEASE_NOTES_FILE: n, OTTR_ARCH_REVIEW: a } = process.env;
 const git = (...args) => {
   const id = ["-c", "user.name=ott", "-c", "user.email=ott@example.invalid", "-c", "commit.gpgsign=false"];
@@ -1446,6 +1447,16 @@ console.log("releasing " + v);
 // OTTR-1404: the ownership probe and the tag write are the calls a foreign-owned
 // worktree refuses; the printed toplevel proves the probe ran in the worktree.
 if (mode === "trust") { console.log("toplevel " + git("rev-parse", "--show-toplevel")); git("tag", v); }
+// OTTR-1407: signal readiness, hold while the test drives a same-uid attacker
+// against the admin entries, then probe and tag — the calls a planted commondir
+// would decoy mid-run.
+if (mode === "sealwait") {
+  writeFileSync(ready, "ready");
+  for (let i = 0; i < 600 && !existsSync(go); i++)
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  console.log("toplevel " + git("rev-parse", "--show-toplevel"));
+  git("tag", v);
+}
 // The trust limit: the worktree probe must succeed (the pins hold), the unrelated
 // repository probe must fail (nothing beyond the two paths is trusted).
 if (mode === "trustlimit") { console.log("toplevel " + git("rev-parse", "--show-toplevel")); git("-C", process.argv[4], "rev-parse", "--show-toplevel"); git("tag", v); }
@@ -1692,8 +1703,13 @@ describe("runReleaseCommand against real repos", () => {
 					lines.push(l);
 				},
 			});
-			// The probe ran in the worktree and the tag write reached the main repo.
-			expect(lines).toContain(`toplevel ${wt}`);
+			// The probe ran in the sealed scratch (the command's own worktree) and
+			// the tag write reached the main repo.
+			expect(
+				lines.some((l) =>
+					/^toplevel .*\/ottr-rel-[^/]+\/ottr-rel-run$/.test(l),
+				),
+			).toBe(true);
 		} finally {
 			if (saved === undefined)
 				delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
@@ -1727,8 +1743,138 @@ describe("runReleaseCommand against real repos", () => {
 			} finally {
 				execFileSync("chown", ["-R", "0:0", wt]);
 			}
-			expect(lines).toContain(`toplevel ${wt}`);
+			expect(
+				lines.some((l) =>
+					/^toplevel .*\/ottr-rel-[^/]+\/ottr-rel-run$/.test(l),
+				),
+			).toBe(true);
 			expect(must(solo, "rev-parse", "refs/tags/v3.2.0^{commit}")).toBe(sha);
+		},
+		60_000,
+	);
+
+	/** Runs argv as uid/gid 65534 (the real second uid the root-gated tests use;
+	 * spawnSync takes the uid and gid like the OTTR-1353 agentRun fixture). */
+	function asSecondUid(
+		argv: string[],
+		cwd: string,
+	): { exitCode: number; stdout: string; stderr: string } {
+		const r = Bun.spawnSync(argv, {
+			cwd,
+			stdout: "pipe",
+			stderr: "pipe",
+			...(Bun.spawnSync === undefined ? {} : { uid: 65534, gid: 65534 }),
+		});
+		return {
+			exitCode: r.exitCode ?? 1,
+			stdout: r.stdout?.toString() ?? "",
+			stderr: r.stderr?.toString() ?? "",
+		};
+	}
+
+	/** Polls for a file that a real child process creates: the signal crosses a
+	 * process boundary, so no in-process event or fake timer can carry it (the
+	 * wall-clock exception the test-timer rule names). */
+	async function waitForFile(path: string, tries = 200): Promise<boolean> {
+		for (let i = 0; i < tries; i++) {
+			if (existsSync(path)) return true;
+			await new Promise<void>((r) => setTimeout(r, 50));
+		}
+		return false;
+	}
+
+	test.skipIf(!isRootLinux)(
+		"a same-uid plant while the command runs cannot decoy the sealed scratch (OTTR-1407)",
+		async () => {
+			const solo = join(root, "solo-seal");
+			must(root, "init", "-q", "-b", "main", solo);
+			must(solo, "commit", "-q", "--allow-empty", "-m", "a");
+			const { sha, wt } = reviewed(solo, false);
+			// The protected layout, applied by the real walk: the worktrees dir
+			// turns sticky root:gid, the card entry (the pre-seal run cwd) is the
+			// second uid's, and a scratch entry created later stays root's.
+			execFileSync("chown", ["-R", "65534:65534", wt]);
+			protectMainCheckout(solo, { uid: 65534, gid: 65534 });
+			// A decoy bare clone with a reference-transaction hook that touches a
+			// marker: the hook runs only if some git call reads the decoy as its
+			// common dir.
+			const decoy = join(root, "decoy-seal.git");
+			must(root, "clone", "-q", "--bare", solo, decoy);
+			const hookMarker = join(root, "seal-hook-ran.out");
+			const hook = join(decoy, "hooks", "reference-transaction");
+			writeFileSync(hook, `#!/bin/sh\ntouch ${hookMarker}\n`);
+			chmodSync(hook, 0o755);
+			const attackerScript = join(root, "seal-attacker.sh");
+			writeFileSync(
+				attackerScript,
+				`#!/bin/sh
+for d in "$1"/*; do
+  n=$(basename "$d")
+  case "$n" in
+    ottr-rel-*)
+      if echo "$2" > "$d/commondir" 2>/dev/null; then echo "scratch-commondir-ok $n"; else echo "scratch-commondir-denied $n"; fi
+      if mv "$d" "$d.swiped" 2>/dev/null; then
+        echo "scratch-move-ok $n"
+        if mkdir "$d" 2>/dev/null; then
+          echo "$2" > "$d/commondir" 2>/dev/null && echo "scratch-replace-ok $n"
+        fi
+      else
+        echo "scratch-move-denied $n"
+      fi
+      ;;
+    *)
+      if echo "$2" > "$d/commondir" 2>/dev/null; then echo "card-commondir-ok $n"; else echo "card-commondir-denied $n"; fi
+      ;;
+  esac
+done
+`,
+			);
+			chmodSync(attackerScript, 0o755);
+			const ready = join(root, "seal-ready.out");
+			const go = join(root, "seal-go.out");
+			const lines: string[] = [];
+			const done = runReleaseCommand({
+				command: `"${process.execPath}" "${fake}" sealwait "${record}" "${ready}" "${go}"`,
+				cwd: wt,
+				mainPath: solo,
+				originUrl: null,
+				target: "main",
+				sha,
+				version: "v3.6.0",
+				notesFile,
+				log: (l) => {
+					lines.push(l);
+				},
+			}).then(
+				() => true,
+				(e: unknown) => {
+					lines.push(String(e));
+					return false;
+				},
+			);
+			await waitForFile(ready);
+			expect(existsSync(ready)).toBe(true);
+			// The attacker runs while the command holds: the pre-spawn checks are
+			// over, and the command's own git calls have not run yet.
+			const attacker = asSecondUid(
+				["/bin/sh", attackerScript, join(solo, ".git", "worktrees"), decoy],
+				root,
+			);
+			expect(attacker.exitCode).toBe(0);
+			writeFileSync(go, "go");
+			const ok = await done;
+			execFileSync("chown", ["-R", "0:0", wt]);
+			// The attack ran with its real powers: the turn-owned card entry took
+			// the decoy, and the reserved scratch entry refused the write, the move
+			// and the replace.
+			expect(attacker.stdout).toContain("card-commondir-ok");
+			expect(attacker.stdout).toContain("scratch-commondir-denied");
+			expect(attacker.stdout).toContain("scratch-move-denied");
+			expect(attacker.stdout).not.toContain("-ok ottr-rel-");
+			// The decoy's hook never ran; the tag landed in the real repository.
+			expect(existsSync(hookMarker)).toBe(false);
+			expect(ok).toBe(true);
+			expect(must(solo, "rev-parse", "refs/tags/v3.6.0^{commit}")).toBe(sha);
 		},
 		60_000,
 	);
@@ -1831,10 +1977,12 @@ describe("runReleaseCommand against real repos", () => {
 			if (saved.params === undefined) delete process.env.GIT_CONFIG_PARAMETERS;
 			else process.env.GIT_CONFIG_PARAMETERS = saved.params;
 		}
-		// The worktree probe ran first and succeeded: the pins still trust the two
+		// The scratch probe ran first and succeeded: the pins still trust the two
 		// paths. The unrelated probe failed the release, and its error names the
 		// unrelated repository, not one of the pinned ones.
-		expect(lines).toContain(`toplevel ${wt}`);
+		expect(
+			lines.some((l) => /^toplevel .*\/ottr-rel-[^/]+\/ottr-rel-run$/.test(l)),
+		).toBe(true);
 		expect(String(err)).toContain(other);
 		expect(String(err)).not.toContain(wt);
 		// The release did not publish: no tag exists in the main repo.
@@ -2325,10 +2473,10 @@ describe("runPostReleaseCommand against real repos", () => {
 					lines.push(l);
 				},
 			});
-			// The command's git probed the scratch worktree (printed as its
+			// The command's git probed the sealed scratch (printed as its
 			// toplevel) and changed nothing.
 			expect(lines).toHaveLength(1);
-			expect(lines[0]).toMatch(/ottr-post-release-.*\/wt$/);
+			expect(lines[0]).toMatch(/ottr-rel-[^/]+\/ottr-rel-wt$/);
 			expect(res.files).toEqual([]);
 			expect(res.commitSha).toBeNull();
 		} finally {
@@ -2433,6 +2581,242 @@ describe("runPostReleaseCommand against real repos", () => {
 		await expect(run("edit", "v9.9.9")).rejects.toThrow(
 			"cannot resolve the release tag v9.9.9 in the repository",
 		);
+	}, 60_000);
+
+	// The seal's root-gated checks (docs/specs/release-admin-entry-seal.md): they
+	// need a root runner to apply the protected layout and to drop a child to the
+	// second uid; the forced-foreign test above carries the same code path
+	// everywhere else.
+	const isRootLinux = process.platform === "linux" && process.getuid?.() === 0;
+	if (!isRootLinux)
+		console.warn(
+			"skip: the second-uid post-release seal tests (OTTR-1407) need a root runner on Linux to apply the layout and drop a second uid",
+		);
+	/** Runs argv as uid/gid 65534 (spawnSync takes the uid and gid, like the
+	 * OTTR-1353 agentRun fixture). */
+	function asSecondUid(
+		argv: string[],
+		cwd: string,
+	): { exitCode: number; stdout: string; stderr: string } {
+		const r = Bun.spawnSync(argv, {
+			cwd,
+			stdout: "pipe",
+			stderr: "pipe",
+			uid: 65534,
+			gid: 65534,
+		});
+		return {
+			exitCode: r.exitCode ?? 1,
+			stdout: r.stdout?.toString() ?? "",
+			stderr: r.stderr?.toString() ?? "",
+		};
+	}
+	/** Polls for a file that a real child process creates: the signal crosses a
+	 * process boundary, so no in-process event or fake timer can carry it (the
+	 * wall-clock exception the test-timer rule names). */
+	async function waitForFile(path: string, tries = 200): Promise<boolean> {
+		for (let i = 0; i < tries; i++) {
+			if (existsSync(path)) return true;
+			await new Promise<void>((r) => setTimeout(r, 50));
+		}
+		return false;
+	}
+
+	test.skipIf(!isRootLinux)(
+		"a layout walk plus a same-uid plant mid-run cannot decoy the post-release scratch (OTTR-1407)",
+		async () => {
+			const releasedSha = seed(
+				"v1.6.0",
+				"artifact.txt",
+				Buffer.from("seed v1.6.0\n"),
+			);
+			protectMainCheckout(main, { uid: 65534, gid: 65534 });
+			const decoy = join(root, "decoy-post-release.git");
+			must(root, "clone", "-q", "--bare", main, decoy);
+			const hookMarker = join(root, "post-release-hook-ran.out");
+			const hook = join(decoy, "hooks", "reference-transaction");
+			writeFileSync(hook, `#!/bin/sh\ntouch ${hookMarker}\n`);
+			chmodSync(hook, 0o755);
+			const cmdScript = join(root, "post-release-seal.mjs");
+			const ready = join(root, "post-release-ready.out");
+			const go = join(root, "post-release-go.out");
+			writeFileSync(
+				cmdScript,
+				`import { existsSync, writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(ready)}, "ready");
+for (let i = 0; i < 600 && !existsSync(${JSON.stringify(go)}); i++)
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+writeFileSync("landing.txt", "refreshed\\n");
+`,
+			);
+			const attackerScript = join(root, "post-release-attacker.sh");
+			writeFileSync(
+				attackerScript,
+				`#!/bin/sh
+if echo "$2" > "$1/commondir" 2>/dev/null; then echo plant-ok; else echo plant-denied; fi
+if mv "$1" "$1.swiped" 2>/dev/null; then echo move-ok; else echo move-denied; fi
+`,
+			);
+			chmodSync(attackerScript, 0o755);
+			const entry = join(main, ".git", "worktrees", "ottr-rel-wt");
+			const done = runPostReleaseCommand({
+				command: `"${process.execPath}" "${cmdScript}"`,
+				mainPath: main,
+				version: "v1.6.0",
+				target: "origin/main",
+				log: () => {},
+			}).then(
+				(r) => r,
+				(e: unknown) => e,
+			);
+			await waitForFile(ready);
+			expect(existsSync(ready)).toBe(true);
+			// A concurrent work turn starts: the real layout walk runs on the main
+			// checkout while the command holds, then the same-uid attacker plants.
+			protectMainCheckout(main, { uid: 65534, gid: 65534 });
+			expect(statSync(entry).uid).toBe(0);
+			const attacker = asSecondUid(
+				["/bin/sh", attackerScript, entry, decoy],
+				root,
+			);
+			expect(attacker.exitCode).toBe(0);
+			writeFileSync(go, "go");
+			const res = await done;
+			// The plant was tried and refused; the decoy hook never ran; the
+			// command's commit landed in the real repository.
+			expect(attacker.stdout).toContain("plant-denied");
+			expect(attacker.stdout).toContain("move-denied");
+			expect(existsSync(hookMarker)).toBe(false);
+			expect(res).toMatchObject({
+				commitSha: expect.any(String),
+				files: ["landing.txt"],
+				baseSha: releasedSha,
+			});
+			const commitSha =
+				typeof res === "object" && res !== null && "commitSha" in res
+					? (res.commitSha as string | null)
+					: null;
+			expect(commitSha).not.toBeNull();
+			must(main, "cat-file", "-e", `${commitSha as string}^{commit}`);
+		},
+		60_000,
+	);
+
+	test.skipIf(!isRootLinux)(
+		"after a server death mid-run the next work turn still creates and removes worktrees (OTTR-1407)",
+		async () => {
+			const releasedSha = seed(
+				"v1.7.0",
+				"artifact.txt",
+				Buffer.from("seed v1.7.0\n"),
+			);
+			protectMainCheckout(main, { uid: 65534, gid: 65534 });
+			// The crashed run's residue: the scratch the server never cleaned up.
+			const leakParent = mkdtempSync(join(root, "ottr-rel-crash-"));
+			const leakDir = join(leakParent, "ottr-rel-wt");
+			must(main, "worktree", "add", "-q", "--detach", leakDir, releasedSha);
+			const leakEntry = join(main, ".git", "worktrees", "ottr-rel-wt");
+			expect(statSync(leakEntry).uid).toBe(0);
+			// A turn starts: the walk must not hand the reserved entry over.
+			protectMainCheckout(main, { uid: 65534, gid: 65534 });
+			expect(statSync(leakEntry).uid).toBe(0);
+			// The next work turn, as the second uid: create and remove its own
+			// worktree with the residue present; prune stays green.
+			const turnSpace = join(root, "turn-wt-space");
+			mkdirSync(turnSpace);
+			execFileSync("chown", ["65534:65534", turnSpace]);
+			const turnWt = join(turnSpace, "tw");
+			const pin = ["-c", `safe.directory=${main}`];
+			const add = asSecondUid(
+				[
+					"git",
+					...pin,
+					"-C",
+					main,
+					"worktree",
+					"add",
+					"-q",
+					"--detach",
+					turnWt,
+					releasedSha,
+				],
+				root,
+			);
+			expect(add.exitCode).toBe(0);
+			expect(statSync(join(main, ".git", "worktrees", "tw")).uid).toBe(65534);
+			const rm = asSecondUid(
+				["git", ...pin, "-C", main, "worktree", "remove", "--force", turnWt],
+				root,
+			);
+			expect(rm.exitCode).toBe(0);
+			const prune = asSecondUid(
+				["git", ...pin, "-C", main, "worktree", "prune"],
+				root,
+			);
+			expect(prune.exitCode).toBe(0);
+			// The next release-side run sweeps the residue through the real path.
+			const log: string[] = [];
+			const res = await runPostReleaseCommand({
+				command: "git rev-parse --show-toplevel",
+				mainPath: main,
+				version: "v1.7.0",
+				target: "origin/main",
+				log: (l) => {
+					log.push(l);
+				},
+			});
+			expect(res.commitSha).toBeNull();
+			expect(existsSync(leakEntry)).toBe(false);
+			expect(
+				log.some(
+					(l) =>
+						l.includes("removed stale scratch admin entries") &&
+						l.includes("ottr-rel-wt"),
+				),
+			).toBe(true);
+		},
+		60_000,
+	);
+
+	test("the run's sweep removes planted reserved entries and keeps card entries", async () => {
+		const releasedSha = seed(
+			"v1.8.0",
+			"artifact.txt",
+			Buffer.from("seed v1.8.0\n"),
+		);
+		// A card worktree whose entry the sweep must leave alone, and the fake
+		// reserved entries a work turn could plant (a dir and a symlink).
+		const cardWt = join(root, "card-wt");
+		must(main, "worktree", "add", "-q", "--detach", cardWt, releasedSha);
+		const worktrees = join(main, ".git", "worktrees");
+		mkdirSync(join(worktrees, "ottr-rel-fake"), { recursive: true });
+		writeFileSync(join(worktrees, "ottr-rel-fake", "commondir"), "../..\n");
+		symlinkSync(
+			join(worktrees, "ottr-rel-fake"),
+			join(worktrees, "ottr-rel-link"),
+		);
+		const log: string[] = [];
+		const res = await runPostReleaseCommand({
+			command: "git rev-parse --show-toplevel",
+			mainPath: main,
+			version: "v1.8.0",
+			target: "origin/main",
+			log: (l) => {
+				log.push(l);
+			},
+		});
+		expect(res.commitSha).toBeNull();
+		expect(existsSync(join(worktrees, "ottr-rel-fake"))).toBe(false);
+		expect(existsSync(join(worktrees, "ottr-rel-link"))).toBe(false);
+		expect(
+			log.some(
+				(l) =>
+					l.includes("removed stale scratch admin entries") &&
+					l.includes("ottr-rel-fake") &&
+					l.includes("ottr-rel-link"),
+			),
+		).toBe(true);
+		expect(existsSync(join(worktrees, basename(cardWt)))).toBe(true);
 	}, 60_000);
 });
 
