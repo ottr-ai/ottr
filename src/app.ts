@@ -16045,11 +16045,19 @@ export async function createApp(deps: AppDeps) {
 				{ error: "gate_slot needs this run's own credential (OTTR_RUN_TOKEN)" },
 				403,
 			);
-		// No body: the grant names the caller, and the release is idempotent.
+		// No body: the grant names the caller, and the release is idempotent. The
+		// release matches the exact (project, task, turn) identity, resolved like the
+		// acquire route's: the card's current open turn. Without an open turn the
+		// caller cannot prove which holder it owns, so the release skips (freed:false).
+		const e = deps.projects.get(grant.project);
+		if (!e) return json({ error: `unknown project ${grant.project}` }, 403);
+		const turn = await gateSlotTurnOf(e, grant.taskId);
+		if (turn === 0) return json({ freed: false });
 		const out = await releaseGateSlotForTask(
 			gateSlotOps,
 			grant.project,
 			grant.taskId,
+			turn,
 		);
 		return json({ freed: out.freed });
 	}

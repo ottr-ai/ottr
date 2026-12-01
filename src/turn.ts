@@ -38,12 +38,15 @@ import {
 import { errmsg } from "./errmsg.ts";
 import { runGatewayWithFallbacks, type SpawnFn } from "./forkAnalysis.ts";
 import {
+	advanceGateSlotQueue,
+	dropGateSlotForTask,
 	GATE_SLOT_WAIT,
 	type GateSlotHolder,
 	type GateSlotOps,
 	reapGateSlotClaims,
 	releaseGateSlotForTask,
 	stampGateSlotHolds,
+	sweepGateSlot,
 } from "./gateSlot.ts";
 import { BRANCH_RULE_REJECTION, GIT_AUTH_FAILURE } from "./gitHosts.ts";
 import { GIT_HTTP_AUTH_STATUS } from "./githubAuthHint.ts";
@@ -2814,8 +2817,10 @@ export function createTurnLoop(
 		);
 		ops.vmTokens?.revokeTask(e.name, t.id);
 		// OTTR-1387: a dead holder's slot must free with its settle, whatever the requeue
-		// recheck below decides (a cancel that landed keeps the card but the slot still frees).
-		await releaseGateSlot(e.name, t.id);
+		// recheck below decides (a cancel that landed keeps the card but the slot still
+		// frees). The release carries the exact turn row id; with null (the crash landed
+		// before the row existed) it skips — it cannot prove the holder.
+		await releaseGateSlot(e.name, t.id, turnId);
 		const original = await store.getTask(t.id);
 		const sourceMatches =
 			original !== null &&
@@ -3139,8 +3144,13 @@ export function createTurnLoop(
 		}
 		if (await rebindDetachedRestart(e, t, turn)) return;
 		// OTTR-1387: past the live-run re-binds this card's turn is dead — free its slot
-		// before the boot finish or the requeue settles it (both paths free it; idempotent).
-		await releaseGateSlot(e.name, t.id);
+		// before the boot finish or the requeue settles it (both paths free it;
+		// idempotent). The release carries the row this sweep closes; null skips.
+		await releaseGateSlot(
+			e.name,
+			t.id,
+			turn && turn.endedAt === null ? turn.id : null,
+		);
 		// A merge card the crash window left unrecorded (the push landed after the
 		// tracker died, the settle write never ran) finishes integrated here instead
 		// of spending a resume turn on commits origin already holds.
@@ -3544,37 +3554,47 @@ export function createTurnLoop(
 		}
 	}
 
-	/** Frees the slot when this card holds it (every settle release; idempotent). */
-	async function releaseGateSlot(project: string, id: string): Promise<void> {
+	/** Frees the slot when this card holds it (every settle release; idempotent). The
+	 * release matches the exact (project, task, turn) identity, so the late settle or
+	 * belt of an old run can never free a replacement turn's slot. A release without a
+	 * known turn id skips: it cannot prove which holder it owns (the service's sweep
+	 * still frees a holder whose turn died). */
+	async function releaseGateSlot(
+		project: string,
+		id: string,
+		turn: number | null | undefined,
+	): Promise<void> {
+		if (turn === null || turn === undefined) return;
 		const gate = gateOps();
 		if (gate === null) return;
-		await releaseGateSlotForTask(gate, project, id);
+		await releaseGateSlotForTask(gate, project, id, turn);
 	}
 
 	/** Drops the card's queue rows and frees its slot (a cancel or a loop-bound park;
-	 * idempotent). The row drop rides the global store directly: the raw store method
-	 * can reject on a sick store, so it logs instead of failing the caller. */
+	 * idempotent). Cancel is terminal for the card: the release matches the holder of
+	 * the task regardless of turn, because the cancellation latch blocks any
+	 * replacement turn from starting. The service call never throws: a store fault
+	 * logs instead of failing the caller. */
 	async function dropGateSlot(project: string, id: string): Promise<void> {
 		const gate = gateOps();
 		if (gate === null) return;
-		try {
-			await gate.global.gateSlotDropTask(project, id);
-		} catch (err) {
-			logStoreError(project, err);
-		}
-		await releaseGateSlotForTask(gate, project, id);
+		await dropGateSlotForTask(gate, project, id);
 	}
 
 	let lastGateSlotReap = 0;
 
-	/** The tick's gate-slot pass: refresh every gate-slot hold while its unclaimed queue row
-	 * exists, and once a minute reap claimed rows whose card never started. Never rejects:
+	/** The tick's gate-slot pass: sweep entries whose run is not live, refresh every
+	 * gate-slot hold while its unclaimed queue row exists, advance the queue when the
+	 * slot is free (claim the live head, clear its hold, kick the scheduler), and once
+	 * a minute reap claimed rows whose card never started. Never rejects:
 	 * scheduleTick voids this pass, so a fault logs instead of crashing the tick. */
 	async function gateSlotTick(): Promise<void> {
 		const gate = gateOps();
 		if (gate === null) return;
 		try {
+			await sweepGateSlot(gate);
 			await stampGateSlotHolds(gate);
+			await advanceGateSlotQueue(gate);
 			const now = (ops.now ?? Date.now)();
 			if (now - lastGateSlotReap < GATE_SLOT_REAP_MS) return;
 			lastGateSlotReap = now;
@@ -4869,9 +4889,6 @@ export function createTurnLoop(
 			// logging must not mask the error path
 		}
 		await store.transaction(async () => {
-			// OTTR-1387: the tracker-error settle frees the slot when this turn held it; the
-			// release never throws, so the error path stays safe.
-			await releaseGateSlot(name, id);
 			if (mx.turn)
 				await store.finishTurnState(mx.turn.id, {
 					endedAt: Date.now(),
@@ -4893,6 +4910,13 @@ export function createTurnLoop(
 						: `Tracker error: ${msg}`),
 			});
 		});
+		// OTTR-1387: the tracker-error settle frees the slot when this turn held it,
+		// by the exact turn row id; with no row (null) it skips — the belt still
+		// covers the slot, and the sweep frees a holder whose turn died. The release
+		// rides AFTER the project transaction: its sweep reads other projects'
+		// stores, and holding this project's transaction across those reads could
+		// wait on a concurrent settle holding theirs. The release never throws.
+		await releaseGateSlot(name, id, mx.turn?.id);
 		if (mx.turn) await store.captureTurnData(mx.turn.id);
 		ops.vmTokens?.revokeTask(name, id);
 	}
@@ -4981,9 +5005,10 @@ export function createTurnLoop(
 		if (mx.vmClaimed) vmState.inflight -= 1;
 		publishing.delete(key);
 		// OTTR-1387: the belt for the slot: a path that reaches this finally without a
-		// settle (a null route or dispatch) still frees it. Idempotent and non-throwing,
-		// so the finally stays safe.
-		await releaseGateSlot(name, id);
+		// settle (a null route or dispatch) still frees it, by this run's exact turn row
+		// id. A run that never recorded its row (a before-run park) skips: it cannot
+		// prove the holder. Idempotent and non-throwing, so the finally stays safe.
+		await releaseGateSlot(name, id, mx.turn?.id);
 		for (const interim of interims) interim.close();
 		if (ops.hosted !== undefined && mx.turn !== null) {
 			// M10: the outcome is the state the board shows after this settle; see
@@ -8034,8 +8059,10 @@ export function createTurnLoop(
 		// OTTR-1387: every settle release frees the slot when this turn held it, so a skipped
 		// explicit release cannot leak it. First write of the settle, before every early
 		// return: the killed settle and a sweep-owned late resolution both return below, and
-		// the release is idempotent (the sweep's own release is a harmless no-op here).
-		await releaseGateSlot(e.name, st.id);
+		// the release is idempotent (the sweep's own release is a harmless no-op here). The
+		// release carries the settling run's exact turn row id, so a late settle of an old
+		// run can never free a replacement turn's slot.
+		await releaseGateSlot(e.name, st.id, st.mx.turn?.id);
 		if (await readTurnOutcome(st, result0)) return true;
 		await readRunReport(st, result0);
 		running.delete(key);
@@ -14952,11 +14979,11 @@ export function createTurnLoop(
 			await appendLog(store, id, `! stop killDetached: ${errmsg(err)}`);
 		}
 		let turnId: number | null = null;
+		// The turn read rides before the transaction: the release joins it with the
+		// exact row id, and no read awaits inside the transaction the release joins
+		// (the release never awaits a project read inside a global transaction).
+		const turn = (await store.listTurns(id)).at(-1);
 		await store.transaction(async () => {
-			// OTTR-1387: the detached stop frees the slot when this turn held it; the
-			// release never throws, so the stop path stays safe.
-			await releaseGateSlot(store.name, id);
-			const turn = (await store.listTurns(id)).at(-1);
 			if (turn?.endedAt === null) {
 				turnId = turn.id;
 				await store.finishTurnState(turn.id, {
@@ -14973,6 +15000,14 @@ export function createTurnLoop(
 			)
 				await store.updateTask(id, { state: "needs_you", needsReason: reason });
 		});
+		// OTTR-1387: the detached stop frees the slot when this turn held it, by the
+		// exact row id; with no open row (null) it skips. The release rides AFTER the
+		// project transaction for the same no-hold-and-wait rule as settleTurnError.
+		await releaseGateSlot(
+			store.name,
+			id,
+			turn?.endedAt === null ? turn.id : null,
+		);
 		if (turnId !== null) await store.captureTurnData(turnId);
 		return { ok: true };
 	}

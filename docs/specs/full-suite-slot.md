@@ -149,29 +149,50 @@ Release runs one transaction, then wakes:
 - When the slot frees, the release clears the head held card's hold; the next
   scheduler tick starts it; its first acquire grants.
 
+### Identity, liveness, and sweeps (design v2, operator direction 2026-12-01)
+
+The slot names its holder and every waiter by the run identity the board
+already tracks: the `(project, task, turn)` triple, where `turn` is the turn
+row id. Liveness of an entry means the task's open turn row id equals the
+entry's turn. Liveness is resolved only by the service layer
+(`src/gateSlot.ts`), in small batches, OUTSIDE any global-store transaction;
+the store's transactions never await another store (a global-transaction
+project read deadlocks against a settle's own project transaction). Every
+service read sweeps first: entries whose run is not live are deleted
+(waiters) or freed (holder) by one small global transaction of pure deletes.
+A race between a liveness snapshot and a commit self-heals, because every
+settle path releases by exact turn id.
+
 ### Death, end, restart
 
-- Every settle path releases the slot when the settled turn held it: the
-  settle transaction for ordinary ends, the killed-run settle, the
-  tracker-error settle (`settleTurnError`), the detached-run stop, the lost-run
-  sweep (`settleLostTurn`), and boot recovery (`recoverRestarted`). The
-  `releaseRunClaim` belt releases again after every run, so a future settle
-  path that skips its own release cannot leak the slot. Cancel drops the
-  card's queue rows and releases.
+- Every settle path releases the slot by exact run identity — the release
+  matches holder, project, task, AND turn, so a replacement turn's slot is
+  never freed by its predecessor's late settle or belt: the settle
+  transaction for ordinary ends, the killed-run settle, the tracker-error
+  settle (`settleTurnError`), the detached-run stop, the lost-run sweep
+  (`settleLostTurn`), and boot recovery (`recoverRestarted`). The
+  `releaseRunClaim` belt releases again after every run with the same turn
+  identity. A belt release without a known turn id skips (it cannot identify
+  the holder). Cancel is terminal for the card: it drops the queue rows and
+  releases the holder of the task regardless of turn (the cancellation latch
+  blocks any replacement turn).
 - The lost-run sweep frees the slot of a holder whose turn is dead:
   `sweepLostTurns` detects the dead run and `settleLostTurn` settles it; the
   release joins the settle. Boot recovery (`recoverRestarted`) frees holders
   whose turn is not live, before the first schedule.
 - A waiter whose turn dies keeps its queue row and its place (oldest
-  `requested_at`); when its card restarts and acquires again, the row's turn
-  id refreshes to the new turn in the same upsert, so the place survives the
-  restart and the identity is current.
-- Release promotes only liveness-confirmed poll waiters: the grant checks the
-  head row's turn is still the task's open turn, and a dead poll head's row is
-  deleted inside the release transaction before the next head is considered.
-  A deleted live card self-heals: its settle left it queued with no hold, so
-  the scheduler starts it fresh and its re-acquire re-inserts the row with its
-  original place.
+  `requested_at`) only until the next read: every service read sweeps first,
+  and a swept entry's run is not live, so its row is deleted. A restarted
+  card's re-acquire upserts its row with the new turn id, keeping the oldest
+  `requested_at`, so the place survives the restart with a current identity.
+- Release frees only; it never promotes inside a transaction. The queue
+  advances by two self-healing paths: a live poll waiter's own next poll
+  acquires (its row is the head, the slot is free), and the tick's queue pass
+  claims the head queue-mode waiter whose task is still queued, clears its
+  hold, and kicks the scheduler — one card per freed slot. A claim that
+  expires (the claimed card never started) leaves the row unclaimed, and the
+  same queue pass re-claims it or the restarted card's own acquire grants it;
+  neither path can stall.
 - A claim older than 10 minutes whose card is not preparing or running is
   dropped by the minute supervisor pass; the card keeps waiting with its
   original place.

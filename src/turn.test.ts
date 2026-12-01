@@ -10134,7 +10134,7 @@ describe("turn gate slot", () => {
 		return { task, turnId: turn.id };
 	}
 
-	test("a dead holder's sweep frees the slot, claims the queued head, and clears its hold", async () => {
+	test("a dead holder's sweep frees the slot and leaves the queue head its row", async () => {
 		const store = await freshStore();
 		const g = await freshGlobal();
 		try {
@@ -10160,11 +10160,14 @@ describe("turn gate slot", () => {
 				}),
 			).toEqual({ status: "granted" });
 			// The queue head waits in board-queue mode with a stamped gate-slot hold.
+			// Its row carries the head card's own open turn: the release's liveness
+			// sweep keeps only entries whose turn is the task's latest open turn.
 			const head = await store.createTask("next in line");
+			const headTurn = await store.startTurn(head.id, "work", "gate", null);
 			await g.gateSlotQueueStamp({
 				project: store.name,
 				task: head.id,
-				turn: 0,
+				turn: headTurn.id,
 				class: "suite",
 				now: 2_000,
 			});
@@ -10179,15 +10182,14 @@ describe("turn gate slot", () => {
 			await loop.schedule();
 			await flushPromises();
 
-			// The holder settled and freed the slot; the head kept its row with a claim.
+			// The holder settled and freed the slot; the queue advance then claimed
+			// the head and cleared its hold through the project store.
 			const view = await g.gateSlotView();
 			expect(view.holder).toBeNull();
 			expect(view.queue).toHaveLength(1);
 			expect(view.queue[0]).toMatchObject({ task: head.id, mode: "queue" });
 			expect(view.queue[0]!.claimedAt).not.toBeNull();
-			// The release cleared the head card's hold through its project store.
 			expect((await store.getTask(head.id))!.holdUntil).toBeNull();
-			// The dead holder's turn settled and its card requeued.
 			expect(
 				(await store.listTurns(holder.task.id))[0]!.endedAt,
 			).not.toBeNull();
@@ -10202,26 +10204,45 @@ describe("turn gate slot", () => {
 		const g = await freshGlobal();
 		try {
 			const record = baseRecord();
+			const done = Promise.withResolvers<RunResult>();
 			const loop = holdFollowUps(
 				new Map([[store.name, fakeProject(store)]]),
 				fakeOps(record, {
 					gateGlobal: () => g,
+					// The run's done waits: the fixture acquires with the row's exact id
+					// while the run holds, the way the agent process acquires mid-run.
+					startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+						record.runs.push(o);
+						await o.onSession?.("sess-1");
+						return {
+							pid: 4242,
+							done: done.promise,
+							kill: async () => {},
+						};
+					},
 				}),
 			);
 			const task = await store.createTask("run gates then finish");
+			const run = loop.runTurn(store.name, task.id);
+			await flushPromises();
+			const row = (await store.listTurns(task.id)).at(-1)!;
+			expect(row.endedAt).toBeNull();
 			expect(
 				await g.gateSlotAcquire({
 					project: store.name,
 					task: task.id,
-					turn: 0,
+					turn: row.id,
 					class: "mutation",
 					now: 1_000,
 				}),
 			).toEqual({ status: "granted" });
 
-			await loop.runTurn(store.name, task.id);
+			done.resolve(runResult());
+			await run;
+			await flushPromises();
 
-			// Every settle releases, whatever outcome the turn ended on.
+			// Every settle releases, whatever outcome the turn ended on — and the
+			// release matched the run's own turn id, not just the card.
 			expect((await g.gateSlotView()).holder).toBeNull();
 		} finally {
 			await g.close();
@@ -10309,13 +10330,16 @@ describe("turn gate slot", () => {
 			);
 			// Another card jams the slot across all three restarts. State running (no live
 			// entry here) so the settle tail's schedule never starts a turn for it: a jam
-			// turn would release the slot and clear the waiter's hold mid-test.
+			// turn would release the slot and clear the waiter's hold mid-test. The jam's
+			// holder row carries its own open turn row: the release reads exact
+			// identities now, and the liveness sweep keeps a live holder.
 			const jam = await store.createTask("the jammed holder");
 			await store.updateTask(jam.id, { state: "running", sessionId: "sess-9" });
+			const jamTurn = await store.startTurn(jam.id, "work", "jam", 4242);
 			await g.gateSlotAcquire({
 				project: store.name,
 				task: jam.id,
-				turn: 0,
+				turn: jamTurn.id,
 				class: "suite",
 				now: 1_000,
 			});
@@ -10400,39 +10424,47 @@ describe("turn gate slot", () => {
 		const g = await freshGlobal();
 		try {
 			const record = baseRecord();
+			const done = Promise.withResolvers<RunResult>();
 			const loop = holdFollowUps(
 				new Map([[store.name, fakeProject(store)]]),
 				fakeOps(record, {
 					gateGlobal: () => g,
+					// The run's done waits: the fixture acquires with the row's exact id
+					// while the run holds, the way the agent process acquires mid-run.
 					startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
 						record.runs.push(o);
 						await o.onSession?.("sess-1");
 						return {
 							pid: 4242,
-							done: Promise.resolve(runResult({ killed: true })),
+							done: done.promise,
 							kill: async () => {},
 						};
 					},
 				}),
 			);
 			const task = await store.createTask("holding through a kill");
+			const run = loop.runTurn(store.name, task.id);
+			await flushPromises();
+			const row = (await store.listTurns(task.id)).at(-1)!;
 			expect(
 				await g.gateSlotAcquire({
 					project: store.name,
 					task: task.id,
-					turn: 0,
+					turn: row.id,
 					class: "suite",
 					now: 1_000,
 				}),
 			).toEqual({ status: "granted" });
 
-			await loop.runTurn(store.name, task.id);
+			done.resolve(runResult({ killed: true }));
+			await run;
 			await flushPromises();
 
-			// settleKilledRun owned the exit: the row reads cancelled and the slot is free.
-			const row = (await store.listTurns(task.id))[0]!;
-			expect(row.endedAt).not.toBeNull();
-			expect(row.error).toBe("cancelled");
+			// settleKilledRun owned the exit: the row reads cancelled and the slot is
+			// free — freed by the run's own turn id.
+			const settled = (await store.listTurns(task.id)).at(-1)!;
+			expect(settled.endedAt).not.toBeNull();
+			expect(settled.error).toBe("cancelled");
 			expect((await g.gateSlotView()).holder).toBeNull();
 		} finally {
 			await g.close();
@@ -10444,36 +10476,44 @@ describe("turn gate slot", () => {
 		const g = await freshGlobal();
 		try {
 			const record = baseRecord();
+			const done = Promise.withResolvers<RunResult>();
 			const loop = holdFollowUps(
 				new Map([[store.name, fakeProject(store)]]),
 				fakeOps(record, {
 					gateGlobal: () => g,
+					// The run's done waits: the fixture acquires with the row's exact id
+					// while the run holds, the way the agent process acquires mid-run.
 					startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
 						record.runs.push(o);
 						await o.onSession?.("sess-1");
 						return {
 							pid: 4242,
-							done: Promise.reject(new Error("boom")),
+							done: done.promise,
 							kill: async () => {},
 						};
 					},
 				}),
 			);
 			const task = await store.createTask("holding through a fault");
+			const run = loop.runTurn(store.name, task.id);
+			await flushPromises();
+			const row = (await store.listTurns(task.id)).at(-1)!;
 			expect(
 				await g.gateSlotAcquire({
 					project: store.name,
 					task: task.id,
-					turn: 0,
+					turn: row.id,
 					class: "suite",
 					now: 1_000,
 				}),
 			).toEqual({ status: "granted" });
 
-			await loop.runTurn(store.name, task.id);
+			done.reject(new Error("boom"));
+			await run.catch(() => {});
 			await flushPromises();
 
-			// The error settle owned the exit: the card waits for you and the slot is free.
+			// The error settle owned the exit: the card waits for you, the row closed,
+			// and the slot is free — freed by the run's own turn id.
 			const after = (await store.getTask(task.id))!;
 			expect(after.state).toBe("needs_you");
 			expect(after.needsReason).toBe("Tracker error: boom");
@@ -10548,7 +10588,7 @@ describe("turn gate slot", () => {
 		}
 	});
 
-	test("a before-run park frees the slot through the release belt alone", async () => {
+	test("a belt without a turn id cannot free the slot", async () => {
 		const store = await freshStore();
 		const g = await freshGlobal();
 		try {
@@ -10558,7 +10598,8 @@ describe("turn gate slot", () => {
 				fakeOps(record, {
 					gateGlobal: () => g,
 					// A credential fault parks the card before a dispatch and returns null,
-					// so runTurn reaches no settle — only the finally's belt remains.
+					// so runTurn reaches no settle and records no turn row — only the
+					// finally's belt remains, and it has no turn id to release with.
 					turnEnv: async () => ({
 						env: {},
 						missing: [],
@@ -10567,6 +10608,8 @@ describe("turn gate slot", () => {
 				}),
 			);
 			const task = await store.createTask("holding through a sign-in park");
+			// A holder row the belt cannot prove: turn 0 names no open turn of this
+			// card, so the exact-identity release must skip it, never free it blind.
 			expect(
 				await g.gateSlotAcquire({
 					project: store.name,
@@ -10580,13 +10623,186 @@ describe("turn gate slot", () => {
 			await loop.runTurn(store.name, task.id);
 			await flushPromises();
 
-			// No run dispatched, the park owns the card, and the slot is free.
+			// No run dispatched, the park owns the card, and the turn-less belt left
+			// the holder row alone: a release without an identity touches nothing
+			// (the tick's sweep owns a holder whose turn died).
 			expect(record.runs).toHaveLength(0);
 			const after = (await store.getTask(task.id))!;
 			expect(after.state).toBe("needs_you");
 			expect(after.needsReason).toContain("Sign-in: no provider token");
 			expect(after.needsReason).toContain("The turn did not start");
+			expect((await g.gateSlotView()).holder).not.toBeNull();
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("a replacement turn's slot survives the old run's late belt", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const done = Promise.withResolvers<RunResult>();
+			// The gate holds the settle between its own release and the finally's
+			// belt: the window where a replacement acquires and the old belt used
+			// to free it (review blocker: the belt freed by project + task alone).
+			const settleGate = Promise.withResolvers<void>();
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+					startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+						record.runs.push(o);
+						await o.onSession?.("sess-1");
+						return {
+							pid: 4242,
+							done: done.promise,
+							kill: async () => {},
+						};
+					},
+					// The settle's tree analysis is the pause point: it runs after
+					// the settle's release and before the belt in the finally.
+					worktreeHusk: async () => {
+						await settleGate.promise;
+						return false;
+					},
+				}),
+			);
+			const task = await store.createTask("late belt against a replacement");
+			const run = loop.runTurn(store.name, task.id);
+			await flushPromises();
+			const oldRow = (await store.listTurns(task.id)).at(-1)!;
+			expect(oldRow.endedAt).toBeNull();
+			// Turn 1 runs and holds the slot, the way the agent process acquires.
+			expect(
+				await g.gateSlotAcquire({
+					project: store.name,
+					task: task.id,
+					turn: oldRow.id,
+					class: "suite",
+					now: 1_000,
+				}),
+			).toEqual({ status: "granted" });
+
+			// The old run settles: its release frees its own holder row. The needs_you
+			// outcome parks the card, so the settle tail's schedule starts nothing.
+			done.resolve(
+				runResult({
+					outcome: { status: "needs_you", summary: "halt", question: "Q?" },
+				}),
+			);
+			await flushPromises();
 			expect((await g.gateSlotView()).holder).toBeNull();
+			// ...and the settle now pauses before its belt. The replacement turn row
+			// starts (the restart's new pid) and acquires the freed slot.
+			const newRow = await store.startTurn(
+				task.id,
+				"work",
+				"replacement",
+				5050,
+			);
+			expect(
+				await g.gateSlotAcquire({
+					project: store.name,
+					task: task.id,
+					turn: newRow.id,
+					class: "suite",
+					now: 2_000,
+				}),
+			).toEqual({ status: "granted" });
+
+			// The old run's belt fires late: with the exact turn identity it frees
+			// nothing — the replacement's holder row must survive it.
+			settleGate.resolve();
+			await run;
+			await flushPromises();
+
+			const view = await g.gateSlotView();
+			expect(view.holder).toMatchObject({
+				project: store.name,
+				task: task.id,
+				turn: newRow.id,
+			});
+			expect(view.queue).toEqual([]);
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("the settle and the belt of one turn release the same identity once", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const done = Promise.withResolvers<RunResult>();
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+					startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+						record.runs.push(o);
+						await o.onSession?.("sess-1");
+						return {
+							pid: 4242,
+							done: done.promise,
+							kill: async () => {},
+						};
+					},
+				}),
+			);
+			const task = await store.createTask("one holder, two releases");
+			// A live poll waiter keeps its row: the advance never claims a poll head,
+			// so the double release must leave it standing. Its future hold keeps it
+			// out of the scheduler's pick — this test drives the releases, not a
+			// restart.
+			const waiter = await store.createTask("waiting behind the run");
+			const waiterTurn = await store.startTurn(waiter.id, "work", "gate", null);
+			await store.updateTask(waiter.id, {
+				holdUntil: Date.now() + 60_000,
+				holdSetAt: 1_000,
+			});
+
+			const run = loop.runTurn(store.name, task.id);
+			await flushPromises();
+			const row = (await store.listTurns(task.id)).at(-1)!;
+			expect(row.endedAt).toBeNull();
+			expect(
+				await g.gateSlotAcquire({
+					project: store.name,
+					task: task.id,
+					turn: row.id,
+					class: "suite",
+					now: 1_000,
+				}),
+			).toEqual({ status: "granted" });
+			// The slot is held, so the waiter's acquire writes its poll row and waits.
+			expect(
+				await g.gateSlotAcquire({
+					project: store.name,
+					task: waiter.id,
+					turn: waiterTurn.id,
+					class: "suite",
+					now: 1_100,
+				}),
+			).toEqual({ status: "queued", position: 2 });
+
+			// The settle released the run's own identity and the belt released it
+			// again: the second call freed nothing, so the slot stays free and the
+			// poll row survives unclaimed.
+			done.resolve(
+				runResult({
+					outcome: { status: "needs_you", summary: "halt", question: "Q?" },
+				}),
+			);
+			await run;
+			await flushPromises();
+
+			const view = await g.gateSlotView();
+			expect(view.holder).toBeNull();
+			expect(view.queue).toHaveLength(1);
+			expect(view.queue[0]).toMatchObject({ task: waiter.id, mode: "poll" });
+			expect(view.queue[0]!.claimedAt).toBeNull();
+			expect((await store.listTurns(task.id)).at(-1)!.endedAt).not.toBeNull();
 		} finally {
 			await g.close();
 		}
