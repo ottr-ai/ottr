@@ -1483,6 +1483,9 @@ describe("runReleaseCommand against real repos", () => {
 		process.env.OTT_GIT_EXE = gitExe();
 		sweepStaleFixtures("ott-release-command-test-");
 		root = mkdtempSync(join(tmpdir(), "ott-release-command-test-"));
+		// The root-gated tests drop children to the second uid, which needs to
+		// traverse the fixture root; mkdtemp's 0700 would stop them at the door.
+		chmodSync(root, 0o755);
 		origin = join(root, "origin.git");
 		main = join(root, "main");
 		must(root, "init", "-q", "--bare", "-b", "main", origin);
@@ -1790,11 +1793,11 @@ describe("runReleaseCommand against real repos", () => {
 			must(root, "init", "-q", "-b", "main", solo);
 			must(solo, "commit", "-q", "--allow-empty", "-m", "a");
 			const { sha, wt } = reviewed(solo, false);
-			// The protected layout, applied by the real walk: the worktrees dir
-			// turns sticky root:gid, the card entry (the pre-seal run cwd) is the
-			// second uid's, and a scratch entry created later stays root's.
+			// The card worktree belongs to the second uid, like the production
+			// release card's tree; the command run itself applies the protected
+			// layout (ids below), which makes the worktrees dir sticky root:gid
+			// before the scratch entry is created.
 			execFileSync("chown", ["-R", "65534:65534", wt]);
-			protectMainCheckout(solo, { uid: 65534, gid: 65534 });
 			// A decoy bare clone with a reference-transaction hook that touches a
 			// marker: the hook runs only if some git call reads the decoy as its
 			// common dir.
@@ -1842,6 +1845,9 @@ done
 				sha,
 				version: "v3.6.0",
 				notesFile,
+				// The run applies the protected worktrees layout itself before it
+				// creates the scratch entry (the seal's parent coverage).
+				ids: { uid: 65534, gid: 65534 },
 				log: (l) => {
 					lines.push(l);
 				},
@@ -1854,6 +1860,12 @@ done
 			);
 			await waitForFile(ready);
 			expect(existsSync(ready)).toBe(true);
+			// The parent is sealed before the scratch exists: sticky root:gid, so
+			// the attacker's rename below only fails on the seal, never on timing.
+			const parentSt = statSync(join(solo, ".git", "worktrees"));
+			expect(parentSt.uid).toBe(0);
+			expect(parentSt.gid).toBe(65534);
+			expect(parentSt.mode & 0o7777).toBe(0o1770);
 			// The attacker runs while the command holds: the pre-spawn checks are
 			// over, and the command's own git calls have not run yet.
 			const attacker = asSecondUid(
@@ -2368,6 +2380,9 @@ describe("runPostReleaseCommand against real repos", () => {
 	beforeAll(() => {
 		sweepStaleFixtures("ott-post-release-test-");
 		root = mkdtempSync(join(tmpdir(), "ott-post-release-test-"));
+		// The root-gated tests drop children to the second uid, which needs to
+		// traverse the fixture root; mkdtemp's 0700 would stop them at the door.
+		chmodSync(root, 0o755);
 		origin = join(root, "origin.git");
 		main = join(root, "main");
 		must(root, "init", "-q", "--bare", "-b", "main", origin);
@@ -2630,7 +2645,8 @@ describe("runPostReleaseCommand against real repos", () => {
 				"artifact.txt",
 				Buffer.from("seed v1.6.0\n"),
 			);
-			protectMainCheckout(main, { uid: 65534, gid: 65534 });
+			// The run applies the protected worktrees layout itself (ids below);
+			// the mid-run walk below still simulates a concurrent work turn.
 			const decoy = join(root, "decoy-post-release.git");
 			must(root, "clone", "-q", "--bare", main, decoy);
 			const hookMarker = join(root, "post-release-hook-ran.out");
@@ -2664,6 +2680,9 @@ if mv "$1" "$1.swiped" 2>/dev/null; then echo move-ok; else echo move-denied; fi
 				mainPath: main,
 				version: "v1.6.0",
 				target: "origin/main",
+				// The run applies the protected worktrees layout itself before it
+				// creates the scratch entry (the seal's parent coverage).
+				ids: { uid: 65534, gid: 65534 },
 				log: () => {},
 			}).then(
 				(r) => r,
@@ -2671,6 +2690,11 @@ if mv "$1" "$1.swiped" 2>/dev/null; then echo move-ok; else echo move-denied; fi
 			);
 			await waitForFile(ready);
 			expect(existsSync(ready)).toBe(true);
+			// The parent is sealed before the scratch exists: sticky root:gid.
+			const parentSt = statSync(join(main, ".git", "worktrees"));
+			expect(parentSt.uid).toBe(0);
+			expect(parentSt.gid).toBe(65534);
+			expect(parentSt.mode & 0o7777).toBe(0o1770);
 			// A concurrent work turn starts: the real layout walk runs on the main
 			// checkout while the command holds, then the same-uid attacker plants.
 			protectMainCheckout(main, { uid: 65534, gid: 65534 });
@@ -2710,13 +2734,70 @@ if mv "$1" "$1.swiped" 2>/dev/null; then echo move-ok; else echo move-denied; fi
 				"artifact.txt",
 				Buffer.from("seed v1.7.0\n"),
 			);
-			protectMainCheckout(main, { uid: 65534, gid: 65534 });
-			// The crashed run's residue: the scratch the server never cleaned up.
-			const leakParent = mkdtempSync(join(root, "ottr-rel-crash-"));
-			const leakDir = join(leakParent, "ottr-rel-wt");
-			must(main, "worktree", "add", "-q", "--detach", leakDir, releasedSha);
+			// The server child: a real runPostReleaseCommand flow in its own
+			// process, running the command that holds between ready and go. The
+			// test SIGKILLs the child mid-command, so its finally never runs and
+			// the scratch becomes the crashed run's residue.
+			const cmdScript = join(root, "post-release-crash-cmd.mjs");
+			const ready = join(root, "post-release-crash-ready.out");
+			const go = join(root, "post-release-crash-go.out");
+			writeFileSync(
+				cmdScript,
+				`import { existsSync, writeFileSync } from "node:fs";
+const [ready, go] = process.argv.slice(2);
+writeFileSync(ready, "ready");
+for (let i = 0; i < 600 && !existsSync(go); i++)
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+`,
+			);
+			const childScript = join(root, "post-release-crash-server.mjs");
+			const doneFile = join(root, "post-release-crash-done.json");
+			// The child imports the real flow module by absolute path: its own
+			// import.meta.dir is the fixture dir, not the repo's src/.
+			const releaseModule = JSON.stringify(join(import.meta.dir, "release.ts"));
+			writeFileSync(
+				childScript,
+				`import { writeFileSync } from "node:fs";
+import { runPostReleaseCommand } from ${releaseModule};
+const [mainPath, ready, go, doneFile] = process.argv.slice(2);
+try {
+  const r = await runPostReleaseCommand({
+    command: \`"\${process.execPath}" "${cmdScript}" "\${ready}" "\${go}"\`,
+    mainPath,
+    version: "v1.7.0",
+    target: "origin/main",
+    ids: { uid: 65534, gid: 65534 },
+    log: () => {},
+  });
+  writeFileSync(doneFile, JSON.stringify(r));
+} catch (e) {
+  writeFileSync(doneFile, "ERR " + String(e));
+}
+`,
+			);
+			const child = Bun.spawn(
+				[process.execPath, childScript, main, ready, go, doneFile],
+				{ stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+			);
+			await waitForFile(ready);
+			if (!existsSync(ready)) {
+				const done = existsSync(doneFile)
+					? readFileSync(doneFile, "utf8")
+					: "no output";
+				throw new Error(`the server child died early: ${done}`);
+			}
+			// The scratch exists and the flow holds inside the command: stop the
+			// server process. SIGKILL cannot run the flow's finally.
 			const leakEntry = join(main, ".git", "worktrees", "ottr-rel-wt");
 			expect(statSync(leakEntry).uid).toBe(0);
+			child.kill("SIGKILL");
+			await child.exited;
+			// The flow never finished, so it never cleaned up.
+			expect(existsSync(doneFile)).toBe(false);
+			expect(existsSync(leakEntry)).toBe(true);
+			// The held command's process gets its go file and exits; nothing of it
+			// is left running.
+			writeFileSync(go, "go");
 			// A turn starts: the walk must not hand the reserved entry over.
 			protectMainCheckout(main, { uid: 65534, gid: 65534 });
 			expect(statSync(leakEntry).uid).toBe(0);

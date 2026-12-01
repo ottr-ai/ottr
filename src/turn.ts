@@ -245,6 +245,7 @@ import {
 	workspaceRootFor,
 } from "./syncGate.ts";
 import { type SkillEntry, skillCatalog } from "./tools.ts";
+import { isolationEnabled, projectTurnUid } from "./turnUid.ts";
 import type {
 	ArchReview,
 	AskQuestion,
@@ -4014,6 +4015,10 @@ export function createTurnLoop(
 				version: releaseVersion,
 				notesFile,
 				archReview,
+				// The seal applies the protected worktrees layout before it creates the
+				// scratch entry; only an isolated host has a foreign turn uid to seal
+				// against.
+				...(isolationEnabled() && { ids: projectTurnUid(e.name) }),
 				log: async (l) => await log(`| ${l}`),
 				onSpawn: (h) => {
 					releaseEntry = h;
@@ -4143,6 +4148,10 @@ export function createTurnLoop(
 					version: releaseVersion,
 					target,
 					allowEnv: settings.releaseEnv,
+					// The seal applies the protected worktrees layout before it creates
+					// the scratch entry; only an isolated host has a foreign turn uid
+					// to seal against.
+					...(isolationEnabled() && { ids: projectTurnUid(e.name) }),
 					log: async (l) => await log(`| ${l}`),
 					onSpawn: (h) => {
 						entry = h;

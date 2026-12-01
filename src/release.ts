@@ -18,7 +18,11 @@ import { stripRepoRelocatingEnv } from "./gitRepoEnv.ts";
 import { keepCommitFiles, nonProductGlobs } from "./nonProductPaths.ts";
 import { platform } from "./platform/index.ts";
 import { type ReviewTask, reviewBlocked } from "./scheduler.ts";
-import { RELEASE_SCRATCH_PREFIX } from "./turnUid.ts";
+import {
+	protectMainCheckout,
+	RELEASE_SCRATCH_PREFIX,
+	type TurnIdentity,
+} from "./turnUid.ts";
 import type { LateCommit, LatestImage, ReleasePlan, Task } from "./types.ts";
 import { VERSION_RE } from "./types.ts";
 import {
@@ -1383,15 +1387,27 @@ function adminEntryProblem(adminDir: string, commonDir: string): string | null {
 }
 
 /**
+ * Applies the protected parent layout when the run carries the project identity
+ * and runs as root: a rename needs only the parent's write (Linux checks no
+ * write on the renamed directory itself), so the worktrees dir must already be
+ * sticky root:gid when the scratch entry is created — the seal cannot rely on
+ * a work turn having flipped it first.
+ */
+function applyAdminParentLayout(mainPath: string, ids?: TurnIdentity): void {
+	if (ids === undefined || process.getuid?.() !== 0) return;
+	protectMainCheckout(mainPath, ids);
+}
+
+/**
  * The sealed scratch worktrees of the release and post-release commands
- * (docs/specs/release-admin-entry-seal.md). The server's git creates the admin
- * entry below the reserved `ottr-rel-` prefix, so the protected layout keeps it
- * root-owned for the whole run: a same-uid process can neither rewrite its
- * `commondir` (no write on a root-owned entry) nor move or replace it (rename
- * and rmdir of a directory need write permission on the directory itself, and
- * the sticky worktrees parent denies removing an entry the turn does not own).
- * The entry is checked once right after creation; the layout roles make that
- * one check hold while the command runs.
+ * (docs/specs/release-admin-entry-seal.md). The run applies the protected
+ * parent layout first (applyAdminParentLayout), so `.git/worktrees` is a
+ * sticky root:gid dir when the server's git creates the entry below the
+ * reserved `ottr-rel-` prefix: the entry is root-owned and the turn uid owns
+ * neither the entry nor the parent, so it can neither rewrite `commondir` nor
+ * rename, remove or replace the entry while the command runs. The entry is
+ * checked once right after creation; the layout roles keep that one check
+ * holding while the command runs.
  */
 async function openSealedScratch(o: {
 	mainPath: string;
@@ -1500,6 +1516,10 @@ export async function runReleaseCommand(o: {
 	archReview?: { delta: number } | null;
 	/** The raw releaseEnv setting: extra env var names the command may keep from the server env. */
 	allowEnv?: string | null;
+	/** The project turn identity when uid isolation is on: the run applies the protected
+	 * layout to the main checkout before it touches the worktrees dir, so the scratch's
+	 * parent is sticky root:gid when the entry is created (release-admin-entry-seal). */
+	ids?: TurnIdentity;
 	log: (line: string) => void | Promise<void>;
 	/** Lets Cancel and shutdown stop the command's process tree. */
 	onSpawn?: (h: {
@@ -1560,8 +1580,11 @@ export async function runReleaseCommand(o: {
 	// release, and the command itself runs in a server-created scratch at the
 	// reviewed commit whose admin entry is root-owned in the reserved namespace
 	// for the whole run, so a same-uid process cannot rewrite its commondir or
-	// swap it while the command runs. Stale reserved entries go first: the
+	// swap it while the command runs. The parent layout goes first: a rename
+	// needs only the parent's write, so the worktrees dir is sticky root:gid
+	// before the scratch entry is created. Stale reserved entries go next: the
 	// publishing claim is held, so none of them is live.
+	applyAdminParentLayout(o.mainPath, o.ids);
 	const swept = await sweepReleaseScratches(o.mainPath);
 	if (swept.length > 0)
 		await o.log(
@@ -1680,6 +1703,9 @@ export async function runPostReleaseCommand(o: {
 	target?: string;
 	/** The raw releaseEnv setting: extra env var names the command may keep from the server env. */
 	allowEnv?: string | null;
+	/** The project turn identity when uid isolation is on: the run applies the protected
+	 * layout to the main checkout before it touches the worktrees dir (release-admin-entry-seal). */
+	ids?: TurnIdentity;
 	log: (line: string) => void | Promise<void>;
 	/** Lets Cancel and shutdown stop the command's process tree. */
 	onSpawn?: (h: {
@@ -1711,8 +1737,10 @@ export async function runPostReleaseCommand(o: {
 
 	// The seal (docs/specs/release-admin-entry-seal.md): the scratch is
 	// server-created in the reserved namespace, so its admin entry stays
-	// root-owned for the whole run, and stale reserved entries go first — the
+	// root-owned for the whole run. The parent layout goes first (a rename
+	// needs only the parent's write), and stale reserved entries go next — the
 	// publishing claim is held, so none of them is live.
+	applyAdminParentLayout(o.mainPath, o.ids);
 	const swept = await sweepReleaseScratches(o.mainPath);
 	if (swept.length > 0)
 		await o.log(

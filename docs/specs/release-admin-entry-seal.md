@@ -51,6 +51,16 @@ whole run.
    role-table-driven, so the walk applies, detects and repairs the new roles
    without new repair code. An existing install flips on its next worktree
    run.
+2a. **The commands apply the parent layout themselves.** On Linux a rename
+   needs only the parent directory's write, so the seal cannot wait for a
+   work turn to flip the worktrees dir. When the run carries the project
+   identity and runs as root, `runReleaseCommand` and
+   `runPostReleaseCommand` call `protectMainCheckout` on the main checkout
+   before they touch the worktrees dir; the callers pass
+   `projectTurnUid(project)` when uid isolation is on. The turn uid cannot
+   rename a root-owned entry out of a sticky root-owned parent, so the
+   verify-once check holds from creation on, on every release-side path,
+   independent of turn scheduling.
 3. **Verify once.** After the server's git creates the scratch, the run
    checks the entry once with the `adminEntryProblem` rules (real directory,
    `commondir` a regular file that resolves to the board's own `.git` on both
@@ -58,9 +68,9 @@ whole run.
    to the requested commit. One check is sound for the whole run because:
    - the entry's contents are root-owned, so the turn uid cannot rewrite
      `commondir`;
-   - POSIX `rename` and `rmdir` of a directory require write permission on
-     the directory itself, so the turn uid cannot rename the entry away or
-     replace it even though the parent was turn-writable before the flip;
+   - the worktrees parent is sticky root:gid (decision 2a), and the turn uid
+     owns neither the parent nor the entry, so it cannot rename the entry
+     away, remove it, or create the name in its place;
    - the layout walk no longer demotes reserved entries to the turn uid, so
      no work turn that starts mid-run is handed the entry;
    - the scratch checkout dir sits in the server's `mkdtemp` dir (mode 700),
@@ -212,10 +222,10 @@ OTTR-1353 second-uid guard.
   names an admin entry after the checkout's basename, so a planted
   `ottr-rel-*` name can never collide with the random `mkdtemp` name the
   commands use.
-- Before the first worktree run after deploy, `.git/worktrees` may still
-  carry the old turn role; even then the root-owned scratch entry is sealed
-  by plain POSIX (no write on the entry blocks rewrite, rename and rmdir),
-  and the demotion vector (the layout walk) has not run either. The flip
-  makes the guarantee independent of that window.
+- Linux checks no write permission on the renamed directory itself, only on
+  the parent: the pre-flip window is not closed by plain POSIX. The commands
+  apply the protected parent layout before they touch the worktrees dir
+  (decision 2a), so the window never spans a scratch creation; the attack
+  tests assert the parent's sticky root:gid state at the ready mark.
 - `git worktree prune` exit behavior on a stale root-owned entry is recorded
   by the crash test (decision point named in the crash story).
