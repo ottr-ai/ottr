@@ -40,6 +40,7 @@ import {
 	ensureLayerCopy,
 	ensureProjectIdentity,
 	ensureTurnStoreAccess,
+	ensureWorktreesParent,
 	fixLayoutOwners,
 	isolationEnabled,
 	layoutOwnerDrift,
@@ -2512,6 +2513,78 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 				expect(rm.exitCode).toBe(0);
 				expect(existsSync(join(worktrees, name))).toBe(false);
 			}
+		},
+	);
+
+	rootTest(
+		"ensureWorktreesParent creates and seals the worktrees parent the scratch needs (OTTR-1407)",
+		() => {
+			const ids = projectTurnUid("layout-ensure");
+			// A repo whose worktrees parent is absent: git removes the dir when its
+			// last entry goes, and the next worktree add would recreate it
+			// unprocessed (root's umask, no sticky bit).
+			const ws = freshDir("layout-ensure", true);
+			const main = join(ws, "proj");
+			mkdirSync(main);
+			fixtureGit(main, "init", "-b", "main");
+			fixtureGit(main, "commit", "--allow-empty", "-m", "init");
+			const parent = join(main, ".git", "worktrees");
+			expect(existsSync(parent)).toBe(false);
+			ensureWorktreesParent(main, ids);
+			const st = statSync(parent);
+			expect(st.uid).toBe(0);
+			expect(st.gid).toBe(ids.gid);
+			expect(st.mode & 0o7777).toBe(0o1770);
+			// A parent an older git created unprocessed (root's umask, no sticky
+			// bit) is sealed in place, not just created.
+			chmodSync(parent, 0o755);
+			chownSync(parent, 0, 0);
+			ensureWorktreesParent(main, ids);
+			expect(statSync(parent).mode & 0o7777).toBe(0o1770);
+			expect(statSync(parent).gid).toBe(ids.gid);
+			// A planted symlink where the parent belongs fails the run instead of
+			// following the link.
+			rmSync(parent, { recursive: true, force: true });
+			symlinkSync(join(ws, "elsewhere"), parent);
+			expect(() => ensureWorktreesParent(main, ids)).toThrow(/refusing/);
+			// With the parent sealed, the turn uid can use it like any work turn:
+			// a real worktree add creates its own entry and remove drops it again.
+			rmSync(parent, { force: true });
+			ensureWorktreesParent(main, ids);
+			const turnSpace = join(ws, "turn-space");
+			mkdirSync(turnSpace);
+			chownTree(turnSpace, ids);
+			const sha = fixtureGit(main, "rev-parse", "HEAD");
+			const add = turnGit(
+				ids,
+				main,
+				"-c",
+				`safe.directory=${main}`,
+				"worktree",
+				"add",
+				"-q",
+				"--detach",
+				join(turnSpace, "tw"),
+				sha,
+			);
+			expect(add.exitCode).toBe(0);
+			expect(statSync(join(parent, "tw")).uid).toBe(ids.uid);
+			const rm = turnGit(
+				ids,
+				main,
+				"-c",
+				`safe.directory=${main}`,
+				"worktree",
+				"remove",
+				"--force",
+				join(turnSpace, "tw"),
+			);
+			expect(rm.exitCode).toBe(0);
+			// git removes the parent when its last entry goes; the next ensure
+			// re-creates and seals it again.
+			expect(existsSync(parent)).toBe(false);
+			ensureWorktreesParent(main, ids);
+			expect(statSync(parent).mode & 0o7777).toBe(0o1770);
 		},
 	);
 

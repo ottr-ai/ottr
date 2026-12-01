@@ -19,6 +19,7 @@ import { keepCommitFiles, nonProductGlobs } from "./nonProductPaths.ts";
 import { platform } from "./platform/index.ts";
 import { type ReviewTask, reviewBlocked } from "./scheduler.ts";
 import {
+	ensureWorktreesParent,
 	protectMainCheckout,
 	RELEASE_SCRATCH_PREFIX,
 	type TurnIdentity,
@@ -1388,14 +1389,19 @@ function adminEntryProblem(adminDir: string, commonDir: string): string | null {
 
 /**
  * Applies the protected parent layout when the run carries the project identity
- * and runs as root: a rename needs only the parent's write (Linux checks no
- * write on the renamed directory itself), so the worktrees dir must already be
- * sticky root:gid when the scratch entry is created — the seal cannot rely on
- * a work turn having flipped it first.
+ * and runs as root, and returns whether the seal is in force. A rename needs
+ * only the parent's write (Linux checks no write on the renamed directory
+ * itself), so the worktrees dir must already be sticky root:gid when the
+ * scratch entry is created — the seal cannot rely on a work turn having
+ * flipped it first, and cannot rely on the dir existing: the layout walk only
+ * processes directories that exist, and git removes the worktrees dir when its
+ * last entry goes, so ensureWorktreesParent creates and protects it here.
  */
-function applyAdminParentLayout(mainPath: string, ids?: TurnIdentity): void {
-	if (ids === undefined || process.getuid?.() !== 0) return;
+function applyAdminParentLayout(mainPath: string, ids?: TurnIdentity): boolean {
+	if (ids === undefined || process.getuid?.() !== 0) return false;
 	protectMainCheckout(mainPath, ids);
+	ensureWorktreesParent(mainPath, ids);
+	return true;
 }
 
 /**
@@ -1419,12 +1425,33 @@ async function openSealedScratch(o: {
 	label: string;
 	/** The landing scratch checks out nothing (`--no-checkout`). */
 	noCheckout?: boolean;
+	/** True when the run carries the project identity as root: the worktrees
+	 * parent must already be sealed, and a scratch is never created beside an
+	 * unprocessed parent. */
+	sealed?: boolean;
 	log: (line: string) => void | Promise<void>;
 }): Promise<{ parent: string; dir: string }> {
 	if (!o.name.startsWith(RELEASE_SCRATCH_PREFIX))
 		throw new Error(
 			`the ${o.label} scratch name ${o.name} lacks the reserved ${RELEASE_SCRATCH_PREFIX} prefix`,
 		);
+	if (o.sealed === true) {
+		// The parent is the seal: verify the exact state the entry needs instead
+		// of trusting that the layout ran (fail-safe, never permissive).
+		const st = lstatSync(join(o.mainPath, ".git", "worktrees"), {
+			throwIfNoEntry: false,
+		});
+		if (
+			st === undefined ||
+			!st.isDirectory() ||
+			st.isSymbolicLink() ||
+			st.uid !== 0 ||
+			(st.mode & 0o7777) !== 0o1770
+		)
+			throw new Error(
+				`the worktrees parent is not a sticky root:gid dir; the ${o.label} scratch would not be sealed`,
+			);
+	}
 	const parent = mkdtempSync(join(tmpdir(), RELEASE_SCRATCH_PREFIX));
 	const dir = join(parent, o.name);
 	const args = ["worktree", "add", "--quiet", "--detach", dir, o.sha];
@@ -1584,7 +1611,7 @@ export async function runReleaseCommand(o: {
 	// needs only the parent's write, so the worktrees dir is sticky root:gid
 	// before the scratch entry is created. Stale reserved entries go next: the
 	// publishing claim is held, so none of them is live.
-	applyAdminParentLayout(o.mainPath, o.ids);
+	const sealed = applyAdminParentLayout(o.mainPath, o.ids);
 	const swept = await sweepReleaseScratches(o.mainPath);
 	if (swept.length > 0)
 		await o.log(
@@ -1595,6 +1622,7 @@ export async function runReleaseCommand(o: {
 		sha: o.sha,
 		name: "ottr-rel-run",
 		label: "release",
+		sealed,
 		log: o.log,
 	});
 	try {
@@ -1740,7 +1768,7 @@ export async function runPostReleaseCommand(o: {
 	// root-owned for the whole run. The parent layout goes first (a rename
 	// needs only the parent's write), and stale reserved entries go next — the
 	// publishing claim is held, so none of them is live.
-	applyAdminParentLayout(o.mainPath, o.ids);
+	const sealed = applyAdminParentLayout(o.mainPath, o.ids);
 	const swept = await sweepReleaseScratches(o.mainPath);
 	if (swept.length > 0)
 		await o.log(
@@ -1751,6 +1779,7 @@ export async function runPostReleaseCommand(o: {
 		sha: baseSha,
 		name: "ottr-rel-wt",
 		label: "post-release",
+		sealed,
 		log: o.log,
 	});
 	const argv = releaseArgv(o.command);
@@ -1861,6 +1890,9 @@ export async function landPostReleaseCommand(o: {
 	/** Short-lived branch the push step creates and removes again. */
 	branchName: string;
 	version: string;
+	/** The project turn identity when uid isolation is on: the run applies the
+	 * protected worktrees layout itself before it creates the scratch entry. */
+	ids?: TurnIdentity;
 	log: (line: string) => void | Promise<void>;
 }): Promise<
 	| { status: "pushed"; output: string }
@@ -1884,7 +1916,10 @@ export async function landPostReleaseCommand(o: {
 	// landing branch, so the branch rides its own no-checkout worktree. Reading HEAD
 	// needs no checkout; the worktree is gone again before the status returns.
 	// The landing scratch rides the same seal (docs/specs/release-admin-entry-seal.md):
-	// its admin entry is root-owned in the reserved namespace while the push runs.
+	// its admin entry is root-owned in the reserved namespace while the push runs,
+	// and the run establishes the parent state itself instead of trusting the
+	// earlier post-release run's layout.
+	const sealed = applyAdminParentLayout(o.mainPath, o.ids);
 	let parent: string;
 	let scratch: string;
 	try {
@@ -1894,6 +1929,7 @@ export async function landPostReleaseCommand(o: {
 			name: "ottr-rel-land",
 			label: "post-release landing",
 			noCheckout: true,
+			sealed,
 			log: o.log,
 		}));
 	} catch (e) {

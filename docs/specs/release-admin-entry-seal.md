@@ -54,13 +54,19 @@ whole run.
 2a. **The commands apply the parent layout themselves.** On Linux a rename
    needs only the parent directory's write, so the seal cannot wait for a
    work turn to flip the worktrees dir. When the run carries the project
-   identity and runs as root, `runReleaseCommand` and
-   `runPostReleaseCommand` call `protectMainCheckout` on the main checkout
-   before they touch the worktrees dir; the callers pass
-   `projectTurnUid(project)` when uid isolation is on. The turn uid cannot
-   rename a root-owned entry out of a sticky root-owned parent, so the
-   verify-once check holds from creation on, on every release-side path,
-   independent of turn scheduling.
+   identity and runs as root, `runReleaseCommand`, `runPostReleaseCommand`
+   and `landPostReleaseCommand` call `protectMainCheckout` on the main
+   checkout and then `ensureWorktreesParent`: the layout walk only processes
+   directories that exist, and git removes the worktrees dir when its last
+   entry goes, so the scratch's own `worktree add` would otherwise recreate
+   the parent unprocessed. `ensureWorktreesParent` creates the parent through
+   pinned fds and sets the sticky role on it either way, and throws when the
+   result is not a sticky root:gid directory. `openSealedScratch` verifies
+   that exact state again right before it creates the entry (a scratch is
+   never created beside an unprocessed parent), so the seal establishes and
+   verifies its own precondition on every release-side path, independent of
+   turn scheduling. The callers pass `projectTurnUid(project)` when uid
+   isolation is on.
 3. **Verify once.** After the server's git creates the scratch, the run
    checks the entry once with the `adminEntryProblem` rules (real directory,
    `commondir` a regular file that resolves to the board's own `.git` on both

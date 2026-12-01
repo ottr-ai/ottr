@@ -4189,6 +4189,9 @@ export function createTurnLoop(
 						commitSha: r.commitSha,
 						branchName: `ott/post-release/${task.id}`,
 						version: releaseVersion,
+						// The landing scratch seals its parent itself; only an isolated
+						// host has a foreign turn uid to seal against.
+						...(isolationEnabled() && { ids: projectTurnUid(e.name) }),
 						log: async (l) => await log(`- ${l}`),
 					});
 					if (r2.status !== "pushed") {

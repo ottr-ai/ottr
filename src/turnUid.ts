@@ -1371,6 +1371,60 @@ function chownSameDir(dir: string, ids: TurnIdentity): void {
 }
 
 /**
+ * Root only. The worktrees parent the release seal needs
+ * (docs/specs/release-admin-entry-seal.md): creates `<project>/.git/worktrees`
+ * when absent and sets the sticky role (1770, root:gid) on it either way. The
+ * layout walk only processes directories that exist, and git removes the
+ * worktrees dir when its last entry goes, so the next `git worktree add` would
+ * otherwise recreate the parent unprocessed (root's umask, no sticky bit) and
+ * a scratch entry could be moved by a same-uid rename. Opens every hop with
+ * O_NOFOLLOW through the pinned project fd, and throws when the result is not
+ * a sticky root:gid directory, so a release never creates a scratch entry
+ * beside an unprocessed parent.
+ */
+export function ensureWorktreesParent(
+	projectDir: string,
+	ids: TurnIdentity,
+): void {
+	if (process.getuid?.() !== 0)
+		throw new Error("turn-uid: ensureWorktreesParent needs root");
+	const projectFd = openPinnedDir(projectDir);
+	try {
+		const gitFd = pinChild(projectFd, ".git");
+		try {
+			let fd = pinChildIfPresent(gitFd, "worktrees");
+			if (fd === null) {
+				try {
+					mkdirSync(`/proc/self/fd/${gitFd}/worktrees`, 0o700);
+				} catch (err) {
+					if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+				}
+				fd = pinChild(gitFd, "worktrees");
+			}
+			try {
+				closeDirFd(fd, "sticky", ids);
+				const st = fstatSync(fd);
+				if (
+					!st.isDirectory() ||
+					st.uid !== 0 ||
+					st.gid !== ids.gid ||
+					(st.mode & 0o7777) !== 0o1770
+				)
+					throw new Error(
+						`turn-uid: the worktrees parent is not a sticky root:${ids.gid} dir after the layout; refusing`,
+					);
+			} finally {
+				closeSync(fd);
+			}
+		} finally {
+			closeSync(gitFd);
+		}
+	} finally {
+		closeSync(projectFd);
+	}
+}
+
+/**
  * Per-run close of one project's dir under a shared root (/data/<project>):
  * the whole tree becomes the project uid's, so the turn's session writes
  * beside the server's files succeed, and other projects cannot read it.
