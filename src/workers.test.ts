@@ -3933,10 +3933,7 @@ if (process.env.HANDSHAKE_URL) {
 		// notes can carry the turn-uid collision note before omp's first line.
 		const dumped = JSON.parse(
 			lines40.find((l) => l.startsWith("{")) ?? "",
-		) as Record<
-			string,
-			string | undefined
-		>;
+		) as Record<string, string | undefined>;
 		const gitconfig = join(homesRoot, "git-env-proj", "ottr", "gitconfig");
 		expect(dumped.GIT_CONFIG_GLOBAL).toBe(gitconfig);
 		expect(dumped.A_NAME).toBeUndefined();
