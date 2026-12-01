@@ -63,9 +63,10 @@ layout. The layout:
 | `.worktrees/<id>` of the run (the run cwd) | turn uid | `0700` (as today) |
 | `.git` | 0, group = turn gid | `0750` (closed; OTTR-1400 send-back 2 — the commit helper needs no write here once no packed-refs file exists, and the closed dir makes every planted Git control file impossible) |
 | every `.git` entry not named below (`HEAD`, `config`, `index`, `hooks`, `info`, `refs/heads/<target>`, `refs/tags`, `logs/HEAD`, ...) | 0 | group and other write bits cleared |
-| `.git/packed-refs` | 0 | a dangling symlink to `ottr-packed/packed-refs` (OTTR-1400: the daemon unpacks the packed refs into loose refs and removes the file, so gix never opens its packed transaction and the helper needs no write in the closed `.git`; the CLI's lockfile resolves the link, so its packed lock lands in the sticky dir) |
-| `.git/ottr-packed` | 0, group = turn gid | `1770` (sticky: the CLI creates and removes its `packed-refs.lock` here, and a turn's own pack-refs can recreate the packed file — the next run unpacks and removes it) |
-| `.git/ottr-packed/packed-refs` | 0 | group and other write bits cleared |
+| `.git/packed-refs` | 0 | a symlink chain to `ottr-packed/packed-refs` → `ro/packed-refs` (OTTR-1400: the daemon unpacks the packed refs into loose refs, and the chain ends at a name that does not exist inside the root-only `ro` dir, so gix never opens its packed transaction, git reads ENOENT gracefully, and the turn can create nothing git reads) |
+| `.git/ottr-packed` | 0, group = turn gid | `1770` (sticky: a turn can create junk or its own lock names here, none of which git or gix read) |
+| `.git/ottr-packed/packed-refs` | 0 | a symlink to `ro/packed-refs` (the chain's middle name) |
+| `.git/ottr-packed/ro` | 0 | `0755`, root:root — traversable and readable by the turn (the chain ends in ENOENT, which git tolerates), but writable only by root, so a write through the chain is EACCES |
 | `.git/info/exclude` | turn uid | unchanged (a local-only `AGENTS.md` goes in this file; it only changes what git ignores) |
 | `.git/refs`, `.git/logs`, `.git/logs/refs` | 0, group = turn gid | `1770` (sticky: a turn can add a new entry, for example `refs/stash`, but it cannot rename or remove an entry it does not own) |
 | `.git/refs/heads`, `.git/logs/refs/heads` | 0, group = turn gid | `0750` |
@@ -75,13 +76,16 @@ layout. The layout:
 
 The daemon creates `refs/heads/ott`, `logs/refs/heads/ott`, `refs/remotes` and
 `logs/refs/remotes` when they are absent. It unpacks the packed refs into loose
-refs and leaves `packed-refs` as a dangling symlink to `ottr-packed/`
-(`unpackPackedRefs`, OTTR-1400). Git follows the symlink for its lock, so a
-worktree command's `packed-refs.lock` lands in the sticky dir — without it, that
-lock fails in the root-owned `.git`, and git leaves the pseudo-ref in place. The
-next merge then fails with "You have
-not concluded your cherry-pick". Entries whose name ends in `.lock` are never chowned or
-reported: a lock belongs to a live git.
+refs and leaves `packed-refs` as a symlink chain ending at the missing
+`ottr-packed/ro/packed-refs` (`unpackPackedRefs`, OTTR-1400). With no reachable
+packed file, the commit helper's gix skips its packed transaction, git reads
+ENOENT gracefully, and git's create-packed-refs-on-missing-file path stays quiet
+(it checks existence by lstat and sees the symlink). In a fully unpacked repo
+the CLI takes no packed lock at all. The turn can create nothing git or gix
+reads: a write through the chain resolves into the root-only `ro` dir (EACCES),
+the middle name is root's symlink in the sticky dir (EEXIST), and removal or
+rename is sticky-denied. Entries whose name ends in `.lock` are never chowned
+or reported by the walk or the drift check: a lock belongs to a live git.
 
 Consequences for the turn uid:
 

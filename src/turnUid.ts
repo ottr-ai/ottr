@@ -788,10 +788,12 @@ const PACKED_DIR = "ottr-packed";
 const PACKED_TARGET = `${PACKED_DIR}/packed-refs`;
 /** Project-dir entries the main working-tree walk leaves to their own rules. */
 const MAIN_TREE_SKIP: ReadonlySet<string> = new Set([".git", ".worktrees"]);
-/** The root-owned dir and the link target unpackPackedRefs leaves
- * `packed-refs` pointing at (dangling: no packed-refs file exists). */
+/** The root-owned dir, the middle chain name unpackPackedRefs leaves, and
+ * the root-only dir the chain ends at (whose packed-refs does not exist). */
 const PACKED_DIR = "ottr-packed";
 const PACKED_TARGET = `${PACKED_DIR}/packed-refs`;
+const PACKED_RO = "ro";
+const PACKED_RO_TARGET = `${PACKED_RO}/packed-refs`;
 
 /**
  * The admin-entry name prefix of the release and post-release command's scratch
@@ -1065,20 +1067,26 @@ function ensureTurnDirs(gitFd: number): void {
 
 /**
  * Unpacks the packed refs into loose refs and leaves `.git/packed-refs` as
- * a dangling symlink to `ottr-packed/packed-refs` (OTTR-1400 send-back 2).
- * With no packed-refs file behind the link, gix's `is_file()` checks fail
- * and its ref transaction skips the packed block entirely: the commit
- * helper needs no write in the closed `.git` (measured). The git CLI still
- * takes a packed lock for every ref transaction, and its lockfile resolves
- * the symlink — dangling links included (measured) — so the lock lands in
- * the sticky `ottr-packed` dir and the CLI keeps working. A turn's own
- * `git pack-refs` can recreate the target file (a rename onto the free
- * name in the sticky dir); the next run unpacks and removes it again, and
- * the supervisor names the file until then. Loose refs are written before
- * the packed file goes away, so no ref is ever missing; an existing loose
- * ref wins and is not overwritten. Changes no owner or mode: the layout
- * walk does that. A planted link target, a non-dir `ottr-packed`, or a
- * second copy of the file fails the run.
+ * a symlink chain ending at `ottr-packed/ro/packed-refs`, which does not
+ * exist (OTTR-1400 send-back 3). With no packed-refs file reachable, gix's
+ * `is_file()` checks fail and its ref transaction skips the packed block
+ * entirely (prepare.rs:255-257): the commit helper needs no write in the
+ * closed `.git` (measured). The git CLI reads the same ENOENT gracefully
+ * and takes no packed lock in a fully unpacked repo (measured: cherry-pick
+ * silent and clean). The chain also keeps git's create-packed-refs-on-
+ * missing-file path from firing: it checks existence by lstat, sees the
+ * symlink, and skips — a missing file there made it create and lock
+ * `.git/packed-refs.lock` in the closed `.git`, which died on EACCES
+ * (measured). The turn can write nothing git reads: a write through
+ * `.git/packed-refs` resolves into the root-only `ro` dir (EACCES), the
+ * middle name `ottr-packed/packed-refs` is root's symlink in the sticky
+ * dir (EEXIST), and removal or rename is denied by the sticky bit. A real
+ * packed file at any chain position (a root pack-refs can leave one) is
+ * unpacked and removed at the next run, and the supervisor names it
+ * meanwhile. Loose refs are written before any packed file goes away, so
+ * no ref is ever missing; an existing loose ref wins. A planted link
+ * target, a non-dir `ottr-packed` or `ro`, or a second copy of the file
+ * fails the run.
  */
 export function unpackPackedRefs(gitFd: number): void {
 	const via = `/proc/self/fd/${gitFd}`;
@@ -1092,36 +1100,62 @@ export function unpackPackedRefs(gitFd: number): void {
 		dirFd = pinChild(gitFd, PACKED_DIR);
 	}
 	try {
-		const link = `${via}/packed-refs`;
-		const target = `/proc/self/fd/${dirFd}/packed-refs`;
-		const linkSt = lstatIfPresent(link);
-		const targetSt = lstatIfPresent(target);
-		if (targetSt !== null && !targetSt.isFile())
-			throw new Error(`turn-uid: refusing planted ${PACKED_TARGET}`);
-		if (linkSt?.isSymbolicLink()) {
-			if (readlinkSync(link) !== PACKED_TARGET)
-				throw new Error("turn-uid: refusing planted packed-refs symlink");
-			// The old layout (or a turn's pack-refs) left a real file behind
-			// the link: unpack it and remove it, so the link dangles again.
-			if (targetSt !== null) {
-				unpackPackedFile(gitFd, target);
-				unlinkSync(target);
+		const dirVia = `/proc/self/fd/${dirFd}`;
+		let roFd = pinChildIfPresent(dirFd, PACKED_RO);
+		if (roFd === null) {
+			try {
+				// 0755: the turn must be able to traverse to the chain's end
+				// and read its ENOENT (a non-ENOENT failure there is fatal
+				// for every turn git command), but never to create the file.
+				mkdirSync(`${dirVia}/${PACKED_RO}`, 0o755);
+			} catch (err) {
+				if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
 			}
-		} else if (linkSt !== null) {
-			if (!linkSt.isFile() || targetSt !== null)
-				throw new Error(
-					`turn-uid: refusing planted packed-refs beside ${PACKED_TARGET}`,
-				);
+			roFd = pinChild(dirFd, PACKED_RO);
+		}
+		try {
+			if (!fstatSync(roFd).isDirectory())
+				throw new Error(`turn-uid: refusing planted ${PACKED_RO}`);
+		} finally {
+			closeSync(roFd);
+		}
+		const real = `${dirVia}/${PACKED_RO}/packed-refs`;
+		const realSt = lstatIfPresent(real);
+		if (realSt !== null) {
+			if (!realSt.isFile())
+				throw new Error("turn-uid: refusing planted packed refs");
+			unpackPackedFile(gitFd, real);
+			unlinkSync(real);
+		}
+		const mid = `${dirVia}/packed-refs`;
+		const midSt = lstatIfPresent(mid);
+		if (midSt !== null && midSt.isFile()) {
+			unpackPackedFile(gitFd, mid);
+			unlinkSync(mid);
+		}
+		const link = `${via}/packed-refs`;
+		const linkSt = lstatIfPresent(link);
+		if (linkSt !== null && linkSt.isFile()) {
 			unpackPackedFile(gitFd, link);
 			unlinkSync(link);
-		} else if (targetSt !== null) {
-			unpackPackedFile(gitFd, target);
-			unlinkSync(target);
 		}
-		if (lstatIfPresent(link) === null) symlinkSync(PACKED_TARGET, link);
+		ensureChainLink(link, PACKED_TARGET);
+		ensureChainLink(mid, PACKED_RO_TARGET);
 	} finally {
 		closeSync(dirFd);
 	}
+}
+
+/** One symlink of the packed-refs chain: create when absent, else the
+ * target must be ours (a planted entry fails the run). */
+function ensureChainLink(path: string, target: string): void {
+	const st = lstatIfPresent(path);
+	if (st === null) {
+		symlinkSync(target, path);
+		return;
+	}
+	if (!st.isSymbolicLink() || readlinkSync(path) !== target)
+		throw new Error(`turn-uid: refusing planted packed-refs symlink`);
 }
 
 /** Anchored read of one packed-refs file (O_NOFOLLOW: a swapped-in symlink

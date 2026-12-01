@@ -2767,23 +2767,26 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 		}
 	}
 
-	test("unpackPackedRefs unpacks, leaves the link dangling, and a worktree concludes a cherry-pick and a merge under a closed git dir", () => {
+	test("unpackPackedRefs builds the chain, unpacks, and a worktree concludes a cherry-pick and a merge under a closed git dir", () => {
 		const main = join(freshDir("packed-unpack"), "proj");
 		const f = packedFixture(main);
 		const link = join(f.gitDir, "packed-refs");
-		const target = join(f.gitDir, "ottr-packed", "packed-refs");
+		const mid = join(f.gitDir, "ottr-packed", "packed-refs");
+		const ro = join(f.gitDir, "ottr-packed", "ro");
 		unpackAt(f.gitDir);
-		// The invariant: the link dangles, the packed file is gone, the refs
-		// are loose.
+		// The invariant: the chain resolves into the root-only ro dir, where
+		// no packed file exists, and the refs are loose.
 		expect(readlinkSync(link)).toBe("ottr-packed/packed-refs");
-		expect(existsSync(target)).toBe(false);
+		expect(readlinkSync(mid)).toBe("ro/packed-refs");
+		expect(existsSync(join(ro, "packed-refs"))).toBe(false);
 		expect(existsSync(join(f.gitDir, "refs", "tags", "t"))).toBe(true);
 		expect(fixtureGit(main, "rev-parse", "refs/tags/t")).not.toBe("");
 		expect(fixtureGit(main, "rev-parse", "other")).toBe(f.pick);
-		// Idempotent: a second run keeps the dangling link and adds nothing.
+		// Idempotent: a second run keeps the chain and adds nothing.
 		unpackAt(f.gitDir);
 		expect(readlinkSync(link)).toBe("ottr-packed/packed-refs");
-		expect(existsSync(target)).toBe(false);
+		expect(readlinkSync(mid)).toBe("ro/packed-refs");
+		expect(existsSync(join(ro, "packed-refs"))).toBe(false);
 
 		const [pick, merge] = withClosedGitDirs(f.gitDir, () => [
 			gitResult(f.wt, "cherry-pick", f.pick),
@@ -2800,29 +2803,33 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 		expect(existsSync(join(f.wt, "c.txt"))).toBe(true);
 		expect(existsSync(join(f.gitDir, "packed-refs.lock"))).toBe(false);
 
-		// The server's pack-refs recreates the target through the link.
+		// A root pack-refs recreates a real packed file through the chain;
+		// the next run unpacks and removes it again (the self-heal).
 		fixtureGit(main, "pack-refs", "--all");
-		expect(readlinkSync(link)).toBe("ottr-packed/packed-refs");
-		const packed = readFileSync(target, "utf8");
-		expect(packed).toContain("refs/heads/ott/c1");
-		expect(packed).toContain(fixtureGit(main, "rev-parse", "ott/c1"));
-		// The next run unpacks and removes it again (the self-heal).
+		expect(existsSync(mid) || existsSync(join(ro, "packed-refs"))).toBe(true);
 		unpackAt(f.gitDir);
-		expect(existsSync(target)).toBe(false);
+		expect(existsSync(mid)).toBe(false);
+		expect(existsSync(join(ro, "packed-refs"))).toBe(false);
 		expect(fixtureGit(main, "rev-parse", "refs/heads/ott/c1")).not.toBe("");
+		expect(readlinkSync(link)).toBe("ottr-packed/packed-refs");
 	});
 
-	test("unpackPackedRefs leaves a fresh repo's link dangling and refuses planted entries", () => {
-		// Absent: the dangling link and the sticky dir, no packed file.
+	test("unpackPackedRefs leaves a fresh repo's chain and refuses planted entries", () => {
+		// Absent: the chain and the sticky dir, no packed file anywhere.
 		const fresh = join(freshDir("packed-fresh"), ".git");
 		mkdirSync(fresh);
 		unpackAt(fresh);
 		expect(readlinkSync(join(fresh, "packed-refs"))).toBe(
 			"ottr-packed/packed-refs",
 		);
-		expect(existsSync(join(fresh, "ottr-packed", "packed-refs"))).toBe(false);
+		expect(readlinkSync(join(fresh, "ottr-packed", "packed-refs"))).toBe(
+			"ro/packed-refs",
+		);
+		expect(existsSync(join(fresh, "ottr-packed", "ro", "packed-refs"))).toBe(
+			false,
+		);
 
-		// A link to another target.
+		// A link to another target at either chain position.
 		const planted = join(freshDir("packed-planted"), ".git");
 		mkdirSync(planted);
 		writeFileSync(join(planted, "elsewhere"), "");
@@ -2831,14 +2838,39 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			/refusing planted packed-refs symlink/,
 		);
 		expect(readlinkSync(join(planted, "packed-refs"))).toBe("elsewhere");
+		const midPlanted = join(freshDir("packed-planted-mid"), ".git");
+		mkdirSync(join(midPlanted, "ottr-packed"), { recursive: true });
+		symlinkSync("../elsewhere", join(midPlanted, "ottr-packed", "packed-refs"));
+		expect(() => unpackAt(midPlanted)).toThrow(/refusing planted/);
+		expect(readlinkSync(join(midPlanted, "ottr-packed", "packed-refs"))).toBe(
+			"../elsewhere",
+		);
 
-		// A regular file beside a second copy in the dir.
+		// Regular packed files at every chain position: all unpacked and
+		// removed, the chain built over them.
 		const both = join(freshDir("packed-both"), ".git");
-		mkdirSync(join(both, "ottr-packed"), { recursive: true });
-		writeFileSync(join(both, "packed-refs"), "a\n");
-		writeFileSync(join(both, "ottr-packed", "packed-refs"), "b\n");
-		expect(() => unpackAt(both)).toThrow(/refusing planted/);
-		expect(readFileSync(join(both, "packed-refs"), "utf8")).toBe("a\n");
+		mkdirSync(join(both, "ottr-packed", "ro"), { recursive: true });
+		const shaA = "a".repeat(40);
+		writeFileSync(join(both, "packed-refs"), `${shaA} refs/heads/main\n`);
+		writeFileSync(
+			join(both, "ottr-packed", "ro", "packed-refs"),
+			`${shaA} refs/tags/t\n`,
+		);
+		expect(() => unpackAt(both)).not.toThrow();
+		expect(existsSync(join(both, "packed-refs"))).toBe(false);
+		expect(existsSync(join(both, "ottr-packed", "packed-refs"))).toBe(false);
+		expect(existsSync(join(both, "ottr-packed", "ro", "packed-refs"))).toBe(
+			false,
+		);
+		expect(readlinkSync(join(both, "packed-refs"))).toBe(
+			"ottr-packed/packed-refs",
+		);
+		expect(readFileSync(join(both, "refs", "heads", "main"), "utf8")).toBe(
+			`${shaA}\n`,
+		);
+		expect(readFileSync(join(both, "refs", "tags", "t"), "utf8")).toBe(
+			`${shaA}\n`,
+		);
 
 		// A symlinked ottr-packed dir.
 		const linkedDir = join(freshDir("packed-linked"), ".git");
@@ -2863,8 +2895,12 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			expect(statSync(join(f.gitDir, "ottr-packed")).mode & 0o7777).toBe(
 				0o1770,
 			);
-			// The prepared invariant: no packed file behind the link.
-			expect(existsSync(target)).toBe(false);
+			// The prepared invariant: the middle name is root's symlink into
+			// the root-only ro dir, where no packed file exists.
+			expect(readlinkSync(target)).toBe("ro/packed-refs");
+			expect(
+				existsSync(join(f.gitDir, "ottr-packed", "ro", "packed-refs")),
+			).toBe(false);
 			// The tag came back loose, in the closed server refs dir.
 			expect(statSync(join(f.gitDir, "refs", "tags", "t")).uid).toBe(0);
 
@@ -2885,7 +2921,7 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			const del = turnGit(ids, f.wt, "update-ref", "-d", "refs/tags/t");
 			expect(del.exitCode).not.toBe(0);
 			expect(fixtureGit(main, "rev-parse", "refs/tags/t")).not.toBe("");
-			expect(existsSync(target)).toBe(false);
+			expect(readlinkSync(target)).toBe("ro/packed-refs");
 			expect(layoutOwnerDrift(main, ids)).toEqual([]);
 		},
 	);
@@ -2981,9 +3017,9 @@ try {
 					"The lock for the packed-ref file could not be obtained",
 				);
 
-				// The fix: unpack the refs, leave the link dangling — gix
-				// skips its packed block, and the closed .git never needs a
-				// write from the helper.
+				// The fix: unpack the refs into the chain — gix skips its
+				// packed block, and the closed .git never needs a write
+				// from the helper.
 				chmodSync(f.gitDir, 0o750);
 				unpackAt(f.gitDir);
 				chmodSync(f.gitDir, 0o555);
@@ -2992,9 +3028,42 @@ try {
 				const second = turnHelperCommit(ids, script, f.wt);
 				expect(second.stdout).toContain("HELPER OK");
 				// The CLI paths the guard protects keep working beside the
-				// helper: the lockfile resolves the dangling link.
+				// helper: no packed lock is taken in the unpacked repo.
 				const pick = gitResult(f.wt, "cherry-pick", f.pick);
 				expect([pick.exitCode, pick.stderr]).toEqual([0, pick.stderr]);
+				// The class fix, mode-level: the closed git dir lets the
+				// turn create no new entry at all — the control-file names
+				// (commondir, shallow, index, hooks) included.
+				for (const name of ["ATTACK", "commondir", "shallow"]) {
+					const r = Bun.spawnSync(["touch", join(f.gitDir, name)], {
+						cwd: f.wt,
+						stdout: "pipe",
+						stderr: "pipe",
+					});
+					expect([name, r.exitCode !== 0]).toEqual([name, true]);
+					expect(existsSync(join(f.gitDir, name))).toBe(false);
+				}
+				// The chain's end sits in a directory the turn cannot write
+				// into (root-owned 0755 in the real layout): a write through
+				// the packed-refs symlink cannot create a file git or gix
+				// would read, while reads stay ENOENT. Drop the write bit to
+				// simulate it for this process's uid.
+				const ro = join(f.gitDir, "ottr-packed", "ro");
+				chmodSync(ro, 0o555);
+				try {
+					const probe = Bun.spawnSync(
+						["sh", "-c", `echo x > '${join(f.gitDir, "packed-refs")}'`],
+						{ cwd: f.wt, stdout: "pipe", stderr: "pipe" },
+					);
+					expect(probe.exitCode).not.toBe(0);
+					expect(existsSync(join(ro, "packed-refs"))).toBe(false);
+					const still = turnHelperCommit(ids, script, f.wt);
+					expect(still.stdout).toContain("HELPER OK");
+					// Reads stay graceful: git resolves the chain to ENOENT.
+					expect(fixtureGit(main, "rev-parse", "refs/tags/t")).not.toBe("");
+				} finally {
+					chmodSync(ro, 0o755);
+				}
 				// No packed file came back and no lock was left behind.
 				expect(existsSync(join(f.gitDir, "packed-refs.lock"))).toBe(false);
 				expect(existsSync(join(f.gitDir, "ottr-packed", "packed-refs"))).toBe(
@@ -3034,13 +3103,17 @@ try {
 			// files (commondir, shallow, index, hooks, any future name) is
 			// impossible by permission.
 			expect(statSync(join(f.gitDir)).mode & 0o7777).toBe(0o750);
-			// The invariant: the link dangles, no packed file exists.
+			// The invariant: the chain resolves into the root-only ro dir,
+			// where no packed file exists.
 			expect(readlinkSync(join(f.gitDir, "packed-refs"))).toBe(
 				"ottr-packed/packed-refs",
 			);
-			expect(existsSync(join(f.gitDir, "ottr-packed", "packed-refs"))).toBe(
-				false,
+			expect(readlinkSync(join(f.gitDir, "ottr-packed", "packed-refs"))).toBe(
+				"ro/packed-refs",
 			);
+			expect(
+				existsSync(join(f.gitDir, "ottr-packed", "ro", "packed-refs")),
+			).toBe(false);
 			// The daemon wrote the gc default: a turn's auto-gc never packs refs.
 			expect(readFileSync(join(f.gitDir, "config"), "utf8")).toContain(
 				"packRefs = false",
@@ -3060,8 +3133,12 @@ try {
 			expect(existsSync(join(f.gitDir, "packed-refs.lock"))).toBe(false);
 
 			// The turn cannot create a single new entry in the closed git
-			// dir: the control-file attack is dead by permission, and the
-			// packed-refs symlink cannot be replaced, removed or written.
+			// dir, cannot touch the packed-refs chain, and — the send-back 3
+			// case, which failed on the root merge-check host against the
+			// dangling-symlink design — cannot write through the
+			// packed-refs symlink: the chain resolves into the root-only
+			// ro dir, so the write is EACCES and no file git or gix reads
+			// can appear.
 			const refName = join(f.gitDir, "packed-refs");
 			for (const [name, argv] of [
 				["create", ["sh", "-c", `echo x > '${join(f.gitDir, "ATTACK")}'`]],
@@ -3069,15 +3146,27 @@ try {
 					"commondir",
 					["sh", "-c", `echo x > '${join(f.gitDir, "commondir")}'`],
 				],
+				["write", ["sh", "-c", `echo x > '${refName}'`]],
 				["replace", ["sh", "-c", `cp /etc/hostname t && mv t '${refName}'`]],
 				["remove", ["rm", refName]],
-				["write", ["sh", "-c", `echo x > '${refName}'`]],
+				[
+					"midwrite",
+					[
+						"sh",
+						"-c",
+						`echo x > '${join(f.gitDir, "ottr-packed", "packed-refs")}'`,
+					],
+				],
+				["midrm", ["rm", join(f.gitDir, "ottr-packed", "packed-refs")]],
 			] as const) {
 				const r = asTurn(ids, f.wt, [...argv]);
 				expect([name, r.exitCode !== 0]).toEqual([name, true]);
 			}
 			expect(existsSync(join(f.gitDir, "ATTACK"))).toBe(false);
 			expect(existsSync(join(f.gitDir, "commondir"))).toBe(false);
+			expect(
+				existsSync(join(f.gitDir, "ottr-packed", "ro", "packed-refs")),
+			).toBe(false);
 			expect(
 				realpathSync(
 					fixtureGit(
@@ -3089,18 +3178,17 @@ try {
 				),
 			).toBe(realpathSync(f.gitDir));
 
-			// A turn's own pack-refs can recreate the packed file (the lock
-			// lands in the sticky ottr-packed dir and renames onto the free
-			// name): the next prepared run unpacks and removes it again.
-			const pack = turnGit(ids, f.wt, "pack-refs", "--all");
-			if (pack.exitCode === 0)
-				expect(existsSync(join(f.gitDir, "ottr-packed", "packed-refs"))).toBe(
-					true,
-				);
+			// A root pack-refs recreates a real packed file; the next
+			// prepared run unpacks and removes it, and the helper works
+			// again.
+			fixtureGit(main, "pack-refs", "--all");
 			protectMainCheckout(main, ids);
 			expect(existsSync(join(f.gitDir, "ottr-packed", "packed-refs"))).toBe(
 				false,
 			);
+			expect(
+				existsSync(join(f.gitDir, "ottr-packed", "ro", "packed-refs")),
+			).toBe(false);
 			const again = turnHelperCommit(ids, script, f.wt);
 			expect(again.stdout).toContain("HELPER OK");
 			expect(readlinkSync(join(f.gitDir, "packed-refs"))).toBe(
