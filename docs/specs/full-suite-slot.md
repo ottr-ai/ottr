@@ -187,12 +187,20 @@ ONE turn at issue: this run's token (classic worker and local turns) and this
 turn's VM grant (a microVM turn holds no boot token, so its VM token rides
 x-board-token). The handlers take the caller's identity turn from the grant —
 never from the card's current open turn — so a predecessor run can neither
-acquire-grant nor release against its replacement's holder. A grant whose
-turn was never bound cannot prove identity: acquire and queue answer 403, and
-release answers freed:false (the sweep owns a dead holder). The status action
-rides the same grant-bound POST channel (`POST /api/gate-slot/status`);
-read-only, any valid grant may see the holder and the queue. MicroVM turns
-take the slot like every other turn.
+acquire-grant nor release against its replacement's holder. Every handler
+adds the fail-safe live-turn edge: the grant's bound turn must still be the
+card's open turn. A predecessor holding an unrevoked classic token is no
+longer the card's live run — acquire and queue answer 409 (this run is no
+longer the card's live turn) and release answers freed:false, all before any
+store work. When NO open turn exists the release may still clean its own dead
+holder (the settle's shape). A grant whose turn was never bound cannot prove
+identity: classic credentials answer 403 (acquire, queue) and freed:false
+(release); a VM credential binds on FIRST USE to the card's current open
+turn — safe because a VM token is revoked per card at every settle, so an
+issued, unrevoked, unbound VM grant can only belong to the card's live
+dispatch. The status action rides the same grant-bound POST channel
+(`POST /api/gate-slot/status`); read-only, any valid grant may see the holder
+and the queue. MicroVM turns take the slot like every other turn.
 
 ### Death, end, restart
 

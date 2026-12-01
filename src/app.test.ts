@@ -36640,14 +36640,41 @@ describe("gate-slot endpoint", () => {
 			);
 			expect(await grantB.json()).toEqual({ status: "granted" });
 			// The predecessor proves turn 1, the slot is held by turn 2: the
-			// acquire queues. Before the fix the route resolved the card's open
-			// turn for every caller, and A acquired as the holder itself.
+			// live-turn edge refuses the stale run outright (409) — it can
+			// neither grant, queue, nor free while its replacement holds the
+			// slot. Before the turn-bound grants landed, the route resolved the
+			// card's open turn for every caller, and A acquired as the holder
+			// itself.
 			const grantA = await post(
 				"/api/gate-slot/acquire",
 				{ class: "suite", waitMs: 0 },
 				asRun(a),
 			);
-			expect(await grantA.json()).toEqual({ status: "queued", position: 2 });
+			expect(grantA.status).toBe(409);
+			expect(await errorOf(grantA)).toContain("no longer the card's live turn");
+			// Blocker [stale-run-queue-overwrite]: the stale run's acquire must
+			// not overwrite the replacement's queue reservation either — the
+			// route refuses before the store upsert runs.
+			const stamped = await post(
+				"/api/gate-slot/queue",
+				{ class: "suite" },
+				asRun(b),
+			);
+			expect(stamped.status).toBe(200);
+			const staleAcquire = await post(
+				"/api/gate-slot/acquire",
+				{ class: "suite", waitMs: 0 },
+				asRun(a),
+			);
+			expect(staleAcquire.status).toBe(409);
+			const over = (await (await get("/api/gate-slot")).json()) as {
+				holder: { turn: number } | null;
+				queue: Array<{ turn: number; mode: string }>;
+			};
+			expect(over.holder).toMatchObject({ turn: second.id });
+			expect(over.queue.map((r) => [r.turn, r.mode])).toEqual([
+				[second.id, "queue"],
+			]);
 			const held = (await (await get("/api/gate-slot")).json()) as {
 				holder: { task: string; turn: number } | null;
 			};

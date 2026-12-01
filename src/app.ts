@@ -15972,20 +15972,45 @@ export async function createApp(deps: AppDeps) {
 	 * safe). Either grant binds the same project, task, and — since OTTR-1387 —
 	 * the turn row its dispatch recorded (bindTurn in src/turn.ts). Null when
 	 * neither credential resolves. */
-	function gateSlotGrantOf(
+	async function gateSlotGrantOf(
 		req: BunRequest<
 			| "/api/gate-slot/acquire"
 			| "/api/gate-slot/queue"
 			| "/api/gate-slot/release"
+			| "/api/gate-slot/status"
 		>,
-	): { project: string; taskId: string; turn?: number } | null {
+	): Promise<{ project: string; taskId: string; turn?: number } | null> {
 		const run = deps.runTokens?.check(req.headers.get("x-run-token")) ?? null;
 		if (run !== null)
 			return { project: run.project, taskId: run.taskId, turn: run.turn };
-		const vm = deps.vmTokens?.check(req.headers.get("x-board-token")) ?? null;
-		if (vm !== null)
+		const vmRaw = req.headers.get("x-board-token");
+		const vm = deps.vmTokens?.check(vmRaw) ?? null;
+		if (vm !== null) {
+			// A VM token is revoked per card at every settle (revokeTask), so an
+			// issued, unrevoked, still-unbound VM grant can only belong to the
+			// card's live dispatch: first use binds it to that dispatch's turn
+			// (the card's current open turn). A predecessor VM grant was revoked
+			// with its run and cannot reach this branch.
+			if (vm.turn === undefined) {
+				const e = deps.projects.get(vm.project);
+				const open = e ? await gateSlotOpenTurnOf(e, vm.taskId) : 0;
+				if (open > 0 && deps.vmTokens?.bindTurn(vmRaw ?? "", open)) {
+					return { project: vm.project, taskId: vm.taskId, turn: open };
+				}
+			}
 			return { project: vm.project, taskId: vm.taskId, turn: vm.turn };
+		}
 		return null;
+	}
+
+	/** The card's current open turn row id (0 when none): the liveness gate the
+	 * gate-slot routes admit on — a grant bound to any other turn names a run
+	 * that is no longer the card's live one. */
+	async function gateSlotOpenTurnOf(e: Entry, taskId: string): Promise<number> {
+		let turn = 0;
+		for (const t of await e.store.listTurns(taskId))
+			if (t.endedAt === null) turn = t.id;
+		return turn;
 	}
 
 	async function handlePOSTGateSlotAcquire(
@@ -16002,7 +16027,7 @@ export async function createApp(deps: AppDeps) {
 				{ error: "waitMs must be a non-negative number of milliseconds" },
 				400,
 			);
-		const grant = gateSlotGrantOf(req);
+		const grant = await gateSlotGrantOf(req);
 		if (grant === null)
 			return json(
 				{ error: "gate_slot needs this run's own credential (OTTR_RUN_TOKEN)" },
@@ -16024,6 +16049,15 @@ export async function createApp(deps: AppDeps) {
 		const task = await e.store.getTask(grant.taskId);
 		if (task === null)
 			return json({ error: `unknown task ${grant.taskId}` }, 403);
+		// OTTR-1387 fail-safe edge: the grant's bound turn must still be the
+		// card's open turn. A predecessor run holding an unrevoked classic
+		// token is no longer the card's live run — it can neither overwrite a
+		// replacement's queue reservation (the stale-run-queue-overwrite
+		// blocker) nor hold the slot beside it. VM first-use grants bound in
+		// gateSlotGrantOf match by construction.
+		const openTurn = await gateSlotOpenTurnOf(e, grant.taskId);
+		if (grant.turn !== openTurn)
+			return json({ error: "this run is no longer the card's live turn" }, 409);
 		return json(
 			await acquireGateSlot(
 				gateSlotOps,
@@ -16046,7 +16080,7 @@ export async function createApp(deps: AppDeps) {
 		const cls = gateSlotClassOf(r.body);
 		if (cls === null)
 			return json({ error: `class must be "suite" or "mutation"` }, 400);
-		const grant = gateSlotGrantOf(req);
+		const grant = await gateSlotGrantOf(req);
 		if (grant === null)
 			return json(
 				{ error: "gate_slot needs this run's own credential (OTTR_RUN_TOKEN)" },
@@ -16067,6 +16101,11 @@ export async function createApp(deps: AppDeps) {
 		const task = await e.store.getTask(grant.taskId);
 		if (task === null)
 			return json({ error: `unknown task ${grant.taskId}` }, 403);
+		// The same fail-safe live-turn edge as the acquire route: a predecessor
+		// run must not stamp a reservation under its replacement's name.
+		const openTurn = await gateSlotOpenTurnOf(e, grant.taskId);
+		if (grant.turn !== openTurn)
+			return json({ error: "this run is no longer the card's live turn" }, 409);
 		await deps.gstore.gateSlotQueueStamp({
 			project: grant.project,
 			task: grant.taskId,
@@ -16084,7 +16123,7 @@ export async function createApp(deps: AppDeps) {
 		// same grant-bound POST channel as acquire, queue, and release — the GET
 		// view stays on the admin wall, which a turn can never pass. Read-only:
 		// any valid grant (bound or not) may see the holder and the queue.
-		const grant = gateSlotGrantOf(req);
+		const grant = await gateSlotGrantOf(req);
 		if (grant === null)
 			return json(
 				{ error: "gate_slot needs this run's own credential (OTTR_RUN_TOKEN)" },
@@ -16096,7 +16135,7 @@ export async function createApp(deps: AppDeps) {
 	async function handlePOSTGateSlotRelease(
 		req: BunRequest<"/api/gate-slot/release">,
 	): Promise<Response> {
-		const grant = gateSlotGrantOf(req);
+		const grant = await gateSlotGrantOf(req);
 		if (grant === null)
 			return json(
 				{ error: "gate_slot needs this run's own credential (OTTR_RUN_TOKEN)" },
@@ -16107,10 +16146,19 @@ export async function createApp(deps: AppDeps) {
 		// — the turn row its dispatch recorded — never the card's current open
 		// turn, so a predecessor's token cannot free its replacement's holder
 		// (OTTR-1387). A credential with no bound turn proves no identity: the
-		// release skips (freed:false), and the sweep owns a dead holder.
+		// release skips (freed:false), and the sweep owns a dead holder. The
+		// live-turn edge answers the same not-holder state for a run the card
+		// has already replaced, before any store work runs.
 		if (grant.turn === undefined) return json({ freed: false });
 		const e = deps.projects.get(grant.project);
 		if (!e) return json({ error: `unknown project ${grant.project}` }, 403);
+		const openTurn = await gateSlotOpenTurnOf(e, grant.taskId);
+		// A live replacement (an open turn the grant does not name) refuses the
+		// release before any store work — a predecessor cannot free its
+		// replacement's holder. With NO open turn the caller may clean its own
+		// dead holder: the release's sweep owns it (the settle's shape).
+		if (openTurn !== 0 && grant.turn !== openTurn)
+			return json({ freed: false });
 		const out = await releaseGateSlotForTask(
 			gateSlotOps,
 			grant.project,
