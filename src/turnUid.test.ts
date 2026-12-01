@@ -15,6 +15,7 @@ import {
 	readlinkSync,
 	realpathSync,
 	renameSync,
+	rmdirSync,
 	rmSync,
 	type Stats,
 	statSync,
@@ -2580,8 +2581,15 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 				join(turnSpace, "tw"),
 			);
 			expect(rm.exitCode).toBe(0);
-			// git removes the parent when its last entry goes; the next ensure
-			// re-creates and seals it again.
+			// The second uid's removal takes its own entry; the root-owned parent
+			// survives it, because the uid owns neither the parent nor the
+			// root-owned .git that holds it.
+			expect(existsSync(join(parent, "tw"))).toBe(false);
+			expect(existsSync(parent)).toBe(true);
+			// The empty parent's cleanup is a root operation (git's
+			// delete-if-empty runs with the cleanup's uid). After it, the next
+			// ensure re-creates and seals the parent again.
+			rmdirSync(parent);
 			expect(existsSync(parent)).toBe(false);
 			ensureWorktreesParent(main, ids);
 			expect(statSync(parent).mode & 0o7777).toBe(0o1770);
