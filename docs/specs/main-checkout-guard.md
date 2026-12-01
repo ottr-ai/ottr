@@ -61,7 +61,7 @@ layout. The layout:
 | main working tree: every entry except `.git` and `.worktrees` | 0 | unchanged, group and other write bits cleared |
 | `.worktrees` | 0, group = turn gid | `0750` |
 | `.worktrees/<id>` of the run (the run cwd) | turn uid | `0700` (as today) |
-| `.git` | 0, group = turn gid | `0750` |
+| `.git` | 0, group = turn gid | `1770` (sticky; OTTR-1400 — the commit helper's gix-ref builds its `packed-refs.lock` without symlink resolution, so the lock must be creatable in `.git` itself; the sticky bit still denies a rename or removal of an entry the turn does not own) |
 | every `.git` entry not named below (`HEAD`, `config`, `index`, `hooks`, `info`, `refs/heads/<target>`, `refs/tags`, `logs/HEAD`, ...) | 0 | group and other write bits cleared |
 | `.git/packed-refs` | 0 | a symlink to `ottr-packed/packed-refs` |
 | `.git/ottr-packed` | 0, group = turn gid | `1770` (sticky: a turn can create and remove its own `packed-refs.lock`, but it cannot rename it over root's file) |
@@ -91,7 +91,16 @@ Consequences for the turn uid:
   Unable to create '.../refs/heads/main.lock': Permission denied`. That is the clear error.
 - A commit, cherry-pick or merge in the card worktree works, and git clears its
   pseudo-refs. A deletion of a server ref (for example a packed tag) still fails, because
-  the turn cannot replace root's `ottr-packed/packed-refs`.
+  the turn cannot replace root's `ottr-packed/packed-refs`. A commit through the
+  commit helper (`commit.draft()`, the gix path) works since OTTR-1400: gix-ref
+  creates its `.git/packed-refs.lock` in the sticky `.git` and cannot rename it over
+  root's `packed-refs`. The turn can create new entries in `.git` (the 2026-11-27
+  `CHERRY_PICK_HEAD` incident class); the supervisor aborts stale operation state and
+  unlinks a stale `.git/index.lock` (section 2), and the layout walk absorbs any other
+  turn-created entry at the next run. The daemon writes `gc.packRefs = false` into
+  `.git/config`, so a turn's `git gc` or `gc --auto` never starts `git pack-refs`,
+  which would fail at the rename over root's file
+  ([packed-refs-commit-lock.md](packed-refs-commit-lock.md)).
 - `git fetch` updates `refs/remotes`. `git stash` works through the sticky `refs`.
 
 The deep walk of the main working tree runs once. The daemon then writes the root-owned
@@ -129,6 +138,8 @@ runs it only for its project. `inspectMainCheckout` in src/mainCheckout.ts reads
 
 1. **Operation in progress**: `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`,
    `rebase-merge`, `rebase-apply` in the main checkout's gitdir, with the file mtime.
+   Since OTTR-1400 also a stale `index.lock` (the turn uid can create it in the
+   sticky `.git`, and it blocks every server git command until it goes).
 2. **Ahead or diverged**: `refs/heads/<branch>` against `refs/remotes/origin/<branch>`,
    with the counts. Ahead means a fast-forward of origin. Diverged means both sides hold
    commits.
@@ -143,6 +154,8 @@ Repairs (safe cases):
 - A stale operation: no live turn of the project started before the state appeared, and
   the state is older than 2 minutes. The supervisor aborts it with `git <op> --abort`
   through sealed git (a rebase uses the existing sealed `abortRealRebase` recovery).
+- A stale `index.lock` (OTTR-1400): the same keep-predicate as an operation, and the
+  supervisor unlinks the file directly (no git abort removes it).
 - A wrong owner: the supervisor sets the owner the layout requires (`fixLayoutOwners`).
 - An ahead main: the supervisor pushes it through `serverMergePush` (the Push to origin
   path) only when all of these hold: no merge turn of the project runs or prepares, the

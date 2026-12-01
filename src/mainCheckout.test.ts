@@ -6,7 +6,9 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
+	readlinkSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,6 +20,7 @@ import {
 	inspectMainCheckout,
 	type MainFinding,
 	ownerFindings,
+	removeStaleLock,
 } from "./mainCheckout.ts";
 import { projectTurnUid } from "./turnUid.ts";
 
@@ -169,6 +172,31 @@ describe("inspectMainCheckout and abortOperation", () => {
 		expect(await abortOperation(dir, "rebase")).toBe("no rebase in progress");
 	});
 
+	test("a stale index.lock is found and removed, a non-file is only named", async () => {
+		const dir = repo();
+		// Absent: no finding, removal is a no-op.
+		expect(await inspectMainCheckout(dir, "main")).toEqual([]);
+		expect(await removeStaleLock(dir)).toBeNull();
+		// A planted regular file: found, removed.
+		writeFileSync(join(dir, ".git", "index.lock"), "stale");
+		expect(await inspectMainCheckout(dir, "main")).toContainEqual({
+			kind: "lock",
+			file: "index.lock",
+			since: expect.any(Number),
+		});
+		expect(await removeStaleLock(dir)).toBeNull();
+		expect(existsSync(join(dir, ".git", "index.lock"))).toBe(false);
+		expect(await inspectMainCheckout(dir, "main")).toEqual([]);
+		// A symlink or a dir at the name stays: the removal names it.
+		symlinkSync("/etc/hostname", join(dir, ".git", "index.lock"));
+		expect(await removeStaleLock(dir)).toContain("not a regular file");
+		expect(readlinkSync(join(dir, ".git", "index.lock"))).toBe("/etc/hostname");
+		rmSync(join(dir, ".git", "index.lock"));
+		mkdirSync(join(dir, ".git", "index.lock"));
+		expect(await removeStaleLock(dir)).toContain("not a regular file");
+		rmSync(join(dir, ".git", "index.lock"), { recursive: true });
+	});
+
 	test("a local commit on a clone is one commit ahead", async () => {
 		const { clone } = cloned();
 		const origin = g(clone, ["rev-parse", "origin/main"]);
@@ -266,6 +294,14 @@ describe("describeFinding", () => {
 		[
 			{ kind: "ahead", branch: "main", local, origin, ahead: 2 },
 			"ottr: main checkout main is 2 commit(s) ahead of origin/main (local abc1234, origin def5678)",
+		],
+		[
+			{
+				kind: "lock",
+				file: "index.lock",
+				since: Date.parse("2026-12-01T06:00:00Z"),
+			},
+			"ottr: main checkout has a stale index.lock since 2026-12-01T06:00:00.000Z",
 		],
 		[
 			{ kind: "diverged", branch: "main", local, origin, ahead: 1, behind: 3 },

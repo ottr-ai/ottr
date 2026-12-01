@@ -39,6 +39,7 @@ import {
 	NO_FETCH_CONFIG,
 	newEventState,
 	OOM_KILL,
+	PACKED_LOCK_NOTE,
 	QUOTA_LIMIT,
 	rateLimitWaitMs,
 	rejectedReport,
@@ -1279,6 +1280,69 @@ describe("classify", () => {
 			state: "needs_you",
 			needsReason: "omp exited with code unknown before finishing.",
 		});
+	});
+
+	test("2b-ottr1400. a packed-refs lock death continues once with the plain-git fallback", () => {
+		const stderrTail =
+			"canary-fail commit: git commit: The lock for the packed-ref file could not be obtained\n";
+		expect(run("work", result({ exitCode: 1, stderrTail }))).toEqual({
+			stage: "in_progress",
+			state: "queued",
+			needsReason: `${PACKED_LOCK_NOTE} (known board bug, fix in flight) - continuing automatically with the plain-git fallback. Cancel to stop it instead.`,
+			pendingPrompt: `${PACKED_LOCK_NOTE} (a known board bug, a fix is in flight). For this turn, commit with plain git instead of the commit helper: stage the same files with git add, commit with git commit, and go on. Do not ask about the lock error.`,
+		});
+		// A needs_you that quotes the error (the agent parking to ask for a
+		// chmod) continues instead of parking on the board.
+		const asked = run(
+			"work",
+			result({
+				outcome: outcome({
+					status: "needs_you",
+					question:
+						"May I chmod g+w on .git? The commit failed with: The lock for the packed-ref file could not be obtained",
+				}),
+			}),
+		);
+		expect(asked.state).toBe("queued");
+		expect(asked.needsReason).toContain(PACKED_LOCK_NOTE);
+		// The repeat parks: the fallback failed too, or the turn keeps asking.
+		expect(
+			run(
+				"work",
+				result({ exitCode: 1, stderrTail }),
+				git(),
+				"origin/main",
+				`${PACKED_LOCK_NOTE} (known board bug, fix in flight) - continuing`,
+			),
+		).toEqual({
+			stage: "in_progress",
+			state: "needs_you",
+			needsReason: `${PACKED_LOCK_NOTE} again after the automatic continue. Commit with plain git by hand: stage the files with git add and commit with git commit, then reply.`,
+		});
+		// An unrelated death keeps the generic rules.
+		expect(run("work", result({ exitCode: 1, stderrTail: "boom\n" }))).toEqual({
+			stage: "in_progress",
+			state: "needs_you",
+			needsReason: "omp exited with code 1 before finishing: boom.",
+		});
+		// An ask about something else is untouched: askedRule still surfaces it.
+		const other = run(
+			"work",
+			result({
+				outcome: outcome({ status: "needs_you" }),
+				asked: [
+					{
+						question: "Which of these layouts do you want?",
+						options: [{ label: "A" }, { label: "B" }],
+						multi: false,
+						recommended: null,
+						text: false,
+					},
+				],
+			}),
+		);
+		expect(other.state).toBe("needs_you");
+		expect(other.needsReason).toStartWith("Wants your answer:");
 	});
 
 	test("2c. a no-stderr death folds the dispatch context into the reason", () => {

@@ -467,6 +467,10 @@ ompRootTest(
 			if (r.exitCode !== 0) throw new Error(r.stderr.toString());
 		};
 		fixtureGit(["commit", "-q", "--allow-empty", "-m", "base"]);
+		// OTTR-1400: a real project carries packed-refs (a clone writes them),
+		// so the canary's commit step exercises the helper against the guard
+		// layout the daemon prepares for this project (sticky .git).
+		fixtureGit(["pack-refs", "--all", "--prune"]);
 		const scratches = [1, 2, 3, 4].map((n) => {
 			const scratch = join(repo, ".worktrees", `canary-${n}`);
 			fixtureGit(["worktree", "add", "-q", "--detach", scratch, "HEAD"]);

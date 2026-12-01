@@ -746,6 +746,12 @@ const TURN_PARTS = [
 	".worktrees",
 ] as const;
 const STICKY_DIRS: ReadonlySet<string> = new Set([
+	// OTTR-1400: the commit helper's gix-ref builds its packed-refs lock
+	// without symlink resolution (`<git>/packed-refs.lock`), so the lock must
+	// be creatable in `.git` itself. The sticky bit denies the turn a rename
+	// or removal of an entry it does not own (root's `packed-refs` symlink
+	// and its target included).
+	".git",
 	".git/refs",
 	".git/logs",
 	".git/logs/refs",
@@ -761,7 +767,6 @@ const STICKY_DIRS: ReadonlySet<string> = new Set([
 ]);
 const CLOSED_DIRS: ReadonlySet<string> = new Set([
 	"",
-	".git",
 	".worktrees",
 	".git/refs/heads",
 	".git/logs/refs/heads",
@@ -852,6 +857,7 @@ function protectPinned(
 		const marked = rootOwnedMarker(gitFd);
 		ensureTurnDirs(gitFd);
 		relocatePackedRefs(gitFd);
+		ensureNoAutoPackRefs(gitFd);
 		ensureExclude(gitFd, ids);
 		layoutTree(gitFd, ".git", ids);
 		const worktreesFd = pinChildIfPresent(projectFd, ".worktrees");
@@ -876,6 +882,38 @@ function protectPinned(
 		}
 	} finally {
 		closeSync(gitFd);
+	}
+}
+
+/**
+ * Writes `gc.packRefs = false` into the root-owned `config` once
+ * (OTTR-1400): a turn's `git gc` or `gc --auto` (a fetch can trigger it) then
+ * never starts `git pack-refs`, which would fail at the rename over root's
+ * `packed-refs` and turn a routine auto-gc into a loud failure. Server git
+ * paths never pack refs. A config that already names the key stays as it is.
+ */
+function ensureNoAutoPackRefs(gitFd: number): void {
+	const via = `/proc/self/fd/${gitFd}/config`;
+	let fd: number;
+	try {
+		// O_NOFOLLOW: a planted config symlink fails the run, like any other
+		// planted entry; the read and the append go through the pinned fd.
+		fd = openSync(via, fsConstants.O_RDWR | oNoFollow);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+		// Git reads an absent config as empty; write the section root-owned.
+		createExclusive(via, "[gc]\n\tpackRefs = false\n");
+		return;
+	}
+	try {
+		const text = readFileSync(fd, "utf8");
+		if (/^\s*packrefs\s*=/im.test(text)) return;
+		// A repeated [gc] section is valid config: git merges it, and the last
+		// value wins. The key check above keeps this idempotent.
+		const sep = text === "" ? "" : text.endsWith("\n") ? "" : "\n";
+		appendFileSync(fd, `${sep}[gc]\n\tpackRefs = false\n`);
+	} finally {
+		closeSync(fd);
 	}
 }
 

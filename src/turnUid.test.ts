@@ -2073,8 +2073,10 @@ rootTest("prepareRunWorkspace chowns cwd and the project git dir", () => {
 	expect(statSync(main).mode & 0o7777).toBe(0o750);
 	expect(statSync(main).uid).toBe(0);
 	expect(statSync(main).gid).toBe(ids.gid);
+	// .git is sticky (OTTR-1400): the helper's packed-refs.lock is creatable,
+	// root's entries stay irreplaceable.
 	expect(statSync(join(main, ".git")).uid).toBe(0);
-	expect(statSync(join(main, ".git")).mode & 0o7777).toBe(0o750);
+	expect(statSync(join(main, ".git")).mode & 0o7777).toBe(0o1770);
 	// The uid owns the git parts it must write into, worktree gitdir included.
 	expect(statSync(join(main, ".git", "objects")).uid).toBe(ids.uid);
 	const wtGitDir = readFileSync(join(cwd, ".git"), "utf8")
@@ -2089,7 +2091,7 @@ rootTest("prepareRunWorkspace chowns cwd and the project git dir", () => {
 	expect(statSync(main).mode & 0o7777).toBe(0o750);
 	expect(statSync(join(main, ".git")).uid).toBe(0);
 	expect(statSync(join(main, ".git")).gid).toBe(ids.gid);
-	expect(statSync(join(main, ".git")).mode & 0o7777).toBe(0o750);
+	expect(statSync(join(main, ".git")).mode & 0o7777).toBe(0o1770);
 	expect(statSync(join(main, ".git", "HEAD")).uid).toBe(0);
 	expect(statSync(join(main, "f.txt")).uid).toBe(0);
 	expect(statSync(join(main, ".worktrees")).uid).toBe(0);
@@ -2205,7 +2207,7 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			["", "closed"],
 			[".worktrees", "closed"],
 			[".worktrees/c1/src/a.ts", "turn"],
-			[".git", "closed"],
+			[".git", "sticky"],
 			[".git/refs", "sticky"],
 			[".git/logs", "sticky"],
 			[".git/logs/refs", "sticky"],
@@ -2878,6 +2880,178 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			expect(del.exitCode).not.toBe(0);
 			expect(fixtureGit(main, "rev-parse", "refs/tags/t")).not.toBe("");
 			expect(readFileSync(target, "utf8")).toBe(packedBefore);
+			expect(layoutOwnerDrift(main, ids)).toEqual([]);
+		},
+	);
+
+	/** The commit step of the canary (the real helper path, no model) as a bun
+	 * script a turn uid runs with asTurn's env; the omp path is baked in. */
+	function helperCommitScript(dir: string): string {
+		const omp = Bun.which("omp");
+		if (omp === null) throw new Error("omp is not on PATH");
+		const script = join(dir, ".ottr-helper-commit.ts");
+		writeFileSync(
+			script,
+			`import { join, dirname } from "node:path";
+import { realpathSync, writeFileSync } from "node:fs";
+const pkg = dirname(dirname(realpathSync(${JSON.stringify(omp)})));
+const draft = await import(join(pkg, "src", "commit", "selective", "draft.ts"));
+const apply = await import(join(pkg, "src", "commit", "selective", "apply.ts"));
+process.chdir(process.argv[2]);
+const f = \`.ottr-helper-\${process.pid}\`;
+writeFileSync(f, "helper\\n");
+const d = await draft.createDraft({ cwd: process.cwd(), journal: null, caller: "test" });
+d.take({ path: f });
+try {
+	const r = await apply.commitSelection(d, { subject: "helper" }, { journal: null, agent: { agent: "helper" } });
+	console.log("HELPER OK", r.sha);
+} catch (e) {
+	console.log("HELPER FAIL", e instanceof Error ? e.message : String(e));
+	process.exitCode = 1;
+}
+`,
+		);
+		return script;
+	}
+
+	/** The helper commit as the turn uid runs it (asTurn's env; setpriv needs
+	 * root, a same-uid run keeps the mode-level semantics). */
+	function turnHelperCommit(ids: TurnIdentity, script: string, cwd: string) {
+		const prefix =
+			process.getuid?.() === 0
+				? [
+						"setpriv",
+						"--reuid",
+						String(ids.uid),
+						"--regid",
+						String(ids.gid),
+						"--clear-groups",
+					]
+				: [];
+		const r = Bun.spawnSync([...prefix, process.execPath, script, cwd], {
+			cwd,
+			stdout: "pipe",
+			stderr: "pipe",
+			env: {
+				PATH: process.env.PATH ?? "/usr/bin:/bin",
+				HOME: "/nonexistent",
+				GIT_CONFIG_GLOBAL: "/dev/null",
+				GIT_CONFIG_NOSYSTEM: "1",
+			},
+		});
+		return {
+			exitCode: r.exitCode,
+			stdout: r.stdout.toString().trim(),
+			stderr: r.stderr.toString(),
+		};
+	}
+
+	const hasOmp = Bun.which("omp") !== null;
+	const ompTest = hasOmp ? test : test.skip;
+	const ompRootTest = isRoot && hasOmp ? test : test.skip;
+
+	ompTest(
+		"the commit helper fails against the first layout's closed git dir and passes once .git is sticky",
+		() => {
+			const main = join(freshDir("packed-helper"), "proj");
+			const f = packedFixture(main);
+			const ids = selfIds();
+			const script = helperCommitScript(f.wt);
+			// The helper's commit needs an identity; the fixture's -c flags do
+			// not persist, so the repo config carries it.
+			fixtureGit(main, "config", "user.name", "helper");
+			fixtureGit(main, "config", "user.email", "helper@localhost");
+			chownTree(f.wt, ids);
+			try {
+				// The first layout: relocatePackedRefs ran, .git stayed closed.
+				relocateAt(f.gitDir);
+				// recreate the turn dirs pack-refs pruned, like ensureTurnDirs does
+				mkdirSync(join(f.gitDir, "logs", "refs", "heads", "ott"), {
+					recursive: true,
+				});
+				chmodSync(f.gitDir, 0o555);
+				const closed = turnHelperCommit(ids, script, f.wt);
+				expect(closed.stdout).toContain("HELPER FAIL");
+				expect(closed.stdout).toContain(
+					"The lock for the packed-ref file could not be obtained",
+				);
+
+				// The OTTR-1400 layout: .git sticky (1770). For this process's
+				// uid the sticky bit is cosmetic, but the write the helper
+				// needs (its packed-refs.lock beside the symlink) is exactly
+				// the one a closed dir denied and 1770 allows.
+				chmodSync(f.gitDir, 0o1770);
+				const first = turnHelperCommit(ids, script, f.wt);
+				expect(first.stdout).toContain("HELPER OK");
+				const second = turnHelperCommit(ids, script, f.wt);
+				expect(second.stdout).toContain("HELPER OK");
+				// The CLI paths the guard protects keep working beside the helper.
+				const pick = gitResult(f.wt, "cherry-pick", f.pick);
+				expect([pick.exitCode, pick.stderr]).toEqual([0, pick.stderr]);
+				// The helper's lock is gone; root's packed-refs kept its content.
+				expect(existsSync(join(f.gitDir, "packed-refs.lock"))).toBe(false);
+			} finally {
+				// The temp-hygiene cleanup removes the fixture tree.
+				chmodSync(f.gitDir, 0o750);
+			}
+		},
+	);
+
+	ompRootTest(
+		"the turn uid commits through the helper in a prepared project and packed-refs stays root's",
+		() => {
+			const project = "packed-helper-root-proj";
+			const main = join(freshDir("packed-helper-root", true), project);
+			const f = packedFixture(main);
+			fixtureGit(main, "config", "user.name", "helper");
+			fixtureGit(main, "config", "user.email", "helper@localhost");
+			const ids = projectTurnUid(project);
+			chownTree(f.wt, ids);
+			protectMainCheckout(main, ids);
+			expect(statSync(join(f.gitDir)).mode & 0o7777).toBe(0o1770);
+			// The daemon wrote the gc default: a turn's auto-gc never packs refs.
+			expect(readFileSync(join(f.gitDir, "config"), "utf8")).toContain(
+				"packRefs = false",
+			);
+			protectMainCheckout(main, ids);
+			const config = readFileSync(join(f.gitDir, "config"), "utf8");
+			expect(config.match(/packRefs = false/g)).toHaveLength(1);
+
+			const script = helperCommitScript(f.wt);
+			for (const run of [1, 2]) {
+				const r = turnHelperCommit(ids, script, f.wt);
+				expect([run, r.stdout]).toEqual([
+					run,
+					expect.stringContaining("HELPER OK"),
+				]);
+			}
+			expect(existsSync(join(f.gitDir, "packed-refs.lock"))).toBe(false);
+			const packedBefore = readFileSync(
+				join(f.gitDir, "ottr-packed", "packed-refs"),
+				"utf8",
+			);
+
+			// The turn cannot bring packed-refs back or move it: the temp
+			// file goes in the uid-owned worktree, the rename targets root's
+			// entry in the sticky .git.
+			const refName = join(f.gitDir, "packed-refs");
+			for (const [name, argv] of [
+				["replace", ["sh", "-c", `cp /etc/hostname t && mv t '${refName}'`]],
+				["remove", ["rm", refName]],
+				["write", ["sh", "-c", `echo x > '${refName}'`]],
+			] as const) {
+				const r = asTurn(ids, f.wt, [...argv]);
+				expect([name, r.exitCode !== 0]).toEqual([name, true]);
+			}
+			// A turn's own pack-refs fails at the rename over root's file.
+			const pack = turnGit(ids, f.wt, "pack-refs", "--all");
+			expect(pack.exitCode).not.toBe(0);
+			expect(
+				readFileSync(join(f.gitDir, "ottr-packed", "packed-refs"), "utf8"),
+			).toBe(packedBefore);
+			expect(readlinkSync(join(f.gitDir, "packed-refs"))).toBe(
+				"ottr-packed/packed-refs",
+			);
 			expect(layoutOwnerDrift(main, ids)).toEqual([]);
 		},
 	);

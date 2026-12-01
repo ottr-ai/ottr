@@ -466,6 +466,22 @@ export const QUOTA_FALLBACK = `${QUOTA_LIMIT} - the board continues the task now
  * the settle log in turn.ts matches it to add the worker name. */
 export const OOM_KILL = "The worker ran out of memory (OOM kill";
 
+/** gix-ref's packed-refs lock error (OTTR-1400): the commit helper fails with it in a
+ * project whose main checkout guard has packed-refs behind its symlink, until the
+ * layout fix is live everywhere. Matched in the run's stderr, provider error, or a
+ * needs_you report or ask that quotes it. */
+const PACKED_LOCK_ERROR =
+	/The lock for the packed-ref file could not be obtained/;
+
+/** Opens the packed-lock fallback reason; classify matches it in the previous turn's
+ * error, so a repeat parks instead of looping the same automatic continue. */
+export const PACKED_LOCK_NOTE =
+	"The commit helper hit the main-checkout guard's packed-refs lock";
+
+/** The resume message's fallback instruction (board-side; src/prompts.ts wording stays
+ * a hard stop until the operator approves a draft, packed-refs-commit-lock.md). */
+const PACKED_LOCK_PROMPT = `${PACKED_LOCK_NOTE} (a known board bug, a fix is in flight). For this turn, commit with plain git instead of the commit helper: stage the same files with git add, commit with git commit, and go on. Do not ask about the lock error.`;
+
 /**
  * omp writes one JSON file per rejected HTTP 400 request under its state root:
  * $HOME/.omp/logs/http-400-requests/<millis>-<id>.json. R5-1: that root stays under the HOME omp
@@ -805,6 +821,41 @@ const runLimitRule: ClassifyRule = (o, stage) =>
 		? needsAt(stage, runLimitReason(o.result.limitStop))
 		: null;
 
+/** The run ended with the commit helper's packed-refs lock error (OTTR-1400): a work
+ * turn must not park on it. The first occurrence queues again with a resume message
+ * that names the plain git commit path; a repeat parks (the fallback failed too, or
+ * the turn keeps asking). Covers a death whose stderr names the error and a
+ * needs_you outcome (report reason or ask) that quotes it. */
+const packedLockRule: ClassifyRule = (o, stage) => {
+	const { result } = o;
+	const oc = result.outcome;
+	const died =
+		(result.exitCode !== 0 || !result.sawTerminalEnd) &&
+		(oc === null || oc.status === "needs_you");
+	if (!died && oc?.status !== "needs_you") return null;
+	const asked = (result.asked ?? []).map((q) => q.question).join("\n");
+	const haystack = [
+		result.stderrTail,
+		result.providerError ?? "",
+		oc?.summary ?? "",
+		oc?.details ?? "",
+		oc?.question ?? "",
+		asked,
+	].join("\n");
+	if (!PACKED_LOCK_ERROR.test(haystack)) return null;
+	if (o.previousError?.startsWith(PACKED_LOCK_NOTE))
+		return needsAt(
+			stage,
+			`${PACKED_LOCK_NOTE} again after the automatic continue. Commit with plain git by hand: stage the files with git add and commit with git commit, then reply.`,
+		);
+	return {
+		stage,
+		state: "queued",
+		needsReason: `${PACKED_LOCK_NOTE} (known board bug, fix in flight) - continuing automatically with the plain-git fallback. Cancel to stop it instead.`,
+		pendingPrompt: PACKED_LOCK_PROMPT,
+	};
+};
+
 /** The death block: omp exited without a terminal report; every sub-rule shares the
  * `last` context for the final generic failure. */
 function deathRule(o: ClassifyInput, stage: Next["stage"]): Next | null {
@@ -1022,6 +1073,7 @@ const CLASSIFY_RULES: ClassifyRule[] = [
 	backgroundWaitRule,
 	storeMountRule,
 	workerLostRule,
+	packedLockRule,
 	deathRule,
 	approvalRefusedRule,
 	gateSlotWaitRule,

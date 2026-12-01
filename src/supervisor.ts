@@ -203,6 +203,8 @@ export interface MainCheckoutOps {
 	inspect(mainPath: string, branch: string): Promise<MainFinding[]>;
 	/** git's own abort of the operation; null on success, else the error text. */
 	abort(mainPath: string, op: MainOp): Promise<string | null>;
+	/** Removes a stale `index.lock` (OTTR-1400); null on success, else the error. */
+	removeLock(mainPath: string): Promise<string | null>;
 	/** Paths whose owner differs from the layout the turn uid of `project` needs. */
 	ownerDrift(project: string, mainPath: string): LayoutDrift[];
 	/** Sets the layout owner of every drifted path; the count fixed. */
@@ -4413,11 +4415,45 @@ export function createSupervisor(
 			.catch((err: unknown) => [mainError(err)]);
 		for (const f of findings) {
 			if (f.kind === "operation") await mainOperation(e, mc, tasks, f);
+			else if (f.kind === "lock") await mainLock(e, mc, tasks, f);
 			else if (f.kind === "ahead") await mainAhead(e, mc, tasks, f);
 			// Diverged, dirty, owner (from inspect) and git errors: a notice, never a push.
 			else mainNotice(e.name, f.kind, describeFinding(e.name, f));
 		}
 		mainOwners(e, mc);
+	}
+
+	/** OTTR-1400: a stale `index.lock` gets the operation's keep-predicate, then
+	 * a direct unlink (no git abort removes it). */
+	async function mainLock(
+		e: SupervisorEntry,
+		mc: MainCheckoutOps,
+		tasks: readonly ListedTask[],
+		f: Extract<MainFinding, { kind: "lock" }>,
+	): Promise<void> {
+		const text = describeFinding(e.name, f);
+		const keep = await mainOpKeep(e, tasks, f.since);
+		if (keep !== null) {
+			mainNotice(
+				e.name,
+				f.kind,
+				withNote(text, `The supervisor did not remove it: ${keep}.`),
+			);
+			return;
+		}
+		const err = await mc.removeLock(e.path).catch((x: unknown) => errmsg(x));
+		if (err === null)
+			mainNotice(
+				e.name,
+				"repaired-operation",
+				`repaired: ${withNote(text, "The supervisor removed the stale lock.")}`,
+			);
+		else
+			mainNotice(
+				e.name,
+				f.kind,
+				withNote(text, `The supervisor could not remove it: ${err}`),
+			);
 	}
 
 	/** OTTR-1366: one round of host checks per normal tick. A new key logs one console

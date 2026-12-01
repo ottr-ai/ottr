@@ -10,6 +10,7 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	unlinkSync,
 } from "node:fs";
 import path from "node:path";
 import { layoutOwnerDrift, projectTurnUid } from "./turnUid.ts";
@@ -26,6 +27,7 @@ export type MainOp = "merge" | "cherry-pick" | "revert" | "rebase";
 
 export type MainFinding =
 	| { kind: "operation"; op: MainOp; file: string; since: number }
+	| { kind: "lock"; file: "index.lock"; since: number }
 	| {
 			kind: "ahead";
 			branch: string;
@@ -116,6 +118,13 @@ async function operationFindings(
 		if (st !== null)
 			out.push({ kind: "operation", op, file, since: st.mtimeMs });
 	});
+	// OTTR-1400: the turn uid can create `.git/index.lock` in the sticky git
+	// dir, and a stale one blocks every server git command until it goes.
+	const lockPaths = await gitPaths(mainPath, ["index.lock"]);
+	if (!Array.isArray(lockPaths)) return lockPaths;
+	const lock = lstatOrNull(lockPaths[0] as string);
+	if (lock !== null && lock.isFile())
+		out.push({ kind: "lock", file: "index.lock", since: lock.mtimeMs });
 	return out;
 }
 
@@ -251,6 +260,9 @@ export function describeFinding(project: string, f: MainFinding): string {
 		case "operation":
 			line = `${head} has ${f.file} since ${new Date(f.since).toISOString()}`;
 			break;
+		case "lock":
+			line = `${head} has a stale ${f.file} since ${new Date(f.since).toISOString()}`;
+			break;
 		case "ahead":
 			line = `${head} ${f.branch} is ${f.ahead} commit(s) ahead of origin/${f.branch} (local ${short(f.local)}, origin ${short(f.origin)})`;
 			break;
@@ -282,6 +294,29 @@ function stateSize(paths: readonly string[]): number {
 	};
 	for (const p of paths) walk(p);
 	return total;
+}
+
+/**
+ * Removes the stale `index.lock` (OTTR-1400): a plain unlink of the exact path
+ * `git rev-parse --git-path index.lock` names, never following a symlink (an
+ * index.lock that is a link or a dir stays and becomes the finding's notice).
+ * null on success, else the error text.
+ */
+export async function removeStaleLock(
+	mainPath: string,
+): Promise<string | null> {
+	try {
+		const paths = await gitPaths(mainPath, ["index.lock"]);
+		if (!Array.isArray(paths)) return paths.error;
+		const p = paths[0] as string;
+		const st = lstatOrNull(p);
+		if (st === null) return null;
+		if (!st.isFile()) return `${p} is not a regular file; not removed`;
+		unlinkSync(p);
+		return lstatOrNull(p) === null ? null : `${p} still present`;
+	} catch (e) {
+		return e instanceof Error ? e.message : String(e);
+	}
 }
 
 /**

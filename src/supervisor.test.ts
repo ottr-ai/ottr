@@ -8283,6 +8283,7 @@ interface FakeMain extends MainCheckoutOps {
 	pushStatus: string;
 	inspects: number;
 	aborts: MainOp[];
+	unlocks: number;
 	pushes: number;
 	fixes: number;
 }
@@ -8296,6 +8297,7 @@ function fakeMain(p: Partial<FakeMain> = {}): FakeMain {
 		pushStatus: "pushed",
 		inspects: 0,
 		aborts: [],
+		unlocks: 0,
 		pushes: 0,
 		fixes: 0,
 		inspect: async () => {
@@ -8304,6 +8306,10 @@ function fakeMain(p: Partial<FakeMain> = {}): FakeMain {
 		},
 		abort: async (_mainPath, op) => {
 			m.aborts.push(op);
+			return m.abortErr;
+		},
+		removeLock: async () => {
+			m.unlocks += 1;
 			return m.abortErr;
 		},
 		ownerDrift: () => m.drift,
@@ -8438,6 +8444,56 @@ describe("main checkout pass", () => {
 			"git cherry-pick --abort (CHERRY_PICK_HEAD)",
 		);
 		await store.close();
+	});
+
+	test("a stale index.lock is removed; a fresh one or one under a live turn stays", async () => {
+		const staleMain = fakeMain();
+		const stale = await mainProject("main-lock-stale", staleMain);
+		staleMain.findings = [
+			{
+				kind: "lock",
+				file: "index.lock",
+				since: stale.ops.time - 10 * 60_000,
+			},
+		];
+		await stale.sv.tick();
+		expect(staleMain.unlocks).toBe(1);
+		expect(stale.sv.notices()).toHaveLength(1);
+		expect(stale.sv.notices()[0]).toStartWith(
+			"repaired: proj: main checkout has a stale index.lock",
+		);
+		await stale.store.close();
+
+		const freshMain = fakeMain();
+		const fresh = await mainProject("main-lock-fresh", freshMain);
+		freshMain.findings = [
+			{
+				kind: "lock",
+				file: "index.lock",
+				since: fresh.ops.time - 30_000,
+			},
+		];
+		await fresh.sv.tick();
+		expect(freshMain.unlocks).toBe(0);
+		expect(fresh.sv.notices()[0]).toContain("it is younger than 2 minutes");
+		await fresh.store.close();
+
+		const liveMain = fakeMain();
+		const live = await mainProject("main-lock-live", liveMain);
+		liveMain.findings = [
+			{
+				kind: "lock",
+				file: "index.lock",
+				since: live.ops.time - 10 * 60_000,
+			},
+		];
+		const t = await liveTurn(live.store, live.ops.time - 20 * 60_000);
+		await live.sv.tick();
+		expect(liveMain.unlocks).toBe(0);
+		expect(live.sv.notices()[0]).toContain(
+			`did not remove it: the turn of ${t.id} started before it and still runs`,
+		);
+		await live.store.close();
 	});
 
 	test("a failed abort gives a notice with git's error", async () => {

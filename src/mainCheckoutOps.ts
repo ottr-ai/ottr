@@ -1,7 +1,11 @@
 // OTTR-1365: the board's wiring of the supervisor's main checkout pass
 // (docs/specs/main-checkout-guard.md section 2). Kept apart from server.ts so the real git
 // sequence tests run the exact ops the board runs.
-import { abortOperation, inspectMainCheckout } from "./mainCheckout.ts";
+import {
+	abortOperation,
+	inspectMainCheckout,
+	removeStaleLock,
+} from "./mainCheckout.ts";
 import type { MainCheckoutOps } from "./supervisor.ts";
 import {
 	fixLayoutOwners,
@@ -20,6 +24,7 @@ export function mainCheckoutOps(
 	return {
 		inspect: inspectMainCheckout,
 		abort: abortOperation,
+		removeLock: removeStaleLock,
 		ownerDrift: (project, mainPath) =>
 			layoutOwnerDrift(mainPath, projectTurnUid(project)),
 		fixOwners: (project, mainPath) =>
