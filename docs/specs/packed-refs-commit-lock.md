@@ -105,64 +105,95 @@ not reproducible with the complete layout.]
 
 ## Change
 
-**Premises of the failed attempts, and the final decision.** Round 1 made `.git`
-sticky; round 2 enumerated and pre-created the Git control files the sticky dir
-allowed; round 3 closed `.git` again and left `.git/packed-refs` as a dangling
-symlink — its premise was *a missing target cannot be written*, and the root
-merge-check run disproved it: `O_CREAT` follows the symlink and creates the
-target in the sticky dir, which made the exact named acceptance test fail
-(`echo x > packed-refs` exited 0), and the created file is one git reads as
-packed refs. The common root of all three: **any name under `.git`'s subtree
-that a turn can create or write is eventually read by git or gix**. The final
-design removes that class by permission, not by enumeration:
+**The premises that failed, and the operator's direction.** Round 1 made `.git`
+sticky; round 2 enumerated and pre-created the control files that allowed; round
+3 closed `.git` again but left `.git/packed-refs` as a dangling symlink, whose
+premise was "a missing target cannot be written" (the root merge-check run
+disproved it: `O_CREAT` follows the symlink and creates the target); round 3's
+chain ended at a name inside a root-only-write dir, whose premise was "the
+turn cannot create the chain's end" — disproved on this host by the root
+daemon itself: the unpacker validated packed ref names only loosely, and
+`writeLooseRef` walks the ref's segments with `pinChild` (openat accepts `..`),
+so a turn-planted packed-refs line `<sha> refs/../shallow` made the daemon
+create root-owned `.git/shallow` and `refs/../../proof.txt` made it create an
+attacker-named file in the protected project dir — the exact Git-control-file
+class the guard closes. The common root of every round: **any
+turn-writable-or-turn-planted name under `.git`'s subtree is eventually read
+or written by git, gix, or the daemon**. The operator's direction removes the
+class by construction:
 
-1. `.git` stays **closed** (root:turn-gid 0750). The turn uid can create no new
-   entry in it at all — `commondir`, `shallow`, `index`, `hooks` and any future
-   Git control file are impossible, not denied. `layoutRole(".git")` is
-   `closed`; the send-back-1 pre-creation is deleted.
-2. `unpackPackedRefs` unpacks the packed refs into loose refs (loose-first,
-   existing loose refs win) and leaves `.git/packed-refs` as a symlink chain:
-   `.git/packed-refs` → `ottr-packed/packed-refs` → `ro/packed-refs`, where
-   `ottr-packed/ro` is a root-owned **0755** directory and the final
-   `packed-refs` does not exist. With no reachable packed-refs file, gix's
-   `is_file()` checks fail and its transaction skips the packed block
-   (prepare.rs:255-257): the commit helper needs no write in the closed `.git`
-   (measured). Git reads the same ENOENT gracefully and takes no packed lock in
-   a fully unpacked repo (measured: cherry-pick silent and clean); the chain's
-   existence by lstat also keeps git's create-packed-refs-on-missing-file path
-   quiet, whose literal `.git/packed-refs.lock` create died on EACCES when the
-   file was simply absent (measured). `ro` is world-readable and traversable
-   but only root-writable (0755): a non-ENOENT failure at the chain end would
-   be fatal for every turn git command, so the turn must read the ENOENT while
-   being unable to create the file.
-3. The turn can write nothing git or gix reads: a write through
-   `.git/packed-refs` resolves into `ro` (EACCES for the turn, measured via the
-   write-bit-off mode simulation and asserted for the real second uid); the
-   middle name is root's symlink in the sticky `ottr-packed` dir (EEXIST);
-   removal and rename are sticky-denied. A root `git pack-refs` can still
-   recreate a real packed file through the chain; `gc.packRefs = false`
-   (written by `protectPinned`) keeps routine auto-gc from trying, the next
-   `unpackPackedRefs` unpacks and removes it, and the `packed` supervisor
-   finding names it meanwhile.
-4. The supervisor's stale-lock removal never unlinks the shared name
-   (send-back 2, unchanged): quarantine-then-verify-then-delete, findings for
-   `index.lock` and `packed-refs.lock` of every entry type.
-5. The classify rule from send-back 1 is unchanged: every occurrence of the
+1. **No packed-refs file and no packed-refs symlink at all.**
+   `unpackPackedRefs` unpacks every packed ref into a loose ref (loose-first,
+   existing loose refs win), removes `.git/packed-refs` in any form (real
+   file, legacy symlink with its target file), removes the whole
+   `.git/ottr-packed` dir, and creates nothing.
+2. `.git` stays **closed** (root:turn-gid 0750): a turn can create no new git
+   control file there — commondir, shallow, index, hooks, any future name.
+3. With no packed-refs file and no `.git/packed-refs.lock`, gix-ref 0.65.0
+   opens no packed transaction for a commit (prepare.rs:255-257) and the
+   commit helper needs no lock in `.git` (measured).
+4. `protectPinned` keeps the file away: it writes `gc.packRefs = false` and
+   `maintenance.pack-refs.enabled = false` and
+   `maintenance.pack-refs.auto = false` into `.git/config`, so neither gc nor
+   `git maintenance` packs refs; the supervisor's `packed` finding names
+   `.git/packed-refs` if it comes back, and the daemon unpacks and removes it
+   again at the next run.
+5. Every packed ref name is validated before anything is written: a segment
+   that is empty, `.`, `..`, `@`, ends in `.lock`, or contains a backslash
+   fails the run with nothing written (the send-back's `refs/../shallow`
+   escape is refused).
+6. The supervisor's stale-lock removal quarantines before deleting
+   (send-back 2, unchanged), scoped to `index.lock` — the only gitdir lock a
+   stale copy of which can block server git in this layout.
+7. The classify rule from send-back 1 is unchanged: every occurrence of the
    helper's packed-refs lock error queues again with the plain-git resume
    message; the board never parks a card on this error.
 
-Regression tests (each shown red against the code it pins, or runnable only
-where its precondition holds): the root second-uid test now asserts the exact
-case the root merge-check run failed — `echo x > packed-refs` as the turn uid
-exits non-zero and creates nothing — plus middle-name write, middle removal,
-`ro` write, control files, and the root-pack self-heal; the mode-level twin
-asserts the same write denial with the `ro` write bit dropped (red under the
-dangling design, where the write succeeded), the silent CLI cherry-pick, and
-the helper's continued commits; `layoutRole` and the prepare-mode assertions
-pin `.git` closed. From send-back 2, the swap-at-the-unlink test interposes a
-fresh lock at the shared name inside `unlinkSync` and fails against the
-check-then-unlink body (the live lock was deleted) while passing against the
-quarantine.
+## The server paths that write packed-refs, covered
+
+- **clone** writes a packed-refs file (measured): a project added to the board
+  carries it until its first prepared run, which unpacks and removes it; the
+  supervisor names it in the window.
+- **fetch with pruning** deletes refs; in the unpacked repo a deletion takes
+  the packed lock and — with the closed `.git` — fails loudly for the turn
+  (measured: `fetch --prune` with a needed prune exits non-zero and names
+  `packed-refs.lock`). Plain fetch, push, commit, cherry-pick, merge and
+  stash work (measured). Server-side fetches and deletions run as root and
+  are unaffected. Documented as the direction's one turn flow cost.
+- **worktree add** writes no packed-refs (measured).
+- **gc** packs refs only when `gc.packRefs` is true; the daemon's config
+  default disables it (measured: `git gc` leaves no packed-refs and exits 0).
+
+## Flow costs of the direction (accepted, documented)
+
+- Ref deletions from a card worktree (`git branch -d`, `git tag -d`,
+  `fetch --prune` with a needed prune) fail loudly with git's own error
+  naming `packed-refs.lock`. Ref updates and the helper are unaffected;
+  the board's branch/tag deletions run server-side as root.
+- A CLI cherry-pick concludes, but its sequencer state cleanup
+  (`CHERRY_PICK_HEAD`, `AUTO_MERGE`) goes through the same packed lock and
+  fails, leaving those files in the turn-owned worktree gitdir; the turn
+  removes them with plain `rm` and the next operation proceeds (covered in
+  the tests).
+
+## Regression tests (send-back 4 numbering)
+
+- **Blocker 1 (`..`-escape / control files):** a planted packed-refs with
+  `refs/../shallow`, `refs/../../proof.txt`, a `.lock`-ending and a `.`-
+  segment line makes `unpackPackedRefs` throw with nothing written outside
+  the packed file (red against the round-3 code, which created the files);
+  the root second-uid test asserts `.git/packed-refs` and `.git/ottr-packed`
+  do not exist after the prepare and that the turn's writes at both names
+  are refused — red against every symlink design, where both existed.
+- **Blocker 6 (acceptance-unmet-root-test):** the root test's write case is
+  gone with the symlink; in its place the root test asserts the turn's
+  writes at `.git/packed-refs` and `.git/packed-refs.lock` exit non-zero and
+  create nothing (a dangling symlink made that exact probe exit 0 — red
+  against round 3), and the mode-level twin runs the same probe on every
+  host with omp (red against round 3, verified by the round-3 mutation run).
+  The root test additionally covers the root-pack self-heal, the helper
+  commits, the silent cherry-pick with its removable state files, and the
+  server-tag refusal.
 
 ### Prompt wording draft (NOT shipped; src/prompts.ts is a hard stop)
 
@@ -179,20 +210,18 @@ fallback.
 ## Boundaries and error cases
 
 - The turn uid cannot update `refs/heads/<target>` (`refs/heads` stays closed),
-  cannot create any entry in the closed `.git` (the control-file class is closed
-  by permission), and cannot replace, remove or write through the packed-refs
-  chain: a write through `.git/packed-refs` resolves into the root-only `ro`
-  dir (EACCES), the middle name is root's symlink in the sticky dir (EEXIST),
-  and removal and rename are sticky-denied. Server tags unpack to loose refs in
-  the closed server `refs` dir and stay undeletable for the turn. A root
-  `git pack-refs` can recreate a real packed file through the chain; the next
-  run unpacks and removes it, the supervisor's `packed` finding names it
-  meanwhile, and `gc.packRefs = false` keeps routine auto-gc from trying.
-- A stale gitdir lock (`index.lock`, `packed-refs.lock` — a killed git can
-  leave either behind): the supervisor names it whatever it is and removes only
-  the quarantined, verified-stale inode; a live server git's lock is younger
-  than 2 minutes and is moved back. Any other `*.lock` name stays untouched by
-  the walk and the drift check.
+  cannot create any entry in the closed `.git` (the control-file class is
+  closed by permission, and there is no packed-refs file or symlink to write
+  through), and cannot delete server refs (tags unpack to loose refs in the
+  closed server `refs` dir) or its own branches/tags from the worktree (a
+  deletion takes the packed lock; see the flow costs above). A root
+  `git pack-refs` recreates the packed file; the next run unpacks and removes
+  it, the supervisor's `packed` finding names it meanwhile, and
+  `gc.packRefs = false` keeps routine auto-gc from trying.
+- A stale `index.lock` (a killed git leaves it behind): the supervisor names
+  it whatever it is and removes only the quarantined, verified-stale inode; a
+  live server git's lock is younger than 2 minutes and is moved back. Any
+  other `*.lock` name stays untouched by the walk and the drift check.
 - A non-root board (development) applies no layout and checks no owners; the
   classify rule runs everywhere.
 - A concurrent server ref transaction that renames its lock onto a chain
@@ -205,21 +234,23 @@ fallback.
 1. Mode-level (non-root hosts only: the negative control needs a uid the modes
    bind, root ignores 0555): a fixture repo with a packed-refs file and the
    closed `.git` mode makes the real helper commit fail with the gix lock
-   error; the same fixture with the refs unpacked into the chain makes it pass,
-   the CLI cherry-pick concludes silently, the turn cannot create a single new
-   entry in the closed `.git` (`ATTACK`, `commondir`, `shallow`), and with the
-   `ro` write bit dropped the write through `.git/packed-refs` fails while the
-   helper keeps committing and git reads stay ENOENT. Covered in
-   src/turnUid.test.ts as a user-only test.
+   error; the same fixture with the refs unpacked and the file removed makes
+   it pass, the CLI cherry-pick concludes, the turn cannot create a single new
+   entry in the closed `.git` (`ATTACK`, `commondir`, `shallow`,
+   `packed-refs`, `packed-refs.lock`), a planted packed-refs with `..`-segment
+   ref names is refused with nothing written outside it, and the sequencer's
+   leftover state files are turn-removable. Covered in src/turnUid.test.ts as
+   a user-only test.
 2. Real second uid (root only): after `protectMainCheckout`, `.git` is closed
-   0750, the turn uid commits through the real helper on its card branch,
-   concludes a cherry-pick and a merge with the git CLI, and cannot update
-   `refs/heads/<target>`, create any entry in `.git`, write through the
-   `packed-refs` chain, write or remove the middle chain name, or delete a
-   server tag. A root-caused packed file self-heals at the next prepared run.
-   This is the test the root merge-check run of send-back 2 failed; the write
-   through the chain is asserted to exit non-zero and create nothing. Covered
-   in src/turnUid.test.ts as a `rootTest`.
+   0750, no packed-refs file and no `ottr-packed` dir exist, the turn uid
+   commits through the real helper on its card branch, cherry-picks (with its
+   removable state files), and cannot update `refs/heads/<target>`, create any
+   entry in `.git`, or delete a server tag. A root-caused packed file
+   self-heals at the next prepared run. This is the test the root merge-check
+   run of send-back 3 failed; the write cases it failed on no longer exist
+   (there is no packed-refs name to write through) and the write-refusal cases
+   assert exit non-zero with nothing created. Covered in src/turnUid.test.ts
+   as a `rootTest`.
 3. Real second uid (root only), canary: the OTTR-1361 canary's second-uid test
    runs against a prepared repo that carries packed-refs, and its commit step
    (the real helper) passes. Covered in src/canaryTurn.test.ts.

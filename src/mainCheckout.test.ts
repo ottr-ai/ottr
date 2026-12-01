@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import {
+	closeSync,
 	existsSync,
 	lchownSync,
 	lstatSync,
@@ -24,7 +25,7 @@ import {
 	ownerFindings,
 	removeStaleLock,
 } from "./mainCheckout.ts";
-import { projectTurnUid } from "./turnUid.ts";
+import { openPinned, projectTurnUid, unpackPackedRefs } from "./turnUid.ts";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -91,7 +92,20 @@ function cloned(): { origin: string; clone: string } {
 	g(seed, ["push", "-q", "origin", "main"]);
 	const clone = join(root, "clone");
 	g(root, ["clone", "-q", origin, clone]);
+	// The daemon unpacks the clone's packed refs at its first prepared run
+	// (OTTR-1400); the fixture starts from that prepared state.
+	unpackPackedRefsDir(join(clone, ".git"));
 	return { origin, clone };
+}
+
+/** unpackPackedRefs on a git dir this test opens itself. */
+function unpackPackedRefsDir(gitDir: string): void {
+	const fd = openPinned(gitDir);
+	try {
+		unpackPackedRefs(fd);
+	} finally {
+		closeSync(fd);
+	}
 }
 
 function expectCleanAt(dir: string, head: string) {
@@ -215,21 +229,6 @@ describe("inspectMainCheckout and abortOperation", () => {
 		expect(existsSync(join(dir, ".git", "index.lock"))).toBe(false);
 		expect(await inspectMainCheckout(dir, "main")).toEqual([]);
 
-		// packed-refs.lock gets the same treatment.
-		writeFileSync(join(dir, ".git", "packed-refs.lock"), "");
-		utimesSync(
-			join(dir, ".git", "packed-refs.lock"),
-			stale / 1000,
-			stale / 1000,
-		);
-		expect(await inspectMainCheckout(dir, "main")).toContainEqual({
-			kind: "lock",
-			file: "packed-refs.lock",
-			since: expect.any(Number),
-		});
-		expect(await removeStaleLock(dir, "packed-refs.lock", stale)).toBeNull();
-		expect(existsSync(join(dir, ".git", "packed-refs.lock"))).toBe(false);
-
 		// A symlink or a dir at the name is found but never removed.
 		symlinkSync("/etc/hostname", join(dir, ".git", "index.lock"));
 		expect(await inspectMainCheckout(dir, "main")).toContainEqual({
@@ -272,14 +271,19 @@ describe("inspectMainCheckout and abortOperation", () => {
 		expect(readFileSync(join(dir, ".git", "index.lock"), "utf8")).toBe("live");
 	});
 
-	test("a re-created packed-refs file is named until the daemon unpacks it", async () => {
+	test("a re-appeared packed-refs file is named until the daemon unpacks it", async () => {
 		const dir = repo();
-		// The prepared invariant: no packed file behind the dangling link.
-		mkdirSync(join(dir, ".git", "ottr-packed"), { recursive: true });
-		symlinkSync("ottr-packed/packed-refs", join(dir, ".git", "packed-refs"));
+		// The prepared invariant: no packed-refs file or symlink at all.
 		expect(await inspectMainCheckout(dir, "main")).toEqual([]);
-		// A turn's pack-refs recreated the file: the finding names it.
-		writeFileSync(join(dir, ".git", "ottr-packed", "packed-refs"), "x\n");
+		// A returning file (a clone before the first prepared run, a root
+		// pack-refs, a planted one): the finding names it, a symlink too.
+		writeFileSync(join(dir, ".git", "packed-refs"), "x\n");
+		expect(await inspectMainCheckout(dir, "main")).toContainEqual({
+			kind: "packed",
+			file: "packed-refs",
+		});
+		rmSync(join(dir, ".git", "packed-refs"));
+		symlinkSync("../elsewhere", join(dir, ".git", "packed-refs"));
 		expect(await inspectMainCheckout(dir, "main")).toContainEqual({
 			kind: "packed",
 			file: "packed-refs",
@@ -287,9 +291,9 @@ describe("inspectMainCheckout and abortOperation", () => {
 		expect(
 			describeFinding("ottr", { kind: "packed", file: "packed-refs" }),
 		).toBe(
-			"ottr: main checkout has packed refs again (.git/ottr-packed/packed-refs); the daemon unpacks it at the next run",
+			"ottr: main checkout has packed refs again (.git/packed-refs); the daemon unpacks it at the next run",
 		);
-		rmSync(join(dir, ".git", "ottr-packed", "packed-refs"));
+		rmSync(join(dir, ".git", "packed-refs"));
 		expect(await inspectMainCheckout(dir, "main")).toEqual([]);
 	});
 

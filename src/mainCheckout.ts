@@ -78,13 +78,15 @@ const DIRTY_CAP = 20;
 const LINE_CAP = 300;
 
 /**
- * The gitdir lock files a turn can plant in the sticky `.git` (OTTR-1400)
- * and a stale one of which blocks server git: `index.lock` blocks every
- * server index write, `packed-refs.lock` every server ref transaction. A
- * live lock's mtime is its creation, so the 2-minute age rule tells a live
- * git from a leftover (LOCK_MIN_AGE_MS, the supervisor's MAIN_OP_STALE_MS).
+ * The gitdir lock file a stale or turn-planted copy of which blocks server
+ * git until it goes (OTTR-1400): `.git/packed-refs.lock` cannot be planted
+ * by a turn in the closed `.git` (the v7 layout removes the packed-refs
+ * file and dir entirely), so `index.lock` is the one inspected location.
+ * A live lock's mtime is its creation, so the 2-minute age rule tells a
+ * live git from a leftover (LOCK_MIN_AGE_MS, the supervisor's
+ * MAIN_OP_STALE_MS).
  */
-const LOCK_FILES = ["index.lock", "packed-refs.lock"] as const;
+const LOCK_FILES = ["index.lock"] as const;
 const LOCK_MIN_AGE_MS = 2 * 60_000;
 /** Same cap as abortRealRebase: a planted oversized state fails closed. */
 const STATE_CAP = 16 * 1024 * 1024;
@@ -131,26 +133,24 @@ async function operationFindings(
 		if (st !== null)
 			out.push({ kind: "operation", op, file, since: st.mtimeMs });
 	});
-	// A stale gitdir lock blocks server git until it goes (OTTR-1400): the
-	// turn uid can plant them in the sticky ottr-packed dir, and a killed
-	// git leaves them behind. Every entry type counts: a symlink or a
-	// directory at the name blocks server git just the same and gets its
-	// own notice.
+	// A stale index.lock blocks server index writes until it goes
+	// (OTTR-1400): a killed git leaves it behind, and every entry type
+	// counts — a symlink or a directory at the name blocks server git just
+	// the same and gets its own notice.
 	for (const file of LOCK_FILES) {
 		const paths = await gitPaths(mainPath, [file]);
 		if (!Array.isArray(paths)) return paths;
 		const st = lstatOrNull(paths[0] as string);
 		if (st !== null) out.push({ kind: "lock", file, since: st.mtimeMs });
 	}
-	// The prepared invariant (OTTR-1400): `.git/packed-refs` is a dangling
-	// symlink and no packed file exists. A real file at the link target — a
-	// turn's pack-refs can recreate it — breaks the commit helper until the
-	// daemon unpacks it at the next run, so the supervisor names it.
-	const packedPaths = await gitPaths(mainPath, ["ottr-packed/packed-refs"]);
+	// The prepared invariant (OTTR-1400, operator direction): no
+	// packed-refs file and no symlink exist at all. A returning file (a
+	// clone before the first prepared run, or a root pack-refs) breaks the
+	// commit helper until the daemon unpacks it, so the supervisor names it.
+	const packedPaths = await gitPaths(mainPath, ["packed-refs"]);
 	if (!Array.isArray(packedPaths)) return packedPaths;
 	const packed = lstatOrNull(packedPaths[0] as string);
-	if (packed !== null && packed.isFile())
-		out.push({ kind: "packed", file: "packed-refs" });
+	if (packed !== null) out.push({ kind: "packed", file: "packed-refs" });
 	return out;
 }
 
@@ -290,7 +290,7 @@ export function describeFinding(project: string, f: MainFinding): string {
 			line = `${head} has a stale ${f.file} since ${new Date(f.since).toISOString()}`;
 			break;
 		case "packed":
-			line = `${head} has packed refs again (.git/ottr-packed/packed-refs); the daemon unpacks it at the next run`;
+			line = `${head} has packed refs again (.git/packed-refs); the daemon unpacks it at the next run`;
 			break;
 		case "ahead":
 			line = `${head} ${f.branch} is ${f.ahead} commit(s) ahead of origin/${f.branch} (local ${short(f.local)}, origin ${short(f.origin)})`;
