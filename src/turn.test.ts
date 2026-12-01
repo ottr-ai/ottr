@@ -20145,6 +20145,265 @@ describe("turn dep hold (report_outcome dependsOn)", () => {
 	});
 });
 
+// OTTR-1401 (docs/specs/resume-waits.md): a needs_you outcome may carry a tracked resume
+// wait — a time (resumeAfter) or a card id (resumeWhenDone). The settle validates both: a
+// refusal parks needs_you naming the field with no column stored, a valid pair lands in
+// the resume columns, and a settle that does not set them clears both.
+describe("turn resume wait (report_outcome resumeAfter/resumeWhenDone)", () => {
+	const DAY = 86_400_000;
+
+	/** startRun override whose run reports the outcome `pick` names, read per run so one
+	 * card can park on run one and settle differently on run two. */
+	function outcomeRun(record: Recorded, pick: () => Outcome): Partial<TurnOps> {
+		return {
+			commitsAhead: async () => 0,
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				record.runs.push(o);
+				await o.onSession?.("sess-1");
+				return {
+					pid: 4242,
+					done: Promise.resolve(runResult({ outcome: pick() })),
+					kill: async () => {
+						record.killed = true;
+					},
+				};
+			},
+		};
+	}
+
+	async function resumeCase(pick: () => Outcome, overrides: FixtureOps = {}) {
+		const store = await freshStore();
+		const record = baseRecord();
+		const projects = new Map([[store.name, fakeProject(store)]]);
+		const loop = holdFollowUps(
+			projects,
+			fakeOps(record, {
+				commitsAhead: async () => 0,
+				...outcomeRun(record, pick),
+				...overrides,
+			}),
+		);
+		return { store, record, loop };
+	}
+
+	/** The reply-shaped requeue: the parked card queues again with its session saved,
+	 * so a second runTurn reaches it (the dep-held resume cases queue the same way). */
+	async function requeue(store: ProjectStore, id: string): Promise<void> {
+		await store.updateTask(id, {
+			sessionId: "sess-1",
+			state: "queued",
+			queuedAt: Date.now(),
+		});
+		saveSession(store, "sess-1");
+	}
+
+	test("a needs_you outcome with resumeAfter stores the column", async () => {
+		const { store, loop } = await resumeCase(() => ({
+			status: "needs_you",
+			summary: "holding",
+			resumeAfter: new Date(Date.now() - 1000).toISOString(),
+		}));
+		const task = await store.createTask("work please");
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		// The agent's own reason stays: a valid wait parks without a refusal.
+		expect(after.needsReason).toBe("holding");
+		expect(typeof after.resumeAfter).toBe("number");
+		expect(after.resumeWhenDone).toBeNull();
+	});
+
+	test("a needs_you outcome with resumeWhenDone stores the id", async () => {
+		let depId = "";
+		const { store, loop } = await resumeCase(() => ({
+			status: "needs_you",
+			summary: "holding",
+			resumeWhenDone: depId,
+		}));
+		const dep = await store.createTask("the blocker");
+		depId = dep.id;
+		const task = await store.createTask("work please");
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.resumeWhenDone).toBe(dep.id);
+		expect(after.resumeAfter).toBeNull();
+	});
+
+	test("an invalid resumeAfter parks needs_you naming it, columns stay null", async () => {
+		let reported = "2026-12-01T20:00";
+		const { store, loop } = await resumeCase(() => ({
+			status: "needs_you",
+			summary: "holding",
+			resumeAfter: reported,
+		}));
+		const task = await store.createTask("work please");
+
+		await loop.runTurn(store.name, task.id);
+
+		// A zoneless date-time: the worker's zone is not the board's.
+		const parked = (await store.getTask(task.id))!;
+		expect(parked.state).toBe("needs_you");
+		expect(parked.needsReason).toContain("resumeAfter");
+		expect(parked.needsReason).toContain("not a valid ISO time");
+		expect(parked.needsReason).toContain('got "2026-12-01T20:00"');
+		expect(parked.resumeAfter).toBeNull();
+		expect(parked.resumeWhenDone).toBeNull();
+
+		await requeue(store, task.id);
+		reported = "not-a-date";
+		await loop.runTurn(store.name, task.id);
+
+		const second = (await store.getTask(task.id))!;
+		expect(second.state).toBe("needs_you");
+		expect(second.needsReason).toContain("resumeAfter");
+		expect(second.needsReason).toContain('got "not-a-date"');
+		expect(second.resumeAfter).toBeNull();
+		expect(second.resumeWhenDone).toBeNull();
+	});
+
+	test("a resumeAfter more than 14 days ahead parks needs_you naming the cap", async () => {
+		const { store, loop } = await resumeCase(() => ({
+			status: "needs_you",
+			summary: "holding",
+			resumeAfter: new Date(Date.now() + 15 * DAY).toISOString(),
+		}));
+		const task = await store.createTask("work please");
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("resumeAfter");
+		expect(after.needsReason).toContain("more than 14 days ahead");
+		// The refusal names the cap: 14 days ahead of the settle's clock.
+		const cap = /cap ([^)]+)\)/.exec(after.needsReason!)!;
+		expect(
+			Math.abs(Date.parse(cap[1]!) - (Date.now() + 14 * DAY)),
+		).toBeLessThan(5_000);
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+	});
+
+	test("a resumeWhenDone naming an unknown card parks needs_you naming it", async () => {
+		const { store, loop } = await resumeCase(() => ({
+			status: "needs_you",
+			summary: "holding",
+			resumeWhenDone: "NOPE-5",
+		}));
+		const task = await store.createTask("work please");
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("resumeWhenDone");
+		expect(after.needsReason).toContain("#NOPE-5");
+		expect(after.needsReason).toContain("no project NOPE");
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+	});
+
+	test("a resumeWhenDone naming the card itself parks needs_you naming self", async () => {
+		let selfId = "";
+		const { store, loop } = await resumeCase(() => ({
+			status: "needs_you",
+			summary: "holding",
+			resumeWhenDone: selfId,
+		}));
+		const task = await store.createTask("work please");
+		selfId = task.id;
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("resumeWhenDone");
+		expect(after.needsReason).toContain(`#${task.id}`);
+		expect(after.needsReason).toContain("this card itself");
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+	});
+
+	test("a ready outcome after a prior park clears the columns", async () => {
+		const park = {
+			status: "needs_you",
+			summary: "holding",
+			resumeAfter: new Date(Date.now() - 1000).toISOString(),
+		} satisfies Outcome;
+		const { store, record, loop } = await resumeCase(
+			() =>
+				record.runs.length === 1
+					? park
+					: { status: "ready", summary: "did it" },
+			// The ready turn settles like a plain ready report: merging, queued, with the
+			// chained merge turn held so the test reads the settle's own write.
+			{ holdFollowUps: true, commitsAhead: async () => 1 },
+		);
+		const task = await store.createTask("work please");
+
+		await loop.runTurn(store.name, task.id);
+		const parked = (await store.getTask(task.id))!;
+		expect(parked.state).toBe("needs_you");
+		expect(typeof parked.resumeAfter).toBe("number");
+
+		await requeue(store, task.id);
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("queued");
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+	});
+
+	test("a needs_you outcome carrying both fields parks on the resumeWhenDone refusal", async () => {
+		const { store, loop } = await resumeCase(() => ({
+			status: "needs_you",
+			summary: "holding",
+			resumeAfter: new Date(Date.now() - 1000).toISOString(),
+			resumeWhenDone: "NOPE-5",
+		}));
+		const task = await store.createTask("work please");
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		// The valid resumeAfter is not stored: any refusal refuses the whole wait.
+		expect(after.needsReason).toContain("resumeWhenDone");
+		expect(after.needsReason).toContain("#NOPE-5");
+		expect(after.needsReason).not.toContain("resumeAfter");
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+	});
+
+	test("outcome fields on a ready report store nothing", async () => {
+		const { store, loop } = await resumeCase(
+			() => ({
+				status: "ready",
+				summary: "did it",
+				resumeAfter: new Date(Date.now() - 1000).toISOString(),
+				resumeWhenDone: "NOPE-5",
+			}),
+			{ holdFollowUps: true, commitsAhead: async () => 1 },
+		);
+		const task = await store.createTask("work please");
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("queued");
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+	});
+});
+
 // OTTR-45: while a second-model check runs, the card must stay in_progress/running so the
 // schedule tick neither starts the chained merge turn nor settles a parked review early.
 describe("card state while a second-model check runs", () => {

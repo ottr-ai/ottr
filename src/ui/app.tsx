@@ -11548,6 +11548,13 @@ function DrawerWaiting(p: {
 		proposal,
 		row,
 	} = p;
+	// OTTR-1401: a card-wait resume names the awaited card's title in the drawer
+	// hint; null when the wait is a time or the board no longer lists the card.
+	const resumeCard =
+		task.resumeWhenDone === null
+			? null
+			: (lookupCardIn(cardIndex, task.resumeWhenDone, row.project) ??
+				lookupCard(cardIndex, task.resumeWhenDone));
 	return (
 		<>
 			{" "}
@@ -11578,6 +11585,24 @@ function DrawerWaiting(p: {
 							onOpenTask={onOpenTask}
 						/>
 					</div>
+				)}
+			{/* OTTR-1401: a tracked resume wait names itself on one line under the
+			    reason; the time wins over the awaited card. typeof guards undefined:
+			    a loose fixture or a stale wire row renders nothing, not a crash. */}
+			{task.state === "needs_you" && typeof task.resumeAfter === "number" && (
+				<p className="hint resume-wait">
+					Board-tracked resume: after {new Date(task.resumeAfter).toISOString()}
+				</p>
+			)}
+			{task.state === "needs_you" &&
+				typeof task.resumeAfter !== "number" &&
+				typeof task.resumeWhenDone === "string" && (
+					<p className="hint resume-wait">
+						Board-tracked resume: when #{task.resumeWhenDone}{" "}
+						{resumeCard === null
+							? "is done"
+							: `${resumeCard.sessionTitle} is done`}
+					</p>
 				)}
 			{/* A usage-limit hold's way out lives in the steer composer: name it here. An
 			    expired hold waits for a merge/dispatch slot, not for the picker. */}

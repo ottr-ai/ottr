@@ -1176,6 +1176,8 @@ describe("arch-review changed-line coverage", () => {
 			"dependsOn",
 			"prBody",
 			"followUp",
+			"resumeAfter",
+			"resumeWhenDone",
 		]);
 	});
 

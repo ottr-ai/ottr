@@ -45,6 +45,8 @@ interface ZodBuilder {
 }
 interface ReportParams {
 	status: string;
+	resumeAfter?: unknown;
+	resumeWhenDone?: unknown;
 }
 interface AskParams {
 	questions?: unknown;
@@ -862,6 +864,18 @@ export default function (pi: Pi) {
 				.optional()
 				.describe(
 					"Superseded merge turns only: the id of the follow-up card this turn filed with create_task for the gap main's flow left (create_task returns the id). A superseded report without a linked follow-up parks the card instead of closing it.",
+				),
+			resumeAfter: z
+				.string()
+				.optional()
+				.describe(
+					"needs_you only: ISO 8601 time (at most 14 days ahead) when the board should resume this parked card on its own — for example a date a park waits for. The board stores it as tracked state and queues the card with a fixed resume message when the time is over. A past time resumes at the next tick. Without it, a reason that only names a date never resumes.",
+				),
+			resumeWhenDone: z
+				.string()
+				.optional()
+				.describe(
+					"needs_you only: id of a card in this or another project whose done state releases this park. The board queues this card with a fixed resume message when that card reaches done or is cancelled. A card already done or cancelled when the park lands queues at the next tick.",
 				),
 		}),
 		loadMode: "essential",

@@ -270,6 +270,8 @@ function task(p: Partial<Task> = {}): Task {
 		holdAttempts: 0,
 		holdSetAt: null,
 		holdRole: null,
+		resumeAfter: p.resumeAfter ?? null,
+		resumeWhenDone: p.resumeWhenDone ?? null,
 		doneAt: null,
 		cancelledAt: null,
 		commits: null,

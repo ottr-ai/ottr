@@ -710,6 +710,53 @@ export function depMissReason(id: string, miss: DepMiss, own: string): string {
 	}
 }
 
+/** OTTR-1401: the farthest ahead a needs_you park's resumeAfter may sit (docs/specs/resume-waits.md). */
+export const RESUME_AFTER_CAP_MS = 14 * 24 * 60 * 60 * 1000;
+
+/** The ISO 8601 shapes report_outcome's resumeAfter accepts: a plain date or a date-time
+ * with an explicit zone (`Z` or `±HH:MM`). A zoneless date-time is refused: the worker's
+ * zone is not the board's. */
+const RESUME_AFTER_RE =
+	/^\d{4}-\d{2}-\d{2}([Tt]\d{2}:\d{2}(:\d{2}(\.\d+)?)?([Zz]|[+-]\d{2}:\d{2}))?$/;
+
+/** Validates one report_outcome resumeAfter against `now` (pure, docs/specs/resume-waits.md):
+ * `at` is the epoch ms (a date-only value parses as UTC midnight), `invalid` names a value
+ * outside the accepted shapes or one Date.parse cannot read, `distant` a time more than the
+ * cap ahead. A past or present time is valid and resumes at the next tick. */
+export function parseResumeAfter(
+	value: string,
+	now: number,
+): { ok: true; at: number } | { ok: false; why: "invalid" | "distant" } {
+	if (!RESUME_AFTER_RE.test(value)) return { ok: false, why: "invalid" };
+	const at = Date.parse(value);
+	if (!Number.isFinite(at)) return { ok: false, why: "invalid" };
+	if (at > now + RESUME_AFTER_CAP_MS) return { ok: false, why: "distant" };
+	return { ok: true, at };
+}
+
+/** The needs_you reason a settle block shows for a report_outcome resumeWhenDone id that
+ * names no card — the depMissReason wording with the resume field (OTTR-1401). `own`
+ * decides "this project" vs naming the foreign project. */
+export function resumeWhenMissReason(
+	id: string,
+	miss: DepMiss,
+	own: string,
+): string {
+	const tail = "Reply to continue, or cancel the card.";
+	switch (miss.why) {
+		case "project":
+			return `report_outcome's resumeWhenDone names #${id}, but no project ${miss.prefix} exists on the board. ${tail}`;
+		case "ambiguous":
+			return `report_outcome's resumeWhenDone names #${id}, but more than one project uses the ${miss.prefix} id handle (${miss.projects.join(", ")}). ${tail}`;
+		case "task":
+			return miss.project === own
+				? `report_outcome's resumeWhenDone names #${id}, which is not a card in this project. ${tail}`
+				: `report_outcome's resumeWhenDone names #${id}, which is not a card in project ${miss.project}. ${tail}`;
+		default:
+			return `report_outcome's resumeWhenDone names #${id}, which is not a card in this project. ${tail}`;
+	}
+}
+
 /** The first report_outcome dependsOn id the settle block must reject — the card itself,
  * or an id naming no card across the board — with its needs_you reason; null records the
  * ids and holds (OTTR-708). */

@@ -206,11 +206,15 @@ import {
 	nextWorkBlockerId,
 	openWorkBlockers,
 	parseCheckVerdicts,
+	parseResumeAfter,
 	parseWorkCheck,
 	pendingSandboxLead,
 	pickLowPriority,
 	pickRunnable,
+	RESUME_AFTER_CAP_MS,
 	repeatedBugClasses,
+	resolveDep,
+	resumeWhenMissReason,
 	reviewFindings,
 	selectFindings,
 	UNCHECKED_FINDINGS_HOLD,
@@ -1710,6 +1714,10 @@ export function replyPatch(
 		holdUntil: null,
 		queuedAt: Date.now(),
 		needsReason: null,
+		// OTTR-1401: the tracked resume wait is spent: any queued transition clears it
+		// (docs/specs/resume-waits.md).
+		resumeAfter: null,
+		resumeWhenDone: null,
 		asked: null, // the answer to a "?" ask is queued; the badge goes back to plain needs-you flow
 	};
 }
@@ -2123,6 +2131,10 @@ type TurnSettle = {
 	holdReason: string | null;
 	/** OTTR-766: a merge-hold park deferred until the work check passed (planMergeHolds). */
 	holdPark: Next | null;
+	/** OTTR-1401 (docs/specs/resume-waits.md): the tracked resume wait this settle stores.
+	 * Both keys always present; null when the park carries no wait — every settle write
+	 * carries both columns, so a leave-from-park clears the spent wait. */
+	resumeWait: { resumeAfter: number | null; resumeWhenDone: string | null };
 	/** The exact commit the last successful target-ref operation applies. */
 	mainTip: string | null;
 	/** The post-merge check's diff base (docs/specs/server-run-gates.md), read once
@@ -7809,6 +7821,7 @@ export function createTurnLoop(
 			keptFiles: undefined,
 			holdReason: null,
 			holdPark: null,
+			resumeWait: { resumeAfter: null, resumeWhenDone: null },
 			mainTip: null,
 			postMergeBase: null,
 			workCard: false,
@@ -10639,6 +10652,7 @@ export function createTurnLoop(
 			settled.needsReason?.startsWith(MODEL_RESTORE) === true;
 		settled = await settleSteered(st, settled, restoreRetry);
 		settled = await settleReportedDeps(st, settled);
+		settled = await settleResumeWait(st, settled);
 		settled = await parkCardKind(st, settled);
 		return settled;
 	}
@@ -10858,6 +10872,71 @@ export function createTurnLoop(
 			pendingPrompt: DEP_HELD_PROMPT,
 			pendingBy: "supervisor",
 		};
+	}
+
+	/** OTTR-1401 (docs/specs/resume-waits.md): a plain needs_you park may carry a tracked
+	 * resume wait — a time (`resumeAfter`) or a card id (`resumeWhenDone`) — that the
+	 * supervisor's pass requeues on. The settle validates both fields here: a refusal parks
+	 * needs_you on the reason (the agent's own reason is replaced, the columns store nulls,
+	 * no log line, like parkBadDep), a valid pair lands on st.resumeWait for the settle
+	 * write, and every other settle carries nulls. An outstanding ask stays allowed: the
+	 * fields honor a plain park, ask or not. */
+	async function settleResumeWait(st: TurnSettle, next: Next): Promise<Next> {
+		const outcome = st.result.outcome;
+		if (outcome?.status !== "needs_you" || next.state !== "needs_you") {
+			st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
+			return next;
+		}
+		if (
+			outcome.resumeAfter === undefined &&
+			outcome.resumeWhenDone === undefined
+		) {
+			st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
+			return next;
+		}
+		// planSettleWrite stamps st.now after this chain, so the settle's clock here is
+		// the real time; the cap and its refusal text read it, not the unset field.
+		const now = Date.now();
+		let resumeAfter: number | null = null;
+		if (outcome.resumeAfter !== undefined) {
+			const parsed = parseResumeAfter(outcome.resumeAfter, now);
+			if (!parsed.ok) {
+				st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
+				return parkBadDep(
+					next,
+					parsed.why === "invalid"
+						? `report_outcome's resumeAfter is not a valid ISO time (got "${outcome.resumeAfter.slice(0, 100)}"). Reply to continue, or cancel the card.`
+						: `report_outcome's resumeAfter is more than 14 days ahead (cap ${new Date(now + RESUME_AFTER_CAP_MS).toISOString()}). Reply to continue, or cancel the card.`,
+				);
+			}
+			resumeAfter = parsed.at;
+		}
+		let resumeWhenDone: string | null = null;
+		if (outcome.resumeWhenDone !== undefined) {
+			if (outcome.resumeWhenDone === st.id) {
+				st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
+				return parkBadDep(
+					next,
+					`report_outcome's resumeWhenDone names #${outcome.resumeWhenDone}, which is this card itself. Reply to continue, or cancel the card.`,
+				);
+			}
+			// The same cross-project resolution as settleReportedDeps (OTTR-708): the own
+			// store's cards first, then the PREFIX-n handle across the board. A target
+			// already done or cancelled is valid: the pass queues at the next tick.
+			const depProjects = await turnDepProjects();
+			const ownDep = await depProjectOf(st.store);
+			const r = resolveDep(outcome.resumeWhenDone, depProjects, ownDep);
+			if (!("task" in r)) {
+				st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
+				return parkBadDep(
+					next,
+					resumeWhenMissReason(outcome.resumeWhenDone, r, ownDep.name),
+				);
+			}
+			resumeWhenDone = outcome.resumeWhenDone;
+		}
+		st.resumeWait = { resumeAfter, resumeWhenDone };
+		return next;
 	}
 
 	/** Review cards never integrate: committing fails the review, and a release publishes via
@@ -12372,6 +12451,9 @@ export function createTurnLoop(
 						holdSetAt: st.now,
 					}
 				: { holdAttempts: 0 }),
+			// OTTR-1401: every settle carries both resume columns explicitly — a park
+			// without a wait stores nulls, a leave-from-park clears the spent wait.
+			...st.resumeWait,
 		};
 	}
 
@@ -14256,6 +14338,9 @@ export function createTurnLoop(
 					queuedAt: final.state === "queued" ? Date.now() : undefined,
 					// On a plain check settle these ride as the no-op they always were.
 					...holdParkColumns(st),
+					// OTTR-1401: the deferred write carries both resume columns too, so a
+					// park that lands after the check stores (or clears) the wait.
+					...st.resumeWait,
 				});
 		});
 	}

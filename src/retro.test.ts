@@ -86,6 +86,8 @@ function retroTask(p: Partial<Task> = {}): Task {
 		holdAttempts: 0,
 		holdSetAt: null,
 		holdRole: null,
+		resumeAfter: p.resumeAfter ?? null,
+		resumeWhenDone: p.resumeWhenDone ?? null,
 		doneAt: 1,
 		cancelledAt: null,
 		commits: null,

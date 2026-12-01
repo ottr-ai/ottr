@@ -25,6 +25,9 @@ export type Card = {
 	asked?: Asked[] | null;
 	dependsOn?: string[];
 	holdUntil?: number | null;
+	/** Tracked resume wait a needs_you park carries (docs/specs/resume-waits.md). */
+	resumeAfter?: number | null;
+	resumeWhenDone?: string | null;
 	cancelledAt?: number | null;
 	followUpOf?: string | null;
 	createdAt?: number;
@@ -181,10 +184,20 @@ function needsYouVerdict(c: Card, r: string): Verdict {
 	if ((c.asked?.length ?? 0) > 0) return { verdict: "question", note: "" };
 	if (APPROVAL.some((re) => re.test(r)))
 		return { verdict: "decision", note: "" };
+	if (typeof c.resumeAfter === "number")
+		return {
+			verdict: "waits",
+			note: `resumes after ${new Date(c.resumeAfter).toISOString()}`,
+		};
+	if (typeof c.resumeWhenDone === "string" && c.resumeWhenDone !== "")
+		return {
+			verdict: "waits",
+			note: `resumes when #${c.resumeWhenDone} is done`,
+		};
 	if (WAITS.some((re) => re.test(r)))
 		return {
 			verdict: "waits",
-			note: "resumes on the condition in its reason",
+			note: "reason names a resume condition; no tracked auto-resume",
 		};
 	return {
 		verdict: "stuck",

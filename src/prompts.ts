@@ -80,6 +80,7 @@ ${RENAME}
 Call rename with a 3-8 word title before your first report_outcome.
 ${NO_DESTRUCTION}
 Before you finish, call report_outcome: ${WORK_OUTCOMES}.
+A needs_you park may carry resumeAfter (ISO 8601 time, at most 14 days ahead) or resumeWhenDone (a card id): the board tracks the wait and queues the card itself when the time is over or that card is done.
 In a question, link a file change instead of quoting it: a markdown link whose href starts with \`diff:\` names the files, for example \`[the diff](diff:src/prompts.ts)\`.
 If this task adds or changes visible UI — or you are answering a question where a screenshot is the proof — capture it, save it in the worktree, and pass its path (or paths) in report_outcome's shots field.
 When the turn changed visible UI and saved screenshots for it, run the blind visual check before you commit: spawn a fresh subagent whose only input is those screenshots' file paths — never the diff, the code, DESIGN.md or the task text — and have it report what looks broken or off (layout, spacing, contrast, cut-off text, wrong state). Fix what it finds, or say in the report details why the shot is correct as intended.
@@ -158,6 +159,20 @@ export function depResumePrompt(o: {
 		.map((d) => `- #${d.id} ${d.title}: ${d.done ? "done" : "cancelled"}`)
 		.join("\n");
 	return `The cards this turn waited for have finished:\n${list}\nContinue the task and report the outcome as usual.`;
+}
+
+/** The fixed prompts a supervisor resume pass queues a parked card with (docs/specs/resume-waits.md).
+ * Supervisor-authored, like DEP_HELD_PROMPT. */
+export function resumeAfterPrompt(iso: string): string {
+	return `Continue this task: its resume time (${iso}) is over. Continue and report the outcome as usual.`;
+}
+
+export function resumeDonePrompt(id: string, title: string): string {
+	return `The card this turn waited for is done: #${id} ${title}. Continue the task and report the outcome as usual.`;
+}
+
+export function resumeCancelledPrompt(id: string, title: string): string {
+	return `The card this turn waited for was cancelled: #${id} ${title}. Continue the task and report the outcome as usual.`;
 }
 
 export function replyPrompt(o: {

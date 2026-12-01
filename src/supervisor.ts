@@ -19,7 +19,14 @@ import {
 	runProductionProbe,
 	sameCheckout,
 } from "./productionProbe.ts";
-import { followUpPrompt, handoffMarkdown, retroPrompt } from "./prompts.ts";
+import {
+	followUpPrompt,
+	handoffMarkdown,
+	resumeAfterPrompt,
+	resumeCancelledPrompt,
+	resumeDonePrompt,
+	retroPrompt,
+} from "./prompts.ts";
 import {
 	dependabotCannotRebase,
 	listPrComments,
@@ -33,7 +40,14 @@ import {
 	type RetroFacts,
 } from "./retro.ts";
 import { classify } from "./runner.ts";
-import { isRetro, isReview, liveCard } from "./scheduler.ts";
+import {
+	depProjectOf,
+	depProjectsOf,
+	findDep,
+	isRetro,
+	isReview,
+	liveCard,
+} from "./scheduler.ts";
 import { readTranscript } from "./session.ts";
 import {
 	busyDescendant,
@@ -56,6 +70,7 @@ import {
 	isKeptReason,
 	parseReleaseVersion,
 	queuedReply,
+	replyPatch,
 } from "./turn.ts";
 import type { LayoutDrift } from "./turnUid.ts";
 import type {
@@ -1406,6 +1421,76 @@ export function createSupervisor(
 		// below must not overwrite it.
 		if (await wentStale(e.store, t)) return;
 		await applyReclassify(e, t, stale.cand.target, next, stale.last);
+	}
+
+	/** Tracked resume waits on a parked card (docs/specs/resume-waits.md): a needs_you
+	 * park with resumeAfter or resumeWhenDone queues itself when its condition is met,
+	 * with a fixed supervisor prompt. Cards without a column return before any read, so
+	 * a board without tracked waits writes nothing and reads nothing cross-project. */
+	async function resumeWaitPass(
+		e: SupervisorEntry,
+		t: ListedTask,
+	): Promise<void> {
+		if (t.state !== "needs_you" || t.cancelledAt !== null) return;
+		if (t.resumeAfter === null && t.resumeWhenDone === null) return;
+		// First satisfied condition wins: the time trigger runs before the card trigger.
+		if (t.resumeAfter !== null && t.resumeAfter <= ops.now()) {
+			await resumeWait(
+				e,
+				t,
+				resumeAfterPrompt(new Date(t.resumeAfter).toISOString()),
+				"supervisor: resume time over — resumed",
+			);
+			return;
+		}
+		const id = t.resumeWhenDone;
+		if (id === null) return;
+		const dep = await resumeDepTarget(e, id);
+		// A vanished target counts as satisfied (like waitingOn); the id stands in for
+		// the title the prompt would quote.
+		if (dep === null || dep.stage === "done") {
+			await resumeWait(
+				e,
+				t,
+				resumeDonePrompt(id, dep?.title ?? id),
+				`supervisor: resumed — awaited card #${id} done`,
+			);
+			return;
+		}
+		if (dep.cancelledAt !== null)
+			await resumeWait(
+				e,
+				t,
+				resumeCancelledPrompt(id, dep.title),
+				`supervisor: resumed — awaited card #${id} was cancelled`,
+			);
+	}
+
+	/** The resumeWhenDone target: the own store first, then a `PREFIX-n` id across the
+	 * board's projects through the dependsOn resolver. Null when no project has the id;
+	 * the cross-project read runs only after an own miss. */
+	async function resumeDepTarget(e: SupervisorEntry, id: string) {
+		const own = await e.store.getTask(id);
+		if (own !== null) return own;
+		const [depProjects, ownDep] = await Promise.all([
+			depProjectsOf(projects.values()),
+			depProjectOf(e.store),
+		]);
+		return findDep(id, depProjects, ownDep);
+	}
+
+	/** The shared resume write: queue the card with the fixed prompt (replyPatch also
+	 * spends an outstanding ask); log and schedule only when the write really landed. */
+	async function resumeWait(
+		e: SupervisorEntry,
+		t: ListedTask,
+		message: string,
+		logLine: string,
+	): Promise<void> {
+		if (!(await applyTask(e, t, replyPatch(t, message, [], "supervisor"))))
+			return;
+		await ops.appendLog(e.store, t.id, logLine);
+		await ops.schedule();
 	}
 
 	/**
@@ -4403,6 +4488,7 @@ export function createSupervisor(
 		for (const t of tasks) {
 			await cleanupPass(e, t);
 			await reclassifyPass(e, t);
+			await resumeWaitPass(e, t);
 			await hygienePass(e, t);
 			await staleTurnPass(e, t);
 			await ciPass(e, t);

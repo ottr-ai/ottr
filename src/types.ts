@@ -250,6 +250,10 @@ export interface Outcome {
 	prBody?: string;
 	/** Superseded merge turns only: the id of the follow-up card this turn filed with create_task for the gap main's flow left. A superseded report without a linked follow-up parks instead of closing. */
 	followUp?: string;
+	/** needs_you only: ISO 8601 time (at most 14 days ahead); the board queues the parked card itself when the time is over. */
+	resumeAfter?: string;
+	/** needs_you only: id of a card in this or another project whose done state releases the park; a target already done or cancelled queues at the next tick. */
+	resumeWhenDone?: string;
 }
 
 /** Repo facts for the onboarding fork panel; built by forkSummary (src/forks.ts). */
@@ -767,6 +771,10 @@ export interface Task {
 	 * selector, a check role, or "plan". The quota refresh releases the hold early when that
 	 * key's fallback chain has quota on another provider. Null for legacy and rate-limit holds. */
 	holdRole: string | null;
+	/** Tracked resume time (epoch ms) the board queues this parked card for; null = none. docs/specs/resume-waits.md */
+	resumeAfter: number | null;
+	/** Tracked card id whose done state releases this park; null = none. */
+	resumeWhenDone: string | null;
 	/** Manual triage rank; null = unrated. Overview triage sorts P0 first, unrated last. */
 	priority: Priority | null;
 	/** Close-candidate nomination: the reason this card is a duplicate, superseded, or drifted; null = not nominated. */

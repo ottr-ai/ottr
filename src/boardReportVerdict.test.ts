@@ -57,3 +57,37 @@ describe("verdict waitsValidation", () => {
 		});
 	});
 });
+
+describe("verdict tracked resume waits", () => {
+	test("a resumeAfter park reads its resume time, over a legacy resume reason", () => {
+		expect(
+			verdict(
+				card({
+					state: "needs_you",
+					needsReason: "Please resume this card after 2026-12-24T00:00:00Z.",
+					resumeAfter: 86_400_000,
+				}),
+				facts,
+			),
+		).toEqual({
+			verdict: "waits",
+			note: "resumes after 1970-01-02T00:00:00.000Z",
+		});
+	});
+
+	test("a resumeWhenDone park reads the awaited card id", () => {
+		expect(
+			verdict(
+				card({
+					state: "needs_you",
+					needsReason: "Please resume this card when OTTR-1401 is done.",
+					resumeWhenDone: "X-1",
+				}),
+				facts,
+			),
+		).toEqual({
+			verdict: "waits",
+			note: "resumes when #X-1 is done",
+		});
+	});
+});

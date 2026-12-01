@@ -1246,6 +1246,8 @@ describe("handoffMarkdown research report", () => {
 		holdAttempts: 0,
 		holdSetAt: null,
 		holdRole: null,
+		resumeAfter: null,
+		resumeWhenDone: null,
 		pendingBy: null,
 		pushRetries: 0,
 		findingsCheckedAt: null,

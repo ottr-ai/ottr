@@ -12287,6 +12287,54 @@ describe("Drawer proposal decision panel", () => {
 		expect(html).toContain("action required");
 	});
 
+	test("a tracked resume wait names its time or card on one hint line", () => {
+		// The time wait renders the ISO instant; a card wait renders the id.
+		const time = cardFixture({
+			...drawerFields,
+			stage: "todo",
+			state: "needs_you",
+			needsReason: "parked for the quiet window",
+			resumeAfter: 1_700_000_000_000,
+		});
+		const html = renderToStaticMarkup(<Drawer {...base} task={time} />);
+		expect(html).toContain('class="hint resume-wait"');
+		expect(html).toContain(
+			`after ${new Date(1_700_000_000_000).toISOString()}`,
+		);
+		// The time wins: both fields set renders exactly one line.
+		const both = cardFixture({
+			...drawerFields,
+			stage: "todo",
+			state: "needs_you",
+			needsReason: "parked on a card",
+			resumeAfter: 1_700_000_000_000,
+			resumeWhenDone: "LUME-7",
+		});
+		const bothHtml = renderToStaticMarkup(<Drawer {...base} task={both} />);
+		expect(bothHtml).toContain("after 2023-11-14T22:13:20.000Z");
+		expect(bothHtml).not.toContain("when #LUME-7");
+		// The card wait alone names the id.
+		const card = cardFixture({
+			...drawerFields,
+			stage: "todo",
+			state: "needs_you",
+			needsReason: "parked on a card",
+			resumeWhenDone: "LUME-7",
+		});
+		const cardHtml = renderToStaticMarkup(<Drawer {...base} task={card} />);
+		expect(cardHtml).toContain('class="hint resume-wait"');
+		expect(cardHtml).toContain("when #LUME-7");
+		// No tracked wait, no hint line.
+		const plain = cardFixture({
+			...drawerFields,
+			stage: "todo",
+			state: "needs_you",
+			needsReason: "hit a blocker",
+		});
+		const plainHtml = renderToStaticMarkup(<Drawer {...base} task={plain} />);
+		expect(plainHtml).not.toContain("resume-wait");
+	});
+
 	test("a proposal drawer reads as not started: grey head word, the lineage arrow, no alarm", () => {
 		const task = cardFixture({
 			...drawerFields,

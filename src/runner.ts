@@ -1048,7 +1048,9 @@ function isOutcome(v: unknown): v is Outcome {
 			(Array.isArray(o.dependsOn) &&
 				o.dependsOn.every((d: unknown) => typeof d === "string"))) &&
 		(o.prBody === undefined || typeof o.prBody === "string") &&
-		(o.followUp === undefined || typeof o.followUp === "string")
+		(o.followUp === undefined || typeof o.followUp === "string") &&
+		(o.resumeAfter === undefined || typeof o.resumeAfter === "string") &&
+		(o.resumeWhenDone === undefined || typeof o.resumeWhenDone === "string")
 	);
 }
 

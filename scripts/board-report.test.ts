@@ -143,7 +143,7 @@ describe("verdict", () => {
 			F,
 		);
 		expect(v.verdict).toBe("waits");
-		expect(v.note).toContain("resumes on the condition");
+		expect(v.note).toContain("no tracked auto-resume");
 	});
 
 	test("needs_you with a resume-when reason waits by design", () => {
@@ -156,7 +156,7 @@ describe("verdict", () => {
 			F,
 		);
 		expect(v.verdict).toBe("waits");
-		expect(v.note).toContain("resumes on the condition");
+		expect(v.note).toContain("no tracked auto-resume");
 	});
 
 	test("needs_you with a re-run-after reason waits by design", () => {

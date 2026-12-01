@@ -372,6 +372,13 @@ export const projectMigrations: readonly PostgresMigration[] = [
 	async (db) => {
 		await db.exec("ALTER TABLE turns ADD COLUMN usage_reset_at bigint");
 	},
+	// OTTR-1401 (docs/specs/resume-waits.md): the tracked resume wait a needs_you park
+	// carries. Same additive convergence as the SQLite ProjectStore.addColumn path; null
+	// for every older row.
+	async (db) => {
+		await db.exec("ALTER TABLE tasks ADD COLUMN resume_after bigint");
+		await db.exec("ALTER TABLE tasks ADD COLUMN resume_when_done text");
+	},
 ];
 
 /** One legacy backlog lead row's convergence write (OTTR-1252): the waiting

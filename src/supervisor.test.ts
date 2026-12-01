@@ -14,7 +14,13 @@ import type { HostFaultReport } from "./hostFaults.ts";
 import type { MainFinding, MainOp } from "./mainCheckout.ts";
 import { mainCheckoutOps } from "./mainCheckoutOps.ts";
 import { liveImageHolds } from "./productionProbe.ts";
-import { ARCH_REVIEW_MARKER, RULES_INTERVIEW_MARKER } from "./prompts.ts";
+import {
+	ARCH_REVIEW_MARKER,
+	RULES_INTERVIEW_MARKER,
+	resumeAfterPrompt,
+	resumeCancelledPrompt,
+	resumeDonePrompt,
+} from "./prompts.ts";
 import { classify } from "./runner.ts";
 import { mergeHold, pickRunnable } from "./scheduler.ts";
 import {
@@ -1849,6 +1855,244 @@ describe("auto-tend", () => {
 		expect(
 			tendFamily("Cancel kept the worktree: uncommitted changes."),
 		).toBeNull();
+	});
+});
+
+// ---- resumeWaitPass (tracked resume waits) ----------------------------------
+
+describe("resumeWaitPass (tracked resume waits)", () => {
+	/** An empty store plus one needs_you card carrying the given tracked columns. */
+	async function parkedCard(
+		name: string,
+		p: {
+			needsReason?: string;
+			resumeAfter?: number | null;
+			resumeWhenDone?: string | null;
+		} = {},
+	) {
+		const dir = join(root, name);
+		mkdirSync(dir, { recursive: true });
+		const store = await ProjectStore.open(dir);
+		const t = await store.createTask("w");
+		await store.updateTask(t.id, {
+			state: "needs_you",
+			needsReason: p.needsReason ?? "Parked on a tracked wait.",
+			resumeAfter: p.resumeAfter ?? null,
+			resumeWhenDone: p.resumeWhenDone ?? null,
+		});
+		return { store, t };
+	}
+
+	test("a past resumeAfter queues the card at the tick", async () => {
+		const ops = fakeOps();
+		const resumeAt = ops.time - 1000;
+		const { store, t } = await parkedCard("rw-past", {
+			needsReason: `Please resume this card after ${new Date(resumeAt).toISOString()}.`,
+			resumeAfter: resumeAt,
+		});
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("queued");
+		expect(after.pendingPrompt).toBe(
+			resumeAfterPrompt(new Date(resumeAt).toISOString()),
+		);
+		expect(after.pendingBy).toBe("supervisor");
+		expect(after.needsReason).toBeNull();
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+		expect(ops.calls.scheduled).toBe(1);
+		const log = await Bun.file(await store.logPath(t.id)).text();
+		expect(log).toContain("supervisor: resume time over — resumed");
+		await store.close();
+	});
+
+	test("a future resumeAfter waits, then queues once the time is over", async () => {
+		const { store, t } = await parkedCard("rw-future", {
+			resumeAfter: 1_060_000,
+		});
+		const ops = fakeOps();
+		await tickProj(store, ops);
+		let after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.pendingPrompt).toBeNull();
+		expect(ops.calls.scheduled).toBe(0);
+
+		ops.time = 1_060_001;
+		await tickProj(store, ops);
+		after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("queued");
+		expect(after.pendingPrompt).toBe(
+			resumeAfterPrompt(new Date(1_060_000).toISOString()),
+		);
+		expect(ops.calls.scheduled).toBe(1);
+		await store.close();
+	});
+
+	test("resumeWhenDone queues when the awaited card reaches done", async () => {
+		const { store } = await parkedCard("rw-dep-done");
+		const dep = await store.createTask("dep work");
+		const t = await store.createTask("w");
+		await store.updateTask(t.id, {
+			state: "needs_you",
+			needsReason: "Parked on a tracked wait.",
+			resumeWhenDone: dep.id,
+		});
+		const ops = fakeOps();
+		await tickProj(store, ops);
+		expect((await store.getTask(t.id))!.state).toBe("needs_you");
+
+		await store.updateTask(dep.id, { stage: "done" });
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("queued");
+		expect(after.pendingPrompt).toBe(resumeDonePrompt(dep.id, dep.title));
+		expect(ops.calls.scheduled).toBe(1);
+		const log = await Bun.file(await store.logPath(t.id)).text();
+		expect(log).toContain(`supervisor: resumed — awaited card #${dep.id} done`);
+		await store.close();
+	});
+
+	test("a target already done at park time queues at the next tick", async () => {
+		const { store } = await parkedCard("rw-dep-done-park");
+		const dep = await store.createTask("dep work");
+		await store.updateTask(dep.id, { stage: "done" });
+		const t = await store.createTask("w");
+		await store.updateTask(t.id, {
+			state: "needs_you",
+			needsReason: "Parked on a tracked wait.",
+			resumeWhenDone: dep.id,
+		});
+		const ops = fakeOps();
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("queued");
+		expect(after.pendingPrompt).toBe(resumeDonePrompt(dep.id, dep.title));
+		expect(ops.calls.scheduled).toBe(1);
+		await store.close();
+	});
+
+	test("a cancelled target queues the card; a cancelled waiting card is left alone", async () => {
+		const { store } = await parkedCard("rw-dep-cancel");
+		const dep = await store.createTask("dep work");
+		await store.updateTask(dep.id, { cancelledAt: 123 });
+		const t = await store.createTask("w");
+		await store.updateTask(t.id, {
+			state: "needs_you",
+			needsReason: "Parked on a tracked wait.",
+			resumeWhenDone: dep.id,
+		});
+		const ops = fakeOps();
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("queued");
+		expect(after.pendingPrompt).toBe(resumeCancelledPrompt(dep.id, dep.title));
+		const log = await Bun.file(await store.logPath(t.id)).text();
+		expect(log).toContain(
+			`supervisor: resumed — awaited card #${dep.id} was cancelled`,
+		);
+		await store.close();
+
+		// The time already fired here: only the cancellation keeps the pass off the card.
+		const { store: s2, t: t2 } = await parkedCard("rw-cancelled-wait", {
+			resumeAfter: 999_000,
+		});
+		await s2.updateTask(t2.id, { cancelledAt: 123 });
+		const ops2 = fakeOps();
+		await tickProj(s2, ops2);
+		const left = (await s2.getTask(t2.id))!;
+		expect(left.state).toBe("needs_you");
+		expect(left.resumeAfter).toBe(999_000);
+		expect(left.pendingPrompt).toBeNull();
+		expect(ops2.calls.scheduled).toBe(0);
+		await s2.close();
+	});
+
+	test("an open target keeps the park", async () => {
+		const { store } = await parkedCard("rw-dep-open");
+		const dep = await store.createTask("dep work");
+		const t = await store.createTask("w");
+		await store.updateTask(t.id, {
+			state: "needs_you",
+			needsReason: "Parked on a tracked wait.",
+			resumeWhenDone: dep.id,
+		});
+		const ops = fakeOps();
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.resumeWhenDone).toBe(dep.id);
+		expect(after.pendingPrompt).toBeNull();
+		expect(ops.calls.scheduled).toBe(0);
+		await store.close();
+	});
+
+	test("a reason that only names a date never resumes", async () => {
+		const { store, t } = await parkedCard("rw-text-only", {
+			needsReason: "Please resume this card after 2026-11-30T20:00:00Z.",
+		});
+		const ops = fakeOps();
+		// Well past the quoted date: the reason text is never parsed, the park holds.
+		ops.time = Date.parse("2026-12-01T00:00:00Z");
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.resumeAfter).toBeNull();
+		expect(after.pendingPrompt).toBeNull();
+		expect(ops.calls.scheduled).toBe(0);
+		await store.close();
+	});
+
+	test("a queued card with a stale resumeAfter is untouched", async () => {
+		const { store, t } = await parkedCard("rw-queued-stale", {
+			resumeAfter: 999_000,
+		});
+		await store.updateTask(t.id, { state: "queued", queuedAt: 1_000_000 });
+		const ops = fakeOps();
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("queued");
+		expect(after.resumeAfter).toBe(999_000);
+		expect(after.pendingPrompt).toBeNull();
+		expect(ops.calls.scheduled).toBe(0);
+		await store.close();
+	});
+
+	// The tick helper runs every project in the map, so a second entry gives the
+	// cross-project resolver a real second store (own store miss, then PREFIX-n).
+	test("a resumeWhenDone id of another project's board resolves and resumes", async () => {
+		const dir = join(root, "rw-cross");
+		mkdirSync(dir, { recursive: true });
+		const store = await ProjectStore.open(dir);
+		const otherDir = join(root, "rw-cross-other");
+		mkdirSync(otherDir, { recursive: true });
+		const otherStore = await ProjectStore.open(otherDir);
+		// A distinct id handle: both folders would otherwise derive the same RWCR
+		// prefix, and the own-store hit (a same-numbered card here) would win by
+		// the resolver's own-first rule.
+		await otherStore.setSettings({ taskIdPrefix: "over" });
+		const dep = await otherStore.createTask("dep work over there");
+		// The release condition: the foreign card is done, so the park releases.
+		await otherStore.updateTask(dep.id, { stage: "done" });
+		const t = await store.createTask("w");
+		await store.updateTask(t.id, {
+			state: "needs_you",
+			needsReason: "Parked on a tracked wait.",
+			resumeWhenDone: dep.id,
+		});
+		const ops = fakeOps();
+		await tick(
+			new Map([
+				["proj", entry(store)],
+				["other", entry(otherStore, { name: "other" })],
+			]),
+			ops,
+		);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("queued");
+		expect(after.pendingPrompt).toBe(resumeDonePrompt(dep.id, dep.title));
+		expect(after.resumeWhenDone).toBeNull();
+		await store.close();
+		await otherStore.close();
 	});
 });
 

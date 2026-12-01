@@ -453,6 +453,8 @@ interface TaskRow {
 	hold_attempts: number;
 	hold_set_at: number | null;
 	hold_role: string | null;
+	resume_after: number | null;
+	resume_when_done: string | null;
 	proposal_summary: string | null;
 	production_check: string | null;
 	production_check_state: string | null;
@@ -800,6 +802,8 @@ function toListedTask(
 		holdAttempts: r.hold_attempts,
 		holdSetAt: r.hold_set_at,
 		holdRole: r.hold_role,
+		resumeAfter: r.resume_after,
+		resumeWhenDone: r.resume_when_done,
 		proposalSummary: parseProposalSummary(r.proposal_summary),
 		retroBatch: parseRetroBatch(r.retro_batch),
 		findingsCheckedAt: r.findings_checked_at,
@@ -1366,6 +1370,8 @@ const TASK_COLUMNS: Record<keyof TaskPatch, string> = {
 	holdAttempts: "hold_attempts",
 	holdSetAt: "hold_set_at",
 	holdRole: "hold_role",
+	resumeAfter: "resume_after",
+	resumeWhenDone: "resume_when_done",
 	proposalSummary: "proposal_summary",
 	retroBatch: "retro_batch",
 	findingsCheckedAt: "findings_checked_at",
@@ -2852,6 +2858,22 @@ export class ProjectStore {
 					cols,
 					"hold_role",
 					"ALTER TABLE tasks ADD COLUMN hold_role TEXT",
+				);
+				// OTTR-1401: the tracked resume wait a needs_you park carries
+				// (docs/specs/resume-waits.md); the supervisor queues the card when the time is
+				// over or the named card is done. Nullable, ALTER-only after every rebuild like
+				// hold_until above.
+				await ProjectStore.addColumn(
+					db,
+					cols,
+					"resume_after",
+					"ALTER TABLE tasks ADD COLUMN resume_after INTEGER",
+				);
+				await ProjectStore.addColumn(
+					db,
+					cols,
+					"resume_when_done",
+					"ALTER TABLE tasks ADD COLUMN resume_when_done TEXT",
 				);
 				await ProjectStore.addColumn(
 					db,
