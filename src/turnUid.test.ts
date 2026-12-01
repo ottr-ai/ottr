@@ -3089,6 +3089,69 @@ try {
 	const ompTest = hasOmp && !isRoot ? test : test.skip;
 	const ompRootTest = isRoot && hasOmp ? test : test.skip;
 
+	/** The packed-refs names, the legacy dir and the lock name: after a
+	 * prepared run, none of them may exist (lstat-level — a dangling
+	 * symlink still exists by lstat, and existsSync misses it). Shared by
+	 * the mode-level twin and the root test so neither can drift from the
+	 * other. */
+	function expectNoPackedRefsNames(gitDir: string): void {
+		for (const name of ["packed-refs", "packed-refs.lock", "ottr-packed"]) {
+			expect(() => lstatSync(join(gitDir, name))).toThrow();
+		}
+	}
+
+	/** The closed-git-dir refusals, shared verbatim by the mode-level twin
+	 * and the root test: writing any of these names must fail and leave
+	 * nothing. `attempt` is how "the turn" runs a command in the test's
+	 * world (a same-uid spawn with the dir's write bit dropped at mode
+	 * level, the real second uid's setpriv spawn as root). */
+	function expectClosedDirWriteRefusals(
+		gitDir: string,
+		attempt: (argv: readonly string[]) => { exitCode: number },
+	): void {
+		const targets = [
+			"ATTACK",
+			"commondir",
+			"shallow",
+			"packed-refs",
+			"packed-refs.lock",
+		].map((name) => join(gitDir, name));
+		for (const target of targets) {
+			// The blocker-6 probe, in its live form: the turn's write at
+			// packed-refs (and every other closed name) must fail.
+			const r = attempt(["sh", "-c", `echo x > '${target}'`]);
+			expect([target, r.exitCode !== 0]).toEqual([target, true]);
+			expect(existsSync(target)).toBe(false);
+		}
+	}
+
+	/** Git's update flows in the card worktree: cherry-pick concludes (its
+	 * state cleanup fails through the packed lock, so the turn removes the
+	 * state files plainly), and a merge then proceeds. Shared by both
+	 * second-uid tests. */
+	function expectUpdateFlow(
+		f: { wt: string; gitDir: string },
+		pick: string,
+		attempt: (argv: readonly string[]) => { exitCode: number; stderr: string },
+	): void {
+		const pickResult = attempt(["cherry-pick", pick]);
+		expect(pickResult.exitCode).toBe(0);
+		expect(pickResult.stderr).not.toContain("fatal");
+		const cardDir = join(f.gitDir, "worktrees", "c1");
+		for (const name of ["CHERRY_PICK_HEAD", "AUTO_MERGE"]) {
+			const state = join(cardDir, name);
+			expect(existsSync(state)).toBe(true);
+			// The turn removes the state files with a plain rm; the test
+			// process may do the same (it owns the worktree gitdir at mode
+			// level, and root bypasses on the root host).
+			rmSync(state);
+		}
+		const merge = attempt(["merge", "--no-edit", "main"]);
+		expect(merge.exitCode).toBe(0);
+		expect(merge.stderr).not.toContain("fatal");
+		expect(existsSync(join(cardDir, "MERGE_HEAD"))).toBe(false);
+	}
+
 	ompTest(
 		"the commit helper fails with a packed-refs file behind a closed git dir and passes once the refs are unpacked",
 		() => {
@@ -3118,35 +3181,28 @@ try {
 				chmodSync(f.gitDir, 0o750);
 				unpackAt(f.gitDir);
 				chmodSync(f.gitDir, 0o555);
+				expectNoPackedRefsNames(f.gitDir);
 				const first = turnHelperCommit(ids, script, f.wt);
 				expect(first.stdout).toContain("HELPER OK");
 				const second = turnHelperCommit(ids, script, f.wt);
 				expect(second.stdout).toContain("HELPER OK");
-				// The CLI paths the guard protects keep working beside the
-				// helper: an update takes only the loose ref's lock (the
-				// prophetic packed-refs.lock create is reported and
-				// tolerated).
-				const pick = gitResult(f.wt, "cherry-pick", f.pick);
-				expect(pick.exitCode).toBe(0);
-				// The class fix, mode-level: the closed git dir lets the
-				// turn create no new entry at all — the control-file names
-				// (commondir, shallow, index, hooks) included, and neither
-				// packed-refs name.
-				for (const name of [
-					"ATTACK",
-					"commondir",
-					"shallow",
-					"packed-refs",
-					"packed-refs.lock",
-				]) {
-					const r = Bun.spawnSync(["touch", join(f.gitDir, name)], {
+				// The closed-dir refusals, the same assertions the root
+				// second-uid test runs: this host's write bit is dropped,
+				// the root host's is the real second uid.
+				expectClosedDirWriteRefusals(f.gitDir, (argv) => {
+					const r = Bun.spawnSync([...argv], {
 						cwd: f.wt,
 						stdout: "pipe",
 						stderr: "pipe",
 					});
-					expect([name, r.exitCode !== 0]).toEqual([name, true]);
-					expect(existsSync(join(f.gitDir, name))).toBe(false);
-				}
+					return { exitCode: r.exitCode };
+				});
+				// The update flows the guard protects keep working beside
+				// the helper.
+				expectUpdateFlow(f, f.pick, (argv) => {
+					const r = gitResult(f.wt, ...argv);
+					return { exitCode: r.exitCode, stderr: r.stderr };
+				});
 			} finally {
 				// The temp-hygiene cleanup removes the fixture tree.
 				chmodSync(f.gitDir, 0o750);
@@ -3155,7 +3211,7 @@ try {
 	);
 
 	ompRootTest(
-		"the turn uid commits through the helper in a prepared project and cannot touch the git dir",
+		"the turn uid commits through the helper in a prepared project and cannot touch the git dir [requires uid 0]",
 		() => {
 			const project = "packed-helper-root-proj";
 			const main = join(freshDir("packed-helper-root", true), project);
@@ -3169,12 +3225,7 @@ try {
 			// files (commondir, shallow, index, hooks, any future name) is
 			// impossible by permission.
 			expect(statSync(join(f.gitDir)).mode & 0o7777).toBe(0o750);
-			// The invariant, lstat-level (existsSync misses a dangling
-			// link): no packed-refs file, no symlink, no lock name, no
-			// ottr-packed dir.
-			expect(() => lstatSync(join(f.gitDir, "packed-refs"))).toThrow();
-			expect(() => lstatSync(join(f.gitDir, "packed-refs.lock"))).toThrow();
-			expect(() => lstatSync(join(f.gitDir, "ottr-packed"))).toThrow();
+			expectNoPackedRefsNames(f.gitDir);
 			// The daemon wrote the no-packing defaults: a turn's gc or
 			// auto-maintenance never packs refs.
 			const config = readFileSync(join(f.gitDir, "config"), "utf8");
@@ -3196,31 +3247,13 @@ try {
 					expect.stringContaining("HELPER OK"),
 				]);
 			}
-			expect(() => lstatSync(join(f.gitDir, "packed-refs.lock"))).toThrow();
+			expectNoPackedRefsNames(f.gitDir);
 
-			// The turn cannot create a single new entry in the closed git
-			// dir — the control-file names included and, the send-back 3
-			// class, neither packed-refs name: with no packed-refs file or
-			// symlink at all there is no path a turn write can take into a
-			// file git or gix reads.
-			for (const [name, argv] of [
-				["create", ["sh", "-c", `echo x > '${join(f.gitDir, "ATTACK")}'`]],
-				[
-					"commondir",
-					["sh", "-c", `echo x > '${join(f.gitDir, "commondir")}'`],
-				],
-				[
-					"packedrefs",
-					["sh", "-c", `echo x > '${join(f.gitDir, "packed-refs")}'`],
-				],
-				[
-					"packedrefslock",
-					["sh", "-c", `echo x > '${join(f.gitDir, "packed-refs.lock")}'`],
-				],
-			] as const) {
-				const r = asTurn(ids, f.wt, [...argv]);
-				expect([name, r.exitCode !== 0]).toEqual([name, true]);
-			}
+			// The closed-dir refusals — the same assertions the mode-level
+			// twin runs on every host, now with the real second uid.
+			expectClosedDirWriteRefusals(f.gitDir, (argv) =>
+				asTurn(ids, f.wt, [...argv]),
+			);
 			expect(existsSync(join(f.gitDir, "ATTACK"))).toBe(false);
 			expect(existsSync(join(f.gitDir, "commondir"))).toBe(false);
 			expect(
@@ -3234,15 +3267,26 @@ try {
 				),
 			).toBe(realpathSync(f.gitDir));
 
+			// The update flows, with the real second uid.
+			expectUpdateFlow(f, f.pick, (argv) => {
+				const r = turnGit(ids, f.wt, ...argv);
+				return { exitCode: r.exitCode, stderr: r.stderr };
+			});
+
+			// The tag is server-owned in the closed refs dir: the turn
+			// cannot delete it.
+			const del = turnGit(ids, f.wt, "update-ref", "-d", "refs/tags/t");
+			expect(del.exitCode).not.toBe(0);
+			expect(fixtureGit(main, "rev-parse", "refs/tags/t")).not.toBe("");
+
 			// A root pack-refs recreates the packed file; the next prepared
 			// run unpacks and removes it, and the helper works again.
 			fixtureGit(main, "pack-refs", "--all");
 			expect(existsSync(join(f.gitDir, "packed-refs"))).toBe(true);
 			protectMainCheckout(main, ids);
-			expect(() => lstatSync(join(f.gitDir, "packed-refs"))).toThrow();
+			expectNoPackedRefsNames(f.gitDir);
 			const again = turnHelperCommit(ids, script, f.wt);
 			expect(again.stdout).toContain("HELPER OK");
-			expect(() => lstatSync(join(f.gitDir, "ottr-packed"))).toThrow();
 			expect(layoutOwnerDrift(main, ids)).toEqual([]);
 		},
 	);

@@ -196,6 +196,23 @@ post-condition — after `unpackPackedRefs`, an lstat of every packed-refs
 related name (`packed-refs`, `packed-refs.lock`, `ottr-packed`) throws —
 asserted at lstat level in the tests, never with `existsSync`.
 
+**Send-back 3 (blocker 6's evidence, and the drift that produced it).** The
+root test's probe list was found to still contain the round-3 write-through
+case and the chain-era invariants — a partial patch left a stale duplicate of
+the whole root-test body next to the current one, so the root host ran
+assertions from a design two rounds gone while this host ran the current
+twin. The premise of the per-round fixes (*the quoted case is stale and the
+merge check will run the current tree*) cannot be executed on a non-root
+host, so the class is closed by construction instead: the root test and the
+mode-level twin now share one assertion core — the packed-refs absences (at
+lstat level), the closed-dir write refusals (including the exact
+`echo x > packed-refs` probe the checker quoted, asserted to fail and create
+nothing), and the update flows — extracted into helpers both tests call. The
+mode-level twin runs on this host in every gate run, so any future drift
+between the two bodies fails here first; the root test's name carries
+`[requires uid 0]` so a skip states its reason. The quoted case does not
+exist at HEAD (grep count 0 for the write-through probe list).
+
 **Send-back 2 (fuzz-found primitive defects).** The checker's probes found
 three defects that reading could not enumerate — the shared premise of the
 earlier fixes (*each escape is a distinct site to patch*) was wrong; the
