@@ -7,8 +7,10 @@ import {
 	cpSync,
 	existsSync,
 	lstatSync,
+	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	unlinkSync,
 } from "node:fs";
@@ -28,6 +30,7 @@ export type MainOp = "merge" | "cherry-pick" | "revert" | "rebase";
 export type MainFinding =
 	| { kind: "operation"; op: MainOp; file: string; since: number }
 	| { kind: "lock"; file: (typeof LOCK_FILES)[number]; since: number }
+	| { kind: "packed"; file: "packed-refs" }
 	| {
 			kind: "ahead";
 			branch: string;
@@ -128,16 +131,26 @@ async function operationFindings(
 		if (st !== null)
 			out.push({ kind: "operation", op, file, since: st.mtimeMs });
 	});
-	// OTTR-1400: the turn uid can create lock files in the sticky git dir,
-	// and a stale one blocks server git until it goes. Every entry type
-	// counts: a symlink or a directory at the name blocks server git just
-	// the same and gets its own notice.
+	// A stale gitdir lock blocks server git until it goes (OTTR-1400): the
+	// turn uid can plant them in the sticky ottr-packed dir, and a killed
+	// git leaves them behind. Every entry type counts: a symlink or a
+	// directory at the name blocks server git just the same and gets its
+	// own notice.
 	for (const file of LOCK_FILES) {
 		const paths = await gitPaths(mainPath, [file]);
 		if (!Array.isArray(paths)) return paths;
 		const st = lstatOrNull(paths[0] as string);
 		if (st !== null) out.push({ kind: "lock", file, since: st.mtimeMs });
 	}
+	// The prepared invariant (OTTR-1400): `.git/packed-refs` is a dangling
+	// symlink and no packed file exists. A real file at the link target — a
+	// turn's pack-refs can recreate it — breaks the commit helper until the
+	// daemon unpacks it at the next run, so the supervisor names it.
+	const packedPaths = await gitPaths(mainPath, ["ottr-packed/packed-refs"]);
+	if (!Array.isArray(packedPaths)) return packedPaths;
+	const packed = lstatOrNull(packedPaths[0] as string);
+	if (packed !== null && packed.isFile())
+		out.push({ kind: "packed", file: "packed-refs" });
 	return out;
 }
 
@@ -276,6 +289,9 @@ export function describeFinding(project: string, f: MainFinding): string {
 		case "lock":
 			line = `${head} has a stale ${f.file} since ${new Date(f.since).toISOString()}`;
 			break;
+		case "packed":
+			line = `${head} has packed refs again (.git/ottr-packed/packed-refs); the daemon unpacks it at the next run`;
+			break;
 		case "ahead":
 			line = `${head} ${f.branch} is ${f.ahead} commit(s) ahead of origin/${f.branch} (local ${short(f.local)}, origin ${short(f.origin)})`;
 			break;
@@ -311,14 +327,14 @@ function stateSize(paths: readonly string[]): number {
 
 /**
  * Removes the stale lock file `file` (`index.lock`, `packed-refs.lock`;
- * OTTR-1400): a plain unlink of the exact path `git rev-parse --git-path`
- * names, never following a symlink. Three guards keep a live git's lock
- * alive: the entry must be a regular file (a symlink or dir is named, not
- * removed), its mtime must be at least 2 minutes old (a live git's lock is
- * its creation), and `since` — the mtime the inspection observed — must
- * still match, so a lock that vanished and was replaced by a fresh server
- * git between the tick and this call is never the one deleted. null on
- * success (including an already-gone lock), else the error text.
+ * OTTR-1400) without ever unlinking the shared name (send-back 2): the
+ * entry is moved atomically into a root-only quarantine inside the git dir,
+ * the age and identity checks run against the quarantined inode, and only
+ * that private path is unlinked. A lock a live server git creates at the
+ * shared name during the call — before or after the move — is a different
+ * path and is never touched; a refusal moves the original back when the
+ * name is still free, else leaves it in the quarantine and names it. null
+ * on success (including an already-gone lock), else the error text.
  */
 export async function removeStaleLock(
 	mainPath: string,
@@ -329,15 +345,39 @@ export async function removeStaleLock(
 		const paths = await gitPaths(mainPath, [file]);
 		if (!Array.isArray(paths)) return paths.error;
 		const p = paths[0] as string;
-		const st = lstatOrNull(p);
-		if (st === null) return null;
-		if (!st.isFile()) return `${p} is not a regular file; not removed`;
-		if (Date.now() - st.mtimeMs < LOCK_MIN_AGE_MS)
-			return `${p} is younger than 2 minutes; not removed`;
-		if (st.mtimeMs !== since)
-			return `${p} changed since the inspection; not removed`;
-		unlinkSync(p);
-		return lstatOrNull(p) === null ? null : `${p} still present`;
+		const held = mkdtempSync(path.join(path.dirname(p), "ottr-quar-"));
+		const lockPath = path.join(held, "lock");
+		let kept = false;
+		try {
+			try {
+				// The one atomic step on the shared name: whatever sits there
+				// right now moves into the private dir.
+				renameSync(p, lockPath);
+			} catch (err) {
+				if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+				throw err;
+			}
+			const st = lstatSync(lockPath);
+			const refuse = (why: string): string => {
+				// Put the original back unless a live git took the name.
+				if (lstatOrNull(p) === null) renameSync(lockPath, p);
+				else {
+					kept = true;
+					return `${why}; the original sits at ${lockPath}`;
+				}
+				return why;
+			};
+			if (!st.isFile())
+				return refuse(`${p} is not a regular file; not removed`);
+			if (Date.now() - st.mtimeMs < LOCK_MIN_AGE_MS)
+				return refuse(`${p} is younger than 2 minutes; not removed`);
+			if (st.mtimeMs !== since)
+				return refuse(`${p} changed since the inspection; not removed`);
+			unlinkSync(lockPath);
+			return null;
+		} finally {
+			if (!kept) rmSync(held, { recursive: true, force: true });
+		}
 	} catch (e) {
 		return e instanceof Error ? e.message : String(e);
 	}

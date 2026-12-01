@@ -746,18 +746,12 @@ const TURN_PARTS = [
 	".worktrees",
 ] as const;
 const STICKY_DIRS: ReadonlySet<string> = new Set([
-	// OTTR-1400: the commit helper's gix-ref builds its packed-refs lock
-	// without symlink resolution (`<git>/packed-refs.lock`), so the lock must
-	// be creatable in `.git` itself. The sticky bit denies the turn a rename
-	// or removal of an entry it does not own (root's `packed-refs` symlink
-	// and its target included).
-	".git",
 	".git/refs",
 	".git/logs",
 	".git/logs/refs",
-	// The dir that holds the real packed-refs (relocatePackedRefs): the turn
-	// creates and unlinks its own packed-refs.lock here, but the sticky bit
-	// denies a rename over root's packed-refs.
+	// The dir that holds the CLI's packed-refs lock (unpackPackedRefs): the
+	// turn creates and unlinks its own packed-refs.lock here, but the sticky
+	// bit denies a rename over root's entries.
 	".git/ottr-packed",
 	// The worktree admin entries (release-admin-entry-seal spec): the turn adds
 	// and removes its own card entries here, but the sticky bit denies a rename
@@ -767,6 +761,15 @@ const STICKY_DIRS: ReadonlySet<string> = new Set([
 ]);
 const CLOSED_DIRS: ReadonlySet<string> = new Set([
 	"",
+	// OTTR-1400 send-back 2: the git dir stays closed. A sticky .git would let
+	// a turn plant Git control files (commondir redirects server git and the
+	// sealed git stub, shallow grafts reachability, index replaces the
+	// server's index) — an enumeration of the honored names can never be
+	// complete, so the class is closed by permission instead. The commit
+	// helper needs no write here when no packed-refs file exists (gix skips
+	// its packed block), and the git CLI's lockfile resolves the dangling
+	// packed-refs symlink into the sticky ottr-packed dir.
+	".git",
 	".worktrees",
 	".git/refs/heads",
 	".git/logs/refs/heads",
@@ -779,13 +782,16 @@ const CREATED_TURN_DIRS = [
 	["logs", "refs", "heads", "ott"],
 	["logs", "refs", "remotes"],
 ] as const;
-const EMPTY_PACKED_REFS = "# pack-refs with: peeled fully-peeled sorted \n";
-/** The root-owned dir and the link target relocatePackedRefs gives
- * `packed-refs`. */
+/** The root-owned dir and the link target unpackPackedRefs leaves
+ * `packed-refs` pointing at (dangling: no packed-refs file exists).
 const PACKED_DIR = "ottr-packed";
 const PACKED_TARGET = `${PACKED_DIR}/packed-refs`;
 /** Project-dir entries the main working-tree walk leaves to their own rules. */
 const MAIN_TREE_SKIP: ReadonlySet<string> = new Set([".git", ".worktrees"]);
+/** The root-owned dir and the link target unpackPackedRefs leaves
+ * `packed-refs` pointing at (dangling: no packed-refs file exists). */
+const PACKED_DIR = "ottr-packed";
+const PACKED_TARGET = `${PACKED_DIR}/packed-refs`;
 
 /**
  * The admin-entry name prefix of the release and post-release command's scratch
@@ -856,8 +862,7 @@ function protectPinned(
 		// Read before the `.git` walk: the walk makes any marker root-owned.
 		const marked = rootOwnedMarker(gitFd);
 		ensureTurnDirs(gitFd);
-		relocatePackedRefs(gitFd);
-		ensureControlFiles(gitFd);
+		unpackPackedRefs(gitFd);
 		ensureNoAutoPackRefs(gitFd);
 		ensureExclude(gitFd, ids);
 		layoutTree(gitFd, ".git", ids);
@@ -1035,41 +1040,6 @@ function ensureExclude(gitFd: number, ids: TurnIdentity): void {
 	}
 }
 
-/**
- * Pre-creates the Git control files the sticky `.git` would otherwise let a
- * turn plant (OTTR-1400 send-back): `.git/commondir` redirects every git
- * process's common dir — server git and the sealed git stub trust
- * `rev-parse --git-common-dir` (openGitStub) — `.git/shallow` grafts
- * reachability for every reader, and, while absent, `.git/index` replaces
- * the index server git writes. `hooks` is ensured as a root dir, so a turn
- * cannot create a hook directory a root git would run. Each pre-creation is
- * a measured no-op: `commondir` holds `.`, which resolves to the git dir
- * itself (from linked worktrees too), an empty `shallow` parses as no
- * grafts, an empty `index` is git's empty index, and git creates `hooks`
- * itself. Root-owned 0444 (index 0644, so server git keeps writing it):
- * the sticky bit then denies the turn a create, rename, removal or write.
- * O_NOFOLLOW|O_EXCL: a planted entry at one of the names fails the run.
- */
-function ensureControlFiles(gitFd: number): void {
-	const via = `/proc/self/fd/${gitFd}`;
-	const ensure = (name: string, content: string, mode: number) => {
-		try {
-			createExclusive(`${via}/${name}`, content);
-			chmodSync(`${via}/${name}`, mode);
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-		}
-	};
-	ensure("commondir", ".", 0o444);
-	ensure("shallow", "", 0o444);
-	ensure("index", "", 0o644);
-	try {
-		mkdirSync(`${via}/hooks`, 0o755);
-	} catch (err) {
-		if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-	}
-}
-
 function ensureTurnDirs(gitFd: number): void {
 	for (const segments of CREATED_TURN_DIRS) {
 		let fd = gitFd;
@@ -1094,19 +1064,23 @@ function ensureTurnDirs(gitFd: number): void {
 }
 
 /**
- * Moves `.git/packed-refs` into the dir `.git/ottr-packed` and leaves a
- * symlink `packed-refs -> ottr-packed/packed-refs` (OTTR-1365). Git takes
- * the packed-refs lock beside the link's target and renames the lock over
- * the target, and `git pack-refs` keeps the link. In the closed git dir the
- * turn could not create `.git/packed-refs.lock`, so every ref deletion of a
- * card worktree failed: a cherry-pick left `CHERRY_PICK_HEAD`, and the next
- * merge refused. The sticky `ottr-packed` dir lets the turn take and drop
- * that lock, but never replace root's file. An absent file becomes a
- * header-only one, so the turn cannot create it. Changes no owner or mode:
- * the layout walk does that. A planted link target, a non-dir
- * `ottr-packed`, or a second copy of the file fails the run.
+ * Unpacks the packed refs into loose refs and leaves `.git/packed-refs` as
+ * a dangling symlink to `ottr-packed/packed-refs` (OTTR-1400 send-back 2).
+ * With no packed-refs file behind the link, gix's `is_file()` checks fail
+ * and its ref transaction skips the packed block entirely: the commit
+ * helper needs no write in the closed `.git` (measured). The git CLI still
+ * takes a packed lock for every ref transaction, and its lockfile resolves
+ * the symlink — dangling links included (measured) — so the lock lands in
+ * the sticky `ottr-packed` dir and the CLI keeps working. A turn's own
+ * `git pack-refs` can recreate the target file (a rename onto the free
+ * name in the sticky dir); the next run unpacks and removes it again, and
+ * the supervisor names the file until then. Loose refs are written before
+ * the packed file goes away, so no ref is ever missing; an existing loose
+ * ref wins and is not overwritten. Changes no owner or mode: the layout
+ * walk does that. A planted link target, a non-dir `ottr-packed`, or a
+ * second copy of the file fails the run.
  */
-export function relocatePackedRefs(gitFd: number): void {
+export function unpackPackedRefs(gitFd: number): void {
 	const via = `/proc/self/fd/${gitFd}`;
 	let dirFd = pinChildIfPresent(gitFd, PACKED_DIR);
 	if (dirFd === null) {
@@ -1127,19 +1101,81 @@ export function relocatePackedRefs(gitFd: number): void {
 		if (linkSt?.isSymbolicLink()) {
 			if (readlinkSync(link) !== PACKED_TARGET)
 				throw new Error("turn-uid: refusing planted packed-refs symlink");
-			if (targetSt === null) createExclusive(target, EMPTY_PACKED_REFS);
-			return;
-		}
-		if (linkSt !== null) {
+			// The old layout (or a turn's pack-refs) left a real file behind
+			// the link: unpack it and remove it, so the link dangles again.
+			if (targetSt !== null) {
+				unpackPackedFile(gitFd, target);
+				unlinkSync(target);
+			}
+		} else if (linkSt !== null) {
 			if (!linkSt.isFile() || targetSt !== null)
 				throw new Error(
 					`turn-uid: refusing planted packed-refs beside ${PACKED_TARGET}`,
 				);
-			renameSync(link, target);
-		} else if (targetSt === null) createExclusive(target, EMPTY_PACKED_REFS);
-		symlinkSync(PACKED_TARGET, link);
+			unpackPackedFile(gitFd, link);
+			unlinkSync(link);
+		} else if (targetSt !== null) {
+			unpackPackedFile(gitFd, target);
+			unlinkSync(target);
+		}
+		if (lstatIfPresent(link) === null) symlinkSync(PACKED_TARGET, link);
 	} finally {
 		closeSync(dirFd);
+	}
+}
+
+/** Anchored read of one packed-refs file (O_NOFOLLOW: a swapped-in symlink
+ * fails the run), each ref written loose when no loose ref exists. */
+function unpackPackedFile(gitFd: number, path: string): void {
+	const fd = openSync(path, fsConstants.O_RDONLY | oNoFollow);
+	let text: string;
+	try {
+		if (!fstatSync(fd).isFile())
+			throw new Error("turn-uid: refusing planted packed refs");
+		text = readFileSync(fd, "utf8");
+	} finally {
+		closeSync(fd);
+	}
+	for (const line of text.split("\n")) {
+		if (line === "" || line.startsWith("#") || line.startsWith("^")) continue;
+		const at = line.indexOf(" ");
+		if (at <= 0) continue;
+		const sha = line.slice(0, at);
+		const ref = line.slice(at + 1).trim();
+		if (!/^[0-9a-f]{40,256}$/.test(sha) || !ref.startsWith("refs/")) continue;
+		writeLooseRef(gitFd, ref, sha);
+	}
+}
+
+/** One loose ref under the pinned git dir: the dir chain is created when
+ * missing (0o777; the layout walk applies the roles right after) and an
+ * existing loose ref wins over the packed value. */
+function writeLooseRef(gitFd: number, ref: string, sha: string): void {
+	const segments = ref.split("/");
+	let fd = gitFd;
+	try {
+		for (const name of segments.slice(0, -1)) {
+			const next = pinChildIfPresent(fd, name);
+			if (next === null) {
+				try {
+					mkdirSync(`/proc/self/fd/${fd}/${name}`, 0o777);
+				} catch (err) {
+					if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+				}
+				fd = pinChild(fd, name);
+			} else {
+				if (fd !== gitFd) closeSync(fd);
+				fd = next;
+			}
+		}
+		try {
+			createExclusive(`/proc/self/fd/${fd}/${segments.at(-1)}`, `${sha}\n`);
+		} catch (err) {
+			// An existing loose ref shadows the packed value: keep it.
+			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+		}
+	} finally {
+		if (fd !== gitFd) closeSync(fd);
 	}
 }
 

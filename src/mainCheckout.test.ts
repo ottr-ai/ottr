@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import {
 	existsSync,
 	lchownSync,
@@ -6,6 +6,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
+	readFileSync,
 	readlinkSync,
 	rmSync,
 	symlinkSync,
@@ -246,6 +247,50 @@ describe("inspectMainCheckout and abortOperation", () => {
 			"not a regular file",
 		);
 		rmSync(join(dir, ".git", "index.lock"), { recursive: true });
+	});
+
+	test("a lock swapped at the unlink loses the stale inode, never the live one", async () => {
+		const dir = repo();
+		const stale = Date.now() - 10 * 60_000;
+		writeFileSync(join(dir, ".git", "index.lock"), "stale");
+		utimesSync(join(dir, ".git", "index.lock"), stale / 1000, stale / 1000);
+		const since = lstatSync(join(dir, ".git", "index.lock")).mtimeMs;
+		// The syscall-level probe from the send-back: the moment a removal
+		// unlinks, a fresh server git has already taken the shared name.
+		const fsMod = await import("node:fs");
+		const real = fsMod.unlinkSync;
+		const swap = spyOn(fsMod, "unlinkSync").mockImplementation((p: unknown) => {
+			writeFileSync(join(dir, ".git", "index.lock"), "live");
+			return real(p as string);
+		});
+		try {
+			expect(await removeStaleLock(dir, "index.lock", since)).toBeNull();
+		} finally {
+			swap.mockRestore();
+		}
+		// The live lock survived the removal; only the stale inode is gone.
+		expect(readFileSync(join(dir, ".git", "index.lock"), "utf8")).toBe("live");
+	});
+
+	test("a re-created packed-refs file is named until the daemon unpacks it", async () => {
+		const dir = repo();
+		// The prepared invariant: no packed file behind the dangling link.
+		mkdirSync(join(dir, ".git", "ottr-packed"), { recursive: true });
+		symlinkSync("ottr-packed/packed-refs", join(dir, ".git", "packed-refs"));
+		expect(await inspectMainCheckout(dir, "main")).toEqual([]);
+		// A turn's pack-refs recreated the file: the finding names it.
+		writeFileSync(join(dir, ".git", "ottr-packed", "packed-refs"), "x\n");
+		expect(await inspectMainCheckout(dir, "main")).toContainEqual({
+			kind: "packed",
+			file: "packed-refs",
+		});
+		expect(
+			describeFinding("ottr", { kind: "packed", file: "packed-refs" }),
+		).toBe(
+			"ottr: main checkout has packed refs again (.git/ottr-packed/packed-refs); the daemon unpacks it at the next run",
+		);
+		rmSync(join(dir, ".git", "ottr-packed", "packed-refs"));
+		expect(await inspectMainCheckout(dir, "main")).toEqual([]);
 	});
 
 	test("a local commit on a clone is one commit ahead", async () => {

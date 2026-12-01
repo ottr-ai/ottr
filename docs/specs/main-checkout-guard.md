@@ -61,10 +61,10 @@ layout. The layout:
 | main working tree: every entry except `.git` and `.worktrees` | 0 | unchanged, group and other write bits cleared |
 | `.worktrees` | 0, group = turn gid | `0750` |
 | `.worktrees/<id>` of the run (the run cwd) | turn uid | `0700` (as today) |
-| `.git` | 0, group = turn gid | `1770` (sticky; OTTR-1400 — the commit helper's gix-ref builds its `packed-refs.lock` without symlink resolution, so the lock must be creatable in `.git` itself; the sticky bit still denies a rename or removal of an entry the turn does not own) |
+| `.git` | 0, group = turn gid | `0750` (closed; OTTR-1400 send-back 2 — the commit helper needs no write here once no packed-refs file exists, and the closed dir makes every planted Git control file impossible) |
 | every `.git` entry not named below (`HEAD`, `config`, `index`, `hooks`, `info`, `refs/heads/<target>`, `refs/tags`, `logs/HEAD`, ...) | 0 | group and other write bits cleared |
-| `.git/packed-refs` | 0 | a symlink to `ottr-packed/packed-refs` |
-| `.git/ottr-packed` | 0, group = turn gid | `1770` (sticky: a turn can create and remove its own `packed-refs.lock`, but it cannot rename it over root's file) |
+| `.git/packed-refs` | 0 | a dangling symlink to `ottr-packed/packed-refs` (OTTR-1400: the daemon unpacks the packed refs into loose refs and removes the file, so gix never opens its packed transaction and the helper needs no write in the closed `.git`; the CLI's lockfile resolves the link, so its packed lock lands in the sticky dir) |
+| `.git/ottr-packed` | 0, group = turn gid | `1770` (sticky: the CLI creates and removes its `packed-refs.lock` here, and a turn's own pack-refs can recreate the packed file — the next run unpacks and removes it) |
 | `.git/ottr-packed/packed-refs` | 0 | group and other write bits cleared |
 | `.git/info/exclude` | turn uid | unchanged (a local-only `AGENTS.md` goes in this file; it only changes what git ignores) |
 | `.git/refs`, `.git/logs`, `.git/logs/refs` | 0, group = turn gid | `1770` (sticky: a turn can add a new entry, for example `refs/stash`, but it cannot rename or remove an entry it does not own) |
@@ -74,12 +74,12 @@ layout. The layout:
 | `.git/objects`, `.git/worktrees/<card id>`, `.git/lfs`, `.git/rr-cache`, `.git/refs/heads/ott`, `.git/logs/refs/heads/ott`, `.git/refs/remotes`, `.git/logs/refs/remotes` | turn uid (recursive) | as git writes them |
 
 The daemon creates `refs/heads/ott`, `logs/refs/heads/ott`, `refs/remotes` and
-`logs/refs/remotes` when they are absent. It moves `packed-refs` into `ottr-packed/` and
-leaves a symlink in its place (`relocatePackedRefs`). Git follows the symlink for its
-lock and its rename, and `git pack-refs` keeps the symlink. A worktree command that
-deletes a ref (for example the removal of `CHERRY_PICK_HEAD` after a cherry-pick) takes
-`packed-refs.lock`. Without the separate sticky dir, that lock fails in the root-owned
-`.git`, and git leaves the pseudo-ref in place. The next merge then fails with "You have
+`logs/refs/remotes` when they are absent. It unpacks the packed refs into loose
+refs and leaves `packed-refs` as a dangling symlink to `ottr-packed/`
+(`unpackPackedRefs`, OTTR-1400). Git follows the symlink for its lock, so a
+worktree command's `packed-refs.lock` lands in the sticky dir — without it, that
+lock fails in the root-owned `.git`, and git leaves the pseudo-ref in place. The
+next merge then fails with "You have
 not concluded your cherry-pick". Entries whose name ends in `.lock` are never chowned or
 reported: a lock belongs to a live git.
 
@@ -90,21 +90,18 @@ Consequences for the turn uid:
   prints the refusal with the path, for example `cannot lock ref 'refs/heads/main':
   Unable to create '.../refs/heads/main.lock': Permission denied`. That is the clear error.
 - A commit, cherry-pick or merge in the card worktree works, and git clears its
-  pseudo-refs. A deletion of a server ref (for example a packed tag) still fails, because
-  the turn cannot replace root's `ottr-packed/packed-refs`. A commit through the
-  commit helper (`commit.draft()`, the gix path) works since OTTR-1400: gix-ref
-  creates its `.git/packed-refs.lock` in the sticky `.git` and cannot rename it over
-  root's `packed-refs`. The turn can create new entries in `.git` (the 2026-11-27
-  `CHERRY_PICK_HEAD` incident class); the supervisor aborts stale operation state and
-  unlinks a stale `.git/index.lock` (section 2), and the layout walk absorbs any other
-  turn-created entry at the next run. The daemon pre-creates the Git control files
-  the sticky dir would let a turn plant — `commondir` (content `.`, which resolves
-  to the git dir itself), `shallow` (empty), `index` (empty), and `hooks` as a root
-  dir — as root-owned 0444 (index 0644), so a turn cannot plant, replace or remove
-  any of them ([packed-refs-commit-lock.md](packed-refs-commit-lock.md)). The daemon
-  writes `gc.packRefs = false` into
-  `.git/config`, so a turn's `git gc` or `gc --auto` never starts `git pack-refs`,
-  which would fail at the rename over root's file.
+  pseudo-refs. A deletion of a server ref (a tag, now loose in the closed server
+  `refs` dir) still fails. A commit through the commit helper (`commit.draft()`,
+  the gix path) works since OTTR-1400: with no packed-refs file behind the
+  dangling link, gix skips its packed transaction and needs no write in the
+  closed `.git`; the turn can create no new entry in `.git` at all, so the
+  2026-11-27 incident class (a planted `CHERRY_PICK_HEAD`) stays impossible and
+  no control file (`commondir`, `shallow`, `index`, `hooks`) can be planted
+  ([packed-refs-commit-lock.md](packed-refs-commit-lock.md)). A turn's own
+  `git pack-refs` can recreate the packed file through the link; the next
+  prepared run unpacks and removes it, and the supervisor names it meanwhile
+  (section 2). The daemon writes `gc.packRefs = false` into `.git/config`, so a
+  turn's `git gc` or `gc --auto` never starts `git pack-refs`.
 - `git fetch` updates `refs/remotes`. `git stash` works through the sticky `refs`.
 
 The deep walk of the main working tree runs once. The daemon then writes the root-owned
@@ -143,8 +140,8 @@ runs it only for its project. `inspectMainCheckout` in src/mainCheckout.ts reads
 1. **Operation in progress**: `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`,
    `rebase-merge`, `rebase-apply` in the main checkout's gitdir, with the file mtime.
    Since OTTR-1400 also a stale `index.lock` or `packed-refs.lock`, of any
-   entry type (the turn uid can create both in the sticky `.git`, and either
-   blocks server git until it goes).
+   entry type, and a packed-refs file that reappeared behind the link (a turn's
+   pack-refs can create it; it breaks the commit helper until the next run).
 2. **Ahead or diverged**: `refs/heads/<branch>` against `refs/remotes/origin/<branch>`,
    with the counts. Ahead means a fast-forward of origin. Diverged means both sides hold
    commits.
@@ -160,12 +157,15 @@ Repairs (safe cases):
   the state is older than 2 minutes. The supervisor aborts it with `git <op> --abort`
   through sealed git (a rebase uses the existing sealed `abortRealRebase` recovery).
 - A stale `index.lock` or `packed-refs.lock` (OTTR-1400): the same keep-predicate
-  as an operation, and the supervisor unlinks the regular file directly (no git
-  abort removes it). The removal re-checks at call time that the entry is still a
-  regular file, still at least 2 minutes old, and still carries the mtime the
-  inspection observed, so a lock a live server git created or replaced between the
-  tick and the call is never deleted. A symlink or a directory at the name gets
-  the notice, never the removal.
+  as an operation, and the supervisor removes it without ever unlinking the
+  shared name — the entry moves atomically into a root-only quarantine inside
+  the git dir, the checks (regular file, at least 2 minutes old, still carrying
+  the inspected mtime) run against the quarantined inode, and only that private
+  path is unlinked; a refusal moves the original back or names where it sits. A
+  lock a live server git creates or replaces during the call is never deleted. A
+  symlink or a directory at the name gets the notice, never the removal. A
+  re-created `packed-refs` file is a notice until the daemon's next run unpacks
+  it.
 - A wrong owner: the supervisor sets the owner the layout requires (`fixLayoutOwners`).
 - An ahead main: the supervisor pushes it through `serverMergePush` (the Push to origin
   path) only when all of these hold: no merge turn of the project runs or prepares, the
