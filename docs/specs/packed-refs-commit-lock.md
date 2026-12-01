@@ -181,7 +181,20 @@ open (a symlink child is unlinked as a link, never followed), and the emptied
 dir is removed by its real path only after an inode identity check against the
 pinned fd (rmdir does not traverse the proc magic link; a swap fails the run).
 A turn-side plant of the symlink cannot exist in the shipped closed `.git`;
-the guard refuses it regardless. Second: blocker 6's quoted probe belongs to
+the guard refuses it regardless.
+
+**Send-back 1 of this round (the migration post-condition).** The first v7
+implementation removed the legacy target file and the dir but never unlinked
+the validated legacy symlink at `.git/packed-refs` — it dangled, and the
+supervisor's `packed` finding kept reporting after preparation, because
+`existsSync` returns false for a dangling symlink and the test missed it. The
+shared premise of the earlier fixes — *each blocker names a design defect, so
+each fix reshapes the design* — is wrong for this round: blocker 8 was a
+missed line in a correct design and blocker 6's quoted probe no longer exists
+on the branch. The replaced approach: the migration has an exhaustive
+post-condition — after `unpackPackedRefs`, an lstat of every packed-refs
+related name (`packed-refs`, `packed-refs.lock`, `ottr-packed`) throws —
+asserted at lstat level in the tests, never with `existsSync`. Second: blocker 6's quoted probe belongs to
 the round-3 tree and no longer exists on this branch — the root test's write
 cases were removed with the symlink itself, replaced by closed-dir EACCES
 refusals that are uid-independent; the root test's assertions were re-audited

@@ -1142,6 +1142,11 @@ export function unpackPackedRefs(gitFd: number): void {
 		}
 		unlinkSync(link);
 	}
+	// The validated legacy symlink dangles once its target (the file in
+	// ottr-packed, removed above) is gone; unlink it too, so no packed-refs
+	// name of any kind is left behind for the supervisor's finding to keep
+	// reporting.
+	if (lstatIfPresent(link)?.isSymbolicLink()) unlinkSync(link);
 }
 
 /** Removes every child of the pinned dir, each anchored by its own
