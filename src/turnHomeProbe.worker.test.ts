@@ -62,6 +62,8 @@ describe("worker turn-home probe", () => {
 		const cwd = join(workspaceRoot, project);
 		for (const directory of [workerHome, homesRoot, workspaceRoot, cwd])
 			mkdirSync(directory, { recursive: true, mode: 0o755 });
+		// The run's cgroup parent: a plain dir stands for `ottr-runs/`.
+		mkdirSync(join(root, "ottr-runs"), { recursive: true, mode: 0o755 });
 		const passwd = join(root, "passwd");
 		const group = join(root, "group");
 		writeFileSync(passwd, "root:x:0:0:root:/root:/bin/bash\n");
@@ -130,6 +132,13 @@ process.stdout.write("probe omp started\\n");
 			port: 0,
 			ompPath,
 			home: workerHome,
+			// The run ends with a full cgroup-backed cleanup, so the stderr tail
+			// holds only what omp wrote.
+			runCgroups: {
+				enabled: true,
+				reason: null,
+				runsDir: join(root, "ottr-runs"),
+			},
 			turnUid: {
 				homesRoot,
 				workerHome,

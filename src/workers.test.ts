@@ -3906,6 +3906,7 @@ if (process.env.HANDSHAKE_URL) {
 		const url = start({
 			ompPath: identPath,
 			home: workerHome,
+			runCgroups: cgroupsOn(),
 			turnUid: {
 				homesRoot,
 				workerHome,
@@ -3927,7 +3928,12 @@ if (process.env.HANDSHAKE_URL) {
 			},
 		});
 		expect(res.status).toBe(200);
-		const dumped = JSON.parse((await readLines(res))[0] ?? "") as Record<
+		const lines40 = await readLines(res);
+		// On a non-root daemon every project shares the daemon uid, so the run's
+		// notes can carry the turn-uid collision note before omp's first line.
+		const dumped = JSON.parse(
+			lines40.find((l) => l.startsWith("{")) ?? "",
+		) as Record<
 			string,
 			string | undefined
 		>;
