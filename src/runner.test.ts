@@ -1305,7 +1305,9 @@ describe("classify", () => {
 		);
 		expect(asked.state).toBe("queued");
 		expect(asked.needsReason).toContain(PACKED_LOCK_NOTE);
-		// The repeat parks: the fallback failed too, or the turn keeps asking.
+		// The repeat continues too: the card parks on no occurrence of this
+		// error, and the fallback's own locks live in ottr-packed, so a turn
+		// that follows the resume message does not loop the error.
 		expect(
 			run(
 				"work",
@@ -1316,8 +1318,9 @@ describe("classify", () => {
 			),
 		).toEqual({
 			stage: "in_progress",
-			state: "needs_you",
-			needsReason: `${PACKED_LOCK_NOTE} again after the automatic continue. Commit with plain git by hand: stage the files with git add and commit with git commit, then reply.`,
+			state: "queued",
+			needsReason: `${PACKED_LOCK_NOTE} (known board bug, fix in flight) - continuing automatically with the plain-git fallback. Cancel to stop it instead.`,
+			pendingPrompt: `${PACKED_LOCK_NOTE} (a known board bug, a fix is in flight). For this turn, commit with plain git instead of the commit helper: stage the same files with git add, commit with git commit, and go on. Do not ask about the lock error.`,
 		});
 		// An unrelated death keeps the generic rules.
 		expect(run("work", result({ exitCode: 1, stderrTail: "boom\n" }))).toEqual({

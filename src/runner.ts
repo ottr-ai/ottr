@@ -473,8 +473,8 @@ export const OOM_KILL = "The worker ran out of memory (OOM kill";
 const PACKED_LOCK_ERROR =
 	/The lock for the packed-ref file could not be obtained/;
 
-/** Opens the packed-lock fallback reason; classify matches it in the previous turn's
- * error, so a repeat parks instead of looping the same automatic continue. */
+/** Opens the packed-lock fallback reason; every occurrence of the error carries it,
+ * so the board and the card log name the same known bug. */
 export const PACKED_LOCK_NOTE =
 	"The commit helper hit the main-checkout guard's packed-refs lock";
 
@@ -822,10 +822,11 @@ const runLimitRule: ClassifyRule = (o, stage) =>
 		: null;
 
 /** The run ended with the commit helper's packed-refs lock error (OTTR-1400): a work
- * turn must not park on it. The first occurrence queues again with a resume message
- * that names the plain git commit path; a repeat parks (the fallback failed too, or
- * the turn keeps asking). Covers a death whose stderr names the error and a
- * needs_you outcome (report reason or ask) that quotes it. */
+ * turn must never park on it. Every occurrence queues again with a resume message
+ * that names the plain git commit path — the fallback's own locks live in
+ * `ottr-packed`, so a turn that follows it does not loop the error; the rule ends
+ * when the layout fix is live on every worker. Covers a death whose stderr names
+ * the error and a needs_you outcome (report reason or ask) that quotes it. */
 const packedLockRule: ClassifyRule = (o, stage) => {
 	const { result } = o;
 	const oc = result.outcome;
@@ -843,11 +844,6 @@ const packedLockRule: ClassifyRule = (o, stage) => {
 		asked,
 	].join("\n");
 	if (!PACKED_LOCK_ERROR.test(haystack)) return null;
-	if (o.previousError?.startsWith(PACKED_LOCK_NOTE))
-		return needsAt(
-			stage,
-			`${PACKED_LOCK_NOTE} again after the automatic continue. Commit with plain git by hand: stage the files with git add and commit with git commit, then reply.`,
-		);
 	return {
 		stage,
 		state: "queued",

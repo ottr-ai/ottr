@@ -8308,7 +8308,7 @@ function fakeMain(p: Partial<FakeMain> = {}): FakeMain {
 			m.aborts.push(op);
 			return m.abortErr;
 		},
-		removeLock: async () => {
+		removeLock: async (_mainPath, _file, _since) => {
 			m.unlocks += 1;
 			return m.abortErr;
 		},

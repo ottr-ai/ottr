@@ -108,23 +108,46 @@ not reproducible with the complete layout.]
 1. `layoutRole(".git")` moves from `closed` to `sticky`: `.git` is root:turn-gid
    1770. `relocatePackedRefs` stays as it is (the symlink and `ottr-packed` remain;
    the CLI keeps its lock path and the file stays root-owned and read-only).
-2. `protectPinned` also writes `gc.packRefs = false` into `.git/config` once (a
+2. `protectPinned` pre-creates the Git control files the sticky `.git` would
+   otherwise let a turn plant (send-back fix, measured on this host): a planted
+   `.git/commondir` redirects every git process's common dir — server git and the
+   sealed git stub trust `rev-parse --git-common-dir` (`openGitStub`), and a planted
+   one pointing at a bogus target makes git refuse the repo outright, while one
+   pointing at a turn-owned gitdir redirects the server's refs and objects; a
+   planted `.git/shallow` grafts reachability for every reader; an absent
+   `.git/index` lets the turn replace the index server git writes; an absent
+   `.git/hooks` lets the turn create a hook directory a root git would run. Each
+   name is pre-created root-owned 0444 (index 0644): `commondir` holds `.`, which
+   resolves to the git dir itself — from linked worktrees too; an empty `shallow`
+   parses as no grafts; an empty `index` is git's empty index; `hooks` is ensured
+   as a root dir. The sticky bit then denies the turn a create, rename, removal or
+   write at those names.
+3. `protectPinned` also writes `gc.packRefs = false` into `.git/config` once (a
    root-owned server file). A turn that runs `git gc` or triggers `gc --auto` (for
-   example after a fetch) then never starts `git pack-refs`, which would fail at the
-   rename over root's `packed-refs` and turn a routine auto-gc into a loud failure.
-   Server git paths never pack refs.
-3. The supervisor's main checkout pass learns the stale `index.lock`: a
-   `.git/index.lock` older than 2 minutes with no live turn of the project started
-   before it is unlinked, with the same keep-predicate and notice shape as the
-   operation aborts. The finding and the repair show in the board report through the
-   shared `describeFinding`.
-4. Until the fix is live everywhere, the board must not park a card on the helper's
-   error text. `classify` grows a rule ahead of the death rules: when a run ends
-   with "The lock for the packed-ref file could not be obtained" in its stderr, its
-   provider error, or a needs_you report/ask that quotes it, the first occurrence
-   queues the card again with a resume message that names the plain git commit path;
-   a second occurrence parks with the fallback spelled out. The wording lives in
-   src/runner.ts (board-side), not in src/prompts.ts.
+   example after a fetch) then never starts `git pack-refs`, which would fail at
+   the rename over root's `packed-refs` and turn a routine auto-gc into a loud
+   failure. Server git paths never pack refs.
+4. The supervisor's main checkout pass learns the stale gitdir locks
+   `index.lock` and `packed-refs.lock` (the turn uid can create both in the sticky
+   `.git`, and a stale one blocks server index writes or server ref transactions
+   until it goes). The finding covers every entry type — a regular file, a symlink
+   or a directory at the name each blocks server git and gets its own notice. The
+   repair keeps the keep-predicate (older than 2 minutes, no live turn started
+   before it) and `removeStaleLock` re-checks at removal time: the entry must be a
+   regular file, its mtime must still be at least 2 minutes old, and it must still
+   carry the exact mtime the inspection observed — so a lock that vanished and was
+   replaced by a live server git between the tick and the call is never the one
+   deleted (a refusal becomes the notice). The findings and the repairs show in
+   the board report through the shared `describeFinding`.
+5. Until the fix is live everywhere, the board must not park a card on the
+   helper's error text. `classify` grows a rule ahead of the death rules: when a
+   run ends with "The lock for the packed-ref file could not be obtained" in its
+   stderr, its provider error, or a needs_you report/ask that quotes it, the card
+   queues again with a resume message that names the plain git commit path — every
+   occurrence, no repeat exception (a parked card is what the change forbids; the
+   fallback's own locks live in `ottr-packed`, so a turn that follows it does not
+   loop the error). The wording lives in src/runner.ts (board-side), not in
+   src/prompts.ts.
 
 ### Prompt wording draft (NOT shipped; src/prompts.ts is a hard stop)
 
@@ -142,36 +165,55 @@ fallback.
 
 - The turn uid still cannot update `refs/heads/<target>` (`refs/heads` stays
   closed), cannot replace or remove root's `packed-refs` or its target (sticky deny
-  plus read-only file), and cannot create `refs/heads/<name>` outside `ott/`.
-  `git pack-refs` run by a turn fails at the rename over root's file; with
-  `gc.packRefs = false` neither gc nor auto-gc tries it.
-- A stale `.git/packed-refs.lock` left by a crashed helper: gix fails fast with the
-  same error text on the next commit (measured), and the classify rule's fallback
-  message tells the turn the plain git path, whose locks live in `ottr-packed`. The
-  supervisor leaves `*.lock` names alone; the next layout walk never touches them.
+  plus read-only file), cannot create `refs/heads/<name>` outside `ott/`, and
+  cannot plant the Git control files `commondir`, `shallow`, `index` or a `hooks`
+  dir (pre-created root-owned; change item 2). `git pack-refs` run by a turn fails
+  at the rename over root's file; with `gc.packRefs = false` neither gc nor auto-gc
+  tries it.
+- Accepted leftovers, with the reason each is safe: a turn-created `*.lock` other
+  than the two inspected ones (for example `config.lock`) blocks only the op it
+  names, which server flows rarely run, and the next run's layout walk leaves
+  locks alone by design; `branches/` (git's legacy URL shorthand, which no board
+  flow resolves) and `modules/` (read only after a submodule init no server flow
+  runs) stay unplanted-able but unheard; a planted operation state
+  (`MERGE_HEAD`, `rebase-merge`, ...) is the incident class the supervisor's
+  abort repair already bounds to a 2-minute window. `objects/info/alternates`
+  lives inside the turn-owned `objects` tree, a surface open since OTTR-1365 and
+  outside this card's diff.
+- A stale `.git/packed-refs.lock` left by a crashed helper: gix fails fast with
+  the same error text on the next commit (measured), the classify rule's fallback
+  message tells the turn the plain git path, whose locks live in `ottr-packed`, and
+  the supervisor's lock repair removes the stale file. The supervisor leaves every
+  other `*.lock` name alone; the layout walk never touches them.
 - A non-root board (development) applies no layout and checks no owners; the
   classify rule runs everywhere.
 - No schema change, no new npm dependency.
 
 ## Acceptance checks
 
-1. Mode-level (runs on any host): a fixture repo with relocated packed-refs and the
-   old closed `.git` mode makes the real helper commit fail with the gix lock error;
-   the same fixture under the new layout makes it pass. Covered in
-   src/turnUid.test.ts.
+1. Mode-level (non-root hosts only: the negative control needs a uid the modes
+   bind, root ignores 0555): a fixture repo with relocated packed-refs and the
+   old closed `.git` mode makes the real helper commit fail with the gix lock
+   error; the same fixture under the new layout makes it pass. Covered in
+   src/turnUid.test.ts as a user-only test.
 2. Real second uid (root only): after `protectMainCheckout`, the turn uid commits
    through the real helper on its card branch, concludes a cherry-pick and a merge
    with the git CLI, and cannot update `refs/heads/<target>`, replace, remove, or
-   write through the `packed-refs` symlink, or pack refs. Covered in
-   src/turnUid.test.ts as a `rootTest`.
+   write through the `packed-refs` symlink, pack refs, or change the pre-created
+   control files. Covered in src/turnUid.test.ts as a `rootTest`.
 3. Real second uid (root only), canary: the OTTR-1361 canary's second-uid test runs
    against a prepared repo that carries packed-refs, and its commit step (the real
    helper) passes. Covered in src/canaryTurn.test.ts.
-4. The supervisor unlinks a stale `.git/index.lock` (old, no live turn), leaves a
-   fresh one or one under a live turn, and the board report prints the finding.
-5. The classify rule: a death or a needs_you quoting the error requeues once with
-   the plain-git resume message; a repeat parks; an unrelated failure is untouched.
-6. `protectPinned` writes `gc.packRefs = false` and leaves an existing value alone.
+4. The supervisor finds a stale `index.lock` or `packed-refs.lock` of any entry
+   type (regular file, symlink, directory), removes a regular one only when it is
+   at least 2 minutes old and still carries the inspected mtime, keeps a fresh or
+   replaced lock, and the board report prints the finding.
+5. The classify rule: a death or a needs_you quoting the error requeues with the
+   plain-git resume message; every occurrence takes the same path (no park on this
+   error); an unrelated failure is untouched.
+6. `protectPinned` writes `gc.packRefs = false`, leaves an existing value alone,
+   pre-creates `commondir` (content `.`), `shallow` (empty), `index` (empty) and
+   `hooks`, and a turn uid can change none of them (root test).
 
 ## Non-goals
 

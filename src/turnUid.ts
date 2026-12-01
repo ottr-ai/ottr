@@ -857,6 +857,7 @@ function protectPinned(
 		const marked = rootOwnedMarker(gitFd);
 		ensureTurnDirs(gitFd);
 		relocatePackedRefs(gitFd);
+		ensureControlFiles(gitFd);
 		ensureNoAutoPackRefs(gitFd);
 		ensureExclude(gitFd, ids);
 		layoutTree(gitFd, ".git", ids);
@@ -1031,6 +1032,41 @@ function ensureExclude(gitFd: number, ids: TurnIdentity): void {
 		if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
 	} finally {
 		closeSync(infoFd);
+	}
+}
+
+/**
+ * Pre-creates the Git control files the sticky `.git` would otherwise let a
+ * turn plant (OTTR-1400 send-back): `.git/commondir` redirects every git
+ * process's common dir — server git and the sealed git stub trust
+ * `rev-parse --git-common-dir` (openGitStub) — `.git/shallow` grafts
+ * reachability for every reader, and, while absent, `.git/index` replaces
+ * the index server git writes. `hooks` is ensured as a root dir, so a turn
+ * cannot create a hook directory a root git would run. Each pre-creation is
+ * a measured no-op: `commondir` holds `.`, which resolves to the git dir
+ * itself (from linked worktrees too), an empty `shallow` parses as no
+ * grafts, an empty `index` is git's empty index, and git creates `hooks`
+ * itself. Root-owned 0444 (index 0644, so server git keeps writing it):
+ * the sticky bit then denies the turn a create, rename, removal or write.
+ * O_NOFOLLOW|O_EXCL: a planted entry at one of the names fails the run.
+ */
+function ensureControlFiles(gitFd: number): void {
+	const via = `/proc/self/fd/${gitFd}`;
+	const ensure = (name: string, content: string, mode: number) => {
+		try {
+			createExclusive(`${via}/${name}`, content);
+			chmodSync(`${via}/${name}`, mode);
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+		}
+	};
+	ensure("commondir", ".", 0o444);
+	ensure("shallow", "", 0o444);
+	ensure("index", "", 0o644);
+	try {
+		mkdirSync(`${via}/hooks`, 0o755);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
 	}
 }
 

@@ -2947,7 +2947,10 @@ try {
 	}
 
 	const hasOmp = Bun.which("omp") !== null;
-	const ompTest = hasOmp ? test : test.skip;
+	// The closed-dir negative control needs a real uid the modes bind: root
+	// ignores 0555 and would create the lock, so the test is user-only (the
+	// root coverage is ompRootTest below).
+	const ompTest = hasOmp && !isRoot ? test : test.skip;
 	const ompRootTest = isRoot && hasOmp ? test : test.skip;
 
 	ompTest(
@@ -3052,6 +3055,39 @@ try {
 			expect(readlinkSync(join(f.gitDir, "packed-refs"))).toBe(
 				"ottr-packed/packed-refs",
 			);
+
+			// The Git control files the sticky .git would otherwise let the
+			// turn plant are pre-created root-owned: commondir stays the
+			// no-op ".", shallow stays empty, both deny a write, rename and
+			// removal, and the common dir still resolves to the real .git.
+			for (const [name, want] of [
+				["commondir", "."],
+				["shallow", ""],
+			] as const) {
+				const p = join(f.gitDir, name);
+				expect(readFileSync(p, "utf8")).toBe(want);
+				expect(statSync(p).mode & 0o7777).toBe(0o444);
+				for (const argv of [
+					["sh", "-c", `echo x > '${p}'`],
+					["rm", p],
+					["sh", "-c", `echo x > t && mv t '${p}'`],
+				]) {
+					const r = asTurn(ids, f.wt, [...argv]);
+					expect([name, r.exitCode !== 0]).toEqual([name, true]);
+				}
+			}
+			expect(
+				realpathSync(
+					fixtureGit(
+						main,
+						"rev-parse",
+						"--path-format=absolute",
+						"--git-common-dir",
+					),
+				),
+			).toBe(realpathSync(f.gitDir));
+			expect(fixtureGit(main, "rev-parse", "refs/tags/t")).not.toBe("");
+			expect(statSync(join(f.gitDir, "hooks")).uid).toBe(0);
 			expect(layoutOwnerDrift(main, ids)).toEqual([]);
 		},
 	);

@@ -27,7 +27,7 @@ export type MainOp = "merge" | "cherry-pick" | "revert" | "rebase";
 
 export type MainFinding =
 	| { kind: "operation"; op: MainOp; file: string; since: number }
-	| { kind: "lock"; file: "index.lock"; since: number }
+	| { kind: "lock"; file: (typeof LOCK_FILES)[number]; since: number }
 	| {
 			kind: "ahead";
 			branch: string;
@@ -73,6 +73,16 @@ const BRANCH_STATE = [
 
 const DIRTY_CAP = 20;
 const LINE_CAP = 300;
+
+/**
+ * The gitdir lock files a turn can plant in the sticky `.git` (OTTR-1400)
+ * and a stale one of which blocks server git: `index.lock` blocks every
+ * server index write, `packed-refs.lock` every server ref transaction. A
+ * live lock's mtime is its creation, so the 2-minute age rule tells a live
+ * git from a leftover (LOCK_MIN_AGE_MS, the supervisor's MAIN_OP_STALE_MS).
+ */
+const LOCK_FILES = ["index.lock", "packed-refs.lock"] as const;
+const LOCK_MIN_AGE_MS = 2 * 60_000;
 /** Same cap as abortRealRebase: a planted oversized state fails closed. */
 const STATE_CAP = 16 * 1024 * 1024;
 
@@ -118,13 +128,16 @@ async function operationFindings(
 		if (st !== null)
 			out.push({ kind: "operation", op, file, since: st.mtimeMs });
 	});
-	// OTTR-1400: the turn uid can create `.git/index.lock` in the sticky git
-	// dir, and a stale one blocks every server git command until it goes.
-	const lockPaths = await gitPaths(mainPath, ["index.lock"]);
-	if (!Array.isArray(lockPaths)) return lockPaths;
-	const lock = lstatOrNull(lockPaths[0] as string);
-	if (lock !== null && lock.isFile())
-		out.push({ kind: "lock", file: "index.lock", since: lock.mtimeMs });
+	// OTTR-1400: the turn uid can create lock files in the sticky git dir,
+	// and a stale one blocks server git until it goes. Every entry type
+	// counts: a symlink or a directory at the name blocks server git just
+	// the same and gets its own notice.
+	for (const file of LOCK_FILES) {
+		const paths = await gitPaths(mainPath, [file]);
+		if (!Array.isArray(paths)) return paths;
+		const st = lstatOrNull(paths[0] as string);
+		if (st !== null) out.push({ kind: "lock", file, since: st.mtimeMs });
+	}
 	return out;
 }
 
@@ -297,21 +310,32 @@ function stateSize(paths: readonly string[]): number {
 }
 
 /**
- * Removes the stale `index.lock` (OTTR-1400): a plain unlink of the exact path
- * `git rev-parse --git-path index.lock` names, never following a symlink (an
- * index.lock that is a link or a dir stays and becomes the finding's notice).
- * null on success, else the error text.
+ * Removes the stale lock file `file` (`index.lock`, `packed-refs.lock`;
+ * OTTR-1400): a plain unlink of the exact path `git rev-parse --git-path`
+ * names, never following a symlink. Three guards keep a live git's lock
+ * alive: the entry must be a regular file (a symlink or dir is named, not
+ * removed), its mtime must be at least 2 minutes old (a live git's lock is
+ * its creation), and `since` — the mtime the inspection observed — must
+ * still match, so a lock that vanished and was replaced by a fresh server
+ * git between the tick and this call is never the one deleted. null on
+ * success (including an already-gone lock), else the error text.
  */
 export async function removeStaleLock(
 	mainPath: string,
+	file: (typeof LOCK_FILES)[number],
+	since: number,
 ): Promise<string | null> {
 	try {
-		const paths = await gitPaths(mainPath, ["index.lock"]);
+		const paths = await gitPaths(mainPath, [file]);
 		if (!Array.isArray(paths)) return paths.error;
 		const p = paths[0] as string;
 		const st = lstatOrNull(p);
 		if (st === null) return null;
 		if (!st.isFile()) return `${p} is not a regular file; not removed`;
+		if (Date.now() - st.mtimeMs < LOCK_MIN_AGE_MS)
+			return `${p} is younger than 2 minutes; not removed`;
+		if (st.mtimeMs !== since)
+			return `${p} changed since the inspection; not removed`;
 		unlinkSync(p);
 		return lstatOrNull(p) === null ? null : `${p} still present`;
 	} catch (e) {

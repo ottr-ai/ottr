@@ -9,6 +9,7 @@ import {
 	readlinkSync,
 	rmSync,
 	symlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -172,28 +173,78 @@ describe("inspectMainCheckout and abortOperation", () => {
 		expect(await abortOperation(dir, "rebase")).toBe("no rebase in progress");
 	});
 
-	test("a stale index.lock is found and removed, a non-file is only named", async () => {
+	test("a stale lock is found whatever it is and removed only stale, regular and unchanged", async () => {
 		const dir = repo();
+		const stale = Date.now() - 10 * 60_000;
 		// Absent: no finding, removal is a no-op.
 		expect(await inspectMainCheckout(dir, "main")).toEqual([]);
-		expect(await removeStaleLock(dir)).toBeNull();
-		// A planted regular file: found, removed.
+		expect(await removeStaleLock(dir, "index.lock", stale)).toBeNull();
+		// A planted regular file: found.
 		writeFileSync(join(dir, ".git", "index.lock"), "stale");
+		utimesSync(join(dir, ".git", "index.lock"), stale / 1000, stale / 1000);
+		const found = await inspectMainCheckout(dir, "main");
+		expect(found).toContainEqual({
+			kind: "lock",
+			file: "index.lock",
+			since: expect.any(Number),
+		});
+		// The lock a different git replaced since the inspection: mtime
+		// mismatch refuses, so the live replacement survives.
+		expect(await removeStaleLock(dir, "index.lock", stale + 1)).toContain(
+			"changed since the inspection",
+		);
+		expect(existsSync(join(dir, ".git", "index.lock"))).toBe(true);
+
+		// The exact race: the stale lock vanished and a live server git
+		// created its own fresh lock at the name before the removal ran.
+		// Both the age rule and the inspected mtime keep it alive.
+		writeFileSync(join(dir, ".git", "index.lock"), "live");
+		expect(await removeStaleLock(dir, "index.lock", stale)).toContain(
+			"younger than 2 minutes",
+		);
+		expect(existsSync(join(dir, ".git", "index.lock"))).toBe(true);
+		// The same fresh lock under its own (fresh) mtime: still too young.
+		const fresh = lstatSync(join(dir, ".git", "index.lock")).mtimeMs;
+		expect(await removeStaleLock(dir, "index.lock", fresh)).toContain(
+			"younger than 2 minutes",
+		);
+		// Back to the stale state the inspection saw: removed.
+		utimesSync(join(dir, ".git", "index.lock"), stale / 1000, stale / 1000);
+		expect(await removeStaleLock(dir, "index.lock", stale)).toBeNull();
+		expect(existsSync(join(dir, ".git", "index.lock"))).toBe(false);
+		expect(await inspectMainCheckout(dir, "main")).toEqual([]);
+
+		// packed-refs.lock gets the same treatment.
+		writeFileSync(join(dir, ".git", "packed-refs.lock"), "");
+		utimesSync(
+			join(dir, ".git", "packed-refs.lock"),
+			stale / 1000,
+			stale / 1000,
+		);
+		expect(await inspectMainCheckout(dir, "main")).toContainEqual({
+			kind: "lock",
+			file: "packed-refs.lock",
+			since: expect.any(Number),
+		});
+		expect(await removeStaleLock(dir, "packed-refs.lock", stale)).toBeNull();
+		expect(existsSync(join(dir, ".git", "packed-refs.lock"))).toBe(false);
+
+		// A symlink or a dir at the name is found but never removed.
+		symlinkSync("/etc/hostname", join(dir, ".git", "index.lock"));
 		expect(await inspectMainCheckout(dir, "main")).toContainEqual({
 			kind: "lock",
 			file: "index.lock",
 			since: expect.any(Number),
 		});
-		expect(await removeStaleLock(dir)).toBeNull();
-		expect(existsSync(join(dir, ".git", "index.lock"))).toBe(false);
-		expect(await inspectMainCheckout(dir, "main")).toEqual([]);
-		// A symlink or a dir at the name stays: the removal names it.
-		symlinkSync("/etc/hostname", join(dir, ".git", "index.lock"));
-		expect(await removeStaleLock(dir)).toContain("not a regular file");
+		expect(await removeStaleLock(dir, "index.lock", stale)).toContain(
+			"not a regular file",
+		);
 		expect(readlinkSync(join(dir, ".git", "index.lock"))).toBe("/etc/hostname");
 		rmSync(join(dir, ".git", "index.lock"));
 		mkdirSync(join(dir, ".git", "index.lock"));
-		expect(await removeStaleLock(dir)).toContain("not a regular file");
+		expect(await removeStaleLock(dir, "index.lock", stale)).toContain(
+			"not a regular file",
+		);
 		rmSync(join(dir, ".git", "index.lock"), { recursive: true });
 	});
 

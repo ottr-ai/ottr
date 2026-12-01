@@ -203,8 +203,12 @@ export interface MainCheckoutOps {
 	inspect(mainPath: string, branch: string): Promise<MainFinding[]>;
 	/** git's own abort of the operation; null on success, else the error text. */
 	abort(mainPath: string, op: MainOp): Promise<string | null>;
-	/** Removes a stale `index.lock` (OTTR-1400); null on success, else the error. */
-	removeLock(mainPath: string): Promise<string | null>;
+	/** Removes a stale gitdir lock (OTTR-1400); null on success, else the error. */
+	removeLock(
+		mainPath: string,
+		file: "index.lock" | "packed-refs.lock",
+		since: number,
+	): Promise<string | null>;
 	/** Paths whose owner differs from the layout the turn uid of `project` needs. */
 	ownerDrift(project: string, mainPath: string): LayoutDrift[];
 	/** Sets the layout owner of every drifted path; the count fixed. */
@@ -4423,8 +4427,10 @@ export function createSupervisor(
 		mainOwners(e, mc);
 	}
 
-	/** OTTR-1400: a stale `index.lock` gets the operation's keep-predicate, then
-	 * a direct unlink (no git abort removes it). */
+	/** OTTR-1400: a stale gitdir lock gets the operation's keep-predicate, then
+	 * a direct unlink (no git abort removes it). removeStaleLock re-checks the
+	 * age and the inspected mtime, so a lock a live server git created or
+	 * replaced between the tick and the removal is never deleted. */
 	async function mainLock(
 		e: SupervisorEntry,
 		mc: MainCheckoutOps,
@@ -4441,7 +4447,9 @@ export function createSupervisor(
 			);
 			return;
 		}
-		const err = await mc.removeLock(e.path).catch((x: unknown) => errmsg(x));
+		const err = await mc
+			.removeLock(e.path, f.file, f.since)
+			.catch((x: unknown) => errmsg(x));
 		if (err === null)
 			mainNotice(
 				e.name,

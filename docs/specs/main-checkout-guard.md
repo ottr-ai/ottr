@@ -97,10 +97,14 @@ Consequences for the turn uid:
   root's `packed-refs`. The turn can create new entries in `.git` (the 2026-11-27
   `CHERRY_PICK_HEAD` incident class); the supervisor aborts stale operation state and
   unlinks a stale `.git/index.lock` (section 2), and the layout walk absorbs any other
-  turn-created entry at the next run. The daemon writes `gc.packRefs = false` into
+  turn-created entry at the next run. The daemon pre-creates the Git control files
+  the sticky dir would let a turn plant — `commondir` (content `.`, which resolves
+  to the git dir itself), `shallow` (empty), `index` (empty), and `hooks` as a root
+  dir — as root-owned 0444 (index 0644), so a turn cannot plant, replace or remove
+  any of them ([packed-refs-commit-lock.md](packed-refs-commit-lock.md)). The daemon
+  writes `gc.packRefs = false` into
   `.git/config`, so a turn's `git gc` or `gc --auto` never starts `git pack-refs`,
-  which would fail at the rename over root's file
-  ([packed-refs-commit-lock.md](packed-refs-commit-lock.md)).
+  which would fail at the rename over root's file.
 - `git fetch` updates `refs/remotes`. `git stash` works through the sticky `refs`.
 
 The deep walk of the main working tree runs once. The daemon then writes the root-owned
@@ -138,8 +142,9 @@ runs it only for its project. `inspectMainCheckout` in src/mainCheckout.ts reads
 
 1. **Operation in progress**: `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`,
    `rebase-merge`, `rebase-apply` in the main checkout's gitdir, with the file mtime.
-   Since OTTR-1400 also a stale `index.lock` (the turn uid can create it in the
-   sticky `.git`, and it blocks every server git command until it goes).
+   Since OTTR-1400 also a stale `index.lock` or `packed-refs.lock`, of any
+   entry type (the turn uid can create both in the sticky `.git`, and either
+   blocks server git until it goes).
 2. **Ahead or diverged**: `refs/heads/<branch>` against `refs/remotes/origin/<branch>`,
    with the counts. Ahead means a fast-forward of origin. Diverged means both sides hold
    commits.
@@ -154,8 +159,13 @@ Repairs (safe cases):
 - A stale operation: no live turn of the project started before the state appeared, and
   the state is older than 2 minutes. The supervisor aborts it with `git <op> --abort`
   through sealed git (a rebase uses the existing sealed `abortRealRebase` recovery).
-- A stale `index.lock` (OTTR-1400): the same keep-predicate as an operation, and the
-  supervisor unlinks the file directly (no git abort removes it).
+- A stale `index.lock` or `packed-refs.lock` (OTTR-1400): the same keep-predicate
+  as an operation, and the supervisor unlinks the regular file directly (no git
+  abort removes it). The removal re-checks at call time that the entry is still a
+  regular file, still at least 2 minutes old, and still carries the mtime the
+  inspection observed, so a lock a live server git created or replaced between the
+  tick and the call is never deleted. A symlink or a directory at the name gets
+  the notice, never the removal.
 - A wrong owner: the supervisor sets the owner the layout requires (`fixLayoutOwners`).
 - An ahead main: the supervisor pushes it through `serverMergePush` (the Push to origin
   path) only when all of these hold: no merge turn of the project runs or prepares, the
