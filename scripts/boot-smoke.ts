@@ -1,5 +1,5 @@
 // Gate check: boot the real server from the file set the deployed image ships (the
-// Dockerfile.worker COPY list, node_modules linked) on a scratch port and prove the
+// Dockerfile.worker COPY list, node_modules copied) on a scratch port and prove the
 // home page bundles. Catches what tsc/biome/bun test cannot: an import of a file the
 // image does not ship (boot crash), and a broken index.html asset graph
 // (500 "Build Failed").
@@ -13,7 +13,6 @@ import {
 	readFileSync,
 	rmSync,
 	statSync,
-	symlinkSync,
 } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -113,13 +112,18 @@ for (const { src, dest } of imageShippedFiles(
 	cpSync(from, target, { recursive: true });
 }
 // The image installs production deps after the COPYs (bun install
-// --frozen-lockfile --production); the linked checkout node_modules stands in for it,
-// so the smoke runs no install and stays fast.
-symlinkSync(
-	join(repoRoot, "node_modules"),
-	join(imageDir, "node_modules"),
-	"junction",
-);
+// --frozen-lockfile --production); the dereferenced copy of the checkout
+// node_modules stands in for it, so the smoke runs no install and stays fast.
+// A copy, not a link: a turn-uid node_modules can be a symlink farm whose
+// entries point into the shared bun cache (outside every node_modules
+// ancestor), and Bun.build resolves a symlinked package entry to its realpath,
+// so a linked farm fails the bundle with `Could not resolve` (OTTR-1405).
+// Copied entries are real files, so resolution stays inside node_modules on
+// every layout.
+cpSync(join(repoRoot, "node_modules"), join(imageDir, "node_modules"), {
+	recursive: true,
+	dereference: true,
+});
 
 // The smoke's servers inherit only the smokeEnv allowlist, so the turn env's runner
 // coordinates never reach them: the board's fail-closed rule (vmRunnerFromEnv) refuses a
