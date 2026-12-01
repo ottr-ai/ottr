@@ -948,7 +948,12 @@ describe("gate slot helpers", () => {
 		});
 	});
 
-	test("a faulting storeFor counts the entries dead; the sweep drops them and never throws", async () => {
+	test("a faulting storeFor preserves the entries; the sweep only logs and never throws", async () => {
+		// Blocker [fail-open-liveness]: a read fault is UNKNOWN, not dead. The
+		// old rule swept on a fault and freed a live holder while its turn was
+		// still open. Fail-closed: a fault preserves the holder and every row;
+		// only a definitive read decides a sweep. A missing store stays a
+		// definite negative (no store, no live run).
 		const g = await openGlobal();
 		await g.gateSlotAcquire({
 			project: "p-1",
@@ -975,14 +980,73 @@ describe("gate slot helpers", () => {
 				log.push(line);
 			},
 		};
-		// A storeFor fault is the same "not live" rule as a missing store: both
-		// entries sweep — the waiter row drops and the holder frees — and the
-		// helper only logs.
 		await expect(sweepGateSlot(ops)).resolves.toBeUndefined();
-		expect(await g.gateSlotView()).toEqual({ holder: null, queue: [] });
+		const kept = await g.gateSlotView();
+		expect(kept.holder).toMatchObject({ project: "p-1", task: "t-1", turn: 1 });
+		expect(kept.queue).toHaveLength(1);
+		expect(kept.queue[0]).toMatchObject({ project: "p-2", task: "t-2" });
 		expect(log.join("\n")).toContain("gate-slot liveness read failed");
 		expect(log.join("\n")).toContain("registry down");
-		expect(log.join("\n")).toContain("swept 1 dead row(s); holder freed");
+		// The no-store case stays a definite negative: the sweep drops both.
+		const noStore: GateSlotOps = {
+			global: g,
+			storeFor: () => undefined,
+			schedule: () => {},
+			log: (line) => {
+				log.push(line);
+			},
+		};
+		await expect(sweepGateSlot(noStore)).resolves.toBeUndefined();
+		expect(await g.gateSlotView()).toEqual({ holder: null, queue: [] });
+	});
+
+	test("a liveness fault preserves a live holder and grants no newcomer", async () => {
+		// Blocker [fail-open-liveness] end to end: the holder's turn is open, the
+		// liveness read faults, the sweep keeps the holder, and a newcomer stays
+		// queued. Before the fix the same sequence freed the holder and granted
+		// the newcomer while the holder ran its gate.
+		const g = await openGlobal();
+		const p = await openProject(`p-fault-${seq}`);
+		const holder = await p.createTask("fault holder");
+		const hTurn = await p.startTurn(holder.id, "work", "holder turn", null);
+		const newcomer = await p.createTask("fault newcomer");
+		const nTurn = await p.startTurn(newcomer.id, "work", "newcomer turn", null);
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: holder.id,
+			turn: hTurn.id,
+			class: "suite",
+			now: 1_000,
+		});
+		const healthy = opsFor(g, { proj: p });
+		const faultOps: GateSlotOps = {
+			...healthy,
+			storeFor: (project) =>
+				project === "proj"
+					? {
+							getTask: (id) => p.getTask(id),
+							updateTask: (id, patch) => p.updateTask(id, patch),
+							listTurns: async () => {
+								throw new Error("store busy");
+							},
+						}
+					: undefined,
+		};
+		await expect(sweepGateSlot(faultOps)).resolves.toBeUndefined();
+		const view = await g.gateSlotView();
+		expect(view.holder).toMatchObject({ task: holder.id, turn: hTurn.id });
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: newcomer.id,
+				turn: nTurn.id,
+				class: "suite",
+				now: 2_000,
+			}),
+		).toEqual({ status: "queued", position: 2 });
+		// A later healthy read decides: the holder is live, so nothing sweeps.
+		await sweepGateSlot(healthy);
+		expect((await g.gateSlotView()).holder).toMatchObject({ task: holder.id });
 	});
 
 	test("a drop frees the holder of the task regardless of turn and advances the queue", async () => {
