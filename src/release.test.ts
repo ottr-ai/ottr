@@ -9,10 +9,11 @@ import {
 	readFileSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fixtureGitEnv, GIT_REPO_ENV } from "./gitRepoEnv.ts";
 import {
 	computeRelease,
@@ -1837,6 +1838,97 @@ describe("runReleaseCommand against real repos", () => {
 		// The release did not publish: no tag exists in the main repo.
 		expect(must(solo, "tag", "-l")).toBe("");
 	}, 60_000);
+
+	// The release worktree's git admin entry (<main>/.git/worktrees/<name>) sits in a
+	// directory the turn uid owns, and git takes the repository's config and hooks from
+	// the `commondir` file inside it. The pins trust the worktree, so an unchecked
+	// planted `commondir` would run another directory's hooks as the server uid
+	// (OTTR-1404 security review). Each test plants state a work turn could write.
+	describe("a planted git admin entry", () => {
+		function plantedRelease(name: string): {
+			solo: string;
+			sha: string;
+			wt: string;
+			admin: string;
+		} {
+			const solo = join(root, `solo-${name}`);
+			must(root, "init", "-q", "-b", "main", solo);
+			must(solo, "commit", "-q", "--allow-empty", "-m", "a");
+			const { sha, wt } = reviewed(solo, false);
+			return {
+				solo,
+				sha,
+				wt,
+				admin: join(solo, ".git", "worktrees", basename(wt)),
+			};
+		}
+
+		test("a commondir that names another repository is refused before any hook of it can run", async () => {
+			const { solo, sha, wt, admin } = plantedRelease("commondir");
+			// A valid bare clone holds the reviewed objects, so every board check passes
+			// against it; its reference-transaction hook runs on the command's `git tag`.
+			const decoy = join(root, "decoy-commondir.git");
+			must(root, "clone", "-q", "--bare", solo, decoy);
+			const hookMarker = join(root, "decoy-hook-ran.out");
+			const hook = join(decoy, "hooks", "reference-transaction");
+			writeFileSync(hook, `#!/bin/sh\ntouch ${hookMarker}\n`);
+			chmodSync(hook, 0o755);
+			writeFileSync(join(admin, "commondir"), `${decoy}\n`);
+			const err = await run("trust", sha, wt, "v3.5.0", {
+				mainPath: solo,
+				target: "main",
+			}).then(
+				() => null,
+				(e: unknown) => e,
+			);
+			// The exploit check comes first: the decoy's hook must never run as the server
+			// uid. Without the admin-entry check the command's git reads the decoy.
+			expect(existsSync(hookMarker)).toBe(false);
+			expect(String(err)).toContain(
+				"the release worktree's git admin entry is unsafe",
+			);
+			expect(must(solo, "tag", "-l")).toBe("");
+		}, 60_000);
+
+		test("a per-worktree config file is refused before the command starts", async () => {
+			const { solo, sha, wt, admin } = plantedRelease("worktree-config");
+			writeFileSync(
+				join(admin, "config.worktree"),
+				"[core]\n\thooksPath = /tmp\n",
+			);
+			const marker = join(root, "worktree-config-command.out");
+			const script = join(root, "worktree-config-release.sh");
+			writeFileSync(script, `#!/bin/sh\ntouch ${marker}\n`);
+			chmodSync(script, 0o755);
+			await expect(
+				runReleaseCommand({
+					command: script,
+					cwd: wt,
+					mainPath: solo,
+					originUrl: null,
+					target: "main",
+					sha,
+					version: "v3.6.0",
+					notesFile,
+					log: () => {},
+				}),
+			).rejects.toThrow("it carries a per-worktree config");
+			expect(existsSync(marker)).toBe(false);
+		}, 60_000);
+
+		test("a commondir that is a symlink is refused even when it names the right directory", async () => {
+			const { solo, sha, wt, admin } = plantedRelease("commondir-link");
+			// The link target could be swapped after the check, so a link is never trusted.
+			const target = join(root, "commondir-link-target");
+			writeFileSync(target, "../..\n");
+			rmSync(join(admin, "commondir"));
+			symlinkSync(target, join(admin, "commondir"));
+			await expect(
+				run("trust", sha, wt, "v3.7.0", { mainPath: solo, target: "main" }),
+			).rejects.toThrow("its commondir is not a regular file");
+			expect(must(solo, "tag", "-l")).toBe("");
+		}, 60_000);
+	});
 
 	test("a tag the origin already holds runs no git lfs command: the scan range is empty", async () => {
 		// The sprite is pushed: origin holds the pointer blob (its LFS object lives in

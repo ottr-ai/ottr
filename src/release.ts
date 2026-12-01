@@ -1,4 +1,11 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import {
+	existsSync,
+	lstatSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { childDatabaseEnv } from "./childEnv.ts";
@@ -1320,6 +1327,35 @@ async function claimedTagSha(
 }
 
 /**
+ * Why the release worktree's git admin entry (`<main>/.git/worktrees/<name>`) cannot be
+ * trusted, or null. The entry sits in a directory the turn uid owns, and git takes the
+ * repository's config, hooks and remote URLs from the `commondir` file inside it. The
+ * safe.directory pins trust this worktree (OTTR-1404), so a `commondir` that names
+ * another directory would run that directory's hooks and config as the server uid. The
+ * entry must be a real directory, `commondir` a regular file that resolves to the
+ * board's own `.git`, and no per-worktree config may exist. Checked before any git call
+ * reads the worktree: the board's own status reads follow `commondir` too.
+ */
+function adminEntryProblem(adminDir: string, commonDir: string): string | null {
+	try {
+		if (!lstatSync(adminDir).isDirectory()) return "it is not a directory";
+		const pointer = join(adminDir, "commondir");
+		if (!lstatSync(pointer).isFile())
+			return "its commondir is not a regular file";
+		const named = realpathSync(
+			resolve(adminDir, readFileSync(pointer, "utf8").trim()),
+		);
+		if (named !== realpathSync(commonDir))
+			return `its commondir names ${named}, not the board's repository`;
+		if (existsSync(join(adminDir, "config.worktree")))
+			return "it carries a per-worktree config";
+		return null;
+	} catch (e) {
+		return `it cannot be read (${(e as Error).message})`;
+	}
+}
+
+/**
  * Runs the project's release command instead of Ottr's tag, push and GitHub release, then checks its claim
  * with git: the tag is on origin (a local tag without origin), holds the reviewed commit, and is on the
  * target. A reply to a failed release card runs the command again, so the command must be idempotent.
@@ -1361,6 +1397,14 @@ export async function runReleaseCommand(o: {
 	if (gitdir === null || resolve(gitdir) !== expectedGitdir)
 		throw new Error(
 			"the release worktree does not link to the board's gitdir; publication refused",
+		);
+	const adminProblem = adminEntryProblem(
+		expectedGitdir,
+		join(o.mainPath, ".git"),
+	);
+	if (adminProblem !== null)
+		throw new Error(
+			`the release worktree's git admin entry is unsafe: ${adminProblem}; publication refused`,
 		);
 	const rows = await statusRows(o.cwd);
 	if (rows.length > 0) {

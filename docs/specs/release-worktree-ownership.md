@@ -66,6 +66,20 @@ and carries git's own stderr, redacted like every other output path, so an
 env fault surfaces with a clear reason instead of inside the operator's
 command output.
 
+The pins trust the worktree, and the worktree's git admin entry
+(`<main>/.git/worktrees/<name>`) lives in a directory the turn uid owns; git
+takes the repository's config, hooks and remote URLs from the `commondir`
+file inside it. Before any git call reads the worktree, `runReleaseCommand`
+therefore checks the entry (`adminEntryProblem`): it must be a real directory,
+`commondir` must be a regular file that resolves to the board's own `.git`
+(both sides by real path), and no `config.worktree` may exist. A failed
+check refuses the release with the reason named. The common `.git/config`
+and `.git/hooks` are root-owned in the protected layout, so the admin entry
+is the only turn-writable place that picks the repository's config.
+Forcing `GIT_COMMON_DIR` or `GIT_DIR` in the command's env is rejected:
+OTTR-1162 strips them because release scripts name their repos with path
+arguments.
+
 ## Alternatives considered
 
 - Give the worktree to root for the command's run and give it back after
@@ -150,6 +164,12 @@ foreign-owned-worktree fault to catch.
 8. Post-release redaction test: with `GH_TOKEN` allowlisted, a command that
    prints it and fails leaves only `gh=[REDACTED]` in the log lines and in
    the thrown error.
+9. Planted admin entry (runs on every runner): a decoy bare clone named by a
+   planted `commondir`, with a `hooks/reference-transaction` script that
+   touches a marker; the command runs `git tag`. The release is refused
+   before the command starts and the marker stays absent. Before the check,
+   the hook ran as the command's uid. A per-worktree `config.worktree` file
+   and a symlinked `commondir` are refused the same way.
 
 ## Acceptance checks
 
@@ -179,6 +199,14 @@ foreign-owned-worktree fault to catch.
   `safe.directory` for the pinned repositories themselves. That is the
   intent (exactly two paths), and the release card's log names the pins
   through the preflight if a path goes wrong.
+- The admin-entry check runs before the command starts, so it stops a
+  `commondir` planted by any earlier turn (the release card's own review turn
+  included). A same-uid process that rewrites `commondir` or swaps the admin
+  entry while the command runs is not stopped: the entry's parent directory
+  is turn-uid-writable and `GIT_COMMON_DIR` cannot be forced. The
+  post-release scratch entry starts root-owned (created by the server's git)
+  but sits in the same directory. Card OTTR-1407 owns the seal for the whole
+  run of both commands.
 
 ## Non-goals
 
