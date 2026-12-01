@@ -253,6 +253,14 @@ foreign-owned-worktree fault to catch.
   post-release scratch entry starts root-owned (created by the server's git)
   but sits in the same directory. Card OTTR-1407 owns the seal for the whole
   run of both commands.
+- Two weaker primitives came out of the review of the admin entry; neither
+  gives controlled content or a privilege gain, and neither is new in this
+  change, but the pins make both reachable to the command's git, so card
+  OTTR-1407's seal should cover them: a symlink planted at an admin-entry
+  file such as `index` or `logs/HEAD` is followed on write by git running as
+  the server uid (index-shaped content only), and `git update-index
+  --skip-worktree` on an entry's own `index` hides a tracked-file edit from
+  the board's clean-tree check (`statusRows`, unchanged by this change).
 
 ## Non-goals
 
