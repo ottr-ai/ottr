@@ -6,6 +6,7 @@
 import {
 	cpSync,
 	existsSync,
+	linkSync,
 	lstatSync,
 	mkdtempSync,
 	readdirSync,
@@ -326,8 +327,8 @@ function stateSize(paths: readonly string[]): number {
 }
 
 /**
- * Removes the stale lock file `file` (`index.lock`, `packed-refs.lock`;
- * OTTR-1400) without ever unlinking the shared name (send-back 2): the
+ * Removes the stale lock file `file` (`index.lock`; OTTR-1400) without
+ * ever unlinking the shared name (send-back 2): the
  * entry is moved atomically into a root-only quarantine inside the git dir,
  * the age and identity checks run against the quarantined inode, and only
  * that private path is unlinked. A lock a live server git creates at the
@@ -359,13 +360,26 @@ export async function removeStaleLock(
 			}
 			const st = lstatSync(lockPath);
 			const refuse = (why: string): string => {
-				// Put the original back unless a live git took the name.
-				if (lstatOrNull(p) === null) renameSync(lockPath, p);
-				else {
-					kept = true;
-					return `${why}; the original sits at ${lockPath}`;
+				// Put the original back without ever overwriting the name:
+				// link fails with EEXIST when a live git acquired the name
+				// between the move and the restoration, and the original
+				// then stays in the quarantine (named in the message).
+				try {
+					linkSync(lockPath, p);
+					unlinkSync(lockPath);
+					return why;
+				} catch (err) {
+					const code = (err as NodeJS.ErrnoException).code;
+					// EEXIST: a live git acquired the name. EPERM: the
+					// quarantined entry is a directory, which cannot be
+					// linked. Both keep the original in the quarantine
+					// instead of touching the shared name.
+					if (code === "EEXIST" || code === "EPERM") {
+						kept = true;
+						return `${why}; the original sits at ${lockPath}`;
+					}
+					throw err;
 				}
-				return why;
 			};
 			if (!st.isFile())
 				return refuse(`${p} is not a regular file; not removed`);

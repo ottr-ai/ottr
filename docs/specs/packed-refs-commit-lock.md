@@ -194,7 +194,34 @@ missed line in a correct design and blocker 6's quoted probe no longer exists
 on the branch. The replaced approach: the migration has an exhaustive
 post-condition — after `unpackPackedRefs`, an lstat of every packed-refs
 related name (`packed-refs`, `packed-refs.lock`, `ottr-packed`) throws —
-asserted at lstat level in the tests, never with `existsSync`. Second: blocker 6's quoted probe belongs to
+asserted at lstat level in the tests, never with `existsSync`.
+
+**Send-back 2 (fuzz-found primitive defects).** The checker's probes found
+three defects that reading could not enumerate — the shared premise of the
+earlier fixes (*each escape is a distinct site to patch*) was wrong; the
+replaced approach makes the migration's primitives fail-safe by construction:
+
+- **Descriptor leak** (a 1200-tag pack hit EMFILE under the 1024 limit and
+  aborted preparation): `writeLooseRef` reattached its fd without closing the
+  parent on the mkdir branch, leaking one descriptor per nested level. Fixed:
+  the parent is closed before reattaching. Regression test: a 200-level ref
+  chain must leave the process's open-descriptor count within 5 of its
+  baseline (red before the fix: ~200 leaked).
+- **Blocking special file** (a real second uid planted a FIFO in the legacy
+  root:turn-gid dir and froze the worker): the child sweep opened entries with
+  plain `O_RDONLY` before checking their type. Fixed: the sweep `lstat`s first
+  and never opens a special file — symlinks, FIFOs, sockets and devices are
+  unlinked without being opened. Regression test: a planted FIFO must be
+  removed without blocking (red before: the test froze).
+- **Lock-restoration overwrite** (a live lock acquired during the refusal was
+  replaced by the original): the refusal restored by check-then-rename. Fixed:
+  the restoration `link`s the quarantined inode onto the name atomically
+  (EEXIST keeps the original in the quarantine and names it; a directory in
+  the quarantine is kept the same way — EPERM) and only then unlinks the
+  quarantine copy, so no racing acquisition can ever be overwritten.
+  Regression test: the restoration must never probe the shared name (the old
+  code's `lstat` probe was the check-then-act window; red before, green
+  after). Second: blocker 6's quoted probe belongs to
 the round-3 tree and no longer exists on this branch — the root test's write
 cases were removed with the symlink itself, replaced by closed-dir EACCES
 refusals that are uid-independent; the root test's assertions were re-audited

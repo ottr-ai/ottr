@@ -1159,34 +1159,27 @@ function removeDirChildrenAnchored(dirFd: number, depth: number): void {
 	const dirVia = `/proc/self/fd/${dirFd}`;
 	for (const name of readdirSync(dirVia)) {
 		const childPath = `${dirVia}/${name}`;
-		let childFd: number;
-		let isDir: boolean;
-		try {
-			childFd = openSync(childPath, fsConstants.O_RDONLY | oNoFollow);
-			isDir = fstatSync(childFd).isDirectory();
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code === "ELOOP") {
-				// A symlink child: unlink the link itself.
-				unlinkSync(childPath);
-				continue;
-			}
-			throw err;
-		}
-		closeSync(childFd);
-		if (isDir) {
-			const subFd = openSync(
-				childPath,
-				fsConstants.O_RDONLY | oNoFollow | fsConstants.O_DIRECTORY,
-			);
-			try {
-				removeDirChildrenAnchored(subFd, depth + 1);
-			} finally {
-				closeSync(subFd);
-			}
-			rmdirSync(childPath);
-		} else {
+		// lstat decides the type without opening: a planted FIFO or other
+		// special file would block a plain O_RDONLY open forever (a real
+		// second uid froze the worker this way). Nothing here is ever
+		// opened before its type is known.
+		const st = lstatSync(childPath);
+		if (st.isSymbolicLink() || !st.isDirectory()) {
+			// A symlink child is unlinked as a link; a FIFO, socket or
+			// device is unlinked without ever being opened.
 			unlinkSync(childPath);
+			continue;
 		}
+		const subFd = openSync(
+			childPath,
+			fsConstants.O_RDONLY | oNoFollow | fsConstants.O_DIRECTORY,
+		);
+		try {
+			removeDirChildrenAnchored(subFd, depth + 1);
+		} finally {
+			closeSync(subFd);
+		}
+		rmdirSync(childPath);
 	}
 }
 
@@ -1240,7 +1233,11 @@ function writeLooseRef(gitFd: number, ref: string, sha: string): void {
 				} catch (err) {
 					if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
 				}
-				fd = pinChild(fd, name);
+				// Close the parent before reattaching the fd: a deep ref
+				// chain would otherwise leak one descriptor per level.
+				const created = pinChild(fd, name);
+				if (fd !== gitFd) closeSync(fd);
+				fd = created;
 			} else {
 				if (fd !== gitFd) closeSync(fd);
 				fd = next;

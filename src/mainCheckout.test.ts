@@ -240,12 +240,18 @@ describe("inspectMainCheckout and abortOperation", () => {
 			"not a regular file",
 		);
 		expect(readlinkSync(join(dir, ".git", "index.lock"))).toBe("/etc/hostname");
+		// The symlink case was link-restored to the name: clear it for the
+		// directory case.
 		rmSync(join(dir, ".git", "index.lock"));
 		mkdirSync(join(dir, ".git", "index.lock"));
-		expect(await removeStaleLock(dir, "index.lock", stale)).toContain(
-			"not a regular file",
-		);
-		rmSync(join(dir, ".git", "index.lock"), { recursive: true });
+		const dirRefusal = await removeStaleLock(dir, "index.lock", stale);
+		expect(dirRefusal).toContain("not a regular file");
+		// A directory cannot be link-restored: it stays in the quarantine,
+		// named in the refusal, and the cleanup removes it from there.
+		const kept = /the original sits at (\S+)/.exec(dirRefusal ?? "")?.[1];
+		expect(kept).toBeDefined();
+		expect(existsSync(kept!)).toBe(true);
+		rmSync(kept!, { recursive: true });
 	});
 
 	test("a lock swapped at the unlink loses the stale inode, never the live one", async () => {
@@ -269,6 +275,39 @@ describe("inspectMainCheckout and abortOperation", () => {
 		}
 		// The live lock survived the removal; only the stale inode is gone.
 		expect(readFileSync(join(dir, ".git", "index.lock"), "utf8")).toBe("live");
+	});
+
+	test("the restoration never probes the shared name (no overwrite window)", async () => {
+		const dir = repo();
+		const stale = Date.now() - 10 * 60_000;
+		writeFileSync(join(dir, ".git", "index.lock"), "stale");
+		utimesSync(join(dir, ".git", "index.lock"), stale / 1000, stale / 1000);
+		// The inspection mtime differs from the lock's: the removal must
+		// refuse and restore.
+		const since = lstatSync(join(dir, ".git", "index.lock")).mtimeMs + 1000;
+		// The send-back blocker 9's probe: a live server git acquires the
+		// shared name while the function works. The old restoration checked
+		// the name (lstat) and then renamed over it - a check-then-act
+		// window. The new restoration links atomically and never probes the
+		// shared name, so no racing acquisition can be overwritten.
+		const fsMod = await import("node:fs");
+		const real = fsMod.lstatSync;
+		const probed: string[] = [];
+		const swap = spyOn(fsMod, "lstatSync").mockImplementation(((p: unknown) => {
+			const s = String(p);
+			if (s.endsWith("index.lock")) probed.push(s);
+			return real(p as string);
+		}) as unknown as typeof fsMod.lstatSync);
+		try {
+			expect(await removeStaleLock(dir, "index.lock", since)).toContain(
+				"changed since the inspection",
+			);
+		} finally {
+			swap.mockRestore();
+		}
+		expect(probed).toEqual([]);
+		// The original was restored untouched.
+		expect(readFileSync(join(dir, ".git", "index.lock"), "utf8")).toBe("stale");
 	});
 
 	test("a re-appeared packed-refs file is named until the daemon unpacks it", async () => {

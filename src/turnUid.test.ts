@@ -2898,6 +2898,53 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 		expect(existsSync(join(outsideGit, "packed-refs"))).toBe(false);
 	});
 
+	test("writeLooseRef does not leak a descriptor per nested ref dir", () => {
+		// Send-back blocker 10: a 200-level ref chain leaked one pinned
+		// descriptor per level (a real 1200-tag pack hit EMFILE under the
+		// 1024 limit and aborted the run's preparation).
+		const fresh = join(freshDir("packed-deep"), ".git");
+		mkdirSync(fresh);
+		const sha = "e".repeat(40);
+		const segs = Array.from({ length: 200 }, (_, i) => `s${i}`);
+		const ref = ["refs", "heads", "ott", ...segs].join("/");
+		writeFileSync(
+			join(fresh, "packed-refs"),
+			`${sha} ${ref}
+`,
+		);
+		const before = readdirSync("/proc/self/fd").length;
+		unpackAt(fresh);
+		const after = readdirSync("/proc/self/fd").length;
+		expect(after - before).toBeLessThanOrEqual(5);
+		expect(
+			readFileSync(join(fresh, "refs", "heads", "ott", ...segs), "utf8"),
+		).toBe(`${sha}
+`);
+	});
+
+	test("a planted FIFO in the legacy dir is removed without blocking", () => {
+		// Send-back blocker 11: a real second uid planted a FIFO in the
+		// legacy root:turn-gid dir and the migration blocked forever on the
+		// plain O_RDONLY open (the whole run froze).
+		const legacy = join(freshDir("packed-fifo"), ".git");
+		mkdirSync(join(legacy, "ottr-packed"), { recursive: true });
+		const sha = "f".repeat(40);
+		writeFileSync(
+			join(legacy, "ottr-packed", "packed-refs"),
+			`${sha} refs/tags/t
+`,
+		);
+		const fifo = join(legacy, "ottr-packed", "blocker");
+		expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+		unpackAt(legacy);
+		expect(existsSync(fifo)).toBe(false);
+		expect(existsSync(join(legacy, "ottr-packed"))).toBe(false);
+		expect(readFileSync(join(legacy, "refs", "tags", "t"), "utf8")).toBe(
+			`${sha}
+`,
+		);
+	});
+
 	test("unpackPackedRefs refuses packed ref names that escape the git dir", () => {
 		// The chain's escape (send-back 3): a planted packed-refs with ..
 		// segments made the root daemon write outside .git — git control
