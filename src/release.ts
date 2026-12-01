@@ -7,7 +7,7 @@ import {
 	rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { childDatabaseEnv } from "./childEnv.ts";
 import { gitAuthEnv, parseGitToken, parseGitUrl } from "./gitHosts.ts";
 import { ghEnvFor, githubHost, hostMatcher } from "./githubHost.ts";
@@ -24,7 +24,6 @@ import {
 	gitSecrets,
 	hostedGitAuth,
 	pushLfsObjects,
-	readGitdir,
 	redact,
 	redactUrlCredentials,
 	rowPath,
@@ -1327,14 +1326,45 @@ async function claimedTagSha(
 }
 
 /**
+ * One-line pointer files (the worktree's `.git` gitfile and the admin entry's `commondir`)
+ * as git reads them: after the literal `prefix`, git strips only the trailing CR and LF
+ * and takes every other byte as the path. A trimmed or whitespace-tolerant read names a
+ * different path than git whenever the value has leading or trailing whitespace, so such
+ * a value, an inner line break or a NUL is refused (parser differential: a planted
+ * ` ../..` made git's common dir the planted ` ..` link while a trimmed read approved
+ * the board's own `.git`). Null when the value cannot be read the way git reads it.
+ */
+function pointerValue(raw: string, prefix: string): string | null {
+	if (!raw.startsWith(prefix)) return null;
+	const value = raw.slice(prefix.length).replace(/[\r\n]+$/, "");
+	if (value === "" || value !== value.trim() || /[\r\n\0]/.test(value))
+		return null;
+	return value;
+}
+
+/** The admin entry path the worktree's `.git` gitfile names, read as git reads it, or null. */
+function gitfileTarget(worktree: string): string | null {
+	try {
+		const file = join(worktree, ".git");
+		if (!lstatSync(file).isFile()) return null;
+		// latin1 keeps bytes one to one, so no BOM or Unicode-space normalisation hides a byte.
+		const value = pointerValue(readFileSync(file, "latin1"), "gitdir: ");
+		return value === null ? null : resolve(worktree, value);
+	} catch {
+		return null;
+	}
+}
+
+/**
  * Why the release worktree's git admin entry (`<main>/.git/worktrees/<name>`) cannot be
  * trusted, or null. The entry sits in a directory the turn uid owns, and git takes the
  * repository's config, hooks and remote URLs from the `commondir` file inside it. The
  * safe.directory pins trust this worktree (OTTR-1404), so a `commondir` that names
  * another directory would run that directory's hooks and config as the server uid. The
- * entry must be a real directory, `commondir` a regular file that resolves to the
- * board's own `.git`, and no per-worktree config may exist. Checked before any git call
- * reads the worktree: the board's own status reads follow `commondir` too.
+ * entry must be a real directory, `commondir` a regular file whose value, read as git
+ * reads it, is `../..` (what git writes) or the absolute path of the board's own `.git`,
+ * and no per-worktree config may exist. Checked before any git call reads the worktree:
+ * the board's own status reads follow `commondir` too.
  */
 function adminEntryProblem(adminDir: string, commonDir: string): string | null {
 	try {
@@ -1342,11 +1372,13 @@ function adminEntryProblem(adminDir: string, commonDir: string): string | null {
 		const pointer = join(adminDir, "commondir");
 		if (!lstatSync(pointer).isFile())
 			return "its commondir is not a regular file";
-		const named = realpathSync(
-			resolve(adminDir, readFileSync(pointer, "utf8").trim()),
-		);
-		if (named !== realpathSync(commonDir))
-			return `its commondir names ${named}, not the board's repository`;
+		const value = pointerValue(readFileSync(pointer, "latin1"), "");
+		const named =
+			value === null || (value !== "../.." && !isAbsolute(value))
+				? null
+				: realpathSync(value === "../.." ? join(adminDir, "../..") : value);
+		if (named === null || named !== realpathSync(commonDir))
+			return `its commondir names ${JSON.stringify(value)}, not the board's repository`;
 		if (existsSync(join(adminDir, "config.worktree")))
 			return "it carries a per-worktree config";
 		return null;
@@ -1390,11 +1422,11 @@ export async function runReleaseCommand(o: {
 	// runs there: the .git link must name the board's gitdir (a planted link could
 	// speak for another repo), the tree must hold no tracked or untracked change,
 	// and HEAD must be the reviewed commit.
-	const gitdir = readGitdir(o.cwd);
+	const gitdir = gitfileTarget(o.cwd);
 	const expectedGitdir = resolve(
 		join(o.mainPath, ".git", "worktrees", basename(o.cwd)),
 	);
-	if (gitdir === null || resolve(gitdir) !== expectedGitdir)
+	if (gitdir === null || gitdir !== expectedGitdir)
 		throw new Error(
 			"the release worktree does not link to the board's gitdir; publication refused",
 		);

@@ -1928,6 +1928,68 @@ describe("runReleaseCommand against real repos", () => {
 			).rejects.toThrow("its commondir is not a regular file");
 			expect(must(solo, "tag", "-l")).toBe("");
 		}, 60_000);
+
+		test("a commondir that git reads differently than a trimmed read is refused before any hook runs", async () => {
+			const { solo, sha, wt, admin } = plantedRelease("commondir-space");
+			// Parser differential: git strips only the trailing line break, so a leading
+			// space is part of the path (`<admin>/ ../..`), while a trimmed read sees
+			// `../..` and the board's own `.git`. A planted ` ..` link under the entry
+			// then makes git's common dir the decoy's.
+			const decoy = join(root, "decoy-space.git");
+			must(root, "clone", "-q", "--bare", solo, decoy);
+			mkdirSync(join(decoy, "sub"));
+			symlinkSync(join(decoy, "sub"), join(admin, " .."));
+			const hookMarker = join(root, "decoy-space-hook-ran.out");
+			const hook = join(decoy, "hooks", "reference-transaction");
+			writeFileSync(hook, `#!/bin/sh\ntouch ${hookMarker}\n`);
+			chmodSync(hook, 0o755);
+			writeFileSync(join(admin, "commondir"), " ../..\n");
+			const err = await run("trust", sha, wt, "v3.8.0", {
+				mainPath: solo,
+				target: "main",
+			}).then(
+				() => null,
+				(e: unknown) => e,
+			);
+			expect(existsSync(hookMarker)).toBe(false);
+			expect(String(err)).toContain(
+				"the release worktree's git admin entry is unsafe",
+			);
+		}, 60_000);
+
+		test("a commondir with a byte-order mark is refused", async () => {
+			const { solo, sha, wt, admin } = plantedRelease("commondir-bom");
+			writeFileSync(join(admin, "commondir"), "\ufeff../..\n");
+			await expect(
+				run("trust", sha, wt, "v3.9.0", { mainPath: solo, target: "main" }),
+			).rejects.toThrow("the release worktree's git admin entry is unsafe");
+			expect(must(solo, "tag", "-l")).toBe("");
+		}, 60_000);
+
+		test("a gitfile that git reads as a relative path is refused", async () => {
+			const { solo, sha, wt, admin } = plantedRelease("gitfile-space");
+			// `gitdir:  <path>` (two spaces): a trimmed read names the board's admin
+			// entry, git reads ` <path>` as a path under the worktree.
+			writeFileSync(join(wt, ".git"), `gitdir:  ${admin}\n`);
+			await expect(
+				run("trust", sha, wt, "v3.10.0", { mainPath: solo, target: "main" }),
+			).rejects.toThrow(
+				"the release worktree does not link to the board's gitdir",
+			);
+			expect(must(solo, "tag", "-l")).toBe("");
+		}, 60_000);
+
+		test("a commondir that names the board's repository by its absolute path still passes", async () => {
+			const { solo, sha, wt, admin } = plantedRelease("commondir-absolute");
+			// Git accepts an absolute commondir; the check must not refuse the one value
+			// that is also correct.
+			writeFileSync(join(admin, "commondir"), `${join(solo, ".git")}\n`);
+			const out = await run("trust", sha, wt, "v3.11.0", {
+				mainPath: solo,
+				target: "main",
+			});
+			expect(out).toMatch(/^release command published v3\.11\.0 at /);
+		}, 60_000);
 	});
 
 	test("a tag the origin already holds runs no git lfs command: the scan range is empty", async () => {
