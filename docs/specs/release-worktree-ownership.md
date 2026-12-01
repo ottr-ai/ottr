@@ -71,36 +71,43 @@ The pins trust the worktree, and the worktree's git admin entry
 takes the repository's config, hooks and remote URLs from the `commondir`
 file inside it. Before any git call reads the worktree, `runReleaseCommand`
 therefore checks that git will open exactly the board's own entry
-(`gitfileTarget`, `adminEntryProblem`).
+(`pointerIs`, `adminEntryProblem`).
 
-The bug class, found three times by the merge turn's security review: the
-board interprets a pointer value with its own rules (a trimmed read, a
-whitespace-tolerant regex, a lexical `resolve`), while git reads the same
-bytes its own way (only the trailing line break stripped, `..` resolved
-through the file system, links followed). Any difference lets the planted
-state choose the repository git opens, and then that repository's hooks and
-config run as the server uid. Each of the three instances was reproduced
-with git 2.47.3 and a decoy `reference-transaction` hook (a leading-space
-`commondir` plus a planted ` ..` link; and a gitfile value
-`<main>/.git/worktrees/x/../<name>` with `x` a link). Fixing each instance
-left the next one open, so the design removes the interpretation instead:
+The bug class, found four times by the merge turn's security review: the
+board interprets a pointer value with its own rules, while git reads the same
+bytes its own way. Any difference lets the planted state choose the
+repository git opens, and then that repository's hooks and config run as the
+server uid. The four instances, each reproduced with git 2.47.3 and a decoy
+repository's hook or fsmonitor script:
 
-- Accept only the spelling git writes, so there is nothing to interpret. The
-  `.git` gitfile must start with the literal `gitdir: ` and hold the board's
-  admin entry path as a canonical absolute path (no `.`, `..` or empty
-  segment, no trailing separator, so the lexical and the physical reading
-  agree). The `commondir` value must be exactly `../..` (what git writes) or
-  the canonical absolute path of the board's own `.git`. Both files are read
-  byte for byte (latin1), only the trailing CR and LF are stripped, and a
-  value with leading or trailing whitespace, an inner line break or a NUL is
-  refused.
+1. A trimmed `commondir` (git keeps a leading space as part of the path): a
+   planted ` ../..` plus a planted ` ..` link under the entry.
+2. A whitespace-tolerant gitfile regex (`gitdir:  <path>` with two spaces
+   reads as a path relative to the worktree for git).
+3. A lexical `resolve` of the gitfile value (git walks `..` through the file
+   system): `<main>/.git/worktrees/x/../<name>` with `x` a link.
+4. An absolute `commondir` resolved by the board in its own process context
+   (`/proc/self/cwd/<rel>` names the server's directory for the board and the
+   worktree for git).
+
+Fixing each instance left the next one open, so the design removes the
+interpretation instead of improving it:
+
+- No parsing. The `.git` gitfile must hold exactly `gitdir: ` plus the admin
+  entry path the board derives from the project path (on Windows also the
+  forward-slash spelling git writes). `commondir` must hold exactly `../..`,
+  the only value git writes. Both are regular files (not links) compared byte
+  for byte against the board's own string, with only the trailing CR and LF
+  stripped as git does, so nothing about the value is interpreted and a path
+  with spaces or non-ASCII characters passes unchanged. An absolute
+  `commondir` is refused even when it names the board's repository, and so is
+  a relative gitfile value (git 2.47 never writes either; the latter needs
+  `worktree.useRelativePaths`).
 - Check the physical identity, not the spelling: the entry must be a real
   directory (not a link) whose real path is
   `<real common dir>/worktrees/<name>`, so no link on the way can move what
-  git opens; `commondir` must be a regular file (not a link) and its value
-  must resolve to the real common dir; no `config.worktree` may exist.
-- Relative gitfile values are refused: git 2.47 never writes one for a
-  linked worktree (`worktree.useRelativePaths` is off).
+  git opens, and from that entry `../..` is the real common dir by
+  construction; no `config.worktree` may exist.
 
 A failed check refuses the release with the reason named. The common
 `.git/config` and `.git/hooks` are root-owned in the protected layout, so the
@@ -205,8 +212,10 @@ foreign-owned-worktree fault to catch.
    byte-order-mark case, a two-space `.git` gitfile case, loops over the
    non-canonical spellings of the gitfile path (trailing slash, `//`, `.`)
    and of `commondir` (`../../`, `../.`, `..//..`, a trailing slash, a `..`
-   segment), a linked `worktrees` directory, and a guard that the absolute
-   `commondir` value git also accepts still passes.
+   segment, a `/proc/self/cwd` path), an absolute `commondir` that names the
+   board's repository (refused), a linked `worktrees` directory, and a guard
+   that a project directory with spaces and non-ASCII characters still
+   releases.
 
 ## Acceptance checks
 

@@ -7,7 +7,7 @@ import {
 	rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, isAbsolute, join, parse, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { childDatabaseEnv } from "./childEnv.ts";
 import { gitAuthEnv, parseGitToken, parseGitUrl } from "./gitHosts.ts";
 import { ghEnvFor, githubHost, hostMatcher } from "./githubHost.ts";
@@ -1326,49 +1326,24 @@ async function claimedTagSha(
 }
 
 /**
- * One-line pointer files (the worktree's `.git` gitfile and the admin entry's `commondir`)
- * as git reads them: after the literal `prefix`, git strips only the trailing CR and LF
- * and takes every other byte as the path. A trimmed or whitespace-tolerant read names a
- * different path than git whenever the value has leading or trailing whitespace, so such
- * a value, an inner line break or a NUL is refused (parser differential: a planted
- * ` ../..` made git's common dir the planted ` ..` link while a trimmed read approved
- * the board's own `.git`). Null when the value cannot be read the way git reads it.
+ * Whether `file` is a regular file (not a link) holding exactly `expected`, the way git
+ * reads a one-line pointer file: only the trailing CR and LF are stripped and every
+ * other byte counts. Byte equality with a string the board derived itself leaves nothing
+ * to interpret. Every earlier version interpreted the value and was bypassed: a trimmed
+ * read (a leading space is part of git's path), a whitespace-tolerant regex, a lexical
+ * `..` (git walks it through a link), and an absolute `commondir` that the board
+ * resolved in its own process context (`/proc/self/cwd` names another directory for
+ * git). Reproduced with git 2.47.3 and a decoy repository's hook each time.
  */
-function pointerValue(raw: string, prefix: string): string | null {
-	if (!raw.startsWith(prefix)) return null;
-	const value = raw.slice(prefix.length).replace(/[\r\n]+$/, "");
-	if (value === "" || value !== value.trim() || /[\r\n\0]/.test(value))
-		return null;
-	return value;
-}
-
-/**
- * An absolute path in the one spelling that reads the same lexically and physically: no
- * `.`, `..` or empty segment after the root and no trailing separator. The board compares
- * pointer values lexically, while git walks them through the file system, where `x/..`
- * leaves the target of a link `x` (parser differential: `<main>/.git/worktrees/x/../<name>`
- * normalised to the board's admin entry while git opened a decoy). Git writes only this
- * spelling.
- */
-function isCanonicalPath(value: string): boolean {
-	if (!isAbsolute(value)) return false;
-	const rest = value.slice(parse(value).root.length);
-	return (
-		rest !== "" &&
-		rest.split(/[\\/]/).every((s) => s !== "" && s !== "." && s !== "..")
-	);
-}
-
-/** The admin entry path the worktree's `.git` gitfile names, read as git reads it, or null. */
-function gitfileTarget(worktree: string): string | null {
+function pointerIs(file: string, expected: string): boolean {
 	try {
-		const file = join(worktree, ".git");
-		if (!lstatSync(file).isFile()) return null;
-		// latin1 keeps bytes one to one, so no BOM or Unicode-space normalisation hides a byte.
-		const value = pointerValue(readFileSync(file, "latin1"), "gitdir: ");
-		return value === null || !isCanonicalPath(value) ? null : resolve(value);
+		if (!lstatSync(file).isFile()) return false;
+		const raw = readFileSync(file);
+		let end = raw.length;
+		while (end > 0 && (raw[end - 1] === 0x0a || raw[end - 1] === 0x0d)) end--;
+		return raw.subarray(0, end).equals(Buffer.from(expected));
 	} catch {
-		return null;
+		return false;
 	}
 }
 
@@ -1378,10 +1353,10 @@ function gitfileTarget(worktree: string): string | null {
  * repository's config, hooks and remote URLs from the `commondir` file inside it. The
  * safe.directory pins trust this worktree (OTTR-1404), so a `commondir` that names
  * another directory would run that directory's hooks and config as the server uid.
- * The entry's physical path must be `<real common dir>/worktrees/<name>` (no link on
- * the way), it must be a real directory, `commondir` a regular file whose value, read
- * as git reads it, is `../..` (what git writes) or the canonical absolute path of the
- * board's own `.git`, and no per-worktree config may exist. Checked before any git call
+ * The entry must be a real directory whose physical path is `<real common dir>/
+ * worktrees/<name>` (no link on the way), its `commondir` a regular file holding exactly
+ * `../..` (the only value git writes; from that entry it is the real common dir by
+ * construction), and no per-worktree config may exist. Checked before any git call
  * reads the worktree: the board's own status reads follow `commondir` too.
  */
 function adminEntryProblem(adminDir: string, commonDir: string): string | null {
@@ -1393,16 +1368,8 @@ function adminEntryProblem(adminDir: string, commonDir: string): string | null {
 			join(realCommon, "worktrees", basename(adminDir))
 		)
 			return "it is not the entry the board's repository holds under worktrees";
-		const pointer = join(adminDir, "commondir");
-		if (!lstatSync(pointer).isFile())
-			return "its commondir is not a regular file";
-		const value = pointerValue(readFileSync(pointer, "latin1"), "");
-		const named =
-			value === "../.." || (value !== null && isCanonicalPath(value))
-				? realpathSync(value === "../.." ? join(adminDir, "../..") : value)
-				: null;
-		if (named !== realCommon)
-			return `its commondir names ${JSON.stringify(value)}, not the board's repository`;
+		if (!pointerIs(join(adminDir, "commondir"), "../.."))
+			return "its commondir is not a regular file that holds exactly ../..";
 		if (existsSync(join(adminDir, "config.worktree")))
 			return "it carries a per-worktree config";
 		return null;
@@ -1446,11 +1413,20 @@ export async function runReleaseCommand(o: {
 	// runs there: the .git link must name the board's gitdir (a planted link could
 	// speak for another repo), the tree must hold no tracked or untracked change,
 	// and HEAD must be the reviewed commit.
-	const gitdir = gitfileTarget(o.cwd);
 	const expectedGitdir = resolve(
 		join(o.mainPath, ".git", "worktrees", basename(o.cwd)),
 	);
-	if (gitdir === null || gitdir !== expectedGitdir)
+	// Git writes the admin entry's absolute path after `gitdir: `; the Windows build
+	// writes it with forward slashes.
+	const gitfileSpellings =
+		process.platform === "win32"
+			? [expectedGitdir, expectedGitdir.replaceAll("\\", "/")]
+			: [expectedGitdir];
+	if (
+		!gitfileSpellings.some((p) =>
+			pointerIs(join(o.cwd, ".git"), `gitdir: ${p}`),
+		)
+	)
 		throw new Error(
 			"the release worktree does not link to the board's gitdir; publication refused",
 		);

@@ -1981,16 +1981,32 @@ describe("runReleaseCommand against real repos", () => {
 			expect(must(solo, "tag", "-l")).toBe("");
 		}, 60_000);
 
-		test("a commondir that names the board's repository by its absolute path still passes", async () => {
+		test("an absolute commondir is refused even when it names the board's repository", async () => {
 			const { solo, sha, wt, admin } = plantedRelease("commondir-absolute");
-			// Git accepts an absolute commondir; the check must not refuse the one value
-			// that is also correct.
+			// Git writes only `../..`. An absolute value is resolved per process: the
+			// board's real-path read and git's walk can differ (for example a
+			// `/proc/self/cwd/...` spelling names the server's directory for the board
+			// and the worktree for git), so the one absolute value that is also correct
+			// is refused with the rest.
 			writeFileSync(join(admin, "commondir"), `${join(solo, ".git")}\n`);
-			const out = await run("trust", sha, wt, "v3.11.0", {
+			await expect(
+				run("trust", sha, wt, "v3.11.0", { mainPath: solo, target: "main" }),
+			).rejects.toThrow("the release worktree's git admin entry is unsafe");
+			expect(must(solo, "tag", "-l")).toBe("");
+		}, 60_000);
+
+		test("a project directory with spaces and non-ASCII characters still releases", async () => {
+			// The gitfile holds the project path as git wrote it (UTF-8); the check
+			// compares bytes against the board's own spelling, so such a path must pass.
+			const solo = join(root, "pr \u00f6jekt \u65e5\u672c");
+			must(root, "init", "-q", "-b", "main", solo);
+			must(solo, "commit", "-q", "--allow-empty", "-m", "a");
+			const { sha, wt } = reviewed(solo, false);
+			const out = await run("trust", sha, wt, "v3.16.0", {
 				mainPath: solo,
 				target: "main",
 			});
-			expect(out).toMatch(/^release command published v3\.11\.0 at /);
+			expect(out).toMatch(/^release command published v3\.16\.0 at /);
 		}, 60_000);
 
 		test("a gitfile whose dot-dot segment follows a link is refused before any hook runs", async () => {
@@ -2049,7 +2065,7 @@ describe("runReleaseCommand against real repos", () => {
 			expect(must(solo, "tag", "-l")).toBe("");
 		}, 60_000);
 
-		test("only the two canonical commondir values pass", async () => {
+		test("only exactly ../.. passes as the commondir", async () => {
 			const { solo, sha, wt, admin } = plantedRelease("commondir-spelling");
 			for (const spelling of [
 				"../../",
@@ -2057,6 +2073,7 @@ describe("runReleaseCommand against real repos", () => {
 				"..//..",
 				`${join(solo, ".git")}/`,
 				`${solo}/.git/../.git`,
+				"/proc/self/cwd/x/.git",
 			]) {
 				writeFileSync(join(admin, "commondir"), `${spelling}\n`);
 				await expect(
