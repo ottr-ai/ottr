@@ -164,6 +164,31 @@ class by construction:
 - **gc** packs refs only when `gc.packRefs` is true; the daemon's config
   default disables it (measured: `git gc` leaves no packed-refs and exits 0).
 
+**Send-back 2 (this round).** The root merge-check runner reproduced two more
+escapes in the migration itself. First: the round-4 code read the legacy
+packed file and unlinked it through the plain path
+`.git/ottr-packed/packed-refs`, so a symlink planted at `ottr-packed` made the
+daemon read an attacker-chosen packed file into the project's loose refs and
+delete that file outside the project (measured: `outside packed-refs survives:
+false`, and attacker-chosen ref values landed as loose refs). The fix closes it
+by the rule the whole guard now follows — **the migration never re-resolves a
+path below the git dir**: the legacy dir is pinned with `pinChildIfPresent`
+(O_NOFOLLOW, refusing a symlink or any non-dir at the name with the base
+commit's error), the legacy packed file is read and unlinked through the
+pinned fd, the dir's remaining children (a turn could have planted junk
+symlinks in the old sticky layout) are each anchored by their own O_NOFOLLOW
+open (a symlink child is unlinked as a link, never followed), and the emptied
+dir is removed by its real path only after an inode identity check against the
+pinned fd (rmdir does not traverse the proc magic link; a swap fails the run).
+A turn-side plant of the symlink cannot exist in the shipped closed `.git`;
+the guard refuses it regardless. Second: blocker 6's quoted probe belongs to
+the round-3 tree and no longer exists on this branch — the root test's write
+cases were removed with the symlink itself, replaced by closed-dir EACCES
+refusals that are uid-independent; the root test's assertions were re-audited
+for the root host (every must-fail case is a structural closed-dir denial, and
+the helper's gix skip is file-absence-based, verified at mode level with the
+same 0555 denials).
+
 ## Flow costs of the direction (accepted, documented)
 
 - Ref deletions from a card worktree (`git branch -d`, `git tag -d`,

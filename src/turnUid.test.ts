@@ -2871,6 +2871,27 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			/refusing planted packed-refs symlink/,
 		);
 		expect(readlinkSync(join(foreign, "packed-refs"))).toBe("elsewhere");
+
+		// Send-back blocker 7: a symlink at ottr-packed pointing OUTSIDE the
+		// project (the outside tree carries a packed-refs the daemon must
+		// neither read into the project nor delete). The refusal leaves the
+		// pointed-to tree byte-identical and writes no loose refs from it.
+		const outsideRoot = freshDir("packed-outside");
+		const outside = join(outsideRoot, "outside");
+		mkdirSync(outside, { recursive: true });
+		const shaOut = "d".repeat(40);
+		writeFileSync(join(outside, "packed-refs"), `${shaOut} refs/heads/main\n`);
+		writeFileSync(join(outside, "keep.txt"), "keep\n");
+		const outsideGit = join(freshDir("packed-outside-git"), ".git");
+		mkdirSync(outsideGit);
+		symlinkSync(outside, join(outsideGit, "ottr-packed"));
+		expect(() => unpackAt(outsideGit)).toThrow(/refusing planted entry/);
+		expect(readFileSync(join(outside, "packed-refs"), "utf8")).toBe(
+			`${shaOut} refs/heads/main\n`,
+		);
+		expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("keep\n");
+		expect(existsSync(join(outsideGit, "refs", "heads", "main"))).toBe(false);
+		expect(existsSync(join(outsideGit, "packed-refs"))).toBe(false);
 	});
 
 	test("unpackPackedRefs refuses packed ref names that escape the git dir", () => {

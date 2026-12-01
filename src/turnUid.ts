@@ -20,7 +20,9 @@ import {
 	readlinkSync,
 	realpathSync,
 	renameSync,
+	rmdirSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	unlinkSync,
 	writeFileSync,
@@ -1083,52 +1085,115 @@ function ensureTurnDirs(gitFd: number): void {
  */
 export function unpackPackedRefs(gitFd: number): void {
 	const via = `/proc/self/fd/${gitFd}`;
-	// Legacy OTTR-1365 layouts keep the packed file behind the symlink at
-	// `ottr-packed/packed-refs`.
 	const link = `${via}/packed-refs`;
-	const legacyTarget = `${via}/${PACKED_DIR}/packed-refs`;
 	const linkSt = lstatIfPresent(link);
 	if (linkSt?.isSymbolicLink()) {
 		if (readlinkSync(link) !== PACKED_TARGET)
 			throw new Error("turn-uid: refusing planted packed-refs symlink");
 	}
-	const legacySt = lstatIfPresent(legacyTarget);
-	if (legacySt !== null) {
-		if (!legacySt.isFile())
-			throw new Error("turn-uid: refusing planted packed refs");
-		unpackPackedFile(gitFd, legacyTarget);
-		unlinkSync(legacyTarget);
+	// The legacy OTTR-1365 dir, anchored: pinChildIfPresent refuses a
+	// symlink or any non-dir at the name. The send-back 3 escape (the old
+	// code lstat'd the legacy target through a planted symlink, unpacked an
+	// attacker file, and unlinked that file outside the project) is closed
+	// by never re-resolving a path below the git dir: the legacy packed
+	// file is read and unlinked through pinned fds, and the dir's remaining
+	// children (a turn could have planted junk here in the old sticky
+	// layout, symlinks included) are unlinked through the pinned fd too.
+	const dirFd = pinChildIfPresent(gitFd, PACKED_DIR);
+	if (dirFd !== null) {
+		try {
+			const dirVia = `/proc/self/fd/${dirFd}`;
+			const legacyPath = `${dirVia}/packed-refs`;
+			const legacySt = lstatIfPresent(legacyPath);
+			if (legacySt !== null) {
+				if (!legacySt.isFile())
+					throw new Error("turn-uid: refusing planted packed refs");
+				const legacyFd = openSync(legacyPath, fsConstants.O_RDONLY | oNoFollow);
+				try {
+					unpackPackedFile(gitFd, legacyFd);
+				} finally {
+					closeSync(legacyFd);
+				}
+				// Anchored unlink of the real file inside the pinned dir.
+				unlinkSync(legacyPath);
+			}
+			removeDirChildrenAnchored(dirFd, 0);
+			// rmdir does not traverse the proc magic link: resolve the dir's
+			// real path and confirm the fd still points at that exact inode
+			// (a swap fails the run) before removing it by name.
+			const realPath = readlinkSync(dirVia);
+			const viaSt = fstatSync(dirFd);
+			const realSt = statSync(realPath);
+			if (realSt.ino !== viaSt.ino || realSt.dev !== viaSt.dev)
+				throw new Error(
+					"turn-uid: refusing planted ottr-packed (the dir moved)",
+				);
+			rmdirSync(realPath);
+		} finally {
+			closeSync(dirFd);
+		}
 	}
 	if (linkSt !== null && linkSt.isFile()) {
-		unpackPackedFile(gitFd, link);
+		const fd = openSync(link, fsConstants.O_RDONLY | oNoFollow);
+		try {
+			unpackPackedFile(gitFd, fd);
+		} finally {
+			closeSync(fd);
+		}
 		unlinkSync(link);
-	}
-	if (lstatIfPresent(link)?.isSymbolicLink()) unlinkSync(link);
-	// The whole legacy dir goes away: with the file unpacked it holds
-	// nothing git reads, and a turn must never reach it again.
-	const dirSt = lstatIfPresent(`${via}/${PACKED_DIR}`);
-	if (dirSt !== null) {
-		if (!dirSt.isDirectory())
-			throw new Error(`turn-uid: refusing planted ${PACKED_DIR}`);
-		rmSync(`${via}/${PACKED_DIR}`, { recursive: true });
 	}
 }
 
-/** Anchored read of one packed-refs file (O_NOFOLLOW: a swapped-in symlink
- * fails the run). Every ref name is validated before anything is written,
- * so a planted file with a traversal or lock-file name writes nothing. */
-function unpackPackedFile(gitFd: number, path: string): void {
-	const fd = openSync(path, fsConstants.O_RDONLY | oNoFollow);
-	let text: string;
-	try {
-		if (!fstatSync(fd).isFile())
-			throw new Error("turn-uid: refusing planted packed refs");
-		text = readFileSync(fd, "utf8");
-	} finally {
-		closeSync(fd);
+/** Removes every child of the pinned dir, each anchored by its own
+ * O_NOFOLLOW open: a symlink child is unlinked as a link, never followed;
+ * a child dir is emptied recursively (bounded depth). The dir itself is
+ * removed by the caller with rmdir. */
+function removeDirChildrenAnchored(dirFd: number, depth: number): void {
+	if (depth > 8)
+		throw new Error("turn-uid: refusing planted nested dirs in ottr-packed");
+	const dirVia = `/proc/self/fd/${dirFd}`;
+	for (const name of readdirSync(dirVia)) {
+		const childPath = `${dirVia}/${name}`;
+		let childFd: number;
+		let isDir: boolean;
+		try {
+			childFd = openSync(childPath, fsConstants.O_RDONLY | oNoFollow);
+			isDir = fstatSync(childFd).isDirectory();
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code === "ELOOP") {
+				// A symlink child: unlink the link itself.
+				unlinkSync(childPath);
+				continue;
+			}
+			throw err;
+		}
+		closeSync(childFd);
+		if (isDir) {
+			const subFd = openSync(
+				childPath,
+				fsConstants.O_RDONLY | oNoFollow | fsConstants.O_DIRECTORY,
+			);
+			try {
+				removeDirChildrenAnchored(subFd, depth + 1);
+			} finally {
+				closeSync(subFd);
+			}
+			rmdirSync(childPath);
+		} else {
+			unlinkSync(childPath);
+		}
 	}
+}
+
+/** Anchored read of one packed-refs file by fd (the callers open with
+ * O_NOFOLLOW, so a swapped-in symlink fails the run). Every ref name is
+ * validated before anything is written, so a planted file with a traversal
+ * or lock-file name writes nothing. */
+function unpackPackedFile(gitFd: number, fd: number): void {
+	if (!fstatSync(fd).isFile())
+		throw new Error("turn-uid: refusing planted packed refs");
 	const entries: [string, string][] = [];
-	for (const line of text.split("\n")) {
+	for (const line of readFileSync(fd, "utf8").split("\n")) {
 		if (line === "" || line.startsWith("#") || line.startsWith("^")) continue;
 		const at = line.indexOf(" ");
 		if (at <= 0) continue;
