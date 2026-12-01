@@ -1825,8 +1825,7 @@ describe("runReleaseCommand against real repos", () => {
 			else process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = saved.owner;
 			if (saved.global === undefined) delete process.env.GIT_CONFIG_GLOBAL;
 			else process.env.GIT_CONFIG_GLOBAL = saved.global;
-			if (saved.params === undefined)
-				delete process.env.GIT_CONFIG_PARAMETERS;
+			if (saved.params === undefined) delete process.env.GIT_CONFIG_PARAMETERS;
 			else process.env.GIT_CONFIG_PARAMETERS = saved.params;
 		}
 		// The worktree probe ran first and succeeded: the pins still trust the two
