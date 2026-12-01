@@ -36368,10 +36368,12 @@ describe("gate-slot endpoint", () => {
 
 	test("a free slot grants at once and the GET view names the holder", async () => {
 		const card = await store.createTask("gate slot holder", null);
-		const token = runTokens.issue({ project: "p1", taskId: card.id });
 		// The caller acquires inside its own live turn, as production does: the
-		// routes resolve the grant's open turn id, and the release matches it.
+		// grant binds the turn its dispatch recorded (issue before the row, bind
+		// after it), and the release matches it.
 		const turn = await store.startTurn(card.id, "work", "gate", null);
+		const token = runTokens.issue({ project: "p1", taskId: card.id });
+		expect(runTokens.bindTurn(token, turn.id)).toBe(true);
 		try {
 			const res = await post(
 				"/api/gate-slot/acquire",
@@ -36420,6 +36422,9 @@ describe("gate-slot endpoint", () => {
 			repoPath: projectDir,
 			worktree: join(projectDir, ".worktrees", card.id),
 		});
+		// The dispatch binds the vm grant to the row it recorded, like the classic
+		// token's bind after store.startTurn.
+		expect(vmTokens.bindTurn(vm, turn.id)).toBe(true);
 		try {
 			const res = await post(
 				"/api/gate-slot/acquire",
@@ -36449,14 +36454,20 @@ describe("gate-slot endpoint", () => {
 		const first = await store.createTask("gate slot first waiter", null);
 		const second = await store.createTask("gate slot second waiter", null);
 		// Each caller acquires inside its own live turn, as production does: the
-		// route resolves the grant's open turn id, and distinct turn ids keep the
-		// holder match exact (a turnless card would read turn 0 for every caller).
+		// grant binds the turn its dispatch recorded, and distinct turn ids keep
+		// the holder match exact (a caller with no bound turn is refused).
 		const holderTurn = await store.startTurn(holder.id, "work", "gate", null);
 		const firstTurn = await store.startTurn(first.id, "work", "gate", null);
 		const secondTurn = await store.startTurn(second.id, "work", "gate", null);
 		const hTok = runTokens.issue({ project: "p1", taskId: holder.id });
 		const fTok = runTokens.issue({ project: "p1", taskId: first.id });
 		const sTok = runTokens.issue({ project: "p1", taskId: second.id });
+		for (const [tok, turn] of [
+			[hTok, holderTurn],
+			[fTok, firstTurn],
+			[sTok, secondTurn],
+		] as const)
+			expect(runTokens.bindTurn(tok, turn.id)).toBe(true);
 		try {
 			const grant = await post(
 				"/api/gate-slot/acquire",
@@ -36525,10 +36536,11 @@ describe("gate-slot endpoint", () => {
 		}
 	});
 
-	test("the release skips a caller whose card has no open turn", async () => {
+	test("a release after the turn's end reports not-holder; the sweep frees the dead holder", async () => {
 		const holder = await store.createTask("gate slot unprovable release", null);
 		const turn = await store.startTurn(holder.id, "work", "gate", null);
 		const token = runTokens.issue({ project: "p1", taskId: holder.id });
+		expect(runTokens.bindTurn(token, turn.id)).toBe(true);
 		try {
 			const grant = await post(
 				"/api/gate-slot/acquire",
@@ -36536,22 +36548,103 @@ describe("gate-slot endpoint", () => {
 				asRun(token),
 			);
 			expect(await grant.json()).toEqual({ status: "granted" });
-			// The run ends: its open turn is gone, so a later release cannot prove
-			// which holder it owns. The route must skip (freed:false), never free
-			// by the card alone — that is how an old belt freed a replacement.
+			// The run ends and a late release (the settle's shape) frees by the
+			// exact bound identity, never by the card alone — that is how an old
+			// belt freed a replacement.
 			await store.finishTurn(turn.id, { endedAt: Date.now() });
 			const rel = await post("/api/gate-slot/release", {}, asRun(token));
 			expect(rel.status).toBe(200);
+			// The turn is no longer open, so the release's liveness sweep owns the
+			// dead holder and the caller reads the not-holder state, not a claim.
 			expect(await rel.json()).toEqual({ freed: false });
-			// The holder row stays: the skip ran before any service call (the
-			// sweep owns a holder whose turn died, not the turnless caller).
 			const view = (await (await get("/api/gate-slot")).json()) as {
 				holder: { task: string } | null;
 			};
-			expect(view.holder).toMatchObject({ task: holder.id });
+			expect(view.holder).toBeNull();
 		} finally {
-			await post("/api/gate-slot/release", {}, asRun(token));
+			await store.finishTurn(turn.id, { endedAt: Date.now() });
 		}
+	});
+
+	test("a predecessor's token neither acquires nor releases its replacement's grant", async () => {
+		// OTTR-1387 blockers: the routes resolved every caller's identity from the
+		// card's CURRENT open turn, so a predecessor's token acquired as (and
+		// freed) its replacement's holder. The grant binds its own turn instead.
+		const card = await store.createTask("gate slot predecessor", null);
+		const first = await store.startTurn(card.id, "work", "gate", null);
+		const a = runTokens.issue({ project: "p1", taskId: card.id });
+		expect(runTokens.bindTurn(a, first.id)).toBe(true);
+		await store.finishTurn(first.id, { endedAt: Date.now() });
+		const second = await store.startTurn(card.id, "work", "gate 2", null);
+		const b = runTokens.issue({ project: "p1", taskId: card.id });
+		expect(runTokens.bindTurn(b, second.id)).toBe(true);
+		try {
+			// The replacement's own identity grants.
+			const grantB = await post(
+				"/api/gate-slot/acquire",
+				{ class: "suite" },
+				asRun(b),
+			);
+			expect(await grantB.json()).toEqual({ status: "granted" });
+			// The predecessor proves turn 1, the slot is held by turn 2: the
+			// acquire queues. Before the fix the route resolved the card's open
+			// turn for every caller, and A acquired as the holder itself.
+			const grantA = await post(
+				"/api/gate-slot/acquire",
+				{ class: "suite", waitMs: 0 },
+				asRun(a),
+			);
+			expect(await grantA.json()).toEqual({ status: "queued", position: 2 });
+			const held = (await (await get("/api/gate-slot")).json()) as {
+				holder: { task: string; turn: number } | null;
+			};
+			expect(held.holder).toMatchObject({ task: card.id, turn: second.id });
+			// The predecessor's release frees nothing; the holder survives.
+			const relA = await post("/api/gate-slot/release", {}, asRun(a));
+			expect(await relA.json()).toEqual({ freed: false });
+			const kept = (await (await get("/api/gate-slot")).json()) as {
+				holder: { task: string; turn: number } | null;
+			};
+			expect(kept.holder).toMatchObject({ task: card.id, turn: second.id });
+			// The holder's own release frees.
+			const relB = await post("/api/gate-slot/release", {}, asRun(b));
+			expect(await relB.json()).toEqual({ freed: true });
+			const cleared = (await (await get("/api/gate-slot")).json()) as {
+				holder: unknown;
+			};
+			expect(cleared.holder).toBeNull();
+		} finally {
+			await store.finishTurn(second.id, { endedAt: Date.now() });
+			// Drop the card's gate-slot leftovers (the swept waiter row) so a
+			// later test's acquire never waits behind this test's reservation.
+			await gstore.gateSlotDropTask("p1", card.id);
+		}
+	});
+
+	test("a credential with no bound turn proves no identity", async () => {
+		const card = await store.createTask("gate slot unbound", null);
+		const token = runTokens.issue({ project: "p1", taskId: card.id });
+		const acq = await post(
+			"/api/gate-slot/acquire",
+			{ class: "suite" },
+			asRun(token),
+		);
+		expect(acq.status).toBe(403);
+		expect(await errorOf(acq)).toContain("turn");
+		const q = await post(
+			"/api/gate-slot/queue",
+			{ class: "suite" },
+			asRun(token),
+		);
+		expect(q.status).toBe(403);
+		// The release skips instead of refusing: freed:false, the slot untouched.
+		const rel = await post("/api/gate-slot/release", {}, asRun(token));
+		expect(rel.status).toBe(200);
+		expect(await rel.json()).toEqual({ freed: false });
+		const view = (await (await get("/api/gate-slot")).json()) as {
+			holder: unknown;
+		};
+		expect(view.holder).toBeNull();
 	});
 });
 

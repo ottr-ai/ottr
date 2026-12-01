@@ -20,10 +20,14 @@ export interface VmGrant {
 	/** Task base as given at dispatch (a ref like `main`, or a sha); its ref stays fetchable. */
 	base?: string;
 	/** OTTR-1006: a memory-only grant (memoryGrant) opens /hindsight for its project and
-	 *  nothing else — the card walls (src/app.ts agentRefusal, agentCardRequest) refuse it,
-	 *  so a run that holds no boot token (a stripBoard retro run) cannot file cards,
-	 *  trending verdicts or sandbox runs with its memory token. */
+	 * nothing else — the card walls (src/app.ts agentRefusal, agentCardRequest) refuse it,
+	 * so a run that holds no boot token (a stripBoard retro run) cannot file cards,
+	 * trending verdicts or sandbox runs with its memory token. */
 	memoryOnly?: true;
+	/** OTTR-1387: the turn row this grant binds. The token is issued inside startRun
+	 * before store.startTurn records the row; the dispatch binds the id right after,
+	 * and the gate-slot routes take the caller's turn from here. */
+	turn?: number;
 }
 
 /** The grant of a classic run's memory token (docs/specs/hindsight-bank-binding.md): only
@@ -72,6 +76,12 @@ function parseGrant(v: unknown): VmGrant | null {
 	}
 	const out = g as VmGrant;
 	if (o.memoryOnly === true) out.memoryOnly = true;
+	const turn = o.turn;
+	if (turn !== undefined) {
+		if (typeof turn !== "number" || !Number.isSafeInteger(turn) || turn <= 0)
+			return null;
+		out.turn = turn;
+	}
 	return Object.freeze(out);
 }
 
@@ -121,6 +131,23 @@ export class VmTokens {
 		// Malformed input never reaches the hash: only an issued token's shape can match.
 		if (typeof raw !== "string" || !HEX64.test(raw)) return null;
 		return this.grants.get(digest(raw)) ?? null;
+	}
+
+	/**
+	 * OTTR-1387: binds the grant to its turn row's id, once the row exists.
+	 * Only a grant without a turn binds: a second bind with another turn returns
+	 * false and changes nothing, so a predecessor's token can never adopt its
+	 * replacement's identity. A same-turn rebind is a no-op. Unknown or
+	 * malformed raws return false. The bound turn persists like the grant.
+	 */
+	bindTurn(raw: string, turn: number): boolean {
+		const g = this.check(raw);
+		if (g === null) return false;
+		if (g.turn === turn) return true;
+		if (g.turn !== undefined) return false;
+		this.grants.set(digest(raw), Object.freeze({ ...g, turn }));
+		this.save();
+		return true;
 	}
 
 	revoke(raw: string): void {

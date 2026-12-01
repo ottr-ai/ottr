@@ -171,10 +171,15 @@ Liveness is MODE-AWARE, and the mode decides the rule:
 A race between a liveness snapshot and a commit self-heals, because every
 settle path releases by exact turn id.
 
-The gate-slot POSTs accept two caller credentials: this run's token (classic
-worker and local turns) or this turn's VM grant (a microVM turn holds no boot
-token, so its VM token rides x-board-token and binds the same project and
-task). MicroVM turns take the slot like every other turn.
+The gate-slot POSTs accept two caller credentials, and both bind the caller to
+ONE turn at issue: this run's token (classic worker and local turns) and this
+turn's VM grant (a microVM turn holds no boot token, so its VM token rides
+x-board-token). The handlers take the caller's identity turn from the grant —
+never from the card's current open turn — so a predecessor run can neither
+acquire-grant nor release against its replacement's holder. A grant whose
+turn was never bound cannot prove identity: acquire and queue answer 403, and
+release answers freed:false (the sweep owns a dead holder). MicroVM turns
+take the slot like every other turn.
 
 ### Death, end, restart
 

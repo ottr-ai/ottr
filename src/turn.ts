@@ -295,7 +295,7 @@ import {
 	UPDATE_HOLD_REASON,
 } from "./types.ts";
 import { vmState } from "./vmState.ts";
-import type { VmTokens } from "./vmTokens.ts";
+import { type VmGrant, VmTokens } from "./vmTokens.ts";
 import type { DetachedRun, VmOutcome } from "./workers.ts";
 
 import type {
@@ -2056,7 +2056,45 @@ type TurnRunShared = {
 	vmClaimed: boolean;
 	/** OTTR-1142: vm-runner accepted this run; its settle probes the pool before the wake. */
 	vmStarted: boolean;
+	/** OTTR-1387: the classic run's raw board token, captured where the start
+	 * options issue it. The token is issued before store.startTurn, so the row
+	 * recording binds it to the row's id. Dispatch-local: never logged, never
+	 * persisted. */
+	runToken?: string;
+	/** OTTR-1387: this microVM dispatch's issue capture. startRun issues the VM
+	 * token (in-process, the board's own store) before the row exists; the
+	 * capture hands the raw token back, and the row recording binds it. */
+	vmIssue?: CapturedVmIssue;
 };
+
+/**
+ * OTTR-1387: one dispatch's capturing view of the board's VM token store. The
+ * microVM token is issued inside `startRun` (src/runner.ts) — before the turn
+ * row exists — so the dispatch cannot bind the turn at issue time. This view
+ * records the raw token the run's `issue` returned; every other call delegates
+ * to the board's store, so the settle's revoke reaches the real map and file.
+ */
+class CapturedVmIssue extends VmTokens {
+	/** The raw token this dispatch's issue returned; null until startRun issued it. */
+	raw: string | null = null;
+	constructor(private readonly real: VmTokens) {
+		super({ file: null });
+	}
+	override issue(grant: VmGrant): string {
+		const raw = this.real.issue(grant);
+		this.raw = raw;
+		return raw;
+	}
+	override check(raw: string | null | undefined): VmGrant | null {
+		return this.real.check(raw);
+	}
+	override revoke(raw: string): void {
+		this.real.revoke(raw);
+	}
+	override revokeTask(project: string, taskId: string): void {
+		this.real.revokeTask(project, taskId);
+	}
+}
 
 /** The agent run one turn dispatches (ops.startRun's handle). */
 
@@ -7467,7 +7505,18 @@ export function createTurnLoop(
 		const turnRead = idn.scout ? null : ((await ops.turnReadToken?.()) ?? null);
 		// OTTR-1256: a fallback code scanning card's microVM dispatch carries the
 		// alert file into the guest; every other run carries none.
+		// OTTR-1387: the run's board tokens are issued before the turn row exists
+		// (the classic token here, the microVM token inside startRun), so each
+		// rides the dispatch state (mx) and the row recording binds it to the
+		// row's id.
+		const runToken =
+			idn.retroCard || ops.runTokens === undefined
+				? null
+				: ops.runTokens.issue({ project: name, taskId: id });
+		if (runToken !== null) mx.runToken = runToken;
 		const vm = vmGrantFor(name, e, id, header, loc, route);
+		const vmIssue = vm === null ? null : new CapturedVmIssue(vm.tokens);
+		if (vmIssue !== null) mx.vmIssue = vmIssue;
 		const vmCloneFiles =
 			vm === null ? undefined : await cloneFilesFor(e, store, id, loc);
 		return {
@@ -7496,9 +7545,7 @@ export function createTurnLoop(
 						...ops.board,
 						project: name,
 						taskId: id,
-						...(ops.runTokens !== undefined && {
-							runToken: ops.runTokens.issue({ project: name, taskId: id }),
-						}),
+						...(runToken !== null && { runToken }),
 					},
 			resumeId: input.plan.resumeId,
 			model: route.runModel,
@@ -7511,10 +7558,11 @@ export function createTurnLoop(
 				localMerge: { workspaceRoot: dirname(e.path) },
 			}),
 			vm:
-				vm === null
+				vm === null || vmIssue === null
 					? null
 					: {
 							...vm,
+							tokens: vmIssue,
 							...(vmCloneFiles === undefined
 								? {}
 								: { cloneFiles: vmCloneFiles }),
@@ -7891,6 +7939,16 @@ export function createTurnLoop(
 			runStartedAt,
 		);
 		mx.turn = turn;
+		// OTTR-1387: the run's board tokens were issued before the row existed
+		// (the classic token at the start options, the microVM token inside
+		// startRun); with the row's id each grant binds exactly this turn, so the
+		// gate-slot routes read the grant's own turn and a predecessor's token
+		// never acts as its replacement's identity.
+		if (mx.runToken !== undefined)
+			ops.runTokens?.bindTurn(mx.runToken, turn.id);
+		const vmRaw = mx.vmIssue?.raw;
+		if (vmRaw !== undefined && vmRaw !== null)
+			ops.vmTokens?.bindTurn(vmRaw, turn.id);
 		// OTTR-1364: why the turn runs on a chain fallback, on the row from its start, so a
 		// failed turn keeps it too.
 		if (route.modelReason !== null)

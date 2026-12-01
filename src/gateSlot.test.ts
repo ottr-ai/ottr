@@ -502,6 +502,77 @@ describe("gate slot helpers", () => {
 		expect(after).toEqual({ status: "queued", position: 2 });
 	});
 
+	test("a claimed reservation survives its card's dispatch transition", async () => {
+		// Blocker [queue-transition-liveness]: the scheduler moving the claimed
+		// card to preparing is the claim WORKING; mode-blind queue liveness (the
+		// card must stay state-queued) swept the claimed row at that moment and
+		// granted a newcomer while the claimed card ran its gate.
+		const g = await openGlobal();
+		const p = await openProject(`p-claimrun-${seq}`);
+		const holder = await p.createTask("claim run holder");
+		const claimed = await p.createTask("claim run claimed");
+		const newcomer = await p.createTask("claim run newcomer");
+		const hTurn = await p.startTurn(holder.id, "work", "holder turn", null);
+		const claimedTurn = await p.startTurn(
+			claimed.id,
+			"work",
+			"claimed turn",
+			null,
+		);
+		await p.startTurn(newcomer.id, "work", "newcomer turn", null);
+		await p.updateTask(claimed.id, { state: "preparing" });
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: holder.id,
+				turn: hTurn.id,
+				class: "suite",
+				now: 1_000,
+			}),
+		).toEqual({ status: "granted" });
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: claimed.id,
+			turn: claimedTurn.id,
+			class: "suite",
+			now: 2_000,
+		});
+		const scheduleCalls: number[] = [];
+		const out = await releaseGateSlotForTask(
+			opsFor(g, { proj: p }, [], scheduleCalls),
+			"proj",
+			holder.id,
+			hTurn.id,
+		);
+		expect(out).toEqual({ freed: true });
+		// The claimed reservation survived the sweep across the preparing
+		// transition; the newcomer never queued a row (it has not acquired yet).
+		const view = await g.gateSlotView();
+		expect(view.holder).toBeNull();
+		expect(view.queue.map((r) => r.task)).toEqual([claimed.id]);
+		// The dispatched card's own acquire still wins its claim immediately.
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: claimed.id,
+				turn: claimedTurn.id,
+				class: "suite",
+				now: 3_000,
+			}),
+		).toEqual({ status: "granted" });
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: newcomer.id,
+				turn: (await p.listTurns(newcomer.id))
+					.filter((t) => t.endedAt === null)
+					.at(-1)!.id,
+				class: "suite",
+				now: 3_001,
+			}),
+		).toEqual({ status: "queued", position: 2 });
+	});
+
 	test("a failing task write logs and the stamp pass continues", async () => {
 		const g = await openGlobal();
 		const sick = await openProject(`p-sick-${seq}`);

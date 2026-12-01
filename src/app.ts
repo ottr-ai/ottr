@@ -15965,31 +15965,26 @@ export async function createApp(deps: AppDeps) {
 		return Math.min(Math.round(v), 3_600_000);
 	}
 
-	/** The grant's open turn id (the last turn row with ended_at null); 0 when none. */
-	async function gateSlotTurnOf(e: Entry, taskId: string): Promise<number> {
-		const turns = await e.store.listTurns(taskId);
-		let turn = 0;
-		for (const t of turns) if (t.endedAt === null) turn = t.id;
-		return turn;
-	}
-
 	/** The gate-slot POSTs' caller identity: this run's token when the turn
 	 * holds one (classic worker and local turns), else this turn's VM grant (a
 	 * microVM turn holds no boot token, so its vm token rides x-board-token —
 	 * vmTokens.check answers null for the real boot token, so the fallback is
-	 * safe). Either grant binds the same project and task. Null when neither
-	 * credential resolves. */
+	 * safe). Either grant binds the same project, task, and — since OTTR-1387 —
+	 * the turn row its dispatch recorded (bindTurn in src/turn.ts). Null when
+	 * neither credential resolves. */
 	function gateSlotGrantOf(
 		req: BunRequest<
 			| "/api/gate-slot/acquire"
 			| "/api/gate-slot/queue"
 			| "/api/gate-slot/release"
 		>,
-	): { project: string; taskId: string } | null {
+	): { project: string; taskId: string; turn?: number } | null {
 		const run = deps.runTokens?.check(req.headers.get("x-run-token")) ?? null;
-		if (run !== null) return { project: run.project, taskId: run.taskId };
+		if (run !== null)
+			return { project: run.project, taskId: run.taskId, turn: run.turn };
 		const vm = deps.vmTokens?.check(req.headers.get("x-board-token")) ?? null;
-		if (vm !== null) return { project: vm.project, taskId: vm.taskId };
+		if (vm !== null)
+			return { project: vm.project, taskId: vm.taskId, turn: vm.turn };
 		return null;
 	}
 
@@ -16013,6 +16008,17 @@ export async function createApp(deps: AppDeps) {
 				{ error: "gate_slot needs this run's own credential (OTTR_RUN_TOKEN)" },
 				403,
 			);
+		// OTTR-1387: the caller's turn rides its grant (the dispatch bound it to
+		// the row it recorded), never the card's current open turn — a
+		// predecessor's token must not acquire as its replacement.
+		if (grant.turn === undefined)
+			return json(
+				{
+					error:
+						"gate_slot needs a turn-bound credential: this token binds no turn (restart the run)",
+				},
+				403,
+			);
 		const e = deps.projects.get(grant.project);
 		if (!e) return json({ error: `unknown project ${grant.project}` }, 403);
 		const task = await e.store.getTask(grant.taskId);
@@ -16024,7 +16030,7 @@ export async function createApp(deps: AppDeps) {
 				{
 					project: grant.project,
 					task: grant.taskId,
-					turn: await gateSlotTurnOf(e, grant.taskId),
+					turn: grant.turn,
 					class: cls,
 				},
 				waitMs,
@@ -16046,6 +16052,16 @@ export async function createApp(deps: AppDeps) {
 				{ error: "gate_slot needs this run's own credential (OTTR_RUN_TOKEN)" },
 				403,
 			);
+		// Same identity rule as the acquire route (OTTR-1387): the grant's bound
+		// turn, never the card's current open turn.
+		if (grant.turn === undefined)
+			return json(
+				{
+					error:
+						"gate_slot needs a turn-bound credential: this token binds no turn (restart the run)",
+				},
+				403,
+			);
 		const e = deps.projects.get(grant.project);
 		if (!e) return json({ error: `unknown project ${grant.project}` }, 403);
 		const task = await e.store.getTask(grant.taskId);
@@ -16054,7 +16070,7 @@ export async function createApp(deps: AppDeps) {
 		await deps.gstore.gateSlotQueueStamp({
 			project: grant.project,
 			task: grant.taskId,
-			turn: await gateSlotTurnOf(e, grant.taskId),
+			turn: grant.turn,
 			class: cls,
 			now: now(),
 		});
@@ -16071,18 +16087,19 @@ export async function createApp(deps: AppDeps) {
 				403,
 			);
 		// No body: the grant names the caller, and the release is idempotent. The
-		// release matches the exact (project, task, turn) identity, resolved like the
-		// acquire route's: the card's current open turn. Without an open turn the
-		// caller cannot prove which holder it owns, so the release skips (freed:false).
+		// release matches the exact (project, task, turn) identity the grant binds
+		// — the turn row its dispatch recorded — never the card's current open
+		// turn, so a predecessor's token cannot free its replacement's holder
+		// (OTTR-1387). A credential with no bound turn proves no identity: the
+		// release skips (freed:false), and the sweep owns a dead holder.
+		if (grant.turn === undefined) return json({ freed: false });
 		const e = deps.projects.get(grant.project);
 		if (!e) return json({ error: `unknown project ${grant.project}` }, 403);
-		const turn = await gateSlotTurnOf(e, grant.taskId);
-		if (turn === 0) return json({ freed: false });
 		const out = await releaseGateSlotForTask(
 			gateSlotOps,
 			grant.project,
 			grant.taskId,
-			turn,
+			grant.turn,
 		);
 		return json({ freed: out.freed });
 	}

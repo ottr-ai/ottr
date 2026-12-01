@@ -7,6 +7,11 @@ export interface RunGrant {
 	/** A canary turn's grant (docs/specs/post-roll-canary.md): the sync gate answers
 	 * `{ canary: true }` and runs no sync. */
 	canary?: boolean;
+	/** OTTR-1387: the turn row this grant binds. The token is issued before
+	 * store.startTurn, so bindTurn attaches the id after the row lands; the
+	 * gate-slot routes take the caller's turn from here, never from the card's
+	 * current open turn. */
+	turn?: number;
 }
 
 /** Both a raw token (32 bytes hex) and its sha256 digest are 64 lowercase hex chars. */
@@ -43,5 +48,21 @@ export class RunTokens {
 		// Malformed input never reaches the hash: only an issued token's shape can match.
 		if (typeof raw !== "string" || !HEX64.test(raw)) return null;
 		return this.grants.get(digest(raw)) ?? null;
+	}
+
+	/**
+	 * OTTR-1387: binds the grant to its turn row's id, once the row exists.
+	 * Only a grant without a turn binds: a second bind with another turn returns
+	 * false and changes nothing, so a predecessor's token can never adopt its
+	 * replacement's identity. A same-turn rebind is a no-op. Unknown or
+	 * malformed raws return false.
+	 */
+	bindTurn(raw: string, turn: number): boolean {
+		const g = this.check(raw);
+		if (g === null) return false;
+		if (g.turn === turn) return true;
+		if (g.turn !== undefined) return false;
+		this.grants.set(digest(raw), Object.freeze({ ...g, turn }));
+		return true;
 	}
 }

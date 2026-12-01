@@ -90,6 +90,7 @@ import {
 	startRun as realStartRun,
 	WORKER_LOST,
 } from "./runner.ts";
+import { RunTokens } from "./runTokens.ts";
 import {
 	FINDINGS_HOLD,
 	findingsHold,
@@ -570,6 +571,42 @@ afterEach(async () => {
 	for (const s of stores.splice(0)) await s.close();
 	for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 	setSystemTime(); // batchBoard fixes the clock to one ISO week
+});
+
+describe("gate slot", () => {
+	test("the dispatch binds the run's token to the turn row it records", async () => {
+		const rt = new RunTokens();
+		let raw: string | null = null;
+		const { store, loop } = await setup({
+			runTokens: rt,
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				await o.onSession?.("sess-1");
+				raw = o.board?.runToken ?? null;
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome: { status: "answered", summary: "did it" },
+						}),
+					),
+					kill: async () => {},
+				};
+			},
+		});
+		const task = await store.createTask("token binding");
+		await loop.runTurn(store.name, task.id);
+		const turns = await store.listTurns(task.id);
+		expect(turns).toHaveLength(1);
+		expect(raw).toMatch(/^[0-9a-f]{64}$/);
+		// The grant binds the recorded row's id (OTTR-1387): a gate-slot request
+		// proves its own run's turn, never the card's current open turn, so a
+		// predecessor's token cannot act as its replacement's identity.
+		expect(rt.check(raw)).toEqual({
+			project: store.name,
+			taskId: task.id,
+			turn: turns[0]!.id,
+		});
+	});
 });
 
 describe("turn loop", () => {

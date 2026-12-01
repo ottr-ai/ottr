@@ -67,6 +67,41 @@ describe("VmTokens", () => {
 		expect(() => t.issue(grant({ worktree: "" }))).toThrow();
 	});
 
+	test("gate slot: bindTurn attaches exactly one turn; a second bind with another turn changes nothing", () => {
+		const t = new VmTokens({ file: null });
+		const raw = t.issue(grant());
+		// Issued before the turn row existed (startRun issues it): no turn yet.
+		expect(t.check(raw)?.turn).toBeUndefined();
+		expect(t.bindTurn(raw, 7)).toBe(true);
+		expect(t.check(raw)).toEqual({ ...grant(), turn: 7 });
+		expect(t.bindTurn(raw, 8)).toBe(false);
+		expect(t.check(raw)).toEqual({ ...grant(), turn: 7 });
+		// The same turn is a no-op rebind; unknown or malformed raws bind nothing.
+		expect(t.bindTurn(raw, 7)).toBe(true);
+		expect(t.bindTurn("f".repeat(64), 1)).toBe(false);
+		expect(t.bindTurn("nope", 1)).toBe(false);
+	});
+
+	test("gate slot: a bound turn is part of the persisted grant and survives a reload", () => {
+		const file = join(dir(), "state", "vm-tokens.json");
+		const t = new VmTokens({ file });
+		const raw = t.issue(grant({ turn: 5 }));
+		expect(t.check(raw)).toEqual({ ...grant(), turn: 5 });
+		// The bind persists like the grant: a board restart keeps the turn.
+		const kept = t.issue(grant({ taskId: "ALP-2" }));
+		expect(t.bindTurn(kept, 9)).toBe(true);
+		const reborn = new VmTokens({ file });
+		expect(reborn.check(raw)).toEqual({ ...grant(), turn: 5 });
+		expect(reborn.check(kept)).toEqual({
+			...grant(),
+			taskId: "ALP-2",
+			turn: 9,
+		});
+		// A grant whose turn field is not a turn id is refused at issue.
+		expect(() => t.issue(grant({ turn: 0 }))).toThrow();
+		expect(() => t.issue(grant({ turn: 1.5 }))).toThrow();
+	});
+
 	test("the file keeps digests only, mode 0600, and a new instance loads them", () => {
 		const file = join(dir(), "state", "vm-tokens.json");
 		const t = new VmTokens({ file });
