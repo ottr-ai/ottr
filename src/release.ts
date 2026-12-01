@@ -7,7 +7,7 @@ import {
 	rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, parse, resolve } from "node:path";
 import { childDatabaseEnv } from "./childEnv.ts";
 import { gitAuthEnv, parseGitToken, parseGitUrl } from "./gitHosts.ts";
 import { ghEnvFor, githubHost, hostMatcher } from "./githubHost.ts";
@@ -1342,6 +1342,23 @@ function pointerValue(raw: string, prefix: string): string | null {
 	return value;
 }
 
+/**
+ * An absolute path in the one spelling that reads the same lexically and physically: no
+ * `.`, `..` or empty segment after the root and no trailing separator. The board compares
+ * pointer values lexically, while git walks them through the file system, where `x/..`
+ * leaves the target of a link `x` (parser differential: `<main>/.git/worktrees/x/../<name>`
+ * normalised to the board's admin entry while git opened a decoy). Git writes only this
+ * spelling.
+ */
+function isCanonicalPath(value: string): boolean {
+	if (!isAbsolute(value)) return false;
+	const rest = value.slice(parse(value).root.length);
+	return (
+		rest !== "" &&
+		rest.split(/[\\/]/).every((s) => s !== "" && s !== "." && s !== "..")
+	);
+}
+
 /** The admin entry path the worktree's `.git` gitfile names, read as git reads it, or null. */
 function gitfileTarget(worktree: string): string | null {
 	try {
@@ -1349,7 +1366,7 @@ function gitfileTarget(worktree: string): string | null {
 		if (!lstatSync(file).isFile()) return null;
 		// latin1 keeps bytes one to one, so no BOM or Unicode-space normalisation hides a byte.
 		const value = pointerValue(readFileSync(file, "latin1"), "gitdir: ");
-		return value === null ? null : resolve(worktree, value);
+		return value === null || !isCanonicalPath(value) ? null : resolve(value);
 	} catch {
 		return null;
 	}
@@ -1360,24 +1377,31 @@ function gitfileTarget(worktree: string): string | null {
  * trusted, or null. The entry sits in a directory the turn uid owns, and git takes the
  * repository's config, hooks and remote URLs from the `commondir` file inside it. The
  * safe.directory pins trust this worktree (OTTR-1404), so a `commondir` that names
- * another directory would run that directory's hooks and config as the server uid. The
- * entry must be a real directory, `commondir` a regular file whose value, read as git
- * reads it, is `../..` (what git writes) or the absolute path of the board's own `.git`,
- * and no per-worktree config may exist. Checked before any git call reads the worktree:
- * the board's own status reads follow `commondir` too.
+ * another directory would run that directory's hooks and config as the server uid.
+ * The entry's physical path must be `<real common dir>/worktrees/<name>` (no link on
+ * the way), it must be a real directory, `commondir` a regular file whose value, read
+ * as git reads it, is `../..` (what git writes) or the canonical absolute path of the
+ * board's own `.git`, and no per-worktree config may exist. Checked before any git call
+ * reads the worktree: the board's own status reads follow `commondir` too.
  */
 function adminEntryProblem(adminDir: string, commonDir: string): string | null {
 	try {
+		const realCommon = realpathSync(commonDir);
 		if (!lstatSync(adminDir).isDirectory()) return "it is not a directory";
+		if (
+			realpathSync(adminDir) !==
+			join(realCommon, "worktrees", basename(adminDir))
+		)
+			return "it is not the entry the board's repository holds under worktrees";
 		const pointer = join(adminDir, "commondir");
 		if (!lstatSync(pointer).isFile())
 			return "its commondir is not a regular file";
 		const value = pointerValue(readFileSync(pointer, "latin1"), "");
 		const named =
-			value === null || (value !== "../.." && !isAbsolute(value))
-				? null
-				: realpathSync(value === "../.." ? join(adminDir, "../..") : value);
-		if (named === null || named !== realpathSync(commonDir))
+			value === "../.." || (value !== null && isCanonicalPath(value))
+				? realpathSync(value === "../.." ? join(adminDir, "../..") : value)
+				: null;
+		if (named !== realCommon)
 			return `its commondir names ${JSON.stringify(value)}, not the board's repository`;
 		if (existsSync(join(adminDir, "config.worktree")))
 			return "it carries a per-worktree config";

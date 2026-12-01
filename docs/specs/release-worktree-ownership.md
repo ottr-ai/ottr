@@ -70,24 +70,37 @@ The pins trust the worktree, and the worktree's git admin entry
 (`<main>/.git/worktrees/<name>`) lives in a directory the turn uid owns; git
 takes the repository's config, hooks and remote URLs from the `commondir`
 file inside it. Before any git call reads the worktree, `runReleaseCommand`
-therefore reads the two pointer files the way git reads them and checks the
-entry (`gitfileTarget`, `adminEntryProblem`):
+therefore checks that git will open exactly the board's own entry
+(`gitfileTarget`, `adminEntryProblem`).
 
-- The `.git` gitfile must start with the literal `gitdir: ` and name the
-  board's admin entry; the same message as before refuses anything else.
-- The entry must be a real directory (not a link), and `commondir` a regular
-  file (not a link) whose value is `../..` (what git writes) or the absolute
-  path of the board's own `.git` (compared by real path on both sides). No
-  `config.worktree` may exist.
-- Both pointer files are read as git reads them (`pointerValue`): bytes
-  one to one (latin1), only the trailing CR and LF stripped, and a value with
-  leading or trailing whitespace, an inner line break or a NUL is refused.
-  A trimmed or whitespace-tolerant read is a parser differential: git takes a
-  leading space as part of the path, so a planted ` ../..` plus a planted
-  ` ..` link under the entry made git's common dir the decoy, while a
-  trimmed read approved the board's own `.git` (reproduced with git 2.47.3
-  and the decoy's `reference-transaction` hook; the first version of this
-  check trimmed and was bypassed this way).
+The bug class, found three times by the merge turn's security review: the
+board interprets a pointer value with its own rules (a trimmed read, a
+whitespace-tolerant regex, a lexical `resolve`), while git reads the same
+bytes its own way (only the trailing line break stripped, `..` resolved
+through the file system, links followed). Any difference lets the planted
+state choose the repository git opens, and then that repository's hooks and
+config run as the server uid. Each of the three instances was reproduced
+with git 2.47.3 and a decoy `reference-transaction` hook (a leading-space
+`commondir` plus a planted ` ..` link; and a gitfile value
+`<main>/.git/worktrees/x/../<name>` with `x` a link). Fixing each instance
+left the next one open, so the design removes the interpretation instead:
+
+- Accept only the spelling git writes, so there is nothing to interpret. The
+  `.git` gitfile must start with the literal `gitdir: ` and hold the board's
+  admin entry path as a canonical absolute path (no `.`, `..` or empty
+  segment, no trailing separator, so the lexical and the physical reading
+  agree). The `commondir` value must be exactly `../..` (what git writes) or
+  the canonical absolute path of the board's own `.git`. Both files are read
+  byte for byte (latin1), only the trailing CR and LF are stripped, and a
+  value with leading or trailing whitespace, an inner line break or a NUL is
+  refused.
+- Check the physical identity, not the spelling: the entry must be a real
+  directory (not a link) whose real path is
+  `<real common dir>/worktrees/<name>`, so no link on the way can move what
+  git opens; `commondir` must be a regular file (not a link) and its value
+  must resolve to the real common dir; no `config.worktree` may exist.
+- Relative gitfile values are refused: git 2.47 never writes one for a
+  linked worktree (`worktree.useRelativePaths` is off).
 
 A failed check refuses the release with the reason named. The common
 `.git/config` and `.git/hooks` are root-owned in the protected layout, so the
@@ -180,16 +193,20 @@ foreign-owned-worktree fault to catch.
 8. Post-release redaction test: with `GH_TOKEN` allowlisted, a command that
    prints it and fails leaves only `gh=[REDACTED]` in the log lines and in
    the thrown error.
-9. Planted admin entry (runs on every runner): a decoy bare clone named by a
-   planted `commondir`, with a `hooks/reference-transaction` script that
-   touches a marker; the command runs `git tag`. The release is refused
-   before the command starts and the marker stays absent. Before the check,
-   the hook ran as the command's uid. A per-worktree `config.worktree` file
-   and a symlinked `commondir` are refused the same way. The parser
-   differential has its own exploit test (leading-space `commondir` plus a
-   planted ` ..` link: the hook must stay silent), a byte-order-mark case, a
-   two-space `.git` gitfile case, and a guard that the absolute `commondir`
-   value git also accepts still passes.
+9. Planted admin entry (runs on every runner), all with real git: a decoy
+   bare clone named by a planted `commondir`, with a
+   `hooks/reference-transaction` script that touches a marker; the command
+   runs `git tag`. The release is refused before the command starts and the
+   marker stays absent. Before the check, the hook ran as the command's uid.
+   A per-worktree `config.worktree` file and a symlinked `commondir` are
+   refused the same way. The parser-differential exploits each have a test
+   with the hook marker (leading-space `commondir` plus a planted ` ..`
+   link; a gitfile `.../worktrees/x/../<name>` through a link), plus a
+   byte-order-mark case, a two-space `.git` gitfile case, loops over the
+   non-canonical spellings of the gitfile path (trailing slash, `//`, `.`)
+   and of `commondir` (`../../`, `../.`, `..//..`, a trailing slash, a `..`
+   segment), a linked `worktrees` directory, and a guard that the absolute
+   `commondir` value git also accepts still passes.
 
 ## Acceptance checks
 

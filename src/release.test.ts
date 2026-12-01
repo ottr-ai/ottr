@@ -2,11 +2,13 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
 	chmodSync,
+	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	statSync,
 	symlinkSync,
@@ -1989,6 +1991,92 @@ describe("runReleaseCommand against real repos", () => {
 				target: "main",
 			});
 			expect(out).toMatch(/^release command published v3\.11\.0 at /);
+		}, 60_000);
+
+		test("a gitfile whose dot-dot segment follows a link is refused before any hook runs", async () => {
+			const { solo, sha, wt, admin } = plantedRelease("gitfile-dotdot-link");
+			const name = basename(wt);
+			// Lexical vs physical: `<main>/.git/worktrees/x/../<name>` normalizes to the
+			// board's admin entry, but git walks `x` (a link) first, so `..` leaves the
+			// link's target and git opens the decoy admin entry whose commondir names
+			// the decoy repository. The genuine entry stays untouched, so a check that
+			// only inspects it passes.
+			const decoy = join(root, "decoy-dotdot.git");
+			must(root, "clone", "-q", "--bare", solo, decoy);
+			const hookMarker = join(root, "decoy-dotdot-hook-ran.out");
+			const hook = join(decoy, "hooks", "reference-transaction");
+			writeFileSync(hook, `#!/bin/sh\ntouch ${hookMarker}\n`);
+			chmodSync(hook, 0o755);
+			const atk = join(root, "atk-dotdot");
+			mkdirSync(join(atk, "a", "b"), { recursive: true });
+			cpSync(admin, join(atk, "a", name), { recursive: true });
+			writeFileSync(join(atk, "a", name, "commondir"), `${decoy}\n`);
+			symlinkSync(join(atk, "a", "b"), join(solo, ".git", "worktrees", "x"));
+			writeFileSync(
+				join(wt, ".git"),
+				`gitdir: ${solo}/.git/worktrees/x/../${name}\n`,
+			);
+			const err = await run("trust", sha, wt, "v3.12.0", {
+				mainPath: solo,
+				target: "main",
+			}).then(
+				() => null,
+				(e: unknown) => e,
+			);
+			expect(existsSync(hookMarker)).toBe(false);
+			expect(String(err)).toContain(
+				"the release worktree does not link to the board's gitdir",
+			);
+		}, 60_000);
+
+		test("only the canonical spelling of the gitfile path passes", async () => {
+			const { solo, sha, wt, admin } = plantedRelease("gitfile-spelling");
+			// Git never writes these spellings; each one is harmless to git but is a
+			// lexical-vs-physical seam, so each is refused.
+			const name = basename(wt);
+			for (const spelling of [
+				`${admin}/`,
+				`${solo}/.git//worktrees/${name}`,
+				`${solo}/.git/./worktrees/${name}`,
+			]) {
+				writeFileSync(join(wt, ".git"), `gitdir: ${spelling}\n`);
+				await expect(
+					run("trust", sha, wt, "v3.13.0", { mainPath: solo, target: "main" }),
+				).rejects.toThrow(
+					"the release worktree does not link to the board's gitdir",
+				);
+			}
+			expect(must(solo, "tag", "-l")).toBe("");
+		}, 60_000);
+
+		test("only the two canonical commondir values pass", async () => {
+			const { solo, sha, wt, admin } = plantedRelease("commondir-spelling");
+			for (const spelling of [
+				"../../",
+				"../.",
+				"..//..",
+				`${join(solo, ".git")}/`,
+				`${solo}/.git/../.git`,
+			]) {
+				writeFileSync(join(admin, "commondir"), `${spelling}\n`);
+				await expect(
+					run("trust", sha, wt, "v3.14.0", { mainPath: solo, target: "main" }),
+				).rejects.toThrow("the release worktree's git admin entry is unsafe");
+			}
+			expect(must(solo, "tag", "-l")).toBe("");
+		}, 60_000);
+
+		test("an entry that is not under the real common dir's worktrees directory is refused", async () => {
+			const { solo, sha, wt } = plantedRelease("worktrees-link");
+			// A linked `worktrees` directory moves the entry's physical identity off
+			// `<common>/worktrees/<name>`, so the check cannot vouch for what git opens.
+			const worktrees = join(solo, ".git", "worktrees");
+			renameSync(worktrees, `${worktrees}.real`);
+			symlinkSync(`${worktrees}.real`, worktrees);
+			await expect(
+				run("trust", sha, wt, "v3.15.0", { mainPath: solo, target: "main" }),
+			).rejects.toThrow("the release worktree's git admin entry is unsafe");
+			expect(must(solo, "tag", "-l")).toBe("");
 		}, 60_000);
 	});
 
