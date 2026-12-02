@@ -221,6 +221,47 @@ export function computeRelease(
 	return { version, notes, releasable };
 }
 
+/**
+ * The notes a fix-forward patch release carries for `from` (docs/specs/release-fix-forward.md),
+ * else null: the newest release card for `from` that never reached done, when no GitHub release
+ * exists on the tag. A done card, a GitHub release on the tag (the board's own publish, the
+ * post-release step after a good publish, or the operator publishing by hand), or a card still
+ * claimed by a running publish keeps the normal "Nothing to release" rule.
+ */
+export function carriedReleaseNotes(o: {
+	tasks: readonly Pick<
+		Task,
+		| "releaseVersion"
+		| "stage"
+		| "state"
+		| "cancelledAt"
+		| "releaseNotes"
+		| "createdAt"
+	>[];
+	from: string;
+	/** The repo's latest GitHub release; null when it has none or GitHub is unreachable. */
+	latest: { tag: string | null } | null;
+}): string | null {
+	if (o.latest !== null && o.latest.tag === o.from) return null;
+	if (o.tasks.some((t) => t.releaseVersion === o.from && t.stage === "done"))
+		return null;
+	const failed = o.tasks
+		.filter(
+			(t) =>
+				t.releaseVersion === o.from &&
+				t.stage !== "done" &&
+				!(
+					t.cancelledAt === null &&
+					(t.state === "running" || t.state === "preparing")
+				),
+		)
+		.sort((a, b) => b.createdAt - a.createdAt);
+	const notes = failed
+		.map((t) => t.releaseNotes)
+		.find((n) => n !== null && n.trim() !== "");
+	return notes ?? null;
+}
+
 /** Highest strictly-semantic `vX.Y.Z` tag among lines. */
 export function highestTag(lines: string[]): string | null {
 	let best: string | null = null;
@@ -654,6 +695,10 @@ export async function planRelease(o: {
 	/** The project's non-product path patterns (besides the defaults); non-breaking commits
 	 * that touch only such paths get no notes bullet (OTTR-1213). */
 	nonProductPaths?: string[] | null;
+	/** Fix-forward carry (docs/specs/release-fix-forward.md): called when the range since
+	 * `from` has no releasable commit and `from` exists. A non-null answer plans the patch
+	 * version with the carried notes verbatim; null keeps "Nothing to release". */
+	carryNotes?: (from: string) => Promise<string | null>;
 }): Promise<Omit<ReleasePlan, "tasks">> {
 	// R5-1: the fetch names the pinned origin URL, never the remote name a work turn can
 	// re-point. No pin (or a refused one): skip — the plan reads the tags already fetched,
@@ -672,14 +717,26 @@ export async function planRelease(o: {
 	const tags = await git(["tag", "--list", "v*", "--merged", sha], o.mainPath);
 	const from = highestTag(tags.stdout.split("\n"));
 	const commits = await collectCommits(o.mainPath, from, sha);
-	const { version, notes, releasable } = computeRelease(
-		from,
-		commits,
-		o.nonProductPaths,
-	);
+	const {
+		version,
+		notes: computed,
+		releasable,
+	} = computeRelease(from, commits, o.nonProductPaths);
+	// Fix-forward: a failed release's tag with no releasable commit after it still plans,
+	// carrying the failed release's notes verbatim under their sections. A releasable
+	// range never consults the carry, so a normal release plans exactly as before.
+	let notes = computed;
+	let carried = false;
+	if (!releasable && from !== null && o.carryNotes !== undefined) {
+		const carriedNotes = await o.carryNotes(from);
+		if (carriedNotes !== null && carriedNotes.trim() !== "") {
+			notes = carriedNotes;
+			carried = true;
+		}
+	}
 	let blocked = offTarget;
 	if (blocked === null) {
-		if (!releasable)
+		if (!releasable && !carried)
 			blocked =
 				from === null
 					? "Nothing to release."

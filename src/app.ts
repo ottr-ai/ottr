@@ -341,6 +341,7 @@ import {
 } from "./quotaDispatch.ts";
 import {
 	cachedLatestGhRelease,
+	carriedReleaseNotes,
 	includedTasks,
 	type LatestGhRelease,
 	lateCommits,
@@ -10570,25 +10571,9 @@ export async function createApp(deps: AppDeps) {
 		const sha = r.body.sha;
 		if (typeof sha !== "string" || /^[0-9a-f]{7,40}$/.test(sha) === false)
 			return json({ error: "sha must be a 7-40 character hex string" }, 400);
-		let resolved: { target: string; sha: string };
-		try {
-			resolved = await resolveTarget(
-				e.path,
-				true,
-				(await e.store.getSettings()).originUrl,
-				(await e.store.getSettings()).targetBranch,
-			);
-		} catch (err) {
-			return json({ error: errmsg(err) }, 409);
-		}
-		const plan = await planRelease({
-			mainPath: e.path,
-			target: resolved.target,
-			sha,
-			originUrl: (await e.store.getSettings()).originUrl,
-			nonProductPaths: (await e.store.getSettings()).nonProductPaths,
-		}).catch((err) => json({ error: errmsg(err) }, 409));
-		if (plan instanceof Response) return plan;
+		const planned = await planFromRepo(e, sha);
+		if (planned instanceof Response) return planned;
+		const plan = planned.plan;
 		// Before the first release there is nothing to consolidate: the dialog
 		// shows the deterministic notes and skips the model call.
 		if (plan.from === null) return json({ summary: null, reason: null });
@@ -16364,6 +16349,22 @@ export async function createApp(deps: AppDeps) {
 		);
 	}
 
+	/** OTTR-1410 fix-forward carry (docs/specs/release-fix-forward.md): the failed
+	 * release's notes for `from` when the tag went public without a finished release,
+	 * else null — the newest release card for `from` that never reached done, and no
+	 * GitHub release on the tag. */
+	const releaseCarry =
+		(e: Entry) =>
+		async (from: string): Promise<string | null> => {
+			const repo = e.github === null ? null : ownerRepo(e.github);
+			const latest = repo === null ? null : await latestReleaseOf(repo);
+			return carriedReleaseNotes({
+				tasks: await e.store.listTasks(),
+				from,
+				latest,
+			});
+		};
+
 	async function planFromRepo(
 		e: Entry,
 		sha: string | null,
@@ -16387,6 +16388,7 @@ export async function createApp(deps: AppDeps) {
 			sha: sha ?? resolved.sha,
 			originUrl: (await e.store.getSettings()).originUrl,
 			nonProductPaths: (await e.store.getSettings()).nonProductPaths,
+			carryNotes: releaseCarry(e),
 		}).catch((err) => json({ error: errmsg(err) }, 409));
 		if (plan instanceof Response) return plan;
 		return { target: resolved.target, sha: resolved.sha, plan };

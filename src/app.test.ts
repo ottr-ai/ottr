@@ -36232,3 +36232,229 @@ describe("OTTR-1379: GET /api/state stays bounded under uptime-grown session dat
 		expect(ms).toBeLessThan(2000);
 	}, 30_000);
 });
+
+describe("release fix-forward route (OTTR-1410)", () => {
+	// The Velvarr v0.46.0 shape: the release card failed with the tag already public,
+	// and only ci: commits follow it. Each test builds its own repo + store.
+	const run = (dir: string, cmd: string): string =>
+		execSync(cmd, { cwd: dir, stdio: "pipe", env: fixtureGitEnv() })
+			.toString()
+			.trim();
+	const commit = (dir: string, file: string, msg: string): string => {
+		writeFileSync(join(dir, file), "x");
+		run(dir, `git add ${file} && git commit -qm '${msg}'`);
+		return run(dir, "git rev-parse HEAD");
+	};
+	const carried = "## Bug fixes\n\n- Image name";
+	const setup = async (
+		name: string,
+		opts: {
+			github?: string | null;
+			card?: "parked" | "cancelled" | "done";
+		} = {},
+	) => {
+		const dir = join(root, name);
+		mkdirSync(dir, { recursive: true });
+		run(dir, "git init -q -b main");
+		run(dir, "git config user.email t@t && git config user.name t");
+		const seed = commit(dir, "seed.txt", "seed");
+		run(dir, `git tag v0.46.0 ${seed}`);
+		commit(
+			dir,
+			"ci.txt",
+			"ci: use a lowercase image name in the arm64 smoke test",
+		);
+		const store = await ProjectStore.open(dir);
+		// The failed release card: the notes were fixed when the card was created, so
+		// they are the failed release's only record the fix-forward can carry.
+		const t = await store.createTask("release v0.46.0");
+		const card = opts.card ?? "parked";
+		await store.updateTask(t.id, {
+			releaseVersion: "v0.46.0",
+			releaseNotes: carried,
+			...(card === "done"
+				? { stage: "done" as const, state: "idle" as const }
+				: {
+						stage: "in_progress" as const,
+						state: (card === "parked" ? "needs_you" : "idle") as
+							| "needs_you"
+							| "idle",
+						...(card === "cancelled" ? { cancelledAt: 1 } : {}),
+					}),
+		});
+		const entry: Entry = {
+			path: dir,
+			name,
+			store,
+			target: "main",
+			gitless: false,
+			github: opts.github ?? null,
+			protectedTarget: false,
+			remote: null,
+			dirty: false,
+			mainUnpushed: false,
+			mainBranch: null,
+			latestRelease: null,
+			latestImage: null,
+			archReview: null,
+		};
+		return {
+			dir,
+			store,
+			entry,
+			cleanup: () => rmSync(dir, { recursive: true, force: true }),
+		};
+	};
+	const gateway = (content: string) => {
+		const users: string[] = [];
+		const spawn: SpawnFn = async (_argv, o) => {
+			const body = JSON.parse(o.stdin).body;
+			users.push(body.messages[1].content);
+			return {
+				code: 0,
+				stdout: [
+					JSON.stringify({ ready: true }),
+					JSON.stringify({
+						id: 1,
+						status: 200,
+						body: { choices: [{ message: { content } }] },
+					}),
+				].join("\n"),
+				stderr: "",
+			};
+		};
+		return { users, spawn };
+	};
+
+	test("GET /release plans the patch with the failed card's notes when no GitHub release exists", async () => {
+		const s = await setup("p-carry-get", {
+			github: "https://github.com/octo/repo",
+		});
+		const repos: string[] = [];
+		try {
+			const { call } = await mount({
+				projects: new Map([[s.entry.name, s.entry]]),
+				latestRelease: (repo) => {
+					repos.push(repo);
+					return Promise.resolve(null);
+				},
+			});
+			const res = await call("/api/projects/p-carry-get/release");
+			expect(res.status).toBe(200);
+			expect(await res.json()).toEqual({
+				sha: run(s.dir, "git rev-parse HEAD"),
+				from: "v0.46.0",
+				version: "v0.46.1",
+				notes: carried,
+				commits: 1,
+				// The parked failed card still holds the one release lane; the carry
+				// removed only the "Nothing to release" plan block.
+				blocked: "A release is already in progress.",
+				tasks: [],
+			});
+			expect(repos).toContain("octo/repo");
+		} finally {
+			s.cleanup();
+		}
+	});
+
+	test("POST /release creates the patch card with the carried notes after the failed card's cancel", async () => {
+		const s = await setup("p-carry-post", { card: "cancelled" });
+		try {
+			const { call } = await mount({
+				projects: new Map([[s.entry.name, s.entry]]),
+				latestRelease: () => Promise.resolve(null),
+			});
+			const res = await call("/api/projects/p-carry-post/release", {
+				sha: run(s.dir, "git rev-parse HEAD"),
+			});
+			expect(res.status).toBe(200);
+			const b = (await res.json()) as {
+				releaseVersion: string | null;
+				releaseNotes: string | null;
+			};
+			expect(b.releaseVersion).toBe("v0.46.1");
+			expect(b.releaseNotes).toBe(carried);
+		} finally {
+			s.cleanup();
+		}
+	});
+
+	test("a done release card and only ci commits still answer Nothing to release", async () => {
+		const s = await setup("p-carry-done", { card: "done" });
+		try {
+			const { call } = await mount({
+				projects: new Map([[s.entry.name, s.entry]]),
+				latestRelease: () => Promise.resolve(null),
+			});
+			const res = await call("/api/projects/p-carry-done/release");
+			expect(res.status).toBe(200);
+			const b = (await res.json()) as { blocked: string | null; notes: string };
+			expect(b.blocked).toBe("Nothing to release since v0.46.0.");
+			expect(b.notes).toBe("");
+			const post = await call("/api/projects/p-carry-done/release", {
+				sha: run(s.dir, "git rev-parse HEAD"),
+			});
+			expect(post.status).toBe(409);
+			expect(((await post.json()) as { error: string }).error).toBe(
+				"Nothing to release since v0.46.0.",
+			);
+		} finally {
+			s.cleanup();
+		}
+	});
+
+	test("a GitHub release already on the tag ends the fix-forward", async () => {
+		// The card is cancelled (the operator's recovery move), so the lane holds nothing
+		// and the plan's own block shows: the tag's release exists publicly, so the
+		// failed release's notes do not carry.
+		const s = await setup("p-carry-published", {
+			github: "https://github.com/octo/repo",
+			card: "cancelled",
+		});
+		try {
+			const { call } = await mount({
+				projects: new Map([[s.entry.name, s.entry]]),
+				latestRelease: () =>
+					Promise.resolve({
+						name: "v0.46.0",
+						tag: "v0.46.0",
+						url: "https://github.com/octo/repo/releases/tag/v0.46.0",
+						semver: true,
+					}),
+			});
+			const res = await call("/api/projects/p-carry-published/release");
+			expect(res.status).toBe(200);
+			const b = (await res.json()) as { blocked: string | null; notes: string };
+			expect(b.blocked).toBe("Nothing to release since v0.46.0.");
+			expect(b.notes).toBe("");
+		} finally {
+			s.cleanup();
+		}
+	});
+
+	test("the release summary consolidates the carried notes", async () => {
+		const s = await setup("p-carry-summary");
+		const gw = gateway("## Highlights\n\n- Carried");
+		try {
+			const { call } = await mount({
+				projects: new Map([[s.entry.name, s.entry]]),
+				releaseSummarySpawn: gw.spawn,
+			});
+			const res = await call("/api/projects/p-carry-summary/release-summary", {
+				sha: run(s.dir, "git rev-parse HEAD"),
+			});
+			expect(res.status).toBe(200);
+			const b = (await res.json()) as {
+				summary: string | null;
+				reason: string | null;
+			};
+			expect(b.summary).toBe("## Highlights\n\n- Carried");
+			expect(b.reason).toBeNull();
+			expect(gw.users).toHaveLength(1);
+			expect(gw.users[0]).toContain("- Image name");
+		} finally {
+			s.cleanup();
+		}
+	});
+});

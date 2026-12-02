@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fixtureGitEnv, GIT_REPO_ENV } from "./gitRepoEnv.ts";
 import {
+	carriedReleaseNotes,
 	computeRelease,
 	highestTag,
 	includedTasks,
@@ -3796,3 +3797,158 @@ describe.skipIf(process.platform === "win32")(
 		}, 60_000);
 	},
 );
+
+describe("carriedReleaseNotes", () => {
+	type Card = Parameters<typeof carriedReleaseNotes>[0]["tasks"][number];
+	const card = (p: Partial<Card> & { id: string }): Card => ({
+		releaseVersion: "v0.46.0",
+		stage: "in_progress",
+		state: "needs_you",
+		cancelledAt: null,
+		releaseNotes: `notes of ${p.id}`,
+		createdAt: 1,
+		...p,
+	});
+	const carried = (tasks: Card[], latest: { tag: string | null } | null) =>
+		carriedReleaseNotes({ tasks, from: "v0.46.0", latest });
+
+	test("a parked failed card carries its notes while the tag has no GitHub release", () => {
+		expect(carried([card({ id: "r1" })], null)).toBe("notes of r1");
+	});
+
+	test("a release on another tag does not end the fix-forward", () => {
+		expect(carried([card({ id: "r1" })], { tag: "v0.45.0" })).toBe(
+			"notes of r1",
+		);
+	});
+
+	test("a cancelled failed card carries its notes too", () => {
+		expect(
+			carried([card({ id: "r1", cancelledAt: 9, state: "idle" })], null),
+		).toBe("notes of r1");
+	});
+
+	test("a done card for the tag ends the fix-forward", () => {
+		expect(
+			carried([card({ id: "r1", stage: "done", state: "idle" })], null),
+		).toBeNull();
+	});
+
+	test("a GitHub release already on the tag ends the fix-forward", () => {
+		expect(carried([card({ id: "r1" })], { tag: "v0.46.0" })).toBeNull();
+	});
+
+	test("a live card still claimed by a running publish is not a failure yet", () => {
+		expect(carried([card({ id: "r1", state: "running" })], null)).toBeNull();
+		expect(carried([card({ id: "r1", state: "preparing" })], null)).toBeNull();
+	});
+
+	test("a card for another version never carries", () => {
+		expect(
+			carried([card({ id: "r1", releaseVersion: "v0.45.0" })], null),
+		).toBeNull();
+	});
+
+	test("empty or missing notes carry nothing", () => {
+		expect(carried([card({ id: "r1", releaseNotes: "   " })], null)).toBeNull();
+		expect(carried([card({ id: "r1", releaseNotes: null })], null)).toBeNull();
+	});
+
+	test("the newest failed card's notes win", () => {
+		expect(
+			carried(
+				[card({ id: "old", createdAt: 1 }), card({ id: "new", createdAt: 2 })],
+				null,
+			),
+		).toBe("notes of new");
+	});
+});
+
+describe("planRelease fix-forward carry (OTTR-1410)", () => {
+	// Own fixture: v0.46.0 tagged and pushed, then one ci commit — the Velvarr v0.46.0
+	// shape (VELV-327): the tag went public, the publish failed, only ci: commits follow.
+	let root = "";
+	let origin = "";
+	let main = "";
+	let head = "";
+	const carried = "## Bug fixes\n\n- Image name";
+	beforeAll(async () => {
+		sweepStaleFixtures("ott-release-carry-");
+		root = mkdtempSync(join(tmpdir(), "ott-release-carry-"));
+		origin = join(root, "origin.git");
+		main = join(root, "main");
+		await must(root, "init", "-q", "--bare", "-b", "main", origin);
+		await must(root, "init", "-q", "-b", "main", main);
+		await must(main, "config", "user.name", "ott");
+		await must(main, "config", "user.email", "ott@example.invalid");
+		await must(main, "commit", "-q", "--allow-empty", "-m", "a");
+		await must(main, "tag", "-a", "v0.46.0", "-m", "v0.46.0");
+		await must(main, "remote", "add", "origin", origin);
+		await must(main, "push", "-q", "-u", "origin", "main");
+		await must(main, "push", "-q", "origin", "refs/tags/v0.46.0");
+		await must(
+			main,
+			"commit",
+			"-q",
+			"--allow-empty",
+			"-m",
+			"ci: use a lowercase image name in the arm64 smoke test",
+		);
+		head = await must(main, "rev-parse", "HEAD");
+		await must(main, "push", "-q", "origin", "main");
+	}, 60_000);
+	afterAll(
+		() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }),
+		60_000,
+	);
+
+	test("a failed release's tag with only a ci commit plans the patch with the carried notes", async () => {
+		const plan = await planRelease({
+			mainPath: main,
+			originUrl: origin,
+			target: "origin/main",
+			sha: head,
+			carryNotes: (from) => {
+				expect(from).toBe("v0.46.0");
+				return Promise.resolve(carried);
+			},
+		});
+		expect(plan).toEqual({
+			sha: head,
+			from: "v0.46.0",
+			version: "v0.46.1",
+			notes: carried,
+			commits: 1,
+			blocked: null,
+		});
+	}, 60_000);
+
+	test("a declined carry keeps 'Nothing to release'", async () => {
+		const plan = await planRelease({
+			mainPath: main,
+			originUrl: origin,
+			target: "origin/main",
+			sha: head,
+			carryNotes: () => Promise.resolve(null),
+		});
+		expect(plan).toEqual({
+			sha: head,
+			from: "v0.46.0",
+			version: "v0.46.1",
+			notes: "",
+			commits: 1,
+			blocked: "Nothing to release since v0.46.0.",
+		});
+	}, 60_000);
+
+	test("no carryNotes input behaves as before", async () => {
+		const plan = await planRelease({
+			mainPath: main,
+			originUrl: origin,
+			target: "origin/main",
+			sha: head,
+		});
+		expect(plan.blocked).toBe("Nothing to release since v0.46.0.");
+		expect(plan.notes).toBe("");
+	}, 60_000);
+});
