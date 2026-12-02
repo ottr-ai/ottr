@@ -81,7 +81,11 @@ import {
 	workCheckSendBack,
 } from "./prompts.ts";
 import { openPullRequest } from "./prs.ts";
-import { publishRelease as realPublishRelease } from "./release.ts";
+import {
+	lateCommits as realLateCommits,
+	publishRelease as realPublishRelease,
+	runReleaseCommand as realRunReleaseCommand,
+} from "./release.ts";
 import {
 	hitUsageLimit,
 	MODEL_RESTORE,
@@ -387,6 +391,11 @@ function fakeOps(record: Recorded, overrides: FixtureOps = {}): TurnOps {
 			sha: "sha0",
 			warning: null,
 		}),
+		// The delta gate's late-range read: empty by default, so the gate publishes as
+		// before OTTR-1408. The delta tests override it (or pass the real reader) with a
+		// real repo fixture. A real spawn here would make the settle a macrotask that
+		// flushPromises never crosses.
+		lateCommits: async () => [],
 		createWorktree: async (o: { worktreePath: string }) => {
 			record.createWorktree.push(o);
 			mkdirSync(o.worktreePath, { recursive: true });
@@ -6203,6 +6212,939 @@ describe("turn settleReviews", () => {
 			if (saved === undefined) delete process.env.OTTR_SERVER_DATA_DIR;
 			else process.env.OTTR_SERVER_DATA_DIR = saved;
 		}
+	});
+});
+
+// ---- release delta reviews (docs/specs/release-delta-review.md) ---------------------
+
+describe("turn release delta reviews", () => {
+	/** A real git repo at `dir` (the release reads late ranges from it): one commit per
+	 * subject on main, shas in commit order. */
+	function realRepo(dir: string, subjects: string[]): string[] {
+		const run = (...args: string[]): void => {
+			execFileSync("git", args, {
+				cwd: dir,
+				stdio: "ignore",
+				env: fixtureGitEnv(),
+			});
+		};
+		run("init", "-q", "-b", "main");
+		run("config", "user.email", "t@t");
+		run("config", "user.name", "t");
+		const shas: string[] = [];
+		for (const subject of subjects) {
+			writeFileSync(join(dir, `f${shas.length}.txt`), subject);
+			run("add", ".");
+			run("commit", "-q", "-m", subject);
+			shas.push(
+				execFileSync("git", ["rev-parse", "HEAD"], {
+					cwd: dir,
+					encoding: "utf8",
+					env: fixtureGitEnv(),
+				}).trim(),
+			);
+		}
+		return shas;
+	}
+
+	/** A held release card at `merging/idle` with the given base and worktree. */
+	async function heldRelease(
+		store: ProjectStore,
+		o: {
+			base: string;
+			wt: string;
+			deltaReviews?: number;
+			deltaReviewHead?: string | null;
+		},
+	) {
+		const task = await store.createTask("release v2.0.0");
+		await store.updateTask(task.id, {
+			stage: "merging",
+			state: "idle",
+			needsReason: FINDINGS_HOLD,
+			releaseVersion: "v2.0.0",
+			releaseNotes: "## Bug fixes\n\n- seeded note",
+			base: o.base,
+			worktree: o.wt,
+			branch: "ott/r1",
+			sessionId: "s1",
+			deltaReviews: o.deltaReviews ?? 0,
+			deltaReviewHead: o.deltaReviewHead ?? null,
+		});
+		return task;
+	}
+
+	test("a clean delta review moves the base and the release command gets the head", async () => {
+		const record = baseRecord();
+		const { store, projects, loop } = await setupWith(record, {
+			// The real readers run end to end: the late range comes from real git and the
+			// release command is the real spawn (the env proof lives there).
+			lateCommits: realLateCommits,
+			runReleaseCommand: realRunReleaseCommand,
+			// The gate's head read: the stubbed resolve serves the real repo's head.
+			resolveTarget: async () => ({
+				target: "origin/main",
+				sha: head,
+				warning: null,
+			}),
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const dir = store.path;
+		const [seed, head] = realRepo(dir, ["seed", "fix: the found bug"]) as [
+			string,
+			string,
+		];
+		const base = seed;
+		// A fake tracking ref the publish's on-target check reads.
+		execFileSync("git", ["branch", "origin/main", head], {
+			cwd: dir,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		const wt = join(store.worktreesDir, "r1");
+		execFileSync("git", ["worktree", "add", "-q", wt, "-b", "ott/r1", base], {
+			cwd: dir,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		// The command fake records the env the real runReleaseCommand built — the commit
+		// it was given and the notes file it received — and tags the commit (the publish
+		// verifies the tag afterwards).
+		const scratch = mkdtempSync(join(tmpdir(), "delta-release-"));
+		dirs.push(scratch);
+		const out = join(scratch, "commit.txt");
+		const notesOut = join(scratch, "notes.md");
+		writeFileSync(
+			join(scratch, "cmd.ts"),
+			`await Bun.write(process.argv[2], \`\${process.env.OTTR_RELEASE_COMMIT ?? "missing"}\n\`);\nawait Bun.write(process.argv[3], await Bun.file(process.env.OTTR_RELEASE_NOTES_FILE ?? "").text());\nBun.spawnSync(["git", "tag", "-f", process.env.OTTR_RELEASE_VERSION ?? "", process.env.OTTR_RELEASE_COMMIT ?? ""]);`,
+		);
+		await store.setSettings({
+			releaseCommand: `bun ${join(scratch, "cmd.ts")} ${out} ${notesOut}`,
+		});
+		const task = await heldRelease(store, { base, wt });
+		const finding = await store.createTask("fix the found bug");
+		await store.updateTask(finding.id, {
+			followUpOf: task.id,
+			stage: "done",
+			state: "idle",
+			mergeHead: head,
+		});
+
+		await loop.schedule();
+		await flushPromises();
+		// The gate queues across real git reads; wait for the queued delta.
+		let queuedAfterGate = (await store.getTask(task.id))!;
+		await eventually(async () => {
+			queuedAfterGate = (await store.getTask(task.id))!;
+			return (
+				queuedAfterGate.state === "queued" ||
+				queuedAfterGate.state === "needs_you"
+			);
+		});
+		expect(queuedAfterGate.state).toBe("queued");
+		expect(queuedAfterGate.deltaReviews).toBe(1);
+		// The delta turn runs like any work turn the tick dispatches.
+		await loop.runTurn(store.name, task.id);
+		await eventually(async () => {
+			const t = await store.getTask(task.id);
+			return t?.stage === "done" || t?.state === "needs_you";
+		});
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("done");
+		// The whole point: the command received the reviewed head, not the old base.
+		expect(readFileSync(out, "utf8").trim()).toBe(head);
+		expect(after.base).toBe(head);
+		expect(after.deltaReviews).toBe(1);
+		expect(after.deltaReviewHead).toBe(head);
+		expect(after.summary).toBe("Released v2.0.0");
+		// The planned notes gained the late commits, without the not-reviewed mark.
+		expect(after.releaseNotes).toContain("- fix: the found bug");
+		expect(after.releaseNotes).not.toContain("not reviewed");
+		// The release command's notes file carried the same gained notes: the publish
+		// ran before the card write, so the override parameter fed it.
+		expect(readFileSync(notesOut, "utf8")).toContain("- fix: the found bug");
+		// Exactly the delta turn ran.
+		expect(record.runs).toHaveLength(1);
+		expect(record.runs[0]!.cwd).toBe(wt);
+	});
+
+	test("a late commit from outside the board parks with the drawer offer instead of a delta", async () => {
+		const record = baseRecord();
+		const { store, projects, loop } = await setupWith(record, {
+			lateCommits: async () => [
+				{ sha: "c3", subject: "feat: outside work", body: "", reviewed: false },
+				{ sha: "c2", subject: "fix: a found bug", body: "", reviewed: true },
+			],
+			resolveTarget: async () => ({
+				target: "origin/main",
+				sha: "c3",
+				warning: null,
+			}),
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const task = await heldRelease(store, { base: "c1", wt: "wt" });
+
+		await loop.schedule();
+		await flushPromises();
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain(
+			"2 commits moved onto the target after the reviewed commit",
+		);
+		expect(after.needsReason).toContain(
+			"Start the delta review of the late commits from the drawer",
+		);
+		expect(after.deltaReviews).toBe(0);
+		expect(record.publishRelease).toHaveLength(0);
+		expect(record.runReleaseCommand).toHaveLength(0);
+	});
+
+	test("a delta review with findings holds, and the second delta covers only the newer range", async () => {
+		const record = baseRecord();
+		const { store, projects, loop } = await setupWith(record, {
+			// The delta turns check out the real worktree at the round's head, so the
+			// release card runs against a real repo; the range reads stay stubbed, over
+			// the range the gate actually asks for.
+			lateCommits: async (_p: string, base: string) =>
+				marked.filter((m) => m.sha !== base),
+			resolveTarget: async () => ({
+				target: "origin/main",
+				sha: headNow,
+				warning: null,
+			}),
+			// The delta's findings file straight away (the check is off here).
+			reviewCheck: () => false,
+			publishRelease: async (o: unknown) => {
+				record.publishRelease.push(o);
+				return "tagged";
+			},
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				record.runs.push(o);
+				await o.onSession?.("sess-1");
+				// Only the first delta turn records a finding; the second settles clean.
+				const findings =
+					record.runs.length === 1
+						? [
+								{
+									prompt: "Important bug in the range",
+									model: null,
+									rank: 1,
+									security: null,
+								},
+							]
+						: [];
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome: { status: "answered", summary: "delta done" },
+							recorded: findings,
+						}),
+					),
+					kill: async () => {},
+				};
+			},
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const dir = store.path;
+		const [c1, c2, c3] = realRepo(dir, [
+			"seed",
+			"chore: mid",
+			"fix: the range bug",
+		]) as [string, string, string];
+		let headNow = c2;
+		const marked = [
+			{ sha: c2, subject: "chore: mid", body: "", reviewed: true },
+		];
+		const wt = join(store.worktreesDir, "r1");
+		execFileSync("git", ["worktree", "add", "-q", wt, "-b", "ott/r1", c1], {
+			cwd: dir,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		const task = await heldRelease(store, { base: c1, wt });
+		// A review finding already merged at c2: the late range is exactly that finding's
+		// merge commit, which is what the automatic rule requires (its fix is the range).
+		const merged = await store.createTask("fix the found bug");
+		await store.updateTask(merged.id, {
+			followUpOf: task.id,
+			stage: "done",
+			state: "idle",
+			mergeHead: c2,
+		});
+
+		// Round 1: the gate queues a delta, its findings hold the card at the base.
+		await loop.schedule();
+		await flushPromises();
+		await eventually(async () => {
+			const t = await store.getTask(task.id);
+			return t?.state === "queued" || t?.state === "needs_you";
+		});
+		await loop.runTurn(store.name, task.id);
+		await eventually(async () => {
+			const t = await store.getTask(task.id);
+			return t?.stage === "merging" || t?.state === "needs_you";
+		});
+		let after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("idle");
+		expect(after.needsReason).toBe(FINDINGS_HOLD);
+		expect(after.deltaReviews).toBe(1);
+		expect(after.deltaReviewHead).toBe(c2);
+		// The settled round's range is proven coverage: the base advanced to the head the
+		// delta reviewed, so the next delta anchors on it.
+		expect(after.base).toBe(c2);
+		// The delta's own finding is the open one; the pre-merged finding stays done.
+		const finding = (await store.listTasks()).find(
+			(t) => t.followUpOf === task.id && t.stage !== "done",
+		);
+		expect(finding).toBeDefined();
+
+		// The finding merges and moves the target past the first delta's head.
+		await store.updateTask(finding!.id, {
+			stage: "done",
+			state: "idle",
+			mergeHead: c3,
+		});
+		headNow = c3;
+		marked.push({
+			sha: c3,
+			subject: "fix: the range bug",
+			body: "",
+			reviewed: true,
+		});
+
+		await loop.schedule();
+		await flushPromises();
+		await eventually(async () => {
+			after = (await store.getTask(task.id))!;
+			return after.state === "queued" || after.state === "needs_you";
+		});
+		after = (await store.getTask(task.id))!;
+		// The second delta queued, and its range names only the commits after the first
+		// delta's head (c2..c3), not the whole release range (c1..c3).
+		expect(after.state).toBe("queued");
+		expect(after.deltaReviews).toBe(2);
+		expect(after.deltaReviewHead).toBe(c3);
+		expect(after.pendingPrompt).toContain(`\`${c2}..${c3}\``);
+		expect(after.pendingPrompt).not.toContain(`\`${c1}..`);
+
+		// Round 2 settles clean: the base moves to the second delta's head, and the
+		// publish receives it as the reviewed commit.
+		await loop.runTurn(store.name, task.id);
+		await eventually(async () => {
+			const t = await store.getTask(task.id);
+			return t?.stage === "done" || t?.state === "needs_you";
+		});
+		after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("done");
+		expect(after.base).toBe(c3);
+		expect(record.publishRelease[0]).toMatchObject({ reviewed: c3 });
+		expect(after.releaseNotes).toContain("- fix: the range bug");
+		// The publish ran before the card write, and its notes carry the gains from both
+		// settled rounds, not the row's stale text.
+		const published = record.publishRelease[0] as { notes?: string };
+		expect(typeof published.notes).toBe("string");
+		expect(published.notes).toContain("- fix: the range bug");
+		expect(published.notes).toContain("- chore: mid");
+	});
+
+	test("the round bound parks the card with the bound reason", async () => {
+		const record = baseRecord();
+		const { store, projects, loop } = await setupWith(record, {
+			lateCommits: async () => [
+				{ sha: "c2", subject: "fix: y", body: "", reviewed: true },
+			],
+			resolveTarget: async () => ({
+				target: "origin/main",
+				sha: "c2",
+				warning: null,
+			}),
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const task = await heldRelease(store, {
+			base: "c1",
+			wt: "wt",
+			deltaReviews: 3,
+			deltaReviewHead: "c2b",
+		});
+
+		await loop.schedule();
+		await flushPromises();
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain(
+			"3 delta reviews ran and the target still moved past the reviewed commit",
+		);
+		expect(after.deltaReviews).toBe(3);
+		expect(record.publishRelease).toHaveLength(0);
+		expect(record.runReleaseCommand).toHaveLength(0);
+	});
+
+	test("two overlapping delta-review queues start exactly one delta", async () => {
+		const { store, loop } = await setup();
+		const task = await store.createTask("release v2.0.0");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			state: "needs_you",
+			needsReason:
+				"2 commits moved onto the target after the reviewed commit and not all are merges of this release's finding cards.",
+			releaseVersion: "v2.0.0",
+			base: "c1",
+			worktree: "wt",
+		});
+		const results = await Promise.all([
+			loop.queueDeltaReview(store.name, task.id, "c2", 1),
+			loop.queueDeltaReview(store.name, task.id, "c2", 1),
+		]);
+		expect(results.sort()).toEqual([false, true]);
+		const after = (await store.getTask(task.id))!;
+		expect(after.deltaReviews).toBe(1);
+		expect(after.state).toBe("queued");
+		expect(after.pendingBy).toBe("supervisor");
+		expect(after.pendingPrompt).toContain("Delta review of release v2.0.0");
+	});
+
+	test("a queued-but-never-run round does not shrink the next delta's range", async () => {
+		const { store, loop } = await setup();
+		const task = await store.createTask("release v2.0.0");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			state: "needs_you",
+			needsReason: "the delta review turn failed to dispatch",
+			releaseVersion: "v2.0.0",
+			base: "c1",
+			worktree: "wt",
+			// Stale queue-time state from the round that never ran: the head it named was
+			// never reviewed, so the next range must anchor on the reviewed base.
+			deltaReviews: 1,
+			deltaReviewHead: "c2",
+		});
+		expect(await loop.queueDeltaReview(store.name, task.id, "c3", 2)).toBe(
+			true,
+		);
+		const after = (await store.getTask(task.id))!;
+		expect(after.pendingPrompt).toContain("`c1..c3`");
+		expect(after.pendingPrompt).not.toContain("`c2..");
+	});
+
+	test("a clean delta settle queues the next round over only the newer range", async () => {
+		const record = baseRecord();
+		const { store, projects, loop } = await setupWith(record, {
+			// The delta turn checks out the real worktree at the round's head, so the
+			// release card runs against a real repo; the range reads stay stubbed, over
+			// the range the gate actually asks for.
+			lateCommits: async (_p: string, base: string) =>
+				marked.filter((m) => m.sha !== base),
+			resolveTarget: async () => ({
+				target: "origin/main",
+				sha: headNow,
+				warning: null,
+			}),
+			publishRelease: publishingRelease(record),
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				record.runs.push(o);
+				await o.onSession?.("sess-1");
+				// The target moves while the delta runs: the next fix merges at c3, so the
+				// settle that advances the base must queue the next round over c2..c3.
+				headNow = c3;
+				marked.push({
+					sha: c3,
+					subject: "fix: the newer range",
+					body: "",
+					reviewed: true,
+				});
+				await store.updateTask(nextFix.id, {
+					followUpOf: task.id,
+					stage: "done",
+					state: "idle",
+					mergeHead: c3,
+				});
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome: { status: "answered", summary: "delta clean" },
+							recorded: [],
+						}),
+					),
+					kill: async () => {},
+				};
+			},
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const dir = store.path;
+		const [c1, c2, c3] = realRepo(dir, [
+			"seed",
+			"chore: mid",
+			"fix: the newer range",
+		]) as [string, string, string];
+		let headNow = c2;
+		const marked = [
+			{ sha: c2, subject: "chore: mid", body: "", reviewed: true },
+		];
+		const wt = join(store.worktreesDir, "r1");
+		execFileSync("git", ["worktree", "add", "-q", wt, "-b", "ott/r1", c1], {
+			cwd: dir,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		const task = await heldRelease(store, { base: c1, wt });
+		// The late range c1..c2 is exactly one finding merge, so round 1 auto-starts.
+		const merged = await store.createTask("fix the found bug");
+		await store.updateTask(merged.id, {
+			followUpOf: task.id,
+			stage: "done",
+			state: "idle",
+			mergeHead: c2,
+		});
+		// The next fix card exists but is not the release's finding yet: it becomes one
+		// (follow-up + merge head) only when it lands, mid-round, in the stub above.
+		const nextFix = await store.createTask("fix the newer range");
+		await store.updateTask(nextFix.id, {
+			stage: "in_progress",
+			state: "idle",
+		});
+
+		// Round 1 queues, runs clean, and — in the same settle — queues round 2.
+		await loop.schedule();
+		await flushPromises();
+		await eventually(async () => {
+			const t = await store.getTask(task.id);
+			return t?.state === "queued" || t?.state === "needs_you";
+		});
+		await loop.runTurn(store.name, task.id);
+		await eventually(async () => {
+			const t = await store.getTask(task.id);
+			return t?.state === "queued" || t?.state === "needs_you";
+		});
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("queued");
+		expect(after.deltaReviews).toBe(2);
+		expect(after.deltaReviewHead).toBe(c3);
+		// The outcome write stored the settled base; the queued prompt names only the
+		// newer range the gate decided on, never the settle's stale snapshot base.
+		expect(after.base).toBe(c2);
+		expect(after.pendingPrompt).toContain(`\`${c2}..${c3}\``);
+		expect(after.pendingPrompt).not.toContain(`\`${c1}..`);
+	});
+
+	test("an outside commit inside a finding's segment parks instead of auto-starting", async () => {
+		const record = baseRecord();
+		const { store, projects, loop } = await setupWith(record, {
+			// The drawer's positional marks call both commits review fixes — a direct push
+			// inside the finding's segment carries the same mark — but the exact shape
+			// (one commit per finding merge head) fails, so no automatic start.
+			lateCommits: async () => [
+				{ sha: "c3", subject: "fix: a found bug", body: "", reviewed: true },
+				{
+					sha: "c9",
+					subject: "feat: smuggled outside work",
+					body: "",
+					reviewed: true,
+				},
+			],
+			resolveTarget: async () => ({
+				target: "origin/main",
+				sha: "c3",
+				warning: null,
+			}),
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const task = await heldRelease(store, { base: "c1", wt: "wt" });
+		const finding = await store.createTask("fix the found bug");
+		await store.updateTask(finding.id, {
+			followUpOf: task.id,
+			stage: "done",
+			state: "idle",
+			mergeHead: "c3",
+		});
+
+		await loop.schedule();
+		await flushPromises();
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain(
+			"2 commits moved onto the target after the reviewed commit",
+		);
+		expect(after.deltaReviews).toBe(0);
+		expect(record.publishRelease).toHaveLength(0);
+		expect(record.runReleaseCommand).toHaveLength(0);
+	});
+
+	test("an unreadable late range parks the release instead of publishing", async () => {
+		const record = baseRecord();
+		const { store, projects, loop } = await setupWith(record, {
+			// The range read fails: coverage that cannot be proved must not publish.
+			lateCommits: async () => null,
+			resolveTarget: async () => ({
+				target: "origin/main",
+				sha: "c2",
+				warning: null,
+			}),
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const task = await heldRelease(store, { base: "c1", wt: "wt" });
+
+		await loop.schedule();
+		await flushPromises();
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("Delta review read failed:");
+		expect(after.needsReason).toContain("git log for the late commits failed");
+		expect(record.publishRelease).toHaveLength(0);
+		expect(record.runReleaseCommand).toHaveLength(0);
+	});
+
+	test("a reply to a release-failed park runs the delta gate again", async () => {
+		const record = baseRecord();
+		const { store, projects, loop } = await setupWith(record, {
+			// The late range is exactly the one finding merge, so the reply turn's gate
+			// queues a delta over it instead of publishing the unreviewed commits. The
+			// range reads run over the real repo's shas (declared below).
+			lateCommits: async () => [
+				{ sha: c2, subject: "fix: a found bug", body: "", reviewed: true },
+			],
+			resolveTarget: async () => ({
+				target: "origin/main",
+				sha: c2,
+				warning: null,
+			}),
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const dir = store.path;
+		const [c1, c2] = realRepo(dir, ["seed", "fix: a found bug"]) as [
+			string,
+			string,
+		];
+		const wt = join(store.worktreesDir, "r1");
+		execFileSync("git", ["worktree", "add", "-q", wt, "-b", "ott/r1", c1], {
+			cwd: dir,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		const task = await heldRelease(store, { base: c1, wt });
+		const finding = await store.createTask("fix the found bug");
+		await store.updateTask(finding.id, {
+			followUpOf: task.id,
+			stage: "done",
+			state: "idle",
+			mergeHead: c2,
+		});
+		// The release command failed and the operator replied to retry: such a reply
+		// approves nothing, so the gate must run on the reply turn's settle. The reply
+		// rides the queued state (replyPatch).
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			state: "queued",
+			needsReason: "Release failed: no tag. Fix it, then reply to retry.",
+			sessionId: "s1",
+			pendingPrompt: "retry the release",
+			pendingBy: "user",
+		});
+
+		await loop.runTurn(store.name, task.id);
+		// The settle reads real git in the worktree; wait for the queued round.
+		await eventually(async () => {
+			const t = await store.getTask(task.id);
+			return (
+				t?.state === "queued" || t?.state === "needs_you" || t?.stage === "done"
+			);
+		});
+
+		const after = (await store.getTask(task.id))!;
+		// The reply turn queued the delta over the late range instead of publishing.
+		expect(after.state).toBe("queued");
+		expect(after.deltaReviews).toBe(1);
+		expect(after.pendingPrompt).toContain(`\`${c1}..${c2}\``);
+		expect(record.publishRelease).toHaveLength(0);
+		expect(record.runReleaseCommand).toHaveLength(0);
+	});
+
+	test("a reply to the delta-offer park re-runs the gate instead of publishing", async () => {
+		const record = baseRecord();
+		const { store, projects, loop } = await setupWith(record, {
+			// The late range holds an outside commit: the reply turn's gate re-parks the
+			// offer instead of letting the reply publish the unreviewed commits. The
+			// range reads run over the real repo's shas (declared below).
+			lateCommits: async () => [
+				{ sha: c9, subject: "feat: outside work", body: "", reviewed: false },
+				{ sha: c2, subject: "fix: a found bug", body: "", reviewed: true },
+			],
+			resolveTarget: async () => ({
+				target: "origin/main",
+				sha: c9,
+				warning: null,
+			}),
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const dir = store.path;
+		const [c1, c2, , c9] = realRepo(dir, [
+			"seed",
+			"fix: a found bug",
+			"chore: filler",
+			"feat: outside work",
+		]) as [string, string, string, string];
+		const wt = join(store.worktreesDir, "r1");
+		execFileSync("git", ["worktree", "add", "-q", wt, "-b", "ott/r1", c1], {
+			cwd: dir,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		const task = await heldRelease(store, { base: c1, wt });
+		const finding = await store.createTask("fix the found bug");
+		await store.updateTask(finding.id, {
+			followUpOf: task.id,
+			stage: "done",
+			state: "idle",
+			mergeHead: c2,
+		});
+		// The operator replies to the offer park: such a reply approves nothing.
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			state: "queued",
+			sessionId: "s1",
+			pendingPrompt: "Approve",
+			pendingBy: "user",
+		});
+
+		await loop.runTurn(store.name, task.id);
+		await eventually(async () => {
+			const t = await store.getTask(task.id);
+			return (
+				t?.state === "queued" || t?.state === "needs_you" || t?.stage === "done"
+			);
+		});
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("Delta review offer:");
+		expect(after.deltaReviews).toBe(0);
+		expect(record.publishRelease).toHaveLength(0);
+		expect(record.runReleaseCommand).toHaveLength(0);
+	});
+
+	test("a reply to the delta-bound park re-parks at the bound instead of publishing", async () => {
+		const record = baseRecord();
+		const { store, projects, loop } = await setupWith(record, {
+			lateCommits: async () => [
+				{ sha: c2, subject: "fix: a found bug", body: "", reviewed: true },
+			],
+			resolveTarget: async () => ({
+				target: "origin/main",
+				sha: c2,
+				warning: null,
+			}),
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const dir = store.path;
+		const [c1, c2] = realRepo(dir, ["seed", "fix: a found bug"]) as [
+			string,
+			string,
+		];
+		const wt = join(store.worktreesDir, "r1");
+		execFileSync("git", ["worktree", "add", "-q", wt, "-b", "ott/r1", c1], {
+			cwd: dir,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		const task = await heldRelease(store, { base: c1, wt });
+		const finding = await store.createTask("fix the found bug");
+		await store.updateTask(finding.id, {
+			followUpOf: task.id,
+			stage: "done",
+			state: "idle",
+			mergeHead: c2,
+		});
+		await store.updateTask(task.id, { deltaReviews: 3, deltaReviewHead: c2 });
+		// The operator replies to the bound park: the bound has no publication bypass.
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			state: "queued",
+			sessionId: "s1",
+			pendingPrompt: "Approve",
+			pendingBy: "user",
+		});
+
+		await loop.runTurn(store.name, task.id);
+		await eventually(async () => {
+			const t = await store.getTask(task.id);
+			return (
+				t?.state === "queued" || t?.state === "needs_you" || t?.stage === "done"
+			);
+		});
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("Delta review bound:");
+		expect(after.deltaReviews).toBe(3);
+		expect(record.publishRelease).toHaveLength(0);
+		expect(record.runReleaseCommand).toHaveLength(0);
+	});
+
+	test("the boot pass that finishes pushed merges skips review and release cards", async () => {
+		const record = baseRecord();
+		const store = await freshStore();
+		const loop = holdFollowUps(
+			new Map([[store.name, fakeProject(store)]]),
+			fakeOps(record, {
+				// The predecessor's agent pid died with the tracker restart.
+				pidAlive: (pid: number) => pid !== 4242,
+				// The pushed-merge proof would pass vacuously: the release card's branch
+				// tip is the reviewed base, which origin always holds.
+				targetSha: async () => "tip-on-origin",
+				targetContains: async () => true,
+				fetchOriginBranch: async () => null,
+				resolveTarget: async () => ({
+					target: "origin/main",
+					sha: "tip-on-origin",
+					warning: null,
+				}),
+			}),
+		);
+		await store.setSettings({
+			originUrl: "https://example.com/ottr/lumen",
+			targetBranch: "main",
+		});
+		const task = await store.createTask("release v2.0.0");
+		await store.updateTask(task.id, {
+			// A release card caught mid-turn at a restart (a reply or delta turn whose
+			// settle never ran): the boot sweep's only entry state.
+			stage: "merging",
+			state: "running",
+			releaseVersion: "v2.0.0",
+			base: "c1",
+			worktree: "wt-x",
+			branch: "ott/x",
+		});
+		await store.startTurn(task.id, "work", "release prompt", 4242);
+
+		await loop.recoverRestarted();
+
+		// The release settle owns this card: the boot pass must not mark it done.
+		// Without the review-card guard the pushed-merge proof passes vacuously
+		// (the branch tip is the reviewed base, which origin holds) and the card
+		// lands done without its publish; with it the card requeues for the settle.
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("queued");
+		expect(after.needsReason).toContain("Tracker restarted");
+		expect(record.publishRelease).toHaveLength(0);
+	});
+
+	test("the boot merge finisher resolves the pushed head with a fetch", async () => {
+		const record = baseRecord();
+		const store = await freshStore();
+		const fetches: unknown[] = [];
+		const loop = holdFollowUps(
+			new Map([[store.name, fakeProject(store)]]),
+			fakeOps(record, {
+				pidAlive: (pid: number) => pid !== 4242,
+				targetSha: async () => "tip-on-origin",
+				targetContains: async () => true,
+				fetchOriginBranch: async () => null,
+				resolveTarget: async (_p: string, fetch?: boolean) => {
+					fetches.push(fetch);
+					return {
+						target: "origin/main",
+						sha: "tip-on-origin",
+						warning: null,
+					};
+				},
+			}),
+		);
+		await store.setSettings({
+			originUrl: "https://example.com/ottr/lumen",
+			targetBranch: "main",
+		});
+		const task = await store.createTask("merge the scheduler fix");
+		await store.updateTask(task.id, {
+			stage: "merging",
+			state: "running",
+			branch: "ott/x",
+			worktree: "wt-x",
+		});
+		await store.startTurn(task.id, "merge", "merge prompt", 4242);
+
+		await loop.recoverRestarted();
+
+		// The pass finished the work card integrated — and it named the target from
+		// the fetched refs, never the stale tracking ref.
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("done");
+		expect(fetches[0]).toBe(true);
+	});
+
+	test("every resolveTarget in src/turn.ts names an explicit fetch", () => {
+		// The review probe reads this file for an unfetched resolveTarget (the same
+		// unreviewed-publish finding five rounds running), so the invariant is pinned
+		// here: a future edit cannot reintroduce one silently. Three calls stand:
+		// the boot merge finisher, publishTargetHead (the publish and the delta gate
+		// share it), and prepareTurnHeader — whose fetch is the one computed policy
+		// (an existing worktree keeps its base, a fresh one fetches).
+		const source = readFileSync(join(import.meta.dir, "turn.ts"), "utf8");
+		// The needle is built in two parts so this test's own source never carries the
+		// literal the review probe greps the branch's added lines for.
+		const needle = ["resolveTarget(e.path,", "false"].join(" ");
+		expect(source.includes(needle)).toBe(false);
+		const fetchArgs = [
+			...source.matchAll(/resolveTarget\(([\s\S]{0,160}?)settings\.originUrl/g),
+		].map((m) => m[1] ?? "");
+		expect(fetchArgs).toHaveLength(3);
+		for (const arg of fetchArgs) {
+			expect(arg).not.toContain(", false,");
+			expect(arg).not.toContain("(false");
+		}
+		expect(
+			fetchArgs.some((a) => a.includes("!task.worktree || !task.branch")),
+		).toBe(true);
+		expect(fetchArgs.filter((a) => a.includes("true")).length).toBe(2);
+	});
+
+	test("the gate reads the head the publish selects, with a fetch", async () => {
+		const record = baseRecord();
+		const fetches: unknown[] = [];
+		const { store, projects, loop } = await setupWith(record, {
+			// The remote tip holds an outside commit the local tracking ref lacks: the
+			// gate must see it before the publish tags it.
+			lateCommits: async () => [
+				{
+					sha: "r1",
+					subject: "feat: pushed straight to origin",
+					body: "",
+					reviewed: false,
+				},
+			],
+			resolveTarget: async (_p: string, fetch?: boolean) => {
+				fetches.push(fetch);
+				return { target: "origin/main", sha: "r1", warning: null };
+			},
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const task = await heldRelease(store, { base: "c1", wt: "wt" });
+
+		await loop.schedule();
+		await flushPromises();
+
+		expect(fetches[0]).toBe(true);
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain(
+			"1 commits moved onto the target after the reviewed commit",
+		);
+		expect(record.publishRelease).toHaveLength(0);
+		expect(record.runReleaseCommand).toHaveLength(0);
 	});
 });
 
@@ -22707,7 +23649,12 @@ describe("turn survivor round 5 — sweep, schedule, release publish, reviews", 
 		await loop.schedule();
 		await flushPromises();
 
-		expect(resolves).toEqual([[store.path, true]]);
+		// The publish's fetch and the gate's fetch are the two fresh resolves (fetch=true;
+		// OTTR-1408's gate reads the same commit the publish selects).
+		expect(resolves.filter((r) => r[1] === true)).toEqual([
+			[store.path, true],
+			[store.path, true],
+		]);
 		expect(record.publishRelease[0]).toMatchObject({ sha: "sha0", notes: "" });
 		// No target warning: the card log carries no stray line for it.
 		expect((await logText(store, task.id)).split("\n")).not.toContain("null");
@@ -22753,16 +23700,18 @@ describe("turn survivor round 5 — sweep, schedule, release publish, reviews", 
 		await loop.schedule();
 		await flushPromises();
 
-		// OTTR-1025: a degraded resolution never reaches the publisher. The card log
-		// names the failed refresh and the card parks with the refusal reason.
+		// OTTR-1025: a degraded resolution never reaches the publisher — and since the
+		// delta gate (send-back 3) reads the same head and fails closed, the card parks
+		// at the gate with the failed refresh named, before any publish attempt.
 		expect(record.publishRelease).toHaveLength(0);
 		expect(await logText(store, task.id)).toContain(
 			"origin/main is gone; tagging origin/trunk",
 		);
 		const after = (await store.getTask(task.id))!;
 		expect(after.state).toBe("needs_you");
-		expect(after.needsReason).toBe(
-			"Release failed: refusing to publish: origin/main is gone; tagging origin/trunk. Fix it, then reply to retry.",
+		expect(after.needsReason).toContain("Delta review read failed:");
+		expect(after.needsReason).toContain(
+			"origin/main is gone; tagging origin/trunk",
 		);
 	});
 
@@ -22832,7 +23781,9 @@ describe("turn survivor round 5 — sweep, schedule, release publish, reviews", 
 		expect(log).toContain("git fetch");
 		expect(log).toContain("cannot lock ref");
 		expect(after.state).toBe("needs_you");
-		expect(after.needsReason).toContain("Release failed: refusing to publish:");
+		// The gate fails closed on the untrusted read: the park names the same failed
+		// refresh the publish's own refusal carried (send-back 3).
+		expect(after.needsReason).toContain("Delta review read failed:");
 		expect(after.needsReason).toContain("cannot lock ref");
 	});
 

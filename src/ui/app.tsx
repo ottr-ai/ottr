@@ -11447,9 +11447,18 @@ function DrawerProductionCheck(p: {
 	);
 }
 
-/** Drawer LateCommits section: extracted verbatim from the drawer body. */
-function DrawerLateCommits(p: { task: TaskView; cancelled: boolean }) {
-	const { task, cancelled } = p;
+/** Drawer LateCommits section: the late-commit list plus the delta review state
+ *  (OTTR-1408, docs/specs/release-delta-review.md). */
+function DrawerLateCommits(p: {
+	task: TaskView;
+	cancelled: boolean;
+	act: Act;
+	setDetail: React.Dispatch<React.SetStateAction<TaskView | null>>;
+}) {
+	const { task, cancelled, act, setDetail } = p;
+	// The delta controls ride the section's own guard: a waiting release card's
+	// late range is exactly what a delta review covers (docs/specs/release-delta-review.md).
+	const rounds = task.deltaReviews ?? 0;
 	return (
 		<>
 			{" "}
@@ -11471,6 +11480,31 @@ function DrawerLateCommits(p: { task: TaskView; cancelled: boolean }) {
 								</li>
 							))}
 						</ul>
+						{rounds > 0 && (
+							<p className="dim">
+								Delta reviews ran: {rounds}
+								{task.deltaReviewHead !== null &&
+								task.deltaReviewHead !== undefined
+									? ` · last covered ${task.deltaReviewHead.slice(0, 7)}`
+									: ""}
+							</p>
+						)}
+						{rounds < 3 && (
+							// The bound mirrors the server's MAX_DELTA_ROUNDS (src/release.ts);
+							// the literal stays here because release.ts drags the git and
+							// platform server modules into the browser bundle.
+							<BusyButton
+								run={() =>
+									act(async () => {
+										const url = `/api/projects/${encodeURIComponent(task.project)}/tasks/${task.id}`;
+										await post(`${url}/delta-review`, {});
+										setDetail(await unwrap<TaskView>(await fetch(url)));
+									})
+								}
+							>
+								Review the late commits
+							</BusyButton>
+						)}
 					</DrawerSec>
 				)}
 		</>
@@ -16561,7 +16595,12 @@ export function Drawer({
 						cardIndex={cardIndex}
 						onOpenTask={onOpenTask}
 					/>
-					<DrawerLateCommits task={task} cancelled={cancelled} />
+					<DrawerLateCommits
+						task={task}
+						cancelled={cancelled}
+						act={act}
+						setDetail={setDetail}
+					/>
 					<DrawerAskPanel
 						task={task}
 						replySend={replySend}

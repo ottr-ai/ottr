@@ -35,6 +35,10 @@ labeled a fix).
 
 ## Boundaries
 
+- Superseded (docs/specs/release-delta-review.md): the late commits can now be reviewed in
+  the same release card by a delta review before the publish; a clean delta moves the
+  card's base to the reviewed head, so the release command's OTTR_RELEASE_COMMIT names a
+  reviewed commit. Everything below still holds for the commits that stay unreviewed.
 - Non-goals: a tag pinned to the reviewed commit; a block on late commits; changes to the
   release-command path (a release command owns its own notes; Ottr passes only the planned
   notes file, unchanged).

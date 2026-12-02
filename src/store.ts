@@ -434,6 +434,8 @@ interface TaskRow {
 	shots: string;
 	release_version: string | null;
 	release_notes: string | null;
+	delta_reviews: number;
+	delta_review_head: string | null;
 	asked: string | null;
 	gate: string | null;
 	prompt_author: string;
@@ -785,6 +787,8 @@ function toListedTask(
 		shots: parseStringList(r.shots),
 		releaseVersion: r.release_version,
 		releaseNotes: r.release_notes,
+		deltaReviews: r.delta_reviews,
+		deltaReviewHead: r.delta_review_head,
 		asked: parseAsked(r.asked),
 		gate: parseGate(r.gate),
 		promptAuthor: r.prompt_author === "board" ? "board" : "user",
@@ -1353,6 +1357,8 @@ const TASK_COLUMNS: Record<keyof TaskPatch, string> = {
 	shots: "shots",
 	releaseVersion: "release_version",
 	releaseNotes: "release_notes",
+	deltaReviews: "delta_reviews",
+	deltaReviewHead: "delta_review_head",
 	asked: "asked",
 	gate: "gate",
 	promptAuthor: "prompt_author",
@@ -3189,6 +3195,22 @@ export class ProjectStore {
 					cols,
 					"retro_batch",
 					"ALTER TABLE tasks ADD COLUMN retro_batch TEXT",
+				);
+				// OTTR-1408 delta reviews (docs/specs/release-delta-review.md): the queued
+				// delta rounds of a release card, and the head the queued or last-run delta
+				// covered. Null head reads as "no delta yet", the state of every older row.
+				// ALTER-only after both CHECK rebuilds, same reason as main_base above.
+				await ProjectStore.addColumn(
+					db,
+					cols,
+					"delta_reviews",
+					"ALTER TABLE tasks ADD COLUMN delta_reviews INTEGER NOT NULL DEFAULT 0",
+				);
+				await ProjectStore.addColumn(
+					db,
+					cols,
+					"delta_review_head",
+					"ALTER TABLE tasks ADD COLUMN delta_review_head TEXT",
 				);
 				// posted_url landed after the first pr_review release: CREATE TABLE IF NOT EXISTS never
 				// updates a live table, so converge additively like the tasks columns above.

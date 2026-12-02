@@ -1,0 +1,235 @@
+# Delta review of a release's late commits
+
+A release card reviews its late commits in the same card, so a release with findings can
+publish without a second release. This spec supersedes the non-goal paragraph of
+`docs/specs/late-commits-in-release-approval.md` (the second review is now a goal, scoped
+to the late range).
+
+## Problem
+
+A release card holds until the finding cards of its review merge (`reviewHoldFor`,
+src/scheduler.ts), so the target always moves when a review has findings. The publish tags
+the target's head while `OTTR_RELEASE_COMMIT` names the card's base (src/release.ts
+`releaseEnv`, src/turn.ts `runReleaseCommandPublish` passes `sha: base`). A strict release
+command refuses that mismatch: Velvarr's scripts/release.mjs fails with "main moved since
+the review; the late commits were never reviewed - start a new release in Ottr". VELV-315
+and VELV-327 died this way; each retry repeats a full review of about 2.5 hours and can
+loop without end.
+
+## Behavior
+
+### The delta gate
+
+Two call sites attempt a release publish. Both run the delta gate first:
+
+- `parkReviewDone` (src/turn.ts): a release card's turn (the review, a delta review, or an
+  operator reply) classified done with the findings hold clear.
+- `settleReleaseCard` (src/turn.ts): the schedule tick settles a held release card whose
+  findings are done.
+
+The gate is the single authority for the delta's range pair, and it never fails open.
+It resolves the head through `publishTargetHead` — the one read both the publish and the
+gate run (`resolveTarget` with a fetch, plus the pinned origin's own ls-remote tip) —
+re-reads the card's base from the store (or takes the settled base when the same settle
+just advanced it, which the row holds only after the settle's final write), and reads
+`lateCommits(base, head, findingHeads)` over that pair. An outside push that exists only
+remotely therefore makes the range non-empty before the publish tags it. Then:
+
+- Empty range: the publish runs as today.
+- Unreadable range (the head read or the range log fails): the card parks `needs_you`
+  with the read error named — coverage that cannot be proved must not publish. A reply
+  retries, and the gate runs again on the retry.
+- Non-empty range, `deltaReviews >= MAX_DELTA_ROUNDS` (3): the card parks `needs_you` with
+  the bound reason below.
+- Non-empty range where the range is exactly the done finding cards' merge commits —
+  one commit per finding card whose merge landed inside the range, each at its recorded
+  `merge_head`, in done order, and nothing else (`lateRangeFromFindings`): the gate
+  queues a delta review turn whose prompt names the decided pair `base..head` — never a
+  settle snapshot.
+- Any other non-empty range: the card parks `needs_you` with the offer reason below; the
+  drawer action starts the delta review.
+
+The exact shape is required because the drawer's positional marks cannot prove
+provenance: a direct push inside a finding's segment carries the same "review fix" mark
+as the finding's own merge. Only a range whose every commit is a recorded finding merge
+head starts on its own; a finding card whose integration added several commits makes the
+rule false and the operator starts the delta instead.
+
+Skip rule: none. The gate has no reply bypass — a user reply to any park (the offer,
+the bound, a release-command failure, an ask) runs the gate again on the reply's settle,
+because a reply approves nothing but the text it answers. The operator's escapes from a
+parked release are the drawer's delta-review action, or cancelling the release and
+starting a new one. `settleReleaseCard` has no turn, so it always gates. No other code
+path publishes a release: the boot pass that finishes pushed merge cards skips review
+and release cards (their branch tip is the reviewed base, which origin always holds, so
+the pushed-merge proof would pass vacuously and mark a held release done without its
+publish or its delta gate).
+
+### The delta review turn
+
+A delta review is a turn on the release card itself. The queue write (transaction, see
+below) sets `stage in_progress`, `state queued`, `needsReason null`, `pendingPrompt` to the
+delta prompt (src/prompts.ts `deltaReviewPrompt`, the wording below), `pendingBy
+"supervisor"`, `deltaReviews` incremented, and `deltaReviewHead` to the head the delta
+reviews. The scheduler dispatches it like any work turn. The turn resumes the release
+review session with the delta prompt as a reply (`replyTurnPrompt`), so it gets the same
+read-only treatment, review env, and outcome rules as the release review.
+
+The turn reviews only the late range: read-only, in the release card's worktree, which
+`prepareTurnWorktree` checks out (`git checkout --detach`) at `deltaReviewHead` before the
+run when the card is a release card with a supervisor pending prompt that starts with the
+delta marker and a non-null `deltaReviewHead`. A failed checkout fails the turn start
+loudly. The prompt scopes the review to the range, runs the project gates on the head
+worktree, and runs the delta mutation gate over the range
+(`bun run test:mutation:delta <base> <head>`; scripts/mutation-delta.ts takes any refs).
+Findings are recorded with `propose_task` like a release review's; the second-model check
+files the kept ones as finding cards, and a new finding clears `findingsCheckedAt`
+(store), so the existing check machinery covers delta findings with no change.
+
+### The clean delta: base move
+
+When a delta review turn settles done with no findings recorded this run (the findings
+hold above already catches recorded findings), the settle moves the card's base to
+`deltaReviewHead` — the head the delta actually reviewed — in the same card write as the
+outcome (`writeSettledCard` updateTask), and the planned notes gain the late commits:
+`lateNotes(task.releaseNotes, lateCommits(base-before-move, deltaReviewHead,
+findingHeads))`, the same append the publish would have made for the un-reviewed range.
+The publish runs before that card write, so `publishReleaseCard` takes the gained notes
+as an override parameter and passes them to both paths: the release command's notes file
+and the GitHub release notes. The publish then runs with the new base:
+`publishTaggedRelease` gets `reviewed = new base` (its head read makes the late range
+empty; the notes stay as passed), and the release command gets `OTTR_RELEASE_COMMIT =
+new base`. The release command contract is unchanged.
+
+### The findings path
+
+A delta review that records findings parks the card at `merging/idle` with FINDINGS_HOLD
+like today, and the same settle advances the base and gains the notes: the round's range
+`base..deltaReviewHead` is proven coverage whether it filed findings or not, so the
+anchor the next delta continues from is always the base. `deltaReviewHead` stays on the
+row for the drawer's status line. When those findings merge, `settleReviews` settles the
+card, the gate runs, and the next delta's range is `base .. head` — only the commits
+after the previous delta's head, because the base already sits there. Base only ever
+moves in a settle that just reviewed the range it moves to: a queued-but-never-run round
+(a dead worker, a model outage) leaves the base alone, so the next range re-covers the
+unreviewed commits and the notes never lose them.
+
+### Why the automatic start is safe
+
+The release hold (`reviewHoldFor`) keeps every merge but the release's own findings off
+the target from the release card's creation until the card lands done. A late range made
+exactly of the findings' merge commits is the release's own sanctioned fixes:
+re-reviewing them without a new operator decision cannot pull in foreign work. The
+exact-shape rule is what makes that safe — positional marks would pass an outside push
+inside a finding's segment. Any other range shape — a direct push, a multi-commit
+finding integration — parks for the operator, whose one drawer click starts the delta.
+`deltaReviewHead` is queue-time state: it picks the head the queued turn checks out and
+names the commit this round's settle may advance the base to, nothing else.
+
+### Start actions
+
+- Automatic: the gate queues the delta when the range is exactly the done findings'
+  merge commits and `deltaReviews < MAX_DELTA_ROUNDS`.
+- Operator: `POST /api/projects/:project/tasks/:id/delta-review` (the drawer's
+  "Review the late commits" button in the late-commits section). The route resolves the
+  head the same fetched way the settle's gate does, and refuses (409) unless the card is
+  a release card at `needs_you`, uncancelled, with a non-empty late range and
+  `deltaReviews < MAX_DELTA_ROUNDS`. Two overlapping route calls queue one delta: the
+  queue transaction re-reads the card and refuses when `pendingPrompt` is set or the
+  card left `needs_you`. The queued prompt always names `base..head` — the reviewed
+  base is the only anchor a queued round may trust.
+
+### The bound
+
+`MAX_DELTA_ROUNDS = 3` counts queued delta rounds (`tasks.delta_reviews`). At the bound
+the card parks `needs_you` with:
+
+> 3 delta reviews ran and the target still moved past the reviewed commit. Start a new
+> release from the board, or reply to publish anyway: the tag ships the commits after the
+> last review, and a strict release command will refuse.
+
+The offer park (non-auto range) reads:
+
+> <n> commits moved onto the target after the reviewed commit and not all are merges of
+> this release's finding cards. Start the delta review of the late commits from the
+> drawer, or reply to publish anyway: the tag ships the late commits, and a strict release
+> command will refuse.
+
+## Prompt wording (delta review turn)
+
+The board queues this text as supervisor input; the turn dispatch delivers it as a reply
+into the release review session, which appends the rename, no-destruction, outcome, and
+one-shot rules (`replyPrompt`). New wording lives here first; the release and review
+prompts keep their wording (the propose_task mechanics paragraph is extracted verbatim
+into a shared constant both use).
+
+```
+Delta review of release <version>'s late commits
+The target moved past the reviewed commit <base> while the release waited for its findings. This worktree is checked out at <head>. Review the late range `<base>..<head>` (<n> commits) only: read what those commits change, and judge the code as it stands at <head>. The rest of the codebase keeps the coverage of the release review this session already ran; do not sweep it again.
+Do not edit, commit, tag, push or release.
+Check the README against these changes: if what it describes is stale for them, record that as a finding like any other.
+Run the project's full verification from AGENTS.md at this worktree, with the delta mutation gate over the late range instead of the full mutation run: `bun run test:mutation:delta <base> <head>`. A surviving or uncovered mutant on a changed line of the range is a finding, unless the gate report gives a reason it cannot change behavior.
+<the shared propose_task mechanics paragraph from reviewBody, verbatim>
+```
+
+The delta marker is the first line's prefix (`Delta review of release `): the gate
+recognizes a completed delta turn by the last turn's stored `input` starting with it and
+`inputBy === "supervisor"`, both board-authored state no agent reply can forge.
+
+## Schema
+
+Two additive columns on `tasks`:
+
+- `delta_reviews INTEGER NOT NULL DEFAULT 0` — queued delta rounds.
+- `delta_review_head TEXT` — the head the queued or last-run delta reviewed; null before
+  the first delta.
+
+SQLite: ordered `addColumn` convergence in `ProjectStore.open`. PostgreSQL: one numbered
+step in `projectMigrations` (`ALTER TABLE tasks ADD COLUMN delta_reviews bigint NOT NULL
+DEFAULT 0; ALTER TABLE tasks ADD COLUMN delta_review_head text`). The shared parity test
+compares the fresh databases. No CHECK constraint changes, so no table rebuild.
+
+## Boundaries
+
+- Non-goals: changes to project release scripts; a tag on a commit no review covered (the
+  publish keeps tagging the head, and the delta shrinks the unreviewed set to empty when
+  it runs clean); new npm dependencies; changes to the merge order or review holds.
+- The gate's head read is the tracking ref without a fetch; an outside push appears at the
+  next fetch (any release action or board merge refreshes it) — the same bound the drawer
+  list has.
+- A lost omp session file makes the dispatch re-send the full release prompt with the
+  delta text as a note; the delta text still names the range, and the log records the
+  fresh session.
+- The release command runs in the release worktree checked out (detached) at the new
+  base. The worktree is clean (the review is read-only); a checkout failure fails the
+  turn start loudly and parks the card.
+- `delta_review_head` on a card whose delta turn failed to dispatch (a dead worker, a
+  model outage) is stale until the next gate run overwrites it; the bound counts queued
+  rounds, so a failed run consumes a round.
+
+## Alternatives considered
+
+- A fresh review card per late range: rejected — the release command would race the tag
+  and the operator starts a second release, which is the failure this card removes.
+- Automatic start on every late range: rejected — a direct push may carry intent only the
+  operator can sanction.
+- Move the base when the delta is queued instead of settled: rejected — the base is the
+  reviewed-of-record; moving before the review would let a publish slip past an
+  unreviewed head when the delta fails to dispatch.
+
+## Acceptance
+
+- `src/turn.test.ts`, real store and real git fixture, fails before the change: a release
+  card with one finding card; the finding merges and moves the target; a delta review with
+  no finding runs; the release command fake receives the head as `OTTR_RELEASE_COMMIT`,
+  and the card publishes.
+- A test: a late commit from outside the board does not start an automatic delta review,
+  and the card parks with the offer; the drawer offers the action.
+- A test: a delta review with a finding holds the card, and the second delta's range is
+  only the commits after the first delta's head.
+- A test: the round bound parks the card with the bound reason.
+- A test: two overlapping delta-review route calls queue exactly one delta.
+- `src/store.test.ts`: the columns round-trip and survive a reopen; the PostgreSQL parity
+  test covers the new step.
+- A UI test and a screenshot of the drawer with the delta review state.
+- `bun run check` and `bun test` exit 0.

@@ -111,7 +111,9 @@ import {
 } from "./promptGate.ts";
 import {
 	DEEPEN_POINTS,
+	DELTA_REVIEW_INPUT_PREFIX,
 	DEP_HELD_PROMPT,
+	deltaReviewPrompt,
 	depResumePrompt,
 	followUpPrompt,
 	grillPrompt,
@@ -161,7 +163,15 @@ import type {
 	runPostReleaseCommand,
 	runReleaseCommand,
 } from "./release.ts";
-import { hostedGh, ownerRepo } from "./release.ts";
+import {
+	hostedGh,
+	type LateCommitInfo,
+	lateCommits,
+	lateNotes,
+	lateRangeFromFindings,
+	MAX_DELTA_ROUNDS,
+	ownerRepo,
+} from "./release.ts";
 import { releaseLineBlocked } from "./releaseLineScan.ts";
 import { isoWeek, openBatch, oversizedRulesFiles } from "./retroBatch.ts";
 import type { startRun, WorkerTarget } from "./runner.ts";
@@ -1192,6 +1202,11 @@ export interface TurnOps {
 	 * call it optional. */
 	refreshOpenPrs?(e: TurnProject): void;
 	resolveTarget: typeof resolveTarget;
+	/** OTTR-1408: the delta gate's late-range read (docs/specs/release-delta-review.md).
+	 * Optional so existing fakes stay valid; absent resolves to the real reader. Test
+	 * fakes stub it: a real git spawn makes the settle a macrotask, which the tests'
+	 * microtask flush never crosses. */
+	lateCommits?: typeof lateCommits;
 	createWorktree: typeof createWorktree;
 	removeWorktree: typeof removeWorktree;
 	commitsAhead: typeof commitsAhead;
@@ -1917,6 +1932,18 @@ export type FinishKeptOutcome =
 export interface TurnLoop {
 	/** Write-driven entry: dispatch plus the write entry publish. */
 	schedule(): Promise<void>;
+	/** OTTR-1408: queues one delta review turn on a release card that waits at needs_you
+	 * (docs/specs/release-delta-review.md). The drawer's "Review the late commits" route
+	 * calls it with the head and commit count its own late-range read produced. The queue
+	 * is one compare-and-set transaction, so two overlapping calls queue one delta.
+	 * False: the card moved on (cancelled, a reply or a delta already queued, not
+	 * waiting, or past the round bound). */
+	queueDeltaReview(
+		name: string,
+		id: string,
+		head: string,
+		commits: number,
+	): Promise<boolean>;
 	/** The 5 s tick: dispatch plus the landed-writes check (OTTR-884). */
 	scheduleTick(): Promise<void>;
 	runTurn(name: string, id: string): Promise<void>;
@@ -3032,12 +3059,22 @@ export function createTurnLoop(
 		turn: Turn | undefined,
 	): Promise<boolean> {
 		if (t.stage !== "merging" || t.cancelledAt !== null) return false;
+		// Review and release cards never integrate: their branch tip sits at the
+		// reviewed base, which origin always holds, so the pushed-merge proof below
+		// would pass vacuously and mark a held release done without its publish or
+		// its delta gate. They settle through the review settle, and the read below
+		// (like every settle read) fetches the refs it names.
+		if (isReview(t)) return false;
 		// A worker run's push state is not provable from the main checkout's refs.
 		if (!t.branch || !t.worktree || turn === undefined || turn.pid === null)
 			return false;
 		const settings = await e.store.getSettings();
+		// The target's name comes from the fetched refs, like every settle read: a
+		// stale tracking ref can name a branch origin no longer has. No pinned origin
+		// fails closed into the normal requeue.
+		if (settings.originUrl === null) return false;
 		const resolved = await ops
-			.resolveTarget(e.path, false, settings.originUrl, settings.targetBranch)
+			.resolveTarget(e.path, true, settings.originUrl, settings.targetBranch)
 			.catch(() => null);
 		const target = resolved?.target ?? null;
 		if (target === null || !target.startsWith("origin/")) return false;
@@ -4115,6 +4152,242 @@ export function createTurnLoop(
 			.map((f) => f.mergeHead);
 	}
 
+	/** One resolveTarget answer (src/worktree.ts resolveTarget): the target name, its
+	 * fetched head, and the trusted-refresh warning (non-null refuses the publish). */
+	interface ResolvedTargetHead {
+		target: string;
+		sha: string;
+		warning: string | null;
+	}
+
+	/** The one head read both the publish and the delta gate run: `resolveTarget` with a
+	 * fetch, then the pinned origin's own ls-remote tip (OTTR-1025) — so the gate can only
+	 * ever cover the exact commit the publish tags. `warning` rides for the publish's log;
+	 * `refused` marks the trusted-refresh refusal the publish turns into its own error. */
+	async function publishTargetHead(
+		e: TurnProject,
+		settings: ProjectSettings,
+	): Promise<
+		| { ok: true; target: string; sha: string; warning: string | null }
+		| {
+				ok: false;
+				error: string;
+				warning: string | null;
+				refused: boolean;
+		  }
+	> {
+		let head: ResolvedTargetHead;
+		try {
+			head = await ops.resolveTarget(
+				e.path,
+				true,
+				settings.originUrl,
+				settings.targetBranch,
+			);
+		} catch (err) {
+			return { ok: false, error: errmsg(err), warning: null, refused: false };
+		}
+		if (head.warning !== null)
+			return {
+				ok: false,
+				error: head.warning,
+				warning: head.warning,
+				refused: true,
+			};
+		const pinned = await pinnedTip(
+			e.path,
+			settings.originUrl,
+			head.target,
+		).catch((err: unknown) =>
+			err instanceof Error ? err : new Error(String(err)),
+		);
+		if (pinned instanceof Error)
+			return {
+				ok: false,
+				error: pinned.message,
+				warning: null,
+				refused: false,
+			};
+		return {
+			ok: true,
+			target: head.target,
+			sha: pinned ?? head.sha,
+			warning: null,
+		};
+	}
+
+	/** One late-commit read for the delta gate (docs/specs/release-delta-review.md): the
+	 * head the publish would select (`publishTargetHead` — the same read the publish runs,
+	 * fetched plus the pinned tip) plus the marked commits in `base..head`. `ok: false`
+	 * carries the read error: the gate parks on it, because coverage that cannot be
+	 * proved must not publish. */
+	async function deltaLateInfo(
+		e: TurnProject,
+		task: ListedTask,
+		base: string,
+	): Promise<
+		| { ok: true; head: string; marked: LateCommitInfo[] }
+		| { ok: false; error: string }
+	> {
+		const readLate = ops.lateCommits ?? lateCommits;
+		const settings = await e.store.getSettings();
+		const read = await publishTargetHead(e, settings);
+		if (!read.ok) return { ok: false, error: read.error };
+		const head = read.sha;
+		if (head === base) return { ok: true, head, marked: [] };
+		const marked = await readLate(
+			e.path,
+			base,
+			head,
+			await releaseFindingHeads(e.store, task),
+		).catch(() => null);
+		if (marked === null)
+			return { ok: false, error: "git log for the late commits failed" };
+		return { ok: true, head, marked };
+	}
+
+	/** Why the delta gate parks a release card at the round bound. */
+	function deltaBoundReason(rounds: number): string {
+		return `Delta review bound: ${rounds} delta reviews ran and the target still moved past the reviewed commit. Start a new release from the board: the release publishes only reviewed commits, so it cannot ship the late ones.`;
+	}
+
+	/** Why the delta gate parks a release card whose late range holds commits that no
+	 * finding card's merge covers. */
+	function deltaOfferReason(n: number): string {
+		return `Delta review offer: ${n} commits moved onto the target after the reviewed commit and not all are merges of this release's finding cards. Start the delta review of the late commits from the drawer, or cancel this release and start a new one: the release publishes only reviewed commits, so it cannot ship the late ones.`;
+	}
+
+	/** The delta gate's decision before a release publish attempt. */
+	type DeltaDecision =
+		| { kind: "publish" }
+		| { kind: "queue"; base: string; head: string; commits: number }
+		| { kind: "park"; reason: string };
+
+	/** Why the delta gate parks when the late range cannot be read: coverage that cannot
+	 * be proved must not publish (docs/specs/release-delta-review.md). Not a delta-park
+	 * reason: a reply retries the release, and the gate runs again on the retry. */
+	function deltaReadFailedReason(error: string): string {
+		return `Delta review read failed: the release's late-commit range could not be read (${error}). Coverage must be provable before the release publishes; fix the read and reply to retry.`;
+	}
+
+	/** The release delta gate (docs/specs/release-delta-review.md): the one path to a
+	 * release publish, with no bypass. It never fails open — an unreadable range parks
+	 * the card — and the only way past it without a delta is a proved-empty late range.
+	 * A user reply never skips it: a reply to any park runs the gate again on the
+	 * reply's settle, because a reply approves nothing but the text it answers. At the
+	 * round bound or with commits in the range that no finding card's merge explains:
+	 * park needs_you. A range that is exactly the done findings' merge commits: queue a
+	 * delta review turn.
+	 *
+	 * The gate is the single authority for the delta's range pair, and the queue decision
+	 * carries the exact pair it decided on — every queued prompt is built from the pair
+	 * the gate decided on, never from a settle snapshot. The base comes from the store's
+	 * fresh row, or from `baseOverride`: the base a clean delta in this same settle just
+	 * advanced to, which the row will only hold after the settle's final write. */
+	async function deltaGate(
+		e: TurnProject,
+		task: ListedTask,
+		baseOverride?: string,
+	): Promise<DeltaDecision> {
+		const current = await e.store.getTask(task.id);
+		if (current === null) return { kind: "publish" };
+		const base = baseOverride ?? current.base;
+		if (base === null) return { kind: "publish" };
+		const info = await deltaLateInfo(e, current, base);
+		// Fail closed: coverage that cannot be proved must not publish. The park
+		// names the read error; a reply retries with the gate again.
+		if (!info.ok)
+			return { kind: "park", reason: deltaReadFailedReason(info.error) };
+		if (info.marked.length === 0) return { kind: "publish" };
+		if (current.deltaReviews >= MAX_DELTA_ROUNDS)
+			return { kind: "park", reason: deltaBoundReason(current.deltaReviews) };
+		// Provenance is exact, not positional: only a range made precisely of the done
+		// findings' merge commits starts on its own.
+		const inRange = new Set(info.marked.map((c) => c.sha));
+		const anchored = (await releaseFindingHeads(e.store, current)).filter((h) =>
+			inRange.has(h),
+		);
+		if (lateRangeFromFindings(info.marked, anchored))
+			return {
+				kind: "queue",
+				base,
+				head: info.head,
+				commits: info.marked.length,
+			};
+		return { kind: "park", reason: deltaOfferReason(info.marked.length) };
+	}
+
+	/** The queued delta turn's Next (the settle's card write applies it). The prompt names
+	 * the range the GATE decided on — its fresh base..head pair, carried in the decision —
+	 * never a settle snapshot, and never `deltaReviewHead`, which only a settled round
+	 * proves (docs/specs/release-delta-review.md). */
+	function deltaQueueFields(
+		task: ListedTask,
+		base: string,
+		head: string,
+		commits: number,
+	): {
+		stage: "in_progress";
+		state: "queued";
+		needsReason: null;
+		pendingPrompt: string;
+		pendingBy: "supervisor";
+		deltaReviews: number;
+		deltaReviewHead: string;
+	} {
+		return {
+			stage: "in_progress",
+			state: "queued",
+			needsReason: null,
+			pendingPrompt: deltaReviewPrompt({
+				version: task.releaseVersion ?? "",
+				base,
+				head,
+				commits,
+			}),
+			pendingBy: "supervisor",
+			deltaReviews: task.deltaReviews + 1,
+			deltaReviewHead: head,
+		};
+	}
+
+	/** The completed-delta settle (docs/specs/release-delta-review.md): the last turn ran
+	 * a delta review (supervisor input with the delta marker), so its range
+	 * `base..deltaReviewHead` is now proven coverage — whether the round filed findings
+	 * (the hold above parks) or ran clean. Returns the outcome-write fields: the base
+	 * advance to the head this round reviewed, and the planned notes' gain over the full
+	 * late range the publish would have appended. Null keeps the card as it stands (the
+	 * last turn was not a delta, the queue never stamped a head, or the read failed — a
+	 * queued-but-never-run round must not advance anything). */
+	async function settledDelta(
+		st: TurnSettle,
+		lastTurn: Turn | null,
+	): Promise<{ base: string; releaseNotes: string } | null> {
+		if (
+			lastTurn === null ||
+			lastTurn.input === null ||
+			(lastTurn.inputBy ?? "user") !== "supervisor" ||
+			!lastTurn.input.startsWith(DELTA_REVIEW_INPUT_PREFIX)
+		)
+			return null;
+		const head = st.task.deltaReviewHead;
+		if (head === null || st.task.base === null) return null;
+		const marked = await (ops.lateCommits ?? lateCommits)(
+			st.e.path,
+			st.task.base,
+			head,
+			await releaseFindingHeads(st.store, st.task),
+		).catch(() => null);
+		if (marked === null) return null;
+		await st.log(
+			`delta review settled: base ${st.task.base.slice(0, 7)} -> ${head.slice(0, 7)}, ${marked.length} late commit(s) join the planned notes`,
+		);
+		return {
+			base: head,
+			releaseNotes: lateNotes(st.task.releaseNotes ?? "", marked),
+		};
+	}
+
 	/** OTTR-1025: the release tag's commit is the pinned origin's own tip, read with
 	 * ls-remote of the target ref — never the worker-writable tracking ref a work
 	 * turn can rewrite between the resolver's fetch and the publish. Null when there
@@ -4159,27 +4432,26 @@ export function createTurnLoop(
 		findings: string[],
 		claimPublish: () => boolean | Promise<boolean>,
 		log: (line: string) => void | Promise<void>,
+		/** The settled delta's gained notes; absent reads the row's. The publish runs
+		 * before the settle's card write, so the gained notes exist only here. */
+		notes?: string,
 	): Promise<string | null> {
-		const head = await ops.resolveTarget(
-			e.path,
-			true,
-			settings.originUrl,
-			settings.targetBranch,
-		);
-		if (head.warning !== null) await log(redactUrlCredentials(head.warning));
+		// The one head read (publishTargetHead) is the same call the delta gate runs, so
+		// the gate's coverage decision can only ever name the commit this publish tags.
+		const read = await publishTargetHead(e, settings);
+		if (read.warning !== null) await log(redactUrlCredentials(read.warning));
 		if (!(await claimPublish())) return null;
 		// OTTR-1025: a best-effort resolution (failed trusted refresh, unpinned origin,
 		// a non-origin upstream) falls back to the worker-writable tracking ref. The
 		// content gate only proves ancestry of the reviewed commit, so the publish
 		// refuses instead of tagging a commit origin may never have held.
-		if (head.warning !== null)
+		if (!read.ok)
 			throw new Error(
-				redactUrlCredentials(`refusing to publish: ${head.warning}`),
+				redactUrlCredentials(
+					read.refused ? `refusing to publish: ${read.error}` : read.error,
+				),
 			);
-		// OTTR-1025: the tag's commit is the pinned origin's own tip (ls-remote of the
-		// target ref), never the tracking ref a work turn can rewrite between the
-		// fetch above and this read. Null keeps the resolved sha (no pinned origin).
-		const sha = await pinnedTip(e.path, settings.originUrl, head.target);
+		const head = { target: read.target, sha: read.sha };
 		// OTTR-882: the release runs as the configured GitHub app when one is set; a failed
 		// mint falls back to the GH_TOKEN user token with the reason on the card log. Hosted
 		// boards keep their project-scoped gh and git auth: nothing is resolved here.
@@ -4209,9 +4481,9 @@ export function createTurnLoop(
 		return ops.publishRelease({
 			mainPath: e.path,
 			reviewed: base,
-			sha: sha ?? head.sha,
+			sha: head.sha,
 			version: releaseVersion,
-			notes: task.releaseNotes ?? "",
+			notes: notes ?? task.releaseNotes ?? "",
 			findings,
 			github: e.github,
 			archReview,
@@ -4240,11 +4512,14 @@ export function createTurnLoop(
 		archReview: { delta: number } | null,
 		claimPublish: () => boolean | Promise<boolean>,
 		log: (line: string) => void | Promise<void>,
+		/** The settled delta's gained notes; absent reads the row's. The publish runs
+		 * before the settle's card write, so the gained notes exist only here. */
+		notes?: string,
 	): Promise<string | null> {
 		const store = e.store;
 		// Outside the worktree: the command may refuse a dirty tree.
 		const notesFile = join(store.tasksDir, `release-${task.id}.md`);
-		writeBelow(store.dataRoot, notesFile, task.releaseNotes ?? "");
+		writeBelow(store.dataRoot, notesFile, notes ?? task.releaseNotes ?? "");
 		await log(`$ ${releaseCommand}`);
 		if (!(await claimPublish())) return null;
 		const key = `${store.name}/${task.id}`;
@@ -4285,7 +4560,9 @@ export function createTurnLoop(
 	 * (runTurn) or later from settleReviews once the review's findings have landed. A cancel that
 	 * lands before the publish step skips it and also returns null: the cancel owns the card, so
 	 * callers re-read the card before they write. On publish, the card's key enters `publishing`;
-	 * the caller deletes it after its final card write. */
+	 * the caller deletes it after its final card write. `notes` overrides the row's planned
+	 * notes for the publish — the settled delta's gain exists only in the settle's outcome
+	 * fields until that write lands, and the publish runs first. */
 	async function publishReleaseCard(
 		e: TurnProject,
 		task: ListedTask,
@@ -4293,6 +4570,7 @@ export function createTurnLoop(
 		base: string,
 		wt: string,
 		target: string,
+		notes?: string,
 	): Promise<string | null> {
 		const store = e.store;
 		const log = async (line: string) => await appendLog(store, task.id, line);
@@ -4333,6 +4611,7 @@ export function createTurnLoop(
 							findings,
 							claimPublish,
 							log,
+							notes,
 						)
 					: await runReleaseCommandPublish(
 							e,
@@ -4347,6 +4626,7 @@ export function createTurnLoop(
 							archReview,
 							claimPublish,
 							log,
+							notes,
 						);
 			if (line === null) return null;
 			await log(line);
@@ -4573,6 +4853,50 @@ export function createTurnLoop(
 		if ((await applyHeldReview(e, t)) === null) return;
 		// A release publishes from its worktree.
 		if (t.worktree === null) return;
+		// The delta gate (docs/specs/release-delta-review.md): the findings merged, so the
+		// target may hold commits the review never saw. Queue a delta, park for the
+		// operator, or publish. No turn decided here, so the gate always applies; it
+		// re-reads the card, so its range pair never rides this tick's snapshot.
+		const decision = await deltaGate(e, t);
+		if (decision.kind === "queue") {
+			const queued = await e.store.transaction(async () => {
+				const current = await e.store.getTask(t.id);
+				if (
+					current === null ||
+					!heldReviewCard(current) ||
+					current.base !== decision.base ||
+					current.pendingPrompt !== null ||
+					current.cancelledAt !== null
+				)
+					return false;
+				await e.store.updateTask(
+					t.id,
+					deltaQueueFields(
+						current,
+						decision.base,
+						decision.head,
+						decision.commits,
+					),
+				);
+				return true;
+			});
+			if (queued)
+				await appendLog(
+					e.store,
+					t.id,
+					`delta review queued: round ${t.deltaReviews + 1} over ${decision.commits} late commit(s), worktree at ${decision.head.slice(0, 7)}`,
+				);
+			return;
+		}
+		if (decision.kind === "park") {
+			await appendLog(e.store, t.id, decision.reason);
+			await applyHeldReview(e, t, {
+				stage: "in_progress",
+				state: "needs_you",
+				needsReason: decision.reason,
+			});
+			return;
+		}
 		const err = await publishReleaseCard(
 			e,
 			t,
@@ -4676,6 +5000,67 @@ export function createTurnLoop(
 			preparing.delete(key);
 			publishing.delete(key);
 		}
+	}
+
+	/** OTTR-1408: the drawer route's delta queue (docs/specs/release-delta-review.md).
+	 * One compare-and-set transaction: the card must still wait at needs_you uncancelled
+	 * with no queued prompt and under the round bound, or nothing queues. */
+	async function queueDeltaReview(
+		name: string,
+		id: string,
+		head: string,
+		commits: number,
+	): Promise<boolean> {
+		const e = projects.get(name);
+		if (e === undefined) return false;
+		const task = await e.store.getTask(id);
+		if (
+			task === null ||
+			task.cancelledAt !== null ||
+			task.releaseVersion === null ||
+			task.base === null ||
+			task.pendingPrompt !== null ||
+			task.state !== "needs_you" ||
+			task.deltaReviews >= MAX_DELTA_ROUNDS
+		)
+			return false;
+		const input = deltaReviewPrompt({
+			version: task.releaseVersion,
+			// The range anchors on the reviewed base: `deltaReviewHead` is proven only by a
+			// settled round, and a queued round that never ran must not shrink the range
+			// past commits no review covered (docs/specs/release-delta-review.md).
+			base: task.base,
+			head,
+			commits,
+		});
+		const queued = await e.store.transaction(async () => {
+			const current = await e.store.getTask(id);
+			if (
+				current === null ||
+				current.cancelledAt !== null ||
+				current.pendingPrompt !== null ||
+				current.state !== "needs_you" ||
+				current.revision !== task.revision
+			)
+				return false;
+			await e.store.updateTask(id, {
+				stage: "in_progress",
+				state: "queued",
+				needsReason: null,
+				pendingPrompt: input,
+				pendingBy: "supervisor",
+				deltaReviews: current.deltaReviews + 1,
+				deltaReviewHead: head,
+			});
+			return true;
+		});
+		if (queued)
+			await appendLog(
+				e.store,
+				id,
+				`delta review queued from the drawer: round ${task.deltaReviews + 1} over ${commits} late commit(s), worktree at ${head.slice(0, 7)}`,
+			);
+		return queued;
 	}
 
 	/** Settles review cards that runTurn parked at merging while their findings landed: once the
@@ -6259,6 +6644,26 @@ export function createTurnLoop(
 			)
 		)
 			return null;
+		// A delta review turn reviews the late range at its head, not the frozen base the
+		// release worktree still sits at (docs/specs/release-delta-review.md). Detached
+		// checkout: the review is read-only, the card branch keeps pointing at the base,
+		// and a failed checkout fails the turn start loudly.
+		if (
+			!special &&
+			task.releaseVersion !== null &&
+			task.pendingBy === "supervisor" &&
+			task.pendingPrompt?.startsWith(DELTA_REVIEW_INPUT_PREFIX) === true &&
+			task.deltaReviewHead !== null
+		) {
+			await log(
+				`+ delta review: checkout ${task.deltaReviewHead.slice(0, 7)} (late range after ${(task.base ?? "?").slice(0, 7)})`,
+			);
+			const co = await git(["checkout", "--detach", task.deltaReviewHead], wt);
+			if (co.code !== 0)
+				throw new Error(
+					`delta review checkout of ${task.deltaReviewHead.slice(0, 7)} failed: ${co.stderr.trim()}`,
+				);
+		}
 		if (!special) await writeCodeScanAlertsFile(e, store, id, task, wt, log);
 		return special ? { special: true, wt } : { special: false, wt, branch };
 	}
@@ -11400,26 +11805,85 @@ export function createTurnLoop(
 				: st.result.recorded.length > 0
 					? FINDINGS_HOLD
 					: findingsHold(await st.store.listTasks(), st.task);
-		if (hold !== null)
-			return { stage: "merging", state: "idle", needsReason: hold };
+		if (hold !== null) {
+			// A settled delta round's range is proven coverage even when it filed findings:
+			// the base advance and the notes gain ride the hold write, so the next queue
+			// anchors on the advanced base (docs/specs/release-delta-review.md).
+			const lastTurn = (await st.store.listTurns(st.id)).at(-1) ?? null;
+			const advanced =
+				st.idn.releaseCard && st.task.releaseVersion !== null
+					? await settledDelta(st, lastTurn)
+					: null;
+			return advanced === null
+				? { stage: "merging", state: "idle", needsReason: hold }
+				: { stage: "merging", state: "idle", needsReason: hold, ...advanced };
+		}
 		if (st.idn.releaseCard && st.task.releaseVersion !== null) {
+			// A completed delta review moves the card's base to the reviewed head; the
+			// fields ride this settle's outcome write (docs/specs/release-delta-review.md).
+			const lastTurn = (await st.store.listTurns(st.id)).at(-1) ?? null;
+			const delta = await settledDelta(st, lastTurn);
+			const base = delta === null ? st.header.base : delta.base;
+			const outcomeFields: { base?: string; releaseNotes?: string } =
+				delta === null ? {} : delta;
+			// The gate decides publish vs delta queue vs park, with no reply bypass: a
+			// reply to any park — the offer, the bound, a release-command failure — runs
+			// the gate again, because a reply approves nothing but the text it answers.
+			const decision = await deltaGate(
+				st.e,
+				st.task,
+				// The gate re-read the row, but the row still holds the pre-settle base
+				// until the outcome write below: the settled delta's advance outranks it.
+				delta?.base,
+			);
+			if (decision.kind === "queue") {
+				await st.log(
+					`delta review queued: round ${st.task.deltaReviews + 1} over ${decision.base.slice(0, 7)}..${decision.head.slice(0, 7)} (${decision.commits} late commit(s))`,
+				);
+				return {
+					// The gate re-read the card, so decision.base is the base this settle
+					// just advanced to — the queued round reviews only the newer range,
+					// never a range rebuilt from the settle's snapshot.
+					...deltaQueueFields(
+						st.task,
+						decision.base,
+						decision.head,
+						decision.commits,
+					),
+					...outcomeFields,
+				};
+			}
+			if (decision.kind === "park") {
+				await st.log(decision.reason);
+				return {
+					stage: "in_progress",
+					state: "needs_you",
+					needsReason: decision.reason,
+					...outcomeFields,
+				};
+			}
 			const err = await publishReleaseCard(
 				st.e,
 				st.task,
 				st.task.releaseVersion,
-				st.header.base,
+				base,
 				st.loc.wt,
 				st.header.target,
+				// The notes gain exists only in outcomeFields until the card write below:
+				// the publish runs first and must receive the gained notes, not the row's.
+				outcomeFields.releaseNotes,
 			);
 			if (err !== null)
 				return {
 					stage: "in_progress",
 					state: "needs_you",
 					needsReason: err,
+					...outcomeFields,
 				};
+			// A cancel before the publish step skips it and is caught by the settle recheck below;
+			// from the publish step to the final write, the `publishing` claim refuses a cancel.
+			return delta === null ? next : { ...next, ...outcomeFields };
 		}
-		// A cancel before the publish step skips it and is caught by the settle recheck below;
-		// from the publish step to the final write, the `publishing` claim refuses a cancel.
 		return next;
 	}
 
@@ -12927,6 +13391,10 @@ export function createTurnLoop(
 				holdWindow?: string | null;
 				holdAttempts?: number;
 				holdRole?: string | null;
+				deltaReviews?: number;
+				deltaReviewHead?: string | null;
+				base?: string;
+				releaseNotes?: string;
 		  }
 		| Record<string, never> {
 		if (st.checkWillRun) return {};
@@ -12935,6 +13403,19 @@ export function createTurnLoop(
 			state: next.state,
 			needsReason: next.needsReason,
 			queuedAt: next.state === "queued" ? st.now : st.task.queuedAt,
+			// Release-card delta review fields (docs/specs/release-delta-review.md):
+			// absent keeps each column. A queued delta carries its round count and head;
+			// a clean delta's base move and notes gain ride the same outcome write.
+			...(next.deltaReviews !== undefined && {
+				deltaReviews: next.deltaReviews,
+			}),
+			...(next.deltaReviewHead !== undefined && {
+				deltaReviewHead: next.deltaReviewHead,
+			}),
+			...(next.base !== undefined && { base: next.base }),
+			...(next.releaseNotes !== undefined && {
+				releaseNotes: next.releaseNotes,
+			}),
 			// A usage-limit continue's hold; undefined keeps the column. The owner rides
 			// with it so the quota refresh can release early, and the counter makes the
 			// next probe wait longer. A settle that ran past the limit clears the count.
@@ -14833,6 +15314,12 @@ export function createTurnLoop(
 								FINDINGS_HOLD)
 							: final.needsReason,
 					queuedAt: final.state === "queued" ? Date.now() : undefined,
+					// The settled delta's base advance and notes gain (docs/specs/release-delta-
+					// review.md) ride whichever write lands, the deferred one included.
+					...(next.base !== undefined && { base: next.base }),
+					...(next.releaseNotes !== undefined && {
+						releaseNotes: next.releaseNotes,
+					}),
 					// On a plain check settle these ride as the no-op they always were.
 					...holdParkColumns(st),
 					// OTTR-1401: the deferred write carries both resume columns too, so a
@@ -15630,6 +16117,7 @@ export function createTurnLoop(
 
 	return {
 		schedule,
+		queueDeltaReview,
 		/** The 5 s tick's entry: dispatch and sweeps without the write-driven
 		 * entry publish; publishes only when a store write landed (OTTR-884). */
 		scheduleTick,

@@ -127,6 +127,7 @@ import {
 	REVIEW_THREADS_QUERY,
 } from "./prs.ts";
 import { forModel, tightestFor, usageReset } from "./quota.ts";
+import { MAX_DELTA_ROUNDS } from "./release.ts";
 import { createRunSink, type RunLauncher, startRun } from "./runner.ts";
 import { RunTokens } from "./runTokens.ts";
 import type { ProcSpawn } from "./sandboxRun.ts";
@@ -487,6 +488,15 @@ let validateLeadsImpl:
 let sweepInboxImpl:
 	| ((e: Entry) => Promise<{ id: string } | { error: string; status: number }>)
 	| null = null;
+// OTTR-1408: the delta-review route's queue seam, same shape as validateLeads.
+let queueDeltaReviewImpl:
+	| ((
+			name: string,
+			id: string,
+			head: string,
+			commits: number,
+	  ) => Promise<boolean>)
+	| null = null;
 const loopStubs = () => ({
 	cancel: (e: Entry, id: string, force: boolean) => cancelImpl(e, id, force),
 	finishKept: (e: Entry, id: string, choices: unknown) =>
@@ -511,6 +521,16 @@ const loopStubs = () => ({
 		if (!sweepInboxImpl)
 			return Promise.reject(new Error("sweepInbox not stubbed"));
 		return sweepInboxImpl(e);
+	},
+	queueDeltaReview: (
+		name: string,
+		id: string,
+		head: string,
+		commits: number,
+	) => {
+		if (!queueDeltaReviewImpl)
+			return Promise.reject(new Error("queueDeltaReview not stubbed"));
+		return queueDeltaReviewImpl(name, id, head, commits);
 	},
 });
 // Deepen seam: the route tests swap deepenImpl per test; unstubbed calls fail loudly.
@@ -11580,6 +11600,264 @@ describe("drawer late commits route", () => {
 		} finally {
 			rmSync(join(projectDir, ".git"), { recursive: true, force: true });
 		}
+	});
+});
+
+describe("drawer delta review route", () => {
+	const run = (cmd: string): string =>
+		execSync(cmd, { cwd: projectDir, stdio: "pipe", env: fixtureGitEnv() })
+			.toString()
+			.trim();
+	const commit = (file: string, msg: string): string => {
+		writeFileSync(join(projectDir, file), "x");
+		run(`git add ${file} && git commit -qm '${msg}'`);
+		return run("git rev-parse HEAD");
+	};
+	/** The turn loop's compare-and-set (src/turn.ts queueDeltaReview), mirrored on the
+	 * shared store so the route's refusals run against real queue semantics: the
+	 * transaction re-reads the card and queues only while it still waits at needs_you. */
+	const casQueue = async (
+		name: string,
+		id: string,
+		head: string,
+		commits: number,
+	): Promise<boolean> => {
+		const e = projects.get(name)!;
+		const task = await e.store.getTask(id);
+		if (
+			task === null ||
+			task.cancelledAt !== null ||
+			task.releaseVersion === null ||
+			task.base === null ||
+			task.pendingPrompt !== null ||
+			task.state !== "needs_you" ||
+			task.deltaReviews >= MAX_DELTA_ROUNDS
+		)
+			return false;
+		return await e.store.transaction(async () => {
+			const current = await e.store.getTask(id);
+			if (
+				current === null ||
+				current.cancelledAt !== null ||
+				current.pendingPrompt !== null ||
+				current.state !== "needs_you" ||
+				current.revision !== task.revision
+			)
+				return false;
+			await e.store.updateTask(id, {
+				stage: "in_progress",
+				state: "queued",
+				needsReason: null,
+				pendingPrompt: `delta review over ${commits} late commit(s)`,
+				pendingBy: "supervisor",
+				deltaReviews: current.deltaReviews + 1,
+				deltaReviewHead: head,
+			});
+			return true;
+		});
+	};
+	/** The route's fixture: a parked release card one finding merge and one foreign
+	 * commit behind the target, the same shape the late-commits list test builds. */
+	async function releaseFixture(): Promise<{
+		reviewed: string;
+		fix: string;
+		feat: string;
+		releaseId: string;
+	}> {
+		run("git config user.email t@t && git config user.name t");
+		commit("seed.txt", "seed");
+		const reviewed = run("git rev-parse HEAD");
+		const fix = commit("fix.txt", "fix: y");
+		const feat = commit("feat.txt", "feat: z");
+		const release = await store.createTask("release card");
+		await store.updateTask(release.id, {
+			releaseVersion: "v1.2.3",
+			state: "needs_you",
+			stage: "merging",
+			base: reviewed,
+		});
+		const finding = await store.createTask("fix finding");
+		await store.updateTask(finding.id, {
+			followUpOf: release.id,
+			stage: "done",
+			state: "idle",
+			mergeHead: fix,
+		});
+		return { reviewed, fix, feat, releaseId: release.id };
+	}
+	/** Restores the seams the route tests swap; each test's try body runs under them. */
+	async function withTarget(body: () => Promise<void>): Promise<void> {
+		const e = projects.get("p1")!;
+		const prevTarget = e.target;
+		e.target = "main";
+		try {
+			await body();
+		} finally {
+			e.target = prevTarget;
+			queueDeltaReviewImpl = null;
+			rmSync(join(projectDir, ".git"), { recursive: true, force: true });
+		}
+	}
+
+	test("the POST route queues one delta review; a second call refuses", async () => {
+		execSync("git init -q -b main", {
+			cwd: projectDir,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		await withTarget(async () => {
+			const { feat, releaseId } = await releaseFixture();
+			const calls: Array<[string, string, string, number]> = [];
+			queueDeltaReviewImpl = async (name, id, head, commits) => {
+				calls.push([name, id, head, commits]);
+				return await casQueue(name, id, head, commits);
+			};
+			const res = await post(
+				`/api/projects/p1/tasks/${releaseId}/delta-review`,
+				{},
+			);
+			expect(res.status).toBe(200);
+			const view = (await res.json()) as {
+				state?: string;
+				deltaReviews?: number;
+				deltaReviewHead?: string | null;
+			};
+			expect(view.state).toBe("queued");
+			expect(view.deltaReviews).toBe(1);
+			expect(view.deltaReviewHead).toBe(feat);
+			// The route hands the loop the head it resolved and the marked range's size.
+			expect(calls).toEqual([["p1", releaseId, feat, 2]]);
+			const row = await store.getTask(releaseId);
+			expect(row?.deltaReviews).toBe(1);
+			expect(row?.deltaReviewHead).toBe(feat);
+			// The queued card left needs_you: a second click refuses instead of re-queuing.
+			const second = await post(
+				`/api/projects/p1/tasks/${releaseId}/delta-review`,
+				{},
+			);
+			expect(second.status).toBe(409);
+			expect(await errorOf(second)).toBe("card moved on");
+		});
+	});
+
+	test("no late commits refuses with nothing queued", async () => {
+		execSync("git init -q -b main", {
+			cwd: projectDir,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		await withTarget(async () => {
+			run("git config user.email t@t && git config user.name t");
+			commit("seed.txt", "seed");
+			const release = await store.createTask("release card");
+			await store.updateTask(release.id, {
+				releaseVersion: "v1.2.3",
+				state: "needs_you",
+				stage: "merging",
+				base: run("git rev-parse HEAD"),
+			});
+			let called = false;
+			queueDeltaReviewImpl = async () => {
+				called = true;
+				return true;
+			};
+			const res = await post(
+				`/api/projects/p1/tasks/${release.id}/delta-review`,
+				{},
+			);
+			expect(res.status).toBe(409);
+			expect(await errorOf(res)).toBe("no late commits to review");
+			expect(called).toBe(false);
+			const row = await store.getTask(release.id);
+			expect(row?.state).toBe("needs_you");
+			expect(row?.deltaReviews).toBe(0);
+		});
+	});
+
+	test("the round bound refuses before anything queues", async () => {
+		// No repo: the bound guard fires before the route reads the target.
+		await withTarget(async () => {
+			const release = await store.createTask("release card");
+			await store.updateTask(release.id, {
+				releaseVersion: "v1.2.3",
+				state: "needs_you",
+				stage: "merging",
+				base: "0".repeat(40),
+				deltaReviews: MAX_DELTA_ROUNDS,
+			});
+			let called = false;
+			queueDeltaReviewImpl = async () => {
+				called = true;
+				return true;
+			};
+			const res = await post(
+				`/api/projects/p1/tasks/${release.id}/delta-review`,
+				{},
+			);
+			expect(res.status).toBe(409);
+			expect(await errorOf(res)).toBe(
+				`delta review bound reached (${MAX_DELTA_ROUNDS} rounds)`,
+			);
+			expect(called).toBe(false);
+			const row = await store.getTask(release.id);
+			expect(row?.state).toBe("needs_you");
+			expect(row?.deltaReviews).toBe(MAX_DELTA_ROUNDS);
+		});
+	});
+
+	test("two overlapping POSTs queue exactly one delta", async () => {
+		execSync("git init -q -b main", {
+			cwd: projectDir,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		await withTarget(async () => {
+			const { releaseId } = await releaseFixture();
+			queueDeltaReviewImpl = (name, id, head, commits) =>
+				casQueue(name, id, head, commits);
+			const [a, b] = await Promise.all([
+				post(`/api/projects/p1/tasks/${releaseId}/delta-review`, {}),
+				post(`/api/projects/p1/tasks/${releaseId}/delta-review`, {}),
+			]);
+			expect([a.status, b.status].sort()).toEqual([200, 409]);
+			const ok = a.status === 200 ? a : b;
+			const view = (await ok.json()) as {
+				state?: string;
+				deltaReviews?: number;
+			};
+			expect(view.state).toBe("queued");
+			expect(view.deltaReviews).toBe(1);
+			const refused = a.status === 200 ? b : a;
+			expect(await errorOf(refused)).toBe("card moved on");
+			const row = await store.getTask(releaseId);
+			expect(row?.deltaReviews).toBe(1);
+			expect(row?.deltaReviewHead).not.toBeNull();
+		});
+	});
+
+	test("GET detail carries deltaReviews and deltaReviewHead for a waiting release card", async () => {
+		execSync("git init -q -b main", {
+			cwd: projectDir,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		await withTarget(async () => {
+			const { fix, releaseId } = await releaseFixture();
+			await store.updateTask(releaseId, {
+				deltaReviews: 1,
+				deltaReviewHead: fix,
+			});
+			const res = await get(`/api/projects/p1/tasks/${releaseId}`);
+			expect(res.status).toBe(200);
+			const view = (await res.json()) as {
+				deltaReviews?: number;
+				deltaReviewHead?: string | null;
+				lateCommits?: unknown;
+			};
+			expect(view.deltaReviews).toBe(1);
+			expect(view.deltaReviewHead).toBe(fix);
+			expect(Array.isArray(view.lateCommits)).toBe(true);
+		});
 	});
 });
 

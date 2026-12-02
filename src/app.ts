@@ -351,6 +351,7 @@ import {
 	includedTasks,
 	type LatestGhRelease,
 	lateCommits,
+	MAX_DELTA_ROUNDS,
 	ownerRepo,
 	planRelease,
 	releaseBlocked,
@@ -810,6 +811,16 @@ interface AppDeps {
 	sweepInbox?(
 		e: Entry,
 	): Promise<{ id: string } | { error: string; status: number }>;
+	/** OTTR-1408: queues one delta review turn on a waiting release card (the turn
+	 * loop's queueDeltaReview, docs/specs/release-delta-review.md); the drawer's
+	 * delta-review route calls it. Optional only so narrow route-test mounts that
+	 * never call the route stay type-valid. */
+	queueDeltaReview?(
+		name: string,
+		id: string,
+		head: string,
+		commits: number,
+	): Promise<boolean>;
 	finishKept(
 		e: Entry,
 		id: string,
@@ -14466,6 +14477,69 @@ export async function createApp(deps: AppDeps) {
 		if (found instanceof Response) return found;
 		return await prReviewRereview(found.e, found.task);
 	}
+	/** OTTR-1408: the drawer's "Review the late commits" action
+	 * (docs/specs/release-delta-review.md). Re-reads the late range the drawer shows and
+	 * hands the head to the turn loop's compare-and-set queue, so two overlapping calls
+	 * queue one delta; the loop's own guards answer false for a card that moved on. */
+	async function handlePOSTProjectsTasksDeltaReviewByProjectAndId(
+		req: BunRequest<"/api/projects/:project/tasks/:id/delta-review">,
+	): Promise<Response> {
+		const found = await resolveTask(req.params.project, req.params.id);
+		if (found instanceof Response) return found;
+		const { e, task } = found;
+		if (task.releaseVersion === null || task.base === null)
+			return json(
+				{
+					error:
+						"only a release card with a reviewed base can start a delta review",
+				},
+				409,
+			);
+		if (task.cancelledAt !== null || task.state !== "needs_you")
+			return json({ error: "card moved on" }, 409);
+		if (task.deltaReviews >= MAX_DELTA_ROUNDS)
+			return json(
+				{ error: `delta review bound reached (${MAX_DELTA_ROUNDS} rounds)` },
+				409,
+			);
+		// The head the delta reviews: fetched like the settle's gate reads it, so the
+		// operator's click covers the remote tip and not only the stale tracking ref.
+		// The finding merges ride marked so a range of release fixes stays startable.
+		const findings = reviewFindings(await e.store.listTasks(), task)
+			.filter((f) => f.cancelledAt === null)
+			.sort((a, b) => (a.doneAt ?? 0) - (b.doneAt ?? 0))
+			.flatMap((f) => (f.mergeHead === null ? [] : [f.mergeHead]));
+		const settings = await e.store.getSettings();
+		const head = await resolveTarget(
+			e.path,
+			true,
+			settings.originUrl,
+			settings.targetBranch,
+		)
+			.then((r) => (r.warning === null ? r.sha : null))
+			.catch(() => null);
+		if (head === null)
+			return json({ error: "cannot resolve the target head" }, 409);
+		const marked = await lateCommits(e.path, task.base, head, findings).catch(
+			() => null,
+		);
+		if (marked === null)
+			return json({ error: "cannot read the late commits" }, 409);
+		if (marked.length === 0)
+			return json({ error: "no late commits to review" }, 409);
+		const queue = deps.queueDeltaReview;
+		if (queue === undefined)
+			return json({ error: "delta review queueing is not wired" }, 500);
+		const queued = await queue(
+			req.params.project,
+			task.id,
+			head,
+			marked.length,
+		);
+		if (!queued) return json({ error: "card moved on" }, 409);
+		await deps.schedule();
+		return await taskResponse(e, task.id);
+	}
 	/** Queues the work-check send-back under any pending steer. A null direction
 	 * is a plain send-back; on a limit or diverging park, any other text is the user's
 	 * new direction and goes out with it. On a limit park (and on a diverging park with
@@ -15573,6 +15647,11 @@ export async function createApp(deps: AppDeps) {
 			e.target === null
 		)
 			return;
+		// The queued delta rounds and the head the next delta continues from ride the
+		// same guard as the list (OTTR-1408): the drawer renders the offer and the
+		// round bound from them even when the head read below fails.
+		view.deltaReviews = task.deltaReviews;
+		view.deltaReviewHead = task.deltaReviewHead;
 		// The commits the publish will ship past the reviewed commit, with the review's finding
 		// merges marked: the anchors are the mergeHeads the finding cards stamped at Done.
 		const findings = reviewFindings(await e.store.listTasks(), task)
@@ -18664,6 +18743,17 @@ export async function createApp(deps: AppDeps) {
 				await api(
 					req,
 					async () => await handlePOSTProjectsTasksReReviewByProjectAndId(req),
+					{
+						costly: true,
+					},
+				),
+		},
+		"/api/projects/:project/tasks/:id/delta-review": {
+			POST: async (req) =>
+				await api(
+					req,
+					async () =>
+						await handlePOSTProjectsTasksDeltaReviewByProjectAndId(req),
 					{
 						costly: true,
 					},

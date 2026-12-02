@@ -62,6 +62,35 @@ function cacheBuilds(): { path: string; version: string }[] {
 	);
 }
 
+/** One headless-chrome launch attempt's argv for the screenshot scripts. The Chrome
+ * sandbox stays ON for the first attempt on a non-root user: the sandbox needs user
+ * namespaces, which some hosts deny (Ubuntu 23.10+ AppArmor), so the caller retries
+ * once with `sandboxFallback: true` when chrome dies before its DevTools line, and
+ * every capable host keeps the safeguard. Root always needs the flag (chrome refuses
+ * its sandbox as root). */
+export function chromeLaunchArgs(
+	chromePath: string,
+	userDir: string,
+	window: { width: number; height: number },
+	o: { uid: number | null; sandboxFallback: boolean },
+): string[] {
+	const noSandbox = o.uid === 0 || o.sandboxFallback;
+	return [
+		chromePath,
+		"--headless=new",
+		"--remote-debugging-port=0",
+		`--user-data-dir=${userDir}`,
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--disable-gpu",
+		"--disable-dev-shm-usage",
+		"--hide-scrollbars",
+		`--window-size=${window.width},${window.height}`,
+		...(noSandbox ? ["--no-sandbox"] : []),
+		"about:blank",
+	];
+}
+
 /** Newest Chrome from the puppeteer cache, else PATH; OTTR_SCREENSHOT_CHROME wins up front. */
 export function findChrome(label: string): string {
 	const override = process.env.OTTR_SCREENSHOT_CHROME;

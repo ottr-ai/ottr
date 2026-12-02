@@ -1244,6 +1244,8 @@ describe("handoffMarkdown research report", () => {
 		commits: null,
 		releaseVersion: null,
 		releaseNotes: null,
+		deltaReviews: 0,
+		deltaReviewHead: null,
 		asked: null,
 		model: null,
 		keptFiles: [],

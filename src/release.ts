@@ -853,6 +853,34 @@ export interface LateCommitInfo extends LateCommit {
 	body: string;
 }
 
+/** The delta review's round bound (docs/specs/release-delta-review.md): queued delta rounds
+ * a release card may run before the gate parks it for the operator. */
+export const MAX_DELTA_ROUNDS = 3;
+
+/** The automatic delta start rule (docs/specs/release-delta-review.md): true when the
+ * late range is exactly the done finding cards' merge commits — the range holds one
+ * commit per finding card whose merge landed inside the range, each at its recorded
+ * merge head, in done order, and nothing else. The drawer's positional marks cannot
+ * prove provenance (an outside push inside a finding's segment carries the same mark),
+ * so the automatic rule needs the exact shape; a finding card whose integration added
+ * several commits makes the rule false and the operator starts the delta instead.
+ * `marked` is lateCommits' newest-first order; `mergeHeads` is the done-order finding
+ * heads already filtered to those inside the range. */
+export function lateRangeFromFindings(
+	marked: readonly LateCommitInfo[],
+	mergeHeads: readonly string[],
+): boolean {
+	if (marked.length === 0) return false;
+	if (mergeHeads.length < marked.length) return false;
+	const oldest = [...marked].reverse();
+	let at = 0;
+	for (const sha of mergeHeads) {
+		if (oldest[at]?.sha !== sha) return false;
+		at += 1;
+	}
+	return at === oldest.length;
+}
+
 /**
  * Commits in `reviewed..sha` (the range publishRelease tags), newest first; null when git fails.
  * Marking: the findings' mergeHeads, in done order, anchor the range — commits after the previous

@@ -73,6 +73,8 @@ function done(id: string, project: string, commits: number | null): Task {
 		commits,
 		releaseVersion: null,
 		releaseNotes: null,
+		deltaReviews: 0,
+		deltaReviewHead: null,
 		asked: null,
 		model: null,
 		keptFiles: [],

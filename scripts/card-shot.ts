@@ -18,6 +18,7 @@ import {
 } from "./demo-data.ts";
 import {
 	Cdp,
+	chromeLaunchArgs,
 	fail,
 	findChrome,
 	freePort,
@@ -99,7 +100,120 @@ interface Planted {
 	askId: string;
 }
 
-const VIEWS = ["card", "done", "ask", "board", "settings-hindsight"];
+const VIEWS = ["card", "done", "ask", "board", "settings-hindsight", "delta"];
+
+/** The delta-review release card (docs/specs/release-delta-review.md): a parked release
+ * whose target holds a review fix and an outside commit. plantDeltaCard commits the range
+ * into the seeded repo first, so the drawer's live late-commits read resolves real shas. */
+const DELTA_SPEC: Spec = {
+	title: "Release v0.4.0",
+	stage: "in_progress",
+	state: "needs_you",
+	age: 0.2,
+	release: {
+		version: "v0.4.0",
+		notes: "## Bug fixes\n\n- Guard the sensor polling backoff on reconnect",
+	},
+	needs:
+		"2 commits moved onto the target after the reviewed commit and not all are merges of this release's finding cards. Start the delta review of the late commits from the drawer, or reply to publish anyway: the tag ships the late commits, and a strict release command will refuse.",
+};
+
+/** One real commit on the seeded repo's main; returns its sha. */
+function deltaCommit(dir: string, subject: string): string {
+	const r = Bun.spawnSync(
+		[
+			"git",
+			"-c",
+			"user.name=ottr",
+			"-c",
+			"user.email=ottr@localhost",
+			"commit",
+			"-q",
+			"--allow-empty",
+			"-m",
+			subject,
+		],
+		{ cwd: dir, stdout: "ignore", stderr: "pipe" },
+	);
+	if (r.exitCode !== 0)
+		fail(
+			"card-shot",
+			`the delta fixture commit failed: ${r.stderr.toString().trim()}`,
+		);
+	const sha = Bun.spawnSync(["git", "rev-parse", "HEAD"], {
+		cwd: dir,
+	})
+		.stdout.toString()
+		.trim();
+	return sha;
+}
+
+/** Plants the parked release card, its done finding card, and the real late range the
+ * drawer's late-commits section reads back. */
+function plantDeltaCard(root: string): { releaseId: string } {
+	const dir = join(root, PROJECT);
+	const base = Bun.spawnSync(["git", "rev-parse", "HEAD"], {
+		cwd: dir,
+	})
+		.stdout.toString()
+		.trim();
+	// The finding fix merges first, an outside commit lands after it: the drawer shows
+	// one "review fix" mark and one "not reviewed" mark.
+	const fix = deltaCommit(dir, "fix: guard the sensor reconnect loop");
+	deltaCommit(dir, "feat: export the backoff report");
+	const db = new Database(join(dir, ".tasks", "tasks.db"));
+	try {
+		const rows = db.query("SELECT id FROM tasks").all() as Array<{
+			id: string;
+		}>;
+		const next =
+			rows
+				.flatMap((row) => {
+					const hit = row.id.match(/^LUME-(\d+)$/);
+					return hit ? [Number(hit[1])] : [];
+				})
+				.reduce((a, b) => Math.max(a, b), 0) + 1;
+		const seed = insertTaskRow(
+			db,
+			LUMEN,
+			DELTA_SPEC,
+			next - 1,
+			Date.now(),
+			`LUME-${next}`,
+		);
+		seedTaskEvents(db, seed);
+		const finding = insertTaskRow(
+			db,
+			LUMEN,
+			{
+				title: "Fix the sensor polling backoff on reconnect",
+				stage: "done",
+				state: "idle",
+				age: 0.1,
+			},
+			next,
+			Date.now(),
+			`LUME-${next + 1}`,
+		);
+		seedTaskEvents(db, finding);
+		db.run(
+			"UPDATE tasks SET base = ?, delta_reviews = 1, delta_review_head = ?, follow_up_of = NULL WHERE id = ?",
+			[base, fix, seed.id],
+		);
+		db.run("UPDATE tasks SET merge_head = ?, follow_up_of = ? WHERE id = ?", [
+			fix,
+			seed.id,
+			finding.id,
+		]);
+		db.run(
+			"INSERT INTO settings (key, value) VALUES ('next-task-num', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+			[JSON.stringify(next + 2)],
+		);
+		return { releaseId: seed.id };
+	} finally {
+		db.close();
+	}
+}
 
 function parseView(raw: string | undefined, usage: string, views: string[]) {
 	if (raw === undefined || !VIEWS.includes(raw)) fail("card-shot", usage);
@@ -108,7 +222,7 @@ function parseView(raw: string | undefined, usage: string, views: string[]) {
 
 function parseArgs(argv: string[]): { pr: number | null; views: string[] } {
 	const usage =
-		"usage: bun scripts/card-shot.ts --pr <number> [--view card|done|ask|board|settings-hindsight]...";
+		"usage: bun scripts/card-shot.ts --pr <number> [--view card|done|ask|board|settings-hindsight|delta]...";
 	let pr: number | null = null;
 	const views: string[] = [];
 	for (let i = 0; i < argv.length; i++) {
@@ -217,10 +331,18 @@ function plantCards(root: string, pr: number): Planted {
 }
 
 /** The board URL path each view name shoots; card and done open the card's drawer. */
-function viewPath(name: string, planted: Planted | null): string {
+function viewPath(
+	name: string,
+	planted: Planted | null,
+	deltaId: string | null,
+): string {
 	if (name === "board") return `/projects/${PROJECT}`;
 	// Settings opens on its own path; the shot drives the scroll to the section.
 	if (name === "settings-hindsight") return "/settings";
+	if (name === "delta") {
+		if (deltaId === null) throw new Error("the delta view plants its own card");
+		return `/projects/${PROJECT}/tasks/${deltaId}`;
+	}
 	if (planted === null) throw new Error(`the ${name} view needs --pr`);
 	const id =
 		name === "card"
@@ -267,6 +389,14 @@ if (planted !== null) {
 		`card-shot: planted ${planted.prId} (PR #${pr} open, parked at merging) and ${planted.doneId} (done) in ${PROJECT}`,
 	);
 }
+// The delta view plants its own release card; the drawer's late-commits section reads
+// the real range back from the seeded repo at drawer open.
+const delta = views.includes("delta") ? plantDeltaCard(root) : null;
+if (delta !== null) {
+	console.log(
+		`card-shot: planted ${delta.releaseId} (release v0.4.0, parked at the delta offer) in ${PROJECT}`,
+	);
+}
 
 const hostEnv = { ...process.env };
 // The host's VM runner env must not reach the demo board: a runner URL without its
@@ -302,32 +432,35 @@ const board = Bun.spawn(["bun", "src/server.ts"], {
 	stderr: "pipe",
 });
 
-// Chrome writes its caches and the crash database under HOME; a read-only HOME (a
-// service account's) kills the boot before any endpoint line. Give chrome its own.
-const chromeHome = mkdtempSync(join(tmpdir(), "ottr-card-shot-chrome-home-"));
-const userDir = mkdtempSync(join(tmpdir(), "ottr-card-shot-chrome-"));
-const chrome = Bun.spawn(
-	[
+// Chrome writes its caches, its crash database, and the process-singleton socket
+// under HOME/TMPDIR; a read-only HOME kills the boot before any endpoint line, and a
+// deep TMPDIR (a per-turn home) makes the SingletonSocket path exceed a unix socket's
+// 108-byte limit, which is the same death. All three live short at /tmp for those two
+// reasons, and the user-data dir rides inside the scratch root.
+const chromeHome = mkdtempSync("/tmp/ottr-ch-");
+const userDir = join(chromeHome, "cd");
+mkdirSync(userDir, { recursive: true });
+const uid = typeof process.getuid === "function" ? process.getuid() : null;
+// The Chrome sandbox stays ON for the first attempt on a non-root user: the sandbox
+// needs user namespaces, which some hosts deny (Ubuntu 23.10+ AppArmor), so a host
+// that refuses it gets exactly one retry with --no-sandbox (launchChrome below)
+// while every capable host keeps the safeguard. Root always needs the flag.
+const chromeEnv = {
+	stdout: "ignore",
+	stderr: "pipe",
+	env: { ...process.env, HOME: chromeHome, TMPDIR: chromeHome },
+} as const;
+let chrome = Bun.spawn(
+	chromeLaunchArgs(
 		chromePath,
-		"--headless=new",
-		"--remote-debugging-port=0",
-		`--user-data-dir=${userDir}`,
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--disable-gpu",
-		"--disable-dev-shm-usage",
-		"--hide-scrollbars",
-		`--window-size=${WIDTH},${HEIGHT}`,
-		...(typeof process.getuid === "function" && process.getuid() === 0
-			? ["--no-sandbox"]
-			: []),
-		"about:blank",
-	],
-	{
-		stdout: "ignore",
-		stderr: "pipe",
-		env: { ...process.env, HOME: chromeHome },
-	},
+		userDir,
+		{ width: WIDTH, height: HEIGHT },
+		{
+			uid,
+			sandboxFallback: false,
+		},
+	),
+	chromeEnv,
 );
 
 /** Waits for chrome's CDP endpoint line on stderr; null when the deadline wins. */
@@ -491,7 +624,9 @@ async function captureView(
 	await withTimeout(
 		client.send(
 			"Page.navigate",
-			{ url: `http://127.0.0.1:${port}${viewPath(name, planted)}` },
+			{
+				url: `http://127.0.0.1:${port}${viewPath(name, planted, delta?.releaseId ?? null)}`,
+			},
 			sessionId,
 		),
 		15_000,
@@ -518,7 +653,9 @@ async function captureView(
 			await withTimeout(
 				client.send(
 					"Page.navigate",
-					{ url: `http://127.0.0.1:${port}${viewPath(name, planted)}` },
+					{
+						url: `http://127.0.0.1:${port}${viewPath(name, planted, delta?.releaseId ?? null)}`,
+					},
 					sessionId,
 				),
 				15_000,
@@ -538,7 +675,25 @@ async function captureView(
 /** One capture run; every await below carries its own deadline. */
 async function capture(): Promise<void> {
 	// The endpoint line arrives on stderr: "DevTools listening on ws://...".
-	const endpoint = await waitEndpoint(chrome, 15_000);
+	let endpoint = await waitEndpoint(chrome, 15_000);
+	if (endpoint === null) {
+		// The sandboxed attempt died before its DevTools line — on a host that denies
+		// user namespaces this is the signature: one retry with --no-sandbox.
+		await stopChildren(chrome);
+		chrome = Bun.spawn(
+			chromeLaunchArgs(
+				chromePath,
+				userDir,
+				{ width: WIDTH, height: HEIGHT },
+				{
+					uid,
+					sandboxFallback: true,
+				},
+			),
+			chromeEnv,
+		);
+		endpoint = await waitEndpoint(chrome, 15_000);
+	}
 	if (endpoint === null) throw new Error("chrome printed no DevTools endpoint");
 
 	const client = new Cdp(new WebSocket(endpoint));

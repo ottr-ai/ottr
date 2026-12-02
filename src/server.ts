@@ -1382,6 +1382,10 @@ const app = await createApp({
 	workersHome,
 	projects,
 	cancel: loop.cancel,
+	// OTTR-1408: the drawer's delta-review route queues the delta through the loop's
+	// compare-and-set (docs/specs/release-delta-review.md).
+	queueDeltaReview: (name, id, head, commits) =>
+		loop.queueDeltaReview(name, id, head, commits),
 	// OTTR-1047: the manual start is strict — it files for the named review only.
 	validateLeads: (e, reviewId, strictReview, again, first, park) =>
 		loop.filePendingValidationRun(

@@ -401,6 +401,17 @@ export const projectMigrations: readonly PostgresMigration[] = [
 	async (db) => {
 		await db.exec("ALTER TABLE tasks ADD COLUMN hold_kind text");
 	},
+	// OTTR-1408 delta reviews (docs/specs/release-delta-review.md): the queued delta
+	// rounds of a release card, and the head the queued or last-run delta covered. The
+	// same additive convergence the SQLite ProjectStore.addColumn path runs; outside
+	// projectStepOne for the duplicate_column reason above. The default 0 and the null
+	// head read as "no delta yet", the state of every older row.
+	async (db) => {
+		await db.exec(
+			"ALTER TABLE tasks ADD COLUMN delta_reviews bigint NOT NULL DEFAULT 0",
+		);
+		await db.exec("ALTER TABLE tasks ADD COLUMN delta_review_head text");
+	},
 ];
 
 /** One legacy backlog lead row's convergence write (OTTR-1252): the waiting

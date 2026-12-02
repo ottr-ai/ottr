@@ -669,6 +669,13 @@ export interface Task {
 	releaseVersion: string | null;
 	/** Release cards only: the GitHub release notes (markdown), fixed when the card is created. */
 	releaseNotes: string | null;
+	/** Release cards only: how many delta review rounds the card queued
+	 * (docs/specs/release-delta-review.md); 0 before the first. */
+	deltaReviews: number;
+	/** Release cards only: the head the queued or last-run delta review covered; null
+	 * before the first. The next delta's range starts here, and a clean delta moves the
+	 * card's base to it. */
+	deltaReviewHead: string | null;
 	/** Outstanding agent ask (JSON in the DB): the "?" badge and the clickable choices in the drawer. */
 	asked: AskQuestion[] | null;
 	/** Comprehension-gate state (JSON in the DB, OTTR-823); null = the gate never ran on this card. */
@@ -1184,6 +1191,15 @@ export interface Next {
 	 * (run shape, limits, deaths, drift) omits it, so no guard inherits a wait by default.
 	 * Never persisted: the settle reads it before any write. */
 	resumeWaitOrigin?: true;
+	/** Release-card delta review fields (docs/specs/release-delta-review.md). Absent keeps
+	 * each column. A queued delta carries deltaReviews (the incremented round count) and
+	 * deltaReviewHead (the head the delta reviews); a settled delta clears deltaReviewHead
+	 * semantics by moving the card's base to it on the clean path — the base and the notes
+	 * gain ride this same Next, so they land in the outcome write's transaction. */
+	deltaReviews?: number;
+	deltaReviewHead?: string | null;
+	base?: string;
+	releaseNotes?: string;
 }
 
 // ---- Fork research ----

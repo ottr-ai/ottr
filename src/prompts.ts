@@ -318,6 +318,12 @@ export function gatePrompt(
 	return `${task}${user}${block}`;
 }
 
+/** The finding-recording mechanics the release review, the Review-button review, and the
+ * delta review share, verbatim (prompts.ts reviewBody; docs/specs/release-delta-review.md
+ * reuses it for the delta review's prompt). */
+const REVIEW_FINDINGS_RULE = `Do not file cards. Record every finding with the propose_task tool, one call per finding. Each prompt is the self-contained finding text: what is wrong, the evidence (a file and line, a failing command, or a failing test), the effect on a user or a caller, and the fix you suggest. rank is the finding's position in your order of importance (1 = most important; give every finding a distinct rank). security is "critical" or "high" for a confirmed security finding of that severity, else leave it out. After the run, Ottr checks the best-ranked findings with a second model and files the ones that pass as cards: at most 10, plus confirmed high or critical security findings, so the rank decides what gets checked.
+Start each finding's prompt with its tag — Important, Nit, or Pre-existing (a problem that predates the commits under review) — then state the evidence and the effect.`;
+
 /** The review both buttons start: Review runs it alone, Create release runs it before the publish.
  * Read-only at the frozen sha; each finding is recorded with propose_task (a rank, plus a confirmed
  * security severity), then Ottr checks the best ones with a second model and files the kept ones as
@@ -328,8 +334,7 @@ function reviewBody(o: {
 	kind: "release" | "review";
 }): string {
 	return `Review the whole codebase as it stands at ${o.sha}, like a senior reviewer: correctness, security, tests, docs, architecture. Start from ${o.focus}, then sweep the rest of the repo; a finding outside that range counts the same.
-Do not file cards. Record every finding with the propose_task tool, one call per finding. Each prompt is the self-contained finding text: what is wrong, the evidence (a file and line, a failing command, or a failing test), the effect on a user or a caller, and the fix you suggest. rank is the finding's position in your order of importance (1 = most important; give every finding a distinct rank). security is "critical" or "high" for a confirmed security finding of that severity, else leave it out. After the run, Ottr checks the best-ranked findings with a second model and files the ones that pass as cards: at most 10, plus confirmed high or critical security findings, so the rank decides what gets checked.
-Start each finding's prompt with its tag — Important, Nit, or Pre-existing (a problem that predates the commits under review) — then state the evidence and the effect.
+${REVIEW_FINDINGS_RULE}
 This review stays read-only: do not edit code, tests, or thresholds.
 Check the README against these changes: if what it describes (features, setup, screenshots) is stale, record that as a finding like any other.
 ${
@@ -598,6 +603,30 @@ ${RENAME}
 ${NO_DESTRUCTION}
 Before you finish, call report_outcome: ${RELEASE_OUTCOMES}.
 ${ONE_SHOT}`;
+}
+
+/** First line prefix of the delta review turn's queued input (docs/specs/release-delta-review.md).
+ * The settle recognizes a completed delta turn by the last turn's stored supervisor input
+ * starting with it — board-authored text no agent reply can forge (replies ride inputBy "user"). */
+export const DELTA_REVIEW_INPUT_PREFIX = "Delta review of release ";
+
+/** The delta review turn's queued input (docs/specs/release-delta-review.md): a scoped
+ * re-review of the release's late commits, run as a reply into the release review session.
+ * The dispatch wraps it with the rename, no-destruction, outcome and one-shot rules
+ * (replyPrompt), so this text carries only the scope and the checks. The wording lives in
+ * docs/specs/release-delta-review.md first. */
+export function deltaReviewPrompt(o: {
+	version: string;
+	base: string;
+	head: string;
+	commits: number;
+}): string {
+	return `${DELTA_REVIEW_INPUT_PREFIX}${o.version}'s late commits
+The target moved past the reviewed commit ${o.base} while the release waited for its findings. This worktree is checked out at ${o.head}. Review the late range \`${o.base}..${o.head}\` (${o.commits} commits) only: read what those commits change, and judge the code as it stands at ${o.head}. The rest of the codebase keeps the coverage of the release review this session already ran; do not sweep it again.
+Do not edit, commit, tag, push or release.
+Check the README against these changes: if what it describes is stale for them, record that as a finding like any other.
+Run the project's full verification from AGENTS.md at this worktree, with the delta mutation gate over the late range instead of the full mutation run: \`bun run test:mutation:delta ${o.base} ${o.head}\`. A surviving or uncovered mutant on a changed line of the range is a finding, unless the gate report gives a reason it cannot change behavior.
+${REVIEW_FINDINGS_RULE}`;
 }
 
 /** Prompt prefix identifying a Review-button card (scheduler.ts isReview); a release card is

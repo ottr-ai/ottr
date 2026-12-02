@@ -7277,6 +7277,137 @@ describe("Drawer approve button", () => {
 		expect(html).not.toContain("Commits since the review");
 	});
 
+	// OTTR-1408 (docs/specs/release-delta-review.md): the delta review rides the
+	// late-commits section — the status line counts the queued rounds, and the
+	// button queues the next one until the server's round bound.
+	// The mounted click tests need the client globals; the static tests parse
+	// markup independently of them.
+	installDrawerClientGlobals();
+
+	const lateCard = (over: Partial<TaskCard> = {}): TaskCard =>
+		cardFixture({
+			...releaseFields,
+			lateCommits: [
+				{
+					sha: "aaaaaaaaaaaaaaaa",
+					subject: "feat: outside work",
+					reviewed: false,
+				},
+				{ sha: "bbbbbbbbbbbbbbbb", subject: "fix: y", reviewed: true },
+			],
+			...over,
+		} as Partial<TaskCard>);
+
+	// The click test mounts the drawer, so act must run the posted work (the
+	// sweep apply tests' gap: drawerBase's act is a static-render no-op).
+	const deltaBase = {
+		...drawerBase,
+		act: async (fn: () => Promise<unknown>) => {
+			await fn();
+			return true;
+		},
+	} as unknown as Parameters<typeof Drawer>[0];
+
+	const deltaButton = (container: HTMLDivElement): Element => {
+		for (const node of container.querySelectorAll("button"))
+			if (node.textContent?.includes("Review the late commits")) return node;
+		throw new Error("no Review the late commits button");
+	};
+
+	test("a waiting release card with late commits offers the delta review before the bound", () => {
+		const html = renderToStaticMarkup(
+			<Drawer {...base} task={lateCard({ deltaReviews: 0 })} />,
+		);
+		expect(html).toContain("Review the late commits");
+		// No rounds ran: no status line yet.
+		expect(html).not.toContain("Delta reviews ran");
+	});
+
+	test("at the round bound the offer is gone and the status line counts the rounds", () => {
+		const html = renderToStaticMarkup(
+			<Drawer {...base} task={lateCard({ deltaReviews: 3 })} />,
+		);
+		expect(html).not.toContain("Review the late commits");
+		// React's static markup splits the line across text children with
+		// comment separators; a DOM parse joins them.
+		expect(parseMarkup(html).querySelector(".drawer")?.textContent).toContain(
+			"Delta reviews ran: 3",
+		);
+	});
+
+	test("the status line names the round count and the last covered head", () => {
+		const html = renderToStaticMarkup(
+			<Drawer
+				{...base}
+				task={lateCard({ deltaReviews: 1, deltaReviewHead: "abc1234def5678" })}
+			/>,
+		);
+		// The offer stays below the bound of 3.
+		expect(html).toContain("Review the late commits");
+		expect(parseMarkup(html).querySelector(".drawer")?.textContent).toContain(
+			"Delta reviews ran: 1",
+		);
+		// The same short sha the commit list shows.
+		expect(html).toContain("last covered abc1234");
+	});
+
+	test("Review the late commits POSTs the delta route and swaps in the queued card", async () => {
+		// Like withDrawerRoute, but the detail GET serves the row the POST
+		// produced: the route queues the card, so the next GET answers the
+		// queued view the way the server does. The prompt rides only on the
+		// task route (OTTR-965), so the served rows carry it.
+		const row = {
+			...lateCard({ deltaReviews: 0 }),
+			prompt: "Release v1.2.3",
+		} as TaskCard;
+		const queued = {
+			...row,
+			turns: [],
+			state: "queued",
+			deltaReviews: 1,
+			deltaReviewHead: "abc1234def5678",
+		} as TaskCard;
+		let detailRow: TaskCard = row;
+		const posts: { url: string; body: unknown }[] = [];
+		const { restore } = stubFetch(async (url, init) => {
+			const u = String(url);
+			if (u.endsWith("/delta-review")) {
+				posts.push({ url: u, body: JSON.parse(String(init?.body)) as unknown });
+				detailRow = queued;
+				return new Response(JSON.stringify(queued), { status: 200 });
+			}
+			if (u.endsWith("/tasks/t1")) {
+				return new Response(JSON.stringify({ ...detailRow, turns: [] }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				});
+			}
+			return new Response("{}", { status: 404 });
+		});
+		const { container, unmount } = await mount(
+			<Drawer {...deltaBase} task={detailRow} />,
+		);
+		try {
+			// One more act lets the detail fetch land before the click.
+			await act(async () => {});
+			await act(async () => {
+				onClickOf(deltaButton(container))({});
+			});
+			await act(async () => {});
+			await act(async () => {});
+			const post = posts.at(-1);
+			expect(post?.url.endsWith("/tasks/t1/delta-review")).toBe(true);
+			expect(post?.body).toEqual({});
+			// The refreshed queued view: the needs_you section left with the
+			// state, so a second click cannot re-send the queue.
+			expect(container.textContent).not.toContain("Review the late commits");
+			expect(container.textContent).not.toContain("Commits since the review");
+		} finally {
+			await unmount();
+			restore();
+		}
+	});
+
 	test("the ask renders above the worktree files section", () => {
 		// The questions lead the drawer body. The changed files section renders from
 		// the fetched detail, which a static render never has; it sits right after
