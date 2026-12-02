@@ -72,7 +72,7 @@ export function chromeLaunchArgs(
 	chromePath: string,
 	userDir: string,
 	window: { width: number; height: number },
-	o: { uid: number | null; sandboxFallback: boolean },
+	o: { uid: number | null; sandboxFallback: boolean; extraArgs?: string[] },
 ): string[] {
 	const noSandbox = o.uid === 0 || o.sandboxFallback;
 	return [
@@ -87,6 +87,7 @@ export function chromeLaunchArgs(
 		"--hide-scrollbars",
 		`--window-size=${window.width},${window.height}`,
 		...(noSandbox ? ["--no-sandbox"] : []),
+		...(o.extraArgs ?? []),
 		"about:blank",
 	];
 }

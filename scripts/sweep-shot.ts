@@ -21,6 +21,7 @@ import {
 } from "./demo-data.ts";
 import {
 	Cdp,
+	chromeLaunchArgs,
 	fail,
 	findChrome,
 	freePort,
@@ -212,24 +213,19 @@ const board = Bun.spawn(["bun", "src/server.ts"], {
 });
 
 const userDir = mkdtempSync(join(tmpdir(), "ottr-sweep-shot-chrome-"));
+const uid = typeof process.getuid === "function" ? process.getuid() : null;
+// The flag policy stays: root or the operator's OTTR_SHOT_NO_SANDBOX=1 opt-out on a
+// host known to deny user namespaces; every other attempt keeps the sandbox on.
 const chrome = Bun.spawn(
-	[
+	chromeLaunchArgs(
 		chromePath,
-		"--headless=new",
-		"--remote-debugging-port=0",
-		`--user-data-dir=${userDir}`,
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--disable-gpu",
-		"--disable-dev-shm-usage",
-		"--hide-scrollbars",
-		`--window-size=${WIDTH},${HEIGHT}`,
-		...(typeof process.getuid === "function" &&
-		(process.getuid() === 0 || process.env.OTTR_SHOT_NO_SANDBOX === "1")
-			? ["--no-sandbox"]
-			: []),
-		"about:blank",
-	],
+		userDir,
+		{ width: WIDTH, height: HEIGHT },
+		{
+			uid,
+			sandboxFallback: uid === 0 || process.env.OTTR_SHOT_NO_SANDBOX === "1",
+		},
+	),
 	{ stdout: "ignore", stderr: "pipe" },
 );
 

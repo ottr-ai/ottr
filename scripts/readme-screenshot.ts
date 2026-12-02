@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
 	Cdp,
+	chromeLaunchArgs,
 	fail,
 	findChrome,
 	freePort,
@@ -68,48 +69,42 @@ function spawnBoard() {
 let board = spawnBoard();
 
 const userDir = mkdtempSync(join(tmpdir(), "ottr-shot-"));
-const chrome = Bun.spawn(
-	[
-		chromePath,
-		"--headless=new",
-		"--remote-debugging-port=0",
-		`--user-data-dir=${userDir}`,
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--disable-gpu",
-		"--disable-dev-shm-usage",
-		"--hide-scrollbars",
-		`--window-size=${WIDTH},${HEIGHT}`,
-		// Headless proof shot of the board's own UI in a throwaway profile; the Chrome
-		// sandbox needs user namespaces, which some hosts deny to non-root users
-		// (Ubuntu 23.10+ AppArmor), so the flag is unconditional.
-		"--no-sandbox",
-		// A host whose crashpad database path is unwritable dies before the
-		// DevTools socket opens; the flag keeps the proof shot runnable there.
-		`--crash-databases-dir-parent=${userDir}`,
-		"about:blank",
-	],
-	{
-		stdout: "ignore",
-		stderr: "pipe",
-		// Chrome's crashpad needs a writable HOME and XDG dirs; the host's may be
-		// read-only for the board user, so pin them into the throwaway profile dir.
-		// Chrome builds its singleton socket from TMPDIR: a long run-home path
-		// overflows the unix socket name (process_singleton_posix.cc), so the
-		// browser's temp dir stays in short real /tmp.
-		env: {
-			...process.env,
-			TMPDIR: "/tmp",
-			HOME: userDir,
-			XDG_CONFIG_HOME: join(userDir, ".config"),
-			XDG_CACHE_HOME: join(userDir, ".cache"),
-			XDG_DATA_HOME: join(userDir, ".local", "share"),
-		},
+const uid = typeof process.getuid === "function" ? process.getuid() : null;
+const chromeEnv = {
+	stdout: "ignore",
+	stderr: "pipe",
+	// Chrome's crashpad needs a writable HOME and XDG dirs; the host's may be
+	// read-only for the board user, so pin them into the throwaway profile dir.
+	// Chrome builds its singleton socket from TMPDIR: a long run-home path
+	// overflows the unix socket name (process_singleton_posix.cc), so the
+	// browser's temp dir stays in short real /tmp.
+	env: {
+		...process.env,
+		TMPDIR: "/tmp",
+		HOME: userDir,
+		XDG_CONFIG_HOME: join(userDir, ".config"),
+		XDG_CACHE_HOME: join(userDir, ".cache"),
+		XDG_DATA_HOME: join(userDir, ".local", "share"),
 	},
+} as const;
+// The Chrome sandbox stays ON for the first attempt on a non-root user: the sandbox
+// needs user namespaces, which some hosts deny (Ubuntu 23.10+ AppArmor), so a host
+// that refuses it gets exactly one retry with --no-sandbox (the fallback attempt in
+// capture below) while every capable host keeps the safeguard. Root always needs
+// the flag. The crashpad flag covers hosts whose crash-database path is unwritable
+// (the browser dies before the DevTools socket opens).
+let chrome = Bun.spawn(
+	chromeLaunchArgs(chromePath, userDir, { width: WIDTH, height: HEIGHT }, {
+		uid,
+		sandboxFallback: false,
+		extraArgs: [`--crash-databases-dir-parent=${userDir}`],
+	}),
+	chromeEnv,
 );
 
-/** Resolves once chrome's stderr line names the DevTools WebSocket endpoint. */
-async function readDevtoolsEndpoint(): Promise<string> {
+/** Resolves once chrome's stderr line names the DevTools WebSocket endpoint;
+ * null when chrome died before printing it (the sandbox fallback's signal). */
+async function readDevtoolsEndpoint(): Promise<string | null> {
 	// The endpoint line arrives on stderr: "DevTools listening on ws://...".
 	const reader = chrome.stderr.getReader();
 	const decoder = new TextDecoder();
@@ -124,7 +119,7 @@ async function readDevtoolsEndpoint(): Promise<string> {
 			return hit[1];
 		}
 	}
-	throw new Error("chrome printed no DevTools endpoint");
+	return null;
 }
 
 /** One 30 s poll window. Returns true once the home page answers in time. */
@@ -246,7 +241,23 @@ async function saveShot(client: Cdp, sessionId: string): Promise<void> {
 
 /** One capture attempt; every await below carries its own deadline. */
 async function capture(): Promise<void> {
-	const endpoint = await readDevtoolsEndpoint();
+	let endpoint = await readDevtoolsEndpoint();
+	if (endpoint === null) {
+		// The sandboxed attempt died before its DevTools line — on a host that denies
+		// user namespaces this is the signature: one retry with --no-sandbox.
+		await stopChildren(chrome);
+		chrome = Bun.spawn(
+			chromeLaunchArgs(
+				chromePath,
+				userDir,
+				{ width: WIDTH, height: HEIGHT },
+				{ uid, sandboxFallback: true },
+			),
+			chromeEnv,
+		);
+		endpoint = await readDevtoolsEndpoint();
+	}
+	if (endpoint === null) throw new Error("chrome printed no DevTools endpoint");
 
 	const client = new Cdp(new WebSocket(endpoint));
 	await withTimeout(client.open(), 10_000, "CDP open");

@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { chromeLaunchArgs } from "./shot-lib.ts";
 
 const chromePath = "/usr/local/bin/google-chrome";
@@ -44,5 +46,20 @@ describe("chromeLaunchArgs", () => {
 			expect(argv).toContain(`--user-data-dir=${userDir}`);
 			expect(argv).toContain("--window-size=1440,900");
 		}
+	});
+
+	test("every chrome launch in the shot tooling gates --no-sandbox through chromeLaunchArgs", () => {
+		// The safeguard regression under test: card-shot.ts and readme-screenshot.ts
+		// both carried an unconditional --no-sandbox at some point, so the literal is
+		// allowed only inside shot-lib's gated factory; every script launches through
+		// chromeLaunchArgs and carries none of its own.
+		const scripts = ["card-shot.ts", "readme-screenshot.ts", "sweep-shot.ts"];
+		for (const name of scripts) {
+			const src = readFileSync(join(import.meta.dir, name), "utf8");
+			expect(src.includes('"--no-sandbox"')).toBe(false);
+			expect(src.includes("chromeLaunchArgs(")).toBe(true);
+		}
+		const lib = readFileSync(join(import.meta.dir, "shot-lib.ts"), "utf8");
+		expect(lib).toContain('noSandbox ? ["--no-sandbox"]');
 	});
 });
