@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Database } from "bun:sqlite";
 import type { Server } from "bun";
 import { type App, createApp, type Entry } from "./app.ts";
 import {
@@ -18,6 +19,7 @@ import {
 	CANARY_ROLLBACK_RECORD,
 	type CanaryProject,
 	canaryController,
+	canaryLastFromRecord,
 	canaryWarnings,
 	rollbackWarnings,
 	runCanaries,
@@ -29,6 +31,12 @@ import type { RunHandle } from "./runner.ts";
 import { RunTokens } from "./runTokens.ts";
 import { ProjectStore } from "./store.ts";
 import type { CanaryReport, CanaryView, RunResult } from "./types.ts";
+import { serveWorker } from "./workers.ts";
+
+// The real-transport tests reach the canary script's commit step, which loads the
+// installed omp: skip where omp is absent, like canaryTurn.test.ts.
+const hasOmp = Bun.which("omp") !== null;
+const ompTest = hasOmp ? test : test.skip;
 
 const root = mkdtempSync(join(tmpdir(), "ottr-canary-"));
 const WORKER_TOKEN = "worker-token-canary-7f3e";
@@ -106,7 +114,7 @@ const FAIL_FORK = runResult({
 	stderrTail: "some noise\ncanary-fail fork: spawn EAGAIN\n",
 });
 
-function deps(start: StartRun, projects: CanaryProject[]) {
+function deps(start: StartRun | undefined, projects: CanaryProject[]) {
 	return {
 		projects: () => projects,
 		workerToken: WORKER_TOKEN,
@@ -322,6 +330,141 @@ describe("runCanaries", () => {
 	});
 });
 
+// --- The same retry over the real transport: real startRun to serveWorker's /run
+// to consumeRun. The store lock holds the turn inside its store step (a 5 s busy
+// timeout), so a server stop after 300 ms lands mid-run deterministically. ---
+describe("canary over the real worker transport", () => {
+	let seq = 0;
+	/** A turn home for the real worker (a sqlite store, the omp run dir, a git
+	 *  identity) and a git repo as the canary project, like canaryTurn.test.ts. */
+	function transportFixture(): {
+		home: string;
+		db: string;
+		project: CanaryProject;
+	} {
+		const home = join(root, `home-${++seq}`);
+		mkdirSync(join(home, ".omp", "agent"), { recursive: true });
+		mkdirSync(join(home, ".omp", "run"));
+		const db = join(home, ".omp", "agent", "agent.db");
+		const store = new Database(db);
+		store.run("PRAGMA user_version = 3");
+		store.close();
+		writeFileSync(
+			join(home, ".gitconfig"),
+			"[user]\n\tname = Canary Fixture\n\temail = canary@fixture.test\n",
+		);
+		return { home, db, project: gitProject(`rt${seq}`) };
+	}
+
+	/** Points the process env at the fixture (the worker spawns the canary script
+	 *  from this process) and returns the restore. */
+	function useFixtureHome(home: string): () => void {
+		const prevHome = process.env.HOME;
+		const prevXdg = process.env.XDG_CONFIG_HOME;
+		process.env.HOME = home;
+		delete process.env.XDG_CONFIG_HOME;
+		return () => {
+			if (prevHome === undefined) delete process.env.HOME;
+			else process.env.HOME = prevHome;
+			if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+			else process.env.XDG_CONFIG_HOME = prevXdg;
+		};
+	}
+
+	ompTest(
+		"a real worker that stops mid-turn fails the canary at dispatch",
+		async () => {
+			const fx = transportFixture();
+			const restore = useFixtureHome(fx.home);
+			let server: Bun.Server<never> | null = null;
+			const holder = new Database(fx.db);
+			let open = true;
+			const release = () => {
+				if (!open) return;
+				holder.run("COMMIT");
+				holder.close();
+				open = false;
+			};
+			try {
+				holder.run("BEGIN EXCLUSIVE");
+				server = serveWorker({ port: 0, home: fx.home });
+				// Not awaited: the turn blocks inside its store step on the lock.
+				// A real 300 ms wait, not fake timers: the canary runs in a separate
+				// process, so no test-side clock reaches it, and the 5 s busy timeout
+				// makes any stop inside the window land mid-run (canaryTurn.test.ts
+				// documents the same constraint).
+				const pending = runCanaries(deps(undefined, [fx.project]), [
+					{ id: "worker-a", url: `http://127.0.0.1:${server.port}` },
+				]);
+				await Bun.sleep(300);
+				// The worker dies mid-run; the board's stream ends without a result.
+				server.stop(true);
+				server = null;
+				const [r] = await pending;
+				expect(r?.ok).toBe(false);
+				expect(r?.step).toBe("dispatch");
+				// Attempt 2 connects to the dead port; the result names the transport
+				// failure, never the bare fixed text.
+				expect(r?.error).toMatch(
+					/fetch failed|ECONNREFUSED|ConnectionClosed|closed/i,
+				);
+			} finally {
+				release();
+				server?.stop(true);
+				restore();
+			}
+		},
+		30_000,
+	);
+
+	ompTest(
+		"a real worker stream loss dispatches once more and passes",
+		async () => {
+			const fx = transportFixture();
+			// A deterministic port: bind it, read it, close it, then serve on it.
+			const probe = Bun.serve({ port: 0, fetch: () => new Response("") });
+			const port = probe.port;
+			probe.stop(true);
+			const restore = useFixtureHome(fx.home);
+			let server: Bun.Server<never> | null = null;
+			const holder = new Database(fx.db);
+			let open = true;
+			const release = () => {
+				if (!open) return;
+				holder.run("COMMIT");
+				holder.close();
+				open = false;
+			};
+			try {
+				holder.run("BEGIN EXCLUSIVE");
+				server = serveWorker({ port, home: fx.home });
+				// Not awaited; a real 300 ms wait (see test A: the canary is a
+				// separate process, and the lock holds it mid-run for the window).
+				const pending = runCanaries(deps(undefined, [fx.project]), [
+					{ id: "worker-a", url: `http://127.0.0.1:${port}` },
+				]);
+				await Bun.sleep(300);
+				// First dispatch: the worker dies mid-run (a lost stream).
+				server.stop(true);
+				// No await between stop and serve: the retry (attempt 2) always finds
+				// the fresh worker listening on the same port, and the released lock
+				// lets its store step pass.
+				server = serveWorker({ port, home: fx.home });
+				release();
+				const [r] = await pending;
+				// Two real dispatches happened: the lost first one and a full pass.
+				expect(r?.ok).toBe(true);
+				expect(r?.step).toBeNull();
+			} finally {
+				release();
+				server?.stop(true);
+				restore();
+			}
+		},
+		30_000,
+	);
+});
+
 describe("canary controller", () => {
 	test("two overlapping starts run exactly one canary run", async () => {
 		const gate = Promise.withResolvers<void>();
@@ -338,7 +481,7 @@ describe("canary controller", () => {
 			recordDir: () => mkdtempSync(join(root, "rec-")),
 		});
 		const answers = [c.start("manual"), c.start("manual")];
-		expect(answers.sort()).toEqual(["busy", "started"]);
+		expect(answers.map((a) => a.status).sort()).toEqual(["busy", "started"]);
 		expect(c.view()).toEqual({ running: true, last: null });
 		gate.resolve();
 		await c.settled();
@@ -364,7 +507,7 @@ describe("canary controller", () => {
 		// never removes it, so a rollback for another reason keeps its notice.
 		const rollback = join(dir, CANARY_ROLLBACK_RECORD);
 		writeFileSync(rollback, rollbackRecord("running", "the canary failed"));
-		expect(c.start("roll")).toBe("started");
+		expect(c.start("roll").status).toBe("started");
 		await c.settled();
 		expect(c.view().last?.ok).toBe(false);
 		expect(existsSync(rollback)).toBe(true);
@@ -373,7 +516,7 @@ describe("canary controller", () => {
 			`Canary turn failed for ${project.name} on worker-a at step fork: spawn EAGAIN`,
 		]);
 		// A second failure keeps the first record's since.
-		expect(c.start("manual")).toBe("started");
+		expect(c.start("manual").status).toBe("started");
 		await c.settled();
 		const second = JSON.parse(readFileSync(record, "utf8")) as {
 			since: number;
@@ -382,7 +525,7 @@ describe("canary controller", () => {
 		expect(second.since).toBe(first.since);
 		expect(second.source).toBe("manual");
 		answer = runResult({});
-		expect(c.start("manual")).toBe("started");
+		expect(c.start("manual").status).toBe("started");
 		await c.settled();
 		expect(c.view().last?.ok).toBe(true);
 		expect(existsSync(record)).toBe(false);
@@ -401,11 +544,12 @@ describe("canary controller", () => {
 			workers: [WORKER],
 			recordDir: () => dir,
 		});
-		expect(c.start("roll")).toBe("started");
+		expect(c.start("roll").status).toBe("started");
 		await c.settled();
 		expect(existsSync(record)).toBe(true);
 		const written = JSON.parse(readFileSync(record, "utf8")) as CanaryReport;
 		expect(written).toEqual({
+			runId: expect.any(String),
 			source: "roll",
 			startedAt: expect.any(Number),
 			finishedAt: expect.any(Number),
@@ -448,13 +592,13 @@ describe("canary controller", () => {
 			workers: [WORKER],
 			recordDir: () => dir,
 		});
-		expect(c.start("manual")).toBe("started");
+		expect(c.start("manual").status).toBe("started");
 		await c.settled();
 		expect((JSON.parse(readFileSync(record, "utf8")) as CanaryReport).ok).toBe(
 			false,
 		);
 		answer = runResult({});
-		expect(c.start("manual")).toBe("started");
+		expect(c.start("manual").status).toBe("started");
 		await c.settled();
 		const written = JSON.parse(readFileSync(record, "utf8")) as CanaryReport;
 		expect(written.ok).toBe(true);
@@ -506,6 +650,90 @@ describe("canary controller", () => {
 			expect(c.view()).toEqual({ running: false, last: null });
 			rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 		}
+	});
+
+	test("canaryLastFromRecord keeps an old record without runId and nulls a bad one", () => {
+		const base: CanaryReport = {
+			source: "roll",
+			startedAt: 1,
+			finishedAt: 2,
+			ok: true,
+			results: [],
+		};
+		// Absent runId: a record an older board wrote stays valid, without a runId.
+		expect(canaryLastFromRecord(JSON.stringify(base))).toEqual(base);
+		expect(
+			canaryLastFromRecord(
+				JSON.stringify({ ...base, runId: "0a1b2c3d4e5f6a7b" }),
+			),
+		).toEqual({ runId: "0a1b2c3d4e5f6a7b", ...base });
+		// A control character in runId fails the sanitize like any other field.
+		expect(
+			canaryLastFromRecord(JSON.stringify({ ...base, runId: "bad\u001b[31m" })),
+		).toBeNull();
+		// So does one over the 64-character cap.
+		expect(
+			canaryLastFromRecord(JSON.stringify({ ...base, runId: "a".repeat(65) })),
+		).toBeNull();
+	});
+
+	test("a restart during a run serves the stale pass; each run binds its own runId", async () => {
+		const project = gitProject();
+		const dir = mkdtempSync(join(root, "rec-run-"));
+		// c1 finishes a passing manual run: canary-last holds its report.
+		const c1 = canaryController({
+			...deps(
+				fakeStart(() => runResult({})),
+				[project],
+			),
+			workers: [WORKER],
+			recordDir: () => dir,
+		});
+		const first = c1.start("manual");
+		if (first.status !== "started")
+			throw new Error("the first run never started");
+		expect(first.runId).toMatch(/^[0-9a-f]{16}$/);
+		await c1.settled();
+		const record = join(dir, CANARY_LAST_RECORD);
+		const stale = JSON.parse(readFileSync(record, "utf8")) as CanaryReport;
+		// The finished report carries the runId the start call returned.
+		expect(stale).toMatchObject({ runId: first.runId, ok: true });
+		// c2 starts a roll run that never ends: the board restarts mid-run.
+		const gate = Promise.withResolvers<void>();
+		const c2 = canaryController({
+			...deps(
+				fakeStart(async () => {
+					await gate.promise;
+					return runResult({});
+				}),
+				[project],
+			),
+			workers: [WORKER],
+			recordDir: () => dir,
+		});
+		const second = c2.start("roll");
+		if (second.status !== "started")
+			throw new Error("the roll run never started");
+		expect(second.runId).not.toBe(first.runId);
+		expect(c2.view().running).toBe(true);
+		// c3 is the restarted server: a fresh controller over the same record dir
+		// serves the previous passing report with running false — the hazard the
+		// runId binding removes (docs/specs/post-roll-canary.md).
+		const c3 = canaryController({
+			...deps(
+				fakeStart(() => runResult({})),
+				[project],
+			),
+			workers: [WORKER],
+			recordDir: () => dir,
+		});
+		expect(c3.view()).toEqual({ running: false, last: stale });
+		gate.resolve();
+		await c2.settled();
+		// The finished run replaces the record under its own runId.
+		const finished = JSON.parse(readFileSync(record, "utf8")) as CanaryReport;
+		expect(finished).toMatchObject({ runId: second.runId, source: "roll" });
+		rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 	});
 });
 

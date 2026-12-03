@@ -200,8 +200,12 @@ async function canaryTurn(
 			if (attempt === 2) {
 				// The second lost stream names the stream-loss reason from the stderr tail
 				// (workers.ts consumeRun), never the bare fixed text, so the next incident
-				// shows its cause.
-				const reason = /worker connection lost.*$/m.exec(run.stderrTail)?.[0];
+				// shows its cause. A retry whose connect fails carries the same duty: its
+				// "worker dispatch failed" line (runner.ts startWorkerRun) names the dead
+				// port.
+				const reason = /worker (?:connection lost|dispatch failed).*$/m.exec(
+					run.stderrTail,
+				)?.[0];
 				return result(
 					"dispatch",
 					reason === undefined
@@ -228,11 +232,13 @@ async function canaryTurn(
 export interface CanaryController {
 	/** The classic pool workers a run targets when the caller names none. */
 	readonly workers: readonly CanaryWorker[];
-	/** Starts a run in the background; "busy" while another run runs. */
+	/** Starts a run in the background; `busy` while another run runs. `started`
+	 *  carries the run's `runId`, so the caller can bind the finished report to
+	 *  its start call. */
 	start(
 		source: CanarySource,
 		workerIds?: readonly string[],
-	): "started" | "busy";
+	): { status: "started"; runId: string } | { status: "busy" };
 	view(): CanaryView;
 	/** Resolves when the current run (if any) has settled; tests await it. */
 	settled(): Promise<void>;
@@ -266,10 +272,12 @@ export function canaryController(
 	const run = async (
 		source: CanarySource,
 		workers: readonly CanaryWorker[],
+		runId: string,
 	): Promise<void> => {
 		const startedAt = Date.now();
 		const results = await runCanaries(deps, workers);
 		last = {
+			runId,
 			source,
 			startedAt,
 			finishedAt: Date.now(),
@@ -287,17 +295,20 @@ export function canaryController(
 	return {
 		workers: deps.workers,
 		start(source, workerIds) {
-			if (running !== null) return "busy";
+			if (running !== null) return { status: "busy" };
 			const workers =
 				workerIds === undefined
 					? deps.workers
 					: deps.workers.filter((w) => workerIds.includes(w.id));
-			running = run(source, workers)
+			// The report carries this id, so the update script can bind the
+			// finished report to this start call (docs/specs/post-roll-canary.md).
+			const runId = randomBytes(8).toString("hex");
+			running = run(source, workers, runId)
 				.catch((err) => console.error(`canary run failed: ${errmsg(err)}`))
 				.finally(() => {
 					running = null;
 				});
-			return "started";
+			return { status: "started", runId };
 		},
 		view: () => ({ running: running !== null, last }),
 		settled: async () => {
@@ -351,10 +362,8 @@ export function canaryLastFromRecord(raw: string | null): CanaryReport | null {
 		return null;
 	}
 	if (report === null || typeof report !== "object") return null;
-	const { source, startedAt, finishedAt, ok, results } = report as Record<
-		string,
-		unknown
-	>;
+	const { source, startedAt, finishedAt, ok, results, runId } =
+		report as Record<string, unknown>;
 	if (
 		(source !== "manual" && source !== "roll") ||
 		typeof startedAt !== "number" ||
@@ -364,6 +373,9 @@ export function canaryLastFromRecord(raw: string | null): CanaryReport | null {
 		!Number.isInteger(finishedAt) ||
 		finishedAt <= 0 ||
 		typeof ok !== "boolean" ||
+		// Absent runId: a record written before OTTR-1411, still valid. Present
+		// runId must be clean, like every other field.
+		(runId !== undefined && !cleanText(runId, 64)) ||
 		!Array.isArray(results) ||
 		results.length > 200
 	)
@@ -392,7 +404,16 @@ export function canaryLastFromRecord(raw: string | null): CanaryReport | null {
 			return null;
 		clean.push({ project, worker, ok: resultOk, step, error, ms });
 	}
-	return { source, startedAt, finishedAt, ok, results: clean };
+	// The rebuild drops fields the board never wrote, so runId lands only when
+	// the record carried one.
+	return {
+		...(runId === undefined ? {} : { runId }),
+		source,
+		startedAt,
+		finishedAt,
+		ok,
+		results: clean,
+	};
 }
 
 /**

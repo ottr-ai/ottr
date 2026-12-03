@@ -128,13 +128,24 @@ turn uid cannot read its git config dir, the helper fails with
   - No classic worker pool answers 400 `the canary needs a classic worker pool`.
   - A canary run that already runs answers 409. Two overlapping calls start
     exactly one run.
-  - Else the route answers 202 `{ "started": true }` and the run continues in
-    the background.
+  - Else the route answers `202 { "started": true, "runId": <hex> }` and the
+    run continues in the background. `runId` names the run it started (8
+    random bytes hex), so the caller can bind the finished report to its call.
   - The route has the same auth as `POST /api/drain` (the session, or the
     loopback call with the board origin).
 - `GET /api/canary` answers the `CanaryView`: `{ running, last }`, where `last`
-  is the newest `CanaryReport` (`{ source, startedAt, finishedAt, ok, results }`)
-  or null. The state frame carries the same view as `canary`.
+  is the newest `CanaryReport`
+  (`{ runId, source, startedAt, finishedAt, ok, results }`) or null. The state
+  frame carries the same view as `canary`.
+- Each report carries the `runId` of the run that made it, so the update
+  script can bind the report to its roll. A server restart during an active
+  run serves the previous report from the `canary-last` record with
+  `running: false` (the record bullet below). The update script uses the
+  `runId`s to reject that stale pass: a finished report whose `runId` differs
+  from the `runId` of the started run fails the gate like any other canary
+  failure, so a restart can never approve an untested image on a stale pass.
+  Old boards answer 202 without a `runId` and keep in-memory reports only, so
+  the binding falls back to today's pass-on-`ok` behavior there.
 - The last report survives a server restart. Each finished run writes the full
   report to the record `canary-last` beside the board home, and the controller
   loads it at construction, so `GET /api/state` and `GET /api/canary` show the
@@ -297,6 +308,23 @@ clears it on the next run.
   controller over the same record dir (a restart) serves it as `last` through
   the view and the state frame, a passing run replaces it, and a record that
   fails to sanitize shows no `last`.
+- `src/canary.test.ts`: the report binds to its run. The restart sequence over
+  one record dir: a finished passing run leaves its report (with its `runId`)
+  in `canary-last`, a next run in flight, and a fresh controller over the same
+  dir (the restart) serves that stale passing report with `running: false`.
+  `start()` answers its own `runId`, and the finished report carries it. A
+  `canary-last` record without `runId` stays valid (an old record), and a
+  record with a control character in `runId` shows no `last`.
+- `src/canary.test.ts`: the lost-stream retry over the real transport (real
+  `startRun` to `serveWorker`'s `/run` to `consumeRun`, gated on the installed
+  omp): a real worker that stops mid-turn (a store lock holds the turn while
+  the server stops) fails at `dispatch`; a real stream loss on a fixed port
+  dispatches once more to a fresh worker on the same port and passes.
+- `scripts/update-image.test.ts`: a report from another run cannot pass the
+  canary. The POST answer names run-1, the finished report (a pass) names
+  run-0, and the run treats the mismatch as a failure: exit 1, the full
+  rollback of worker-a and worker-b, and a log line that names the board
+  restart during the canary.
 - `src/canary.test.ts`: the rollback notice shows each state with its reason
   without a canary record, a board canary result never removes the rollback
   record, two overlapping `POST /api/canary` calls start exactly one run, and a

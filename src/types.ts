@@ -1953,6 +1953,11 @@ export interface CanaryReport {
 	finishedAt: number;
 	ok: boolean;
 	results: CanaryResult[];
+	/** The id of the run that made this report (8 random bytes hex). The update
+	 *  script binds the report to its roll with it: a report from another run
+	 *  (a board restart served the `canary-last` record) cannot pass. Absent on
+	 *  records written before OTTR-1411, so old records stay valid. */
+	runId?: string;
 }
 
 /** The canary state the board serves (GET /api/canary and the state frame). */

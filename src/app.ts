@@ -17058,8 +17058,9 @@ export async function createApp(deps: AppDeps) {
 			if (unknown !== undefined)
 				return json({ error: `unknown worker ${unknown}` }, 400);
 		}
-		return canary.start(source, workers) === "started"
-			? json({ started: true }, 202)
+		const started = canary.start(source, workers);
+		return started.status === "started"
+			? json({ started: true, runId: started.runId }, 202)
 			: json({ error: "a canary run is already running" }, 409);
 	}
 

@@ -198,6 +198,13 @@ interface FakeOptions {
 	 *  with a passed or failed report, a number is the HTTP status the POST prints,
 	 *  and "!fail" makes the exec exit 1. Unset = "pass". */
 	canary?: "pass" | "fail" | "!fail" | number;
+	/** The runId the fake POST answer carries (`{"started":true,"runId":...}`);
+	 *  unset = "run-1". */
+	canaryRunId?: string;
+	/** The runId the fake GET report carries; unset = `canaryRunId`. A value
+	 *  other than `canaryRunId` models a board that restarted during the canary:
+	 *  the GET serves the previous run's report from canary-last. */
+	canaryReportRunId?: string;
 	/** The board's GET /api/canary answers, in order; the last one repeats. Without
 	 *  them the poll reads the finished report `canary` names. "!fail" makes the
 	 *  exec exit 1. */
@@ -699,11 +706,14 @@ function dlistExec(a: PollAnswers, n: PollCounters): ExecResult {
 	return { code: 0, out: `${b}\n` };
 }
 
-/** A finished canary report as GET /api/canary serves it: a pass, or a `store` fault on worker-a. */
-function canaryDone(ok: boolean): string {
+/** A finished canary report as GET /api/canary serves it: a pass, or a `store` fault on
+ *  worker-a. Since OTTR-1411 each report names its run; the default here is the run the
+ *  fake POST starts. */
+function canaryDone(ok: boolean, runId = "run-1"): string {
 	return JSON.stringify({
 		running: false,
 		last: {
+			runId,
 			source: "roll",
 			startedAt: 1,
 			finishedAt: 2,
@@ -741,10 +751,22 @@ function canaryExec(
 	if (f.canary) {
 		if (outcome === "!fail")
 			return { code: 1, out: "TypeError: fetch failed\n" };
-		return { code: 0, out: `${typeof outcome === "number" ? outcome : 202}\n` };
+		// The real POST answer prints the status and the JSON body on one line;
+		// a scripted failure status prints bare, like the old boards did.
+		const status = typeof outcome === "number" ? outcome : 202;
+		const body =
+			status === 202
+				? JSON.stringify({ started: true, runId: o.canaryRunId ?? "run-1" })
+				: "";
+		return { code: 0, out: `${status}${body === "" ? "" : ` ${body}`}\n` };
 	}
 	if (!f.canaryGet) return null;
-	const gets = o.canaryGets ?? [canaryDone(outcome !== "fail")];
+	const gets = o.canaryGets ?? [
+		canaryDone(
+			outcome !== "fail",
+			o.canaryReportRunId ?? o.canaryRunId ?? "run-1",
+		),
+	];
 	const b = gets[Math.min(n.canaryGet++, gets.length - 1)]!;
 	return b === "!fail"
 		? { code: 1, out: "HTTP 500\n" }
@@ -3524,6 +3546,47 @@ describe("rolling restart", () => {
 		expect(log).not.toContain("the stack runs main at");
 	}, 60_000);
 
+	test("a report from another run cannot pass the canary", async () => {
+		const { main, ci } = checkout();
+		bump(ci, "1.1.0");
+		// The board restarted during the canary: the POST started run-1, but the
+		// GET serves the previous run's passing report (runId run-0) from
+		// canary-last with running false. The stale pass must roll back like a
+		// failed report (docs/specs/post-roll-canary.md).
+		const f = fakes({
+			newImage: true,
+			running: RUNNING3,
+			gets: [st(0, 0)],
+			canary: "pass",
+			canaryReportRunId: "run-0",
+		});
+		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
+		expect(f.calls).toEqual([
+			...IDLE_ROLL,
+			CANARY,
+			HOLD,
+			HOLD,
+			CANARY_GET,
+			ROLLBACK_RECORD(clockAfter(f), "running", "the canary failed"),
+			...ROLLBACK_SVC("worker-a"),
+			HEALTH,
+			...ROLLBACK_SVC("worker-b"),
+			HEALTH,
+			ROLLBACK_RECORD(clockAfter(f), "done", "the canary failed"),
+			FREE,
+			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
+			RMI_PREVIOUS_SVC("worker-b"),
+		]);
+		const log = f.logs.join("\n");
+		expect(log).toContain(
+			"the canary report names run run-0, not this roll's run run-1: the board restarted during the canary",
+		);
+		expect(log).toContain(
+			"stopped: the canary failed: the rolled workers run their previous image again, and the server does not roll",
+		);
+	}, 60_000);
+
 	test("a passed canary ends the holds after its last poll, and then the server step runs", async () => {
 		const { main, ci } = checkout();
 		bump(ci, "1.1.0");
@@ -3760,8 +3823,9 @@ describe("rolling restart", () => {
 			});
 			return Response.json({ started: true }, { status: 202 });
 		});
-		// The POST prints the status and exits 0, so the run reads 202 or 404.
-		expect(started).toEqual({ code: 0, out: "202" });
+		// The POST prints the status and the body on one line and exits 0, so the
+		// run reads the status token and (on 202) the run's runId.
+		expect(started).toEqual({ code: 0, out: '202 {"started":true}' });
 		expect(seen[0]!.line).toMatch(
 			/^POST \/api\/canary http:\/\/127\.0\.0\.1:\d+$/,
 		);

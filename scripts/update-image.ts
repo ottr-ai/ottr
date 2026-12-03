@@ -106,14 +106,15 @@ const probeRunner = (url: string): string =>
 	`const r = await fetch(${JSON.stringify(`${url}/healthz`)});` +
 	"if (!r.ok) { console.log('HTTP ' + r.status); process.exit(1); }";
 // Starts the post-roll canary on the rolled workers (POST /api/canary), with the same
-// origin and double-encoded body as holdTurns. It prints the HTTP status and exits 0:
-// 202 starts the run, and a board older than the canary route answers 404.
+// origin and double-encoded body as holdTurns. It prints the HTTP status and the body
+// on one line, so runCanary can read the run's runId from the answer: 202 starts the
+// run, and a board older than the canary route answers 404.
 const startCanary = (workers: string[]): string => {
 	const body = JSON.stringify(JSON.stringify({ workers, source: "roll" }));
 	return (
 		"const u = 'http://127.0.0.1:' + process.env.PORT;" +
 		`const r = await fetch(u + '/api/canary', { method: 'POST', headers: { origin: u, 'content-type': 'application/json' }, body: ${body} });` +
-		"console.log(r.status);"
+		"console.log(r.status + ' ' + await r.text());"
 	);
 };
 // The canary state (GET /api/canary, a CanaryView): a GET needs no origin.
@@ -1958,7 +1959,25 @@ async function runCanary(
 		return { verdict: "fail", why };
 	};
 	const started = await exec(startCanary(workers));
-	const status = lastLine(started.out);
+	// The answer prints "<status> <body>" (a failed fetch prints only its error
+	// text, and an old board a bare status): the status stays the first token.
+	const m = /^(\d+) (.*)$/.exec(lastLine(started.out));
+	const status = m?.[1] ?? lastLine(started.out);
+	// The 202 body names the run the board started (src/app.ts); the script
+	// binds the finished report to it (canaryVerdict). No parseable body, or an
+	// old board without runId: undefined keeps today's pass-on-ok behavior.
+	let startedRunId: string | undefined;
+	if (m !== null) {
+		try {
+			const v: unknown = JSON.parse(m[2] ?? "");
+			if (typeof v === "object" && v !== null && "runId" in v) {
+				const id: unknown = v.runId;
+				if (typeof id === "string") startedRunId = id;
+			}
+		} catch {
+			// No JSON body on the answer (a 404 page, an error text).
+		}
+	}
 	if (started.code === 0 && status === "404") {
 		d.log("the board has no canary route: the canary is skipped");
 		return { verdict: "skip" };
@@ -1973,7 +1992,7 @@ async function runCanary(
 		if (view === null)
 			return fail(`the canary state cannot be read: ${lastLine(r.out)}`);
 		if (view.running !== true)
-			return canaryVerdict(d, view.last)
+			return canaryVerdict(d, view.last, startedRunId)
 				? { verdict: "pass" }
 				: { verdict: "fail", why: "the canary failed" };
 		if (d.now() - since >= CANARY_LIMIT_MS)
@@ -1994,16 +2013,31 @@ function canaryView(r: { code: number; out: string }): CanaryView | null {
 	}
 }
 
-/** Whether a finished canary report passed; it logs the report and each failed result. */
-function canaryVerdict(d: Deps, last: CanaryView["last"]): boolean {
+/** Whether a finished canary report passed; it logs the report and each failed result.
+ *  A pass also needs the report to name this roll's run: a board restart during the
+ *  canary serves the previous run's passing report from canary-last, and that stale
+ *  pass must fail like any other (docs/specs/post-roll-canary.md). */
+function canaryVerdict(
+	d: Deps,
+	last: CanaryView["last"],
+	startedRunId: string | undefined,
+): boolean {
 	d.log(`canary report: ${JSON.stringify(last)}`);
-	if (last?.ok === true) return true;
-	for (const r of last?.results ?? [])
-		if (r.ok !== true)
-			d.log(
-				`canary turn failed for ${r.project} on ${r.worker} at step ${r.step}: ${r.error}`,
-			);
-	return false;
+	if (last?.ok !== true) {
+		for (const r of last?.results ?? [])
+			if (r.ok !== true)
+				d.log(
+					`canary turn failed for ${r.project} on ${r.worker} at step ${r.step}: ${r.error}`,
+				);
+		return false;
+	}
+	if (startedRunId !== undefined && last.runId !== startedRunId) {
+		d.log(
+			`the canary report names run ${last.runId ?? "none"}, not this roll's run ${startedRunId}: the board restarted during the canary`,
+		);
+		return false;
+	}
+	return true;
 }
 
 /**
