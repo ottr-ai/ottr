@@ -5100,6 +5100,9 @@ describe("classify gate slot wait", () => {
 			stage: "in_progress",
 			state: "needs_you",
 			needsReason: "which shape do you want?",
+			// Main's resume-waits marker rides the receipt park (docs/specs/
+			// resume-waits.md); the gate-slot rule leaves the park untouched.
+			resumeWaitOrigin: true,
 		});
 	});
 
