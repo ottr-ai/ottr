@@ -2803,7 +2803,15 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			join(cardDir, "CHERRY_PICK_HEAD"),
 			join(cardDir, "AUTO_MERGE"),
 		];
-		for (const f2 of state) expect(existsSync(f2)).toBe(true);
+		if (process.getuid?.() === 0) {
+			// Root ignores the closed dirs' mode bits: git's own sequencer
+			// cleanup removes the state files (what root really does).
+			for (const f2 of state) expect(existsSync(f2)).toBe(false);
+		} else {
+			// A real turn uid cannot write through the closed dirs: the
+			// sequencer's cleanup fails and the state files stay.
+			for (const f2 of state) expect(existsSync(f2)).toBe(true);
+		}
 		for (const f2 of state)
 			expect(Bun.spawnSync(["rm", "-f", f2], { cwd: f.wt }).exitCode).toBe(0);
 		expect(existsSync(join(f.gitDir, "packed-refs.lock"))).toBe(false);
@@ -2999,12 +3007,13 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			for (const name of ["CHERRY_PICK_HEAD", "AUTO_MERGE"]) {
 				const state = join(cardDir, name);
 				expect(existsSync(state)).toBe(true);
-				const rm = turnGit(ids, f.wt, "rm", "-f", state);
+				// Plain rm through asTurn: the state file is gitdir
+				// metadata, outside the working tree, which `git rm`
+				// refuses to touch.
+				const rm = asTurn(ids, f.wt, ["rm", "-f", state]);
 				expect(rm.exitCode).toBe(0);
 			}
 			const merge = turnGit(ids, f.wt, "merge", "--no-edit", "main");
-			if (merge.exitCode !== 0)
-				console.log("DEBUG rootmerge state:", readdirSync(cardDir).join(","));
 			expect(merge.exitCode).toBe(0);
 			expect(merge.stderr).not.toContain("fatal");
 			expect(existsSync(join(cardDir, "MERGE_HEAD"))).toBe(false);
