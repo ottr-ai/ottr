@@ -39,6 +39,7 @@ import {
 	closeProjectDir,
 	ensureForkCapacity,
 	ensureLayerCopy,
+	ensureNoAutoPackRefs,
 	ensureProjectIdentity,
 	ensureTurnStoreAccess,
 	ensureWorktreesParent,
@@ -2930,6 +2931,27 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 `);
 	});
 
+	test("ensureNoAutoPackRefs writes the no-packing defaults once", () => {
+		// Send-back blocker 13's class: the root-only config assertion was
+		// never executed on a root host and drifted from the real output.
+		// The defaults are asserted here on every host instead: exactly the
+		// three keys, once each, and a second call appends nothing.
+		const fresh = join(freshDir("packed-config"), ".git");
+		mkdirSync(fresh);
+		const fd = openPinned(fresh);
+		try {
+			ensureNoAutoPackRefs(fd);
+			ensureNoAutoPackRefs(fd);
+		} finally {
+			closeSync(fd);
+		}
+		const config = readFileSync(join(fresh, "config"), "utf8");
+		expect(config.match(/\[gc\]/g)).toHaveLength(1);
+		expect(config.match(/packRefs = false/g)).toHaveLength(1);
+		expect(config.match(/enabled = false/g)).toHaveLength(1);
+		expect(config.match(/auto = false/g)).toHaveLength(1);
+	});
+
 	test("a planted FIFO in the legacy dir is removed without blocking", () => {
 		// Send-back blocker 11: a real second uid planted a FIFO in the
 		// legacy root:turn-gid dir and the migration blocked forever on the
@@ -3241,12 +3263,13 @@ try {
 			expect(config).toContain("packRefs = false");
 			expect(config).toContain("enabled = false");
 			protectMainCheckout(main, ids);
-			// Idempotent: the config keys are not appended twice.
-			expect(
-				readFileSync(join(f.gitDir, "config"), "utf8").match(
-					/packRefs = false/g,
-				),
-			).toHaveLength(2);
+			// Idempotent: the config keys are not appended twice — exactly
+			// one [gc] section and one of each written key.
+			const configAfter = readFileSync(join(f.gitDir, "config"), "utf8");
+			expect(configAfter.match(/\[gc\]/g)).toHaveLength(1);
+			expect(configAfter.match(/packRefs = false/g)).toHaveLength(1);
+			expect(configAfter.match(/enabled = false/g)).toHaveLength(1);
+			expect(configAfter.match(/auto = false/g)).toHaveLength(1);
 
 			const script = helperCommitScript(f.wt);
 			for (const run of [1, 2]) {

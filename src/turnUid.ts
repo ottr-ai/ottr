@@ -891,7 +891,7 @@ function protectPinned(
  * `packed-refs.lock` and kills the command. Server git paths never pack
  * refs. A config that already names a written key stays as it is.
  */
-function ensureNoAutoPackRefs(gitFd: number): void {
+export function ensureNoAutoPackRefs(gitFd: number): void {
 	const via = `/proc/self/fd/${gitFd}/config`;
 	let fd: number;
 	try {
