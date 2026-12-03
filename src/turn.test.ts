@@ -39560,7 +39560,327 @@ describe("work turn main guard (own project)", () => {
 		expect(await store.getMainHoldTip()).toBe(strayTip);
 	});
 
-	// OTTR-1375: the hold ask names the merge card whose turn ran in the guard
+	// OTTR-1375 send-back: the opposite settle order. The merge agent advances
+	// main and holds its report open; the work turn runs and settles first. The
+	// settle must defer the latch to the in-flight merge — latching it would
+	// refuse the merge's own push with no release. The merge then lands, writes
+	// the receipt, and a following merge starts.
+	test("a work settle defers the latch to an in-flight merge and the merge lands", async () => {
+		const g = await guardRepoWithOrigin();
+		const { store, run } = g;
+		run(["checkout", "-q", "-b", "ott/m"]);
+		writeFileSync(join(store.path, "m.txt"), "merge work\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "merge work"]);
+		const mergeTip = run(["rev-parse", "ott/m"]);
+		run(["checkout", "-q", "main"]);
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+		});
+		const merger = await store.createTask("merge other work");
+		await store.updateTask(merger.id, {
+			stage: "merging",
+			branch: "ott/m",
+			worktree: "wt-m",
+			mainBase: g.base,
+		});
+		const record = baseRecord();
+		const workEntered = Promise.withResolvers<void>();
+		const mergeStarted = Promise.withResolvers<void>();
+		const mergeRelease = Promise.withResolvers<void>();
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				serverMergePush: realServerMergePush,
+				worktreeLinked: async () => false,
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					if (record.runs.length === 1) {
+						// The work run waits until the merge agent has moved main,
+						// then settles while the merge turn is still open.
+						workEntered.resolve();
+						await mergeStarted.promise;
+						return {
+							pid: 4243,
+							done: Promise.resolve(
+								runResult({
+									outcome: {
+										status: "answered",
+										summary: "did it",
+									} satisfies Outcome,
+								}),
+							),
+							kill: async () => {},
+						};
+					}
+					// The merge agent fast-forwards main itself and holds its
+					// integrated report until the work turn has settled. The handle
+					// returns at once (the run is open in the loop's running map);
+					// only `done` waits, the way a real run stays open while it works.
+					run(["update-ref", "refs/heads/main", mergeTip]);
+					const m = Bun.spawnSync(
+						["git", "rev-parse", "--verify", "-q", "refs/heads/ott/m"],
+						{
+							cwd: store.path,
+							stdout: "pipe",
+							stderr: "pipe",
+							env: fixtureGitEnv(),
+						},
+					);
+					if (m.exitCode === 0) run(["branch", "-D", "ott/m"]);
+					mergeStarted.resolve();
+					return {
+						pid: 4242,
+						done: (async () => {
+							await mergeRelease.promise;
+							return runResult({
+								outcome: {
+									status: "integrated",
+									summary: "landed",
+								} satisfies Outcome,
+							});
+						})(),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		const workDone = loop.runTurn(store.name, task.id);
+		await workEntered.promise;
+		const mergeDone = loop.runTurn(store.name, merger.id);
+		await mergeStarted.promise;
+		await workDone;
+		await flushPromises();
+		// The work settle deferred the latch to the in-flight merge: the card
+		// parks with the in-flight question and no project hold stands.
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain(`card ${merger.id}`);
+		expect(after.needsReason).toContain("still running");
+		expect(await store.getMainHoldTip()).toBeNull();
+		// The merge settles: the push proceeds and records the receipt.
+		mergeRelease.resolve();
+		await mergeDone;
+		await flushPromises();
+		const merged = (await store.getTask(merger.id))!;
+		expect(merged.stage).toBe("done");
+		expect(await store.getMainReceipt()).toMatchObject({
+			tip: mergeTip,
+			branch: "main",
+		});
+		expect(await store.getMainHoldTip()).toBeNull();
+		// A following merge of the project starts and lands.
+		const third = await store.createTask("merge third work");
+		await store.updateTask(third.id, {
+			stage: "merging",
+			branch: "ott/y",
+			worktree: "wt-y",
+			mainBase: g.base,
+		});
+		await loop.runTurn(store.name, third.id);
+		await flushPromises();
+		const done3 = (await store.getTask(third.id))!;
+		expect(done3.stage).toBe("done");
+	});
+
+	// OTTR-1375 send-back: a merge settle whose run started before the operator
+	// accepted never overwrites that acceptance with its older operation result;
+	// a settle whose run started after the acceptance supersedes it.
+	test("a delayed merge settle keeps a newer operator receipt", async () => {
+		const { store, run } = await guardRepo();
+		run(["checkout", "-q", "-b", "landed"]);
+		writeFileSync(join(store.path, "landed.txt"), "landed\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "landed work"]);
+		const landedTip = run(["rev-parse", "landed"]);
+		run(["checkout", "-q", "main"]);
+		run(["merge", "-q", "--ff-only", "landed"]);
+		// The operator accepted a foreign tip after this merge's run began: the
+		// forced clock order is the acceptance one minute ahead of the dispatch.
+		const operatorTip = "f".repeat(40);
+		await store.setMainReceipt(
+			operatorTip,
+			"main",
+			Date.now() + 60_000,
+			"operator",
+		);
+		const merger = await store.createTask("merge other work");
+		await store.updateTask(merger.id, {
+			stage: "merging",
+			branch: "ott/y",
+			worktree: "wt-y",
+			mainBase: run(["rev-parse", "main"]),
+		});
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const record = baseRecord();
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				serverMergePush: async (
+					_mainPath: string,
+					_wt: string,
+					_target: string,
+					_taskBranch: string,
+					_leaseTip?: string | null,
+					_originUrl?: string | null,
+					_ff?: boolean,
+					onTargetUpdate?: (tip: string) => void,
+				) => {
+					onTargetUpdate?.(landedTip);
+					return { status: "pushed" as const, output: "" };
+				},
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "landed",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		await loop.runTurn(store.name, merger.id);
+		await flushPromises();
+		// The settle recorded nothing over the acceptance: the receipt stays the
+		// operator's, so the accepted commit keeps its exemption.
+		expect(await store.getMainReceipt()).toEqual({
+			tip: operatorTip,
+			branch: "main",
+			by: "operator",
+			at: expect.any(Number),
+		});
+	});
+
+	test("a merge settle after the acceptance supersedes the operator receipt", async () => {
+		const { store, run } = await guardRepo();
+		run(["checkout", "-q", "-b", "landed"]);
+		writeFileSync(join(store.path, "landed.txt"), "landed\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "landed work"]);
+		const landedTip = run(["rev-parse", "landed"]);
+		run(["checkout", "-q", "main"]);
+		run(["merge", "-q", "--ff-only", "landed"]);
+		// The acceptance predates the merge's run: the settle's newer operation wins.
+		await store.setMainReceipt(
+			"f".repeat(40),
+			"main",
+			Date.now() - 60_000,
+			"operator",
+		);
+		const merger = await store.createTask("merge other work");
+		await store.updateTask(merger.id, {
+			stage: "merging",
+			branch: "ott/y",
+			worktree: "wt-y",
+			mainBase: run(["rev-parse", "main"]),
+		});
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const record = baseRecord();
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				serverMergePush: async (
+					_mainPath: string,
+					_wt: string,
+					_target: string,
+					_taskBranch: string,
+					_leaseTip?: string | null,
+					_originUrl?: string | null,
+					_ff?: boolean,
+					onTargetUpdate?: (tip: string) => void,
+				) => {
+					onTargetUpdate?.(landedTip);
+					return { status: "pushed" as const, output: "" };
+				},
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "landed",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		await loop.runTurn(store.name, merger.id);
+		await flushPromises();
+		expect(await store.getMainReceipt()).toMatchObject({
+			tip: landedTip,
+			branch: "main",
+		});
+	});
+
+	// OTTR-1375 send-back: a re-latch keeps the standing record's mover
+	// attribution — the dispatch re-latch and the settle re-latch alike.
+	test("a re-latch keeps the standing record's mover attribution", async () => {
+		const { store, run } = await guardRepo();
+		// Two stray commits: the latch names the first, the work turn moves main
+		// to the second while the turn starts under the hold.
+		run(["checkout", "-q", "-b", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "one\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray one"]);
+		const strayOne = run(["rev-parse", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "two\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray two"]);
+		const strayTwo = run(["rev-parse", "stray"]);
+		run(["checkout", "-q", "main"]);
+		run(["update-ref", "refs/heads/main", strayOne]);
+		await store.setMainHoldTip(strayOne, Date.now(), "t-9");
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+		});
+		const record = baseRecord();
+		const loop = holdFollowUps(
+			new Map([[store.name, fakeProject(store)]]),
+			fakeOps(record, {
+				...realReads(),
+				...movingRun(record, run, strayTwo),
+			}),
+		);
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+		// Both latches (the dispatch's and the settle's) carry the mover card.
+		const hold = await store.getMainHold();
+		expect(hold?.tip).toBe(strayTwo);
+		expect(hold?.by).toBe("t-9");
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("from the latched unresolved tip");
+	});
+
+	// OTTR-1375 send-back: the hold ask names the merge card whose turn ran in the guard
 	// window, and the held merges' ask carries the same name.
 	test("the hold ask names the merge card whose turn ran in the window", async () => {
 		const { store, run, base } = await guardRepo();

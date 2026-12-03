@@ -778,9 +778,23 @@ function mainHeldAsk(
 	return `${MAIN_ASK_PREFIX}${tip.slice(0, 7)}, which is not on the card branch ${named}${by}. The board holds merges until main is resolved: check the commit, reset the main checkout back to a commit you trust, and reply to resume this card. Or accept the tip with the board's "Trust this tip" action.`;
 }
 
+/** OTTR-1375 send-back: the question when the window's mover is a merge turn
+ * still in flight. The tip may be that merge's own agent-side fast-forward, so
+ * the settle defers the latch the way the cross-project checkout guard skips a
+ * mid-flight merge: park with the question, no project hold — the merge's own
+ * settle then explains the tip (its landed receipt) or the next settle latches it. */
+function mainMergeInFlightAsk(
+	tip: string,
+	branch: string | null,
+	mover: string,
+): string {
+	const named = branch === null || branch === "" ? "none" : branch;
+	return `${MAIN_ASK_PREFIX}${tip.slice(0, 7)}, which is not on the card branch ${named}. A merge turn of card ${mover} is still running; its settle may explain this tip. The board parked this card without holding merges: reply to resume this card, or check the merge's outcome first.`;
+}
+
 /** OTTR-1226: the question when a turn that started at the latched unresolved tip
- * moved main during the turn. The latched tip is no trusted restore base, so the board
- * never resets back to it: the new tip is re-latched and the user resolves main. */
+ * moved main during the turn. The latched tip is no trusted restore base, so the
+ * board never resets back to it: the new tip is re-latched and the user resolves main. */
 function mainMovedUnderHoldAsk(
 	tip: string,
 	branch: string | null,
@@ -2244,10 +2258,10 @@ function pickLeadMatch(
 const CHECK_MAX_TIME = "1800";
 const CHECK_LIMIT_MS = 30 * 60 * 1000;
 
-/** OTTR-1375: the card whose merge turn ran inside this turn's guard window — the
- * agent of such a turn may have moved main per its project's AGENTS.md, so the
- * latch ask names it. Null when no merge turn's window overlaps. The latest
- * started overlapping merge turn wins. */
+/** OTTR-1375: the merge turn that ran inside this turn's guard window — the agent
+ * of such a turn may have moved main per its project's AGENTS.md, so the latch
+ * ask names its card. The latest started overlapping merge turn wins. Null when
+ * no merge turn's window overlaps. */
 async function mergeMoverInWindow(st: TurnSettle): Promise<string | null> {
 	const start = st.dispatch.runStartedAt;
 	let mover: string | null = null;
@@ -5023,7 +5037,9 @@ export function createTurnLoop(
 						if (
 							await receiptCoversTip(ops, e.path, claimBranch, tip, receipt)
 						) {
-							await store.clearMainHoldTip();
+							// Send-back: the clear is compare-and-clear — a settle that
+							// re-latched another commit first keeps its hold.
+							await store.clearMainHoldIfTip(tip);
 						} else if (
 							tip === latched ||
 							(await ops
@@ -5034,7 +5050,7 @@ export function createTurnLoop(
 							mainHoldReason = mainHeldAsk(tip, pre.branch, hold?.by ?? null);
 							mainHoldBase = pre.mainBase;
 						} else {
-							await store.clearMainHoldTip();
+							await store.clearMainHoldIfTip(latched);
 						}
 					}
 					if (mainHoldReason === null && pre.mainBase !== null) {
@@ -7528,9 +7544,14 @@ export function createTurnLoop(
 						.catch(() => false))
 				) {
 					underHold = true;
-					await store.setMainHoldTip(live, Date.now());
+					// Send-back: re-latching the live tip keeps the record's mover
+					// attribution — a bare write would erase the card the hold names.
+					const hold = await store.getMainHold();
+					await store.setMainHoldTip(live, Date.now(), hold?.by);
 				} else {
-					await store.clearMainHoldTip();
+					// Send-back: compare-and-clear — a settle that re-latched another
+					// commit first keeps its hold.
+					await store.clearMainHoldIfTip(latched);
 				}
 			}
 			if (live !== null && !underHold) {
@@ -8697,22 +8718,40 @@ export function createTurnLoop(
 				// the board's own machinery landed (or the operator accepted) — the
 				// hold lifts and this push proceeds.
 				const receipt = await st.store.getMainReceipt().catch(() => null);
-				if (await receiptCoversTip(ops, st.e.path, short, tip, receipt))
-					await st.store.clearMainHoldTip();
-				else if (
+				if (await receiptCoversTip(ops, st.e.path, short, tip, receipt)) {
+					// Send-back: compare-and-clear — a settle that re-latched another
+					// commit first keeps its hold.
+					await st.store.clearMainHoldIfTip(tip);
+				} else if (
 					tip === latched ||
 					(await ops
 						.targetContains(st.e.path, latched, `refs/heads/${short}`)
 						.catch(() => false))
 				) {
-					const hold = await st.store.getMainHold();
+					// Send-back: the opposite settle order — a work settle can latch
+					// this integrated merge's own tip before the merge settles.
+					// Refusing then deadlocks: the push never runs, so no receipt
+					// ever lands and nothing releases the hold. When the latched tip
+					// is exactly this merge's integration head, the merge is the
+					// legitimate publisher: land it and record the receipt. A tip
+					// past the head is still the unexplained advance and refuses.
+					const head =
+						(await ops
+							.integrationHead?.(st.loc.wt, st.task.branch ?? "")
+							.catch(() => null)) ?? null;
+					if (latched !== head) {
+						const hold = await st.store.getMainHold();
+						await st.log(
+							`! ${mainHeldAsk(latched, st.task.branch, hold?.by ?? null)}`,
+						);
+						return {
+							status: "failed" as const,
+							error: `main sits at or beyond the latched unresolved tip ${latched.slice(0, 7)}; resolve main before this merge can push`,
+						};
+					}
 					await st.log(
-						`! ${mainHeldAsk(latched, st.task.branch, hold?.by ?? null)}`,
+						`- the latched tip ${latched.slice(0, 7)} is this merge's own integration head; the push lands it and the settle records the receipt`,
 					);
-					return {
-						status: "failed" as const,
-						error: `main sits at or beyond the latched unresolved tip ${latched.slice(0, 7)}; resolve main before this merge can push`,
-					};
 				}
 			}
 		}
@@ -10633,14 +10672,45 @@ export function createTurnLoop(
 	/** Preserve the operation's result across a restart without adopting a later
 	 * ref value from a concurrent work turn or a foreign detached checkout.
 	 * OTTR-1375: the receipt rides the same persist, so the guard's exemption
-	 * survives a restart like the card's base row does. */
+	 * survives a restart like the card's base row does. Send-back: an operation
+	 * that started before the operator accepted never clobbers that acceptance
+	 * with its older result — a delayed settle must not revoke newer trust. */
 	async function recordMainBase(st: TurnSettle): Promise<void> {
 		if (st.kind === "merge" && st.mainTip !== null) {
 			await st.store.updateTask(st.id, { mainBase: st.mainTip });
 			const branch = localTargetBranch(st.header.target);
-			if (branch !== null)
-				await st.store.setMainReceipt(st.mainTip, branch, Date.now());
+			if (branch !== null) {
+				const standing = await st.store.getMainReceipt().catch(() => null);
+				const acceptedLater =
+					standing?.by === "operator" && standing.at > st.dispatch.runStartedAt;
+				if (!acceptedLater)
+					await st.store.setMainReceipt(st.mainTip, branch, Date.now());
+			}
 		}
+	}
+
+	/** OTTR-1375 send-back: the card whose merge turn's agent run is still open
+	 * in the running map and overlaps this guard window. Such an agent may still
+	 * be fast-forwarding main itself, so latching its tip now would refuse that
+	 * merge's own push with no release. A merge whose run has closed — a settle
+	 * in recovery, merge gates, or a rebase — no longer explains a new tip: the
+	 * settle latches it. Null when no merge run is open in the window. */
+	async function mergeRunOpenInWindow(st: TurnSettle): Promise<string | null> {
+		const prefix = `${st.name}/`;
+		for (const key of running.keys()) {
+			if (!key.startsWith(prefix)) continue;
+			const taskId = key.slice(prefix.length);
+			const turns = await st.store.listTurns(taskId);
+			const latest = turns.at(-1);
+			if (
+				latest !== undefined &&
+				latest.kind === "merge" &&
+				latest.endedAt === null &&
+				latest.startedAt <= st.now
+			)
+				return taskId;
+		}
+		return null;
 	}
 
 	/** The main guard restores an on-card move or holds an unexplained move.
@@ -10669,11 +10739,15 @@ export function createTurnLoop(
 		// OTTR-1226 send-back 5: when the turn started while the hold latched the live
 		// tip (or its descendant), the comparison base may be stale relative to the
 		// violation — restore nothing. Re-latch the turn's own tip (change detection
-		// stays intact) and park with the hold question.
+		// stays intact) and park with the hold question. Send-back: the re-latch
+		// keeps the record's mover attribution (the window scan first, the prior
+		// record's card when no merge ran in this window).
 		if (st.mx.mainStartUnderHold) {
-			const prior = await st.store.getMainHoldTip().catch(() => null);
-			await st.store.setMainHoldTip(move.tip, Date.now());
-			return mainMovedUnderHoldAsk(move.tip, cardBranch, prior ?? base);
+			const prior = await st.store.getMainHold().catch(() => null);
+			const scan = await mergeMoverInWindow(st);
+			const mover = scan ?? prior?.by ?? undefined;
+			await st.store.setMainHoldTip(move.tip, Date.now(), mover);
+			return mainMovedUnderHoldAsk(move.tip, cardBranch, prior?.tip ?? base);
 		}
 		if (move.kind === "card") {
 			const reset = await ops
@@ -10685,10 +10759,31 @@ export function createTurnLoop(
 				);
 				return null;
 			}
-			await st.store.setMainHoldTip(move.tip, Date.now());
+			// Send-back: overwriting a standing latch keeps its mover attribution.
+			const prior = await st.store.getMainHold().catch(() => null);
+			await st.store.setMainHoldTip(move.tip, Date.now(), prior?.by);
 			return mainResetRefusedAsk(move.tip, cardBranch, base);
 		}
-		const mover = await mergeMoverInWindow(st);
+		const scan = await mergeMoverInWindow(st);
+		// OTTR-1375 send-back: when a merge turn's agent run is still open in this
+		// window, the tip may be that merge's own agent-side fast-forward, and
+		// latching it now would refuse the merge's own push — a deadlock with no
+		// release. Defer the latch: park with the question, no project hold. The
+		// merge's own settle lands the receipt, or the next settle latches the tip
+		// (a merge past its run — recovery, gates, rebase — no longer explains it).
+		const openMover = await mergeRunOpenInWindow(st);
+		if (openMover !== null) {
+			await st.log(
+				`! main moved during the work turn to ${move.tip.slice(0, 7)} (on ${cardBranch ?? "the card branch"}); a merge turn of card ${openMover} is still running, so the settle defers the hold to its outcome`,
+			);
+			return mainMergeInFlightAsk(move.tip, cardBranch, openMover);
+		}
+		// Send-back: a latch that already stood keeps its attribution when this
+		// settle's scan finds no better mover.
+		const priorBy = scan
+			? undefined
+			: (await st.store.getMainHold().catch(() => null))?.by;
+		const mover = scan ?? priorBy;
 		await st.store.setMainHoldTip(move.tip, Date.now(), mover ?? undefined);
 		return mainMovedAsk(move.tip, cardBranch, base, mover);
 	}

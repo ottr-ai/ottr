@@ -3767,6 +3767,39 @@ export class ProjectStore {
 		return (await this.getMainHold())?.tip ?? null;
 	}
 
+	/** The latch row's parsed record; the shared read behind getMainHold and the
+	 * guarded clears. Null while no latch stands. */
+	private async readMainHoldRow(): Promise<{
+		tip: string;
+		at: number;
+		by?: string;
+	} | null> {
+		const row = await this.db
+			.query<{ value: string }, []>(
+				"SELECT value FROM settings WHERE key = 'main-hold'",
+			)
+			.get();
+		if (row === null) return null;
+		const parsed: unknown = JSON.parse(row.value);
+		if (typeof parsed === "string" && parsed !== "")
+			return { tip: parsed, at: 0 };
+		if (
+			typeof parsed === "object" &&
+			parsed !== null &&
+			"tip" in parsed &&
+			typeof parsed.tip === "string" &&
+			parsed.tip !== ""
+		) {
+			const r = parsed as { tip: string; at?: unknown; by?: unknown };
+			return {
+				tip: r.tip,
+				at: typeof r.at === "number" ? r.at : 0,
+				...(typeof r.by === "string" && r.by !== "" ? { by: r.by } : {}),
+			};
+		}
+		return null;
+	}
+
 	/** OTTR-1375: the full latch record the asks read. `by` names the card whose
 	 * merge turn the board blames for the move, when it knows one. */
 	async getMainHold(): Promise<{
@@ -3775,30 +3808,7 @@ export class ProjectStore {
 		by?: string;
 	} | null> {
 		return this.queue.run(async () => {
-			const row = await this.db
-				.query<{ value: string }, []>(
-					"SELECT value FROM settings WHERE key = 'main-hold'",
-				)
-				.get();
-			if (row === null) return null;
-			const parsed: unknown = JSON.parse(row.value);
-			if (typeof parsed === "string" && parsed !== "")
-				return { tip: parsed, at: 0 };
-			if (
-				typeof parsed === "object" &&
-				parsed !== null &&
-				"tip" in parsed &&
-				typeof parsed.tip === "string" &&
-				parsed.tip !== ""
-			) {
-				const r = parsed as { tip: string; at?: unknown; by?: unknown };
-				return {
-					tip: r.tip,
-					at: typeof r.at === "number" ? r.at : 0,
-					...(typeof r.by === "string" && r.by !== "" ? { by: r.by } : {}),
-				};
-			}
-			return null;
+			return await this.readMainHoldRow();
 		});
 	}
 
@@ -3817,6 +3827,48 @@ export class ProjectStore {
 				"INSERT INTO settings (key, value) VALUES ('main-hold', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 				["null"],
 			);
+		});
+	}
+
+	/** OTTR-1375 send-back: clears the latch only while it still names exactly
+	 * `tip`. A work settle that re-latched another commit between the caller's
+	 * checks keeps its hold, because the queue serializes this compare-and-clear
+	 * against every latch write. False when the latch names anything else. */
+	async clearMainHoldIfTip(tip: string): Promise<boolean> {
+		return this.queue.run(async () => {
+			const current = await this.readMainHoldRow();
+			if (current?.tip !== tip) return false;
+			await this.db.run(
+				"INSERT INTO settings (key, value) VALUES ('main-hold', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+				["null"],
+			);
+			return true;
+		});
+	}
+
+	/** OTTR-1375 send-back: the operator's acceptance is one atomic settings
+	 * operation — compare the latch, write the receipt, clear the latch — so a
+	 * settle that latches another commit while the route decides never loses its
+	 * hold to a stale acceptance. False when the latch no longer names exactly
+	 * `tip`; nothing is written in that case. */
+	async acceptMainTip(
+		tip: string,
+		branch: string,
+		at: number,
+		by: string,
+	): Promise<boolean> {
+		return this.queue.run(async () => {
+			const current = await this.readMainHoldRow();
+			if (current?.tip !== tip) return false;
+			await this.db.run(
+				"INSERT INTO settings (key, value) VALUES ('main-receipt', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+				[JSON.stringify({ tip, branch, at, by })],
+			);
+			await this.db.run(
+				"INSERT INTO settings (key, value) VALUES ('main-hold', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+				["null"],
+			);
+			return true;
 		});
 	}
 

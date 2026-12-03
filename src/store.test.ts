@@ -9362,4 +9362,42 @@ describe("main hold and receipt records", () => {
 			by: "operator",
 		});
 	});
+
+	// OTTR-1375 send-back: the acceptance is compare-and-clear — a latch that
+	// moved to another tip refuses the acceptance and keeps its hold untouched.
+	test("acceptMainTip clears only the tip it names", async () => {
+		const store = await open(join(root, "main-accept-cas"));
+		await store.setMainHoldTip("a".repeat(40), 1);
+		// The latch moved to another tip before the acceptance ran.
+		await store.setMainHoldTip("b".repeat(40), 2, "t-9");
+		expect(
+			await store.acceptMainTip("a".repeat(40), "main", 3, "operator"),
+		).toBe(false);
+		// Nothing written: the hold keeps tip and mover, no receipt appeared.
+		expect(await store.getMainHold()).toEqual({
+			tip: "b".repeat(40),
+			at: 2,
+			by: "t-9",
+		});
+		expect(await store.getMainReceipt()).toBeNull();
+		expect(
+			await store.acceptMainTip("b".repeat(40), "main", 3, "operator"),
+		).toBe(true);
+		expect(await store.getMainHoldTip()).toBeNull();
+		expect(await store.getMainReceipt()).toEqual({
+			tip: "b".repeat(40),
+			branch: "main",
+			at: 3,
+			by: "operator",
+		});
+	});
+
+	test("clearMainHoldIfTip clears only the tip it names", async () => {
+		const store = await open(join(root, "main-clear-cas"));
+		await store.setMainHoldTip("c".repeat(40), 1);
+		expect(await store.clearMainHoldIfTip("d".repeat(40))).toBe(false);
+		expect(await store.getMainHoldTip()).toBe("c".repeat(40));
+		expect(await store.clearMainHoldIfTip("c".repeat(40))).toBe(true);
+		expect(await store.getMainHoldTip()).toBeNull();
+	});
 });

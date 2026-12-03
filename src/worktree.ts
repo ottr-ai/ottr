@@ -2142,7 +2142,7 @@ async function lockRefAlreadyLanded(
 	branch: string,
 	originUrl: string,
 	local: string,
-): Promise<(MergePushResult & { tip?: string }) | null> {
+): Promise<MergePushResult | null> {
 	const fetchError = await fetchOriginBranch(mainPath, branch, originUrl);
 	if (fetchError !== null) return null;
 	const tip = await git(
@@ -2164,9 +2164,6 @@ async function lockRefAlreadyLanded(
 	await recordLandedPush(mainPath, branch, remoteTip);
 	return {
 		status: "pushed",
-		// OTTR-1375: the board fetched and verified origin's tip itself; the fetch's
-		// own tracking-ref update is the receipt's proof, not a later ref read.
-		tip: remoteTip,
 		output: `${PUSH_LANDED_BEFORE_ATTEMPT}: the remote ref moved while the push ran ("cannot lock ref"), and the fetched ${branch} already contains the pushed head ${local}`,
 	};
 }
@@ -2250,7 +2247,10 @@ export async function serverMergePush(
 	 * ask-paused turn must not publish its branch. False keeps the old contract, where
 	 * only proof of a merge the agent already made reaches the push. */
 	fastForward = false,
-	/** Reports only the pinned commit the local fast-forward applies or verifies. */
+	/** Reports only the pinned commit the local fast-forward applies or verifies,
+	 * and the exact local tip a landed push publishes. The landed-before-attempt
+	 * recovery path reports nothing: its verdict reads a shared tracking ref a
+	 * worker can rewrite, so it issues no ownership receipt (OTTR-1375 send-back). */
 	onTargetUpdate?: (tip: string) => void,
 	opts: MergePushOptions = {},
 ): Promise<
@@ -2365,12 +2365,11 @@ export async function serverMergePush(
 			pinnedUrl,
 			local,
 		);
-		if (landed !== null) {
-			// OTTR-1375: the fetched-and-verified tip is the receipt for this
-			// operation too — the board wrote the tracking ref itself.
-			onTargetUpdate?.(landed.tip ?? local);
-			return landed;
-		}
+		// Send-back: this path issues no ownership receipt. Its landed verdict reads
+		// refs/remotes/origin/<branch> after a fetch, and a worker can replace that
+		// shared ref with a descendant between the fetch and the read — a receipt
+		// from it would make the forged tip a guard exemption.
+		if (landed !== null) return landed;
 	}
 	return { status: "failed", error, output };
 }

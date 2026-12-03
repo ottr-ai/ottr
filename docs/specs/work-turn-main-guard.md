@@ -87,6 +87,38 @@ or before the project's trusted-tip receipt (below), or when the board's own
 in-memory receipt names it exactly. A work turn's own move still latches: a move
 past the receipt tip is a violation as before.
 
+Send-back rules (OTTR-1375 review):
+
+- Deferral while a merge run is open: when a merge turn's agent run is still
+  open inside the guard window, the tip may be that merge's own agent-side
+  fast-forward. Latching it then would refuse the merge's own push and
+  deadlock the project with no release. The settle defers the latch: the card
+  parks with the question (the ask names the running merge card), the board
+  writes no hold and no base row, and the guard re-arms after the run closes —
+  the merge's landed receipt covers the tip, or the next settle latches it. A
+  merge past its run (a settle in recovery, merge gates, or a rebase) no
+  longer explains a new tip: the settle latches it normally.
+- The active merge publishes its own integration head: when the latch names
+  exactly the head this integrated merge is about to land, the merge is the
+  legitimate publisher; it pushes and records the receipt. A tip past the head
+  is still the unexplained advance and refuses.
+- Every latch clear is compare-and-clear (`clearMainHoldIfTip`), and the
+  operator's acceptance is one atomic settings operation (`acceptMainTip`):
+  compare the latch, write the receipt, clear the latch. A settle that
+  re-latches another commit while a route or claim decides never loses its
+  hold to the stale decision.
+- Operation order protects operator trust: a merge settle whose run started
+  before the operator accepted never overwrites that acceptance with its
+  older operation result. A settle whose run started after the acceptance
+  supersedes it.
+- The landed-before-attempt recovery path issues no receipt: its verdict reads
+  the shared `refs/remotes/origin/<branch>` ref a worker can rewrite, so a
+  receipt from it would launder a forged tip. Only the fast-forward it applies
+  or verifies and the exact local tip a landed push publishes earn receipts.
+- Re-latching a hold keeps the record's mover attribution: the window scan's
+  card first, else the prior record's card. A bare write would erase the
+  attribution the asks and the report read.
+
 ### The trusted-tip receipt
 
 One record per project: the settings kv row `main-receipt`, JSON
@@ -291,6 +323,14 @@ settings row is ever deleted). Park reasons are display text only.
 23. The latch release fires only when the live tip is at or before the receipt
     tip of the same branch; a descendant of the receipt tip holds.
 24. A queued merge under the latch reads the main hold in the board report.
+25. Opposite settle order (send-back): the merge agent advances main while a
+    work turn runs; the work settle runs first, defers the latch to the
+    in-flight merge, and the merge lands its receipt; a following merge starts.
+26. acceptMainTip and clearMainHoldIfTip are compare-and-clear: a latch that
+    moved to another tip refuses the operation and keeps its hold.
+27. A merge settle whose run started before the operator acceptance does not
+    overwrite the acceptance; one whose run started after it does.
+28. A re-latch of the hold keeps the mover attribution of the standing record.
 
 
 ## Non-goals

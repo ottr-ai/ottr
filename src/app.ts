@@ -11109,8 +11109,20 @@ export async function createApp(deps: AppDeps) {
 					409,
 				);
 		}
-		await e.store.setMainReceipt(tip, branch ?? "", Date.now(), "operator");
-		await e.store.clearMainHoldTip();
+		// Send-back: the acceptance is one atomic settings operation. A work settle
+		// that latches another commit between the checks above and the clear keeps
+		// its hold — this route never deletes a hold the operator did not accept.
+		const accepted = await e.store
+			.acceptMainTip(tip, branch ?? "", Date.now(), "operator")
+			.catch(() => false);
+		if (!accepted)
+			return json(
+				{
+					error:
+						"the hold changed while you decided; review the current tip and trust that one instead",
+				},
+				409,
+			);
 		const parked = await e.store.listTasks();
 		for (const t of parked) {
 			if (t.cancelledAt !== null || t.stage === "done") continue;
