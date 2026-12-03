@@ -43,7 +43,12 @@ in an older commit stale (unit test).
    prompt (`branch <base>..<head>`), both `diffText` calls, the citation gate,
    and the `workCheckHead` stamp. No call re-reads a relative `HEAD`.
 2. **Citation gate** (scheduler.ts, pure): before a verdict applies, every
-   prospective open blocker (carried and raised) must hold at the head:
+   blocker that would count as open must hold at the head. The judged set is
+   `verdictOpenBlockers`: carried still-open references, raised blockers, and
+   the omitted earlier blockers `keepUnaccountedOpen` would restore — the
+   gate must not be bypassable by silence. A carried reference rides the
+   fresh `stillOpen` quote when the check supplied one, so the gate judges
+   current evidence, never the stored text. Gate rules:
    - a blocker with no `file.ext:NN` citation passes;
    - a citation whose file the head does not contain marks it stale;
    - a citation whose line is beyond the file's end marks it stale;
@@ -56,11 +61,17 @@ in an older commit stale (unit test).
    the board validator message naming each failed citation. The retry rides the
    existing `workCheckFormatRetryFeedback` template; it consumes none of the
    format-retry budget.
-4. **Retry spent**: still-stale blockers drop. A carried blocker gets
-   `status: "stale"` plus the failure facts on the run that raised it; a raised
-   blocker becomes a run note. The card proceeds without parking (gate
-   assumption recorded in the task text); any remaining blockers still send
-   back normally, and an all-clear verdict proceeds to merging.
+4. **Retry spent**: still-stale blockers drop. The drop removes every id the
+   stale entries took — a carried id, a kept id, and the earlier id a stale
+   re-quote inherited — from the open list, so accounting cannot restore them.
+   A carried or kept blocker gets `status: "stale"` plus the failure facts on
+   the run that raised it; a raised blocker becomes a run note. Stale marks
+   accumulate across attempts and flow into both apply paths (the accounting
+   pass and the `keepUnaccountedOpen` fallback), so a drop earned attempts
+   earlier still marks the record the verdict finally applies against. The
+   card proceeds without parking (gate assumption recorded in the task text);
+   any remaining blockers still send back normally, and an all-clear verdict
+   proceeds to merging.
 5. **Parsing** (types.ts, store.ts): `WorkCheckBlocker.status` gains `"stale"`;
    `parseWorkCheckBlocker` accepts it, so a DB round-trip cannot resurrect a
    stale blocker as open.
@@ -93,6 +104,14 @@ The operator may bless or reword this later; until then
   unchanged).
 - A retry that still cites stale code drops the blocker, marks the record
   stale, logs the drop, and proceeds without parking.
+- A stale blocker the check omits entirely is gated through the kept set, not
+  restored past the gate by `keepUnaccountedOpen`.
+- A stale re-quote that takes an earlier id drops that id; accounting cannot
+  resurrect it.
+- A carried reference rides the fresh `stillOpen` quote; when the head holds
+  it, the blocker stays open with the fresh evidence.
+- A stale mark earned on an earlier attempt survives a later accounting
+  failure and lands on the record the final verdict applies against.
 - A `stale` status survives the store round-trip.
 - `bun run check` and the full `bun test` suite pass.
 

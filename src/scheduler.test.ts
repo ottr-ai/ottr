@@ -2981,7 +2981,7 @@ describe("work check helpers", () => {
 			]);
 		});
 
-		test("an un-quoted stillOpen reference carries with its stored id", () => {
+		test("an un-quoted stillOpen reference carries with its stored id and the fresh quote", () => {
 			const open = [mk("old", "old quote", 5)];
 			const { carried, raised } = verdictOpenBlockers(
 				open,
@@ -2989,8 +2989,34 @@ describe("work check helpers", () => {
 				{ blockers: [] },
 				priorLog,
 			);
-			expect(carried).toEqual([{ id: 5, finding: "old", quote: "old quote" }]);
+			// The fresh stillOpen quote is the current evidence (OTTR-1415 send-back 1):
+			// the carried record keeps the stored id but rides the fresh quote, so the
+			// citation gate judges the code the check actually cited.
+			expect(carried).toEqual([{ id: 5, finding: "old", quote: "fresh" }]);
 			expect(raised).toEqual([]);
+		});
+
+		test("entries no verdict entry accounts for come back as kept", () => {
+			const open = [
+				mk("omitted", "omitted quote", 5),
+				mk("seen", "seen quote", 6),
+			];
+			const { carried, raised, kept } = verdictOpenBlockers(
+				open,
+				{
+					fixed: [{ id: 6, reason: "really fixed" }],
+					stillOpen: [],
+				},
+				{ blockers: [] },
+				priorLog,
+			);
+			expect(carried).toEqual([]);
+			expect(raised).toEqual([]);
+			// Blocker 5 is neither fixed, stillOpen, nor re-quoted: keepUnaccountedOpen
+			// would restore it, so the gate sees it here.
+			expect(kept).toEqual([
+				{ id: 5, finding: "omitted", quote: "omitted quote" },
+			]);
 		});
 
 		test("a fixed blocker neither carries nor re-quotes", () => {

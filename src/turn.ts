@@ -14774,10 +14774,12 @@ export function createTurnLoop(
 			verdict: WorkCheckVerdict;
 			split: WorkCheckSplit;
 		} | null = null;
-		// OTTR-1415: fresh-citation retries spent this flow, and the carried blockers this
-		// attempt dropped as stale (the run record marks them when the verdict applies).
+		// OTTR-1415: fresh-citation retries spent this flow, and the carried or restored
+		// blockers dropped as stale (the run record marks them when the verdict applies).
+		// Marks accumulate across attempts: pruning persists, so the mark of a blocker
+		// dropped attempts ago must survive to the verdict that finally applies.
 		let citationRetries = 0;
-		let staleMark: { id: number; reason: string }[] = [];
+		const staleMark: { id: number; reason: string }[] = [];
 		// The base two-attempt bound. Only a granted format retry extends it, so the
 		// usage-limit fallback and the plain re-run never gain an attempt.
 		let maxAttempts = 2;
@@ -14816,7 +14818,6 @@ export function createTurnLoop(
 			attempts = attempt;
 			const out = workAttemptOutcome(ran.result);
 			unaccounted = null;
-			staleMark = [];
 			if (out.verdict !== null) {
 				let split = demoteUnquoted(
 					out.verdict,
@@ -14825,13 +14826,14 @@ export function createTurnLoop(
 					built.transcriptText,
 				);
 				// OTTR-1415 citation gate: every blocker that would count as open must cite
-				// code the judged head holds. Stale ones go back to the check once; after
-				// the retry they drop and the card proceeds without parking. Pruning the
-				// open list persists: later attempts and the unaccounted apply never
-				// resurrect a dropped blocker.
+				// code the judged head holds — carried references, raised blockers, and the
+				// omitted ones keepUnaccountedOpen would restore. Stale ones go back to the
+				// check once; after the retry they drop and the card proceeds without
+				// parking. Pruning the open list persists: later attempts and the
+				// unaccounted apply never resurrect a dropped blocker.
 				let verdictNow = out.verdict;
 				if (reader !== null) {
-					const { carried, raised } = verdictOpenBlockers(
+					const { carried, raised, kept } = verdictOpenBlockers(
 						open,
 						out.verdict,
 						split,
@@ -14839,10 +14841,12 @@ export function createTurnLoop(
 					);
 					const staleCarried = await staleCitedBlockers(carried, reader);
 					const staleRaised = await staleCitedBlockers(raised, reader);
-					const staleCount = staleCarried.length + staleRaised.length;
+					const staleKept = await staleCitedBlockers(kept, reader);
+					const staleAll = [...staleCarried, ...staleRaised, ...staleKept];
+					const staleCount = staleAll.length;
 					if (staleCount > 0) {
 						const message = staleCitationMessage({
-							stale: [...staleCarried, ...staleRaised],
+							stale: staleAll,
 							head: head ?? "HEAD",
 						});
 						if (citationRetries < WORK_CHECK_MAX_CITATION_RETRIES) {
@@ -14857,22 +14861,22 @@ export function createTurnLoop(
 							);
 							continue;
 						}
-						const carriedIds = new Set(
-							staleCarried.flatMap((s) => (s.id === undefined ? [] : [s.id])),
+						// Retry spent: drop every stale entry. A stale re-quote that took an
+						// earlier id drops that id from the open list too (send-back 1), so
+						// accounting cannot restore the blocker from its stored quote.
+						const dropIds = new Set(
+							staleAll.flatMap((s) => (s.id === undefined ? [] : [s.id])),
 						);
 						const raisedQuotes = new Set(staleRaised.map((s) => s.quote));
-						const why = staleCarried
-							.map((s) => s.failures.join("; "))
-							.concat(staleRaised.map((s) => s.failures.join("; ")))
-							.join("; ");
+						const why = staleAll.map((s) => s.failures.join("; ")).join("; ");
 						open = open.filter(
-							(b) => !(b.id !== undefined && carriedIds.has(b.id)),
+							(b) => !(b.id !== undefined && dropIds.has(b.id)),
 						);
 						verdictNow = {
 							...out.verdict,
-							fixed: out.verdict.fixed.filter((f) => !carriedIds.has(f.id)),
+							fixed: out.verdict.fixed.filter((f) => !dropIds.has(f.id)),
 							stillOpen: out.verdict.stillOpen.filter(
-								(s) => !carriedIds.has(s.id),
+								(s) => !dropIds.has(s.id),
 							),
 						};
 						split = {
@@ -14881,22 +14885,22 @@ export function createTurnLoop(
 							),
 							notes: [
 								...split.notes,
-								...[...staleCarried, ...staleRaised].map(
+								...staleAll.map(
 									(s) =>
 										`${s.finding} (dropped as stale: ${s.failures.join("; ")} — not blocking)`,
 								),
 							],
 						};
-						staleMark = staleCarried.flatMap((s) =>
-							s.id === undefined
-								? []
-								: [
-										{
-											id: s.id,
-											reason: `dropped as stale: ${s.failures.join("; ")}`,
-										},
-									],
-						);
+						// Marks accumulate across attempts (send-back 1): a drop earned on an
+						// earlier attempt must still mark the raising run when a later
+						// attempt's verdict finally applies, or openWorkBlockers reads the
+						// unmarked record back as open.
+						for (const s of staleAll)
+							if (s.id !== undefined && !staleMark.some((m) => m.id === s.id))
+								staleMark.push({
+									id: s.id,
+									reason: `dropped as stale: ${s.failures.join("; ")}`,
+								});
 						await st.log(
 							`- work check: dropped ${staleCount} stale blocker(s) whose cited code head ${head} does not contain: ${why}`,
 						);
@@ -15019,6 +15023,10 @@ export function createTurnLoop(
 				checkMs,
 				keep.verdict,
 				unaccounted.split,
+				// A blocker dropped as stale on an earlier attempt keeps its mark here too
+				// (OTTR-1415 send-back 1): the restored set was gated, and the drop must
+				// not lose its record when this fallback applies.
+				staleMark,
 			);
 			return false;
 		}

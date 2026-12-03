@@ -19215,6 +19215,205 @@ describe("work card check", () => {
 		expect(text).toContain("dropped 1 stale blocker");
 	});
 
+	// OTTR-1415 send-back 1: the gate must cover every blocker that would count as open —
+	// the ones the check omits (keepUnaccountedOpen restores those) and stale re-quotes
+	// that take an earlier id — and it must judge carried evidence by the fresh stillOpen
+	// quote. Stale marks survive attempts so a later verdict cannot resurrect a dropped
+	// blocker in the previous blockers run.
+	const seededRun = (
+		...bs: { id: number; finding: string; quote: string }[]
+	): WorkCheckRun[] => [
+		{
+			at: 1000,
+			model: null,
+			role: "adversary",
+			outcome: "blockers",
+			blockers: bs,
+			notes: [],
+			durationMs: 0,
+		},
+	];
+	const verdictOf = (
+		v: {
+			blockers?: { finding: string; quote: string }[];
+			fixed?: { id: number; reason: string }[];
+			stillOpen?: { id: number; quote: string; reason: string }[];
+		} = {},
+	) =>
+		runResult({
+			finalText: JSON.stringify({
+				blockers: v.blockers ?? [],
+				fixed: v.fixed ?? [],
+				stillOpen: v.stillOpen ?? [],
+				notes: [],
+			}),
+		});
+
+	test("OTTR-1415: a stale earlier blocker the check omits is gated too, not restored past the gate", async () => {
+		const head = { sha: "sha1" };
+		const staleBlocker = {
+			id: 1,
+			finding: "src/turn.ts:2 checks a target without a fetch",
+			quote: "const target = resolveTarget(id);",
+		};
+		const { store, record, loop } = await workCheckCase(
+			head,
+			// The check omits the earlier blocker entirely, both attempts.
+			[verdictOf(), verdictOf()],
+			{
+				showFile: async (_wt, _ref, path) =>
+					path === "src/turn.ts" ? "const a = 1;\nconst c = 3;\n" : null,
+			},
+		);
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			workCheckLog: seededRun(staleBlocker),
+			workCheckHead: "sha1",
+			workCheckSendbacks: 1,
+		});
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		// Work + check + the one citation retry; the omitted stale blocker drops instead
+		// of riding keepUnaccountedOpen back to the work agent.
+		expect(record.runs).toHaveLength(3);
+		expect(after.workCheckSendbacks).toBe(1);
+		expect(after.stage).toBe("merging");
+		expect(after.workCheckLog).toHaveLength(2);
+		expect(after.workCheckLog[0]!.blockers[0]!.status).toBe("stale");
+		expect(after.workCheckLog[1]!.outcome).toBe("pass");
+		const text = await logText(store, task.id);
+		expect(text).toContain("citation retry 1/1");
+		expect(text).toContain("dropped 1 stale blocker");
+	});
+
+	test("OTTR-1415: a stale re-quote that takes an earlier id drops that id, not just the quote", async () => {
+		const head = { sha: "sha1" };
+		const staleBlocker = {
+			id: 1,
+			finding: "src/turn.ts:2 checks a target without a fetch",
+			quote: "const target = resolveTarget(id);",
+		};
+		const echo = verdictOf({
+			blockers: [{ finding: staleBlocker.finding, quote: staleBlocker.quote }],
+		});
+		const { store, record, loop } = await workCheckCase(head, [echo, echo], {
+			showFile: async (_wt, _ref, path) =>
+				path === "src/turn.ts" ? "const a = 1;\nconst c = 3;\n" : null,
+		});
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			workCheckLog: seededRun(staleBlocker),
+			workCheckHead: "sha1",
+			workCheckSendbacks: 1,
+		});
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		// Work + check + the one citation retry; the re-quote drops with its earlier id,
+		// so accounting cannot restore the blocker from the open list.
+		expect(record.runs).toHaveLength(3);
+		expect(after.workCheckSendbacks).toBe(1);
+		expect(after.stage).toBe("merging");
+		expect(after.workCheckLog).toHaveLength(2);
+		expect(after.workCheckLog[0]!.blockers[0]!.status).toBe("stale");
+		expect(after.workCheckLog[1]!.outcome).toBe("pass");
+	});
+
+	test("OTTR-1415: a stillOpen fresh quote that the head holds grounds the carried blocker", async () => {
+		const head = { sha: "sha1" };
+		const staleBlocker = {
+			id: 1,
+			finding: "src/turn.ts:2 checks a target without a fetch",
+			// The stored quote is obsolete text the head does not hold.
+			quote: "const t = resolveTarget(id, { fetch: false });",
+		};
+		const freshQuote = "const target = resolveTarget(id);";
+		const still = verdictOf({
+			stillOpen: [{ id: 1, quote: freshQuote, reason: "still there" }],
+		});
+		const { store, record, loop } = await workCheckCase(head, [still, still], {
+			// The head holds the fresh quote, not the stored one.
+			showFile: async (_wt, _ref, path) =>
+				path === "src/turn.ts"
+					? "const a = 1;\nconst target = resolveTarget(id);\n"
+					: null,
+		});
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			workCheckLog: seededRun(staleBlocker),
+			workCheckHead: "sha1",
+			workCheckSendbacks: 1,
+		});
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		// Work + one check: the fresh quote validates the blocker, so no retry ran and
+		// the card went back with the fresh evidence, not a stale drop.
+		expect(record.runs).toHaveLength(2);
+		expect(after.workCheckSendbacks).toBe(2);
+		expect(after.stage).toBe("in_progress");
+		expect(after.workCheckLog).toHaveLength(2);
+		expect(after.workCheckLog[1]!.outcome).toBe("blockers");
+		expect(after.workCheckLog[1]!.blockers[0]!.quote).toBe(freshQuote);
+		expect(after.pendingPrompt).toContain(freshQuote);
+	});
+
+	test("OTTR-1415: a stale drop keeps its mark through a later accounting failure", async () => {
+		const head = { sha: "sha1" };
+		const staleA = {
+			id: 1,
+			finding: "src/turn.ts:2 checks a target without a fetch",
+			quote: "const target = resolveTarget(id);",
+		};
+		const openB = {
+			id: 2,
+			finding: "src/turn.ts:1 weak guard",
+			quote: "const ok = 1;",
+		};
+		const stillA = {
+			id: 1,
+			quote: staleA.quote,
+			reason: "still there",
+		};
+		const { store, record, loop } = await workCheckCase(
+			head,
+			[
+				// Attempt 1: stillOpen keeps A (stale), omits B → citation retry.
+				verdictOf({ stillOpen: [stillA] }),
+				// Attempt 2: stale again → A drops; B omitted → accounting error → format retry.
+				verdictOf({ stillOpen: [stillA] }),
+				// Attempt 3: B fixed; the pass must carry A's mark from attempt 2.
+				verdictOf({
+					fixed: [{ id: 2, reason: "the guard is tested now" }],
+					stillOpen: [stillA],
+				}),
+			],
+			{
+				showFile: async (_wt, _ref, path) =>
+					path === "src/turn.ts" ? "const ok = 1;\nconst c = 3;\n" : null,
+			},
+		);
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			workCheckLog: seededRun(staleA, openB),
+			workCheckHead: "sha1",
+			workCheckSendbacks: 1,
+		});
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(record.runs).toHaveLength(4);
+		expect(after.workCheckSendbacks).toBe(1);
+		expect(after.stage).toBe("merging");
+		expect(after.workCheckLog).toHaveLength(2);
+		// A stays marked stale on the raising run even though the mark was earned two
+		// attempts before the applying verdict; B carries the fix.
+		expect(after.workCheckLog[0]!.blockers[0]!.status).toBe("stale");
+		expect(after.workCheckLog[0]!.blockers[1]!.status).toBe("fixed");
+		expect(after.workCheckLog[1]!.outcome).toBe("pass");
+	});
+
 	test("two format-rejected re-checks retry with the validator message, then a valid verdict continues", async () => {
 		const head = { sha: "sha1" };
 		const { store, record, loop } = await workCheckCase(
@@ -19371,11 +19570,12 @@ describe("work card check", () => {
 		expect(after.needsReason).toBeNull();
 		expect(after.asked).toBeNull();
 		expect(after.workCheckSendbacks).toBe(2);
-		// The carried entry keeps its id and bugClass; the fix marks blocker 2 by id.
+		// The carried entry keeps its id and bugClass, and rides the fresh stillOpen
+		// quote (OTTR-1415 send-back 1); the fix marks blocker 2 by id.
 		expect(after.workCheckLog[1]!.blockers).toEqual([
 			{
 				finding: "tests were weakened",
-				quote: "const x = 1;",
+				quote: "const retry = backoff(attempt);",
 				bugClass: "test-tampering",
 				id: 1,
 			},
@@ -19385,7 +19585,7 @@ describe("work card check", () => {
 			"fixed",
 		]);
 		expect(after.pendingPrompt).toContain(
-			"1. [test-tampering] tests were weakened\n   quote: const x = 1;",
+			"1. [test-tampering] tests were weakened\n   quote: const retry = backoff(attempt);",
 		);
 		expect(after.pendingPrompt).toContain(
 			'Bug class "test-tampering" repeated from the previous check.',
@@ -19433,13 +19633,18 @@ describe("work card check", () => {
 		expect(after.needsReason).toBeNull();
 		expect(after.workCheckSendbacks).toBe(2);
 		expect(after.workCheckLog[1]!.outcome).toBe("blockers");
-		// The carried blocker keeps its id 1; the new blocker gets the next id on the card.
+		// The carried blocker keeps its id 1 and rides the fresh stillOpen quote
+		// (OTTR-1415 send-back 1); the new blocker gets the next id on the card.
 		expect(after.workCheckLog[1]!.blockers).toEqual([
-			{ finding: "tests were weakened", quote: "const x = 1;", id: 1 },
+			{
+				finding: "tests were weakened",
+				quote: "const retry = backoff(attempt);",
+				id: 1,
+			},
 			{ finding: "missing validation", quote: "const z = 3;", id: 2 },
 		]);
 		expect(after.pendingPrompt).toContain(
-			"1. tests were weakened\n   quote: const x = 1;",
+			"1. tests were weakened\n   quote: const retry = backoff(attempt);",
 		);
 		expect(after.pendingPrompt).toContain(
 			"2. missing validation\n   quote: const z = 3;",
@@ -19450,7 +19655,7 @@ describe("work card check", () => {
 		head.sha = "sha3";
 		await loop.runTurn(store.name, task.id);
 		expect(record.runs.at(-1)!.prompt).toContain(
-			"\n1. tests were weakened\n   quote: const x = 1;",
+			"\n1. tests were weakened\n   quote: const retry = backoff(attempt);",
 		);
 		expect(record.runs.at(-1)!.prompt).toContain(
 			"\n2. missing validation\n   quote: const z = 3;",

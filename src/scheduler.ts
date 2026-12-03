@@ -1587,10 +1587,15 @@ export function staleCitationMessage(o: {
 	return `the check cited code that head ${o.head} does not contain:\n${facts}\nFor every named blocker, return it with a fresh verbatim quote and a file:line that exists at head ${o.head} and holds the quoted code, or drop the blocker.`;
 }
 
-/** The open set one verdict produces (OTTR-1415): carried still-open references keep their
- * stored id and finding, re-quotes take the earlier blocker's id, new blockers take the
- * next unused id on the card. Extracted from applyWorkCheckVerdict so the citation gate
- * sees exactly the set that would count as open. Pure. */
+/** The open set one verdict produces (OTTR-1415): carried still-open references keep
+ * their stored id and finding, re-quotes take the earlier blocker's id, new blockers take
+ * the next unused id on the card. A carried reference's quote is the fresh stillOpen
+ * quote when the check supplied one — the current evidence for the defect, which the
+ * citation gate must judge instead of the stored text. `kept` lists the earlier blockers
+ * no verdict entry accounts for: keepUnaccountedOpen restores those with their stored
+ * quotes when accounting fails, so the gate judges them too. Extracted from
+ * applyWorkCheckVerdict so the citation gate sees exactly the set that would count as
+ * open. Pure. */
 export function verdictOpenBlockers(
 	open: readonly WorkCheckBlocker[],
 	verdict: Pick<WorkCheckVerdict, "fixed" | "stillOpen">,
@@ -1599,16 +1604,18 @@ export function verdictOpenBlockers(
 ): {
 	carried: (WorkCheckBlocker & { id: number })[];
 	raised: (WorkCheckBlocker & { id: number })[];
+	kept: (WorkCheckBlocker & { id: number })[];
 } {
 	const fixedById = new Map(verdict.fixed.map((f) => [f.id, f.reason]));
 	const stillIds = new Set(verdict.stillOpen.map((s) => s.id));
 	const newQuotes = new Set(split.blockers.map((b) => b.quote));
+	const freshById = new Map(verdict.stillOpen.map((s) => [s.id, s.quote]));
 	const carried = open.flatMap((b) =>
 		b.id !== undefined &&
 		stillIds.has(b.id) &&
 		!fixedById.has(b.id) &&
 		!newQuotes.has(b.quote)
-			? [{ ...b, id: b.id }]
+			? [{ ...b, id: b.id, quote: freshById.get(b.id) ?? b.quote }]
 			: [],
 	);
 	const requotable = [
@@ -1620,7 +1627,15 @@ export function verdictOpenBlockers(
 		const earlier = i === -1 ? undefined : requotable.splice(i, 1)[0];
 		return { ...b, id: earlier?.id ?? nextId++ };
 	});
-	return { carried, raised };
+	const kept = open.flatMap((b) =>
+		b.id !== undefined &&
+		!fixedById.has(b.id) &&
+		!stillIds.has(b.id) &&
+		!newQuotes.has(b.quote)
+			? [{ ...b, id: b.id }]
+			: [],
+	);
+	return { carried, raised, kept };
 }
 
 /** Blocker counts of the blocking checks, oldest first. The trend datum for the divergence
