@@ -123,24 +123,45 @@ turn uid cannot read its git config dir, the helper fails with
   tail (`worker connection lost: …`, `worker dispatch failed: …`), never the
   bare fixed text, so the next incident names its cause.
 - The 2026-12-03 dispatch stream losses (agent-data on worker-b, alate on
-  worker-a), and why they count as no image fault:
-  - The incident record excludes an image fault by its own pattern: both
-    workers ran the same new image, agent-data passed on worker-a and failed
-    on worker-b, alate passed on worker-b and failed on worker-a. A fault in
-    the image cannot pick one pair per worker and skip the same project on
-    the other worker.
-  - The stream path is measured sound: 480 canary turns through the real
-    dispatch path (startRun to serveWorker's `/run` and its stream reader),
-    240 of them to freshly booted workers, kept the done sentinel every time
-    (OTTR-1411 evidence probe, 2026-12-03).
-  - The reason text of the two losses was destroyed: the code of that roll
+  worker-a): what the probes measured, what stays open, and what the next
+  incident record carries.
+  - Measured bounds (a clean probe run bounds what it ran; it never proves
+    absence): the stream code lost no sentinel in 480 real dispatches
+    (startRun to serveWorker's `/run` and its reader), 240 of them to freshly
+    booted workers in the incident's first-wave shape (OTTR-1411 evidence
+    probe, 2026-12-03, 290.8 s). The bound covers these shapes and rates;
+    rarer or host-shaped faults stay possible.
+  - No shipped layer cuts a silent stream, each pinned: the worker daemon
+    serves with Bun's server idle timer off (`idleTimeout: 0` in
+    src/workers.ts, since the first public version; an unprotected server
+    cuts a silent stream at Bun's 10 s default — probe: the client settles
+    `workerLost` after ~12 s with `worker connection lost: ECONNRESET`, and
+    the server warns `Bun.serve() timed out a request after 10 seconds`);
+    the worker client overrides Bun's client idle timer (`timeout: false`,
+    pinned by "a silent turn is not cut by Bun's fetch idle timeout" in
+    src/workers.test.ts); the board's stuck-card detector acts at 2 h
+    (SILENT_LOG_MS), not seconds.
+  - The incident's own reason text was destroyed: the code of that roll
     replaced it with the bare fixed text (the record holds
     "the worker stream ended without a result"), and the run's output tail
-    died with the 08:13 server restart. A one-off connection drop between
-    the board and a freshly recreated worker stays the consistent cause
-    class; the real-transport tests reproduce that class end to end (a
-    worker that stops mid-turn fails at dispatch, a fresh worker on the same
-    port lets the retry pass).
+    died with the 08:13 server restart. The loss pattern (one pair per
+    worker, the same projects passing on the other worker, one image) rules
+    out only a fault that is deterministic per image and project; per-worker
+    timing, load and state stay possible causes.
+  - Residual triggers, and the evidence only the operator host holds: this
+    stack runs behind a corporate proxy that has already cut compose calls
+    twice (86c4e04d, 483f2866). no-proxy.sh keeps worker-a, worker-b and the
+    OTTR_WORKER_URLS hosts off it, so a pool expanded without
+    OTTR_WORKER_URLS rides the proxy, whose idle timeout cuts slow streams.
+    Docker network churn at a recreate is the second candidate. Naming the
+    trigger needs host facts this container cannot reach: the containers'
+    logs of the window (the rollback recreate destroyed them), the host's
+    proxy env at the time, and its connection-tracking state.
+  - What the next incident carries: every dispatch failure names its
+    transport reason (`worker connection lost: …`,
+    `worker dispatch failed: …`), the retry targets the same rolled worker,
+    and the report binds to the roll's runId, so the record shows which hop
+    cut the stream and whether a served report is this roll's.
 - `POST /api/canary` with the body `{ workers?: string[], source?: "manual" | "roll" }`:
   - `workers` names runner ids as `GET /api/drain` lists them. An unknown id or
     `local` answers 400. Without `workers`, the targets are all pool workers.
