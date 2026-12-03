@@ -7852,6 +7852,12 @@ export function createTurnLoop(
 		header: TurnHeader,
 		loc: RunLocation,
 		route: TurnRoute,
+		/** Release-card delta reviews (docs/specs/release-delta-review.md): the reviewed
+		 * head the guest must clone at; null for every other run. The card branch never
+		 * carries the head (a release card never commits), so without it the guest
+		 * would clone the pre-delta tree and review content the settled base never
+		 * named — the host worktree's checkout alone cannot reach the guest. */
+		deltaHead: string | null,
 	): {
 		target: TurnLiveWorker;
 		tokens: VmTokens;
@@ -7864,6 +7870,7 @@ export function createTurnLoop(
 		};
 		base: string;
 		boardUrl: string;
+		deltaHead?: string;
 	} | null {
 		return route.vmTurn &&
 			route.liveWorker !== null &&
@@ -7880,6 +7887,7 @@ export function createTurnLoop(
 					},
 					base: header.base,
 					boardUrl: ops.board.url,
+					...(deltaHead !== null && { deltaHead }),
 				}
 			: null;
 	}
@@ -7919,7 +7927,18 @@ export function createTurnLoop(
 				? null
 				: ops.runTokens.issue({ project: name, taskId: id });
 		if (runToken !== null) mx.runToken = runToken;
-		const vm = vmGrantFor(name, e, id, header, loc, route);
+		// Release-card delta reviews (docs/specs/release-delta-review.md): a delta turn
+		// grants the guest the reviewed head, fresh from the row — the host worktree's
+		// checkout cannot reach a microVM guest, which clones the card branch (stuck at
+		// the pre-delta base) and would review content the settled base never named.
+		const deltaTask = await store.getTask(id);
+		const deltaHead =
+			deltaTask !== null &&
+			deltaTask.pendingBy === "supervisor" &&
+			deltaTask.pendingPrompt?.startsWith(DELTA_REVIEW_INPUT_PREFIX) === true
+				? deltaTask.deltaReviewHead
+				: null;
+		const vm = vmGrantFor(name, e, id, header, loc, route, deltaHead);
 		const vmIssue = vm === null ? null : new CapturedVmIssue(vm.tokens);
 		if (vmIssue !== null) mx.vmIssue = vmIssue;
 		const vmCloneFiles =

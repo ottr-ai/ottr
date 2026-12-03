@@ -196,6 +196,13 @@ export interface VmSpec {
 	copyOut: string[];
 	/** Board-written card files (e.g. the code scanning alert list) written into the guest's fresh clone after the clone and before omp starts; every path sits inside the run's cwd. The /run validation caps the list at 4 entries of at most 1 MB each. */
 	cloneFiles?: { path: string; text: string }[];
+	/** Release-card delta reviews: the reviewed head the guest must materialize in its
+	 * fresh clone (a detached checkout after the clone, before omp). Absent: the guest
+	 * clones the branch tip like every other run. The card branch itself never carries
+	 * the head — a release card never commits — so the branch alone would clone the
+	 * pre-delta tree and the guest would review content the settled base never named
+	 * (docs/specs/release-delta-review.md). */
+	deltaHead?: string;
 	/** The board's trusted provisioning lists (docs/specs/vm-list-isolation.md): the bake
 	 * installs exactly these texts; the shared home is never a provisioning input. */
 	lists?: ProvisionLists;

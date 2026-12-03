@@ -1897,6 +1897,10 @@ interface StartOptions {
 		hindsight?: boolean;
 		/** Board-written card files (e.g. the code scanning alert list) written into the guest's fresh clone after the clone and before omp starts; every path sits inside the run's cwd. Rides the spec to the guest. The /run validation caps the list at 4 entries of at most 1 MB each. */
 		cloneFiles?: { path: string; text: string }[];
+		/** Release-card delta reviews (docs/specs/release-delta-review.md): the reviewed
+		 * head the guest must check out in its fresh clone; absent clones the branch
+		 * tip. Rides the spec to the guest. */
+		deltaHead?: string;
 	} | null;
 	/** The board's per-run token store (OTTR-1006, docs/specs/hindsight-bank-binding.md).
 	 *  Set on every production dispatch: a classic worker or local run whose project is
@@ -2491,6 +2495,9 @@ function startVmRun(
 		copyOut: [o.sessionDir],
 		// Absent stays absent: no card files, no empty array on the wire.
 		...(vm.cloneFiles === undefined ? {} : { cloneFiles: vm.cloneFiles }),
+		// Release-card delta reviews (docs/specs/release-delta-review.md): absent
+		// clones the branch tip; present, the guest checks the reviewed head out.
+		...(vm.deltaHead === undefined ? {} : { deltaHead: vm.deltaHead }),
 		// The bake reads the dispatch's trusted texts, never the shared home
 		// (docs/specs/vm-list-isolation.md); the read resolves the board home's
 		// current layer, like the board's own provisioning reads.

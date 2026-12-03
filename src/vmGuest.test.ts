@@ -179,6 +179,8 @@ interface Done {
 interface RunOpts {
 	gitUrl: string;
 	branch: string;
+	/** Release-card delta reviews: the head the fresh clone must check out. */
+	deltaHead?: string;
 	argv: string[];
 	env?: Record<string, string>;
 	providers?: string[];
@@ -201,6 +203,7 @@ function runBody(o: RunOpts): string {
 			gitUrl: o.gitUrl,
 			branch: o.branch,
 			base: "main",
+			...(o.deltaHead === undefined ? {} : { deltaHead: o.deltaHead }),
 			token: "vm-turn-token",
 			boardUrl: o.boardUrl ?? "http://ottr:8080",
 			providers: o.providers ?? [],
@@ -428,6 +431,49 @@ describe("POST /run", () => {
 		expect(
 			exclude.split("\n").filter((l) => l === "/code-scan-alerts.md"),
 		).toHaveLength(1);
+	}, 30_000);
+
+	test("a delta review turn checks the reviewed head out in the fresh clone", async () => {
+		const branch = "ott/t-delta";
+		const bare = makeRemote(branch);
+		// The reviewed delta head: a commit on main past the branch tip, reachable in
+		// the fresh clone (it fetches every branch).
+		const work = join(fresh("delta"), "w");
+		mkdirSync(work, { recursive: true });
+		git(work, "init", "-q", "-b", "main");
+		git(work, "remote", "add", "origin", bare);
+		git(work, "fetch", "-q", "origin");
+		git(work, "checkout", "-q", "main");
+		writeFileSync(join(work, "late.txt"), "late fix\n");
+		git(work, "add", ".");
+		git(
+			work,
+			"-c",
+			"user.name=t",
+			"-c",
+			"user.email=t@example.com",
+			"commit",
+			"-q",
+			"-m",
+			"late fix",
+		);
+		git(work, "push", "-q", "origin", "main");
+		const deltaHead = git(work, "rev-parse", "HEAD");
+		const url = start({ pushIntervalMs: 100 });
+		const { done, cwd } = await runTurn(url, {
+			gitUrl: bare,
+			branch,
+			deltaHead,
+			argv: [envPath],
+		});
+		expect(done.exitCode).toBe(0);
+		// The fresh clone sits detached at the reviewed head, not the branch tip:
+		// the guest reviews the content the settled base names.
+		expect(git(cwd, "rev-parse", "HEAD")).toBe(deltaHead);
+		// The card branch stays where it was: the delta review is read-only.
+		expect(
+			git(dir, "--git-dir", bare, "rev-parse", `refs/heads/${branch}`),
+		).not.toBe(deltaHead);
 	}, 30_000);
 
 	test("a clone file path outside the cwd refuses the run", async () => {

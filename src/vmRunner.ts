@@ -861,6 +861,13 @@ function checkVmFields(s: Record<string, unknown>): string | null {
 		return "vm.boardUrl is not an http(s) URL";
 	if (!isStrings(s.providers)) return "vm.providers is not a string list";
 	if (typeof s.hindsight !== "boolean") return "vm.hindsight is not a boolean";
+	// Optional (release-card delta reviews): when present the guest checks this head
+	// out in its fresh clone, so it must name a commit.
+	if (
+		s.deltaHead !== undefined &&
+		(typeof s.deltaHead !== "string" || s.deltaHead === "")
+	)
+		return "vm.deltaHead is not a commit";
 	return null;
 }
 
@@ -1820,6 +1827,9 @@ export function serveVmRunner(opts: VmRunnerOptions): Bun.Server<never> {
 						...(spec.cloneFiles === undefined
 							? {}
 							: { cloneFiles: spec.cloneFiles }),
+						...(spec.deltaHead === undefined
+							? {}
+							: { deltaHead: spec.deltaHead }),
 					},
 				}),
 				signal,

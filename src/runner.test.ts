@@ -6445,6 +6445,68 @@ describe("startRun layer leases (OTTR-1132)", () => {
 		return { tokens, issued };
 	}
 
+	test("a delta review dispatch carries the reviewed head on the vm spec", async () => {
+		await inLeaseHome(async (home, run, cleanups) => {
+			makeLayerDir(home, "A");
+			switchCurrentTo(home, "A");
+			const holder = await heldFake(run, "holder", cleanups);
+			const tokens = new VmTokens({ file: null });
+			const heads: (string | undefined)[] = [];
+			const server = Bun.serve({
+				port: 0,
+				fetch: async (req) => {
+					const body = (await req.json()) as WorkerRequest;
+					heads.push(body.vm?.deltaHead);
+					return new Response(
+						[
+							JSON.stringify({
+								[WORKER_DONE]: {
+									exitCode: 0,
+									stderrTail: "",
+									host: "vm",
+									vm: { head: "a".repeat(40), pushError: null, dirty: [] },
+								},
+							}),
+							"",
+						].join("\n"),
+					);
+				},
+			});
+			try {
+				const url = `http://127.0.0.1:${server.port}`;
+				const handle = await startRun(
+					vmLeaseOpts(run, "delta-head", tokens, url, {
+						vm: {
+							target: { urls: [url], token: "wtok" },
+							tokens,
+							grant: {
+								project: "p",
+								taskId: "P-1",
+								branch: "ott/p-1-x",
+								repoPath: "/workspace/p",
+								worktree: "/workspace/p/.worktrees/P-1",
+							},
+							base: "sha-base",
+							boardUrl: "http://ottr:8080",
+							providers: ["anthropic"],
+							hindsight: false,
+							deltaHead: "b".repeat(40),
+						},
+					}),
+				);
+				const r = await handle.done;
+				expect(r.exitCode).toBe(0);
+				// The reviewed delta head rides the spec: the guest clone must sit at the
+				// head the settled base names, never the pre-delta branch tip.
+				expect(heads).toEqual(["b".repeat(40)]);
+			} finally {
+				server.stop();
+			}
+			await holder.settle();
+			expect(leased(home)).toEqual([]);
+		});
+	});
+
 	test("a lease acquisition failure stops a microVM dispatch before the request and revokes its token", async () => {
 		await inLeaseHome(async (home, run) => {
 			makeLayerDir(home, "A");

@@ -65,6 +65,12 @@ export interface GuestRunRequest {
 		 * and each text holds at most 4000000 bytes (the vm-runner guard's cap).
 		 */
 		cloneFiles?: { path: string; text: string }[];
+		/**
+		 * Release-card delta reviews (docs/specs/release-delta-review.md): the reviewed
+		 * head the fresh clone must check out (detached) after the clone and before omp
+		 * starts. Absent: the clone stays at the branch tip, like every other run.
+		 */
+		deltaHead?: string;
 	};
 }
 
@@ -185,7 +191,9 @@ function parseRun(raw: unknown): GuestRunRequest | null {
 		typeof vm.hindsight !== "boolean" ||
 		typeof vm.project !== "string" ||
 		vm.project === "" ||
-		!isCloneFiles(vm.cloneFiles)
+		!isCloneFiles(vm.cloneFiles) ||
+		(vm.deltaHead !== undefined &&
+			(typeof vm.deltaHead !== "string" || vm.deltaHead === ""))
 	)
 		return null;
 	return raw as GuestRunRequest;
@@ -517,6 +525,24 @@ export function serveGuest(opts: GuestOptions): Bun.Server<never> {
 				return null;
 			}
 			await setIdentity();
+			// Release-card delta reviews (docs/specs/release-delta-review.md): the run
+			// reviews the late range at the reviewed head, not the branch tip — the
+			// card branch never carries the head (a release card never commits). The
+			// head rides origin/main (the clone fetches every branch), so a detached
+			// checkout needs no extra fetch; a failed checkout fails the run loudly.
+			// Release-card delta reviews (docs/specs/release-delta-review.md): the run
+			// reviews the late range at the reviewed head, not the branch tip — the
+			// card branch never carries the head (a release card never commits). The
+			// head rides origin/main (the clone fetches every branch), so a detached
+			// checkout needs no extra fetch; a failed checkout fails the run loudly.
+			if (vm.deltaHead !== undefined) {
+				const at = await git(cwd, ["checkout", "--detach", vm.deltaHead]);
+				if (!at.ok) {
+					outcome.pushError = at.err;
+					finish(push, 1, `${at.err}\n`);
+					return null;
+				}
+			}
 			const cloned = await git(cwd, ["rev-parse", "HEAD"]);
 			if (!cloned.ok) {
 				outcome.pushError = cloned.err;

@@ -75,6 +75,14 @@ reviews. The scheduler dispatches it like any work turn. The turn resumes the re
 review session with the delta prompt as a reply (`replyTurnPrompt`), so it gets the same
 read-only treatment, review env, and outcome rules as the release review.
 
+MicroVM projects: the guest never sees the host worktree's checkout, so the dispatch
+carries the reviewed head — `vmGrantFor` reads it from the fresh row (the delta marker
+plus `deltaReviewHead`), the spec and the guest request carry it as `vm.deltaHead`, and
+`vmGuest` checks it out (detached) in the fresh clone before omp starts; a failed
+checkout fails the run loudly. Absent, the guest clones the branch tip like every other
+run — and because a release card never commits, the branch tip is the pre-delta base,
+which is exactly why the head must ride the dispatch.
+
 The turn reviews only the late range: read-only, in the release card's worktree, which
 `prepareTurnWorktree` checks out (`git checkout --detach`) at `deltaReviewHead` before the
 run when the card is a release card with a supervisor pending prompt that starts with the

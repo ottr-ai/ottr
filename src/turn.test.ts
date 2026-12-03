@@ -32077,6 +32077,47 @@ describe("microVM dispatch (OTTR-532)", () => {
 		expect(calls[0]!.cwd).toBe(card.worktree!);
 		// No provider token is lent to a microVM turn: turnEnv gets no model.
 		expect(envModels).toEqual([null]);
+		// A delta review turn grants the guest the reviewed delta head; a plain turn
+		// grants none (docs/specs/release-delta-review.md): the guest clone must sit
+		// at the head the settled base names, never the pre-delta branch tip. The
+		// host checkout runs real git, so the worktree is a real repo at that head.
+		const wtDir = mkdtempSync(join(tmpdir(), "ottr-delta-wt-"));
+		dirs.push(wtDir);
+		const gitRun = (...args: string[]): void => {
+			execFileSync("git", args, {
+				cwd: wtDir,
+				stdio: "ignore",
+				env: fixtureGitEnv(),
+			});
+		};
+		gitRun("init", "-q", "-b", "main");
+		gitRun("config", "user.email", "t@t");
+		gitRun("config", "user.name", "t");
+		writeFileSync(join(wtDir, "f.txt"), "delta\n");
+		gitRun("add", ".");
+		gitRun("commit", "-q", "-m", "delta head");
+		const deltaHead = execFileSync("git", ["rev-parse", "HEAD"], {
+			cwd: wtDir,
+			encoding: "utf8",
+			env: fixtureGitEnv(),
+		}).trim();
+		const delta = await store.createTask("release v2.0.0");
+		await store.updateTask(delta.id, {
+			stage: "in_progress",
+			state: "queued",
+			releaseVersion: "v2.0.0",
+			base: "c1",
+			worktree: wtDir,
+			branch: "ott/r1",
+			sessionId: "s1",
+			pendingBy: "supervisor",
+			pendingPrompt:
+				"Delta review of release v2.0.0's late commits\nReview the late range `c1..c2` (1 commits) only.",
+			deltaReviewHead: deltaHead,
+		});
+		await loop.runTurn(store.name, delta.id);
+		expect(calls[1]!.vm?.deltaHead).toBe(deltaHead);
+		expect(calls[1]!.cwd).toBe(wtDir);
 	});
 
 	test("microVM mode off keeps the classic worker pool", async () => {
