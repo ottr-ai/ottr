@@ -827,6 +827,21 @@ function mainMovedUnderHoldAsk(
 	return `${MAIN_ASK_PREFIX}${tip.slice(0, 7)} (from the latched unresolved tip ${latched.slice(0, 7)}), on the card branch ${named}. The board left main untouched and holds merges: check the commits, reset the main checkout back to a commit you trust, and reply to resume this card.`;
 }
 
+/** OTTR-1412: the park a settle writes when a still-open merge turn of the project
+ * will adjudicate the moved tip at its own landing. No latch stands: the latch would
+ * refuse that merge's push before serverMergePush can produce the receipt, and no
+ * receipt would ever clear the hold (docs/specs/work-turn-main-guard.md). The park
+ * waits on the open merge card through a tracked resumeWhenDone, so the board
+ * re-checks the tip when that merge settles. */
+function mainMovedDuringMergeAsk(
+	tip: string,
+	branch: string | null,
+	card: string,
+): string {
+	const named = branch === null || branch === "" ? "none" : branch;
+	return `${MAIN_ASK_PREFIX}${tip.slice(0, 7)}, which is not on the card branch ${named}. A merge turn of card ${card} is still settling; its landing will verify this tip and receipt it, or refuse it. The board re-checks when that merge settles.`;
+}
+
 /** OTTR-763: one commit the guard saw land in another project's main checkout. */
 type GuardCommit = {
 	sha: string;
@@ -2280,6 +2295,12 @@ type TurnSettle = {
 	resumeWaitPark: Next | null;
 	/** The exact commit the last successful target-ref operation applies. */
 	mainTip: string | null;
+	/** OTTR-1412: the open merge turn's card whose landing adjudicates the tip this
+	 * settle deferred to, and the exact park object that carries the board-authored
+	 * resumeWhenDone wait. Null when the settle latched or cleared normally. The wait
+	 * overrides any agent wait: the deferral park replaces it. */
+	mainGuardWait: string | null;
+	mainGuardPark: Next | null;
 	/** OTTR-1375 send-back 3 security review: true when mainTip's provenance is a
 	 * shared tracking ref the worker can rewrite (the OTTR-1365 rebase recovery's
 	 * reset target), so the settle's receipt write must skip — the recovery moves
@@ -2388,6 +2409,24 @@ function isGateSlotWaitReason(reason: string | null | undefined): boolean {
 /** OTTR-1387: the bound park's reason prefix. Single producer: gateSlotParkReason.
  * stampGateSlotHold matches it to recognize the bound park and drop the card's rows. */
 const GATE_SLOT_PARK_PREFIX = "The host gate slot stayed busy across";
+
+/** OTTR-1412: the still-open merge turn whose window overlaps this turn's guard
+ * window — the merge whose landing will receipt or refuse a tip this settle cannot
+ * prove. Null when every overlapping merge turn has settled. The scan needs the
+ * settle clock: planSettleWrite stamps `st.now` on the live path, and the killed
+ * settle stamps it before its guard call. An open merge is running now, so any
+ * open merge turn of the project matches, exactly like the mover scan's open end. */
+async function openMergeMoverInWindow(st: TurnSettle): Promise<string | null> {
+	const start = st.dispatch.runStartedAt;
+	let mover: string | null = null;
+	for (const t of await st.store.openOrRecentTurns(start)) {
+		if (t.kind !== "merge") continue;
+		if (t.id === st.dispatch.turn?.id) continue;
+		if (t.endedAt !== null) continue;
+		if (t.startedAt <= st.now) mover = t.taskId;
+	}
+	return mover;
+}
 
 export function createTurnLoop(
 	projects: Map<string, TurnProject>,
@@ -8178,7 +8217,39 @@ export function createTurnLoop(
 				}
 			}
 			if (live !== null && !underHold) {
-				await store.updateTask(id, { mainBase: live });
+				// OTTR-1412: the row's base records only guard-accepted tips. A
+				// stray tip — neither the receipt's state, the board's own pinned
+				// head, nor on the card branch — keeps the older base, so the
+				// settle re-judges it: the deferral waits on the open merge's
+				// landing, and a closed window latches. Re-baselining a stray tip
+				// here would launder it at the next dispatch.
+				const receipt = await store.getMainReceipt().catch(() => null);
+				const move =
+					task.mainBase !== null
+						? await mainMoveVerdict(
+								ops,
+								e.path,
+								guardBranch,
+								task.mainBase,
+								task.branch ?? null,
+								[
+									boardPushedHeads.get(name),
+									await ops
+										.targetSha(e.path, `refs/remotes/origin/${guardBranch}`)
+										.catch(() => null),
+								],
+								receipt,
+							)
+						: null;
+				if (move === null || move.kind !== "stray") {
+					await store.updateTask(id, { mainBase: live });
+				} else {
+					// The turn runs over an unadjudicated tip (no latch stands).
+					// Change detection stays on the last accepted base, the
+					// under-hold treatment without a latch: the settle judges
+					// the move from it and defers or latches.
+					mx.mainBefore = task.mainBase;
+				}
 			}
 			mx.mainStartUnderHold = underHold;
 		}
@@ -8549,6 +8620,8 @@ export function createTurnLoop(
 			resumeWait: { resumeAfter: null, resumeWhenDone: null },
 			resumeWaitPark: null,
 			mainTip: null,
+			mainGuardWait: null,
+			mainGuardPark: null,
 			postMergeBase: null,
 			workCard: false,
 			reviewFindings: [],
@@ -8794,10 +8867,14 @@ export function createTurnLoop(
 		// twice (the first run's latch would re-classify the second's verdict).
 		const deadBefore =
 			st.result.killed || (await st.store.getTask(st.id))?.cancelledAt !== null;
-		const mainAsk =
-			deadBefore && st.kind === "work" && st.mx.mainBefore !== null
-				? await applyMainGuard(st)
-				: null;
+		let mainAsk: string | null = null;
+		if (deadBefore && st.kind === "work" && st.mx.mainBefore !== null) {
+			// The killed settle stamps its own settle clock: planSettleWrite stamps
+			// st.now only on the live path, and the mover and open-merge scans
+			// compare turn windows against it.
+			st.now = Date.now();
+			mainAsk = await applyMainGuard(st);
+		}
 		let logAsk: string | null = null;
 		const settled = await st.store.transaction(async () => {
 			if (!st.result.killed && !(await st.store.getTask(st.id))?.cancelledAt)
@@ -8813,9 +8890,15 @@ export function createTurnLoop(
 			// or idle state after the kill, so only mark the card when no cancel ran.
 			const cur = await st.store.getTask(st.id);
 			if (stopReason !== undefined && cur && cur.cancelledAt === null) {
+				// OTTR-1412: a deferral ask rides the stop park with its tracked
+				// wait, so the board re-checks the tip when the open merge settles.
 				await st.store.updateTask(st.id, {
 					state: "needs_you",
 					needsReason: mainAsk ?? stopReason,
+					...(st.mainGuardWait !== null &&
+					mainAsk === st.mainGuardPark?.needsReason
+						? { resumeAfter: null, resumeWhenDone: st.mainGuardWait }
+						: {}),
 				});
 			} else if (mainAsk !== null && cur && cur.cancelledAt === null) {
 				logAsk = mainAsk;
@@ -11391,12 +11474,30 @@ export function createTurnLoop(
 			return mainResetRefusedAsk(move.tip, cardBranch, base);
 		}
 		const scan = await mergeMoverInWindow(st);
+		// OTTR-1412 (the merge-settle-order work-check blocker): when a merge turn
+		// of this project is still open, its landing will verify or refuse the tip
+		// through the board's own machinery — the landed push receipts the
+		// published tip. Latching here would refuse that push before
+		// serverMergePush can produce the receipt, and no receipt would ever clear
+		// the hold. Defer instead: park on the open merge card with a tracked
+		// resumeWhenDone and latch nothing; the re-judged settle after the landing
+		// sees the receipt-covered tip (or re-latches a tip the landing refused).
+		const openMover = await openMergeMoverInWindow(st);
+		if (openMover !== null) {
+			st.mainGuardWait = openMover;
+			st.mainGuardPark = {
+				stage: "in_progress",
+				state: "needs_you",
+				needsReason: mainMovedDuringMergeAsk(move.tip, cardBranch, openMover),
+			};
+			return st.mainGuardPark.needsReason;
+		}
 		// Send-back 2/3: the merge agent never moves main — the board's own
-		// server-side fast-forward does (OTTR-987). A main move while a merge run
-		// is open is therefore unexplained exactly like any other move, and
-		// latching it is what keeps a foreign tip out of the merge's push.
-		// Suppressing the latch for open merge runs let a worker tip through the
-		// merge's push with a receipt (the unproven-merge-deferral probe).
+		// server-side fast-forward does (OTTR-987). A main move while every merge
+		// turn in the window has settled is unexplained exactly like any other
+		// move, and latching it is what keeps a foreign tip out of the merge's
+		// push. Suppressing the latch for open merge runs let a worker tip through
+		// the merge's push with a receipt (the unproven-merge-deferral probe).
 		const priorBy = scan
 			? undefined
 			: (await st.store.getMainHold().catch(() => null))?.by;
@@ -12944,7 +13045,7 @@ export function createTurnLoop(
 		if (st.kind === "work") {
 			const ask = await applyMainGuard(st);
 			if (ask !== null)
-				planned = {
+				planned = st.mainGuardPark ?? {
 					stage: "in_progress",
 					state: "needs_you",
 					needsReason: ask,
@@ -12959,6 +13060,11 @@ export function createTurnLoop(
 		// park, so the wait clears: no tick may queue over the guard question.
 		if ((st.holdPark ?? final) !== st.resumeWaitPark)
 			st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
+		// OTTR-1412: the main-guard deferral park carries its own board-authored
+		// wait on the open merge card, and it overrides the agent's spent wait.
+		// The identity check keeps the stamp off any park planMergeHolds replaced.
+		if (st.mainGuardWait !== null && final === st.mainGuardPark)
+			st.resumeWait = { resumeAfter: null, resumeWhenDone: st.mainGuardWait };
 		return final;
 	}
 

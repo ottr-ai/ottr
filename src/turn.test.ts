@@ -71,6 +71,8 @@ import {
 	RULES_INTERVIEW_MARKER,
 	replyPrompt,
 	restartResumePrompt,
+	resumeCancelledPrompt,
+	resumeDonePrompt,
 	retroBatchPrompt,
 	rulesSizeParkReason,
 	rulesSizeReprompt,
@@ -42023,12 +42025,14 @@ describe("work turn main guard (own project)", () => {
 		expect(await store.getMainHoldTip()).toBe(strayTip);
 	});
 
-	// OTTR-1375 send-back 3: the merge agent never moves main — the board's own
-	// server-side fast-forward does. A main move while a merge run is open
-	// latches like any other move (there is no deferral: an open merge run
-	// proves nothing about the tip's provenance), and the merge's push refuses
-	// while the latch stands.
-	test("a main move during an open merge run latches and the merge's push refuses", async () => {
+	// OTTR-1412 (the OTTR-1375 merge-settle-order work-check blocker): the opposite
+	// settle order must not deadlock. The merge agent advanced main mid-window; when
+	// the work turn settles first, latching the tip would refuse the merge's own push
+	// before serverMergePush can produce the receipt, and no receipt would ever clear
+	// the hold. The settle defers instead: the park names the open merge card and
+	// carries a tracked resumeWhenDone, and latches nothing. The merge lands its
+	// receipt; the resume fires; the released turn settles clean.
+	test("a work turn that settles first defers to the open merge and releases after it lands", async () => {
 		const g = await guardRepoWithOrigin();
 		const { store, run } = g;
 		run(["checkout", "-q", "-b", "ott/m"]);
@@ -42067,51 +42071,52 @@ describe("work turn main guard (own project)", () => {
 				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
 					record.runs.push(o);
 					await o.onSession?.("sess-1");
-					if (record.runs.length === 1) {
-						// The work run waits until the merge agent has moved main,
-						// then settles while the merge turn is still open.
-						workEntered.resolve();
-						await mergeStarted.promise;
+					// The merge run: the agent fast-forwards main itself (the
+					// project's AGENTS.md flow) and holds its integrated report
+					// until the deferred assertions ran. The handle returns at
+					// once (the run is open in the loop's running map); only
+					// `done` waits, the way a real run stays open while it works.
+					if (o.board?.taskId === merger.id) {
+						run(["update-ref", "refs/heads/main", mergeTip]);
+						const m = Bun.spawnSync(
+							["git", "rev-parse", "--verify", "-q", "refs/heads/ott/m"],
+							{
+								cwd: store.path,
+								stdout: "pipe",
+								stderr: "pipe",
+								env: fixtureGitEnv(),
+							},
+						);
+						if (m.exitCode === 0) run(["branch", "-D", "ott/m"]);
+						mergeStarted.resolve();
 						return {
-							pid: 4243,
-							done: Promise.resolve(
-								runResult({
+							pid: 4242,
+							done: (async () => {
+								await mergeRelease.promise;
+								return runResult({
 									outcome: {
-										status: "answered",
-										summary: "did it",
+										status: "integrated",
+										summary: "landed",
 									} satisfies Outcome,
-								}),
-							),
+								});
+							})(),
 							kill: async () => {},
 						};
 					}
-					// The merge agent fast-forwards main itself and holds its
-					// integrated report until the work turn has settled. The handle
-					// returns at once (the run is open in the loop's running map);
-					// only `done` waits, the way a real run stays open while it works.
-					run(["update-ref", "refs/heads/main", mergeTip]);
-					const m = Bun.spawnSync(
-						["git", "rev-parse", "--verify", "-q", "refs/heads/ott/m"],
-						{
-							cwd: store.path,
-							stdout: "pipe",
-							stderr: "pipe",
-							env: fixtureGitEnv(),
-						},
-					);
-					if (m.exitCode === 0) run(["branch", "-D", "ott/m"]);
-					mergeStarted.resolve();
+					// The work run waits until the merge agent has moved main,
+					// then settles while the merge turn is still open.
+					workEntered.resolve();
+					await mergeStarted.promise;
 					return {
-						pid: 4242,
-						done: (async () => {
-							await mergeRelease.promise;
-							return runResult({
+						pid: 4243,
+						done: Promise.resolve(
+							runResult({
 								outcome: {
-									status: "integrated",
-									summary: "landed",
+									status: "answered",
+									summary: "did it",
 								} satisfies Outcome,
-							});
-						})(),
+							}),
+						),
 						kill: async () => {},
 					};
 				},
@@ -42123,21 +42128,26 @@ describe("work turn main guard (own project)", () => {
 		await mergeStarted.promise;
 		await workDone;
 		await flushPromises();
-		// The work settle latched the unexplained tip and named the merge card.
+		// The settle deferred: the park names the open merge card, waits on it,
+		// and latches nothing — the merge's own push must stay free to land.
 		const after = (await store.getTask(task.id))!;
 		expect(after.state).toBe("needs_you");
 		expect(after.needsReason).toContain("not on the card branch");
 		expect(after.needsReason).toContain(`card ${merger.id}`);
-		expect(await store.getMainHoldTip()).toBe(mergeTip);
-		// The merge settles: its own push refuses while the latch stands.
+		expect(after.needsReason).toContain("re-checks when that merge settles");
+		expect(after.resumeWhenDone).toBe(merger.id);
+		expect(await store.getMainHoldTip()).toBeNull();
+		// The merge settles: nothing latched, so its own push lands and the
+		// receipt explains the tip the agent moved.
 		mergeRelease.resolve();
 		await mergeDone;
 		await flushPromises();
 		const merged = (await store.getTask(merger.id))!;
-		expect(merged.stage).toBe("merging");
-		expect(merged.state).toBe("needs_you");
-		expect(merged.needsReason).toContain("latched unresolved tip");
-		// Nothing published: origin stays at the base, no receipt exists.
+		expect(merged.stage).toBe("done");
+		expect(await store.getMainReceipt()).toMatchObject({
+			tip: mergeTip,
+			branch: "main",
+		});
 		const originTip = Bun.spawnSync(["git", "rev-parse", "main"], {
 			cwd: g.origin,
 			stdout: "pipe",
@@ -42146,9 +42156,126 @@ describe("work turn main guard (own project)", () => {
 		})
 			.stdout.toString()
 			.trim();
-		expect(originTip).toBe(g.base);
-		expect(await store.getMainReceipt()).toBeNull();
-		expect(await store.getMainHoldTip()).toBe(mergeTip);
+		expect(originTip).toBe(mergeTip);
+		// The supervisor's resume pass queues the card when the awaited merge
+		// card reaches done (the pass's write is supervisor-tested); the released
+		// turn re-judges the guard against the fresh base and settles clean.
+		await store.updateTask(task.id, {
+			state: "queued",
+			pendingPrompt: resumeDonePrompt(merger.id, "merge other work"),
+			pendingBy: "supervisor",
+			needsReason: null,
+			queuedAt: Date.now(),
+			resumeAfter: null,
+			resumeWhenDone: null,
+			asked: null,
+		});
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+		const released = (await store.getTask(task.id))!;
+		expect(released.state).toBe("idle");
+		expect(released.needsReason).toBeNull();
+		expect(released.resumeWhenDone).toBeNull();
+		expect(await store.getMainHoldTip()).toBeNull();
+	});
+
+	// OTTR-1412: a stopped run inside the same window defers the same way — the
+	// stop park carries the deferral ask and the tracked wait, and no latch
+	// stands, so the open merge can still land its receipt.
+	test("a stopped run in the same window defers with the tracked wait and latches nothing", async () => {
+		const g = await guardRepoWithOrigin();
+		const { store, run } = g;
+		run(["checkout", "-q", "-b", "ott/m"]);
+		writeFileSync(join(store.path, "m.txt"), "merge work\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "merge work"]);
+		const mergeTip = run(["rev-parse", "ott/m"]);
+		run(["checkout", "-q", "main"]);
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+		});
+		const merger = await store.createTask("merge other work");
+		await store.updateTask(merger.id, {
+			stage: "merging",
+			branch: "ott/m",
+			worktree: "wt-m",
+			mainBase: g.base,
+		});
+		const record = baseRecord();
+		const mergeStarted = Promise.withResolvers<void>();
+		const mergeRelease = Promise.withResolvers<void>();
+		const workRelease = Promise.withResolvers<void>();
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				serverMergePush: realServerMergePush,
+				worktreeLinked: async () => false,
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					if (o.board?.taskId === merger.id) {
+						// The merge agent moves main mid-window and holds its report.
+						run(["update-ref", "refs/heads/main", mergeTip]);
+						mergeStarted.resolve();
+						return {
+							pid: 4242,
+							done: (async () => {
+								await mergeRelease.promise;
+								return runResult({
+									outcome: {
+										status: "integrated",
+										summary: "landed",
+									} satisfies Outcome,
+								});
+							})(),
+							kill: async () => {},
+						};
+					}
+					// The work run stays alive until the test's stop resolves it.
+					return {
+						pid: 4243,
+						done: (async () => {
+							await workRelease.promise;
+							return runResult({ killed: true });
+						})(),
+						kill: async () => {
+							workRelease.resolve();
+						},
+					};
+				},
+			}),
+		);
+		const workDone = loop.runTurn(store.name, task.id);
+		const mergeDone = loop.runTurn(store.name, merger.id);
+		await mergeStarted.promise;
+		await flushPromises();
+		// The operator stops the work card while the merge run is open.
+		await loop.stopTurn(project, task.id);
+		await workDone;
+		await flushPromises();
+		// The stop park carries the deferral ask and the tracked wait; no latch.
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("not on the card branch");
+		expect(after.needsReason).toContain(`card ${merger.id}`);
+		expect(after.resumeWhenDone).toBe(merger.id);
+		expect(await store.getMainHoldTip()).toBeNull();
+		// The merge still lands its receipt while the stopped card waits.
+		mergeRelease.resolve();
+		await mergeDone;
+		await flushPromises();
+		expect((await store.getTask(merger.id))!.stage).toBe("done");
+		expect(await store.getMainReceipt()).toMatchObject({
+			tip: mergeTip,
+			branch: "main",
+		});
+		expect(await store.getMainHoldTip()).toBeNull();
 	});
 
 	// OTTR-1375 send-back: a merge settle whose run started before the operator
@@ -44186,9 +44313,34 @@ describe("work turn main guard (own project)", () => {
 		await workTurn;
 		gates.resolve({ ok: false, output: "check failed" });
 		await mergeTurn;
+		// The settle deferred to the open recovery: the park names the merge card,
+		// waits on it, and latches nothing while the merge run was open.
+		const afterWork = (await store.getTask(work.id))!;
+		expect(afterWork.state).toBe("needs_you");
+		expect(afterWork.needsReason).toContain(`card ${merger.id}`);
+		expect(afterWork.resumeWhenDone).toBe(merger.id);
+		expect(await store.getMainHoldTip()).toBeNull();
+		// The recovery failed (the gates refused), so the merger queues the rebase
+		// turn, and the receipt the recovery produced still persists on its row.
+		expect((await store.getTask(merger.id))!.mainBase).toBe("replayed");
+		// The tip the recovery never explained is still unresolved. The operator
+		// cancels the merge card; the tracked wait fires; the released turn
+		// re-judges: nothing receipts the foreign tip, so it latches now.
+		await loop.cancel(project, merger.id, false);
+		await store.updateTask(work.id, {
+			state: "queued",
+			pendingPrompt: resumeCancelledPrompt(merger.id, "merge work"),
+			pendingBy: "supervisor",
+			needsReason: null,
+			queuedAt: Date.now(),
+			resumeAfter: null,
+			resumeWhenDone: null,
+			asked: null,
+		});
+		await loop.runTurn(store.name, work.id);
+		await flushPromises();
 		expect((await store.getTask(work.id))!.state).toBe("needs_you");
 		expect(await store.getMainHoldTip()).toBe("foreign");
-		expect((await store.getTask(merger.id))!.mainBase).toBe("replayed");
 	});
 	test("operation receipts exclude shared ref writes after their updates", async () => {
 		for (const operation of ["fast-forward", "reset", "rebase"] as const) {
@@ -44292,8 +44444,21 @@ describe("work turn main guard (own project)", () => {
 			operationDone.resolve();
 			await mergeTurn;
 			expect((await store.getTask(merger.id))!.mainBase).toBe("produced");
-			expect((await store.getTask(work.id))!.state).toBe("needs_you");
-			expect(await store.getMainHoldTip()).toBe("foreign");
+			const afterWork = (await store.getTask(work.id))!;
+			expect(afterWork.state).toBe("needs_you");
+			if (operation === "fast-forward") {
+				// The work settle ran while the push was still in flight: it
+				// deferred to the open merge run, named its card, and latched
+				// nothing — the push's own receipt will adjudicate the tip.
+				expect(afterWork.needsReason).toContain(`card ${merger.id}`);
+				expect(afterWork.resumeWhenDone).toBe(merger.id);
+				expect(await store.getMainHoldTip()).toBeNull();
+			} else {
+				// The merge turn had already settled: the unexplained foreign tip
+				// latches, and the operation's receipt covers only "produced".
+				expect(afterWork.needsReason).toContain("not on the card branch");
+				expect(await store.getMainHoldTip()).toBe("foreign");
+			}
 		}
 	});
 

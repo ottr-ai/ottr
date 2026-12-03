@@ -40,7 +40,29 @@ main checkout from work turns; the operator reset main by hand both times.
     longer names the branch — the board forces nothing and treats it as a hold.
   - Moved tip is not on the card branch, or the reset refused: the ask replaces the
     card's park reason (the ask is the actionable one; the turn row and log keep the
-    old text) and the tip is latched as an unresolved project violation.
+    old text) and the tip is latched as an unresolved project violation. The one
+    exception is the deferral below: while a merge turn of the project is still open,
+    the settle parks without latching and waits on that merge's landing.
+- The deferral (OTTR-1412): a stray tip that a still-open merge turn's landing will
+  adjudicate must not latch. The latch would refuse that merge's own push
+  (`serverPush`) before `serverMergePush` can run, so the receipt that explains the
+  tip could never exist — the project deadlocks until an operator intervenes (the
+  merge-settle-order work-check blocker of OTTR-1375). Instead the settle parks the
+  work card with the deferral ask and a tracked `resumeWhenDone` on the open merge
+  turn's card, and writes no latch. The merge settles: a landed push receipts the
+  published tip (a project whose AGENTS.md keeps the agent-side merge lands the
+  receipt for the tip its agent moved, through the landed push's own
+  `onTargetUpdate`), the merge card reaches done, the supervisor's resume pass
+  requeues the work card, and the released turn's guard re-judges clean against the
+  fresh recorded base. When the awaited merge never lands (it fails, or the operator
+  cancels it), the resume still fires on a cancelled target, and the re-judged guard
+  then latches and asks. The deferral window writes no latch, and the dispatch
+  records no tip the guard would not accept: the row's base keeps the last accepted
+  value while a stray tip stands (the settle re-judges from it), so no dispatch can
+  launder the tip into a trusted baseline, before or after the landing. A tip equal
+  to the merge's integration head stays indistinguishable from the agent-side merge
+  that the landed push receipts; `mergePushPreflight` still refuses any local target
+  past the integration head, so a forged descendant tip cannot ride the push.
 - Before a merge turn starts (at claim time, git reads outside the store claim
   transaction), two holds run in order:
   1. The project latch: the unresolved tip the guard latched lives in the project
@@ -89,16 +111,21 @@ past the receipt tip is a violation as before.
 
 Send-back rules (OTTR-1375 review):
 
-- Decision (send-back 3, premise replaced): the merge agent never moves main —
+- Decision (send-back 3, premise replaced; the latch-while-a-merge-is-open part is
+  superseded by OTTR-1412's deferral above): the merge agent never moves main —
   the board's own server-side fast-forward does (OTTR-987). The earlier
-  receipt-for-the-agent-ff and deferral-while-a-merge-run-is-open approaches
-  were unsound: the agent-side ff's provenance is unprovable by construction
-  (the agent's own movement is indistinguishable from a worker forgery in the
-  shared gitdir), so no receipt or deferral for it can be fail-safe. A main
-  move while a merge run is open latches like any other move, and the merge's
-  push refuses while the latch stands — the project where an AGENTS.md still
-  tells the merge agent to fast-forward holds its merges until that AGENTS.md
-  changes (the agent-data card).
+  receipt-for-the-agent-ff approach was unsound: the agent-side ff's provenance is
+  unprovable by construction (the agent's own movement is indistinguishable from a
+  worker forgery in the shared gitdir), so no receipt for it can be claimed at
+  settle time. Send-back 3 answered that deadlock with "latch and let the merge's
+  push refuse"; the OTTR-1375 work check proved that refusal precedes
+  `serverMergePush`, so the receipt that explains the tip could never exist and the
+  hold never lifted without an operator. OTTR-1412 replaces the immediate latch
+  with the deferral: while a merge turn of the project is still open, the work
+  settle parks on that merge's card without latching, and the merge's own landing
+  stays the only adjudicator of the tip. The deferral does not re-read any shared
+  ref to exempt a tip: no exemption reads a live head, and the merge's push keeps
+  every preflight guard.
 - The active merge's push never reads a live head to exempt its own tip: the
   earlier "publishes its own integration head" exemption re-resolved the
   worktree HEAD or the task branch at push time — shared refs a worker can
@@ -220,6 +247,14 @@ agent-facing prompt changes. Added board copy:
 
 - Ask, mover known, inserted after the first sentence of the settle ask:
   `A merge turn of card <id> ran in this window and may have moved main.`
+- Deferral ask (OTTR-1412), the park a settle writes while a merge turn of the
+  project is still open: starts with the shared prefix, names the moved tip and
+  the card branch, then names the open merge card and the wait:
+  `Main moved to <tip>, which is not on the card branch <branch>. A merge turn of
+  card <id> is still settling; its landing will verify this tip and receipt it, or
+  refuse it. This card waits for that merge to settle, and the board re-checks
+  then.` The park carries no Trust button: `ProjectView.mainHold` is null while no
+  latch stands.
 - Held-merge ask, mover known, inserted after the first sentence:
   `(card <id> moved it)`
 - Project advisory: `Main holds at <code><tip></code>: a work turn moved main
@@ -341,9 +376,10 @@ settings row is ever deleted). Park reasons are display text only.
 23. The latch release fires only when the live tip is at or before the receipt
     tip of the same branch; a descendant of the receipt tip holds.
 24. A queued merge under the latch reads the main hold in the board report.
-25. A main move during an open merge run latches like any other move, and the
-    merge's push then refuses while the latch stands: the merge agent never
-    moves main (send-back 3 decision).
+25. A main move during an open merge run defers, never latches (OTTR-1412; the
+    send-back 3 latch-and-refuse contract is superseded): the work settle parks
+    with the deferral ask and a tracked wait on the open merge card, and the
+    merge's own push can still land its receipt.
 26. acceptMainTip and clearMainHoldIfTip are compare-and-clear: a latch that
     moved to another tip refuses the operation and keeps its hold.
 27. An operator acceptance landing mid-settle keeps its receipt: the settle's
@@ -358,6 +394,16 @@ settings row is ever deleted). Park reasons are display text only.
     fast-forward proceeds (send-back 3).
 31. The Trust route accepts a 64-hex SHA-256 tip from a real SHA-256
     repository (send-back 3).
+32. The deferral sequence (OTTR-1412, real git repos, real store, real push,
+    fails before the change): the merge agent moves main mid-window and holds
+    its integrated report; the work turn settles first. The settle latches
+    nothing, parks with the deferral ask naming the open merge card, and
+    stores `resumeWhenDone` on it. The merge then lands: origin holds the tip,
+    the receipt names it, the merge card reaches done. After the
+    supervisor-shaped resume the released turn settles clean: no hold, no
+    latch, the wait spent.
+33. A killed run inside the same window defers the same way: the stop park
+    carries the deferral ask and the tracked wait, and no latch stands.
 
 
 ## Non-goals
