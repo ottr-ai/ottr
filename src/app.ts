@@ -11078,7 +11078,9 @@ export async function createApp(deps: AppDeps) {
 		const parsed = await readJson(req);
 		if ("error" in parsed) return parsed.error;
 		const tip = typeof parsed.body.tip === "string" ? parsed.body.tip : "";
-		if (!/^[0-9a-f]{40}$/.test(tip))
+		// SHA-1 and SHA-256 commit ids both validate: the Git layer supports both
+		// object formats, and a SHA-256 repository's tips are 64 hex characters.
+		if (!/^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(tip))
 			return json({ error: "tip must name the latched commit" }, 400);
 		const hold = await e.store.getMainHold().catch(() => null);
 		if (hold === null) return json({ error: "no main hold stands" }, 409);

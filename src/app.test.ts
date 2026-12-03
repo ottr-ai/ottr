@@ -16891,6 +16891,84 @@ describe("main-trust route (OTTR-1375)", () => {
 	});
 });
 
+// OTTR-1375 send-back 3: the Git layer supports SHA-256 object formats, and a
+// SHA-256 repository's commit ids are 64 hex characters — the route must accept
+// them (a 40-hex-only check 400s a real hold).
+describe("main-trust on a SHA-256 repository (OTTR-1375)", () => {
+	const run = (dir: string, cmd: string): string =>
+		execSync(cmd, { cwd: dir, stdio: "pipe", env: fixtureGitEnv() })
+			.toString()
+			.trim();
+
+	const setup = async (
+		name: string,
+	): Promise<{
+		store: ProjectStore;
+		projects: Map<string, Entry>;
+		mainTip: string;
+		cleanup: () => void;
+	}> => {
+		const dir = join(root, name);
+		run(root, `git init -q -b main --object-format=sha256 ${dir}`);
+		run(dir, "git config user.email t@t && git config user.name t");
+		writeFileSync(join(dir, "base.txt"), "x");
+		run(dir, "git add base.txt && git commit -qm base");
+		run(dir, "git checkout -qb stray");
+		writeFileSync(join(dir, "stray.txt"), "x");
+		run(dir, 'git add stray.txt && git commit -qm "stray work"');
+		const strayTip = run(dir, "git rev-parse stray");
+		// A SHA-256 repository's commit ids are 64 hex characters.
+		expect(strayTip).toMatch(/^[0-9a-f]{64}$/);
+		run(dir, "git checkout -q main");
+		run(dir, `git update-ref refs/heads/main ${strayTip}`);
+		const store = await ProjectStore.open(dir);
+		const entry: Entry = {
+			path: dir,
+			name,
+			store,
+			target: "origin/main",
+			gitless: false,
+			github: null,
+			protectedTarget: false,
+			remote: null,
+			dirty: false,
+			mainUnpushed: false,
+			mainBranch: "main",
+			latestRelease: null,
+			latestImage: null,
+			archReview: null,
+		};
+		await store.setMainHoldTip(strayTip, Date.now());
+		return {
+			store,
+			projects: new Map([[name, entry]]),
+			mainTip: strayTip,
+			cleanup: () => {
+				rmSync(dir, { recursive: true, force: true });
+			},
+		};
+	};
+
+	test("a 64-hex SHA-256 tip is accepted and lifts the hold", async () => {
+		const s = await setup("p-sha256trust");
+		try {
+			const m = await mount({ projects: s.projects });
+			const res = await m.call("/api/projects/p-sha256trust/main-trust", {
+				tip: s.mainTip,
+			});
+			expect(res.status).toBe(200);
+			expect(await s.store.getMainHoldTip()).toBeNull();
+			expect(await s.store.getMainReceipt()).toMatchObject({
+				tip: s.mainTip,
+				branch: "main",
+				by: "operator",
+			});
+		} finally {
+			s.cleanup();
+		}
+	});
+});
+
 // OTTR-605: a project whose origin exists but has no branch for the local main yet (the
 // new-project wizard pointed at an empty repo, the local Initial commit never pushed).
 // The board must show the aspirational origin/main target with mainUnpushed, the button

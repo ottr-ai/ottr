@@ -89,26 +89,31 @@ past the receipt tip is a violation as before.
 
 Send-back rules (OTTR-1375 review):
 
-- Deferral while a merge run is open: when a merge turn's agent run is still
-  open inside the guard window, the tip may be that merge's own agent-side
-  fast-forward. Latching it then would refuse the merge's own push and
-  deadlock the project with no release. The settle defers the latch: the card
-  parks with the question (the ask names the running merge card), the board
-  writes no hold and no base row, and the guard re-arms after the run closes —
-  the merge's landed receipt covers the tip, or the next settle latches it. A
-  merge past its run (a settle in recovery, merge gates, or a rebase) no
-  longer explains a new tip: the settle latches it normally.
+- Decision (send-back 3, premise replaced): the merge agent never moves main —
+  the board's own server-side fast-forward does (OTTR-987). The earlier
+  receipt-for-the-agent-ff and deferral-while-a-merge-run-is-open approaches
+  were unsound: the agent-side ff's provenance is unprovable by construction
+  (the agent's own movement is indistinguishable from a worker forgery in the
+  shared gitdir), so no receipt or deferral for it can be fail-safe. A main
+  move while a merge run is open latches like any other move, and the merge's
+  push refuses while the latch stands — the project where an AGENTS.md still
+  tells the merge agent to fast-forward holds its merges until that AGENTS.md
+  changes (the agent-data card).
 - The active merge's push never reads a live head to exempt its own tip: the
   earlier "publishes its own integration head" exemption re-resolved the
   worktree HEAD or the task branch at push time — shared refs a worker can
   rewrite after the agent reported — and is removed. The active merge's hold
   release uses only the receipt, and the deadlock coverage comes from the
-  deferral rule above.
-- Every latch clear is compare-and-clear (`clearMainHoldIfTip`), and the
-  operator's acceptance is one atomic settings operation (`acceptMainTip`):
-  compare the latch, write the receipt, clear the latch. A settle that
-  re-latches another commit while a route or claim decides never loses its
-  hold to the stale decision.
+  decision above.
+- Every latch clear is compare-and-clear and targets the observed latch
+  (`clearMainHoldIfTip(latched)`), never the live tip: a stale ancestor latch
+  lifts even when the live tip moved past it on the receipt's cover, and a
+  settle that re-latched another commit first keeps its hold. The operator's
+  acceptance is one atomic settings operation (`acceptMainTip`): compare the
+  latch, write the receipt, clear the latch.
+- The Trust route validates SHA-1 and SHA-256 commit ids: the Git layer
+  supports both object formats, and a SHA-256 repository's tips are 64 hex
+  characters.
 - The landed-before-attempt recovery path issues no receipt: its verdict reads
   the shared `refs/remotes/origin/<branch>` ref a worker can rewrite, so a
   receipt from it would launder a forged tip. Only the fast-forward it applies
@@ -325,9 +330,9 @@ settings row is ever deleted). Park reasons are display text only.
 23. The latch release fires only when the live tip is at or before the receipt
     tip of the same branch; a descendant of the receipt tip holds.
 24. A queued merge under the latch reads the main hold in the board report.
-25. Opposite settle order (send-back): the merge agent advances main while a
-    work turn runs; the work settle runs first, defers the latch to the
-    in-flight merge, and the merge lands its receipt; a following merge starts.
+25. A main move during an open merge run latches like any other move, and the
+    merge's push then refuses while the latch stands: the merge agent never
+    moves main (send-back 3 decision).
 26. acceptMainTip and clearMainHoldIfTip are compare-and-clear: a latch that
     moved to another tip refuses the operation and keeps its hold.
 27. An operator acceptance landing mid-settle keeps its receipt: the settle's
@@ -337,6 +342,11 @@ settings row is ever deleted). Park reasons are display text only.
 29. The push refuses a latched tip however the live refs name it: no
     exemption reads a live head, so a worker-rewritten worktree HEAD or task
     branch cannot publish a foreign tip or earn a receipt (send-back 2).
+30. A receipt-covered live tip clears the OBSERVED latch: a stale ancestor
+    latch lifts at the claim and at the push, and a later legitimate
+    fast-forward proceeds (send-back 3).
+31. The Trust route accepts a 64-hex SHA-256 tip from a real SHA-256
+    repository (send-back 3).
 
 
 ## Non-goals

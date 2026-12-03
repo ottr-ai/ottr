@@ -39222,15 +39222,13 @@ describe("work turn main guard (own project)", () => {
 		return { store, run, base: run(["rev-parse", "main"]), origin };
 	}
 
-	// OTTR-1375: the incident sequence — a merge turn fast-forwards main itself
-	// (agent-data's AGENTS.md flow) while a work turn of another card runs. The
-	// merge agent removes its worktree link and branch, so the integration head is
-	// gone and the landed push is the only receipt. The work settle must exempt the
-	// landed tip, and the next merge must start.
-	test("a merge turn's own fast-forward while a work turn runs does not latch", async () => {
+	// OTTR-1375 send-back 3: the merge agent never moves main. The legitimate
+	// flow is the board's own server-side fast-forward (OTTR-987), which lands a
+	// receipt a concurrent work turn's settle reads — so a work turn whose
+	// window spans the merge's landing neither latches nor parks.
+	test("a board-side fast-forward during a work turn does not latch", async () => {
 		const g = await guardRepoWithOrigin();
 		const { store, run } = g;
-		// The merge card's branch: one commit past the base — the tip the merge publishes.
 		run(["checkout", "-q", "-b", "ott/m"]);
 		writeFileSync(join(store.path, "m.txt"), "merge work\n");
 		run(["add", "."]);
@@ -39245,11 +39243,16 @@ describe("work turn main guard (own project)", () => {
 			branch: "ott/x",
 			worktree: "wt-x",
 		});
+		// The merge turn runs from a real linked worktree, so the board's
+		// server-side fast-forward resolves the integration head exactly as in
+		// production.
+		const wtM = join(store.path, "wt-m");
+		run(["worktree", "add", "-q", wtM, "ott/m"]);
 		const merger = await store.createTask("merge other work");
 		await store.updateTask(merger.id, {
 			stage: "merging",
 			branch: "ott/m",
-			worktree: "wt-m",
+			worktree: wtM,
 			mainBase: g.base,
 		});
 		const record = baseRecord();
@@ -39260,18 +39263,13 @@ describe("work turn main guard (own project)", () => {
 			fakeOps(record, {
 				...realReads(),
 				serverMergePush: realServerMergePush,
-				// The agent removed the worktree link before reporting, so the
-				// integration head is gone and the fast-forward early-returns.
-				worktreeLinked: async () => false,
 				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
 					record.runs.push(o);
-					console.error("DBG startRun", record.runs.length);
 					await o.onSession?.("sess-1");
 					if (record.runs.length === 1) {
 						// The work run stays open until the merge turn has settled.
 						entered.resolve();
 						await workGate.promise;
-						console.error("DBG work released");
 						return {
 							pid: 4243,
 							done: Promise.resolve(
@@ -39285,19 +39283,8 @@ describe("work turn main guard (own project)", () => {
 							kill: async () => {},
 						};
 					}
-					// The merge agent fast-forwards main itself and removes its
-					// worktree link and task branch before reporting.
-					run(["update-ref", "refs/heads/main", mergeTip]);
-					const m = Bun.spawnSync(
-						["git", "rev-parse", "--verify", "-q", "refs/heads/ott/m"],
-						{
-							cwd: store.path,
-							stdout: "pipe",
-							stderr: "pipe",
-							env: fixtureGitEnv(),
-						},
-					);
-					if (m.exitCode === 0) run(["branch", "-D", "ott/m"]);
+					// The merge agent never moves main; the branch tip it reports
+					// is what the board's own fast-forward lands.
 					return {
 						pid: 4242,
 						done: Promise.resolve(
@@ -39315,11 +39302,10 @@ describe("work turn main guard (own project)", () => {
 		);
 		const workDone = loop.runTurn(store.name, task.id);
 		await entered.promise;
-		console.error("DBG work dispatched");
 		await loop.runTurn(store.name, merger.id);
-		console.error("DBG merge turn done");
 		await flushPromises();
-		// The landed push wrote the receipt through the real merge machinery.
+		// The board's fast-forward landed the receipt through the real merge
+		// machinery: origin and the receipt name the reviewed tip.
 		expect(await store.getMainReceipt()).toMatchObject({
 			tip: mergeTip,
 			branch: "main",
@@ -39328,10 +39314,11 @@ describe("work turn main guard (own project)", () => {
 		workGate.resolve();
 		await workDone;
 		await flushPromises();
-		// The work settle exempted the merge turn's own fast-forward.
+		// The work settle exempted the board's own landed tip.
 		const after = (await store.getTask(task.id))!;
 		expect(after.needsReason).toBeNull();
 		expect(await store.getMainHoldTip()).toBeNull();
+		expect(await refTip(store.path, "refs/heads/main")).toBe(mergeTip);
 		// The next merge of the project starts and lands.
 		const third = await store.createTask("merge third work");
 		await store.updateTask(third.id, {
@@ -39346,45 +39333,6 @@ describe("work turn main guard (own project)", () => {
 		expect(done3.stage).toBe("done");
 	});
 
-	// OTTR-1375: the receipt survives restarts in the store, so it exempts the
-	// landed tip even when the in-memory receipts are empty.
-	test("a persisted receipt exempts the landed tip at the work settle", async () => {
-		const { store, run } = await guardRepo();
-		run(["checkout", "-q", "-b", "stray"]);
-		writeFileSync(join(store.path, "stray.txt"), "stray\n");
-		run(["add", "."]);
-		run(["commit", "-q", "-m", "stray work"]);
-		const strayTip = run(["rev-parse", "stray"]);
-		run(["checkout", "-q", "main"]);
-		// The receipt a previous process's merge settle wrote.
-		await store.setMainReceipt(strayTip, "main", Date.now());
-		const record = baseRecord();
-		const project = fakeProject(store);
-		project.target = "origin/main";
-		const task = await store.createTask("work please");
-		await store.updateTask(task.id, {
-			stage: "in_progress",
-			branch: "ott/x",
-			worktree: "wt-x",
-		});
-		const loop = holdFollowUps(
-			new Map([[store.name, project]]),
-			fakeOps(record, {
-				...realReads(),
-				...movingRun(record, run, strayTip),
-			}),
-		);
-		await loop.runTurn(store.name, task.id);
-		await flushPromises();
-		const after = (await store.getTask(task.id))!;
-		expect(after.needsReason).toBeNull();
-		expect(await store.getMainHoldTip()).toBeNull();
-		// No reset: main keeps the landed tip.
-		expect(await refTip(store.path, "refs/heads/main")).toBe(strayTip);
-	});
-
-	// OTTR-1375: the receipt exempts only its own state. A work turn's own stray
-	// move past the receipt tip is a violation as before.
 	test("a work turn's own move past the receipt tip still latches", async () => {
 		const { store, run, base } = await guardRepo();
 		// The receipt tip: one landed commit on main (a merge the board pushed).
@@ -39561,12 +39509,12 @@ describe("work turn main guard (own project)", () => {
 		expect(await store.getMainHoldTip()).toBe(strayTip);
 	});
 
-	// OTTR-1375 send-back: the opposite settle order. The merge agent advances
-	// main and holds its report open; the work turn runs and settles first. The
-	// settle must defer the latch to the in-flight merge — latching it would
-	// refuse the merge's own push with no release. The merge then lands, writes
-	// the receipt, and a following merge starts.
-	test("a work settle defers the latch to an in-flight merge and the merge lands", async () => {
+	// OTTR-1375 send-back 3: the merge agent never moves main — the board's own
+	// server-side fast-forward does. A main move while a merge run is open
+	// latches like any other move (there is no deferral: an open merge run
+	// proves nothing about the tip's provenance), and the merge's push refuses
+	// while the latch stands.
+	test("a main move during an open merge run latches and the merge's push refuses", async () => {
 		const g = await guardRepoWithOrigin();
 		const { store, run } = g;
 		run(["checkout", "-q", "-b", "ott/m"]);
@@ -39600,6 +39548,8 @@ describe("work turn main guard (own project)", () => {
 				...realReads(),
 				serverMergePush: realServerMergePush,
 				worktreeLinked: async () => false,
+				// The refused push retries once; keep the wait out of the test.
+				pushRetryDelayMs: 5,
 				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
 					record.runs.push(o);
 					await o.onSession?.("sess-1");
@@ -39659,36 +39609,32 @@ describe("work turn main guard (own project)", () => {
 		await mergeStarted.promise;
 		await workDone;
 		await flushPromises();
-		// The work settle deferred the latch to the in-flight merge: the card
-		// parks with the in-flight question and no project hold stands.
+		// The work settle latched the unexplained tip and named the merge card.
 		const after = (await store.getTask(task.id))!;
 		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("not on the card branch");
 		expect(after.needsReason).toContain(`card ${merger.id}`);
-		expect(after.needsReason).toContain("still running");
-		expect(await store.getMainHoldTip()).toBeNull();
-		// The merge settles: the push proceeds and records the receipt.
+		expect(await store.getMainHoldTip()).toBe(mergeTip);
+		// The merge settles: its own push refuses while the latch stands.
 		mergeRelease.resolve();
 		await mergeDone;
 		await flushPromises();
 		const merged = (await store.getTask(merger.id))!;
-		expect(merged.stage).toBe("done");
-		expect(await store.getMainReceipt()).toMatchObject({
-			tip: mergeTip,
-			branch: "main",
-		});
-		expect(await store.getMainHoldTip()).toBeNull();
-		// A following merge of the project starts and lands.
-		const third = await store.createTask("merge third work");
-		await store.updateTask(third.id, {
-			stage: "merging",
-			branch: "ott/y",
-			worktree: "wt-y",
-			mainBase: g.base,
-		});
-		await loop.runTurn(store.name, third.id);
-		await flushPromises();
-		const done3 = (await store.getTask(third.id))!;
-		expect(done3.stage).toBe("done");
+		expect(merged.stage).toBe("merging");
+		expect(merged.state).toBe("needs_you");
+		expect(merged.needsReason).toContain("latched unresolved tip");
+		// Nothing published: origin stays at the base, no receipt exists.
+		const originTip = Bun.spawnSync(["git", "rev-parse", "main"], {
+			cwd: g.origin,
+			stdout: "pipe",
+			stderr: "pipe",
+			env: fixtureGitEnv(),
+		})
+			.stdout.toString()
+			.trim();
+		expect(originTip).toBe(g.base);
+		expect(await store.getMainReceipt()).toBeNull();
+		expect(await store.getMainHoldTip()).toBe(mergeTip);
 	});
 
 	// OTTR-1375 send-back: a merge settle whose run started before the operator
@@ -39980,27 +39926,6 @@ describe("work turn main guard (own project)", () => {
 		// The push refused: the card parks with the hold, origin keeps the
 		// reviewed tip, and the receipt never blesses the foreign tip.
 		const after = (await store.getTask(merger2.id))!;
-		console.error(
-			"DBG:",
-			after.stage,
-			after.state,
-			after.needsReason?.slice(0, 80),
-			"origin=",
-			Bun.spawnSync(["git", "rev-parse", "main"], {
-				cwd: g.origin,
-				stdout: "pipe",
-				env: fixtureGitEnv(),
-			})
-				.stdout.toString()
-				.trim()
-				.slice(0, 7),
-			"receipt=",
-			(await store.getMainReceipt())?.tip.slice(0, 7),
-			"latch=",
-			(await store.getMainHoldTip())?.slice(0, 7),
-			"runs=",
-			record.runs.length,
-		);
 		// The push refused outright: the card parks with the refusal, and the
 		// foreign tip cannot start, let alone land.
 		expect(after.stage).toBe("merging");
@@ -40116,6 +40041,127 @@ describe("work turn main guard (own project)", () => {
 		expect(receipt?.tip).toBe(acceptedTip);
 		expect(receipt?.by).toBe("operator");
 		// The acceptance cleared its latch and stays cleared.
+		expect(await store.getMainHoldTip()).toBeNull();
+	});
+
+	// OTTR-1375 send-back 3: a receipt-covered live tip clears the OBSERVED
+	// latch — a stale ancestor latch lifts at the claim, and a later legitimate
+	// fast-forward proceeds. Clearing the live tip instead left the ancestor
+	// latch standing over a covered tip.
+	test("a receipt-covered live tip clears the stale ancestor latch at the claim", async () => {
+		const { store, run, base } = await guardRepo();
+		// Two stray commits: the latch names the first tip; main sits at the
+		// second, which the receipt covers (the board landed it).
+		run(["checkout", "-q", "-b", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "one\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray one"]);
+		const latchTip = run(["rev-parse", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "two\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray two"]);
+		const coveredTip = run(["rev-parse", "stray"]);
+		run(["checkout", "-q", "main"]);
+		run(["update-ref", "refs/heads/main", coveredTip]);
+		await store.setMainReceipt(coveredTip, "main", Date.now());
+		await store.setMainHoldTip(latchTip, Date.now());
+		const merger = await store.createTask("merge other work");
+		await store.updateTask(merger.id, {
+			stage: "merging",
+			branch: "ott/y",
+			worktree: "wt-y",
+			mainBase: base,
+		});
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const record = baseRecord();
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "landed",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		await loop.runTurn(store.name, merger.id);
+		await flushPromises();
+		// The claim lifted the stale ancestor latch: the merge lands.
+		const held = (await store.getTask(merger.id))!;
+		expect(held.stage).toBe("done");
+		expect(await store.getMainHoldTip()).toBeNull();
+	});
+
+	// OTTR-1375 send-back 3: the active push clears the observed latch the same
+	// way — a receipt-covered live tip lifts a stale ancestor latch instead of
+	// refusing, so a later legitimate fast-forward is not blocked by it.
+	test("a receipt-covered live tip clears the stale ancestor latch at the push", async () => {
+		const { store, run, base } = await guardRepo();
+		run(["checkout", "-q", "-b", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "one\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray one"]);
+		const latchTip = run(["rev-parse", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "two\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray two"]);
+		const coveredTip = run(["rev-parse", "stray"]);
+		run(["checkout", "-q", "main"]);
+		run(["update-ref", "refs/heads/main", coveredTip]);
+		await store.setMainReceipt(coveredTip, "main", Date.now());
+		const merger = await store.createTask("merge other work");
+		await store.updateTask(merger.id, {
+			stage: "merging",
+			branch: "ott/y",
+			worktree: "wt-y",
+			mainBase: base,
+		});
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const record = baseRecord();
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				// The stale ancestor latch forms during the merge's own run, after
+				// its claim — exactly where a concurrent work settle leaves it.
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					await store.setMainHoldTip(latchTip, Date.now());
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "landed",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		await loop.runTurn(store.name, merger.id);
+		await flushPromises();
+		// The push lifted the stale ancestor latch and landed the merge.
+		const held = (await store.getTask(merger.id))!;
+		expect(held.stage).toBe("done");
 		expect(await store.getMainHoldTip()).toBeNull();
 	});
 
