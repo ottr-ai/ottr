@@ -94,11 +94,16 @@ const chromeEnv = {
 // the flag. The crashpad flag covers hosts whose crash-database path is unwritable
 // (the browser dies before the DevTools socket opens).
 let chrome = Bun.spawn(
-	chromeLaunchArgs(chromePath, userDir, { width: WIDTH, height: HEIGHT }, {
-		uid,
-		sandboxFallback: false,
-		extraArgs: [`--crash-databases-dir-parent=${userDir}`],
-	}),
+	chromeLaunchArgs(
+		chromePath,
+		userDir,
+		{ width: WIDTH, height: HEIGHT },
+		{
+			uid,
+			sandboxFallback: false,
+			extraArgs: [`--crash-databases-dir-parent=${userDir}`],
+		},
+	),
 	chromeEnv,
 );
 
