@@ -98,23 +98,25 @@ Send-back rules (OTTR-1375 review):
   the merge's landed receipt covers the tip, or the next settle latches it. A
   merge past its run (a settle in recovery, merge gates, or a rebase) no
   longer explains a new tip: the settle latches it normally.
-- The active merge publishes its own integration head: when the latch names
-  exactly the head this integrated merge is about to land, the merge is the
-  legitimate publisher; it pushes and records the receipt. A tip past the head
-  is still the unexplained advance and refuses.
+- The active merge's push never reads a live head to exempt its own tip: the
+  earlier "publishes its own integration head" exemption re-resolved the
+  worktree HEAD or the task branch at push time — shared refs a worker can
+  rewrite after the agent reported — and is removed. The active merge's hold
+  release uses only the receipt, and the deadlock coverage comes from the
+  deferral rule above.
 - Every latch clear is compare-and-clear (`clearMainHoldIfTip`), and the
   operator's acceptance is one atomic settings operation (`acceptMainTip`):
   compare the latch, write the receipt, clear the latch. A settle that
   re-latches another commit while a route or claim decides never loses its
   hold to the stale decision.
-- Operation order protects operator trust: a merge settle whose run started
-  before the operator accepted never overwrites that acceptance with its
-  older operation result. A settle whose run started after the acceptance
-  supersedes it.
 - The landed-before-attempt recovery path issues no receipt: its verdict reads
   the shared `refs/remotes/origin/<branch>` ref a worker can rewrite, so a
   receipt from it would launder a forged tip. Only the fast-forward it applies
   or verifies and the exact local tip a landed push publishes earn receipts.
+- No push exemption reads a live head. The active merge publishes only what
+  its operation receipts prove; a latched tip refuses the push (the operator
+  resolves or trusts it), and the deadlock coverage comes from the deferral
+  rule above, whose deferred latch never forms against an open merge run.
 - Re-latching a hold keeps the record's mover attribution: the window scan's
   card first, else the prior record's card. A bare write would erase the
   attribution the asks and the report read.
@@ -328,9 +330,13 @@ settings row is ever deleted). Park reasons are display text only.
     in-flight merge, and the merge lands its receipt; a following merge starts.
 26. acceptMainTip and clearMainHoldIfTip are compare-and-clear: a latch that
     moved to another tip refuses the operation and keeps its hold.
-27. A merge settle whose run started before the operator acceptance does not
-    overwrite the acceptance; one whose run started after it does.
+27. An operator acceptance landing mid-settle keeps its receipt: the settle's
+    receipt write re-reads the standing receipt inside one queued operation
+    and never overwrites an operator receipt (send-back 2).
 28. A re-latch of the hold keeps the mover attribution of the standing record.
+29. The push refuses a latched tip however the live refs name it: no
+    exemption reads a live head, so a worker-rewritten worktree HEAD or task
+    branch cannot publish a foreign tip or earn a receipt (send-back 2).
 
 
 ## Non-goals

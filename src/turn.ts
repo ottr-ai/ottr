@@ -8728,30 +8728,24 @@ export function createTurnLoop(
 						.targetContains(st.e.path, latched, `refs/heads/${short}`)
 						.catch(() => false))
 				) {
-					// Send-back: the opposite settle order — a work settle can latch
-					// this integrated merge's own tip before the merge settles.
-					// Refusing then deadlocks: the push never runs, so no receipt
-					// ever lands and nothing releases the hold. When the latched tip
-					// is exactly this merge's integration head, the merge is the
-					// legitimate publisher: land it and record the receipt. A tip
-					// past the head is still the unexplained advance and refuses.
-					const head =
-						(await ops
-							.integrationHead?.(st.loc.wt, st.task.branch ?? "")
-							.catch(() => null)) ?? null;
-					if (latched !== head) {
-						const hold = await st.store.getMainHold();
-						await st.log(
-							`! ${mainHeldAsk(latched, st.task.branch, hold?.by ?? null)}`,
-						);
-						return {
-							status: "failed" as const,
-							error: `main sits at or beyond the latched unresolved tip ${latched.slice(0, 7)}; resolve main before this merge can push`,
-						};
-					}
+					// Send-back 2: no exemption reads a live head here. The earlier
+					// "this merge's own integration head" exemption re-resolved the
+					// worktree HEAD or the task branch at push time — shared refs a
+					// worker can rewrite after the agent reported — so a foreign tip
+					// that reached the refs could pose as the reviewed head and get
+					// published with a receipt. The deadlock this exemption once
+					// served is covered by the settle's deferral while a merge run
+					// is open (the work settle never latches the tip in the first
+					// place). Exemptions come from operation receipts only, never
+					// from shared-ref reads: refuse.
+					const hold = await st.store.getMainHold();
 					await st.log(
-						`- the latched tip ${latched.slice(0, 7)} is this merge's own integration head; the push lands it and the settle records the receipt`,
+						`! ${mainHeldAsk(latched, st.task.branch, hold?.by ?? null)}`,
 					);
+					return {
+						status: "failed" as const,
+						error: `main sits at or beyond the latched unresolved tip ${latched.slice(0, 7)}; resolve main before this merge can push`,
+					};
 				}
 			}
 		}
@@ -10672,20 +10666,17 @@ export function createTurnLoop(
 	/** Preserve the operation's result across a restart without adopting a later
 	 * ref value from a concurrent work turn or a foreign detached checkout.
 	 * OTTR-1375: the receipt rides the same persist, so the guard's exemption
-	 * survives a restart like the card's base row does. Send-back: an operation
-	 * that started before the operator accepted never clobbers that acceptance
-	 * with its older result — a delayed settle must not revoke newer trust. */
+	 * survives a restart like the card's base row does. Send-back 2: the receipt
+	 * is one queued compare-and-set that re-reads the standing receipt at
+	 * execution time — an operator acceptance that landed while the settle ran
+	 * keeps its trust, and an operation that started before the acceptance never
+	 * clobbers it with its older result. */
 	async function recordMainBase(st: TurnSettle): Promise<void> {
 		if (st.kind === "merge" && st.mainTip !== null) {
 			await st.store.updateTask(st.id, { mainBase: st.mainTip });
 			const branch = localTargetBranch(st.header.target);
-			if (branch !== null) {
-				const standing = await st.store.getMainReceipt().catch(() => null);
-				const acceptedLater =
-					standing?.by === "operator" && standing.at > st.dispatch.runStartedAt;
-				if (!acceptedLater)
-					await st.store.setMainReceipt(st.mainTip, branch, Date.now());
-			}
+			if (branch !== null)
+				await st.store.recordOperationReceipt(st.mainTip, branch, Date.now());
 		}
 	}
 

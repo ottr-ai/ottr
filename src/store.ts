@@ -3872,6 +3872,47 @@ export class ProjectStore {
 		});
 	}
 
+	/** The receipt row's parsed record; the shared read behind getMainReceipt and
+	 * the guarded write. Null while no receipt stands. */
+	private async readMainReceiptRow(): Promise<{
+		tip: string;
+		branch: string;
+		at: number;
+		by?: string;
+	} | null> {
+		const row = await this.db
+			.query<{ value: string }, []>(
+				"SELECT value FROM settings WHERE key = 'main-receipt'",
+			)
+			.get();
+		if (row === null) return null;
+		const parsed: unknown = JSON.parse(row.value);
+		if (
+			typeof parsed === "object" &&
+			parsed !== null &&
+			"tip" in parsed &&
+			"branch" in parsed &&
+			typeof parsed.tip === "string" &&
+			parsed.tip !== "" &&
+			typeof parsed.branch === "string" &&
+			parsed.branch !== ""
+		) {
+			const r = parsed as {
+				tip: string;
+				branch: string;
+				at?: unknown;
+				by?: unknown;
+			};
+			return {
+				tip: r.tip,
+				branch: r.branch,
+				at: typeof r.at === "number" ? r.at : 0,
+				...(typeof r.by === "string" && r.by !== "" ? { by: r.by } : {}),
+			};
+		}
+		return null;
+	}
+
 	/** OTTR-1375: the trusted-tip receipt — the exact commit and branch of the last
 	 * tip the board's own merge machinery landed, or the tip the operator accepted
 	 * with "Trust this tip" (`by: "operator"`). A moved main tip at or before
@@ -3885,37 +3926,31 @@ export class ProjectStore {
 		by?: string;
 	} | null> {
 		return this.queue.run(async () => {
-			const row = await this.db
-				.query<{ value: string }, []>(
-					"SELECT value FROM settings WHERE key = 'main-receipt'",
-				)
-				.get();
-			if (row === null) return null;
-			const parsed: unknown = JSON.parse(row.value);
-			if (
-				typeof parsed === "object" &&
-				parsed !== null &&
-				"tip" in parsed &&
-				"branch" in parsed &&
-				typeof parsed.tip === "string" &&
-				parsed.tip !== "" &&
-				typeof parsed.branch === "string" &&
-				parsed.branch !== ""
-			) {
-				const r = parsed as {
-					tip: string;
-					branch: string;
-					at?: unknown;
-					by?: unknown;
-				};
-				return {
-					tip: r.tip,
-					branch: r.branch,
-					at: typeof r.at === "number" ? r.at : 0,
-					...(typeof r.by === "string" && r.by !== "" ? { by: r.by } : {}),
-				};
-			}
-			return null;
+			return await this.readMainReceiptRow();
+		});
+	}
+
+	/** OTTR-1375 send-back 2: the merge settle's receipt is one queued
+	 * compare-and-set that re-reads the standing receipt at execution time, so
+	 * an operator acceptance that landed earlier in the queue — even between the
+	 * settle's own earlier reads and this write — always stands. A board settle
+	 * never overwrites an operator receipt: operator trust yields only to a
+	 * later operator acceptance. The freshly landed tip stays trusted without a
+	 * receipt move through its card's base row, the in-memory receipts, and the
+	 * origin tracking ref. False when skipped. */
+	async recordOperationReceipt(
+		tip: string,
+		branch: string,
+		at: number,
+	): Promise<boolean> {
+		return this.queue.run(async () => {
+			const standing = await this.readMainReceiptRow();
+			if (standing?.by === "operator") return false;
+			await this.db.run(
+				"INSERT INTO settings (key, value) VALUES ('main-receipt', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+				[JSON.stringify({ tip, branch, at })],
+			);
+			return true;
 		});
 	}
 

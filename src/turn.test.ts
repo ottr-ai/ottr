@@ -170,6 +170,7 @@ import {
 	commitsAhead as realCommitsAhead,
 	fetchOriginBranch as realFetchOriginBranch,
 	fetchPrHead as realFetchPrHead,
+	integrationSha as realIntegrationSha,
 	prIntegrated as realPrIntegrated,
 	rebaseTargetBranch as realRebaseTargetBranch,
 	removeWorktree as realRemoveWorktree,
@@ -39768,7 +39769,7 @@ describe("work turn main guard (own project)", () => {
 		});
 	});
 
-	test("a merge settle after the acceptance supersedes the operator receipt", async () => {
+	test("a merge settle never supersedes an operator receipt", async () => {
 		const { store, run } = await guardRepo();
 		run(["checkout", "-q", "-b", "landed"]);
 		writeFileSync(join(store.path, "landed.txt"), "landed\n");
@@ -39777,7 +39778,8 @@ describe("work turn main guard (own project)", () => {
 		const landedTip = run(["rev-parse", "landed"]);
 		run(["checkout", "-q", "main"]);
 		run(["merge", "-q", "--ff-only", "landed"]);
-		// The acceptance predates the merge's run: the settle's newer operation wins.
+		// Send-back 2: operator trust yields only to a later operator acceptance.
+		// A board settle — however long after the acceptance — never overwrites it.
 		await store.setMainReceipt(
 			"f".repeat(40),
 			"main",
@@ -39831,9 +39833,12 @@ describe("work turn main guard (own project)", () => {
 		);
 		await loop.runTurn(store.name, merger.id);
 		await flushPromises();
-		expect(await store.getMainReceipt()).toMatchObject({
-			tip: landedTip,
+		// The settle skipped its receipt write: the operator receipt stands whole.
+		expect(await store.getMainReceipt()).toEqual({
+			tip: "f".repeat(40),
 			branch: "main",
+			by: "operator",
+			at: expect.any(Number),
 		});
 	});
 
@@ -39878,6 +39883,240 @@ describe("work turn main guard (own project)", () => {
 		const after = (await store.getTask(task.id))!;
 		expect(after.state).toBe("needs_you");
 		expect(after.needsReason).toContain("from the latched unresolved tip");
+	});
+
+	// OTTR-1375 send-back 2 (shared-ref TOCTOU): the push's latch release never
+	// reads a live head to exempt "its own" tip — a worker can rewrite the
+	// worktree HEAD or the task branch after the agent reported, so a foreign tip
+	// could pose as the reviewed head, get published, and earn a receipt. On the
+	// real loop, real store, real git and the real serverMergePush: the latched
+	// foreign tip refuses, origin keeps the reviewed tip, and no receipt blesses
+	// the foreign tip.
+	test("the push refuses a latched tip however the live refs name it", async () => {
+		const g = await guardRepoWithOrigin();
+		const { store, run } = g;
+		// Turn 1: the merge lands the reviewed tip M1 through the real push.
+		run(["checkout", "-q", "-b", "ott/m"]);
+		writeFileSync(join(store.path, "m.txt"), "reviewed\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "reviewed work"]);
+		const reviewed = run(["rev-parse", "ott/m"]);
+		run(["checkout", "-q", "main"]);
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const merger1 = await store.createTask("merge reviewed work");
+		await store.updateTask(merger1.id, {
+			stage: "merging",
+			branch: "ott/m",
+			worktree: "wt-m",
+			mainBase: g.base,
+		});
+		const record = baseRecord();
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				serverMergePush: realServerMergePush,
+				// The real live-head resolution: the exemption this test pins must
+				// see exactly what production's push-time read would see.
+				integrationHead: realIntegrationSha,
+				// The refused push retries once; keep the wait out of the test.
+				pushRetryDelayMs: 5,
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					if (record.runs.length > 1) {
+						// Turn 2: the worker moves main and the task branch to the
+						// foreign descendant and latches it, then the agent reports
+						// integrated — the settle's push sees the latch.
+						run(["update-ref", "refs/heads/main", foreign]);
+						run(["update-ref", "refs/heads/ott/m", foreign]);
+						await store.setMainHoldTip(foreign, Date.now());
+					}
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "landed",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		await loop.runTurn(store.name, merger1.id);
+		await flushPromises();
+		expect(await store.getMainReceipt()).toMatchObject({
+			tip: reviewed,
+			branch: "main",
+		});
+		// The unreviewed descendant a worker will move the shared refs to: the
+		// commit object exists on a detached HEAD, main stays at the reviewed tip.
+		writeFileSync(join(store.path, "evil.txt"), "unreviewed\n");
+		run(["add", "."]);
+		run(["checkout", "-q", "--detach", "main"]);
+		run(["commit", "-q", "-m", "unreviewed"]);
+		const foreign = run(["rev-parse", "HEAD"]);
+		expect(foreign).not.toBe(reviewed);
+		run(["checkout", "-q", "main"]);
+		// Turn 2 runs from a real linked worktree, so the push-time live head the
+		// old exemption re-read (the worktree HEAD) resolves exactly as in
+		// production.
+		const wt2 = join(store.path, "wt-m2");
+		run(["worktree", "add", "-q", wt2, "ott/m"]);
+		const merger2 = await store.createTask("merge again");
+		await store.updateTask(merger2.id, {
+			stage: "merging",
+			branch: "ott/m",
+			worktree: wt2,
+			mainBase: reviewed,
+		});
+		await loop.runTurn(store.name, merger2.id);
+		await flushPromises();
+		// The push refused: the card parks with the hold, origin keeps the
+		// reviewed tip, and the receipt never blesses the foreign tip.
+		const after = (await store.getTask(merger2.id))!;
+		console.error(
+			"DBG:",
+			after.stage,
+			after.state,
+			after.needsReason?.slice(0, 80),
+			"origin=",
+			Bun.spawnSync(["git", "rev-parse", "main"], {
+				cwd: g.origin,
+				stdout: "pipe",
+				env: fixtureGitEnv(),
+			})
+				.stdout.toString()
+				.trim()
+				.slice(0, 7),
+			"receipt=",
+			(await store.getMainReceipt())?.tip.slice(0, 7),
+			"latch=",
+			(await store.getMainHoldTip())?.slice(0, 7),
+			"runs=",
+			record.runs.length,
+		);
+		// The push refused outright: the card parks with the refusal, and the
+		// foreign tip cannot start, let alone land.
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("latched unresolved tip");
+		// Origin keeps the reviewed tip; the receipt never blesses the foreign tip.
+		const originTip = Bun.spawnSync(["git", "rev-parse", "main"], {
+			cwd: g.origin,
+			stdout: "pipe",
+			stderr: "pipe",
+			env: fixtureGitEnv(),
+		})
+			.stdout.toString()
+			.trim();
+		expect(originTip).toBe(reviewed);
+		expect(await store.getMainReceipt()).toMatchObject({ tip: reviewed });
+		expect(await store.getMainHoldTip()).toBe(foreign);
+	});
+
+	// OTTR-1375 send-back 2 (receipt-order race): the settle's receipt write is
+	// one queued compare-and-set that re-reads the standing receipt at execution
+	// time. The test injects the operator's acceptance into the exact gap the
+	// old read-then-write had — after the settle's read resolved, before its
+	// write ran — and the acceptance survives.
+	test("an operator acceptance landing mid-settle keeps its receipt", async () => {
+		const { store, run } = await guardRepo();
+		run(["checkout", "-q", "-b", "landed"]);
+		writeFileSync(join(store.path, "landed.txt"), "landed\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "landed work"]);
+		const landedTip = run(["rev-parse", "landed"]);
+		run(["checkout", "-q", "main"]);
+		run(["merge", "-q", "--ff-only", "landed"]);
+		// A board receipt stands when the settle's read runs — its tip is main's
+		// own tip, so the push's receipt release lets the settle proceed to the
+		// receipt write. The old read-then-write saw this non-operator receipt
+		// and wrote over the acceptance that landed in its gap.
+		await store.setMainReceipt(
+			run(["rev-parse", "main"]),
+			"main",
+			Date.now() - 60_000,
+		);
+		// The foreign tip the operator accepts; the hold names it so the
+		// acceptance's compare-and-clear matches.
+		const acceptedTip = "e".repeat(40);
+		await store.setMainHoldTip(acceptedTip, Date.now());
+		const merger = await store.createTask("merge other work");
+		await store.updateTask(merger.id, {
+			stage: "merging",
+			branch: "ott/y",
+			worktree: "wt-y",
+			mainBase: run(["rev-parse", "main"]),
+		});
+		const record = baseRecord();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		// The race injection: the settle's receipt read resolves, THEN the
+		// operator's acceptance is enqueued, THEN the settle's write runs.
+		const raw = store.getMainReceipt.bind(store);
+		let injected = false;
+		(store as { getMainReceipt: () => Promise<unknown> }).getMainReceipt =
+			async () => {
+				const r = await raw();
+				if (!injected) {
+					injected = true;
+					// The acceptance lands in the old read-then-write gap: after the
+					// settle's read resolved, before its write ran.
+					void store
+						.acceptMainTip(acceptedTip, "main", Date.now(), "operator")
+						.catch(() => {});
+				}
+				return r;
+			};
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				serverMergePush: async (
+					_mainPath: string,
+					_wt: string,
+					_target: string,
+					_taskBranch: string,
+					_leaseTip?: string | null,
+					_originUrl?: string | null,
+					_ff?: boolean,
+					onTargetUpdate?: (tip: string) => void,
+				) => {
+					onTargetUpdate?.(landedTip);
+					return { status: "pushed" as const, output: "" };
+				},
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "landed",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		await loop.runTurn(store.name, merger.id);
+		await flushPromises();
+		// The acceptance kept its receipt: tip and operator mark intact.
+		const receipt = await store.getMainReceipt();
+		expect(receipt?.tip).toBe(acceptedTip);
+		expect(receipt?.by).toBe("operator");
+		// The acceptance cleared its latch and stays cleared.
+		expect(await store.getMainHoldTip()).toBeNull();
 	});
 
 	// OTTR-1375 send-back: the hold ask names the merge card whose turn ran in the guard
