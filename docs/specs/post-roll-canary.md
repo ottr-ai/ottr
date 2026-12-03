@@ -1,6 +1,8 @@
 # Post-roll canary turn for each project uid
 
-Status: draft (OTTR-1361). This spec adds a canary turn to
+Status: draft (OTTR-1361; OTTR-1411 keeps the previous image until the canary
+ends, fixes the canary's own setup faults, and keeps the last report over a
+server restart). This spec adds a canary turn to
 `scripts/update-image.ts`, a canary mode to the worker `/run` route, and a
 board action that runs the same canary.
 
@@ -52,12 +54,12 @@ script runs these steps in this order and stops at the first failure:
 
 | Step | What it does |
 |---|---|
-| `store` | Opens `$PI_CODING_AGENT_DIR/agent.db` (else `$HOME/.omp/agent/agent.db`) read-write with `bun:sqlite`, reads `PRAGMA user_version`, and writes the same value back. That write is a real write transaction that changes no data. |
+| `store` | Opens `$PI_CODING_AGENT_DIR/agent.db` (else `$HOME/.omp/agent/agent.db`) read-write with `bun:sqlite`, sets `PRAGMA busy_timeout` to 5000 ms, reads `PRAGMA user_version`, and writes the same value back. That write is a real write transaction that changes no data. A real turn can hold the store's write lock when the canary starts (the 2026-12-03 roll failed asset-forge with `SQLITE_BUSY`); the timeout waits for the lock like sqlite's busy handler instead of failing the step at once. |
 | `run` | Creates, writes and removes one probe file in `$HOME/.omp/run` and `$HOME/.omp/run/daemons`. |
 | `sessions` | The same probe in `$HOME/.omp/sessions`, `<agent dir>/sessions`, and the `--session-dir` value of its argv. The agent dir is `$PI_CODING_AGENT_DIR`, else `$HOME/.omp/agent`, as in `store`. |
 | `blobs` | The same probe in `<agent dir>/blobs` and `<agent dir>/hindsight-outbox`. |
 | `cache` | The same probe in `$HOME/.omp/cache` (the native diff cache of `commit.draft`) and `<agent dir>/cache`. |
-| `commit` | Writes one file in the cwd (the scratch worktree), then commits it through omp's own commit helper path: `createDraft` and `commitSelection` from `<omp package>/src/commit/selective/` (the code behind the eval `commit.draft()` and `draft.commit()`). The package is the one that `omp` (or `OMP_BIN`) resolves to. The helper runs with the turn env (`GIT_CONFIG_GLOBAL`, the commit identity, the hooks of the repo) and builds its native diff cache. No model takes part. |
+| `commit` | Writes one file in the cwd (the scratch worktree), then commits it through omp's own commit helper path: `createDraft` and `commitSelection` from `<omp package>/src/commit/selective/` (the code behind the eval `commit.draft()` and `draft.commit()`). The package is the one that `omp` (or `OMP_BIN`) resolves to. The helper runs with the turn env (`GIT_CONFIG_GLOBAL`, the commit identity, the hooks of the repo) and builds its native diff cache. No model takes part. Before the helper runs, the step pins the built-in identity (`Ottr <ottr@localhost>`, `DEFAULT_COMMIT_NAME`/`DEFAULT_COMMIT_EMAIL` in src/gitIdentity.ts) for each ident field the turn's git leaves empty: an ident env var the run env already carries wins, then the git config (`git config user.name` / `user.email` in the turn env), and only a field with neither gets `GIT_AUTHOR_*` and `GIT_COMMITTER_*` env vars. Bun copies no `process.env` write into the C environ that the commit helper's native git spawn reads, so the pin runs at script start: when it fills any field, the script re-executes itself once with the pin in the child env, and the child's git inherits it from process start. The env beats every config scope, so a configured identity keeps winning. Without this, a project whose identity resolves only in the board's git scope (the worker mounts no board gitconfig and strips `GIT_CONFIG_GLOBAL`) fails at `git commit` with "committer identity is not configured" — the 2026-12-03 roll failed vm-smoke this way on both workers; a project without an origin (vm-smoke) then commits like every other project, skipped by nobody. |
 | `git-status` | Runs `git status --porcelain` with the turn env (the turn `HOME`, so git reads `$HOME/.config/git`). |
 | `fork` | Starts 300 `sleep 2` children at the same time and waits for all of them. A spawn error fails the step, and the script stops the children it started. |
 | `sync-gate` | Only when `OTTR_PROJECT` is `agent-data` (`SYNC_GATE_PROJECT`): `POST $OTTR_BOARD_URL/api/projects/agent-data/sync-gate` with `x-board-token` and `x-run-token`, like the `sync_gate` tool. The step passes only on HTTP 200 with `{"canary":true}`. |
@@ -112,6 +114,14 @@ turn uid cannot read its git config dir, the helper fails with
   (the worker answered no stream, or the run ended without a `canary-fail`
   line and with a non-zero exit). The error text is redacted with the run
   secrets and cut to 500 characters.
+- A run whose worker stream ends without a result (`workerLost`) is not the
+  turn's fault, like a real turn's lost worker (runner.ts `workerLostRule`
+  requeues it): the canary turn dispatches once more (the same scratch
+  worktree, a fresh run token) before it fails. A second lost stream fails
+  with the step `dispatch` and the stream-loss reason from the run's stderr
+  tail (`worker connection lost: …`), never the bare fixed text, so the next
+  incident names its cause (the 2026-12-03 roll lost two of ten streams and
+  rolled back on them).
 - `POST /api/canary` with the body `{ workers?: string[], source?: "manual" | "roll" }`:
   - `workers` names runner ids as `GET /api/drain` lists them. An unknown id or
     `local` answers 400. Without `workers`, the targets are all pool workers.
@@ -125,6 +135,14 @@ turn uid cannot read its git config dir, the helper fails with
 - `GET /api/canary` answers the `CanaryView`: `{ running, last }`, where `last`
   is the newest `CanaryReport` (`{ source, startedAt, finishedAt, ok, results }`)
   or null. The state frame carries the same view as `canary`.
+- The last report survives a server restart. Each finished run writes the full
+  report to the record `canary-last` beside the board home, and the controller
+  loads it at construction, so `GET /api/state` and `GET /api/canary` show the
+  last report after a restart (the 2026-12-03 restart lost the report and only
+  the failure records kept it). A record that fails to sanitize (shape, field
+  lengths, control characters, more than 200 results, more than 100 kB) shows
+  no `last`. The record never holds secrets: result errors are already
+  redacted.
 - The notice: a failed run writes `canary-failed` next to the board home
   (`dirname(boardOmpHome())`, the dir of `seed-failed`) as JSON
   `{ since, source, failures: [{ project, worker, step, error }] }`, with at
@@ -156,7 +174,19 @@ each failure (project, worker, step, error) or the pass count.
    container runs (`docker compose ps -q <svc>`, then
    `docker inspect -f {{.Image}} <container>`). A read failure stops the roll
    of that worker with an error, because a roll without a rollback target is
-   not safe.
+   not safe. The script then tags that id with the local tag
+   `ottr-previous:<service>` before the recreate, and a failed tag stops the
+   roll the same way. The tag keeps the previous image non-dangling for the
+   whole canary window: the build moves the compose image name to the new
+   image, so the previous image is otherwise dangling and unused, and the
+   2026-12-03 rollback died with `No such image` because something had removed
+   it. The end-of-run `docker image prune` (dangling images with the
+   `ottr.image=worker` label only) can never remove a tagged image. After the
+   canary ends — pass, skip, or a completed rollback — the script removes the
+   tag again (`docker image rmi -f ottr-previous:<service>`); a failed removal
+   only logs, and a failed rollback keeps the tag (its image may be needed
+   again). The next roll retags, so a host keeps at most one extra previous
+   image per service.
 2. Each rolled worker stays held from its recreate until the canary ends. In
    the hold phase the script keeps the hold that it already posted. In the
    idle-first phase it posts the hold just before the recreate. A hold lapses
@@ -249,6 +279,24 @@ clears it on the next run.
   connect probe or image id read stops the roll, and the earlier rolled
   workers (and the half-rolled one) run their previous image again before
   their holds end.
+- A rollback test with a pruned image fails before the fix: while the canary
+  polls, the previous image has already been removed (the fake docker models
+  the image id as gone at the rollback's tag call), and the run must still
+  restore both workers because the pre-recreate `ottr-previous:<service>` tag
+  shielded the image. It asserts the tag call before each recreate and the
+  `rmi` release after the canary ends.
+- `src/canaryTurn.test.ts`: a store locked by another connection fails before
+  the fix and passes once the lock clears inside the busy timeout. A turn home
+  with no git identity anywhere (no home gitconfig, no repo config, system
+  config pointed at an empty file, no ident env vars) fails the commit step
+  before the fix and commits with the built-in identity after it; a home
+  gitconfig and dispatched ident env vars still win over the default.
+- `src/canary.test.ts`: a lost worker stream dispatches once more and passes;
+  two lost streams fail at `dispatch` with the stream-loss reason in the error;
+  the timeout path does not retry. A finished run writes `canary-last`, a new
+  controller over the same record dir (a restart) serves it as `last` through
+  the view and the state frame, a passing run replaces it, and a record that
+  fails to sanitize shows no `last`.
 - `src/canary.test.ts`: the rollback notice shows each state with its reason
   without a canary record, a board canary result never removes the rollback
   record, two overlapping `POST /api/canary` calls start exactly one run, and a
@@ -309,3 +357,10 @@ Replace this line with the date, the commit and the result when it does.
   change.
 - A canary commit lands only on a detached HEAD in a scratch worktree, and git
   removes it at its next gc.
+- The `ottr-previous:<service>` tag protects the previous image only against
+  the script's own prune (dangling images, `ottr.image=worker` label). An
+  external `docker image prune -a` or `docker system prune` on the host
+  removes unused images regardless of tags and can still take the rollback
+  target mid-window; the operator's cleanup jobs must keep that window (at
+  most about 25 min: the worker loop tail, a 20 min canary limit, the
+  rollback) free of `-a` prunes, or exclude the `ottr-previous/*` tags.

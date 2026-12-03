@@ -122,6 +122,11 @@ const READ_CANARY =
 	"const r = await fetch(u + '/api/canary');" +
 	"if (!r.ok) { console.log('HTTP ' + r.status); process.exit(1); }" +
 	"console.log(await r.text());";
+// The local tag that keeps a rolled worker's previous image whole until the canary ends
+// (docs/specs/post-roll-canary.md): the build moves the compose image name to the new
+// image, so the old one is dangling, and a prune took it away during the 2026-12-03
+// rollback. The end-of-run prune removes dangling images only, never a tagged one.
+const PREVIOUS_TAG = (service: string) => `ottr-previous:${service}`;
 // Tells a busy worker to release its /run streams and keep its omp children (POST
 // /detach, token-gated like /run): the server's death then drops only the streams,
 // and the new server's boot recovery re-binds the runs. It runs inside the worker's
@@ -1858,6 +1863,18 @@ async function rollRunner(
 		const read = await runningImage(d, compose, service, stop);
 		if (typeof read === "number") return { kind: "stop", early: read };
 		image = read;
+		// The tag keeps the previous image non-dangling for the whole canary window, so
+		// the rollback's tag call still finds it (2026-12-03: a prune had removed it).
+		// Like a failed image-id read, a failed tag leaves no safe rollback target: the
+		// roll stops, and the recreate has not begun, so no half-rolled state exists.
+		const tag = await d.docker("image", "tag", image, PREVIOUS_TAG(service));
+		if (tag.code !== 0)
+			return {
+				kind: "stop",
+				early: stop(
+					`the previous image ${image} cannot be kept for the rollback: ${lastLine(tag.out)}`,
+				),
+			};
 	}
 	if (canary && !holdTurns) {
 		// The hold keeps new turns off the new image until the canary passes.
@@ -1900,6 +1917,24 @@ async function freeRolled(
 	rolled: Rolled[],
 ): Promise<void> {
 	for (const r of rolled) await freeHold(d, exec, r.service);
+}
+
+/** Removes each rolled worker's previous-image tag (docs/specs/post-roll-canary.md):
+ *  the canary ended, so the shield is no longer needed. A failed removal only logs:
+ *  the tag stays, and the next roll retags the service. */
+async function freePreviousTags(d: Deps, rolled: Rolled[]): Promise<void> {
+	for (const r of rolled) {
+		const rm = await d.docker(
+			"image",
+			"rmi",
+			"--force",
+			PREVIOUS_TAG(r.service),
+		);
+		if (rm.code !== 0)
+			d.log(
+				`the previous-image tag ${PREVIOUS_TAG(r.service)} cannot be removed: it stays until the next roll retags`,
+			);
+	}
 }
 
 /** The canary's outcome; a fail names why, for the log and the board's rollback notice. */
@@ -2048,8 +2083,9 @@ async function rollbackRecord(
 
 /**
  * Puts every rolled worker back on its previous image, recording the rollback on the
- * board, then ends the holds. Null when every worker runs its previous image again; else
- * the run's exit code (the failed worker's hold and the later ones lapse after 30 min).
+ * board, then ends the holds and removes the previous-image tags. Null when every worker
+ * runs its previous image again; else the run's exit code (the failed worker's hold and
+ * the later ones lapse after 30 min).
  */
 async function restoreRolled(
 	d: Deps,
@@ -2079,6 +2115,9 @@ async function restoreRolled(
 	}
 	await rollbackRecord(d, compose, "done", why);
 	await freeRolled(d, exec, rolled);
+	// The rollback completed, so each shield tag's image ran again under its own id:
+	// the tags can go. A failed rollback returns above and keeps them.
+	await freePreviousTags(d, rolled);
 	return null;
 }
 
@@ -2106,6 +2145,7 @@ async function canaryGate(
 	// No canary route: nothing was tested, so a lapsed hold changes nothing.
 	if (outcome.verdict === "skip") {
 		await freeRolled(d, exec, rolled);
+		await freePreviousTags(d, rolled);
 		return null;
 	}
 	const why =
@@ -2120,6 +2160,7 @@ async function canaryGate(
 		if (rm.code !== 0)
 			d.log("the canary-rollback record cannot be removed: its notice stays");
 		await freeRolled(d, exec, rolled);
+		await freePreviousTags(d, rolled);
 		return null;
 	}
 	if (outcome.verdict === "pass") d.log(why);

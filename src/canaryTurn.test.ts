@@ -56,17 +56,18 @@ interface Fixture {
 
 /** A healthy turn HOME (a real sqlite store, the omp run dir, a name-and-email git config:
  * the fixture supplies the commit identity itself) and a git repo as the turn cwd. */
-function fixture(): Fixture {
+function fixture(opts: { noGitconfig?: boolean } = {}): Fixture {
 	const root = mkdtempSync(join(tmpdir(), "ottr-canary-"));
 	roots.push(root);
 	const home = join(root, "home");
 	mkdirSync(join(home, ".omp", "agent"), { recursive: true });
 	mkdirSync(join(home, ".omp", "run"));
 	sqliteStore(join(home, ".omp", "agent", "agent.db"));
-	writeFileSync(
-		join(home, ".gitconfig"),
-		"[user]\n\tname = Canary Fixture\n\temail = canary@fixture.test\n",
-	);
+	if (!opts.noGitconfig)
+		writeFileSync(
+			join(home, ".gitconfig"),
+			"[user]\n\tname = Canary Fixture\n\temail = canary@fixture.test\n",
+		);
 	const repo = join(root, "repo");
 	gitInit(repo);
 	return { root, home, repo };
@@ -253,6 +254,83 @@ describe("canary turn through the classic dispatch path", () => {
 });
 
 describe("canary turn script", () => {
+	ompTest(
+		"a store lock that clears inside the busy timeout passes",
+		async () => {
+			const fx = fixture();
+			const db = join(fx.home, ".omp", "agent", "agent.db");
+			const holder = new Database(db);
+			let open = true;
+			const release = () => {
+				if (!open) return;
+				holder.run("COMMIT");
+				holder.close();
+				open = false;
+			};
+			try {
+				holder.run("BEGIN EXCLUSIVE");
+				// The lock clears inside the busy timeout, so the store step waits for it
+				// instead of failing at once (the 2026-12-03 roll failed asset-forge here).
+				// A real timer, not fake ones: the canary is a separate process and prints
+				// nothing while the store step waits on the sqlite lock, so the test has no
+				// signal to await and must release the lock on the real clock.
+				setTimeout(release, 400);
+				const r = await runCanary(fx.repo, directEnv(fx.home));
+				expect(r.exitCode).toBe(0);
+				expect(r.stderr).toBe("");
+			} finally {
+				release();
+			}
+		},
+		30_000,
+	);
+
+	ompTest(
+		"a turn home with no git identity commits with the built-in identity",
+		async () => {
+			const fx = fixture({ noGitconfig: true });
+			const emptySystem = join(fx.root, "empty-system-gitconfig");
+			writeFileSync(emptySystem, "");
+			const env = directEnv(fx.home);
+			env.GIT_CONFIG_SYSTEM = emptySystem;
+			for (const key of [
+				"GIT_AUTHOR_NAME",
+				"GIT_AUTHOR_EMAIL",
+				"GIT_COMMITTER_NAME",
+				"GIT_COMMITTER_EMAIL",
+				"EMAIL",
+			])
+				delete env[key];
+			const r = await runCanary(fx.repo, env);
+			expect(r.stderr).toBe("");
+			expect(r.exitCode).toBe(0);
+			const log = Bun.spawnSync(
+				["git", "-C", fx.repo, "log", "-1", "--format=%an <%ae>"],
+				{ env: fixtureGitEnv() },
+			);
+			expect(log.stdout.toString().trim()).toBe("Ottr <ottr@localhost>");
+		},
+		30_000,
+	);
+
+	ompTest(
+		"a home gitconfig keeps winning over the default",
+		async () => {
+			const fx = fixture();
+			const r = await runCanary(fx.repo, directEnv(fx.home));
+			expect(r.stderr).toBe("");
+			expect(r.exitCode).toBe(0);
+			const log = Bun.spawnSync(
+				["git", "-C", fx.repo, "log", "-1", "--format=%an <%ae>"],
+				{ env: fixtureGitEnv() },
+			);
+			expect(log.stdout.toString().trim()).toBe(
+				"Canary Fixture <canary@fixture.test>",
+			);
+		},
+		30_000,
+	);
+
 	ompUserTest(
 		"a process cap below the fork count fails fork",
 		async () => {

@@ -32,6 +32,9 @@ const RECORD_FAILURES_MAX = 20;
 const WARNING_LINES_MAX = 5;
 /** The notice record's file name next to the board home (beside `seed-failed`). */
 export const CANARY_RECORD = "canary-failed";
+/** The last report's record beside the board home. Each finished run rewrites it and the
+ *  controller loads it at construction, so the report survives a server restart. */
+export const CANARY_LAST_RECORD = "canary-last";
 /** The update script's rollback record, beside the canary record:
  *  `{ since, state: "running" | "done" | "failed", why, text }`. Only the script writes
  *  and removes it (a passed roll canary removes it), so a canary result of the board never
@@ -119,7 +122,6 @@ async function canaryTurn(
 	let added = false;
 	let dir: string | null = null;
 	try {
-		let runToken: string;
 		try {
 			const add = await git(
 				["worktree", "add", "--detach", wt, "HEAD"],
@@ -132,65 +134,82 @@ async function canaryTurn(
 				);
 			added = true;
 			dir = await mkdtemp(join(tmpdir(), "ottr-canary-"));
-			runToken = deps.runTokens.issue({
+		} catch (err) {
+			return result("prepare", errmsg(err));
+		}
+		const limitMs = deps.turnLimitMs ?? CANARY_TURN_LIMIT_MS;
+		// A lost worker stream is the worker's fault, not the turn's (a real turn's
+		// workerLostRule requeues it), so the first one dispatches once more on the same
+		// scratch worktree with a fresh run token (2026-12-03: two of ten streams lost).
+		for (let attempt = 1; ; attempt++) {
+			const runToken = deps.runTokens.issue({
 				project: project.name,
 				taskId,
 				canary: true,
 			});
 			secrets.push(runToken);
-		} catch (err) {
-			return result("prepare", errmsg(err));
-		}
-		const limitMs = deps.turnLimitMs ?? CANARY_TURN_LIMIT_MS;
-		let handle: RunHandle;
-		let run: RunResult | null;
-		try {
-			handle = await (deps.startRun ?? startRun)({
-				cwd: wt,
-				prompt: "",
-				sessionDir: project.store.sessionsDir,
-				resumeId: null,
-				extensionPath: null,
-				board: { ...deps.board, project: project.name, taskId, runToken },
-				project: project.name,
-				logPath: join(dir, "run.log"),
-				dataRoot: dir,
-				worker: { urls: [worker.url], token: deps.workerToken },
-				canary: true,
-				memoryConfigPath: null,
-				commitIdentity: deps.commitIdentity(),
-				secrets: [deps.board.token, runToken],
-			});
-			// A hung turn must not hold the single-flight controller busy forever.
-			const limit = Promise.withResolvers<null>();
-			const timer = setTimeout(() => limit.resolve(null), limitMs);
+			let handle: RunHandle;
+			let run: RunResult | null;
 			try {
-				run = await Promise.race([handle.done, limit.promise]);
-			} finally {
-				clearTimeout(timer);
-			}
-		} catch (err) {
-			return result("dispatch", errmsg(err));
-		}
-		if (run === null) {
-			const text = `the canary turn ran longer than ${limitMs / 1000} s`;
-			try {
-				await handle.kill();
+				handle = await (deps.startRun ?? startRun)({
+					cwd: wt,
+					prompt: "",
+					sessionDir: project.store.sessionsDir,
+					resumeId: null,
+					extensionPath: null,
+					board: { ...deps.board, project: project.name, taskId, runToken },
+					project: project.name,
+					logPath: join(dir, "run.log"),
+					dataRoot: dir,
+					worker: { urls: [worker.url], token: deps.workerToken },
+					canary: true,
+					memoryConfigPath: null,
+					commitIdentity: deps.commitIdentity(),
+					secrets: [deps.board.token, runToken],
+				});
+				// A hung turn must not hold the single-flight controller busy forever.
+				const limit = Promise.withResolvers<null>();
+				const timer = setTimeout(() => limit.resolve(null), limitMs);
+				try {
+					run = await Promise.race([handle.done, limit.promise]);
+				} finally {
+					clearTimeout(timer);
+				}
 			} catch (err) {
-				return result("timeout", `${text}; the kill failed: ${errmsg(err)}`);
+				return result("dispatch", errmsg(err));
 			}
-			return result("timeout", text);
+			if (run === null) {
+				const text = `the canary turn ran longer than ${limitMs / 1000} s`;
+				try {
+					await handle.kill();
+				} catch (err) {
+					return result("timeout", `${text}; the kill failed: ${errmsg(err)}`);
+				}
+				return result("timeout", text);
+			}
+			const failed = parseCanaryFailure(run.stderrTail);
+			if (failed !== null) return result(failed.step, failed.error);
+			if (run.workerLost !== true) {
+				if (run.exitCode !== 0)
+					return result(
+						"dispatch",
+						deathLine(run.stderrTail) ?? `the run exited with ${run.exitCode}`,
+					);
+				return result(null);
+			}
+			if (attempt === 2) {
+				// The second lost stream names the stream-loss reason from the stderr tail
+				// (workers.ts consumeRun), never the bare fixed text, so the next incident
+				// shows its cause.
+				const reason = /worker connection lost.*$/m.exec(run.stderrTail)?.[0];
+				return result(
+					"dispatch",
+					reason === undefined
+						? "the worker stream ended without a result"
+						: `the worker stream ended without a result: ${reason.trim()}`,
+				);
+			}
 		}
-		const failed = parseCanaryFailure(run.stderrTail);
-		if (failed !== null) return result(failed.step, failed.error);
-		if (run.workerLost === true)
-			return result("dispatch", "the worker stream ended without a result");
-		if (run.exitCode !== 0)
-			return result(
-				"dispatch",
-				deathLine(run.stderrTail) ?? `the run exited with ${run.exitCode}`,
-			);
-		return result(null);
 	} finally {
 		if (added) {
 			const rmWt = await git(
@@ -231,7 +250,19 @@ export function canaryController(
 	},
 ): CanaryController {
 	let running: Promise<void> | null = null;
-	let last: CanaryReport | null = null;
+	// The last report from an earlier server life (docs/specs/post-roll-canary.md):
+	// the 2026-12-03 restart lost the in-memory report and only the failure records
+	// kept it.
+	let lastRecord: string | null = null;
+	try {
+		lastRecord = readFileSync(
+			join(deps.recordDir(), CANARY_LAST_RECORD),
+			"utf8",
+		);
+	} catch {
+		// No record yet (a fresh board home), or an unreadable one.
+	}
+	let last = canaryLastFromRecord(lastRecord);
 	const run = async (
 		source: CanarySource,
 		workers: readonly CanaryWorker[],
@@ -245,6 +276,12 @@ export function canaryController(
 			ok: results.every((r) => r.ok),
 			results,
 		};
+		// Plain write before the notice record: the report's errors are already
+		// redacted, so the record never holds secrets.
+		writeFileSync(
+			join(deps.recordDir(), CANARY_LAST_RECORD),
+			JSON.stringify(last),
+		);
 		writeRecord(join(deps.recordDir(), CANARY_RECORD), last);
 	};
 	return {
@@ -299,6 +336,64 @@ function writeRecord(path: string, report: CanaryReport): void {
 
 const cleanText = (v: unknown, max: number): v is string =>
 	typeof v === "string" && v.length <= max && !/[\p{Cc}]/u.test(v);
+
+/**
+ * The last report, loaded from the `canary-last` record at construction (a restart).
+ * All-or-nothing like canaryWarnings: any parse, shape, length or control-character
+ * failure shows no last report. The rebuild also drops fields the board never wrote.
+ */
+export function canaryLastFromRecord(raw: string | null): CanaryReport | null {
+	if (raw === null || raw.length > 100_000) return null;
+	let report: unknown;
+	try {
+		report = JSON.parse(raw);
+	} catch {
+		return null;
+	}
+	if (report === null || typeof report !== "object") return null;
+	const { source, startedAt, finishedAt, ok, results } = report as Record<
+		string,
+		unknown
+	>;
+	if (
+		(source !== "manual" && source !== "roll") ||
+		typeof startedAt !== "number" ||
+		!Number.isInteger(startedAt) ||
+		startedAt <= 0 ||
+		typeof finishedAt !== "number" ||
+		!Number.isInteger(finishedAt) ||
+		finishedAt <= 0 ||
+		typeof ok !== "boolean" ||
+		!Array.isArray(results) ||
+		results.length > 200
+	)
+		return null;
+	const clean: CanaryResult[] = [];
+	for (const r of results) {
+		if (r === null || typeof r !== "object") return null;
+		const {
+			project,
+			worker,
+			ok: resultOk,
+			step,
+			error,
+			ms,
+		} = r as Record<string, unknown>;
+		if (
+			!cleanText(project, 200) ||
+			!cleanText(worker, 200) ||
+			typeof resultOk !== "boolean" ||
+			(step !== null && !cleanText(step, 200)) ||
+			(error !== null && !cleanText(error, ERROR_MAX)) ||
+			typeof ms !== "number" ||
+			!Number.isInteger(ms) ||
+			ms < 0
+		)
+			return null;
+		clean.push({ project, worker, ok: resultOk, step, error, ms });
+	}
+	return { source, startedAt, finishedAt, ok, results: clean };
+}
 
 /**
  * The state frame warnings of the `canary-failed` record: one line per failure (at most

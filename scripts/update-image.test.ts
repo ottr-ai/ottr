@@ -208,6 +208,13 @@ interface FakeOptions {
 	imageIdCodeBy?: Record<string, number>;
 	/** Exit code of `image tag` (the rollback's tag). */
 	tagCode?: number;
+	/** Exit code of the shield tag (`image tag <id> ottr-previous:<svc>` before a
+	 *  worker recreates). */
+	prevTagCode?: number;
+	/** A prune removed the unshielded previous images during the canary window: a
+	 *  rollback tag answers No such image unless the shield tag kept that image
+	 *  alive (the 2026-12-03 incident). */
+	prevPruned?: boolean;
 	/** Exit code of the canary-rollback record write (`printf %s '<json>' >
 	 *  /etc/ottr/canary-rollback`). Unset = 0. */
 	canaryRollbackWriteCode?: number;
@@ -320,6 +327,9 @@ interface FakeRecord {
 	/** The OTTR_VERSION each compose build ran with, in order. */
 	buildStamps: (string | undefined)[];
 	built: FakeRun["built"];
+	/** The shield tags recorded (`image tag <id> ottr-previous:<svc>`), by image id:
+	 *  a rollback tag of a recorded id survives a modeled prune. */
+	prevTags: Set<string>;
 }
 
 /** The board-seed run: recorded, answered with the scripted exit. */
@@ -508,6 +518,7 @@ function queryExec(
 	args: string[],
 	line: string,
 	o: FakeOptions,
+	rec: FakeRecord,
 ): ExecResult | null {
 	if (args.includes("ps")) return psExec(args, o);
 	if (args.includes("images")) return imagesExec(o);
@@ -525,10 +536,22 @@ function queryExec(
 			? { code, out: "Error: No such object" }
 			: { code: 0, out: `sha256:0ld-${args.at(-1)}\n` };
 	}
-	if (args[0] === "image" && args[1] === "tag")
+	if (args[0] === "image" && args[1] === "tag") {
+		// The shield tag: the recorded id keeps its image whole through a modeled
+		// prune, so the rollback's later tag call finds it.
+		if (args[3]?.startsWith("ottr-previous:")) {
+			rec.prevTags.add(args[2]!);
+			return o.prevTagCode
+				? { code: o.prevTagCode, out: "Error: No such image" }
+				: { code: 0, out: "" };
+		}
+		// The rollback's tag: a pruned image is gone unless the shield tag kept it.
+		if (o.prevPruned && !rec.prevTags.has(args[2]!))
+			return { code: 1, out: `Error: No such image: ${args[2]}` };
 		return o.tagCode
 			? { code: o.tagCode, out: "Error: No such image" }
 			: { code: 0, out: "" };
+	}
 	if (args.includes("inspect")) return inspectExec(args, o);
 	return null;
 }
@@ -787,7 +810,7 @@ function postExec(
 ): ExecResult {
 	const built = buildExec(args, extra, o, rec);
 	if (built !== null) return built;
-	const query = queryExec(args, line, o);
+	const query = queryExec(args, line, o, rec);
 	if (query !== null) return query;
 	const poll = pollExec(line, dockerFlags(line), a, o, n);
 	if (poll !== null) return poll;
@@ -818,6 +841,7 @@ function fakes(o: FakeOptions = {}): FakeRun {
 	const seedPartialRecords: string[] = [];
 	const seedPartialState = { value: o.seedPartialRecord ?? "" };
 	const buildStamps: (string | undefined)[] = [];
+	const prevTags = new Set<string>();
 	const logs: string[] = [];
 	const waits: number[] = [];
 	const built: FakeRun["built"] = [];
@@ -848,6 +872,7 @@ function fakes(o: FakeOptions = {}): FakeRun {
 		seedPartialState,
 		buildStamps,
 		built,
+		prevTags,
 	};
 	const n: PollCounters = {
 		counted: 0,
@@ -1092,6 +1117,12 @@ const IMAGE_ID_SVC = (s: string) => [
 	`compose -f c.yml ps -q ${s}`,
 	`inspect -f {{.Image}} ${s}`,
 ];
+/** The shield tag right after that read: it keeps the previous image alive through the
+ *  canary window (docs/specs/post-roll-canary.md). */
+const TAG_PREVIOUS_SVC = (s: string) =>
+	`image tag sha256:0ld-${s} ottr-previous:${s}`;
+/** The release of that tag once the canary ended (pass, skip, or a completed rollback). */
+const RMI_PREVIOUS_SVC = (s: string) => `image rmi --force ottr-previous:${s}`;
 /** The canary POST and one GET /api/canary poll, both inside the server. */
 const CANARY = "compose -f c.yml exec -T server bun -e <canary>";
 const CANARY_GET = "compose -f c.yml exec -T server bun -e <canary-get>";
@@ -2091,6 +2122,7 @@ describe("rolling restart", () => {
 			DETACHED_SVC("worker-a"),
 			// The rollback target: the image id worker-a runs before its recreate.
 			...IMAGE_ID_SVC("worker-a"),
+			TAG_PREVIOUS_SVC("worker-a"),
 			UP_SVC("worker-a"),
 			HEALTH,
 			// worker-a keeps its hold until the canary ends.
@@ -2098,6 +2130,7 @@ describe("rolling restart", () => {
 			HOLD,
 			DETACHED_SVC("worker-b"),
 			...IMAGE_ID_SVC("worker-b"),
+			TAG_PREVIOUS_SVC("worker-b"),
 			UP_SVC("worker-b"),
 			HEALTH,
 			// The canary runs on both rolled workers and passes; then both holds end.
@@ -2109,6 +2142,8 @@ describe("rolling restart", () => {
 			RM_ROLLBACK,
 			FREE,
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
+			RMI_PREVIOUS_SVC("worker-b"),
 			...COMPARE_SVC("server"),
 			// The server step holds local, reads the runners fresh (its first
 			// turns poll), and holds both workers per runner; the workers are
@@ -2164,12 +2199,14 @@ describe("rolling restart", () => {
 			// The idle worker saves its image id, then the hold goes on just
 			// before the recreate.
 			...IMAGE_ID_SVC("worker-a"),
+			TAG_PREVIOUS_SVC("worker-a"),
 			HOLD,
 			UP_SVC("worker-a"),
 			HEALTH,
 			...COMPARE_SVC("worker-b"),
 			DETACHED_SVC("worker-b"),
 			...IMAGE_ID_SVC("worker-b"),
+			TAG_PREVIOUS_SVC("worker-b"),
 			HOLD,
 			UP_SVC("worker-b"),
 			HEALTH,
@@ -2180,6 +2217,8 @@ describe("rolling restart", () => {
 			RM_ROLLBACK,
 			FREE,
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
+			RMI_PREVIOUS_SVC("worker-b"),
 			...COMPARE_SVC("server"),
 			// The server step holds local for the restart window, reads the
 			// runners fresh, and holds both workers; the workers are idle, so no
@@ -2242,6 +2281,7 @@ describe("rolling restart", () => {
 			...COMPARE_SVC("worker-b"),
 			DETACHED_SVC("worker-b"),
 			...IMAGE_ID_SVC("worker-b"),
+			TAG_PREVIOUS_SVC("worker-b"),
 			HOLD,
 			UP_SVC("worker-b"),
 			HEALTH,
@@ -2252,6 +2292,7 @@ describe("rolling restart", () => {
 			CANARY_GET,
 			RM_ROLLBACK,
 			FREE,
+			RMI_PREVIOUS_SVC("worker-b"),
 			// The run still prunes, then the skipped runner's turn streams through
 			// the server, so the server step waits for a later run, and the run
 			// ends with the wait report; the clock starts after the 5 s canary poll.
@@ -2286,12 +2327,14 @@ describe("rolling restart", () => {
 			...COMPARE_SVC("worker-a"),
 			DETACHED_SVC("worker-a"),
 			...IMAGE_ID_SVC("worker-a"),
+			TAG_PREVIOUS_SVC("worker-a"),
 			HOLD,
 			UP_SVC("worker-a"),
 			HEALTH,
 			...COMPARE_SVC("worker-b"),
 			DETACHED_SVC("worker-b"),
 			...IMAGE_ID_SVC("worker-b"),
+			TAG_PREVIOUS_SVC("worker-b"),
 			HOLD,
 			UP_SVC("worker-b"),
 			HEALTH,
@@ -2302,6 +2345,8 @@ describe("rolling restart", () => {
 			RM_ROLLBACK,
 			FREE,
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
+			RMI_PREVIOUS_SVC("worker-b"),
 			...COMPARE_SVC("server"),
 			HOLD,
 			GET,
@@ -2389,12 +2434,14 @@ describe("rolling restart", () => {
 			HOLD,
 			DETACHED_SVC("worker-a"),
 			...IMAGE_ID_SVC("worker-a"),
+			TAG_PREVIOUS_SVC("worker-a"),
 			UP_SVC("worker-a"),
 			HEALTH,
 			...COMPARE_SVC("worker-b"),
 			HOLD,
 			DETACHED_SVC("worker-b"),
 			...IMAGE_ID_SVC("worker-b"),
+			TAG_PREVIOUS_SVC("worker-b"),
 			UP_SVC("worker-b"),
 			HEALTH,
 			CANARY,
@@ -2404,6 +2451,8 @@ describe("rolling restart", () => {
 			RM_ROLLBACK,
 			FREE,
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
+			RMI_PREVIOUS_SVC("worker-b"),
 			...COMPARE_SVC("server"),
 			HOLD,
 			GET,
@@ -2793,6 +2842,7 @@ describe("rolling restart", () => {
 			...COMPARE_SVC("worker-a"),
 			DETACHED_SVC("worker-a"),
 			...IMAGE_ID_SVC("worker-a"),
+			TAG_PREVIOUS_SVC("worker-a"),
 			HOLD,
 			UP_SVC("worker-a"),
 			// A failed health check may leave the new image running: worker-a
@@ -2802,6 +2852,7 @@ describe("rolling restart", () => {
 			HEALTH,
 			ROLLBACK_RECORD(CLOCK0, "done", why),
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
 		]);
 		expect(f.logs.join("\n")).toContain(
 			"stopped: docker compose up --wait worker-a failed: container worker-a exited (1)",
@@ -2823,7 +2874,7 @@ describe("rolling restart", () => {
 		expect(f.waits).toEqual(Array(10).fill(30_000));
 		const why =
 			"the roll stopped before the canary: worker-a never answers http://worker-a:8787/healthz: HTTP 500";
-		expect(f.calls.slice(-19)).toEqual([
+		expect(f.calls.slice(-20)).toEqual([
 			UP_SVC("worker-a"),
 			...Array(11).fill(HEALTH),
 			ROLLBACK_RECORD(clockAfter(f), "running", why),
@@ -2831,6 +2882,7 @@ describe("rolling restart", () => {
 			HEALTH,
 			ROLLBACK_RECORD(clockAfter(f), "done", why),
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
 		]);
 		expect(f.calls).not.toContain(UP);
 		expect(f.calls).not.toContain(UP_SVC("worker-b"));
@@ -2890,6 +2942,7 @@ describe("rolling restart", () => {
 			...COMPARE_SVC("worker-a"),
 			DETACHED_SVC("worker-a"),
 			...IMAGE_ID_SVC("worker-a"),
+			TAG_PREVIOUS_SVC("worker-a"),
 			HOLD,
 			UP_SVC("worker-a"),
 			HEALTH,
@@ -2902,6 +2955,7 @@ describe("rolling restart", () => {
 			CANARY_GET,
 			RM_ROLLBACK,
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
 			...COMPARE_SVC("server"),
 			// The server step holds local for the restart window, reads the
 			// runners fresh, and holds the idle worker-a; no runner lists local,
@@ -3086,12 +3140,14 @@ describe("rolling restart", () => {
 			...COMPARE_SVC("worker-a"),
 			DETACHED_SVC("worker-a"),
 			...IMAGE_ID_SVC("worker-a"),
+			TAG_PREVIOUS_SVC("worker-a"),
 			HOLD,
 			UP_SVC("worker-a"),
 			HEALTH,
 			...COMPARE_SVC("worker-b"),
 			DETACHED_SVC("worker-b"),
 			...IMAGE_ID_SVC("worker-b"),
+			TAG_PREVIOUS_SVC("worker-b"),
 			HOLD,
 			UP_SVC("worker-b"),
 			HEALTH,
@@ -3102,6 +3158,8 @@ describe("rolling restart", () => {
 			RM_ROLLBACK,
 			FREE,
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
+			RMI_PREVIOUS_SVC("worker-b"),
 			...COMPARE_SVC("server"),
 			// The server step holds local for the restart window; its fresh read
 			// sees worker-a busy, so it holds both workers and detaches worker-a,
@@ -3190,6 +3248,7 @@ describe("rolling restart", () => {
 			HOLD,
 			DETACHED_SVC("worker-a"),
 			...IMAGE_ID_SVC("worker-a"),
+			TAG_PREVIOUS_SVC("worker-a"),
 			UP_SVC("worker-a"),
 			HEALTH,
 			...COMPARE_SVC("worker-b"),
@@ -3209,6 +3268,7 @@ describe("rolling restart", () => {
 				"the roll stopped before the canary: the board cannot hold worker-b: HTTP 404",
 			),
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
 		]);
 		expect(f.drains.filter((l) => l.includes("'DELETE'"))[0]).toContain(
 			"worker-a",
@@ -3394,12 +3454,14 @@ describe("rolling restart", () => {
 		...COMPARE_SVC("worker-a"),
 		DETACHED_SVC("worker-a"),
 		...IMAGE_ID_SVC("worker-a"),
+		TAG_PREVIOUS_SVC("worker-a"),
 		HOLD,
 		UP_SVC("worker-a"),
 		HEALTH,
 		...COMPARE_SVC("worker-b"),
 		DETACHED_SVC("worker-b"),
 		...IMAGE_ID_SVC("worker-b"),
+		TAG_PREVIOUS_SVC("worker-b"),
 		HOLD,
 		UP_SVC("worker-b"),
 		HEALTH,
@@ -3446,6 +3508,8 @@ describe("rolling restart", () => {
 			// Then the holds end; no server step, no deploy record, no prune.
 			FREE,
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
+			RMI_PREVIOUS_SVC("worker-b"),
 		]);
 		const deletes = f.drains.filter((l) => l.includes("'DELETE'"));
 		expect(deletes[0]).toContain("worker-a");
@@ -3487,6 +3551,8 @@ describe("rolling restart", () => {
 			RM_ROLLBACK,
 			FREE,
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
+			RMI_PREVIOUS_SVC("worker-b"),
 			...SERVER_STEP(main),
 		]);
 		expect(f.waits).toEqual([5_000, 5_000]);
@@ -3511,6 +3577,8 @@ describe("rolling restart", () => {
 			CANARY,
 			FREE,
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
+			RMI_PREVIOUS_SVC("worker-b"),
 			...SERVER_STEP(main),
 		]);
 		expect(f.waits).toEqual([]);
@@ -3581,6 +3649,71 @@ describe("rolling restart", () => {
 			"stopped: the rollback of worker-a to sha256:0ld-worker-a failed: Error: No such image",
 		);
 		expect(f.drains.some((l) => l.includes("'DELETE'"))).toBe(false);
+	}, 60_000);
+
+	test("an image pruned during the canary window cannot take the rollback target", async () => {
+		const { main, ci } = checkout();
+		bump(ci, "1.1.0");
+		// The 2026-12-03 incident: the build made the previous images dangling, and
+		// a prune removed them while the canary ran, so the rollback died with
+		// No such image. The pre-recreate shield tag keeps each previous image
+		// whole, so the rollback still restores both workers.
+		const f = fakes({
+			newImage: true,
+			running: RUNNING3,
+			gets: [st(0, 0)],
+			canary: "fail",
+			prevPruned: true,
+		});
+		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
+		expect(f.calls).toEqual([
+			// IDLE_ROLL carries each worker's shield tag before its recreate.
+			...IDLE_ROLL,
+			CANARY,
+			HOLD,
+			HOLD,
+			CANARY_GET,
+			ROLLBACK_RECORD(clockAfter(f), "running", "the canary failed"),
+			// The rollback's tag of each shielded id still answers: the prune
+			// took only the unshielded dangling images.
+			...ROLLBACK_SVC("worker-a"),
+			HEALTH,
+			...ROLLBACK_SVC("worker-b"),
+			HEALTH,
+			ROLLBACK_RECORD(clockAfter(f), "done", "the canary failed"),
+			FREE,
+			FREE,
+			// The rollback completed, so both shield tags go.
+			RMI_PREVIOUS_SVC("worker-a"),
+			RMI_PREVIOUS_SVC("worker-b"),
+		]);
+		expect(f.logs.join("\n")).not.toContain("No such image");
+		expect(f.calls).not.toContain(UP_SVC("server"));
+	}, 60_000);
+
+	test("a failed image-tag stop names the kept-image failure", async () => {
+		const { main, ci } = checkout();
+		bump(ci, "1.1.0");
+		// A shield tag that fails leaves no safe rollback target, like a failed
+		// image-id read: the roll stops before the hold and the recreate.
+		const f = fakes({
+			newImage: true,
+			running: RUNNING3,
+			gets: [st(0, 0)],
+			prevTagCode: 1,
+		});
+		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
+		expect(f.calls.slice(-4)).toEqual([
+			DETACHED_SVC("worker-a"),
+			...IMAGE_ID_SVC("worker-a"),
+			TAG_PREVIOUS_SVC("worker-a"),
+		]);
+		expect(f.calls).not.toContain(UP_SVC("worker-a"));
+		expect(f.calls).not.toContain(CANARY);
+		expect(f.drains.filter((l) => l.includes("method"))).toEqual([]);
+		expect(f.logs.join("\n")).toContain(
+			"stopped: the previous image sha256:0ld-worker-a cannot be kept for the rollback: Error: No such image",
+		);
 	}, 60_000);
 
 	test("an image id that cannot be read stops the roll before the worker is held or recreates", async () => {
@@ -3705,6 +3838,7 @@ describe("rolling restart", () => {
 			HOLD,
 			DETACHED_SVC("worker-a"),
 			...IMAGE_ID_SVC("worker-a"),
+			TAG_PREVIOUS_SVC("worker-a"),
 			UP_SVC("worker-a"),
 			HEALTH,
 			...COMPARE_SVC("worker-b"),
@@ -3714,6 +3848,7 @@ describe("rolling restart", () => {
 			...Array<string[]>(70).fill(poll).flat(),
 			DETACHED_SVC("worker-b"),
 			...IMAGE_ID_SVC("worker-b"),
+			TAG_PREVIOUS_SVC("worker-b"),
 			UP_SVC("worker-b"),
 			HEALTH,
 			CANARY,
@@ -3724,6 +3859,8 @@ describe("rolling restart", () => {
 			// worker-a's hold ends only after the canary.
 			FREE,
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
+			RMI_PREVIOUS_SVC("worker-b"),
 			...SERVER_STEP(main),
 		]);
 		expect(f.waits).toEqual([...Array<number>(70).fill(30_000), 5_000]);
@@ -3770,6 +3907,7 @@ describe("rolling restart", () => {
 			HOLD,
 			DETACHED_SVC("worker-a"),
 			...IMAGE_ID_SVC("worker-a"),
+			TAG_PREVIOUS_SVC("worker-a"),
 			UP_SVC("worker-a"),
 			HEALTH,
 			...COMPARE_SVC("worker-b"),
@@ -3782,6 +3920,7 @@ describe("rolling restart", () => {
 			HOLD,
 			DETACHED_SVC("worker-b"),
 			...IMAGE_ID_SVC("worker-b"),
+			TAG_PREVIOUS_SVC("worker-b"),
 			UP_SVC("worker-b"),
 			HEALTH,
 			// The canary passes, but worker-a was free to take turns on the
@@ -3806,6 +3945,8 @@ describe("rolling restart", () => {
 			),
 			FREE,
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
+			RMI_PREVIOUS_SVC("worker-b"),
 		]);
 		const log = f.logs.join("\n");
 		expect(log).toContain(
@@ -3894,7 +4035,12 @@ describe("rolling restart", () => {
 			f.calls.lastIndexOf(ROLLBACK_SVC("worker-b")[2]),
 		);
 		expect(record).toBe(f.calls.lastIndexOf(HEALTH) + 1);
-		expect(f.calls.slice(record + 1)).toEqual([FREE, FREE]);
+		expect(f.calls.slice(record + 1)).toEqual([
+			FREE,
+			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
+			RMI_PREVIOUS_SVC("worker-b"),
+		]);
 		// Both failed writes only log, and the rollback goes on.
 		expect(
 			f.logs.filter(
@@ -3962,12 +4108,14 @@ describe("rolling restart", () => {
 			expect(f.calls.slice(at + 1, at + 2)).toEqual([
 				ROLLBACK_SVC("worker-a")[0],
 			]);
-			expect(f.calls.slice(-7)).toEqual([
+			expect(f.calls.slice(-9)).toEqual([
 				...ROLLBACK_SVC("worker-b"),
 				HEALTH,
 				done,
 				FREE,
 				FREE,
+				RMI_PREVIOUS_SVC("worker-a"),
+				RMI_PREVIOUS_SVC("worker-b"),
 			]);
 			expect(f.calls).not.toContain(UP_SVC("server"));
 		}
@@ -3983,7 +4131,7 @@ describe("rolling restart", () => {
 			canaryRollbackRmCode: 1,
 		});
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
-		expect(f.calls.slice(0, IDLE_ROLL.length + 7)).toEqual([
+		expect(f.calls.slice(0, IDLE_ROLL.length + 9)).toEqual([
 			...IDLE_ROLL,
 			CANARY,
 			HOLD,
@@ -3992,6 +4140,8 @@ describe("rolling restart", () => {
 			RM_ROLLBACK,
 			FREE,
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
+			RMI_PREVIOUS_SVC("worker-b"),
 		]);
 		expect(f.logs).toContain(
 			"the canary-rollback record cannot be removed: its notice stays",
@@ -4035,6 +4185,8 @@ describe("rolling restart", () => {
 			ROLLBACK_RECORD(CLOCK0, "done", why),
 			FREE,
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
+			RMI_PREVIOUS_SVC("worker-b"),
 		]);
 		const deletes = f.drains.filter((l) => l.includes("'DELETE'"));
 		expect(deletes).toHaveLength(2);
@@ -4074,6 +4226,8 @@ describe("rolling restart", () => {
 			ROLLBACK_RECORD(clockAfter(f), "done", why),
 			FREE,
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
+			RMI_PREVIOUS_SVC("worker-b"),
 		]);
 		const deletes = f.drains.filter((l) => l.includes("'DELETE'"));
 		expect(deletes).toHaveLength(2);
@@ -4096,13 +4250,14 @@ describe("rolling restart", () => {
 		const why =
 			"the roll stopped before the canary: the image worker-b runs cannot be read, so it has no rollback target: Error: No such object";
 		expect(f.calls).toEqual([
-			...IDLE_ROLL.slice(0, -3),
+			...IDLE_ROLL.slice(0, -4),
 			// worker-b never got its hold or its recreate: only worker-a rolls back.
 			ROLLBACK_RECORD(CLOCK0, "running", why),
 			...ROLLBACK_SVC("worker-a"),
 			HEALTH,
 			ROLLBACK_RECORD(CLOCK0, "done", why),
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
 		]);
 		const deletes = f.drains.filter((l) => l.includes("'DELETE'"));
 		expect(deletes).toHaveLength(1);
@@ -4875,12 +5030,14 @@ describe("rolling restart", () => {
 			...COMPARE_SVC("worker-a"),
 			DETACHED_SVC("worker-a"),
 			...IMAGE_ID_SVC("worker-a"),
+			TAG_PREVIOUS_SVC("worker-a"),
 			HOLD,
 			UP_SVC("worker-a"),
 			HEALTH,
 			...COMPARE_SVC("worker-b"),
 			DETACHED_SVC("worker-b"),
 			...IMAGE_ID_SVC("worker-b"),
+			TAG_PREVIOUS_SVC("worker-b"),
 			HOLD,
 			UP_SVC("worker-b"),
 			HEALTH,
@@ -4891,6 +5048,8 @@ describe("rolling restart", () => {
 			RM_ROLLBACK,
 			FREE,
 			FREE,
+			RMI_PREVIOUS_SVC("worker-a"),
+			RMI_PREVIOUS_SVC("worker-b"),
 			...COMPARE_SVC("server"),
 			// The local hold lands before the fresh read; the read finds the
 			// turn, and the deferral releases every hold (the three DELETEs).

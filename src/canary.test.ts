@@ -13,6 +13,7 @@ import { join } from "node:path";
 import type { Server } from "bun";
 import { type App, createApp, type Entry } from "./app.ts";
 import {
+	CANARY_LAST_RECORD,
 	CANARY_RECORD,
 	CANARY_ROLLBACK_RECORD,
 	type CanaryProject,
@@ -27,7 +28,7 @@ import { GlobalStore } from "./globalStore.ts";
 import type { RunHandle } from "./runner.ts";
 import { RunTokens } from "./runTokens.ts";
 import { ProjectStore } from "./store.ts";
-import type { CanaryView, RunResult } from "./types.ts";
+import type { CanaryReport, CanaryView, RunResult } from "./types.ts";
 
 const root = mkdtempSync(join(tmpdir(), "ottr-canary-"));
 const WORKER_TOKEN = "worker-token-canary-7f3e";
@@ -242,6 +243,83 @@ describe("runCanaries", () => {
 			gitFixture(["worktree", "list"], project.path).split("\n"),
 		).toHaveLength(1);
 	});
+
+	test("a lost worker stream dispatches once more and passes", async () => {
+		const project = gitProject();
+		const seen: Parameters<StartRun>[0][] = [];
+		let calls = 0;
+		const lost = runResult({
+			exitCode: null,
+			workerLost: true,
+			stderrTail: "canary-step store ok\nworker connection lost: idle timeout",
+		});
+		const [r] = await runCanaries(
+			deps(
+				fakeStart((o) => {
+					calls++;
+					seen.push(o);
+					return calls === 1 ? lost : runResult({});
+				}),
+				[project],
+			),
+			[WORKER],
+		);
+		expect(r).toMatchObject({ ok: true, step: null, error: null });
+		expect(calls).toBe(2);
+		// The retry reuses the scratch worktree: both attempts dispatch to the same cwd.
+		expect(seen[0]?.cwd).toBe(seen[1]?.cwd);
+		// Each attempt carries a fresh run token; the lost stream's token is not reused.
+		expect(seen[0]?.board?.runToken).not.toBe(seen[1]?.board?.runToken);
+		expect(
+			gitFixture(["worktree", "list"], project.path).split("\n"),
+		).toHaveLength(1);
+	});
+
+	test("two lost streams fail at dispatch and name the reason", async () => {
+		const project = gitProject();
+		let calls = 0;
+		const lost = runResult({
+			exitCode: null,
+			workerLost: true,
+			stderrTail: "canary-step store ok\nworker connection lost: idle timeout",
+		});
+		const [r] = await runCanaries(
+			deps(
+				fakeStart(() => {
+					calls++;
+					return lost;
+				}),
+				[project],
+			),
+			[WORKER],
+		);
+		expect(r).toMatchObject({ ok: false, step: "dispatch" });
+		expect(r?.error).toContain("worker connection lost: idle timeout");
+		// Two attempts, no third.
+		expect(calls).toBe(2);
+		expect(
+			gitFixture(["worktree", "list"], project.path).split("\n"),
+		).toHaveLength(1);
+	});
+
+	test("the timeout path does not retry", async () => {
+		const project = gitProject();
+		let calls = 0;
+		const never = Promise.withResolvers<RunResult>();
+		const hung: StartRun = async () => {
+			calls++;
+			return { pid: null, done: never.promise, kill: async () => {} };
+		};
+		const [r] = await runCanaries(
+			{ ...deps(hung, [project]), turnLimitMs: 20 },
+			[WORKER],
+		);
+		expect(r).toMatchObject({ ok: false, step: "timeout" });
+		expect(calls).toBe(1);
+		expect(
+			gitFixture(["worktree", "list"], project.path).split("\n"),
+		).toHaveLength(1);
+	});
 });
 
 describe("canary controller", () => {
@@ -309,6 +387,125 @@ describe("canary controller", () => {
 		expect(c.view().last?.ok).toBe(true);
 		expect(existsSync(record)).toBe(false);
 		expect(existsSync(rollback)).toBe(true);
+	});
+
+	test("a failed run writes canary-last and a restarted controller serves it", async () => {
+		const project = gitProject();
+		const dir = mkdtempSync(join(root, "rec-last-"));
+		const record = join(dir, CANARY_LAST_RECORD);
+		const c = canaryController({
+			...deps(
+				fakeStart(() => FAIL_FORK),
+				[project],
+			),
+			workers: [WORKER],
+			recordDir: () => dir,
+		});
+		expect(c.start("roll")).toBe("started");
+		await c.settled();
+		expect(existsSync(record)).toBe(true);
+		const written = JSON.parse(readFileSync(record, "utf8")) as CanaryReport;
+		expect(written).toEqual({
+			source: "roll",
+			startedAt: expect.any(Number),
+			finishedAt: expect.any(Number),
+			ok: false,
+			results: [
+				{
+					project: project.name,
+					worker: "worker-a",
+					ok: false,
+					step: "fork",
+					error: "spawn EAGAIN",
+					ms: expect.any(Number),
+				},
+			],
+		});
+		// A new controller over the same record dir is a restart: it serves the record.
+		const restarted = canaryController({
+			...deps(
+				fakeStart(() => FAIL_FORK),
+				[project],
+			),
+			workers: [WORKER],
+			recordDir: () => dir,
+		});
+		expect(restarted.view()).toEqual({ running: false, last: written });
+		await restarted.settled();
+		rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+	});
+
+	test("a passing run overwrites canary-last", async () => {
+		const project = gitProject();
+		const dir = mkdtempSync(join(root, "rec-pass-"));
+		const record = join(dir, CANARY_LAST_RECORD);
+		let answer = FAIL_FORK;
+		const c = canaryController({
+			...deps(
+				fakeStart(() => answer),
+				[project],
+			),
+			workers: [WORKER],
+			recordDir: () => dir,
+		});
+		expect(c.start("manual")).toBe("started");
+		await c.settled();
+		expect((JSON.parse(readFileSync(record, "utf8")) as CanaryReport).ok).toBe(
+			false,
+		);
+		answer = runResult({});
+		expect(c.start("manual")).toBe("started");
+		await c.settled();
+		const written = JSON.parse(readFileSync(record, "utf8")) as CanaryReport;
+		expect(written.ok).toBe(true);
+		const restarted = canaryController({
+			...deps(
+				fakeStart(() => answer),
+				[project],
+			),
+			workers: [WORKER],
+			recordDir: () => dir,
+		});
+		expect(restarted.view()).toEqual({ running: false, last: written });
+		await restarted.settled();
+		rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+	});
+
+	test("a canary-last record that fails to sanitize shows no last report", () => {
+		const project = gitProject();
+		const corrupt = [
+			"not json",
+			JSON.stringify({
+				source: "roll",
+				startedAt: 1,
+				finishedAt: 2,
+				ok: false,
+				results: [
+					{
+						project: project.name,
+						worker: "worker-a",
+						ok: false,
+						step: "store",
+						error: "bad\u001b[31m",
+						ms: 1,
+					},
+				],
+			}),
+		];
+		for (const raw of corrupt) {
+			const dir = mkdtempSync(join(root, "rec-bad-"));
+			writeFileSync(join(dir, CANARY_LAST_RECORD), raw);
+			const c = canaryController({
+				...deps(
+					fakeStart(() => FAIL_FORK),
+					[project],
+				),
+				workers: [WORKER],
+				recordDir: () => dir,
+			});
+			expect(c.view()).toEqual({ running: false, last: null });
+			rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+		}
 	});
 });
 

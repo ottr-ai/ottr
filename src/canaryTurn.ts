@@ -47,6 +47,10 @@ export const CANARY_FORKS = 300;
 /** The cap of one `canary-fail` line, prefix included. */
 const MAX_FAIL_LINE = 500;
 
+/** The sqlite busy wait of the store step: a real turn can hold the store's write lock
+ * when the canary starts (2026-12-03 roll, asset-forge), and the default of 0 fails at once. */
+const STORE_BUSY_TIMEOUT_MS = 5_000;
+
 const FAIL_LINE = /^canary-fail ([\w-]+): (.*)$/;
 
 /** The step and error of the last `canary-fail` line in a stderr tail; null without one. */
@@ -79,6 +83,9 @@ function store(agentDir: string): void {
 	closeSync(openSync(path, "r+"));
 	try {
 		const db = new Database(path, { readwrite: true, create: false });
+		// bun:sqlite defaults to busy_timeout 0, so a read at once fails with SQLITE_BUSY
+		// while a real turn holds the store's write lock (2026-12-03 roll, asset-forge).
+		db.exec(`PRAGMA busy_timeout = ${STORE_BUSY_TIMEOUT_MS}`);
 		try {
 			const row = db.query("PRAGMA user_version").get() as {
 				user_version: number;
@@ -134,6 +141,38 @@ async function ompCommitHelper(): Promise<OmpCommitHelper> {
 		createDraft: draft.createDraft,
 		commitSelection: apply.commitSelection,
 	};
+}
+
+// DEFAULT_COMMIT_NAME / DEFAULT_COMMIT_EMAIL of src/gitIdentity.ts; this script imports no repo module.
+const DEFAULT_COMMIT_NAME = "Ottr";
+const DEFAULT_COMMIT_EMAIL = "ottr@localhost";
+
+/**
+ * Pins the built-in OTTR-693 identity on process.env for each ident field the turn's git
+ * leaves empty, like commitIdentityEnv in src/gitIdentity.ts: an ident env var wins, then
+ * the git config, then the default. A worker mounts no board gitconfig and strips
+ * GIT_CONFIG_GLOBAL, so a project without any gitconfig failed the commit step with
+ * "committer identity is not configured" (2026-12-03 roll, vm-smoke). Returns true when it
+ * filled at least one field.
+ */
+function pinCommitIdentity(): boolean {
+	const fields: [env: string, key: string, fallback: string][] = [
+		["GIT_AUTHOR_NAME", "user.name", DEFAULT_COMMIT_NAME],
+		["GIT_AUTHOR_EMAIL", "user.email", DEFAULT_COMMIT_EMAIL],
+		["GIT_COMMITTER_NAME", "user.name", DEFAULT_COMMIT_NAME],
+		["GIT_COMMITTER_EMAIL", "user.email", DEFAULT_COMMIT_EMAIL],
+	];
+	let pinned = false;
+	for (const [env, key, fallback] of fields) {
+		const carried = process.env[env];
+		if (carried !== undefined && carried.trim() !== "") continue;
+		// The cwd is always the repo here, so any non-zero exit or empty stdout means unset.
+		const r = spawnSync("git", ["config", key], { encoding: "utf8" });
+		if (r.status === 0 && r.stdout.trim() !== "") continue;
+		process.env[env] = fallback;
+		pinned = true;
+	}
+	return pinned;
 }
 
 /** A commit through omp's commit helper path, the one a turn's commits take, with the
@@ -222,6 +261,19 @@ function errorText(err: unknown): string {
 }
 
 async function main(): Promise<number> {
+	// A JS-level pin on process.env cannot reach the commit helper's git children: the
+	// native commit spawns git with the environ of the worker's spawn, and bun does not
+	// copy process.env writes into it (getenv of a JS write returns null). So when the pin
+	// fills a field, the script re-executes itself once with the pin in the child env, and
+	// every child of that run inherits it from process start (2026-12-03 roll, vm-smoke).
+	if (pinCommitIdentity()) {
+		const again = spawnSync(
+			process.execPath,
+			[CANARY_SCRIPT, ...process.argv.slice(2)],
+			{ env: { ...process.env }, stdio: "inherit" },
+		);
+		return again.status ?? 1;
+	}
 	const home = process.env.HOME || homedir();
 	const omp = join(home, ".omp");
 	const agentDir = process.env.PI_CODING_AGENT_DIR || join(omp, "agent");
