@@ -117,11 +117,30 @@ turn uid cannot read its git config dir, the helper fails with
 - A run whose worker stream ends without a result (`workerLost`) is not the
   turn's fault, like a real turn's lost worker (runner.ts `workerLostRule`
   requeues it): the canary turn dispatches once more (the same scratch
-  worktree, a fresh run token) before it fails. A second lost stream fails
+  worktree, a fresh run token) before it fails. The retry never targets
+  another worker: it must test the rolled image. A second lost stream fails
   with the step `dispatch` and the stream-loss reason from the run's stderr
-  tail (`worker connection lost: …`), never the bare fixed text, so the next
-  incident names its cause (the 2026-12-03 roll lost two of ten streams and
-  rolled back on them).
+  tail (`worker connection lost: …`, `worker dispatch failed: …`), never the
+  bare fixed text, so the next incident names its cause.
+- The 2026-12-03 dispatch stream losses (agent-data on worker-b, alate on
+  worker-a), and why they count as no image fault:
+  - The incident record excludes an image fault by its own pattern: both
+    workers ran the same new image, agent-data passed on worker-a and failed
+    on worker-b, alate passed on worker-b and failed on worker-a. A fault in
+    the image cannot pick one pair per worker and skip the same project on
+    the other worker.
+  - The stream path is measured sound: 480 canary turns through the real
+    dispatch path (startRun to serveWorker's `/run` and its stream reader),
+    240 of them to freshly booted workers, kept the done sentinel every time
+    (OTTR-1411 evidence probe, 2026-12-03).
+  - The reason text of the two losses was destroyed: the code of that roll
+    replaced it with the bare fixed text (the record holds
+    "the worker stream ended without a result"), and the run's output tail
+    died with the 08:13 server restart. A one-off connection drop between
+    the board and a freshly recreated worker stays the consistent cause
+    class; the real-transport tests reproduce that class end to end (a
+    worker that stops mid-turn fails at dispatch, a fresh worker on the same
+    port lets the retry pass).
 - `POST /api/canary` with the body `{ workers?: string[], source?: "manual" | "roll" }`:
   - `workers` names runner ids as `GET /api/drain` lists them. An unknown id or
     `local` answers 400. Without `workers`, the targets are all pool workers.
@@ -304,7 +323,9 @@ clears it on the next run.
   gitconfig and dispatched ident env vars still win over the default.
 - `src/canary.test.ts`: a lost worker stream dispatches once more and passes;
   two lost streams fail at `dispatch` with the stream-loss reason in the error;
-  the timeout path does not retry. A finished run writes `canary-last`, a new
+  a retry whose connect fails names the `worker dispatch failed` line and not
+  the bare fixed text (red against the pre-OTTR-1411 reason extraction); the
+  timeout path does not retry. A finished run writes `canary-last`, a new
   controller over the same record dir (a restart) serves it as `last` through
   the view and the state frame, a passing run replaces it, and a record that
   fails to sanitize shows no `last`.

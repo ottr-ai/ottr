@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
@@ -10,7 +11,6 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 import type { Server } from "bun";
 import { type App, createApp, type Entry } from "./app.ts";
 import {
@@ -308,6 +308,41 @@ describe("runCanaries", () => {
 		expect(
 			gitFixture(["worktree", "list"], project.path).split("\n"),
 		).toHaveLength(1);
+	});
+
+	test("a retry whose connect fails names the dispatch failure, never the bare text", async () => {
+		const project = gitProject();
+		let calls = 0;
+		const [r] = await runCanaries(
+			deps(
+				fakeStart(() => {
+					calls++;
+					if (calls === 1)
+						return runResult({
+							exitCode: null,
+							workerLost: true,
+							stderrTail:
+								"canary-step store ok\nworker connection lost: idle timeout",
+						});
+					// The second attempt never reaches the worker: runner.ts names the
+					// connect failure on the stderr tail (the dead-port case of the
+					// 2026-12-03 roll's first wave).
+					return runResult({
+						exitCode: null,
+						workerLost: true,
+						stderrTail:
+							"worker dispatch failed: ECONNREFUSED: Unable to connect to 127.0.0.1:1",
+					});
+				}),
+				[project],
+			),
+			[WORKER],
+		);
+		expect(r).toMatchObject({ ok: false, step: "dispatch" });
+		expect(r?.error).toContain(
+			"worker dispatch failed: ECONNREFUSED: Unable to connect to 127.0.0.1:1",
+		);
+		expect(calls).toBe(2);
 	});
 
 	test("the timeout path does not retry", async () => {
