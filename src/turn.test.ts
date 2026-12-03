@@ -417,6 +417,7 @@ function fakeOps(record: Recorded, overrides: FixtureOps = {}): TurnOps {
 		changedFiles: async () => [],
 		diffStat: async () => [],
 		diffText: async () => null,
+		showFile: async () => null,
 		revListCount: async () => null,
 		cleanMergeTree: async () => null,
 		isClean: async () => true,
@@ -18974,6 +18975,246 @@ describe("work card check", () => {
 		);
 	});
 
+	// OTTR-1415: the stale quote rides in the ready report's details, so the quote
+	// grounding (demoteUnquoted) passed it before the citation gate existed: this test
+	// failed before the fix by sending the card back to the work agent.
+	test("a blocker citing code that only an older commit contains goes back to the check, not the agent", async () => {
+		const head = { sha: "sha1" };
+		const staleBlocker = {
+			finding: "src/turn.ts:2 checks a target without a fetch",
+			quote: "const target = resolveTarget(id, { fetch: false });",
+		};
+		const works = [
+			runResult({
+				outcome: {
+					status: "ready",
+					summary: "did it",
+					details: `checked dispatch\n${staleBlocker.quote}\n`,
+				} satisfies Outcome,
+			}),
+		];
+		const stale = () =>
+			runResult({
+				finalText: JSON.stringify({
+					blockers: [staleBlocker],
+					fixed: [],
+					notes: [],
+				}),
+			});
+		const pass = runResult({
+			finalText: JSON.stringify({ blockers: [], fixed: [], notes: [] }),
+		});
+		const { store, record, loop } = await workCheckCase(
+			head,
+			[stale(), pass],
+			{
+				// The head's src/turn.ts no longer holds the quoted code: it exists only in
+				// an older commit, the OTTR-1408 shape.
+				showFile: async (_wt, _ref, path) =>
+					path === "src/turn.ts" ? "const a = 1;\nconst c = 3;\n" : null,
+			},
+			works,
+		);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		// Work + stale check + one fresh-citation retry, no send-back turn.
+		expect(record.runs).toHaveLength(3);
+		// The prompt input carries the judged head.
+		expect(record.runs[1]!.prompt).toContain("..sha1");
+		// The retry's input carries the board validator message naming the stale citation.
+		expect(record.runs[2]!.prompt).toContain("the board's validator rejected");
+		expect(record.runs[2]!.prompt).toContain("head sha1 does not contain");
+		expect(record.runs[2]!.prompt).toContain("src/turn.ts:2");
+		expect(after.workCheckSendbacks).toBe(0);
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("queued");
+		expect(after.workCheckLog).toHaveLength(1);
+		expect(after.workCheckLog[0]!.outcome).toBe("pass");
+	});
+
+	test("a blocker whose citation matches the head still counts as open", async () => {
+		const head = { sha: "sha1" };
+		const realBlocker = {
+			finding: "src/turn.ts:2 checks a target without a fetch",
+			quote: "const target = resolveTarget(id);",
+		};
+		const works = [
+			runResult({
+				outcome: {
+					status: "ready",
+					summary: "did it",
+					details: `checked dispatch\n${realBlocker.quote}\n`,
+				} satisfies Outcome,
+			}),
+		];
+		const { store, record, loop } = await workCheckCase(
+			head,
+			[
+				runResult({
+					finalText: JSON.stringify({
+						blockers: [realBlocker],
+						fixed: [],
+						notes: [],
+					}),
+				}),
+				pass(),
+				pass(),
+			],
+			{
+				// The head holds the quoted code at the cited line: the gate passes it.
+				showFile: async (_wt, _ref, path) =>
+					path === "src/turn.ts"
+						? "const a = 1;\nconst target = resolveTarget(id);\n"
+						: null,
+			},
+			works,
+		);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		// Work + one check: no citation retry, a straight send-back.
+		expect(record.runs).toHaveLength(2);
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("queued");
+		expect(after.workCheckSendbacks).toBe(1);
+		expect(after.workCheckHead).toBe("sha1");
+		expect(after.pendingPrompt).toContain("src/turn.ts:2");
+		expect(after.workCheckLog[0]!.outcome).toBe("blockers");
+		expect(after.workCheckLog[0]!.blockers).toEqual([
+			{ finding: realBlocker.finding, quote: realBlocker.quote, id: 1 },
+		]);
+	});
+
+	test("a citation retry that still cites code the head lacks drops the blocker and proceeds", async () => {
+		const head = { sha: "sha1" };
+		const staleBlocker = {
+			finding: "src/turn.ts:2 checks a target without a fetch",
+			quote: "const target = resolveTarget(id, { fetch: false });",
+		};
+		const works = [
+			runResult({
+				outcome: {
+					status: "ready",
+					summary: "did it",
+					details: `checked dispatch\n${staleBlocker.quote}\n`,
+				} satisfies Outcome,
+			}),
+		];
+		const stale = () =>
+			runResult({
+				finalText: JSON.stringify({
+					blockers: [staleBlocker],
+					fixed: [],
+					notes: [],
+				}),
+			});
+		const { store, record, loop } = await workCheckCase(
+			head,
+			[stale(), stale()],
+			{
+				showFile: async (_wt, _ref, path) =>
+					path === "src/turn.ts" ? "const a = 1;\nconst c = 3;\n" : null,
+			},
+			works,
+		);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		// Work + stale check + the one retry; no third attempt, no send-back.
+		expect(record.runs).toHaveLength(3);
+		expect(after.workCheckSendbacks).toBe(0);
+		expect(after.stage).toBe("merging");
+		expect(after.workCheckLog).toHaveLength(1);
+		expect(after.workCheckLog[0]!.outcome).toBe("pass");
+		expect(after.workCheckLog[0]!.notes.join("\n")).toContain(
+			"dropped as stale",
+		);
+		const text = await logText(store, task.id);
+		expect(text).toContain("dropped 1 stale blocker");
+	});
+
+	test("OTTR-1415: an echoed stored quote the head no longer holds is marked stale on its run, and the card proceeds", async () => {
+		const head = { sha: "sha1" };
+		const blocker = {
+			finding: "src/turn.ts:2 checks a target without a fetch",
+			quote: "const target = resolveTarget(id);",
+		};
+		const works = [
+			runResult({
+				outcome: {
+					status: "ready",
+					summary: "did it",
+					details: `checked dispatch\n${blocker.quote}\n`,
+				} satisfies Outcome,
+			}),
+		];
+		// Round 2 echoes the stored quote from round 1 as stillOpen; the head moved to
+		// sha2, whose file no longer holds the quoted code — the OTTR-1408 shape.
+		const echo = () =>
+			runResult({
+				finalText: JSON.stringify({
+					blockers: [],
+					fixed: [],
+					stillOpen: [{ id: 1, quote: blocker.quote, reason: "still there" }],
+					notes: [],
+				}),
+			});
+		const { store, record, loop } = await workCheckCase(
+			head,
+			[
+				runResult({
+					finalText: JSON.stringify({
+						blockers: [blocker],
+						fixed: [],
+						notes: [],
+					}),
+				}),
+				echo(),
+				echo(),
+			],
+			{
+				showFile: async (_wt, ref, path) => {
+					if (path !== "src/turn.ts") return null;
+					// sha1's tree holds the quoted code; sha2's (after the fix commit) does not.
+					return ref === "sha1"
+						? "const a = 1;\nconst target = resolveTarget(id);\n"
+						: "const a = 1;\nconst c = 3;\n";
+				},
+			},
+			works,
+		);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+		const blocked = (await store.getTask(task.id))!;
+		expect(blocked.workCheckLog[0]!.outcome).toBe("blockers");
+		expect(blocked.workCheckSendbacks).toBe(1);
+
+		head.sha = "sha2";
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		// Round 1: work + check. Round 2: work + check + the one fresh-citation retry.
+		// No second send-back turn.
+		expect(record.runs).toHaveLength(5);
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("queued");
+		expect(after.workCheckSendbacks).toBe(blocked.workCheckSendbacks);
+		expect(after.workCheckLog).toHaveLength(2);
+		// The carried blocker's record is marked stale with the failure facts.
+		expect(after.workCheckLog[0]!.blockers[0]!.status).toBe("stale");
+		expect(after.workCheckLog[0]!.blockers[0]!.statusReason).toContain(
+			"dropped as stale",
+		);
+		expect(after.workCheckLog[1]!.outcome).toBe("pass");
+		const text = await logText(store, task.id);
+		expect(text).toContain("citation retry 1/1");
+		expect(text).toContain("dropped 1 stale blocker");
+	});
+
 	test("two format-rejected re-checks retry with the validator message, then a valid verdict continues", async () => {
 		const head = { sha: "sha1" };
 		const { store, record, loop } = await workCheckCase(
@@ -27067,9 +27308,10 @@ describe("turn survivor round 5 — work card to merging", () => {
 			// Only the worktree HEAD has a sha; any other ref reads as unknown.
 			targetSha: async (_wt: string, ref: string) =>
 				ref === "HEAD" ? "sha1" : null,
+			// OTTR-1415: the diff reads the resolved head, never a relative HEAD.
 			diffText: async (_wt: string, from: string, to: string) => {
 				diffs.push([from, to]);
-				return to === "HEAD" ? "const x = 1;\n" : null;
+				return to === "sha1" ? "const x = 1;\n" : null;
 			},
 			// The test clock stands still; the check alone moves it 5 s, and writes to the card log.
 			startRun: checkRuns(record, [verdict({ notes: ["small nit"] })], (o) => {
@@ -27091,7 +27333,7 @@ describe("turn survivor round 5 — work card to merging", () => {
 		expect(check.maxTime).toBe("1800");
 		expect(check.prompt).toContain(", branch origin/main..sha1:");
 		expect(check.prompt).toContain("const x = 1;");
-		expect(diffs).toEqual([["origin/main", "HEAD"]]);
+		expect(diffs).toEqual([["origin/main", "sha1"]]);
 		// The check's log output notifies the board like the work run's.
 		expect(checkNotified).toEqual([[store.name, task.id]]);
 		const after = (await store.getTask(task.id))!;
@@ -27437,8 +27679,9 @@ describe("turn survivor round 5 — work card to merging", () => {
 			],
 			{
 				targetSha: async () => "sha2",
+				// OTTR-1415: the diff reads the resolved head, never a relative HEAD.
 				diffText: async (_wt: string, from: string, to: string) =>
-					to !== "HEAD"
+					to !== "sha2"
 						? null
 						: from === "sha1"
 							? "const y = 2;\n"

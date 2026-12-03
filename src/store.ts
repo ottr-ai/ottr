@@ -1121,7 +1121,9 @@ function parseWorkCheckBlocker(b: unknown): WorkCheckBlocker | null {
 		bugClass:
 			typeof blocker.bugClass === "string" ? blocker.bugClass : undefined,
 		status:
-			blocker.status === "fixed" || blocker.status === "overridden"
+			blocker.status === "fixed" ||
+			blocker.status === "overridden" ||
+			blocker.status === "stale"
 				? blocker.status
 				: undefined,
 		statusReason:

@@ -3993,6 +3993,25 @@ export async function diffText(
 	return text;
 }
 
+/** One file's content at a ref (`git show <ref>:<path>`), or null when the path is not in
+ * that tree or git fails. Paths that leave the tree (absolute, "..", backslashes) read as
+ * missing: the work-check citation gate reads blocker citations only (OTTR-1415). */
+export async function showFile(
+	worktreePath: string,
+	ref: string,
+	path: string,
+): Promise<string | null> {
+	const rel = path.replaceAll("\\", "/");
+	if (rel === "" || rel.startsWith("/") || rel.split("/").includes(".."))
+		return null;
+	try {
+		const r = await git(["show", `${ref}:${rel}`], worktreePath);
+		return r.code === 0 ? r.stdout : null;
+	} catch {
+		return null;
+	}
+}
+
 /** Progress increment: commits on the integration target. Null when it cannot be counted (no target, unknown ref, git failure). */
 export async function targetCommits(
 	mainPath: string,

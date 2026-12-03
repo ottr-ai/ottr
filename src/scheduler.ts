@@ -1496,6 +1496,133 @@ export const WORK_CHECK_ASK_BLOCK = "The work check blocked the merge 5 times";
 export const WORK_CHECK_ASK_SEND_BACK = "Send it back";
 export const WORK_CHECK_ASK_MERGE = "Merge anyway";
 
+/** One file:line reference a blocker names, e.g. src/turn.ts:3909 (OTTR-1415). */
+export interface BlockerCitation {
+	path: string;
+	line: number;
+}
+
+/** file:line citations in a blocker's text ("src/turn.ts:3909"). Each dot-separated path
+ * group needs a letter after its dot, so src/app.test.ts matches while 1.2.3:4 and
+ * host:port never do. Pure. */
+export function blockerCitations(text: string): BlockerCitation[] {
+	const out: BlockerCitation[] = [];
+	const re = /((?:[\w-]+\/)*[\w-]+(?:\.[A-Za-z]\w{0,9})+):(\d{1,6})(?!\d)/g;
+	for (const m of text.matchAll(re))
+		out.push({ path: m[1]!, line: Number(m[2]) });
+	return out;
+}
+
+/** One blocker the citation gate found stale (OTTR-1415): a file:line it names does not
+ * hold its quoted code at the judged head. */
+export interface StaleCitedBlocker {
+	finding: string;
+	quote: string;
+	id?: number;
+	/** One fact per failed citation, e.g. "src/turn.ts:3909 does not exist at the head". */
+	failures: string[];
+}
+
+/** True when the file holds the quote verbatim, or holds it with one leading diff marker
+ * (+, -, space) stripped from every line — a quote copied from diff text grounds against
+ * the tree it came from. Pure. */
+function fileHoldsQuote(content: string, quote: string): boolean {
+	if (content.includes(quote)) return true;
+	const lines = quote.split("\n");
+	if (!lines.every((l) => /^[+-]/.test(l) || l.startsWith(" "))) return false;
+	return content.includes(lines.map((l) => l.slice(1)).join("\n"));
+}
+
+/** The citation gate (OTTR-1415): a blocker counts as open only when every file:line it
+ * names exists at the judged head and holds the quoted code there. A blocker with no
+ * file:line citation passes. `read` answers the file's content at the head (null: the
+ * file is not in that tree). Pure over `read`. */
+export async function staleCitedBlockers(
+	blockers: readonly WorkCheckBlocker[],
+	read: (path: string) => Promise<string | null>,
+): Promise<StaleCitedBlocker[]> {
+	const stale: StaleCitedBlocker[] = [];
+	for (const b of blockers) {
+		const citations = blockerCitations(`${b.finding}\n${b.quote}`);
+		if (citations.length === 0) continue;
+		const failures: string[] = [];
+		for (const c of citations) {
+			const content = await read(c.path);
+			if (content === null) {
+				failures.push(`${c.path}:${c.line} does not exist at the head`);
+				continue;
+			}
+			const lineCount = content.split("\n").length;
+			if (c.line < 1 || c.line > lineCount) {
+				failures.push(
+					`${c.path}:${c.line} is beyond the file's ${lineCount} lines at the head`,
+				);
+				continue;
+			}
+			if (!fileHoldsQuote(content, b.quote))
+				failures.push(
+					`${c.path}:${c.line} does not hold the quoted code at the head`,
+				);
+		}
+		if (failures.length > 0)
+			stale.push({ finding: b.finding, quote: b.quote, id: b.id, failures });
+	}
+	return stale;
+}
+
+/** The board validator message a stale-citation retry rides on (OTTR-1415): names each
+ * blocker whose cited code the judged head does not contain. Wording pending operator
+ * approval, docs/specs/work-check-citation-gate.md; it reuses the existing
+ * workCheckFormatRetryFeedback template, so src/prompts.ts stays unchanged. */
+export function staleCitationMessage(o: {
+	stale: readonly StaleCitedBlocker[];
+	head: string;
+}): string {
+	const facts = o.stale
+		.map(
+			(s) =>
+				`- ${s.finding.length > 200 ? `${s.finding.slice(0, 200)}…` : s.finding}\n  ${s.failures.join("; ")}`,
+		)
+		.join("\n");
+	return `the check cited code that head ${o.head} does not contain:\n${facts}\nFor every named blocker, return it with a fresh verbatim quote and a file:line that exists at head ${o.head} and holds the quoted code, or drop the blocker.`;
+}
+
+/** The open set one verdict produces (OTTR-1415): carried still-open references keep their
+ * stored id and finding, re-quotes take the earlier blocker's id, new blockers take the
+ * next unused id on the card. Extracted from applyWorkCheckVerdict so the citation gate
+ * sees exactly the set that would count as open. Pure. */
+export function verdictOpenBlockers(
+	open: readonly WorkCheckBlocker[],
+	verdict: Pick<WorkCheckVerdict, "fixed" | "stillOpen">,
+	split: Pick<WorkCheckSplit, "blockers">,
+	priorLog: readonly WorkCheckRun[],
+): {
+	carried: (WorkCheckBlocker & { id: number })[];
+	raised: (WorkCheckBlocker & { id: number })[];
+} {
+	const fixedById = new Map(verdict.fixed.map((f) => [f.id, f.reason]));
+	const stillIds = new Set(verdict.stillOpen.map((s) => s.id));
+	const newQuotes = new Set(split.blockers.map((b) => b.quote));
+	const carried = open.flatMap((b) =>
+		b.id !== undefined &&
+		stillIds.has(b.id) &&
+		!fixedById.has(b.id) &&
+		!newQuotes.has(b.quote)
+			? [{ ...b, id: b.id }]
+			: [],
+	);
+	const requotable = [
+		...open.filter((b) => b.id !== undefined && !fixedById.has(b.id)),
+	];
+	let nextId = nextWorkBlockerId(priorLog);
+	const raised = split.blockers.map((b) => {
+		const i = requotable.findIndex((o) => o.quote === b.quote);
+		const earlier = i === -1 ? undefined : requotable.splice(i, 1)[0];
+		return { ...b, id: earlier?.id ?? nextId++ };
+	});
+	return { carried, raised };
+}
+
 /** Blocker counts of the blocking checks, oldest first. The trend datum for the divergence
  * rule below; error and pass runs contribute nothing (a pass ends the loop anyway). Pure. */
 export function workCheckBlockerCounts(log: readonly WorkCheckRun[]): number[] {

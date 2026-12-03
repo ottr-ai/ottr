@@ -29,7 +29,7 @@ import {
 	RETRO_MARKER,
 	RULES_INTERVIEW_MARKER,
 } from "./prompts.ts";
-import { FINDINGS_HOLD, mergeHold } from "./scheduler.ts";
+import { FINDINGS_HOLD, mergeHold, openWorkBlockers } from "./scheduler.ts";
 import { type SessionDirCache, TRANSCRIPT_MAX_BYTES } from "./session.ts";
 import { SQLiteDatabase } from "./sqliteDriver.ts";
 import {
@@ -3476,6 +3476,41 @@ describe("work check log", () => {
 		expect(log[1]?.role).toBe("default");
 		expect(log[2]?.role).toBeUndefined();
 		expect(log[3]?.role).toBe("reviewer");
+		await reopened.close();
+	});
+
+	test("a stale blocker's status survives a reopen and reads not-open (OTTR-1415)", async () => {
+		const store = await open(join(root, "wc-log-stale"));
+		const task = await store.createTask("checked work");
+		await store.updateTask(task.id, {
+			workCheckLog: [
+				{
+					at: 1000,
+					model: "zai/glm-5.3-flash",
+					role: "adversary",
+					outcome: "blockers",
+					blockers: [
+						{
+							id: 1,
+							finding: "src/turn.ts:2 checks a target without a fetch",
+							quote: "const target = resolveTarget(id);",
+							status: "stale",
+							statusReason:
+								"dropped as stale: src/turn.ts:2 does not hold the quoted code at the head",
+						},
+					],
+					notes: [],
+					durationMs: 4000,
+				},
+			],
+		});
+		await store.close();
+		const reopened = await open(join(root, "wc-log-stale"));
+		const log = (await reopened.getTask(task.id))?.workCheckLog ?? [];
+		expect(log[0]?.blockers[0]?.status).toBe("stale");
+		expect(log[0]?.blockers[0]?.statusReason).toContain("dropped as stale");
+		// Not open: a stale record never blocks the merge after a reopen.
+		expect(openWorkBlockers(log)).toEqual([]);
 		await reopened.close();
 	});
 

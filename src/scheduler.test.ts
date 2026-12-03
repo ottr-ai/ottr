@@ -12,6 +12,7 @@ import { ARCH_REVIEW_MARKER, RULES_INTERVIEW_MARKER } from "./prompts.ts";
 import {
 	applyCheckVerdicts,
 	archReviewView,
+	blockerCitations,
 	blockingReview,
 	checkModelWarning,
 	checkRoleFor,
@@ -71,9 +72,12 @@ import {
 	SILENT_LOG_MS,
 	selectFindings,
 	silentSince,
+	staleCitationMessage,
+	staleCitedBlockers,
 	type ValidationOutcomeRow,
 	validatableReview,
 	validationOutcomes,
+	verdictOpenBlockers,
 	WORK_CHECK_ASK_CANCEL,
 	WORK_CHECK_ASK_LIMIT,
 	WORK_CHECK_ASK_MERGE,
@@ -2767,6 +2771,239 @@ describe("work check helpers", () => {
 			{ finding: "fabricated", quote: "NOT IN THE SOURCES" },
 		]);
 		expect(notes).toHaveLength(3); // two demotions plus the plain note
+	});
+
+	describe("blockerCitations (OTTR-1415)", () => {
+		test("extracts file:line pairs from finding text", () => {
+			expect(blockerCitations("src/turn.ts:3909 checks a target")).toEqual([
+				{ path: "src/turn.ts", line: 3909 },
+			]);
+			expect(
+				blockerCitations("app.test.ts:12 and (src/ui/app.tsx:5) leak"),
+			).toEqual([
+				{ path: "app.test.ts", line: 12 },
+				{ path: "src/ui/app.tsx", line: 5 },
+			]);
+		});
+
+		test("versions and host:port never match", () => {
+			expect(blockerCitations("version 1.2.3:4 of host:8080")).toEqual([]);
+			expect(blockerCitations("no citation here")).toEqual([]);
+		});
+	});
+
+	describe("staleCitedBlockers (OTTR-1415)", () => {
+		const files: Record<string, string> = {
+			"src/turn.ts":
+				"const a = 1;\nconst target = resolveTarget(id);\nconst c = 3;\n",
+			"src/new.ts": "fresh code\n",
+		};
+		const read = async (p: string) => files[p] ?? null;
+
+		test("a citation that holds the quote at the head is not stale", async () => {
+			expect(
+				await staleCitedBlockers(
+					[
+						{
+							finding: "src/turn.ts:2 checks a target without a fetch",
+							quote: "const target = resolveTarget(id);",
+						},
+					],
+					read,
+				),
+			).toEqual([]);
+		});
+
+		test("a blocker whose quoted code exists only in an older commit is stale", async () => {
+			const stale = await staleCitedBlockers(
+				[
+					{
+						finding: "src/turn.ts:2 checks a target without a fetch",
+						quote: "const t = resolveTarget(id, { fetch: false });",
+					},
+				],
+				read,
+			);
+			expect(stale).toHaveLength(1);
+			expect(stale[0]!.failures.join(" ")).toContain(
+				"src/turn.ts:2 does not hold the quoted code at the head",
+			);
+		});
+
+		test("a cited file the head does not contain is stale", async () => {
+			const stale = await staleCitedBlockers(
+				[
+					{
+						finding: "src/gone.ts:1 names a deleted module",
+						quote: "export const gone",
+					},
+				],
+				read,
+			);
+			expect(stale).toHaveLength(1);
+			expect(stale[0]!.failures).toEqual([
+				"src/gone.ts:1 does not exist at the head",
+			]);
+		});
+
+		test("a cited line beyond the file's end is stale", async () => {
+			const stale = await staleCitedBlockers(
+				[
+					{
+						finding: "src/new.ts:99 names future code",
+						quote: "fresh code",
+					},
+				],
+				async (p) => (p === "src/new.ts" ? "fresh code" : null),
+			);
+			expect(stale).toHaveLength(1);
+			expect(stale[0]!.failures.join(" ")).toContain(
+				"beyond the file's 1 lines",
+			);
+		});
+
+		test("a diff-marker quote grounds with the markers stripped", async () => {
+			expect(
+				await staleCitedBlockers(
+					[
+						{
+							finding: "src/turn.ts:2 checks a target",
+							quote: "+const target = resolveTarget(id);",
+						},
+					],
+					read,
+				),
+			).toEqual([]);
+		});
+
+		test("a blocker with no file:line citation passes", async () => {
+			expect(
+				await staleCitedBlockers(
+					[
+						{
+							finding: "checks a target without a fetch",
+							quote: "const target = resolveTarget(id);",
+						},
+					],
+					read,
+				),
+			).toEqual([]);
+		});
+
+		test("a path that leaves the tree reads as missing", async () => {
+			const stale = await staleCitedBlockers(
+				[
+					{
+						finding: "../outside/secret.ts:1 leaks",
+						quote: "token",
+					},
+				],
+				read,
+			);
+			expect(stale).toHaveLength(1);
+			expect(stale[0]!.failures[0]).toContain(
+				"outside/secret.ts:1 does not exist at the head",
+			);
+		});
+
+		test("one real citation cannot carry a stale one: any failure marks the blocker", async () => {
+			const stale = await staleCitedBlockers(
+				[
+					{
+						finding:
+							"src/turn.ts:2 checks a target; the sibling src/new.ts:9 repeats it",
+						quote: "const target = resolveTarget(id);",
+					},
+				],
+				read,
+			);
+			expect(stale).toHaveLength(1);
+			expect(stale[0]!.failures).toHaveLength(1);
+		});
+	});
+
+	test("staleCitationMessage names the head and every failed citation", () => {
+		const message = staleCitationMessage({
+			stale: [
+				{
+					finding: "src/turn.ts:2 checks a target without a fetch",
+					quote: "q",
+					id: 1,
+					failures: ["src/turn.ts:2 does not hold the quoted code at the head"],
+				},
+			],
+			head: "sha2",
+		});
+		expect(message).toContain("head sha2 does not contain");
+		expect(message).toContain("src/turn.ts:2 checks a target without a fetch");
+		expect(message).toContain(
+			"src/turn.ts:2 does not hold the quoted code at the head",
+		);
+	});
+
+	describe("verdictOpenBlockers (OTTR-1415)", () => {
+		const mk = (
+			finding: string,
+			quote: string,
+			id?: number,
+		): WorkCheckBlocker => ({ finding, quote, id });
+		const priorLog: WorkCheckRun[] = [
+			{
+				at: 1,
+				model: "m",
+				role: "adversary",
+				outcome: "blockers",
+				blockers: [mk("old", "old quote", 5)],
+				notes: [],
+				durationMs: 1,
+			},
+		];
+
+		test("carried stillOpen keeps the stored id; re-quotes take the earlier id; new blockers take the next id", () => {
+			const open = [mk("old", "old quote", 5), mk("gone", "gone quote", 6)];
+			const { carried, raised } = verdictOpenBlockers(
+				open,
+				{
+					fixed: [],
+					stillOpen: [{ id: 5, quote: "old quote", reason: "still" }],
+				},
+				{ blockers: [mk("old", "old quote"), mk("new", "brand new")] },
+				priorLog,
+			);
+			// Blocker 5 is stillOpen but its quote is re-raised, so only the re-quote
+			// carries (nothing rides twice); the re-quote takes id 5. Blocker 6 is silent →
+			// not carried (the board keeps it open at apply time). The new blocker takes
+			// the next unused id on the card: 6 was consumed by the requotable pool.
+			expect(carried).toEqual([]);
+			expect(raised.map((b) => [b.finding, b.id])).toEqual([
+				["old", 5],
+				["new", 6],
+			]);
+		});
+
+		test("an un-quoted stillOpen reference carries with its stored id", () => {
+			const open = [mk("old", "old quote", 5)];
+			const { carried, raised } = verdictOpenBlockers(
+				open,
+				{ fixed: [], stillOpen: [{ id: 5, quote: "fresh", reason: "still" }] },
+				{ blockers: [] },
+				priorLog,
+			);
+			expect(carried).toEqual([{ id: 5, finding: "old", quote: "old quote" }]);
+			expect(raised).toEqual([]);
+		});
+
+		test("a fixed blocker neither carries nor re-quotes", () => {
+			const open = [mk("old", "old quote", 5)];
+			const { carried, raised } = verdictOpenBlockers(
+				open,
+				{ fixed: [{ id: 5, reason: "really fixed" }], stillOpen: [] },
+				{ blockers: [mk("old", "old quote")] },
+				priorLog,
+			);
+			expect(carried).toEqual([]);
+			expect(raised).toEqual([{ id: 6, finding: "old", quote: "old quote" }]);
+		});
 	});
 
 	describe("workCheckAccountingError", () => {

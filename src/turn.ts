@@ -239,9 +239,12 @@ import {
 	resumeWhenMissReason,
 	reviewFindings,
 	selectFindings,
+	staleCitationMessage,
+	staleCitedBlockers,
 	UNCHECKED_FINDINGS_HOLD,
 	validatableReview,
 	validationOutcomes,
+	verdictOpenBlockers,
 	withDepWriteLock,
 	workCheckAccountingError,
 	workCheckBlockerCounts,
@@ -341,6 +344,7 @@ import type {
 	revListCount,
 	runMergeGates,
 	serverMergePush,
+	showFile,
 	statusFiles,
 	targetContains,
 	trackedFiles,
@@ -1223,6 +1227,7 @@ export interface TurnOps {
 	changedFiles: typeof changedFiles;
 	diffStat: typeof diffStat;
 	diffText: typeof diffText;
+	showFile: typeof showFile;
 	isClean: typeof isClean;
 	isIntegrated: typeof isIntegrated;
 	unsavedWork: typeof unsavedWork;
@@ -14685,6 +14690,11 @@ export function createTurnLoop(
 	 * clear a blocker. */
 	const WORK_CHECK_MAX_FORMAT_RETRIES = 2;
 
+	/** OTTR-1415: one fresh-citation retry per check flow. A blocker whose cited code the
+	 * judged head does not contain goes back to the check once — never to the work agent;
+	 * after the retry the stale blockers drop and the card proceeds without parking. */
+	const WORK_CHECK_MAX_CITATION_RETRIES = 1;
+
 	/** Runs the second-model check on a work card that classify sent to merging (up to two
 	 * format-rejected retries beyond the first attempt, then the user decides: an unchecked
 	 * card never merges; a usage limit reruns the check
@@ -14705,7 +14715,22 @@ export function createTurnLoop(
 		const roles = workCheckRoles(st);
 		// The routing's fallback explanation, once per check flow, before the first attempt.
 		if (roles.note !== null) await st.log(roles.note);
-		return await workCheckAttempts(st, cur, head, open, priorLog, roles, built);
+		// The citation gate reads the judged head's tree (OTTR-1415); without a head
+		// there is nothing to read against, so the gate stays closed.
+		const reader =
+			head === null
+				? null
+				: (path: string) => ops.showFile(st.loc.wt, head, path);
+		return await workCheckAttempts(
+			st,
+			cur,
+			head,
+			open,
+			priorLog,
+			roles,
+			built,
+			reader,
+		);
 	}
 
 	/** The work check attempts: after a format failure (a board validator rejection) the
@@ -14721,6 +14746,7 @@ export function createTurnLoop(
 		priorLog: WorkCheckRun[],
 		roles: Awaited<ReturnType<typeof workCheckRoles>>,
 		built: { input: string; diff: string; transcriptText: string },
+		reader: ((path: string) => Promise<string | null>) | null,
 	): Promise<boolean> {
 		// The role the check's model came from: the picked role, or "default" when
 		// that role is unset and the model fell back to the default role. Never
@@ -14748,6 +14774,10 @@ export function createTurnLoop(
 			verdict: WorkCheckVerdict;
 			split: WorkCheckSplit;
 		} | null = null;
+		// OTTR-1415: fresh-citation retries spent this flow, and the carried blockers this
+		// attempt dropped as stale (the run record marks them when the verdict applies).
+		let citationRetries = 0;
+		let staleMark: { id: number; reason: string }[] = [];
 		// The base two-attempt bound. Only a granted format retry extends it, so the
 		// usage-limit fallback and the plain re-run never gain an attempt.
 		let maxAttempts = 2;
@@ -14786,15 +14816,94 @@ export function createTurnLoop(
 			attempts = attempt;
 			const out = workAttemptOutcome(ran.result);
 			unaccounted = null;
+			staleMark = [];
 			if (out.verdict !== null) {
-				const split = demoteUnquoted(
+				let split = demoteUnquoted(
 					out.verdict,
 					built.diff,
 					readyReportText(st.result.outcome, st.result.finalText),
 					built.transcriptText,
 				);
+				// OTTR-1415 citation gate: every blocker that would count as open must cite
+				// code the judged head holds. Stale ones go back to the check once; after
+				// the retry they drop and the card proceeds without parking. Pruning the
+				// open list persists: later attempts and the unaccounted apply never
+				// resurrect a dropped blocker.
+				let verdictNow = out.verdict;
+				if (reader !== null) {
+					const { carried, raised } = verdictOpenBlockers(
+						open,
+						out.verdict,
+						split,
+						priorLog,
+					);
+					const staleCarried = await staleCitedBlockers(carried, reader);
+					const staleRaised = await staleCitedBlockers(raised, reader);
+					const staleCount = staleCarried.length + staleRaised.length;
+					if (staleCount > 0) {
+						const message = staleCitationMessage({
+							stale: [...staleCarried, ...staleRaised],
+							head: head ?? "HEAD",
+						});
+						if (citationRetries < WORK_CHECK_MAX_CITATION_RETRIES) {
+							citationRetries++;
+							feedback = message;
+							maxAttempts = Math.max(maxAttempts, attempt + 1);
+							await st.log(
+								`! work check attempt ${attempt} failed: ${message}`,
+							);
+							await st.log(
+								`- work check citation retry ${citationRetries}/${WORK_CHECK_MAX_CITATION_RETRIES}: ${staleCount} blocker(s) cite code head ${head} does not contain`,
+							);
+							continue;
+						}
+						const carriedIds = new Set(
+							staleCarried.flatMap((s) => (s.id === undefined ? [] : [s.id])),
+						);
+						const raisedQuotes = new Set(staleRaised.map((s) => s.quote));
+						const why = staleCarried
+							.map((s) => s.failures.join("; "))
+							.concat(staleRaised.map((s) => s.failures.join("; ")))
+							.join("; ");
+						open = open.filter(
+							(b) => !(b.id !== undefined && carriedIds.has(b.id)),
+						);
+						verdictNow = {
+							...out.verdict,
+							fixed: out.verdict.fixed.filter((f) => !carriedIds.has(f.id)),
+							stillOpen: out.verdict.stillOpen.filter(
+								(s) => !carriedIds.has(s.id),
+							),
+						};
+						split = {
+							blockers: split.blockers.filter(
+								(b) => !raisedQuotes.has(b.quote),
+							),
+							notes: [
+								...split.notes,
+								...[...staleCarried, ...staleRaised].map(
+									(s) =>
+										`${s.finding} (dropped as stale: ${s.failures.join("; ")} — not blocking)`,
+								),
+							],
+						};
+						staleMark = staleCarried.flatMap((s) =>
+							s.id === undefined
+								? []
+								: [
+										{
+											id: s.id,
+											reason: `dropped as stale: ${s.failures.join("; ")}`,
+										},
+									],
+						);
+						await st.log(
+							`- work check: dropped ${staleCount} stale blocker(s) whose cited code head ${head} does not contain: ${why}`,
+						);
+					}
+				}
 				const accountingError = workCheckAccountingError(
-					out.verdict,
+					verdictNow,
 					open,
 					split.blockers,
 				);
@@ -14810,12 +14919,13 @@ export function createTurnLoop(
 						warn,
 						checkStart,
 						checkMs,
-						out.verdict,
+						verdictNow,
 						split,
+						staleMark,
 					);
 					return false;
 				}
-				unaccounted = { verdict: out.verdict, split };
+				unaccounted = { verdict: verdictNow, split };
 				out.failed = accountingError;
 				out.formatError = accountingError;
 			}
@@ -14944,6 +15054,10 @@ export function createTurnLoop(
 		replies: string[],
 	): Promise<{ input: string; diff: string; transcriptText: string }> {
 		const checkBase = st.task.base ?? st.header.target ?? "HEAD";
+		// OTTR-1415: one head per check. The sha resolved at check-prepare names every
+		// diff, the prompt input, the citation gate, and the workCheckHead stamp; nothing
+		// re-reads a relative HEAD.
+		const ref = head ?? "HEAD";
 		// A re-check sees only the commits since the head the last completed
 		// check stamped — empty at an unchanged head, where only the report
 		// moved. The checked code was already reviewed once, and repeat checks
@@ -14955,10 +15069,9 @@ export function createTurnLoop(
 				: checkBase;
 		const sincePreviousCheck = checkFrom !== checkBase;
 		const diff =
-			(await ops.diffText(st.loc.wt, checkBase, "HEAD").catch(() => null)) ??
-			"";
+			(await ops.diffText(st.loc.wt, checkBase, ref).catch(() => null)) ?? "";
 		const checkDiff = sincePreviousCheck
-			? ((await ops.diffText(st.loc.wt, checkFrom, "HEAD").catch(() => null)) ??
+			? ((await ops.diffText(st.loc.wt, checkFrom, ref).catch(() => null)) ??
 				diff)
 			: diff;
 		const transcriptPath =
@@ -15084,6 +15197,7 @@ export function createTurnLoop(
 		checkMs: number,
 		verdict: WorkCheckVerdict,
 		split: WorkCheckSplit,
+		stale: { id: number; reason: string }[] = [],
 	): Promise<void> {
 		const originalLog = st.log;
 		const lines: string[] = [];
@@ -15110,35 +15224,24 @@ export function createTurnLoop(
 					st.result.finalText,
 				);
 				const fixedById = new Map(verdict.fixed.map((f) => [f.id, f.reason]));
+				const staleById = new Map(stale.map((s) => [s.id, s.reason]));
 				// A still-open reference rides into the new run as an active blocker with its
 				// id and bugClass, so the card returns to the work agent with it instead of
 				// merging past it. A re-quote already carries the problem, so only un-quoted
 				// references carry; the re-quoted blocker takes the earlier id instead.
-				const stillIds = new Set(verdict.stillOpen.map((s) => s.id));
-				const newQuotes = new Set(split.blockers.map((b) => b.quote));
-				const carried = open.flatMap((b) =>
-					b.id !== undefined &&
-					stillIds.has(b.id) &&
-					!fixedById.has(b.id) &&
-					!newQuotes.has(b.quote)
-						? [{ ...b }]
-						: [],
+				// (verdictOpenBlockers, OTTR-1415: the citation gate sees the same set.)
+				const { carried, raised } = verdictOpenBlockers(
+					open,
+					verdict,
+					split,
+					priorLog,
 				);
-				const requotable = open.filter(
-					(b) => b.id !== undefined && !fixedById.has(b.id),
-				);
-				let nextId = nextWorkBlockerId(priorLog);
-				const raised = split.blockers.map((b) => {
-					const i = requotable.findIndex((o) => o.quote === b.quote);
-					const earlier = i === -1 ? undefined : requotable.splice(i, 1)[0];
-					return { ...b, id: earlier?.id ?? nextId++ };
-				});
 				const active = [...carried, ...raised];
 				const runs = [...priorLog];
 				const lastIdx = runs.findLastIndex((r) => r.outcome === "blockers");
 				const prev = lastIdx === -1 ? undefined : runs[lastIdx];
 				// The previous run's ids persist (a legacy run gets its positions), so later
-				// rounds and the fixed marks below match by id, never by position.
+				// rounds and the fixed and stale marks below match by id, never by position.
 				if (prev !== undefined)
 					runs[lastIdx] = {
 						...prev,
@@ -15152,6 +15255,16 @@ export function createTurnLoop(
 									...b,
 									status: "fixed" as const,
 									statusReason: reason,
+								};
+							const staleReason =
+								b.status === undefined && b.id !== undefined
+									? staleById.get(b.id)
+									: undefined;
+							if (staleReason !== undefined)
+								return {
+									...b,
+									status: "stale" as const,
+									statusReason: staleReason,
 								};
 							return b;
 						}),

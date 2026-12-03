@@ -875,8 +875,8 @@ export interface WorkCheckBlocker {
 	severity?: "important" | "nit" | "pre-existing";
 	/** Short bug-class name the check assigned, so one send-back fixes every instance. */
 	bugClass?: string;
-	/** Set once resolved: "fixed" = a later check confirmed the fix, "overridden" = Merge anyway with a reason. */
-	status?: "fixed" | "overridden";
+	/** Set once resolved: "fixed" = a later check confirmed the fix, "overridden" = Merge anyway with a reason, "stale" = the board dropped it because the code it cites is not at the judged head (OTTR-1415). */
+	status?: "fixed" | "overridden" | "stale";
 	/** Why it resolved: the confirming check's reason, or the Merge-anyway reason. */
 	statusReason?: string;
 }

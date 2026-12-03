@@ -161,6 +161,7 @@ function fakeOps(record: Recorded, overrides: FixtureOps = {}): TurnOps {
 		changedFiles: async () => [],
 		diffStat: async () => [],
 		diffText: async () => null,
+		showFile: async () => null,
 		revListCount: async () => null,
 		cleanMergeTree: async () => null,
 		isClean: async () => true,
