@@ -116,12 +116,16 @@ Send-back rules (OTTR-1375 review):
   characters.
 - The landed-before-attempt recovery path issues no receipt: its verdict reads
   the shared `refs/remotes/origin/<branch>` ref a worker can rewrite, so a
-  receipt from it would launder a forged tip. Only the fast-forward it applies
+  receipt from it would launder a forged tip. The same holds for the OTTR-1365
+  rebase recovery's reset, whose target comes from that ref: the reset moves
+  main and keeps the card's base row, but the settle records no receipt for it
+  (the settle is marked receipt-ineligible). Only the fast-forward it applies
   or verifies and the exact local tip a landed push publishes earn receipts.
 - No push exemption reads a live head. The active merge publishes only what
   its operation receipts prove; a latched tip refuses the push (the operator
-  resolves or trusts it), and the deadlock coverage comes from the deferral
-  rule above, whose deferred latch never forms against an open merge run.
+  resolves or trusts it). With the merge agent barred from moving main, the
+  deadlock this once deferred against cannot form: no legitimate flow puts an
+  unproven tip on main.
 - Re-latching a hold keeps the record's mover attribution: the window scan's
   card first, else the prior record's card. A bare write would erase the
   attribution the asks and the report read.

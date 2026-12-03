@@ -2182,6 +2182,12 @@ type TurnSettle = {
 	resumeWaitPark: Next | null;
 	/** The exact commit the last successful target-ref operation applies. */
 	mainTip: string | null;
+	/** OTTR-1375 send-back 3 security review: true when mainTip's provenance is a
+	 * shared tracking ref the worker can rewrite (the OTTR-1365 rebase recovery's
+	 * reset target), so the settle's receipt write must skip — the recovery moves
+	 * main, but the board does not vouch for the tip it reset onto, and a receipt
+	 * from this value would launder a forged tip into a permanent exemption. */
+	receiptIneligible?: boolean;
 	/** The post-merge check's diff base (docs/specs/server-run-gates.md), read once
 	 * before the settle's first server push: the automatic rebase rewrites the local
 	 * target before its retry push, so a base read there equals the merged tip. */
@@ -8815,6 +8821,13 @@ export function createTurnLoop(
 			);
 			return;
 		}
+		// OTTR-1375 send-back 3 security review: the reset's target comes from the
+		// worker-writable tracking ref (`refs/remotes/origin/<branch>`), so the
+		// settle must not persist it as a receipt — a receipt from this value
+		// would launder a forged tip into a permanent guard exemption. The reset
+		// still moves main (OTTR-1365) and keeps its bounded, pre-existing
+		// records: the in-memory exact-tip discount and the card's base row.
+		st.receiptIneligible = true;
 		recordMainUpdate(st, origin);
 		await st.log(
 			`- rebased card branch: reset local ${branch} from ${live.slice(0, 7)} to origin ${origin.slice(0, 7)} before the fast-forward`,
@@ -10662,12 +10675,14 @@ export function createTurnLoop(
 	 * is one queued compare-and-set that re-reads the standing receipt at
 	 * execution time — an operator acceptance that landed while the settle ran
 	 * keeps its trust, and an operation that started before the acceptance never
-	 * clobbers it with its older result. */
+	 * clobbers it with its older result. Send-back 3 security review: a settle
+	 * whose mainTip came from a worker-writable tracking ref (the rebase
+	 * recovery's reset) records no receipt at all. */
 	async function recordMainBase(st: TurnSettle): Promise<void> {
 		if (st.kind === "merge" && st.mainTip !== null) {
 			await st.store.updateTask(st.id, { mainBase: st.mainTip });
 			const branch = localTargetBranch(st.header.target);
-			if (branch !== null)
+			if (branch !== null && st.receiptIneligible !== true)
 				await st.store.recordOperationReceipt(st.mainTip, branch, Date.now());
 		}
 	}

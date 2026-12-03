@@ -2265,6 +2265,15 @@ export async function serverMergePush(
 	// The hold gate runs first: a held merge must not carry commits beyond the audited
 	// tip into the local target before the gate reads it (OTTR-274).
 	let ffOutput = "";
+	// OTTR-1375: the fast-forward's receipt and the landed push's receipt name the
+	// same tip when the fast-forward applied it, so the caller gets one fire per
+	// operation: the push path fires only when it publishes a tip the
+	// fast-forward has not already reported.
+	let firedTip: string | null = null;
+	const onTarget = (tip: string): void => {
+		firedTip = tip;
+		onTargetUpdate?.(tip);
+	};
 	if (fastForward) {
 		// The gate reads the head the fast-forward will land, never the stale local
 		// target: when origin moved past the checkout, or the target branch does not
@@ -2283,7 +2292,7 @@ export async function serverMergePush(
 			worktreePath,
 			target,
 			taskBranch,
-			onTargetUpdate,
+			onTarget,
 			opts,
 		);
 		if (ff.status === "failed") return ff;
@@ -2334,8 +2343,9 @@ export async function serverMergePush(
 		await recordLandedPush(mainPath, branch, local);
 		// OTTR-1375: the landed push is the receipt for the published tip, also when the
 		// fast-forward above was a no-op because the merge agent had already moved the
-		// local target (a project whose AGENTS.md keeps the agent-side merge).
-		onTargetUpdate?.(local);
+		// local target (a project whose AGENTS.md keeps the agent-side merge). One fire
+		// per operation: skip when the fast-forward already reported the same tip.
+		if (firedTip !== local) onTargetUpdate?.(local);
 		const pushOut = `${r.stdout}${r.stderr}`.trim();
 		return {
 			status: "pushed",

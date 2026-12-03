@@ -321,8 +321,9 @@ describe("serverMergePush", () => {
 				);
 			const head = run(f.wt, "rev-parse", "HEAD");
 			expect(r.tip).toBe(head);
-			// The fast-forward verification fires once, the landed push with the same tip.
-			expect(seen).toEqual([head, head]);
+			// One fire per operation: the fast-forward verification reports the
+			// tip, and the landed push skips it (same tip).
+			expect(seen).toEqual([head]);
 		} finally {
 			rmSync(f.dir, { recursive: true, force: true });
 		}
@@ -481,9 +482,9 @@ describe("serverMergePush", () => {
 			).toBe("pushed");
 			expect(run(f.main, "rev-parse", "refs/heads/main")).toBe(workTip);
 			expect(run(f.bare, "rev-parse", "main")).toBe(workTip);
-			// OTTR-1375: the fast-forward reports its head and the landed push reports
-			// the same tip again — both receipts name the exact published commit.
-			expect(updates).toEqual([workTip, workTip]);
+			// OTTR-1375: the landed push reports the published tip as the receipt —
+			// one fire per operation (the fast-forward's report dedupes with it).
+			expect(updates).toEqual([workTip]);
 			// No hook fired: the fast-forward ran under git()'s argv pins.
 			expect(existsSync(marker)).toBe(false);
 			// Control: plain shell git in the same gitdir does run the hooks, so the

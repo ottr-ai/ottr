@@ -7931,6 +7931,29 @@ describe("turn ci watch pinning", () => {
 		);
 	});
 
+	// OTTR-1375 send-back 3 security review: the reset's target comes from the
+	// worker-writable tracking ref, so the settle records no receipt for it — a
+	// receipt from this value would launder a forged tip into a permanent guard
+	// exemption. The card's base row and the board's movement keep OTTR-1365.
+	test("OTTR-1365: a push-retry reset records no receipt", async () => {
+		const order: string[] = [];
+		const resets: unknown[][] = [];
+		const { store, loop, task } = await rebasedRetrySetup({
+			live: "sha-merge",
+			cardHoldsLive: false,
+			order,
+			resets,
+		});
+
+		await loop.runTurn(store.name, task.id);
+
+		expect(resets).toEqual([[store.path, "main", "sha-origin"]]);
+		// The card's base row keeps the reset tip (OTTR-1365), but the durable
+		// receipt — the guard's permanent exemption record — stays untouched.
+		expect((await store.getTask(task.id))!.mainBase).toBe("sha-origin");
+		expect(await store.getMainReceipt()).toBeNull();
+	});
+
 	test("OTTR-1365: a push-retry settle leaves local main alone when it is not the receipt", async () => {
 		const order: string[] = [];
 		const resets: unknown[][] = [];
