@@ -427,10 +427,15 @@ ompRootTest(
 		const db = join(agentDir, "agent.db");
 		sqliteStore(db);
 		chmodSync(db, 0o666);
-		// The flat turn home links the worker home's git config dir.
+		// The flat turn home links the worker home's git config dir. The config
+		// carries the committer identity: the canary turn's commit helper runs
+		// as the final turn uid, whose only identity source is this file.
 		const config = join(workerHome, ".config");
 		mkdirSync(join(config, "git"), { recursive: true });
-		writeFileSync(join(config, "git", "config"), "[core]\n");
+		writeFileSync(
+			join(config, "git", "config"),
+			"[core]\n[user]\n\tname = canary\n\temail = canary@localhost\n",
+		);
 		process.env.HOME = workerHome;
 		delete process.env.XDG_CONFIG_HOME;
 		const server = serveWorker({

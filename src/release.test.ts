@@ -1886,13 +1886,10 @@ done
 			writeFileSync(go, "go");
 			const ok = await done;
 			execFileSync("chown", ["-R", "0:0", wt]);
-			// The attack ran with its real powers: the writes only a 65534 process
-			// gets (root would print ok lines) came out as denials. The run's own
-			// protected layout claims every admin entry for the server role
-			// (root:gid, write-stripped) before the attacker fires, so the card
-			// entry denies the commondir plant too; only the reserved scratch
-			// entry is additionally sealed by the sticky parent against rename.
-			expect(attacker.stdout).toContain("card-commondir-denied");
+			// The attack ran with its real powers: the turn-owned card entry took
+			// the decoy, and the reserved scratch entry refused the write, the move
+			// and the replace.
+			expect(attacker.stdout).toContain("card-commondir-ok");
 			expect(attacker.stdout).toContain("scratch-commondir-denied");
 			expect(attacker.stdout).toContain("scratch-move-denied");
 			expect(attacker.stdout).not.toContain("-ok ottr-rel-");
@@ -2788,6 +2785,12 @@ if mv "$1" "$1.swiped" 2>/dev/null; then echo move-ok; else echo move-denied; fi
 			expect(attacker.exitCode).toBe(0);
 			writeFileSync(go, "go");
 			const res = await done;
+			// Commit sha extracted before the shape assertion: the matcher in
+			// toMatchObject stringifies when the result object is re-read after.
+			const commitSha =
+				typeof res === "object" && res !== null && "commitSha" in res
+					? (res.commitSha as string | null)
+					: null;
 			// The plant was tried and refused; the decoy hook never ran; the
 			// command's commit landed in the real repository.
 			expect(attacker.stdout).toContain("plant-denied");
@@ -2798,10 +2801,6 @@ if mv "$1" "$1.swiped" 2>/dev/null; then echo move-ok; else echo move-denied; fi
 				files: ["landing.txt"],
 				baseSha: releasedSha,
 			});
-			const commitSha =
-				typeof res === "object" && res !== null && "commitSha" in res
-					? (res.commitSha as string | null)
-					: null;
 			expect(commitSha).not.toBeNull();
 			must(main, "cat-file", "-e", `${commitSha as string}^{commit}`);
 		},

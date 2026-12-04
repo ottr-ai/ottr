@@ -47095,7 +47095,10 @@ describe("rebase recovery turn writes only its worktree (OTTR-1353)", () => {
 			encoding: "utf8",
 			...(agent === null ? {} : { uid: agent.uid, gid: agent.gid }),
 		});
-		if (r.error) throw r.error;
+		if (r.error)
+			throw new Error(
+				`${String(r.error)}; cwd=${cwd}; cmd=${cmd} ${args.join(" ")}; agent=${agent ? `${agent.uid}:${agent.gid}` : "none"}`,
+			);
 		return { status: r.status, out: `${r.stdout}${r.stderr}` };
 	}
 

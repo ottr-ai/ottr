@@ -54,6 +54,10 @@ describe("worker turn-home probe", () => {
 	function fixture(pinned: boolean, faulty: boolean) {
 		const root = uidFixtureDir("ottr-home-probe-worker-");
 		roots.push(root);
+		// The probe entry (probe-omp.js) lives at this root and the dropped
+		// uid's bun reads it — 0711 hides the directory listing from the uid,
+		// which the resolver's own diagnostics need; open the root to 0755.
+		if (isRoot) chmodSync(root, 0o755);
 		const project = "home-probe-worker";
 		const ids = turnIdentity(project);
 		const workerHome = join(root, "worker-home");
@@ -206,7 +210,12 @@ process.stdout.write("probe omp started\\n");
 			expect(await handle.accepted).toBe(true);
 			expect(result.exitCode).toBe(1);
 			expect(result.workerLost).not.toBe(true);
-			expect(result.stderrTail).toContain(JSON.stringify(f.ignorePath));
+			// The stderr dump rides the failure message: if the probe entry still
+			// fails to load, the next run's log carries the dropped uid's view.
+			expect(
+				result.stderrTail,
+				`worker stderr: ${result.stderrTail}`,
+			).toContain(JSON.stringify(f.ignorePath));
 			expect(result.stderrTail).toContain("ENOENT");
 			expect(result.stderrTail).toMatch(/git/i);
 			expect(existsSync(f.marker)).toBe(false);

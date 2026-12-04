@@ -1704,6 +1704,10 @@ rootTest("a stale copy whose source layer is gone is pruned", () => {
 	mkdirSync(goneCopy, { recursive: true });
 	const staleTmp = join(turnHome.layers, ".tmp-old");
 	mkdirSync(staleTmp, { recursive: true });
+	// The daemon chowns every copy to the turn uid before the setup pins it: the
+	// fixture mirrors that, or the setup's foreign-directory refusal fires.
+	chownSync(goneCopy, ids.uid, ids.gid);
+	chownSync(staleTmp, ids.uid, ids.gid);
 	// Slide both mtimes back past the stale cutoff.
 	const past = Date.now() - 25 * 60 * 60 * 1000;
 	for (const p of [goneCopy, staleTmp]) touchMtime(p, past);
@@ -2431,7 +2435,7 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 				"-m",
 				"card",
 			);
-			expect(commit.exitCode).toBe(0);
+			expect(commit.exitCode, `git stderr: ${commit.stderr}`).toBe(0);
 			expect(f.tip("refs/heads/ott/c1")).not.toBe(cardTip);
 
 			const update = turnGit(
@@ -2517,7 +2521,7 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 					turnWt,
 					f.tip("refs/heads/ott/c1"),
 				);
-				expect(add.exitCode).toBe(0);
+				expect(add.exitCode, `git stderr: ${add.stderr}`).toBe(0);
 				expect(statSync(join(worktrees, name)).uid).toBe(f.ids.uid);
 				const rm = turnGit(
 					f.ids,
@@ -2585,7 +2589,7 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 				join(turnSpace, "tw"),
 				sha,
 			);
-			expect(add.exitCode).toBe(0);
+			expect(add.exitCode, `git stderr: ${add.stderr}`).toBe(0);
 			expect(statSync(join(parent, "tw")).uid).toBe(ids.uid);
 			const rm = turnGit(
 				ids,
@@ -3038,7 +3042,7 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			expect(statSync(join(f.gitDir, "refs", "tags", "t")).uid).toBe(0);
 
 			const pick = turnGit(ids, f.wt, "cherry-pick", f.pick);
-			expect(pick.exitCode).toBe(0);
+			expect(pick.exitCode, `git stderr: ${pick.stderr}`).toBe(0);
 			expect(pick.stderr).not.toContain("fatal");
 			// The sequencer's state cleanup takes the packed lock; the
 			// state files stay in the turn-owned worktree gitdir and the
@@ -3184,7 +3188,7 @@ try {
 		attempt: (argv: readonly string[]) => { exitCode: number; stderr: string },
 	): void {
 		const pickResult = attempt(["cherry-pick", pick]);
-		expect(pickResult.exitCode).toBe(0);
+		expect(pickResult.exitCode, `git stderr: ${pickResult.stderr}`).toBe(0);
 		expect(pickResult.stderr).not.toContain("fatal");
 		const cardDir = join(f.gitDir, "worktrees", "c1");
 		for (const name of ["CHERRY_PICK_HEAD", "AUTO_MERGE"]) {
