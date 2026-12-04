@@ -11197,8 +11197,7 @@ export async function createApp(deps: AppDeps) {
 						current.cancelledAt !== null ||
 						current.stage !== "merging" ||
 						current.state !== "needs_you" ||
-						current.needsReason?.startsWith(MAIN_HOLD_PUSH_PARK_PREFIX) !==
-							true
+						current.needsReason?.startsWith(MAIN_HOLD_PUSH_PARK_PREFIX) !== true
 					)
 						return false;
 					await e.store.updateTask(t.id, {
