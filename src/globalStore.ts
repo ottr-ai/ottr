@@ -225,7 +225,12 @@ export class GlobalStore {
 	 * always names the card's live turn, so the release's liveness gate reads a
 	 * fresh id (OTTR-1387). The poll upsert clears a stale claim; the queue
 	 * stamp leaves a claim alone, because a claimed head's first acquire grants
-	 * through it. */
+	 * through it. The refresh only moves forward (stale-run-queue-overwrite,
+	 * OTTR-1414): turn ids are per-task autoincrements, so a turn below the
+	 * row's current one is a superseded predecessor, and its late attempt must
+	 * be a no-op — an overwrite would hand the row to a dead turn, which the
+	 * next sweep then deletes, destroying the reservation. The WHERE skips the
+	 * whole update on a stale hand, claimed_at included. */
 	private async upsertGateSlotWaiter(g: {
 		project: string;
 		task: string;
@@ -241,7 +246,8 @@ export class GlobalStore {
 			ON CONFLICT(slot_id, project, task_id) DO UPDATE SET
 				mode = excluded.mode,
 				class = excluded.class,
-				turn = excluded.turn${g.mode === "poll" ? ",\n\t\t\t\tclaimed_at = NULL" : ""}`,
+				turn = excluded.turn${g.mode === "poll" ? ",\n\t\t\t\tclaimed_at = NULL" : ""}
+			WHERE excluded.turn >= gate_slot_queue.turn`,
 			[GATE_SLOT_ID, g.project, g.task, g.turn, g.class, g.mode, g.now],
 		);
 	}
@@ -294,13 +300,20 @@ export class GlobalStore {
 			)
 				return { status: "granted" };
 			const head = await this.db
-				.query<Pick<GateSlotQueueDbRow, "project" | "task_id">, [string]>(
-					QUEUE_HEAD_SQL,
-				)
+				.query<
+					Pick<GateSlotQueueDbRow, "project" | "task_id" | "turn">,
+					[string]
+				>(QUEUE_HEAD_SQL)
 				.get(GATE_SLOT_ID);
 			const ownHead =
 				head !== null && head.project === g.project && head.task_id === g.task;
-			if (holder === null && (head === null || ownHead)) {
+			// Stale-head guard (stale-run-queue-overwrite, OTTR-1414): a head row
+			// naming a HIGHER turn belongs to the card's live replacement. A
+			// predecessor's acquire must not delete that row or take the slot —
+			// before this guard a free slot plus own head granted to the dead
+			// turn and destroyed the reservation with it.
+			const staleHead = ownHead && head !== null && head.turn > g.turn;
+			if (holder === null && (head === null || (ownHead && !staleHead))) {
 				await this.db.run(
 					"DELETE FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ?",
 					[GATE_SLOT_ID, g.project, g.task],

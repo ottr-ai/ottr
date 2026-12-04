@@ -1106,12 +1106,15 @@ describe("gate slot store (OTTR-1387)", () => {
 				claimedAt: t + 12,
 			});
 			// The claimed head grants a restarted card immediately: the requester is
-			// the queue head, any mode, claimed or not, and no holder holds the slot.
+			// the queue head, any mode, claimed or not, and no holder holds the
+			// slot. The restart's turn id is always higher than the row's (per-task
+			// autoincrement); a lower turn is a stale predecessor and must not
+			// grant (the stale-run-queue-overwrite guard, OTTR-1414).
 			expect(
 				await global.gateSlotAcquire({
 					project: "p-beta",
 					task: "t-2b",
-					turn: 110,
+					turn: 1100,
 					class: "mutation",
 					now: t + 13,
 				}),
@@ -1120,7 +1123,7 @@ describe("gate slot store (OTTR-1387)", () => {
 			expect(view.holder).toEqual({
 				project: "p-beta",
 				task: "t-2b",
-				turn: 110,
+				turn: 1100,
 				class: "mutation",
 				acquiredAt: t + 13,
 			});
@@ -1131,7 +1134,7 @@ describe("gate slot store (OTTR-1387)", () => {
 			});
 			expect(await global.gateSlotClaimExpire(t + 14, 600_000)).toEqual([]);
 			expect(
-				await global.gateSlotRelease("p-beta", "t-2b", 110, t + 15),
+				await global.gateSlotRelease("p-beta", "t-2b", 1100, t + 15),
 			).toEqual({ freed: true });
 			expect(await global.gateSlotClaimExpire(t + 15, 600_000)).toEqual([]);
 			expect(

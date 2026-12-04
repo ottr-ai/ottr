@@ -367,16 +367,21 @@ describe("gate slot helpers", () => {
 			class: "suite",
 			now: 1_000,
 		});
-		// The first waiter names turn 7, whose card then died with no turn row.
+		// The first waiter names the card's ended first turn (a real row id, so
+		// the later restart's id is always higher — turn ids are per-task
+		// autoincrements and the upsert refreshes only forward).
+		const bDead = await p.startTurn(b.id, "work", "first turn", null);
+		await p.finishTurn(bDead.id, { endedAt: 1_500 });
 		await g.gateSlotAcquire({
 			project: "proj",
 			task: b.id,
-			turn: 7,
+			turn: bDead.id,
 			class: "mutation",
 			now: 2_000,
 		});
 		// The restart opens a real turn and re-acquires: the upsert refreshes
-		// the row's turn and keeps the oldest requestedAt (the row's place).
+		// the row's turn forward and keeps the oldest requestedAt (the row's
+		// place).
 		const bTurn = await p.startTurn(b.id, "work", "restarted turn", null);
 		await g.gateSlotAcquire({
 			project: "proj",
@@ -422,6 +427,201 @@ describe("gate slot helpers", () => {
 		});
 		expect(view.queue).toHaveLength(0);
 		expect(scheduleCalls).toHaveLength(0);
+	});
+
+	// The stale-run-queue-overwrite blocker (OTTR-1414): the real-store probe
+	// from the work check. Turn ids are per-task autoincrements, so a turn
+	// below the row's current one is always a superseded predecessor, and no
+	// write of its hand may rewrite a newer reservation.
+	test("a stale predecessor's acquire and stamp leave a replacement's queue reservation alone", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-staleow-${seq}`);
+		const holderCard = await p.createTask("gate staleow holder");
+		const card = await p.createTask("gate staleow card");
+		const hTurn = await p.startTurn(holderCard.id, "work", "holder turn", null);
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: holderCard.id,
+			turn: hTurn.id,
+			class: "suite",
+			now: 1_000,
+		});
+		// The card's turn 2 is over; its replacement turn 3 holds the queue
+		// reservation (the restarted card's board-queue wait).
+		const dead = await p.startTurn(card.id, "work", "old turn", null);
+		await p.finishTurn(dead.id, { endedAt: 2_000 });
+		const live = await p.startTurn(card.id, "work", "replacement turn", null);
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: card.id,
+			turn: live.id,
+			class: "suite",
+			now: 2_100,
+		});
+		let view = await g.gateSlotView();
+		expect(view.queue).toHaveLength(1);
+		expect(view.queue[0]).toMatchObject({
+			task: card.id,
+			turn: live.id,
+			mode: "queue",
+			class: "suite",
+		});
+		const requestedAt = view.queue[0]!.requestedAt;
+		// The probe: the ended turn's acquire attempt (a long-poll still in
+		// flight) must not rewrite the row under the dead turn. Before the fix
+		// it flipped {turn: live, mode: queue} to {turn: dead, mode: poll}.
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: card.id,
+			turn: dead.id,
+			class: "suite",
+			now: 2_200,
+		});
+		view = await g.gateSlotView();
+		expect(view.queue).toHaveLength(1);
+		expect(view.queue[0]).toMatchObject({
+			task: card.id,
+			turn: live.id,
+			mode: "queue",
+		});
+		expect(view.queue[0]!.requestedAt).toBe(requestedAt);
+		// The same guard behind the queue route's 409: a stale stamp changes
+		// nothing, class included.
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: card.id,
+			turn: dead.id,
+			class: "mutation",
+			now: 2_300,
+		});
+		view = await g.gateSlotView();
+		expect(view.queue[0]).toMatchObject({
+			task: card.id,
+			turn: live.id,
+			mode: "queue",
+			class: "suite",
+		});
+		// The next read sweeps; the live reservation survives it.
+		const log: string[] = [];
+		await sweepGateSlot(opsFor(g, { proj: p }, log));
+		view = await g.gateSlotView();
+		expect(view.holder).toMatchObject({ task: holderCard.id });
+		expect(view.queue).toHaveLength(1);
+		expect(view.queue[0]).toMatchObject({
+			task: card.id,
+			turn: live.id,
+			mode: "queue",
+		});
+	});
+
+	test("a stale predecessor's acquire cannot grant over its replacement's head row", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-stalegr-${seq}`);
+		const card = await p.createTask("gate stalegr card");
+		const dead = await p.startTurn(card.id, "work", "old turn", null);
+		await p.finishTurn(dead.id, { endedAt: 1_000 });
+		const live = await p.startTurn(card.id, "work", "replacement turn", null);
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: card.id,
+			turn: live.id,
+			class: "suite",
+			now: 1_100,
+		});
+		// Slot free, the card's own row is the head: before the fix the stale
+		// acquire granted here — it deleted the reservation and made the dead
+		// turn the holder until the sweep freed it.
+		const out = await g.gateSlotAcquire({
+			project: "proj",
+			task: card.id,
+			turn: dead.id,
+			class: "suite",
+			now: 1_200,
+		});
+		expect(out.status).toBe("queued");
+		let view = await g.gateSlotView();
+		expect(view.holder).toBeNull();
+		expect(view.queue).toHaveLength(1);
+		expect(view.queue[0]).toMatchObject({
+			task: card.id,
+			turn: live.id,
+			mode: "queue",
+		});
+		// The live replacement's own acquire grants through the head rule.
+		const fresh = await g.gateSlotAcquire({
+			project: "proj",
+			task: card.id,
+			turn: live.id,
+			class: "suite",
+			now: 1_300,
+		});
+		expect(fresh).toEqual({ status: "granted" });
+		view = await g.gateSlotView();
+		expect(view.holder).toMatchObject({ task: card.id, turn: live.id });
+		expect(view.queue).toHaveLength(0);
+	});
+
+	test("the acquire loop stops once its caller's turn is no longer live", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-staleloop-${seq}`);
+		const holderCard = await p.createTask("gate staleloop holder");
+		const card = await p.createTask("gate staleloop card");
+		const hTurn = await p.startTurn(holderCard.id, "work", "holder turn", null);
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: holderCard.id,
+			turn: hTurn.id,
+			class: "suite",
+			now: 1_000,
+		});
+		const dead = await p.startTurn(card.id, "work", "polling turn", null);
+		const ops = opsFor(g, { proj: p }, [], [], () => 2_000);
+		// The loop parks in every pause; each release lets exactly one more
+		// attempt structure run, so the interleaving stays deterministic.
+		const pauses: Array<() => void> = [];
+		const gatedPause = (): Promise<void> => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			pauses.push(resolve);
+			return promise;
+		};
+		const loop = acquireGateSlot(
+			ops,
+			{ project: "proj", task: card.id, turn: dead.id, class: "suite" },
+			10_000,
+			gatedPause,
+		);
+		// The first attempt lands (the live turn polls; its row is a poll
+		// waiter) and the loop parks in its first pause.
+		while ((await g.gateSlotView()).queue.length === 0) await nap(5);
+		expect(await g.gateSlotView()).toMatchObject({
+			holder: { task: holderCard.id },
+			queue: [{ task: card.id, turn: dead.id, mode: "poll" }],
+		});
+		// Mid-wait the turn ends; the replacement stamps the queue reservation.
+		await p.finishTurn(dead.id, { endedAt: 2_100 });
+		const live = await p.startTurn(card.id, "work", "replacement turn", null);
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: card.id,
+			turn: live.id,
+			class: "suite",
+			now: 2_200,
+		});
+		// The parked loop resumes: its per-attempt liveness check sees the dead
+		// turn and returns without another acquire. Before the fix the loop
+		// kept acquiring under the dead turn for the whole budget and rewrote
+		// the row to {turn: dead, mode: poll}, which the next sweep deleted.
+		pauses.shift()?.();
+		const out = await loop;
+		expect(out.status).toBe("queued");
+		const view = await g.gateSlotView();
+		expect(view.holder).toMatchObject({ task: holderCard.id });
+		expect(view.queue).toHaveLength(1);
+		expect(view.queue[0]).toMatchObject({
+			task: card.id,
+			turn: live.id,
+			mode: "queue",
+		});
 	});
 
 	test("the hold clear only touches a card that still waits as queued", async () => {
@@ -1357,10 +1557,11 @@ describe("gate slot helpers", () => {
 									mode: "queue",
 									claimed: false,
 								});
-							else {
+							else if (cmd.turn >= row.turn) {
+								// The upsert refreshes the row's turn id and mode only
+								// forward: a stale hand's whole update is a no-op (the
+								// stale-run-queue-overwrite guard).
 								row.mode = "queue";
-								// The upsert refreshes the row's turn id; the
-								// requestedAt (the place) stays.
 								row.turn = cmd.turn;
 							}
 							await g.gateSlotQueueStamp({
@@ -1398,10 +1599,14 @@ describe("gate slot helpers", () => {
 								holder.turn === cmd.turn;
 							// The head rule (design v2): a free slot grants when no
 							// waiter waits or the requester's own row is the current
-							// head — any mode, claimed or not.
+							// head — any mode, claimed or not. A head row naming a
+							// HIGHER turn belongs to the card's live replacement, so
+							// the stale acquire grants neither there (the
+							// stale-run-queue-overwrite guard).
 							const headGrants =
 								holder === null &&
-								(rows.length === 0 || rows[0]!.task === card);
+								(rows.length === 0 ||
+									(rows[0]!.task === card && cmd.turn >= rows[0]!.turn));
 							const res = await g.gateSlotAcquire({
 								project: PROJECT,
 								task: card,
@@ -1424,10 +1629,10 @@ describe("gate slot helpers", () => {
 										mode: "poll",
 										claimed: false,
 									});
-								else {
+								else if (cmd.turn >= own.turn) {
+									// The upsert refreshes the row's turn id and mode
+									// only forward; a stale hand leaves the row alone.
 									own.mode = "poll";
-									// The upsert refreshes the row's turn id; the
-									// requestedAt (the place) stays.
 									own.turn = cmd.turn;
 								}
 								// The store counts the holder as place 1, so the answer

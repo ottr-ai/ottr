@@ -485,12 +485,43 @@ const sleep = (ms: number): Promise<void> => {
 	return promise;
 };
 
+/** Whether the acquire loop's caller turn is no longer the task's open turn
+ * (the stale-run-queue-overwrite fail-safe, OTTR-1414): the routes check
+ * liveness once, before the loop starts, and a turn that ends mid-wait must
+ * not keep acquiring — its next attempt rewrites a replacement's queue row
+ * under the dead turn. True = stale (stop); false = live; undefined = read
+ * fault, where the loop keeps polling and the store's turn guard stays the
+ * fail-safe. */
+async function callerTurnEnded(
+	ops: GateSlotOps,
+	g: { project: string; task: string; turn: number },
+): Promise<boolean | undefined> {
+	try {
+		const store = ops.storeFor(g.project);
+		// A missing store is a definite negative: with no project store the
+		// caller's run cannot be live (the same rule as the sweep's resolver).
+		if (store === undefined) return true;
+		const open = (await store.listTurns(g.task))
+			.filter((x) => x.endedAt === null)
+			.at(-1);
+		return open?.id !== g.turn;
+	} catch (err) {
+		ops.log?.(
+			`gate-slot caller liveness read failed for ${g.project}/${g.task}: ${msgOf(err)}`,
+		);
+		return undefined;
+	}
+}
+
 /**
  * The acquire route's loop: the first attempt writes the waiter row (a client
  * that dies mid-wait keeps its place), then the caller polls until it grants or
  * the wait budget ends. Every attempt sweeps first, so a dead holder frees and
- * a dead waiter's row drops before the grant check. `pause` is the
- * poll-interval seam; tests pass a tiny one.
+ * a dead waiter's row drops before the grant check, and every attempt re-checks
+ * the caller's liveness (OTTR-1414): once the caller's turn is no longer the
+ * card's open turn the loop returns without acquiring again — a stale answer
+ * becomes a no-op instead of a destroy. `pause` is the poll-interval seam;
+ * tests pass a tiny one.
  */
 export async function acquireGateSlot(
 	ops: GateSlotOps,
@@ -500,9 +531,13 @@ export async function acquireGateSlot(
 ): Promise<GateSlotAcquireResult> {
 	const now = ops.now ?? Date.now;
 	const deadline = now() + Math.max(0, waitMs);
+	// A caller that is stale before its first attempt answers this shape; its
+	// run is over, so the position is cosmetic.
+	let res: GateSlotAcquireResult = { status: "queued", position: 1 };
 	for (;;) {
+		if ((await callerTurnEnded(ops, g)) === true) return res;
 		await sweepGateSlot(ops);
-		const res = await ops.global.gateSlotAcquire({ ...g, now: now() });
+		res = await ops.global.gateSlotAcquire({ ...g, now: now() });
 		if (res.status === "granted") return res;
 		if (now() >= deadline) return res;
 		await pause(500);

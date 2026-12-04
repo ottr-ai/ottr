@@ -224,6 +224,16 @@ and the queue. MicroVM turns take the slot like every other turn.
   and a swept entry's run is not live, so its row is deleted. A restarted
   card's re-acquire upserts its row with the new turn id, keeping the oldest
   `requested_at`, so the place survives the restart with a current identity.
+  The upsert refreshes the row's turn id only forward (turn ids are per-task
+  autoincrements, so a turn below the row's current one is a superseded
+  predecessor): a stale hand's whole update is a no-op, and a stale acquire
+  never grants over a head row naming a higher turn. Without this guard a
+  predecessor's late long-poll rewrote the reservation under the dead turn,
+  which the next sweep deleted (the stale-run-queue-overwrite blocker,
+  OTTR-1414). The acquire loop also re-checks its caller's liveness on every
+  attempt and returns without acquiring once its turn is no longer the
+  card's open turn; a liveness read fault keeps polling, and the store's
+  turn guard stays the fail-safe.
 - Release frees only; it never promotes inside a transaction. The queue
   advances by two self-healing paths: a live poll waiter's own next poll
   acquires (its row is the head, the slot is free), and the tick's queue pass
