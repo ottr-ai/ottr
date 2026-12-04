@@ -26,144 +26,174 @@ function fail(message: string): never {
 	process.exit(1);
 }
 
-const args = process.argv.slice(2);
-const flag = (name: string): boolean => {
-	const i = args.indexOf(name);
-	if (i === -1) return false;
-	args.splice(i, 1);
-	return true;
-};
-const value = (name: string): string | null => {
-	const i = args.indexOf(name);
-	if (i === -1 || i + 1 >= args.length) return null;
-	const v = args[i + 1];
-	args.splice(i, 2);
-	return v ?? null;
-};
-if (args.length > 0) fail(`unknown arguments: ${args.join(" ")}`);
-
-const plant = flag("--plant");
-const build = flag("--build");
-const image = value("--image") ?? "ottr-worker:local";
-const repoArg = value("--repo") ?? process.cwd();
-const branch = value("--branch");
-const repo = resolve(repoArg);
-if (
-	!existsSync(join(repo, "package.json")) ||
-	!existsSync(join(repo, "bun.lock"))
-)
-	fail(
-		`${repo} does not look like the repo checkout (package.json/bun.lock missing)`,
-	);
-
-// The gate's production environment has no database and no provider tokens, so
-// the container env stays empty: the run matches the board's server-side gate.
-function dockerRun(
-	clone: string,
-	command: string,
-): { code: number; output: string } {
-	const r = spawnSync(
-		"docker",
-		[
-			"run",
-			"--rm",
-			"--user",
-			"0:0",
-			"--entrypoint",
-			"/bin/sh",
-			"-v",
-			`${clone}:/src`,
-			"-w",
-			"/src",
-			image,
-			"-c",
-			command,
-		],
-		{ encoding: "utf8", timeout: 45 * 60 * 1000 },
-	);
-	if (r.error !== undefined) fail(`docker run failed: ${String(r.error)}`);
-	const output = `${r.stdout ?? ""}${r.stderr ?? ""}`;
-	// Keep the full run output for the per-test record: the console tail above
-	// shows only the verdict, and the report needs the per-file/per-test lines.
-	const logPath = "/tmp/ottr-root-gate-last-run.log";
-	writeFileSync(logPath, output);
-	console.log(`# full output: ${logPath}`);
-	// The suite's own progress lines stay visible; the tail carries the verdicts.
-	const lines = output.split("\n");
-	console.log(lines.slice(-12).join("\n"));
-	return { code: r.status ?? 1, output };
+/** Parses the documented invocations. The unknown-argument check runs AFTER
+ *  the flags are consumed: the check-before-parse order rejected every
+ *  documented invocation (the operator's host run died on it). Unknown args
+ *  left after parsing are the only unknowns. */
+export function parseGateArgs(argv: string[]):
+	| {
+			ok: true;
+			plant: boolean;
+			build: boolean;
+			image: string;
+			repo: string;
+			branch: string | null;
+	  }
+	| { ok: false; error: string } {
+	const args = [...argv];
+	const flag = (name: string): boolean => {
+		const i = args.indexOf(name);
+		if (i === -1) return false;
+		args.splice(i, 1);
+		return true;
+	};
+	const value = (name: string): string | null => {
+		const i = args.indexOf(name);
+		if (i === -1 || i + 1 >= args.length) return null;
+		const v = args[i + 1];
+		args.splice(i, 2);
+		return v ?? null;
+	};
+	const plant = flag("--plant");
+	const build = flag("--build");
+	const image = value("--image") ?? "ottr-worker:local";
+	const repoArg = value("--repo") ?? process.cwd();
+	const branch = value("--branch");
+	if (args.length > 0)
+		return { ok: false, error: `unknown arguments: ${args.join(" ")}` };
+	return {
+		ok: true,
+		plant,
+		build,
+		image,
+		repo: resolve(repoArg),
+		branch,
+	};
 }
 
-if (build) {
-	const r = spawnSync(
-		"docker",
-		["build", "-f", "Dockerfile.worker", "-t", image, repo],
-		{ stdio: "inherit", cwd: repo, timeout: 45 * 60 * 1000 },
-	);
-	if (r.status !== 0) fail("docker build failed");
-}
-
-const INSTALL_AND_TEST =
-	"bun install --frozen-lockfile && bun test --timeout 20000";
-
-// The clone keeps the operator's clean-clone shape and keeps root-owned
-// install output out of the source checkout.
-const cloneRoot = mkdtempSync(join(tmpdir(), "ottr-root-gate-"));
-try {
-	const cloneArgs = ["clone", repo, join(cloneRoot, "src")];
-	if (branch !== null) cloneArgs.splice(1, 0, "--branch", branch);
-	const cloned = spawnSync("git", cloneArgs, { stdio: "pipe" });
-	if (cloned.status !== 0)
-		fail(`git clone failed: ${cloned.stderr?.toString() ?? ""}`);
-	const clone = join(cloneRoot, "src");
-
-	console.log(`# suite run as uid 0 in ${image}`);
-	const suite = dockerRun(clone, INSTALL_AND_TEST);
-	if (suite.code !== 0) fail(`the uid-0 suite run exited ${suite.code}`);
-	console.log("PASS the uid-0 suite run is green");
-
-	if (plant) {
-		// A planted root-only failure: the test skips for a turn uid and fails
-		// only under uid 0, so the red result proves the gate runs the gated
-		// tests — the exact gap this card closes.
-		const plantPath = join(clone, "planted-root-only.test.ts");
-		const plantName = "planted root-only failure";
-		writeFileSync(
-			plantPath,
-			[
-				'import { expect, test } from "bun:test";',
-				'const isRoot = typeof process.getuid === "function" && process.getuid() === 0;',
-				"const rootTest = isRoot ? test : test.skip;",
-				'rootTest("planted root-only failure", () => {',
-				"\texpect(1).toBe(2);",
-				"});",
-				"",
-			].join("\n"),
+async function main(): Promise<void> {
+	const parsed = parseGateArgs(process.argv.slice(2));
+	if (!parsed.ok) fail(parsed.error);
+	const { plant, build, image, repo, branch } = parsed;
+	if (
+		!existsSync(join(repo, "package.json")) ||
+		!existsSync(join(repo, "bun.lock"))
+	)
+		fail(
+			`${repo} does not look like the repo checkout (package.json/bun.lock missing)`,
 		);
-		try {
-			console.log("# planted root-only failure must turn the run red");
-			const red = dockerRun(clone, INSTALL_AND_TEST);
-			// A red exit alone proves nothing: an install error or an unrelated
-			// flake is also red. The proof is the plant's own name in the run's
-			// failure output.
-			if (red.code === 0)
-				fail("the planted root-only failure did not turn the run red");
-			if (!red.output.includes(plantName))
-				fail(
-					`the red run's output does not name the planted failure (${plantName}); it may be an unrelated failure`,
-				);
-			console.log("PASS the planted root-only failure turns the run red");
-		} finally {
-			// Remove only what this script created.
-			rmSync(plantPath, { force: true });
-		}
-		console.log("# the run is green again without the plant");
-		const green = dockerRun(clone, INSTALL_AND_TEST);
-		if (green.code !== 0)
-			fail(`the run after removing the plant exited ${green.code}`);
-		console.log("PASS the run is green again without the plant");
+
+	// The gate's production environment has no database and no provider tokens, so
+	// the container env stays empty: the run matches the board's server-side gate.
+	function dockerRun(
+		clone: string,
+		command: string,
+	): { code: number; output: string } {
+		const r = spawnSync(
+			"docker",
+			[
+				"run",
+				"--rm",
+				"--user",
+				"0:0",
+				"--entrypoint",
+				"/bin/sh",
+				"-v",
+				`${clone}:/src`,
+				"-w",
+				"/src",
+				image,
+				"-c",
+				command,
+			],
+			{ encoding: "utf8", timeout: 45 * 60 * 1000 },
+		);
+		if (r.error !== undefined) fail(`docker run failed: ${String(r.error)}`);
+		const output = `${r.stdout ?? ""}${r.stderr ?? ""}`;
+		// Keep the full run output for the per-test record: the console tail above
+		// shows only the verdict, and the report needs the per-file/per-test lines.
+		const logPath = "/tmp/ottr-root-gate-last-run.log";
+		writeFileSync(logPath, output);
+		console.log(`# full output: ${logPath}`);
+		// The suite's own progress lines stay visible; the tail carries the verdicts.
+		const lines = output.split("\n");
+		console.log(lines.slice(-12).join("\n"));
+		return { code: r.status ?? 1, output };
 	}
-} finally {
-	rmSync(cloneRoot, { recursive: true, force: true });
+
+	if (build) {
+		const r = spawnSync(
+			"docker",
+			["build", "-f", "Dockerfile.worker", "-t", image, repo],
+			{ stdio: "inherit", cwd: repo, timeout: 45 * 60 * 1000 },
+		);
+		if (r.status !== 0) fail("docker build failed");
+	}
+
+	const INSTALL_AND_TEST =
+		"bun install --frozen-lockfile && bun test --timeout 20000";
+
+	// The clone keeps the operator's clean-clone shape and keeps root-owned
+	// install output out of the source checkout.
+	const cloneRoot = mkdtempSync(join(tmpdir(), "ottr-root-gate-"));
+	try {
+		const cloneArgs = ["clone", repo, join(cloneRoot, "src")];
+		if (branch !== null) cloneArgs.splice(1, 0, "--branch", branch);
+		const cloned = spawnSync("git", cloneArgs, { stdio: "pipe" });
+		if (cloned.status !== 0)
+			fail(`git clone failed: ${cloned.stderr?.toString() ?? ""}`);
+		const clone = join(cloneRoot, "src");
+
+		console.log(`# suite run as uid 0 in ${image}`);
+		const suite = dockerRun(clone, INSTALL_AND_TEST);
+		if (suite.code !== 0) fail(`the uid-0 suite run exited ${suite.code}`);
+		console.log("PASS the uid-0 suite run is green");
+
+		if (plant) {
+			// A planted root-only failure: the test skips for a turn uid and fails
+			// only under uid 0, so the red result proves the gate runs the gated
+			// tests — the exact gap this card closes.
+			const plantPath = join(clone, "planted-root-only.test.ts");
+			const plantName = "planted root-only failure";
+			writeFileSync(
+				plantPath,
+				[
+					'import { expect, test } from "bun:test";',
+					'const isRoot = typeof process.getuid === "function" && process.getuid() === 0;',
+					"const rootTest = isRoot ? test : test.skip;",
+					'rootTest("planted root-only failure", () => {',
+					"\texpect(1).toBe(2);",
+					"});",
+					"",
+				].join("\n"),
+			);
+			try {
+				console.log("# planted root-only failure must turn the run red");
+				const red = dockerRun(clone, INSTALL_AND_TEST);
+				// A red exit alone proves nothing: an install error or an unrelated
+				// flake is also red. The proof is the plant's own name in the run's
+				// failure output.
+				if (red.code === 0)
+					fail("the planted root-only failure did not turn the run red");
+				if (!red.output.includes(plantName))
+					fail(
+						`the red run's output does not name the planted failure (${plantName}); it may be an unrelated failure`,
+					);
+				console.log("PASS the planted root-only failure turns the run red");
+			} finally {
+				// Remove only what this script created.
+				rmSync(plantPath, { force: true });
+			}
+			console.log("# the run is green again without the plant");
+			const green = dockerRun(clone, INSTALL_AND_TEST);
+			if (green.code !== 0)
+				fail(`the run after removing the plant exited ${green.code}`);
+			console.log("PASS the run is green again without the plant");
+		}
+	} finally {
+		rmSync(cloneRoot, { recursive: true, force: true });
+	}
+	console.log("PASS root test gate acceptance");
 }
-console.log("PASS root test gate acceptance");
+
+if (import.meta.main) await main();
