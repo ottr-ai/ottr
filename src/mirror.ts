@@ -459,10 +459,33 @@ function wireNpm(
 }
 
 /**
- * The mirror CA into the system bundle as a managed block: the server and the
- * worker daemons run bun, which reads the OpenSSL default store, so every
- * server-side fetch to the pinned hostname trusts the mirror for as long as
- * the pin exists (and loses the block again the turn after a failed probe).
+ * Removes the managed hosts pin, best effort: the merge preparation calls it
+ * when the last pinned merge turn on the container ends, so between merges
+ * the daemon resolves the public registry directly again. EACCES leaves the
+ * pin in place (the daemon boot-trusts the mirror CA, so a lingering pin
+ * still serves it through verdaccio); any other write error throws.
+ */
+export function stripHostsPin(hostsPath: string): void {
+	const raw = readBytesOrNull(hostsPath);
+	if (raw === null) return;
+	const { text, hadBlock } = stripManagedBlock(raw, HOSTS_BEGIN, HOSTS_END);
+	if (!hadBlock) return;
+	try {
+		writeFileSync(hostsPath, text);
+	} catch (err) {
+		if (!isErrno(err, "EACCES")) throw err;
+	}
+}
+
+/**
+ * The mirror CA into the system bundle as a managed block: every consumer
+ * that reads the OpenSSL default store after this write trusts the mirror —
+ * fresh turn processes do, and a daemon that booted with the mirror CA in
+ * NODE_EXTRA_CA_CERTS (the compose server, docs/specs/package-mirror.md)
+ * keeps that trust across bundle writes. A daemon that booted before the
+ * block never sees it here: bun loads its trust store once at boot
+ * (measured on 1.4.5), which is why the server pins only under the
+ * boot-trust gate and strips the pin again between merge turns.
  * A bundle this process cannot write is skipped, not fatal: the env still
  * covers npm and bun, and everything else keeps the plain registries.
  */

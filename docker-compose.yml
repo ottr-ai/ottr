@@ -141,6 +141,14 @@ services:
       alate:
         condition: service_healthy
         required: false
+      # The boot-trust gate for the merge-turn npm mirror (docs/specs/package-mirror.md):
+      # bun loads its trust store once at boot, so the daemon must boot with the mirror
+      # CA already in NODE_EXTRA_CA_CERTS before merge wiring may pin /etc/hosts. With
+      # the profile off the dependency is skipped and the named file stays absent
+      # (one boot warning; the daemon keeps the public roots — verified on bun 1.4.5).
+      mirror-certs:
+        condition: service_completed_successfully
+        required: false
     logging: *logging
     # Estimate: the board runs merge, release, and retro turns itself (bun test included).
     mem_limit: ${OTTR_SERVER_MEM_LIMIT:-8g}
@@ -201,6 +209,10 @@ services:
       OMP_TRACKER_HOST: 0.0.0.0 # default is loopback, which dead-ports through the mapping
       OMP_TRACKER_ROOTS: /workspace
       OTTR_DATA_DIR: /data # task data outside the clones: /data/<project>
+      # The merge-turn npm mirror's boot-trust gate (docs/specs/package-mirror.md):
+      # the value must equal src/mirror.ts mirrorCaPath() for this OTTR_DATA_DIR, or the
+      # merge wiring keeps npm on the direct path. Missing file: one boot warning only.
+      NODE_EXTRA_CA_CERTS: /data/_mirror/ca.pem
       # Server-only project state (tasks.db with settings and task rows, fork caches) and
       # the board-side omp --config overlays (plugin skills) on the ottr-state volume,
       # which no worker mounts. /data keeps only what workers need.

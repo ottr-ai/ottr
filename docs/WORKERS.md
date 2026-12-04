@@ -778,15 +778,19 @@ to a stack without the block.
 
 npm and bun stay transparent through the mirror: a turn keeps the public
 `registry.npmjs.org` hostname. At turn start a wiring step probes verdaccio,
-pins that name to verdaccio's IP in the worker container's `/etc/hosts`,
-installs the mirror CA into the worker's system CA bundle, and sets
+pins that name to verdaccio's IP in the container's `/etc/hosts`, installs
+the mirror CA into the container's system CA bundle, and sets
 `NODE_EXTRA_CA_CERTS` on the turn env (a foreign value in the env is merged
-into a per-turn CA directory, never replaced). The pin applies on the worker
-containers only: the server container never pins, because its long-lived
-process loads its trust store once at boot and could not pick the mirror CA
-up mid-flight — server-side npm traffic (the omp watch, merge-turn installs)
-keeps today's direct path, while merge turns still wire Gradle and Maven.
-Verdaccio serves TLS on 443 with a certificate for `registry.npmjs.org` and
+into a per-turn CA directory, never replaced). Work turns pin in their
+worker container. Merge turns pin in the server container only when the
+server daemon booted with the mirror CA in `NODE_EXTRA_CA_CERTS` (the
+compose server env names the CA file, and bun loads its trust store once at
+boot — measured), and the merge preparation strips the pin again when the
+last merge on the container ends, so the daemon keeps the direct path
+between merges. A daemon that booted without the CA (for example a
+from-source server) keeps today's direct npm path, while merge turns still
+wire Gradle and Maven. Verdaccio serves TLS on 443 with a certificate for
+`registry.npmjs.org` and
 builds packument tarball URLs from the request's Host header, so the lockfiles
 hold today's exact public URLs and no mirror hostname enters a tracked file.
 Integrity hashes stay the trust anchor: the cache re-serves upstream bytes,

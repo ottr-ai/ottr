@@ -24,12 +24,17 @@ import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { readLayerUse } from "./layers.ts";
-import { prepareLocalMerge } from "./mergeTurnUid.ts";
+import { type PreparedLocalMerge, prepareLocalMerge } from "./mergeTurnUid.ts";
 import {
 	defaultProbe,
+	HOSTS_BEGIN,
+	HOSTS_END,
 	MAVEN_SERVICE,
+	MIRROR_NPM_HOSTNAME,
 	MIRROR_NPM_SERVICE,
+	mirrorCaPath,
 	resetMirrorProbeCache,
+	SYSTEM_CA_BEGIN,
 	setMirrorProbeForTests,
 } from "./mirror.ts";
 import { configOverlayPaths, startRun } from "./runner.ts";
@@ -926,6 +931,226 @@ identityTest(
 			resetMirrorProbeCache();
 			if (previousDataDir === undefined) delete process.env.OTTR_DATA_DIR;
 			else process.env.OTTR_DATA_DIR = previousDataDir;
+			f.cleanup();
+		}
+	},
+);
+
+// OTTR-1419 blocker 19 regression: the merge turn's npm installs (fresh
+// worktrees) must reach the mirror, or a public npm outage blocks merge turns
+// despite a populated mirror. The pin is container-wide, so the server may
+// take it only when its daemon booted with the mirror CA in
+// NODE_EXTRA_CA_CERTS (bun loads its trust store once at boot — measured);
+// the pin then strips again at the last merge's release.
+const FIXTURE_MIRROR_CA =
+	"-----BEGIN CERTIFICATE-----\nZml4dHVyZQ==\n-----END CERTIFICATE-----\n";
+
+function listenEphemeralPort(): Promise<number> {
+	return new Promise((resolve) => {
+		const server = createServer((socket) => socket.destroy());
+		server.listen(0, "127.0.0.1", () =>
+			resolve((server.address() as AddressInfo).port),
+		);
+	});
+}
+
+function writeMirrorCa(dataDir: string): void {
+	mkdirSync(join(dataDir, "_mirror"), { recursive: true });
+	writeFileSync(join(dataDir, "_mirror", "ca.pem"), FIXTURE_MIRROR_CA);
+}
+
+/** Positive probe on the compose service names, a live system-bundle seam. */
+async function pinFixture() {
+	const npmPort = await listenEphemeralPort();
+	const mavenPort = await listenEphemeralPort();
+	const dataDir = mkdtempSync("/tmp/ottr-merge-pin-data-");
+	writeMirrorCa(dataDir);
+	const hostsDir = mkdtempSync("/tmp/ottr-merge-pin-hosts-");
+	const hostsPath = join(hostsDir, "hosts");
+	const foreignHosts = "127.0.0.1 localhost\n";
+	writeFileSync(hostsPath, foreignHosts);
+	const bundleDir = mkdtempSync("/tmp/ottr-merge-pin-bundle-");
+	const systemCaPath = join(bundleDir, "ca-certificates.crt");
+	writeFileSync(systemCaPath, "EXISTING SYSTEM ROOT\n");
+	const previousDataDir = process.env.OTTR_DATA_DIR;
+	process.env.OTTR_DATA_DIR = dataDir;
+	setMirrorProbeForTests((host, port, timeoutMs) =>
+		defaultProbe(
+			"127.0.0.1",
+			host === MIRROR_NPM_SERVICE
+				? npmPort
+				: host === MAVEN_SERVICE
+					? mavenPort
+					: port,
+			timeoutMs,
+		),
+	);
+	return {
+		hostsPath,
+		foreignHosts,
+		systemCaPath,
+		restore: () => {
+			setMirrorProbeForTests(null);
+			resetMirrorProbeCache();
+			if (previousDataDir === undefined) delete process.env.OTTR_DATA_DIR;
+			else process.env.OTTR_DATA_DIR = previousDataDir;
+			rmSync(hostsDir, { recursive: true, force: true });
+			rmSync(bundleDir, { recursive: true, force: true });
+			rmSync(dataDir, { recursive: true, force: true });
+		},
+	};
+}
+
+identityTest(
+	"merge prep pins npm when the daemon boot-trusts the mirror CA",
+	async () => {
+		const f = fixture();
+		const p = await pinFixture();
+		try {
+			const env: Record<string, string | undefined> = { ...f.options.env };
+			// Production turns carry no HOME here (see the blocker 7 test above).
+			delete env.HOME;
+			// The compose server boots with the mirror CA path; the gate reads it.
+			env.NODE_EXTRA_CA_CERTS = mirrorCaPath();
+			const prepared = await prepareLocalMerge(
+				{
+					...f.options.localMerge,
+					hostsPath: p.hostsPath,
+					systemCaPath: p.systemCaPath,
+				},
+				project,
+				f.cwd,
+				f.sessionDir,
+				env,
+			);
+			const effectiveHome = String(env.HOME);
+			const pinned = `${p.foreignHosts}${HOSTS_BEGIN}\n127.0.0.1 ${MIRROR_NPM_HOSTNAME}\n${HOSTS_END}\n`;
+			expect(readFileSync(p.hostsPath, "utf8")).toBe(pinned);
+			// The daemon's foreign NODE_EXTRA_CA_CERTS merges into the per-turn
+			// CA directory: the mirror CA and the daemon's own CA both stay.
+			expect(env.NODE_EXTRA_CA_CERTS).toBe(
+				join(effectiveHome, ".ottr-mirror", "ca.d"),
+			);
+			expect(
+				readFileSync(
+					join(env.NODE_EXTRA_CA_CERTS, "ottr-mirror-ca.pem"),
+					"utf8",
+				),
+			).toContain("BEGIN CERTIFICATE");
+			expect(
+				readFileSync(join(env.NODE_EXTRA_CA_CERTS, "operator-ca.pem"), "utf8"),
+			).toContain("BEGIN CERTIFICATE");
+			// The server's system bundle gains the mirror CA for fresh consumers.
+			expect(readFileSync(p.systemCaPath, "utf8")).toContain(SYSTEM_CA_BEGIN);
+			// Gradle and Maven keep wiring beside the npm pin.
+			expect(
+				existsSync(
+					join(effectiveHome, ".gradle", "init.d", "zz-ottr-mirror.gradle"),
+				),
+			).toBe(true);
+			expect(existsSync(join(effectiveHome, ".m2", "settings.xml"))).toBe(true);
+			// The last merge's release strips the pin again: the daemon resolves
+			// the public registry directly between merges.
+			prepared.release();
+			expect(readFileSync(p.hostsPath, "utf8")).toBe(p.foreignHosts);
+		} finally {
+			p.restore();
+			f.cleanup();
+		}
+	},
+);
+
+identityTest(
+	"merge prep keeps npm on the direct path when the boot env lacks the mirror CA",
+	async () => {
+		const f = fixture();
+		const p = await pinFixture();
+		try {
+			const env: Record<string, string | undefined> = { ...f.options.env };
+			delete env.HOME;
+			// No hostsPath seam: production would target /etc/hosts here, and
+			// the gate must refuse it — npm stays entirely unwired, so the
+			// refusal shows in the env, the CA dirs and the bundle seam.
+			const prepared = await prepareLocalMerge(
+				{ ...f.options.localMerge, systemCaPath: p.systemCaPath },
+				project,
+				f.cwd,
+				f.sessionDir,
+				env,
+			);
+			const effectiveHome = String(env.HOME);
+			// The gate holds: no pin, no env, no CA copy, no bundle write, even
+			// with the mirror live — the daemon never booted trusting its CA.
+			expect(env.NODE_EXTRA_CA_CERTS).toBeUndefined();
+			expect(existsSync(join(effectiveHome, ".ottr-mirror"))).toBe(false);
+			expect(readFileSync(p.systemCaPath, "utf8")).toBe(
+				"EXISTING SYSTEM ROOT\n",
+			);
+			// Gradle and Maven still wire.
+			expect(
+				existsSync(
+					join(effectiveHome, ".gradle", "init.d", "zz-ottr-mirror.gradle"),
+				),
+			).toBe(true);
+			expect(existsSync(join(effectiveHome, ".m2", "settings.xml"))).toBe(true);
+			prepared.release();
+		} finally {
+			p.restore();
+			f.cleanup();
+		}
+	},
+);
+
+identityTest(
+	"the npm pin outlives one of two live merges and strips at the last release",
+	async () => {
+		const f = fixture();
+		const p = await pinFixture();
+		const sessionDir2 = join(f.root, "data", project, "sessions-2");
+		let prepared1: PreparedLocalMerge | null = null;
+		let prepared2: PreparedLocalMerge | null = null;
+		try {
+			const mkEnv = () => {
+				const env: Record<string, string | undefined> = { ...f.options.env };
+				delete env.HOME;
+				env.NODE_EXTRA_CA_CERTS = mirrorCaPath();
+				return env;
+			};
+			prepared1 = await prepareLocalMerge(
+				{
+					...f.options.localMerge,
+					hostsPath: p.hostsPath,
+					systemCaPath: p.systemCaPath,
+				},
+				project,
+				f.cwd,
+				f.sessionDir,
+				mkEnv(),
+			);
+			prepared2 = await prepareLocalMerge(
+				{
+					...f.options.localMerge,
+					hostsPath: p.hostsPath,
+					systemCaPath: p.systemCaPath,
+				},
+				project,
+				f.cwd,
+				sessionDir2,
+				mkEnv(),
+			);
+			const pinned = `${p.foreignHosts}${HOSTS_BEGIN}\n127.0.0.1 ${MIRROR_NPM_HOSTNAME}\n${HOSTS_END}\n`;
+			expect(readFileSync(p.hostsPath, "utf8")).toBe(pinned);
+			// A parallel merge never loses the pin mid-turn.
+			prepared1.release();
+			prepared1 = null;
+			expect(readFileSync(p.hostsPath, "utf8")).toBe(pinned);
+			prepared2.release();
+			prepared2 = null;
+			expect(readFileSync(p.hostsPath, "utf8")).toBe(p.foreignHosts);
+		} finally {
+			prepared1?.release();
+			prepared2?.release();
+			p.restore();
 			f.cleanup();
 		}
 	},

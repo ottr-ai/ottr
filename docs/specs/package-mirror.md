@@ -179,8 +179,9 @@ the workers already join, no published host ports, no credentials for reads.
 
 ```
 worker turn ── npm/bun ──► registry.npmjs.org  (hosts-pinned ──► verdaccio:443, TLS)
-worker turn ── Gradle ───► http://reposilite:8080/central   (init script, mirror first)
-worker turn ── Maven ────► http://reposilite:8080/central   (settings.xml, mirrorOf central)
+merge turn ── npm/bun ───► registry.npmjs.org  (server hosts-pinned, boot-trust gated)
+worker/merge ─ Gradle ───► http://reposilite:8080/central   (init script, mirror first)
+worker/merge ─ Maven ────► http://reposilite:8080/central   (settings.xml, mirrorOf central)
 verdaccio  ── upstream ──► https://registry.npmjs.org  (its own container, unpinned)
 reposilite ── upstream ──► https://repo.maven.apache.org/maven2/
 ```
@@ -217,18 +218,29 @@ travel with them, and the mirror serves the bytes.
 
 Trust for the pinned name reaches every consumer that needs it:
 
-- The pin is written only on **worker containers**. The server container
-  never pins: its wiring runs with `hostsPath: false`, which leaves npm
-  entirely unwired there (no pin, no bundle write, no env, no CA copy). The
-  reason is measured, not stylistic: bun loads its trust store once at
-  process boot, so a pin that outlives a turn could outrun the long-lived
-  server process's trust and break server-side registry fetches (the omp
-  watch). With the pin scoped to workers, every pinned fetch happens in a
-  fresh turn process that the wiring just handed the CA to, and server-side
-  registry traffic (the omp watch, merge-turn npm) keeps today's direct path.
-- The wiring installs the mirror CA as a managed block in the worker's system
-  CA bundle (`/etc/ssl/certs/ca-certificates.crt`), so bun and every other
-  OpenSSL consumer inside worker turns trust the pinned name.
+- The pin is written on **worker containers** at every turn, and on the
+  **server container** by the merge-turn wiring under a boot-trust gate. The
+  gate answers a measured fact: bun loads its trust store once at process
+  boot, so a daemon that booted without the mirror CA cannot pick it up
+  mid-flight — a pin against it would break the daemon's own registry
+  fetches (the omp watch). The compose server therefore boots with
+  `NODE_EXTRA_CA_CERTS` naming the mirror CA path
+  (`<OTTR_DATA_DIR>/_mirror/ca.pem`), and waits for the `mirror-certs`
+  one-off when the `mirror` profile runs (`required: false`, so a stack
+  without the profile boots as today; a missing file is a boot warning only,
+  verified on bun 1.4.5: the process starts and keeps the public roots). The
+  merge-turn wiring pins only when the daemon's env names exactly that CA
+  path; a daemon that booted without it keeps today's direct npm path, with
+  Gradle and Maven still wired. While a pin exists, the daemon's own
+  registry fetches go through verdaccio with the CA it booted trusting. The
+  merge preparation strips the pin again when the last merge turn on the
+  container ends, so between merges the daemon resolves the public registry
+  directly; a server crash cannot leave a stale pin, because Docker
+  regenerates `/etc/hosts` at container start.
+- The wiring installs the mirror CA as a managed block in the container's
+  system CA bundle (`/etc/ssl/certs/ca-certificates.crt`), so bun and every
+  other OpenSSL consumer inside worker turns and pinned merge turns trust
+  the pinned name.
 - The turn's env gets `NODE_EXTRA_CA_CERTS` pointing at a per-turn CA copy the
   wiring writes under the turn home (`<home>/.ottr-mirror/ca.pem`, created by
   the root daemon and handed to the turn uid). A turn could swap its own copy,
@@ -282,10 +294,10 @@ our filename without our marker — is never rewritten or deleted.
 ### Probe, wiring, fallback
 
 One helper (`src/mirror.ts`) runs at turn start on the machine that spawns the
-turn. On the worker container it wires npm/bun, Gradle and Maven; on the
-server container (server-local and merge turns) it runs with the hosts pin
-disabled, so it wires Gradle and Maven only and leaves the server's hosts
-file, system CA bundle and env untouched. On the merge path it runs after
+turn. On the worker container it wires npm/bun, Gradle and Maven. On the
+server container it runs for merge turns: it wires npm/bun only when the
+daemon's env names the mirror CA path (the boot-trust gate above), and it
+always wires Gradle and Maven. On the merge path it runs after
 `prepareMergeHome`, which replaces `HOME` and links `.gradle` into the merge
 state dir: the wiring targets the trusted gradle state dir directly
 (`mergeGradleHome`) and the effective home's `.m2`, so merge-turn Gradle and
@@ -294,7 +306,7 @@ Maven read the same mirror config a work turn does.
 | Client | Probe passes | Probe fails (mirror down at turn start) |
 |---|---|---|
 | npm, bun (worker containers) | hosts pin + worker system-bundle block + turn CA copy (`NODE_EXTRA_CA_CERTS`, merged with any foreign value) | pin and bundle block stripped; a foreign env value is never touched; installs behave exactly as today |
-| npm, bun (server container) | never wired: the server never pins and keeps today's direct npm path | identical |
+| npm, bun (server container, merge turns) | boot-trust gate passes: hosts pin + server system-bundle block + turn CA copy (`NODE_EXTRA_CA_CERTS`, merged with the daemon's foreign value); pin stripped when the last merge ends | gate passes: pin and bundle block stripped (mirror down at turn start); gate fails or the daemon runs from source: npm unwired, today's direct path |
 | Gradle | init script written (worker and merge turns) | our marker-managed init script deleted; projects use their own repositories as today |
 | Maven | settings.xml written (only if the name is free) | our file deleted only if we wrote it |
 
@@ -337,8 +349,11 @@ the cache.
 | `mirror-janitor` | same verdaccio image | Enforces the size cap (below). |
 
 The CA file lives on the `ottr-data` volume (mounted by the server and every
-worker) so no unconditional mount or env entry appears in the compose file:
-with the profile off the file simply does not exist and no probe passes. At
+worker) so no unconditional mount appears in the compose file: with the
+profile off the file simply does not exist and no probe passes. The one
+unconditional entry is the server's `NODE_EXTRA_CA_CERTS` env name: it must
+sit in the daemon's boot env for the boot-trust gate (above), and a missing
+file is a boot warning only. At
 every worker boot, `closeRootProjectDirs` hands every directory under `/data`
 to the uid its name hashes to and closes it 0700 — without protection, that
 uid could replace the CA for everyone. The sweep itself skips a directory
@@ -351,7 +366,9 @@ regardless of any sweep, and a worker restart cannot break npm TLS.
 
 Wire order: `verdaccio` and `reposilite` depend on
 `mirror-certs: service_completed_successfully`, like `buildkit` on
-`buildkit-certs`.
+`buildkit-certs`. The server depends on the same one-off with
+`required: false`, so a mirror stack boots the daemon after the CA file
+exists and a non-mirror stack skips the dependency.
 
 ## Budgets
 
@@ -428,8 +445,10 @@ Wire order: `verdaccio` and `reposilite` depend on
 2. **Profile off, byte-identical**: `docker compose -f docker-compose.yml
    config` with the profile off equals the same command on `origin/main`'s
    compose file (script scenario S0). The turn env is untouched by
-   construction: the wiring adds env only after a passing probe, and no
-   unconditional env or mount is added to any always-on service.
+   construction: the wiring adds env only after a passing probe. The one
+   always-on addition is the server's `NODE_EXTRA_CA_CERTS` name for the
+   boot-trust gate; with the profile off the named file does not exist, bun
+   prints one boot warning and keeps the public roots (verified on 1.4.5).
 3. **Profile on, mirror stopped** (script scenario S2): `compose stop
    verdaccio reposilite`, then the fixture installs pass through the public
    registry, because the probe fails and the wiring removes its pins and
@@ -457,8 +476,10 @@ Wire order: `verdaccio` and `reposilite` depend on
 
 - `docker-compose.yml`: services `verdaccio`, `reposilite`, `mirror-certs`,
   `mirror-janitor` (all `profiles: [mirror]`), top-level volumes
-  `mirror-tls`, `mirror-npm-data`, `mirror-maven-data`. No change to any
-  always-on service, network, volume or env key.
+  `mirror-tls`, `mirror-npm-data`, `mirror-maven-data`. The always-on
+  `server` service gains only the `NODE_EXTRA_CA_CERTS` name (the mirror CA
+  path, for the boot-trust gate) and a `required: false` wait on
+  `mirror-certs`.
 - `docker/mirror/verdaccio.yaml`, `docker/mirror/reposilite.cdn`: service
   configs, tracked, validated against the real service binaries before the
   commit (verdaccio via `bunx verdaccio@7.1.3`, reposilite via the 3.6.8
