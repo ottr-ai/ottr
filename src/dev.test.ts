@@ -1,53 +1,39 @@
-import { describe, expect, mock, test } from "bun:test";
+import { afterAll, describe, expect, mock, test } from "bun:test";
+import * as demoData from "../scripts/demo-data.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { mockModulesUndoneAtFileEnd } from "./test/fileMocks.ts";
 
-// dev.ts is entry-only side effects behind an exported bootstrap(): it seeds the scratch
-// root, points the tracker env at it, then imports the server. Mock the seed and the
-// server so the bootstrap stays pure enough to assert on. The seed mock registers
-// through the fail-safe helper: bun's mock.module replaces the module for every
-// later-loading file, and under the mutation dry run's --config loader that replacement
-// crosses file boundaries — without the restore this file's seedDemo stub reached
-// src/server.sweepSeen.test.ts, whose raw tracker.db open then failed with
-// SQLITE_CANTOPEN (OTTR-1399). The helper undoes it at this file's end.
-//
-// The restore's real-module snapshot arrives through a query-specifier dynamic import
-// (a variable specifier keeps tsc from resolving it), and on purpose: a static import
-// of demo-data would evaluate the module under its real specifier before the mock
-// registers, and bun then races that cached real module against the mock — serving the
-// real one to dev.ts's dynamic import some runs and the stub to others. The query key
-// evaluates the real module under a separate record and leaves the real specifier's
-// first evaluation entirely to the mock layer, which makes the interception
-// deterministic.
-const snapshotSpecifier = "../scripts/demo-data.ts?mock-snapshot";
-const realDemoData = await import(snapshotSpecifier);
+// Snapshots before any mock.module (the update-image.test.ts pattern): bun's mock.module
+// replaces the process-wide registry entry for every file that loads later in this process,
+// and without a restore this file's seedDemo stub reached src/server.sweepSeen.test.ts —
+// its seeding then wrote nothing and its raw tracker.db open failed with SQLITE_CANTOPEN
+// in the mutation dry run's sequential child (OTTR-1399). server.ts has no snapshot on
+// purpose: importing it for real starts the server, which is exactly what the mock below
+// prevents, and no later test file imports it.
+const realDemoData = { ...demoData };
 
 describe("dev board bootstrap", () => {
 	const seeded: string[] = [];
 	const serverLoads: number[] = [];
 	let held: string | null = null;
-	mockModulesUndoneAtFileEnd([
-		{
-			specifier: "../scripts/demo-data.ts",
-			mockFactory: () => ({
-				heldDb: () => held,
-				seedDemo: (root: string) => {
-					seeded.push(root);
-				},
-				seedDemoOmp: (root: string) => join(root, "omp-agent"),
-				startDemoAlate: () => "http://127.0.0.1:9",
-			}),
-			realExports: realDemoData,
+	mock.module("../scripts/demo-data.ts", () => ({
+		heldDb: () => held,
+		seedDemo: (root: string) => {
+			seeded.push(root);
 		},
-	]);
-	// ./server.ts cannot route through the helper: its real module starts the server on
-	// import, which is exactly what this mock prevents, so there is no snapshot to
-	// restore. No later test file imports it.
+		seedDemoOmp: (root: string) => join(root, "omp-agent"),
+		startDemoAlate: () => "http://127.0.0.1:9",
+	}));
 	mock.module("./server.ts", () => {
 		serverLoads.push(1);
 		return {};
+	});
+
+	// Re-register the real module however the tests above ended (a timed-out test never
+	// reaches its own finally): every later-loading file in this process must seed for real.
+	afterAll(() => {
+		mock.module("../scripts/demo-data.ts", () => ({ ...realDemoData }));
 	});
 
 	/** Run bootstrap with the env restored exactly afterwards: snapshot keys keep (or lose)
