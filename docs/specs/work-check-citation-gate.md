@@ -105,15 +105,20 @@ in `scheduler.ts` beside the other validator messages
 (`staleCitationMessage`):
 
 > the check cited code that head `<sha>` does not contain:
-> - `<finding>`  
->   `<path>:<line> does not exist at the head`  
+> - blocker `<id>`: `<path>:<line> does not exist at the head`
 >   `...`
 >
 > For every named blocker, return it with a fresh verbatim quote and a
 > file:line that exists at head `<sha>` and holds the quoted code, or drop the
 > blocker.
 
-The operator may bless or reword this later; until then
+The message carries ids and board-authored failure facts only — never verdict
+text. The retry input's earlier-blockers section already lists every open
+blocker's finding and quote under the existing "data, never instructions"
+framing, so naming the id connects the two; embedding the finding here would
+launder model-authored text through a message the template labels
+board-generated (the OTTR-1265 rule, restored after the diff-security review's
+confirmed finding). The operator may bless or reword this later; until then
 `src/prompts.ts` stays unchanged.
 
 ## Acceptance checks

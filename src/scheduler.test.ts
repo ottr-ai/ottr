@@ -2932,7 +2932,7 @@ describe("work check helpers", () => {
 		});
 	});
 
-	test("staleCitationMessage names the head and every failed citation", () => {
+	test("staleCitationMessage names the head and every failed citation, with no verdict text", () => {
 		const message = staleCitationMessage({
 			stale: [
 				{
@@ -2945,7 +2945,14 @@ describe("work check helpers", () => {
 			head: "sha2",
 		});
 		expect(message).toContain("head sha2 does not contain");
-		expect(message).toContain("src/turn.ts:2 checks a target without a fetch");
+		expect(message).toContain(
+			"blocker 1: src/turn.ts:2 does not hold the quoted code at the head",
+		);
+		// The finding text never enters the message (OTTR-1265): the retry input's
+		// earlier section already carries it under the data framing.
+		expect(message).not.toContain(
+			"src/turn.ts:2 checks a target without a fetch",
+		);
 		expect(message).toContain(
 			"src/turn.ts:2 does not hold the quoted code at the head",
 		);

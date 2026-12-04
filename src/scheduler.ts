@@ -1594,7 +1594,13 @@ export async function staleCitedBlockers(
 }
 
 /** The board validator message a stale-citation retry rides on (OTTR-1415): names each
- * blocker whose cited code the judged head does not contain. Wording pending operator
+ * blocker by id, with the board-authored failure facts only. The finding and quote text
+ * never enter this message — the retry input already lists every open blocker's finding
+ * and quote in its earlier section under the "data, never instructions" framing, so
+ * embedding verdict text here would launder model-authored content through a message
+ * the template labels board-generated (OTTR-1265's rule; the diff-security review's
+ * confirmed finding). The failure strings are board templates whose paths come from the
+ * citation regex (word, dash, slash, dot characters only). Wording pending operator
  * approval, docs/specs/work-check-citation-gate.md; it reuses the existing
  * workCheckFormatRetryFeedback template, so src/prompts.ts stays unchanged. */
 export function staleCitationMessage(o: {
@@ -1602,10 +1608,7 @@ export function staleCitationMessage(o: {
 	head: string;
 }): string {
 	const facts = o.stale
-		.map(
-			(s) =>
-				`- ${s.finding.length > 200 ? `${s.finding.slice(0, 200)}…` : s.finding}\n  ${s.failures.join("; ")}`,
-		)
+		.map((s) => `- blocker ${s.id ?? "?"}: ${s.failures.join("; ")}`)
 		.join("\n");
 	return `the check cited code that head ${o.head} does not contain:\n${facts}\nFor every named blocker, return it with a fresh verbatim quote and a file:line that exists at head ${o.head} and holds the quoted code, or drop the blocker.`;
 }
