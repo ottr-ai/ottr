@@ -17,9 +17,24 @@
 // record.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+	appendFileSync,
+	existsSync,
+	mkdtempSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+
+/** Every docker run's full output appends here, per chunk as it arrives, so
+ *  the operator can paste the per-file and per-test lines back to the board. */
+const LOG_PATH = "/tmp/ottr-root-gate-last-run.log";
+
+/** Bun's spawnSync buffers whole streams and dies with ENOBUFS on a full
+ *  suite's output; the docker run streams instead, and these two smaller
+ *  children (the image build, the clone) get a raised ceiling as defense. */
+const SPAWN_MAX_BUFFER = 64 * 1024 * 1024;
 
 function fail(message: string): never {
 	console.error(`FAIL ${message}`);
@@ -85,13 +100,18 @@ async function main(): Promise<void> {
 
 	// The gate's production environment has no database and no provider tokens, so
 	// the container env stays empty: the run matches the board's server-side gate.
-	function dockerRun(
+	// The child streams its output: Bun's spawnSync buffers the whole stream and
+	// dies with ENOBUFS on a full suite's output, even under stdio:"inherit" —
+	// the second host run died exactly there. Chunks append to the log file as
+	// they arrive, so the per-test record is real and nothing buffers 64 MiB.
+	async function dockerRun(
 		clone: string,
 		command: string,
-	): { code: number; output: string } {
-		const r = spawnSync(
-			"docker",
+	): Promise<{ code: number; output: string }> {
+		appendFileSync(LOG_PATH, `\n# === docker run: ${command} ===\n`);
+		const proc = Bun.spawn(
 			[
+				"docker",
 				"run",
 				"--rm",
 				"--user",
@@ -106,26 +126,42 @@ async function main(): Promise<void> {
 				"-c",
 				command,
 			],
-			{ encoding: "utf8", timeout: 45 * 60 * 1000 },
+			{
+				stdin: "ignore",
+				stdout: "pipe",
+				stderr: "pipe",
+			},
 		);
-		if (r.error !== undefined) fail(`docker run failed: ${String(r.error)}`);
-		const output = `${r.stdout ?? ""}${r.stderr ?? ""}`;
-		// Keep the full run output for the per-test record: the console tail above
-		// shows only the verdict, and the report needs the per-file/per-test lines.
-		const logPath = "/tmp/ottr-root-gate-last-run.log";
-		writeFileSync(logPath, output);
-		console.log(`# full output: ${logPath}`);
+		let output = "";
+		const capture = async (
+			stream: ReadableStream<Uint8Array>,
+		): Promise<void> => {
+			const decoder = new TextDecoder();
+			for await (const chunk of stream) {
+				const text = decoder.decode(chunk, { stream: true });
+				output += text;
+				appendFileSync(LOG_PATH, text);
+			}
+		};
+		await Promise.all([capture(proc.stdout), capture(proc.stderr)]);
+		const code = await proc.exited;
+		console.log(`# full output: ${LOG_PATH}`);
 		// The suite's own progress lines stay visible; the tail carries the verdicts.
 		const lines = output.split("\n");
 		console.log(lines.slice(-12).join("\n"));
-		return { code: r.status ?? 1, output };
+		return { code, output };
 	}
 
 	if (build) {
 		const r = spawnSync(
 			"docker",
 			["build", "-f", "Dockerfile.worker", "-t", image, repo],
-			{ stdio: "inherit", cwd: repo, timeout: 45 * 60 * 1000 },
+			{
+				stdio: "inherit",
+				cwd: repo,
+				timeout: 45 * 60 * 1000,
+				maxBuffer: SPAWN_MAX_BUFFER,
+			},
 		);
 		if (r.status !== 0) fail("docker build failed");
 	}
@@ -133,19 +169,26 @@ async function main(): Promise<void> {
 	const INSTALL_AND_TEST =
 		"bun install --frozen-lockfile && bun test --timeout 20000";
 
+	// Fresh log per script invocation; the three runs (suite, plant red,
+	// plant green) append to it as they stream.
+	writeFileSync(LOG_PATH, "");
+
 	// The clone keeps the operator's clean-clone shape and keeps root-owned
 	// install output out of the source checkout.
 	const cloneRoot = mkdtempSync(join(tmpdir(), "ottr-root-gate-"));
 	try {
 		const cloneArgs = ["clone", repo, join(cloneRoot, "src")];
 		if (branch !== null) cloneArgs.splice(1, 0, "--branch", branch);
-		const cloned = spawnSync("git", cloneArgs, { stdio: "pipe" });
+		const cloned = spawnSync("git", cloneArgs, {
+			stdio: "pipe",
+			maxBuffer: SPAWN_MAX_BUFFER,
+		});
 		if (cloned.status !== 0)
 			fail(`git clone failed: ${cloned.stderr?.toString() ?? ""}`);
 		const clone = join(cloneRoot, "src");
 
 		console.log(`# suite run as uid 0 in ${image}`);
-		const suite = dockerRun(clone, INSTALL_AND_TEST);
+		const suite = await dockerRun(clone, INSTALL_AND_TEST);
 		if (suite.code !== 0) fail(`the uid-0 suite run exited ${suite.code}`);
 		console.log("PASS the uid-0 suite run is green");
 
@@ -169,7 +212,7 @@ async function main(): Promise<void> {
 			);
 			try {
 				console.log("# planted root-only failure must turn the run red");
-				const red = dockerRun(clone, INSTALL_AND_TEST);
+				const red = await dockerRun(clone, INSTALL_AND_TEST);
 				// A red exit alone proves nothing: an install error or an unrelated
 				// flake is also red. The proof is the plant's own name in the run's
 				// failure output.
@@ -185,7 +228,7 @@ async function main(): Promise<void> {
 				rmSync(plantPath, { force: true });
 			}
 			console.log("# the run is green again without the plant");
-			const green = dockerRun(clone, INSTALL_AND_TEST);
+			const green = await dockerRun(clone, INSTALL_AND_TEST);
 			if (green.code !== 0)
 				fail(`the run after removing the plant exited ${green.code}`);
 			console.log("PASS the run is green again without the plant");
