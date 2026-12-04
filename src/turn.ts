@@ -244,6 +244,7 @@ import {
 	UNCHECKED_FINDINGS_HOLD,
 	validatableReview,
 	validationOutcomes,
+	validVerdictEntries,
 	verdictOpenBlockers,
 	withDepWriteLock,
 	workCheckAccountingError,
@@ -14819,8 +14820,14 @@ export function createTurnLoop(
 			const out = workAttemptOutcome(ran.result);
 			unaccounted = null;
 			if (out.verdict !== null) {
+				// OTTR-1415 send-back 2: reduce the verdict to the entries accounting
+				// accepts before any set derivation, so the citation gate, accounting,
+				// and the keepUnaccountedOpen fallback judge the same entries — an entry
+				// accounting rejects can never hide from the gate or ride the fallback
+				// back ungated.
+				const verdictValid = validVerdictEntries(out.verdict, open);
 				let split = demoteUnquoted(
-					out.verdict,
+					verdictValid,
 					built.diff,
 					readyReportText(st.result.outcome, st.result.finalText),
 					built.transcriptText,
@@ -14831,11 +14838,11 @@ export function createTurnLoop(
 				// check once; after the retry they drop and the card proceeds without
 				// parking. Pruning the open list persists: later attempts and the
 				// unaccounted apply never resurrect a dropped blocker.
-				let verdictNow = out.verdict;
+				let verdictNow = verdictValid;
 				if (reader !== null) {
 					const { carried, raised, kept } = verdictOpenBlockers(
 						open,
-						out.verdict,
+						verdictValid,
 						split,
 						priorLog,
 					);
@@ -14873,9 +14880,9 @@ export function createTurnLoop(
 							(b) => !(b.id !== undefined && dropIds.has(b.id)),
 						);
 						verdictNow = {
-							...out.verdict,
-							fixed: out.verdict.fixed.filter((f) => !dropIds.has(f.id)),
-							stillOpen: out.verdict.stillOpen.filter(
+							...verdictValid,
+							fixed: verdictValid.fixed.filter((f) => !dropIds.has(f.id)),
+							stillOpen: verdictValid.stillOpen.filter(
 								(s) => !dropIds.has(s.id),
 							),
 						};
@@ -15238,13 +15245,18 @@ export function createTurnLoop(
 				// merging past it. A re-quote already carries the problem, so only un-quoted
 				// references carry; the re-quoted blocker takes the earlier id instead.
 				// (verdictOpenBlockers, OTTR-1415: the citation gate sees the same set.)
+				// The quoteOnly gate marker is internal: the run record keeps the blocker's
+				// own fields.
 				const { carried, raised } = verdictOpenBlockers(
 					open,
 					verdict,
 					split,
 					priorLog,
 				);
-				const active = [...carried, ...raised];
+				const active: WorkCheckBlocker[] = [
+					...carried.map(({ quoteOnly: _quoteOnly, ...blocker }) => blocker),
+					...raised,
+				];
 				const runs = [...priorLog];
 				const lastIdx = runs.findLastIndex((r) => r.outcome === "blockers");
 				const prev = lastIdx === -1 ? undefined : runs[lastIdx];

@@ -42,13 +42,25 @@ in an older commit stale (unit test).
 1. **One head** (turn.ts): the sha resolved at check-prepare flows into the
    prompt (`branch <base>..<head>`), both `diffText` calls, the citation gate,
    and the `workCheckHead` stamp. No call re-reads a relative `HEAD`.
-2. **Citation gate** (scheduler.ts, pure): before a verdict applies, every
+2. **Valid verdict first** (scheduler.ts, `validVerdictEntries`): the verdict
+   is reduced once, before any set derivation, to exactly the entries
+   accounting accepts — fixes with an id on the card and a non-empty reason,
+   still-open references with an id on the card, a non-empty quote, and a
+   non-empty reason. Gate, accounting, and the `keepUnaccountedOpen` fallback
+   therefore judge the same entries by construction: an entry accounting
+   rejects can never hide from the gate or ride the fallback back ungated.
+   This is the class fix for citation-gate-bypass (send-back 2): one
+   normalization instead of one patch per derivation mismatch.
+3. **Citation gate** (scheduler.ts, pure): before a verdict applies, every
    blocker that would count as open must hold at the head. The judged set is
-   `verdictOpenBlockers`: carried still-open references, raised blockers, and
-   the omitted earlier blockers `keepUnaccountedOpen` would restore — the
-   gate must not be bypassable by silence. A carried reference rides the
-   fresh `stillOpen` quote when the check supplied one, so the gate judges
-   current evidence, never the stored text. Gate rules:
+   `verdictOpenBlockers` over the valid verdict: carried still-open
+   references, raised blockers, and the omitted earlier blockers
+   `keepUnaccountedOpen` would restore — the gate must not be bypassable by
+   silence. A carried reference rides the fresh `stillOpen` quote when the
+   check supplied one, and that quote is judged by itself (`quoteOnly`) when
+   it differs from the stored text: the stored finding's file:line citations
+   describe the code the check replaced. An echoed stored quote is not fresh,
+   so it is still judged in full. Gate rules:
    - a blocker with no `file.ext:NN` citation passes;
    - a citation whose file the head does not contain marks it stale;
    - a citation whose line is beyond the file's end marks it stale;
@@ -56,12 +68,12 @@ in an older commit stale (unit test).
      per-line diff markers stripped) marks it stale.
    The reader is `ops.showFile(worktree, head, path)` — `git show
    <head>:<path>`; paths that leave the tree read as missing.
-3. **One fresh-citation retry** (turn.ts `workCheckAttempts`): stale blockers
+4. **One fresh-citation retry** (turn.ts `workCheckAttempts`): stale blockers
    send the verdict back to the **check** once — never to the work agent — with
    the board validator message naming each failed citation. The retry rides the
    existing `workCheckFormatRetryFeedback` template; it consumes none of the
    format-retry budget.
-4. **Retry spent**: still-stale blockers drop. The drop removes every id the
+5. **Retry spent**: still-stale blockers drop. The drop removes every id the
    stale entries took — a carried id, a kept id, and the earlier id a stale
    re-quote inherited — from the open list, so accounting cannot restore them.
    A carried or kept blocker gets `status: "stale"` plus the failure facts on
@@ -72,7 +84,7 @@ in an older commit stale (unit test).
    card proceeds without parking (gate assumption recorded in the task text);
    any remaining blockers still send back normally, and an all-clear verdict
    proceeds to merging.
-5. **Parsing** (types.ts, store.ts): `WorkCheckBlocker.status` gains `"stale"`;
+6. **Parsing** (types.ts, store.ts): `WorkCheckBlocker.status` gains `"stale"`;
    `parseWorkCheckBlocker` accepts it, so a DB round-trip cannot resurrect a
    stale blocker as open.
 
@@ -112,6 +124,14 @@ The operator may bless or reword this later; until then
   it, the blocker stays open with the fresh evidence.
 - A stale mark earned on an earlier attempt survives a later accounting
   failure and lands on the record the final verdict applies against.
+- An entry accounting rejects (empty fix reason; empty stillOpen quote or
+  reason) never hides from the gate: it is absent from every derived set
+  before gating, so the fallback cannot restore it ungated.
+- A carried reference whose fresh quote differs from the stored text is
+  judged by the fresh quote alone; moved code with a valid fresh citation
+  stays open instead of dropping as stale.
+- An echoed stored quote (identical text) is judged in full, like stored
+  evidence.
 - A `stale` status survives the store round-trip.
 - `bun run check` and the full `bun test` suite pass.
 

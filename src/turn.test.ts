@@ -19414,6 +19414,169 @@ describe("work card check", () => {
 		expect(after.workCheckLog[1]!.outcome).toBe("pass");
 	});
 
+	// OTTR-1415 send-back 2, bug class citation-gate-bypass: the gate must judge exactly
+	// the verdict entries accounting accepts. An entry accounting rejects (an empty fix
+	// reason, an empty stillOpen quote or reason) used to vanish from the gate's set
+	// derivation and ride the keepUnaccountedOpen fallback back ungated; and a carried
+	// reference was judged by the stored finding's citations even when the check had
+	// re-cited fresh evidence. The fix normalizes the verdict up front
+	// (validVerdictEntries) and judges a fresh carried quote by itself (quoteOnly).
+	const staleSeed = {
+		id: 1,
+		finding: "src/turn.ts:2 checks a target without a fetch",
+		quote: "const target = resolveTarget(id);",
+	};
+
+	test("OTTR-1415: an empty fix reason cannot hide an earlier blocker from the gate", async () => {
+		const { store, record, loop } = await workCheckCase(
+			{ sha: "sha1" },
+			[
+				verdictOf({ fixed: [{ id: 1, reason: "   " }] }),
+				verdictOf({ fixed: [{ id: 1, reason: "   " }] }),
+			],
+			{
+				showFile: async (_wt, _ref, path) =>
+					path === "src/turn.ts" ? "const a = 1;\nconst c = 3;\n" : null,
+			},
+		);
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			workCheckLog: seededRun(staleSeed),
+			workCheckHead: "sha1",
+			workCheckSendbacks: 1,
+		});
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		// Work + check + the one citation retry: the invalid fix drops from the verdict,
+		// the blocker is gated as kept, and the stale one is dropped, not restored.
+		expect(record.runs).toHaveLength(3);
+		expect(after.workCheckSendbacks).toBe(1);
+		expect(after.stage).toBe("merging");
+		expect(after.workCheckLog[0]!.blockers[0]!.status).toBe("stale");
+		expect(after.workCheckLog[1]!.outcome).toBe("pass");
+	});
+
+	test("OTTR-1415: an empty stillOpen quote cannot pass the gate with the empty-string match", async () => {
+		const { store, record, loop } = await workCheckCase(
+			{ sha: "sha1" },
+			[
+				verdictOf({ stillOpen: [{ id: 1, quote: " ", reason: "still" }] }),
+				verdictOf({ stillOpen: [{ id: 1, quote: " ", reason: "still" }] }),
+			],
+			{
+				showFile: async (_wt, _ref, path) =>
+					path === "src/turn.ts" ? "const a = 1;\nconst c = 3;\n" : null,
+			},
+		);
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			workCheckLog: seededRun(staleSeed),
+			workCheckHead: "sha1",
+			workCheckSendbacks: 1,
+		});
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(record.runs).toHaveLength(3);
+		expect(after.workCheckSendbacks).toBe(1);
+		expect(after.stage).toBe("merging");
+		expect(after.workCheckLog[0]!.blockers[0]!.status).toBe("stale");
+		expect(after.workCheckLog[1]!.outcome).toBe("pass");
+	});
+
+	test("OTTR-1415: an empty stillOpen reason cannot make the fallback restore a stale quote", async () => {
+		const { store, record, loop } = await workCheckCase(
+			{ sha: "sha1" },
+			[
+				verdictOf({
+					stillOpen: [
+						{
+							id: 1,
+							quote: "const a = 1;",
+							reason: "   ",
+						},
+					],
+				}),
+				verdictOf({
+					stillOpen: [
+						{
+							id: 1,
+							quote: "const a = 1;",
+							reason: "   ",
+						},
+					],
+				}),
+			],
+			{
+				// The fresh quote exists at the head; only the empty reason invalidates it.
+				showFile: async (_wt, _ref, path) =>
+					path === "src/turn.ts" ? "const a = 1;\nconst c = 3;\n" : null,
+			},
+		);
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			workCheckLog: seededRun(staleSeed),
+			workCheckHead: "sha1",
+			workCheckSendbacks: 1,
+		});
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(record.runs).toHaveLength(3);
+		expect(after.workCheckSendbacks).toBe(1);
+		expect(after.stage).toBe("merging");
+		expect(after.workCheckLog[0]!.blockers[0]!.status).toBe("stale");
+		expect(after.workCheckLog[1]!.outcome).toBe("pass");
+	});
+
+	test("OTTR-1415: a fresh carried quote is judged by itself, not by the stored finding's moved line", async () => {
+		const movedFinding = {
+			id: 1,
+			// The stored finding cites a line the head no longer holds: the code moved.
+			finding: "src/turn.ts:99 checks a target without a fetch",
+			quote: "const t = resolveTarget(id, { fetch: false });",
+		};
+		const freshQuote = "const target = resolveTarget(id);";
+		const still = verdictOf({
+			stillOpen: [
+				{
+					id: 1,
+					quote: freshQuote,
+					reason: "the target check moved to line 2",
+				},
+			],
+		});
+		const { store, record, loop } = await workCheckCase(
+			{ sha: "sha1" },
+			[still, still],
+			{
+				// The head holds the fresh quote at line 2; line 99 is long gone.
+				showFile: async (_wt, _ref, path) =>
+					path === "src/turn.ts"
+						? "const a = 1;\nconst target = resolveTarget(id);\n"
+						: null,
+			},
+		);
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			workCheckLog: seededRun(movedFinding),
+			workCheckHead: "sha1",
+			workCheckSendbacks: 1,
+		});
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		// Work + one check: the fresh quote grounds the carried blocker, so no retry ran
+		// and the card went back with the fresh evidence.
+		expect(record.runs).toHaveLength(2);
+		expect(after.workCheckSendbacks).toBe(2);
+		expect(after.stage).toBe("in_progress");
+		expect(after.workCheckLog[1]!.outcome).toBe("blockers");
+		expect(after.workCheckLog[1]!.blockers[0]!.quote).toBe(freshQuote);
+		expect(after.pendingPrompt).toContain(freshQuote);
+	});
+
 	test("two format-rejected re-checks retry with the validator message, then a valid verdict continues", async () => {
 		const head = { sha: "sha1" };
 		const { store, record, loop } = await workCheckCase(

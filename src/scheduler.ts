@@ -1535,15 +1535,19 @@ function fileHoldsQuote(content: string, quote: string): boolean {
 
 /** The citation gate (OTTR-1415): a blocker counts as open only when every file:line it
  * names exists at the judged head and holds the quoted code there. A blocker with no
- * file:line citation passes. `read` answers the file's content at the head (null: the
- * file is not in that tree). Pure over `read`. */
+ * file:line citation passes. A quoteOnly entry (a carried reference the check re-cited)
+ * is judged by its fresh quote alone: the stored finding's citations describe the code
+ * the check replaced. `read` answers the file's content at the head (null: the file is
+ * not in that tree). Pure over `read`. */
 export async function staleCitedBlockers(
-	blockers: readonly WorkCheckBlocker[],
+	blockers: readonly GateEntry[],
 	read: (path: string) => Promise<string | null>,
 ): Promise<StaleCitedBlocker[]> {
 	const stale: StaleCitedBlocker[] = [];
 	for (const b of blockers) {
-		const citations = blockerCitations(`${b.finding}\n${b.quote}`);
+		const citations = blockerCitations(
+			b.quoteOnly ? b.quote : `${b.finding}\n${b.quote}`,
+		);
 		if (citations.length === 0) continue;
 		const failures: string[] = [];
 		for (const c of citations) {
@@ -1587,22 +1591,53 @@ export function staleCitationMessage(o: {
 	return `the check cited code that head ${o.head} does not contain:\n${facts}\nFor every named blocker, return it with a fresh verbatim quote and a file:line that exists at head ${o.head} and holds the quoted code, or drop the blocker.`;
 }
 
+/** The verdict entries accounting will accept: fixes and still-open references whose id
+ * is on the card and whose reason — and, for stillOpen, quote — is not empty. The gate,
+ * accounting, and the keepUnaccountedOpen fallback must all judge the same entries, so
+ * the verdict is reduced to its valid entries once, before any set derivation: an entry
+ * accounting rejects can then never hide from the citation gate or ride the fallback
+ * back ungated (OTTR-1415 send-back 2). Pure. */
+export function validVerdictEntries(
+	verdict: WorkCheckVerdict,
+	open: readonly WorkCheckBlocker[],
+): WorkCheckVerdict {
+	const ids = new Set(open.map((b) => b.id));
+	return {
+		...verdict,
+		fixed: verdict.fixed.filter((f) => ids.has(f.id) && f.reason.trim() !== ""),
+		stillOpen: verdict.stillOpen.filter(
+			(s) => ids.has(s.id) && s.quote.trim() !== "" && s.reason.trim() !== "",
+		),
+	};
+}
+
+/** One entry the citation gate judges. `quoteOnly` marks a carried reference the check
+ * re-cited with a fresh stillOpen quote: the stored finding's file:line citations
+ * describe the code the check replaced, so only the fresh quote grounds the entry. */
+export interface GateEntry {
+	finding: string;
+	quote: string;
+	id?: number;
+	quoteOnly?: boolean;
+}
+
 /** The open set one verdict produces (OTTR-1415): carried still-open references keep
- * their stored id and finding, re-quotes take the earlier blocker's id, new blockers take
- * the next unused id on the card. A carried reference's quote is the fresh stillOpen
- * quote when the check supplied one — the current evidence for the defect, which the
- * citation gate must judge instead of the stored text. `kept` lists the earlier blockers
- * no verdict entry accounts for: keepUnaccountedOpen restores those with their stored
- * quotes when accounting fails, so the gate judges them too. Extracted from
- * applyWorkCheckVerdict so the citation gate sees exactly the set that would count as
- * open. Pure. */
+ * their stored id and finding, re-quotes take the earlier blocker's id, new blockers
+ * take the next unused id on the card. A carried reference's quote is the fresh
+ * stillOpen quote when the check supplied one — the current evidence for the defect,
+ * which the citation gate must judge instead of the stored text (quoteOnly: by the
+ * fresh quote alone, never by the stored finding's moved citations). `kept` lists the
+ * earlier blockers no valid verdict entry accounts for: keepUnaccountedOpen restores
+ * those with their stored quotes when accounting fails, so the gate judges them too.
+ * Feed the verdict through validVerdictEntries first, so the gate sees exactly the
+ * entries accounting accepts. Pure. */
 export function verdictOpenBlockers(
 	open: readonly WorkCheckBlocker[],
 	verdict: Pick<WorkCheckVerdict, "fixed" | "stillOpen">,
 	split: Pick<WorkCheckSplit, "blockers">,
 	priorLog: readonly WorkCheckRun[],
 ): {
-	carried: (WorkCheckBlocker & { id: number })[];
+	carried: (WorkCheckBlocker & { id: number; quoteOnly?: boolean })[];
 	raised: (WorkCheckBlocker & { id: number })[];
 	kept: (WorkCheckBlocker & { id: number })[];
 } {
@@ -1610,14 +1645,26 @@ export function verdictOpenBlockers(
 	const stillIds = new Set(verdict.stillOpen.map((s) => s.id));
 	const newQuotes = new Set(split.blockers.map((b) => b.quote));
 	const freshById = new Map(verdict.stillOpen.map((s) => [s.id, s.quote]));
-	const carried = open.flatMap((b) =>
-		b.id !== undefined &&
-		stillIds.has(b.id) &&
-		!fixedById.has(b.id) &&
-		!newQuotes.has(b.quote)
-			? [{ ...b, id: b.id, quote: freshById.get(b.id) ?? b.quote }]
-			: [],
-	);
+	const carried = open.flatMap((b) => {
+		if (
+			b.id === undefined ||
+			!stillIds.has(b.id) ||
+			fixedById.has(b.id) ||
+			newQuotes.has(b.quote)
+		)
+			return [];
+		const freshQuote = freshById.get(b.id);
+		return [
+			{
+				...b,
+				id: b.id,
+				quote: freshQuote ?? b.quote,
+				// Fresh means different text: an echoed stored quote is not new
+				// evidence, so the gate still judges the stored finding in full.
+				quoteOnly: freshQuote !== undefined && freshQuote !== b.quote,
+			},
+		];
+	});
 	const requotable = [
 		...open.filter((b) => b.id !== undefined && !fixedById.has(b.id)),
 	];

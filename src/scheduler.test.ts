@@ -77,6 +77,7 @@ import {
 	type ValidationOutcomeRow,
 	validatableReview,
 	validationOutcomes,
+	validVerdictEntries,
 	verdictOpenBlockers,
 	WORK_CHECK_ASK_CANCEL,
 	WORK_CHECK_ASK_LIMIT,
@@ -2991,9 +2992,29 @@ describe("work check helpers", () => {
 			);
 			// The fresh stillOpen quote is the current evidence (OTTR-1415 send-back 1):
 			// the carried record keeps the stored id but rides the fresh quote, so the
-			// citation gate judges the code the check actually cited.
-			expect(carried).toEqual([{ id: 5, finding: "old", quote: "fresh" }]);
+			// citation gate judges the code the check actually cited. quoteOnly marks the
+			// fresh evidence: the stored finding's citations are replaced.
+			expect(carried).toEqual([
+				{ id: 5, finding: "old", quote: "fresh", quoteOnly: true },
+			]);
 			expect(raised).toEqual([]);
+		});
+
+		test("an echoed stored quote is not fresh: the gate judges the stored finding in full", () => {
+			const open = [mk("old", "old quote", 5)];
+			const { carried } = verdictOpenBlockers(
+				open,
+				{
+					fixed: [],
+					stillOpen: [{ id: 5, quote: "old quote", reason: "same" }],
+				},
+				{ blockers: [] },
+				priorLog,
+			);
+			// Same text as stored: nothing new to judge, so quoteOnly stays off.
+			expect(carried).toEqual([
+				{ id: 5, finding: "old", quote: "old quote", quoteOnly: false },
+			]);
 		});
 
 		test("entries no verdict entry accounts for come back as kept", () => {
@@ -3029,6 +3050,48 @@ describe("work check helpers", () => {
 			);
 			expect(carried).toEqual([]);
 			expect(raised).toEqual([{ id: 6, finding: "old", quote: "old quote" }]);
+		});
+	});
+
+	describe("validVerdictEntries (OTTR-1415 send-back 2)", () => {
+		const open: WorkCheckBlocker[] = [
+			{ id: 1, finding: "a", quote: "qa" },
+			{ id: 2, finding: "b", quote: "qb" },
+		];
+
+		test("keeps only fixes whose id is on the card and whose reason is not empty", () => {
+			const valid = validVerdictEntries(
+				{
+					blockers: [],
+					notes: [],
+					fixed: [
+						{ id: 1, reason: "really fixed" },
+						{ id: 2, reason: "   " },
+						{ id: 9, reason: "not on the card" },
+					],
+					stillOpen: [],
+				},
+				open,
+			);
+			expect(valid.fixed).toEqual([{ id: 1, reason: "really fixed" }]);
+		});
+
+		test("keeps only stillOpen entries with id, quote, and reason", () => {
+			const valid = validVerdictEntries(
+				{
+					blockers: [],
+					notes: [],
+					fixed: [],
+					stillOpen: [
+						{ id: 1, quote: "q", reason: "still" },
+						{ id: 1, quote: " ", reason: "still" },
+						{ id: 2, quote: "q", reason: "" },
+						{ id: 9, quote: "q", reason: "not on the card" },
+					],
+				},
+				open,
+			);
+			expect(valid.stillOpen).toEqual([{ id: 1, quote: "q", reason: "still" }]);
 		});
 	});
 
