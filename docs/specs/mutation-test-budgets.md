@@ -7,6 +7,11 @@ Real Git and SQLite fixtures that exceed Bun's five-second default use an explic
 This change covers the legacy fork checkpoint cases and the six integration tests from the failed full run.
 Other tests retain their current budgets.
 
+A wall-clock assertion bound scales five times when the test process carries the `STRYKER_MUTATOR_WORKER` environment variable (`isStrykerTestRun` in `scripts/stryker-load.mjs`).
+Stryker sets that variable on every runner worker, and the `bun test` children inherit it.
+Coverage instrumentation inflates every measured call, so a fixed bound fails the dry run before any mutant runs.
+Outside a Stryker run the bound keeps its fixed production value.
+
 If an asynchronous application teardown hook has no explicit budget, give it a 60-second budget.
 Keep existing explicit teardown budgets.
 

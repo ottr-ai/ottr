@@ -14,6 +14,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import fc from "fast-check";
+// The wall-clock bounds that a Stryker dry run can hit scale on this gate
+// (OTTR-1423): per-test coverage instrumentation inflates every measured call.
+import { isStrykerTestRun } from "../scripts/stryker-load.mjs";
 import {
 	cleanTitle,
 	firstSessionTitle,
@@ -239,7 +242,12 @@ describe("firstSessionTitle", () => {
 		writeFileSync(file, `${dense}\n`);
 		const start = performance.now();
 		expect(firstWorkTitle(d, sid, "")).toBe(null); // only nested needles -> no rename
-		expect(performance.now() - start).toBeLessThan(200);
+		// The dense-line scan pays instrumented reader work under a Stryker dry
+		// run, so the bound scales there (OTTR-1423); the quadratic reparse
+		// regression this pins (OTTR-1027) still fails the scaled bound.
+		expect(performance.now() - start).toBeLessThan(
+			isStrykerTestRun() ? 1000 : 200,
+		);
 		// A rename appended after the dense line still wins, and the scan reruns on growth.
 		appendFileSync(file, '{"type":"title_change","title":"Real Rename"}\n');
 		expect(firstWorkTitle(d, sid, "")).toBe("Real Rename");

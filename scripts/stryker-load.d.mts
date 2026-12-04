@@ -20,6 +20,10 @@ export function concurrencyLogLine(
 
 export function isStrykerRun(argv?: unknown[]): boolean;
 
+export function isStrykerTestRun(
+	env?: Record<string, string | undefined>,
+): boolean;
+
 export function sandboxTempDirName(repoRoot?: string, tmp?: string): string;
 
 export function acquireMutationLock(

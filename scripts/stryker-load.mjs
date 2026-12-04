@@ -178,6 +178,20 @@ export function isStrykerRun(argv = process.argv) {
 	return /^stryker(\.(cjs|mjs|js))?$/.test(base);
 }
 
+/**
+ * True when this bun test process runs under a Stryker run: Stryker starts every
+ * test-runner worker with STRYKER_MUTATOR_WORKER in its env (core's child-process-proxy),
+ * and the bun runner's `bun test` children inherit that env (buildChildEnv spreads
+ * process.env). A plain `bun test` run sets nothing, so a wall-clock assertion bound
+ * scaled on this gate keeps its production value there. Per-test coverage instrumentation
+ * inflates every measured call, so a fixed bound fails a dry run before any mutant runs
+ * (OTTR-1423; bd0b888c is the per-test budget precedent). isStrykerRun cannot serve this:
+ * it matches Stryker's own entry process, and is always false inside a test child.
+ */
+export function isStrykerTestRun(env = process.env) {
+	return env.STRYKER_MUTATOR_WORKER !== undefined;
+}
+
 // Atomics.wait is a synchronous sleep, so the Stryker config modules need no top-level await.
 const sleepSync = (ms) =>
 	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);

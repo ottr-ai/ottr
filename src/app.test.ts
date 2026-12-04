@@ -36,6 +36,9 @@ import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { BunRequest, Server } from "bun";
+// The wall-clock bounds that a Stryker dry run can hit scale on this gate
+// (OTTR-1423): per-test coverage instrumentation inflates every measured call.
+import { isStrykerTestRun } from "../scripts/stryker-load.mjs";
 import {
 	type App,
 	applyInboxSweepRows,
@@ -1528,8 +1531,9 @@ describe("task routes", () => {
 		const elapsed = Date.now() - started;
 		expect(detail.status).toBe(200);
 		// The bounded walk must not stall the board event loop the way the
-		// unbounded one did.
-		expect(elapsed).toBeLessThan(1000);
+		// unbounded one did. The 2000-level walk pays instrumented per-level
+		// work under a Stryker dry run, so the bound scales there (OTTR-1423).
+		expect(elapsed).toBeLessThan(isStrykerTestRun() ? 5000 : 1000);
 		const b = (await detail.json()) as {
 			savedFiles?: { name: string; size: number }[];
 			savedFilesTruncated?: boolean;
@@ -7437,7 +7441,9 @@ describe("alate routes", () => {
 			const state = await get("/api/state");
 			const stateMs = performance.now() - t0;
 			expect(state.status).toBe(200);
-			expect(stateMs).toBeLessThan(1000);
+			// The state build pays instrumented store work under a Stryker dry
+			// run, so the bound scales there (OTTR-1423).
+			expect(stateMs).toBeLessThan(isStrykerTestRun() ? 5000 : 1000);
 			expect(provMs).toBeNull(); // provisioning still waits on the alate timeout
 			const res = await prov;
 			expect(res.status).toBe(200);
@@ -37242,7 +37248,12 @@ describe("OTTR-1379: GET /api/state stays bounded under uptime-grown session dat
 		const res = await get("/api/state");
 		const ms = performance.now() - t0;
 		expect(res.status).toBe(200);
-		expect(ms).toBeLessThan(2000);
+		// The 2 s board bound holds outside Stryker. A Stryker run's per-test
+		// coverage instrumentation inflates this same call (measured 2019 ms
+		// and 2121 ms in the store config's dry run, OTTR-1423), so the bound
+		// scales there, 5x like the other scaled bounds, and keeps the fixed
+		// board bound for every other run (bd0b888c is the budget precedent).
+		expect(ms).toBeLessThan(isStrykerTestRun() ? 10_000 : 2000);
 	}, 30_000);
 });
 

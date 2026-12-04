@@ -16,6 +16,7 @@ import {
 	cappedConcurrency,
 	concurrencyLogLine,
 	isStrykerRun,
+	isStrykerTestRun,
 	mutationConcurrency,
 	sandboxTempDirName,
 	sweepSandboxProcesses,
@@ -242,6 +243,15 @@ test("isStrykerRun matches Stryker's own entry scripts only", () => {
 	expect(isStrykerRun(["bun", "run", "test:mutation"])).toBe(false);
 	expect(isStrykerRun(["node", "/repo/scripts/boot-smoke.ts"])).toBe(false);
 	expect(isStrykerRun([])).toBe(false);
+});
+
+test("isStrykerTestRun reads the worker env Stryker gives its bun test children", () => {
+	// core's child-process-proxy forks every runner worker with this env set to
+	// the worker id; the bun runner's `bun test` children inherit it.
+	expect(isStrykerTestRun({ STRYKER_MUTATOR_WORKER: "3" })).toBe(true);
+	expect(isStrykerTestRun({})).toBe(false);
+	// This suite runs outside Stryker, so the ambient env carries no worker id.
+	expect(isStrykerTestRun()).toBe(false);
 });
 
 // The delta gate's regression (OTTR-366): the config modules took the mutation lock at

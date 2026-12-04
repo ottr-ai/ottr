@@ -2,6 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+// The wall-clock bounds that a Stryker dry run can hit scale on this gate
+// (OTTR-1423): per-test coverage instrumentation inflates every measured call.
+import { isStrykerTestRun } from "../scripts/stryker-load.mjs";
 import {
 	analyzeRange,
 	buildUserMessage,
@@ -198,14 +201,17 @@ describe("redactSecrets", () => {
 		const jwtText = redactSecrets("eyJ".repeat(333_333));
 		const jwtMs = performance.now() - t0;
 		expect(jwtText.hits).toBe(0);
-		expect(jwtMs).toBeLessThan(1000);
+		// The scan pays instrumented regex work under a Stryker dry run, so the
+		// bound scales there (OTTR-1423); the unbounded-pattern regression this
+		// pins ran 81 s and still fails the scaled bound by far.
+		expect(jwtMs).toBeLessThan(isStrykerTestRun() ? 5000 : 1000);
 		const t1 = performance.now();
 		const pemText = redactSecrets(
 			"-----BEGIN PRIVATE KEY-----\n".repeat(40000),
 		);
 		const pemMs = performance.now() - t1;
 		expect(pemText.hits).toBe(0);
-		expect(pemMs).toBeLessThan(1000);
+		expect(pemMs).toBeLessThan(isStrykerTestRun() ? 5000 : 1000);
 	});
 	test("URL with credentials", () => {
 		const r = redactSecrets("postgres://admin:supersecret12@db.example.com/x");
@@ -709,7 +715,11 @@ describe("buildUserMessage", () => {
 		});
 		const t0 = performance.now();
 		const msg = buildUserMessage(r, { titles: [], declines: [] });
-		expect(performance.now() - t0).toBeLessThan(1000);
+		// The prompt build pays instrumented string work under a Stryker dry
+		// run, so the bound scales there (OTTR-1423).
+		expect(performance.now() - t0).toBeLessThan(
+			isStrykerTestRun() ? 5000 : 1000,
+		);
 		expect(msg.length).toBeLessThan(PROMPT_CHAR_BUDGET);
 		expect(msg).toContain("[patch truncated]");
 		// The tail zone dropped at the raw cut removes the marker with it.
