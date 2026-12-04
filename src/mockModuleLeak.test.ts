@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
 import {
+	cpSync,
+	mkdirSync,
 	mkdtempSync,
-	readFileSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const REPO = join(import.meta.dir, "..");
@@ -17,55 +17,39 @@ const REPO = join(import.meta.dir, "..");
 // scripts/mutation-delta.ts's wrapper config and scripts/stryker-base.mjs's
 // sanitized bunfig) — that mock crosses file boundaries: sweepSeen's seedDemo
 // became the stub, seeded nothing, and its raw tracker.db open failed with
-// SQLITE_CANTOPEN (five pre-fix dry-run failures; the stub binding was dumped in
-// a failing child). Under the plain bunfig.toml lookup bun scopes mock.module per
-// file and the same child passes, so this harness replays the leaking shape
-// exactly: a fresh archive copy of the working tree, its own node_modules
-// symlink, the live dev.test.ts and sweepSeen file overlaid, a --config toml with
-// absolute preload paths, one sequential process, both files in order.
+// SQLITE_CANTOPEN (the stub binding was dumped in a failing child).
+//
+// The fixture is a plain file copy from disk — never git: inside a Stryker
+// sandbox there is no repository to read (scripts/stryker-base.mjs keeps the
+// sandbox outside any repo by design), so a git archive here exits 128 and fails
+// every Stryker run. The child tree lives on the OS temp filesystem, where the
+// leak reproduces on this host. A first preload initializes the Stryker coverage
+// namespace so the copied sources stay runnable even when they carry
+// instrumentation from the enclosing sandbox.
 test(
 	"dev.test.ts's demo-data mock never reaches server.sweepSeen.test.ts under the --config loader",
 	() => {
-		// The child tree must live on the OS temp filesystem: on this host the
-		// leak reproduces only with the extracted copy there (the same mount
-		// class as the gate's own sandboxes), not under the turn-home TMPDIR.
 		const dir = mkdtempSync("/tmp/mock-leak-");
 		try {
-			const archive = Bun.spawnSync(
-				["git", "archive", "HEAD"],
-				{ cwd: REPO, stdout: "pipe", stderr: "pipe" },
+			cpSync(join(REPO, "src"), join(dir, "src"), { recursive: true });
+			mkdirSync(join(dir, "scripts"), { recursive: true });
+			cpSync(
+				join(REPO, "scripts/demo-data.ts"),
+				join(dir, "scripts/demo-data.ts"),
 			);
-			expect(archive.exitCode).toBe(0);
-			// A file hand-off, not spawnSync input: bun's input pipe mangles a
-			// multi-megabyte binary tar stream.
-			const archivePath = join(dir, "tree.tar");
-			writeFileSync(archivePath, archive.stdout);
-			const untar = Bun.spawnSync(
-				["tar", "-xf", archivePath, "-C", dir],
-				{
-					stdout: "ignore",
-					stderr: "pipe",
-				},
-			);
-			expect(untar.exitCode).toBe(0);
-			// The live files under test overlay the committed copies, so the child
-			// observes the working tree, not a stale snapshot.
-			for (const rel of [
-				"src/dev.test.ts",
-				"src/server.sweepSeen.test.ts",
-				"src/test/fileMocks.ts",
-			]) {
-				writeFileSync(
-					join(dir, rel),
-					readFileSync(join(REPO, rel)),
-				);
-			}
 			symlinkSync(join(REPO, "node_modules"), join(dir, "node_modules"));
-			// The gate child's sanitized bunfig: the repo's own test preloads by
-			// absolute path, nothing else.
+			// The gate child's sanitized bunfig: absolute preloads into the fixture.
+			// The namespace initializer comes first so instrumented copies of the
+			// sources run with or without Stryker's coverage preload around them.
+			const strykerNamespace = join(dir, "src/test/strykerNamespace.ts");
+			writeFileSync(
+				strykerNamespace,
+				"globalThis.__stryker__ ??= { mutantCoverage: { static: {}, perTest: {} } };\n",
+			);
 			const toml = [
 				"[test]",
 				"preload = [",
+				`\t"${strykerNamespace}",`,
 				`\t"${join(dir, "src/test/tempHygiene.ts")}",`,
 				`\t"${join(dir, "src/test/boardRepoGuard.ts")}",`,
 				`\t"${join(dir, "src/test/suiteEnv.ts")}",`,
@@ -97,20 +81,6 @@ test(
 				// The child's own failure names the leaking mock; show it next to this one.
 				console.error(run.stderr.toString().slice(-3000));
 			}
-			console.log(
-				"[mock-leak debug] child stdout:",
-				run.stdout.toString().slice(0, 2000),
-			);
-			console.log(
-				"[mock-leak debug] child stderr:",
-				run.stderr.toString().slice(0, 2000),
-			);
-			console.log(
-				"[mock-leak debug] copy src exists:",
-				readFileSync(join(dir, "src/dev.test.ts"), "utf8").length,
-				readFileSync(join(dir, "src/server.sweepSeen.test.ts"), "utf8")
-					.length,
-			);
 			expect(run.exitCode).toBe(0);
 		} finally {
 			rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
