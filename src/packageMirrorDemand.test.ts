@@ -89,4 +89,31 @@ describe("package-mirror spec measured daily demand", () => {
 		expect(cell(section, "Client requests per day, warm day")).toBe(0);
 		expect(cell(section, "Upstream MB per day, warm day")).toBe(0);
 	});
+
+	test("maven per-gate registry traffic is measured for both cache states", () => {
+		const coldRequests = cell(section, "Maven client requests per gate");
+		const warmRequests = cell(section, "Maven client requests per gate", 3);
+		const coldMb = cell(section, "Maven upstream body MB per gate");
+		const warmMb = cell(section, "Maven upstream body MB per gate", 3);
+		expect(coldRequests).toBeGreaterThan(0);
+		expect(coldMb).toBeGreaterThan(0);
+		expect(warmRequests).toBe(0);
+		expect(warmMb).toBe(0);
+	});
+
+	test("maven daily totals equal the merge-turn ceiling times per-gate", () => {
+		const merge = cell(section, "Observed merge turns per day");
+		const coldRequests = cell(section, "Maven client requests per gate");
+		const coldMb = cell(section, "Maven upstream body MB per gate");
+		const dailyRequests = cell(
+			section,
+			"Maven client requests per day, all-cold bound",
+		);
+		const dailyMb = cell(section, "Maven upstream MB per day, all-cold bound");
+		expect(merge).toBeGreaterThan(0);
+		expect(dailyRequests).toBeCloseTo(merge * coldRequests, -2);
+		expect(dailyMb).toBeCloseTo(merge * coldMb, -2);
+		expect(cell(section, "Maven client requests per day, warm day")).toBe(0);
+		expect(cell(section, "Maven upstream MB per day, warm day")).toBe(0);
+	});
 });

@@ -49,8 +49,9 @@ warm gate fetches (scenario S4, needs the clipshelf checkout on the host).
 
 The two tables above hold per-turn samples. This section holds the observed
 turn frequency and the daily totals built from them. Every number below is a
-measurement on this host on 2026-12-04: real turn records, and a real install
-behind a request-logging proxy.
+measurement on this host on 2026-12-04: real turn records, a real npm install
+behind a request-logging proxy, and a real Maven resolve through the pinned
+Reposilite with the tracked `central` configuration.
 
 Observed turn frequency:
 
@@ -104,13 +105,42 @@ so a day with no lockfile change and no cache eviction sends no request
 and its bytes once, and the mirror then serves it from storage. The all-cold
 bound covers a day of full fills.
 
-Maven daily totals need the clipshelf gate rate per day. That rate is not
-measurable from this container: its checkout refuses access to a card session
-(observed: permission denied), and the server store answers 403 to a
-task-session token (observed: only card writes pass). A day's Maven total is
-the gate rate times the per-gate numbers of the Maven table above. The host
+**Maven** — one cold resolve of the Maven Central part of a real Android
+app's dependency set, served through the pinned Reposilite 3.6.8 with the
+tracked `central` configuration. The reference app is TeamNewPipe/NewPipe at
+its 2026-12-04 HEAD. It declares 63 dependencies. 25 of them live on Maven
+Central (12 AAR libraries, 13 plain jars); they resolve a 323-request graph
+and 24 AAR requests. The 38 Google-Maven and JitPack coordinates stay direct
+(the wiring keeps their repositories in place), and their lookups at the
+mirror are 404 probes that the configuration negative-caches:
+
+| Measure | Cold gate (empty caches) | Warm gate (caches complete) |
+|---|---|---|
+| Maven client requests per gate | 347 | 0 |
+| Maven upstream body MB per gate | 43.0 | 0 |
+| Wall time | 28 s | 2 s |
+
+With warm local caches and no lockfile change, a Gradle or Maven gate sends no
+request at all.
+
+Daily totals for Maven, from the measured merge-turn rate and the per-gate
+table:
+
+| Measure | Value |
+|---|---|
+| Maven gates per day, ceiling | 18.6 |
+| Maven client requests per day, warm day | 0 |
+| Maven client requests per day, all-cold bound | 6,450 (18.6 gates × 347 requests) |
+| Maven upstream MB per day, warm day | 0 |
+| Maven upstream MB per day, all-cold bound | 800 (18.6 gates × 43.0 MB) |
+
+A Maven gate runs on a merge turn of the Android project. The Android
+project's own gate rate lives in the server store, and a card session cannot
+read that store (observed: the store answers 401). The measured merge-turn
+rate of this project's board, 18.6 per day, is the ceiling for that rate on
+this deployment, and it bounds the daily Maven totals above. The host
 acceptance script measures the per-gate numbers on every run (scenario S4 and
-S5). The server store holds the gate rate.
+S5), and a first fill adds the whole working set once.
 
 The other bun projects add npm demand in proportion to their own turn rates.
 Their rates live in the server store beside the clipshelf rate. Their lockfile
