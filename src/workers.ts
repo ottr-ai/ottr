@@ -28,6 +28,7 @@ import { devNullGuard } from "./devNullGuard.ts";
 import { type CollectHostFaultsOpts, collectHostFaults } from "./hostFaults.ts";
 import { acquireLayerUse } from "./layers.ts";
 import { type SignIn, signIns } from "./login.ts";
+import { applyMirrorWiring } from "./mirror.ts";
 import { platform } from "./platform/index.ts";
 import { redirectProxyHint } from "./proxyHint.ts";
 import {
@@ -822,6 +823,9 @@ export function serveWorker(opts: {
 						ids,
 						copyToken,
 					});
+					// Mirror wiring runs at turn start, before the child spawns
+					// (docs/specs/package-mirror.md); a write failure fails the run.
+					await applyMirrorWiring({ home: home.home, env });
 					if (home.pinned)
 						releaseCopyUse = () =>
 							releaseLayerCopyUse(
@@ -857,6 +861,9 @@ export function serveWorker(opts: {
 				}
 			}
 		}
+		if (turnUid === null)
+			// Legacy root worker: no per-project turn home; the wiring targets the daemon HOME.
+			await applyMirrorWiring({ home: env.HOME ?? "/root", env });
 		// The provision guard's untracked scan compares against the rules dir as it
 		// stood before omp started (docs/specs/turn-provision-guard.md).
 		const rulesAtStart = opts.rulesAtStart ? opts.rulesAtStart() : undefined;

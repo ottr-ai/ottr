@@ -1,0 +1,304 @@
+# Optional package mirror (npm, Maven) for the compose stack
+
+Status: proposed (OTTR-1406). Owner: the Ottr repo. Compose profile: `mirror`.
+
+A turn of any project fetches public packages (npm, Maven) through one local
+mirror when the operator turns the `mirror` profile on. A public registry that
+is slow, down, or answers HTTP 429 does not stop a turn when the mirror holds
+the package. With the profile off, nothing changes: the compose config and the
+turn behavior are byte-identical to today.
+
+## Measured demand (2026-12-01)
+
+One cold `bun install --frozen-lockfile` of the ottr checkout on this host,
+fresh cache, isolated HOME, measured with `bun install --verbose`:
+
+| Measure | Value |
+|---|---|
+| Packages installed | 343 |
+| Tarball GET requests logged | 343 (manifest requests are not logged by bun; ~2 requests per package, so ~690 total) |
+| Extracted `node_modules` | 588,878,089 bytes (~590 MB) |
+| Bun cache after install | ~646 MB (fresh `HOME` total) |
+| Wall time, warm network | 9.8 s |
+
+Operator-provided demand for the other projects (2026-12-01): lockfile entries
+ottr 415, velvarr 327, alate 212 (bun) plus 243 (npm), ottr-cloud 73; Python
+pins 36 (clipshelf) and 8 (asset-forge). On-disk caches today:
+`/turn-homes/clipshelf/home/.gradle` 8.4 GB, per-project turn caches 22 MB to
+2.9 GB, the bun install cache 1.4 GB (two copies).
+
+Maven sample: not measurable inside the ottr work container (no Gradle or
+clipshelf checkout here). The demand number that matters is CLIP-182: Maven
+Central answered HTTP 429 for one pinned Robolectric jar and blocked a merge
+gate for about 31 hours. The warm-up cost of one Gradle resolve against the
+mirror is measured by the acceptance script on the host
+(`scripts/package-mirror-acceptance.ts`, scenario S4), not by this spec.
+
+## Tool decision
+
+Accepted, per the operator's recommendation and the research below:
+
+- **Verdaccio 7.1.3** (MIT, npm pull-through cache). Small, mature, maintained.
+- **Reposilite 3.6.8** (Apache-2.0, Maven-format proxy). One JAR, small memory.
+- No PyPI mirror: 44 pins do not justify a third service; the uv and pip caches
+  cover them. Revisit when a project's Python fetches hit a public outage.
+
+Rejected options, each with its reason:
+
+| Option | Reason |
+|---|---|
+| JFrog Artifactory OSS | Proxies only Maven/Gradle/Ivy/SBT/Generic; npm and PyPI need a paid edition. |
+| Sonatype Nexus Repository CE | Not open source; stops above 40,000 components or 100,000 requests/day; from 3.97.0 requires Sonatype telemetry. One cold ottr install is ~800 requests, so turns would hit the cap. |
+| Pulp (GPL-2.0) | Needs API, content and worker processes plus PostgreSQL; its npm and Maven plugins are young. |
+| openartifact, nexspence (AGPL-3.0, created 2026-04) | Too young for a build-critical service. |
+| A MITM HTTPS proxy for npm | Widens the turn env proxy surface (`HTTPS_PROXY`) to every provider call; rejected for the credential exposure. |
+
+## Architecture
+
+Two services behind the `mirror` profile, plus two support services, all in
+`docker-compose.yml`, all on the compose `default` network that the server and
+the workers already join, no published host ports, no credentials for reads.
+
+```
+worker turn ── npm/bun ──► registry.npmjs.org  (hosts-pinned ──► verdaccio:443, TLS)
+worker turn ── Gradle ───► http://reposilite:8080/central   (init script, mirror first)
+worker turn ── Maven ────► http://reposilite:8080/central   (settings.xml, mirrorOf central)
+verdaccio  ── upstream ──► https://registry.npmjs.org  (its own container, unpinned)
+reposilite ── upstream ──► https://repo.maven.apache.org/maven2/
+```
+
+### npm and bun: the mirror is transparent
+
+Measured on this host (fake registry, npm 11.19.0, bun 1.4.5): when a client
+is pointed at a mirror through `NPM_CONFIG_REGISTRY` or `npm_config_registry`,
+**both clients record the mirror's URL in the lockfile** (`resolved` in
+`package-lock.json`, the package URL in `bun.lock`). No client-side config
+keeps the public URL while fetching from a different host. A lockfile that
+records `http://verdaccio:4873/...` breaks every install outside the compose
+network, so registry-env wiring is rejected.
+
+Instead the clients keep the public hostname, and the mirror answers it:
+
+1. A turn-start wiring step probes `verdaccio:443` (TCP connect, 750 ms).
+2. When the probe passes and the mirror CA exists, it writes a managed block
+   into the container's `/etc/hosts`, pinning `registry.npmjs.org` to the
+   verdaccio container's current IP, and sets `NODE_EXTRA_CA_CERTS` on the
+   turn's env (bun honors it for `bun install` since 1.1.22; npm runs on node).
+   Verified on this host: bun and node trust the mirror CA through
+   `NODE_EXTRA_CA_CERTS`, and reject without it.
+3. Verdaccio serves TLS on 443 with a certificate for `registry.npmjs.org`
+   signed by the mirror CA (SAN `DNS:registry.npmjs.org`).
+4. Verdaccio derives the packument `dist.tarball` URL from the request's Host
+   header (verified locally on 7.1.3: `Host: registry.npmjs.org` yields
+   `http://registry.npmjs.org/...tgz`). Clients therefore save today's exact
+   public URLs. `bun.lock` stores no URLs at all for default-registry installs
+   (verified against this repo's `bun.lock`: zero matches).
+
+Result: lockfiles stay byte-identical to a no-mirror install, integrity hashes
+travel with them, and the mirror serves the bytes.
+
+`NODE_EXTRA_CA_CERTS` only adds a CA; it never removes the system CAs, so every
+other TLS call in the turn (providers, GitHub) is unchanged. The pinned name is
+only `registry.npmjs.org`; no other host resolves to the mirror.
+
+### Maven and Gradle: classic mirror wiring
+
+Reposilite serves one proxied repository `central`
+(`https://repo.maven.apache.org/maven2/`) at `http://reposilite:8080/central`
+over plain HTTP inside the compose network. No credentials for reads; deploy
+ends are not reachable (no tokens exist on this host).
+
+- **Gradle**: the wiring writes `<turn home>/.gradle/init.d/zz-ottr-mirror.gradle`
+  (marker-managed) when the probe passes and no other `init.d` script exists.
+  The script adds `maven { url 'http://reposilite:8080/central' }` first to the
+  buildscript, project and plugin (`beforeSettings`) repositories. Project
+  repositories stay in place, so artifacts the mirror lacks (e.g. Google Maven)
+  resolve as today.
+- **Maven**: the wiring writes `<turn home>/.m2/settings.xml` (marker-managed)
+  only when that file does not exist; an alate-provisioned `settings.xml` with
+  private-repo config always wins, and the operator adds the mirror block to
+  their data-repo file themselves. The mirror maps `central` only
+  (`<mirrorOf>central</mirrorOf>`), so other repositories stay direct.
+
+Gradle and Maven have no lockfile that records repository URLs, so no URL can
+leak into tracked files on this path.
+
+### Probe, wiring, fallback
+
+One helper (`src/mirror.ts`) runs at turn start on the machine that spawns the
+turn (worker container for work turns, server container for server-local and
+merge turns), before the turn process spawns:
+
+| Client | Probe passes | Probe fails (mirror down at turn start) |
+|---|---|---|
+| npm, bun | hosts pin + `NODE_EXTRA_CA_CERTS` | nothing written or set: installs behave exactly as today |
+| Gradle | init script written | our init script deleted; projects use their own repositories as today |
+| Maven | settings.xml written (only if absent) | our file deleted only if we wrote it |
+
+Fallback semantics, per client:
+
+- **npm/bun**: no mid-flight fallback exists in either client. A turn that
+  starts while the mirror is up keeps the mirror for its whole lifetime; if the
+  mirror dies mid-turn, that install fails where it would have succeeded
+  today. Mitigations: the services run `restart: unless-stopped` with
+  healthchecks, so a crashed container returns in seconds; the operator turns
+  the profile off to disable the mirror entirely. This is stated as the
+  residual; it is tested as scenario S2 (turn starts after the mirror stopped:
+  installs pass through the public registry).
+- **Gradle**: graceful by construction. The init script adds the mirror as the
+  first repository of a list that still contains the project's repositories; a
+  dead mirror yields a fast connect-refusal, and resolution falls through to
+  the next repository, exactly like an unreachable repo in a project's list.
+- **Maven**: `mirrorOf central` only. With the mirror down at turn start, no
+  settings.xml exists and behavior is today's. Mid-turn death fails `central`
+  fetches until the next turn (same residual as npm).
+
+Probe cost: two probe calls per turn start. Each call resolves the service
+name with a timeout cap (`probeTimeoutMs`, default 750 ms, so a resolver that
+answers NXDOMAIN slowly cannot stall a turn start) and then one TCP connect:
+sub-millisecond on the compose network. When the default probe finds a service
+absent, the result is cached per process for 60 seconds, so a stack with the
+profile off skips both lookups after the first turn and the test suite does
+not pay the resolver's NXDOMAIN latency per fixture. Positive results are
+never cached: a wired turn re-resolves verdaccio's IP every turn, so a
+recreated container re-pins within one turn. Injected probes (tests) bypass
+the cache.
+
+### Services
+
+| Service | Image (pinned) | Notes |
+|---|---|---|
+| `verdaccio` | `verdaccio/verdaccio:7.1.3@sha256:f11a75a4fbdcde2fc515b7e8ab77ce0d18844788ee2988dd7c374322c49b3750` | TLS 443, cert from `mirror-tls` volume; storage on `mirror-npm-data`; config `docker/mirror/verdaccio.yaml`; publish impossible (no auth users, `max_users: -1`, `publish: $authenticated`); web UI off. |
+| `reposilite` | `dzikoysk/reposilite:3.6.8@sha256:89c331f3b0655fe8cb2825f524e433cb8f772f7683fc6f3c2ab32dcd90bcebd0` | HTTP 8080; data on `mirror-maven-data`; config `docker/mirror/reposilite.cdn` (repository `central`, proxied `https://repo.maven.apache.org/maven2/`, store enabled); JVM heap capped via `JAVA_OPTS`. |
+| `mirror-certs` | `${OTTR_IMAGE:-ottr-worker:local}` | One-off in the `mirror` profile, `restart: "no"`: generates the CA and the `registry.npmjs.org` server certificate into `mirror-tls`, and copies the CA into `<OTTR_DATA_DIR>/_mirror/ca.pem` (root-owned, 0444). CA key is generated in `/tmp` and discarded. Pattern follows `buildkit-certs`. |
+| `mirror-janitor` | same verdaccio image | Enforces the size cap (below). |
+
+The CA file lives on the `ottr-data` volume (mounted by the server and every
+worker) so no unconditional mount or env entry appears in the compose file:
+with the profile off the file simply does not exist and no probe passes. The
+`_mirror` name cannot collide with a project home (`assertProjectSegment`
+rejects underscore names). The volume's root and the `_mirror` dir are
+root-owned 0755, the file 0444: a turn uid can never replace the CA.
+
+Wire order: `verdaccio` and `reposilite` depend on
+`mirror-certs: service_completed_successfully`, like `buildkit` on
+`buildkit-certs`.
+
+## Budgets
+
+- Memory limits: `OTTR_VERDACCIO_MEM_LIMIT` default `1g`,
+  `OTTR_REPOSILITE_MEM_LIMIT` default `1g` (JVM heap via
+  `JAVA_OPTS=-Xmx512m`), `OTTR_MIRROR_JANITOR_MEM_LIMIT` default `256m`.
+  The acceptance script reports the measured usage of each container.
+- Disk caps, enforced by `mirror-janitor` (LRU by mtime, every 6 hours, down to
+  80% of the cap when exceeded):
+  - npm cache (`mirror-npm-data`): `OTTR_MIRROR_NPM_MAX_MB`, default `10240`.
+  - Maven cache (`mirror-maven-data`): `OTTR_MIRROR_MAVEN_MAX_MB`, default
+    `20480` (clipshelf's Gradle cache holds 8.4 GB today).
+- Cleanup rule: the janitor deletes the oldest-mtime files in each cache volume
+  until the volume sits at or below 80% of its cap, then exits until the next
+  interval. Cached artifacts are re-fetchable, so deletion is safe; a file
+  deleted under a concurrent download fails that one fetch and the client
+  retries through its normal path.
+
+## Trust model
+
+- **Integrity stays where it is.** Lockfile hashes (npm, bun) and Gradle
+  dependency verification are unchanged and remain the trust anchor. The
+  mirror is a cache, not a source of truth: it re-serves upstream bytes under
+  the same names, and every hash a client checks is the hash the public
+  registry published. A mirror that tampers with bytes fails the client's
+  hash check.
+- The mirror CA is scoped: it signs only the `registry.npmjs.org` server
+  certificate; the CA file sits in a turn-unwritable path on `ottr-data`.
+- npm traffic to the mirror is TLS-protected end to end (the pinned host +
+  added CA). Reposilite speaks plain HTTP inside the compose bridge: an
+  attacker already on the bridge could feed Maven artifacts whose hashes are
+  checked only where a project enables Gradle verification metadata. Named as
+  a residual; the alternative (a JVM truststore per project JDK) costs more
+  than it protects on a private bridge.
+- No hosted (private) packages: both services run proxy-only. Verdaccio
+  cannot authenticate publishers (no users, registration disabled); Reposilite
+  gets no tokens. No registry credential ever reaches a turn through this
+  card; data-repo mirror configs (npmrc, settings.xml with `${env.*}` tokens)
+  keep working and win over the mirror where they exist.
+- The 7-day release-age gate (`--minimum-release-age`) is a client-side rule
+  and is not affected by which host serves the bytes.
+
+## Non-goals
+
+- PyPI, Docker image pull-through, private package hosting.
+- The 7-day release-age rule at the mirror.
+- The merge-turn build cache (separate card).
+- No new npm dependency in Ottr. No wording change in `src/prompts.ts`. No
+  schema change. No change to `Dockerfile.worker`.
+- microVM work turns: guests have their own network namespace and cannot reach
+  compose services; their fetches stay on the public registries.
+- Hosted-mode boards: the probe fails (no `verdaccio` in DNS), so the wiring
+  no-ops there by construction.
+
+## Acceptance checks
+
+1. **Fails before the change**: with the profile on and the public registry
+   host unreachable from the client, a second install of a fixture npm project
+   and a second resolve of a fixture Gradle project pass from the mirror.
+   Implemented as `scripts/package-mirror-acceptance.ts` (host, needs a Docker
+   engine): S1 warms the mirror, then recreates verdaccio with a dead upstream
+   proxy so only cached bytes can answer; the fixture installs pass, and both
+   lockfiles hold no mirror hostname. Before this card the script fails (the
+   `mirror` profile does not exist).
+2. **Profile off, byte-identical**: `docker compose -f docker-compose.yml
+   config` with the profile off equals the same command on `origin/main`'s
+   compose file (script scenario S0). The turn env is untouched by
+   construction: the wiring adds env only after a passing probe, and no
+   unconditional env or mount is added to any always-on service.
+3. **Profile on, mirror stopped** (script scenario S2): `compose stop
+   verdaccio reposilite`, then the fixture installs pass through the public
+   registry, because the probe fails and the wiring removes its pins and
+   files.
+4. **No mirror URL in lockfiles** (script scenario S1): grep
+   `package-lock.json` and `bun.lock` of the fixture after a mirror install:
+   no `verdaccio`, no mirror host; npm `resolved` URLs equal
+   `https://registry.npmjs.org/...`.
+5. **Measured numbers in the ready report**: container memory
+   (`docker stats --no-stream`) and the cold/warm clipshelf Android gate
+   fetch times (scenario S4, needs the clipshelf checkout on the host;
+   parameterized, skipped with a printed reason when absent).
+6. In-suite tests (`src/mirror.test.ts`) cover, against real listeners and a
+   real temp turn home: pin written and removed, env set only with the CA
+   present, gradle/maven files written and removed, foreign provisioned files
+   respected, idempotence, and probe-down no-op.
+
+## Detailed Implementation Plan
+
+- `docker-compose.yml`: services `verdaccio`, `reposilite`, `mirror-certs`,
+  `mirror-janitor` (all `profiles: [mirror]`), top-level volumes
+  `mirror-tls`, `mirror-npm-data`, `mirror-maven-data`. No change to any
+  always-on service, network, volume or env key.
+- `docker/mirror/verdaccio.yaml`, `docker/mirror/reposilite.cdn`: service
+  configs, tracked, validated against the real service binaries before the
+  commit (verdaccio via `bunx verdaccio@7.1.3`, reposilite via the 3.6.8
+  release JAR with `java -jar`).
+- `scripts/mirror-janitor.mjs`: node stdlib LRU cleanup, run by the janitor
+  service.
+- `src/mirror.ts`: probe + wiring helper; called from the worker run path
+  (`src/workers.ts`, after the turn home is prepared) and the server-local
+  merge path (`src/mergeTurnUid.ts`, `prepareLocalMerge`).
+- `src/mirror.test.ts`: the in-suite coverage above.
+- `scripts/package-mirror-acceptance.ts`: host acceptance script, scenarios
+  S0-S4.
+- `docs/WORKERS.md`: runbook under "Package mirrors" (enable, disable,
+  verify, rotate the mirror CA, janitor caps).
+
+## Risks
+
+- Compose renders inactive-profile services/volumes differently across Docker
+  and Podman versions. S0 proves the host's behavior; if a renderer shows the
+  new blocks while inactive, the mirror block moves to a
+  `docker-compose.mirror.yml` overlay and the runbook names the extra `-f`.
+- A stale hosts pin (mirror recreated between a probe and a fetch) fails that
+  fetch; the next turn re-pins. Compose DNS names are stable per container;
+  recreations are rare.
+- The janitor's mtime-based LRU can delete a package mid-download; the client
+  retries and the mirror re-fetches. Capped volumes make this rare.
+- Maven-over-HTTP on the bridge is a named residual (trust model).

@@ -1,0 +1,46 @@
+# Verdaccio config for the optional compose mirror (spec docs/specs/package-mirror.md).
+# Mounted read-only at /verdaccio/conf/config.yaml by the `verdaccio` service.
+# Proxy-only: registration is impossible (max_users: -1), so `publish:
+# $authenticated` can never match and nothing private can be hosted here. The
+# listener is NOT set here: the image CMD passes
+# --listen $VERDACCIO_PROTOCOL://$VERDACCIO_ADDRESS:$VERDACCIO_PORT, so the
+# compose environment keys decide it (https://0.0.0.0:443). Validated against
+# verdaccio 7.1.3 before the commit: TLS /-/ping through the mirror CA,
+# Host-derived packument tarball URLs, cache writes into the storage path.
+
+# Pull-through npm cache on the mirror-npm-data volume (janitor cap target).
+storage: /verdaccio/storage
+
+# Registry API stays up; only the dashboard is off.
+web: { enable: false }
+
+# The file lives in the cache volume; with max_users: -1 nobody can register,
+# so no user is ever written to it.
+auth:
+  htpasswd:
+    file: /verdaccio/storage/htpasswd
+    max_users: -1
+
+uplinks:
+  npmjs:
+    url: https://registry.npmjs.org/
+
+packages:
+  '@*/*':
+    access: $all
+    publish: $authenticated
+    unpublish: $authenticated
+    proxy: npmjs
+  '**':
+    access: $all
+    publish: $authenticated
+    unpublish: $authenticated
+    proxy: npmjs
+
+# Server cert and key from the mirror-tls volume, signed by the mirror CA for
+# registry.npmjs.org (SAN also covers IP:127.0.0.1 for the healthcheck).
+https:
+  key: /tls/key.pem
+  cert: /tls/cert.pem
+
+log: { level: warn }

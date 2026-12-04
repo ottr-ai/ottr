@@ -1,0 +1,29 @@
+{
+  "maven": {
+    "repositories": [
+      {
+        "id": "central",
+        "visibility": "PUBLIC",
+        "redeployment": false,
+        "preserveSnapshots": false,
+        "storageProvider": {
+          "type": "fs",
+          "quota": "100%",
+          "mount": "",
+          "filePermissions": "600"
+        },
+        "storagePolicy": "PRIORITIZE_UPSTREAM_METADATA",
+        "metadataMaxAge": 0,
+        "resolutionCacheMaxEntries": 0,
+        "proxied": [
+          {
+            "reference": "https://repo.maven.apache.org/maven2/",
+            "store": true
+          }
+        ],
+        "parallelMetadataLookup": false,
+        "resolutionCacheLevel": "NEGATIVE_CACHING"
+      }
+    ]
+  }
+}

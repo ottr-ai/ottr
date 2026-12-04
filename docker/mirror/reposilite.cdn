@@ -1,0 +1,13 @@
+# Reposilite local configuration for the optional compose mirror
+# (docs/specs/package-mirror.md). Mounted read-only at /app/configuration.cdn by
+# the `reposilite` service and loaded with --local-configuration-mode=none, so
+# reposilite never re-renders this file (mode auto rewrites it after every
+# load). Only the keys that differ from the 3.6.8 defaults are set; the proxied
+# `central` repository is declared in docker/mirror/reposilite-shared.json.
+# Validated against the 3.6.8 release JAR before the commit.
+
+# Accept connections from the compose network.
+hostname: 0.0.0.0
+port: 8080
+# Relative to the working directory (/app/data on the mirror-maven-data volume).
+database: sqlite reposilite.db

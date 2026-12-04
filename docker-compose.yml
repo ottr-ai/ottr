@@ -585,6 +585,202 @@ services:
       - home:/root
     command: [repair-agent-db]
 
+  # Optional package mirror (OTTR-1406, spec docs/specs/package-mirror.md): local
+  # pull-through caches for public npm and Maven packages. Off unless the env file
+  # sets COMPOSE_PROFILES=mirror (the build/vm/alate pattern), and with the profile
+  # off this block renders nothing: config byte-identical to a stack without it.
+  # No host ports, no credentials, no hosted packages: both services are proxy-only
+  # caches of public registries.
+  #
+  # npm is a transparent hosts-pinned TLS mirror: the turn keeps the public
+  # registry.npmjs.org hostname, so lockfiles hold today's exact public URLs.
+  # The turn-start wiring pins that name to verdaccio's IP in the turn's
+  # /etc/hosts and sets NODE_EXTRA_CA_CERTS to the CA this profile drops at
+  # <OTTR_DATA_DIR>/_mirror/ca.pem; verdaccio serves TLS on 443 for
+  # registry.npmjs.org and derives packument tarball URLs from the request Host
+  # header (verified on 7.1.3), so resolved URLs stay public. Maven/Gradle wire
+  # the classic way to http://reposilite:8080/central (init script, settings.xml
+  # mirrorOf central); their formats record no repository URLs. Lockfile hashes
+  # stay the trust anchor: the caches re-serve upstream bytes under the same
+  # names, and every hash a client checks is the public registry's hash.
+  verdaccio:
+    # Digest-pinned 2026-12-01 (multiarch index). The image runs as uid 10001
+    # (USER in the image config); its uid_entrypoint execs the CMD as that user.
+    image: verdaccio/verdaccio:7.1.3@sha256:f11a75a4fbdcde2fc515b7e8ab77ce0d18844788ee2988dd7c374322c49b3750
+    profiles: [mirror]
+    restart: unless-stopped
+    logging: *logging
+    mem_limit: ${OTTR_VERDACCIO_MEM_LIMIT:-1g}
+    depends_on:
+      mirror-certs:
+        condition: service_completed_successfully
+    environment:
+      # The image CMD is fixed: `verdaccio --config /verdaccio/conf/config.yaml
+      # --listen $VERDACCIO_PROTOCOL://$VERDACCIO_ADDRESS:$VERDACCIO_PORT`, so the
+      # listener comes from these env keys (a `listen:` key in the config would be
+      # dead; verified on 7.1.3). The TLS key/cert paths come from the `https:`
+      # block of docker/mirror/verdaccio.yaml.
+      VERDACCIO_PROTOCOL: "https"
+      VERDACCIO_ADDRESS: "0.0.0.0"
+      VERDACCIO_PORT: "443"
+    volumes:
+      - ./docker/mirror/verdaccio.yaml:/verdaccio/conf/config.yaml:ro
+      # Pull-through npm cache; mirror-janitor enforces the size cap on it.
+      - mirror-npm-data:/verdaccio/storage
+      # CA, server cert and key written by mirror-certs. The key is 0400 owned
+      # 10001:0 (the image USER), so this container reads it and nothing else can.
+      - mirror-tls:/tls:ro
+    healthcheck:
+      test:
+        - CMD
+        - sh
+        - -c
+        # NODE_EXTRA_CA_CERTS must be set before node starts, so the env prefix
+        # runs inside sh (healthchecks take no environment). The cert's SAN
+        # covers IP:127.0.0.1, so this exercises the exact CA path a pinned turn
+        # gets (verified: 200 with the CA, UNABLE_TO_VERIFY_LEAF_SIGNATURE without).
+        - 'NODE_EXTRA_CA_CERTS=/tls/ca.pem node -e "require(''node:https'').get(''https://127.0.0.1/-/ping'', r => process.exit(r.statusCode === 200 ? 0 : 1)).on(''error'', () => process.exit(1))"'
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    networks:
+      - default
+
+  reposilite:
+    # Digest-pinned 2026-12-01 (multiarch index). The image entrypoint creates
+    # uid 977 (PUID default) and runs the JVM as it; it ships its own healthcheck
+    # (curls the address file the JVM writes to /app/data/.local), so this
+    # service defines no healthcheck block.
+    image: dzikoysk/reposilite:3.6.8@sha256:89c331f3b0655fe8cb2825f524e433cb8f772f7683fc6f3c2ab32dcd90bcebd0
+    profiles: [mirror]
+    restart: unless-stopped
+    logging: *logging
+    mem_limit: ${OTTR_REPOSILITE_MEM_LIMIT:-1g}
+    depends_on:
+      mirror-certs:
+        condition: service_completed_successfully
+    environment:
+      # JVM heap cap inside the mem_limit (spec, Budgets).
+      JAVA_OPTS: -Xmx512m
+      # The entrypoint prepends --working-directory=/app/data (REPOSILITE_OPTS
+      # carries no --working-directory of its own). Both config files are tracked
+      # and read-only: --local-configuration points at the .cdn bind, and
+      # --local-configuration-mode=none stops reposilite from re-rendering it
+      # after every load (mode auto rewrites the file). --shared-configuration
+      # loads the proxied `central` repository from the tracked JSON instead of
+      # the sqlite settings table, so no dashboard edit can drift the mirror:
+      # changes are made in git and applied by recreation. Verified on 3.6.8.
+      REPOSILITE_OPTS: >-
+        --local-configuration=/app/configuration.cdn
+        --shared-configuration=/app/configuration.shared.json
+        --local-configuration-mode=none
+    volumes:
+      - ./docker/mirror/reposilite.cdn:/app/configuration.cdn:ro
+      - ./docker/mirror/reposilite-shared.json:/app/configuration.shared.json:ro
+      # Proxied artifacts and the sqlite db. mirror-certs pre-owns the volume
+      # root as 977:977, which makes the entrypoint skip its `chown -R /app`:
+      # that chown would hit the read-only config binds, fail, and (set -e)
+      # restart-loop the container.
+      - mirror-maven-data:/app/data
+    networks:
+      - default
+
+  # One-shot TLS material for the mirror (the `mirror` profile): generates the CA
+  # and the registry.npmjs.org server certificate into mirror-tls, copies the CA
+  # to <OTTR_DATA_DIR>/_mirror/ca.pem for the turn wiring, and pre-owns the
+  # Maven cache volume for reposilite's uid. Idempotent: with all four outputs
+  # present it exits 0, so `up` can rerun it. The CA key is generated in /tmp and
+  # discarded there: it never lands in a volume, so no container can mint more
+  # mirror certificates. Rotation: remove the mirror-tls volume and
+  # <OTTR_DATA_DIR>/_mirror/ca.pem, then rerun the profile
+  # (docs/WORKERS.md "The compose mirror profile").
+  mirror-certs:
+    image: ${OTTR_IMAGE:-ottr-worker:local}
+    profiles: [mirror]
+    restart: "no"
+    logging: *logging
+    mem_limit: ${OTTR_MIRROR_CERTS_MEM_LIMIT:-512m}
+    entrypoint:
+      - sh
+      - -c
+      - |
+        set -eu
+        openssl version
+        if [ -f /tls/ca.pem ] && [ -f /tls/cert.pem ] && \
+           [ -f /tls/key.pem ] && [ -f /data/_mirror/ca.pem ]; then
+          echo "mirror certs exist; keeping them"
+          exit 0
+        fi
+        umask 077
+        mkdir -p /tls
+        rm -f /tls/ca.pem /tls/cert.pem /tls/key.pem
+        # CA. The key stays in /tmp and dies with the one-off container.
+        openssl genrsa -out /tmp/mirror-ca.key 4096
+        openssl req -x509 -new -sha256 -days 3650 -key /tmp/mirror-ca.key \
+          -subj /CN=ottr-mirror-ca -out /tls/ca.pem
+        # Server cert: the SAN carries the pinned public hostname the turns see
+        # and 127.0.0.1 for the verdaccio healthcheck, like buildkit-certs.
+        openssl genrsa -out /tmp/mirror.key 4096
+        openssl req -new -sha256 -key /tmp/mirror.key \
+          -subj /CN=registry.npmjs.org -out /tmp/mirror.csr
+        printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:registry.npmjs.org,IP:127.0.0.1\n' > /tmp/mirror.ext
+        openssl x509 -req -sha256 -days 3650 -in /tmp/mirror.csr \
+          -CA /tls/ca.pem -CAkey /tmp/mirror-ca.key -CAcreateserial \
+          -extfile /tmp/mirror.ext -out /tls/cert.pem
+        # The verdaccio image USER is uid 10001 (group 0), so the key gets that
+        # owner and 0400; the certs are world-readable, like buildkit-ca.
+        install -o 10001 -g 0 -m 0400 /tmp/mirror.key /tls/key.pem
+        chmod 0444 /tls/ca.pem /tls/cert.pem
+        openssl verify -CAfile /tls/ca.pem /tls/cert.pem
+        # The CA copy the turn wiring reads: root-owned dir on the shared
+        # ottr-data volume, file 0444, so a turn uid reads it but never
+        # replaces it. The path matches the workers' OTTR_DATA_DIR mount.
+        mkdir -p /data/_mirror
+        chmod 0755 /data/_mirror
+        install -m 0444 /tls/ca.pem /data/_mirror/ca.pem
+        # Maven cache volume: pre-own the root for reposilite's PUID default
+        # (977). This one-off runs first (reposilite depends_on it), so the
+        # fresh volume takes the ownership and the entrypoint skips its chown
+        # -R /app (which would fail on the read-only config binds).
+        mkdir -p /data-maven
+        chown 977:977 /data-maven
+        chmod 0755 /data-maven
+        rm -f /tmp/mirror-ca.key /tmp/mirror.key /tmp/mirror.csr /tmp/mirror.ext
+        echo "mirror certs written"
+    volumes:
+      - mirror-tls:/tls
+      - ottr-data:/data
+      - mirror-maven-data:/data-maven
+
+  # Cache-cap enforcement (the `mirror` profile): unlinks the oldest-mtime files
+  # of each cache volume when it exceeds its cap, every six hours (spec,
+  # Budgets). Same pinned verdaccio image (node on PATH), but with the entrypoint
+  # replaced to run as root: the image USER is 10001, and the janitor must unlink
+  # files two different uids wrote (verdaccio 10001, reposilite 977). Cached
+  # artifacts are re-fetchable, so deletion is safe.
+  mirror-janitor:
+    image: verdaccio/verdaccio:7.1.3@sha256:f11a75a4fbdcde2fc515b7e8ab77ce0d18844788ee2988dd7c374322c49b3750
+    user: "0"
+    entrypoint: [node]
+    command: [/janitor.mjs]
+    profiles: [mirror]
+    restart: unless-stopped
+    logging: *logging
+    mem_limit: ${OTTR_MIRROR_JANITOR_MEM_LIMIT:-256m}
+    environment:
+      JANITOR_NPM_DIR: /data-npm
+      JANITOR_MAVEN_DIR: /data-maven
+      OTTR_MIRROR_NPM_MAX_MB: ${OTTR_MIRROR_NPM_MAX_MB:-10240}
+      OTTR_MIRROR_MAVEN_MAX_MB: ${OTTR_MIRROR_MAVEN_MAX_MB:-20480}
+    volumes:
+      - ./scripts/mirror-janitor.mjs:/janitor.mjs:ro
+      # Read-write: the janitor deletes from both caches.
+      - mirror-npm-data:/data-npm
+      - mirror-maven-data:/data-maven
+    networks:
+      - default
+
   # Memory lives in the shared Hindsight server named by HINDSIGHT_API_URL
   # (tenant-key auth on the board only; turns get per-run tokens,
   # docs/specs/hindsight-bank-binding.md); set the URL in the compose env file
@@ -683,3 +879,10 @@ volumes:
   buildkit-client-certs:
   buildkit-config:
   buildkit-state:
+  # Optional package mirror (the `mirror` profile): verdaccio TLS material, the
+  # npm cache and the Maven cache (plus the sqlite settings db). The mirror CA
+  # key is never stored: mirror-certs signs in /tmp and discards it, like
+  # buildkit-certs.
+  mirror-tls:
+  mirror-npm-data:
+  mirror-maven-data:

@@ -6,6 +6,7 @@ import { prepareTurnCache } from "./cachesweep.ts";
 import { errmsg } from "./errmsg.ts";
 import { boardOmpHome } from "./login.ts";
 import { prepareMergeHome, trustedMergeSource } from "./mergeHome.ts";
+import { applyMirrorWiring } from "./mirror.ts";
 import { runMarkerPath, touchRunMarker } from "./tmpsweep.ts";
 import {
 	closeProjectDir,
@@ -108,6 +109,9 @@ export async function prepareLocalMerge(
 	const ids = projectTurnUid(project);
 	const homesRoot = request.homesRoot ?? turnHomesRoot();
 	const turnHome = prepareTurnHome(homesRoot, project, ids);
+	// Mirror wiring runs at turn start, before the child spawns
+	// (docs/specs/package-mirror.md); a write failure fails the merge turn.
+	await applyMirrorWiring({ home: turnHome.home, env });
 	let runtimeDir: string | null = null;
 	let scratch: string | null = null;
 	let heartbeat: NodeJS.Timeout | undefined;

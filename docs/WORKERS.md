@@ -764,6 +764,69 @@ installs only. The image carries no JDK and no Maven; it carries `python3` and
     openjdk-21-jdk-headless
     maven
 
+### The compose mirror profile
+
+The stack runs local npm and Maven caches when the compose `mirror` profile
+runs: the `verdaccio` and `reposilite` services with their support one-offs
+(`mirror-certs`, `mirror-janitor`), specified in
+[docs/specs/package-mirror.md](specs/package-mirror.md). The caches hold only
+public packages: both services are proxy-only, they publish no host port, and
+no registry credential exists for them. A public registry that is slow, down,
+or answers HTTP 429 then does not stop a turn when the cache holds the package.
+With the profile off, the compose config and the turn behavior stay identical
+to a stack without the block.
+
+npm and bun stay transparent through the mirror: a turn keeps the public
+`registry.npmjs.org` hostname. At turn start a wiring step probes verdaccio,
+pins that name to verdaccio's IP in the turn's `/etc/hosts`, and sets
+`NODE_EXTRA_CA_CERTS` to the mirror CA. Verdaccio serves TLS on 443 with a
+certificate for `registry.npmjs.org` and builds packument tarball URLs from the
+request's Host header, so the lockfiles hold today's exact public URLs and no
+mirror hostname enters a tracked file. Integrity hashes stay the trust anchor:
+the cache re-serves upstream bytes, and every hash a client checks is the
+public registry's hash. Maven and Gradle wire the classic way to
+`http://reposilite:8080/central` over the private compose network (an init
+script, and a `settings.xml` with `mirrorOf central`).
+
+To turn the mirror on, set the profile in your env file:
+
+    COMPOSE_PROFILES=mirror
+
+Then recreate the stack so the one-off generates the certificates first (the
+two cache services wait for `mirror-certs`) and the workers probe it at the
+next turn start. `COMPOSE_PROFILES` holds a list when you run more profiles:
+set `COMPOSE_PROFILES=build mirror` to keep the BuildKit sidecar on.
+
+To turn the mirror off, remove `mirror` from `COMPOSE_PROFILES` and recreate
+the stack. The caches stay on their volumes (`mirror-npm-data`,
+`mirror-maven-data`), so a later re-enable resolves from warm caches. Remove
+the volumes with `docker compose --profile mirror down -v` or
+`docker volume rm` to reclaim the disk.
+
+The mirror CA cert lives at `<OTTR_DATA_DIR>/_mirror/ca.pem` on the shared
+data volume; the CA private key never lands in a volume. Rotate the mirror CA
+by removing the cert material, then rerunning the profile: the `mirror-certs`
+one-off is idempotent, so it regenerates only when the files are gone:
+
+    docker compose --profile mirror stop verdaccio
+    docker volume rm <project>_mirror-tls
+    docker exec <server container> rm /data/_mirror/ca.pem
+    docker compose --profile mirror up -d --force-recreate mirror-certs verdaccio
+
+The janitor (`mirror-janitor`) unlinks the oldest cache files every six hours
+when a cache sits above its cap: `OTTR_MIRROR_NPM_MAX_MB` (default 10240) for
+the npm cache and `OTTR_MIRROR_MAVEN_MAX_MB` (default 20480) for the Maven
+cache, down to 80% of each cap. The memory limits follow the usual env pattern:
+`OTTR_VERDACCIO_MEM_LIMIT`, `OTTR_REPOSILITE_MEM_LIMIT`,
+`OTTR_MIRROR_JANITOR_MEM_LIMIT`.
+
+To verify the mirror end to end, run the acceptance script on the host (it
+needs a Docker engine and runs scenarios S0-S4: byte-identical config with the
+profile off, installs from cache with a dead upstream, lockfiles without a
+mirror hostname):
+
+    bun scripts/package-mirror-acceptance.ts
+
 ## Image builds in turns
 
 A work turn builds container images when the compose `build` profile runs: the
