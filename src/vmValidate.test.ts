@@ -125,6 +125,14 @@ function hangingProc(pid: number): HangingProc {
 const realJobSpawn: JobSpawn = (argv, opts) => {
 	const inner = argv.slice(3); // the wrapper argv: "sh", "-c", script, then the job argv
 	if (inner[0] === "env") return textProc(envText(), 0);
+	if (inner[0] === "sh") {
+		const script = inner[2] ?? "";
+		// The root-job probes answer the way the guest's as-root wrapper does:
+		// the agent runs as uid 0, and the ro cgroup view refuses writes.
+		if (script.includes("id -u")) return textProc("", 0);
+		if (script.includes("the root job must not raise the cap"))
+			return textProc("", 1);
+	}
 	if (inner[0] === "sh" && inner[2]?.includes("/proc/self/limits"))
 		return textProc(limitsText(), 0);
 	const proc = Bun.spawn(inner, {
@@ -203,7 +211,13 @@ function makeDeps(
 	const defaultSpawn: JobSpawn = (argv) => {
 		const inner = argv.slice(3); // the wrapper argv: "sh", "-c", script, then the job argv
 		if (inner[0] === "env") return textProc(envText(), 0);
-		if (inner[0] === "sh") return textProc(limitsText(), 0);
+		if (inner[0] === "sh") {
+			const script = inner[2] ?? "";
+			if (script.includes("id -u")) return textProc("", 0);
+			if (script.includes("the root job must not raise the cap"))
+				return textProc("", 1); // the ro cgroup view refuses the write
+			return textProc(limitsText(), 0);
+		}
 		return textProc("", 0);
 	};
 	const spawn: JobSpawn = (argv, spawnOpts) => {
@@ -246,6 +260,7 @@ function makeDeps(
 		writeResult: async () => undefined,
 		killTree: () => undefined,
 		killGroup: () => undefined,
+		killCgroup: () => undefined,
 		timeoutSec: 0.05,
 		collectFileBytes: VM_VALIDATE.collectFileBytes,
 		collectTotalBytes: VM_VALIDATE.collectTotalBytes,
@@ -367,6 +382,7 @@ describe("runSelfCheck", () => {
 			"scratch writable",
 			"result medium guarded",
 			"limits read back",
+			"root-job-cgroup-guard",
 		]);
 	});
 
@@ -375,7 +391,13 @@ describe("runSelfCheck", () => {
 			spawnImpl: (argv) => {
 				const inner = argv.slice(3); // the wrapper argv: "sh", "-c", script, then the job argv
 				if (inner[0] === "env") return textProc(`${envText()}\nEXTRA=1`, 0);
-				if (inner[0] === "sh") return textProc(limitsText(), 0);
+				if (inner[0] === "sh") {
+					const script = inner[2] ?? "";
+					if (script.includes("id -u")) return textProc("", 0);
+					if (script.includes("the root job must not raise the cap"))
+						return textProc("", 1); // the ro cgroup view refuses the write
+					return textProc(limitsText(), 0);
+				}
 				return textProc("", 0);
 			},
 		});
@@ -394,6 +416,12 @@ describe("runSelfCheck", () => {
 			spawnImpl: (argv) => {
 				const inner = argv.slice(3); // the wrapper argv: "sh", "-c", script, then the job argv
 				if (inner[0] === "env") return textProc(envText(), 0);
+				if (inner[0] === "sh") {
+					const script = inner[2] ?? "";
+					if (script.includes("id -u")) return textProc("", 0);
+					if (script.includes("the root job must not raise the cap"))
+						return textProc("", 1);
+				}
 				if (inner[0] === "sh")
 					return textProc(
 						limitsText(String(VM_VALIDATE.maxProcesses), 493248),
@@ -489,6 +517,12 @@ describe("runSelfCheck", () => {
 			// set an RLIMIT_NPROC again, whose count is the shared uid's on the host.
 			deps.spawn = (argv) => {
 				const inner = argv.slice(3); // the wrapper argv: "sh", "-c", script, then the job argv
+				if (inner[0] === "sh") {
+					const script = inner[2] ?? "";
+					if (script.includes("id -u")) return textProc("", 0);
+					if (script.includes("the root job must not raise the cap"))
+						return textProc("", 1);
+				}
 				if (inner[0] === "sh")
 					return textProc(
 						limitsText().replace(
@@ -949,6 +983,12 @@ describe("runValidationMode", () => {
 		const { deps } = makeDeps({
 			spawnImpl: (argv) => {
 				const inner = argv.slice(3); // the wrapper argv: "sh", "-c", script, then the job argv
+				if (inner[0] === "sh") {
+					const script = inner[2] ?? "";
+					if (script.includes("id -u")) return textProc("", 0);
+					if (script.includes("the root job must not raise the cap"))
+						return textProc("", 1);
+				}
 				if (inner[0] === "env" || inner[0] === "sh")
 					return textProc(inner[0] === "env" ? envText() : limitsText(), 0);
 				const proc = hangingProc(4242);

@@ -2446,7 +2446,79 @@ describe("turn loop", () => {
 		expect(record.runs[1]!.prompt).toContain("use option B");
 	});
 
+	/** The root test gate runs only for the ottr project
+	 *  (src/rootTestGate.ts ROOT_GATE_PROJECT), so these fixtures open the
+	 *  store under a directory named ottr. */
+	const freshOttrStore = async (): Promise<ProjectStore> => {
+		const dir = mkdtempSync(join(tmpdir(), "ottr-gate-store-"));
+		dirs.push(dir);
+		const store = await ProjectStore.open(join(dir, "ottr"));
+		stores.push(store);
+		return store;
+	};
+
 	test("the root test gate passes in the microVM before the merge push", async () => {
+		const store = await freshOttrStore();
+		const record = baseRecord();
+		const pushes: unknown[][] = [];
+		const gates: unknown[] = [];
+		const projects = new Map([[store.name, fakeProject(store)]]);
+		const loop = holdFollowUps(
+			projects,
+			fakeOps(record, {
+				targetSha: async (_mainPath: string, ref: string) =>
+					ref === "origin/main" || ref === "refs/remotes/origin/main"
+						? "abc123"
+						: "branch-tip",
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {
+							record.killed = true;
+						},
+					};
+				},
+				serverMergePush: async (...args: unknown[]) => {
+					pushes.push(args);
+					return { status: "pushed" as const, output: "" };
+				},
+				runRootTestGate: async (o: unknown) => {
+					gates.push(o);
+					return { ok: true as const, totalMs: 120_000, jobs: 3 };
+				},
+			}),
+		);
+		const task = await store.createTask("merge please");
+		await store.updateTask(task.id, { stage: "merging" });
+
+		await loop.runTurn(store.name, task.id);
+
+		// The gate ran once, for the ottr project, over the card worktree, before
+		// the push — and the push went out.
+		expect(gates).toHaveLength(1);
+		expect(gates[0]).toMatchObject({
+			project: "ottr",
+			taskId: task.id,
+			worktree: expect.any(String),
+		});
+		expect(pushes).toHaveLength(1);
+		expect((await store.getTask(task.id))?.stage).toBe("done");
+		expect(await logText(store, task.id)).toContain(
+			"- root test gate passed in the microVM as uid 0",
+		);
+	});
+
+	test("the root test gate never runs for another project's merge", async () => {
 		const store = await freshStore();
 		const record = baseRecord();
 		const pushes: unknown[][] = [];
@@ -2483,12 +2555,7 @@ describe("turn loop", () => {
 				},
 				runRootTestGate: async (o: unknown) => {
 					gates.push(o);
-					return {
-						ok: true as const,
-						skipped: null,
-						totalMs: 120_000,
-						jobs: 2,
-					};
+					return { ok: true as const, totalMs: 1, jobs: 0 };
 				},
 			}),
 		);
@@ -2497,25 +2564,18 @@ describe("turn loop", () => {
 
 		await loop.runTurn(store.name, task.id);
 
-		// The gate ran once with the fallback inputs (worktree, main repo, branch)
-		// before the push, and the push went out.
-		expect(gates).toHaveLength(1);
-		expect(gates[0]).toMatchObject({
-			project: store.name,
-			taskId: task.id,
-			worktree: expect.any(String),
-			mainPath: expect.any(String),
-			branch: "main",
-		});
+		// Another project's merge never dispatches ottr's file list: the gate is
+		// scoped to ROOT_GATE_PROJECT, and its file list would not match the
+		// other project's tree.
+		expect(gates).toHaveLength(0);
 		expect(pushes).toHaveLength(1);
 		expect((await store.getTask(task.id))?.stage).toBe("done");
-		expect(await logText(store, task.id)).toContain(
-			"- root test gate passed in the microVM as uid 0",
-		);
+		const log = await logText(store, task.id);
+		expect(log).not.toContain("root test gate");
 	});
 
 	test("a red root test gate parks the card and never pushes", async () => {
-		const store = await freshStore();
+		const store = await freshOttrStore();
 		const record = baseRecord();
 		const projects = new Map([[store.name, fakeProject(store)]]);
 		const loop = holdFollowUps(
@@ -2573,10 +2633,9 @@ describe("turn loop", () => {
 		expect(log).toContain("turnUid.test.ts > planted");
 	});
 
-	test("a merge gate without a VM runner logs the skip and pushes", async () => {
-		const store = await freshStore();
+	test("a merge gate without a VM runner parks the card: no silent path", async () => {
+		const store = await freshOttrStore();
 		const record = baseRecord();
-		const pushes: unknown[][] = [];
 		const projects = new Map([[store.name, fakeProject(store)]]);
 		const loop = holdFollowUps(
 			projects,
@@ -2603,13 +2662,13 @@ describe("turn loop", () => {
 						},
 					};
 				},
-				serverMergePush: async (...args: unknown[]) => {
-					pushes.push(args);
-					return { status: "pushed" as const, output: "" };
+				serverMergePush: async () => {
+					throw new Error("the push must not run past an unrun gate");
 				},
 				runRootTestGate: async () => ({
-					ok: true as const,
-					skipped: "no-runner" as const,
+					ok: false as const,
+					reason:
+						"OTTR_VM_RUNNER_URL is not set; set it and bring up the vm-runner compose service (--profile vm) to run sandbox jobs.",
 					totalMs: 0,
 					jobs: 0,
 				}),
@@ -2620,11 +2679,14 @@ describe("turn loop", () => {
 
 		await loop.runTurn(store.name, task.id);
 
-		expect(pushes).toHaveLength(1);
-		expect((await store.getTask(task.id))?.stage).toBe("done");
-		expect(await logText(store, task.id)).toContain(
-			"- root test gate skipped: no VM runner is configured",
-		);
+		// Fail closed: without the runner there is no uid-0 run, so the merge
+		// parks instead of pushing ungated.
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("OTTR_VM_RUNNER_URL is not set");
+		const log = await logText(store, task.id);
+		expect(log).toContain("! root test gate failed before the merge push");
 	});
 
 	test("merge turn done: pushSha pinned when origin tip equals local target tip", async () => {

@@ -38233,17 +38233,7 @@ describe("OTTR-1379: GET /api/state stays bounded under uptime-grown session dat
 		// and 2121 ms in the store config's dry run, OTTR-1423), so the bound
 		// scales there, 5x like the other scaled bounds, and keeps the fixed
 		// board bound for every other run (bd0b888c is the budget precedent).
-		// The build's file work is uid-neutral: the jam store's sessions dir is
-		// store-local, so the scan sees the same ~7.8k names and the same 20 grown
-		// transcripts for either uid. Under a root runner the whole suite runs, so
-		// this CPU-bound rebuild (the 340 MB of rescans the appends force, then JSON
-		// and gzip) shares the container with every root-gated fixture the turn-uid
-		// run skips — chown walks, second-uid spawns — and that contention, not the
-		// scan, crosses 2 s there. The root bound widens 4x; the turn-uid bound
-		// stays the board's 2 s goal.
-		expect(ms).toBeLessThan(
-			isStrykerTestRun() ? 10_000 : process.getuid?.() === 0 ? 8000 : 2000,
-		);
+		expect(ms).toBeLessThan(isStrykerTestRun() ? 10_000 : 2000);
 	}, 30_000);
 });
 

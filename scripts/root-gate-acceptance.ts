@@ -9,7 +9,10 @@
 //   bun scripts/root-gate-acceptance.ts --repo /path/to/checkout --branch ott/...
 //   bun scripts/root-gate-acceptance.ts --image ottr-worker:local --build
 //
-// Exit 0 = every requested run matched its expectation.
+// Exit 0 = every requested run matched its expectation. The plant proof is
+// exact: the red run must name the planted test in its output — any other
+// failure (an install error, an unrelated flake) fails the script, because a
+// red exit alone cannot tell a planted failure from a broken one.
 
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -53,7 +56,10 @@ if (
 
 // The gate's production environment has no database and no provider tokens, so
 // the container env stays empty: the run matches the board's server-side gate.
-function dockerRun(clone: string, command: string): number {
+function dockerRun(
+	clone: string,
+	command: string,
+): { code: number; output: string } {
 	const r = spawnSync(
 		"docker",
 		[
@@ -71,10 +77,14 @@ function dockerRun(clone: string, command: string): number {
 			"-c",
 			command,
 		],
-		{ stdio: "inherit", timeout: 45 * 60 * 1000 },
+		{ encoding: "utf8", timeout: 45 * 60 * 1000 },
 	);
 	if (r.error !== undefined) fail(`docker run failed: ${String(r.error)}`);
-	return r.status ?? 1;
+	const output = `${r.stdout ?? ""}${r.stderr ?? ""}`;
+	// The suite's own progress lines stay visible; the tail carries the verdicts.
+	const lines = output.split("\n");
+	console.log(lines.slice(-12).join("\n"));
+	return { code: r.status ?? 1, output };
 }
 
 if (build) {
@@ -101,8 +111,8 @@ try {
 	const clone = join(cloneRoot, "src");
 
 	console.log(`# suite run as uid 0 in ${image}`);
-	const code = dockerRun(clone, INSTALL_AND_TEST);
-	if (code !== 0) fail(`the uid-0 suite run exited ${code}`);
+	const suite = dockerRun(clone, INSTALL_AND_TEST);
+	if (suite.code !== 0) fail(`the uid-0 suite run exited ${suite.code}`);
 	console.log("PASS the uid-0 suite run is green");
 
 	if (plant) {
@@ -110,6 +120,7 @@ try {
 		// only under uid 0, so the red result proves the gate runs the gated
 		// tests — the exact gap this card closes.
 		const plantPath = join(clone, "planted-root-only.test.ts");
+		const plantName = "planted root-only failure";
 		writeFileSync(
 			plantPath,
 			[
@@ -125,8 +136,15 @@ try {
 		try {
 			console.log("# planted root-only failure must turn the run red");
 			const red = dockerRun(clone, INSTALL_AND_TEST);
-			if (red === 0)
+			// A red exit alone proves nothing: an install error or an unrelated
+			// flake is also red. The proof is the plant's own name in the run's
+			// failure output.
+			if (red.code === 0)
 				fail("the planted root-only failure did not turn the run red");
+			if (!red.output.includes(plantName))
+				fail(
+					`the red run's output does not name the planted failure (${plantName}); it may be an unrelated failure`,
+				);
 			console.log("PASS the planted root-only failure turns the run red");
 		} finally {
 			// Remove only what this script created.
@@ -134,7 +152,8 @@ try {
 		}
 		console.log("# the run is green again without the plant");
 		const green = dockerRun(clone, INSTALL_AND_TEST);
-		if (green !== 0) fail(`the run after removing the plant exited ${green}`);
+		if (green.code !== 0)
+			fail(`the run after removing the plant exited ${green.code}`);
 		console.log("PASS the run is green again without the plant");
 	}
 } finally {

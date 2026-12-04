@@ -1,16 +1,31 @@
 // The root test gate (docs/specs/root-only-test-gate.md): the board's merge
-// push runs the repo's root-only test files as a guest-root job in the
-// disposable microVM validation runner before it fast-forwards and pushes, so
-// a new root-only failure is red before the merge and the uid-0 evidence is
-// produced, not promised. The VM is the containment: it mounts only the packed
-// checkout, the scratch and the result drive, and the guest agent writes the
-// result after the job exits, so the job cannot forge it.
+// push for this project dispatches the root-only test files as guest-root jobs
+// in the disposable microVM validation runner before it fast-forwards and
+// pushes, so a new root-only failure is red before the merge and the uid-0
+// evidence is produced, not promised.
 //
-// The gate never requires the card worktree: a merge agent may remove it
-// before it reports, so the second pack candidate archives the task branch
-// from the main repo's object store, the same fallback the push itself takes.
+// Fail-safe shape: the gate has no silent path. A missing runner, a missing
+// card worktree, a pack failure, a runner error, a failed guest control, a
+// guest without the root marker, a timeout, and a red exit all fail the gate,
+// and a red gate parks the card before anything is fast-forwarded or pushed.
+//
+// The archive is sealed: `git archive` runs through openGitStub's stub gitdir
+// (no repo config, no info/attributes), so a planted filter driver in the
+// worker-writable .git/config cannot execute at pack time, like the sync
+// gate's extractSnapshot.
+//
+// Only this project's merges run the gate: the file list and the guest bake
+// are this repo's. Other projects' merges keep their own flow
+// (docs/specs/root-only-test-gate.md, cross-project scope).
 
+import { childDatabaseEnv } from "./childEnv.ts";
 import { type ProcSpawn, runSandboxJob } from "./sandboxRun.ts";
+import type { GitStub } from "./worktree.ts";
+import { GIT_CONFIG_PINS, openGitStub } from "./worktree.ts";
+
+/** The only project whose merges run the gate: the repo the gate's file list
+ *  and the guest bake belong to. */
+export const ROOT_GATE_PROJECT = "ottr";
 
 /** The uid-fixture test files the gate runs in the VM's first job. */
 export const ROOT_GATE_FILES = [
@@ -24,7 +39,7 @@ export const ROOT_GATE_FILES = [
 	"src/turnUid.test.ts",
 ] as const;
 
-/** The heavier root-gated files, as a second job: the guest cap is 600 s per
+/** The heavier fully-gated files, as a second job: the guest cap is 600 s per
  *  job, and one file here can spend minutes on the single guest vCPU. */
 export const ROOT_GATE_HEAVY_FILES = [
 	"src/release.test.ts",
@@ -32,15 +47,20 @@ export const ROOT_GATE_HEAVY_FILES = [
 	"src/worktree.test.ts",
 ] as const;
 
+/** Name-filtered jobs: whole files too large for the guest cap, run with bun
+ *  test's -t filter over the root-gated tests only, so a regression in them
+ *  still reaches the gate (the OTTR-1353 recovery fixture). */
+export const ROOT_GATE_FILTERED = [
+	{ file: "src/turn.test.ts", filter: "under a root runner" },
+] as const;
+
 /** Files whose root behavior the VM gate does not cover, with the reason the
  *  drift check (scripts/check-root-test-list.ts) accepts them. */
 export const ROOT_GATE_EXCLUDED: Record<string, string> = {
 	"src/app.test.ts":
-		"root-sensitive by contention only (the OTTR-1379 bound); the turn-uid gates cover it",
+		"root-sensitive by contention only (the OTTR-1379 bound): the rebuild perf under root runs is card OTTR-1442; the turn-uid gates cover it meanwhile",
 	"src/server.sweepSeen.test.ts":
 		"root-sensitive board boot paths; the turn-uid gates cover it",
-	"src/turn.test.ts":
-		"the whole file exceeds the guest's 600 s job cap; its OTTR-1353 root fixture runs in the merge recovery's own tests",
 	"src/mergeTurnUid.test.ts":
 		"runs the root branches by mocking process.getuid, so it executes under every uid already",
 	"src/apt.test.ts":
@@ -53,17 +73,23 @@ export const ROOT_GATE_EXCLUDED: Record<string, string> = {
 		"uid-conditional fixture modes only; the file passes under every uid",
 	"src/turnHomeProbe.test.ts":
 		"getuid rides a probe payload field; the file gates no test on it",
+	"scripts/check-root-test-list.test.ts":
+		"the drift check's own fixture text names the markers it scans for",
 };
 
-const GATE_IDENTITY = [
+/** The guest prelude: the job home the guest bake ships (/home/job) may be
+ *  absent in an older bake, and the fixtures need a git identity — the guest
+ *  env allowlist carries no identity. */
+const GATE_PRELUDE = [
+	"mkdir -p /home/job",
 	"git config --global user.name Ottr",
 	"git config --global user.email root-gate@ottr.invalid",
 ].join(" && ");
 
-const gateArgv = (files: readonly string[]): string[] => [
+const gateArgv = (bunArgs: readonly string[]): string[] => [
 	"sh",
 	"-c",
-	`${GATE_IDENTITY} && bun test --timeout 60000 ${files.join(" ")}`,
+	`${GATE_PRELUDE} && bun test --timeout 60000 ${bunArgs.join(" ")}`,
 ];
 
 export interface RootGateRequest {
@@ -71,14 +97,20 @@ export interface RootGateRequest {
 	project: string;
 	/** The calling card, for the runner's System view naming. */
 	taskId?: string;
-	/** The card worktree; may be gone (a merge agent may remove it). */
+	/** The card worktree, whose committed HEAD the gate packs. A merge agent
+	 *  that removed it fails the gate closed: there is no tree whose
+	 *  dependencies provably match the archived code (the push itself stays
+	 *  worktree-optional; only the gate needs the tree). */
 	worktree: string;
-	/** The main checkout, whose object store holds the task branch. */
-	mainPath: string;
-	/** The target's branch name, e.g. "main" for origin/main. */
-	branch: string;
-	/** Test seams, handed to every runSandboxJob call. */
+	/** Test seams: the plain spawn the tar append uses, the sealed-git spawn,
+	 *  the stub factory, the runner fetch, the env, the id and data roots. */
 	spawnImpl?: ProcSpawn;
+	gitSpawn?: (argv: string[]) => Promise<{
+		code: number;
+		stdout: Uint8Array;
+		stderr: string;
+	}>;
+	gitStubFactory?: typeof openGitStub;
 	fetchImpl?: typeof fetch;
 	env?: NodeJS.ProcessEnv;
 	idFactory?: () => string;
@@ -86,38 +118,112 @@ export interface RootGateRequest {
 }
 
 export type RootGateResult =
-	| {
-			ok: true;
-			/** "no-runner" when no VM runner is configured: nothing ran, and the
-			 *  card log says so — never a silent pass that looks like a gate run. */
-			skipped: "no-runner" | null;
-			totalMs: number;
-			jobs: number;
-	  }
+	| { ok: true; totalMs: number; jobs: number }
 	| {
 			ok: false;
 			reason: string;
+			/** The failing job's captured test output (its tails). */
 			output?: string;
 			totalMs: number;
 			jobs: number;
 	  };
 
-interface PackCandidate {
-	checkout: string;
-	ref: string;
+/** Builds the gate's spawn pair: every `git archive` goes through the sealed
+ *  stub gitdir, the tar append and everything else through the plain spawn. */
+async function gateSpawns(
+	o: RootGateRequest,
+): Promise<{ packSpawn: ProcSpawn; failed: string | null }> {
+	let stub: GitStub | null = null;
+	let stubFailure: string | null = null;
+	try {
+		const opened = await (o.gitStubFactory ?? openGitStub)(o.worktree, false);
+		if ("run" in opened) stub = opened;
+		else stubFailure = opened.stderr.trim();
+	} catch (err) {
+		stubFailure = err instanceof Error ? err.message : String(err);
+	}
+	if (stub === null)
+		return {
+			packSpawn: async () => ({
+				code: 1,
+				stdout: new Uint8Array(),
+				stderr: "",
+			}),
+			failed:
+				stubFailure ??
+				"the sealed archive could not be prepared for an unknown reason",
+		};
+	const plainSpawn: ProcSpawn =
+		o.spawnImpl ??
+		(async (argv) => {
+			const proc = Bun.spawn(argv, {
+				env: childDatabaseEnv(),
+				stdin: "ignore",
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [stdout, stderr] = await Promise.all([
+				new Response(proc.stdout).arrayBuffer(),
+				new Response(proc.stderr).text(),
+			]);
+			return {
+				code: await proc.exited,
+				stdout: new Uint8Array(stdout),
+				stderr,
+			};
+		});
+	const gitSpawn =
+		o.gitSpawn ??
+		(async (argv: string[]) => {
+			const proc = Bun.spawn(argv, {
+				cwd: o.worktree,
+				env: {
+					...childDatabaseEnv(),
+					GIT_DIR: stub.dir,
+					GIT_OBJECT_DIRECTORY: stub.objectsDir,
+					GIT_NO_LAZY_FETCH: "1",
+				},
+				stdin: "ignore",
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [stdout, stderr] = await Promise.all([
+				new Response(proc.stdout).arrayBuffer(),
+				new Response(proc.stderr).text(),
+			]);
+			return {
+				code: await proc.exited,
+				stdout: new Uint8Array(stdout),
+				stderr,
+			};
+		});
+	const packSpawn: ProcSpawn = async (argv) => {
+		// runSandboxJob's archive call: ["git", "-C", checkout, "archive", "--", ref].
+		if (argv[0] === "git" && argv[3] === "archive") {
+			const ref = argv[5] ?? "HEAD";
+			return gitSpawn([
+				"git",
+				...stub.pins,
+				...GIT_CONFIG_PINS,
+				"archive",
+				"--",
+				ref,
+			]);
+		}
+		return plainSpawn(argv);
+	};
+	return { packSpawn, failed: null };
 }
 
-/** One validation job over one file group, falling back from the card worktree
- *  to the main repo's branch ref when the worktree is gone. A pack failure
- *  falls through to the next candidate; a job result — pass or fail — does not. */
-async function runGroup(
-	files: readonly string[],
+/** One validation job over one group's argv, with every failure named. */
+async function runJob(
+	argv: string[],
 	o: RootGateRequest,
+	packSpawn: ProcSpawn,
 	startedAt: number,
 	jobs: number,
 ): Promise<
 	| { kind: "pass"; totalMs: number; jobs: number }
-	| { kind: "skip-no-runner"; totalMs: number; jobs: number }
 	| {
 			kind: "fail";
 			reason: string;
@@ -126,114 +232,94 @@ async function runGroup(
 			jobs: number;
 	  }
 > {
-	const candidates: PackCandidate[] = [
-		{ checkout: o.worktree, ref: "HEAD" },
-		{ checkout: o.mainPath, ref: `refs/heads/${o.branch}` },
-	];
-	let lastError = "no pack candidate ran";
-	for (const candidate of candidates) {
-		const r = await runSandboxJob({
-			project: o.project,
-			taskId: o.taskId,
-			argv: gateArgv(files),
-			cwd: "/target",
-			asRoot: true,
-			checkout: candidate.checkout,
-			ref: candidate.ref,
-			spawnImpl: o.spawnImpl,
-			fetchImpl: o.fetchImpl,
-			env: o.env,
-			idFactory: o.idFactory,
-			dataRoot: o.dataRoot,
-		});
-		if (!r.ok) {
-			lastError = r.error;
-			// Only a pack failure may fall through to the main repo's branch:
-			// a red or absent-runner answer is the gate's verdict, not a
-			// reason to look for a friendlier tree.
-			if (r.error.startsWith("git archive failed")) continue;
-			if (r.error.includes("OTTR_VM_RUNNER_URL is not set"))
-				return {
-					kind: "skip-no-runner",
-					totalMs: Date.now() - startedAt,
-					jobs,
-				};
-			return {
-				kind: "fail",
-				reason: r.error,
-				totalMs: Date.now() - startedAt,
-				jobs,
-			};
-		}
-		const v = r.result;
-		const totalMs = Date.now() - startedAt;
-		if (v.missingControl !== null || (v.selfCheck !== null && !v.selfCheck.ok))
-			return {
-				kind: "fail",
-				reason: `the guest's controls failed${
-					v.missingControl !== null ? ` (${v.missingControl})` : ""
-				}`,
-				output: v.job?.stderrTail,
-				totalMs,
-				jobs: jobs + 1,
-			};
-		if (v.job === null)
-			return {
-				kind: "fail",
-				reason: "the guest never ran the job",
-				totalMs,
-				jobs: jobs + 1,
-			};
-		if (v.job.asRoot !== true)
-			return {
-				kind: "fail",
-				reason:
-					"the runner or guest predates root jobs; the run is not uid-0 evidence",
-				output: v.job.stderrTail,
-				totalMs,
-				jobs: jobs + 1,
-			};
-		if (v.job.timedOut)
-			return {
-				kind: "fail",
-				reason: "the job timed out at the guest's 600 s cap",
-				output: v.job.stderrTail,
-				totalMs,
-				jobs: jobs + 1,
-			};
-		if (v.job.exitCode !== 0)
-			return {
-				kind: "fail",
-				reason: `bun test exited ${v.job.exitCode}`,
-				output: `${v.job.stdoutTail}${v.job.stderrTail}`.trim() || undefined,
-				totalMs,
-				jobs: jobs + 1,
-			};
-		return { kind: "pass", totalMs, jobs: jobs + 1 };
-	}
-	return {
-		kind: "fail",
-		reason: lastError,
-		totalMs: Date.now() - startedAt,
-		jobs,
-	};
+	const r = await runSandboxJob({
+		project: o.project,
+		taskId: o.taskId,
+		argv,
+		cwd: "/target",
+		asRoot: true,
+		checkout: o.worktree,
+		ref: "HEAD",
+		spawnImpl: packSpawn,
+		fetchImpl: o.fetchImpl,
+		env: o.env,
+		idFactory: o.idFactory,
+		dataRoot: o.dataRoot,
+		cleanupDir: true,
+	});
+	const totalMs = Date.now() - startedAt;
+	if (!r.ok) return { kind: "fail", reason: r.error, totalMs, jobs };
+	const v = r.result;
+	if (v.missingControl !== null || (v.selfCheck !== null && !v.selfCheck.ok))
+		return {
+			kind: "fail",
+			reason: `the guest's controls failed${
+				v.missingControl !== null ? ` (${v.missingControl})` : ""
+			}`,
+			output: v.job?.stderrTail,
+			totalMs,
+			jobs: jobs + 1,
+		};
+	if (v.job === null)
+		return {
+			kind: "fail",
+			reason: "the guest never ran the job",
+			totalMs,
+			jobs: jobs + 1,
+		};
+	if (v.job.asRoot !== true)
+		return {
+			kind: "fail",
+			reason:
+				"the runner or guest predates root jobs; the run is not uid-0 evidence",
+			output: v.job.stderrTail,
+			totalMs,
+			jobs: jobs + 1,
+		};
+	if (v.job.timedOut)
+		return {
+			kind: "fail",
+			reason: "the job timed out at the guest's 600 s cap",
+			output: v.job.stderrTail,
+			totalMs,
+			jobs: jobs + 1,
+		};
+	if (v.job.exitCode !== 0)
+		return {
+			kind: "fail",
+			reason: `bun test exited ${v.job.exitCode}`,
+			output: `${v.job.stdoutTail}${v.job.stderrTail}`.trim() || undefined,
+			totalMs,
+			jobs: jobs + 1,
+		};
+	return { kind: "pass", totalMs, jobs: jobs + 1 };
 }
 
-/** Runs the gate: one VM job per file group, every job as guest uid 0. The
- *  first group's no-runner answer skips the whole gate — the runner's
- *  configuration does not change between jobs. */
+/** Runs the gate: one guest-root VM job per group over the card worktree's
+ *  committed HEAD, every failure named. */
 export async function runRootTestGate(
 	o: RootGateRequest,
 ): Promise<RootGateResult> {
 	const startedAt = Date.now();
+	const { packSpawn, failed } = await gateSpawns(o);
+	if (failed !== null)
+		return {
+			ok: false,
+			reason: failed,
+			totalMs: Date.now() - startedAt,
+			jobs: 0,
+		};
+	const jobArgvs = [
+		gateArgv(ROOT_GATE_FILES),
+		gateArgv(ROOT_GATE_HEAVY_FILES),
+		...ROOT_GATE_FILTERED.map((j) =>
+			gateArgv([j.file, "-t", JSON.stringify(j.filter)]),
+		),
+	];
 	let jobs = 0;
-	let totalMs = 0;
-	for (const group of [ROOT_GATE_FILES, ROOT_GATE_HEAVY_FILES]) {
-		const r = await runGroup(group, o, startedAt, jobs);
+	for (const argv of jobArgvs) {
+		const r = await runJob(argv, o, packSpawn, startedAt, jobs);
 		jobs = r.jobs;
-		totalMs = Math.max(totalMs, r.totalMs);
-		if (r.kind === "skip-no-runner")
-			return { ok: true, skipped: "no-runner", totalMs: r.totalMs, jobs };
 		if (r.kind === "fail")
 			return {
 				ok: false,
@@ -243,5 +329,5 @@ export async function runRootTestGate(
 				jobs,
 			};
 	}
-	return { ok: true, skipped: null, totalMs, jobs };
+	return { ok: true, totalMs: Date.now() - startedAt, jobs };
 }

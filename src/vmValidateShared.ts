@@ -191,4 +191,5 @@ export const MISSING_CONTROL = {
 	scratch: "scratch-only writes",
 	promotion: "artifact promotion guard",
 	limits: "resource limits",
+	rootJobCgroup: "the root job's read-only cgroup view",
 } as const;

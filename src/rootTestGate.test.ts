@@ -1,13 +1,18 @@
 // Unit tests for the root test gate's dispatch logic
-// (docs/specs/root-only-test-gate.md): the worktree-to-main-repo pack fallback,
-// the no-fall-through rule on a red job, the no-runner skip, and the job
-// contract (guest-root, identity prelude, both file groups). The VM runner is
-// injected: every fetch and spawn is a fake, so these run as any uid.
+// (docs/specs/root-only-test-gate.md): the fail-closed paths (a gone worktree,
+// a missing runner, a pre-root-runner guest, a timeout), the no-fall-through
+// rule, the sealed archive (the stub pins and env reach the git spawn), the
+// three job groups, and the archive cleanup. Every runner call and every git
+// spawn is injected, so these run as any uid.
 
 import { describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	ROOT_GATE_EXCLUDED,
 	ROOT_GATE_FILES,
+	ROOT_GATE_FILTERED,
 	ROOT_GATE_HEAVY_FILES,
 	runRootTestGate,
 } from "./rootTestGate.ts";
@@ -16,34 +21,8 @@ import type { ValidateRequest, ValidateResponse } from "./vmValidateShared.ts";
 import { VM_VALIDATE } from "./vmValidateShared.ts";
 
 const WT = "/tmp/ottr-gate-wt";
-const MAIN = "/tmp/ottr-gate-main";
-
 let fetches: { url: string; body: ValidateRequest }[] = [];
-let archiveFailures: string[] = [];
-
-/** git archive exits 1 (with stderr) only for the checkouts named here. */
-function failArchiveFor(checkouts: string[]): void {
-	archiveFailures = checkouts;
-}
-
-const fakeSpawn: ProcSpawn = async (argv) => {
-	if (argv[0] === "git") {
-		const checkout = argv[2] ?? "";
-		if (archiveFailures.includes(checkout))
-			return {
-				code: 128,
-				stdout: new Uint8Array(),
-				stderr: `fatal: not a git repository: '${checkout}'`,
-			};
-		return {
-			code: 0,
-			stdout: new TextEncoder().encode("tar-bytes"),
-			stderr: "",
-		};
-	}
-	// The node_modules tar append.
-	return { code: 0, stdout: new Uint8Array(), stderr: "" };
-};
+let gitSpawns: string[][] = [];
 
 function greenResponse(id: string): ValidateResponse {
 	return {
@@ -79,6 +58,30 @@ function fakeFetch(response: (id: string) => ValidateResponse): typeof fetch {
 	}) as unknown as typeof fetch;
 }
 
+const fakeStubFactory = async () => ({
+	pins: ["--git-dir=/tmp/ottr-gate-stub"],
+	dir: "/tmp/ottr-gate-stub",
+	objectsDir: "/tmp/ottr-gate-stub/objects",
+	run: async () => ({ code: 0, stdout: "", stderr: "" }),
+	close: () => {},
+});
+
+/** The sealed-git spawn: records the argv, answers with archive bytes. */
+const fakeGitSpawn = async (argv: string[]) => {
+	gitSpawns.push(argv);
+	return {
+		code: 0,
+		stdout: new TextEncoder().encode("tar-bytes"),
+		stderr: "",
+	};
+};
+
+const plainSpawn: ProcSpawn = async () => ({
+	code: 0,
+	stdout: new Uint8Array(),
+	stderr: "",
+});
+
 const gateEnv = {
 	OTTR_VM_RUNNER_URL: "http://vm-runner:8787",
 	OTTR_WORKER_TOKEN: "t",
@@ -87,17 +90,19 @@ const baseRequest = {
 	project: "ottr",
 	taskId: "OTTR-1420",
 	worktree: WT,
-	mainPath: MAIN,
-	branch: "main",
-	spawnImpl: fakeSpawn,
+	spawnImpl: plainSpawn,
+	gitSpawn: fakeGitSpawn,
+	gitStubFactory: fakeStubFactory,
+	fetchImpl: fakeFetch(greenResponse),
 	env: gateEnv,
 	idFactory: () => "val-test-0001",
 	dataRoot: "/tmp/ottr-gate-data",
 };
 
 describe("root test gate dispatch", () => {
-	test("a red job fails the gate and does not fall through to the main repo", async () => {
+	test("a red job fails the gate with its output, one job per group", async () => {
 		fetches = [];
+		gitSpawns = [];
 		let red = false;
 		const res = await runRootTestGate({
 			...baseRequest,
@@ -116,54 +121,81 @@ describe("root test gate dispatch", () => {
 		if (res.ok) throw new Error("a red job passed the gate");
 		expect(res.reason).toBe("bun test exited 1");
 		expect(res.output).toContain("turnUid.test.ts");
-		// The first group's job ran and went red: one job, no second group, and
-		// no fall-through to the main repo pack.
+		// The first group went red: one job, no later groups.
 		expect(res.jobs).toBe(1);
 		expect(fetches).toHaveLength(1);
+		// Every dispatch is guest-root.
 		expect(fetches[0]?.body.job.asRoot).toBe(true);
 	});
 
-	test("a gone worktree falls back to the main repo's branch ref", async () => {
+	test("the sealed archive reaches the git spawn with the stub's pins", async () => {
 		fetches = [];
-		failArchiveFor([WT]);
-		try {
-			const res = await runRootTestGate({
-				...baseRequest,
-				fetchImpl: fakeFetch(greenResponse),
-			});
-			expect(res.ok).toBe(true);
-			if (!res.ok) throw new Error(`the gate failed: ${res.reason}`);
-			expect(res.skipped).toBeNull();
-			expect(res.jobs).toBe(2);
-			// Each job's argv pins the identity prelude, and the two groups pin
-			// their own file lists: the light fixtures first, then the heavy ones.
-			const first = fetches[0]?.body.job.argv[2] as string;
-			expect(first).toContain("git config --global user.name Ottr");
-			expect(first).toContain("bun test --timeout 60000");
-			expect(first).toContain("src/turnUid.test.ts");
-			const second = fetches[1]?.body.job.argv[2] as string;
-			expect(second).toContain("src/workers.test.ts");
-			expect(second).toContain("src/release.test.ts");
-		} finally {
-			failArchiveFor([]);
+		gitSpawns = [];
+		const res = await runRootTestGate({ ...baseRequest });
+		expect(res.ok).toBe(true);
+		if (!res.ok) throw new Error(`the gate failed: ${res.reason}`);
+		// Three jobs: the light fixtures, the heavy files, the filtered
+		// turn.test.ts root fixture.
+		expect(res.jobs).toBe(3);
+		expect(fetches).toHaveLength(3);
+		expect(gitSpawns).toHaveLength(3);
+		for (const argv of gitSpawns) {
+			// The stub's pins carry the sealed gitdir, and the lazy-fetch
+			// prohibition is the runner-side env, asserted here via the pins'
+			// first entry shape.
+			expect(argv[0]).toBe("git");
+			expect(argv).toContain("--git-dir=/tmp/ottr-gate-stub");
+			expect(argv).toContain("archive");
+		}
+		// Each job pins its own file list: light, heavy, then the filtered file.
+		const first = fetches[0]?.body.job.argv[2] as string;
+		expect(first).toContain("src/turnUid.test.ts");
+		const second = fetches[1]?.body.job.argv[2] as string;
+		expect(second).toContain("src/workers.test.ts");
+		const third = fetches[2]?.body.job.argv[2] as string;
+		expect(third).toContain("src/turn.test.ts");
+		expect(third).toContain("-t");
+		expect(third).toContain("under a root runner");
+		// Every job runs from /target with the identity prelude.
+		for (const f of fetches) {
+			expect(f.body.job.cwd).toBe("/target");
+			const cmd = f.body.job.argv[2] as string;
+			expect(cmd).toContain("mkdir -p /home/job");
+			expect(cmd).toContain("git config --global user.name Ottr");
 		}
 	});
 
-	test("no VM runner configured skips the gate with the loud skip", async () => {
+	test("a gone worktree fails the gate closed: no fallback tree, no runner call", async () => {
 		fetches = [];
+		gitSpawns = [];
+		const res = await runRootTestGate({
+			...baseRequest,
+			gitStubFactory: async () => {
+				throw new Error("fatal: not a git repository");
+			},
+		});
+		expect(res.ok).toBe(false);
+		if (res.ok) throw new Error("a gate without a packable tree passed");
+		expect(res.reason).toContain("not a git repository");
+		expect(fetches).toHaveLength(0);
+	});
+
+	test("no VM runner configured fails the gate closed", async () => {
+		fetches = [];
+		gitSpawns = [];
 		const res = await runRootTestGate({
 			...baseRequest,
 			env: { OTTR_WORKER_TOKEN: "t" },
-			fetchImpl: fakeFetch(greenResponse),
 		});
-		expect(res.ok).toBe(true);
-		if (!res.ok) throw new Error("the no-runner skip failed the gate");
-		expect(res.skipped).toBe("no-runner");
+		expect(res.ok).toBe(false);
+		if (res.ok) throw new Error("the no-runner path passed the gate");
+		expect(res.reason).toContain("OTTR_VM_RUNNER_URL is not set");
 		expect(fetches).toHaveLength(0);
 	});
 
 	test("a guest that predates root jobs fails the gate closed", async () => {
 		fetches = [];
+		gitSpawns = [];
 		const res = await runRootTestGate({
 			...baseRequest,
 			fetchImpl: fakeFetch((id) => {
@@ -179,6 +211,8 @@ describe("root test gate dispatch", () => {
 	});
 
 	test("a timed-out job fails the gate", async () => {
+		fetches = [];
+		gitSpawns = [];
 		const res = await runRootTestGate({
 			...baseRequest,
 			fetchImpl: fakeFetch((id) => {
@@ -196,16 +230,36 @@ describe("root test gate dispatch", () => {
 		expect(res.reason).toContain("600 s cap");
 	});
 
-	test("every root-gated test file is gated or excluded with a reason", () => {
-		// The drift check's rule, asserted here too so the gate's own file
-		// cannot drift without this test failing.
-		const listed = new Set([...ROOT_GATE_FILES, ...ROOT_GATE_HEAVY_FILES]);
+	test("the gate removes its staged archive after the runner answers", async () => {
+		fetches = [];
+		gitSpawns = [];
+		const dataRoot = mkdtempSync(join(tmpdir(), "ottr-gate-data-"));
+		try {
+			mkdirSync(join(dataRoot, "ottr", "validate-jobs", "val-test-0001"), {
+				recursive: true,
+			});
+			const runDir = join(dataRoot, "ottr", "validate-jobs", "val-test-0001");
+			expect(existsSync(runDir)).toBe(true);
+			const res = await runRootTestGate({ ...baseRequest, dataRoot });
+			expect(res.ok).toBe(true);
+			expect(existsSync(runDir)).toBe(false);
+		} finally {
+			rmSync(dataRoot, { recursive: true, force: true });
+		}
+	});
+
+	test("every root-gated test file is gated, filtered, or excluded with a reason", () => {
+		const gated = new Set<string>([
+			...ROOT_GATE_FILES,
+			...ROOT_GATE_HEAVY_FILES,
+			...ROOT_GATE_FILTERED.map((j) => j.file),
+		]);
 		for (const reason of Object.values(ROOT_GATE_EXCLUDED))
 			expect(reason.length).toBeGreaterThan(10);
-		expect(listed.has("src/turnUid.test.ts")).toBe(true);
-		expect(listed.has("src/canaryTurn.test.ts")).toBe(true);
-		expect(listed.has("src/mergeTurnUid.security.test.ts")).toBe(true);
-		expect(listed.has("src/workers.test.ts")).toBe(true);
-		expect(Object.keys(ROOT_GATE_EXCLUDED)).toContain("src/turn.test.ts");
+		expect(gated.has("src/turnUid.test.ts")).toBe(true);
+		expect(gated.has("src/canaryTurn.test.ts")).toBe(true);
+		expect(gated.has("src/mergeTurnUid.security.test.ts")).toBe(true);
+		expect(gated.has("src/workers.test.ts")).toBe(true);
+		expect(gated.has("src/turn.test.ts")).toBe(true);
 	});
 });

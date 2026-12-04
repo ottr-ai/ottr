@@ -1,11 +1,12 @@
 # Root-only test gate
 
-Status: revised (OTTR-1420, pre-merge check send-back 2). The first revision ran
-the gate as a server-side merge-push step; the check rejected it on the
-privilege boundary. The second revision delegated the run to CI and a host
-script; the check rejected the delegation as promised evidence with no
-pre-merge gate. This revision makes the board produce the run itself, before
-the merge, inside the disposable microVM runner.
+Status: revised (OTTR-1420, pre-merge check send-back 3). Three revisions:
+the first ran the gate inside the server container (rejected on the R5-1
+privilege boundary); the second delegated the run to CI and a host script
+(rejected as promised evidence with no pre-merge gate); the third dispatched
+guest-root VM jobs but left fail-open paths, an unsealed archive, a
+cross-project scope, and untrusted result evidence (this revision replaces
+it).
 
 ## Problem
 
@@ -18,101 +19,105 @@ as a turn uid.
 
 ## The shared premise, and why it was replaced
 
-Both earlier revisions shared one premise: this work container cannot execute
-as uid 0, so the uid-0 run must be delegated to an environment the turn cannot
-reach (a host script, CI on push), and its evidence can be promised in the
-report. The check disproved that premise twice: a promised run produces no
-evidence (blocker "incomplete-root-acceptance", repeated), and a post-push CI
-run does not gate a direct-push merge (blocker "post-merge-gate"). The
-premise's container claim is true — sudo, docker, user namespaces (seccomp:
-`unshare -Ur` → Operation not permitted), setuid `su`, and the sandbox route
-for work runs are all closed here — but the conclusion does not follow: the
-board itself can produce the run, because the microVM runner this deployment
-runs already executes caller-shaped jobs inside a disposable Firecracker VM.
+The revisions shared one premise: the board-side VM dispatch is the
+containment and the enforcement, so its edges may fail open (a missing runner,
+a removed worktree, other projects) and its result may be taken at face value,
+and coverage exclusions with reasons are enough. Send-back 3 disproved every
+leg: a no-runner skip is a merge with no uid-0 run; the worktree fallback
+tested the destination branch with mismatched dependencies; the guest-root
+job could forge the result device and raise its own process cap; the global
+hook applied ottr's file list to every project; the deployed server (built
+from the image) runs none of this code until the merged main deploys; and a
+coverage exclusion left the OTTR-1353 root fixture outside the gate.
 
-## Decision
+The replaced design keeps the one sound leg — the disposable Firecracker VM is
+the containment for worktree code that must run as uid 0 — and makes
+everything around it fail-safe:
 
-### 1. Fixes
+- **Fail closed, everywhere.** A missing runner, a missing card worktree, a
+  pack failure, a runner error, a failed guest control, a guest without the
+  root marker, a timeout, and a red exit all park the card at
+  merging/needs_you with the reason on the card log. Nothing is
+  fast-forwarded or pushed. There is no skip branch.
+- **Produced, not promised.** The gate runs at the settle of an `integrated`
+  merge report of this project (`ROOT_GATE_PROJECT = "ottr"` in
+  `src/rootTestGate.ts`), before the fast-forward and push
+  (`serverPush`, `src/turn.ts`). The running board cannot gate its own merge
+  with code that is not deployed; the gate activates when the merged main
+  deploys (the image update flow), and until then CI's root job and the host
+  script remain the only uid-0 runners. A merge of a board that predates this
+  code is ungated — named here as the deployment boundary, not hidden.
+- **Sealed pack.** `git archive` runs through `openGitStub`'s stub gitdir
+  (no repo config, no info/attributes), like the sync gate's snapshot, so a
+  planted filter driver in the worker-writable `.git/config` cannot execute
+  at pack time. The node_modules append reads the same worktree the HEAD
+  archive came from, so the dependencies match the archived code — there is
+  no other pack candidate to fall back to, and a merge agent that removed the
+  worktree fails the gate closed instead of testing a wrong tree.
+- **Guest-root containment.** The root job keeps uid 0 (its fixtures chown
+  and spawn second uids) but its view of its own cgroup is mounted read-only
+  (`unshare -m` + ro bind inside the wrapper), so it cannot raise `pids.max`
+  or leave the process cap; the agent kills the whole cgroup after the job
+  exits and before it composes the result, so no setsid'd writer can race the
+  result drive; and a new self-check proves both, through the same as-root
+  wrapper the job runs under. The result drive is only as trustworthy as that
+  boundary — the gate consumes the agent-recorded exit code and output tails,
+  which are written after the cgroup kill.
+- **Scope.** Only this project's merges dispatch the gate: the file list and
+  the guest bake belong to this repo. Another project's merge never runs it.
+- **Coverage.** The gate's three jobs cover the root-gated files: the
+  uid-fixture files, the heavier fully-gated files, and a name-filtered job
+  for `src/turn.test.ts`'s root fixture (`-t "under a root runner"`). The
+  drift check (`scripts/check-root-test-list.ts`, in `bun run check`) walks
+  `src/` and `scripts/` recursively and the repository root, and fails when a
+  file carrying a root-gated test (the `[requires uid 0]` marker, an
+  `isRoot`/uid-ternary/skipIf-on-uid gate) is neither gated, filtered, nor
+  excluded with a recorded reason.
+- **No retained archives.** The gate's dispatches remove their staged run
+  dirs (target tar and node_modules copy) once the runner answers, so merge
+  traffic does not grow /data without a bound.
 
-Every root-only failure gets a fix so the full suite is green as uid 0, and
-the turn-uid run stays green. A fix corrects the test's wrong uid assumption,
-in the style of commit `1ec2b856`: the assertion branches on
-`process.getuid?.() === 0`, the root branch states what root really does, and
-the turn-uid branch keeps its assertion. Product code changes only when the
-uid-0 run exposed a real product bug.
-
-### 2. The gate: the merge push dispatches a guest-root VM run
-
-At the settle of an `integrated` merge report, before the board's
-fast-forward and push (`serverPush`, `src/turn.ts`), the server dispatches the
-root test gate (`src/rootTestGate.ts`) through the validation runner
-(`runSandboxJob`, `src/sandboxRun.ts`):
-
-- The job runs `bun test --timeout 60000` over the gate's file list, as guest
-  uid 0, inside the disposable VM: one job for the uid-fixture files, one for
-  the heavier ones (the guest cap is 600 s per job).
-- The packed tree is the branch tip: `git archive HEAD` of the card worktree,
-  falling back to `git archive refs/heads/<branch>` in the main repo when the
-  merge agent removed the worktree — the same worktree-optional contract the
-  push itself honors. A red or non-root job result never falls through to the
-  other pack candidate; only a pack failure does.
-- The guest job is rooted by a new `asRoot` job flag: the guest wrapper skips
-  its `setpriv` drop and runs the job as the guest's uid 0. The containment
-  does not move: the VM mounts only the packed target, the scratch and the
-  result drive, the cgroup, time, output and file-size limits stay, and the
-  guest agent writes the result after the job exits, so the job cannot forge
-  it. The flag is composable only by the board's own code — a sandbox route
-  body carries no such field, so agent-requested validation jobs still run as
-  the job user (`nobody`), unchanged from the audited mode.
-- A red job parks the card at merging/needs_you with the capped failing
-  output in the card log; nothing is fast-forwarded or pushed. A job that
-  answers without the root marker (an older runner or guest) fails the gate
-  closed. When no VM runner is configured (`OTTR_VM_RUNNER_URL` unset), the
-  gate logs the skip loudly and the merge proceeds — today's behavior, named
-  in the log rather than silent.
-- The gate's file list is drift-guarded: `scripts/check-root-test-list.ts`
-  (in `bun run check`) fails when a test file carrying a root-gated test (the
-  `[requires uid 0]` marker, an `isRoot`/`getuid` gate) is neither in the
-  gate's lists nor excluded with a recorded reason.
-
-The CI `Root suite (uid 0)` job stays as a backstop: it runs the full suite as
-uid 0 in the worker image on every push, and the CI watch reopens the owning
-card on red. `scripts/root-gate-acceptance.ts` stays for the operator: the
-same suite as uid 0 in `ottr-worker:local` against a throwaway clone, with
-`--plant` proving a planted root-only failure turns the run red.
+The CI `Root suite (uid 0)` job stays as the post-push backstop;
+`scripts/root-gate-acceptance.ts` stays for the operator, and its plant proof
+now requires the planted test's own name in the red run's output — a red exit
+alone cannot tell a planted failure from a broken one.
 
 ## Boundaries and error cases
 
 - The gate child runs repository code as guest uid 0 inside Firecracker: no
   server credential, task store, agent-layer path, or host filesystem is
   reachable from the guest. The server process never executes worktree code.
-- A runner-unreachable error, an invalid result, a failed guest control, a
-  missing root marker, a timeout, and a red exit all fail the gate; only the
-  absent-runner configuration skips it, with a card-log line.
-- The gate serializes nothing by itself: the settle awaits one dispatch per
-  merge, bounded by the runner's job cap plus boot slack.
-- A runner or guest older than the server answers without the root marker, and
-  the gate fails closed on it. The stack deploys the server and the runner
-  from one image, so the window exists only for a partial manual restart.
-- The merge turn re-pushes after a red gate only through a new settle, which
-  re-runs the gate first.
+- The gate needs the card worktree: its committed HEAD is the tested tree, and
+  its node_modules are the only dependencies that provably match it. A merge
+  agent that removed the worktree parks the card with the reason; the push
+  path's own worktree-optional contract is unchanged.
+- A runner or guest older than the server answers without the root marker,
+  and the gate fails closed on it. The stack deploys the server and the
+  runner from one image, so the window exists only for a partial manual
+  restart.
+- The bound test of OTTR-1379 keeps the board's 2 s (10 s under Stryker). Its
+  root-run contention is a real perf debt: card OTTR-1442 owns the fix.
 
 ## Acceptance checks
 
 - Sequence tests (`src/turn.test.ts`): a red gate parks the card and calls no
   push, logging the failing output; a passing gate logs the produced-run line
-  and the push goes out; a no-runner gate logs the loud skip and the push goes
-  out; the gate receives the worktree, main checkout and branch so it can pack
-  the branch without the worktree.
-- Dispatch tests (`src/rootTestGate.test.ts`): the pack falls back from the
-  worktree to the main repo's branch ref; a red job does not fall through;
-  the no-runner skip; a guest without the root marker fails closed; a
-  timed-out job fails; both job groups carry the identity prelude and their
-  own file lists.
-- Drift test (`scripts/check-root-test-list.test.ts`): an unlisted root-gated
-  file fails the check; a listed or reason-excluded file passes.
+  and the push goes out; a no-runner gate parks (fail closed); the gate
+  carries the card worktree and runs only for this project — another
+  project's merge with the gate wired never dispatches it.
+- Dispatch tests (`src/rootTestGate.test.ts`): the sealed archive reaches the
+  git spawn with the stub's pins; a gone worktree fails closed with no runner
+  call; the no-runner configuration fails closed; a guest without the root
+  marker fails closed; a timeout fails; the three job groups pin their file
+  lists; the staged archive is removed after the answer.
+- Guest tests (`src/vmValidate.test.ts`): the root-job wrapper spawns
+  `unshare -m` with the read-only cgroup mount; the self-check suite gains
+  the root-job cgroup guard, proven through the same as-root wrapper; the
+  cgroup kill runs after every job exit.
+- Drift test (`scripts/check-root-test-list.test.ts`): nested and root-level
+  root-gated files are flagged; covered files pass.
 - The full suite stays green as a turn uid, and the first merge after this
-  card lands produces the branch's uid-0 run through the gate itself (a red
+  card deploys produces the branch's uid-0 run through the gate itself (a red
   run blocks that merge); CI repeats the run on every later push, and the
   host script can run it on demand.
 
@@ -127,6 +132,9 @@ same suite as uid 0 in `ottr-worker:local` against a throwaway clone, with
   push, so the direct-push path had no pre-merge gate.
 - Host acceptance script alone: rejected by the second check. Commands for a
   future host run are promises, not produced evidence.
+- The third revision's fail-open edges (no-runner skip, worktree fallback to
+  the destination branch, global scope): rejected by the third check; this
+  revision closes each one.
 - Worker-daemon root-run endpoint: rejected. A worker container mounts the
   shared agent-layer home and the shared oauth and agent.db mounts; root
   worktree code there reads provider tokens and writes the layer other
@@ -138,17 +146,19 @@ same suite as uid 0 in `ottr-worker:local` against a throwaway clone, with
 
 ## Risks
 
-- The gate adds two validation jobs (the runner boots a VM per job) to every
-  merge — minutes of wall time, bounded by the runner's caps.
+- The gate adds three validation jobs (the runner boots a VM per job) to
+  every merge of this project — minutes of wall time, bounded by the
+  runner's caps.
 - The gate's file list is a curated subset: the guest's 600 s job cap cannot
   hold the whole suite. The drift check keeps every root-gated file in the
-  subset or on the recorded exclusion list; root-sensitive-but-not-gated files
-  (recorded exclusions) rely on the turn-uid gates and the CI backstop.
-- Deployments without the runner keep today's gap; every such merge logs the
-  skip on the card. This deployment runs the runner.
+  subset or on the recorded exclusion list; the excluded root-sensitive file
+  (app.test.ts, the OTTR-1379 bound) is owned by card OTTR-1442.
+- Deployments without the runner park their ottr merges (fail closed) until
+  the runner comes up; other projects are unaffected by the scope.
 - The `asRoot` flag widens what a board-composed job can do inside the guest.
-  The route bodies cannot set it, the guest mounts nothing of the host, and
-  the result integrity is the guest agent's post-exit write.
+  The route bodies cannot set it, the guest mounts nothing of the host, the
+  job's cgroup view is read-only, the cgroup kill precedes the result write,
+  and the result integrity rests on that boundary.
 
 ## Non-goals
 

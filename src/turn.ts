@@ -189,6 +189,7 @@ import {
 import { releaseLineBlocked } from "./releaseLineScan.ts";
 import { isoWeek, openBatch, oversizedRulesFiles } from "./retroBatch.ts";
 import type { RootGateResult, runRootTestGate } from "./rootTestGate.ts";
+import { ROOT_GATE_PROJECT } from "./rootTestGate.ts";
 import type { startRun, WorkerTarget } from "./runner.ts";
 import {
 	classify,
@@ -9825,22 +9826,22 @@ export function createTurnLoop(
 				}
 			}
 		}
-		if (st.result.outcome?.status === "integrated" && opts.head === undefined) {
+		if (
+			st.result.outcome?.status === "integrated" &&
+			opts.head === undefined &&
+			st.name === ROOT_GATE_PROJECT
+		) {
 			const runGate = ops.runRootTestGate;
-			const branch = localTargetBranch(st.header.target);
-			if (runGate !== undefined && branch !== null) {
+			if (runGate !== undefined) {
 				// The root test gate (docs/specs/root-only-test-gate.md): the only
 				// automated uid-0 run of the suite. The server dispatches it as a
 				// guest-root job in the disposable microVM runner, packing the
-				// branch tip from the worktree or — when the merge agent removed
-				// the worktree — from the main repo's branch ref, before the
-				// fast-forward and push. The recovery re-push skips it.
+				// card worktree's committed HEAD, before the fast-forward and
+				// push. Every failure parks the card: there is no silent path.
 				const gate = await runGate({
 					project: st.name,
 					taskId: st.id,
 					worktree: st.loc.wt,
-					mainPath: st.e.path,
-					branch,
 				}).catch(
 					(err: unknown): RootGateResult => ({
 						ok: false,
@@ -9861,14 +9862,9 @@ export function createTurnLoop(
 						error: `root test gate failed before the push: ${gate.reason} (the card log holds the gate output)`,
 					};
 				}
-				if (gate.skipped === "no-runner")
-					await st.log(
-						"- root test gate skipped: no VM runner is configured, so no uid-0 suite ran before this push",
-					);
-				else
-					await st.log(
-						`- root test gate passed in the microVM as uid 0 (${Math.round(gate.totalMs / 1000)}s, ${gate.jobs} job${gate.jobs === 1 ? "" : "s"})`,
-					);
+				await st.log(
+					`- root test gate passed in the microVM as uid 0 (${Math.round(gate.totalMs / 1000)}s, ${gate.jobs} job${gate.jobs === 1 ? "" : "s"})`,
+				);
 			}
 		}
 		if (st.result.outcome?.status === "integrated")

@@ -1059,6 +1059,10 @@ function writeJobStaging(staging: string, body: ValidateRequest): void {
 	});
 	mkdirMode(join(staging, "tmp"), 0o1777);
 	mkdirMode(join(staging, "home"), 0o755);
+	// The job env's HOME is /home/job (VM_VALIDATE.envAllowlist); the guest init
+	// creates only /home, so the staging tree ships the job's own home dir —
+	// git's --global writes under it (the root test gate's identity prelude).
+	mkdirMode(join(staging, "home", "job"), 0o755);
 	mkdirMode(join(staging, "work"), 0o755);
 }
 

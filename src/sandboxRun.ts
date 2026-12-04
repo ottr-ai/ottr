@@ -14,7 +14,7 @@
  * network or /data.
  */
 import { randomBytes } from "node:crypto";
-import { lstatSync } from "node:fs";
+import { lstatSync, rmSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { childDatabaseEnv } from "./childEnv.ts";
@@ -86,6 +86,11 @@ export interface SandboxJobOptions {
 	dataRoot?: string;
 	/** Defaults to newJobId. */
 	idFactory?: () => string;
+	/** Removes the run dir (the staged target tar, node_modules included) once
+	 *  the runner has answered — normal merge traffic would otherwise retain an
+	 *  archive per group per merge. The runner reads the tar only until its VM
+	 *  exits, which is before the answer. */
+	cleanupDir?: boolean;
 }
 
 export type SandboxJobResult =
@@ -199,9 +204,11 @@ export async function runSandboxJob(
 		};
 	}
 
+	let dirCreated = false;
 	try {
 		await mkdir(runDir, { recursive: true });
 		await writeFile(targetTar, archive.stdout);
+		dirCreated = true;
 	} catch (err) {
 		const why = err instanceof Error ? err.message : String(err);
 		return { ok: false, error: `cannot write ${targetTar} (${why})` };
@@ -216,89 +223,96 @@ export async function runSandboxJob(
 	// members, so a dereferenced copy is the only layout that unpacks whole.
 	// The tree comes from the checkout's working install, so it can skew the
 	// packed ref; reusing it beats leaving every dependency lead blocked.
-	const nodeModules = join(checkout, "node_modules");
-	let nmExists = false;
 	try {
-		nmExists = lstatSync(nodeModules).isDirectory();
-	} catch {
-		nmExists = false;
-	}
-	if (nmExists) {
-		const pack = await spawn([
-			"tar",
-			"--append",
-			"--file",
+		const nodeModules = join(checkout, "node_modules");
+		let nmExists = false;
+		try {
+			nmExists = lstatSync(nodeModules).isDirectory();
+		} catch {
+			nmExists = false;
+		}
+		if (nmExists) {
+			const pack = await spawn([
+				"tar",
+				"--append",
+				"--file",
+				targetTar,
+				"--hard-dereference",
+				"--directory",
+				checkout,
+				"node_modules",
+			]);
+			if (pack.code !== 0) {
+				const why = pack.stderr.trim().slice(-500);
+				return {
+					ok: false,
+					error: `tar append of node_modules failed (exit ${pack.code}): ${why}`,
+				};
+			}
+		}
+
+		const request: ValidateRequest = {
+			id,
+			project,
+			...(o.taskId ? { taskId: o.taskId } : {}),
 			targetTar,
-			"--hard-dereference",
-			"--directory",
-			checkout,
-			"node_modules",
-		]);
-		if (pack.code !== 0) {
-			const why = pack.stderr.trim().slice(-500);
+			// The validate bake reads the dispatch's trusted texts, never the shared
+			// home (docs/specs/vm-list-isolation.md).
+			lists: projectTrustedLists(project),
+			job: {
+				argv,
+				cwd,
+				...(collect.length > 0 ? { collect } : {}),
+				...(o.asRoot === true ? { asRoot: true } : {}),
+			},
+		};
+
+		// No client-side timeout: the runner kills the job at VM_VALIDATE.timeoutSec
+		// and the VM at timeoutSec + lifetimeSlackSec, then answers.
+		const fetchImpl = o.fetchImpl ?? fetch;
+		let res: Response;
+		try {
+			res = await fetchImpl(`${base}/validate`, {
+				method: "POST",
+				headers: {
+					// The token rides the wire only, like /run; it never enters the
+					// request body or any text this function returns.
+					"x-otwr-token": token,
+					"content-type": "application/json",
+				},
+				body: JSON.stringify(request),
+			});
+		} catch (err) {
+			const why = err instanceof Error ? err.message : String(err);
 			return {
 				ok: false,
-				error: `tar append of node_modules failed (exit ${pack.code}): ${why}`,
+				error: `the runner at ${base} is unreachable (${why})`,
 			};
 		}
+		const bodyText = await res.text();
+		// Defense in depth: a misbehaving runner must not echo the wire token into
+		// the error text the audit stores as its exact blocker.
+		const safe =
+			token === "" ? bodyText : bodyText.replaceAll(token, "[REDACTED]");
+		if (res.status !== 200)
+			return { ok: false, error: `${res.status}: ${safe.slice(0, 500)}` };
+		let result: ValidateResponse;
+		try {
+			result = JSON.parse(bodyText) as ValidateResponse;
+		} catch (err) {
+			const why = err instanceof Error ? err.message : String(err);
+			return {
+				ok: false,
+				error: `the runner answered 200 with invalid JSON (${why}): ${safe.slice(0, 500)}`,
+			};
+		}
+		return { ok: true, result };
+	} finally {
+		// The runner read the tar while its VM ran; the answer means the job is
+		// over, so the staged archive (node_modules included) can go.
+		if (o.cleanupDir === true && dirCreated)
+			rmSync(runDir, { recursive: true, force: true });
 	}
-
-	const request: ValidateRequest = {
-		id,
-		project,
-		...(o.taskId ? { taskId: o.taskId } : {}),
-		targetTar,
-		// The validate bake reads the dispatch's trusted texts, never the shared
-		// home (docs/specs/vm-list-isolation.md).
-		lists: projectTrustedLists(project),
-		job: {
-			argv,
-			cwd,
-			...(collect.length > 0 ? { collect } : {}),
-			...(o.asRoot === true ? { asRoot: true } : {}),
-		},
-	};
-
-	// No client-side timeout: the runner kills the job at VM_VALIDATE.timeoutSec
-	// and the VM at timeoutSec + lifetimeSlackSec, then answers.
-	const fetchImpl = o.fetchImpl ?? fetch;
-	let res: Response;
-	try {
-		res = await fetchImpl(`${base}/validate`, {
-			method: "POST",
-			headers: {
-				// The token rides the wire only, like /run; it never enters the
-				// request body or any text this function returns.
-				"x-otwr-token": token,
-				"content-type": "application/json",
-			},
-			body: JSON.stringify(request),
-		});
-	} catch (err) {
-		const why = err instanceof Error ? err.message : String(err);
-		return {
-			ok: false,
-			error: `the runner at ${base} is unreachable (${why})`,
-		};
-	}
-	const bodyText = await res.text();
-	// Defense in depth: a misbehaving runner must not echo the wire token into
-	// the error text the audit stores as its exact blocker.
-	const safe =
-		token === "" ? bodyText : bodyText.replaceAll(token, "[REDACTED]");
-	if (res.status !== 200)
-		return { ok: false, error: `${res.status}: ${safe.slice(0, 500)}` };
-	let result: ValidateResponse;
-	try {
-		result = JSON.parse(bodyText) as ValidateResponse;
-	} catch (err) {
-		const why = err instanceof Error ? err.message : String(err);
-		return {
-			ok: false,
-			error: `the runner answered 200 with invalid JSON (${why}): ${safe.slice(0, 500)}`,
-		};
-	}
-	return { ok: true, result };
 }
 
 /** The board coordinates the tracker injects into every task session; the

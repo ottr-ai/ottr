@@ -166,6 +166,11 @@ export interface ValidateDeps {
 	killTree(pid: number): void;
 	/** Kills every process in the job's own process group (the group realSpawn creates). */
 	killGroup(pid: number): void;
+	/** Kills every task left in the job's cgroup, after the job exits and before
+	 *  the result is composed: a root job could setsid out of its process group
+	 *  and leave a writer behind on the result drive
+	 *  (docs/specs/root-only-test-gate.md). */
+	killCgroup(): void;
 	/** The job timeout in seconds; a fraction in tests keeps the suite fast. */
 	timeoutSec: number;
 	/** The promotion caps; smaller in tests so the cumulative cap needs no 4 MiB files. */
@@ -308,18 +313,20 @@ async function runProcess(
 	const drop = asRoot
 		? ""
 		: `setpriv --reuid=${jobUid} --regid=${jobGid} --clear-groups `;
-	const proc = deps.spawn(
-		[
-			"sh",
-			"-c",
-			`echo "$$" > ${VM_VALIDATE.jobCgroup}/cgroup.procs && exec ${drop}prlimit --core=0 --fsize=${VM_VALIDATE.fileSizeBytes} -- "$0" "$@"`,
-			...argv,
-		],
-		{
-			cwd,
-			env: buildJobEnv(),
-		},
-	);
+	// The root job keeps uid 0 — its fixtures chown and spawn second uids —
+	// but its view of its own cgroup is mounted read-only (unshare -m + ro
+	// bind), so it cannot raise pids.max or move itself out of the process
+	// cap, and the agent kills the whole cgroup before it writes the result,
+	// so the job cannot forge the result drive after the fact
+	// (docs/specs/root-only-test-gate.md, the guest-root containment).
+	const cgroup = VM_VALIDATE.jobCgroup;
+	const wrapper = asRoot
+		? `echo "$$" > ${cgroup}/cgroup.procs && exec unshare -m sh -c 'mount --bind ${cgroup} ${cgroup} && mount -o remount,ro,bind ${cgroup} ${cgroup} && exec prlimit --core=0 --fsize=${VM_VALIDATE.fileSizeBytes} -- "$0" "$@"' ottr-root-job`
+		: `echo "$$" > ${cgroup}/cgroup.procs && exec ${drop}prlimit --core=0 --fsize=${VM_VALIDATE.fileSizeBytes} -- "$0" "$@"`;
+	const proc = deps.spawn(["sh", "-c", wrapper, ...argv], {
+		cwd,
+		env: buildJobEnv(),
+	});
 	const stdout = new TailBuffer(VM_VALIDATE.outputTailBytes);
 	const stderr = new TailBuffer(VM_VALIDATE.outputTailBytes);
 	const out = drain(proc.stdout, stdout);
@@ -342,6 +349,10 @@ async function runProcess(
 	// Killing before the drain also ends the tails: a detached child holding a pipe
 	// write-end would otherwise hold the drain open until it exits on its own.
 	deps.killGroup(proc.pid);
+	// The cgroup sweep ends any task a root job setsid'd out of the group, so the
+	// result write below has no writer left to race it
+	// (docs/specs/root-only-test-gate.md, the guest-root containment).
+	deps.killCgroup();
 	await Promise.all([out, err]);
 	return {
 		exitCode,
@@ -621,6 +632,38 @@ const steps: readonly SelfCheckStep[] = [
 			return {
 				ok,
 				detail: `pids.max ${readback.pidsMax ?? "(none)"}, nproc limit ${readback.nprocLimit ?? "unlimited"}, nproc ${readback.cpus ?? "(none)"}, MemTotal ${readback.memKb ?? "(none)"} kB in the ${VM_VALIDATE.memMiB} MiB band ${memFloorKb}-${memCeilKb} kB, scratch ${readback.scratchKb ?? "(none)"} 1K blocks`,
+			};
+		},
+	},
+	{
+		// The root job (the root test gate's asRoot jobs) runs with the same
+		// limits, but through its own wrapper: uid 0 with the job cgroup
+		// mounted read-only. The uid probe keeps this check from passing
+		// vacuously; the pids.max write must fail through that wrapper.
+		name: "root-job-cgroup-guard",
+		control: MISSING_CONTROL.rootJobCgroup,
+		run: async (deps) => {
+			const uid = await runProcess(
+				["sh", "-c", 'test "$(id -u)" = "0"'],
+				PROBE_CWD,
+				deps,
+				true,
+			);
+			const guard = await runProcess(
+				[
+					"sh",
+					"-c",
+					// The sentinel comment names this probe for the tests' spawn
+					// fakes; the limits probe's own pids.max write must not match.
+					`echo max > ${VM_VALIDATE.jobCgroup}/pids.max # the root job must not raise the cap`,
+				],
+				PROBE_CWD,
+				deps,
+				true,
+			);
+			return {
+				ok: uid.exitCode === 0 && guard.exitCode !== 0,
+				detail: `as-root uid probe exited ${uid.exitCode}, pids.max write exited ${guard.exitCode} (must fail)`,
 			};
 		},
 	},
@@ -1057,6 +1100,34 @@ const realDeps = (): ValidateDeps => ({
 	},
 	killTree: (pid) => platform.killTree(pid),
 	killGroup: killProcessGroup,
+	/** Kills every task left in the job's cgroup, after the job exits and before
+	 *  the result is composed: a root job (the root test gate's asRoot jobs)
+	 *  could setsid out of its process group and leave a writer behind on the
+	 *  result drive. The cgroup.kill file needs cgroup v2 on a 5.14+ kernel;
+	 *  a per-pid sweep through cgroup.procs is the fallback. */
+	killCgroup: () => {
+		try {
+			writeFileSync(join(VM_VALIDATE.jobCgroup, "cgroup.kill"), "1");
+			return;
+		} catch {
+			// No cgroup.kill file (an older kernel): sweep the pids instead.
+		}
+		try {
+			const procs = readFileSync(
+				join(VM_VALIDATE.jobCgroup, "cgroup.procs"),
+				"utf8",
+			);
+			for (const pid of procs.split("\n").filter(Boolean)) {
+				try {
+					process.kill(Number(pid), "SIGKILL");
+				} catch {
+					// The task already exited; the sweep moves on.
+				}
+			}
+		} catch {
+			// The cgroup dir is gone (all tasks exited and the kernel reaped it).
+		}
+	},
 	timeoutSec: VM_VALIDATE.timeoutSec,
 	collectFileBytes: VM_VALIDATE.collectFileBytes,
 	collectTotalBytes: VM_VALIDATE.collectTotalBytes,
