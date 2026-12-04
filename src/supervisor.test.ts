@@ -8748,6 +8748,11 @@ describe("main checkout pass on real git", () => {
 		);
 		const done = await store.createTask("merged card");
 		await store.updateTask(done.id, { stage: "done", mainBase: f.local });
+		// OTTR-1412 send-back 2: the operator's floor is the origin tip the push
+		// provably extends; the pass's push supersedes the floor instead of
+		// leaving the published tip unreceipted under it.
+		const floor = run(f.bare, "rev-parse", "main");
+		await store.setMainReceipt(floor, "main", Date.now(), "operator");
 		await sv.tick();
 		expect(e.mainUnpushed).toBe(false);
 		expect(run(f.bare, "rev-parse", "main")).toBe(f.local);

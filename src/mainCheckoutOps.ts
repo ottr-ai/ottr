@@ -12,7 +12,7 @@ import {
 	layoutOwnerDrift,
 	projectTurnUid,
 } from "./turnUid.ts";
-import { serverMergePush } from "./worktree.ts";
+import { recordLandedReceipt, serverMergePush } from "./worktree.ts";
 
 /** The main checkout ops over the board's shared project entries. A push goes the way
  * of the Push to origin route (POST /api/projects/:project/push-main): serverMergePush
@@ -49,13 +49,11 @@ export function mainCheckoutOps(
 				const entry = projects.get(e.name);
 				if (entry !== undefined) entry.mainUnpushed = false;
 				// OTTR-1412: this push is the board's own landed push; the exact
-				// tip it published is the receipt the guards accept.
+				// tip it published earns its receipt through the shared helper, so
+				// a push that provably extends the operator's accepted tip
+				// supersedes the floor instead of stranding the tip unreceipted.
 				if (landedTip !== null)
-					await e.store.recordOperationReceipt(
-						landedTip,
-						e.target.replace(/^origin\//, ""),
-						Date.now(),
-					);
+					await recordLandedReceipt(e.store, e.path, e.target, landedTip);
 			}
 			return r;
 		},

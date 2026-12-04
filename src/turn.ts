@@ -364,6 +364,7 @@ import {
 	parseKeptChoices,
 	planKeptFinish,
 	type quarantineUntracked,
+	recordLandedReceipt,
 	redactUrlCredentials,
 	type saveDoneFiles,
 	slugify,
@@ -2302,10 +2303,11 @@ type TurnSettle = {
 	mainGuardWait: string | null;
 	mainGuardPark: Next | null;
 	/** OTTR-1375 send-back 3 security review: true when mainTip's provenance is a
-	 * shared tracking ref the worker can rewrite (the OTTR-1365 rebase recovery's
-	 * reset target), so the settle's receipt write must skip — the recovery moves
-	 * main, but the board does not vouch for the tip it reset onto, and a receipt
-	 * from this value would launder a forged tip into a permanent exemption. */
+	 * shared tracking ref the worker can rewrite (the OTTR-1365 rebase
+	 * recovery's reset), so the settle's receipt write must skip — the recovery
+	 * moves main, but the board does not vouch for the tip it reset onto, and a
+	 * receipt from this value would launder a forged tip into a permanent
+	 * exemption. */
 	receiptIneligible?: boolean;
 	/** The post-merge check's diff base (docs/specs/server-run-gates.md), read once
 	 * before the settle's first server push: the automatic rebase rewrites the local
@@ -4782,13 +4784,10 @@ export function createTurnLoop(
 						throw new Error(r2.error);
 					}
 					// OTTR-1412: the landing is the board's own push; the commit it
-					// pins is the receipt the guards accept, so work dispatches
-					// after a release baseline the landed tip without a latch.
-					await store.recordOperationReceipt(
-						r.commitSha,
-						localTargetBranch(target) ?? "",
-						Date.now(),
-					);
+					// pins earns its receipt through the shared helper, so a
+					// landing that provably extends the operator's accepted tip
+					// supersedes the floor instead of stranding the tip.
+					await recordLandedReceipt(store, e.path, target, r.commitSha);
 					await log(`post-release changes pushed to ${target}`);
 					return null;
 				}
@@ -11418,9 +11417,19 @@ export function createTurnLoop(
 	async function recordMainBase(st: TurnSettle): Promise<void> {
 		if (st.kind === "merge" && st.mainTip !== null) {
 			await st.store.updateTask(st.id, { mainBase: st.mainTip });
-			const branch = localTargetBranch(st.header.target);
-			if (branch !== null && st.receiptIneligible !== true)
-				await st.store.recordOperationReceipt(st.mainTip, branch, Date.now());
+			if (
+				localTargetBranch(st.header.target) !== null &&
+				st.receiptIneligible !== true
+			)
+				// OTTR-1412: the landed push earns its receipt through the shared
+				// helper, so it supersedes an operator acceptance it provably
+				// extends and never one it does not.
+				await recordLandedReceipt(
+					st.store,
+					st.e.path,
+					st.header.target,
+					st.mainTip,
+				);
 		}
 	}
 

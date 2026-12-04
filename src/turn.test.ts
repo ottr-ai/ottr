@@ -194,6 +194,7 @@ import {
 	treesEqual as realTreesEqual,
 	unsavedWork as realUnsavedWork,
 	worktreeHusk as realWorktreeHusk,
+	recordLandedReceipt,
 	setNetworkGitAuth,
 	setWorkerRoots,
 	slugify,
@@ -5716,6 +5717,7 @@ describe("turn release cards", () => {
 	test("commit-push landing pushes the changes and files no card", async () => {
 		const record = baseRecord();
 		let landed: Parameters<TurnOps["landPostReleaseCommand"]>[0] | undefined;
+		let landedSha = "";
 		const { store, projects, loop } = await setupWith(record, {
 			isIntegrated: async () => true,
 			startRun: integratedRun(record),
@@ -5725,7 +5727,7 @@ describe("turn release cards", () => {
 				return {
 					releasedSha: "shaR",
 					baseSha: "shaT",
-					commitSha: "shaC",
+					commitSha: landedSha,
 					files: ["landing/index.html"],
 				};
 			},
@@ -5735,6 +5737,34 @@ describe("turn release cards", () => {
 				return { status: "pushed", output: "to origin/main" };
 			},
 		});
+		// A real landing tip the receipt helper can prove ancestry for: the store
+		// dir is the repo, and the landing commit descends from the operator's
+		// accepted floor.
+		const gitRun = (args: string[]): string => {
+			const r = Bun.spawnSync(["git", ...args], {
+				cwd: store.path,
+				env: fixtureGitEnv(),
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			if (r.exitCode !== 0)
+				throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
+			return r.stdout.toString().trim();
+		};
+		gitRun(["init", "-q", "-b", "main"]);
+		gitRun(["config", "user.email", "t@t"]);
+		gitRun(["config", "user.name", "t"]);
+		writeFileSync(join(store.path, "seed.txt"), "x");
+		gitRun(["add", "seed.txt"]);
+		gitRun(["commit", "-q", "-m", "seed"]);
+		// OTTR-1412 send-back 2: the operator's floor is the seed commit; the
+		// landing commit provably extends it and supersedes the floor.
+		const floorSha = gitRun(["rev-parse", "main"]);
+		await store.setMainReceipt(floorSha, "main", Date.now(), "operator");
+		writeFileSync(join(store.path, "landing.txt"), "x");
+		gitRun(["add", "landing.txt"]);
+		gitRun(["commit", "-q", "-m", "landing"]);
+		landedSha = gitRun(["rev-parse", "main"]);
 		projects.get(store.name)!.target = "origin/main";
 		await store.setSettings({
 			postReleaseCommand: "bun run shots",
@@ -5751,14 +5781,14 @@ describe("turn release cards", () => {
 		expect(record.landPostReleaseCommand).toHaveLength(1);
 		expect(landed).toMatchObject({
 			target: "origin/main",
-			commitSha: "shaC",
+			commitSha: landedSha,
 			releasedSha: "shaR",
 		});
 		expect(landed!.branchName).toMatch(/^ott\/post-release\//);
 		// OTTR-1412: the landing is the board's own push; its pinned commit is
 		// the receipt the guards accept, so post-release dispatches baseline it.
 		expect(await store.getMainReceipt()).toMatchObject({
-			tip: "shaC",
+			tip: landedSha,
 			branch: "main",
 		});
 		const log = await logText(store, task.id);
@@ -42438,6 +42468,163 @@ describe("work turn main guard (own project)", () => {
 		expect(await store.getMainHoldTip()).toBeNull();
 		const log = readFileSync(await store.logPath(task.id), "utf8");
 		expect(log).toContain("reset back to");
+	});
+
+	// OTTR-1412 send-back 2 (operator-receipt-false-hold): the operator's
+	// "Trust this tip" is the trust floor, not a ceiling — a later board landing
+	// that provably extends the accepted tip supersedes it, so clean work
+	// baselines the landed tip instead of latching it.
+	test("a landing past the operator's accepted tip supersedes it and work baselines", async () => {
+		const { store, run } = await guardRepo();
+		run(["checkout", "-q", "-b", "landed"]);
+		writeFileSync(join(store.path, "landed.txt"), "landed\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "landed work"]);
+		const landedTip = run(["rev-parse", "landed"]);
+		// The accepted floor: main's tip, an ancestor of the landing.
+		const floor = run(["rev-parse", "main"]);
+		await store.setMainReceipt(floor, "main", Date.now(), "operator");
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			// Non-runnable while the merge settles: the settle tail's schedule()
+			// dispatches queued cards, and this card must only run over the
+			// landed tip (the resume below queues it).
+			state: "needs_you",
+			branch: "ott/x",
+			worktree: "wt-x",
+			mainBase: floor,
+		});
+		const merger = await store.createTask("merge other work");
+		await store.updateTask(merger.id, {
+			stage: "merging",
+			branch: "ott/y",
+			worktree: "wt-y",
+			mainBase: floor,
+		});
+		const record = baseRecord();
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				serverMergePush: async (
+					_mainPath: string,
+					_wt: string,
+					_target: string,
+					_taskBranch: string,
+					_leaseTip?: string | null,
+					_originUrl?: string | null,
+					_ff?: boolean,
+					onTargetUpdate?: (tip: string) => void,
+				) => {
+					onTargetUpdate?.(landedTip);
+					return { status: "pushed" as const, output: "" };
+				},
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					const merge = record.runs.length === 1;
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: merge
+									? ({
+											status: "integrated",
+											summary: "landed",
+										} satisfies Outcome)
+									: ({
+											status: "answered",
+											summary: "did it",
+										} satisfies Outcome),
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		// The merge lands the tip past the accepted floor; the floor is
+		// superseded, not kept over the landed tip.
+		await loop.runTurn(store.name, merger.id);
+		await flushPromises();
+		expect(await store.getMainReceipt()).toMatchObject({
+			tip: landedTip,
+			branch: "main",
+		});
+		// Clean work over the landed tip baselines it instead of latching: the
+		// resume-shaped queue runs the card once, over the settled tip.
+		run(["update-ref", "refs/heads/main", landedTip]);
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			state: "queued",
+			pendingPrompt: "continue",
+			pendingBy: "supervisor",
+			needsReason: null,
+			queuedAt: Date.now(),
+			resumeAfter: null,
+			resumeWhenDone: null,
+			asked: null,
+		});
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+		const after = (await store.getTask(task.id))!;
+		expect(await store.getMainHoldTip()).toBeNull();
+		expect(after.mainBase).toBe(landedTip);
+		expect(after.needsReason).toBeNull();
+	});
+
+	// OTTR-1412 send-back 2: the shared helper every board landing site records
+	// through. A landing that provably extends the operator's accepted tip
+	// supersedes the floor; an unrelated tip keeps the operator's trust.
+	test("recordLandedReceipt supersedes a proven extension and keeps an unrelated floor", async () => {
+		const { store, run } = await guardRepo();
+		run(["checkout", "-q", "-b", "landed"]);
+		writeFileSync(join(store.path, "landed.txt"), "landed\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "landed work"]);
+		const landedTip = run(["rev-parse", "landed"]);
+		const floor = run(["rev-parse", "main"]);
+		await store.setMainReceipt(floor, "main", Date.now(), "operator");
+		expect(
+			await recordLandedReceipt(store, store.path, "origin/main", landedTip),
+		).toBe(true);
+		expect(await store.getMainReceipt()).toMatchObject({
+			tip: landedTip,
+			branch: "main",
+		});
+		// An unrelated tip cannot prove it extends the new floor: the landing
+		// keeps its receipt (the standing row was no operator receipt).
+		expect(
+			await recordLandedReceipt(
+				store,
+				store.path,
+				"origin/main",
+				"f".repeat(40),
+			),
+		).toBe(true);
+		expect(await store.getMainReceipt()).toMatchObject({
+			tip: "f".repeat(40),
+			branch: "main",
+		});
+		// An unresolvable tip cannot prove it extends the new floor: the landing
+		// is refused and the operator's trust keeps the row.
+		await store.setMainReceipt(floor, "main", Date.now(), "operator");
+		expect(
+			await recordLandedReceipt(
+				store,
+				store.path,
+				"origin/main",
+				"f".repeat(40),
+			),
+		).toBe(false);
+		expect(await store.getMainReceipt()).toMatchObject({
+			tip: floor,
+			branch: "main",
+			by: "operator",
+		});
 	});
 
 	// OTTR-1375 send-back: a merge settle whose run started before the operator

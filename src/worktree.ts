@@ -33,6 +33,7 @@ import { githubHost, hostMatcher, isGithubRepoHost } from "./githubHost.ts";
 import { type CommitIdentity, identityArgs } from "./gitIdentity.ts";
 import { stripRepoRelocatingEnv } from "./gitRepoEnv.ts";
 import { platform } from "./platform/index.ts";
+import type { ProjectStore } from "./store.ts";
 import type { DiffFileStat, KeptChoice } from "./types.ts";
 
 export interface GitResult {
@@ -2103,6 +2104,42 @@ async function serverFastForward(
 	}
 	onTargetUpdate?.(head);
 	return { status: "done", output: `${r.stdout}${r.stderr}`.trim() };
+}
+
+/** OTTR-1412: record the receipt a landed board push earns — the one path every
+ * board landing site uses (merge settle, Push to origin route, main-checkout
+ * pass, post-release landing). An operator receipt ("Trust this tip") is the
+ * trust floor: this write supersedes it only when the landed tip provably
+ * extends it — a strict descendant in this repository — so the acceptance keeps
+ * covering everything at or before it while later board operations still earn
+ * their own receipt. An older, unrelated, or unresolvable tip keeps the
+ * operator receipt. The store re-reads the standing row at execution time and
+ * the supersede claim must name exactly that row's tip, so an acceptance
+ * landing in the caller's read gap still wins. */
+export async function recordLandedReceipt(
+	store: ProjectStore,
+	mainPath: string,
+	target: string,
+	tip: string,
+): Promise<boolean> {
+	const branch = target.startsWith("origin/")
+		? target.slice("origin/".length)
+		: target;
+	const standing = await store.getMainReceipt().catch(() => null);
+	let supersedes = false;
+	if (standing !== null && standing.by === "operator" && standing.tip !== tip) {
+		const ancestor = await git(
+			["merge-base", "--is-ancestor", standing.tip, tip],
+			mainPath,
+		);
+		supersedes = ancestor.code === 0;
+	}
+	return await store.recordOperationReceipt(
+		tip,
+		branch,
+		Date.now(),
+		supersedes && standing !== null ? { againstTip: standing.tip } : undefined,
+	);
 }
 
 /** OTTR-1353: serverMergePush override. After a converged automatic rebase the worktree

@@ -17389,6 +17389,14 @@ describe("push-main on an empty origin (OTTR-605)", () => {
 			// Exactly schedule()'s gate: the queued merge waits for main to reach origin.
 			expect(await gate(true)).toEqual([]);
 
+			// OTTR-1412 send-back 2: the operator's floor is a real ancestor of the
+			// pushed tip; the push supersedes the floor instead of leaving the
+			// published tip unreceipted under it.
+			writeFileSync(join(s.dir, "floor.txt"), "x");
+			run(s.dir, 'git add floor.txt && git commit -qm "floor work"');
+			const floor = run(s.dir, "git rev-parse main~1");
+			await s.store.setMainReceipt(floor, "main", Date.now(), "operator");
+
 			const push = await m.call("/api/projects/p-emptyorigin/push-main", {});
 			expect(push.status).toBe(200);
 			// Test-boundary shape: the route returns { status, ... } verbatim from serverMergePush.
@@ -17405,7 +17413,8 @@ describe("push-main on an empty origin (OTTR-605)", () => {
 			);
 			expect(s.entry.mainUnpushed).toBe(false);
 			// OTTR-1412: the operator's push is the board's own landed push, so
-			// the exact tip it published is the receipt the guards accept.
+			// the exact tip it published is the receipt the guards accept — the
+			// accepted floor is superseded, not kept over the pushed tip.
 			expect(await s.store.getMainReceipt()).toMatchObject({
 				tip: run(s.dir, "git rev-parse refs/heads/main"),
 				branch: "main",

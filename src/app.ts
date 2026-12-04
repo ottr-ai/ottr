@@ -581,6 +581,7 @@ import {
 	httpsRemote,
 	isGitRepoWithCommit,
 	originRemoteUrl,
+	recordLandedReceipt,
 	remoteUrl,
 	removeWorktree,
 	resolveTarget,
@@ -11114,15 +11115,12 @@ export async function createApp(deps: AppDeps) {
 		).catch((err) => ({ status: "failed" as const, error: errmsg(err) }));
 		if (result.status === "pushed") {
 			e.mainUnpushed = false;
-			// OTTR-1412: the operator's push is the board's own landed push, so
-			// the exact tip it published is the receipt the guards accept — the
-			// same operation record a merge settle writes.
+			// OTTR-1412 send-back 2: the exact tip the push published earns its
+			// receipt through the shared helper, so a push that provably extends
+			// the operator's accepted tip supersedes the floor instead of
+			// stranding the pushed tip unreceipted under it.
 			if (landedTip !== null)
-				await e.store.recordOperationReceipt(
-					landedTip,
-					e.target.replace(/^origin\//, ""),
-					Date.now(),
-				);
+				await recordLandedReceipt(e.store, e.path, e.target, landedTip);
 			// OTTR-605: the first push (plus the upstream serverMergePush set) turns
 			// the aspirational origin/<branch> into a resolved one; re-read so the
 			// view carries the canonical target and the advisory is gone at once.

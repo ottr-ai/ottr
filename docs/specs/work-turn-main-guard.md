@@ -176,6 +176,16 @@ own merge machinery landed:
   operator's Push to origin route, the supervisor's main-checkout pass push,
   and the post-release landing record the pinned commit they published.
 - The operator's "Trust this tip" action writes the tip it accepted.
+- The operator's acceptance is the trust floor, not a ceiling (OTTR-1412):
+  a later board landing that provably extends it — a strict descendant in
+  the repository — supersedes the floor and earns its own receipt, so the
+  accepted tip stays covered while the published tip is receipted. An older,
+  unrelated, or unresolvable tip never overwrites the floor; the guards then
+  hold the unexplained tip until the operator resolves it. Every board
+  landing site records through the one shared helper (`recordLandedReceipt`),
+  which proves the extension with the repository's own merge-base and re-reads
+  the standing row at execution time, so an acceptance landing in a caller's
+  read gap still wins.
 
 A raw read of `refs/remotes/origin/<branch>` is never the record: the agent can
 rewrite refs in the worker-writable common gitdir (a planted fetch refspec), so

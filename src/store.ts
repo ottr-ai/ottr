@@ -4010,15 +4010,37 @@ export class ProjectStore {
 		tip: string,
 		branch: string,
 		at: number,
+		/** OTTR-1412: set when the caller proved this tip provably extends the
+		 * operator receipt it read — a strict descendant, so the acceptance keeps
+		 * covering everything at or before it. The standing row is re-read at
+		 * execution time and the claim must name exactly that row's tip, so an
+		 * acceptance landing in the caller's read gap still wins. */
+		supersedes?: { againstTip: string },
 	): Promise<boolean> {
 		return this.queue.run(async () => {
 			const standing = await this.readMainReceiptRow();
-			if (standing?.by === "operator") return false;
-			await this.db.run(
-				"INSERT INTO settings (key, value) VALUES ('main-receipt', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-				[JSON.stringify({ tip, branch, at })],
-			);
-			return true;
+			if (standing === null || standing.by !== "operator") {
+				await this.db.run(
+					"INSERT INTO settings (key, value) VALUES ('main-receipt', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+					[JSON.stringify({ tip, branch, at })],
+				);
+				return true;
+			}
+			// The operator's acceptance is the trust floor: an older or unrelated
+			// operation result never overwrites it, and a proven extension earns
+			// its own receipt only against exactly the row the caller read.
+			if (
+				supersedes !== undefined &&
+				supersedes.againstTip === standing.tip &&
+				standing.tip !== tip
+			) {
+				await this.db.run(
+					"INSERT INTO settings (key, value) VALUES ('main-receipt', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+					[JSON.stringify({ tip, branch, at })],
+				);
+				return true;
+			}
+			return false;
 		});
 	}
 
