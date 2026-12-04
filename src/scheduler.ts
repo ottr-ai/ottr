@@ -1507,7 +1507,8 @@ export interface BlockerCitation {
  * host:port never do. Pure. */
 export function blockerCitations(text: string): BlockerCitation[] {
 	const out: BlockerCitation[] = [];
-	const re = /((?:[\w-]+\/)*[\w-]+(?:\.[A-Za-z]\w{0,9})+):(\d{1,6})(?!\d)/g;
+	const re =
+		/((?:\.?[\w-]+\/)*\.?[\w-]+(?:\.[A-Za-z]\w{0,9})+):(\d{1,6})(?!\d)/g;
 	for (const m of text.matchAll(re))
 		out.push({ path: m[1]!, line: Number(m[2]) });
 	return out;
@@ -1533,40 +1534,58 @@ function fileHoldsQuote(content: string, quote: string): boolean {
 	return content.includes(lines.map((l) => l.slice(1)).join("\n"));
 }
 
-/** The citation gate (OTTR-1415): a blocker counts as open only when every file:line it
- * names exists at the judged head and holds the quoted code there. A blocker with no
- * file:line citation passes. A quoteOnly entry (a carried reference the check re-cited)
- * is judged by its fresh quote alone: the stored finding's citations describe the code
- * the check replaced. `read` answers the file's content at the head (null: the file is
- * not in that tree). Pure over `read`. */
+/** Validates one citation against the head. `enforceLine` false grounds a stored finding
+ * by file and quote only: the cited line may have moved since the check first wrote it. */
+async function failedCitation(
+	c: BlockerCitation,
+	quote: string,
+	read: (path: string) => Promise<string | null>,
+	enforceLine: boolean,
+): Promise<string | null> {
+	const content = await read(c.path);
+	if (content === null) return `${c.path}:${c.line} does not exist at the head`;
+	const lineCount = content.split("\n").length;
+	if (enforceLine && (c.line < 1 || c.line > lineCount))
+		return `${c.path}:${c.line} is beyond the file's ${lineCount} lines at the head`;
+	if (!fileHoldsQuote(content, quote))
+		return `${c.path}:${c.line} does not hold the quoted code at the head`;
+	return null;
+}
+
+/** The citation gate (OTTR-1415): a blocker counts as open only when its cited code
+ * exists at the judged head and holds the quoted code there. A raised or omitted
+ * blocker is judged by every file:line its finding or quote names, in full. A carried
+ * reference (freshText present) grounds through its fresh evidence first — the
+ * citations the check wrote this round, enforced in full — and otherwise through the
+ * stored finding by file and quote only, with the stored line not enforced. An entry
+ * that names no file:line anywhere passes. `read` answers the file's content at the
+ * head (null: the file is not in that tree). Pure over `read`. */
 export async function staleCitedBlockers(
 	blockers: readonly GateEntry[],
 	read: (path: string) => Promise<string | null>,
 ): Promise<StaleCitedBlocker[]> {
 	const stale: StaleCitedBlocker[] = [];
 	for (const b of blockers) {
-		const citations = blockerCitations(
-			b.quoteOnly ? b.quote : `${b.finding}\n${b.quote}`,
-		);
-		if (citations.length === 0) continue;
+		const carried = b.freshText !== undefined;
+		const fresh = (b.freshText ?? "").trim();
+		const freshCitations = fresh === "" ? [] : blockerCitations(fresh);
+		const storedCitations = blockerCitations(`${b.finding}\n${b.quote}`);
 		const failures: string[] = [];
-		for (const c of citations) {
-			const content = await read(c.path);
-			if (content === null) {
-				failures.push(`${c.path}:${c.line} does not exist at the head`);
-				continue;
+		if (!carried) {
+			for (const c of storedCitations) {
+				const f = await failedCitation(c, b.quote, read, true);
+				if (f !== null) failures.push(f);
 			}
-			const lineCount = content.split("\n").length;
-			if (c.line < 1 || c.line > lineCount) {
-				failures.push(
-					`${c.path}:${c.line} is beyond the file's ${lineCount} lines at the head`,
-				);
-				continue;
+		} else if (freshCitations.length > 0) {
+			for (const c of freshCitations) {
+				const f = await failedCitation(c, b.quote, read, true);
+				if (f !== null) failures.push(f);
 			}
-			if (!fileHoldsQuote(content, b.quote))
-				failures.push(
-					`${c.path}:${c.line} does not hold the quoted code at the head`,
-				);
+		} else {
+			for (const c of storedCitations) {
+				const f = await failedCitation(c, b.quote, read, false);
+				if (f !== null) failures.push(f);
+			}
 		}
 		if (failures.length > 0)
 			stale.push({ finding: b.finding, quote: b.quote, id: b.id, failures });
@@ -1611,33 +1630,34 @@ export function validVerdictEntries(
 	};
 }
 
-/** One entry the citation gate judges. `quoteOnly` marks a carried reference the check
- * re-cited with a fresh stillOpen quote: the stored finding's file:line citations
- * describe the code the check replaced, so only the fresh quote grounds the entry. */
+/** One entry the citation gate judges. `freshText` marks a carried reference the check
+ * answered this round: the stillOpen reason, plus the fresh quote when it differs from
+ * the stored one. Its citations are enforced in full; when it names no location, the
+ * stored finding grounds the entry by file and quote only — the stored line may have
+ * moved (OTTR-1415 send-back 3). */
 export interface GateEntry {
 	finding: string;
 	quote: string;
 	id?: number;
-	quoteOnly?: boolean;
+	freshText?: string;
 }
 
 /** The open set one verdict produces (OTTR-1415): carried still-open references keep
  * their stored id and finding, re-quotes take the earlier blocker's id, new blockers
  * take the next unused id on the card. A carried reference's quote is the fresh
- * stillOpen quote when the check supplied one — the current evidence for the defect,
- * which the citation gate must judge instead of the stored text (quoteOnly: by the
- * fresh quote alone, never by the stored finding's moved citations). `kept` lists the
- * earlier blockers no valid verdict entry accounts for: keepUnaccountedOpen restores
- * those with their stored quotes when accounting fails, so the gate judges them too.
- * Feed the verdict through validVerdictEntries first, so the gate sees exactly the
- * entries accounting accepts. Pure. */
+ * stillOpen quote when the check supplied one, and its freshText carries what the check
+ * wrote this round (the reason, plus the differing quote) — the evidence the citation
+ * gate grounds it by. `kept` lists the earlier blockers no valid verdict entry accounts
+ * for: keepUnaccountedOpen restores those with their stored quotes when accounting
+ * fails, so the gate judges them too. Feed the verdict through validVerdictEntries
+ * first, so the gate sees exactly the entries accounting accepts. Pure. */
 export function verdictOpenBlockers(
 	open: readonly WorkCheckBlocker[],
 	verdict: Pick<WorkCheckVerdict, "fixed" | "stillOpen">,
 	split: Pick<WorkCheckSplit, "blockers">,
 	priorLog: readonly WorkCheckRun[],
 ): {
-	carried: (WorkCheckBlocker & { id: number; quoteOnly?: boolean })[];
+	carried: (WorkCheckBlocker & { id: number; freshText: string })[];
 	raised: (WorkCheckBlocker & { id: number })[];
 	kept: (WorkCheckBlocker & { id: number })[];
 } {
@@ -1645,6 +1665,7 @@ export function verdictOpenBlockers(
 	const stillIds = new Set(verdict.stillOpen.map((s) => s.id));
 	const newQuotes = new Set(split.blockers.map((b) => b.quote));
 	const freshById = new Map(verdict.stillOpen.map((s) => [s.id, s.quote]));
+	const reasonById = new Map(verdict.stillOpen.map((s) => [s.id, s.reason]));
 	const carried = open.flatMap((b) => {
 		if (
 			b.id === undefined ||
@@ -1654,14 +1675,19 @@ export function verdictOpenBlockers(
 		)
 			return [];
 		const freshQuote = freshById.get(b.id);
+		const reason = reasonById.get(b.id) ?? "";
+		// Fresh evidence is what the check wrote this round: the reason always, plus the
+		// quote when it differs from the stored text (an echo adds nothing new).
+		const freshText =
+			freshQuote !== undefined && freshQuote !== b.quote
+				? `${freshQuote}\n${reason}`
+				: reason;
 		return [
 			{
 				...b,
 				id: b.id,
 				quote: freshQuote ?? b.quote,
-				// Fresh means different text: an echoed stored quote is not new
-				// evidence, so the gate still judges the stored finding in full.
-				quoteOnly: freshQuote !== undefined && freshQuote !== b.quote,
+				freshText,
 			},
 		];
 	});

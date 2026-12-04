@@ -15245,8 +15245,8 @@ export function createTurnLoop(
 				// merging past it. A re-quote already carries the problem, so only un-quoted
 				// references carry; the re-quoted blocker takes the earlier id instead.
 				// (verdictOpenBlockers, OTTR-1415: the citation gate sees the same set.)
-				// The quoteOnly gate marker is internal: the run record keeps the blocker's
-				// own fields.
+				// The freshText gate marker is internal: the run record keeps the
+				// blocker's own fields.
 				const { carried, raised } = verdictOpenBlockers(
 					open,
 					verdict,
@@ -15254,7 +15254,7 @@ export function createTurnLoop(
 					priorLog,
 				);
 				const active: WorkCheckBlocker[] = [
-					...carried.map(({ quoteOnly: _quoteOnly, ...blocker }) => blocker),
+					...carried.map(({ freshText: _freshText, ...blocker }) => blocker),
 					...raised,
 				];
 				const runs = [...priorLog];

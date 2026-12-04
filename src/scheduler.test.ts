@@ -2787,6 +2787,15 @@ describe("work check helpers", () => {
 			]);
 		});
 
+		test("a dot-led repo path keeps its leading dot (OTTR-1415 send-back 3)", () => {
+			expect(
+				blockerCitations(".github/workflows/ci.yml:1 pins an action"),
+			).toEqual([{ path: ".github/workflows/ci.yml", line: 1 }]);
+			expect(blockerCitations(".eslintrc.json:5 names a rule")).toEqual([
+				{ path: ".eslintrc.json", line: 5 },
+			]);
+		});
+
 		test("versions and host:port never match", () => {
 			expect(blockerCitations("version 1.2.3:4 of host:8080")).toEqual([]);
 			expect(blockerCitations("no citation here")).toEqual([]);
@@ -2991,16 +3000,16 @@ describe("work check helpers", () => {
 				priorLog,
 			);
 			// The fresh stillOpen quote is the current evidence (OTTR-1415 send-back 1):
-			// the carried record keeps the stored id but rides the fresh quote, so the
-			// citation gate judges the code the check actually cited. quoteOnly marks the
-			// fresh evidence: the stored finding's citations are replaced.
+			// the carried record keeps the stored id but rides the fresh quote, and its
+			// freshText carries what the check wrote this round, so the citation gate
+			// grounds it by the fresh evidence.
 			expect(carried).toEqual([
-				{ id: 5, finding: "old", quote: "fresh", quoteOnly: true },
+				{ id: 5, finding: "old", quote: "fresh", freshText: "fresh\nstill" },
 			]);
 			expect(raised).toEqual([]);
 		});
 
-		test("an echoed stored quote is not fresh: the gate judges the stored finding in full", () => {
+		test("an echoed stored quote is not fresh: only the reason is new evidence", () => {
 			const open = [mk("old", "old quote", 5)];
 			const { carried } = verdictOpenBlockers(
 				open,
@@ -3011,9 +3020,9 @@ describe("work check helpers", () => {
 				{ blockers: [] },
 				priorLog,
 			);
-			// Same text as stored: nothing new to judge, so quoteOnly stays off.
+			// Same text as stored: the quote adds nothing, so freshText is the reason only.
 			expect(carried).toEqual([
-				{ id: 5, finding: "old", quote: "old quote", quoteOnly: false },
+				{ id: 5, finding: "old", quote: "old quote", freshText: "same" },
 			]);
 		});
 

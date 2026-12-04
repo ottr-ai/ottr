@@ -56,18 +56,27 @@ in an older commit stale (unit test).
    `verdictOpenBlockers` over the valid verdict: carried still-open
    references, raised blockers, and the omitted earlier blockers
    `keepUnaccountedOpen` would restore — the gate must not be bypassable by
-   silence. A carried reference rides the fresh `stillOpen` quote when the
-   check supplied one, and that quote is judged by itself (`quoteOnly`) when
-   it differs from the stored text: the stored finding's file:line citations
-   describe the code the check replaced. An echoed stored quote is not fresh,
-   so it is still judged in full. Gate rules:
+   silence. Carried references ground by **evidence, not citation shape**
+   (send-back 3): a carried entry carries `freshText` — what the check wrote
+   this round, the stillOpen reason plus the quote when it differs from the
+   stored text. When `freshText` names file:line locations, those are
+   enforced in full (file, line, quoted code). When it names none, the stored
+   finding grounds the entry by file-exists and quote-in-file, with the
+   stored line explicitly not enforced (code may have moved lines). A
+   carried entry passes only when nothing it names or carries cites a file —
+   every named path is read at the head. Raised and omitted blockers are
+   judged by every file:line their finding or quote names, in full. Gate
+   rules:
    - a blocker with no `file.ext:NN` citation passes;
    - a citation whose file the head does not contain marks it stale;
-   - a citation whose line is beyond the file's end marks it stale;
+   - a citation whose line is beyond the file's end marks it stale (not
+     enforced for a carried entry's stored grounding);
    - a citation whose file does not hold the quoted code (verbatim, or with
      per-line diff markers stripped) marks it stale.
-   The reader is `ops.showFile(worktree, head, path)` — `git show
-   <head>:<path>`; paths that leave the tree read as missing.
+   Citation paths may carry a leading dot: `.github/workflows/ci.yml:1`
+   reads the real dot-led directory. The reader is
+   `ops.showFile(worktree, head, path)` — `git show <head>:<path>`; paths
+   that leave the tree read as missing.
 4. **One fresh-citation retry** (turn.ts `workCheckAttempts`): stale blockers
    send the verdict back to the **check** once — never to the work agent — with
    the board validator message naming each failed citation. The retry rides the
@@ -128,10 +137,17 @@ The operator may bless or reword this later; until then
   reason) never hides from the gate: it is absent from every derived set
   before gating, so the fallback cannot restore it ungated.
 - A carried reference whose fresh quote differs from the stored text is
-  judged by the fresh quote alone; moved code with a valid fresh citation
-  stays open instead of dropping as stale.
-- An echoed stored quote (identical text) is judged in full, like stored
-  evidence.
+  grounded by what the check wrote this round: a location in the fresh
+  evidence is enforced in full; with no location named, the stored finding
+  grounds by file and quote, so moved code with a valid fresh citation stays
+  open instead of dropping as stale.
+- An echoed stored quote (identical text) grounds through the stored finding
+  by file and quote — a moved line does not stale it, absent code does.
+- A carried entry whose fresh evidence names no location still reads the
+  stored finding's file at the head: absent code drops instead of passing
+  with zero reads.
+- A citation to a dot-led repo path (`.github/workflows/ci.yml:1`) reads the
+  real file and holds.
 - A `stale` status survives the store round-trip.
 - `bun run check` and the full `bun test` suite pass.
 

@@ -19577,6 +19577,146 @@ describe("work card check", () => {
 		expect(after.pendingPrompt).toContain(freshQuote);
 	});
 
+	// OTTR-1415 send-back 3: carried references ground by evidence, not by citation
+	// shape. Fresh evidence (a differing quote plus the stillOpen reason, both written
+	// this round) is enforced in full; when it names no location, the stored finding
+	// grounds by file and quote only — the stored line may have moved. An entry whose
+	// fresh evidence names nothing can no longer pass without a head read, and dot-led
+	// repo paths parse.
+
+	test("OTTR-1415: moved code with an unchanged quote grounds through the fresh reason", async () => {
+		const moved = {
+			id: 1,
+			// The stored finding cites a line the head no longer holds, and the code text
+			// itself did not change: only its location did.
+			finding: "src/a.ts:99 checks a target without a fetch",
+			quote: "const target = resolveTarget(id);",
+		};
+		const still = verdictOf({
+			stillOpen: [
+				{
+					id: 1,
+					quote: moved.quote,
+					reason: "the check moved to src/a.ts:1",
+				},
+			],
+		});
+		const { store, record, loop } = await workCheckCase(
+			{ sha: "sha1" },
+			[still, still],
+			{
+				showFile: async (_wt, _ref, path) =>
+					path === "src/a.ts" ? "const target = resolveTarget(id);\n" : null,
+			},
+		);
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			workCheckLog: seededRun(moved),
+			workCheckHead: "sha1",
+			workCheckSendbacks: 1,
+		});
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		// Work + one check: the fresh reason's citation grounds the carried blocker at
+		// its new location, so no retry ran and the card went back with it.
+		expect(record.runs).toHaveLength(2);
+		expect(after.workCheckSendbacks).toBe(2);
+		expect(after.stage).toBe("in_progress");
+		expect(after.workCheckLog[1]!.outcome).toBe("blockers");
+	});
+
+	test("OTTR-1415: a fresh quote that names no location still grounds through the stored finding", async () => {
+		const gone = {
+			id: 1,
+			finding: "src/gone.ts:2 checks a target without a fetch",
+			quote: "const t = resolveTarget(id, { fetch: false });",
+		};
+		const freshProse = verdictOf({
+			stillOpen: [
+				{
+					id: 1,
+					quote: "the target check is gone entirely",
+					reason: "still there, now unchecked",
+				},
+			],
+		});
+		const { store, record, loop } = await workCheckCase(
+			{ sha: "sha1" },
+			[freshProse, freshProse],
+			{
+				// Nothing the entry names exists at the head: the stored finding's file is
+				// absent, so the gate must read and drop it instead of passing untouched.
+				showFile: async () => null,
+			},
+		);
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			workCheckLog: seededRun(gone),
+			workCheckHead: "sha1",
+			workCheckSendbacks: 1,
+		});
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		// Work + check + the one citation retry: the stored grounding fails, the blocker
+		// drops, and the card proceeds instead of sending absent code back.
+		expect(record.runs).toHaveLength(3);
+		expect(after.workCheckSendbacks).toBe(1);
+		expect(after.stage).toBe("merging");
+		expect(after.workCheckLog[0]!.blockers[0]!.status).toBe("stale");
+		expect(after.workCheckLog[1]!.outcome).toBe("pass");
+	});
+
+	test("OTTR-1415: a citation to a dot-led repo path grounds against the real file", async () => {
+		const workflow = {
+			id: 1,
+			finding: ".github/workflows/ci.yml:1 pins an unpinned action",
+			quote: "uses: actions/checkout@v4",
+		};
+		const works = [
+			runResult({
+				outcome: {
+					status: "ready",
+					summary: "did it",
+					details: `ci changes\n${workflow.quote}\n`,
+				} satisfies Outcome,
+			}),
+		];
+		const { store, record, loop } = await workCheckCase(
+			{ sha: "sha1" },
+			[
+				runResult({
+					finalText: JSON.stringify({
+						blockers: [workflow],
+						fixed: [],
+						notes: [],
+					}),
+				}),
+				pass(),
+				pass(),
+			],
+			{
+				showFile: async (_wt, _ref, path) =>
+					path === ".github/workflows/ci.yml"
+						? "uses: actions/checkout@v4\n"
+						: null,
+			},
+			works,
+		);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		// Work + one check: the dot-led path reads the real file, the citation holds, and
+		// the card goes back instead of dropping a valid blocker after a retry.
+		expect(record.runs).toHaveLength(2);
+		expect(after.workCheckSendbacks).toBe(1);
+		expect(after.stage).toBe("in_progress");
+		expect(after.workCheckLog[0]!.outcome).toBe("blockers");
+		expect(after.workCheckLog[0]!.blockers[0]!.quote).toBe(workflow.quote);
+	});
+
 	test("two format-rejected re-checks retry with the validator message, then a valid verdict continues", async () => {
 		const head = { sha: "sha1" };
 		const { store, record, loop } = await workCheckCase(
