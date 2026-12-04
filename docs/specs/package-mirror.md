@@ -231,10 +231,14 @@ Trust for the pinned name reaches every consumer that needs it:
   verified on bun 1.4.5: the process starts and keeps the public roots). The
   merge-turn wiring pins only when the daemon's env names exactly that CA
   path AND the CA file still matches the bytes the daemon snapshotted at
-  boot (`snapshotBootMirrorCa`, `src/server.ts`): a CA rotation that skipped
+  boot (`snapshotBootMirrorCa`, called in `src/server.ts` before the run
+  loop's first dispatch): a CA rotation that skipped
   the server restart keeps today's direct npm path — the gate checks the
   certificate the daemon actually trusts, not just the path (the runbook's
-  rotation step now restarts the server). A daemon that booted without the
+  rotation step now restarts the server). The wiring re-checks the same
+  bytes at the hosts write (`trustedCaBytes`), so a rotation landing inside
+  the npm probe await refuses the pin at the write instead of after it. A
+  daemon that booted without the
   mirror CA keeps today's direct npm path, with Gradle and Maven still
   wired. While a pin exists, the daemon's own registry fetches go through
   verdaccio with the CA it booted trusting. The merge preparation registers

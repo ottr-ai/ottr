@@ -1331,3 +1331,67 @@ identityTest(
 		}
 	},
 );
+
+identityTest(
+	"a rotation landing inside the wiring await refuses the pin at the write",
+	async () => {
+		const f = fixture();
+		const p = await pinFixture();
+		setMergeNpmHostsPathForTests(p.hostsPath);
+		try {
+			// The gate reads the CA file before the probe; the probe itself
+			// rotates the CA, so the pin write would see different bytes.
+			setMirrorProbeForTests((host, port, timeoutMs) => {
+				if (host === MIRROR_NPM_SERVICE) {
+					p.rotateCa(ROTATED_MIRROR_CA);
+					return defaultProbe("127.0.0.1", p.npmPort, timeoutMs);
+				}
+				return defaultProbe(
+					"127.0.0.1",
+					host === MAVEN_SERVICE ? p.mavenPort : port,
+					timeoutMs,
+				);
+			});
+			const env = gateEnv(f);
+			const prepared = await prepareLocalMerge(
+				{ ...f.options.localMerge, systemCaPath: p.systemCaPath },
+				project,
+				f.cwd,
+				f.sessionDir,
+				env,
+			);
+			const effectiveHome = String(env.HOME);
+			// The write-point trust check refuses: no pin, no env change, no
+			// CA copy, no bundle write — the daemon keeps the direct path.
+			expect(readFileSync(p.hostsPath, "utf8")).toBe(p.foreignHosts);
+			expect(env.NODE_EXTRA_CA_CERTS).toBe(mirrorCaPath());
+			expect(existsSync(join(effectiveHome, ".ottr-mirror"))).toBe(false);
+			expect(readFileSync(p.systemCaPath, "utf8")).toBe(
+				"EXISTING SYSTEM ROOT\n",
+			);
+			// Gradle and Maven still wire.
+			expect(
+				existsSync(
+					join(effectiveHome, ".gradle", "init.d", "zz-ottr-mirror.gradle"),
+				),
+			).toBe(true);
+			prepared.release();
+		} finally {
+			p.restore();
+			f.cleanup();
+		}
+	},
+);
+
+test("server boot snapshots the mirror CA before the scheduler dispatches", () => {
+	// The merge gate reads the boot-trust snapshot; a merge dispatched before
+	// the snapshot call would refuse the mirror (bootMirrorCa reads null as
+	// untrusted) until a later merge, so the snapshot must precede the first
+	// dispatch. The call pattern excludes the import line.
+	const source = readFileSync(new URL("./server.ts", import.meta.url), "utf8");
+	const snapshotAt = source.indexOf("snapshotBootMirrorCa();");
+	const dispatchAt = source.indexOf("await loop.schedule();");
+	expect(snapshotAt).toBeGreaterThan(-1);
+	expect(dispatchAt).toBeGreaterThan(-1);
+	expect(snapshotAt).toBeLessThan(dispatchAt);
+});

@@ -12,6 +12,7 @@ import {
 } from "./mergeHome.ts";
 import {
 	applyMirrorWiring,
+	bootMirrorCaSnapshot,
 	bootTrustsMirrorCa,
 	mirrorCaPath,
 	stripHostsPin,
@@ -249,6 +250,12 @@ export async function prepareLocalMerge(
 			ids,
 			hostsPath: npmHostsPath,
 			systemCaPath: request.systemCaPath,
+			// The gate above checked the boot snapshot against the live file
+			// before the probe; the wiring re-checks the same bytes at the
+			// hosts write, so a rotation landing inside the probe await
+			// refuses the pin there (bootMirrorCaSnapshot is non-null when
+			// the gate passed).
+			trustedCaBytes: bootMirrorCaSnapshot() ?? undefined,
 			// The runtime home's `.gradle` is a daemon link to this state dir
 			// (src/mergeHome.ts stateDir("gradle")): the wiring writes there
 			// directly and never follows the link.

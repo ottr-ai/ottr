@@ -1529,6 +1529,14 @@ eventLoop().start();
 // visit answers from the report cache or the single-flight build, never a cold walk.
 app.ompStatsWarm();
 
+// The merge-turn npm mirror's boot-trust gate (docs/specs/package-mirror.md):
+// the daemon's trust store holds the CA file as it stood at boot, so the gate
+// needs those bytes before any dispatch — loop.recoverRestarted() and
+// loop.schedule() below can launch a merge turn's preparation while this
+// boot block is still running, and a gate against a missing snapshot would
+// refuse the mirror (bootMirrorCa === null reads as untrusted).
+snapshotBootMirrorCa();
+
 // Boot recovery is the loop's job now: a restart resurfaces running/preparing
 // turns through one code path, so a cancelled card can never be requeued twice.
 await loop.recoverRestarted();
@@ -1689,11 +1697,6 @@ const sweepServerCaches = (): void => {
 };
 runWork(() => sweepServerCaches());
 every(() => sweepServerCaches(), CACHE_SWEEP_INTERVAL_MS);
-
-// The merge-turn npm mirror's boot-trust gate (docs/specs/package-mirror.md):
-// the daemon's trust store holds the CA file as it stood at boot, so the gate
-// needs those bytes now, not the file's live content.
-runWork(() => snapshotBootMirrorCa());
 
 // No bind retry: nothing in the repo restarts this process on the same port, so a
 // bind failure surfaces as the thrown error from Bun.serve.

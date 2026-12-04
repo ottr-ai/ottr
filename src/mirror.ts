@@ -70,6 +70,11 @@ export function bootTrustsMirrorCa(): boolean {
 	return live !== null && live.toString("utf8") === bootMirrorCa;
 }
 
+/** The boot snapshot's bytes, for the write-point re-check (trustedCaBytes). */
+export function bootMirrorCaSnapshot(): string | null {
+	return bootMirrorCa;
+}
+
 /** CA written by the mirror-certs one-off; present only when the mirror profile runs. */
 export function mirrorCaPath(dataDir?: string): string {
 	return join(
@@ -176,6 +181,14 @@ export interface MirrorWiringOptions {
 	dataDir?: string;
 	/** Overrides the system CA bundle path (tests). */
 	systemCaPath?: string;
+	/**
+	 * The CA bytes the caller's trust actually holds (the server daemon's
+	 * boot snapshot). When set, wireNpm pins only if the file it reads at
+	 * write time still matches byte for byte — a rotation that lands between
+	 * the caller's gate check and the pin write (the probe await) refuses
+	 * the pin here, at the write, instead of after it.
+	 */
+	trustedCaBytes?: string;
 	probeTimeoutMs?: number;
 	probe?: MirrorProbe;
 }
@@ -441,6 +454,7 @@ function wireNpm(
 	hostsPath: string,
 	systemCaPath: string,
 	env: Record<string, string | undefined>,
+	trustedCa: string | undefined,
 ): boolean {
 	const { text: hostsWithoutBlock, hadBlock } = stripManagedBlock(
 		readBytesOrNull(hostsPath) ?? Buffer.alloc(0),
@@ -468,6 +482,15 @@ function wireNpm(
 	hardenMirrorDir(dirname(caPath));
 	const caText = safeReadText(caPath);
 	if (caText === null || !caText.includes("BEGIN CERTIFICATE")) {
+		if (hadBlock) writeHosts(hostsWithoutBlock);
+		stripSystemCaBlock(systemCaPath);
+		return false;
+	}
+	if (trustedCa !== undefined && caText !== trustedCa) {
+		// The write-point trust check: the caller's gate read the file before
+		// the npm probe awaited, and a rotation that landed in between must
+		// not reach the pin. Drop pin and bundle block so every consumer
+		// keeps the plain registries, exactly like a failed probe.
 		if (hadBlock) writeHosts(hostsWithoutBlock);
 		stripSystemCaBlock(systemCaPath);
 		return false;
@@ -739,6 +762,7 @@ export async function applyMirrorWiring(
 				hostsPath!,
 				systemCaPath,
 				opts.env,
+				opts.trustedCaBytes,
 			)
 		)
 			wired.push("npm");

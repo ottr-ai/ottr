@@ -104,6 +104,7 @@ async function wiring(opts: {
 	mavenPort: number;
 	env?: Record<string, string | undefined>;
 	hosts?: boolean;
+	trustedCaBytes?: string;
 }): Promise<{ wired: string[]; env: Record<string, string | undefined> }> {
 	const env: Record<string, string | undefined> = opts.env ?? {};
 	const result = await applyMirrorWiring({
@@ -111,6 +112,7 @@ async function wiring(opts: {
 		env,
 		hostsPath: opts.hosts === false ? false : opts.hostsPath,
 		dataDir: opts.dataDir,
+		trustedCaBytes: opts.trustedCaBytes,
 		// A temp bundle unless the test brings one: the real system bundle
 		// belongs to this container, never to a fixture.
 		systemCaPath:
@@ -627,6 +629,36 @@ describe("maven settings.xml", () => {
 
 		// npm stays unwired (no pin, no bundle write, no env, no CA copy);
 		// the live maven listener still wires Gradle and Maven on the server.
+		expect(wired).toEqual(["gradle", "maven"]);
+		expect(readFileSync(hostsPath, "utf8")).toBe(FOREIGN_HOSTS);
+		expect(readFileSync(bundle, "utf8")).toBe("EXISTING SYSTEM ROOT\n");
+		expect(env.NODE_EXTRA_CA_CERTS).toBeUndefined();
+		expect(existsSync(join(home, ".ottr-mirror"))).toBe(false);
+	});
+	test("trustedCaBytes mismatch: no pin, no bundle block, no env, no CA copy", async () => {
+		// The write-point trust check: the caller gated on the CA before the
+		// probe awaited, and a rotation that landed in between must not reach
+		// the pin — wireNpm refuses bytes that differ from the caller's trust.
+		const home = freshDir("npm-stale-home");
+		const hostsPath = join(home, "etc-hosts");
+		const dataDir = freshDir("npm-stale-data");
+		writeCa(dataDir);
+		const bundle = writeBundle(freshDir("npm-stale-bundle"));
+		writeFileSync(hostsPath, FOREIGN_HOSTS);
+		const npmPort = await listenOnEphemeralPort();
+		const mavenPort = await listenOnEphemeralPort();
+		const env: Record<string, string | undefined> = {};
+		const { wired } = await wiring({
+			home,
+			hostsPath,
+			dataDir,
+			systemCaPath: bundle,
+			npmPort,
+			mavenPort,
+			env,
+			trustedCaBytes:
+				"-----BEGIN CERTIFICATE-----\nb2xkIGNhIGJ5dGVz\n-----END CERTIFICATE-----\n",
+		});
 		expect(wired).toEqual(["gradle", "maven"]);
 		expect(readFileSync(hostsPath, "utf8")).toBe(FOREIGN_HOSTS);
 		expect(readFileSync(bundle, "utf8")).toBe("EXISTING SYSTEM ROOT\n");
