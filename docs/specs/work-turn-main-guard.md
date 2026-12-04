@@ -68,9 +68,11 @@ main checkout from work turns; the operator reset main by hand both times.
   second card with the same stale base baselines the operator's tip instead of
   re-latching it. An unadjudicated tip still cannot reach the row's base, and
   a tip equal to the merge's integration head stays indistinguishable from the
-  agent-side merge that the landed push receipts; `mergePushPreflight` still
-  refuses any local target past the integration head, so a forged descendant
-  tip cannot ride the push.
+  agent-side merge that the landed push receipts. When the merge has an
+  integration head, `mergePushPreflight` refuses any local target past that
+  head, so a forged descendant tip cannot ride the push. A merge with no head
+  has no such proof (see "Head-less merge pushes" in "Boundaries and error
+  cases").
 - Before a merge turn starts (at claim time, git reads outside the store claim
   transaction), two holds run in order:
   1. The project latch: the unresolved tip the guard latched lives in the project
@@ -131,9 +133,11 @@ Send-back rules (OTTR-1375 review):
   hold never lifted without an operator. OTTR-1412 replaces the immediate latch
   with the deferral: while a merge turn of the project is still open, the work
   settle parks on that merge's card without latching, and the merge's own landing
-  stays the only adjudicator of the tip. The deferral does not re-read any shared
-  ref to exempt a tip: no exemption reads a live head, and the merge's push keeps
-  every preflight guard.
+  stays the only adjudicator of the tip. The deferral does not read a shared
+  ref to exempt a tip, and no exemption reads a live head. The preflight guards
+  of the merge push stay in force when the merge has an integration head. See
+  "Head-less merge pushes" in "Boundaries and error cases" for the case that
+  has no head.
 - The active merge's push never reads a live head to exempt its own tip: the
   earlier "publishes its own integration head" exemption re-resolved the
   worktree HEAD or the task branch at push time — shared refs a worker can
@@ -350,6 +354,20 @@ overwrites the record with a latch again. Park reasons are display text only.
   branch (OTTR-1038), both sealed. After that, a dirty checkout or a live main that
   differs from the receipt refuses recovery. A later ref move fails the
   expected-old-value update without a receipt or a forced reset.
+- Head-less merge pushes (OTTR-1412 residual). The preflight guards of
+  `serverMergePush` prove a tip only when the merge has an integration head:
+  the worktree HEAD, or the task branch tip. With a head, a local target that
+  is not an ancestor of the head fails the fast-forward, and a local target
+  past the head fails the strict check. A merge that removed its worktree and
+  its task branch before it reported has no head. This push keeps only the
+  older proof that main is ahead of origin, and the landed push records the
+  receipt for the tip it published. The deferral gives such a merge no new
+  proof. A tip that a worker wrote into a writable `refs/heads/<target>`
+  during the merge window can then reach origin with a receipt. The window had
+  the same gap before the deferral: only a concurrent guarded work settle
+  covered it, with the latch. The OTTR-1365 layout closes the gap, because the
+  turn uid cannot write `refs/heads/<target>`. A project that runs without
+  that layout is exposed in this one case.
 
 
 ## Acceptance checks
