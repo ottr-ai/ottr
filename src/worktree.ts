@@ -537,7 +537,7 @@ const PROBED_CORE =
  * planted remote keys (uploadpack, sshCommand, helpers), and its ssh runs pinned
  * (`ssh -F /dev/null -o BatchMode=yes`, transports https:ssh), so the shared home ssh
  * config never reaches it. Returns the failed trust check's GitResult instead of a stub. */
-interface GitStub {
+export interface GitStub {
 	/** The stub gitdir; an in-progress rebase state copy lands here for the abort path. */
 	dir: string;
 	/** The repo's real object store: the stub holds no objects of its own. A caller
