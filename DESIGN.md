@@ -1,4 +1,5 @@
 ---
+version: alpha
 name: "Ottr"
 description: "ISA-101 high-performance HMI in dark: grey is normal, colour is spent only on alarms."
 # Token refs use `path.to.token`; e.g. `colors.accent`.
@@ -27,12 +28,62 @@ colors:
   crit-ink: "#ffd0cc"
   on-alarm: "#14181d"
   on-crit: "#1d0d0c"
+  accent-bg: "#26303a"
+  accent-line: "#46596e"
+  crit-text: "#ffb4ae"
+  on-grey: "#14181d"
+  mark-ink: "#1c1e21"
+  mark-ink-crit: "#fff4f2"
+  on-scrim: "#faf9f6"
+  scrim: "rgba(12, 14, 16, 0.6)"
+  diff-add: "#7cc97f" # diff text only: the one non-alarm colour
+  diff-add-bg: "rgb(63 138 66 / 0.16)"
+  line-hover: "#5a616a"
+  card-active: "#474d54"
+  light:
+    field: "#f1f2f4"
+    chrome: "#e6e8eb"
+    panel: "#e9ebee"
+    card: "#fbfcfd"
+    card-hover: "#eef1f4"
+    card-active: "#e3e7eb"
+    well: "#e4e7ea"
+    line: "#c6ccd2"
+    line-soft: "#d6dade"
+    line-hover: "#9aa3ac"
+    text-strong: "#1b1e22"
+    text: "#33383e"
+    dim: "#5d656e"
+    accent: "#3c6a99"
+    accent-hover: "#30577f"
+    accent-ink: "#f2f7fc"
+    accent-bg: "#e7eef5"
+    accent-line: "#b0c6dc"
+    normal-fill: "#8a929b"
+    alarm: "#8f6200"
+    alarm-bg: "#f9f0d8"
+    alarm-line: "#a1751a"
+    crit: "#c8231a"
+    crit-bg: "#fbeae8"
+    crit-line: "#bf6659"
+    crit-ink: "#78201b"
+    crit-text: "#b3261e"
+    on-alarm: "#faf9f6"
+    on-crit: "#faf9f6"
+    on-grey: "#14181d"
+    mark-ink: "#1c1e21"
+    mark-ink-crit: "#fff4f2"
+    on-scrim: "#faf9f6"
+    scrim: "rgba(30, 34, 40, 0.4)"
+    diff-add: "#1a7f37"
+    diff-add-bg: "rgb(52 153 77 / 0.14)"
 typography:
   heading:
     fontFamily: '"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif'
     fontSize: "20px"
     fontWeight: 600
     lineHeight: "1.25"
+    letterSpacing: "-0.01em"
   title:
     fontFamily: '"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif'
     fontSize: "14px"
@@ -48,6 +99,8 @@ typography:
     fontSize: "12.5px"
     fontWeight: 400
     lineHeight: "1.5"
+  mono:
+    fontFamily: '"Cascadia Code", ui-monospace, Consolas, monospace'
 rounded:
   sm: "3px"
   md: "4px"
@@ -57,17 +110,72 @@ spacing:
   md: "8px"
   lg: "14px"
   xl: "20px"
+motion:
+  press:
+    duration: 120ms
+    timingFunction: cubic-bezier(0.2, 0.7, 0.3, 1)
+  surface-enter:
+    duration: 160ms
+    timingFunction: cubic-bezier(0.2, 0.7, 0.3, 1)
+  surface-exit:
+    duration: 130ms
+    timingFunction: cubic-bezier(0.2, 0.7, 0.3, 1)
+  drawer-enter:
+    duration: 200ms
+    timingFunction: cubic-bezier(0.2, 0.7, 0.3, 1)
+  drawer-exit:
+    duration: 160ms
+    timingFunction: cubic-bezier(0.2, 0.7, 0.3, 1)
+  state-arrival:
+    duration: 220ms
+    timingFunction: cubic-bezier(0.2, 0.7, 0.3, 1)
+  flight:
+    duration: 340ms
+    timingFunction: cubic-bezier(0.2, 0.7, 0.3, 1)
+  value-ramp:
+    duration: 400ms
+    timingFunction: cubic-bezier(0.2, 0.7, 0.3, 1)
+  mark-trace:
+    duration: 420ms
+    timingFunction: cubic-bezier(0.2, 0.7, 0.3, 1)
+  spinner:
+    duration: 700ms
+    timingFunction: linear
+  load-hint:
+    delay: 400ms
+  wait-show:
+    delay: 1000ms
+  save-tick:
+    delay: 250ms
 components:
   button-primary:
     backgroundColor: "{colors.accent}"
-    color: "{colors.accent-ink}"
+    textColor: "{colors.accent-ink}"
     rounded: "{rounded.md}"
     padding: "0 12px"
   button-primary-hover:
     backgroundColor: "{colors.accent-hover}"
-    color: "{colors.accent-ink}"
+    textColor: "{colors.accent-ink}"
     rounded: "{rounded.md}"
     padding: "0 12px"
+  button-danger:
+    backgroundColor: "transparent"
+    textColor: "{colors.crit}"
+    rounded: "{rounded.md}"
+  input:
+    backgroundColor: "{colors.well}"
+    rounded: "{rounded.md}"
+  card:
+    backgroundColor: "{colors.card}"
+    rounded: "{rounded.md}"
+  dialog:
+    backgroundColor: "{colors.field}"
+    rounded: "{rounded.lg}"
+  fab:
+    backgroundColor: "{colors.accent}"
+    textColor: "{colors.accent-ink}"
+    width: "56px"
+    height: "56px"
 ---
 
 # Ottr
@@ -93,15 +201,15 @@ The interface is quiet by default. One notification bell holds the bar's right e
 
 The palette is four neutral greys plus a recessed well, one steel interaction accent, and two alarm colours. Every non-alarm colour is grey or steel; spending colour on anything that is not an alarm breaks the world.
 
-**Primary — Steel** (`#8fb0d0`): the single interaction and selection edge. Links, focus rings, the active area border, the primary button. It is deliberately desaturated so it never competes with amber.
+**Primary — Steel** (`#8fb0d0`, `{colors.accent}`): the single interaction and selection edge. Links, focus rings, the active area border, the primary button. It is deliberately desaturated so it never competes with amber.
 
-**Secondary — Alarm Amber** (`#f0b429`): needs-you and above-the-normal-band. Always paired with a shape (the "!" triangle) or a band tick, never hue alone. Its banner tints are `#3b3322` fill / `#6b5627` line.
+**Secondary — Alarm Amber** (`#f0b429`, `{colors.alarm}`): needs-you and above-the-normal-band. Always paired with a shape (the "!" triangle) or a band tick, never hue alone. Its banner tints are `#3b3322` fill / `#6b5627` line.
 
-**Tertiary — Critical Red** (`#e5534b`): offline, failed actions, critical load. Shape: the "!" square. Banner tints `#472326` / `#6b2d30`; on-red text `#ffd0cc`.
+**Tertiary — Critical Red** (`#e5534b`, `{colors.crit}`): offline, failed actions, critical load. Shape: the "!" square. Banner tints `#472326` / `#6b2d30`; on-red text `#ffd0cc`.
 
-**Neutral — Field Grey** (`#c9ced4`): body text. Surfaces step darker-to-lighter: field `#2b2e32`, chrome `#24272b`, panel `#303338`, card `#3a3f45`, hover `#41464d`, recessed well `#1f2225`. Lines `#4a5057` (strong) and `#3d4248` (soft). Values read brighter at `#eceef1`; secondary text `#a8b0b9` holds at least 4.5:1 on cards. Indicator fill inside the normal band is `#8f979f` — visible, but grey. The same pair is the solid fill of non-interactive status marks: the unread badge on done cards, the bell's new-question and new-notice fill, and the stage tab's ask chip — `--on-grey` ink on `#8f979f` (dark) / `#8a929b` (light), because steel is reserved for clickable things.
+**Neutral — Field Grey** (`#c9ced4`, `{colors.text}`): body text. Surfaces step darker-to-lighter: field `#2b2e32`, chrome `#24272b`, panel `#303338`, card `#3a3f45`, hover `#41464d`, recessed well `#1f2225`. Lines `#4a5057` (strong) and `#3d4248` (soft). Values read brighter at `#eceef1`; secondary text `#a8b0b9` holds at least 4.5:1 on cards. Indicator fill inside the normal band is `#8f979f` — visible, but grey. The same pair is the solid fill of non-interactive status marks: the unread badge on done cards, the bell's new-question and new-notice fill, and the stage tab's ask chip — `--on-grey` ink on `#8f979f` (dark) / `#8a929b` (light), because steel is reserved for clickable things.
 
-**Light theme** (`data-theme="light"`): the same contract on inverted neutrals. Alarm hues darken instead of pale, so ink on a solid fill holds 4.5:1. Values: field `#f1f2f4`, chrome `#e6e8eb`, panel `#e9ebee`, card `#fbfcfd`, hover `#eef1f4`, well `#e4e7ea`; lines `#c6ccd2` / `#d6dade`; text `#33383e`, bright `#1b1e22`, dim `#5d656e`. Steel `#3c6a99` (hover `#30577f`, ink `#f2f7fc`, tint `#e7eef5`, line `#b0c6dc`). Amber `#8f6200` (tint `#f9f0d8`, line `#a1751a`, on-amber ink `#faf9f6`). Red `#c8231a` (tint `#fbeae8`, line `#bf6659`, on-tint ink `#78201b`, red text `#b3261e`, on-red ink `#faf9f6`). Scrim `rgba(30,34,40,0.4)`; shadow `0 18px 44px rgba(20,30,40,0.16)`.
+**Light theme** (`data-theme="light"`): the same contract on inverted neutrals. Alarm hues darken instead of pale, so ink on a solid fill holds 4.5:1. Values: field `#f1f2f4`, chrome `#e6e8eb`, panel `#e9ebee`, card `#fbfcfd`, hover `#eef1f4`, well `#e4e7ea`; lines `#c6ccd2` / `#d6dade`; text `#33383e`, bright `#1b1e22`, dim `#5d656e`. Steel `#3c6a99` (`{colors.light.accent}`; hover `#30577f`, ink `#f2f7fc`, tint `#e7eef5`, line `#b0c6dc`). Amber `#8f6200` (`{colors.light.alarm}`; tint `#f9f0d8`, line `#a1751a`, on-amber ink `#faf9f6`). Red `#c8231a` (`{colors.light.crit}`; tint `#fbeae8`, line `#bf6659`, on-tint ink `#78201b`, red text `#b3261e`, on-red ink `#faf9f6`). Scrim `rgba(30,34,40,0.4)`; shadow `0 18px 44px rgba(20,30,40,0.16)`.
 
 **The Grey-Is-Normal Rule.** Colour is an alarm channel. If a state is fine, it renders in grey; amber and red are reserved for needs-you and critical, respectively. A setup problem that stops every worker counts as needs-you: a missing agent server shows an amber callout on the Overview's Setup tab, and the tab label turns amber. Other setup hints keep the grey warning mark.
 
@@ -141,6 +249,10 @@ Small radii, technical not friendly: 3px for chips and micro-badges, 4px for but
 A rounded child inside a rounded parent never has a radius ≥ the parent's; with ≤ 6px of padding between them, outer = inner + padding. Tight panels follow it exactly: the account menu is 10px around its 4px rows (6px padding), the project menu 8px around its 4px buttons (4px padding), and an image inside the project tag sits 1px under the plate (it lives inside the plate's 1px border). With more padding the child only steps down, never up: dialog blocks are 4px inside the 6px dialog. Off-scale radii are listed, never silently added: the menu panels' 10px and 8px exist only by that rule, and the state chip keeps a 999px pill — a full pill is the deliberate shape of a status chip, not a radius step.
 
 **The Shape-Says-It Rule.** State marks are a closed set of five glyphs. New states pick a glyph, not a colour.
+
+## Motion
+
+Everything uses one easing, `cubic-bezier(0.2, 0.7, 0.3, 1)`. Durations: 120ms control feedback, 160ms dialogs and popover entrances (popover exits 130ms), 200ms drawer opening with a 160ms close (exits run about 20% shorter than entrances), 220ms alarm-mark arrival and in-column card slides (FLIP), 340ms card flights between stages (FLIP via WAAPI) and the New task dialog-to-card morph, 400ms indicator ramps, 420ms mark traces when a card lands. Loading feedback waits before it shows (`wait-show` in `app.css`): a busy button disables at once and shows its spinner only after 400ms; a placeholder line — board boot, drawer sections, dialogs, settings panels — holds empty for 1s and then shows spinner and label together; a remote load that outlasts the second shows a Skeleton instead of a spinner; the save tick uses the same wait at 250ms. A load that finishes inside the delay never flashes. Popovers grow in from their trigger edge (scale 0.95 → 1; top-left for anchored panels, top-right for the bar panels) and collapse the scale under reduced motion, keeping the fade. Under `prefers-reduced-motion`, all animation collapses to 0.01ms except the spinner, which keeps turning at its normal 0.7s so progress feedback stays legible; the mark trace and the card slides do not run at all, while the loading waits still hold, so a fast action stays spinner-free. A per-second timer that re-renders text (a live turn's elapsed clock, "about X left") is not animation: it needs no reduced-motion variant.
 
 ## Components
 
@@ -210,8 +322,6 @@ A rounded child inside a rounded parent never has a radius ≥ the parent's; wit
 **The Named-Object Rule.** A confirm dialog names the thing that it acts on: the task key and name, the project, the branch, the host. "Delete OTTR-12 "Fix login" from the board?", not "Delete this done task from the board?". The confirm button repeats the action (the Button labels list), so the operator reads the action and its target before the click.
 
 - **Skeleton** — grey blocks in the rough shape of incoming content (`<Skeleton>` in `kit.tsx`) for remote loads that can outlast ~1 s (the model list, model roles, provisioning, GitHub facts, the release plan, the diff). It fades in after the same 1 s `wait-show` delay as the placeholder lines, so a sub-second load shows nothing; sub-second local loads keep their plain `.wait` lines. Four rough shapes: text lines, list rows, label/field definition rows, stat cells. The blocks shimmer with a slow tonal grey sweep — the one sanctioned gradient — and reduced motion collapses it to a static fill. The block renders in `role="status"` with an accessible label ("Loading the model list"), because grey blocks say nothing to a screen reader.
-
-**Motion.** Everything uses one easing, `cubic-bezier(0.2, 0.7, 0.3, 1)`. Durations: 120ms control feedback, 160ms dialogs and popover entrances (popover exits 130ms), 200ms drawer opening with a 160ms close (exits run about 20% shorter than entrances), 220ms alarm-mark arrival and in-column card slides (FLIP), 340ms card flights between stages (FLIP via WAAPI) and the New task dialog-to-card morph, 400ms indicator ramps, 420ms mark traces when a card lands. Loading feedback waits before it shows (`wait-show` in `app.css`): a busy button disables at once and shows its spinner only after 400ms; a placeholder line — board boot, drawer sections, dialogs, settings panels — holds empty for 1s and then shows spinner and label together; a remote load that outlasts the second shows a Skeleton instead of a spinner; the save tick uses the same wait at 250ms. A load that finishes inside the delay never flashes. Popovers grow in from their trigger edge (scale 0.95 → 1; top-left for anchored panels, top-right for the bar panels) and collapse the scale under reduced motion, keeping the fade. Under `prefers-reduced-motion`, all animation collapses to 0.01ms except the spinner, which keeps turning at its normal 0.7s so progress feedback stays legible; the mark trace and the card slides do not run at all, while the loading waits still hold, so a fast action stays spinner-free. A per-second timer that re-renders text (a live turn's elapsed clock, "about X left") is not animation: it needs no reduced-motion variant.
 
 ## Accessibility
 
