@@ -485,6 +485,7 @@ import {
 	FORK_HOLD_REASON,
 	isKeptReason,
 	MAIN_ASK_PREFIX,
+	MAIN_HOLD_PUSH_PARK_PREFIX,
 	MERGE_HOLD_MISMATCH_REASON,
 	queuedReply,
 	replyPatch,
@@ -11176,8 +11177,51 @@ export async function createApp(deps: AppDeps) {
 				409,
 			);
 		const parked = await e.store.listTasks();
+		let resumedMerge = false;
 		for (const t of parked) {
 			if (t.cancelledAt !== null || t.stage === "done") continue;
+			// OTTR-1413: a merge the active merge's push hold refusal parked
+			// (merging/needs_you behind the refusal prefix) re-queues here: the next
+			// claim re-runs the merge turn and its push proceeds, because the receipt
+			// now covers the accepted tip. The fresh read inside the transaction
+			// skips a card a concurrent settle or reply moved off the park.
+			if (
+				t.stage === "merging" &&
+				t.state === "needs_you" &&
+				t.needsReason?.startsWith(MAIN_HOLD_PUSH_PARK_PREFIX) === true
+			) {
+				const requeued = await e.store.transaction(async () => {
+					const current = await e.store.getTask(t.id);
+					if (
+						current === null ||
+						current.cancelledAt !== null ||
+						current.stage !== "merging" ||
+						current.state !== "needs_you" ||
+						current.needsReason?.startsWith(MAIN_HOLD_PUSH_PARK_PREFIX) !==
+							true
+					)
+						return false;
+					await e.store.updateTask(t.id, {
+						state: "queued",
+						holdUntil: null,
+						queuedAt: Date.now(),
+						needsReason: null,
+						asked: null,
+						resumeAfter: null,
+						resumeWhenDone: null,
+					});
+					return true;
+				});
+				if (requeued) {
+					resumedMerge = true;
+					await appendLog(
+						e.store,
+						t.id,
+						`- operator accepted main tip ${tip.slice(0, 7)} with "Trust this tip"; the main hold lifts and the merge re-queues`,
+					);
+				}
+				continue;
+			}
 			if (!t.needsReason?.startsWith(MAIN_ASK_PREFIX)) continue;
 			await appendLog(
 				e.store,
@@ -11185,6 +11229,7 @@ export async function createApp(deps: AppDeps) {
 				`- operator accepted main tip ${tip.slice(0, 7)} with "Trust this tip"; the main hold lifts`,
 			);
 		}
+		if (resumedMerge) await deps.schedule();
 		publishSoon();
 		return json(await projectView(e));
 	}

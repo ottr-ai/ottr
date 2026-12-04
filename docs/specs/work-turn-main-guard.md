@@ -194,6 +194,13 @@ The operator clears a hold without a rewind:
   hold ask, and returns the fresh project view. Queued merges proceed at the
   next claim: the receipt exemption covers the live tip, and the claim's base
   compare discounts it, so no card's recorded base needs a rewrite.
+- A merge the active merge's push hold refusal parked (OTTR-1226 send-back 4:
+  `serverPush` refused, the settle left the card at merging/needs_you behind
+  `MAIN_HOLD_PUSH_PARK_PREFIX`) re-queues in the same action: the decision log
+  line lands on its card, the park reason clears, and the merge runs at the
+  next claim, where the receipt covers the accepted tip and the push proceeds.
+  The route matches that exact park prefix, so a push-failure park the hold
+  did not cause stays needs_you until its own reply.
 - The card drawer shows the same action on a card parked with the hold ask when
   `ProjectView.mainHold` stands. The drawer gates the button on the state field
   and the ask prefix, never on parsed park reasons; the route re-validates the

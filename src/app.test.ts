@@ -17120,6 +17120,62 @@ describe("main-trust route (OTTR-1375)", () => {
 		}
 	});
 
+	// OTTR-1413: a merge the active merge's push hold refusal parked (OTTR-1226
+	// send-back 4: merging/needs_you, the refused push's reason) must re-queue on
+	// trust, with the decision log on its card. A push-failure park the hold did
+	// not cause stays needs_you: trust resumes held merges, not every push failure.
+	test("trust re-queues a merge the active push hold parked and logs the decision", async () => {
+		const s = await setup("p-maintrust4");
+		try {
+			const held = await s.store.createTask("merge held by the main hold");
+			await s.store.updateTask(held.id, {
+				stage: "merging",
+				state: "needs_you",
+				branch: "ott/held",
+				worktree: "wt-held",
+				needsReason: `Server push to origin failed: main sits at or beyond the latched unresolved tip ${s.mainTip.slice(0, 7)}; resolve main before this merge can push`,
+			});
+			const other = await s.store.createTask("merge push failed otherwise");
+			const otherReason =
+				"Server push to origin failed: fatal: could not read Username for 'https://github.com'";
+			await s.store.updateTask(other.id, {
+				stage: "merging",
+				state: "needs_you",
+				branch: "ott/other",
+				worktree: "wt-other",
+				needsReason: otherReason,
+			});
+			const m = await mount({ projects: s.projects });
+			const res = await m.call("/api/projects/p-maintrust4/main-trust", {
+				tip: s.mainTip,
+			});
+			expect(res.status).toBe(200);
+			const view = (await res.json()) as { mainHold: unknown };
+			expect(view.mainHold).toBeNull();
+			// The held merge re-queues: the next claim re-runs the merge turn and its
+			// push proceeds, because the receipt now covers the accepted tip.
+			const resumed = (await s.store.getTask(held.id))!;
+			expect(resumed.stage).toBe("merging");
+			expect(resumed.state).toBe("queued");
+			expect(resumed.needsReason).toBeNull();
+			expect(resumed.queuedAt).toBeGreaterThan(0);
+			// The decision log lands on the held merge's card too.
+			const heldLog = readFileSync(await s.store.logPath(held.id), "utf8");
+			expect(heldLog).toContain(`accepted main tip ${s.mainTip.slice(0, 7)}`);
+			// An unrelated push-failure park stays needs_you with its reason.
+			const untouched = (await s.store.getTask(other.id))!;
+			expect(untouched.state).toBe("needs_you");
+			expect(untouched.needsReason).toBe(otherReason);
+			const otherLogPath = await s.store.logPath(other.id);
+			expect(
+				existsSync(otherLogPath) &&
+					readFileSync(otherLogPath, "utf8").includes("accepted main tip"),
+			).toBe(false);
+		} finally {
+			s.cleanup();
+		}
+	});
+
 	test("a tip mismatch, a moved main and a missing hold refuse with 409", async () => {
 		const s = await setup("p-maintrust2");
 		try {

@@ -704,6 +704,16 @@ function localTargetBranch(target: string | null | undefined): string | null {
  * action on the ask prefix plus the state field, and the route re-validates the tip. */
 export const MAIN_ASK_PREFIX = "Main moved to ";
 
+/** serverPush's refusal while the main hold stands: the active merge's push must
+ * not publish an unexplained tip, so it refuses with this sentence. */
+const MAIN_HOLD_REFUSAL = "main sits at or beyond the latched unresolved tip";
+
+/** The park reason a hold-refused push lands as (parkFailedPush prefixes a failed
+ * push with its error). The Trust route matches this exact prefix to resume a
+ * merge the hold parked — never a wider "Server push to origin failed" park,
+ * whose failure the hold did not cause. */
+export const MAIN_HOLD_PUSH_PARK_PREFIX = `Server push to origin failed: ${MAIN_HOLD_REFUSAL}`;
+
 /** OTTR-1226: what the main checkout's target ref did since `base`. "none" when the ref
  * is unreadable, still at `base`, or at `discount` (the head the board's own merge
  * machinery left). "card" when the moved tip sits on the card branch (an ancestor of its
@@ -9378,7 +9388,7 @@ export function createTurnLoop(
 					);
 					return {
 						status: "failed" as const,
-						error: `main sits at or beyond the latched unresolved tip ${latched.slice(0, 7)}; resolve main before this merge can push`,
+						error: `${MAIN_HOLD_REFUSAL} ${latched.slice(0, 7)}; resolve main before this merge can push`,
 					};
 				}
 			}
