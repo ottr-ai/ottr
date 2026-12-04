@@ -193,6 +193,15 @@ function snapshotDatabase(
 	}
 }
 
+/**
+ * The real gradle home behind the runtime merge home's `.gradle` link: the
+ * daemon's state dir carries it, so the mirror wiring writes there directly
+ * and never follows the link (src/mirror.ts refuses symlinked components).
+ */
+export function mergeGradleHome(state: string): string {
+	return join(state, "gradle");
+}
+
 /** Configuration stays daemon-owned. Only named, non-discovery state paths are writable. */
 export function prepareMergeHome(
 	boardHome: string,

@@ -131,6 +131,10 @@ export interface MirrorWiringOptions {
 	env: Record<string, string | undefined>;
 	/** The run's turn identity; created dirs and files are handed to this uid. */
 	ids?: { uid: number; gid: number };
+	/** Trusted, real gradle home (the merge preparation's state dir); when set
+	 * it replaces the GRADLE_USER_HOME-derived path, whose `.gradle` in a
+	 * merge runtime home is a daemon link the wiring must not follow. */
+	gradleHome?: string;
 	hostsPath?: string;
 	/** Overrides OTTR_DATA_DIR for the CA path (tests). */
 	dataDir?: string;
@@ -322,30 +326,48 @@ function hardenMirrorDir(dir: string): void {
 }
 
 /**
- * Every path component from the root down to `path` must be a real directory:
- * a planted symlink as a MIDDLE component (`.gradle -> /somewhere`) would
- * otherwise silently redirect the root daemon's writes outside the home.
- * Missing components are created (one level at a time, never recursive) and
- * handed to the owner. A symlink or non-dir at any level refuses the wiring.
+ * Walks every path component from the root down: a planted symlink as a
+ * MIDDLE component (`.gradle -> /somewhere`) would otherwise redirect the
+ * root daemon's writes — and, on the delete paths, its unlinks — outside the
+ * home. With `create`, missing components are made (one level at a time,
+ * never recursive) and handed to the owner; the returned string is the path
+ * to use for further work. A symlink or non-dir at any level fails the walk,
+ * which makes every home-touching operation refuse rather than follow: paths
+ * that legitimately live behind a daemon-made link (the merge preparation's
+ * gradle state dir) are passed in resolved form by their caller.
  */
-function ensureRealDir(
+function resolveRealDir(
 	path: string,
 	owner: { uid: number; gid: number } | undefined,
-): boolean {
-	if (!path.startsWith("/")) return false;
+	create: boolean,
+): string | null {
+	if (!path.startsWith("/")) return null;
 	let current = "";
 	for (const part of path.split("/")) {
 		if (part === "") continue;
 		current += `/${part}`;
 		const st = lstatOf(current);
 		if (st === undefined) {
-			if (!safeMkdirDir(current)) return false;
+			if (!create) return null;
+			if (!safeMkdirDir(current)) return null;
 			ownPath(current, owner);
-		} else if (st.isSymbolicLink() || !st.isDirectory()) {
-			return false;
+			continue;
 		}
+		if (st.isSymbolicLink() || !st.isDirectory()) return null;
 	}
-	return true;
+	return current;
+}
+
+function ensureRealDir(
+	path: string,
+	owner: { uid: number; gid: number } | undefined,
+): boolean {
+	return resolveRealDir(path, owner, true) !== null;
+}
+
+/** Validate-only walk for the delete paths: creation never runs here. */
+function realDirChain(path: string): boolean {
+	return resolveRealDir(path, undefined, false) !== null;
 }
 
 function gradleInitForeign(initD: string): boolean {
@@ -389,17 +411,28 @@ function wireNpm(
 		HOSTS_BEGIN,
 		HOSTS_END,
 	);
+	// A hosts file this process cannot write (a non-root daemon) leaves npm
+	// unwired — the same degradation as a failed probe, never a broken turn.
+	const writeHosts = (text: Buffer): boolean => {
+		try {
+			writeFileSync(hostsPath, text);
+			return true;
+		} catch (err) {
+			if (!isErrno(err, "EACCES")) throw err;
+			return false;
+		}
+	};
 	if (npmAddr === null || !existsSync(caPath)) {
 		// Mirror down (or the one-off has not run): drop our pin and our
 		// bundle block so the public registry and the plain CAs answer again.
-		if (hadBlock) writeFileSync(hostsPath, hostsWithoutBlock);
+		if (hadBlock) writeHosts(hostsWithoutBlock);
 		stripSystemCaBlock(systemCaPath);
 		return false;
 	}
 	hardenMirrorDir(dirname(caPath));
 	const caText = safeReadText(caPath);
 	if (caText === null || !caText.includes("BEGIN CERTIFICATE")) {
-		if (hadBlock) writeFileSync(hostsPath, hostsWithoutBlock);
+		if (hadBlock) writeHosts(hostsWithoutBlock);
 		stripSystemCaBlock(systemCaPath);
 		return false;
 	}
@@ -408,7 +441,7 @@ function wireNpm(
 	writeSystemCaBlock(caText, systemCaPath);
 	const caEnvPath = installTurnCa(home, owner, caText, env.NODE_EXTRA_CA_CERTS);
 	if (caEnvPath === null) {
-		if (hadBlock) writeFileSync(hostsPath, hostsWithoutBlock);
+		if (hadBlock) writeHosts(hostsWithoutBlock);
 		stripSystemCaBlock(systemCaPath);
 		return false;
 	}
@@ -416,7 +449,7 @@ function wireNpm(
 	const pin = Buffer.from(
 		`${HOSTS_BEGIN}\n${npmAddr} ${MIRROR_NPM_HOSTNAME}\n${HOSTS_END}\n`,
 	);
-	writeFileSync(hostsPath, Buffer.concat([hostsWithoutBlock, pin]));
+	if (!writeHosts(Buffer.concat([hostsWithoutBlock, pin]))) return false;
 	return true;
 }
 
@@ -535,15 +568,24 @@ function wireGradle(
 	home: string,
 	owner: { uid: number; gid: number } | undefined,
 	env: Record<string, string | undefined>,
+	gradleHomeOverride: string | undefined,
 	mavenUp: boolean,
 ): boolean {
+	// A trusted gradle home (the merge preparation's state dir) wins: it is a
+	// real daemon dir, so no link in the home is ever consulted. Otherwise the
+	// effective gradle home is GRADLE_USER_HOME or the turn home's .gradle.
 	const gradleHome =
-		typeof env.GRADLE_USER_HOME === "string" && env.GRADLE_USER_HOME !== ""
-			? env.GRADLE_USER_HOME
-			: join(home, ".gradle");
+		gradleHomeOverride !== undefined && gradleHomeOverride !== ""
+			? gradleHomeOverride
+			: typeof env.GRADLE_USER_HOME === "string" && env.GRADLE_USER_HOME !== ""
+				? env.GRADLE_USER_HOME
+				: join(home, ".gradle");
 	const initD = join(gradleHome, "init.d");
 	const initScript = join(initD, GRADLE_INIT_SCRIPT_NAME);
 	if (!mavenUp) {
+		// The delete path resolves only real directories: a planted
+		// `.gradle -> /somewhere` never turns the unlink against another path.
+		if (!realDirChain(initD)) return false;
 		const st = lstatOf(initScript);
 		if (st !== undefined && st.isFile() && !st.isSymbolicLink()) {
 			const content = safeReadText(initScript);
@@ -552,9 +594,8 @@ function wireGradle(
 		}
 		return false;
 	}
-	if (gradleInitForeign(initD)) return false;
-	if (!ensureRealDir(gradleHome, owner)) return false;
 	if (!ensureRealDir(initD, owner)) return false;
+	if (gradleInitForeign(initD)) return false;
 	safeWriteFile(initScript, GRADLE_INIT_SCRIPT, 0o644);
 	ownPath(initScript, owner);
 	return true;
@@ -574,6 +615,9 @@ function wireMaven(
 	const settingsXml = join(home, ".m2", "settings.xml");
 	const existing = lstatOf(settingsXml);
 	if (!mavenUp) {
+		// Same parent-chain rule as the Gradle delete: a planted `.m2`
+		// symlink must not turn the unlink against another path.
+		if (!realDirChain(dirname(settingsXml))) return false;
 		if (
 			existing !== undefined &&
 			existing.isFile() &&
@@ -635,7 +679,8 @@ export async function applyMirrorWiring(
 	// Maven and Gradle: one probe for both; wiring lands only when reposilite answers.
 	const mavenAddr = await probeService("maven", caching, probe, timeoutMs);
 	const mavenUp = mavenAddr !== null;
-	if (wireGradle(opts.home, owner, opts.env, mavenUp)) wired.push("gradle");
+	if (wireGradle(opts.home, owner, opts.env, opts.gradleHome, mavenUp))
+		wired.push("gradle");
 	if (wireMaven(opts.home, owner, mavenUp)) wired.push("maven");
 
 	return { wired };

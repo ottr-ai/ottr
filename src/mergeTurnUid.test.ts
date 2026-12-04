@@ -19,10 +19,19 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { type AddressInfo, createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { readLayerUse } from "./layers.ts";
+import { prepareLocalMerge } from "./mergeTurnUid.ts";
+import {
+	defaultProbe,
+	MAVEN_SERVICE,
+	MIRROR_NPM_SERVICE,
+	resetMirrorProbeCache,
+	setMirrorProbeForTests,
+} from "./mirror.ts";
 import { configOverlayPaths, startRun } from "./runner.ts";
 import fc from "./test/properties.ts";
 import { runMarkerPath } from "./tmpsweep.ts";
@@ -845,3 +854,79 @@ printf '{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","c
 		},
 	);
 });
+
+// OTTR-1406 blocker 7 regression: the mirror wiring must run AFTER
+// prepareMergeHome and target the effective merge home (env.HOME, which
+// prepareMergeHome replaces, with GRADLE_USER_HOME inside it) — not the raw
+// turn home it used to write before the fix.
+identityTest(
+	"mirror wiring lands in the effective merge home, not the raw turn home",
+	async () => {
+		const f = fixture();
+		const listen = () =>
+			new Promise<number>((resolve) => {
+				const server = createServer((socket) => socket.destroy());
+				server.listen(0, "127.0.0.1", () =>
+					resolve((server.address() as AddressInfo).port),
+				);
+			});
+		const npmPort = await listen();
+		const mavenPort = await listen();
+		const dataDir = mkdtempSync("/tmp/ottr-merge-mirror-data-");
+		mkdirSync(join(dataDir, "_mirror"), { recursive: true });
+		writeFileSync(
+			join(dataDir, "_mirror", "ca.pem"),
+			"-----BEGIN CERTIFICATE-----\nZml4dHVyZQ==\n-----END CERTIFICATE-----\n",
+		);
+		const previousDataDir = process.env.OTTR_DATA_DIR;
+		process.env.OTTR_DATA_DIR = dataDir;
+		setMirrorProbeForTests((host, port, timeoutMs) =>
+			defaultProbe(
+				"127.0.0.1",
+				host === MIRROR_NPM_SERVICE
+					? npmPort
+					: host === MAVEN_SERVICE
+						? mavenPort
+						: port,
+				timeoutMs,
+			),
+		);
+		try {
+			const env: Record<string, string | undefined> = { ...f.options.env };
+			// Production turns carry no HOME here: prepareMergeHome sets it to
+			// the runtime merge home, and trustedMergeSource rejects the
+			// daemon's own home if one leaked in.
+			delete env.HOME;
+			const prepared = await prepareLocalMerge(
+				f.options.localMerge,
+				project,
+				f.cwd,
+				f.sessionDir,
+				env,
+			);
+			const effectiveHome = String(env.HOME);
+			// prepareMergeHome replaced HOME with the runtime merge home.
+			expect(effectiveHome).not.toBe(join(f.homesRoot, project, "home"));
+			expect(
+				existsSync(
+					join(effectiveHome, ".gradle", "init.d", "zz-ottr-mirror.gradle"),
+				),
+			).toBe(true);
+			expect(existsSync(join(effectiveHome, ".m2", "settings.xml"))).toBe(true);
+			// The raw turn home (the old, wrong target) stays free of wiring files.
+			expect(
+				existsSync(join(f.homesRoot, project, "home", ".gradle", "init.d")),
+			).toBe(false);
+			expect(
+				existsSync(join(f.homesRoot, project, "home", ".m2", "settings.xml")),
+			).toBe(false);
+			prepared.release();
+		} finally {
+			setMirrorProbeForTests(null);
+			resetMirrorProbeCache();
+			if (previousDataDir === undefined) delete process.env.OTTR_DATA_DIR;
+			else process.env.OTTR_DATA_DIR = previousDataDir;
+			f.cleanup();
+		}
+	},
+);

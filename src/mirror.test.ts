@@ -601,6 +601,60 @@ describe("maven settings.xml", () => {
 	});
 });
 
+describe("planted-symlink deletes", () => {
+	test("down: a planted .gradle symlink cannot redirect the delete", async () => {
+		// Blocker 15: the delete path once validated only the final component,
+		// so a marker-bearing sentinel behind a planted `.gradle -> /somewhere`
+		// was unlinked outside the home.
+		const home = freshDir("gradle-del-symlink-home");
+		const outside = freshDir("gradle-del-symlink-outside");
+		const protectedBase = join(outside, "protected");
+		mkdirSync(join(protectedBase, "init.d"), { recursive: true });
+		const sentinel = join(protectedBase, "init.d", "zz-ottr-mirror.gradle");
+		writeFileSync(sentinel, `// ${MANAGED_MARKER}\n`);
+		symlinkSync(protectedBase, join(home, ".gradle"));
+		const npmPort = await releasedPort();
+		const mavenPort = await releasedPort();
+
+		const { wired } = await wiring({
+			home,
+			hostsPath: join(freshDir("gradle-del-hosts"), "etc-hosts"),
+			dataDir: freshDir("gradle-del-data"),
+			npmPort,
+			mavenPort,
+		});
+
+		expect(wired).toEqual([]);
+		expect(existsSync(sentinel)).toBe(true);
+		expect(readFileSync(sentinel, "utf8")).toBe(`// ${MANAGED_MARKER}\n`);
+	});
+
+	test("down: a planted .m2 symlink cannot redirect the settings.xml delete", async () => {
+		// Blocker 16: same parent-chain rule for the Maven settings.
+		const home = freshDir("maven-del-symlink-home");
+		const outside = freshDir("maven-del-symlink-outside");
+		const protectedDir = join(outside, "protected");
+		mkdirSync(protectedDir, { recursive: true });
+		const sentinel = join(protectedDir, "settings.xml");
+		writeFileSync(sentinel, `<!-- ${MANAGED_MARKER} -->\n`);
+		symlinkSync(protectedDir, join(home, ".m2"));
+		const npmPort = await releasedPort();
+		const mavenPort = await releasedPort();
+
+		const { wired } = await wiring({
+			home,
+			hostsPath: join(freshDir("maven-del-hosts"), "etc-hosts"),
+			dataDir: freshDir("maven-del-data"),
+			npmPort,
+			mavenPort,
+		});
+
+		expect(wired).toEqual([]);
+		expect(existsSync(sentinel)).toBe(true);
+		expect(readFileSync(sentinel, "utf8")).toBe(`<!-- ${MANAGED_MARKER} -->\n`);
+	});
+});
+
 describe("host pin byte handling", () => {
 	test("up then down restores the foreign prefix byte for byte", async () => {
 		const home = freshDir("pin-cycle-home");

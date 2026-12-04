@@ -5,7 +5,11 @@ import { promisify } from "node:util";
 import { prepareTurnCache } from "./cachesweep.ts";
 import { errmsg } from "./errmsg.ts";
 import { boardOmpHome } from "./login.ts";
-import { prepareMergeHome, trustedMergeSource } from "./mergeHome.ts";
+import {
+	mergeGradleHome,
+	prepareMergeHome,
+	trustedMergeSource,
+} from "./mergeHome.ts";
 import { applyMirrorWiring } from "./mirror.ts";
 import { runMarkerPath, touchRunMarker } from "./tmpsweep.ts";
 import {
@@ -171,6 +175,10 @@ export async function prepareLocalMerge(
 			home: env.HOME ?? join(runtimeDir, "home"),
 			env,
 			ids,
+			// The runtime home's `.gradle` is a daemon link to this state dir
+			// (src/mergeHome.ts stateDir("gradle")): the wiring writes there
+			// directly and never follows the link.
+			gradleHome: mergeGradleHome(join(scratch, "omp-state")),
 		});
 		chownSync(scratch, ids.uid, ids.gid);
 		const livePaths = [scratch, runtimeDir];
