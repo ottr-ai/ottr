@@ -219,10 +219,10 @@ travel with them, and the mirror serves the bytes.
 Trust for the pinned name reaches every consumer that needs it:
 
 - The pin is written on **worker containers** at every turn, and on the
-  **server container** by the merge-turn wiring under a boot-trust gate. The
-  gate answers a measured fact: bun loads its trust store once at process
-  boot, so a daemon that booted without the mirror CA cannot pick it up
-  mid-flight — a pin against it would break the daemon's own registry
+  **server container** by the merge-turn wiring under a boot-trust gate.
+  The gate answers a measured fact: bun loads its trust store once at
+  process boot, so a daemon that booted without the mirror CA cannot pick
+  it up mid-flight — a pin against it would break the daemon's own registry
   fetches (the omp watch). The compose server therefore boots with
   `NODE_EXTRA_CA_CERTS` naming the mirror CA path
   (`<OTTR_DATA_DIR>/_mirror/ca.pem`), and waits for the `mirror-certs`
@@ -230,13 +230,20 @@ Trust for the pinned name reaches every consumer that needs it:
   without the profile boots as today; a missing file is a boot warning only,
   verified on bun 1.4.5: the process starts and keeps the public roots). The
   merge-turn wiring pins only when the daemon's env names exactly that CA
-  path; a daemon that booted without it keeps today's direct npm path, with
-  Gradle and Maven still wired. While a pin exists, the daemon's own
-  registry fetches go through verdaccio with the CA it booted trusting. The
-  merge preparation strips the pin again when the last merge turn on the
-  container ends, so between merges the daemon resolves the public registry
-  directly; a server crash cannot leave a stale pin, because Docker
-  regenerates `/etc/hosts` at container start.
+  path AND the CA file still matches the bytes the daemon snapshotted at
+  boot (`snapshotBootMirrorCa`, `src/server.ts`): a CA rotation that skipped
+  the server restart keeps today's direct npm path — the gate checks the
+  certificate the daemon actually trusts, not just the path (the runbook's
+  rotation step now restarts the server). A daemon that booted without the
+  mirror CA keeps today's direct npm path, with Gradle and Maven still
+  wired. While a pin exists, the daemon's own registry fetches go through
+  verdaccio with the CA it booted trusting. The merge preparation registers
+  its pin claim before the wiring writes the pin, and strips the pin again
+  when the last merge turn on the container ends, so between merges the
+  daemon resolves the public registry directly; a wiring failure after the
+  npm write strips the pin with the preparation's release, and a server
+  crash cannot leave a stale pin, because Docker regenerates `/etc/hosts`
+  at container start.
 - The wiring installs the mirror CA as a managed block in the container's
   system CA bundle (`/etc/ssl/certs/ca-certificates.crt`), so bun and every
   other OpenSSL consumer inside worker turns and pinned merge turns trust

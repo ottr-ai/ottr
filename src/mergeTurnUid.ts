@@ -10,7 +10,12 @@ import {
 	prepareMergeHome,
 	trustedMergeSource,
 } from "./mergeHome.ts";
-import { applyMirrorWiring, mirrorCaPath, stripHostsPin } from "./mirror.ts";
+import {
+	applyMirrorWiring,
+	bootTrustsMirrorCa,
+	mirrorCaPath,
+	stripHostsPin,
+} from "./mirror.ts";
 import { runMarkerPath, touchRunMarker } from "./tmpsweep.ts";
 import {
 	closeProjectDir,
@@ -30,15 +35,20 @@ export interface LocalMergeIdentity {
 	/** Test fixtures replace shared roots and account files, never the uid. */
 	homesRoot?: string;
 	provisionPaths?: ProvisionPaths;
-	/**
-	 * Fixtures only; production omits it. `false` never pins npm; a string
-	 * pins npm to that file and bypasses the boot-trust gate (wiring-level
-	 * fixtures). Production pins `/etc/hosts` only when the daemon booted
-	 * with the mirror CA in NODE_EXTRA_CA_CERTS (the boot-trust gate below).
-	 */
-	hostsPath?: string | false;
 	/** Fixture seam for the system CA bundle the npm wiring appends to. */
 	systemCaPath?: string;
+}
+
+/**
+ * Test-only write target for the production gate's pin: when set, a gate
+ * pass pins this file instead of `/etc/hosts`, so tests exercise the real
+ * gate (env name plus boot-CA bytes) without touching the container's
+ * hosts file. The gate itself is never bypassed by this seam.
+ */
+let mergeNpmHostsPathOverride: string | null = null;
+
+export function setMergeNpmHostsPathForTests(path: string | null): void {
+	mergeNpmHostsPathOverride = path;
 }
 
 export function mergeTurnIsolationEnabled(): boolean {
@@ -206,18 +216,34 @@ export async function prepareLocalMerge(
 		// (docs/specs/package-mirror.md). A write failure fails the merge turn.
 		// The npm pin is container-wide, and bun loads its trust store once at
 		// boot (measured on 1.4.5), so the server pins only when its daemon
-		// booted with the mirror CA in NODE_EXTRA_CA_CERTS (the compose server
-		// env names the CA path): while the pin stands, the daemon's own
-		// registry fetches (the omp watch) go through verdaccio with the CA it
-		// booted trusting. A daemon without that boot env keeps today's direct
-		// npm path; Gradle and Maven still wire.
+		// booted with the mirror CA: the env must name the CA path AND the boot
+		// snapshot (src/server.ts) must still match the live file bytes, so a
+		// rotation that skipped the server restart keeps today's direct npm
+		// path instead of pointing the pinned name at an untrusted certificate.
+		// While the pin stands, the daemon's own registry fetches (the omp
+		// watch) go through verdaccio with the CA it booted trusting; Gradle
+		// and Maven still wire either way.
 		const npmHostsPath =
-			request.hostsPath !== undefined
-				? request.hostsPath
-				: env.NODE_EXTRA_CA_CERTS === mirrorCaPath()
-					? "/etc/hosts"
-					: false;
-		const { wired } = await applyMirrorWiring({
+			env.NODE_EXTRA_CA_CERTS === mirrorCaPath() && bootTrustsMirrorCa()
+				? (mergeNpmHostsPathOverride ?? "/etc/hosts")
+				: false;
+		// The pin is shared by every concurrent local merge on this container.
+		// The reservation registers BEFORE the wiring writes: applyMirrorWiring
+		// writes the pin before it awaits the Maven probe, so a release from a
+		// finishing merge during that await must see this reservation, or it
+		// strips the pin this preparation just wrote. It also guarantees the
+		// release below strips the pin when the wiring throws after the npm
+		// write (a failed Gradle or Maven preparation cannot strand it).
+		// Residual: a probe that wrongly answers down mid-way strips the live
+		// pin for every holder (wireNpm's down path); a dead mirror fails the
+		// turn's installs anyway, and a flapped one degrades to today's direct
+		// path. A server crash cannot leave a stale pin: Docker regenerates
+		// /etc/hosts at container start.
+		if (typeof npmHostsPath === "string") {
+			pinnedPath = npmHostsPath;
+			pinnedMergeHosts.push(pinnedPath);
+		}
+		await applyMirrorWiring({
 			home: env.HOME ?? join(runtimeDir, "home"),
 			env,
 			ids,
@@ -228,10 +254,6 @@ export async function prepareLocalMerge(
 			// directly and never follows the link.
 			gradleHome: mergeGradleHome(join(scratch, "omp-state")),
 		});
-		if (wired.includes("npm") && typeof npmHostsPath === "string") {
-			pinnedPath = npmHostsPath;
-			pinnedMergeHosts.push(pinnedPath);
-		}
 		chownSync(scratch, ids.uid, ids.gid);
 		const livePaths = [scratch, runtimeDir];
 		const refresh = (): void => {

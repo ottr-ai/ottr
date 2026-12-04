@@ -39,6 +39,37 @@ const GRADLE_INIT_SCRIPT_NAME = "zz-ottr-mirror.gradle";
 /** Per-turn CA state under the turn home (created and owned by the wiring). */
 const TURN_CA_DIRNAME = ".ottr-mirror";
 
+/**
+ * The mirror CA bytes the server daemon's trust store holds (bun reads
+ * NODE_EXTRA_CA_CERTS once at boot, measured): a boot-time snapshot, taken by
+ * `snapshotBootMirrorCa` before any turn preparation runs.
+ */
+let bootMirrorCa: string | null = null;
+
+/**
+ * Called once at server boot: snapshots the mirror CA file's bytes, which is
+ * exactly what the daemon's trust store took in. The merge gate compares the
+ * live file against this snapshot, so a rotated CA without a server restart
+ * (docs/WORKERS.md "The compose mirror profile") refuses the npm pin instead
+ * of pointing the pinned name at a certificate the daemon cannot verify.
+ */
+export function snapshotBootMirrorCa(): void {
+	const raw = readBytesOrNull(mirrorCaPath());
+	bootMirrorCa = raw === null ? null : raw.toString("utf8");
+}
+
+/**
+ * The merge gate's trust half: the boot snapshot must exist and still match
+ * the live CA file byte for byte. A server that booted before the mirror
+ * profile ever ran holds no snapshot, and a rotation that skipped the server
+ * restart changed the file under the snapshot — both keep npm unwired.
+ */
+export function bootTrustsMirrorCa(): boolean {
+	if (bootMirrorCa === null) return false;
+	const live = readBytesOrNull(mirrorCaPath());
+	return live !== null && live.toString("utf8") === bootMirrorCa;
+}
+
 /** CA written by the mirror-certs one-off; present only when the mirror profile runs. */
 export function mirrorCaPath(dataDir?: string): string {
 	return join(

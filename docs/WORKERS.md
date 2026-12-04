@@ -783,14 +783,17 @@ the mirror CA into the container's system CA bundle, and sets
 `NODE_EXTRA_CA_CERTS` on the turn env (a foreign value in the env is merged
 into a per-turn CA directory, never replaced). Work turns pin in their
 worker container. Merge turns pin in the server container only when the
-server daemon booted with the mirror CA in `NODE_EXTRA_CA_CERTS` (the
-compose server env names the CA file, and bun loads its trust store once at
-boot — measured), and the merge preparation strips the pin again when the
-last merge on the container ends, so the daemon keeps the direct path
-between merges. A daemon that booted without the CA (for example a
-from-source server) keeps today's direct npm path, while merge turns still
-wire Gradle and Maven. Verdaccio serves TLS on 443 with a certificate for
-`registry.npmjs.org` and
+server daemon demonstrably boot-trusts the current mirror CA: the compose
+server env names the CA file, and the daemon snapshots the file's bytes at
+boot (bun loads its trust store once at boot — measured), so the gate
+compares the live file against that snapshot. A rotation that skipped the
+server restart changes the file under the snapshot, and merge turns keep
+today's direct npm path until the restart. The merge preparation strips
+the pin again when the last merge on the container ends, so the daemon
+keeps the direct path between merges. A daemon that booted without the CA
+(for example a from-source server) keeps today's direct npm path, while
+merge turns still wire Gradle and Maven. Verdaccio serves TLS on 443 with
+a certificate for `registry.npmjs.org` and
 builds packument tarball URLs from the request's Host header, so the lockfiles
 hold today's exact public URLs and no mirror hostname enters a tracked file.
 Integrity hashes stay the trust anchor: the cache re-serves upstream bytes,
@@ -817,12 +820,19 @@ the volumes with `docker compose --profile mirror down -v` or
 The mirror CA cert lives at `<OTTR_DATA_DIR>/_mirror/ca.pem` on the shared
 data volume; the CA private key never lands in a volume. Rotate the mirror CA
 by removing the cert material, then rerunning the profile: the `mirror-certs`
-one-off is idempotent, so it regenerates only when the files are gone:
+one-off is idempotent, so it regenerates only when the files are gone.
+Recreate the server with the stack (or `docker compose restart server`):
+the server daemon loads its trust store once at boot, and the merge-turn
+npm gate refuses to pin while the daemon's boot snapshot differs from the
+live CA file — until the restart, merge turns keep today's direct npm path
+instead of pointing the pinned name at a certificate the daemon cannot
+verify:
 
     docker compose --profile mirror stop verdaccio
     docker volume rm <project>_mirror-tls
     docker exec <server container> rm /data/_mirror/ca.pem
     docker compose --profile mirror up -d --force-recreate mirror-certs verdaccio
+    docker compose restart server
 
 The janitor (`mirror-janitor`) unlinks the oldest cache files every six hours
 when a cache sits above its cap: `OTTR_MIRROR_NPM_MAX_MB` (default 10240) for

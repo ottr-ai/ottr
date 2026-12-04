@@ -24,7 +24,11 @@ import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { readLayerUse } from "./layers.ts";
-import { type PreparedLocalMerge, prepareLocalMerge } from "./mergeTurnUid.ts";
+import {
+	type PreparedLocalMerge,
+	prepareLocalMerge,
+	setMergeNpmHostsPathForTests,
+} from "./mergeTurnUid.ts";
 import {
 	defaultProbe,
 	HOSTS_BEGIN,
@@ -36,6 +40,7 @@ import {
 	resetMirrorProbeCache,
 	SYSTEM_CA_BEGIN,
 	setMirrorProbeForTests,
+	snapshotBootMirrorCa,
 } from "./mirror.ts";
 import { configOverlayPaths, startRun } from "./runner.ts";
 import fc from "./test/properties.ts";
@@ -938,12 +943,15 @@ identityTest(
 
 // OTTR-1419 blocker 19 regression: the merge turn's npm installs (fresh
 // worktrees) must reach the mirror, or a public npm outage blocks merge turns
-// despite a populated mirror. The pin is container-wide, so the server may
-// take it only when its daemon booted with the mirror CA in
-// NODE_EXTRA_CA_CERTS (bun loads its trust store once at boot — measured);
-// the pin then strips again at the last merge's release.
+// despite a populated mirror. The pin is container-wide and bun loads its
+// trust store once at boot (measured), so the gate requires the daemon env to
+// name the CA path AND the boot snapshot (src/server.ts) to still match the
+// live CA bytes; the pin registers its refcount before the wiring writes it,
+// and the last release strips it again.
 const FIXTURE_MIRROR_CA =
 	"-----BEGIN CERTIFICATE-----\nZml4dHVyZQ==\n-----END CERTIFICATE-----\n";
+const ROTATED_MIRROR_CA =
+	"-----BEGIN CERTIFICATE-----\ncm90YXRlZCBieXRlcw==\n-----END CERTIFICATE-----\n";
 
 function listenEphemeralPort(): Promise<number> {
 	return new Promise((resolve) => {
@@ -954,17 +962,14 @@ function listenEphemeralPort(): Promise<number> {
 	});
 }
 
-function writeMirrorCa(dataDir: string): void {
-	mkdirSync(join(dataDir, "_mirror"), { recursive: true });
-	writeFileSync(join(dataDir, "_mirror", "ca.pem"), FIXTURE_MIRROR_CA);
-}
-
 /** Positive probe on the compose service names, a live system-bundle seam. */
 async function pinFixture() {
 	const npmPort = await listenEphemeralPort();
 	const mavenPort = await listenEphemeralPort();
 	const dataDir = mkdtempSync("/tmp/ottr-merge-pin-data-");
-	writeMirrorCa(dataDir);
+	const caPath = join(dataDir, "_mirror", "ca.pem");
+	mkdirSync(dirname(caPath), { recursive: true });
+	writeFileSync(caPath, FIXTURE_MIRROR_CA);
 	const hostsDir = mkdtempSync("/tmp/ottr-merge-pin-hosts-");
 	const hostsPath = join(hostsDir, "hosts");
 	const foreignHosts = "127.0.0.1 localhost\n";
@@ -985,13 +990,22 @@ async function pinFixture() {
 			timeoutMs,
 		),
 	);
+	// A fresh boot: the daemon's trust store takes the CA as it stands now.
+	snapshotBootMirrorCa();
 	return {
+		npmPort,
+		mavenPort,
 		hostsPath,
 		foreignHosts,
 		systemCaPath,
+		/** The rotation step the runbook names, without the server restart. */
+		rotateCa(text: string): void {
+			writeFileSync(caPath, text);
+		},
 		restore: () => {
 			setMirrorProbeForTests(null);
 			resetMirrorProbeCache();
+			setMergeNpmHostsPathForTests(null);
 			if (previousDataDir === undefined) delete process.env.OTTR_DATA_DIR;
 			else process.env.OTTR_DATA_DIR = previousDataDir;
 			rmSync(hostsDir, { recursive: true, force: true });
@@ -1001,45 +1015,52 @@ async function pinFixture() {
 	};
 }
 
+const pinnedHosts = (foreign: string): string =>
+	`${foreign}${HOSTS_BEGIN}\n127.0.0.1 ${MIRROR_NPM_HOSTNAME}\n${HOSTS_END}\n`;
+
+function gateEnv(f: ReturnType<typeof fixture>) {
+	const env: Record<string, string | undefined> = { ...f.options.env };
+	// Production turns carry no HOME here (see the blocker 7 test above).
+	delete env.HOME;
+	// The compose server boots with the mirror CA path; the gate reads it.
+	env.NODE_EXTRA_CA_CERTS = mirrorCaPath();
+	return env;
+}
+
 identityTest(
 	"merge prep pins npm when the daemon boot-trusts the mirror CA",
 	async () => {
 		const f = fixture();
 		const p = await pinFixture();
+		// No request seam: the pin target is the test override, so this runs
+		// the production gate itself (env name plus boot-CA bytes). A gate
+		// that stayed false would leave the file un-pinned and fail this test.
+		setMergeNpmHostsPathForTests(p.hostsPath);
+		let prepared: PreparedLocalMerge | null = null;
 		try {
-			const env: Record<string, string | undefined> = { ...f.options.env };
-			// Production turns carry no HOME here (see the blocker 7 test above).
-			delete env.HOME;
-			// The compose server boots with the mirror CA path; the gate reads it.
-			env.NODE_EXTRA_CA_CERTS = mirrorCaPath();
-			const prepared = await prepareLocalMerge(
-				{
-					...f.options.localMerge,
-					hostsPath: p.hostsPath,
-					systemCaPath: p.systemCaPath,
-				},
+			const env = gateEnv(f);
+			prepared = await prepareLocalMerge(
+				{ ...f.options.localMerge, systemCaPath: p.systemCaPath },
 				project,
 				f.cwd,
 				f.sessionDir,
 				env,
 			);
 			const effectiveHome = String(env.HOME);
-			const pinned = `${p.foreignHosts}${HOSTS_BEGIN}\n127.0.0.1 ${MIRROR_NPM_HOSTNAME}\n${HOSTS_END}\n`;
-			expect(readFileSync(p.hostsPath, "utf8")).toBe(pinned);
+			expect(readFileSync(p.hostsPath, "utf8")).toBe(
+				pinnedHosts(p.foreignHosts),
+			);
 			// The daemon's foreign NODE_EXTRA_CA_CERTS merges into the per-turn
 			// CA directory: the mirror CA and the daemon's own CA both stay.
-			expect(env.NODE_EXTRA_CA_CERTS).toBe(
-				join(effectiveHome, ".ottr-mirror", "ca.d"),
+			// The ?? only narrows for tsc; the toBe above fails on undefined.
+			const caDir = env.NODE_EXTRA_CA_CERTS ?? "";
+			expect(caDir).toBe(join(effectiveHome, ".ottr-mirror", "ca.d"));
+			expect(readFileSync(join(caDir, "ottr-mirror-ca.pem"), "utf8")).toContain(
+				"BEGIN CERTIFICATE",
 			);
-			expect(
-				readFileSync(
-					join(env.NODE_EXTRA_CA_CERTS, "ottr-mirror-ca.pem"),
-					"utf8",
-				),
-			).toContain("BEGIN CERTIFICATE");
-			expect(
-				readFileSync(join(env.NODE_EXTRA_CA_CERTS, "operator-ca.pem"), "utf8"),
-			).toContain("BEGIN CERTIFICATE");
+			expect(readFileSync(join(caDir, "operator-ca.pem"), "utf8")).toContain(
+				"BEGIN CERTIFICATE",
+			);
 			// The server's system bundle gains the mirror CA for fresh consumers.
 			expect(readFileSync(p.systemCaPath, "utf8")).toContain(SYSTEM_CA_BEGIN);
 			// Gradle and Maven keep wiring beside the npm pin.
@@ -1052,8 +1073,10 @@ identityTest(
 			// The last merge's release strips the pin again: the daemon resolves
 			// the public registry directly between merges.
 			prepared.release();
+			prepared = null;
 			expect(readFileSync(p.hostsPath, "utf8")).toBe(p.foreignHosts);
 		} finally {
+			prepared?.release();
 			p.restore();
 			f.cleanup();
 		}
@@ -1068,9 +1091,6 @@ identityTest(
 		try {
 			const env: Record<string, string | undefined> = { ...f.options.env };
 			delete env.HOME;
-			// No hostsPath seam: production would target /etc/hosts here, and
-			// the gate must refuse it — npm stays entirely unwired, so the
-			// refusal shows in the env, the CA dirs and the bundle seam.
 			const prepared = await prepareLocalMerge(
 				{ ...f.options.localMerge, systemCaPath: p.systemCaPath },
 				project,
@@ -1083,6 +1103,7 @@ identityTest(
 			// with the mirror live — the daemon never booted trusting its CA.
 			expect(env.NODE_EXTRA_CA_CERTS).toBeUndefined();
 			expect(existsSync(join(effectiveHome, ".ottr-mirror"))).toBe(false);
+			expect(readFileSync(p.hostsPath, "utf8")).toBe(p.foreignHosts);
 			expect(readFileSync(p.systemCaPath, "utf8")).toBe(
 				"EXISTING SYSTEM ROOT\n",
 			);
@@ -1102,54 +1123,209 @@ identityTest(
 );
 
 identityTest(
+	"a rotated CA without a server restart refuses the npm pin until the restart",
+	async () => {
+		const f = fixture();
+		const p = await pinFixture();
+		// pinFixture took the boot snapshot of the original CA; the runbook's
+		// rotation then replaces the file. The gate must compare bytes, not
+		// paths: the daemon still trusts the old certificate.
+		p.rotateCa(ROTATED_MIRROR_CA);
+		let prepared: PreparedLocalMerge | null = null;
+		try {
+			const env = gateEnv(f);
+			prepared = await prepareLocalMerge(
+				{ ...f.options.localMerge, systemCaPath: p.systemCaPath },
+				project,
+				f.cwd,
+				f.sessionDir,
+				env,
+			);
+			const effectiveHome = String(env.HOME);
+			expect(readFileSync(p.hostsPath, "utf8")).toBe(p.foreignHosts);
+			// npm stayed entirely unwired: the env keeps the daemon's value.
+			expect(env.NODE_EXTRA_CA_CERTS).toBe(mirrorCaPath());
+			expect(existsSync(join(effectiveHome, ".ottr-mirror"))).toBe(false);
+			expect(readFileSync(p.systemCaPath, "utf8")).toBe(
+				"EXISTING SYSTEM ROOT\n",
+			);
+			expect(
+				existsSync(
+					join(effectiveHome, ".gradle", "init.d", "zz-ottr-mirror.gradle"),
+				),
+			).toBe(true);
+			prepared.release();
+			prepared = null;
+			// The runbook's server restart: a fresh boot re-snapshots the live
+			// (rotated) CA, and the next merge pins again.
+			snapshotBootMirrorCa();
+			setMergeNpmHostsPathForTests(p.hostsPath);
+			const env2 = gateEnv(f);
+			prepared = await prepareLocalMerge(
+				{ ...f.options.localMerge, systemCaPath: p.systemCaPath },
+				project,
+				f.cwd,
+				f.sessionDir,
+				env2,
+			);
+			expect(readFileSync(p.hostsPath, "utf8")).toBe(
+				pinnedHosts(p.foreignHosts),
+			);
+			prepared.release();
+			prepared = null;
+			expect(readFileSync(p.hostsPath, "utf8")).toBe(p.foreignHosts);
+		} finally {
+			prepared?.release();
+			p.restore();
+			f.cleanup();
+		}
+	},
+);
+
+identityTest(
 	"the npm pin outlives one of two live merges and strips at the last release",
 	async () => {
 		const f = fixture();
 		const p = await pinFixture();
 		const sessionDir2 = join(f.root, "data", project, "sessions-2");
+		setMergeNpmHostsPathForTests(p.hostsPath);
 		let prepared1: PreparedLocalMerge | null = null;
 		let prepared2: PreparedLocalMerge | null = null;
 		try {
-			const mkEnv = () => {
-				const env: Record<string, string | undefined> = { ...f.options.env };
-				delete env.HOME;
-				env.NODE_EXTRA_CA_CERTS = mirrorCaPath();
-				return env;
-			};
 			prepared1 = await prepareLocalMerge(
-				{
-					...f.options.localMerge,
-					hostsPath: p.hostsPath,
-					systemCaPath: p.systemCaPath,
-				},
+				{ ...f.options.localMerge, systemCaPath: p.systemCaPath },
 				project,
 				f.cwd,
 				f.sessionDir,
-				mkEnv(),
+				gateEnv(f),
 			);
 			prepared2 = await prepareLocalMerge(
-				{
-					...f.options.localMerge,
-					hostsPath: p.hostsPath,
-					systemCaPath: p.systemCaPath,
-				},
+				{ ...f.options.localMerge, systemCaPath: p.systemCaPath },
 				project,
 				f.cwd,
 				sessionDir2,
-				mkEnv(),
+				gateEnv(f),
 			);
-			const pinned = `${p.foreignHosts}${HOSTS_BEGIN}\n127.0.0.1 ${MIRROR_NPM_HOSTNAME}\n${HOSTS_END}\n`;
-			expect(readFileSync(p.hostsPath, "utf8")).toBe(pinned);
+			expect(readFileSync(p.hostsPath, "utf8")).toBe(
+				pinnedHosts(p.foreignHosts),
+			);
 			// A parallel merge never loses the pin mid-turn.
 			prepared1.release();
 			prepared1 = null;
-			expect(readFileSync(p.hostsPath, "utf8")).toBe(pinned);
+			expect(readFileSync(p.hostsPath, "utf8")).toBe(
+				pinnedHosts(p.foreignHosts),
+			);
 			prepared2.release();
 			prepared2 = null;
 			expect(readFileSync(p.hostsPath, "utf8")).toBe(p.foreignHosts);
 		} finally {
 			prepared1?.release();
 			prepared2?.release();
+			p.restore();
+			f.cleanup();
+		}
+	},
+);
+
+identityTest(
+	"a release during the wiring await cannot strip the next merge's fresh pin",
+	async () => {
+		const f = fixture();
+		const p = await pinFixture();
+		const sessionDir2 = join(f.root, "data", project, "sessions-2");
+		setMergeNpmHostsPathForTests(p.hostsPath);
+		let preparedA: PreparedLocalMerge | null = null;
+		let preparedB: PreparedLocalMerge | null = null;
+		try {
+			preparedA = await prepareLocalMerge(
+				{ ...f.options.localMerge, systemCaPath: p.systemCaPath },
+				project,
+				f.cwd,
+				f.sessionDir,
+				gateEnv(f),
+			);
+			// Merge B parks inside applyMirrorWiring: its npm write lands, then
+			// the Maven probe waits on this gate. The npm-probe signal proves B
+			// passed its reservation push (it precedes the probe call), so the
+			// wait below is ordering, not a timing guess.
+			const mavenGate = Promise.withResolvers<void>();
+			const npmProbeCalled = Promise.withResolvers<void>();
+			setMirrorProbeForTests((host, port, timeoutMs) => {
+				const mapped =
+					host === MIRROR_NPM_SERVICE
+						? p.npmPort
+						: host === MAVEN_SERVICE
+							? p.mavenPort
+							: port;
+				if (host === MIRROR_NPM_SERVICE) {
+					npmProbeCalled.resolve();
+					return defaultProbe("127.0.0.1", mapped, timeoutMs);
+				}
+				return mavenGate.promise.then(() =>
+					defaultProbe("127.0.0.1", mapped, timeoutMs),
+				);
+			});
+			const pendingB = prepareLocalMerge(
+				{ ...f.options.localMerge, systemCaPath: p.systemCaPath },
+				project,
+				f.cwd,
+				sessionDir2,
+				gateEnv(f),
+			);
+			await npmProbeCalled.promise;
+			// A finishes while B is parked at the Maven probe: B's reservation
+			// must keep the pin A would otherwise strip.
+			preparedA.release();
+			preparedA = null;
+			expect(readFileSync(p.hostsPath, "utf8")).toBe(
+				pinnedHosts(p.foreignHosts),
+			);
+			mavenGate.resolve();
+			preparedB = await pendingB;
+			expect(readFileSync(p.hostsPath, "utf8")).toBe(
+				pinnedHosts(p.foreignHosts),
+			);
+			preparedB.release();
+			preparedB = null;
+			expect(readFileSync(p.hostsPath, "utf8")).toBe(p.foreignHosts);
+		} finally {
+			preparedA?.release();
+			preparedB?.release();
+			p.restore();
+			f.cleanup();
+		}
+	},
+);
+
+identityTest(
+	"a wiring failure after the npm write strips the pin",
+	async () => {
+		const f = fixture();
+		const p = await pinFixture();
+		setMergeNpmHostsPathForTests(p.hostsPath);
+		try {
+			// The npm side wires (pin written), then the Maven probe throws —
+			// the preparation fails and the release must undo the pin.
+			setMirrorProbeForTests((host, port, timeoutMs) => {
+				if (host === MAVEN_SERVICE)
+					return Promise.reject(new Error("maven probe exploded"));
+				return defaultProbe(
+					"127.0.0.1",
+					host === MIRROR_NPM_SERVICE ? p.npmPort : port,
+					timeoutMs,
+				);
+			});
+			await expect(
+				prepareLocalMerge(
+					{ ...f.options.localMerge, systemCaPath: p.systemCaPath },
+					project,
+					f.cwd,
+					f.sessionDir,
+					gateEnv(f),
+				),
+			).rejects.toThrow("maven probe exploded");
+			expect(readFileSync(p.hostsPath, "utf8")).toBe(p.foreignHosts);
+		} finally {
 			p.restore();
 			f.cleanup();
 		}

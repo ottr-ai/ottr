@@ -60,6 +60,7 @@ import {
 import { agentDir, boardOmpEnv, boardOmpHome, turnListHome } from "./login.ts";
 import { mainCheckoutOps } from "./mainCheckoutOps.ts";
 import { mergeTurnIsolationEnabled } from "./mergeTurnUid.ts";
+import { snapshotBootMirrorCa } from "./mirror.ts";
 import {
 	createOmpStatsDashboard,
 	parseOmpStatsPort,
@@ -1688,6 +1689,11 @@ const sweepServerCaches = (): void => {
 };
 runWork(() => sweepServerCaches());
 every(() => sweepServerCaches(), CACHE_SWEEP_INTERVAL_MS);
+
+// The merge-turn npm mirror's boot-trust gate (docs/specs/package-mirror.md):
+// the daemon's trust store holds the CA file as it stood at boot, so the gate
+// needs those bytes now, not the file's live content.
+runWork(() => snapshotBootMirrorCa());
 
 // No bind retry: nothing in the repo restarts this process on the same port, so a
 // bind failure surfaces as the thrown error from Bun.serve.
