@@ -84,3 +84,22 @@ jobs:
           tar xzf zizmor.tar.gz zizmor
       - name: Audit the GitHub config offline
         run: ./zizmor --no-online-audits .github --collect workflows --collect actions --collect dependabot
+
+  root-tests:
+    # The root-only suite gate (docs/specs/root-only-test-gate.md): the
+    # `[requires uid 0]` tests skip under every agent-side runner, so this job
+    # is the only CI run of the full suite as uid 0 — the worker image's
+    # default (root) user, entry checks bypassed.
+    name: Root suite (uid 0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the worker image
+        run: docker build -f Dockerfile.worker -t ottr-worker:ci .
+      - name: Run the suite as uid 0 in the image
+        run: |
+          docker run --rm --user 0:0 --entrypoint /bin/sh \
+            -v "$GITHUB_WORKSPACE:/src" -w /src ottr-worker:ci \
+            -c 'bun install --frozen-lockfile && bun test --timeout 20000'

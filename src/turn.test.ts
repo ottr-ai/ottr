@@ -2446,6 +2446,180 @@ describe("turn loop", () => {
 		expect(record.runs[1]!.prompt).toContain("use option B");
 	});
 
+	test("the root test gate passes before the merge push", async () => {
+		const store = await freshStore();
+		const record = baseRecord();
+		const pushes: unknown[][] = [];
+		const gates: unknown[][] = [];
+		const projects = new Map([[store.name, fakeProject(store)]]);
+		const loop = holdFollowUps(
+			projects,
+			fakeOps(record, {
+				targetSha: async (_mainPath: string, ref: string) =>
+					ref === "origin/main" || ref === "refs/remotes/origin/main"
+						? "abc123"
+						: "branch-tip",
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {
+							record.killed = true;
+						},
+					};
+				},
+				serverMergePush: async (...args: unknown[]) => {
+					pushes.push(args);
+					return { status: "pushed" as const, output: "" };
+				},
+				runRootTestGate: async (...args: unknown[]) => {
+					gates.push(args);
+					return {
+						ok: true as const,
+						skipped: null,
+						head: "branch-tip",
+						durationMs: 5,
+						tmpDir: "",
+					};
+				},
+			}),
+		);
+		const task = await store.createTask("merge please");
+		await store.updateTask(task.id, { stage: "merging" });
+
+		await loop.runTurn(store.name, task.id);
+
+		// The gate ran once on the worktree before the push, and the push went out.
+		expect(gates).toHaveLength(1);
+		expect(pushes).toHaveLength(1);
+		expect((await store.getTask(task.id))?.stage).toBe("done");
+		expect(await logText(store, task.id)).toContain("- root test gate passed");
+	});
+
+	test("a red root test gate parks the card and never pushes", async () => {
+		const store = await freshStore();
+		const record = baseRecord();
+		const projects = new Map([[store.name, fakeProject(store)]]);
+		const loop = holdFollowUps(
+			projects,
+			fakeOps(record, {
+				targetSha: async (_mainPath: string, ref: string) =>
+					ref === "origin/main" || ref === "refs/remotes/origin/main"
+						? "abc123"
+						: "branch-tip",
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {
+							record.killed = true;
+						},
+					};
+				},
+				serverMergePush: async () => {
+					throw new Error("the push must not run past a red root gate");
+				},
+				runRootTestGate: async () => ({
+					ok: false as const,
+					reason: "bun test exited 1",
+					output: "FAIL planted (root)",
+					head: "branch-tip",
+					durationMs: 5,
+					tmpDir: "",
+				}),
+			}),
+		);
+		const task = await store.createTask("merge please");
+		await store.updateTask(task.id, { stage: "merging" });
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain(
+			"root test gate failed before the push",
+		);
+		const log = await logText(store, task.id);
+		expect(log).toContain(
+			"! root test gate failed before the merge push: bun test exited 1",
+		);
+		expect(log).toContain("FAIL planted (root)");
+	});
+
+	test("a docs-only merged diff skips the root test gate and pushes", async () => {
+		const store = await freshStore();
+		const record = baseRecord();
+		const pushes: unknown[][] = [];
+		const projects = new Map([[store.name, fakeProject(store)]]);
+		const loop = holdFollowUps(
+			projects,
+			fakeOps(record, {
+				targetSha: async (_mainPath: string, ref: string) =>
+					ref === "origin/main" || ref === "refs/remotes/origin/main"
+						? "abc123"
+						: "branch-tip",
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {
+							record.killed = true;
+						},
+					};
+				},
+				serverMergePush: async (...args: unknown[]) => {
+					pushes.push(args);
+					return { status: "pushed" as const, output: "" };
+				},
+				runRootTestGate: async () => ({
+					ok: true as const,
+					skipped: "docs-only" as const,
+					head: "branch-tip",
+					durationMs: 5,
+					tmpDir: "",
+				}),
+			}),
+		);
+		const task = await store.createTask("merge please");
+		await store.updateTask(task.id, { stage: "merging" });
+
+		await loop.runTurn(store.name, task.id);
+
+		expect(pushes).toHaveLength(1);
+		expect((await store.getTask(task.id))?.stage).toBe("done");
+		expect(await logText(store, task.id)).toContain(
+			"- root test gate skipped: docs-only merged diff",
+		);
+	});
+
 	test("merge turn done: pushSha pinned when origin tip equals local target tip", async () => {
 		const store = await freshStore();
 		const record: Recorded = {
@@ -46884,6 +47058,15 @@ describe("rebase recovery turn writes only its worktree (OTTR-1353)", () => {
 		mkdirSync(main, { recursive: true });
 		chmodSync(workspaceRoot, 0o755);
 		mkdirSync(agentHome, { mode: 0o700 });
+		// The pinned global config the production turn HOME carries: the entry
+		// script seeds `[safe] directory = *` (docker/ottr-entry.sh) and
+		// setupTurnHome copies the worker .gitconfig into the uid's HOME. The
+		// guard's protected layout keeps the project dir and the common git dir
+		// root-owned, so the dropped agent's git needs the safe.directory pin to
+		// pass git's ownership check; without it a rebase dies with "detected
+		// dubious ownership" before it reaches the Permission denied the
+		// negative control asserts.
+		writeFileSync(join(agentHome, ".gitconfig"), "[safe]\n\tdirectory = *\n");
 		let opened: ProjectStore | null = null;
 		try {
 			const store = await ProjectStore.open(main);

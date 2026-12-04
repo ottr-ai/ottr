@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
 	chmodSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -3819,14 +3820,25 @@ if (process.env.HANDSHAKE_URL) {
 			const dumpedC = JSON.parse(linesC[0]!) as { uid: number };
 			expect(dumpedC.uid).toBe(idsA.uid);
 
-			// An unpinned run gets the turn home's writable home with the flat
-			// identity link instead of the layer copy.
+			// An unpinned run gets the turn home's writable home instead of the
+			// layer copy.
 			const linesD = await run("proj-a", cwdA, { flatHome: true });
 			const dumpedD = JSON.parse(linesD[0]!) as { HOME: string };
 			expect(dumpedD.HOME).toBe(join(homesRoot, "proj-a", "home"));
-			expect(readlinkSync(join(dumpedD.HOME, ".omp"))).toBe(
-				join(workerHome, ".omp"),
-			);
+			// OTTR-1339's private-.omp setup runs under the project uid on
+			// every turn: it removes a runtime link into the shared home and
+			// materializes <home>/.omp as a real project-private directory
+			// (docs/specs/worker-turn-uid-isolation.md), so readlink on it
+			// fails EINVAL. The old assertion read the stale flat .omp link;
+			// this test is root-only (rootTest skips otherwise), so the one
+			// documented-state branch covers its only executable path. The
+			// shared identity stays reachable through the private agent dir's
+			// agent.db link.
+			const flatOmp = lstatSync(join(dumpedD.HOME, ".omp"));
+			expect(flatOmp.isDirectory() && !flatOmp.isSymbolicLink()).toBe(true);
+			expect(
+				readlinkSync(join(dumpedD.HOME, ".omp", "agent", "agent.db")),
+			).toBe(dbTarget);
 		},
 		30_000,
 	);

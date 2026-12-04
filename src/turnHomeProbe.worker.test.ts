@@ -64,6 +64,19 @@ describe("worker turn-home probe", () => {
 			mkdirSync(directory, { recursive: true, mode: 0o755 });
 		// The run's cgroup parent: a plain dir stands for `ottr-runs/`.
 		mkdirSync(join(root, "ottr-runs"), { recursive: true, mode: 0o755 });
+		// Root-gated: as root the worker drops the run to the project turn uid
+		// (ids from projectTurnUid), and that dropped uid must traverse these
+		// fixture dirs and create its turn home, the layer copy and the run
+		// scratch inside the subtree they root. Under a root runner the dirs
+		// sit root-owned 0755, so the uid child's first creation dies with
+		// EACCES — the layer-copy fixture class of src/turnUid.test.ts (the
+		// commit 1ec2b856 branch-on-uid pattern). 0777 on exactly these
+		// fixture dirs opens them for the uid; the product's own chowns still
+		// close the uid-owned home and copy to 0700 afterwards. The turn-uid
+		// run's fixture stays unchanged.
+		if (isRoot)
+			for (const directory of [workerHome, homesRoot, workspaceRoot, cwd])
+				chmodSync(directory, 0o777);
 		const passwd = join(root, "passwd");
 		const group = join(root, "group");
 		writeFileSync(passwd, "root:x:0:0:root:/root:/bin/bash\n");

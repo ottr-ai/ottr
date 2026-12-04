@@ -82,9 +82,17 @@ function freshDir(prefix: string, crossUid = false): string {
 	return d;
 }
 
-/** A real turn home under a fresh homes root. */
-function freshTurnHome(project: string): TurnHome {
-	return prepareTurnHome(freshDir("homes"), project, projectTurnUid(project));
+/** A real turn home under a fresh homes root. crossUid moves the homes root
+ * to the world-traversable /tmp fixture: a root run drops the private-home
+ * setup child to the turn uid, and that child must traverse the ancestors of
+ * the home and of the layer copy (mkdtemp dirs under the suite TMPDIR are
+ * root-only). The child writes only inside the uid-owned home and copy. */
+function freshTurnHome(project: string, crossUid = false): TurnHome {
+	return prepareTurnHome(
+		freshDir("homes", crossUid),
+		project,
+		projectTurnUid(project),
+	);
 }
 
 /** A turn home this uid can create and chown, so the layer tests run on
@@ -1635,7 +1643,16 @@ rootTest(
 	"layer copy keeps state links and retargets cache links lazily",
 	() => {
 		const workerHome = freshDir("worker-home");
-		const turnHome = freshTurnHome("copy-proj");
+		// Root-gated: as root, ensureLayerCopy's closing setupTurnHome drops
+		// the private-home setup child to the turn uid, and that child must
+		// traverse the turn home's fixture ancestors to pin the home and the
+		// copy. A plain mkdtemp dir under the suite TMPDIR is root-only
+		// (mode 0700), so the child's first open dies with EACCES. The
+		// cross-uid homes root (/tmp, mode 0711) is traversable for the uid,
+		// which still cannot list or write it; the worker home needs no
+		// change, the child only reads symlink target strings of it. The
+		// turn-uid run skips this root test and keeps the plain fixture.
+		const turnHome = freshTurnHome("copy-proj", isRoot);
 		const ids = projectTurnUid("copy-proj");
 		const layerDir = join(workerHome, ".alate", "layers", "l1");
 		mkdirSync(join(layerDir, ".omp", "agent"), { recursive: true });
@@ -1672,7 +1689,10 @@ rootTest(
 
 rootTest("a stale copy whose source layer is gone is pruned", () => {
 	const workerHome = freshDir("worker-home3");
-	const turnHome = freshTurnHome("prune-proj");
+	// Same root-gated homes root as the lazy-copy test above: this test's
+	// ensureLayerCopy also drops the setup child to the turn uid, which must
+	// traverse the root-only mkdtemp ancestors otherwise.
+	const turnHome = freshTurnHome("prune-proj", isRoot);
 	const ids = projectTurnUid("prune-proj");
 	const layersShared = join(workerHome, ".alate", "layers");
 	mkdirSync(layersShared, { recursive: true });
@@ -3417,7 +3437,26 @@ try {
 			expect(append("AGENTS.md", exclude)).toBe(0);
 			expect(append("x", config)).not.toBe(0);
 			expect(readFileSync(exclude, "utf8")).toBe("AGENTS.md\n");
-			expect(readFileSync(config, "utf8")).toBe(configBefore);
+			if (isRoot) {
+				// Root ignores the turn-uid restriction on its own layout
+				// pass: prepareRunWorkspace's privileged branch runs
+				// protectPinned, whose ensureNoAutoPackRefs appends the
+				// OTTR-1400 no-packing defaults to .git/config once (the
+				// first, worktree-mode call; the key check keeps the second
+				// call from appending again). A root run therefore reads
+				// exactly these entries behind the original bytes.
+				const block =
+					'[gc]\n\tpackRefs = false\n[maintenance "pack-refs"]\n\tenabled = false\n\tauto = false\n';
+				expect(readFileSync(config, "utf8")).toBe(
+					configBefore.endsWith("\n")
+						? configBefore + block
+						: `${configBefore}\n${block}`,
+				);
+			} else {
+				// A real turn uid runs no protected layout (the privileged
+				// branch is euid-gated): the config bytes stay unchanged.
+				expect(readFileSync(config, "utf8")).toBe(configBefore);
+			}
 		},
 	);
 

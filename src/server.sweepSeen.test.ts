@@ -2,7 +2,7 @@
 // before the saved baseline. The recent unseen completion is the only candidate.
 import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { seedDemo } from "../scripts/demo-data.ts";
@@ -12,6 +12,7 @@ import { doneReadKey } from "./types.ts";
 const REPO = resolve(import.meta.dir, "..");
 const MIN = 60_000;
 const HOUR = 60 * MIN;
+const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
 
 // The spawned board is an external child process: the readiness poll below
 // awaits its HTTP port on the real clock at a fixed interval with a deadline —
@@ -90,6 +91,24 @@ describe("server sweep seen wiring (OTTR-1259)", () => {
 		delete env.OTTR_VM_RUNNER_URL;
 		delete env.OTTR_VM_RUNNER_TOKEN;
 		delete env.OTTR_WORKER_TOKEN;
+		if (isRoot) {
+			// Root-gated: as uid 0 the board takes root-only boot paths the
+			// turn-uid run never takes: mergeTurnIsolationEnabled() turns on
+			// and the boot starts the omp auth-broker/auth-gateway children
+			// with the ambient home, and reconcileLayerUse walks
+			// [HOME, boardOmpHome()]. Under a root runner that home is the
+			// container's real /root with the shared agent.db, oauth and alate
+			// layers — container state this test never planted. Pin the
+			// board's home to an empty fixture dir so every HOME-derived path
+			// lands inside the fixture; PI_CODING_AGENT_DIR would override the
+			// HOME-derived agent dir, and OTTR_BOARD_OMP_HOME would override
+			// boardOmpHome(). A turn-uid run keeps the ambient home.
+			const boardHome = join(root, "board-home");
+			mkdirSync(boardHome, { recursive: true, mode: 0o755 });
+			env.HOME = boardHome;
+			env.PI_CODING_AGENT_DIR = join(boardHome, ".omp", "agent");
+			delete env.OTTR_BOARD_OMP_HOME;
+		}
 		const board = Bun.spawn(["bun", "src/server.ts"], {
 			cwd: REPO,
 			env: {

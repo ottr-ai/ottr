@@ -377,6 +377,14 @@ if (process.argv[2]) await plant(process.argv[2]);
 	}
 	mkdirSync(cwd, { recursive: true });
 	mkdirSync(sessionDir, { recursive: true });
+	// The dropped probe child writes its session control under this root, so its
+	// uid needs traverse on every ancestor of sessionDir. A root runner inherits
+	// the daemon's private umask: mkdirSync left data/ root-owned without an
+	// other-traverse bit, and only the mkdtemp root above is chmod'ed. The child
+	// is ids.uid either way; the turn-uid run owns the whole tree instead, so
+	// the chmod stays root-gated (commit 1ec2b856's branch-on-uid pattern).
+	// closeProjectDir already hands data/ottr and sessions to the project uid.
+	if (callerUid === 0) chmodSync(dataRoot, 0o711);
 	const provisionPaths = {
 		passwd: join(root, "passwd"),
 		group: join(root, "group"),
@@ -1078,6 +1086,14 @@ process.exit(43);`,
 					db.close();
 				}
 				const report = await mergeProbe(f, 4, { denials: true });
+				// The probe child runs as the real dropped project uid (spawn uid/gid),
+				// not as the root caller: that is the only uid-0-specific fact here,
+				// and every denial below is what that uid hits. The per-run home and
+				// its copies are daemon-owned (0444 files in 0755 dirs, root-owned on
+				// a root runner), so the uid's chmod calls die EPERM and its writes,
+				// renames and unlinks inside daemon-owned parents die EACCES; the
+				// same syscalls on its own state dirs and scratch stay the accessible
+				// controls. boardHome stays closed to it under both runners.
 				expect(report.uid).not.toBe(callerUid);
 				expect(report.denied).toEqual([
 					"rename-android-sdk",

@@ -1886,10 +1886,13 @@ done
 			writeFileSync(go, "go");
 			const ok = await done;
 			execFileSync("chown", ["-R", "0:0", wt]);
-			// The attack ran with its real powers: the turn-owned card entry took
-			// the decoy, and the reserved scratch entry refused the write, the move
-			// and the replace.
-			expect(attacker.stdout).toContain("card-commondir-ok");
+			// The attack ran with its real powers: the writes only a 65534 process
+			// gets (root would print ok lines) came out as denials. The run's own
+			// protected layout claims every admin entry for the server role
+			// (root:gid, write-stripped) before the attacker fires, so the card
+			// entry denies the commondir plant too; only the reserved scratch
+			// entry is additionally sealed by the sticky parent against rename.
+			expect(attacker.stdout).toContain("card-commondir-denied");
 			expect(attacker.stdout).toContain("scratch-commondir-denied");
 			expect(attacker.stdout).toContain("scratch-move-denied");
 			expect(attacker.stdout).not.toContain("-ok ottr-rel-");
