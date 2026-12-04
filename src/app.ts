@@ -506,6 +506,7 @@ import {
 	type CardRef,
 	type CheckRoutingSetting,
 	DONE_PAGE,
+	type DoneTopicsResponse,
 	doneReadKey,
 	type HostFault,
 	type ListedTask,
@@ -540,7 +541,7 @@ import {
 	type WorkCheckBlocker,
 } from "./types.ts";
 import board from "./ui/index.html";
-import { matchesQuery, SLOT_STAGES, slotUse } from "./ui/queue.ts";
+import { matchesQuery, onBoard, SLOT_STAGES, slotUse } from "./ui/queue.ts";
 import {
 	isUpdateCommit,
 	parseUpdateHostHeartbeat,
@@ -10624,6 +10625,41 @@ export async function createApp(deps: AppDeps) {
 		return json(await donePage(e, page, q));
 	}
 
+	/** The Done-by-topic page (docs/specs/done-by-topic.md): every settled card the
+	 * board keeps (onBoard drops settled retro cards), no paging and no cap. Light rows
+	 * from the store list, not taskCardOf cards; the shown name resolves exactly like
+	 * the card build and the done search (frozenTitleFrom on the shared snapshot). */
+	async function handleGETProjectsDoneTopicsByProject(
+		req: BunRequest<"/api/projects/:project/done/topics">,
+	): Promise<Response> {
+		const e = deps.projects.get(req.params.project);
+		if (!e) return json({ error: "unknown project" }, 404);
+		if (e.gitless) return json({ error: "init a git repository first" }, 409);
+		const settled = (await e.store.listTasks()).filter(
+			(t) => (t.stage === "done" || t.cancelledAt !== null) && onBoard(t),
+		);
+		// Server order is a convenience: the page re-sorts with its own tie-break.
+		settled.sort((a, b) => newestLanded(a, b));
+		const ctx = await projectCardCtx(e);
+		const rows: DoneTopicsResponse["rows"] = [];
+		for (const t of settled) {
+			rows.push({
+				id: t.id,
+				title: t.title,
+				sessionTitle: await e.store.frozenTitleFrom(
+					t,
+					ctx.facts.titles.get(t.id) ?? null,
+					ctx.sessions,
+				),
+				topic: t.topic,
+				landedAt: t.cancelledAt ?? t.doneAt ?? t.updatedAt,
+				cancelled: t.cancelledAt !== null,
+			});
+			if (rows.length % 100 === 0) await yieldLoop();
+		}
+		return json({ rows } satisfies DoneTopicsResponse);
+	}
+
 	async function handlePOSTProjectsReleaseSummaryByProject(
 		req: BunRequest<"/api/projects/:project/release-summary">,
 	): Promise<Response> {
@@ -17719,6 +17755,13 @@ export async function createApp(deps: AppDeps) {
 		"/projects/:project/tasks/:id": devUi
 			? board
 			: async (req) => await boardHtml(req),
+		// The Done-by-topic page and its drawer path (docs/specs/done-by-topic.md).
+		"/projects/:project/done": devUi
+			? board
+			: async (req) => await boardHtml(req),
+		"/projects/:project/done/tasks/:id": devUi
+			? board
+			: async (req) => await boardHtml(req),
 		"/settings": devUi ? board : async (req) => await boardHtml(req),
 		"/system": devUi ? board : async (req) => await boardHtml(req),
 		"/settings/:project": devUi ? board : async (req) => await boardHtml(req),
@@ -18429,6 +18472,14 @@ export async function createApp(deps: AppDeps) {
 		"/api/projects/:project/done": {
 			GET: async (req) =>
 				await api(req, async () => await handleGETProjectsDoneByProject(req)),
+		},
+		// The Done-by-topic page: every settled card as a light row (done-by-topic.md).
+		"/api/projects/:project/done/topics": {
+			GET: async (req) =>
+				await api(
+					req,
+					async () => await handleGETProjectsDoneTopicsByProject(req),
+				),
 		},
 		// The composer's opt-in Deepen: a model rewrites the draft; the user accepts before anything runs.
 		"/api/projects/:project/deepen": {

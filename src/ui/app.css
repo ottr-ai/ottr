@@ -3118,8 +3118,8 @@ a[data-card-link] {
 	background: var(--card-hover);
 	border-color: var(--line-hover);
 }
-/* The settings row is the menu's one link: anchors miss the button base, so it
-   repeats the box a menu button gets, in the ghost colors. */
+/* The menu's links (Done by topic, Project settings): anchors miss the button base, so
+   they repeat the box a menu button gets, in the ghost colors. */
 .project-menu a {
 	display: inline-flex;
 	align-items: center;
@@ -4212,6 +4212,133 @@ a.pr-link:hover {
 @media (prefers-reduced-motion: reduce) {
 	.chev {
 		transition: none;
+	}
+}
+
+/* ---- Done-by-topic page (docs/specs/done-by-topic.md) ---- */
+
+.done-topics {
+	display: flex;
+	flex-direction: column;
+	gap: 20px; /* the board's header-to-content space */
+	/* A one-column list reads best at a line length, not across a wide monitor. */
+	max-width: 960px;
+}
+.done-topics-sub {
+	margin: 2px 0 0;
+	font-size: 12.5px;
+	color: var(--dim);
+}
+/* The Back link wears the ghost button box, like the project menu's links. */
+.done-topics-back {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	min-height: 32px;
+	padding: 0 10px;
+	font-size: 13.5px;
+	color: var(--text);
+	white-space: nowrap;
+	text-decoration: none;
+	border: 1px solid transparent;
+	border-radius: 4px;
+}
+.done-topics-back:hover {
+	color: var(--text-strong);
+	background: var(--card);
+	border-color: var(--line);
+}
+.done-topics-state {
+	margin: 0;
+	font-size: 13px;
+	color: var(--text);
+}
+.done-topics-groups {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+.done-topic {
+	background: var(--panel);
+	border: 1px solid var(--line-soft);
+	border-radius: 6px;
+}
+.done-topic h2 {
+	margin: 0;
+	font: inherit;
+}
+.done-topic-head {
+	justify-content: flex-start; /* the global button rule centers; a group head sits left */
+	gap: 8px;
+	width: 100%;
+	padding: 0 12px;
+	font-weight: 600;
+	text-align: left;
+	background: transparent;
+	border: 0;
+	border-radius: 6px;
+}
+.done-topic-head:hover {
+	background: var(--card-hover);
+}
+.done-topic-label {
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+.done-topic[data-collapsed] .chev {
+	transform: rotate(-90deg);
+}
+.done-topic-rows {
+	display: flex;
+	flex-direction: column;
+	margin: 0;
+	padding: 0 6px 6px;
+	list-style: none;
+}
+/* One line per card: the title ellipsizes, so a phone never scrolls sideways. */
+.done-topic-row {
+	display: flex;
+	align-items: baseline;
+	gap: 10px;
+	min-height: 32px;
+	padding: 6px 8px;
+	color: var(--text);
+	text-decoration: none;
+	border-radius: 4px;
+}
+.done-topic-row:hover {
+	color: var(--text-strong);
+	background: var(--card-hover);
+}
+.done-topic-id {
+	flex: none;
+	font-family: var(--mono);
+	font-size: 12px;
+	font-variant-numeric: tabular-nums;
+	color: var(--dim);
+}
+.done-topic-name {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.done-topic-date {
+	flex: none;
+	font-size: 12px;
+	font-variant-numeric: tabular-nums;
+	color: var(--dim);
+	white-space: nowrap;
+}
+.done-topic .lane-more {
+	width: calc(100% - 12px);
+	margin: 0 6px 6px;
+}
+/* A narrow pane gives the title the date's width; the drawer still shows the date. */
+@container (max-width: 400px) {
+	.done-topic-date {
+		display: none;
 	}
 }
 

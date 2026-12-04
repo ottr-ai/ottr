@@ -208,6 +208,9 @@ One card skips the requeue. A tracker death can land between the server merge pu
 The board state carries a small window, not full task history. **Show more** loads
 older cards a page at a time. Click any loaded card to open its drawer.
 A task URL also opens the drawer for a card outside the current state window.
+The project menu's **Done by topic** item opens a separate page with every done and cancelled card of the project.
+The page groups the cards by their topic, from A to Z, with **No topic** and **Cancelled** last.
+Each group opens 20 cards at a time, the search field uses the board search rule, and a card opens its drawer over the page.
 
 On phones, stage tabs keep equal widths and complete labels.
 Scroll the tab strip to reach more stages.

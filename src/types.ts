@@ -1678,6 +1678,24 @@ export type ResearchSteps = "yes" | "no" | "unknown";
  * done window (app.ts) and the UI's fetch step (ui/app.tsx). */
 export const DONE_PAGE = 20;
 
+/** One row of the Done-by-topic page (docs/specs/done-by-topic.md): a settled card in
+ * the light shape GET /api/projects/:project/done/topics serves, no full card build. */
+export interface DoneTopicRow {
+	id: string;
+	title: string;
+	/** The card's shown name, resolved like TaskCard.sessionTitle (frozenTitleFrom). */
+	sessionTitle: string;
+	topic: string | null;
+	/** cancelledAt ?? doneAt ?? updatedAt, the newestLanded clock. */
+	landedAt: number;
+	cancelled: boolean;
+}
+
+/** GET /api/projects/:project/done/topics: every settled card the board keeps (onBoard). */
+export interface DoneTopicsResponse {
+	rows: DoneTopicRow[];
+}
+
 /** Done order: latest landing first. doneAt stamps each entry into Done (the done clock);
  * a cancelled card orders by its cancel time. Shared by the server's Done window and the
  * UI's Done lane sort. */

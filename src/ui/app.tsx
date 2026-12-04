@@ -67,6 +67,9 @@ import {
 	askAnswerParts,
 	askAnswerWithNote,
 	type CardRef,
+	DONE_PAGE,
+	type DoneTopicRow,
+	type DoneTopicsResponse,
 	doneReadKey,
 	type GhStatus,
 	type HostedCreditsView,
@@ -129,6 +132,7 @@ import {
 	pickDiffSections,
 	splitDiffSections,
 } from "./diff.ts";
+import { groupDoneTopics } from "./doneTopics.ts";
 import type { CardPos } from "./flight.ts";
 import { freshTaskIds, listSlides, stageFlights } from "./flight.ts";
 import logo from "./icon-192.png";
@@ -246,6 +250,9 @@ import {
 	sweepVerdictLabel,
 } from "./queue.ts";
 import {
+	donePath,
+	doneSub,
+	doneTaskPath,
 	historyTask,
 	migrateHash,
 	navClick,
@@ -4397,8 +4404,12 @@ function ProjectMenu(p: {
 	startReview: () => void;
 	showRelease: () => void;
 	showDiagrams: () => void;
+	/** SPA navigation for the Done-by-topic link; absent in test mounts, where the link
+	 *  navigates the plain way. */
+	navigate?: (path: string) => void;
 }) {
 	const project = p.project;
+	const navigate = p.navigate;
 	const reviewNote = skillGapNote(p.userLayer, "review");
 	return (
 		<>
@@ -4491,6 +4502,21 @@ function ProjectMenu(p: {
 						<Icon name="workflow" />
 						Show diagrams
 					</button>
+				)}
+				{/* A real link like Project settings: a middle click opens the page in a new
+				    tab. A gitless project has no cards (its topics route answers 409). */}
+				{!project.gitless && (
+					<a
+						className="ghost"
+						href={donePath(project.name)}
+						title="Every settled card of this project, grouped by topic"
+						onClick={
+							navigate === undefined ? undefined : (e) => navClick(e, navigate)
+						}
+					>
+						<Icon name="tag" />
+						Done by topic
+					</a>
 				)}
 				{/* A real link, so a middle click opens the project's settings page in a
 				    new tab; a plain click walks the popstate path. */}
@@ -4898,6 +4924,268 @@ export function wideGraph(
 	const wide = new Map<string, TaskCard>();
 	for (const t of boardTasks) if (t.project === project) wide.set(t.id, t);
 	return projectGraph(cardIndex, project).map((g) => wide.get(g.id) ?? g);
+}
+
+/** The Done-by-topic page's fetch state: the rows (null until the first answer) and the
+ * last fetch's error (null after a success). */
+type DoneTopicsLoad = { rows: DoneTopicRow[] | null; error: string | null };
+
+/** One project's settled cards grouped by topic (docs/specs/done-by-topic.md). The rows
+ * come from the topics route, not the state window, so the page lists every settled card.
+ * The view state (open groups, Show more counts, search) lives here, and App keeps the
+ * page mounted while the drawer is open, so a refetch or a drawer visit keeps it. */
+export function DoneTopicsPage({
+	project,
+	tasks,
+	openTask,
+	navigate,
+}: {
+	project: ProjectView;
+	/** This project's cards in the state window: a new settled id among them refetches. */
+	tasks: TaskCard[];
+	openTask: (id: string, project?: string) => void;
+	navigate: (path: string) => void;
+}) {
+	const uid = useId();
+	const [load, setLoad] = useState<DoneTopicsLoad>({ rows: null, error: null });
+	const [attempt, setAttempt] = useState(0);
+	// Freshness: a new settled id in the pushed frame or a moved doneTotal refetches the
+	// rows. A string signature keeps an unchanged frame from a refetch.
+	const settledIds = useMemo(
+		() =>
+			tasks
+				.filter((t) => t.stage === "done" || t.cancelledAt !== null)
+				.map((t) => t.id)
+				.sort()
+				.join(" "),
+		[tasks],
+	);
+	const freshness = `${project.doneTotal} ${settledIds}`;
+	useEffect(() => {
+		let alive = true;
+		void fetch(`/api/projects/${encodeURIComponent(project.name)}/done/topics`)
+			.then(async (res) => {
+				if (!res.ok) throw new Error(`HTTP ${res.status}`);
+				return (await res.json()) as DoneTopicsResponse;
+			})
+			.then((body) => {
+				if (alive) setLoad({ rows: body.rows, error: null });
+			})
+			.catch((e: unknown) => {
+				// A failed refetch keeps the last rows: the page shows a notice with Retry.
+				const error = e instanceof Error ? e.message : String(e);
+				if (alive) setLoad((prev) => ({ rows: prev.rows, error }));
+			});
+		return () => {
+			alive = false;
+		};
+	}, [project.name, freshness, attempt]);
+	const retry = (): void => {
+		setLoad((prev) => ({ rows: prev.rows, error: null }));
+		setAttempt((a) => a + 1);
+	};
+	// The board's search rule and delay: the filter lands after the typing pause.
+	const [applied, applySearch] = useDelayedState(SEARCH_APPLY_MS);
+	const q = applied.trim();
+	const searching = q !== "";
+	// Open groups: the user's state, plus a separate state for the current search. A
+	// search opens every matching group; a click during it changes only the search
+	// state, which the clear drops, so the user's state comes back unchanged.
+	const [userOpen, setUserOpen] = useState<Record<string, boolean>>({});
+	const [searchOpen, setSearchOpen] = useState<Record<string, boolean>>({});
+	useEffect(() => {
+		if (!searching) setSearchOpen({});
+	}, [searching]);
+	const [limits, setLimits] = useState<Record<string, number>>({});
+	// Show more moves the focus to the first row it adds, so the keyboard keeps its place.
+	const focusRow = useRef<string | null>(null);
+	const rows = load.rows;
+	const groups = useMemo(() => groupDoneTopics(rows ?? []), [rows]);
+	const shown = groups.flatMap((group) => {
+		const matching = searching
+			? group.rows.filter((r) => matchesQuery(r, q))
+			: group.rows;
+		return matching.length === 0 ? [] : [{ group, matching }];
+	});
+	const total = rows?.length ?? 0;
+	const matchingTotal = shown.reduce((n, s) => n + s.matching.length, 0);
+	const retryButton = (
+		<button type="button" className="lane-retry" onClick={retry}>
+			Retry
+		</button>
+	);
+	return (
+		<section className="done-topics" aria-labelledby={`${uid}-title`}>
+			<header className="project-head">
+				<div className="project-id">
+					<ProjectLogo project={project} />
+					<div className="project-id-text">
+						<h1 id={`${uid}-title`}>{projectLabel(project)}</h1>
+						<p className="done-topics-sub">Done by topic</p>
+					</div>
+				</div>
+				<div className="project-actions">
+					<a
+						className="done-topics-back"
+						href={projectPath(project.name)}
+						onClick={(e) => navClick(e, navigate)}
+					>
+						<Icon name="chevron-left" size={14} />
+						Back to board
+					</a>
+					<span
+						className={searching ? "search-group filtered" : "search-group"}
+					>
+						<input
+							type="search"
+							className={searching ? "search filtered" : "search"}
+							placeholder="Search done cards"
+							aria-label="Search done cards"
+							// Uncontrolled, like the board search: a keystroke renders nothing.
+							defaultValue=""
+							onChange={(e) => applySearch(e.target.value)}
+						/>
+						<span
+							className="search-count"
+							role="status"
+							title={searching ? "Matching of total done cards" : "Done cards"}
+						>
+							{searching ? `${matchingTotal}/${total}` : total}
+						</span>
+					</span>
+				</div>
+			</header>
+			{rows === null ? (
+				load.error === null ? (
+					<p className="done-topics-state" role="status">
+						Loading the done cards…
+					</p>
+				) : (
+					<p className="done-topics-state" role="alert">
+						Loading the done cards failed: {load.error}. {retryButton}
+					</p>
+				)
+			) : (
+				<>
+					{load.error !== null && (
+						<p className="done-topics-state" role="status">
+							Refreshing the done cards failed: {load.error}. {retryButton}
+						</p>
+					)}
+					{total === 0 ? (
+						<p className="done-topics-state">No done cards yet.</p>
+					) : shown.length === 0 ? (
+						<p className="done-topics-state">No done cards match "{q}".</p>
+					) : (
+						<div className="done-topics-groups">
+							{shown.map(({ group, matching }, i) => {
+								const open = searching
+									? (searchOpen[group.key] ?? true)
+									: (userOpen[group.key] ?? false);
+								const limit = limits[group.key] ?? DONE_PAGE;
+								const visible = matching.slice(0, limit);
+								const hidden = matching.length - visible.length;
+								// Group keys hold spaces, so the body id takes the position.
+								const bodyId = `${uid}-group-${i}`;
+								return (
+									<section
+										key={group.key}
+										className="done-topic"
+										data-collapsed={open ? undefined : true}
+									>
+										<h2>
+											<button
+												type="button"
+												className="done-topic-head"
+												aria-expanded={open}
+												aria-controls={bodyId}
+												onClick={() =>
+													(searching ? setSearchOpen : setUserOpen)((s) => ({
+														...s,
+														[group.key]: !open,
+													}))
+												}
+											>
+												<svg
+													className="chev"
+													viewBox="0 0 8 8"
+													aria-hidden="true"
+												>
+													<path d="M2 3l2 2 2-2" />
+												</svg>
+												<span className="done-topic-label">{group.label}</span>
+												<span className="topic-count">
+													{searching
+														? `${matching.length}/${group.rows.length}`
+														: group.rows.length}
+												</span>
+											</button>
+										</h2>
+										<div id={bodyId} hidden={!open}>
+											{open && (
+												<ul className="done-topic-rows">
+													{visible.map((r) => (
+														<li key={r.id}>
+															<a
+																className="done-topic-row"
+																href={doneTaskPath(project.name, r.id)}
+																ref={
+																	r.id === focusRow.current
+																		? (el) => {
+																				if (el === null) return;
+																				el.focus();
+																				focusRow.current = null;
+																			}
+																		: undefined
+																}
+																onClick={(e) =>
+																	navClick(e, () =>
+																		openTask(r.id, project.name),
+																	)
+																}
+															>
+																<span className="done-topic-id">{r.id}</span>
+																<span className="done-topic-name">
+																	{r.sessionTitle || r.title}
+																</span>
+																<time
+																	className="done-topic-date"
+																	dateTime={new Date(r.landedAt).toISOString()}
+																>
+																	{landed(r.landedAt)}
+																</time>
+															</a>
+														</li>
+													))}
+												</ul>
+											)}
+											{open && hidden > 0 && (
+												<button
+													type="button"
+													className="lane-more"
+													aria-label={`Show more, ${hidden} more cards`}
+													onClick={() => {
+														focusRow.current = matching[limit]?.id ?? null;
+														setLimits((l) => ({
+															...l,
+															[group.key]: limit + DONE_PAGE,
+														}));
+													}}
+												>
+													Show more
+													<span className="topic-count">{hidden}</span>
+												</button>
+											)}
+										</div>
+									</section>
+								);
+							})}
+						</div>
+					)}
+				</>
+			)}
+		</section>
+	);
 }
 
 export function ProjectBoard({
@@ -5364,6 +5652,7 @@ export function ProjectBoard({
 						startReview={() => setShowReview(true)}
 						showRelease={() => setShowRelease(true)}
 						showDiagrams={() => setShowDiagrams(true)}
+						navigate={navigate}
 					/>
 				</div>
 			</header>
@@ -17900,6 +18189,12 @@ function shortcutInert(
 	return false;
 }
 
+/** The project name a view string names: the Done-by-topic view "done/<p>" names <p>, and
+ * any other view string is its own name (a non-project view then matches no project). */
+function viewProjectName(view: string): string {
+	return doneSub(view) ?? view;
+}
+
 /** The board's per-render view selection: the active project (or System/Settings route),
  * the card the drawer shows, and hosted mode. Pure reads, so the drawer sheet and the
  * keyboard shortcuts see the same values as the JSX below. */
@@ -17914,6 +18209,8 @@ function appViewSelection(
 ): {
 	hosted: boolean;
 	onSystem: boolean;
+	/** The Done-by-topic page of `project` (docs/specs/done-by-topic.md). */
+	onDone: boolean;
 	project: ProjectView | null;
 	settingsRoute: { onSettings: boolean; project: string | null };
 	overviewCurrent: boolean;
@@ -17928,7 +18225,9 @@ function appViewSelection(
 	const onSystem = !hosted && view === SYSTEM_VIEW;
 	const project = onSystem
 		? null
-		: (projects.find((p) => p.name === view) ?? null);
+		: (projects.find((p) => p.name === viewProjectName(view)) ?? null);
+	// The rail and the overview treat the Done-by-topic page as its project's view.
+	const onDone = project !== null && doneSub(view) !== null;
 	const settingsRoute = settingsSub(view);
 	const overviewCurrent =
 		project === null && !settingsRoute.onSettings && !onSystem;
@@ -17947,6 +18246,7 @@ function appViewSelection(
 	return {
 		hosted,
 		onSystem,
+		onDone,
 		project,
 		settingsRoute,
 		overviewCurrent,
@@ -19197,6 +19497,8 @@ function AppMainContent(p: {
 	hosted: boolean;
 	settingsRoute: { onSettings: boolean; project: string | null };
 	onSystem: boolean;
+	/** The Done-by-topic page of `project` replaces its board. */
+	onDone: boolean;
 	project: ProjectView | null;
 	projects: ProjectView[];
 	tasks: TaskCard[];
@@ -19223,6 +19525,7 @@ function AppMainContent(p: {
 		hosted,
 		settingsRoute,
 		onSystem,
+		onDone,
 		project,
 		projects,
 		tasks,
@@ -19272,6 +19575,14 @@ function AppMainContent(p: {
 			openTask={openTask}
 			navigate={navigate}
 			prov={prov}
+		/>
+	) : onDone ? (
+		<DoneTopicsPage
+			key={project.name}
+			project={project}
+			tasks={tasks.filter((t) => t.project === project.name)}
+			openTask={openTask}
+			navigate={navigate}
 		/>
 	) : (
 		<ProjectBoard
@@ -19696,7 +20007,7 @@ export function App() {
 	const [selectedProjectName, setSelectedProjectName] = useState<string | null>(
 		() => {
 			const path = readPath();
-			return path.task === null ? null : path.view;
+			return path.task === null ? null : viewProjectName(path.view);
 		},
 	);
 	const [fallbackTask, setFallbackTask] = useState<TaskCard | null>(null);
@@ -19815,13 +20126,20 @@ export function App() {
 			const projectName =
 				card?.project ??
 				explicitProject ??
-				projects.find((p) => p.name === view)?.name;
+				projects.find((p) => p.name === viewProjectName(view))?.name;
 			if (projectName === undefined) {
 				setError(`Cannot open task ${id}: no project is selected.`);
 				return;
 			}
-			history.pushState({ ompTask: id }, "", taskPath(projectName, id));
-			setView(projectName);
+			// The Done-by-topic page stays under its own card: the drawer opens over the
+			// page, and Back from it lands on the page. A card of another project (a
+			// lineage link in the drawer) leaves for that project's board.
+			if (doneSub(view) === projectName) {
+				history.pushState({ ompTask: id }, "", doneTaskPath(projectName, id));
+			} else {
+				history.pushState({ ompTask: id }, "", taskPath(projectName, id));
+				setView(projectName);
+			}
 			setSelectedProjectName(projectName);
 			setSelectedId(id);
 			// The read mark rides the windowed row: autoMarkOnOpen reads answered,
@@ -20050,7 +20368,9 @@ export function App() {
 			const id = historyTask(e.state, path.task);
 			setView(path.view);
 			setSelectedId(id);
-			setSelectedProjectName(path.task === null ? null : path.view);
+			setSelectedProjectName(
+				path.task === null ? null : viewProjectName(path.view),
+			);
 		};
 		window.addEventListener("popstate", onPop);
 		return () => window.removeEventListener("popstate", onPop);
@@ -20345,7 +20665,7 @@ export function App() {
 		selectedProjectName ??
 		(selectedId === null
 			? null
-			: (projects.find((p) => p.name === view)?.name ?? null));
+			: (projects.find((p) => p.name === viewProjectName(view))?.name ?? null));
 	const latestTaskSelection = useRef<{
 		id: string | null;
 		project: string | null;
@@ -20481,6 +20801,7 @@ export function App() {
 	const {
 		hosted,
 		onSystem,
+		onDone,
 		project,
 		settingsRoute,
 		overviewCurrent,
@@ -21010,6 +21331,7 @@ export function App() {
 							hosted={hosted}
 							settingsRoute={settingsRoute}
 							onSystem={onSystem}
+							onDone={onDone}
 							project={project}
 							projects={projects}
 							tasks={tasks}

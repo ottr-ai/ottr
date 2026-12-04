@@ -188,6 +188,7 @@ import {
 	UPDATE_HOLD_REASON,
 } from "./turn.ts";
 import type {
+	DoneTopicsResponse,
 	HostedCreditsView,
 	HostFault,
 	QuotaLimit,
@@ -23743,6 +23744,74 @@ describe("slim state and done pages (OTTR-965)", () => {
 		expect((await m.call("/api/projects/nope/done?page=1")).status).toBe(404);
 	});
 
+	test("the done topics endpoint serves every settled non-retro card as a light row", async () => {
+		const { st, projects } = await slimBoard("slim-topics");
+		const m = await mount({ projects });
+		const base = Date.now();
+		// 45 settled cards, more than two DONE_PAGE pages: the rows have no paging cap.
+		const done: string[] = [];
+		for (let i = 0; i < 40; i++)
+			done.push(await seedDone(st, `done ${i}`, base + i));
+		await st.updateTask(done[0]!, { topic: "Routing" });
+		const cancelled: string[] = [];
+		for (let i = 0; i < 5; i++) {
+			const t = await st.createTask(`cancelled ${i}`);
+			await st.updateTask(t.id, {
+				cancelledAt: base + 100 + i,
+				state: "idle",
+			});
+			cancelled.push(t.id);
+		}
+		const open = [
+			(await st.createTask("open one")).id,
+			(await st.createTask("open two")).id,
+		];
+		// A settled retro card stays off the board (onBoard), so off the page too.
+		const retro = await st.createTask("retro prompt", null, "retro");
+		await st.updateTask(retro.id, { stage: "done", state: "idle" });
+
+		const res = await m.call("/api/projects/slim-topics/done/topics");
+		expect(res.status).toBe(200);
+		const { rows } = (await res.json()) as DoneTopicsResponse;
+		expect(rows.length).toBe(45);
+		const ids = new Set(rows.map((r) => r.id));
+		for (const id of [...open, retro.id]) expect(ids.has(id)).toBe(false);
+		const listed = new Map((await st.listTasks()).map((t) => [t.id, t]));
+		const doneRow = rows.find((r) => r.id === done[0])!;
+		expect(listed.get(done[0]!)!.doneAt).not.toBeNull();
+		expect(doneRow.landedAt).toBe(listed.get(done[0]!)!.doneAt!);
+		expect(doneRow.cancelled).toBe(false);
+		expect(doneRow.topic).toBe("Routing");
+		expect(doneRow.sessionTitle).not.toBe("");
+		const cancelledRow = rows.find((r) => r.id === cancelled[2])!;
+		expect(cancelledRow.landedAt).toBe(base + 102);
+		expect(cancelledRow.cancelled).toBe(true);
+		expect(cancelledRow.topic).toBeNull();
+		// Light rows only: the six row fields, none of the card build's wide ones.
+		for (const row of rows)
+			expect(Object.keys(row).sort()).toEqual([
+				"cancelled",
+				"id",
+				"landedAt",
+				"sessionTitle",
+				"title",
+				"topic",
+			]);
+	});
+
+	test("the done topics endpoint rejects unknown and gitless projects", async () => {
+		const { projects } = await slimBoard("slim-topics-errors");
+		const gitless = await slimBoard("slim-topics-gitless");
+		gitless.projects.get("slim-topics-gitless")!.gitless = true;
+		const m = await mount({
+			projects: new Map([...projects, ...gitless.projects]),
+		});
+		expect((await m.call("/api/projects/nope/done/topics")).status).toBe(404);
+		const res = await m.call("/api/projects/slim-topics-gitless/done/topics");
+		expect(res.status).toBe(409);
+		expect(await res.json()).toEqual({ error: "init a git repository first" });
+	});
+
 	test("the done endpoint filters by the search query q", async () => {
 		const { st, projects } = await slimBoard("slim-search");
 		const m = await mount({ projects });
@@ -34089,6 +34158,8 @@ describe("fixed-path view routes (OTTR-405)", () => {
 		for (const path of [
 			"/projects/ottr",
 			"/projects/ottr/tasks/OTTR-1",
+			"/projects/ottr/done",
+			"/projects/ottr/done/tasks/OTTR-1",
 			"/settings",
 			"/settings/ottr",
 		]) {
@@ -34104,6 +34175,9 @@ describe("fixed-path view routes (OTTR-405)", () => {
 		expect((await get("/api/projects/nope/how-it-works")).status).toBe(404);
 		// One segment past a known view is still unknown.
 		expect((await get("/projects/ottr/tasks/OTTR-1/extra")).status).toBe(404);
+		expect((await get("/projects/ottr/done/tasks/OTTR-1/extra")).status).toBe(
+			404,
+		);
 	});
 });
 

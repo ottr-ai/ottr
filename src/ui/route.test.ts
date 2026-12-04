@@ -1,5 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
 import {
+	DONE_VIEW,
+	donePath,
+	doneSub,
+	doneTaskPath,
 	historyTask,
 	migrateHash,
 	navClick,
@@ -130,6 +134,70 @@ test("path builders encode every segment exactly once", () => {
 	expect(viewPath(SETTINGS_HASH)).toBe("/settings");
 	expect(viewPath(`${SETTINGS_HASH}/50%off`)).toBe("/settings/50%25off");
 	expect(viewPath(SYSTEM_VIEW)).toBe("/system");
+});
+
+test("readPath reads both Done-by-topic page paths", () => {
+	install("/projects/p/done");
+	expect(readPath()).toEqual({ view: `${DONE_VIEW}/p`, task: null });
+	install("/projects/p/done/tasks/OTTR-1");
+	expect(readPath()).toEqual({ view: `${DONE_VIEW}/p`, task: "OTTR-1" });
+});
+
+test("viewPath round-trips the Done-by-topic page path", () => {
+	install("/projects/p/done");
+	expect(viewPath(readPath().view)).toBe("/projects/p/done");
+	expect(donePath("p")).toBe("/projects/p/done");
+	expect(doneTaskPath("p", "a/b")).toBe("/projects/p/done/tasks/a%2Fb");
+	install(doneTaskPath("p", "a/b"));
+	expect(readPath()).toEqual({ view: `${DONE_VIEW}/p`, task: "a/b" });
+});
+
+// A project named "done" keeps its board path; only the segment after a project names
+// the page.
+test("a project named done keeps its board path and has its own page", () => {
+	install("/projects/done");
+	expect(readPath()).toEqual({ view: "done", task: null });
+	expect(viewPath("done")).toBe("/projects/done");
+	install("/projects/done/done");
+	expect(readPath()).toEqual({ view: "done/done", task: null });
+	expect(viewPath("done/done")).toBe("/projects/done/done");
+	install("/projects/done/done/tasks/X-1");
+	expect(readPath()).toEqual({ view: "done/done", task: "X-1" });
+	install("/projects/done/tasks/X-1");
+	expect(readPath()).toEqual({ view: "done", task: "X-1" });
+});
+
+test("the Done-by-topic page decodes a project name exactly once", () => {
+	const name = "a b%c";
+	const path = donePath(name);
+	expect(path).toBe("/projects/a%20b%25c/done");
+	install(path);
+	const { view } = readPath();
+	expect(view).toBe(`${DONE_VIEW}/${name}`);
+	expect(doneSub(view)).toBe(name);
+	expect(viewPath(view)).toBe(path);
+	install(doneTaskPath(name, "X-1"));
+	expect(readPath()).toEqual({ view: `${DONE_VIEW}/${name}`, task: "X-1" });
+});
+
+test("doneSub names the page's project only for done/<project>", () => {
+	expect(doneSub("done")).toBeNull();
+	expect(doneSub("done/x")).toBe("x");
+	expect(doneSub("x")).toBeNull();
+	expect(doneSub(`${SETTINGS_HASH}/x`)).toBeNull();
+});
+
+test("readPath falls back to the overview on malformed Done-by-topic paths", () => {
+	install("/projects/p/done/extra");
+	expect(readPath()).toEqual({ view: "", task: null });
+	install("/projects/p/done/tasks");
+	expect(readPath()).toEqual({ view: "", task: null });
+	install("/projects/p/done/other/X-1");
+	expect(readPath()).toEqual({ view: "", task: null });
+	install("/projects/p/done/tasks/X-1/more");
+	expect(readPath()).toEqual({ view: "", task: null });
+	install("/projects/%zz/done");
+	expect(readPath()).toEqual({ view: "", task: null });
 });
 
 test("migrateHash rewrites the old hash URLs to paths", () => {

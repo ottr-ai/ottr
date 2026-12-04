@@ -1,10 +1,11 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type Node as HappyNode, Window } from "happy-dom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { perfMetrics } from "../perf.ts";
 import type {
 	ContainerRow,
+	DoneTopicRow,
 	ProjectView,
 	StateResponse,
 	SystemSnapshot,
@@ -3184,5 +3185,383 @@ test("an answered create keeps its placeholder while only another project carrie
 					'section.stage[data-stage="todo"] .card[data-task-id="XX-9"]',
 				) !== null,
 		);
+	});
+});
+
+// --- Done-by-topic page (docs/specs/done-by-topic.md) ---------------------------
+
+describe("Done by topic page", () => {
+	const topicsUrl = "/api/projects/alpha/done/topics";
+	const topicRow = (over: Partial<DoneTopicRow>): DoneTopicRow => ({
+		id: "BRD-1",
+		title: "Board row",
+		sessionTitle: "",
+		topic: "Board",
+		landedAt: 1000,
+		cancelled: false,
+		...over,
+	});
+	/** 25 Board rows, two api rows, one row with no topic, and one cancelled Board row:
+	 * 29 settled cards, none of them in the state window. */
+	const topicRows = (): DoneTopicRow[] => [
+		...Array.from({ length: 25 }, (_, j) =>
+			topicRow({
+				id: `BRD-${j + 1}`,
+				title: `Board ${j + 1}`,
+				landedAt: 1000 + j,
+			}),
+		),
+		topicRow({ id: "API-1", title: "Api one", topic: "api", landedAt: 500 }),
+		topicRow({
+			id: "API-2",
+			title: "Api two",
+			sessionTitle: "Api second",
+			topic: "api",
+			landedAt: 600,
+		}),
+		topicRow({ id: "LOOSE-1", title: "Loose", topic: null, landedAt: 700 }),
+		topicRow({ id: "GONE-1", title: "Gone", cancelled: true, landedAt: 800 }),
+	];
+	/** Serves the topics route with the current `rows()` (plus `extra` answers) and
+	 * records every request URL. */
+	const serveTopics = (
+		rows: () => DoneTopicRow[],
+		extra: (url: string) => Response | null = () => null,
+	): string[] => {
+		const requests: string[] = [];
+		setFetch((url) => {
+			requests.push(url);
+			if (url === topicsUrl) return jsonRes({ rows: rows() });
+			return extra(url);
+		});
+		return requests;
+	};
+	const topicsLoaded = (): boolean =>
+		document.querySelector(".done-topics-groups") !== null;
+	const heads = (): HTMLButtonElement[] => [
+		...document.querySelectorAll<HTMLButtonElement>(".done-topic-head"),
+	];
+	const headOf = (label: string): HTMLButtonElement | null =>
+		heads().find(
+			(h) => h.querySelector(".done-topic-label")?.textContent === label,
+		) ?? null;
+	/** Each group head as "label count expanded". */
+	const headLines = (): string[] =>
+		heads().map(
+			(h) =>
+				`${h.querySelector(".done-topic-label")?.textContent} ${h.querySelector(".topic-count")?.textContent} ${h.getAttribute("aria-expanded")}`,
+		);
+	const rowIds = (label: string): string[] =>
+		[
+			...(headOf(label)
+				?.closest(".done-topic")
+				?.querySelectorAll(".done-topic-row .done-topic-id") ?? []),
+		].map((el) => el.textContent ?? "");
+	const pageCount = (): string | null =>
+		document.querySelector(".done-topics .search-count")?.textContent ?? null;
+	const search = async (value: string): Promise<void> => {
+		const input = document.querySelector<HTMLInputElement>(
+			'input[aria-label="Search done cards"]',
+		);
+		expect(input).not.toBeNull();
+		await act(async () => {
+			onChangeOf(input!)({ target: { value } });
+		});
+	};
+	const cleanUp = async (): Promise<void> => {
+		await unmountApp();
+		setFetch(null);
+		setFrame(null);
+	};
+
+	test("the project menu links the page, and a gitless project has no link", async () => {
+		const requests = serveTopics(topicRows);
+		await mountAt("/projects/alpha");
+		try {
+			const link = document.querySelector<HTMLAnchorElement>(
+				'#project-more a[href="/projects/alpha/done"]',
+			);
+			expect(link?.textContent).toBe("Done by topic");
+			await click(link!);
+			await waitFor(topicsLoaded);
+			expect(window.location.pathname).toBe("/projects/alpha/done");
+			expect(requests).toContain(topicsUrl);
+			expect(document.querySelector(".done-topics h1")?.textContent).toBe(
+				"Alpha",
+			);
+			// Back to board is a plain path link to the project's board.
+			const back = document.querySelector<HTMLAnchorElement>(
+				'.done-topics a[href="/projects/alpha"]',
+			);
+			expect(back?.textContent).toBe("Back to board");
+			await click(back!);
+			await waitFor(() => header() === "Alpha");
+			expect(window.location.pathname).toBe("/projects/alpha");
+
+			await unmountApp();
+			setFrame({
+				...state,
+				projects: [{ ...projects[0]!, gitless: true }, projects[1]!],
+			} as StateResponse);
+			await mountAt("/projects/alpha");
+			expect(document.querySelector("#project-more")).not.toBeNull();
+			expect(
+				document.querySelector('#project-more a[href="/projects/alpha/done"]'),
+			).toBeNull();
+		} finally {
+			await cleanUp();
+		}
+	});
+
+	test("every group starts collapsed with its count, topics A to Z, then No topic and Cancelled", async () => {
+		const requests = serveTopics(topicRows);
+		await mountAt("/projects/alpha/done", topicsLoaded);
+		try {
+			expect(headLines()).toEqual([
+				"api 2 false",
+				"Board 25 false",
+				"No topic 1 false",
+				"Cancelled 1 false",
+			]);
+			expect(document.querySelector(".done-topic-row")).toBeNull();
+			expect(pageCount()).toBe("29");
+			expect(requests.filter((u) => u === topicsUrl).length).toBe(1);
+		} finally {
+			await cleanUp();
+		}
+	});
+
+	test("an open group of 25 shows 20 rows and Show more with 5 hidden; a click shows all", async () => {
+		serveTopics(topicRows);
+		await mountAt("/projects/alpha/done", topicsLoaded);
+		try {
+			await click(headOf("Board")!);
+			expect(headOf("Board")?.getAttribute("aria-expanded")).toBe("true");
+			// Newest landing first.
+			expect(rowIds("Board")).toEqual(
+				Array.from({ length: 20 }, (_, j) => `BRD-${25 - j}`),
+			);
+			const more = headOf("Board")
+				?.closest(".done-topic")
+				?.querySelector<HTMLButtonElement>("button.lane-more");
+			expect(more?.querySelector(".topic-count")?.textContent).toBe("5");
+			await click(more!);
+			expect(rowIds("Board").length).toBe(25);
+			expect(
+				headOf("Board")?.closest(".done-topic")?.querySelector(".lane-more"),
+			).toBeNull();
+			// A row is a real link to the drawer path of its card.
+			expect(
+				document.querySelector(".done-topic-row")?.getAttribute("href"),
+			).toBe("/projects/alpha/done/tasks/BRD-25");
+		} finally {
+			await cleanUp();
+		}
+	});
+
+	test("a search for an id shows only its group, open, with matching/total counts", async () => {
+		serveTopics(topicRows);
+		await mountAt("/projects/alpha/done", topicsLoaded);
+		try {
+			// The user opens Board before the search.
+			await click(headOf("Board")!);
+			await search("API-2");
+			await waitFor(() => heads().length === 1);
+			expect(headLines()).toEqual(["api 1/2 true"]);
+			expect(rowIds("api")).toEqual(["API-2"]);
+			expect(pageCount()).toBe("1/29");
+			// The shown name is the session title when it has one.
+			expect(document.querySelector(".done-topic-name")?.textContent).toBe(
+				"Api second",
+			);
+			// A click during the search changes only the search's state ...
+			await click(headOf("api")!);
+			expect(headLines()).toEqual(["api 1/2 false"]);
+			// ... so the clear brings back the state from before the search.
+			await search("");
+			await waitFor(() => heads().length === 4);
+			expect(headLines()).toEqual([
+				"api 2 false",
+				"Board 25 true",
+				"No topic 1 false",
+				"Cancelled 1 false",
+			]);
+			expect(pageCount()).toBe("29");
+			// A new search opens its matches again.
+			await search("api-2");
+			await waitFor(() => heads().length === 1);
+			expect(headLines()).toEqual(["api 1/2 true"]);
+			await search("no such card");
+			await waitFor(
+				() =>
+					document.body.textContent?.includes(
+						'No done cards match "no such card".',
+					) === true,
+			);
+			expect(heads().length).toBe(0);
+			expect(pageCount()).toBe("0/29");
+		} finally {
+			await cleanUp();
+		}
+	});
+
+	test("a row outside the state window opens its drawer on the page's own path", async () => {
+		// BRD-10 sits on the open group's first page (BRD-25 down to BRD-6).
+		const detailUrl = "/api/projects/alpha/tasks/BRD-10";
+		const boardTen = card({
+			id: "BRD-10",
+			title: "Board 10",
+			sessionTitle: "Board 10",
+			stage: "done",
+			state: "idle",
+			doneAt: 1009,
+			revision: 1,
+		});
+		const requests = serveTopics(topicRows, (url) =>
+			url === detailUrl ? jsonRes(wideOf(boardTen)) : null,
+		);
+		expect(state.tasks.some((t) => t.id === "BRD-10")).toBe(false);
+		await mountAt("/projects/alpha/done", topicsLoaded);
+		try {
+			await click(headOf("Board")!);
+			const row = (): HTMLAnchorElement | null =>
+				document.querySelector<HTMLAnchorElement>(
+					'a.done-topic-row[href="/projects/alpha/done/tasks/BRD-10"]',
+				);
+			await click(row()!);
+			await waitFor(() => drawerHasTitle("Board 10"));
+			expect(window.location.pathname).toBe(
+				"/projects/alpha/done/tasks/BRD-10",
+			);
+			expect(requests).toContain(detailUrl);
+			// The page stays under the drawer.
+			expect(topicsLoaded()).toBe(true);
+
+			// Close returns to the page path, the group still open.
+			const close = drawer()?.querySelector<HTMLButtonElement>(
+				'button[aria-label="Close"]',
+			);
+			expect(close).not.toBeNull();
+			await click(close!);
+			await waitFor(
+				() =>
+					!drawerOpen() && window.location.pathname === "/projects/alpha/done",
+			);
+			expect(headOf("Board")?.getAttribute("aria-expanded")).toBe("true");
+			expect(rowIds("Board").length).toBe(20);
+
+			// Back after a row click closes the drawer and keeps the page.
+			await click(row()!);
+			await waitFor(() => drawerHasTitle("Board 10"));
+			await act(async () => {
+				window.history.back();
+			});
+			await waitFor(
+				() =>
+					!drawerOpen() && window.location.pathname === "/projects/alpha/done",
+			);
+			expect(headOf("Board")?.getAttribute("aria-expanded")).toBe("true");
+			// The page's rows came from one fetch: the drawer visits refetched nothing.
+			expect(requests.filter((u) => u === topicsUrl).length).toBe(1);
+		} finally {
+			await cleanUp();
+		}
+	});
+
+	test("a pasted drawer path opens the page with that card's drawer", async () => {
+		const detailUrl = "/api/projects/alpha/tasks/API-1";
+		const apiOne = card({
+			id: "API-1",
+			title: "Api one",
+			sessionTitle: "Api one",
+			stage: "done",
+			state: "idle",
+			doneAt: 500,
+			revision: 1,
+		});
+		const requests = serveTopics(topicRows, (url) =>
+			url === detailUrl ? jsonRes(wideOf(apiOne)) : null,
+		);
+		await mountAt("/projects/alpha/done/tasks/API-1", () =>
+			drawerHasTitle("Api one"),
+		);
+		try {
+			await waitFor(topicsLoaded);
+			expect(requests).toContain(detailUrl);
+			const close = drawer()?.querySelector<HTMLButtonElement>(
+				'button[aria-label="Close"]',
+			);
+			await click(close!);
+			await waitFor(
+				() =>
+					!drawerOpen() && window.location.pathname === "/projects/alpha/done",
+			);
+			expect(topicsLoaded()).toBe(true);
+		} finally {
+			await cleanUp();
+		}
+	});
+
+	test("a new settled card in the pushed state refetches the rows and keeps open groups", async () => {
+		let rows = topicRows();
+		const requests = serveTopics(() => rows);
+		const topicFetches = (): number =>
+			requests.filter((u) => u === topicsUrl).length;
+		await mountAt("/projects/alpha/done", topicsLoaded);
+		try {
+			await click(headOf("api")!);
+			await click(headOf("Board")!);
+			const more = headOf("Board")
+				?.closest(".done-topic")
+				?.querySelector<HTMLButtonElement>("button.lane-more");
+			await click(more!);
+			expect(topicFetches()).toBe(1);
+			// A frame without a new settled card refetches nothing.
+			await act(async () => {
+				refreshState();
+				const { promise, resolve } = Promise.withResolvers<void>();
+				setTimeout(resolve, 20);
+				await promise;
+			});
+			expect(topicFetches()).toBe(1);
+
+			rows = [
+				...rows,
+				topicRow({
+					id: "NEW-1",
+					title: "New api",
+					topic: "api",
+					landedAt: 9000,
+				}),
+			];
+			setFrame({
+				...state,
+				tasks: [
+					...state.tasks,
+					card({
+						id: "NEW-1",
+						title: "New api",
+						sessionTitle: "New api",
+						stage: "done",
+						state: "idle",
+						doneAt: 9000,
+					}),
+				],
+			} as StateResponse);
+			refreshState();
+			await waitFor(() => headOf("api")?.textContent?.endsWith("3") === true);
+			expect(topicFetches()).toBe(2);
+			expect(headLines()).toEqual([
+				"api 3 true",
+				"Board 25 true",
+				"No topic 1 false",
+				"Cancelled 1 false",
+			]);
+			expect(rowIds("api")).toEqual(["NEW-1", "API-2", "API-1"]);
+			// The Show more count survives the refetch too.
+			expect(rowIds("Board").length).toBe(25);
+		} finally {
+			await cleanUp();
+		}
 	});
 });

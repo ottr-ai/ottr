@@ -16,6 +16,19 @@ export function settingsSub(view: string): {
 	return { onSettings: false, project: null };
 }
 
+/** The Done-by-topic page's view prefix and path segment: "done/<project>" is that
+ * project's settled cards grouped by topic (docs/specs/done-by-topic.md). A bare "done" is
+ * a project named "done", not this page. */
+export const DONE_VIEW = "done";
+
+/** The project of a "done/<project>" view, else null. `view` is already percent-decoded
+ * once (readPath()), so the name is not decoded again — see settingsSub(). */
+export function doneSub(view: string): string | null {
+	return view.startsWith(`${DONE_VIEW}/`)
+		? view.slice(DONE_VIEW.length + 1)
+		: null;
+}
+
 export interface PathView {
 	view: string;
 	task: string | null;
@@ -38,15 +51,17 @@ export function historyTask(
 
 /** The view string and open card id from location.pathname: "/" is the overview,
  * "/projects/<project>" a project, "/projects/<project>/tasks/<id>" that project with the
- * card's drawer open, "/settings" and "/settings/<project>" Settings, "/system" the System
- * view. Each segment is percent-decoded exactly once. An unknown or malformed path falls
- * back to the overview. */
+ * card's drawer open, "/projects/<project>/done" the project's Done-by-topic page and
+ * "/projects/<project>/done/tasks/<id>" that page with the card's drawer open,
+ * "/settings" and "/settings/<project>" Settings, "/system" the System view. Each segment
+ * is percent-decoded exactly once. An unknown or malformed path falls back to the
+ * overview. */
 export function readPath(): PathView {
 	const segs = location.pathname
 		.split("/")
 		.filter((s) => s !== "")
 		.map(dec);
-	const [head, project, kind, task] = segs;
+	const [head, project, kind, task, doneTask] = segs;
 	if (head === "projects") {
 		if (segs.length === 2 && project !== undefined)
 			return { view: project, task: null };
@@ -57,6 +72,13 @@ export function readPath(): PathView {
 			task !== undefined
 		)
 			return { view: project, task };
+		// A malformed escape decodes to "", and "done/" names no project.
+		if (kind === DONE_VIEW && project !== undefined && project !== "") {
+			const view = `${DONE_VIEW}/${project}`;
+			if (segs.length === 3) return { view, task: null };
+			if (segs.length === 5 && task === "tasks" && doneTask !== undefined)
+				return { view, task: doneTask };
+		}
 		return { view: "", task: null };
 	}
 	if (head === SETTINGS_HASH) {
@@ -88,6 +110,16 @@ export function taskPath(project: string, id: string): string {
 	return `${projectPath(project)}/tasks/${encodeURIComponent(id)}`;
 }
 
+/** The project's Done-by-topic page. */
+export function donePath(project: string): string {
+	return `${projectPath(project)}/${DONE_VIEW}`;
+}
+
+/** The card's path on its project's Done-by-topic page: the page with the drawer open. */
+export function doneTaskPath(project: string, id: string): string {
+	return `${donePath(project)}/tasks/${encodeURIComponent(id)}`;
+}
+
 /** Settings' path: General, or the named project's page. */
 export function settingsPath(project: string | null): string {
 	return project === null
@@ -96,12 +128,15 @@ export function settingsPath(project: string | null): string {
 }
 
 /** The path that names a view string without a card: "" → "/", a project its project path,
- * "settings" and "settings/<project>" their settings paths, "system" the System view. */
+ * "done/<project>" its Done-by-topic page, "settings" and "settings/<project>" their
+ * settings paths, "system" the System view. */
 export function viewPath(view: string): string {
 	if (view === SETTINGS_HASH) return settingsPath(null);
 	if (view === SYSTEM_VIEW) return `/${SYSTEM_VIEW}`;
 	const s = settingsSub(view);
 	if (s.onSettings && s.project !== null) return settingsPath(s.project);
+	const done = doneSub(view);
+	if (done !== null) return donePath(done);
 	return view === "" ? "/" : projectPath(view);
 }
 
