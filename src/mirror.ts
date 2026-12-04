@@ -135,7 +135,12 @@ export interface MirrorWiringOptions {
 	 * it replaces the GRADLE_USER_HOME-derived path, whose `.gradle` in a
 	 * merge runtime home is a daemon link the wiring must not follow. */
 	gradleHome?: string;
-	hostsPath?: string;
+	/** The hosts file to pin, or `false` for a container whose long-lived
+	 * processes must never see the pin (the server: bun loads its trust store
+	 * once at boot, so a pin here could outrun the daemon's trust). `false`
+	 * leaves npm unwired: installs keep the public registry, and the hosts
+	 * file, the system CA bundle and the env stay untouched. */
+	hostsPath?: string | false;
 	/** Overrides OTTR_DATA_DIR for the CA path (tests). */
 	dataDir?: string;
 	/** Overrides the system CA bundle path (tests). */
@@ -653,7 +658,14 @@ export async function applyMirrorWiring(
 	// The negative cache rides only the hooks' path (no injected probe, no test override).
 	const caching = opts.probe === undefined && probeOverride === null;
 	const timeoutMs = opts.probeTimeoutMs ?? 750;
-	const hostsPath = opts.hostsPath ?? "/etc/hosts";
+	// A `false` hosts path (the server container) disables the npm side
+	// entirely: no pin, no bundle write, no env, no CA copy — the hosts file,
+	// the system CA bundle and the env of a long-lived daemon stay untouched
+	// (bun loads its trust store once at boot, so a container-wide pin there
+	// could outrun the daemon's trust).
+	const hostsDisabled = opts.hostsPath === false;
+	const hostsPath: string =
+		typeof opts.hostsPath === "string" ? opts.hostsPath : "/etc/hosts";
 	const systemCaPath =
 		opts.systemCaPath ?? "/etc/ssl/certs/ca-certificates.crt";
 	const homeSt = lstatOf(opts.home);
@@ -662,19 +674,21 @@ export async function applyMirrorWiring(
 		(homeSt !== undefined ? { uid: homeSt.uid, gid: homeSt.gid } : undefined);
 
 	const wired: string[] = [];
-	const npmAddr = await probeService("npm", caching, probe, timeoutMs);
-	if (
-		wireNpm(
-			npmAddr,
-			mirrorCaPath(opts.dataDir),
-			opts.home,
-			owner,
-			hostsPath,
-			systemCaPath,
-			opts.env,
+	if (!hostsDisabled) {
+		const npmAddr = await probeService("npm", caching, probe, timeoutMs);
+		if (
+			wireNpm(
+				npmAddr,
+				mirrorCaPath(opts.dataDir),
+				opts.home,
+				owner,
+				hostsPath!,
+				systemCaPath,
+				opts.env,
+			)
 		)
-	)
-		wired.push("npm");
+			wired.push("npm");
+	}
 
 	// Maven and Gradle: one probe for both; wiring lands only when reposilite answers.
 	const mavenAddr = await probeService("maven", caching, probe, timeoutMs);

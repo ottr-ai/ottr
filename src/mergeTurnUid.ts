@@ -175,6 +175,11 @@ export async function prepareLocalMerge(
 			home: env.HOME ?? join(runtimeDir, "home"),
 			env,
 			ids,
+			// Server container: the pin must never apply to the long-lived
+			// server process (bun loads its trust store once at boot, so a
+			// changed hosts file could outrun its trust). Merge-turn npm stays
+			// on the public registry; Gradle and Maven still wire.
+			hostsPath: false,
 			// The runtime home's `.gradle` is a daemon link to this state dir
 			// (src/mergeHome.ts stateDir("gradle")): the wiring writes there
 			// directly and never follows the link.

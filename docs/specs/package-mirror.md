@@ -8,11 +8,15 @@ is slow, down, or answers HTTP 429 does not stop a turn when the mirror holds
 the package. With the profile off, nothing changes: the compose config and the
 turn behavior are byte-identical to today.
 
-## Measured demand (2026-12-01, re-measured 2026-12-04)
+## Measured demand (2026-12-04)
 
-One cold `bun install --frozen-lockfile` of the ottr checkout on this host,
-fresh cache, isolated HOME, served through a local Verdaccio 7.1.3 whose
-`http` log counts every registry request (the registry sample):
+Two per-turn samples, both measured on this host against the real services
+(one cold turn's package resolution; a day's total is the per-turn numbers
+times the operator's turn frequency):
+
+**npm** — one cold `bun install --frozen-lockfile` of the ottr checkout, fresh
+cache, isolated HOME, served through a local Verdaccio 7.1.3 whose `http` log
+counts every registry request:
 
 | Measure | Value |
 |---|---|
@@ -23,20 +27,31 @@ fresh cache, isolated HOME, served through a local Verdaccio 7.1.3 whose
 | Extracted `node_modules` | 588,878,089 bytes (~590 MB) |
 | Wall time, warm network | 10 s |
 
+**Maven** — one Gradle 8.14.2 `copyDeps` resolve of `junit:junit:4.13.2`
+(JUnit + its Hamcrest transitive closure: 3 POMs, 2 JARs), served through the
+pinned Reposilite 3.6.8 JAR with the tracked `central` configuration:
+
+| Measure | Value |
+|---|---|
+| Client→mirror artifact requests | 5 (3 POMs + 2 JARs, per Gradle's `--info` download log) |
+| Artifacts stored by the mirror | 5 files under `repositories/central/` |
+| Bytes stored by the mirror | 459,361 bytes (the `repositories/` tree) |
+| Maven Central requests the mirror made | 5 (one per stored artifact; checksums not requested on this path) |
+| Artifacts delivered to the build | `junit-4.13.2.jar`, `hamcrest-core-1.3.jar` copied into `libs/` |
+| Wall time | 5 s |
+
+A real Android gate resolves hundreds of artifacts, not two — the per-request
+shape scales linearly with the artifact count, and the host acceptance script
+re-measures both registries per run (scenario S5) plus the clipshelf cold and
+warm gate fetches (scenario S4, needs the clipshelf checkout on the host).
+
 Operator-provided demand for the other projects (2026-12-01): lockfile entries
 ottr 415, velvarr 327, alate 212 (bun) plus 243 (npm), ottr-cloud 73; Python
 pins 36 (clipshelf) and 8 (asset-forge). On-disk caches today:
 `/turn-homes/clipshelf/home/.gradle` 8.4 GB, per-project turn caches 22 MB to
-2.9 GB, the bun install cache 1.4 GB (two copies).
-
-Maven sample: the clipshelf turn home is mode 0700 for its own uid, so this
-container cannot inventory its Gradle cache; no Maven request sample is
-measurable here. The cold-resolve demand is therefore collected on the host:
-acceptance scenario S5 measures Maven Central requests and stored bytes for a
-fixture resolve, and scenario S4 measures the cold and warm clipshelf gate
-fetches when the clipshelf checkout is present. The demand number that matters
-is CLIP-182: Maven Central answered HTTP 429 for one pinned Robolectric jar
-and blocked a merge gate for about 31 hours.
+2.9 GB, the bun install cache 1.4 GB (two copies). The demand number that
+matters is CLIP-182: Maven Central answered HTTP 429 for one pinned
+Robolectric jar and blocked a merge gate for about 31 hours.
 
 ## Tool decision
 
@@ -103,12 +118,18 @@ travel with them, and the mirror serves the bytes.
 
 Trust for the pinned name reaches every consumer that needs it:
 
-- The wiring installs the mirror CA as a managed block in the system CA bundle
-  (`/etc/ssl/certs/ca-certificates.crt`). The server and worker daemons run
-  bun, which reads the OpenSSL default store, so server-side fetches to
-  `registry.npmjs.org` (for example the omp watch) trust the mirror for as
-  long as the pin exists — the pin is container state that the next turn
-  re-decides, and while it stands, every pinned fetch is authenticated.
+- The pin is written only on **worker containers**. The server container
+  never pins: its wiring runs with `hostsPath: false`, which leaves npm
+  entirely unwired there (no pin, no bundle write, no env, no CA copy). The
+  reason is measured, not stylistic: bun loads its trust store once at
+  process boot, so a pin that outlives a turn could outrun the long-lived
+  server process's trust and break server-side registry fetches (the omp
+  watch). With the pin scoped to workers, every pinned fetch happens in a
+  fresh turn process that the wiring just handed the CA to, and server-side
+  registry traffic (the omp watch, merge-turn npm) keeps today's direct path.
+- The wiring installs the mirror CA as a managed block in the worker's system
+  CA bundle (`/etc/ssl/certs/ca-certificates.crt`), so bun and every other
+  OpenSSL consumer inside worker turns trust the pinned name.
 - The turn's env gets `NODE_EXTRA_CA_CERTS` pointing at a per-turn CA copy the
   wiring writes under the turn home (`<home>/.ottr-mirror/ca.pem`, created by
   the root daemon and handed to the turn uid). A turn could swap its own copy,
@@ -162,16 +183,20 @@ our filename without our marker — is never rewritten or deleted.
 ### Probe, wiring, fallback
 
 One helper (`src/mirror.ts`) runs at turn start on the machine that spawns the
-turn (worker container for work turns, server container for server-local and
-merge turns), before the turn process spawns. On the merge path it runs after
-`prepareMergeHome`, which replaces `HOME` and points `GRADLE_USER_HOME` at the
-runtime merge home: the wiring targets that effective home, so merge-turn
-Gradle and Maven read the same mirror config a work turn does.
+turn. On the worker container it wires npm/bun, Gradle and Maven; on the
+server container (server-local and merge turns) it runs with the hosts pin
+disabled, so it wires Gradle and Maven only and leaves the server's hosts
+file, system CA bundle and env untouched. On the merge path it runs after
+`prepareMergeHome`, which replaces `HOME` and links `.gradle` into the merge
+state dir: the wiring targets the trusted gradle state dir directly
+(`mergeGradleHome`) and the effective home's `.m2`, so merge-turn Gradle and
+Maven read the same mirror config a work turn does.
 
 | Client | Probe passes | Probe fails (mirror down at turn start) |
 |---|---|---|
-| npm, bun | hosts pin + system-bundle block + turn CA copy (`NODE_EXTRA_CA_CERTS`, merged with any foreign value) | pin and bundle block stripped; a foreign env value is never touched; installs behave exactly as today |
-| Gradle | init script written | our marker-managed init script deleted; projects use their own repositories as today |
+| npm, bun (worker containers) | hosts pin + worker system-bundle block + turn CA copy (`NODE_EXTRA_CA_CERTS`, merged with any foreign value) | pin and bundle block stripped; a foreign env value is never touched; installs behave exactly as today |
+| npm, bun (server container) | never wired: the server never pins and keeps today's direct npm path | identical |
+| Gradle | init script written (worker and merge turns) | our marker-managed init script deleted; projects use their own repositories as today |
 | Maven | settings.xml written (only if the name is free) | our file deleted only if we wrote it |
 
 Fallback semantics, per client:

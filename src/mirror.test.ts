@@ -103,12 +103,13 @@ async function wiring(opts: {
 	npmPort: number;
 	mavenPort: number;
 	env?: Record<string, string | undefined>;
+	hosts?: boolean;
 }): Promise<{ wired: string[]; env: Record<string, string | undefined> }> {
 	const env: Record<string, string | undefined> = opts.env ?? {};
 	const result = await applyMirrorWiring({
 		home: opts.home,
 		env,
-		hostsPath: opts.hostsPath,
+		hostsPath: opts.hosts === false ? false : opts.hostsPath,
 		dataDir: opts.dataDir,
 		// A temp bundle unless the test brings one: the real system bundle
 		// belongs to this container, never to a fixture.
@@ -598,6 +599,39 @@ describe("maven settings.xml", () => {
 		expect(settings).toContain(MANAGED_MARKER);
 		expect(settings).toContain(MAVEN_MIRROR_URL);
 		expect(settings).toContain("<mirrorOf>central</mirrorOf>");
+	});
+	test("hostsPath false (server container): no pin, no bundle write, no env, no CA copy", async () => {
+		// Blockers 2/17 regression: the server's long-lived processes load
+		// their trust store once at boot, so the server-side wiring must not
+		// touch the hosts file or the system bundle at all.
+		const home = freshDir("server-home");
+		const hostsPath = join(home, "etc-hosts");
+		const dataDir = freshDir("server-data");
+		writeCa(dataDir);
+		const bundle = writeBundle(freshDir("server-bundle"));
+		writeFileSync(hostsPath, FOREIGN_HOSTS);
+		const npmPort = await listenOnEphemeralPort();
+		const mavenPort = await listenOnEphemeralPort();
+		const env: Record<string, string | undefined> = {};
+
+		const { wired } = await wiring({
+			home,
+			hostsPath,
+			dataDir,
+			systemCaPath: bundle,
+			npmPort,
+			mavenPort,
+			env,
+			hosts: false,
+		});
+
+		// npm stays unwired (no pin, no bundle write, no env, no CA copy);
+		// the live maven listener still wires Gradle and Maven on the server.
+		expect(wired).toEqual(["gradle", "maven"]);
+		expect(readFileSync(hostsPath, "utf8")).toBe(FOREIGN_HOSTS);
+		expect(readFileSync(bundle, "utf8")).toBe("EXISTING SYSTEM ROOT\n");
+		expect(env.NODE_EXTRA_CA_CERTS).toBeUndefined();
+		expect(existsSync(join(home, ".ottr-mirror"))).toBe(false);
 	});
 });
 

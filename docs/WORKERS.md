@@ -778,18 +778,22 @@ to a stack without the block.
 
 npm and bun stay transparent through the mirror: a turn keeps the public
 `registry.npmjs.org` hostname. At turn start a wiring step probes verdaccio,
-pins that name to verdaccio's IP in the container's `/etc/hosts`, installs the
-mirror CA into the system CA bundle, and sets `NODE_EXTRA_CA_CERTS` on the
-turn env (a foreign value in the env is merged into a per-turn CA directory,
-never replaced). Verdaccio serves TLS on 443 with a certificate for
-`registry.npmjs.org` and builds packument tarball URLs from the request's Host
-header, so the lockfiles hold today's exact public URLs and no mirror hostname
-enters a tracked file. Integrity hashes stay the trust anchor: the cache
-re-serves upstream bytes, and every hash a client checks is the public
-registry's hash. Maven and Gradle wire the classic way to
-`http://reposilite:8080/central` over the private compose network (an init
-script with `allowInsecureProtocol`, and a `settings.xml` with
-`mirrorOf central`).
+pins that name to verdaccio's IP in the worker container's `/etc/hosts`,
+installs the mirror CA into the worker's system CA bundle, and sets
+`NODE_EXTRA_CA_CERTS` on the turn env (a foreign value in the env is merged
+into a per-turn CA directory, never replaced). The pin applies on the worker
+containers only: the server container never pins, because its long-lived
+process loads its trust store once at boot and could not pick the mirror CA
+up mid-flight — server-side npm traffic (the omp watch, merge-turn installs)
+keeps today's direct path, while merge turns still wire Gradle and Maven.
+Verdaccio serves TLS on 443 with a certificate for `registry.npmjs.org` and
+builds packument tarball URLs from the request's Host header, so the lockfiles
+hold today's exact public URLs and no mirror hostname enters a tracked file.
+Integrity hashes stay the trust anchor: the cache re-serves upstream bytes,
+and every hash a client checks is the public registry's hash. Maven and Gradle
+wire the classic way to `http://reposilite:8080/central` over the private
+compose network (an init script with `allowInsecureProtocol`, and a
+`settings.xml` with `mirrorOf central`).
 
 To turn the mirror on, set the profile in your env file:
 
@@ -827,7 +831,7 @@ env pattern: `OTTR_VERDACCIO_MEM_LIMIT`, `OTTR_REPOSILITE_MEM_LIMIT`,
 `OTTR_MIRROR_JANITOR_MEM_LIMIT`.
 
 To verify the mirror end to end, run the acceptance script on the host (it
-needs a Docker engine and runs scenarios S0-S4: byte-identical config with the
+needs a Docker engine and runs scenarios S0-S5: byte-identical config with the
 profile off, installs from cache with a dead upstream, lockfiles without a
 mirror hostname):
 
