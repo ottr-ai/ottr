@@ -1,6 +1,8 @@
 # Root-only test gate
 
-Status: proposed (OTTR-1420). The task names this spec for the gate path.
+Status: revised (OTTR-1420, pre-merge check send-back 1). The first revision ran
+the gate as a server-side merge-push step; the pre-merge check rejected that
+shape on the privilege boundary, and this revision replaces it.
 
 ## Problem
 
@@ -10,15 +12,11 @@ Work turns and merge turns run as per-project turn uids, not as root. The
 they rot unseen. OTTR-1400 already hit one such rot.
 
 Operator evidence (2026-12-04, origin/main `3a9ab045`, a clean clone, bun test
-as uid 0 in `ottr-worker:local`): 19 tests fail in 10 files. Examples: private
-HOME setup EACCES under the suite TMPDIR, `.git/config` byte compares that
-break because root really can write it, `readlink EINVAL` where the private
-`.omp` setup made a real directory, and root-sensitive time bounds. The same
-files pass as a turn uid (2760 pass, 42 skip, 0 fail).
-
-The server's merge-push recovery already runs `bun run check` and `bun test`
-as the server uid — uid 0 in the `ottr-worker:local` server container — in
-`runMergeGates` (`src/worktree.ts`). On current main that run is red too.
+as uid 0 in `ottr-worker:local`): 19 tests fail in 10 files. The same files
+pass as a turn uid (2760 pass, 42 skip, 0 fail), because the root-gated tests
+skip there. The server's merge-push recovery already runs `bun test` as the
+server uid in `runMergeGates` (`src/worktree.ts`), so the same failures sit on
+that path too.
 
 ## Decision
 
@@ -31,101 +29,97 @@ in the style of commit `1ec2b856`: the assertion branches on
 the turn-uid branch keeps its assertion. Product code changes only when the
 uid-0 run exposed a real product bug.
 
-### 2. The gate
+### 2. The gate: CI in a root container, plus a host acceptance script
 
-The board's server merge push runs the root test gate before it fast-forwards
-and pushes.
+The uid-0 suite gate is a CI job, not a board step.
 
-- Trigger: the settle of a merge turn whose outcome is `integrated`, in
-  `serverPush` (`src/turn.ts`), before `serverMergePush`. The gate runs on the
-  card worktree — the branch tip the merge turn verified and left clean.
-- Command: `bun install --frozen-lockfile`, then `bun test --timeout 20000`.
-  The server process runs both as its own uid, which is uid 0 in the
-  `ottr-worker:local` server container.
-- Child env: the same boundary as `runMergeGates` — the database child env,
-  the server strip list, no board coordinates, no git auth, no proxy
-  credentials. A fresh temp dir (created before the run, removed after) is
-  the child's TMPDIR.
-- Caps: each child dies after 30 minutes. Output is capped like a push output.
-- Skip rules. The gate does not run when:
-  - the merged diff is docs-only: every changed path is a `.md` file and no
-    path is referenced under `src/` (the board computes this from
-    `git diff --no-renames --name-only <base>..<head>` plus a fixed-string
-    search over `src/`);
-  - the outcome is not `integrated`;
-  - the card ships through the PR-mode branch push (non-goal below).
-- Failure: no fast-forward, no push. The card parks at merging/needs_you. The
-  park reason names the gate, and the card log carries the capped output. A
-  later merge turn re-runs the gate. The local target never moved, so no
-  repair step is needed.
-- The push-recovery gates (`runMergeGates`) stay unchanged. Their `bun test`
-  step already runs as uid 0.
+- `ci.yml` gains a `root-tests` job. It builds the `Dockerfile.worker` image
+  and runs `bun install --frozen-lockfile && bun test --timeout 20000` as the
+  image's default user — uid 0 — inside that disposable container, with only
+  the repo checkout mounted. The job runs on every push to main and on every
+  pull request, so a PR-mode card sees the root suite before GitHub merges it.
+- `scripts/root-gate-acceptance.ts` runs the same suite as uid 0 in
+  `ottr-worker:local` from a host with docker, against a throwaway clone. Its
+  `--plant` mode plants a failing `[requires uid 0]` test, expects the run to
+  turn red, removes the plant, and expects green.
+- A red root run reaches the agent without an operator: the board's CI watch
+  already reopens the card that owns a failed run with the failed steps' log,
+  and the fix ships through the normal merge flow.
 
-Two more paths run the same command outside the board:
+The board itself never executes worktree code as root:
 
-- A CI job in a root container (`Dockerfile.worker` image) runs the full suite
-  as uid 0 on pushes to main.
-- `scripts/root-gate-acceptance.ts` runs the suite as uid 0 in
-  `ottr-worker:local` from a host with docker. Its `--plant` mode plants a
-  failing root-only test, expects the run to turn red, removes the plant, and
-  expects green.
+- The pre-merge check rejected the first revision's server-side hook: the gate
+  ran worktree code as uid 0 inside the server container, which reaches
+  `board-config` (the board's git and gh config and its omp agent dir),
+  `ottr-state` (the server-only task data and ssh keys), the shared agent
+  layer home, and the shared oauth and agent.db mounts. Environment filtering
+  does not bound filesystem access, so a planted test could read server
+  credentials or write the trusted agent layer (R5-1).
+- The merge push keeps its existing contract: it works without the card
+  worktree (the merge agent may remove it), falling back to the branch tip in
+  the main repo. No gate may add a worktree requirement to that path.
+- The push-recovery gates (`runMergeGates`) already run `bun run check` and
+  `bun test` as the server uid on the rebased branch in the main checkout.
+  They stay unchanged; their reach is the standing design, not a new gate.
 
 ## Boundaries and error cases
 
-- The gate child runs repository code as uid 0 inside the worker-writable
-  worktree. The env strip list keeps server credentials out of the child and
-  its captured output.
-- A missing bun binary or a spawn fault records a failed gate; the card
-  parks. No fake pass.
-- Root-owned files the gate leaves in the worktree (a `bun install` refresh)
-  are repaired by the daemon's per-spawn chown of the worktree tree; the
-  worktree is removed after a successful push anyway.
-- Concurrent merges of different projects each run their own gate child; the
-  30-minute cap and the container memory limit bound them.
+- The CI job runs repository code as uid 0 in a container that mounts only the
+  checkout. No server credential, task store, or agent-layer path is reachable
+  from it.
+- The host script clones the branch into a temp dir before the run, so the
+  source checkout never gains root-owned install output, and removes the
+  clone afterwards.
+- The CI job has no database service: the PostgreSQL tests skip, matching the
+  operator's uid-0 evidence run.
 
 ## Acceptance checks
 
-- Sequence test: a planted failing root gate on an integrated report parks the
-  card, calls no `serverMergePush`, and logs the output.
-- Sequence test: a passing root gate lets the push proceed.
-- Sequence test: a docs-only merged diff runs no gate and pushes.
-- Mechanics test: the gate runner spawns the install and test steps with the
-  pinned env and a fresh TMPDIR, and a planted failing suite file turns it
-  red.
-- Host acceptance: `bun scripts/root-gate-acceptance.ts` runs the full suite
-  as uid 0 in `ottr-worker:local`; `--plant` proves a planted root-only
-  failure turns it red.
-- The full suite is green as uid 0 on the branch (host run), and the turn-uid
-  full suite stays green.
+- The `root-tests` CI job exists and runs the full suite as uid 0 in a
+  disposable container on every push to main and every pull request.
+- The host acceptance script runs the suite as uid 0 in `ottr-worker:local`;
+  `--plant` proves a planted root-only failure turns the run red and that
+  removing it turns the run green.
+- The full suite is green as uid 0 on the branch (CI run on the pushed
+  branch, plus the host run), and the turn-uid full suite stays green.
+- The merge push path works without a card worktree: the worktree-optional
+  tests of `src/worktree.test.ts` keep passing unchanged.
 
 ## Alternatives considered
 
-- CI-only root job: rejected as the sole gate. This repo merges by direct
-  push, so CI on main fires after the merge.
-- An agent-callable gate tool (sync-gate pattern): rejected. The merge turn
-  would need new prompt wording (out of scope) or AGENTS.md prose to know
-  about the call, and the gate would then depend on agent cooperation.
-- A curated list of root-only test files: rejected. The list drifts, and
-  root-sensitive tests in files with no isRoot gate (`app.test.ts`,
-  `server.sweepSeen.test.ts`) would stay uncovered.
-- Gate at the ready report: rejected. The merge turn rebases later, so the
-  tested head would not be the merged head.
+- Server-side gate step at the merge push (first revision): rejected by the
+  pre-merge check. Running worktree code as uid 0 inside the server container
+  crosses the R5-1 planted-config boundary; see above.
+- Worker-daemon root-run endpoint: rejected. A worker container mounts the
+  shared agent-layer home and the shared oauth and agent.db mounts, so root
+  worktree code there reads provider tokens and writes the layer other
+  projects' turns load — the same boundary, plus a cross-project surface.
+- Gate through the microVM runner: deferred. The runner is optional
+  (`OTTR_VM_RUNNER_URL` empty on classic deployments) and needs KVM on the
+  host; a merge gate that only exists when an optional service is on cannot
+  carry "red before the merge" for this stack. Revisit when microVM mode is
+  the default.
+- Push a disposable branch and wait for CI before pushing main: rejected for
+  now. It adds a CI round trip and a status-poll dependency to every merge;
+  revisit if direct-push merges need a hard pre-merge root gate.
 
 ## Risks
 
-- Merge wall time grows: the gate adds an install and a full suite run (the
-  suite's normal runtime on this host is about 470 s, plus the install) per
-  merge, after the merge turn ran the same suite as the turn uid.
-- The gate child loads the server container. The 8 GiB limit and the
-  30-minute caps bound it.
-- A red gate loops: every retry re-runs the gate before it parks again. This
-  matches the failed-push park today.
+- For this repo's direct-push flow, the CI gate is red after the merge, not
+  before. The compensation is automatic: the CI watch reopens the owning card
+  with the failed log, so a new root-only failure loops back to a work turn
+  without an operator. PR-mode cards and the host script keep a pre-merge
+  path.
+- CI minutes: the root job builds the image and runs the full suite on every
+  push.
+- The root-only rot this card fixes can still reach a release if CI is not
+  watched; releases cut from red main take the standing release review gates.
 
 ## Non-goals
 
 - No change to the turn uid model.
 - No new npm dependency.
 - No new wording in `src/prompts.ts`.
-- No gate on the PR-mode branch-push path.
-- No store schema change: the gate records land in the card log.
+- No board-side execution of worktree code as root.
+- No store schema change.
 - No curated root-only file list.

@@ -188,7 +188,6 @@ import {
 } from "./release.ts";
 import { releaseLineBlocked } from "./releaseLineScan.ts";
 import { isoWeek, openBatch, oversizedRulesFiles } from "./retroBatch.ts";
-import type { RootGateResult, runRootTestGate } from "./rootGate.ts";
 import type { startRun, WorkerTarget } from "./runner.ts";
 import {
 	classify,
@@ -1314,11 +1313,6 @@ export interface TurnOps {
 	 * gates, or a still-rejected retry push is what queues the recovery steer. */
 	rebaseTargetBranch: typeof rebaseTargetBranch;
 	runMergeGates: typeof runMergeGates;
-	/** docs/specs/root-only-test-gate.md: the server's uid-0 bun test gate the
-	 *  merge push clears before its fast-forward. Optional like the other
-	 *  late ops: absent (embedded harnesses) runs no gate, and the board's
-	 *  server always wires it. */
-	runRootTestGate?: typeof runRootTestGate;
 	/** OTTR-960, changed by OTTR-972: the release-line data the Dependabot park reads
 	 * from the card's worktree (changed direct packages' clear times), computed from
 	 * bun.lock and package.json as untrusted input. The board spawns no worktree script
@@ -2293,9 +2287,6 @@ type TurnSettle = {
 	// merge ship state
 	pushError: string | null;
 	pushRejected: boolean;
-	/** The root test gate failed before the push (docs/specs/root-only-test-gate.md):
-	 *  the failure is deterministic, so the push retry loop skips its single retry. */
-	rootGateFailed?: boolean;
 	pushOutput: string | null;
 	/** OTTR-1453: the board's own fast-forward refused the integration head (the
 	 * ffRefused fact serverFastForward sets at its merge-base reads). The requeue
@@ -9825,59 +9816,6 @@ export function createTurnLoop(
 				}
 			}
 		}
-		if (st.result.outcome?.status === "integrated" && opts.head === undefined) {
-			// The root test gate (docs/specs/root-only-test-gate.md): the only
-			// automated uid-0 run of the suite. The server runs it as its own uid
-			// (uid 0 in ottr-worker:local) on the worktree — the branch tip this
-			// fast-forward and push would land — before either happens. The
-			// recovery re-push skips it: runMergeGates already ran bun test as
-			// the server uid on the rebased branch in the main checkout.
-			const head =
-				(await ops
-					.integrationHead?.(st.loc.wt, st.task.branch ?? "")
-					.catch(() => null)) ?? null;
-			const runGate = ops.runRootTestGate;
-			const gateUnwired = runGate === undefined;
-			const gate = gateUnwired
-				? {
-						ok: true as const,
-						skipped: null,
-						head,
-						durationMs: 0,
-						tmpDir: "",
-					}
-				: await runGate(st.loc.wt, { base: st.header.base, head }).catch(
-						(err: unknown): RootGateResult => ({
-							ok: false,
-							reason: errmsg(err),
-							head,
-							durationMs: 0,
-							tmpDir: "",
-						}),
-					);
-			if (!gate.ok) {
-				st.rootGateFailed = true;
-				await st.log(
-					`! root test gate failed before the merge push: ${gate.reason}`,
-				);
-				if (gate.output !== undefined)
-					await st.log(`! root test gate output:\n${gate.output}`);
-				return {
-					status: "failed" as const,
-					error: `root test gate failed before the push: ${gate.reason} (the card log holds the gate output)`,
-				};
-			}
-			// The unwired case (an embedded harness) logs its own line: never a
-			// silent pass that looks like a gate run.
-			if (gateUnwired)
-				await st.log("- root test gate not wired here; no uid-0 suite run");
-			else if (gate.skipped === "docs-only")
-				await st.log("- root test gate skipped: docs-only merged diff");
-			else
-				await st.log(
-					`- root test gate passed (${Math.round(gate.durationMs / 1000)}s)`,
-				);
-		}
 		if (st.result.outcome?.status === "integrated")
 			await rewindForRebasedCard(st);
 		return ops
@@ -11092,7 +11030,6 @@ export function createTurnLoop(
 		attempt: number,
 	): Promise<boolean> {
 		if (
-			st.rootGateFailed ||
 			st.pushRejected ||
 			// OTTR-1453: a refused fast-forward ran no push, so the "origin did not
 			// move" push retry cannot help; the origin-advance requeue decides below.
