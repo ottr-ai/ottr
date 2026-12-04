@@ -564,11 +564,14 @@ describe("parseModelSet", () => {
 				return;
 			}
 			const r = parseModelSet(run.stdout.toString(), 1000);
+			// A parser rejection on a real listing is this leg's target regression:
+			// it fails hard, never riding the environmental skip below.
+			if (!("pairs" in r)) throw new Error(`real output rejected: ${r.error}`);
 			// A uid without configured providers lists zero models: nothing real
 			// to parse for that uid (environmental, not a parser regression).
-			if (!("pairs" in r) || r.pairs.length === 0) {
+			if (r.pairs.length === 0) {
 				console.warn(
-					`skip: the installed omp lists no models for this uid (${!("pairs" in r) ? r.error : "0 pairs"})`,
+					"skip: the installed omp lists no models for this uid (0 pairs)",
 				);
 				return;
 			}

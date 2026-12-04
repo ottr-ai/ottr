@@ -75,6 +75,8 @@ export const ROOT_GATE_EXCLUDED: Record<string, string> = {
 		"getuid rides a probe payload field; the file gates no test on it",
 	"scripts/check-root-test-list.test.ts":
 		"the drift check's own fixture text names the markers it scans for",
+	"scripts/root-gate-acceptance.test.ts":
+		"the acceptance script's plant fixture text names the markers; the test only exercises argument parsing",
 };
 
 /** The guest prelude: the job home the guest bake ships (/home/job) may be

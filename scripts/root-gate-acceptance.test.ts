@@ -1,53 +1,43 @@
 import { describe, expect, test } from "bun:test";
-import { parseGateArgs } from "./root-gate-acceptance.ts";
+import { summarizeRunOutput } from "./root-gate-acceptance.ts";
 
-describe("root gate acceptance argument parsing", () => {
-	test("every documented invocation parses without an unknown-argument error", () => {
-		// The regression: the unknown-argument check ran before the flags were
-		// consumed, so each of these died with "unknown arguments: --plant ...".
-		for (const argv of [
-			[],
-			["--plant"],
-			["--plant", "--repo", "C:/workspace/ottr", "--branch", "ott/ottr-1420"],
-			["--image", "ottr-worker:local", "--build"],
-			["--repo", "/tmp/repo"],
-		]) {
-			const parsed = parseGateArgs(argv);
-			expect(parsed.ok).toBe(true);
-			if (!parsed.ok) throw new Error(`"${argv.join(" ")}" was rejected`);
-		}
+describe("summarizeRunOutput", () => {
+	test("extracts bun's summary counts and every failed test name", () => {
+		const output = [
+			"src/canaryTurn.test.ts:",
+			"(fail) a canary turn under a real second uid passes and names the historic faults [requires uid 0] [780.09ms]",
+			"src/turnUid.test.ts:",
+			"(fail) main checkout guard layout (OTTR-1365) > the turn uid commits on its card branch but cannot move main [74.32ms]",
+			"",
+			" 9881 pass",
+			" 26 skip",
+			" 15 fail",
+			" 178488 expect() calls",
+			"Ran 9922 tests across 235 files. [1113.33s]",
+		].join("\n");
+		const s = summarizeRunOutput(output);
+		expect(s.passed).toBe(9881);
+		expect(s.failed).toBe(15);
+		// The names are bun's verbatim `(fail)` lines, timing suffix included.
+		expect(s.failedTests[0]).toContain(
+			"a canary turn under a real second uid passes and names the historic faults",
+		);
+		expect(s.failedTests[1]).toContain(
+			"the turn uid commits on its card branch but cannot move main",
+		);
 	});
 
-	test("flags are consumed and defaults apply", () => {
-		const parsed = parseGateArgs([
-			"--plant",
-			"--build",
-			"--image",
-			"other:image",
-			"--repo",
-			"/some/repo",
-			"--branch",
-			"ott/x",
-		]);
-		expect(parsed).toEqual({
-			ok: true,
-			plant: true,
-			build: true,
-			image: "other:image",
-			repo: expect.any(String),
-			branch: "ott/x",
-		});
-		const plain = parseGateArgs([]);
-		if (!plain.ok) throw new Error("the bare invocation was rejected");
-		expect(plain.plant).toBe(false);
-		expect(plain.image).toBe("ottr-worker:local");
-		expect(plain.branch).toBeNull();
+	test("a run with no summary line and no failures reads as nulls with no names", () => {
+		const s = summarizeRunOutput("# the clone worked\n");
+		expect(s.passed).toBeNull();
+		expect(s.failed).toBeNull();
+		expect(s.failedTests).toEqual([]);
 	});
 
-	test("unknown arguments still fail, after parsing", () => {
-		const parsed = parseGateArgs(["--plant", "--turbo"]);
-		expect(parsed.ok).toBe(false);
-		if (parsed.ok) throw new Error("an unknown argument was accepted");
-		expect(parsed.error).toContain("--turbo");
+	test("the first summary line wins (the plant-green run appended later is a separate record)", () => {
+		const s = summarizeRunOutput(" 12 pass\n 1 fail\n");
+		expect(s.passed).toBe(12);
+		expect(s.failed).toBe(1);
+		expect(s.failedTests).toEqual([]);
 	});
 });

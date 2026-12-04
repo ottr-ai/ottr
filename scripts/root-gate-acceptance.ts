@@ -30,11 +30,42 @@ import { join, resolve } from "node:path";
 /** Every docker run's full output appends here, per chunk as it arrives, so
  *  the operator can paste the per-file and per-test lines back to the board. */
 const LOG_PATH = "/tmp/ottr-root-gate-last-run.log";
+const SUMMARY_PATH = "/tmp/ottr-root-gate-last-run-summary.json";
 
 /** Bun's spawnSync buffers whole streams and dies with ENOBUFS on a full
  *  suite's output; the docker run streams instead, and these two smaller
  *  children (the image build, the clone) get a raised ceiling as defense. */
 const SPAWN_MAX_BUFFER = 64 * 1024 * 1024;
+
+/** The machine-readable per-test record the ready report cites: bun's summary
+ *  counts and every failed test name, extracted from the run's streamed
+ *  output. Verification claims cite this record, not prose. */
+export function summarizeRunOutput(output: string): {
+	passed: number | null;
+	failed: number | null;
+	failedTests: string[];
+} {
+	const passMatch = /(\d+) pass/.exec(output);
+	const failMatch = /(\d+) fail/.exec(output);
+	const failedTests = [...output.matchAll(/^\(fail\) (.+)$/gm)].map(
+		(m) => m[1] ?? "",
+	);
+	return {
+		passed: passMatch ? Number(passMatch[1]) : null,
+		failed: failMatch ? Number(failMatch[1]) : null,
+		failedTests,
+	};
+}
+
+/** The per-run record the script writes beside the log: what ran, how it
+ *  ended, and the extracted counts and failed test names. */
+export interface GateRunRecord {
+	command: string;
+	exitCode: number;
+	passed: number | null;
+	failed: number | null;
+	failedTests: string[];
+}
 
 function fail(message: string): never {
 	console.error(`FAIL ${message}`);
@@ -170,8 +201,24 @@ async function main(): Promise<void> {
 		"bun install --frozen-lockfile && bun test --timeout 20000";
 
 	// Fresh log per script invocation; the three runs (suite, plant red,
-	// plant green) append to it as they stream.
+	// plant green) append to it as they stream. The summary record beside it
+	// is the citable per-test evidence: counts and every failed test name.
 	writeFileSync(LOG_PATH, "");
+	const runs: GateRunRecord[] = [];
+	const recordRun = (
+		command: string,
+		r: { code: number; output: string },
+	): GateRunRecord => {
+		const summary = summarizeRunOutput(r.output);
+		const record: GateRunRecord = {
+			command,
+			exitCode: r.code,
+			...summary,
+		};
+		runs.push(record);
+		writeFileSync(SUMMARY_PATH, JSON.stringify({ runs }, null, 2));
+		return record;
+	};
 
 	// The clone keeps the operator's clean-clone shape and keeps root-owned
 	// install output out of the source checkout.
@@ -188,9 +235,17 @@ async function main(): Promise<void> {
 		const clone = join(cloneRoot, "src");
 
 		console.log(`# suite run as uid 0 in ${image}`);
-		const suite = await dockerRun(clone, INSTALL_AND_TEST);
-		if (suite.code !== 0) fail(`the uid-0 suite run exited ${suite.code}`);
-		console.log("PASS the uid-0 suite run is green");
+		const suite = recordRun(
+			INSTALL_AND_TEST,
+			await dockerRun(clone, INSTALL_AND_TEST),
+		);
+		if (suite.exitCode !== 0)
+			fail(
+				`the uid-0 suite run exited ${suite.exitCode} (${suite.passed} pass, ${suite.failed} fail; failed tests: ${suite.failedTests.join("; ") || "none extracted"})`,
+			);
+		console.log(
+			`PASS the uid-0 suite run is green (${suite.passed} pass, ${suite.failed} fail)`,
+		);
 
 		if (plant) {
 			// A planted root-only failure: the test skips for a turn uid and fails
@@ -213,6 +268,7 @@ async function main(): Promise<void> {
 			try {
 				console.log("# planted root-only failure must turn the run red");
 				const red = await dockerRun(clone, INSTALL_AND_TEST);
+				recordRun(INSTALL_AND_TEST, red);
 				// A red exit alone proves nothing: an install error or an unrelated
 				// flake is also red. The proof is the plant's own name in the run's
 				// failure output.
@@ -229,6 +285,7 @@ async function main(): Promise<void> {
 			}
 			console.log("# the run is green again without the plant");
 			const green = await dockerRun(clone, INSTALL_AND_TEST);
+			recordRun(INSTALL_AND_TEST, green);
 			if (green.code !== 0)
 				fail(`the run after removing the plant exited ${green.code}`);
 			console.log("PASS the run is green again without the plant");
