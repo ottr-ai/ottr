@@ -47089,9 +47089,17 @@ describe("rebase recovery turn writes only its worktree (OTTR-1353)", () => {
 		cmd: string,
 		args: string[],
 	): { status: number | null; out: string } {
-		const r = spawnSync(cmd, args, {
+		// The dropped agent's exec has failed on PATH lookup for a bare "git"
+		// on some hosts, and its temp writes need a world-writable TMPDIR: pin
+		// both rather than letting the host environment decide.
+		const bin = cmd === "git" ? Bun.which("git") || "git" : cmd;
+		const childEnv: Record<string, string> = {
+			...env,
+			TMPDIR: "/tmp",
+		};
+		const r = spawnSync(bin, args, {
 			cwd,
-			env,
+			env: childEnv,
 			encoding: "utf8",
 			...(agent === null ? {} : { uid: agent.uid, gid: agent.gid }),
 		});
@@ -47190,6 +47198,9 @@ describe("rebase recovery turn writes only its worktree (OTTR-1353)", () => {
 				...fixtureGitEnv(),
 				...identity,
 				GIT_EDITOR: "true",
+				// The dropped agent's exec and temp writes must not depend on the
+				// host's PATH/TMPDIR layout (the OTTR-1353 root-runner report).
+				TMPDIR: "/tmp",
 				...(agent === null
 					? {}
 					: {

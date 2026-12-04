@@ -55,9 +55,11 @@ describe("worker turn-home probe", () => {
 		const root = uidFixtureDir("ottr-home-probe-worker-");
 		roots.push(root);
 		// The probe entry (probe-omp.js) lives at this root and the dropped
-		// uid's bun reads it — 0711 hides the directory listing from the uid,
-		// which the resolver's own diagnostics need; open the root to 0755.
-		if (isRoot) chmodSync(root, 0o755);
+		// uid's bun reads it — open the root fully to the uid, sticky so the
+		// trusted-ancestor walks still accept it: 0711/0755 hid the directory
+		// listing from bun's resolver and red the probes on the OTTR-1420
+		// root-runner host runs.
+		if (isRoot) chmodSync(root, 0o1777);
 		const project = "home-probe-worker";
 		const ids = turnIdentity(project);
 		const workerHome = join(root, "worker-home");

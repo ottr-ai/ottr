@@ -198,6 +198,10 @@ async function main(): Promise<void> {
 	}
 
 	const INSTALL_AND_TEST =
+		// A dedicated world-writable TMPDIR on the container fs: the root-only
+		// fixtures drop to second uids, whose exec and temp access traverse this
+		// dir — the image default /tmp has failed the drop on some hosts.
+		"mkdir -p /tmp/rt && chmod 0777 /tmp/rt && export TMPDIR=/tmp/rt && " +
 		"bun install --frozen-lockfile && bun test --timeout 20000";
 
 	// Fresh log per script invocation; the three runs (suite, plant red,

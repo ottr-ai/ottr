@@ -2327,12 +2327,20 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 		return r.stdout.trim();
 	}
 
-	/** A command as the turn uid, the same setpriv drop the runtime tests use. */
+	/** A command as the turn uid, the same setpriv drop the runtime tests use.
+	 *  Git rides its absolute path: the dropped uid's PATH lookup has failed on
+	 *  some hosts (the OTTR-1353 root-runner report), and the absolute binary
+	 *  removes the lookup from the equation. */
 	function asTurn(
 		ids: TurnIdentity,
 		cwd: string,
 		argv: string[],
 	): { exitCode: number; stderr: string } {
+		// The dropped uid's exec has failed on PATH lookup for a bare "git" on
+		// some hosts: pin the absolute binary and a writable TMPDIR.
+		const gitBin = Bun.which("git") || "git";
+		const [head, ...rest] = argv;
+		const droppedArgv = head === "git" ? [gitBin, ...rest] : argv;
 		const r = Bun.spawnSync(
 			[
 				"setpriv",
@@ -2341,7 +2349,7 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 				"--regid",
 				String(ids.gid),
 				"--clear-groups",
-				...argv,
+				...droppedArgv,
 			],
 			{
 				cwd,
@@ -2349,6 +2357,7 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 				stderr: "pipe",
 				env: {
 					PATH: process.env.PATH ?? "/usr/bin:/bin",
+					TMPDIR: "/tmp",
 					HOME: "/nonexistent",
 					GIT_CONFIG_GLOBAL: "/dev/null",
 					GIT_CONFIG_NOSYSTEM: "1",
