@@ -707,8 +707,22 @@ services:
       - |
         set -eu
         openssl version
+        # The CA dir must survive closeRootProjectDirs: at every worker boot it
+        # hands every /data directory to the uid its name hashes to and closes
+        # it 0700, which would let that one uid replace the CA for everyone.
+        # The sweep itself skips a dir that is already root-owned with that
+        # same hashed gid at 0750, so the one-off owns the dir root:<gid> 0750
+        # on every run — the worker image carries the exact algorithm
+        # (projectTurnUid("_mirror").gid), and src/mirror.ts re-asserts the
+        # same shape at every turn start.
+        MIRROR_GID=$(bun -e 'const m = await import("/app/src/turnUid.ts"); process.stdout.write(String(m.projectTurnUid("_mirror").gid));')
+        mkdir -p /data/_mirror
+        chown 0:"$MIRROR_GID" /data/_mirror
+        chmod 0750 /data/_mirror
         if [ -f /tls/ca.pem ] && [ -f /tls/cert.pem ] && \
            [ -f /tls/key.pem ] && [ -f /data/_mirror/ca.pem ]; then
+          chown 0:"$MIRROR_GID" /data/_mirror/ca.pem
+          chmod 0444 /data/_mirror/ca.pem
           echo "mirror certs exist; keeping them"
           exit 0
         fi
@@ -733,12 +747,11 @@ services:
         install -o 10001 -g 0 -m 0400 /tmp/mirror.key /tls/key.pem
         chmod 0444 /tls/ca.pem /tls/cert.pem
         openssl verify -CAfile /tls/ca.pem /tls/cert.pem
-        # The CA copy the turn wiring reads: root-owned dir on the shared
-        # ottr-data volume, file 0444, so a turn uid reads it but never
-        # replaces it. The path matches the workers' OTTR_DATA_DIR mount.
-        mkdir -p /data/_mirror
-        chmod 0755 /data/_mirror
-        install -m 0444 /tls/ca.pem /data/_mirror/ca.pem
+        # The CA copy the turn wiring reads (see the dir ownership above):
+        # root:<gid> 0444, so no project uid can replace it and the root
+        # daemons read it regardless. The path matches the workers'
+        # OTTR_DATA_DIR mount.
+        install -o 0 -g "$MIRROR_GID" -m 0444 /tls/ca.pem /data/_mirror/ca.pem
         # Maven cache volume: pre-own the root for reposilite's PUID default
         # (977). This one-off runs first (reposilite depends_on it), so the
         # fresh volume takes the ownership and the entrypoint skips its chown

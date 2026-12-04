@@ -1,10 +1,13 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { type AddressInfo, createServer, type Server } from "node:net";
@@ -22,6 +25,9 @@ import {
 	type MirrorProbe,
 	mirrorCaPath,
 	resetMirrorProbeCache,
+	SYSTEM_CA_BEGIN,
+	SYSTEM_CA_END,
+	setMirrorProbeForTests,
 } from "./mirror.ts";
 
 const dirs: string[] = [];
@@ -71,17 +77,29 @@ function localProbe(npmPort: number, mavenPort: number): MirrorProbe {
 	};
 }
 
+const FIXTURE_CA = `-----BEGIN CERTIFICATE-----
+Zml4dHVyZSBjYSBieXRlcw==
+-----END CERTIFICATE-----
+`;
+
 function writeCa(dataDir: string): string {
 	const caPath = mirrorCaPath(dataDir);
 	mkdirSync(dirname(caPath), { recursive: true });
-	writeFileSync(caPath, "fixture ca bytes\n");
+	writeFileSync(caPath, FIXTURE_CA);
 	return caPath;
+}
+
+function writeBundle(dir: string): string {
+	const path = join(dir, "ca-certificates.crt");
+	writeFileSync(path, "EXISTING SYSTEM ROOT\n");
+	return path;
 }
 
 async function wiring(opts: {
 	home: string;
 	hostsPath: string;
 	dataDir: string;
+	systemCaPath?: string;
 	npmPort: number;
 	mavenPort: number;
 	env?: Record<string, string | undefined>;
@@ -92,6 +110,10 @@ async function wiring(opts: {
 		env,
 		hostsPath: opts.hostsPath,
 		dataDir: opts.dataDir,
+		// A temp bundle unless the test brings one: the real system bundle
+		// belongs to this container, never to a fixture.
+		systemCaPath:
+			opts.systemCaPath ?? join(freshDir("bundle"), "ca-bundle.crt"),
 		probe: localProbe(opts.npmPort, opts.mavenPort),
 		probeTimeoutMs: 500,
 	});
@@ -100,7 +122,7 @@ async function wiring(opts: {
 
 const FOREIGN_HOSTS = "127.0.0.1 localhost\n::1 localhost ip6-localhost\n";
 const STALE_PIN = `${HOSTS_BEGIN}\n10.53.0.9 ${MIRROR_NPM_HOSTNAME}\n${HOSTS_END}\n`;
-const FRESH_PIN = `127.0.0.1 ${MIRROR_NPM_HOSTNAME}`;
+const FRESH_PIN_LINE = `127.0.0.1 ${MIRROR_NPM_HOSTNAME}`;
 const GRADLE_SCRIPT = join(".gradle", "init.d", "zz-ottr-mirror.gradle");
 const MANAGED_MARKER = "ottr-mirror managed file";
 
@@ -158,60 +180,91 @@ describe("negative result cache", () => {
 			resetMirrorProbeCache();
 		}
 	});
+
+	test("the test override bypasses the cache like an injected probe", async () => {
+		const port = await listenOnEphemeralPort();
+		const mavenPort = await listenOnEphemeralPort();
+		const home = freshDir("cache-override");
+		const hostsPath = join(home, "etc-hosts");
+		const dataDir = freshDir("cache-override-data");
+		writeCa(dataDir);
+		writeFileSync(hostsPath, FOREIGN_HOSTS);
+		setMirrorProbeForTests(localProbe(port, mavenPort));
+		try {
+			const up = await applyMirrorWiring({ home, env: {}, hostsPath, dataDir });
+			expect(up.wired).toContain("npm");
+			const down = await applyMirrorWiring({
+				home,
+				env: {},
+				hostsPath,
+				dataDir: freshDir("cache-override-empty"),
+			});
+			// npm unwires (the empty data dir holds no CA); the maven listener
+			// is still up, so gradle re-wires while the settings.xml already
+			// on disk stays (idempotent, so maven is not reported again).
+			expect(down.wired).toEqual(["gradle"]);
+			expect(readFileSync(hostsPath, "utf8")).toBe(FOREIGN_HOSTS);
+		} finally {
+			setMirrorProbeForTests(null);
+			resetMirrorProbeCache();
+		}
+	});
 });
 
-describe("npm hosts pin", () => {
-	test("appends the pin block and sets NODE_EXTRA_CA_CERTS when mirror and CA are up", async () => {
-		const home = freshDir("npm-up");
+describe("npm wiring", () => {
+	test("up: pin, system bundle block, and the turn CA copy the env names", async () => {
+		const home = freshDir("npm-up-home");
 		const hostsPath = join(home, "etc-hosts");
 		const dataDir = freshDir("npm-up-data");
+		writeCa(dataDir);
+		const bundle = writeBundle(freshDir("npm-up-bundle"));
 		writeFileSync(hostsPath, FOREIGN_HOSTS);
-		const caPath = writeCa(dataDir);
 		const npmPort = await listenOnEphemeralPort();
-		const mavenPort = await releasedPort();
+		const mavenPort = await listenOnEphemeralPort();
 
 		const { wired, env } = await wiring({
 			home,
 			hostsPath,
 			dataDir,
+			systemCaPath: bundle,
 			npmPort,
 			mavenPort,
 		});
 
-		expect(wired).toEqual(["npm"]);
-		expect(env.NODE_EXTRA_CA_CERTS).toBe(caPath);
-		expect(readFileSync(hostsPath, "utf8")).toBe(
-			`${FOREIGN_HOSTS}${HOSTS_BEGIN}\n${FRESH_PIN}\n${HOSTS_END}\n`,
-		);
+		expect(wired).toContain("npm");
+		const hosts = readFileSync(hostsPath, "utf8");
+		expect(hosts).toContain(HOSTS_BEGIN);
+		expect(hosts).toContain(FRESH_PIN_LINE);
+		expect(hosts.startsWith(FOREIGN_HOSTS)).toBe(true);
+		const bundleText = readFileSync(bundle, "utf8");
+		expect(bundleText.startsWith("EXISTING SYSTEM ROOT\n")).toBe(true);
+		expect(bundleText).toContain(SYSTEM_CA_BEGIN);
+		expect(bundleText).toContain(FIXTURE_CA.trim());
+		expect(bundleText).toContain(SYSTEM_CA_END);
+		const caCopy = join(home, ".ottr-mirror", "ca.pem");
+		expect(env.NODE_EXTRA_CA_CERTS).toBe(caCopy);
+		expect(readFileSync(caCopy, "utf8")).toContain("BEGIN CERTIFICATE");
+		// The wiring hardens the CA dir to the sweep-proof shape: mode 0750
+		// lands even on a non-root dev (the chmod is the owner's).
+		const mirrorDir = lstatSync(dirname(mirrorCaPath(dataDir)));
+		expect(mirrorDir.mode & 0o7777).toBe(0o750);
 	});
 
-	test("leaves a foreign hosts file and env untouched when the mirror is down", async () => {
-		const home = freshDir("npm-down");
+	test("down: pin and bundle block stripped, foreign bytes and env preserved", async () => {
+		const home = freshDir("npm-down-home");
 		const hostsPath = join(home, "etc-hosts");
 		const dataDir = freshDir("npm-down-data");
-		writeFileSync(hostsPath, FOREIGN_HOSTS);
-		const npmPort = await releasedPort();
-		const mavenPort = await releasedPort();
-
-		const { wired, env } = await wiring({
-			home,
-			hostsPath,
-			dataDir,
-			npmPort,
-			mavenPort,
-			env: { NODE_EXTRA_CA_CERTS: "/foreign/ca.pem" },
-		});
-
-		expect(wired).toEqual([]);
-		expect(readFileSync(hostsPath, "utf8")).toBe(FOREIGN_HOSTS);
-		expect(env.NODE_EXTRA_CA_CERTS).toBe("/foreign/ca.pem");
-	});
-
-	test("removes a stale pin block when the mirror is down", async () => {
-		const home = freshDir("npm-stale");
-		const hostsPath = join(home, "etc-hosts");
-		const dataDir = freshDir("npm-stale-data");
-		writeFileSync(hostsPath, `${FOREIGN_HOSTS}${STALE_PIN}`);
+		const bundle = writeBundle(freshDir("npm-down-bundle"));
+		const pinned = `${FOREIGN_HOSTS}${STALE_PIN}`;
+		writeFileSync(hostsPath, pinned);
+		const before = readFileSync(bundle, "utf8");
+		writeFileSync(
+			bundle,
+			`${before}${SYSTEM_CA_BEGIN}\nold ca\n${SYSTEM_CA_END}\n`,
+		);
+		const foreignCa = join(freshDir("npm-down-foreign"), "operator-ca.pem");
+		writeFileSync(foreignCa, "OPERATOR CA\n");
+		const env = { NODE_EXTRA_CA_CERTS: foreignCa };
 		const npmPort = await releasedPort();
 		const mavenPort = await releasedPort();
 
@@ -219,90 +272,136 @@ describe("npm hosts pin", () => {
 			home,
 			hostsPath,
 			dataDir,
+			systemCaPath: bundle,
+			npmPort,
+			mavenPort,
+			env,
+		});
+
+		expect(wired).toEqual([]);
+		// The stale pin and the stale bundle block from an earlier wire are
+		// both production-unwired on the down path.
+		expect(readFileSync(hostsPath, "utf8")).toBe(FOREIGN_HOSTS);
+		expect(readFileSync(bundle, "utf8")).toBe(before);
+		expect(env.NODE_EXTRA_CA_CERTS).toBe(foreignCa);
+	});
+
+	test("up with a foreign NODE_EXTRA_CA_CERTS: merged dir keeps both CAs", async () => {
+		const home = freshDir("npm-merge-home");
+		const hostsPath = join(home, "etc-hosts");
+		const dataDir = freshDir("npm-merge-data");
+		writeCa(dataDir);
+		const bundle = writeBundle(freshDir("npm-merge-bundle"));
+		writeFileSync(hostsPath, FOREIGN_HOSTS);
+		const foreignCa = join(freshDir("npm-merge-foreign"), "operator-ca.pem");
+		writeFileSync(foreignCa, "OPERATOR CA\n");
+		const npmPort = await listenOnEphemeralPort();
+		const mavenPort = await listenOnEphemeralPort();
+
+		const { wired, env } = await wiring({
+			home,
+			hostsPath,
+			dataDir,
+			systemCaPath: bundle,
+			npmPort,
+			mavenPort,
+			env: { NODE_EXTRA_CA_CERTS: foreignCa },
+		});
+
+		expect(wired).toContain("npm");
+		const caDir = env.NODE_EXTRA_CA_CERTS;
+		expect(caDir).toBe(join(home, ".ottr-mirror", "ca.d"));
+		const entries = readdirSync(caDir!);
+		expect(entries).toContain("ottr-mirror-ca.pem");
+		expect(entries).toContain("operator-ca.pem");
+		expect(readFileSync(join(caDir!, "operator-ca.pem"), "utf8")).toBe(
+			"OPERATOR CA\n",
+		);
+		expect(readFileSync(foreignCa, "utf8")).toBe("OPERATOR CA\n");
+	});
+
+	test("a foreign NODE_EXTRA_CA_CERTS naming nothing readable refuses the wire", async () => {
+		const home = freshDir("npm-merge-miss-home");
+		const hostsPath = join(home, "etc-hosts");
+		const dataDir = freshDir("npm-merge-miss-data");
+		writeCa(dataDir);
+		const bundle = writeBundle(freshDir("npm-merge-miss-bundle"));
+		writeFileSync(hostsPath, FOREIGN_HOSTS);
+		const npmPort = await listenOnEphemeralPort();
+		const mavenPort = await listenOnEphemeralPort();
+		const env = { NODE_EXTRA_CA_CERTS: join(home, "missing-ca.pem") };
+
+		const { wired } = await wiring({
+			home,
+			hostsPath,
+			dataDir,
+			systemCaPath: bundle,
+			npmPort,
+			mavenPort,
+			env,
+		});
+
+		// npm refuses (the foreign value names nothing); the live maven
+		// listener still wires its clients.
+		expect(wired).toEqual(["gradle", "maven"]);
+		expect(readFileSync(hostsPath, "utf8")).toBe(FOREIGN_HOSTS);
+		expect(readFileSync(bundle, "utf8")).not.toContain(SYSTEM_CA_BEGIN);
+		expect(env.NODE_EXTRA_CA_CERTS).toBe(join(home, "missing-ca.pem"));
+	});
+
+	test("no CA file: mirror up still does not pin", async () => {
+		const home = freshDir("npm-noca-home");
+		const hostsPath = join(home, "etc-hosts");
+		const dataDir = freshDir("npm-noca-data");
+		writeFileSync(hostsPath, FOREIGN_HOSTS);
+		const npmPort = await listenOnEphemeralPort();
+		const mavenPort = await releasedPort();
+
+		const { wired, env } = await wiring({
+			home,
+			hostsPath,
+			dataDir,
 			npmPort,
 			mavenPort,
 		});
 
 		expect(wired).toEqual([]);
 		expect(readFileSync(hostsPath, "utf8")).toBe(FOREIGN_HOSTS);
-	});
-
-	test("pins only when the CA exists", async () => {
-		const home = freshDir("npm-ca");
-		const hostsPath = join(home, "etc-hosts");
-		const dataDir = freshDir("npm-ca-data");
-		writeFileSync(hostsPath, FOREIGN_HOSTS);
-		const npmPort = await listenOnEphemeralPort();
-		const mavenPort = await releasedPort();
-
-		const missing = await wiring({
-			home,
-			hostsPath,
-			dataDir,
-			npmPort,
-			mavenPort,
-		});
-		expect(missing.wired).toEqual([]);
-		expect(missing.env.NODE_EXTRA_CA_CERTS).toBeUndefined();
-		expect(readFileSync(hostsPath, "utf8")).toBe(FOREIGN_HOSTS);
-
-		const caPath = writeCa(dataDir);
-		const present = await wiring({
-			home,
-			hostsPath,
-			dataDir,
-			npmPort,
-			mavenPort,
-		});
-		expect(present.wired).toEqual(["npm"]);
-		expect(present.env.NODE_EXTRA_CA_CERTS).toBe(caPath);
-		expect(readFileSync(hostsPath, "utf8")).toBe(
-			`${FOREIGN_HOSTS}${HOSTS_BEGIN}\n${FRESH_PIN}\n${HOSTS_END}\n`,
-		);
-	});
-
-	test("is idempotent while up and cleans the block once the mirror goes down", async () => {
-		const home = freshDir("npm-idem");
-		const hostsPath = join(home, "etc-hosts");
-		const dataDir = freshDir("npm-idem-data");
-		writeFileSync(hostsPath, FOREIGN_HOSTS);
-		writeCa(dataDir);
-		const npmPort = await listenOnEphemeralPort();
-		const mavenPort = await releasedPort();
-
-		await wiring({ home, hostsPath, dataDir, npmPort, mavenPort });
-		const second = await wiring({
-			home,
-			hostsPath,
-			dataDir,
-			npmPort,
-			mavenPort,
-		});
-		expect(second.wired).toEqual(["npm"]);
-		expect(readFileSync(hostsPath, "utf8")).toBe(
-			`${FOREIGN_HOSTS}${HOSTS_BEGIN}\n${FRESH_PIN}\n${HOSTS_END}\n`,
-		);
-
-		const downPort = await releasedPort();
-		const down = await wiring({
-			home,
-			hostsPath,
-			dataDir,
-			npmPort: downPort,
-			mavenPort,
-		});
-		expect(down.wired).toEqual([]);
-		expect(down.env.NODE_EXTRA_CA_CERTS).toBeUndefined();
-		expect(readFileSync(hostsPath, "utf8")).toBe(FOREIGN_HOSTS);
+		expect(env.NODE_EXTRA_CA_CERTS).toBeUndefined();
 	});
 });
 
 describe("gradle init script", () => {
-	test("writes the init script when reposilite answers", async () => {
-		const home = freshDir("gradle-up");
+	async function gradleFixture(mavenUp: boolean) {
+		const home = freshDir("gradle-home");
 		const hostsPath = join(home, "etc-hosts");
-		const dataDir = freshDir("gradle-up-data");
-		const npmPort = await releasedPort();
+		const dataDir = freshDir("gradle-data");
+		writeCa(dataDir);
+		writeFileSync(hostsPath, FOREIGN_HOSTS);
+		const npmPort = await listenOnEphemeralPort();
+		const mavenPort = mavenUp
+			? await listenOnEphemeralPort()
+			: await releasedPort();
+		const env: Record<string, string | undefined> = {};
+		const wired = await wiring({
+			home,
+			hostsPath,
+			dataDir,
+			npmPort,
+			mavenPort,
+			env,
+		});
+		return { home, env, wired };
+	}
+
+	test("up: the script lands at GRADLE_USER_HOME with the http opt-in", async () => {
+		const home = freshDir("gradle-ghome");
+		const gradleUserHome = join(freshDir("gradle-ghome-root"), ".gradle");
+		const hostsPath = join(home, "etc-hosts");
+		const dataDir = freshDir("gradle-gdata");
+		writeCa(dataDir);
+		writeFileSync(hostsPath, FOREIGN_HOSTS);
+		const npmPort = await listenOnEphemeralPort();
 		const mavenPort = await listenOnEphemeralPort();
 
 		const { wired } = await wiring({
@@ -311,70 +410,161 @@ describe("gradle init script", () => {
 			dataDir,
 			npmPort,
 			mavenPort,
+			env: { GRADLE_USER_HOME: gradleUserHome },
 		});
 
-		expect(wired).toEqual(["gradle", "maven"]);
-		const script = readFileSync(join(home, GRADLE_SCRIPT), "utf8");
+		expect(wired).toContain("gradle");
+		const script = readFileSync(
+			join(gradleUserHome, "init.d", "zz-ottr-mirror.gradle"),
+			"utf8",
+		);
 		expect(script).toContain(MANAGED_MARKER);
-		expect(script).toContain(`maven { url '${MAVEN_MIRROR_URL}' }`);
+		expect(script).toContain(MAVEN_MIRROR_URL);
+		expect(script).toContain("allowInsecureProtocol = true");
+		// Nothing under the bare home: the effective gradle home wins.
+		expect(existsSync(join(home, ".gradle", "init.d"))).toBe(false);
 	});
 
-	test("skips entirely when a foreign init script exists", async () => {
-		const home = freshDir("gradle-foreign");
-		const hostsPath = join(home, "etc-hosts");
-		const dataDir = freshDir("gradle-foreign-data");
-		const foreign = join(home, ".gradle", "init.d", "user.gradle");
-		mkdirSync(dirname(foreign), { recursive: true });
-		writeFileSync(foreign, "// user's own init script\n");
-		const npmPort = await releasedPort();
+	test("up: a foreign init.d script skips the wiring entirely", async () => {
+		const { home } = await gradleFixture(true);
+		const initD = join(home, ".gradle", "init.d");
+		const foreign = join(initD, "operator.gradle");
+		writeFileSync(foreign, "// operator's own mirror\n");
+		const npmPort = await listenOnEphemeralPort();
+		const mavenPort = await listenOnEphemeralPort();
+
+		const { wired: again } = await wiring({
+			home,
+			hostsPath: join(freshDir("gradle-foreign-hosts"), "etc-hosts"),
+			dataDir: freshDir("gradle-name-data"),
+			npmPort,
+			mavenPort,
+		});
+		expect(again).not.toContain("gradle");
+		expect(readFileSync(foreign, "utf8")).toBe("// operator's own mirror\n");
+	});
+
+	test("up: the managed filename with foreign content is never rewritten", async () => {
+		const { home } = await gradleFixture(true);
+		const initD = join(home, ".gradle", "init.d");
+		mkdirSync(initD, { recursive: true });
+		const scriptPath = join(initD, "zz-ottr-mirror.gradle");
+		writeFileSync(scriptPath, "// operator file, no marker\n");
+		const npmPort = await listenOnEphemeralPort();
 		const mavenPort = await listenOnEphemeralPort();
 
 		const { wired } = await wiring({
 			home,
+			hostsPath: join(freshDir("gradle-name-hosts"), "etc-hosts"),
+			dataDir: freshDir("gradle-name-data"),
+			npmPort,
+			mavenPort,
+		});
+
+		expect(wired).not.toContain("gradle");
+		expect(readFileSync(scriptPath, "utf8")).toBe(
+			"// operator file, no marker\n",
+		);
+	});
+
+	test("down: a managed file is deleted, a foreign one with our name stays", async () => {
+		const managedHome = freshDir("gradle-down-managed");
+		const foreignHome = freshDir("gradle-down-foreign");
+		const npmPort = await releasedPort();
+		const mavenPort = await releasedPort();
+		const dataDir = freshDir("gradle-down-data");
+		writeCa(dataDir);
+		const hostsPath = join(dataDir, "etc-hosts");
+
+		mkdirSync(join(managedHome, ".gradle", "init.d"), { recursive: true });
+		writeFileSync(join(managedHome, GRADLE_SCRIPT), `// ${MANAGED_MARKER}\n`);
+		mkdirSync(join(foreignHome, ".gradle", "init.d"), { recursive: true });
+		writeFileSync(
+			join(foreignHome, GRADLE_SCRIPT),
+			"// operator file, no marker\n",
+		);
+
+		const { wired: managedWired } = await wiring({
+			home: managedHome,
+			hostsPath,
+			dataDir,
+			npmPort,
+			mavenPort,
+		});
+		const { wired: foreignWired } = await wiring({
+			home: foreignHome,
 			hostsPath,
 			dataDir,
 			npmPort,
 			mavenPort,
 		});
 
-		expect(wired).toEqual(["maven"]);
-		expect(existsSync(join(home, GRADLE_SCRIPT))).toBe(false);
-		expect(readFileSync(foreign, "utf8")).toBe("// user's own init script\n");
+		expect(managedWired).toEqual([]);
+		expect(existsSync(join(managedHome, GRADLE_SCRIPT))).toBe(false);
+		// The foreign file with our name is never deleted on the down path.
+		expect(foreignWired).toEqual([]);
+		expect(readFileSync(join(foreignHome, GRADLE_SCRIPT), "utf8")).toBe(
+			"// operator file, no marker\n",
+		);
 	});
 
-	test("deletes our init script when the mirror goes down and keeps foreign scripts", async () => {
-		const home = freshDir("gradle-down");
-		const hostsPath = join(home, "etc-hosts");
-		const dataDir = freshDir("gradle-down-data");
-		const npmPort = await releasedPort();
+	test("a planted .gradle symlink refuses the write and spares the target", async () => {
+		const home = freshDir("gradle-symlink-home");
+		const outside = freshDir("gradle-symlink-outside");
+		const sentinel = join(outside, "sentinel.txt");
+		writeFileSync(sentinel, "root sentinel\n");
+		symlinkSync(outside, join(home, ".gradle"));
+		const npmPort = await listenOnEphemeralPort();
 		const mavenPort = await listenOnEphemeralPort();
 
-		await wiring({ home, hostsPath, dataDir, npmPort, mavenPort });
-		const foreign = join(home, ".gradle", "init.d", "user.gradle");
-		writeFileSync(foreign, "// user's own init script\n");
-
-		const downPort = await releasedPort();
 		const { wired } = await wiring({
 			home,
-			hostsPath,
-			dataDir,
+			hostsPath: join(freshDir("gradle-symlink-hosts"), "etc-hosts"),
+			dataDir: freshDir("gradle-symlink-data"),
 			npmPort,
-			mavenPort: downPort,
+			mavenPort,
+		});
+
+		expect(wired).not.toContain("gradle");
+		expect(readFileSync(sentinel, "utf8")).toBe("root sentinel\n");
+		expect(readdirSync(outside)).toEqual(["sentinel.txt"]);
+	});
+
+	test("down: a planted init-script symlink is never followed", async () => {
+		const home = freshDir("gradle-symlink-down");
+		const outside = freshDir("gradle-symlink-down-outside");
+		const sentinel = join(outside, "sentinel.txt");
+		writeFileSync(sentinel, "root sentinel\n");
+		mkdirSync(join(home, ".gradle", "init.d"), { recursive: true });
+		symlinkSync(sentinel, join(home, GRADLE_SCRIPT));
+		const npmPort = await releasedPort();
+		const mavenPort = await releasedPort();
+
+		const { wired } = await wiring({
+			home,
+			hostsPath: join(freshDir("gradle-symlink-down-hosts"), "etc-hosts"),
+			dataDir: freshDir("gradle-symlink-down-data"),
+			npmPort,
+			mavenPort,
 		});
 
 		expect(wired).toEqual([]);
-		expect(existsSync(join(home, GRADLE_SCRIPT))).toBe(false);
-		expect(readFileSync(foreign, "utf8")).toBe("// user's own init script\n");
+		expect(readFileSync(sentinel, "utf8")).toBe("root sentinel\n");
 	});
 });
 
 describe("maven settings.xml", () => {
-	test("writes settings.xml when none exists", async () => {
-		const home = freshDir("maven-up");
+	test("up writes ours only into an empty name; a dangling symlink wins", async () => {
+		const home = freshDir("maven-up-home");
 		const hostsPath = join(home, "etc-hosts");
 		const dataDir = freshDir("maven-up-data");
-		const npmPort = await releasedPort();
+		writeCa(dataDir);
+		writeFileSync(hostsPath, FOREIGN_HOSTS);
+		const npmPort = await listenOnEphemeralPort();
 		const mavenPort = await listenOnEphemeralPort();
+		const outside = freshDir("maven-up-outside");
+		mkdirSync(join(home, ".m2"), { recursive: true });
+		symlinkSync(join(outside, "target.xml"), join(home, ".m2", "settings.xml"));
 
 		const { wired } = await wiring({
 			home,
@@ -384,63 +574,69 @@ describe("maven settings.xml", () => {
 			mavenPort,
 		});
 
-		expect(wired).toEqual(["gradle", "maven"]);
+		expect(wired).not.toContain("maven");
+		// The dangling link still occupies the name; the daemon created no
+		// target behind it.
+		expect(readdirSync(outside)).toEqual([]);
+	});
+
+	test("empty name: ours lands with the marker and the mirror URL", async () => {
+		const home = freshDir("maven-clean-home");
+		const npmPort = await listenOnEphemeralPort();
+		const mavenPort = await listenOnEphemeralPort();
+
+		const { wired } = await wiring({
+			home,
+			hostsPath: join(home, "etc-hosts"),
+			dataDir: freshDir("maven-clean-data"),
+			npmPort,
+			mavenPort,
+		});
+
+		expect(wired).toContain("maven");
 		const settings = readFileSync(join(home, ".m2", "settings.xml"), "utf8");
 		expect(settings).toContain(MANAGED_MARKER);
-		expect(settings).toContain(`<url>${MAVEN_MIRROR_URL}</url>`);
+		expect(settings).toContain(MAVEN_MIRROR_URL);
 		expect(settings).toContain("<mirrorOf>central</mirrorOf>");
 	});
+});
 
-	test("keeps a foreign settings.xml", async () => {
-		const home = freshDir("maven-foreign");
+describe("host pin byte handling", () => {
+	test("up then down restores the foreign prefix byte for byte", async () => {
+		const home = freshDir("pin-cycle-home");
 		const hostsPath = join(home, "etc-hosts");
-		const dataDir = freshDir("maven-foreign-data");
-		const settingsPath = join(home, ".m2", "settings.xml");
-		mkdirSync(dirname(settingsPath), { recursive: true });
-		writeFileSync(settingsPath, "<settings><!-- provisioned --></settings>\n");
-		const npmPort = await releasedPort();
+		const dataDir = freshDir("pin-cycle-data");
+		writeCa(dataDir);
+		writeFileSync(hostsPath, FOREIGN_HOSTS);
+		const bundle = writeBundle(freshDir("pin-cycle-bundle"));
+		const npmPort = await listenOnEphemeralPort();
 		const mavenPort = await listenOnEphemeralPort();
 
+		await wiring({
+			home,
+			hostsPath,
+			dataDir,
+			systemCaPath: bundle,
+			npmPort,
+			mavenPort,
+		});
+		const pinned = readFileSync(hostsPath, "utf8");
+		expect(pinned.startsWith(FOREIGN_HOSTS)).toBe(true);
+		expect(pinned).toContain(HOSTS_END);
+
+		const downNpm = await releasedPort();
+		const downMaven = await releasedPort();
 		const { wired } = await wiring({
 			home,
 			hostsPath,
 			dataDir,
-			npmPort,
-			mavenPort,
+			systemCaPath: bundle,
+			npmPort: downNpm,
+			mavenPort: downMaven,
 		});
 
-		expect(wired).toEqual(["gradle"]);
-		expect(readFileSync(settingsPath, "utf8")).toBe(
-			"<settings><!-- provisioned --></settings>\n",
-		);
-	});
-
-	test("deletes our settings.xml when the mirror goes down and keeps a foreign one", async () => {
-		const home = freshDir("maven-down");
-		const hostsPath = join(home, "etc-hosts");
-		const dataDir = freshDir("maven-down-data");
-		const settingsPath = join(home, ".m2", "settings.xml");
-		const npmPort = await releasedPort();
-		const mavenPort = await listenOnEphemeralPort();
-
-		await wiring({ home, hostsPath, dataDir, npmPort, mavenPort });
-		expect(existsSync(settingsPath)).toBe(true);
-
-		const downPort = await releasedPort();
-		await wiring({ home, hostsPath, dataDir, npmPort, mavenPort: downPort });
-		expect(existsSync(settingsPath)).toBe(false);
-
-		writeFileSync(settingsPath, "<settings><!-- provisioned --></settings>\n");
-		const again = await wiring({
-			home,
-			hostsPath,
-			dataDir,
-			npmPort,
-			mavenPort: downPort,
-		});
-		expect(again.wired).toEqual([]);
-		expect(readFileSync(settingsPath, "utf8")).toBe(
-			"<settings><!-- provisioned --></settings>\n",
-		);
+		expect(wired).toEqual([]);
+		expect(readFileSync(hostsPath, "utf8")).toBe(FOREIGN_HOSTS);
+		expect(readFileSync(bundle, "utf8")).toBe("EXISTING SYSTEM ROOT\n");
 	});
 });

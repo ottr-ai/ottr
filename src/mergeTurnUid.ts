@@ -109,9 +109,6 @@ export async function prepareLocalMerge(
 	const ids = projectTurnUid(project);
 	const homesRoot = request.homesRoot ?? turnHomesRoot();
 	const turnHome = prepareTurnHome(homesRoot, project, ids);
-	// Mirror wiring runs at turn start, before the child spawns
-	// (docs/specs/package-mirror.md); a write failure fails the merge turn.
-	await applyMirrorWiring({ home: turnHome.home, env });
 	let runtimeDir: string | null = null;
 	let scratch: string | null = null;
 	let heartbeat: NodeJS.Timeout | undefined;
@@ -166,6 +163,15 @@ export async function prepareLocalMerge(
 			ids,
 			env,
 		);
+		// Mirror wiring runs only after prepareMergeHome: it replaces HOME and
+		// points GRADLE_USER_HOME at the runtime merge home, and that effective
+		// HOME is the only place the merge turn's Gradle and Maven read
+		// (docs/specs/package-mirror.md). A write failure fails the merge turn.
+		await applyMirrorWiring({
+			home: env.HOME ?? join(runtimeDir, "home"),
+			env,
+			ids,
+		});
 		chownSync(scratch, ids.uid, ids.gid);
 		const livePaths = [scratch, runtimeDir];
 		const refresh = (): void => {

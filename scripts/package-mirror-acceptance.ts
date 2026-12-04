@@ -5,12 +5,19 @@
 // Usage: bun scripts/package-mirror-acceptance.ts
 //
 // S0  profile off: `docker compose config` is byte-identical to origin/main.
-// S1  mirror serves an install while the npm upstream is dead; lockfiles stay
+// S1  the production turn-start wiring (applyMirrorWiring in src/mirror.ts,
+//     run inside worker-a) pins the registry and installs the CA, then the
+//     mirror serves installs while the npm upstream is dead; lockfiles stay
 //     clean (bun.lock + package-lock.json). Must fail before this card.
-// S1g gradle fixture: warm the mirror, kill reposilite's upstream, re-resolve
-//     from cache in a fresh GRADLE_USER_HOME.
-// S2  mirror stopped: pins and managed files removed, installs pass through
-//     the public registries; mirrors restarted afterwards.
+// S5  demand measurement: one cold npm install and one cold gradle resolve,
+//     each counted as client requests plus a mirror-storage byte delta. The
+//     spec's demand source for the host.
+// S1g gradle fixture: the wiring's init script is the only mirror config and
+//     the copyDeps task fetches the jars; then a dead reposilite upstream
+//     proves the cache serves in a fresh GRADLE_USER_HOME.
+// S2  mirror stopped: the production unwire strips the pin, the system-bundle
+//     CA block and the managed files; installs pass through the public
+//     registries; mirrors restarted and re-wired afterwards.
 // S3  measured memory of verdaccio, reposilite, mirror-janitor.
 // S4  optional clipshelf gate timing; needs CLIPSHELF_DIR + CLIPSHELF_GRADLE_CMD.
 //
@@ -19,6 +26,13 @@
 // tracked config stay untouched. A negative control (an uncached artifact must
 // stop answering) proves the override applied; the scenario fails honestly if
 // upstream still answers.
+//
+// Every mirror state change goes through the production wiring: wireInWorker
+// runs applyMirrorWiring from /app/src/mirror.ts inside worker-a (the
+// Dockerfile copies src, and the worker daemon makes the same call at turn
+// start), and the assertions read only what the wiring reports plus the
+// filesystem state it leaves behind. The script itself writes no pin, no CA
+// and no init script.
 //
 // The script never starts the mirror implicitly: every compose call carries
 // COMPOSE_PROFILES=mirror or --profile mirror, and S0 unsets the variable. It
@@ -36,11 +50,12 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 const HOSTS_BEGIN =
 	"# ottr-mirror begin (managed by ottr; docs/specs/package-mirror.md)";
-const HOSTS_END = "# ottr-mirror end";
-// sed address form: the marker itself contains "/" (docs/specs/...), which must
-// be escaped inside the /pattern/ delimiters.
-const HOSTS_BEGIN_SED = HOSTS_BEGIN.replace(/\//g, "\\/");
-const HOSTS_END_SED = HOSTS_END.replace(/\//g, "\\/");
+// Managed-state contract names from src/mirror.ts. The wiring writes and
+// removes these itself; the script only reads them back.
+const SYSTEM_CA_BEGIN =
+	"# ottr-mirror CA begin (managed by ottr; docs/specs/package-mirror.md)";
+const TURN_CA_DIRNAME = ".ottr-mirror";
+const GRADLE_INIT_SCRIPT_NAME = "zz-ottr-mirror.gradle";
 const GRADLE_VERSION = "8.14.2";
 // Kept across runs so the Gradle distribution downloads once.
 const WORKER_CACHE = "/tmp/ottr-mirror-accept-cache";
@@ -141,25 +156,119 @@ async function serviceIp(service: string, log: Log): Promise<string> {
 	return ip;
 }
 
-// /etc/hosts is bind-mounted: `sed -i` fails with "device busy", so rewrite
-// through cat > (truncate in place is allowed).
-async function applyHostsPin(log: Log): Promise<string> {
-	const ip = await serviceIp("verdaccio", log);
+// ---------- the production wiring, run inside worker-a ----------
+
+// The script never writes a pin, a CA or an init script itself: every scenario
+// runs applyMirrorWiring from /app/src/mirror.ts inside worker-a and asserts
+// on the wiring's own result plus the filesystem state it leaves behind.
+type WireResult = { wired: string[]; env: string | null };
+
+async function wireInWorker(home: string, log: Log): Promise<WireResult> {
+	// The wiring mkdirs only its own subdirs, so the home must exist first.
+	const mk = await workerSh(`mkdir -p ${home}`, 15_000);
+	if (mk.code !== 0)
+		throw new Error(
+			`creating ${home} inside worker-a failed: ${tail(mk.stdout + mk.stderr)}`,
+		);
+	// Empty env: NODE_EXTRA_CA_CERTS is the only key the wiring sets, and the
+	// value it reports is the one every fixture below installs with.
+	// The import must stay dynamic: the module loads inside worker-a (a remote
+	// container), not in this host process; the specifier only exists there.
+	const inline =
+		'const spec = "/app/src/mirror.ts"; const m = await import(spec); const env = {}; const r = await m.applyMirrorWiring({ home: ' +
+		JSON.stringify(home) +
+		", env }); process.stdout.write(JSON.stringify({ wired: r.wired, env: env.NODE_EXTRA_CA_CERTS ?? null }));";
+	const r = await compose(
+		["exec", "-T", "worker-a", "bun", "-e", inline],
+		"mirror",
+		120_000,
+	);
+	if (r.code !== 0)
+		throw new Error(
+			`applyMirrorWiring failed inside worker-a: ${tail(r.stdout + r.stderr)}`,
+		);
+	const last = r.stdout.trim().split("\n").pop() ?? "";
+	let parsed: { wired?: unknown; env?: unknown };
+	try {
+		parsed = JSON.parse(last);
+	} catch {
+		throw new Error(
+			`applyMirrorWiring printed no JSON result (got: ${tail(r.stdout)}): ${tail(r.stderr)}`,
+		);
+	}
+	if (!Array.isArray(parsed.wired))
+		throw new Error(`applyMirrorWiring result has no wired list: ${last}`);
+	const wired = parsed.wired.map(String);
+	const env = typeof parsed.env === "string" ? parsed.env : null;
+	log(
+		`wiring (${home}): wired=[${wired.join(", ")}] NODE_EXTRA_CA_CERTS=${env ?? "unset"}`,
+	);
+	return { wired, env };
+}
+
+// $HOME inside worker-a (the home the daemon and the wiring share).
+async function workerHome(): Promise<string> {
+	const r = await workerSh("echo $HOME", 15_000);
+	const home = r.stdout.trim().split("\n")[0] ?? "";
+	if (r.code !== 0 || home === "")
+		throw new Error(
+			`resolving $HOME inside worker-a failed: ${tail(r.stdout + r.stderr)}`,
+		);
+	return home;
+}
+
+type WiringState = {
+	pin: boolean;
+	systemCa: boolean;
+	gradleInit: boolean;
+	mavenSettings: boolean;
+};
+
+// Filesystem proof inside worker-a, read straight from the state the wiring
+// manages: the hosts pin, the system CA bundle block, the per-home managed
+// files (gradle init script at <home>/.gradle/init.d, maven settings.xml).
+async function workerWiringState(home: string): Promise<WiringState> {
 	const script = [
-		"set -e",
-		`sed '/${HOSTS_BEGIN_SED}/,/${HOSTS_END_SED}/d' /etc/hosts > /tmp/hosts.ottr-accept`,
-		`printf '\\n${HOSTS_BEGIN}\\n${ip} registry.npmjs.org\\n${HOSTS_END}\\n' >> /tmp/hosts.ottr-accept`,
-		"cat /tmp/hosts.ottr-accept > /etc/hosts",
-		"rm -f /tmp/hosts.ottr-accept",
-		"grep -n registry.npmjs.org /etc/hosts",
-	].join(" && ");
+		`p=0; grep -q "${HOSTS_BEGIN}" /etc/hosts 2>/dev/null && p=1`,
+		`c=0; grep -q "${SYSTEM_CA_BEGIN}" /etc/ssl/certs/ca-certificates.crt 2>/dev/null && c=1`,
+		`g=0; [ -f ${home}/.gradle/init.d/${GRADLE_INIT_SCRIPT_NAME} ] && g=1`,
+		`m=0; [ -f ${home}/.m2/settings.xml ] && m=1`,
+		'echo "pin=$p systemCa=$c gradleInit=$g mavenSettings=$m"',
+	].join("; ");
 	const r = await workerSh(script, 15_000);
 	if (r.code !== 0)
 		throw new Error(
-			`writing the hosts pin inside worker-a failed: ${tail(r.stdout + r.stderr)}`,
+			`reading the wiring state inside worker-a failed: ${tail(r.stdout + r.stderr)}`,
 		);
-	log(`hosts pin: registry.npmjs.org -> ${ip} (managed block)`);
-	return ip;
+	const m = /pin=(\d) systemCa=(\d) gradleInit=(\d) mavenSettings=(\d)/.exec(
+		r.stdout,
+	);
+	if (!m)
+		throw new Error(
+			`wiring state probe answered nothing usable: ${tail(r.stdout)}`,
+		);
+	return {
+		pin: m[1] === "1",
+		systemCa: m[2] === "1",
+		gradleInit: m[3] === "1",
+		mavenSettings: m[4] === "1",
+	};
+}
+
+function expectState(
+	what: string,
+	got: WiringState,
+	want: Partial<WiringState>,
+): void {
+	for (const [key, value] of Object.entries(want) as [
+		keyof WiringState,
+		boolean,
+	][]) {
+		if (got[key] !== value)
+			throw new Error(
+				`${what}: expected ${key} ${value ? "present" : "absent"}, found it ${got[key] ? "present" : "absent"}`,
+			);
+	}
 }
 
 async function recreateService(
@@ -207,19 +316,31 @@ async function deadUpstreamOverride(
 
 // HOME is always a fresh per-fixture dir: no shared bun/npm cache, so a pass
 // can only come from registry round trips (the spec's negative-control proof).
+// ca is the wiring-set NODE_EXTRA_CA_CERTS value; null unsets it (public path).
 function nodeInstallScript(
 	dir: string,
-	ca: boolean,
+	ca: string | null | undefined,
 	client: "bun" | "npm",
 ): string {
-	const env = ca
-		? `NODE_EXTRA_CA_CERTS=/data/_mirror/ca.pem HOME=${dir}/home`
-		: `-u NODE_EXTRA_CA_CERTS HOME=${dir}/home`;
+	const caEnv =
+		ca === null || ca === undefined
+			? "-u NODE_EXTRA_CA_CERTS"
+			: `NODE_EXTRA_CA_CERTS=${ca}`;
+	const env = `${caEnv} HOME=${dir}/home`;
 	const install =
 		client === "bun"
 			? "bun add is-odd@3.0.0"
 			: "npm install is-odd@3.0.0 --no-audit --no-fund";
 	return `set -e; mkdir -p ${dir}/home; cd ${dir}; printf '{"name":"fixture-npm","version":"1.0.0"}\\n' > package.json; env ${env} ${install}`;
+}
+
+// S5 demand fixture: a package nothing else in this script installs, so the
+// run's fetches are honest demand. --verbose makes the client's registry
+// request lines countable.
+function npmDemandScript(dir: string, ca: string | null): string {
+	const caEnv =
+		ca === null ? "-u NODE_EXTRA_CA_CERTS" : `NODE_EXTRA_CA_CERTS=${ca}`;
+	return `set -e; mkdir -p ${dir}/home; cd ${dir}; printf '{"name":"fixture-npm-demand","version":"1.0.0"}\\n' > package.json; env HOME=${dir}/home ${caEnv} npm install once@1.4.0 --verbose --no-audit --no-fund`;
 }
 
 const bunLockScript = (dir: string) =>
@@ -235,55 +356,24 @@ const NPM_DEAD_PROBE = `set -e; cached=$(curl -sSk -o /dev/null -w '%{http_code}
 
 const MAVEN_DEAD_PROBE = `set -e; cached=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 http://reposilite:8080/central/junit/junit/4.13.2/junit-4.13.2.jar); dead=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 http://reposilite:8080/central/commons-io/commons-io/2.16.1/commons-io-2.16.1.pom); echo "mirror cache junit=$cached uncached-commons-io=$dead"; case $cached in 2*) ;; *) echo "cached junit jar not served"; exit 3;; esac; case $dead in 2*) echo "uncached commons-io answered: upstream NOT blocked"; exit 4;; esac`;
 
-// The mirror init script content: same semantics the turn-start wiring writes
-// (spec "Maven and Gradle: classic mirror wiring"): mirror first for buildscript,
-// project and plugin repositories; project repositories stay in place.
-const GRADLE_INIT = `
-// ottr-mirror begin (managed by ottr; docs/specs/package-mirror.md)
-beforeSettings { settings ->
-    settings.pluginManagement {
-        repositories {
-            maven { url 'http://reposilite:8080/central' }
-        }
-    }
-}
-allprojects {
-    buildscript {
-        repositories {
-            maven { url 'http://reposilite:8080/central' }
-        }
-    }
-    repositories {
-        maven { url 'http://reposilite:8080/central' }
-    }
-}
-// ottr-mirror end
-`.trim();
-
-function writeGradleInitScript(home: string): string {
-	return [
-		"set -e",
-		`mkdir -p ${home}/init.d`,
-		`cat > ${home}/init.d/zz-ottr-mirror.gradle <<'EOF'`,
-		GRADLE_INIT,
-		"EOF",
-	].join("\n");
-}
-
 function gradleFixtureScript(dir: string): string {
 	return [
 		"set -e",
-		`mkdir -p ${dir}`,
+		`rm -rf ${dir}; mkdir -p ${dir}`,
 		`cd ${dir}`,
 		`printf "rootProject.name = 'ottr-mirror-acceptance'\\n" > settings.gradle`,
 		"cat > build.gradle <<'EOF'",
-		"apply plugin: 'java'",
+		"plugins { id 'java' }",
 		"repositories { mavenCentral() }",
 		"dependencies { implementation 'junit:junit:4.13.2' }",
+		"tasks.register('copyDeps', Copy) { from configurations.runtimeClasspath; into layout.projectDirectory.dir('libs') }",
 		"EOF",
 	].join("\n");
 }
 
+// Runs gradle with the wiring's init script as the only mirror config:
+// GRADLE_USER_HOME points at <home>/.gradle, where wireInWorker wrote it. The
+// project state is wiped first, so each run must fetch its artifacts again.
 function gradleResolveScript(
 	home: string,
 	fixtureDir: string,
@@ -291,9 +381,23 @@ function gradleResolveScript(
 ): string {
 	return [
 		"set -e",
+		`rm -rf ${fixtureDir}/libs ${fixtureDir}/build ${fixtureDir}/.gradle`,
 		`cd ${fixtureDir}`,
-		`env -u NODE_EXTRA_CA_CERTS GRADLE_USER_HOME=${home} ${WORKER_CACHE}/gradle-${GRADLE_VERSION}/bin/gradle --no-daemon --console=plain ${flags} dependencies --configuration runtimeClasspath`,
+		`env -u NODE_EXTRA_CA_CERTS GRADLE_USER_HOME=${home}/.gradle ${WORKER_CACHE}/gradle-${GRADLE_VERSION}/bin/gradle --no-daemon --console=plain ${flags} copyDeps`,
 	].join("; ");
+}
+
+// The resolve must fetch artifacts, not run a report: the jar in libs/ is the
+// proof (each run wipes libs first, so a leftover jar cannot fake a pass).
+async function expectJar(fixtureDir: string, label: string): Promise<void> {
+	const r = await workerSh(
+		`test -f ${fixtureDir}/libs/junit-4.13.2.jar && echo JAR-PRESENT`,
+		15_000,
+	);
+	if (!r.stdout.includes("JAR-PRESENT"))
+		throw new Error(
+			`${label} copyDeps produced no libs/junit-4.13.2.jar — nothing was fetched`,
+		);
 }
 
 const ENSURE_JDK =
@@ -301,17 +405,79 @@ const ENSURE_JDK =
 
 const ENSURE_GRADLE = `set -e; mkdir -p ${WORKER_CACHE}; cd ${WORKER_CACHE}; [ -f gradle-${GRADLE_VERSION}-bin.zip ] || curl -fsSL --max-time 300 -o gradle-${GRADLE_VERSION}-bin.zip https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip; [ -d gradle-${GRADLE_VERSION} ] || unzip -q gradle-${GRADLE_VERSION}-bin.zip; ./gradle-${GRADLE_VERSION}/bin/gradle --version | head -2`;
 
-// S2: run the removal the turn-start wiring does, and print what went away.
-const REMOVAL_SCRIPT = [
-	'removed=""',
-	'if grep -q "# ottr-mirror begin" /etc/hosts 2>/dev/null; then',
-	`  sed '/${HOSTS_BEGIN_SED}/,/${HOSTS_END_SED}/d' /etc/hosts > /tmp/hosts.ottr-accept && cat /tmp/hosts.ottr-accept > /etc/hosts && rm -f /tmp/hosts.ottr-accept`,
-	'  removed="$removed /etc/hosts managed block"',
-	"fi",
-	'if [ -f "$HOME/.gradle/init.d/zz-ottr-mirror.gradle" ]; then rm -f "$HOME/.gradle/init.d/zz-ottr-mirror.gradle"; removed="$removed $HOME/.gradle/init.d/zz-ottr-mirror.gradle"; fi',
-	'if [ -f "$HOME/.m2/settings.xml" ] && grep -q ottr-mirror "$HOME/.m2/settings.xml"; then rm -f "$HOME/.m2/settings.xml"; removed="$removed $HOME/.m2/settings.xml"; fi',
-	'if [ -n "$removed" ]; then echo "removed:$removed"; else echo "removed: nothing (no managed wiring present)"; fi',
-].join("\n");
+// ---------- demand measurement helpers (S5) ----------
+
+async function ensureGradleToolchain(log: Log): Promise<void> {
+	const jdk = await workerSh(ENSURE_JDK, APT_TIMEOUT_MS);
+	if (jdk.code !== 0)
+		throw new Error(
+			`JDK setup inside worker-a failed: ${tail(jdk.stdout + jdk.stderr)}`,
+		);
+	log(jdk.stdout.trim());
+	const dist = await workerSh(ENSURE_GRADLE, GRADLE_TIMEOUT_MS);
+	if (dist.code !== 0)
+		throw new Error(
+			`gradle ${GRADLE_VERSION} setup failed: ${tail(dist.stdout + dist.stderr)}`,
+		);
+	log(`gradle dist ready: ${WORKER_CACHE}/gradle-${GRADLE_VERSION}`);
+}
+
+// Byte size of a path inside a mirror container. When `du -b` is missing
+// (busybox), `du -sk` answers in KiB and is scaled back to bytes.
+async function duBytes(
+	service: "verdaccio" | "reposilite",
+	path: string,
+): Promise<number> {
+	const r = await compose(
+		[
+			"exec",
+			"-T",
+			service,
+			"sh",
+			"-c",
+			`if b=$(du -sb ${path} 2>/dev/null) && [ -n "$b" ]; then echo "$b" | cut -f1; else du -sk ${path} 2>/dev/null | awk '{print $1 * 1024}'; fi`,
+		],
+		"mirror",
+		30_000,
+	);
+	if (r.code !== 0)
+		throw new Error(
+			`du ${path} in ${service} failed: ${tail(r.stdout + r.stderr)}`,
+		);
+	const bytes = Number.parseInt(r.stdout.trim(), 10);
+	if (!Number.isFinite(bytes) || bytes < 0)
+		throw new Error(
+			`du ${path} in ${service} answered nothing usable: ${tail(r.stdout)}`,
+		);
+	return bytes;
+}
+
+// The demand window opens at the last log line reposilite wrote.
+async function reposiliteLogMarker(): Promise<string> {
+	const r = await compose(
+		["logs", "--timestamps", "--tail", "1", "reposilite"],
+		"mirror",
+		30_000,
+	);
+	if (r.code !== 0 || r.stdout.trim() === "") return "";
+	return /^(\S+)\s/.exec(r.stdout.trim())?.[1] ?? "";
+}
+
+// GET requests reposilite answered after the marker (central paths only, so
+// no unrelated endpoint inflates the count). RFC3339 timestamps of one length
+// sort lexicographically.
+async function reposiliteCentralGetsSince(marker: string): Promise<number> {
+	const r = await compose(
+		["logs", "--timestamps", "reposilite"],
+		"mirror",
+		60_000,
+	);
+	if (r.code !== 0)
+		throw new Error(`compose logs reposilite failed: ${tail(r.stderr)}`);
+	const gets = r.stdout.split("\n").filter((l) => /\bGET \/central\//.test(l));
+	if (marker === "") return gets.length;
+	return gets.filter((l) => l.slice(0, marker.length) > marker).length;
+}
 
 // ---------- scenarios ----------
 
@@ -419,84 +585,183 @@ async function s1(ctx: Ctx, log: Log): Promise<void> {
 	await mirrorUp(log);
 	await waitForRegistries(log);
 	await requireMirrorCa(log);
-	await applyHostsPin(log);
+	const home = await workerHome();
 
+	// The production wiring pins the registry and installs the CA itself;
+	// nothing in this script writes either.
+	const wire = await wireNpmInWorker(home, log);
+	expectState("after wiring", await workerWiringState(home), {
+		pin: true,
+		systemCa: true,
+		gradleInit: true,
+		mavenSettings: true,
+	});
+	log(
+		"hosts pin, system-bundle CA block, gradle init script and maven settings.xml present (all wiring-written)",
+	);
+
+	await warmInstalls(ctx, wire.env, log);
+
+	const override = await deadUpstreamOverride(ctx.hostTmp, "verdaccio");
+	try {
+		await recreateService("verdaccio", override, log);
+		// Re-running the wiring is the production reaction to a recreated
+		// container: it resolves the new IP and re-pins by itself.
+		const ip = await serviceIp("verdaccio", log);
+		const rewire = await wireNpmInWorker(home, log);
+		const pinned = (
+			await workerSh(
+				`grep -A1 "^${HOSTS_BEGIN}" /etc/hosts | awk '$2 == "registry.npmjs.org" {print $1}' | tail -1`,
+				15_000,
+			)
+		).stdout.trim();
+		if (pinned !== ip)
+			throw new Error(
+				`the re-wiring pinned registry.npmjs.org to ${pinned || "nothing"}, verdaccio answers at ${ip}`,
+			);
+		log(`re-wiring re-pinned registry.npmjs.org -> ${ip}`);
+
+		await blockedInstallsAndProofs(ctx, rewire.env, log);
+
+		await unwireAndAssert(home, log);
+	} finally {
+		// Leave the host as the daemon keeps it: mirrors up, wiring applied.
+		await restoreService("verdaccio", log);
+		await restoreService("reposilite", log);
+		const final = await wireInWorker(home, log).catch((err: unknown) => {
+			log(
+				`WARNING: the final re-wiring failed: ${err instanceof Error ? err.message : String(err)}`,
+			);
+			return null;
+		});
+		if (final)
+			log(
+				`final host state: wired=[${final.wired.join(", ")}] NODE_EXTRA_CA_CERTS=${final.env ?? "unset"}`,
+			);
+	}
+}
+
+/** Runs the production wiring in worker-a and asserts npm came out wired. */
+async function wireNpmInWorker(home: string, log: Log): Promise<WireResult> {
+	const wire = await wireInWorker(home, log);
+	if (!wire.wired.includes("npm"))
+		throw new Error(
+			`applyMirrorWiring did not wire npm (wired: ${wire.wired.join(", ") || "nothing"})`,
+		);
+	const caFile = `${home}/${TURN_CA_DIRNAME}/ca.pem`;
+	if (wire.env !== caFile)
+		throw new Error(
+			`the wiring set NODE_EXTRA_CA_CERTS=${wire.env ?? "unset"}, expected ${caFile}`,
+		);
+	return wire;
+}
+
+async function warmInstalls(
+	ctx: Ctx,
+	caEnv: string | null | undefined,
+	log: Log,
+): Promise<void> {
 	const warmDir = `${ctx.workerRun}/npm-warm`;
 	const warm = await workerSh(
-		nodeInstallScript(warmDir, true, "bun"),
+		nodeInstallScript(warmDir, caEnv, "bun"),
 		INSTALL_TIMEOUT_MS,
 	);
 	if (warm.code !== 0)
 		throw new Error(
 			`warm bun add is-odd@3.0.0 failed: ${tail(warm.stdout + warm.stderr)}`,
 		);
-	log(`warm install passed: ${warmDir}`);
+	log(`warm install passed with the wiring-set CA: ${warmDir}`);
 
-	const override = await deadUpstreamOverride(ctx.hostTmp, "verdaccio");
-	try {
-		await recreateService("verdaccio", override, log);
-		const ip = await applyHostsPin(log); // recreation may change the IP
-		const probe = await workerSh(NPM_DEAD_PROBE, 30_000);
-		if (probe.code !== 0)
-			throw new Error(
-				`dead-upstream control failed at ${ip}: ${tail(probe.stdout + probe.stderr)}`,
-			);
-		log(probe.stdout.trim());
-
-		const againDir = `${ctx.workerRun}/npm-blocked`;
-		const again = await workerSh(
-			nodeInstallScript(againDir, true, "bun"),
-			INSTALL_TIMEOUT_MS,
+	const warmNpmDir = `${ctx.workerRun}/npm-warm-npm`;
+	const warmNpm = await workerSh(
+		nodeInstallScript(warmNpmDir, caEnv, "npm"),
+		INSTALL_TIMEOUT_MS,
+	);
+	if (warmNpm.code !== 0)
+		throw new Error(
+			`warm npm install is-odd@3.0.0 failed: ${tail(warmNpm.stdout + warmNpm.stderr)}`,
 		);
-		if (again.code !== 0)
-			throw new Error(
-				`bun add with upstream dead failed (mirror cache did not serve): ${tail(again.stdout + again.stderr)}`,
-			);
-		log(
-			`install from mirror cache passed (upstream unresolvable): ${againDir}`,
-		);
+	log(`warm npm install passed with the wiring-set CA: ${warmNpmDir}`);
+}
 
-		const lock = await workerSh(bunLockScript(againDir), 15_000);
-		if (lock.code !== 0)
-			throw new Error(
-				`bun.lock proof failed: ${tail(lock.stdout + lock.stderr)}`,
-			);
-		log(lock.stdout.trim());
-
-		const npmDir = `${ctx.workerRun}/npm-pkg-lock`;
-		const npm = await workerSh(
-			nodeInstallScript(npmDir, true, "npm"),
-			INSTALL_TIMEOUT_MS,
+async function blockedInstallsAndProofs(
+	ctx: Ctx,
+	caEnv: string | null | undefined,
+	log: Log,
+): Promise<void> {
+	const probe = await workerSh(NPM_DEAD_PROBE, 30_000);
+	if (probe.code !== 0)
+		throw new Error(
+			`dead-upstream control failed: ${tail(probe.stdout + probe.stderr)}`,
 		);
-		if (npm.code !== 0)
-			throw new Error(
-				`npm install with upstream dead failed: ${tail(npm.stdout + npm.stderr)}`,
-			);
-		log(`npm install from mirror cache passed: ${npmDir}`);
-		const npmLock = await workerSh(npmLockScript(npmDir), 15_000);
-		if (npmLock.code !== 0)
-			throw new Error(
-				`package-lock.json proof failed: ${tail(npmLock.stdout + npmLock.stderr)}`,
-			);
-		log(npmLock.stdout.trim());
-	} finally {
-		await restoreService("verdaccio", log);
-	}
+	log(probe.stdout.trim());
+
+	const againDir = `${ctx.workerRun}/npm-blocked`;
+	const again = await workerSh(
+		nodeInstallScript(againDir, caEnv, "bun"),
+		INSTALL_TIMEOUT_MS,
+	);
+	if (again.code !== 0)
+		throw new Error(
+			`bun add with upstream dead failed (mirror cache did not serve): ${tail(again.stdout + again.stderr)}`,
+		);
+	log(`install from mirror cache passed (upstream unresolvable): ${againDir}`);
+
+	const lock = await workerSh(bunLockScript(againDir), 15_000);
+	if (lock.code !== 0)
+		throw new Error(
+			`bun.lock proof failed: ${tail(lock.stdout + lock.stderr)}`,
+		);
+	log(lock.stdout.trim());
+
+	const npmDir = `${ctx.workerRun}/npm-pkg-lock`;
+	const npm = await workerSh(
+		nodeInstallScript(npmDir, caEnv, "npm"),
+		INSTALL_TIMEOUT_MS,
+	);
+	if (npm.code !== 0)
+		throw new Error(
+			`npm install with upstream dead failed: ${tail(npm.stdout + npm.stderr)}`,
+		);
+	log(`npm install from mirror cache passed: ${npmDir}`);
+	const npmLock = await workerSh(npmLockScript(npmDir), 15_000);
+	if (npmLock.code !== 0)
+		throw new Error(
+			`package-lock.json proof failed: ${tail(npmLock.stdout + npmLock.stderr)}`,
+		);
+	log(npmLock.stdout.trim());
+}
+
+/** Stops both mirrors and asserts the production unwire stripped its state. */
+async function unwireAndAssert(home: string, log: Log): Promise<void> {
+	await restoreService("verdaccio", log);
+	const stop = await compose(
+		["--profile", "mirror", "stop", "verdaccio", "reposilite"],
+		undefined,
+		UP_TIMEOUT_MS,
+	);
+	if (stop.code !== 0)
+		throw new Error(
+			`compose --profile mirror stop failed: ${tail(stop.stderr)}`,
+		);
+	const unwire = await wireInWorker(home, log);
+	if (unwire.wired.length > 0)
+		throw new Error(
+			`the wiring still wired ${unwire.wired.join(", ")} with both mirrors stopped`,
+		);
+	expectState("after unwiring", await workerWiringState(home), {
+		pin: false,
+		systemCa: false,
+		gradleInit: false,
+		mavenSettings: false,
+	});
+	log(
+		"unwiring stripped the hosts pin, the system-bundle CA block and the managed files",
+	);
 }
 
 async function s1g(ctx: Ctx, log: Log): Promise<void> {
-	const jdk = await workerSh(ENSURE_JDK, APT_TIMEOUT_MS);
-	if (jdk.code !== 0)
-		throw new Error(
-			`JDK setup inside worker-a failed: ${tail(jdk.stdout + jdk.stderr)}`,
-		);
-	log(jdk.stdout.trim());
-	const dist = await workerSh(ENSURE_GRADLE, GRADLE_TIMEOUT_MS);
-	if (dist.code !== 0)
-		throw new Error(
-			`gradle ${GRADLE_VERSION} setup failed: ${tail(dist.stdout + dist.stderr)}`,
-		);
-	log(`gradle dist ready: ${WORKER_CACHE}/gradle-${GRADLE_VERSION}`);
+	await ensureGradleToolchain(log);
 	const fixtureDir = `${ctx.workerRun}/gradle-fixture`;
 	const fx = await workerSh(gradleFixtureScript(fixtureDir), 15_000);
 	if (fx.code !== 0)
@@ -504,17 +769,27 @@ async function s1g(ctx: Ctx, log: Log): Promise<void> {
 			`writing the gradle fixture failed: ${tail(fx.stdout + fx.stderr)}`,
 		);
 
-	const warmHome = `${ctx.workerRun}/gradle-home-warm`;
-	await workerSh(writeGradleInitScript(warmHome), 15_000);
+	// The wiring's init script is the only mirror configuration the resolve
+	// sees: no script-side copy of it exists anywhere.
+	const warmHome = `${ctx.workerRun}/gradle-home`;
+	const warmWire = await wireInWorker(warmHome, log);
+	if (!warmWire.wired.includes("gradle"))
+		throw new Error(
+			`the wiring did not wire gradle for ${warmHome} (wired: ${warmWire.wired.join(", ") || "nothing"})`,
+		);
+	expectState("gradle fixture home", await workerWiringState(warmHome), {
+		gradleInit: true,
+	});
 	const warm = await workerSh(
-		gradleResolveScript(warmHome, fixtureDir, "-q"),
+		gradleResolveScript(warmHome, fixtureDir, ""),
 		GRADLE_TIMEOUT_MS,
 	);
 	if (warm.code !== 0)
 		throw new Error(
-			`warm gradle resolve failed: ${tail(warm.stdout + warm.stderr)}`,
+			`warm gradle copyDeps failed: ${tail(warm.stdout + warm.stderr)}`,
 		);
-	log(`warm resolve passed (live mirror): ${warmHome}`);
+	await expectJar(fixtureDir, "warm");
+	log(`warm copyDeps fetched junit through the wiring's init script`);
 
 	const override = await deadUpstreamOverride(ctx.hostTmp, "reposilite");
 	try {
@@ -526,8 +801,14 @@ async function s1g(ctx: Ctx, log: Log): Promise<void> {
 			);
 		log(probe.stdout.trim());
 
+		// Fresh GRADLE_USER_HOME: the wiring rewrites its init script there,
+		// and the jars must come out of the reposilite cache, not Central.
 		const coldHome = `${ctx.workerRun}/gradle-home-cold`;
-		await workerSh(writeGradleInitScript(coldHome), 15_000);
+		const coldWire = await wireInWorker(coldHome, log);
+		if (!coldWire.wired.includes("gradle"))
+			throw new Error(
+				`the wiring did not wire gradle for ${coldHome} (wired: ${coldWire.wired.join(", ") || "nothing"})`,
+			);
 		const cold = await workerSh(
 			gradleResolveScript(coldHome, fixtureDir, "--info"),
 			GRADLE_TIMEOUT_MS,
@@ -535,8 +816,9 @@ async function s1g(ctx: Ctx, log: Log): Promise<void> {
 		const out = cold.stdout + cold.stderr;
 		if (cold.code !== 0)
 			throw new Error(
-				`cold gradle resolve failed with upstream dead: ${tail(out)}`,
+				`cold gradle copyDeps failed with upstream dead: ${tail(out)}`,
 			);
+		await expectJar(fixtureDir, "cold");
 		const lines = out.split("\n");
 		const mirrorDl = lines.filter((l) => /Download.*reposilite:8080/.test(l));
 		const centralDl = lines.filter((l) =>
@@ -545,21 +827,94 @@ async function s1g(ctx: Ctx, log: Log): Promise<void> {
 		for (const l of mirrorDl.slice(0, 3)) log(l.trim());
 		if (mirrorDl.length === 0)
 			throw new Error(
-				"cold resolve passed but --info shows no artifact downloaded from reposilite — mirror cache not proven",
+				"cold copyDeps passed but --info shows no artifact downloaded from reposilite — mirror cache not proven",
 			);
 		if (centralDl.length > 0)
 			throw new Error(
-				`cold resolve fetched ${centralDl.length} artifact(s) straight from Maven Central`,
+				`cold copyDeps fetched ${centralDl.length} artifact(s) straight from Maven Central`,
 			);
 		log(
-			`cold resolve passed in a fresh GRADLE_USER_HOME: ${mirrorDl.length} artifact(s) from reposilite, ${centralDl.length} from Maven Central`,
+			`cold copyDeps passed in a fresh GRADLE_USER_HOME: ${mirrorDl.length} artifact(s) from reposilite, ${centralDl.length} from Maven Central`,
 		);
 	} finally {
 		await restoreService("reposilite", log);
 	}
 }
 
+// S5 (the spec's demand source): measure what one cold npm install and one
+// cold maven resolve ask the mirror for — client request counts and the
+// storage bytes each pull into the mirror containers.
+async function s5(ctx: Ctx, log: Log): Promise<void> {
+	const home = await workerHome();
+	const wire = await wireInWorker(home, log);
+	if (!wire.wired.includes("npm"))
+		throw new Error(
+			`the wiring did not wire npm (wired: ${wire.wired.join(", ") || "nothing"})`,
+		);
+
+	// npm: one cold fixture install, counted at the client and in verdaccio's
+	// storage (the npm cache lives in that container, not in worker-a).
+	const npmBefore = await duBytes("verdaccio", "/verdaccio/storage");
+	const demandDir = `${ctx.workerRun}/npm-demand`;
+	const inst = await workerSh(
+		npmDemandScript(demandDir, wire.env),
+		INSTALL_TIMEOUT_MS,
+	);
+	if (inst.code !== 0)
+		throw new Error(
+			`cold npm install once@1.4.0 failed: ${tail(inst.stdout + inst.stderr)}`,
+		);
+	const npmAfter = await duBytes("verdaccio", "/verdaccio/storage");
+	const fetches = (inst.stdout + inst.stderr)
+		.split("\n")
+		.filter((l) => /http fetch GET/.test(l));
+	const tarballs = fetches.filter((l) => /\.tgz/.test(l));
+	if (fetches.length === 0)
+		throw new Error(
+			"npm --verbose shows no http fetch GET lines — the client asked the registry for nothing",
+		);
+	log(
+		`S5: npm requests=${fetches.length} (tarballs=${tarballs.length}) npm bytes=${npmBefore} -> ${npmAfter} (+${npmAfter - npmBefore})`,
+	);
+
+	// maven: the same shape for the gradle resolve, counted in reposilite's
+	// logs (requests) and its data volume (bytes).
+	await ensureGradleToolchain(log);
+	const fixtureDir = `${ctx.workerRun}/gradle-fixture-demand`;
+	const fx = await workerSh(gradleFixtureScript(fixtureDir), 15_000);
+	if (fx.code !== 0)
+		throw new Error(
+			`writing the demand gradle fixture failed: ${tail(fx.stdout + fx.stderr)}`,
+		);
+	const demandHome = `${ctx.workerRun}/gradle-home-demand`;
+	const demandWire = await wireInWorker(demandHome, log);
+	if (!demandWire.wired.includes("gradle"))
+		throw new Error(
+			`the wiring did not wire gradle for ${demandHome} (wired: ${demandWire.wired.join(", ") || "nothing"})`,
+		);
+	const marker = await reposiliteLogMarker();
+	const mavenBefore = await duBytes("reposilite", "/app/data");
+	const resolve = await workerSh(
+		gradleResolveScript(demandHome, fixtureDir, ""),
+		GRADLE_TIMEOUT_MS,
+	);
+	if (resolve.code !== 0)
+		throw new Error(
+			`demand gradle copyDeps failed: ${tail(resolve.stdout + resolve.stderr)}`,
+		);
+	const mavenAfter = await duBytes("reposilite", "/app/data");
+	const gets = await reposiliteCentralGetsSince(marker);
+	if (gets === 0)
+		throw new Error(
+			"reposilite logged no GET /central/ requests during the resolve — nothing was demanded",
+		);
+	log(
+		`S5: maven requests=${gets} maven bytes=${mavenBefore} -> ${mavenAfter} (+${mavenAfter - mavenBefore})`,
+	);
+}
+
 async function s2(ctx: Ctx, log: Log): Promise<void> {
+	const home = await workerHome();
 	try {
 		const stop = await compose(
 			["--profile", "mirror", "stop", "verdaccio", "reposilite"],
@@ -572,23 +927,26 @@ async function s2(ctx: Ctx, log: Log): Promise<void> {
 			);
 		log("stopped verdaccio and reposilite");
 
-		const removal = await workerSh(REMOVAL_SCRIPT, 30_000);
-		if (removal.code !== 0)
+		// Production unwire: with both probes dead, the wiring strips the pin,
+		// the system-bundle block and its managed files itself.
+		const unwire = await wireInWorker(home, log);
+		if (unwire.wired.length > 0)
 			throw new Error(
-				`managed-wiring removal inside worker-a failed: ${tail(removal.stdout + removal.stderr)}`,
+				`the wiring still wired ${unwire.wired.join(", ")} with both mirrors stopped`,
 			);
-		log(removal.stdout.trim());
-		const pinGone = await workerSh(
-			`grep -q "${HOSTS_BEGIN}" /etc/hosts && echo PIN-STILL-PRESENT || echo PIN-ABSENT`,
-			15_000,
+		expectState("after unwiring", await workerWiringState(home), {
+			pin: false,
+			systemCa: false,
+			gradleInit: false,
+			mavenSettings: false,
+		});
+		log(
+			"unwiring stripped the hosts pin, the system-bundle CA block and the managed files; installs below run without NODE_EXTRA_CA_CERTS",
 		);
-		if (!pinGone.stdout.includes("PIN-ABSENT"))
-			throw new Error("hosts pin still present in worker-a after removal");
-		log("hosts pin absent, NODE_EXTRA_CA_CERTS unset for the installs below");
 
 		const bunDir = `${ctx.workerRun}/npm-stop-bun`;
 		const bun = await workerSh(
-			nodeInstallScript(bunDir, false, "bun"),
+			nodeInstallScript(bunDir, null, "bun"),
 			INSTALL_TIMEOUT_MS,
 		);
 		if (bun.code !== 0)
@@ -599,7 +957,7 @@ async function s2(ctx: Ctx, log: Log): Promise<void> {
 
 		const npmDir = `${ctx.workerRun}/npm-stop-npm`;
 		const npm = await workerSh(
-			nodeInstallScript(npmDir, false, "npm"),
+			nodeInstallScript(npmDir, null, "npm"),
 			INSTALL_TIMEOUT_MS,
 		);
 		if (npm.code !== 0)
@@ -617,7 +975,7 @@ async function s2(ctx: Ctx, log: Log): Promise<void> {
 		const out = gradle.stdout + gradle.stderr;
 		if (gradle.code !== 0)
 			throw new Error(
-				`gradle resolve with mirror stopped failed: ${tail(out)}`,
+				`gradle copyDeps with mirror stopped failed: ${tail(out)}`,
 			);
 		const viaMirror = out
 			.split("\n")
@@ -627,7 +985,7 @@ async function s2(ctx: Ctx, log: Log): Promise<void> {
 				`gradle resolve touched the stopped mirror (${viaMirror} download lines)`,
 			);
 		log(
-			`gradle resolve through Maven Central passed (0 reposilite downloads): ${stopHome}`,
+			`gradle copyDeps through Maven Central passed (0 reposilite downloads): ${stopHome}`,
 		);
 	} finally {
 		const start = await compose(
@@ -637,7 +995,18 @@ async function s2(ctx: Ctx, log: Log): Promise<void> {
 		);
 		if (start.code !== 0)
 			log(`WARNING: restarting the mirrors failed: ${tail(start.stderr)}`);
-		else log("restarted verdaccio and reposilite (host left as found)");
+		else log("restarted verdaccio and reposilite");
+		// Re-wire like S1's restore, so the host stays in the wired state.
+		const final = await wireInWorker(home, log).catch((err: unknown) => {
+			log(
+				`WARNING: the final re-wiring failed: ${err instanceof Error ? err.message : String(err)}`,
+			);
+			return null;
+		});
+		if (final)
+			log(
+				`final host state: wired=[${final.wired.join(", ")}] NODE_EXTRA_CA_CERTS=${final.env ?? "unset"}`,
+			);
 	}
 }
 
@@ -710,6 +1079,12 @@ const scenarios: Scenario[] = [
 		run: s1,
 	},
 	{
+		id: "S5",
+		label: "demand measurement: npm + maven requests and storage bytes",
+		enabled: () => true,
+		run: s5,
+	},
+	{
 		id: "S1g",
 		label: "gradle fixture from mirror cache",
 		enabled: () => true,
@@ -745,37 +1120,61 @@ export async function runScenarios(
 	let failed = 0;
 	try {
 		for (const s of scenarios) {
-			if (opts.only && !opts.only.includes(s.id)) continue;
-			if (!s.enabled()) {
-				console.log(`SKIP ${s.id} ${s.label}: ${s.skipReason ?? "disabled"}`);
+			const skip = skipReason(s, opts);
+			if (skip !== null) {
+				console.log(`SKIP ${s.id} ${s.label}: ${skip}`);
 				continue;
 			}
-			const log: string[] = [];
-			const t0 = Date.now();
-			try {
-				await s.run(ctx, (line) => log.push(line));
-				console.log(
-					`PASS ${s.id} ${s.label} (${((Date.now() - t0) / 1000).toFixed(1)}s)`,
-				);
-			} catch (err) {
-				failed++;
-				console.log(
-					`FAIL ${s.id} ${s.label}: ${err instanceof Error ? err.message : String(err)}`,
-				);
-			}
-			for (const line of log) console.log(`  ${line}`);
+			if (await runOne(s, ctx)) failed++;
 		}
 	} finally {
-		await rm(hostTmp, { recursive: true, force: true }).catch(() => {});
-		const clean = await workerSh(`rm -rf ${ctx.workerRun}`, 60_000).catch(
-			(err: unknown) => ({ code: 1, stdout: "", stderr: String(err) }) as Run,
-		);
-		if (clean.code !== 0)
-			console.log(
-				`NOTE: removing ${ctx.workerRun} inside worker-a failed: ${tail(clean.stderr)} (leftover fixture files)`,
-			);
+		await cleanup(ctx);
 	}
 	return failed;
+}
+
+function skipReason(
+	s: (typeof scenarios)[number],
+	opts: { only?: string[] },
+): string | null {
+	if (opts.only && !opts.only.includes(s.id)) return "not selected";
+	if (!s.enabled()) return s.skipReason ?? "disabled";
+	return null;
+}
+
+/** Runs one scenario, printing its buffered log after the PASS/FAIL header. */
+async function runOne(
+	s: (typeof scenarios)[number],
+	ctx: Ctx,
+): Promise<boolean> {
+	const log: string[] = [];
+	const t0 = Date.now();
+	try {
+		await s.run(ctx, (line) => log.push(line));
+		console.log(
+			`PASS ${s.id} ${s.label} (${((Date.now() - t0) / 1000).toFixed(1)}s)`,
+		);
+		return false;
+	} catch (err) {
+		console.log(
+			`FAIL ${s.id} ${s.label}: ${err instanceof Error ? err.message : String(err)}`,
+		);
+		return true;
+	} finally {
+		for (const line of log) console.log(`  ${line}`);
+	}
+}
+
+async function cleanup(ctx: Ctx): Promise<void> {
+	const hostTmp = ctx.hostTmp;
+	await rm(hostTmp, { recursive: true, force: true }).catch(() => {});
+	const clean = await workerSh(`rm -rf ${ctx.workerRun}`, 60_000).catch(
+		(err: unknown) => ({ code: 1, stdout: "", stderr: String(err) }) as Run,
+	);
+	if (clean.code !== 0)
+		console.log(
+			`NOTE: removing ${ctx.workerRun} inside worker-a failed: ${tail(clean.stderr)} (leftover fixture files)`,
+		);
 }
 
 if (import.meta.main) {

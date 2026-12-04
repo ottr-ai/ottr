@@ -8,18 +8,20 @@ is slow, down, or answers HTTP 429 does not stop a turn when the mirror holds
 the package. With the profile off, nothing changes: the compose config and the
 turn behavior are byte-identical to today.
 
-## Measured demand (2026-12-01)
+## Measured demand (2026-12-01, re-measured 2026-12-04)
 
 One cold `bun install --frozen-lockfile` of the ottr checkout on this host,
-fresh cache, isolated HOME, measured with `bun install --verbose`:
+fresh cache, isolated HOME, served through a local Verdaccio 7.1.3 whose
+`http` log counts every registry request (the registry sample):
 
 | Measure | Value |
 |---|---|
 | Packages installed | 343 |
-| Tarball GET requests logged | 343 (manifest requests are not logged by bun; ~2 requests per package, so ~690 total) |
+| Registry requests, client side | 1011 logged GETs (343 tarballs + ~663 packuments + ~5 readiness probes): ~1006 requests for the install itself |
+| Upstream fetches the mirror made | 343 tarball fetches from the uplink (metadata fetches are not itemized at this log level) |
+| Bytes stored by the mirror | 312,260,798 (~312 MB compressed cache) |
 | Extracted `node_modules` | 588,878,089 bytes (~590 MB) |
-| Bun cache after install | ~646 MB (fresh `HOME` total) |
-| Wall time, warm network | 9.8 s |
+| Wall time, warm network | 10 s |
 
 Operator-provided demand for the other projects (2026-12-01): lockfile entries
 ottr 415, velvarr 327, alate 212 (bun) plus 243 (npm), ottr-cloud 73; Python
@@ -27,12 +29,14 @@ pins 36 (clipshelf) and 8 (asset-forge). On-disk caches today:
 `/turn-homes/clipshelf/home/.gradle` 8.4 GB, per-project turn caches 22 MB to
 2.9 GB, the bun install cache 1.4 GB (two copies).
 
-Maven sample: not measurable inside the ottr work container (no Gradle or
-clipshelf checkout here). The demand number that matters is CLIP-182: Maven
-Central answered HTTP 429 for one pinned Robolectric jar and blocked a merge
-gate for about 31 hours. The warm-up cost of one Gradle resolve against the
-mirror is measured by the acceptance script on the host
-(`scripts/package-mirror-acceptance.ts`, scenario S4), not by this spec.
+Maven sample: the clipshelf turn home is mode 0700 for its own uid, so this
+container cannot inventory its Gradle cache; no Maven request sample is
+measurable here. The cold-resolve demand is therefore collected on the host:
+acceptance scenario S5 measures Maven Central requests and stored bytes for a
+fixture resolve, and scenario S4 measures the cold and warm clipshelf gate
+fetches when the clipshelf checkout is present. The demand number that matters
+is CLIP-182: Maven Central answered HTTP 429 for one pinned Robolectric jar
+and blocked a merge gate for about 31 hours.
 
 ## Tool decision
 
@@ -97,9 +101,28 @@ Instead the clients keep the public hostname, and the mirror answers it:
 Result: lockfiles stay byte-identical to a no-mirror install, integrity hashes
 travel with them, and the mirror serves the bytes.
 
-`NODE_EXTRA_CA_CERTS` only adds a CA; it never removes the system CAs, so every
-other TLS call in the turn (providers, GitHub) is unchanged. The pinned name is
-only `registry.npmjs.org`; no other host resolves to the mirror.
+Trust for the pinned name reaches every consumer that needs it:
+
+- The wiring installs the mirror CA as a managed block in the system CA bundle
+  (`/etc/ssl/certs/ca-certificates.crt`). The server and worker daemons run
+  bun, which reads the OpenSSL default store, so server-side fetches to
+  `registry.npmjs.org` (for example the omp watch) trust the mirror for as
+  long as the pin exists — the pin is container state that the next turn
+  re-decides, and while it stands, every pinned fetch is authenticated.
+- The turn's env gets `NODE_EXTRA_CA_CERTS` pointing at a per-turn CA copy the
+  wiring writes under the turn home (`<home>/.ottr-mirror/ca.pem`, created by
+  the root daemon and handed to the turn uid). A turn could swap its own copy,
+  which reaches only that turn's own fetches; the pin and the source CA are
+  re-derived from root-owned state at every turn start.
+- A turn env that already carries a foreign `NODE_EXTRA_CA_CERTS` is never
+  replaced: the wiring builds a per-turn merge directory
+  (`<home>/.ottr-mirror/ca.d`) holding both CAs and points the env at it. If
+  the foreign value names nothing readable, the mirror stays off for npm
+  instead of leaving clients with less trust than before.
+
+The added CA signs only the `registry.npmjs.org` server certificate, so no
+other TLS call in the turn (providers, GitHub) changes identity. The pinned
+name is only `registry.npmjs.org`; no other host resolves to the mirror.
 
 ### Maven and Gradle: classic mirror wiring
 
@@ -108,14 +131,21 @@ Reposilite serves one proxied repository `central`
 over plain HTTP inside the compose network. No credentials for reads; deploy
 ends are not reachable (no tokens exist on this host).
 
-- **Gradle**: the wiring writes `<turn home>/.gradle/init.d/zz-ottr-mirror.gradle`
-  (marker-managed) when the probe passes and no other `init.d` script exists.
-  The script adds `maven { url 'http://reposilite:8080/central' }` first to the
-  buildscript, project and plugin (`beforeSettings`) repositories. Project
-  repositories stay in place, so artifacts the mirror lacks (e.g. Google Maven)
-  resolve as today.
-- **Maven**: the wiring writes `<turn home>/.m2/settings.xml` (marker-managed)
-  only when that file does not exist; an alate-provisioned `settings.xml` with
+- **Gradle**: the wiring writes the init script at
+  `$GRADLE_USER_HOME/init.d/zz-ottr-mirror.gradle` (default
+  `<home>/.gradle/init.d/`, and the merge turns point `GRADLE_USER_HOME` at
+  the runtime merge home), marker-managed, when the probe passes and no
+  foreign `init.d` script exists. The script adds
+  `maven { url 'http://reposilite:8080/central'; allowInsecureProtocol = true }`
+  first to the buildscript, project and plugin (`beforeSettings`) repositories
+  — the opt-in flag is what lets modern Gradle consume the plain-HTTP mirror.
+  Project repositories stay in place, so artifacts the mirror lacks (e.g.
+  Google Maven) resolve as today, and a dead mirror degrades to a fast
+  connect-refusal and fall-through. Directories and files the wiring creates
+  are handed to the turn uid, so Gradle can create its caches beside the
+  script.
+- **Maven**: the wiring writes `<home>/.m2/settings.xml` (marker-managed)
+  only when the name is free; an alate-provisioned `settings.xml` with
   private-repo config always wins, and the operator adds the mirror block to
   their data-repo file themselves. The mirror maps `central` only
   (`<mirrorOf>central</mirrorOf>`), so other repositories stay direct.
@@ -123,17 +153,26 @@ ends are not reachable (no tokens exist on this host).
 Gradle and Maven have no lockfile that records repository URLs, so no URL can
 leak into tracked files on this path.
 
+Every write the wiring makes under a turn home is symlink-refusing
+(`O_NOFOLLOW` on the final component, and every parent component validated as
+a real directory), so a planted link can never point the root daemon's write
+or delete at another path. A foreign file occupying a managed name — including
+our filename without our marker — is never rewritten or deleted.
+
 ### Probe, wiring, fallback
 
 One helper (`src/mirror.ts`) runs at turn start on the machine that spawns the
 turn (worker container for work turns, server container for server-local and
-merge turns), before the turn process spawns:
+merge turns), before the turn process spawns. On the merge path it runs after
+`prepareMergeHome`, which replaces `HOME` and points `GRADLE_USER_HOME` at the
+runtime merge home: the wiring targets that effective home, so merge-turn
+Gradle and Maven read the same mirror config a work turn does.
 
 | Client | Probe passes | Probe fails (mirror down at turn start) |
 |---|---|---|
-| npm, bun | hosts pin + `NODE_EXTRA_CA_CERTS` | nothing written or set: installs behave exactly as today |
-| Gradle | init script written | our init script deleted; projects use their own repositories as today |
-| Maven | settings.xml written (only if absent) | our file deleted only if we wrote it |
+| npm, bun | hosts pin + system-bundle block + turn CA copy (`NODE_EXTRA_CA_CERTS`, merged with any foreign value) | pin and bundle block stripped; a foreign env value is never touched; installs behave exactly as today |
+| Gradle | init script written | our marker-managed init script deleted; projects use their own repositories as today |
+| Maven | settings.xml written (only if the name is free) | our file deleted only if we wrote it |
 
 Fallback semantics, per client:
 
@@ -170,15 +209,21 @@ the cache.
 |---|---|---|
 | `verdaccio` | `verdaccio/verdaccio:7.1.3@sha256:f11a75a4fbdcde2fc515b7e8ab77ce0d18844788ee2988dd7c374322c49b3750` | TLS 443, cert from `mirror-tls` volume; storage on `mirror-npm-data`; config `docker/mirror/verdaccio.yaml`; publish impossible (no auth users, `max_users: -1`, `publish: $authenticated`); web UI off. |
 | `reposilite` | `dzikoysk/reposilite:3.6.8@sha256:89c331f3b0655fe8cb2825f524e433cb8f772f7683fc6f3c2ab32dcd90bcebd0` | HTTP 8080; data on `mirror-maven-data`; config `docker/mirror/reposilite.cdn` (repository `central`, proxied `https://repo.maven.apache.org/maven2/`, store enabled); JVM heap capped via `JAVA_OPTS`. |
-| `mirror-certs` | `${OTTR_IMAGE:-ottr-worker:local}` | One-off in the `mirror` profile, `restart: "no"`: generates the CA and the `registry.npmjs.org` server certificate into `mirror-tls`, and copies the CA into `<OTTR_DATA_DIR>/_mirror/ca.pem` (root-owned, 0444). CA key is generated in `/tmp` and discarded. Pattern follows `buildkit-certs`. |
+| `mirror-certs` | `${OTTR_IMAGE:-ottr-worker:local}` | One-off in the `mirror` profile, `restart: "no"`: generates the CA and the `registry.npmjs.org` server certificate into `mirror-tls`, and copies the CA into `<OTTR_DATA_DIR>/_mirror/ca.pem`. CA key is generated in `/tmp` and discarded. Pattern follows `buildkit-certs`. |
 | `mirror-janitor` | same verdaccio image | Enforces the size cap (below). |
 
 The CA file lives on the `ottr-data` volume (mounted by the server and every
 worker) so no unconditional mount or env entry appears in the compose file:
-with the profile off the file simply does not exist and no probe passes. The
-`_mirror` name cannot collide with a project home (`assertProjectSegment`
-rejects underscore names). The volume's root and the `_mirror` dir are
-root-owned 0755, the file 0444: a turn uid can never replace the CA.
+with the profile off the file simply does not exist and no probe passes. At
+every worker boot, `closeRootProjectDirs` hands every directory under `/data`
+to the uid its name hashes to and closes it 0700 — without protection, that
+uid could replace the CA for everyone. The sweep itself skips a directory
+that is already root-owned with the same hashed gid at 0750, so
+`mirror-certs` owns `/data/_mirror` as `root:projectTurnUid("_mirror").gid`
+mode 0750 on every run (the worker image carries the exact hash), and the
+turn wiring re-asserts that shape before it reads the CA. The file is
+`root:<gid> 0444`: no turn uid can traverse the dir, the root daemons read it
+regardless of any sweep, and a worker restart cannot break npm TLS.
 
 Wire order: `verdaccio` and `reposilite` depend on
 `mirror-certs: service_completed_successfully`, like `buildkit` on
@@ -195,11 +240,15 @@ Wire order: `verdaccio` and `reposilite` depend on
   - npm cache (`mirror-npm-data`): `OTTR_MIRROR_NPM_MAX_MB`, default `10240`.
   - Maven cache (`mirror-maven-data`): `OTTR_MIRROR_MAVEN_MAX_MB`, default
     `20480` (clipshelf's Gradle cache holds 8.4 GB today).
-- Cleanup rule: the janitor deletes the oldest-mtime files in each cache volume
-  until the volume sits at or below 80% of its cap, then exits until the next
-  interval. Cached artifacts are re-fetchable, so deletion is safe; a file
-  deleted under a concurrent download fails that one fetch and the client
-  retries through its normal path.
+- Cleanup rule: the janitor deletes the oldest-mtime files in each cache
+  volume until the volume sits at or below 80% of its cap, then exits until
+  the next interval. Deletion is restricted to registry artifacts by
+  extension allowlists — npm: `.tgz` only; Maven: `.jar`, `.war`, `.aar`,
+  `.pom`, `.module`, `.asc`, `.md5`, `.sha1`, `.sha256`, `.sha512` — so
+  `reposilite.db`, metadata, hidden and control files are structurally out of
+  reach (they are not re-fetchable). Cached artifacts are re-fetchable, so
+  their deletion is safe; a file deleted under a concurrent download fails
+  that one fetch and the client retries through its normal path.
 
 ## Trust model
 
@@ -210,7 +259,12 @@ Wire order: `verdaccio` and `reposilite` depend on
   registry published. A mirror that tampers with bytes fails the client's
   hash check.
 - The mirror CA is scoped: it signs only the `registry.npmjs.org` server
-  certificate; the CA file sits in a turn-unwritable path on `ottr-data`.
+  certificate. The source CA dir is sweep-proof (`root:<hashed gid> 0750` on
+  `ottr-data`, re-asserted by `mirror-certs` and by every turn's wiring), so
+  no turn uid can read or replace it; the per-turn copy under the turn home is
+  uid-owned, and a turn that swaps its own copy reaches only its own fetches —
+  the pin and the source are re-derived from root-owned state at every turn
+  start.
 - npm traffic to the mirror is TLS-protected end to end (the pinned host +
   added CA). Reposilite speaks plain HTTP inside the compose bridge: an
   attacker already on the bridge could feed Maven artifacts whose hashes are
@@ -261,13 +315,19 @@ Wire order: `verdaccio` and `reposilite` depend on
    no `verdaccio`, no mirror host; npm `resolved` URLs equal
    `https://registry.npmjs.org/...`.
 5. **Measured numbers in the ready report**: container memory
-   (`docker stats --no-stream`) and the cold/warm clipshelf Android gate
-   fetch times (scenario S4, needs the clipshelf checkout on the host;
-   parameterized, skipped with a printed reason when absent).
+   (`docker stats --no-stream`, scenario S3), the per-registry demand sample
+   (requests and stored bytes for the fixture installs and resolves, scenario
+   S5) and the cold/warm clipshelf Android gate fetch times (scenario S4,
+   needs the clipshelf checkout on the host; parameterized, skipped with a
+   printed reason when absent).
 6. In-suite tests (`src/mirror.test.ts`) cover, against real listeners and a
-   real temp turn home: pin written and removed, env set only with the CA
-   present, gradle/maven files written and removed, foreign provisioned files
-   respected, idempotence, and probe-down no-op.
+   real temp turn home: pin written and removed, system-bundle block written
+   and removed, the per-turn CA copy and the foreign-value merge directory,
+   gradle/maven files written and removed with marker checks (a foreign file
+   under a managed name is never touched), planted-symlink refusal for writes
+   and deletes, `GRADLE_USER_HOME` honored, the CA-dir hardening to the
+   sweep-proof shape, foreign provisioned files respected, idempotence, and
+   probe-down no-op.
 
 ## Detailed Implementation Plan
 

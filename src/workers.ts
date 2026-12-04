@@ -825,7 +825,13 @@ export function serveWorker(opts: {
 					});
 					// Mirror wiring runs at turn start, before the child spawns
 					// (docs/specs/package-mirror.md); a write failure fails the run.
-					await applyMirrorWiring({ home: home.home, env });
+					// The identity hands the wiring's files to the turn uid, so
+					// Gradle can create its caches beside the init script.
+					await applyMirrorWiring({
+						home: home.home,
+						env,
+						ids: ids ?? undefined,
+					});
 					if (home.pinned)
 						releaseCopyUse = () =>
 							releaseLayerCopyUse(

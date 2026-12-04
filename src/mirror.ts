@@ -1,14 +1,21 @@
 import { promises as dnsPromises } from "node:dns";
 import {
+	chmodSync,
+	chownSync,
+	closeSync,
 	existsSync,
+	constants as fsConstants,
+	lstatSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { projectTurnUid } from "./turnUid.ts";
 
 /** Public npm hostname every client keeps; the hosts pin retargets only this name. */
 export const MIRROR_NPM_HOSTNAME = "registry.npmjs.org";
@@ -21,9 +28,16 @@ export const HOSTS_BEGIN =
 	"# ottr-mirror begin (managed by ottr; docs/specs/package-mirror.md)";
 export const HOSTS_END = "# ottr-mirror end";
 
+/** Managed block in the system CA bundle (bun and every OpenSSL consumer). */
+export const SYSTEM_CA_BEGIN =
+	"# ottr-mirror CA begin (managed by ottr; docs/specs/package-mirror.md)";
+export const SYSTEM_CA_END = "# ottr-mirror CA end";
+
 /** Content marker of every mirror-managed file; removal checks it before deleting. */
 const MANAGED_MARKER = "ottr-mirror managed file";
 const GRADLE_INIT_SCRIPT_NAME = "zz-ottr-mirror.gradle";
+/** Per-turn CA state under the turn home (created and owned by the wiring). */
+const TURN_CA_DIRNAME = ".ottr-mirror";
 
 /** CA written by the mirror-certs one-off; present only when the mirror profile runs. */
 export function mirrorCaPath(dataDir?: string): string {
@@ -89,49 +103,39 @@ async function lookupCapped(host: string, timeoutMs: number): Promise<string> {
 
 /**
  * Negative-result cache for the default-probe path only (the hooks' path);
- * injected probes bypass it entirely. A service that failed to resolve is
- * treated as down for NEGATIVE_TTL_MS, so fixture-heavy suite runs pay one
- * lookup per service per minute instead of one per turn. Positives are never
- * cached: every wired turn re-resolves the IP fresh.
+ * injected probes and the test override bypass it entirely. A service that
+ * failed to resolve is treated as down for NEGATIVE_TTL_MS, so fixture-heavy
+ * suite runs pay one lookup per service per minute instead of one per turn.
+ * Positives are never cached: every wired turn re-resolves the IP fresh.
  */
 const NEGATIVE_TTL_MS = 60_000;
 const negativeUntil: { npm: number; maven: number } = { npm: 0, maven: 0 };
 
-/** Test seam: clears the negative-result cache (src/mirror.test.ts). */
+/** Test seams: clears the negative cache / swaps the probe on the hooks' path. */
 export function resetMirrorProbeCache(): void {
 	negativeUntil.npm = 0;
 	negativeUntil.maven = 0;
 }
 
-/**
- * One service probe. On the hooks' path (caching) a miss is remembered for
- * NEGATIVE_TTL_MS and served without probing; positives clear the entry, so
- * every wired turn re-resolves the IP fresh. Injected probes bypass the cache.
- */
-async function probeService(
-	service: "npm" | "maven",
-	caching: boolean,
-	probe: MirrorProbe,
-	timeoutMs: number,
-): Promise<string | null> {
-	if (caching && Date.now() < negativeUntil[service]) return null;
-	const host = service === "npm" ? MIRROR_NPM_SERVICE : MAVEN_SERVICE;
-	const port = service === "npm" ? MIRROR_NPM_PORT : MAVEN_PORT;
-	const address = await probe(host, port, timeoutMs);
-	if (caching)
-		negativeUntil[service] =
-			address === null ? Date.now() + NEGATIVE_TTL_MS : 0;
-	return address;
+let probeOverride: MirrorProbe | null = null;
+
+/** Test-only: pins the probe the hooks' path uses (merge fixtures cannot inject). */
+export function setMirrorProbeForTests(probe: MirrorProbe | null): void {
+	probeOverride = probe;
 }
 
 export interface MirrorWiringOptions {
-	/** The turn's effective HOME (turn home). */
+	/** The turn's effective HOME (turn home, or the merge runtime home). */
 	home: string;
 	/** Mutated in place; NODE_EXTRA_CA_CERTS is the only key the wiring sets. */
 	env: Record<string, string | undefined>;
+	/** The run's turn identity; created dirs and files are handed to this uid. */
+	ids?: { uid: number; gid: number };
 	hostsPath?: string;
 	/** Overrides OTTR_DATA_DIR for the CA path (tests). */
 	dataDir?: string;
+	/** Overrides the system CA bundle path (tests). */
+	systemCaPath?: string;
 	probeTimeoutMs?: number;
 	probe?: MirrorProbe;
 }
@@ -140,17 +144,26 @@ const GRADLE_INIT_SCRIPT = `// ${MANAGED_MARKER} (docs/specs/package-mirror.md);
 allprojects {
     buildscript {
         repositories {
-            maven { url '${MAVEN_MIRROR_URL}' }
+            maven {
+                url '${MAVEN_MIRROR_URL}'
+                allowInsecureProtocol = true
+            }
         }
     }
     repositories {
-        maven { url '${MAVEN_MIRROR_URL}' }
+        maven {
+            url '${MAVEN_MIRROR_URL}'
+            allowInsecureProtocol = true
+        }
     }
 }
 beforeSettings { settings ->
     settings.pluginManagement {
         repositories {
-            maven { url '${MAVEN_MIRROR_URL}' }
+            maven {
+                url '${MAVEN_MIRROR_URL}'
+                allowInsecureProtocol = true
+            }
         }
     }
 }
@@ -175,17 +188,23 @@ const MAVEN_SETTINGS_XML = `<?xml version="1.0" encoding="UTF-8"?>
 const isErrno = (err: unknown, code: string): boolean =>
 	typeof err === "object" && err !== null && "code" in err && err.code === code;
 
+const lstatOf = (path: string) => lstatSync(path, { throwIfNoEntry: false });
+
 /**
- * Cuts the managed block, keeping every other byte. A HOSTS_BEGIN without a
- * HOSTS_END (a truncated earlier write) removes to the end of the file.
+ * Cuts a managed block between two markers, keeping every other byte. A begin
+ * marker without its end (a truncated earlier write) removes to end of file.
  */
-function stripManagedBlock(raw: Buffer): { text: Buffer; hadBlock: boolean } {
-	const begin = raw.indexOf(Buffer.from(HOSTS_BEGIN));
+function stripManagedBlock(
+	raw: Buffer,
+	beginMarker: string,
+	endMarker: string,
+): { text: Buffer; hadBlock: boolean } {
+	const begin = raw.indexOf(Buffer.from(beginMarker));
 	if (begin < 0) return { text: raw, hadBlock: false };
-	const endMarker = raw.indexOf(Buffer.from(HOSTS_END), begin);
+	const endMarkerAt = raw.indexOf(Buffer.from(endMarker), begin);
 	let end = raw.length;
-	if (endMarker >= 0) {
-		end = endMarker + HOSTS_END.length;
+	if (endMarkerAt >= 0) {
+		end = endMarkerAt + endMarker.length;
 		if (raw[end] === 0x0a) end += 1;
 	}
 	return {
@@ -194,123 +213,447 @@ function stripManagedBlock(raw: Buffer): { text: Buffer; hadBlock: boolean } {
 	};
 }
 
-function readHostsBytes(path: string): Buffer {
+function readBytesOrNull(path: string): Buffer | null {
 	try {
 		return readFileSync(path);
 	} catch (err) {
-		if (isErrno(err, "ENOENT")) return Buffer.alloc(0);
+		if (isErrno(err, "ENOENT")) return null;
 		throw err;
 	}
 }
 
-/** True when init.d holds no script we do not own; an unlistable init.d skips the wiring. */
+/**
+ * Write that never follows a symlink on the final component: a planted
+ * `settings.xml -> /etc/passwd` or an init-script link fails the write with
+ * ELOOP instead of pointing root's write outside the home. Parent dirs are
+ * validated before every write (safeMkdirDir), so a symlinked middle part
+ * cannot redirect it either.
+ */
+function safeWriteFile(
+	path: string,
+	data: string | Buffer,
+	mode: number,
+): void {
+	const fd = openSync(
+		path,
+		fsConstants.O_WRONLY |
+			fsConstants.O_CREAT |
+			fsConstants.O_TRUNC |
+			fsConstants.O_NOFOLLOW,
+		mode,
+	);
+	try {
+		writeFileSync(fd, data);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/** O_NOFOLLOW read; null on a missing file or a planted symlink on the last part. */
+function safeReadText(path: string): string | null {
+	try {
+		const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+		try {
+			return readFileSync(fd, "utf8");
+		} finally {
+			closeSync(fd);
+		}
+	} catch (err) {
+		if (isErrno(err, "ENOENT") || isErrno(err, "ELOOP")) return null;
+		throw err;
+	}
+}
+
+/**
+ * Creates one directory level (never recursive: recursive mkdir follows
+ * planted symlinks silently) and answers whether the path is a real
+ * directory afterwards. A pre-existing symlink or file fails the wiring.
+ */
+function safeMkdirDir(path: string): boolean {
+	try {
+		mkdirSync(path, { mode: 0o755 });
+	} catch (err) {
+		if (!isErrno(err, "EEXIST")) throw err;
+	}
+	const st = lstatOf(path);
+	return st !== undefined && st.isDirectory() && !st.isSymbolicLink();
+}
+
+/**
+ * Hands a path the wiring created to the turn uid, best effort: a
+ * non-root daemon (development) cannot chown, and the wiring still works —
+ * the ownership only decides whether the uid may manage its own caches.
+ */
+function ownPath(
+	path: string,
+	owner: { uid: number; gid: number } | undefined,
+): void {
+	if (owner === undefined) return;
+	try {
+		chownSync(path, owner.uid, owner.gid);
+	} catch (err) {
+		if (!isErrno(err, "EPERM")) throw err;
+	}
+}
+
+/**
+ * The CA source dir must survive closeRootProjectDirs, which at every worker
+ * boot hands every directory under /data to the uid its name hashes to and
+ * closes it 0700. The sweep itself skips a dir that is already root-owned
+ * with the same hashed gid at 0750, so the wiring re-asserts exactly that
+ * shape before it reads the CA: the sweep's chown is undone at the next turn
+ * and no project uid can keep or replace the CA.
+ */
+function hardenMirrorDir(dir: string): void {
+	const st = lstatOf(dir);
+	if (st === undefined || !st.isDirectory() || st.isSymbolicLink()) return;
+	const gid = projectTurnUid(basename(dir)).gid;
+	if (st.uid === 0 && st.gid === gid && (st.mode & 0o7777) === 0o750) return;
+	try {
+		chownSync(dir, 0, gid);
+	} catch (err) {
+		if (!isErrno(err, "EPERM")) throw err;
+	}
+	try {
+		chmodSync(dir, 0o750);
+	} catch (err) {
+		if (!isErrno(err, "EPERM")) throw err;
+	}
+}
+
+/**
+ * Every path component from the root down to `path` must be a real directory:
+ * a planted symlink as a MIDDLE component (`.gradle -> /somewhere`) would
+ * otherwise silently redirect the root daemon's writes outside the home.
+ * Missing components are created (one level at a time, never recursive) and
+ * handed to the owner. A symlink or non-dir at any level refuses the wiring.
+ */
+function ensureRealDir(
+	path: string,
+	owner: { uid: number; gid: number } | undefined,
+): boolean {
+	if (!path.startsWith("/")) return false;
+	let current = "";
+	for (const part of path.split("/")) {
+		if (part === "") continue;
+		current += `/${part}`;
+		const st = lstatOf(current);
+		if (st === undefined) {
+			if (!safeMkdirDir(current)) return false;
+			ownPath(current, owner);
+		} else if (st.isSymbolicLink() || !st.isDirectory()) {
+			return false;
+		}
+	}
+	return true;
+}
+
 function gradleInitForeign(initD: string): boolean {
 	let entries: string[];
 	try {
 		entries = readdirSync(initD);
 	} catch (err) {
-		return !isErrno(err, "ENOENT");
+		if (isErrno(err, "ENOENT")) return false;
+		throw err;
 	}
-	return entries.some(
-		(entry) =>
-			entry !== GRADLE_INIT_SCRIPT_NAME &&
-			(entry.endsWith(".gradle") || entry.endsWith(".gradle.kts")),
-	);
+	for (const entry of entries) {
+		if (!entry.endsWith(".gradle") && !entry.endsWith(".gradle.kts")) continue;
+		if (entry !== GRADLE_INIT_SCRIPT_NAME) return true;
+		// Our filename with foreign content belongs to the operator: never
+		// rewritten on the up path, never deleted on the down path.
+		const content = safeReadText(join(initD, entry));
+		if (content === null || !content.includes(MANAGED_MARKER)) return true;
+	}
+	return false;
 }
 
 /**
- * npm/bun pin: pin the public hostname only when the mirror answers AND its
- * CA is installed — a reachable mirror without the CA would fail TLS for every
- * client, so it must not be pinned. Mirror down or CA missing: drop our pin so
- * the public registry answers again. Returns true when the pin was applied.
+ * npm/bun trust: one turn-home CA copy for NODE_EXTRA_CA_CERTS, a managed
+ * block in the system bundle for bun and every other OpenSSL consumer, and
+ * the hosts pin. A foreign NODE_EXTRA_CA_CERTS is merged into a per-turn CA
+ * directory, never replaced: the operator's CA keeps trusting whatever it
+ * trusted before. Every failure on this path leaves the pin unwritten (the
+ * hosts block is stripped), so a half wiring degrades to today's behavior.
  */
 function wireNpm(
 	npmAddr: string | null,
 	caPath: string,
+	home: string,
+	owner: { uid: number; gid: number } | undefined,
 	hostsPath: string,
+	systemCaPath: string,
 	env: Record<string, string | undefined>,
 ): boolean {
 	const { text: hostsWithoutBlock, hadBlock } = stripManagedBlock(
-		readHostsBytes(hostsPath),
+		readBytesOrNull(hostsPath) ?? Buffer.alloc(0),
+		HOSTS_BEGIN,
+		HOSTS_END,
 	);
-	if (npmAddr !== null && existsSync(caPath)) {
-		const pin = Buffer.from(
-			`${HOSTS_BEGIN}\n${npmAddr} ${MIRROR_NPM_HOSTNAME}\n${HOSTS_END}\n`,
-		);
-		writeFileSync(hostsPath, Buffer.concat([hostsWithoutBlock, pin]));
-		env.NODE_EXTRA_CA_CERTS = caPath;
-		return true;
+	if (npmAddr === null || !existsSync(caPath)) {
+		// Mirror down (or the one-off has not run): drop our pin and our
+		// bundle block so the public registry and the plain CAs answer again.
+		if (hadBlock) writeFileSync(hostsPath, hostsWithoutBlock);
+		stripSystemCaBlock(systemCaPath);
+		return false;
 	}
-	if (hadBlock) writeFileSync(hostsPath, hostsWithoutBlock);
-	return false;
+	hardenMirrorDir(dirname(caPath));
+	const caText = safeReadText(caPath);
+	if (caText === null || !caText.includes("BEGIN CERTIFICATE")) {
+		if (hadBlock) writeFileSync(hostsPath, hostsWithoutBlock);
+		stripSystemCaBlock(systemCaPath);
+		return false;
+	}
+	// System bundle first: with the pin later in this function, a failure
+	// between the two leaves only extra trust and no interception.
+	writeSystemCaBlock(caText, systemCaPath);
+	const caEnvPath = installTurnCa(home, owner, caText, env.NODE_EXTRA_CA_CERTS);
+	if (caEnvPath === null) {
+		if (hadBlock) writeFileSync(hostsPath, hostsWithoutBlock);
+		stripSystemCaBlock(systemCaPath);
+		return false;
+	}
+	env.NODE_EXTRA_CA_CERTS = caEnvPath;
+	const pin = Buffer.from(
+		`${HOSTS_BEGIN}\n${npmAddr} ${MIRROR_NPM_HOSTNAME}\n${HOSTS_END}\n`,
+	);
+	writeFileSync(hostsPath, Buffer.concat([hostsWithoutBlock, pin]));
+	return true;
 }
 
-/** Gradle init script: foreign scripts win, so a foreign one skips everything. */
+/**
+ * The mirror CA into the system bundle as a managed block: the server and the
+ * worker daemons run bun, which reads the OpenSSL default store, so every
+ * server-side fetch to the pinned hostname trusts the mirror for as long as
+ * the pin exists (and loses the block again the turn after a failed probe).
+ * A bundle this process cannot write is skipped, not fatal: the env still
+ * covers npm and bun, and everything else keeps the plain registries.
+ */
+function writeSystemCaBlock(caText: string, bundlePath: string): void {
+	const raw = readBytesOrNull(bundlePath);
+	if (raw === null) return;
+	const { text } = stripManagedBlock(raw, SYSTEM_CA_BEGIN, SYSTEM_CA_END);
+	try {
+		writeFileSync(
+			bundlePath,
+			Buffer.concat([
+				text,
+				Buffer.from(
+					`${SYSTEM_CA_BEGIN}\n${caText.trimEnd()}\n${SYSTEM_CA_END}\n`,
+				),
+			]),
+		);
+	} catch (err) {
+		if (!isErrno(err, "EACCES")) throw err;
+	}
+}
+
+function stripSystemCaBlock(bundlePath: string): void {
+	const raw = readBytesOrNull(bundlePath);
+	if (raw === null) return;
+	const { text, hadBlock } = stripManagedBlock(
+		raw,
+		SYSTEM_CA_BEGIN,
+		SYSTEM_CA_END,
+	);
+	if (!hadBlock) return;
+	try {
+		writeFileSync(bundlePath, text);
+	} catch (err) {
+		if (!isErrno(err, "EACCES")) throw err;
+	}
+}
+
+/**
+ * The per-turn CA material under the turn home: a plain copy when the turn
+ * carries no foreign NODE_EXTRA_CA_CERTS, a merged directory when it does.
+ * The copy is uid-owned, so a turn can swap its own CA — that reaches only
+ * this turn's own fetches; the pin and the source CA are re-derived from
+ * root-owned state at every turn start.
+ */
+function installTurnCa(
+	home: string,
+	owner: { uid: number; gid: number } | undefined,
+	caText: string,
+	foreign: string | undefined,
+): string | null {
+	const base = join(home, TURN_CA_DIRNAME);
+	if (!ensureRealDir(base, owner)) return null;
+	if (foreign === undefined || foreign === "") {
+		const file = join(base, "ca.pem");
+		safeWriteFile(file, caText, 0o644);
+		ownPath(file, owner);
+		return file;
+	}
+	const dir = join(base, "ca.d");
+	if (!ensureRealDir(dir, owner)) return null;
+	safeWriteFile(join(dir, "ottr-mirror-ca.pem"), caText, 0o644);
+	ownPath(join(dir, "ottr-mirror-ca.pem"), owner);
+	if (!mergeForeignCa(dir, foreign, owner)) return null;
+	return dir;
+}
+
+/**
+ * Copies the operator's CA material into the merge directory: one file, or
+ * the regular files of one directory. A foreign value that names nothing
+ * readable refuses the merge — without it the clients would trust less than
+ * before, so the mirror stays off for npm instead.
+ */
+function mergeForeignCa(
+	dir: string,
+	foreign: string,
+	owner: { uid: number; gid: number } | undefined,
+): boolean {
+	const st = lstatOf(foreign);
+	if (st === undefined || st.isSymbolicLink()) return false;
+	if (st.isDirectory()) {
+		for (const entry of readdirSync(foreign)) {
+			const path = join(foreign, entry);
+			const es = lstatOf(path);
+			if (es === undefined || es.isSymbolicLink() || !es.isFile()) continue;
+			const text = readFileSync(path);
+			safeWriteFile(join(dir, entry), text, 0o644);
+			ownPath(join(dir, entry), owner);
+		}
+		return true;
+	}
+	if (!st.isFile()) return false;
+	const text = readFileSync(foreign);
+	safeWriteFile(join(dir, "operator-ca.pem"), text, 0o644);
+	ownPath(join(dir, "operator-ca.pem"), owner);
+	return true;
+}
+
+/**
+ * Gradle init script: foreign scripts win, and the managed filename counts
+ * as foreign unless its content carries the marker, so an operator file with
+ * that name is neither rewritten nor deleted. The init dir honors
+ * GRADLE_USER_HOME (the merge turns point it at the runtime home) and every
+ * dir or file the wiring creates is handed to the turn uid, so Gradle can
+ * create its caches beside the script.
+ */
 function wireGradle(
-	initD: string,
-	initScript: string,
+	home: string,
+	owner: { uid: number; gid: number } | undefined,
+	env: Record<string, string | undefined>,
 	mavenUp: boolean,
 ): boolean {
-	if (mavenUp) {
-		if (gradleInitForeign(initD)) return false;
-		mkdirSync(initD, { recursive: true, mode: 0o755 });
-		writeFileSync(initScript, GRADLE_INIT_SCRIPT, { mode: 0o644 });
-		return true;
+	const gradleHome =
+		typeof env.GRADLE_USER_HOME === "string" && env.GRADLE_USER_HOME !== ""
+			? env.GRADLE_USER_HOME
+			: join(home, ".gradle");
+	const initD = join(gradleHome, "init.d");
+	const initScript = join(initD, GRADLE_INIT_SCRIPT_NAME);
+	if (!mavenUp) {
+		const st = lstatOf(initScript);
+		if (st !== undefined && st.isFile() && !st.isSymbolicLink()) {
+			const content = safeReadText(initScript);
+			if (content !== null && content.includes(MANAGED_MARKER))
+				unlinkSync(initScript);
+		}
+		return false;
 	}
-	try {
-		unlinkSync(initScript);
-	} catch (err) {
-		if (!isErrno(err, "ENOENT")) throw err;
-	}
-	return false;
+	if (gradleInitForeign(initD)) return false;
+	if (!ensureRealDir(gradleHome, owner)) return false;
+	if (!ensureRealDir(initD, owner)) return false;
+	safeWriteFile(initScript, GRADLE_INIT_SCRIPT, 0o644);
+	ownPath(initScript, owner);
+	return true;
 }
 
-/** Maven settings.xml: written only when absent; a foreign file always wins. */
-function wireMaven(settingsXml: string, mavenUp: boolean): boolean {
-	if (mavenUp) {
-		if (existsSync(settingsXml)) return false;
-		mkdirSync(dirname(settingsXml), { recursive: true, mode: 0o755 });
-		writeFileSync(settingsXml, MAVEN_SETTINGS_XML, { mode: 0o644 });
-		return true;
+/**
+ * Maven settings.xml: written only when nothing — a file, a directory, or a
+ * dangling symlink — occupies the name, so the root daemon never creates a
+ * target behind a planted link. Removal checks the marker through an
+ * O_NOFOLLOW read and only unlinks a regular file we wrote.
+ */
+function wireMaven(
+	home: string,
+	owner: { uid: number; gid: number } | undefined,
+	mavenUp: boolean,
+): boolean {
+	const settingsXml = join(home, ".m2", "settings.xml");
+	const existing = lstatOf(settingsXml);
+	if (!mavenUp) {
+		if (
+			existing !== undefined &&
+			existing.isFile() &&
+			!existing.isSymbolicLink()
+		) {
+			const content = safeReadText(settingsXml);
+			if (content !== null && content.includes(MANAGED_MARKER))
+				unlinkSync(settingsXml);
+		}
+		return false;
 	}
-	// Only a file we wrote carries the marker; a foreign settings.xml stays.
-	try {
-		if (readFileSync(settingsXml, "utf8").includes(MANAGED_MARKER))
-			unlinkSync(settingsXml);
-	} catch (err) {
-		if (!isErrno(err, "ENOENT")) throw err;
-	}
-	return false;
+	if (existing !== undefined) return false;
+	const m2Dir = dirname(settingsXml);
+	if (!ensureRealDir(m2Dir, owner)) return false;
+	safeWriteFile(settingsXml, MAVEN_SETTINGS_XML, 0o644);
+	ownPath(settingsXml, owner);
+	return true;
 }
 
 /**
  * Turn-start mirror wiring (docs/specs/package-mirror.md): probe first, wire
  * only what answers. With the mirror profile off both probes fail and the
  * wiring is a byte-level no-op. Write failures propagate and fail the turn;
- * removal races (ENOENT) are tolerated.
+ * removal races (ENOENT) are tolerated. Everything the wiring writes under
+ * the home goes through O_NOFOLLOW writes and marker checks, so a planted
+ * symlink or a foreign file can never turn the root daemon's write or delete
+ * against another path.
  */
 export async function applyMirrorWiring(
 	opts: MirrorWiringOptions,
 ): Promise<{ wired: string[] }> {
-	const probe = opts.probe ?? defaultProbe;
-	// The negative cache rides only the hooks' path (no injected probe).
-	const caching = opts.probe === undefined;
+	const probe = opts.probe ?? probeOverride ?? defaultProbe;
+	// The negative cache rides only the hooks' path (no injected probe, no test override).
+	const caching = opts.probe === undefined && probeOverride === null;
 	const timeoutMs = opts.probeTimeoutMs ?? 750;
 	const hostsPath = opts.hostsPath ?? "/etc/hosts";
+	const systemCaPath =
+		opts.systemCaPath ?? "/etc/ssl/certs/ca-certificates.crt";
+	const homeSt = lstatOf(opts.home);
+	const owner =
+		opts.ids ??
+		(homeSt !== undefined ? { uid: homeSt.uid, gid: homeSt.gid } : undefined);
 
 	const wired: string[] = [];
 	const npmAddr = await probeService("npm", caching, probe, timeoutMs);
-	if (wireNpm(npmAddr, mirrorCaPath(opts.dataDir), hostsPath, opts.env))
+	if (
+		wireNpm(
+			npmAddr,
+			mirrorCaPath(opts.dataDir),
+			opts.home,
+			owner,
+			hostsPath,
+			systemCaPath,
+			opts.env,
+		)
+	)
 		wired.push("npm");
 
 	// Maven and Gradle: one probe for both; wiring lands only when reposilite answers.
 	const mavenAddr = await probeService("maven", caching, probe, timeoutMs);
 	const mavenUp = mavenAddr !== null;
-	const initD = join(opts.home, ".gradle", "init.d");
-	if (wireGradle(initD, join(initD, GRADLE_INIT_SCRIPT_NAME), mavenUp))
-		wired.push("gradle");
-	if (wireMaven(join(opts.home, ".m2", "settings.xml"), mavenUp))
-		wired.push("maven");
+	if (wireGradle(opts.home, owner, opts.env, mavenUp)) wired.push("gradle");
+	if (wireMaven(opts.home, owner, mavenUp)) wired.push("maven");
 
 	return { wired };
+}
+
+/** One service probe with the hooks' negative cache (see NEGATIVE_TTL_MS). */
+async function probeService(
+	service: "npm" | "maven",
+	caching: boolean,
+	probe: MirrorProbe,
+	timeoutMs: number,
+): Promise<string | null> {
+	if (caching && Date.now() < negativeUntil[service]) return null;
+	const host = service === "npm" ? MIRROR_NPM_SERVICE : MAVEN_SERVICE;
+	const port = service === "npm" ? MIRROR_NPM_PORT : MAVEN_PORT;
+	const address = await probe(host, port, timeoutMs);
+	if (caching)
+		negativeUntil[service] =
+			address === null ? Date.now() + NEGATIVE_TTL_MS : 0;
+	return address;
 }
