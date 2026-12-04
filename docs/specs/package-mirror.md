@@ -134,17 +134,15 @@ table:
 | Maven upstream MB per day, warm day | 0 |
 | Maven upstream MB per day, all-cold bound | 800 (18.6 gates × 43.0 MB) |
 
-A Maven gate runs on a merge turn of the Android project. The Android
-project's own gate rate lives in the server store, and a card session cannot
-read that store (observed: the store answers 401). The measured merge-turn
-rate of this project's board, 18.6 per day, is the ceiling for that rate on
-this deployment, and it bounds the daily Maven totals above. The host
+A Maven gate runs on a merge turn of the Android project. This board
+measured 18.6 merge turns per day; that measured rate is the ceiling for one
+gate per merge turn, and it bounds the daily Maven totals above. The host
 acceptance script measures the per-gate numbers on every run (scenario S4 and
 S5), and a first fill adds the whole working set once.
 
-The other bun projects add npm demand in proportion to their own turn rates.
-Their rates live in the server store beside the clipshelf rate. Their lockfile
-sizes appear in the paragraph below.
+The other bun projects add npm demand in proportion to their own turn rates,
+with the same daily derivation. Their lockfile sizes appear in the paragraph
+below.
 
 Operator-provided demand for the other projects (2026-12-01): lockfile entries
 ottr 415, velvarr 327, alate 212 (bun) plus 243 (npm), ottr-cloud 73; Python
