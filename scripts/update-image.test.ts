@@ -38,6 +38,15 @@ import {
 } from "./update-image.ts";
 
 const root = mkdtempSync(join(tmpdir(), "ottr-update-image-"));
+
+// File-level restore for the src/worktree.ts mocks below: the per-test finallys cover
+// normal exits, but a timed-out test can die before its finally, and this file sorts
+// before src/, so a leaked broken git stub reached src/worktree.test.ts once and made
+// its resetBranchTo fail (OTTR-1399). This afterAll re-registers the real module
+// however the tests ended.
+afterAll(() => {
+	mock.module("../src/worktree.ts", () => ({ ...realWorktree }));
+});
 afterAll(
 	() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }),
 	60_000,

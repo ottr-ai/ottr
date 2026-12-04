@@ -1,11 +1,18 @@
-import { describe, expect, mock, test } from "bun:test";
+import { afterAll, describe, expect, mock, test } from "bun:test";
+import * as demoData from "../scripts/demo-data.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-// dev.ts is entry-only side effects behind an exported bootstrap(): it seeds the scratch
-// root, points the tracker env at it, then imports the server. Mock the seed and the
-// server so the bootstrap stays pure enough to assert on.
+// Snapshots before any mock.module (the update-image.test.ts pattern): bun's mock.module
+// replaces the process-wide registry entry for every file that loads later in this process,
+// and without a restore this file's seedDemo stub reached src/server.sweepSeen.test.ts —
+// its seeding then wrote nothing and its raw tracker.db open failed with SQLITE_CANTOPEN
+// in the mutation dry run's sequential child (OTTR-1399). server.ts has no snapshot on
+// purpose: importing it for real starts the server, which is exactly what the mock below
+// prevents, and no later test file imports it.
+const realDemoData = { ...demoData };
+
 describe("dev board bootstrap", () => {
 	const seeded: string[] = [];
 	const serverLoads: number[] = [];
@@ -21,6 +28,12 @@ describe("dev board bootstrap", () => {
 	mock.module("./server.ts", () => {
 		serverLoads.push(1);
 		return {};
+	});
+
+	// Re-register the real module however the tests above ended (a timed-out test never
+	// reaches its own finally): every later-loading file in this process must seed for real.
+	afterAll(() => {
+		mock.module("../scripts/demo-data.ts", () => ({ ...realDemoData }));
 	});
 
 	/** Run bootstrap with the env restored exactly afterwards: snapshot keys keep (or lose)
