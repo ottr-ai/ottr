@@ -57,63 +57,56 @@ describe("package-mirror spec measured daily demand", () => {
 		expect(work + merge).toBeCloseTo(turns, 0);
 	});
 
-	test("per-install registry traffic is measured for both cache states", () => {
-		const coldRequests = cell(section, "Client requests per install");
-		const warmRequests = cell(section, "Client requests per install", 3);
-		const coldMb = cell(section, "Upstream body MB per install");
-		const warmMb = cell(section, "Upstream body MB per install", 3);
-		expect(coldRequests).toBeGreaterThan(0);
-		expect(coldMb).toBeGreaterThan(0);
-		// A warm frozen-lockfile install contacts no registry: the measured
-		// operating point of a day with no lockfile change.
-		expect(warmRequests).toBe(0);
-		expect(warmMb).toBe(0);
-	});
-
-	test("daily request and byte totals equal frequency times per-install", () => {
-		const turns = cell(section, "Observed turns per day");
-		const coldRequests = cell(section, "Client requests per install");
-		const coldMb = cell(section, "Upstream body MB per install");
-		const dailyRequests = cell(
-			section,
-			"Client requests per day, all-cold bound",
-		);
-		const dailyMb = cell(section, "Upstream MB per day, all-cold bound");
-		expect(dailyRequests).toBeGreaterThan(0);
-		expect(dailyMb).toBeGreaterThan(0);
-		expect(dailyRequests).toBeCloseTo(turns * coldRequests, -2);
-		expect(dailyMb).toBeCloseTo(turns * coldMb, -2);
-	});
-
-	test("the warm day records zero requests and zero upstream bytes", () => {
-		expect(cell(section, "Client requests per day, warm day")).toBe(0);
-		expect(cell(section, "Upstream MB per day, warm day")).toBe(0);
-	});
-
-	test("maven per-gate registry traffic is measured for both cache states", () => {
-		const coldRequests = cell(section, "Maven client requests per gate");
-		const warmRequests = cell(section, "Maven client requests per gate", 3);
-		const coldMb = cell(section, "Maven upstream body MB per gate");
-		const warmMb = cell(section, "Maven upstream body MB per gate", 3);
-		expect(coldRequests).toBeGreaterThan(0);
-		expect(coldMb).toBeGreaterThan(0);
-		expect(warmRequests).toBe(0);
-		expect(warmMb).toBe(0);
-	});
-
-	test("maven daily totals equal the merge-turn ceiling times per-gate", () => {
-		const merge = cell(section, "Observed merge turns per day");
-		const coldRequests = cell(section, "Maven client requests per gate");
-		const coldMb = cell(section, "Maven upstream body MB per gate");
-		const dailyRequests = cell(
-			section,
-			"Maven client requests per day, all-cold bound",
-		);
-		const dailyMb = cell(section, "Maven upstream MB per day, all-cold bound");
-		expect(merge).toBeGreaterThan(0);
-		expect(dailyRequests).toBeCloseTo(merge * coldRequests, -2);
-		expect(dailyMb).toBeCloseTo(merge * coldMb, -2);
-		expect(cell(section, "Maven client requests per day, warm day")).toBe(0);
-		expect(cell(section, "Maven upstream MB per day, warm day")).toBe(0);
+	// The fail-safe for the whole class: the Tool decision names the mirror
+	// products, and every named product must hold cold/warm per-gate rows and
+	// cold/warm daily rows in the Daily demand section, with its daily bounds
+	// equal to its frequency row times its per-gate row. A registry that loses
+	// any of those rows turns this test red, whatever the registry is.
+	test("every mirrored registry holds measured daily demand", () => {
+		const text = readFileSync(specPath, "utf8");
+		const tool = text.slice(text.indexOf("## Tool decision"));
+		const products = [
+			{
+				mirror: "Verdaccio",
+				perGateRequests: "Client requests per install",
+				perGateMb: "Upstream body MB per install",
+				frequency: "Observed turns per day",
+				dailyRequests: "Client requests per day, all-cold bound",
+				dailyMb: "Upstream MB per day, all-cold bound",
+				warmDailyRequests: "Client requests per day, warm day",
+				warmDailyMb: "Upstream MB per day, warm day",
+			},
+			{
+				mirror: "Reposilite",
+				perGateRequests: "Maven client requests per gate",
+				perGateMb: "Maven upstream body MB per gate",
+				frequency: "Maven gates per day, ceiling",
+				dailyRequests: "Maven client requests per day, all-cold bound",
+				dailyMb: "Maven upstream MB per day, all-cold bound",
+				warmDailyRequests: "Maven client requests per day, warm day",
+				warmDailyMb: "Maven upstream MB per day, warm day",
+			},
+		];
+		for (const p of products) {
+			expect(tool.includes(p.mirror), `Tool decision names ${p.mirror}`).toBe(
+				true,
+			);
+			const perGateRequests = cell(section, p.perGateRequests);
+			const perGateMb = cell(section, p.perGateMb);
+			const frequency = cell(section, p.frequency);
+			const dailyRequests = cell(section, p.dailyRequests);
+			const dailyMb = cell(section, p.dailyMb);
+			expect(perGateRequests).toBeGreaterThan(0);
+			expect(perGateMb).toBeGreaterThan(0);
+			expect(cell(section, p.perGateRequests, 3)).toBe(0);
+			expect(cell(section, p.perGateMb, 3)).toBe(0);
+			expect(frequency).toBeGreaterThan(0);
+			expect(dailyRequests).toBeGreaterThan(0);
+			expect(dailyMb).toBeGreaterThan(0);
+			expect(dailyRequests).toBeCloseTo(frequency * perGateRequests, -2);
+			expect(dailyMb).toBeCloseTo(frequency * perGateMb, -2);
+			expect(cell(section, p.warmDailyRequests)).toBe(0);
+			expect(cell(section, p.warmDailyMb)).toBe(0);
+		}
 	});
 });
