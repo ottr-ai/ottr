@@ -89,6 +89,7 @@ import {
 } from "./release.ts";
 import { cachedRepoHomepage } from "./repoHomepage.ts";
 import { publicHosts } from "./requestGuards.ts";
+import { runRootTestGate } from "./rootTestGate.ts";
 import { startRun, vmRunnerFromEnv, workerFromEnv } from "./runner.ts";
 import { RunTokens } from "./runTokens.ts";
 import { archReviewView, blockingReview, lastFullReview } from "./scheduler.ts";
@@ -979,6 +980,7 @@ const loop = createTurnLoop(projects, {
 	// the GH_TOKEN user token with a warning); late-bound like turnReadToken above.
 	releaseIdentity: (owner, repo) => app.releaseIdentity(owner, repo),
 	runMergeGates,
+	runRootTestGate,
 	mergeHoldMismatch,
 	mergeHoldLanded,
 	resetBranchTo,

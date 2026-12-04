@@ -188,6 +188,7 @@ import {
 } from "./release.ts";
 import { releaseLineBlocked } from "./releaseLineScan.ts";
 import { isoWeek, openBatch, oversizedRulesFiles } from "./retroBatch.ts";
+import type { RootGateResult, runRootTestGate } from "./rootTestGate.ts";
 import type { startRun, WorkerTarget } from "./runner.ts";
 import {
 	classify,
@@ -1313,6 +1314,11 @@ export interface TurnOps {
 	 * gates, or a still-rejected retry push is what queues the recovery steer. */
 	rebaseTargetBranch: typeof rebaseTargetBranch;
 	runMergeGates: typeof runMergeGates;
+	/** docs/specs/root-only-test-gate.md: the uid-0 suite run the merge push
+	 *  clears in the disposable microVM before its fast-forward. Optional like
+	 *  the other late ops: absent (embedded harnesses) runs no gate, and the
+	 *  board's server always wires it. */
+	runRootTestGate?: typeof runRootTestGate;
 	/** OTTR-960, changed by OTTR-972: the release-line data the Dependabot park reads
 	 * from the card's worktree (changed direct packages' clear times), computed from
 	 * bun.lock and package.json as untrusted input. The board spawns no worktree script
@@ -2287,6 +2293,9 @@ type TurnSettle = {
 	// merge ship state
 	pushError: string | null;
 	pushRejected: boolean;
+	/** The root test gate failed before the push (docs/specs/root-only-test-gate.md):
+	 *  the failure is deterministic, so the push retry loop skips its single retry. */
+	rootGateFailed?: boolean;
 	pushOutput: string | null;
 	/** OTTR-1453: the board's own fast-forward refused the integration head (the
 	 * ffRefused fact serverFastForward sets at its merge-base reads). The requeue
@@ -9816,6 +9825,52 @@ export function createTurnLoop(
 				}
 			}
 		}
+		if (st.result.outcome?.status === "integrated" && opts.head === undefined) {
+			const runGate = ops.runRootTestGate;
+			const branch = localTargetBranch(st.header.target);
+			if (runGate !== undefined && branch !== null) {
+				// The root test gate (docs/specs/root-only-test-gate.md): the only
+				// automated uid-0 run of the suite. The server dispatches it as a
+				// guest-root job in the disposable microVM runner, packing the
+				// branch tip from the worktree or — when the merge agent removed
+				// the worktree — from the main repo's branch ref, before the
+				// fast-forward and push. The recovery re-push skips it.
+				const gate = await runGate({
+					project: st.name,
+					taskId: st.id,
+					worktree: st.loc.wt,
+					mainPath: st.e.path,
+					branch,
+				}).catch(
+					(err: unknown): RootGateResult => ({
+						ok: false,
+						reason: errmsg(err),
+						totalMs: 0,
+						jobs: 0,
+					}),
+				);
+				if (!gate.ok) {
+					st.rootGateFailed = true;
+					await st.log(
+						`! root test gate failed before the merge push: ${gate.reason}`,
+					);
+					if (gate.output !== undefined)
+						await st.log(`! root test gate output:\n${gate.output}`);
+					return {
+						status: "failed" as const,
+						error: `root test gate failed before the push: ${gate.reason} (the card log holds the gate output)`,
+					};
+				}
+				if (gate.skipped === "no-runner")
+					await st.log(
+						"- root test gate skipped: no VM runner is configured, so no uid-0 suite ran before this push",
+					);
+				else
+					await st.log(
+						`- root test gate passed in the microVM as uid 0 (${Math.round(gate.totalMs / 1000)}s, ${gate.jobs} job${gate.jobs === 1 ? "" : "s"})`,
+					);
+			}
+		}
 		if (st.result.outcome?.status === "integrated")
 			await rewindForRebasedCard(st);
 		return ops
@@ -11030,6 +11085,7 @@ export function createTurnLoop(
 		attempt: number,
 	): Promise<boolean> {
 		if (
+			st.rootGateFailed ||
 			st.pushRejected ||
 			// OTTR-1453: a refused fast-forward ran no push, so the "origin did not
 			// move" push retry cannot help; the origin-advance requeue decides below.

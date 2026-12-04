@@ -71,6 +71,14 @@ export interface ValidateJobSpec {
 	cwd: string;
 	/** Scratch-relative paths (under /tmp, /home or /work) to promote. */
 	collect?: string[];
+	/** Run the job as the guest's uid 0 instead of the job user (the OTTR-1420
+	 *  root test gate). The board composes root jobs itself: a sandbox route
+	 *  body never carries the flag, so agent-requested jobs run as the job
+	 *  user unchanged. The containment does not move — the guest mounts only
+	 *  the packed target, the scratch and the result drive, the limits stay,
+	 *  and the guest agent writes the result after the job exits, so the job
+	 *  cannot forge it. */
+	asRoot?: boolean;
 }
 
 /** One self-check line: name, pass, and the evidence detail. */
@@ -94,6 +102,10 @@ export interface ValidateJobOutcome {
 	timedOut: boolean;
 	stdoutTail: string;
 	stderrTail: string;
+	/** True when the job ran as the guest's uid 0 (the root test gate's jobs).
+	 *  Absent on results written before the field existed (always the job
+	 *  user's job). */
+	asRoot?: boolean;
 }
 
 /** One promoted artifact; `dropped` names the promotion rule that failed it. */
@@ -135,6 +147,9 @@ export interface ValidateRequest {
 		argv: string[];
 		cwd: string;
 		collect?: string[];
+		/** The board's own root test gate runs its job as guest uid 0; a route
+		 *  body never sets it (docs/specs/root-only-test-gate.md). */
+		asRoot?: boolean;
 	};
 }
 

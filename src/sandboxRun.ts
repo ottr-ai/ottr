@@ -70,6 +70,10 @@ export interface SandboxJobOptions {
 	cwd?: string;
 	/** Scratch-relative paths to promote; at most VM_VALIDATE.collectMaxNames. */
 	collect?: string[];
+	/** Run the job as the guest's uid 0 (the root test gate). The board composes
+	 *  root jobs itself; the sandbox route body carries no such field, so
+	 *  agent-requested jobs always run as the job user. */
+	asRoot?: boolean;
 	/** The checkout git packs; default /workspace/<project>. */
 	checkout?: string;
 	/** Defaults to globalThis.fetch. */
@@ -251,6 +255,7 @@ export async function runSandboxJob(
 			argv,
 			cwd,
 			...(collect.length > 0 ? { collect } : {}),
+			...(o.asRoot === true ? { asRoot: true } : {}),
 		},
 	};
 

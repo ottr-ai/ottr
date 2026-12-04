@@ -1052,6 +1052,7 @@ function writeJobStaging(staging: string, body: ValidateRequest): void {
 		argv: body.job.argv,
 		cwd: body.job.cwd,
 		collect: body.job.collect,
+		...(body.job.asRoot === true ? { asRoot: true } : {}),
 	};
 	writeFileSync(join(staging, "job", "job.json"), JSON.stringify(jobSpec), {
 		mode: 0o644,

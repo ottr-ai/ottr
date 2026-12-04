@@ -290,23 +290,29 @@ interface RunOutcome {
 /**
  * The one spawn path: a root wrapper moves its own pid into the job's pids
  * cgroup (the process cap is `pids.max` there, docs/specs/microvm-validation-mode.md),
- * drops to the job user with setpriv, and execs prlimit with the file rlimits. The
- * env is the allowlist and the timeout kills the whole tree. Probes and the real job
- * share this path, so the self-check proves the same controls the job runs under.
- * The move precedes every fork, so no job task is born outside the cgroup, and no
- * RLIMIT_NPROC is set: that limit counts the shared uid's tasks on the whole host
- * (OTTR-1225), not the job's.
+ * drops to the job user with setpriv unless the job asked for the guest's uid 0
+ * (the root test gate's own jobs, docs/specs/root-only-test-gate.md), and execs
+ * prlimit with the file rlimits. The env is the allowlist and the timeout kills
+ * the whole tree. Probes and the real job share this path, so the self-check
+ * proves the same controls the job runs under. The move precedes every fork, so
+ * no job task is born outside the cgroup, and no RLIMIT_NPROC is set: that
+ * limit counts the shared uid's tasks on the whole host (OTTR-1225), not the
+ * job's.
  */
 async function runProcess(
 	argv: string[],
 	cwd: string,
 	deps: ValidateDeps,
+	asRoot = false,
 ): Promise<RunOutcome> {
+	const drop = asRoot
+		? ""
+		: `setpriv --reuid=${jobUid} --regid=${jobGid} --clear-groups `;
 	const proc = deps.spawn(
 		[
 			"sh",
 			"-c",
-			`echo "$$" > ${VM_VALIDATE.jobCgroup}/cgroup.procs && exec setpriv --reuid=${jobUid} --regid=${jobGid} --clear-groups prlimit --core=0 --fsize=${VM_VALIDATE.fileSizeBytes} -- "$0" "$@"`,
+			`echo "$$" > ${VM_VALIDATE.jobCgroup}/cgroup.procs && exec ${drop}prlimit --core=0 --fsize=${VM_VALIDATE.fileSizeBytes} -- "$0" "$@"`,
 			...argv,
 		],
 		{
@@ -350,7 +356,8 @@ export async function runJob(
 	spec: ValidateJobSpec,
 	deps: ValidateDeps = realDeps(),
 ): Promise<ValidateJobOutcome> {
-	const run = await runProcess(spec.argv, spec.cwd, deps);
+	const asRoot = spec.asRoot === true;
+	const run = await runProcess(spec.argv, spec.cwd, deps, asRoot);
 	return {
 		argv: spec.argv,
 		cwd: spec.cwd,
@@ -359,6 +366,7 @@ export async function runJob(
 		timedOut: run.timedOut,
 		stdoutTail: run.stdoutTail,
 		stderrTail: run.stderrTail,
+		...(asRoot ? { asRoot: true } : {}),
 	};
 }
 
