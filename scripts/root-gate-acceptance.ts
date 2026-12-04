@@ -12,7 +12,9 @@
 // Exit 0 = every requested run matched its expectation. The plant proof is
 // exact: the red run must name the planted test in its output — any other
 // failure (an install error, an unrelated flake) fails the script, because a
-// red exit alone cannot tell a planted failure from a broken one.
+// red exit alone cannot tell a planted failure from a broken one. Each run's
+// full output is kept at /tmp/ottr-root-gate-last-run.log for the per-test
+// record.
 
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -81,6 +83,11 @@ function dockerRun(
 	);
 	if (r.error !== undefined) fail(`docker run failed: ${String(r.error)}`);
 	const output = `${r.stdout ?? ""}${r.stderr ?? ""}`;
+	// Keep the full run output for the per-test record: the console tail above
+	// shows only the verdict, and the report needs the per-file/per-test lines.
+	const logPath = "/tmp/ottr-root-gate-last-run.log";
+	writeFileSync(logPath, output);
+	console.log(`# full output: ${logPath}`);
 	// The suite's own progress lines stay visible; the tail carries the verdicts.
 	const lines = output.split("\n");
 	console.log(lines.slice(-12).join("\n"));
