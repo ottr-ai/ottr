@@ -794,3 +794,12 @@ async function probeService(
 			address === null ? Date.now() + NEGATIVE_TTL_MS : 0;
 	return address;
 }
+
+// The boot snapshot initializes at module evaluation, not at a call site:
+// ES module semantics evaluate this whole file — every const included,
+// which is why this runs at the bottom — before any importer's body, the
+// server's boot statements included. The gate can therefore never run
+// before the snapshot exists, and no skipped or misplaced initializer call
+// can blind it. The boot-time call in src/server.ts stays as the
+// documented boot point; it re-reads the same file and is idempotent.
+snapshotBootMirrorCa();

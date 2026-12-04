@@ -1383,15 +1383,29 @@ identityTest(
 	},
 );
 
-test("server boot snapshots the mirror CA before the scheduler dispatches", () => {
-	// The merge gate reads the boot-trust snapshot; a merge dispatched before
-	// the snapshot call would refuse the mirror (bootMirrorCa reads null as
-	// untrusted) until a later merge, so the snapshot must precede the first
-	// dispatch. The call pattern excludes the import line.
-	const source = readFileSync(new URL("./server.ts", import.meta.url), "utf8");
-	const snapshotAt = source.indexOf("snapshotBootMirrorCa();");
-	const dispatchAt = source.indexOf("await loop.schedule();");
-	expect(snapshotAt).toBeGreaterThan(-1);
-	expect(dispatchAt).toBeGreaterThan(-1);
-	expect(snapshotAt).toBeLessThan(dispatchAt);
+test("the gate answers from the boot snapshot without any initializer call", async () => {
+	// Behavioral, not textual: a fresh process imports the mirror module and
+	// calls the gate directly, with no snapshotBootMirrorCa call. Module
+	// evaluation must have initialized the snapshot, or the gate refuses
+	// here (exit 1) — this detects an absent snapshot no matter where or
+	// whether a boot call site remains. The import below is dynamic because
+	// it must run inside the spawned subprocess, not in this test process:
+	// this test intentionally exercises the module-loading boundary.
+	const dataDir = mkdtempSync("/tmp/ottr-mirror-boot-");
+	mkdirSync(join(dataDir, "_mirror"), { recursive: true });
+	writeFileSync(join(dataDir, "_mirror", "ca.pem"), FIXTURE_MIRROR_CA);
+	try {
+		const moduleUrl = JSON.stringify(
+			new URL("./mirror.ts", import.meta.url).href,
+		);
+		const script = `const m = await import(${moduleUrl}); process.exit(m.bootTrustsMirrorCa() ? 0 : 1);`;
+		const proc = Bun.spawnSync(["bun", "-e", script], {
+			env: { ...Bun.env, OTTR_DATA_DIR: dataDir },
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		expect(proc.exitCode).toBe(0);
+	} finally {
+		rmSync(dataDir, { recursive: true, force: true });
+	}
 });
