@@ -1,0 +1,15 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422): the scanner must
+// survive comments with apostrophes, unbalanced parens, and a template
+// literal with braces. The file mocks and restores, so the guard passes it.
+import { afterAll, mock, test } from "bun:test";
+
+const realX = { seed: 1 };
+mock.module("./x.ts", () => ({ ...realX }));
+// don't stop at this apostrophe or this ( unbalanced paren
+afterAll(() => {
+	// don't stop here either
+	const src = `write(")") { keep going ${1 + 1} end`;
+	mock.module("./x.ts", () => ({ ...realX }));
+});
+
+test("uses x", () => {});

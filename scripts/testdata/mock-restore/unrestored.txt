@@ -1,0 +1,10 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422), copied from the
+// pre-OTTR-1399 shape of src/dev.test.ts: a registration with no restore.
+// The guard must fail this file and name it.
+import { describe, mock, test } from "bun:test";
+
+describe("dev board bootstrap", () => {
+	mock.module("../scripts/demo-data.ts", () => ({ seeded: false }));
+
+	test("seeds a fresh root", () => {});
+});

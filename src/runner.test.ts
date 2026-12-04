@@ -1,4 +1,4 @@
-import { describe, expect, mock, test } from "bun:test";
+import { afterAll, describe, expect, mock, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -5927,6 +5927,14 @@ mock.module("node:os", () => ({
 	...realOsNamespace,
 	homedir: () => testHome ?? realHome,
 }));
+
+// File-level restore for the node:os patch above (the update-image.test.ts
+// pattern, OTTR-1399): re-register the real namespace however the tests ended.
+// The patch delegates to the real homedir while testHome is null, so no later
+// test file can tell the difference; the restore still removes the seam.
+afterAll(() => {
+	mock.module("node:os", () => ({ ...realOsNamespace }));
+});
 
 // A compiled worker omp stand-in that reports its env and holds the run open until a
 // release file appears, so the test can switch the layer under a live run.

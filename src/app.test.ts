@@ -36,6 +36,8 @@ import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { BunRequest, Server } from "bun";
+import * as webPush from "web-push";
+
 // The wall-clock bounds that a Stryker dry run can hit scale on this gate
 // (OTTR-1423): per-test coverage instrumentation inflates every measured call.
 import { isStrykerTestRun } from "../scripts/stryker-load.mjs";
@@ -241,6 +243,9 @@ import {
 // The push tests observe sends and VAPID details (R1-1, R2-3). The mock must be registered
 // before app.ts evaluates — mock.module cannot intercept a static import — so app.ts loads
 // through the await below (deliberate module-load boundary, the rule's test exception).
+// Snapshot the real namespace first: a live namespace's bindings follow the mock, a plain
+// object spread does not (the update-image.test.ts pattern).
+const realWebPush = { ...webPush };
 const pushSends: Array<{ endpoint: string; payload: string }> = [];
 const pushSendOptions: unknown[] = [];
 let pushFail: { statusCode?: number } | null = null;
@@ -270,6 +275,13 @@ mock.module("web-push", () => ({
 	},
 }));
 const { createApp, releaseUsageHolds } = await import("./app.ts");
+
+// File-level restore for the web-push mock above (the update-image.test.ts
+// pattern, OTTR-1399): re-register the real module however the tests ended, so
+// no later test file in this process binds the test double.
+afterAll(() => {
+	mock.module("web-push", () => ({ ...realWebPush }));
+});
 
 const testApps = new Map<App, Set<ProjectStore | GlobalStore>>();
 const testStores = new Set<ProjectStore | GlobalStore>();

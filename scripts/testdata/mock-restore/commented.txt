@@ -1,0 +1,6 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422): a whole-line comment
+// may name mock.module("node:child_process") without triggering the guard,
+// because only a real call in code needs a restore.
+import { test } from "bun:test";
+
+test("no mocks here", () => {});

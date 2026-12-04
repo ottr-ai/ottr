@@ -1,0 +1,9 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422): a spy's mockRestore
+// restores the spy, not bun's module registry, so the guard must fail this file.
+import { afterAll, mock, test } from "bun:test";
+
+const spy = { mockRestore: () => {} };
+mock.module("./y.ts", () => ({ y: 1 }));
+afterAll(() => spy.mockRestore());
+
+test("uses y", () => {});
