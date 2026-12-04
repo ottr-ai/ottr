@@ -10,9 +10,9 @@ turn behavior are byte-identical to today.
 
 ## Measured demand (2026-12-04)
 
-Two per-turn samples, both measured on this host against the real services
-(one cold turn's package resolution; a day's total is the per-turn numbers
-times the operator's turn frequency):
+Two per-turn samples, both measured on this host against the real services.
+The observed turn frequency and the day totals built from them follow in
+'Daily demand' below:
 
 **npm** — one cold `bun install --frozen-lockfile` of the ottr checkout, fresh
 cache, isolated HOME, served through a local Verdaccio 7.1.3 whose `http` log
@@ -44,6 +44,77 @@ A real Android gate resolves hundreds of artifacts, not two — the per-request
 shape scales linearly with the artifact count, and the host acceptance script
 re-measures both registries per run (scenario S5) plus the clipshelf cold and
 warm gate fetches (scenario S4, needs the clipshelf checkout on the host).
+
+### Daily demand (measured 2026-12-04)
+
+The two tables above hold per-turn samples. This section holds the observed
+turn frequency and the daily totals built from them. Every number below is a
+measurement on this host on 2026-12-04: real turn records, and a real install
+behind a request-logging proxy.
+
+Observed turn frequency:
+
+| Measure | Value |
+|---|---|
+| Observed turns per day | 47.5 |
+| Observed work turns per day | 28.9 |
+| Observed merge turns per day | 18.6 |
+
+Source: the board store of this project, from the snapshot this host kept
+before the store moved to the server. The snapshot holds 1473 turns over 31
+days (2026-09-26 to 2026-10-26): 897 work turns and 576 merge turns. The
+median day holds 38 turns, the busiest day 171, the quietest day 4.
+
+A cross-check agrees: `origin/main` gained 1439 commits in the 30 days to
+2026-12-04, about 48 per day. So the turn rate of the snapshot window holds
+through today. The worker of this project keeps its own log: 1111 of the 1172
+task sessions started between 2026-11-20 and 2026-12-04 name this checkout as
+their main workspace, so this container carries this project's turns.
+
+Every work turn runs `bun install --frozen-lockfile` as a gate, and merge
+turns run the gates again. So this project starts 28.9 to 47.5 npm installs
+per day.
+
+Per-turn registry traffic, measured with this repo's lockfile (343 packages)
+behind a proxy that logs every request and forwards to `registry.npmjs.org`:
+
+| Measure | Cold install (empty cache) | Warm install (cache complete) |
+|---|---|---|
+| Client requests per install | 343 (all tarballs) | 0 |
+| Upstream body MB per install | 164.5 | 0 |
+| Wall time | 10.4 s | 12 ms |
+
+With a complete `bun.lock` and `--frozen-lockfile`, bun resolves nothing and
+sends no request at all. The Verdaccio sample above records the
+re-resolution mode, whose packument traffic the frozen-lockfile gate path
+does not pay.
+
+Daily totals for npm, from the measured frequency and the per-turn table:
+
+| Measure | Value |
+|---|---|
+| Client requests per day, warm day | 0 |
+| Client requests per day, all-cold bound | 16,300 (47.5 turns × 343 requests) |
+| Upstream MB per day, warm day | 0 |
+| Upstream MB per day, all-cold bound | 7,800 (47.5 turns × 164.5 MB) |
+
+A warm day is the operating point: the turn-home cache persists across turns,
+so a day with no lockfile change and no cache eviction sends no request
+(measured warm rate). Each new package version in a lockfile adds one request
+and its bytes once, and the mirror then serves it from storage. The all-cold
+bound covers a day of full fills.
+
+Maven daily totals need the clipshelf gate rate per day. That rate is not
+measurable from this container: its checkout refuses access to a card session
+(observed: permission denied), and the server store answers 403 to a
+task-session token (observed: only card writes pass). A day's Maven total is
+the gate rate times the per-gate numbers of the Maven table above. The host
+acceptance script measures the per-gate numbers on every run (scenario S4 and
+S5). The server store holds the gate rate.
+
+The other bun projects add npm demand in proportion to their own turn rates.
+Their rates live in the server store beside the clipshelf rate. Their lockfile
+sizes appear in the paragraph below.
 
 Operator-provided demand for the other projects (2026-12-01): lockfile entries
 ottr 415, velvarr 327, alate 212 (bun) plus 243 (npm), ottr-cloud 73; Python
