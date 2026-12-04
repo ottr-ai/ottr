@@ -58,17 +58,19 @@ main checkout from work turns; the operator reset main by hand both times.
   cancels it), the resume still fires on a cancelled target, and the re-judged guard
   then latches and asks. The deferral window writes no latch, and outside a latch
   context the dispatch baselines only what the settle's own verdict accepts
-  ("none", under the same discounts: the board's pinned head and the receipt,
-  never the origin tracking ref). The two latch contexts keep the documented
-  rules: under a hold the row keeps its older base, and a main move off the
-  latched tip is the operator's resolution — the dispatch clears the latch and
-  records the replacement tip as the trusted base (OTTR-1412 send-back 3;
-  re-judging it would re-latch the operator's own resolution). So no dispatch
-  can launder an unadjudicated tip into a trusted baseline, before or after the
-  landing. A tip equal to the merge's integration head stays indistinguishable
-  from the agent-side merge that the landed push receipts; `mergePushPreflight`
-  still refuses any local target past the integration head, so a forged
-  descendant tip cannot ride the push.
+  ("none", under the same discounts: the board's pinned head, the receipt, and
+  the operator's accepted resolution — never the origin tracking ref). The two
+  latch contexts keep the documented rules, and the acceptance lives in project
+  state (OTTR-1412 send-back): when a dispatch or claim clears a latch the live
+  tip moved off, it records the replacement tip in the main-hold kv itself
+  (`resolveMainHold`, a compare-and-write against the standing latch), and
+  every guard — dispatch, claim, and settle — discounts that exact tip, so a
+  second card with the same stale base baselines the operator's tip instead of
+  re-latching it. An unadjudicated tip still cannot reach the row's base, and
+  a tip equal to the merge's integration head stays indistinguishable from the
+  agent-side merge that the landed push receipts; `mergePushPreflight` still
+  refuses any local target past the integration head, so a forged descendant
+  tip cannot ride the push.
 - Before a merge turn starts (at claim time, git reads outside the store claim
   transaction), two holds run in order:
   1. The project latch: the unresolved tip the guard latched lives in the project
@@ -323,7 +325,13 @@ other non-work cards. Only the guarded work turn dispatch writes it from the rec
 tip (skipped while the latch holds the tip), and only the merge settle refreshes it to
 a head the board provably set. The unresolved-violation latch is the project settings
 kv row `main-hold` (tracked state; the cleared state is the JSON null value, so no
-settings row is ever deleted). Park reasons are display text only.
+settings row is ever deleted). The row also holds the operator's accepted resolution
+of a hold (OTTR-1412): JSON `{resolvedTip, prior, at}`, written by
+`resolveMainHold` when a dispatch or claim clears a latch the live tip moved off.
+The shape is not a latch (`getMainHoldTip` and `getMainHold` read it as null), and
+every guard — dispatch, claim, and settle — discounts its exact tip, so the
+acceptance lives in project state rather than on one card's row. A later hold
+overwrites the record with a latch again. Park reasons are display text only.
 
 ## Boundaries and error cases
 
@@ -427,6 +435,10 @@ settings row is ever deleted). Park reasons are display text only.
     while a latch stood) baselines at dispatch: the latch clears, the
     replacement tip becomes the recorded base, and the card settles clean
     without a re-latch (OTTR-1412 send-back 3).
+35. The accepted resolution lives in the main-hold kv: a second card with the
+    same stale base baselines the operator's tip instead of re-latching it,
+    and the row reads as no latch while the resolution stands (OTTR-1412
+    send-back).
 
 
 ## Non-goals

@@ -10331,6 +10331,34 @@ describe("main hold and receipt records", () => {
 		});
 	});
 
+	// OTTR-1412 send-back: the operator's accepted resolution of a hold lives
+	// in the main-hold row, so every card reads it from project state. The row
+	// is no latch while it holds a resolution, and a later hold overwrites it.
+	test("resolveMainHold records the replacement tip and no latch stands", async () => {
+		const store = await open(join(root, "main-resolution-kv"));
+		await store.setMainHoldTip("a".repeat(40), 1);
+		expect(await store.resolveMainHold("b".repeat(40), "c".repeat(40), 2)).toBe(
+			false,
+		);
+		// The compare refused: the latch keeps its own tip, no resolution.
+		expect(await store.getMainHoldTip()).toBe("a".repeat(40));
+		expect(await store.getMainResolution()).toBeNull();
+		expect(await store.resolveMainHold("a".repeat(40), "c".repeat(40), 2)).toBe(
+			true,
+		);
+		// The resolution is not a latch: no hold stands, and the record reads.
+		expect(await store.getMainHoldTip()).toBeNull();
+		expect(await store.getMainHold()).toBeNull();
+		expect(await store.getMainResolution()).toEqual({
+			resolvedTip: "c".repeat(40),
+			at: 2,
+		});
+		// A later hold overwrites the record with a latch again.
+		await store.setMainHoldTip("d".repeat(40), 3);
+		expect(await store.getMainHoldTip()).toBe("d".repeat(40));
+		expect(await store.getMainResolution()).toBeNull();
+	});
+
 	// OTTR-1375 send-back: the acceptance is compare-and-clear — a latch that
 	// moved to another tip refuses the acceptance and keeps its hold untouched.
 	test("acceptMainTip clears only the tip it names", async () => {

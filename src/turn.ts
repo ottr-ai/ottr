@@ -5670,11 +5670,18 @@ export function createTurnLoop(
 							mainHoldReason = mainHeldAsk(tip, pre.branch, hold?.by ?? null);
 							mainHoldBase = pre.mainBase;
 						} else {
-							await store.clearMainHoldIfTip(latched);
+							// OTTR-1412 send-back: main moved off the latched tip before
+							// this claim — the operator resolved the hold. Record the
+							// accepted replacement in the main-hold kv, so the claim's
+							// base compare discounts it like every other guard.
+							await store.resolveMainHold(latched, tip, Date.now());
 						}
 					}
 					if (mainHoldReason === null && pre.mainBase !== null) {
 						const receipt = await store.getMainReceipt().catch(() => null);
+						const resolution = await store
+							.getMainResolution()
+							.catch(() => null);
 						const move = await mainMoveVerdict(
 							ops,
 							e.path,
@@ -5686,6 +5693,7 @@ export function createTurnLoop(
 								await ops
 									.targetSha(e.path, `refs/remotes/origin/${claimBranch}`)
 									.catch(() => null),
+								resolution?.resolvedTip,
 							],
 							receipt,
 						);
@@ -8224,8 +8232,15 @@ export function createTurnLoop(
 				} else {
 					// Send-back: compare-and-clear — a settle that re-latched another
 					// commit first keeps its hold.
-					await store.clearMainHoldIfTip(latched);
-					latchResolved = true;
+					// OTTR-1412 send-back: record the accepted replacement in the
+					// main-hold kv, so every card reads the resolution from project
+					// state; a settle that re-latched another commit first refuses
+					// the record and keeps its hold.
+					latchResolved = await store.resolveMainHold(
+						latched,
+						live,
+						Date.now(),
+					);
 				}
 			}
 			if (live !== null) {
@@ -8244,20 +8259,22 @@ export function createTurnLoop(
 				} else {
 					// OTTR-1412: the row's base records only guard-accepted tips —
 					// the same verdict the settle applies, with the same discounts:
-					// the board's own pinned head and the receipt, never a
-					// worker-rewritable tracking ref. A "card" or "stray" verdict
-					// keeps the older base and rewinds change detection onto it, so
-					// the settle re-judges the move: it resets an on-card tip with
-					// its event line, defers to an open merge's landing, and latches
-					// a tip nothing receipts.
+					// the board's own pinned head, the receipt, and the operator's
+					// accepted resolution of a hold — never a worker-rewritable
+					// tracking ref. A "card" or "stray" verdict keeps the older
+					// base and rewinds change detection onto it, so the settle
+					// re-judges the move: it resets an on-card tip with its event
+					// line, defers to an open merge's landing, and latches a tip
+					// nothing receipts.
 					const receipt = await store.getMainReceipt().catch(() => null);
+					const resolution = await store.getMainResolution().catch(() => null);
 					const move = await mainMoveVerdict(
 						ops,
 						e.path,
 						guardBranch,
 						task.mainBase ?? live,
 						null,
-						[boardPushedHeads.get(name)],
+						[boardPushedHeads.get(name), resolution?.resolvedTip],
 						receipt,
 					);
 					if (move.kind === "none") {
@@ -11465,13 +11482,17 @@ export function createTurnLoop(
 			: st.loc.branch;
 		const base = st.mx.mainBefore;
 		const receipt = await st.store.getMainReceipt().catch(() => null);
+		// OTTR-1412 send-back: the operator's accepted resolution of a hold is
+		// project state every guard discounts — the settle too, so a card whose
+		// turn started before the resolution does not re-latch the accepted tip.
+		const resolution = await st.store.getMainResolution().catch(() => null);
 		const move = await mainMoveVerdict(
 			ops,
 			st.e.path,
 			branch,
 			base,
 			cardBranch,
-			[boardPushedHeads.get(st.name)],
+			[boardPushedHeads.get(st.name), resolution?.resolvedTip],
 			receipt,
 		);
 		if (move.kind === "none") return null;

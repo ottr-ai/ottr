@@ -3868,6 +3868,67 @@ export class ProjectStore {
 		return null;
 	}
 
+	/** OTTR-1412 send-back: the operator's accepted resolution of a main hold —
+	 * the trusted replacement tip main was reset to while a latch stood, kept
+	 * in this row so every card reads it from project state, not from one
+	 * card's dispatch. Null while a latch stands or the row is clear. */
+	async getMainResolution(): Promise<{
+		resolvedTip: string;
+		at: number;
+	} | null> {
+		return this.queue.run(async () => {
+			const row = await this.db
+				.query<{ value: string }, []>(
+					"SELECT value FROM settings WHERE key = 'main-hold'",
+				)
+				.get();
+			if (row === null) return null;
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(row.value);
+			} catch {
+				return null;
+			}
+			if (
+				typeof parsed === "object" &&
+				parsed !== null &&
+				"resolvedTip" in parsed &&
+				typeof parsed.resolvedTip === "string" &&
+				parsed.resolvedTip !== ""
+			) {
+				// Every field is runtime-checked above; the cast only names the row shape.
+				const r = parsed as { resolvedTip: string; at?: unknown };
+				return {
+					resolvedTip: r.resolvedTip,
+					at: typeof r.at === "number" ? r.at : 0,
+				};
+			}
+			return null;
+		});
+	}
+
+	/** OTTR-1412 send-back: the dispatch or claim cleared a latch the live tip
+	 * moved off — the operator resolved the hold by replacing it. Record the
+	 * accepted replacement in the main-hold row (the latch's own kv) so every
+	 * later guard discounts it. Refused when the standing latch no longer names
+	 * exactly `priorTip` — a settle that re-latched another commit first keeps
+	 * its hold, and the caller's acceptance then applies to nothing. */
+	async resolveMainHold(
+		priorTip: string,
+		resolvedTip: string,
+		at: number,
+	): Promise<boolean> {
+		return this.queue.run(async () => {
+			const standing = await this.readMainHoldRow();
+			if (standing?.tip !== priorTip) return false;
+			await this.db.run(
+				"INSERT INTO settings (key, value) VALUES ('main-hold', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+				[JSON.stringify({ resolvedTip, prior: priorTip, at })],
+			);
+			return true;
+		});
+	}
+
 	/** OTTR-1375: the full latch record the asks read. `by` names the card whose
 	 * merge turn the board blames for the move, when it knows one. */
 	async getMainHold(): Promise<{

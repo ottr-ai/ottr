@@ -43960,6 +43960,90 @@ describe("work turn main guard (own project)", () => {
 		expect(await refTip(store.path, "refs/heads/held")).toBe(heldTip);
 	});
 
+	// OTTR-1412 send-back (resolved-hold-relatch, the checker's two-card probe):
+	// the accepted replacement lives in the main-hold kv, so a second card with
+	// the same stale base reads it from project state and baselines the
+	// operator's tip instead of re-latching it.
+	test("a second card over the accepted resolution baselines it instead of relatching", async () => {
+		const { store, run, base } = await guardRepo();
+		// The held tip: a stray an earlier settle latched.
+		run(["checkout", "-q", "-b", "held"]);
+		writeFileSync(join(store.path, "held.txt"), "held\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "held work"]);
+		const heldTip = run(["rev-parse", "held"]);
+		// The operator's replacement: an unrelated trusted tip.
+		run(["checkout", "-q", "main"]);
+		run(["checkout", "-q", "-b", "resolved"]);
+		writeFileSync(join(store.path, "resolved.txt"), "resolved\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "resolved work"]);
+		const resolvedTip = run(["rev-parse", "resolved"]);
+		run(["checkout", "-q", "main"]);
+		await store.setMainHoldTip(heldTip, Date.now());
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const first = await store.createTask("work one");
+		await store.updateTask(first.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+			mainBase: base,
+		});
+		const second = await store.createTask("work two");
+		await store.updateTask(second.id, {
+			stage: "in_progress",
+			branch: "ott/y",
+			worktree: "wt-y",
+			mainBase: base,
+		});
+		const record = baseRecord();
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "answered",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		// The operator replaces the held tip with their own trusted commit.
+		run(["update-ref", "refs/heads/main", resolvedTip]);
+		// The first card clears the latch and records the accepted replacement
+		// in the main-hold kv; its settle tail's schedule dispatches the queued
+		// second card over the same tip, and the explicit run below is its
+		// deterministic path.
+		await loop.runTurn(store.name, first.id);
+		await flushPromises();
+		await loop.runTurn(store.name, second.id);
+		await flushPromises();
+		const one = (await store.getTask(first.id))!;
+		const two = (await store.getTask(second.id))!;
+		expect(await store.getMainHoldTip()).toBeNull();
+		expect(await store.getMainResolution()).toMatchObject({
+			resolvedTip,
+		});
+		expect(one.mainBase).toBe(resolvedTip);
+		expect(one.needsReason).toBeNull();
+		expect(two.mainBase).toBe(resolvedTip);
+		expect(two.needsReason).toBeNull();
+		// Main keeps the operator's tip.
+		expect(await refTip(store.path, "refs/heads/main")).toBe(resolvedTip);
+	});
+
 	test("an in-flight merger's rebase tip discounts concurrent honest work", async () => {
 		const record = baseRecord();
 		const store = await freshStore();
