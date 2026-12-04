@@ -56,15 +56,19 @@ main checkout from work turns; the operator reset main by hand both times.
   requeues the work card, and the released turn's guard re-judges clean against the
   fresh recorded base. When the awaited merge never lands (it fails, or the operator
   cancels it), the resume still fires on a cancelled target, and the re-judged guard
-  then latches and asks. The deferral window writes no latch, and the dispatch
-  baselines only what the settle's own verdict accepts ("none", under the same
-  discounts: the board's pinned head and the receipt, never the origin tracking
-  ref). A "card" or "stray" verdict keeps the row's last accepted base and rewinds
-  change detection onto it, so no dispatch can launder an unadjudicated tip into a
-  trusted baseline, before or after the landing. A tip equal to the merge's
-  integration head stays indistinguishable from the agent-side merge that the
-  landed push receipts; `mergePushPreflight` still refuses any local target past
-  the integration head, so a forged descendant tip cannot ride the push.
+  then latches and asks. The deferral window writes no latch, and outside a latch
+  context the dispatch baselines only what the settle's own verdict accepts
+  ("none", under the same discounts: the board's pinned head and the receipt,
+  never the origin tracking ref). The two latch contexts keep the documented
+  rules: under a hold the row keeps its older base, and a main move off the
+  latched tip is the operator's resolution — the dispatch clears the latch and
+  records the replacement tip as the trusted base (OTTR-1412 send-back 3;
+  re-judging it would re-latch the operator's own resolution). So no dispatch
+  can launder an unadjudicated tip into a trusted baseline, before or after the
+  landing. A tip equal to the merge's integration head stays indistinguishable
+  from the agent-side merge that the landed push receipts; `mergePushPreflight`
+  still refuses any local target past the integration head, so a forged
+  descendant tip cannot ride the push.
 - Before a merge turn starts (at claim time, git reads outside the store claim
   transaction), two holds run in order:
   1. The project latch: the unresolved tip the guard latched lives in the project
@@ -419,6 +423,10 @@ settings row is ever deleted). Park reasons are display text only.
     latch, the wait spent.
 33. A killed run inside the same window defers the same way: the stop park
     carries the deferral ask and the tracked wait, and no latch stands.
+34. The operator's resolution of a hold (main replaced by an unrelated tip
+    while a latch stood) baselines at dispatch: the latch clears, the
+    replacement tip becomes the recorded base, and the card settles clean
+    without a re-latch (OTTR-1412 send-back 3).
 
 
 ## Non-goals

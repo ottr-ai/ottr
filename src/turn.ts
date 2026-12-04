@@ -8205,6 +8205,10 @@ export function createTurnLoop(
 			const live = mx.mainBefore;
 			const latched = live === null ? null : await store.getMainHoldTip();
 			let underHold = false;
+			// OTTR-1412 send-back 3: set when this dispatch cleared a latch the
+			// live tip moved off — the operator resolved the hold, and the
+			// replacement tip is the documented trusted baseline.
+			let latchResolved = false;
 			if (live !== null && latched !== null) {
 				if (
 					latched === live ||
@@ -8221,35 +8225,50 @@ export function createTurnLoop(
 					// Send-back: compare-and-clear — a settle that re-latched another
 					// commit first keeps its hold.
 					await store.clearMainHoldIfTip(latched);
+					latchResolved = true;
 				}
 			}
-			if (live !== null && !underHold) {
-				// OTTR-1412: the row's base records only guard-accepted tips —
-				// the same verdict the settle applies, with the same discounts:
-				// the board's own pinned head and the receipt, never a
-				// worker-rewritable tracking ref. A "card" or "stray" verdict
-				// keeps the older base and rewinds change detection onto it, so
-				// the settle re-judges the move: it resets an on-card tip with
-				// its event line, defers to an open merge's landing, and latches
-				// a tip nothing receipts.
-				const receipt = await store.getMainReceipt().catch(() => null);
-				const move = await mainMoveVerdict(
-					ops,
-					e.path,
-					guardBranch,
-					task.mainBase ?? live,
-					null,
-					[boardPushedHeads.get(name)],
-					receipt,
-				);
-				if (move.kind === "none") {
+			if (live !== null) {
+				if (underHold) {
+					// Under a hold the row keeps its older base.
+				} else if (latchResolved) {
+					// OTTR-1412 send-back 3: this dispatch accepted the operator's
+					// resolution of the hold (main moved off the latched tip), so
+					// the replacement tip is the trusted baseline: record it and
+					// arm change detection at it (docs/specs/
+					// work-turn-main-guard.md, "the latch clears, the base is
+					// recorded, and the guard stays armed"). Re-judging it here
+					// would re-latch the operator's own resolution against the
+					// stale base.
 					await store.updateTask(id, { mainBase: live });
-				} else if (task.mainBase !== null) {
-					// The turn runs over an unadjudicated tip (no latch stands).
-					// Change detection stays on the last accepted base, the
-					// under-hold treatment without a latch: the settle judges
-					// the move from it and resets, defers, or latches.
-					mx.mainBefore = task.mainBase;
+				} else {
+					// OTTR-1412: the row's base records only guard-accepted tips —
+					// the same verdict the settle applies, with the same discounts:
+					// the board's own pinned head and the receipt, never a
+					// worker-rewritable tracking ref. A "card" or "stray" verdict
+					// keeps the older base and rewinds change detection onto it, so
+					// the settle re-judges the move: it resets an on-card tip with
+					// its event line, defers to an open merge's landing, and latches
+					// a tip nothing receipts.
+					const receipt = await store.getMainReceipt().catch(() => null);
+					const move = await mainMoveVerdict(
+						ops,
+						e.path,
+						guardBranch,
+						task.mainBase ?? live,
+						null,
+						[boardPushedHeads.get(name)],
+						receipt,
+					);
+					if (move.kind === "none") {
+						await store.updateTask(id, { mainBase: live });
+					} else if (task.mainBase !== null) {
+						// The turn runs over an unadjudicated tip (no latch stands).
+						// Change detection stays on the last accepted base, the
+						// under-hold treatment without a latch: the settle judges
+						// the move from it and resets, defers, or latches.
+						mx.mainBefore = task.mainBase;
+					}
 				}
 			}
 			mx.mainStartUnderHold = underHold;

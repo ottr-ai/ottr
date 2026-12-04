@@ -43891,6 +43891,75 @@ describe("work turn main guard (own project)", () => {
 		expect(await store.getMainHoldTip()).toBe(stray2Tip);
 	});
 
+	// OTTR-1412 send-back 3 (resolved-hold-relatch): the dispatch that clears a
+	// latch because main moved off it accepted the operator's resolution — the
+	// replacement tip is the documented trusted baseline. Re-judging it against
+	// the stale recorded base re-latched the operator's own resolution.
+	test("the operator's replacement tip baselines at dispatch instead of relatching", async () => {
+		const { store, run, base } = await guardRepo();
+		// The held tip: a stray an earlier settle latched.
+		run(["checkout", "-q", "-b", "held"]);
+		writeFileSync(join(store.path, "held.txt"), "held\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "held work"]);
+		const heldTip = run(["rev-parse", "held"]);
+		// The operator's replacement: another tip, off the held one and off the
+		// recorded base — a commit the operator chose to trust.
+		run(["checkout", "-q", "main"]);
+		run(["checkout", "-q", "-b", "resolved"]);
+		writeFileSync(join(store.path, "resolved.txt"), "resolved\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "resolved work"]);
+		const resolvedTip = run(["rev-parse", "resolved"]);
+		run(["checkout", "-q", "main"]);
+		await store.setMainHoldTip(heldTip, Date.now());
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+			mainBase: base,
+		});
+		const record = baseRecord();
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "answered",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		// The operator replaces the held tip with their own trusted commit.
+		run(["update-ref", "refs/heads/main", resolvedTip]);
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+		// The dispatch accepted the resolution: the latch cleared, the
+		// replacement tip is the recorded base, and the card settled clean.
+		const after = (await store.getTask(task.id))!;
+		expect(await store.getMainHoldTip()).toBeNull();
+		expect(after.mainBase).toBe(resolvedTip);
+		expect(after.needsReason).toBeNull();
+		// Main keeps the operator's tip; the card branch is untouched.
+		expect(await refTip(store.path, "refs/heads/main")).toBe(resolvedTip);
+		expect(await refTip(store.path, "refs/heads/held")).toBe(heldTip);
+	});
+
 	test("an in-flight merger's rebase tip discounts concurrent honest work", async () => {
 		const record = baseRecord();
 		const store = await freshStore();
