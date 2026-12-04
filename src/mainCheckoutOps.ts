@@ -32,6 +32,7 @@ export function mainCheckoutOps(
 		mainHoldTip: (store) => store.getMainHoldTip(),
 		async push(e) {
 			if (e.target === null) return { status: "failed", error: "no target" };
+			let landedTip: string | null = null;
 			const r = await serverMergePush(
 				e.path,
 				e.path,
@@ -39,10 +40,22 @@ export function mainCheckoutOps(
 				"",
 				null,
 				(await e.store.getSettings()).originUrl,
+				false,
+				(tip) => {
+					landedTip = tip;
+				},
 			);
 			if (r.status === "pushed") {
 				const entry = projects.get(e.name);
 				if (entry !== undefined) entry.mainUnpushed = false;
+				// OTTR-1412: this push is the board's own landed push; the exact
+				// tip it published is the receipt the guards accept.
+				if (landedTip !== null)
+					await e.store.recordOperationReceipt(
+						landedTip,
+						e.target.replace(/^origin\//, ""),
+						Date.now(),
+					);
 			}
 			return r;
 		},

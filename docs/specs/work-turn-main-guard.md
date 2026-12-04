@@ -57,12 +57,14 @@ main checkout from work turns; the operator reset main by hand both times.
   fresh recorded base. When the awaited merge never lands (it fails, or the operator
   cancels it), the resume still fires on a cancelled target, and the re-judged guard
   then latches and asks. The deferral window writes no latch, and the dispatch
-  records no tip the guard would not accept: the row's base keeps the last accepted
-  value while a stray tip stands (the settle re-judges from it), so no dispatch can
-  launder the tip into a trusted baseline, before or after the landing. A tip equal
-  to the merge's integration head stays indistinguishable from the agent-side merge
-  that the landed push receipts; `mergePushPreflight` still refuses any local target
-  past the integration head, so a forged descendant tip cannot ride the push.
+  baselines only what the settle's own verdict accepts ("none", under the same
+  discounts: the board's pinned head and the receipt, never the origin tracking
+  ref). A "card" or "stray" verdict keeps the row's last accepted base and rewinds
+  change detection onto it, so no dispatch can launder an unadjudicated tip into a
+  trusted baseline, before or after the landing. A tip equal to the merge's
+  integration head stays indistinguishable from the agent-side merge that the
+  landed push receipts; `mergePushPreflight` still refuses any local target past
+  the integration head, so a forged descendant tip cannot ride the push.
 - Before a merge turn starts (at claim time, git reads outside the store claim
   transaction), two holds run in order:
   1. The project latch: the unresolved tip the guard latched lives in the project
@@ -169,7 +171,10 @@ own merge machinery landed:
   merge agent still merges per its project's AGENTS.md).
 - A landed push reports the exact local tip it published (`serverMergePush`
   fires its `onTargetUpdate` callback on the pushed path and on the
-  landed-before-attempt path, and returns the tip as `result.tip`).
+  landed-before-attempt path, and returns the tip as `result.tip`). The
+  board's other landed pushes record the same receipt (OTTR-1412): the
+  operator's Push to origin route, the supervisor's main-checkout pass push,
+  and the post-release landing record the pinned commit they published.
 - The operator's "Trust this tip" action writes the tip it accepted.
 
 A raw read of `refs/remotes/origin/<branch>` is never the record: the agent can

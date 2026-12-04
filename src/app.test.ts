@@ -16996,6 +16996,12 @@ describe("push-main route (OTTR-531)", () => {
 			);
 			// The hold lifts at once, without waiting for the scheduler tick.
 			expect(s.entry.mainUnpushed).toBe(false);
+			// OTTR-1412: the operator's push is the board's own landed push, so
+			// the exact tip it published is the receipt the guards accept.
+			expect(await s.store.getMainReceipt()).toMatchObject({
+				tip: run(s.dir, "git rev-parse refs/heads/main"),
+				branch: "main",
+			});
 		} finally {
 			s.cleanup();
 		}
@@ -17398,6 +17404,12 @@ describe("push-main on an empty origin (OTTR-605)", () => {
 				"refs/heads/main",
 			);
 			expect(s.entry.mainUnpushed).toBe(false);
+			// OTTR-1412: the operator's push is the board's own landed push, so
+			// the exact tip it published is the receipt the guards accept.
+			expect(await s.store.getMainReceipt()).toMatchObject({
+				tip: run(s.dir, "git rev-parse refs/heads/main"),
+				branch: "main",
+			});
 			// The refreshed view keeps origin/main and clears the advisory.
 			const after = await m.call("/api/projects/p-emptyorigin/settings", {
 				targetBranch: null,

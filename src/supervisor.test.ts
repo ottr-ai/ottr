@@ -8737,6 +8737,27 @@ describe("main checkout pass on real git", () => {
 		await store.close();
 	});
 
+	// OTTR-1412: the supervisor's main-checkout push is the board's own landed
+	// push; the exact tip it published is the receipt the guards accept.
+	test("the pass's push records the published tip as the receipt", async () => {
+		const f = fixture("real-main-receipt");
+		const { store, e, sv } = await boardProject(
+			"real-main-receipt",
+			f.main,
+			f.bare,
+		);
+		const done = await store.createTask("merged card");
+		await store.updateTask(done.id, { stage: "done", mainBase: f.local });
+		await sv.tick();
+		expect(e.mainUnpushed).toBe(false);
+		expect(run(f.bare, "rev-parse", "main")).toBe(f.local);
+		expect(await store.getMainReceipt()).toMatchObject({
+			tip: f.local,
+			branch: "main",
+		});
+		await store.close();
+	});
+
 	test("a diverged main gives the notice and origin does not move", async () => {
 		const f = fixture("real-main-diverged");
 		// Origin moves on its own: a second clone pushes a commit main lacks.

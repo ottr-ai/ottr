@@ -11099,6 +11099,7 @@ export async function createApp(deps: AppDeps) {
 		if (e.gitless) return json({ error: "init a git repository first" }, 409);
 		if (e.target === null || !e.target.startsWith("origin/"))
 			return json({ error: "no resolved target" }, 409);
+		let landedTip: string | null = null;
 		const result = await serverMergePush(
 			e.path,
 			e.path,
@@ -11106,9 +11107,22 @@ export async function createApp(deps: AppDeps) {
 			"",
 			null,
 			(await e.store.getSettings()).originUrl,
+			false,
+			(tip) => {
+				landedTip = tip;
+			},
 		).catch((err) => ({ status: "failed" as const, error: errmsg(err) }));
 		if (result.status === "pushed") {
 			e.mainUnpushed = false;
+			// OTTR-1412: the operator's push is the board's own landed push, so
+			// the exact tip it published is the receipt the guards accept — the
+			// same operation record a merge settle writes.
+			if (landedTip !== null)
+				await e.store.recordOperationReceipt(
+					landedTip,
+					e.target.replace(/^origin\//, ""),
+					Date.now(),
+				);
 			// OTTR-605: the first push (plus the upstream serverMergePush set) turns
 			// the aspirational origin/<branch> into a resolved one; re-read so the
 			// view carries the canonical target and the advisory is gone at once.

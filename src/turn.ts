@@ -4781,6 +4781,14 @@ export function createTurnLoop(
 							await log(`git's full push output:\n${r2.output}`);
 						throw new Error(r2.error);
 					}
+					// OTTR-1412: the landing is the board's own push; the commit it
+					// pins is the receipt the guards accept, so work dispatches
+					// after a release baseline the landed tip without a latch.
+					await store.recordOperationReceipt(
+						r.commitSha,
+						localTargetBranch(target) ?? "",
+						Date.now(),
+					);
 					await log(`post-release changes pushed to ${target}`);
 					return null;
 				}
@@ -8217,37 +8225,31 @@ export function createTurnLoop(
 				}
 			}
 			if (live !== null && !underHold) {
-				// OTTR-1412: the row's base records only guard-accepted tips. A
-				// stray tip — neither the receipt's state, the board's own pinned
-				// head, nor on the card branch — keeps the older base, so the
-				// settle re-judges it: the deferral waits on the open merge's
-				// landing, and a closed window latches. Re-baselining a stray tip
-				// here would launder it at the next dispatch.
+				// OTTR-1412: the row's base records only guard-accepted tips —
+				// the same verdict the settle applies, with the same discounts:
+				// the board's own pinned head and the receipt, never a
+				// worker-rewritable tracking ref. A "card" or "stray" verdict
+				// keeps the older base and rewinds change detection onto it, so
+				// the settle re-judges the move: it resets an on-card tip with
+				// its event line, defers to an open merge's landing, and latches
+				// a tip nothing receipts.
 				const receipt = await store.getMainReceipt().catch(() => null);
-				const move =
-					task.mainBase !== null
-						? await mainMoveVerdict(
-								ops,
-								e.path,
-								guardBranch,
-								task.mainBase,
-								task.branch ?? null,
-								[
-									boardPushedHeads.get(name),
-									await ops
-										.targetSha(e.path, `refs/remotes/origin/${guardBranch}`)
-										.catch(() => null),
-								],
-								receipt,
-							)
-						: null;
-				if (move === null || move.kind !== "stray") {
+				const move = await mainMoveVerdict(
+					ops,
+					e.path,
+					guardBranch,
+					task.mainBase ?? live,
+					null,
+					[boardPushedHeads.get(name)],
+					receipt,
+				);
+				if (move.kind === "none") {
 					await store.updateTask(id, { mainBase: live });
-				} else {
+				} else if (task.mainBase !== null) {
 					// The turn runs over an unadjudicated tip (no latch stands).
 					// Change detection stays on the last accepted base, the
 					// under-hold treatment without a latch: the settle judges
-					// the move from it and defers or latches.
+					// the move from it and resets, defers, or latches.
 					mx.mainBefore = task.mainBase;
 				}
 			}

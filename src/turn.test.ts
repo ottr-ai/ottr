@@ -5755,6 +5755,12 @@ describe("turn release cards", () => {
 			releasedSha: "shaR",
 		});
 		expect(landed!.branchName).toMatch(/^ott\/post-release\//);
+		// OTTR-1412: the landing is the board's own push; its pinned commit is
+		// the receipt the guards accept, so post-release dispatches baseline it.
+		expect(await store.getMainReceipt()).toMatchObject({
+			tip: "shaC",
+			branch: "main",
+		});
 		const log = await logText(store, task.id);
 		expect(log).toContain("post-release changes pushed to origin/main");
 	});
@@ -18927,7 +18933,11 @@ describe("work card check", () => {
 		return await setupWith(record, {
 			holdFollowUps: true,
 			commitsAhead: async () => 1,
-			targetSha: async () => head.sha,
+			// The fixture's head bump models the card's own branch advancing; the
+			// main ref itself stays put (a real re-check flow moves no main ref),
+			// so the dispatch verdict and the settle guard never see a main move.
+			targetSha: async (_p, ref) =>
+				ref === "refs/heads/main" ? "base-main" : head.sha,
 			startRun: checkedRun(record, checks, works),
 			workCheck: () => true,
 			...overrides,
@@ -42276,6 +42286,158 @@ describe("work turn main guard (own project)", () => {
 			branch: "main",
 		});
 		expect(await store.getMainHoldTip()).toBeNull();
+	});
+
+	// OTTR-1412 send-back: the dispatch verdict uses the settle's discounts only —
+	// the board's own pinned head and the receipt, never the origin tracking ref a
+	// worker can rewrite. A tip that only the tracking ref holds keeps the older
+	// base at dispatch, and the settle latches it.
+	test("a tip only the tracking ref holds does not baseline at dispatch and latches", async () => {
+		const { store, run, base } = await guardRepo();
+		run(["checkout", "-q", "-b", "stray"]);
+		writeFileSync(join(store.path, "stray.txt"), "stray\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "stray work"]);
+		const strayTip = run(["rev-parse", "stray"]);
+		run(["checkout", "-q", "main"]);
+		const record = baseRecord();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+		});
+		let moved = false;
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				// The tracking ref claims whatever main holds: worker-rewritable
+				// state between turns. No receipt and no pinned head exist.
+				targetSha: async (_p, ref) =>
+					ref === "refs/heads/main" || ref === "refs/remotes/origin/main"
+						? moved
+							? strayTip
+							: base
+						: null,
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "answered",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+		// The stray move lands between the turns.
+		moved = true;
+		await store.updateTask(task.id, {
+			// The first settle closed the card (the fixture reports integrated);
+			// the queued follow-up runs again in_progress.
+			stage: "in_progress",
+			state: "queued",
+			pendingPrompt: "continue",
+			pendingBy: "supervisor",
+			needsReason: null,
+			queuedAt: Date.now(),
+			resumeAfter: null,
+			resumeWhenDone: null,
+			asked: null,
+		});
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+		// The dispatch kept the older base and armed the guard; the settle
+		// latched the unexplained tip.
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("not on the card branch");
+		expect(after.mainBase).toBe(base);
+		expect(await store.getMainHoldTip()).toBe(strayTip);
+	});
+
+	// OTTR-1412 send-back: a tip on the card branch is not a guard-accepted tip
+	// either — the dispatch never baselines it, and the settle heals it the way
+	// the spec writes: reset back to the recorded base with the event line.
+	test("a tip on the card branch does not baseline at dispatch and the settle resets it", async () => {
+		const { store, run, base } = await guardRepo();
+		run(["checkout", "-q", "-b", "ott/x"]);
+		writeFileSync(join(store.path, "card.txt"), "card work\n");
+		run(["add", "."]);
+		run(["commit", "-q", "-m", "card work"]);
+		const cardTip = run(["rev-parse", "ott/x"]);
+		run(["checkout", "-q", "main"]);
+		const record = baseRecord();
+		const project = fakeProject(store);
+		project.target = "origin/main";
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			branch: "ott/x",
+			worktree: "wt-x",
+		});
+		const loop = holdFollowUps(
+			new Map([[store.name, project]]),
+			fakeOps(record, {
+				...realReads(),
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "answered",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+		// The card's own branch was fast-forwarded onto main between the turns.
+		run(["update-ref", "refs/heads/main", cardTip]);
+		await store.updateTask(task.id, {
+			// The first settle closed the card (the fixture reports integrated);
+			// the queued follow-up runs again in_progress.
+			stage: "in_progress",
+			state: "queued",
+			pendingPrompt: "continue",
+			pendingBy: "supervisor",
+			needsReason: null,
+			queuedAt: Date.now(),
+			resumeAfter: null,
+			resumeWhenDone: null,
+			asked: null,
+		});
+		await loop.runTurn(store.name, task.id);
+		await flushPromises();
+		// The settle reset main back to the recorded base; nothing latched, and
+		// the row never carried the card tip as its base.
+		expect(await refTip(store.path, "refs/heads/main")).toBe(base);
+		expect(await refTip(store.path, "refs/heads/ott/x")).toBe(cardTip);
+		const after = (await store.getTask(task.id))!;
+		expect(after.mainBase).toBe(base);
+		expect(await store.getMainHoldTip()).toBeNull();
+		const log = readFileSync(await store.logPath(task.id), "utf8");
+		expect(log).toContain("reset back to");
 	});
 
 	// OTTR-1375 send-back: a merge settle whose run started before the operator
