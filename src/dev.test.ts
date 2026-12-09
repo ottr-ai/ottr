@@ -1,8 +1,8 @@
 import { afterAll, describe, expect, mock, test } from "bun:test";
-import * as demoData from "../scripts/demo-data.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import * as demoData from "../scripts/demo-data.ts";
 
 // Snapshots before any mock.module (the update-image.test.ts pattern): bun's mock.module
 // replaces the process-wide registry entry for every file that loads later in this process,
