@@ -267,6 +267,75 @@ export function acquireMutationLock(
 }
 
 /**
+ * stat's second field (the comm, in parens) may itself hold spaces and ") ", so the fixed
+ * fields start after the LAST ") ": state (0), ppid (1), pgrp (2).
+ */
+function pgrpFromStat(text) {
+	return Number(text.slice(text.lastIndexOf(") ") + 2).split(" ")[2]);
+}
+
+/**
+ * A pid's process group from `<procRoot>/<pid>/stat`, or null when the stat file cannot be
+ * read: a group that cannot be read is never guessed.
+ */
+function pgrpOf(procRoot, pid) {
+	try {
+		return pgrpFromStat(
+			readFileSync(join(procRoot, String(pid), "stat"), "utf8"),
+		);
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * True when a pid's cmdline (with \0 separators read as spaces) names `sandboxDir`.
+ * Unreadable or empty cmdlines match nothing: a dead or zombie process shows an empty
+ * cmdline, and what cannot be read is spared.
+ */
+function cmdlineNamesSandbox(procRoot, name, sandboxDir) {
+	let cmdline;
+	try {
+		cmdline = readFileSync(join(procRoot, name, "cmdline"), "utf8");
+	} catch {
+		return false;
+	}
+	return cmdline.replaceAll("\0", " ").includes(sandboxDir);
+}
+
+/** One SIGKILL attempt; false when the kill throws. */
+function tryKill(kill, target) {
+	try {
+		kill(target, "SIGKILL");
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The kill targets for one matched pid: the pid alone when it sits in the caller's own
+ * group or when a group cannot be read; the group and the pid for an independent group.
+ */
+function killTargets(pid, pgrp, ownPgrp) {
+	if (pgrp === null || ownPgrp === null || pgrp === ownPgrp) return [pid];
+	return [-pgrp, pid];
+}
+
+/**
+ * Signals one matched pid's targets with SIGKILL. The attempts are independent: a throw in
+ * one must not skip the other. `killed` is true when every attempt succeeded, `failed`
+ * counts the attempts that threw.
+ */
+function killMatch(kill, pid, pgrp, ownPgrp) {
+	let failed = 0;
+	for (const target of killTargets(pid, pgrp, ownPgrp)) {
+		if (!tryKill(kill, target)) failed++;
+	}
+	return { killed: failed === 0, failed };
+}
+
+/**
  * Kills the processes whose command line names `sandboxDir` (the run's Stryker temp parent,
  * e.g. tmpdir()/ott-stryker-<hash>): the bun -e children a timed-out or killed mutant run
  * left behind, reparented to pid 1 and spinning for hours (OTTR-1244). The walk reads
@@ -292,22 +361,9 @@ export function sweepSandboxProcesses(
 ) {
 	let killed = 0;
 	let failed = 0;
-	// stat's second field (the comm, in parens) may itself hold spaces and ") ", so the
-	// fixed fields start after the LAST ") ": state (0), ppid (1), pgrp (2).
-	const pgrpFromStat = (text) =>
-		Number(text.slice(text.lastIndexOf(") ") + 2).split(" ")[2]);
-	const pgrpOf = (pid) => {
-		try {
-			return pgrpFromStat(
-				readFileSync(join(procRoot, String(pid), "stat"), "utf8"),
-			);
-		} catch {
-			return null;
-		}
-	};
 	// The caller's own group. Unknown when its stat cannot be read, and then nothing is
 	// group-killed: every match is signalled by pid only.
-	const ownPgrp = pgrpOf(selfPid);
+	const ownPgrp = pgrpOf(procRoot, selfPid);
 	let pids;
 	try {
 		pids = readdirSync(procRoot).filter((name) => /^\d+$/.test(name));
@@ -315,35 +371,12 @@ export function sweepSandboxProcesses(
 		return { killed, failed }; // no /proc (or an injected empty tree): nothing to sweep
 	}
 	for (const name of pids) {
-		let cmdline;
-		try {
-			cmdline = readFileSync(join(procRoot, name, "cmdline"), "utf8");
-		} catch {
-			continue; // unreadable: spare what cannot be read
-		}
-		if (!cmdline.replaceAll("\0", " ").includes(sandboxDir)) continue;
+		if (!cmdlineNamesSandbox(procRoot, name, sandboxDir)) continue;
 		const pid = Number(name);
 		if (pid === selfPid) continue;
-		const attempt = (target) => {
-			try {
-				kill(target, "SIGKILL");
-				return true;
-			} catch {
-				failed++;
-				return false;
-			}
-		};
-		const pgrp = pgrpOf(pid);
-		if (pgrp === null || ownPgrp === null || pgrp === ownPgrp) {
-			// Own group, or a group that cannot be read: signal the single pid only.
-			if (attempt(pid)) killed++;
-		} else {
-			// The group kill and the pid kill are independent attempts: a throw in one
-			// must not skip the other.
-			const groupOk = attempt(-pgrp);
-			const pidOk = attempt(pid);
-			if (groupOk && pidOk) killed++;
-		}
+		const match = killMatch(kill, pid, pgrpOf(procRoot, pid), ownPgrp);
+		if (match.killed) killed++;
+		failed += match.failed;
 	}
 	return { killed, failed };
 }

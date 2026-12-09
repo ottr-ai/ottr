@@ -9,6 +9,7 @@ const root = join(import.meta.dir, "..");
 const scriptPath = join(root, "scripts/verify-image-age-gate.ts");
 
 const ompLine =
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: literal Dockerfile ARG expansion, not a TS template
 	'RUN bun install -g --ignore-scripts "@oh-my-pi/pi-coding-agent@${OMP_VERSION}" \\';
 const pinLine = "ARG OMP_VERSION=19.1.1";
 const gatedLine = `RUN bun install -g --ignore-scripts --minimum-release-age 604800 "typescript@7.0.2" \\`;
@@ -45,6 +46,7 @@ describe("grepGate waiver", () => {
 
 	test("an appended install target on the waived line loses the waiver", () => {
 		const appended =
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal Dockerfile ARG expansion, not a TS template
 			'RUN bun install -g --ignore-scripts "@oh-my-pi/pi-coding-agent@${OMP_VERSION}" "new-tool@0.1.0" \\';
 		const result = grepGate(
 			`${pinLine}\n${gatedLine}\n${appended}\n`,

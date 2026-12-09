@@ -437,6 +437,31 @@ function proposeValidationError(
 	);
 }
 
+// The propose_task validation per run mode. A sweep verdict record is not a
+// task prompt: no Acceptance section applies, only the prompt shape (the drafts
+// inside are data the operator's apply step files, never automatic cards), so
+// a sweep call checks the prompt's length and its record prefixes. Retro and
+// review run the shared proposal checks.
+function proposeModeValidationError(
+	params: CreateTaskParams,
+	sweepMode: boolean,
+	reviewMode: boolean,
+): string | null {
+	return sweepMode
+		? (promptValidationError(params) ??
+				sweepRecordValidationError(params.prompt))
+		: proposeValidationError(params, reviewMode, retroKnownProjects());
+}
+
+// The propose_task success text per run mode: what becomes of the record.
+function proposeResultText(retroMode: boolean, sweepMode: boolean): string {
+	return retroMode
+		? "Recorded. Ottr files it as a held card when this retro ends."
+		: sweepMode
+			? "Recorded. The run's card lists this verdict, and the operator applies it from the table."
+			: "Recorded. Ottr checks the best findings with a second model when this review ends, and files the ones that pass as cards.";
+}
+
 // create_task's checks before the board call: the prompt's length, the Acceptance
 // section, the optional project's shape and the model. The board's tasks route applies
 // the filing checks (project catalog included) past this tool, so no project list is
@@ -478,6 +503,115 @@ function proposeRefusal(toolCallId: string, retroMode: boolean): string | null {
 		return "Error: propose_task was already called in this retro; only one proposal is allowed.";
 	}
 	return null;
+}
+
+// The propose_task description per run mode. The texts must match src/prompts.ts
+// (PROPOSE_TOOL_DESCRIPTION / REVIEW_PROPOSE_TOOL_DESCRIPTION /
+// SWEEP_PROPOSE_TOOL_DESCRIPTION); the extension loads standalone, so they are
+// inlined here.
+function proposeToolDescription(
+	retroMode: boolean,
+	sweepMode: boolean,
+): string {
+	return retroMode
+		? "Propose ONE improvement task from this retro. Ottr files it as a card when the retro ends: it starts after the user accepts it, or at once when the project starts proposals without asking. prompt: the self-contained task text in this shape. Line 1: one plain sentence that says what changes and where, for example: Add 'summary is one line' to the ready and integrated prompts. No repo notes or meta text on line 1; this line becomes the card title. Then: Why: the evidence with card ids. Change: the exact edit; repo and path notes go here. Check: the acceptance test. Gain: the saving in concrete units. End the prompt with a section headed 'Acceptance' that holds at least one observable check (a command to run or a result to see); the tool refuses a prompt without one. model: optional model for the task. summary: five short strings the board shows next to the prompt, each the same fact as its prompt part: whatChanges: the file or setting and the edit, in one sentence; why: the cause and the evidence, with the card ids; gain: the saving in concrete units; risk: what can break, or \"none found\"; check: how the result is verified. decision: optional; the question the user must answer before this task can start, for example a choice between two designs or a scope call. Leave it out when the task needs no decision. A proposal with a decision always waits for the user."
+		: sweepMode
+			? 'Record ONE verdict for one pinned research card of the inbox sweep; call it once per card, as many times as you need. prompt: the verdict record. The first line must be exactly "Sweep: #<card id> <verdict>" with verdict one of done, partial, none, info. After it, the evidence, then one "--- card draft ---" block per open step when the verdict is partial or none.'
+			: 'Record ONE finding of this review; call it once per finding, as many times as you need. After the review ends, Ottr ranks the findings, checks the best ones with a second model, and files the ones that pass as cards (at most 10, plus confirmed high or critical security findings). prompt: the self-contained finding text (what is wrong, the evidence, the effect, the fix). rank: the finding\'s importance, 1 = most important. security: "critical" or "high" for a confirmed security finding of that severity, else leave it out. End the prompt with a section headed \'Acceptance\' that holds at least one observable check; the tool refuses a prompt without one.';
+}
+
+// The propose_task params per run mode: the retro proposal carries the summary
+// fields and the production check, a sweep verdict carries the bare prompt, and
+// a review finding carries the rank and the security severity.
+function proposeToolParameters(
+	z: ZodBuilder,
+	retroMode: boolean,
+	sweepMode: boolean,
+): unknown {
+	return z.object(
+		retroMode
+			? {
+					prompt: z
+						.string()
+						.describe(
+							"Self-contained task text for the new card, 1-20000 characters",
+						),
+					model: z
+						.string()
+						.optional()
+						.describe(
+							"Model id (provider/model) for the task — never an omp agent type such as sonic, scout or task; omit to use the board default",
+						),
+					project: z
+						.string()
+						.optional()
+						.describe(
+							"Project on the board to file the proposal card in; omit to file in the retro's own project",
+						),
+					whatChanges: z
+						.string()
+						.optional()
+						.describe(
+							"The file or setting and the edit, in one sentence (1-400 characters)",
+						),
+					why: z
+						.string()
+						.optional()
+						.describe(
+							"The cause and the evidence, with the card ids (1-400 characters)",
+						),
+					gain: z
+						.string()
+						.optional()
+						.describe("The saving in concrete units (1-400 characters)"),
+					risk: z
+						.string()
+						.optional()
+						.describe('What can break, or "none found" (1-400 characters)'),
+					check: z
+						.string()
+						.optional()
+						.describe("How the result is verified (1-400 characters)"),
+					decision: z
+						.string()
+						.optional()
+						.describe(
+							"The question the user must answer before the task can start; omit when none (1-400 characters)",
+						),
+					productionCheck: productionCheckParam(z),
+				}
+			: sweepMode
+				? {
+						prompt: z
+							.string()
+							.describe(
+								"The verdict record: the Sweep: first line, the evidence, then one draft block per open step (1-20000 characters)",
+							),
+					}
+				: {
+						prompt: z
+							.string()
+							.describe(
+								"Self-contained finding text: what is wrong, the evidence, the effect, the fix (1-20000 characters)",
+							),
+						model: z
+							.string()
+							.optional()
+							.describe(
+								"Model id (provider/model) for the finding's card — never an omp agent type such as sonic, scout or task; omit to use the board default",
+							),
+						rank: z
+							.number()
+							.optional()
+							.describe("The finding's importance, 1 = most important"),
+						security: z
+							.enum(["critical", "high"])
+							.optional()
+							.describe(
+								"Set only for a confirmed security finding of that severity",
+							),
+					},
+	);
 }
 
 // The tracker pins review session names via env so every review run gets the same board title.
@@ -593,6 +727,19 @@ function requireBoardEnv(tool = "create_task"): { error: string } | BoardEnv {
 	return { base, project, parent, token, runToken };
 }
 
+// The gate-slot and sync-gate routes wall on the run token only (x-run-token,
+// like sandbox_run): a session without OTTR_RUN_TOKEN cannot call them.
+// Returns the ready-to-show error or the board env.
+function requireRunTokenEnv(tool: string): { error: string } | BoardEnv {
+	const env = requireBoardEnv(tool);
+	if ("error" in env) return env;
+	if (env.runToken === "")
+		return {
+			error: `Error: ${tool} is unavailable — this session carries no OTTR_RUN_TOKEN.`,
+		};
+	return env;
+}
+
 // A GitHub `owner/repo`: the trending scout's tools name repos this way.
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
@@ -635,6 +782,25 @@ async function runSyncGateViaBoard(
 		return `Error: sync gate not run (HTTP ${res.status}${why}). Fix the cause or report the blocker.`;
 	}
 	return JSON.stringify(body, null, 2);
+}
+
+// The sync-gate request body: the call's non-blank files when present, plus
+// only the choices the call gives. Only the given choices ride the body: the
+// board applies the defaults.
+function syncGateRequest(
+	params: SyncGateParams,
+): Record<string, string | string[]> {
+	const files = Array.isArray(params.files)
+		? params.files.filter((x) => typeof x === "string" && x.trim() !== "")
+		: [];
+	const request: Record<string, string | string[]> = {
+		...(files.length > 0 ? { files } : {}),
+	};
+	for (const key of ["gate", "ref", "project"] as const) {
+		const value = params[key];
+		if (typeof value === "string") request[key] = value;
+	}
+	return request;
 }
 
 // The gate-slot wire shapes. src/gateSlot.ts holds the board's own copy; the
@@ -770,6 +936,58 @@ function gateSlotStatusText(body: Record<string, unknown>): string {
 		);
 	});
 	return lines.join("\n");
+}
+
+// The release branch: whether the board freed this turn's slot.
+async function gateSlotReleaseText(env: BoardEnv): Promise<string> {
+	const out = await gateSlotFetch(env, "POST", "/api/gate-slot/release", {});
+	if (!out.ok) return out.text;
+	return out.body.freed === true
+		? "gate slot released"
+		: "gate slot not held by this turn";
+}
+
+// The status answer. Blocker [unreachable-tool-route]: the GET view stays on
+// the admin wall, which a turn can never pass — the status rides the same
+// grant-bound POST channel as acquire, queue, and release.
+async function gateSlotStatusReply(env: BoardEnv): Promise<string> {
+	const out = await gateSlotFetch(env, "POST", "/api/gate-slot/status", {});
+	if (!out.ok) return out.text;
+	return gateSlotStatusText(out.body);
+}
+
+// The acquire branch's checked params: the gate class and the clamped budget
+// and long-poll step in milliseconds, or the ready-to-show error text. Junk and
+// non-finite numbers fall back to the defaults; the wait step keeps a one-second
+// floor so a zero wait cannot spin the loop without ever spending the budget.
+type GateSlotAcquireArgs =
+	| { ok: false; text: string }
+	| {
+			ok: true;
+			gateClass: "suite" | "mutation";
+			budgetMs: number;
+			stepMs: number;
+	  };
+
+function gateSlotAcquireArgs(params: GateSlotParams): GateSlotAcquireArgs {
+	const gateClass = params.class;
+	if (gateClass !== "suite" && gateClass !== "mutation")
+		return { ok: false, text: "Error: class must be suite or mutation." };
+	const waitSeconds =
+		typeof params.waitSeconds === "number" &&
+		Number.isFinite(params.waitSeconds)
+			? params.waitSeconds
+			: 600;
+	const budgetSeconds =
+		typeof params.budgetSeconds === "number" &&
+		Number.isFinite(params.budgetSeconds)
+			? params.budgetSeconds
+			: 2400;
+	const stepMs = Math.round(Math.min(Math.max(waitSeconds, 1), 600) * 1000);
+	const budgetMs = Math.round(
+		Math.min(Math.max(budgetSeconds, 0), 7200) * 1000,
+	);
+	return { ok: true, gateClass, budgetMs, stepMs };
 }
 
 async function postVerdict(
@@ -1277,64 +1495,19 @@ export default function (pi: Pi) {
 		loadMode: "essential",
 		approval: "read",
 		async execute(_toolCallId: string, params: GateSlotParams) {
-			const env = requireBoardEnv("gate_slot");
+			const env = requireRunTokenEnv("gate_slot");
 			if ("error" in env) return textResult(env.error);
-			if (env.runToken === "")
-				return textResult(
-					"Error: gate_slot is unavailable — this session carries no OTTR_RUN_TOKEN.",
-				);
 			const action = params.action;
 			if (action !== "acquire" && action !== "release" && action !== "status")
 				return textResult("Error: action must be acquire, release or status.");
-			if (action === "release") {
-				const out = await gateSlotFetch(
-					env,
-					"POST",
-					"/api/gate-slot/release",
-					{},
-				);
-				if (!out.ok) return textResult(out.text);
-				return textResult(
-					out.body.freed === true
-						? "gate slot released"
-						: "gate slot not held by this turn",
-				);
-			}
-			if (action === "status") {
-				// Blocker [unreachable-tool-route]: the GET view stays on the admin
-				// wall, which a turn can never pass — the status rides the same
-				// grant-bound POST channel as acquire, queue, and release.
-				const out = await gateSlotFetch(
-					env,
-					"POST",
-					"/api/gate-slot/status",
-					{},
-				);
-				if (!out.ok) return textResult(out.text);
-				return textResult(gateSlotStatusText(out.body));
-			}
-			const gateClass = params.class;
-			if (gateClass !== "suite" && gateClass !== "mutation")
-				return textResult("Error: class must be suite or mutation.");
-			// Junk and non-finite numbers fall back to the defaults; the wait step
-			// keeps a one-second floor so a zero wait cannot spin the loop without
-			// ever spending the budget.
-			const waitSeconds =
-				typeof params.waitSeconds === "number" &&
-				Number.isFinite(params.waitSeconds)
-					? params.waitSeconds
-					: 600;
-			const budgetSeconds =
-				typeof params.budgetSeconds === "number" &&
-				Number.isFinite(params.budgetSeconds)
-					? params.budgetSeconds
-					: 2400;
-			const stepMs = Math.round(Math.min(Math.max(waitSeconds, 1), 600) * 1000);
-			const budgetMs = Math.round(
-				Math.min(Math.max(budgetSeconds, 0), 7200) * 1000,
-			);
+			if (action === "release")
+				return textResult(await gateSlotReleaseText(env));
+			if (action === "status")
+				return textResult(await gateSlotStatusReply(env));
+			const args = gateSlotAcquireArgs(params);
+			if (!args.ok) return textResult(args.text);
 			return textResult(
-				await gateSlotAcquire(env, gateClass, budgetMs, stepMs),
+				await gateSlotAcquire(env, args.gateClass, args.budgetMs, args.stepMs),
 			);
 		},
 	});
@@ -1345,10 +1518,7 @@ export default function (pi: Pi) {
 	// the best ones with a second model and files the kept ones. Sweep (OTTR_SWEEP=1, OTTR-1259):
 	// one call per pinned research card recording a verdict; nothing files — the run's card
 	// table offers the verdicts to the operator. All run without board env, so they are
-	// local-only. The description texts must match src/prompts.ts
-	// (PROPOSE_TOOL_DESCRIPTION / REVIEW_PROPOSE_TOOL_DESCRIPTION /
-	// SWEEP_PROPOSE_TOOL_DESCRIPTION); the extension loads standalone, so they are
-	// inlined here.
+	// local-only.
 	const retroMode = process.env.OTTR_RETRO === "1";
 	const reviewMode = process.env.OTTR_REVIEW === "1";
 	const sweepMode = process.env.OTTR_SWEEP === "1";
@@ -1356,116 +1526,17 @@ export default function (pi: Pi) {
 		pi.registerTool({
 			name: "propose_task",
 			label: "Propose task",
-			description: retroMode
-				? "Propose ONE improvement task from this retro. Ottr files it as a card when the retro ends: it starts after the user accepts it, or at once when the project starts proposals without asking. prompt: the self-contained task text in this shape. Line 1: one plain sentence that says what changes and where, for example: Add 'summary is one line' to the ready and integrated prompts. No repo notes or meta text on line 1; this line becomes the card title. Then: Why: the evidence with card ids. Change: the exact edit; repo and path notes go here. Check: the acceptance test. Gain: the saving in concrete units. End the prompt with a section headed 'Acceptance' that holds at least one observable check (a command to run or a result to see); the tool refuses a prompt without one. model: optional model for the task. summary: five short strings the board shows next to the prompt, each the same fact as its prompt part: whatChanges: the file or setting and the edit, in one sentence; why: the cause and the evidence, with the card ids; gain: the saving in concrete units; risk: what can break, or \"none found\"; check: how the result is verified. decision: optional; the question the user must answer before this task can start, for example a choice between two designs or a scope call. Leave it out when the task needs no decision. A proposal with a decision always waits for the user."
-				: sweepMode
-					? 'Record ONE verdict for one pinned research card of the inbox sweep; call it once per card, as many times as you need. prompt: the verdict record. The first line must be exactly "Sweep: #<card id> <verdict>" with verdict one of done, partial, none, info. After it, the evidence, then one "--- card draft ---" block per open step when the verdict is partial or none.'
-					: 'Record ONE finding of this review; call it once per finding, as many times as you need. After the review ends, Ottr ranks the findings, checks the best ones with a second model, and files the ones that pass as cards (at most 10, plus confirmed high or critical security findings). prompt: the self-contained finding text (what is wrong, the evidence, the effect, the fix). rank: the finding\'s importance, 1 = most important. security: "critical" or "high" for a confirmed security finding of that severity, else leave it out. End the prompt with a section headed \'Acceptance\' that holds at least one observable check; the tool refuses a prompt without one.',
-			parameters: z.object(
-				retroMode
-					? {
-							prompt: z
-								.string()
-								.describe(
-									"Self-contained task text for the new card, 1-20000 characters",
-								),
-							model: z
-								.string()
-								.optional()
-								.describe(
-									"Model id (provider/model) for the task — never an omp agent type such as sonic, scout or task; omit to use the board default",
-								),
-							project: z
-								.string()
-								.optional()
-								.describe(
-									"Project on the board to file the proposal card in; omit to file in the retro's own project",
-								),
-							whatChanges: z
-								.string()
-								.optional()
-								.describe(
-									"The file or setting and the edit, in one sentence (1-400 characters)",
-								),
-							why: z
-								.string()
-								.optional()
-								.describe(
-									"The cause and the evidence, with the card ids (1-400 characters)",
-								),
-							gain: z
-								.string()
-								.optional()
-								.describe("The saving in concrete units (1-400 characters)"),
-							risk: z
-								.string()
-								.optional()
-								.describe('What can break, or "none found" (1-400 characters)'),
-							check: z
-								.string()
-								.optional()
-								.describe("How the result is verified (1-400 characters)"),
-							decision: z
-								.string()
-								.optional()
-								.describe(
-									"The question the user must answer before the task can start; omit when none (1-400 characters)",
-								),
-							productionCheck: productionCheckParam(z),
-						}
-					: sweepMode
-						? {
-								prompt: z
-									.string()
-									.describe(
-										"The verdict record: the Sweep: first line, the evidence, then one draft block per open step (1-20000 characters)",
-									),
-							}
-						: {
-								prompt: z
-									.string()
-									.describe(
-										"Self-contained finding text: what is wrong, the evidence, the effect, the fix (1-20000 characters)",
-									),
-								model: z
-									.string()
-									.optional()
-									.describe(
-										"Model id (provider/model) for the finding's card — never an omp agent type such as sonic, scout or task; omit to use the board default",
-									),
-								rank: z
-									.number()
-									.optional()
-									.describe("The finding's importance, 1 = most important"),
-								security: z
-									.enum(["critical", "high"])
-									.optional()
-									.describe(
-										"Set only for a confirmed security finding of that severity",
-									),
-							},
-			),
+			description: proposeToolDescription(retroMode, sweepMode),
+			parameters: proposeToolParameters(z, retroMode, sweepMode),
 			loadMode: "essential",
 			approval: "read",
 			async execute(toolCallId: string, params: CreateTaskParams) {
 				const refusal = proposeRefusal(toolCallId, retroMode);
 				if (refusal !== null) return textResult(refusal);
-				// A sweep verdict record is not a task prompt: no Acceptance section
-				// applies, only the prompt shape (the drafts inside are data the
-				// operator's apply step files, never automatic cards).
-				const error = sweepMode
-					? (promptValidationError(params) ??
-						sweepRecordValidationError(params.prompt))
-					: proposeValidationError(params, reviewMode, retroKnownProjects());
+				const error = proposeModeValidationError(params, sweepMode, reviewMode);
 				if (error !== null) return textResult(error);
 				if (retroMode) proposed = true;
-				return textResult(
-					retroMode
-						? "Recorded. Ottr files it as a held card when this retro ends."
-						: sweepMode
-							? "Recorded. The run's card lists this verdict, and the operator applies it from the table."
-							: "Recorded. Ottr checks the best findings with a second model when this review ends, and files the ones that pass as cards.",
-				);
+				return textResult(proposeResultText(retroMode, sweepMode));
 			},
 		});
 	}
@@ -1660,24 +1731,11 @@ export default function (pi: Pi) {
 			loadMode: "essential",
 			approval: "read",
 			async execute(_toolCallId: string, params: SyncGateParams) {
-				const env = requireBoardEnv("sync_gate");
+				const env = requireRunTokenEnv("sync_gate");
 				if ("error" in env) return textResult(env.error);
-				if (env.runToken === "")
-					return textResult(
-						"Error: sync_gate is unavailable — this session carries no OTTR_RUN_TOKEN.",
-					);
-				const files = Array.isArray(params.files)
-					? params.files.filter((x) => typeof x === "string" && x.trim() !== "")
-					: [];
-				// Only the given choices ride the body: the board applies the defaults.
-				const request: Record<string, string | string[]> = {
-					...(files.length > 0 ? { files } : {}),
-				};
-				for (const key of ["gate", "ref", "project"] as const) {
-					const value = params[key];
-					if (typeof value === "string") request[key] = value;
-				}
-				return textResult(await runSyncGateViaBoard(env, request));
+				return textResult(
+					await runSyncGateViaBoard(env, syncGateRequest(params)),
+				);
 			},
 		});
 	}

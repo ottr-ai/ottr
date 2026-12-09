@@ -32,17 +32,14 @@ export const WAIVER = {
 };
 
 const WAIVED_LINE =
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: literal Dockerfile ARG expansion, not a TS template
 	'RUN bun install -g --ignore-scripts "@oh-my-pi/pi-coding-agent@${OMP_VERSION}" \\';
 
-export function grepGate(
-	file: string,
-	now: Date = new Date(),
-): { ok: boolean; output: string } {
-	const lines = file.split("\n").filter((l) => l.includes("bun install -g"));
-	const waiverLive = now.getTime() <= Date.parse(`${WAIVER.until}T23:59:59Z`);
-	const pin = file.match(/^ARG OMP_VERSION=(\S+)$/m)?.[1] ?? null;
-	const pinMatches = pin === WAIVER.pin;
-	const waiverApplies = waiverLive && pinMatches;
+/** Sort install lines into waived (live waiver, exact line) and ungated. */
+function classifyInstallLines(
+	lines: string[],
+	waiverApplies: boolean,
+): { ungated: string[]; waived: number } {
 	const ungated: string[] = [];
 	let waived = 0;
 	for (const line of lines) {
@@ -53,21 +50,59 @@ export function grepGate(
 		}
 		ungated.push(line);
 	}
-	if (lines.length === 0 || ungated.length > 0) {
-		let output = `FAIL: ${ungated.length} of ${lines.length} 'bun install -g' lines lack ${AGE_FLAG}`;
-		if (!waiverLive && pinMatches && lines.some((l) => l === WAIVED_LINE))
-			output += ` (the ${WAIVER.pin} waiver expired ${WAIVER.until}; restore ${AGE_FLAG})`;
-		for (const l of ungated) output += `\n  ${l.trim()}`;
-		return { ok: false, output };
-	}
+	return { ungated, waived };
+}
+
+/** Suffix naming the expired waiver, shown only when its line is present. */
+function expiredWaiverHint(
+	lines: string[],
+	waiverLive: boolean,
+	pinMatches: boolean,
+): string {
+	if (!waiverLive && pinMatches && lines.some((l) => l === WAIVED_LINE))
+		return ` (the ${WAIVER.pin} waiver expired ${WAIVER.until}; restore ${AGE_FLAG})`;
+	return "";
+}
+
+/** FAIL text: count line, expired-waiver hint, each offending line. */
+function failOutput(
+	lines: string[],
+	ungated: string[],
+	waiverLive: boolean,
+	pinMatches: boolean,
+): string {
+	let output = `FAIL: ${ungated.length} of ${lines.length} 'bun install -g' lines lack ${AGE_FLAG}`;
+	output += expiredWaiverHint(lines, waiverLive, pinMatches);
+	for (const l of ungated) output += `\n  ${l.trim()}`;
+	return output;
+}
+
+/** OK text: count line plus the waiver note when lines were waived. */
+function successOutput(lineCount: number, waived: number): string {
 	const note =
 		waived > 0
 			? ` (${waived} line(s) under the omp ${WAIVER.pin} waiver expiring ${WAIVER.until})`
 			: "";
-	return {
-		ok: true,
-		output: `age-gate: ok (${lines.length} 'bun install -g' lines all carry ${AGE_FLAG})${note}`,
-	};
+	return `age-gate: ok (${lineCount} 'bun install -g' lines all carry ${AGE_FLAG})${note}`;
+}
+
+export function grepGate(
+	file: string,
+	now: Date = new Date(),
+): { ok: boolean; output: string } {
+	const lines = file.split("\n").filter((l) => l.includes("bun install -g"));
+	const waiverLive = now.getTime() <= Date.parse(`${WAIVER.until}T23:59:59Z`);
+	const pin = file.match(/^ARG OMP_VERSION=(\S+)$/m)?.[1] ?? null;
+	const pinMatches = pin === WAIVER.pin;
+	const waiverApplies = waiverLive && pinMatches;
+	const { ungated, waived } = classifyInstallLines(lines, waiverApplies);
+	if (lines.length === 0 || ungated.length > 0) {
+		return {
+			ok: false,
+			output: failOutput(lines, ungated, waiverLive, pinMatches),
+		};
+	}
+	return { ok: true, output: successOutput(lines.length, waived) };
 }
 
 function main(): number {
