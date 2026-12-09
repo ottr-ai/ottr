@@ -3,6 +3,7 @@ import type { Stats } from "node:fs";
 import fc from "fast-check";
 import {
 	createDevNullGuard,
+	devNullGuard,
 	DEV_NULL_RDEV,
 	type DevNullGuard,
 	type DevNullGuardOps,
@@ -75,6 +76,18 @@ const GIT_STDERR_HEAD =
 	"fatal: not a git repository (or any of the parent directories): .git";
 
 describe("probeDevNull via check", () => {
+	test("the production singleton reports healthy on every platform", () => {
+		// Windows: the singleton must skip the probe (the path can never be the
+		// char device), so this fails before the fix with broken=true. Linux CI:
+		// the real /dev/null holds and the fresh guard posts nothing.
+		const r = devNullGuard.check();
+		expect(r.broken).toBe(false);
+		expect(r.repaired).toBe(false);
+		expect(r.keptAs).toBeNull();
+		expect(r.notice).toBeNull();
+		expect(r.first).toBe(false);
+	});
+
 	test("a healthy device is not broken and posts nothing", () => {
 		const { guard } = statefulGuard(
 			new Map([["/dev/null", { kind: "char", rdev: DEV_NULL_RDEV }]]),

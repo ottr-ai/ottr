@@ -349,5 +349,21 @@ export function createDevNullGuard(
 }
 
 /** The container's real guard: every hook (turn start, check start, health
- * probes) shares this one instance, so one incident records one notice. */
-export const devNullGuard = createDevNullGuard();
+ * probes) shares this one instance, so one incident records one notice.
+ * On the native Windows board the probe must not run at all: /dev/null
+ * resolves against the drive root and can never be the char device 1:3, so
+ * every turn would fail closed (2026-12-09 incident, nine stuck cards). */
+export const devNullGuard: DevNullGuard =
+	process.platform === "win32"
+		? {
+				check: () => ({
+					broken: false,
+					repaired: false,
+					keptAs: null,
+					notice: null,
+					first: false,
+				}),
+				notices: () => [],
+				entries: () => [],
+			}
+		: createDevNullGuard();
