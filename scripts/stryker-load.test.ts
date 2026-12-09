@@ -247,11 +247,14 @@ test("isStrykerRun matches Stryker's own entry scripts only", () => {
 
 test("isStrykerTestRun reads the worker env Stryker gives its bun test children", () => {
 	// core's child-process-proxy forks every runner worker with this env set to
-	// the worker id; the bun runner's `bun test` children inherit it.
+	// the worker id; the bun runner's `bun test` children inherit it. Both
+	// states ride the env argument, so the assertions hold inside a Stryker
+	// run (where the ambient env carries a worker id) and outside it: no
+	// assertion reads the parent process's env.
 	expect(isStrykerTestRun({ STRYKER_MUTATOR_WORKER: "3" })).toBe(true);
 	expect(isStrykerTestRun({})).toBe(false);
-	// This suite runs outside Stryker, so the ambient env carries no worker id.
-	expect(isStrykerTestRun()).toBe(false);
+	// An explicitly absent or deleted key reads false, like an unset child env.
+	expect(isStrykerTestRun({ STRYKER_MUTATOR_WORKER: undefined })).toBe(false);
 });
 
 // The delta gate's regression (OTTR-366): the config modules took the mutation lock at
