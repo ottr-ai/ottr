@@ -1,9 +1,15 @@
-# Overlay for every task run (`--config extension/run.yml`): omp moves a bash command
-# that runs longer than bash.autoBackground.thresholdMs (60 s) into a background job
-# and tells the agent the result arrives on its own. A one-shot run (`-p`) exits when
-# the agent's reply ends, so nothing is left to deliver that result. Long commands
-# must stay in the foreground; an agent can still background a job on purpose
-# (`async: true`).
+# Overlay for every task run (`--config extension/run.yml`): a one-shot run (`-p`) exits
+# when the agent's reply ends, so nothing is left to deliver a backgrounded command's
+# result. Long commands must stay in the foreground.
+# The pinned omp 19.1.1: `bash.autoBackground.enabled: false` stops the 60 s
+# auto-background; an agent can still background a job on purpose (`async: true`).
+# omp 19.4.10 removed `bash.autoBackground.*` (an unknown overlay key is ignored there,
+# never rejected) and gates its 60 s timed promotion on `async.printWake`, whose default
+# flipped to true: print mode would then keep running after the reply to wake on job
+# results. `async.printWake` exists in 19.1.1 too (default false), so the explicit false
+# is a no-op on the pin and keeps print mode single-shot on 19.4.10+.
 bash:
   autoBackground:
     enabled: false
+async:
+  printWake: false

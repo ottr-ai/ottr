@@ -599,6 +599,25 @@ describe("buildOmpArgs", () => {
 		expect(existsSync(NO_DISCOVERY_CONFIG)).toBe(true);
 	});
 
+	test("run.yml keeps print mode single-shot on the pinned omp and on omp 19.4.10+", () => {
+		// A missing file makes every task run die at omp startup, so pin its presence too.
+		const path = join(dirname(NO_DISCOVERY_CONFIG), "run.yml");
+		expect(existsSync(path)).toBe(true);
+		const overlay = Bun.YAML.parse(readFileSync(path, "utf8")) as {
+			bash?: { autoBackground?: { enabled?: unknown } };
+			async?: { printWake?: unknown };
+		};
+		// The pin (19.1.1): without it omp auto-backgrounds a command past 60 s and a
+		// one-shot run exits before the result arrives (runner.ts rides this overlay
+		// next to the extension).
+		expect(overlay.bash?.autoBackground?.enabled).toBe(false);
+		// omp 19.4.10 removed bash.autoBackground.* and flipped async.printWake's
+		// default to true, so print mode would keep running after the reply to wake
+		// on job results. The key exists in 19.1.1 too (default false), so the
+		// explicit false is a no-op there.
+		expect(overlay.async?.printWake).toBe(false);
+	});
+
 	test("configOverlayPaths lists --config values in order, a dangling flag stays empty", () => {
 		expect(
 			configOverlayPaths(["omp", "--config", "/a.yml", "--config", "/b.yml"]),
