@@ -141,11 +141,23 @@ The edit changes the current and requested roles and the chains that GET represe
 - A test: a snapshot whose bytes differ from the parent commit's config blob is refused with 409, the answer's values come from the parent commit, and no write reaches GitHub; a missing blob is refused with 409 without values.
 - A test: a loaded commit that is not the branch head — a base that sits ahead of the head — is refused with 409 and no write reaches GitHub (no git trees, commits, or ref update).
 - Screenshots of the section at desktop width and at phone width.
+- A test: a boot with a role that names an unlisted model posts exactly one notice naming the role, the configured name and the closest available model; resolvable roles post none (OTTR-1432).
+- A test: a successful save recomputes the notices, an unavailable resolver posts one could-not-run notice, and a board with no configured roles posts nothing (OTTR-1432).
 - `bun run check` and `bun test` pass.
+
+## Stale model notice (OTTR-1432)
+
+At server boot and after each model-roles save, the board validates every configured role against the model list the dispatch layer resolves (`omp models --json`, the same catalog this editor's save validation reads through the `deps.models` seam, `src/models.ts` `modelList`). A role whose selector the catalog cannot resolve — by the value rule above: an exact selector, or `<selector>:<level>` with a listed base — posts one board notice. The notice names the role, the configured selector, and the closest available model: a same-provider model wins, then the smallest edit distance, then catalog order (`src/models.ts` `closestSelector`, `unresolvedRoleNotices`).
+
+- The notice is advisory only: dispatch behavior does not change and no setting is rewritten. A save that names an unlisted model still fails validation as before.
+- The notice list recomputes on each boot and on each successful save, and the new list replaces the old one, so a fixed role stops warning by itself.
+- When the catalog lists no models (omp missing or failed) and roles are configured, the board posts one notice that the check could not run, and no per-role notices. A board with no configured roles posts nothing.
 
 ## Non-goals
 
 - Other `config.yml` keys, and edits of a local `config.yml` copy.
+- A stale-model notice for fallback chains: only role values are checked (OTTR-1432).
+- A per-project model check: roles are board-wide, and per-project model overrides and the model picker UI stay out of the notice's scope (OTTR-1432).
 - A board-side git clone of the data repo: Alate reads it, and the GitHub API writes it.
 - Git-ness of a folder source known before the first save: the GET cannot see it, so the editor locks only after a save learns the folder is plain (the PUT answers `commit` "").
 - A read-only mount known before a save: Alate's `/health` carries no writability field, and no route can probe the write without side effects (a probe PUT commits on a git folder and writes bytes on a plain one), so the editor learns the mount from the failed save.

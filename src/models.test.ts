@@ -3,7 +3,13 @@ import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { splitLevel } from "./levels.ts";
-import { cardModelError, modelFallbacks, modelRoles } from "./models.ts";
+import {
+	cardModelError,
+	closestSelector,
+	modelFallbacks,
+	modelRoles,
+	unresolvedRoleNotices,
+} from "./models.ts";
 import fc from "./test/properties.ts";
 
 const dir = join(tmpdir(), `ottr-modelroles-${process.pid}`);
@@ -244,5 +250,133 @@ describe("default config path", () => {
 			if (savedPin === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = savedPin;
 		}
+	});
+});
+
+const CATALOG = [
+	"zai/glm-5.3-flash",
+	"anthropic/claude-opus-5-5",
+	"openai-codex/gpt-6.1-sol",
+];
+const opts = (selectors: string[]) =>
+	selectors.map((selector) => ({
+		id: selector,
+		selector,
+		name: selector,
+		contextWindow: null,
+	}));
+
+describe("closestSelector (OTTR-1432)", () => {
+	test("returns null on an empty catalog", () => {
+		expect(closestSelector("zai/glm-5.3", [])).toBeNull();
+	});
+
+	test("prefers a same-provider model over a shorter distance elsewhere", () => {
+		expect(closestSelector("openai-codex/gpt-6.2-sol", CATALOG)).toBe(
+			"openai-codex/gpt-6.1-sol",
+		);
+	});
+
+	test("ignores the configured thinking level", () => {
+		expect(closestSelector("zai/glm-5.3-flash:max", CATALOG)).toBe(
+			"zai/glm-5.3-flash",
+		);
+	});
+
+	test("falls back to the closest across providers when no provider matches", () => {
+		expect(closestSelector("qwen/qwq-x", ["aaa/x", "bbb/xy"])).toBe("aaa/x");
+	});
+
+	test("catalog order breaks distance ties", () => {
+		expect(closestSelector("zai/aaaa", ["zai/aaab", "zai/aaac"])).toBe(
+			"zai/aaab",
+		);
+	});
+});
+
+describe("unresolvedRoleNotices (OTTR-1432)", () => {
+	test("an exact selector and a listed base with a level resolve", () => {
+		expect(
+			unresolvedRoleNotices(
+				{ default: "zai/glm-5.3-flash", slow: "anthropic/claude-opus-5-5:max" },
+				opts(CATALOG),
+			),
+		).toEqual([]);
+	});
+
+	test("one line per unresolved role, naming the role, the configured name and the closest", () => {
+		expect(
+			unresolvedRoleNotices(
+				{
+					critic: "openai-codex/gpt-6.2-sol:max",
+					default: "zai/glm-5.3-flash",
+				},
+				opts(CATALOG),
+			),
+		).toEqual([
+			"Model role critic is set to openai-codex/gpt-6.2-sol:max, which the model catalog does not list; the closest available model is openai-codex/gpt-6.1-sol. Runs on the role fail until it names a listed model (Settings → Model roles).",
+		]);
+	});
+
+	test("a provider-less configured value still warns", () => {
+		const lines = unresolvedRoleNotices(
+			{ critic: "gpt-6.2-sol" },
+			opts(CATALOG),
+		);
+		expect(lines).toHaveLength(1);
+		expect(lines[0]).toContain("Model role critic is set to gpt-6.2-sol");
+	});
+
+	// Property: the notices follow the editor's resolution rule exactly — a role that
+	// resolves (an exact selector, or a level on a listed base) never warns, every other
+	// role warns once, and each line names its role and its configured selector.
+	test("property: notices match the editor's resolution rule", () => {
+		const roles = fc.constantFrom("critic", "default", "smol");
+		const selectors = fc.constantFrom(
+			"zai/glm-5.3-flash",
+			"zai/glm-5.3-flash:high",
+			"zai/nope",
+			"anthropic/claude-opus-5-5",
+			"anthropic/claude-opus-5-5:low",
+			"openai-codex/gpt-6.1-sol:xhigh",
+			"nope",
+		);
+		fc.assert(
+			fc.property(
+				fc.dictionary(roles, selectors),
+				(input: Record<string, string>) => {
+					const lines = unresolvedRoleNotices(input, opts(CATALOG));
+					const expected = Object.entries(input).filter(([, selector]) => {
+						const [base, level] = splitLevel(selector);
+						return (
+							!CATALOG.includes(selector) &&
+							!(level !== "" && CATALOG.includes(base))
+						);
+					});
+					expect(lines).toHaveLength(expected.length);
+					for (const [role, selector] of expected) {
+						const line = lines.find((l) =>
+							l.startsWith(`Model role ${role} is set to `),
+						);
+						expect(line).toBeDefined();
+						expect(line).toContain(selector);
+					}
+				},
+			),
+		);
+	});
+
+	test("property: closestSelector stays inside the catalog", () => {
+		fc.assert(
+			fc.property(
+				fc.array(fc.constantFrom(...CATALOG), { maxLength: 5 }),
+				fc.constantFrom(...CATALOG, "openai-codex/gpt-6.2-sol:max", "zzz"),
+				(catalog: string[], configured: string) => {
+					const closest = closestSelector(configured, catalog);
+					if (catalog.length === 0) expect(closest).toBeNull();
+					else expect(catalog).toContain(closest as string);
+				},
+			),
+		);
 	});
 });

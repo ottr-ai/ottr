@@ -230,6 +230,7 @@ import {
 	modelFallbacks,
 	modelList,
 	modelRoles,
+	unresolvedRoleNotices,
 } from "./models.ts";
 import {
 	ALERT_CLASSES,
@@ -7293,6 +7294,40 @@ export async function createApp(deps: AppDeps) {
 		};
 	}
 
+	// OTTR-1432: the configured model roles checked against the dispatch model list
+	// (`omp models --json`, the same catalog the model-roles editor and the work check
+	// resolve against). Advisory only: a role the catalog cannot resolve gets one notice
+	// naming the role, the configured selector and the closest available model; no
+	// dispatch behavior changes and no setting is rewritten. The list is recomputed at
+	// boot (server.ts) and after each model-roles save, and held until the next run
+	// replaces it, so a fixed role stops warning by itself.
+	const modelRoleCheckUnavailable =
+		"The model role check could not run: no models are listed (omp models answered none), so the configured roles are unchecked.";
+	let modelRoleNoticeLines: string[] = [];
+	async function validateModelRolesNotice(
+		roles?: Readonly<Record<string, string>>,
+	): Promise<void> {
+		let lines: string[] = [];
+		const current = roles ?? modelRoles();
+		if (Object.keys(current).length > 0) {
+			let catalog: ModelOption[];
+			try {
+				catalog = await (deps.models ?? modelList)();
+			} catch (err) {
+				console.log(`[model-roles] the model list failed: ${errmsg(err)}`);
+				catalog = [];
+			}
+			lines =
+				catalog.length === 0
+					? [modelRoleCheckUnavailable]
+					: unresolvedRoleNotices(current, catalog);
+		}
+		if (modelRoleNoticeLines.join("\n") !== lines.join("\n")) {
+			modelRoleNoticeLines = lines;
+			publishSoon();
+		}
+	}
+
 	/** One state frame, chunked: the card loop yields to the loop (OTTR-866). The small
 	 * views stay one step after the cards. Returns the object and the tasks array's
 	 * JSON as chunk buffers (without brackets) so the cached state bytes can splice
@@ -7430,6 +7465,9 @@ export async function createApp(deps: AppDeps) {
 				// OTTR-1365: the main checkout guard's findings and repairs; deduped and
 				// expiring in the supervisor.
 				...(deps.mainCheckoutNotices?.() ?? []),
+				// OTTR-1432: the model-role stale-model notices; recomputed at boot and
+				// after each roles save, held until the next run replaces them.
+				...modelRoleNoticeLines,
 				// OTTR-1366: one line per supervisor host-fault finding. The server's own
 				// /dev/null finding is left out: the guard's notice line above names it.
 				...hostFaults
@@ -17566,6 +17604,9 @@ export async function createApp(deps: AppDeps) {
 		// No refresh here: alate imported the new file inside its PUT. `base`
 		// stays null — a path source reports importedSha "" forever, so a
 		// commit as base would 409 every later save.
+		// OTTR-1432: revalidate the saved roles against the catalog, so a stale
+		// notice clears at once and an unresolved saved role names itself.
+		await validateModelRolesNotice(readRoles(content));
 		return json({
 			commit: w.body.commit,
 			base: null,
@@ -17627,6 +17668,9 @@ export async function createApp(deps: AppDeps) {
 		// The answer describes the commit this save created, never the imported head:
 		// a commit that lands on main after ours must reach the user as a conflict
 		// on the next save, not as roles and a base that this save never wrote.
+		// OTTR-1432: revalidate the saved roles against the catalog, so a stale
+		// notice clears at once and an unresolved saved role names itself.
+		await validateModelRolesNotice(readRoles(content));
 		return json({
 			commit: sha,
 			base: sha,
@@ -19170,6 +19214,11 @@ export async function createApp(deps: AppDeps) {
 				console.error(`omp usage warmup failed: ${errmsg(err)}`),
 			);
 		},
+		// OTTR-1432: the boot validation of the configured model roles against the
+		// dispatch model list; server.ts calls it once at boot. Tests await the same
+		// call, so the notice is deterministic.
+		modelRolesValidateTick: () =>
+			backgroundTick("model roles check", () => validateModelRolesNotice()),
 		// Only for tests: age the report cache past its 30 s TTL, so a test can watch a
 		// stale report serve with refreshing:true while the next scan runs.
 		ompStatsAgeCache: (): void => {

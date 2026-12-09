@@ -8744,6 +8744,48 @@ cycleOrder:
 				expect(again.status).toBe(200);
 			});
 
+			test("a successful save recomputes the model-role notices (OTTR-1432)", async () => {
+				reset();
+				// Seed a stale-role notice through the boot call (a temp agent dir whose
+				// config names a model the catalog lacks), then prove the save recomputes
+				// from the saved roles and clears the notice.
+				const agent = mkdtempSync(join(tmpdir(), "ottr-notice-agent"));
+				writeFileSync(
+					join(agent, "config.yml"),
+					"modelRoles:\n  critic: openai-codex/gpt-6.2-sol:max\n",
+				);
+				const saved = process.env.PI_CODING_AGENT_DIR;
+				process.env.PI_CODING_AGENT_DIR = agent;
+				try {
+					await m.app.modelRolesValidateTick();
+					const before = (await (await m.call("/api/state")).json()) as {
+						warnings: string[];
+					};
+					expect(
+						before.warnings.filter((w) => w.startsWith("Model role")),
+					).toHaveLength(1);
+					const res = await m.call("/api/model-roles", {
+						base: BASE,
+						hash: sha(ORIGINAL),
+						roles: {
+							default: "anthropic/claude-opus-5-5:high",
+							slow: "anthropic/claude-opus-5-5:medium",
+						},
+					});
+					expect(res.status).toBe(200);
+					const state = (await (await m.call("/api/state")).json()) as {
+						warnings: string[];
+					};
+					expect(
+						state.warnings.filter((w) => w.startsWith("Model role")),
+					).toEqual([]);
+				} finally {
+					if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+					else process.env.PI_CODING_AGENT_DIR = saved;
+					rmSync(agent, { recursive: true, force: true });
+				}
+			});
+
 			test("a commit that lands on main right after the save does not leak into the save's answer", async () => {
 				reset();
 				const theirs = ORIGINAL.replace(
@@ -32098,6 +32140,110 @@ describe("host faults (OTTR-1366)", () => {
 	});
 });
 
+/** A temp agent dir as PI_CODING_AGENT_DIR for the body's duration; the dir goes away after. */
+function withAgentDir(
+	body: (dir: string) => Promise<void> | void,
+): Promise<void> | void {
+	const dir = mkdtempSync(join(tmpdir(), "ottr-warn-agent"));
+	const saved = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	const restore = () => {
+		if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = saved;
+		rmSync(dir, { recursive: true, force: true });
+	};
+	return Promise.resolve(body(dir)).finally(restore);
+}
+
+describe(
+	"model role notices (OTTR-1432)",
+	await (async () => {
+		const model = (selector: string) => ({
+			id: selector,
+			selector,
+			name: selector,
+			contextWindow: null,
+		});
+		const CATALOG = [
+			"zai/glm-5.3-flash",
+			"anthropic/claude-opus-5-5",
+			"zai/glm-5.3",
+			"openai-codex/gpt-6.1-sol",
+			"typesafe/jev-preview",
+		];
+		const CRITIC_NOTICE =
+			"Model role critic is set to openai-codex/gpt-6.2-sol:max, which the model catalog does not list; the closest available model is openai-codex/gpt-6.1-sol. Runs on the role fail until it names a listed model (Settings → Model roles).";
+		const UNAVAILABLE =
+			"The model role check could not run: no models are listed (omp models answered none), so the configured roles are unchecked.";
+		const m = await mount({
+			projects,
+			models: async () => CATALOG.map(model),
+		});
+		// A second mount whose resolver answers no models: the could-not-run case.
+		const m2 = await mount({
+			projects,
+			models: async () => [],
+		});
+		const roleNotices = async (which: typeof m) => {
+			const state = (await (await which.call("/api/state")).json()) as {
+				warnings: string[];
+			};
+			return state.warnings.filter((w) => w.startsWith("Model role"));
+		};
+		return () => {
+			test("a boot with an unresolved role posts exactly one notice naming the role, the configured name and the closest", async () =>
+				withAgentDir(async (dir) => {
+					writeFileSync(
+						join(dir, "config.yml"),
+						"modelRoles:\n  critic: openai-codex/gpt-6.2-sol:max\n  default: zai/glm-5.3-flash\n",
+					);
+					await m.app.modelRolesValidateTick();
+					expect(await roleNotices(m)).toEqual([CRITIC_NOTICE]);
+				}));
+
+			test("a boot with resolvable roles posts no notice and replaces a previous one", async () =>
+				withAgentDir(async (dir) => {
+					writeFileSync(
+						join(dir, "config.yml"),
+						"modelRoles:\n  default: zai/glm-5.3-flash:max\n  slow: anthropic/claude-opus-5-5\n",
+					);
+					await m.app.modelRolesValidateTick();
+					expect(await roleNotices(m)).toEqual([]);
+				}));
+
+			test("a boot with no configured roles posts no notice", async () =>
+				withAgentDir(async (dir) => {
+					writeFileSync(join(dir, "config.yml"), "modelRoles: {}\n");
+					await m.app.modelRolesValidateTick();
+					const state = (await (await m.call("/api/state")).json()) as {
+						warnings: string[];
+					};
+					expect(
+						state.warnings.filter(
+							(w) => w.startsWith("Model role") || w.includes("could not run"),
+						),
+					).toEqual([]);
+				}));
+
+			test("an unavailable resolver posts one could-not-run notice and no per-role notices", async () =>
+				withAgentDir(async (dir) => {
+					writeFileSync(
+						join(dir, "config.yml"),
+						"modelRoles:\n  critic: openai-codex/gpt-6.2-sol:max\n",
+					);
+					await m2.app.modelRolesValidateTick();
+					const state = (await (await m2.call("/api/state")).json()) as {
+						warnings: string[];
+					};
+					expect(state.warnings).toContain(UNAVAILABLE);
+					expect(
+						state.warnings.filter((w) => w.startsWith("Model role")),
+					).toEqual([]);
+				}));
+		};
+	})(),
+);
+
 describe("board warnings", () => {
 	// omp's auth_credentials as a seeded sign-in writes it (src/login.test.ts builds the same).
 	const SCHEMA = `CREATE TABLE IF NOT EXISTS auth_credentials (id INTEGER PRIMARY KEY,
@@ -32116,20 +32262,6 @@ describe("board warnings", () => {
 		for (const [provider, cause] of list) add.run(provider, cause);
 		add.finalize(); // an unfinalized statement keeps the file open on Windows
 		db.close();
-	}
-
-	function withAgentDir(
-		body: (dir: string) => Promise<void> | void,
-	): Promise<void> | void {
-		const dir = mkdtempSync(join(tmpdir(), "ottr-warn-agent"));
-		const saved = process.env.PI_CODING_AGENT_DIR;
-		process.env.PI_CODING_AGENT_DIR = dir;
-		const restore = () => {
-			if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
-			else process.env.PI_CODING_AGENT_DIR = saved;
-			rmSync(dir, { recursive: true, force: true });
-		};
-		return Promise.resolve(body(dir)).finally(restore);
 	}
 
 	const UNSEEDED =

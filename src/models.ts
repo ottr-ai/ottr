@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveAgentLayer } from "./layers.ts";
+import { splitLevel } from "./levels.ts";
 import { agentDir, boardOmpEnv, boardOmpHome } from "./login.ts";
 import { selectorError } from "./modelRoles.ts";
 
@@ -167,4 +168,82 @@ export function cardModelError(
 	return why === null
 		? null
 		: `model ${selector}: ${why}. Omit model to use the board default, or pick provider/model from the New task model list`;
+}
+
+/** The selector text before `/`, lowercase; "" when there is no provider part. */
+function providerOf(selector: string): string {
+	const i = selector.indexOf("/");
+	return i > 0 ? selector.slice(0, i).toLowerCase() : "";
+}
+
+/** Levenshtein distance over lowercase strings; the closest-model hint's only metric. */
+function editDistance(a: string, b: string): number {
+	let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+	for (let i = 1; i <= a.length; i++) {
+		const curr: number[] = [i];
+		for (let j = 1; j <= b.length; j++) {
+			// Both indexes are in range by construction; noUncheckedIndexedAccess
+			// cannot prove it, so the reads carry the standard cast.
+			const sub = (prev[j - 1] as number) + (a[i - 1] === b[j - 1] ? 0 : 1);
+			const del = (prev[j] as number) + 1;
+			const ins = (curr[j - 1] as number) + 1;
+			curr.push(Math.min(sub, del, ins));
+		}
+		prev = curr;
+	}
+	return prev[b.length] as number;
+}
+
+/** The catalog selector closest to a configured role selector (its thinking level ignored):
+ *  a same-provider model wins over any other, then the smallest edit distance, then catalog
+ *  order. Null when the catalog is empty. Pure; OTTR-1432's stale-model notice hint. */
+export function closestSelector(
+	configured: string,
+	catalog: readonly string[],
+): string | null {
+	const base = splitLevel(configured)[0].toLowerCase();
+	const provider = providerOf(configured);
+	let best: string | null = null;
+	let bestSame = false;
+	let bestDistance = Number.MAX_SAFE_INTEGER;
+	for (const candidate of catalog) {
+		const distance = editDistance(base, candidate.toLowerCase());
+		const same = provider !== "" && providerOf(candidate) === provider;
+		// Strict comparisons keep the earlier candidate on a tie (catalog order).
+		if (
+			best === null ||
+			(same && !bestSame) ||
+			(same === bestSame && distance < bestDistance)
+		) {
+			best = candidate;
+			bestSame = same;
+			bestDistance = distance;
+		}
+	}
+	return best;
+}
+
+/** One board notice per configured role whose selector the model catalog cannot resolve,
+ *  by the model-roles editor's rule (an exact selector, or `<selector>:<level>` with a
+ *  listed base). Role order follows the map. Each line names the role, the configured
+ *  name and the closest available model. Empty when every role resolves. Pure; the
+ *  empty-catalog case (the check could not run) is the caller's. */
+export function unresolvedRoleNotices(
+	roles: Readonly<Record<string, string>>,
+	catalog: readonly ModelOption[],
+): string[] {
+	const selectors = catalog.map((m) => m.selector);
+	const listed = new Set(selectors);
+	const out: string[] = [];
+	for (const [role, selector] of Object.entries(roles)) {
+		const [base, level] = splitLevel(selector);
+		if (listed.has(selector) || (level !== "" && listed.has(base))) continue;
+		const closest = closestSelector(selector, selectors);
+		const hint =
+			closest === null ? "" : `; the closest available model is ${closest}`;
+		out.push(
+			`Model role ${role} is set to ${selector}, which the model catalog does not list${hint}. Runs on the role fail until it names a listed model (Settings → Model roles).`,
+		);
+	}
+	return out;
 }
