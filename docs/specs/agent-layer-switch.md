@@ -58,11 +58,22 @@ so omp creates the target through the link):
 | `.omp/logs`                    | `H/.omp/logs`              | http-400 logs stay in one place      |
 | `.cache`                       | `H/.cache`                 | test and package caches stay shared  |
 
-When the flat home has the entry, the layer also links it (missing target
-stays missing, as today):
+When the flat home has the entry, the layer also links it:
+`.omp/agent/models.db` and `.omp/agent/codex-client-version.json` (the model
+catalog, OTTR-1434), `.gitconfig`, `.config/git`, `.config/gh`, `.ssh`,
+`.claude`, `.npm`, `.bun`, `.local`. A missing target stays missing: omp then
+creates it in the layer, where it dies with the layer at clean-up.
 
-`.gitconfig`, `.config/git`, `.config/gh`, `.ssh`, `.claude`, `.npm`, `.bun`,
-`.local`.
+The model catalog is shared state: a run on the layer must resolve the same
+models as a run on the flat home (OTTR-1434). omp reads the requested
+provider's catalog rows from the linked file, and the codex provider keys its
+rows by the client version in `codex-client-version.json`. On a root-owned
+layer a run without the links cannot create either file (the turn uid cannot
+write there), so the run misses every model only the cached catalog lists —
+for example `openai-codex/gpt-6.2-sol:max`. The `-shm` and `-wal` sidecars
+need no links: SQLite resolves the main database's symlink and derives the
+sidecar names from the resolved path, so they always appear beside the
+flat-home file.
 
 Alate also links shared state into the layer itself before the first pin
 (`.config`, `.cache`, `.bun` to the flat home). When a parent component in the
@@ -218,7 +229,7 @@ layers. `agentDir()` (the credential store path) stays flat by definition.
 3. After the first layered provision, `current` exists and new turns pin. The
    flat agent-layer files stay in place, unused; alate may prune them later.
    The flat shared state (agent.db, oauth, sessions, caches, git and gh
-   config) keeps serving through the links.
+   config, the model catalog) keeps serving through the links.
 
 ## Non-goals
 
@@ -243,6 +254,8 @@ layers. `agentDir()` (the credential store path) stays flat by definition.
   `HOME` and `PI_CODING_AGENT_DIR` point into the layer, the shared-state
   links resolve to the flat home, and the layer's config.yml ships byte for
   byte as installed (the pin never rewrites it).
+- A test pins a layer from a home that holds the model catalog files and
+  proves both layer paths resolve to the flat-home files (OTTR-1434).
 - Two real runs pin the same layer. The first settlement leaves the layer leased.
   The last settlement clears it. The tests also cover distinct layer ids and repeated release.
 - Independent processes share the real ownership store and cannot overwrite another holder.

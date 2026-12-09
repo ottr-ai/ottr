@@ -169,6 +169,38 @@ describe("layer prepare", () => {
 		expect(existsSync(join(dir, ".ssh"))).toBe(false);
 	});
 
+	test("the model catalog files link to the flat home when it has them", () => {
+		const home = tempHome();
+		const dir = makeLayer(home, "catalog");
+		const agent = join(home, ".omp", "agent");
+		mkdirSync(agent, { recursive: true });
+		writeFileSync(join(agent, "models.db"), "catalog\n");
+		writeFileSync(
+			join(agent, "codex-client-version.json"),
+			'{"clientVersion":"9"}\n',
+		);
+		symlinkSync(dir, join(home, ".alate", "current"));
+		expect(pinnedAgentLayer(home).ok).toBe(true);
+		for (const rel of ["models.db", "codex-client-version.json"]) {
+			const link = join(dir, ".omp", "agent", rel);
+			expect(lstatSync(link).isSymbolicLink()).toBe(true);
+			expect(readlinkSync(link)).toBe(join(agent, rel));
+			// Resolves to the flat-home file, not a layer copy: one catalog per stack.
+			expect(realpathSync(link)).toBe(join(agent, rel));
+		}
+		// A home without them stays as it is: no dangling link in the layer.
+		const bare = tempHome();
+		const bareDir = makeLayer(bare, "catalog-bare");
+		symlinkSync(bareDir, join(bare, ".alate", "current"));
+		expect(pinnedAgentLayer(bare).ok).toBe(true);
+		expect(existsSync(join(bareDir, ".omp", "agent", "models.db"))).toBe(
+			false,
+		);
+		expect(
+			existsSync(join(bareDir, ".omp", "agent", "codex-client-version.json")),
+		).toBe(false);
+	});
+
 	test("IF-EXIST list is linked only when the source exists", () => {
 		const home = tempHome();
 		const dir = makeLayer(home, "link2");
@@ -425,6 +457,12 @@ describe("clean-up contract (board-side rule)", () => {
 describe("pin hardening", () => {
 	/** A flat home that holds every if-exist source as a real file or directory. */
 	function flatWithSources(home: string): void {
+		mkdirSync(join(home, ".omp", "agent"), { recursive: true });
+		writeFileSync(join(home, ".omp", "agent", "models.db"), "catalog\n");
+		writeFileSync(
+			join(home, ".omp", "agent", "codex-client-version.json"),
+			'{"clientVersion":"9"}\n',
+		);
 		writeFileSync(join(home, ".gitconfig"), "[user]\n");
 		mkdirSync(join(home, ".config", "git"), { recursive: true });
 		mkdirSync(join(home, ".config", "gh"), { recursive: true });
@@ -436,6 +474,8 @@ describe("pin hardening", () => {
 	}
 
 	const IF_EXIST = [
+		".omp/agent/models.db",
+		".omp/agent/codex-client-version.json",
 		".gitconfig",
 		".config/git",
 		".config/gh",

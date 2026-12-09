@@ -37,6 +37,12 @@ const LINK_ALWAYS = [
 
 /** Layer content linked back to the flat home only when the flat home has it. */
 const LINK_IF_SOURCE_EXISTS = [
+	// The model catalog and its provider client version: a layer without them makes omp
+	// build an empty catalog inside the layer, which a root-owned layer refuses (turn uids
+	// cannot create the files), so the run misses every model only the cached catalog
+	// lists (OTTR-1434). One catalog per stack, like agent.db.
+	".omp/agent/models.db",
+	".omp/agent/codex-client-version.json",
 	".gitconfig",
 	".config/git",
 	".config/gh",
