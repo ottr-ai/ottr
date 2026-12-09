@@ -3,10 +3,10 @@ import type { Stats } from "node:fs";
 import fc from "fast-check";
 import {
 	createDevNullGuard,
-	devNullGuard,
 	DEV_NULL_RDEV,
 	type DevNullGuard,
 	type DevNullGuardOps,
+	devNullGuard,
 	majorOf,
 	makedev,
 	minorOf,
