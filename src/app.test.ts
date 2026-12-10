@@ -8786,6 +8786,49 @@ cycleOrder:
 				}
 			});
 
+			test("a folder-source save recomputes the model-role notices (OTTR-1432)", async () => {
+				reset();
+				pathMode = true;
+				// The folder hook lives in saveRolesFolder, a second call site from the
+				// repo save: seed a stale-role notice through the boot call, then prove
+				// the folder save recomputes from the saved roles and clears the notice.
+				const agent = mkdtempSync(join(tmpdir(), "ottr-notice-folder"));
+				writeFileSync(
+					join(agent, "config.yml"),
+					"modelRoles:\n  critic: openai-codex/gpt-6.2-sol:max\n",
+				);
+				const saved = process.env.PI_CODING_AGENT_DIR;
+				process.env.PI_CODING_AGENT_DIR = agent;
+				try {
+					await m.app.modelRolesValidateTick();
+					const before = (await (await m.call("/api/state")).json()) as {
+						warnings: string[];
+					};
+					expect(
+						before.warnings.filter((w) => w.startsWith("Model role")),
+					).toHaveLength(1);
+					const res = await m.call("/api/model-roles", {
+						base: null,
+						hash: sha(ORIGINAL),
+						roles: {
+							default: "zai/glm-5.3-flash:max",
+							slow: "zai/glm-5.3-flash:max",
+						},
+					});
+					expect(res.status).toBe(200);
+					const state = (await (await m.call("/api/state")).json()) as {
+						warnings: string[];
+					};
+					expect(
+						state.warnings.filter((w) => w.startsWith("Model role")),
+					).toEqual([]);
+				} finally {
+					if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+					else process.env.PI_CODING_AGENT_DIR = saved;
+					rmSync(agent, { recursive: true, force: true });
+				}
+			});
+
 			test("a commit that lands on main right after the save does not leak into the save's answer", async () => {
 				reset();
 				const theirs = ORIGINAL.replace(
