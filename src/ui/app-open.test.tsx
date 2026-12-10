@@ -3405,6 +3405,57 @@ describe("Done by topic page", () => {
 		}
 	});
 
+	test("topics named like Object.prototype members collapse, open, page and search like any topic", async () => {
+		// A topic is free report text: "constructor" and "__proto__" must not read an
+		// inherited member as a group's open state or Show more limit.
+		const rows = (): DoneTopicRow[] => [
+			topicRow({ id: "ORD-1", title: "Ordinary", topic: "ordinary" }),
+			...Array.from({ length: 21 }, (_, j) =>
+				topicRow({
+					id: `CTR-${j + 1}`,
+					title: `Ctor ${j + 1}`,
+					topic: "Constructor",
+					landedAt: 2000 + j,
+				}),
+			),
+			topicRow({ id: "PRO-1", title: "Proto", topic: "__proto__" }),
+			topicRow({ id: "HAS-1", title: "Has", topic: "hasOwnProperty" }),
+		];
+		serveTopics(rows);
+		await mountAt("/projects/alpha/done", topicsLoaded);
+		try {
+			expect(headLines()).toEqual([
+				"__proto__ 1 false",
+				"Constructor 21 false",
+				"hasOwnProperty 1 false",
+				"ordinary 1 false",
+			]);
+			for (const label of ["__proto__", "hasOwnProperty"]) {
+				await click(headOf(label)!);
+				expect(headOf(label)?.getAttribute("aria-expanded")).toBe("true");
+				expect(rowIds(label).length).toBe(1);
+			}
+			await click(headOf("Constructor")!);
+			expect(headOf("Constructor")?.getAttribute("aria-expanded")).toBe("true");
+			expect(rowIds("Constructor").length).toBe(20);
+			const more = headOf("Constructor")
+				?.closest(".done-topic")
+				?.querySelector<HTMLButtonElement>("button.lane-more");
+			expect(more?.querySelector(".topic-count")?.textContent).toBe("1");
+			await click(more!);
+			expect(rowIds("Constructor").length).toBe(21);
+			// A search opens the matching prototype-named group with a valid state.
+			await search("CTR-3");
+			await waitFor(() => heads().length === 1);
+			expect(headLines()).toEqual(["Constructor 1/21 true"]);
+			expect(rowIds("Constructor")).toEqual(["CTR-3"]);
+			await search("PRO-1");
+			await waitFor(() => headLines()[0] === "__proto__ 1/1 true");
+		} finally {
+			await cleanUp();
+		}
+	});
+
 	test("a row outside the state window opens its drawer on the page's own path", async () => {
 		// BRD-10 sits on the open group's first page (BRD-25 down to BRD-6).
 		const detailUrl = "/api/projects/alpha/tasks/BRD-10";

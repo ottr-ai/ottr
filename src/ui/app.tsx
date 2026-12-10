@@ -4991,12 +4991,20 @@ export function DoneTopicsPage({
 	// Open groups: the user's state, plus a separate state for the current search. A
 	// search opens every matching group; a click during it changes only the search
 	// state, which the clear drops, so the user's state comes back unchanged.
-	const [userOpen, setUserOpen] = useState<Record<string, boolean>>({});
-	const [searchOpen, setSearchOpen] = useState<Record<string, boolean>>({});
+	// Maps, not plain objects: a group key is free topic text, and a topic named
+	// "constructor" or "__proto__" must not read an Object.prototype member.
+	const [userOpen, setUserOpen] = useState<ReadonlyMap<string, boolean>>(
+		() => new Map(),
+	);
+	const [searchOpen, setSearchOpen] = useState<ReadonlyMap<string, boolean>>(
+		() => new Map(),
+	);
 	useEffect(() => {
-		if (!searching) setSearchOpen({});
+		if (!searching) setSearchOpen(new Map());
 	}, [searching]);
-	const [limits, setLimits] = useState<Record<string, number>>({});
+	const [limits, setLimits] = useState<ReadonlyMap<string, number>>(
+		() => new Map(),
+	);
 	// Show more moves the focus to the first row it adds, so the keyboard keeps its place.
 	const focusRow = useRef<string | null>(null);
 	const rows = load.rows;
@@ -5080,9 +5088,9 @@ export function DoneTopicsPage({
 						<div className="done-topics-groups">
 							{shown.map(({ group, matching }, i) => {
 								const open = searching
-									? (searchOpen[group.key] ?? true)
-									: (userOpen[group.key] ?? false);
-								const limit = limits[group.key] ?? DONE_PAGE;
+									? (searchOpen.get(group.key) ?? true)
+									: (userOpen.get(group.key) ?? false);
+								const limit = limits.get(group.key) ?? DONE_PAGE;
 								const visible = matching.slice(0, limit);
 								const hidden = matching.length - visible.length;
 								// Group keys hold spaces, so the body id takes the position.
@@ -5100,10 +5108,9 @@ export function DoneTopicsPage({
 												aria-expanded={open}
 												aria-controls={bodyId}
 												onClick={() =>
-													(searching ? setSearchOpen : setUserOpen)((s) => ({
-														...s,
-														[group.key]: !open,
-													}))
+													(searching ? setSearchOpen : setUserOpen)((s) =>
+														new Map(s).set(group.key, !open),
+													)
 												}
 											>
 												<svg
@@ -5166,10 +5173,9 @@ export function DoneTopicsPage({
 													aria-label={`Show more, ${hidden} more cards`}
 													onClick={() => {
 														focusRow.current = matching[limit]?.id ?? null;
-														setLimits((l) => ({
-															...l,
-															[group.key]: limit + DONE_PAGE,
-														}));
+														setLimits((l) =>
+															new Map(l).set(group.key, limit + DONE_PAGE),
+														);
 													}}
 												>
 													Show more
