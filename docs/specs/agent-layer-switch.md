@@ -64,6 +64,13 @@ stays missing, as today):
 `.gitconfig`, `.config/git`, `.config/gh`, `.ssh`, `.claude`, `.npm`, `.bun`,
 `.local`.
 
+Alate also links shared state into the layer itself before the first pin
+(`.config`, `.cache`, `.bun` to the flat home). When a parent component in the
+layer is such a link to the same flat-home path, the entry is already shared:
+the pin skips it instead of looping the link back onto itself. A parent link
+to any other target still fails the pin closed (OTTR-1016). A failed prepare
+carries its error message in the pin result. The log line prints the message.
+
 Everything else in the layer is layer content: a turn may write new files into
 its own layer home (they die with the layer at clean-up).
 

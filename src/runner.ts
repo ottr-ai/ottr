@@ -2091,10 +2091,10 @@ function resolveLayerPin(
 		throw new Error(
 			`merge turn agent layer pin failed (${pin.reason}): ${layerHome}`,
 		);
-	if (!pin.ok && pin.reason !== "none")
-		sink.logMark(
-			`! agent layer pin failed (${pin.reason}); running the flat home\n`,
-		);
+	if (!pin.ok && pin.reason !== "none") {
+		const why = pin.error ? `${pin.reason}: ${pin.error}` : pin.reason;
+		sink.logMark(`! agent layer pin failed (${why}); running the flat home\n`);
+	}
 	// OTTR-1132: the lease belongs to this run alone; its release drops only this holder.
 	// An acquisition failure throws here, before any spawn reads an unprotected layer.
 	const release = pin.ok ? acquireLayerUse(layerHome, pin.layer.id) : null;

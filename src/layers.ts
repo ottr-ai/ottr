@@ -1,5 +1,11 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, realpathSync, symlinkSync } from "node:fs";
+import {
+	existsSync,
+	lstatSync,
+	readlinkSync,
+	realpathSync,
+	symlinkSync,
+} from "node:fs";
 import { basename, dirname, join } from "node:path";
 import {
 	mkdirBelow,
@@ -16,7 +22,7 @@ export type AgentLayer = { id: string; dir: string };
 
 export type LayerPin =
 	| { ok: true; layer: AgentLayer; agentDir: string }
-	| { ok: false; reason: "none" | "broken" | "prepare" };
+	| { ok: false; reason: "none" | "broken" | "prepare"; error?: string };
 
 const currentLink = (home: string): string => join(home, ".alate", "current");
 
@@ -70,7 +76,8 @@ function pinTarget(home: string): string | null {
 /**
  * Pin the current layer for one run: resolve it once, prepare the shared-state links, and
  * return the paths the run's env carries. A miss falls back to the flat home; a broken link
- * or a failed prepare does too (reason says which). The links are idempotent and safe under
+ * or a failed prepare does too (reason says which; a failed prepare carries the caught error
+ * message in `error`). The links are idempotent and safe under
  * concurrent pins. `memory.backend` in the layer's config.yml is not layer content (the
  * deployment picks the backend, OTTR-453): the pin never rewrites config.yml.
  */
@@ -86,8 +93,12 @@ export function pinnedAgentLayer(home: string): LayerPin {
 	const layer = { id: basename(dir), dir };
 	try {
 		prepareLayer(home, layer);
-	} catch {
-		return { ok: false, reason: "prepare" };
+	} catch (err) {
+		return {
+			ok: false,
+			reason: "prepare",
+			error: err instanceof Error ? err.message : String(err),
+		};
 	}
 	return { ok: true, layer, agentDir: join(dir, ".omp", "agent") };
 }
@@ -108,12 +119,39 @@ function linkOne(anchor: string, rel: string, target: string): void {
 }
 
 /**
+ * True when a parent component of `rel` in the layer is already alate's own link to the
+ * same flat-home path (`<layer>/.config -> <home>/.config`, alate's dirLinks): the entry
+ * is shared through the parent, and creating it would write into the flat home and loop
+ * the link back onto itself. Only an exact target match counts — any other symlinked
+ * parent stays a refusal in linkOne (OTTR-1016).
+ */
+function sharedByParent(home: string, layerDir: string, rel: string): boolean {
+	for (let parent = dirname(rel); parent !== "."; parent = dirname(parent)) {
+		let target: string;
+		try {
+			// EINVAL for a real dir or file, ENOENT when missing: neither is shared here.
+			target = readlinkSync(join(layerDir, parent));
+		} catch {
+			continue;
+		}
+		if (target === join(home, parent)) return true;
+	}
+	return false;
+}
+
+/**
  * Link the layer's shared state back to the flat home. Safe to call twice; never mutates an
- * entry that already exists in the layer, and never touches the layer's config.yml.
+ * entry that already exists in the layer, and never touches the layer's config.yml. An entry
+ * a parent link already shares with the home is skipped (OTTR-1439): every other symlinked
+ * parent still fails the pin closed.
  */
 function prepareLayer(home: string, layer: AgentLayer): void {
-	for (const rel of LINK_ALWAYS) linkOne(layer.dir, rel, join(home, rel));
+	for (const rel of LINK_ALWAYS) {
+		if (sharedByParent(home, layer.dir, rel)) continue;
+		linkOne(layer.dir, rel, join(home, rel));
+	}
 	for (const rel of LINK_IF_SOURCE_EXISTS) {
+		if (sharedByParent(home, layer.dir, rel)) continue;
 		const source = join(home, rel);
 		// Missing target stays missing, as today: omp creates it in the layer, where it dies
 		// with the layer at clean-up.

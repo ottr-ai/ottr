@@ -6082,6 +6082,50 @@ describe("startRun agent layer pinning", () => {
 		}
 	});
 
+	test("a failed prepare: the mark line carries the refusal text", async () => {
+		const saved = saveEnv();
+		const board = mkdtempSync(join(tmpdir(), "ottr-layer-prepare-"));
+		const dir = mkdtempSync(join(tmpdir(), "ottr-layer-preparerun-"));
+		try {
+			// `.omp/agent` as a regular file fails the prepare the way a planted link
+			// does (refusing): the mark must name the cause, not only the reason.
+			const layer = join(board, ".alate", "layers", "bad");
+			mkdirSync(join(layer, ".omp"), { recursive: true });
+			writeFileSync(join(layer, ".omp", "agent"), "not a dir\n");
+			symlinkSync(layer, join(board, ".alate", "current"));
+			process.env.OTTR_BOARD_OMP_HOME = board;
+			delete process.env.PI_CODING_AGENT_DIR;
+			const seen: Parameters<RunLauncher>[2][] = [];
+			const launcher: RunLauncher = (_c, _a, options) => {
+				seen.push(options);
+				const fake = new FakeOmp();
+				queueMicrotask(() => fake.emit("close", 0));
+				return fake as unknown as ChildProcess;
+			};
+			const logPath = join(dir, "run.log");
+			const handle = await startRun({
+				cwd: dir,
+				prompt: "do it",
+				sessionDir: join(dir, "sessions"),
+				extensionPath: null,
+				resumeId: null,
+				logPath,
+				dataRoot: dir,
+				launcher,
+			});
+			expect(handle.layerId).toBeNull();
+			await handle.done;
+			expect(seen[0]?.env?.HOME).toBe(board); // flat fallback
+			const log = readFileSync(logPath, "utf8");
+			expect(log).toContain("! agent layer pin failed (prepare: refusing ");
+			expect(log).toContain("a symlink or not a directory");
+		} finally {
+			restoreEnv(saved);
+			rmSync(board, { recursive: true, force: true, maxRetries: 5 });
+			rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+		}
+	});
+
 	test("http400Dirs follows each home's current layer (moment-in-time)", () => {
 		// White-box: the reader must include a layer dir's http-400 root alongside the flat
 		// homes. Exercised through findHttp400Rejection with the board home pinned to a temp

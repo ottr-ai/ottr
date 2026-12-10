@@ -117,6 +117,7 @@ describe("pinnedAgentLayer", () => {
 		expect(pinnedAgentLayer(home)).toEqual({
 			ok: false,
 			reason: "prepare",
+			error: expect.stringContaining("refusing"),
 		});
 	});
 
@@ -479,10 +480,85 @@ describe("pin hardening", () => {
 		rmSync(join(dir, ".omp"), { recursive: true });
 		symlinkSync(outside, join(dir, ".omp"));
 		switchCurrent(home, "plant1");
-		expect(pinnedAgentLayer(home)).toEqual({ ok: false, reason: "prepare" });
+		expect(pinnedAgentLayer(home)).toEqual({
+			ok: false,
+			reason: "prepare",
+			error: expect.stringContaining("refusing"),
+		});
 		// Every `.omp` link would have been redirected into `outside` (OTTR-1016):
 		// the pin must not create any entry there.
 		expect(readdirSync(outside)).toEqual([]);
+	});
+
+	test("alate's dirLinks into the layer keep the pin working (OTTR-1439)", () => {
+		const home = tempHome();
+		// The flat home content the pin would link when the layer does not share it.
+		writeFileSync(join(home, ".gitconfig"), "[user]\n");
+		mkdirSync(join(home, ".config", "git"), { recursive: true });
+		writeFileSync(join(home, ".config", "git", "config"), "[init]\n");
+		mkdirSync(join(home, ".config", "gh"), { recursive: true });
+		mkdirSync(join(home, ".cache"), { recursive: true });
+		mkdirSync(join(home, ".bun"), { recursive: true });
+		const dir = makeLayer(home, "alate1");
+		// Alate links shared state into every new layer before ottr pins it
+		// (install-user.mjs dirLinks): `.config`, `.cache`, `.bun` are symlinks to the home.
+		for (const name of [".config", ".cache", ".bun"])
+			symlinkSync(join(home, name), join(dir, name));
+		switchCurrent(home, "alate1");
+		const pin = pinnedAgentLayer(home);
+		if (!pin.ok)
+			throw new Error(`expected a pinned layer: ${JSON.stringify(pin)}`);
+		// `.config/git` and `.config/gh` are reachable through the parent link itself.
+		expect(realpathSync(join(dir, ".config", "git"))).toBe(
+			join(home, ".config", "git"),
+		);
+		expect(realpathSync(join(dir, ".config", "gh"))).toBe(
+			join(home, ".config", "gh"),
+		);
+		expect(readFileSync(join(dir, ".config", "git", "config"), "utf8")).toBe(
+			"[init]\n",
+		);
+		// The skip wrote nothing into the flat home: no self-referential entry.
+		expect(lstatSync(join(home, ".config", "git")).isSymbolicLink()).toBe(
+			false,
+		);
+		// The ALWAYS links were still created, alate's own `.cache` link stays.
+		expect(readlinkSync(join(dir, ".omp", "agent", "agent.db"))).toBe(
+			join(home, ".omp", "agent", "agent.db"),
+		);
+		expect(readlinkSync(join(dir, ".cache"))).toBe(join(home, ".cache"));
+	});
+
+	test("a parent link to another target still fails the pin closed (OTTR-1016)", () => {
+		const expectRefusal = (home: string): void => {
+			const pin = pinnedAgentLayer(home);
+			expect(pin).toEqual({
+				ok: false,
+				reason: "prepare",
+				error: expect.stringContaining("refusing"),
+			});
+		};
+
+		// A link to a path outside the home: never taken as already shared, and the
+		// refusal writes nothing into the linked place.
+		const home = tempHome();
+		const outside = tempHome();
+		mkdirSync(join(home, ".config", "git"), { recursive: true });
+		mkdirSync(join(home, ".config", "gh"), { recursive: true });
+		const dir = makeLayer(home, "plant2");
+		symlinkSync(outside, join(dir, ".config"));
+		switchCurrent(home, "plant2");
+		expectRefusal(home);
+		expect(readdirSync(outside)).toEqual([]);
+
+		// A link to a different path in the same home fails the pin closed too.
+		const home2 = tempHome();
+		mkdirSync(join(home2, ".config", "git"), { recursive: true });
+		const dir2 = makeLayer(home2, "plant3");
+		symlinkSync(join(home2, "not-config"), join(dir2, ".config"));
+		switchCurrent(home2, "plant3");
+		expectRefusal(home2);
+		expect(existsSync(join(home2, "not-config"))).toBe(false);
 	});
 });
 
