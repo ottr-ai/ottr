@@ -1683,8 +1683,9 @@ export const DONE_PAGE = 20;
 export interface DoneTopicRow {
 	id: string;
 	title: string;
-	/** The card's shown name, resolved like TaskCard.sessionTitle (frozenTitleFrom). */
-	sessionTitle: string;
+	/** The card's shown name. The card contract allows null; the server fills it with
+	 * frozenTitleFrom today, and every consumer falls back to `title` on null or "". */
+	sessionTitle: string | null;
 	topic: string | null;
 	/** cancelledAt ?? doneAt ?? updatedAt, the newestLanded clock. */
 	landedAt: number;

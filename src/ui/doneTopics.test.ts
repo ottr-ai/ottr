@@ -132,7 +132,7 @@ test("every row lands in exactly one non-empty, sorted group", () => {
 	const rowArb = fc.record({
 		id: fc.nat({ max: 200 }).map((n) => `X-${n}`),
 		title: fc.constant("t"),
-		sessionTitle: fc.constant(""),
+		sessionTitle: fc.constantFrom("", null, "Shown name"),
 		topic: fc.constantFrom(...topicPool),
 		landedAt: fc.nat({ max: 5 }),
 		cancelled: fc.boolean(),

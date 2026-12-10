@@ -205,12 +205,17 @@ export function onBoard(
 	);
 }
 
+/** What the board search reads: a board card or a Done-by-topic row. The shown name may
+ * be null (the DoneTopicRow contract); the match then falls back to `title`. */
+export interface SearchRow {
+	id: string;
+	title: string;
+	sessionTitle: string | null;
+}
+
 /** The board search's contains match: the card's id and the name it shows. Prompt and
  * summary text no longer ride the state (OTTR-965), so the search cannot read them. */
-export function matchesQuery(
-	t: Pick<TaskCard, "id" | "sessionTitle" | "title">,
-	query: string,
-): boolean {
+export function matchesQuery(t: SearchRow, query: string): boolean {
 	const q = query.trim().toLowerCase();
 	return (
 		q === "" ||

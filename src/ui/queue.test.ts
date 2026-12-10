@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import type { AskQuestion, RunState, Stage, TaskCard } from "../types.ts";
+import type {
+	AskQuestion,
+	DoneTopicRow,
+	RunState,
+	Stage,
+	TaskCard,
+} from "../types.ts";
 import { doneReadKey } from "../types.ts";
 import {
 	autoMarkOnOpen,
@@ -10,6 +16,7 @@ import {
 	laneCounts,
 	laneOrder,
 	laneStage,
+	matchesQuery,
 	railTop,
 	reorderIds,
 	researchSteps,
@@ -707,4 +714,23 @@ describe("isUnread (OTTR-827: one rule for the face badge and the rail dot)", ()
 			autoMarkOnOpen(done("n", since + 1, { research: true, steps: "no" })),
 		).toBe(true);
 	});
+});
+
+test("the board search accepts a Done-by-topic row whose shown name is null", () => {
+	// The DoneTopicRow contract allows a null sessionTitle; the search then matches the
+	// id and the title, as the row shows the title.
+	const row: DoneTopicRow = {
+		id: "OTTR-7",
+		title: "Fix the login redirect",
+		sessionTitle: null,
+		topic: null,
+		landedAt: 1,
+		cancelled: false,
+	};
+	expect(matchesQuery(row, "login")).toBe(true);
+	expect(matchesQuery(row, "ottr-7")).toBe(true);
+	expect(matchesQuery(row, "null")).toBe(false);
+	expect(matchesQuery({ ...row, sessionTitle: "Safari fix" }, "login")).toBe(
+		false,
+	);
 });

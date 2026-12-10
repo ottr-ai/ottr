@@ -11,7 +11,7 @@ Each project gets a separate page that shows its settled cards (done and cancell
 - `/api/state` ships all open cards, but only some settled cards: the newest `DONE_PAGE` (20) of each project, plus the settled cards that the Done window pins (unread cards and starred cards that are not cancelled, OTTR-965). Older cards come from `GET /api/projects/:project/done?page=N`.
 - "Settled" means `stage === "done" || cancelledAt !== null`.
 - The landing time of a card is `cancelledAt ?? doneAt ?? updatedAt` (`newestLanded` in `src/types.ts`).
-- The board search is `matchesQuery` in `src/ui/queue.ts`: a case-insensitive contains match on `id` and on `sessionTitle || title`.
+- The board search is `matchesQuery` in `src/ui/queue.ts`: a case-insensitive contains match on `id` and on `sessionTitle || title`. Its parameter is the structural `SearchRow` type (`sessionTitle: string | null`), which a board card and a `DoneTopicRow` both meet.
 - The board hides settled retro cards with `onBoard` in `src/ui/queue.ts`.
 - The card drawer already opens a card that is not in `state.tasks` (commit 25c72ba6, `docs/specs/slim-state.md`): `openTask(id, project)` selects it, and the app fetches it from the detail route `GET /api/projects/:project/tasks/:id` (`taskCardFromDetail`). The page reuses this path and adds no card endpoint.
 - `project.doneTotal` also counts settled retro cards. The page count uses the fetched rows.
@@ -26,7 +26,7 @@ Each project gets a separate page that shows its settled cards (done and cancell
 - An unknown project returns 404 `{ error: "unknown project" }`. A gitless project returns 409 `{ error: "init a git repository first" }`.
 - The response is `DoneTopicsResponse` = `{ rows: DoneTopicRow[] }` (`src/types.ts`). It holds one row for each settled card that `onBoard` keeps, with no paging and no cap. Settled retro cards are not in the list.
 - `DoneTopicRow` = `{ id, title, sessionTitle, topic, landedAt, cancelled }`.
-  - `sessionTitle` is the shown name of the card. The server resolves it with `frozenTitleFrom`, as the card build does. It is a string, never null.
+  - `sessionTitle` is the shown name of the card, `string | null`. The server fills it with `frozenTitleFrom`, as the card build does, but the type keeps the null of the card contract. Every consumer falls back to `title` on null or an empty string.
   - `landedAt` = `cancelledAt ?? doneAt ?? updatedAt`.
   - `cancelled` = `cancelledAt !== null`.
 - The server builds the rows from the store list. It does not build full board cards.
