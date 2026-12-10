@@ -1,0 +1,12 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 2,
+// blocker 13): the factory spreads the snapshot but overrides a real export,
+// so later files still read the stub's value. The guard must fail this file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+mock.module("./dep.ts", () => ({ ...dep }));
+afterAll(() => {
+	mock.module("./dep.ts", () => ({ ...realDep, value: 2 }));
+});
+test("uses dep", () => {});

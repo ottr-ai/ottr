@@ -1,0 +1,12 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 2,
+// blocker 20): a template literal whose text holds a line starting with
+// // unrestorable: cannot exempt the next call; the guard must fail this
+// file.
+import { mock, test } from "bun:test";
+
+const doc = `
+// unrestorable: not an exemption
+`;
+mock.module("./side-effect.ts", () => ({ started: false }));
+
+test("uses side effect", () => {});

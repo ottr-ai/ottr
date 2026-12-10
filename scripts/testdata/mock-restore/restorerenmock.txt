@@ -1,0 +1,14 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 2,
+// blocker 12): the hook restores the module and then installs another stub of
+// the same specifier, so the stub wins at teardown. The guard must fail this
+// file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+mock.module("./dep.ts", () => ({ ...dep }));
+afterAll(() => {
+	mock.module("./dep.ts", () => ({ ...realDep }));
+	mock.module("./dep.ts", () => ({ value: 2 }));
+});
+test("uses dep", () => {});

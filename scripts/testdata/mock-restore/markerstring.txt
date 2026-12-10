@@ -1,0 +1,8 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 2,
+// blocker 19): the marker text inside a STRING value cannot exempt anything;
+// the guard must fail this file.
+import { mock, test } from "bun:test";
+
+mock.module("./side-effect.ts", () => ({ note: "unrestorable: not ready" }));
+
+test("uses side effect", () => {});

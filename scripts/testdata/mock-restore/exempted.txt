@@ -1,15 +1,10 @@
-// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 1): a
-// registration marked unrestorable is exempt, so the guard passes this file
-// though the marked module never re-registers.
-import { afterAll, mock, test } from "bun:test";
-import * as dep from "./dep.ts";
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 2,
+// blockers 18-20): there is no in-file opt-out; an unrestorable: comment
+// does not silence the guard, so it must fail this file. The only exemption
+// is the guard script's EXEMPT list.
+import { mock, test } from "bun:test";
 
-const realDep = { ...dep };
-mock.module("./dep.ts", () => ({ ...dep }));
-afterAll(() => {
-	mock.module("./dep.ts", () => ({ ...realDep }));
-});
 // unrestorable: importing the real module starts a server.
 mock.module("./side-effect.ts", () => ({ started: false }));
 
-test("uses dep", () => {});
+test("uses side effect", () => {});

@@ -1,0 +1,15 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 2,
+// blocker 15): the callback RETURNS the restorer instead of calling it; bun
+// ignores the returned function and the stub survives. The guard must fail
+// this file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+mock.module("./dep.ts", () => ({ ...dep }));
+afterAll(() => {
+	return () => {
+		mock.module("./dep.ts", () => ({ ...realDep }));
+	};
+});
+test("uses dep", () => {});

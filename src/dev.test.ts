@@ -32,12 +32,6 @@ describe("dev board bootstrap", () => {
 		return {};
 	});
 
-	// Re-register the real module however the tests above ended (a timed-out test never
-	// reaches its own finally): every later-loading file in this process must seed for real.
-	afterAll(() => {
-		mock.module("../scripts/demo-data.ts", () => ({ ...realDemoData }));
-	});
-
 	/** Run bootstrap with the env restored exactly afterwards: snapshot keys keep (or lose)
 	 * their old value; keys the bootstrap ADDED must be deleted, or later test files in this
 	 * process inherit them (a leaked OTTR_DEMO silenced the sweeps in turn.test.ts). */
@@ -117,5 +111,15 @@ describe("dev board bootstrap", () => {
 		// leaked OTTR_DEMO silences the sweeps under turn.test.ts (CI run 38825437929).
 		expect(process.env.OTTR_DEMO).toBeUndefined();
 		expect(process.env.OMP_TRACKER_MAX_TOTAL).toBeUndefined();
+	});
+
+	// Re-register the real module however the tests above ended (a timed-out test never
+	// reaches its own finally): every later-loading file in this process must seed for real.
+	// The hook stays inside this describe ON PURPOSE: src/mockModuleLeak.test.ts's probe
+	// file loads dev.test.ts first and runs its own test after this group completes, and
+	// bun runs a file-level afterAll only after that probe's test — the describe-scope
+	// hook fires in between, while a file-scope one restores too late (OTTR-1422).
+	afterAll(() => {
+		mock.module("../scripts/demo-data.ts", () => ({ ...realDemoData }));
 	});
 });

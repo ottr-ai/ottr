@@ -5922,6 +5922,7 @@ import { homedir as realHomedir } from "node:os";
 // shared-home resolution through $HOME. Patch the module instead; the patch falls back
 // to the real homedir whenever testHome is null (reset in every finally).
 const realHome = realHomedir(); // captured before the patch (Bun caches homedir anyway)
+const realOsSnapshot = { ...realOsNamespace };
 let testHome: string | null = null;
 mock.module("node:os", () => ({
 	...realOsNamespace,
@@ -5933,7 +5934,7 @@ mock.module("node:os", () => ({
 // The patch delegates to the real homedir while testHome is null, so no later
 // test file can tell the difference; the restore still removes the seam.
 afterAll(() => {
-	mock.module("node:os", () => ({ ...realOsNamespace }));
+	mock.module("node:os", () => ({ ...realOsSnapshot }));
 });
 
 // A compiled worker omp stand-in that reports its env and holds the run open until a

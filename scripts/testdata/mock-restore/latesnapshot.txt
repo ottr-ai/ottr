@@ -1,0 +1,17 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 2,
+// blocker 21): the snapshot may be taken after an unrelated module's mock,
+// as long as it precedes the mock of its own module. Both specifiers carry
+// their own canonical file-scope restore, so the guard must pass this file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+import * as other from "./other.ts";
+
+const realOther = { ...other };
+mock.module("./other.ts", () => ({ ...other }));
+const realDep = { ...dep };
+mock.module("./dep.ts", () => ({ ...dep }));
+afterAll(() => {
+	mock.module("./other.ts", () => ({ ...realOther }));
+	mock.module("./dep.ts", () => ({ ...realDep }));
+});
+test("uses dep", () => {});

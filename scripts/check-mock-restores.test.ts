@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	exemptSpecs,
 	listTrackedTestFiles,
 	repoRoot,
 	type ScanViolation,
@@ -29,7 +30,7 @@ const fixture = (name: string): string =>
 	readFileSync(join(FIXTURES, name), "utf8");
 
 describe("mock.module restore guard", () => {
-	test("passes a file that mocks and restores (the post-OTTR-1399 dev.test.ts shape)", () => {
+	test("passes a file that mocks and restores in one describe (the dev.test.ts shape)", () => {
 		expect(scanSource(fixture("restored.txt"))).toBeNull();
 	});
 
@@ -83,13 +84,71 @@ describe("mock.module restore guard", () => {
 		expect(scanSource(fixture("regexparen.txt"))).toBeNull();
 	});
 
-	test("passes a registration marked unrestorable", () => {
-		expect(scanSource(fixture("exempted.txt"))).toBeNull();
+	test("reads test.skip across an inline comment and fails the never-running file", () => {
+		expect(scanSource(fixture("commenttestskip.txt"))).not.toBeNull();
+	});
+
+	test("fails every mock in a file whose tests are all statically skipped", () => {
+		expect(scanSource(fixture("allskip.txt"))).not.toBeNull();
+	});
+
+	test("fails a describe-scoped hook answering a mock in a later describe", () => {
+		expect(scanSource(fixture("crossscope.txt"))).not.toBeNull();
+	});
+
+	test("fails a hook that restores and then re-stubs the same specifier", () => {
+		expect(scanSource(fixture("restorerenmock.txt"))).not.toBeNull();
+	});
+
+	test("fails a snapshot spread with an overridden export", () => {
+		expect(scanSource(fixture("spreadoverride.txt"))).not.toBeNull();
+	});
+
+	test("fails a snapshot identifier declared inside the teardown", () => {
+		expect(scanSource(fixture("teardowndecl.txt"))).not.toBeNull();
+	});
+
+	test("fails a restore inside a function the callback returns but never calls", () => {
+		expect(scanSource(fixture("returnedfn.txt"))).not.toBeNull();
+	});
+
+	test("passes a function-expression callback that restores canonically", () => {
+		expect(scanSource(fixture("fnkeyword.txt"))).toBeNull();
+	});
+
+	test("fails a local afterAll binding shadowing bun's hook", () => {
+		expect(scanSource(fixture("shadowhook.txt"))).not.toBeNull();
+	});
+
+	test("fails a marked registration: there is no in-file opt-out", () => {
+		expect(scanSource(fixture("exempted.txt"))).not.toBeNull();
+	});
+
+	test("fails a marker text inside a string value", () => {
+		expect(scanSource(fixture("markerstring.txt"))).not.toBeNull();
+	});
+
+	test("fails a marker line inside a template literal", () => {
+		expect(scanSource(fixture("markertemplate.txt"))).not.toBeNull();
+	});
+
+	test("passes a snapshot taken after an unrelated mock but before its own mock", () => {
+		expect(scanSource(fixture("latesnapshot.txt"))).toBeNull();
 	});
 
 	test("a string literal that quotes the token does not trigger the guard", () => {
 		const src = `const s = "mock.module(";\nexport const t = 1;`;
 		expect(scanSource(src)).toBeNull();
+	});
+
+	test("exemptions are script-level path:specifier pairs, never in-file markers", () => {
+		expect(exemptSpecs("src/dev.test.ts")).toEqual({
+			"./server.ts": true,
+		});
+		expect(exemptSpecs("src/app.test.ts")).toEqual({});
+		const exempt: Record<string, true> = { "./side-effect.ts": true };
+		expect(scanSource(fixture("exempted.txt"), exempt)).toBeNull();
+		expect(scanSource(fixture("unrestored.txt"), exempt)).not.toBeNull();
 	});
 
 	// The live reader: the guard's own walk over git's real tracked-file list.
@@ -101,7 +160,10 @@ describe("mock.module restore guard", () => {
 			const files = listTrackedTestFiles(root);
 			expect(files.length).toBeGreaterThan(0);
 			for (const f of files) {
-				const v = scanSource(readFileSync(join(root, f), "utf8"));
+				const v = scanSource(
+					readFileSync(join(root, f), "utf8"),
+					exemptSpecs(f),
+				);
 				expect(v, `${f}: ${v?.message ?? "clean"}`).toBeNull();
 			}
 		},

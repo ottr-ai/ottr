@@ -1,0 +1,12 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 2,
+// blocker 16): a function-expression callback is a real teardown; bun calls
+// it. The guard must pass this file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+mock.module("./dep.ts", () => ({ ...dep }));
+afterAll(function restore() {
+	mock.module("./dep.ts", () => ({ ...realDep }));
+});
+test("uses dep", () => {});

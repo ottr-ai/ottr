@@ -1,0 +1,13 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 2,
+// blocker 14): the snapshot identifier is declared inside the teardown, so
+// the factory spreads a fresh stub, not the pre-mock snapshot. The guard
+// must fail this file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+mock.module("./dep.ts", () => ({ ...dep }));
+afterAll(() => {
+	const snapshot = { ...dep };
+	mock.module("./dep.ts", () => ({ ...snapshot }));
+});
+test("uses dep", () => {});

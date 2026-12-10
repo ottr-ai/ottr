@@ -1,0 +1,13 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 2,
+// blockers 4 and 9): a comment inside the dotted callee must still read as
+// skip, so the file's only test never runs, its hooks never fire, and the
+// guard must fail this file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+mock.module("./dep.ts", () => ({ ...dep }));
+afterAll(() => {
+	mock.module("./dep.ts", () => ({ ...realDep }));
+});
+test./* c */ skip("never runs", () => {});

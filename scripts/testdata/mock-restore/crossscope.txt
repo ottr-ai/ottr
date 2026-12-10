@@ -1,0 +1,18 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 2,
+// blocker 11): the restore hook lives in the first describe, so the stub the
+// second describe installs survives it. Only a file-scope hook restores; the
+// guard must fail this file.
+import { afterAll, describe, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+describe("first", () => {
+	afterAll(() => {
+		mock.module("./dep.ts", () => ({ ...realDep }));
+	});
+	test("first", () => {});
+});
+describe("second", () => {
+	mock.module("./dep.ts", () => ({ stub: true }));
+	test("second", () => {});
+});

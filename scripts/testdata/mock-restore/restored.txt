@@ -1,7 +1,8 @@
 // Fixture for scripts/check-mock-restores.ts (OTTR-1422), copied from the
 // post-OTTR-1399 shape of src/dev.test.ts: snapshot before any mock.module,
-// then a file-level afterAll that re-registers the real module. The guard
-// must pass this file.
+// then an afterAll inside the describe that re-registers the real module.
+// The describe holds every use of the specifier, so the describe-scoped hook
+// restores before any later-loading file. The guard must pass this file.
 import { afterAll, describe, mock, test } from "bun:test";
 import * as demoData from "../scripts/demo-data.ts";
 
@@ -10,11 +11,11 @@ const realDemoData = { ...demoData };
 describe("dev board bootstrap", () => {
 	mock.module("../scripts/demo-data.ts", () => ({ ...demoData }));
 
+	test("seeds a fresh root", () => {});
+
 	// Re-register the real module however the tests ended: a timed-out test
 	// never reaches its own finally.
 	afterAll(() => {
 		mock.module("../scripts/demo-data.ts", () => ({ ...realDemoData }));
 	});
-
-	test("seeds a fresh root", () => {});
 });
