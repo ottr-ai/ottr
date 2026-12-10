@@ -311,4 +311,24 @@ describe("SQLiteDatabase.dataRev", () => {
 		expect(db.dataRev).toBe(afterCreate + 2);
 		await db.close();
 	});
+
+	test("rollback bumps dataRev, also when no transaction is active", async () => {
+		const file = join(root, "datarev-rollback.db");
+		const db = new SQLiteDatabase(file);
+		await db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+		await db.run("INSERT INTO t (v) VALUES ('a')");
+		const before = db.dataRev;
+		await db.exec("BEGIN");
+		await db.run("INSERT INTO t (v) VALUES ('b')");
+		const inside = db.dataRev;
+		expect(inside).toBeGreaterThan(before);
+		await db.rollback();
+		expect(db.dataRev).toBeGreaterThan(inside);
+		// The swallowed no-op rollback ("no transaction is active") still moves the
+		// counter: an auto-rolled-back transaction never calls rollback itself.
+		const quiet = db.dataRev;
+		await db.rollback();
+		expect(db.dataRev).toBe(quiet + 1);
+		await db.close();
+	});
 });

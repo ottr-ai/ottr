@@ -702,6 +702,11 @@ export class PostgresDatabase {
 		if (isWriteSql(text)) this.dataRev++;
 	}
 	async rollback(): Promise<void> {
+		// Same invariant as the SQLite driver: the queue calls this hook on every
+		// failed transaction (including before the interrupted-attempt retry), so the
+		// counter must move here too. Bump first: a failing backend rollback is
+		// exactly the state the task-list cache must not survive.
+		this.dataRev++;
 		await this.serialize(() => this.owner.rollback());
 	}
 

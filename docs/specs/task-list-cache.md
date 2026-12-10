@@ -21,10 +21,10 @@ state build. On the 2026-12-10 compose stack this read 577 MB/s with zero turns 
 
 1. Each driver class (`SQLiteDatabase`, `PostgresDatabase`) carries `dataRev: number`.
    `run()` and `exec()` bump it when the statement text names a write verb (word-boundary match:
-   INSERT, UPDATE, DELETE, REPLACE, VACUUM, CREATE, ALTER, DROP, ATTACH, DETACH, REINDEX).
-   `query().get()` and `query().all()` never bump. A missed bump is impossible for DML and DDL:
-   their text must name the verb. A false positive (a verb inside a comment or a function name)
-   only costs one extra rebuild.
+   INSERT, UPDATE, DELETE, REPLACE, VACUUM, CREATE, ALTER, DROP, ATTACH, DETACH, REINDEX), and
+   `rollback()` bumps unconditionally. `query().get()` and `query().all()` never bump. A missed
+   bump is impossible for DML and DDL: their text must name the verb. A false positive (a verb
+   inside a comment or a function name) only costs one extra rebuild.
 2. `ProjectStore.listTasks()` keeps the raw list rows (the `TASK_LIST_COLUMNS` rows, before
    `toListedTask`) in a per-instance cache with the `dataRev` value it was built at. On a call it
    re-reads `this.db.dataRev`; an equal revision serves the cache, any other revision re-queries
@@ -76,8 +76,11 @@ migration and parity burden. Rejected.
 3. Wrong-cache strengthening: after a write, rewinding `db.dataRev` (a simulated missed bump)
    makes the stale cached read differ from the uncached read; the test asserts the difference and
    that a real bump re-syncs. The property fails against this deliberately wrong cache.
-4. Focused driver test without a PG server: `dataRev` bumps on write-shaped `run`/`exec` and not
-   on reads (src/postgresDriver.test.ts pattern), mirrored for SQLite (src/sqliteDriver.test.ts).
+4. Focused driver test without a PG server: `dataRev` bumps on write-shaped `run`/`exec` and on
+   every `rollback()` (including a no-op rollback and a failing backend rollback), and not on
+   reads (src/postgresDriver.test.ts pattern), mirrored for SQLite (src/sqliteDriver.test.ts).
+   The store-level repro (a transaction that writes, reads the list inside itself, then throws)
+   and the property's `failed-transaction` op pin the send-back 1 defect.
 
 ## Non-goals
 
@@ -89,4 +92,9 @@ migration and parity burden. Rejected.
 - Cache memory: the big store's cached raw list rows hold prompt (25.8 MB) and work_check_log
   (4.0 MB): roughly 30-35 MB RSS per large project. Accepted; the server re-reads the same bytes
   every tick today.
-- A rolled-back transaction bumps the counter spuriously: one extra rebuild, never staleness.
+- A list read inside a transaction rebuilds the cache from uncommitted rows and stamps the
+  post-write counter, so a rollback without a bump would leave it serving rows that were rolled
+  back. Both drivers bump in `rollback()` before the backend call, so a failing rollback
+  invalidates too; the queue's rollback hook (StoreQueue.transaction's only rollback path)
+  reaches the drivers on every failure, and the swallowed no-op rollback costs one extra
+  rebuild, never staleness.

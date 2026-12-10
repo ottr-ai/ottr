@@ -19,7 +19,8 @@ const writeCounterOf = (store: ProjectStore): { dataRev: number } =>
 type Op =
 	| { op: "create"; prompt: string }
 	| { op: "update"; index: number; patch: TaskPatch }
-	| { op: "transition"; index: number; stage: Stage; state: RunState };
+	| { op: "transition"; index: number; stage: Stage; state: RunState }
+	| { op: "failed-transaction"; index: number; stage: Stage; state: RunState };
 
 /** Field writes the store applies verbatim (the plain TASK_COLUMNS set); the property
  * compares the cached list against the uncached read after every one of them. */
@@ -65,6 +66,14 @@ const opArb: fc.Arbitrary<Op> = fc.oneof(
 		stage: fc.constantFrom(...TRANSITIONS.map((t) => t.stage)),
 		state: fc.constantFrom(...TRANSITIONS.map((t) => t.state)),
 	}),
+	// A transaction that writes, reads the list inside itself, then rolls back: the
+	// cache must not survive the rollback with uncommitted rows (OTTR-1438 send-back 1).
+	fc.record({
+		op: fc.constant("failed-transaction" as const),
+		index: fc.nat({ max: 23 }),
+		stage: fc.constantFrom(...TRANSITIONS.map((t) => t.stage)),
+		state: fc.constantFrom(...TRANSITIONS.map((t) => t.state)),
+	}),
 );
 
 describe("ProjectStore.listTasks cache (OTTR-1438)", () => {
@@ -78,8 +87,28 @@ describe("ProjectStore.listTasks cache (OTTR-1438)", () => {
 			}
 			if (ids.length === 0) return;
 			const id = ids[op.index % ids.length]!;
-			if (op.op === "update") await store.updateTask(id, op.patch);
-			else await store.updateTask(id, { stage: op.stage, state: op.state });
+			if (op.op === "update") {
+				await store.updateTask(id, op.patch);
+				return;
+			}
+			if (op.op === "failed-transaction") {
+				// A planned throw is this op's contract: the transaction must roll back.
+				await store
+					.transaction(async () => {
+						await store.updateTask(id, {
+							stage: op.stage,
+							state: op.state,
+							starred: true,
+						});
+						await store.listTasks();
+						throw new Error("planned rollback");
+					})
+					.catch((error: unknown) => {
+						if ((error as Error).message !== "planned rollback") throw error;
+					});
+				return;
+			}
+			await store.updateTask(id, { stage: op.stage, state: op.state });
 		};
 		await fc.assert(
 			fc.asyncProperty(fc.array(opArb, { maxLength: 30 }), async (ops) => {

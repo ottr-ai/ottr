@@ -96,6 +96,12 @@ export class SQLiteDatabase {
 	}
 
 	async rollback(): Promise<void> {
+		// A read inside a transaction can feed uncommitted rows to the task-list cache
+		// (it stamps the post-write counter), so every rollback must move the counter:
+		// bump first, so even a failing rollback (RAISE(ROLLBACK), SQLITE_FULL)
+		// invalidates. The swallowed no-op case costs one extra rebuild
+		// (OTTR-1438 send-back 1).
+		this.dataRev++;
 		try {
 			await this.exec("ROLLBACK");
 		} catch (error) {
