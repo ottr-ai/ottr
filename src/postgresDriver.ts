@@ -1,7 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type ReservedSQL, SQL } from "bun";
 import { databaseConfig, safeDatabaseError } from "./postgresConfig.ts";
-import type { SQLiteChanges, SQLiteDatabase } from "./sqliteDriver.ts";
+import {
+	isWriteSql,
+	type SQLiteChanges,
+	type SQLiteDatabase,
+} from "./sqliteDriver.ts";
 import { StoreQueue, type StoreQueueScope } from "./storeQueue.ts";
 
 export type StoreDatabase = SQLiteDatabase | PostgresDatabase;
