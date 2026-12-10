@@ -3,28 +3,34 @@
  *
  * Rule, fail-closed: every tracked *.test.ts file that calls bun's
  * mock.module(<specifier>, ...) passes only when that specifier has exactly
- * one re-registration inside a live afterAll or afterEach hook, and that
- * re-registration matches the canonical shape:
+ * one re-registration, written as the byte-exact canonical statement
+ *
+ *   mock.module(<same specifier>, () => ({ ...snapshot }));
+ *
+ * inside a live afterAll or afterEach callback whose entire body is exactly
+ * that statement (comments and whitespace aside):
  *
  *   afterAll(() => {
  *       mock.module(<same specifier>, () => ({ ...snapshot }));
  *   });
  *
- * - The hook call must EXECUTE AT LOAD: every brace open at its position is
- *   a describe-callback function body. A hook inside an if block, a bare
- *   block, an IIFE, or a never-called function never registers (OTTR-1422
- *   send-back 3, blocker 23).
- * - The hook's first argument is a literal function expression: an arrow or
- *   a function keyword. An intermediary call (afterAll(makeHook(...))) can
- *   drop its callback, so it never counts (blocker 5).
+ * - The hook call must EXECUTE AT LOAD and be a plain statement: the nearest
+ *   significant character before it is `;`, `{`, `}` or the start of the
+ *   file. A hook after `if (enabled)`, after a for head, as an `&&` or
+ *   ternary operand, inside a bare block, an IIFE, or a never-called
+ *   function never registers (OTTR-1422 send-back 4, blockers 23, 26, 27,
+ *   28).
+ * - The hook's first argument is a literal brace-bodied `() => { ... }` or
+ *   `function ... { ... }`. An intermediary call (afterAll(makeHook(...)))
+ *   can drop its callback, so it never counts (blocker 5).
+ * - The callback body holds exactly that one mock.module( call as a
+ *   top-level statement and nothing else: no nested mock.module( at any
+ *   depth, no `return` or `throw`, no if-wrapped or early-returned restores
+ *   (blockers 12, 15, 24, 25).
  * - The hook callee is the bare imported name; a local binding named
  *   afterAll/afterEach shadowing bun's hook invalidates the hooks (blocker
- *   17). A hook inside a test body or a skipped describe never runs
- *   (blockers 4, 9, 10).
- * - The re-registration sits in the callback's immediate body: after the
- *   callback's arrow or function keyword, inside no function body nested
- *   below it — bun calls the callback, not a function it returns (blocker
- *   15). Function-expression callbacks count (blocker 16).
+ *   17). A hook inside a test body or any skipped describe — outer ones
+ *   included — never runs (blockers 4, 9, 10, 30).
  * - The factory is exactly `() => ({ ...snapshot })` — a fresh stub or a
  *   spread with extra properties still leaks the stub (blocker 13).
  * - `snapshot` is a module-scope binding whose initializer is exactly
@@ -70,9 +76,11 @@ const GROUP_RE =
 	/^x?(describe|test|it|bench)(\.(only|skip|todo|each|failing|skipIf|if|unless))?$/;
 const DESCRIBE_RE = /^x?describe(\.[a-z]+)?$/;
 const CONTROL_RE = /^(if|while|for)$/;
-const HOOK_ARG_RE = /^(function\b|\s*\(.*?\)\s*=>)/;
-/** The canonical restore factory, whitespace stripped. */
-const FACTORY_RE = /^\(\)=>\(\{\.\.\.([A-Za-z0-9_$]+)\}\)$/;
+/** The canonical restore statement, whitespace stripped. */
+const STATEMENT_RE =
+	/^mock\.module\(("|')(.+?)\1,\(\)=>\(\{\.\.\.([A-Za-z0-9_$]+)\}\)\);?$/;
+/** The canonical brace-bodied zero-parameter callback (whitespace stripped). */
+const CALLBACK_RE = /^(\(\)=>\{|function[A-Za-z0-9_$]*\(\)\{)/;
 /** Keywords after which a `/` starts a regex literal instead of division. */
 const REGEX_KEYWORDS: Record<string, true> = {
 	return: true,
@@ -116,34 +124,43 @@ type Use = {
 	line: number;
 	spec: string;
 	literal: boolean;
-	open: number;
-	fnBraces: number[];
 };
 type Span = { start: number; end: number };
-type HookSpan = Span & { word: string; brCtx: boolean[] };
+type HookSpan = Span & { word: string; brCtx: boolean[]; prevSig: string };
 type GroupSpan = Span & { kind: "describe" | "test"; runnable: boolean };
 type Walk = {
 	uses: Use[];
 	hooks: HookSpan[];
 	groups: GroupSpan[];
-	arrows: number[];
-	functionKws: number[];
 	regexes: Span[];
-	useSpans: Map<number, Span>;
 	moduleDecls: { word: string; index: number; spreadOf: string | null }[];
 	imports: Record<string, string>;
 	declaredNames: Record<string, true>;
 };
 
-/** Test seam for the guard's own unit tests: the raw walk over one file's text. */
-export function walk(src: string): Walk {
+/** Test seam for the guard unit tests. */
+export /** True-when-offset: the position just before the `//` comment that covers
+ * the character at j on its line, or null when that position is not inside
+ * a line comment. */
+function lineCommentBefore(src: string, j: number): number | null {
+	const ls = src.lastIndexOf("\n", Math.max(0, j)) + 1;
+	const idx = src.slice(ls, j + 1).indexOf("//");
+	return idx === -1 ? null : ls + idx - 1;
+}
+
+/** The position just before the `/*` opener of the block comment whose
+ * closer sits at j, or null when j is not such a closer. */
+function blockCommentBefore(src: string, j: number): number | null {
+	if (src.charAt(j) !== "/" || src.charAt(j - 1) !== "*") return null;
+	const open = src.lastIndexOf("/*", j - 1);
+	return open === -1 ? null : open - 1;
+}
+
+function walk(src: string): Walk {
 	const uses: Use[] = [];
 	const hooks: HookSpan[] = [];
 	const groups: GroupSpan[] = [];
-	const arrows: number[] = [];
-	const functionKws: number[] = [];
 	const regexes: Span[] = [];
-	const useSpans = new Map<number, Span>();
 	const moduleDecls: {
 		word: string;
 		index: number;
@@ -151,23 +168,26 @@ export function walk(src: string): Walk {
 	}[] = [];
 	const imports: Record<string, string> = {};
 	const declaredNames: Record<string, true> = {};
-	const openUses = new Map<number, Use>();
 	const parenStack: {
 		start: number;
 		isDescribeCall: boolean;
 		isControlHead: boolean;
+		prevSig: string;
 		brCtx: boolean[];
 	}[] = [];
-	const braceStack: { start: number; isFn: boolean; inDescribe: boolean }[] =
-		[];
-	let describeCallDepth = 0;
-	let fnDepth = 0;
+	const braceStack: {
+		start: number;
+		isFn: boolean;
+		isDescribeBody: boolean;
+	}[] = [];
+	const describeCallStack: { cbSeen: boolean }[] = [];
 	let afterControlParen = false;
 	let line = 1;
 	let declPending = false;
 	let fnNamePending = false;
 	let fnBodyPending = false;
 	let arrowBodyPending = false;
+	let lastSigChar = "";
 
 	// Walks backwards past whitespace and comments (block comments, whole-line
 	// comments, and trailing inline comments), so a callee name survives
@@ -175,21 +195,17 @@ export function walk(src: string): Walk {
 	// formatting.
 	const skipBack = (j: number): number => {
 		while (j >= 0) {
-			const ch = src.charAt(j);
-			if (ch === "/" && src.charAt(j - 1) === "*") {
-				const open = src.lastIndexOf("/*", j - 1);
-				if (open === -1) return j;
-				j = open - 1;
+			const block = blockCommentBefore(src, j);
+			if (block !== null) {
+				j = block;
 				continue;
 			}
-			const ls = src.lastIndexOf("\n", Math.max(0, j)) + 1;
-			const seg = src.slice(ls, j + 1);
-			const comment = seg.indexOf("//");
-			if (comment !== -1) {
-				j = ls + comment - 1;
+			const inLineComment = lineCommentBefore(src, j);
+			if (inLineComment !== null) {
+				j = inLineComment;
 				continue;
 			}
-			if (/\S/.test(ch)) return j;
+			if (/\S/.test(src.charAt(j))) return j;
 			j--;
 		}
 		return j;
@@ -394,7 +410,7 @@ export function walk(src: string): Walk {
 		}
 		if (depth !== 0) return null;
 		const inner = src.slice(innerStart, j - 1).replace(/\s+/g, "");
-		return FACTORY_SNAPSHOT_RE.exec(inner)?.[1] ?? null;
+		return /^\.\.\.([A-Za-z0-9_$]+)$/.exec(inner)?.[1] ?? null;
 	};
 
 	const scanCode = (i: number, inTplExpr: boolean): number => {
@@ -424,42 +440,38 @@ export function walk(src: string): Walk {
 			}
 			if (c === "'" || c === '"') {
 				i = scanString(i);
+				lastSigChar = c;
 				afterControlParen = false;
 				continue;
 			}
 			if (c === "`") {
 				i = scanTemplate(i + 1);
+				lastSigChar = "`";
 				afterControlParen = false;
 				continue;
 			}
 			if (c === "=" && src.charAt(i + 1) === ">") {
-				arrows.push(i);
 				arrowBodyPending = true;
+				lastSigChar = ">";
 				i += 2;
 				continue;
 			}
 			if (c === "{") {
 				braceDepth++;
 				const isFn = arrowBodyPending || fnBodyPending;
-				braceStack.push({
-					start: i,
-					isFn,
-					inDescribe: describeCallDepth > 0,
-				});
-				if (isFn) fnDepth++;
-				arrowBodyPending = false;
-				fnBodyPending = false;
-				declPending = false;
-				fnNamePending = false;
-				afterControlParen = false;
+				const descTop = describeCallStack.at(-1);
+				const isDescribeBody = isFn && descTop !== undefined && !descTop.cbSeen;
+				if (isDescribeBody && descTop) descTop.cbSeen = true;
+				braceStack.push({ start: i, isFn, isDescribeBody });
+				lastSigChar = "{";
 				i++;
 				continue;
 			}
 			if (c === "}") {
 				if (inTplExpr && braceDepth === 0) return i;
 				braceDepth--;
-				const top = braceStack.pop();
-				if (top?.isFn) fnDepth--;
+				braceStack.pop();
+				lastSigChar = "}";
 				afterControlParen = false;
 				i++;
 				continue;
@@ -467,51 +479,55 @@ export function walk(src: string): Walk {
 			if (c === "(") {
 				const name = calleeName(i);
 				const isDescribeCall = DESCRIBE_RE.test(name);
-				if (isDescribeCall) describeCallDepth++;
+				if (isDescribeCall) {
+					describeCallStack.push({ cbSeen: false });
+				}
 				parenStack.push({
 					start: i,
 					isDescribeCall,
 					isControlHead: CONTROL_RE.test(name),
-					brCtx: braceStack.map((b) => b.isFn && b.inDescribe),
+					prevSig: lastSigChar,
+					brCtx: braceStack.map((b) => b.isFn && b.isDescribeBody),
 				});
 				arrowBodyPending = false;
 				fnNamePending = false;
 				declPending = false;
 				afterControlParen = false;
+				lastSigChar = "(";
 				i++;
 				continue;
 			}
 			if (c === ")") {
 				const entry = parenStack.pop();
 				if (entry) {
-					if (entry.isDescribeCall) describeCallDepth--;
-					const u = openUses.get(entry.start);
-					if (u) useSpans.set(u.index, { start: entry.start, end: i });
-					else {
-						const word = bareHookWord(entry.start);
-						if (word) {
-							hooks.push({
+					if (entry.isDescribeCall) {
+						describeCallStack.pop();
+					}
+					const word = bareHookWord(entry.start);
+					if (word) {
+						hooks.push({
+							start: entry.start,
+							end: i,
+							word,
+							brCtx: entry.brCtx,
+							prevSig: entry.prevSig,
+						});
+					} else {
+						const name = calleeName(entry.start);
+						const m = GROUP_RE.exec(name);
+						if (m) {
+							const x = name.startsWith("x");
+							const mod = m[2] ? m[2].slice(1) : "";
+							groups.push({
 								start: entry.start,
 								end: i,
-								word,
-								brCtx: entry.brCtx,
+								kind: name.includes("describe") ? "describe" : "test",
+								runnable: !x && mod !== "skip" && mod !== "todo",
 							});
-						} else {
-							const name = calleeName(entry.start);
-							const m = GROUP_RE.exec(name);
-							if (m) {
-								const x = name.startsWith("x");
-								const mod = m[2] ? m[2].slice(1) : "";
-								groups.push({
-									start: entry.start,
-									end: i,
-									kind: name.includes("describe") ? "describe" : "test",
-									runnable: !x && mod !== "skip" && mod !== "todo",
-								});
-							}
 						}
 					}
 					afterControlParen = entry.isControlHead;
+					lastSigChar = ")";
 				}
 				i++;
 				continue;
@@ -519,6 +535,7 @@ export function walk(src: string): Walk {
 			if (c === "/") {
 				const regex = regexStarts(i);
 				afterControlParen = false;
+				lastSigChar = "/";
 				if (regex) {
 					const end = scanRegex(i);
 					regexes.push({ start: i, end });
@@ -534,23 +551,20 @@ export function walk(src: string): Walk {
 			) {
 				const open = i + USE_TOKEN.length - 1;
 				const parsed = parseSpec(open);
-				const fnBraces = braceStack.filter((b) => b.isFn).map((b) => b.start);
-				const use: Use = {
+				uses.push({
 					index: i,
 					line,
 					spec: parsed.spec,
 					literal: parsed.literal,
-					open,
-					fnBraces,
-				};
-				uses.push(use);
-				openUses.set(open, use);
+				});
 				parenStack.push({
 					start: open,
 					isDescribeCall: false,
 					isControlHead: false,
+					prevSig: "",
 					brCtx: [],
 				});
+				lastSigChar = "(";
 				i = open + 1;
 				continue;
 			}
@@ -562,21 +576,18 @@ export function walk(src: string): Walk {
 					if (word === "const" || word === "let" || word === "var") {
 						declPending = true;
 					} else if (word === "function") {
-						functionKws.push(i);
 						fnBodyPending = true;
 						fnNamePending = true;
 					} else if (word === "import") {
-						if (parenStack.length === 0 && fnDepth === 0) {
+						if (parenStack.length === 0) {
 							const ns = parseNamespaceImport(i);
 							if (ns) imports[ns.name] = ns.spec;
 						}
 					} else if (declPending) {
 						declaredNames[word] = true;
 						const spreadOf =
-							parenStack.length === 0 && fnDepth === 0
-								? parseSpreadInit(k)
-								: null;
-						if (parenStack.length === 0 && fnDepth === 0) {
+							parenStack.length === 0 ? parseSpreadInit(k) : null;
+						if (parenStack.length === 0) {
 							moduleDecls.push({ word, index: i, spreadOf });
 						}
 						declPending = false;
@@ -588,6 +599,8 @@ export function walk(src: string): Walk {
 					declPending = false;
 					fnNamePending = false;
 				}
+				// lastSigChar keeps the previous token's last char; an identifier
+				// itself is a new token and must not overwrite it.
 				afterControlParen = false;
 				i = k;
 				continue;
@@ -601,6 +614,7 @@ export function walk(src: string): Walk {
 			declPending = false;
 			fnNamePending = false;
 			afterControlParen = false;
+			lastSigChar = c;
 			i++;
 		}
 		return i;
@@ -611,17 +625,12 @@ export function walk(src: string): Walk {
 		uses,
 		hooks,
 		groups,
-		arrows,
-		functionKws,
 		regexes,
-		useSpans,
 		moduleDecls,
 		imports,
 		declaredNames,
 	};
 }
-
-const FACTORY_SNAPSHOT_RE = /^\.\.\.([A-Za-z0-9_$]+)$/;
 
 /** The first argument of a call span, or null. Regex literals the walk
  * recognized are skipped, so a char class holding ) cannot corrupt the
@@ -664,15 +673,71 @@ function firstArg(src: string, span: Span, regexes: Span[]): string | null {
 	return src.slice(span.start + 1, span.end);
 }
 
-/** The second argument of a mock.module( call span (the factory), or null. */
-function factoryArg(src: string, span: Span, regexes: Span[]): string | null {
-	const first = firstArg(src, span, regexes);
-	if (first === null) return null;
-	const comma = span.start + 1 + first.length;
-	return src.slice(comma + 1, span.end);
+/** Removes comments and all whitespace, leaving bare statement text. */
+function bareStatements(s: string): string {
+	let out = "";
+	let i = 0;
+	while (i < s.length) {
+		const ch = s.charAt(i);
+		if (ch === "/" && s.charAt(i + 1) === "*") {
+			const end = s.indexOf("*/", i + 2);
+			if (end === -1) return out;
+			i = end + 2;
+			continue;
+		}
+		if (ch === "/" && s.charAt(i + 1) === "/") {
+			const end = s.indexOf("\n", i + 2);
+			if (end === -1) return out;
+			i = end;
+			continue;
+		}
+		out += /\s/.test(ch) ? "" : ch;
+		i++;
+	}
+	return out;
 }
 
-/** The innermost live hook whose span contains the index, or null. */
+/** The canonical restore statements of a live hook's callback body — one
+ * entry per top-level mock.module( statement, each starting a statement,
+ * each matching the canonical shape, each with a distinct specifier — or
+ * null when the hook's first argument is not a literal brace-bodied callback
+ * holding exactly such statements: a mock.module( nested at any depth, not
+ * at statement start, duplicated, or a `return`/`throw` in the body all
+ * reject (blockers 5, 12, 15, 24, 25). */
+export function parseRestoreHook(
+	src: string,
+	h: HookSpan,
+	regexes: Span[],
+): { spec: string; snap: string }[] | null {
+	const raw = firstArg(src, { start: h.start, end: h.end }, regexes);
+	if (raw === null) return null;
+	const bare = bareStatements(raw);
+	const cb = CALLBACK_RE.exec(bare);
+	if (!cb) return null;
+	// CALLBACK_RE includes the body's opening brace; the body runs from just
+	// past it to the argument's final brace.
+	if (!bare.endsWith("}")) return null;
+	const body = bare.slice(cb[0].length, -1);
+	if (/\b(return|throw)\b/.test(body)) return null;
+	const specs: { spec: string; snap: string }[] = [];
+	let idx = body.indexOf(USE_TOKEN);
+	while (idx !== -1) {
+		// Statement start: the body's first token, or right after a `;`.
+		// Anything else nests the registration inside another statement.
+		if (idx > 0 && body.charAt(idx - 1) !== ";") return null;
+		const semi = body.indexOf(";", idx);
+		const end = semi === -1 ? body.length : semi + 1;
+		const m = STATEMENT_RE.exec(body.slice(idx, end));
+		if (!m) return null;
+		const entry = { spec: m[2] ?? "", snap: m[3] ?? "" };
+		if (specs.some((s) => s.spec === entry.spec)) return null;
+		specs.push(entry);
+		idx = body.indexOf(USE_TOKEN, end);
+	}
+	return specs.length > 0 ? specs : null;
+}
+
+/** The innermost hook whose span contains the index, or null. */
 function smallestContaining(hooks: HookSpan[], index: number): HookSpan | null {
 	let best: HookSpan | null = null;
 	for (const h of hooks) {
@@ -681,26 +746,6 @@ function smallestContaining(hooks: HookSpan[], index: number): HookSpan | null {
 		}
 	}
 	return best;
-}
-
-/** The hook's first argument must be a literal function expression: an arrow
- * or a function keyword. An intermediary call (afterAll(makeHook(...))) can
- * drop its callback, so it never counts (blocker 5). Matched on the raw
- * text so `function restore` keeps its keyword boundary. */
-function hookCallbackIsFunction(
-	src: string,
-	h: HookSpan,
-	regexes: Span[],
-): boolean {
-	const arg = firstArg(src, { start: h.start, end: h.end }, regexes);
-	if (arg === null) return false;
-	return HOOK_ARG_RE.test(arg);
-}
-
-/** True when the hook call executes at load: every brace open at its
- * position is a describe-callback function body (blocker 23). */
-function hookRunsAtLoad(h: HookSpan): boolean {
-	return h.brCtx.every((b) => b);
 }
 
 /** True when the hook can actually restore the specifier: file scope covers
@@ -716,34 +761,16 @@ function hookCoversAllUses(w: Walk, h: HookSpan, list: Use[]): boolean {
 	return list.every((u) => u.index > inner.start && u.index < inner.end);
 }
 
-/** True when v is the callback's immediate re-registration of the canonical
- * shape: after the callback's arrow or function keyword, inside no nested
- * function body, with the exact factory `() => ({ ...snapshot })`, and
- * snapshot a module-scope binding whose initializer is exactly
- * `{ ...NamespaceImport }` for an import whose specifier equals the mocked
- * one, declared before the specifier's first use (blockers 14, 21, 22). */
-function isCanonicalRestore(
-	src: string,
+/** True when the snapshot binding is a module-scope const whose initializer
+ * is exactly `{ ...namespaceImport }` for an import whose specifier equals
+ * the mocked one, declared before the specifier's first use (blockers 14,
+ * 21, 22). */
+function snapshotValid(
 	w: Walk,
-	h: HookSpan,
-	v: Use,
-	firstUseOfSpec: number,
+	snap: string,
 	spec: string,
+	firstUseOfSpec: number,
 ): boolean {
-	const regexes = w.regexes;
-	const starts = [...w.arrows, ...w.functionKws]
-		.filter((p) => h.start < p && p < v.index)
-		.sort((a, b) => a - b);
-	const callback = starts[0];
-	if (callback === undefined) return false;
-	const fn = v.fnBraces.filter((b) => b > callback);
-	if (fn.length > 0 && fn[fn.length - 1] !== fn[0]) return false;
-	const span = w.useSpans.get(v.index);
-	if (!span) return false;
-	const arg = factoryArg(src, span, regexes);
-	if (arg === null) return false;
-	const snap = FACTORY_RE.exec(arg.replace(/\s+/g, ""))?.[1];
-	if (!snap) return false;
 	const decl = w.moduleDecls.find(
 		(d) => d.word === snap && d.index < firstUseOfSpec,
 	);
@@ -760,21 +787,24 @@ export function scanSource(
 	if (w.uses.length === 0) return null;
 	const usableHooks = w.hooks.filter((h) => {
 		if (Object.hasOwn(w.declaredNames, h.word)) return false;
-		if (!hookRunsAtLoad(h)) return false;
-		if (!hookCallbackIsFunction(src, h, w.regexes)) return false;
+		// Load-time registration only: every brace open at the hook call is a
+		// describe-callback body (blockers 23, 26, 27, 28, 29).
+		if (!h.brCtx.every((b) => b)) return false;
+		// Plain statement: the nearest significant character before the hook
+		// ends the previous statement (blockers 26, 27, 28).
+		if (!(h.prevSig === "" || ";{}".includes(h.prevSig))) return false;
 		const enc = w.groups.filter((g) => g.start < h.start && h.end < g.end);
 		if (enc.some((g) => g.kind === "test")) return false;
-		const desc = enc.filter((g) => g.kind === "describe");
-		if (desc.length > 0) {
-			const inner = desc.reduce((a, b) => (b.start > a.start ? b : a));
-			if (!inner.runnable) return false;
+		// Every enclosing describe must run — an outer skip skips the hooks
+		// inside (blockers 4, 9, 30).
+		if (!enc.filter((g) => g.kind === "describe").every((g) => g.runnable)) {
+			return false;
 		}
 		return true;
 	});
-	const live = usableHooks.filter(
-		(h) =>
-			!usableHooks.some((o) => o !== h && o.start < h.start && h.end < o.end),
-	);
+	const restores = usableHooks
+		.map((h) => ({ h, parsed: parseRestoreHook(src, h, w.regexes) ?? [] }))
+		.filter((p) => p.parsed.length > 0);
 	// Hooks never run in a file where no test statically runs (blocker 10).
 	const hasRunnableTest = w.groups.some(
 		(g) =>
@@ -798,20 +828,22 @@ export function scanSource(
 		const first = list[0];
 		if (!first) continue;
 		if (Object.hasOwn(exempt, spec)) continue;
-		const inHook = list
-			.map((u) => ({ u, h: smallestContaining(live, u.index) }))
-			.filter((p) => p.h !== null);
-		const ok =
-			hasRunnableTest &&
-			inHook.length === 1 &&
-			inHook[0]?.h !== null &&
-			inHook[0] !== undefined &&
-			isCanonicalRestore(src, w, inHook[0].h, inHook[0].u, first.index, spec) &&
-			hookCoversAllUses(w, inHook[0].h, list);
+		// Uses of this specifier inside any hook-shaped call, usable or not:
+		// more than one means ambiguous teardown order (blocker 12).
+		const inHooks = list.filter(
+			(u) => smallestContaining(w.hooks, u.index) !== null,
+		);
+		const covering = restores.filter(
+			(r) =>
+				r.parsed.some(
+					(p) => p.spec === spec && snapshotValid(w, p.snap, spec, first.index),
+				) && hookCoversAllUses(w, r.h, list),
+		);
+		const ok = hasRunnableTest && inHooks.length === 1 && covering.length === 1;
 		if (!ok) {
 			return {
 				line: first.line,
-				message: `mock.module( for ${JSON.stringify(spec)} has no single live afterAll/afterEach callback that re-registers the same specifier from the pre-mock snapshot (file-scope, or describe-scoped holding every use of the specifier)`,
+				message: `mock.module( for ${JSON.stringify(spec)} has no single live afterAll/afterEach callback whose entire body is the canonical re-registration mock.module(<same specifier>, () => ({ ...snapshot })) with the snapshot a module-scope { ...namespaceImport } const`,
 			};
 		}
 	}
@@ -876,7 +908,7 @@ export function main(): number {
 		);
 		for (const v of violations) console.error(`  ${v}`);
 		console.error(
-			"  Fix: re-register each mocked specifier exactly once from an at-load afterAll/afterEach whose first argument is a function expression and whose factory is () => ({ ...namespaceImport }), the namespace import matching the mocked specifier and the snapshot const declared before it (see src/dev.test.ts).",
+			"  Fix: re-register each mocked specifier exactly once, as the entire body of an at-load afterAll/afterEach whose factory is () => ({ ...namespaceImport }), the namespace import matching the mocked specifier and the snapshot const declared before it (see src/dev.test.ts).",
 		);
 		return 1;
 	}
