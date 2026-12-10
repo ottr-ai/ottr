@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createServer } from "node:net";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
+import { PostgresDatabase } from "./postgresDriver.ts";
 import { sqliteNumber } from "./sqliteDriver.ts";
 import { StoreQueue } from "./storeQueue.ts";
 import {
@@ -1033,4 +1034,36 @@ describe("PostgreSQL reserved driver and lifecycle", () => {
 			]).toEqual([{ value: marker }]);
 			await proxy.close();
 		});
+});
+
+// Server-free: the owner stub carries only the members run/exec/rollback touch
+// (serialize, execute, rollback, retry, refs), so the counter wiring is testable
+// without a PostgreSQL server.
+describe("PostgresDatabase.dataRev", () => {
+	test("bumps on write-shaped run/exec and never on reads", async () => {
+		const execute = async (): Promise<unknown[]> => {
+			const rows: unknown[] = [];
+			return Object.assign(rows, { affectedRows: 1, generated: false });
+		};
+		const owner = {
+			refs: 2,
+			serialize: async <T>(work: () => Promise<T>): Promise<T> => work(),
+			execute,
+			rollback: async (): Promise<void> => {},
+			retry: async <T>(attempt: () => Promise<T>): Promise<T> => attempt(),
+			queueContext: undefined,
+		} as unknown as ConstructorParameters<typeof PostgresDatabase>[1];
+		const db = new PostgresDatabase("ottr_datarev_stub", owner);
+		expect(db.dataRev).toBe(0);
+		await db.run("INSERT INTO t (v) VALUES ($1)", ["a"]);
+		expect(db.dataRev).toBe(1);
+		await db.run("SELECT 1");
+		await db.query("SELECT 1").all();
+		await db.query("SELECT 1").get();
+		expect(db.dataRev).toBe(1);
+		await db.exec("UPDATE t SET v = 'b'");
+		expect(db.dataRev).toBe(2);
+		await db.exec("BEGIN");
+		expect(db.dataRev).toBe(2);
+	});
 });

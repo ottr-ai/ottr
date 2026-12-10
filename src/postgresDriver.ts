@@ -634,6 +634,9 @@ export async function closePostgresBackend(): Promise<void> {
 /** A schema reference on the tenant's single reserved, serialized connection. */
 export class PostgresDatabase {
 	readonly schema: string;
+	/** Bumped after every successful write-shaped run/exec; ProjectStore's task-list
+	 * cache compares it to detect writes (docs/specs/task-list-cache.md). */
+	dataRev = 0;
 	private readonly owner: PostgresBackend;
 	private closed = false;
 
@@ -679,17 +682,20 @@ export class PostgresDatabase {
 	}
 
 	async run(text: string, params: unknown[] = []): Promise<SQLiteChanges> {
-		return this.serialize(async () => {
+		const result = await this.serialize(async () => {
 			const rows = await this.owner.execute(text, params, this.schema);
 			const id = rows.generated ? (rows[0]?.id ?? 0) : 0;
 			if (typeof id !== "number" && typeof id !== "bigint")
 				throw new Error("PostgreSQL returned an invalid inserted ID.");
 			return { changes: rows.affectedRows, lastInsertRowid: id };
 		});
+		if (isWriteSql(text)) this.dataRev++;
+		return result;
 	}
 
 	async exec(text: string): Promise<void> {
 		await this.rows(text, []);
+		if (isWriteSql(text)) this.dataRev++;
 	}
 	async rollback(): Promise<void> {
 		await this.serialize(() => this.owner.rollback());

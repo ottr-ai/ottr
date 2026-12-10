@@ -497,6 +497,13 @@ interface TaskRow {
 	kind: string;
 }
 
+/** The row projection the list read selects: every TaskRow column but the four wide
+ * ones (LIST_WIDE_COLUMNS). */
+type TaskListRow = Omit<
+	TaskRow,
+	"diff_text" | "details" | "report" | "diff_files"
+>;
+
 /** One fork_branch row. */
 interface ForkBranchRow {
 	fork_id: number;
@@ -1830,6 +1837,14 @@ export class ProjectStore {
 	 * it. Assigned after the migrations (OTTR-884 merge): the fills start on the
 	 * migrated database. */
 	backfill: Promise<void> = Promise.resolve();
+
+	/** Raw TASK_LIST_COLUMNS rows of the last list read, and the driver write counter
+	 * they were read at (docs/specs/task-list-cache.md): every write through this
+	 * store's connection bumps the counter at the driver seam, so an equal counter
+	 * means the rows are current. toListedTask still maps per call, so callers keep
+	 * today's fresh row objects and no mutable state is shared. */
+	private taskListCache: TaskListRow[] | null = null;
+	private taskListCacheRev = -1;
 
 	private constructor(projectPath: string, db: StoreDatabase) {
 		this.path = projectPath;
@@ -5553,17 +5568,32 @@ export class ProjectStore {
 
 	async listTasks(): Promise<ListedTask[]> {
 		return this.queue.run(async () => {
-			return (
-				await this.db
-					.query<
-						Omit<TaskRow, "diff_text" | "details" | "report" | "diff_files">,
-						[]
-					>(
-						`SELECT ${TASK_LIST_COLUMNS} FROM tasks ORDER BY created_at DESC, insertion_ordinal DESC`,
-					)
-					.all()
-			).map((row) => toListedTask(this.name, row));
+			const rev = this.db.dataRev;
+			if (this.taskListCache === null || this.taskListCacheRev !== rev) {
+				this.taskListCache = await this.queryTaskListRows();
+				this.taskListCacheRev = rev;
+			}
+			return this.taskListCache.map((row) => toListedTask(this.name, row));
 		});
+	}
+
+	/** The list read with no cache: the pre-OTTR-1438 path. The property-test oracle
+	 * and the benchmark baseline (scripts/bench-list-reads.ts); product code does
+	 * not call it. */
+	async listTasksUncached(): Promise<ListedTask[]> {
+		return this.queue.run(async () => {
+			return (await this.queryTaskListRows()).map((row) =>
+				toListedTask(this.name, row),
+			);
+		});
+	}
+
+	private async queryTaskListRows(): Promise<TaskListRow[]> {
+		return await this.db
+			.query<TaskListRow, []>(
+				`SELECT ${TASK_LIST_COLUMNS} FROM tasks ORDER BY created_at DESC, insertion_ordinal DESC`,
+			)
+			.all();
 	}
 
 	async claimTurn(

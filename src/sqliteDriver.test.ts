@@ -3,7 +3,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SQLiteDatabase, sqliteNumber } from "./sqliteDriver.ts";
+import { isWriteSql, SQLiteDatabase, sqliteNumber } from "./sqliteDriver.ts";
 import fc from "./test/properties.ts";
 
 const root = mkdtempSync(join(tmpdir(), "sqlite-driver-"));
@@ -256,4 +256,59 @@ test("public numeric IDs accept only exact safe integers", () => {
 		Number.MAX_SAFE_INTEGER + 1,
 	])
 		expect(() => sqliteNumber(value)).toThrow(RangeError);
+});
+
+describe("isWriteSql", () => {
+	test("names every DML and DDL form a write", () => {
+		for (const sql of [
+			"INSERT INTO tasks (id) VALUES ('x')",
+			"UPDATE tasks SET title = 'x'",
+			"DELETE FROM tasks WHERE id = 'x'",
+			"REPLACE INTO tasks (id) VALUES ('x')",
+			"VACUUM INTO 'copy.db'",
+			"CREATE INDEX idx ON tasks (created_at)",
+			"ALTER TABLE tasks ADD COLUMN note TEXT",
+			"DROP TABLE tasks_migrating",
+			"ATTACH DATABASE 'x.db' AS other",
+			"REINDEX tasks",
+			"WITH t AS (SELECT 1) INSERT INTO tasks SELECT * FROM t",
+			"insert into tasks values (1)",
+		])
+			expect(isWriteSql(sql)).toBe(true);
+	});
+
+	test("leaves reads and transaction control alone", () => {
+		for (const sql of [
+			"SELECT id FROM tasks",
+			"PRAGMA journal_mode",
+			"PRAGMA table_info(tasks)",
+			"EXPLAIN QUERY PLAN SELECT id FROM tasks",
+			"BEGIN",
+			"COMMIT",
+			"ROLLBACK",
+			// Column names that embed a verb are one word and must not match.
+			"SELECT created_at, deleted_at, replaced_by FROM tasks WHERE updated_at > 0",
+		])
+			expect(isWriteSql(sql)).toBe(false);
+	});
+});
+
+describe("SQLiteDatabase.dataRev", () => {
+	test("bumps on write-shaped run/exec and never on reads", async () => {
+		const file = join(root, "datarev.db");
+		const db = new SQLiteDatabase(file);
+		expect(db.dataRev).toBe(0);
+		await db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+		const afterCreate = db.dataRev;
+		expect(afterCreate).toBeGreaterThan(0);
+		await db.run("INSERT INTO t (v) VALUES ('a')");
+		expect(db.dataRev).toBe(afterCreate + 1);
+		await db.query("SELECT v FROM t").all();
+		await db.query("SELECT v FROM t").get();
+		await db.run("SELECT v FROM t");
+		expect(db.dataRev).toBe(afterCreate + 1);
+		await db.exec("UPDATE t SET v = 'b'");
+		expect(db.dataRev).toBe(afterCreate + 2);
+		await db.close();
+	});
 });
