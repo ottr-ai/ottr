@@ -160,7 +160,7 @@ components:
     padding: "0 12px"
   button-danger:
     backgroundColor: "transparent"
-    textColor: "{colors.crit}"
+    textColor: "{colors.crit-text}"
     rounded: "{rounded.md}"
   input:
     backgroundColor: "{colors.well}"
