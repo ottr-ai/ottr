@@ -13,7 +13,11 @@ import {
 import { parseProductionCheck } from "../src/productionCheck.ts";
 // The sandbox_run tool's client: a leaf module (node builtins + the shared
 // validation contract only), so the extension keeps loading standalone.
-import { runSandboxViaBoard, sandboxRequestError } from "../src/sandboxRun.ts";
+import {
+	longWaitFetchInit,
+	runSandboxViaBoard,
+	sandboxRequestError,
+} from "../src/sandboxRun.ts";
 
 export { hasAcceptanceSection };
 
