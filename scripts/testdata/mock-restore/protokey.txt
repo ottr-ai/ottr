@@ -1,0 +1,14 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 1): a local
+// toString( must not count as a hook name (inherited keys never match), so the
+// mock has no teardown and the guard must fail this file.
+import { mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+const toString = (fn: () => void): (() => void) => () => {};
+mock.module("./dep.ts", () => ({ ...dep }));
+toString(() => {
+	mock.module("./dep.ts", () => ({ ...realDep }));
+});
+
+test("uses dep", () => {});

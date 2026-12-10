@@ -25,6 +25,8 @@ describe("dev board bootstrap", () => {
 		seedDemoOmp: (root: string) => join(root, "omp-agent"),
 		startDemoAlate: () => "http://127.0.0.1:9",
 	}));
+	// unrestorable: importing the real module starts the server, which is
+	// exactly what this mock prevents, and no later test file imports it.
 	mock.module("./server.ts", () => {
 		serverLoads.push(1);
 		return {};

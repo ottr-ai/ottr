@@ -1,0 +1,13 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 1): the hook
+// re-registers the same module but builds a FRESH STUB, so later files read
+// value 2 instead of the real value. The guard must fail this file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+mock.module("./dep.ts", () => ({ ...dep }));
+afterAll(() => {
+	mock.module("./dep.ts", () => ({ value: 2 }));
+});
+
+test("uses dep", () => {});

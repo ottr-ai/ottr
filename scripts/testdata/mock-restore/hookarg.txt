@@ -1,0 +1,12 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 1): the
+// mock.module( sits in the hook call's ARGUMENTS, so it runs at registration
+// while the registered callback stays empty. The guard must fail this file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+const makeHook = (fn: () => void): (() => void) => () => {};
+mock.module("./dep.ts", () => ({ ...dep }));
+afterAll(makeHook(mock.module("./dep.ts", () => ({ ...realDep }))));
+
+test("uses dep", () => {});

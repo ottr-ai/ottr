@@ -1,0 +1,13 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 1): the hook
+// re-registers a DIFFERENT module, so dep.ts's stub still reaches later files.
+// The guard must fail this file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+mock.module("./dep.ts", () => ({ ...dep }));
+afterAll(() => {
+	mock.module("./other.ts", () => ({ ...realDep }));
+});
+
+test("uses dep", () => {});

@@ -16,6 +16,15 @@ const TOKEN = ["mock", ".module("].join("");
 const SCRIPT = join(import.meta.dir, "check-mock-restores.ts");
 const FIXTURES = join(import.meta.dir, "testdata", "mock-restore");
 
+// Stryker sandboxes copy the tree without .git (OTTR-1422 send-back 1), so the
+// live-repo invariant below only runs where git resolves a work tree.
+const inGitRepo =
+	spawnSync("git", ["rev-parse", "--is-inside-work-tree"], {
+		cwd: import.meta.dir,
+		encoding: "utf8",
+		stdio: "ignore",
+	}).status === 0;
+
 const fixture = (name: string): string =>
 	readFileSync(join(FIXTURES, name), "utf8");
 
@@ -46,6 +55,38 @@ describe("mock.module restore guard", () => {
 		expect(scanSource(fixture("hardstrings.txt"))).toBeNull();
 	});
 
+	test("fails a hook that re-registers a different module", () => {
+		expect(scanSource(fixture("wrongmodule.txt"))).not.toBeNull();
+	});
+
+	test("fails a hook whose factory builds a fresh stub instead of the snapshot", () => {
+		expect(scanSource(fixture("secondstub.txt"))).not.toBeNull();
+	});
+
+	test("fails a restore hook inside describe.skip, which never runs", () => {
+		expect(scanSource(fixture("skippedhook.txt"))).not.toBeNull();
+	});
+
+	test("fails when mock.module( sits in the hook call's arguments, not its callback", () => {
+		expect(scanSource(fixture("hookarg.txt"))).not.toBeNull();
+	});
+
+	test("fails an inherited-key pseudo-hook such as a local toString", () => {
+		expect(scanSource(fixture("protokey.txt"))).not.toBeNull();
+	});
+
+	test("passes valid TypeScript whose regex literal quotes the token", () => {
+		expect(scanSource(fixture("regexuse.txt"))).toBeNull();
+	});
+
+	test("keeps the hook span intact across a regex char class holding )", () => {
+		expect(scanSource(fixture("regexparen.txt"))).toBeNull();
+	});
+
+	test("passes a registration marked unrestorable", () => {
+		expect(scanSource(fixture("exempted.txt"))).toBeNull();
+	});
+
 	test("a string literal that quotes the token does not trigger the guard", () => {
 		const src = `const s = "mock.module(";\nexport const t = 1;`;
 		expect(scanSource(src)).toBeNull();
@@ -53,15 +94,18 @@ describe("mock.module restore guard", () => {
 
 	// The live reader: the guard's own walk over git's real tracked-file list.
 	// Fails here the moment any tracked test file in this repo leaks a mock.
-	test("every tracked *.test.ts file in this repo passes the guard", () => {
-		const root = repoRoot();
-		const files = listTrackedTestFiles(root);
-		expect(files.length).toBeGreaterThan(0);
-		for (const f of files) {
-			const v = scanSource(readFileSync(join(root, f), "utf8"));
-			expect(v, `${f}: ${v?.message ?? "clean"}`).toBeNull();
-		}
-	});
+	test.skipIf(!inGitRepo)(
+		"every tracked *.test.ts file in this repo passes the guard",
+		() => {
+			const root = repoRoot();
+			const files = listTrackedTestFiles(root);
+			expect(files.length).toBeGreaterThan(0);
+			for (const f of files) {
+				const v = scanSource(readFileSync(join(root, f), "utf8"));
+				expect(v, `${f}: ${v?.message ?? "clean"}`).toBeNull();
+			}
+		},
+	);
 
 	test("exits 2 outside a git repo, so a broken scan never reads as clean", () => {
 		const dir = mkdtempSync(join(tmpdir(), "ottr-mockguard-nogit-"));
@@ -89,7 +133,7 @@ describe("mock.module restore guard", () => {
 			});
 			expect(run.status).toBe(1);
 			expect(run.stderr).toContain("bad.test.ts");
-			expect(run.stderr).toContain("re-registers the real module");
+			expect(run.stderr).toContain("same specifier");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

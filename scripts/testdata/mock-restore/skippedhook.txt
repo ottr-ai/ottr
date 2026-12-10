@@ -1,0 +1,15 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 1): the
+// restore hook lives inside describe.skip, which never runs, so the stub still
+// reaches later files. The guard must fail this file.
+import { afterAll, describe, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+mock.module("./dep.ts", () => ({ ...dep }));
+describe.skip("skipped group", () => {
+	afterAll(() => {
+		mock.module("./dep.ts", () => ({ ...realDep }));
+	});
+});
+
+test("uses dep", () => {});

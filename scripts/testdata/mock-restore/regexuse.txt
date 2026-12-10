@@ -1,0 +1,10 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 1): text
+// inside a regex literal is not a call, so the guard must pass this file even
+// though the regex quotes the token.
+import { expect, test } from "bun:test";
+
+const pattern = /mock.module(foo)/;
+
+test("matches patterns", () => {
+	expect(pattern.test("x")).toBe(false);
+});

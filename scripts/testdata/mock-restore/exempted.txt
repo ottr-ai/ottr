@@ -1,0 +1,15 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 1): a
+// registration marked unrestorable is exempt, so the guard passes this file
+// though the marked module never re-registers.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+mock.module("./dep.ts", () => ({ ...dep }));
+afterAll(() => {
+	mock.module("./dep.ts", () => ({ ...realDep }));
+});
+// unrestorable: importing the real module starts a server.
+mock.module("./side-effect.ts", () => ({ started: false }));
+
+test("uses dep", () => {});
