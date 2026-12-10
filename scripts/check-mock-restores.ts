@@ -10,23 +10,33 @@
  *       mock.module(<same specifier>, () => ({ ...snapshot }));
  *   });
  *
- * - The hook sits at file scope (no describe/test group around it), or inside
- *   a running describe whose body holds EVERY use of that specifier — a
- *   registration a later group installs would survive a hook that ran before
- *   it. src/dev.test.ts's describe-scoped hook is the second case: the
- *   OTTR-1399 probe file loads dev.test.ts and runs its own test after the
- *   group completes, and only a describe-scoped hook restores in between.
+ * - The hook call must EXECUTE AT LOAD: every brace open at its position is
+ *   a describe-callback function body. A hook inside an if block, a bare
+ *   block, an IIFE, or a never-called function never registers (OTTR-1422
+ *   send-back 3, blocker 23).
+ * - The hook's first argument is a literal function expression: an arrow or
+ *   a function keyword. An intermediary call (afterAll(makeHook(...))) can
+ *   drop its callback, so it never counts (blocker 5).
  * - The hook callee is the bare imported name; a local binding named
- *   afterAll/afterEach shadowing bun's hook invalidates the hooks.
+ *   afterAll/afterEach shadowing bun's hook invalidates the hooks (blocker
+ *   17). A hook inside a test body or a skipped describe never runs
+ *   (blockers 4, 9, 10).
  * - The re-registration sits in the callback's immediate body: after the
- *   callback's arrow or `function` keyword, and inside no function body
- *   nested below it (bun calls the callback, not a function it returns).
+ *   callback's arrow or function keyword, inside no function body nested
+ *   below it — bun calls the callback, not a function it returns (blocker
+ *   15). Function-expression callbacks count (blocker 16).
  * - The factory is exactly `() => ({ ...snapshot })` — a fresh stub or a
- *   spread with extra properties still leaks the stub.
- * - `snapshot` is a module-scope const/let/var declared before the
- *   specifier's first use in the file (a live namespace's bindings follow
- *   the mock; a plain object spread does not — the OTTR-1399 fix pattern in
- *   src/dev.test.ts and scripts/update-image.test.ts).
+ *   spread with extra properties still leaks the stub (blocker 13).
+ * - `snapshot` is a module-scope binding whose initializer is exactly
+ *   `{ ...NamespaceImport }` for a namespace import whose module specifier
+ *   equals the mocked specifier, declared before the specifier's first use.
+ *   A live namespace's bindings follow the mock; only a spread of the
+ *   namespace import taken before the mock copies the real module (blockers
+ *   14, 21, 22 — the OTTR-1399 trap).
+ * - Scope: a file-scope hook covers every use of the specifier. A hook
+ *   inside a describe is valid only when that describe runs and its body
+ *   holds every use of the specifier — a registration a later group
+ *   installs survives a hook that ran before it (blocker 11).
  * - A file in which no test statically runs (all test/it declarations are
  *   skip/todo/x-forms) never reaches its hooks, so any mock.module( call in
  *   it violates. skipIf conditions stay undecidable and count as runnable.
@@ -39,11 +49,15 @@
  *
  * Scanner contract: comments, string bodies, template text, and regex
  * literals never count as calls; callee names are read across comments (so
- * `describe./* c *​/ skip(...)` still reads as skip). Exits 0 when clean, 1
- * naming each violating file and line, 2 when the tracked-file listing
- * fails, so a broken scan never reads as clean. An unreadable file blocks
- * the run (exit 1). The scanner is a small lexical walker, not a full
- * parser; it is exact for the biome-formatted style this repo enforces.
+ * `describe./* c *​/ skip(...)` still reads as skip, and an unclassified
+ * describe fails the hooks inside it instead of passing them). A `/` after
+ * the closing paren of an if/while/for head starts a regex literal;
+ * elsewhere after `)` or `]` it is division (blockers 7, 8). Exits 0 when
+ * clean, 1 naming each violating file and line, 2 when the tracked-file
+ * listing fails, so a broken scan never reads as clean. An unreadable file
+ * blocks the run (exit 1). The scanner is a small lexical walker, not a
+ * full parser; it is exact for the biome-formatted style this repo
+ * enforces.
  */
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -54,6 +68,9 @@ const USE_TOKEN = "mock.module(";
 const IDENT_CHAR = /[A-Za-z0-9_$]/;
 const GROUP_RE =
 	/^x?(describe|test|it|bench)(\.(only|skip|todo|each|failing|skipIf|if|unless))?$/;
+const DESCRIBE_RE = /^x?describe(\.[a-z]+)?$/;
+const CONTROL_RE = /^(if|while|for)$/;
+const HOOK_ARG_RE = /^(function\b|\s*\(.*?\)\s*=>)/;
 /** The canonical restore factory, whitespace stripped. */
 const FACTORY_RE = /^\(\)=>\(\{\.\.\.([A-Za-z0-9_$]+)\}\)$/;
 /** Keywords after which a `/` starts a regex literal instead of division. */
@@ -103,7 +120,7 @@ type Use = {
 	fnBraces: number[];
 };
 type Span = { start: number; end: number };
-type HookSpan = Span & { word: string };
+type HookSpan = Span & { word: string; brCtx: boolean[] };
 type GroupSpan = Span & { kind: "describe" | "test"; runnable: boolean };
 type Walk = {
 	uses: Use[];
@@ -111,8 +128,10 @@ type Walk = {
 	groups: GroupSpan[];
 	arrows: number[];
 	functionKws: number[];
+	regexes: Span[];
 	useSpans: Map<number, Span>;
-	moduleDecls: { word: string; index: number }[];
+	moduleDecls: { word: string; index: number; spreadOf: string | null }[];
+	imports: Record<string, string>;
 	declaredNames: Record<string, true>;
 };
 
@@ -123,21 +142,37 @@ export function walk(src: string): Walk {
 	const groups: GroupSpan[] = [];
 	const arrows: number[] = [];
 	const functionKws: number[] = [];
+	const regexes: Span[] = [];
 	const useSpans = new Map<number, Span>();
-	const moduleDecls: { word: string; index: number }[] = [];
+	const moduleDecls: {
+		word: string;
+		index: number;
+		spreadOf: string | null;
+	}[] = [];
+	const imports: Record<string, string> = {};
 	const declaredNames: Record<string, true> = {};
 	const openUses = new Map<number, Use>();
-	const parenStack: number[] = [];
-	const braceStack: { start: number; isFn: boolean }[] = [];
+	const parenStack: {
+		start: number;
+		isDescribeCall: boolean;
+		isControlHead: boolean;
+		brCtx: boolean[];
+	}[] = [];
+	const braceStack: { start: number; isFn: boolean; inDescribe: boolean }[] =
+		[];
+	let describeCallDepth = 0;
 	let fnDepth = 0;
+	let afterControlParen = false;
 	let line = 1;
 	let declPending = false;
 	let fnNamePending = false;
 	let fnBodyPending = false;
 	let arrowBodyPending = false;
 
-	// Walks backwards past whitespace and comments (line and block), so a
-	// callee name survives biome's `describe./* c */ skip(...)` formatting.
+	// Walks backwards past whitespace and comments (block comments, whole-line
+	// comments, and trailing inline comments), so a callee name survives
+	// biome's `describe./* c */ skip(...)` and `describe. // c\n skip(...)`
+	// formatting.
 	const skipBack = (j: number): number => {
 		while (j >= 0) {
 			const ch = src.charAt(j);
@@ -147,12 +182,12 @@ export function walk(src: string): Walk {
 				j = open - 1;
 				continue;
 			}
-			if (ch === "\n") {
-				const ls = src.lastIndexOf("\n", j - 1) + 1;
-				if (src.slice(ls, j).trimStart().startsWith("//")) {
-					j = ls - 1;
-					continue;
-				}
+			const ls = src.lastIndexOf("\n", Math.max(0, j)) + 1;
+			const seg = src.slice(ls, j + 1);
+			const comment = seg.indexOf("//");
+			if (comment !== -1) {
+				j = ls + comment - 1;
+				continue;
 			}
 			if (/\S/.test(ch)) return j;
 			j--;
@@ -249,14 +284,17 @@ export function walk(src: string): Walk {
 	};
 
 	// A `/` after an operator, an opening bracket, or a regex keyword starts a
-	// regex literal; after an identifier, a number, or a closing bracket it is
-	// division. The standard heuristic, exact for this repo's formatted style.
+	// regex literal; after the closing paren of an if/while/for head it starts
+	// one too (the statement form `if (c) /re/.test(x)`); after any other `)`,
+	// `]`, or a plain identifier it is division. The standard heuristic,
+	// exact for this repo's formatted style.
 	const regexStarts = (slashIdx: number): boolean => {
 		let j = slashIdx - 1;
 		while (j >= 0 && /\s/.test(src.charAt(j))) j--;
 		if (j < 0) return true;
 		const prev = src.charAt(j);
-		if (prev === ")" || prev === "]") return false;
+		if (prev === "]") return false;
+		if (prev === ")") return afterControlParen;
 		if (IDENT_CHAR.test(prev)) {
 			let ws = j;
 			while (ws > 0 && IDENT_CHAR.test(src.charAt(ws - 1))) ws--;
@@ -303,6 +341,62 @@ export function walk(src: string): Walk {
 		return slashIdx + 1;
 	};
 
+	// Parses `import * as NAME from "SPEC"` at the import keyword; null for
+	// any other import form.
+	const parseNamespaceImport = (
+		kwIdx: number,
+	): { name: string; spec: string } | null => {
+		let j = kwIdx + 6;
+		while (j < src.length && /\s/.test(src.charAt(j))) j++;
+		if (src.charAt(j) !== "*") return null;
+		j++;
+		while (j < src.length && /\s/.test(src.charAt(j))) j++;
+		if (!src.startsWith("as", j)) return null;
+		j += 2;
+		while (j < src.length && /\s/.test(src.charAt(j))) j++;
+		let k = j;
+		while (k < src.length && IDENT_CHAR.test(src.charAt(k))) k++;
+		const name = src.slice(j, k);
+		if (!name) return null;
+		j = k;
+		while (j < src.length && /\s/.test(src.charAt(j))) j++;
+		if (!src.startsWith("from", j)) return null;
+		j += 4;
+		while (j < src.length && /\s/.test(src.charAt(j))) j++;
+		const q = src.charAt(j);
+		if (q !== "'" && q !== '"') return null;
+		j++;
+		let m = j;
+		while (m < src.length && src.charAt(m) !== q) {
+			if (src.charAt(m) === "\\") m++;
+			m++;
+		}
+		return { name, spec: src.slice(j, m) };
+	};
+
+	// Parses the initializer after a `const NAME` binding; returns the spread
+	// source identifier only for the exact form `= { ...IDENT }`.
+	const parseSpreadInit = (afterName: number): string | null => {
+		let j = afterName;
+		while (j < src.length && /\s/.test(src.charAt(j))) j++;
+		if (src.charAt(j) !== "=") return null;
+		j++;
+		while (j < src.length && /\s/.test(src.charAt(j))) j++;
+		if (src.charAt(j) !== "{") return null;
+		j++;
+		const innerStart = j;
+		let depth = 1;
+		while (j < src.length && depth > 0) {
+			const ch = src.charAt(j);
+			if (ch === "{") depth++;
+			else if (ch === "}") depth--;
+			j++;
+		}
+		if (depth !== 0) return null;
+		const inner = src.slice(innerStart, j - 1).replace(/\s+/g, "");
+		return FACTORY_SNAPSHOT_RE.exec(inner)?.[1] ?? null;
+	};
+
 	const scanCode = (i: number, inTplExpr: boolean): number => {
 		let braceDepth = 0;
 		while (i < src.length) {
@@ -330,10 +424,12 @@ export function walk(src: string): Walk {
 			}
 			if (c === "'" || c === '"') {
 				i = scanString(i);
+				afterControlParen = false;
 				continue;
 			}
 			if (c === "`") {
 				i = scanTemplate(i + 1);
+				afterControlParen = false;
 				continue;
 			}
 			if (c === "=" && src.charAt(i + 1) === ">") {
@@ -345,48 +441,69 @@ export function walk(src: string): Walk {
 			if (c === "{") {
 				braceDepth++;
 				const isFn = arrowBodyPending || fnBodyPending;
-				braceStack.push({ start: i, isFn });
+				braceStack.push({
+					start: i,
+					isFn,
+					inDescribe: describeCallDepth > 0,
+				});
 				if (isFn) fnDepth++;
 				arrowBodyPending = false;
 				fnBodyPending = false;
 				declPending = false;
 				fnNamePending = false;
+				afterControlParen = false;
 				i++;
 				continue;
 			}
 			if (c === "}") {
 				if (inTplExpr && braceDepth === 0) return i;
+				braceDepth--;
 				const top = braceStack.pop();
 				if (top?.isFn) fnDepth--;
-				braceDepth--;
+				afterControlParen = false;
 				i++;
 				continue;
 			}
 			if (c === "(") {
-				parenStack.push(i);
+				const name = calleeName(i);
+				const isDescribeCall = DESCRIBE_RE.test(name);
+				if (isDescribeCall) describeCallDepth++;
+				parenStack.push({
+					start: i,
+					isDescribeCall,
+					isControlHead: CONTROL_RE.test(name),
+					brCtx: braceStack.map((b) => b.isFn && b.inDescribe),
+				});
 				arrowBodyPending = false;
 				fnNamePending = false;
 				declPending = false;
+				afterControlParen = false;
 				i++;
 				continue;
 			}
 			if (c === ")") {
-				const start = parenStack.pop();
-				if (start !== undefined) {
-					const u = openUses.get(start);
-					if (u) useSpans.set(u.index, { start, end: i });
+				const entry = parenStack.pop();
+				if (entry) {
+					if (entry.isDescribeCall) describeCallDepth--;
+					const u = openUses.get(entry.start);
+					if (u) useSpans.set(u.index, { start: entry.start, end: i });
 					else {
-						const word = bareHookWord(start);
+						const word = bareHookWord(entry.start);
 						if (word) {
-							hooks.push({ start, end: i, word });
+							hooks.push({
+								start: entry.start,
+								end: i,
+								word,
+								brCtx: entry.brCtx,
+							});
 						} else {
-							const name = calleeName(start);
+							const name = calleeName(entry.start);
 							const m = GROUP_RE.exec(name);
 							if (m) {
 								const x = name.startsWith("x");
 								const mod = m[2] ? m[2].slice(1) : "";
 								groups.push({
-									start,
+									start: entry.start,
 									end: i,
 									kind: name.includes("describe") ? "describe" : "test",
 									runnable: !x && mod !== "skip" && mod !== "todo",
@@ -394,13 +511,19 @@ export function walk(src: string): Walk {
 							}
 						}
 					}
+					afterControlParen = entry.isControlHead;
 				}
 				i++;
 				continue;
 			}
 			if (c === "/") {
-				if (regexStarts(i)) i = scanRegex(i);
-				else i++;
+				const regex = regexStarts(i);
+				afterControlParen = false;
+				if (regex) {
+					const end = scanRegex(i);
+					regexes.push({ start: i, end });
+					i = end;
+				} else i++;
 				continue;
 			}
 			if (
@@ -422,7 +545,12 @@ export function walk(src: string): Walk {
 				};
 				uses.push(use);
 				openUses.set(open, use);
-				parenStack.push(open);
+				parenStack.push({
+					start: open,
+					isDescribeCall: false,
+					isControlHead: false,
+					brCtx: [],
+				});
 				i = open + 1;
 				continue;
 			}
@@ -437,10 +565,19 @@ export function walk(src: string): Walk {
 						functionKws.push(i);
 						fnBodyPending = true;
 						fnNamePending = true;
+					} else if (word === "import") {
+						if (parenStack.length === 0 && fnDepth === 0) {
+							const ns = parseNamespaceImport(i);
+							if (ns) imports[ns.name] = ns.spec;
+						}
 					} else if (declPending) {
 						declaredNames[word] = true;
+						const spreadOf =
+							parenStack.length === 0 && fnDepth === 0
+								? parseSpreadInit(k)
+								: null;
 						if (parenStack.length === 0 && fnDepth === 0) {
-							moduleDecls.push({ word, index: i });
+							moduleDecls.push({ word, index: i, spreadOf });
 						}
 						declPending = false;
 					} else if (fnNamePending) {
@@ -451,6 +588,7 @@ export function walk(src: string): Walk {
 					declPending = false;
 					fnNamePending = false;
 				}
+				afterControlParen = false;
 				i = k;
 				continue;
 			}
@@ -462,6 +600,7 @@ export function walk(src: string): Walk {
 			arrowBodyPending = false;
 			declPending = false;
 			fnNamePending = false;
+			afterControlParen = false;
 			i++;
 		}
 		return i;
@@ -474,28 +613,34 @@ export function walk(src: string): Walk {
 		groups,
 		arrows,
 		functionKws,
+		regexes,
 		useSpans,
 		moduleDecls,
+		imports,
 		declaredNames,
 	};
 }
 
-/** The innermost live hook whose span contains the index, or null. */
-function smallestContaining(hooks: HookSpan[], index: number): HookSpan | null {
-	let best: HookSpan | null = null;
-	for (const h of hooks) {
-		if (h.start < index && index < h.end) {
-			if (!best || h.end - h.start < best.end - best.start) best = h;
-		}
-	}
-	return best;
-}
+const FACTORY_SNAPSHOT_RE = /^\.\.\.([A-Za-z0-9_$]+)$/;
 
-/** The second argument of a mock.module( call span (the factory), or null. */
-function factoryArg(src: string, span: Span): string | null {
+/** The first argument of a call span, or null. Regex literals the walk
+ * recognized are skipped, so a char class holding ) cannot corrupt the
+ * depth (blockers 7, 8). */
+function firstArg(src: string, span: Span, regexes: Span[]): string | null {
 	let depth = 0;
 	let j = span.start + 1;
+	let r = 0;
 	while (j < span.end) {
+		const cur = regexes[r];
+		if (cur !== undefined && cur.end <= j) {
+			r++;
+			continue;
+		}
+		if (cur !== undefined && cur.start <= j && j < cur.end) {
+			j = cur.end;
+			r++;
+			continue;
+		}
 		const ch = src.charAt(j);
 		if (ch === "'" || ch === '"') {
 			const q = ch;
@@ -512,24 +657,80 @@ function factoryArg(src: string, span: Span): string | null {
 			if (depth === 0) return null;
 			depth--;
 		} else if (ch === "," && depth === 0) {
-			return src.slice(j + 1, span.end);
+			return src.slice(span.start + 1, j);
 		}
 		j++;
 	}
-	return null;
+	return src.slice(span.start + 1, span.end);
+}
+
+/** The second argument of a mock.module( call span (the factory), or null. */
+function factoryArg(src: string, span: Span, regexes: Span[]): string | null {
+	const first = firstArg(src, span, regexes);
+	if (first === null) return null;
+	const comma = span.start + 1 + first.length;
+	return src.slice(comma + 1, span.end);
+}
+
+/** The innermost live hook whose span contains the index, or null. */
+function smallestContaining(hooks: HookSpan[], index: number): HookSpan | null {
+	let best: HookSpan | null = null;
+	for (const h of hooks) {
+		if (h.start < index && index < h.end) {
+			if (!best || h.end - h.start < best.end - best.start) best = h;
+		}
+	}
+	return best;
+}
+
+/** The hook's first argument must be a literal function expression: an arrow
+ * or a function keyword. An intermediary call (afterAll(makeHook(...))) can
+ * drop its callback, so it never counts (blocker 5). Matched on the raw
+ * text so `function restore` keeps its keyword boundary. */
+function hookCallbackIsFunction(
+	src: string,
+	h: HookSpan,
+	regexes: Span[],
+): boolean {
+	const arg = firstArg(src, { start: h.start, end: h.end }, regexes);
+	if (arg === null) return false;
+	return HOOK_ARG_RE.test(arg);
+}
+
+/** True when the hook call executes at load: every brace open at its
+ * position is a describe-callback function body (blocker 23). */
+function hookRunsAtLoad(h: HookSpan): boolean {
+	return h.brCtx.every((b) => b);
+}
+
+/** True when the hook can actually restore the specifier: file scope covers
+ * every use; a describe-scoped hook runs when its group completes, so its
+ * group must hold every use of the specifier — a registration a later group
+ * installs would survive it (blocker 11). */
+function hookCoversAllUses(w: Walk, h: HookSpan, list: Use[]): boolean {
+	const enclosing = w.groups.filter(
+		(g) => g.kind === "describe" && g.start < h.start && h.end < g.end,
+	);
+	if (enclosing.length === 0) return true;
+	const inner = enclosing.reduce((a, b) => (b.start > a.start ? b : a));
+	return list.every((u) => u.index > inner.start && u.index < inner.end);
 }
 
 /** True when v is the callback's immediate re-registration of the canonical
  * shape: after the callback's arrow or function keyword, inside no nested
  * function body, with the exact factory `() => ({ ...snapshot })`, and
- * snapshot declared at module scope before the specifier's first use. */
+ * snapshot a module-scope binding whose initializer is exactly
+ * `{ ...NamespaceImport }` for an import whose specifier equals the mocked
+ * one, declared before the specifier's first use (blockers 14, 21, 22). */
 function isCanonicalRestore(
 	src: string,
 	w: Walk,
 	h: HookSpan,
 	v: Use,
 	firstUseOfSpec: number,
+	spec: string,
 ): boolean {
+	const regexes = w.regexes;
 	const starts = [...w.arrows, ...w.functionKws]
 		.filter((p) => h.start < p && p < v.index)
 		.sort((a, b) => a - b);
@@ -539,24 +740,15 @@ function isCanonicalRestore(
 	if (fn.length > 0 && fn[fn.length - 1] !== fn[0]) return false;
 	const span = w.useSpans.get(v.index);
 	if (!span) return false;
-	const arg = factoryArg(src, span);
+	const arg = factoryArg(src, span, regexes);
 	if (arg === null) return false;
 	const snap = FACTORY_RE.exec(arg.replace(/\s+/g, ""))?.[1];
 	if (!snap) return false;
-	return w.moduleDecls.some((d) => d.word === snap && d.index < firstUseOfSpec);
-}
-
-/** True when the hook can actually restore the specifier: file scope covers
- * every use; a describe-scoped hook runs when its group completes, so its
- * group must hold every use of the specifier — a registration a later group
- * installs would survive it (OTTR-1422 send-back 2, blocker 11). */
-function hookCoversAllUses(w: Walk, h: HookSpan, list: Use[]): boolean {
-	const enclosing = w.groups.filter(
-		(g) => g.kind === "describe" && g.start < h.start && h.end < g.end,
+	const decl = w.moduleDecls.find(
+		(d) => d.word === snap && d.index < firstUseOfSpec,
 	);
-	if (enclosing.length === 0) return true;
-	const inner = enclosing.reduce((a, b) => (b.start > a.start ? b : a));
-	return list.every((u) => u.index > inner.start && u.index < inner.end);
+	if (!decl || decl.spreadOf === null) return false;
+	return w.imports[decl.spreadOf] === spec;
 }
 
 /** The guard verdict for one file's text: null when the file passes the rule. */
@@ -568,12 +760,16 @@ export function scanSource(
 	if (w.uses.length === 0) return null;
 	const usableHooks = w.hooks.filter((h) => {
 		if (Object.hasOwn(w.declaredNames, h.word)) return false;
+		if (!hookRunsAtLoad(h)) return false;
+		if (!hookCallbackIsFunction(src, h, w.regexes)) return false;
 		const enc = w.groups.filter((g) => g.start < h.start && h.end < g.end);
 		if (enc.some((g) => g.kind === "test")) return false;
 		const desc = enc.filter((g) => g.kind === "describe");
-		if (desc.length === 0) return true;
-		const inner = desc.reduce((a, b) => (b.start > a.start ? b : a));
-		return inner.runnable;
+		if (desc.length > 0) {
+			const inner = desc.reduce((a, b) => (b.start > a.start ? b : a));
+			if (!inner.runnable) return false;
+		}
+		return true;
 	});
 	const live = usableHooks.filter(
 		(h) =>
@@ -610,7 +806,7 @@ export function scanSource(
 			inHook.length === 1 &&
 			inHook[0]?.h !== null &&
 			inHook[0] !== undefined &&
-			isCanonicalRestore(src, w, inHook[0].h, inHook[0].u, first.index) &&
+			isCanonicalRestore(src, w, inHook[0].h, inHook[0].u, first.index, spec) &&
 			hookCoversAllUses(w, inHook[0].h, list);
 		if (!ok) {
 			return {
@@ -680,7 +876,7 @@ export function main(): number {
 		);
 		for (const v of violations) console.error(`  ${v}`);
 		console.error(
-			"  Fix: re-register each mocked specifier exactly once from a file-scope afterAll/afterEach callback whose factory is () => ({ ...snapshot }) with the snapshot a module-scope const declared before the specifier's first use (see src/dev.test.ts).",
+			"  Fix: re-register each mocked specifier exactly once from an at-load afterAll/afterEach whose first argument is a function expression and whose factory is () => ({ ...namespaceImport }), the namespace import matching the mocked specifier and the snapshot const declared before it (see src/dev.test.ts).",
 		);
 		return 1;
 	}

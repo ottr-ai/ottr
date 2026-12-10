@@ -1,0 +1,13 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 3,
+// blocker 7): a regex literal after an if head is a regex, not division, so
+// its body never counts as a call. The file mocks nothing and the guard must
+// pass it.
+import { expect, test } from "bun:test";
+
+const condition = true;
+
+if (condition) /mock.module(foo)/.test("x");
+
+test("matches patterns", () => {
+	expect(condition).toBe(true);
+});

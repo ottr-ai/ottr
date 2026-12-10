@@ -1,0 +1,14 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 3,
+// blocker 22): a live namespace alias is not a copy — its bindings follow
+// the mock, so later files still read the stub. The guard must fail this
+// file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = dep;
+mock.module("./dep.ts", () => ({ ...dep }));
+afterAll(() => {
+	mock.module("./dep.ts", () => ({ ...realDep }));
+});
+
+test("uses dep", () => {});

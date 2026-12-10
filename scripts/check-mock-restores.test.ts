@@ -136,6 +136,42 @@ describe("mock.module restore guard", () => {
 		expect(scanSource(fixture("latesnapshot.txt"))).toBeNull();
 	});
 
+	test("fails a hook whose first argument is an intermediary call", () => {
+		expect(scanSource(fixture("hookpassthrough.txt"))).not.toBeNull();
+	});
+
+	test("reads a regex after an if head as a regex, not division", () => {
+		expect(scanSource(fixture("regexif.txt"))).toBeNull();
+	});
+
+	test("keeps the hook span intact across an if-head regex char class holding )", () => {
+		expect(scanSource(fixture("regexparenif.txt"))).toBeNull();
+	});
+
+	test("fails a hook inside a describe skipped with an inline comment", () => {
+		expect(scanSource(fixture("commentdot.txt"))).not.toBeNull();
+	});
+
+	test("fails a snapshot that aliases the live namespace", () => {
+		expect(scanSource(fixture("snapalias.txt"))).not.toBeNull();
+	});
+
+	test("fails a snapshot taken through a dynamic import inside the teardown", () => {
+		expect(scanSource(fixture("snapdynimport.txt"))).not.toBeNull();
+	});
+
+	test("fails a snapshot that is a plain literal object", () => {
+		expect(scanSource(fixture("snapliteral.txt"))).not.toBeNull();
+	});
+
+	test("fails a hook registered inside an if block", () => {
+		expect(scanSource(fixture("conditionalhook.txt"))).not.toBeNull();
+	});
+
+	test("fails a hook registered inside a never-called function", () => {
+		expect(scanSource(fixture("deadfnhook.txt"))).not.toBeNull();
+	});
+
 	test("a string literal that quotes the token does not trigger the guard", () => {
 		const src = `const s = "mock.module(";\nexport const t = 1;`;
 		expect(scanSource(src)).toBeNull();

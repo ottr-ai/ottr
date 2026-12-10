@@ -1,0 +1,16 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 3,
+// blocker 23): a hook inside a function body registers only when the
+// function is called; nothing calls this one, so the stub survives. The
+// guard must fail this file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+mock.module("./dep.ts", () => ({ ...dep }));
+export function never() {
+	afterAll(() => {
+		mock.module("./dep.ts", () => ({ ...realDep }));
+	});
+}
+
+test("uses dep", () => {});

@@ -1,0 +1,15 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 3,
+// blocker 5): the hook's first argument is an intermediary call, and the
+// callback it receives can be dropped, so mock.module( never runs at
+// teardown. The guard must fail this file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+const makeHook = (fn: () => void): (() => void) => () => {};
+mock.module("./dep.ts", () => ({ ...dep }));
+afterAll(makeHook(() => {
+	mock.module("./dep.ts", () => ({ ...realDep }));
+}));
+
+test("uses dep", () => {});

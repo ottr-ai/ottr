@@ -1,0 +1,16 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 3,
+// blocker 8): a regex char class with ) after an if head, inside the restore
+// hook, must not close the hook's paren. The canonical restore after it
+// still runs, so the guard must pass this file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+const condition = true;
+mock.module("./dep.ts", () => ({ ...dep }));
+afterAll(() => {
+	if (condition) /[)]/.test("x");
+	mock.module("./dep.ts", () => ({ ...realDep }));
+});
+
+test("uses dep", () => {});

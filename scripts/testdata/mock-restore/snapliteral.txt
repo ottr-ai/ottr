@@ -1,0 +1,12 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 3,
+// blocker 22): a literal object is not a copy of the real module, so later
+// files read 7 instead of 0. The guard must fail this file.
+import { afterAll, mock, test } from "bun:test";
+
+const realDep = { value: 7 };
+mock.module("./dep.ts", () => ({ stub: true }));
+afterAll(() => {
+	mock.module("./dep.ts", () => ({ ...realDep }));
+});
+
+test("uses dep", () => {});

@@ -1,0 +1,15 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 3,
+// blocker 9): a comment between describe and .skip must still read as skip,
+// and an unclassified describe must fail the hooks inside it instead of
+// passing them. The guard must fail this file.
+import { afterAll, describe, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+mock.module("./dep.ts", () => ({ ...dep }));
+describe./* c */ skip("never runs", () => {
+	afterAll(() => {
+		mock.module("./dep.ts", () => ({ ...realDep }));
+	});
+	test("never runs", () => {});
+});

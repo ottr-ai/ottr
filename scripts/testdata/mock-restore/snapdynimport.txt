@@ -1,0 +1,13 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 3,
+// blocker 22): a dynamic import resolves through the module registry at its
+// own line, so it binds the stub, not the real module. The guard must fail
+// this file.
+import { afterAll, mock, test } from "bun:test";
+
+mock.module("./dep.ts", () => ({ stub: true }));
+afterAll(async () => {
+	const realDep = await import("./dep.ts");
+	mock.module("./dep.ts", () => ({ ...realDep }));
+});
+
+test("uses dep", () => {});

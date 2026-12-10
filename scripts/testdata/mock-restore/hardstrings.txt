@@ -1,10 +1,12 @@
-// Fixture for scripts/check-mock-restores.ts (OTTR-1422): the scanner must
-// survive comments with apostrophes, unbalanced parens, and a template
-// literal with braces. The file mocks and restores, so the guard passes it.
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 3): the
+// snapshot must be a spread of the namespace import of the mocked module.
+// The scanner must survive comments with apostrophes, unbalanced parens, and
+// a template literal with braces. The guard passes this file.
 import { afterAll, mock, test } from "bun:test";
+import * as x from "./x.ts";
 
-const realX = { seed: 1 };
-mock.module("./x.ts", () => ({ ...realX }));
+const realX = { ...x };
+mock.module("./x.ts", () => ({ ...x }));
 // don't stop at this apostrophe or this ( unbalanced paren
 afterAll(() => {
 	// don't stop here either

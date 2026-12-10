@@ -1,0 +1,17 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 3,
+// blocker 23): a hook registered inside an if block executes only when the
+// condition holds, so it is not an at-load registration. The guard must fail
+// this file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+const enabled = false;
+mock.module("./dep.ts", () => ({ ...dep }));
+if (enabled) {
+	afterAll(() => {
+		mock.module("./dep.ts", () => ({ ...realDep }));
+	});
+}
+
+test("uses dep", () => {});
