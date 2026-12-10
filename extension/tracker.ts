@@ -749,6 +749,8 @@ const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 // POST the sync-gate request to the board and interpret the response: the
 // stored record as ready-to-show JSON text, or a ready-to-show error. The
 // board records the run before it answers, so the text cites tracked data.
+// No client idle cut (longWaitFetchInit): sync.mjs can run past Bun's 300 s
+// byteless cut (OTTR-1432).
 async function runSyncGateViaBoard(
 	env: BoardEnv,
 	request: Record<string, string | string[]>,
@@ -759,6 +761,7 @@ async function runSyncGateViaBoard(
 			`${env.base}/api/projects/${encodeURIComponent(env.project)}/sync-gate`,
 			{
 				method: "POST",
+				...longWaitFetchInit(),
 				headers: {
 					"content-type": "application/json",
 					origin: env.base,
@@ -826,7 +829,10 @@ interface GateSlotQueueRow {
 // One gate-slot request against the board. The routes wall on the run token
 // only (x-run-token, like sandbox_run and sync_gate): the server resolves the
 // project, card and turn from that token grant, never from client-named
-// fields. Returns the parsed JSON body or a ready-to-show error text.
+// fields. Returns the parsed JSON body or a ready-to-show error text. The
+// init sets no client idle cut (longWaitFetchInit): the acquire long poll
+// sends no bytes until the server's own step ends, past Bun's 300 s byteless
+// cut (OTTR-1432).
 type GateSlotReply =
 	| { ok: true; body: Record<string, unknown> }
 	| { ok: false; text: string };
@@ -841,6 +847,7 @@ async function gateSlotFetch(
 	try {
 		res = await fetch(`${env.base}${path}`, {
 			method,
+			...longWaitFetchInit(),
 			headers: {
 				...(body !== undefined ? { "content-type": "application/json" } : {}),
 				origin: env.base,
@@ -959,7 +966,10 @@ async function gateSlotStatusReply(env: BoardEnv): Promise<string> {
 // The acquire branch's checked params: the gate class and the clamped budget
 // and long-poll step in milliseconds, or the ready-to-show error text. Junk and
 // non-finite numbers fall back to the defaults; the wait step keeps a one-second
-// floor so a zero wait cannot spin the loop without ever spending the budget.
+// floor so a zero wait cannot spin the loop without ever spending the budget,
+// and the step holds at 240 s: Bun cuts a fetch socket after 300 s without
+// bytes, so no step may reach that cut even with the client's own cut removed
+// (longWaitFetchInit, OTTR-1432).
 type GateSlotAcquireArgs =
 	| { ok: false; text: string }
 	| {
@@ -977,13 +987,13 @@ function gateSlotAcquireArgs(params: GateSlotParams): GateSlotAcquireArgs {
 		typeof params.waitSeconds === "number" &&
 		Number.isFinite(params.waitSeconds)
 			? params.waitSeconds
-			: 600;
+			: 240;
 	const budgetSeconds =
 		typeof params.budgetSeconds === "number" &&
 		Number.isFinite(params.budgetSeconds)
 			? params.budgetSeconds
 			: 2400;
-	const stepMs = Math.round(Math.min(Math.max(waitSeconds, 1), 600) * 1000);
+	const stepMs = Math.round(Math.min(Math.max(waitSeconds, 1), 240) * 1000);
 	const budgetMs = Math.round(
 		Math.min(Math.max(budgetSeconds, 0), 7200) * 1000,
 	);
@@ -1489,7 +1499,7 @@ export default function (pi: Pi) {
 				.number()
 				.optional()
 				.describe(
-					"acquire only: one request's long-poll bound, default 600, cap 600",
+					"acquire only: one request's long-poll bound in seconds, default 240, cap 240 (held under Bun's 300 s idle fetch cut)",
 				),
 		}),
 		loadMode: "essential",

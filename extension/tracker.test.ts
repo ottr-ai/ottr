@@ -20,6 +20,7 @@ import {
 	REVIEW_PROPOSE_TOOL_DESCRIPTION,
 } from "../src/prompts.ts";
 import { applyEvent, newEventState } from "../src/runner.ts";
+import { longWaitFetchInit } from "../src/sandboxRun.ts";
 import { ProjectStore } from "../src/store.ts";
 import { CARD_ENV_NOTE } from "../src/tokens.ts";
 import { VM_VALIDATE } from "../src/vmValidateShared.ts";
@@ -2110,6 +2111,9 @@ describe("sync_gate tool", () => {
 		expect(headers["x-run-token"]).toBe("run-token");
 		expect(headers.origin).toBe("http://ottr:8080");
 		expect(String(seen!.init.body)).toBe("{}");
+		// OTTR-1432: sync.mjs can run past Bun's 300 s byteless idle cut; the
+		// client sets no idle cut of its own.
+		expect(seen!.init).toMatchObject({ timeout: false });
 		expect(JSON.parse(text(out))).toEqual(record);
 	});
 
@@ -2240,11 +2244,14 @@ describe("gate_slot tool", () => {
 			"x-run-token": "run-token",
 			origin: "http://ottr:8080",
 		});
-		// The default step is one 600 s long-poll; the server holds the wait.
+		// The default step is one 240 s long-poll; the server holds the wait.
 		expect(JSON.parse(String(seen!.init.body))).toEqual({
 			class: "suite",
-			waitMs: 600000,
+			waitMs: 240000,
 		});
+		// OTTR-1432: the acquire long poll sends no bytes until the server's
+		// step ends, so the init sets no client idle cut.
+		expect(seen!.init).toMatchObject({ timeout: false });
 	});
 
 	test("queued path loops, emits one progress line per step, and never a wait above the cap", async () => {
@@ -2276,7 +2283,7 @@ describe("gate_slot tool", () => {
 			});
 			expect(text(out)).toBe("gate slot granted (class mutation)");
 			expect(n).toBe(3);
-			for (const body of waits) expect(body.waitMs).toBe(600000);
+			for (const body of waits) expect(body.waitMs).toBe(240000);
 			expect(progress.lines).toEqual([
 				"gate slot queued, position 2\n",
 				"gate slot queued, position 1\n",
@@ -2299,7 +2306,7 @@ describe("gate_slot tool", () => {
 					status: 200,
 				});
 			}) as unknown as typeof fetch;
-			// A 2 s budget is spent by the first queued 600 s step.
+			// A 2 s budget is spent by the first queued 240 s step.
 			const out = await fakePi().gate_slot!.execute("t1", {
 				action: "acquire",
 				class: "mutation",
@@ -2312,7 +2319,7 @@ describe("gate_slot tool", () => {
 				"http://ottr:8080/api/gate-slot/acquire",
 				"http://ottr:8080/api/gate-slot/queue",
 			]);
-			expect(bodies[0]).toEqual({ class: "mutation", waitMs: 600000 });
+			expect(bodies[0]).toEqual({ class: "mutation", waitMs: 240000 });
 			expect(bodies[1]).toEqual({ class: "mutation" });
 			// The marker is the answer; no stray progress line rides along.
 			expect(progress.lines).toEqual([]);
@@ -2320,6 +2327,133 @@ describe("gate_slot tool", () => {
 			progress.restore();
 		}
 	});
+
+	// OTTR-1432: Bun arms each fetch socket with an absolute ~300 s deadline at
+	// connect and never re-arms it while the response headers wait, and the
+	// board held acquires for 600 s, so the tool answered "unreachable" instead
+	// of the queue answer and never reached the GATE_SLOT_WAIT path. The suite
+	// cannot hold 300 s, so these tests scale the seam: a real test server
+	// holds each acquire past a control cut, and the real tool fetch must
+	// answer past it too.
+	const HOLD_MS = 1600;
+	// Real waits, not fake timers: the seam is the platform's own socket idle
+	// deadline, and only the platform clock can hold a network response
+	// byteless. holdMs scales it: 1.6 s for the loop and grant paths, 9 s for
+	// the control cut (fetch({ timeout }) quantizes to ~8 s).
+	function heldAcquireServer(
+		route: () => Record<string, unknown>,
+		holdMs: number = HOLD_MS,
+	) {
+		return Bun.serve({
+			port: 0,
+			development: false,
+			async fetch(req) {
+				// The queue stamp answers at once, so the budget path stays fast.
+				if (new URL(req.url).pathname !== "/api/gate-slot/acquire")
+					return Response.json({ ok: true });
+				await Bun.sleep(holdMs);
+				return Response.json(route());
+			},
+		});
+	}
+
+	test("the long-wait fetch init sets no client idle cut", () => {
+		expect(longWaitFetchInit()).toEqual({ timeout: false } as RequestInit);
+	});
+
+	// 20 s per-test timeouts: the holds are real seconds, and the sandbox
+	// data-guard's child run (Bun.spawnSync(["bun", "test", ...])) applies its
+	// own 5 s default that these must survive.
+	test("the real fetch answers an acquire held past a short control cut", async () => {
+		const server = heldAcquireServer(() => ({
+			status: "queued",
+			position: 1,
+		}));
+		const progress = captureProgress();
+		try {
+			setEnv({
+				...slotEnv,
+				OTTR_BOARD_URL: `http://localhost:${server.port}`,
+			});
+			const out = await fakePi().gate_slot!.execute("t1", {
+				action: "acquire",
+				class: "suite",
+				// Step 2 s, budget 6 s: three held steps spend the budget, so the
+				// loop ends on the GATE_SLOT_WAIT marker, never an error text.
+				waitSeconds: 2,
+				budgetSeconds: 6,
+			});
+			expect(text(out)).toContain("GATE_SLOT_WAIT position=1");
+			expect(text(out)).not.toContain("unreachable");
+			expect(progress.lines).toEqual([
+				"gate slot queued, position 1\n",
+				"gate slot queued, position 1\n",
+			]);
+		} finally {
+			progress.restore();
+			server.stop(true);
+		}
+	}, 20000);
+
+	test("the real fetch returns the granted line for a held grant", async () => {
+		const server = heldAcquireServer(() => ({ status: "granted" }));
+		try {
+			setEnv({
+				...slotEnv,
+				OTTR_BOARD_URL: `http://localhost:${server.port}`,
+			});
+			const out = await fakePi().gate_slot!.execute("t1", {
+				action: "acquire",
+				class: "suite",
+				waitSeconds: 2,
+			});
+			expect(text(out)).toBe("gate slot granted (class suite)");
+		} finally {
+			server.stop(true);
+		}
+	});
+
+	test("control: the platform's absolute header deadline cuts a held request", async () => {
+		// The minimum provable cut: fetch({ timeout }) normalizes to seconds
+		// and the timer wheel quantizes to ~8 s, so the hold sits just above.
+		const server = heldAcquireServer(() => ({ status: "granted" }), 9000);
+		try {
+			let cut: unknown = null;
+			try {
+				await fetch(`http://localhost:${server.port}/api/gate-slot/acquire`, {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ class: "suite", waitMs: 2000 }),
+					timeout: 1000,
+				} as RequestInit);
+			} catch (err) {
+				cut = err;
+			}
+			// A finite cut under the hold fails inside the hold; the default
+			// ~300 s cut is the same mechanism at scale (OTTR-1432).
+			expect(cut).toBeInstanceOf(Error);
+		} finally {
+			server.stop(true);
+		}
+	}, 20000);
+
+	test("the long-wait init answers the same hold the cut kills", async () => {
+		const server = heldAcquireServer(() => ({ status: "granted" }), 9000);
+		try {
+			const res = await fetch(
+				`http://localhost:${server.port}/api/gate-slot/acquire`,
+				{
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ class: "suite", waitMs: 2000 }),
+					...longWaitFetchInit(),
+				},
+			);
+			expect(await res.json()).toEqual({ status: "granted" });
+		} finally {
+			server.stop(true);
+		}
+	}, 20000);
 
 	test("release returns both answer shapes and posts the run token", async () => {
 		setEnv(slotEnv);

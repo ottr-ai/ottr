@@ -20,6 +20,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	longWaitFetchInit,
 	newJobId,
 	type ProcSpawn,
 	runSandboxJob,
@@ -750,6 +751,12 @@ describe("sandboxRequestError", () => {
 });
 
 describe("runSandboxViaBoard", () => {
+	test("longWaitFetchInit sets no client idle cut", () => {
+		// Bun cuts a fetch socket after 300 s without bytes (OTTR-1432); the
+		// board legs that wait on a job or a long poll set no cut at all.
+		expect(longWaitFetchInit()).toEqual({ timeout: false } as RequestInit);
+	});
+
 	test("posts the run's args and credential to the project's sandbox route", async () => {
 		const { fetchImpl, seen } = fakeFetch(
 			200,
@@ -775,6 +782,9 @@ describe("runSandboxViaBoard", () => {
 			origin: boardEnv.base,
 			"content-type": "application/json",
 		});
+		// OTTR-1432: the board holds the request for the whole job; the client
+		// sets no idle cut, since Bun cuts an idle socket at 300 s by default.
+		expect(seen[0]?.init).toMatchObject({ timeout: false });
 		expect(JSON.parse(String(seen[0]?.init.body))).toEqual({
 			taskId: "OTTR-1",
 			project: "ottr",

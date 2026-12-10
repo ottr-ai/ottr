@@ -363,10 +363,26 @@ export type SandboxBoardResult =
 	| { ok: false; error: string };
 
 /**
+ * The fetch init of every board leg that waits minutes without a byte (the
+ * sandbox job, the sync gate, the gate-slot long poll): Bun arms a fetch's
+ * socket with an absolute ~300 s deadline at connect time and never re-arms
+ * it while the response headers wait (src/http/lib.rs IDLE_TIMEOUT_SECONDS,
+ * default 300 s; OTTR-1432 parked two cards this way), so a long poll or a
+ * held job answer always dies past it with "unreachable". This sets no idle
+ * deadline at all (Bun's `timeout: false`) and waits on the server's own
+ * answer; runtimes without the field ignore it, so the value stays a plain
+ * RequestInit.
+ */
+export function longWaitFetchInit(): RequestInit {
+	return { timeout: false } as RequestInit;
+}
+
+/**
  * The board leg of sandbox_run: POST the args to the board's sandbox endpoint
  * with this run's own credential. The server checks the run kind, packs and
  * calls the runner with its own token; this client holds none. No client-side
- * timeout: one validation runs up to the mode's job cap plus boot slack, and
+ * timeout (longWaitFetchInit: Bun's own 300 s byteless idle cut would fire
+ * first): one validation runs up to the mode's job cap plus boot slack, and
  * the endpoint lifts the idle cut for its request.
  */
 export async function runSandboxViaBoard(
@@ -383,6 +399,7 @@ export async function runSandboxViaBoard(
 			`${board.base}/api/projects/${encodeURIComponent(board.project)}/sandbox`,
 			{
 				method: "POST",
+				...longWaitFetchInit(),
 				headers: {
 					"content-type": "application/json",
 					origin: board.base,

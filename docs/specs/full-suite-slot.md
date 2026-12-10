@@ -67,14 +67,17 @@ card, and turn from that token grant (`runTokens.issue({project, taskId})` at
 claim time), never from client-named fields.
 
 ```
-gate_slot { action: "acquire", class: "suite" | "mutation", budgetSeconds?: 2400, waitSeconds?: 600 }
+gate_slot { action: "acquire", class: "suite" | "mutation", budgetSeconds?: 2400, waitSeconds?: 240 }
 gate_slot { action: "release" }
 gate_slot { action: "status" }
 ```
 
 - `acquire`: the tool loops over `POST /api/gate-slot/acquire`; one request
-  long-polls at most `waitSeconds` (default 600). On `granted` the tool
-  returns `gate slot granted (class <class>)`. On `queued` it returns the
+  long-polls at most `waitSeconds` (default and cap 240). The step holds
+  under Bun's 300-second idle fetch cut (Bun closes a fetch socket after 300
+  seconds without bytes, and a long poll sends no bytes), and the client sets
+  no idle cut of its own (`longWaitFetchInit`, OTTR-1432). On `granted` the
+  tool returns `gate slot granted (class <class>)`. On `queued` it returns the
   position as its progress text and loops, never with an unbounded call. When
   the total wait crosses `budgetSeconds` (default 2400) without a grant, the
   tool POSTs `POST /api/gate-slot/queue` (stamps the board-queue hold,
@@ -82,7 +85,7 @@ gate_slot { action: "status" }
   note that the card is queued and must end the turn with that marker as its
   `needs_you` reason.
 - Each loop returns one progress line, so a waiting turn never looks idle to
-  the supervisor's stale pass (30-minute idle threshold; 600-second requests
+  the supervisor's stale pass (30-minute idle threshold; 240-second requests
   stay far below it). A normal turn has no wall-clock kill; the loop's own
   budget is the only bound.
 - `release`: idempotent `POST /api/gate-slot/release`. Returns the freed or
