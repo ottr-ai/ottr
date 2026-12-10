@@ -1066,4 +1066,36 @@ describe("PostgresDatabase.dataRev", () => {
 		await db.exec("BEGIN");
 		expect(db.dataRev).toBe(2);
 	});
+
+	test("bumps on rollback, even when the backend rollback fails", async () => {
+		const execute = async (): Promise<unknown[]> => {
+			const rows: unknown[] = [];
+			return Object.assign(rows, { affectedRows: 1, generated: false });
+		};
+		const stub = (rollback: () => Promise<void>) =>
+			({
+				refs: 2,
+				serialize: async <T>(work: () => Promise<T>): Promise<T> => work(),
+				execute,
+				rollback,
+				retry: async <T>(attempt: () => Promise<T>): Promise<T> => attempt(),
+				queueContext: undefined,
+			}) as unknown as ConstructorParameters<typeof PostgresDatabase>[1];
+		const db = new PostgresDatabase(
+			"ottr_datarev_rollback",
+			stub(async () => {
+				throw new Error("backend gone");
+			}),
+		);
+		const before = db.dataRev;
+		await expect(db.rollback()).rejects.toThrow("backend gone");
+		expect(db.dataRev).toBe(before + 1);
+		const happy = new PostgresDatabase(
+			"ottr_datarev_rollback_ok",
+			stub(async () => {}),
+		);
+		const beforeHappy = happy.dataRev;
+		await happy.rollback();
+		expect(happy.dataRev).toBe(beforeHappy + 1);
+	});
 });

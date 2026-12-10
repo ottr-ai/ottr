@@ -177,4 +177,31 @@ describe("ProjectStore.listTasks cache (OTTR-1438)", () => {
 		expect(await store.listTasks()).toEqual(reference);
 		await store.close();
 	});
+
+	test("a rolled-back transaction never leaves stale list rows", async () => {
+		const store = await ProjectStore.init(join(root, "rollback"));
+		const task = await store.createTask("rollback repro prompt");
+		expect(await store.listTasks()).toEqual(await store.listTasksUncached());
+		await expect(
+			store.transaction(async () => {
+				await store.updateTask(task.id, {
+					title: "renamed inside tx",
+					starred: true,
+				});
+				// The read inside the transaction rebuilds the cache from uncommitted rows.
+				expect((await store.listTasks())[0]!.title).toBe("renamed inside tx");
+				throw new Error("planned rollback");
+			}),
+		).rejects.toThrow("planned rollback");
+		expect(await store.listTasks()).toEqual(await store.listTasksUncached());
+		const after = await store.listTasksUncached();
+		expect(after[0]!.title).toBe("rollback repro prompt");
+		expect(await store.getTask(task.id)).toEqual(
+			expect.objectContaining({
+				title: "rollback repro prompt",
+				starred: false,
+			}),
+		);
+		await store.close();
+	});
 });
