@@ -193,9 +193,7 @@ describe("layer prepare", () => {
 		const bareDir = makeLayer(bare, "catalog-bare");
 		symlinkSync(bareDir, join(bare, ".alate", "current"));
 		expect(pinnedAgentLayer(bare).ok).toBe(true);
-		expect(existsSync(join(bareDir, ".omp", "agent", "models.db"))).toBe(
-			false,
-		);
+		expect(existsSync(join(bareDir, ".omp", "agent", "models.db"))).toBe(false);
 		expect(
 			existsSync(join(bareDir, ".omp", "agent", "codex-client-version.json")),
 		).toBe(false);
