@@ -161,13 +161,14 @@ export async function createPostgresProxy(targetUrl: string) {
 			for (const socket of sockets) socket.destroy();
 		},
 		close(): Promise<void> {
-			if (closing) return closing;
-			const closed = Promise.withResolvers<void>();
-			closing = closed.promise;
-			server.close((error) =>
-				error ? closed.reject(error) : closed.resolve(),
-			);
-			for (const socket of sockets) socket.destroy();
+			closing ??= (() => {
+				const closed = Promise.withResolvers<void>();
+				server.close((error) =>
+					error ? closed.reject(error) : closed.resolve(),
+				);
+				for (const socket of sockets) socket.destroy();
+				return closed.promise;
+			})();
 			return closing;
 		},
 	};
