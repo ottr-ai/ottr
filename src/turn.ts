@@ -90,6 +90,11 @@ import {
 	mergeTurnProvisionHome,
 } from "./mergeTurnUid.ts";
 import { modelFallbacks, modelList, modelRoles } from "./models.ts";
+import {
+	copyBackMutationCache,
+	MUTATION_CACHE_EXCLUDE,
+	seedMutationCache,
+} from "./mutationCache.ts";
 import { parseProductionCheck } from "./productionCheck.ts";
 import type { GateCheck } from "./promptGate.ts";
 import {

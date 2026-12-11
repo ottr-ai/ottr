@@ -46260,3 +46260,153 @@ describe("rebase recovery turn writes only its worktree (OTTR-1353)", () => {
 		60_000,
 	);
 });
+
+// ---- OTTR-1444: the board keeps each project's Stryker mutation caches ----
+
+describe("mutation cache between review turns", () => {
+	const CACHE = "stryker-incremental-main.json";
+	const cacheFile = (store: ProjectStore): string =>
+		join(store.mutationCacheDir, CACHE);
+
+	const reviewCard = async (store: ProjectStore) => {
+		const review = await store.createTask(
+			`${ARCH_REVIEW_MARKER}main (3 commits)`,
+			null,
+			"review",
+		);
+		await store.updateTask(review.id, { base: "shaR" });
+		return review;
+	};
+
+	test("seed, a turn that writes a newer cache, copy-back, and a second review turn that receives the saved file", async () => {
+		// Holder objects, so the closures' writes defeat TS's null narrowing.
+		const seededAtRun: { at: string | null } = { at: null };
+		const { store, record, loop } = await setup({
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				record.runs.push(o);
+				await o.onSession?.(`sess-${record.runs.length}`);
+				// The first turn's Stryker run rewrites the cache file in its worktree.
+				if (record.runs.length === 1) {
+					mkdirSync(join(o.cwd, "reports"), { recursive: true });
+					writeFileSync(join(o.cwd, "reports", CACHE), "run 1 verdicts");
+				}
+				// The second turn's run proves the seed landed before the agent ran,
+				// and writes no cache file of its own.
+				if (record.runs.length === 2) {
+					const seeded = join(o.cwd, "reports", CACHE);
+					seededAtRun.at = existsSync(seeded)
+						? readFileSync(seeded, "utf8")
+						: null;
+				}
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome: {
+								status: "answered",
+								summary: "review done",
+							} satisfies Outcome,
+						}),
+					),
+					kill: async () => {},
+				};
+			},
+		});
+
+		const first = await reviewCard(store);
+		await loop.runTurn(store.name, first.id);
+
+		// The turn's newer cache reached the folder; the done settle removed the
+		// worktree only after the copy-back had read it.
+		expect(readFileSync(cacheFile(store), "utf8")).toBe("run 1 verdicts");
+		expect(record.removeWorktree).toHaveLength(1);
+		const keptAt = statSync(cacheFile(store)).mtimeMs;
+
+		const second = await reviewCard(store);
+		await loop.runTurn(store.name, second.id);
+
+		expect(seededAtRun.at).toBe("run 1 verdicts");
+		// The second turn wrote no newer file, so the saved cache stays untouched.
+		expect(readFileSync(cacheFile(store), "utf8")).toBe("run 1 verdicts");
+		expect(statSync(cacheFile(store)).mtimeMs).toBe(keptAt);
+	});
+
+	test("a work turn gets no seed and no copy-back", async () => {
+		const reportsAtRun: { seen: string[] | null } = { seen: null };
+		const { store, loop } = await setup({
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				const reports = join(o.cwd, "reports");
+				reportsAtRun.seen = existsSync(reports) ? readdirSync(reports) : [];
+				await o.onSession?.("sess-1");
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome: {
+								status: "answered",
+								summary: "did it",
+							} satisfies Outcome,
+						}),
+					),
+					kill: async () => {},
+				};
+			},
+		});
+		// A saved cache exists; a work turn must not receive it.
+		mkdirSync(store.mutationCacheDir, { recursive: true });
+		writeFileSync(cacheFile(store), "saved verdicts");
+
+		const work = await store.createTask("work please");
+		await loop.runTurn(store.name, work.id);
+
+		expect(reportsAtRun.seen).toEqual([]);
+		expect(existsSync(cacheFile(store))).toBe(true);
+		expect(readFileSync(cacheFile(store), "utf8")).toBe("saved verdicts");
+	});
+
+	test("a cancelled review copies its cache back before the worktree goes", async () => {
+		const record = baseRecord();
+		record.recorded = [
+			{ prompt: "Bug A", model: null, rank: 1, security: null },
+		];
+		const { store, loop } = await setupWith(record, {
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				record.runs.push(o);
+				await o.onSession?.(`sess-${record.runs.length}`);
+				if (record.runs.length === 1) {
+					mkdirSync(join(o.cwd, "reports"), { recursive: true });
+					writeFileSync(join(o.cwd, "reports", CACHE), "run verdicts");
+				}
+				const result =
+					record.runs.length === 1
+						? runResult({
+								outcome: { status: "answered", summary: "review done" },
+								recorded: record.recorded,
+							})
+						: // The second-model findings check keeps the finding, so the card
+							// parks at merging on the hold with its worktree still in place.
+							runResult({ finalText: '[{"id":1,"keep":true,"reason":""}]' });
+				return {
+					pid: 4242,
+					done: Promise.resolve(result),
+					kill: async () => {},
+				};
+			},
+		});
+		const review = await reviewCard(store);
+		await loop.runTurn(store.name, review.id);
+		// The finding parks the card at merging/idle with the worktree still in place.
+		const parked = (await store.getTask(review.id))!;
+		expect(parked.stage).toBe("merging");
+		expect(parked.needsReason).toBe(FINDINGS_HOLD);
+		// The settle already copied the turn's cache back.
+		expect(readFileSync(cacheFile(store), "utf8")).toBe("run verdicts");
+
+		await loop.cancel(fakeProject(store), review.id, false);
+
+		expect(record.removeWorktree).toHaveLength(1);
+		expect(readFileSync(cacheFile(store), "utf8")).toBe("run verdicts");
+		const kept = statSync(cacheFile(store)).mtimeMs;
+		expect(kept).toBeGreaterThan(0);
+	});
+});
