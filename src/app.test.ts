@@ -136,6 +136,8 @@ import { RunTokens } from "./runTokens.ts";
 import type { ProcSpawn } from "./sandboxRun.ts";
 import {
 	archReviewDue,
+	FINDINGS_HOLD,
+	findingsHold,
 	LEAD_APPLIES_OPTION,
 	LEAD_NOT_APPLY_OPTION,
 	LEAD_QUESTIONS_PROMPT_PREFIX,
@@ -176,8 +178,10 @@ import { formatBytes } from "./tmpsweep.ts";
 import { parseTrending, TRENDING_PAGES } from "./trending.ts";
 import {
 	cancelKeptReason,
+	createTurnLoop,
 	FORK_HOLD_REASON,
 	MERGE_HOLD_MISMATCH_REASON,
+	type TurnOps,
 	UPDATE_HOLD_REASON,
 } from "./turn.ts";
 import type {
@@ -185,6 +189,7 @@ import type {
 	HostFault,
 	QuotaLimit,
 	QuotaState,
+	RunResult,
 	ServerMessage,
 	ServiceQuotaAdapterDefinition,
 	ServiceQuotaMetric,
@@ -208,6 +213,7 @@ import {
 	REVIEW_BODY_MAX,
 	REVIEW_FOOTER,
 	type Task,
+	type WorkCheckBlocker,
 } from "./types.ts";
 import { shortNoticeText } from "./ui/notice.ts";
 import { isUnread } from "./ui/queue.ts";
@@ -16683,6 +16689,84 @@ describe("work-check limit ask (OTTR-1363)", () => {
 		);
 	});
 
+	// The release's settle parks at merging on its open findings (FINDINGS_HOLD) once it
+	// merges, and the split children are its findings: a dependsOn edge back to the
+	// release deadlocked CLIP-192/CLIP-193 (OTTR-1440).
+	test("Split on a release review files the children without the parent dependency", async () => {
+		const releasePark = async () => {
+			const log = [run(), run(), run()] as Task["workCheckLog"];
+			const t = await store.createTask("release v1.2.0");
+			await store.updateTask(t.id, {
+				stage: "merging",
+				state: "needs_you",
+				releaseVersion: "v1.2.0",
+				base: "shaR",
+				workCheckLog: log,
+				needsReason: workCheckLimitReason(log, "flat", blockers()),
+				asked: workCheckLimitAsk(log, "flat", blockers()),
+				workCheckSendbacks: 2,
+			});
+			return t;
+		};
+		const t = await releasePark();
+		const res = await reply(t.id, WORK_CHECK_ASK_SPLIT);
+		expect(res.status).toBe(200);
+		const children = (await store.listTasks()).filter(
+			(c) => c.followUpOf === t.id,
+		);
+		expect(children).toHaveLength(2);
+		for (const child of children) {
+			// The fix: no dependsOn edge back to the review that waits for the child.
+			expect(child.dependsOn).toEqual([]);
+			expect(child.promptAuthor).toBe("board");
+			expect(child.stage).toBe("todo");
+		}
+		const row = (await store.getTask(t.id))!;
+		expect(row.stage).toBe("merging");
+		expect(row.state).toBe("queued");
+		expect(
+			lastBlockersRun(row).blockers.every((b) => b.status === "overridden"),
+		).toBe(true);
+		// The parent settles into the findings hold (the state parkReviewDone writes):
+		// the release waits for its split children.
+		await store.updateTask(t.id, {
+			stage: "merging",
+			state: "idle",
+			needsReason: FINDINGS_HOLD,
+		});
+		// The split children can start: nothing unresolved parks them.
+		const picked = pickRunnable(await store.listTasks(), {
+			maxParallel: null,
+			hasRules: true,
+		});
+		const pickedIds = new Set(picked.map((c) => c.id));
+		for (const child of children) expect(pickedIds.has(child.id)).toBe(true);
+		// The manual depends-on route refuses the edge the old Split wrote: the child
+		// is an open finding of the release that waits for it (the walk's findings edge).
+		const cycle = await post(
+			`/api/projects/p1/tasks/${children[0]!.id}/depends-on`,
+			{ dependsOn: [t.id] },
+		);
+		expect(cycle.status).toBe(400);
+		expect(await errorOf(cycle)).toBe("dependsOn would form a cycle");
+		// The guard stays green for a dependency that closes no findings wait.
+		const other = await store.createTask("unrelated card");
+		const ok = await post(
+			`/api/projects/p1/tasks/${children[0]!.id}/depends-on`,
+			{ dependsOn: [other.id] },
+		);
+		expect(ok.status).toBe(200);
+		// The children land: the release's findings wait clears, so the settle publishes.
+		// The unrelated dep counts as the release's too (a finding's dependency is in the
+		// closure), so it leaves as well.
+		await store.updateTask(other.id, { cancelledAt: Date.now() });
+		for (const child of children)
+			await store.updateTask(child.id, { stage: "done", state: "idle" });
+		expect(
+			findingsHold(await store.listTasks(), (await store.getTask(t.id))!),
+		).toBeNull();
+	});
+
 	test("Merge anyway overrides the blockers and queues the merge", async () => {
 		const t = await limitPark();
 		const res = await reply(t.id, WORK_CHECK_ASK_MERGE);
@@ -16735,6 +16819,387 @@ describe("work-check limit ask (OTTR-1363)", () => {
 			WORK_CHECK_ASK_CANCEL,
 		]);
 	});
+});
+
+// The whole sequence on one board wired the way src/server.ts wires it (real
+// createTurnLoop behind deps.schedule, src/scheduleBurst.test.ts): the Split reply
+// dispatches through the real pick, the release's merge turn settles into the
+// findings hold, and the settle pass publishes the release once the child lands.
+// Only the git reads and the agent runs are stubs. Before the fix this test fails:
+// the split child carried dependsOn [release], so it never started and the release
+// never published (CLIP-192/CLIP-193, OTTR-1440).
+describe("the Split sequence on a release review (OTTR-1440)", () => {
+	const root = mkdtempSync(join(tmpdir(), "ottr-1440-"));
+	const opened: Array<GlobalStore | ProjectStore> = [];
+	afterAll(async () => {
+		for (const s of opened.reverse()) await closeTestStore(s);
+		rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+	}, 60_000);
+	const blockers = (): WorkCheckBlocker[] => [
+		{
+			id: 1,
+			finding: "alpha finding one",
+			quote: "alphaQuoteOne",
+			bugClass: "alpha",
+		},
+		{
+			id: 2,
+			finding: "beta finding",
+			quote: "betaQuote",
+			bugClass: "beta",
+		},
+	];
+	const run = (): Task["workCheckLog"] => [
+		{
+			at: Date.now(),
+			model: null,
+			outcome: "blockers" as const,
+			blockers: blockers(),
+			notes: [],
+			durationMs: 1,
+		},
+	];
+	const setup = async () => {
+		const dir = join(root, "proj");
+		mkdirSync(dir, { recursive: true });
+		const g = await GlobalStore.open(join(root, "global"));
+		const store = await ProjectStore.open(dir);
+		opened.push(g, store);
+		const projects = new Map<string, Entry>();
+		// The loop keys dispatch on the store's own name (dispatchTurn passes
+		// e.store.name), so the map key, the entry name and the store name agree.
+		projects.set(store.name, {
+			path: dir,
+			name: store.name,
+			store,
+			target: "origin/main",
+			gitless: false,
+			github: null,
+			protectedTarget: false,
+			remote: null,
+			dirty: false,
+			mainUnpushed: false,
+			mainBranch: null,
+			latestRelease: null,
+			latestImage: null,
+			archReview: null,
+		});
+		const released: unknown[] = [];
+		const runs: {
+			taskId: string | null;
+			sessionName?: string | null;
+		}[] = [];
+		// The split children's runs resolve only when the test releases this gate: the
+		// release's merge turn settles into the findings hold first (the children are
+		// still open), and the test lands the children afterwards — deterministic order,
+		// no guessed duration.
+		const childrenHold = Promise.withResolvers<void>();
+		const never = async (): Promise<never> => {
+			throw new Error("not wired in this fixture");
+		};
+		const ops: TurnOps = {
+			extensionPath: "ext.ts",
+			board: { url: "http://127.0.0.1:4747", token: "boot-token" },
+			maxTotalRuns: () => 10,
+			drained: () => false,
+			drainedRunner: () => false,
+			modelRoles: () => ({ default: "fake/default-model" }),
+			modelFallbacks: () => ({}),
+			modelList: async () => [],
+			skillCatalog: () => [],
+			gateCheck: async () => ({
+				builds: "the task",
+				checks: "the recorded run",
+				points: [],
+				questions: [],
+			}),
+			duplicateCheck: async () => ({
+				verdict: "new",
+				matches: [],
+				reason: "new work",
+			}),
+			publishSoon: () => appRef.current?.publishSoon(),
+			notifyLog: () => {},
+			refreshRelease: async () => {},
+			refreshArchReview: async () => {},
+			resolveTarget: async () => ({
+				target: "origin/main",
+				sha: "sha0",
+				warning: null,
+			}),
+			lateCommits: async () => [],
+			createWorktree: async (o: { worktreePath: string }) => {
+				mkdirSync(o.worktreePath, { recursive: true });
+			},
+			removeWorktree: async () => {},
+			commitsAhead: async () => 1,
+			changedFiles: async () => [],
+			diffStat: async () => [],
+			diffText: async () => null,
+			showFile: async () => null,
+			revListCount: async () => null,
+			cleanMergeTree: async () => null,
+			isClean: async () => true,
+			isIntegrated: async () => true,
+			checkoutState: async () => ({ head: "head0", status: "" }),
+			unsavedWork: async () => null,
+			statusFiles: async () => [],
+			quarantineUntracked: async () => ({
+				moved: [],
+				refused: [],
+			}),
+			saveDoneFiles: async () => ({
+				moved: [],
+				copied: [],
+				tooLarge: [],
+				failed: [],
+			}),
+			worktreeHusk: async () => false,
+			trackedFiles: async () => [],
+			worktreeLinked: async () => true,
+			ignoreInMain: async () => {},
+			branchMergedOrGone: async () => true,
+			hasRules: () => true,
+			targetTracksRules: async () => true,
+			targetCommits: async () => 3,
+			targetSha: async () => null,
+			targetContains: async () => false,
+			serverMergePush: async () => ({ status: "skipped" as const }),
+			githubAuthHint: async () => null,
+			fetchOriginBranch: async () => null,
+			branchUnpushed: async () => false,
+			checkedOutBranch: async () => null,
+			rebaseTargetBranch: async () => ({
+				ok: false as const,
+				conflict: true,
+				error: "conflict",
+			}),
+			runMergeGates: never,
+			mergeHoldMismatch: async () => ({
+				mismatch: false,
+				pushDiff: null,
+				auditedTip: null,
+			}),
+			mergeHoldLanded: async () => false,
+			resetBranchTo: async () => true,
+			pidAlive: () => true,
+			// The release card's turn reports integrated (its merge settles done and
+			// parks on the findings hold); the split children's work turns report
+			// answered with the head already integrated, so each lands done in one
+			// turn. The fixed session name tells the two apart; the children's runs
+			// wait on the test's gate (a followUpOf parent means a split child).
+			startRun: async (o: {
+				sessionName?: string | null;
+				board?: { taskId: string } | null;
+				onSession?: (sid: string) => void;
+			}) => {
+				runs.push({
+					taskId: o.board?.taskId ?? null,
+					sessionName: o.sessionName ?? null,
+				});
+				await o.onSession?.("sess-1");
+				const run = (status: "integrated" | "answered"): RunResult => ({
+					exitCode: 0,
+					sessionId: "sess-1",
+					model: "m",
+					outcome: {
+						status,
+						summary: status === "integrated" ? "approved" : "did it",
+					},
+					asked: null,
+					proposed: null,
+					recorded: [],
+					approvalRefused: false,
+					sawTerminalEnd: true,
+					finalText: "ok",
+					killed: false,
+					stderrTail: "",
+				});
+				const isChild =
+					o.board !== null &&
+					o.board !== undefined &&
+					(await store.getTask(o.board.taskId))?.followUpOf !== null;
+				const status =
+					o.sessionName === "Release review" ? "integrated" : "answered";
+				return {
+					pid: 4242,
+					done: isChild
+						? childrenHold.promise.then(() => run(status))
+						: Promise.resolve(run(status)),
+					kill: async () => {},
+				};
+			},
+			ensurePackages: async () => [],
+			genTitle: async () => null,
+			titleRetryDelayMs: 5,
+			publishRelease: async (o: unknown) => {
+				released.push(o);
+				return "tagged";
+			},
+			runReleaseCommand: never,
+			runPostReleaseCommand: never,
+			landPostReleaseCommand: never,
+			archReviewDelta: async () => ({
+				delta: 0,
+				reviewed: true,
+				anchor: "a",
+			}),
+			commitSubjects: async () => [],
+			http400Dir: join(root, "no-http400"),
+		};
+		const loop = createTurnLoop(projects, ops);
+		// Late-bound like server.ts's serverRef: the loop's closures read the app after
+		// createApp returns, so both exist before the first schedule tick.
+		const appRef: { current: App | null } = { current: null };
+		const created = await createTestApp({
+			gstore: g,
+			defaultDir: root,
+			projects,
+			cancel: loop.cancel,
+			stopTurn: loop.stopTurn,
+			creditStop: loop.creditStop,
+			creditRelease: loop.creditRelease,
+			finishKept: loop.finishKept,
+			claimedPids: () => new Set<number>(),
+			schedule: () => loop.schedule(),
+			slotsUsed: () => loop.slotsUsed(),
+			quotaSnapshot: () => null,
+			tmpSpace: () => null,
+			memoryProbe: async () => null,
+			serverVersion: "test",
+			port: 0,
+			publicHosts: [],
+			shared: {
+				maxTotalRuns: 10,
+				reviewCheck: false,
+				workCheck: false,
+				idleReviews: false,
+				trendingScan: false,
+				commitIdentity: null,
+				checkRouting: null,
+				removedPaths: [],
+				envValues: {},
+				envPlain: {},
+				projectPaths: [],
+				projectOrder: [],
+			},
+			serverRef: { current: undefined },
+			board: { url: "http://127.0.0.1:4747", token: "boot-token" },
+			vmTokens: new VmTokens({ file: null }),
+		});
+		appRef.current = created;
+		const srv = Bun.serve({ port: 0, ...created.serveOptions });
+		created.serverRef.current = srv;
+		const post = async (path: string, body: unknown) =>
+			fetch(new URL(path, srv.url), {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					Host: "127.0.0.1:0",
+					Origin: "http://127.0.0.1:0",
+				},
+				body: JSON.stringify(body),
+			});
+		return { store, loop, post, released, runs, childrenHold };
+	};
+	/** Polls the real condition, bounded. The loop's turn chains settle through voided
+	 * fire-and-forget promises, so no completion signal exists to await: the poll reads
+	 * the store instead of guessing a duration (turn.test.ts's eventually pattern). */
+	const waitFor = async (
+		cond: () => Promise<boolean>,
+		dump: () => Promise<string> = async () => "",
+	): Promise<void> => {
+		const end = Date.now() + 15_000;
+		for (;;) {
+			if (await cond()) return;
+			if (Date.now() > end)
+				throw new Error(`waitFor: condition never held\n${await dump()}`);
+			await Bun.sleep(2);
+		}
+	};
+	const releasePark = async (store: ProjectStore) => {
+		const t = await store.createTask("release v1.2.0");
+		const log = run();
+		await store.updateTask(t.id, {
+			stage: "merging",
+			state: "needs_you",
+			releaseVersion: "v1.2.0",
+			base: "sha0",
+			needsReason: workCheckLimitReason(log, "flat", blockers()),
+			asked: workCheckLimitAsk(log, "flat", blockers()),
+			workCheckLog: log,
+			workCheckSendbacks: 2,
+		});
+		return t;
+	};
+
+	test("the split child starts and the release publishes after it lands", async () => {
+		const { store, post, released, runs, childrenHold } = await setup();
+		const release = await releasePark(store);
+		// Split chosen in the work-check ask.
+		const res = await post(
+			`/api/projects/${store.name}/tasks/${release.id}/reply`,
+			{ text: WORK_CHECK_ASK_SPLIT },
+		);
+		expect(res.status).toBe(200);
+		await res.arrayBuffer();
+		const children = (await store.listTasks()).filter(
+			(c) => c.followUpOf === release.id,
+		);
+		expect(children).toHaveLength(2);
+		for (const child of children) expect(child.dependsOn).toEqual([]);
+		// The board runs: the release's merge turn settles into the findings hold (the
+		// children are its open findings), and the children start — they run although
+		// the release is not done. Before the fix the children carried dependsOn
+		// [release]: the pick refused them and the release parked for ever.
+		await waitFor(
+			async () => {
+				const row = (await store.getTask(release.id))!;
+				return (
+					row.stage === "merging" &&
+					row.state === "idle" &&
+					row.needsReason === FINDINGS_HOLD
+				);
+			},
+			async () => {
+				const rows = await store.listTasks();
+				return JSON.stringify(
+					rows.map((r) => ({
+						id: r.id,
+						stage: r.stage,
+						state: r.state,
+						reason: r.needsReason?.slice(0, 80) ?? null,
+					})),
+				);
+			},
+		);
+		// One release-card run (its merge turn) plus one run per split child: the
+		// children started although the release was not done.
+		const childIds = new Set(children.map((c) => c.id));
+		expect(
+			runs.filter((r) => r.taskId !== null && childIds.has(r.taskId)),
+		).toHaveLength(children.length);
+		expect(runs.filter((r) => r.sessionName === "Release review")).toHaveLength(
+			1,
+		);
+		// The children land; the release's findings hold then clears and the next
+		// settle pass publishes the release.
+		childrenHold.resolve();
+		await waitFor(async () => {
+			const rows = await store.listTasks();
+			return children.every(
+				(c) => rows.find((r) => r.id === c.id)?.stage === "done",
+			);
+		});
+		await waitFor(async () => {
+			const row = (await store.getTask(release.id))!;
+			return row.stage === "done";
+		});
+		expect(released).toHaveLength(1);
+		const final = (await store.getTask(release.id))!;
+		expect(final.summary).toBe("Released v1.2.0");
+		expect(final.needsReason).toBeNull();
+	}, 20_000);
 });
 
 describe("project settings validation", () => {

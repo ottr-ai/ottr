@@ -117,6 +117,18 @@ export function isReview(t: Pick<Task, "kind" | "releaseVersion">): boolean {
 	return t.releaseVersion !== null || t.kind === "review";
 }
 
+/** True while the card settles like a live review: once it merges, its settle parks at
+ * merging on its open findings (FINDINGS_HOLD) until every finding is done. A follow-up
+ * child of such a card is one of those findings, so a dependsOn edge back to the card
+ * deadlocks (OTTR-1440): the child waits for the card to go done, the card waits for the
+ * child. Shared by the Split path (app.ts files the children without the edge) and
+ * findingsWaitEdges (the cycle walk refuses the edge), so the two rules cannot drift. */
+export function reviewWaitsFindings(
+	t: Pick<Task, "kind" | "releaseVersion" | "cancelledAt" | "stage">,
+): boolean {
+	return isReview(t) && t.cancelledAt === null && t.stage !== "done";
+}
+
 /** The follow-up children created before `end`, by the parent they link to. */
 function followUpsByParent<T extends ReviewTask>(
 	tasks: readonly T[],
@@ -201,6 +213,29 @@ function findingsOpen(
 	review: Pick<Task, "id" | "doneAt">,
 ): boolean {
 	return reviewFindings(tasks, review).some(findingOpen);
+}
+
+/** The findings-wait edges of one project's tasks: per live review card
+ * (reviewWaitsFindings), the ids of the open findings its settle parks on — the same set
+ * reviewOpenFindings holds for, over the full reviewFindings closure (follow-up children,
+ * their children, and every card a finding depends on). The cycle walk follows these
+ * edges next to the committed dependsOn links: a card whose settle waits on open
+ * follow-up findings must not gain a child that dependsOn it (OTTR-1440's Split
+ * deadlock). Pure. */
+export function findingsWaitEdges<T extends ReviewTask>(
+	tasks: readonly T[],
+): Map<string, string[]> {
+	const out = new Map<string, string[]>();
+	for (const r of tasks) {
+		if (!reviewWaitsFindings(r)) continue;
+		const open = reviewOpenFindings(reviewFindings(tasks, r), r);
+		if (open.length > 0)
+			out.set(
+				r.id,
+				open.map((f) => f.id),
+			);
+	}
+	return out;
 }
 
 /** OTTR-506: why the push hold parks a queued merge while the project's local target branch
@@ -849,13 +884,18 @@ export function withDepWriteLock<T>(work: () => Promise<T>): Promise<T> {
  * from each id, following the committed dependsOn links of every resolvable card in the
  * project whose card names it (the hold's own resolution rule) must never reach the card
  * again. `depsOf` reads a card's committed list in its project; an id the resolver
- * cannot reach stops that walk the same way the satisfied rule stops a hold. Pure. */
+ * cannot reach stops that walk the same way the satisfied rule stops a hold. `findingsOf`
+ * (OTTR-1440) adds the settle's second wait edge: a live review parks on its open
+ * follow-up findings (findingsWaitEdges), so the walk into such a review also walks into
+ * them — a finding card must not gain a dependsOn edge back to the review that waits for
+ * it. Pure. */
 export function cyclicDepIds(
 	candidate: readonly string[],
 	ownId: string,
 	ownProject: string,
 	projects: Iterable<DepProject>,
 	depsOf: (project: string, id: string) => readonly string[] | undefined,
+	findingsOf?: (project: string, id: string) => readonly string[] | undefined,
 ): string[] {
 	const all = [...projects];
 	const cyclic: string[] = [];
@@ -884,10 +924,36 @@ export function cyclicDepIds(
 				frontier.push(
 					...links.map((next) => ({ id: next, project: dep.project })),
 				);
+			const held = findingsOf?.(dep.project, dep.task.id);
+			if (held !== undefined)
+				frontier.push(
+					...held.map((next) => ({ id: next, project: dep.project })),
+				);
 		}
 		if (closes) cyclic.push(id);
 	}
 	return cyclic;
+}
+
+/** The two resolvers one cycle walk needs over a project-by-id task snapshot: each card's
+ * committed dependsOn list, and the open-findings waits of its live reviews
+ * (findingsWaitEdges). Shared by the depends-on route and the settle block's reported-deps
+ * write, so the two walks cannot drift. Pure. */
+export function cycleResolversOf<
+	T extends ReviewTask & Pick<Task, "dependsOn">,
+>(
+	full: ReadonlyMap<string, ReadonlyMap<string, T>>,
+): {
+	depsOf: (project: string, id: string) => readonly string[] | undefined;
+	findingsOf: (project: string, id: string) => readonly string[] | undefined;
+} {
+	const edges = new Map<string, Map<string, string[]>>();
+	for (const [name, tasks] of full)
+		edges.set(name, findingsWaitEdges([...tasks.values()]));
+	return {
+		depsOf: (project, id) => full.get(project)?.get(id)?.dependsOn,
+		findingsOf: (project, id) => edges.get(project)?.get(id),
+	};
 }
 
 /** Options of the per-project pickers (pickRunnable, pickLowPriority). */

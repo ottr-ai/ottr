@@ -27,6 +27,7 @@ import {
 	findDep,
 	findingsHold,
 	findingsSettledAt,
+	findingsWaitEdges,
 	idWorkBlockers,
 	isRetro,
 	isReview,
@@ -69,6 +70,7 @@ import {
 	reviewBlocked,
 	reviewFindings,
 	reviewHoldsFor,
+	reviewWaitsFindings,
 	SILENT_LOG_MS,
 	selectFindings,
 	silentSince,
@@ -4053,6 +4055,220 @@ describe("leadBlocker", () => {
 				project === "p" && id === created.id ? ["P-1"] : undefined,
 			),
 		).toEqual([]);
+	});
+});
+
+describe("the cycle walk's findings edges (OTTR-1440)", () => {
+	// The Split deadlock: the release card's settle parks at merging on its open findings
+	// (FINDINGS_HOLD), and the split child is one of them — a dependsOn edge back to the
+	// release would wait on the release going done, the release on the child.
+	const release = (p: Partial<Task> = {}) =>
+		task({ releaseVersion: "v1.2.0", base: "shaR", createdAt: 100, ...p });
+	const finding = (p: Partial<Task> = {}) =>
+		task({ followUpOf: "rel", createdAt: 200, ...p });
+	const leadFinding = () =>
+		finding({
+			prompt:
+				"Needs validation: proxy\nBlocker: deployment fact: Does a trusted proxy set X-Forwarded-For?",
+		});
+	const projectOf = (...cards: Task[]): DepProject[] => [
+		{
+			name: "p",
+			prefix: "P",
+			getTask: (id) => cards.find((c) => c.id === id) ?? null,
+		},
+	];
+
+	test("reviewWaitsFindings holds for live reviews only", () => {
+		expect(reviewWaitsFindings(release())).toBe(true);
+		expect(reviewWaitsFindings(task({ kind: "review", base: "shaR" }))).toBe(
+			true,
+		);
+		expect(reviewWaitsFindings(release({ cancelledAt: 5 }))).toBe(false);
+		expect(reviewWaitsFindings(release({ stage: "done" }))).toBe(false);
+		// A plain work card has no findings hold: its children keep the edge.
+		expect(reviewWaitsFindings(task())).toBe(false);
+	});
+
+	test("findingsWaitEdges names a live review's open findings", () => {
+		const rel = release({ id: "rel" });
+		const open = finding({ id: "f1" });
+		const done = finding({ id: "f2", stage: "done", doneAt: 300 });
+		const lead = leadFinding();
+		const edges = findingsWaitEdges([rel, open, done, lead]);
+		expect(edges.get("rel")).toEqual([open.id]);
+		// A done review settles over: no edge, however open its findings look.
+		expect(
+			findingsWaitEdges([release({ id: "rel2", stage: "done" }), open]).size,
+		).toBe(0);
+		// A backlog-stage finding never holds the review (the hold's own rule).
+		expect(
+			findingsWaitEdges([rel, finding({ id: "bl", stage: "backlog" })]).size,
+		).toBe(0);
+		expect(findingsWaitEdges([rel, lead]).size).toBe(0);
+	});
+
+	test("the walk refuses the child's dependsOn edge back to the review that waits for it", () => {
+		const rel = release({ id: "rel" });
+		const child = finding({ id: "child" });
+		const depsOf = () => undefined;
+		const findingsOf = (project: string, id: string) =>
+			project === "p" && id === "rel" ? [child.id] : undefined;
+		expect(
+			cyclicDepIds(
+				["rel"],
+				child.id,
+				"p",
+				projectOf(rel, child),
+				depsOf,
+				findingsOf,
+			),
+		).toEqual(["rel"]);
+		// The old walk (no findings resolver) saw no cycle: the split wrote the edge.
+		expect(
+			cyclicDepIds(["rel"], child.id, "p", projectOf(rel, child), depsOf),
+		).toEqual([]);
+	});
+
+	test("the walk follows the findings edges through a finding's dependencies", () => {
+		// The release waits for finding f1, f1 depends on mid, mid on the edited card:
+		// the edge back to the release closes the loop through three hops.
+		const rel = release({ id: "rel" });
+		const f1 = finding({ id: "f1" });
+		const mid = task({ id: "mid", dependsOn: ["edited"] });
+		const edited = task({ id: "edited" });
+		const lists: Record<string, string[]> = {
+			rel: [],
+			f1: ["mid"],
+			mid: ["edited"],
+		};
+		const depsOf = (project: string, id: string) =>
+			project === "p" ? lists[id] : undefined;
+		const findingsOf = (project: string, id: string) =>
+			project === "p" && id === "rel" ? [f1.id] : undefined;
+		expect(
+			cyclicDepIds(
+				["rel"],
+				"edited",
+				"p",
+				projectOf(rel, f1, mid, edited),
+				depsOf,
+				findingsOf,
+			),
+		).toEqual(["rel"]);
+	});
+
+	test("property: the walk flags exactly the ids whose edge closes a combined cycle", () => {
+		// The committed dependsOn links only point at older cards (a store invariant:
+		// a card's dependencies exist before it), so the committed graph is acyclic.
+		// The findings edges point anywhere: a finding's dependency may be younger than
+		// the review. The oracle is plain reachability over the combined graph.
+		const card = (i: number) => `c${i}`;
+		fc.assert(
+			fc.property(
+				fc.nat(6),
+				fc.nat(30),
+				fc.nat(30),
+				(n, seedDeps, seedFindings) => {
+					const lcg = (seed: number) => {
+						let s = seed % 2_147_483_647;
+						if (s <= 0) s += 2_147_483_646;
+						return () => {
+							s = (s * 48_271) % 2_147_483_647;
+							return s / 2_147_483_647;
+						};
+					};
+					const rand = lcg(seedDeps * 977 + seedFindings + 1);
+					const pick = <T>(xs: readonly T[]): T =>
+						xs[Math.floor(rand() * xs.length)]!;
+					const deps = new Map<string, string[]>();
+					for (let i = 0; i < n; i++) {
+						const below = Array.from({ length: i }, (_, k) => card(k));
+						deps.set(
+							card(i),
+							below.filter(() => rand() < 0.4),
+						);
+					}
+					const findings = new Map<string, string[]>();
+					for (let r = 0; r < n; r++) {
+						const others = Array.from({ length: n }, (_, k) => card(k)).filter(
+							(c) => c !== card(r),
+						);
+						const open = others.filter(() => rand() < 0.3);
+						if (open.length > 0) findings.set(card(r), open);
+					}
+					const cards = Array.from({ length: n }, (_, k) =>
+						task({ id: card(k), dependsOn: deps.get(card(k)) ?? [] }),
+					);
+					const depsOf = (project: string, id: string) =>
+						project === "p" ? deps.get(id) : undefined;
+					const findingsOf = (project: string, id: string) =>
+						project === "p" ? findings.get(id) : undefined;
+					// The committed graph is acyclic: no card reaches itself through deps.
+					for (const [from, links] of deps)
+						for (const to of links) {
+							const seen = new Set([to]);
+							const queue = [...(deps.get(to) ?? [])];
+							while (queue.length > 0) {
+								const step = queue.pop()!;
+								if (step === from || seen.has(step)) {
+									if (step === from)
+										throw new Error("generator built a dependsOn cycle");
+									continue;
+								}
+								seen.add(step);
+								queue.push(...(deps.get(step) ?? []));
+							}
+						}
+					const reach = (from: string): Set<string> => {
+						const seen = new Set<string>();
+						const queue = [
+							...(deps.get(from) ?? []),
+							...(findings.get(from) ?? []),
+						];
+						while (queue.length > 0) {
+							const step = queue.pop()!;
+							if (seen.has(step)) continue;
+							seen.add(step);
+							queue.push(
+								...(deps.get(step) ?? []),
+								...(findings.get(step) ?? []),
+							);
+						}
+						return seen;
+					};
+					if (n < 2) {
+						// One card: only an unresolvable id can be proposed, and the walk
+						// stops there like the satisfied rule does.
+						expect(
+							cyclicDepIds(
+								["c9"],
+								card(0),
+								"p",
+								projectOf(...cards),
+								depsOf,
+								findingsOf,
+							),
+						).toEqual([]);
+						return;
+					}
+					// One candidate edge per run: the flagged set matches the oracle.
+					const own = pick(cards).id;
+					const target = pick(cards.filter((c) => c.id !== own)).id;
+					const closes = reach(target).has(own);
+					expect(
+						cyclicDepIds(
+							[target],
+							own,
+							"p",
+							projectOf(...cards),
+							depsOf,
+							findingsOf,
+						),
+					).toEqual(closes ? [target] : []);
+				},
+			),
+		);
 	});
 });
 

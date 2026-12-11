@@ -376,6 +376,7 @@ import {
 } from "./sandboxRun.ts";
 import {
 	archReviewDue,
+	cycleResolversOf,
 	cyclicDepIds,
 	type DepResolution,
 	depProjectOf,
@@ -406,6 +407,7 @@ import {
 	resolveDep,
 	reviewBlocked,
 	reviewFindings,
+	reviewWaitsFindings,
 	silentSince,
 	validatableReview,
 	WORK_CHECK_ASK_BLOCK,
@@ -13635,8 +13637,11 @@ export async function createApp(deps: AppDeps) {
 		// together form a cycle their separate revisions never catch.
 		const refused = await withDepWriteLock(async () => {
 			// Acyclic check: from the new list, following the committed dependsOn links of
-			// every resolvable card must never reach this card. An id that names no card
-			// counts as satisfied at scheduling, so the walk stops there the same way.
+			// every resolvable card must never reach this card, and neither may the
+			// settle's findings wait (OTTR-1440): a card whose settle parks on open
+			// follow-up findings must not gain a child that dependsOn it. An id that names
+			// no card counts as satisfied at scheduling, so the walk stops there the same
+			// way.
 			const depProjects = await depProjectsOf(deps.projects.values());
 			const full = new Map<string, Map<string, ListedTask>>();
 			for (const p of deps.projects.values()) {
@@ -13645,12 +13650,14 @@ export async function createApp(deps: AppDeps) {
 					new Map((await p.store.listTasks()).map((t) => [t.id, t])),
 				);
 			}
+			const { depsOf, findingsOf } = cycleResolversOf(full);
 			const cyclic = cyclicDepIds(
 				ids,
 				task.id,
 				e.store.name,
 				depProjects,
-				(project, id) => full.get(project)?.get(id)?.dependsOn,
+				depsOf,
+				findingsOf,
 			);
 			if (cyclic.length > 0)
 				return json({ error: "dependsOn would form a cycle" }, 400);
@@ -14691,6 +14698,14 @@ export async function createApp(deps: AppDeps) {
 	): Promise<Response> {
 		await withTask(e, task, async () => {
 			const ids: string[] = [];
+			// OTTR-1440: a live review's settle parks at merging on its open findings
+			// (FINDINGS_HOLD) until they are done, and these children are its findings:
+			// a dependsOn edge back to the parent would deadlock (the child waits for the
+			// parent to go done, the parent waits for the child). A review parent files
+			// the children without the edge; they start at once and the review settles
+			// once they land. The cycle walk refuses the same edge on the depends-on
+			// route (cyclicDepIds's findings edges).
+			const childDeps = reviewWaitsFindings(task) ? [] : [task.id];
 			for (const g of workBlockerGroups(open)) {
 				const child = await e.store.createTask(
 					workCheckSplitPrompt({
@@ -14700,11 +14715,10 @@ export async function createApp(deps: AppDeps) {
 						blockers: g.blockers,
 					}),
 				);
-				// A new card has no dependents, so this dependency can not close a cycle.
 				await e.store.updateTask(child.id, {
 					promptAuthor: "board",
 					followUpOf: task.id,
-					dependsOn: [task.id],
+					dependsOn: childDeps,
 				});
 				ids.push(child.id);
 			}

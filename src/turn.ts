@@ -203,6 +203,7 @@ import {
 	checkModelWarning,
 	checkRoleFor,
 	checkRoutingNote,
+	cycleResolversOf,
 	cyclicDepIds,
 	demoteUnquoted,
 	depHold,
@@ -11743,7 +11744,9 @@ export function createTurnLoop(
 					return next;
 				// badDep checks existence and self references, not cycles: a reported id
 				// that closes a cycle through this card is dropped and the rest kept,
-				// else both cards queue for ever. The card log names the drop.
+				// else both cards queue for ever. The card log names the drop. The walk
+				// follows the findings wait too (OTTR-1440): a finding card must not
+				// depend on the review whose settle parks on it.
 				const full = new Map<string, Map<string, ListedTask>>();
 				for (const project of projects.values()) {
 					full.set(
@@ -11751,12 +11754,14 @@ export function createTurnLoop(
 						new Map((await project.store.listTasks()).map((t) => [t.id, t])),
 					);
 				}
+				const { depsOf, findingsOf } = cycleResolversOf(full);
 				const cyclic = cyclicDepIds(
 					reportedDeps,
 					st.id,
 					st.store.name,
 					depProjects,
-					(project, id) => full.get(project)?.get(id)?.dependsOn,
+					depsOf,
+					findingsOf,
 				);
 				if (cyclic.length > 0) {
 					await appendLog(
