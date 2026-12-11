@@ -22446,6 +22446,42 @@ describe("turn dep hold (report_outcome dependsOn)", () => {
 		expect(log).toContain(`dropped ${blocker.id}`);
 	});
 
+	test("a finding reporting its live release is dropped, the rest kept (OTTR-1440)", async () => {
+		// The release's settle parks at merging on its open findings, and this card is
+		// one of them: the walk follows the findings wait, so a report_outcome dependsOn
+		// back to the release is a cycle the settle drops and logs.
+		let reported = "";
+		const { store, loop } = await depCase(() => reported.split(" "));
+		const release = await store.createTask("release v1.2.0");
+		await store.updateTask(release.id, {
+			releaseVersion: "v1.2.0",
+			base: "shaR",
+			stage: "merging",
+			state: "idle",
+			needsReason: FINDINGS_HOLD,
+		});
+		const task = await store.createTask("fix the finding");
+		await store.updateTask(task.id, { followUpOf: release.id });
+		const openBlocker = await store.createTask("the open blocker");
+		reported = `${release.id} ${openBlocker.id}`;
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		// The findings-wait edge never lands; the open blocker is kept and holds the card.
+		expect(after.dependsOn).toEqual([openBlocker.id]);
+		expect(after.state).toBe("queued");
+		expect(after.needsReason).toBe(
+			`waiting for #${openBlocker.id} the open blocker`,
+		);
+		expect(after.pendingPrompt).toBe(DEP_HELD_PROMPT);
+		const log = readFileSync(await store.logPath(task.id), "utf8");
+		expect(log).toContain(
+			`! report_outcome's dependsOn closed a cycle through this card; dropped ${release.id}`,
+		);
+		expect(log).not.toContain(`dropped ${openBlocker.id}`);
+	});
+
 	test("a merge-kind card requeues at merging the same way", async () => {
 		let depId = "";
 		const { store, loop } = await depCase(() => [depId]);
