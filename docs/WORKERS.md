@@ -1167,7 +1167,8 @@ listener still accepts a connection). It prints `PASS` or `FAIL` for each case, 
   `/workspace`, so the absolute paths in a run request resolve the same in
   every container. The task DB is not there.
 - Server: `OTTR_SERVER_DATA_DIR=/app/.tasks/projects` keeps the server-only
-  project state (each `tasks.db` and the fork mirror caches) on the
+  project state (each `tasks.db`, the fork mirror caches and the saved Stryker
+  mutation caches) on the
   `ottr-state` volume. No worker mounts this volume. Refer to "The data
   boundary" below.
 - Server: `OTTR_BACKUP_DIR=/backup` keeps the database snapshots on the

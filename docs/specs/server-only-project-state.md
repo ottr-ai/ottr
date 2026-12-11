@@ -28,6 +28,8 @@ worker-writable dir, so a planted `.git` there could also give config to that ca
    - `tasks.db` (all tasks, turns, settings and fork rows), with its `-wal` and `-shm`.
    - The fork mirror cache: `<serverDir>/forks/<fork id>.git`.
    - The cwd of the fork `ls-remote` call (`listBranchHeads`).
+   - The saved Stryker mutation caches: `<serverDir>/mutation-cache/`
+     (docs/specs/mutation-cache.md).
 4. `ProjectStore.tasksDir` (`tasksDirFor`) keeps the data that workers need or that the
    board only shows: `sessions/`, `logs/`, `images/`, `handoffs/`, `quarantine/`,
    `release-<task>.md` and the project icon. No change there.

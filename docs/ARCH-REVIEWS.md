@@ -91,12 +91,15 @@ Review button and an auto-started review keep the full suite
 (`bun run test:mutation`) with its break thresholds.
 
 The gate spawns every Stryker run with `--force`
-(scripts/mutation-delta.ts): the configs run with incremental caches
-(`reports/stryker-incremental-<config>.json`, tracked in git), but the differ
-cannot see changes outside the mutated and test files — fixtures, configs,
-dependencies, the Stryker version. A release must measure everything, so no
-verdict in a release review comes from a cache; only ordinary runs and the
-Review button's full suite reuse results.
+(scripts/mutation-delta.ts), so a release review never reuses a verdict: the
+differ cannot see changes outside the mutated and test files — fixtures,
+configs, dependencies, the Stryker version. The configs still run with
+incremental caches (`reports/stryker-incremental-<config>.json`), which git
+does not track. The board saves each project's caches in its server-only data
+dir (`<serverDir>/mutation-cache/`), seeds them into a review worktree before
+the turn starts, and copies the newer files back after the turn ends
+(docs/specs/mutation-cache.md). So an ordinary run and the Review button's
+full suite reuse results; a release measures everything fresh.
 
 ## Merge hold
 

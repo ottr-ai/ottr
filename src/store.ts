@@ -1824,6 +1824,10 @@ export class ProjectStore {
 	readonly tasksDir: string;
 	/** Server-only dir (serverDirFor): tasks.db, the fork cache, and checkSessionsDir. */
 	readonly serverDir: string;
+	/** The project's saved Stryker mutation caches (docs/specs/mutation-cache.md):
+	 * `<serverDir>/mutation-cache/`, created on first use. Server-only state, so a
+	 * worker turn cannot poison the seed. */
+	readonly mutationCacheDir: string;
 	/** Anchor for confined writes below tasksDir (dataRootFor). */
 	readonly dataRoot: string;
 	readonly sessionsDir: string;
@@ -1854,6 +1858,7 @@ export class ProjectStore {
 		this.name = basename(projectPath);
 		this.tasksDir = tasksDirFor(projectPath);
 		this.serverDir = serverDirFor(projectPath);
+		this.mutationCacheDir = join(this.serverDir, "mutation-cache");
 		this.dataRoot = dataRootFor(projectPath);
 		this.sessionsDir = join(this.tasksDir, "sessions");
 		this.checkSessionsDir = join(this.serverDir, "sessions");

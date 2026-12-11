@@ -6873,6 +6873,24 @@ export function createTurnLoop(
 			)
 		)
 			return null;
+		// OTTR-1444: review and release cards start warm — seed the project's saved
+		// Stryker caches into reports/ and keep them out of git status. The exclude
+		// rides a real cache transfer: an empty cache folder needs no git spawn, and
+		// the first-ever review behaves exactly as before this change. A failure
+		// logs and continues: a cold cache is today's behavior, never a blocker.
+		if (flags.reviewCard) {
+			try {
+				const seeded = await seedMutationCache({
+					cacheDir: store.mutationCacheDir,
+					worktreePath: wt,
+					log,
+				});
+				if (seeded.seeded.length > 0 || seeded.skipped.length > 0)
+					await ensureGitExclude(e.path, MUTATION_CACHE_EXCLUDE);
+			} catch (err) {
+				await log(`! mutation cache seed failed: ${errmsg(err)}`);
+			}
+		}
 		// A delta review turn reviews the late range at its head, not the frozen base the
 		// release worktree still sits at (docs/specs/release-delta-review.md). Detached
 		// checkout: the review is read-only, the card branch keeps pointing at the base,
@@ -8866,6 +8884,21 @@ export function createTurnLoop(
 		});
 		await st.store.captureTurnData(st.dispatch.turn.id);
 		if (cancelled) return true;
+		// OTTR-1444: a review or release turn's Stryker caches outlive the worktree —
+		// copy the newer reports/stryker-incremental*.json files back before any
+		// removal (the done path below, a later cleanup pass, or the operator's
+		// back-to-todo). A failure logs and continues: the next review starts cold.
+		if (st.idn.reviewCard) {
+			try {
+				await copyBackMutationCache({
+					cacheDir: st.store.mutationCacheDir,
+					worktreePath: st.loc.wt,
+					log: st.log,
+				});
+			} catch (err) {
+				await st.log(`! mutation cache copy-back failed: ${errmsg(err)}`);
+			}
+		}
 		st.plannedNext = planned;
 		await fileRetroProposal(st, planned);
 		if (await runReviewCheck(st)) return true;
@@ -16376,6 +16409,24 @@ export function createTurnLoop(
 				});
 			});
 			return { kept: unsaved };
+		}
+		// OTTR-1444: a cancelled review's Stryker caches outlive the removal — copy
+		// the newer files back first. A failure logs and continues: the removal and
+		// the cancel never wait on the cache.
+		if (task.base !== null && isReview(task)) {
+			try {
+				await copyBackMutationCache({
+					cacheDir: store.mutationCacheDir,
+					worktreePath: wt,
+					log: async (line) => await appendLog(store, id, line),
+				});
+			} catch (err) {
+				await appendLog(
+					store,
+					id,
+					`! mutation cache copy-back failed: ${errmsg(err)}`,
+				);
+			}
 		}
 		try {
 			await ops.removeWorktree({

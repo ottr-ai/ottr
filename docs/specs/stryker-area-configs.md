@@ -6,12 +6,12 @@ worktree, update-image) keep their role and their mutate sets.
 
 ## Goal
 
-A full mutation run gets restartable progress and small, tracked caches. The base
+A full mutation run gets restartable progress and small caches. The base
 config's mutants are split into area configs of at most about 10,000 mutants each.
-Every source file is mutated by exactly one area config. The incremental caches are
-tracked in git, so a fresh card worktree starts warm. No cache is committed by this
-card: the operator runs the full suite once after the merge and commits the generated
-`reports/stryker-incremental-<area>.json` files.
+Every source file is mutated by exactly one area config. The incremental caches
+live in each worktree's `reports/` dir; git does not track them, and this card
+commits none. A review worktree starts warm when the board seeds the project's
+saved caches (OTTR-1444, docs/specs/mutation-cache.md).
 
 ## Universe and ownership
 
@@ -110,7 +110,9 @@ spec change.
 
 The `.gitignore` line `stryker-incremental-*.json` is removed. Cache files
 (`reports/stryker-incremental-<config>.json`, about 1.45 KB per mutant, so about
-7 MB per area) become tracked after the operator's first full run commits them.
+7 MB per area) stay untracked: each card worktree holds its own copies, and the
+board keeps each project's saved copies in the server-only
+`<serverDir>/mutation-cache/` (docs/specs/mutation-cache.md).
 
 ## Acceptance
 
