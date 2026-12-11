@@ -226,6 +226,7 @@ import {
 } from "./modelRoles.ts";
 import {
 	cardModelError,
+	freshModelList,
 	type ModelOption,
 	modelFallbacks,
 	modelList,
@@ -986,6 +987,14 @@ interface AppDeps {
 	branchRulesFetch?: (url: string, init?: RequestInit) => Promise<Response>;
 	/** Model catalog seam for the model roles editor; defaults to modelList. */
 	models?: () => Promise<ModelOption[]>;
+	/** Fresh (cache-busting) catalog read for the stale-model notice check
+	 *  (OTTR-1432); defaults to freshModelList, so a catalog change since boot is
+	 *  still seen. Tests inject a stub so the check never spawns omp. */
+	freshModels?: () => Promise<ModelOption[]>;
+	/** True only for the server entry's boot createApp: runs the model-role notice
+	 *  check once at boot (OTTR-1432). Test mounts omit it, so their boots never
+	 *  read the catalog. */
+	serverBoot?: boolean;
 	/**
 	 * GitHub token expiry probe seam; defaults to GET https://api.github.com/repos/ottr-ai/ottr
 	 * on the default host, or GET <apiBase>/user on another host, with the token, reading
@@ -7294,25 +7303,40 @@ export async function createApp(deps: AppDeps) {
 		};
 	}
 
-	// OTTR-1432: the configured model roles checked against the dispatch model list
-	// (`omp models --json`, the same catalog the model-roles editor and the work check
-	// resolve against). Advisory only: a role the catalog cannot resolve gets one notice
-	// naming the role, the configured selector and the closest available model; no
-	// dispatch behavior changes and no setting is rewritten. The list is recomputed at
-	// boot (server.ts) and after each model-roles save, and held until the next run
+	// OTTR-1432: the configured model roles checked against the dispatch model list.
+	// Advisory only: a role the catalog cannot resolve gets one notice naming the
+	// role, the configured selector and the closest available model; no dispatch
+	// behavior changes and no setting is rewritten. The roles are read from the
+	// config the dispatch spawn itself reads (PI_CODING_AGENT_DIR when set, else
+	// ~/.omp/agent under the HOME boardOmpEnv gives the spawn — the pinned layer
+	// when one prepares, else the board home), and the catalog is read fresh, so a
+	// layer/pin split or a catalog change since boot cannot make the check look at
+	// different data than dispatch does. The list is recomputed at boot (deps
+	// .serverBoot) and after each model-roles save, and held until the next run
 	// replaces it, so a fixed role stops warning by itself.
 	const modelRoleCheckUnavailable =
 		"The model role check could not run: no models are listed (omp models answered none), so the configured roles are unchecked.";
 	let modelRoleNoticeLines: string[] = [];
+	/** The role→selector map exactly as the dispatch spawn reads it: its agent dir is
+	 *  PI_CODING_AGENT_DIR when set, else `~/.omp/agent` under the HOME boardOmpEnv
+	 *  gives the spawn. The default modelRoles() path prefers a resolved agent layer
+	 *  over the PI pin, which diverges from the spawn in Compose (send-back 2). */
+	function dispatchRoles(): Record<string, string> {
+		const spawnEnv = boardOmpEnv();
+		const dir =
+			spawnEnv.PI_CODING_AGENT_DIR ??
+			join(spawnEnv.HOME ?? boardOmpHome(), ".omp", "agent");
+		return modelRoles(join(dir, "config.yml"));
+	}
 	async function validateModelRolesNotice(
 		roles?: Readonly<Record<string, string>>,
 	): Promise<void> {
 		let lines: string[] = [];
-		const current = roles ?? modelRoles();
+		const current = roles ?? dispatchRoles();
 		if (Object.keys(current).length > 0) {
 			let catalog: ModelOption[];
 			try {
-				catalog = await (deps.models ?? modelList)();
+				catalog = await (deps.freshModels ?? freshModelList)();
 			} catch (err) {
 				console.log(`[model-roles] the model list failed: ${errmsg(err)}`);
 				catalog = [];
@@ -18992,6 +19016,16 @@ export async function createApp(deps: AppDeps) {
 		},
 	});
 
+	// OTTR-1432: the boot validation runs once per server boot; server.ts is the
+	// only caller that passes serverBoot, so the wiring has one owner inside the
+	// app and a mount can boot with it (a mount without the flag never reads the
+	// catalog). The promise is exposed for a deterministic test await.
+	let bootNoticeWork: Promise<void> | null = null;
+	if (deps.serverBoot === true)
+		bootNoticeWork = backgroundTick("model roles check", () =>
+			validateModelRolesNotice(),
+		);
+
 	/**
 	 * OTTR-715: the route pattern matching a request path (`/api/p/x/tasks/7` ->
 	 * `/api/p/:project/tasks/:id`), for the slow-request log: patterns keep ids and query
@@ -19215,10 +19249,11 @@ export async function createApp(deps: AppDeps) {
 			);
 		},
 		// OTTR-1432: the boot validation of the configured model roles against the
-		// dispatch model list; server.ts calls it once at boot. Tests await the same
-		// call, so the notice is deterministic.
+		// dispatch model list; createApp runs it once per server boot (serverBoot)
+		// and the promise is exposed for tests. Tests may also call it directly.
 		modelRolesValidateTick: () =>
 			backgroundTick("model roles check", () => validateModelRolesNotice()),
+		bootNoticeWork: () => bootNoticeWork ?? Promise.resolve(),
 		// Only for tests: age the report cache past its 30 s TTL, so a test can watch a
 		// stale report serve with refreshing:true while the next scan runs.
 		ompStatsAgeCache: (): void => {

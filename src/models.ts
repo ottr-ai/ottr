@@ -92,6 +92,17 @@ export function modelList(
  * wins over the board home's flat dir — the precedence src/login.ts documents for the agent
  * dir (R5-1).
  */
+/** `omp models --json` fetched fresh: clears the process cache first, so a catalog
+ *  change since boot is seen on the next read (the stale-model notice check's read;
+ *  the editor's save validation keeps the cached read). */
+export function freshModelList(
+	spawnFn: typeof spawn = spawn,
+	timeoutMs = 30_000,
+): Promise<ModelOption[]> {
+	modelsCache = null;
+	return modelList(spawnFn, timeoutMs);
+}
+
 function defaultRolesPath(): string {
 	const layer = resolveAgentLayer(boardOmpHome());
 	return layer === null

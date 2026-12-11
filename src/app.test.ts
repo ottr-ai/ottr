@@ -748,6 +748,8 @@ async function mount(
 		/** Fetch seam for the branch-rules probe (OTTR-675); passed through to createApp. */
 		branchRulesFetch?: Parameters<typeof createApp>[0]["branchRulesFetch"];
 		models?: Parameters<typeof createApp>[0]["models"];
+		freshModels?: Parameters<typeof createApp>[0]["freshModels"];
+		serverBoot?: Parameters<typeof createApp>[0]["serverBoot"];
 		/** Latest GitHub release seam (release chip + Create release routes); tests inject. */
 		latestRelease?: Parameters<typeof createApp>[0]["latestRelease"];
 		/** Idle-review clock seam (docs/specs/mutation-delta.md §7); defaults to Date.now. */
@@ -871,6 +873,8 @@ async function mount(
 		githubAuthProbe: input.githubAuthProbe,
 		branchRulesFetch: input.branchRulesFetch,
 		models: input.models,
+		freshModels: input.freshModels ?? input.models,
+		serverBoot: input.serverBoot === true,
 		latestRelease: input.latestRelease,
 		releaseSummarySpawn: input.releaseSummarySpawn,
 		prReviewSpawn: input.prReviewSpawn,
@@ -8511,15 +8515,20 @@ extensions:
 			name: selector,
 			contextWindow: null,
 		});
+		const ROLES_CATALOG = [
+			"zai/glm-5.3-flash",
+			"anthropic/claude-opus-5-5",
+			"zai/glm-5.3",
+			"openai-codex/gpt-6.1-sol",
+			"typesafe/jev-preview",
+		];
+		// The notice check's fresh read: null follows the save-validation catalog, so
+		// only a test that stages a catalog change sets it (OTTR-1432 send-back 2).
+		let freshCatalog: string[] | null = null;
 		const m = await mount({
 			gh,
-			models: async () => [
-				model("zai/glm-5.3-flash"),
-				model("anthropic/claude-opus-5-5"),
-				model("zai/glm-5.3"),
-				model("openai-codex/gpt-6.1-sol"),
-				model("typesafe/jev-preview"),
-			],
+			models: async () => ROLES_CATALOG.map(model),
+			freshModels: async () => (freshCatalog ?? ROLES_CATALOG).map(model),
 		});
 		const refMoves = () =>
 			ghCalls.filter((a) => a.includes("repos/o/data/git/refs/heads/main"));
@@ -8826,6 +8835,39 @@ cycleOrder:
 					if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
 					else process.env.PI_CODING_AGENT_DIR = saved;
 					rmSync(agent, { recursive: true, force: true });
+				}
+			});
+
+			test("a save recomputes notices against a fresh catalog (OTTR-1432)", async () => {
+				reset();
+				// The save's validation reads the catalog the editor caches; the notice
+				// check must read fresh, so a model the catalog lost still gets its
+				// notice even when the save slipped past the stale cache.
+				freshCatalog = ROLES_CATALOG.filter(
+					(s) => s !== "openai-codex/gpt-6.1-sol",
+				);
+				try {
+					const res = await m.call("/api/model-roles", {
+						base: BASE,
+						hash: sha(ORIGINAL),
+						roles: {
+							default: "openai-codex/gpt-6.1-sol",
+							slow: "anthropic/claude-opus-5-5:medium",
+						},
+					});
+					expect(res.status).toBe(200);
+					const state = (await (await m.call("/api/state")).json()) as {
+						warnings: string[];
+					};
+					expect(
+						state.warnings.some((w) =>
+							w.startsWith(
+								"Model role default is set to openai-codex/gpt-6.1-sol, which the model catalog does not list",
+							),
+						),
+					).toBe(true);
+				} finally {
+					freshCatalog = null;
 				}
 			});
 
@@ -32278,10 +32320,81 @@ describe(
 					const state = (await (await m2.call("/api/state")).json()) as {
 						warnings: string[];
 					};
-					expect(state.warnings).toContain(UNAVAILABLE);
+					// Exactly one: a doubled emission would fail the count.
+					const unavailable = state.warnings.filter((w) => w === UNAVAILABLE);
+					expect(unavailable).toHaveLength(1);
 					expect(
 						state.warnings.filter((w) => w.startsWith("Model role")),
 					).toEqual([]);
+				}));
+
+			test("the notice check reads the roles the dispatch spawn reads, not the layer copy", async () => {
+				// A compose-shaped split: OTTR_BOARD_OMP_HOME resolves a current layer
+				// whose config differs from the PI-pinned copy the spawned omp reads.
+				// The old default roles path preferred the layer and warned about the
+				// wrong role.
+				const home = mkdtempSync(join(tmpdir(), "ottr-notice-home"));
+				const layer = join(home, ".alate", "layers", "l1");
+				mkdirSync(join(layer, ".omp", "agent"), { recursive: true });
+				symlinkSync(join("layers", "l1"), join(home, ".alate", "current"));
+				writeFileSync(
+					join(layer, ".omp", "agent", "config.yml"),
+					"modelRoles:\n  slow: openai-codex/gpt-99-luna\n  critic: zai/glm-5.3-flash\n",
+				);
+				const pin = mkdtempSync(join(tmpdir(), "ottr-notice-pin"));
+				writeFileSync(
+					join(pin, "config.yml"),
+					"modelRoles:\n  slow: zai/glm-5.3-flash\n  critic: openai-codex/gpt-99-luna\n",
+				);
+				const savedHome = process.env.OTTR_BOARD_OMP_HOME;
+				const savedPin = process.env.PI_CODING_AGENT_DIR;
+				process.env.OTTR_BOARD_OMP_HOME = home;
+				process.env.PI_CODING_AGENT_DIR = pin;
+				try {
+					await m.app.modelRolesValidateTick();
+					const lines = await roleNotices(m);
+					// The spawn reads the PI pin: slow resolves there, critic is stale.
+					expect(lines.some((l) => l.startsWith("Model role slow "))).toBe(
+						false,
+					);
+					expect(lines.some((l) => l.startsWith("Model role critic "))).toBe(
+						true,
+					);
+				} finally {
+					if (savedHome === undefined) delete process.env.OTTR_BOARD_OMP_HOME;
+					else process.env.OTTR_BOARD_OMP_HOME = savedHome;
+					if (savedPin === undefined) delete process.env.PI_CODING_AGENT_DIR;
+					else process.env.PI_CODING_AGENT_DIR = savedPin;
+					rmSync(home, { recursive: true, force: true });
+					rmSync(pin, { recursive: true, force: true });
+				}
+			});
+
+			test("a server boot runs the notice check without a manual tick call", async () =>
+				withAgentDir(async (dir) => {
+					writeFileSync(
+						join(dir, "config.yml"),
+						"modelRoles:\n  critic: openai-codex/gpt-6.2-sol:max\n",
+					);
+					// The boot wiring is createApp's own (deps.serverBoot, passed by
+					// server.ts): this mount opts in and never calls the tick. The test
+					// awaits the boot's own work — the signal the wiring emits — so a
+					// dropped boot call fails here.
+					const mb = await mount({
+						projects,
+						models: async () => CATALOG.map(model),
+						serverBoot: true,
+					});
+					await mb.app.bootNoticeWork();
+					await publishNow(mb.app);
+					const state = (await (await mb.call("/api/state")).json()) as {
+						warnings: string[];
+					};
+					expect(
+						state.warnings.some((w) =>
+							w.startsWith("Model role critic is set to"),
+						),
+					).toBe(true);
 				}));
 		};
 	})(),

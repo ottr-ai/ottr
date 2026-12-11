@@ -1502,6 +1502,7 @@ const app = await createApp({
 	shared,
 	serverRef,
 	prod: PROD,
+	serverBoot: true,
 	board,
 	vmTokens,
 	runTokens,
@@ -1528,10 +1529,9 @@ eventLoop().start();
 // visit answers from the report cache or the single-flight build, never a cold walk.
 app.ompStatsWarm();
 
-// OTTR-1432: validate the configured model roles against the dispatch model list once
-// at boot; a role the catalog cannot resolve posts a board notice naming the closest
-// available model. Advisory only.
-runWork(() => app.modelRolesValidateTick());
+// OTTR-1432: the model-role notice check runs from createApp itself when
+// deps.serverBoot is set; server.ts passes the flag, so the boot wiring has one
+// owner inside the app.
 
 // Boot recovery is the loop's job now: a restart resurfaces running/preparing
 // turns through one code path, so a cancelled card can never be requeued twice.
