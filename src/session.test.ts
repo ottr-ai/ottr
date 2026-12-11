@@ -5,6 +5,7 @@ import {
 	appendFileSync,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	rmSync,
 	symlinkSync,
 	truncateSync,
@@ -29,6 +30,7 @@ import {
 	sessionModel,
 	TRANSCRIPT_MAX_BYTES,
 	TRANSCRIPT_MAX_SUB_FILES,
+	topTitleChanges,
 } from "./session.ts";
 
 const root = mkdtempSync(join(tmpdir(), "session-parser-"));
@@ -781,5 +783,140 @@ describe("OTTR-1393 carried title-scan regressions (send-back 1)", () => {
 			'{"type":"title","title":"Fresh"}\n{"type":"title_change","title":"Fresh rename"}\n',
 		);
 		expect(firstSessionTitle(d, sid)).toBe("Fresh rename");
+	});
+});
+
+// OTTR-1442: the scan runs at the byte level (the needle is ASCII, so the byte search
+// sees the same occurrences a decoded-text scan sees), and only needle-holding lines
+// are decoded and parsed. These pin the byte scan against the decoded-text algorithm
+// it replaced: a grown transcript's rebuild rescans whole files, so the scan shape is
+// the CPU the board's rebuild pays per poll.
+describe("OTTR-1442 byte-level title scan", () => {
+	test("a needle inside another record's value or nested data names no title", () => {
+		const d = dir("needle-value");
+		const sid = "bytes-0000-0000-0000-000000000001";
+		const f = join(d, `2026-09-27T10-00-00-000Z_${sid}.jsonl`);
+		writeFileSync(
+			f,
+			`${JSON.stringify({
+				type: "message",
+				text: 'quoted "type":"title_change" stays a message',
+			})}\n` +
+				`${JSON.stringify({
+					type: "custom",
+					data: { type: "title_change", title: "Nested" },
+				})}\n` +
+				`${JSON.stringify({ type: "title_change", title: "Real" })}`,
+		); // last line has no trailing newline
+		expect(topTitleChanges(f)).toEqual(["Real"]);
+	});
+
+	test("multi-byte titles and needle-adjacent bytes decode per line", () => {
+		const d = dir("needle-utf8");
+		const sid = "bytes-0000-0000-0000-000000000002";
+		const f = join(d, `2026-09-27T10-00-00-000Z_${sid}.jsonl`);
+		writeFileSync(
+			f,
+			`${JSON.stringify({
+				type: "message",
+				text: `日本"type":"title_change"東京`,
+			})}\n` +
+				`${JSON.stringify({ type: "title_change", title: "Grüße — 東京 🚀" })}\n` +
+				`${JSON.stringify({ type: "title_change", title: "" })}\n` +
+				`${JSON.stringify({ type: "title_change", title: "Zweite" })}\n`,
+		);
+		expect(topTitleChanges(f)).toEqual(["Grüße — 東京 🚀", "Zweite"]);
+	});
+
+	test("property: the byte scan always equals the decoded-text scan", () => {
+		// Oracle: the algorithm the byte scan replaced (decode whole file, split lines,
+		// parse the needle-holding lines). Transcripts are worker-writable bytes, so the
+		// equivalence must hold for generated record shapes: real title_change lines,
+		// noise records, needles in string values and nested data, unparsable lines,
+		// blank lines, a missing trailing newline, and appends after a scan.
+		const referenceTitles = (bytes: Buffer): string[] => {
+			const titles: string[] = [];
+			const needle = '"type":"title_change"';
+			for (const line of bytes.toString("utf8").split("\n")) {
+				if (!line.includes(needle)) continue;
+				try {
+					const rec = JSON.parse(line) as { type?: unknown; title?: unknown };
+					if (
+						rec.type === "title_change" &&
+						typeof rec.title === "string" &&
+						rec.title.trim() !== ""
+					)
+						titles.push(rec.title);
+				} catch {
+					// not a whole record line
+				}
+			}
+			return titles;
+		};
+		const titleArb = fc
+			.array(
+				fc.constantFrom(
+					"a",
+					" ",
+					'"',
+					"\\",
+					"ü",
+					"日",
+					"🚀",
+					'"type":"title_change"',
+				),
+				{ minLength: 0, maxLength: 8 },
+			)
+			.map((a) => a.join(""));
+		const noiseArb = fc.constantFrom(
+			'{"type":"session"}',
+			"",
+			'{"type":"broken","title":',
+			JSON.stringify({
+				type: "message",
+				text: 'quoted "type":"title_change" inline',
+			}),
+			JSON.stringify({
+				type: "custom",
+				data: { type: "title_change", title: "Nested" },
+			}),
+			JSON.stringify({ type: "title_change", title: "  " }),
+			JSON.stringify({ type: "title_change" }),
+		);
+		const linesArb = (min: number, max: number) =>
+			fc.array(
+				fc.oneof(
+					titleArb.map((t) =>
+						JSON.stringify({ type: "title_change", title: t }),
+					),
+					noiseArb,
+				),
+				{
+					minLength: min,
+					maxLength: max,
+				},
+			);
+		fc.assert(
+			fc.property(
+				linesArb(0, 12),
+				linesArb(0, 6),
+				fc.boolean(),
+				(base, tail, dropLastNewline) => {
+					const d = mkdtempSync(join(root, "prop-bytescan-"));
+					const f = join(d, "2026-09-27T10-00-00-000Z_prop.jsonl");
+					writeFileSync(f, base.join("\n") + (base.length > 0 ? "\n" : ""));
+					expect(topTitleChanges(f)).toEqual(referenceTitles(readFileSync(f)));
+					// An append after a scan rescans the grown file byte-wise.
+					if (tail.length > 0) {
+						appendFileSync(f, tail.join("\n") + (dropLastNewline ? "" : "\n"));
+						expect(topTitleChanges(f)).toEqual(
+							referenceTitles(readFileSync(f)),
+						);
+					}
+					rmSync(d, { recursive: true, force: true });
+				},
+			),
+			{ seed: 1379, numRuns: 150 },
+		);
 	});
 });

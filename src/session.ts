@@ -492,7 +492,7 @@ const titleScanCache = new Map<string, string[]>();
 const TITLE_SCAN_CACHE_MAX = 64;
 
 /** The file's top-level `title_change` titles, in order; empty when it has none or cannot be read. */
-function topTitleChanges(file: string): string[] {
+export function topTitleChanges(file: string): string[] {
 	// Stat before the read: an append that lands mid-read moves size or mtime, so the
 	// next call misses the cache instead of reusing a truncated scan.
 	let stat: Stats;
@@ -504,22 +504,33 @@ function topTitleChanges(file: string): string[] {
 	const key = `${file}\u0000${stat.size}\u0000${stat.mtimeMs}`;
 	const cached = titleScanCache.get(key);
 	if (cached !== undefined) return cached;
-	let text: string;
+	let buf: Buffer;
 	try {
-		text = readRegular(file, TRANSCRIPT_MAX_BYTES).toString("utf8");
+		buf = readRegular(file, TRANSCRIPT_MAX_BYTES);
 	} catch {
 		return []; // unreadable or over-cap -> no titles; uncached, a later state may read
 	}
 	const titles: string[] = [];
+	// Byte-level scan (OTTR-1442): the needle is ASCII, so a byte search over the raw
+	// transcript sees the same occurrences a decoded-text scan sees — UTF-8 continuation
+	// bytes are >= 0x80 and never match an ASCII needle byte — and only needle-holding
+	// lines are decoded and parsed. A rebuild rescans grown transcripts whole (the
+	// OTTR-1393 send-back keeps the full rescan on any change), so decoding and splitting
+	// every line of ~340 MB of grown transcripts per board rebuild was CPU the root run
+	// paid again under its fixture contention (OTTR-1442's 2 s bound).
 	const needle = '"type":"title_change"';
-	for (const line of text.split("\n")) {
-		// The needle holds no newline, so per-line matching sees the same occurrences as a
-		// whole-text scan; each needle-holding line is parsed once, not once per occurrence
-		// (a needle-dense line used to reparse its whole length for every hit — quadratic).
-		if (!line.includes(needle)) continue;
+	for (let at = buf.indexOf(needle); at !== -1; ) {
+		const end = buf.indexOf(0x0a, at);
+		const stop = end === -1 ? buf.length : end;
 		try {
-			// The needle can also sit in another record's nested data; only a top-level title_change counts.
-			const rec = JSON.parse(line) as { type?: unknown; title?: unknown };
+			// The needle can also sit in another record's nested data; only a top-level
+			// title_change counts. One parse per needle-holding line, not once per
+			// occurrence: the search resumes past the line end, so a needle-dense line
+			// still cannot reparse its whole length for every hit (the OTTR-1027
+			// quadratic regression).
+			const rec = JSON.parse(
+				buf.toString("utf8", buf.lastIndexOf(0x0a, at) + 1, stop),
+			) as { type?: unknown; title?: unknown };
 			if (
 				rec.type === "title_change" &&
 				typeof rec.title === "string" &&
@@ -529,6 +540,7 @@ function topTitleChanges(file: string): string[] {
 		} catch {
 			// not a whole record line; keep looking
 		}
+		at = buf.indexOf(needle, stop + 1);
 	}
 	if (titleScanCache.size >= TITLE_SCAN_CACHE_MAX) {
 		const oldest = titleScanCache.keys().next().value;
