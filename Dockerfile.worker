@@ -20,10 +20,10 @@ ARG RTK_SHA256_AMD64=75f64525711be935657a6b228d929c24bd9d1ab7d640ea374a8b913e5b5
 ARG RTK_SHA256_ARM64=5fd75151feeae2b81b1844fca9889610cc77408361653ef3f95d4b9d3e278f4f
 # ripwire (redhat-et) — call-graph CLI for structure questions before shared-code edits
 # (map, --impact, --affected). A wrong pin 404s the download (fails the build loudly).
-ARG RIPWIRE_VERSION=0.7.0
+ARG RIPWIRE_VERSION=0.7.1
 # Release archive digests, one per target architecture.
-ARG RIPWIRE_SHA256_AMD64=480494c9a0606088bec95f9fcceca82add9e5c9e3e98b60961fba012773117a3
-ARG RIPWIRE_SHA256_ARM64=127e79428f0f0b7eeffedeee7b462c041c7066e8c645702999be8903ea659f6d
+ARG RIPWIRE_SHA256_AMD64=6fce11ba43842b6be5c5c4b01f2faaa4bd4ef9764e69f1c62ae01a0e8bcda733
+ARG RIPWIRE_SHA256_ARM64=f7da695841c5536ee72595121feca77c79211c34ca271cdd5c06d79451bb08b4
 # gitleaks secret scanner: review gates that name it (e.g. ottr-cloud's AGENTS.md) run
 # `gitleaks git .` on workers. Keep the version and amd64 checksum equal to the CI pin in
 # .github/workflows/ci.yml ("Install gitleaks 8.30.1"). A bump changes both places.
