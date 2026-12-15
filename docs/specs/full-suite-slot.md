@@ -88,6 +88,17 @@ gate_slot { action: "status" }
   the supervisor's stale pass (30-minute idle threshold; 240-second requests
   stay far below it). A normal turn has no wall-clock kill; the loop's own
   budget is the only bound.
+- The supervisor's stale pass never asks to stop a turn inside a live,
+  bounded acquire wait (OTTR-1448). Before it files the ask, the pass reads
+  the global store's view (`ops.gateSlotView`) and skips a card whose
+  unclaimed poll reservation names its project, card and open turn and is
+  younger than the acquire bound (`GATE_WAIT_BOUND_MS`: the tool's default
+  budget 2400 s plus one 240 s step; `liveGateWaitRow` in `src/gateSlot.ts`).
+  The queue row and the run's child stay intact. An expired wait, a
+  queue-mode row, a reservation of an older turn, another project's same-id
+  card, a granted slot, and an unreachable store all fall through to the
+  normal diagnosis, so real stalls still ask (docs/specs/
+  stale-turn-recovery.md "Detection").
 - `release`: idempotent `POST /api/gate-slot/release`. Returns the freed or
   not-holder state; the turn settle releases the slot anyway, so a skipped
   release cannot leak the slot.

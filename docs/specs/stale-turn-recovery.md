@@ -44,7 +44,25 @@ card; OTTR-1216 owns the no-process case):
   50 ms) marks a busy child: not a suspect. First probe (no baseline),
   dead run pid, or an unreachable worker: not a suspect, no action.
 
-A card that passes all three is a **suspect**.
+A card that passes all three is a **suspect**. Before the pass diagnoses a
+suspect (and before it re-diagnoses an owner-approved fix), it checks the
+host gate-slot wait (OTTR-1448): a live, bounded acquire wait never
+reaches the diagnosis, so the ask can never propose stopping it. The check
+reads store state only — the global store's view (`ops.gateSlotView`) and
+the card's open turn id from the card's own store (`listTurns`, the same
+value the gate-slot routes admit on in `src/app.ts`) — never session text
+and never a free-text reason. The guard matches when the card's unclaimed
+poll reservation in the global store names the card's project, card id and
+open turn and is younger than `GATE_WAIT_BOUND_MS` (the tracker
+extension's default acquire budget 2400 s plus one 240 s long-poll step;
+`liveGateWaitRow` in `src/gateSlot.ts`). On a match the pass keeps the
+tick baseline and returns: the queue row and the run's child stay intact.
+Everything else falls through to the diagnosis: an expired wait (age at or
+past the bound), a queue-mode row (the turn spent its budget and the
+tick's queue pass owns the row), a reservation naming an older turn, a row
+of another card (same task id, other project included), a granted slot
+(no queue row), and an absent or unreachable `gateSlotView` op (reads
+null).
 
 ## Diagnosis (read-only)
 
@@ -56,9 +74,18 @@ sessionId)` on the server for a local run, the same name pattern under
 the run's data dir on the worker. A card whose session id is not yet
 known reports `sessionAt: null` (never a suspect on a guessed file).
 
-- `lastTool`: the last `tool_execution_start` in **the run's own session
-  file** (bounded tail read, at most 64 KiB): `{tool, command, timeout}`
-  with `timeout` the raw number from the tool arguments (`0` = unbounded).
+- `lastTool`: the last tool call in **the run's own session file**, read
+  through a growing tail window (`lastToolTail` in `src/staleTurn.ts`:
+  64 KiB first window, growing to 1 MiB while the window holds no tool
+  record, because `model_usage` journals — each side up to 4000 chars —
+  can push the last tool record past the first window; OTTR-1448). Three
+  record shapes count, the last in file order wins: the stdout event's
+  `tool_execution_start` (`{tool, command, timeout}` with `timeout` the
+  raw number from the tool arguments, `0` = unbounded), omp's session
+  entry `{type:"custom", customType:"tool_execution_start",
+  data:{toolCallId, toolName, args?:{command?,path?}}}` (no timeout — the
+  entry keeps none), and an assistant message entry's `toolCall` part
+  (`{tool, command, timeout}` from its arguments).
 - `locks`: for every lock-candidate path (`.lock`) the command text
   names…
 - `pidFiles`: for every pid-file path (`.pid`) the command names, the
@@ -238,6 +265,15 @@ answer, through the same stop path the card's Stop button uses.
 4. A turn with a busy child at high CPU and a quiet log: not a suspect.
 5. Injection: session command text naming another card's lock or a path
    outside the card's dirs never leads to a deletion.
+6. OTTR-1448: a session whose pending gate_slot call sits past the first
+   64 KiB tail window (assistant toolCall, custom execution entry, then a
+   `model_usage` journal burst) still reports the pending call through the
+   real `/runprobe` reader.
+7. OTTR-1448: a running suspect inside a live bounded gate-slot wait —
+   unclaimed poll reservation naming its project, card and open turn —
+   never files the ask; the queue row and the run's child stay intact. An
+   expired wait, a queue-mode row, an old-turn reservation, another
+   project's same-id card, a granted slot, and an absent op all still ask.
 
 ## Non-goals
 

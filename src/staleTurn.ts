@@ -293,9 +293,66 @@ export function extractPorts(command: string): { port: number }[] {
 	return out;
 }
 
-/** The last tool_execution_start in newline-delimited JSON session text (callers cap
- * the read; this function never touches the disk). Bad lines are skipped, not fatal:
- * the tail may end mid-write. */
+/** First `object` as a plain record; anything else reads empty. */
+function recOf(obj: unknown): Record<string, unknown> {
+	return typeof obj === "object" && obj !== null && !Array.isArray(obj)
+		? (obj as Record<string, unknown>)
+		: {};
+}
+
+/** One parsed session record's tool-call evidence (OTTR-1448). Three shapes, in the
+ * order the formats appear on disk:
+ * - the run's stdout event stream: `{type:"tool_execution_start", toolName|tool,
+ *   arguments|args|input:{command,timeout}}`;
+ * - omp's session-file execution entry: `{type:"custom", customType:
+ *   "tool_execution_start", data:{toolCallId, toolName, args?:{command?,path?}}}`
+ *   (no timeout — the session entry keeps none);
+ * - an assistant message entry: `{type:"message", message:{role:"assistant",
+ *   content:[..., {type:"toolCall", name, arguments:{...}}]}}` — the call itself,
+ *   the evidence that survives when the execution entry never landed.
+ * Null when the record names no tool call. */
+function toolCallOfRecord(rec: Record<string, unknown>): LastTool | null {
+	if (rec.type === "tool_execution_start") {
+		const a = recOf(rec.arguments ?? rec.args ?? rec.input);
+		return {
+			tool: String(rec.toolName ?? rec.tool ?? ""),
+			command: String(a.command ?? a.Command ?? ""),
+			timeout: typeof a.timeout === "number" ? a.timeout : null,
+		};
+	}
+	if (rec.type === "custom" && rec.customType === "tool_execution_start") {
+		const data = recOf(rec.data);
+		const a = recOf(data.args);
+		return {
+			tool: String(data.toolName ?? ""),
+			command: String(a.command ?? ""),
+			timeout: null,
+		};
+	}
+	if (rec.type === "message") {
+		const message = recOf(rec.message);
+		if (message.role !== "assistant") return null;
+		const content = message.content;
+		if (!Array.isArray(content)) return null;
+		let found: LastTool | null = null;
+		for (const part of content) {
+			const p = recOf(part);
+			if (p.type !== "toolCall") continue;
+			const a = recOf(p.arguments ?? p.args ?? p.input);
+			found = {
+				tool: String(p.name ?? p.toolName ?? ""),
+				command: String(a.command ?? a.Command ?? ""),
+				timeout: typeof a.timeout === "number" ? a.timeout : null,
+			};
+		}
+		return found;
+	}
+	return null;
+}
+
+/** The last tool call in newline-delimited JSON session text (callers cap the read;
+ * this function never touches the disk). Every shape above counts, the last record
+ * in file order wins. Bad lines are skipped, not fatal: the tail may end mid-write. */
 export function lastToolCall(sessionText: string): LastTool | null {
 	let found: LastTool | null = null;
 	for (const line of sessionText.split("\n")) {
@@ -308,20 +365,37 @@ export function lastToolCall(sessionText: string): LastTool | null {
 			continue;
 		}
 		if (typeof obj !== "object" || obj === null || Array.isArray(obj)) continue;
-		const rec = obj as Record<string, unknown>;
-		if (rec.type !== "tool_execution_start") continue;
-		const args = rec.arguments ?? rec.args ?? rec.input;
-		const a: Record<string, unknown> =
-			typeof args === "object" && args !== null && !Array.isArray(args)
-				? (args as Record<string, unknown>)
-				: {};
-		found = {
-			tool: String(rec.toolName ?? rec.tool ?? ""),
-			command: String(a.command ?? a.Command ?? ""),
-			timeout: typeof a.timeout === "number" ? a.timeout : null,
-		};
+		const parsed = toolCallOfRecord(obj as Record<string, unknown>);
+		if (parsed !== null) found = parsed;
 	}
 	return found;
+}
+
+/** First tail window for the session last-tool read (OTTR-1448). */
+export const STALE_TAIL_FIRST_BYTES = 64 * 1024;
+/** Tail-window cap: omp journals off-transcript model calls as `model_usage` session
+ * entries (each side up to 4000 chars), and a burst of them can push the last tool
+ * record past the first window — the missed pending-tool evidence of OTTR-1448. */
+export const STALE_TAIL_MAX_BYTES = 1024 * 1024;
+
+/** The last tool call in the session tail, read through `readTail(path, bytes)` with
+ * a growing window: the first window keeps the common probe cheap, and when it holds
+ * no tool record the read grows toward STALE_TAIL_MAX_BYTES before giving up. `size`
+ * is the file's byte size, so growth stops at the real EOF (a decoded tail holds no
+ * byte count). Null when no window yields a record or the file is unreadable. */
+export function lastToolTail(
+	path: string,
+	size: number,
+	readTail: (path: string, bytes: number) => string | null,
+): LastTool | null {
+	if (size <= 0) return null;
+	const cap = Math.min(STALE_TAIL_MAX_BYTES, size);
+	for (let bytes = Math.min(STALE_TAIL_FIRST_BYTES, size); ; bytes *= 4) {
+		const tail = readTail(path, bytes);
+		if (tail === null) return null;
+		const found = lastToolCall(tail);
+		if (found !== null || bytes >= cap) return found;
+	}
 }
 
 /** argv and session text compare equal only in this shape: whitespace runs collapse to

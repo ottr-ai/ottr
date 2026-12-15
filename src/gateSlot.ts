@@ -46,6 +46,41 @@ export type GateSlotAcquireResult =
 	| { status: "granted" }
 	| { status: "queued"; position: number };
 
+/** The stale pass's live-wait bound (OTTR-1448): the tracker extension's default
+ * acquire budget (2400 s, extension/tracker.ts gateSlotAcquireArgs) plus one
+ * long-poll step (240 s, waitSeconds) — the loop's own overshoot before it stamps
+ * the board-queue hold and ends the turn. A poll reservation older than this names
+ * a turn that overstayed its own bound, so the stale pass reads it as an expired
+ * wait, never as a live one. */
+export const GATE_WAIT_BOUND_MS = 2_640_000;
+
+/** The one live, bounded host gate-slot wait a running card can sit in
+ * (OTTR-1448): the card's unclaimed poll reservation, naming this project, this
+ * card and the card's current open turn, requested inside GATE_WAIT_BOUND_MS.
+ * Everything else refuses: a granted slot holds no queue row and must never read
+ * as a wait (a real stall after the grant still asks); a queue-mode row names a
+ * budget the turn already spent; an older turn names a superseded reservation; a
+ * row of another card — same task id, other project included — is not this card's
+ * wait; a row past the bound is an expired wait. Pure. */
+export function liveGateWaitRow(input: {
+	view: GateSlotView | null;
+	project: string;
+	task: string;
+	openTurn: number;
+	now: number;
+}): GateSlotQueueRow | null {
+	const { view } = input;
+	if (view === null) return null;
+	const row = view.queue.find(
+		(r) => r.project === input.project && r.task === input.task,
+	);
+	if (row === undefined) return null;
+	if (row.turn !== input.openTurn) return null;
+	if (row.mode !== "poll") return null;
+	if (input.now - row.requestedAt >= GATE_WAIT_BOUND_MS) return null;
+	return row;
+}
+
 /** One entry whose run is not live: the sweep names it by the exact
  * (project, task, turn) identity, with the entry's kind for the liveness
  * rule. A holder or poll entry is live while its turn is the task's open

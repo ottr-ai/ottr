@@ -64,7 +64,7 @@ import {
 	type KillExpect,
 	type LastTool,
 	type LockFact,
-	lastToolCall,
+	lastToolTail,
 	lockFacts,
 	lockPathAllowed,
 	newestSessionFile,
@@ -2257,9 +2257,6 @@ async function sweepLeftovers(opts?: {
 // read, never what to execute, and every fix re-derives its preconditions from
 // real paths and a fresh /proc walk immediately before it acts.
 
-/** Cap of a process's argv on the wire, and of the session text a fix compares. */
-const SESSION_TAIL_BYTES = 64 * 1024;
-
 /** The temp roots a lock may live in when the card-number segment rule passes. The
  *  process tmpdir rides the list (OTTR-1306): a redirected TMPDIR (the fast-scratch
  *  rule for full runs) is still a known temp root. */
@@ -2336,8 +2333,8 @@ function staleSessionPath(
 }
 
 /** The last tool call the resolved session tail holds right now, or null. Same
- * bounded tail read for the probe and both fixes, so the act-time recheck compares
- * against what the probe diagnosed (OTTR-1261). */
+ * growing-window tail read for the probe and both fixes, so the act-time recheck
+ * compares against what the probe diagnosed (OTTR-1261, OTTR-1448). */
 function staleSessionLastTool(
 	e: { startedAt: number },
 	sessionsDir: string | null,
@@ -2346,8 +2343,7 @@ function staleSessionLastTool(
 	const path = staleSessionPath(e, sessionsDir, sessionId);
 	if (path === null) return null;
 	try {
-		const tail = readTailText(path, SESSION_TAIL_BYTES);
-		return tail === null ? null : lastToolCall(tail);
+		return lastToolTail(path, statSync(path).size, readTailText);
 	} catch {
 		return null;
 	}

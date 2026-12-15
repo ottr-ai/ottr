@@ -9,6 +9,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import {
+	GATE_WAIT_BOUND_MS,
+	type GateSlotQueueRow,
+	type GateSlotView,
+} from "./gateSlot.ts";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import type { HostFaultReport } from "./hostFaults.ts";
 import type { MainFinding, MainOp } from "./mainCheckout.ts";
@@ -7658,6 +7663,232 @@ describe("stale-turn pass", () => {
 		expect((await store.getTask(t.id))!.state).toBe("running");
 		await tickProj(store, fakeOps({ time: t0, liveRun: () => staleRun() })); // probeStale missing
 		expect((await store.getTask(t.id))!.state).toBe("running");
+		await store.close();
+	});
+
+	// ---- OTTR-1448: a live bounded host gate-slot wait is not a stall ----
+
+	/** A running stale fixture card whose open turn row exists, so the guard reads
+	 * the card's real open turn id. */
+	async function staleGateCard(name: string, t0: number) {
+		const card = await staleCard(name, t0);
+		const turn = await card.store.startTurn(
+			card.t.id,
+			"work",
+			"gate turn",
+			OMP_PID,
+		);
+		return { ...card, turn };
+	}
+
+	/** The global store's view with one poll reservation, the observed shape:
+	 * this project, this card, the card's open turn, requested inside the bound. */
+	function gateView(
+		turnId: number,
+		taskId: string,
+		requestedAt: number,
+		over: Partial<GateSlotQueueRow> = {},
+	): GateSlotView {
+		return {
+			holder: null,
+			queue: [
+				{
+					slotId: "host",
+					project: "proj",
+					task: taskId,
+					turn: turnId,
+					class: "suite",
+					mode: "poll",
+					requestedAt,
+					claimedAt: null,
+					...over,
+				},
+			],
+		};
+	}
+
+	/** The observed probe: the session read yielded no tool call, no busy child. */
+	const quietProbe = (t0: number): StaleProbe =>
+		staleProbe(t0, [], { lastTool: null, omitChild: true });
+
+	test("a live bounded gate wait never files the ask (OTTR-1448)", async () => {
+		const t0 = Date.now();
+		const { store, t, logPath, turn } = await staleGateCard(
+			"stale-gate-live",
+			t0,
+		);
+		const view = gateView(turn.id, t.id, t0 - 600_000);
+		const ops = staleOps(t0, t, quietProbe(t0), {
+			gateSlotView: async () => view,
+		});
+		await tickProj(store, ops); // baseline
+		await tickProj(store, ops); // suspect stage: the guard keeps queue and child
+		expect(ops.staleFixCalls).toEqual([]);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("running");
+		expect(after.pendingPrompt).toBeNull();
+		expect(after.asked).toBeNull();
+		expect(after.needsReason).toBeNull();
+		expect(await Bun.file(logPath).text()).toBe("turn started\n");
+		// The pass touched no gate-slot state: the reservation is intact.
+		expect(view.queue[0]).toEqual({
+			slotId: "host",
+			project: "proj",
+			task: t.id,
+			turn: turn.id,
+			class: "suite",
+			mode: "poll",
+			requestedAt: t0 - 600_000,
+			claimedAt: null,
+		});
+		await store.close();
+	});
+
+	test("an unreadable session beside a live gate wait never files the ask", async () => {
+		const t0 = Date.now();
+		const { store, t, turn } = await staleGateCard("stale-gate-nosess", t0);
+		const view = gateView(turn.id, t.id, t0 - 600_000);
+		const probe: StaleProbe = {
+			pid: OMP_PID,
+			alive: true,
+			procs: [
+				{ pid: OMP_PID, ppid: 1, ticks: 42, command: "omp --project proj" },
+			],
+			sessionAt: null, // the unreadable session fails the signal: no suspect
+			lastTool: null,
+			locks: [],
+			pidFiles: [],
+			pids: [],
+			ports: [],
+		};
+		const ops = staleOps(t0, t, probe, { gateSlotView: async () => view });
+		await tickProj(store, ops);
+		await tickProj(store, ops);
+		expect(ops.staleFixCalls).toEqual([]);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("running");
+		expect(after.needsReason).toBeNull();
+		await store.close();
+	});
+
+	test("an expired gate wait files the ask (OTTR-1448)", async () => {
+		const t0 = Date.now();
+		const { store, t, turn } = await staleGateCard("stale-gate-old", t0);
+		// Past GATE_WAIT_BOUND_MS the acquire loop would have stamped the hold and
+		// ended the turn; a still-running card is a real stall the pass must warn on.
+		const view = gateView(turn.id, t.id, t0 - GATE_WAIT_BOUND_MS);
+		const ops = staleOps(t0, t, quietProbe(t0), {
+			gateSlotView: async () => view,
+		});
+		await tickProj(store, ops); // baseline
+		await tickProj(store, ops); // suspect: expired wait asks
+		expect(ops.staleFixCalls).toEqual([]);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason?.startsWith(STALE_ASK_MARKER)).toBe(true);
+		expect(after.needsReason).toContain("no last tool call found");
+		expect(view.queue[0]?.requestedAt).toBe(t0 - GATE_WAIT_BOUND_MS);
+		await store.close();
+	});
+
+	test("an old-turn reservation files the ask (OTTR-1448)", async () => {
+		const t0 = Date.now();
+		const { store, t, turn } = await staleGateCard("stale-gate-turn", t0);
+		const view = gateView(turn.id - 1, t.id, t0 - 600_000);
+		const ops = staleOps(t0, t, quietProbe(t0), {
+			gateSlotView: async () => view,
+		});
+		await tickProj(store, ops);
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason?.startsWith(STALE_ASK_MARKER)).toBe(true);
+		await store.close();
+	});
+
+	test("a same-id card in another project files the ask (OTTR-1448)", async () => {
+		const t0 = Date.now();
+		const { store, t, turn } = await staleGateCard("stale-gate-proj", t0);
+		const view = gateView(turn.id, t.id, t0 - 600_000, { project: "other" });
+		const ops = staleOps(t0, t, quietProbe(t0), {
+			gateSlotView: async () => view,
+		});
+		await tickProj(store, ops);
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason?.startsWith(STALE_ASK_MARKER)).toBe(true);
+		await store.close();
+	});
+
+	test("a queue-mode reservation and a granted slot file the ask (OTTR-1448)", async () => {
+		const t0 = Date.now();
+		// Queue mode: the turn spent its budget and stamped the hold; a still-running
+		// card with an idle session is a stall, and the tick's queue pass owns the row.
+		const a = await staleGateCard("stale-gate-queued", t0);
+		const queuedOps = staleOps(t0, a.t, quietProbe(t0), {
+			gateSlotView: async () =>
+				gateView(a.turn.id, a.t.id, t0 - 600_000, { mode: "queue" }),
+		});
+		await tickProj(a.store, queuedOps);
+		await tickProj(a.store, queuedOps);
+		expect((await a.store.getTask(a.t.id))!.state).toBe("needs_you");
+
+		// A granted slot holds no queue row: the suite run owns the slot, and a real
+		// stall after the grant must still ask.
+		const b = await staleGateCard("stale-gate-held", t0);
+		const heldView: GateSlotView = {
+			holder: {
+				project: "proj",
+				task: b.t.id,
+				turn: b.turn.id,
+				class: "suite",
+				acquiredAt: t0 - 600_000,
+			},
+			queue: [],
+		};
+		const heldOps = staleOps(t0, b.t, quietProbe(t0), {
+			gateSlotView: async () => heldView,
+		});
+		await tickProj(b.store, heldOps);
+		await tickProj(b.store, heldOps);
+		expect(heldOps.staleFixCalls).toEqual([]);
+		const held = (await b.store.getTask(b.t.id))!;
+		expect(held.state).toBe("needs_you");
+		expect(held.needsReason?.startsWith(STALE_ASK_MARKER)).toBe(true);
+		await a.store.close();
+		await b.store.close();
+	});
+
+	test("without the gate-slot op the pass behaves as before (OTTR-1448)", async () => {
+		const t0 = Date.now();
+		const { store, t } = await staleGateCard("stale-gate-noop", t0);
+		const ops = staleOps(t0, t, quietProbe(t0)); // gateSlotView absent
+		await tickProj(store, ops);
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason?.startsWith(STALE_ASK_MARKER)).toBe(true);
+		await store.close();
+	});
+
+	test("an owner-approved fix does not act on a live gate wait (OTTR-1448)", async () => {
+		const t0 = Date.now();
+		const { store, t, turn } = await staleGateCard("stale-gate-approve", t0);
+		await store.updateTask(t.id, {
+			pendingPrompt: STALE_FIX_PENDING_STEER,
+			pendingBy: "supervisor",
+		});
+		const view = gateView(turn.id, t.id, t0 - 600_000);
+		const ops = staleOps(t0, t, staleProbe(t0, deadLock()), {
+			gateSlotView: async () => view,
+		});
+		await tickProj(store, ops); // the approval branch: guard first, no diagnosis
+		expect(ops.staleFixCalls).toEqual([]);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("running");
+		expect(after.pendingPrompt).toBe(STALE_FIX_PENDING_STEER);
+		expect(view.queue[0]?.turn).toBe(turn.id);
 		await store.close();
 	});
 

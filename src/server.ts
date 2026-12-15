@@ -99,7 +99,8 @@ import {
 	extractLockPaths,
 	extractPidPaths,
 	extractPorts,
-	lastToolCall,
+	type LastTool,
+	lastToolTail,
 	lockFacts,
 	pidFileFacts,
 	portListeners,
@@ -1059,23 +1060,32 @@ type StaleRunRef = {
 	id?: string;
 };
 
-/** The bounded transcript window the local probe parses: at most the last 64 KiB
- * of the newest session file, never the whole (untrusted) transcript. */
-const STALE_TAIL_BYTES = 64 * 1024;
-
-/** Last 64 KiB of a text file, or null when unreadable. */
-function staleTail(path: string): string | null {
+/** Last `bytes` bytes of a text file, or null when unreadable. The stale pass's
+ * session read rides lastToolTail's growing window (OTTR-1448): `bytes` is the
+ * window, not a fixed cap. */
+function staleTail(path: string, bytes: number): string | null {
 	try {
 		const size = statSync(path).size;
 		const fd = openSync(path, "r");
 		try {
-			const start = Math.max(0, size - STALE_TAIL_BYTES);
+			const start = Math.max(0, size - bytes);
 			const buf = Buffer.alloc(size - start);
 			const read = readSync(fd, buf, 0, buf.length, start);
 			return buf.subarray(0, read).toString("utf8");
 		} finally {
 			closeSync(fd);
 		}
+	} catch {
+		return null;
+	}
+}
+
+/** The session file's last tool call through lastToolTail's growing window
+ * (OTTR-1448); null when the file is unreadable. */
+function sessionLastTool(file: string | null): LastTool | null {
+	if (file === null) return null;
+	try {
+		return lastToolTail(file, statSync(file).size, staleTail);
 	} catch {
 		return null;
 	}
@@ -1133,8 +1143,7 @@ async function probeStaleRun(
 		// An unreadable session file fails the session signal: no suspect.
 		sessionAt = null;
 	}
-	const tail = staleTail(file);
-	const lastTool = tail === null ? null : lastToolCall(tail);
+	const lastTool = sessionLastTool(file);
 	if (lastTool === null)
 		return {
 			pid: run.pid,
@@ -1228,9 +1237,9 @@ async function applyStaleFix(
 	if (task === null) return { ok: false, reason: "the card row is gone" };
 	// The act-time recheck reads the run's own session, the same session
 	// identity the probe used: the task row's live sessionId (OTTR-1261).
-	const file = sessionFile(e.store.sessionsDir, task.sessionId);
-	const tail = file === null ? null : staleTail(file);
-	const currentLastTool = tail === null ? null : lastToolCall(tail);
+	const currentLastTool = sessionLastTool(
+		sessionFile(e.store.sessionsDir, task.sessionId),
+	);
 	if (fix.kind === "stale-lock")
 		// staleUnlockLocal owns the whole precondition set at act time:
 		// realpath confinement, file content, dead pid, and the "turn still
@@ -1295,6 +1304,15 @@ const supervisor = createSupervisor(
 		probeStale: (run, sessionId) =>
 			probeStaleRun(projects, workerTarget, run, sessionId),
 		staleFix: (run, fix) => applyStaleFix(projects, workerTarget, run, fix),
+		// OTTR-1448: the stale pass's gate-wait guard reads the global store's own
+		// view; an unreachable global store reads null and never as a wait.
+		gateSlotView: async () => {
+			try {
+				return await gstore.gateSlotView();
+			} catch {
+				return null;
+			}
+		},
 		// OTTR-1367/1369 production check: the live image is this server's version stamp,
 		// resolved in this server's own checkout only (never in a card's project repo — a
 		// turn can plant a vX.Y.Z tag there); the notice probes read the bell sources.

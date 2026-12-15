@@ -4800,6 +4800,88 @@ describe("stale turn probe and fix (OTTR-1261)", () => {
 		}
 	}, 30_000);
 
+	test("/runprobe finds the pending gate_slot call past model_usage journals (OTTR-1448)", async () => {
+		const root = mkdtempSync(join(tmpdir(), "ottr-stale-gate-"));
+		const wt = join(root, "proj", ".worktrees", "OTTR-1448");
+		mkdirSync(wt, { recursive: true });
+		const dataDir = join(root, "data");
+		const sessions = join(dataDir, "sessions");
+		mkdirSync(sessions, { recursive: true });
+		// The observed session's tail, sanitized metadata only: the assistant
+		// message carries the pending gate_slot call, omp's custom entry records
+		// the execution start, and a burst of model_usage journals follows — big
+		// enough to push both records past the first 64 KiB window.
+		const sessionPath = join(sessions, "1700000000000_gate.jsonl");
+		const lines = [
+			JSON.stringify({
+				type: "message",
+				id: "m1",
+				parentId: null,
+				timestamp: "2026-12-14T23:04:39.000Z",
+				message: {
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							id: "call_1",
+							name: "gate_slot",
+							arguments: {
+								action: "acquire",
+								class: "suite",
+								waitSeconds: 240,
+							},
+						},
+					],
+				},
+			}),
+			JSON.stringify({
+				type: "custom",
+				id: "c1",
+				parentId: "m1",
+				timestamp: "2026-12-14T23:04:39.500Z",
+				customType: "tool_execution_start",
+				data: { toolCallId: "call_1", toolName: "gate_slot" },
+			}),
+			...Array.from({ length: 40 }, (_, i) =>
+				JSON.stringify({
+					type: "model_usage",
+					id: `u${i}`,
+					parentId: null,
+					timestamp: "2026-12-14T23:05:00.000Z",
+					purpose: "skill-description",
+					completion: { prompt: "x".repeat(4000), reply: "ok" },
+				}),
+			),
+		];
+		writeFileSync(sessionPath, `${lines.join("\n")}\n`);
+		expect(lines.join("\n").length).toBeGreaterThan(64 * 1024);
+		const url = start({ token: "t", ompPath: process.execPath });
+		const target: WorkerTarget = { urls: [url], token: "t" };
+		try {
+			const { pid, pidFile } = await startStaleRun(url, "t", "probe2", wt, {
+				OTTR_DATA_DIR: dataDir,
+			});
+			// Force the mtime order past the run's startedAt stamp instead of
+			// trusting Date.now() to have advanced (AGENTS.md).
+			const fresh = new Date(Date.now() + 2000);
+			utimesSync(sessionPath, fresh, fresh);
+			const probe = await probeRun(target, url, "probe2");
+			expect(probe).not.toBeNull();
+			expect(probe?.pid).toBe(pid);
+			expect(probe?.alive).toBe(true);
+			expect(probe?.sessionAt).not.toBeNull();
+			expect(probe?.lastTool).toEqual({
+				tool: "gate_slot",
+				command: "",
+				timeout: null,
+			});
+			expect(probe?.locks).toEqual([]);
+			await stopStaleRun(url, "t", "probe2", pidFile);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
 	test("/runprobe walks the seam proc tree with exact ticks", async () => {
 		const root = mkdtempSync(join(tmpdir(), "ottr-stale-seam-"));
 		const wt = join(root, "proj", ".worktrees", "OTTR-1261");

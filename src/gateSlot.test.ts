@@ -13,8 +13,12 @@ import {
 	advanceGateSlotQueue,
 	dropGateSlotForTask,
 	GATE_SLOT_WAIT,
+	GATE_WAIT_BOUND_MS,
 	type GateSlotGlobalStore,
 	type GateSlotOps,
+	type GateSlotQueueRow,
+	type GateSlotView,
+	liveGateWaitRow,
 	reapGateSlotClaims,
 	releaseGateSlotForTask,
 	stampGateSlotHolds,
@@ -1673,4 +1677,67 @@ describe("gate slot helpers", () => {
 			{ seed: 20261130, numRuns: 100 },
 		);
 	}, 120_000);
+});
+
+// ---- liveGateWaitRow (OTTR-1448): the stale pass's gate-wait guard ----------------
+
+describe("liveGateWaitRow", () => {
+	const now = 1_000_000_000;
+	const row = (over: Partial<GateSlotQueueRow> = {}): GateSlotQueueRow => ({
+		slotId: "host",
+		project: "proj",
+		task: "OTTR-1",
+		turn: 7,
+		class: "suite",
+		mode: "poll",
+		requestedAt: now - 60_000,
+		claimedAt: null,
+		...over,
+	});
+	const call = (
+		view: GateSlotView | null,
+		over: Record<string, unknown> = {},
+	) =>
+		liveGateWaitRow({
+			view,
+			project: "proj",
+			task: "OTTR-1",
+			openTurn: 7,
+			now,
+			...over,
+		});
+
+	test("the live bounded poll wait of this card's open turn matches", () => {
+		expect(call({ holder: null, queue: [row()] })).toEqual(row());
+	});
+
+	test("an expired wait, a queue-mode row and an old turn never match", () => {
+		expect(
+			call({
+				holder: null,
+				queue: [row({ requestedAt: now - GATE_WAIT_BOUND_MS })],
+			}),
+		).toBeNull();
+		expect(call({ holder: null, queue: [row({ mode: "queue" })] })).toBeNull();
+		expect(call({ holder: null, queue: [row({ turn: 6 })] })).toBeNull();
+	});
+
+	test("another project's same-id card and a foreign row never match", () => {
+		expect(
+			call({ holder: null, queue: [row({ project: "other" })] }),
+		).toBeNull();
+		expect(call({ holder: null, queue: [row({ task: "OTTR-2" })] })).toBeNull();
+	});
+
+	test("a granted slot holds no row and an unreachable store never reads as a wait", () => {
+		const holder = {
+			project: "proj",
+			task: "OTTR-1",
+			turn: 7,
+			class: "suite" as const,
+			acquiredAt: now - 60_000,
+		};
+		expect(call({ holder, queue: [] })).toBeNull();
+		expect(call(null)).toBeNull();
+	});
 });

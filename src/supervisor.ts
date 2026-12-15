@@ -4,6 +4,7 @@ import type { DanglingLink } from "./boardHomeLinks.ts";
 import { readRegular, TASK_LOG_MAX_BYTES, writeBelow } from "./confine.ts";
 import { errmsg } from "./errmsg.ts";
 import { clean, hasCredentialShape } from "./forkAnalysis.ts";
+import { type GateSlotView, liveGateWaitRow } from "./gateSlot.ts";
 import { githubHost } from "./githubHost.ts";
 import { type HostFaultReport, TMP_USED_LIMIT } from "./hostFaults.ts";
 import {
@@ -169,6 +170,11 @@ export interface SupervisorOps {
 		run: StaleTurnRun,
 		fix: StaleFixAction,
 	): Promise<{ ok: boolean; reason?: string }>;
+	/** OTTR-1448: the host gate-slot state (the global store's holder and queue rows;
+	 * src/gateSlot.ts GateSlotView), or null when the store is unreachable — null
+	 * never reads as a wait. Absent op: the pass never treats a suspect as a gate
+	 * wait, so existing fakes stay valid. */
+	gateSlotView?(): Promise<GateSlotView | null>;
 	/** OTTR-1367 production-check pass: whether the live server image holds `sha` (the
 	 * card's mergeHead). The wiring reads only the server's own checkout, never the card's
 	 * project repo; null when unknown. An absent op skips the pass, so existing fakes stay
@@ -1932,6 +1938,40 @@ export function createSupervisor(
 		);
 	}
 
+	/** The card's current open turn row id (0 when none): the same liveness value the
+	 * gate-slot routes admit on (src/app.ts gateSlotOpenTurnOf). Ascending ids, so the
+	 * last open row wins. */
+	async function openTurnIdOf(
+		store: ProjectStore,
+		taskId: string,
+	): Promise<number> {
+		let turn = 0;
+		for (const t of await store.listTurns(taskId))
+			if (t.endedAt === null) turn = t.id;
+		return turn;
+	}
+
+	/** OTTR-1448: true while this card sits in a live, bounded host gate-slot wait —
+	 * the card's unclaimed poll reservation naming this project, this card and the
+	 * card's open turn, requested inside GATE_WAIT_BOUND_MS (liveGateWaitRow). Store
+	 * state decides, never the probe's session text and never a free-text reason. */
+	async function cardInGateWait(
+		e: SupervisorEntry,
+		taskId: string,
+	): Promise<boolean> {
+		if (ops.gateSlotView === undefined) return false;
+		const view = await ops.gateSlotView();
+		return (
+			liveGateWaitRow({
+				view,
+				project: e.name,
+				task: taskId,
+				openTurn: await openTurnIdOf(e.store, taskId),
+				now: ops.now(),
+			}) !== null
+		);
+	}
+
 	/** One card's stale-turn check. The owner-approval path runs BEFORE the idle-log
 	 * gate (OTTR-1261: the approval's own log line resets the log age, so letting the
 	 * gate see it first would clear the card's memory and stall the approved fix for
@@ -1968,6 +2008,9 @@ export function createSupervisor(
 			// Owner approval: re-diagnose now. The log gate below is skipped entirely.
 			const probe = await ops.probeStale(run, fresh.sessionId);
 			if (probe === null || !probe.alive) return;
+			// OTTR-1448: a live bounded gate-slot wait is no fix target — the owner's
+			// approval must not act while the acquire long-poll owns the wait.
+			if (await cardInGateWait(e, t.id)) return;
 			const prev = staleTicks.get(key);
 			const d = diagnoseStale({
 				probe,
@@ -2037,6 +2080,14 @@ export function createSupervisor(
 		}
 		if (prev === undefined) {
 			updateBaseline(); // first probe: baseline only, decide on the next tick
+			return;
+		}
+		// OTTR-1448: a live bounded host gate-slot wait is not a stall. The acquire
+		// long-poll is the turn's own bounded wait; the ask must not propose stopping
+		// it, and the queue row and the run's child must stay intact. An expired wait,
+		// a stale reservation or a granted slot falls through to the diagnosis.
+		if (await cardInGateWait(e, t.id)) {
+			updateBaseline();
 			return;
 		}
 		await staleSuspect(

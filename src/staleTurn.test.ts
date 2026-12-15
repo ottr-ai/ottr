@@ -24,6 +24,7 @@ import {
 	type LastTool,
 	type LockFact,
 	lastToolCall,
+	lastToolTail,
 	lockFacts,
 	lockPathAllowed,
 	newestSessionAt,
@@ -508,9 +509,135 @@ describe("lastToolCall", () => {
 		).toEqual({ tool: "bash", command: "", timeout: null });
 	});
 
+	test("assistant toolCall and the custom execution entry are evidence (OTTR-1448)", () => {
+		// The observed session's shape: the assistant message carries the pending
+		// gate_slot call, omp's custom entry records the execution start (no timeout,
+		// no command — the tool's args hold neither), later model_usage journals
+		// follow. Sanitized metadata only.
+		const session = [
+			'{"type":"session","id":"s1","version":3}',
+			'{"type":"message","id":"m0","parentId":null,"timestamp":"2026-12-14T23:03:00.000Z","message":{"role":"user","content":[{"type":"text","text":"run the suite"}]}}',
+			'{"type":"message","id":"m1","parentId":"m0","timestamp":"2026-12-14T23:04:39.000Z","message":{"role":"assistant","content":[{"type":"text","text":"taking the suite gate"},{"type":"toolCall","id":"call_1","name":"gate_slot","arguments":{"action":"acquire","class":"suite","waitSeconds":240}}]}}',
+			'{"type":"custom","id":"c1","parentId":"m1","timestamp":"2026-12-14T23:04:39.500Z","customType":"tool_execution_start","data":{"toolCallId":"call_1","toolName":"gate_slot","startedAt":"2026-12-14T23:04:39.500Z"}}',
+			...Array.from({ length: 10 }, (_, i) =>
+				JSON.stringify({
+					type: "model_usage",
+					id: `u${i}`,
+					parentId: null,
+					timestamp: "2026-12-14T23:05:00.000Z",
+					purpose: "skill-description",
+					completion: { prompt: "x".repeat(4000), reply: "ok" },
+				}),
+			),
+		].join("\n");
+		expect(lastToolCall(session)).toEqual({
+			tool: "gate_slot",
+			command: "",
+			timeout: null,
+		});
+		// The execution entry never landed: the assistant message is still evidence.
+		const withoutStart = session
+			.split("\n")
+			.filter((line) => !line.includes("tool_execution_start"))
+			.join("\n");
+		expect(lastToolCall(withoutStart)).toEqual({
+			tool: "gate_slot",
+			command: "",
+			timeout: null,
+		});
+	});
+
+	test("a bash execution entry parses its command, timeout stays unknown", () => {
+		expect(
+			lastToolCall(
+				'{"type":"custom","id":"c1","parentId":"m1","customType":"tool_execution_start","data":{"toolCallId":"call_1","toolName":"bash","args":{"command":"sleep 600"}}}',
+			),
+		).toEqual({ tool: "bash", command: "sleep 600", timeout: null });
+		// A user message never counts, and the last toolCall part wins.
+		const session = [
+			'{"type":"message","id":"m1","message":{"role":"assistant","content":[{"type":"toolCall","id":"a","name":"read","arguments":{"command":"cat a"}},{"type":"toolCall","id":"b","name":"bash","arguments":{"command":"tail -f b","timeout":0}}]}}',
+			'{"type":"message","id":"m2","message":{"role":"user","content":[{"type":"toolCall","id":"c","name":"forge","arguments":{"command":"nope"}}]}}',
+		].join("\n");
+		expect(lastToolCall(session)).toEqual({
+			tool: "bash",
+			command: "tail -f b",
+			timeout: 0,
+		});
+	});
+
+	test("the last record in file order wins across shapes", () => {
+		const session = [
+			'{"type":"tool_execution_start","toolName":"bash","arguments":{"command":"ls","timeout":30}}',
+			'{"type":"custom","customType":"tool_execution_start","data":{"toolName":"gate_slot"}}',
+			'{"type":"tool_execution_start","toolName":"bash","arguments":{"command":"sleep 600","timeout":0}}',
+		].join("\n");
+		expect(lastToolCall(session)).toEqual({
+			tool: "bash",
+			command: "sleep 600",
+			timeout: 0,
+		});
+	});
+
 	test("no match, empty text", () => {
 		expect(lastToolCall('{"type":"system"}')).toBeNull();
 		expect(lastToolCall("")).toBeNull();
+		expect(lastToolCall('{"type":"custom","customType":"other"}')).toBeNull();
+		expect(
+			lastToolCall('{"type":"message","message":{"role":"user"}}'),
+		).toBeNull();
+	});
+});
+
+// ---- lastToolTail ----------------------------------------------------------------
+
+describe("lastToolTail", () => {
+	/** A fake disk: one string split into per-read windows. */
+	function fakeReader(text: string) {
+		return (path: string, bytes: number) => {
+			if (path === "gone") return null;
+			return text.slice(0, bytes);
+		};
+	}
+	const heavyTail = [
+		'{"type":"message","id":"m1","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"gate_slot","arguments":{"action":"acquire"}}]}}',
+		...Array.from({ length: 40 }, (_, i) =>
+			JSON.stringify({
+				type: "model_usage",
+				id: `u${i}`,
+				purpose: "skill-description",
+				completion: { prompt: "x".repeat(4000), reply: "ok" },
+			}),
+		),
+	].join("\n");
+
+	test("the first window answers when it holds the record", () => {
+		const head = "x".repeat(1000);
+		expect(
+			lastToolTail(
+				"s",
+				head.length + 100,
+				fakeReader(
+					`${head}\n${'{"type":"tool_execution_start","toolName":"bash","arguments":{"command":"ls","timeout":30}}'}`,
+				),
+			),
+		).toEqual({ tool: "bash", command: "ls", timeout: 30 });
+	});
+
+	test("the window grows past model_usage journals to the pending call (OTTR-1448)", () => {
+		expect(heavyTail.length).toBeGreaterThan(64 * 1024);
+		expect(lastToolTail("s", heavyTail.length, fakeReader(heavyTail))).toEqual({
+			tool: "gate_slot",
+			command: "",
+			timeout: null,
+		});
+	});
+
+	test("a small file reads whole; null stays null; unreadable never grows", () => {
+		expect(lastToolTail("s", 10, fakeReader('{"type":"system"}'))).toBeNull();
+		expect(lastToolTail("s", 0, fakeReader(heavyTail))).toBeNull();
+		expect(
+			lastToolTail("gone", heavyTail.length, fakeReader(heavyTail)),
+		).toBeNull();
 	});
 });
 
