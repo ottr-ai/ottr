@@ -36,21 +36,28 @@ A review run reuses the verdicts of the last review run on the same project.
    The copy preserves the saved file's mtime, so "newer" stays decidable
    without stored state. Work turns get no seed.
 3. Copy-back (after a review or release turn settles, before its worktree is
-   removed): the board copies each direct child of the worktree's `reports/`
-   whose name matches `stryker-incremental*.json` into the cache folder, when
-   the file is newer than the saved copy (or the cache folder has no copy
-   yet). The write is atomic (temp file, then rename), so a concurrent
-   copy-back of a parallel review card cannot tear a file; the last writer
-   wins.
+   removed, and before the settle's untracked-file sweep): the board copies
+   each direct child of the worktree's `reports/` whose name matches
+   `stryker-incremental*.json` into the cache folder, when the file is newer
+   than the saved copy (or the cache folder has no copy yet). The sweep runs
+   only after the copy-back: on the project's first review the seed ran
+   nothing, so no git exclude hides the file yet, and the sweep would erase
+   the run's only copy. The write is atomic (temp file, then rename), so a
+   concurrent copy-back of a parallel review card cannot tear a file; the last
+   writer wins.
 4. The copy-back accepts only regular files (lstat semantics, no symlink
-   followed at any path component below the worktree anchor), only direct
-   children of `reports/`, only names that match
+   followed at any path component below the worktree anchor; the `reports/`
+   dir itself is listed through the anchored walk, so a planted symlink there
+   refuses the listing with one bounded log line instead of naming what it
+   points at), only direct children of `reports/`, only names that match
    `stryker-incremental*.json`, and only files of at most 50 MiB. A refused
    file is logged with its reason and is not copied.
-5. The seed also adds `/reports/stryker-incremental-*.json` to the repo's
+5. The seed adds `/reports/stryker-incremental-*.json` to the repo's
    `.git/info/exclude` (`ensureGitExclude`, the code-scan alerts file's
-   mechanism). Without it the seeded files would show as uncommitted changes,
-   and a cancel would keep the worktree for them.
+   mechanism) when the cache folder held files to transfer. An empty folder
+   needs no git spawn, and the project's first-ever review relies on the
+   copy-back's position before the sweep; from the second review on, the
+   exclude keeps the seeded files out of git status.
 6. A seed or copy-back failure never blocks the turn: the cache degrades to
    today's cold start and the card log names the failure.
 
@@ -75,13 +82,21 @@ A review run reuses the verdicts of the last review run on the same project.
 
 ## Acceptance checks
 
-- A test runs a review-turn sequence with a real worktree: seed, a turn that
-  writes a newer cache file, copy-back, and a second review turn that receives
-  the saved file.
-- Tests prove that the copy-back refuses a symlink, a file outside
-  `reports/` (a nested dir is not a direct child), a non-matching name, and an
-  oversized file, and that a work turn gets no seed.
+- A test runs a review-turn sequence with a real git worktree: seed, a turn
+  that writes a newer cache file, copy-back, and a second review turn that
+  receives the saved file and the git exclude (the exclude line in the
+  common `info/exclude`, the seeded file invisible to `git status`).
+- A test runs the real `quarantineUntracked` over a real worktree: the
+  project's first review (empty cache folder, no exclude yet) still saves its
+  cache, because the copy-back runs before the sweep.
+- Tests prove that the copy-back refuses a symlink (one at a cache file and
+  one planted at `reports/` itself, whose target it never names), a file
+  outside `reports/` (a nested dir is not a direct child), a non-matching
+  name, and an oversized file, and that a work turn gets no seed.
 - An old saved cache is kept when the turn writes no newer file.
+- A test deletes neither the cancel's copy-back nor the exclude call: the
+  cancel saves a cache file the settle never copied, and the sequence fails
+  without the exclude (each drill run red before the fix landed).
 - `bun run check` and `bun test --timeout=20000` pass.
 
 ## Non-goals

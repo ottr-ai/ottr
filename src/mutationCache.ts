@@ -16,7 +16,9 @@ import { join } from "node:path";
 import {
 	openRegularBelow,
 	readBelow,
+	scanDir,
 	trustedAnchor,
+	withDir,
 	writeBelow,
 } from "./confine.ts";
 
@@ -79,6 +81,22 @@ function statBelow(
 	} finally {
 		closeSync(fd);
 	}
+}
+
+/** The entry names of one dir below `anchor`, listed through the confine walk:
+ * a planted symlink (or any non-directory) at the dir itself refuses the walk
+ * instead of listing what it points at. */
+function listBelow(anchor: string, dir: string): string[] {
+	return withDir(anchor, dir, {}, (d) => {
+		const out: string[] = [];
+		const scan = scanDir(d);
+		try {
+			for (let n = scan.next(); n !== null; n = scan.next()) out.push(n);
+		} finally {
+			scan.close();
+		}
+		return out;
+	});
 }
 
 /** The seedable cache files of `cacheDir`: direct children matching the name
@@ -237,10 +255,13 @@ export async function copyBackMutationCache(
 	const reports = join(o.worktreePath, MUTATION_CACHE_REPORTS_DIR);
 	let names: string[];
 	try {
-		names = readdirSync(reports);
+		names = listBelow(anchor, reports);
 	} catch (err) {
 		if (errCode(err) === "ENOENT") return { copied, refused };
-		throw err;
+		// A planted symlink or FIFO at reports/ itself: refuse once, and never
+		// list what it points at into the card log.
+		await o.log?.(`! mutation cache: reports/ unreadable: ${reason(err)}`);
+		return { copied, refused };
 	}
 	for (const name of names.sort()) {
 		if (!CACHE_NAME_RE.test(name)) {

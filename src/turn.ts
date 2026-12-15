@@ -8860,6 +8860,24 @@ export function createTurnLoop(
 		if (await settleKilledRun(st)) return true;
 		await analyzeTurnTree(st);
 		await adoptTurnShots(st);
+		// OTTR-1444: a review or release turn's Stryker caches outlive the worktree —
+		// copy the newer reports/stryker-incremental*.json files back BEFORE the
+		// untracked sweep below moves them into quarantine: on the project's first
+		// review the seed ran nothing, so no git exclude hides the file yet and the
+		// sweep would erase the run's only copy. Also before any removal (the done
+		// path below, a later cleanup pass, or the operator's back-to-todo). A
+		// failure logs and continues: the next review starts cold.
+		if (st.idn.reviewCard) {
+			try {
+				await copyBackMutationCache({
+					cacheDir: st.store.mutationCacheDir,
+					worktreePath: st.loc.wt,
+					log: st.log,
+				});
+			} catch (err) {
+				await st.log(`! mutation cache copy-back failed: ${errmsg(err)}`);
+			}
+		}
 		await quarantineUntrackedFiles(st);
 		await shipMergeTurn(st);
 		const { facts, next } = await classifyTurnEnd(st);
@@ -8889,21 +8907,6 @@ export function createTurnLoop(
 		});
 		await st.store.captureTurnData(st.dispatch.turn.id);
 		if (cancelled) return true;
-		// OTTR-1444: a review or release turn's Stryker caches outlive the worktree —
-		// copy the newer reports/stryker-incremental*.json files back before any
-		// removal (the done path below, a later cleanup pass, or the operator's
-		// back-to-todo). A failure logs and continues: the next review starts cold.
-		if (st.idn.reviewCard) {
-			try {
-				await copyBackMutationCache({
-					cacheDir: st.store.mutationCacheDir,
-					worktreePath: st.loc.wt,
-					log: st.log,
-				});
-			} catch (err) {
-				await st.log(`! mutation cache copy-back failed: ${errmsg(err)}`);
-			}
-		}
 		st.plannedNext = planned;
 		await fileRetroProposal(st, planned);
 		if (await runReviewCheck(st)) return true;

@@ -46265,16 +46265,67 @@ describe("rebase recovery turn writes only its worktree (OTTR-1353)", () => {
 
 describe("mutation cache between review turns", () => {
 	const CACHE = "stryker-incremental-main.json";
+	const EXCLUDE_LINE = "/reports/stryker-incremental-*.json";
 	const cacheFile = (store: ProjectStore): string =>
 		join(store.mutationCacheDir, CACHE);
 
 	const reviewCard = async (store: ProjectStore) => {
+	/** One git command in `cwd` through the fixture identity; stdout trimmed. */
+	const git = (cwd: string, ...args: string[]): string =>
+		execSync(`git ${args.join(" ")}`, {
+			cwd,
+			stdio: "pipe",
+			env: fixtureGitEnv(),
+			encoding: "utf8",
+		}).trim();
+
+	/** Real main checkout at the store's path: one commit on main. */
+	const gitMain = (store: ProjectStore): void => {
+		git(store.path, "init", "-q", "-b", "main");
+		writeFileSync(join(store.path, "seed.txt"), "seed\n");
+		git(store.path, "add", "seed.txt");
+		git(
+			store.path,
+			"-c",
+			"user.email=t@t",
+			"-c",
+			"user.name=t",
+			"commit",
+			"-q",
+			"-m",
+			"seed",
+		);
+	};
+
+	/** A real linked worktree on its own branch. */
+	const gitWorktree = (
+		store: ProjectStore,
+		id: string,
+	): { wt: string; branch: string; base: string } => {
+		const branch = `ott/${id.toLowerCase()}-cache`;
+		const wt = join(store.worktreesDir, id);
+		mkdirSync(store.worktreesDir, { recursive: true });
+		git(store.path, "worktree", "add", "-q", "-b", branch, wt);
+		return { wt, branch, base: git(store.path, "rev-parse", "HEAD") };
+	};
+
+	/** Review card wired to a real linked worktree, so the seed, the exclude and
+	 * the real sweep all run through their real git readers. */
+	const reviewCard = async (
+		store: ProjectStore,
+		w: { wt: string; branch: string; base: string },
+	) => {
 		const review = await store.createTask(
 			`${ARCH_REVIEW_MARKER}main (3 commits)`,
 			null,
 			"review",
 		);
 		await store.updateTask(review.id, { base: "shaR" });
+		await store.updateTask(review.id, {
+			base: w.base,
+			worktree: w.wt,
+			branch: w.branch,
+		});
 		return review;
 	};
 
@@ -46282,6 +46333,10 @@ describe("mutation cache between review turns", () => {
 		// Holder objects, so the closures' writes defeat TS's null narrowing.
 		const seededAtRun: { at: string | null } = { at: null };
 		const { store, record, loop } = await setup({
+			// The real sweep: this is the op that erased the run's only cache copy
+			// before the copy-back moved ahead of it.
+			quarantineUntracked: (worktreePath, quarantineDir, dataRoot) =>
+				realQuarantineUntracked(worktreePath, quarantineDir, dataRoot),
 			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
 				record.runs.push(o);
 				await o.onSession?.(`sess-${record.runs.length}`);
@@ -46298,6 +46353,11 @@ describe("mutation cache between review turns", () => {
 						? readFileSync(seeded, "utf8")
 						: null;
 				}
+				await o.onSession?.("sess-1");
+				// First-ever review: the cache folder is empty, so the seed ran nothing
+				// and no git exclude hides the Stryker file the run writes.
+				mkdirSync(join(o.cwd, "reports"), { recursive: true });
+				writeFileSync(join(o.cwd, "reports", CACHE), "run verdicts");
 				return {
 					pid: 4242,
 					done: Promise.resolve(
@@ -46324,11 +46384,22 @@ describe("mutation cache between review turns", () => {
 
 		const second = await reviewCard(store);
 		await loop.runTurn(store.name, second.id);
+		gitMain(store);
+		const review = await reviewCard(store, gitWorktree(store, "RVWS"));
+		await loop.runTurn(store.name, review.id);
 
 		expect(seededAtRun.at).toBe("run 1 verdicts");
 		// The second turn wrote no newer file, so the saved cache stays untouched.
 		expect(readFileSync(cacheFile(store), "utf8")).toBe("run 1 verdicts");
 		expect(statSync(cacheFile(store)).mtimeMs).toBe(keptAt);
+		// The copy-back ran before the sweep: the folder holds the run's verdicts...
+		expect(readFileSync(cacheFile(store), "utf8")).toBe("run verdicts");
+		// ...and the sweep really ran: it moved the untracked file into quarantine.
+		expect(
+			existsSync(
+				join(store.tasksDir, "quarantine", review.id, "reports", CACHE),
+			),
+		).toBe(true);
 	});
 
 	test("a work turn gets no seed and no copy-back", async () => {
@@ -46365,6 +46436,7 @@ describe("mutation cache between review turns", () => {
 	});
 
 	test("a cancelled review copies its cache back before the worktree goes", async () => {
+	test("a cancelled review saves the cache its killed run left behind", async () => {
 		const record = baseRecord();
 		record.recorded = [
 			{ prompt: "Bug A", model: null, rank: 1, security: null },
@@ -46377,6 +46449,9 @@ describe("mutation cache between review turns", () => {
 					mkdirSync(join(o.cwd, "reports"), { recursive: true });
 					writeFileSync(join(o.cwd, "reports", CACHE), "run verdicts");
 				}
+				// The review turn itself writes no cache file, so the settle's
+				// copy-back saves nothing: only the cancel's disposal can save what
+				// the worktree holds after it (a killed settle returns early).
 				const result =
 					record.runs.length === 1
 						? runResult({
@@ -46394,6 +46469,8 @@ describe("mutation cache between review turns", () => {
 			},
 		});
 		const review = await reviewCard(store);
+		gitMain(store);
+		const review = await reviewCard(store, gitWorktree(store, "RVWC"));
 		await loop.runTurn(store.name, review.id);
 		// The finding parks the card at merging/idle with the worktree still in place.
 		const parked = (await store.getTask(review.id))!;
@@ -46401,6 +46478,12 @@ describe("mutation cache between review turns", () => {
 		expect(parked.needsReason).toBe(FINDINGS_HOLD);
 		// The settle already copied the turn's cache back.
 		expect(readFileSync(cacheFile(store), "utf8")).toBe("run verdicts");
+		// Nothing saved yet: the settle had nothing to copy.
+		expect(existsSync(cacheFile(store))).toBe(false);
+		// The killed run's leftover: a cache file in the worktree the settle never
+		// copied, newer than everything the folder holds (nothing).
+		mkdirSync(join(parked.worktree!, "reports"), { recursive: true });
+		writeFileSync(join(parked.worktree!, "reports", CACHE), "late verdicts");
 
 		await loop.cancel(fakeProject(store), review.id, false);
 
@@ -46408,5 +46491,7 @@ describe("mutation cache between review turns", () => {
 		expect(readFileSync(cacheFile(store), "utf8")).toBe("run verdicts");
 		const kept = statSync(cacheFile(store)).mtimeMs;
 		expect(kept).toBeGreaterThan(0);
+		// The cancel's copy-back saved the file before the worktree went away.
+		expect(readFileSync(cacheFile(store), "utf8")).toBe("late verdicts");
 	});
 });

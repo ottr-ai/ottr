@@ -244,6 +244,29 @@ describe("copyBackMutationCache", () => {
 		expect(readFileSync(saved(f), "utf8")).toBe("old verdicts");
 	});
 
+	test("a planted symlink at reports/ refuses the listing instead of naming its target", async () => {
+		const f = fixture("old verdicts");
+		const secretDir = join(dir("secret"), "target");
+		mkdirSync(secretDir, { recursive: true });
+		writeFileSync(join(secretDir, NAME), "secret verdicts");
+		symlinkSync(secretDir, join(f.wt, MUTATION_CACHE_REPORTS_DIR));
+		const lines: string[] = [];
+		const r = await copyBackMutationCache({
+			cacheDir: f.cacheDir,
+			worktreePath: f.wt,
+			log: (line) => {
+				lines.push(line);
+			},
+		});
+		expect(r.copied).toEqual([]);
+		// One bounded line; the target dir's entries and contents stay out of the log.
+		expect(lines).toHaveLength(1);
+		expect(lines[0]).toContain("unreadable");
+		expect(lines.join("\n")).not.toContain(NAME);
+		expect(lines.join("\n")).not.toContain("secret verdicts");
+		expect(readFileSync(saved(f), "utf8")).toBe("old verdicts");
+	});
+
 	test("refuses a non-regular saved entry instead of clobbering it", async () => {
 		const f = fixture();
 		rmSync(saved(f));
