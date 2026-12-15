@@ -383,6 +383,161 @@ describe("verdict", () => {
 	});
 });
 
+// Gate-slot fixtures: the wire shape of GET /api/gate-slot (GateSlotView in
+// src/gateSlot.ts) with the live board's 2026-12-14 numbers (VELV-362 held the
+// mutation slot while two turns polled the suite slot). The card's turn began
+// 40 min ago; its poll row waited 30 min, inside the default 2400 s budget.
+const gateCard = (x: Partial<Card>): Card =>
+	card({
+		id: "T-1",
+		state: "running",
+		runStartedAt: F.now - 40 * 60_000,
+		...x,
+	});
+
+const holder = (x: Partial<GateSlotHolder>): GateSlotHolder => ({
+	project: "velvarr",
+	task: "VELV-362",
+	turn: 1634,
+	class: "mutation",
+	acquiredAt: F.now - 90 * 60_000,
+	...x,
+});
+
+const pollRow = (x: Partial<GateSlotQueueRow>): GateSlotQueueRow => ({
+	project: "p",
+	task: "T-1",
+	turn: 1638,
+	class: "suite",
+	mode: "poll",
+	requestedAt: F.now - 30 * 60_000,
+	claimedAt: null,
+	...x,
+});
+
+const gateView = (x: Partial<GateSlotView>): GateSlotView => ({
+	holder: holder({}),
+	queue: [pollRow({})],
+	...x,
+});
+
+describe("verdict gate-slot wait", () => {
+	const quiet = { ...F, logAgeS: 30 * 60 };
+
+	test("a 30-minute quiet current-turn poll inside the 40-minute budget waits and names the live holder", () => {
+		const v = verdict(gateCard({}), { ...quiet, gate: gateView({}) });
+		expect(v.verdict).toBe("waits");
+		expect(v.note).toBe(
+			"gate slot wait (class suite): held by velvarr/VELV-362 turn 1634 (class mutation); waited 30m of 40m budget",
+		);
+	});
+
+	test("the wait names the holder at the exact budget boundary too", () => {
+		const v = verdict(gateCard({}), {
+			...quiet,
+			gate: gateView({ queue: [pollRow({ requestedAt: F.now - 2400_000 })] }),
+		});
+		expect(v.verdict).toBe("waits");
+		expect(v.note).toContain("waited 40m of 40m budget");
+	});
+
+	test("a free slot with a current-turn poll row still waits", () => {
+		const v = verdict(gateCard({}), {
+			...quiet,
+			gate: gateView({ holder: null }),
+		});
+		expect(v.verdict).toBe("waits");
+		expect(v.note).toContain("slot free");
+		expect(v.note).toContain("waited 30m of 40m budget");
+	});
+
+	test("an old-turn reservation keeps the card stuck", () => {
+		// The row predates the current turn (requestedAt < runStartedAt): the
+		// turn proof fails, and the budget would allow the excuse on its own.
+		const v = verdict(gateCard({ runStartedAt: F.now - 30 * 60_000 }), {
+			...quiet,
+			gate: gateView({
+				queue: [pollRow({ requestedAt: F.now - 35 * 60_000 })],
+			}),
+		});
+		expect(v.verdict).toBe("stuck");
+		expect(v.note).toBe("log idle 30 min");
+	});
+
+	test("a same-id reservation of another project keeps the card stuck", () => {
+		const v = verdict(gateCard({}), {
+			...quiet,
+			gate: gateView({ queue: [pollRow({ project: "velvarr" })] }),
+		});
+		expect(v.verdict).toBe("stuck");
+		expect(v.note).toBe("log idle 30 min");
+	});
+
+	test("a missing reservation keeps the card stuck", () => {
+		const v = verdict(gateCard({}), {
+			...quiet,
+			gate: gateView({ queue: [] }),
+		});
+		expect(v.verdict).toBe("stuck");
+		expect(v.note).toBe("log idle 30 min");
+	});
+
+	test("an unreadable gate view keeps the card stuck", () => {
+		const v = verdict(gateCard({}), { ...quiet, gate: null });
+		expect(v.verdict).toBe("stuck");
+		expect(v.note).toBe("log idle 30 min");
+	});
+
+	test("a wait past the 40-minute budget keeps the card stuck", () => {
+		const v = verdict(gateCard({}), {
+			...quiet,
+			gate: gateView({
+				queue: [pollRow({ requestedAt: F.now - 45 * 60_000 })],
+			}),
+		});
+		expect(v.verdict).toBe("stuck");
+		expect(v.note).toBe("log idle 30 min");
+	});
+
+	test("a granted slot with no new output stays stuck; a past queue row must not hide the stall", () => {
+		const v = verdict(gateCard({}), {
+			...quiet,
+			gate: gateView({
+				holder: holder({ project: "p", task: "T-1", class: "suite" }),
+				queue: [pollRow({})],
+			}),
+		});
+		expect(v.verdict).toBe("stuck");
+		expect(v.note).toBe(
+			"log idle 30 min; the turn holds the gate slot (class suite)",
+		);
+	});
+
+	test("a missing or malformed reservation timestamp proves nothing", () => {
+		const missing = verdict(gateCard({}), {
+			...quiet,
+			gate: gateView({ queue: [pollRow({ requestedAt: undefined })] }),
+		});
+		expect(missing.verdict).toBe("stuck");
+		const malformed = verdict(gateCard({}), {
+			...quiet,
+			gate: gateView({
+				queue: [pollRow({ requestedAt: Number.NaN })],
+			}),
+		});
+		expect(malformed.verdict).toBe("stuck");
+	});
+
+	test("a preparing card carries no runStartedAt and stays stuck", () => {
+		const v = verdict(card({ state: "preparing" }), {
+			...quiet,
+			gate: gateView({}),
+		});
+		expect(v.verdict).toBe("stuck");
+		expect(v.note).toBe("log idle 30 min");
+	});
+});
+
 describe("resolveMergeHold", () => {
 	test("missing candidates give null and the collected errors", async () => {
 		const r = await resolveMergeHold([
@@ -1015,5 +1170,24 @@ describe("report", () => {
 		} finally {
 			SCHEDULER_CANDIDATES.splice(0, SCHEDULER_CANDIDATES.length, ...original);
 		}
+	});
+
+	test("an injected gate view flows into the verdicts and a malformed one renders anyway", async () => {
+		// The report reads the log ages from /data (root-owned here), so the
+		// quiet-log path runs only through verdict() above; this pins the seam:
+		// the injected view reaches the verdicts and a shape-broken one
+		// normalizes to no view instead of a crash.
+		const good = await report(s, F.now, gateView({}));
+		const malformed = await report(s, F.now, {
+			holder: null,
+			queue: "garbage",
+		} as unknown as GateSlotView);
+		expect(good).toContain(
+			"| p/T-4 T | in_progress/running | OK | no log yet |",
+		);
+		expect(malformed).toContain(
+			"| p/T-4 T | in_progress/running | OK | no log yet |",
+		);
+		expect(good).toBe(await report(s, F.now, null));
 	});
 });
