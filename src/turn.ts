@@ -11502,6 +11502,115 @@ export function createTurnLoop(
 		};
 	}
 
+	/** The reply the server queues on a card whose server fast-forward refused because
+	 * the target branch advanced past the card's base while the card was merging
+	 * (OTTR-1453): the OTTR-394 rebase-turn shape, worded for the refusal. It lives
+	 * here, not in src/prompts.ts, whose wording is pinned (AGENTS.md hard stop 3). */
+	function ffRequeuePrompt(o: {
+		branch: string;
+		cardBranch: string;
+		attempt: number;
+		max: number;
+	}): string {
+		return `The board's fast-forward of ${o.branch} to this card's verified head refused because ${o.branch} advanced past the card's base (origin moved while this card was merging — automatic recovery ${o.attempt} of ${o.max}); the server has fetched origin, so origin/${o.branch} here is current.
+In your worktree, rebase ${o.cardBranch} onto origin/${o.branch} (resolve conflicts keeping both intents), run the gates again, and report integrated (summary is one line). Do not run git in the main checkout: after your report, the server fast-forwards ${o.branch} to your branch head and pushes it again.
+Do not push: the server pushes with its stored credentials.`;
+	}
+
+	/** The fast-forward refusal recovery (OTTR-1453, docs/specs/merge-requeue-on-advance.md):
+	 * the board's own serverFastForward refused the verified head because the local target
+	 * and the head diverged. Requeue the merge turn (the OTTR-510 recovery shape) only when
+	 * trusted Git facts prove the refusal is origin's advance and not a local fault: the
+	 * pinned origin fetches, no main hold latch is active, the main checkout is clean and
+	 * sits exactly at the fetched origin tip, and that tip carries commits the verified head
+	 * lacks. Every absent proof keeps the existing park; no retry budget is spent. The
+	 * requeue writes no main ref, no receipt, and no main base: the queued turn's agent
+	 * rebases the card branch in its worktree, runs the gates, and the next settle's normal
+	 * fast-forward lands the rebased head. */
+	async function requeueFfRefused(
+		st: TurnSettle,
+		branch: string,
+		retries: number,
+		ruleHint: string,
+	): Promise<Next> {
+		const park = () => parkFailedPush(st, ruleHint);
+		const originUrl = st.header.settings.originUrl;
+		if (originUrl === null) {
+			await st.log(
+				"! fast-forward refusal: no pinned origin URL to prove the advance",
+			);
+			return park();
+		}
+		const fetchError = await originFetchError(st, branch, originUrl);
+		if (fetchError !== null) {
+			// The fetch failure rides the park reason like the OTTR-465 re-check's own.
+			st.recheckError = fetchError;
+			await st.log(
+				`! fast-forward refusal: the origin fetch to prove the advance failed: ${fetchError}`,
+			);
+			return park();
+		}
+		const latched = await st.store.getMainHoldTip().catch(() => null);
+		if (latched !== null) {
+			await st.log(
+				`! fast-forward refusal: main is held at ${latched.slice(0, 7)}; no requeue`,
+			);
+			return park();
+		}
+		const [originTip, localTip] = await Promise.all([
+			ops
+				.targetSha(st.e.path, `refs/remotes/origin/${branch}`)
+				.catch(() => null),
+			ops.targetSha(st.e.path, `refs/heads/${branch}`).catch(() => null),
+		]);
+		const clean = await ops.isClean(st.e.path).catch(() => false);
+		const cardBranch = st.task.branch ?? "";
+		// The same head the refused fast-forward tried to land: the linked worktree's
+		// HEAD (ops.integrationHead), else the task branch tip.
+		const head =
+			(await ops.integrationHead?.(st.loc.wt, cardBranch).catch(() => null)) ??
+			(cardBranch === ""
+				? null
+				: await ops
+						.targetSha(st.e.path, `refs/heads/${cardBranch}`)
+						.catch(() => null));
+		if (
+			originTip === null ||
+			localTip === null ||
+			head === null ||
+			!clean ||
+			localTip !== originTip
+		) {
+			await st.log(
+				"! fast-forward refusal: the origin-advance proof is absent (an unreadable tip, a dirty main, or a main that does not match the fetched origin tip); the card parks",
+			);
+			return park();
+		}
+		// The advance: the fetched origin tip carries commits the verified head lacks.
+		const advance = !(await ops
+			.targetContains(st.e.path, originTip, head)
+			.catch(() => false));
+		if (!advance) {
+			await st.log(
+				"! fast-forward refusal: the fetched origin tip adds nothing past the verified head; the card parks",
+			);
+			return park();
+		}
+		await st.log(
+			`- the fetched origin tip ${originTip.slice(0, 7)} carries commits past the verified head ${head.slice(0, 7)} and clean main sits exactly at it; the fast-forward refusal is origin's advance`,
+		);
+		return await queueRebaseTurn(st, branch, retries, ruleHint, {
+			failPrefix: `The fast-forward of ${branch} to the card's verified head refused: ${st.pushError}`,
+			prompt: ffRequeuePrompt({
+				branch,
+				cardBranch: cardBranch === "" ? "your card branch" : cardBranch,
+				attempt: retries + 1,
+				max: MERGE_PUSH_RETRIES,
+			}),
+			queuedLine: `fast-forward refused after origin advanced: merge turn queued to rebase (retry ${retries + 1} of ${MERGE_PUSH_RETRIES})`,
+		});
+	}
+
 	/** The OTTR-394/510 automatic recovery: fetch the moved tip, rebase the target branch
 	 * onto it, run the merge gates, and push again. */
 	async function rebaseRecoveredPush(

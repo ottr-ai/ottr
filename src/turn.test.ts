@@ -41903,6 +41903,373 @@ describe("turn code scanning fallback file", () => {
 	});
 });
 
+// OTTR-1453 (docs/specs/merge-requeue-on-advance.md): a merge settle whose server
+// fast-forward refused the verified head requeues the merge turn when trusted Git facts
+// prove the refusal is origin's advance onto a clean main. Real git throughout: the
+// refusal itself comes from the real serverMergePush's merge-base reads, and the proof
+// reads real refs, real porcelain status and a real fetch against a bare origin.
+describe("merge fast-forward refusal requeue (OTTR-1453)", () => {
+	/** Real git over a fixture checkout: a failing step throws, so a setup step that
+	 * silently failed cannot pass a test. */
+	function gitRun(cwd: string): (args: string[]) => string {
+		return (args: string[]) => {
+			const r = Bun.spawnSync(["git", ...args], {
+				cwd,
+				stdout: "pipe",
+				stderr: "pipe",
+				env: fixtureGitEnv(),
+			});
+			if (r.exitCode !== 0)
+				throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
+			return r.stdout.toString().trim();
+		};
+	}
+
+	async function refTipOf(dir: string, ref: string): Promise<string | null> {
+		const r = Bun.spawnSync(
+			["git", "rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
+			{ cwd: dir, stdout: "pipe", stderr: "pipe", env: fixtureGitEnv() },
+		);
+		const out = r.stdout.toString().trim();
+		return r.exitCode === 0 && out !== "" ? out : null;
+	}
+
+	/** The OTTR-1444 state as real repositories: a bare origin at the seed, the project
+	 * checkout (the store dir) on main with a verified card branch ott/m one commit past
+	 * the seed, then another card's merge advances origin AND the checkout's main to a
+	 * tip the verified head can no longer fast-forward. */
+	interface FfFixture {
+		store: ProjectStore;
+		dir: string;
+		git: (args: string[]) => string;
+		originPath: string;
+		seed: string;
+		verified: string;
+		advanced: string;
+	}
+
+	async function ffFixture(): Promise<FfFixture> {
+		const store = await freshStore();
+		const dir = store.path;
+		const git = gitRun(dir);
+		git(["init", "-q", "-b", "main"]);
+		git(["config", "user.email", "t@t"]);
+		git(["config", "user.name", "t"]);
+		writeFileSync(join(dir, ".gitignore"), ".tasks/\n");
+		writeFileSync(join(dir, "base.txt"), "one\n");
+		git(["add", "."]);
+		git(["commit", "-q", "-m", "seed"]);
+		const seed = git(["rev-parse", "main"]);
+		const originDir = mkdtempSync(join(tmpdir(), "turn-test-origin-"));
+		dirs.push(originDir);
+		const originPath = join(originDir, "origin.git");
+		git(["init", "-q", "--bare", "-b", "main", originPath]);
+		git(["remote", "add", "origin", originPath]);
+		git(["push", "-q", "origin", "main"]);
+		// The card branch: one verified commit past the seed.
+		git(["checkout", "-q", "-b", "ott/m"]);
+		writeFileSync(join(dir, "card.txt"), "card work\n");
+		git(["add", "."]);
+		git(["commit", "-q", "-m", "the card's work"]);
+		const verified = git(["rev-parse", "ott/m"]);
+		git(["checkout", "-q", "main"]);
+		// Another card's merge advances origin and the checkout's main past the seed.
+		git(["checkout", "-q", "-b", "ott/other"]);
+		writeFileSync(join(dir, "other.txt"), "other card\n");
+		git(["add", "."]);
+		git(["commit", "-q", "-m", "the other card's work"]);
+		git(["checkout", "-q", "main"]);
+		git(["merge", "-q", "--ff-only", "ott/other"]);
+		git(["push", "-q", "origin", "main"]);
+		const advanced = git(["rev-parse", "main"]);
+		return { store, dir, git, originPath, seed, verified, advanced };
+	}
+
+	/** The merge loop over the fixture checkout: real serverMergePush (the refusal is
+	 * real git's), real fetch, real ref reads, real porcelain on the checkout only. */
+	async function ffMergeSetup(fx: FfFixture, overrides: FixtureOps = {}) {
+		const record = baseRecord();
+		const loop = holdFollowUps(
+			new Map([[fx.store.name, fakeProject(fx.store)]]),
+			fakeOps(record, {
+				holdFollowUps: true,
+				isIntegrated: async () => true,
+				isClean: async (p: string) => (p === fx.dir ? gitIsClean(p) : true),
+				serverMergePush: realServerMergePush,
+				fetchOriginBranch: realFetchOriginBranch,
+				targetSha: refTipOf,
+				targetContains: realTargetContains,
+				checkedOutBranch: realCheckedOutBranch,
+				pushRetryDelayMs: 0,
+				startRun: async (o: {
+					prompt: string;
+					onSession?: (sid: string) => void;
+				}) => {
+					record.runs.push(o as never);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "landed",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+				...overrides,
+			}),
+		);
+		await fx.store.setSettings({ originUrl: fx.originPath, maxParallel: 1 });
+		const task = await fx.store.createTask("merge please");
+		await fx.store.updateTask(task.id, {
+			stage: "merging",
+			worktree: "wt-m",
+			branch: "ott/m",
+		});
+		return { record, loop, task, ...fx };
+	}
+
+	test("origin advanced past the verified head: the settle requeues the merge, and the rebase turn lands", async () => {
+		const fx = await ffFixture();
+		const { store, record, loop, task, git, verified, advanced } =
+			await ffMergeSetup(fx, {
+				startRun: async (o: {
+					prompt: string;
+					onSession?: (sid: string) => void;
+				}) => {
+					record.runs.push(o as never);
+					// The requeued turn's agent: rebase the card branch onto the fetched
+					// origin tip in its worktree. The board never writes main here.
+					if (record.runs.length === 2) {
+						git(["checkout", "-q", "ott/m"]);
+						git(["rebase", "-q", "origin/main"]);
+						git(["checkout", "-q", "main"]);
+					}
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "landed",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			});
+		await loop.runTurn(store.name, task.id);
+		const queued = (await store.getTask(task.id))!;
+		expect(queued.stage).toBe("merging");
+		expect(queued.state).toBe("queued");
+		expect(queued.needsReason).toBeNull();
+		expect(queued.pushRetries).toBe(1);
+		expect(queued.pendingPrompt).toContain(
+			"rebase ott/m onto origin/main (resolve conflicts keeping both intents)",
+		);
+		expect(queued.pendingPrompt).toContain("fast-forward");
+		expect(queued.pendingPrompt).toContain("automatic recovery 1 of 2");
+		expect(queued.pendingBy).toBe("supervisor");
+		expect(queued.mainBase).toBeNull();
+		// The requeue wrote no main ref, no receipt, and kept the worktree.
+		expect(git(["rev-parse", "main"])).toBe(advanced);
+		expect(await refTipOf(fx.originPath, "main")).toBe(advanced);
+		expect(await store.getMainReceipt()).toBeNull();
+		expect(record.removeWorktree).toHaveLength(0);
+		expect(await logText(store, task.id)).toContain(
+			"fast-forward refused after origin advanced: merge turn queued to rebase (retry 1 of 2)",
+		);
+		expect(await logText(store, task.id)).toContain(
+			"the fast-forward refusal is origin's advance",
+		);
+		// The queued turn runs the normal merge verification and lands.
+		await loop.runTurn(store.name, task.id);
+		const landed = (await store.getTask(task.id))!;
+		expect(landed.stage).toBe("done");
+		expect(landed.state).toBe("idle");
+		expect(landed.needsReason).toBeNull();
+		const rebased = git(["rev-parse", "ott/m"]);
+		expect(rebased).not.toBe(verified);
+		expect(git(["rev-parse", "main"])).toBe(rebased);
+		expect(await refTipOf(fx.originPath, "main")).toBe(rebased);
+		expect(record.removeWorktree).toHaveLength(1);
+		expect(record.runs[1]!.prompt).toContain(
+			"rebase ott/m onto origin/main (resolve conflicts keeping both intents)",
+		);
+		expect((await store.listTurns(task.id))[1]!.inputBy).toBe("supervisor");
+	});
+
+	test("a dirty main checkout parks with the existing reason and keeps the changes", async () => {
+		const { store, loop, task, git, dir, verified, advanced } =
+			await ffMergeSetup(await ffFixture());
+		writeFileSync(join(dir, "base.txt"), "changed\n");
+		await loop.runTurn(store.name, task.id);
+		const t = (await store.getTask(task.id))!;
+		expect(t.stage).toBe("merging");
+		expect(t.state).toBe("needs_you");
+		expect(t.needsReason).toBe(
+			`Server push to origin failed: the target branch main cannot fast-forward to the integration head ${verified}`,
+		);
+		expect(t.pushRetries).toBe(0);
+		expect(git(["rev-parse", "main"])).toBe(advanced);
+		expect(readFileSync(join(dir, "base.txt"), "utf8")).toBe("changed\n");
+	});
+
+	test("a main checkout ahead of origin parks with the existing reason and keeps the local-only commit", async () => {
+		const { store, loop, task, git, dir, verified } = await ffMergeSetup(
+			await ffFixture(),
+		);
+		writeFileSync(join(dir, "local.txt"), "local only\n");
+		git(["add", "."]);
+		git(["commit", "-q", "-m", "local only"]);
+		const ahead = git(["rev-parse", "main"]);
+		await loop.runTurn(store.name, task.id);
+		const t = (await store.getTask(task.id))!;
+		expect(t.stage).toBe("merging");
+		expect(t.state).toBe("needs_you");
+		expect(t.needsReason).toBe(
+			`Server push to origin failed: the target branch main cannot fast-forward to the integration head ${verified}`,
+		);
+		expect(t.pushRetries).toBe(0);
+		// The local-only commit survives untouched.
+		expect(git(["rev-parse", "main"])).toBe(ahead);
+		expect(readFileSync(join(dir, "local.txt"), "utf8")).toBe("local only\n");
+	});
+
+	test("an unreadable origin parks with the existing reason and spends no retry", async () => {
+		const { store, loop, task, git, advanced } = await ffMergeSetup(
+			await ffFixture(),
+			{
+				fetchOriginBranch: async () =>
+					"fatal: could not read from remote repository",
+			},
+		);
+		await loop.runTurn(store.name, task.id);
+		const t = (await store.getTask(task.id))!;
+		expect(t.stage).toBe("merging");
+		expect(t.state).toBe("needs_you");
+		expect(t.needsReason).toContain(
+			"cannot fast-forward to the integration head",
+		);
+		expect(t.needsReason).toContain(
+			"origin re-check failed: fatal: could not read from remote repository",
+		);
+		expect(t.pushRetries).toBe(0);
+		expect(t.pendingPrompt).toBeNull();
+		expect(git(["rev-parse", "main"])).toBe(advanced);
+	});
+
+	test("a stale receipt neither blocks the requeue nor gets rewritten", async () => {
+		const { store, loop, task, seed } = await ffMergeSetup(await ffFixture());
+		await store.setMainReceipt(seed, "main", Date.now(), "operator");
+		await loop.runTurn(store.name, task.id);
+		const t = (await store.getTask(task.id))!;
+		expect(t.stage).toBe("merging");
+		expect(t.state).toBe("queued");
+		expect(t.pushRetries).toBe(1);
+		const receipt = await store.getMainReceipt();
+		expect(receipt?.tip).toBe(seed);
+		expect(receipt?.by).toBe("operator");
+	});
+
+	test("a main hold latch planted at requeue time parks the card and stays", async () => {
+		const fx = await ffFixture();
+		let storeRef: ProjectStore | null = null;
+		const { store, loop, task, git, advanced } = await ffMergeSetup(fx, {
+			serverMergePush: async (
+				...args: Parameters<typeof realServerMergePush>
+			) => {
+				await storeRef?.setMainHoldTip("sha-latched", Date.now(), "test");
+				return realServerMergePush(...args);
+			},
+		});
+		storeRef = store;
+		await loop.runTurn(store.name, task.id);
+		const t = (await store.getTask(task.id))!;
+		expect(t.stage).toBe("merging");
+		expect(t.state).toBe("needs_you");
+		expect(t.needsReason).toContain(
+			"cannot fast-forward to the integration head",
+		);
+		expect(t.pushRetries).toBe(0);
+		// The latch survives: the requeue must not bypass an unexplained tip.
+		expect(await store.getMainHoldTip()).toBe("sha-latched");
+		expect(git(["rev-parse", "main"])).toBe(advanced);
+	});
+
+	test("a hold-approved merge whose fast-forward refused parks without a requeue", async () => {
+		const { store, loop, task, git, seed, advanced } = await ffMergeSetup(
+			await ffFixture(),
+			{
+				mergeHoldLanded: async () => false,
+				mergeHoldMismatch: async () => ({
+					mismatch: false,
+					pushDiff: null,
+					auditedTip: seed,
+				}),
+			},
+		);
+		await store.updateTask(task.id, { updateMergeHead: "sha-approved" });
+		await loop.runTurn(store.name, task.id);
+		const t = (await store.getTask(task.id))!;
+		expect(t.stage).toBe("merging");
+		expect(t.state).toBe("needs_you");
+		expect(t.needsReason).toContain(
+			"cannot fast-forward to the integration head",
+		);
+		expect(t.pushRetries).toBe(0);
+		expect(t.pendingPrompt).toBeNull();
+		expect(git(["rev-parse", "main"])).toBe(advanced);
+	});
+
+	test("a repeated race requeues twice then parks with the existing reason", async () => {
+		const { store, record, loop, task } = await mergeDoneSetup({
+			serverMergePush: async () => ({
+				status: "failed" as const,
+				ffRefused: true,
+				error:
+					"the target branch main cannot fast-forward to the integration head sha-card",
+			}),
+			targetSha: async (_p: string, ref: string) =>
+				ref === "refs/heads/main" || ref === "refs/remotes/origin/main"
+					? "sha-origin"
+					: ref === "refs/heads/ott/m"
+						? "sha-card"
+						: null,
+			targetContains: async () => false,
+			fetchOriginBranch: async () => null,
+			pushRetryDelayMs: 0,
+		});
+		await store.setSettings({
+			originUrl: "ssh://git.example.com/a/r.git",
+			maxParallel: 1,
+		});
+		await loop.runTurn(store.name, task.id);
+		let t = (await store.getTask(task.id))!;
+		expect(t.state).toBe("queued");
+		expect(t.pushRetries).toBe(1);
+		await loop.runTurn(store.name, task.id);
+		t = (await store.getTask(task.id))!;
+		expect(t.state).toBe("queued");
+		expect(t.pushRetries).toBe(2);
+		await loop.runTurn(store.name, task.id);
+		t = (await store.getTask(task.id))!;
+		expect(t.stage).toBe("merging");
+		expect(t.state).toBe("needs_you");
+		expect(t.needsReason).toBe(
+			"Server push to origin failed: the target branch main cannot fast-forward to the integration head sha-card",
+		);
+		expect(t.pendingPrompt).toBeNull();
+		expect(record.removeWorktree).toHaveLength(0);
+	});
+});
+
 // OTTR-1226: the own-project main guard. Only a merge turn moves the main checkout's
 // target ref; a work turn that moves it anyway is undone or holds the project before
 // anything merges (docs/specs/work-turn-main-guard.md). Real git throughout: the
