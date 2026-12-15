@@ -110,6 +110,9 @@ export interface PromptGateState {
 	sig: string | null;
 	/** True while the card sits in a gate park; the drawer shows Start anyway. */
 	parked: boolean;
+	/** OTTR-1454: the timed retries the current error-park streak has scheduled; absent
+	 * outside an error-park streak. The gate's retry bound counts these. */
+	retries?: number;
 	/** The gate's non-blocking questions with the answers it would build with (OTTR-904); absent when none. Rides to the work turn as the Gate assumptions block. */
 	assumptions?: GateAssumption[];
 	/** The outside check the gate adopted when the prompt text carried none (OTTR-904); absent when the text carried one. */

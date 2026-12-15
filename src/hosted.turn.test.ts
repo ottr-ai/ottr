@@ -1162,6 +1162,50 @@ describe("hosted credit stop", () => {
 		expect(hosted.creditBalance.balance).toBe(0);
 	});
 
+	test("the gate's timed retry skips when a credit stop lands during the wait", async () => {
+		const { hosted } = fakeHosted();
+		let calls = 0;
+		const timers: Array<{ fn: () => void; ms: number }> = [];
+		const { store, loop } = await setup({
+			hosted,
+			gateCheck: async () => {
+				calls += 1;
+				if (calls <= 2)
+					throw new Error(
+						'gateway status 502: {"error":{"retry_after_ms":3000}}',
+					);
+				return {
+					builds: "the task",
+					checks: "the recorded run",
+					points: DEEPEN_POINTS.map(() => ({
+						covered: true,
+						reason: "fine",
+					})),
+					questions: [],
+				};
+			},
+			gateRetrySchedule: (fn, ms) => timers.push({ fn, ms }),
+		});
+		const task = await store.createTask("credit gate");
+
+		await loop.runTurn(store.name, task.id);
+
+		expect(calls).toBe(2);
+		expect(timers).toHaveLength(1);
+		const parked = (await store.getTask(task.id))!;
+		expect(parked.needsReason).toContain("timed retry 1 of 3");
+		// The control plane stops at zero credit while the wait runs.
+		await loop.creditStop();
+		timers[0]!.fn();
+		await flushPromises();
+		const after = (await store.getTask(task.id))!;
+		// The re-queue never ran and no model call started: the credit stop owns
+		// the dispatch until a fresh gate answer (docs/specs/hosted-mode.md section 5).
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe(parked.needsReason);
+		expect(calls).toBe(2);
+	});
+
 	/** Work or merge runs resolve `main` at once; each check run (check.yml) hangs until killed. */
 	function hangingChecks(
 		main: RunResult,

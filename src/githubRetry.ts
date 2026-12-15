@@ -125,8 +125,9 @@ function retryAfterMs(value: string, now: number): number | null {
 	return Math.max(0, at - now);
 }
 
-/** Clamps a parsed wait into `[0, capMs]`; above the cap is a stop, not a wait. */
-function bounded(waitMs: number, capMs: number): RetryWait {
+/** Clamps a parsed wait into `[0, capMs]`; above the cap is a stop, not a wait.
+ * Shared with the gateway capacity classifier (OTTR-1454). */
+export function bounded(waitMs: number, capMs: number): RetryWait {
 	if (waitMs > capMs) return { stop: true };
 	return { waitMs: Math.min(Math.max(0, Math.round(waitMs)), capMs) };
 }

@@ -8,7 +8,9 @@ import { isStrykerTestRun } from "../scripts/stryker-load.mjs";
 import {
 	analyzeRange,
 	buildUserMessage,
+	capacityRetryWait,
 	defaultSpawn,
+	GatewayError,
 	hasCredentialShape,
 	isProviderError,
 	PROMPT_CHAR_BUDGET,
@@ -971,6 +973,125 @@ describe("isProviderError", () => {
 			expect(isProviderError(new Error(message))).toBe(expected);
 		});
 	}
+});
+
+describe("capacityRetryWait", () => {
+	const cap = 120_000;
+	/** The evidence bodies (OTTR-1454): three parked cards named 47000, 3000 and
+	 * 10000 ms beside the turn_rate_limit_exceeded code. */
+	const evidence = (delay: number) =>
+		`gateway status 502: {"error":{"code":"turn_rate_limit_exceeded","retry_after_ms":${delay}}}`;
+
+	test("reads the JSON retry_after_ms field of a 502 capacity body", () => {
+		const err = new GatewayError(evidence(47000), 502, evidence(47000));
+		expect(capacityRetryWait(err, cap)).toEqual({ waitMs: 47000 });
+	});
+
+	test("reads the camelCase retryAfterMs field", () => {
+		const err = new GatewayError(
+			'gateway status 502: {"error":{"code":"turn_rate_limit_exceeded","retryAfterMs":3000}}',
+			502,
+			"{}",
+		);
+		expect(capacityRetryWait(err, cap)).toEqual({ waitMs: 3000 });
+	});
+
+	test("reads a retry-after-ms text field of a 429 and counts ms", () => {
+		const err = new GatewayError(
+			"gateway status 429: rate limit exceeded retry-after-ms: 10000",
+			429,
+			"rate limit exceeded retry-after-ms: 10000",
+		);
+		expect(capacityRetryWait(err, cap)).toEqual({ waitMs: 10000 });
+	});
+
+	test("reads prose 'retry after <n> ms' inside the message text", () => {
+		const err = new GatewayError(
+			"gateway status 502: turn_rate_limit_exceeded, please retry after 47000 milliseconds",
+			502,
+			"turn_rate_limit_exceeded, please retry after 47000 milliseconds",
+		);
+		expect(capacityRetryWait(err, cap)).toEqual({ waitMs: 47000 });
+	});
+
+	test("reads a bare unitless prose number as milliseconds", () => {
+		const err = new GatewayError(
+			"gateway status 502: turn_rate_limit_exceeded, retry after 10000",
+			502,
+			"turn_rate_limit_exceeded, retry after 10000",
+		);
+		expect(capacityRetryWait(err, cap)).toEqual({ waitMs: 10000 });
+	});
+
+	test("reads a seconds retry_after field and prose seconds as ms", () => {
+		const field = new GatewayError(
+			'gateway status 429: {"error":{"retry_after":30}}',
+			429,
+			"{}",
+		);
+		expect(capacityRetryWait(field, cap)).toEqual({ waitMs: 30_000 });
+		const prose = new GatewayError(
+			"gateway status 429: rate limit, retry after 47 seconds",
+			429,
+			"rate limit, retry after 47 seconds",
+		);
+		expect(capacityRetryWait(prose, cap)).toEqual({ waitMs: 47_000 });
+	});
+
+	test("does not read retryAfterAt as a wait", () => {
+		const err = new GatewayError(
+			'gateway status 429: {"error":{"retryAfterAt":900000}}',
+			429,
+			"{}",
+		);
+		expect(capacityRetryWait(err, cap)).toBeNull();
+	});
+
+	test("clamps to the cap and stops above it", () => {
+		expect(
+			capacityRetryWait(new GatewayError(evidence(120000), 502, ""), cap),
+		).toEqual({
+			waitMs: 120000,
+		});
+		expect(
+			capacityRetryWait(new GatewayError(evidence(130000), 502, ""), cap),
+		).toEqual({
+			stop: true,
+		});
+	});
+
+	test("rejects non-provider failures and parse errors", () => {
+		expect(
+			capacityRetryWait(
+				new GatewayError("gateway status 402: no quota", 402, ""),
+				cap,
+			),
+		).toBeNull();
+		expect(
+			capacityRetryWait(new RangeError("gate check is not valid JSON"), cap),
+		).toBeNull();
+		expect(
+			capacityRetryWait(
+				new GatewayError("gateway did not report ready", null, ""),
+				cap,
+			),
+		).toBeNull();
+	});
+
+	test("a provider error without a parseable wait is null", () => {
+		const err = new GatewayError(
+			'gateway status 502: {"error":{"code":"turn_rate_limit_exceeded"}}',
+			502,
+			"{}",
+		);
+		expect(capacityRetryWait(err, cap)).toBeNull();
+	});
+
+	test("classifies a plain Error the same way (the ops.gateCheck mock path)", () => {
+		expect(capacityRetryWait(new Error(evidence(47000)), cap)).toEqual({
+			waitMs: 47000,
+		});
+	});
 });
 
 describe("runGatewayWithFallbacks", () => {

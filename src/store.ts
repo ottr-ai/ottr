@@ -1074,6 +1074,13 @@ function parseGate(raw: string | null): PromptGateState | null {
 			state.context = g.context.filter(
 				(l): l is string => typeof l === "string",
 			);
+		// OTTR-1454: the error-park streak's timed-retry count rides through when it parses.
+		if (
+			typeof g.retries === "number" &&
+			Number.isFinite(g.retries) &&
+			g.retries > 0
+		)
+			state.retries = g.retries;
 		// OTTR-941: the duplicate-work gate's stamp rides through when it parses.
 		const dup = parseDupStamp(g.dup);
 		if (dup !== null) state.dup = dup;

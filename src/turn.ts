@@ -36,7 +36,11 @@ import {
 	staleDupMatches,
 } from "./duplicateGate.ts";
 import { errmsg } from "./errmsg.ts";
-import { runGatewayWithFallbacks, type SpawnFn } from "./forkAnalysis.ts";
+import {
+	capacityRetryWait,
+	runGatewayWithFallbacks,
+	type SpawnFn,
+} from "./forkAnalysis.ts";
 import {
 	advanceGateSlotQueue,
 	dropGateSlotForTask,
@@ -542,6 +546,15 @@ export async function generateTitle(
 /** Wait before the single retry of a failed prepare-phase title generation: short against the
  * run's start, long before omp's own auto titler (~30 minutes or never) names the session. */
 const TITLE_RETRY_MS = 20_000;
+
+/** OTTR-1454: the bound on the prompt gate's timed retries after a provider capacity
+ * wait. Each timed retry re-enters the gate's two-attempt loop; past the bound the
+ * failure parks terminally on the current parkGate path. */
+const GATE_RETRY_MAX = 3;
+
+/** OTTR-1454: the longest provider-stated capacity wait the gate honours. A stated wait
+ * above this parks terminally instead of waiting. */
+const GATE_RETRY_WAIT_CAP_MS = 120_000;
 
 /**
  * Schedules the one retry of a failed prepare-phase title generation (OTTR-486). Until the
@@ -1200,6 +1213,10 @@ export interface TurnOps {
 	titleRetryDelayMs?: number;
 	/** OTTR-823 preparation gate: the comprehension check model call; overridable for tests so none spawns a gateway. */
 	gateCheck?: typeof promptGateCheck;
+	/** OTTR-1454: arms the prompt gate's bounded timed retry after a provider capacity
+	 * wait; the default is a real unref'd setTimeout. Tests capture (fn, delayMs) and
+	 * fire the callback at the simulated deadline. */
+	gateRetrySchedule?: (fn: () => void, delayMs: number) => void;
 	/** OTTR-1068: the skills a worker turn can load, for the prompt gate's skill block
 	 * (the read behind the board's "Missing on workers" note); absent resolves the real
 	 * catalog from the workers' list home. Tests inject a fixture or an empty list. */
@@ -6574,11 +6591,22 @@ export function createTurnLoop(
 		if (err !== null || check === null) {
 			const cause = err?.message ?? "unknown failure";
 			await log(`! prompt gate: ${cause}`);
+			// OTTR-1454: a transient capacity failure whose text names a parseable wait
+			// gets a bounded timed retry — the park stays visible, and a timer re-queues
+			// the gate check when the provider's stated delay elapses. Every other
+			// failure (a non-provider status, an unparseable or over-cap wait, the spent
+			// bound) parks terminally as before.
+			const wait = capacityRetryWait(err, GATE_RETRY_WAIT_CAP_MS);
+			const waitMs = wait !== null && "waitMs" in wait ? wait.waitMs : null;
+			const timed = live.gate?.sig === "error" ? (live.gate.retries ?? 0) : 0;
+			const scheduled = waitMs !== null && timed < GATE_RETRY_MAX;
 			await parkGate(
 				store,
 				id,
 				{
-					needsReason: `${GATE_REASON}${cause}`,
+					needsReason: scheduled
+						? `${GATE_REASON}${cause} — timed retry ${timed + 1} of ${GATE_RETRY_MAX} scheduled in ${waitMs} ms`
+						: `${GATE_REASON}${cause}`,
 					asked: null,
 					gate: {
 						hash: null,
@@ -6586,10 +6614,17 @@ export function createTurnLoop(
 						fails: live.gate?.sig === "error" ? live.gate.fails + 1 : 1,
 						sig: "error",
 						parked: true,
+						// The streak count rides every error park: the timed retries spent
+						// stay spent until a gate pass resets the state.
+						...(timed > 0 || scheduled
+							? { retries: scheduled ? timed + 1 : timed }
+							: {}),
 					},
 				},
 				log,
 			);
+			if (scheduled && waitMs !== null)
+				await scheduleGateRetry(store, id, waitMs, log);
 			return false;
 		}
 		// OTTR-904: only a blocking question (default null) parks; a question with a
@@ -6702,6 +6737,79 @@ export function createTurnLoop(
 					: write.gate,
 			});
 		});
+	}
+
+	/** OTTR-1454: arms the one timed retry of a capacity-parked gate check. At the stated
+	 * delay the callback re-checks the dispatch guards (the guarded state — a credit
+	 * stop, a cancellation, an operator reply or edit — can change during the wait),
+	 * re-queues the card transactionally while it still sits in this exact park, and
+	 * kicks the dispatch. The queued turn re-runs the gate over the store's current
+	 * pending text; the worker starts only after the gate passes. */
+	async function scheduleGateRetry(
+		store: ProjectStore,
+		id: string,
+		delayMs: number,
+		log: (line: string) => void | Promise<void>,
+	): Promise<void> {
+		const arm =
+			ops.gateRetrySchedule ??
+			((fn: () => void, ms: number) => {
+				const timer = setTimeout(fn, ms);
+				timer.unref();
+			});
+		arm(() => {
+			void (async () => {
+				try {
+					const stillParked = async (): Promise<boolean> => {
+						const cur = await store.getTask(id);
+						return (
+							cur !== null &&
+							cur.cancelledAt === null &&
+							cur.state === "needs_you" &&
+							(cur.needsReason?.startsWith(GATE_REASON) ?? false) &&
+							cur.gate?.parked === true &&
+							cur.gate?.sig === "error"
+						);
+					};
+					if (!(await stillParked())) {
+						await log(
+							"+ prompt gate: timed retry skipped: the card moved past the gate park",
+						);
+						return;
+					}
+					// The retry is its own dispatch point: a credit stop that landed during
+					// the wait parks here instead of re-queueing (docs/specs/hosted-mode.md
+					// section 5).
+					if (await creditBlockedRun(store, id, `${store.name}/${id}`, log))
+						return;
+					let resumed = false;
+					await store.transaction(async () => {
+						// Single-flight: the writer that still sees the park moves the card;
+						// a reply that landed meanwhile wins and the timer skips.
+						if (!(await stillParked())) return;
+						await store.updateTask(id, {
+							state: "queued",
+							needsReason: null,
+							asked: null,
+							queuedAt: Date.now(),
+						});
+						resumed = true;
+					});
+					if (!resumed) {
+						await log(
+							"+ prompt gate: timed retry skipped: the card moved past the gate park",
+						);
+						return;
+					}
+					await log(
+						"+ prompt gate: capacity wait elapsed; the gate check re-queues",
+					);
+					await schedule();
+				} catch (e) {
+					await log(`! prompt gate: timed retry re-queue failed: ${errmsg(e)}`);
+				}
+			})();
+		}, delayMs);
 	}
 
 	/** Fixes the session name before the run: the fixed name of a release-review, review or

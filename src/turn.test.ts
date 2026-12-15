@@ -40143,6 +40143,249 @@ describe("prompt gate", () => {
 		expect(after.gate?.parked).toBe(true);
 	});
 
+	test("a capacity stop with a provider delay parks, then the timed retry re-runs the gate with the same input", async () => {
+		let calls = 0;
+		const inputs: Array<{ prompt: string; userMessages: string | null }> = [];
+		const timers: Array<{ fn: () => void; ms: number }> = [];
+		const fail =
+			'gateway status 502: {"error":{"code":"turn_rate_limit_exceeded","retry_after_ms":47000}}';
+		const { store, loop } = await setup({
+			gateCheck: async (o) => {
+				calls += 1;
+				inputs.push({ prompt: o.prompt, userMessages: o.userMessages });
+				if (calls <= 2) throw new Error(fail);
+				return clearCheck();
+			},
+			gateRetrySchedule: (fn, ms) => {
+				timers.push({ fn, ms });
+			},
+		});
+		const task = await store.createTask("capacity gate");
+
+		await loop.runTurn(store.name, task.id);
+
+		expect(calls).toBe(2);
+		expect(timers).toHaveLength(1);
+		expect(timers[0]!.ms).toBe(47000);
+		const parked = (await store.getTask(task.id))!;
+		expect(parked.state).toBe("needs_you");
+		expect(parked.needsReason).toBe(
+			`Prompt gate: ${fail} — timed retry 1 of 3 scheduled in 47000 ms`,
+		);
+		expect(parked.gate?.retries).toBe(1);
+		expect(parked.gate?.parked).toBe(true);
+		expect(parked.gate?.sig).toBe("error");
+		// No model call starts before the deadline.
+		expect(calls).toBe(2);
+		timers[0]!.fn();
+		await eventually(() => calls === 3);
+		await settled(store, task.id);
+		const after = (await store.getTask(task.id))!;
+		expect(calls).toBe(3);
+		expect(after.gate?.parked).toBe(false);
+		expect(after.gate?.hash).not.toBeNull();
+		// Exactly one eligible check started, with the same queued input.
+		expect(inputs[2]).toEqual(inputs[0]);
+		expect(after.pendingPrompt).toBe(parked.pendingPrompt);
+	});
+
+	test("an operator reply that lands mid-wait owns the resume; the timer adds no second dispatch", async () => {
+		let calls = 0;
+		const timers: Array<{ fn: () => void; ms: number }> = [];
+		const { store, loop } = await setup({
+			gateCheck: async () => {
+				calls += 1;
+				if (calls <= 2)
+					throw new Error(
+						'gateway status 502: {"error":{"retry_after_ms":3000}}',
+					);
+				return clearCheck();
+			},
+			gateRetrySchedule: (fn, ms) => timers.push({ fn, ms }),
+		});
+		const task = await store.createTask("raced gate");
+		await loop.runTurn(store.name, task.id);
+		expect(calls).toBe(2);
+		expect(timers).toHaveLength(1);
+		const parked = (await store.getTask(task.id))!;
+		// The reply lands mid-wait; its queued write dispatches the one resume.
+		await store.updateTask(task.id, replyPatch(parked, "try this instead"));
+		await eventually(() => calls === 3);
+		await settled(store, task.id);
+		// The late timer finds the card past the gate park: the skip runs, and the
+		// reply's resume stays the only dispatch.
+		timers[0]!.fn();
+		await flushPromises();
+		const after = (await store.getTask(task.id))!;
+		expect(calls).toBe(3);
+		expect(after.gate?.parked).toBe(false);
+		expect(await logText(store, task.id)).toContain("timed retry skipped");
+	});
+
+	test("a cancelled card gets no timed retry", async () => {
+		let calls = 0;
+		const timers: Array<{ fn: () => void; ms: number }> = [];
+		const { store, loop } = await setup({
+			gateCheck: async () => {
+				calls += 1;
+				throw new Error(
+					'gateway status 502: {"error":{"retry_after_ms":3000}}',
+				);
+			},
+			gateRetrySchedule: (fn, ms) => timers.push({ fn, ms }),
+		});
+		const task = await store.createTask("cancelled gate");
+		await loop.runTurn(store.name, task.id);
+		expect(calls).toBe(2);
+		expect(timers).toHaveLength(1);
+		await store.updateTask(task.id, { cancelledAt: Date.now() });
+		timers[0]!.fn();
+		await flushPromises();
+		const after = (await store.getTask(task.id))!;
+		expect(after.cancelledAt).not.toBeNull();
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("timed retry 1 of 3");
+		expect(calls).toBe(2);
+	});
+
+	test("an edit during the wait makes the resumed gate judge the current queued text", async () => {
+		let calls = 0;
+		const inputs: Array<{ prompt: string; userMessages: string | null }> = [];
+		const timers: Array<{ fn: () => void; ms: number }> = [];
+		const { store, loop } = await setup({
+			gateCheck: async (o) => {
+				calls += 1;
+				inputs.push({ prompt: o.prompt, userMessages: o.userMessages });
+				if (calls <= 2)
+					throw new Error(
+						'gateway status 502: {"error":{"retry_after_ms":3000}}',
+					);
+				return clearCheck();
+			},
+			gateRetrySchedule: (fn, ms) => timers.push({ fn, ms }),
+		});
+		const task = await store.createTask("edited gate");
+		await loop.runTurn(store.name, task.id);
+		expect(calls).toBe(2);
+		// The edit route's patch: state stays needs_you, only the words change.
+		await store.updateTask(task.id, {
+			pendingPrompt: "switch to postgres",
+			pendingBy: "user",
+			pendingFeedback: false,
+		});
+		timers[0]!.fn();
+		await eventually(() => calls === 3);
+		await settled(store, task.id);
+		const after = (await store.getTask(task.id))!;
+		expect(calls).toBe(3);
+		expect(after.gate?.parked).toBe(false);
+		// The stale input never dispatched: the resumed gate read the edited text.
+		expect(inputs[2]!.userMessages).toContain("switch to postgres");
+		expect(inputs[2]).not.toEqual(inputs[0]);
+	});
+
+	test("a capacity error with no parseable delay parks terminally with no timer", async () => {
+		let calls = 0;
+		const timers: Array<{ fn: () => void; ms: number }> = [];
+		const fail =
+			'gateway status 502: {"error":{"code":"turn_rate_limit_exceeded"}}';
+		const { store, loop } = await setup({
+			gateCheck: async () => {
+				calls += 1;
+				throw new Error(fail);
+			},
+			gateRetrySchedule: (fn, ms) => timers.push({ fn, ms }),
+		});
+		const task = await store.createTask("opaque gate");
+		await loop.runTurn(store.name, task.id);
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe(`Prompt gate: ${fail}`);
+		expect(after.gate?.retries).toBeUndefined();
+		expect(timers).toHaveLength(0);
+		expect(calls).toBe(2);
+	});
+
+	test("a stated delay above the cap parks terminally; a delay at the cap schedules", async () => {
+		const cap = (delay: number) =>
+			`gateway status 502: {"error":{"retry_after_ms":${delay}}}`;
+		const timers: Array<{ fn: () => void; ms: number }> = [];
+		const { store, loop } = await setup({
+			gateCheck: async () => {
+				throw new Error(cap(130000));
+			},
+			gateRetrySchedule: (fn, ms) => timers.push({ fn, ms }),
+		});
+		const task = await store.createTask("long wait gate");
+		await loop.runTurn(store.name, task.id);
+		expect((await store.getTask(task.id))!.needsReason).toBe(
+			`Prompt gate: ${cap(130000)}`,
+		);
+		expect((await store.getTask(task.id))!.gate?.retries).toBeUndefined();
+		expect(timers).toHaveLength(0);
+
+		const timers2: Array<{ fn: () => void; ms: number }> = [];
+		const { store: store2, loop: loop2 } = await setup({
+			gateCheck: async () => {
+				throw new Error(cap(120000));
+			},
+			gateRetrySchedule: (fn, ms) => timers2.push({ fn, ms }),
+		});
+		const task2 = await store2.createTask("boundary gate");
+		await loop2.runTurn(store2.name, task2.id);
+		expect((await store2.getTask(task2.id))!.needsReason).toContain(
+			"timed retry 1 of 3 scheduled in 120000 ms",
+		);
+		expect(timers2).toHaveLength(1);
+		expect(timers2[0]!.ms).toBe(120000);
+	});
+
+	test("a second transient failure schedules a second retry; past the bound the park is terminal", async () => {
+		let calls = 0;
+		const timers: Array<{ fn: () => void; ms: number }> = [];
+		const { store, loop } = await setup({
+			gateCheck: async () => {
+				calls += 1;
+				throw new Error(
+					'gateway status 502: {"error":{"retry_after_ms":3000}}',
+				);
+			},
+			gateRetrySchedule: (fn, ms) => timers.push({ fn, ms }),
+		});
+		const task = await store.createTask("persistent gate");
+
+		await loop.runTurn(store.name, task.id);
+		expect((await store.getTask(task.id))!.gate?.retries).toBe(1);
+		expect(timers).toHaveLength(1);
+
+		timers[0]!.fn();
+		await eventually(() => calls === 4);
+		await settled(store, task.id);
+		const second = (await store.getTask(task.id))!;
+		expect(second.gate?.retries).toBe(2);
+		expect(second.needsReason).toContain(
+			"timed retry 2 of 3 scheduled in 3000 ms",
+		);
+		expect(timers).toHaveLength(2);
+
+		timers[1]!.fn();
+		await eventually(() => calls === 6);
+		await settled(store, task.id);
+		const third = (await store.getTask(task.id))!;
+		expect(third.gate?.retries).toBe(3);
+		expect(timers).toHaveLength(3);
+
+		// The bound is finite: the fourth park is terminal, no fourth timer arms.
+		timers[2]!.fn();
+		await eventually(() => calls === 8);
+		await settled(store, task.id);
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.gate?.retries).toBe(3);
+		expect(after.needsReason).not.toContain("timed retry");
+		expect(timers).toHaveLength(3);
+	});
+
 	test("two identical question parks carry the Start-anyway question on the second", async () => {
 		let calls = 0;
 		const { store, loop } = await setup({

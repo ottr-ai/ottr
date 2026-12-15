@@ -2,6 +2,7 @@
 
 import { childDatabaseEnv } from "./childEnv.ts";
 import { githubHost } from "./githubHost.ts";
+import { bounded, type RetryWait } from "./githubRetry.ts";
 import { boardOmpEnv } from "./login.ts";
 import { modelFallbacks } from "./models.ts";
 import type {
@@ -325,6 +326,50 @@ export const defaultSpawn: SpawnFn = async (argv, o) => {
 	return { code: await proc.exited, stdout, stderr };
 };
 
+/** A gateway failure with its typed parts (OTTR-1454): `status` is the gateway's HTTP
+ * status when the failure is a status line, else null; `body` is the provider text the
+ * message carries. The message stays the historical text every catch site matches. */
+export class GatewayError extends Error {
+	readonly status: number | null;
+	readonly body: string;
+	constructor(message: string, status: number | null, body: string) {
+		super(message);
+		this.name = "GatewayError";
+		this.status = status;
+		this.body = body;
+	}
+}
+
+/** The provider-stated wait a transient capacity failure asks for (OTTR-1454), or null:
+ * non-null only when the failure is a provider error (a 429 or 5xx status, or
+ * rate-limit/capacity wording — the class `runGatewayWithFallbacks` falls back over,
+ * and `turn_rate_limit_exceeded` matches through its `rate_limit` part) and its text
+ * names a parseable retry wait. `retry-after-ms` counts milliseconds and a bare
+ * `retry-after` field counts seconds (the conventions of `runner.rateLimitWaitMs` and
+ * `githubRetry.parseRetryWait`); a unitless prose number after "retry after" counts as
+ * milliseconds. A wait above `capMs` is `{ stop: true }`, never a wait. */
+export function capacityRetryWait(err: unknown, capMs: number): RetryWait {
+	if (!isProviderError(err)) return null;
+	const text = err instanceof Error ? err.message : String(err);
+	const ms = /retry[-_ ]?after[-_ ]?ms["']?\s*[:=]\s*"?(\d+)/i.exec(text);
+	if (ms !== null) return bounded(Number(ms[1]), capMs);
+	const secs = /retry[-_ ]?after(?![-_ ]?ms)["']?\s*[:=]\s*"?(\d+)/i.exec(text);
+	if (secs !== null) return bounded(Number(secs[1]) * 1000, capMs);
+	const prose =
+		/retry(?:ing)? after (\d+)\s*(milliseconds|ms|seconds|secs|s)?\b/i.exec(
+			text,
+		);
+	if (prose !== null) {
+		const n = Number(prose[1]);
+		const unit = (prose[2] ?? "").toLowerCase();
+		return bounded(
+			unit === "" || unit === "ms" || unit === "milliseconds" ? n : n * 1000,
+			capMs,
+		);
+	}
+	return null;
+}
+
 /** One JSON-line request over `omp auth-gateway stdio`; returns the assistant message content. `model` is an omp role selector. */
 export async function runGateway(
 	messages: Array<{ role: "system" | "user"; content: string }>,
@@ -347,26 +392,34 @@ export async function runGateway(
 		timeoutMs,
 	});
 	if (result.code !== 0) {
-		throw new Error(
+		throw new GatewayError(
 			`gateway exited with code ${result.code}: ${result.stderr.slice(-500)}`,
+			null,
+			result.stderr.slice(-500),
 		);
 	}
 	const lines = result.stdout.split("\n").filter((l) => l.trim());
 	if (lines.length === 0) {
-		throw new Error(`gateway produced no output: ${result.stderr.slice(-500)}`);
+		throw new GatewayError(
+			`gateway produced no output: ${result.stderr.slice(-500)}`,
+			null,
+			result.stderr.slice(-500),
+		);
 	}
 	const isObj = (v: unknown): v is Record<string, unknown> =>
 		typeof v === "object" && v !== null;
 	const parsed: unknown[] = lines.map((l) => JSON.parse(l));
 	if (!parsed.some((p) => isObj(p) && p.ready === true)) {
-		throw new Error("gateway did not report ready");
+		throw new GatewayError("gateway did not report ready", null, "");
 	}
 	const resp = parsed.find(
 		(p) => isObj(p) && p.id === 1 && typeof p.status === "number",
 	) as Record<string, unknown> | undefined;
 	if (!resp) {
-		throw new Error(
+		throw new GatewayError(
 			`gateway produced no response line: ${result.stdout.slice(-500)}`,
+			null,
+			result.stdout.slice(-500),
 		);
 	}
 	const status = resp.status;
@@ -375,8 +428,12 @@ export async function runGateway(
 			isObj(resp.body) && isObj(resp.body.error)
 				? resp.body.error.message
 				: undefined;
-		throw new Error(
-			`gateway status ${status}: ${typeof body === "string" ? body : JSON.stringify(resp.body)}`,
+		const bodyText =
+			typeof body === "string" ? body : JSON.stringify(resp.body);
+		throw new GatewayError(
+			`gateway status ${status}: ${bodyText}`,
+			typeof status === "number" ? status : null,
+			bodyText,
 		);
 	}
 	let content: unknown;
@@ -391,7 +448,7 @@ export async function runGateway(
 		}
 	}
 	if (typeof content !== "string") {
-		throw new Error("gateway response has no message content");
+		throw new GatewayError("gateway response has no message content", null, "");
 	}
 	return content;
 }
