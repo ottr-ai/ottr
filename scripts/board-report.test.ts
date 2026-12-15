@@ -7,6 +7,7 @@ import {
 	type Card,
 	type CardRef,
 	type Facts,
+	GATE_WAIT_BOUND_MS,
 	type GateSlotHolder,
 	type GateSlotQueueRow,
 	type GateSlotView,
@@ -16,6 +17,7 @@ import {
 	SCHEDULER_CANDIDATES,
 	verdict,
 } from "../.agents/skills/check-ottr-board/scripts/board-report.ts";
+import { GATE_WAIT_BOUND_MS as SERVER_GATE_WAIT_BOUND_MS } from "../src/gateSlot.ts";
 import { describeFinding } from "../src/mainCheckout.ts";
 
 const F: Facts = {
@@ -432,13 +434,35 @@ describe("verdict gate-slot wait", () => {
 		);
 	});
 
-	test("the wait names the holder at the exact budget boundary too", () => {
-		const v = verdict(gateCard({}), {
+	test("a wait in the loop's last step, past the 40-minute budget, still waits", () => {
+		// The last request runs one 240 s step past the budget: still the live loop.
+		const v = verdict(gateCard({ runStartedAt: F.now - 50 * 60_000 }), {
 			...quiet,
-			gate: gateView({ queue: [pollRow({ requestedAt: F.now - 2400_000 })] }),
+			gate: gateView({
+				queue: [pollRow({ requestedAt: F.now - 43 * 60_000 })],
+			}),
 		});
 		expect(v.verdict).toBe("waits");
-		expect(v.note).toContain("waited 40m of 40m budget");
+		expect(v.note).toContain("waited 43m of 40m budget");
+	});
+
+	test("a wait at the bound (budget plus one step) is expired; one millisecond younger still waits", () => {
+		const started = F.now - 50 * 60_000;
+		const at = verdict(gateCard({ runStartedAt: started }), {
+			...quiet,
+			gate: gateView({
+				queue: [pollRow({ requestedAt: F.now - 44 * 60_000 })],
+			}),
+		});
+		expect(at.verdict).toBe("stuck");
+		expect(at.note).toBe("log idle 30 min");
+		const inside = verdict(gateCard({ runStartedAt: started }), {
+			...quiet,
+			gate: gateView({
+				queue: [pollRow({ requestedAt: F.now - 44 * 60_000 + 1 })],
+			}),
+		});
+		expect(inside.verdict).toBe("waits");
 	});
 
 	test("a free slot with a current-turn poll row still waits", () => {
@@ -452,12 +476,13 @@ describe("verdict gate-slot wait", () => {
 	});
 
 	test("an old-turn reservation keeps the card stuck", () => {
-		// The row predates the current turn (requestedAt < runStartedAt): the
-		// turn proof fails, and the budget would allow the excuse on its own.
+		// The row names an older turn and predates the current one (requestedAt <
+		// runStartedAt). The bound alone would allow the excuse: only the turn proof
+		// rejects it.
 		const v = verdict(gateCard({ runStartedAt: F.now - 30 * 60_000 }), {
 			...quiet,
 			gate: gateView({
-				queue: [pollRow({ requestedAt: F.now - 35 * 60_000 })],
+				queue: [pollRow({ turn: 1630, requestedAt: F.now - 35 * 60_000 })],
 			}),
 		});
 		expect(v.verdict).toBe("stuck");
@@ -488,8 +513,10 @@ describe("verdict gate-slot wait", () => {
 		expect(v.note).toBe("log idle 30 min");
 	});
 
-	test("a wait past the 40-minute budget keeps the card stuck", () => {
-		const v = verdict(gateCard({}), {
+	test("a wait past the bound keeps the card stuck", () => {
+		// The turn started before the row, so the turn proof passes: only the
+		// bound rejects this row.
+		const v = verdict(gateCard({ runStartedAt: F.now - 60 * 60_000 }), {
 			...quiet,
 			gate: gateView({
 				queue: [pollRow({ requestedAt: F.now - 45 * 60_000 })],
@@ -499,33 +526,58 @@ describe("verdict gate-slot wait", () => {
 		expect(v.note).toBe("log idle 30 min");
 	});
 
+	test("a queue-mode row (the turn spent its budget) keeps the card stuck", () => {
+		const v = verdict(gateCard({}), {
+			...quiet,
+			gate: gateView({ queue: [pollRow({ mode: "queue" })] }),
+		});
+		expect(v.verdict).toBe("stuck");
+		expect(v.note).toBe("log idle 30 min");
+	});
+
 	test("a granted slot with no new output stays stuck; a past queue row must not hide the stall", () => {
+		// The poll row alone would excuse the wait: only the holder check rejects it.
 		const v = verdict(gateCard({}), {
 			...quiet,
 			gate: gateView({
-				holder: holder({ project: "p", task: "T-1", class: "suite" }),
+				holder: holder({
+					project: "p",
+					task: "T-1",
+					turn: 1638,
+					class: "suite",
+				}),
 				queue: [pollRow({})],
 			}),
 		});
 		expect(v.verdict).toBe("stuck");
 		expect(v.note).toBe(
-			"log idle 30 min; the turn holds the gate slot (class suite)",
+			"log idle 30 min; the card holds the gate slot (turn 1638, class suite)",
 		);
 	});
 
 	test("a missing or malformed reservation timestamp proves nothing", () => {
-		const missing = verdict(gateCard({}), {
-			...quiet,
-			gate: gateView({ queue: [pollRow({ requestedAt: undefined })] }),
-		});
-		expect(missing.verdict).toBe("stuck");
-		const malformed = verdict(gateCard({}), {
-			...quiet,
-			gate: gateView({
-				queue: [pollRow({ requestedAt: Number.NaN })],
-			}),
-		});
-		expect(malformed.verdict).toBe("stuck");
+		// Each row is otherwise valid: only its timestamp rejects it. The future
+		// stamp is the unbounded-excuse case, a negative wait inside every bound.
+		const bad: unknown[] = [
+			undefined,
+			null,
+			Number.NaN,
+			Number.POSITIVE_INFINITY,
+			String(F.now - 30 * 60_000),
+			F.now + 60 * 60_000,
+		];
+		for (const requestedAt of bad) {
+			const v = verdict(gateCard({}), {
+				...quiet,
+				gate: gateView({
+					queue: [pollRow({ requestedAt: requestedAt as number })],
+				}),
+			});
+			expect({ requestedAt, verdict: v.verdict }).toEqual({
+				requestedAt,
+				verdict: "stuck",
+			});
+		}
 	});
 
 	test("a preparing card carries no runStartedAt and stays stuck", () => {
@@ -535,6 +587,14 @@ describe("verdict gate-slot wait", () => {
 		});
 		expect(v.verdict).toBe("stuck");
 		expect(v.note).toBe("log idle 30 min");
+	});
+});
+
+describe("gate wait bound", () => {
+	test("the report's bound equals the stale pass's bound in src/gateSlot.ts", () => {
+		// One wait, one definition: the supervisor's stale pass and this report must
+		// call the same wait live, so a change to either bound fails here.
+		expect(GATE_WAIT_BOUND_MS).toBe(SERVER_GATE_WAIT_BOUND_MS);
 	});
 });
 
@@ -1172,22 +1232,122 @@ describe("report", () => {
 		}
 	});
 
-	test("an injected gate view flows into the verdicts and a malformed one renders anyway", async () => {
-		// The report reads the log ages from /data (root-owned here), so the
-		// quiet-log path runs only through verdict() above; this pins the seam:
-		// the injected view reaches the verdicts and a shape-broken one
-		// normalizes to no view instead of a crash.
-		const good = await report(s, F.now, gateView({}));
-		const malformed = await report(s, F.now, {
+	test("a quiet running card with a live gate wait reads waits through report()", async () => {
+		// report() reads the card log from /data (root-owned here), so the log reader
+		// is injected: the card's log is quiet for 30 minutes, its turn began 40
+		// minutes ago, and its poll row was requested 30 minutes ago.
+		const state: BoardState = {
+			tasks: [card({ id: "T-4", runStartedAt: F.now - 40 * 60_000 })],
+			allCards: [],
+			projects: [],
+			maxTotal: null,
+			drainUntil: null,
+		};
+		const quietLog = (): number => 30 * 60;
+		const row = "| p/T-4 T | in_progress/running |";
+		const view = gateView({ queue: [pollRow({ task: "T-4" })] });
+		expect(await report(state, F.now, view, quietLog)).toContain(
+			`${row} waits | gate slot wait (class suite): held by velvarr/VELV-362 turn 1634 (class mutation); waited 30m of 40m budget |  |`,
+		);
+		// Without a readable view the same quiet card stays stuck: the view alone
+		// excuses it. A shape-broken view reads as no view instead of a crash.
+		const broken = {
 			holder: null,
 			queue: "garbage",
-		} as unknown as GateSlotView);
-		expect(good).toContain(
-			"| p/T-4 T | in_progress/running | OK | no log yet |",
+		} as unknown as GateSlotView;
+		for (const gate of [null, undefined, broken]) {
+			expect(await report(state, F.now, gate, quietLog)).toContain(
+				`${row} stuck | log idle 30 min |  |`,
+			);
+		}
+	});
+});
+
+describe("main against a stub board", () => {
+	const script = new URL(
+		"../.agents/skills/check-ottr-board/scripts/board-report.ts",
+		import.meta.url,
+	).pathname;
+	const emptyState: BoardState = {
+		tasks: [],
+		allCards: [],
+		projects: [],
+		maxTotal: null,
+		drainUntil: null,
+	};
+
+	/** Runs the script as a child process against a stub board on a free local
+	 * port. The stub records every request line the child sends. */
+	async function runAgainstStub(gateAnswer: () => Response) {
+		const seen: string[] = [];
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(req) {
+				seen.push(`${req.method} ${req.url}`);
+				const path = new URL(req.url).pathname;
+				if (path === "/api/state") return Response.json(emptyState);
+				if (path === "/api/gate-slot") return gateAnswer();
+				return new Response("unexpected", { status: 404 });
+			},
+		});
+		try {
+			const child = Bun.spawn([process.execPath, script], {
+				env: { ...process.env, PORT: String(server.port) },
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [stdout, stderr, code] = await Promise.all([
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+				child.exited,
+			]);
+			return {
+				seen,
+				stdout,
+				stderr,
+				code,
+				base: `http://127.0.0.1:${server.port}`,
+			};
+		} finally {
+			server.stop(true);
+		}
+	}
+
+	test("main sends exactly GET /api/state then GET /api/gate-slot and prints the report", async () => {
+		// The stub's gate answer copies GateSlotView, the envelope that
+		// GET /api/gate-slot returns (handleGETGateSlot in src/app.ts).
+		const r = await runAgainstStub(() => Response.json(gateView({})));
+		expect(r.code).toBe(0);
+		expect(r.seen).toEqual([
+			`GET ${r.base}/api/state`,
+			`GET ${r.base}/api/gate-slot`,
+		]);
+		expect(r.stdout).toMatch(
+			/^Board at \S+: 0 open, 0 running, maxTotal null, drain none\.$/m,
 		);
-		expect(malformed).toContain(
-			"| p/T-4 T | in_progress/running | OK | no log yet |",
-		);
-		expect(good).toBe(await report(s, F.now, null));
+		expect(r.stderr).not.toContain("gate-slot view is unreadable");
+	});
+
+	test("an unreadable gate view warns on stderr and the report still prints", async () => {
+		const answers: [string, () => Response, string][] = [
+			[
+				"401 from the admin wall",
+				() => Response.json({ error: "unauthorized" }, { status: 401 }),
+				"(Error: answered 401)",
+			],
+			[
+				"a body that is not JSON",
+				() => new Response("<html>", { status: 200 }),
+				"WARNING: the gate-slot view is unreadable (",
+			],
+		];
+		for (const [why, answer, warning] of answers) {
+			const r = await runAgainstStub(answer);
+			expect({ why, code: r.code }).toEqual({ why, code: 0 });
+			expect(r.stderr).toContain("WARNING: the gate-slot view is unreadable (");
+			expect(r.stderr).toContain(warning);
+			expect(r.stdout).toContain("0 open, 0 running");
+		}
 	});
 });

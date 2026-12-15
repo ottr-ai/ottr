@@ -165,10 +165,17 @@ export type Facts = {
 };
 
 const IDLE_LIMIT_S = 20 * 60; // skill step 3: a run is stuck when its log does not grow for 20 minutes
-// gateSlotAcquireArgs' default budgetSeconds (extension/tracker.ts): the acquire
-// loop's total wait budget; its waitSeconds bounds one request only. A quiet
-// wait past this bound is beyond what the report can prove, so it stays stuck.
-const GATE_BUDGET_S = 2400;
+// The gate-slot acquire loop's bounds (extension/tracker.ts, gateSlotAcquireArgs and
+// gateSlotAcquire): the default budgetSeconds (2400 s) is the total wait budget, and
+// each request long-polls at most one step (waitSeconds, capped at 240 s). A queued
+// answer costs its whole step against the budget and the loop stops once the spent
+// steps reach it, so the last request can run one step past the budget. A quiet wait
+// at or past budget + step is beyond what the report can prove, so it stays stuck.
+const GATE_BUDGET_MS = 2_400_000;
+const GATE_STEP_MS = 240_000;
+/** The longest live acquire wait the report excuses. It mirrors GATE_WAIT_BOUND_MS in
+ * src/gateSlot.ts, the stale-turn pass's bound for the same wait; a test pins both. */
+export const GATE_WAIT_BOUND_MS = GATE_BUDGET_MS + GATE_STEP_MS;
 const APPROVAL = [
 	/^Update card:/,
 	/^Fork-research-born task:/,
@@ -258,32 +265,41 @@ function needsYouVerdict(c: Card, r: string): Verdict {
 	};
 }
 
-/** True when r is a poll reservation of card c's CURRENT turn whose wait still
- * sits inside the acquire loop's total budget. The proof:
- * - the row's oldest request happened after the current turn started
- *   (runStartedAt), so the store wrote the row during this turn; turn ids are
- *   per-task autoincrements and the store's upsert moves a row's turn only
- *   forward, so the row's turn then names this turn;
- * - requestedAt is the wait's start, so now - requestedAt bounds the loop's
- *   elapsed budget (gateSlotAcquireArgs' default budgetSeconds, 2400 s); past
- *   it the loop has ended and the quiet log needs another cause.
- * A missing runStartedAt (a preparing card, an older server) or a missing or
- * malformed requestedAt proves nothing and returns false: the verdict stays
- * stuck. */
-function liveGateWait(c: Card, r: GateSlotQueueRow, now: number): boolean {
-	if (typeof r.requestedAt !== "number" || !Number.isFinite(r.requestedAt))
-		return false;
-	if (typeof c.runStartedAt !== "number" || !Number.isFinite(c.runStartedAt))
-		return false;
-	if (r.requestedAt < c.runStartedAt) return false;
-	return now - r.requestedAt <= GATE_BUDGET_S * 1000;
+/** The waited time in ms when row r proves card c is in a live, bounded gate-slot
+ * acquire wait, else null. The row must be a poll reservation of c's CURRENT turn
+ * requested inside the acquire bound. The proof reads board-owned facts only:
+ * - the wire card carries no turn id, so the turn is proved by time: requestedAt is
+ *   the row's first request (the store keeps the oldest value across re-requests),
+ *   and a first request at or after runStartedAt (the live turn's start on
+ *   GET /api/state) was written by the live turn. The acquire route refuses a stale
+ *   turn's request and the store moves a row's turn only forward, so the row then
+ *   names this turn;
+ * - requestedAt is the wait's start: a wait younger than GATE_WAIT_BOUND_MS is inside
+ *   the loop's budget plus its last step; at or past it the loop has ended and the
+ *   quiet log needs another cause.
+ * Anything the state cannot prove gives null and the verdict stays stuck: a missing or
+ * non-finite stamp, a preparing card (no runStartedAt), a row older than the turn, and
+ * a stamp in the future (its negative wait would pass every upper bound). */
+function liveGateWaitMs(
+	c: Card,
+	r: GateSlotQueueRow,
+	now: number,
+): number | null {
+	const { requestedAt } = r;
+	const started = c.runStartedAt;
+	if (typeof requestedAt !== "number" || !Number.isFinite(requestedAt))
+		return null;
+	if (typeof started !== "number" || !Number.isFinite(started)) return null;
+	if (requestedAt < started) return null;
+	const waitedMs = now - requestedAt;
+	return waitedMs >= 0 && waitedMs < GATE_WAIT_BOUND_MS ? waitedMs : null;
 }
 
 /** The running/preparing branch: stuck when the log is idle past the limit.
  * One exception: when the gate view holds a poll reservation of this card's
- * current turn and the wait sits inside the acquire budget, the verdict is a
- * bounded wait that names the live holder. A granted slot never excuses the
- * quiet log: a past queue row must not hide that stall. */
+ * current turn inside the acquire bound, the verdict is a bounded wait that names
+ * the live holder. A granted slot never excuses the quiet log: a past queue row
+ * must not hide that stall. */
 function runningVerdict(c: Card, f: Facts): Verdict {
 	const a = f.logAgeS;
 	if (a === null || a <= IDLE_LIMIT_S)
@@ -292,33 +308,25 @@ function runningVerdict(c: Card, f: Facts): Verdict {
 			note: a === null ? "no log yet" : `log ${a}s old`,
 		};
 	const idleNote = `log idle ${Math.round(a / 60)} min`;
-	const h = f.gate?.holder;
-	if (
-		h !== null &&
-		h !== undefined &&
-		h.project === c.project &&
-		h.task === c.id
-	)
+	const h = f.gate?.holder ?? null;
+	if (h !== null && h.project === c.project && h.task === c.id)
 		return {
 			verdict: "stuck",
-			note: `${idleNote}; the turn holds the gate slot (class ${h.class})`,
+			note: `${idleNote}; the card holds the gate slot (turn ${h.turn}, class ${h.class})`,
 		};
 	const row = f.gate?.queue.find(
-		(r) =>
-			r.mode === "poll" &&
-			r.project === c.project &&
-			r.task === c.id &&
-			liveGateWait(c, r, f.now),
+		(r) => r.mode === "poll" && r.project === c.project && r.task === c.id,
 	);
-	if (row === undefined) return { verdict: "stuck", note: idleNote };
-	const waitedS = Math.max(0, f.now - (row.requestedAt ?? 0));
+	const waitedMs = row === undefined ? null : liveGateWaitMs(c, row, f.now);
+	if (row === undefined || waitedMs === null)
+		return { verdict: "stuck", note: idleNote };
 	const holderPart =
-		h === null || h === undefined
+		h === null
 			? "slot free"
 			: `held by ${h.project}/${h.task} turn ${h.turn} (class ${h.class})`;
 	return {
 		verdict: "waits",
-		note: `gate slot wait (class ${row.class}): ${holderPart}; waited ${Math.round(waitedS / 60_000)}m of ${Math.round(GATE_BUDGET_S / 60)}m budget`,
+		note: `gate slot wait (class ${row.class}): ${holderPart}; waited ${Math.round(waitedMs / 60_000)}m of ${GATE_BUDGET_MS / 60_000}m budget`,
 	};
 }
 
@@ -761,17 +769,18 @@ function hostFaultsSection(faults: HostFault[] | undefined): string[] {
 	return out;
 }
 
+/** `gate` is the GET /api/gate-slot answer and `logAge` the card-log reader; both are
+ * injection seams for tests, and a plain run passes the real fetch's answer and
+ * leaves the reader at its default. */
 export async function report(
 	s: BoardState,
 	now: number,
 	gate?: GateSlotView | null,
+	logAge: (c: Card, now: number) => number | null = logAgeSeconds,
 ): Promise<string> {
 	// One unreadable or shape-broken gate view reads as no view: the verdicts
-	// then keep the stuck rule, because liveGateWait proves nothing without it.
-	const gateView =
-		gate !== null && gate !== undefined && Array.isArray(gate.queue)
-			? gate
-			: null;
+	// then keep the stuck rule, because liveGateWaitMs proves nothing without it.
+	const gateView = Array.isArray(gate?.queue) ? gate : null;
 	const open = s.tasks.filter(
 		(t) =>
 			t.cancelledAt === null && t.stage !== "done" && t.stage !== "backlog",
@@ -862,7 +871,7 @@ export async function report(
 					: null;
 			const v = verdict(c, {
 				now,
-				logAgeS: logAgeSeconds(c, now),
+				logAgeS: logAge(c, now),
 				hold,
 				leadHold: leadHoldFor(c, leadHoldOf),
 				mainHold: mainHoldOf.get(c.project) ?? null,
