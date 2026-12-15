@@ -2271,6 +2271,10 @@ type TurnSettle = {
 	pushError: string | null;
 	pushRejected: boolean;
 	pushOutput: string | null;
+	/** OTTR-1453: the board's own fast-forward refused the integration head (the
+	 * ffRefused fact serverFastForward sets at its merge-base reads). The requeue
+	 * decision reads this fact, never the error string. */
+	pushFfRefused: boolean;
 	recheckError: string | null;
 	holdHead: string | null;
 	holdMismatch: string | null;
@@ -8815,6 +8819,7 @@ export function createTurnLoop(
 			pushError: null,
 			pushRejected: false,
 			pushOutput: null,
+			pushFfRefused: false,
 			recheckError: null,
 			holdHead: null,
 			holdMismatch: null,
@@ -10897,11 +10902,19 @@ export function createTurnLoop(
 	 * failure points at (a missing App installation, a token scope) stays visible (OTTR-465). */
 	async function logPushFailure(
 		st: TurnSettle,
-		p: { status: "failed" | "rejected"; error: string; output?: string },
+		p: {
+			status: "failed" | "rejected";
+			error: string;
+			output?: string;
+			ffRefused?: true;
+		},
 	): Promise<void> {
 		st.pushRejected = p.status === "rejected";
 		st.pushError = p.error;
 		st.pushOutput = p.output ?? null;
+		// OTTR-1453: the structured fact the board's own fast-forward set; a rejected
+		// push or a plain push failure clears it (the last push result wins).
+		st.pushFfRefused = p.status === "failed" && p.ffRefused === true;
 		await st.log(
 			`! server push of ${st.header.target} ${st.pushRejected ? "rejected" : "failed"}: ${p.error}`,
 		);
@@ -10927,6 +10940,9 @@ export function createTurnLoop(
 	): Promise<boolean> {
 		if (
 			st.pushRejected ||
+			// OTTR-1453: a refused fast-forward ran no push, so the "origin did not
+			// move" push retry cannot help; the origin-advance requeue decides below.
+			st.pushFfRefused ||
 			st.refused !== null ||
 			branch === null ||
 			attempt > 1
@@ -11461,6 +11477,18 @@ export function createTurnLoop(
 			retries < MERGE_PUSH_RETRIES
 		)
 			return await rebaseRecoveredPush(st, branch, retries, ruleHint, next);
+		// OTTR-1453: the board's own fast-forward refused the integration head (no
+		// push ran). When trusted Git facts prove the refusal is origin's advance
+		// onto a clean main, queue the bounded rebase turn; every absent proof keeps
+		// the park below.
+		if (
+			st.pushFfRefused &&
+			!st.pushRejected &&
+			st.holdTip === null &&
+			branch !== null &&
+			retries < MERGE_PUSH_RETRIES
+		)
+			return await requeueFfRefused(st, branch, retries, ruleHint);
 		return parkFailedPush(st, ruleHint);
 	}
 
@@ -11528,13 +11556,17 @@ export function createTurnLoop(
 	/** Queues the rebase recovery merge turn (OTTR-510). The gates can run minutes: re-fetch
 	 * so the prompt's "the server has fetched origin" stays true when the recovery turn
 	 * starts. Steering that landed mid-run rides the rebase turn, its authorship leading —
-	 * the same rule a hold park follows under queued user text. */
+	 * the same rule a hold park follows under queued user text. `recovery` carries the
+	 * fast-forward refusal's own wording (OTTR-1453); absent keeps the rejected-push texts. */
 	async function queueRebaseTurn(
 		st: TurnSettle,
 		branch: string,
 		retries: number,
 		ruleHint: string,
+		recovery?: { failPrefix: string; prompt: string; queuedLine: string },
 	): Promise<Next> {
+		const failPrefix =
+			recovery?.failPrefix ?? `Server push to origin failed: ${st.pushError}`;
 		const refetchError =
 			st.header.settings.originUrl === null
 				? "no pinned origin URL to fetch the moved tip from"
@@ -11547,15 +11579,17 @@ export function createTurnLoop(
 			return {
 				stage: "merging",
 				state: "needs_you",
-				needsReason: `Server push to origin failed: ${st.pushError}\norigin re-fetch before the recovery turn failed: ${refetchError}${ruleHint}`,
+				needsReason: `${failPrefix}\norigin re-fetch before the recovery turn failed: ${refetchError}${ruleHint}`,
 			};
 		}
-		const prompt = rebaseRetryPrompt({
-			branch,
-			cardBranch: st.task.branch ?? "your card branch",
-			attempt: retries + 1,
-			max: MERGE_PUSH_RETRIES,
-		});
+		const prompt =
+			recovery?.prompt ??
+			rebaseRetryPrompt({
+				branch,
+				cardBranch: st.task.branch ?? "your card branch",
+				attempt: retries + 1,
+				max: MERGE_PUSH_RETRIES,
+			});
 		const result = await st.store.transaction(async () => {
 			const current = await st.store.getTask(st.id);
 			if (
@@ -11582,7 +11616,8 @@ export function createTurnLoop(
 		await appendLog(
 			st.store,
 			st.id,
-			`server push rejected: origin moved, merge turn queued to rebase (retry ${retries + 1} of ${MERGE_PUSH_RETRIES})`,
+			recovery?.queuedLine ??
+				`server push rejected: origin moved, merge turn queued to rebase (retry ${retries + 1} of ${MERGE_PUSH_RETRIES})`,
 		);
 		return result;
 	}

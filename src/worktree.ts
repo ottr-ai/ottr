@@ -1985,7 +1985,10 @@ async function integrationHead(
 }
 
 /** integrationHead with the board's own git: the head the server's fast-forward would
- * land, so the merge hold can judge the proposed push set before the fast-forward runs. */
+ * land, so the merge hold can judge the proposed push set before the fast-forward runs.
+ * The task-branch fallback read fails safe (null) when the worktree path is gone: the
+ * spawn would otherwise throw and a hold-approved merge would park on ENOENT instead of
+ * letting the caller's main-checkout fallback resolve the head. */
 export async function integrationSha(
 	worktreePath: string,
 	taskBranch: string,
@@ -1994,8 +1997,8 @@ export async function integrationSha(
 		const r = await git(
 			["rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
 			cwd ?? worktreePath,
-		);
-		return r.code === 0 ? r.stdout.trim() : null;
+		).catch(() => null);
+		return r !== null && r.code === 0 ? r.stdout.trim() : null;
 	});
 }
 
@@ -2029,7 +2032,7 @@ async function serverFastForward(
 	opts: MergePushOptions = {},
 ): Promise<
 	| { status: "done"; output: string }
-	| { status: "failed"; error: string; output?: string }
+	| { status: "failed"; error: string; output?: string; ffRefused?: true }
 > {
 	const branch = target.startsWith("origin/")
 		? target.slice("origin/".length)
@@ -2081,6 +2084,7 @@ async function serverFastForward(
 	if (ffable.code !== 0)
 		return {
 			status: "failed",
+			ffRefused: true,
 			error: redactUrlCredentials(
 				`the target branch ${branch} cannot fast-forward to the integration head ${head}`,
 			),
@@ -2152,7 +2156,16 @@ export type MergePushOptions = { head?: string };
 type MergePushResult =
 	| { status: "skipped" }
 	| { status: "pushed"; output: string; tip?: string }
-	| { status: "failed"; error: string; output?: string }
+	| {
+			status: "failed";
+			error: string;
+			output?: string;
+			/** OTTR-1453: the board's own fast-forward refused the integration head
+			 * (its merge-base reads ran in the main checkout). A structured git fact,
+			 * so the merge settle can offer the origin-advance requeue without
+			 * parsing the error text. */
+			ffRefused?: true;
+	  }
 	| { status: "rejected"; error: string; output?: string };
 
 /** The bookkeeping a landed push runs: record the tip (R5-1) and track the branch on
