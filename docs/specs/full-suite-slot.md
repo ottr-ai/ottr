@@ -169,8 +169,11 @@ Release runs one transaction, then wakes:
   parks `needs_you` with a reason that never starts with the marker, so the
   hold stamp's plain-park branch clears a spent hold and the restart count
   starts fresh; the report's own text stays on the turn row. A genuine ask
-  (the ask tool ran) outranks the details form: askedRule parks on the
-  question. The question form IS the marker and outranks an ask, as before.
+  (the ask tool ran) and a non-marker question in the report's `question`
+  field both outrank the details form: askedRule parks on the ask, the
+  generic receipt park surfaces the question, so a human signal is never
+  swallowed by the wait. The question form IS the marker and outranks an
+  ask, as before.
   A missing gate wiring or a view read fault preserves the queued Next (the
   liveness rule: unknown is not dead), and the restart bound still caps the
   loop. The maximum restart count and the queue order stay unchanged.

@@ -931,16 +931,19 @@ const approvalRefusedRule: ClassifyRule = (o, stage) =>
  * agents put the marker line in details and keep the summary human text). The marker in
  * either field is only a CANDIDATE — the settle verifies the board's own (project, task,
  * turn)-bound reservation before the card queues, so a quoted marker alone never grants
- * a wait. The details form yields to a genuine ask (askedRule parks on it); the question
- * form IS the marker and can never be a real question, so it outranks an ask. */
+ * a wait. The details form yields to every human signal: an ask the agent made (askedRule
+ * parks on it), and a non-marker question in the report (the generic park surfaces it).
+ * The question form IS the marker and can never be a real question, so it outranks an ask. */
 const gateSlotWaitRule: ClassifyRule = (o, stage) => {
 	const oc = o.result.outcome;
 	if (oc === null || oc.status !== "needs_you") return null;
 	const byQuestion = (oc.question ?? "").startsWith(GATE_SLOT_WAIT);
 	const byDetails = (oc.details ?? "").startsWith(GATE_SLOT_WAIT);
 	if (!byQuestion && !byDetails) return null;
-	if (!byQuestion && o.result.asked !== null && o.result.asked.length > 0)
-		return null;
+	if (!byQuestion) {
+		if (o.result.asked !== null && o.result.asked.length > 0) return null;
+		if ((oc.question ?? "").trim() !== "") return null;
+	}
 	// OTTR-1451: an interrupted delta round resumes with its frozen input, and a
 	// past-bound round parks instead of requeueing (docs/specs/release-delta-review.md
 	// "The interrupted round"). The park outranks the gate-slot wait: stampGateSlotHold

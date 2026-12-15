@@ -5273,6 +5273,28 @@ describe("classify gate slot wait", () => {
 		expect(next.needsReason).toContain("Which way?");
 	});
 
+	test("a details marker yields to a non-marker question field: the report question parks", () => {
+		// Send-back 1 blocker 2: a needs_you report whose question holds a real human
+		// question must not queue behind the details marker — the generic park
+		// surfaces it (receiptPark keeps the question and marks the resume wait).
+		const next = classify({
+			kind: "work",
+			result: result({
+				outcome: outcome({
+					status: "needs_you",
+					summary: "slot busy",
+					details: marker,
+					question: "Which shape do you want, A or B?",
+				}),
+			}),
+			git: git(),
+			target: "origin/main",
+			previousError: null,
+		});
+		expect(next.state).toBe("needs_you");
+		expect(next.needsReason).toBe("Which shape do you want, A or B?");
+	});
+
 	test("a marker quoted inside details (not at the start) is no candidate", () => {
 		expect(
 			classify({

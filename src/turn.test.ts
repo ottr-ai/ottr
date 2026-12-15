@@ -12057,8 +12057,14 @@ describe("turn gate slot", () => {
 		try {
 			const record = baseRecord();
 			const marker = gateMarkerRun(record);
+			// Both projects sit in the loop's map, so the settle's liveness sweep
+			// reads the other store too: its queued card keeps its row alive, and
+			// the park below can only come from the project half of the authority.
 			const loop = holdFollowUps(
-				new Map([[store.name, fakeProject(store)]]),
+				new Map([
+					[store.name, fakeProject(store)],
+					[other.name, fakeProject(other)],
+				]),
 				fakeOps(record, {
 					gateGlobal: () => g,
 					startRun: marker.startRun,
@@ -12069,6 +12075,9 @@ describe("turn gate slot", () => {
 			// Same numeric card id in both projects: only the project name separates
 			// the reservations, so this proves the project half of the authority.
 			expect(otherTask.id).toBe(task.id);
+			// The other card waits in its own board queue, the way a queued
+			// gate-slot waiter does; the sweep keeps its row alive.
+			await other.updateTask(otherTask.id, { state: "queued" });
 			const run = loop.runTurn(store.name, task.id);
 			await flushPromises();
 			const turnId = (await store.listTurns(task.id))
@@ -12090,6 +12099,18 @@ describe("turn gate slot", () => {
 			expect(after.needsReason).toBe(
 				"Reported a gate-slot wait, but the board holds no gate-slot reservation for this card and turn; the marker text is kept on the turn.",
 			);
+			expect(after.holdKind).toBeNull();
+			// The other project's reservation survived the settle: still live, still
+			// unclaimed, and still naming the other project.
+			const row = (await g.gateSlotView()).queue.find(
+				(r) => r.task === otherTask.id,
+			);
+			expect(row).toMatchObject({
+				project: other.name,
+				turn: turnId,
+				mode: "queue",
+				claimedAt: null,
+			});
 		} finally {
 			await g.close();
 		}
@@ -12170,6 +12191,49 @@ describe("turn gate slot", () => {
 			const after = (await store.getTask(task.id))!;
 			expect(after.state).toBe("needs_you");
 			expect(after.needsReason).toContain("Which way?");
+			expect(after.holdAttempts).toBe(0);
+			expect(after.holdKind).toBeNull();
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("a details marker beside a report question parks on the question, not the queue", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const marker = gateMarkerRun(record);
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+					startRun: marker.startRun,
+				}),
+			);
+			const task = await store.createTask("asked in the report");
+			const run = loop.runTurn(store.name, task.id);
+			await flushPromises();
+			await marker.stamp(g, store, task.id);
+			// Send-back 1 blocker 2: the reservation is owned, but the report's own
+			// question field holds a real human question. The question parks the
+			// card; the gate-slot wait must not swallow it.
+			marker.rounds.at(-1)!.resolve(
+				runResult({
+					outcome: {
+						status: "needs_you",
+						summary: "slot busy",
+						details: detailsMarkerOutcome(1).details!,
+						question: "Which shape do you want, A or B?",
+					},
+				}),
+			);
+			await run;
+			await flushPromises();
+
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("needs_you");
+			expect(after.needsReason).toBe("Which shape do you want, A or B?");
 			expect(after.holdAttempts).toBe(0);
 			expect(after.holdKind).toBeNull();
 		} finally {
