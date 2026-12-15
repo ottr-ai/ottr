@@ -21,11 +21,13 @@ import { mainCheckoutOps } from "./mainCheckoutOps.ts";
 import { liveImageHolds } from "./productionProbe.ts";
 import {
 	ARCH_REVIEW_MARKER,
+	deltaReviewPrompt,
 	RULES_INTERVIEW_MARKER,
 	resumeAfterPrompt,
 	resumeCancelledPrompt,
 	resumeDonePrompt,
 } from "./prompts.ts";
+import { deltaRetriesSpentReason, MAX_DELTA_RETRIES } from "./release.ts";
 import { classify, RATE_LIMIT_PARK } from "./runner.ts";
 import { mergeHold, pickRunnable } from "./scheduler.ts";
 import {
@@ -1983,6 +1985,129 @@ describe("resumeWaitPass (tracked resume waits)", () => {
 		expect(after.resumeAfter).toBe(500);
 		expect(after.pendingPrompt).toBeNull();
 		expect(ops.calls.scheduled).toBe(0);
+		await store.close();
+	});
+
+	// OTTR-1452 on OTTR-1451's record (docs/specs/release-delta-review.md "The
+	// interrupted round"): an interrupted release delta round parked by the timed
+	// rate-limit settle resumes through the round's record — the frozen board-authored
+	// input re-queues with the stamped retry, and a spent bound parks instead of
+	// resuming. A generic resume prompt here would drop the round: the settle
+	// recognizes it by the input's marker prefix, and the base would never advance.
+	const DELTA_BASE = "a".repeat(40);
+	const DELTA_HEAD = "b".repeat(40);
+
+	async function deltaParkedCard(
+		name: string,
+		p: { deltaRetries?: number; resumeAfter?: number | null } = {},
+	) {
+		const dir = join(root, name);
+		mkdirSync(dir, { recursive: true });
+		const store = await ProjectStore.open(dir);
+		const t = await store.createTask("release the thing");
+		const frozen = deltaReviewPrompt({
+			version: "v1.2.3",
+			base: DELTA_BASE,
+			head: DELTA_HEAD,
+			commits: 2,
+		});
+		await store.updateTask(t.id, {
+			releaseVersion: "v1.2.3",
+			base: DELTA_BASE,
+			deltaReviewHead: DELTA_HEAD,
+			deltaReviews: 1,
+			deltaRetries: p.deltaRetries ?? 0,
+			state: "needs_you",
+			needsReason: `${RATE_LIMIT_PARK} (last served: zai): the error asks for a retry after 1 minute. The board resumes the task when the wait ends. Reply to run it now, or cancel the card.`,
+			resumeAfter: p.resumeAfter ?? null,
+			resumeWhenDone: null,
+		});
+		// The interrupted round's own run: its delivered input is the record's frozen
+		// input (board-authored, inputBy supervisor).
+		await store.startTurn(
+			t.id,
+			"merge",
+			"delta round",
+			null,
+			frozen,
+			null,
+			"supervisor",
+		);
+		return { store, t, frozen };
+	}
+
+	test("an interrupted delta round's timed resume re-sends the frozen input", async () => {
+		const { store, t, frozen } = await deltaParkedCard("rw-delta-frozen", {
+			resumeAfter: 1_700_000,
+		});
+		const ops = fakeOps();
+		await tickProj(store, ops);
+		let after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.pendingPrompt).toBeNull();
+		expect(ops.calls.scheduled).toBe(0);
+
+		ops.time = 1_700_001;
+		await tickProj(store, ops);
+		after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("queued");
+		// The record's frozen input, not the generic resume prompt.
+		expect(after.pendingPrompt).toBe(frozen);
+		expect(after.pendingBy).toBe("supervisor");
+		expect(after.deltaRetries).toBe(1);
+		expect(after.deltaReviews).toBe(1);
+		expect(after.deltaReviewHead).toBe(DELTA_HEAD);
+		expect(after.base).toBe(DELTA_BASE);
+		expect(after.resumeAfter).toBeNull();
+		const log = await Bun.file(await store.logPath(t.id)).text();
+		expect(log).toContain("resumed the interrupted delta round's frozen input");
+		await store.close();
+	});
+
+	test("a spent delta round's timed resume parks with the bound reason", async () => {
+		const { store, t } = await deltaParkedCard("rw-delta-spent", {
+			resumeAfter: 1_700_000,
+			deltaRetries: MAX_DELTA_RETRIES,
+		});
+		const ops = fakeOps();
+		ops.time = 1_700_001;
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe(
+			deltaRetriesSpentReason(DELTA_BASE, DELTA_HEAD, MAX_DELTA_RETRIES),
+		);
+		expect(after.pendingPrompt).toBeNull();
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+		expect(after.deltaRetries).toBe(MAX_DELTA_RETRIES);
+		const log = await Bun.file(await store.logPath(t.id)).text();
+		expect(log).toContain("retry bound is spent");
+		await store.close();
+	});
+
+	test("a parked card without a delta round keeps the generic resume prompt", async () => {
+		const { store, t } = await parkedCard("rw-generic-after-delta-miss", {
+			resumeAfter: 1_700_000,
+		});
+		// A supervisor input that is no delta input: the record check refuses it.
+		await store.startTurn(
+			t.id,
+			"work",
+			"plain",
+			null,
+			"some plain supervisor input",
+			null,
+			"supervisor",
+		);
+		const ops = fakeOps();
+		ops.time = 1_700_001;
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("queued");
+		expect(after.pendingPrompt).toBe(
+			resumeAfterPrompt(new Date(1_700_000).toISOString()),
+		);
 		await store.close();
 	});
 

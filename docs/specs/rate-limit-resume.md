@@ -47,6 +47,17 @@ stated delay and queues it itself once the delay ends.
    the card once after the time with the fixed resume prompt; a reply from
    the operator still resumes at once; a cancelled card never resumes.
    No new prompt text: the resume rides the existing `resumeAfterPrompt`.
+5. An interrupted release delta round rides its record
+   (docs/specs/release-delta-review.md "The interrupted round",
+   OTTR-1451): the timed resume validates the round with the shared
+   `deltaRetryVerdict` over the record (the last turn's board-authored
+   delta input plus the card's delta fields). A "retry" verdict re-queues
+   the card with the record's frozen input instead of the generic resume
+   prompt and stamps the retry, so the settle recognizes the round,
+   `prepareTurnWorktree` checks out `deltaReviewHead`, and `settledDelta`
+   advances the base. A "spent" verdict (past `MAX_DELTA_RETRIES`) parks
+   the card with the bound reason instead of resuming. Every other parked
+   card keeps the generic prompt.
 
 ## Unchanged
 
@@ -90,6 +101,11 @@ stated delay and queues it itself once the delay ends.
 11. A steer that landed mid-run requeues the card instead of parking it:
     both resume columns stay null (a different park object spends the
     wait).
+12. An interrupted delta round's timed resume re-queues the record's
+    frozen input with `deltaRetries` stamped, and the completed resumed
+    round advances the base to the reviewed head and publishes it.
+13. A round past `MAX_DELTA_RETRIES` parks with the bound reason at the
+    resume tick instead of resuming; the resume columns clear.
 
 ## Non-goals
 

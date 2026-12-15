@@ -172,7 +172,7 @@ import type {
 import {
 	type DeltaRetry,
 	deltaRangeFromInput,
-	deltaRetriesSpentReason,
+	deltaRetryVerdict,
 	hostedGh,
 	type LateCommitInfo,
 	lateCommits,
@@ -4497,12 +4497,6 @@ export function createTurnLoop(
 	 * reads as stale and returns null (the rules keep today's behavior). Past
 	 * MAX_DELTA_RETRIES the verdict is "spent": auto-resumes park instead of requeueing. */
 	function deltaRoundRetry(task: Task, input: TurnInput): DeltaRetry | null {
-		if (
-			task.releaseVersion === null ||
-			task.base === null ||
-			task.deltaReviewHead === null
-		)
-			return null;
 		const text = input.pending;
 		if (
 			text === null ||
@@ -4510,27 +4504,7 @@ export function createTurnLoop(
 			!text.startsWith(DELTA_REVIEW_INPUT_PREFIX)
 		)
 			return null;
-		const range = deltaRangeFromInput(text);
-		if (
-			range === null ||
-			range.base !== task.base ||
-			range.head !== task.deltaReviewHead
-		)
-			return null;
-		return task.deltaRetries >= MAX_DELTA_RETRIES
-			? {
-					kind: "spent",
-					reason: deltaRetriesSpentReason(
-						task.base,
-						task.deltaReviewHead,
-						task.deltaRetries,
-					),
-				}
-			: {
-					kind: "retry",
-					input: text,
-					deltaRetries: task.deltaRetries + 1,
-				};
+		return deltaRetryVerdict(text, task);
 	}
 
 	/** OTTR-1025: the release tag's commit is the pinned origin's own tip, read with

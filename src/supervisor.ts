@@ -21,6 +21,7 @@ import {
 	sameCheckout,
 } from "./productionProbe.ts";
 import {
+	DELTA_REVIEW_INPUT_PREFIX,
 	followUpPrompt,
 	handoffMarkdown,
 	resumeAfterPrompt,
@@ -33,7 +34,7 @@ import {
 	listPrComments,
 	parsePullPage,
 } from "./prs.ts";
-import { ownerRepo } from "./release.ts";
+import { type DeltaRetry, deltaRetryVerdict, ownerRepo } from "./release.ts";
 import {
 	collectRetroFacts,
 	factsMarkdown,
@@ -1447,11 +1448,45 @@ export function createSupervisor(
 		if (t.resumeAfter === null && t.resumeWhenDone === null) return;
 		// First satisfied condition wins: the time trigger runs before the card trigger.
 		if (t.resumeAfter !== null && t.resumeAfter <= ops.now()) {
+			// OTTR-1452: an interrupted delta round's timed resume rides the round's
+			// record (docs/specs/release-delta-review.md "The interrupted round") — the
+			// frozen board-authored input re-queues with the stamped retry, and a
+			// spent bound turns the resume into the bound park. A generic prompt here
+			// would drop the round: the settle recognizes the round by the input's
+			// marker prefix, and prepareTurnWorktree checks out deltaReviewHead only
+			// for such an input.
+			const delta = await deltaResumeFor(e, t);
+			if (delta === null) {
+				await resumeWait(
+					e,
+					t,
+					resumeAfterPrompt(new Date(t.resumeAfter).toISOString()),
+					"supervisor: resume time over — resumed",
+				);
+				return;
+			}
+			if (delta.kind === "spent") {
+				const parked = await applyTask(e, t, {
+					needsReason: delta.reason,
+					resumeAfter: null,
+					resumeWhenDone: null,
+				});
+				if (parked) {
+					await ops.appendLog(
+						e.store,
+						t.id,
+						"supervisor: the interrupted delta round's retry bound is spent — parked",
+					);
+					await ops.schedule();
+				}
+				return;
+			}
 			await resumeWait(
 				e,
 				t,
-				resumeAfterPrompt(new Date(t.resumeAfter).toISOString()),
-				"supervisor: resume time over — resumed",
+				delta.input,
+				"supervisor: resume time over — resumed the interrupted delta round's frozen input",
+				{ deltaRetries: delta.deltaRetries },
 			);
 			return;
 		}
@@ -1478,6 +1513,27 @@ export function createSupervisor(
 			);
 	}
 
+	/** The parked card's interrupted delta round (OTTR-1452 on OTTR-1451's record):
+	 * the record is the last turn's board-authored delta input plus the card's delta
+	 * fields, validated by the shared verdict (deltaRetryVerdict). Null when the card
+	 * holds no round or the last turn delivered another input — the resume keeps the
+	 * generic prompt. */
+	async function deltaResumeFor(
+		e: SupervisorEntry,
+		t: ListedTask,
+	): Promise<DeltaRetry | null> {
+		if (t.releaseVersion === null) return null;
+		const last = (await e.store.listTurns(t.id)).at(-1) ?? null;
+		if (
+			last === null ||
+			last.input === null ||
+			(last.inputBy ?? "user") !== "supervisor" ||
+			!last.input.startsWith(DELTA_REVIEW_INPUT_PREFIX)
+		)
+			return null;
+		return deltaRetryVerdict(last.input, t);
+	}
+
 	/** The resumeWhenDone target: the own store first, then a `PREFIX-n` id across the
 	 * board's projects through the dependsOn resolver. Null when no project has the id;
 	 * the cross-project read runs only after an own miss. */
@@ -1492,14 +1548,22 @@ export function createSupervisor(
 	}
 
 	/** The shared resume write: queue the card with the fixed prompt (replyPatch also
-	 * spends an outstanding ask); log and schedule only when the write really landed. */
+	 * spends an outstanding ask); `extra` merges fields into the write (the delta
+	 * round's stamped retry, OTTR-1452); log and schedule only when the write really
+	 * landed. */
 	async function resumeWait(
 		e: SupervisorEntry,
 		t: ListedTask,
 		message: string,
 		logLine: string,
+		extra: TaskPatch = {},
 	): Promise<void> {
-		if (!(await applyTask(e, t, replyPatch(t, message, [], "supervisor"))))
+		if (
+			!(await applyTask(e, t, {
+				...replyPatch(t, message, [], "supervisor"),
+				...extra,
+			}))
+		)
 			return;
 		await ops.appendLog(e.store, t.id, logLine);
 		await ops.schedule();

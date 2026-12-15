@@ -7394,6 +7394,43 @@ describe("turn release delta reviews", () => {
 		expect(record.runs).toHaveLength(3);
 	});
 
+	// OTTR-1452 on OTTR-1451's record: a rate-limit death of the interrupted round's
+	// run parks with the timed resumeAfter while the round's record stays intact —
+	// the supervisor's resume pass re-sends the frozen input from it (the resume
+	// itself is covered in supervisor.test.ts).
+	test("a rate-limit death of an interrupted delta round parks with the record intact", async () => {
+		const record = baseRecord();
+		const f = await interruptedRoundFixture(record, async () => ({
+			pid: 4242,
+			done: Promise.resolve(
+				runResult({
+					exitCode: 1,
+					sawTerminalEnd: false,
+					model: "zai/glm-5.3-flash",
+					stderrTail:
+						'429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit."}} retry-after-ms=60000\n',
+				}),
+			),
+			kill: async () => {},
+		}));
+		const t0 = Date.now();
+		await f.loop.runTurn(f.store.name, f.task.id);
+
+		const parked = (await f.store.getTask(f.task.id))!;
+		expect(parked.state).toBe("needs_you");
+		expect(parked.needsReason!.startsWith(RATE_LIMIT_PARK)).toBe(true);
+		expect(parked.pendingPrompt).toBeNull();
+		expect(typeof parked.resumeAfter).toBe("number");
+		expect(parked.resumeAfter! - t0).toBeGreaterThanOrEqual(58_000);
+		// The round's record is intact for the resume pass: round 1, the frozen head,
+		// no stamped retry yet.
+		expect(parked.deltaReviews).toBe(1);
+		expect(parked.deltaReviewHead).toBe(f.head);
+		expect(parked.deltaRetries).toBe(0);
+		expect(parked.base).toBe(f.base);
+		await f.store.close();
+	});
+
 	test("the retry finishes the frozen range before the late-range decision on a moved branch", async () => {
 		const record = baseRecord();
 		const f = await interruptedRoundFixture(record, async () => {

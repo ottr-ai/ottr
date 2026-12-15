@@ -901,6 +901,51 @@ export function deltaRangeFromInput(
 	return { base: m[1]!, head: m[2]! };
 }
 
+/** The interrupted round's verdict over one board-authored delta input and the card's
+ * delta record (docs/specs/release-delta-review.md "The interrupted round"), shared by
+ * the settle's deltaRoundRetry (the run's delivered input) and the supervisor's resume
+ * pass (the record's frozen input, OTTR-1452), so both validate the same record the
+ * same way. Null when the card holds no round or the text names another round's range;
+ * "spent" carries the bound park reason; "retry" carries the frozen input and the
+ * stamped count. */
+export function deltaRetryVerdict(
+	text: string,
+	task: {
+		releaseVersion: string | null;
+		base: string | null;
+		deltaReviewHead: string | null;
+		deltaRetries: number;
+	},
+): DeltaRetry | null {
+	if (
+		task.releaseVersion === null ||
+		task.base === null ||
+		task.deltaReviewHead === null
+	)
+		return null;
+	const range = deltaRangeFromInput(text);
+	if (
+		range === null ||
+		range.base !== task.base ||
+		range.head !== task.deltaReviewHead
+	)
+		return null;
+	return task.deltaRetries >= MAX_DELTA_RETRIES
+		? {
+				kind: "spent",
+				reason: deltaRetriesSpentReason(
+					task.base,
+					task.deltaReviewHead,
+					task.deltaRetries,
+				),
+			}
+		: {
+				kind: "retry",
+				input: text,
+				deltaRetries: task.deltaRetries + 1,
+			};
+}
+
 /** The automatic delta start rule (docs/specs/release-delta-review.md): true when the
  * late range is exactly the done finding cards' merge commits — the range holds one
  * commit per finding card whose merge landed inside the range, each at its recorded
