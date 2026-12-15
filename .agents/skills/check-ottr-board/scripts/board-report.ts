@@ -1,5 +1,6 @@
 // check-ottr-board steps 2-3 as code: list the open cards, apply the verdict table, read
-// the holds, the log ages, the asked questions and the main checkouts. Prints markdown.
+// the holds, the log ages, the gate-slot view, the asked questions and the main
+// checkouts. Prints markdown.
 // Board mode: bun <skill-dir>/scripts/board-report.ts (inside ottr-server-1). Host mode:
 //   docker exec -i ottr-server-1 bun - < <skill-dir>/scripts/board-report.ts
 // Read-only: only GET requests, stat, git status and the read-only inspectMainCheckout
@@ -34,6 +35,9 @@ export type Card = {
 	/** Carried by real TaskCard rows (src/types.ts); a lead parked for its review's validation run. */
 	waitsValidation?: boolean;
 	updatedAt?: number;
+	/** Epoch ms the card's live turn started (TaskCard.runStartedAt, src/types.ts);
+	 * present only while a turn runs. The gate-wait proof reads it. */
+	runStartedAt?: number;
 	/** Carried by real TaskCard rows (src/types.ts); mergeHold's isReview reads them. */
 	kind?: string;
 	releaseVersion?: string | null;
@@ -104,6 +108,39 @@ export type BoardState = {
 	hostFaults?: HostFault[];
 };
 
+/** The holder row of GET /api/gate-slot (GateSlotHolder in src/gateSlot.ts):
+ * the one turn that holds the host gate slot now. Loose mirror: the report
+ * only prints the fields. */
+export type GateSlotHolder = {
+	project: string;
+	task: string;
+	turn: number;
+	class: string;
+	acquiredAt: number;
+};
+
+/** One waiter row of GET /api/gate-slot (GateSlotQueueRow in src/gateSlot.ts).
+ * mode "poll" is a live acquire loop's reservation; mode "queue" is a turn
+ * that ended into the board queue. requestedAt is the row's oldest request:
+ * the store keeps it across re-requests, so it bounds the waiter's whole wait. */
+export type GateSlotQueueRow = {
+	slotId?: string;
+	project: string;
+	task: string;
+	turn: number;
+	class: string;
+	mode: string;
+	requestedAt?: number;
+	claimedAt?: number | null;
+};
+
+/** The answer of GET /api/gate-slot (GateSlotView in src/gateSlot.ts), fetched
+ * once per report run: it tells a live gate-slot wait from a stalled log. */
+export type GateSlotView = {
+	holder: GateSlotHolder | null;
+	queue: GateSlotQueueRow[];
+};
+
 export type Facts = {
 	now: number;
 	logAgeS: number | null;
@@ -121,9 +158,17 @@ export type Facts = {
 	/** The board's cards. The queued merge scans them for a merge turn of the same
 	 * project that runs or prepares: the scheduler runs one merge per project. */
 	cards: Card[];
+	/** The gate-slot view (GET /api/gate-slot), fetched once per report run;
+	 * null when the fetch failed, the answer is malformed, or the caller predates
+	 * the read. A runningVerdict gate-wait excuse needs it. */
+	gate?: GateSlotView | null;
 };
 
 const IDLE_LIMIT_S = 20 * 60; // skill step 3: a run is stuck when its log does not grow for 20 minutes
+// gateSlotAcquireArgs' default budgetSeconds (extension/tracker.ts): the acquire
+// loop's total wait budget; its waitSeconds bounds one request only. A quiet
+// wait past this bound is beyond what the report can prove, so it stays stuck.
+const GATE_BUDGET_S = 2400;
 const APPROVAL = [
 	/^Update card:/,
 	/^Fork-research-born task:/,
@@ -213,16 +258,67 @@ function needsYouVerdict(c: Card, r: string): Verdict {
 	};
 }
 
-/** The running/preparing branch: stuck when the log is idle past the limit. */
-function runningVerdict(logAgeS: number | null): Verdict {
-	if (logAgeS !== null && logAgeS > IDLE_LIMIT_S)
+/** True when r is a poll reservation of card c's CURRENT turn whose wait still
+ * sits inside the acquire loop's total budget. The proof:
+ * - the row's oldest request happened after the current turn started
+ *   (runStartedAt), so the store wrote the row during this turn; turn ids are
+ *   per-task autoincrements and the store's upsert moves a row's turn only
+ *   forward, so the row's turn then names this turn;
+ * - requestedAt is the wait's start, so now - requestedAt bounds the loop's
+ *   elapsed budget (gateSlotAcquireArgs' default budgetSeconds, 2400 s); past
+ *   it the loop has ended and the quiet log needs another cause.
+ * A missing runStartedAt (a preparing card, an older server) or a missing or
+ * malformed requestedAt proves nothing and returns false: the verdict stays
+ * stuck. */
+function liveGateWait(c: Card, r: GateSlotQueueRow, now: number): boolean {
+	if (typeof r.requestedAt !== "number" || !Number.isFinite(r.requestedAt))
+		return false;
+	if (typeof c.runStartedAt !== "number" || !Number.isFinite(c.runStartedAt))
+		return false;
+	if (r.requestedAt < c.runStartedAt) return false;
+	return now - r.requestedAt <= GATE_BUDGET_S * 1000;
+}
+
+/** The running/preparing branch: stuck when the log is idle past the limit.
+ * One exception: when the gate view holds a poll reservation of this card's
+ * current turn and the wait sits inside the acquire budget, the verdict is a
+ * bounded wait that names the live holder. A granted slot never excuses the
+ * quiet log: a past queue row must not hide that stall. */
+function runningVerdict(c: Card, f: Facts): Verdict {
+	const a = f.logAgeS;
+	if (a === null || a <= IDLE_LIMIT_S)
+		return {
+			verdict: "OK",
+			note: a === null ? "no log yet" : `log ${a}s old`,
+		};
+	const idleNote = `log idle ${Math.round(a / 60)} min`;
+	const h = f.gate?.holder;
+	if (
+		h !== null &&
+		h !== undefined &&
+		h.project === c.project &&
+		h.task === c.id
+	)
 		return {
 			verdict: "stuck",
-			note: `log idle ${Math.round(logAgeS / 60)} min`,
+			note: `${idleNote}; the turn holds the gate slot (class ${h.class})`,
 		};
+	const row = f.gate?.queue.find(
+		(r) =>
+			r.mode === "poll" &&
+			r.project === c.project &&
+			r.task === c.id &&
+			liveGateWait(c, r, f.now),
+	);
+	if (row === undefined) return { verdict: "stuck", note: idleNote };
+	const waitedS = Math.max(0, f.now - (row.requestedAt ?? 0));
+	const holderPart =
+		h === null || h === undefined
+			? "slot free"
+			: `held by ${h.project}/${h.task} turn ${h.turn} (class ${h.class})`;
 	return {
-		verdict: "OK",
-		note: logAgeS === null ? "no log yet" : `log ${logAgeS}s old`,
+		verdict: "waits",
+		note: `gate slot wait (class ${row.class}): ${holderPart}; waited ${Math.round(waitedS / 60_000)}m of ${Math.round(GATE_BUDGET_S / 60)}m budget`,
 	};
 }
 
@@ -279,7 +375,7 @@ function queuedVerdict(c: Card, f: Facts): Verdict {
 export function verdict(c: Card, f: Facts): { verdict: string; note: string } {
 	const r = c.needsReason ?? "";
 	if (c.state === "needs_you") return needsYouVerdict(c, r);
-	if (runsOrPrepares(c)) return runningVerdict(f.logAgeS);
+	if (runsOrPrepares(c)) return runningVerdict(c, f);
 	if (c.state === "queued") return queuedVerdict(c, f);
 	if (
 		c.stage === "merging" &&
@@ -665,7 +761,17 @@ function hostFaultsSection(faults: HostFault[] | undefined): string[] {
 	return out;
 }
 
-export async function report(s: BoardState, now: number): Promise<string> {
+export async function report(
+	s: BoardState,
+	now: number,
+	gate?: GateSlotView | null,
+): Promise<string> {
+	// One unreadable or shape-broken gate view reads as no view: the verdicts
+	// then keep the stuck rule, because liveGateWait proves nothing without it.
+	const gateView =
+		gate !== null && gate !== undefined && Array.isArray(gate.queue)
+			? gate
+			: null;
 	const open = s.tasks.filter(
 		(t) =>
 			t.cancelledAt === null && t.stage !== "done" && t.stage !== "backlog",
@@ -764,6 +870,7 @@ export async function report(s: BoardState, now: number): Promise<string> {
 				drain,
 				capFull: s.maxTotal !== null && running >= s.maxTotal,
 				cards: s.tasks,
+				gate: gateView,
 			});
 			if (v.verdict === "question")
 				questions.push(
@@ -797,7 +904,21 @@ async function main() {
 	const res = await fetch(`http://127.0.0.1:${port}/api/state`);
 	if (!res.ok) throw new Error(`GET /api/state answered ${res.status}`);
 	const s = (await res.json()) as BoardState;
-	console.log(await report(s, Date.now()));
+	// One extra GET: the gate-slot view tells a live acquire loop's quiet wait
+	// from a stalled log. A failed or malformed read stays null; the verdicts
+	// then keep the stuck rule instead of an unbounded excuse.
+	let gate: GateSlotView | null = null;
+	try {
+		const g = await fetch(`http://127.0.0.1:${port}/api/gate-slot`);
+		if (!g.ok) throw new Error(`answered ${g.status}`);
+		gate = (await g.json()) as GateSlotView;
+	} catch (e) {
+		console.error(
+			`WARNING: the gate-slot view is unreadable (${String(e).slice(0, 120)})`,
+		);
+		gate = null;
+	}
+	console.log(await report(s, Date.now(), gate));
 }
 
 if (import.meta.main) await main();
