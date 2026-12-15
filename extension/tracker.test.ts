@@ -2313,7 +2313,7 @@ describe("gate_slot tool", () => {
 				budgetSeconds: 2,
 			});
 			expect(text(out)).toBe(
-				"GATE_SLOT_WAIT position=3 — this card is queued for the host gate slot. End the turn now: report needs_you with this marker line as the reason text and no question; the board restarts the card when the slot frees.",
+				"GATE_SLOT_WAIT position=3 — this card is queued for the host gate slot. End the turn now: report needs_you with this marker line at the start of details and no question; the board restarts the card when the slot frees.",
 			);
 			expect(urls).toEqual([
 				"http://ottr:8080/api/gate-slot/acquire",

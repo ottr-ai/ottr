@@ -914,7 +914,7 @@ async function gateSlotAcquire(
 				class: gateClass,
 			});
 			if (!stamp.ok) return stamp.text;
-			return `GATE_SLOT_WAIT position=${position ?? "?"} — this card is queued for the host gate slot. End the turn now: report needs_you with this marker line as the reason text and no question; the board restarts the card when the slot frees.`;
+			return `GATE_SLOT_WAIT position=${position ?? "?"} — this card is queued for the host gate slot. End the turn now: report needs_you with this marker line at the start of details and no question; the board restarts the card when the slot frees.`;
 		}
 		// One progress line per loop on the run's stdout stream: the runner logs
 		// any non-event line verbatim (src/runner.ts handleEventLine), so a
@@ -1480,7 +1480,7 @@ export default function (pi: Pi) {
 			"Take, release, or inspect the board's per-host gate slot for heavy gates. " +
 			"Run action acquire with class 'suite' before a full bun test suite run, or class 'mutation' before any bun run test:mutation* run, and action release after the turn's last heavy gate. " +
 			"While the slot is busy, acquire waits in bounded steps and reports its queue position. " +
-			"If it returns a GATE_SLOT_WAIT marker, the board has queued this card: end the turn and report needs_you with that marker line as the reason text, without a question — the card restarts automatically when the slot frees.",
+			"If it returns a GATE_SLOT_WAIT marker, the board has queued this card: end the turn and report needs_you with that marker line at the start of details, without a question — the card restarts automatically when the slot frees.",
 		parameters: z.object({
 			action: z
 				.enum(["acquire", "release", "status"])

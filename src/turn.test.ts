@@ -41,7 +41,11 @@ import {
 	CODE_SCAN_ALERTS_FILE,
 	CODE_SCAN_FALLBACK_MARKER,
 } from "./codeScanWatch.ts";
-import { GATE_SLOT_WAIT } from "./gateSlot.ts";
+import {
+	GATE_SLOT_WAIT,
+	type GateSlotOps,
+	releaseGateSlotForTask,
+} from "./gateSlot.ts";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { GlobalStore } from "./globalStore.ts";
 import { SWEEP_DRAFT_SEP, sweepResult } from "./inboxSweep.ts";
@@ -11533,24 +11537,66 @@ describe("turn gate slot", () => {
 		return await GlobalStore.open(join(dir, "g"));
 	}
 
-	/** The outcome the gate-slot tool returns when the wait budget ran out. */
+	/** The outcome the gate-slot tool returns when the wait budget ran out: the
+	 * question form (OTTR-1387's pinned machine shape). */
 	const markerOutcome = (): Outcome => ({
 		status: "needs_you",
 		summary: "slot busy",
 		question: `${GATE_SLOT_WAIT} position=1`,
 	});
 
-	/** One run that ends on the marker: the budget-exhausted board-queue fallback. */
-	const markerRun =
-		(record: Recorded) => async (o: Parameters<TurnOps["startRun"]>[0]) => {
+	/** The live boards' report shape (OTTR-1449: VELV-357, OTTR-1444): the marker
+	 * line at the start of details — the tool contract's "reason text" — and the
+	 * summary as human text, with no question field. */
+	const detailsMarkerOutcome = (position: number): Outcome => ({
+		status: "needs_you",
+		summary: `Suite gate slot still queued (position ${position}); security review and rebase state preserved.`,
+		details: `${GATE_SLOT_WAIT} position=${position} — this card is queued for the host gate slot. End the turn now: report needs_you with this marker line at the start of details and no question; the board restarts the card when the slot frees.`,
+	});
+
+	/** One run that ends on a marker, with its `done` under the test's control:
+	 * the turn row exists only once the loop recorded it, so the test stamps the
+	 * board-queue reservation before it resolves the outcome — the same shape the
+	 * real POST /api/gate-slot/queue writes (the grant's turn, which the route
+	 * proved is the card's open turn). */
+	const gateMarkerRun = (record: Recorded) => {
+		const rounds: PromiseWithResolvers<RunResult>[] = [];
+		const startRun = async (o: Parameters<TurnOps["startRun"]>[0]) => {
 			record.runs.push(o);
 			await o.onSession?.("sess-1");
+			const round = Promise.withResolvers<RunResult>();
+			rounds.push(round);
 			return {
 				pid: 4242,
-				done: Promise.resolve(runResult({ outcome: markerOutcome() })),
+				done: round.promise,
 				kill: async () => {},
 			};
 		};
+		/** Stamps the queue reservation for the card's current open turn (or an
+		 * explicit turn id, for the stale-reservation shapes). */
+		const stamp = async (
+			g: GlobalStore,
+			store: ProjectStore,
+			task: string,
+			turn?: number,
+		): Promise<void> => {
+			const row =
+				turn ??
+				(await store.listTurns(task)).filter((x) => x.endedAt === null).at(-1)!
+					.id;
+			await g.gateSlotQueueStamp({
+				project: store.name,
+				task,
+				turn: row,
+				class: "suite",
+				now: 2_000,
+			});
+		};
+		const resolve = (outcome: Outcome): void => {
+			rounds.at(-1)!.resolve(runResult({ outcome }));
+		};
+		return { rounds, startRun, stamp, resolve };
+	};
 
 	/** A running card with an open turn row on a dead pid: the lost-run sweep's shape. */
 	async function deadHolder(store: ProjectStore, prompt: string) {
@@ -11717,16 +11763,21 @@ describe("turn gate slot", () => {
 		const g = await freshGlobal();
 		try {
 			const record = baseRecord();
+			const marker = gateMarkerRun(record);
 			const loop = holdFollowUps(
 				new Map([[store.name, fakeProject(store)]]),
 				fakeOps(record, {
 					gateGlobal: () => g,
-					startRun: markerRun(record),
+					startRun: marker.startRun,
 				}),
 			);
 			const task = await store.createTask("budget spent");
-
-			await loop.runTurn(store.name, task.id);
+			const run = loop.runTurn(store.name, task.id);
+			await flushPromises();
+			await marker.stamp(g, store, task.id);
+			marker.resolve(markerOutcome());
+			await run;
+			await flushPromises();
 
 			const after = (await store.getTask(task.id))!;
 			expect(after.state).toBe("queued");
@@ -11747,11 +11798,12 @@ describe("turn gate slot", () => {
 		const g = await freshGlobal();
 		try {
 			const record = baseRecord();
+			const marker = gateMarkerRun(record);
 			const loop = holdFollowUps(
 				new Map([[store.name, fakeProject(store)]]),
 				fakeOps(record, {
 					gateGlobal: () => g,
-					startRun: markerRun(record),
+					startRun: marker.startRun,
 				}),
 			);
 			// Another card jams the slot across all three restarts. State running (no live
@@ -11770,18 +11822,20 @@ describe("turn gate slot", () => {
 				now: 1_000,
 			});
 			const task = await store.createTask("restart loop");
-			await g.gateSlotQueueStamp({
-				project: store.name,
-				task: task.id,
-				turn: 0,
-				class: "suite",
-				now: 2_000,
-			});
 
-			await loop.runTurn(store.name, task.id);
-			// The restart a freed slot drives: the release clears the four hold fields
-			// and keeps needsReason; the scheduler then starts the card again.
+			// One marker end per restart; each stamp binds the reservation to that
+			// run's own open turn, the way the queue route stamps it.
+			const markerEnd = async (): Promise<void> => {
+				const run = loop.runTurn(store.name, task.id);
+				await flushPromises();
+				await marker.stamp(g, store, task.id);
+				marker.resolve(markerOutcome());
+				await run;
+				await flushPromises();
+			};
 			const restartLikeRelease = async (): Promise<void> => {
+				// The restart a freed slot drives: the release clears the four hold
+				// fields and keeps needsReason; the scheduler then starts the card again.
 				await store.updateTask(task.id, {
 					holdUntil: null,
 					holdKind: null,
@@ -11789,13 +11843,15 @@ describe("turn gate slot", () => {
 					holdWindow: null,
 				});
 			};
+
+			await markerEnd();
 			await restartLikeRelease();
-			await loop.runTurn(store.name, task.id);
+			await markerEnd();
 			expect((await store.getTask(task.id))!.state).toBe("queued");
 			expect((await store.getTask(task.id))!.holdAttempts).toBe(2);
 			await restartLikeRelease();
 
-			await loop.runTurn(store.name, task.id);
+			await markerEnd();
 
 			const after = (await store.getTask(task.id))!;
 			expect(after.state).toBe("needs_you");
@@ -11809,6 +11865,313 @@ describe("turn gate slot", () => {
 			const view = await g.gateSlotView();
 			expect(view.holder).not.toBeNull(); // the jamming holder stays named
 			expect(view.queue.some((row) => row.task === task.id)).toBe(false);
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("a details-marker end queues the card, keeps its reservation, and the freed slot hands it back", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const marker = gateMarkerRun(record);
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+					startRun: marker.startRun,
+				}),
+			);
+			// A jam holder owns the slot, so the agent's acquire really queued: the
+			// live shape the marker report answers on.
+			const jam = await deadHolder(store, "the jammed holder");
+			expect(
+				await g.gateSlotAcquire({
+					project: store.name,
+					task: jam.task.id,
+					turn: jam.turnId,
+					class: "suite",
+					now: 1_000,
+				}),
+			).toEqual({ status: "granted" });
+			const task = await store.createTask("budget spent on the suite");
+
+			const run = loop.runTurn(store.name, task.id);
+			await flushPromises();
+			const turnId = (await store.listTurns(task.id))
+				.filter((x) => x.endedAt === null)
+				.at(-1)!.id;
+			await marker.stamp(g, store, task.id);
+			marker.resolve(detailsMarkerOutcome(5));
+			await run;
+			await flushPromises();
+
+			// The exact VELV-357 report shape — marker at the start of details, human
+			// summary, no question — queued the card on the board's own reservation,
+			// and the settle release left that reservation in place.
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("queued");
+			expect(after.holdKind).toBe("gate-slot");
+			expect(after.holdAttempts).toBe(1);
+			expect(after.holdUntil).not.toBeNull();
+			expect(after.needsReason).toBe(
+				`${GATE_SLOT_WAIT} - the card is queued for the host gate slot and restarts when the slot frees.`,
+			);
+			let view = await g.gateSlotView();
+			expect(view.holder).not.toBeNull();
+			expect(view.queue).toEqual([
+				expect.objectContaining({
+					project: store.name,
+					task: task.id,
+					turn: turnId,
+					mode: "queue",
+					claimedAt: null,
+				}),
+			]);
+
+			// The holder releases through the settle's own service path; the release
+			// frees the jam's slot and the queue advance claims the waiting card's
+			// row and clears its hold: the hand-off that restarts the card.
+			const gateOps: GateSlotOps = {
+				global: g,
+				storeFor: (name: string) => (name === store.name ? store : undefined),
+				schedule: () => {},
+				now: () => 3_000,
+			};
+			expect(
+				await releaseGateSlotForTask(
+					gateOps,
+					store.name,
+					jam.task.id,
+					jam.turnId,
+				),
+			).toEqual({ freed: true });
+
+			view = await g.gateSlotView();
+			expect(view.holder).toBeNull();
+			expect(view.queue[0]!.claimedAt).not.toBeNull();
+			expect((await store.getTask(task.id))!.holdUntil).toBeNull();
+
+			// The restarted card's own first acquire grants through the head rule.
+			const nextTurn = await store.startTurn(task.id, "work", ".", null);
+			expect(
+				await g.gateSlotAcquire({
+					project: store.name,
+					task: task.id,
+					turn: nextTurn.id,
+					class: "suite",
+					now: 4_000,
+				}),
+			).toEqual({ status: "granted" });
+			expect(await g.gateSlotView()).toMatchObject({
+				holder: { project: store.name, task: task.id, turn: nextTurn.id },
+			});
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("a merge turn's details-marker end queues the card for the slot", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const marker = gateMarkerRun(record);
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+					startRun: marker.startRun,
+				}),
+			);
+			const task = await store.createTask("merge gates wait");
+			await store.updateTask(task.id, { stage: "merging" });
+			const run = loop.runTurn(store.name, task.id);
+			await flushPromises();
+			await marker.stamp(g, store, task.id);
+			marker.resolve(detailsMarkerOutcome(4));
+			await run;
+			await flushPromises();
+
+			const after = (await store.getTask(task.id))!;
+			expect(after.stage).toBe("merging");
+			expect(after.state).toBe("queued");
+			expect(after.holdKind).toBe("gate-slot");
+			expect(after.holdAttempts).toBe(1);
+			expect(after.pendingPrompt).toBe(".");
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("a stale run's marker end does not queue: the reservation names the replacement", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const marker = gateMarkerRun(record);
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+					startRun: marker.startRun,
+				}),
+			);
+			const task = await store.createTask("replaced run");
+			const run = loop.runTurn(store.name, task.id);
+			await flushPromises();
+			const turnId = (await store.listTurns(task.id))
+				.filter((x) => x.endedAt === null)
+				.at(-1)!.id;
+			// A replacement turn took over (the lost-run sweep's requeue): the
+			// reservation now names IT, not the settling run.
+			const replacement = await store.startTurn(task.id, "work", ".", null);
+			await marker.stamp(g, store, task.id, replacement.id);
+			marker.resolve(detailsMarkerOutcome(2));
+			await run;
+			await flushPromises();
+
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("needs_you");
+			// The forged park never starts with the marker, so the hold stamp's
+			// plain-park branch treats it as a plain park and the count restarts.
+			expect(after.needsReason).toBe(
+				"Reported a gate-slot wait, but the board holds no gate-slot reservation for this card and turn; the marker text is kept on the turn.",
+			);
+			expect(after.holdKind).toBeNull();
+			expect(after.holdUntil).toBeNull();
+			expect(after.holdAttempts).toBe(0);
+			// The agent's own report text stays on the settling turn row.
+			const row = (await store.listTurns(task.id)).find((t) => t.id === turnId);
+			expect(row?.details).toContain(`${GATE_SLOT_WAIT} position=2`);
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("a marker end does not queue off another project's reservation with the same card id", async () => {
+		const store = await freshStore();
+		const other = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const marker = gateMarkerRun(record);
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+					startRun: marker.startRun,
+				}),
+			);
+			const task = await store.createTask("same id, other project");
+			const otherTask = await other.createTask("the other project's card");
+			// Same numeric card id in both projects: only the project name separates
+			// the reservations, so this proves the project half of the authority.
+			expect(otherTask.id).toBe(task.id);
+			const run = loop.runTurn(store.name, task.id);
+			await flushPromises();
+			const turnId = (await store.listTurns(task.id))
+				.filter((x) => x.endedAt === null)
+				.at(-1)!.id;
+			await g.gateSlotQueueStamp({
+				project: other.name,
+				task: otherTask.id,
+				turn: turnId,
+				class: "suite",
+				now: 2_000,
+			});
+			marker.resolve(detailsMarkerOutcome(3));
+			await run;
+			await flushPromises();
+
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("needs_you");
+			expect(after.needsReason).toBe(
+				"Reported a gate-slot wait, but the board holds no gate-slot reservation for this card and turn; the marker text is kept on the turn.",
+			);
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("a cancelled card's marker end stays cancelled: the cancel owns the wait", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const marker = gateMarkerRun(record);
+			const projects = new Map([[store.name, fakeProject(store)]]);
+			const loop = holdFollowUps(
+				projects,
+				fakeOps(record, {
+					gateGlobal: () => g,
+					startRun: marker.startRun,
+				}),
+			);
+			const task = await store.createTask("cancelled mid gate");
+			const run = loop.runTurn(store.name, task.id);
+			await flushPromises();
+			await marker.stamp(g, store, task.id);
+			const cancelling = loop.cancel(projects.get(store.name)!, task.id, false);
+			await flushPromises();
+			marker.resolve(detailsMarkerOutcome(1));
+			await cancelling;
+			await run;
+			await flushPromises();
+
+			const after = (await store.getTask(task.id))!;
+			expect(after.cancelledAt).not.toBeNull();
+			expect(after.state).not.toBe("queued");
+			expect(after.holdKind).toBeNull();
+			// The cancel dropped the card's queue rows before the settle ran.
+			expect((await g.gateSlotView()).queue).toHaveLength(0);
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("a details marker beside a real ask parks on the question, not the queue", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const marker = gateMarkerRun(record);
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+					startRun: marker.startRun,
+				}),
+			);
+			const task = await store.createTask("asked mid gate");
+			const run = loop.runTurn(store.name, task.id);
+			await flushPromises();
+			await marker.stamp(g, store, task.id);
+			// The reservation exists, but the agent also asked a genuine question:
+			// the ask outranks the details-form marker and the card parks on it.
+			marker.rounds.at(-1)!.resolve(
+				runResult({
+					asked: [
+						{
+							question: "Which way?",
+							options: [{ label: "A" }, { label: "B" }],
+							multi: false,
+							recommended: null,
+							text: false,
+						},
+					],
+					outcome: detailsMarkerOutcome(1),
+				}),
+			);
+			await run;
+			await flushPromises();
+
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("needs_you");
+			expect(after.needsReason).toContain("Which way?");
+			expect(after.holdAttempts).toBe(0);
+			expect(after.holdKind).toBeNull();
 		} finally {
 			await g.close();
 		}

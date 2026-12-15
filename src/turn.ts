@@ -43,6 +43,7 @@ import {
 	GATE_SLOT_WAIT,
 	type GateSlotHolder,
 	type GateSlotOps,
+	type GateSlotView,
 	reapGateSlotClaims,
 	releaseGateSlotForTask,
 	stampGateSlotHolds,
@@ -13345,14 +13346,71 @@ export function createTurnLoop(
 		return `${GATE_SLOT_PARK_PREFIX} ${attempts} restarts; ${held}.`;
 	}
 
+	/** OTTR-1449: the settle's gate-slot wait authority. The classifier's marker Next
+	 * is only a candidate; the card queues for the slot when the board's own
+	 * reservation names this exact run — the (project, task, turn) triple the
+	 * acquire/queue routes bind from the run token grant (docs/specs/
+	 * full-suite-slot.md). A marker without it is forged text (a quoted marker, a
+	 * stale run's report, another project's card): it parks needs_you with a reason
+	 * that never starts with the marker, so the hold stamp's plain-park branch
+	 * clears a spent hold and the restart count starts fresh. A missing view (no
+	 * gate wiring, or a read fault) preserves the queued Next: liveness reads
+	 * preserve on a fault (the fail-open-liveness blocker), and the bound below
+	 * still caps the loop. */
+	function gateSlotHoldsReservation(
+		view: GateSlotView,
+		project: string,
+		task: string,
+		turn: number,
+	): boolean {
+		const held =
+			view.holder !== null &&
+			view.holder.project === project &&
+			view.holder.task === task &&
+			view.holder.turn === turn;
+		const queued = view.queue.some(
+			(row) =>
+				row.project === project && row.task === task && row.turn === turn,
+		);
+		return held || queued;
+	}
+
 	/** OTTR-1387: the gate-slot loop bound on the classify Next. A marker end (the
 	 * GATE_SLOT_WAIT reason the classifier queued) keeps its queued Next while the
 	 * consecutive marker count stays under the bound; past the bound the Next becomes a
 	 * needs_you park that names the current holder, so a jammed slot asks the operator
 	 * instead of restart-looping. Any other end keeps the Next; the stamp below clears the
-	 * spent count. Returns the Next to write. */
+	 * spent count. Returns the Next to write. OTTR-1449: the reservation authority runs
+	 * first — a marker end without the board's own (project, task, turn)-bound
+	 * reservation parks instead of queueing, before the count moves. */
 	async function planGateSlotBound(st: TurnSettle, next: Next): Promise<Next> {
 		if (next.needsReason?.startsWith(GATE_SLOT_WAIT) !== true) return next;
+		const gate = gateOps();
+		let view: GateSlotView | null = null;
+		if (gate !== null) {
+			try {
+				view = await gate.global.gateSlotView();
+			} catch {
+				view = null; // A global-store fault preserves the queued Next below.
+			}
+		}
+		const turn = st.mx.turn?.id;
+		if (
+			view !== null &&
+			(turn === null ||
+				turn === undefined ||
+				!gateSlotHoldsReservation(view, st.store.name, st.id, turn))
+		) {
+			// Forged marker: the report text (details, summary) stays on the turn row;
+			// this park reason never starts with the marker, so the hold stamp treats
+			// the end as a plain park and the restart count starts fresh.
+			return {
+				stage: next.stage,
+				state: "needs_you",
+				needsReason: `Reported a gate-slot wait, but the board holds no gate-slot reservation for this card and turn; the marker text is kept on the turn.`,
+				pendingPrompt: next.pendingPrompt,
+			};
+		}
 		// The count rides needsReason (the release keeps it; holdKind does not survive
 		// the release's four-field clear): a gate-slot wait before this end grows the
 		// count, any other prior end starts it at 1. Keep this expression in lockstep
@@ -13361,15 +13419,7 @@ export function createTurnLoop(
 			? st.task.holdAttempts + 1
 			: 1;
 		if (attempts < GATE_SLOT_MAX_RESTARTS) return next;
-		const gate = gateOps();
-		let holder: GateSlotHolder | null = null;
-		if (gate !== null) {
-			try {
-				holder = (await gate.global.gateSlotView()).holder;
-			} catch {
-				holder = null; // A global-store fault parks without a holder name.
-			}
-		}
+		const holder = view?.holder ?? null;
 		return {
 			stage: next.stage,
 			state: "needs_you",

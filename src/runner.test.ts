@@ -5222,6 +5222,79 @@ describe("classify gate slot wait", () => {
 			}),
 		).toEqual(queuedForSlot);
 	});
+
+	// OTTR-1449: the tool contract says "reason text", and report_outcome has no
+	// reason field — the live boards (VELV-357, OTTR-1444) put the marker line at
+	// the start of details while the summary stayed human text. The details form
+	// is the same candidate; the settle verifies the reservation behind it.
+	test("a marker at the start of details queues the card too", () => {
+		expect(
+			classify({
+				kind: "work",
+				result: result({
+					outcome: outcome({
+						status: "needs_you",
+						summary: "Suite gate slot still queued (position 6).",
+						details: `${marker} — this card is queued for the host gate slot.`,
+					}),
+				}),
+				git: git(),
+				target: "origin/main",
+				previousError: null,
+			}),
+		).toEqual(queuedForSlot);
+	});
+
+	test("a details marker yields to a genuine ask: the question parks, not the queue", () => {
+		const ask = [
+			{
+				question: "Which way?",
+				options: [{ label: "A" }, { label: "B" }],
+				multi: false,
+				recommended: null,
+				text: false,
+			},
+		];
+		const next = classify({
+			kind: "work",
+			result: result({
+				asked: ask,
+				outcome: outcome({
+					status: "needs_you",
+					summary: "slot busy",
+					details: marker,
+				}),
+			}),
+			git: git(),
+			target: "origin/main",
+			previousError: null,
+		});
+		expect(next.state).toBe("needs_you");
+		expect(next.needsReason).toContain("Which way?");
+	});
+
+	test("a marker quoted inside details (not at the start) is no candidate", () => {
+		expect(
+			classify({
+				kind: "work",
+				result: result({
+					outcome: outcome({
+						status: "needs_you",
+						summary: "stuck",
+						details: `the rule wants ${marker} in the report`,
+					}),
+				}),
+				git: git(),
+				target: "origin/main",
+				previousError: null,
+			}),
+		).toEqual({
+			stage: "in_progress",
+			state: "needs_you",
+			needsReason: "stuck",
+			resumeWaitOrigin: true,
+		});
+	});
 });
 
 describe("classify interrupted delta round", () => {

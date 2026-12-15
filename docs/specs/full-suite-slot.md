@@ -82,8 +82,9 @@ gate_slot { action: "status" }
   the total wait crosses `budgetSeconds` (default 2400) without a grant, the
   tool POSTs `POST /api/gate-slot/queue` (stamps the board-queue hold,
   idempotent) and returns the marker text `GATE_SLOT_WAIT position=<n>` with a
-  note that the card is queued and must end the turn with that marker as its
-  `needs_you` reason.
+  note that the card is queued and must end the turn with that marker line at
+  the start of the report `details` (OTTR-1449: `report_outcome` has no
+  `reason` field, so the contract names the field that exists).
 - Each loop returns one progress line, so a waiting turn never looks idle to
   the supervisor's stale pass (30-minute idle threshold; 240-second requests
   stay far below it). A normal turn has no wall-clock kill; the loop's own
@@ -105,8 +106,9 @@ gate_slot { action: "status" }
 - `status`: returns the holder and the queue, for logs.
 
 The turn that receives `GATE_SLOT_WAIT` reports `needs_you` with that marker
-line as the reason text. The classifier maps that outcome to a queued card
-(below). The turn does not ask a question.
+line at the start of `details` (the prompt's "reason text"; the summary stays
+human text). The classifier maps that outcome to a queued card (below). The
+turn does not ask a question.
 
 ### Server routes
 
@@ -157,6 +159,21 @@ Release runs one transaction, then wakes:
   while the unclaimed row exists), and the reason `waiting for the host gate
   slot (position N)`. No question, no `asked` field. The card renders through
   the existing queued-card hold display.
+- OTTR-1449 marker fields and authority: the marker rides `question` (the
+  pinned machine form) or the start of `details` (the tool contract's field).
+  Either field makes the outcome a CANDIDATE only. The settle
+  (`planGateSlotBound`, src/turn.ts) verifies the board's own reservation
+  before the card queues: a holder or queue row whose `(project, task, turn)`
+  names the settling run. A candidate without it is forged text (a quoted
+  marker, a stale run's report, another project's card with the same id): it
+  parks `needs_you` with a reason that never starts with the marker, so the
+  hold stamp's plain-park branch clears a spent hold and the restart count
+  starts fresh; the report's own text stays on the turn row. A genuine ask
+  (the ask tool ran) outranks the details form: askedRule parks on the
+  question. The question form IS the marker and outranks an ask, as before.
+  A missing gate wiring or a view read fault preserves the queued Next (the
+  liveness rule: unknown is not dead), and the restart bound still caps the
+  loop. The maximum restart count and the queue order stay unchanged.
 - `pickRunnable` keeps its existing `holdUntil` check; no new scheduler rule.
 - `releaseUsageHolds` and the provider-hold paths ignore rows whose
   `hold_kind` is `'gate-slot'`.
