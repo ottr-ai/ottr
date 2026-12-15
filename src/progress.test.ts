@@ -75,6 +75,7 @@ function done(id: string, project: string, commits: number | null): Task {
 		releaseNotes: null,
 		deltaReviews: 0,
 		deltaReviewHead: null,
+		deltaRetries: 0,
 		asked: null,
 		model: null,
 		keptFiles: [],

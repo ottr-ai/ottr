@@ -147,6 +147,58 @@ names the commit this round's settle may advance the base to, nothing else.
   card left `needs_you`. The queued prompt always names `base..head` — the reviewed
   base is the only anchor a queued round may trust.
 
+### The interrupted round
+
+A queued round can stop before its review settles: the run dies (a provider error, a
+model the session cannot restore, a lost worker), or the run ends on a valid gate-slot
+wait (`report_outcome needs_you` whose question carries the `GATE_SLOT_WAIT` marker,
+src/runner.ts `gateSlotWaitRule`). A stop must not spend the round's review, and the
+resume must re-run the same frozen range. Three facts make that possible:
+
+- The turn row of the interrupted run holds the board-authored delta input
+  (`input` with `inputBy "supervisor"`), and the card row holds the round's
+  queue-time state: `deltaReviewHead`, `deltaReviews`, and the unmoved reviewed
+  `base`. Together they are the round's record. A base moves only in a settle
+  that reviewed the range it moves to, so an unfinished round leaves the base
+  alone and the record's range stays the card's live range.
+- Every board auto-resume of an interrupted delta round re-sends that stored
+  input instead of a generic continue marker (`.` or a continuation text): the
+  gate-slot wait rule, the worker-lost, background-wait, packed-refs-lock,
+  OOM, usage-limit, and first model-restore rules, and the image-quarantine
+  requeue. The model-restore requeue already rebuilt the raw input; the delta
+  step above it now writes the same frozen input for every auto-resume.
+- A mid-run steer that lands under an interrupted round rides under the frozen
+  input (the frozen text leads, the steer trails), and the round keeps
+  supervisor authorship: the settle recognizes the round by the input's marker
+  prefix, and an operator note under board scope carries no scope of its own.
+
+The resume stamps `delta_retries` (one per interrupted round, both paths share
+it). `MAX_DELTA_RETRIES = 2`: two retries per interrupted round after its
+initial attempt, shared by gate-wait resumes and operator retries. The count
+resets when a new round queues and when a round settles (the base advance rides
+the settle write, so a finished round's count is spent). A gate wait past the
+bound parks `needs_you` instead of requeueing, with the bound named; it does
+not spend another round. An operator reply past the bound takes the plain reply
+path: the turn runs the reply, the settle runs the delta gate, and the gate
+re-decides like on every other park.
+
+The operator's retry is the plain reply route (`POST .../reply`) on the parked
+card. When the card is an uncancelled release card at `needs_you` with no queued
+prompt, a non-null `deltaReviewHead`, and retries left, the route queues the
+record's input (never the reply text; the reply text lands in the card log),
+stamps the retry, and keeps `deltaReviews` and `deltaReviewHead`. The record is
+valid only when the last turn's input is supervisor-authored, starts with the
+delta marker, and names the card's live `base..deltaReviewHead` pair; a record
+that names an overwritten head or a moved base is stale and the reply takes the
+plain path. A user-authored turn input (`inputBy "user"`) is never a retry
+record, so a reply can not forge one.
+
+If the branch moves during the stop, the resume still finishes the frozen range
+first: the retry ignores the target's new head, the resumed round settles, the
+base advances to the frozen head, and only then does the settle's gate decide
+the normal late range. The card row's partial-update writer carries
+`delta_retries` like `delta_reviews`.
+
 ### The bound
 
 `MAX_DELTA_ROUNDS = 3` counts queued delta rounds (`tasks.delta_reviews`). At the bound
@@ -186,16 +238,19 @@ recognizes a completed delta turn by the last turn's stored `input` starting wit
 
 ## Schema
 
-Two additive columns on `tasks`:
+Three additive columns on `tasks`:
 
 - `delta_reviews INTEGER NOT NULL DEFAULT 0` — queued delta rounds.
 - `delta_review_head TEXT` — the head the queued or last-run delta reviewed; null before
   the first delta.
+- `delta_retries INTEGER NOT NULL DEFAULT 0` — retries spent on the current
+  interrupted round (docs above); reset on a new round's queue and on a round's settle.
 
-SQLite: ordered `addColumn` convergence in `ProjectStore.open`. PostgreSQL: one numbered
-step in `projectMigrations` (`ALTER TABLE tasks ADD COLUMN delta_reviews bigint NOT NULL
-DEFAULT 0; ALTER TABLE tasks ADD COLUMN delta_review_head text`). The shared parity test
-compares the fresh databases. No CHECK constraint changes, so no table rebuild.
+SQLite: ordered `addColumn` convergence in `ProjectStore.open`. PostgreSQL: numbered
+steps in `projectMigrations` (`ALTER TABLE tasks ADD COLUMN delta_reviews bigint NOT NULL
+DEFAULT 0; ALTER TABLE tasks ADD COLUMN delta_review_head text; ALTER TABLE tasks ADD
+COLUMN delta_retries bigint NOT NULL DEFAULT 0`). The shared parity test compares the
+fresh databases. No CHECK constraint changes, so no table rebuild.
 
 ## Boundaries
 
@@ -213,7 +268,9 @@ compares the fresh databases. No CHECK constraint changes, so no table rebuild.
   turn start loudly and parks the card.
 - `delta_review_head` on a card whose delta turn failed to dispatch (a dead worker, a
   model outage) is stale until the next gate run overwrites it; the bound counts queued
-  rounds, so a failed run consumes a round.
+  rounds, so a failed run consumes a round. The round's retries do not: a recoverable
+  stop re-sends the frozen input within `MAX_DELTA_RETRIES` (docs above), and only a
+  settle that reviews the range moves the base or spends a new round.
 
 ## Alternatives considered
 
@@ -237,6 +294,17 @@ compares the fresh databases. No CHECK constraint changes, so no table rebuild.
   only the commits after the first delta's head.
 - A test: the round bound parks the card with the bound reason.
 - A test: two overlapping delta-review route calls queue exactly one delta.
+- A test: a delta round stops on a valid gate-slot wait, and the auto-resume re-queues
+  the frozen input with the round's number and head kept, one retry stamped, and the
+  base unmoved; the resumed review alone moves the base and the publish receives it.
+- A test: the run dies at a model start failure, the auto-retry carries the frozen
+  input, and an operator reply on the second failure's park re-queues the record's
+  input — never the reply text — with the round number kept.
+- A test: the branch moves during the stop, the retry finishes the frozen range, and
+  the normal late-range decision runs only after that settle.
+- A test: a stale record (an overwritten head or a moved base) and a user-authored
+  turn input take the plain reply path and change nothing.
+- A test: the retry bound parks a past-bound gate wait and refuses a past-bound reply.
 - `src/store.test.ts`: the columns round-trip and survive a reopen; the PostgreSQL parity
   test covers the new step.
 - A UI test and a screenshot of the drawer with the delta review state.

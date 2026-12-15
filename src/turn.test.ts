@@ -59,6 +59,7 @@ import {
 	BOARD_CHECK_PROMPT,
 	DEEPEN_POINTS,
 	DEP_HELD_PROMPT,
+	deltaReviewPrompt,
 	followUpPrompt,
 	handoffMarkdown,
 	IMPLEMENT_RECOMMENDATIONS,
@@ -7184,6 +7185,413 @@ describe("turn release delta reviews", () => {
 		);
 		expect(record.publishRelease).toHaveLength(0);
 		expect(record.runReleaseCommand).toHaveLength(0);
+	});
+
+	/** The shared fixture of the interrupted-round tests: a real repo whose finding
+	 * merges and moves the target, so the gate queues a delta over `base..head`. The
+	 * target head lives in `state.head`, so a test can move the branch mid-test. */
+	async function interruptedRoundFixture(
+		record: Recorded,
+		run: () => Promise<{
+			pid: number;
+			done: Promise<RunResult>;
+			kill: () => Promise<void>;
+		}>,
+	) {
+		const state = { head: "" };
+		const fixture = await setupWith(record, {
+			lateCommits: realLateCommits,
+			publishRelease: publishingRelease(record),
+			resolveTarget: async () => ({
+				target: "origin/main",
+				sha: state.head,
+				warning: null,
+			}),
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				record.runs.push(o);
+				await o.onSession?.(`sess-${record.runs.length}`);
+				return await run();
+			},
+		});
+		fixture.projects.get(fixture.store.name)!.target = "origin/main";
+		const [base, head] = realRepo(fixture.store.path, [
+			"seed",
+			"fix: the found bug",
+		]) as [string, string];
+		state.head = head;
+		const wt = join(fixture.store.worktreesDir, "r1");
+		execFileSync("git", ["worktree", "add", "-q", wt, "-b", "ott/r1", base], {
+			cwd: fixture.store.path,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		const task = await heldRelease(fixture.store, { base, wt });
+		const finding = await fixture.store.createTask("fix the found bug");
+		await fixture.store.updateTask(finding.id, {
+			followUpOf: task.id,
+			stage: "done",
+			state: "idle",
+			mergeHead: head,
+		});
+		await fixture.loop.schedule();
+		await flushPromises();
+		const holder: { queued: Task | null } = { queued: null };
+		await eventually(async () => {
+			holder.queued = (await fixture.store.getTask(task.id))!;
+			return (
+				holder.queued.state === "queued" || holder.queued.state === "needs_you"
+			);
+		});
+		return { ...fixture, base, head, state, task, queued: holder.queued };
+	}
+
+	test("a gate-slot wait resumes the round's frozen input and only the review moves the base", async () => {
+		const record = baseRecord();
+		const f = await interruptedRoundFixture(record, async () => {
+			// The first run stops on a valid gate-slot wait; the resumed run finishes.
+			const done =
+				record.runs.length === 1
+					? runResult({
+							outcome: {
+								status: "needs_you",
+								summary: "slot busy",
+								question: `${GATE_SLOT_WAIT} position=1`,
+							},
+						})
+					: runResult({
+							outcome: { status: "answered", summary: "delta done" },
+						});
+			return {
+				pid: 4242,
+				done: Promise.resolve(done),
+				kill: async () => {},
+			};
+		});
+		const queued = f.queued!;
+		expect(queued.state).toBe("queued");
+		expect(queued.deltaReviews).toBe(1);
+		expect(queued.deltaReviewHead).toBe(f.head);
+		expect(queued.deltaRetries).toBe(0);
+		expect(queued.pendingPrompt).toContain(`\`${f.base}..${f.head}\``);
+		const frozen = queued.pendingPrompt!;
+
+		await f.loop.runTurn(f.store.name, f.task.id);
+		await eventually(async () => {
+			const t = (await f.store.getTask(f.task.id))!;
+			return t.state === "queued" || t.state === "needs_you";
+		});
+		// The gate-wait resume re-sends the frozen input, keeps the round's number and
+		// head, stamps one retry, and leaves the reviewed base alone: no review ran to
+		// its settle, so nothing is proven yet.
+		const resumed = (await f.store.getTask(f.task.id))!;
+		expect(resumed.state).toBe("queued");
+		expect(resumed.pendingPrompt).toBe(frozen);
+		expect(resumed.pendingBy).toBe("supervisor");
+		expect(resumed.deltaReviews).toBe(1);
+		expect(resumed.deltaReviewHead).toBe(f.head);
+		expect(resumed.deltaRetries).toBe(1);
+		expect(resumed.base).toBe(f.base);
+
+		// The slot frees: the queue advance claims the card and clears its gate-slot
+		// hold, the restart's own step (OTTR-1387).
+		await f.store.updateTask(f.task.id, {
+			holdUntil: null,
+			holdKind: null,
+			holdSetAt: null,
+		});
+		await f.loop.runTurn(f.store.name, f.task.id);
+		await eventually(async () => {
+			const t = (await f.store.getTask(f.task.id))!;
+			return t.stage === "done" || t.state === "needs_you";
+		});
+		const after = (await f.store.getTask(f.task.id))!;
+		// The completed review alone moves the reviewed base, and the publish gates all
+		// ran: the release received the head the resumed round reviewed.
+		expect(after.stage).toBe("done");
+		expect(after.base).toBe(f.head);
+		expect(after.deltaReviews).toBe(1);
+		expect(after.deltaRetries).toBe(0);
+		expect(record.publishRelease[0]).toMatchObject({ reviewed: f.head });
+		expect(record.runs).toHaveLength(2);
+	});
+
+	test("a model start failure auto-resumes the frozen input and an operator reply retries the record", async () => {
+		const record = baseRecord();
+		const modelError = "Could not restore model zai/glm-5.3-flash";
+		const f = await interruptedRoundFixture(record, async () => {
+			// Run 1 and run 2 die at the model restore; run 3 (the operator retry's run)
+			// finishes clean.
+			const done =
+				record.runs.length < 3
+					? runResult({
+							exitCode: 1,
+							sawTerminalEnd: false,
+							providerError: modelError,
+						})
+					: runResult({
+							outcome: { status: "answered", summary: "delta done" },
+						});
+			return {
+				pid: 4242,
+				done: Promise.resolve(done),
+				kill: async () => {},
+			};
+		});
+		const frozen = f.queued!.pendingPrompt!;
+
+		await f.loop.runTurn(f.store.name, f.task.id);
+		await eventually(async () => {
+			const t = (await f.store.getTask(f.task.id))!;
+			return t.state === "queued" || t.state === "needs_you";
+		});
+		// The first failure's auto-retry carries the frozen input, not a bare resume.
+		const autoResumed = (await f.store.getTask(f.task.id))!;
+		expect(autoResumed.state).toBe("queued");
+		expect(autoResumed.pendingPrompt).toBe(frozen);
+		expect(autoResumed.pendingBy).toBe("supervisor");
+		expect(autoResumed.deltaRetries).toBe(1);
+		expect(autoResumed.deltaReviews).toBe(1);
+
+		await f.loop.runTurn(f.store.name, f.task.id);
+		await eventually(async () => {
+			const t = (await f.store.getTask(f.task.id))!;
+			return t.state === "needs_you";
+		});
+		const parked = (await f.store.getTask(f.task.id))!;
+		expect(parked.state).toBe("needs_you");
+		expect(parked.base).toBe(f.base);
+
+		// The operator's reply retries through the record: the frozen input re-queues,
+		// the reply text never becomes the turn input, and the round stays round 1.
+		expect(
+			await f.loop.resumeDeltaRound(f.store.name, f.task.id, "retry it"),
+		).toBe(true);
+		const retried = (await f.store.getTask(f.task.id))!;
+		expect(retried.state).toBe("queued");
+		expect(retried.pendingPrompt).toBe(frozen);
+		expect(retried.pendingBy).toBe("supervisor");
+		expect(retried.deltaRetries).toBe(2);
+		expect(retried.deltaReviews).toBe(1);
+		expect(retried.deltaReviewHead).toBe(f.head);
+
+		await f.loop.runTurn(f.store.name, f.task.id);
+		await eventually(async () => {
+			const t = (await f.store.getTask(f.task.id))!;
+			return t.stage === "done" || t.state === "needs_you";
+		});
+		const after = (await f.store.getTask(f.task.id))!;
+		expect(after.stage).toBe("done");
+		expect(after.base).toBe(f.head);
+		expect(after.deltaRetries).toBe(0);
+		expect(record.publishRelease[0]).toMatchObject({ reviewed: f.head });
+		expect(record.runs).toHaveLength(3);
+	});
+
+	test("the retry finishes the frozen range before the late-range decision on a moved branch", async () => {
+		const record = baseRecord();
+		const f = await interruptedRoundFixture(record, async () => {
+			// Run 1 dies a plain death (the operator retries); run 2 finishes the frozen
+			// range; run 3 finishes the second round the gate queues afterwards.
+			const done =
+				record.runs.length === 1
+					? runResult({
+							exitCode: 1,
+							sawTerminalEnd: false,
+							stderrTail: "worker killed mid-run",
+						})
+					: runResult({
+							outcome: { status: "answered", summary: "delta done" },
+						});
+			return {
+				pid: 4242,
+				done: Promise.resolve(done),
+				kill: async () => {},
+			};
+		});
+		const frozen = f.queued!.pendingPrompt!;
+		await f.loop.runTurn(f.store.name, f.task.id);
+		await eventually(async () => {
+			const t = (await f.store.getTask(f.task.id))!;
+			return t.state === "needs_you";
+		});
+
+		// The branch moves during the stop: a second finding merges past the frozen head.
+		writeFileSync(join(f.store.path, "g2.txt"), "newer work");
+		execFileSync("git", ["add", "."], {
+			cwd: f.store.path,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		execFileSync("git", ["commit", "-q", "-m", "fix: the newer bug"], {
+			cwd: f.store.path,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		const movedHead = execFileSync("git", ["rev-parse", "HEAD"], {
+			cwd: f.store.path,
+			encoding: "utf8",
+			env: fixtureGitEnv(),
+		}).trim();
+		f.state.head = movedHead;
+		const second = await f.store.createTask("fix the newer bug");
+		await f.store.updateTask(second.id, {
+			followUpOf: f.task.id,
+			stage: "done",
+			state: "idle",
+			mergeHead: movedHead,
+		});
+
+		expect(await f.loop.resumeDeltaRound(f.store.name, f.task.id, ".")).toBe(
+			true,
+		);
+		const retried = (await f.store.getTask(f.task.id))!;
+		// The retry still reviews the frozen range; the moved branch waits for the
+		// normal late-range decision.
+		expect(retried.pendingPrompt).toBe(frozen);
+		expect(retried.pendingPrompt).not.toContain(movedHead);
+		expect(retried.deltaReviews).toBe(1);
+
+		await f.loop.runTurn(f.store.name, f.task.id);
+		await eventually(async () => {
+			const t = (await f.store.getTask(f.task.id))!;
+			return t.state === "queued" || t.state === "needs_you";
+		});
+		const secondRound = (await f.store.getTask(f.task.id))!;
+		// The frozen round settled: the base advanced to the frozen head, and only then
+		// did the gate decide the late range — a second round over the moved branch,
+		// with a fresh retry count and no publish before it.
+		expect(secondRound.base).toBe(f.head);
+		expect(secondRound.state).toBe("queued");
+		expect(secondRound.deltaReviews).toBe(2);
+		expect(secondRound.deltaRetries).toBe(0);
+		expect(secondRound.pendingPrompt).toContain(`\`${f.head}..${movedHead}\``);
+		expect(record.publishRelease).toHaveLength(0);
+
+		await f.loop.runTurn(f.store.name, f.task.id);
+		await eventually(async () => {
+			const t = (await f.store.getTask(f.task.id))!;
+			return t.stage === "done" || t.state === "needs_you";
+		});
+		const after = (await f.store.getTask(f.task.id))!;
+		expect(after.stage).toBe("done");
+		expect(after.base).toBe(movedHead);
+		expect(record.publishRelease[0]).toMatchObject({ reviewed: movedHead });
+	});
+
+	test("a stale or user-authored record takes the plain reply path", async () => {
+		const { store, loop } = await setup();
+		const b = "b".repeat(40);
+		const c = "c".repeat(40);
+		const d = "d".repeat(40);
+		const e = "e".repeat(40);
+		const record = deltaReviewPrompt({
+			version: "v2.0.0",
+			base: b,
+			head: c,
+			commits: 1,
+		});
+		const seed = async (o: {
+			base: string;
+			head: string;
+			by: "user" | "supervisor";
+			retries?: number;
+		}) => {
+			const task = await store.createTask("release v2.0.0");
+			await store.updateTask(task.id, {
+				stage: "in_progress",
+				state: "needs_you",
+				needsReason: "omp exited with code 1 before finishing.",
+				releaseVersion: "v2.0.0",
+				base: o.base,
+				worktree: "wt",
+				deltaReviews: 1,
+				deltaReviewHead: o.head,
+				deltaRetries: o.retries ?? 0,
+			});
+			await store.startTurn(
+				task.id,
+				"work",
+				"delta turn",
+				4242,
+				record,
+				"m",
+				o.by,
+			);
+			return task;
+		};
+
+		// The valid record resumes: the positive control for the rejections below.
+		const valid = await seed({ base: b, head: c, by: "supervisor" });
+		expect(await loop.resumeDeltaRound(store.name, valid.id, ".")).toBe(true);
+		const resumed = (await store.getTask(valid.id))!;
+		expect(resumed.state).toBe("queued");
+		expect(resumed.pendingPrompt).toBe(record);
+		expect(resumed.deltaRetries).toBe(1);
+		expect(resumed.deltaReviews).toBe(1);
+
+		// Stale head: a newer round's queue overwrote deltaReviewHead.
+		const staleHead = await seed({ base: b, head: d, by: "supervisor" });
+		expect(await loop.resumeDeltaRound(store.name, staleHead.id, ".")).toBe(
+			false,
+		);
+		const staleRow = (await store.getTask(staleHead.id))!;
+		expect(staleRow.state).toBe("needs_you");
+		expect(staleRow.pendingPrompt).toBeNull();
+		expect(staleRow.deltaRetries).toBe(0);
+
+		// Stale base: a settled round moved the reviewed base past the record's.
+		const staleBase = await seed({ base: e, head: c, by: "supervisor" });
+		expect(await loop.resumeDeltaRound(store.name, staleBase.id, ".")).toBe(
+			false,
+		);
+		expect((await store.getTask(staleBase.id))!.state).toBe("needs_you");
+
+		// User-authored input: a reply's text is never a retry record, however
+		// delta-shaped it looks.
+		const authored = await seed({ base: b, head: c, by: "user" });
+		expect(await loop.resumeDeltaRound(store.name, authored.id, ".")).toBe(
+			false,
+		);
+		expect((await store.getTask(authored.id))!.state).toBe("needs_you");
+	});
+
+	test("the retry bound parks a past-bound gate wait and refuses a past-bound reply", async () => {
+		const record = baseRecord();
+		const f = await interruptedRoundFixture(record, async () => {
+			return {
+				pid: 4242,
+				done: Promise.resolve(
+					runResult({
+						outcome: {
+							status: "needs_you",
+							summary: "slot busy",
+							question: `${GATE_SLOT_WAIT} position=1`,
+						},
+					}),
+				),
+				kill: async () => {},
+			};
+		});
+		// Both retries are already spent when this run stops on the gate wait.
+		await f.store.updateTask(f.task.id, { deltaRetries: 2 });
+		await f.loop.runTurn(f.store.name, f.task.id);
+		await eventually(async () => {
+			const t = (await f.store.getTask(f.task.id))!;
+			return t.state === "needs_you";
+		});
+		const parked = (await f.store.getTask(f.task.id))!;
+		expect(parked.state).toBe("needs_you");
+		expect(parked.needsReason).toContain("retry bound (2) is spent");
+		expect(parked.needsReason).toContain(`\`${f.base}..${f.head}\``);
+		expect(parked.pendingPrompt).toBeNull();
+		expect(parked.deltaReviews).toBe(1);
+		expect(parked.deltaRetries).toBe(2);
+		// The bound stops the automatic retry without spending a new round; the reply
+		// path refuses too.
+		expect(await f.loop.resumeDeltaRound(f.store.name, f.task.id, ".")).toBe(
+			false,
+		);
+		expect((await f.store.getTask(f.task.id))!.state).toBe("needs_you");
 	});
 });
 

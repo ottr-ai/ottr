@@ -825,6 +825,13 @@ interface AppDeps {
 		head: string,
 		commits: number,
 	): Promise<boolean>;
+	/** OTTR-1451: retries an interrupted delta round through the turn loop's
+	 * compare-and-set (docs/specs/release-delta-review.md "The interrupted round");
+	 * the reply route calls it on a parked release card. Queues the round's
+	 * board-authored record input, stamps the retry, and keeps the round's number and
+	 * head; false leaves the reply on the plain path. Optional only so narrow
+	 * route-test mounts that never call the route stay type-valid. */
+	resumeDeltaRound?(name: string, id: string, note: string): Promise<boolean>;
 	finishKept(
 		e: Entry,
 		id: string,
@@ -14882,6 +14889,26 @@ export async function createApp(deps: AppDeps) {
 		await deps.schedule();
 		return await taskResponse(e, task.id);
 	}
+	/** OTTR-1451: the plain reply on an interrupted delta round retries the round's
+	 * record (docs/specs/release-delta-review.md "The interrupted round"): the turn
+	 * loop's compare-and-set queues the frozen board-authored input and stamps the
+	 * retry. Null takes the plain reply path — a non-release card, a card not waiting at
+	 * needs_you, an unwired mount, or the retry bound spent. The bound's exhaustion
+	 * keeps the reply plain on purpose: the turn runs the reply and the settle's gate
+	 * re-decides like on every other park. */
+	async function deltaRoundReply(
+		e: Entry,
+		task: Task,
+		trimmed: string,
+	): Promise<Response | null> {
+		if (task.releaseVersion === null || task.state !== "needs_you") return null;
+		const resume = deps.resumeDeltaRound;
+		if (resume === undefined) return null;
+		const queued = await resume(e.store.name, task.id, trimmed);
+		if (!queued) return null;
+		await deps.schedule();
+		return await taskResponse(e, task.id);
+	}
 	/** The gate park's Start anyway reply (docs/specs/prompt-gate.md): it approves the parked
 	 * prompt without a gate pass, so the next start skips the gate for this exact text. Any
 	 * other reply falls through to the queue and the gate re-runs on the next start. The
@@ -15451,6 +15478,14 @@ export async function createApp(deps: AppDeps) {
 		if (start !== null) return start;
 		const fix = await prFeedbackFixReply(e, task, trimmed || ".", names);
 		if (fix !== null) return fix;
+		// OTTR-1451: a plain reply on an interrupted delta round routes through the
+		// round's record — the frozen board-authored input re-queues (never the reply
+		// text), one retry stamps, and the round's number and head stay
+		// (docs/specs/release-delta-review.md "The interrupted round"). A picture reply
+		// keeps the plain path, which queues the images with it.
+		const resumed =
+			names.length === 0 ? await deltaRoundReply(e, task, trimmed) : null;
+		if (resumed !== null) return resumed;
 		await updateSnapshot(e, task, {
 			// "." keeps pendingPrompt non-null for a picture-only reply (see steer). A steer
 			// queued before the stop stays: the reply goes under it, and Resume (".") sends it alone.

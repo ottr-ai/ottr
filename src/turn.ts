@@ -164,11 +164,15 @@ import type {
 	runReleaseCommand,
 } from "./release.ts";
 import {
+	type DeltaRetry,
+	deltaRangeFromInput,
+	deltaRetriesSpentReason,
 	hostedGh,
 	type LateCommitInfo,
 	lateCommits,
 	lateNotes,
 	lateRangeFromFindings,
+	MAX_DELTA_RETRIES,
 	MAX_DELTA_ROUNDS,
 	ownerRepo,
 } from "./release.ts";
@@ -1977,6 +1981,13 @@ export interface TurnLoop {
 		head: string,
 		commits: number,
 	): Promise<boolean>;
+	/** OTTR-1451: retries an interrupted delta round on a release card that waits at
+	 * needs_you (docs/specs/release-delta-review.md "The interrupted round"). The reply
+	 * route calls it with the reply's text for the card log only; the queue is one
+	 * compare-and-set transaction that re-sends the round's board-authored record input,
+	 * stamps one retry, and keeps the round's number and head. False: the card moved on,
+	 * the record is stale or user-authored, or the retry bound is spent. */
+	resumeDeltaRound(name: string, id: string, note: string): Promise<boolean>;
 	/** The 5 s tick: dispatch plus the landed-writes check (OTTR-884). */
 	scheduleTick(): Promise<void>;
 	runTurn(name: string, id: string): Promise<void>;
@@ -2295,6 +2306,11 @@ type TurnSettle = {
 	 * transform; main-guard ask, kept files, a merge hold after it) is a different
 	 * object, and settleResumeWait plus planSettleWrite compare identity. */
 	resumeWaitPark: Next | null;
+	/** OTTR-1451 (docs/specs/release-delta-review.md "The interrupted round"): the
+	 * interrupted delta round's resume verdict for this settle, computed in
+	 * classifyTurnEnd over the run's delivered input and the card's queue-time state.
+	 * Null when this run was not an interrupted round's run. */
+	deltaRetry: DeltaRetry | null;
 	/** The exact commit the last successful target-ref operation applies. */
 	mainTip: string | null;
 	/** OTTR-1412: the open merge turn's card whose landing adjudicates the tip this
@@ -4392,6 +4408,7 @@ export function createTurnLoop(
 		pendingBy: "supervisor";
 		deltaReviews: number;
 		deltaReviewHead: string;
+		deltaRetries: number;
 	} {
 		return {
 			stage: "in_progress",
@@ -4406,6 +4423,9 @@ export function createTurnLoop(
 			pendingBy: "supervisor",
 			deltaReviews: task.deltaReviews + 1,
 			deltaReviewHead: head,
+			// A new round starts its own retry count (docs/specs/
+			// release-delta-review.md "The interrupted round").
+			deltaRetries: 0,
 		};
 	}
 
@@ -4420,7 +4440,11 @@ export function createTurnLoop(
 	async function settledDelta(
 		st: TurnSettle,
 		lastTurn: Turn | null,
-	): Promise<{ base: string; releaseNotes: string } | null> {
+	): Promise<{
+		base: string;
+		releaseNotes: string;
+		deltaRetries: number;
+	} | null> {
 		if (
 			lastTurn === null ||
 			lastTurn.input === null ||
@@ -4443,7 +4467,55 @@ export function createTurnLoop(
 		return {
 			base: head,
 			releaseNotes: lateNotes(st.task.releaseNotes ?? "", marked),
+			// The round finished, so its retry count is spent history: the next
+			// interruption starts fresh (docs/specs/release-delta-review.md).
+			deltaRetries: 0,
 		};
+	}
+
+	/** The interrupted round's resume verdict for this settle
+	 * (docs/specs/release-delta-review.md "The interrupted round"): exists only when this
+	 * run's delivered input IS the round's board-authored delta input — the interrupted
+	 * run itself — and the card still holds that round's queue-time state. The record is
+	 * the input text plus the card's `base`/`deltaReviewHead`/`deltaRetries`: a newer
+	 * round's queue overwrites the head, a settled round moves the base, so a mismatch
+	 * reads as stale and returns null (the rules keep today's behavior). Past
+	 * MAX_DELTA_RETRIES the verdict is "spent": auto-resumes park instead of requeueing. */
+	function deltaRoundRetry(task: Task, input: TurnInput): DeltaRetry | null {
+		if (
+			task.releaseVersion === null ||
+			task.base === null ||
+			task.deltaReviewHead === null
+		)
+			return null;
+		const text = input.pending;
+		if (
+			text === null ||
+			(input.live.pendingBy ?? "user") !== "supervisor" ||
+			!text.startsWith(DELTA_REVIEW_INPUT_PREFIX)
+		)
+			return null;
+		const range = deltaRangeFromInput(text);
+		if (
+			range === null ||
+			range.base !== task.base ||
+			range.head !== task.deltaReviewHead
+		)
+			return null;
+		return task.deltaRetries >= MAX_DELTA_RETRIES
+			? {
+					kind: "spent",
+					reason: deltaRetriesSpentReason(
+						task.base,
+						task.deltaReviewHead,
+						task.deltaRetries,
+					),
+				}
+			: {
+					kind: "retry",
+					input: text,
+					deltaRetries: task.deltaRetries + 1,
+				};
 	}
 
 	/** OTTR-1025: the release tag's commit is the pinned origin's own tip, read with
@@ -5114,6 +5186,9 @@ export function createTurnLoop(
 				pendingBy: "supervisor",
 				deltaReviews: current.deltaReviews + 1,
 				deltaReviewHead: head,
+				// A new round starts its own retry count (docs/specs/
+				// release-delta-review.md "The interrupted round").
+				deltaRetries: 0,
 			});
 			return true;
 		});
@@ -5122,6 +5197,88 @@ export function createTurnLoop(
 				e.store,
 				id,
 				`delta review queued from the drawer: round ${task.deltaReviews + 1} over ${commits} late commit(s), worktree at ${head.slice(0, 7)}`,
+			);
+		return queued;
+	}
+
+	/** OTTR-1451: the operator retry of an interrupted delta round
+	 * (docs/specs/release-delta-review.md "The interrupted round"). The reply route calls
+	 * this on a parked release card; when the round's record is valid, the route queues
+	 * the record's board-authored delta input — never the reply text — stamps one retry,
+	 * and keeps the round's number and head. The record is the last turn's supervisor
+	 * input naming the card's live `base..deltaReviewHead` pair: a newer round's queue
+	 * overwrites the head, a settled round moves the base, either makes the record stale,
+	 * and a user-authored input is never a record. One compare-and-set transaction, like
+	 * the drawer's queue: the card must still wait at needs_you uncancelled with no
+	 * queued prompt and retries left, or nothing queues. */
+	async function resumeDeltaRound(
+		name: string,
+		id: string,
+		note: string,
+	): Promise<boolean> {
+		const e = projects.get(name);
+		if (e === undefined) return false;
+		const task = await e.store.getTask(id);
+		if (
+			task === null ||
+			task.cancelledAt !== null ||
+			task.releaseVersion === null ||
+			task.base === null ||
+			task.deltaReviewHead === null ||
+			task.pendingPrompt !== null ||
+			task.state !== "needs_you" ||
+			task.deltaRetries >= MAX_DELTA_RETRIES
+		)
+			return false;
+		const last = (await e.store.listTurns(id)).at(-1) ?? null;
+		if (
+			last === null ||
+			last.input === null ||
+			(last.inputBy ?? "user") !== "supervisor" ||
+			!last.input.startsWith(DELTA_REVIEW_INPUT_PREFIX)
+		)
+			return false;
+		const range = deltaRangeFromInput(last.input);
+		if (
+			range === null ||
+			range.base !== task.base ||
+			range.head !== task.deltaReviewHead
+		)
+			return false;
+		const queued = await e.store.transaction(async () => {
+			const current = await e.store.getTask(id);
+			if (
+				current === null ||
+				current.cancelledAt !== null ||
+				current.pendingPrompt !== null ||
+				current.state !== "needs_you" ||
+				current.revision !== task.revision ||
+				current.base !== task.base ||
+				current.deltaReviewHead !== task.deltaReviewHead ||
+				current.deltaRetries !== task.deltaRetries
+			)
+				return false;
+			await e.store.updateTask(id, {
+				stage: "in_progress",
+				state: "queued",
+				needsReason: null,
+				pendingPrompt: last.input,
+				pendingBy: "supervisor",
+				deltaRetries: current.deltaRetries + 1,
+				// A plain reply's queue clears the same card state (replyPatch).
+				holdUntil: null,
+				queuedAt: Date.now(),
+				asked: null,
+				resumeAfter: null,
+				resumeWhenDone: null,
+			});
+			return true;
+		});
+		if (queued)
+			await appendLog(
+				e.store,
+				id,
+				`delta round resumed from the board record: retry ${task.deltaRetries + 1} of ${MAX_DELTA_RETRIES} over ${task.base.slice(0, 7)}..${task.deltaReviewHead.slice(0, 7)}${note === "" ? "" : ` (reply note: ${note.slice(0, 120)})`}`,
 			);
 		return queued;
 	}
@@ -8657,6 +8814,7 @@ export function createTurnLoop(
 			holdPark: null,
 			resumeWait: { resumeAfter: null, resumeWhenDone: null },
 			resumeWaitPark: null,
+			deltaRetry: null,
 			mainTip: null,
 			mainGuardWait: null,
 			mainGuardPark: null,
@@ -10817,6 +10975,11 @@ export function createTurnLoop(
 			return (await st.store.listTurns(st.id)).at(-2)?.error ?? null;
 		});
 		st.research = st.wasResearch && !demoted;
+		// OTTR-1451: the interrupted delta round's resume verdict (docs/specs/
+		// release-delta-review.md "The interrupted round"); null for every other turn.
+		// resumeInterruptedDelta reads it off the settle state below classify.
+		const deltaRetry = deltaRoundRetry(st.task, st.input);
+		st.deltaRetry = deltaRetry;
 		// listTurns ends with this turn; the one before it tells classify whether this exit repeats.
 		let next = classify({
 			kind: st.kind,
@@ -10827,6 +10990,7 @@ export function createTurnLoop(
 			grill: st.idn.grill,
 			target: st.header.target,
 			previousError,
+			deltaRetry,
 			...(st.vmOut !== null ? { vmDirty: st.vmOut.dirty } : {}),
 			images: st.input.imagePaths.length,
 			http400: () =>
@@ -11613,11 +11777,15 @@ export function createTurnLoop(
 		);
 		settled = await quarantineTurnImages(st, settled);
 		settled = await requeueModelRestore(st, settled);
+		settled = await resumeInterruptedDelta(st, settled);
 		// A run that could not restore its model never delivered this turn's reply: the retry
-		// sends it again, with any steering that landed meanwhile.
+		// sends it again, with any steering that landed meanwhile. An interrupted delta
+		// round's resume Next (deltaRetries stamped) waits the same way: the round's frozen
+		// scope leads and a mid-run steer delivers after the round.
 		const restoreRetry =
 			settled.state === "queued" &&
-			settled.needsReason?.startsWith(MODEL_RESTORE) === true;
+			(settled.needsReason?.startsWith(MODEL_RESTORE) === true ||
+				settled.deltaRetries !== undefined);
 		settled = await settleSteered(st, settled, restoreRetry);
 		settled = await settleReportedDeps(st, settled);
 		settled = await settleResumeWait(st, settled);
@@ -11696,6 +11864,46 @@ export function createTurnLoop(
 				steerLanded || st.input.live.pendingBy === null
 					? "user"
 					: st.input.live.pendingBy,
+		};
+	}
+
+	/** OTTR-1451: an interrupted delta round's auto-resume carries the frozen input
+	 * (docs/specs/release-delta-review.md "The interrupted round"). Every queued
+	 * auto-resume Next re-sends the record's board-authored delta input instead of a
+	 * generic continue marker or continuation text, stamps the retry, and keeps the
+	 * round's number and head; a past-bound verdict parks instead of requeueing. A
+	 * mid-run steer rides under the frozen input (the round's scope leads, the steer
+	 * trails) and the round keeps supervisor authorship, because the settle recognizes
+	 * the round by the input's marker prefix — a user-titled queue would drop the base
+	 * advance. Runs before settleSteered so the steer-wait (restoreRetry) sees the
+	 * stamped Next. */
+	async function resumeInterruptedDelta(
+		st: TurnSettle,
+		next: Next,
+	): Promise<Next> {
+		const retry = st.deltaRetry;
+		if (retry === null) return next;
+		if (retry.kind === "spent")
+			// Only an auto-resume must stop: a park already stops, and the gate-slot
+			// wait's queue is the one auto-resume that must turn into the bound park.
+			return next.state === "queued"
+				? {
+						stage: next.stage,
+						state: "needs_you",
+						needsReason: retry.reason,
+					}
+				: next;
+		if (next.state !== "queued") return next;
+		const steer = (await st.store.getTask(st.id))?.pendingPrompt ?? null;
+		const prompt =
+			steer === null || steer === "" || steer === "."
+				? retry.input
+				: `${retry.input}\n\n${steer}`;
+		return {
+			...next,
+			pendingPrompt: prompt,
+			pendingBy: "supervisor",
+			deltaRetries: retry.deltaRetries,
 		};
 	}
 
@@ -13590,6 +13798,7 @@ export function createTurnLoop(
 				holdRole?: string | null;
 				deltaReviews?: number;
 				deltaReviewHead?: string | null;
+				deltaRetries?: number;
 				base?: string;
 				releaseNotes?: string;
 		  }
@@ -13608,6 +13817,9 @@ export function createTurnLoop(
 			}),
 			...(next.deltaReviewHead !== undefined && {
 				deltaReviewHead: next.deltaReviewHead,
+			}),
+			...(next.deltaRetries !== undefined && {
+				deltaRetries: next.deltaRetries,
 			}),
 			...(next.base !== undefined && { base: next.base }),
 			...(next.releaseNotes !== undefined && {
@@ -16442,6 +16654,7 @@ export function createTurnLoop(
 	return {
 		schedule,
 		queueDeltaReview,
+		resumeDeltaRound,
 		/** The 5 s tick's entry: dispatch and sweeps without the write-driven
 		 * entry publish; publishes only when a store write landed (OTTR-884). */
 		scheduleTick,

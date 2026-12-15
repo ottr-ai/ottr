@@ -676,6 +676,10 @@ export interface Task {
 	 * before the first. The next delta's range starts here, and a clean delta moves the
 	 * card's base to it. */
 	deltaReviewHead: string | null;
+	/** Release cards only: retries spent on the current interrupted delta round
+	 * (docs/specs/release-delta-review.md "The interrupted round"); reset when a new
+	 * round queues and when a round settles. */
+	deltaRetries: number;
 	/** Outstanding agent ask (JSON in the DB): the "?" badge and the clickable choices in the drawer. */
 	asked: AskQuestion[] | null;
 	/** Comprehension-gate state (JSON in the DB, OTTR-823); null = the gate never ran on this card. */
@@ -1195,9 +1199,13 @@ export interface Next {
 	 * each column. A queued delta carries deltaReviews (the incremented round count) and
 	 * deltaReviewHead (the head the delta reviews); a settled delta clears deltaReviewHead
 	 * semantics by moving the card's base to it on the clean path — the base and the notes
-	 * gain ride this same Next, so they land in the outcome write's transaction. */
+	 * gain ride this same Next, so they land in the outcome write's transaction.
+	 * deltaRetries stamps one retry of the interrupted round (an auto-resume rule or the
+	 * reply route's record resume); its presence also marks the queued Next as the
+	 * round's resume, so a mid-run steer waits for the round instead of replacing it. */
 	deltaReviews?: number;
 	deltaReviewHead?: string | null;
+	deltaRetries?: number;
 	base?: string;
 	releaseNotes?: string;
 }

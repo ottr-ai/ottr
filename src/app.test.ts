@@ -113,6 +113,7 @@ import {
 import {
 	ARCH_REVIEW_MARKER,
 	BOARD_CHECK_PROMPT,
+	deltaReviewPrompt,
 	FORK_PROPOSED_REASON_PREFIX,
 	followUpPrompt,
 	forkProposedReason,
@@ -506,6 +507,10 @@ let queueDeltaReviewImpl:
 			commits: number,
 	  ) => Promise<boolean>)
 	| null = null;
+// OTTR-1451: the reply route's interrupted-round retry seam, same shape as queueDeltaReview.
+let resumeDeltaRoundImpl:
+	| ((name: string, id: string, note: string) => Promise<boolean>)
+	| null = null;
 const loopStubs = () => ({
 	cancel: (e: Entry, id: string, force: boolean) => cancelImpl(e, id, force),
 	finishKept: (e: Entry, id: string, choices: unknown) =>
@@ -540,6 +545,11 @@ const loopStubs = () => ({
 		if (!queueDeltaReviewImpl)
 			return Promise.reject(new Error("queueDeltaReview not stubbed"));
 		return queueDeltaReviewImpl(name, id, head, commits);
+	},
+	resumeDeltaRound: (name: string, id: string, note: string) => {
+		if (!resumeDeltaRoundImpl)
+			return Promise.reject(new Error("resumeDeltaRound not stubbed"));
+		return resumeDeltaRoundImpl(name, id, note);
 	},
 });
 // Deepen seam: the route tests swap deepenImpl per test; unstubbed calls fail loudly.
@@ -11870,6 +11880,136 @@ describe("drawer delta review route", () => {
 			expect(view.deltaReviewHead).toBe(fix);
 			expect(Array.isArray(view.lateCommits)).toBe(true);
 		});
+	});
+});
+
+describe("reply retry of an interrupted delta round", () => {
+	// OTTR-1451: the plain reply route retries an interrupted delta round through the
+	// turn loop's compare-and-set, mirrored here on the shared store so the refusals
+	// run against real queue semantics.
+	const casResume = async (
+		name: string,
+		id: string,
+		_note: string,
+	): Promise<boolean> => {
+		const e = projects.get(name)!;
+		const task = await e.store.getTask(id);
+		if (
+			task === null ||
+			task.cancelledAt !== null ||
+			task.releaseVersion === null ||
+			task.base === null ||
+			task.deltaReviewHead === null ||
+			task.pendingPrompt !== null ||
+			task.state !== "needs_you" ||
+			task.deltaRetries >= 2
+		)
+			return false;
+		const last = (await e.store.listTurns(id)).at(-1) ?? null;
+		if (
+			last === null ||
+			last.input === null ||
+			(last.inputBy ?? "user") !== "supervisor"
+		)
+			return false;
+		return await e.store.transaction(async () => {
+			const current = await e.store.getTask(id);
+			if (
+				current === null ||
+				current.cancelledAt !== null ||
+				current.pendingPrompt !== null ||
+				current.state !== "needs_you" ||
+				current.revision !== task.revision
+			)
+				return false;
+			await e.store.updateTask(id, {
+				stage: "in_progress",
+				state: "queued",
+				needsReason: null,
+				pendingPrompt: last.input,
+				pendingBy: "supervisor",
+				deltaRetries: current.deltaRetries + 1,
+			});
+			return true;
+		});
+	};
+
+	test("a plain reply on a parked interrupted round re-queues the record input", async () => {
+		const frozen = deltaReviewPrompt({
+			version: "v1.2.3",
+			base: "0".repeat(40),
+			head: "1".repeat(40),
+			commits: 1,
+		});
+		const release = await store.createTask("release card");
+		await store.updateTask(release.id, {
+			releaseVersion: "v1.2.3",
+			state: "needs_you",
+			stage: "in_progress",
+			needsReason: "omp exited with code 1 before finishing.",
+			base: "0".repeat(40),
+			deltaReviews: 1,
+			deltaReviewHead: "1".repeat(40),
+			deltaRetries: 0,
+		});
+		await store.startTurn(
+			release.id,
+			"work",
+			"delta turn",
+			4242,
+			frozen,
+			"m",
+			"supervisor",
+		);
+		const calls: Array<[string, string, string]> = [];
+		resumeDeltaRoundImpl = async (name, id, note) => {
+			calls.push([name, id, note]);
+			return await casResume(name, id, note);
+		};
+		try {
+			const res = await post(`/api/projects/p1/tasks/${release.id}/reply`, {
+				text: "retry it",
+			});
+			expect(res.status).toBe(200);
+			// The route handed the loop the reply text for the card log only.
+			expect(calls).toEqual([["p1", release.id, "retry it"]]);
+			const row = (await store.getTask(release.id))!;
+			expect(row.state).toBe("queued");
+			// The record's board-authored input rides again, never the reply text.
+			expect(row.pendingPrompt).toBe(frozen);
+			expect(row.pendingBy).toBe("supervisor");
+			expect(row.deltaRetries).toBe(1);
+			expect(row.deltaReviews).toBe(1);
+		} finally {
+			resumeDeltaRoundImpl = null;
+		}
+	});
+
+	test("a refused retry falls through to the plain reply path", async () => {
+		const release = await store.createTask("release card");
+		await store.updateTask(release.id, {
+			releaseVersion: "v1.2.3",
+			state: "needs_you",
+			stage: "in_progress",
+			needsReason: "the delta round's retry bound is spent",
+			base: "0".repeat(40),
+			deltaReviews: 1,
+			deltaReviewHead: "1".repeat(40),
+			deltaRetries: 2,
+		});
+		resumeDeltaRoundImpl = async () => false;
+		try {
+			const res = await post(`/api/projects/p1/tasks/${release.id}/reply`, {
+				text: ".",
+			});
+			expect(res.status).toBe(200);
+			const row = (await store.getTask(release.id))!;
+			expect(row.state).toBe("queued");
+			expect(row.pendingPrompt).toBe(".");
+			expect(row.deltaRetries).toBe(2);
+		} finally {
+			resumeDeltaRoundImpl = null;
+		}
 	});
 });
 

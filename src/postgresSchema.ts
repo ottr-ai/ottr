@@ -412,6 +412,15 @@ export const projectMigrations: readonly PostgresMigration[] = [
 		);
 		await db.exec("ALTER TABLE tasks ADD COLUMN delta_review_head text");
 	},
+	// OTTR-1451 the interrupted delta round's retry count (docs/specs/
+	// release-delta-review.md "The interrupted round"): one retry per stop, shared by
+	// gate-wait resumes and operator replies. Its own step, so live boards that already
+	// applied the OTTR-1408 step converge too.
+	async (db) => {
+		await db.exec(
+			"ALTER TABLE tasks ADD COLUMN delta_retries bigint NOT NULL DEFAULT 0",
+		);
+	},
 ];
 
 /** One legacy backlog lead row's convergence write (OTTR-1252): the waiting

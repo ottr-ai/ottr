@@ -436,6 +436,7 @@ interface TaskRow {
 	release_notes: string | null;
 	delta_reviews: number;
 	delta_review_head: string | null;
+	delta_retries: number;
 	asked: string | null;
 	gate: string | null;
 	prompt_author: string;
@@ -796,6 +797,7 @@ function toListedTask(
 		releaseNotes: r.release_notes,
 		deltaReviews: r.delta_reviews,
 		deltaReviewHead: r.delta_review_head,
+		deltaRetries: r.delta_retries,
 		asked: parseAsked(r.asked),
 		gate: parseGate(r.gate),
 		promptAuthor: r.prompt_author === "board" ? "board" : "user",
@@ -1368,6 +1370,7 @@ const TASK_COLUMNS: Record<keyof TaskPatch, string> = {
 	releaseNotes: "release_notes",
 	deltaReviews: "delta_reviews",
 	deltaReviewHead: "delta_review_head",
+	deltaRetries: "delta_retries",
 	asked: "asked",
 	gate: "gate",
 	promptAuthor: "prompt_author",
@@ -3228,6 +3231,17 @@ export class ProjectStore {
 					cols,
 					"delta_review_head",
 					"ALTER TABLE tasks ADD COLUMN delta_review_head TEXT",
+				);
+				// OTTR-1451 the interrupted delta round's retry count
+				// (docs/specs/release-delta-review.md "The interrupted round"): one retry
+				// per stop, shared by gate-wait resumes and operator replies. 0 reads as
+				// "no retry spent", the state of every older row. ALTER-only after both
+				// CHECK rebuilds, same reason as main_base above.
+				await ProjectStore.addColumn(
+					db,
+					cols,
+					"delta_retries",
+					"ALTER TABLE tasks ADD COLUMN delta_retries INTEGER NOT NULL DEFAULT 0",
 				);
 				// posted_url landed after the first pr_review release: CREATE TABLE IF NOT EXISTS never
 				// updates a live table, so converge additively like the tasks columns above.

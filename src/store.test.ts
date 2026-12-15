@@ -5536,15 +5536,20 @@ describe("release notes persistence", () => {
 		await store.updateTask(t.id, { releaseVersion: "v1.0.0" });
 		expect((await store.getTask(t.id))!.deltaReviews).toBe(0);
 		expect((await store.getTask(t.id))!.deltaReviewHead).toBeNull();
+		expect((await store.getTask(t.id))!.deltaRetries).toBe(0);
 		await store.updateTask(t.id, {
 			deltaReviews: 2,
 			deltaReviewHead: "abc1234def5678",
+			deltaRetries: 1,
 		});
 		await store.close();
 		const reopened = await open(dir);
 		const after = (await reopened.getTask(t.id))!;
 		expect(after.deltaReviews).toBe(2);
 		expect(after.deltaReviewHead).toBe("abc1234def5678");
+		// OTTR-1451: the interrupted round's retry count round-trips with the same
+		// additive convergence as the two OTTR-1408 columns.
+		expect(after.deltaRetries).toBe(1);
 		await reopened.close();
 	});
 });

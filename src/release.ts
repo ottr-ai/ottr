@@ -857,6 +857,50 @@ export interface LateCommitInfo extends LateCommit {
  * a release card may run before the gate parks it for the operator. */
 export const MAX_DELTA_ROUNDS = 3;
 
+/** The interrupted round's retry bound (docs/specs/release-delta-review.md "The
+ * interrupted round"): retries one queued round may spend after its initial attempt,
+ * shared by valid gate-wait resumes and operator reply retries. Past the bound the board
+ * stops retrying and leaves the decision to the operator; a new round still counts
+ * against MAX_DELTA_ROUNDS. */
+export const MAX_DELTA_RETRIES = 2;
+
+/** One interrupted delta round's resume verdict, computed at the settle over the round's
+ * record (the last turn's board-authored delta input plus the card's queue-time state).
+ * "retry" carries the frozen input and the stamped count; "spent" carries the park
+ * reason for a past-bound auto-resume; null leaves every rule at today's behavior. */
+export type DeltaRetry =
+	| { kind: "retry"; input: string; deltaRetries: number }
+	| { kind: "spent"; reason: string };
+
+/** The card-log/reason prefix for a past-bound interrupted round. Single producer. */
+const DELTA_RETRIES_SPENT_PREFIX = "The delta review round stopped";
+
+/** The park reason for an interrupted round whose retry bound is spent: the board stops
+ * retrying; the operator's escapes are the plain reply (the settle's gate re-decides) or
+ * a new round from the drawer, which counts against the round bound. */
+export function deltaRetriesSpentReason(
+	base: string,
+	head: string,
+	retries: number,
+): string {
+	return `${DELTA_RETRIES_SPENT_PREFIX} ${retries} time(s) after its last resume and its retry bound (${MAX_DELTA_RETRIES}) is spent. The frozen range \`${base}..${head}\` is still unreviewed. Reply to let the release gate decide again, or start a new delta review from the drawer.`;
+}
+
+/** The frozen range a board-authored delta input names, read from the input's delta
+ * mutation gate command (`bun run test:mutation:delta <base> <head>`). The input is
+ * board-authored state (inputBy "supervisor"), so the parse reads the queue write's own
+ * text and no agent reply can forge it; null when the text carries no command. */
+export function deltaRangeFromInput(
+	input: string,
+): { base: string; head: string } | null {
+	const m =
+		/test:mutation:delta ([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64})/.exec(
+			input,
+		);
+	if (m === null) return null;
+	return { base: m[1]!, head: m[2]! };
+}
+
 /** The automatic delta start rule (docs/specs/release-delta-review.md): true when the
  * late range is exactly the done finding cards' merge commits — the range holds one
  * commit per finding card whose merge landed inside the range, each at its recorded

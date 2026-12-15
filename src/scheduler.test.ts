@@ -288,6 +288,7 @@ function task(p: Partial<Task> = {}): Task {
 		releaseNotes: null,
 		deltaReviews: 0,
 		deltaReviewHead: null,
+		deltaRetries: 0,
 		asked: null,
 		model: null,
 		keptFiles: [],

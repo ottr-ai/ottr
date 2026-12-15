@@ -1406,6 +1406,10 @@ const app = await createApp({
 	// compare-and-set (docs/specs/release-delta-review.md).
 	queueDeltaReview: (name, id, head, commits) =>
 		loop.queueDeltaReview(name, id, head, commits),
+	// OTTR-1451: the reply route's retry of an interrupted delta round resumes the
+	// round's record through the loop's compare-and-set (docs above, "The interrupted
+	// round").
+	resumeDeltaRound: (name, id, note) => loop.resumeDeltaRound(name, id, note),
 	// OTTR-1047: the manual start is strict — it files for the named review only.
 	validateLeads: (e, reviewId, strictReview, again, first, park) =>
 		loop.filePendingValidationRun(

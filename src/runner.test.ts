@@ -22,12 +22,14 @@ import type { IdentProbeEnv } from "./gitIdentity.ts";
 import { readLayerUse } from "./layers.ts";
 import { agentDir } from "./login.ts";
 import { pluginSkillsOverlayPath } from "./pluginSkills.ts";
-import { LOST_SESSION } from "./prompts.ts";
+import { deltaReviewPrompt, LOST_SESSION } from "./prompts.ts";
+import { deltaRetriesSpentReason } from "./release.ts";
 import type { EventState, RunLauncher } from "./runner.ts";
 import {
 	APPROVAL_REFUSAL,
 	appendGitPins,
 	applyEvent,
+	BACKGROUND_WAIT,
 	buildOmpArgs,
 	childEnv,
 	classify,
@@ -5219,6 +5221,182 @@ describe("classify gate slot wait", () => {
 				previousError: null,
 			}),
 		).toEqual(queuedForSlot);
+	});
+});
+
+describe("classify interrupted delta round", () => {
+	// OTTR-1451 (docs/specs/release-delta-review.md "The interrupted round"): the
+	// auto-resume rules re-send the record's frozen board-authored input, and a
+	// past-bound verdict parks instead of requeueing.
+	const base = "a".repeat(40);
+	const head = "b".repeat(40);
+	const frozen = deltaReviewPrompt({
+		version: "v2.0.0",
+		base,
+		head,
+		commits: 1,
+	});
+	const retry = { kind: "retry" as const, input: frozen, deltaRetries: 1 };
+	const spent = {
+		kind: "spent" as const,
+		reason: deltaRetriesSpentReason(base, head, 2),
+	};
+	const slotMarker = `${GATE_SLOT_WAIT} position=1`;
+	const slotWait = () =>
+		result({
+			outcome: outcome({
+				status: "needs_you",
+				summary: "slot busy",
+				question: slotMarker,
+			}),
+		});
+
+	test("a gate-slot wait re-sends the frozen input instead of the continue marker", () => {
+		expect(
+			classify({
+				kind: "work",
+				result: slotWait(),
+				git: git(),
+				target: "origin/main",
+				previousError: null,
+				deltaRetry: retry,
+			}),
+		).toEqual({
+			stage: "in_progress",
+			state: "queued",
+			needsReason: `${GATE_SLOT_WAIT} - the card is queued for the host gate slot and restarts when the slot frees.`,
+			pendingPrompt: frozen,
+		});
+	});
+
+	test("a past-bound gate wait parks with the bound reason instead of requeueing", () => {
+		expect(
+			classify({
+				kind: "work",
+				result: slotWait(),
+				git: git(),
+				target: "origin/main",
+				previousError: null,
+				deltaRetry: spent,
+			}),
+		).toEqual({
+			stage: "in_progress",
+			state: "needs_you",
+			needsReason: spent.reason,
+		});
+	});
+
+	test("a lost worker re-sends the frozen input instead of the continue marker", () => {
+		expect(
+			classify({
+				kind: "work",
+				result: result({
+					workerLost: true,
+					exitCode: null,
+					stderrTail:
+						"worker dispatch failed: worker http://worker:8080 connect ECONNREFUSED",
+				}),
+				git: git(),
+				target: "origin/main",
+				previousError: null,
+				deltaRetry: retry,
+			}),
+		).toEqual({
+			stage: "in_progress",
+			state: "queued",
+			needsReason: `${WORKER_LOST} - resuming automatically. Cancel to stop it instead.`,
+			pendingPrompt: frozen,
+		});
+	});
+
+	test("a background-wait exit re-sends the frozen input instead of the continuation", () => {
+		expect(
+			classify({
+				kind: "work",
+				result: result({ exitCode: 0, sawTerminalEnd: false }),
+				git: git(),
+				target: "origin/main",
+				previousError: null,
+				deltaRetry: retry,
+			}),
+		).toEqual({
+			stage: "in_progress",
+			state: "queued",
+			needsReason: `${BACKGROUND_WAIT} - the run exited and the background job died with it; resuming automatically. Cancel to stop it instead.`,
+			pendingPrompt: frozen,
+		});
+	});
+
+	test("a usage-limit hit re-sends the frozen input instead of the continue marker", () => {
+		expect(
+			classify({
+				kind: "work",
+				result: result({
+					exitCode: 1,
+					sawTerminalEnd: false,
+					providerError: "error: usage_limit_reached",
+				}),
+				git: git(),
+				target: "origin/main",
+				previousError: null,
+				deltaRetry: retry,
+			}).pendingPrompt,
+		).toBe(frozen);
+	});
+
+	test("a first model-restore failure carries the frozen input for its auto-retry", () => {
+		expect(
+			classify({
+				kind: "work",
+				result: result({
+					exitCode: 1,
+					sawTerminalEnd: false,
+					providerError: "Could not restore model zai/glm-5.3-flash",
+				}),
+				git: git(),
+				target: "origin/main",
+				previousError: null,
+				deltaRetry: retry,
+			}),
+		).toMatchObject({ state: "queued", pendingPrompt: frozen });
+	});
+
+	test("an image-rejection quarantine requeue carries the frozen input", () => {
+		expect(
+			classify({
+				kind: "work",
+				result: result({
+					exitCode: 1,
+					sawTerminalEnd: false,
+					sessionId: null,
+					outcome: null,
+					stderrTail: "",
+					providerError: null,
+				}),
+				git: git(),
+				target: "origin/main",
+				previousError: null,
+				images: 2,
+				deltaRetry: retry,
+			}),
+		).toMatchObject({ state: "queued", pendingPrompt: frozen });
+	});
+
+	test("a non-delta run keeps every rule's own prompt", () => {
+		expect(
+			classify({
+				kind: "work",
+				result: slotWait(),
+				git: git(),
+				target: "origin/main",
+				previousError: null,
+			}),
+		).toEqual({
+			stage: "in_progress",
+			state: "queued",
+			needsReason: `${GATE_SLOT_WAIT} - the card is queued for the host gate slot and restarts when the slot frees.`,
+			pendingPrompt: ".",
+		});
 	});
 });
 

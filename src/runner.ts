@@ -61,6 +61,7 @@ import { platform } from "./platform/index.ts";
 import { ensurePluginSkillsOverlay } from "./pluginSkills.ts";
 import { LOST_SESSION } from "./prompts.ts";
 import { requirementsListPath } from "./python.ts";
+import type { DeltaRetry } from "./release.ts";
 import { PROGRESS_EVENT, watchProgress } from "./stryker.ts";
 import { formatBytes } from "./tmpsweep.ts";
 import { CARD_ENV_NOTE_NAME } from "./tokens.ts";
@@ -608,6 +609,12 @@ interface ClassifyInput {
 	target: string | null;
 	/** Error of the task's previous turn, null for none. */
 	previousError: string | null;
+	/** OTTR-1451 (docs/specs/release-delta-review.md "The interrupted round"): the
+	 * interrupted delta round's resume verdict for this settle, computed at the settle
+	 * over the run's delivered input and the card's queue-time state. Null when this run
+	 * was not an interrupted round's run. The auto-resume rules re-send its frozen input
+	 * instead of a generic continue marker; a past-bound verdict parks instead. */
+	deltaRetry?: DeltaRetry | null;
 	/** True for research cards; they never take the answered-with-commits merge path. */
 	research?: boolean;
 	/** True when the research report file exists in the worktree; only research cards read it. */
@@ -661,6 +668,14 @@ const provisionRule: ClassifyRule = (o, stage) => {
 const killedRule: ClassifyRule = (o, stage) =>
 	o.result.killed ? needsAt(stage, "Stopped by the tracker.") : null;
 
+/** OTTR-1451 (docs/specs/release-delta-review.md "The interrupted round"): the pending
+ * prompt an auto-resume re-sends for an interrupted delta round — the record's frozen
+ * board-authored delta input, so the settle still recognizes the round and advances the
+ * base. Null leaves the rule's own prompt (a generic continue marker or continuation
+ * text) for every non-delta turn. */
+const deltaResumePrompt = (o: ClassifyInput): string | null =>
+	o.deltaRetry?.kind === "retry" ? o.deltaRetry.input : null;
+
 /** One-shot omp runs exit 0 when the agent ends its reply on a pending wait/background call
  * (nothing is alive to deliver the result and wake it). The session survives, so the corrective
  * continue re-checks. ponytail: one automatic continue per streak; if the previous turn already ended this
@@ -677,7 +692,10 @@ const backgroundWaitRule: ClassifyRule = (o, stage) => {
 				stage,
 				state: "queued",
 				needsReason: `${BACKGROUND_WAIT} - the run exited and the background job died with it; resuming automatically. Cancel to stop it instead.`,
+				// An interrupted delta round re-sends its frozen input (OTTR-1451); a
+				// generic continuation would drop the settle's delta marker.
 				pendingPrompt:
+					deltaResumePrompt(o) ??
 					"Your previous turn ended while a background job ran; the run exits and kills the job. Continue the task and run slow gates in the foreground.",
 			};
 };
@@ -695,7 +713,8 @@ const workerLostRule: ClassifyRule = (o, stage) => {
 				stage,
 				state: "queued",
 				needsReason: `${WORKER_LOST} - resuming automatically. Cancel to stop it instead.`,
-				pendingPrompt: ".",
+				// An interrupted delta round re-sends its frozen input (OTTR-1451).
+				pendingPrompt: deltaResumePrompt(o) ?? ".",
 			};
 };
 
@@ -731,6 +750,7 @@ const providerRejectionRule: ClassifyRule = (o, stage) => {
 		)
 	)
 		return null;
+	const delta = deltaResumePrompt(o);
 	if ((o.images ?? 0) > 0)
 		return {
 			stage,
@@ -738,6 +758,9 @@ const providerRejectionRule: ClassifyRule = (o, stage) => {
 			needsReason:
 				"The provider rejected the attached images (the run died before any output). Quarantining them and retrying text-only.",
 			quarantineImages: true,
+			// An interrupted delta round re-sends its frozen input (OTTR-1451); a bare
+			// requeue would re-send the raw release prompt instead.
+			...(delta !== null && { pendingPrompt: delta }),
 		};
 	// Plain text: an HTTP-400 log entry inside this turn's window is the provider
 	// rejecting the prompt's content. No retry can fix the wording; a human rewords.
@@ -761,12 +784,17 @@ const modelRestoreRule: ClassifyRule = (o, stage) => {
 			`${MODEL_RESTORE}, and the retry with the board's default model role failed too${last ? `: ${last}` : ""}. Sign in to a provider under Settings, set a default model role, or switch the card's model, then reply.`,
 		);
 	const lost = last && /Could not restore model (\S+)/.exec(last)?.[1];
-	if (lost)
+	if (lost) {
+		const delta = deltaResumePrompt(o);
 		return {
 			stage,
 			state: "queued",
 			needsReason: `${MODEL_RESTORE} ${lost} (no sign-in for its provider here) - retrying with the board's default model role. Cancel to stop it instead.`,
+			// An interrupted delta round re-sends its frozen input (OTTR-1451); the
+			// requeueModelRestore step below rebuilds raw's text over it either way.
+			...(delta !== null && { pendingPrompt: delta }),
 		};
+	}
 	return null;
 };
 
@@ -781,7 +809,8 @@ const usageLimitRule: ClassifyRule = (o, stage) => {
 		stage,
 		state: "queued",
 		needsReason: `${QUOTA_LIMIT} - continuing automatically. Cancel to stop it instead.`,
-		pendingPrompt: ".",
+		// An interrupted delta round re-sends its frozen input (OTTR-1451).
+		pendingPrompt: deltaResumePrompt(o) ?? ".",
 	};
 };
 
@@ -804,7 +833,8 @@ const oomRule: ClassifyRule = (o, stage) => {
 				stage,
 				state: "queued",
 				needsReason: `${sentence} - continuing automatically. Cancel to stop it instead.`,
-				pendingPrompt: ".",
+				// An interrupted delta round re-sends its frozen input (OTTR-1451).
+				pendingPrompt: deltaResumePrompt(o) ?? ".",
 			};
 };
 
@@ -848,7 +878,8 @@ const packedLockRule: ClassifyRule = (o, stage) => {
 		stage,
 		state: "queued",
 		needsReason: `${PACKED_LOCK_NOTE} (known board bug, fix in flight) - continuing automatically with the plain-git fallback. Cancel to stop it instead.`,
-		pendingPrompt: PACKED_LOCK_PROMPT,
+		// An interrupted delta round re-sends its frozen input (OTTR-1451).
+		pendingPrompt: deltaResumePrompt(o) ?? PACKED_LOCK_PROMPT,
 	};
 };
 
@@ -899,11 +930,17 @@ const gateSlotWaitRule: ClassifyRule = (o, stage) => {
 	const oc = o.result.outcome;
 	if (oc === null || oc.status !== "needs_you") return null;
 	if (!(oc.question ?? "").startsWith(GATE_SLOT_WAIT)) return null;
+	// OTTR-1451: an interrupted delta round resumes with its frozen input, and a
+	// past-bound round parks instead of requeueing (docs/specs/release-delta-review.md
+	// "The interrupted round"). The park outranks the gate-slot wait: stampGateSlotHold
+	// clears the spent hold on any non-marker end.
+	if (o.deltaRetry?.kind === "spent")
+		return needsAt(stage, o.deltaRetry.reason);
 	return {
 		stage,
 		state: "queued",
 		needsReason: `${GATE_SLOT_WAIT} - the card is queued for the host gate slot and restarts when the slot frees.`,
-		pendingPrompt: ".",
+		pendingPrompt: deltaResumePrompt(o) ?? ".",
 	};
 };
 
