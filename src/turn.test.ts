@@ -97,6 +97,8 @@ import {
 	hitUsageLimit,
 	MODEL_RESTORE,
 	OOM_KILL,
+	QUOTA_LIMIT,
+	RATE_LIMIT_PARK,
 	BACKGROUND_WAIT as RUNNER_BACKGROUND_WAIT,
 	startRun as realStartRun,
 	WORKER_LOST,
@@ -24185,6 +24187,199 @@ describe("turn resume wait (report_outcome resumeAfter/resumeWhenDone)", () => {
 			MODEL_RESTORE,
 			MODEL_RESTORE,
 		);
+	});
+});
+
+// OTTR-1452 (docs/specs/rate-limit-resume.md): a primary turn's death at a provider rate
+// limit with a finite retry delay parks with the board-authored resumeAfter — the
+// provider's delay counted from the run's end — so the board starts no child before the
+// wait ends and resumes the card itself once after it. Quota wording keeps the hold path.
+describe("turn rate-limit resume park (OTTR-1452)", () => {
+	const DAY = 86_400_000;
+	const CLIP_216_WAIT = 5_851_000;
+
+	/** A fresh store whose one run dies at a provider rate limit carrying `waitMs`. */
+	async function rateLimitCase(
+		over: Partial<RunResult> & {
+			waitMs?: number | null;
+			prompt?: string;
+			/** Runs after the session registered, before the run resolves: a mid-run write seam. */
+			midRun?: (taskId: string) => Promise<void>;
+			/** Extra loop ops, merged last (modelRoles, quota, ...). */
+			ops?: Partial<TurnOps>;
+		} = {},
+	) {
+		const store = await freshStore();
+		const record = baseRecord();
+		const {
+			waitMs = CLIP_216_WAIT,
+			model = "zai/glm-5.3-flash",
+			prompt = "work please",
+			midRun,
+			ops: opsOverrides,
+			...rest
+		} = over;
+		const task = await store.createTask(prompt);
+		const loop = holdFollowUps(
+			new Map([[store.name, fakeProject(store)]]),
+			fakeOps(record, {
+				commitsAhead: async () => 0,
+				...opsOverrides,
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					if (midRun) await midRun(task.id);
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								exitCode: 1,
+								sawTerminalEnd: false,
+								model,
+								stderrTail:
+									waitMs === null
+										? '429 {"error":{"type":"rate_limit_error","message":"too many requests"}}\n'
+										: `429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit."}} retry-after-ms=${waitMs}\n`,
+								...rest,
+							}),
+						),
+						kill: async () => {
+							record.killed = true;
+						},
+					};
+				},
+			}),
+		);
+		return { store, record, loop, task };
+	}
+
+	test("a work turn parks on the provider's stated delay", async () => {
+		const { store, loop, task } = await rateLimitCase();
+		const t0 = Date.now();
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.stage).toBe("in_progress");
+		expect(after.needsReason!.startsWith(RATE_LIMIT_PARK)).toBe(true);
+		expect(after.needsReason).toContain("(last served: zai)");
+		expect(after.needsReason).toContain("98 minutes");
+		// The board-authored wait: the run's end plus the provider's delay. The card is
+		// parked needs_you, so the scheduler starts no child before the wait ends.
+		expect(after.resumeAfter).not.toBeNull();
+		expect(after.resumeAfter! - t0).toBeGreaterThanOrEqual(
+			CLIP_216_WAIT - 2_000,
+		);
+		expect(after.resumeAfter! - t0).toBeLessThan(CLIP_216_WAIT + 120_000);
+		expect(after.resumeWhenDone).toBeNull();
+		// The turn row carries the park reason, so the next death reads the streak.
+		expect((await store.listTurns(task.id)).at(-1)!.error).toBe(
+			after.needsReason,
+		);
+		await store.close();
+	});
+
+	test("a merge turn parks at merging on the same tracked wait", async () => {
+		const { store, loop, task } = await rateLimitCase({
+			prompt: "merge please",
+		});
+		await store.updateTask(task.id, { stage: "merging" });
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.stage).toBe("merging");
+		expect(after.needsReason!.startsWith(RATE_LIMIT_PARK)).toBe(true);
+		expect(typeof after.resumeAfter).toBe("number");
+		expect(after.resumeWhenDone).toBeNull();
+		await store.close();
+	});
+
+	test("the observed failing provider is the one that served last (the fallback)", async () => {
+		const { store, loop, task } = await rateLimitCase({
+			model: "anthropic/claude-sonnet-4",
+		});
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.needsReason).toContain("(last served: anthropic)");
+		await store.close();
+	});
+
+	test("a delay that ended during the settle stores a past resumeAfter", async () => {
+		const { store, loop, task } = await rateLimitCase({ waitMs: 0 });
+		await loop.runTurn(store.name, task.id);
+
+		// A past time is valid (docs/specs/resume-waits.md): the pass queues the card
+		// at the next tick.
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.resumeAfter).not.toBeNull();
+		expect(after.resumeAfter!).toBeLessThanOrEqual(Date.now());
+		await store.close();
+	});
+
+	test("a 429 without a delay parks the generic death park, columns null", async () => {
+		const { store, loop, task } = await rateLimitCase({ waitMs: null });
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason!.startsWith("omp exited with code 1")).toBe(true);
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+		await store.close();
+	});
+
+	test("a delay over the 14-day cap parks the generic death park, columns null", async () => {
+		const { store, loop, task } = await rateLimitCase({ waitMs: 15 * DAY });
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason!.startsWith("omp exited with code 1")).toBe(true);
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+		await store.close();
+	});
+
+	test("a usage-limit wording keeps the quota hold path, columns null", async () => {
+		// The role chain is the stopped provider itself: no quota report can offer a
+		// different-provider fallback, so the hold path runs (the immediate fallback
+		// would requeue without a hold and re-dispatch in a loop).
+		const { store, loop, task } = await rateLimitCase({
+			stderrTail: "",
+			providerError: "429 quota exhausted, retry-after-ms=5000",
+			ops: { modelRoles: () => ({ default: "zai/glm-5.3-flash" }) },
+		});
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("queued");
+		expect(after.pendingPrompt).toBe(".");
+		expect(after.needsReason!.startsWith(QUOTA_LIMIT)).toBe(true);
+		expect(after.holdUntil).not.toBeNull();
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+		await store.close();
+	});
+
+	test("a steer that landed mid-run requeues instead of parking; no wait", async () => {
+		const { store, loop, task } = await rateLimitCase({
+			midRun: async (id) => {
+				await store.updateTask(id, { pendingPrompt: "steer mid-run" });
+			},
+		});
+		await loop.runTurn(store.name, task.id);
+
+		// The steer is a different park object: the settle requeues the card with it
+		// and spends the rate-limit wait (identity, docs/specs/rate-limit-resume.md).
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("queued");
+		expect(after.pendingPrompt).toBe("steer mid-run");
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+		await store.close();
 	});
 });
 describe("card state while a second-model check runs", () => {

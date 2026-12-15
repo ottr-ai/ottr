@@ -2329,6 +2329,11 @@ type TurnSettle = {
 	 * overrides any agent wait: the deferral park replaces it. */
 	mainGuardWait: string | null;
 	mainGuardPark: Next | null;
+	/** OTTR-1452: the timed rate-limit park classify built
+	 * (docs/specs/rate-limit-resume.md) — the exact Next object whose rateLimitResumeMs
+	 * the settle turns into the board-authored resumeAfter. Null when this settle did
+	 * not classify one; a guard replacement (identity) spends the wait. */
+	rateLimitResumePark: Next | null;
 	/** OTTR-1375 send-back 3 security review: true when mainTip's provenance is a
 	 * shared tracking ref the worker can rewrite (the OTTR-1365 rebase
 	 * recovery's reset), so the settle's receipt write must skip — the recovery
@@ -8847,6 +8852,7 @@ export function createTurnLoop(
 			mainTip: null,
 			mainGuardWait: null,
 			mainGuardPark: null,
+			rateLimitResumePark: null,
 			postMergeBase: null,
 			workCard: false,
 			reviewFindings: [],
@@ -11068,6 +11074,11 @@ export function createTurnLoop(
 		// planSettleWrite re-checks it against the settle's final park. No reason text
 		// ever decides the wait's origin.
 		st.resumeWaitPark = next.resumeWaitOrigin === true ? next : null;
+		// OTTR-1452: the timed rate-limit park marks itself the same way — the exact
+		// classify product carries the delay, and only that object may receive the
+		// board-authored resumeAfter below. The diverts after this line build new
+		// objects, so a diverted settle never inherits the wait.
+		st.rateLimitResumePark = next.rateLimitResumeMs !== undefined ? next : null;
 		// OTTR-1056: without this divert, classify queues a merge turn whose ship
 		// pins the same head and the CI watch re-answers the same failure. The tree
 		// is the already-verified shipped tree, so the card settles merging/idle:
@@ -13515,6 +13526,21 @@ Do not push: the server pushes with its stored credentials.`;
 		// The identity check keeps the stamp off any park planMergeHolds replaced.
 		if (st.mainGuardWait !== null && final === st.mainGuardPark)
 			st.resumeWait = { resumeAfter: null, resumeWhenDone: st.mainGuardWait };
+		// OTTR-1452 (docs/specs/rate-limit-resume.md): the timed rate-limit park carries
+		// its board-authored resumeAfter — the provider's retry delay counted from the
+		// run's end. A past time is valid and resumes at the next tick (the window may
+		// end during a slow settle). The identity check keeps the stamp off any park a
+		// guard replaced, and a deferred merge-hold park (holdPark set) spends it too.
+		if (
+			st.rateLimitResumePark !== null &&
+			st.holdPark === null &&
+			final === st.rateLimitResumePark
+		)
+			st.resumeWait = {
+				resumeAfter:
+					st.runEndedAt + (st.rateLimitResumePark.rateLimitResumeMs ?? 0),
+				resumeWhenDone: null,
+			};
 		return final;
 	}
 

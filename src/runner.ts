@@ -62,6 +62,8 @@ import { ensurePluginSkillsOverlay } from "./pluginSkills.ts";
 import { LOST_SESSION } from "./prompts.ts";
 import { requirementsListPath } from "./python.ts";
 import type { DeltaRetry } from "./release.ts";
+import { providerOf } from "./quota.ts";
+import { RESUME_AFTER_CAP_MS } from "./scheduler.ts";
 import { PROGRESS_EVENT, watchProgress } from "./stryker.ts";
 import { formatBytes } from "./tmpsweep.ts";
 import { CARD_ENV_NOTE_NAME } from "./tokens.ts";
@@ -459,6 +461,10 @@ export const MODEL_RESTORE = "This board cannot load the session's model";
 /** Opens the usage-limit continue reason; classify matches it in the previous turn's error. */
 export const QUOTA_LIMIT = "The run stopped at the provider's usage limit";
 
+/** Opens the timed rate-limit park reason (OTTR-1452, docs/specs/rate-limit-resume.md);
+ * classify matches it in the previous turn's error to keep one timed resume per streak. */
+export const RATE_LIMIT_PARK = "The run stopped at the provider's rate limit";
+
 /** Opens the immediate-fallback notice of a usage-limit stop (OTTR-1371); the next turn start
  * and the next stop's settle match it in the previous turn row's error. */
 export const QUOTA_FALLBACK = `${QUOTA_LIMIT} - the board continues the task now on the fallback model`;
@@ -814,6 +820,42 @@ const usageLimitRule: ClassifyRule = (o, stage) => {
 	};
 };
 
+/** A human-readable wait for the rate-limit park reason: whole minutes under a day,
+ * else whole hours. */
+function rateLimitWaitText(ms: number): string {
+	const minutes = Math.max(1, Math.round(ms / 60_000));
+	return minutes < 1440
+		? `${minutes} minute${minutes === 1 ? "" : "s"}`
+		: `${Math.round(minutes / 60)} hours`;
+}
+
+/** The run died at a provider rate limit whose error names a finite retry delay
+ * (OTTR-1452, docs/specs/rate-limit-resume.md): the card parks needs_you at its stage
+ * with the delay, and the settle in turn.ts turns it into the board-authored resumeAfter
+ * on the tracked resume wait (docs/specs/resume-waits.md), so the board requeues the card
+ * itself when the delay ends. The delay reads only the run's own stderr and provider
+ * error — a delay the agent quotes in a report or ask derives nothing. An outstanding ask
+ * keeps today's paths, a usage-limit wording stays on the quota hold (usageLimitRule ran
+ * first), a missing or over-cap delay parks as today, and a repeat after a timed resume
+ * parks for a human (one auto-resume per streak). */
+const rateLimitParkRule: ClassifyRule = (o, stage) => {
+	if (o.result.asked !== null) return null;
+	const wait = rateLimitWaitMs(o.result);
+	if (wait === null || wait > RESUME_AFTER_CAP_MS) return null;
+	if (o.previousError?.startsWith(RATE_LIMIT_PARK))
+		return needsAt(
+			stage,
+			`${RATE_LIMIT_PARK} again after the timed resume. Reply to continue, or cancel the card.`,
+		);
+	const provider = providerOf(o.result.model);
+	return {
+		stage,
+		state: "needs_you",
+		needsReason: `${RATE_LIMIT_PARK}${provider === null ? "" : ` (last served: ${provider})`}: the error asks for a retry after ${rateLimitWaitText(wait)}. The board resumes the task when the wait ends. Reply to run it now, or cancel the card.`,
+		rateLimitResumeMs: wait,
+	};
+};
+
 /** The worker container's memory limit killed the run (kernel OOM): the run ended with no
  * exit code while the cgroup's oom_kill count grew. Same one-auto-continue-per-streak
  * pattern as the usage-limit rule; the settle log names the worker. */
@@ -902,6 +944,8 @@ function deathRule(o: ClassifyInput, stage: Next["stage"]): Next | null {
 	if (restore !== null) return restore;
 	const usage = usageLimitRule(o, stage);
 	if (usage !== null) return usage;
+	const rateLimit = rateLimitParkRule(o, stage);
+	if (rateLimit !== null) return rateLimit;
 	// Prefer stderr, then the provider's structured error, then dispatch context.
 	const last = deathContext(o);
 	const ctx = last

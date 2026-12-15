@@ -1195,6 +1195,12 @@ export interface Next {
 	 * (run shape, limits, deaths, drift) omits it, so no guard inherits a wait by default.
 	 * Never persisted: the settle reads it before any write. */
 	resumeWaitOrigin?: true;
+	/** The provider rate-limit retry delay the run's own error fields named, in ms, on the
+	 * timed rate-limit death park only (docs/specs/rate-limit-resume.md). Classify is pure,
+	 * so it carries the relative delay; the settle turns it into the board-authored
+	 * resumeAfter (run end + delay) on the tracked resume wait. Never persisted: the settle
+	 * reads it before any write. */
+	rateLimitResumeMs?: number;
 	/** Release-card delta review fields (docs/specs/release-delta-review.md). Absent keeps
 	 * each column. A queued delta carries deltaReviews (the incremented round count) and
 	 * deltaReviewHead (the head the delta reviews); a settled delta clears deltaReviewHead

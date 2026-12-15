@@ -26,7 +26,7 @@ import {
 	resumeCancelledPrompt,
 	resumeDonePrompt,
 } from "./prompts.ts";
-import { classify } from "./runner.ts";
+import { classify, RATE_LIMIT_PARK } from "./runner.ts";
 import { mergeHold, pickRunnable } from "./scheduler.ts";
 import {
 	diagnoseStale,
@@ -1930,6 +1930,59 @@ describe("resumeWaitPass (tracked resume waits)", () => {
 			resumeAfterPrompt(new Date(1_060_000).toISOString()),
 		);
 		expect(ops.calls.scheduled).toBe(1);
+		await store.close();
+	});
+
+	// OTTR-1452 (docs/specs/rate-limit-resume.md): a card parked by the timed rate-limit
+	// settle rides the same pass — parked through the wait with no dispatch, resumed once
+	// after it, and a cancel keeps it parked.
+	test("a rate-limit park waits out the delay, then resumes once", async () => {
+		const { store, t } = await parkedCard("rw-rate-limit", {
+			needsReason: `${RATE_LIMIT_PARK} (last served: zai): the error asks for a retry after 98 minutes. The board resumes the task when the wait ends. Reply to run it now, or cancel the card.`,
+			resumeAfter: 1_700_000,
+		});
+		const ops = fakeOps();
+		await tickProj(store, ops);
+		let after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.pendingPrompt).toBeNull();
+		// No child starts before the wait ends: nothing scheduled, card still parked.
+		expect(ops.calls.scheduled).toBe(0);
+
+		ops.time = 1_699_999;
+		await tickProj(store, ops);
+		after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("needs_you");
+
+		ops.time = 1_700_001;
+		await tickProj(store, ops);
+		after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("queued");
+		expect(after.pendingPrompt).toBe(
+			resumeAfterPrompt(new Date(1_700_000).toISOString()),
+		);
+		expect(after.needsReason).toBeNull();
+		expect(after.resumeAfter).toBeNull();
+		expect(ops.calls.scheduled).toBe(1);
+		const log = await Bun.file(await store.logPath(t.id)).text();
+		expect(log).toContain("supervisor: resume time over — resumed");
+		await store.close();
+	});
+
+	test("a cancelled rate-limit park never resumes", async () => {
+		const { store, t } = await parkedCard("rw-rate-limit-cancel", {
+			needsReason: `${RATE_LIMIT_PARK} again after the timed resume. Reply to continue, or cancel the card.`,
+			resumeAfter: 500,
+		});
+		await store.updateTask(t.id, { cancelledAt: 400 });
+		const ops = fakeOps();
+		ops.time = 1_000_000;
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.resumeAfter).toBe(500);
+		expect(after.pendingPrompt).toBeNull();
+		expect(ops.calls.scheduled).toBe(0);
 		await store.close();
 	});
 

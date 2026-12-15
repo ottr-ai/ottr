@@ -43,6 +43,7 @@ import {
 	OOM_KILL,
 	PACKED_LOCK_NOTE,
 	QUOTA_LIMIT,
+	RATE_LIMIT_PARK,
 	rateLimitWaitMs,
 	rejectedReport,
 	renderEvent,
@@ -2308,6 +2309,141 @@ describe("classify", () => {
 			needsReason: "conflict",
 			resumeWaitOrigin: true,
 		});
+	});
+});
+
+describe("classify rate limit park (OTTR-1452)", () => {
+	const run = (
+		over: Partial<RunResult> = {},
+		previousError: string | null = null,
+		kind: TurnKind = "work",
+	) =>
+		classify({
+			kind,
+			result: result(over),
+			git: git(),
+			target: "origin/main",
+			previousError,
+		});
+
+	/** CLIP-216's final error: the fallback provider's 429 with a 97-minute retry. */
+	const anthropic429 = (waitMs: number): Partial<RunResult> => ({
+		exitCode: 1,
+		sawTerminalEnd: false,
+		model: "anthropic/claude-sonnet-4",
+		stderrTail: `429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit."}} retry-after-ms=${waitMs}\n`,
+	});
+
+	test("a death at a provider rate limit parks with the timed wait, naming the served provider", () => {
+		expect(run(anthropic429(5_851_000))).toEqual({
+			stage: "in_progress",
+			state: "needs_you",
+			needsReason: `${RATE_LIMIT_PARK} (last served: anthropic): the error asks for a retry after 98 minutes. The board resumes the task when the wait ends. Reply to run it now, or cancel the card.`,
+			rateLimitResumeMs: 5_851_000,
+		});
+		// A merge turn keeps the merging stage: the resume re-enters the merge turn.
+		const merge = run(anthropic429(90_000), null, "merge");
+		expect(merge.stage).toBe("merging");
+		expect(merge.state).toBe("needs_you");
+		expect(merge.rateLimitResumeMs).toBe(90_000);
+		expect(merge.needsReason).toContain("2 minutes");
+	});
+
+	test("a death with no served provider parks without the provider name", () => {
+		const next = run({
+			exitCode: 1,
+			sawTerminalEnd: false,
+			stderrTail: "http 429 retry-after: 120\n",
+		});
+		expect(next.state).toBe("needs_you");
+		expect(next.rateLimitResumeMs).toBe(120_000);
+		expect(next.needsReason).toContain(`${RATE_LIMIT_PARK}:`);
+		expect(next.needsReason).not.toContain("last served");
+	});
+
+	test("a second rate-limit death after a timed resume parks for a human", () => {
+		const next = run(anthropic429(5_851_000), RATE_LIMIT_PARK);
+		expect(next.state).toBe("needs_you");
+		expect(next.rateLimitResumeMs).toBeUndefined();
+		expect(next.needsReason).toBe(
+			`${RATE_LIMIT_PARK} again after the timed resume. Reply to continue, or cancel the card.`,
+		);
+	});
+
+	test("an outstanding ask keeps today's generic death park", () => {
+		const next = run({
+			...anthropic429(5_851_000),
+			asked: [
+				{
+					question: "Which key rotates?",
+					options: [],
+					multi: false,
+					recommended: null,
+					text: true,
+				},
+			],
+		});
+		expect(next.state).toBe("needs_you");
+		expect(next.rateLimitResumeMs).toBeUndefined();
+		expect(next.needsReason).toContain("omp exited with code 1");
+	});
+
+	test("a usage-limit wording still queues the quota hold, even with a retry-after", () => {
+		const next = run({
+			exitCode: 1,
+			sawTerminalEnd: false,
+			model: "zai/glm-5.3-flash",
+			providerError: "429 quota exhausted, retry-after-ms=5000",
+		});
+		expect(next.state).toBe("queued");
+		expect(next.pendingPrompt).toBe(".");
+		expect(next.rateLimitResumeMs).toBeUndefined();
+	});
+
+	test("a missing delay parks the generic death park", () => {
+		const next = run({
+			exitCode: 1,
+			sawTerminalEnd: false,
+			model: "zai/glm-5.3-flash",
+			stderrTail:
+				'429 {"error":{"type":"rate_limit_error","message":"too many requests"}}\n',
+		});
+		expect(next.state).toBe("needs_you");
+		expect(next.rateLimitResumeMs).toBeUndefined();
+		expect(next.needsReason).toContain("omp exited with code 1");
+	});
+
+	test("a delay over the 14-day cap parks the generic death park", () => {
+		const next = run({
+			exitCode: 1,
+			sawTerminalEnd: false,
+			providerError: "429 rate_limit_error retry-after-ms=1300000000000",
+		});
+		expect(next.state).toBe("needs_you");
+		expect(next.rateLimitResumeMs).toBeUndefined();
+		expect(next.needsReason).toContain("omp exited with code 1");
+	});
+
+	test("a zero delay parks with the wait: the window may end before the settle stamps", () => {
+		const next = run(anthropic429(0));
+		expect(next.state).toBe("needs_you");
+		expect(next.rateLimitResumeMs).toBe(0);
+	});
+
+	test("a delay the agent quotes in its own report derives nothing", () => {
+		// The run died after a needs_you report whose summary quotes the provider's
+		// error; the run's own stderr and provider error carry no rate limit.
+		const next = run({
+			exitCode: 1,
+			sawTerminalEnd: false,
+			outcome: outcome({
+				status: "needs_you",
+				summary: "the provider sent 429 retry-after-ms=5000, give up",
+			}),
+		});
+		expect(next.state).toBe("needs_you");
+		expect(next.rateLimitResumeMs).toBeUndefined();
+		expect(next.needsReason).toContain("omp exited with code 1");
 	});
 });
 
