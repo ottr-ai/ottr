@@ -98,15 +98,15 @@ This service does not add a PostgreSQL product backend or a supported local back
 See the [backend specification](specs/postgres-backend.md) and [ADR 0013](adr/0013-postgresql-backend-and-async-stores.md).
 The README remains accurate for SQLite.
 
-The specification selects PostgreSQL 18 as the minimum and test target major.
+The specification selects PostgreSQL 18 as the minimum major and PostgreSQL 19 as the test target major.
 Compose and the CI `check` job use this exact image:
 
 ```text
-docker.io/library/postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
+docker.io/library/postgres:19.0@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
 ```
 
-The digest comes from the [official Docker Hub tag API for `library/postgres:18.6`](https://hub.docker.com/v2/repositories/library/postgres/tags/18.6).
-The tag API records its last push as 2026-11-06.
+The digest comes from the [official Docker Hub tag API for `library/postgres:19.0`](https://hub.docker.com/v2/repositories/library/postgres/tags/19.0).
+The tag API records its last push as 2026-11-26.
 Card F must reuse this exact digest for its optional production service.
 The production service does not exist on card C.
 
@@ -115,7 +115,7 @@ The production service does not exist on card C.
 The compose service `postgres-test` uses profile `pgtest` and the default compose network.
 The server and workers reach it by its service name.
 It publishes no host port.
-PostgreSQL 18 stores its data under `/var/lib/postgresql`, which this service mounts as tmpfs.
+PostgreSQL stores its data under `/var/lib/postgresql` (the 19 image sets `PGDATA=/var/lib/postgresql/19/docker`), which this service mounts as tmpfs.
 Data does not survive a service recreation.
 
 Trust authentication without a password is an explicit exception for this isolated, disposable test service.

@@ -19,7 +19,7 @@ const server = svc("server");
 const postgresTest = svc("postgres-test");
 const alate = svc("alate");
 const postgresTestImage =
-	"docker.io/library/postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42";
+	"docker.io/library/postgres:19.0@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e";
 const ci = Bun.YAML.parse(
 	readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8"),
 ) as { jobs: { check: Service } };
@@ -222,7 +222,7 @@ describe("the PostgreSQL test infrastructure shape", () => {
 		}
 	});
 
-	test("compose and CI use the exact same PostgreSQL 18 image digest", () => {
+	test("compose and CI use the exact same PostgreSQL image digest", () => {
 		expect(postgresTest.image).toBe(postgresTestImage);
 		expect(ciCheck.services["postgres-test"].image).toBe(postgresTestImage);
 	});

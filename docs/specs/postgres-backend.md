@@ -492,9 +492,9 @@ The operator owns PostgreSQL backup and restore. Card F documents a `pg_dump` ex
 
 Hosted support is a documentation contract only: one tenant database and a direct URL in the tenant server environment. This work does not change `ottr-cloud`, tenant provisioning, or deployment automation.
 
-## PostgreSQL 18 test and compose contract
+## PostgreSQL test and compose contract
 
-PostgreSQL 18 is the minimum and tested major. Card C selects and records a PostgreSQL 18 image digest. Card F reuses that exact digest for the optional production service. Tests and CI use the same digest.
+PostgreSQL 18 is the minimum major and PostgreSQL 19 is the tested major ([ADR 0017](../adr/0017-postgresql-tested-major-19.md)). Card C selected the original PostgreSQL 18 digest; the tested image is the PostgreSQL 19.0 image recorded in [development.md](../development.md). Card F reuses that exact digest for the optional production service. Tests and CI use the same digest.
 
 ### Isolated test service
 
@@ -684,7 +684,7 @@ Acceptance:
 - A live PostgreSQL server boot and API smoke use the implemented backend.
 - `compose.test.ts` text tests verify profiles, digest, required password substitution, named volume, and no host port.
 - Test and production PostgreSQL services use the same chosen digest.
-- Documentation names PostgreSQL 18 as minimum and tested major.
+- Documentation names PostgreSQL 18 as minimum major and PostgreSQL 19 as tested major.
 - Hosted text defines one tenant database and environment-only direct URL without an `ottr-cloud` change.
 - The card states that work cannot run `docker compose` where that limit applies. It does not claim a compose runtime pass.
 - No screenshot or permanent board UI change occurs.

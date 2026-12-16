@@ -51,7 +51,7 @@ One shared implementation limits backend drift. Small dialect helpers still need
 
 A reserved-session lock preserves single-server ownership without a heartbeat lease. Connection loss requires explicit lock recovery before state writes can resume.
 
-PostgreSQL remains experimental for compose and hosted deployments. PostgreSQL 18 is the minimum and tested major in this design. Local checkout use remains unsupported.
+PostgreSQL remains experimental for compose and hosted deployments. PostgreSQL 18 is the minimum major and PostgreSQL 19 is the tested major (amended by [ADR 0017](0017-postgresql-tested-major-19.md)). Local checkout use remains unsupported.
 
 Operators own PostgreSQL backups, direct connections, credentials, and TLS configuration. Database credentials must never reach a turn, even when the server runs that turn locally.
 

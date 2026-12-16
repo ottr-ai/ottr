@@ -308,7 +308,7 @@ services:
     # Do NOT use `compose --scale`: round-robin DNS breaks cancel routing —
     # per-run addressability requires stable per-worker names.
 
-  # Disposable PostgreSQL 18 tests only (docs/development.md). Trust is an explicit
+  # Disposable PostgreSQL tests only (docs/development.md). Trust is an explicit
   # isolated-test exception: no credentials, production data, or host port.
   postgres-test:
     image: docker.io/library/postgres:19.0@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
