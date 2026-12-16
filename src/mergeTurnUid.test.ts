@@ -30,6 +30,8 @@ import {
 	setMergeNpmHostsPathForTests,
 } from "./mergeTurnUid.ts";
 import {
+	bootMirrorCaSnapshot,
+	bootTrustsMirrorCa,
 	defaultProbe,
 	HOSTS_BEGIN,
 	HOSTS_END,
@@ -37,6 +39,7 @@ import {
 	MIRROR_NPM_HOSTNAME,
 	MIRROR_NPM_SERVICE,
 	mirrorCaPath,
+	resetBootMirrorCaForTests,
 	resetMirrorProbeCache,
 	SYSTEM_CA_BEGIN,
 	setMirrorProbeForTests,
@@ -991,6 +994,8 @@ async function pinFixture() {
 		),
 	);
 	// A fresh boot: the daemon's trust store takes the CA as it stands now.
+	// First capture wins, so the seam forgets the previous boot first.
+	resetBootMirrorCaForTests();
 	snapshotBootMirrorCa();
 	return {
 		npmPort,
@@ -1006,6 +1011,7 @@ async function pinFixture() {
 			setMirrorProbeForTests(null);
 			resetMirrorProbeCache();
 			setMergeNpmHostsPathForTests(null);
+			resetBootMirrorCaForTests();
 			if (previousDataDir === undefined) delete process.env.OTTR_DATA_DIR;
 			else process.env.OTTR_DATA_DIR = previousDataDir;
 			rmSync(hostsDir, { recursive: true, force: true });
@@ -1156,8 +1162,10 @@ identityTest(
 			).toBe(true);
 			prepared.release();
 			prepared = null;
-			// The runbook's server restart: a fresh boot re-snapshots the live
-			// (rotated) CA, and the next merge pins again.
+			// The runbook's server restart: a fresh boot forgets the old
+			// snapshot and captures the live (rotated) CA, and the next merge
+			// pins again.
+			resetBootMirrorCaForTests();
 			snapshotBootMirrorCa();
 			setMergeNpmHostsPathForTests(p.hostsPath);
 			const env2 = gateEnv(f);
@@ -1406,6 +1414,43 @@ test("the gate answers from the boot snapshot without any initializer call", asy
 		});
 		expect(proc.exitCode).toBe(0);
 	} finally {
+		rmSync(dataDir, { recursive: true, force: true });
+	}
+});
+
+test("the boot snapshot never adopts bytes captured after process start", () => {
+	// Blocker: the snapshot replaced itself on every call, and a boot call
+	// that ran after asynchronous startup adopted a rotated CA as "boot
+	// trust" while the daemon still trusted the original certificate — the
+	// gate then accepted a pin the daemon cannot verify. First capture
+	// wins: a later capture attempt must be a no-op, so the gate keeps
+	// refusing the rotated bytes until the process restarts.
+	const dataDir = mkdtempSync("/tmp/ottr-mirror-sticky-");
+	mkdirSync(join(dataDir, "_mirror"), { recursive: true });
+	const caPath = join(dataDir, "_mirror", "ca.pem");
+	const previousDataDir = process.env.OTTR_DATA_DIR;
+	process.env.OTTR_DATA_DIR = dataDir;
+	try {
+		writeFileSync(caPath, FIXTURE_MIRROR_CA);
+		resetBootMirrorCaForTests();
+		snapshotBootMirrorCa();
+		expect(bootMirrorCaSnapshot()).toBe(FIXTURE_MIRROR_CA);
+		expect(bootTrustsMirrorCa()).toBe(true);
+		// The rotation lands between boot points; the runbook's server boot
+		// call (or any future re-capture) must not adopt the rotated bytes.
+		writeFileSync(caPath, ROTATED_MIRROR_CA);
+		snapshotBootMirrorCa();
+		expect(bootMirrorCaSnapshot()).toBe(FIXTURE_MIRROR_CA);
+		expect(bootTrustsMirrorCa()).toBe(false);
+		// A rotation without a server restart keeps npm unwired.
+		resetBootMirrorCaForTests();
+		snapshotBootMirrorCa();
+		expect(bootMirrorCaSnapshot()).toBe(ROTATED_MIRROR_CA);
+		expect(bootTrustsMirrorCa()).toBe(true);
+	} finally {
+		resetBootMirrorCaForTests();
+		if (previousDataDir === undefined) delete process.env.OTTR_DATA_DIR;
+		else process.env.OTTR_DATA_DIR = previousDataDir;
 		rmSync(dataDir, { recursive: true, force: true });
 	}
 });

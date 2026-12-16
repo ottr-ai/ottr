@@ -45,17 +45,34 @@ const TURN_CA_DIRNAME = ".ottr-mirror";
  * `snapshotBootMirrorCa` before any turn preparation runs.
  */
 let bootMirrorCa: string | null = null;
+let bootMirrorCaCaptured = false;
 
 /**
- * Called once at server boot: snapshots the mirror CA file's bytes, which is
- * exactly what the daemon's trust store took in. The merge gate compares the
- * live file against this snapshot, so a rotated CA without a server restart
- * (docs/WORKERS.md "The compose mirror profile") refuses the npm pin instead
- * of pointing the pinned name at a certificate the daemon cannot verify.
+ * Captures the mirror CA file's bytes exactly once per process: the bytes as
+ * they stood at the earliest moment JS can observe them, which is what the
+ * daemon's boot-time trust took in. First capture wins — a later call (the
+ * server boot point, or anything a future edit adds) can never adopt bytes
+ * written after process start, so a rotation that lands between module
+ * evaluation and any boot point cannot re-arm the gate against a
+ * certificate the daemon cannot verify. A rotation requires the server
+ * restart (docs/WORKERS.md "The compose mirror profile"): the fresh process
+ * captures the rotated file. The merge gate compares the live file against
+ * this snapshot, and a rotated CA without a restart keeps npm unwired.
  */
 export function snapshotBootMirrorCa(): void {
+	if (bootMirrorCaCaptured) return;
+	bootMirrorCaCaptured = true;
 	const raw = readBytesOrNull(mirrorCaPath());
 	bootMirrorCa = raw === null ? null : raw.toString("utf8");
+}
+
+/**
+ * Test seam: forgets the captured snapshot, so the next
+ * `snapshotBootMirrorCa` call acts as a fresh process boot.
+ */
+export function resetBootMirrorCaForTests(): void {
+	bootMirrorCaCaptured = false;
+	bootMirrorCa = null;
 }
 
 /**
@@ -798,8 +815,7 @@ async function probeService(
 // The boot snapshot initializes at module evaluation, not at a call site:
 // ES module semantics evaluate this whole file — every const included,
 // which is why this runs at the bottom — before any importer's body, the
-// server's boot statements included. The gate can therefore never run
-// before the snapshot exists, and no skipped or misplaced initializer call
-// can blind it. The boot-time call in src/server.ts stays as the
-// documented boot point; it re-reads the same file and is idempotent.
+// server's boot statements included. This is the one capture per process:
+// first capture wins, and no later call can re-arm the gate with bytes the
+// daemon never trusted.
 snapshotBootMirrorCa();

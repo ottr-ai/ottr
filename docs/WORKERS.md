@@ -784,10 +784,12 @@ the mirror CA into the container's system CA bundle, and sets
 into a per-turn CA directory, never replaced). Work turns pin in their
 worker container. Merge turns pin in the server container only when the
 server daemon demonstrably boot-trusts the current mirror CA: the compose
-server env names the CA file, and the daemon snapshots the file's bytes at
-boot, before the run loop dispatches anything (bun loads its trust store
-once at boot — measured), so the gate compares the live file against that
-snapshot, and the wiring re-checks the same bytes at the hosts write. A
+server env names the CA file, and the daemon captures the file's bytes
+once, at module evaluation before the run loop dispatches anything (bun
+loads its trust store once at boot — measured; first capture wins, so no
+later call can adopt bytes written after process start), so the gate
+compares the live file against that snapshot, and the wiring re-checks
+the same bytes at the hosts write. A
 rotation that skipped the server restart changes the file under the
 snapshot, and merge turns keep today's direct npm path until the restart. The merge preparation strips
 the pin again when the last merge on the container ends, so the daemon

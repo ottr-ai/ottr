@@ -233,8 +233,8 @@ Trust for the pinned name reaches every consumer that needs it:
   path AND the CA file still matches the bytes the daemon snapshotted at
   boot (`snapshotBootMirrorCa` runs at `src/mirror.ts` module evaluation —
   before any importer's body, so no server statement or dispatch precedes
-  it — and `src/server.ts` re-reads it before the run loop's first
-  dispatch): a CA rotation that skipped
+  it — and first capture wins: no later call can adopt bytes written
+  after process start): a CA rotation that skipped
   the server restart keeps today's direct npm path — the gate checks the
   certificate the daemon actually trusts, not just the path (the runbook's
   rotation step now restarts the server). The wiring re-checks the same
