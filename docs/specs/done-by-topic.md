@@ -111,6 +111,8 @@ Each project gets a separate page that shows its settled cards (done and cancell
 4. Route tests: `readPath` and `viewPath` round-trip both page paths, also for a project named `done` and a name that needs percent-encoding.
 5. UI tests: the menu link and its gitless hide, collapsed groups with counts, 20 rows plus "Show more" with 5 hidden in a group of 25, a search for an id, a row click that opens the drawer of a card outside `state.tasks` with the drawer URL and a close that keeps the group open, and a new fetch after a new settled card in the pushed state.
 6. Screenshots of the page with one group open, and of the page with the drawer open.
+7. A failed fetch shows the server's `{ error }` text (for example the gitless 409), on the first load and on a later fetch. The page reads its response through the shared `unwrap` helper in `src/ui/kit.tsx`.
+8. `README.md` and `docs/how-it-works.md` describe the page and its menu item.
 
 ## Boundaries
 

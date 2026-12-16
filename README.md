@@ -103,6 +103,11 @@ Use **Sweep inbox** to review proposed actions in one batch.
 No action applies before your click.
 See the [inbox sweep specification](docs/specs/inbox-sweep.md).
 
+The project menu's **Done by topic** item opens a separate page with every done and cancelled card of the project.
+The page groups the cards by topic, from A to Z, then **No topic** and **Cancelled**.
+Each group shows 20 cards at a time. The search uses the board search rule, and a card opens its drawer over the page.
+See the [Done by topic specification](docs/specs/done-by-topic.md).
+
 Use **Search settings** to find a setting by label, key, or description on the current settings page.
 For example, `firecracker` finds the microVM setting.
 

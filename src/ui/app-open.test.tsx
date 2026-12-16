@@ -3615,4 +3615,61 @@ describe("Done by topic page", () => {
 			await cleanUp();
 		}
 	});
+
+	test("a failed fetch shows the server's error text, on the first load and on a refetch", async () => {
+		// The page reads errors like every REST read (unwrap): the server's `{ error }`
+		// string, not a bare status, so a gitless 409 names the git init it needs.
+		let answer: () => Response = () =>
+			jsonRes({ error: "init a git repository first" }, 409);
+		const requests: string[] = [];
+		setFetch((url) => {
+			requests.push(url);
+			return url === topicsUrl ? answer() : null;
+		});
+		const alertText = (): string =>
+			document.querySelector(".done-topics-state[role=alert]")?.textContent ??
+			"";
+		await mountAt("/projects/alpha/done", () =>
+			alertText().includes("init a git repository first"),
+		);
+		try {
+			expect(alertText()).toBe(
+				"Loading the done cards failed: init a git repository first. Retry",
+			);
+			answer = () => jsonRes({ rows: topicRows() });
+			await click(
+				document.querySelector<HTMLButtonElement>(".done-topics .lane-retry")!,
+			);
+			await waitFor(topicsLoaded);
+
+			answer = () => jsonRes({ error: "the store is busy" }, 503);
+			setFrame({
+				...state,
+				tasks: [
+					...state.tasks,
+					card({
+						id: "NEW-2",
+						title: "New card",
+						sessionTitle: "New card",
+						stage: "done",
+						state: "idle",
+						doneAt: 9100,
+					}),
+				],
+			} as StateResponse);
+			refreshState();
+			await waitFor(
+				() =>
+					document
+						.querySelector(".done-topics-state[role=status]")
+						?.textContent?.includes("the store is busy") === true,
+			);
+			// The failed refetch keeps the last rows on the page.
+			expect(topicsLoaded()).toBe(true);
+			expect(heads().length).toBe(4);
+			expect(requests.filter((u) => u === topicsUrl).length).toBe(3);
+		} finally {
+			await cleanUp();
+		}
+	});
 });

@@ -4963,11 +4963,10 @@ export function DoneTopicsPage({
 	const freshness = `${project.doneTotal} ${settledIds}`;
 	useEffect(() => {
 		let alive = true;
+		// unwrap: the server's `{ error }` text reaches the page verbatim (a gitless
+		// project's 409 names the git init it needs), like every other REST read.
 		void fetch(`/api/projects/${encodeURIComponent(project.name)}/done/topics`)
-			.then(async (res) => {
-				if (!res.ok) throw new Error(`HTTP ${res.status}`);
-				return (await res.json()) as DoneTopicsResponse;
-			})
+			.then((res) => unwrap<DoneTopicsResponse>(res))
 			.then((body) => {
 				if (alive) setLoad({ rows: body.rows, error: null });
 			})
