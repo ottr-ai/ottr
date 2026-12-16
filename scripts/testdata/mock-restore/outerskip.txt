@@ -1,0 +1,18 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 5,
+// blocker 30): an outer describe.skip skips every hook inside, even when an
+// inner describe is not itself skipped, so the stub survives. The guard
+// must fail this file.
+import { afterAll, describe, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+describe.skip("outer skipped", () => {
+	describe("inner", () => {
+		mock.module("./dep.ts", () => ({ ...dep }));
+		afterAll(() => {
+			mock.module("./dep.ts", () => ({ ...realDep }));
+		});
+		test("never runs", () => {});
+	});
+});
+test("runnable elsewhere", () => {});

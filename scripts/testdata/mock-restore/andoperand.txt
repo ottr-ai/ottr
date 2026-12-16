@@ -1,0 +1,14 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 5,
+// blocker 27): the hook call is the right operand of &&, so it executes
+// only when the left side is truthy. The guard must fail this file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+const enabled = false;
+mock.module("./dep.ts", () => ({ ...dep }));
+enabled && afterAll(() => {
+	mock.module("./dep.ts", () => ({ ...realDep }));
+});
+
+test("uses dep", () => {});

@@ -1,0 +1,19 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 5,
+// blocker 29): a never-called helper declared inside a describe callback
+// opens a function body that is not the describe's own callback body, so a
+// hook inside it is not an at-load registration. The guard must fail this
+// file.
+import { afterAll, describe, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+describe("group", () => {
+	mock.module("./dep.ts", () => ({ value: 0 }));
+	const install = () => {
+		afterAll(() => {
+			mock.module("./dep.ts", () => ({ ...realDep }));
+		});
+	};
+	void install;
+	test("t", () => {});
+});

@@ -1,0 +1,12 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 5,
+// blocker 15): the callback returns a concise arrow holding the restore;
+// bun calls only the outer callback and ignores the returned arrow, so the
+// stub survives. The guard must fail this file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+mock.module("./dep.ts", () => ({ ...dep }));
+afterAll(() => () => mock.module("./dep.ts", () => ({ ...realDep })));
+
+test("uses dep", () => {});

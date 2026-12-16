@@ -1,0 +1,15 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 5,
+// blocker 28): a concise arrow body opens no brace, so the hook inside a
+// never-called function is invisible to open-brace tracking. The guard must
+// fail this file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+mock.module("./dep.ts", () => ({ ...dep }));
+export const install = () =>
+	afterAll(() => {
+		mock.module("./dep.ts", () => ({ ...realDep }));
+	});
+
+test("uses dep", () => {});

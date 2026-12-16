@@ -75,7 +75,7 @@ const IDENT_CHAR = /[A-Za-z0-9_$]/;
 const GROUP_RE =
 	/^x?(describe|test|it|bench)(\.(only|skip|todo|each|failing|skipIf|if|unless))?$/;
 const DESCRIBE_RE = /^x?describe(\.[a-z]+)?$/;
-const CONTROL_RE = /^(if|while|for)$/;
+const CONTROL_RE = /^(if|elseif|while|for)$/;
 /** The canonical restore statement, whitespace stripped. */
 const STATEMENT_RE =
 	/^mock\.module\(("|')(.+?)\1,\(\)=>\(\{\.\.\.([A-Za-z0-9_$]+)\}\)\);?$/;

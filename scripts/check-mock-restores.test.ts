@@ -172,6 +172,58 @@ describe("mock.module restore guard", () => {
 		expect(scanSource(fixture("deadfnhook.txt"))).not.toBeNull();
 	});
 
+	test("fails a braceless if consequent hook", () => {
+		expect(scanSource(fixture("bracelessif.txt"))).not.toBeNull();
+	});
+
+	test("fails a braceless for body hook", () => {
+		expect(scanSource(fixture("bracelessfor.txt"))).not.toBeNull();
+	});
+
+	test("fails a hook call as an && operand", () => {
+		expect(scanSource(fixture("andoperand.txt"))).not.toBeNull();
+	});
+
+	test("fails a hook call as a ternary operand", () => {
+		expect(scanSource(fixture("ternaryoperand.txt"))).not.toBeNull();
+	});
+
+	test("fails a hook inside a never-called concise arrow", () => {
+		expect(scanSource(fixture("concisearrow.txt"))).not.toBeNull();
+	});
+
+	test("fails a never-called helper declared inside a describe", () => {
+		expect(scanSource(fixture("helperindescribe.txt"))).not.toBeNull();
+	});
+
+	test("fails a hook under an outer skipped describe", () => {
+		expect(scanSource(fixture("outerskip.txt"))).not.toBeNull();
+	});
+
+	test("fails a curried arrow the hook returns and bun never calls", () => {
+		expect(scanSource(fixture("curried.txt"))).not.toBeNull();
+	});
+
+	test("fails a concise-arrow restorer built and returned but never called", () => {
+		expect(scanSource(fixture("returnedconcise.txt"))).not.toBeNull();
+	});
+
+	test("fails a restore nested inside an if block in the callback", () => {
+		expect(scanSource(fixture("conditionalbody.txt"))).not.toBeNull();
+	});
+
+	test("fails a callback body with an early return before the restore", () => {
+		expect(scanSource(fixture("earlyreturn.txt"))).not.toBeNull();
+	});
+
+	test("reads a regex after an else-if head as a regex, not division", () => {
+		expect(scanSource(fixture("elseifregex.txt"))).toBeNull();
+	});
+
+	test("keeps the canonical restore intact after an else-if regex char class", () => {
+		expect(scanSource(fixture("elseifparen.txt"))).toBeNull();
+	});
+
 	test("a string literal that quotes the token does not trigger the guard", () => {
 		const src = `const s = "mock.module(";\nexport const t = 1;`;
 		expect(scanSource(src)).toBeNull();

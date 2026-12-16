@@ -1,0 +1,15 @@
+// Fixture for scripts/check-mock-restores.ts (OTTR-1422 send-back 5,
+// blocker 25): an early return precedes the restore, so it is skipped when
+// the condition holds. The guard must fail this file.
+import { afterAll, mock, test } from "bun:test";
+import * as dep from "./dep.ts";
+
+const realDep = { ...dep };
+const enabled = false;
+mock.module("./dep.ts", () => ({ ...dep }));
+afterAll(() => {
+	if (!enabled) return;
+	mock.module("./dep.ts", () => ({ ...realDep }));
+});
+
+test("uses dep", () => {});
