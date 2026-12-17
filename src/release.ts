@@ -28,6 +28,7 @@ import type { LateCommit, LatestImage, ReleasePlan, Task } from "./types.ts";
 import { VERSION_RE } from "./types.ts";
 import {
 	checkPinnedRemote,
+	copyUntrackedCandidates,
 	git,
 	gitCommonDir,
 	gitSecrets,
@@ -1717,6 +1718,10 @@ export async function runReleaseCommand(o: {
 	archReview?: { delta: number } | null;
 	/** The raw releaseEnv setting: extra env var names the command may keep from the server env. */
 	allowEnv?: string | null;
+	/** The settings' copyExtra files, copied from the main checkout into the scratch like a
+	 * task worktree's (copyUntrackedCandidates): the local-only files the command needs
+	 * (VELV-374 — the scratch checks out tracked files only). */
+	copyExtra: string[];
 	/** The project turn identity when uid isolation is on: the run applies the protected
 	 * layout to the main checkout before it touches the worktrees dir, so the scratch's
 	 * parent is sticky root:gid when the entry is created (release-admin-entry-seal). */
@@ -1800,6 +1805,18 @@ export async function runReleaseCommand(o: {
 		log: o.log,
 	});
 	try {
+		// The scratch checks out tracked files only. The settings' copyExtra files are
+		// local-only by design (.git/info/exclude or a .gitignore), so the command gets
+		// them copied in from the main checkout like a task worktree does: untracked
+		// only, never env files, never a file the reviewed commit already tracks
+		// (VELV-374: scripts/release.mjs was missing from the scratch).
+		await copyUntrackedCandidates({
+			mainPath: o.mainPath,
+			destPath: scratch,
+			base: o.sha,
+			candidates: o.copyExtra,
+			log: o.log,
+		});
 		// The preflight runs one git call with the command's exact env (releaseEnv, pins
 		// included) and uid (the spawn inherits the server's uid, like the command): an env
 		// fault — VELV-315's dubious-ownership refusal — stops the release before the

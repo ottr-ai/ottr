@@ -1522,15 +1522,19 @@ async function logSkippedTracked(
 		);
 }
 
-/** Copies the untracked candidate files (rules, .omp, copy extras) into the worktree; returns the copied paths. */
-async function copyUntracked(o: {
+/** Copies the untracked candidate files from the main checkout into destPath; returns the
+ * copied paths. Shared by the task worktree copy (rules, .omp, copy extras) and the
+ * release scratch copy (copy extras only). */
+export async function copyUntrackedCandidates(o: {
 	mainPath: string;
-	worktreePath: string;
+	/** The checkout that receives the files: a task worktree or a release scratch. */
+	destPath: string;
+	/** A candidate the base already tracks is skipped, never overwritten. */
 	base: string;
-	copyExtra: string[];
+	candidates: string[];
 	log: (line: string) => void | Promise<void>;
 }): Promise<string[]> {
-	const candidates = ["AGENTS.md", ".omp", ...o.copyExtra].filter((p) =>
+	const candidates = o.candidates.filter((p) =>
 		existsSync(path.join(o.mainPath, p)),
 	);
 	const copied: string[] = [];
@@ -1570,8 +1574,8 @@ async function copyUntracked(o: {
 				file: path.join(o.mainPath, rel),
 			},
 			{
-				anchor: worktreeAnchor(o.mainPath, o.worktreePath),
-				file: path.join(o.worktreePath, rel),
+				anchor: worktreeAnchor(o.mainPath, o.destPath),
+				file: path.join(o.destPath, rel),
 			},
 			o.mainPath,
 		);
@@ -1579,6 +1583,23 @@ async function copyUntracked(o: {
 		await o.log(`copied ${rel}`);
 	}
 	return copied;
+}
+
+/** Copies the untracked files (rules, .omp, copy extras) into the worktree; returns the copied paths. */
+async function copyUntracked(o: {
+	mainPath: string;
+	worktreePath: string;
+	base: string;
+	copyExtra: string[];
+	log: (line: string) => void | Promise<void>;
+}): Promise<string[]> {
+	return await copyUntrackedCandidates({
+		mainPath: o.mainPath,
+		destPath: o.worktreePath,
+		base: o.base,
+		candidates: ["AGENTS.md", ".omp", ...o.copyExtra],
+		log: o.log,
+	});
 }
 
 /** Adds the copied untracked files to .git/info/exclude, then proves the worktree clean. */

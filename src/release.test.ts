@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
+	appendFileSync,
 	chmodSync,
 	cpSync,
 	existsSync,
@@ -1462,13 +1463,15 @@ if (mode === "sealwait") {
 // repository probe must fail (nothing beyond the two paths is trusted).
 if (mode === "trustlimit") { console.log("toplevel " + git("rev-parse", "--show-toplevel")); git("-C", process.argv[4], "rev-parse", "--show-toplevel"); git("tag", v); }
 if (mode === "sidetag") { git("tag", v, c + "~1"); git("push", "-q", "origin", "refs/tags/" + v); }
-if (mode === "ok" || mode === "offmain" || mode === "local") {
+if (mode === "ok" || mode === "okcat" || mode === "offmain" || mode === "local") {
   git("commit", "-q", "--allow-empty", "-m", "chore(release): " + v);
   git("tag", v);
-  if (mode === "ok") git("push", "-q", "--atomic", "origin", "HEAD:refs/heads/main", "refs/tags/" + v);
+  if (mode === "ok" || mode === "okcat") git("push", "-q", "--atomic", "origin", "HEAD:refs/heads/main", "refs/tags/" + v);
   if (mode === "offmain") git("push", "-q", "origin", "refs/tags/" + v);
   if (mode === "local") git("update-ref", "refs/heads/main", "HEAD");
 }
+// The copyExtra skip test: prints which content of the named file the scratch held.
+if (mode === "okcat") console.log("pinned=" + readFileSync(process.argv[4], "utf8"));
 `;
 
 describe("runReleaseCommand against real repos", () => {
@@ -1529,10 +1532,13 @@ describe("runReleaseCommand against real repos", () => {
 			log?: (l: string) => void | Promise<void>;
 			archReview?: { delta: number } | null;
 			allowEnv?: string | null;
+			command?: string;
+			copyExtra?: string[];
 		} = {},
 	) =>
 		runReleaseCommand({
-			command: `"${process.execPath}" "${fake}" ${mode} "${record}"`,
+			command:
+				extra.command ?? `"${process.execPath}" "${fake}" ${mode} "${record}"`,
 			cwd: wt,
 			mainPath: extra.mainPath ?? main,
 			originUrl: extra.mainPath ? null : origin,
@@ -1542,6 +1548,7 @@ describe("runReleaseCommand against real repos", () => {
 			notesFile,
 			archReview: extra.archReview,
 			...(extra.allowEnv !== undefined && { allowEnv: extra.allowEnv }),
+			copyExtra: extra.copyExtra ?? [],
 			log: extra.log ?? (() => {}),
 		});
 
@@ -1646,6 +1653,7 @@ describe("runReleaseCommand against real repos", () => {
 			sha,
 			version: "v1.0.2",
 			notesFile,
+			copyExtra: [],
 			log: () => {},
 		});
 		await expect(missing).rejects.toThrow(
@@ -1846,6 +1854,7 @@ done
 				sha,
 				version: "v3.6.0",
 				notesFile,
+				copyExtra: [],
 				// The run applies the protected worktrees layout itself before it
 				// creates the scratch entry (the seal's parent coverage).
 				ids: { uid: 65534, gid: 65534 },
@@ -1929,6 +1938,7 @@ done
 					sha,
 					version: "v3.3.0",
 					notesFile,
+					copyExtra: [],
 					log: () => {},
 				}),
 			).rejects.toThrow(
@@ -1973,6 +1983,7 @@ done
 				sha,
 				version: "v3.4.0",
 				notesFile,
+				copyExtra: [],
 				allowEnv:
 					"GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CONFIG_GLOBAL GIT_CONFIG_PARAMETERS",
 				log: (l) => {
@@ -2073,6 +2084,7 @@ done
 					sha,
 					version: "v3.6.0",
 					notesFile,
+					copyExtra: [],
 					log: () => {},
 				}),
 			).rejects.toThrow("it carries a per-worktree config");
@@ -2349,6 +2361,72 @@ exit 1
 			lfsOid as string,
 		);
 		expect(readFileSync(shard).toString()).toBe("release-sprite-local");
+	}, 60_000);
+
+	test("copies the settings copyExtra file into the sealed scratch (VELV-374)", async () => {
+		// The release command's script is local-only (untracked, hidden by the common
+		// .git/info/exclude): the scratch checks out tracked files only, so the run
+		// must copy the settings' copyExtra files in like a task worktree gets them.
+		const { sha, wt } = reviewed();
+		mkdirSync(join(main, "scripts"), { recursive: true });
+		writeFileSync(join(main, "scripts", "release.mjs"), FAKE_COMMAND);
+		const exclude = join(main, ".git", "info", "exclude");
+		const prior = readFileSync(exclude, "utf8");
+		appendFileSync(
+			exclude,
+			(prior !== "" && !prior.endsWith("\n") ? "\n" : "") +
+				"/scripts/release.mjs\n",
+		);
+		const lines: string[] = [];
+		const out = await run("ok", sha, wt, "v1.4.3", {
+			command: `"${process.execPath}" scripts/release.mjs ok "${record}"`,
+			copyExtra: ["scripts/release.mjs"],
+			log: (l) => {
+				lines.push(l);
+			},
+		});
+		const tagged = must(main, "rev-parse", "refs/tags/v1.4.3^{commit}");
+		expect(out).toBe(
+			`release command published v1.4.3 at ${tagged.slice(0, 7)}`,
+		);
+		expect(JSON.parse(readFileSync(record, "utf8")).head).toBe(sha);
+		expect(lines).toContain("copied scripts/release.mjs");
+		expect(lines.some((l) => l.startsWith("skipped "))).toBe(false);
+	}, 60_000);
+
+	test("a copyExtra file the reviewed commit tracks is skipped, not overwritten", async () => {
+		// The reviewed commit ships its own scripts/pinned.txt and main sits behind it
+		// with a stale untracked local copy (like a main checkout behind the target
+		// that just started shipping its own file): the stale copy must never land in
+		// the scratch. Align main with origin/main first: an earlier release command
+		// pushed its release commit from the scratch, so local main sits behind.
+		must(main, "fetch", "-q", "origin");
+		must(main, "reset", "-q", "--hard", "origin/main");
+		writeFileSync(join(main, "scripts", "pinned.txt"), "reviewed");
+		must(main, "add", "scripts/pinned.txt");
+		must(main, "commit", "-q", "-m", "feat: pin");
+		must(main, "push", "-q", "origin", "main");
+		const { sha, wt } = reviewed();
+		must(main, "reset", "-q", "--hard", `${sha}~2`);
+		writeFileSync(join(main, "scripts", "pinned.txt"), "stale local copy");
+		const lines: string[] = [];
+		const out = await run("okcat", sha, wt, "v1.4.4", {
+			command: `"${process.execPath}" "${fake}" okcat "${record}" "scripts/pinned.txt"`,
+			copyExtra: ["scripts/pinned.txt"],
+			log: (l) => {
+				lines.push(l);
+			},
+		});
+		const tagged = must(main, "rev-parse", "refs/tags/v1.4.4^{commit}");
+		expect(out).toBe(
+			`release command published v1.4.4 at ${tagged.slice(0, 7)}`,
+		);
+		expect(lines).toContain(`skipped scripts/pinned.txt: ${sha} tracks it`);
+		expect(lines).not.toContain("copied scripts/pinned.txt");
+		// The command read the tracked content from the scratch: the stale local
+		// copy was not copied over it.
+		expect(lines).toContain("pinned=reviewed");
+		expect(lines).not.toContain("pinned=stale local copy");
 	}, 60_000);
 });
 
@@ -3627,6 +3705,7 @@ describe.skipIf(process.platform === "win32")(
 						sha: head,
 						version: "v9.9.9",
 						notesFile,
+						copyExtra: [],
 						allowEnv: "ALLOW_ME",
 						log: () => {},
 					});
@@ -3682,6 +3761,7 @@ describe.skipIf(process.platform === "win32")(
 					sha: first,
 					version: "v9.9.9",
 					notesFile,
+					copyExtra: [],
 					log: () => {},
 				}),
 			).rejects.toThrow(
@@ -3703,6 +3783,7 @@ describe.skipIf(process.platform === "win32")(
 					sha: head,
 					version: "v9.9.9",
 					notesFile,
+					copyExtra: [],
 					log: () => {},
 				}),
 			).rejects.toThrow(
@@ -3740,6 +3821,7 @@ describe.skipIf(process.platform === "win32")(
 					sha: shaDirty,
 					version: "v9.9.9",
 					notesFile,
+					copyExtra: [],
 					log: () => {},
 				}),
 			).rejects.toThrow("the release worktree holds uncommitted changes");
@@ -3762,6 +3844,7 @@ describe.skipIf(process.platform === "win32")(
 					sha: head,
 					version: "v9.9.9",
 					notesFile,
+					copyExtra: [],
 					log: () => {},
 				}),
 			).rejects.toThrow("the release worktree holds uncommitted changes");
@@ -3788,6 +3871,7 @@ describe.skipIf(process.platform === "win32")(
 					sha: head,
 					version: "v9.9.9",
 					notesFile,
+					copyExtra: [],
 					log: () => {},
 				}),
 			).rejects.toThrow(

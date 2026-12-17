@@ -92,6 +92,7 @@ describe.skipIf(!posix)("hosted release boundary", () => {
 					sha,
 					version: "v0.0.1",
 					notesFile: join(root, "notes.md"),
+					copyExtra: [],
 					log: () => {},
 				}),
 			).rejects.toThrow();

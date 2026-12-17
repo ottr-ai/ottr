@@ -273,7 +273,7 @@ try {
     command: '"' + process.execPath + '" "' + root + '/command.ts"',
     cwd: wt, mainPath: repo, originUrl: null, target: "main",
     sha, version: "v1.2.3", notesFile: "synthetic-notes",
-    archReview: { delta: 3 }, allowEnv: "PROBE_LOG", log: (line) => lines.push(line),
+    archReview: { delta: 3 }, allowEnv: "PROBE_LOG", copyExtra: [], log: (line) => lines.push(line),
   });
 } catch (error) {
   return { failedAsExpected: error.message.startsWith("release command exited with code 17"), facts: JSON.parse(lines[0]) };
