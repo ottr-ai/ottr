@@ -13,6 +13,7 @@ import {
 	readFileSync,
 	rmSync,
 	statSync,
+	writeFileSync,
 } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -86,6 +87,16 @@ function imageShippedFiles(
 const roots = mkdtempSync(join(tmpdir(), "ottr-boot-"));
 const repoRoot = resolve(import.meta.dir, "..");
 
+// OTTR-1432: a pinned agent dir for the notice-check wiring assert below. Roles
+// configured, no credentials: the catalog lists no models, so the boot check posts
+// its could-not-run notice deterministically — omp installed or not.
+const smokeAgent = join(roots, "omp-agent");
+mkdirSync(smokeAgent, { recursive: true });
+writeFileSync(
+	join(smokeAgent, "config.yml"),
+	"modelRoles:\n  slow: zai/glm-5.3-flash\n  critic: openai-codex/gpt-99-luna\n",
+);
+
 // Boot from a copy holding only what the image ships, not the checkout: fd1c133's
 // static scripts/demo-data.ts import booted fine here (scripts/ exists in the
 // checkout) and crashed every deployed image at boot, because Dockerfile.worker
@@ -140,6 +151,8 @@ const spawnServer = () =>
 			// The omp stats dashboard binds a fixed port by default; "0" disables it, so the
 			// smoke never fights the host board's own dashboard for 3848 in a shared container.
 			OTTR_OMP_STATS_PORT: "0",
+			// The notice-check wiring assert below needs the pinned agent dir staged above.
+			PI_CODING_AGENT_DIR: smokeAgent,
 		}),
 		stdout: "ignore",
 		stderr: "pipe",
@@ -319,6 +332,33 @@ try {
 				`/ with a public Host header -> ${remote?.status ?? "no answer"}`,
 			);
 	}
+	// OTTR-1432: the server entry must pass serverBoot to createApp, so a real boot
+	// runs the stale-model-role check. The staged agent dir holds roles and no
+	// credentials, so the catalog lists no models and the check posts its
+	// could-not-run notice — deterministic whether or not omp is installed.
+	// Removal of `serverBoot: true` from src/server.ts fails here. The state read
+	// stays unauthenticated: the smoke's loopback peer sits outside the auth wall
+	// (walled()), so no admin setup is needed.
+	const noticeDeadline = Date.now() + 20_000;
+	let noticed = false;
+	while (Date.now() < noticeDeadline && !noticed) {
+		const res = await fetch(`http://127.0.0.1:${port}/api/state`).catch(
+			() => null,
+		);
+		if (res?.status === 200) {
+			const body = (await res.json()) as { warnings?: string[] };
+			noticed = (body.warnings ?? []).some(
+				(w) =>
+					w.includes("model role check could not run") ||
+					w.startsWith("Model role "),
+			);
+		}
+		if (!noticed) await Bun.sleep(250);
+	}
+	if (!noticed)
+		throw new Error(
+			"the boot never posted a model-role notice — server.ts dropped serverBoot, or the notice check broke",
+		);
 	console.log(`boot-smoke: / and /api/boot ok on :${port}`);
 	child.kill();
 	await child.exited;

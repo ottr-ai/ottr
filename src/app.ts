@@ -194,7 +194,7 @@ import {
 import { createIssueWatcher } from "./issues.ts";
 import { assertAllowedHost, JiraError, type JiraNet } from "./jira.ts";
 import { createJiraRoutes } from "./jiraRoutes.ts";
-import { rebuildLayerUse } from "./layers.ts";
+import { pinnedAgentLayer, rebuildLayerUse } from "./layers.ts";
 import { handleHindsight, handleLlm } from "./llmProxy.ts";
 import {
 	agentDir,
@@ -7307,25 +7307,26 @@ export async function createApp(deps: AppDeps) {
 	// Advisory only: a role the catalog cannot resolve gets one notice naming the
 	// role, the configured selector and the closest available model; no dispatch
 	// behavior changes and no setting is rewritten. The roles are read from the
-	// config the dispatch spawn itself reads (PI_CODING_AGENT_DIR when set, else
-	// ~/.omp/agent under the HOME boardOmpEnv gives the spawn — the pinned layer
-	// when one prepares, else the board home), and the catalog is read fresh, so a
-	// layer/pin split or a catalog change since boot cannot make the check look at
-	// different data than dispatch does. The list is recomputed at boot (deps
-	// .serverBoot) and after each model-roles save, and held until the next run
-	// replaces it, so a fixed role stops warning by itself.
+	// agent dir the dispatch spawn itself resolves (agent-layer-switch.md,
+	// "Pinning": a prepared current layer wins, and the PI pin applies only when no
+	// layer pins), and the catalog is read fresh, so a layer/pin split or a catalog
+	// change since boot cannot make the check look at different data than dispatch
+	// does. The list is recomputed at boot (deps.serverBoot) and after each
+	// model-roles save, and held until the next run replaces it, so a fixed role
+	// stops warning by itself.
 	const modelRoleCheckUnavailable =
 		"The model role check could not run: no models are listed (omp models answered none), so the configured roles are unchecked.";
 	let modelRoleNoticeLines: string[] = [];
-	/** The role→selector map exactly as the dispatch spawn reads it: its agent dir is
-	 *  PI_CODING_AGENT_DIR when set, else `~/.omp/agent` under the HOME boardOmpEnv
-	 *  gives the spawn. The default modelRoles() path prefers a resolved agent layer
-	 *  over the PI pin, which diverges from the spawn in Compose (send-back 2). */
+	/** The role→selector map exactly as the dispatch spawn reads it (agent-layer-switch.md,
+	 *  "Pinning"): a prepared current layer's agent dir wins, and the PI pin applies only
+	 *  when no layer pins. The default modelRoles() path never consults the PI pin, which
+	 *  diverges from the spawn when a board pins one. */
 	function dispatchRoles(): Record<string, string> {
-		const spawnEnv = boardOmpEnv();
-		const dir =
-			spawnEnv.PI_CODING_AGENT_DIR ??
-			join(spawnEnv.HOME ?? boardOmpHome(), ".omp", "agent");
+		const pin = pinnedAgentLayer(boardOmpHome());
+		const dir = pin.ok
+			? pin.agentDir
+			: (process.env.PI_CODING_AGENT_DIR ??
+				join(boardOmpHome(), ".omp", "agent"));
 		return modelRoles(join(dir, "config.yml"));
 	}
 	async function validateModelRolesNotice(

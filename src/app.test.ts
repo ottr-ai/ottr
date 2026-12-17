@@ -32328,23 +32328,24 @@ describe(
 					).toEqual([]);
 				}));
 
-			test("the notice check reads the roles the dispatch spawn reads, not the layer copy", async () => {
-				// A compose-shaped split: OTTR_BOARD_OMP_HOME resolves a current layer
-				// whose config differs from the PI-pinned copy the spawned omp reads.
-				// The old default roles path preferred the layer and warned about the
-				// wrong role.
+			test("the notice check reads the roles the dispatch spawn reads, not the PI pin", async () => {
+				// The dispatch rule (agent-layer-switch.md, "Pinning"): a prepared
+				// current layer's agent dir wins, and the PI pin applies only when no
+				// layer pins. The staging splits them: the layer holds the truth (slow
+				// valid, critic stale), the PI pin lies in the opposite direction. The
+				// old PI-first derivation warned about the wrong role.
 				const home = mkdtempSync(join(tmpdir(), "ottr-notice-home"));
 				const layer = join(home, ".alate", "layers", "l1");
 				mkdirSync(join(layer, ".omp", "agent"), { recursive: true });
 				symlinkSync(join("layers", "l1"), join(home, ".alate", "current"));
 				writeFileSync(
 					join(layer, ".omp", "agent", "config.yml"),
-					"modelRoles:\n  slow: openai-codex/gpt-99-luna\n  critic: zai/glm-5.3-flash\n",
+					"modelRoles:\n  slow: zai/glm-5.3-flash\n  critic: openai-codex/gpt-99-luna\n",
 				);
 				const pin = mkdtempSync(join(tmpdir(), "ottr-notice-pin"));
 				writeFileSync(
 					join(pin, "config.yml"),
-					"modelRoles:\n  slow: zai/glm-5.3-flash\n  critic: openai-codex/gpt-99-luna\n",
+					"modelRoles:\n  slow: openai-codex/gpt-99-luna\n  critic: zai/glm-5.3-flash\n",
 				);
 				const savedHome = process.env.OTTR_BOARD_OMP_HOME;
 				const savedPin = process.env.PI_CODING_AGENT_DIR;
@@ -32353,7 +32354,7 @@ describe(
 				try {
 					await m.app.modelRolesValidateTick();
 					const lines = await roleNotices(m);
-					// The spawn reads the PI pin: slow resolves there, critic is stale.
+					// The layer wins: slow resolves there, critic is stale there.
 					expect(lines.some((l) => l.startsWith("Model role slow "))).toBe(
 						false,
 					);
