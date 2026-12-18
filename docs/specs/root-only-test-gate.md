@@ -84,8 +84,11 @@ alone cannot tell a planted failure from a broken one. The plant proof asserts
 deltas against the recorded baseline run: a red baseline is recorded, not
 fatal — the suite's known root-only failures are expected-failures pending the
 second-uid decision (OTTR-1107, OTTR-1461) — but it must be machine-readable,
-and the run after the plant's removal must add no failure the baseline did not
-have. Without `--plant`, the script still requires a green uid-0 suite run.
+and the run after the plant's removal must add no failure neither adjacent run
+had: the known root-only group varies run to run on the host, so the allowance
+is the union of the baseline run's failures and the planted run's failures
+without the plant itself. Without `--plant`, the script still requires a green
+uid-0 suite run.
 
 ## Boundaries and error cases
 

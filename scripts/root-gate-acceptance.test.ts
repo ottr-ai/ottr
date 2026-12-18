@@ -50,11 +50,60 @@ describe("summarizeRunOutput", () => {
 		expect(s.failedTests).toEqual([]);
 	});
 
-	test("the first summary line wins (the plant-green run appended later is a separate record)", () => {
-		const s = summarizeRunOutput(" 12 pass\n 1 fail\n");
-		expect(s.passed).toBe(12);
-		expect(s.failed).toBe(1);
+	test("the last summary block wins when the output carries two", () => {
+		const s = summarizeRunOutput(
+			[
+				" 12 pass",
+				" 0 skip",
+				" 1 fail",
+				"Ran 13 tests across 2 files. [1.00s]",
+				" 20 pass",
+				" 1 skip",
+				" 2 fail",
+				"Ran 23 tests across 3 files. [2.00s]",
+			].join("\n"),
+		);
+		expect(s.passed).toBe(20);
+		expect(s.failed).toBe(2);
 		expect(s.failedTests).toEqual([]);
+	});
+
+	test("the summary block wins over an earlier stray count line", () => {
+		// The first host run read "409 pass" from a stray count line earlier in
+		// the streamed output while the real block said 9998: the counts must
+		// come from bun's summary block, parsed as one unit.
+		const output = [
+			"some earlier line 409 pass",
+			"(fail) a real failure [1.00ms]",
+			"",
+			" 9998 pass",
+			" 26 skip",
+			" 10 fail",
+			" 182294 expect() calls",
+			"Ran 10034 tests across 238 files. [780.95s]",
+		].join("\n");
+		const s = summarizeRunOutput(output);
+		expect(s.passed).toBe(9998);
+		expect(s.failed).toBe(10);
+		expect(s.failedTests).toEqual(["a real failure [1.00ms]"]);
+	});
+
+	test("a failure line echoed twice (streamed and recap) reads once", () => {
+		const line =
+			"(fail) prepareMergeHome configuration copy > rejects a directory link cycle [5.01ms]";
+		const s = summarizeRunOutput(
+			[
+				line,
+				line,
+				"",
+				" 100 pass",
+				" 1 fail",
+				"Ran 101 tests across 2 files. [5.00s]",
+			].join("\n"),
+		);
+		expect(s.failedTests).toEqual([
+			"prepareMergeHome configuration copy > rejects a directory link cycle [5.01ms]",
+		]);
 	});
 });
 
@@ -197,8 +246,39 @@ describe("assessPlantGreenRun", () => {
 			green,
 			"planted root-only failure",
 		);
-		expect(problem).toContain("failures the baseline did not have");
+		expect(problem).toContain("failures neither adjacent run had");
 		expect(problem).toContain("a fresh failure");
+	});
+
+	test("a known failure the baseline sample missed but the planted run carried reads as known", () => {
+		// The known root-only group varies run to run on the host (the
+		// prepareMergeHome link group and the guard-layout group swap), so the
+		// allowance is the union of the two adjacent samples: the baseline run
+		// and the planted run without the plant itself.
+		const red: GateRunRecord = {
+			command: "c",
+			exitCode: 1,
+			passed: 100,
+			failed: 3,
+			failedTests: [
+				"real failure one [1.00ms]",
+				"guard layout group member [2.00ms]",
+				"planted root-only failure [0.01ms]",
+			],
+		};
+		const green: GateRunRecord = {
+			command: "c",
+			exitCode: 1,
+			passed: 100,
+			failed: 2,
+			failedTests: [
+				"real failure one [9.00ms]",
+				"guard layout group member [3.00ms]",
+			],
+		};
+		expect(
+			assessPlantGreenRun(baseline, green, "planted root-only failure", red),
+		).toBeNull();
 	});
 
 	test("a run without a parsable summary fails closed", () => {
@@ -250,7 +330,7 @@ const known = [
 	"(fail) real root-only failure one [1.00ms]",
 	"(fail) real root-only failure two [2.00ms]",
 ];
-if (clone !== "" && existsSync(join(clone, "planted-root-only.test.ts"))) {
+	if (clone !== "" && existsSync(join(clone, "planted-root-only.test.ts"))) {
 	console.log(
 		[
 			"src/planted-root-only.test.ts:",
@@ -258,12 +338,23 @@ if (clone !== "" && existsSync(join(clone, "planted-root-only.test.ts"))) {
 			...known,
 			"",
 			" 100 pass",
+			" 0 skip",
 			" 3 fail",
+			"Ran 103 tests across 2 files. [10.00ms]",
 		].join("\\n"),
 	);
 	process.exit(1);
 }
-console.log([...known, "", " 100 pass", " 2 fail"].join("\\n"));
+console.log(
+	[
+		...known,
+		"",
+		" 100 pass",
+		" 0 skip",
+		" 2 fail",
+		"Ran 102 tests across 1 file. [10.00ms]",
+	].join("\\n"),
+);
 process.exit(1);
 `;
 

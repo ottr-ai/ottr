@@ -50,14 +50,33 @@ export function summarizeRunOutput(output: string): {
 	failed: number | null;
 	failedTests: string[];
 } {
-	const passMatch = /(\d+) pass/.exec(output);
-	const failMatch = /(\d+) fail/.exec(output);
-	const failedTests = [...output.matchAll(/^\(fail\) (.+)$/gm)].map(
-		(m) => m[1] ?? "",
-	);
+	// The counts come from bun's summary block, parsed as one unit and paired
+	// by construction: a full run's output carries earlier `\d+ pass`-shaped
+	// lines (the first host run read "409 pass" from one while the block said
+	// 9998), and the last block in the stream is the run's own. Failure names
+	// dedupe by identity without the timing suffix: bun streams each `(fail)`
+	// line and repeats it in its recap block, so the raw lines double.
+	const blocks = [
+		...output.matchAll(
+			/^ *(\d+) pass[ \t]*\n(?: *(\d+) skip[ \t]*\n)? *(\d+) fail[ \t]*\n(?: *\d+ expect\(\) calls[ \t]*\n)? *Ran \d+ tests across \d+ files?\./gm,
+		),
+	];
+	const last = blocks.at(-1);
+	const passedRaw = last?.[1];
+	const failedRaw = last?.[3];
+	const seen = new Set<string>();
+	const failedTests: string[] = [];
+	for (const match of output.matchAll(/^\(fail\) (.+)$/gm)) {
+		const name = match[1] ?? "";
+		const key = normalizeTestName(name);
+		if (!seen.has(key)) {
+			seen.add(key);
+			failedTests.push(name);
+		}
+	}
 	return {
-		passed: passMatch ? Number(passMatch[1]) : null,
-		failed: failMatch ? Number(failMatch[1]) : null,
+		passed: passedRaw !== undefined ? Number(passedRaw) : null,
+		failed: failedRaw !== undefined ? Number(failedRaw) : null,
 		failedTests,
 	};
 }
@@ -87,12 +106,16 @@ export function baselineIsComparable(record: GateRunRecord): boolean {
 
 /** The failure message when the run after the plant's removal breaks the delta
  *  assertion against the recorded baseline: an unparsable summary, the plant
- *  still failing, or a failure the baseline did not have. Null means the cycle
- *  holds even though the run may still be red on the baseline's own failures. */
+ *  still failing, or a failure neither adjacent run had. Null means the cycle
+ *  holds even though the run may still be red on the baseline's own failures.
+ *  The known root-only failure group varies run to run on the host, so the
+ *  allowance is the union of the two adjacent samples of the same tree — the
+ *  baseline run and, when given, the planted run without the plant itself. */
 export function assessPlantGreenRun(
 	baseline: GateRunRecord,
 	green: GateRunRecord,
 	plantName: string,
+	red?: GateRunRecord | null,
 ): string | null {
 	if (green.failed === null)
 		return "the run after removing the plant produced no parsable bun summary; the no-new-failures comparison has no counts to compare";
@@ -101,12 +124,16 @@ export function assessPlantGreenRun(
 	const stillFailing = green.failedTests.find((n) => n.includes(plantName));
 	if (stillFailing !== undefined)
 		return `the planted failure still appears in the run after removal: ${stillFailing}`;
-	const baselineNames = new Set(baseline.failedTests.map(normalizeTestName));
+	const known = new Set(
+		[...baseline.failedTests, ...(red?.failedTests ?? [])]
+			.filter((n) => !n.includes(plantName))
+			.map(normalizeTestName),
+	);
 	const newNames = green.failedTests
 		.map(normalizeTestName)
-		.filter((n) => !baselineNames.has(n));
+		.filter((n) => !known.has(n));
 	if (newNames.length > 0)
-		return `the run after removing the plant has failures the baseline did not have: ${newNames.join("; ")}`;
+		return `the run after removing the plant has failures neither adjacent run had: ${newNames.join("; ")}`;
 	return null;
 }
 
@@ -321,16 +348,17 @@ async function main(): Promise<void> {
 					"",
 				].join("\n"),
 			);
+			let redRecord: GateRunRecord | null = null;
 			try {
 				console.log("# planted root-only failure must turn the run red");
-				const red = await dockerRun(clone, INSTALL_AND_TEST);
-				recordRun(INSTALL_AND_TEST, red);
+				const redRaw = await dockerRun(clone, INSTALL_AND_TEST);
+				redRecord = recordRun(INSTALL_AND_TEST, redRaw);
 				// A red exit alone proves nothing: an install error or an unrelated
 				// flake is also red. The proof is the plant's own name in the run's
 				// failure output.
-				if (red.code === 0)
+				if (redRaw.code === 0)
 					fail("the planted root-only failure did not turn the run red");
-				if (!red.output.includes(plantName))
+				if (!redRaw.output.includes(plantName))
 					fail(
 						`the red run's output does not name the planted failure (${plantName}); it may be an unrelated failure`,
 					);
@@ -346,7 +374,12 @@ async function main(): Promise<void> {
 				INSTALL_AND_TEST,
 				await dockerRun(clone, INSTALL_AND_TEST),
 			);
-			const greenProblem = assessPlantGreenRun(suite, green, plantName);
+			const greenProblem = assessPlantGreenRun(
+				suite,
+				green,
+				plantName,
+				redRecord,
+			);
 			if (greenProblem !== null) fail(greenProblem);
 			console.log(
 				`PASS the run after removing the plant adds no new failures versus the baseline (${green.passed} pass, ${green.failed} fail; plant absent)`,
