@@ -257,6 +257,12 @@ function install(): BoardGuard | null {
 		raw.startsWith("/") ? raw : join(process.cwd(), raw),
 	);
 	const dir = mkdtempSync(join(tmpdir(), "ottr-board-guard-"));
+	// A root runner's suite drops to second uids whose PATH lookup reaches this
+	// dir first (the prepend below). A 0700 root hides it: the dropped child's
+	// exec dies EACCES-shaped (the OTTR-1420 host runs' exit-126 class), or it
+	// bypasses the guard by falling through to the real binary. 0755 keeps the
+	// shim on every lookup, like any other PATH entry.
+	chmodSync(dir, 0o755);
 	const log = join(dir, "blocks.log");
 	const shim = join(dir, "git");
 	buildShim({ realgit: git, repo: common, log, shimPath: shim });

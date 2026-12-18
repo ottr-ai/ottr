@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, realpathSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { fixtureGitEnv } from "../gitRepoEnv.ts";
@@ -35,6 +35,18 @@ test("the installed guard watches the enclosing repository, without writing it",
 		raw.startsWith("/") ? raw : join(process.cwd(), raw),
 	);
 	expect(guard.repo).toBe(common);
+});
+
+test("the installed shim dir stays reachable by a dropped uid (root-runner lookups)", () => {
+	const guard = holder.__ottrBoardGuard;
+	if (guard == null) return; // inert context only: no enclosing repo (a Stryker sandbox)
+	// A root runner's suite drops to second uids whose PATH lookup reaches this
+	// dir first (the preload prepends it). A 0700 root hides it: the dropped
+	// child's exec dies EACCES-shaped (the OTTR-1420 host runs' exit-126 class)
+	// or bypasses the guard by falling through to the real binary. 0755 keeps
+	// the shim on every lookup, like any other PATH entry.
+	expect(statSync(dirname(guard.shim)).mode & 0o777).toBe(0o755);
+	expect(statSync(guard.shim).mode & 0o777).toBe(0o755);
 });
 
 test("the shim refuses redirected writes aimed at a fixture repository (OTTR-1162 drill)", () => {
