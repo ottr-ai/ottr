@@ -5680,8 +5680,7 @@ export function createTurnLoop(
 			sha,
 			base: task.base ?? sha,
 			turnLogOffset:
-				statSync(await store.logPath(id), { throwIfNoEntry: false })?.size ??
-				0,
+				statSync(await store.logPath(id), { throwIfNoEntry: false })?.size ?? 0,
 		};
 		await log(`== work check retry ${new Date().toISOString()}`);
 		const flags = await turnIdentityFlags(store, id, task);
@@ -16004,8 +16003,8 @@ Do not push: the server pushes with its stored credentials.`;
 				environmentalCheckFailure(lastResult)
 					? limitHit
 						? // The fallback scan exited the loop without a hold: the same
-						  // usage hold the in-flow path would have parked with.
-						  await usageHold(
+							// usage hold the in-flow path would have parked with.
+							await usageHold(
 								lastResult,
 								lastResult.model ?? selector ?? checkModel ?? null,
 								cur.holdAttempts,
@@ -16417,8 +16416,7 @@ Do not push: the server pushes with its stored credentials.`;
 					(current.state !== "running" && current.state !== "preparing") ||
 					// A queued user message overrides the requeue like a hold: the text
 					// must reach the agent through a normal turn, not a check rerun.
-					(current.pendingPrompt !== null &&
-						current.pendingBy !== "supervisor")
+					(current.pendingPrompt !== null && current.pendingBy !== "supervisor")
 				)
 					return;
 				const retries = (current.checkRetries ?? 0) + 1;

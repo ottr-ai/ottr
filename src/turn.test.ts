@@ -22291,9 +22291,9 @@ describe("work card check", () => {
 			await loop.runTurn(store.name, task.id);
 			expect(record.runs).toHaveLength(3);
 			// The rerun is a check run: no work run started.
-			expect(record.runs[2]!.prompt.startsWith("You are the second model")).toBe(
-				true,
-			);
+			expect(
+				record.runs[2]!.prompt.startsWith("You are the second model"),
+			).toBe(true);
 			const after = (await store.getTask(task.id))!;
 			expect(after.stage).toBe("merging");
 			expect(after.state).toBe("queued");
@@ -22416,7 +22416,9 @@ describe("work card check", () => {
 		expect(requeued.checkRetries).toBe(1);
 		expect(requeued.holdUntil).toBeGreaterThanOrEqual(Date.now() + 29 * 60_000);
 		expect(requeued.needsReason).toContain("failed on its model");
-		expect(requeued.needsReason).toContain("unknown model openai-codex/gpt-5.5");
+		expect(requeued.needsReason).toContain(
+			"unknown model openai-codex/gpt-5.5",
+		);
 		expect(requeued.pendingPrompt).toBeNull();
 
 		// The dispatch waits the probe backoff out: the claim denies, nothing runs.
@@ -22430,9 +22432,9 @@ describe("work card check", () => {
 			// The rerun is its own check flow: its two in-flow attempts both ran.
 			expect(record.runs).toHaveLength(5);
 			expect(
-				record.runs.slice(3).every((r) =>
-					r.prompt.startsWith("You are the second model"),
-				),
+				record.runs
+					.slice(3)
+					.every((r) => r.prompt.startsWith("You are the second model")),
 			).toBe(true);
 			const after = (await store.getTask(task.id))!;
 			expect(after.state).toBe("queued");
@@ -22571,7 +22573,9 @@ describe("work card check", () => {
 		expect(after.checkRetries).toBe(1);
 		expect(after.holdUntil).not.toBeNull();
 		expect(after.pendingPrompt).toBeNull();
-		expect(after.needsReason).toContain("The check hit the anthropic usage limit");
+		expect(after.needsReason).toContain(
+			"The check hit the anthropic usage limit",
+		);
 		expect(after.needsReason).not.toContain("failed twice");
 		expect(after.needsReason).not.toContain("after 3 attempts");
 		expect(after.workCheckLog[0]!.outcome).toBe("error");
