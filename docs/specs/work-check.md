@@ -99,9 +99,13 @@ classes, and the strict-JSON verdict format are unchanged.
 
 ## Error cases
 
-- A provider-side check failure (a stopped run, a non-zero exit, an empty final
-  message) still parks the card at `needs_you` after two plain attempts; a usage-limit
-  hold parks the card until the provider resets (both unchanged).
+- A provider-side check failure that names an environmental cause — a usage limit, a
+  rate limit, or a check model the runner's catalog does not list — requeues the check
+  instead of parking (`src/turn.ts` `requeueWorkCheck`, OTTR-1463): the card waits out a
+  backoff in the queue (`holdUntil`), the dispatch reruns the check on the stored ready
+  report with no work turn, and after three reruns the flow parks as before. A failure
+  without an environmental cause still parks the card at `needs_you` after two plain
+  attempts.
 - A format-rejected verdict (no valid verdict JSON, or an accounting rejection) runs up
   to two automatic retries with the board's validator message as feedback
   (`docs/specs/work-check-format-retry.md`). When they also end in a format rejection:
