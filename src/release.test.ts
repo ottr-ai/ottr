@@ -2428,6 +2428,52 @@ exit 1
 		expect(lines).toContain("pinned=reviewed");
 		expect(lines).not.toContain("pinned=stale local copy");
 	}, 60_000);
+
+	test("the packed scratch holds the copyExtra file's content at the same relative path", async () => {
+		// Direct pack-content proof for VELV-374: the command reads the file by its
+		// relative path inside the scratch and the run logs the exact bytes. On the
+		// code before the pack fix (700a5f90) this test fails with the file absent
+		// (the command exits on ENOENT for scripts/pin.txt).
+		const { sha, wt } = reviewed();
+		mkdirSync(join(main, "scripts"), { recursive: true });
+		writeFileSync(join(main, "scripts", "pin.txt"), "local-pin-content");
+		const lines: string[] = [];
+		const out = await run("okcat", sha, wt, "v1.4.5", {
+			command: `"${process.execPath}" "${fake}" okcat "${record}" "scripts/pin.txt"`,
+			copyExtra: ["scripts/pin.txt"],
+			log: (l) => {
+				lines.push(l);
+			},
+		});
+		const tagged = must(main, "rev-parse", "refs/tags/v1.4.5^{commit}");
+		expect(out).toBe(
+			`release command published v1.4.5 at ${tagged.slice(0, 7)}`,
+		);
+		expect(lines).toContain("pinned=local-pin-content");
+	}, 60_000);
+
+	test("a copyExtra path missing at pack time fails the run with a named error", async () => {
+		// A stale settings entry must stop the release with the named path, never
+		// stage a silently incomplete pack the command then fails on.
+		const { sha, wt } = reviewed();
+		await expect(
+			run("ok", sha, wt, "v1.4.6", { copyExtra: ["scripts/absent.mjs"] }),
+		).rejects.toThrow("copy path missing in main checkout: scripts/absent.mjs");
+		// The failure happens before the pack: nothing published, nothing staged.
+		expect(must(main, "tag", "-l", "v1.4.6")).toBe("");
+	}, 60_000);
+
+	test("an invalid copyExtra path fails the run with the worktree creation error", async () => {
+		// The pack resolves copyExtra the same way worktree creation does: the same
+		// validateCopyPath reasons apply before anything is staged.
+		const { sha, wt } = reviewed();
+		await expect(
+			run("ok", sha, wt, "v1.4.7", { copyExtra: ["/etc/ott-release-escape"] }),
+		).rejects.toThrow(
+			"invalid copy path /etc/ott-release-escape: path must be relative",
+		);
+		expect(must(main, "tag", "-l", "v1.4.7")).toBe("");
+	}, 60_000);
 });
 
 // The fake post-release command both real-repo describes share: counts its runs (the

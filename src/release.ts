@@ -40,6 +40,7 @@ import {
 	serverMergePush,
 	spawnPiped,
 	statusRows,
+	validateCopyPath,
 } from "./worktree.ts";
 
 export interface ConventionalCommit {
@@ -1782,6 +1783,16 @@ export async function runReleaseCommand(o: {
 		throw new Error(
 			`the release worktree is at ${headSha.slice(0, 7)}, not the reviewed commit ${o.sha.slice(0, 7)}; publication refused`,
 		);
+	// A listed copyExtra path must exist at pack time: the scratch is the command's
+	// whole tree, and a silently skipped path (copyUntrackedCandidates filters by
+	// existence) stages an incomplete pack the command then fails on (VELV-374's
+	// MODULE_NOT_FOUND). Worktree creation runs the same two checks in createWorktree.
+	for (const p of o.copyExtra) {
+		const reason = validateCopyPath(p);
+		if (reason) throw new Error(`invalid copy path ${p}: ${reason}`);
+		if (!existsSync(join(o.mainPath, p)))
+			throw new Error(`copy path missing in main checkout: ${p}`);
+	}
 	// The seal (docs/specs/release-admin-entry-seal.md): the checks above gate the
 	// release, and the command itself runs in a server-created scratch at the
 	// reviewed commit whose admin entry is root-owned in the reserved namespace
