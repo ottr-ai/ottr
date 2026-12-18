@@ -79,15 +79,18 @@ const DIRTY_CAP = 20;
 const LINE_CAP = 300;
 
 /**
- * The gitdir lock file a stale or turn-planted copy of which blocks server
- * git until it goes (OTTR-1400): `.git/packed-refs.lock` cannot be planted
- * by a turn in the closed `.git` (the v7 layout removes the packed-refs
- * file and dir entirely), so `index.lock` is the one inspected location.
- * A live lock's mtime is its creation, so the 2-minute age rule tells a
- * live git from a leftover (LOCK_MIN_AGE_MS, the supervisor's
- * MAIN_OP_STALE_MS).
+ * The gitdir lock files a stale copy of which blocks git until it goes
+ * (OTTR-1400, OTTR-1465): `index.lock` blocks every index write, and a
+ * stale `.git/packed-refs.lock` makes gix's ref transaction acquire that
+ * lock for every commit — the acquire fails with EEXIST on the leftover,
+ * so every commit helper commit fails with "The lock for the packed-ref
+ * file could not be obtained" until the lock goes. The turn cannot plant
+ * the name in the closed `.git`; a root process can write one, and a
+ * helper killed mid-commit leaves its own. A live lock's mtime is its
+ * creation, so the 2-minute age rule tells a live git from a leftover
+ * (LOCK_MIN_AGE_MS, the supervisor's MAIN_OP_STALE_MS).
  */
-const LOCK_FILES = ["index.lock"] as const;
+const LOCK_FILES = ["index.lock", "packed-refs.lock"] as const;
 const LOCK_MIN_AGE_MS = 2 * 60_000;
 /** Same cap as abortRealRebase: a planted oversized state fails closed. */
 const STATE_CAP = 16 * 1024 * 1024;

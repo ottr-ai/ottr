@@ -4,6 +4,70 @@ A work turn can commit with the commit helper (`commit.draft()` then `draft.comm
 in every project after the main checkout guard prepared the project (OTTR-1365). No
 turn parks because of the guard layout. Status: implemented here.
 
+## OTTR-1465: the premise that failed (2026-12-18)
+
+AGEN-254 failed twice with the packed-ref lock error in a project whose layout
+carried no packed-refs file at all, so this card revisited the premise below.
+The premise was incomplete: gix-ref 0.65.0 opens the packed block when the
+store's packed-refs mode takes updates *or* when either name exists as a file
+(`prepare.rs`: `maybe_updates_for_packed_refs.is_some() ||
+packed_refs_path().is_file() || packed_refs_lock_path().is_file()`), and a
+commit (a `Target::Object` ref update) then always lands in the packed
+transaction. The fault on the live board was a stale `.git/packed-refs.lock`:
+a helper killed mid-commit leaves its own, a root git can write one into the
+closed `.git`, and the acquire then fails with EEXIST — the same "The lock
+for the packed-ref file could not be obtained" text, on every later commit,
+with no packed-refs file anywhere.
+
+Measured on this host, omp 19.1.1 (the image pin), 2026-12-18:
+
+- A closed-`.git` fixture with both names absent: the helper commits.
+- The same fixture with a 10-minute-old `.git/packed-refs.lock` and no
+  packed-refs file: the helper fails with the packed-ref lock error, twice in
+  a row; the lock survives.
+- No routine git operation creates either name (fetch, fetch --prune, push,
+  reset, gc --auto, maintenance run --auto, repack, cherry-pick and its
+  abort, worktree add, remove and prune, status all leave both names
+  absent); an explicit `git pack-refs` and a clone create the packed-refs
+  file.
+
+So the guard keeps both names absent, not one. The change (the smallest of
+the card's options):
+
+1. `unpackPackedRefs` removes a `.git/packed-refs.lock` that is a regular
+   file older than 2 minutes (`STALE_LOCK_MIN_AGE_MS`); a younger lock may
+   belong to a live transaction and stays; a symlink or another non-regular
+   entry stays and is the supervisor's finding.
+2. The supervisor inspects and quarantines `packed-refs.lock` like
+   `index.lock` (`LOCK_FILES`, `removeStaleLock`): the same keep-predicate,
+   the same quarantine-then-delete, the same refusal notices. A stale lock
+   is gone within one tick, so a running turn's next helper commit works
+   without waiting for the next run.
+3. The classify rule (src/runner.ts) stays: a mid-run root `git pack-refs`
+   can still create the packed-refs file between a run's prepare and its
+   commit step; that run requeues with the plain-git message and the next
+   prepare unpacks the file.
+
+The other two options of the card, rejected:
+
+1. A packed-refs lock path the turn uid can write (through the store layout,
+   for example a worktree `commondir` redirect). Rejected: gix resolves the
+   lock at `<common dir>/packed-refs.lock`, and git's CLI shares that path,
+   so any redirect that lets the helper take the lock also lets the turn
+   delete refs (its own loose refs first) — the direction forbids a change
+   to who can delete refs — and it opens a turn-writable directory inside
+   `.git`, the control-file class the closed `.git` exists to close.
+2. The helper commits through the git CLI when the gix ref transaction
+   cannot take its lock. Rejected: the helper's ref write is native code in
+   the omp binary (pi-natives), which ottr does not ship or patch; the
+   worker image pins omp and ottr has no seam in that path.
+
+Acceptance: the mode-level twin and the root test plant the stale lock and
+require the failure, the heal, the commit and the refused ref deletion
+(src/turnUid.test.ts, `expectStalePackedLockCore`); the canary turn after
+the image roll runs the helper commit once
+([post-roll-canary.md](post-roll-canary.md)).
+
 ## Fault
 
 The guard layout made `.git` a closed dir (root-owned 0750, group traverse-only) and

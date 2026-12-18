@@ -254,6 +254,40 @@ describe("inspectMainCheckout and abortOperation", () => {
 		rmSync(kept!, { recursive: true });
 	});
 
+	test("a stale packed-refs.lock is found and removed like index.lock (OTTR-1465)", async () => {
+		const dir = repo();
+		const stale = Date.now() - 10 * 60_000;
+		// A stale gix lock (a helper killed mid-commit leaves its own): found.
+		writeFileSync(join(dir, ".git", "packed-refs.lock"), "stale");
+		utimesSync(
+			join(dir, ".git", "packed-refs.lock"),
+			stale / 1000,
+			stale / 1000,
+		);
+		expect(await inspectMainCheckout(dir, "main")).toContainEqual({
+			kind: "lock",
+			file: "packed-refs.lock",
+			since: expect.any(Number),
+		});
+		// A lock at a live age is refused and kept.
+		const now = new Date();
+		utimesSync(join(dir, ".git", "packed-refs.lock"), now, now);
+		const fresh = lstatSync(join(dir, ".git", "packed-refs.lock")).mtimeMs;
+		expect(await removeStaleLock(dir, "packed-refs.lock", fresh)).toContain(
+			"younger than 2 minutes",
+		);
+		expect(existsSync(join(dir, ".git", "packed-refs.lock"))).toBe(true);
+		// Stale and unchanged since the inspection: removed; no finding after.
+		utimesSync(
+			join(dir, ".git", "packed-refs.lock"),
+			stale / 1000,
+			stale / 1000,
+		);
+		expect(await removeStaleLock(dir, "packed-refs.lock", stale)).toBeNull();
+		expect(existsSync(join(dir, ".git", "packed-refs.lock"))).toBe(false);
+		expect(await inspectMainCheckout(dir, "main")).toEqual([]);
+	});
+
 	test("a lock swapped at the unlink loses the stale inode, never the live one", async () => {
 		const dir = repo();
 		const stale = Date.now() - 10 * 60_000;
@@ -441,6 +475,14 @@ describe("describeFinding", () => {
 				since: Date.parse("2026-12-01T06:00:00Z"),
 			},
 			"ottr: main checkout has a stale index.lock since 2026-12-01T06:00:00.000Z",
+		],
+		[
+			{
+				kind: "lock",
+				file: "packed-refs.lock",
+				since: Date.parse("2026-12-18T06:00:00Z"),
+			},
+			"ottr: main checkout has a stale packed-refs.lock since 2026-12-18T06:00:00.000Z",
 		],
 		[
 			{ kind: "diverged", branch: "main", local, origin, ahead: 1, behind: 3 },

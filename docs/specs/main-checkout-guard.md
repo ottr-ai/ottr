@@ -61,10 +61,10 @@ layout. The layout:
 | main working tree: every entry except `.git` and `.worktrees` | 0 | unchanged, group and other write bits cleared |
 | `.worktrees` | 0, group = turn gid | `0750` |
 | `.worktrees/<id>` of the run (the run cwd) | turn uid | `0700` (as today) |
-| `.git` | 0, group = turn gid | `0750` (closed; OTTR-1400 send-back 2 — the commit helper needs no write here once no packed-refs file exists, and the closed dir makes every planted Git control file impossible) |
+| `.git` | 0, group = turn gid | `0750` (closed; OTTR-1400 send-back 2 — the commit helper needs no write here once no packed-refs name exists, and the closed dir makes every planted Git control file impossible) |
 | every `.git` entry not named below (`HEAD`, `config`, `index`, `hooks`, `info`, `refs/heads/<target>`, `refs/tags`, `logs/HEAD`, ...) | 0 | group and other write bits cleared |
-| `.git/packed-refs` | — | absent (OTTR-1400 send-back 4: the daemon unpacks the packed refs into loose refs and removes the file and the legacy `ottr-packed` dir; with no packed-refs file and no `.git/packed-refs.lock`, gix never opens its packed transaction and the commit helper needs no write in the closed `.git`; a returning file is a supervisor finding and the next run unpacks it) |
-| `.git/packed-refs.lock` | — | absent (git's prophetic lock create for an update fails with EACCES and is reported without failing the command; a ref *deletion* from a card worktree fails loudly — the direction's one turn flow cost; server deletions run as root) |
+| `.git/packed-refs` | — | absent (OTTR-1400 send-back 4: the daemon unpacks the packed refs into loose refs and removes the file and the legacy `ottr-packed` dir; with both names absent, gix's packed transaction has no lock to acquire and the commit helper needs no write in the closed `.git` — either name as a file re-opens the transaction, the file fails the lock create and a leftover lock fails the acquire, OTTR-1465; a returning file is a supervisor finding and the next run unpacks it) |
+| `.git/packed-refs.lock` | — | absent (the prepare removes a stale lock — a regular file older than 2 minutes, OTTR-1465 — and the supervisor quarantines it like `index.lock`; a live-age lock may belong to a running transaction and stays. Git's prophetic lock create for an update fails with EACCES and is reported without failing the command; a ref *deletion* from a card worktree fails loudly — the direction's one turn flow cost; server deletions run as root) |
 | `.git/info/exclude` | turn uid | unchanged (a local-only `AGENTS.md` goes in this file; it only changes what git ignores) |
 | `.git/refs`, `.git/logs`, `.git/logs/refs` | 0, group = turn gid | `1770` (sticky: a turn can add a new entry, for example `refs/stash`, but it cannot rename or remove an entry it does not own) |
 | `.git/refs/heads`, `.git/logs/refs/heads` | 0, group = turn gid | `0750` |
@@ -96,8 +96,9 @@ Consequences for the turn uid:
   lock and fails, so those files stay in the turn-owned worktree gitdir — the
   turn removes them with plain `rm` and the next operation proceeds
   ([packed-refs-commit-lock.md](packed-refs-commit-lock.md)). A commit through
-  the commit helper (`commit.draft()`, the gix path) works since OTTR-1400:
-  with no packed-refs file at all, gix skips its packed transaction and needs
+  the commit helper (`commit.draft()`, the gix path) works since OTTR-1400
+  and OTTR-1465: with no packed-refs file and no stale `.git/packed-refs.lock`,
+  gix's packed transaction has no lock to acquire and needs
   no write in the closed `.git`; the turn can create no new entry in `.git` at
   all, so the 2026-11-27 incident class (a planted `CHERRY_PICK_HEAD`) stays
   impossible and no control file (`commondir`, `shallow`, `index`, `hooks`)
@@ -147,7 +148,8 @@ runs it only for its project. `inspectMainCheckout` in src/mainCheckout.ts reads
 
 1. **Operation in progress**: `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`,
    `rebase-merge`, `rebase-apply` in the main checkout's gitdir, with the file mtime.
-   Since OTTR-1400 also a stale `index.lock` of any entry type, and a
+   Since OTTR-1400 also a stale gitdir lock of any entry type
+   (`index.lock`, and `packed-refs.lock` since OTTR-1465), and a
    packed-refs file that reappeared (a clone before the first prepared run, a
    root pack-refs; it breaks the commit helper until the next run).
 2. **Ahead or diverged**: `refs/heads/<branch>` against `refs/remotes/origin/<branch>`,
@@ -164,7 +166,10 @@ Repairs (safe cases):
 - A stale operation: no live turn of the project started before the state appeared, and
   the state is older than 2 minutes. The supervisor aborts it with `git <op> --abort`
   through sealed git (a rebase uses the existing sealed `abortRealRebase` recovery).
-- A stale `index.lock` (OTTR-1400): the same keep-predicate as an operation,
+- A stale gitdir lock — `index.lock` (OTTR-1400) or `packed-refs.lock`
+  (OTTR-1465, the lock a helper killed mid-commit leaves; its EEXIST acquire
+  breaks every later commit helper commit): the same keep-predicate as an
+  operation,
   and the supervisor removes it without ever unlinking the shared name — the
   entry moves atomically into a root-only quarantine inside the git dir, the
   checks (regular file, at least 2 minutes old, still carrying the inspected

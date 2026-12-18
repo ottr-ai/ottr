@@ -3214,6 +3214,46 @@ try {
 		expect(existsSync(join(cardDir, "MERGE_HEAD"))).toBe(false);
 	}
 
+	/** The stale packed-refs.lock fault and its heal (OTTR-1465), one
+	 * assertion core for the mode-level twin and the root test: the helper
+	 * must fail with gix's packed-lock error while a stale lock sits in the
+	 * closed git dir (a helper killed mid-commit leaves its own, and nothing
+	 * else removes the name), the prepare must remove a lock old enough to
+	 * be stale and keep a live-age one, the helper must commit again after
+	 * the heal, and the turn's ref deletion must still fail in the closed
+	 * git dir. `plant` writes the lock (old ages it 10 minutes, past the
+	 * 2-minute staleness rule), `heal` runs the prepare, `helper` runs the
+	 * commit step, `deleteRef` deletes a server ref as the turn would. The
+	 * kept live-age lock is the caller's to remove. */
+	function expectStalePackedLockCore(
+		f: { gitDir: string },
+		plant: (old: boolean) => void,
+		heal: () => void,
+		helper: () => { stdout: string },
+		deleteRef: () => { exitCode: number },
+	): void {
+		const lock = join(f.gitDir, "packed-refs.lock");
+		plant(true);
+		expect(existsSync(lock)).toBe(true);
+		const closed = helper();
+		expect(closed.stdout).toContain("HELPER FAIL");
+		expect(closed.stdout).toContain(
+			"The lock for the packed-ref file could not be obtained",
+		);
+		heal();
+		expect(existsSync(lock)).toBe(false);
+		expect(helper().stdout).toContain("HELPER OK");
+		// The direction's flow cost holds: a ref deletion still fails in the
+		// closed git dir. (Which lock git names varies: the loose lock of the
+		// server ref and the packed lock are both denied.)
+		expect(deleteRef().exitCode).not.toBe(0);
+		// A lock at a live age may belong to a running helper's transaction:
+		// the prepare keeps it.
+		plant(false);
+		heal();
+		expect(existsSync(lock)).toBe(true);
+	}
+
 	ompTest(
 		"the commit helper fails with a packed-refs file behind a closed git dir and passes once the refs are unpacked",
 		() => {
@@ -3272,6 +3312,56 @@ try {
 		},
 	);
 
+	ompTest(
+		"the commit helper fails on a stale packed-refs.lock behind a closed git dir and commits once the stale lock goes",
+		() => {
+			const main = join(freshDir("packed-lock"), "proj");
+			const f = packedFixture(main);
+			const ids = selfIds();
+			const script = helperCommitScript(f.wt);
+			fixtureGit(main, "config", "user.name", "helper");
+			fixtureGit(main, "config", "user.email", "helper@localhost");
+			chownTree(f.wt, ids);
+			try {
+				expectStalePackedLockCore(
+					f,
+					(old) => {
+						// Planting needs a writable git dir; the helper runs
+						// against the closed one.
+						chmodSync(f.gitDir, 0o750);
+						const lock = join(f.gitDir, "packed-refs.lock");
+						writeFileSync(lock, "stale\n");
+						if (old) {
+							const then = new Date(Date.now() - 10 * 60_000);
+							utimesSync(lock, then, then);
+						}
+						chmodSync(f.gitDir, 0o555);
+					},
+					() => {
+						chmodSync(f.gitDir, 0o750);
+						unpackAt(f.gitDir);
+						chmodSync(f.gitDir, 0o555);
+					},
+					() => turnHelperCommit(ids, script, f.wt),
+					() => {
+						const r = withClosedGitDirs(f.gitDir, () =>
+							gitResult(f.wt, "update-ref", "-d", "refs/tags/t"),
+						);
+						return { exitCode: r.exitCode };
+					},
+				);
+				// The kept live-age lock goes; the tree ends at the prepared
+				// invariant.
+				chmodSync(f.gitDir, 0o750);
+				rmSync(join(f.gitDir, "packed-refs.lock"));
+				expectNoPackedRefsNames(f.gitDir);
+			} finally {
+				// The temp-hygiene cleanup removes the fixture tree.
+				chmodSync(f.gitDir, 0o750);
+			}
+		},
+	);
+
 	ompRootTest(
 		"the turn uid commits through the helper in a prepared project and cannot touch the git dir [requires uid 0]",
 		() => {
@@ -3310,6 +3400,29 @@ try {
 					expect.stringContaining("HELPER OK"),
 				]);
 			}
+			// OTTR-1465: a stale packed-refs.lock (a helper killed mid-commit
+			// leaves its own) breaks every later helper commit; the prepare
+			// removes a lock old enough to be stale and keeps a live-age one.
+			// The same core the mode-level twin runs.
+			expectStalePackedLockCore(
+				f,
+				(old) => {
+					const lock = join(f.gitDir, "packed-refs.lock");
+					writeFileSync(lock, "stale\n");
+					if (old) {
+						const then = new Date(Date.now() - 10 * 60_000);
+						utimesSync(lock, then, then);
+					}
+				},
+				() => protectMainCheckout(main, ids),
+				() => turnHelperCommit(ids, script, f.wt),
+				() => {
+					const r = turnGit(ids, f.wt, "update-ref", "-d", "refs/tags/t");
+					return { exitCode: r.exitCode };
+				},
+			);
+			// The kept live-age lock goes before the invariant check.
+			rmSync(join(f.gitDir, "packed-refs.lock"));
 			expectNoPackedRefsNames(f.gitDir);
 
 			// The closed-dir refusals — the same assertions the mode-level

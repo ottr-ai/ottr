@@ -8905,6 +8905,25 @@ describe("main checkout pass", () => {
 		await live.store.close();
 	});
 
+	test("a stale packed-refs.lock is quarantined like index.lock (OTTR-1465)", async () => {
+		const main = fakeMain();
+		const { sv, ops, store } = await mainProject("main-packed-lock", main);
+		main.findings = [
+			{
+				kind: "lock",
+				file: "packed-refs.lock",
+				since: ops.time - 10 * 60_000,
+			},
+		];
+		await sv.tick();
+		expect(main.unlocks).toBe(1);
+		expect(sv.notices()).toHaveLength(1);
+		expect(sv.notices()[0]).toStartWith(
+			"repaired: proj: main checkout has a stale packed-refs.lock",
+		);
+		await store.close();
+	});
+
 	test("a failed abort gives a notice with git's error", async () => {
 		const main = fakeMain({ abortErr: "error: boom" });
 		const { store, ops, sv } = await mainProject("main-op-abort-fail", main);

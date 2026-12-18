@@ -764,8 +764,9 @@ const CLOSED_DIRS: ReadonlySet<string> = new Set([
 	// git stub, shallow grafts reachability, index replaces the server's
 	// index) — an enumeration of the honored names can never be complete, so
 	// the class is closed by permission. The commit helper needs no write
-	// here at all: unpackPackedRefs removes the packed-refs file and the
-	// legacy dir, so gix skips its packed block entirely (send-back 4).
+	// here at all: unpackPackedRefs removes the packed-refs file, the
+	// legacy dir and a stale packed-refs.lock (OTTR-1465), so gix's packed
+	// transaction has nothing to acquire (send-back 4).
 	".git",
 	".worktrees",
 	".git/refs/heads",
@@ -785,6 +786,11 @@ const MAIN_TREE_SKIP: ReadonlySet<string> = new Set([".git", ".worktrees"]);
  * (OTTR-1365's relocated packed-refs); nothing by these names is created. */
 const PACKED_DIR = "ottr-packed";
 const PACKED_TARGET = `${PACKED_DIR}/packed-refs`;
+
+/** A gitdir lock older than this is a leftover: a live transaction holds a
+ * lock for the duration of one command, never for minutes. The same rule
+ * as the supervisor's LOCK_MIN_AGE_MS (src/mainCheckout.ts). */
+export const STALE_LOCK_MIN_AGE_MS = 2 * 60_000;
 
 /**
  * The admin-entry name prefix of the release and post-release command's scratch
@@ -1065,10 +1071,17 @@ function ensureTurnDirs(gitFd: number): void {
 /**
  * Unpacks the packed refs into loose refs and removes the packed-refs file
  * and the whole `ottr-packed` dir (OTTR-1400 send-back 4, operator
- * direction: no packed-refs file and no packed-refs symlink at all). With
- * no packed-refs file and no `.git/packed-refs.lock`, gix's ref transaction
- * skips the packed block entirely (prepare.rs:255-257): the commit helper
- * needs no write in the closed `.git` (measured). Git updates take only the
+ * direction: no packed-refs file and no packed-refs symlink at all), and a
+ * stale `.git/packed-refs.lock` (OTTR-1465). gix-ref 0.65.0 opens its
+ * packed block when the store's packed-refs mode takes updates or when
+ * either name exists as a file (`prepare.rs`, the
+ * `maybe_updates_for_packed_refs.is_some() || packed_refs_path().is_file()
+ * || packed_refs_lock_path().is_file()` condition), and the packed
+ * transaction acquires `.git/packed-refs.lock` in the closed `.git` — the
+ * file fails the lock create with EACCES, a leftover lock fails the
+ * acquire with EEXIST, both surface as "The lock for the packed-ref file
+ * could not be obtained". With both names absent the commit helper needs
+ * no write in the closed `.git` (measured). Git updates take only the
  * loose ref's lock; git's prophetic `.git/packed-refs.lock` create fails
  * with EACCES and is reported on stderr without failing the command
  * (measured: cherry-pick, merge and commit exit 0). Ref *deletions* take
@@ -1147,6 +1160,23 @@ export function unpackPackedRefs(gitFd: number): void {
 	// name of any kind is left behind for the supervisor's finding to keep
 	// reporting.
 	if (lstatIfPresent(link)?.isSymbolicLink()) unlinkSync(link);
+	// The lock name (OTTR-1465): a stale `.git/packed-refs.lock` — a helper
+	// killed mid-commit leaves its own, a root git can write one into the
+	// closed dir — makes gix acquire that lock for every later transaction,
+	// and the acquire fails with EEXIST ("The lock for the packed-ref file
+	// could not be obtained"), so every helper commit fails until it goes.
+	// Remove a regular file old enough to be stale; a younger one may
+	// belong to a live transaction and stays. A symlink or any other
+	// non-regular entry at the name is never removed here — the
+	// supervisor's quarantine names it (removeStaleLock refuses it too).
+	const lock = `${via}/packed-refs.lock`;
+	const lockSt = lstatIfPresent(lock);
+	if (
+		lockSt !== null &&
+		lockSt.isFile() &&
+		Date.now() - lockSt.mtimeMs >= STALE_LOCK_MIN_AGE_MS
+	)
+		unlinkSync(lock);
 }
 
 /** Removes every child of the pinned dir, each anchored by its own
