@@ -1,5 +1,20 @@
 import { describe, expect, test } from "bun:test";
-import { summarizeRunOutput } from "./root-gate-acceptance.ts";
+import { spawnSync } from "node:child_process";
+import {
+	chmodSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+	assessPlantGreenRun,
+	baselineIsComparable,
+	normalizeTestName,
+	summarizeRunOutput,
+} from "./root-gate-acceptance.ts";
 
 describe("summarizeRunOutput", () => {
 	test("extracts bun's summary counts and every failed test name", () => {

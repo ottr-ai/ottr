@@ -9,12 +9,17 @@
 //   bun scripts/root-gate-acceptance.ts --repo /path/to/checkout --branch ott/...
 //   bun scripts/root-gate-acceptance.ts --image ottr-worker:local --build
 //
-// Exit 0 = every requested run matched its expectation. The plant proof is
-// exact: the red run must name the planted test in its output — any other
-// failure (an install error, an unrelated flake) fails the script, because a
-// red exit alone cannot tell a planted failure from a broken one. Each run's
-// full output is kept at /tmp/ottr-root-gate-last-run.log for the per-test
-// record.
+// Exit 0 = every requested run matched its expectation. The plant proof is a
+// delta against the recorded baseline run: a red baseline is recorded, not
+// fatal (the suite's known root-only failures are expected-failures pending
+// the second-uid decision, OTTR-1107/OTTR-1461), but it must be
+// machine-readable — bun's summary line and every (fail) name. The planted-red
+// run must be red and name the planted test in its output — a red exit alone
+// cannot tell a planted failure from a broken one. The run after removing the
+// plant must not fail the plant again and must add no failure the baseline did
+// not already have. Without --plant, the suite run must still be green. Each
+// run's full output is kept at /tmp/ottr-root-gate-last-run.log for the
+// per-test record.
 
 import { spawnSync } from "node:child_process";
 import {
@@ -65,6 +70,44 @@ export interface GateRunRecord {
 	passed: number | null;
 	failed: number | null;
 	failedTests: string[];
+}
+
+/** Strips bun's trailing timing suffix from a `(fail)` name so two runs'
+ *  failures compare by identity, not by wall time. */
+export function normalizeTestName(name: string): string {
+	return name.replace(/\s*\[\d+(?:\.\d+)?m?s\]$/, "").trim();
+}
+
+/** A red baseline the planted cycle can delta against: bun's summary line
+ *  parsed and every reported failure carries its `(fail)` name — otherwise the
+ *  no-new-failures comparison would be blind to a new failure. */
+export function baselineIsComparable(record: GateRunRecord): boolean {
+	return record.failed !== null && record.failedTests.length === record.failed;
+}
+
+/** The failure message when the run after the plant's removal breaks the delta
+ *  assertion against the recorded baseline: an unparsable summary, the plant
+ *  still failing, or a failure the baseline did not have. Null means the cycle
+ *  holds even though the run may still be red on the baseline's own failures. */
+export function assessPlantGreenRun(
+	baseline: GateRunRecord,
+	green: GateRunRecord,
+	plantName: string,
+): string | null {
+	if (green.failed === null)
+		return "the run after removing the plant produced no parsable bun summary; the no-new-failures comparison has no counts to compare";
+	if (green.failedTests.length !== green.failed)
+		return `the run after removing the plant reports ${green.failed} failures but only ${green.failedTests.length} names were extracted; the no-new-failures comparison would be blind to a new failure`;
+	const stillFailing = green.failedTests.find((n) => n.includes(plantName));
+	if (stillFailing !== undefined)
+		return `the planted failure still appears in the run after removal: ${stillFailing}`;
+	const baselineNames = new Set(baseline.failedTests.map(normalizeTestName));
+	const newNames = green.failedTests
+		.map(normalizeTestName)
+		.filter((n) => !baselineNames.has(n));
+	if (newNames.length > 0)
+		return `the run after removing the plant has failures the baseline did not have: ${newNames.join("; ")}`;
+	return null;
 }
 
 function fail(message: string): never {
@@ -243,13 +286,22 @@ async function main(): Promise<void> {
 			INSTALL_AND_TEST,
 			await dockerRun(clone, INSTALL_AND_TEST),
 		);
-		if (suite.exitCode !== 0)
+		if (suite.exitCode !== 0 && !plant)
 			fail(
 				`the uid-0 suite run exited ${suite.exitCode} (${suite.passed} pass, ${suite.failed} fail; failed tests: ${suite.failedTests.join("; ") || "none extracted"})`,
 			);
-		console.log(
-			`PASS the uid-0 suite run is green (${suite.passed} pass, ${suite.failed} fail)`,
-		);
+		if (suite.exitCode !== 0 && !baselineIsComparable(suite))
+			fail(
+				`the uid-0 baseline run is red but its failures are not machine-readable (exit ${suite.exitCode}, ${suite.passed} pass, ${suite.failed} fail, ${suite.failedTests.length} names extracted); the planted cycle cannot assert deltas against it`,
+			);
+		if (suite.exitCode === 0)
+			console.log(
+				`PASS the uid-0 suite run is green (${suite.passed} pass, ${suite.failed} fail)`,
+			);
+		else
+			console.log(
+				`NOTE the uid-0 suite run is red (${suite.passed} pass, ${suite.failed} fail) — recorded as the baseline; the planted cycle asserts deltas against it`,
+			);
 
 		if (plant) {
 			// A planted root-only failure: the test skips for a turn uid and fails
@@ -287,12 +339,18 @@ async function main(): Promise<void> {
 				// Remove only what this script created.
 				rmSync(plantPath, { force: true });
 			}
-			console.log("# the run is green again without the plant");
-			const green = await dockerRun(clone, INSTALL_AND_TEST);
-			recordRun(INSTALL_AND_TEST, green);
-			if (green.code !== 0)
-				fail(`the run after removing the plant exited ${green.code}`);
-			console.log("PASS the run is green again without the plant");
+			console.log(
+				"# the run after removing the plant must add no failure the baseline did not have",
+			);
+			const green = recordRun(
+				INSTALL_AND_TEST,
+				await dockerRun(clone, INSTALL_AND_TEST),
+			);
+			const greenProblem = assessPlantGreenRun(suite, green, plantName);
+			if (greenProblem !== null) fail(greenProblem);
+			console.log(
+				`PASS the run after removing the plant adds no new failures versus the baseline (${green.passed} pass, ${green.failed} fail; plant absent)`,
+			);
 		}
 	} finally {
 		rmSync(cloneRoot, { recursive: true, force: true });

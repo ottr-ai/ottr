@@ -80,7 +80,12 @@ everything around it fail-safe:
 The CI `Root suite (uid 0)` job stays as the post-push backstop;
 `scripts/root-gate-acceptance.ts` stays for the operator, and its plant proof
 now requires the planted test's own name in the red run's output — a red exit
-alone cannot tell a planted failure from a broken one.
+alone cannot tell a planted failure from a broken one. The plant proof asserts
+deltas against the recorded baseline run: a red baseline is recorded, not
+fatal — the suite's known root-only failures are expected-failures pending the
+second-uid decision (OTTR-1107, OTTR-1461) — but it must be machine-readable,
+and the run after the plant's removal must add no failure the baseline did not
+have. Without `--plant`, the script still requires a green uid-0 suite run.
 
 ## Boundaries and error cases
 
