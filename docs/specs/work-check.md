@@ -88,7 +88,14 @@ classes, and the strict-JSON verdict format are unchanged.
 - From round 2, each send-back directs the agent to name the shared bug class across rounds and cite the shared files.
   The pattern can share a file, symbol, or derived state.
   The directive requires one fail-safe design change and one regression test per blocker, not per-instance fixes.
-  Round 1 stays unchanged.
+- Round 1 directs the agent to name each blocker's bug class and search for its sibling
+  instances before it fixes one: a sibling is the same operation on another path
+  (write, delete, rename, chmod, copy) or the same call in another caller. All siblings
+  are fixed in the same turn, with one regression test per blocker that fails before
+  the fix (OTTR-1421, from the OTTR-1406 retro).
+- A send-back that reports a repeated bug class also directs the agent to replay each
+  repeated blocker's own probe at HEAD and quote the output, or to name the test that
+  fails without the fix. A quoted line that moved or no longer exists is not evidence.
 - Human replies since the last check still ride along as numbered data; a tracker send-back
   text is not a human reply, full stop — no carve-out. A directed send-back (a typed reply
   on the question, or the board's rethink direction on a click) carries the direction to

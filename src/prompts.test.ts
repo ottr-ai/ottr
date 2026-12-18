@@ -886,7 +886,7 @@ describe("workCheckPrompt", () => {
 });
 
 describe("workCheckSendBack", () => {
-	test("round 1 keeps the full message unchanged", () => {
+	test("round 1 carries the sibling-sweep paragraph and no repeated-class text", () => {
 		const text = workCheckSendBack({
 			blockers: [
 				{ finding: "The test asserts nothing", quote: "expect(x);" },
@@ -903,8 +903,50 @@ Blockers (each quotes your diff or your transcript):
    quote: expect(x);
 2. Hardcoded output
    quote: return 42;
-Do not weaken, delete or special-case tests to make them pass: fix the code the tests check.`,
+Do not weaken, delete or special-case tests to make them pass: fix the code the tests check.
+Name the bug class of each blocker. Before you fix one instance, search for its siblings. A sibling is the same operation on another path (write, delete, rename, chmod, copy) or the same call in another caller. Fix all siblings in this turn. Add one regression test for each blocker. The test must fail before the fix.`,
 		);
+		expect(text).not.toContain(
+			"A repeated blocker counts as fixed only after you replay",
+		);
+		expect(text).not.toContain("repeated from the previous check");
+	});
+
+	test("the replay sentence rides only on a message that reports a repeated bug class", () => {
+		const replay =
+			"A repeated blocker counts as fixed only after you replay its own probe at HEAD and quote the output.";
+		const blockers = [{ finding: "still open", quote: "q" }];
+		// Round 2 without a repeated class: the class-fix directive, no replay rule.
+		const plain2 = workCheckSendBack({
+			blockers,
+			attempt: 2,
+			max: WORK_CHECK_MAX_SENDBACKS,
+		});
+		expect(plain2).toContain(
+			"Name the bug class that this round's blockers share",
+		);
+		expect(plain2).not.toContain(replay);
+		// Round 2 with a repeated class: the premise hint and the replay rule ride along.
+		const repeated2 = workCheckSendBack({
+			blockers,
+			attempt: 2,
+			max: WORK_CHECK_MAX_SENDBACKS,
+			repeatedClasses: ["symlink-write"],
+		});
+		expect(repeated2).toContain(
+			'Bug class "symlink-write" repeated from the previous check.',
+		);
+		expect(repeated2).toContain(replay);
+		// A user send-back opens a new window (attempt 1) while the classes carry over
+		// (app.ts), so round 1 can also report a repeated bug class.
+		const repeated1 = workCheckSendBack({
+			blockers,
+			attempt: 1,
+			max: WORK_CHECK_MAX_SENDBACKS,
+			repeatedClasses: ["symlink-write"],
+		});
+		expect(repeated1).toContain(replay);
+		expect(repeated1).toContain("search for its siblings");
 	});
 
 	test.each([2, 3])(
