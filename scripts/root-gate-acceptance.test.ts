@@ -12,6 +12,7 @@ import { join } from "node:path";
 import {
 	assessPlantGreenRun,
 	baselineIsComparable,
+	type GateRunRecord,
 	normalizeTestName,
 	summarizeRunOutput,
 } from "./root-gate-acceptance.ts";
@@ -55,4 +56,297 @@ describe("summarizeRunOutput", () => {
 		expect(s.failed).toBe(1);
 		expect(s.failedTests).toEqual([]);
 	});
+});
+
+describe("normalizeTestName", () => {
+	test("strips bun's trailing timing suffix, marker suffixes aside", () => {
+		expect(
+			normalizeTestName(
+				"a canary turn under a real second uid passes and names the historic faults [requires uid 0] [780.09ms]",
+			),
+		).toBe(
+			"a canary turn under a real second uid passes and names the historic faults [requires uid 0]",
+		);
+		expect(normalizeTestName("the gate parks the card [1.00s]")).toBe(
+			"the gate parks the card",
+		);
+		expect(normalizeTestName("no timing suffix")).toBe("no timing suffix");
+	});
+});
+
+describe("baselineIsComparable", () => {
+	test("a red baseline with the full name set is comparable", () => {
+		expect(
+			baselineIsComparable({
+				command: "c",
+				exitCode: 1,
+				passed: 100,
+				failed: 2,
+				failedTests: ["a [1.00ms]", "b [2.00ms]"],
+			}),
+		).toBe(true);
+	});
+
+	test("a green baseline is comparable", () => {
+		expect(
+			baselineIsComparable({
+				command: "c",
+				exitCode: 0,
+				passed: 100,
+				failed: 0,
+				failedTests: [],
+			}),
+		).toBe(true);
+	});
+
+	test("a red baseline without a parsable summary is not comparable", () => {
+		expect(
+			baselineIsComparable({
+				command: "c",
+				exitCode: 1,
+				passed: null,
+				failed: null,
+				failedTests: [],
+			}),
+		).toBe(false);
+	});
+
+	test("a red baseline whose extracted names trail its count is not comparable", () => {
+		expect(
+			baselineIsComparable({
+				command: "c",
+				exitCode: 1,
+				passed: 100,
+				failed: 3,
+				failedTests: ["a [1.00ms]"],
+			}),
+		).toBe(false);
+	});
+});
+
+describe("assessPlantGreenRun", () => {
+	const baseline: GateRunRecord = {
+		command: "c",
+		exitCode: 1,
+		passed: 100,
+		failed: 2,
+		failedTests: ["real failure one [1.00ms]", "real failure two [2.00ms]"],
+	};
+
+	test("the baseline's own failures, plant absent: the cycle holds despite the red baseline", () => {
+		const green: GateRunRecord = {
+			command: "c",
+			exitCode: 1,
+			passed: 100,
+			failed: 2,
+			failedTests: ["real failure one [9.00ms]", "real failure two [9.00ms]"],
+		};
+		expect(
+			assessPlantGreenRun(baseline, green, "planted root-only failure"),
+		).toBeNull();
+	});
+
+	test("a fully green run over a red baseline holds (the baseline's failures were fixed between runs)", () => {
+		const green: GateRunRecord = {
+			command: "c",
+			exitCode: 0,
+			passed: 102,
+			failed: 0,
+			failedTests: [],
+		};
+		expect(
+			assessPlantGreenRun(baseline, green, "planted root-only failure"),
+		).toBeNull();
+	});
+
+	test("the plant still failing after removal fails the cycle", () => {
+		const green: GateRunRecord = {
+			command: "c",
+			exitCode: 1,
+			passed: 100,
+			failed: 3,
+			failedTests: [
+				"real failure one [1.00ms]",
+				"real failure two [2.00ms]",
+				"planted root-only failure [0.01ms]",
+			],
+		};
+		const problem = assessPlantGreenRun(
+			baseline,
+			green,
+			"planted root-only failure",
+		);
+		expect(problem).toContain("planted failure still appears");
+		expect(problem).toContain("planted root-only failure");
+	});
+
+	test("a failure the baseline did not have fails the cycle", () => {
+		const green: GateRunRecord = {
+			command: "c",
+			exitCode: 1,
+			passed: 100,
+			failed: 3,
+			failedTests: [
+				"real failure one [1.00ms]",
+				"real failure two [2.00ms]",
+				"a fresh failure [3.00ms]",
+			],
+		};
+		const problem = assessPlantGreenRun(
+			baseline,
+			green,
+			"planted root-only failure",
+		);
+		expect(problem).toContain("failures the baseline did not have");
+		expect(problem).toContain("a fresh failure");
+	});
+
+	test("a run without a parsable summary fails closed", () => {
+		const green: GateRunRecord = {
+			command: "c",
+			exitCode: 0,
+			passed: null,
+			failed: null,
+			failedTests: [],
+		};
+		expect(
+			assessPlantGreenRun(baseline, green, "planted root-only failure"),
+		).toContain("no parsable bun summary");
+	});
+
+	test("a run whose extracted names trail its count fails closed", () => {
+		const green: GateRunRecord = {
+			command: "c",
+			exitCode: 1,
+			passed: 100,
+			failed: 3,
+			failedTests: ["real failure one [1.00ms]"],
+		};
+		expect(
+			assessPlantGreenRun(baseline, green, "planted root-only failure"),
+		).toContain("would be blind to a new failure");
+	});
+});
+
+/** The docker shim stands in for the real ottr-worker:local run: it reads the
+ *  mounted clone the way the script's docker invocation mounts it and emits a
+ *  canned bun output — the suite's two known root-only failures, plus the
+ *  planted failure only while the plant file exists. Every run exits 1: the
+ *  baseline is red, the planted run is red, and the run after removal is red
+ *  again on the same two known failures. The cycle must hold as a delta
+ *  against the recorded baseline, not against a green suite. */
+const DOCKER_SHIM = `#!/usr/bin/env bun
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+const args = process.argv.slice(2);
+let clone = "";
+for (let i = 0; i < args.length; i++) {
+	if (args[i] === "-v" && i + 1 < args.length) {
+		clone = (args[i + 1] ?? "").split(":")[0] ?? "";
+	}
+}
+const known = [
+	"src/real.test.ts:",
+	"(fail) real root-only failure one [1.00ms]",
+	"(fail) real root-only failure two [2.00ms]",
+];
+if (clone !== "" && existsSync(join(clone, "planted-root-only.test.ts"))) {
+	console.log(
+		[
+			"src/planted-root-only.test.ts:",
+			"(fail) planted root-only failure [0.01ms]",
+			...known,
+			"",
+			" 100 pass",
+			" 3 fail",
+		].join("\\n"),
+	);
+	process.exit(1);
+}
+console.log([...known, "", " 100 pass", " 2 fail"].join("\\n"));
+process.exit(1);
+`;
+
+describe("the planted cycle end to end (docker shim)", () => {
+	test(
+		"a red baseline is recorded, the planted failure names itself in the red run, " +
+			"and removal adds no failure the baseline did not have",
+		() => {
+			const fixture = mkdtempSync(join(tmpdir(), "ottr-root-gate-fixture-"));
+			const shimDir = mkdtempSync(join(tmpdir(), "ottr-root-gate-shim-"));
+			try {
+				writeFileSync(
+					join(fixture, "package.json"),
+					'{\n\t"name": "fixture",\n\t"private": true\n}\n',
+				);
+				writeFileSync(join(fixture, "bun.lock"), "");
+				for (const args of [
+					["init", "-q"],
+					["add", "-A"],
+					[
+						"-c",
+						"user.name=fixture",
+						"-c",
+						"user.email=fixture@example.invalid",
+						"commit",
+						"-q",
+						"-m",
+						"fixture",
+					],
+				]) {
+					const step = spawnSync("git", args, { cwd: fixture });
+					expect(step.status).toBe(0);
+				}
+				writeFileSync(join(shimDir, "docker"), DOCKER_SHIM);
+				chmodSync(join(shimDir, "docker"), 0o755);
+				const run = spawnSync(
+					process.execPath,
+					[
+						join(import.meta.dir, "root-gate-acceptance.ts"),
+						"--plant",
+						"--repo",
+						fixture,
+					],
+					{
+						cwd: import.meta.dir,
+						env: {
+							...process.env,
+							PATH: `${shimDir}:${process.env.PATH ?? ""}`,
+						},
+						encoding: "utf8",
+						timeout: 120_000,
+					},
+				);
+				// Before the delta plant cycle this failed at the baseline stage:
+				// the script exited 1 with "the uid-0 suite run exited 1" and
+				// never planted.
+				expect(run.status).toBe(0);
+				const summary = JSON.parse(
+					readFileSync("/tmp/ottr-root-gate-last-run-summary.json", "utf8"),
+				) as { runs: GateRunRecord[] };
+				expect(summary.runs.length).toBe(3);
+				const [baseline, red, green] = summary.runs;
+				expect(baseline?.exitCode).toBe(1);
+				expect(baseline?.failed).toBe(2);
+				expect(red?.failed).toBe(3);
+				expect(red?.failedTests.join("\n")).toContain(
+					"planted root-only failure",
+				);
+				expect(green?.failed).toBe(2);
+				expect(green?.failedTests.join("\n")).not.toContain(
+					"planted root-only failure",
+				);
+				// The green run's failures are the baseline's own, timings aside:
+				// the no-new-failures delta, normalized through bun's timing suffix.
+				expect(green?.failedTests.map(normalizeTestName)).toEqual(
+					baseline?.failedTests.map(normalizeTestName),
+				);
+			} finally {
+				rmSync(fixture, { recursive: true, force: true });
+				rmSync(shimDir, { recursive: true, force: true });
+				rmSync("/tmp/ottr-root-gate-last-run-summary.json", { force: true });
+				rmSync("/tmp/ottr-root-gate-last-run.log", { force: true });
+			}
+		},
+	);
 });
