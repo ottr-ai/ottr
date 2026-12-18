@@ -421,6 +421,14 @@ export const projectMigrations: readonly PostgresMigration[] = [
 			"ALTER TABLE tasks ADD COLUMN delta_retries bigint NOT NULL DEFAULT 0",
 		);
 	},
+	// OTTR-1463 the requeued work-check rerun count: the card waits in the queue with a
+	// backoff and the dispatch reruns the check itself (no work turn, no steer) up to the
+	// retry bound. Same additive convergence as the SQLite ProjectStore.addColumn path;
+	// outside projectStepOne for the duplicate_column reason above. Null reads as "no
+	// requeued check is pending", the state of every older row.
+	async (db) => {
+		await db.exec("ALTER TABLE tasks ADD COLUMN check_retries bigint");
+	},
 ];
 
 /** One legacy backlog lead row's convergence write (OTTR-1252): the waiting

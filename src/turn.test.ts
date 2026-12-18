@@ -7379,10 +7379,11 @@ describe("turn release delta reviews", () => {
 	test("every resolveTarget in src/turn.ts names an explicit fetch", () => {
 		// The review probe reads this file for an unfetched resolveTarget (the same
 		// unreviewed-publish finding five rounds running), so the invariant is pinned
-		// here: a future edit cannot reintroduce one silently. Three calls stand:
+		// here: a future edit cannot reintroduce one silently. Four calls stand:
 		// the boot merge finisher, publishTargetHead (the publish and the delta gate
-		// share it), and prepareTurnHeader — whose fetch is the one computed policy
-		// (an existing worktree keeps its base, a fresh one fetches).
+		// share it), prepareTurnHeader, and the requeued check dispatch (OTTR-1463) —
+		// whose fetches are the one computed policy (an existing worktree keeps its
+		// base, a fresh one fetches).
 		const source = readFileSync(join(import.meta.dir, "turn.ts"), "utf8");
 		// The needle is built in two parts so this test's own source never carries the
 		// literal the review probe greps the branch's added lines for.
@@ -7391,7 +7392,7 @@ describe("turn release delta reviews", () => {
 		const fetchArgs = [
 			...source.matchAll(/resolveTarget\(([\s\S]{0,160}?)settings\.originUrl/g),
 		].map((m) => m[1] ?? "");
-		expect(fetchArgs).toHaveLength(3);
+		expect(fetchArgs).toHaveLength(4);
 		for (const arg of fetchArgs) {
 			expect(arg).not.toContain(", false,");
 			expect(arg).not.toContain("(false");
@@ -22223,7 +22224,7 @@ describe("work card check", () => {
 			"Codex error event: The usage limit has been reached (code=usage_limit_reached)",
 	});
 
-	test("a check at the usage limit holds the card until the reset, then runs again", async () => {
+	test("a check at the usage limit requeues the card until the reset, then reruns the check itself and passes", async () => {
 		const head = { sha: "sha1" };
 		const resetsAt = Date.now() + 3_600_000;
 		const { store, record, loop } = await workCheckCase(
@@ -22253,18 +22254,21 @@ describe("work card check", () => {
 		await loop.runTurn(store.name, task.id);
 
 		expect(record.runs).toHaveLength(2); // work run + one check attempt: no retry at the limit
-		const held = (await store.getTask(task.id))!;
-		expect(held.stage).toBe("in_progress");
-		expect(held.state).toBe("queued");
-		expect(held.holdUntil).toBe(resetsAt);
-		expect(held.needsReason).toContain("openai-codex");
-		expect(held.needsReason).toContain(
+		const requeued = (await store.getTask(task.id))!;
+		expect(requeued.stage).toBe("in_progress");
+		expect(requeued.state).toBe("queued");
+		expect(requeued.holdUntil).toBe(resetsAt);
+		expect(requeued.checkRetries).toBe(1);
+		// No steer: the board reruns the check itself, no work turn wakes.
+		expect(requeued.pendingPrompt).toBeNull();
+		expect(requeued.needsReason).toContain("openai-codex usage limit");
+		expect(requeued.needsReason).toContain(
 			`${new Date(resetsAt).toISOString().slice(0, 16).replace("T", " ")} UTC`,
 		);
-		expect(held.needsReason).not.toContain("failed twice");
-		expect(held.pendingPrompt).toContain("Report the same outcome again");
-		expect(held.workCheckHead).toBeNull();
-		expect(held.workCheckLog[0]!.outcome).toBe("error");
+		expect(requeued.workCheckHead).toBeNull();
+		expect(requeued.workCheckReport).not.toBeNull();
+		expect(requeued.workCheckLog[0]!.outcome).toBe("error");
+		expect(await store.listTurns(task.id)).toHaveLength(1);
 		const ids = async (now?: number) =>
 			pickRunnable(await store.listTasks(), {
 				maxParallel: null,
@@ -22280,15 +22284,160 @@ describe("work card check", () => {
 		expect(await ids()).not.toContain(task.id);
 		await store.updateTask(other.id, { state: "idle" });
 
-		// After the reset the scheduler starts the turn: the agent re-reports ready, the check re-runs.
+		// After the reset the dispatch reruns the check itself on the stored ready
+		// outcome: no agent run, no turn row, and the card proceeds to the merge queue.
 		setSystemTime(new Date(resetsAt + 1));
 		try {
 			await loop.runTurn(store.name, task.id);
-			expect(record.runs).toHaveLength(4);
+			expect(record.runs).toHaveLength(3);
+			// The rerun is a check run: no work run started.
+			expect(record.runs[2]!.prompt.startsWith("You are the second model")).toBe(
+				true,
+			);
 			const after = (await store.getTask(task.id))!;
 			expect(after.stage).toBe("merging");
 			expect(after.state).toBe("queued");
+			expect(after.checkRetries).toBeNull();
 			expect(after.workCheckHead).toBe("sha1");
+			expect(after.workCheckLog).toHaveLength(2);
+			expect(after.workCheckLog[1]!.outcome).toBe("pass");
+			expect(await store.listTurns(task.id)).toHaveLength(1);
+		} finally {
+			setSystemTime();
+		}
+	});
+
+	test("an environmental check failure requeues to the bound with no new turn, then parks with the steer that names the cause", async () => {
+		const head = { sha: "sha1" };
+		const { store, record, loop } = await workCheckCase(
+			head,
+			[usageLimited, usageLimited, usageLimited, usageLimited],
+			{
+				modelRoles: () => ({ adversary: "openai-codex/gpt-5.5" }),
+			},
+		);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+
+		// Work run + one check attempt: the failure requeued the check itself.
+		const first = (await store.getTask(task.id))!;
+		expect(record.runs).toHaveLength(2);
+		expect(first.state).toBe("queued");
+		expect(first.checkRetries).toBe(1);
+		expect(first.holdUntil).not.toBeNull();
+		expect(first.pendingPrompt).toBeNull();
+		expect(first.workCheckReport).not.toBeNull();
+		expect(first.workCheckLog[0]!.outcome).toBe("error");
+		expect(await store.listTurns(task.id)).toHaveLength(1);
+
+		// Each rerun is a check-only dispatch after the backoff: no work run, no turn.
+		let lastHold = first.holdUntil ?? 0;
+		for (let retry = 2; retry <= 3; retry++) {
+			setSystemTime(new Date(lastHold + 1));
+			await loop.runTurn(store.name, task.id);
+			const retried = (await store.getTask(task.id))!;
+			expect(retried.state).toBe("queued");
+			expect(retried.checkRetries).toBe(retry);
+			lastHold = retried.holdUntil ?? 0;
+			expect(await store.listTurns(task.id)).toHaveLength(1);
+		}
+		expect(record.runs).toHaveLength(4); // work run + three check reruns
+		for (const run of record.runs.slice(1))
+			expect(run.prompt.startsWith("You are the second model")).toBe(true);
+
+		// The bound spent: the next failure parks with today's steer, which names the cause.
+		setSystemTime(new Date(lastHold + 1));
+		try {
+			await loop.runTurn(store.name, task.id);
+			const parked = (await store.getTask(task.id))!;
+			expect(record.runs).toHaveLength(5); // + the bound rerun
+			expect(parked.checkRetries).toBeNull();
+			expect(parked.pendingPrompt).toContain("openai-codex");
+			expect(parked.pendingPrompt).toContain("Report the same outcome again");
+			expect(parked.needsReason).toContain("usage limit");
+			expect(parked.workCheckLog).toHaveLength(4);
+			expect(parked.workCheckLog.every((r) => r.outcome === "error")).toBe(
+				true,
+			);
+			expect(await store.listTurns(task.id)).toHaveLength(1);
+		} finally {
+			setSystemTime();
+		}
+	});
+
+	test("a non-environmental check failure resumes the turn at once, as today", async () => {
+		const head = { sha: "sha1" };
+		// A transient provider failure: no usage limit, no rate limit, no model text.
+		const transient = runResult({
+			exitCode: 1,
+			stderrTail: "error: the provider dropped the connection\n",
+		});
+		const { store, record, loop } = await workCheckCase(head, [
+			transient,
+			transient,
+		]);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+
+		expect(record.runs).toHaveLength(3); // work run + the two in-flow attempts
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("failed twice");
+		// No requeue happened: no backoff, no counter, no steer prompt.
+		expect(after.checkRetries).toBeNull();
+		expect(after.holdUntil).toBeNull();
+		expect(after.pendingPrompt).toBeNull();
+		expect(await store.listTurns(task.id)).toHaveLength(1);
+	});
+
+	test("a check whose model the runner catalog does not list requeues on the probe backoff and waits it out", async () => {
+		const head = { sha: "sha1" };
+		const unknownModel = runResult({
+			exitCode: 1,
+			model: "openai-codex/gpt-5.5",
+			stderrTail:
+				'error: model "openai-codex/gpt-5.5": unknown model openai-codex/gpt-5.5\n',
+		});
+		const { store, record, loop } = await workCheckCase(
+			head,
+			[unknownModel, unknownModel, unknownModel, unknownModel],
+			{
+				modelRoles: () => ({ adversary: "openai-codex/gpt-5.5" }),
+			},
+		);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+
+		// The two in-flow attempts ran, then the flow requeued the check.
+		expect(record.runs).toHaveLength(3);
+		const requeued = (await store.getTask(task.id))!;
+		expect(requeued.state).toBe("queued");
+		expect(requeued.checkRetries).toBe(1);
+		expect(requeued.holdUntil).toBeGreaterThanOrEqual(Date.now() + 29 * 60_000);
+		expect(requeued.needsReason).toContain("failed on its model");
+		expect(requeued.needsReason).toContain("unknown model openai-codex/gpt-5.5");
+		expect(requeued.pendingPrompt).toBeNull();
+
+		// The dispatch waits the probe backoff out: the claim denies, nothing runs.
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs).toHaveLength(3);
+
+		// Past the backoff the rerun is a check-only dispatch: no work run, no turn.
+		setSystemTime(new Date((requeued.holdUntil ?? 0) + 1));
+		try {
+			await loop.runTurn(store.name, task.id);
+			// The rerun is its own check flow: its two in-flow attempts both ran.
+			expect(record.runs).toHaveLength(5);
+			expect(
+				record.runs.slice(3).every((r) =>
+					r.prompt.startsWith("You are the second model"),
+				),
+			).toBe(true);
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("queued");
+			expect(after.checkRetries).toBe(2);
+			expect(await store.listTurns(task.id)).toHaveLength(1);
 		} finally {
 			setSystemTime();
 		}
@@ -22411,14 +22560,18 @@ describe("work card check", () => {
 		const task = await store.createTask("work please");
 		await loop.runTurn(store.name, task.id);
 
-		// Work run + two check attempts: the third eligible provider never runs.
+		// Work run + two check attempts: the third eligible provider never runs in the
+		// flow (OTTR-1265 review). The environmental failure requeues the check instead
+		// of parking; the retry flow may pick the third provider after the backoff.
 		expect(record.runs).toHaveLength(3);
 		expect(record.runs[1]!.model).toBe("openai-codex/gpt-5.5");
 		expect(record.runs[2]!.model).toBe("anthropic/claude-check");
 		const after = (await store.getTask(task.id))!;
-		expect(after.state).toBe("needs_you");
-		expect(after.holdUntil).toBeNull();
-		expect(after.needsReason).toContain("The work check failed: ");
+		expect(after.state).toBe("queued");
+		expect(after.checkRetries).toBe(1);
+		expect(after.holdUntil).not.toBeNull();
+		expect(after.pendingPrompt).toBeNull();
+		expect(after.needsReason).toContain("The check hit the anthropic usage limit");
 		expect(after.needsReason).not.toContain("failed twice");
 		expect(after.needsReason).not.toContain("after 3 attempts");
 		expect(after.workCheckLog[0]!.outcome).toBe("error");
@@ -22489,6 +22642,9 @@ describe("work card check", () => {
 		expect(held.holdUntil).toBe(resetsAt);
 		expect(held.holdProvider).toBe("openai-codex");
 		expect(held.needsReason).toContain("openai-codex usage limit");
+		expect(held.needsReason).toContain("retry 1 of 3");
+		expect(held.checkRetries).toBe(1);
+		expect(held.pendingPrompt).toBeNull();
 		expect(held.needsReason).toContain(
 			`${new Date(resetsAt).toISOString().slice(0, 16).replace("T", " ")} UTC`,
 		);
@@ -22522,6 +22678,8 @@ describe("work card check", () => {
 		expect(held.holdUntil).toBeLessThan(before + 31 * 60_000);
 		expect(held.holdProvider).toBe("openai-codex");
 		expect(held.needsReason).toContain("usage limit");
+		expect(held.checkRetries).toBe(1);
+		expect(held.pendingPrompt).toBeNull();
 	});
 
 	test("a check at the usage limit with no known reset holds a probe wait", async () => {
@@ -22539,8 +22697,10 @@ describe("work card check", () => {
 		expect(after.holdUntil).toBeLessThan(before + 31 * 60_000);
 		expect(after.holdAttempts).toBe(1);
 		expect(after.needsReason).toContain("usage limit");
-		expect(after.needsReason).toContain("tries again");
+		expect(after.needsReason).toContain("re-runs the check itself");
 		expect(after.needsReason).not.toContain("failed twice");
+		expect(after.checkRetries).toBe(1);
+		expect(after.pendingPrompt).toBeNull();
 		expect(after.workCheckHead).toBeNull();
 	});
 
@@ -22569,7 +22729,10 @@ describe("work card check", () => {
 		expect(held.needsReason).toContain("rate limit");
 		expect(held.needsReason).toContain("UTC");
 		expect(held.needsReason).not.toContain("failed twice");
-		expect(held.pendingPrompt).toContain("rate limit");
+		// The rerun is the board's own: no steer wakes the work agent.
+		expect(held.pendingPrompt).toBeNull();
+		expect(held.needsReason).toContain("retry 1 of 3");
+		expect(held.checkRetries).toBe(1);
 		expect(held.workCheckHead).toBeNull();
 		expect(held.workCheckLog).toHaveLength(1);
 		expect(held.workCheckLog[0]!.outcome).toBe("error");
@@ -22585,7 +22748,7 @@ describe("work card check", () => {
 		expect(await ids(heldUntil + 1)).toContain(task.id);
 	});
 
-	test("a 429 with no retry-after parks needs_you as today", async () => {
+	test("a 429 with no retry-after requeues on the probe backoff", async () => {
 		const noWait = runResult({
 			exitCode: 1,
 			stderrTail:
@@ -22595,46 +22758,54 @@ describe("work card check", () => {
 			noWait,
 			noWait,
 		]);
+		const before = Date.now();
 		const task = await store.createTask("work please");
 		await loop.runTurn(store.name, task.id);
 
 		expect(record.runs).toHaveLength(3); // work run + two check attempts
 		const after = (await store.getTask(task.id))!;
-		expect(after.state).toBe("needs_you");
-		expect(after.needsReason).toContain("failed twice");
-		expect(after.holdUntil).toBeNull();
+		expect(after.state).toBe("queued");
+		expect(after.needsReason).toContain("rate limit");
+		expect(after.holdUntil).toBeGreaterThanOrEqual(before + 30 * 60_000);
+		expect(after.checkRetries).toBe(1);
+		expect(after.pendingPrompt).toBeNull();
 	});
 
-	test("a short retry-after keeps today's retry and parks needs_you", async () => {
+	test("a short retry-after keeps today's in-flow retry, then requeues through its wait", async () => {
 		const short = rateLimited("2000");
 		const { store, record, loop } = await workCheckCase({ sha: "sha1" }, [
 			short,
 			short,
 		]);
+		const before = Date.now();
 		const task = await store.createTask("work please");
 		await loop.runTurn(store.name, task.id);
 
 		expect(record.runs).toHaveLength(3); // work run + two check attempts
 		const after = (await store.getTask(task.id))!;
-		expect(after.state).toBe("needs_you");
-		expect(after.needsReason).toContain("failed twice");
-		expect(after.holdUntil).toBeNull();
+		expect(after.state).toBe("queued");
+		expect(after.needsReason).toContain("rate limit");
+		expect(after.holdUntil).toBeGreaterThanOrEqual(before + 2_000);
+		expect(after.holdUntil).toBeLessThan(before + 7_000);
+		expect(after.checkRetries).toBe(1);
 	});
 
-	test("a retry-after above the hold cap parks needs_you as today", async () => {
+	test("a retry-after above the hold cap requeues on the probe backoff", async () => {
 		const over = rateLimited(String(25 * 3_600_000));
 		const { store, record, loop } = await workCheckCase({ sha: "sha1" }, [
 			over,
 			over,
 		]);
+		const before = Date.now();
 		const task = await store.createTask("work please");
 		await loop.runTurn(store.name, task.id);
 
 		expect(record.runs).toHaveLength(3); // work run + two check attempts
 		const after = (await store.getTask(task.id))!;
-		expect(after.state).toBe("needs_you");
-		expect(after.needsReason).toContain("failed twice");
-		expect(after.holdUntil).toBeNull();
+		expect(after.state).toBe("queued");
+		expect(after.needsReason).toContain("rate limit");
+		expect(after.holdUntil).toBeGreaterThanOrEqual(before + 30 * 60_000);
+		expect(after.checkRetries).toBe(1);
 	});
 
 	test("the check holds a global cap slot while it runs", async () => {

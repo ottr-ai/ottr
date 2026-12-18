@@ -794,6 +794,12 @@ export interface Task {
 	 * The usage-hold and provider-hold passes leave gate-slot holds alone; the release
 	 * that frees the slot clears it. Store column hold_kind. */
 	holdKind: string | null;
+	/** OTTR-1463: requeued work-check reruns spent on this card's current check flow.
+	 * Null = no requeued check is pending; n = the card waits in the queue with a backoff
+	 * and the dispatch then reruns the check itself (no work turn, no steer) up to
+	 * CHECK_RETRY_BOUND reruns before the flow parks as before. A verdict, a park, or a
+	 * normal turn clears it. Store column check_retries. */
+	checkRetries: number | null;
 	/** Manual triage rank; null = unrated. Overview triage sorts P0 first, unrated last. */
 	priority: Priority | null;
 	/** Close-candidate nomination: the reason this card is a duplicate, superseded, or drifted; null = not nominated. */

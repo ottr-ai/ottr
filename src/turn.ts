@@ -194,6 +194,7 @@ import type { startRun, WorkerTarget } from "./runner.ts";
 import {
 	classify,
 	deathLine,
+	environmentalCheckFailure,
 	findHttp400Rejection,
 	hitUsageLimit,
 	MODEL_RESTORE,
@@ -2378,6 +2379,36 @@ type TurnSettle = {
 	checkWillRun: boolean;
 	plannedNext?: Next;
 };
+
+/** OTTR-1463: the settle context the work-check flow reads. A full TurnSettle assigns
+ * (the in-flow callers pass one unchanged); a requeued check dispatch builds exactly
+ * this shape and runs the same flow without an agent run's dispatch context. */
+type WorkCheckSettle = Pick<
+	TurnSettle,
+	| "name"
+	| "id"
+	| "key"
+	| "kind"
+	| "e"
+	| "store"
+	| "task"
+	| "header"
+	| "idn"
+	| "loc"
+	| "mx"
+	| "openMeter"
+	| "creditBlocked"
+	| "log"
+	| "result"
+	| "now"
+	| "holdHead"
+	| "holdReason"
+	| "holdPark"
+	| "resumeWait"
+	| "workCard"
+	| "checkWillRun"
+	| "plannedNext"
+>;
 
 /** The source PR facts a ship needs (OTTR-760 stored on the row; OTTR-781 resolved for a
  * legacy Dependabot card at ship time): null headRef/url mean "not known yet". */
@@ -5411,6 +5442,28 @@ export function createTurnLoop(
 		const creditBlocked = async () =>
 			await creditBlockedRun(store, id, key, log);
 		try {
+			// OTTR-1463: a requeued work-check dispatch runs the check only: no agent
+			// run, no turn row, no steer. A queued user text overrides it — the normal
+			// turn below consumes the text, and the stale counter does not ride into
+			// its fresh check flow.
+			if (kind === "work" && task.checkRetries !== null) {
+				if (task.pendingPrompt !== null && task.pendingBy !== "supervisor")
+					await store.updateTask(id, { checkRetries: null });
+				else {
+					await runRequeuedCheck(
+						name,
+						e,
+						store,
+						id,
+						task,
+						key,
+						mx,
+						openMeter,
+						creditBlocked,
+					);
+					return;
+				}
+			}
 			const header = await prepareTurnHeader(e, store, id, task, kind, log);
 			if (header === null) return;
 			const flags = await turnIdentityFlags(store, id, task);
@@ -5581,6 +5634,122 @@ export function createTurnLoop(
 		await releaseGateSlot(name, id, mx.turn?.id);
 		if (mx.turn) await store.captureTurnData(mx.turn.id);
 		ops.vmTokens?.revokeTask(name, id);
+	}
+
+	/** OTTR-1463: the check-only dispatch of a requeued work check: no agent run, no turn
+	 * row, no steer. Rebuilds the check context from the card's stored ready outcome
+	 * (workCheckReport) and runs the same attempt flow. A pass proceeds to the merge
+	 * queue as a normal green check, blockers return to the work agent, an
+	 * environmental failure requeues again up to the bound, and any other failure parks
+	 * as before. Throws reach runClaimedTurn's catch, which parks the card. */
+	async function runRequeuedCheck(
+		name: string,
+		e: TurnProject,
+		store: ProjectStore,
+		id: string,
+		task: Task,
+		key: string,
+		mx: TurnRunShared,
+		openMeter: OpenRunMeter,
+		creditBlocked: () => boolean | Promise<boolean>,
+	): Promise<void> {
+		const log = async (line: string) => await appendLog(store, id, line);
+		// Hosted: the check spends model tokens, so the credit gate runs first, like
+		// prepareTurnHeader does for a turn.
+		if (
+			ops.hosted !== undefined &&
+			!(await creditGate(ops.hosted, store, task, log))
+		)
+			return;
+		// Hosted credit stop: the dispatch point before the check run, like every
+		// dispatch point of the in-flow check.
+		if (await creditBlocked()) return;
+		const settings = await store.getSettings();
+		const { target, sha, warning } = await ops.resolveTarget(
+			e.path,
+			// prepareTurnHeader's fetch policy: an existing worktree keeps its base.
+			!task.worktree || !task.branch,
+			settings.originUrl,
+			settings.targetBranch,
+		);
+		if (warning) await log(`! ${warning}`);
+		e.target = target;
+		const header: TurnHeader = {
+			settings,
+			target,
+			sha,
+			base: task.base ?? sha,
+			turnLogOffset:
+				statSync(await store.logPath(id), { throwIfNoEntry: false })?.size ??
+				0,
+		};
+		await log(`== work check retry ${new Date().toISOString()}`);
+		const flags = await turnIdentityFlags(store, id, task);
+		const idn: TurnIdentity = { ...flags, sessionName: null };
+		const loc = await prepareTurnWorktree(e, store, id, task, header, idn, log);
+		if (loc === null) return;
+		// The stored ready outcome the retry judges: the report the flow stamped at the
+		// first requeue. The check prompt carries it through readyReportText.
+		const result: RunResult = {
+			exitCode: 0,
+			sessionId: task.sessionId,
+			model: task.model,
+			outcome:
+				task.workCheckReport === null
+					? null
+					: { status: "ready", summary: task.workCheckReport },
+			asked: null,
+			proposed: null,
+			recorded: [],
+			approvalRefused: false,
+			sawTerminalEnd: true,
+			finalText: "",
+			killed: false,
+			stderrTail: "",
+		};
+		const st: WorkCheckSettle = {
+			name,
+			id,
+			key,
+			kind: "work",
+			e,
+			store,
+			task,
+			header,
+			idn,
+			loc,
+			mx,
+			openMeter,
+			creditBlocked,
+			log,
+			result,
+			now: Date.now(),
+			holdHead: null,
+			holdReason: null,
+			holdPark: null,
+			resumeWait: { resumeAfter: null, resumeWhenDone: null },
+			workCard: true,
+			checkWillRun: true,
+			// The green check's final state: a pass writes it (the card is still
+			// preparing); every other verdict path writes its own state and the
+			// writePostCheckState guard below skips.
+			plannedNext: { stage: "merging", state: "queued", needsReason: null },
+		};
+		const cur = (await store.getTask(id)) ?? task;
+		const head = await ops.targetSha(loc.wt, "HEAD").catch(() => null);
+		const stopped = await attemptWorkCheck(
+			st,
+			cur,
+			head,
+			cur.workCheckLog,
+			openWorkBlockers(cur.workCheckLog),
+			// No reply rides a requeued rerun: it judges the same stored report at the
+			// same head. A later send-back carries its own direction in the log.
+			[],
+		);
+		// A taken-over check or a credit stop owns the card; nothing follows.
+		if (stopped) return;
+		ops.publishSoon();
 	}
 
 	/** Releases one finished run's claims and reports its metering: the running slot (only
@@ -14888,7 +15057,7 @@ Do not push: the server pushes with its stored credentials.`;
 	/** One check attempt (shared by the review and work checks): a credit stop before and
 	 * after, the meter, the run, and the takeover check. Null: the turn stopped. */
 	async function awaitCheckAttempt(
-		st: TurnSettle,
+		st: WorkCheckSettle,
 		input: string,
 		selector: string | undefined,
 		checkRole: string,
@@ -14913,7 +15082,7 @@ Do not push: the server pushes with its stored credentials.`;
 	 * check.yml config, capped at 30 minutes. The check's transcript lands in the card's
 	 * log, next to the run it checks. */
 	async function startCheckRun(
-		st: TurnSettle,
+		st: WorkCheckSettle,
 		input: string,
 		selector: string | undefined,
 		checkMeter: ReturnType<OpenRunMeter>,
@@ -14963,7 +15132,7 @@ Do not push: the server pushes with its stored credentials.`;
 	 * live map, so the global cap sees it until it ends. sweepLostTurns settling a lost check
 	 * owns the card: null and checkTakenOver tell the caller to stop. */
 	async function awaitCheckRun(
-		st: TurnSettle,
+		st: WorkCheckSettle,
 		checkKey: string,
 		handle: TurnRunHandle,
 		checkMeter: ReturnType<OpenRunMeter>,
@@ -15398,7 +15567,7 @@ Do not push: the server pushes with its stored credentials.`;
 	 * question; the reply route turns the answer into a send-back, a split, the merge, or a
 	 * cancel. A repeated bug class alone never parks: the send-back names it. */
 	async function sendWorkCheckBack(
-		st: TurnSettle,
+		st: WorkCheckSettle,
 		cur: Task,
 		head: string | null,
 		blockers: WorkCheckBlocker[],
@@ -15420,6 +15589,7 @@ Do not push: the server pushes with its stored credentials.`;
 				asked: workCheckLimitAsk(runs, limit, blockers),
 				// The check ran past the limit: the probe count clears.
 				holdAttempts: 0,
+				checkRetries: null,
 				workCheckLog: runs,
 				workCheckHead: head,
 				...reportStamp,
@@ -15447,6 +15617,7 @@ Do not push: the server pushes with its stored credentials.`;
 			needsReason: null,
 			// The check ran past the limit: the probe count clears.
 			holdAttempts: 0,
+			checkRetries: null,
 			workCheckLog: runs,
 			workCheckHead: head,
 			workCheckSendbacks: sendbacks + 1,
@@ -15477,7 +15648,7 @@ Do not push: the server pushes with its stored credentials.`;
 	 * verbatim; a re-check after new commits sees only those commits: the checked code was
 	 * already reviewed once, and repeat checks mostly re-flag old code. True: the turn stopped. */
 	async function attemptWorkCheck(
-		st: TurnSettle,
+		st: WorkCheckSettle,
 		cur: Task,
 		head: string | null,
 		priorLog: WorkCheckRun[],
@@ -15512,7 +15683,7 @@ Do not push: the server pushes with its stored credentials.`;
 	 * plain second attempt, and a usage limit reruns the check on the role's fallback
 	 * provider when one has quota, else it holds until the reset. True: the turn stopped. */
 	async function workCheckAttempts(
-		st: TurnSettle,
+		st: WorkCheckSettle,
 		cur: Task,
 		head: string | null,
 		open: WorkCheckBlocker[],
@@ -15541,6 +15712,10 @@ Do not push: the server pushes with its stored credentials.`;
 		let lastFormat: string | null = null;
 		let formatRetries = 0;
 		let attempts = 0;
+		// OTTR-1463: the last attempt's raw run result, so the failure tail can classify
+		// the cause when the loop held nothing (a short rate limit, a missing check
+		// model); null on a pre-pick hold, where no run reached the provider.
+		let lastResult: RunResult | null = null;
 		// The last attempt's parsed verdict when the board rejected its account of the
 		// earlier blockers; null after any other failure.
 		let unaccounted: {
@@ -15589,6 +15764,7 @@ Do not push: the server pushes with its stored credentials.`;
 			if (ran === null) return true;
 			checkMs += ran.checkMs;
 			attempts = attempt;
+			lastResult = ran.result;
 			const out = workAttemptOutcome(ran.result);
 			unaccounted = null;
 			if (out.verdict !== null) {
@@ -15809,7 +15985,49 @@ Do not push: the server pushes with its stored credentials.`;
 			);
 			return false;
 		}
-		if (checkFailed !== null)
+		if (checkFailed !== null) {
+			const format =
+				hold === null && lastFormat !== null
+					? { attempts, retries: formatRetries }
+					: null;
+			// OTTR-1463: an environmental failure the retry bound has not spent requeues
+			// the check instead of parking it: the card waits out the backoff in the
+			// queue and the dispatch reruns the check on the stored ready outcome — no
+			// work turn, no steer. The attempt loop's own hold (a usage limit's reset or
+			// a long rate-limit wait) is the backoff; the loop held nothing for the
+			// remaining causes, so the tail classifies the last run's text itself. A
+			// board validator rejection (format !== null) is never environmental.
+			const retryBackoff =
+				hold ??
+				(format === null &&
+				lastResult !== null &&
+				environmentalCheckFailure(lastResult)
+					? limitHit
+						? // The fallback scan exited the loop without a hold: the same
+						  // usage hold the in-flow path would have parked with.
+						  await usageHold(
+								lastResult,
+								lastResult.model ?? selector ?? checkModel ?? null,
+								cur.holdAttempts,
+								roles.checkRole,
+							)
+						: environmentalRetryHold(lastResult, cur.holdAttempts)
+					: null);
+			if (
+				retryBackoff !== null &&
+				(await requeueWorkCheck(
+					st,
+					priorLog,
+					warn,
+					checkModel,
+					fromRole,
+					checkStart,
+					checkMs,
+					checkFailed,
+					retryBackoff,
+				))
+			)
+				return false;
 			await parkFailedWorkCheck(
 				st,
 				priorLog,
@@ -15821,10 +16039,9 @@ Do not push: the server pushes with its stored credentials.`;
 				checkFailed,
 				limitHit,
 				hold,
-				hold === null && lastFormat !== null
-					? { attempts, retries: formatRetries }
-					: null,
+				format,
 			);
+		}
 		return false;
 	}
 
@@ -15834,7 +16051,7 @@ Do not push: the server pushes with its stored credentials.`;
 	 * and repeat checks mostly re-flag old code. The run transcript rides when it is on disk;
 	 * without it the check works from the diff alone. */
 	async function workCheckInput(
-		st: TurnSettle,
+		st: WorkCheckSettle,
 		cur: Task,
 		head: string | null,
 		open: WorkCheckBlocker[],
@@ -15926,7 +16143,7 @@ Do not push: the server pushes with its stored credentials.`;
 	 * warning. The role comes from the user-set vendor routing (ops.checkRouting), else the
 	 * built-in default rule (checkRoleFor); `note` carries the fallback explanation to log
 	 * once before the first attempt. */
-	function workCheckRoles(st: TurnSettle): {
+	function workCheckRoles(st: WorkCheckSettle): {
 		selector: string | undefined;
 		checkRole: string;
 		checkModel: string | null;
@@ -15950,7 +16167,7 @@ Do not push: the server pushes with its stored credentials.`;
 	/** One work-check attempt (the review check shares awaitCheckAttempt): a credit stop
 	 * before and after, the meter, the run, and the takeover check. Null: the turn stopped. */
 	async function awaitWorkCheckAttempt(
-		st: TurnSettle,
+		st: WorkCheckSettle,
 		input: string,
 		selector: string | undefined,
 		checkRole: string,
@@ -15972,7 +16189,7 @@ Do not push: the server pushes with its stored credentials.`;
 	 * A pass stamps the card (the deferred write below stores merging/queued). Blockers
 	 * return to the work agent. */
 	async function applyWorkCheckVerdict(
-		st: TurnSettle,
+		st: WorkCheckSettle,
 		cur: Task,
 		head: string | null,
 		checkModel: string | null,
@@ -16086,6 +16303,7 @@ Do not push: the server pushes with its stored credentials.`;
 						workCheckHead: head,
 						workCheckSendbacks: cur.workCheckSendbacks,
 						holdAttempts: 0,
+						checkRetries: null,
 						...(cur.workCheckReport === null
 							? { workCheckReport: readyReport }
 							: {}),
@@ -16123,13 +16341,172 @@ Do not push: the server pushes with its stored credentials.`;
 		return kept;
 	}
 
+	/** OTTR-1463: requeued work-check reruns one flow may spend (the card's checkRetries
+	 * counts them). Beyond it the flow parks as before. */
+	const CHECK_RETRY_BOUND = 3;
+
+	/** OTTR-1463: the backoff a requeued check waits out before the dispatch reruns it:
+	 * the attempt loop's own hold (a usage limit's reset or a long rate-limit wait), or
+	 * a computed retry wait for the causes the loop held nothing for. The requeue write
+	 * turns it into the card's hold columns, so the quota refresh can release a usage
+	 * requeue early (OTTR-688). */
+	type CheckRetryBackoff = {
+		holdUntil: number;
+		provider: string | null;
+		window: string | null;
+		rate: boolean;
+		role: string | null;
+	};
+
+	/** OTTR-1463: the backoff for an environmental check failure the loop held nothing
+	 * for: a rate limit waits out its retry-after when one is named and capped, any
+	 * other environmental text takes the usage probe ladder (OTTR-880). `rate` rides
+	 * the failure text, so a 429 without a retry-after still reasons about the rate
+	 * limit and keeps the hold count. */
+	function environmentalRetryHold(
+		result: RunResult,
+		attempts: number,
+	): CheckRetryBackoff {
+		const wait = rateLimitWaitMs(result);
+		const capped = wait !== null && wait <= RATE_LIMIT_HOLD_MAX_MS;
+		const rate =
+			/\b429\b|rate[-_ ]?limit/i.test(
+				`${result.stderrTail}\n${result.providerError ?? ""}`,
+			) || capped;
+		return {
+			holdUntil: Date.now() + (capped ? wait : usageProbeWaitMs(attempts)),
+			provider: null,
+			window: null,
+			rate,
+			role: null,
+		};
+	}
+
+	/** OTTR-1463: the requeue write for an environmentally failed work check with
+	 * reruns left: the card waits out the backoff in the queue, then the dispatch
+	 * reruns the check on the stored ready outcome — no work turn, no steer. The failed
+	 * run rides the card's check log like every check run. False: a cancel, a queued
+	 * user message, a state change, or a spent retry bound owns the card, and the park
+	 * that follows runs as before. */
+	async function requeueWorkCheck(
+		st: WorkCheckSettle,
+		priorLog: WorkCheckRun[],
+		warn: { warn?: string },
+		checkModel: string | null,
+		checkRole: string,
+		checkStart: number,
+		checkMs: number,
+		checkFailed: string,
+		backoff: CheckRetryBackoff,
+	): Promise<boolean> {
+		const originalLog = st.log;
+		const lines: string[] = [];
+		st = {
+			...st,
+			log: (line) => {
+				lines.push(line);
+			},
+		};
+		try {
+			let landed = false;
+			await st.store.transaction(async () => {
+				const current = await st.store.getTask(st.id);
+				if (
+					current === null ||
+					current.cancelledAt !== null ||
+					(current.state !== "running" && current.state !== "preparing") ||
+					// A queued user message overrides the requeue like a hold: the text
+					// must reach the agent through a normal turn, not a check rerun.
+					(current.pendingPrompt !== null &&
+						current.pendingBy !== "supervisor")
+				)
+					return;
+				const retries = (current.checkRetries ?? 0) + 1;
+				if (retries > CHECK_RETRY_BOUND) return;
+				landed = true;
+				const at = new Date(backoff.holdUntil)
+					.toISOString()
+					.slice(0, 16)
+					.replace("T", " ");
+				await st.log(
+					`- work check requeued (retry ${retries}/${CHECK_RETRY_BOUND}) until ${at} UTC: ${checkFailed}`,
+				);
+				await st.store.updateTask(st.id, {
+					stage: "in_progress",
+					state: "queued",
+					queuedAt: Date.now(),
+					holdUntil: backoff.holdUntil,
+					holdProvider: backoff.provider,
+					holdWindow: backoff.window,
+					holdRole: backoff.role,
+					holdSetAt: Date.now(),
+					// A usage requeue counts the card's consecutive usage holds, so the
+					// next probe wait grows (OTTR-880); a rate or missing-model requeue
+					// keeps the count.
+					holdAttempts:
+						backoff.provider !== null && !backoff.rate
+							? current.holdAttempts + 1
+							: current.holdAttempts,
+					needsReason: checkRetryNeedsReason(backoff, retries, checkFailed),
+					pendingPrompt: null,
+					pendingBy: null,
+					checkRetries: retries,
+					// The stored ready outcome the retry judges: stamped once per flow,
+					// never overwritten.
+					...(current.workCheckReport === null
+						? {
+								workCheckReport: readyReportText(
+									st.result.outcome,
+									st.result.finalText,
+								),
+							}
+						: {}),
+					workCheckLog: appendWorkCheckRun(priorLog, {
+						at: checkStart,
+						model: checkModel,
+						role: checkRole,
+						outcome: "error",
+						blockers: [],
+						notes: [],
+						durationMs: checkMs,
+						...warn,
+						error: checkFailed,
+					}),
+				});
+			});
+			return landed;
+		} finally {
+			for (const line of lines) await originalLog(line);
+		}
+	}
+
+	/** OTTR-1463: the requeued check's card reason: names the cause, the retry count,
+	 * and the rerun time. A user message still overrides the backoff ("Send a message
+	 * to run it now"). Board-generated text; the bound park's steer stays as before. */
+	function checkRetryNeedsReason(
+		backoff: CheckRetryBackoff,
+		retries: number,
+		checkFailed: string,
+	): string {
+		const at = new Date(backoff.holdUntil)
+			.toISOString()
+			.slice(0, 16)
+			.replace("T", " ");
+		const rerun = `The board re-runs the check itself (retry ${retries} of ${CHECK_RETRY_BOUND}) at ${at} UTC. Send a message to run it now, or cancel the card.`;
+		if (backoff.rate)
+			return `The check hit the provider's rate limit. ${rerun}`;
+		if (backoff.provider !== null)
+			return `The check hit the ${backoff.provider} usage limit. ${rerun}`;
+		return `The check run failed on its model: ${checkFailed} ${rerun}`;
+	}
+
 	/** A work check that failed twice (or hit a usage limit): park needs_you for a re-run, or
 	 * hold the card until the provider's reset. A final failure the board's validators
 	 * caused (format !== null) parks with the validator message and the attempt count
 	 * instead (OTTR-1265). No head stamp: the next ready at this head
 	 * must run the check again. */
 	async function parkFailedWorkCheck(
-		st: TurnSettle,
+		st: WorkCheckSettle,
 		priorLog: WorkCheckRun[],
 		warn: { warn?: string },
 		checkModel: string | null,
@@ -16178,6 +16555,9 @@ Do not push: the server pushes with its stored credentials.`;
 								holdAttempts: 0,
 							}
 						: patch),
+					// The flow ended: the requeue counter does not survive into a later
+					// one (OTTR-1463).
+					checkRetries: null,
 					workCheckLog: appendWorkCheckRun(priorLog, {
 						at: checkStart,
 						model: checkModel,
@@ -16198,7 +16578,7 @@ Do not push: the server pushes with its stored credentials.`;
 
 	/** The hold columns a settle that parked a hold writes: the parked hold's head to
 	 * approve, and the approval spend its landing implies. */
-	function holdParkColumns(st: TurnSettle): {
+	function holdParkColumns(st: WorkCheckSettle): {
 		holdHead: string | null;
 		updateMergeHead: string | null | undefined;
 		forkMergeHead: string | null | undefined;
@@ -16219,7 +16599,7 @@ Do not push: the server pushes with its stored credentials.`;
 	 * mergeHead, uncommitted files, worktree removal. Only the reason is recomputed: the
 	 * check filed (or logged) the findings above, so the reason comes from the live cards. */
 	async function writePostCheckState(
-		st: TurnSettle,
+		st: WorkCheckSettle,
 		next: Next,
 	): Promise<void> {
 		return await st.store.transaction(async () => {

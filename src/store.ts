@@ -221,7 +221,8 @@ const TASKS_DDL = `CREATE TABLE IF NOT EXISTS tasks (
   update_merge_approved INTEGER NOT NULL DEFAULT 0,
   revision INTEGER NOT NULL DEFAULT 1,
   insertion_ordinal INTEGER,
-  hold_kind TEXT
+  hold_kind TEXT,
+  check_retries INTEGER
 )`;
 /** The pr_review_runs table DDL, kept separate so the shape migration below reuses the exact shape. */
 const PR_REVIEW_RUNS_DDL = `CREATE TABLE IF NOT EXISTS pr_review_runs (
@@ -487,6 +488,7 @@ interface TaskRow {
 	resume_after: number | null;
 	resume_when_done: string | null;
 	hold_kind: string | null;
+	check_retries: number | null;
 	proposal_summary: string | null;
 	production_check: string | null;
 	production_check_state: string | null;
@@ -847,6 +849,7 @@ function toListedTask(
 		resumeAfter: r.resume_after,
 		resumeWhenDone: r.resume_when_done,
 		holdKind: r.hold_kind,
+		checkRetries: r.check_retries,
 		proposalSummary: parseProposalSummary(r.proposal_summary),
 		retroBatch: parseRetroBatch(r.retro_batch),
 		findingsCheckedAt: r.findings_checked_at,
@@ -1428,6 +1431,7 @@ const TASK_COLUMNS: Record<keyof TaskPatch, string> = {
 	resumeAfter: "resume_after",
 	resumeWhenDone: "resume_when_done",
 	holdKind: "hold_kind",
+	checkRetries: "check_retries",
 	proposalSummary: "proposal_summary",
 	retroBatch: "retro_batch",
 	findingsCheckedAt: "findings_checked_at",
@@ -2956,6 +2960,16 @@ export class ProjectStore {
 					cols,
 					"hold_kind",
 					"ALTER TABLE tasks ADD COLUMN hold_kind TEXT",
+				);
+				// OTTR-1463: requeued work-check reruns spent on the card's current check
+				// flow; null = no requeued check is pending. Nullable, ALTER-only after
+				// every rebuild like hold_kind above (the column lives in TASKS_DDL too, so
+				// a rebuild's refreshed cols list never re-runs the ALTER).
+				await ProjectStore.addColumn(
+					db,
+					cols,
+					"check_retries",
+					"ALTER TABLE tasks ADD COLUMN check_retries INTEGER",
 				);
 				await ProjectStore.addColumn(
 					db,

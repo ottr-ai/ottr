@@ -607,6 +607,23 @@ export function usageLimitResetMs(r: RunResult): number | null {
 	return Number.isFinite(ms) ? ms : null;
 }
 
+/** True when a work-check failure's text names an environmental cause the board can
+ * retry on its own: a provider usage limit (hitUsageLimit's forms), a rate limit
+ * (429 or rate-limit wording), or a check model the runner's model catalog does not
+ * list. Reads the run's own stderr and provider error only — never the agent's final
+ * message — so quoted prose cannot forge a cause. Shared with the check requeue in
+ * turn.ts (OTTR-1463). */
+export function environmentalCheckFailure(r: RunResult): boolean {
+	const text = `${r.stderrTail}\n${r.providerError ?? ""}`;
+	return (
+		hitUsageLimit(r) ||
+		/\b429\b|rate[-_ ]?limit/i.test(text) ||
+		/unknown model|no such model|not in the (?:model )?catalog|catalog (?:does not|did not) (?:list|name)|model catalog (?:does not|did not|without)/i.test(
+			text,
+		)
+	);
+}
+
 /** The inputs classify reads. */
 interface ClassifyInput {
 	kind: TurnKind;

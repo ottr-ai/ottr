@@ -35,6 +35,7 @@ import {
 	classify,
 	configOverlayPaths,
 	createRunSink,
+	environmentalCheckFailure,
 	findHttp400Rejection,
 	hitUsageLimit,
 	NO_DISCOVERY_CONFIG,
@@ -1200,6 +1201,66 @@ describe("hitUsageLimit", () => {
 				rateLimitWaitMs(result({ providerError: "retry-after-ms=5000" })),
 			).toBeNull();
 		});
+	});
+});
+
+describe("environmentalCheckFailure", () => {
+	test("matches the causes the check requeue retries: usage limit, rate limit, missing check model", () => {
+		expect(
+			environmentalCheckFailure(
+				result({
+					providerError:
+						"Codex error event: The usage limit has been reached (code=usage_limit_reached)",
+				}),
+			),
+		).toBe(true);
+		expect(
+			environmentalCheckFailure(
+				result({ stderrTail: "error: HTTP 429 Too Many Requests\n" }),
+			),
+		).toBe(true);
+		expect(
+			environmentalCheckFailure(
+				result({
+					stderrTail: "error: rate limit (429), retry in 2s\n",
+				}),
+			),
+		).toBe(true);
+		expect(
+			environmentalCheckFailure(
+				result({
+					stderrTail:
+						'error: model "openai-codex/gpt-5.5": unknown model openai-codex/gpt-5.5\n',
+				}),
+			),
+		).toBe(true);
+		expect(
+			environmentalCheckFailure(
+				result({
+					stderrTail:
+						"error: the configured model is not in the model catalog of this runner\n",
+				}),
+			),
+		).toBe(true);
+	});
+
+	test("leaves ordinary failures alone: crashes, empty verdicts, dropped connections", () => {
+		expect(
+			environmentalCheckFailure(
+				result({ stderrTail: "error: the provider dropped the connection\n" }),
+			),
+		).toBe(false);
+		expect(environmentalCheckFailure(result({ stderrTail: "boom\n" }))).toBe(
+			false,
+		);
+		expect(environmentalCheckFailure(result({}))).toBe(false);
+		// Quoted prose in a final message never decides the cause: the classifier
+		// reads stderr and the provider error only.
+		expect(
+			environmentalCheckFailure(
+				result({ finalText: "the check hit a usage limit today" }),
+			),
+		).toBe(false);
 	});
 });
 
