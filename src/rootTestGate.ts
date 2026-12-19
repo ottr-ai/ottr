@@ -30,6 +30,7 @@ export const ROOT_GATE_PROJECT = "ottr";
 /** The uid-fixture test files the gate runs in the VM's first job. */
 export const ROOT_GATE_FILES = [
 	"src/canaryTurn.test.ts",
+	"src/hostFaults.test.ts",
 	"src/mainCheckout.test.ts",
 	"src/mergeHome.test.ts",
 	"src/mergeTurnUid.security.test.ts",
@@ -52,6 +53,10 @@ export const ROOT_GATE_HEAVY_FILES = [
  *  still reaches the gate (the OTTR-1353 recovery fixture). */
 export const ROOT_GATE_FILTERED = [
 	{ file: "src/turn.test.ts", filter: "under a root runner" },
+	{
+		file: "src/runner.test.ts",
+		filter: "a second-uid local run writes only its layer copy",
+	},
 ] as const;
 
 /** Files whose root behavior the VM gate does not cover, with the reason the

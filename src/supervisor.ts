@@ -6,7 +6,12 @@ import { errmsg } from "./errmsg.ts";
 import { clean, hasCredentialShape } from "./forkAnalysis.ts";
 import { type GateSlotView, liveGateWaitRow } from "./gateSlot.ts";
 import { githubHost } from "./githubHost.ts";
-import { type HostFaultReport, TMP_USED_LIMIT } from "./hostFaults.ts";
+import {
+	type HostFaultReport,
+	LAYER_FAULT_CAP,
+	type LayerIntegrity,
+	TMP_USED_LIMIT,
+} from "./hostFaults.ts";
 import {
 	describeFinding,
 	type MainFinding,
@@ -231,6 +236,8 @@ export interface ServerHostChecks {
 	devNull: HostFaultReport["devNull"];
 	stuckSync: HostFaultReport["stuckSync"];
 	dangling: { links: DanglingLink[]; capped: boolean };
+	/** OTTR-1466: the live-layer integrity of the board home and the shared home. */
+	layers: LayerIntegrity[];
 }
 
 /** A live run entry the stale-turn pass acts on (OTTR-1261); url/runId route the probe
@@ -973,6 +980,53 @@ function tmpFindings(host: string, tmp: HostFaultReport["tmp"]): HostFinding[] {
 	return out;
 }
 
+/** One home's live-layer integrity as findings (OTTR-1466): one finding per fault
+ * entry, one per record error and per capped walk. */
+function layerFindings(host: string, layers: LayerIntegrity[]): HostFinding[] {
+	const action =
+		host === "server"
+			? 'restore the layer from its seed (docs/WORKERS.md, "Seed the board config")'
+			: "restore the layer from its seed";
+	const out: HostFinding[] = [];
+	for (const l of layers) {
+		if (l.layer === null) continue;
+		const layer = oneLine(l.layer, 400);
+		for (const f of l.faults) {
+			const path = oneLine(f.path, 400);
+			const what =
+				f.issue === "owner"
+					? `is owned by uid ${f.uid}, not the daemon uid`
+					: f.issue === "writable"
+						? `is group- or other-writable (mode ${(f.mode & 0o777).toString(8)})`
+						: "is on disk but absent from alate's installed record";
+			out.push({
+				key: `layer-integrity:${host}:${path}`,
+				host,
+				kind: "layer-integrity",
+				repaired: false,
+				text: `${host}: live layer ${layer} entry ${path} ${what}; ${action}`,
+			});
+		}
+		if (l.recordError !== null)
+			out.push({
+				key: `layer-integrity:${host}:record:${layer}`,
+				host,
+				kind: "layer-integrity",
+				repaired: false,
+				text: `${host}: the installed record of live layer ${layer} is unreadable or not a JSON object (${oneLine(l.recordError, 200)}); extra files stay unchecked; ${action}`,
+			});
+		if (l.capped)
+			out.push({
+				key: `layer-integrity:${host}:cap:${layer}`,
+				host,
+				kind: "layer-integrity",
+				repaired: false,
+				text: `${host}: the layer walk of live layer ${layer} stopped at its ${LAYER_FAULT_CAP}-fault cap, so later entries stay unchecked; ${action}`,
+			});
+	}
+	return out;
+}
+
 /** One worker's host-fault report as findings (OTTR-1366). */
 function workerFindings(r: HostFaultReport, url: string): HostFinding[] {
 	const host = oneLine(r.host) || urlHost(url);
@@ -990,6 +1044,7 @@ function workerFindings(r: HostFaultReport, url: string): HostFinding[] {
 		...leftoverFindings(host, r.leftovers),
 		...stuckSyncFindings(host, r.stuckSync),
 		...devNullFindings(host, r.devNull),
+		...layerFindings(host, r.layers),
 	);
 	return out;
 }
@@ -999,6 +1054,7 @@ function serverFindings(c: ServerHostChecks): HostFinding[] {
 	const out = [
 		...devNullFindings("server", c.devNull),
 		...stuckSyncFindings("server", c.stuckSync),
+		...layerFindings("server", c.layers),
 	];
 	for (const l of c.dangling.links) {
 		const path = oneLine(l.path, 400);

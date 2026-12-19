@@ -69,7 +69,7 @@ import { formatBytes } from "./tmpsweep.ts";
 import { CARD_ENV_NOTE_NAME } from "./tokens.ts";
 import { toolsListPath } from "./tools.ts";
 import { projectTrustedLists } from "./trustedLists.ts";
-import { STORE_MOUNT_BLOCKED } from "./turnUid.ts";
+import { copyAgentLayer, STORE_MOUNT_BLOCKED } from "./turnUid.ts";
 import type {
 	AskQuestion,
 	GitFacts,
@@ -2415,6 +2415,20 @@ export function appendGitPins(env: Record<string, string | undefined>): void {
 	env.GIT_CONFIG_COUNT = String(at + GIT_GC_PINS.length);
 }
 
+/**
+ * The HOME a local board-side run uses for the pinned layer
+ * (docs/specs/turn-layer-integrity.md): a private per-run copy inside the
+ * run's scratch, so a run-side write into ~/.agents or a skill install never
+ * changes the live layer. Null: no pin, the caller keeps the flat home.
+ */
+export function localRunLayerHome(
+	layerDir: string | null,
+	scratch: string,
+): string | null {
+	if (layerDir === null) return null;
+	return copyAgentLayer(layerDir, join(scratch, "layer-home"));
+}
+
 /** The local dispatch: omp spawns on this host and streams its events into the sink. */
 function startLocalRun(s: RunStart): RunHandle {
 	const {
@@ -2448,7 +2462,33 @@ function startLocalRun(s: RunStart): RunHandle {
 		for (const key of Object.keys(base))
 			if (/^(GH_|GITHUB_)/.test(key) && key !== "GH_CONFIG_DIR")
 				delete base[key];
-	if (s.localMerge === null && layerEnv !== null) Object.assign(base, layerEnv);
+	// The run's private scratch: TMPDIR points into a per-run dir, so the card's
+	// temp (pip and bun caches, tool temp) dies with the run instead of aging out
+	// a day later. OTTR_TMP_ROOT names the host temp root for files that must stay
+	// host-global under the redirected TMPDIR — the mutation lock reads it
+	// (scripts/stryker-base.mjs), and this process's own tmpdir() is that root.
+	const scratch =
+		s.localMerge?.scratch ?? mkdtempSync(join(tmpdir(), "ottr-run-"));
+	base.TMPDIR = scratch;
+	if (s.localMerge === null) base.OTTR_TMP_ROOT = tmpdir();
+	// OTTR-1466: the pinned layer moves to a private per-run copy inside the
+	// scratch, so a run-side write into ~/.agents or a skill install lands in
+	// the copy, never in the live layer (docs/specs/turn-layer-integrity.md).
+	// A copy failure fails the run before the spawn and removes the scratch.
+	let runLayerHome: string | null = null;
+	if (s.localMerge === null && layerEnv !== null) {
+		try {
+			runLayerHome = localRunLayerHome(s.layerDir, scratch);
+		} catch (err) {
+			rmSync(scratch, { recursive: true, force: true });
+			throw err;
+		}
+		if (runLayerHome !== null)
+			Object.assign(base, layerEnv, {
+				HOME: runLayerHome,
+				PI_CODING_AGENT_DIR: join(runLayerHome, ".omp", "agent"),
+			});
+	}
 	Object.assign(base, identityEnv);
 	// OTTR-1211: the per-project cache (every card of the project shares it, two
 	// projects never do), on the server's own cache root — a worker-less server runs
@@ -2462,15 +2502,6 @@ function startLocalRun(s: RunStart): RunHandle {
 				)
 			: null;
 	if (serverCache !== null) Object.assign(base, serverCache.cacheEnv);
-	// OTTR-1211: the run's private scratch: TMPDIR points into a per-run dir, so the
-	// card's temp (pip and bun caches, tool temp) dies with the run instead of aging
-	// out a day later. OTTR_TMP_ROOT names the host temp root for files that must stay
-	// host-global under the redirected TMPDIR — the mutation lock reads it
-	// (scripts/stryker-base.mjs), and this process's own tmpdir() is that root.
-	const scratch =
-		s.localMerge?.scratch ?? mkdtempSync(join(tmpdir(), "ottr-run-"));
-	base.TMPDIR = scratch;
-	if (s.localMerge === null) base.OTTR_TMP_ROOT = tmpdir();
 	appendGitPins(base);
 	// OTTR-990: the run cwd is a worker-writable worktree, and omp imports its project
 	// custom tools (`.omp/tools`, plugins, foreign `.claude`/`.codex` tool dirs) into

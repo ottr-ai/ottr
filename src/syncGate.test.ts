@@ -12,6 +12,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,6 +20,7 @@ import { dirname, join } from "node:path";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import {
 	appendSyncGateRun,
+	assertFlatGateHome,
 	checkCleanWorktree,
 	GATE_OUTPUT_CAP,
 	runSyncGate,
@@ -197,6 +199,24 @@ function seedProbe(dir: string): void {
 			`  console.log("probe sha256 projects/ottr/AGENTS.md absent");`,
 			`}`,
 			`console.log("probe done");`,
+			"",
+		].join("\n"),
+	);
+}
+
+/** A stub sync.mjs that installs into its HOME: it makes `$HOME/.agents` and
+ *  writes a marker file there, so a gate run that reaches the child is visible
+ *  in the target home's directory tree. */
+function seedInstallProbe(dir: string): void {
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(
+		join(dir, "sync.mjs"),
+		[
+			`import { mkdirSync, writeFileSync } from "node:fs";`,
+			`import { join } from "node:path";`,
+			`mkdirSync(join(process.env.HOME, ".agents"), { recursive: true });`,
+			`writeFileSync(join(process.env.HOME, ".agents", "installed-by-gate"), "x");`,
+			`console.log("installed");`,
 			"",
 		].join("\n"),
 	);
@@ -567,6 +587,53 @@ describe("runSyncGate", () => {
 		expect(record.truncated).toBe(true);
 		expect(record.output.length).toBe(GATE_OUTPUT_CAP);
 		expect(record.output).not.toContain("tail");
+	});
+});
+
+/** The gate home guard (OTTR-1466): a gate installs with the server's own
+ *  rights, so a home that resolves inside an agent layers tree must refuse
+ *  before the gate reaches any child, and the layer fixture must stay empty. */
+describe("gate home guard (OTTR-1466)", () => {
+	test("a layer-resolved home refuses before any child runs", async () => {
+		const root = freshDir("gaterefuse");
+		const wt = join(root, "wt");
+		mkdirSync(wt, { recursive: true });
+		const base = seedWorktree(wt);
+		const alateDir = join(root, "alate");
+		seedInstallProbe(alateDir);
+		const layer = join(root, ".alate/layers/x-1");
+		mkdirSync(layer, { recursive: true });
+		const record = await runSyncGate(
+			targetFor({ root, worktree: wt, base, alateDir, home: layer }),
+		);
+		expect(record.code).toBeNull();
+		expect(record.error).toContain("flat home");
+		expect(record.error).toContain("OTTR-1466");
+		expect(record.output).toBe("");
+		expect(record.files).toEqual([]);
+		expect(existsSync(join(layer, ".agents"))).toBe(false);
+	});
+
+	test("a home that resolves through a symlinked .alate component refuses", () => {
+		const root = freshDir("linkrefuse");
+		const layer = join(root, "real/.alate/layers/x-1");
+		mkdirSync(layer, { recursive: true });
+		symlinkSync(layer, join(root, "alias"));
+		let message = "";
+		try {
+			assertFlatGateHome(join(root, "alias"));
+		} catch (err) {
+			message = err instanceof Error ? err.message : String(err);
+		}
+		expect(message).toContain("flat home");
+		expect(message).toContain(join(root, "alias"));
+	});
+
+	test("a flat home passes and a missing home stays tolerated", () => {
+		const root = freshDir("flatrefuse");
+		mkdirSync(join(root, "home"), { recursive: true });
+		expect(() => assertFlatGateHome(join(root, "home"))).not.toThrow();
+		expect(() => assertFlatGateHome(join(root, "absent"))).not.toThrow();
 	});
 });
 

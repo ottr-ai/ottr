@@ -1964,8 +1964,20 @@ The private agent directory keeps its shared `agent.db` link.
 
 When the flat home has one of `.gitconfig`, `.config/git`, `.config/gh`, `.ssh`,
 `.claude`, `.npm`, `.bun`, `.local`, the layer links it too; a missing one stays missing,
-as today. Everything else in the layer is layer content: a turn may write new files into
-its own layer home, and they die with the layer at clean-up.
+as today. Everything else in the layer is layer content.
+
+The live layers of both homes are read-only for every turn and gate
+(OTTR-1466, docs/specs/turn-layer-integrity.md). A worker turn writes into its
+per-project copy (`ensureLayerCopy`). A local board-side run copies its pinned
+layer into a private per-run directory in its scratch, and the run settle
+removes the copy with the scratch. The agent-data gate home guard refuses a
+gate whose home resolves inside an agent layer: a gate installs only into a
+flat home. The supervisor's layer-integrity host fault reports live-layer
+entries the daemon uid does not own, entries that are group- or
+other-writable, and `.agents` entries absent from the layer's installed
+record. The second-uid local-copy test proves a local run writes only its
+copy while the live layer stays byte-identical. The gate-guard refusal test
+proves a layer-resolved gate home refuses before any child spawns.
 
 Every omp process the board spawns pins at start: worker and server turns, and the
 auxiliary spawns (`omp login`, `omp models`, `omp usage`, the fork-analysis gateway).

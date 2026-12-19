@@ -51,7 +51,11 @@ import {
 	scrubProcEnviron,
 	takeHostedConfig,
 } from "./hosted.ts";
-import { fetchHostFaults, stuckSyncProcesses } from "./hostFaults.ts";
+import {
+	checkLayerIntegrity,
+	fetchHostFaults,
+	stuckSyncProcesses,
+} from "./hostFaults.ts";
 import {
 	type LlmGateway,
 	startLlmGateway,
@@ -1261,6 +1265,8 @@ async function applyStaleFix(
 // Supervisor: retries locked-worktree removal after done/cancel and watches CI for merge pushes.
 // Created before createApp: the hosted GitHub-event route kicks its tick through the bound
 // ciWatchTick dep (docs/specs/hosted-mode.md section 8).
+// OTTR-1466: the uid the layer-integrity checks compare layer entries against.
+const daemonUid = process.geteuid?.() ?? 0;
 const supervisor = createSupervisor(
 	projects,
 	{
@@ -1336,6 +1342,11 @@ const supervisor = createSupervisor(
 			devNull: devNullGuard.check(),
 			stuckSync: stuckSyncProcesses(),
 			dangling: danglingBoardLinks(boardOmpHome()),
+			// OTTR-1466: the live layers of the board home and the shared home.
+			layers: [
+				checkLayerIntegrity(boardOmpHome(), daemonUid),
+				checkLayerIntegrity(homedir(), daemonUid),
+			],
 		}),
 	},
 	workerTarget,

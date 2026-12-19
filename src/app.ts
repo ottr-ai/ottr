@@ -450,6 +450,7 @@ import {
 import { prFeedbackReason } from "./supervisor.ts";
 import {
 	appendSyncGateRun,
+	assertFlatGateHome,
 	parseSyncGateChoice,
 	runSyncGateQueued,
 	SYNC_GATE_PROJECT,
@@ -16190,6 +16191,12 @@ export async function createApp(deps: AppDeps) {
 			// home (compose: /root on the shared worker home volume).
 			home: process.env.HOME ?? "",
 		};
+		// A layer-resolved server home refuses before the gate queues (OTTR-1466).
+		try {
+			assertFlatGateHome(common.home);
+		} catch (err) {
+			return json({ error: errmsg(err) }, 500);
+		}
 		const run = await runSyncGateQueued(
 			choice.gate === "sync-projects"
 				? {

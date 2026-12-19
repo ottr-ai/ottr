@@ -1861,6 +1861,7 @@ export interface HostFault {
 		| "stuck-sync"
 		| "devnull"
 		| "dangling-link"
+		| "layer-integrity"
 		| "limits-off"
 		| "check-failed";
 	/** One line: the fault, its cause, and the repair or the operator action. */

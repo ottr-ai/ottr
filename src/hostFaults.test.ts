@@ -1,6 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
 import {
+	chmodSync,
+	chownSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
@@ -8,15 +10,17 @@ import {
 	readFileSync,
 	rmSync,
 	type Stats,
+	symlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createDevNullGuard, DEV_NULL_RDEV } from "./devNullGuard.ts";
 import {
 	type CollectHostFaultsOpts,
+	checkLayerIntegrity,
 	collectHostFaults,
 	fetchHostFaults,
 	type HostFaultReport,
@@ -518,6 +522,7 @@ const VALID: HostFaultReport = {
 	],
 	stuckSync: [{ pid: 7, ageS: 660, command: "sync", mounts: ["/mnt/x"] }],
 	devNull: { broken: false, repaired: false, notice: null },
+	layers: [],
 };
 
 describe("isHostFaultReport", () => {
@@ -537,6 +542,31 @@ describe("isHostFaultReport", () => {
 				...VALID,
 				stuckSync: [{ ...VALID.stuckSync[0], mounts: [1] }],
 			}),
+		).toBe(false);
+		const layer = {
+			home: "/h",
+			layer: null,
+			faults: [],
+			capped: false,
+			recordError: null,
+		};
+		expect(isHostFaultReport({ ...VALID, layers: [layer] })).toBe(true);
+		expect(
+			isHostFaultReport({ ...VALID, layers: [{ ...layer, home: 3 }] }),
+		).toBe(false);
+		expect(
+			isHostFaultReport({
+				...VALID,
+				layers: [
+					{
+						...layer,
+						faults: [{ path: "/p", uid: 0, mode: 0o644, issue: "weird" }],
+					},
+				],
+			}),
+		).toBe(false);
+		expect(
+			isHostFaultReport({ ...VALID, layers: [{ ...layer, capped: "no" }] }),
 		).toBe(false);
 	});
 });
@@ -581,5 +611,148 @@ describe("fetchHostFaults", () => {
 			"responded 500: boom",
 		);
 		expect(seen.at(-1)?.token).toBeNull();
+	});
+});
+
+// OTTR-1466: the supervisor's live-layer integrity check
+// (docs/specs/turn-layer-integrity.md, section "Supervisor checks the live layers").
+describe("live layer integrity", () => {
+	const uid = process.geteuid?.() ?? 0;
+	// The owner fault needs a real second uid to chown to, so only a root runner
+	// has it (the canaryTurn pattern); the rest of the checks run unprivileged.
+	const rootTest = uid === 0 ? test : test.skip;
+	/** A fixture live layer: `<home>/.alate/layers/<id>` with `.agents` content
+	 * and a valid installed record; `<home>/.alate/current` points at it. The
+	 * record keys are the file paths with the first component's dot stripped. */
+	const layerFixture = (
+		files: Record<string, string>,
+	): {
+		home: string;
+		layer: string;
+	} => {
+		const home = tempDir("hf-home-");
+		const layer = join(home, ".alate", "layers", "e0cc40d6c430-1");
+		const record: Record<string, string> = {};
+		for (const [rel, body] of Object.entries(files)) {
+			mkdirSync(dirname(join(layer, rel)), { recursive: true, mode: 0o755 });
+			writeFileSync(join(layer, rel), body, { mode: 0o644 });
+			record[rel.replace(/^\./, "")] = "0".repeat(64);
+		}
+		mkdirSync(join(layer, ".alate"), { recursive: true, mode: 0o755 });
+		writeFileSync(
+			join(layer, ".alate", "installed.json"),
+			JSON.stringify(record),
+			{ mode: 0o644 },
+		);
+		symlinkSync(layer, join(home, ".alate", "current"));
+		return { home, layer };
+	};
+
+	test("a home with no live layer reports no findings", () => {
+		const home = tempDir("hf-home-");
+		expect(checkLayerIntegrity(home, uid)).toEqual({
+			home,
+			layer: null,
+			faults: [],
+			capped: false,
+			recordError: null,
+		});
+	});
+
+	test("a daemon-owned layer whose record covers .agents catches nothing", () => {
+		const { home, layer } = layerFixture({
+			".agents/skills/x/SKILL.md": "---\nname: x\n",
+			".agents/skills/x/body.md": "hello",
+		});
+		expect(checkLayerIntegrity(home, uid)).toEqual({
+			home,
+			layer,
+			faults: [],
+			capped: false,
+			recordError: null,
+		});
+	});
+
+	test("a group-writable entry is a writable fault", () => {
+		const { home, layer } = layerFixture({ ".agents/skills/x/SKILL.md": "x" });
+		const file = join(layer, ".agents", "skills", "x", "SKILL.md");
+		chmodSync(file, 0o664);
+		const out = checkLayerIntegrity(home, uid);
+		expect(out.faults.map((f) => [f.issue, f.path, f.uid])).toEqual([
+			["writable", file, uid],
+		]);
+		expect(out.faults[0]!.mode & 0o777).toBe(0o664);
+		expect(out.capped).toBe(false);
+		expect(out.recordError).toBeNull();
+	});
+
+	test("files under .agents absent from the record are extra faults", () => {
+		const { home, layer } = layerFixture({ ".agents/skills/x/SKILL.md": "x" });
+		const planted = join(layer, ".agents", "skills", "planted.md");
+		writeFileSync(planted, "x", { mode: 0o644 });
+		const out = checkLayerIntegrity(home, uid);
+		expect(out.faults.map((f) => [f.issue, f.path])).toEqual([
+			["extra", planted],
+		]);
+	});
+
+	test("a record that exists but is not an object is a recordError and skips the extras check", () => {
+		const { home, layer } = layerFixture({ ".agents/skills/x/SKILL.md": "x" });
+		writeFileSync(join(layer, ".agents", "skills", "planted.md"), "x", {
+			mode: 0o644,
+		});
+		writeFileSync(join(layer, ".alate", "installed.json"), "[]", {
+			mode: 0o644,
+		});
+		const out = checkLayerIntegrity(home, uid);
+		expect(out.faults).toEqual([]);
+		expect(out.recordError).not.toBeNull();
+	});
+
+	test("the fault cap stops the walk and reports the cap", () => {
+		const { home, layer } = layerFixture({ ".agents/keep.md": "x" });
+		for (let i = 0; i < 60; i++)
+			writeFileSync(join(layer, ".agents", `planted-${i}.md`), "x", {
+				mode: 0o644,
+			});
+		const out = checkLayerIntegrity(home, uid);
+		expect(out.faults).toHaveLength(50);
+		expect(out.capped).toBe(true);
+	});
+
+	test("an entry outside daemonUid is an owner fault", () => {
+		const { home, layer } = layerFixture({ ".agents/skills/x/SKILL.md": "x" });
+		const file = join(layer, ".agents", "skills", "x", "SKILL.md");
+		// A foreign daemonUid makes every entry an owner fault, the SKILL.md among them.
+		const out = checkLayerIntegrity(home, uid + 1);
+		expect(out.faults.map((f) => [f.issue, f.path, f.uid])).toContainEqual([
+			"owner",
+			file,
+			uid,
+		]);
+		expect(out.faults.every((f) => f.issue === "owner")).toBe(true);
+	});
+
+	rootTest(
+		"an entry owned by another uid is an owner fault [requires uid 0]",
+		() => {
+			const { home, layer } = layerFixture({
+				".agents/skills/x/SKILL.md": "x",
+			});
+			const file = join(layer, ".agents", "skills", "x", "SKILL.md");
+			chownSync(file, 1, process.getgid?.() ?? 0);
+			const out = checkLayerIntegrity(home, uid);
+			expect(out.faults.map((f) => [f.issue, f.path, f.uid])).toEqual([
+				["owner", file, 1],
+			]);
+		},
+	);
+
+	test("collectHostFaults carries the layer check of the worker's home", async () => {
+		const { home, layer } = layerFixture({ ".agents/skills/x/SKILL.md": "x" });
+		const report = await collectHostFaults(baseOpts({ layerHomes: [home] }));
+		expect(report.layers).toEqual([
+			{ home, layer, faults: [], capped: false, recordError: null },
+		]);
 	});
 });

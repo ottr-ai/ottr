@@ -82,8 +82,11 @@ the pin skips it instead of looping the link back onto itself. A parent link
 to any other target still fails the pin closed (OTTR-1016). A failed prepare
 carries its error message in the pin result. The log line prints the message.
 
-Everything else in the layer is layer content: a turn may write new files into
-its own layer home (they die with the layer at clean-up).
+Everything else in the layer is layer content, and it is read-only for every
+turn-side process: a worker turn writes into its per-project copy
+(`ensureLayerCopy`), a local board-side run writes into its private per-run
+copy (OTTR-1466, docs/specs/turn-layer-integrity.md), and only alate writes a
+live layer.
 
 ### Memory backend: not part of the layer
 

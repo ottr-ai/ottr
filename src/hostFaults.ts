@@ -1,7 +1,8 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { hostname, uptime } from "node:os";
-import { join } from "node:path";
+import { lstatSync, readdirSync, readFileSync, type Stats } from "node:fs";
+import { homedir, hostname, uptime } from "node:os";
+import { join, relative, sep } from "node:path";
 import { type DevNullResult, devNullGuard } from "./devNullGuard.ts";
+import { resolveAgentLayer } from "./layers.ts";
 import { redirectProxyHint } from "./proxyHint.ts";
 import { killCgroup as killRunCgroup } from "./runLimits.ts";
 import {
@@ -41,7 +42,29 @@ export interface HostFaultReport {
 	}[];
 	stuckSync: { pid: number; ageS: number; command: string; mounts: string[] }[];
 	devNull: { broken: boolean; repaired: boolean; notice: string | null };
+	/** OTTR-1466: the live-layer integrity of the homes this process checks. */
+	layers: LayerIntegrity[];
 }
+
+/** One bad entry of a live agent layer (OTTR-1466, docs/specs/turn-layer-integrity.md). */
+export interface LayerEntryFault {
+	path: string;
+	uid: number;
+	mode: number;
+	issue: "owner" | "writable" | "extra";
+}
+
+/** The integrity of one home's live layer; `layer` is null when the home pins none. */
+export interface LayerIntegrity {
+	home: string;
+	layer: string | null;
+	faults: LayerEntryFault[];
+	capped: boolean;
+	recordError: string | null;
+}
+
+/** OTTR-1466: the layer walk stops here, so a planted tree cannot hang a tick. */
+export const LAYER_FAULT_CAP = 50;
 
 type Leftover = HostFaultReport["leftovers"][number];
 
@@ -178,6 +201,9 @@ export interface CollectHostFaultsOpts {
 	now?: number;
 	mountinfoPath?: string;
 	host?: string;
+	/** OTTR-1466: homes whose live layer the check walks; the worker's own home
+	 * (homedir()) when unset. */
+	layerHomes?: readonly string[];
 }
 
 function usedRatio(s: TmpDiskSpace): number {
@@ -226,6 +252,114 @@ function leftoverCgroups(opts: CollectHostFaultsOpts): string[] {
 		.filter((dir) => !opts.liveCgroups.has(dir));
 }
 
+/** Depth-first lstat walk: symlinks are entries, never followed; an unreadable
+ * entry is skipped, never a throw. `visit` returns true to descend. */
+function walkLayer(
+	dir: string,
+	visit: (path: string, st: Stats) => boolean,
+): void {
+	let names: string[];
+	try {
+		names = readdirSync(dir);
+	} catch {
+		return;
+	}
+	for (const name of names) {
+		const path = join(dir, name);
+		let st: Stats;
+		try {
+			st = lstatSync(path);
+		} catch {
+			continue;
+		}
+		if (visit(path, st) && st.isDirectory()) walkLayer(path, visit);
+	}
+}
+
+/** alate's installed-record read: a null record with a null error means the layer
+ * carries no record (normal); a null record with an error means it exists but is
+ * unreadable or not a JSON object. Values are alate-internal (sha256 strings the
+ * ottr side never checks). */
+function readInstalledRecord(layer: string): {
+	record: Record<string, unknown> | null;
+	error: string | null;
+} {
+	let raw: string;
+	try {
+		raw = readFileSync(join(layer, ".alate", "installed.json"), "utf8");
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT")
+			return { record: null, error: null };
+		return {
+			record: null,
+			error: err instanceof Error ? err.message : String(err),
+		};
+	}
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		return isObj(parsed)
+			? { record: parsed, error: null }
+			: { record: null, error: "not a JSON object" };
+	} catch (err) {
+		return {
+			record: null,
+			error: err instanceof Error ? err.message : String(err),
+		};
+	}
+}
+
+/** OTTR-1466 (docs/specs/turn-layer-integrity.md): the integrity of `home`'s live
+ * layer. Every entry below it must be owned by `daemonUid` and must not be group-
+ * or other-writable; when the layer carries alate's installed record, every file
+ * under `.agents` must appear in it. Reads are best-effort; findings cap at
+ * LAYER_FAULT_CAP. */
+export function checkLayerIntegrity(
+	home: string,
+	daemonUid: number,
+): LayerIntegrity {
+	const layer = resolveAgentLayer(home);
+	if (layer === null)
+		return { home, layer: null, faults: [], capped: false, recordError: null };
+	const out: LayerIntegrity = {
+		home,
+		layer: layer.dir,
+		faults: [],
+		capped: false,
+		recordError: null,
+	};
+	const add = (fault: LayerEntryFault): void => {
+		if (out.faults.length >= LAYER_FAULT_CAP) {
+			out.capped = true;
+			return;
+		}
+		out.faults.push(fault);
+	};
+	walkLayer(layer.dir, (path, st) => {
+		if (st.uid !== daemonUid)
+			add({ path, uid: st.uid, mode: st.mode, issue: "owner" });
+		if ((st.mode & 0o022) !== 0)
+			add({ path, uid: st.uid, mode: st.mode, issue: "writable" });
+		return !out.capped;
+	});
+	const { record, error } = readInstalledRecord(layer.dir);
+	out.recordError = error;
+	// No record (normal), an unreadable one, or a capped walk: skip the extras check.
+	if (record === null || out.capped) return out;
+	// The record keys relative to the layer with the first component's leading dot
+	// stripped: "agents/skills/x" on disk is ".agents/skills/x".
+	const recordKey = (path: string): string =>
+		relative(layer.dir, path)
+			.split(sep)
+			.map((part, i) => (i === 0 ? part.replace(/^\./, "") : part))
+			.join("/");
+	walkLayer(join(layer.dir, ".agents"), (path, st) => {
+		if (st.isFile() && !(recordKey(path) in record))
+			add({ path, uid: st.uid, mode: st.mode, issue: "extra" });
+		return !out.capped;
+	});
+	return out;
+}
+
 /** Runs every host-fault check and its safe repair once. */
 export async function collectHostFaults(
 	opts: CollectHostFaultsOpts,
@@ -261,6 +395,11 @@ export async function collectHostFaults(
 		now: opts.now,
 	});
 	const d = (opts.devNull ?? devNullGuard).check();
+	// OTTR-1466: the daemon's own home, so the worker's report carries the check
+	// for the home whose layer its local runs would share.
+	const layers = (opts.layerHomes ?? [homedir()]).map((home) =>
+		checkLayerIntegrity(home, process.geteuid?.() ?? 0),
+	);
 	return {
 		host: opts.host ?? hostname(),
 		runLimits: {
@@ -271,6 +410,7 @@ export async function collectHostFaults(
 		leftovers,
 		stuckSync,
 		devNull: { broken: d.broken, repaired: d.repaired, notice: d.notice },
+		layers,
 	};
 }
 
@@ -319,6 +459,25 @@ function isStuckSync(v: unknown): boolean {
 	);
 }
 
+function isLayerIntegrity(v: unknown): boolean {
+	return (
+		isObj(v) &&
+		typeof v.home === "string" &&
+		isStrOrNull(v.layer) &&
+		Array.isArray(v.faults) &&
+		v.faults.every(
+			(f) =>
+				isObj(f) &&
+				typeof f.path === "string" &&
+				isNum(f.uid) &&
+				isNum(f.mode) &&
+				(f.issue === "owner" || f.issue === "writable" || f.issue === "extra"),
+		) &&
+		typeof v.capped === "boolean" &&
+		isStrOrNull(v.recordError)
+	);
+}
+
 /** Shape check of an untrusted /hostfaults answer. */
 export function isHostFaultReport(v: unknown): v is HostFaultReport {
 	if (!isObj(v) || typeof v.host !== "string") return false;
@@ -335,7 +494,9 @@ export function isHostFaultReport(v: unknown): v is HostFaultReport {
 		isObj(devNull) &&
 		typeof devNull.broken === "boolean" &&
 		typeof devNull.repaired === "boolean" &&
-		isStrOrNull(devNull.notice)
+		isStrOrNull(devNull.notice) &&
+		Array.isArray(v.layers) &&
+		v.layers.every(isLayerIntegrity)
 	);
 }
 

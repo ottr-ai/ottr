@@ -1,9 +1,10 @@
 import { afterAll, describe, expect, mock, test } from "bun:test";
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -38,6 +39,7 @@ import {
 	environmentalCheckFailure,
 	findHttp400Rejection,
 	hitUsageLimit,
+	localRunLayerHome,
 	NO_DISCOVERY_CONFIG,
 	NO_FETCH_CONFIG,
 	newEventState,
@@ -8162,4 +8164,167 @@ describe("startRun local dispatch carries the gc pins", () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+});
+
+// OTTR-1466 (docs/specs/turn-layer-integrity.md): a local board-side run gets a
+// private per-run copy of its pinned layer, so a run-side write into ~/.agents
+// or a skill install never changes the live layer.
+describe("local runs pin a private layer copy", () => {
+	const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+	const rootTest = isRoot ? test : test.skip;
+
+	function baseOpts(dir: string, logPath: string) {
+		return {
+			cwd: dir,
+			prompt: "do it",
+			sessionDir: join(dir, "sessions"),
+			extensionPath: join(dir, "ext.ts"),
+			resumeId: null,
+			logPath,
+			dataRoot: dir,
+		};
+	}
+
+	/** One installed layer fixture: content, a shared-state link, the record. */
+	function layerFixture(board: string): string {
+		const layer = join(board, ".alate", "layers", "e0cc40d6c430-1");
+		mkdirSync(join(layer, ".agents", "skills", "keep"), { recursive: true });
+		writeFileSync(
+			join(layer, ".agents", "skills", "keep", "SKILL.md"),
+			"# k\n",
+		);
+		mkdirSync(join(layer, ".omp", "agent"), { recursive: true });
+		writeFileSync(join(layer, ".omp", "agent", "config.yml"), "{}\n");
+		symlinkSync(join(board, ".cache"), join(layer, ".cache"));
+		mkdirSync(join(layer, ".alate"), { recursive: true });
+		writeFileSync(join(layer, ".alate", "installed.json"), "{}\n");
+		mkdirSync(join(board, ".cache"), { recursive: true });
+		symlinkSync("layers/e0cc40d6c430-1", join(board, ".alate", "current"));
+		return layer;
+	}
+
+	test("the spawned local env's HOME is a private copy, never the live layer", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "ottr-layercopy-"));
+		const board = join(dir, "board-home");
+		mkdirSync(board, { recursive: true });
+		const layer = layerFixture(board);
+		const saved = process.env.OTTR_BOARD_OMP_HOME;
+		process.env.OTTR_BOARD_OMP_HOME = board;
+		try {
+			const captured: Array<Record<string, string | undefined>> = [];
+			const fake = new FakeOmp(4243);
+			const launcher: RunLauncher = (_c, _a, options) => {
+				captured.push(
+					(options.env ?? {}) as Record<string, string | undefined>,
+				);
+				queueMicrotask(() => fake.emit("close", 0));
+				return fake as unknown as ChildProcess;
+			};
+			await startRun({ ...baseOpts(dir, join(dir, "run.log")), launcher });
+			const env = captured[0];
+			expect(env).toBeDefined();
+			// The live layer directory itself is never handed out.
+			expect(env?.HOME).not.toBe(layer);
+			// The run home is the private per-run copy inside the run scratch.
+			expect(env?.HOME).toContain("layer-home");
+			expect(dirname(env?.HOME ?? "")).toContain("ottr-run-");
+			expect(env?.PI_CODING_AGENT_DIR).toBe(
+				join(env?.HOME ?? "", ".omp", "agent"),
+			);
+			// The copy carries the layer content and keeps links as links.
+			expect(
+				existsSync(
+					join(env?.HOME ?? "", ".agents", "skills", "keep", "SKILL.md"),
+				),
+			).toBe(true);
+			expect(
+				existsSync(join(env?.HOME ?? "", ".omp", "agent", "config.yml")),
+			).toBe(true);
+			expect(lstatSync(join(env?.HOME ?? "", ".cache")).isSymbolicLink()).toBe(
+				true,
+			);
+			// The copy is closed to its owner (0700), like the worker copies.
+			expect(statSync(env?.HOME ?? "").mode & 0o077).toBe(0);
+			// A run-side write lands in the copy; the live layer stays unchanged.
+			mkdirSync(join(env?.HOME ?? "", ".agents", "skills", "planted"), {
+				recursive: true,
+			});
+			expect(existsSync(join(layer, ".agents", "skills", "planted"))).toBe(
+				false,
+			);
+		} finally {
+			if (saved === undefined) delete process.env.OTTR_BOARD_OMP_HOME;
+			else process.env.OTTR_BOARD_OMP_HOME = saved;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("an unpinned board home keeps the flat home", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "ottr-layercopy-flat-"));
+		const board = join(dir, "board-home");
+		mkdirSync(board, { recursive: true });
+		const saved = process.env.OTTR_BOARD_OMP_HOME;
+		process.env.OTTR_BOARD_OMP_HOME = board;
+		try {
+			const captured: Array<Record<string, string | undefined>> = [];
+			const fake = new FakeOmp(4244);
+			const launcher: RunLauncher = (_c, _a, options) => {
+				captured.push(
+					(options.env ?? {}) as Record<string, string | undefined>,
+				);
+				queueMicrotask(() => fake.emit("close", 0));
+				return fake as unknown as ChildProcess;
+			};
+			await startRun({ ...baseOpts(dir, join(dir, "run.log")), launcher });
+			const env = captured[0];
+			expect(env?.HOME).toBe(board);
+		} finally {
+			if (saved === undefined) delete process.env.OTTR_BOARD_OMP_HOME;
+			else process.env.OTTR_BOARD_OMP_HOME = saved;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	// The incident's writer was a second-uid run: the dropped child must be able
+	// to write its ~/.agents only in the copy. Root chowns the fixture to the
+	// second uid and drops the child (the release tests' uid 65534 pattern).
+	rootTest(
+		"a second-uid local run writes only its layer copy [requires uid 0]",
+		() => {
+			const uid = 65534;
+			const dir = mkdtempSync(join("/tmp", "ottr-layercopy-uid-"));
+			const board = join(dir, "board-home");
+			mkdirSync(board, { recursive: true });
+			const scratch = mkdtempSync(join("/tmp", "ottr-run-"));
+			try {
+				execFileSync("chown", ["-R", "root:root", board]);
+				const layer = layerFixture(board);
+				const home = localRunLayerHome(layer, scratch);
+				expect(home).not.toBe(layer);
+				execFileSync("chown", ["-R", `${uid}:${uid}`, home!]);
+				const script = [
+					"const fs = require('fs');",
+					"fs.mkdirSync(process.env.HOME + '/.agents/skills/x', { recursive: true });",
+					"fs.writeFileSync(process.env.HOME + '/.agents/skills/x/f', 'w');",
+				].join("\n");
+				const out = Bun.spawnSync([process.execPath, "--eval", script], {
+					env: { HOME: home!, PATH: process.env.PATH ?? "" },
+					uid,
+					gid: uid,
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				expect(out.exitCode).toBe(0);
+				// The write landed in the copy alone: the live layer is byte-identical.
+				expect(existsSync(join(home!, ".agents", "skills", "x", "f"))).toBe(
+					true,
+				);
+				expect(existsSync(join(layer, ".agents", "skills", "x"))).toBe(false);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+				rmSync(scratch, { recursive: true, force: true });
+			}
+		},
+		30_000,
+	);
 });

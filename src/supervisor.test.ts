@@ -3712,6 +3712,7 @@ describe("host-fault pass", () => {
 		leftovers: [],
 		stuckSync: [],
 		devNull: { broken: false, repaired: false, notice: null },
+		layers: [],
 		...p,
 	});
 	/** Runs fn with console.log captured; returns the host-fault notice lines. */
@@ -3869,6 +3870,7 @@ describe("host-fault pass", () => {
 					devNull: { broken: false, repaired: false, notice: null },
 					stuckSync: [],
 					dangling: { links: [], capped: false },
+					layers: [],
 				};
 			},
 		});
@@ -3920,6 +3922,7 @@ describe("host-fault pass", () => {
 					],
 					capped: false,
 				},
+				layers: [],
 			}),
 		});
 		// Host mode: no workers, the server checks still run.
@@ -3933,6 +3936,80 @@ describe("host-fault pass", () => {
 			"/home/ottr/.omp/agent/x.json -> ../missing",
 		);
 		expect(found[0]?.text).toContain("remove or re-point it by hand");
+	});
+
+	test("a worker layer fault is a layer-integrity finding naming the entry", async () => {
+		const ops = fakeOps({
+			hostFaults: async () =>
+				report({
+					layers: [
+						{
+							home: "/home/ottr",
+							layer: "/home/ottr/.alate/layers/e0cc40d6c430-1",
+							faults: [
+								{
+									path: "/home/ottr/.alate/layers/e0cc40d6c430-1/.agents/skills/x/SKILL.md",
+									uid: 1000,
+									mode: 0o100664,
+									issue: "writable",
+								},
+							],
+							capped: true,
+							recordError: null,
+						},
+					],
+				}),
+		});
+		const sv = createSupervisor(new Map(), ops, workers);
+		await notices(() => sv.tick());
+		const found = sv.hostFaults();
+		expect(found.map((f) => [f.host, f.kind, f.repaired])).toEqual([
+			["w-a", "layer-integrity", false],
+			["w-a", "layer-integrity", false],
+		]);
+		expect(found[0]?.key).toBe(
+			"layer-integrity:w-a:/home/ottr/.alate/layers/e0cc40d6c430-1/.agents/skills/x/SKILL.md",
+		);
+		expect(found[0]?.text).toBe(
+			"w-a: live layer /home/ottr/.alate/layers/e0cc40d6c430-1 entry /home/ottr/.alate/layers/e0cc40d6c430-1/.agents/skills/x/SKILL.md is group- or other-writable (mode 664); restore the layer from its seed",
+		);
+		expect(found[1]?.key).toBe(
+			"layer-integrity:w-a:cap:/home/ottr/.alate/layers/e0cc40d6c430-1",
+		);
+		expect(found[1]?.text).toContain("stopped at its 50-fault cap");
+	});
+
+	test("the server's layer record error names the board-home repair", async () => {
+		const ops = fakeOps({
+			serverHostChecks: () => ({
+				devNull: { broken: false, repaired: false, notice: null },
+				stuckSync: [],
+				dangling: { links: [], capped: false },
+				layers: [
+					{
+						home: "/etc/ottr/home",
+						layer: "/etc/ottr/home/.alate/layers/e0cc40d6c430-1",
+						faults: [],
+						capped: false,
+						recordError: "EACCES: permission denied",
+					},
+				],
+			}),
+		});
+		// Host mode: no workers, the server checks still run.
+		const sv = createSupervisor(new Map(), ops);
+		await notices(() => sv.tick());
+		const found = sv.hostFaults();
+		expect(found.map((f) => [f.host, f.kind, f.repaired])).toEqual([
+			["server", "layer-integrity", false],
+		]);
+		expect(found[0]?.key).toBe(
+			"layer-integrity:server:record:/etc/ottr/home/.alate/layers/e0cc40d6c430-1",
+		);
+		expect(found[0]?.text).toContain("EACCES: permission denied");
+		expect(found[0]?.text).toContain(
+			'docs/WORKERS.md, "Seed the board config"',
+		);
 	});
 });
 

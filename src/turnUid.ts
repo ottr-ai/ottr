@@ -360,6 +360,22 @@ export function ensureLayerCopy(
 }
 
 /**
+ * One private copy of a pinned layer for a local board-side run
+ * (docs/specs/turn-layer-integrity.md): the same entry filter as the worker's
+ * per-project copy, symlinks kept as links so the shared-state links keep
+ * naming the flat home, and the copy closed to the daemon uid. The caller
+ * removes the copy with the run's scratch.
+ */
+export function copyAgentLayer(layerDir: string, dest: string): string {
+	cpSync(layerDir, dest, {
+		recursive: true,
+		filter: (source) => copyTurnHomeEntry(source, layerDir),
+	});
+	chmodSync(dest, 0o700);
+	return dest;
+}
+
+/**
  * Layer copy retention: temp dirs older than a day go, and a final copy goes
  * at once unless it is the current pin or its in-use marker is fresh (a
  * started turn still runs on it; OTTR-1179) — independent of the copy's age

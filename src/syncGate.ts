@@ -13,7 +13,7 @@
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import {
 	copyFile,
 	lstat,
@@ -23,7 +23,7 @@ import {
 	rm,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, sep } from "node:path";
 import {
 	AGENT_DATA_SYNC_HEADER,
 	AGENT_DATA_SYNC_OK,
@@ -61,6 +61,24 @@ export const STALE_SOURCE_SKIP_REASON =
 
 /** A `sync-projects` target name: one plain directory name below projects/. */
 export const SYNC_PROJECT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** The gate home guard (OTTR-1466): a gate child runs with the server's own
+ *  rights, so a home that resolves inside an agent layers tree would install
+ *  into the live shared layer. A resolvable home with an ancestor `.alate`
+ *  component refuses; a missing home stays tolerated here, and a relative
+ *  home resolves against the cwd first. */
+export function assertFlatGateHome(home: string): void {
+	let resolved: string;
+	try {
+		resolved = realpathSync(home);
+	} catch {
+		return;
+	}
+	if (resolved.split(sep).includes(".alate"))
+		throw new Error(
+			`gate home ${home} resolves into an agent layers tree (${resolved}): a gate installs only into a flat home, never into an agent layer (OTTR-1466)`,
+		);
+}
 
 /** The data-repo source of ottr's AGENTS.md: the file the agent-data-sync check
  *  compares against the ottr machine copy. */
@@ -599,6 +617,11 @@ export async function runSyncGate(
 	target: SyncGateTarget,
 ): Promise<SyncGateRun> {
 	const record = gateRecorder({ gate: "sync", ref: "head" });
+	try {
+		assertFlatGateHome(target.home);
+	} catch (err) {
+		return record(refusal(err instanceof Error ? err.message : String(err)));
+	}
 	if (target.project !== SYNC_GATE_PROJECT)
 		return record({
 			code: null,
@@ -942,6 +965,8 @@ export async function runPostMergeGates(o: {
 	/** The merged tip the fast-forward recorded. */
 	tip: string;
 }): Promise<SyncGateRun[]> {
+	// A throw flows to the settle's catch, which logs the failed post-merge run.
+	assertFlatGateHome(o.home);
 	const out =
 		o.before === null
 			? null
