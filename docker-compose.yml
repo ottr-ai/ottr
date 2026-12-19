@@ -660,7 +660,7 @@ services:
       - default
 
   reposilite:
-    # Digest-pinned 2026-12-01 (multiarch index). The image entrypoint creates
+    # Digest-pinned 2026-12-19 (multiarch index). The image entrypoint creates
     # uid 977 (PUID default) and runs the JVM as it; it ships its own healthcheck
     # (curls the address file the JVM writes to /app/data/.local), so this
     # service defines no healthcheck block.
