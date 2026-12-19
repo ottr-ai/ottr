@@ -552,6 +552,18 @@ describe("isHostFaultReport", () => {
 			recordError: null,
 		};
 		expect(isHostFaultReport({ ...VALID, layers: [layer] })).toBe(true);
+		// The AGEN-146 in-place overwrite fault rides the worker report too.
+		expect(
+			isHostFaultReport({
+				...VALID,
+				layers: [
+					{
+						...layer,
+						faults: [{ path: "/p", uid: 0, mode: 0o644, issue: "content" }],
+					},
+				],
+			}),
+		).toBe(true);
 		expect(
 			isHostFaultReport({ ...VALID, layers: [{ ...layer, home: 3 }] }),
 		).toBe(false);

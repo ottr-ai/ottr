@@ -516,7 +516,10 @@ function isLayerIntegrity(v: unknown): boolean {
 				typeof f.path === "string" &&
 				isNum(f.uid) &&
 				isNum(f.mode) &&
-				(f.issue === "owner" || f.issue === "writable" || f.issue === "extra"),
+				(f.issue === "owner" ||
+					f.issue === "writable" ||
+					f.issue === "extra" ||
+					f.issue === "content"),
 		) &&
 		typeof v.capped === "boolean" &&
 		isStrOrNull(v.recordError)
