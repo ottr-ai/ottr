@@ -1332,6 +1332,10 @@ describe("proposalPrompt", () => {
 		expect(prompt).toContain("what you took from the fork");
 		expect(prompt).toContain("our own modules");
 		expect(prompt).toContain("Merge needs approval");
+		expect(prompt).toContain("Credit the fork in the commit body");
+		expect(prompt).toContain("Based on octo/proj commit <sha>");
+		expect(prompt).toContain("Co-authored-by");
+		expect(prompt).toContain("fork's license");
 	});
 	test("first line works as a card title", () => {
 		const p = {

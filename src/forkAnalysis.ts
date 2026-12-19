@@ -700,6 +700,7 @@ export function proposalPrompt(
 		`2. Review the fork's approach against our AGENTS.md, DESIGN.md, ADRs and the global rules (validation at trust boundaries, error handling, security, accessibility, tests): keep what fits, and name what you reject and why.`,
 		`3. Build the change in our own modules. Re-create what the fork lacks: tests of our own design, docs, error cases, and property tests where AGENTS.md asks for them.`,
 		`4. In your report, list what you took from the fork, what you changed, and what you added.`,
+		`5. Credit the fork in the commit body with a line "Based on ${owner}/${name} commit <sha>" for the source commit you took from. When any fork code lands, also add a "Co-authored-by: <author>" trailer for that commit's author and name the fork's license in the commit body.`,
 		`Merge needs approval.`,
 	].join("\n");
 	const out = `${first}\n\n${body}`;
