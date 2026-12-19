@@ -664,7 +664,7 @@ services:
     # uid 977 (PUID default) and runs the JVM as it; it ships its own healthcheck
     # (curls the address file the JVM writes to /app/data/.local), so this
     # service defines no healthcheck block.
-    image: dzikoysk/reposilite:3.6.8@sha256:89c331f3b0655fe8cb2825f524e433cb8f772f7683fc6f3c2ab32dcd90bcebd0
+    image: dzikoysk/reposilite:3.6.9@sha256:324bf49d9ef869230469a5302d0474dfd4f1cc8481802fdb2e88990a0e76f22a
     profiles: [mirror]
     restart: unless-stopped
     logging: *logging
