@@ -457,6 +457,41 @@ describe("computeRelease", () => {
 		).toBe("## Bug fixes\n\n- Both\n\n## Changes\n\n- Revert two");
 	});
 
+	// The velvarr v0.47.0 first case: a docs-typed commit whose Supersedes trailer names a
+	// fix in the same range drops that fix's bullet; the docs commit itself gets none.
+	test("a docs commit's Supersedes trailer drops the superseded fix's bullet", () => {
+		const c = (sha: string, subject: string, body = "") => ({
+			sha,
+			subject,
+			body,
+		});
+		// git log order: newest first.
+		expect(
+			computeRelease("v1.2.3", [
+				c(
+					"ccccccc3",
+					"docs: keep the change out",
+					"Note.\n\nSupersedes: aaaaaaa1",
+				),
+				c("bbbbbbb2", "feat: y"),
+				c("aaaaaaa1", "fix: x"),
+			]).notes,
+		).toBe("## New features\n\n- Y");
+	});
+
+	test("a Supersedes sha outside the range changes nothing", () => {
+		const c = (sha: string, subject: string, body = "") => ({
+			sha,
+			subject,
+			body,
+		});
+		// The named commit shipped in an earlier release; the superseder keeps its bullet.
+		expect(
+			computeRelease("v1.2.3", [c("bbbbbbb2", "fix: y", "Supersedes: 1234567")])
+				.notes,
+		).toBe("## Bug fixes\n\n- Y");
+	});
+
 	test("property: without trailers every listed commit keeps its bullet", () => {
 		const hex = fc.stringMatching(/^[0-9a-f]{40}$/);
 		fc.assert(
