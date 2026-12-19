@@ -6032,6 +6032,20 @@ function makeLayerDir(home: string, id: string): string {
 	return dir;
 }
 
+/** The private per-run layer copy a local run's env pins (OTTR-1466): inside
+ * the run scratch, never the live layer dir itself, with the agent dir
+ * following the copy. */
+function expectRunLayerCopy(
+	env: Record<string, string | undefined> | undefined,
+	liveLayer: string,
+): void {
+	const home = env?.HOME ?? "";
+	expect(home).not.toBe(realpathSync(liveLayer));
+	expect(basename(home)).toBe("layer-home");
+	expect(dirname(home)).toContain("ottr-run-");
+	expect(env?.PI_CODING_AGENT_DIR).toBe(join(home, ".omp", "agent"));
+}
+
 /** Atomic current-switch, the way alate does it: temp symlink + rename. */
 function switchCurrentTo(home: string, id: string): void {
 	const tmp = join(home, ".alate", `current.${process.pid}.tmp`);
@@ -6195,10 +6209,9 @@ describe("startRun agent layer pinning", () => {
 			expect(handle.layerId).toBe("A");
 			await handle.done;
 			expect(seen).toHaveLength(1);
-			expect(seen[0]?.env?.HOME).toBe(realpathSync(aDir));
-			expect(seen[0]?.env?.PI_CODING_AGENT_DIR).toBe(
-				join(realpathSync(aDir), ".omp", "agent"),
-			);
+			// OTTR-1466: the local run's HOME is the private per-run copy of the
+			// pinned layer, never the live layer directory itself.
+			expectRunLayerCopy(seen[0]?.env, aDir);
 			// The run settled: the board home's registry is empty again.
 			expect(readLayerUse(board)).toEqual([]);
 		} finally {
@@ -6823,13 +6836,16 @@ describe("startRun layer leases (OTTR-1132)", () => {
 			const a2 = await heldReal(run, "a2", cleanups);
 			expect(a1.handle.layerId).toBe("A");
 			expect(a2.handle.layerId).toBe("A");
-			expect(a1.env.HOME).toBe(realpathSync(aDir));
-			expect(a2.env.HOME).toBe(realpathSync(aDir));
+			// Each local run holds its own private copy of A (OTTR-1466).
+			expectRunLayerCopy(a1.env, aDir);
+			expectRunLayerCopy(a2.env, aDir);
+			expect(a1.env.HOME).not.toBe(a2.env.HOME);
 			expect(leased(home)).toEqual(["A"]);
 			const bDir = makeLayerDir(home, "B");
 			switchCurrentTo(home, "B");
 			const b = await heldReal(run, "b", cleanups);
-			expect(b.env.HOME).toBe(realpathSync(bDir));
+			expect(b.handle.layerId).toBe("B");
+			expectRunLayerCopy(b.env, bDir);
 			expect(leased(home)).toEqual(["A", "B"]);
 
 			expect((await a1.settle()).exitCode).toBe(0);
@@ -6940,7 +6956,8 @@ describe("startRun layer leases (OTTR-1132)", () => {
 			expect(deletable(home, "C")).toEqual(["B"]);
 
 			expect((await a2.settle()).exitCode).toBe(0);
-			expect(a2.env.HOME).toBe(realpathSync(aDir));
+			// The local holder read its own copy of A (OTTR-1466), never the live dir.
+			expectRunLayerCopy(a2.env, aDir);
 			// The holder read its skill and config bytes after the rotation, as installed.
 			expect(JSON.parse(readFileSync(readOut, "utf8"))).toEqual(installed);
 			expect(publicIds(home)).toEqual([]);

@@ -1974,10 +1974,13 @@ removes the copy with the scratch. The agent-data gate home guard refuses a
 gate whose home resolves inside an agent layer: a gate installs only into a
 flat home. The supervisor's layer-integrity host fault reports live-layer
 entries the daemon uid does not own, entries that are group- or
-other-writable, and `.agents` entries absent from the layer's installed
-record. The second-uid local-copy test proves a local run writes only its
-copy while the live layer stays byte-identical. The gate-guard refusal test
-proves a layer-resolved gate home refuses before any child spawns.
+other-writable, `.agents` entries absent from the layer's installed
+record, and recorded entries whose mtime postdates the record: an
+in-place overwrite keeps root ownership and read-only modes, so its
+write time is what betrays it (AGEN-146). The second-uid local-copy test
+proves a local run writes only its copy while the live layer stays
+byte-identical. The gate-guard refusal test proves a layer-resolved gate
+home refuses before any child spawns.
 
 Every omp process the board spawns pins at start: worker and server turns, and the
 auxiliary spawns (`omp login`, `omp models`, `omp usage`, the fork-analysis gateway).

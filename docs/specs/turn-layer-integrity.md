@@ -91,13 +91,26 @@ in src/hostFaults.ts. For the layer `<home>/.alate/current` resolves to
   (`.alate/installed.json`), every file under `.agents` on disk must appear
   in the record; files absent from the record are findings (the incident's
   plant);
+- every recorded file whose mtime postdates the record file's mtime is an
+  in-place modification finding (AGEN-146: the overwrite kept root
+  ownership and mode 644, so only the mtime betrays it). The record's
+  hashes cannot anchor this directly: measured on the reference stack, a
+  deterministic third of the recorded entries (baselines,
+  plugin-refreshed files) never matches the record's plain file bytes,
+  because alate hashes the install source, not the installed copy. So the
+  check computes the plain sha256 and stays silent when the mtime still
+  sits at the install (the expected divergence), and reports the fault
+  when the mtime moved after the install unless the bytes still match the
+  recorded hash;
 - a missing or unreadable record is one finding of its own;
 - the walk caps at 50 findings and reports the cap.
 
-Content hashes inside the record are alate-internal (measured: half of a
-healthy shared-home layer's recorded hashes do not match plain file sha256,
-because alate rewrites baselines and refetches plugins after it writes the
-record), so the ottr side checks ownership and the entry set, not each byte.
+Measured precision: both reference layers of this deployment (3188 and
+1583 recorded entries, agreement 0.674 and 0.497 against plain file
+bytes) yield zero findings; every recorded file's mtime sits at or before
+the record's, so an in-place overwrite is the only producer of the
+content finding. A writer that also resets the mtime defeats this
+signal; that residual is documented, not solved.
 
 Wiring:
 
@@ -122,7 +135,11 @@ Wiring:
    install lands in the layer), passes after.
 3. Integrity check: a fixture layer with a foreign-uid entry, a
    group-writable entry, and an extra `.agents` file catches all three; a
-   healthy root-owned layer with a record catches nothing.
+   healthy root-owned layer with a record catches nothing. Additionally: a
+   recorded file overwritten in place after the install (mtime moved past
+   the record, ownership and mode kept) is a content finding; an
+   install-time file whose recorded hash never matched the plain bytes
+   reports nothing.
 4. docs/WORKERS.md R5-1 names the boundary and the tests.
 
 ## Non-goals

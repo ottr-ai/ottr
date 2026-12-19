@@ -1,4 +1,11 @@
-import { lstatSync, readdirSync, readFileSync, type Stats } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+	lstatSync,
+	readdirSync,
+	readFileSync,
+	type Stats,
+	statSync,
+} from "node:fs";
 import { homedir, hostname, uptime } from "node:os";
 import { join, relative, sep } from "node:path";
 import { type DevNullResult, devNullGuard } from "./devNullGuard.ts";
@@ -51,7 +58,7 @@ export interface LayerEntryFault {
 	path: string;
 	uid: number;
 	mode: number;
-	issue: "owner" | "writable" | "extra";
+	issue: "owner" | "writable" | "extra" | "content";
 }
 
 /** The integrity of one home's live layer; `layer` is null when the home pins none. */
@@ -357,6 +364,44 @@ export function checkLayerIntegrity(
 			add({ path, uid: st.uid, mode: st.mode, issue: "extra" });
 		return !out.capped;
 	});
+	// In-place content changes (OTTR-1466, AGEN-146): a recorded entry whose mtime
+	// postdates the record was written after the install. The record's own hashes
+	// cannot anchor this — measured on the reference stack, a deterministic third
+	// of the recorded entries (baselines, plugin-refreshed files) never matches the
+	// record's plain file bytes, because alate hashes the install source — so the
+	// hash only silences those expected divergences; the mtime decides.
+	let recordEpochMs: number | null = null;
+	try {
+		recordEpochMs = statSync(
+			join(layer.dir, ".alate", "installed.json"),
+		).mtimeMs;
+	} catch {
+		recordEpochMs = null;
+	}
+	if (recordEpochMs === null) return out;
+	for (const [key, value] of Object.entries(record)) {
+		if (typeof value !== "string") continue;
+		const slash = key.indexOf("/");
+		if (slash <= 0) continue;
+		const path = join(
+			layer.dir,
+			`.${key.slice(0, slash)}`,
+			key.slice(slash + 1),
+		);
+		let st: Stats;
+		let bytes: Buffer;
+		try {
+			st = lstatSync(path);
+			if (!st.isFile() || st.isSymbolicLink()) continue;
+			bytes = readFileSync(path);
+		} catch {
+			continue;
+		}
+		if (st.mtimeMs <= recordEpochMs) continue;
+		if (createHash("sha256").update(bytes).digest("hex") === value) continue;
+		add({ path, uid: st.uid, mode: st.mode, issue: "content" });
+		if (out.capped) break;
+	}
 	return out;
 }
 

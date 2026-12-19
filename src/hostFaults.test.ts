@@ -10,6 +10,7 @@ import {
 	readFileSync,
 	rmSync,
 	type Stats,
+	statSync,
 	symlinkSync,
 	utimesSync,
 	writeFileSync,
@@ -694,6 +695,71 @@ describe("live layer integrity", () => {
 		expect(out.faults.map((f) => [f.issue, f.path])).toEqual([
 			["extra", planted],
 		]);
+	});
+
+	// AGEN-146 (OTTR-1466): a recorded entry rewritten in place after the install
+	// keeps its daemon owner and read-only mode, so only its mtime betrays it.
+	test("a recorded entry modified after the install is a content fault", () => {
+		const { home, layer } = layerFixture({
+			".agents/skills/x/SKILL.md": "---\nname: x\n",
+			".agents/skills/y/SKILL.md": "---\nname: y\n",
+		});
+		const overwritten = join(layer, ".agents", "skills", "x", "SKILL.md");
+		writeFileSync(overwritten, "---\nname: x\nhijacked: true\n", {
+			mode: 0o644,
+		});
+		const recordMtime = statSync(
+			join(layer, ".alate", "installed.json"),
+		).mtimeMs;
+		utimesSync(overwritten, new Date(), new Date(recordMtime + 5000));
+		const out = checkLayerIntegrity(home, uid);
+		expect(out.faults.map((f) => [f.issue, f.path])).toEqual([
+			["content", overwritten],
+		]);
+		expect(out.capped).toBe(false);
+	});
+
+	test("an install-time file whose record hash never matched is no fault", () => {
+		// The fixture records placeholder hashes: on the reference stack a
+		// deterministic third of alate's recorded entries never matches the plain
+		// file bytes (alate hashes the install source), so the content rule
+		// silences every entry whose mtime still sits at the install.
+		const { home, layer } = layerFixture({
+			".agents/skills/x/SKILL.md": "---\nname: x\n",
+			".omp/plugins/p/index.js": "export {};\n",
+		});
+		const recordMtime = statSync(
+			join(layer, ".alate", "installed.json"),
+		).mtimeMs;
+		// Same-second writes can tie the record's mtime; age the file explicitly.
+		utimesSync(
+			join(layer, ".omp", "plugins", "p", "index.js"),
+			new Date(),
+			new Date(recordMtime - 5000),
+		);
+		const out = checkLayerIntegrity(home, uid);
+		expect(out.faults).toEqual([]);
+		expect(out.recordError).toBeNull();
+	});
+
+	test("a fresh post-install file outside .agents is no fault", () => {
+		const { home, layer } = layerFixture({ ".agents/skills/x/SKILL.md": "x" });
+		const churned = join(
+			layer,
+			".omp",
+			"plugins",
+			"node_modules",
+			"pkg",
+			"i.js",
+		);
+		mkdirSync(dirname(churned), { recursive: true, mode: 0o755 });
+		writeFileSync(churned, "x", { mode: 0o644 });
+		const recordMtime = statSync(
+			join(layer, ".alate", "installed.json"),
+		).mtimeMs;
+		utimesSync(churned, new Date(), new Date(recordMtime + 5000));
+		const out = checkLayerIntegrity(home, uid);
+		expect(out.faults).toEqual([]);
 	});
 
 	test("a record that exists but is not an object is a recordError and skips the extras check", () => {

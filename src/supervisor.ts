@@ -998,7 +998,9 @@ function layerFindings(host: string, layers: LayerIntegrity[]): HostFinding[] {
 					? `is owned by uid ${f.uid}, not the daemon uid`
 					: f.issue === "writable"
 						? `is group- or other-writable (mode ${(f.mode & 0o777).toString(8)})`
-						: "is on disk but absent from alate's installed record";
+						: f.issue === "content"
+							? "was modified after the layer's install (its mtime postdates the installed record)"
+							: "is on disk but absent from alate's installed record";
 			out.push({
 				key: `layer-integrity:${host}:${path}`,
 				host,
