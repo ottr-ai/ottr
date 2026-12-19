@@ -11,7 +11,6 @@ import {
 	readdirSync,
 	readFileSync,
 	renameSync,
-	rmSync,
 	statSync,
 } from "node:fs";
 import { homedir, hostname, tmpdir } from "node:os";
@@ -59,6 +58,7 @@ import {
 } from "./mergeTurnUid.ts";
 import { platform } from "./platform/index.ts";
 import { ensurePluginSkillsOverlay } from "./pluginSkills.ts";
+import { removeTree } from "./projectTree.ts";
 import { LOST_SESSION } from "./prompts.ts";
 import { requirementsListPath } from "./python.ts";
 import { providerOf } from "./quota.ts";
@@ -2494,7 +2494,7 @@ function startLocalRun(s: RunStart): RunHandle {
 		try {
 			runLayerHome = localRunLayerHome(s.layerDir, scratch);
 		} catch (err) {
-			rmSync(scratch, { recursive: true, force: true });
+			removeTree(scratch);
 			throw err;
 		}
 		if (runLayerHome !== null)
@@ -2527,8 +2527,7 @@ function startLocalRun(s: RunStart): RunHandle {
 		parkCustomToolDirs(o.cwd, parked, s.localMerge !== null);
 	} catch (err) {
 		restoreParkedToolDirs(parked, sink);
-		if (s.localMerge === null)
-			rmSync(scratch, { recursive: true, force: true });
+		if (s.localMerge === null) removeTree(scratch);
 		throw err;
 	}
 	const env = childEnv({
@@ -2559,8 +2558,7 @@ function startLocalRun(s: RunStart): RunHandle {
 		});
 	} catch (error) {
 		restoreParkedToolDirs(parked, sink);
-		if (s.localMerge === null)
-			rmSync(scratch, { recursive: true, force: true });
+		if (s.localMerge === null) removeTree(scratch);
 		throw error;
 	}
 
@@ -2617,9 +2615,11 @@ function startLocalRun(s: RunStart): RunHandle {
 				// The run is over: its private scratch goes. A leftover process still
 				// holding an entry (a detached dev server's cwd) makes rm fail; the next
 				// aged sweep takes the tree when its holds clear (src/tmpsweep.ts).
+				// removeTree, not rm: a read_project_tree snapshot inside the scratch
+				// has 0555 directories, which plain rm cannot empty as a non-root uid.
 				try {
 					if (s.localMerge !== null) s.localMerge.release();
-					else rmSync(scratch, { recursive: true, force: true });
+					else removeTree(scratch);
 				} catch (error) {
 					if (s.localMerge !== null)
 						sink.logMark(`! merge turn cleanup failed: ${errmsg(error)}\n`);

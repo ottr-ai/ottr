@@ -30,6 +30,7 @@ import { acquireLayerUse } from "./layers.ts";
 import { type SignIn, signIns } from "./login.ts";
 import { applyMirrorWiring } from "./mirror.ts";
 import { platform } from "./platform/index.ts";
+import { removeTree } from "./projectTree.ts";
 import { redirectProxyHint } from "./proxyHint.ts";
 import {
 	ensurePython as buildPythonVenv,
@@ -490,7 +491,7 @@ export function serveWorker(opts: {
 		for (const [scratch, run] of heldScratch) {
 			if (runEndBlocker(run) !== null) continue;
 			const bytes = sumFileBytes(scratch);
-			rmSync(scratch, { recursive: true, force: true });
+			removeTree(scratch);
 			rmSync(runMarkerPath(scratch), { force: true });
 			heldScratch.delete(scratch);
 			removed.push({ name: scratch, bytes });
@@ -926,8 +927,10 @@ export function serveWorker(opts: {
 		env.OTTR_TMP_ROOT = tmpdir();
 		if (ids !== null) chownSync(scratch, ids.uid, ids.gid);
 		const removeScratch = (): void => {
+			// removeTree, not rm: a read_project_tree snapshot inside the scratch
+			// has 0555 directories, which plain rm cannot empty as a non-root uid.
 			try {
-				rmSync(scratch, { recursive: true, force: true });
+				removeTree(scratch);
 			} catch {
 				// A leftover process still holds an entry (a detached dev server's cwd):
 				// the next aged sweep takes the tree when its holds clear.

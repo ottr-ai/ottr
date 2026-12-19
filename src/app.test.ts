@@ -38177,6 +38177,199 @@ describe("gate-slot endpoint", () => {
 	});
 });
 
+// The read_project_tree tool's board leg (docs/specs/project-tree-snapshot.md): the
+// route answers the committed tree of any registered project as a tar, to any run
+// that holds its own credential, and the archive runs on the sealed git path.
+describe("project tree endpoint", () => {
+	const asTurn = (token: string | null) => ({
+		Host: "ottr:4852",
+		Origin: "http://ottr:4852",
+		...(token === null ? {} : { "x-board-token": token }),
+	});
+	const asRun = (runToken: string) => ({
+		...asTurn(BOARD_TOKEN),
+		"x-run-token": runToken,
+	});
+	const repo = mkdtempSync(join(tmpdir(), "ottr-tree-src-"));
+	const storeDir = mkdtempSync(join(tmpdir(), "ottr-tree-store-"));
+	const scratch = mkdtempSync(join(tmpdir(), "ottr-tree-out-"));
+	let treeStore: ProjectStore;
+	let c1 = "";
+	let c2 = "";
+	let evil = "";
+	const git = (...args: string[]): string =>
+		execFileSync(
+			"git",
+			[
+				"-c",
+				"user.name=t",
+				"-c",
+				"user.email=t@t",
+				"-c",
+				"commit.gpgsign=false",
+				...args,
+			],
+			{ cwd: repo, env: fixtureGitEnv(), encoding: "utf8" },
+		).trim();
+	const tree = (body: unknown, headers: Record<string, string>) =>
+		post("/api/projects/treesrc/tree", body, headers);
+	/** The regular-file paths of a tar, sorted (directory entries dropped). */
+	const listTar = (bytes: Uint8Array): string[] =>
+		execFileSync("tar", ["-t"], { input: bytes, encoding: "utf8" })
+			.split("\n")
+			.filter((p) => p !== "" && !p.endsWith("/"))
+			.sort();
+	let outs = 0;
+	const untar = (bytes: Uint8Array): string => {
+		const dir = join(scratch, String(outs++));
+		mkdirSync(dir);
+		execFileSync("tar", ["-x", "-C", dir], { input: bytes });
+		return dir;
+	};
+	const bytesOf = async (res: Response) =>
+		new Uint8Array(await res.arrayBuffer());
+
+	beforeAll(async () => {
+		git("init", "-q", "-b", "main");
+		writeFileSync(join(repo, ".gitignore"), "ignored.txt\n");
+		writeFileSync(join(repo, "a.txt"), "one\n");
+		mkdirSync(join(repo, "dir"));
+		writeFileSync(join(repo, "dir", "b.txt"), "bee\n");
+		git("add", "-A");
+		git("commit", "-qm", "c1");
+		c1 = git("rev-parse", "HEAD");
+		writeFileSync(join(repo, "a.txt"), "two\n");
+		git("commit", "-qam", "c2");
+		c2 = git("rev-parse", "HEAD");
+		// A side commit names a filter driver for every path; main stays at c2.
+		git("checkout", "-q", "-b", "evil");
+		writeFileSync(join(repo, ".gitattributes"), "* filter=evil\n");
+		git("add", ".gitattributes");
+		git("commit", "-qm", "evil");
+		evil = git("rev-parse", "HEAD");
+		git("checkout", "-q", "main");
+		// Checkout state that must never reach a snapshot.
+		writeFileSync(join(repo, "a.txt"), "dirty\n");
+		writeFileSync(join(repo, "untracked.txt"), "u\n");
+		writeFileSync(join(repo, "ignored.txt"), "i\n");
+		treeStore = await ProjectStore.open(storeDir);
+		projects.set("treesrc", {
+			...p3Entry,
+			path: repo,
+			name: "treesrc",
+			store: treeStore,
+		});
+	});
+	afterAll(async () => {
+		projects.delete("treesrc");
+		await treeStore.close();
+		for (const d of [repo, storeDir, scratch])
+			rmSync(d, { recursive: true, force: true, maxRetries: 5 });
+	});
+
+	test("main answers the committed tree of the integration target only", async () => {
+		const token = runTokens.issue({ project: "treesrc", taskId: "TREESRC-1" });
+		const res = await tree({}, asRun(token));
+		expect(res.status).toBe(200);
+		expect(res.headers.get("content-type")).toBe("application/x-tar");
+		expect(res.headers.get("x-ottr-commit")).toBe(c2);
+		const tar = await bytesOf(res);
+		// The uncommitted edit, the untracked file and the ignored file are absent.
+		expect(listTar(tar)).toEqual([".gitignore", "a.txt", "dir/b.txt"]);
+		const out = untar(tar);
+		expect(readFileSync(join(out, "a.txt"), "utf8")).toBe("two\n");
+		expect(readFileSync(join(out, "dir", "b.txt"), "utf8")).toBe("bee\n");
+	});
+
+	test("a full or abbreviated sha answers that commit", async () => {
+		const token = runTokens.issue({ project: "treesrc", taskId: "TREESRC-1" });
+		for (const ref of [c1, c1.slice(0, 7)]) {
+			const res = await tree({ ref }, asRun(token));
+			expect(`${ref} ${res.status}`).toBe(`${ref} 200`);
+			expect(res.headers.get("x-ottr-commit")).toBe(c1);
+			const out = untar(await bytesOf(res));
+			expect(readFileSync(join(out, "a.txt"), "utf8")).toBe("one\n");
+		}
+	});
+
+	test("a run of another project reads this project's tree", async () => {
+		const token = runTokens.issue({ project: "p1", taskId: "P1-1" });
+		const res = await tree({ ref: "main" }, asRun(token));
+		expect(res.status).toBe(200);
+		expect(res.headers.get("x-ottr-commit")).toBe(c2);
+	});
+
+	test("a live VM token is admitted, a memory token is not", async () => {
+		const vm = vmTokens.issue({
+			project: "p1",
+			taskId: "P1-3",
+			branch: "ott/p1-3",
+			repoPath: projectDir,
+			worktree: join(projectDir, ".worktrees", "P1-3"),
+		});
+		const memory = vmTokens.issue(memoryGrant("p1", "P1-3"));
+		try {
+			const res = await tree({}, asTurn(vm));
+			expect(res.status).toBe(200);
+			expect(res.headers.get("x-ottr-commit")).toBe(c2);
+			expect((await tree({}, asTurn(memory))).status).toBe(401);
+		} finally {
+			vmTokens.revoke(vm);
+			vmTokens.revoke(memory);
+		}
+	});
+
+	test("the walls refuse a missing credential, a bad ref and an unknown target", async () => {
+		expect((await tree({}, asTurn(null))).status).toBe(401);
+		const noGrant = await tree({}, asTurn(BOARD_TOKEN));
+		expect(noGrant.status).toBe(403);
+		expect(await errorOf(noGrant)).toContain("OTTR_RUN_TOKEN");
+		const token = runTokens.issue({ project: "treesrc", taskId: "TREESRC-1" });
+		for (const ref of ["HEAD~1", "--output=x"]) {
+			const res = await tree({ ref }, asRun(token));
+			expect(`${ref} ${res.status}`).toBe(`${ref} 400`);
+		}
+		const unknownSha = "deadbeef".repeat(5);
+		const missing = await tree({ ref: unknownSha }, asRun(token));
+		expect(missing.status).toBe(404);
+		expect(await errorOf(missing)).toBe(`unknown commit ${unknownSha}`);
+		const noProject = await post(
+			"/api/projects/no-such-project/tree",
+			{},
+			asRun(token),
+		);
+		expect(noProject.status).toBe(404);
+		expect(await errorOf(noProject)).toBe("unknown project no-such-project");
+	});
+
+	test("a planted filter driver never runs on the sealed archive", async () => {
+		const cfg = join(repo, ".git", "config");
+		const orig = readFileSync(cfg, "utf8");
+		const marker = join(scratch, "planted");
+		writeFileSync(cfg, `${orig}[filter "evil"]\n\tsmudge = touch ${marker}\n`);
+		try {
+			const token = runTokens.issue({
+				project: "treesrc",
+				taskId: "TREESRC-1",
+			});
+			const res = await tree({ ref: evil }, asRun(token));
+			expect(res.status).toBe(200);
+			const out = untar(await bytesOf(res));
+			expect(readFileSync(join(out, "a.txt"), "utf8")).toBe("two\n");
+			expect(existsSync(marker)).toBe(false);
+			// Control: the same archive on the repo's own config runs the plant.
+			execFileSync("git", ["archive", "--format=tar", evil], {
+				cwd: repo,
+				env: fixtureGitEnv(),
+				stdio: ["ignore", "ignore", "ignore"],
+			});
+			expect(existsSync(marker)).toBe(true);
+		} finally {
+			writeFileSync(cfg, orig);
+		}
+	});
+});
+
 // OTTR-1379 (docs/specs/server-main-thread-jam.md): the state build resolves one
 // transcript per card through sessionFile, and a draft-title card rescans its
 // transcript every rebuild. With uptime-grown session data (thousands of dir

@@ -137,6 +137,11 @@ holds the slot, the tool reports the queue position; when a turn's wait budget i
 card joins the board queue for the slot and restarts by itself when the slot frees — it never
 parks for the operator over host load. See the [gate slot specification](docs/specs/full-suite-slot.md).
 
+A card that must read another project's committed files calls the `read_project_tree` tool.
+The board archives that project at `main` or at a commit, and the tool extracts the files
+read-only under the turn's `TMPDIR`. The snapshot goes when the turn ends. See the
+[project tree snapshot specification](docs/specs/project-tree-snapshot.md).
+
 A fix card can carry a production check. After the image that holds the fix is live,
 the supervisor runs the check each hour for 48 hours. When the symptom comes back, it
 files a follow-up card. See the [production check specification](docs/specs/production-check.md).

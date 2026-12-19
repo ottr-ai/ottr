@@ -297,6 +297,8 @@ import {
 	parseProductionCheck,
 } from "./productionCheck.ts";
 import { mergeProjectOrder, rankInOrder } from "./projectOrder.ts";
+import { PROJECT_TREE_COMMIT_HEADER, projectTreeRef } from "./projectTree.ts";
+import { archiveProjectTree } from "./projectTreeArchive.ts";
 import {
 	gateCompareText,
 	gateFingerprint,
@@ -6037,13 +6039,14 @@ export async function createApp(deps: AppDeps) {
 	/**
 	 * A card starts an agent run, so the turns' host files cards (and the trending scout's
 	 * verdicts, which file proposal cards, the sandbox_run tool's one validation POST to
-	 * the board's sandbox endpoint, the sync_gate tool's POST, and the gate_slot tool's
-	 * three POSTs) and nothing else, and only with the boot token every
-	 * task session carries (OTTR_BOARD_TOKEN): anyone else who reaches the port gets 401. A
-	 * microVM turn (OTTR-532) holds no boot token: its live per-turn VM token files cards in
-	 * its own project only, as follow-ups of its own task (OTTR-1009, validateTaskCreate),
-	 * and no trending verdicts or sandbox runs. Hosted mode passes the
-	 * boot token itself: there the token, not the Host, routes a turn here (see hostedRefusal).
+	 * the board's sandbox endpoint, the sync_gate tool's POST, the gate_slot tool's
+	 * POSTs, and the read_project_tree tool's POST) and nothing else, and only with the
+	 * boot token every task session carries (OTTR_BOARD_TOKEN): anyone else who reaches
+	 * the port gets 401. A microVM turn (OTTR-532) holds no boot token: its live per-turn
+	 * VM token files cards in its own project only, as follow-ups of its own task
+	 * (OTTR-1009, validateTaskCreate), reaches the gate-slot and project-tree POSTs, and
+	 * files no trending verdicts or sandbox runs. Hosted mode passes the boot token
+	 * itself: there the token, not the Host, routes a turn here (see hostedRefusal).
 	 */
 	function agentRefusal(
 		req: Request,
@@ -6075,14 +6078,21 @@ export async function createApp(deps: AppDeps) {
 			req.method === "POST"
 				? /^\/api\/gate-slot\/(acquire|queue|release|status)$/.exec(path)
 				: null;
-		if (req.method !== "POST" || (m === null && gateSlot === null))
+		// read_project_tree (docs/specs/project-tree-snapshot.md): any turn may read
+		// any project's committed tree, so the route's own grant check is the wall.
+		const tree =
+			req.method === "POST"
+				? /^\/api\/projects\/[^/]+\/tree$/.exec(path)
+				: null;
+		const grantRoute = gateSlot !== null || tree !== null;
+		if (req.method !== "POST" || (m === null && !grantRoute))
 			return json({ error: "this host only files cards" }, 403);
 		if (vm !== null) {
 			// A VM turn runs heavy gates too, so the gate-slot POSTs ride its own
 			// token: the vm grant binds project and task exactly like a run token,
 			// and the route's identity resolution reads it (gateSlotGrantOf).
 			const refused =
-				m === null && gateSlot === null
+				m === null && !grantRoute
 					? json(
 							{ error: "this token files cards only in its own project" },
 							403,
@@ -16242,6 +16252,50 @@ export async function createApp(deps: AppDeps) {
 		return json(run);
 	}
 
+	// The read_project_tree tool's board leg (docs/specs/project-tree-snapshot.md):
+	// agentRefusal admits the boot token or a live VM token, and the handler binds the
+	// call to the run's own credential (a run token, else the VM grant). Any run may
+	// read any registered project: the route answers committed files only, from the
+	// sealed archive, and writes nothing.
+	async function handlePOSTProjectsTreeByProject(
+		req: BunRequest<"/api/projects/:project/tree">,
+	): Promise<Response> {
+		const r = await readJson(req);
+		if ("error" in r) return r.error;
+		const ref = projectTreeRef(r.body.ref);
+		if ("error" in ref) return json({ error: ref.error }, 400);
+		const vm = deps.vmTokens?.check(req.headers.get("x-board-token")) ?? null;
+		const grant =
+			deps.runTokens?.check(req.headers.get("x-run-token")) ??
+			(vm !== null && vm.memoryOnly !== true ? vm : null);
+		if (grant === null)
+			return json(
+				{
+					error:
+						"read_project_tree needs this run's own credential (OTTR_RUN_TOKEN)",
+				},
+				403,
+			);
+		const name = req.params.project;
+		const target = deps.projects.get(name);
+		if (!target) return json({ error: `unknown project ${name}` }, 404);
+		if (target.gitless)
+			return json({ error: "init a git repository first" }, 409);
+		const settings = await target.store.getSettings();
+		const out = await archiveProjectTree(target.path, ref.ref, {
+			originUrl: settings.originUrl,
+			targetBranch: settings.targetBranch,
+		});
+		if (!out.ok) return json({ error: out.error }, out.status);
+		return new Response(out.tar, {
+			status: 200,
+			headers: {
+				"content-type": "application/x-tar",
+				[PROJECT_TREE_COMMIT_HEADER]: out.sha,
+			},
+		});
+	}
+
 	// The gate_slot tool's board leg (docs/specs/full-suite-slot.md): the run-token wall
 	// binds every request to the calling run's own project and card (the grant the
 	// dispatch issued), so a body never names them. Acquire long-polls inside one
@@ -18610,6 +18664,19 @@ export async function createApp(deps: AppDeps) {
 				return await api(
 					req,
 					async () => await handlePOSTProjectsSandboxByProject(req),
+					{ costly: true },
+				);
+			},
+		},
+		// The read_project_tree tool's board leg (docs/specs/project-tree-snapshot.md):
+		// git archive of a large tree takes time and its answer can be big, so it rides
+		// the costly lane and drops the idle request timeout.
+		"/api/projects/:project/tree": {
+			POST: async (req, server) => {
+				server.timeout(req, 0);
+				return await api(
+					req,
+					async () => await handlePOSTProjectsTreeByProject(req),
 					{ costly: true },
 				);
 			},

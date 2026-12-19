@@ -6,15 +6,20 @@ import {
 	expect,
 	test,
 } from "bun:test";
+import { execFileSync } from "node:child_process";
 import {
+	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
+	readFileSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { removeTree } from "../src/projectTree.ts";
 import {
 	PROPOSE_TOOL_DESCRIPTION,
 	REVIEW_PROPOSE_TOOL_DESCRIPTION,
@@ -63,6 +68,8 @@ const stopHandlers: Array<(...args: unknown[]) => unknown> = [];
 const resultHandlers: Array<(...args: unknown[]) => unknown> = [];
 // before_agent_start handlers: the card-env guidance injected into the system prompt.
 const startHandlers: Array<(...args: unknown[]) => unknown> = [];
+// session_shutdown handlers: the read_project_tree snapshot removal.
+const shutdownHandlers: Array<(...args: unknown[]) => unknown> = [];
 
 function fakePi(
 	tracker: typeof createTracker = createTracker,
@@ -106,6 +113,7 @@ function fakePi(
 			if (event === "session_stop") stopHandlers.push(handler);
 			if (event === "tool_result") resultHandlers.push(handler);
 			if (event === "before_agent_start") startHandlers.push(handler);
+			if (event === "session_shutdown") shutdownHandlers.push(handler);
 		},
 		getSessionName: async () => {
 			if (!runtimeReady)
@@ -165,6 +173,7 @@ afterEach(() => {
 	stopHandlers.length = 0;
 	resultHandlers.length = 0;
 	startHandlers.length = 0;
+	shutdownHandlers.length = 0;
 });
 
 // The sandbox staging signature: <project>/validate-jobs/<id>. The belt root may
@@ -2624,6 +2633,187 @@ describe("gate_slot tool", () => {
 		});
 		expect(text(out)).toContain("HTTP 403");
 		expect(text(out)).toContain("gate slot needs a valid run token");
+	});
+});
+
+// The read-only snapshot of another project's committed tree
+// (docs/specs/project-tree-snapshot.md): the tool extracts the board's tar under
+// TMPDIR, the result is read-only, and the shutdown handler removes it.
+describe("read_project_tree tool", () => {
+	const treeEnv = {
+		OTTR_BOARD_URL: "http://ottr:8080",
+		OTTR_PROJECT: "p1",
+		OTTR_TASK_ID: "P1-42",
+		OTTR_BOARD_TOKEN: "boot-token",
+		OTTR_RUN_TOKEN: "run-token",
+	};
+	const sha = "0123456789abcdef0123456789abcdef01234567";
+	const savedTmp = process.env.TMPDIR;
+	let tmp = "";
+	let tar = new Uint8Array(0);
+
+	beforeEach(() => {
+		// A real tar of a.txt and sub/b.txt, the shape `git archive` answers.
+		const src = mkdtempSync(join(tmpdir(), "ottr-tree-src-"));
+		writeFileSync(join(src, "a.txt"), "alpha\n");
+		mkdirSync(join(src, "sub"));
+		writeFileSync(join(src, "sub", "b.txt"), "beta\n");
+		tar = new Uint8Array(
+			execFileSync("tar", ["-c", "-C", src, "a.txt", "sub"]),
+		);
+		rmSync(src, { recursive: true, force: true });
+		tmp = mkdtempSync(join(tmpdir(), "ottr-tree-tmp-"));
+		process.env.TMPDIR = tmp;
+	});
+	afterEach(() => {
+		if (savedTmp === undefined) delete process.env.TMPDIR;
+		else process.env.TMPDIR = savedTmp;
+		removeTree(tmp);
+	});
+
+	// A board stub that answers the tar with the given commit header and records each call.
+	function stubBoard(commit: string | null): {
+		url: string;
+		init: RequestInit;
+	}[] {
+		const calls: { url: string; init: RequestInit }[] = [];
+		globalThis.fetch = (async (url: string | URL, init: RequestInit) => {
+			calls.push({ url: String(url), init });
+			return new Response(tar, {
+				status: 200,
+				headers: {
+					"content-type": "application/x-tar",
+					...(commit !== null ? { "x-ottr-commit": commit } : {}),
+				},
+			});
+		}) as unknown as typeof fetch;
+		return calls;
+	}
+
+	// Every path below `dir`, `dir` included.
+	function walk(dir: string): string[] {
+		const out = [dir];
+		for (const ent of readdirSync(dir, { withFileTypes: true })) {
+			const p = join(dir, ent.name);
+			if (ent.isDirectory()) out.push(...walk(p));
+			else out.push(p);
+		}
+		return out;
+	}
+
+	test("registers with project and ref, read approval, absent in retro mode", () => {
+		const tool = fakePi().read_project_tree;
+		expect(tool).toBeDefined();
+		expect(tool?.approval).toBe("read");
+		expect(tool?.loadMode).toBe("essential");
+		expect(Object.keys(tool?.parameters ?? {})).toEqual(["project", "ref"]);
+		expect(tool?.description).toContain("read-only");
+		setEnv({ OTTR_RETRO: "1" });
+		expect(fakePi().read_project_tree).toBeUndefined();
+	});
+
+	test("extracts the board's tar read-only under TMPDIR", async () => {
+		setEnv(treeEnv);
+		const calls = stubBoard(sha);
+		const out = await fakePi().read_project_tree!.execute("t1", {
+			project: "alate",
+		});
+		const dest = join(tmp, "ottr-project-tree", `alate-${sha}`);
+		expect(text(out)).toBe(
+			`Snapshot of alate at ${sha} (ref main): ${dest}\nCommitted files only, read-only, removed when this turn ends.`,
+		);
+		expect(calls).toHaveLength(1);
+		const call = calls[0]!;
+		expect(call.url).toBe("http://ottr:8080/api/projects/alate/tree");
+		expect(call.init.method).toBe("POST");
+		expect(call.init.headers).toMatchObject({
+			"content-type": "application/json",
+			origin: "http://ottr:8080",
+			"x-run-token": "run-token",
+			"x-board-token": "boot-token",
+		});
+		expect(JSON.parse(String(call.init.body))).toEqual({ ref: "main" });
+		expect(call.init).toMatchObject(longWaitFetchInit());
+		expect(readFileSync(join(dest, "a.txt"), "utf8")).toBe("alpha\n");
+		expect(readFileSync(join(dest, "sub", "b.txt"), "utf8")).toBe("beta\n");
+		const paths = walk(dest);
+		expect(paths).toHaveLength(4);
+		for (const p of paths) expect(lstatSync(p).mode & 0o222).toBe(0);
+		if (process.getuid?.() !== 0) {
+			expect(() => writeFileSync(join(dest, "a.txt"), "x")).toThrow(/EACCES/);
+			expect(() => writeFileSync(join(dest, "sub", "new.txt"), "x")).toThrow(
+				/EACCES/,
+			);
+		}
+	});
+
+	test("a sha ref rides the body", async () => {
+		setEnv(treeEnv);
+		const calls = stubBoard(sha);
+		const out = await fakePi().read_project_tree!.execute("t1", {
+			project: "alate",
+			ref: "0123456",
+		});
+		expect(text(out)).toContain("(ref 0123456)");
+		expect(JSON.parse(String(calls[0]!.init.body))).toEqual({
+			ref: "0123456",
+		});
+	});
+
+	test("the session_shutdown handler removes the snapshot", async () => {
+		setEnv(treeEnv);
+		stubBoard(sha);
+		await fakePi().read_project_tree!.execute("t1", { project: "alate" });
+		const dest = join(tmp, "ottr-project-tree", `alate-${sha}`);
+		expect(existsSync(dest)).toBe(true);
+		expect(shutdownHandlers.length).toBeGreaterThan(0);
+		for (const h of shutdownHandlers) h({ type: "session_shutdown" });
+		expect(existsSync(dest)).toBe(false);
+	});
+
+	test("a bad project name or ref makes no board call", async () => {
+		setEnv(treeEnv);
+		const calls = stubBoard(sha);
+		const tool = fakePi().read_project_tree!;
+		const badProject = await tool.execute("t1", { project: "../x" });
+		expect(text(badProject)).toStartWith("Error:");
+		expect(text(badProject)).toContain("not a project name");
+		const badRef = await tool.execute("t1", {
+			project: "alate",
+			ref: "HEAD~1",
+		});
+		expect(text(badRef)).toStartWith("Error:");
+		expect(text(badRef)).toContain("ref must be main or a commit sha");
+		expect(calls).toHaveLength(0);
+		expect(existsSync(join(tmp, "ottr-project-tree"))).toBe(false);
+	});
+
+	test("the board's refusal surfaces its reason", async () => {
+		setEnv(treeEnv);
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({ error: "project tree needs OTTR_RUN_TOKEN" }),
+				{ status: 403 },
+			)) as unknown as typeof fetch;
+		const out = await fakePi().read_project_tree!.execute("t1", {
+			project: "alate",
+		});
+		expect(text(out)).toBe(
+			"Error: read_project_tree failed (HTTP 403 - project tree needs OTTR_RUN_TOKEN).",
+		);
+	});
+
+	test("a missing or short commit header is an error and leaves no snapshot", async () => {
+		setEnv(treeEnv);
+		for (const commit of [null, "0123456"]) {
+			stubBoard(commit);
+			const out = await fakePi().read_project_tree!.execute("t1", {
+				project: "alate",
+			});
+			expect(text(out)).toStartWith("Error:");
+			expect(text(out)).toContain("x-ottr-commit");
+			expect(existsSync(join(tmp, "ottr-project-tree"))).toBe(false);
+		}
 	});
 });
 

@@ -2,6 +2,7 @@
 // Loaded per run via `--extension <abs path>`; the task runner reads the tool call
 // from omp's JSON event stream.
 
+import { tmpdir } from "node:os";
 // The OTTR-850 Acceptance grammar and the acceptance reach check: a leaf module (no
 // node builtins), shared with the board's tasks route and the retro settle.
 import {
@@ -11,10 +12,20 @@ import {
 } from "../src/acceptanceReach.ts";
 // The production check parser: a leaf module (no node or server imports).
 import { parseProductionCheck } from "../src/productionCheck.ts";
+// The read_project_tree snapshot rules: a leaf module (node builtins only).
+import {
+	extractProjectTree,
+	isFullSha,
+	PROJECT_TREE_COMMIT_HEADER,
+	projectTreePath,
+	projectTreeRef,
+	removeTree,
+} from "../src/projectTree.ts";
 // The sandbox_run tool's client: a leaf module (node builtins + the shared
 // validation contract only), so the extension keeps loading standalone.
 import {
 	longWaitFetchInit,
+	PROJECT_NAME,
 	runSandboxViaBoard,
 	sandboxRequestError,
 } from "../src/sandboxRun.ts";
@@ -98,6 +109,10 @@ interface GateSlotParams {
 	class?: unknown;
 	budgetSeconds?: unknown;
 	waitSeconds?: unknown;
+}
+interface ProjectTreeParams {
+	project?: unknown;
+	ref?: unknown;
 }
 interface Pi {
 	zod: ZodBuilder;
@@ -1112,6 +1127,57 @@ function sandboxBody(params: SandboxRunParams): {
 	};
 }
 
+// The snapshot directories this session extracted; session_shutdown removes them.
+const projectTrees = new Set<string>();
+
+// Fetch the board's archive of `project` at `ref` (docs/specs/project-tree-snapshot.md)
+// and extract it read-only under the turn's TMPDIR. Returns the ready-to-show text.
+// No client idle cut (longWaitFetchInit): a large archive can take a while to start.
+async function readProjectTree(
+	env: BoardEnv,
+	project: string,
+	ref: string,
+): Promise<string> {
+	let res: Response;
+	try {
+		res = await fetch(
+			`${env.base}/api/projects/${encodeURIComponent(project)}/tree`,
+			{
+				method: "POST",
+				...longWaitFetchInit(),
+				headers: {
+					"content-type": "application/json",
+					origin: env.base,
+					...(env.token !== "" ? { "x-board-token": env.token } : {}),
+					...(env.runToken !== "" ? { "x-run-token": env.runToken } : {}),
+				},
+				body: JSON.stringify({ ref }),
+			},
+		);
+	} catch (err) {
+		const why = err instanceof Error ? err.message : String(err);
+		return `Error: the board at ${env.base} is unreachable (${why}).`;
+	}
+	if (!res.ok) {
+		const body = (await res.json().catch(() => null)) as {
+			error?: unknown;
+		} | null;
+		const why =
+			body !== null && typeof body.error === "string" ? ` - ${body.error}` : "";
+		return `Error: read_project_tree failed (HTTP ${res.status}${why}).`;
+	}
+	const sha = (res.headers.get(PROJECT_TREE_COMMIT_HEADER) ?? "").trim();
+	if (!isFullSha(sha))
+		return `Error: read_project_tree failed: the board answered no full commit sha in ${PROJECT_TREE_COMMIT_HEADER}.`;
+	const tar = new Uint8Array(await res.arrayBuffer());
+	const dest = projectTreePath(process.env.TMPDIR || tmpdir(), project, sha);
+	const out = extractProjectTree(tar, dest);
+	if (!out.ok)
+		return `Error: read_project_tree could not extract the snapshot (${out.error}).`;
+	projectTrees.add(dest);
+	return `Snapshot of ${project} at ${sha} (ref ${ref}): ${dest}\nCommitted files only, read-only, removed when this turn ends.`;
+}
+
 export default function (pi: Pi) {
 	const z = pi.zod;
 
@@ -1555,6 +1621,44 @@ export default function (pi: Pi) {
 		});
 	}
 
+	// A read-only snapshot of another project's committed tree
+	// (docs/specs/project-tree-snapshot.md): the board archives the commit, the
+	// tool extracts it under this turn's TMPDIR. Every run kind but the retro,
+	// which runs without board env.
+	if (!retroMode) {
+		pi.registerTool({
+			name: "read_project_tree",
+			label: "Read project tree",
+			description:
+				"Read another project's committed files. The board archives the project at the ref, and the tool extracts the archive read-only under this turn's TMPDIR and returns the path. " +
+				"The snapshot holds only committed files (no uncommitted, untracked or ignored files) and no .git directory. " +
+				"It is read-only and is removed when this turn ends. Writes to the other project stay impossible: change it through a card in that project (create_task with project).",
+			parameters: z.object({
+				project: z.string().describe("Project name on this board"),
+				ref: z
+					.string()
+					.optional()
+					.describe(
+						'"main" (default, the project\'s integration target) or a commit sha (7 to 64 hex characters)',
+					),
+			}),
+			loadMode: "essential",
+			approval: "read",
+			async execute(_toolCallId: string, params: ProjectTreeParams) {
+				const project = trimmed(params.project);
+				if (!PROJECT_NAME.test(project))
+					return textResult(
+						`Error: project "${project}" is not a project name (letters, digits, dot, dash, underscore).`,
+					);
+				const ref = projectTreeRef(params.ref);
+				if ("error" in ref) return textResult(`Error: ${ref.error}.`);
+				const env = requireBoardEnv("read_project_tree");
+				if ("error" in env) return textResult(env.error);
+				return textResult(await readProjectTree(env, project, ref.ref));
+			},
+		});
+	}
+
 	// The weekly trending scout (OTTR_TRENDING=1): its two verdict tools post straight to the
 	// board, which files the proposal card, caps the proposals per scan and stores every
 	// verdict. A refusal comes back as an Error: text, never a throw.
@@ -1765,6 +1869,19 @@ export default function (pi: Pi) {
 					"a 1-3 line summary, optional details and question). The task tracker reads it to decide what happens next.",
 			};
 		}
+		return undefined;
+	});
+
+	pi.on("session_shutdown", () => {
+		for (const dir of projectTrees) {
+			try {
+				removeTree(dir);
+			} catch (err) {
+				// One stuck snapshot must not keep the others; the scratch removal at run end retries.
+				console.error(`read_project_tree: cannot remove ${dir}: ${err}`);
+			}
+		}
+		projectTrees.clear();
 		return undefined;
 	});
 }

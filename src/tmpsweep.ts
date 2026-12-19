@@ -3,7 +3,6 @@ import {
 	readdirSync,
 	readFileSync,
 	readlinkSync,
-	rmSync,
 	type Stats,
 	statfsSync,
 	utimesSync,
@@ -11,6 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { removeTree } from "./projectTree.ts";
 
 /** OTTR-754: 24 h. A top-level entry older than this goes, live holds aside. */
 const AGE_MS = 24 * 60 * 60 * 1000;
@@ -265,7 +265,8 @@ export function sweepTmpDirsLogged(
 	return swept;
 }
 
-/** The sweep decision for one top-level entry; null when it stays. rmSync runs here. */
+/** The sweep decision for one top-level entry; null when it stays. The removal
+ *  runs here, through removeTree, so a read-only project tree snapshot goes too. */
 function sweepEntry(
 	root: string,
 	name: string,
@@ -288,7 +289,7 @@ function sweepEntry(
 	if (held.some((h) => h === entryPath || h.startsWith(`${entryPath}/`)))
 		return null;
 	const bytes = sumFileBytes(entryPath);
-	rmSync(entryPath, { recursive: true, force: true });
+	removeTree(entryPath);
 	return { name, bytes };
 }
 
