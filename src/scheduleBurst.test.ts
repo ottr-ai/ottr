@@ -185,6 +185,15 @@ async function burst(
 		gstore: g,
 		defaultDir: root,
 		projects,
+		// OTTR-1470: the model switch route validates the selector against the
+		// catalog; stubbed, so the burst never reads the machine's real omp.
+		models: async () =>
+			["anthropic/claude-sonnet-5-5"].map((selector) => ({
+				id: selector,
+				selector,
+				name: selector,
+				contextWindow: null,
+			})),
 		cancel: loop.cancel,
 		stopTurn: loop.stopTurn,
 		creditStop: loop.creditStop,

@@ -6,6 +6,8 @@ A merge turn stays on the board host, as ADR 0002 requires. On Linux, a root boa
 
 The agent uses a fresh configuration view from the board's trusted home or its pinned layer. The board owns the view. The project uid cannot change its code-bearing files or directories. Merge agents never reuse a worker turn home or a project layer copy.
 
+The view carries the board's model registry. `models.db` is a snapshot of the same file the board's omp reads, so the turn's `--model` resolves what the board's model list shows (OTTR-1470). Before the spawn, a preflight reads the catalog in the prepared view. The preflight refuses a card model that this catalog cannot resolve. The refusal names the model and the card parks with that cause. The board's model route applies the same rule at save time, so a bad selector never reaches a merge turn.
+
 The project uid owns the merge agent's cache, scratch, and operational state. These writable paths do not supply configuration, plugins, extensions, skills, or Git configuration. The board retains its own uid for Git integration and push operations.
 All omp startup paths follow [the runtime path contract](worker-turn-uid-isolation.md#private-omp-startup-paths-ottr-1339).
 

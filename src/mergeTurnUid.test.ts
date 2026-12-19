@@ -27,6 +27,7 @@ import { readLayerUse } from "./layers.ts";
 import {
 	type PreparedLocalMerge,
 	prepareLocalMerge,
+	setMergeModelProbeForTests,
 	setMergeNpmHostsPathForTests,
 } from "./mergeTurnUid.ts";
 import {
@@ -203,6 +204,100 @@ function fakeChild() {
 		stderr: new PassThrough(),
 	}) as unknown as ChildProcess;
 }
+
+identityTest(
+	"the merge home's model preflight refuses a model that home cannot resolve",
+	async () => {
+		const f = fixture();
+		const env: Record<string, string | undefined> = { ...f.options.env };
+		delete env.HOME;
+		setMergeModelProbeForTests(async () => ["other/model"]);
+		try {
+			await expect(
+				prepareLocalMerge(
+					{ ...f.options.localMerge, model: "openai-codex/gpt-6.2-sol:max" },
+					project,
+					f.cwd,
+					f.sessionDir,
+					env,
+				),
+			).rejects.toThrow(
+				"the merge turn cannot start on model openai-codex/gpt-6.2-sol:max",
+			);
+		} finally {
+			setMergeModelProbeForTests(null);
+			f.cleanup();
+		}
+	},
+);
+
+identityTest(
+	"the merge home's model preflight reads the prepared home and passes a listed model",
+	async () => {
+		const f = fixture();
+		const env: Record<string, string | undefined> = { ...f.options.env };
+		delete env.HOME;
+		const homes: string[] = [];
+		setMergeModelProbeForTests(async (probeEnv) => {
+			homes.push(String(probeEnv.HOME));
+			return ["openai-codex/gpt-6.2-sol"];
+		});
+		let prepared: PreparedLocalMerge | null = null;
+		try {
+			prepared = await prepareLocalMerge(
+				{ ...f.options.localMerge, model: "openai-codex/gpt-6.2-sol:max" },
+				project,
+				f.cwd,
+				f.sessionDir,
+				env,
+			);
+			// The probe ran once, on the runtime merge home prepareMergeHome
+			// wrote — never the turn home or the board home.
+			expect(homes).toHaveLength(1);
+			expect(homes[0]).toContain("ottr-run-merge-config-");
+			expect(homes[0]).not.toBe(join(f.homesRoot, project, "home"));
+			prepared.release();
+			prepared = null;
+		} finally {
+			setMergeModelProbeForTests(null);
+			prepared?.release();
+			f.cleanup();
+		}
+	},
+);
+
+identityTest(
+	"the merge home's model preflight runs only when the identity carries a model",
+	async () => {
+		const f = fixture();
+		const env: Record<string, string | undefined> = { ...f.options.env };
+		delete env.HOME;
+		let probes = 0;
+		// An empty catalog refuses every model: if the probe ran without a
+		// model set, this preparation must fail, so probes === 0 is the proof.
+		setMergeModelProbeForTests(async () => {
+			probes += 1;
+			return [];
+		});
+		let prepared: PreparedLocalMerge | null = null;
+		try {
+			prepared = await prepareLocalMerge(
+				f.options.localMerge,
+				project,
+				f.cwd,
+				f.sessionDir,
+				env,
+			);
+			expect(probes).toBe(0);
+			prepared.release();
+			prepared = null;
+		} finally {
+			setMergeModelProbeForTests(null);
+			prepared?.release();
+			f.cleanup();
+		}
+	},
+);
 
 identityTest(
 	"sequential preparations exclude provider credentials and pin the explicit broker grant",

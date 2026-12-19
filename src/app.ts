@@ -10318,6 +10318,11 @@ export async function createApp(deps: AppDeps) {
 		// card has no live run: the pick pre-stages the model its reply turn spawns with.
 		const model = modelParam(r.body);
 		if (model instanceof Response) return model;
+		// OTTR-1470: refuse a selector the catalog cannot resolve (the merge home
+		// carries the same registry), before any hold or edit logic runs. An empty
+		// string resets to the default and never reaches this check.
+		const badModel = await cardModelResponse(model);
+		if (badModel !== null) return badModel;
 		// `resume: true` on a queued card held for a usage limit ends the hold with the switch,
 		// so the card starts on the new model; the start gate still checks that model's quota
 		// and holds again when it is used up too. An expired (or absent) hold holds nothing:

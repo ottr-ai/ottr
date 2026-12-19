@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
@@ -15,6 +16,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { prepareMergeHome } from "./mergeHome.ts";
+import { assertMergeHomeModel, type MergeModelProbe } from "./mergeTurnUid.ts";
+import { parseModelOptions } from "./models.ts";
 import { uidFixtureDir } from "./test/uidFixture.ts";
 import { projectTurnUid } from "./turnUid.ts";
 
@@ -231,5 +234,168 @@ describe("prepareMergeHome configuration copy", () => {
 		const { root, board, agent } = boardHome();
 		symlinkSync(join(agent, "self.json"), join(agent, "self.json"));
 		expect(() => prepare(root, board)).toThrow("ELOOP");
+	});
+});
+
+/** OTTR-1470: the merge home must carry the server home's model registry. The fixture
+ *  models.db holds the real omp model_cache schema (read from a live models.db), with
+ *  one provider row whose models list the incident model. The probe reads the env's
+ *  real HOME the way omp reads its registry — the model_cache rows as `omp models
+ *  --json` selectors — so the assertions exercise the snapshot prepareMergeHome wrote,
+ *  never a stand-in file. */
+function sourceModelRegistry(agent: string): void {
+	const db = new Database(join(agent, "models.db"));
+	try {
+		db.exec(`CREATE TABLE model_cache (
+	provider_id TEXT NOT NULL,
+	version INTEGER NOT NULL,
+	materialization_policy TEXT NOT NULL DEFAULT '',
+	updated_at INTEGER NOT NULL,
+	authoritative INTEGER NOT NULL DEFAULT 0,
+	static_fingerprint TEXT NOT NULL DEFAULT '',
+	header_omitted_model_ids TEXT NOT NULL DEFAULT '[]',
+	unrestorable_header_model_ids TEXT NOT NULL DEFAULT '[]',
+	header_restore_version INTEGER NOT NULL DEFAULT 0,
+	models_hash TEXT NOT NULL DEFAULT '',
+	models TEXT NOT NULL,
+	PRIMARY KEY (provider_id, materialization_policy)
+)`);
+		db.query(
+			"INSERT INTO model_cache (provider_id, version, materialization_policy, updated_at, models) VALUES (?, ?, ?, ?, ?)",
+		).run(
+			"openai-codex",
+			15,
+			"app-19.1.1:test",
+			Date.now(),
+			JSON.stringify([
+				{
+					id: "gpt-6.2-sol",
+					name: "GPT 6.2 Sol",
+					provider: "openai-codex",
+					kind: "chat",
+					contextWindow: 400000,
+				},
+			]),
+		);
+	} finally {
+		db.close();
+	}
+}
+
+const mergeHomeCatalog: MergeModelProbe = async (env) => {
+	const db = new Database(join(env.HOME ?? "", ".omp", "agent", "models.db"), {
+		readonly: true,
+	});
+	try {
+		// A registry no omp run has refreshed yet carries no model_cache table.
+		const hasCache = db
+			.query<{ n: number }, []>(
+				"SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'model_cache'",
+			)
+			.get()?.n;
+		if (!hasCache) return [];
+		const models = db
+			.query<{ models: string }, []>("SELECT models FROM model_cache")
+			.all()
+			.flatMap((row) => JSON.parse(row.models))
+			.map((m) => ({
+				id: String(m.id),
+				name: String(m.name ?? m.id),
+				kind: "chat",
+				selector: `${m.provider}/${m.id}`,
+				contextWindow:
+					typeof m.contextWindow === "number" ? m.contextWindow : null,
+			}));
+		return parseModelOptions(JSON.stringify({ models })).map((m) => m.selector);
+	} finally {
+		db.close();
+	}
+};
+
+describe("the merge home's model registry and preflight", () => {
+	linuxTest(
+		"a model only the source home lists resolves in the merge home",
+		async () => {
+			const root = mkdtempSync(join(tmpdir(), "merge-home-models-"));
+			roots.push(root);
+			const board = join(root, "board");
+			const agent = join(board, ".omp", "agent");
+			mkdirSync(agent, { recursive: true, mode: 0o755 });
+			writeFileSync(join(agent, "config.yml"), "{}\n", { mode: 0o644 });
+			sourceModelRegistry(agent);
+			const home = join(root, "home");
+			prepareMergeHome(board, board, home, join(root, "state"), owner, {});
+			const env = { HOME: home };
+			// The merge-turn preflight (OTTR-1470's acceptance) resolves the card's
+			// model, `:max` thinking suffix included.
+			await expect(
+				assertMergeHomeModel(
+					env,
+					owner,
+					"openai-codex/gpt-6.2-sol:max",
+					mergeHomeCatalog,
+				),
+			).resolves.toBeUndefined();
+			// The snapshot itself carries the source registry's row.
+			const db = new Database(join(home, ".omp", "agent", "models.db"), {
+				readonly: true,
+			});
+			try {
+				const row = db
+					.query<{ models: string }, [string]>(
+						"SELECT models FROM model_cache WHERE provider_id = ?",
+					)
+					.get("openai-codex");
+				if (row === undefined || row === null)
+					throw new Error("the snapshot lost the model_cache row");
+				expect(JSON.parse(row.models)).toEqual([
+					expect.objectContaining({ id: "gpt-6.2-sol" }),
+				]);
+			} finally {
+				db.close();
+			}
+		},
+	);
+
+	linuxTest("a model no home lists refuses with the model named", async () => {
+		const root = mkdtempSync(join(tmpdir(), "merge-home-models-"));
+		roots.push(root);
+		const board = join(root, "board");
+		const agent = join(board, ".omp", "agent");
+		mkdirSync(agent, { recursive: true, mode: 0o755 });
+		writeFileSync(join(agent, "config.yml"), "{}\n", { mode: 0o644 });
+		sourceModelRegistry(agent);
+		const home = join(root, "home");
+		prepareMergeHome(board, board, home, join(root, "state"), owner, {});
+		await expect(
+			assertMergeHomeModel(
+				{ HOME: home },
+				owner,
+				"openai-codex/gpt-9-ghost",
+				mergeHomeCatalog,
+			),
+		).rejects.toThrow(
+			"the merge turn cannot start on model openai-codex/gpt-9-ghost: unknown model openai-codex/gpt-9-ghost",
+		);
+	});
+
+	linuxTest("an empty registry refuses before the run spawns", async () => {
+		const root = mkdtempSync(join(tmpdir(), "merge-home-models-"));
+		roots.push(root);
+		const board = join(root, "board");
+		const agent = join(board, ".omp", "agent");
+		mkdirSync(agent, { recursive: true, mode: 0o755 });
+		writeFileSync(join(agent, "config.yml"), "{}\n", { mode: 0o644 });
+		// No source models.db: prepareMergeHome creates an empty one.
+		const home = join(root, "home");
+		prepareMergeHome(board, board, home, join(root, "state"), owner, {});
+		await expect(
+			assertMergeHomeModel(
+				{ HOME: home },
+				owner,
+				"openai-codex/gpt-6.2-sol:max",
+				mergeHomeCatalog,
+			),
+		).rejects.toThrow("the merge home's omp lists no models");
 	});
 });

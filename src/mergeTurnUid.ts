@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { chmodSync, chownSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -17,6 +17,8 @@ import {
 	mirrorCaPath,
 	stripHostsPin,
 } from "./mirror.ts";
+import { selectorError } from "./modelRoles.ts";
+import { parseModelOptions } from "./models.ts";
 import { runMarkerPath, touchRunMarker } from "./tmpsweep.ts";
 import {
 	closeProjectDir,
@@ -33,6 +35,10 @@ import {
 /** Only the merge dispatcher requests a local project identity. */
 export interface LocalMergeIdentity {
 	workspaceRoot: string;
+	/** The card's model selector when one is set: the merge home's model preflight
+	 *  (OTTR-1470) refuses a selector the prepared home cannot resolve, before the
+	 *  run spawns. */
+	model?: string | null;
 	/** Test fixtures replace shared roots and account files, never the uid. */
 	homesRoot?: string;
 	provisionPaths?: ProvisionPaths;
@@ -50,6 +56,89 @@ let mergeNpmHostsPathOverride: string | null = null;
 
 export function setMergeNpmHostsPathForTests(path: string | null): void {
 	mergeNpmHostsPathOverride = path;
+}
+
+/** The selectors the merge home's omp resolves, read as `omp models --json` output.
+ *  Production spawns omp in the prepared merge home env as the turn uid; tests
+ *  replace it with setMergeModelProbeForTests. */
+export type MergeModelProbe = (
+	env: Record<string, string | undefined>,
+	ids: TurnIdentity,
+) => Promise<string[]>;
+
+/** Test seam for the merge home's model probe: null runs the real omp. */
+let mergeModelProbe: MergeModelProbe | null = null;
+
+export function setMergeModelProbeForTests(
+	probe: MergeModelProbe | null,
+): void {
+	mergeModelProbe = probe;
+}
+
+function probeMergeHomeModels(
+	env: Record<string, string | undefined>,
+	ids: TurnIdentity,
+): Promise<string[]> {
+	const { promise, resolve, reject } = Promise.withResolvers<string[]>();
+	const child = spawn("omp", ["models", "--json"], {
+		stdio: ["ignore", "pipe", "pipe"],
+		env,
+		windowsHide: true,
+		uid: ids.uid,
+		gid: ids.gid,
+	});
+	let out = "";
+	let err = "";
+	child.stdout?.on("data", (c: Buffer) => (out += c));
+	child.stderr?.on("data", (c: Buffer) => (err += c));
+	// A hung probe must end the wait, or the merge turn never starts.
+	const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
+	child.on("error", (error) => {
+		clearTimeout(timer);
+		reject(
+			new Error(
+				`the merge home's model catalog probe failed to start: ${errmsg(error)}`,
+			),
+		);
+	});
+	child.on("close", (code) => {
+		clearTimeout(timer);
+		try {
+			resolve(parseModelOptions(out).map((m) => m.selector));
+		} catch {
+			reject(
+				new Error(
+					`the merge home's model catalog probe failed (exit ${code ?? "signal"}): ${err.trim() || "junk output"}`,
+				),
+			);
+		}
+	});
+	return promise;
+}
+
+/** The merge-turn model preflight (OTTR-1470): the prepared merge home's omp must
+ *  resolve the card's model, or the run dies at omp startup with "Model ... not
+ *  found" and the card parks without naming the model. The selector rule is the
+ *  model route's (selectorError, `:level` suffixes included); an empty catalog
+ *  refuses too — a merge home whose omp lists no model cannot start any listed
+ *  model either. Throws before the child spawns, so the card parks with the model
+ *  named. */
+export async function assertMergeHomeModel(
+	env: Record<string, string | undefined>,
+	ids: TurnIdentity,
+	model: string,
+	probe: MergeModelProbe = mergeModelProbe ?? probeMergeHomeModels,
+): Promise<void> {
+	const catalog = new Set(await probe(env, ids));
+	if (catalog.size === 0)
+		throw new Error(
+			`the merge turn cannot start on model ${model}: the merge home's omp lists no models`,
+		);
+	const why = selectorError(model, catalog);
+	if (why !== null)
+		throw new Error(
+			`the merge turn cannot start on model ${model}: ${why}. Switch the card's model to one the board's model list shows, or reset it to the board default.`,
+		);
 }
 
 export function mergeTurnIsolationEnabled(): boolean {
@@ -211,6 +300,12 @@ export async function prepareLocalMerge(
 			ids,
 			env,
 		);
+		// OTTR-1470: the model preflight runs on the prepared home, before the
+		// slower mirror wiring: a model the merge home cannot resolve fails the
+		// turn here, so the card parks with the model named instead of omp's
+		// bare exit at startup.
+		if (typeof request.model === "string" && request.model.trim() !== "")
+			await assertMergeHomeModel(env, ids, request.model.trim());
 		// Mirror wiring runs only after prepareMergeHome: it replaces HOME and
 		// points GRADLE_USER_HOME at the runtime merge home, and that effective
 		// HOME is the only place the merge turn's Gradle and Maven read

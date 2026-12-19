@@ -264,7 +264,16 @@ export function prepareMergeHome(
 		const target = join(state, name);
 		snapshotDatabase(
 			boardHome,
-			name === "agent.db" ? join(sourceAgent, name) : undefined,
+			// OTTR-1470: models.db is omp's model registry (the model_cache rows):
+			// the board's own omp reads it through the pinned layer's link to the
+			// flat home (docs/specs/agent-layer-switch.md, "State that stays
+			// shared"). The merge home carries the same registry, so the turn's
+			// --model resolves what the board's model list shows. Without the
+			// snapshot the merge home starts with an empty registry and omp dies
+			// with "Model ... not found" for any model only the registry lists.
+			name === "agent.db" || name === "models.db"
+				? join(sourceAgent, name)
+				: undefined,
 			target,
 		);
 		chownSync(target, ids.uid, ids.gid);

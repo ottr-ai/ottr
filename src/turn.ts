@@ -8503,7 +8503,10 @@ export function createTurnLoop(
 			// the layout grants the turn that one file (docs/specs/main-checkout-guard.md).
 			...(idn.interview && { mainFiles: ["AGENTS.md"] }),
 			...(kind === "merge" && {
-				localMerge: { workspaceRoot: dirname(e.path) },
+				// OTTR-1470: the card's model rides the merge identity, so the merge
+				// home's model preflight can refuse a selector that home cannot
+				// resolve before the run spawns.
+				localMerge: { workspaceRoot: dirname(e.path), model: route.runModel },
 			}),
 			vm:
 				vm === null || vmIssue === null

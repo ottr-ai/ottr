@@ -17,6 +17,43 @@ export interface ModelOption {
 	/** Context window in tokens from the omp catalog; null when absent or not a positive finite number. */
 	contextWindow: number | null;
 }
+/** The chat models in `omp models --json` output; [] on junk. Shared by the board's
+ *  catalog read (modelList) and the merge home's model preflight probe. */
+export function parseModelOptions(out: string): ModelOption[] {
+	const parsed = JSON.parse(out) as {
+		models?: {
+			id?: unknown;
+			selector?: unknown;
+			name?: unknown;
+			kind?: unknown;
+			contextWindow?: unknown;
+		}[];
+	};
+	return (parsed.models ?? [])
+		.filter(
+			(m) =>
+				m.kind === "chat" &&
+				typeof m.selector === "string" &&
+				m.selector.includes("/") &&
+				m.selector !== "" &&
+				typeof m.id === "string",
+		)
+		.map((m) => ({
+			id: m.id as string,
+			selector: m.selector as string,
+			name:
+				typeof m.name === "string" && m.name !== ""
+					? m.name
+					: (m.selector as string),
+			contextWindow:
+				typeof m.contextWindow === "number" &&
+				Number.isFinite(m.contextWindow) &&
+				m.contextWindow > 0
+					? m.contextWindow
+					: null,
+		}));
+}
+
 let modelsCache: Promise<ModelOption[]> | null = null;
 /** `omp models --json` chat catalog, cached for the process; a failed call retries on the next request. */
 export function modelList(
@@ -43,39 +80,7 @@ export function modelList(
 	child.on("close", () => {
 		clearTimeout(timer);
 		try {
-			const parsed = JSON.parse(out) as {
-				models?: {
-					id?: unknown;
-					selector?: unknown;
-					name?: unknown;
-					kind?: unknown;
-					contextWindow?: unknown;
-				}[];
-			};
-			const list = (parsed.models ?? [])
-				.filter(
-					(m) =>
-						m.kind === "chat" &&
-						typeof m.selector === "string" &&
-						m.selector.includes("/") &&
-						m.selector !== "" &&
-						typeof m.id === "string",
-				)
-				.map((m) => ({
-					id: m.id as string,
-					selector: m.selector as string,
-					name:
-						typeof m.name === "string" && m.name !== ""
-							? m.name
-							: (m.selector as string),
-					contextWindow:
-						typeof m.contextWindow === "number" &&
-						Number.isFinite(m.contextWindow) &&
-						m.contextWindow > 0
-							? m.contextWindow
-							: null,
-				}));
-			resolve(list);
+			resolve(parseModelOptions(out));
 		} catch {
 			modelsCache = null; // omp missing or junk output: Default-only picker, retry next request
 			resolve([]);

@@ -604,6 +604,15 @@ const app = await createTestApp({
 	// env.txt name lists for the Settings env routes; a root subdir provisioned below.
 	workersHome: root,
 	projects,
+	// OTTR-1470: the model switch route validates the selector against the catalog.
+	// Stubbed, so the route's refusals never depend on the machine's real omp catalog.
+	models: async () =>
+		["zai/glm-5.3-flash", "anthropic/claude-sonnet-5-5"].map((selector) => ({
+			id: selector,
+			selector,
+			name: selector,
+			contextWindow: null,
+		})),
 	...loopStubs(),
 	quotaSnapshot: () => quotaSnapshotImpl?.() ?? null,
 	deepen: (prompt, model) => deepenImpl(prompt, model),
@@ -9820,6 +9829,34 @@ describe("model switch route", () => {
 		expect((await store.getTask(t.id))!.model).toBeNull();
 	});
 
+	// OTTR-1470: the merge home carries the same registry as the board, so a
+	// selector the catalog cannot resolve would kill the card's merge turn at
+	// omp startup. The route refuses it here, before any hold or edit runs.
+	test("the model route refuses a selector the catalog cannot resolve and writes nothing", async () => {
+		const t = await store.createTask("pick a ghost model");
+		await store.updateTask(t.id, { state: "needs_you", needsReason: "?" });
+		const res = await post(`/api/projects/p1/tasks/${t.id}/model`, {
+			model: "openai-codex/gpt-6.2-sol:max",
+		});
+		expect(res.status).toBe(400);
+		expect(await errorOf(res)).toBe(
+			"model openai-codex/gpt-6.2-sol:max: unknown model openai-codex/gpt-6.2-sol. Omit model to use the board default, or pick provider/model from the New task model list",
+		);
+		expect((await store.getTask(t.id))!.model).toBeNull();
+	});
+
+	test("the model route refuses a selector that names no provider", async () => {
+		const t = await store.createTask("pick a role name");
+		const res = await post(`/api/projects/p1/tasks/${t.id}/model`, {
+			model: "plan",
+		});
+		expect(res.status).toBe(400);
+		expect(await errorOf(res)).toBe(
+			"plan is not a model; omit model to use the board default, or pass provider/model such as anthropic/claude-opus-5-5",
+		);
+		expect((await store.getTask(t.id))!.model).toBeNull();
+	});
+
 	test("switches the model while a task waits for a reply", async () => {
 		const t = await store.createTask("reply me");
 		await store.updateTask(t.id, { state: "needs_you", needsReason: "?" });
@@ -9863,7 +9900,7 @@ describe("model switch route", () => {
 		const edit = await store.createTask("edit hold");
 		await store.updateTask(edit.id, { holdUntil: Date.now() + 60_000 });
 		const editRes = await post(`/api/projects/p1/tasks/${edit.id}/model`, {
-			model: "x/y",
+			model: "anthropic/claude-sonnet-5-5",
 			resume: true,
 		});
 		expect(editRes.status).toBe(409);

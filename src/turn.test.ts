@@ -12995,6 +12995,7 @@ describe("package list", () => {
 		expect(record.runs[0]).not.toHaveProperty("localMerge");
 		expect(record.runs[1]).toHaveProperty("localMerge", {
 			workspaceRoot: dirname(store.path),
+			model: null,
 		});
 	});
 
@@ -13014,6 +13015,7 @@ describe("package list", () => {
 		for (const run of record.runs)
 			expect(run).toHaveProperty("localMerge", {
 				workspaceRoot: dirname(store.path),
+				model: null,
 			});
 	});
 
@@ -13093,7 +13095,10 @@ describe("package list", () => {
 							dispatches++;
 							expect(options.worker).toBeNull();
 							expect(options.vm).toBeNull();
-							expect(options.localMerge).toEqual({ workspaceRoot });
+							expect(options.localMerge).toEqual({
+								workspaceRoot,
+								model: null,
+							});
 							mkdirSync(options.cwd, { recursive: true });
 							const child = Object.assign(new EventEmitter(), {
 								stdout: new PassThrough(),
