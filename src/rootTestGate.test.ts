@@ -134,11 +134,11 @@ describe("root test gate dispatch", () => {
 		const res = await runRootTestGate({ ...baseRequest });
 		expect(res.ok).toBe(true);
 		if (!res.ok) throw new Error(`the gate failed: ${res.reason}`);
-		// Three jobs: the light fixtures, the heavy files, the filtered
-		// turn.test.ts root fixture.
-		expect(res.jobs).toBe(3);
-		expect(fetches).toHaveLength(3);
-		expect(gitSpawns).toHaveLength(3);
+		// Four jobs: the light fixtures, the heavy files, and the two filtered
+		// root fixtures (turn.test.ts, runner.test.ts).
+		expect(res.jobs).toBe(4);
+		expect(fetches).toHaveLength(4);
+		expect(gitSpawns).toHaveLength(4);
 		for (const argv of gitSpawns) {
 			// The stub's pins carry the sealed gitdir, and the lazy-fetch
 			// prohibition is the runner-side env, asserted here via the pins'
@@ -147,7 +147,7 @@ describe("root test gate dispatch", () => {
 			expect(argv).toContain("--git-dir=/tmp/ottr-gate-stub");
 			expect(argv).toContain("archive");
 		}
-		// Each job pins its own file list: light, heavy, then the filtered file.
+		// Each job pins its own file list: light, heavy, then the filtered files.
 		const first = fetches[0]?.body.job.argv[2] as string;
 		expect(first).toContain("src/turnUid.test.ts");
 		const second = fetches[1]?.body.job.argv[2] as string;
@@ -156,6 +156,12 @@ describe("root test gate dispatch", () => {
 		expect(third).toContain("src/turn.test.ts");
 		expect(third).toContain("-t");
 		expect(third).toContain("under a root runner");
+		const fourth = fetches[3]?.body.job.argv[2] as string;
+		expect(fourth).toContain("src/runner.test.ts");
+		expect(fourth).toContain("-t");
+		expect(fourth).toContain(
+			"a second-uid local run writes only its layer copy",
+		);
 		// Every job runs from /target with the identity prelude.
 		for (const f of fetches) {
 			expect(f.body.job.cwd).toBe("/target");
