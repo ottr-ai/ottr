@@ -899,10 +899,11 @@ export const MAX_DELTA_RETRIES = 2;
 /** One interrupted delta round's resume verdict, computed at the settle over the round's
  * record (the last turn's board-authored delta input plus the card's queue-time state).
  * "retry" carries the frozen input and the stamped count; "spent" carries the park
- * reason for a past-bound auto-resume; null leaves every rule at today's behavior. */
+ * reason for a past-bound auto-resume and the frozen input a gate-slot wait still
+ * re-sends (a wait is no stop, OTTR-1491); null leaves every rule at today's behavior. */
 export type DeltaRetry =
 	| { kind: "retry"; input: string; deltaRetries: number }
-	| { kind: "spent"; reason: string };
+	| { kind: "spent"; input: string; reason: string };
 
 /** The card-log/reason prefix for a past-bound interrupted round. Single producer. */
 const DELTA_RETRIES_SPENT_PREFIX = "The delta review round stopped";
@@ -965,6 +966,7 @@ export function deltaRetryVerdict(
 	return task.deltaRetries >= MAX_DELTA_RETRIES
 		? {
 				kind: "spent",
+				input: text,
 				reason: deltaRetriesSpentReason(
 					task.base,
 					task.deltaReviewHead,

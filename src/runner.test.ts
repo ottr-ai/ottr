@@ -5609,6 +5609,7 @@ describe("classify interrupted delta round", () => {
 	const retry = { kind: "retry" as const, input: frozen, deltaRetries: 1 };
 	const spent = {
 		kind: "spent" as const,
+		input: frozen,
 		reason: deltaRetriesSpentReason(base, head, 2),
 	};
 	const slotMarker = `${GATE_SLOT_WAIT} position=1`;
@@ -5639,7 +5640,7 @@ describe("classify interrupted delta round", () => {
 		});
 	});
 
-	test("a past-bound gate wait parks with the bound reason instead of requeueing", () => {
+	test("a past-bound gate wait re-sends the frozen input: a wait is no stop (OTTR-1491)", () => {
 		expect(
 			classify({
 				kind: "work",
@@ -5651,8 +5652,9 @@ describe("classify interrupted delta round", () => {
 			}),
 		).toEqual({
 			stage: "in_progress",
-			state: "needs_you",
-			needsReason: spent.reason,
+			state: "queued",
+			needsReason: `${GATE_SLOT_WAIT} - the card is queued for the host gate slot and restarts when the slot frees.`,
+			pendingPrompt: frozen,
 		});
 	});
 

@@ -12556,24 +12556,23 @@ Do not push: the server pushes with its stored credentials.`;
 	 * trails) and the round keeps supervisor authorship, because the settle recognizes
 	 * the round by the input's marker prefix — a user-titled queue would drop the base
 	 * advance. Runs before settleSteered so the steer-wait (restoreRetry) sees the
-	 * stamped Next. */
+	 * stamped Next. OTTR-1491: a queued gate-slot wait is no stop — it re-sends the
+	 * frozen input with the round's count unchanged, past the bound too, whichever
+	 * route (marker or board queue row) classified the wait. */
 	async function resumeInterruptedDelta(
 		st: TurnSettle,
 		next: Next,
 	): Promise<Next> {
 		const retry = st.deltaRetry;
-		if (retry === null) return next;
-		if (retry.kind === "spent")
-			// Only an auto-resume must stop: a park already stops, and the gate-slot
-			// wait's queue is the one auto-resume that must turn into the bound park.
-			return next.state === "queued"
-				? {
-						stage: next.stage,
-						state: "needs_you",
-						needsReason: retry.reason,
-					}
-				: next;
-		if (next.state !== "queued") return next;
+		if (retry === null || next.state !== "queued") return next;
+		const gateWait = next.needsReason?.startsWith(GATE_SLOT_WAIT) === true;
+		if (retry.kind === "spent" && !gateWait)
+			// Only an auto-resume must stop: a park already stops.
+			return {
+				stage: next.stage,
+				state: "needs_you",
+				needsReason: retry.reason,
+			};
 		const steer = (await st.store.getTask(st.id))?.pendingPrompt ?? null;
 		const prompt =
 			steer === null || steer === "" || steer === "."
@@ -12583,7 +12582,12 @@ Do not push: the server pushes with its stored credentials.`;
 			...next,
 			pendingPrompt: prompt,
 			pendingBy: "supervisor",
-			deltaRetries: retry.deltaRetries,
+			// The unchanged count still marks the Next as the round's resume, so the
+			// steer-wait below keeps the frozen input leading.
+			deltaRetries:
+				retry.kind === "retry" && !gateWait
+					? retry.deltaRetries
+					: st.task.deltaRetries,
 		};
 	}
 

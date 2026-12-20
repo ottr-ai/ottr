@@ -7781,12 +7781,13 @@ describe("turn release delta reviews", () => {
 		return { ...fixture, base, head, state, task, queued: holder.queued };
 	}
 
-	test("a gate-slot wait resumes the round's frozen input and only the review moves the base", async () => {
+	test("gate-slot waits resume the round's frozen input without spending its retries, and only the review moves the base", async () => {
 		const record = baseRecord();
 		const f = await interruptedRoundFixture(record, async () => {
-			// The first run stops on a valid gate-slot wait; the resumed run finishes.
+			// Runs 1-2 stop on a valid gate-slot wait (OTTR-1491: CLIP-237 spent its
+			// bound this way); run 3 finishes.
 			const done =
-				record.runs.length === 1
+				record.runs.length <= 2
 					? runResult({
 							outcome: {
 								status: "needs_you",
@@ -7811,30 +7812,32 @@ describe("turn release delta reviews", () => {
 		expect(queued.pendingPrompt).toContain(`\`${f.base}..${f.head}\``);
 		const frozen = queued.pendingPrompt!;
 
-		await f.loop.runTurn(f.store.name, f.task.id);
-		await eventually(async () => {
-			const t = (await f.store.getTask(f.task.id))!;
-			return t.state === "queued" || t.state === "needs_you";
-		});
-		// The gate-wait resume re-sends the frozen input, keeps the round's number and
-		// head, stamps one retry, and leaves the reviewed base alone: no review ran to
-		// its settle, so nothing is proven yet.
-		const resumed = (await f.store.getTask(f.task.id))!;
-		expect(resumed.state).toBe("queued");
-		expect(resumed.pendingPrompt).toBe(frozen);
-		expect(resumed.pendingBy).toBe("supervisor");
-		expect(resumed.deltaReviews).toBe(1);
-		expect(resumed.deltaReviewHead).toBe(f.head);
-		expect(resumed.deltaRetries).toBe(1);
-		expect(resumed.base).toBe(f.base);
+		for (let wait = 1; wait <= 2; wait++) {
+			await f.loop.runTurn(f.store.name, f.task.id);
+			await eventually(async () => {
+				const t = (await f.store.getTask(f.task.id))!;
+				return t.state === "queued" || t.state === "needs_you";
+			});
+			// Each gate-wait resume re-sends the frozen input, keeps the round's number
+			// and head, spends no retry (a wait is no stop), and leaves the reviewed base
+			// alone: no review ran to its settle, so nothing is proven yet.
+			const resumed = (await f.store.getTask(f.task.id))!;
+			expect(resumed.state).toBe("queued");
+			expect(resumed.pendingPrompt).toBe(frozen);
+			expect(resumed.pendingBy).toBe("supervisor");
+			expect(resumed.deltaReviews).toBe(1);
+			expect(resumed.deltaReviewHead).toBe(f.head);
+			expect(resumed.deltaRetries).toBe(0);
+			expect(resumed.base).toBe(f.base);
 
-		// The slot frees: the queue advance claims the card and clears its gate-slot
-		// hold, the restart's own step (OTTR-1387).
-		await f.store.updateTask(f.task.id, {
-			holdUntil: null,
-			holdKind: null,
-			holdSetAt: null,
-		});
+			// The slot frees: the queue advance claims the card and clears its gate-slot
+			// hold, the restart's own step (OTTR-1387).
+			await f.store.updateTask(f.task.id, {
+				holdUntil: null,
+				holdKind: null,
+				holdSetAt: null,
+			});
+		}
 		await f.loop.runTurn(f.store.name, f.task.id);
 		await eventually(async () => {
 			const t = (await f.store.getTask(f.task.id))!;
@@ -7848,7 +7851,7 @@ describe("turn release delta reviews", () => {
 		expect(after.deltaReviews).toBe(1);
 		expect(after.deltaRetries).toBe(0);
 		expect(record.publishRelease[0]).toMatchObject({ reviewed: f.head });
-		expect(record.runs).toHaveLength(2);
+		expect(record.runs).toHaveLength(3);
 	});
 
 	test("a model start failure auto-resumes the frozen input and an operator reply retries the record", async () => {
@@ -8128,31 +8131,63 @@ describe("turn release delta reviews", () => {
 		expect((await store.getTask(authored.id))!.state).toBe("needs_you");
 	});
 
-	test("the retry bound parks a past-bound gate wait and refuses a past-bound reply", async () => {
+	test("gate-slot waits spend no retry while two real stops spend the bound, and a past-bound reply is refused", async () => {
 		const record = baseRecord();
-		const f = await interruptedRoundFixture(record, async () => {
-			return {
-				pid: 4242,
-				done: Promise.resolve(
-					runResult({
-						outcome: {
-							status: "needs_you",
-							summary: "slot busy",
-							question: `${GATE_SLOT_WAIT} position=1`,
-						},
-					}),
-				),
-				kill: async () => {},
-			};
+		// OTTR-1491: runs alternate a gate-slot wait (no stop) and a lost worker (a
+		// real stop): wait, stop, wait, stop, wait, stop. Each real stop between the
+		// waits also ends the gate slot's own consecutive-restart count (OTTR-1387).
+		const slotWait = runResult({
+			outcome: {
+				status: "needs_you",
+				summary: "slot busy",
+				question: `${GATE_SLOT_WAIT} position=1`,
+			},
 		});
-		// Both retries are already spent when this run stops on the gate wait.
-		await f.store.updateTask(f.task.id, { deltaRetries: 2 });
+		const workerLost = runResult({
+			exitCode: 1,
+			sawTerminalEnd: false,
+			workerLost: true,
+		});
+		const f = await interruptedRoundFixture(record, async () => ({
+			pid: 4242,
+			done: Promise.resolve(
+				record.runs.length % 2 === 1 ? slotWait : workerLost,
+			),
+			kill: async () => {},
+		}));
+		const frozen = f.queued!.pendingPrompt!;
+		// The count after each run: waits keep it, real stops stamp one retry each.
+		const retriesAfter = [0, 1, 1, 2, 2];
+		for (const [i, retries] of retriesAfter.entries()) {
+			await f.loop.runTurn(f.store.name, f.task.id);
+			await eventually(async () => {
+				const t = (await f.store.getTask(f.task.id))!;
+				return t.state === "queued" || t.state === "needs_you";
+			});
+			const t = (await f.store.getTask(f.task.id))!;
+			expect({ run: i + 1, state: t.state, retries: t.deltaRetries }).toEqual({
+				run: i + 1,
+				state: "queued",
+				retries,
+			});
+			expect(t.pendingPrompt).toBe(frozen);
+			expect(t.pendingBy).toBe("supervisor");
+			expect(t.deltaReviews).toBe(1);
+			expect(t.base).toBe(f.base);
+			await f.store.updateTask(f.task.id, {
+				holdUntil: null,
+				holdKind: null,
+				holdSetAt: null,
+			});
+		}
+		// The third real stop finds the bound spent: the round parks.
 		await f.loop.runTurn(f.store.name, f.task.id);
 		await eventually(async () => {
 			const t = (await f.store.getTask(f.task.id))!;
 			return t.state === "needs_you";
 		});
 		const parked = (await f.store.getTask(f.task.id))!;
+		expect(record.runs).toHaveLength(6);
 		expect(parked.state).toBe("needs_you");
 		expect(parked.needsReason).toContain("retry bound (2) is spent");
 		expect(parked.needsReason).toContain(`\`${f.base}..${f.head}\``);

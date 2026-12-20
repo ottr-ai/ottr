@@ -200,15 +200,25 @@ resume must re-run the same frozen range. Three facts make that possible:
   supervisor authorship: the settle recognizes the round by the input's marker
   prefix, and an operator note under board scope carries no scope of its own.
 
-The resume stamps `delta_retries` (one per interrupted round, both paths share
-it). `MAX_DELTA_RETRIES = 2`: two retries per interrupted round after its
-initial attempt, shared by gate-wait resumes and operator retries. The count
-resets when a new round queues and when a round settles (the base advance rides
-the settle write, so a finished round's count is spent). A gate wait past the
-bound parks `needs_you` instead of requeueing, with the bound named; it does
-not spend another round. An operator reply past the bound takes the plain reply
-path: the turn runs the reply, the settle runs the delta gate, and the gate
-re-decides like on every other park.
+A stop's resume stamps `delta_retries` (one per interrupted round, the auto-resume
+and the operator retry share it). `MAX_DELTA_RETRIES = 2`: two retries per
+interrupted round after its initial attempt, shared by auto-resumes and operator
+retries. The count resets when a new round queues and when a round settles (the
+base advance rides the settle write, so a finished round's count is spent). An
+auto-resume past the bound parks `needs_you` instead of requeueing, with the bound
+named. It does not spend another round. An operator reply past the bound takes
+the plain reply path: the turn runs the reply, the settle runs the delta gate,
+and the gate re-decides like on every other park.
+
+A valid gate-slot wait is not a stop (OTTR-1491). Nothing failed: the round only
+waits for the host gate slot. The wait's queued Next re-sends the frozen input and
+keeps `delta_retries` at its value, also when the bound is spent. The settle keys
+on the queued Next whose reason starts with the `GATE_SLOT_WAIT` marker, so every
+route into the gate-slot wait counts the same: the marker in the question or the
+details, and the board's own queue reservation for the turn (OTTR-1482).
+The gate slot's own restart bound (OTTR-1387, `GATE_SLOT_MAX_RESTARTS`) still
+parks a jammed slot.
+Real stops keep the bound as written above.
 
 The operator's retry is the plain reply route (`POST .../reply`) on the parked
 card. When the card is an uncancelled release card at `needs_you` with no queued

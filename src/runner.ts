@@ -1049,17 +1049,15 @@ const gateSlotWaitRule: ClassifyRule = (o, stage) => {
 		if (o.result.asked !== null && o.result.asked.length > 0) return null;
 		if ((oc.question ?? "").trim() !== "") return null;
 	}
-	// OTTR-1451: an interrupted delta round resumes with its frozen input, and a
-	// past-bound round parks instead of requeueing (docs/specs/release-delta-review.md
-	// "The interrupted round"). The park outranks the gate-slot wait: stampGateSlotHold
-	// clears the spent hold on any non-marker end.
-	if (o.deltaRetry?.kind === "spent")
-		return needsAt(stage, o.deltaRetry.reason);
+	// OTTR-1451: an interrupted delta round resumes with its frozen input
+	// (docs/specs/release-delta-review.md "The interrupted round"). OTTR-1491: a gate
+	// wait is no stop, so it re-sends the frozen input even past the retry bound and
+	// never parks on it; the settle keeps the round's retry count.
 	return {
 		stage,
 		state: "queued",
 		needsReason: `${GATE_SLOT_WAIT} - the card is queued for the host gate slot and restarts when the slot frees.`,
-		pendingPrompt: deltaResumePrompt(o) ?? ".",
+		pendingPrompt: o.deltaRetry?.input ?? ".",
 	};
 };
 
