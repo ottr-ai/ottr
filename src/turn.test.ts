@@ -9282,6 +9282,67 @@ describe("turn ci watch pinning", () => {
 			}
 		}, 60_000);
 
+		test("a planted merge=union attribute cannot turn a conflict into an approval", async () => {
+			// The merge agent can write the main checkout's .gitattributes. union resolves
+			// every replay conflict by keeping both sides, so an approved commit pair that
+			// nets to a harmless edit (EVIL, then B) would carry EVIL past the gate.
+			const dir = mkdtempSync(join(tmpdir(), "turn-hold-union-"));
+			try {
+				const bare = join(dir, "origin.git");
+				run(dir, "init", "-q", "--bare", "-b", "main", bare);
+				const main = join(dir, "main");
+				run(dir, "clone", "-q", bare, main);
+				commit(main, "p.txt", "a\nb\nc\n", "base");
+				run(main, "push", "-q", "origin", "main");
+				const base = run(main, "rev-parse", "HEAD");
+				const wt = join(dir, "wt");
+				run(main, "worktree", "add", "-q", "-b", "ott/m", wt);
+				commit(wt, "p.txt", "a\nEVIL\nc\n", "c1");
+				const c1 = run(wt, "rev-parse", "HEAD");
+				commit(wt, "p.txt", "a\nB\nc\n", "c2");
+				const approvedHead = run(wt, "rev-parse", "HEAD");
+				commit(main, "p.txt", "a\nU\nc\n", "M1");
+				run(main, "push", "-q", "origin", "main");
+				const m1 = run(main, "rev-parse", "HEAD");
+				writeFileSync(join(main, ".gitattributes"), "* merge=union\n");
+				// The agent's "rebase": each replay through the planted union driver.
+				const replay = (merge: string, ours: string, theirs: string) =>
+					run(
+						main,
+						"commit-tree",
+						run(
+							main,
+							"merge-tree",
+							"--write-tree",
+							`--merge-base=${merge}`,
+							ours,
+							theirs,
+						),
+						"-p",
+						ours,
+						"-m",
+						"replay",
+					);
+				const n2 = replay(c1, replay(base, m1, c1), approvedHead);
+				expect(run(main, "show", `${n2}:p.txt`)).toContain("EVIL");
+				run(wt, "reset", "-q", "--hard", n2);
+				const { t, log, pushes } = await settle({
+					dir,
+					bare,
+					main,
+					wt,
+					base,
+					approvedHead,
+				});
+				expect(t.state).toBe("needs_you");
+				expect(t.needsReason).toBe(MERGE_HOLD_MISMATCH_REASON);
+				expect(pushes).toEqual([]);
+				expect(log).not.toContain("merge hold approved by the board");
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
 		test("a changed commit keeps the hold", async () => {
 			const f = rebasedRepo();
 			try {

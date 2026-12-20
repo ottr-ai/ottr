@@ -3437,11 +3437,25 @@ async function rebaseOnlyComparison(
 	const s = await openGitStub(mainPath, false);
 	if (!("run" in s)) return null;
 	try {
+		// The stub's work tree is the main checkout, whose .gitattributes the merge agent
+		// can write: a planted builtin driver (merge=union) turns every replay conflict
+		// into a clean merge. The empty tree as attribute source keeps the default text
+		// merge, so a conflict exits 1 and the hold stays.
+		const empty = await s.run([
+			"hash-object",
+			"--no-filters",
+			"-t",
+			"tree",
+			"/dev/null",
+		]);
+		const emptyTree = empty.stdout.trim();
+		if (empty.code !== 0 || !/^[0-9a-f]{40,64}$/.test(emptyTree)) return null;
 		const lines: string[] = [];
 		let cur = newBase;
 		let next = 0;
 		for (const c of approved) {
 			const m = await s.run([
+				`--attr-source=${emptyTree}`,
 				"merge-tree",
 				"--write-tree",
 				`--merge-base=${c.parent}`,
