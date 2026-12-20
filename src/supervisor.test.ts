@@ -19,6 +19,7 @@ import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import type { HostFaultReport } from "./hostFaults.ts";
 import type { MainFinding, MainOp } from "./mainCheckout.ts";
 import { mainCheckoutOps } from "./mainCheckoutOps.ts";
+import { MERGE_RULES_HEAD } from "./mergeRules.ts";
 import { liveImageHolds } from "./productionProbe.ts";
 import {
 	ARCH_REVIEW_MARKER,
@@ -3585,6 +3586,65 @@ describe("dependabotPrompt", () => {
 		expect(dependabotPrompt(2, "o/r", "x".repeat(250)).split("\n", 1)[0]).toBe(
 			`Dependabot PR #2 (https://github.com/o/r/pull/2): ${"x".repeat(200)}`,
 		);
+	});
+});
+
+describe("merge rules pass (OTTR-1475)", () => {
+	const OLD =
+		"## Merge turn\n1. Integrate: run `git merge --ff-only <branch>` in the main checkout.\n";
+
+	async function rulesProject(name: string, agents: string) {
+		const main = join(root, name, "main");
+		mkdirSync(main, { recursive: true });
+		writeFileSync(join(main, "AGENTS.md"), agents);
+		const store = await ProjectStore.open(join(root, name, "store"));
+		return { main, store, e: entry(store, { name, path: main }) };
+	}
+	const filed = async (store: ProjectStore) =>
+		(await store.listTasks()).filter((t) =>
+			t.prompt.startsWith(MERGE_RULES_HEAD),
+		);
+
+	test("files one board card with the line and no duplicate while it is open", async () => {
+		const { store, e } = await rulesProject("rules-open", OLD);
+		const ops = fakeOps();
+		await tick(new Map([[e.name, e]]), ops);
+		await tick(new Map([[e.name, e]]), ops);
+		const cards = await filed(store);
+		expect(cards).toHaveLength(1);
+		expect(cards[0]!.prompt).toContain(
+			"- AGENTS.md:2 (git merge --ff-only): 1. Integrate:",
+		);
+		expect(cards[0]!.promptAuthor).toBe("board");
+		expect(ops.calls.scheduled).toBe(1);
+	});
+
+	test("a closed card blocks the same findings; changed findings file a new card", async () => {
+		const { main, store, e } = await rulesProject("rules-closed", OLD);
+		const ops = fakeOps();
+		await tick(new Map([[e.name, e]]), ops);
+		const [card] = await filed(store);
+		await store.updateTask(card!.id, { stage: "done", cancelledAt: 5 });
+		await tick(new Map([[e.name, e]]), ops);
+		expect(await filed(store)).toHaveLength(1);
+		writeFileSync(join(main, "AGENTS.md"), `\n${OLD}`);
+		await tick(new Map([[e.name, e]]), ops);
+		const cards = await filed(store);
+		expect(cards).toHaveLength(2);
+		expect(cards.some((c) => c.prompt.includes("AGENTS.md:3 "))).toBe(true);
+	});
+
+	test("a fixed rules file and a CLAUDE.md git push outside the merge steps file nothing", async () => {
+		const { main, store, e } = await rulesProject(
+			"rules-fixed",
+			"## Merge turn\n1. Report integrated. Never run git push: the server pushes main.\n",
+		);
+		writeFileSync(
+			join(main, "CLAUDE.md"),
+			"## Release\nRun `git push --tags`.\n",
+		);
+		await tick(new Map([[e.name, e]]), fakeOps());
+		expect(await filed(store)).toEqual([]);
 	});
 });
 
