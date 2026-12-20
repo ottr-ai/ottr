@@ -136,6 +136,7 @@ const baseSettings = {
 	prReviews: false,
 	prMode: false,
 	microVm: false,
+	autoDeltaReview: true,
 	setupChecklist: false,
 	targetBranch: null,
 	originUrl: null,
@@ -921,6 +922,27 @@ describe("ProjectSettingsForm target branch", () => {
 				onChangeOf(input)({ target: { checked: true }, currentTarget: input });
 			});
 			expect(postBody?.forkMergeHold).toBe(true);
+		} finally {
+			await unmount();
+		}
+	});
+
+	test("the Releases card shows the late-commit review switch and toggling posts it", async () => {
+		let postBody: Record<string, unknown> | undefined;
+		const fetchMock = projectFormFetch(project, (body) => {
+			postBody = body;
+		});
+		const { container, unmount } = await mountForm(project, fetchMock);
+		try {
+			const input = container.querySelector<HTMLInputElement>(
+				'#project-releases-section [data-setting-key="autoDeltaReview"] input[type="checkbox"]',
+			);
+			if (input === null) throw new Error("late-commit switch did not render");
+			expect(input.checked).toBe(true);
+			await act(async () => {
+				onChangeOf(input)({ target: { checked: false }, currentTarget: input });
+			});
+			expect(postBody).toEqual({ autoDeltaReview: false });
 		} finally {
 			await unmount();
 		}

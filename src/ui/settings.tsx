@@ -10606,6 +10606,14 @@ function ProjectReviewsCards({
 								/>
 							</label>
 						</DefRow>
+						<CheckRow
+							settingKey="autoDeltaReview"
+							name="Review late commits by itself"
+							desc="When commits land on the target after the release review, the release card reviews them in the same card. Off: the card waits, and you start the delta review from the card."
+							checked={st.autoDeltaReview}
+							save={(v) => send({ autoDeltaReview: v })}
+							act={act}
+						/>
 					</>
 				)}
 			</SaveCard>

@@ -46,14 +46,17 @@ remotely therefore makes the range non-empty before the publish tags it. Then:
   `merge_head`, in done order, and nothing else (`lateRangeFromFindings`): the gate
   queues a delta review turn whose prompt names the decided pair `base..head` — never a
   settle snapshot.
-- Any other non-empty range: the card parks `needs_you` with the offer reason below; the
+- Any other non-empty range: when the project setting `autoDeltaReview` is on (the
+  default), the gate queues the delta review turn like the exact-shape range above. When
+  the setting is off, the card parks `needs_you` with the offer reason below, and the
   drawer action starts the delta review.
 
-The exact shape is required because the drawer's positional marks cannot prove
-provenance: a direct push inside a finding's segment carries the same "review fix" mark
-as the finding's own merge. Only a range whose every commit is a recorded finding merge
-head starts on its own; a finding card whose integration added several commits makes the
-rule false and the operator starts the delta instead.
+The exact shape is required for a start without the setting because the drawer's
+positional marks cannot prove provenance: a direct push inside a finding's segment
+carries the same "review fix" mark as the finding's own merge. With `autoDeltaReview` on,
+the board starts the delta for every late range, because the operator started every
+offered delta by hand (VELV-405, CLIP-237). The round bound still applies. A project
+that wants to sanction each direct push turns the setting off.
 
 Skip rule: none. The gate has no reply bypass — a user reply to any park (the offer,
 the bound, a release-command failure, an ask) runs the gate again on the reply's settle,
@@ -125,22 +128,44 @@ moves in a settle that just reviewed the range it moves to: a queued-but-never-r
 (a dead worker, a model outage) leaves the base alone, so the next range re-covers the
 unreviewed commits and the notes never lose them.
 
+The settle reads `findingsCheckedAt` from the store row, never from the turn-start
+snapshot. The release review's check stamped the card, and each finding the delta round
+records clears the stamp during the run (`appendReviewFinding`). A snapshot read sees the
+old stamp, skips the check, and the next tick parks the card with "waiting for the
+review's stored findings to be checked" (VELV-405). The fresh read starts the check in
+the delta round's own settle, so the round's findings are checked and filed with no
+reply.
+
+### The review check retry
+
+The review check runs two attempts in the settle. When the last allowed attempt fails
+because the verdict is not valid JSON, the settle runs one more attempt before it parks
+(VELV-405 parked twice on this failure, and a re-run fixed it). Only one extra attempt
+runs. A usage-limit hold and every other failure keep the two-attempt rule. The park
+reason names the number of attempts that failed.
+
 ### Why the automatic start is safe
 
 The release hold (`reviewHoldFor`) keeps every merge but the release's own findings off
 the target from the release card's creation until the card lands done. A late range made
 exactly of the findings' merge commits is the release's own sanctioned fixes:
 re-reviewing them without a new operator decision cannot pull in foreign work. The
-exact-shape rule is what makes that safe — positional marks would pass an outside push
-inside a finding's segment. Any other range shape — a direct push, a multi-commit
-finding integration — parks for the operator, whose one drawer click starts the delta.
+exact-shape rule is what makes that safe without the setting — positional marks would
+pass an outside push inside a finding's segment. With `autoDeltaReview` on, any other
+range shape — a direct push, a multi-commit finding integration — also starts the delta:
+the delta reviews the late commits read-only, and the publish still ships only reviewed
+commits. With the setting off, those shapes park for the operator, whose one drawer
+click starts the delta.
 `deltaReviewHead` is queue-time state: it picks the head the queued turn checks out and
 names the commit this round's settle may advance the base to, nothing else.
 
 ### Start actions
 
-- Automatic: the gate queues the delta when the range is exactly the done findings'
-  merge commits and `deltaReviews < MAX_DELTA_ROUNDS`.
+- Automatic: the gate queues the delta when `deltaReviews < MAX_DELTA_ROUNDS` and the
+  range is exactly the done findings' merge commits, or `autoDeltaReview` is on.
+- Setting: `autoDeltaReview: boolean`, default `true` (`DEFAULT_SETTINGS`,
+  `POST /api/projects/:project/settings`, the Releases card of the project settings).
+  The settings table stores key/value rows, so the setting needs no schema change.
 - Operator: `POST /api/projects/:project/tasks/:id/delta-review` (the drawer's
   "Review the late commits" button in the late-commits section). The route resolves the
   head the same fetched way the settle's gate does, and refuses (409) unless the card is
@@ -279,8 +304,10 @@ fresh databases. No CHECK constraint changes, so no table rebuild.
 
 - A fresh review card per late range: rejected — the release command would race the tag
   and the operator starts a second release, which is the failure this card removes.
-- Automatic start on every late range: rejected — a direct push may carry intent only the
-  operator can sanction.
+- Automatic start on every late range with no setting: rejected — a direct push may carry
+  intent only the operator can sanction. The `autoDeltaReview` setting keeps that choice
+  for each project. The default is on because the operator started every offered delta
+  by hand.
 - Move the base when the delta is queued instead of settled: rejected — the base is the
   reviewed-of-record; moving before the review would let a publish slip past an
   unreviewed head when the delta fails to dispatch.
@@ -291,8 +318,16 @@ fresh databases. No CHECK constraint changes, so no table rebuild.
   card with one finding card; the finding merges and moves the target; a delta review with
   no finding runs; the release command fake receives the head as `OTTR_RELEASE_COMMIT`,
   and the card publishes.
-- A test: a late commit from outside the board does not start an automatic delta review,
-  and the card parks with the offer; the drawer offers the action.
+- A test: with `autoDeltaReview` off, a late commit from outside the board does not start
+  an automatic delta review, and the card parks with the offer; the drawer offers the
+  action.
+- A test, real store: with the default setting, the same late range queues the delta
+  review round with no park.
+- A test, real store: a delta round on a card whose earlier check stamped
+  `findingsCheckedAt` records a finding, the same settle checks and files it, and the
+  next tick does not park with the unchecked-findings hold.
+- A test, real store: two review check attempts without a JSON verdict run a third
+  attempt, and its valid verdict files the findings with no park.
 - A test: a delta review with a finding holds the card, and the second delta's range is
   only the commits after the first delta's head.
 - A test: the round bound parks the card with the bound reason.

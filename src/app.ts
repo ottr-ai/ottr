@@ -2158,6 +2158,7 @@ const BOOLEAN_SETTING_FIELDS = [
 	"codeScanWatch",
 	"codeScanAutoStart",
 	"dependabotWarn",
+	"autoDeltaReview",
 	"ompWatch",
 	"microVm",
 	"setupChecklist",

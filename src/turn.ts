@@ -2479,6 +2479,23 @@ function pickLeadMatch(
 const CHECK_MAX_TIME = "1800";
 const CHECK_LIMIT_MS = 30 * 60 * 1000;
 
+/** The review check's failure when its final text holds no JSON verdict. */
+const INVALID_CHECK_VERDICT = "the check verdict was not valid JSON";
+
+/** The review check attempts' result (reviewCheckLoop). */
+interface ReviewCheckRun {
+	kept: { id: number; finding: RecordedFinding }[];
+	dropped: { id: number; finding: RecordedFinding; reason: string }[];
+	checkMs: number;
+	checkFailed: string | null;
+	checkModel: string | null;
+	checkWarn: "same model" | "same vendor" | null;
+	hold: UsageHold | null;
+	limitHit: boolean;
+	/** The check runs this flow started. */
+	attempts: number;
+}
+
 /** OTTR-1375: the merge turn that ran inside this turn's guard window — the agent
  * of such a turn may have moved main per its project's AGENTS.md, so the latch
  * ask names its card. The latest started overlapping merge turn wins. Null when
@@ -4440,9 +4457,9 @@ export function createTurnLoop(
 	 * the card — and the only way past it without a delta is a proved-empty late range.
 	 * A user reply never skips it: a reply to any park runs the gate again on the
 	 * reply's settle, because a reply approves nothing but the text it answers. At the
-	 * round bound or with commits in the range that no finding card's merge explains:
-	 * park needs_you. A range that is exactly the done findings' merge commits: queue a
-	 * delta review turn.
+	 * round bound: park needs_you. A range that is exactly the done findings' merge
+	 * commits, or any range while the project's `autoDeltaReview` is on: queue a delta
+	 * review turn. Other ranges with the setting off park with the drawer offer.
 	 *
 	 * The gate is the single authority for the delta's range pair, and the queue decision
 	 * carries the exact pair it decided on — every queued prompt is built from the pair
@@ -4466,13 +4483,16 @@ export function createTurnLoop(
 		if (info.marked.length === 0) return { kind: "publish" };
 		if (current.deltaReviews >= MAX_DELTA_ROUNDS)
 			return { kind: "park", reason: deltaBoundReason(current.deltaReviews) };
-		// Provenance is exact, not positional: only a range made precisely of the done
-		// findings' merge commits starts on its own.
+		// Provenance is exact, not positional: without the setting, only a range made
+		// precisely of the done findings' merge commits starts on its own.
 		const inRange = new Set(info.marked.map((c) => c.sha));
 		const anchored = (await releaseFindingHeads(e.store, current)).filter((h) =>
 			inRange.has(h),
 		);
-		if (lateRangeFromFindings(info.marked, anchored))
+		if (
+			lateRangeFromFindings(info.marked, anchored) ||
+			(await e.store.getSettings()).autoDeltaReview
+		)
 			return {
 				kind: "queue",
 				base,
@@ -12759,6 +12779,14 @@ Do not push: the server pushes with its stored credentials.`;
 		return next;
 	}
 
+	/** The card's live review-check stamp. A finding the run recorded clears the stamp in
+	 * the store after the turn-start snapshot (appendReviewFinding), so the snapshot's
+	 * stamp would skip the check over that finding (VELV-405's delta round). */
+	async function liveFindingsCheckedAt(st: TurnSettle): Promise<number | null> {
+		const row = await st.store.getTask(st.id);
+		return row === null ? st.task.findingsCheckedAt : row.findingsCheckedAt;
+	}
+
 	/** A review card classified done: findings recorded this run hold the card at merging/idle
 	 * with FINDINGS_HOLD; stored findings the check never covered hold it with
 	 * UNCHECKED_FINDINGS_HOLD. The check below files the kept ones while the card is still
@@ -12771,7 +12799,7 @@ Do not push: the server pushes with its stored credentials.`;
 		const stored = await st.store.listReviewFindings(st.id);
 		const tasks = await st.store.listTasks();
 		const hold =
-			st.task.findingsCheckedAt === null &&
+			(await liveFindingsCheckedAt(st)) === null &&
 			stored.length > 0 &&
 			stored.some(
 				(f) =>
@@ -14450,8 +14478,8 @@ Do not push: the server pushes with its stored credentials.`;
 		st.reviewFindings = [];
 		if (
 			st.idn.reviewCard &&
-			st.task.findingsCheckedAt === null &&
-			(next.stage === "merging" || next.state === "needs_you")
+			(next.stage === "merging" || next.state === "needs_you") &&
+			(await liveFindingsCheckedAt(st)) === null
 		) {
 			const stored = await st.store.listReviewFindings(st.id);
 			const tasks = await st.store.listTasks();
@@ -14926,38 +14954,16 @@ Do not push: the server pushes with its stored credentials.`;
 		return false;
 	}
 
-	/** Runs the review-check attempts (two, then the user decides: a half-checked review files
-	 * no cards). A usage limit reruns the check on the role's fallback provider when one
-	 * has quota, else it holds until the reset (it fails the same way until then).
+	/** Runs the review-check attempts (see reviewCheckLoop) after the routing note.
 	 * Null: a credit stop or a taken-over check stopped the turn. */
 	async function reviewCheckAttempts(
 		st: TurnSettle,
 		selected: RecordedFinding[],
-	): Promise<{
-		kept: { id: number; finding: RecordedFinding }[];
-		dropped: { id: number; finding: RecordedFinding; reason: string }[];
-		checkMs: number;
-		checkFailed: string | null;
-		checkModel: string | null;
-		checkWarn: "same model" | "same vendor" | null;
-		hold: UsageHold | null;
-		limitHit: boolean;
-	} | null> {
+	): Promise<ReviewCheckRun | null> {
 		const built = await reviewCheckInput(st, selected);
 		// The routing's fallback explanation, once per check flow, before the first attempt.
 		if (built.note !== null) await st.log(built.note);
-		const loop = await reviewCheckLoop(st, selected, built);
-		if (loop === null) return null;
-		return {
-			kept: loop.kept,
-			dropped: loop.dropped,
-			checkMs: loop.checkMs,
-			checkFailed: loop.checkFailed,
-			checkModel: loop.checkModel,
-			checkWarn: loop.checkWarn,
-			hold: loop.hold,
-			limitHit: loop.limitHit,
-		};
+		return await reviewCheckLoop(st, selected, built);
 	}
 
 	/** The review check's input as data: the findings (numbered from 1), the frozen sha, the
@@ -15023,8 +15029,10 @@ Do not push: the server pushes with its stored credentials.`;
 	}
 
 	/** The review check attempts (two, then the user decides: a half-checked review files no
-	 * cards). A usage limit reruns the check on the role's fallback provider when one has
-	 * quota; with none it holds until the reset (it fails the same way until then).
+	 * cards). When the last allowed attempt fails with no JSON verdict, one more attempt runs
+	 * before the park (VELV-405: a re-run fixed that failure). A usage limit reruns the check
+	 * on the role's fallback provider when one has quota; with none it holds until the reset
+	 * (it fails the same way until then).
 	 * Null: a credit stop or a taken-over check stopped the turn. */
 	async function reviewCheckLoop(
 		st: TurnSettle,
@@ -15036,16 +15044,7 @@ Do not push: the server pushes with its stored credentials.`;
 			checkModel: string | null;
 			checkWarn: "same model" | "same vendor" | null;
 		},
-	): Promise<{
-		kept: { id: number; finding: RecordedFinding }[];
-		dropped: { id: number; finding: RecordedFinding; reason: string }[];
-		checkMs: number;
-		checkFailed: string | null;
-		checkModel: string | null;
-		checkWarn: "same model" | "same vendor" | null;
-		hold: UsageHold | null;
-		limitHit: boolean;
-	} | null> {
+	): Promise<ReviewCheckRun | null> {
 		let kept: { id: number; finding: RecordedFinding }[] = selected.map(
 			(finding, i) => ({ id: i + 1, finding }),
 		);
@@ -15062,7 +15061,10 @@ Do not push: the server pushes with its stored credentials.`;
 		let checkModel = built.checkModel;
 		let checkWarn = built.checkWarn;
 		const tried = new Set<string>();
-		for (let attempt = 1; hold === null && attempt <= 2; attempt++) {
+		let maxAttempts = 2;
+		let attempts = 0;
+		for (let attempt = 1; hold === null && attempt <= maxAttempts; attempt++) {
+			attempts = attempt;
 			// OTTR-1364: the check role's quota pick before each attempt, the retry included:
 			// a limit the report shows after the first attempt moves the retry to the chain.
 			const pre = await checkQuotaPick(
@@ -15140,6 +15142,17 @@ Do not push: the server pushes with its stored credentials.`;
 				hold = rateLimitHold(wait);
 				break;
 			}
+			// VELV-405: a verdict that is not valid JSON gets one more attempt before the
+			// park, unless the card was cancelled while the check ran.
+			if (
+				checkFailed === INVALID_CHECK_VERDICT &&
+				attempt === maxAttempts &&
+				maxAttempts === 2 &&
+				(await st.store.getTask(st.id))?.cancelledAt === null
+			) {
+				maxAttempts = 3;
+				await st.log(`- ${INVALID_CHECK_VERDICT}: one more check attempt`);
+			}
 		}
 		return {
 			kept,
@@ -15150,6 +15163,7 @@ Do not push: the server pushes with its stored credentials.`;
 			checkWarn,
 			hold,
 			limitHit,
+			attempts,
 		};
 	}
 
@@ -15173,7 +15187,7 @@ Do not push: the server pushes with its stored credentials.`;
 			if (verdicts === null)
 				return {
 					split: null,
-					failed: "the check verdict was not valid JSON",
+					failed: INVALID_CHECK_VERDICT,
 					limitHit: false,
 				};
 			return {
@@ -15293,7 +15307,7 @@ Do not push: the server pushes with its stored credentials.`;
 	 * for a re-run. A passing check logs the dropped findings instead. */
 	async function settleReviewCheckFailure(
 		st: TurnSettle,
-		attempt: NonNullable<Awaited<ReturnType<typeof reviewCheckAttempts>>>,
+		attempt: ReviewCheckRun,
 	): Promise<void> {
 		const originalLog = st.log;
 		const lines: string[] = [];
@@ -15322,7 +15336,7 @@ Do not push: the server pushes with its stored credentials.`;
 					await st.store.updateTask(st.id, {
 						stage: "in_progress",
 						state: "needs_you",
-						needsReason: `The review check failed${attempt.limitHit ? "" : " twice"}: ${attempt.checkFailed}. Reply to re-run the review, or cancel the card.`,
+						needsReason: `The review check failed${attempt.limitHit ? "" : attempt.attempts > 2 ? ` ${attempt.attempts} times` : " twice"}: ${attempt.checkFailed}. Reply to re-run the review, or cancel the card.`,
 						// The check ran past the limit: the probe count clears.
 						holdAttempts: 0,
 					});

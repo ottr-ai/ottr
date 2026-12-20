@@ -375,6 +375,8 @@ export interface ProjectSettings {
 	ompWatch: boolean;
 	/** Warn on the project page when Dependabot alerts are off for the repo on GitHub, with a link to enable them (on by default; docs/specs/dependabot-warning.md). */
 	dependabotWarn: boolean;
+	/** Start a release's delta review by itself when late commits would park the card with the drawer offer (on by default; docs/specs/release-delta-review.md). */
+	autoDeltaReview: boolean;
 	/** Board shows the "Finish setting up" checklist while true; set on add, cleared by dismiss/wizard-done. */
 	setupChecklist: boolean;
 	/**

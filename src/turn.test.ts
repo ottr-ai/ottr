@@ -62,6 +62,7 @@ import {
 	ARCH_REVIEW_MARKER,
 	BOARD_CHECK_PROMPT,
 	DEEPEN_POINTS,
+	DELTA_REVIEW_INPUT_PREFIX,
 	DEP_HELD_PROMPT,
 	deltaReviewPrompt,
 	followUpPrompt,
@@ -6769,7 +6770,7 @@ describe("turn release delta reviews", () => {
 		expect(record.runs[0]!.cwd).toBe(wt);
 	});
 
-	test("a late commit from outside the board parks with the drawer offer instead of a delta", async () => {
+	test("a late commit from outside the board parks with the drawer offer when autoDeltaReview is off", async () => {
 		const record = baseRecord();
 		const { store, projects, loop } = await setupWith(record, {
 			lateCommits: async () => [
@@ -6783,6 +6784,7 @@ describe("turn release delta reviews", () => {
 			}),
 		});
 		projects.get(store.name)!.target = "origin/main";
+		await store.setSettings({ autoDeltaReview: false });
 		const task = await heldRelease(store, { base: "c1", wt: "wt" });
 
 		await loop.schedule();
@@ -6800,6 +6802,152 @@ describe("turn release delta reviews", () => {
 		expect(after.deltaReviews).toBe(0);
 		expect(record.publishRelease).toHaveLength(0);
 		expect(record.runReleaseCommand).toHaveLength(0);
+	});
+
+	test("with the default autoDeltaReview, a late commit from outside the board queues the delta instead of the offer park", async () => {
+		const record = baseRecord();
+		const { store, projects, loop } = await setupWith(record, {
+			lateCommits: async () => [
+				{ sha: "c3", subject: "feat: outside work", body: "", reviewed: false },
+				{ sha: "c2", subject: "fix: a found bug", body: "", reviewed: true },
+			],
+			resolveTarget: async () => ({
+				target: "origin/main",
+				sha: "c3",
+				warning: null,
+			}),
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const task = await heldRelease(store, { base: "c1", wt: "wt" });
+
+		// The tick's settle runs the gate: the offer range starts the round by itself.
+		await loop.schedule();
+		await flushPromises();
+		await eventually(async () => {
+			const t = await store.getTask(task.id);
+			return t?.state === "queued" || t?.state === "needs_you";
+		});
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("queued");
+		expect(after.needsReason).toBeNull();
+		expect(after.deltaReviews).toBe(1);
+		expect(after.deltaReviewHead).toBe("c3");
+		expect(after.pendingBy).toBe("supervisor");
+		expect(after.pendingPrompt).toStartWith(DELTA_REVIEW_INPUT_PREFIX);
+		expect(after.pendingPrompt).toContain("`c1..c3` (2 commits)");
+		expect(record.publishRelease).toHaveLength(0);
+		expect(record.runReleaseCommand).toHaveLength(0);
+	});
+
+	test("a delta round on a checked release card checks and files its new finding in the same settle", async () => {
+		const record = baseRecord();
+		const checkRuns: unknown[] = [];
+		const found: RecordedFinding = {
+			prompt: "Important bug in the range",
+			model: null,
+			rank: 1,
+			security: null,
+		};
+		const { store, projects, loop } = await setupWith(record, {
+			lateCommits: async (_p: string, base: string) =>
+				marked.filter((m) => m.sha !== base),
+			resolveTarget: async () => ({
+				target: "origin/main",
+				sha: c2,
+				warning: null,
+			}),
+			reviewCheck: () => true,
+			publishRelease: async (o: unknown) => {
+				record.publishRelease.push(o);
+				return "tagged";
+			},
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				if (o.maxTime) {
+					// The second-model check over the round's stored finding.
+					checkRuns.push(o);
+					return {
+						pid: 4243,
+						done: Promise.resolve(
+							runResult({
+								finalText: JSON.stringify([{ id: 1, keep: true, reason: "" }]),
+							}),
+						),
+						kill: async () => {},
+					};
+				}
+				record.runs.push(o);
+				await o.onSession?.("sess-1");
+				// The run stores the finding as it arrives: the store clears the stamp.
+				await o.onRecorded?.(found);
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome: { status: "answered", summary: "delta done" },
+							recorded: [found],
+						}),
+					),
+					kill: async () => {},
+				};
+			},
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const dir = store.path;
+		const [c1, c2] = realRepo(dir, ["seed", "chore: mid"]) as [string, string];
+		const marked = [
+			{ sha: c2, subject: "chore: mid", body: "", reviewed: true },
+		];
+		const wt = join(store.worktreesDir, "r1");
+		execFileSync("git", ["worktree", "add", "-q", wt, "-b", "ott/r1", c1], {
+			cwd: dir,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		const task = await heldRelease(store, { base: c1, wt });
+		// The release review's own check already ran: the card carries its stamp.
+		await store.updateTask(task.id, { findingsCheckedAt: Date.now() });
+		const merged = await store.createTask("fix the found bug");
+		await store.updateTask(merged.id, {
+			followUpOf: task.id,
+			stage: "done",
+			state: "idle",
+			mergeHead: c2,
+		});
+
+		await loop.schedule();
+		await flushPromises();
+		await eventually(async () => {
+			const t = await store.getTask(task.id);
+			return t?.state === "queued" || t?.state === "needs_you";
+		});
+		expect((await store.getTask(task.id))!.state).toBe("queued");
+		await loop.runTurn(store.name, task.id);
+		await eventually(async () => {
+			const t = await store.getTask(task.id);
+			return t?.stage === "merging" || t?.state === "needs_you";
+		});
+
+		// The round's own settle ran the check and filed the kept finding.
+		expect(checkRuns).toHaveLength(1);
+		const filed = (await store.listTasks()).filter(
+			(t) => t.followUpOf === task.id && t.prompt === found.prompt,
+		);
+		expect(filed).toHaveLength(1);
+		let after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("idle");
+		expect(after.needsReason).toBe(FINDINGS_HOLD);
+		expect(after.findingsCheckedAt).not.toBeNull();
+
+		// The next tick finds nothing unchecked: no park for a reply.
+		await loop.schedule();
+		await flushPromises();
+		after = (await store.getTask(task.id))!;
+		expect(after.state).not.toBe("needs_you");
+		expect(after.needsReason).not.toBe(UNCHECKED_FINDINGS_HOLD);
+		expect(checkRuns).toHaveLength(1);
 	});
 
 	test("a delta review with findings holds, and the second delta covers only the newer range", async () => {
@@ -7134,7 +7282,7 @@ describe("turn release delta reviews", () => {
 		expect(after.pendingPrompt).not.toContain(`\`${c1}..`);
 	});
 
-	test("an outside commit inside a finding's segment parks instead of auto-starting", async () => {
+	test("with autoDeltaReview off, an outside commit inside a finding's segment parks instead of auto-starting", async () => {
 		const record = baseRecord();
 		const { store, projects, loop } = await setupWith(record, {
 			// The drawer's positional marks call both commits review fixes — a direct push
@@ -7156,6 +7304,7 @@ describe("turn release delta reviews", () => {
 			}),
 		});
 		projects.get(store.name)!.target = "origin/main";
+		await store.setSettings({ autoDeltaReview: false });
 		const task = await heldRelease(store, { base: "c1", wt: "wt" });
 		const finding = await store.createTask("fix the found bug");
 		await store.updateTask(finding.id, {
@@ -7300,6 +7449,8 @@ describe("turn release delta reviews", () => {
 			stdio: "ignore",
 			env: fixtureGitEnv(),
 		});
+		// The offer park needs the setting off: the default starts the round by itself.
+		await store.setSettings({ autoDeltaReview: false });
 		const task = await heldRelease(store, { base: c1, wt });
 		const finding = await store.createTask("fix the found bug");
 		await store.updateTask(finding.id, {
@@ -7533,6 +7684,8 @@ describe("turn release delta reviews", () => {
 			},
 		});
 		projects.get(store.name)!.target = "origin/main";
+		// The setting off keeps the offer park, which names the remote commit's count.
+		await store.setSettings({ autoDeltaReview: false });
 		const task = await heldRelease(store, { base: "c1", wt: "wt" });
 
 		await loop.schedule();
@@ -29607,12 +29760,67 @@ describe("turn survivor round 5 — post-finish branch", () => {
 		);
 	});
 
-	test("a check without a JSON verdict twice parks the review with that reason and writes no findings report", async () => {
+	test("a check without a JSON verdict three times parks the review with that reason and writes no findings report", async () => {
 		const record = baseRecord();
 		record.recorded = [finding("Bug A", 1)];
 		const { store, loop } = await reviewSetup(record, {}, [
 			runResult({ finalText: "no verdict here" }),
 			runResult({ finalText: "still no verdict" }),
+			runResult({ finalText: "no verdict again" }),
+		]);
+		const review = await reviewCard(store);
+		await loop.runTurn(store.name, review.id);
+		expect(record.runs).toHaveLength(4);
+		expect(await kidsOf(store, review.id)).toEqual([]);
+		const after = (await store.getTask(review.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain(
+			"failed 3 times: the check verdict was not valid JSON",
+		);
+		expect(after.summary).toBe("review done");
+		expect(after.details ?? "").not.toContain("## Findings");
+		const log = await logText(store, review.id);
+		for (const n of [1, 2, 3])
+			expect(log).toContain(
+				`attempt ${n} failed: the check verdict was not valid JSON`,
+			);
+		expect(log).toContain(
+			"gave up after a retry: the check verdict was not valid JSON",
+		);
+	});
+
+	test("two check attempts without a JSON verdict run one more attempt, and its verdict files the findings with no park", async () => {
+		const record = baseRecord();
+		record.recorded = [finding("Bug A", 1)];
+		const { store, loop } = await reviewSetup(record, {}, [
+			runResult({ finalText: "no verdict here" }),
+			runResult({ finalText: "still no verdict" }),
+			verdicts([1, true, ""]),
+		]);
+		const review = await reviewCard(store);
+		await loop.runTurn(store.name, review.id);
+		// The review run plus three check attempts.
+		expect(record.runs).toHaveLength(4);
+		expect((await kidsOf(store, review.id)).map((k) => k.prompt)).toEqual([
+			"Bug A",
+		]);
+		const after = (await store.getTask(review.id))!;
+		expect(after.state).not.toBe("needs_you");
+		expect(after.findingsCheckedAt).not.toBeNull();
+		const log = await logText(store, review.id);
+		expect(log).toContain(
+			"attempt 2 failed: the check verdict was not valid JSON",
+		);
+		expect(log).not.toContain("gave up after a retry");
+	});
+
+	test("a failed check that is not a JSON failure keeps the two-attempt rule", async () => {
+		const record = baseRecord();
+		record.recorded = [finding("Bug A", 1)];
+		const { store, loop } = await reviewSetup(record, {}, [
+			runResult({ finalText: "no verdict here" }),
+			runResult({ exitCode: 1, stderrTail: "boom\n" }),
+			verdicts([1, true, ""]),
 		]);
 		const review = await reviewCard(store);
 		await loop.runTurn(store.name, review.id);
@@ -29620,21 +29828,7 @@ describe("turn survivor round 5 — post-finish branch", () => {
 		expect(await kidsOf(store, review.id)).toEqual([]);
 		const after = (await store.getTask(review.id))!;
 		expect(after.state).toBe("needs_you");
-		expect(after.needsReason).toContain(
-			"failed twice: the check verdict was not valid JSON",
-		);
-		expect(after.summary).toBe("review done");
-		expect(after.details ?? "").not.toContain("## Findings");
-		const log = await logText(store, review.id);
-		expect(log).toContain(
-			"attempt 1 failed: the check verdict was not valid JSON",
-		);
-		expect(log).toContain(
-			"attempt 2 failed: the check verdict was not valid JSON",
-		);
-		expect(log).toContain(
-			"gave up after a retry: the check verdict was not valid JSON",
-		);
+		expect(after.needsReason).toContain("failed twice:");
 	});
 
 	test("a review cancelled during a failing check is not parked needs_you", async () => {
