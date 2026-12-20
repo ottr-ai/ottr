@@ -177,6 +177,15 @@ Release runs one transaction, then wakes:
   A missing gate wiring or a view read fault preserves the queued Next (the
   liveness rule: unknown is not dead), and the restart bound still caps the
   loop. The maximum restart count and the queue order stay unchanged.
+- OTTR-1482 free-text gate wait: a `needs_you` report without the marker is
+  a candidate too when the board holds a queue row (poll or board-queue mode)
+  for the exact `(project, task, turn)` of the settling run. The row exists
+  only when the turn's last acquire answered a queue position, because a
+  grant deletes the row. This form yields like the details form to an ask
+  and to a report question. It also yields to a tracked wait in the report
+  (`dependsOn`, `resumeAfter`, `resumeWhenDone`). When the card queues, the
+  settle changes a poll row to a board-queue row and keeps its
+  `requested_at`, so the card keeps its place after its turn ends.
 - `pickRunnable` keeps its existing `holdUntil` check; no new scheduler rule.
 - `releaseUsageHolds` and the provider-hold paths ignore rows whose
   `hold_kind` is `'gate-slot'`.

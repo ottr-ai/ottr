@@ -5444,6 +5444,39 @@ describe("classify gate slot wait", () => {
 		).toEqual(queuedForSlot);
 	});
 
+	// OTTR-1482: a free-text park while the board still queues this turn's acquire.
+	const freeText = (extra: Partial<Outcome> = {}) =>
+		classify({
+			kind: "work",
+			result: result({
+				outcome: outcome({
+					status: "needs_you",
+					summary: "Queued for the host suite slot; worktree holds work",
+					...extra,
+				}),
+			}),
+			git: git(),
+			target: "origin/main",
+			previousError: null,
+			gateSlotQueued: true,
+		});
+
+	test("a free-text park with a queued reservation queues the card", () => {
+		expect(freeText()).toEqual(queuedForSlot);
+	});
+
+	test("a free-text park yields to every tracked wait the report names", () => {
+		for (const extra of [
+			{ dependsOn: ["OTTR-1"] },
+			{ resumeAfter: "2026-12-20T00:00:00Z" },
+			{ resumeWhenDone: "OTTR-1" },
+			{ question: "Keep it?" },
+		]) {
+			expect(freeText(extra).state).toBe("needs_you");
+		}
+		expect(freeText({ dependsOn: [] })).toEqual(queuedForSlot);
+	});
+
 	test("a details marker yields to a genuine ask: the question parks, not the queue", () => {
 		const ask = [
 			{

@@ -638,6 +638,11 @@ interface ClassifyInput {
 	 * was not an interrupted round's run. The auto-resume rules re-send its frozen input
 	 * instead of a generic continue marker; a past-bound verdict parks instead. */
 	deltaRetry?: DeltaRetry | null;
+	/** OTTR-1482: true when the board's gate-slot queue holds a reservation (poll or
+	 * board-queue mode) bound to this exact (project, task, turn) at the settle — the
+	 * turn's last gate_slot acquire answered a queue position. A granted acquire deletes
+	 * the row, so a holder never reads true. Only gateSlotWaitRule reads it. */
+	gateSlotQueued?: boolean;
 	/** True for research cards; they never take the answered-with-commits merge path. */
 	research?: boolean;
 	/** True when the research report file exists in the worktree; only research cards read it. */
@@ -994,13 +999,22 @@ const approvalRefusedRule: ClassifyRule = (o, stage) =>
  * turn)-bound reservation before the card queues, so a quoted marker alone never grants
  * a wait. The details form yields to every human signal: an ask the agent made (askedRule
  * parks on it), and a non-marker question in the report (the generic park surfaces it).
- * The question form IS the marker and can never be a real question, so it outranks an ask. */
+ * The question form IS the marker and can never be a real question, so it outranks an ask.
+ * OTTR-1482: a free-text needs_you report with no marker is a candidate too when the
+ * board holds a queue reservation for this exact turn (gateSlotQueued: the turn's last
+ * gate_slot call answered a queue position). Like the details form, it yields to every
+ * human signal and to every tracked wait the report names. */
 const gateSlotWaitRule: ClassifyRule = (o, stage) => {
 	const oc = o.result.outcome;
 	if (oc === null || oc.status !== "needs_you") return null;
 	const byQuestion = (oc.question ?? "").startsWith(GATE_SLOT_WAIT);
 	const byDetails = (oc.details ?? "").startsWith(GATE_SLOT_WAIT);
-	if (!byQuestion && !byDetails) return null;
+	const byQueue =
+		o.gateSlotQueued === true &&
+		(oc.dependsOn ?? []).length === 0 &&
+		oc.resumeAfter === undefined &&
+		oc.resumeWhenDone === undefined;
+	if (!byQuestion && !byDetails && !byQueue) return null;
 	if (!byQuestion) {
 		if (o.result.asked !== null && o.result.asked.length > 0) return null;
 		if ((oc.question ?? "").trim() !== "") return null;

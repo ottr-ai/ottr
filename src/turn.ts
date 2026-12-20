@@ -47,6 +47,7 @@ import {
 	GATE_SLOT_WAIT,
 	type GateSlotHolder,
 	type GateSlotOps,
+	type GateSlotQueueRow,
 	type GateSlotView,
 	reapGateSlotClaims,
 	releaseGateSlotForTask,
@@ -11376,6 +11377,7 @@ export function createTurnLoop(
 			target: st.header.target,
 			previousError,
 			deltaRetry,
+			gateSlotQueued: await gateSlotQueuedFor(st),
 			...(st.vmOut !== null ? { vmDirty: st.vmOut.dirty } : {}),
 			images: st.input.imagePaths.length,
 			http400: () =>
@@ -13905,11 +13907,46 @@ Do not push: the server pushes with its stored credentials.`;
 			view.holder.project === project &&
 			view.holder.task === task &&
 			view.holder.turn === turn;
-		const queued = view.queue.some(
+		return held || ownQueueRow(view, project, task, turn) !== undefined;
+	}
+
+	/** The queue row the board holds for this exact (project, task, turn), if any. */
+	function ownQueueRow(
+		view: GateSlotView,
+		project: string,
+		task: string,
+		turn: number,
+	): GateSlotQueueRow | undefined {
+		return view.queue.find(
 			(row) =>
 				row.project === project && row.task === task && row.turn === turn,
 		);
-		return held || queued;
+	}
+
+	/** OTTR-1482: the settle turn's own queue row, when the run parked needs_you while
+	 * the board still queues it — the turn's last gate_slot acquire answered a queue
+	 * position (a grant deletes the row). The settle's release ran first and keeps a
+	 * live turn's rows. Undefined without gate wiring or on a read fault: the report
+	 * then parks as written. */
+	async function settleQueueRow(
+		st: TurnSettle,
+	): Promise<GateSlotQueueRow | undefined> {
+		const gate = gateOps();
+		const turn = st.mx.turn?.id;
+		if (gate === null || turn === null || turn === undefined) return undefined;
+		try {
+			const view = await gate.global.gateSlotView();
+			return ownQueueRow(view, st.store.name, st.id, turn);
+		} catch (err) {
+			await st.log(`! gate-slot view read failed: ${errmsg(err)}`);
+			return undefined;
+		}
+	}
+
+	/** OTTR-1482: classify's gateSlotQueued input; only a needs_you report reads it. */
+	async function gateSlotQueuedFor(st: TurnSettle): Promise<boolean> {
+		if (st.result.outcome?.status !== "needs_you") return false;
+		return (await settleQueueRow(st)) !== undefined;
 	}
 
 	/** OTTR-1387: the gate-slot loop bound on the classify Next. A marker end (the
@@ -14011,6 +14048,24 @@ Do not push: the server pushes with its stored credentials.`;
 			holdSetAt: st.now,
 			holdKind: "gate-slot",
 		});
+		// OTTR-1482: a run that parked while its acquire still polled (no marker, so the
+		// tool never stamped the board queue) keeps its place: the poll row turns into a
+		// board-queue row, which outlives the ended turn and the hand-off claims.
+		const row = await settleQueueRow(st);
+		const gate = gateOps();
+		if (row?.mode !== "poll" || gate === null) return;
+		try {
+			await gate.global.gateSlotQueueStamp({
+				project: row.project,
+				task: row.task,
+				turn: row.turn,
+				class: row.class,
+				now: st.now,
+			});
+		} catch (err) {
+			// The hold stands; its expiry restarts the card, which acquires anew.
+			await st.log(`! gate-slot queue stamp failed: ${errmsg(err)}`);
+		}
 	}
 
 	/** A research card's deliverable is the report file: archive it before the worktree goes,

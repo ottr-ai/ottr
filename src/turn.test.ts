@@ -12285,6 +12285,181 @@ describe("turn gate slot", () => {
 		}
 	});
 
+	/** OTTR-1466's live report: a needs_you park in free text, with no marker line,
+	 * after the turn's last gate_slot acquire answered with a queue position. */
+	const freeTextGateOutcome = (): Outcome => ({
+		status: "needs_you",
+		summary:
+			"Queued for the host suite slot after landing all four fix slices; worktree holds verified uncommitted work",
+	});
+
+	/** A jam holder owns the slot, then the card's own run starts; returns the run,
+	 * the card and its open turn id once the loop recorded the turn row. */
+	async function jammedRun(
+		store: ProjectStore,
+		g: GlobalStore,
+		loop: TurnLoop,
+	) {
+		const jam = await deadHolder(store, "the jammed holder");
+		expect(
+			await g.gateSlotAcquire({
+				project: store.name,
+				task: jam.task.id,
+				turn: jam.turnId,
+				class: "suite",
+				now: 1_000,
+			}),
+		).toEqual({ status: "granted" });
+		const task = await store.createTask("gave up waiting for the suite");
+		const run = loop.runTurn(store.name, task.id);
+		await flushPromises();
+		const turnId = (await store.listTurns(task.id))
+			.filter((x) => x.endedAt === null)
+			.at(-1)!.id;
+		return { jam, task, run, turnId };
+	}
+
+	test("a free-text park after a queued acquire queues the card and keeps its place", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const marker = gateMarkerRun(record);
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, { gateGlobal: () => g, startRun: marker.startRun }),
+			);
+			const { jam, task, run, turnId } = await jammedRun(store, g, loop);
+			// The run's last gate_slot call: an acquire that answered a queue position.
+			expect(
+				await g.gateSlotAcquire({
+					project: store.name,
+					task: task.id,
+					turn: turnId,
+					class: "mutation",
+					now: 2_000,
+				}),
+			).toEqual({ status: "queued", position: 2 });
+			marker.resolve(freeTextGateOutcome());
+			await run;
+			await flushPromises();
+
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("queued");
+			expect(after.holdKind).toBe("gate-slot");
+			expect(after.holdAttempts).toBe(1);
+			expect(after.needsReason).toBe(
+				`${GATE_SLOT_WAIT} - the card is queued for the host gate slot and restarts when the slot frees.`,
+			);
+			// The poll reservation became a board-queue one at its first place, so it
+			// outlives the ended turn and the freed slot hands it back.
+			const view = await g.gateSlotView();
+			expect(view.queue).toEqual([
+				expect.objectContaining({
+					task: task.id,
+					turn: turnId,
+					class: "mutation",
+					mode: "queue",
+					requestedAt: 2_000,
+					claimedAt: null,
+				}),
+			]);
+			const gateOps: GateSlotOps = {
+				global: g,
+				storeFor: (name: string) => (name === store.name ? store : undefined),
+				schedule: () => {},
+				now: () => 3_000,
+			};
+			expect(
+				await releaseGateSlotForTask(
+					gateOps,
+					store.name,
+					jam.task.id,
+					jam.turnId,
+				),
+			).toEqual({ freed: true });
+			expect((await g.gateSlotView()).queue[0]!.claimedAt).not.toBeNull();
+			expect((await store.getTask(task.id))!.holdUntil).toBeNull();
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("a free-text park after a granted acquire parks: no queue position stands", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const marker = gateMarkerRun(record);
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, { gateGlobal: () => g, startRun: marker.startRun }),
+			);
+			const task = await store.createTask("held the slot, then stuck");
+			const run = loop.runTurn(store.name, task.id);
+			await flushPromises();
+			const turnId = (await store.listTurns(task.id))
+				.filter((x) => x.endedAt === null)
+				.at(-1)!.id;
+			expect(
+				await g.gateSlotAcquire({
+					project: store.name,
+					task: task.id,
+					turn: turnId,
+					class: "suite",
+					now: 2_000,
+				}),
+			).toEqual({ status: "granted" });
+			marker.resolve(freeTextGateOutcome());
+			await run;
+			await flushPromises();
+
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("needs_you");
+			expect(after.needsReason?.startsWith(GATE_SLOT_WAIT)).toBe(false);
+			expect(after.holdKind).toBeNull();
+			expect(await g.gateSlotView()).toEqual({ holder: null, queue: [] });
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("a free-text park with a question beside a queued acquire parks on the question", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const marker = gateMarkerRun(record);
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, { gateGlobal: () => g, startRun: marker.startRun }),
+			);
+			const { task, run, turnId } = await jammedRun(store, g, loop);
+			expect(
+				await g.gateSlotAcquire({
+					project: store.name,
+					task: task.id,
+					turn: turnId,
+					class: "suite",
+					now: 2_000,
+				}),
+			).toEqual({ status: "queued", position: 2 });
+			marker.resolve({
+				...freeTextGateOutcome(),
+				question: "Keep the uncommitted work or drop it?",
+			});
+			await run;
+			await flushPromises();
+
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("needs_you");
+			expect(after.needsReason).toBe("Keep the uncommitted work or drop it?");
+			expect(after.holdKind).toBeNull();
+		} finally {
+			await g.close();
+		}
+	});
+
 	test("a merge turn's details-marker end queues the card for the slot", async () => {
 		const store = await freshStore();
 		const g = await freshGlobal();
