@@ -191,6 +191,7 @@ import {
 	runMergeGates,
 	saveDoneFiles,
 	serverMergePush,
+	setLayoutOwnerProjects,
 	setWorkerRoots,
 	showFile,
 	statusFiles,
@@ -381,6 +382,8 @@ const shared: {
 };
 
 const projects = new Map<string, Entry>();
+// OTTR-1485: the board's git restores the layout owner in these checkouts after a write.
+setLayoutOwnerProjects(() => projects.values());
 let shuttingDown = false;
 const timers: Timer[] = [];
 const activeWork = new Set<Promise<unknown>>();

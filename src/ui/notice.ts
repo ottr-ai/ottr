@@ -81,3 +81,23 @@ export function shortNoticeText(
 	}
 	return out;
 }
+
+/** The supervisor's repair prefix on a server warning (src/supervisor.ts). */
+const REPAIRED = "repaired: ";
+
+/** A supervisor repair warning ("repaired: <project>: <finding>. <note>") split
+ * into its project and the collapsed first sentence of the finding; null for
+ * any other warning. The bell shows these instead of the bare "repaired:" label
+ * that shortNoticeText would cut the line to (OTTR-1485). */
+export function repairNotice(
+	text: string,
+): { project: string; short: string } | null {
+	if (!text.startsWith(REPAIRED)) return null;
+	const rest = text.slice(REPAIRED.length);
+	const colon = rest.indexOf(": ");
+	if (colon <= 0) return null;
+	const project = rest.slice(0, colon);
+	if (/\s/.test(project)) return null;
+	const short = shortNoticeText(rest.slice(colon + 2));
+	return short === "" ? null : { project, short };
+}

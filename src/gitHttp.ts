@@ -15,6 +15,7 @@ import {
 	gitExe,
 	hostedGitAuth,
 	networkGitAuth,
+	restoreLayoutOwners,
 	sealedGit,
 } from "./worktree.ts";
 
@@ -1509,6 +1510,9 @@ export async function handleGit(
 		// once the server worktree shows the pushed head.
 		const bytes = new Uint8Array(await backend.res.arrayBuffer());
 		const code = await backend.exited;
+		// receive-pack ran as root: the pushed branch ref and objects get the layout owner
+		// now, failed pushes included (OTTR-1485).
+		restoreLayoutOwners(grant.repoPath);
 		if (backend.res.status === 200 && code === 0 && input.pushed.length > 0)
 			await syncAfterPush(grant, o.log);
 		return new Response(bytes, {

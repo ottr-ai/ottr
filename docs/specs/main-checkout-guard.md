@@ -215,8 +215,14 @@ in a card gitdir shows in the report too. The report stays read-only: it repairs
 - `refs/remotes` stays turn-writable. A turn can write a false `origin/<target>` tracking
   ref. The push itself goes to the pinned origin and never forces, so a false tracking ref
   can only make a push fail or skip.
-- Server git commands (uid 0) can create root-owned files in turn-owned parts while a turn
-  runs. The next tick (60 s) repairs the owner.
+- Server git commands (uid 0) can create root-owned files in turn-owned parts. The
+  board's `git` helper restores the layout owner (`restoreLayoutOwners`, `fixLayoutOwners`)
+  after each subcommand that can write in a registered project's checkout or card worktree.
+  The VM push's `receive-pack` does the same after it ends (OTTR-1485). The tick (60 s)
+  repair stays as the safety net for git that runs outside the helper.
+- The bell shows a repair notice as `<project>: <first sentence>` with a check mark and a
+  Repaired chip. Repairs of the same project and finding share one row with a count, and
+  their full texts are under Details.
 
 ## Acceptance checks
 

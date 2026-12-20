@@ -26,6 +26,12 @@ import { platform } from "./platform/index.ts";
 import { archReviewDue } from "./scheduler.ts";
 import fc from "./test/properties.ts";
 import {
+	fixLayoutOwners,
+	layoutOwnerDrift,
+	projectTurnUid,
+	protectMainCheckout,
+} from "./turnUid.ts";
+import {
 	archReviewDelta,
 	branchMergedOrGone,
 	branchUnpushed,
@@ -73,10 +79,12 @@ import {
 	removeWorktree,
 	resetBranchTo,
 	resolveTarget,
+	restoreLayoutOwners,
 	runMergeGates,
 	saveDoneFiles,
 	serverMergePush,
 	setGitSecrets,
+	setLayoutOwnerProjects,
 	setNetworkGitAuth,
 	setWorkerRoots,
 	shownVersion,
@@ -7954,4 +7962,130 @@ describe("git() ambient env (OTTR-1162)", () => {
 			rmSync(checkout, { recursive: true, force: true, maxRetries: 5 });
 		}
 	}, 60_000);
+});
+
+describe("layout owner after the board's root git (OTTR-1485)", () => {
+	/** A protected main checkout at <ws>/<project> cloned from a local origin, with the
+	 * project registered for restoreLayoutOwners. */
+	async function fixture(project: string) {
+		const ws = mkdtempSync(join(tmpdir(), "ottr-1485-"));
+		const origin = join(ws, "origin");
+		mkdirSync(origin);
+		await must(origin, "init", "-q", "-b", "main");
+		await must(origin, "commit", "--allow-empty", "-q", "-m", "a");
+		const main = join(ws, project);
+		await must(ws, "clone", "-q", origin, main);
+		const ids = projectTurnUid(project);
+		protectMainCheckout(main, ids);
+		expect(layoutOwnerDrift(main, ids)).toEqual([]);
+		setLayoutOwnerProjects(() => [{ name: project, path: main }]);
+		return { ws, origin, main, ids };
+	}
+	const uidOf = (p: string) => statSync(p).uid;
+
+	rootTest(
+		"the target fetch leaves refs/remotes/origin/main with the layout owner",
+		async () => {
+			const f = await fixture("lo-fetch");
+			try {
+				// Control: the same fetch with no registered project leaves root-owned drift.
+				setLayoutOwnerProjects(() => []);
+				await must(f.origin, "commit", "--allow-empty", "-q", "-m", "b");
+				await resolveTarget(f.main, true, f.origin);
+				expect(layoutOwnerDrift(f.main, f.ids).length).toBeGreaterThan(0);
+				fixLayoutOwners(f.main, f.ids);
+				setLayoutOwnerProjects(() => [{ name: "lo-fetch", path: f.main }]);
+				await must(f.origin, "commit", "--allow-empty", "-q", "-m", "c");
+				const r = await resolveTarget(f.main, true, f.origin);
+				expect(r.warning).toBeNull();
+				expect(
+					uidOf(join(f.main, ".git", "refs", "remotes", "origin", "main")),
+				).toBe(f.ids.uid);
+				expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+			} finally {
+				setLayoutOwnerProjects(() => []);
+				rmSync(f.ws, { recursive: true, force: true, maxRetries: 5 });
+			}
+		},
+		60_000,
+	);
+
+	rootTest(
+		"a retro card's worktree creation leaves its branch ref and index with the layout owner",
+		async () => {
+			const f = await fixture("lo-retro");
+			try {
+				const branch = "ott/lo-1-retro-retro-of-a-card";
+				const wt = join(f.main, ".worktrees", "LO-1-retro");
+				await createWorktree({
+					mainPath: f.main,
+					worktreePath: wt,
+					branch,
+					base: "main",
+					copyExtra: [],
+					log: () => {},
+				});
+				expect(uidOf(join(f.main, ".git", "refs", "heads", branch))).toBe(
+					f.ids.uid,
+				);
+				expect(
+					uidOf(join(f.main, ".git", "worktrees", "LO-1-retro", "index")),
+				).toBe(f.ids.uid);
+				expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+			} finally {
+				setLayoutOwnerProjects(() => []);
+				rmSync(f.ws, { recursive: true, force: true, maxRetries: 5 });
+			}
+		},
+		60_000,
+	);
+
+	rootTest(
+		"a release worktree's detached checkout leaves its index with the layout owner",
+		async () => {
+			const f = await fixture("lo-release");
+			try {
+				const wt = join(f.main, ".worktrees", "LO-2");
+				await createWorktree({
+					mainPath: f.main,
+					worktreePath: wt,
+					branch: "ott/lo-2-release",
+					base: "main",
+					copyExtra: [],
+					log: () => {},
+				});
+				const index = join(f.main, ".git", "worktrees", "LO-2", "index");
+				// The release prep's checkout (turn.ts, release worktree) rewrites the index.
+				chownSync(index, 0, 0);
+				const sha = await must(f.main, "rev-parse", "main");
+				const co = await git(["checkout", "--detach", sha], wt);
+				expect(co.code).toBe(0);
+				expect(uidOf(index)).toBe(f.ids.uid);
+				expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+			} finally {
+				setLayoutOwnerProjects(() => []);
+				rmSync(f.ws, { recursive: true, force: true, maxRetries: 5 });
+			}
+		},
+		60_000,
+	);
+
+	rootTest(
+		"a ref written outside the git helper (the VM push's receive-pack) is restored by restoreLayoutOwners",
+		async () => {
+			const f = await fixture("lo-push");
+			try {
+				const sha = await must(f.main, "rev-parse", "main");
+				// Raw root git, like the http-backend the VM push runs.
+				await must(f.main, "update-ref", "refs/heads/ott/lo-3-card", sha);
+				expect(layoutOwnerDrift(f.main, f.ids).length).toBeGreaterThan(0);
+				restoreLayoutOwners(join(f.main, ".git"));
+				expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+			} finally {
+				setLayoutOwnerProjects(() => []);
+				rmSync(f.ws, { recursive: true, force: true, maxRetries: 5 });
+			}
+		},
+		60_000,
+	);
 });

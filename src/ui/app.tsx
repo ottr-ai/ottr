@@ -199,7 +199,7 @@ import {
 	reviewModel,
 	useModels,
 } from "./models.ts";
-import { shortNoticeText } from "./notice.ts";
+import { repairNotice, shortNoticeText } from "./notice.ts";
 import {
 	type AskDraft,
 	alatePendingEntry,
@@ -17803,10 +17803,40 @@ function NotifText({
 	return <>{nodes}</>;
 }
 
+/** One bell row: a plain warning, or the supervisor repairs of one project and
+ * finding collapsed into one row with a count (OTTR-1485). */
+type WarningRow =
+	| { kind: "warn"; text: string }
+	| { kind: "repair"; project: string; short: string; texts: string[] };
+
+export function warningRows(warnings: readonly string[]): WarningRow[] {
+	const rows: WarningRow[] = [];
+	const repairs = new Map<string, Extract<WarningRow, { kind: "repair" }>>();
+	for (const w of warnings) {
+		const r = repairNotice(w);
+		if (r === null) {
+			rows.push({ kind: "warn", text: w });
+			continue;
+		}
+		const key = `${r.project}\n${r.short}`;
+		const row = repairs.get(key);
+		if (row !== undefined) {
+			row.texts.push(w);
+			continue;
+		}
+		const next = { kind: "repair" as const, ...r, texts: [w] };
+		repairs.set(key, next);
+		rows.push(next);
+	}
+	return rows;
+}
+
 /** Server warnings (unseeded agent layer, provider without an active sign-in), one line each.
  * No dismiss: state recomputes per poll, so a fixed condition drops its own line. A long
  * warning keeps its first line and sentence in the row and moves the tail into a Details
- * disclosure; the card references link through `cards` when given. */
+ * disclosure; the card references link through `cards` when given. A supervisor repair
+ * shows as "<project>: <finding>" with a check mark and a Repaired chip, and repeats of
+ * the same project and finding share one row with a count. */
 export function WarningLines({
 	warnings,
 	cards,
@@ -17818,7 +17848,35 @@ export function WarningLines({
 	if (warnings.length === 0) return null;
 	return (
 		<>
-			{warnings.map((w, i) => {
+			{warningRows(warnings).map((row, i) => {
+				if (row.kind === "repair") {
+					const n = row.texts.length;
+					return (
+						<div className="notif-line" role="note" key={`warn:${i}`}>
+							<Mark kind="done" />
+							<span>
+								<NotifText
+									text={`${row.project}: ${row.short}`}
+									hosted={hosted}
+									cards={cards}
+									clampLinks
+								/>
+								<details className="notif-details">
+									<summary>Details</summary>
+									{row.texts.map((t, j) => (
+										<p key={`r:${j}`}>
+											<NotifText text={t} hosted={hosted} cards={cards} />
+										</p>
+									))}
+								</details>
+							</span>
+							<span className="repair-tag">
+								{n === 1 ? "Repaired" : `Repaired ${n}×`}
+							</span>
+						</div>
+					);
+				}
+				const w = row.text;
 				const short = shortNoticeText(w);
 				return (
 					// A div: the Details disclosure is flow content, which a <p> cannot hold.

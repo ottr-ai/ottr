@@ -2162,6 +2162,23 @@ textarea {
 	flex: none; /* .notif-line > span { flex: 1 } would stretch the chip */
 	margin-top: 2px;
 }
+/* A supervisor repair (OTTR-1485): a quiet chip, no alarm colour — the board fixed it. */
+.notif-line > .repair-tag {
+	flex: none;
+	margin-top: 2px;
+	padding: 0 5px;
+	font-size: 12px;
+	font-weight: 600;
+	line-height: 16px;
+	color: var(--dim);
+	border: 1px solid var(--line);
+	border-radius: 3px;
+}
+/* Each repair's full text, paths included: wrap anywhere so the row keeps room for its chip. */
+.notif-details p {
+	margin: 4px 0 0;
+	overflow-wrap: anywhere;
+}
 /* An inline text link: the base button's inline-flex and 32px min-height would grow the
    first line box and push the text below its leading icon. */
 button.notif-link {

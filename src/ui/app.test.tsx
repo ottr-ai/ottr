@@ -213,6 +213,7 @@ const {
 	AskBlock,
 	triageWait,
 	WarningLines,
+	warningRows,
 	RestartWaitLine,
 	UpdateCycleControl,
 	AppBehindNotice,
@@ -2782,6 +2783,52 @@ describe("triageWait", () => {
 		// P1 first despite waiting least; P3 beats both unrated cards despite its age;
 		// the two unrated cards keep their updatedAt order.
 		expect(sorted.map((t) => t.id)).toEqual(["b", "c", "a", "d"]);
+	});
+});
+
+describe("WarningLines repairs (OTTR-1485)", () => {
+	const owner = (path: string) =>
+		`repaired: proj: main checkout file ${path} is owned by uid 0, want 6137931. The supervisor set the layout owner of 10 paths, first ${path}.`;
+
+	test("a repaired warning renders its project and first sentence, not the bare label", () => {
+		const html = renderToStaticMarkup(
+			<WarningLines warnings={[owner("/p/.git/refs/heads/a")]} />,
+		);
+		expect(html).toContain(
+			"proj: main checkout file is owned by uid 0, want 6137931.",
+		);
+		expect(html).not.toMatch(/>repaired:</);
+		expect(html).toContain('class="mark mark-done"');
+		expect(html).toContain('<span class="repair-tag">Repaired</span>');
+		// The full text, path included, stays behind Details.
+		expect(html).toContain("/p/.git/refs/heads/a");
+	});
+
+	test("repairs of one project and finding collapse into one counted row", () => {
+		const html = renderToStaticMarkup(
+			<WarningLines
+				warnings={[
+					owner("/p/.git/refs/heads/a"),
+					"plain warning",
+					owner("/p/.git/refs/heads/b"),
+					owner("/p/.git/index"),
+					"repaired: other: main checkout file /o/.git/index is owned by uid 0, want 5. The supervisor set the layout owner of 1 path, first /o/.git/index.",
+					"repaired: proj: main checkout has a stale index.lock (since x). The supervisor removed the stale lock.",
+				]}
+			/>,
+		);
+		expect(html.match(/class="notif-line"/g)?.length).toBe(4);
+		expect(html).toContain('<span class="repair-tag">Repaired 3×</span>');
+		expect(html.match(/repair-tag/g)?.length).toBe(3);
+		expect(html).toContain("other: main checkout file is owned by uid 0");
+		expect(html).toContain("proj: main checkout has a stale index.lock");
+		for (const p of ["refs/heads/a", "refs/heads/b", "/p/.git/index"])
+			expect(html).toContain(p);
+	});
+
+	test("a warning that only starts with the word stays a plain warning", () => {
+		const rows = warningRows(["repaired:", "repaired: no project here"]);
+		expect(rows.map((r) => r.kind)).toEqual(["warn", "warn"]);
 	});
 });
 

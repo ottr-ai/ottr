@@ -29,11 +29,17 @@ import {
 	trustedAnchor,
 	writeBelow,
 } from "./confine.ts";
+import { errmsg } from "./errmsg.ts";
 import { githubHost, hostMatcher, isGithubRepoHost } from "./githubHost.ts";
 import { type CommitIdentity, identityArgs } from "./gitIdentity.ts";
 import { stripRepoRelocatingEnv } from "./gitRepoEnv.ts";
 import { platform } from "./platform/index.ts";
 import type { ProjectStore } from "./store.ts";
+import {
+	fixLayoutOwners,
+	isolationEnabled,
+	projectTurnUid,
+} from "./turnUid.ts";
 import type { DiffFileStat, KeptChoice } from "./types.ts";
 
 export interface GitResult {
@@ -165,6 +171,78 @@ const NETWORK_GIT: Record<string, true> = {
 	pull: true,
 	push: true,
 };
+
+/** Git subcommands that write nothing below `.git`: the board's git runs them without
+ * the layout-owner restore that follows every other subcommand (restoreLayoutOwners). */
+const READ_ONLY_GIT: Record<string, true> = {
+	blame: true,
+	"cat-file": true,
+	"check-ignore": true,
+	"check-ref-format": true,
+	cherry: true,
+	// The board's config writes land in `.git/config`, a server part, or in a stub.
+	config: true,
+	"count-objects": true,
+	describe: true,
+	diff: true,
+	"diff-files": true,
+	"diff-index": true,
+	"diff-tree": true,
+	"for-each-ref": true,
+	"format-patch": true,
+	grep: true,
+	log: true,
+	"ls-files": true,
+	"ls-remote": true,
+	"ls-tree": true,
+	"merge-base": true,
+	"name-rev": true,
+	"range-diff": true,
+	"rev-list": true,
+	"rev-parse": true,
+	shortlog: true,
+	show: true,
+	"show-ref": true,
+	var: true,
+	"verify-pack": true,
+	version: true,
+};
+
+/** The board's registered project checkouts (name = the turn uid's project name). */
+let layoutProjects: () => Iterable<{ name: string; path: string }> = () => [];
+
+/** Wires the registered projects for restoreLayoutOwners (server boot). */
+export function setLayoutOwnerProjects(
+	projects: () => Iterable<{ name: string; path: string }>,
+): void {
+	layoutProjects = projects;
+}
+
+/**
+ * OTTR-1485: the board's git runs as root, so a ref, object, or worktree index it
+ * writes in a turn part of a project's `.git` (refs/heads/ott, refs/remotes, objects,
+ * worktrees/<card>) is root-owned until the supervisor's owner repair a tick later. Right
+ * after a write in a registered project's checkout (`dir` is the project dir or a path
+ * below it, a card worktree included), this sets the layout owner of every drifted path
+ * (fixLayoutOwners). No-op off root and outside a registered project. A failed restore
+ * is logged; the supervisor's repair stays the safety net and reports the drift.
+ */
+export function restoreLayoutOwners(dir: string): void {
+	if (!isolationEnabled()) return;
+	const at = path.resolve(dir);
+	for (const p of layoutProjects()) {
+		const root = path.resolve(p.path);
+		if (at !== root && !at.startsWith(root + path.sep)) continue;
+		try {
+			fixLayoutOwners(root, projectTurnUid(p.name));
+		} catch (err) {
+			console.warn(
+				`layout owner restore in ${root} failed: ${errmsg(err)}; the supervisor repairs it`,
+			);
+		}
+		return;
+	}
+}
 
 /**
  * Flags the board puts right after the subcommand. Repo config a work turn planted (R5-1)
@@ -492,6 +570,11 @@ export async function git(
 		input,
 		maxOutputBytes,
 	);
+	// A status with --no-optional-locks (every sealedGit run) writes no index refresh.
+	const readOnly =
+		READ_ONLY_GIT[sub] === true ||
+		(sub === "status" && args.includes("--no-optional-locks"));
+	if (!readOnly) restoreLayoutOwners(cwd);
 	// Network git carries host tokens, and a remote may echo one back: its output reaches task
 	// logs and API errors, so stored secrets never leave this function raw.
 	if (!isNetwork || list.length === 0) return r;
