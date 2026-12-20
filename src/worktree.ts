@@ -4134,9 +4134,10 @@ export async function landFileOnTarget(
 		const built = await commitFileOnBranch(
 			mainPath,
 			file,
-			// The local-only base is the tip read above, so the guarded move below fails
-			// rather than drop a commit that lands on <b> in between.
-			tracked ? `refs/remotes/origin/${branch}` : old,
+			// The base is the sha targetTip verified (equal to origin/<b> when tracked),
+			// never a second read of the turn-writable tracking ref, and the guarded move
+			// below fails rather than drop a commit that lands on <b> in between.
+			old,
 			cardBranch,
 			messages,
 			identity,
@@ -4238,9 +4239,11 @@ export async function landFilesOnTarget(
 		throw new Error(`cannot open the main checkout: ${s.stderr.trim()}`);
 	try {
 		const old = await targetTip(s, branch, tracked);
-		// The local-only base is the tip read above, so the guarded move below fails
-		// rather than drop a commit that lands on <b> in between.
-		const base = tracked ? `refs/remotes/origin/${branch}` : old;
+		// The base is the sha targetTip verified (equal to origin/<b> when tracked):
+		// refs/remotes stays turn-writable, so a second read of it could build on an
+		// unreviewed commit. The guarded move below fails rather than drop a commit
+		// that lands on <b> in between.
+		const base = old;
 		const baseTree = await git(
 			["rev-parse", "--verify", `${base}^{tree}`],
 			mainPath,
