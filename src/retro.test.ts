@@ -49,6 +49,7 @@ function retroTask(p: Partial<Task> = {}): Task {
 		mainBase: null,
 		retroBatch: null,
 		checkRetries: null,
+		gateSlotGrantTurn: null,
 		project: "proj",
 		title: `task ${seq}`,
 		prompt: `prompt ${seq}`,

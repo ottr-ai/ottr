@@ -802,6 +802,12 @@ export interface Task {
 	 * CHECK_RETRY_BOUND reruns before the flow parks as before. A verdict, a park, or a
 	 * normal turn clears it. Store column check_retries. */
 	checkRetries: number | null;
+	/** OTTR-1492: the turn row id whose run recorded a gate-slot grant (docs/specs/
+	 * gate-slot-grant-reset.md). The acquire route writes it when the slot granted;
+	 * the jam bound restarts its consecutive-restart count for the settle whose turn
+	 * id matches, so a granted run (suite ran, next class queued) is not a jam. Any
+	 * other value is a past turn's and stays inert. Store column gate_slot_grant_turn. */
+	gateSlotGrantTurn: number | null;
 	/** Manual triage rank; null = unrated. Overview triage sorts P0 first, unrated last. */
 	priority: Priority | null;
 	/** Close-candidate nomination: the reason this card is a duplicate, superseded, or drifted; null = not nominated. */

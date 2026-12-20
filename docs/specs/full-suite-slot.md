@@ -291,7 +291,10 @@ and the queue. MicroVM turns take the slot like every other turn.
 - Loop bound: a card that reaches the board-queue fallback three times in a
   row (its `hold_attempts` count under `hold_kind='gate-slot'` grows each
   time, cleared by any turn that ends another way) parks `needs_you` with the
-  holder named in the reason. A slot that never frees after three restarts is
+  holder named in the reason. A grant that the settling turn's own run
+  recorded restarts the count (OTTR-1492, docs/specs/gate-slot-grant-reset.md):
+  a run that took the slot, ran its gate, and queued for the next class did
+  not see a jam. A slot that never frees after three restarts is
   a jam an operator must see; the stale-turn supervisor owns a merely hung
   holder turn before that.
 
@@ -327,7 +330,9 @@ convergence in the store open path, and one numbered PostgreSQL migration step
 that commits its DDL and schema-version record atomically. The fresh `CREATE
 TABLE` text gains the column and the two tables. The shared parity test that
 compares fresh SQLite and PostgreSQL table and column sets covers the new
-tables and column.
+tables and column. OTTR-1492 later adds `tasks.gate_slot_grant_turn`
+(nullable) with the same dual migration paths; it records the turn whose run
+the slot granted, and docs/specs/gate-slot-grant-reset.md holds its contract.
 
 ## Measured numbers
 

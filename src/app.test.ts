@@ -37857,6 +37857,75 @@ describe("gate-slot endpoint", () => {
 		}
 	});
 
+	test("a granted acquire records the grant turn; a queued one leaves it alone", async () => {
+		// OTTR-1492 (docs/specs/gate-slot-grant-reset.md): the grant record is the
+		// fact the settle's restart bound counts from — a run that took the slot and
+		// queued for the next class is not a jam.
+		const card = await store.createTask("gate slot grant record", null);
+		const turn = await store.startTurn(card.id, "work", "gate", null);
+		const token = runTokens.issue({ project: "p1", taskId: card.id });
+		expect(runTokens.bindTurn(token, turn.id)).toBe(true);
+		let jamToken: string | null = null;
+		let jamTurnId: number | null = null;
+		try {
+			const res = await post(
+				"/api/gate-slot/acquire",
+				{ class: "suite" },
+				asRun(token),
+			);
+			expect(res.status).toBe(200);
+			expect(await res.json()).toEqual({ status: "granted" });
+			// The grant rides the caller's bound turn, the identity the settle
+			// matches against its own turn row id.
+			expect((await store.getTask(card.id))!.gateSlotGrantTurn).toBe(turn.id);
+			// A second granted acquire on the same run re-records the same turn id.
+			const again = await post(
+				"/api/gate-slot/acquire",
+				{ class: "mutation" },
+				asRun(token),
+			);
+			expect(await again.json()).toEqual({ status: "granted" });
+			expect((await store.getTask(card.id))!.gateSlotGrantTurn).toBe(turn.id);
+
+			// A queued acquire (the slot busy) writes nothing: the run that never
+			// got the slot keeps the prior record, and the jam bound counts it.
+			await post("/api/gate-slot/release", {}, asRun(token));
+			const jam = await store.createTask("gate slot jam holder", null);
+			const jamTurn = await store.startTurn(jam.id, "work", "gate", null);
+			jamTurnId = jamTurn.id;
+			jamToken = runTokens.issue({ project: "p1", taskId: jam.id });
+			expect(runTokens.bindTurn(jamToken, jamTurn.id)).toBe(true);
+			const jamGrant = await post(
+				"/api/gate-slot/acquire",
+				{ class: "suite" },
+				asRun(jamToken),
+			);
+			expect(await jamGrant.json()).toEqual({ status: "granted" });
+			const queued = await post(
+				"/api/gate-slot/acquire",
+				{ class: "suite", waitMs: 0 },
+				asRun(token),
+			);
+			expect(await queued.json()).toEqual({ status: "queued", position: 2 });
+			expect((await store.getTask(card.id))!.gateSlotGrantTurn).toBe(turn.id);
+		} finally {
+			// The releases match the open turns' exact ids; the finally keeps the
+			// slot free for the next test even when an assertion above failed.
+			const rel = await post("/api/gate-slot/release", {}, asRun(token));
+			expect(rel.status).toBe(200);
+			if (jamToken !== null) {
+				const jamRel = await post(
+					"/api/gate-slot/release",
+					{},
+					asRun(jamToken),
+				);
+				expect(jamRel.status).toBe(200);
+				await store.finishTurn(jamTurnId!, { endedAt: Date.now() });
+			}
+			await store.finishTurn(turn.id, { endedAt: Date.now() });
+		}
+	});
+
 	test("the status action rides the grant-bound POST channel", async () => {
 		// Blocker [unreachable-tool-route]: the tool's status action GETs the
 		// admin wall, which a turn can never pass — production always answered

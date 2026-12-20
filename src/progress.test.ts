@@ -13,6 +13,7 @@ function done(id: string, project: string, commits: number | null): Task {
 		mainBase: null,
 		retroBatch: null,
 		checkRetries: null,
+		gateSlotGrantTurn: null,
 		stage: "done",
 		state: "idle",
 		needsReason: null,

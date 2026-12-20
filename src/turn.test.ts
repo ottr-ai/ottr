@@ -12671,6 +12671,206 @@ describe("turn gate slot", () => {
 		}
 	});
 
+	test("three granted marker ends stay queued: each run took the slot before it queued", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const marker = gateMarkerRun(record);
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+					startRun: marker.startRun,
+				}),
+			);
+			// The next class's holder: it owns the slot while each run waits for it,
+			// so no settle's release advances the queue mid-test.
+			const jam = await store.createTask("the next class's holder");
+			await store.updateTask(jam.id, { state: "running", sessionId: "sess-9" });
+			const jamTurn = await store.startTurn(jam.id, "work", "jam", 4242);
+			const task = await store.createTask("granted between gates");
+			const restartLikeRelease = async (): Promise<void> => {
+				// The restart a freed slot drives: the release clears the four hold
+				// fields and keeps needsReason; the scheduler then starts the card.
+				await store.updateTask(task.id, {
+					holdUntil: null,
+					holdKind: null,
+					holdProvider: null,
+					holdWindow: null,
+				});
+			};
+			// One marker end per restart, the CLIP-237 shape the bound must not
+			// punish: the run takes the suite slot (the granted acquire records the
+			// grant for the run's bound turn; app.test.ts pins the route side),
+			// releases between gates, spends its wait budget on the next class, and
+			// ends on the marker.
+			const grantedRound = async (afterRestart: boolean): Promise<void> => {
+				if (afterRestart) {
+					// A raw release (no queue advance) frees the slot for the run's
+					// own acquire, and the restart clears the spent hold.
+					expect(
+						await g.gateSlotRelease(store.name, jam.id, jamTurn.id, 2_600),
+					).toEqual({ freed: true });
+					await restartLikeRelease();
+				}
+				const run = loop.runTurn(store.name, task.id);
+				await flushPromises();
+				const turnId = (await store.listTurns(task.id))
+					.filter((x) => x.endedAt === null)
+					.at(-1)!.id;
+				expect(
+					await g.gateSlotAcquire({
+						project: store.name,
+						task: task.id,
+						turn: turnId,
+						class: "suite",
+						now: 3_000,
+					}),
+				).toEqual({ status: "granted" });
+				await store.updateTask(task.id, { gateSlotGrantTurn: turnId });
+				// The tool's release between gates; the grant record survives it.
+				expect(
+					await g.gateSlotRelease(store.name, task.id, turnId, 3_500),
+				).toEqual({ freed: true });
+				expect(
+					await g.gateSlotAcquire({
+						project: store.name,
+						task: jam.id,
+						turn: jamTurn.id,
+						class: "mutation",
+						now: 4_000,
+					}),
+				).toEqual({ status: "granted" });
+				await marker.stamp(g, store, task.id);
+				marker.resolve(markerOutcome());
+				await run;
+				await flushPromises();
+				// The granted run's marker end counts from 1: the slot freed for
+				// this run, so a fresh queue is a new wait, not the jam continuing.
+				const after = (await store.getTask(task.id))!;
+				expect(after.state).toBe("queued");
+				expect(after.holdAttempts).toBe(1);
+				expect(after.holdKind).toBe("gate-slot");
+				expect(after.gateSlotGrantTurn).toBe(turnId);
+			};
+
+			await grantedRound(false);
+			await grantedRound(true);
+			await grantedRound(true);
+
+			const after = (await store.getTask(task.id))!;
+			// Three consecutive marker ends whose runs were each granted the slot:
+			// the card stays queued, never parked.
+			expect(after.state).toBe("queued");
+			expect(after.holdAttempts).toBe(1);
+			expect(after.holdUntil).not.toBeNull();
+			expect(after.needsReason).toBe(
+				`${GATE_SLOT_WAIT} - the card is queued for the host gate slot and restarts when the slot frees.`,
+			);
+			const view = await g.gateSlotView();
+			expect(view.holder).toMatchObject({
+				project: store.name,
+				task: jam.id,
+				turn: jamTurn.id,
+			});
+			expect(view.queue.some((row) => row.task === task.id)).toBe(true);
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("a granted round followed by two ungranted ones parks on the third", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			const record = baseRecord();
+			const marker = gateMarkerRun(record);
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+					startRun: marker.startRun,
+				}),
+			);
+			const jam = await store.createTask("the next class's holder");
+			await store.updateTask(jam.id, { state: "running", sessionId: "sess-9" });
+			const jamTurn = await store.startTurn(jam.id, "work", "jam", 4242);
+			const task = await store.createTask("grant then jam");
+			const restartLikeRelease = async (): Promise<void> => {
+				await store.updateTask(task.id, {
+					holdUntil: null,
+					holdKind: null,
+					holdProvider: null,
+					holdWindow: null,
+				});
+			};
+			// Round 1 is the granted shape (same steps as the granted test above).
+			const run = loop.runTurn(store.name, task.id);
+			await flushPromises();
+			const firstTurn = (await store.listTurns(task.id))
+				.filter((x) => x.endedAt === null)
+				.at(-1)!.id;
+			expect(
+				await g.gateSlotAcquire({
+					project: store.name,
+					task: task.id,
+					turn: firstTurn,
+					class: "suite",
+					now: 3_000,
+				}),
+			).toEqual({ status: "granted" });
+			await store.updateTask(task.id, { gateSlotGrantTurn: firstTurn });
+			expect(
+				await g.gateSlotRelease(store.name, task.id, firstTurn, 3_500),
+			).toEqual({ freed: true });
+			expect(
+				await g.gateSlotAcquire({
+					project: store.name,
+					task: jam.id,
+					turn: jamTurn.id,
+					class: "mutation",
+					now: 4_000,
+				}),
+			).toEqual({ status: "granted" });
+			await marker.stamp(g, store, task.id);
+			marker.resolve(markerOutcome());
+			await run;
+			await flushPromises();
+			expect((await store.getTask(task.id))!.holdAttempts).toBe(1);
+
+			// The restarts that never reach the slot: they queue on the jammed slot
+			// and end on the marker without an acquire, so no grant is recorded.
+			const ungrantedRound = async (): Promise<void> => {
+				const restart = loop.runTurn(store.name, task.id);
+				await flushPromises();
+				await marker.stamp(g, store, task.id);
+				marker.resolve(markerOutcome());
+				await restart;
+				await flushPromises();
+			};
+			await restartLikeRelease();
+			await ungrantedRound();
+			// The round-1 grant is a past turn's: the count grows from the marker
+			// end, and the stale grant does not leak into this settle.
+			expect((await store.getTask(task.id))!.holdAttempts).toBe(2);
+			await restartLikeRelease();
+			await ungrantedRound();
+
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("needs_you");
+			expect(after.needsReason).toBe(
+				`The host gate slot stayed busy across 3 restarts; held by ${store.name}/${jam.id}.`,
+			);
+			// The park clears the spent hold and drops the card's queue rows.
+			expect(after.holdKind).toBeNull();
+			expect(after.holdUntil).toBeNull();
+			expect(after.holdAttempts).toBe(0);
+		} finally {
+			await g.close();
+		}
+	});
+
 	test("a details-marker end queues the card, keeps its reservation, and the freed slot hands it back", async () => {
 		const store = await freshStore();
 		const g = await freshGlobal();

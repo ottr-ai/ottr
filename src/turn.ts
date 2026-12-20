@@ -2542,6 +2542,27 @@ function isGateSlotWaitReason(reason: string | null | undefined): boolean {
 			reason.startsWith("waiting for the host gate slot"))
 	);
 }
+
+/** OTTR-1492 (docs/specs/gate-slot-grant-reset.md): the consecutive marker-end count
+ * this settle stamps, for the park decision (planGateSlotBound) and the stamp's write
+ * (stampGateSlotHold) alike, so the two expressions cannot drift. A grant this turn's
+ * run recorded — the acquire route writes gate_slot_grant_turn when the slot granted
+ * for the caller's bound turn — restarts the count at 1: the slot freed mid-run, so a
+ * fresh queue is a new wait, not the jam continuing. Otherwise the count rides
+ * needsReason (the release keeps it; holdKind does not survive the release's
+ * four-field clear): a gate-slot wait before this end grows the count, any other
+ * prior end starts it at 1. The settle reads the column fresh here: st.task is the
+ * claim-time row, and the acquire lands mid-run, after the claim. */
+async function gateSlotGrantAttempts(st: TurnSettle): Promise<number> {
+	const turn = st.mx.turn?.id;
+	if (turn !== undefined && turn !== null) {
+		const row = await st.store.getTask(st.id);
+		if (row !== null && row.gateSlotGrantTurn === turn) return 1;
+	}
+	return isGateSlotWaitReason(st.task.needsReason)
+		? st.task.holdAttempts + 1
+		: 1;
+}
 /** OTTR-1387: the bound park's reason prefix. Single producer: gateSlotParkReason.
  * stampGateSlotHold matches it to recognize the bound park and drop the card's rows. */
 const GATE_SLOT_PARK_PREFIX = "The host gate slot stayed busy across";
@@ -14158,12 +14179,10 @@ Do not push: the server pushes with its stored credentials.`;
 			};
 		}
 		// The count rides needsReason (the release keeps it; holdKind does not survive
-		// the release's four-field clear): a gate-slot wait before this end grows the
-		// count, any other prior end starts it at 1. Keep this expression in lockstep
-		// with the stamp's below — the park decides on the count the stamp writes.
-		const attempts = isGateSlotWaitReason(st.task.needsReason)
-			? st.task.holdAttempts + 1
-			: 1;
+		// the release's four-field clear), a grant this turn's run recorded restarts it
+		// (OTTR-1492): the park decision and the stamp's write share one helper, so the
+		// two expressions cannot drift.
+		const attempts = await gateSlotGrantAttempts(st);
 		if (attempts < GATE_SLOT_MAX_RESTARTS) return next;
 		const holder = view?.holder ?? null;
 		return {
@@ -14213,10 +14232,9 @@ Do not push: the server pushes with its stored credentials.`;
 			holdProvider: null,
 			holdWindow: null,
 			holdRole: null,
-			// The park's count (planGateSlotBound) — keep the two expressions in lockstep.
-			holdAttempts: isGateSlotWaitReason(st.task.needsReason)
-				? st.task.holdAttempts + 1
-				: 1,
+			// The park's count (planGateSlotBound) — the same helper writes it, so the
+			// two expressions cannot drift.
+			holdAttempts: await gateSlotGrantAttempts(st),
 			holdSetAt: st.now,
 			holdKind: "gate-slot",
 		});

@@ -429,6 +429,16 @@ export const projectMigrations: readonly PostgresMigration[] = [
 	async (db) => {
 		await db.exec("ALTER TABLE tasks ADD COLUMN check_retries bigint");
 	},
+	// OTTR-1492 the gate-slot grant record (docs/specs/gate-slot-grant-reset.md): the
+	// turn row id whose run recorded a gate-slot grant. The jam bound restarts its
+	// consecutive-restart count for the settle whose turn id matches, so a granted run
+	// (suite ran, next class queued) is not a jam. Same additive convergence as the
+	// SQLite ProjectStore.addColumn path; outside projectStepOne for the
+	// duplicate_column reason above. Null reads as "no grant recorded", the state of
+	// every older row.
+	async (db) => {
+		await db.exec("ALTER TABLE tasks ADD COLUMN gate_slot_grant_turn bigint");
+	},
 ];
 
 /** One legacy backlog lead row's convergence write (OTTR-1252): the waiting

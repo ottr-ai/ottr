@@ -16412,18 +16412,33 @@ export async function createApp(deps: AppDeps) {
 		const openTurn = await gateSlotOpenTurnOf(e, grant.taskId);
 		if (grant.turn !== openTurn)
 			return json({ error: "this run is no longer the card's live turn" }, 409);
-		return json(
-			await acquireGateSlot(
-				gateSlotOps,
-				{
-					project: grant.project,
-					task: grant.taskId,
-					turn: grant.turn,
-					class: cls,
-				},
-				waitMs,
-			),
+		const out = await acquireGateSlot(
+			gateSlotOps,
+			{
+				project: grant.project,
+				task: grant.taskId,
+				turn: grant.turn,
+				class: cls,
+			},
+			waitMs,
 		);
+		// OTTR-1492 (docs/specs/gate-slot-grant-reset.md): a granted acquire records the
+		// grant for the bound turn, so the settle's restart bound counts from 1 after a
+		// granted run instead of parking a card whose slot freed. The record is
+		// best-effort: the grant already took effect, so a failed write logs and the
+		// grant still answers — a 500 would make the agent skip or mishandle its gate.
+		if (out.status === "granted") {
+			try {
+				await e.store.updateTask(grant.taskId, {
+					gateSlotGrantTurn: grant.turn,
+				});
+			} catch (err) {
+				gateSlotOps.log?.(
+					`gate-slot grant record failed for ${grant.project}/${grant.taskId}: ${errmsg(err)}`,
+				);
+			}
+		}
+		return json(out);
 	}
 
 	async function handlePOSTGateSlotQueue(
