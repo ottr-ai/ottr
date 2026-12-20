@@ -280,6 +280,7 @@ import {
 	sessionModel,
 	titleProblem,
 } from "./session.ts";
+import { type settleStaleOps, staleOpBlock } from "./staleOp.ts";
 import {
 	DEFAULT_SETTINGS,
 	logStoreError,
@@ -330,7 +331,6 @@ import {
 import { vmState } from "./vmState.ts";
 import { type VmGrant, VmTokens } from "./vmTokens.ts";
 import type { DetachedRun, VmOutcome } from "./workers.ts";
-
 import type {
 	ArchReviewDelta,
 	branchMergedOrGone,
@@ -1283,6 +1283,10 @@ export interface TurnOps {
 	 * fakes stub it: a real git spawn makes the settle a macrotask, which the tests'
 	 * microtask flush never crosses. */
 	lateCommits?: typeof lateCommits;
+	/** OTTR-1479: the merge-turn start's check of the card worktree for a stale cherry-pick,
+	 * revert or rebase state (src/staleOp.ts). Optional so existing fakes stay valid; absent
+	 * skips the check (server.ts wires the real one). */
+	settleStaleOps?: typeof settleStaleOps;
 	createWorktree: typeof createWorktree;
 	removeWorktree: typeof removeWorktree;
 	commitsAhead: typeof commitsAhead;
@@ -5517,6 +5521,8 @@ export function createTurnLoop(
 			const wt = loc.wt;
 
 			await captureMergeDiff(store, id, kind, wt, header, idn.interview, log);
+			const opBlock =
+				kind === "merge" ? await staleOpsAtMergeStart(wt, log) : "";
 			const input = await buildTurnInput(
 				store,
 				id,
@@ -5525,6 +5531,7 @@ export function createTurnLoop(
 				header,
 				idn,
 				loc,
+				opBlock,
 				log,
 			);
 
@@ -7595,6 +7602,29 @@ export function createTurnLoop(
 		}
 	}
 
+	/** OTTR-1479: quits a cherry-pick, revert or rebase state whose patch HEAD already holds
+	 * on a clean tree, logs each quit, and returns the facts block for every state left. */
+	async function staleOpsAtMergeStart(
+		wt: string,
+		log: (line: string) => void | Promise<void>,
+	): Promise<string> {
+		if (ops.settleStaleOps === undefined) return "";
+		const r = await ops
+			.settleStaleOps(wt)
+			.catch((err: unknown) => ({ error: errmsg(err) }));
+		if ("error" in r) {
+			await log(`! worktree git state check failed: ${r.error}`);
+			return "";
+		}
+		for (const c of r.cleaned)
+			await log(
+				`- quit a stale ${c.op} (${c.file}${c.commit === null ? "" : ` ${c.commit.slice(0, 12)}`}): tree clean, HEAD holds its patch`,
+			);
+		for (const l of r.left)
+			await log(`! ${l.op} state left in place: ${l.reason}`);
+		return staleOpBlock(r);
+	}
+
 	/** Builds the run's prompt, reply state, and image list: the fresh pending read (steering
 	 * can land between the pick and the omp spawn), the resume plan, the reply/raw prompt with
 	 * hosted wording appended, and the images the run carries. */
@@ -7606,6 +7636,8 @@ export function createTurnLoop(
 		header: TurnHeader,
 		idn: TurnIdentity,
 		loc: RunLocation,
+		/** OTTR-1479: the merge-turn start's worktree git state facts; empty when none. */
+		opBlock: string,
 		log: (line: string) => void | Promise<void>,
 	): Promise<TurnInput> {
 		const siblings = (await store.listTasks())
@@ -7665,7 +7697,7 @@ export function createTurnLoop(
 		const blockersBlock = open.length === 0 ? "" : workCheckOpenBlockers(open);
 		const prompt = [
 			ownPrompt,
-			...[gateBlock, blockersBlock, suffix].filter((b) => b !== ""),
+			...[gateBlock, blockersBlock, opBlock, suffix].filter((b) => b !== ""),
 		].join("\n\n");
 		const turnImages = turnRunImages(kind, live, pending, plan);
 		const imagesDir = await store.imagesDir(id);

@@ -3447,6 +3447,86 @@ describe("turn quarantine", () => {
 	});
 });
 
+describe("merge-turn stale git state (OTTR-1479)", () => {
+	async function merging(store: ProjectStore) {
+		const task = await store.createTask("merge please");
+		await store.updateTask(task.id, {
+			stage: "merging",
+			branch: "ott/x",
+			base: "sha0",
+			worktree: "wt-x",
+		});
+		return task;
+	}
+
+	test("a quit state is logged and a left state rides to the merge prompt as facts", async () => {
+		const seen: string[] = [];
+		const { store, record, loop } = await setup({
+			settleStaleOps: async (wt: string) => {
+				seen.push(wt);
+				return {
+					cleaned: [
+						{ op: "revert", file: "REVERT_HEAD", commit: "b".repeat(40) },
+					],
+					left: [
+						{
+							op: "cherry-pick",
+							file: "CHERRY_PICK_HEAD",
+							commit: "a".repeat(40),
+							conflicted: ["src/a.ts"],
+							reason: "the working tree has changes to tracked files",
+						},
+					],
+				};
+			},
+		});
+		const task = await merging(store);
+		await loop.runTurn(store.name, task.id);
+		expect(seen).toHaveLength(1);
+		const prompt = record.runs[0]!.prompt;
+		expect(prompt).toContain("Your turn to integrate");
+		expect(prompt).toContain(
+			`- cherry-pick in progress (CHERRY_PICK_HEAD ${"a".repeat(40)}); conflicted files: src/a.ts; left in place: the working tree has changes to tracked files`,
+		);
+		expect(prompt).not.toContain("REVERT_HEAD");
+		const log = await logText(store, task.id);
+		expect(log).toContain(
+			`- quit a stale revert (REVERT_HEAD ${"b".repeat(12)}): tree clean, HEAD holds its patch`,
+		);
+		expect(log).toContain("! cherry-pick state left in place: ");
+	});
+
+	test("a merge turn with only cleaned states adds nothing to the prompt; a work turn never checks", async () => {
+		const seen: string[] = [];
+		const { store, record, loop } = await setup({
+			holdFollowUps: true,
+			settleStaleOps: async (wt: string) => {
+				seen.push(wt);
+				return { cleaned: [], left: [] };
+			},
+		});
+		const work = await store.createTask("work please");
+		await loop.runTurn(store.name, work.id);
+		expect(seen).toHaveLength(0);
+		const task = await merging(store);
+		await loop.runTurn(store.name, task.id);
+		expect(seen).toHaveLength(1);
+		expect(record.runs.at(-1)!.prompt).not.toContain("Worktree git state");
+	});
+
+	test("a failed check is logged and the merge turn still starts", async () => {
+		const { store, record, loop } = await setup({
+			settleStaleOps: async () => ({ error: "not a git repository" }),
+		});
+		const task = await merging(store);
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs).toHaveLength(1);
+		expect(await logText(store, task.id)).toContain(
+			"! worktree git state check failed: not a git repository",
+		);
+	});
+});
+
 describe("merge-turn diff capture", () => {
 	test("a merge turn captures the branch's stat and diff before integrating", async () => {
 		const { store, loop } = await setup({

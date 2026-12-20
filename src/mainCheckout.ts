@@ -27,6 +27,7 @@ import {
 } from "./worktree.ts";
 
 export type MainOp = "merge" | "cherry-pick" | "revert" | "rebase";
+type OpAction = "--abort" | "--quit";
 
 export type MainFinding =
 	| { kind: "operation"; op: MainOp; file: string; since: number }
@@ -75,6 +76,9 @@ const BRANCH_STATE = [
 	"sequencer",
 ];
 
+/** The rebase state dirs a sealed `rebase --quit` removes. */
+const REBASE_STATE = ["rebase-merge", "rebase-apply"];
+
 const DIRTY_CAP = 20;
 const LINE_CAP = 300;
 
@@ -98,8 +102,9 @@ const STATE_CAP = 16 * 1024 * 1024;
 const gitError = (r: GitResult, what: string): string =>
 	r.stderr.trim() || `${what} exited ${r.code}`;
 
-/** Absolute real paths of gitdir entries (one rev-parse; plain reads, no driver runs). */
-async function gitPaths(
+/** Absolute real paths of gitdir entries (one rev-parse; plain reads, no driver runs). In a
+ * linked worktree, per-worktree names resolve into its own admin dir. */
+export async function gitPaths(
 	mainPath: string,
 	names: readonly string[],
 ): Promise<string[] | { error: string }> {
@@ -123,20 +128,27 @@ function lstatOrNull(p: string) {
 	}
 }
 
-async function operationFindings(
-	mainPath: string,
-): Promise<MainFinding[] | { error: string }> {
+/** The operations in progress in `dir`'s own gitdir (a main checkout or a linked worktree). */
+export async function operationStates(
+	dir: string,
+): Promise<{ op: MainOp; file: string; since: number }[] | { error: string }> {
 	const paths = await gitPaths(
-		mainPath,
+		dir,
 		OP_STATE.map(([name]) => name),
 	);
 	if (!Array.isArray(paths)) return paths;
-	const out: MainFinding[] = [];
-	OP_STATE.forEach(([file, op], i) => {
+	return OP_STATE.flatMap(([file, op], i) => {
 		const st = lstatOrNull(paths[i] as string);
-		if (st !== null)
-			out.push({ kind: "operation", op, file, since: st.mtimeMs });
+		return st === null ? [] : [{ op, file, since: st.mtimeMs }];
 	});
+}
+
+async function operationFindings(
+	mainPath: string,
+): Promise<MainFinding[] | { error: string }> {
+	const ops = await operationStates(mainPath);
+	if (!Array.isArray(ops)) return ops;
+	const out: MainFinding[] = ops.map((o) => ({ kind: "operation", ...o }));
 	// A stale index.lock blocks server index writes until it goes
 	// (OTTR-1400): a killed git leaves it behind, and every entry type
 	// counts — a symlink or a directory at the name blocks server git just
@@ -401,35 +413,38 @@ export async function removeStaleLock(
 }
 
 /**
- * A merge, cherry-pick or revert abort on the live-refs stub, like the sealed rebase recovery:
- * plain `git <op> --abort` would check files out through the repo's own config, so a planted
- * filter driver would run as root. The state files are copied into the stub, git aborts
- * there (the reset reaches the real index, working tree and branch through the stub), and
- * every state entry the abort removed from the stub is removed from the real gitdir too.
+ * A merge, cherry-pick or revert abort — or a `--quit` of any operation — on the live-refs
+ * stub, like the sealed rebase recovery: plain `git <op> --abort` would check files out
+ * through the repo's own config, so a planted filter driver would run as root. The state
+ * files are copied into the stub, git runs the step there (an abort's reset reaches the real
+ * index, working tree and branch through the stub), and every state entry the step removed
+ * from the stub is removed from the real gitdir too.
  */
-async function abortBranchOp(
+async function sealedStep(
 	mainPath: string,
 	stub: { dir: string; run(args: string[]): Promise<GitResult> },
-	op: Exclude<MainOp, "rebase">,
+	op: MainOp,
+	action: OpAction,
 ): Promise<string | null> {
-	const paths = await gitPaths(mainPath, BRANCH_STATE);
+	const names = op === "rebase" ? REBASE_STATE : BRANCH_STATE;
+	const paths = await gitPaths(mainPath, names);
 	if (!Array.isArray(paths)) return paths.error;
-	const present = BRANCH_STATE.flatMap((name, i) =>
+	const present = names.flatMap((name, i) =>
 		lstatOrNull(paths[i] as string) !== null
 			? [{ name, real: paths[i] as string }]
 			: [],
 	);
 	try {
 		if (stateSize(present.map((p) => p.real)) > STATE_CAP)
-			return `the ${op} state is over 16 MiB; sealed abort refuses it`;
+			return `the ${op} state is over 16 MiB; sealed ${action.slice(2)} refuses it`;
 		for (const p of present)
 			cpSync(p.real, path.join(stub.dir, p.name), { recursive: true });
 	} catch (e) {
 		return `cannot copy the ${op} state: ${e instanceof Error ? e.message : String(e)}`;
 	}
-	const abort = await stub.run([op, "--abort"]);
-	if (abort.code !== 0)
-		return `git ${op} --abort failed: ${gitError(abort, `git ${op} --abort`)}`;
+	const step = await stub.run([op, action]);
+	if (step.code !== 0)
+		return `git ${op} ${action} failed: ${gitError(step, `git ${op} ${action}`)}`;
 	for (const p of present)
 		if (!existsSync(path.join(stub.dir, p.name)))
 			rmSync(p.real, { recursive: true, force: true });
@@ -467,20 +482,34 @@ async function abortRebase(
 	return null;
 }
 
-/** git's own abort of the operation, sealed (see abortBranchOp and abortRebase); null on
+/** git's own abort of the operation, sealed (see sealedStep and abortRebase); null on
  * success, else the error text. Success also requires the operation's state to be gone. */
-export async function abortOperation(
+export function abortOperation(
 	mainPath: string,
 	op: MainOp,
+): Promise<string | null> {
+	return sealedOperation(mainPath, op, "--abort");
+}
+
+/** git's own `--quit` of the operation, sealed (sealedStep): the state goes, while HEAD, the
+ * index and the working tree stay as they are. Same result contract as abortOperation. */
+export function quitOperation(dir: string, op: MainOp): Promise<string | null> {
+	return sealedOperation(dir, op, "--quit");
+}
+
+async function sealedOperation(
+	mainPath: string,
+	op: MainOp,
+	action: OpAction,
 ): Promise<string | null> {
 	try {
 		const stub = await openGitStub(mainPath, true);
 		if (!("run" in stub)) return gitError(stub, "git rev-parse");
 		try {
 			const err =
-				op === "rebase"
+				op === "rebase" && action === "--abort"
 					? await abortRebase(mainPath, stub)
-					: await abortBranchOp(mainPath, stub, op);
+					: await sealedStep(mainPath, stub, op, action);
 			if (err !== null) return err;
 		} finally {
 			stub.close();
@@ -493,7 +522,7 @@ export async function abortOperation(
 		);
 		return left.length === 0
 			? null
-			: `${left.join(", ")} still present after git ${op} --abort`;
+			: `${left.join(", ")} still present after git ${op} ${action}`;
 	} catch (e) {
 		return e instanceof Error ? e.message : String(e);
 	}

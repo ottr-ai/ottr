@@ -100,6 +100,7 @@ import { RunTokens } from "./runTokens.ts";
 import { archReviewView, blockingReview, lastFullReview } from "./scheduler.ts";
 import { loadSecretBox, type SecretBox } from "./secretBox.ts";
 import { sessionFile } from "./session.ts";
+import { settleStaleOps } from "./staleOp.ts";
 import {
 	extractInlinePids,
 	extractLockPaths,
@@ -931,6 +932,7 @@ const loop = createTurnLoop(projects, {
 	worktreeHusk,
 	worktreeLinked,
 	ignoreInMain,
+	settleStaleOps,
 	branchMergedOrGone,
 	hasRules,
 	targetTracksRules,
