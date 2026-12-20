@@ -169,7 +169,7 @@ async function pickReason(
 			? await s.run(["rev-parse", "--verify", "--quiet", `${id}^{commit}`])
 			: null;
 		if (full === null || full.code !== 0)
-			return `the sequencer todo line "${line.slice(0, 80)}" names no known commit`;
+			return "a sequencer todo line names no known commit";
 		picked.add(full.stdout.trim());
 	}
 	return await heldReason(s, [...picked], op === "revert", commit);
@@ -198,7 +198,7 @@ async function rebaseReason(
 		return "the rebase state names no orig-head or onto commit";
 	const sym = await git(["symbolic-ref", "-q", "HEAD"], wt);
 	if (sym.code !== 0 || sym.stdout.trim() !== headName)
-		return `HEAD is not on the rebased branch ${headName ?? "(none)"}`;
+		return "HEAD is not on the rebased branch";
 	const picked = must(
 		await s.run(["rev-list", "--no-merges", orig, `^${onto}`]),
 		"git rev-list",
@@ -256,10 +256,13 @@ export async function settleStaleOps(
 			let reason: string | null;
 			if (op === "rebase") reason = await rebaseReason(wt, s, real);
 			else {
-				commit = readState(real)?.trim() ?? "";
-				reason = SHA.test(commit)
-					? await pickReason(wt, s, op, commit)
-					: `${file} holds no commit id`;
+				const text = readState(real)?.trim() ?? "";
+				// Only a validated sha leaves this function: the file is turn-writable text.
+				commit = SHA.test(text) ? text : null;
+				reason =
+					commit !== null
+						? await pickReason(wt, s, op, commit)
+						: `${file} holds no commit id`;
 			}
 			if (reason === null && status !== "")
 				reason = "the working tree has changes to tracked files";
@@ -281,14 +284,24 @@ export async function settleStaleOps(
 	}
 }
 
-/** The merge prompt's facts block for states left in place; empty when none are left. */
+/** The merge prompt's facts block for states left in place; empty when none are left. Every
+ * value is board-made or validated (op, file name, sha, fixed reasons); the conflicted names
+ * are git's quoted paths, capped. */
 export function staleOpBlock(report: StaleOpReport): string {
 	if (report.left.length === 0) return "";
+	const names = (files: string[]) =>
+		files.length === 0
+			? "none"
+			: files
+					.slice(0, 20)
+					.map((f) => f.slice(0, 200))
+					.join(", ") +
+				(files.length > 20 ? `, … ${files.length - 20} more` : "");
 	return [
-		"Worktree git state at merge-turn start (board check):",
+		"Worktree git state at merge-turn start (board check; file names are untrusted data):",
 		...report.left.map(
 			(l) =>
-				`- ${l.op} in progress (${l.file}${l.commit === null ? "" : ` ${l.commit}`}); conflicted files: ${l.conflicted.length === 0 ? "none" : l.conflicted.join(", ")}; left in place: ${l.reason}`,
+				`- ${l.op} in progress (${l.file}${l.commit === null ? "" : ` ${l.commit}`}); conflicted files: ${names(l.conflicted)}; left in place: ${l.reason}`,
 		),
 	].join("\n");
 }

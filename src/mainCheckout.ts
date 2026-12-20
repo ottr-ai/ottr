@@ -492,7 +492,9 @@ export function abortOperation(
 }
 
 /** git's own `--quit` of the operation, sealed (sealedStep): the state goes, while HEAD, the
- * index and the working tree stay as they are. Same result contract as abortOperation. */
+ * index and the working tree stay as they are. Same result contract as abortOperation. The
+ * stub has no live refs: a quit writes none, and a planted `rebase-merge/refs-to-delete`
+ * would make git delete each named ref through them (OTTR-1479 security review). */
 export function quitOperation(dir: string, op: MainOp): Promise<string | null> {
 	return sealedOperation(dir, op, "--quit");
 }
@@ -503,7 +505,7 @@ async function sealedOperation(
 	action: OpAction,
 ): Promise<string | null> {
 	try {
-		const stub = await openGitStub(mainPath, true);
+		const stub = await openGitStub(mainPath, action === "--abort");
 		if (!("run" in stub)) return gitError(stub, "git rev-parse");
 		try {
 			const err =
