@@ -6774,7 +6774,8 @@ describe("alate routes", () => {
 			});
 			expect(fres.status).toBe(200);
 			expect((await p1.store.getTask(forged.id))!.updateMergeHead).toBeNull();
-			// A change request keeps the work-reply path: a work turn with the text, the hold stays parked.
+			// AGEN-113/169/220: any other reply is refused while the hold stands; it never
+			// queues a work turn, and the parked head stays.
 			const revise = await p1.store.createTask("update pins");
 			await p1.store.updateTask(revise.id, {
 				updateIds: ["x@1"],
@@ -6786,11 +6787,11 @@ describe("alate routes", () => {
 			const rres = await post(`/api/projects/p1/tasks/${revise.id}/reply`, {
 				text: "also bump the minor version",
 			});
-			expect(rres.status).toBe(200);
+			expect(rres.status).toBe(409);
 			const revised = (await p1.store.getTask(revise.id))!;
 			expect(revised.stage).toBe("in_progress");
-			expect(revised.state).toBe("queued");
-			expect(revised.pendingPrompt).toBe("also bump the minor version");
+			expect(revised.state).toBe("needs_you");
+			expect(revised.pendingPrompt).toBeNull();
 			expect(revised.updateMergeHead).toBeNull();
 			expect(revised.holdHead).toBe("sha-parked");
 			// Control: a needs_you card with any other reason keeps the column null.
@@ -6806,6 +6807,76 @@ describe("alate routes", () => {
 			expect(cres.status).toBe(200);
 			expect((await p1.store.getTask(control.id))!.updateMergeHead).toBeNull();
 			expect((await p1.store.getTask(control.id))!.holdHead).toBe("sha-parked");
+		});
+
+		test("a merge hold approves only the approval word; other replies get a 409 that names it (AGEN-113)", async () => {
+			const p1 = projects.get("p1")!;
+			const hold = async () => {
+				const t = await p1.store.createTask("update pins");
+				await p1.store.updateTask(t.id, {
+					updateIds: ["x@1"],
+					needsReason: UPDATE_HOLD_REASON,
+					state: "needs_you",
+					holdHead: "sha-parked",
+					stage: "in_progress",
+				});
+				return t.id;
+			};
+			// The exact word and its case variants approve: a merge turn, no work prompt.
+			for (const text of ["approved", " Approved ", "APPROVE", "approve"]) {
+				const id = await hold();
+				const res = await post(`/api/projects/p1/tasks/${id}/reply`, { text });
+				expect(res.status).toBe(200);
+				const t = (await p1.store.getTask(id))!;
+				expect(t.stage).toBe("merging");
+				expect(t.state).toBe("queued");
+				expect(t.updateMergeHead).toBe("sha-parked");
+				expect(t.pendingPrompt).toBeNull();
+			}
+			// The operator's real replies: free text that starts with the word is refused.
+			for (const text of [
+				"Approved: merge the update",
+				"approved, thanks",
+				"yes",
+			]) {
+				const id = await hold();
+				const res = await post(`/api/projects/p1/tasks/${id}/reply`, { text });
+				expect(res.status).toBe(409);
+				const { error } = (await res.json()) as { error: string };
+				expect(error).toContain('"approved"');
+				const t = (await p1.store.getTask(id))!;
+				expect(t.stage).toBe("in_progress");
+				expect(t.state).toBe("needs_you");
+				expect(t.pendingPrompt).toBeNull();
+				expect(t.holdHead).toBe("sha-parked");
+				expect(t.updateMergeHead).toBeNull();
+			}
+			// A fork hold refuses the same way.
+			const fork = await p1.store.createTask("fork merge");
+			await p1.store.updateTask(fork.id, {
+				needsReason: FORK_HOLD_REASON,
+				state: "needs_you",
+				holdHead: "sha-f",
+			});
+			const fres = await post(`/api/projects/p1/tasks/${fork.id}/reply`, {
+				text: "Approved: merge it",
+			});
+			expect(fres.status).toBe(409);
+			expect((await p1.store.getTask(fork.id))!.pendingPrompt).toBeNull();
+			// No settle-parked head: the hold text alone refuses nothing.
+			const forged = await p1.store.createTask("update pins");
+			await p1.store.updateTask(forged.id, {
+				updateIds: ["x@1"],
+				needsReason: UPDATE_HOLD_REASON,
+				state: "needs_you",
+			});
+			const gres = await post(`/api/projects/p1/tasks/${forged.id}/reply`, {
+				text: "Approved: merge it",
+			});
+			expect(gres.status).toBe(200);
+			expect((await p1.store.getTask(forged.id))!.pendingPrompt).toBe(
+				"Approved: merge it",
+			);
 		});
 
 		test("a Start anyway reply approves a gate park; other replies queue under it", async () => {

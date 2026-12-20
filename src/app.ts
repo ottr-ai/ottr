@@ -14941,30 +14941,33 @@ export async function createApp(deps: AppDeps) {
 		// merge hold, and for a merge-hold mismatch park (OTTR-274: the parked head is the
 		// exact local target head, so the next merge turn pushes it sha-equal). An agent can
 		// write the hold text as its own question, but only a settle sets holdHead, so that
-		// reply approves nothing. AGEN-33: only APPROVE_REPLY approves, and an approval
-		// never queues a work turn.
+		// reply approves nothing. AGEN-33: only the approval word approves, and an approval
+		// never queues a work turn. AGEN-113/169/220: any other reply, or a picture, is
+		// refused while the hold stands, so free text never starts a work turn by accident.
 		const { approveHold, approveForkHold } = holdKinds(task);
+		if (!approveHold && !approveForkHold) return null;
+		const word = trimmed.toLowerCase();
+		if ((word !== APPROVE_REPLY && word !== "approve") || hasImages)
+			return json(
+				{
+					error: `This card waits for merge approval. Reply "${APPROVE_REPLY}" alone, or use the Approve button, to merge it. Cancel the card to decline the merge.`,
+				},
+				409,
+			);
 		const parked = task.holdHead;
-		if (
-			(approveHold || approveForkHold) &&
-			trimmed === APPROVE_REPLY &&
-			hasImages === false
-		) {
-			await updateSnapshot(e, task, {
-				stage: "merging",
-				state: "queued",
-				holdUntil: null,
-				queuedAt: Date.now(),
-				needsReason: null,
-				asked: null, // the answer to a "?" ask is queued; the badge goes back to plain needs-you flow
-				updateMergeHead: approveHold ? parked : undefined,
-				forkMergeHead: approveForkHold ? parked : undefined,
-				holdHead: null,
-			});
-			await deps.schedule();
-			return await taskResponse(e, task.id);
-		}
-		return null;
+		await updateSnapshot(e, task, {
+			stage: "merging",
+			state: "queued",
+			holdUntil: null,
+			queuedAt: Date.now(),
+			needsReason: null,
+			asked: null, // the answer to a "?" ask is queued; the badge goes back to plain needs-you flow
+			updateMergeHead: approveHold ? parked : undefined,
+			forkMergeHead: approveForkHold ? parked : undefined,
+			holdHead: null,
+		});
+		await deps.schedule();
+		return await taskResponse(e, task.id);
 	}
 	/** A reply on a PR-mode card parked for review feedback (OTTR-877): queues a work fix turn
 	 * under the parked DATA blocks; the merge turn after it re-ships and updates the same PR. */
@@ -15568,10 +15571,7 @@ export async function createApp(deps: AppDeps) {
 		// through to the plain resume below.
 		const stale = await staleAskReply(e, task, trimmed);
 		if (stale !== null) return stale;
-		const names =
-			images.length > 0
-				? saveImages(e.store.dataRoot, await e.store.imagesDir(task.id), images)
-				: [];
+		// Before the images save: a refused reply on a merge hold leaves no files.
 		const approval = await holdApprovalReply(
 			e,
 			task,
@@ -15579,6 +15579,10 @@ export async function createApp(deps: AppDeps) {
 			images.length > 0,
 		);
 		if (approval !== null) return approval;
+		const names =
+			images.length > 0
+				? saveImages(e.store.dataRoot, await e.store.imagesDir(task.id), images)
+				: [];
 		const start = await gateStartReply(e, task, trimmed, images.length > 0);
 		if (start !== null) return start;
 		const fix = await prFeedbackFixReply(e, task, trimmed || ".", names);
@@ -15595,8 +15599,8 @@ export async function createApp(deps: AppDeps) {
 			// "." keeps pendingPrompt non-null for a picture-only reply (see steer). A steer
 			// queued before the stop stays: the reply goes under it, and Resume (".") sends it alone.
 			...replyPatch(task, trimmed || ".", names),
-			// A non-approval reply never spends the parked head: the hold stays, and the
-			// settle re-parks the card after the work turn.
+			// A plain reply never spends a parked head: a standing merge hold refused it
+			// above, and a head under any other reason stays as it is.
 		});
 		await deps.schedule();
 		return await taskResponse(e, task.id);
