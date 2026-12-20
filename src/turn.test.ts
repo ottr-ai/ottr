@@ -108,6 +108,7 @@ import {
 	RATE_LIMIT_PARK,
 	BACKGROUND_WAIT as RUNNER_BACKGROUND_WAIT,
 	startRun as realStartRun,
+	TOKEN_REVOKED,
 	WORKER_LOST,
 } from "./runner.ts";
 import { RunTokens } from "./runTokens.ts";
@@ -14110,6 +14111,72 @@ describe("prepareTurn", () => {
 				{ ANTHROPIC_OAUTH_TOKEN: "access-board" },
 			],
 		]);
+	});
+
+	test("a token the board refreshes mid-run is revoked: the turn retries once with the board's new token and goes on (OTTR-1490)", async () => {
+		const dbPath = boardStore({ anthropic: "access-old" });
+		// The fake provider: a refresh revokes the access token it replaced.
+		const revoked = new Set<string>();
+		const boardRefresh = (access: string) => {
+			const db = new Database(dbPath);
+			const row = db
+				.query<{ data: string }, []>(
+					"SELECT data FROM auth_credentials WHERE provider = 'anthropic'",
+				)
+				.get()!;
+			revoked.add(JSON.parse(row.data).access);
+			db.query(
+				"UPDATE auth_credentials SET data = ? WHERE provider = 'anthropic'",
+			).run(
+				JSON.stringify({
+					access,
+					refresh: "refresh-2",
+					expires: Date.now() + 8 * 3_600_000,
+					authorizedAt: Date.now() - 60_000,
+				}),
+			);
+			db.close();
+		};
+		const seen: Array<string | undefined> = [];
+		const { store, loop } = await lendingSetup(dbPath, {
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				await o.onSession?.("sess-1");
+				const token = o.env?.ANTHROPIC_OAUTH_TOKEN;
+				seen.push(token);
+				// Another turn's start refreshes the sign-in while this run works.
+				if (seen.length === 1) boardRefresh("access-new");
+				const result =
+					token !== undefined && revoked.has(token)
+						? runResult({
+								exitCode: 1,
+								sawTerminalEnd: false,
+								finalText: "",
+								providerError:
+									'401 {"type":"error","error":{"type":"authentication_error","message":"OAuth access token has been revoked."}}',
+							})
+						: runResult({ outcome: { status: "answered", summary: "done" } });
+				return {
+					pid: 4242,
+					done: Promise.resolve(result),
+					kill: async () => {},
+				};
+			},
+		});
+		const task = await store.createTask(
+			"work please",
+			"anthropic/claude-opus-5-5",
+		);
+		await loop.runTurn(store.name, task.id);
+		const retry = (await store.getTask(task.id))!;
+		expect(retry.state).toBe("queued");
+		expect(retry.needsReason!.startsWith(TOKEN_REVOKED)).toBe(true);
+		expect(retry.pendingPrompt).toBe(".");
+		saveSession(store, "sess-1");
+		await loop.runTurn(store.name, task.id);
+		expect(seen).toEqual(["access-old", "access-new"]);
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).not.toBe("needs_you");
+		expect((await store.listTurns(task.id)).at(-1)?.error ?? null).toBeNull();
 	});
 
 	test("a worker turn with no model anywhere does not start, and the card shows the cause", async () => {

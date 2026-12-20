@@ -461,6 +461,10 @@ export const MODEL_RESTORE = "This board cannot load the session's model";
 /** Opens the usage-limit continue reason; classify matches it in the previous turn's error. */
 export const QUOTA_LIMIT = "The run stopped at the provider's usage limit";
 
+/** Opens the revoked-token retry reason (OTTR-1490); classify matches it in the previous
+ * turn's error to keep one retry per streak. */
+export const TOKEN_REVOKED = "The provider revoked the run's access token";
+
 /** Opens the timed rate-limit park reason (OTTR-1452, docs/specs/rate-limit-resume.md);
  * classify matches it in the previous turn's error to keep one timed resume per streak. */
 export const RATE_LIMIT_PARK = "The run stopped at the provider's rate limit";
@@ -826,6 +830,30 @@ const modelRestoreRule: ClassifyRule = (o, stage) => {
 	return null;
 };
 
+/** The provider answered 401 "revoked" (OTTR-1490): the board refreshed the sign-in while
+ * the run held the old access token, and the provider revoked that token. A worker holds no
+ * refresh token, so the run cannot renew it: the card queues once, and the next turn start
+ * lends the board store's current token. A revoke after that retry means the sign-in itself
+ * is gone, so a human signs in again. */
+const revokedTokenRule: ClassifyRule = (o, stage) => {
+	const text = `${o.result.stderrTail}\n${o.result.providerError ?? ""}`;
+	if (!/\b401\b[^\n]*\brevoked\b/i.test(text)) return null;
+	if (o.previousError?.startsWith(TOKEN_REVOKED)) {
+		const last = deathContext(o);
+		return needsAt(
+			stage,
+			`${TOKEN_REVOKED} again after the retry with the board's current token${last ? `: ${last}` : ""}. Sign in again under Settings, Provider sign-in, then reply.`,
+		);
+	}
+	return {
+		stage,
+		state: "queued",
+		needsReason: `${TOKEN_REVOKED} - retrying once with the board's current token. Cancel to stop it instead.`,
+		// An interrupted delta round re-sends its frozen input (OTTR-1451).
+		pendingPrompt: deltaResumePrompt(o) ?? ".",
+	};
+};
+
 /** The run died at the provider's usage or quota limit: a retry before the reset fails
  * the same way, so every death queues again (never parks) and the settle in turn.ts
  * stamps the hold: the provider's reported reset, else the error's own reset time when
@@ -964,6 +992,8 @@ function deathRule(o: ClassifyInput, stage: Next["stage"]): Next | null {
 	if (reject !== null) return reject;
 	const restore = modelRestoreRule(o, stage);
 	if (restore !== null) return restore;
+	const revoked = revokedTokenRule(o, stage);
+	if (revoked !== null) return revoked;
 	const usage = usageLimitRule(o, stage);
 	if (usage !== null) return usage;
 	const rateLimit = rateLimitParkRule(o, stage);

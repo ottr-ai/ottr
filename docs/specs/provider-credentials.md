@@ -369,6 +369,29 @@ non-JSON answer means an unknown state and warns nothing, and the state
 response reads only the tick's cache, so every failure mode degrades to no
 warning, never a failed state.
 
+### Revoked token retry (OTTR-1490)
+
+A refresh rotates the token: Anthropic revokes the old access token, and every
+run that still holds it gets `401 ... OAuth access token has been revoked.`
+Another turn's start, or any other omp run against the board store, can do
+that refresh while a long turn runs.
+
+The fix is the smallest one of the options:
+
+- When a run dies, and its stderr or provider error holds a `401` line with
+  `revoked`, the card goes to `queued` with the reason `The provider revoked
+  the run's access token - retrying once with the board's current token.`
+  and the pending prompt `.` (`revokedTokenRule` in `src/runner.ts`).
+- The next turn start reads the board store again, so it lends the current
+  token, and omp resumes the saved session.
+- When the retry also gets a revoked token, the card parks `needs_you`: the
+  sign-in itself is gone, and a person must sign in again.
+
+Rejected options: a worker that asks the board for the token at each request
+needs a change in omp (omp reads the env token once). A board that does not
+refresh while a turn holds the token cannot keep a token alive past its
+expiry, and omp's own runs refresh the store too.
+
 ## Status and API shape
 
 `GET /api/provider-login` returns `{signIns, pending, providers}` — the board
@@ -447,6 +470,9 @@ pasted line (address or code). `.../cancel` stops. `.../logout` returns
   returns an error, never neither.
 - A test: the code-flow sign-in path completes by pasting the redirect address
   (no localhost listener involved) — the phone path.
+- A test with a fake provider that revokes the old token after a refresh:
+  the turn retries once with the board's new token and goes on; a second
+  revoke parks the card for a person.
 - `bun run check` and `bun test` pass.
 
 ## Non-goals
@@ -454,7 +480,9 @@ pasted line (address or code). `.../cancel` stops. `.../logout` returns
 - omp's auth broker (OTTR-171 dropped; a worker could plant a `!command` key).
 - A redirect-uri option for Anthropic (Anthropic must allowlist it), an Ottr
   OAuth client, or writing rows into omp's store beyond the board's own.
-- Mid-turn token renewal: a turn does not get a new token while it runs.
+- Mid-turn token renewal inside a running omp process: a run does not get a
+  new token while it runs. A revoked token ends the run, and the board
+  retries the turn once (see "Revoked token retry").
 - New npm dependency, `src/prompts.ts` wording, tracker schema changes.
 - Lending API keys stored as `api_key` rows (users pass those via Settings,
   Env).

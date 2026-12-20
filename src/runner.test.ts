@@ -52,6 +52,7 @@ import {
 	renderEvent,
 	resumePlan,
 	startRun,
+	TOKEN_REVOKED,
 	usageLimitResetMs,
 	vmEnv,
 	vmProviders,
@@ -1828,6 +1829,48 @@ describe("classify", () => {
 			stage: "in_progress",
 			state: "needs_you",
 			needsReason: "omp exited with code unknown before finishing.",
+		});
+	});
+
+	test("2k. a 401 revoked token retries once with the board's token, then parks (OTTR-1490)", () => {
+		const revoked =
+			'401 {"type":"error","error":{"type":"authentication_error","message":"OAuth access token has been revoked."}}';
+		const retry = run("work", result({ exitCode: 1, providerError: revoked }));
+		expect(retry).toEqual({
+			stage: "in_progress",
+			state: "queued",
+			needsReason: `${TOKEN_REVOKED} - retrying once with the board's current token. Cancel to stop it instead.`,
+			pendingPrompt: ".",
+		});
+		// The same wording in stderr counts too.
+		expect(
+			run("work", result({ exitCode: 1, stderrTail: revoked })).state,
+		).toBe("queued");
+		// The retry with the current token was revoked too: the sign-in is gone.
+		expect(
+			run(
+				"work",
+				result({ exitCode: 1, providerError: revoked }),
+				git(),
+				"origin/main",
+				retry.needsReason ?? null,
+			),
+		).toEqual({
+			stage: "in_progress",
+			state: "needs_you",
+			needsReason: `${TOKEN_REVOKED} again after the retry with the board's current token: ${revoked}. Sign in again under Settings, Provider sign-in, then reply.`,
+		});
+		// A 401 that names no revoke (an invalid key) keeps the generic park.
+		expect(
+			run(
+				"work",
+				result({ exitCode: 1, providerError: "401 invalid x-api-key" }),
+			),
+		).toEqual({
+			stage: "in_progress",
+			state: "needs_you",
+			needsReason:
+				"omp exited with code 1 before finishing: 401 invalid x-api-key.",
 		});
 	});
 
