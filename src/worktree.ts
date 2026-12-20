@@ -457,6 +457,12 @@ export function gitEnv(
 	// ("0"): the lazy blob fetch of a partial clone is its job, through its stub gitdir
 	// and pinned ssh.
 	env.GIT_NO_LAZY_FETCH = "1";
+	// OTTR-1493: a merge agent can write refs/replace/<sha> in the turn-uid-owned main
+	// checkout (R5-1), and git then substitutes that object in every read there — the
+	// merge-hold gate's tree diffs, rev-parse and rev-list included — so one replaced tip
+	// or tree makes a smuggled push set read back as the approved change. The board never
+	// uses replace refs, so every spawn reads real objects only.
+	env.GIT_NO_REPLACE_OBJECTS = "1";
 	return childDatabaseEnv(env);
 }
 
@@ -3343,6 +3349,21 @@ export async function runMergeGates(
 }
 
 /**
+ * OTTR-1493: git 2.47.3 still reads <gitdir>/info/grafts (deprecated; no env or config key
+ * disables it), and a planted graft rewrites commit parentage for rev-list and merge-base —
+ * enough to forge rebaseOnlyComparison's pushed-chain shape (an empty chain approves a push
+ * whose tree effect differs from the approval). Replace refs are pinned off by env (gitEnv),
+ * but grafts have no such switch, so the merge-hold gate refuses to judge while the file
+ * exists: the hold fails closed like any other git trouble. The gate runs in the main
+ * checkout, so --git-path resolves the exact file git itself would read.
+ */
+async function graftsPlanted(mainPath: string): Promise<boolean> {
+	const r = await git(["rev-parse", "--git-path", "info/grafts"], mainPath);
+	if (r.code !== 0) return false; // git trouble: the gate's own reads fail closed below
+	return existsSync(path.resolve(mainPath, r.stdout.trim()));
+}
+
+/**
  * OTTR-274: whether the commits a server push would ship (refs/heads/<branch>) carry exactly the
  * approved hold's content change (base..approvedHead), plus the push-side diff for the reviewer
  * and the audited origin tip for the push's lease. A merge turn resumes the same agent session
@@ -3390,6 +3411,7 @@ export async function mergeHoldMismatch(
 	});
 	if (!target.startsWith("origin/"))
 		return { mismatch: false, pushDiff: null, auditedTip: null };
+	if (await graftsPlanted(mainPath)) return failClosed();
 	const branch = target.slice("origin/".length);
 	// --no-renames keeps the text deterministic across the two tree pairs (rename detection is
 	// pair-dependent); --full-index keeps blob ids content-exact. --ignore-submodules=none
@@ -3590,6 +3612,7 @@ export async function mergeHoldLanded(
 	originUrl: string | null = null,
 ): Promise<boolean> {
 	if (!target.startsWith("origin/")) return false;
+	if (await graftsPlanted(mainPath)) return false;
 	const branch = target.slice("origin/".length);
 	if (
 		originUrl === null ||

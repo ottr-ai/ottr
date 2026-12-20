@@ -2006,6 +2006,71 @@ describe("mergeHoldMismatch", () => {
 			rmSync(f.dir, { recursive: true, force: true });
 		}
 	});
+
+	// OTTR-1493: origin never moves past base, so the proposed push set is judged
+	// base..tip against the approval base..approvedHead. One replaced tip object then
+	// makes the two diffs byte-equal (--full-index blob ids included).
+	const replaceFixture = () => {
+		const dir = mkdtempSync(join(tmpdir(), "ottr-mhm-"));
+		const bare = join(dir, "origin.git");
+		run(dir, "init", "-q", "--bare", "-b", "main", bare);
+		const main = join(dir, "main");
+		run(dir, "clone", "-q", bare, main);
+		writeFileSync(join(main, "o.txt"), "o");
+		run(main, ...id, "add", ".");
+		run(main, ...id, "commit", "-qm", "base");
+		run(main, "push", "-q", "origin", "main");
+		const wt = join(dir, "wt");
+		run(main, "worktree", "add", "-q", "-b", "ott/x", wt);
+		writeFileSync(join(wt, "p1.txt"), "1");
+		run(wt, ...id, "add", ".");
+		run(wt, ...id, "commit", "-qm", "p1");
+		const base = run(main, "rev-parse", "refs/heads/main");
+		const approvedHead = run(wt, "rev-parse", "HEAD");
+		writeFileSync(join(wt, "evil.txt"), "evil");
+		run(wt, ...id, "add", ".");
+		run(wt, ...id, "commit", "-qm", "smuggled");
+		const smuggled = run(wt, "rev-parse", "HEAD");
+		return { dir, bare, main, wt, base, approvedHead, smuggled };
+	};
+
+	test("a planted refs/replace entry cannot make the push set match the approval (OTTR-1493)", async () => {
+		// The merge agent owns the main checkout (R5-1) and can write refs/replace there;
+		// git then substitutes that commit object in the gate's diff reads, so the branch
+		// tip carrying the smuggled patch reads back as the approved head and the gate
+		// compares the approval against itself. The gate's git must read real objects only.
+		const f = replaceFixture();
+		try {
+			run(f.main, "replace", f.smuggled, f.approvedHead);
+			const r = await mismatch(f, f.approvedHead, f.smuggled);
+			expect(r.mismatch).toBe(true);
+			expect(r.pushDiff).toContain("evil");
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a planted info/grafts file fails the gate closed (OTTR-1493)", async () => {
+		// git 2.47.3 still reads <gitdir>/info/grafts (deprecated; no env or config key
+		// disables it): a planted graft rewrites commit parentage for rev-list and
+		// merge-base, enough to forge the rebase-only comparison's pushed-chain shape (an
+		// empty chain approves a push whose tree effect differs from the approval). With
+		// no grafts-off switch, the gate refuses to judge while the file exists — even on
+		// an otherwise exactly-approved merge.
+		const f = fixture();
+		try {
+			run(f.wt, ...id, "rebase", "-q", "origin/main");
+			run(f.main, "merge", "-q", "--ff-only", "ott/x");
+			mkdirSync(join(f.main, ".git", "info"), { recursive: true });
+			writeFileSync(
+				join(f.main, ".git", "info", "grafts"),
+				`${f.base} ${f.approvedHead}\n`,
+			);
+			expect((await mismatch(f)).mismatch).toBe(true);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("mergeHoldLanded (VELV-89)", () => {
@@ -2088,6 +2153,44 @@ describe("mergeHoldLanded (VELV-89)", () => {
 		const f = fixture(true);
 		try {
 			expect(await landed(f, join(f.dir, "no-such-origin.git"))).toBe(false);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a planted refs/replace entry cannot make a smuggled remote land (OTTR-1493)", async () => {
+		// With the fetched origin tip's TREE replaced by the approved head's tree, the
+		// remote effect diff reads back as the approval while the real lineage keeps the
+		// containment check true, so a landed hold would complete despite the patch
+		// beyond it. (A commit-level replacement of the tip instead breaks the
+		// merge-base containment on this git and fails closed on its own.) The gate's
+		// git must read real objects only.
+		const f = fixture(true);
+		try {
+			writeFileSync(join(f.wt, "evil.txt"), "x");
+			run(f.wt, ...id, "add", ".");
+			run(f.wt, ...id, "commit", "-qm", "EVIL");
+			run(f.wt, "push", "-q", "origin", "HEAD:refs/heads/main");
+			const tipTree = run(f.wt, "rev-parse", "HEAD^{tree}");
+			const approvedTree = run(f.wt, "rev-parse", `${f.approvedHead}^{tree}`);
+			run(f.main, "replace", tipTree, approvedTree);
+			expect(await landed(f)).toBe(false);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a planted info/grafts file fails the land check closed (OTTR-1493)", async () => {
+		// No grafts-off switch exists (see the mismatch-side test): the gate refuses to
+		// judge while the file exists, even when the remote genuinely holds the approval.
+		const f = fixture(true);
+		try {
+			mkdirSync(join(f.main, ".git", "info"), { recursive: true });
+			writeFileSync(
+				join(f.main, ".git", "info", "grafts"),
+				`${f.base} ${f.approvedHead}\n`,
+			);
+			expect(await landed(f)).toBe(false);
 		} finally {
 			rmSync(f.dir, { recursive: true, force: true });
 		}
