@@ -37907,7 +37907,11 @@ describe("gate-slot endpoint", () => {
 				{ class: "suite", waitMs: 0 },
 				asRun(token),
 			);
-			expect(await queued.json()).toEqual({ status: "queued", position: 2 });
+			expect(await queued.json()).toEqual({
+				status: "queued",
+				position: 2,
+				drainEstimateMs: 2 * GATE_DRAIN_FLOOR_MS,
+			});
 			expect((await store.getTask(card.id))!.gateSlotGrantTurn).toBe(turn.id);
 		} finally {
 			// The releases match the open turns' exact ids; the finally keeps the
