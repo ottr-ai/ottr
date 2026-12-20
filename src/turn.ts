@@ -703,6 +703,19 @@ const listed = (files: string[]): string =>
 function uiShotReprompt(files: string[]): string {
 	return `Your last turn changed UI files (${listed(files)}) but attached no screenshot. Run the project's UI the way its AGENTS.md or README says, capture the changed screen with the browser tool, save the image under shots/ in the worktree, and call report_outcome again with its path in the shots field. A change without a visible effect still needs a screenshot of the screen it belongs to: the card cannot finish without one.`;
 }
+/** OTTR-1483: the local branches whose commits a work card's diff does not own: the local
+ * target branch (it holds merges origin may not have yet) and every branch of a card created
+ * before this one (a card stacked on an unmerged card inherits its commits). Later cards stay
+ * out: one stacked on this card holds this card's own commits. */
+async function inheritedBranches(st: TurnSettle): Promise<string[]> {
+	const local = localTargetBranch(st.header.target);
+	const earlier = (await st.store.listTasks()).flatMap((t) =>
+		t.id !== st.id && t.branch !== null && t.createdAt < st.task.createdAt
+			? [t.branch]
+			: [],
+	);
+	return local === null ? earlier : [local, ...earlier];
+}
 
 /** OTTR-708: snapshots every other project's main checkout (HEAD + porcelain status) before a
  * work turn's agent runs. Gitless projects and checkouts whose read fails are skipped. */
@@ -13641,7 +13654,12 @@ Do not push: the server pushes with its stored credentials.`;
 		)
 			return next;
 		const changed = await ops
-			.changedFiles(st.loc.wt, st.header.base, st.header.target)
+			.changedFiles(
+				st.loc.wt,
+				st.header.base,
+				st.header.target,
+				await inheritedBranches(st),
+			)
 			.catch(() => [] as string[]);
 		const ui = uiFiles(changed);
 		if (ui.length === 0) return next;

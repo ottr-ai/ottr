@@ -4244,6 +4244,64 @@ describe("changedFiles", () => {
 		expect(await changedFiles(main, base, "main")).toEqual(["auth.ts"]);
 	}, 60_000);
 
+	// OTTR-1483 (AGEN-198): a card built on another card's unmerged branch inherits that branch's
+	// UI commits; the UI-shot guard must read only the card's own work.
+	test("a branch stacked on another card's unmerged branch lists only its own changes", async () => {
+		const main = repo();
+		await must(main, "init", "-q", "-b", "main");
+		writeFileSync(join(main, "base.txt"), "b");
+		await must(main, "add", ".");
+		await must(main, "commit", "-q", "-m", "init");
+		const base = (await must(main, "rev-parse", "HEAD")).trim();
+		await must(main, "checkout", "-q", "-b", "ott/a");
+		writeFileSync(join(main, "app.css"), "a");
+		await must(main, "add", ".");
+		await must(main, "commit", "-q", "-m", "parent ui");
+		await must(main, "checkout", "-q", "-b", "ott/b");
+		writeFileSync(join(main, "b.test.ts"), "t");
+		await must(main, "add", ".");
+		await must(main, "commit", "-q", "-m", "own tests");
+		writeFileSync(join(main, "base.txt"), "dirty");
+		// Without the parent named, its commits read as the card's own.
+		expect(await changedFiles(main, base, "main")).toEqual([
+			"app.css",
+			"b.test.ts",
+			"base.txt",
+		]);
+		expect(
+			await changedFiles(main, base, "main", ["main", "ott/a", "no-such"]),
+		).toEqual(["b.test.ts", "base.txt"]);
+	}, 60_000);
+
+	// The parent merged into a local target that origin does not hold yet (a push waits for
+	// approval): the merge-base with the stale origin ref would count the parent's commits.
+	test("a parent merged into an unpushed local target is not the card's own", async () => {
+		const main = repo();
+		await must(main, "init", "-q", "-b", "main");
+		writeFileSync(join(main, "base.txt"), "b");
+		await must(main, "add", ".");
+		await must(main, "commit", "-q", "-m", "init");
+		const base = (await must(main, "rev-parse", "HEAD")).trim();
+		await must(main, "update-ref", "refs/remotes/origin/main", base);
+		await must(main, "checkout", "-q", "-b", "ott/b");
+		writeFileSync(join(main, "b.test.ts"), "t");
+		await must(main, "add", ".");
+		await must(main, "commit", "-q", "-m", "own tests");
+		await must(main, "checkout", "-q", "main");
+		writeFileSync(join(main, "app.css"), "a");
+		await must(main, "add", ".");
+		await must(main, "commit", "-q", "-m", "parent ui, merged");
+		await must(main, "checkout", "-q", "ott/b");
+		await must(main, "rebase", "-q", "main");
+		expect(await changedFiles(main, base, "origin/main")).toEqual([
+			"app.css",
+			"b.test.ts",
+		]);
+		expect(await changedFiles(main, base, "origin/main", ["main"])).toEqual([
+			"b.test.ts",
+		]);
+	}, 60_000);
+
 	// diff --name-only without -z octal-quotes this name under the default core.quotePath.
 	test("non-ASCII names come back unquoted", async () => {
 		const main = repo();

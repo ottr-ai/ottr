@@ -3730,18 +3730,63 @@ async function diffFrom(
 	return b.code === 0 ? b.stdout.trim() : base;
 }
 
+/** OTTR-1483: the newest tip of the `inherited` local branches that sits between `from` and HEAD,
+ * so the commits those branches hold leave the diff; `from` when none does or git cannot tell.
+ * One for-each-ref spawn, then one ancestry check per candidate (usually none or one). Tips on
+ * parallel lines keep the first one found: the rest stay in the diff, so a guard over-asks and
+ * never under-asks. */
+async function newestInherited(
+	worktreePath: string,
+	from: string,
+	inherited: readonly string[],
+): Promise<string> {
+	if (inherited.length === 0) return from;
+	const want = new Set(inherited.map((b) => `refs/heads/${b}`));
+	const r = await git(
+		[
+			"for-each-ref",
+			"--merged",
+			"HEAD",
+			"--contains",
+			from,
+			"--format=%(objectname) %(refname)",
+			"refs/heads/",
+		],
+		worktreePath,
+	);
+	if (r.code !== 0) return from;
+	let best = from;
+	for (const line of r.stdout.split("\n")) {
+		const [sha = "", ref = ""] = line.split(" ");
+		if (!want.has(ref) || sha === best) continue;
+		const newer = await git(
+			["merge-base", "--is-ancestor", best, sha],
+			worktreePath,
+		);
+		if (newer.code === 0) best = sha;
+	}
+	return best;
+}
+
 /** Repo-relative paths the branch changed (committed branch work plus uncommitted edits; untracked
  * files excluded), from the newest `target` commit HEAD holds, so commits a rebase pulled in from
  * `target` are not the branch's; from `base` when that merge-base is unreadable. [] when
- * unreadable or unchanged. */
+ * unreadable or unchanged. `inherited` (OTTR-1483) names local branches whose commits are not the
+ * card's own either (another card's branch it was stacked on, a local target branch that holds
+ * unpushed merges): the diff then reads from the newest of their tips that HEAD holds. */
 export async function changedFiles(
 	worktreePath: string,
 	base: string,
 	target: string,
+	inherited: readonly string[] = [],
 ): Promise<string[]> {
 	// ponytail: a branch already integrated into target diffs as only its uncommitted edits; work
 	// turns never push, so that case means a broken rule, not a missed screenshot.
-	const from = await diffFrom(worktreePath, base, target);
+	const from = await newestInherited(
+		worktreePath,
+		await diffFrom(worktreePath, base, target),
+		inherited,
+	);
 	// -z: NUL-separated names, never quoted — byte-exact even for non-ASCII or whitespace.
 	const r = await sealedGit(
 		["diff", "--name-only", "-z", "--ignore-submodules=dirty", from, "--"],

@@ -4487,6 +4487,35 @@ describe("turn sessions, steering and images", () => {
 		);
 	});
 
+	// OTTR-1483 (AGEN-198): the guard diffs without the commits of the local target branch and
+	// of the cards created earlier, so a card stacked on one is not asked for its UI files.
+	// A later card stays in: one stacked on this card holds this card's own commits.
+	test("the ui-shot diff skips the local target and earlier cards' branches", async () => {
+		const seen: (readonly string[] | undefined)[] = [];
+		const { store, loop } = await setup({
+			holdFollowUps: true,
+			changedFiles: async (_wt, _base, _target, inherited) => {
+				seen.push(inherited);
+				return ["b.test.ts"];
+			},
+		});
+		// createdAt is a real-clock ms stamp: cross the boundary so the order is forced.
+		const crossMs = () => {
+			const at = Date.now();
+			while (Date.now() <= at);
+		};
+		const parent = await store.createTask("parent ui");
+		await store.updateTask(parent.id, { branch: "ott/parent" });
+		crossMs();
+		const task = await store.createTask("work please");
+		crossMs();
+		const later = await store.createTask("stacked on this one");
+		await store.updateTask(later.id, { branch: "ott/later" });
+		await loop.runTurn(store.name, task.id);
+		expect(seen).toEqual([["main", "ott/parent"]]);
+		expect(await logText(store, task.id)).not.toContain(UI_SHOT_WARNING);
+	});
+
 	test("a stylesheet outside src/ui fires the guard: every project gets it", async () => {
 		const { store, loop } = await setup({
 			holdFollowUps: true,
