@@ -12,17 +12,20 @@ import {
 	acquireGateSlot,
 	advanceGateSlotQueue,
 	dropGateSlotForTask,
+	GATE_DRAIN_FLOOR_MS,
 	GATE_SLOT_WAIT,
 	GATE_WAIT_BOUND_MS,
 	type GateSlotGlobalStore,
 	type GateSlotOps,
 	type GateSlotQueueRow,
 	type GateSlotView,
+	gateDrainEstimateMs,
 	liveGateWaitRow,
 	reapGateSlotClaims,
 	releaseGateSlotForTask,
 	stampGateSlotHolds,
 	sweepGateSlot,
+	withDrainEstimate,
 } from "./gateSlot.ts";
 import { GlobalStore } from "./globalStore.ts";
 import { ProjectStore } from "./store.ts";
@@ -188,6 +191,46 @@ describe("gate slot helpers", () => {
 		expect(scheduleCalls).toHaveLength(0);
 		expect(log).toHaveLength(0);
 		expect((await g.gateSlotView()).holder).toMatchObject({ task: a.id });
+	});
+
+	test("the drain estimate floors each gate and then follows the class's released gate times", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-drain-${seq}`);
+		const a = await p.createTask("gate holder");
+		const aTurn = await p.startTurn(a.id, "work", "holder turn", null);
+		const queued = { status: "queued", position: 3 } as const;
+		// No released gate yet: the floor prices every place.
+		expect(withDrainEstimate(g, "suite", queued)).toEqual({
+			...queued,
+			drainEstimateMs: 3 * GATE_DRAIN_FLOOR_MS,
+		});
+		expect(withDrainEstimate(g, "suite", { status: "granted" })).toEqual({
+			status: "granted",
+		});
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: a.id,
+			turn: aTurn.id,
+			class: "suite",
+			now: 1_000,
+		});
+		// The holder's in-progress time never counts: only a released gate does.
+		expect(withDrainEstimate(g, "suite", queued).status).toBe("queued");
+		expect(gateDrainEstimateMs(g, "suite", 3)).toBe(3 * GATE_DRAIN_FLOOR_MS);
+		const out = await releaseGateSlotForTask(
+			opsFor(g, { proj: p }, [], [], () => 1_000 + 1_800_000),
+			"proj",
+			a.id,
+			aTurn.id,
+		);
+		expect(out).toEqual({ freed: true });
+		expect(gateDrainEstimateMs(g, "suite", 3)).toBe(3 * 1_800_000);
+		// The other class keeps its own (empty) history and the floor.
+		expect(gateDrainEstimateMs(g, "mutation", 3)).toBe(3 * GATE_DRAIN_FLOOR_MS);
+		// Another store's history is its own.
+		expect(gateDrainEstimateMs(await openGlobal(), "suite", 3)).toBe(
+			3 * GATE_DRAIN_FLOOR_MS,
+		);
 	});
 
 	test("a sweep that raced a poll-to-queue stamp keeps the reservation", async () => {

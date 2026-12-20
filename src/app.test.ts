@@ -81,6 +81,7 @@ import {
 } from "./eventLoop.ts";
 import type { SpawnFn } from "./forkAnalysis.ts";
 import type { GhFn } from "./forks.ts";
+import { GATE_DRAIN_FLOOR_MS } from "./gateSlot.ts";
 import { defaultSshDir, GIT_URL_ERROR, type Keyscan } from "./gitHosts.ts";
 import { DEFAULT_COMMIT_EMAIL, DEFAULT_COMMIT_NAME } from "./gitIdentity.ts";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
@@ -38062,7 +38063,13 @@ describe("gate-slot endpoint", () => {
 				{ class: "mutation", waitMs: 0 },
 				asRun(sTok),
 			);
-			expect(await wait.json()).toEqual({ status: "queued", position: 3 });
+			// No gate has finished yet, so the drain estimate prices each place at
+			// the floor (OTTR-1494).
+			expect(await wait.json()).toEqual({
+				status: "queued",
+				position: 3,
+				drainEstimateMs: 3 * GATE_DRAIN_FLOOR_MS,
+			});
 			// A non-holder's release answers the not-holder state and frees nothing.
 			const wrong = await post("/api/gate-slot/release", {}, asRun(sTok));
 			expect(wrong.status).toBe(200);

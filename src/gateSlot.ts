@@ -46,6 +46,72 @@ export type GateSlotAcquireResult =
 	| { status: "granted" }
 	| { status: "queued"; position: number };
 
+/** The acquire route's answer: a queued answer also carries the drain estimate
+ * the tool's early park reads (OTTR-1494). */
+export type GateSlotAcquireAnswer =
+	| { status: "granted" }
+	| { status: "queued"; position: number; drainEstimateMs: number };
+
+/** The drain estimate's constants (OTTR-1494). The tool parks early when
+ * `position × max(mean recent gate, floor)` exceeds its remaining budget: a
+ * full suite runs about 12 min and a mutation run up to hours, so 600 s per
+ * gate is a safe floor, and the mean covers the last GATE_DURATION_WINDOW
+ * releases of the class. */
+export const GATE_DRAIN_FLOOR_MS = 600_000;
+export const GATE_DURATION_WINDOW = 10;
+
+/** Recent completed-gate durations per class, kept in memory per global store:
+ * the app's routes and the turn settle build separate GateSlotOps over the same
+ * store, so the store instance is the shared key. A board restart empties it
+ * and the estimate falls back to the floor. */
+const recentGateMs = new WeakMap<
+	GateSlotGlobalStore,
+	Record<GateSlotClass, number[]>
+>();
+
+function recordGateDuration(
+	global: GateSlotGlobalStore,
+	cls: GateSlotClass,
+	ms: number,
+): void {
+	let byClass = recentGateMs.get(global);
+	if (byClass === undefined) {
+		byClass = { suite: [], mutation: [] };
+		recentGateMs.set(global, byClass);
+	}
+	const list = byClass[cls];
+	list.push(Math.max(0, ms));
+	if (list.length > GATE_DURATION_WINDOW) list.shift();
+}
+
+/** The estimated wait until the slot drains for a waiter at `position`: the
+ * position times the mean of the class's recent completed gates, floored per
+ * gate. The holder's elapsed time never enters: only finished gates count. */
+export function gateDrainEstimateMs(
+	global: GateSlotGlobalStore,
+	cls: GateSlotClass,
+	position: number,
+): number {
+	const list = recentGateMs.get(global)?.[cls] ?? [];
+	const mean =
+		list.length === 0 ? 0 : list.reduce((a, b) => a + b, 0) / list.length;
+	return position * Math.max(mean, GATE_DRAIN_FLOOR_MS);
+}
+
+/** The route's answer for one acquire result: a queued result gains the drain
+ * estimate of its class and position. */
+export function withDrainEstimate(
+	global: GateSlotGlobalStore,
+	cls: GateSlotClass,
+	res: GateSlotAcquireResult,
+): GateSlotAcquireAnswer {
+	if (res.status === "granted") return res;
+	return {
+		...res,
+		drainEstimateMs: gateDrainEstimateMs(global, cls, res.position),
+	};
+}
+
 /** The stale pass's live-wait bound (OTTR-1448): the tracker extension's default
  * acquire budget (2400 s, extension/tracker.ts gateSlotAcquireArgs) plus one
  * long-poll step (240 s, waitSeconds) — the loop's own overshoot before it stamps
@@ -416,8 +482,18 @@ export async function releaseGateSlotForTask(
 	const now = ops.now ?? Date.now;
 	try {
 		await sweepGateSlot(ops);
+		const { holder } = await ops.global.gateSlotView();
 		const out = await ops.global.gateSlotRelease(project, task, turn, now());
 		if (!out.freed) return { freed: false };
+		// The freed holder is the view's holder when its identity matches; its
+		// run time feeds the drain estimate (OTTR-1494).
+		if (
+			holder !== null &&
+			holder.project === project &&
+			holder.task === task &&
+			holder.turn === turn
+		)
+			recordGateDuration(ops.global, holder.class, now() - holder.acquiredAt);
 		await advanceGateSlotQueue(ops);
 		ops.log?.(`gate-slot released by ${project}/${task}`);
 		return { freed: true };

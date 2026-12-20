@@ -2337,6 +2337,76 @@ describe("gate_slot tool", () => {
 		}
 	});
 
+	// OTTR-1494: a queue whose drain estimate exceeds the budget left cannot
+	// drain in time, so the loop parks on the first answer instead of polling
+	// out the whole default budget (ten 240 s steps).
+	test("an undrainable queue parks on the first answer, before the budget is spent", async () => {
+		setEnv(slotEnv);
+		const progress = captureProgress();
+		try {
+			const urls: string[] = [];
+			globalThis.fetch = (async (url: string | URL) => {
+				urls.push(String(url));
+				return new Response(
+					JSON.stringify({
+						status: "queued",
+						position: 11,
+						drainEstimateMs: 11 * 600_000,
+					}),
+					{ status: 200 },
+				);
+			}) as unknown as typeof fetch;
+			const out = await fakePi().gate_slot!.execute("t1", {
+				action: "acquire",
+				class: "suite",
+			});
+			expect(text(out)).toStartWith("GATE_SLOT_WAIT position=11 — ");
+			expect(urls).toEqual([
+				"http://ottr:8080/api/gate-slot/acquire",
+				"http://ottr:8080/api/gate-slot/queue",
+			]);
+			expect(progress.lines).toEqual([]);
+		} finally {
+			progress.restore();
+		}
+	});
+
+	test("a drainable queue keeps polling and takes the slot when the holder releases", async () => {
+		setEnv(slotEnv);
+		const progress = captureProgress();
+		try {
+			const urls: string[] = [];
+			globalThis.fetch = (async (url: string | URL) => {
+				urls.push(String(url));
+				// Two queued steps, then the holder releases and the slot grants.
+				return new Response(
+					JSON.stringify(
+						urls.length <= 2
+							? { status: "queued", position: 2, drainEstimateMs: 1_200_000 }
+							: { status: "granted" },
+					),
+					{ status: 200 },
+				);
+			}) as unknown as typeof fetch;
+			const out = await fakePi().gate_slot!.execute("t1", {
+				action: "acquire",
+				class: "suite",
+			});
+			expect(text(out)).toBe("gate slot granted (class suite)");
+			expect(urls).toEqual([
+				"http://ottr:8080/api/gate-slot/acquire",
+				"http://ottr:8080/api/gate-slot/acquire",
+				"http://ottr:8080/api/gate-slot/acquire",
+			]);
+			expect(progress.lines).toEqual([
+				"gate slot queued, position 2\n",
+				"gate slot queued, position 2\n",
+			]);
+		} finally {
+			progress.restore();
+		}
+	});
+
 	// OTTR-1432: Bun arms each fetch socket with an absolute ~300 s deadline at
 	// connect and never re-arms it while the response headers wait, and the
 	// board held acquires for 600 s, so the tool answered "unreachable" instead

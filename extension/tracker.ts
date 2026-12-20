@@ -903,9 +903,11 @@ async function gateSlotFetch(
 // most stepMs server-side (the client adds no sleep), and a queued answer
 // costs its stepMs against budgetMs, so every request stays bounded and the
 // budget is the loop's only other bound. On grant it returns the granted
-// line; when the budget is spent it stamps the board-queue hold (idempotent)
-// and returns the GATE_SLOT_WAIT marker the runner's classifier maps to a
-// queued card.
+// line; when the budget is spent, or the board's drain estimate for the queue
+// position exceeds the budget left (OTTR-1494: a deep queue cannot drain in
+// time, so further polls only add wall time before the same park), it stamps
+// the board-queue hold (idempotent) and returns the GATE_SLOT_WAIT marker the
+// runner's classifier maps to a queued card.
 async function gateSlotAcquire(
 	env: BoardEnv,
 	gateClass: "suite" | "mutation",
@@ -924,7 +926,10 @@ async function gateSlotAcquire(
 			return `gate slot granted (class ${gateClass})`;
 		if (typeof out.body.position === "number") position = out.body.position;
 		waitedMs += stepMs;
-		if (waitedMs >= budgetMs) {
+		const drainMs = out.body.drainEstimateMs;
+		const undrainable =
+			typeof drainMs === "number" && drainMs > budgetMs - waitedMs;
+		if (waitedMs >= budgetMs || undrainable) {
 			const stamp = await gateSlotFetch(env, "POST", "/api/gate-slot/queue", {
 				class: gateClass,
 			});

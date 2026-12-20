@@ -113,6 +113,7 @@ import {
 	type GateSlotClass,
 	type GateSlotOps,
 	releaseGateSlotForTask,
+	withDrainEstimate,
 } from "./gateSlot.ts";
 import {
 	checkHostKey,
@@ -16438,7 +16439,7 @@ export async function createApp(deps: AppDeps) {
 				);
 			}
 		}
-		return json(out);
+		return json(withDrainEstimate(gateSlotOps.global, cls, out));
 	}
 
 	async function handlePOSTGateSlotQueue(

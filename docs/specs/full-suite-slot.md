@@ -85,6 +85,16 @@ gate_slot { action: "status" }
   note that the card is queued and must end the turn with that marker line at
   the start of the report `details` (OTTR-1449: `report_outcome` has no
   `reason` field, so the contract names the field that exists).
+- Early park (OTTR-1494): a queued answer also carries `drainEstimateMs`, the
+  board's estimate of the wait until the slot drains: the queue position times
+  the mean duration of the class's last `GATE_DURATION_WINDOW` (10) released
+  gates, floored at `GATE_DRAIN_FLOOR_MS` (600 s) per gate. The constants live in
+  `src/gateSlot.ts`. Only gates that ended with a release count; the holder's
+  in-progress time does not. The history is in memory, so after a board restart
+  the estimate uses the floor. After each step, when the estimate is larger than
+  the budget that is left, the tool stamps the board-queue hold and returns the
+  same `GATE_SLOT_WAIT` marker at once. When the estimate fits, the tool keeps
+  the poll until it gets the slot or the budget ends.
 - Each loop returns one progress line, so a waiting turn never looks idle to
   the supervisor's stale pass (30-minute idle threshold; 240-second requests
   stay far below it). A normal turn has no wall-clock kill; the loop's own
@@ -114,7 +124,7 @@ turn does not ask a question.
 
 - `POST /api/gate-slot/acquire` — body `{class, waitMs}`; the run-token grant
   supplies project, task, and turn. Answers `{status:"granted"}` at once or
-  after a wake; answers `{status:"queued", position}` when `waitMs` elapsed
+  after a wake; answers `{status:"queued", position, drainEstimateMs}` when `waitMs` elapsed
   without a grant. The waiter row is written before the wait, so a client that
   dies mid-wait keeps its place.
 - `POST /api/gate-slot/queue` — body `{class}`. Stamps the board-queue hold and
