@@ -3426,6 +3426,51 @@ async function rebaseOnlyComparison(
 		}
 		return out;
 	};
+	const tree = async (rev: string): Promise<string | null> => {
+		const r = await git(["rev-parse", "--verify", `${rev}^{tree}`], mainPath);
+		return r.code === 0 ? r.stdout.trim() : null;
+	};
+	const approved = await chain(base, approvedHead);
+	const pushed = await chain(newBase, newHead);
+	let curTree = await tree(newBase);
+	if (approved === null || pushed === null || curTree === null) return null;
+	const s = await openGitStub(mainPath, false);
+	if (!("run" in s)) return null;
+	try {
+		const lines: string[] = [];
+		let cur = newBase;
+		let next = 0;
+		for (const c of approved) {
+			const m = await s.run([
+				"merge-tree",
+				"--write-tree",
+				`--merge-base=${c.parent}`,
+				cur,
+				c.sha,
+			]);
+			const replay = m.code === 0 ? m.stdout.trim().split("\n")[0] : undefined;
+			if (replay === undefined || !/^[0-9a-f]{40,64}$/.test(replay))
+				return null;
+			const p = pushed[next];
+			if (
+				p !== undefined &&
+				p.parent === cur &&
+				(await tree(p.sha)) === replay
+			) {
+				lines.push(`= ${c.sha.slice(0, 10)} ${p.sha.slice(0, 10)}`);
+				cur = p.sha;
+				curTree = replay;
+				next++;
+			} else if (replay === curTree) {
+				lines.push(
+					`- ${c.sha.slice(0, 10)} dropped: empty against the new base`,
+				);
+			} else return null;
+		}
+		return next === pushed.length ? lines : null;
+	} finally {
+		s.close();
+	}
 }
 
 /**
