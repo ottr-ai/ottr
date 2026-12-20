@@ -3860,6 +3860,75 @@ describe("against real repos", () => {
 		expect(await unsavedWork(stray, "origin/main")).toBeTruthy();
 	}, 60_000);
 
+	test("scratchOnlyFiles names a tree that holds only untracked scratch files, null for anything else", async () => {
+		const wt = join(root, "wt-scratch");
+		await must(
+			main,
+			"worktree",
+			"add",
+			"-q",
+			"-b",
+			"scratch",
+			wt,
+			"origin/main",
+		);
+		expect(await scratchOnlyFiles(wt, "origin/main")).toBeNull(); // clean: nothing to name
+		writeFileSync(join(wt, "research-report.md"), "r");
+		writeFileSync(join(wt, "run.log"), "l");
+		mkdirSync(join(wt, "shots", "a"), { recursive: true });
+		writeFileSync(join(wt, "shots", "a", "x.png"), "p");
+		expect((await scratchOnlyFiles(wt, "origin/main"))?.sort()).toEqual([
+			"research-report.md",
+			"run.log",
+			"shots/a/x.png",
+		]);
+		// A .log below the root is not the root's scratch.
+		mkdirSync(join(wt, "sub"));
+		writeFileSync(join(wt, "sub", "deep.log"), "l");
+		expect(await scratchOnlyFiles(wt, "origin/main")).toBeNull();
+		rmSync(join(wt, "sub"), { recursive: true });
+		// Any other file keeps the question.
+		writeFileSync(join(wt, "notes.txt"), "n");
+		expect(await scratchOnlyFiles(wt, "origin/main")).toBeNull();
+		rmSync(join(wt, "notes.txt"));
+		// A change to a tracked file keeps it, even when its name is scratch.
+		writeFileSync(join(wt, "kept.log"), "1");
+		await must(wt, "add", "kept.log");
+		await must(wt, "commit", "-q", "-m", "track a log");
+		writeFileSync(join(wt, "kept.log"), "2");
+		expect(await scratchOnlyFiles(wt, "origin/main")).toBeNull();
+		await must(wt, "checkout", "--", "kept.log");
+		// An own commit keeps the branch's work, scratch files or not.
+		expect(await scratchOnlyFiles(wt, "origin/main")).toBeNull();
+		await must(wt, "push", "-q", "origin", "HEAD:main");
+		await must(wt, "fetch", "-q", "origin");
+		expect((await scratchOnlyFiles(wt, "origin/main"))?.length).toBe(3);
+		// An unreadable tree names no file.
+		expect(
+			await scratchOnlyFiles(join(root, "missing-wt"), "origin/main"),
+		).toBeNull();
+	}, 60_000);
+
+	test("isScratchRow accepts only untracked rows", () => {
+		fc.assert(
+			fc.property(
+				fc.constantFrom("research-report.md", "a.log", "shots/x.png"),
+				fc.string({ minLength: 2, maxLength: 2 }),
+				(path, xy) => isScratchRow(`${xy} ${path}`) === (xy === "??"),
+			),
+			{
+				examples: [
+					["a.log", " M"],
+					["shots/x.png", "A "],
+				],
+			},
+		);
+		expect(isScratchRow("?? shots/")).toBe(false);
+		expect(isScratchRow("?? .log")).toBe(true);
+		expect(isScratchRow("?? Research-report.md")).toBe(false);
+		expect(isScratchRow("?? a.log.txt")).toBe(false);
+	});
+
 	test("githubUrlFromPin normalizes the pinned origin URL, null without one", () => {
 		// A missing or local pin names no repo on the configured host.
 		expect(githubUrlFromPin(null)).toBeNull();

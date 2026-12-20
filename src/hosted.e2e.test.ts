@@ -66,6 +66,7 @@ import {
 	resolveTarget,
 	revListCount,
 	saveDoneFiles,
+	scratchOnlyFiles,
 	serverMergePush,
 	setHostedGitAuth,
 	showFile,

@@ -16060,6 +16060,77 @@ describe("turn cancel, finish-kept and restart recovery", () => {
 		expect(after.cancelledAt).toBeNull();
 		expect(record.removeWorktree).toHaveLength(0);
 	});
+
+	/** OTTR-1484: a card whose real worktree holds the named untracked files, cancelled. */
+	async function cancelRealTree(files: string[]) {
+		const repoDir = mkdtempSync(join(tmpdir(), "turn-cancel-scratch-"));
+		dirs.push(repoDir);
+		const run = (cmd: string) =>
+			execSync(cmd, { stdio: "ignore", env: fixtureGitEnv() });
+		run(`git init -q ${repoDir}`);
+		run(`git -C ${repoDir} config user.email t@t`);
+		run(`git -C ${repoDir} config user.name t`);
+		writeFileSync(join(repoDir, "seed.txt"), "s");
+		run(`git -C ${repoDir} add seed.txt`);
+		run(`git -C ${repoDir} commit -qm seed`);
+		const base = execSync("git rev-parse HEAD", {
+			env: fixtureGitEnv(),
+			cwd: repoDir,
+			encoding: "utf8",
+		}).trim();
+		const { store, record, loop } = await setup({
+			unsavedWork: realUnsavedWork,
+			scratchOnlyFiles: realScratchOnlyFiles,
+			statusFiles: realStatusFiles,
+			worktreeHusk: realWorktreeHusk,
+		});
+		const task = await seed(store, { base });
+		const wt = (await store.getTask(task.id))!.worktree!;
+		run(`git -C ${repoDir} worktree add -q "${wt}" -b ${task.branch}`);
+		for (const f of files) {
+			mkdirSync(dirname(join(wt, f)), { recursive: true });
+			writeFileSync(join(wt, f), "scratch");
+		}
+		const result = await loop.cancel(fakeProject(store), task.id, false);
+		return { store, record, task, wt, result };
+	}
+
+	test("cancel removes a real worktree that holds only scratch files and logs them", async () => {
+		const { store, record, task, wt, result } = await cancelRealTree([
+			"research-report.md",
+			"run.log",
+			"shots/a.png",
+		]);
+		expect(result).toEqual({ removed: true });
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("idle");
+		expect(after.cancelledAt).not.toBeNull();
+		expect(after.needsReason).toBeNull();
+		expect(record.removeWorktree).toEqual([
+			expect.objectContaining({ worktreePath: wt, branch: `ott/${task.id}` }),
+		]);
+		expect(await logText(store, task.id)).toContain(
+			"cancel deletes the worktree, it holds only scratch files: research-report.md, run.log, shots/a.png",
+		);
+	});
+
+	test("cancel keeps the question when a scratch file sits next to any other file", async () => {
+		const { store, record, task, result } = await cancelRealTree([
+			"research-report.md",
+			"notes.txt",
+		]);
+		expect(result).toEqual({ kept: "uncommitted changes" });
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe(
+			"Cancel kept the worktree: uncommitted changes",
+		);
+		expect(after.keptFiles?.sort()).toEqual([
+			"notes.txt",
+			"research-report.md",
+		]);
+		expect(record.removeWorktree).toHaveLength(0);
+	});
 });
 
 describe("arch-review survivor kills", () => {
