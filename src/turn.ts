@@ -181,11 +181,11 @@ import {
 	hostedGh,
 	type LateCommitInfo,
 	lateCommits,
-	lateNotes,
 	lateRangeFromFindings,
 	MAX_DELTA_RETRIES,
 	MAX_DELTA_ROUNDS,
 	ownerRepo,
+	releaseNotesFor,
 } from "./release.ts";
 import { releaseLineBlocked } from "./releaseLineScan.ts";
 import { isoWeek, openBatch, oversizedRulesFiles } from "./retroBatch.ts";
@@ -4524,8 +4524,8 @@ export function createTurnLoop(
 	 * a delta review (supervisor input with the delta marker), so its range
 	 * `base..deltaReviewHead` is now proven coverage — whether the round filed findings
 	 * (the hold above parks) or ran clean. Returns the outcome-write fields: the base
-	 * advance to the head this round reviewed, and the planned notes' gain over the full
-	 * late range the publish would have appended. Null keeps the card as it stands (the
+	 * advance to the head this round reviewed, and the notes for that head
+	 * (releaseNotesFor, docs/specs/release-notes-compose-at-publish.md). Null keeps the card as it stands (the
 	 * last turn was not a delta, the queue never stamped a head, or the read failed — a
 	 * queued-but-never-run round must not advance anything). */
 	async function settledDelta(
@@ -4555,9 +4555,24 @@ export function createTurnLoop(
 		await st.log(
 			`delta review settled: base ${st.task.base.slice(0, 7)} -> ${head.slice(0, 7)}, ${marked.length} late commit(s) join the planned notes`,
 		);
+		// An unedited card gets the full-range composition, edited notes stay with the
+		// late commits merged in (docs/specs/release-notes-compose-at-publish.md).
+		const settled = await releaseNotesFor({
+			mainPath: st.e.path,
+			reviewed: st.task.base,
+			sha: head,
+			version: st.task.releaseVersion ?? "",
+			notes: st.task.releaseNotes ?? "",
+			marked,
+			nonProductPaths: (await getSettingsLogged(st.e)).nonProductPaths,
+		});
+		if (settled.diff !== null)
+			await st.log(
+				`release notes keep the stored text; the composed notes of the full range differ:\n${settled.diff}`,
+			);
 		return {
 			base: head,
-			releaseNotes: lateNotes(st.task.releaseNotes ?? "", marked),
+			releaseNotes: settled.notes,
 			// The round finished, so its retry count is spent history: the next
 			// interruption starts fresh (docs/specs/release-delta-review.md).
 			deltaRetries: 0,
@@ -4684,6 +4699,8 @@ export function createTurnLoop(
 			archReview,
 			originUrl: settings.originUrl,
 			target: head.target,
+			nonProductPaths: settings.nonProductPaths,
+			log,
 			...(releaseToken !== undefined && { releaseToken }),
 			// Hosted: gh takes the project's minted token, never GH_TOKEN.
 			...(ops.hosted !== undefined && {

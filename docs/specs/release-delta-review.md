@@ -99,9 +99,12 @@ files the kept ones as finding cards, and a new finding clears `findingsCheckedA
 When a delta review turn settles done with no findings recorded this run (the findings
 hold above already catches recorded findings), the settle moves the card's base to
 `deltaReviewHead` — the head the delta actually reviewed — in the same card write as the
-outcome (`writeSettledCard` updateTask), and the planned notes gain the late commits:
-`lateNotes(task.releaseNotes, lateCommits(base-before-move, deltaReviewHead,
-findingHeads))`, the same append the publish would have made for the un-reviewed range.
+outcome (`writeSettledCard` updateTask), and the planned notes become
+`releaseNotesFor({ reviewed: base-before-move, sha: deltaReviewHead, notes:
+task.releaseNotes, marked: lateCommits(base-before-move, deltaReviewHead, findingHeads) })`.
+For an unedited card, these notes are the composition of the full range since the
+previous tag. For edited notes, the late commits merge into the same-name sections
+(docs/specs/release-notes-compose-at-publish.md).
 The publish runs before that card write, so `publishReleaseCard` takes the gained notes
 as an override parameter and passes them to both paths: the release command's notes file
 and the GitHub release notes. The publish then runs with the new base:

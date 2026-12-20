@@ -6852,12 +6852,12 @@ describe("turn release delta reviews", () => {
 		const dir = store.path;
 		const [c1, c2, c3] = realRepo(dir, [
 			"seed",
-			"chore: mid",
+			"perf: mid",
 			"fix: the range bug",
 		]) as [string, string, string];
 		let headNow = c2;
 		const marked = [
-			{ sha: c2, subject: "chore: mid", body: "", reviewed: true },
+			{ sha: c2, subject: "perf: mid", body: "", reviewed: true },
 		];
 		const wt = join(store.worktreesDir, "r1");
 		execFileSync("git", ["worktree", "add", "-q", wt, "-b", "ott/r1", c1], {
@@ -6949,7 +6949,7 @@ describe("turn release delta reviews", () => {
 		const published = record.publishRelease[0] as { notes?: string };
 		expect(typeof published.notes).toBe("string");
 		expect(published.notes).toContain("- fix: the range bug");
-		expect(published.notes).toContain("- chore: mid");
+		expect(published.notes).toContain("- perf: mid");
 	});
 
 	test("the round bound parks the card with the bound reason", async () => {

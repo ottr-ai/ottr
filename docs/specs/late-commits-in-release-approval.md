@@ -26,9 +26,12 @@ labeled a fix).
 - The publish behavior stays: the tag goes on the head, the review fixes stay in. The
   planned notes gain the late commits grouped by Conventional Commit type — `feat` under
   "## New features", `fix` under "## Bug fixes", everything else (including subjects
-  without a type) under "## Other changes" — each not-reviewed commit with
+  without a type) under "## Changes" — each not-reviewed commit with
   ` (not reviewed)` after its subject. The "## Late fixes" heading goes away. With no late
-  commits the notes stay exactly as today.
+  commits the notes stay exactly as today. A late section merges into the same-name
+  section of the notes when one exists. Internal types (`test`, `docs`, `chore`, `style`,
+  `refactor`, `ci`, `build`) get no bullet unless breaking
+  (docs/specs/release-notes-compose-at-publish.md).
 - A late commit whose body carries `Supersedes: <sha>` (or the `Reverts:`/`This reverts
   commit` forms) drops the named commit's bullet while the canceller is in effect — the
   same rule the planned notes already apply (`droppedCommits`), now over the late range.

@@ -103,7 +103,8 @@ click away, and the user edits and accepts in the dialog before a release starts
   moved or blocked range exactly as today.
 - A summary is per dialog open, never cached: a second open re-plans and re-asks.
 - `lateNotes` (late commits at publish) stays deterministic; consolidated notes cover the
-  planned range only. Late commits still append to the notes the way they do today.
+  planned range only. Late commits merge into the edited notes as
+  docs/specs/release-notes-compose-at-publish.md describes.
 - Version bump rules live in `computeRelease` and stay untouched; the summary changes
   presentation only.
 - The release review agent still receives the planned notes verbatim (`releasePrompt`);
@@ -128,7 +129,8 @@ click away, and the user edits and accepts in the dialog before a release starts
 
 ## Non-goals
 
-- Version bump rules and `lateNotes` at publish.
+- Version bump rules and `lateNotes` at publish (see
+  docs/specs/release-notes-compose-at-publish.md).
 - Per-project model settings.
 - Caching summaries across dialog opens.
 - Prompt-injection hardening of the existing release review prompt (the sanitizer here

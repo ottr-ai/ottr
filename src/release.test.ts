@@ -20,6 +20,7 @@ import { basename, join } from "node:path";
 import { fixtureGitEnv, GIT_REPO_ENV } from "./gitRepoEnv.ts";
 import {
 	carriedReleaseNotes,
+	composeRangeNotes,
 	computeRelease,
 	highestTag,
 	includedTasks,
@@ -36,6 +37,7 @@ import {
 	releaseChip,
 	releaseEnv,
 	releaseEnvNames,
+	releaseNotesFor,
 	releasePushAuth,
 	runGh,
 	runPostReleaseCommand,
@@ -1307,6 +1309,205 @@ describe("against real repos", () => {
 			rmSync(bin, { recursive: true, force: true, maxRetries: 5 });
 		}
 	}, 60_000);
+});
+
+// docs/specs/release-notes-compose-at-publish.md: two delta rounds and a publish with late
+// commits give one clean document, composed once over the full range since v1.0.0.
+describe("release notes composed once over the full range", () => {
+	let root = "";
+	let origin = "";
+	let main = "";
+	const commit = async (...messages: string[]) => {
+		await must(
+			main,
+			"commit",
+			"-q",
+			"--allow-empty",
+			...messages.flatMap((m) => ["-m", m]),
+		);
+		return await must(main, "rev-parse", "HEAD");
+	};
+	/** Runs `fn` with a fake gh on PATH that records the `--notes` value; off Windows only. */
+	const withFakeGh = async (
+		fn: (github: string | null) => Promise<void>,
+	): Promise<string | null> => {
+		const sh = process.platform !== "win32";
+		const bin = mkdtempSync(join(tmpdir(), "ott-fakegh-"));
+		const script = join(bin, "gh");
+		writeFileSync(
+			script,
+			'#!/bin/sh\n[ "$2" = view ] && exit 1\nwhile [ $# -gt 0 ]; do [ "$1" = --notes ] && printf %s "$2" > "$0.notes"; shift; done\n',
+		);
+		chmodSync(script, 0o755);
+		const saved = process.env.PATH;
+		if (sh) process.env.PATH = `${bin}:${saved}`;
+		try {
+			await fn(sh ? "https://github.com/o/r" : null);
+			return sh ? readFileSync(`${script}.notes`, "utf8") : null;
+		} finally {
+			process.env.PATH = saved;
+			rmSync(bin, { recursive: true, force: true, maxRetries: 5 });
+		}
+	};
+	beforeAll(async () => {
+		sweepStaleFixtures("ott-release-compose-");
+		root = mkdtempSync(join(tmpdir(), "ott-release-compose-"));
+		origin = join(root, "origin.git");
+		main = join(root, "main");
+		await must(root, "init", "-q", "--bare", "-b", "main", origin);
+		await must(root, "init", "-q", "-b", "main", main);
+		await must(main, "config", "user.name", "ott");
+		await must(main, "config", "user.email", "ott@example.invalid");
+		await commit("init");
+		await must(main, "remote", "add", "origin", origin);
+		await must(main, "push", "-q", "-u", "origin", "main");
+		await must(main, "tag", "-a", "v1.0.0", "-m", "v1.0.0");
+	}, 60_000);
+	afterAll(
+		() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }),
+		60_000,
+	);
+
+	test("two delta rounds and late commits publish one section per type without internal or superseded bullets", async () => {
+		const version = "v1.1.0";
+		const alpha = await commit("feat: alpha");
+		await commit("test: cover alpha");
+		const planned = await commit("fix: first bug");
+		const created = await composeRangeNotes({
+			mainPath: main,
+			sha: planned,
+			version,
+		});
+		expect(created).toEqual({
+			notes: "## New features\n\n- Alpha\n\n## Bug fixes\n\n- First bug",
+			releasable: true,
+		});
+		const settle = async (reviewed: string, sha: string, notes: string) =>
+			await releaseNotesFor({
+				mainPath: main,
+				reviewed,
+				sha,
+				version,
+				notes,
+				marked: (await lateCommits(main, reviewed, sha, []))!,
+			});
+		// Delta round 1.
+		await commit("fix: second bug");
+		await commit("docs: explain");
+		const h1 = await commit("chore: tidy");
+		const round1 = await settle(planned, h1, created!.notes);
+		expect(round1).toEqual({
+			notes:
+				"## New features\n\n- Alpha\n\n## Bug fixes\n\n- Second bug\n- First bug",
+			diff: null,
+		});
+		// Delta round 2: the new feature supersedes alpha; the internal types get no bullet.
+		await commit("feat: alpha two", `Supersedes: ${alpha.slice(0, 7)}`);
+		await commit("refactor: inner");
+		await commit("style: prettier");
+		await commit("ci: pipeline");
+		await commit("build: bundler");
+		const h2 = await commit("fix: third bug");
+		const round2 = await settle(h1, h2, round1.notes);
+		expect(round2).toEqual({
+			notes:
+				"## New features\n\n- Alpha two\n\n## Bug fixes\n\n- Third bug\n- Second bug\n- First bug",
+			diff: null,
+		});
+		// Late commits after the last delta round, then the publish.
+		await commit("fix: fourth bug");
+		const late = await commit("test: more");
+		const logged: string[] = [];
+		const published = await withFakeGh(async (github) => {
+			const out = await publishRelease({
+				mainPath: main,
+				originUrl: origin,
+				target: "origin/main",
+				reviewed: h2,
+				sha: late,
+				version,
+				notes: round2.notes,
+				github,
+				log: (line) => {
+					logged.push(line);
+				},
+			});
+			expect(out).toStartWith(
+				`tagged v1.1.0 at ${late.slice(0, 7)} (late fixes: 2), pushed`,
+			);
+		});
+		if (published !== null)
+			expect(published).toBe(
+				"## New features\n\n- Alpha two\n\n## Bug fixes\n\n- Fourth bug\n- Third bug\n- Second bug\n- First bug",
+			);
+		expect(logged).toEqual([]);
+	}, 60_000);
+
+	test("edited stored notes stay, the late fix joins their section, and the log gets the diff", async () => {
+		const version = "v1.6.0";
+		await must(main, "tag", "v1.5.0");
+		const reviewed = await commit("fix: reviewed bug");
+		await commit("fix: late bug");
+		const late = await commit("test: late test");
+		const logged: string[] = [];
+		const published = await withFakeGh(async (github) => {
+			await publishRelease({
+				mainPath: main,
+				originUrl: origin,
+				target: "origin/main",
+				reviewed,
+				sha: late,
+				version,
+				notes: "## Bug fixes\n\n- Hand-written fix",
+				github,
+				log: (line) => {
+					logged.push(line);
+				},
+			});
+		});
+		if (published !== null)
+			expect(published).toBe(
+				"## Bug fixes\n\n- Hand-written fix\n- fix: late bug (not reviewed)",
+			);
+		expect(logged).toEqual([
+			"release notes keep the stored text; the composed notes of the full range differ:\n- - Hand-written fix\n- - fix: late bug (not reviewed)\n+ - Late bug\n+ - Reviewed bug",
+		]);
+	}, 60_000);
+});
+
+describe("lateNotes", () => {
+	const late = (subject: string, reviewed = false) => ({
+		sha: subject,
+		subject,
+		body: "",
+		reviewed,
+	});
+	const notes = "## Bug fixes\n\n- Planned fix";
+
+	test("merges each late group into the same-name section of the notes", () => {
+		const planned =
+			"Intro.\n\n## New features\n\n- Planned feature\n\n## Bug fixes\n\n- Planned fix\n";
+		const marked = [late("fix: late fix"), late("feat: late feature", true)];
+		expect(lateNotes(planned, marked)).toBe(
+			"Intro.\n\n## New features\n\n- Planned feature\n- feat: late feature\n\n## Bug fixes\n\n- Planned fix\n- fix: late fix (not reviewed)",
+		);
+	});
+
+	test("skips the internal types and appends a missing section under the composer's name", () => {
+		const internal = "test docs chore style refactor ci build"
+			.split(" ")
+			.map((t) => late(`${t}: x`));
+		expect(lateNotes(notes, internal)).toBe(notes);
+		expect(lateNotes(notes, [...internal, late("perf: faster")])).toBe(
+			"## Bug fixes\n\n- Planned fix\n\n## Changes\n\n- perf: faster (not reviewed)",
+		);
+	});
+
+	test("keeps a breaking commit of an internal type", () => {
+		expect(lateNotes(notes, [late("refactor!: x")])).toBe(
+			"## Bug fixes\n\n- Planned fix\n\n## Changes\n\n- refactor!: x (not reviewed)",
+		);
+	});
 });
 
 // The non-product path filter over the real collectCommits reader (OTTR-1213): the

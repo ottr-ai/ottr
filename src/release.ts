@@ -50,12 +50,12 @@ export interface ConventionalCommit {
 	description: string;
 }
 
-/** Types that get a release-notes bullet on their own merit. */
+/** Types that get a release-notes bullet on their own merit. The internal types (test, docs,
+ * chore, style, refactor, ci, build) get one only when breaking. */
 const LISTED: Record<string, true> = {
 	feat: true,
 	fix: true,
 	perf: true,
-	refactor: true,
 	revert: true,
 };
 const SEMVER = /^v(\d+)\.(\d+)\.(\d+)$/;
@@ -757,6 +757,36 @@ export async function planRelease(o: {
 	return { sha, from, version, notes, commits: commits.length, blocked };
 }
 
+/**
+ * The composer's notes for the full range since the previous release up to `sha`
+ * (docs/specs/release-notes-compose-at-publish.md): `from` is the highest `vX.Y.Z` tag merged
+ * into `sha`, the tag `version` excluded, so a publish retry does not read its own tag. Null
+ * when no previous tag exists (the first release keeps "First release.") or git fails.
+ */
+export async function composeRangeNotes(o: {
+	mainPath: string;
+	sha: string;
+	version: string;
+	nonProductPaths?: string[] | null;
+}): Promise<{ notes: string; releasable: boolean } | null> {
+	const tags = await git(
+		["tag", "--list", "v*", "--merged", o.sha],
+		o.mainPath,
+	);
+	if (tags.code !== 0) return null;
+	const from = highestTag(
+		tags.stdout.split("\n").filter((t) => t.trim() !== o.version),
+	);
+	if (from === null) return null;
+	const commits = await collectCommits(o.mainPath, from, o.sha);
+	const { notes, releasable } = computeRelease(
+		from,
+		commits,
+		o.nonProductPaths,
+	);
+	return { notes, releasable };
+}
+
 const GH_MISSING =
 	"GitHub CLI (gh) not found: install it and run gh auth login";
 
@@ -1008,28 +1038,90 @@ export async function lateCommits(
 	return out;
 }
 
-/** Groups the late commits under Conventional Commit headings and appends them to the planned notes. */
+/**
+ * The kept-notes path: groups the late commits under the composer's headings (`## New features`,
+ * `## Bug fixes`, `## Changes`) and merges each group at the end of the same-name section of the
+ * notes, or appends it as a new section. Internal types get no bullet unless breaking; a bullet
+ * keeps the raw subject and the ` (not reviewed)` mark.
+ */
 export function lateNotes(notes: string, marked: LateCommitInfo[]): string {
 	const dropped = droppedCommits(marked);
-	const kept = marked.filter((_, i) => !dropped.has(i));
-	const sections: Record<string, string[]> = {};
-	for (const c of kept) {
-		const type = parseCommit(c.subject, c.body)?.type;
-		const head =
-			type === "feat"
-				? "New features"
-				: type === "fix"
-					? "Bug fixes"
-					: "Other changes";
-		const list = sections[head] ?? [];
+	const sections = new Map<string, string[]>();
+	for (const [i, c] of marked.entries()) {
+		if (dropped.has(i)) continue;
+		const parsed = parseCommit(c.subject, c.body);
+		if (parsed !== null && !LISTED[parsed.type] && !parsed.breaking) continue;
+		const head = noteSection(parsed);
+		const list = sections.get(head) ?? [];
 		list.push(`- ${c.subject}${c.reviewed ? "" : " (not reviewed)"}`);
-		sections[head] = list;
+		sections.set(head, list);
 	}
-	const body = Object.entries(sections)
-		.map(([head, bullets]) => `## ${head}\n\n${bullets.join("\n")}`)
-		.join("\n\n");
-	if (body === "") return notes;
-	return [notes.trim(), body].filter(Boolean).join("\n\n");
+	if (sections.size === 0) return notes;
+	const lines = notes.trim() === "" ? [] : notes.trim().split("\n");
+	for (const [head, bullets] of sections) {
+		const at = lines.findIndex((l) => l.trim() === head);
+		if (at < 0) {
+			if (lines.length > 0) lines.push("");
+			lines.push(head, "", ...bullets);
+			continue;
+		}
+		const next = lines.findIndex((l, j) => j > at && l.startsWith("## "));
+		let end = next < 0 ? lines.length : next;
+		while (end > at + 1 && lines[end - 1]?.trim() === "") end--;
+		lines.splice(end, 0, ...(end === at + 1 ? ["", ...bullets] : bullets));
+	}
+	return lines.join("\n");
+}
+
+/** Lines only in `kept` as `- <line>`, then lines only in `composed` as `+ <line>`, in order;
+ * blank lines skipped; null when no line differs. */
+function lineDiff(kept: string, composed: string): string | null {
+	const a = kept.split("\n").filter((l) => l.trim() !== "");
+	const b = composed.split("\n").filter((l) => l.trim() !== "");
+	const inA = new Set(a);
+	const inB = new Set(b);
+	const out = [
+		...a.filter((l) => !inB.has(l)).map((l) => `- ${l}`),
+		...b.filter((l) => !inA.has(l)).map((l) => `+ ${l}`),
+	];
+	return out.length > 0 ? out.join("\n") : null;
+}
+
+/**
+ * The notes for the range up to `sha` (docs/specs/release-notes-compose-at-publish.md). `notes`
+ * are the stored notes of the range up to `reviewed`; `marked` are the late commits
+ * `reviewed..sha`. Stored notes that equal the composer's notes of the range up to `reviewed`
+ * are the board's own: the answer is the composition of the full range up to `sha`. Any other
+ * stored notes (an operator edit, a model summary, carried or first-release notes), or a full
+ * range without a releasable composition (git failed), stay with the late commits merged in by
+ * `lateNotes`; `diff` then holds the line diff to the composed notes of the full range, or null
+ * when they agree or no releasable composition exists.
+ */
+export async function releaseNotesFor(o: {
+	mainPath: string;
+	reviewed: string;
+	sha: string;
+	version: string;
+	notes: string;
+	marked: LateCommitInfo[];
+	nonProductPaths?: string[] | null;
+}): Promise<{ notes: string; diff: string | null }> {
+	const range = {
+		mainPath: o.mainPath,
+		version: o.version,
+		nonProductPaths: o.nonProductPaths,
+	};
+	const stored = await composeRangeNotes({ ...range, sha: o.reviewed });
+	const full = await composeRangeNotes({ ...range, sha: o.sha });
+	if (
+		full?.releasable === true &&
+		stored?.releasable === true &&
+		stored.notes.trim() === o.notes.trim()
+	)
+		return { notes: full.notes, diff: null };
+	const kept = lateNotes(o.notes, o.marked);
+	const diff = full?.releasable === true ? lineDiff(kept, full.notes) : null;
+	return { notes: kept, diff };
 }
 
 /** Creates the release tag, or verifies it already sits at `sha`; returns the progress part. */
@@ -1233,6 +1325,10 @@ export async function publishRelease(o: {
 	releaseToken?: ReleaseIdentity;
 	/** Read-only run: no tag, no push, no gh call; the returned line names every step and the identity. */
 	dryRun?: boolean;
+	/** The project's non-product path patterns; the full-range composition applies them. */
+	nonProductPaths?: string[] | null;
+	/** Receives the line diff when the stored notes stay and the full-range composition differs. */
+	log?: (line: string) => void | Promise<void>;
 }): Promise<string> {
 	const gh =
 		o.gh ??
@@ -1256,8 +1352,22 @@ export async function publishRelease(o: {
 		o.findings ?? [],
 	);
 	if (marked === null) throw new Error("git log for the late fixes failed");
-	const notes = lateNotes(o.notes, marked);
 	if (o.dryRun === true) return dryRunLine(o, marked);
+	// The board's own notes are composed again over the full range; edited notes stay with the
+	// late commits merged in (docs/specs/release-notes-compose-at-publish.md).
+	const { notes, diff } = await releaseNotesFor({
+		mainPath: o.mainPath,
+		reviewed: o.reviewed,
+		sha: o.sha,
+		version: o.version,
+		notes: o.notes,
+		marked,
+		nonProductPaths: o.nonProductPaths,
+	});
+	if (diff !== null)
+		await o.log?.(
+			`release notes keep the stored text; the composed notes of the full range differ:\n${diff}`,
+		);
 	const parts: string[] = [];
 	const tagged = await tagReleasePart(o, marked);
 	parts.push(tagged);
