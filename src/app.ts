@@ -373,6 +373,7 @@ import {
 	originRefusal,
 	upgradeRefusal,
 } from "./requestGuards.ts";
+import { givenResumeField } from "./resumeWait.ts";
 import type { RunTokens } from "./runTokens.ts";
 import {
 	type ProcSpawn,
@@ -410,6 +411,8 @@ import {
 	releaseHeldMerges,
 	repeatedBugClasses,
 	resolveDep,
+	resolveResumeTarget,
+	resumeWhenMissReason,
 	reviewBlocked,
 	reviewFindings,
 	reviewWaitsFindings,
@@ -6042,11 +6045,13 @@ export async function createApp(deps: AppDeps) {
 	 * A card starts an agent run, so the turns' host files cards (and the trending scout's
 	 * verdicts, which file proposal cards, the sandbox_run tool's one validation POST to
 	 * the board's sandbox endpoint, the sync_gate tool's POST, the gate_slot tool's
-	 * POSTs, and the read_project_tree tool's POST) and nothing else, and only with the
+	 * POSTs, the read_project_tree tool's POST, and report_outcome's read-only
+	 * resume-target lookup, OTTR-1474) and nothing else, and only with the
 	 * boot token every task session carries (OTTR_BOARD_TOKEN): anyone else who reaches
 	 * the port gets 401. A microVM turn (OTTR-532) holds no boot token: its live per-turn
 	 * VM token files cards in its own project only, as follow-ups of its own task
-	 * (OTTR-1009, validateTaskCreate), reaches the gate-slot and project-tree POSTs, and
+	 * (OTTR-1009, validateTaskCreate), checks resume targets from its own project only,
+	 * reaches the gate-slot and project-tree POSTs, and
 	 * files no trending verdicts or sandbox runs. Hosted mode passes the boot token
 	 * itself: there the token, not the Host, routes a turn here (see hostedRefusal).
 	 */
@@ -6068,7 +6073,7 @@ export async function createApp(deps: AppDeps) {
 		if (!boot && vm === null) return json({ error: "unauthorized" }, 401);
 		const path = new URL(req.url).pathname;
 		const m =
-			/^\/api\/projects\/([^/]+)\/(tasks|trending\/verdicts|sandbox|sync-gate)$/.exec(
+			/^\/api\/projects\/([^/]+)\/(tasks|trending\/verdicts|sandbox|sync-gate|resume-target)$/.exec(
 				path,
 			);
 		// The gate_slot tool's three POSTs ride the same turns' channel (the GET
@@ -6107,7 +6112,8 @@ export async function createApp(deps: AppDeps) {
 		}
 		return null;
 	}
-	/** A live VM token files cards in its own project only; null lets the request pass. */
+	/** A live VM token files cards, and checks report_outcome's resume target (OTTR-1474),
+	 * in its own project only; null lets the request pass. */
 	function vmCardRefusal(
 		m: RegExpExecArray,
 		vmProject: string,
@@ -6118,7 +6124,7 @@ export async function createApp(deps: AppDeps) {
 		} catch {
 			// a malformed escape names no project
 		}
-		if (m[2] !== "tasks" || project !== vmProject)
+		if ((m[2] !== "tasks" && m[2] !== "resume-target") || project !== vmProject)
 			return json(
 				{ error: "this token files cards only in its own project" },
 				403,
@@ -16640,6 +16646,46 @@ export async function createApp(deps: AppDeps) {
 		return ids;
 	}
 
+	// report_outcome's in-turn resumeWhenDone check (OTTR-1474): the tracker extension
+	// asks the board which card a resumeWhenDone value names before it records the
+	// outcome, so a wrong id is refused inside the turn instead of parking the finished
+	// card (VELV-415 parked on `#velv-414`). Read-only: the same resolution the settle
+	// block runs (resolveResumeTarget), answering the canonical id and its project. The
+	// extension checks the self-card case itself.
+	async function handlePOSTProjectsResumeTargetByProject(
+		req: BunRequest<"/api/projects/:project/resume-target">,
+	): Promise<Response> {
+		const r = await readJson(req);
+		if ("error" in r) return r.error;
+		const raw = (r.body as { id?: unknown } | null)?.id;
+		const given = typeof raw === "string" ? givenResumeField(raw) : undefined;
+		if (given === undefined)
+			return json({ error: "id must be a non-blank string" }, 400);
+		const e = deps.projects.get(req.params.project);
+		if (!e) return json({ error: "unknown project" }, 404);
+		const ownDep = await depProjectOf(e.store);
+		const target = resolveResumeTarget(
+			given,
+			await depProjectsOf(deps.projects.values()),
+			ownDep,
+		);
+		// The miss names the last form tried (`velv-999` names #VELV-999), never the
+		// raw value: a given `#id` must not read `##id`.
+		if (!("task" in target))
+			return json(
+				{
+					error: resumeWhenMissReason(
+						target.id,
+						target,
+						ownDep.name,
+						"Fix resumeWhenDone, or omit it, and call report_outcome again.",
+					),
+				},
+				404,
+			);
+		return json({ id: target.task.id, project: target.project });
+	}
+
 	function validateTaskPrompt(
 		body: Record<string, unknown>,
 	): string | Response {
@@ -18710,6 +18756,15 @@ export async function createApp(deps: AppDeps) {
 					{ costly: true },
 				);
 			},
+		},
+		// report_outcome's in-turn resumeWhenDone check (OTTR-1474): read-only and
+		// quick, so it rides the standard lane.
+		"/api/projects/:project/resume-target": {
+			POST: async (req) =>
+				await api(
+					req,
+					async () => await handlePOSTProjectsResumeTargetByProject(req),
+				),
 		},
 		// The gate_slot tool's board leg (docs/specs/full-suite-slot.md): acquire
 		// long-polls up to the body's waitMs inside one request, so it rides the

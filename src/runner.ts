@@ -63,7 +63,7 @@ import { LOST_SESSION } from "./prompts.ts";
 import { requirementsListPath } from "./python.ts";
 import { providerOf } from "./quota.ts";
 import type { DeltaRetry } from "./release.ts";
-import { RESUME_AFTER_CAP_MS } from "./scheduler.ts";
+import { RESUME_AFTER_CAP_MS } from "./resumeWait.ts";
 import { PROGRESS_EVENT, watchProgress } from "./stryker.ts";
 import { formatBytes } from "./tmpsweep.ts";
 import { CARD_ENV_NOTE_NAME } from "./tokens.ts";

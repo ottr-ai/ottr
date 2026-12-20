@@ -12948,6 +12948,48 @@ describe("turns' own host", () => {
 		await store.updateTask(scout.id, { cancelledAt: Date.now() });
 	});
 
+	test("report_outcome's resume-target lookup passes with the boot token, and a VM token in its own project only (OTTR-1474)", async () => {
+		const target = await store.createTask("the card a park waits for", null);
+		const a = await store.createTask("the vm turn's own card", null);
+		const grant = {
+			project: "p1",
+			taskId: a.id,
+			branch: `ott/${a.id.toLowerCase()}`,
+			repoPath: projectDir,
+			worktree: join(projectDir, ".worktrees", a.id),
+		};
+		const vm = vmTokens.issue(grant);
+		const other = vmTokens.issue({ ...grant, project: "p2" });
+		const look = (token: string | null) =>
+			post(
+				"/api/projects/p1/resume-target",
+				{ id: target.id.toLowerCase() },
+				asTurn(token),
+			);
+		try {
+			expect((await look(null)).status).toBe(401);
+			expect((await look("guess")).status).toBe(401);
+			// The route answers behind the wall, not the wall's "this host only files cards".
+			const boot = await look(BOARD_TOKEN);
+			expect(boot.status).toBe(200);
+			expect(await boot.json()).toEqual({ id: target.id, project: "p1" });
+			const own = await look(vm);
+			expect(own.status).toBe(200);
+			expect(await own.json()).toEqual({ id: target.id, project: "p1" });
+			// Another project's VM token stays shut, with the card filing refusal.
+			const foreign = await look(other);
+			expect(foreign.status).toBe(403);
+			expect(await errorOf(foreign)).toBe(
+				"this token files cards only in its own project",
+			);
+		} finally {
+			vmTokens.revoke(vm);
+			vmTokens.revoke(other);
+			await store.updateTask(target.id, { cancelledAt: Date.now() });
+			await store.updateTask(a.id, { cancelledAt: Date.now() });
+		}
+	});
+
 	test("a microVM turn's token files cards in its own project only, and opens its proxies", async () => {
 		// The grant names a real card: the binding (OTTR-1009) resolves it as the
 		// filed card's parent.
@@ -13634,6 +13676,202 @@ describe("sandbox endpoint", () => {
 			restoreFetch();
 			restore();
 			dropGit();
+		}
+	}, 30_000);
+});
+
+// report_outcome's in-turn resumeWhenDone check (OTTR-1474): the board resolves the
+// value the way the settle block does and answers the canonical card, so a wrong id is
+// refused inside the turn instead of parking the finished card (VELV-415 parked on
+// `#velv-414`). Two fresh projects with their own id handles: velv (VELV-n) and clip.
+describe("resume-target endpoint", () => {
+	const dir = mkdtempSync(join(root, "resume-target-"));
+	let m: {
+		call: (path: string, body?: unknown) => Promise<Response>;
+		server: Server<undefined>;
+	};
+	const entryOf = async (name: string, prefix: string): Promise<Entry> => {
+		const path = join(dir, name);
+		mkdirSync(path, { recursive: true });
+		const s = await ProjectStore.open(path);
+		await s.setSettings({ taskIdPrefix: prefix });
+		return {
+			path,
+			name,
+			store: s,
+			target: null,
+			gitless: false,
+			github: null,
+			protectedTarget: false,
+			remote: null,
+			dirty: false,
+			mainUnpushed: false,
+			mainBranch: null,
+			latestRelease: null,
+			latestImage: null,
+			archReview: null,
+		};
+	};
+	beforeAll(async () => {
+		const velv = await entryOf("velv", "VELV");
+		const clip = await entryOf("clip", "CLIP");
+		await velv.store.createTask(
+			"the card a park waits for",
+			null,
+			"work",
+			"VELV-414",
+		);
+		await velv.store.createTask("the parked card", null, "work", "VELV-415");
+		await clip.store.createTask(
+			"a card in another project",
+			null,
+			"work",
+			"CLIP-270",
+		);
+		// A real port: the end-to-end child reaches the board with its own Host and Origin.
+		m = await mount({
+			projects: new Map([
+				["velv", velv],
+				["clip", clip],
+			]),
+			realPort: true,
+		});
+	});
+	const look = (id: unknown, project = "velv") =>
+		m.call(`/api/projects/${project}/resume-target`, { id });
+
+	test("an own card resolves by its exact id, its lower-case form and its # form", async () => {
+		for (const id of ["VELV-414", "velv-414", "#velv-414", " #VELV-414 "]) {
+			const res = await look(id);
+			expect(res.status).toBe(200);
+			expect(await res.json()).toEqual({ id: "VELV-414", project: "velv" });
+		}
+	});
+
+	test("another project's card resolves by its lower-case PREFIX-n handle", async () => {
+		const res = await look("clip-270");
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ id: "CLIP-270", project: "clip" });
+		const hashed = await look("#clip-270");
+		expect(hashed.status).toBe(200);
+		expect(await hashed.json()).toEqual({ id: "CLIP-270", project: "clip" });
+	});
+
+	test("an id that names no card is refused with the in-turn fix", async () => {
+		const own = await look("velv-999");
+		expect(own.status).toBe(404);
+		expect(await errorOf(own)).toBe(
+			"report_outcome's resumeWhenDone names #VELV-999, which is not a card in this project. Fix resumeWhenDone, or omit it, and call report_outcome again.",
+		);
+		const foreign = await look("#clip-999");
+		expect(foreign.status).toBe(404);
+		expect(await errorOf(foreign)).toBe(
+			"report_outcome's resumeWhenDone names #CLIP-999, which is not a card in project clip. Fix resumeWhenDone, or omit it, and call report_outcome again.",
+		);
+		const noProject = await look("#nope-1");
+		expect(noProject.status).toBe(404);
+		expect(await errorOf(noProject)).toBe(
+			"report_outcome's resumeWhenDone names #NOPE-1, but no project NOPE exists on the board. Fix resumeWhenDone, or omit it, and call report_outcome again.",
+		);
+	});
+
+	test("a blank or non-string id is a 400, an unknown project a 404", async () => {
+		for (const id of ["", "   ", 414, null, undefined]) {
+			const res = await look(id);
+			expect(res.status).toBe(400);
+			expect(await errorOf(res)).toBe("id must be a non-blank string");
+		}
+		const unknown = await look("VELV-414", "nope");
+		expect(unknown.status).toBe(404);
+		expect(await errorOf(unknown)).toBe("unknown project");
+	});
+
+	// The tool as an agent process, like the sandbox endpoint's stripped-env test: the
+	// child registers extension/tracker.ts against a stub of omp's API and calls
+	// report_outcome against the real board, which refuses a wrong resumeWhenDone inside
+	// the turn and records a harmless form.
+	test("the agent process's report_outcome refuses a wrong resumeWhenDone and records a # form", async () => {
+		const fixtureDir = mkdtempSync(join(tmpdir(), "ottr-resume-fixture-"));
+		const fixturePath = join(fixtureDir, "report.js");
+		// fakePi copied from the sandbox endpoint's test, with a named session so the
+		// unnamed-session refusal stays out of the way.
+		writeFileSync(
+			fixturePath,
+			[
+				"const tools = {};",
+				"const chain = () => {",
+				"\tconst s = {};",
+				"\ts.optional = () => s;",
+				"\ts.describe = (text) => { s.description = text; return s; };",
+				"\treturn s;",
+				"};",
+				"const pi = {",
+				"\tzod: {",
+				"\t\tobject: (shape) => Object.defineProperties(shape, { optional: { value: () => shape }, describe: { value: (text) => Object.assign(shape, { description: text }) } }),",
+				"\t\tenum: (values) => Object.assign(chain(), { values }),",
+				"\t\tstring: () => chain(),",
+				"\t\tnumber: () => chain(),",
+				"\t\tboolean: () => chain(),",
+				"\t\tarray: (element) => Object.assign(chain(), { element }),",
+				"\t},",
+				"\tregisterTool: (def) => { tools[def.name] = def; },",
+				"\ton: () => {},",
+				"\tgetSessionName: async () => 'Resume target probe',",
+				"\tsetSessionName: async () => {},",
+				"};",
+				"const mod = await import(process.argv[2]);",
+				"mod.default(pi);",
+				"const call = async (id, resumeWhenDone) => {",
+				"\ttry {",
+				"\t\tconst out = await tools.report_outcome.execute(id, { status: 'needs_you', summary: 's', question: 'q', resumeWhenDone });",
+				"\t\treturn { ok: out.content[0].text };",
+				"\t} catch (err) {",
+				"\t\treturn { error: String(err instanceof Error ? err.message : err) };",
+				"\t}",
+				"};",
+				"const miss = await call('t1', 'velv-999');",
+				"const hit = await call('t2', '#velv-414');",
+				"console.log(JSON.stringify({ miss, hit }));",
+			].join("\n"),
+		);
+		const childEnv: Record<string, string> = {};
+		for (const [k, v] of Object.entries(process.env))
+			if (typeof v === "string" && k !== "OTTR_SESSION_NAME") childEnv[k] = v;
+		// Bun's server.url carries a trailing slash; OTTR_BOARD_URL does not.
+		childEnv.OTTR_BOARD_URL = m.server.url.href.replace(/\/+$/, "");
+		childEnv.OTTR_PROJECT = "velv";
+		childEnv.OTTR_TASK_ID = "VELV-415";
+		childEnv.OTTR_BOARD_TOKEN = BOARD_TOKEN;
+		try {
+			const proc = Bun.spawn(
+				[
+					"bun",
+					fixturePath,
+					join(import.meta.dir, "..", "extension", "tracker.ts"),
+				],
+				{ env: childEnv, stdout: "pipe", stderr: "pipe" },
+			);
+			const [stdout, stderr, code] = await Promise.all([
+				new Response(proc.stdout).text(),
+				new Response(proc.stderr).text(),
+				proc.exited,
+			]);
+			if (code !== 0) console.error(`fixture stderr: ${stderr}`);
+			expect(code).toBe(0);
+			const parsed = JSON.parse(stdout) as {
+				miss: { ok?: string; error?: string };
+				hit: { ok?: string; error?: string };
+			};
+			// Before OTTR-1474 the tool recorded the miss, and the settle parked the card.
+			expect(parsed.miss.ok).toBeUndefined();
+			expect(parsed.miss.error).toContain(
+				"report_outcome's resumeWhenDone names #VELV-999",
+			);
+			expect(parsed.miss.error).toContain("Fix resumeWhenDone");
+			expect(parsed.hit.error).toBeUndefined();
+			expect(parsed.hit.ok?.startsWith("Outcome recorded")).toBe(true);
+		} finally {
+			rmSync(fixtureDir, { recursive: true, force: true });
 		}
 	}, 30_000);
 });

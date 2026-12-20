@@ -21,6 +21,13 @@ import {
 	projectTreeRef,
 	removeTree,
 } from "../src/projectTree.ts";
+// report_outcome's resume fields: a leaf module (no imports), shared with the board's
+// settle, so the turn refuses exactly what the board would park on (OTTR-1474).
+import {
+	givenResumeField,
+	parseResumeAfter,
+	RESUME_AFTER_CAP_MS,
+} from "../src/resumeWait.ts";
 // The sandbox_run tool's client: a leaf module (node builtins + the shared
 // validation contract only), so the extension keeps loading standalone.
 import {
@@ -759,6 +766,87 @@ function requireRunTokenEnv(tool: string): { error: string } | BoardEnv {
 	return env;
 }
 
+// OTTR-1474: ask the board which card a needs_you resumeWhenDone names (the read-only
+// resume-target route, admitted like create_task). Returns the canonical card, the
+// board's ready-to-show refusal, or null when the board gives no usable answer.
+async function resolveResumeTargetViaBoard(
+	env: BoardEnv,
+	id: string,
+): Promise<{ id: string; project: string } | { error: string } | null> {
+	let res: Response;
+	try {
+		res = await fetch(
+			`${env.base}/api/projects/${encodeURIComponent(env.project)}/resume-target`,
+			{
+				method: "POST",
+				// A hang here would hold the turn's last call; a timeout counts as unreachable.
+				signal: AbortSignal.timeout(15_000),
+				headers: {
+					"content-type": "application/json",
+					origin: env.base,
+					...(env.token !== "" ? { "x-board-token": env.token } : {}),
+				},
+				body: JSON.stringify({ id }),
+			},
+		);
+	} catch {
+		return null;
+	}
+	const body = (await res.json().catch(() => null)) as {
+		id?: unknown;
+		project?: unknown;
+		error?: unknown;
+	} | null;
+	if (
+		res.ok &&
+		typeof body?.id === "string" &&
+		typeof body.project === "string"
+	)
+		return { id: body.id, project: body.project };
+	if (
+		(res.status === 400 || res.status === 404) &&
+		typeof body?.error === "string"
+	)
+		return { error: body.error };
+	return null;
+}
+
+// OTTR-1474: a needs_you report whose resume field the board would park on (AGEN-159,
+// CLIP-271, VELV-415) is refused inside the turn, so the agent fixes it and reports
+// again. Blank fields count as absent; other statuses ignore the fields. Returns the
+// refusal text or null.
+async function resumeFieldsRefusal(
+	params: ReportParams,
+): Promise<string | null> {
+	if (params.status !== "needs_you") return null;
+	const after = givenResumeField(
+		typeof params.resumeAfter === "string" ? params.resumeAfter : undefined,
+	);
+	if (after !== undefined) {
+		const now = Date.now();
+		const parsed = parseResumeAfter(after, now);
+		if (!parsed.ok)
+			return parsed.why === "invalid"
+				? `report_outcome's resumeAfter is not a valid ISO time (got "${after.slice(0, 100)}"). Use YYYY-MM-DD or a date-time with a zone (Z or ±HH:MM), or omit resumeAfter, and call report_outcome again.`
+				: `report_outcome's resumeAfter is more than 14 days ahead (cap ${new Date(now + RESUME_AFTER_CAP_MS).toISOString()}). Use a time at most 14 days ahead, or omit resumeAfter, and call report_outcome again.`;
+	}
+	const when = givenResumeField(
+		typeof params.resumeWhenDone === "string"
+			? params.resumeWhenDone
+			: undefined,
+	);
+	if (when === undefined) return null;
+	const env = requireBoardEnv("report_outcome");
+	// No board env or no board answer: record anyway, the board's settle checks the same field.
+	if ("error" in env) return null;
+	const target = await resolveResumeTargetViaBoard(env, when);
+	if (target === null) return null;
+	if ("error" in target) return target.error;
+	return target.project === env.project && target.id === env.parent
+		? `report_outcome's resumeWhenDone names #${target.id}, which is this card itself. Name another card, or omit resumeWhenDone, and call report_outcome again.`
+		: null;
+}
+
 // A GitHub `owner/repo`: the trending scout's tools name repos this way.
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
@@ -1327,6 +1415,8 @@ export default function (pi: Pi) {
 		async execute(toolCallId: string, params: ReportParams) {
 			const bridge = evalBridgeRefusal(toolCallId, "report_outcome");
 			if (bridge !== null) return textResult(bridge);
+			const resumeRefusal = await resumeFieldsRefusal(params);
+			if (resumeRefusal !== null) throw new Error(resumeRefusal);
 			await ensureNamedSession(pi);
 			reported = true;
 			return {

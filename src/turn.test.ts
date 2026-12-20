@@ -25242,6 +25242,119 @@ describe("turn resume wait (report_outcome resumeAfter/resumeWhenDone)", () => {
 		expect(after.resumeWhenDone).toBeNull();
 	});
 
+	// OTTR-1474: AGEN-159 and CLIP-271 parked on `resumeAfter: ""`. A blank field is a
+	// harmless form of "no wait": the agent's own park stands, nothing is stored.
+	test.each(["", "  \t"])(
+		"a needs_you outcome with a blank resumeAfter %p parks on the agent's reason, columns null",
+		async (blank) => {
+			const { store, loop } = await resumeCase(() => ({
+				status: "needs_you",
+				summary: "holding",
+				resumeAfter: blank,
+			}));
+			const task = await store.createTask("work please");
+
+			await loop.runTurn(store.name, task.id);
+
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("needs_you");
+			expect(after.needsReason).toBe("holding");
+			expect(after.resumeAfter).toBeNull();
+			expect(after.resumeWhenDone).toBeNull();
+		},
+	);
+
+	test("a blank resumeAfter beside a valid resumeWhenDone stores only the id", async () => {
+		let depId = "";
+		const { store, loop } = await resumeCase(() => ({
+			status: "needs_you",
+			summary: "holding",
+			resumeAfter: "",
+			resumeWhenDone: depId,
+		}));
+		const dep = await store.createTask("the blocker");
+		depId = dep.id;
+		const task = await store.createTask("work please");
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe("holding");
+		expect(after.resumeWhenDone).toBe(dep.id);
+		expect(after.resumeAfter).toBeNull();
+	});
+
+	// OTTR-1474: VELV-415 parked on `resumeWhenDone: "#velv-414"`. The `#` and the
+	// lower case resolve to the card, and the column stores its canonical id.
+	test.each([
+		["#<lower id>", (id: string) => `#${id.toLowerCase()}`],
+		["<lower id>", (id: string) => id.toLowerCase()],
+	] as const)(
+		"a resumeWhenDone of the form %s stores the canonical id",
+		async (_form, decorate) => {
+			let given = "";
+			const { store, loop } = await resumeCase(() => ({
+				status: "needs_you",
+				summary: "holding",
+				resumeWhenDone: given,
+			}));
+			const dep = await store.createTask("the blocker");
+			// The store's PREFIX-n id carries letters, so the lower form differs.
+			expect(dep.id.toLowerCase()).not.toBe(dep.id);
+			given = decorate(dep.id);
+			const task = await store.createTask("work please");
+
+			await loop.runTurn(store.name, task.id);
+
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("needs_you");
+			expect(after.needsReason).toBe("holding");
+			expect(after.resumeWhenDone).toBe(dep.id);
+			expect(after.resumeAfter).toBeNull();
+		},
+	);
+
+	test("a resumeWhenDone of the card's own id as #<lower id> parks naming self", async () => {
+		let selfId = "";
+		const { store, loop } = await resumeCase(() => ({
+			status: "needs_you",
+			summary: "holding",
+			resumeWhenDone: `#${selfId.toLowerCase()}`,
+		}));
+		const task = await store.createTask("work please");
+		selfId = task.id;
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe(
+			`report_outcome's resumeWhenDone names #${task.id}, which is this card itself. Reply to continue, or cancel the card.`,
+		);
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+	});
+
+	test("an unknown lower-case resumeWhenDone parks needs_you naming it", async () => {
+		const { store, loop } = await resumeCase(() => ({
+			status: "needs_you",
+			summary: "holding",
+			resumeWhenDone: "nope-5",
+		}));
+		const task = await store.createTask("work please");
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe(
+			"report_outcome's resumeWhenDone names #NOPE-5, but no project NOPE exists on the board. Reply to continue, or cancel the card.",
+		);
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+	});
+
 	test("a ready outcome after a prior park clears the columns", async () => {
 		const park = {
 			status: "needs_you",

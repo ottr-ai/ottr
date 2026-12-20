@@ -392,6 +392,180 @@ describe("report_outcome applies the pinned session name", () => {
 	});
 });
 
+// OTTR-1474: a wrong resume field must never park a finished turn. report_outcome
+// refuses it inside the turn (a thrown error, which the runner does not record), and
+// accepts the harmless forms: a blank resumeAfter, a `#`-prefixed or lower-case id.
+describe("report_outcome validates the needs_you resume fields in-turn", () => {
+	interface SeenRequest {
+		method: string;
+		path: string;
+		body: unknown;
+		token: string | null;
+	}
+	// Every request the fake board got; the beforeEach empties it.
+	const seen: SeenRequest[] = [];
+	let stopBoard = () => {};
+	let tools: Record<string, RegisteredTool>;
+	beforeEach(async () => {
+		seen.length = 0;
+		// The fake board's resume-target route: these ids resolve to VELV-414, `ottr-1`
+		// to the reporting card itself, any other id is the board's 404 refusal.
+		const listener = Bun.serve({
+			port: 0,
+			async fetch(req) {
+				const body = (await req.json()) as { id: string };
+				seen.push({
+					method: req.method,
+					path: new URL(req.url).pathname,
+					body,
+					token: req.headers.get("x-board-token"),
+				});
+				if (["VELV-414", "velv-414", "#velv-414"].includes(body.id))
+					return Response.json({ id: "VELV-414", project: "velv" });
+				if (body.id === "ottr-1")
+					return Response.json({ id: "OTTR-1", project: "ottr" });
+				return Response.json(
+					{
+						// Like the board: the refusal names the normalized id.
+						error: `report_outcome's resumeWhenDone names #${body.id.replace(/^#+/, "").toUpperCase()}, which is not a card in this project. Fix resumeWhenDone, or omit it, and call report_outcome again.`,
+					},
+					{ status: 404 },
+				);
+			},
+		});
+		stopBoard = () => listener.stop(true);
+		setEnv({
+			OTTR_BOARD_URL: `http://127.0.0.1:${listener.port}`,
+			OTTR_BOARD_TOKEN: "board-secret",
+			OTTR_PROJECT: "ottr",
+			OTTR_TASK_ID: "OTTR-1",
+		});
+		tools = await freshTools();
+		// A named session: the title gate must not be what refuses or records.
+		currentSessionName = "Resume field checks";
+	});
+	afterEach(() => {
+		stopBoard();
+	});
+	const park = (fields: Record<string, unknown>, status = "needs_you") =>
+		tools.report_outcome!.execute("t1", {
+			status,
+			summary: "parked",
+			question: "Which one?",
+			...fields,
+		});
+	const daysAhead = (days: number) =>
+		new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+
+	test('a blank resumeAfter ("") counts as absent and asks the board nothing', async () => {
+		expect(text(await park({ resumeAfter: "" }))).toBe(
+			"Outcome recorded: needs_you",
+		);
+		expect(seen).toEqual([]);
+	});
+
+	test("a whitespace-only resumeAfter counts as absent", async () => {
+		expect(text(await park({ resumeAfter: "   " }))).toBe(
+			"Outcome recorded: needs_you",
+		);
+	});
+
+	test("a non-ISO resumeAfter is refused in-turn", async () => {
+		await expect(park({ resumeAfter: "next tuesday" })).rejects.toThrow(
+			'report_outcome\'s resumeAfter is not a valid ISO time (got "next tuesday"). Use YYYY-MM-DD or a date-time with a zone (Z or ±HH:MM), or omit resumeAfter, and call report_outcome again.',
+		);
+		// reported stays false: session_stop still blocks for the missing outcome.
+		const stop = stopHandlers[0]?.() as { decision?: string } | undefined;
+		expect(stop?.decision).toBe("block");
+	});
+
+	test("a resumeAfter past the 14-day cap is refused; one 2 days ahead records", async () => {
+		await expect(park({ resumeAfter: daysAhead(30) })).rejects.toThrow(
+			/resumeAfter is more than 14 days ahead \(cap \d{4}-\d{2}-\d{2}T[\d:.]+Z\)\. .*call report_outcome again\./,
+		);
+		expect(text(await park({ resumeAfter: daysAhead(2).slice(0, 10) }))).toBe(
+			"Outcome recorded: needs_you",
+		);
+	});
+
+	test('resumeWhenDone "#velv-414" resolves on the board and records', async () => {
+		expect(text(await park({ resumeWhenDone: "  #velv-414 " }))).toBe(
+			"Outcome recorded: needs_you",
+		);
+		expect(seen).toEqual([
+			{
+				method: "POST",
+				path: "/api/projects/ottr/resume-target",
+				body: { id: "#velv-414" },
+				token: "board-secret",
+			},
+		]);
+	});
+
+	test('resumeWhenDone "velv-414" resolves on the board and records', async () => {
+		expect(text(await park({ resumeWhenDone: "velv-414" }))).toBe(
+			"Outcome recorded: needs_you",
+		);
+		expect(seen.map((r) => r.body)).toEqual([{ id: "velv-414" }]);
+	});
+
+	test("a resumeWhenDone the board cannot resolve is refused with the board's text", async () => {
+		await expect(park({ resumeWhenDone: "VELV-999" })).rejects.toThrow(
+			"report_outcome's resumeWhenDone names #VELV-999, which is not a card in this project. Fix resumeWhenDone, or omit it, and call report_outcome again.",
+		);
+	});
+
+	test("a resumeWhenDone that resolves to the reporting card itself is refused", async () => {
+		await expect(park({ resumeWhenDone: "ottr-1" })).rejects.toThrow(
+			"report_outcome's resumeWhenDone names #OTTR-1, which is this card itself. Name another card, or omit resumeWhenDone, and call report_outcome again.",
+		);
+	});
+
+	test("a status other than needs_you ignores the resume fields", async () => {
+		expect(
+			text(
+				await park(
+					{ resumeAfter: "garbage", resumeWhenDone: "VELV-999" },
+					"ready",
+				),
+			),
+		).toBe("Outcome recorded: ready");
+		expect(seen).toEqual([]);
+	});
+
+	test("an unreachable board records the outcome: the board's settle is the backstop", async () => {
+		const closed = Bun.serve({ port: 0, fetch: () => new Response() });
+		const port = closed.port;
+		closed.stop(true);
+		process.env.OTTR_BOARD_URL = `http://127.0.0.1:${port}`;
+		expect(text(await park({ resumeWhenDone: "VELV-1" }))).toBe(
+			"Outcome recorded: needs_you",
+		);
+	});
+
+	test("a session without board env records the outcome", async () => {
+		delete process.env.OTTR_BOARD_URL;
+		expect(text(await park({ resumeWhenDone: "VELV-999" }))).toBe(
+			"Outcome recorded: needs_you",
+		);
+		expect(seen).toEqual([]);
+	});
+
+	test("a refused call can be corrected in the same turn", async () => {
+		await expect(park({ resumeWhenDone: "VELV-999" })).rejects.toThrow(
+			/resumeWhenDone names #VELV-999/,
+		);
+		await expect(park({ resumeAfter: "next tuesday" })).rejects.toThrow(
+			/not a valid ISO time/,
+		);
+		expect(text(await park({ resumeWhenDone: "#velv-414" }))).toBe(
+			"Outcome recorded: needs_you",
+		);
+		const stop = stopHandlers[0]?.() as { decision?: string } | undefined;
+		expect(stop?.decision).not.toBe("block");
+	});
+});
+
 describe("create_task tool", () => {
 	test("registers headless-safe like the other board tools", () => {
 		const tools = fakePi();

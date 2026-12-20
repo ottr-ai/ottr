@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import { validationResult } from "./auditLeads.ts";
 import { splitLevel } from "./levels.ts";
 import { WORK_CHECK_MAX_SENDBACKS } from "./prompts.ts";
+import { resumeIdCandidates } from "./resumeWait.ts";
 import type {
 	ArchReview,
 	AskQuestion,
@@ -745,59 +746,34 @@ export function depMissReason(id: string, miss: DepMiss, own: string): string {
 	}
 }
 
-/** OTTR-1401: the farthest ahead a needs_you park's resumeAfter may sit (docs/specs/resume-waits.md). */
-export const RESUME_AFTER_CAP_MS = 14 * 24 * 60 * 60 * 1000;
-
-/** The ISO 8601 shapes report_outcome's resumeAfter accepts: a plain date or a date-time
- * with an explicit zone (`Z` or `±HH:MM`). A zoneless date-time is refused: the worker's
- * zone is not the board's. Capture groups feed the calendar check. */
-const RESUME_AFTER_RE =
-	/^(\d{4})-(\d{2})-(\d{2})(?:[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|z|[+-]\d{2}:\d{2}))?$/;
-
-/** Days in a month, leap years included: every 4th year except century years not
- * divisible by 400. */
-const MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
-
-/** Validates one report_outcome resumeAfter against `now` (pure, docs/specs/resume-waits.md):
- * `at` is the epoch ms (a date-only value parses as UTC midnight), `invalid` names a value
- * outside the accepted shapes, with impossible calendar parts, or one Date.parse cannot
- * read (`2026-02-30` must not roll over into March), `distant` a time more than the cap
- * ahead. A past or present time is valid and resumes at the next tick. */
-export function parseResumeAfter(
+/** Resolves one report_outcome resumeWhenDone value across the board's projects
+ * (OTTR-1474): each resumeIdCandidates form through resolveDep, first hit wins. A miss
+ * returns the last form's miss, so `velv-9` names the VELV project's miss. Pure. */
+export function resolveResumeTarget(
 	value: string,
-	now: number,
-): { ok: true; at: number } | { ok: false; why: "invalid" | "distant" } {
-	const m = RESUME_AFTER_RE.exec(value);
-	if (m === null) return { ok: false, why: "invalid" };
-	const year = Number(m[1]);
-	const month = Number(m[2]);
-	const day = Number(m[3]);
-	if (month < 1 || month > 12) return { ok: false, why: "invalid" };
-	const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
-	const monthDays = month === 2 && leap ? 29 : (MONTH_DAYS[month - 1] ?? 0);
-	if (day < 1 || day > monthDays) return { ok: false, why: "invalid" };
-	if (m[4] !== undefined) {
-		const hour = Number(m[4]);
-		const minute = Number(m[5]!);
-		const second = m[6] !== undefined ? Number(m[6]) : 0;
-		if (hour > 23 || minute > 59 || second > 59)
-			return { ok: false, why: "invalid" };
+	projects: Iterable<DepProject>,
+	own: DepProject,
+): DepResolution {
+	const list = [...projects];
+	let miss: DepResolution = { why: "own", id: value };
+	for (const id of resumeIdCandidates(value)) {
+		const r = resolveDep(id, list, own);
+		if ("task" in r) return r;
+		miss = r;
 	}
-	const at = Date.parse(value);
-	if (!Number.isFinite(at)) return { ok: false, why: "invalid" };
-	if (at > now + RESUME_AFTER_CAP_MS) return { ok: false, why: "distant" };
-	return { ok: true, at };
+	return miss;
 }
 
 /** The needs_you reason a settle block shows for a report_outcome resumeWhenDone id that
  * names no card — the depMissReason wording with the resume field (OTTR-1401). `own`
- * decides "this project" vs naming the foreign project. */
+ * decides "this project" vs naming the foreign project; `tail` is the next step (the
+ * in-turn refusal of the resume-target route asks for a fixed call instead). */
 export function resumeWhenMissReason(
 	id: string,
 	miss: DepMiss,
 	own: string,
+	tail = "Reply to continue, or cancel the card.",
 ): string {
-	const tail = "Reply to continue, or cancel the card.";
 	switch (miss.why) {
 		case "project":
 			return `report_outcome's resumeWhenDone names #${id}, but no project ${miss.prefix} exists on the board. ${tail}`;

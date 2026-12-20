@@ -52,6 +52,31 @@ agent's own reason is replaced by the refusal.
   tick (the cancelled message says the awaited card was cancelled).
 - Both fields present: valid; the pass resumes on whichever is satisfied
   first.
+- Harmless forms (OTTR-1474): a blank field (`""` or only spaces) counts as
+  absent. A `resumeWhenDone` id loses its leading `#` and its surrounding
+  spaces. When the exact form names no card, the upper-case form is tried, so
+  `#velv-414` and `velv-414` resolve to `VELV-414`. The board stores the
+  canonical id. The exact form goes first because legacy hex ids are lower
+  case.
+
+## Validation in the turn (OTTR-1474)
+
+The `report_outcome` tool checks the same rules inside the turn, before it
+records the outcome. A refusal throws a tool error, so the runner records no
+outcome and the agent can correct the field and call the tool again. Only a
+`needs_you` call is checked. Incidents: AGEN-159 and CLIP-271 parked on
+`resumeAfter: ""`, VELV-415 parked on `resumeWhenDone: "#velv-414"`.
+
+- `resumeAfter`: the tool runs `parseResumeAfter` (`src/resumeWait.ts`, a
+  leaf module that the board and the extension share).
+- `resumeWhenDone`: the tool asks the board,
+  `POST /api/projects/:project/resume-target` with `{ "id": <value> }`. The
+  board answers 200 `{ id, project }` with the canonical id, or 404 with the
+  `resumeWhenMissReason` text that tells the agent to fix the field. The tool
+  refuses a target that is the reporting card itself. The route is read-only
+  and admits the turn tokens like the `tasks` route.
+- When the board is unreachable or answers in an unknown form, the tool
+  records the outcome. The settle check above stays the backstop.
 
 ## State
 

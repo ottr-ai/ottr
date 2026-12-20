@@ -191,6 +191,11 @@ import {
 	releaseNotesFor,
 } from "./release.ts";
 import { releaseLineBlocked } from "./releaseLineScan.ts";
+import {
+	givenResumeField,
+	parseResumeAfter,
+	RESUME_AFTER_CAP_MS,
+} from "./resumeWait.ts";
 import { isoWeek, openBatch, oversizedRulesFiles } from "./retroBatch.ts";
 import type { RootGateResult, runRootTestGate } from "./rootTestGate.ts";
 import { ROOT_GATE_PROJECT } from "./rootTestGate.ts";
@@ -250,14 +255,12 @@ import {
 	nextWorkBlockerId,
 	openWorkBlockers,
 	parseCheckVerdicts,
-	parseResumeAfter,
 	parseWorkCheck,
 	pendingSandboxLead,
 	pickLowPriority,
 	pickRunnable,
-	RESUME_AFTER_CAP_MS,
 	repeatedBugClasses,
-	resolveDep,
+	resolveResumeTarget,
 	resumeWhenMissReason,
 	reviewFindings,
 	selectFindings,
@@ -12787,10 +12790,13 @@ Do not push: the server pushes with its stored credentials.`;
 			st.resumeWaitPark = null;
 			return next;
 		}
-		if (
-			outcome.resumeAfter === undefined &&
-			outcome.resumeWhenDone === undefined
-		) {
+		// OTTR-1474: a blank field counts as absent, and a resumeWhenDone id resolves
+		// through its harmless forms (`#velv-414`, `velv-414`) to the card's own id. The
+		// tracker extension refuses the rest inside the turn; this settle check stays the
+		// backstop for a report the extension could not check (board unreachable).
+		const givenAfter = givenResumeField(outcome.resumeAfter);
+		const givenWhen = givenResumeField(outcome.resumeWhenDone);
+		if (givenAfter === undefined && givenWhen === undefined) {
 			st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
 			st.resumeWaitPark = null;
 			return next;
@@ -12799,45 +12805,42 @@ Do not push: the server pushes with its stored credentials.`;
 		// the real time; the cap and its refusal text read it, not the unset field.
 		const now = Date.now();
 		let resumeAfter: number | null = null;
-		if (outcome.resumeAfter !== undefined) {
-			const parsed = parseResumeAfter(outcome.resumeAfter, now);
+		if (givenAfter !== undefined) {
+			const parsed = parseResumeAfter(givenAfter, now);
 			if (!parsed.ok) {
 				st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
 				st.resumeWaitPark = null;
 				return parkBadDep(
 					next,
 					parsed.why === "invalid"
-						? `report_outcome's resumeAfter is not a valid ISO time (got "${outcome.resumeAfter.slice(0, 100)}"). Reply to continue, or cancel the card.`
+						? `report_outcome's resumeAfter is not a valid ISO time (got "${givenAfter.slice(0, 100)}"). Reply to continue, or cancel the card.`
 						: `report_outcome's resumeAfter is more than 14 days ahead (cap ${new Date(now + RESUME_AFTER_CAP_MS).toISOString()}). Reply to continue, or cancel the card.`,
 				);
 			}
 			resumeAfter = parsed.at;
 		}
 		let resumeWhenDone: string | null = null;
-		if (outcome.resumeWhenDone !== undefined) {
-			if (outcome.resumeWhenDone === st.id) {
-				st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
-				st.resumeWaitPark = null;
-				return parkBadDep(
-					next,
-					`report_outcome's resumeWhenDone names #${outcome.resumeWhenDone}, which is this card itself. Reply to continue, or cancel the card.`,
-				);
-			}
+		if (givenWhen !== undefined) {
 			// The same cross-project resolution as settleReportedDeps (OTTR-708): the own
 			// store's cards first, then the PREFIX-n handle across the board. A target
 			// already done or cancelled is valid: the pass queues at the next tick.
 			const depProjects = await turnDepProjects();
 			const ownDep = await depProjectOf(st.store);
-			const r = resolveDep(outcome.resumeWhenDone, depProjects, ownDep);
+			const r = resolveResumeTarget(givenWhen, depProjects, ownDep);
 			if (!("task" in r)) {
+				st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
+				st.resumeWaitPark = null;
+				return parkBadDep(next, resumeWhenMissReason(r.id, r, ownDep.name));
+			}
+			if (r.project === ownDep.name && r.task.id === st.id) {
 				st.resumeWait = { resumeAfter: null, resumeWhenDone: null };
 				st.resumeWaitPark = null;
 				return parkBadDep(
 					next,
-					resumeWhenMissReason(outcome.resumeWhenDone, r, ownDep.name),
+					`report_outcome's resumeWhenDone names #${r.task.id}, which is this card itself. Reply to continue, or cancel the card.`,
 				);
 			}
-			resumeWhenDone = outcome.resumeWhenDone;
+			resumeWhenDone = r.task.id;
 		}
 		st.resumeWait = { resumeAfter, resumeWhenDone };
 		// The wait rides this exact park object: planSettleWrite compares its final

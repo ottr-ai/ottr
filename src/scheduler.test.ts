@@ -10,6 +10,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ARCH_REVIEW_MARKER, RULES_INTERVIEW_MARKER } from "./prompts.ts";
 import {
+	givenResumeField,
+	parseResumeAfter,
+	resumeIdCandidates,
+} from "./resumeWait.ts";
+import {
 	applyCheckVerdicts,
 	archReviewView,
 	blockerCitations,
@@ -56,7 +61,6 @@ import {
 	overrideWorkBlockers,
 	PUSH_HOLD,
 	parseCheckVerdicts,
-	parseResumeAfter,
 	parseWorkCheck,
 	pickLowPriority,
 	pickRunnable,
@@ -67,6 +71,8 @@ import {
 	releaseHeldMerges,
 	repeatedBugClasses,
 	resolveDep,
+	resolveResumeTarget,
+	resumeWhenMissReason,
 	reviewBlocked,
 	reviewFindings,
 	reviewHoldsFor,
@@ -4548,5 +4554,178 @@ describe("parseResumeAfter refuses impossible calendar dates", () => {
 			ok: true,
 			at: Date.parse("2026-02-26"),
 		});
+	});
+});
+
+// OTTR-1474: VELV-415 parked on `resumeWhenDone: "#velv-414"`. The settle and the
+// resume-target route share this resolver: the harmless forms (a leading `#`, blanks,
+// lower case) resolve to the card's canonical id; the rest miss with a reason.
+describe("resolveResumeTarget (report_outcome resumeWhenDone forms)", () => {
+	/** One resolver-side project whose lookups are recorded, addressable by exact id. */
+	const side = (
+		prefix: string,
+		cards: Task[],
+		name = prefix.toLowerCase(),
+	): DepProject & { looked: string[] } => {
+		const looked: string[] = [];
+		return {
+			name,
+			prefix,
+			looked,
+			getTask: (id) => {
+				looked.push(id);
+				return cards.find((t) => t.id === id) ?? null;
+			},
+		};
+	};
+	const setup = () => {
+		const own = side("VELV", [
+			task({ id: "VELV-414", title: "the blocker" }),
+			task({ id: "abcd1234", title: "a legacy hex card" }),
+		]);
+		const prd = side("PRD", [task({ id: "PRD-3", title: "over there" })]);
+		return { own, prd, projects: [own, prd] };
+	};
+	const TAIL = "Fix resumeWhenDone, or omit it, and call report_outcome again.";
+
+	test("the exact own id resolves to the own card", () => {
+		const { own, projects } = setup();
+		expect(resolveResumeTarget("VELV-414", projects, own)).toEqual({
+			task: own.getTask("VELV-414")!,
+			project: "velv",
+		});
+	});
+
+	test.each([
+		"#velv-414",
+		" velv-414 ",
+		"##VELV-414",
+		"velv-414",
+		"# velv-414",
+	])("%p resolves to the own card VELV-414", (value) => {
+		const { own, projects } = setup();
+		const r = resolveResumeTarget(value, projects, own);
+		expect(r).toEqual({ task: own.getTask("VELV-414")!, project: "velv" });
+	});
+
+	test("a lower-case legacy hex id resolves exactly, without the upper form", () => {
+		const { own, projects } = setup();
+		const r = resolveResumeTarget("abcd1234", projects, own);
+		expect(r).toEqual({ task: own.getTask("abcd1234")!, project: "velv" });
+		// The first lookup above is the resolver's; the exact form hit, so no
+		// ABCD1234 lookup happened.
+		expect(own.looked[0]).toBe("abcd1234");
+		expect(own.looked).not.toContain("ABCD1234");
+	});
+
+	test("a foreign lower-case PREFIX-n id resolves to that project's card", () => {
+		const { own, prd, projects } = setup();
+		expect(resolveResumeTarget("prd-3", projects, own)).toEqual({
+			task: prd.getTask("PRD-3")!,
+			project: "prd",
+		});
+	});
+
+	test("an unknown own-prefix id misses on the upper form with why task", () => {
+		const { own, projects } = setup();
+		expect(resolveResumeTarget("velv-999", projects, own)).toEqual({
+			why: "task",
+			id: "VELV-999",
+			project: "velv",
+		});
+	});
+
+	test("resumeWhenMissReason ends with a given tail, else the reply tail", () => {
+		const { own, projects } = setup();
+		const miss = resolveResumeTarget("velv-999", projects, own);
+		if ("task" in miss) throw new Error("velv-999 must miss");
+		// The settle and the route name the miss's own id: the last form tried.
+		expect(resumeWhenMissReason(miss.id, miss, "velv", TAIL)).toBe(
+			`report_outcome's resumeWhenDone names #VELV-999, which is not a card in this project. ${TAIL}`,
+		);
+		expect(resumeWhenMissReason(miss.id, miss, "velv")).toBe(
+			"report_outcome's resumeWhenDone names #VELV-999, which is not a card in this project. Reply to continue, or cancel the card.",
+		);
+		const nope = resolveResumeTarget("#nope-5", projects, own);
+		if ("task" in nope) throw new Error("#nope-5 must miss");
+		expect(resumeWhenMissReason(nope.id, nope, "velv", TAIL)).toBe(
+			`report_outcome's resumeWhenDone names #NOPE-5, but no project NOPE exists on the board. ${TAIL}`,
+		);
+	});
+
+	test("givenResumeField trims and treats a blank field as absent", () => {
+		expect(givenResumeField(undefined)).toBeUndefined();
+		expect(givenResumeField("")).toBeUndefined();
+		expect(givenResumeField(" \t\n")).toBeUndefined();
+		expect(givenResumeField(" 2026-12-20 ")).toBe("2026-12-20");
+	});
+
+	test("resumeIdCandidates lists the exact form first, then the upper form", () => {
+		expect(resumeIdCandidates("#velv-414")).toEqual(["velv-414", "VELV-414"]);
+		expect(resumeIdCandidates(" VELV-414 ")).toEqual(["VELV-414"]);
+		expect(resumeIdCandidates("abcd1234")).toEqual(["abcd1234", "ABCD1234"]);
+		// A blank between the `#`s drops with them.
+		expect(resumeIdCandidates("# #velv-414")).toEqual(["velv-414", "VELV-414"]);
+	});
+
+	/** A PREFIX-n card id like the store's: an upper-case letter-and-digit handle of 1-8
+	 * characters, then n >= 1. */
+	const cardId = fc
+		.tuple(
+			fc.stringMatching(/^[A-Z0-9]{1,8}$/),
+			fc.integer({ min: 1, max: 1_000_000 }),
+		)
+		.map(([prefix, n]) => `${prefix}-${n}`);
+	const blanks = fc.constantFrom("", " ", "\t", "  ", "\u00a0");
+
+	test("property: a decorated own card id resolves to that card", () => {
+		fc.assert(
+			fc.property(
+				cardId.chain((id) =>
+					fc.record({
+						id: fc.constant(id),
+						cased: fc.mixedCase(fc.constant(id)),
+						hashes: fc.nat(3),
+						lead: blanks,
+						gap: blanks,
+						trail: blanks,
+					}),
+				),
+				({ id, cased, hashes, lead, gap, trail }) => {
+					const card = task({ id, title: "the target" });
+					const own = side("OWN", [card]);
+					const decorated = `${lead}${"#".repeat(hashes)}${gap}${cased}${trail}`;
+					expect(resolveResumeTarget(decorated, [own], own)).toEqual({
+						task: card,
+						project: "own",
+					});
+				},
+			),
+		);
+	});
+
+	test("property: resumeIdCandidates gives 1-2 forms, the first bare; givenResumeField is idempotent", () => {
+		const text = fc.oneof(
+			fc.string(),
+			fc.string({
+				unit: fc.constantFrom("#", " ", "\t", "\u00a0", "v", "V", "-", "4"),
+			}),
+		);
+		fc.assert(
+			fc.property(text, (s) => {
+				const c = resumeIdCandidates(s);
+				expect(c.length).toBeGreaterThanOrEqual(1);
+				expect(c.length).toBeLessThanOrEqual(2);
+				const first = c[0]!;
+				expect(first.startsWith("#")).toBe(false);
+				expect(first).toBe(first.trim());
+				if (c.length === 2) expect(c[1]).toBe(first.toUpperCase());
+				const given = givenResumeField(s);
+				expect(givenResumeField(given)).toBe(given);
+				if (given !== undefined) expect(given).toBe(given.trim());
+			}),
+			// A `#`, a blank, then another `#`: the first form must still drop them all.
+			{ examples: [["# #velv-414"]] },
+		);
 	});
 });
