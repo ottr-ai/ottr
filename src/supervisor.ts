@@ -1,7 +1,12 @@
 import { existsSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { DanglingLink } from "./boardHomeLinks.ts";
-import { readRegular, TASK_LOG_MAX_BYTES, writeBelow } from "./confine.ts";
+import {
+	readBoundedFile,
+	readRegular,
+	TASK_LOG_MAX_BYTES,
+	writeBelow,
+} from "./confine.ts";
 import { errmsg } from "./errmsg.ts";
 import { clean, hasCredentialShape } from "./forkAnalysis.ts";
 import { type GateSlotView, liveGateWaitRow } from "./gateSlot.ts";
@@ -4754,7 +4759,8 @@ export function createSupervisor(
 	/** OTTR-1475: scans the main checkout's rules files for integration git steps that
 	 * contradict the merge prompt and files one card per project. An open card with the
 	 * same head blocks a refile; a closed card blocks while the findings stay the same,
-	 * so a cancel holds until the file changes. A missing file is no finding. */
+	 * so a cancel holds until the file changes. A missing file is no finding; a symlink,
+	 * a non-regular file, or a file over RULES_FILE_MAX_BYTES is refused with a log line. */
 	async function mergeRulesPass(e: SupervisorEntry): Promise<void> {
 		const hits: MergeRuleHit[] = [];
 		for (const name of RULES_FILES) {
@@ -4762,7 +4768,9 @@ export function createSupervisor(
 			if (!existsSync(path)) continue;
 			let text: string;
 			try {
-				text = readRegular(path, RULES_FILE_MAX_BYTES).toString("utf8");
+				text = (await readBoundedFile(path, RULES_FILE_MAX_BYTES)).toString(
+					"utf8",
+				);
 			} catch (err) {
 				console.error(
 					`supervisor: project ${e.name}: rules scan cannot read ${name}: ${oneLine(errmsg(err))}`,

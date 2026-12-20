@@ -4,6 +4,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	rmSync,
+	symlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
@@ -3645,6 +3646,27 @@ describe("merge rules pass (OTTR-1475)", () => {
 		);
 		await tick(new Map([[e.name, e]]), fakeOps());
 		expect(await filed(store)).toEqual([]);
+	});
+
+	test("a symlinked rules file is refused with a log line, never read", async () => {
+		const { main, store, e } = await rulesProject("rules-link", "# ok\n");
+		const target = join(root, "rules-link", "real.md");
+		writeFileSync(target, OLD);
+		symlinkSync(target, join(main, "CLAUDE.md"));
+		const errors: string[] = [];
+		const orig = console.error;
+		console.error = (...a: unknown[]) => {
+			errors.push(a.map(String).join(" "));
+		};
+		try {
+			await tick(new Map([[e.name, e]]), fakeOps());
+		} finally {
+			console.error = orig;
+		}
+		expect(await filed(store)).toEqual([]);
+		expect(errors.join("\n")).toContain(
+			"rules scan cannot read CLAUDE.md: refusing",
+		);
 	});
 });
 
