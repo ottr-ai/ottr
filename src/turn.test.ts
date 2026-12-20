@@ -186,6 +186,7 @@ import {
 	fetchOriginBranch as realFetchOriginBranch,
 	fetchPrHead as realFetchPrHead,
 	integrationSha as realIntegrationSha,
+	mergeHoldMismatch as realMergeHoldMismatch,
 	prIntegrated as realPrIntegrated,
 	quarantineUntracked as realQuarantineUntracked,
 	rebaseTargetBranch as realRebaseTargetBranch,
@@ -9173,6 +9174,142 @@ describe("turn ci watch pinning", () => {
 		expect(t.state).toBe("needs_you");
 		expect(t.needsReason).toBe(MERGE_HOLD_MISMATCH_REASON);
 		expect(t.holdHead).toBe("sha-stale-local");
+	});
+
+	describe("a rebase that changed no patch approves the hold (OTTR-1473)", () => {
+		// Fixtures use their own spawn, never git() under test.
+		const run = (cwd: string, ...args: string[]): string => {
+			const r = Bun.spawnSync(
+				["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args],
+				{ cwd, env: fixtureGitEnv(), stdout: "pipe", stderr: "pipe" },
+			);
+			if (r.exitCode !== 0)
+				throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+			return r.stdout.toString().trim();
+		};
+		const commit = (cwd: string, file: string, text: string, msg: string) => {
+			writeFileSync(join(cwd, file), text);
+			run(cwd, "add", ".");
+			run(cwd, "commit", "-qm", msg);
+		};
+		/** The approved branch edits line b of p.txt (c1), applies a change origin also
+		 * gets (c2, so the rebase drops it) and adds q.txt (c3). Origin then edits line d of
+		 * p.txt, inside c1's diff context: the tree diffs differ, every patch still applies. */
+		const rebasedRepo = () => {
+			const dir = mkdtempSync(join(tmpdir(), "turn-hold-rebase-"));
+			const bare = join(dir, "origin.git");
+			run(dir, "init", "-q", "--bare", "-b", "main", bare);
+			const main = join(dir, "main");
+			run(dir, "clone", "-q", bare, main);
+			writeFileSync(join(main, "p.txt"), "a\nb\nc\nd\ne\nf\n");
+			commit(main, "r.txt", "r\n", "base");
+			run(main, "push", "-q", "origin", "main");
+			const base = run(main, "rev-parse", "HEAD");
+			const wt = join(dir, "wt");
+			run(main, "worktree", "add", "-q", "-b", "ott/m", wt);
+			commit(wt, "p.txt", "a\nB\nc\nd\ne\nf\n", "c1");
+			commit(wt, "r.txt", "R\n", "c2");
+			commit(wt, "q.txt", "q\n", "c3");
+			const approvedHead = run(wt, "rev-parse", "HEAD");
+			commit(main, "p.txt", "a\nb\nc\nD\ne\nf\n", "M1");
+			commit(main, "r.txt", "R\n", "M2");
+			run(main, "push", "-q", "origin", "main");
+			// The merge turn's rebase onto the moved target.
+			run(wt, "rebase", "-q", "origin/main");
+			return { dir, bare, main, wt, base, approvedHead };
+		};
+		/** One merge settle of the held card whose push set is the worktree's HEAD, judged by
+		 * the real gate against the real repo. */
+		const settle = async (f: ReturnType<typeof rebasedRepo>) => {
+			const head = run(f.wt, "rev-parse", "HEAD");
+			const pushes: string[] = [];
+			const { store, loop, task } = await mergeDoneSetup({
+				targetSha: async () => f.base,
+				integrationHead: async () => head,
+				mergeHoldLanded: async () => false,
+				mergeHoldMismatch: (
+					_m: string,
+					target: string,
+					_b: string,
+					approved: string,
+					_o: string | null = null,
+					proposed: string | null = null,
+				) =>
+					realMergeHoldMismatch(
+						f.main,
+						target,
+						f.base,
+						approved,
+						f.bare,
+						proposed,
+					),
+				resetBranchTo: async () => true,
+				serverMergePush: async () => {
+					pushes.push(head);
+					return { status: "pushed" as const, output: "" };
+				},
+			});
+			await store.setSettings({ originUrl: f.bare });
+			await store.updateTask(task.id, {
+				updateIds: ["x@1"],
+				updateMergeHead: f.approvedHead,
+			});
+			await loop.runTurn(store.name, task.id);
+			return {
+				t: (await store.getTask(task.id))!,
+				log: await logText(store, task.id),
+				pushes,
+			};
+		};
+
+		test("a rebase-only change approves by itself and logs the comparison", async () => {
+			const f = rebasedRepo();
+			try {
+				// The rebase dropped c2, which origin already holds.
+				expect(run(f.wt, "rev-list", "--count", "origin/main..HEAD")).toBe("2");
+				const { t, log, pushes } = await settle(f);
+				expect(t.needsReason).toBeNull();
+				expect(t.stage).toBe("done");
+				expect(pushes).toHaveLength(1);
+				const line = log
+					.split("\n")
+					.find((l) => l.startsWith("- merge hold approved by the board"));
+				expect(line).toBeDefined();
+				expect(line!.match(/= [0-9a-f]{10} [0-9a-f]{10}/g)).toHaveLength(2);
+				expect(line).toContain("dropped: empty against the new base");
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("a changed commit keeps the hold", async () => {
+			const f = rebasedRepo();
+			try {
+				writeFileSync(join(f.wt, "q.txt"), "q\nsmuggled\n");
+				run(f.wt, "commit", "-qa", "--amend", "--no-edit");
+				const { t, log, pushes } = await settle(f);
+				expect(t.state).toBe("needs_you");
+				expect(t.needsReason).toBe(MERGE_HOLD_MISMATCH_REASON);
+				expect(pushes).toEqual([]);
+				expect(log).not.toContain("merge hold approved by the board");
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("a new commit keeps the hold", async () => {
+			const f = rebasedRepo();
+			try {
+				commit(f.wt, "evil.txt", "x\n", "evil");
+				const { t, log, pushes } = await settle(f);
+				expect(t.state).toBe("needs_you");
+				expect(t.needsReason).toBe(MERGE_HOLD_MISMATCH_REASON);
+				expect(pushes).toEqual([]);
+				expect(log).not.toContain("merge hold approved by the board");
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
 	});
 
 	test("extra patches on the remote beyond the approved head still park a stale local main", async () => {

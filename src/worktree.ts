@@ -3296,6 +3296,9 @@ export async function mergeHoldMismatch(
 	mismatch: boolean;
 	pushDiff: string | null;
 	auditedTip: string | null;
+	/** Set when the tree effects differ but rebaseOnlyComparison approved the push set:
+	 * its per-commit lines for the card log (OTTR-1473). */
+	comparison?: string[];
 }> {
 	const failClosed = (pushDiff: string | null = null) => ({
 		mismatch: true,
@@ -3364,12 +3367,64 @@ export async function mergeHoldMismatch(
 			auditedTip,
 		};
 	}
-	const push = await effect(auditedTip, proposedHead ?? `refs/heads/${branch}`);
+	const pushHead = proposedHead ?? `refs/heads/${branch}`;
+	const push = await effect(auditedTip, pushHead);
 	if (push === null) return failClosed();
-	return {
-		mismatch: approved === null || push !== approved,
-		pushDiff: push,
-		auditedTip,
+	if (approved !== null && push === approved)
+		return { mismatch: false, pushDiff: push, auditedTip };
+	const comparison =
+		approved === null
+			? null
+			: await rebaseOnlyComparison(
+					mainPath,
+					base,
+					approvedHead,
+					auditedTip,
+					pushHead,
+				);
+	return comparison === null
+		? { mismatch: true, pushDiff: push, auditedTip }
+		: { mismatch: false, pushDiff: push, auditedTip, comparison };
+}
+
+/**
+ * OTTR-1473: a rebase onto a moved target changes the tree diff (context lines, blob ids)
+ * while every patch stays the same, so the tree-effect gate parks a hold the operator then
+ * approves by hand after `git range-diff`. This proves the same per commit, and exactly:
+ * each approved commit (base..approvedHead) is replayed onto the new base with a clean
+ * three-way merge against its own parent, as a rebase does. A replay that equals the next
+ * pushed commit's tree, on a parent that is the previous step, is "="; a replay that
+ * leaves the tree unchanged is a commit already on the new base, so the rebase dropped it.
+ * Every pushed commit (newBase..newHead) must be consumed in that order. Tree equality is
+ * stricter than patch-ids, which ignore whitespace, mode lines and binary content. A merge
+ * commit, a conflict, a changed or new commit, or git trouble returns null: the hold
+ * stays. merge-tree runs on a sealed stub, so a merge driver planted in the repo config
+ * (R5-1) never runs. Returns the comparison lines for the card log.
+ */
+async function rebaseOnlyComparison(
+	mainPath: string,
+	base: string,
+	approvedHead: string,
+	newBase: string,
+	newHead: string,
+): Promise<string[] | null> {
+	const chain = async (
+		from: string,
+		to: string,
+	): Promise<{ sha: string; parent: string }[] | null> => {
+		const r = await git(
+			["rev-list", "--reverse", "--parents", `${from}..${to}`],
+			mainPath,
+		);
+		if (r.code !== 0) return null;
+		const out: { sha: string; parent: string }[] = [];
+		for (const line of r.stdout.split("\n").filter(Boolean)) {
+			const [sha, parent, ...more] = line.split(" ");
+			if (sha === undefined || parent === undefined || more.length > 0)
+				return null;
+			out.push({ sha, parent });
+		}
+		return out;
 	};
 }
 

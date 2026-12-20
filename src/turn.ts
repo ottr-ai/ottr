@@ -11034,7 +11034,7 @@ export function createTurnLoop(
 			return;
 		}
 		for (const ah of approvedHeads) {
-			const { mismatch, pushDiff, auditedTip } = await ops
+			const { mismatch, pushDiff, auditedTip, comparison } = await ops
 				.mergeHoldMismatch(
 					st.e.path,
 					st.header.target,
@@ -11047,11 +11047,18 @@ export function createTurnLoop(
 					mismatch: true,
 					pushDiff: null,
 					auditedTip: null,
+					comparison: undefined,
 				}));
 			if (mismatch) {
 				await parkHeldMismatch(st, branch, head, pushDiff, auditedTip);
 				break;
 			}
+			// OTTR-1473: the rebase changed no approved patch, so the board approves the
+			// hold itself instead of parking it for a hand range-diff.
+			if (comparison !== undefined)
+				await st.log(
+					`- merge hold approved by the board: the rebase changed no patch of ${ah.slice(0, 10)} (${comparison.join("; ")})`,
+				);
 			st.holdTip = auditedTip;
 		}
 	}
