@@ -9,6 +9,9 @@ export interface PruneResult {
 	hashes: Map<string, string | null>;
 }
 
+export const ENV_ROOT_FILES: readonly string[];
+export const GUARD_MODULES: readonly string[];
+
 export function incrementalCache(
 	name: string,
 	configUrl: string | URL,

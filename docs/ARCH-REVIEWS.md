@@ -90,12 +90,17 @@ over the last release tag; a survivor without a reason is a finding. The
 Review button and an auto-started review keep the full suite
 (`bun run test:mutation`) with its break thresholds.
 
-The gate spawns every Stryker run with `--force`
-(scripts/mutation-delta.ts), so a release review never reuses a verdict: the
-differ cannot see changes outside the mutated and test files — fixtures,
-configs, dependencies, the Stryker version. The configs still run with
-incremental caches (`reports/stryker-incremental-<config>.json`), which git
-does not track. The board saves each project's caches in its server-only data
+The gate reuses the incremental cache of each config (OTTR-1487,
+scripts/mutation-delta.ts). The differ cannot see a change that alters a
+verdict without a source or test diff. So before the first Stryker run, the
+gate deletes every `reports/stryker-incremental*.json` file when the range
+touches one of these paths: `bun.lock`, `package.json`, `bunfig.toml`,
+`tsconfig.json`, a root `stryker*.config.mjs`, `scripts/stryker-base.mjs`,
+`scripts/stryker-load.mjs`, `scripts/stryker-cache-guard.mjs`, or a path with
+a `fixtures/` or `__fixtures__/` segment (docs/specs/mutation-delta.md). Each
+config keeps its incremental cache
+(`reports/stryker-incremental-<config>.json`), which git does not track. The
+board saves each project's caches in its server-only data
 dir (`<serverDir>/mutation-cache/`), seeds them into a review worktree before
 the turn starts, and copies the newer files back after the turn ends
 (docs/specs/mutation-cache.md). After a green Review button run, the server
@@ -105,8 +110,7 @@ reads a cache, the cache guard (`scripts/stryker-cache-guard.mjs`) removes the
 results that a change to a mutated file, to the import closure of a test file,
 or to the dependencies can make stale (docs/specs/mutation-cache.md "Cache
 guard"). So an ordinary
-run and the Review button's full suite reuse results; a release measures
-everything fresh.
+run, the Review button's full suite, and a release review reuse results.
 
 ## Merge hold
 

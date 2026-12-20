@@ -40,14 +40,49 @@ The [mutation preflight](mutation-preflight.md) checks resources and the lock be
   ```
   <repo>/node_modules/.bin/stryker run <wrapperConfig>
     --mutate <entry>,<entry>,...
-    --force
   ```
 
-  `--force` (Stryker CLI, stryker-cli.js:113) ignores the config's incremental cache, so a
-  release review always measures its ranges fresh: the differ cannot see changes outside the
-  mutated and test files (fixtures, configs, dependencies, the Stryker version). The run
-  rewrites that config's own incremental file with the ranges' results; the next full run of
-  the config measures everything else again.
+  The run uses the config's incremental cache (OTTR-1487; before it, every run had
+  `--force`). Stryker 10 reuses a cached verdict only under the proven rerun rules and the
+  cache guard (docs/specs/mutation-cache.md, "Rerun rules" and "Cache guard"), and it keeps
+  the cached mutants outside the `--mutate` ranges (`IncrementalDiffer`, "old mutants that
+  didn't run this time around aren't forgotten"). So a release review measures only the
+  new or changed mutants of its ranges.
+
+  Cache invalidation: the differ cannot see a change that alters verdicts without a source
+  or test diff. Before the first Stryker run, the gate lists the changed paths of the range
+  (`git diff --name-only -z --no-renames <mergeBase>..<head>`, deleted files included).
+  When one of them matches a rule below, the gate deletes every
+  `reports/stryker-incremental*.json` file (each config's cache and its guard sidecar), so
+  every config of this gate starts cold:
+
+  - a root file of the guard's environment hash (`ENV_ROOT_FILES` in
+    `scripts/stryker-cache-guard.mjs`): `bun.lock`, `package.json`, `bunfig.toml`,
+    `tsconfig.json`. The Stryker and runner versions change only through `package.json` and
+    `bun.lock`.
+  - a root `stryker*.config.mjs`.
+  - a shared Stryker module (`GUARD_MODULES`): `scripts/stryker-base.mjs`,
+    `scripts/stryker-load.mjs`, `scripts/stryker-cache-guard.mjs`.
+  - a test fixture: any path with a `fixtures/` or `__fixtures__/` directory segment. Tests
+    read these files through `fs`, so the guard's import closure does not see them.
+
+  The gate prints `mutation delta gate: <path> changed, removed <n> incremental cache
+  file(s)` to stderr, with the first matching path. A delete failure exits 2. A range with
+  no match keeps the caches. A range with no owned ranges starts no Stryker run and deletes
+  nothing.
+
+  Limit: the delete reaches only the worktree. The board cache (docs/specs/mutation-cache.md)
+  keeps the old copy of a config that this gate did not run, because the copy-back copies
+  only newer files. The guard's environment hash cold-starts that copy at its next run for
+  every rule above except the fixture rule. After a fixture change, the operator runs the
+  full review of the owning config with `--force` (the guard's residual limit).
+
+  Operator check: a work turn runs no Stryker (AGENTS.md), so the tests prove the rules with
+  a fake Stryker spawn. To check the real path, run `bun run test:mutation:delta <tag>` twice
+  on a review worktree: the second run logs Stryker's `Incremental report:` with reused
+  mutants and takes less time. Then, on a scratch branch, commit a change to a file under
+  `src/fixtures/` and run the gate again: it prints the removed line, and Stryker logs no
+  `Incremental report:`, because no cache is left.
 
   `--mutate` is a single-valued CLI option with a comma `list` splitter (stryker-cli.js), so
   repeated flags overwrite each other: the entries go into one comma-joined value. The JSON

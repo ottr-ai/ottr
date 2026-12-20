@@ -188,8 +188,8 @@ finds the line `seeded from the git snapshot` in the card log.
 
 - Git as the working store (rejected, see Problem).
 - A snapshot from a release review, a delta review, or a work turn.
-- Any change to the release delta gate's `--force`
-  (scripts/mutation-delta.ts): a release always measures fresh.
+- A `--force` run in the release delta gate. The delta gate now reuses the
+  cache (docs/specs/mutation-delta.md, section 1).
 - Cache eviction or pruning: the folder holds at most the configs' files
   (about 7 MB per area).
 - Sharing caches across projects: one folder per project, keyed by the
@@ -288,7 +288,11 @@ cache has a sidecar yet.
 - Data that a test reads at run time through `fs` (not through an import),
   scripts that a test starts by path, environment variables, and the clock
   are not in the import closure. After a change to such a file, run the
-  config with `--force`. The release delta gate always uses `--force`.
+  config with `--force`. The release delta gate deletes the caches when the
+  range touches a `fixtures/` or `__fixtures__/` folder
+  (docs/specs/mutation-delta.md). For the other run-time inputs (environment
+  variables, the clock, files outside a fixtures folder), the operator still
+  runs `--force`.
 - A change of the time- or order-dependent coverage only adds work.
 
 ### Operator check

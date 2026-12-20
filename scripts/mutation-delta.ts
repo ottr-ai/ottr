@@ -10,6 +10,7 @@ import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { ENV_ROOT_FILES, GUARD_MODULES } from "./stryker-cache-guard.mjs";
 
 /** One added-line hunk in the head tree; `end` is inclusive, Stryker range style. */
 export interface DeltaRange {
@@ -63,6 +64,8 @@ export interface DeltaDeps {
 	spawn: (cmd: string[], opts?: SpawnOpts) => SpawnResult;
 	loadConfigs: (repoRoot: string) => Promise<StrykerConfig[]>;
 	now: () => number;
+	/** The folder of the configs' incremental caches (`reports/` at the repo root). */
+	reportsDir: string;
 }
 
 export type ExitCode = 0 | 1 | 2;
@@ -247,11 +250,52 @@ function realSpawn(cmd: string[], opts?: SpawnOpts): SpawnResult {
 	};
 }
 
+const REPO_ROOT = resolve(import.meta.dir, "..");
+
 const realDeps: DeltaDeps = {
 	spawn: realSpawn,
 	loadConfigs,
 	now: () => Date.now(),
+	reportsDir: join(REPO_ROOT, "reports"),
 };
+
+const CACHE_FILE = /^stryker-incremental.*\.json$/;
+
+/**
+ * The first changed path that can change a verdict without a source or test diff, or
+ * null: the guard's environment root files, a root Stryker config, a shared Stryker
+ * module, or a test fixture (docs/specs/mutation-delta.md, "Cache invalidation").
+ */
+export function cacheBreaker(paths: string[]): string | null {
+	const modules = new Set(GUARD_MODULES.map((name) => `scripts/${name}`));
+	return (
+		paths.find((path) => {
+			const segments = path.split("/");
+			return (
+				ENV_ROOT_FILES.includes(path) ||
+				/^stryker[^/]*\.config\.mjs$/.test(path) ||
+				modules.has(path) ||
+				segments
+					.slice(0, -1)
+					.some((dir) => dir === "fixtures" || dir === "__fixtures__")
+			);
+		}) ?? null
+	);
+}
+
+/** Deletes every incremental cache and guard sidecar in `dir`; a missing dir holds none. */
+function clearCaches(dir: string): number {
+	let names: string[];
+	try {
+		names = readdirSync(dir);
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException).code === "ENOENT") return 0;
+		throw e;
+	}
+	const caches = names.filter((name) => CACHE_FILE.test(name));
+	for (const name of caches) rmSync(join(dir, name), { force: true });
+	return caches.length;
+}
 
 /** A wrapper config next to the real one, removed again after the run: the JSON report
  * path has no CLI form (commander registers no --jsonReporter flags), so each run extends
@@ -299,7 +343,7 @@ function gitRanges(
 	base: string,
 	head: string,
 	deps: DeltaDeps,
-): { mergeBase: string; diff: string } | { error: string } {
+): { diff: string; paths: string[] } | { error: string } {
 	const merged = deps.spawn(["git", "merge-base", base, head], {
 		cwd: repoRoot,
 	});
@@ -307,16 +351,24 @@ function gitRanges(
 		return {
 			error: `git merge-base ${base} ${head} failed: ${merged.stderr.trim()}`,
 		};
-	const mergeBase = merged.stdout.trim();
-	const diff = deps.spawn(
-		["git", "diff", "-U0", "--no-renames", `${mergeBase}..${head}`],
+	const range = `${merged.stdout.trim()}..${head}`;
+	const diff = deps.spawn(["git", "diff", "-U0", "--no-renames", range], {
+		cwd: repoRoot,
+	});
+	if (diff.exitCode !== 0)
+		return { error: `git diff ${range} failed: ${diff.stderr.trim()}` };
+	const names = deps.spawn(
+		["git", "diff", "--name-only", "-z", "--no-renames", range],
 		{ cwd: repoRoot },
 	);
-	if (diff.exitCode !== 0)
+	if (names.exitCode !== 0)
 		return {
-			error: `git diff ${mergeBase}..${head} failed: ${diff.stderr.trim()}`,
+			error: `git diff --name-only ${range} failed: ${names.stderr.trim()}`,
 		};
-	return { mergeBase, diff: diff.stdout };
+	return {
+		diff: diff.stdout,
+		paths: names.stdout.split("\0").filter((p) => p !== ""),
+	};
 }
 
 /** The repo's Stryker configs, or why the gate cannot load them. */
@@ -351,9 +403,9 @@ function runConfig(
 	// The CLI's --mutate is a comma list (stryker-cli.js): a repeated flag overwrites.
 	// The JSON report path has no CLI form (commander registers no --jsonReporter
 	// flags), so each run extends the real config with the json reporter through a
-	// wrapper config next to it, removed again after the run. --force keeps a release
-	// review honest: the incremental differ cannot see fixture, config, dependency or
-	// Stryker-version changes, so a release never reuses a cached verdict.
+	// wrapper config next to it, removed again after the run. No --force: the run
+	// reuses the config's incremental cache, and main deletes the caches first when
+	// the range touches an input the differ cannot see (cacheBreaker).
 	const wrapper = writeWrapperConfig(repoRoot, config, reportPath);
 	let run: SpawnResult;
 	try {
@@ -364,7 +416,6 @@ function runConfig(
 				wrapper,
 				"--mutate",
 				ranges.map((r) => `${r.file}:${r.start}-${r.end}`).join(","),
-				"--force",
 			],
 			{ cwd: repoRoot, stdio: "inherit" },
 		);
@@ -389,7 +440,7 @@ export async function main(
 		console.error("usage: bun run test:mutation:delta <base> [head]");
 		return 2;
 	}
-	const repoRoot = resolve(import.meta.dir, "..");
+	const repoRoot = REPO_ROOT;
 	const started = deps.now();
 
 	const git = gitRanges(repoRoot, args.base, args.head, deps);
@@ -408,6 +459,21 @@ export async function main(
 	if (groups.length === 0) {
 		console.log("no ranges: no changed file is mutated by a Stryker config");
 		return 0;
+	}
+
+	const breaker = cacheBreaker(git.paths);
+	if (breaker !== null) {
+		try {
+			const removed = clearCaches(deps.reportsDir);
+			console.error(
+				`mutation delta gate: ${breaker} changed, removed ${removed} incremental cache file(s)`,
+			);
+		} catch (e) {
+			console.error(
+				`mutation delta gate: cannot remove incremental caches: ${e instanceof Error ? e.message : String(e)}`,
+			);
+			return 2;
+		}
 	}
 
 	const survivors: Survivor[] = [];

@@ -34,6 +34,20 @@ const SUFFIXES = [
 const SPECIFIER =
 	/(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)(["'])(\.\.?\/[^"'\r\n]*)\1/g;
 
+/** Root files whose bytes go into the environment hash. */
+export const ENV_ROOT_FILES = [
+	"bun.lock",
+	"package.json",
+	"bunfig.toml",
+	"tsconfig.json",
+];
+/** The shared Stryker modules in scripts/ whose bytes go into the environment hash. */
+export const GUARD_MODULES = [
+	"stryker-base.mjs",
+	"stryker-load.mjs",
+	"stryker-cache-guard.mjs",
+];
+
 /**
  * The incremental options of one config. On a Stryker run, the guard prunes the cache
  * first and writes the sidecar again at exit, so test files that the run found first
@@ -116,20 +130,11 @@ function bunVersion() {
 export function envFingerprint(root, configFile) {
 	/** @type {[string, Buffer][]} */
 	const inputs = [];
-	for (const name of [
-		"bun.lock",
-		"package.json",
-		"bunfig.toml",
-		"tsconfig.json",
-	]) {
+	for (const name of ENV_ROOT_FILES) {
 		inputs.push([`root:${name}`, readOrMissing(resolve(root, name))]);
 	}
 	inputs.push(["config", readOrMissing(resolve(root, configFile))]);
-	for (const name of [
-		"stryker-base.mjs",
-		"stryker-load.mjs",
-		"stryker-cache-guard.mjs",
-	]) {
+	for (const name of GUARD_MODULES) {
 		const abs = fileURLToPath(new URL(`./${name}`, import.meta.url));
 		inputs.push([`guard:${name}`, readOrMissing(abs)]);
 	}

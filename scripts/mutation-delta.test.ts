@@ -17,6 +17,7 @@ import fc from "../src/test/properties.ts";
 import { gitExe } from "../src/worktree.ts";
 import {
 	addedRanges,
+	cacheBreaker,
 	configsFor,
 	type DeltaDeps,
 	type DeltaRange,
@@ -107,6 +108,29 @@ function docsHead(dir: string): void {
 const codeRepo = repo(codeHead);
 const docsOnly = repo(docsHead);
 
+/** A head that edits src/foo.ts plus `extra`, a path that may break the caches. */
+function codeRepoWith(extra: string) {
+	return repo((dir) => {
+		codeHead(dir);
+		mkdirSync(join(dir, extra, ".."), { recursive: true });
+		writeFileSync(join(dir, extra), "changed\n");
+	});
+}
+
+/** The two cache files of one config, as the cache guard names them. */
+const CACHES = [
+	"stryker-incremental-stryker.fixturewide.json",
+	"stryker-incremental-stryker.fixturewide.guard.json",
+];
+
+/** A fresh reports dir holding both cache files and one unrelated file. */
+function seededReports(): string {
+	const dir = mkdtempSync(join(root, "reports-"));
+	for (const name of [...CACHES, "mutation.json"])
+		writeFileSync(join(dir, name), "{}");
+	return dir;
+}
+
 const wide: StrykerConfig = {
 	path: "/cfg/stryker.fixturewide.config.mjs",
 	name: "stryker.fixturewide",
@@ -152,6 +176,7 @@ function fakeDeps(
 	configs: StrykerConfig[],
 	onStryker: (cmd: string[]) => SpawnResult,
 	clock: number[] = [1000, 7500],
+	reportsDir: string = mkdtempSync(join(root, "reports-")),
 ): { deps: DeltaDeps; stryker: StrykerCall[] } {
 	const stryker: StrykerCall[] = [];
 	let tick = 0;
@@ -178,6 +203,7 @@ function fakeDeps(
 			},
 			loadConfigs: async () => configs,
 			now: () => clock[Math.min(tick++, clock.length - 1)] ?? 0,
+			reportsDir,
 		},
 	};
 }
@@ -336,6 +362,65 @@ describe("addedRanges", () => {
 					expect(r.end).toBeGreaterThanOrEqual(r.start);
 				}
 			}),
+		);
+	});
+});
+
+describe("cacheBreaker", () => {
+	test("names the inputs the differ cannot see", () => {
+		for (const path of [
+			"bun.lock",
+			"package.json",
+			"bunfig.toml",
+			"tsconfig.json",
+			"stryker.config.mjs",
+			"stryker.turn.config.mjs",
+			"scripts/stryker-base.mjs",
+			"scripts/stryker-load.mjs",
+			"scripts/stryker-cache-guard.mjs",
+			"src/fixtures/trending/all.html",
+			"src/fixtures/eval-bridge-stream.jsonl",
+			"test/__fixtures__/a.json",
+		])
+			expect(cacheBreaker(["src/foo.ts", path])).toBe(path);
+		for (const path of [
+			"src/foo.ts",
+			"src/foo.test.ts",
+			"docs/specs/mutation-delta.md",
+			"src/bun.lock",
+			"web/package.json",
+			"scripts/stryker.turn.config.mjs",
+			"stryker.config.mjs.bak",
+			"scripts/stryker-areas.ts",
+			"src/fixtures",
+			"src/fixturesX/a.html",
+			"scripts/readme-screenshot.fixture.ts",
+		])
+			expect(cacheBreaker([path])).toBeNull();
+	});
+
+	test("returns the first breaker of any path list", () => {
+		const quiet = fc
+			.array(fc.stringMatching(/^[a-z]{1,8}$/), { minLength: 1, maxLength: 4 })
+			.filter((segments) => !segments.includes("fixtures"))
+			.map((segments) => `src/${segments.join("/")}.ts`);
+		const breaker = fc.oneof(
+			fc.constantFrom("bun.lock", "package.json", "scripts/stryker-load.mjs"),
+			fc.stringMatching(/^[a-z]{1,8}$/).map((n) => `stryker.${n}.config.mjs`),
+			fc
+				.array(fc.stringMatching(/^[a-z]{1,8}$/), { maxLength: 3 })
+				.map((dirs) => [...dirs, "fixtures", "x.json"].join("/")),
+		);
+		fc.assert(
+			fc.property(
+				fc.array(quiet, { maxLength: 6 }),
+				fc.array(fc.oneof(quiet, breaker), { maxLength: 6 }),
+				breaker,
+				(before, after, first) => {
+					expect(cacheBreaker(before)).toBeNull();
+					expect(cacheBreaker([...before, first, ...after])).toBe(first);
+				},
+			),
 		);
 	});
 });
@@ -513,7 +598,6 @@ describe("main", () => {
 					wrapper,
 					"--mutate",
 					"src/foo.ts:3-5,src/new.ts:1-2",
-					"--force",
 				],
 				opts: { cwd: repoRoot, stdio: "inherit" },
 			},
@@ -600,6 +684,155 @@ describe("main", () => {
 		expect(out).toEqual([
 			"mutation delta gate: passed (1 mutants tested in changed lines, 0 survivors)",
 		]);
+	});
+
+	test("a range with only source edits runs with the caches", async () => {
+		const reports = seededReports();
+		const seen: boolean[] = [];
+		const { deps, stryker } = fakeDeps(
+			codeRepo.dir,
+			[wide],
+			(cmd) => {
+				seen.push(...CACHES.map((n) => existsSync(join(reports, n))));
+				return writeReport(cmd, { files: {} });
+			},
+			undefined,
+			reports,
+		);
+		const { code, err } = await captured(() =>
+			main([codeRepo.base, codeRepo.head], deps),
+		);
+		expect(code).toBe(0);
+		expect(seen).toEqual([true, true]);
+		expect(stryker[0]?.cmd).not.toContain("--force");
+		expect(err).toEqual(["mutation delta gate: 1 config(s) in 7s"]);
+		for (const name of [...CACHES, "mutation.json"])
+			expect(existsSync(join(reports, name))).toBe(true);
+	});
+
+	test.each([
+		"bun.lock",
+		"package.json",
+		"stryker.fixturewide.config.mjs",
+		"scripts/stryker-base.mjs",
+		"src/fixtures/trending/all.html",
+	])("a range that touches %s deletes the caches first", async (extra) => {
+		const fixture = codeRepoWith(extra);
+		const reports = seededReports();
+		const seen: boolean[] = [];
+		const { deps, stryker } = fakeDeps(
+			fixture.dir,
+			[wide],
+			(cmd) => {
+				seen.push(...CACHES.map((n) => existsSync(join(reports, n))));
+				return writeReport(cmd, { files: {} });
+			},
+			undefined,
+			reports,
+		);
+		const { code, err } = await captured(() =>
+			main([fixture.base, fixture.head], deps),
+		);
+		expect(code).toBe(0);
+		expect(stryker).toHaveLength(1);
+		expect(seen).toEqual([false, false]);
+		expect(err[0]).toBe(
+			`mutation delta gate: ${extra} changed, removed 2 incremental cache file(s)`,
+		);
+		expect(existsSync(join(reports, "mutation.json"))).toBe(true);
+	});
+
+	test("a deleted lockfile also deletes the caches", async () => {
+		const fixture = repo((dir) => {
+			codeHead(dir);
+			writeFileSync(join(dir, "bun.lock"), "lock\n");
+		});
+		must(fixture.dir, "rm", "-q", "bun.lock");
+		writeFileSync(join(fixture.dir, "src", "new.ts"), "export const c = 3;\n");
+		must(fixture.dir, "add", "src/new.ts");
+		must(fixture.dir, "commit", "-q", "-m", "drop lock");
+		const head = must(fixture.dir, "rev-parse", "HEAD");
+		const reports = seededReports();
+		const { deps } = fakeDeps(
+			fixture.dir,
+			[wide],
+			(cmd) => writeReport(cmd, { files: {} }),
+			undefined,
+			reports,
+		);
+		// The range holds only the delete: --no-renames still lists the removed path.
+		const { code, err } = await captured(() =>
+			main([fixture.head, head], deps),
+		);
+		expect(code).toBe(0);
+		expect(err[0]).toBe(
+			"mutation delta gate: bun.lock changed, removed 2 incremental cache file(s)",
+		);
+		for (const name of CACHES)
+			expect(existsSync(join(reports, name))).toBe(false);
+	});
+
+	test("a breaker without owned ranges deletes nothing", async () => {
+		const fixture = repo((dir) => writeFileSync(join(dir, "bun.lock"), "x\n"));
+		const reports = seededReports();
+		const { deps, stryker } = fakeDeps(
+			fixture.dir,
+			[wide],
+			() => {
+				throw new Error("must not run Stryker");
+			},
+			undefined,
+			reports,
+		);
+		const { code } = await captured(() =>
+			main([fixture.base, fixture.head], deps),
+		);
+		expect(code).toBe(0);
+		expect(stryker).toHaveLength(0);
+		for (const name of CACHES)
+			expect(existsSync(join(reports, name))).toBe(true);
+	});
+
+	test("a breaker with no reports dir removes nothing and runs", async () => {
+		const fixture = codeRepoWith("bun.lock");
+		const { deps, stryker } = fakeDeps(
+			fixture.dir,
+			[wide],
+			(cmd) => writeReport(cmd, { files: {} }),
+			undefined,
+			join(root, "no-reports-dir"),
+		);
+		const { code, err } = await captured(() =>
+			main([fixture.base, fixture.head], deps),
+		);
+		expect(code).toBe(0);
+		expect(stryker).toHaveLength(1);
+		expect(err[0]).toBe(
+			"mutation delta gate: bun.lock changed, removed 0 incremental cache file(s)",
+		);
+	});
+
+	test("exits 2 before Stryker when the caches cannot be removed", async () => {
+		const fixture = codeRepoWith("bun.lock");
+		const notADir = join(root, "reports-file");
+		writeFileSync(notADir, "");
+		const { deps, stryker } = fakeDeps(
+			fixture.dir,
+			[wide],
+			() => {
+				throw new Error("must not run Stryker");
+			},
+			undefined,
+			notADir,
+		);
+		const { code, err } = await captured(() =>
+			main([fixture.base, fixture.head], deps),
+		);
+		expect(code).toBe(2);
+		expect(err[0]).toContain(
+			"mutation delta gate: cannot remove incremental caches:",
+		);
+		expect(stryker).toHaveLength(0);
 	});
 
 	test("runs nothing for docs and test files only", async () => {
@@ -703,6 +936,7 @@ describe("main", () => {
 				throw new Error("must not load");
 			},
 			now: () => 0,
+			reportsDir: seededReports(),
 		};
 		expect(await captured(() => main([], never))).toMatchObject({ code: 2 });
 		expect(await captured(() => main(["a", "b", "c"], never))).toMatchObject({

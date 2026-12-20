@@ -107,7 +107,8 @@ export function makeBaseConfig(cap) {
 		// its killing or covering tests did not change. That keeps stale verdicts after an edit
 		// beside a mutant, in an imported module, in test-file code outside a test, or in the
 		// dependencies, so the guard prunes the cache by file and by test import closure before
-		// Stryker reads it. Release reviews still run --force (docs/ARCH-REVIEWS.md "Delta gate").
+		// Stryker reads it. The release delta gate reuses this cache and deletes it when the range
+		// touches a run-time input (docs/specs/mutation-delta.md, OTTR-1487).
 		// The board's git snapshot of these caches (docs/specs/mutation-cache.md, OTTR-1488):
 		// MBs of JSON the sandbox never needs.
 		ignorePatterns: ["/.mutation-cache"],
