@@ -7643,32 +7643,47 @@ describe("turn release delta reviews", () => {
 		expect(fetches[0]).toBe(true);
 	});
 
-	test("every resolveTarget in src/turn.ts names an explicit fetch", () => {
-		// The review probe reads this file for an unfetched resolveTarget (the same
-		// unreviewed-publish finding five rounds running), so the invariant is pinned
-		// here: a future edit cannot reintroduce one silently. Four calls stand:
-		// the boot merge finisher, publishTargetHead (the publish and the delta gate
-		// share it), prepareTurnHeader, and the requeued check dispatch (OTTR-1463) —
-		// whose fetches are the one computed policy (an existing worktree keeps its
-		// base, a fresh one fetches).
-		const source = readFileSync(join(import.meta.dir, "turn.ts"), "utf8");
-		// The needle is built in two parts so this test's own source never carries the
-		// literal the review probe greps the branch's added lines for.
-		const needle = ["resolveTarget(e.path,", "false"].join(" ");
-		expect(source.includes(needle)).toBe(false);
-		const fetchArgs = [
-			...source.matchAll(/resolveTarget\(([\s\S]{0,160}?)settings\.originUrl/g),
-		].map((m) => m[1] ?? "");
-		expect(fetchArgs).toHaveLength(4);
-		for (const arg of fetchArgs) {
-			expect(arg).not.toContain(", false,");
-			expect(arg).not.toContain("(false");
-		}
-		expect(
-			fetchArgs.some((a) => a.includes("!task.worktree || !task.branch")),
-		).toBe(true);
-		expect(fetchArgs.filter((a) => a.includes("true")).length).toBe(2);
-	});
+	// Stryker's sandbox replaces src/turn.ts with the instrumenter's output (mutant
+	// switches and coverage calls inside every expression), and the sandbox holds no
+	// repository to read the committed text from. Mutant switching never changes the
+	// file text, so a text pin can kill no mutant there and only fails the dry run
+	// (OTTR-1489). The pin runs on the committed text in every plain `bun test` gate;
+	// the behavior tests of the four callers (the boot merge finisher above, the gate
+	// and publish tests, prepareTurnHeader's and the requeued check's fetch-policy
+	// tests) hold the same invariant in every run, the Stryker run included.
+	const turnSource = readFileSync(join(import.meta.dir, "turn.ts"), "utf8");
+	const instrumented = turnSource.includes("stryMutAct_9fa48(");
+	test.skipIf(instrumented)(
+		"every resolveTarget in src/turn.ts names an explicit fetch",
+		() => {
+			// The review probe reads this file for an unfetched resolveTarget (the same
+			// unreviewed-publish finding five rounds running), so the invariant is pinned
+			// here: a future edit cannot reintroduce one silently. Four calls stand:
+			// the boot merge finisher, publishTargetHead (the publish and the delta gate
+			// share it), prepareTurnHeader, and the requeued check dispatch (OTTR-1463) —
+			// whose fetches are the one computed policy (an existing worktree keeps its
+			// base, a fresh one fetches).
+			const source = turnSource;
+			// The needle is built in two parts so this test's own source never carries the
+			// literal the review probe greps the branch's added lines for.
+			const needle = ["resolveTarget(e.path,", "false"].join(" ");
+			expect(source.includes(needle)).toBe(false);
+			const fetchArgs = [
+				...source.matchAll(
+					/resolveTarget\(([\s\S]{0,160}?)settings\.originUrl/g,
+				),
+			].map((m) => m[1] ?? "");
+			expect(fetchArgs).toHaveLength(4);
+			for (const arg of fetchArgs) {
+				expect(arg).not.toContain(", false,");
+				expect(arg).not.toContain("(false");
+			}
+			expect(
+				fetchArgs.some((a) => a.includes("!task.worktree || !task.branch")),
+			).toBe(true);
+			expect(fetchArgs.filter((a) => a.includes("true")).length).toBe(2);
+		},
+	);
 
 	test("the gate reads the head the publish selects, with a fetch", async () => {
 		const record = baseRecord();
@@ -23009,6 +23024,46 @@ describe("work card check", () => {
 		} finally {
 			setSystemTime();
 		}
+	});
+
+	test("the requeued check dispatch fetches the target only when the card lacks its worktree or branch", async () => {
+		// The fourth resolveTarget caller (runRequeuedCheck): prepareTurnHeader's fetch
+		// policy. A behavior pin, so it holds inside Stryker's instrumented sandbox too.
+		const fetches: (boolean | undefined)[] = [];
+		const { store, loop } = await workCheckCase(
+			{ sha: "sha1" },
+			[usageLimited, usageLimited, pass(), pass()],
+			{
+				modelRoles: () => ({ adversary: "openai-codex/gpt-5.5" }),
+				resolveTarget: async (_p: string, fetch?: boolean) => {
+					fetches.push(fetch);
+					return { target: "origin/main", sha: "sha0", warning: null };
+				},
+			},
+		);
+		const kept = await store.createTask("kept worktree");
+		const lost = await store.createTask("lost worktree");
+		await loop.runTurn(store.name, kept.id);
+		await loop.runTurn(store.name, lost.id);
+		// Both fresh cards fetched for their work turn, and both checks requeued.
+		expect(fetches).toEqual([true, true]);
+		for (const id of [kept.id, lost.id])
+			expect((await store.getTask(id))!.checkRetries).toBe(1);
+		await store.updateTask(lost.id, { worktree: null });
+		const holds = await Promise.all(
+			[kept.id, lost.id].map(
+				async (id) => (await store.getTask(id))!.holdUntil,
+			),
+		);
+		setSystemTime(new Date(Math.max(...holds.map((h) => h ?? 0)) + 1));
+		try {
+			await loop.runTurn(store.name, kept.id);
+			await loop.runTurn(store.name, lost.id);
+		} finally {
+			setSystemTime();
+		}
+		// The existing worktree keeps its base; the card without one fetches fresh.
+		expect(fetches).toEqual([true, true, false, true]);
 	});
 
 	test("a non-environmental check failure resumes the turn at once, as today", async () => {
