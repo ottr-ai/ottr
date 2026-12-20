@@ -19253,6 +19253,17 @@ export async function createApp(deps: AppDeps) {
 		checkServiceQuotas,
 		alateProvisionTick: () =>
 			backgroundTick("alate provision", alateProvisionTick),
+		// OTTR-1476: the host-fault pass's Alate reach (the shared /health probe); null
+		// while no Alate URL is set.
+		alateReach: async (): Promise<{
+			url: string;
+			error: string | null;
+		} | null> => {
+			const url = alate.url;
+			if (url === null) return null;
+			const h = await probeAlateHealth();
+			return { url, error: h.ok ? null : h.error };
+		},
 		idleReviewTick: () => backgroundTick("idle review", idleReviewTick),
 		trendingTick: () =>
 			backgroundTick("trending scan", () => trendingScanner.tick()),

@@ -238,6 +238,18 @@ The server adds checks of its own host to the same tick:
   follow links into directories. It stops after 20,000 entries and then
   reports the cap as a finding. Notice only (gate assumption below): the
   notice names the link and its target, because the safe target is unknown.
+- Alate reach (OTTR-1476): when an Alate URL is set, the tick runs the shared
+  `/health` probe. A failure is the `alate-unreachable` condition finding. When
+  the name does not resolve (`ENOTFOUND`, `EAI_AGAIN`), the server is not on
+  the Docker network of the alate service. The finding then names that network
+  (env `ALATE_NETWORK`) and the `docker network connect` command. The server
+  has no Docker socket, so it cannot reconnect itself.
+- Shared store modes (OTTR-1476): on a board with workers, the tick records
+  the modes of `~/.omp/agent` (needs 1777) and `~/.omp/agent/agent.db` (needs
+  666). Each change between two ticks is a `store-mode` finding with the old
+  mode, the new mode, and the window between the two ticks. A drift finding
+  stays for 24 hours. The check only records: the operator repair keeps
+  running, and a repair here would hide the evidence of the cause.
 
 ### Supervisor pass and notices
 
@@ -250,7 +262,7 @@ Each result becomes zero or more findings:
 interface HostFault {
 	key: string; // stable identity of the finding
 	host: string; // worker hostname, or "server"
-	kind: "tmp" | "leftovers" | "stuck-sync" | "devnull" | "dangling-link" | "limits-off" | "check-failed";
+	kind: "tmp" | "leftovers" | "stuck-sync" | "devnull" | "dangling-link" | "layer-integrity" | "limits-off" | "alate-unreachable" | "store-mode" | "check-failed";
 	text: string; // one line: the fault, its cause, and the repair or the operator action
 	repaired: boolean;
 	at: number; // first seen

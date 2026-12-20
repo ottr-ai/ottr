@@ -1863,6 +1863,8 @@ export interface HostFault {
 		| "dangling-link"
 		| "layer-integrity"
 		| "limits-off"
+		| "alate-unreachable"
+		| "store-mode"
 		| "check-failed";
 	/** One line: the fault, its cause, and the repair or the operator action. */
 	text: string;

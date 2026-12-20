@@ -23,9 +23,11 @@ import {
 	type CollectHostFaultsOpts,
 	checkLayerIntegrity,
 	collectHostFaults,
+	createStoreModeWatch,
 	fetchHostFaults,
 	type HostFaultReport,
 	isHostFaultReport,
+	STORE_DRIFT_KEEP_MS,
 	STUCK_SYNC_MS,
 	stuckSyncProcesses,
 } from "./hostFaults.ts";
@@ -832,5 +834,72 @@ describe("live layer integrity", () => {
 		expect(report.layers).toEqual([
 			{ home, layer, faults: [], capped: false, recordError: null },
 		]);
+	});
+});
+
+// OTTR-1476: the shared store modes, recorded each tick; a change is a drift.
+describe("store mode watch", () => {
+	const fixture = () => {
+		const dir = join(tempDir("hf-store-"), "agent");
+		mkdirSync(dir);
+		const db = join(dir, "agent.db");
+		writeFileSync(db, "");
+		chmodSync(dir, 0o1777);
+		chmodSync(db, 0o666);
+		const watch = createStoreModeWatch([
+			{ path: dir, want: 0o1777 },
+			{ path: db, want: 0o666 },
+		]);
+		return { dir, db, watch };
+	};
+
+	test("the first record and unchanged modes are no drift", () => {
+		const { watch } = fixture();
+		expect(watch.check(1_000)).toEqual([]);
+		expect(watch.check(61_000)).toEqual([]);
+	});
+
+	test("a mode change is a drift with the old and new mode and its window", () => {
+		const { dir, db, watch } = fixture();
+		watch.check(1_000);
+		chmodSync(dir, 0o700);
+		chmodSync(db, 0o600);
+		expect(watch.check(61_000)).toEqual([
+			{
+				path: dir,
+				from: 0o1777,
+				to: 0o700,
+				want: 0o1777,
+				since: 1_000,
+				at: 61_000,
+			},
+			{
+				path: db,
+				from: 0o666,
+				to: 0o600,
+				want: 0o666,
+				since: 1_000,
+				at: 61_000,
+			},
+		]);
+		// The repair back is its own drift; the first one stays recorded.
+		chmodSync(dir, 0o1777);
+		const later = watch.check(121_000);
+		expect(later.map((d) => [d.path, d.from, d.to, d.at])).toEqual([
+			[dir, 0o1777, 0o700, 61_000],
+			[db, 0o666, 0o600, 61_000],
+			[dir, 0o700, 0o1777, 121_000],
+		]);
+	});
+
+	test("a removed entry is a drift to null, and drifts expire after the keep time", () => {
+		const { db, watch } = fixture();
+		watch.check(1_000);
+		rmSync(db);
+		expect(watch.check(2_000)).toEqual([
+			{ path: db, from: 0o666, to: null, want: 0o666, since: 1_000, at: 2_000 },
+		]);
+		expect(watch.check(2_000 + STORE_DRIFT_KEEP_MS - 1)).toHaveLength(1);
+		expect(watch.check(2_000 + STORE_DRIFT_KEEP_MS)).toEqual([]);
 	});
 });

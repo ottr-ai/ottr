@@ -303,6 +303,9 @@ services:
       COMPOSE_PROFILES: ${COMPOSE_PROFILES:-}
       ALATE_URL: ${ALATE_URL:-}
       ALATE_API_KEY: ${ALATE_API_KEY:-}
+      # The Docker network of an external alate service (for example ottr_alate-internal):
+      # the alate-unreachable host fault names it in its reconnect command.
+      ALATE_NETWORK: ${ALATE_NETWORK:-}
       # Provider keys pass through from the host env. Extend this list for
       # other providers (e.g. OPENROUTER_API_KEY, ZAI_API_KEY).
       ANTHROPIC_API_KEY:

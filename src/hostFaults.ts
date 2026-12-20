@@ -405,6 +405,71 @@ export function checkLayerIntegrity(
 	return out;
 }
 
+/** OTTR-1476: the server's reach of the Alate service; error is null when /health answered ok. */
+export interface AlateReach {
+	url: string;
+	error: string | null;
+	/** The Docker network of the alate service (env ALATE_NETWORK), else null. */
+	network: string | null;
+}
+
+/** OTTR-1476: one change of a shared store entry's mode between two ticks. */
+export interface StoreModeDrift {
+	path: string;
+	/** Permission bits (& 0o7777); null when the entry is absent or unreadable. */
+	from: number | null;
+	to: number | null;
+	/** The mode the interim shared store needs. */
+	want: number;
+	/** The tick that last saw `from`, and the tick that saw `to`; epoch ms. */
+	since: number;
+	at: number;
+}
+
+export const STORE_DRIFT_KEEP_MS = 24 * 60 * 60_000;
+const STORE_DRIFT_CAP = 50;
+
+function modeOf(path: string): number | null {
+	try {
+		return lstatSync(path).mode & 0o7777;
+	} catch {
+		return null;
+	}
+}
+
+/** OTTR-1476: records the modes of `entries` at each check and returns every drift
+ * of the last STORE_DRIFT_KEEP_MS (at most STORE_DRIFT_CAP, newest kept). Reports
+ * only: the interim modes have an operator repair, and a repair here would hide
+ * the evidence of what resets them. */
+export function createStoreModeWatch(
+	entries: { path: string; want: number }[],
+): { check(now: number): StoreModeDrift[] } {
+	const last = new Map<string, { mode: number | null; at: number }>();
+	let drifts: StoreModeDrift[] = [];
+	return {
+		check(now) {
+			for (const { path, want } of entries) {
+				const mode = modeOf(path);
+				const prev = last.get(path);
+				if (prev !== undefined && prev.mode !== mode)
+					drifts.push({
+						path,
+						from: prev.mode,
+						to: mode,
+						want,
+						since: prev.at,
+						at: now,
+					});
+				last.set(path, { mode, at: now });
+			}
+			drifts = drifts
+				.filter((d) => now - d.at < STORE_DRIFT_KEEP_MS)
+				.slice(-STORE_DRIFT_CAP);
+			return [...drifts];
+		},
+	};
+}
+
 /** Runs every host-fault check and its safe repair once. */
 export async function collectHostFaults(
 	opts: CollectHostFaultsOpts,

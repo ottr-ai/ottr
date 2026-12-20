@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { alateHealth } from "./alate.ts";
 import {
 	GATE_WAIT_BOUND_MS,
 	type GateSlotQueueRow,
@@ -59,6 +60,7 @@ import {
 	prFeedbackPrompt,
 	prFeedbackReason,
 	REPAIR_NOTICE_MS,
+	type ServerHostChecks,
 	type SupervisorEntry,
 	type SupervisorOps,
 	scratchShotsTend,
@@ -4010,6 +4012,127 @@ describe("host-fault pass", () => {
 		expect(found[0]?.text).toContain(
 			'docs/WORKERS.md, "Seed the board config"',
 		);
+	});
+
+	// OTTR-1476: the server's Alate reach and the shared store modes.
+	const serverChecks = (
+		p: Partial<ServerHostChecks> = {},
+	): ServerHostChecks => ({
+		devNull: { broken: false, repaired: false, notice: null },
+		stuckSync: [],
+		dangling: { links: [], capped: false },
+		layers: [],
+		...p,
+	});
+
+	test("an unresolvable Alate names the missing network and the reconnect", async () => {
+		const ops = fakeOps({
+			serverHostChecks: () =>
+				serverChecks({
+					alate: {
+						url: "http://alate:4570",
+						error: "cannot reach alate server: getaddrinfo ENOTFOUND alate",
+						network: "ottr_alate-internal",
+					},
+				}),
+		});
+		const sv = createSupervisor(new Map(), ops);
+		await notices(() => sv.tick());
+		const found = sv.hostFaults();
+		expect(found.map((f) => [f.key, f.host, f.kind, f.repaired])).toEqual([
+			["server:alate-unreachable", "server", "alate-unreachable", false],
+		]);
+		expect(found[0]?.text).toBe(
+			"server: cannot reach the Alate service at http://alate:4570 (cannot reach alate server: getaddrinfo ENOTFOUND alate); the name alate does not resolve, so the server container is not attached to the Docker network ottr_alate-internal; the board has no Docker access, so connect it on the Docker host: docker network connect ottr_alate-internal <server container>",
+		);
+		// Reachable again: the condition goes.
+		ops.serverHostChecks = () =>
+			serverChecks({
+				alate: { url: "http://alate:4570", error: null, network: null },
+			});
+		await notices(() => sv.tick());
+		expect(sv.hostFaults()).toEqual([]);
+	});
+
+	test("a real DNS failure of the Alate health probe is the network fault", async () => {
+		const url = "http://alate-ottr-probe.invalid:4570";
+		const h = await alateHealth({ url, key: null });
+		const ops = fakeOps({
+			serverHostChecks: () =>
+				serverChecks({
+					alate: { url, error: h.ok ? null : h.error, network: null },
+				}),
+		});
+		const sv = createSupervisor(new Map(), ops);
+		await notices(() => sv.tick());
+		const text = sv.hostFaults()[0]?.text ?? "";
+		expect(text).toContain(
+			"the name alate-ottr-probe.invalid does not resolve, so the server container is not attached to the Docker network of the alate service",
+		);
+		expect(text).toContain(
+			"docker network connect <alate network> <server container>",
+		);
+	});
+
+	test("an Alate that resolves but fails names only the error", async () => {
+		const ops = fakeOps({
+			serverHostChecks: () =>
+				serverChecks({
+					alate: {
+						url: "http://alate:4570",
+						error: "cannot reach alate server: Unable to connect",
+						network: "ottr_alate-internal",
+					},
+				}),
+		});
+		const sv = createSupervisor(new Map(), ops);
+		await notices(() => sv.tick());
+		expect(sv.hostFaults()[0]?.text).toBe(
+			"server: cannot reach the Alate service at http://alate:4570 (cannot reach alate server: Unable to connect); provisions fail until it answers; check that the alate service runs",
+		);
+	});
+
+	test("a store mode drift names the old and new mode and its time", async () => {
+		const at = Date.UTC(2026, 11, 19, 7, 59, 0);
+		const drift = {
+			path: "/root/.omp/agent",
+			from: 0o1777,
+			to: 0o700,
+			want: 0o1777,
+			since: at - 60_000,
+			at,
+		};
+		const ops = fakeOps({
+			time: at,
+			serverHostChecks: () =>
+				serverChecks({
+					storeModes: [
+						drift,
+						{
+							...drift,
+							path: "/root/.omp/agent/agent.db",
+							from: 0o666,
+							to: null,
+							want: 0o666,
+						},
+					],
+				}),
+		});
+		const sv = createSupervisor(new Map(), ops);
+		const logged = await notices(() => sv.tick());
+		expect(logged).toHaveLength(2);
+		const found = sv.hostFaults();
+		const byKey = new Map(found.map((f) => [f.key, f]));
+		expect(found.map((f) => [f.kind, f.repaired])).toEqual([
+			["store-mode", false],
+			["store-mode", false],
+		]);
+		expect(byKey.get(`server:store-mode:/root/.omp/agent:${at}`)?.text).toBe(
+			"server: the mode of /root/.omp/agent changed from 1777 to 700 between 2026-12-19T07:58:00.000Z and 2026-12-19T07:59:00.000Z; the shared store needs 1777, so turns of other uids cannot open it; the board only records the change, to find its cause",
+		);
+		expect(
+			byKey.get(`server:store-mode:/root/.omp/agent/agent.db:${at}`)?.text,
+		).toContain("changed from 666 to absent");
 	});
 });
 

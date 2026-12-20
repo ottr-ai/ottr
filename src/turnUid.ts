@@ -1744,8 +1744,8 @@ function applyPrivateOmpEnv(
  * run between turns resets them (dir 0700, db 0600).
  */
 const WORKER_HOME_MODE = 0o711;
-const AGENT_DIR_MODE = 0o1777;
-const STORE_FILE_MODE = 0o666;
+export const AGENT_DIR_MODE = 0o1777;
+export const STORE_FILE_MODE = 0o666;
 
 /**
  * Boot preparation, root-only: the shared home becomes traversable-but-not-

@@ -53,6 +53,7 @@ import {
 } from "./hosted.ts";
 import {
 	checkLayerIntegrity,
+	createStoreModeWatch,
 	fetchHostFaults,
 	stuckSyncProcesses,
 } from "./hostFaults.ts";
@@ -135,6 +136,7 @@ import {
 	type TurnLoop,
 } from "./turn.ts";
 import { prepareTurnPackages } from "./turnPackages.ts";
+import { AGENT_DIR_MODE, STORE_FILE_MODE } from "./turnUid.ts";
 import type { CheckRoutingSetting, LatestImage, OpenPrsView } from "./types.ts";
 import { probeVmRunner } from "./vmHealth.ts";
 import { VmTokens } from "./vmTokens.ts";
@@ -1267,6 +1269,17 @@ async function applyStaleFix(
 // ciWatchTick dep (docs/specs/hosted-mode.md section 8).
 // OTTR-1466: the uid the layer-integrity checks compare layer entries against.
 const daemonUid = process.geteuid?.() ?? 0;
+// OTTR-1476: the shared home's store modes, recorded each host-fault tick. Only a board
+// with workers shares the home (compose mounts it at /root); the interim modes come
+// from the turn isolation (OTTR-1291) until the per-uid store replaces them.
+const sharedAgentDir = join(homedir(), ".omp", "agent");
+const storeModeWatch =
+	workerTarget === null
+		? null
+		: createStoreModeWatch([
+				{ path: sharedAgentDir, want: AGENT_DIR_MODE },
+				{ path: join(sharedAgentDir, "agent.db"), want: STORE_FILE_MODE },
+			]);
 const supervisor = createSupervisor(
 	projects,
 	{
@@ -1338,7 +1351,7 @@ const supervisor = createSupervisor(
 		// OTTR-1366: the host-fault pass: each worker's POST /hostfaults, then the
 		// server's own /dev/null, hung sync and dangling board-link checks.
 		hostFaults: fetchHostFaults,
-		serverHostChecks: () => ({
+		serverHostChecks: async () => ({
 			devNull: devNullGuard.check(),
 			stuckSync: stuckSyncProcesses(),
 			dangling: danglingBoardLinks(boardOmpHome()),
@@ -1347,6 +1360,15 @@ const supervisor = createSupervisor(
 				checkLayerIntegrity(boardOmpHome(), daemonUid),
 				checkLayerIntegrity(homedir(), daemonUid),
 			],
+			// OTTR-1476: the Alate reach, and the shared store mode drifts.
+			alate: await app
+				.alateReach()
+				.then((a) =>
+					a === null
+						? null
+						: { ...a, network: process.env.ALATE_NETWORK || null },
+				),
+			storeModes: storeModeWatch?.check(Date.now()),
 		}),
 	},
 	workerTarget,

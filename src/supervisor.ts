@@ -7,9 +7,11 @@ import { clean, hasCredentialShape } from "./forkAnalysis.ts";
 import { type GateSlotView, liveGateWaitRow } from "./gateSlot.ts";
 import { githubHost } from "./githubHost.ts";
 import {
+	type AlateReach,
 	type HostFaultReport,
 	LAYER_FAULT_CAP,
 	type LayerIntegrity,
+	type StoreModeDrift,
 	TMP_USED_LIMIT,
 } from "./hostFaults.ts";
 import {
@@ -238,6 +240,10 @@ export interface ServerHostChecks {
 	dangling: { links: DanglingLink[]; capped: boolean };
 	/** OTTR-1466: the live-layer integrity of the board home and the shared home. */
 	layers: LayerIntegrity[];
+	/** OTTR-1476: the Alate reach; null or absent while no Alate URL is set. */
+	alate?: AlateReach | null;
+	/** OTTR-1476: the shared store mode drifts of the last 24 hours. */
+	storeModes?: StoreModeDrift[];
 }
 
 /** A live run entry the stale-turn pass acts on (OTTR-1261); url/runId route the probe
@@ -1051,12 +1057,57 @@ function workerFindings(r: HostFaultReport, url: string): HostFinding[] {
 	return out;
 }
 
+/** OTTR-1476: an Alate /health failure. A name that does not resolve means the
+ * server is not on the alate service's Docker network; the server has no Docker
+ * socket, so the finding names the reconnect command instead of running it. */
+function alateFindings(a: AlateReach | null | undefined): HostFinding[] {
+	if (a == null || a.error === null) return [];
+	const url = oneLine(a.url, 400);
+	let text = `server: cannot reach the Alate service at ${url} (${oneLine(a.error, 400)}); `;
+	if (/\b(ENOTFOUND|EAI_AGAIN)\b/.test(a.error)) {
+		const network = a.network === null ? null : oneLine(a.network, 200);
+		text += `the name ${urlHost(a.url)} does not resolve, so the server container is not attached to the Docker network ${network ?? "of the alate service"}; the board has no Docker access, so connect it on the Docker host: docker network connect ${network ?? "<alate network>"} <server container>`;
+	} else
+		text +=
+			"provisions fail until it answers; check that the alate service runs";
+	return [
+		{
+			key: "server:alate-unreachable",
+			host: "server",
+			kind: "alate-unreachable",
+			repaired: false,
+			text,
+		},
+	];
+}
+
+const octal = (mode: number | null): string =>
+	mode === null ? "absent" : mode.toString(8);
+
+/** OTTR-1476: one finding per recorded store mode drift; it stays while the watch keeps it. */
+function storeModeFindings(
+	drifts: StoreModeDrift[] | undefined,
+): HostFinding[] {
+	return (drifts ?? []).map((d) => {
+		const path = oneLine(d.path, 400);
+		return {
+			key: `server:store-mode:${path}:${d.at}`,
+			host: "server",
+			kind: "store-mode",
+			repaired: false,
+			text: `server: the mode of ${path} changed from ${octal(d.from)} to ${octal(d.to)} between ${new Date(d.since).toISOString()} and ${new Date(d.at).toISOString()}; the shared store needs ${octal(d.want)}, so turns of other uids cannot open it; the board only records the change, to find its cause`,
+		};
+	});
+}
+
 /** The server's own checks as findings (OTTR-1366); host "server". */
 function serverFindings(c: ServerHostChecks): HostFinding[] {
 	const out = [
 		...devNullFindings("server", c.devNull),
 		...stuckSyncFindings("server", c.stuckSync),
 		...layerFindings("server", c.layers),
+		...alateFindings(c.alate),
+		...storeModeFindings(c.storeModes),
 	];
 	for (const l of c.dangling.links) {
 		const path = oneLine(l.path, 400);
