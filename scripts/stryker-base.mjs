@@ -99,19 +99,15 @@ export function makeBaseConfig(cap) {
 		// only its covering tests up to the killer. The dry run never bails. worktree.test.ts and
 		// release.test.ts drive real git repos and stay isolated into their own configs, so only the
 		// matching module's mutants pay for them.
-		// Incremental, one cache file per config: all fourteen configs share this base module, so the
-		// single default path would let one run reuse another config's verdicts (why incremental
-		// was off). With perTest coverage the cache tracks changed tests too (the command runner's
-		// R8-3 staleness is gone). Release reviews run --force so a release never reuses verdicts
-		// across fixture, config, dependency or Stryker-version changes the differ cannot see
-		// (docs/ARCH-REVIEWS.md "Delta gate").
-		// Rerun scope is unverified (2026-11-06 at f945b0a, per-file cache diffs on the warm main
-		// cache): a run with no edit still dropped 58 cached results across 5 files (scheduler,
-		// store, orphans, webpush, session), and after editing one template literal in
-		// src/webpush.ts the 5 cached Survived mutants on that line were reused, not rerun. Whether
-		// a source or test edit reruns exactly its own mutants stays open.
-		incremental: true,
-		incrementalFile: "reports/stryker-incremental-main.json",
+		// Incremental, one cache file per config through incrementalCache()
+		// (scripts/stryker-cache-guard.mjs): all fourteen configs share this base module, so one
+		// default path would let one run reuse another config's verdicts. Proven on a fixture
+		// (docs/specs/mutation-cache.md "Rerun rules", scripts/stryker-incremental.proof.test.ts):
+		// Stryker reuses a cached verdict when the diff does not touch the mutant's own range and
+		// its killing or covering tests did not change. That keeps stale verdicts after an edit
+		// beside a mutant, in an imported module, in test-file code outside a test, or in the
+		// dependencies, so the guard prunes the cache by file and by test import closure before
+		// Stryker reads it. Release reviews still run --force (docs/ARCH-REVIEWS.md "Delta gate").
 		// The board's git snapshot of these caches (docs/specs/mutation-cache.md, OTTR-1488):
 		// MBs of JSON the sandbox never needs.
 		ignorePatterns: ["/.mutation-cache"],

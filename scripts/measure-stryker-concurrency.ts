@@ -41,14 +41,19 @@ function writeMeasureConfig(dir: string): void {
 		join(dir, "measure.config.mjs"),
 		`// OTTR-886 acceptance measurement: the base config's memory-sized concurrency with the
 // baseline's mutate range and test file. Lives outside the repo; the checkout mounts
-// read-only, so the run must write nothing here (the cache below goes to /tmp).
-import base from "/workspace/ottr/stryker.config.mjs";
+// read-only, so the run must write nothing here (the cache below goes to /tmp). It builds
+// on the base factory, not stryker.config.mjs, whose cache guard would prune the checkout's
+// own cache file.
+import { makeBaseConfig } from "/workspace/ottr/scripts/stryker-base.mjs";
+
+const base = makeBaseConfig(24);
 
 /** @type {import("@stryker-mutator/api/core").PartialStrykerOptions} */
 export default {
 	...base,
 	mutate: ["src/app.ts:1800-2100"],
 	bun: { ...base.bun, testFiles: ["src/app.test.ts"] },
+	incremental: true,
 	incrementalFile: "/tmp/ott-measure-incremental.json",
 	// Measurement run: a low score must not fail the process.
 	thresholds: { ...base.thresholds, break: 0 },

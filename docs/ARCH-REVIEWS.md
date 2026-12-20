@@ -100,7 +100,11 @@ dir (`<serverDir>/mutation-cache/`), seeds them into a review worktree before
 the turn starts, and copies the newer files back after the turn ends
 (docs/specs/mutation-cache.md). After a green Review button run, the server
 also commits the saved caches to `.mutation-cache/` on the target as a backup,
-and a board with no saved cache seeds from that git snapshot. So an ordinary
+and a board with no saved cache seeds from that git snapshot. Before Stryker
+reads a cache, the cache guard (`scripts/stryker-cache-guard.mjs`) removes the
+results that a change to a mutated file, to the import closure of a test file,
+or to the dependencies can make stale (docs/specs/mutation-cache.md "Cache
+guard"). So an ordinary
 run and the Review button's full suite reuse results; a release measures
 everything fresh.
 

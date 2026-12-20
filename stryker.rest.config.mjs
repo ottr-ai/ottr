@@ -4,6 +4,7 @@
 // check) fails when a file lands in two configs or in none, so this list and
 // the other configs cannot drift apart silently.
 import { makeBaseConfig } from "./scripts/stryker-base.mjs";
+import { incrementalCache } from "./scripts/stryker-cache-guard.mjs";
 
 const base = makeBaseConfig(24);
 
@@ -123,7 +124,7 @@ export default {
     "!src/test/sshKeygenStub.ts",
     "!src/test/suiteEnv.ts",
   ],
-  incrementalFile: "reports/stryker-incremental-rest.json",
+  ...incrementalCache("rest", import.meta.url),
   // break = 76, the base config's measured score (76.48 at 16b3326, 2026-10-31)
   // rounded down; approved as this area's floor by the user on 2026-11-26 so no
   // threshold drops (OTTR-1275 work-check blockers). The full run after the merge

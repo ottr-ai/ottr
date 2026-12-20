@@ -1,6 +1,7 @@
 // Mutation testing for scripts/update-image.ts, the fifth run of `bun run test:mutation`. Its test
 // drives real git fixtures, so only this file's mutants pay for them.
 import { makeBaseConfig } from "./scripts/stryker-base.mjs";
+import { incrementalCache } from "./scripts/stryker-cache-guard.mjs";
 
 // 8, not the main config's 24, with the git-heavy configs' budget (timeoutMS + timeoutFactor x
 // dry-run net time). The comment here said "Pinned at 8" while the field was missing, so the run
@@ -21,10 +22,10 @@ export default {
   mutate: ["scripts/update-image.ts"],
   timeoutMS: 120000,
   timeoutFactor: 3,
-  // Own cache file: all fourteen configs share the base module (scripts/stryker-base.mjs), which is
-  // why incremental was off here (R8-3: an inherited cache file would have
-  // corrupted the main one; the caches are tracked in git since OTTR-1275).
-  incrementalFile: "reports/stryker-incremental-update-image.json",
+  // Own cache file through incrementalCache() (scripts/stryker-cache-guard.mjs): all fourteen
+  // configs share the base module (scripts/stryker-base.mjs), so one shared cache path would
+  // let this run reuse another config's verdicts.
+  ...incrementalCache("update-image", import.meta.url),
   // Sandbox outside any git repo: the test clones/inspects repos, a sandbox inside this repo
   // would nest them.
   tempDirName: base.tempDirName,

@@ -1,7 +1,8 @@
 # Stryker mutation cache kept between review runs
 
 Status: draft (OTTR-1444). Covers the board-side persistence of the Stryker
-incremental caches.
+incremental caches. OTTR-1486 adds the proven rerun rules and the cache guard
+(sections "Rerun rules" and "Cache guard").
 
 ## Problem
 
@@ -193,3 +194,111 @@ finds the line `seeded from the git snapshot` in the card log.
   (about 7 MB per area).
 - Sharing caches across projects: one folder per project, keyed by the
   project's server dir.
+
+## Rerun rules (proven, OTTR-1486)
+
+Stryker 10.1.1 (`IncrementalDiffer`) with `@hughescr/stryker-bun-runner`
+1.8.3 and `coverageAnalysis: "perTest"`. The key of a cached mutant is its
+file, mutator, replacement, and location. The key of a cached test is its
+file, its start position, and its name. Stryker reuses a cached result when
+these conditions are true:
+
+- The diff of the file (diff-match-patch over the stored source) does not
+  touch the mutant's own range. Stryker moves the location of every other
+  mutant and reuses it.
+- A Killed mutant: at least one killing test is "same" (same key, and the
+  diff of its test file does not touch the test's range).
+- A Survived, NoCoverage, or Timeout mutant: no covering test is "added"
+  (new key, or a test range that the diff touched).
+
+The fixture proof (`scripts/stryker-incremental.proof.test.ts`) pins each
+case. Without the guard, the results are:
+
+| Case | Mutants that run again | Stale verdict |
+|---|---|---|
+| No edit | none | no |
+| Edit of a mutated line | only the mutants whose own range holds the edit (the enclosing block) | yes: a Survived `ConditionalExpression` on the same line stays Survived, but the edit makes it killable |
+| Edit of an unrelated line in the same file | none (locations move) | possible, same class as above |
+| Edit of a covering test | the mutants that the test killed or covers | no |
+| Edit of a test that covers other mutants | only that test's mutants | no |
+| Edit of a test file outside every test body (top-level code, hooks) | none | yes, when tests use that code |
+| Edit of a test title line | the mutants of the test above it | yes: the runner reports each test start one line late, so the diff gives the title line to the previous test |
+| Edit of an imported module that Stryker does not mutate (fixture, helper) | none | yes: a Survived `EqualityOperator` stays Survived, but the edit makes it killable |
+| Lockfile or dependency change | none | yes, when the dependency changes behavior |
+| No edit, but the set of covering tests changes (time- or order-dependent coverage) | the mutants that got an added covering test, or lost their killing test from the coverage | no (extra work only) |
+
+The 2026-11-06 observations (f945b0a, warm main cache):
+
+- The 5 Survived mutants on the edited `src/webpush.ts` line were reused
+  because the edit was outside their own ranges. This is the "edit of a
+  mutated line" row: Stryker reuses by range, not by line or by file.
+- The 58 results that a run with no edit dropped across `scheduler`,
+  `store`, `orphans`, `webpush`, and `session` match the last row: those
+  files have timer-, retry-, and order-dependent code paths, so the perTest
+  coverage of a mutant differs from one dry run to the next. A changed
+  coverage set makes Stryker run the mutant again. [INFERENCE: the
+  2026-11-06 per-file diffs are not kept, so the attribution of each of the
+  58 results cannot be replayed. The fixture proves the mechanism.] Dropped
+  results are extra work, not stale verdicts.
+
+## Cache guard (OTTR-1486)
+
+Each Stryker config gets its incremental options from
+`incrementalCache(<name>, import.meta.url)` in
+`scripts/stryker-cache-guard.mjs`. On a Stryker run, the guard prunes the
+cache before Stryker reads it, so that a stale verdict cannot be reused. The
+guard trades precision for soundness: it can run more mutants than the
+change needs, but it does not keep a result that the change can affect
+through a file that it checks.
+
+1. A sidecar file `reports/stryker-incremental-<name>.guard.json` (version,
+   environment hash, and the sha256 of each file in the import closure of
+   each test file) records the tree that the cache belongs to. The name
+   matches the board's `stryker-incremental*.json` seed and copy-back
+   pattern, so the board keeps the pair together.
+2. Cold start: when the sidecar is missing, cannot be read, or has a
+   different version, or when the environment hash changed, the guard
+   deletes the cache and the sidecar. The environment hash covers
+   `bun.lock`, `package.json`, `bunfig.toml`, `tsconfig.json`, the config
+   file, `scripts/stryker-base.mjs`, `scripts/stryker-load.mjs`,
+   `scripts/stryker-cache-guard.mjs`, the installed versions of
+   `@stryker-mutator/core` and `@hughescr/stryker-bun-runner`, and
+   `bun --version`.
+3. Mutated file: when the current text of a file differs from the source in
+   the cache, the guard removes the file from the cache. All its mutants run
+   again.
+4. Test file: when any file in the import closure of a test file changed
+   (the test file itself, a module that it imports through relative
+   `import`, `export ... from`, `import()`, or `require()`, transitively, and
+   the `bunfig.toml` preload files and their closures), the guard removes the
+   test file from the cache. Its tests count as added, so every mutant that
+   one of them killed or covers runs again.
+5. After the prune, the guard writes the sidecar for the current tree. At
+   process exit, when Stryker wrote the cache during the run, the guard
+   writes the sidecar again, so test files that the run found first are in
+   it.
+6. A run logs one line per config: `stryker-cache-guard: <file>: ...` with
+   the action and the removed files.
+
+The first run of each config after this change starts cold, because no
+cache has a sidecar yet.
+
+### Residual limits
+
+- Data that a test reads at run time through `fs` (not through an import),
+  scripts that a test starts by path, environment variables, and the clock
+  are not in the import closure. After a change to such a file, run the
+  config with `--force`. The release delta gate always uses `--force`.
+- A change of the time- or order-dependent coverage only adds work.
+
+### Operator check
+
+The proof runs real Stryker on a small fixture outside the repository, so
+the default `bun test` run skips it. Run it with:
+
+    OTTR_TEST_STRYKER_PROOF=1 bun test --timeout=300000 scripts/stryker-incremental.proof.test.ts
+
+The real check on the project: run one area config twice, for example
+`bunx stryker run stryker.vm.config.mjs`, edit one line in a file that the
+area mutates, and run it again. The guard line in the log names the removed
+files.

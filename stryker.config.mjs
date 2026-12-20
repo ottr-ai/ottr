@@ -5,6 +5,7 @@
 // so every run computes and logs its concurrency exactly once — one line, with the slot
 // count the run actually uses (OTTR-886).
 import { makeBaseConfig } from "./scripts/stryker-base.mjs";
+import { incrementalCache } from "./scripts/stryker-cache-guard.mjs";
 
 /** @type {import("@stryker-mutator/api/core").PartialStrykerOptions} */
-export default makeBaseConfig(24);
+export default { ...makeBaseConfig(24), ...incrementalCache("main", import.meta.url) };
