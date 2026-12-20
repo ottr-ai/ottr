@@ -3933,6 +3933,34 @@ export async function statusFiles(worktreePath: string): Promise<string[]> {
 	return [...new Set(rows.map(rowPath))];
 }
 
+/** OTTR-1484: true for an untracked status row (`statusRows`) whose path is a known scratch
+ * name a turn leaves behind: research-report.md or a *.log at the worktree root, or a file
+ * under shots/. A change to a tracked file is never scratch. */
+export function isScratchRow(row: string): boolean {
+	if (!row.startsWith("?? ")) return false;
+	const p = rowPath(row);
+	if (p.startsWith("shots/"))
+		return p.length > "shots/".length && !p.endsWith("/"); // a trailing / is a nested repo
+	return !p.includes("/") && (p === "research-report.md" || p.endsWith(".log"));
+}
+
+/** OTTR-1484: the worktree's uncommitted files when every one is scratch (isScratchRow) and the
+ * branch holds no commit `target` lacks; null when the tree is clean, holds any other change,
+ * has own commits, or cannot be read — a cancel then keeps the tree and asks. */
+export async function scratchOnlyFiles(
+	worktreePath: string,
+	target: string,
+): Promise<string[] | null> {
+	try {
+		const rows = await statusRows(worktreePath);
+		if (rows.length === 0 || !rows.every(isScratchRow)) return null;
+		if ((await commitsAhead(worktreePath, target)) !== 0) return null;
+		return rows.map(rowPath);
+	} catch {
+		return null; // unreadable: the caller keeps the tree and asks
+	}
+}
+
 /** The commit the branch's diff reads from: the merge-base with `target`, so commits a rebase
  * pulled in from `target` are not the branch's; `base` when that merge-base is unreadable. */
 async function diffFrom(

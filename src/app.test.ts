@@ -17332,6 +17332,7 @@ describe("the Split sequence on a release review (OTTR-1440)", () => {
 			isIntegrated: async () => true,
 			checkoutState: async () => ({ head: "head0", status: "" }),
 			unsavedWork: async () => null,
+			scratchOnlyFiles: async () => null,
 			statusFiles: async () => [],
 			quarantineUntracked: async () => ({
 				moved: [],

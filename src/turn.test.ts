@@ -203,6 +203,7 @@ import {
 	resolveTarget as realResolveTarget,
 	revListCount as realRevListCount,
 	saveDoneFiles as realSaveDoneFiles,
+	scratchOnlyFiles as realScratchOnlyFiles,
 	serverMergePush as realServerMergePush,
 	statusFiles as realStatusFiles,
 	targetCommits as realTargetCommits,
@@ -446,6 +447,7 @@ function fakeOps(record: Recorded, overrides: FixtureOps = {}): TurnOps {
 		// unless a test scripts a before/after change.
 		checkoutState: async () => ({ head: "head0", status: "" }),
 		unsavedWork: async () => null,
+		scratchOnlyFiles: async () => null,
 		statusFiles: async () => [],
 		quarantineUntracked: async (
 			worktreePath: string,

@@ -167,6 +167,7 @@ function fakeOps(record: Recorded, overrides: FixtureOps = {}): TurnOps {
 		isClean: async () => true,
 		isIntegrated: async () => true,
 		unsavedWork: async () => null,
+		scratchOnlyFiles: async () => null,
 		statusFiles: async () => [],
 		quarantineUntracked: async () => ({ moved: [], refused: [] }),
 		saveDoneFiles: async () => ({

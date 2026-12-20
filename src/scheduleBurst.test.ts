@@ -68,6 +68,7 @@ function burstOps(
 		isIntegrated: async () => true,
 		checkoutState: async () => ({ head: "head0", status: "" }),
 		unsavedWork: async () => null,
+		scratchOnlyFiles: async () => null,
 		statusFiles: async () => [],
 		quarantineUntracked: async () => ({ moved: [], refused: [] }),
 		saveDoneFiles: async () => ({

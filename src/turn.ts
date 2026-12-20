@@ -367,6 +367,7 @@ import type {
 	resolveTarget,
 	revListCount,
 	runMergeGates,
+	scratchOnlyFiles,
 	serverMergePush,
 	showFile,
 	statusFiles,
@@ -1301,6 +1302,8 @@ export interface TurnOps {
 	isClean: typeof isClean;
 	isIntegrated: typeof isIntegrated;
 	unsavedWork: typeof unsavedWork;
+	/** OTTR-1484: the cancel's scratch-only check; a non-null list lets a cancel delete the tree. */
+	scratchOnlyFiles: typeof scratchOnlyFiles;
 	statusFiles: typeof statusFiles;
 	worktreeHusk: typeof worktreeHusk;
 	worktreeLinked: typeof worktreeLinked;
@@ -17289,15 +17292,22 @@ Do not push: the server pushes with its stored credentials.`;
 
 	/** The cancel's worktree verdict: what the tree holds against the target (null = nothing
 	 * unsaved) and whether the branch must stay. OTTR-347: a husk holds no checkout, but its
-	 * branch can still hold commits the target never got — such a cancel keeps the branch. */
+	 * branch can still hold commits the target never got — such a cancel keeps the branch.
+	 * OTTR-1484: a tree whose only unsaved work is scratch files (scratchOnlyFiles) counts as
+	 * nothing unsaved; `scratch` names those files for the log. */
 	async function keptWorktreeVerdict(
 		e: TurnProject,
 		task: ListedTask,
 		wt: string,
 		force: boolean,
-	): Promise<{ unsaved: string | null; keepBranch: boolean }> {
+	): Promise<{
+		unsaved: string | null;
+		keepBranch: boolean;
+		scratch: string[] | null;
+	}> {
 		let unsaved: string | null = null;
 		let keepBranch = false;
+		let scratch: string[] | null = null;
 		// A Done task passed the delete check when its worktree was removed; only its record is left.
 		// A release card's worktree is disposable: cancel it like a forced cancel.
 		if (!force && task.stage !== "done" && task.releaseVersion === null) {
@@ -17307,13 +17317,15 @@ Do not push: the server pushes with its stored credentials.`;
 				keepBranch =
 					task.branch !== null &&
 					!(into && (await ops.branchMergedOrGone(e.path, task.branch, into)));
+			} else if (!into) {
+				unsaved = "its base commit is unknown";
 			} else {
-				unsaved = into
-					? await ops.unsavedWork(wt, into)
-					: "its base commit is unknown";
+				unsaved = await ops.unsavedWork(wt, into);
+				if (unsaved !== null) scratch = await ops.scratchOnlyFiles(wt, into);
+				if (scratch !== null) unsaved = null;
 			}
 		}
-		return { unsaved, keepBranch };
+		return { unsaved, keepBranch, scratch };
 	}
 
 	/** The worktree a cancelled card holds: kept (a needs_you park with the kept files) when
@@ -17326,7 +17338,7 @@ Do not push: the server pushes with its stored credentials.`;
 		force: boolean,
 	): Promise<{ kept: string } | null> {
 		const store = e.store;
-		const { unsaved, keepBranch } = await keptWorktreeVerdict(
+		const { unsaved, keepBranch, scratch } = await keptWorktreeVerdict(
 			e,
 			task,
 			wt,
@@ -17355,6 +17367,12 @@ Do not push: the server pushes with its stored credentials.`;
 			});
 			return { kept: unsaved };
 		}
+		if (scratch !== null)
+			await appendLog(
+				store,
+				id,
+				`cancel deletes the worktree, it holds only scratch files: ${scratch.join(", ")}`,
+			);
 		// OTTR-1444: a cancelled review's Stryker caches outlive the removal — copy
 		// the newer files back first. A failure logs and continues: the removal and
 		// the cancel never wait on the cache.

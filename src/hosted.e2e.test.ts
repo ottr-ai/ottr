@@ -657,6 +657,7 @@ async function mountBoard(
 		isClean,
 		isIntegrated,
 		unsavedWork,
+		scratchOnlyFiles,
 		statusFiles,
 		quarantineUntracked,
 		saveDoneFiles,

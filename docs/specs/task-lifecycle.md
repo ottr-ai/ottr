@@ -429,6 +429,8 @@ The cancellation latch is independent of stage/state. Cancellation is not univer
 
 [`keptWorktreeVerdict`, `turn.ts:9672-9696`](../../src/turn.ts#L9672-L9696) treats forced, done, and release-card disposal as removable. For a husk, it preserves an unproved branch rather than marking the worktree as kept. [`checkKeptWorktree`, `turn.ts:9864-9887`](../../src/turn.ts#L9864-L9887) supplies finish-kept's proof. A real worktree needs `isIntegrated`. A missing/husk worktree needs a branch and `branchMergedOrGone`.
 
+The verdict also treats a scratch-only tree as removable (OTTR-1484). In such a tree, every uncommitted file is untracked and has a known scratch name, and the branch has no own commits. The scratch names are `research-report.md` and `*.log` at the worktree root, and any file below `shots/`. `scratchOnlyFiles` in `worktree.ts` makes this check. The cancel logs the file list and removes the worktree without a question. Any other file, or a change to a tracked file, keeps the question.
+
 ## Supervisor passes
 
 [`projectPasses`, `supervisor.ts:2404-2421`](../../src/supervisor.ts#L2404-L2421) takes one initial task list. For each snapshot, it calls cleanup, reclassify, hygiene, CI, then retro. It then calls auto-tend if enabled, Dependabot, and PR passes. PR settlement takes another task list.
