@@ -175,6 +175,7 @@ import {
 	isGitRepoWithCommit,
 	isIntegrated,
 	landFileOnTarget,
+	landFilesOnTarget,
 	mergeHoldLanded,
 	mergeHoldMismatch,
 	originRemoteUrl,
@@ -958,6 +959,9 @@ const loop = createTurnLoop(projects, {
 	// OTTR-1365: a non-PR project's rules interview saves the file only; the settle lands
 	// it on the target (commit on origin/<branch>, local branch moved) and pushes it.
 	landFileOnTarget,
+	// OTTR-1488: an answered Review button run commits the board's Stryker caches as the
+	// .mutation-cache/ snapshot on the target, through the same guarded update-ref path.
+	landFilesOnTarget,
 	openPr: openPullRequest,
 	// OTTR-800: when a PR-mode card ends (PR merged, cancel), the server deletes the remote
 	// card branch the ship step pushed; the target branch and a source-PR head are refused.

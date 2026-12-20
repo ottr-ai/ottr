@@ -112,6 +112,9 @@ export function makeBaseConfig(cap) {
 		// a source or test edit reruns exactly its own mutants stays open.
 		incremental: true,
 		incrementalFile: "reports/stryker-incremental-main.json",
+		// The board's git snapshot of these caches (docs/specs/mutation-cache.md, OTTR-1488):
+		// MBs of JSON the sandbox never needs.
+		ignorePatterns: ["/.mutation-cache"],
 		// Stryker worker count = cappedConcurrency(cap): half of the host CPUs
 		// (os.availableParallelism()), at least 1, lowered at run start to what the worker's free
 		// cgroup v2 memory allows (400 MiB per slot, 1 GiB reserve), so a run cannot push a shared

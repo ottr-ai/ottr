@@ -29,6 +29,7 @@ import {
 	rmSync,
 	statSync,
 	symlinkSync,
+	truncateSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
@@ -50,6 +51,11 @@ import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { GlobalStore } from "./globalStore.ts";
 import { SWEEP_DRAFT_SEP, sweepResult } from "./inboxSweep.ts";
 import { newSweepState, writeSweepSeen } from "./inboxSweepState.ts";
+import {
+	MUTATION_CACHE_SNAPSHOT_DIR,
+	MUTATION_CACHE_SNAPSHOT_MAX_BYTES,
+	MUTATION_CACHE_SNAPSHOT_SUBJECT,
+} from "./mutationCache.ts";
 import {
 	type GateCheck,
 	gateCompareText,
@@ -48474,5 +48480,187 @@ describe("mutation cache between review turns", () => {
 		expect(record.removeWorktree).toHaveLength(1);
 		// The cancel's copy-back saved the file before the worktree went away.
 		expect(readFileSync(cacheFile(store), "utf8")).toBe("late verdicts");
+	});
+});
+
+// ---- OTTR-1488: an answered Review button run commits the caches as a git snapshot ----
+
+describe("mutation cache git snapshot (OTTR-1488)", () => {
+	const SMALL = "stryker-incremental-main.json";
+	const BIG = "stryker-incremental-big.json";
+	const LANDED = "sha-snap-landed";
+
+	/** The fixture with a recording landFilesOnTarget op (or `o.land`), a recording
+	 * push, and one board cache file; the run answers unless `o.outcome` says otherwise. */
+	async function snapshotSetup(
+		o: { outcome?: Outcome; land?: TurnOps["landFilesOnTarget"] } = {},
+	) {
+		const landCalls: unknown[][] = [];
+		const pushes: unknown[][] = [];
+		const setup = await setupWith(baseRecord(), {
+			// A review commits nothing: no commits ahead of the target.
+			commitsAhead: async () => 0,
+			landFilesOnTarget:
+				o.land ??
+				(async (...args: unknown[]) => {
+					landCalls.push(args);
+					return { kind: "landed" as const, sha: LANDED, old: "sha-old" };
+				}),
+			serverMergePush: async (...args: unknown[]) => {
+				pushes.push(args);
+				return { status: "pushed" as const, output: "" };
+			},
+			startRun: async (r: Parameters<TurnOps["startRun"]>[0]) => {
+				await r.onSession?.("sess-1");
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome: o.outcome ?? {
+								status: "answered",
+								summary: "review done",
+							},
+						}),
+					),
+					kill: async () => {},
+				};
+			},
+		});
+		mkdirSync(setup.store.mutationCacheDir, { recursive: true });
+		writeFileSync(join(setup.store.mutationCacheDir, SMALL), "small verdicts");
+		return { ...setup, landCalls, pushes };
+	}
+
+	/** A Review button card: kind review, frozen base, no release version. */
+	async function reviewButtonCard(store: ProjectStore) {
+		const review = await store.createTask(
+			`${ARCH_REVIEW_MARKER}main (3 commits)`,
+			null,
+			"review",
+		);
+		await store.updateTask(review.id, { base: "shaR" });
+		return review;
+	}
+
+	test("an answered Review button run lands the board cache under .mutation-cache and pushes it", async () => {
+		const { store, loop, landCalls, pushes } = await snapshotSetup();
+		const review = await reviewButtonCard(store);
+
+		await loop.runTurn(store.name, review.id);
+
+		expect(landCalls).toHaveLength(1);
+		const [mainPath, dir, files, target, message, identity] = landCalls[0]!;
+		expect(mainPath).toBe(store.path);
+		expect(dir).toBe(".mutation-cache");
+		expect(dir).toBe(MUTATION_CACHE_SNAPSHOT_DIR);
+		expect(target).toBe("origin/main");
+		expect(identity).toBeNull();
+		const sent = files as { name: string; content: Buffer }[];
+		expect(sent.map((f) => f.name)).toEqual([SMALL]);
+		expect(sent[0]!.content.toString("utf8")).toBe("small verdicts");
+		expect(String(message).startsWith(MUTATION_CACHE_SNAPSHOT_SUBJECT)).toBe(
+			true,
+		);
+		expect(String(message)).toContain(`${SMALL}: 14 bytes`);
+		expect(pushes.map((p) => p[2])).toEqual(["origin/main"]);
+		const after = (await store.getTask(review.id))!;
+		expect(after.stage).toBe("done");
+		// A review is no merge: the snapshot commit is never the card's mainBase.
+		expect(after.mainBase).toBeNull();
+		const log = await logText(store, review.id);
+		expect(log).toContain(
+			`- mutation cache snapshot sha-sna: ${SMALL} 14 bytes`,
+		);
+		expect(log).toContain(
+			"- committed the mutation cache snapshot on main at sha-sna (was sha-old)",
+		);
+		expect(log).toContain("- pushed origin/main from the server");
+	});
+
+	test("a needs_you Review button run makes no snapshot", async () => {
+		const { store, loop, landCalls, pushes } = await snapshotSetup({
+			outcome: { status: "needs_you", summary: "red", question: "why?" },
+		});
+		const review = await reviewButtonCard(store);
+
+		await loop.runTurn(store.name, review.id);
+
+		expect(landCalls).toEqual([]);
+		expect(pushes).toEqual([]);
+	});
+
+	test("a release review makes no snapshot", async () => {
+		const { store, loop, landCalls } = await snapshotSetup();
+		const release = await store.createTask("release v1.0.0");
+		await store.updateTask(release.id, {
+			releaseVersion: "v1.0.0",
+			base: "shaR",
+		});
+
+		await loop.runTurn(store.name, release.id);
+
+		expect(landCalls).toEqual([]);
+		expect(await logText(store, release.id)).not.toContain(
+			"mutation cache snapshot",
+		);
+	});
+
+	test("a review card that carries a release version makes no snapshot", async () => {
+		const { store, loop, landCalls } = await snapshotSetup();
+		const review = await reviewButtonCard(store);
+		await store.updateTask(review.id, { releaseVersion: "v1.0.0" });
+
+		await loop.runTurn(store.name, review.id);
+
+		expect(landCalls).toEqual([]);
+	});
+
+	test("a work card makes no snapshot", async () => {
+		const { store, loop, landCalls } = await snapshotSetup();
+		const work = await store.createTask("work please");
+
+		await loop.runTurn(store.name, work.id);
+
+		expect(landCalls).toEqual([]);
+		expect(await logText(store, work.id)).not.toContain(
+			"mutation cache snapshot",
+		);
+	});
+
+	test("a file over the cap stays out and the card log names it, the small file still lands", async () => {
+		const { store, loop, landCalls } = await snapshotSetup();
+		const big = join(store.mutationCacheDir, BIG);
+		writeFileSync(big, "");
+		truncateSync(big, MUTATION_CACHE_SNAPSHOT_MAX_BYTES + 1);
+		const review = await reviewButtonCard(store);
+
+		await loop.runTurn(store.name, review.id);
+
+		expect(landCalls).toHaveLength(1);
+		const sent = landCalls[0]![2] as { name: string }[];
+		expect(sent.map((f) => f.name)).toEqual([SMALL]);
+		expect(await logText(store, review.id)).toContain(
+			`! mutation cache snapshot: refused ${BIG} (${MUTATION_CACHE_SNAPSHOT_MAX_BYTES + 1} bytes)`,
+		);
+	});
+
+	test("a failed snapshot logs the failure and the review still settles done", async () => {
+		const { store, loop, pushes } = await snapshotSetup({
+			land: async () => {
+				throw new Error("local main (abc1234) is not origin/main (def5678)");
+			},
+		});
+		const review = await reviewButtonCard(store);
+
+		await loop.runTurn(store.name, review.id);
+
+		const after = (await store.getTask(review.id))!;
+		expect(after.stage).toBe("done");
+		expect(after.state).toBe("idle");
+		expect(after.needsReason).toBeNull();
+		expect(pushes).toEqual([]);
+		expect(await logText(store, review.id)).toContain(
+			"! mutation cache snapshot failed: local main (abc1234) is not origin/main (def5678)",
+		);
 	});
 });

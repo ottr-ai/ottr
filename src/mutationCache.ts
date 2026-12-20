@@ -26,7 +26,10 @@ import {
  * The board-side persistence of the Stryker incremental caches
  * (docs/specs/mutation-cache.md): one folder per project in the server-only
  * project state, seeded into review worktrees before the turn and copied back
- * after it settles, so a review run reuses the verdicts of the last one.
+ * after it settles, so a review run reuses the verdicts of the last one. A
+ * green Review button run also commits the folder as a git snapshot at
+ * `.mutation-cache/`, and the seed falls back to that snapshot for each name
+ * the board folder lacks (OTTR-1488).
  */
 
 /** The worktree-relative dir the Stryker configs write their caches into. */
@@ -37,6 +40,15 @@ export const MUTATION_CACHE_EXCLUDE = "reports/stryker-incremental-*.json";
 
 /** The copy-back's size cap for one cache file (OTTR-1444 gate assumption). */
 export const MUTATION_CACHE_MAX_BYTES = 50 * 1024 * 1024;
+
+/** The repo-relative dir that holds the git snapshot of the board caches. */
+export const MUTATION_CACHE_SNAPSHOT_DIR = ".mutation-cache";
+
+/** The snapshot's size cap for one committed file (OTTR-1488 gate assumption). */
+export const MUTATION_CACHE_SNAPSHOT_MAX_BYTES = 10 * 1024 * 1024;
+
+export const MUTATION_CACHE_SNAPSHOT_SUBJECT =
+	"chore: snapshot the Stryker incremental caches";
 
 /** Only these names travel, in either direction. */
 const CACHE_NAME_RE = /^stryker-incremental.*\.json$/;
@@ -54,6 +66,8 @@ export interface CacheTransferLog {
 export interface SeedResult {
 	seeded: string[];
 	skipped: string[];
+	/** The names of `seeded` that came from the git snapshot. */
+	fromSnapshot: string[];
 }
 
 export interface CopyBackResult {
@@ -124,12 +138,83 @@ function cacheFiles(cacheDir: string): string[] {
 	return out.sort();
 }
 
+/** One snapshot file's seed into `reports/`, read through the anchored walk: a
+ * symlink, a non-regular entry or an oversized file throws, never a follow.
+ * "skipped" when the worktree already holds a copy, "gone" when it vanished. */
+function seedOneFromSnapshot(
+	anchor: string,
+	src: string,
+	dst: string,
+): "seeded" | "skipped" | "gone" {
+	const st = statBelow(anchor, src);
+	if (st === null) return "gone";
+	if (st.size > MUTATION_CACHE_MAX_BYTES)
+		throw new Error(`larger than ${MUTATION_CACHE_MAX_BYTES} bytes`);
+	// Any worktree copy wins, whatever its mtime: a snapshot checkout's mtime means nothing.
+	if (statBelow(anchor, dst) !== null) return "skipped";
+	const bytes = readBelow(anchor, src, MUTATION_CACHE_MAX_BYTES);
+	if (bytes === null) return "gone";
+	writeBelow(anchor, dst, bytes, "truncate");
+	return "seeded";
+}
+
+/** Seeds each git snapshot file whose name the board cache lacks (`held`).
+ * A refused listing or file logs one line and never fails the seed. */
+async function seedFromSnapshot(
+	o: { worktreePath: string } & CacheTransferLog,
+	anchor: string,
+	held: ReadonlySet<string>,
+	r: SeedResult,
+): Promise<void> {
+	const snapshot = join(o.worktreePath, MUTATION_CACHE_SNAPSHOT_DIR);
+	const reports = join(o.worktreePath, MUTATION_CACHE_REPORTS_DIR);
+	let names: string[];
+	try {
+		names = listBelow(anchor, snapshot);
+	} catch (err) {
+		if (errCode(err) === "ENOENT") return;
+		// A planted symlink or FIFO at the snapshot dir itself: refuse once, and
+		// never list what it points at into the card log.
+		await o.log?.(
+			`! mutation cache seed: ${MUTATION_CACHE_SNAPSHOT_DIR}/ unreadable: ${reason(err)}`,
+		);
+		return;
+	}
+	for (const name of names.sort()) {
+		if (!CACHE_NAME_RE.test(name) || held.has(name)) continue;
+		let out: "seeded" | "skipped" | "gone";
+		try {
+			out = seedOneFromSnapshot(
+				anchor,
+				join(snapshot, name),
+				join(reports, name),
+			);
+		} catch (err) {
+			await o.log?.(
+				`! mutation cache seed: refused snapshot ${name}: ${reason(err)}`,
+			);
+			continue;
+		}
+		if (out === "skipped") r.skipped.push(name);
+		if (out !== "seeded") continue;
+		r.seeded.push(name);
+		r.fromSnapshot.push(name);
+	}
+	if (r.fromSnapshot.length > 0)
+		await o.log?.(
+			`+ mutation cache: seeded from the git snapshot ${r.fromSnapshot.join(", ")}`,
+		);
+}
+
 /**
  * Copies the saved cache files into the worktree's `reports/` dir. A file the
  * worktree already holds at the same mtime or newer is skipped, so a fresher
  * in-worktree cache (a killed earlier run) is never clobbered. The copy
  * preserves the saved file's times, which is what makes the copy-back's
- * "newer" comparison stateless. Returns the seeded and skipped names.
+ * "newer" comparison stateless. Then each name the board cache lacks seeds
+ * from the worktree's git snapshot (`.mutation-cache/`), unless `reports/`
+ * already holds it; the copy-back later saves it into the board cache.
+ * Returns the seeded and skipped names.
  */
 export async function seedMutationCache(
 	o: {
@@ -137,11 +222,11 @@ export async function seedMutationCache(
 		worktreePath: string;
 	} & CacheTransferLog,
 ): Promise<SeedResult> {
-	const seeded: string[] = [];
-	const skipped: string[] = [];
+	const r: SeedResult = { seeded: [], skipped: [], fromSnapshot: [] };
 	const anchor = trustedAnchor(o.worktreePath);
 	const reports = join(o.worktreePath, MUTATION_CACHE_REPORTS_DIR);
-	for (const name of cacheFiles(o.cacheDir)) {
+	const held = cacheFiles(o.cacheDir);
+	for (const name of held) {
 		const src = join(o.cacheDir, name);
 		const st = lstatSync(src);
 		if (st.size > MUTATION_CACHE_MAX_BYTES) {
@@ -152,17 +237,54 @@ export async function seedMutationCache(
 		}
 		const at = statBelow(anchor, join(reports, name));
 		if (at !== null && at.mtimeMs >= st.mtimeMs) {
-			skipped.push(name);
+			r.skipped.push(name);
 			continue;
 		}
 		const dst = join(reports, name);
 		writeBelow(anchor, dst, readFileSync(src), "truncate");
 		utimesSync(dst, st.atime, st.mtime);
-		seeded.push(name);
+		r.seeded.push(name);
 	}
-	if (seeded.length > 0)
-		await o.log?.(`+ mutation cache: seeded ${seeded.join(", ")}`);
-	return { seeded, skipped };
+	if (r.seeded.length > 0)
+		await o.log?.(`+ mutation cache: seeded ${r.seeded.join(", ")}`);
+	await seedFromSnapshot(o, anchor, new Set(held), r);
+	return r;
+}
+
+/** The board cache files a green review commits as the git snapshot: the
+ * seedable files of `cacheDir` with their bytes, and the ones over
+ * MUTATION_CACHE_SNAPSHOT_MAX_BYTES refused with their size. A missing dir
+ * yields nothing. Sorted by name. */
+export function collectSnapshotFiles(cacheDir: string): {
+	files: { name: string; content: Buffer; size: number }[];
+	refused: { name: string; size: number; reason: string }[];
+} {
+	const files: { name: string; content: Buffer; size: number }[] = [];
+	const refused: { name: string; size: number; reason: string }[] = [];
+	for (const name of cacheFiles(cacheDir)) {
+		const file = join(cacheDir, name);
+		const { size } = lstatSync(file);
+		if (size > MUTATION_CACHE_SNAPSHOT_MAX_BYTES) {
+			refused.push({
+				name,
+				size,
+				reason: `larger than ${MUTATION_CACHE_SNAPSHOT_MAX_BYTES} bytes`,
+			});
+			continue;
+		}
+		const content = readFileSync(file);
+		files.push({ name, content, size: content.length });
+	}
+	return { files, refused };
+}
+
+/** The snapshot commit message: the subject, a blank line, then one
+ * "<name>: <size> bytes" line per committed file. */
+export function snapshotMessage(
+	files: readonly { name: string; size: number }[],
+): string {
+	const body = files.map((f) => `${f.name}: ${f.size} bytes`).join("\n");
+	return `${MUTATION_CACHE_SNAPSHOT_SUBJECT}\n\n${body}`;
 }
 
 /** One matching cache file's copy-back: the stat checks, the mtime gate and the

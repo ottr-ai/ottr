@@ -98,8 +98,11 @@ incremental caches (`reports/stryker-incremental-<config>.json`), which git
 does not track. The board saves each project's caches in its server-only data
 dir (`<serverDir>/mutation-cache/`), seeds them into a review worktree before
 the turn starts, and copies the newer files back after the turn ends
-(docs/specs/mutation-cache.md). So an ordinary run and the Review button's
-full suite reuse results; a release measures everything fresh.
+(docs/specs/mutation-cache.md). After a green Review button run, the server
+also commits the saved caches to `.mutation-cache/` on the target as a backup,
+and a board with no saved cache seeds from that git snapshot. So an ordinary
+run and the Review button's full suite reuse results; a release measures
+everything fresh.
 
 ## Merge hold
 

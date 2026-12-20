@@ -14,10 +14,15 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	collectSnapshotFiles,
 	copyBackMutationCache,
 	MUTATION_CACHE_MAX_BYTES,
 	MUTATION_CACHE_REPORTS_DIR,
+	MUTATION_CACHE_SNAPSHOT_DIR,
+	MUTATION_CACHE_SNAPSHOT_MAX_BYTES,
+	MUTATION_CACHE_SNAPSHOT_SUBJECT,
 	seedMutationCache,
+	snapshotMessage,
 } from "./mutationCache.ts";
 
 const NAME = "stryker-incremental-main.json";
@@ -284,4 +289,243 @@ describe("copyBackMutationCache", () => {
 
 test("the cap matches the OTTR-1444 gate assumption", () => {
 	expect(MUTATION_CACHE_MAX_BYTES).toBe(50 * 1024 * 1024);
+});
+
+describe("seedMutationCache from the git snapshot", () => {
+	const A = "stryker-incremental-a.json";
+	const B = "stryker-incremental-b.json";
+
+	/** An empty board cache dir and a worktree whose snapshot dir holds `files`. */
+	function snapshotFixture(files: Record<string, string>): Fixture {
+		const root = dir("snap");
+		const cacheDir = join(root, "cache");
+		const wt = join(root, "wt");
+		mkdirSync(cacheDir, { recursive: true });
+		mkdirSync(join(wt, MUTATION_CACHE_SNAPSHOT_DIR), { recursive: true });
+		for (const [name, content] of Object.entries(files))
+			writeFileSync(snap({ cacheDir, wt }, name), content);
+		return { cacheDir, wt };
+	}
+	const snap = (f: Fixture, name: string): string =>
+		join(f.wt, MUTATION_CACHE_SNAPSHOT_DIR, name);
+
+	test("an empty board cache seeds the snapshot file into reports/", async () => {
+		const f = snapshotFixture({ [A]: "snapshot verdicts" });
+		const lines: string[] = [];
+		const r = await seedMutationCache({
+			cacheDir: f.cacheDir,
+			worktreePath: f.wt,
+			log: (line) => {
+				lines.push(line);
+			},
+		});
+		expect(r.seeded).toEqual([A]);
+		expect(r.fromSnapshot).toEqual([A]);
+		expect(readFileSync(inReports(f, A), "utf8")).toBe("snapshot verdicts");
+		expect(lines).toContain(
+			`+ mutation cache: seeded from the git snapshot ${A}`,
+		);
+	});
+
+	test("a board cache file wins over the snapshot file with the same name", async () => {
+		const f = snapshotFixture({ [A]: "snapshot A", [B]: "snapshot B" });
+		writeFileSync(join(f.cacheDir, A), "board A");
+		const r = await seedMutationCache({
+			cacheDir: f.cacheDir,
+			worktreePath: f.wt,
+		});
+		expect(readFileSync(inReports(f, A), "utf8")).toBe("board A");
+		expect(readFileSync(inReports(f, B), "utf8")).toBe("snapshot B");
+		expect(r.seeded).toEqual([A, B]);
+		expect(r.fromSnapshot).toEqual([B]);
+	});
+
+	test("the board cache alone seeds nothing from the snapshot", async () => {
+		const f = snapshotFixture({ [A]: "snapshot A" });
+		writeFileSync(join(f.cacheDir, A), "board A");
+		const r = await seedMutationCache({
+			cacheDir: f.cacheDir,
+			worktreePath: f.wt,
+		});
+		expect(r.fromSnapshot).toEqual([]);
+		expect(readFileSync(inReports(f, A), "utf8")).toBe("board A");
+	});
+
+	test("never overwrites a reports/ copy the worktree already holds, whatever its mtime", async () => {
+		const f = snapshotFixture({ [A]: "snapshot verdicts" });
+		mkdirSync(join(f.wt, MUTATION_CACHE_REPORTS_DIR), { recursive: true });
+		writeFileSync(inReports(f, A), "worktree verdicts");
+		const old = new Date(Date.UTC(2020, 0, 1));
+		utimesSync(inReports(f, A), old, old);
+		const r = await seedMutationCache({
+			cacheDir: f.cacheDir,
+			worktreePath: f.wt,
+		});
+		expect(r.seeded).toEqual([]);
+		expect(r.fromSnapshot).toEqual([]);
+		expect(r.skipped).toEqual([A]);
+		expect(readFileSync(inReports(f, A), "utf8")).toBe("worktree verdicts");
+	});
+
+	test("a symlink planted as a snapshot file is refused, not followed", async () => {
+		const f = snapshotFixture({});
+		const victim = join(dir("victim"), "outside.json");
+		writeFileSync(victim, "outside");
+		symlinkSync(victim, snap(f, A));
+		const lines: string[] = [];
+		const r = await seedMutationCache({
+			cacheDir: f.cacheDir,
+			worktreePath: f.wt,
+			log: (line) => {
+				lines.push(line);
+			},
+		});
+		expect(r.seeded).toEqual([]);
+		expect(r.fromSnapshot).toEqual([]);
+		expect(() => statSync(inReports(f, A))).toThrow();
+		expect(lines.join("\n")).toContain(`refused snapshot ${A}`);
+		expect(lines.join("\n")).not.toContain(victim);
+	});
+
+	test("a planted symlink at the snapshot dir refuses the listing without throwing", async () => {
+		const root = dir("snaplink");
+		const f: Fixture = { cacheDir: join(root, "cache"), wt: join(root, "wt") };
+		mkdirSync(f.wt, { recursive: true });
+		const target = join(dir("secret"), "target");
+		mkdirSync(target, { recursive: true });
+		writeFileSync(join(target, A), "secret verdicts");
+		symlinkSync(target, join(f.wt, MUTATION_CACHE_SNAPSHOT_DIR));
+		const lines: string[] = [];
+		const r = await seedMutationCache({
+			cacheDir: f.cacheDir,
+			worktreePath: f.wt,
+			log: (line) => {
+				lines.push(line);
+			},
+		});
+		expect(r.seeded).toEqual([]);
+		expect(lines).toHaveLength(1);
+		expect(lines[0]).toContain("unreadable");
+		expect(lines.join("\n")).not.toContain(A);
+	});
+
+	test("an oversized snapshot file is refused", async () => {
+		const f = snapshotFixture({ [A]: "start" });
+		truncateSync(snap(f, A), MUTATION_CACHE_MAX_BYTES + 1);
+		const lines: string[] = [];
+		const r = await seedMutationCache({
+			cacheDir: f.cacheDir,
+			worktreePath: f.wt,
+			log: (line) => {
+				lines.push(line);
+			},
+		});
+		expect(r.seeded).toEqual([]);
+		expect(lines.join("\n")).toContain("larger than");
+	});
+
+	test("ignores a name in the snapshot dir that matches no cache pattern", async () => {
+		const f = snapshotFixture({ "notes.json": "x" });
+		const r = await seedMutationCache({
+			cacheDir: f.cacheDir,
+			worktreePath: f.wt,
+		});
+		expect(r.seeded).toEqual([]);
+		expect(r.skipped).toEqual([]);
+		expect(() => statSync(inReports(f, "notes.json"))).toThrow();
+	});
+
+	test("a missing snapshot dir seeds nothing", async () => {
+		const root = dir("nosnap");
+		const wt = join(root, "wt");
+		mkdirSync(wt, { recursive: true });
+		const r = await seedMutationCache({
+			cacheDir: join(root, "cache"),
+			worktreePath: wt,
+		});
+		expect(r).toEqual({ seeded: [], skipped: [], fromSnapshot: [] });
+	});
+});
+
+describe("collectSnapshotFiles", () => {
+	test("accepts a small cache file with its bytes and refuses one over the cap with its size", () => {
+		const cacheDir = dir("collect");
+		writeFileSync(join(cacheDir, "stryker-incremental-a.json"), "verdicts");
+		const big = join(cacheDir, "stryker-incremental-big.json");
+		writeFileSync(big, "start");
+		truncateSync(big, MUTATION_CACHE_SNAPSHOT_MAX_BYTES + 1);
+		writeFileSync(join(cacheDir, "notes.json"), "x");
+		const r = collectSnapshotFiles(cacheDir);
+		expect(r.files).toEqual([
+			{
+				name: "stryker-incremental-a.json",
+				content: Buffer.from("verdicts"),
+				size: 8,
+			},
+		]);
+		expect(r.refused).toEqual([
+			{
+				name: "stryker-incremental-big.json",
+				size: MUTATION_CACHE_SNAPSHOT_MAX_BYTES + 1,
+				reason: `larger than ${MUTATION_CACHE_SNAPSHOT_MAX_BYTES} bytes`,
+			},
+		]);
+	});
+
+	test("accepts a file exactly at the cap", () => {
+		const cacheDir = dir("collect-cap");
+		const at = join(cacheDir, "stryker-incremental-cap.json");
+		writeFileSync(at, "");
+		truncateSync(at, MUTATION_CACHE_SNAPSHOT_MAX_BYTES);
+		const r = collectSnapshotFiles(cacheDir);
+		expect(r.refused).toEqual([]);
+		expect(r.files.map((x) => x.size)).toEqual([
+			MUTATION_CACHE_SNAPSHOT_MAX_BYTES,
+		]);
+	});
+
+	test("sorts by name and skips a symlink", () => {
+		const cacheDir = dir("collect-sort");
+		writeFileSync(join(cacheDir, "stryker-incremental-b.json"), "b");
+		writeFileSync(join(cacheDir, "stryker-incremental-a.json"), "a");
+		const victim = join(dir("victim"), "outside.json");
+		writeFileSync(victim, "outside");
+		symlinkSync(victim, join(cacheDir, "stryker-incremental-c.json"));
+		const r = collectSnapshotFiles(cacheDir);
+		expect(r.files.map((x) => x.name)).toEqual([
+			"stryker-incremental-a.json",
+			"stryker-incremental-b.json",
+		]);
+	});
+
+	test("a missing dir yields nothing", () => {
+		expect(collectSnapshotFiles(join(dir("collect-missing"), "none"))).toEqual({
+			files: [],
+			refused: [],
+		});
+	});
+});
+
+test("snapshotMessage: the subject, a blank line, then one size line per file", () => {
+	expect(
+		snapshotMessage([
+			{ name: "stryker-incremental-a.json", size: 12 },
+			{ name: "stryker-incremental-b.json", size: 3456 },
+		]),
+	).toBe(
+		[
+			MUTATION_CACHE_SNAPSHOT_SUBJECT,
+			"",
+			"stryker-incremental-a.json: 12 bytes",
+			"stryker-incremental-b.json: 3456 bytes",
+		].join("\n"),
+	);
+});
+
+test("the snapshot constants match the spec", () => {
+	expect(MUTATION_CACHE_SNAPSHOT_DIR).toBe(".mutation-cache");
+	expect(MUTATION_CACHE_SNAPSHOT_MAX_BYTES).toBe(10 * 1024 * 1024);
+	expect(MUTATION_CACHE_SNAPSHOT_SUBJECT).toBe(
+		"chore: snapshot the Stryker incremental caches",
+	);
 });

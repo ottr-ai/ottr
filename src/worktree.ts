@@ -4125,37 +4125,12 @@ export async function landFileOnTarget(
 	messages: { add: string; update: string },
 	identity: CommitIdentity | null = null,
 ): Promise<{ kind: "same" } | { kind: "landed"; sha: string; old: string }> {
-	const tracked = target.startsWith("origin/");
-	const branch = tracked ? target.slice("origin/".length) : target;
-	if (branch === "") throw new Error("the board has no target branch");
+	const { tracked, branch } = parseTarget(target);
 	const s = await openGitStub(mainPath, true);
 	if (!("run" in s))
 		throw new Error(`cannot open the main checkout: ${s.stderr.trim()}`);
 	try {
-		const head = await s.run(["symbolic-ref", "--quiet", "HEAD"]);
-		if (head.code !== 0 || head.stdout.trim() !== `refs/heads/${branch}`)
-			throw new Error(
-				`the main checkout does not have ${branch} checked out (HEAD is ${head.stdout.trim() || "detached"})`,
-			);
-		const refs = [`refs/heads/${branch}`];
-		if (tracked) refs.push(`refs/remotes/origin/${branch}`);
-		const [old = null, origin = null] = await Promise.all(
-			refs.map(async (ref) => {
-				const r = await s.run([
-					"rev-parse",
-					"--verify",
-					"--quiet",
-					`${ref}^{commit}`,
-				]);
-				return r.code === 0 ? r.stdout.trim() : null;
-			}),
-		);
-		if (old === null)
-			throw new Error(`local ${branch} has no commit to build on`);
-		if (tracked && old !== origin)
-			throw new Error(
-				`local ${branch} (${old.slice(0, 7)}) is not origin/${branch} (${origin?.slice(0, 7) ?? "missing"})`,
-			);
+		const old = await targetTip(s, branch, tracked);
 		const built = await commitFileOnBranch(
 			mainPath,
 			file,
@@ -4181,6 +4156,162 @@ export async function landFileOnTarget(
 				`${branch} moved to ${built.sha.slice(0, 7)}, but the index reset of ${file} failed: ${reset.stderr.trim()}`,
 			);
 		return { kind: "landed", sha: built.sha, old };
+	} finally {
+		s.close();
+	}
+}
+
+/** The board target as-is (`origin/<b>` or a bare `<b>`); throws on an empty branch. */
+function parseTarget(target: string): { tracked: boolean; branch: string } {
+	const tracked = target.startsWith("origin/");
+	const branch = tracked ? target.slice("origin/".length) : target;
+	if (branch === "") throw new Error("the board has no target branch");
+	return { tracked, branch };
+}
+
+/**
+ * The tip of local `branch`, read on the live-refs stub: the main checkout must have it
+ * checked out, and a tracked target must sit exactly at `origin/<branch>`. Throws the reason.
+ */
+async function targetTip(
+	s: GitStub,
+	branch: string,
+	tracked: boolean,
+): Promise<string> {
+	const head = await s.run(["symbolic-ref", "--quiet", "HEAD"]);
+	if (head.code !== 0 || head.stdout.trim() !== `refs/heads/${branch}`)
+		throw new Error(
+			`the main checkout does not have ${branch} checked out (HEAD is ${head.stdout.trim() || "detached"})`,
+		);
+	const refs = [`refs/heads/${branch}`];
+	if (tracked) refs.push(`refs/remotes/origin/${branch}`);
+	const [old = null, origin = null] = await Promise.all(
+		refs.map(async (ref) => {
+			const r = await s.run([
+				"rev-parse",
+				"--verify",
+				"--quiet",
+				`${ref}^{commit}`,
+			]);
+			return r.code === 0 ? r.stdout.trim() : null;
+		}),
+	);
+	if (old === null)
+		throw new Error(`local ${branch} has no commit to build on`);
+	if (tracked && old !== origin)
+		throw new Error(
+			`local ${branch} (${old.slice(0, 7)}) is not origin/${branch} (${origin?.slice(0, 7) ?? "missing"})`,
+		);
+	return old;
+}
+
+/** One plain path segment: no separator, no NUL, not `.` or `..`. */
+function isPlainSegment(name: string): boolean {
+	return name !== "" && name !== "." && name !== ".." && !/[/\\\0]/.test(name);
+}
+
+/**
+ * OTTR-1488 (docs/specs/mutation-cache.md, "Git snapshot"): the board commits `files` at
+ * `<dir>/<name>` straight onto the target, with the same target, HEAD and origin checks as
+ * landFileOnTarget. The commit is built with plumbing on a temporary index over the base
+ * (`origin/<b>` when tracked, else the local tip read), so the other entries of the base tree
+ * stay. Local `<b>` then moves with the expected old value, and only `dir` of the main
+ * checkout follows it, so the checkout reads clean. No card branch ref is written.
+ * "same" when `files` is empty or the tree does not change. Bad input or state throws.
+ */
+export async function landFilesOnTarget(
+	mainPath: string,
+	dir: string,
+	files: readonly { name: string; content: Buffer }[],
+	target: string,
+	message: string,
+	identity: CommitIdentity | null = null,
+): Promise<{ kind: "same" } | { kind: "landed"; sha: string; old: string }> {
+	if (!isPlainSegment(dir)) throw new Error(`bad snapshot dir: ${dir}`);
+	for (const f of files)
+		if (!isPlainSegment(f.name))
+			throw new Error(`bad snapshot file: ${f.name}`);
+	const { tracked, branch } = parseTarget(target);
+	if (files.length === 0) return { kind: "same" };
+	const s = await openGitStub(mainPath, true);
+	if (!("run" in s))
+		throw new Error(`cannot open the main checkout: ${s.stderr.trim()}`);
+	try {
+		const old = await targetTip(s, branch, tracked);
+		// The local-only base is the tip read above, so the guarded move below fails
+		// rather than drop a commit that lands on <b> in between.
+		const base = tracked ? `refs/remotes/origin/${branch}` : old;
+		const baseTree = await git(
+			["rev-parse", "--verify", `${base}^{tree}`],
+			mainPath,
+		);
+		if (baseTree.code !== 0)
+			throw new Error(
+				`cannot read the tree of ${base}: ${baseTree.stderr.trim()}`,
+			);
+		// A temporary index in the stub dir (a tmpdir mkdtemp that close() deletes):
+		// the main checkout's index stays untouched until the checkout below.
+		const indexed = (args: string[]) =>
+			git(args, mainPath, undefined, undefined, {
+				GIT_INDEX_FILE: path.join(s.dir, "snapshot-index"),
+			});
+		const read = await indexed(["read-tree", baseTree.stdout.trim()]);
+		if (read.code !== 0)
+			throw new Error(`git read-tree failed: ${read.stderr.trim()}`);
+		for (const f of files) {
+			const hash = await git(
+				["hash-object", "-w", "--stdin"],
+				mainPath,
+				undefined,
+				undefined,
+				undefined,
+				f.content.toString("utf8"),
+			);
+			if (hash.code !== 0)
+				throw new Error(`git hash-object failed: ${hash.stderr.trim()}`);
+			const add = await indexed([
+				"update-index",
+				"--add",
+				"--cacheinfo",
+				`100644,${hash.stdout.trim()},${dir}/${f.name}`,
+			]);
+			if (add.code !== 0)
+				throw new Error(`git update-index failed: ${add.stderr.trim()}`);
+		}
+		const tree = await indexed(["write-tree"]);
+		if (tree.code !== 0)
+			throw new Error(`git write-tree failed: ${tree.stderr.trim()}`);
+		if (tree.stdout.trim() === baseTree.stdout.trim()) return { kind: "same" };
+		const parent = await git(
+			["rev-parse", "--verify", `${base}^{commit}`],
+			mainPath,
+		);
+		if (parent.code !== 0)
+			throw new Error(`cannot resolve ${base}: ${parent.stderr.trim()}`);
+		const commit = await git(
+			[
+				...identityArgs(identity),
+				"commit-tree",
+				tree.stdout.trim(),
+				"-p",
+				parent.stdout.trim(),
+				"-m",
+				message,
+			],
+			mainPath,
+		);
+		if (commit.code !== 0)
+			throw new Error(`git commit-tree failed: ${commit.stderr.trim()}`);
+		const sha = commit.stdout.trim();
+		const moved = await s.run(["update-ref", `refs/heads/${branch}`, sha, old]);
+		if (moved.code !== 0)
+			throw new Error(`git update-ref failed: ${moved.stderr.trim()}`);
+		const sync = await s.run(["checkout", sha, "--", dir]);
+		if (sync.code !== 0)
+			throw new Error(
+				`${branch} moved to ${sha.slice(0, 7)}, but the checkout of ${dir} failed: ${sync.stderr.trim()}`,
+			);
+		return { kind: "landed", sha, old };
 	} finally {
 		s.close();
 	}

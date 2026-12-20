@@ -96,9 +96,12 @@ import {
 } from "./mergeTurnUid.ts";
 import { modelFallbacks, modelList, modelRoles } from "./models.ts";
 import {
+	collectSnapshotFiles,
 	copyBackMutationCache,
 	MUTATION_CACHE_EXCLUDE,
+	MUTATION_CACHE_SNAPSHOT_DIR,
 	seedMutationCache,
+	snapshotMessage,
 } from "./mutationCache.ts";
 import { parseProductionCheck } from "./productionCheck.ts";
 import type { GateCheck } from "./promptGate.ts";
@@ -353,6 +356,7 @@ import type {
 	isClean,
 	isIntegrated,
 	landFileOnTarget,
+	landFilesOnTarget,
 	MergePushOptions,
 	mergeHoldLanded,
 	mergeHoldMismatch,
@@ -1361,6 +1365,11 @@ export interface TurnOps {
 	 * <branch> moved with the expected old value, index entry reset). Optional like
 	 * commitFileOnBranch: absent parks with the not-wired reason. */
 	landFileOnTarget?: typeof landFileOnTarget;
+	/** OTTR-1488: lands the board's Stryker cache files as one commit in a repo dir on
+	 * the target (same guarded update-ref path as landFileOnTarget, then the dir is
+	 * checked out in the main checkout); "same" when the tree does not change. Optional:
+	 * absent skips the snapshot with a card-log line. */
+	landFilesOnTarget?: typeof landFilesOnTarget;
 	/** OTTR-800: deletes the pushed remote card branch when a PR-mode card ends (git() adds the host auth). */
 	deleteRemoteBranch?: typeof deleteRemoteBranch;
 	/** PR mode: adopts or opens the pull request for the card branch (gh via runGh). */
@@ -9238,6 +9247,16 @@ export function createTurnLoop(
 				await st.log(`! mutation cache copy-back failed: ${errmsg(err)}`);
 			}
 		}
+		// OTTR-1488: an answered Review button run passed every gate, the full mutation
+		// run included, so the board commits the cache it just saved as the git snapshot
+		// (docs/specs/mutation-cache.md "Git snapshot"). Release and delta reviews never do.
+		if (
+			st.idn.reviewCard &&
+			!st.idn.releaseCard &&
+			st.task.kind === "review" &&
+			st.result.outcome?.status === "answered"
+		)
+			await snapshotMutationCache(st);
 		await quarantineUntrackedFiles(st);
 		await shipMergeTurn(st);
 		const { facts, next } = await classifyTurnEnd(st);
@@ -9952,14 +9971,27 @@ export function createTurnLoop(
 			branch: cardBranch,
 			mainBase: landed.sha,
 		});
+		await pushLandedTarget(st, target, landed, "the rules file");
+	}
+
+	/** The push tail of a board landing on the target (landInterviewFile, OTTR-1365, and
+	 * snapshotMutationCache, OTTR-1488): an origin/<branch> target is pushed from the
+	 * server; a failed push sets mainUnpushed so the supervisor's repair retries it. A
+	 * local-only target keeps the commit local. `what` names the landed content. */
+	async function pushLandedTarget(
+		st: TurnSettle,
+		target: string,
+		landed: { sha: string; old: string },
+		what: string,
+	): Promise<void> {
 		if (!st.header.target.startsWith("origin/")) {
 			await st.log(
-				`- committed the rules file on ${target} at ${landed.sha.slice(0, 7)}; the target has no origin branch, so nothing is pushed`,
+				`- committed ${what} on ${target} at ${landed.sha.slice(0, 7)}; the target has no origin branch, so nothing is pushed`,
 			);
 			return;
 		}
 		await st.log(
-			`- committed the rules file on ${target} at ${landed.sha.slice(0, 7)} (was ${landed.old.slice(0, 7)})`,
+			`- committed ${what} on ${target} at ${landed.sha.slice(0, 7)} (was ${landed.old.slice(0, 7)})`,
 		);
 		const pushed = await ops
 			.serverMergePush(
@@ -9985,6 +10017,58 @@ export function createTurnLoop(
 				? `! the push of ${st.header.target} skipped; the supervisor retries it`
 				: `! the push of ${st.header.target} failed: ${pushed.error}; the supervisor retries it`,
 		);
+	}
+
+	/** OTTR-1488 (docs/specs/mutation-cache.md "Git snapshot"): after an answered Review
+	 * button run, commit the board's saved Stryker caches at .mutation-cache/<name> on the
+	 * target and push it like the rules-interview landing. Never parks and never throws:
+	 * every skip and failure is one card-log line, and the review result stands. No
+	 * mainBase write: the card is a review, not a merge; the board's pushed head alone
+	 * lets the main guards accept the board's own move. */
+	async function snapshotMutationCache(st: TurnSettle): Promise<void> {
+		try {
+			const skip = (reason: string) =>
+				st.log(`- mutation cache snapshot skipped: ${reason}`);
+			if (st.header.settings.prMode === true || st.e.protectedTarget === true)
+				return await skip(
+					"the project ships through pull requests, so the board never pushes the target",
+				);
+			const target = localTargetBranch(st.header.target);
+			if (target === null)
+				return await skip("the project has no target branch");
+			const landOp = ops.landFilesOnTarget;
+			if (landOp === undefined)
+				return await skip("the server's snapshot step is not wired");
+			const { files, refused } = collectSnapshotFiles(
+				st.store.mutationCacheDir,
+			);
+			for (const r of refused)
+				await st.log(
+					`! mutation cache snapshot: refused ${r.name} (${r.size} bytes): ${r.reason}`,
+				);
+			if (files.length === 0)
+				return await skip("the board cache holds no file to commit");
+			const landed = await landOp(
+				st.e.path,
+				MUTATION_CACHE_SNAPSHOT_DIR,
+				files,
+				st.header.target,
+				snapshotMessage(files),
+				(await ops.commitIdentity?.()) ?? null,
+			);
+			if (landed.kind === "same") {
+				await st.log("- mutation cache snapshot: unchanged");
+				return;
+			}
+			recordMainUpdate(st, landed.sha);
+			for (const f of files)
+				await st.log(
+					`- mutation cache snapshot ${landed.sha.slice(0, 7)}: ${f.name} ${f.size} bytes`,
+				);
+			await pushLandedTarget(st, target, landed, "the mutation cache snapshot");
+		} catch (err) {
+			await st.log(`! mutation cache snapshot failed: ${errmsg(err)}`);
+		}
 	}
 
 	/** Appends the GitHub-API hint under a bare 401/403; the git error stands alone

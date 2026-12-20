@@ -2361,7 +2361,8 @@ A snapshot does not hold these items. After a restore, do this for each:
   everything opens as before.
 - The fork mirror caches (`forks/<id>.git`): the next fork run makes them again.
 - The saved Stryker mutation caches (`mutation-cache/` in the server dir): the
-  next review run fills the folder again ([docs/specs/mutation-cache.md](specs/mutation-cache.md)).
+  next review run seeds from the git snapshot in `.mutation-cache/` and fills the
+  folder again ([docs/specs/mutation-cache.md](specs/mutation-cache.md)).
 - The task data on the `ottr-data` volume (sessions, logs, images, handoffs): it is a
   different volume. The restore does not change it, and a lost `ottr-data` volume does not
   come back from a snapshot.

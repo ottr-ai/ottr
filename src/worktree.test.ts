@@ -56,6 +56,7 @@ import {
 	isClean,
 	isIntegrated,
 	landFileOnTarget,
+	landFilesOnTarget,
 	mergeHoldLanded,
 	mergeHoldMismatch,
 	originRemoteUrl,
@@ -7015,6 +7016,184 @@ describe("landFileOnTarget (OTTR-1365)", () => {
 			).rejects.toThrow("no target branch");
 		expect(await must(main, "rev-parse", "refs/heads/main")).toBe(base);
 		expect(await must(main, "status", "--porcelain")).toBe("?? AGENTS.md");
+	});
+});
+
+// OTTR-1488: the board commits its Stryker incremental caches as a snapshot on the target.
+describe("landFilesOnTarget (OTTR-1488)", () => {
+	const message =
+		"chore: snapshot the Stryker incremental caches\n\na.json: 3 bytes\nb.json: 3 bytes";
+	const file = (name: string, text: string) => ({
+		name,
+		content: Buffer.from(text),
+	});
+
+	// A local-only target: a plain repo with no remote, the board target a bare "main".
+	async function localRepo(): Promise<{ main: string; base: string }> {
+		const main = join(repo(), "main");
+		await must(dirname(main), "init", "-q", "-b", "main", main);
+		await must(main, "config", "core.excludesFile", "");
+		writeFileSync(join(main, "src.txt"), "s");
+		await must(main, "add", ".");
+		await must(main, "commit", "-q", "-m", "init");
+		return { main, base: await must(main, "rev-parse", "HEAD") };
+	}
+
+	test("lands the files under the dir on a local target and leaves the checkout clean", async () => {
+		const { main, base } = await localRepo();
+
+		const r = await landFilesOnTarget(
+			main,
+			".mutation-cache",
+			[file("a.json", '{"a":1}'), file("b.json", '{"b":2}')],
+			"main",
+			message,
+		);
+
+		expect(r).toEqual({ kind: "landed", sha: expect.any(String), old: base });
+		if (r.kind !== "landed") return;
+		expect(await must(main, "rev-parse", "HEAD")).toBe(r.sha);
+		expect(await must(main, "rev-parse", `${r.sha}^`)).toBe(base);
+		expect(await must(main, "show", "HEAD:.mutation-cache/a.json")).toBe(
+			'{"a":1}',
+		);
+		expect(await must(main, "show", "HEAD:.mutation-cache/b.json")).toBe(
+			'{"b":2}',
+		);
+		expect(await must(main, "show", "HEAD:src.txt")).toBe("s");
+		expect(await must(main, "log", "-1", "--format=%s", r.sha)).toBe(
+			"chore: snapshot the Stryker incremental caches",
+		);
+		expect(await must(main, "log", "-1", "--format=%b", r.sha)).toBe(
+			"a.json: 3 bytes\nb.json: 3 bytes",
+		);
+		expect(await must(main, "status", "--porcelain")).toBe("");
+		expect(readFileSync(join(main, ".mutation-cache", "a.json"), "utf8")).toBe(
+			'{"a":1}',
+		);
+		// No card branch ref: main is the only branch.
+		expect(
+			await must(main, "for-each-ref", "--format=%(refname)", "refs/heads"),
+		).toBe("refs/heads/main");
+	});
+
+	test("the same bytes again land nothing", async () => {
+		const { main } = await localRepo();
+		const files = [file("a.json", '{"a":1}'), file("b.json", '{"b":2}')];
+		const r = await landFilesOnTarget(
+			main,
+			".mutation-cache",
+			files,
+			"main",
+			message,
+		);
+		if (r.kind !== "landed") throw new Error("the first landing failed");
+
+		expect(
+			await landFilesOnTarget(main, ".mutation-cache", files, "main", message),
+		).toEqual({ kind: "same" });
+		expect(await must(main, "rev-parse", "HEAD")).toBe(r.sha);
+		expect(
+			await landFilesOnTarget(main, ".mutation-cache", [], "main", message),
+		).toEqual({ kind: "same" });
+		expect(await must(main, "rev-parse", "HEAD")).toBe(r.sha);
+	});
+
+	test("an update of one file keeps the other file in the tree", async () => {
+		const { main } = await localRepo();
+		const first = await landFilesOnTarget(
+			main,
+			".mutation-cache",
+			[file("a.json", '{"a":1}'), file("b.json", '{"b":2}')],
+			"main",
+			message,
+		);
+		if (first.kind !== "landed") throw new Error("the first landing failed");
+
+		const r = await landFilesOnTarget(
+			main,
+			".mutation-cache",
+			[file("a.json", '{"a":9}')],
+			"main",
+			"chore: snapshot the Stryker incremental caches\n\na.json: 7 bytes",
+		);
+
+		expect(r).toEqual({
+			kind: "landed",
+			sha: expect.any(String),
+			old: first.sha,
+		});
+		expect(await must(main, "show", "HEAD:.mutation-cache/a.json")).toBe(
+			'{"a":9}',
+		);
+		expect(await must(main, "show", "HEAD:.mutation-cache/b.json")).toBe(
+			'{"b":2}',
+		);
+		expect(await must(main, "status", "--porcelain")).toBe("");
+	});
+
+	test("an origin target with local main off origin/main throws and moves nothing", async () => {
+		const dir = repo();
+		const bare = join(dir, "origin.git");
+		const main = join(dir, "main");
+		await must(dir, "init", "-q", "--bare", "-b", "main", bare);
+		await must(dir, "init", "-q", "-b", "main", main);
+		await must(main, "config", "core.excludesFile", "");
+		await must(main, "commit", "-q", "--allow-empty", "-m", "init");
+		await must(main, "remote", "add", "origin", bare);
+		await must(main, "push", "-q", "-u", "origin", "main");
+		await must(main, "commit", "-q", "--allow-empty", "-m", "local only");
+		const ahead = await must(main, "rev-parse", "HEAD");
+
+		await expect(
+			landFilesOnTarget(
+				main,
+				".mutation-cache",
+				[file("a.json", '{"a":1}')],
+				"origin/main",
+				message,
+			),
+		).rejects.toThrow("is not origin/main");
+		expect(await must(main, "rev-parse", "refs/heads/main")).toBe(ahead);
+		expect(await must(main, "status", "--porcelain")).toBe("");
+	});
+
+	test("a checkout on another branch throws and moves nothing", async () => {
+		const { main, base } = await localRepo();
+		await must(main, "checkout", "-q", "-b", "side");
+
+		await expect(
+			landFilesOnTarget(
+				main,
+				".mutation-cache",
+				[file("a.json", '{"a":1}')],
+				"main",
+				message,
+			),
+		).rejects.toThrow("does not have main checked out");
+		expect(await must(main, "rev-parse", "refs/heads/main")).toBe(base);
+		expect(await must(main, "rev-parse", "HEAD")).toBe(base);
+	});
+
+	test("a bad file name or dir throws and moves nothing", async () => {
+		const { main, base } = await localRepo();
+
+		for (const name of ["../x.json", "a/b.json", "a\\b.json", "..", ".", ""])
+			await expect(
+				landFilesOnTarget(
+					main,
+					".mutation-cache",
+					[file(name, "{}")],
+					"main",
+					message,
+				),
+			).rejects.toThrow("bad snapshot file");
+		for (const dir of ["a/b", "..", ""])
+			await expect(
+				landFilesOnTarget(main, dir, [file("a.json", "{}")], "main", message),
+			).rejects.toThrow("bad snapshot dir");
+		expect(await must(main, "rev-parse", "HEAD")).toBe(base);
+		expect(existsSync(join(main, "x.json"))).toBe(false);
 	});
 });
 
