@@ -29,8 +29,11 @@ const { gitExe } = worktree;
 import {
 	classifySeedResults,
 	type Deps,
+	detachedStillRuns,
+	dockerDep,
 	dropBunDotenv,
 	envFileValues,
+	runningServices,
 	seedOnlyUpdate,
 	seedPartialRecord,
 	updateImage,
@@ -8260,5 +8263,98 @@ describe("sidecar and seed survivor kills", () => {
 				if (c.calls) expect(f.calls).toEqual(c.calls);
 			}
 		}, 60_000);
+	});
+});
+
+describe("the real docker dep reads data only from stdout", () => {
+	const WARN =
+		'time="2026-12-21T20:13:00Z" level=warning msg="The \\"MIRROR_GID\\" variable is not set. Defaulting to a blank string."';
+	/** A fake docker binary: the compose warning on stderr, then `stdout` on stdout. */
+	function fakeDocker(stdout: string, code = 0): { exe: string; dir: string } {
+		const dir = mkdtempSync(join(tmpdir(), "ottr-fake-docker-"));
+		const exe = join(dir, "docker");
+		writeFileSync(
+			exe,
+			`#!/bin/sh\nprintf '%s\\n' '${WARN.replaceAll("'", "'\\''")}' >&2\nprintf '%s\\n' '${stdout}'\nexit ${code}\n`,
+			{ mode: 0o755 },
+		);
+		return { exe, dir };
+	}
+	function deps(exe: string, dir: string, logs: string[]): Deps {
+		const log = (line: string) => logs.push(line);
+		return {
+			docker: dockerDep(dir, log, exe),
+			log,
+			wait: async () => {},
+			now: () => 0,
+		};
+	}
+	const stop = (why: string) => {
+		throw new Error(`stopped: ${why}`);
+	};
+
+	test("a compose warning on stderr leaves the detached-runs answer idle", async () => {
+		const { exe, dir } = fakeDocker("[]");
+		try {
+			const logs: string[] = [];
+			const r = await detachedStillRuns(
+				deps(exe, dir, logs),
+				["-f", "c.yml"],
+				"vm-runner",
+				stop,
+			);
+			expect(r).toEqual({ kind: "idle" });
+			expect(logs).toEqual([`note: docker wrote on stderr: ${WARN}`]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("the service list ignores warning lines on stderr, and notes them once", async () => {
+		const { exe, dir } = fakeDocker("server\nworker-a");
+		try {
+			const logs: string[] = [];
+			const d = deps(exe, dir, logs);
+			expect(await runningServices(d, ["-f", "c.yml"], stop)).toEqual([
+				"server",
+				"worker-a",
+			]);
+			expect(await runningServices(d, ["-f", "c.yml"], stop)).toEqual([
+				"server",
+				"worker-a",
+			]);
+			expect(logs).toEqual([`note: docker wrote on stderr: ${WARN}`]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a failed call keeps docker's stderr text for the stop reason", async () => {
+		const { exe, dir } = fakeDocker("", 1);
+		try {
+			const logs: string[] = [];
+			const r = await dockerDep(dir, (l) => logs.push(l), exe)("ps");
+			expect(r.code).toBe(1);
+			expect(r.out).toContain("MIRROR_GID");
+			expect(logs).toEqual([]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("progress output of a build is no note", async () => {
+		const { exe, dir } = fakeDocker("");
+		try {
+			const logs: string[] = [];
+			const r = await dockerDep(dir, (l) => logs.push(l), exe)(
+				"compose",
+				"build",
+				"server",
+			);
+			expect(r).toEqual({ code: 0, out: "\n" });
+			expect(logs).toEqual([]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

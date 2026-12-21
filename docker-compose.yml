@@ -730,13 +730,13 @@ services:
         # on every run — the worker image carries the exact algorithm
         # (projectTurnUid("_mirror").gid), and src/mirror.ts re-asserts the
         # same shape at every turn start.
-        MIRROR_GID=$(bun -e 'const m = await import("/app/src/turnUid.ts"); process.stdout.write(String(m.projectTurnUid("_mirror").gid));')
+        MIRROR_GID=$$(bun -e 'const m = await import("/app/src/turnUid.ts"); process.stdout.write(String(m.projectTurnUid("_mirror").gid));')
         mkdir -p /data/_mirror
-        chown 0:"$MIRROR_GID" /data/_mirror
+        chown 0:"$$MIRROR_GID" /data/_mirror
         chmod 0750 /data/_mirror
         if [ -f /tls/ca.pem ] && [ -f /tls/cert.pem ] && \
            [ -f /tls/key.pem ] && [ -f /data/_mirror/ca.pem ]; then
-          chown 0:"$MIRROR_GID" /data/_mirror/ca.pem
+          chown 0:"$$MIRROR_GID" /data/_mirror/ca.pem
           chmod 0444 /data/_mirror/ca.pem
           echo "mirror certs exist; keeping them"
           exit 0
@@ -766,7 +766,7 @@ services:
         # root:<gid> 0444, so no project uid can replace it and the root
         # daemons read it regardless. The path matches the workers'
         # OTTR_DATA_DIR mount.
-        install -o 0 -g "$MIRROR_GID" -m 0444 /tls/ca.pem /data/_mirror/ca.pem
+        install -o 0 -g "$$MIRROR_GID" -m 0444 /tls/ca.pem /data/_mirror/ca.pem
         # Maven cache volume: pre-own the root for reposilite's PUID default
         # (977). This one-off runs first (reposilite depends_on it), so the
         # fresh volume takes the ownership and the entrypoint skips its chown

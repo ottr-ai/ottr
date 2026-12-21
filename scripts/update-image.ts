@@ -43,7 +43,7 @@ import type { CanaryView } from "../src/types.ts";
 import { type GitResult, git, redact } from "../src/worktree.ts";
 
 export interface Deps {
-	/** `docker <args>` in the checkout: exit code and output. */
+	/** `docker <args>` in the checkout: exit code and stdout (stderr, then stdout, on failure). */
 	docker: (...args: string[]) => Promise<{ code: number; out: string }>;
 	log: (line: string) => void;
 	/** Pause between two turn counts while the board finishes its turns. */
@@ -168,7 +168,7 @@ const CONNECT_LIMIT_MS = HOLD_LIMIT_MS / 12;
 const CANARY_POLL_MS = 5_000;
 const CANARY_LIMIT_MS = 20 * 60_000;
 
-/** The real docker dep puts stderr first: compose warnings come before the answer's last line. */
+/** The last output line: a one-line answer, after any lines a container prints before it. */
 const lastLine = (out: string): string =>
 	out.trim().split("\n").at(-1)?.trim() ?? "";
 
@@ -907,7 +907,7 @@ async function buildVmRunner(
 }
 
 /** One ps of the running services; a ps that fails stops the run (fails closed). */
-async function runningServices(
+export async function runningServices(
 	d: Deps,
 	compose: string[],
 	stop: (why: string) => number,
@@ -1651,7 +1651,7 @@ async function holdForRoll(
  * would kill the run nobody can see. The probe execs in the worker's own
  * container, not the server.
  */
-async function detachedStillRuns(
+export async function detachedStillRuns(
 	d: Deps,
 	compose: string[],
 	service: string,
@@ -3208,13 +3208,11 @@ if (import.meta.main) {
 	for (const [key, value] of Object.entries(envFileValues(compose))) {
 		if (process.env[key] === undefined) process.env[key] = value;
 	}
+	const log = (line: string) =>
+		console.log(`${new Date().toISOString()} ${line}`);
 	const d: Deps = {
-		docker: async (...args) => {
-			const r = await $`docker ${args}`.cwd(repo).nothrow().quiet();
-			// stderr first: compose warnings must not land after the turn count.
-			return { code: r.exitCode, out: `${r.stderr}${r.stdout}` };
-		},
-		log: (line) => console.log(`${new Date().toISOString()} ${line}`),
+		docker: dockerDep(repo, log),
+		log,
 		wait: (ms) => Bun.sleep(ms),
 		now: Date.now,
 	};

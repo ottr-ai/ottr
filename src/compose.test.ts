@@ -1,7 +1,9 @@
 // Pins compose and CI infrastructure shape: BuildKit isolation and disposable
 // PostgreSQL tests. These checks do not prove container or database behavior.
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 // biome-ignore lint/suspicious/noExplicitAny: compose YAML has no schema in this repo
 type Service = Record<string, any>;
