@@ -987,15 +987,17 @@ async function gateSlotFetch(
 	return { ok: true, body: parsed };
 }
 
-// The acquire loop (docs/specs/full-suite-slot.md): each request long-polls at
-// most stepMs server-side (the client adds no sleep), and a queued answer
-// costs its stepMs against budgetMs, so every request stays bounded and the
-// budget is the loop's only other bound. On grant it returns the granted
-// line; when the budget is spent, or the board's drain estimate for the queue
-// position exceeds the budget left (OTTR-1494: a deep queue cannot drain in
-// time, so further polls only add wall time before the same park), it stamps
-// the board-queue hold (idempotent) and returns the GATE_SLOT_WAIT marker the
-// runner's classifier maps to a queued card.
+// The acquire loop (docs/specs/full-suite-slot.md): the first request is a
+// zero-wait probe (OTTR-1499), so the board's drain estimate arrives before any
+// long poll; every later request long-polls at most stepMs server-side (the
+// client adds no sleep), and a queued answer costs its wait against budgetMs,
+// so every request stays bounded and the budget is the loop's only other
+// bound. On grant it returns the granted line; when the budget is spent, or
+// the board's drain estimate for the queue position exceeds the budget left
+// (OTTR-1494: a deep queue cannot drain in time, so further polls only add
+// wall time before the same park), it stamps the board-queue hold
+// (idempotent) and returns the GATE_SLOT_WAIT marker the runner's classifier
+// maps to a queued card.
 async function gateSlotAcquire(
 	env: BoardEnv,
 	gateClass: "suite" | "mutation",
@@ -1003,17 +1005,19 @@ async function gateSlotAcquire(
 	stepMs: number,
 ): Promise<string> {
 	let waitedMs = 0;
+	let waitMs = 0;
 	let position: number | null = null;
 	while (true) {
 		const out = await gateSlotFetch(env, "POST", "/api/gate-slot/acquire", {
 			class: gateClass,
-			waitMs: stepMs,
+			waitMs,
 		});
 		if (!out.ok) return out.text;
 		if (out.body.status === "granted")
 			return `gate slot granted (class ${gateClass})`;
 		if (typeof out.body.position === "number") position = out.body.position;
-		waitedMs += stepMs;
+		waitedMs += waitMs;
+		waitMs = stepMs;
 		const drainMs = out.body.drainEstimateMs;
 		const undrainable =
 			typeof drainMs === "number" && drainMs > budgetMs - waitedMs;

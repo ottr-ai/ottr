@@ -72,8 +72,11 @@ gate_slot { action: "release" }
 gate_slot { action: "status" }
 ```
 
-- `acquire`: the tool loops over `POST /api/gate-slot/acquire`; one request
-  long-polls at most `waitSeconds` (default and cap 240). The step holds
+- `acquire`: the tool loops over `POST /api/gate-slot/acquire`. The first
+  request is a probe with `waitMs` 0 (OTTR-1499): it takes a free slot or
+  returns the queue position and the drain estimate at once, and it costs
+  nothing against the budget. Each later request long-polls at most
+  `waitSeconds` (default and cap 240). The step holds
   under Bun's 300-second idle fetch cut (Bun closes a fetch socket after 300
   seconds without bytes, and a long poll sends no bytes), and the client sets
   no idle cut of its own (`longWaitFetchInit`, OTTR-1432). On `granted` the
@@ -91,10 +94,11 @@ gate_slot { action: "status" }
   gates, floored at `GATE_DRAIN_FLOOR_MS` (600 s) per gate. The constants live in
   `src/gateSlot.ts`. Only gates that ended with a release count; the holder's
   in-progress time does not. The history is in memory, so after a board restart
-  the estimate uses the floor. After each step, when the estimate is larger than
-  the budget that is left, the tool stamps the board-queue hold and returns the
-  same `GATE_SLOT_WAIT` marker at once. When the estimate fits, the tool keeps
-  the poll until it gets the slot or the budget ends.
+  the estimate uses the floor. After the probe and after each step, when the
+  estimate is larger than the budget that is left, the tool stamps the
+  board-queue hold and returns the same `GATE_SLOT_WAIT` marker at once, so a
+  deep queue parks in seconds, not after a 240 s step. When the estimate fits,
+  the tool keeps the poll until it gets the slot or the budget ends.
 - Each loop returns one progress line, so a waiting turn never looks idle to
   the supervisor's stale pass (30-minute idle threshold; 240-second requests
   stay far below it). A normal turn has no wall-clock kill; the loop's own

@@ -2404,7 +2404,7 @@ describe("gate_slot tool", () => {
 		expect(tool?.description).toContain("needs_you");
 	});
 
-	test("acquire grants after one bounded request and carries the run token", async () => {
+	test("acquire grants on the zero-wait probe and carries the run token", async () => {
 		setEnv(slotEnv);
 		let seen: { url: string; init: RequestInit } | null = null;
 		let calls = 0;
@@ -2427,10 +2427,11 @@ describe("gate_slot tool", () => {
 			"x-run-token": "run-token",
 			origin: "http://ottr:8080",
 		});
-		// The default step is one 240 s long-poll; the server holds the wait.
+		// OTTR-1499: the first request is a zero-wait probe, so a free slot
+		// grants without any long poll.
 		expect(JSON.parse(String(seen!.init.body))).toEqual({
 			class: "suite",
-			waitMs: 240000,
+			waitMs: 0,
 		});
 		// OTTR-1432: the acquire long poll sends no bytes until the server's
 		// step ends, so the init sets no client idle cut.
@@ -2441,7 +2442,8 @@ describe("gate_slot tool", () => {
 		setEnv(slotEnv);
 		const progress = captureProgress();
 		try {
-			// The stub's own bodies: the loop must keep every waitMs at the cap.
+			// The stub's own bodies: after the zero-wait probe, the loop must keep
+			// every waitMs at the cap.
 			const waits: Array<{ waitMs: number }> = [];
 			let n = 0;
 			globalThis.fetch = (async (_url: string | URL, init: RequestInit) => {
@@ -2466,7 +2468,7 @@ describe("gate_slot tool", () => {
 			});
 			expect(text(out)).toBe("gate slot granted (class mutation)");
 			expect(n).toBe(3);
-			for (const body of waits) expect(body.waitMs).toBe(240000);
+			expect(waits.map((b) => b.waitMs)).toEqual([0, 240000, 240000]);
 			expect(progress.lines).toEqual([
 				"gate slot queued, position 2\n",
 				"gate slot queued, position 1\n",
@@ -2489,7 +2491,8 @@ describe("gate_slot tool", () => {
 					status: 200,
 				});
 			}) as unknown as typeof fetch;
-			// A 2 s budget is spent by the first queued 240 s step.
+			// The zero-wait probe spends nothing; the first queued 240 s step
+			// spends the 2 s budget.
 			const out = await fakePi().gate_slot!.execute("t1", {
 				action: "acquire",
 				class: "mutation",
@@ -2500,27 +2503,34 @@ describe("gate_slot tool", () => {
 			);
 			expect(urls).toEqual([
 				"http://ottr:8080/api/gate-slot/acquire",
+				"http://ottr:8080/api/gate-slot/acquire",
 				"http://ottr:8080/api/gate-slot/queue",
 			]);
-			expect(bodies[0]).toEqual({ class: "mutation", waitMs: 240000 });
-			expect(bodies[1]).toEqual({ class: "mutation" });
-			// The marker is the answer; no stray progress line rides along.
-			expect(progress.lines).toEqual([]);
+			expect(bodies[0]).toEqual({ class: "mutation", waitMs: 0 });
+			expect(bodies[1]).toEqual({ class: "mutation", waitMs: 240000 });
+			expect(bodies[2]).toEqual({ class: "mutation" });
+			// One progress line for the probe; the marker is the answer.
+			expect(progress.lines).toEqual(["gate slot queued, position 3\n"]);
 		} finally {
 			progress.restore();
 		}
 	});
 
-	// OTTR-1494: a queue whose drain estimate exceeds the budget left cannot
-	// drain in time, so the loop parks on the first answer instead of polling
-	// out the whole default budget (ten 240 s steps).
-	test("an undrainable queue parks on the first answer, before the budget is spent", async () => {
+	// OTTR-1494, OTTR-1499: a queue whose drain estimate exceeds the budget left
+	// cannot drain in time, so the loop parks on the zero-wait probe's answer
+	// before any long poll (OTTR-1484 polled the full 2400 s budget five times).
+	// The stub never answers a long poll (waitMs > 0), as a deep queue's board
+	// holds it for the whole step, so a loop that long-polls first misses the
+	// bound and times out.
+	test("an undrainable queue parks on the probe, in seconds, with the exact marker line", async () => {
 		setEnv(slotEnv);
 		const progress = captureProgress();
 		try {
 			const urls: string[] = [];
-			globalThis.fetch = (async (url: string | URL) => {
+			globalThis.fetch = (async (url: string | URL, init: RequestInit) => {
 				urls.push(String(url));
+				const body = JSON.parse(String(init.body)) as { waitMs?: number };
+				if ((body.waitMs ?? 0) > 0) return new Promise<Response>(() => {});
 				return new Response(
 					JSON.stringify({
 						status: "queued",
@@ -2530,11 +2540,14 @@ describe("gate_slot tool", () => {
 					{ status: 200 },
 				);
 			}) as unknown as typeof fetch;
+			const started = performance.now();
 			const out = await fakePi().gate_slot!.execute("t1", {
 				action: "acquire",
 				class: "suite",
 			});
-			expect(text(out)).toStartWith("GATE_SLOT_WAIT position=11 — ");
+			expect(performance.now() - started).toBeLessThan(10_000);
+			// The classifier keys on this exact marker line (src/runner.ts).
+			expect(text(out).split(" — ")[0]).toBe("GATE_SLOT_WAIT position=11");
 			expect(urls).toEqual([
 				"http://ottr:8080/api/gate-slot/acquire",
 				"http://ottr:8080/api/gate-slot/queue",
@@ -2543,7 +2556,7 @@ describe("gate_slot tool", () => {
 		} finally {
 			progress.restore();
 		}
-	});
+	}, 15000);
 
 	test("a drainable queue keeps polling and takes the slot when the holder releases", async () => {
 		setEnv(slotEnv);
@@ -2631,14 +2644,16 @@ describe("gate_slot tool", () => {
 			const out = await fakePi().gate_slot!.execute("t1", {
 				action: "acquire",
 				class: "suite",
-				// Step 2 s, budget 6 s: three held steps spend the budget, so the
-				// loop ends on the GATE_SLOT_WAIT marker, never an error text.
+				// Step 2 s, budget 6 s: the zero-wait probe plus three held steps
+				// spend the budget, so the loop ends on the GATE_SLOT_WAIT marker,
+				// never an error text.
 				waitSeconds: 2,
 				budgetSeconds: 6,
 			});
 			expect(text(out)).toContain("GATE_SLOT_WAIT position=1");
 			expect(text(out)).not.toContain("unreachable");
 			expect(progress.lines).toEqual([
+				"gate slot queued, position 1\n",
 				"gate slot queued, position 1\n",
 				"gate slot queued, position 1\n",
 			]);
