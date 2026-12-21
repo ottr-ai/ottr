@@ -223,6 +223,10 @@ export async function runSandboxJob(
 	// members, so a dereferenced copy is the only layout that unpacks whole.
 	// The tree comes from the checkout's working install, so it can skew the
 	// packed ref; reusing it beats leaving every dependency lead blocked.
+	// --append keeps git archive's ustar format, whose header holds a uid and
+	// gid of at most 2097151, and every per-project turn gid is above that
+	// (VELV-421): store 0/0 instead, the owner git archive writes too. The
+	// guest does not read the owner.
 	try {
 		const nodeModules = join(checkout, "node_modules");
 		let nmExists = false;
@@ -238,6 +242,9 @@ export async function runSandboxJob(
 				"--file",
 				targetTar,
 				"--hard-dereference",
+				"--numeric-owner",
+				"--owner=0",
+				"--group=0",
 				"--directory",
 				checkout,
 				"node_modules",

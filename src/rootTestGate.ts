@@ -34,6 +34,7 @@ export const ROOT_GATE_FILES = [
 	"src/mainCheckout.test.ts",
 	"src/mergeHome.test.ts",
 	"src/mergeTurnUid.security.test.ts",
+	"src/sandboxRun.test.ts",
 	"src/syncGate.test.ts",
 	"src/tmpsweep.test.ts",
 	"src/turnHomeProbe.worker.test.ts",

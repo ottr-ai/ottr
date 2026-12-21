@@ -7,6 +7,7 @@ import {
 	test,
 } from "bun:test";
 import {
+	chownSync,
 	existsSync,
 	linkSync,
 	mkdirSync,
@@ -14,6 +15,7 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -130,6 +132,26 @@ function tmpRoot(): string {
 	return root;
 }
 
+// A stand-in for `git archive` of the checkout's package.json: git archive
+// writes ustar headers owned by 0/0, and tar --append keeps the archive's
+// format, so an appended member must fit ustar's 7-digit uid and gid.
+function gitArchiveLike(checkout: string): Uint8Array {
+	const archive = Bun.spawnSync([
+		"tar",
+		"--create",
+		"--format=ustar",
+		"--numeric-owner",
+		"--owner=0",
+		"--group=0",
+		"--directory",
+		checkout,
+		"package.json",
+	]);
+	if (archive.exitCode !== 0)
+		throw new Error(`fixture archive failed: ${archive.stderr.toString()}`);
+	return new Uint8Array(archive.stdout);
+}
+
 const savedDataDir = process.env.OTTR_DATA_DIR;
 beforeAll(() => {
 	// Both modes: in guard mode this re-establishes the value after
@@ -237,14 +259,7 @@ describe("runSandboxJob", () => {
 		// The fake archive stands in for git; the real tar binary does the append,
 		// so the assertions below prove the packed bytes with the runner's own
 		// reader, not a call shape alone.
-		const archive = Bun.spawnSync([
-			"tar",
-			"--create",
-			"--directory",
-			checkout,
-			"package.json",
-		]);
-		const archiveBytes = new Uint8Array(archive.stdout);
+		const archiveBytes = gitArchiveLike(checkout);
 		const spawnImpl: ProcSpawn = async (argv) => {
 			spawned.push(argv);
 			if (argv[0] === "git")
@@ -263,7 +278,7 @@ describe("runSandboxJob", () => {
 			dataRoot: root,
 			idFactory: () => "val-1763000000-nmpack",
 		});
-		expect(res.ok).toBe(true);
+		if (!res.ok) throw new Error(res.error);
 		expect(spawned).toEqual([
 			["git", "-C", checkout, "archive", "--", "HEAD"],
 			[
@@ -278,6 +293,9 @@ describe("runSandboxJob", () => {
 					"target.tar",
 				),
 				"--hard-dereference",
+				"--numeric-owner",
+				"--owner=0",
+				"--group=0",
 				"--directory",
 				checkout,
 				"node_modules",
