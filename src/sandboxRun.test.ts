@@ -346,6 +346,79 @@ describe("runSandboxJob", () => {
 		expect(seen.length).toBe(1);
 	});
 
+	// VELV-421 (OTTR-1504): every per-project turn gid is above 2097151, the
+	// largest gid a ustar header holds, and git archive writes ustar. Only root
+	// can give the fixture a foreign gid, so the root test gate runs this test.
+	test.skipIf(process.getuid?.() !== 0)(
+		"packs a node_modules whose files have a gid above the ustar limit [requires uid 0]",
+		async () => {
+			const bigGid = 6137931;
+			const root = tmpRoot();
+			const checkout = join(root, "checkout");
+			const pkg = join(checkout, "node_modules", "pkg");
+			mkdirSync(pkg, { recursive: true });
+			writeFileSync(join(checkout, "package.json"), '{"name":"p"}\n');
+			writeFileSync(join(pkg, "index.js"), "module.exports = 1;\n");
+			for (const p of [
+				join(checkout, "node_modules"),
+				pkg,
+				join(pkg, "index.js"),
+			])
+				chownSync(p, 0, bigGid);
+			expect(statSync(join(pkg, "index.js")).gid).toBe(bigGid);
+			const archiveBytes = gitArchiveLike(checkout);
+			const { fetchImpl, seen } = fakeFetch(200, JSON.stringify(guestResponse));
+			const res = await runSandboxJob({
+				project: "ottr",
+				argv: ["true"],
+				checkout,
+				fetchImpl,
+				spawnImpl: async (argv) => {
+					if (argv[0] === "git")
+						return { code: 0, stdout: archiveBytes, stderr: "" };
+					const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe" });
+					const stderr = await new Response(proc.stderr).text();
+					return { code: await proc.exited, stdout: new Uint8Array(), stderr };
+				},
+				env: jobEnv(),
+				dataRoot: root,
+				idFactory: () => "val-1763000000-biggid",
+			});
+			if (!res.ok) throw new Error(res.error);
+			expect(seen.length).toBe(1);
+			const packed = join(
+				root,
+				"ottr",
+				"validate-jobs",
+				"val-1763000000-biggid",
+				"target.tar",
+			);
+			const out = join(root, "unpacked");
+			mkdirSync(out);
+			const unpack = Bun.spawnSync(["tar", "-xf", packed, "-C", out]);
+			expect(unpack.exitCode).toBe(0);
+			expect(readFileSync(join(out, "package.json"), "utf8")).toBe(
+				'{"name":"p"}\n',
+			);
+			expect(
+				readFileSync(join(out, "node_modules", "pkg", "index.js"), "utf8"),
+			).toBe("module.exports = 1;\n");
+			// Every appended member carries the owner a ustar header can store.
+			const list = Bun.spawnSync([
+				"tar",
+				"-tv",
+				"--numeric-owner",
+				"-f",
+				packed,
+			])
+				.stdout.toString()
+				.split("\n")
+				.filter((l) => l.includes("node_modules"));
+			expect(list.length).toBe(3);
+			for (const line of list) expect(line).toContain(" 0/0 ");
+		},
+	);
+
 	test("a checkout without node_modules packs the bare tree and spawns no tar", async () => {
 		const root = tmpRoot();
 		const checkout = join(root, "checkout");
