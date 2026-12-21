@@ -1,7 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
 	existsSync,
-	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -247,10 +246,6 @@ describe("npm wiring", () => {
 		const caCopy = join(home, ".ottr-mirror", "ca.pem");
 		expect(env.NODE_EXTRA_CA_CERTS).toBe(caCopy);
 		expect(readFileSync(caCopy, "utf8")).toContain("BEGIN CERTIFICATE");
-		// The wiring hardens the CA dir to the sweep-proof shape: mode 0750
-		// lands even on a non-root dev (the chmod is the owner's).
-		const mirrorDir = lstatSync(dirname(mirrorCaPath(dataDir)));
-		expect(mirrorDir.mode & 0o7777).toBe(0o750);
 	});
 
 	test("down: pin and bundle block stripped, foreign bytes and env preserved", async () => {

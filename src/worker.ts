@@ -38,10 +38,15 @@ if (import.meta.main) {
 	// OTTR-994: the boot steps of the per-project turn identity run first (they are
 	// top-dir cheap): the shared home becomes traversable-not-listable for turn uids,
 	// the flat state dirs omp writes through the pin's links become sticky-writable,
-	// and the project dirs under the shared roots take their project uid. A non-root
-	// daemon gets one off note and no change.
+	// and the dirs of the projects with a turn home take their project uid under the
+	// shared roots; every other entry there (alate's .alate, the mirror CA) keeps its
+	// owner. A non-root daemon gets one off note and no change.
 	const dataRoots = ["/workspace", "/data"] as const;
-	for (const note of bootTurnIsolation(homedir(), [...dataRoots]))
+	for (const note of bootTurnIsolation(
+		homedir(),
+		[...dataRoots],
+		turnHomesRoot(),
+	))
 		console.log(`turn-uid: ${note}`);
 	if (isolationEnabled()) {
 		const forkNote = ensureForkCapacity();

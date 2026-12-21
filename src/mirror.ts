@@ -1,6 +1,5 @@
 import { promises as dnsPromises } from "node:dns";
 import {
-	chmodSync,
 	chownSync,
 	closeSync,
 	existsSync,
@@ -14,8 +13,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
-import { basename, dirname, join } from "node:path";
-import { projectTurnUid } from "./turnUid.ts";
+import { dirname, join } from "node:path";
 
 /** Public npm hostname every client keeps; the hosts pin retargets only this name. */
 export const MIRROR_NPM_HOSTNAME = "registry.npmjs.org";
@@ -367,31 +365,6 @@ function ownPath(
 }
 
 /**
- * The CA source dir must survive closeRootProjectDirs, which at every worker
- * boot hands every directory under /data to the uid its name hashes to and
- * closes it 0700. The sweep itself skips a dir that is already root-owned
- * with the same hashed gid at 0750, so the wiring re-asserts exactly that
- * shape before it reads the CA: the sweep's chown is undone at the next turn
- * and no project uid can keep or replace the CA.
- */
-function hardenMirrorDir(dir: string): void {
-	const st = lstatOf(dir);
-	if (st === undefined || !st.isDirectory() || st.isSymbolicLink()) return;
-	const gid = projectTurnUid(basename(dir)).gid;
-	if (st.uid === 0 && st.gid === gid && (st.mode & 0o7777) === 0o750) return;
-	try {
-		chownSync(dir, 0, gid);
-	} catch (err) {
-		if (!isErrno(err, "EPERM")) throw err;
-	}
-	try {
-		chmodSync(dir, 0o750);
-	} catch (err) {
-		if (!isErrno(err, "EPERM")) throw err;
-	}
-}
-
-/**
  * Walks every path component from the root down: a planted symlink as a
  * MIDDLE component (`.gradle -> /somewhere`) would otherwise redirect the
  * root daemon's writes — and, on the delete paths, its unlinks — outside the
@@ -496,7 +469,6 @@ function wireNpm(
 		stripSystemCaBlock(systemCaPath);
 		return false;
 	}
-	hardenMirrorDir(dirname(caPath));
 	const caText = safeReadText(caPath);
 	if (caText === null || !caText.includes("BEGIN CERTIFICATE")) {
 		if (hadBlock) writeHosts(hostsWithoutBlock);

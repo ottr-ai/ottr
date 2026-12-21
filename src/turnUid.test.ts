@@ -3861,16 +3861,18 @@ rootTest("bootTurnIsolation hardens the shared home and closes roots", () => {
 	mkdirSync(join(workerHome, ".omp", "agent"), { recursive: true });
 	writeFileSync(join(workerHome, ".omp", "agent", "agent.db"), "store");
 	chmodSync(join(workerHome, ".omp", "agent", "agent.db"), 0o600);
+	const homesRoot = freshDir("boot-homes");
 	for (const [name, mode] of [
 		["proj-a", 0o755],
 		["proj-b", 0o755],
 	] as const) {
 		mkdirSync(join(rootA, name), { recursive: true });
 		chmodSync(join(rootA, name), mode);
+		mkdirSync(join(homesRoot, name));
 	}
 	mkdirSync(join(rootB, "proj-a"), { recursive: true });
 
-	const notes = bootTurnIsolation(workerHome, [rootA, rootB]);
+	const notes = bootTurnIsolation(workerHome, [rootA, rootB], homesRoot);
 	expect(notes).toEqual([]);
 	const idsA = projectTurnUid("proj-a");
 	const idsB = projectTurnUid("proj-b");
@@ -3897,13 +3899,75 @@ rootTest("bootTurnIsolation hardens the shared home and closes roots", () => {
 	expect(statSync(join(rootB, "proj-a")).uid).toBe(idsA.uid);
 });
 
+rootTest(
+	"bootTurnIsolation closes only served project dirs (OTTR-1505)",
+	() => {
+		// alate (root) writes /workspace/.alate; the old sweep handed it, the
+		// mirror CA dir and scratch dirs to the uid their names hash to.
+		const workerHome = freshDir("boot-home-served");
+		const root = freshDir("boot-root-served");
+		const homesRoot = freshDir("boot-homes-served");
+		mkdirSync(join(homesRoot, "proj-served"));
+		const shapes = [
+			["proj-served", 0, 0, 0o755],
+			[".alate", 0, 0, 0o755],
+			["_mirror", 0, 0, 0o755],
+			["unregistered", 4242, 4243, 0o750],
+		] as const;
+		for (const [name, uid, gid, mode] of shapes) {
+			mkdirSync(join(root, name));
+			chownSync(join(root, name), uid, gid);
+			chmodSync(join(root, name), mode);
+		}
+		writeFileSync(join(root, ".alate", "captured-projects.json"), "{}");
+
+		expect(bootTurnIsolation(workerHome, [root], homesRoot)).toEqual([]);
+		const served = statSync(join(root, "proj-served"));
+		expect(served.uid).toBe(projectTurnUid("proj-served").uid);
+		expect(served.gid).toBe(projectTurnUid("proj-served").gid);
+		expect(served.mode & 0o7777).toBe(0o700);
+		for (const [name, uid, gid, mode] of shapes.slice(1)) {
+			const st = statSync(join(root, name));
+			expect([name, st.uid, st.gid, st.mode & 0o7777]).toEqual([
+				name,
+				uid,
+				gid,
+				mode,
+			]);
+		}
+		expect(statSync(join(root, ".alate", "captured-projects.json")).uid).toBe(
+			0,
+		);
+	},
+);
+
+test("servedProjects lists only the real dirs under the turn-homes root", () => {
+	const homesRoot = freshDir("served-homes");
+	mkdirSync(join(homesRoot, "proj-a"));
+	mkdirSync(join(homesRoot, ".dot-proj"));
+	writeFileSync(join(homesRoot, "a-file"), "x");
+	symlinkSync(join(homesRoot, "proj-a"), join(homesRoot, "linked"));
+	const notes: string[] = [];
+	expect([...servedProjects(homesRoot, notes)].sort()).toEqual([
+		".dot-proj",
+		"proj-a",
+	]);
+	// A stack where no turn ran yet has no turn-homes root: nothing is served.
+	expect(servedProjects(join(homesRoot, "missing"), notes).size).toBe(0);
+	expect(notes).toEqual([]);
+	// An unreadable root closes nothing and says why.
+	expect(servedProjects(join(homesRoot, "a-file"), notes).size).toBe(0);
+	expect(notes).toHaveLength(1);
+	expect(notes[0]).toContain("no project dir closed");
+});
+
 rootTest("bootTurnIsolation skips the chmod on a mounted store", () => {
 	const workerHome = freshDir("boot-home-mounted");
 	mkdirSync(join(workerHome, ".omp", "agent"), { recursive: true });
 	const db = join(workerHome, ".omp", "agent", "agent.db");
 	writeFileSync(db, "store");
 	chmodSync(db, 0o600);
-	const notes = bootTurnIsolation(workerHome, [], {
+	const notes = bootTurnIsolation(workerHome, [], join(workerHome, "homes"), {
 		isMounted: (p) => p === db,
 	});
 	expect(statSync(db).mode & 0o777).toBe(0o600);
@@ -3924,7 +3988,7 @@ rootTest("bootTurnIsolation leaves a planted store sibling untouched", () => {
 	const db = join(agentDir, "agent.db");
 	writeFileSync(db, "store");
 	chmodSync(db, 0o600);
-	const notes = bootTurnIsolation(workerHome, []);
+	const notes = bootTurnIsolation(workerHome, [], join(workerHome, "homes"));
 	expect(notes.some((n) => n.includes("not a plain file"))).toBe(true);
 	expect(statSync(foreign).mode & 0o777).toBe(0o600);
 	expect(statSync(db).mode & 0o777).toBe(0o666);
@@ -3947,7 +4011,7 @@ rootTest(
 		writeFileSync(wal, "wal");
 		chmodSync(wal, 0o600);
 		let calls = 0;
-		const notes = bootTurnIsolation(workerHome, [], {
+		const notes = bootTurnIsolation(workerHome, [], join(workerHome, "homes"), {
 			beforeChmod: () => {
 				calls += 1;
 				if (calls === 2) {
@@ -3979,7 +4043,7 @@ rootTest(
 		chmodSync(db, 0o600);
 		writeFileSync(wal, "wal");
 		chmodSync(wal, 0o600);
-		const notes = bootTurnIsolation(workerHome, [], {
+		const notes = bootTurnIsolation(workerHome, [], join(workerHome, "homes"), {
 			isMounted: (p) => p === wal,
 		});
 		expect(statSync(db).mode & 0o777).toBe(0o666);

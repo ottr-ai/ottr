@@ -1752,13 +1752,16 @@ export const STORE_FILE_MODE = 0o666;
  * listable for turn uids, the flat state dirs omp writes through the pin's
  * links become sticky write-only-for-others (each uid keeps its entries
  * private), the store's dir turns sticky-writable so sqlite can create its
- * journal beside a mounted store, and every project dir under the shared
- * roots gets its project uid and mode 0700. Returns log lines; a non-root
+ * journal beside a mounted store, and the dir of every served project (one
+ * with a turn home under `homesRoot`) under the shared roots gets its project
+ * uid and mode 0700. Other entries (alate's `.alate`, the mirror CA dir,
+ * scratch dirs) keep their owner and mode. Returns log lines; a non-root
  * daemon gets exactly the off note and changes nothing.
  */
 export function bootTurnIsolation(
 	workerHome: string,
 	roots: string[],
+	homesRoot: string,
 	deps: {
 		isMounted?: (path: string) => boolean;
 		/** Only for tests: fires before each store chmod, so a test can swap
@@ -2086,8 +2089,38 @@ export function ensureTurnStoreAccess(
 	return `turn-uid: shared store modes drifted for uid ${ids.uid}; restored ${restored}`;
 }
 
-/** chown+close every project dir directly under one shared root; per-entry failures note. */
-function closeRootProjectDirs(root: string): string[] {
+/**
+ * The projects this stack's turns have run for: prepareTurnHome makes one
+ * root-owned dir per project directly under the turn-homes root, and turn
+ * uids cannot create entries there. The worker gets no board project list
+ * at boot, so this is the list the boot sweep trusts. A missing root means
+ * no project ran yet; an unreadable one sweeps nothing and notes why.
+ */
+export function servedProjects(
+	homesRoot: string,
+	notes: string[],
+): Set<string> {
+	try {
+		return new Set(
+			readdirSync(homesRoot, { withFileTypes: true })
+				.filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
+				.map((entry) => entry.name),
+		);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT")
+			notes.push(
+				`${homesRoot} unreadable, no project dir closed: ${String(err)}`,
+			);
+		return new Set();
+	}
+}
+
+/** chown+close the dir of each served project directly under one shared root;
+ * every other entry stays as it is; per-entry failures note. */
+function closeRootProjectDirs(
+	root: string,
+	projects: ReadonlySet<string>,
+): string[] {
 	const notes: string[] = [];
 	let entries: Dirent[];
 	try {
@@ -2097,6 +2130,7 @@ function closeRootProjectDirs(root: string): string[] {
 	}
 	for (const entry of entries) {
 		if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+		if (!projects.has(entry.name)) continue;
 		try {
 			const dir = join(root, entry.name);
 			const ids = projectTurnUid(entry.name);

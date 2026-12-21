@@ -270,7 +270,13 @@ exposure, not a silent downgrade of a board dispatch.
   outside the workspace root, or a project without a git dir, fails the run
   (fail closed).
 - At boot, the daemon walks `/workspace` and `/data` (the compose mount
-  points) and gives every project dir the project uid and mode `0700`. Per
+  points) and gives the project uid and mode `0700` to each project dir.
+  A project dir is an entry whose name has a dir under `/turn-homes`
+  (`prepareTurnHome` makes one for each project that ran a turn). The worker
+  gets no board project list at boot, so it uses this list. Other entries,
+  for example alate's `/workspace/.alate`, the mirror CA dir
+  `/data/_mirror` and scratch dirs, keep their owner and mode. A project
+  that never ran a turn gets its dirs closed at its first run. Per
   run, `/data/<project>` is chowned as a whole tree, so the turn's session
   writes (`/data/<project>/sessions`) succeed beside the files the server
   wrote as root. The server keeps its root access to both volumes.

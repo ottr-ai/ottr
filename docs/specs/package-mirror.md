@@ -366,16 +366,13 @@ worker) so no unconditional mount appears in the compose file: with the
 profile off the file simply does not exist and no probe passes. The one
 unconditional entry is the server's `NODE_EXTRA_CA_CERTS` env name: it must
 sit in the daemon's boot env for the boot-trust gate (above), and a missing
-file is a boot warning only. At
-every worker boot, `closeRootProjectDirs` hands every directory under `/data`
-to the uid its name hashes to and closes it 0700 — without protection, that
-uid could replace the CA for everyone. The sweep itself skips a directory
-that is already root-owned with the same hashed gid at 0750, so
-`mirror-certs` owns `/data/_mirror` as `root:projectTurnUid("_mirror").gid`
-mode 0750 on every run (the worker image carries the exact hash), and the
-turn wiring re-asserts that shape before it reads the CA. The file is
-`root:<gid> 0444`: no turn uid can traverse the dir, the root daemons read it
-regardless of any sweep, and a worker restart cannot break npm TLS.
+file is a boot warning only. The worker boot sweep (`closeRootProjectDirs`)
+changes only the dirs of projects with a turn home under `/turn-homes`, so
+it does not change `/data/_mirror`. `mirror-certs` owns `/data/_mirror` as
+`root:projectTurnUid("_mirror").gid` mode 0750 on every run. The file is
+`root:<gid> 0444`: no turn uid can traverse the dir, the root daemons read
+it, and a worker restart cannot break npm TLS. A project named `_mirror`
+would share the dir with the CA: do not register a project with that name.
 
 Wire order: `verdaccio` and `reposilite` depend on
 `mirror-certs: service_completed_successfully`, like `buildkit` on
