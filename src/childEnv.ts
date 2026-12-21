@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+
 /** Apply this filter after all child environment merges. The database URL stays on the server, and the SecretBox master key unseals the whole sealed credential store: no child of the server (gate, release command, git helper, tool install) ever needs it. */
 export function childDatabaseEnv(
 	base: Record<string, string | undefined> = process.env,
@@ -6,6 +8,22 @@ export function childDatabaseEnv(
 	delete env.OTTR_DATABASE_URL;
 	delete env.OTTR_SECRET_KEY;
 	return env;
+}
+
+/**
+ * Deletes, in place, a NODE_EXTRA_CA_CERTS that names a path this host lacks.
+ * omp 19.1.1 (pi-utils resolveExtraCa) exits at start with "NODE_EXTRA_CA_CERTS
+ * path does not exist" for such a value, and the compose server sets the mirror
+ * CA path even when the mirror profile is off and no CA file exists. An inline
+ * PEM value and an existing path stay. Only for a child that runs on this host:
+ * a worker resolves paths on its own filesystem.
+ */
+export function dropMissingExtraCa(
+	env: Record<string, string | undefined>,
+): void {
+	const value = env.NODE_EXTRA_CA_CERTS?.trim();
+	if (!value || value.includes("-----BEGIN") || existsSync(value)) return;
+	delete env.NODE_EXTRA_CA_CERTS;
 }
 
 /**

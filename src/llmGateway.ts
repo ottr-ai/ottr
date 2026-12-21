@@ -1,3 +1,4 @@
+import { dropMissingExtraCa } from "./childEnv.ts";
 import type { RunHandle, startRun } from "./runner.ts";
 import { spawnPiped, stripGitAuthEnv } from "./worktree.ts";
 
@@ -145,6 +146,7 @@ export async function startLlmGateway(
 	};
 	stripGitAuthEnv(env);
 	delete env.OTTR_DATABASE_URL;
+	dropMissingExtraCa(env);
 	delete env.OMP_AUTH_BROKER_URL;
 	delete env.OMP_AUTH_BROKER_TOKEN;
 

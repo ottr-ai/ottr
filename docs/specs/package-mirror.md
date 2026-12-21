@@ -228,7 +228,9 @@ Trust for the pinned name reaches every consumer that needs it:
   (`<OTTR_DATA_DIR>/_mirror/ca.pem`), and waits for the `mirror-certs`
   one-off when the `mirror` profile runs (`required: false`, so a stack
   without the profile boots as today; a missing file is a boot warning only,
-  verified on bun 1.4.5: the process starts and keeps the public roots). The
+  verified on bun 1.4.5: the process starts and keeps the public roots; every
+  omp the server spawns gets an env without the name, because omp 19.1.1
+  exits at start on a missing path, OTTR-1507). The
   merge-turn wiring pins only when the daemon's env names exactly that CA
   path AND the CA file still matches the bytes the daemon snapshotted at
   boot (`snapshotBootMirrorCa` runs at `src/mirror.ts` module evaluation —

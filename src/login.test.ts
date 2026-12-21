@@ -651,6 +651,29 @@ describe("code-flow paste path (the phone path)", () => {
 	}, 30_000);
 });
 
+describe("boardOmpEnv extra CA (OTTR-1507)", () => {
+	test("drops a CA path the host lacks and keeps an existing path or an inline PEM", () => {
+		const dir = mkdtempSync(join(tmpdir(), "ottr-board-extraca-"));
+		try {
+			const missing = join(dir, "_mirror", "ca.pem");
+			const env = boardOmpEnv({ NODE_EXTRA_CA_CERTS: missing });
+			expect(Object.hasOwn(env, "NODE_EXTRA_CA_CERTS")).toBe(false);
+			const present = join(dir, "ca.pem");
+			writeFileSync(present, "-----BEGIN CERTIFICATE-----\n");
+			expect(
+				boardOmpEnv({ NODE_EXTRA_CA_CERTS: present }).NODE_EXTRA_CA_CERTS,
+			).toBe(present);
+			const inline =
+				"-----BEGIN CERTIFICATE-----\\nAAAA\\n-----END CERTIFICATE-----";
+			expect(
+				boardOmpEnv({ NODE_EXTRA_CA_CERTS: inline }).NODE_EXTRA_CA_CERTS,
+			).toBe(inline);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("redirectUri", () => {
 	test("reads the loopback redirect from omp's sign-in URL", () => {
 		const out =

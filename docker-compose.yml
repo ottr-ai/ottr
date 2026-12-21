@@ -211,7 +211,10 @@ services:
       OTTR_DATA_DIR: /data # task data outside the clones: /data/<project>
       # The merge-turn npm mirror's boot-trust gate (docs/specs/package-mirror.md):
       # the value must equal src/mirror.ts mirrorCaPath() for this OTTR_DATA_DIR, or the
-      # merge wiring keeps npm on the direct path. Missing file: one boot warning only.
+      # merge wiring keeps npm on the direct path. Missing file (mirror profile off): one
+      # bun boot warning for the server, and every omp the server spawns gets an env
+      # without the name (src/childEnv.ts dropMissingExtraCa), because omp exits at start
+      # on a missing path.
       NODE_EXTRA_CA_CERTS: /data/_mirror/ca.pem
       # Server-only project state (tasks.db with settings and task rows, fork caches) and
       # the board-side omp --config overlays (plugin skills) on the ottr-state volume,

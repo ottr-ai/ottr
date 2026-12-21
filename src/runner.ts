@@ -17,7 +17,7 @@ import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { aptListPath } from "./apt.ts";
 import { prepareTurnCache, serverTurnCacheRoot } from "./cachesweep.ts";
-import { stripServerChildEnv } from "./childEnv.ts";
+import { dropMissingExtraCa, stripServerChildEnv } from "./childEnv.ts";
 import { mkdirBelow, touchBelow, writeBelow } from "./confine.ts";
 import { devNullGuard } from "./devNullGuard.ts";
 import { errmsg } from "./errmsg.ts";
@@ -2521,6 +2521,8 @@ function startLocalRun(s: RunStart): RunHandle {
 		for (const key of Object.keys(base))
 			if (/^(GH_|GITHUB_)/.test(key) && key !== "GH_CONFIG_DIR")
 				delete base[key];
+	// OTTR-1507: the merge env skips boardOmpEnv, so the missing-CA drop runs here too.
+	dropMissingExtraCa(base);
 	// The run's private scratch: TMPDIR points into a per-run dir, so the card's
 	// temp (pip and bun caches, tool temp) dies with the run instead of aging out
 	// a day later. OTTR_TMP_ROOT names the host temp root for files that must stay

@@ -11,7 +11,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { type Subprocess, stripANSI } from "bun";
-import { childDatabaseEnv } from "./childEnv.ts";
+import { childDatabaseEnv, dropMissingExtraCa } from "./childEnv.ts";
 import { errmsg } from "./errmsg.ts";
 import { pinnedAgentLayer } from "./layers.ts";
 import {
@@ -401,7 +401,8 @@ export const turnListHome = (): string => {
  * the board home's current agent layer when one resolves — pinnedAgentLayer also prepares the
  * shared-state links for these short-lived spawns — else to
  * boardOmpHome() (docs/specs/agent-layer-switch.md, "Pinning"). The result excludes the production
- * database URL. Worker turns keep the shared home.
+ * database URL and a NODE_EXTRA_CA_CERTS path this host lacks (omp exits at start on it).
+ * Worker turns keep the shared home.
  */
 export const boardOmpEnv = (
 	base: Record<string, string | undefined> = process.env,
@@ -412,6 +413,7 @@ export const boardOmpEnv = (
 		HOME: pin.ok ? pin.layer.dir : boardOmpHome(),
 	};
 	delete env.OTTR_DATABASE_URL;
+	dropMissingExtraCa(env);
 	return env;
 };
 

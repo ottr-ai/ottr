@@ -8456,3 +8456,58 @@ describe("local runs pin a private layer copy", () => {
 		30_000,
 	);
 });
+
+describe("startRun extra CA (OTTR-1507)", () => {
+	/** One local run with the server env's NODE_EXTRA_CA_CERTS set to `value`; returns
+	 * the env omp would start with. */
+	async function envAtSpawn(
+		dir: string,
+		value: string,
+	): Promise<Record<string, string | undefined>> {
+		const saved = process.env.NODE_EXTRA_CA_CERTS;
+		process.env.NODE_EXTRA_CA_CERTS = value;
+		try {
+			let seen: Record<string, string | undefined> = {};
+			const fake = new FakeOmp(4250);
+			const launcher: RunLauncher = (_c, _a, options) => {
+				seen = options.env as Record<string, string | undefined>;
+				queueMicrotask(() => fake.emit("close", 0));
+				return fake as unknown as ChildProcess;
+			};
+			const handle = await startRun({
+				cwd: dir,
+				prompt: "check the work",
+				sessionDir: dir,
+				extensionPath: "/unused.ts",
+				resumeId: null,
+				logPath: join(dir, "run.log"),
+				dataRoot: dir,
+				launcher,
+			});
+			await handle.done;
+			return seen;
+		} finally {
+			if (saved === undefined) delete process.env.NODE_EXTRA_CA_CERTS;
+			else process.env.NODE_EXTRA_CA_CERTS = saved;
+		}
+	}
+
+	test("a CA path the host lacks stays out of the turn env, an existing one passes", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "ottr-extraca-"));
+		try {
+			// The compose server's value with the mirror profile off: omp 19.1.1 exits at
+			// start with "NODE_EXTRA_CA_CERTS path does not exist" when the turn gets it.
+			const missing = join(dir, "_mirror", "ca.pem");
+			expect(
+				Object.hasOwn(await envAtSpawn(dir, missing), "NODE_EXTRA_CA_CERTS"),
+			).toBe(false);
+			const present = join(dir, "ca.pem");
+			writeFileSync(present, "-----BEGIN CERTIFICATE-----\n");
+			expect((await envAtSpawn(dir, present)).NODE_EXTRA_CA_CERTS).toBe(
+				present,
+			);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
