@@ -1837,7 +1837,8 @@ export function bootTurnIsolation(
 			notes.push(`${cert} chmod failed: ${String(err)}`);
 		}
 	}
-	for (const root of roots) notes.push(...closeRootProjectDirs(root));
+	const projects = servedProjects(homesRoot, notes);
+	for (const root of roots) notes.push(...closeRootProjectDirs(root, projects));
 	return notes;
 }
 
