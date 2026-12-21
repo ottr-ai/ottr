@@ -172,6 +172,36 @@ const CANARY_LIMIT_MS = 20 * 60_000;
 const lastLine = (out: string): string =>
 	out.trim().split("\n").at(-1)?.trim() ?? "";
 
+/** Subcommands whose stderr on success is progress output, not a note. */
+const PROGRESS = new Set(["build", "pull", "restart", "run", "up"]);
+
+/**
+ * The real docker dep. A successful call returns only stdout, so a parsed answer
+ * never reads compose's stderr warnings (an unset variable) as data, and its
+ * stderr goes to the log once per text as a note. A failed call returns stderr
+ * then stdout, for docker writes its error text on stderr.
+ */
+export function dockerDep(
+	cwd: string,
+	log: (line: string) => void,
+	exe = "docker",
+): Deps["docker"] {
+	const noted = new Set<string>();
+	return async (...args) => {
+		const r = await $`${exe} ${args}`.cwd(cwd).nothrow().quiet();
+		if (r.exitCode !== 0)
+			return { code: r.exitCode, out: `${r.stderr}${r.stdout}` };
+		const err = r.stderr.toString().trim();
+		if (err !== "" && !args.some((a) => PROGRESS.has(a)) && !noted.has(err)) {
+			noted.add(err);
+			log(
+				`note: docker wrote on stderr: ${redact(err, secretValues(process.env))}`,
+			);
+		}
+		return { code: 0, out: r.stdout.toString() };
+	};
+}
+
 /** A wait in hours and minutes: 0 min, 7 h 5 min, and exact hours without minutes (8 h). */
 const fmtWait = (ms: number): string => {
 	const m = Math.round(ms / 60_000);

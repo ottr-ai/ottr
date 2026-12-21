@@ -294,3 +294,70 @@ describe("the bundled alate service shape", () => {
 		expect(workersDoc).toContain("pins `GIT_CONFIG_GLOBAL` to `/dev/null`");
 	});
 });
+
+/** Every string scalar in the parsed compose file, with its YAML path. */
+function* scalars(node: unknown, path: string): Generator<[string, string]> {
+	if (typeof node === "string") yield [path, node];
+	else if (Array.isArray(node))
+		for (const [i, v] of node.entries()) yield* scalars(v, `${path}[${i}]`);
+	else if (typeof node === "object" && node !== null)
+		for (const [k, v] of Object.entries(node))
+			yield* scalars(v, `${path}.${k}`);
+}
+
+describe("compose interpolation", () => {
+	// Compose interpolates every value at parse time: a bare $NAME or ${NAME} that the
+	// env file does not set prints "variable is not set" on stderr of every compose
+	// call, and the value turns blank. A shell variable in a command block needs $$.
+	// Allowed: $$ and ${NAME} with a default, an error text or an alternate value.
+	test("every $ is $$ or a ${NAME} with an operator", () => {
+		const bad: string[] = [];
+		for (const [path, text] of scalars(compose, "")) {
+			for (const m of text.matchAll(
+				/\$(\$|\{[^}]*\}?|[_A-Za-z][_A-Za-z0-9]*|.?)/g,
+			)) {
+				const t = m[1] ?? "";
+				if (t === "$" || /^\{[_A-Za-z][_A-Za-z0-9]*:?[-?+]/.test(t)) continue;
+				bad.push(`${path}: ${m[0]}`);
+			}
+		}
+		expect(bad).toEqual([]);
+	});
+
+	test.skipIf(Bun.which("docker") === null)(
+		"docker compose config prints no unset-variable warning",
+		() => {
+			const dir = mkdtempSync(join(tmpdir(), "ottr-compose-env-"));
+			try {
+				// Only the variables that compose requires (${NAME:?...}); MIRROR_GID is unset.
+				const envFile = join(dir, "compose.env");
+				writeFileSync(
+					envFile,
+					"OTTR_OAUTH_DIR=/tmp/oauth\nOTTR_AGENT_DB=/tmp/agent.db\nOTTR_WORKER_TOKEN=t\n",
+				);
+				const r = Bun.spawnSync(
+					[
+						"docker",
+						"compose",
+						"-f",
+						Bun.fileURLToPath(composePath),
+						"--env-file",
+						envFile,
+						"config",
+						"--quiet",
+					],
+					{
+						env: {
+							PATH: process.env.PATH ?? "",
+							HOME: process.env.HOME ?? dir,
+						},
+					},
+				);
+				expect(r.stderr.toString()).not.toContain("variable is not set");
+				expect(r.exitCode).toBe(0);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+});
