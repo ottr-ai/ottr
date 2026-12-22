@@ -26,6 +26,7 @@ import {
 	readFileSync,
 	readlinkSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	statSync,
 	symlinkSync,
@@ -1409,6 +1410,32 @@ describe("task routes", () => {
 		);
 		expect(swapRes.status).toBe(404);
 		expect(await errorOf(swapRes)).toBe("unknown file");
+	});
+
+	test("the files route refuses a swapped .worktrees dir", async () => {
+		// The turn uid owns the project checkout, so it can rename the board's
+		// .worktrees entry into a link; the read must still stay confined. The
+		// anchor is the project checkout itself, never the .worktrees dir below it.
+		const t = await store.createTask("swapped worktrees dir");
+		const evil = join(root, "wt-evil");
+		mkdirSync(join(evil, t.id), { recursive: true });
+		writeFileSync(join(evil, t.id, "planted.html"), "planted");
+		const worktrees = join(projectDir, ".worktrees");
+		const keep = join(root, "worktrees-keep");
+		const had = existsSync(worktrees);
+		if (had) renameSync(worktrees, keep);
+		symlinkSync(evil, worktrees);
+		try {
+			await store.updateTask(t.id, { worktree: join(worktrees, t.id) });
+			const res = await get(
+				`/api/projects/p1/tasks/${t.id}/files?path=planted.html`,
+			);
+			expect(res.status).toBe(404);
+			expect(await errorOf(res)).toBe("unknown file");
+		} finally {
+			rmSync(worktrees);
+			if (had) renameSync(keep, worktrees);
+		}
 	});
 
 	test("the log chunker serves the real log and refuses a symlinked one", async () => {

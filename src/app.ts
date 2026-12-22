@@ -604,6 +604,7 @@ import {
 	statusFiles,
 	unsavedWork,
 	validateCopyPath,
+	worktreeAnchor,
 	worktreeHusk,
 } from "./worktree.ts";
 
@@ -10590,21 +10591,27 @@ export async function createApp(deps: AppDeps) {
 	): Promise<Response> {
 		const found = await resolveTask(req.params.project, req.params.id);
 		if (found instanceof Response) return found;
-		const { task } = found;
+		const { e, task } = found;
 		const rel = new URL(req.url).searchParams.get("path") ?? "";
 		if (!rel || rel.split(/[\\/]/).includes("..") || isAbsolute(rel)) {
 			return json({ error: "bad path" }, 400);
 		}
 		if (task.worktree === null) return json({ error: "unknown task" }, 404);
-		// Anchored at the board-created .worktrees entry one level above the
-		// worktree: readBelow refuses a symlink at every component below it, so a
-		// worker-planted link inside the worktree or a swapped worktree entry
-		// cannot widen the read past the worktree. The cap bounds the buffer;
-		// the read never runs unbounded.
+		// Anchored at the trusted worktree anchor: the project checkout (widened to
+		// its OMP_TRACKER_ROOTS mount) when the worktree lies below it. The turn uid
+		// owns the checkout, so it can rename the board's .worktrees entry into a
+		// link — anchoring at that dir would follow the link. readBelow refuses a
+		// symlink at every component below the anchor, so a swapped .worktrees entry
+		// and a worker-planted link inside the worktree both fail the walk. The cap
+		// bounds the buffer; the read never runs unbounded.
 		const file = join(task.worktree, rel);
 		let bytes: Buffer | null;
 		try {
-			bytes = readBelow(dirname(task.worktree), file, WORKTREE_FILE_MAX_BYTES);
+			bytes = readBelow(
+				worktreeAnchor(e.path, task.worktree),
+				file,
+				WORKTREE_FILE_MAX_BYTES,
+			);
 		} catch {
 			// refused: a symlink at any component or a non-regular entry
 			return json({ error: "unknown file" }, 404);
