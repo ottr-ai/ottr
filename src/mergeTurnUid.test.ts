@@ -1192,6 +1192,8 @@ identityTest(
 		try {
 			const env: Record<string, string | undefined> = { ...f.options.env };
 			delete env.HOME;
+			// The boot env must lack the mirror CA; fixtureGitEnv copies the host's ambient one.
+			delete env.NODE_EXTRA_CA_CERTS;
 			const prepared = await prepareLocalMerge(
 				{ ...f.options.localMerge, systemCaPath: p.systemCaPath },
 				project,
