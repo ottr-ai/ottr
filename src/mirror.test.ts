@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -284,7 +285,7 @@ describe("npm wiring", () => {
 		expect(env.NODE_EXTRA_CA_CERTS).toBe(foreignCa);
 	});
 
-	test("up with a foreign NODE_EXTRA_CA_CERTS: merged dir keeps both CAs", async () => {
+	test("up with a foreign NODE_EXTRA_CA_CERTS: one merged CA file holds both CAs", async () => {
 		const home = freshDir("npm-merge-home");
 		const hostsPath = join(home, "etc-hosts");
 		const dataDir = freshDir("npm-merge-data");
@@ -307,15 +308,53 @@ describe("npm wiring", () => {
 		});
 
 		expect(wired).toContain("npm");
-		const caDir = env.NODE_EXTRA_CA_CERTS;
-		expect(caDir).toBe(join(home, ".ottr-mirror", "ca.d"));
-		const entries = readdirSync(caDir!);
-		expect(entries).toContain("ottr-mirror-ca.pem");
-		expect(entries).toContain("operator-ca.pem");
-		expect(readFileSync(join(caDir!, "operator-ca.pem"), "utf8")).toBe(
-			"OPERATOR CA\n",
-		);
+		// omp's TLS resolver reads NODE_EXTRA_CA_CERTS with fs.readFileSync:
+		// the wired value must be one regular file, never a directory
+		// (OTTR-1508 — a directory threw EISDIR there).
+		const caFile = env.NODE_EXTRA_CA_CERTS;
+		expect(caFile).toBe(join(home, ".ottr-mirror", "ca.pem"));
+		expect(lstatSync(caFile!).isDirectory()).toBe(false);
+		const merged = readFileSync(caFile!, "utf8");
+		expect(merged).toContain("BEGIN CERTIFICATE");
+		expect(merged).toContain("OPERATOR CA");
+		// The foreign file the env names keeps its own bytes.
 		expect(readFileSync(foreignCa, "utf8")).toBe("OPERATOR CA\n");
+	});
+
+	test("up with a foreign NODE_EXTRA_CA_CERTS directory: every regular file's bytes land in the merged file", async () => {
+		const home = freshDir("npm-merge-dir-home");
+		const hostsPath = join(home, "etc-hosts");
+		const dataDir = freshDir("npm-merge-dir-data");
+		writeCa(dataDir);
+		const bundle = writeBundle(freshDir("npm-merge-dir-bundle"));
+		writeFileSync(hostsPath, FOREIGN_HOSTS);
+		const foreignDir = freshDir("npm-merge-dir-foreign");
+		writeFileSync(join(foreignDir, "a-ca.pem"), "A CA\n");
+		writeFileSync(join(foreignDir, "b-ca.pem"), "B CA\n");
+		symlinkSync("a-ca.pem", join(foreignDir, "planted-link.pem"));
+		const npmPort = await listenOnEphemeralPort();
+		const mavenPort = await listenOnEphemeralPort();
+
+		const { wired, env } = await wiring({
+			home,
+			hostsPath,
+			dataDir,
+			systemCaPath: bundle,
+			npmPort,
+			mavenPort,
+			env: { NODE_EXTRA_CA_CERTS: foreignDir },
+		});
+
+		expect(wired).toContain("npm");
+		const caFile = env.NODE_EXTRA_CA_CERTS;
+		expect(caFile).toBe(join(home, ".ottr-mirror", "ca.pem"));
+		const merged = readFileSync(caFile!, "utf8");
+		// Sorted name order, so the bytes do not depend on readdir order.
+		expect(merged.indexOf("A CA")).toBeGreaterThanOrEqual(0);
+		expect(merged.indexOf("B CA")).toBeGreaterThan(merged.indexOf("A CA"));
+		// A symlink inside the foreign directory stays out of the merge: its
+		// target's bytes appear once, from the real entry only.
+		expect(merged.match(/A CA/g)).toHaveLength(1);
 	});
 
 	test("a foreign NODE_EXTRA_CA_CERTS naming nothing readable refuses the wire", async () => {

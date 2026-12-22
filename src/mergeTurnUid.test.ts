@@ -1152,16 +1152,14 @@ identityTest(
 				pinnedHosts(p.foreignHosts),
 			);
 			// The daemon's foreign NODE_EXTRA_CA_CERTS merges into the per-turn
-			// CA directory: the mirror CA and the daemon's own CA both stay.
-			// The ?? only narrows for tsc; the toBe above fails on undefined.
-			const caDir = env.NODE_EXTRA_CA_CERTS ?? "";
-			expect(caDir).toBe(join(effectiveHome, ".ottr-mirror", "ca.d"));
-			expect(readFileSync(join(caDir, "ottr-mirror-ca.pem"), "utf8")).toContain(
-				"BEGIN CERTIFICATE",
-			);
-			expect(readFileSync(join(caDir, "operator-ca.pem"), "utf8")).toContain(
-				"BEGIN CERTIFICATE",
-			);
+			// CA file: the mirror CA and the daemon's own CA both stay. Here
+			// the foreign value names the mirror CA itself, so its bytes land
+			// twice. The ?? only narrows for tsc; the toBe above fails on
+			// undefined.
+			const caFile = env.NODE_EXTRA_CA_CERTS ?? "";
+			expect(caFile).toBe(join(effectiveHome, ".ottr-mirror", "ca.pem"));
+			const mergedCa = readFileSync(caFile, "utf8");
+			expect(mergedCa.match(/-----BEGIN CERTIFICATE-----/g)).toHaveLength(2);
 			// The server's system bundle gains the mirror CA for fresh consumers.
 			expect(readFileSync(p.systemCaPath, "utf8")).toContain(SYSTEM_CA_BEGIN);
 			// Gradle and Maven keep wiring beside the npm pin.

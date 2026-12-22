@@ -431,8 +431,8 @@ function gradleInitForeign(initD: string): boolean {
 /**
  * npm/bun trust: one turn-home CA copy for NODE_EXTRA_CA_CERTS, a managed
  * block in the system bundle for bun and every other OpenSSL consumer, and
- * the hosts pin. A foreign NODE_EXTRA_CA_CERTS is merged into a per-turn CA
- * directory, never replaced: the operator's CA keeps trusting whatever it
+ * the hosts pin. A foreign NODE_EXTRA_CA_CERTS is merged into the per-turn
+ * CA file, never replaced: the operator's CA keeps trusting whatever it
  * trusted before. Every failure on this path leaves the pin unwritten (the
  * hosts block is stripped), so a half wiring degrades to today's behavior.
  */
@@ -568,11 +568,13 @@ function stripSystemCaBlock(bundlePath: string): void {
 }
 
 /**
- * The per-turn CA material under the turn home: a plain copy when the turn
- * carries no foreign NODE_EXTRA_CA_CERTS, a merged directory when it does.
- * The copy is uid-owned, so a turn can swap its own CA — that reaches only
- * this turn's own fetches; the pin and the source CA are re-derived from
- * root-owned state at every turn start.
+ * The per-turn CA material under the turn home: one PEM file that holds the
+ * mirror CA, plus the foreign NODE_EXTRA_CA_CERTS material when the turn
+ * carries it. omp's TLS resolver reads NODE_EXTRA_CA_CERTS with
+ * fs.readFileSync, so the wired value must be a regular file — a directory
+ * throws EISDIR there (OTTR-1508). The copy is uid-owned, so a turn can
+ * swap its own CA — that reaches only this turn's own fetches; the pin and
+ * the source CA are re-derived from root-owned state at every turn start.
  */
 function installTurnCa(
 	home: string,
@@ -582,49 +584,52 @@ function installTurnCa(
 ): string | null {
 	const base = join(home, TURN_CA_DIRNAME);
 	if (!ensureRealDir(base, owner)) return null;
+	const file = join(base, "ca.pem");
 	if (foreign === undefined || foreign === "") {
-		const file = join(base, "ca.pem");
 		safeWriteFile(file, caText, 0o644);
 		ownPath(file, owner);
 		return file;
 	}
-	const dir = join(base, "ca.d");
-	if (!ensureRealDir(dir, owner)) return null;
-	safeWriteFile(join(dir, "ottr-mirror-ca.pem"), caText, 0o644);
-	ownPath(join(dir, "ottr-mirror-ca.pem"), owner);
-	if (!mergeForeignCa(dir, foreign, owner)) return null;
-	return dir;
+	const merged = mergedCaBuffer(caText, foreign);
+	if (merged === null) return null;
+	safeWriteFile(file, merged, 0o644);
+	ownPath(file, owner);
+	return file;
 }
 
 /**
- * Copies the operator's CA material into the merge directory: one file, or
- * the regular files of one directory. A foreign value that names nothing
- * readable refuses the merge — without it the clients would trust less than
- * before, so the mirror stays off for npm instead.
+ * One PEM buffer that holds the mirror CA and the operator's CA material:
+ * one file, or the regular files of one directory in sorted name order
+ * (readdir order is not deterministic), each pair of parts separated by a
+ * newline. A foreign value that names nothing readable refuses the merge —
+ * without it the clients would trust less than before, so the mirror stays
+ * off for npm instead. Non-regular entries (symlinks, fifos) in a foreign
+ * directory stay out of the merge.
  */
-function mergeForeignCa(
-	dir: string,
-	foreign: string,
-	owner: { uid: number; gid: number } | undefined,
-): boolean {
+function mergedCaBuffer(caText: string, foreign: string): Buffer | null {
 	const st = lstatOf(foreign);
-	if (st === undefined || st.isSymbolicLink()) return false;
+	if (st === undefined || st.isSymbolicLink()) return null;
+	let paths: string[];
 	if (st.isDirectory()) {
-		for (const entry of readdirSync(foreign)) {
-			const path = join(foreign, entry);
-			const es = lstatOf(path);
-			if (es === undefined || es.isSymbolicLink() || !es.isFile()) continue;
-			const text = readFileSync(path);
-			safeWriteFile(join(dir, entry), text, 0o644);
-			ownPath(join(dir, entry), owner);
-		}
-		return true;
+		paths = readdirSync(foreign)
+			.sort()
+			.map((entry) => join(foreign, entry))
+			.filter((path) => {
+				const es = lstatOf(path);
+				return es !== undefined && !es.isSymbolicLink() && es.isFile();
+			});
+	} else if (st.isFile()) {
+		paths = [foreign];
+	} else {
+		return null;
 	}
-	if (!st.isFile()) return false;
-	const text = readFileSync(foreign);
-	safeWriteFile(join(dir, "operator-ca.pem"), text, 0o644);
-	ownPath(join(dir, "operator-ca.pem"), owner);
-	return true;
+	const parts: Buffer[] = [Buffer.from(caText, "utf8")];
+	for (const path of paths) {
+		const text = readFileSync(path);
+		if (parts.at(-1)!.at(-1) !== 0x0a) parts.push(Buffer.from("\n"));
+		parts.push(text);
+	}
+	return Buffer.concat(parts);
 }
 
 /**

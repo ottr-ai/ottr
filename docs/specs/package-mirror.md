@@ -260,10 +260,13 @@ Trust for the pinned name reaches every consumer that needs it:
   which reaches only that turn's own fetches; the pin and the source CA are
   re-derived from root-owned state at every turn start.
 - A turn env that already carries a foreign `NODE_EXTRA_CA_CERTS` is never
-  replaced: the wiring builds a per-turn merge directory
-  (`<home>/.ottr-mirror/ca.d`) holding both CAs and points the env at it. If
-  the foreign value names nothing readable, the mirror stays off for npm
-  instead of leaving clients with less trust than before.
+  replaced: the wiring writes one per-turn PEM file
+  (`<home>/.ottr-mirror/ca.pem`) that holds the mirror CA plus the foreign
+  CA material (a file, or the regular files of one directory) and points the
+  env at that file. omp reads `NODE_EXTRA_CA_CERTS` with `fs.readFileSync`,
+  so the value must be a regular file — a directory throws `EISDIR` there
+  (OTTR-1508). If the foreign value names nothing readable, the mirror stays
+  off for npm instead of leaving clients with less trust than before.
 
 The added CA signs only the `registry.npmjs.org` server certificate, so no
 other TLS call in the turn (providers, GitHub) changes identity. The pinned
