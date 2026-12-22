@@ -20869,6 +20869,66 @@ describe(
 	})(),
 );
 
+// The admin API key reaches a response body on three routes: GET and POST
+// /api/settings/api-key, and POST /api/setup (the onboarding answer carries the
+// fresh key). Like the alate key, every such answer carries Cache-Control:
+// no-store, so no browser or intermediary cache stores the credential.
+describe("secret api-key responses carry Cache-Control: no-store", () => {
+	const savedGH = process.env.GH_TOKEN;
+	const stores: GlobalStore[] = [];
+	afterAll(async () => {
+		if (savedGH === undefined) delete process.env.GH_TOKEN;
+		else process.env.GH_TOKEN = savedGH;
+		for (const s of stores) await closeTestStore(s);
+	}, 60_000);
+
+	/** A board with an admin and a stored key, like the origin-wall mount. */
+	const storedKeyBoard = async () => {
+		const g = await GlobalStore.open(
+			join(root, `g-apikey-${Math.random().toString(36).slice(2)}`),
+		);
+		stores.push(g);
+		await g.set("config", {
+			admin: { name: "ada", passHash: hashPassword("correct horse") },
+			sessionSecret: "no-store-secret",
+			apiKey: "stored-key",
+		});
+		return mount({ gstore: g });
+	};
+
+	test("GET /api/settings/api-key answers with no-store", async () => {
+		const m = await storedKeyBoard();
+		const res = await m.call("/api/settings/api-key");
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ apiKey: "stored-key" });
+		expect(res.headers.get("cache-control")).toBe("no-store");
+	});
+
+	test("POST /api/settings/api-key answers with no-store", async () => {
+		const m = await storedKeyBoard();
+		const res = await m.call("/api/settings/api-key", {});
+		expect(res.status).toBe(200);
+		const b = (await res.json()) as { apiKey: unknown };
+		expect(typeof b.apiKey).toBe("string");
+		expect(res.headers.get("cache-control")).toBe("no-store");
+	});
+
+	test("POST /api/setup answers with no-store", async () => {
+		delete process.env.GH_TOKEN;
+		const m = await mount();
+		const res = await m.call("/api/setup", {
+			name: "ada",
+			password: "correct horse",
+			githubToken: `ghp_${"a".repeat(36)}`,
+		});
+		expect(res.status).toBe(200);
+		const b = (await res.json()) as { ok: boolean; apiKey: unknown };
+		expect(b.ok).toBe(true);
+		expect(typeof b.apiKey).toBe("string");
+		expect(res.headers.get("cache-control")).toBe("no-store");
+	});
+});
+
 describe("setup race (R2-4)", () => {
 	const savedGH = process.env.GH_TOKEN;
 	afterAll(() => {

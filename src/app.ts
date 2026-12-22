@@ -9568,7 +9568,7 @@ export async function createApp(deps: AppDeps) {
 		// still hold from before the rename.
 		return withCookie(
 			withCookie(
-				json({ ok: true, apiKey }),
+				secretJson({ ok: true, apiKey }),
 				sessionCookie(
 					cookieName,
 					signSession(sessionSecret, name, SESSION_MS, id),
@@ -12464,7 +12464,7 @@ export async function createApp(deps: AppDeps) {
 		if (apiKey === null) return json({ error: "no admin configured" }, 400);
 		apiKey = newSecret();
 		await saveConfig();
-		return json({ apiKey });
+		return secretJson({ apiKey });
 	}
 
 	async function handlePOSTHostedRelease(): Promise<Response> {
@@ -18108,7 +18108,7 @@ export async function createApp(deps: AppDeps) {
 			POST: async (req) => await api(req, async () => await logout(req)),
 		},
 		"/api/settings/api-key": {
-			GET: async (req) => await api(req, async () => json({ apiKey })),
+			GET: async (req) => await api(req, async () => secretJson({ apiKey })),
 			POST: async (req) =>
 				await api(req, async () => await handlePOSTSettingsApi()),
 		},
