@@ -21,6 +21,7 @@ import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import type { Writable } from "node:stream";
 import { ensurePackages as ensureAptPackages, parseAptTxt } from "./apt.ts";
+import { secretsEqual } from "./auth.ts";
 import { prepareTurnCache } from "./cachesweep.ts";
 import { CANARY_SCRIPT } from "./canaryTurn.ts";
 import { pidAlive } from "./dblock.ts";
@@ -406,8 +407,14 @@ export function serveWorker(opts: {
 		}
 		for (const [id, at] of reaped) if (now - at > ttl) reaped.delete(id);
 	};
+	// OTTR-1514: an empty or absent token fails closed. The old `!opts.token ||`
+	// gate left every route, including /run's argv execution, open to any client
+	// when a caller served without a token, and the raw === compare leaked token
+	// prefix timing. The compare is the same constant-time primitive the board
+	// API key uses (src/auth.ts).
 	const tokenOk = (request: Request): boolean =>
-		!opts.token || request.headers.get("x-otwr-token") === opts.token;
+		!!opts.token &&
+		secretsEqual(request.headers.get("x-otwr-token") ?? "", opts.token);
 	// OTTR-548: the worker self-reports its own store's sign-ins; the board never reads
 	// the worker store (R5-1). Always HTTP 200: the board's tick decides what a null
 	// signIns list means, and a warning must never start with a failed request.

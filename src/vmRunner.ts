@@ -32,6 +32,7 @@ import {
 } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
+import { secretsEqual } from "./auth.ts";
 import { childDatabaseEnv } from "./childEnv.ts";
 import { type Dir, openDir, withDir } from "./confine.ts";
 import { readCgroup } from "./systemStats.ts";
@@ -1451,8 +1452,14 @@ export function serveVmRunner(opts: VmRunnerOptions): Bun.Server<never> {
 		}
 		for (const [id, at] of reaped) if (t - at > ttl) reaped.delete(id);
 	};
+	// OTTR-1514: an empty or absent token fails closed, like serveWorker's gate —
+	// the old `!opts.token ||` shape left /run (guest boot with attacker argv),
+	// /validate and every other route open to any client when a caller served
+	// without a token, and the raw === compare leaked token prefix timing. The
+	// compare is the same constant-time primitive the board API key uses.
 	const authorized = (request: Request): boolean =>
-		!opts.token || request.headers.get("x-otwr-token") === opts.token;
+		!!opts.token &&
+		secretsEqual(request.headers.get("x-otwr-token") ?? "", opts.token);
 
 	/** True once the guest agent answered /healthz with a 200. */
 	async function guestHealthy(

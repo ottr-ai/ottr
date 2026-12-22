@@ -524,6 +524,7 @@ function vmRunner() {
 	let end: (() => void) | undefined;
 	const server = serveVmRunner({
 		port: 0,
+		token: "tok",
 		max: 1,
 		vcpus: 1,
 		memMiB: 128,
@@ -730,7 +731,11 @@ describe("production database environment boundary", () => {
 	);
 
 	test("worker daemon strips all merged sources before the real child spawn", async () => {
-		const server = serveWorker({ port: 0, ompPath: process.execPath });
+		const server = serveWorker({
+			port: 0,
+			token: "tok",
+			ompPath: process.execPath,
+		});
 		try {
 			await withEnv(testEnv(), async () => {
 				const secondary = testEnv();
@@ -758,7 +763,7 @@ describe("production database environment boundary", () => {
 			const secondary = testEnv();
 			const res = await fetch(r.url, {
 				method: "POST",
-				headers: { "content-type": "application/json" },
+				headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 				body: JSON.stringify({
 					...request(r.dir, testEnv()),
 					githubReadEnv: secondary,
@@ -775,7 +780,11 @@ describe("production database environment boundary", () => {
 	});
 
 	test("worker and VM endpoints refuse serialized or nested environment forms before launch", async () => {
-		const worker = serveWorker({ port: 0, ompPath: process.execPath });
+		const worker = serveWorker({
+			port: 0,
+			token: "tok",
+			ompPath: process.execPath,
+		});
 		const vm = vmRunner();
 		try {
 			const marker = sentinel();
@@ -796,7 +805,10 @@ describe("production database environment boundary", () => {
 						};
 						const res = await fetch(url, {
 							method: "POST",
-							headers: { "content-type": "application/json" },
+							headers: {
+								"content-type": "application/json",
+								"x-otwr-token": "tok",
+							},
 							body: JSON.stringify(body),
 						});
 						expect(res.status).toBe(400);
@@ -806,6 +818,7 @@ describe("production database environment boundary", () => {
 				for (const value of [null, [], "invalid"]) {
 					const res = await fetch(url, {
 						method: "POST",
+						headers: { "x-otwr-token": "tok" },
 						body: JSON.stringify(value),
 					});
 					expect(res.status).toBe(400);

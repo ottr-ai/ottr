@@ -490,6 +490,69 @@ const detachedList = async (url: string): Promise<Record<string, unknown>[]> =>
 		await fetch(`${url}/detached`, { headers: { "x-otwr-token": "tok" } })
 	).json()) as Record<string, unknown>[];
 
+describe("vm-runner token gate", () => {
+	test("an empty or absent token fails closed: every guarded route answers 401", async () => {
+		// OTTR-1514: mirrors serveWorker's gate — a future serveVmRunner caller
+		// that omits the token must not leave /run (guest boot with attacker
+		// argv), /validate, or any other guarded route open.
+		const guarded: [string, string][] = [
+			["GET", "/stats"],
+			["POST", "/detach"],
+			["GET", "/detached"],
+			["POST", "/detach/kill"],
+			["POST", "/validate"],
+			["POST", "/run"],
+		];
+		for (const token of ["", undefined]) {
+			const stateDir = mkdtempSync(join(root, "state-gate-"));
+			const { launcher } = fakeLauncher({});
+			const server = serveVmRunner({
+				port: 0,
+				token,
+				max: 1,
+				vcpus: 2,
+				memMiB: 512,
+				diskBytes: 1024 * 1024,
+				stateDir,
+				kernel: "/opt/ottr-vm/vmlinux",
+				firecracker: "/usr/local/bin/firecracker",
+				boardHost: "ottr",
+				netError: null,
+				launcher,
+				rootfs: fakeRootfs,
+				exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+				resolveHost: async () => "172.18.0.5",
+				exists: () => true,
+				bootTimeoutMs: 5000,
+			});
+			stoppers.push(() => server.stop(true));
+			const url = `http://127.0.0.1:${server.port}`;
+			for (const [method, path] of guarded)
+				expect(
+					(await fetch(`${url}${path}`, { method })).status,
+					`${method} ${path} with token ${JSON.stringify(token)}`,
+				).toBe(401);
+		}
+		// A wrong token takes the same comparison path and stays out; the
+		// matching token passes it.
+		const r = startRunner();
+		for (const [method, path] of guarded)
+			expect(
+				(
+					await fetch(`${r.url}${path}`, {
+						method,
+						headers: { "x-otwr-token": "wrong" },
+					})
+				).status,
+				`${method} ${path} with a wrong token`,
+			).toBe(401);
+		expect(
+			(await fetch(`${r.url}/stats`, { headers: { "x-otwr-token": "tok" } }))
+				.status,
+		).toBe(200);
+	});
+});
+
 describe("vm-runner /run", () => {
 	test("relays the guest's lines and its sentinel with the vm outcome plus host, then tears the VM down", async () => {
 		const r = startRunner();

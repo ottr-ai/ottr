@@ -186,7 +186,10 @@ const cgroupsOn = (): RunLimitsState => {
 	return { enabled: true, reason: null, runsDir };
 };
 function start(opts: Parameters<typeof serveWorker>[0] = {}) {
-	const server = serveWorker({ port: 0, ...opts });
+	// Tests default to a token so every guarded route goes through the same
+	// fail-closed gate the daemon runs; a test that needs the tokenless shape
+	// passes `token: ""` (or undefined) explicitly and must expect 401.
+	const server = serveWorker({ port: 0, token: "tok", ...opts });
 	servers.push(server);
 	return `http://127.0.0.1:${server.port}`;
 }
@@ -418,6 +421,72 @@ describe("serveWorker", () => {
 		).toBe(200);
 	}, 30_000);
 
+	test("an empty or absent token fails closed: every guarded route answers 401", async () => {
+		// OTTR-1514: the old gate read `!opts.token ||` — a future serveWorker
+		// caller that omits the token left every route, including /run's argv
+		// execution, open to any client. Both empty shapes now fail closed, and
+		// the compare runs through the constant-time secretsEqual path.
+		const guarded: [string, string][] = [
+			["GET", "/signins"],
+			["GET", "/stats"],
+			["POST", "/sweep"],
+			["POST", "/hostfaults"],
+			["POST", "/runprobe"],
+			["POST", "/stalefix"],
+			["POST", "/detach"],
+			["GET", "/detached"],
+			["POST", "/detach/kill"],
+			["POST", "/run"],
+		];
+		const fixture = {
+			readSignIns: () => [],
+			cgroupRoot: join(dir, "no-cgroup"),
+			sweepRoots: [] as string[],
+			sweepProcRoot: makeFakeProc([]),
+			sweepKill: recordingKill().kill,
+			hostFaults: {
+				procRoot: emptyProc,
+				tmpRoot: join(dir, "failclosed-tmp"),
+				statfs: () => null,
+				devNull: {
+					check: () => ({
+						broken: false,
+						repaired: false,
+						keptAs: null,
+						notice: null,
+						first: false,
+					}),
+				},
+			},
+		};
+		mkdirSync(fixture.hostFaults.tmpRoot, { recursive: true });
+		for (const token of ["", undefined]) {
+			const url = start({ token, ...fixture });
+			for (const [method, path] of guarded)
+				expect(
+					(await fetch(`${url}${path}`, { method })).status,
+					`${method} ${path} with token ${JSON.stringify(token)}`,
+				).toBe(401);
+		}
+		// A wrong token takes the same comparison path and stays out; the
+		// matching token passes it (the /run case is the mismatch test above).
+		const url = start({ token: "sekrit", ...fixture });
+		for (const [method, path] of guarded)
+			expect(
+				(
+					await fetch(`${url}${path}`, {
+						method,
+						headers: { "x-otwr-token": "wrong" },
+					})
+				).status,
+				`${method} ${path} with a wrong token`,
+			).toBe(401);
+		expect(
+			(await fetch(`${url}/stats`, { headers: { "x-otwr-token": "sekrit" } }))
+				.status,
+		).toBe(200);
+	});
+
 	test("bad argv/cwd is 400", async () => {
 		const url = start();
 		for (const body of [
@@ -440,7 +509,7 @@ describe("serveWorker", () => {
 		const url = start({ ompPath: process.execPath, runCgroups: cgroupsOn() });
 		const res = await fetch(`${url}/run`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: JSON.stringify({
 				id: "r2",
 				argv: [echoPath, "--mode", "json", "--flag"],
@@ -486,7 +555,7 @@ describe("serveWorker", () => {
 			const url = start({ ompPath: process.execPath });
 			const res = await fetch(`${url}/run`, {
 				method: "POST",
-				headers: { "content-type": "application/json" },
+				headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 				body: JSON.stringify({
 					id: "r-token",
 					argv: [echoPath],
@@ -534,7 +603,7 @@ describe("serveWorker", () => {
 			const url = start({ ompPath: process.execPath });
 			const res = await fetch(`${url}/run`, {
 				method: "POST",
-				headers: { "content-type": "application/json" },
+				headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 				body: JSON.stringify({
 					id: "r-git-auth",
 					argv: [envDumpPath],
@@ -628,7 +697,7 @@ describe("serveWorker", () => {
 			const url = start({ ompPath: process.execPath });
 			const res = await fetch(`${url}/run`, {
 				method: "POST",
-				headers: { "content-type": "application/json" },
+				headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 				body: JSON.stringify({
 					id: "r-read-token",
 					argv: [envDumpPath],
@@ -678,7 +747,7 @@ describe("serveWorker", () => {
 			const url = start({ ompPath: process.execPath });
 			const res = await fetch(`${url}/run`, {
 				method: "POST",
-				headers: { "content-type": "application/json" },
+				headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 				body: JSON.stringify({
 					id: "r-proxy",
 					argv: [envDumpPath],
@@ -721,7 +790,7 @@ describe("serveWorker", () => {
 		});
 		const res = await fetch(`${url}/run`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: JSON.stringify({
 				id: "r3",
 				argv: [errPath],
@@ -756,7 +825,7 @@ describe("serveWorker", () => {
 		});
 		const res = await fetch(`${url}/run`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: JSON.stringify({
 				id: "r5",
 				argv: [echoPath],
@@ -806,7 +875,7 @@ describe("serveWorker", () => {
 		});
 		const res = await fetch(`${url}/run`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: JSON.stringify({
 				id: "r6",
 				argv: [markPath],
@@ -843,7 +912,7 @@ describe("serveWorker", () => {
 		});
 		const res = await fetch(`${url}/run`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: JSON.stringify({
 				id: "r6b",
 				argv: [markPath],
@@ -885,7 +954,7 @@ describe("serveWorker", () => {
 		});
 		const res = await fetch(`${url}/run`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: JSON.stringify({
 				id: "r7",
 				argv: [pathEchoPath],
@@ -929,7 +998,7 @@ describe("serveWorker", () => {
 		});
 		const res = await fetch(`${url}/run`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: JSON.stringify({
 				id: "r8",
 				argv: [pathEchoPath],
@@ -1008,7 +1077,7 @@ describe("serveWorker", () => {
 		const url = start({ ompPath: process.execPath });
 		const res = await fetch(`${url}/run`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: JSON.stringify({
 				id: "lists-broken",
 				argv: [echoPath],
@@ -1092,7 +1161,7 @@ describe("serveWorker", () => {
 		});
 		const res = await fetch(`${url}/run`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: JSON.stringify({
 				id: "lists-plant",
 				argv: [pathEchoPath],
@@ -1169,7 +1238,7 @@ describe("serveWorker", () => {
 		});
 		const res = await fetch(`${url}/run`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: JSON.stringify({
 				id: "lists-absent",
 				argv: [pathEchoPath],
@@ -1198,7 +1267,7 @@ describe("serveWorker", () => {
 		const controller = new AbortController();
 		const res = await fetch(`${url}/run`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: JSON.stringify({
 				id: "r4",
 				argv: [sleepPath],
@@ -1234,7 +1303,7 @@ describe("serveWorker", () => {
 			const controller = new AbortController();
 			const res = await fetch(`${url}/run`, {
 				method: "POST",
-				headers: { "content-type": "application/json" },
+				headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 				body: JSON.stringify({
 					id: "r-scratch",
 					argv: [scratchPath],
@@ -1371,6 +1440,7 @@ describe("serveWorker", () => {
 		try {
 			const server = serveWorker({
 				port: 0,
+				token: "tok",
 				ompPath: process.execPath,
 				runCgroups: cgroupsOn(),
 			});
@@ -1379,7 +1449,7 @@ describe("serveWorker", () => {
 			const controller = new AbortController();
 			const res = await fetch(`${url}/run`, {
 				method: "POST",
-				headers: { "content-type": "application/json" },
+				headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 				body: JSON.stringify({
 					id: "r-guard",
 					argv: [quietScratchPath],
@@ -1453,7 +1523,7 @@ describe("serveWorker", () => {
 			const controller = new AbortController();
 			const res = await fetch(`${url}/run`, {
 				method: "POST",
-				headers: { "content-type": "application/json" },
+				headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 				body: JSON.stringify({
 					id: "r5",
 					argv: [floodPath, pidFile],
@@ -1720,7 +1790,7 @@ describe("run OOM detection", () => {
 	}> {
 		const res = await fetch(`${url}/run`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: JSON.stringify({ id, argv, cwd: dir, stdin: "", env: {} }),
 		});
 		expect(res.status).toBe(200);
@@ -1843,7 +1913,7 @@ if (process.argv[2] === "hold") setTimeout(() => process.exit(0), 25000);`,
 	): Promise<{ lines: string[]; done: LimitDone }> {
 		const res = await fetch(`${url}/run`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: runBody(id, argv),
 		});
 		expect(res.status).toBe(200);
@@ -1976,7 +2046,7 @@ if (process.argv[2] === "hold") setTimeout(() => process.exit(0), 25000);`,
 		});
 		const res = await fetch(`${url}/run`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: runBody("cg-fail", [tagOmpPath]),
 		});
 		expect(res.status).toBe(500);
@@ -2074,6 +2144,7 @@ process.exit(0);`,
 		const stop = join(dir, "inherit-stop");
 		const server = serveWorker({
 			port: 0,
+			token: "tok",
 			ompPath: process.execPath,
 			runDrainMs: 300,
 		});
@@ -2172,7 +2243,10 @@ process.exit(0);`,
 		type Tmp = { tmp: { swept: { name: string; bytes: number }[] } };
 		const repair = async (): Promise<Tmp> =>
 			(await (
-				await fetch(`${url}/hostfaults`, { method: "POST" })
+				await fetch(`${url}/hostfaults`, {
+					method: "POST",
+					headers: { "x-otwr-token": "tok" },
+				})
 			).json()) as Tmp;
 		// Still held: the full-/tmp repair leaves it.
 		expect((await repair()).tmp.swept).toEqual([]);
@@ -2211,7 +2285,10 @@ process.exit(0);`,
 			`PATH=/bin\0OTTR_RUN_TAG=hf-ended-0000\0`,
 		);
 		const report = (await (
-			await fetch(`${url}/hostfaults`, { method: "POST" })
+			await fetch(`${url}/hostfaults`, {
+				method: "POST",
+				headers: { "x-otwr-token": "tok" },
+			})
 		).json()) as { leftovers: unknown[] };
 		expect(report.leftovers).toEqual([]);
 	}, 30_000);
@@ -2363,7 +2440,7 @@ describe("runWorker", () => {
 				stdin: "hi",
 				env: {},
 			}),
-			{ urls: [url] },
+			{ urls: [url], token: "tok" },
 			sink,
 		);
 		expect(pid).toBeNull();
@@ -2385,7 +2462,7 @@ describe("runWorker", () => {
 		const sink = fakeSink();
 		const { done } = runWorker(
 			{ id: "h1", argv: [hostPath], cwd: dir, stdin: "", env: {} },
-			{ urls: [url] },
+			{ urls: [url], token: "tok" },
 			sink,
 		);
 		const result = await done;
@@ -2403,7 +2480,7 @@ describe("runWorker", () => {
 		const sink = fakeSink();
 		const { done } = runWorker(
 			{ id: "h2", argv: [noHostPath], cwd: dir, stdin: "", env: {} },
-			{ urls: [url] },
+			{ urls: [url], token: "tok" },
 			sink,
 		);
 		const result = await done;
@@ -2421,7 +2498,7 @@ describe("runWorker", () => {
 		const sink = fakeSink();
 		const { done } = runWorker(
 			{ id: "drift1", argv: [driftScript], cwd: dir, stdin: "", env: {} },
-			{ urls: [url] },
+			{ urls: [url], token: "tok" },
 			sink,
 		);
 		const result = await done;
@@ -2441,7 +2518,7 @@ describe("runWorker", () => {
 		const sink = fakeSink();
 		const { done } = runWorker(
 			{ id: "clean1", argv: [cleanScript], cwd: dir, stdin: "", env: {} },
-			{ urls: [url] },
+			{ urls: [url], token: "tok" },
 			sink,
 		);
 		const result = await done;
@@ -2458,7 +2535,7 @@ describe("runWorker", () => {
 		const sink = fakeSink();
 		const { done } = runWorker(
 			{ id: "oom-r1", argv: [oomSentinelPath], cwd: dir, stdin: "", env: {} },
-			{ urls: [url] },
+			{ urls: [url], token: "tok" },
 			sink,
 		);
 		const result = await done;
@@ -2477,7 +2554,7 @@ describe("runWorker", () => {
 		const sink = fakeSink();
 		const { done } = runWorker(
 			{ id: "oom-r2", argv: [noOomSentinelPath], cwd: dir, stdin: "", env: {} },
-			{ urls: [url] },
+			{ urls: [url], token: "tok" },
 			sink,
 		);
 		const result = await done;
@@ -2495,7 +2572,7 @@ describe("runWorker", () => {
 		for (let i = 0; i < 4; i++) {
 			const { done } = runWorker(
 				{ id: `rr${i}`, argv: [echoPath], cwd: dir, stdin: "", env: {} },
-				{ urls },
+				{ urls, token: "tok" },
 				sink,
 			);
 			await done;
@@ -2578,7 +2655,7 @@ describe("runWorker", () => {
 		const sink = fakeSink();
 		const { done, kill } = runWorker(
 			{ id: "c3", argv: [sleepPath], cwd: dir, stdin: "", env: {} },
-			{ urls: [url] },
+			{ urls: [url], token: "tok" },
 			sink,
 		);
 		kill();
@@ -2981,7 +3058,10 @@ describe("detach protocol", () => {
 		killed?: boolean;
 	}
 
-	async function detachedList(url: string, token?: string): Promise<Entry[]> {
+	async function detachedList(
+		url: string,
+		token: string = "tok",
+	): Promise<Entry[]> {
 		const res = await fetch(`${url}/detached`, {
 			headers: token ? { "x-otwr-token": token } : {},
 		});
@@ -2991,13 +3071,16 @@ describe("detach protocol", () => {
 
 	test("POST /detach closes the stream, keeps the child, and captures the result", async () => {
 		const url = start({ ompPath: process.execPath, runCgroups: cgroupsOn() });
-		const res = await run(url, undefined, "d1", [lingerPath]);
+		const res = await run(url, "tok", "d1", [lingerPath]);
 		expect(res.status).toBe(200);
 		const reader = res.body!.getReader();
 		// The child's first stdout line proves it spawned; no guessed delay.
 		await reader.read();
 		expect(await detachedList(url)).toEqual([]);
-		const detach = await fetch(`${url}/detach`, { method: "POST" });
+		const detach = await fetch(`${url}/detach`, {
+			method: "POST",
+			headers: { "x-otwr-token": "tok" },
+		});
 		expect(detach.status).toBe(200);
 		expect(await detach.json()).toEqual({ detached: 1 });
 		// The /run stream closed, with no sentinel on a released stream.
@@ -3021,14 +3104,17 @@ describe("detach protocol", () => {
 		entry = (await detachedList(url))[0];
 		expect(entry?.result).toEqual({ exitCode: 7, stderrTail: "detach tail\n" });
 		// An empty active set answers zero.
-		const again = await fetch(`${url}/detach`, { method: "POST" });
+		const again = await fetch(`${url}/detach`, {
+			method: "POST",
+			headers: { "x-otwr-token": "tok" },
+		});
 		expect(await again.json()).toEqual({ detached: 0 });
 	}, 30_000);
 
 	test("POST /detach/kill kills the child and marks the entry; unknown id is 404", async () => {
 		const url = start({ ompPath: process.execPath });
 		const beatPath = join(dir, "d2-beat");
-		const res = await run(url, undefined, "d2", [sleepPath, beatPath]);
+		const res = await run(url, "tok", "d2", [sleepPath, beatPath]);
 		expect(res.status).toBe(200);
 		// No cancel before detach: a client abort would kill the child. The detach
 		// below closes the stream; drain it afterwards.
@@ -3051,13 +3137,13 @@ describe("detach protocol", () => {
 		await awaitBeatAdvance(beatPath, readBeat(beatPath), "heartbeat");
 		const miss = await fetch(`${url}/detach/kill`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: JSON.stringify({ id: "nope" }),
 		});
 		expect(miss.status).toBe(404);
 		const kill = await fetch(`${url}/detach/kill`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: JSON.stringify({ id: "d2" }),
 		});
 		expect(kill.status).toBe(200);
@@ -3098,7 +3184,7 @@ describe("detach protocol", () => {
 			// watch: its death mid-run is the merge-turn shape this test builds.
 			const resP = run(
 				url,
-				undefined,
+				"tok",
 				"d3",
 				[sweepSleepPath, pidFile, beatPath],
 				cwd,
@@ -3133,6 +3219,7 @@ describe("detach protocol", () => {
 			// listed and signaled, and the exact kill log holds no real pid.
 			const sweep = await fetch(`${url}/sweep`, {
 				method: "POST",
+				headers: { "x-otwr-token": "tok" },
 			});
 			expect(sweep.status).toBe(200);
 			expect(await sweep.json()).toEqual([
@@ -3154,7 +3241,7 @@ describe("detach protocol", () => {
 			// (the killed flag is set synchronously with the fire-and-forget killTree).
 			await fetch(`${url}/detach/kill`, {
 				method: "POST",
-				headers: { "content-type": "application/json" },
+				headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 				body: JSON.stringify({ id: "d3" }),
 			});
 			await awaitBeatStall(beatPath, "kill landing");
@@ -3180,9 +3267,12 @@ describe("detach protocol", () => {
 
 	test("detached entries expire after the ttl", async () => {
 		const url = start({ ompPath: process.execPath, detachedTtlMs: 1500 });
-		const res = await run(url, undefined, "d4", [lingerPath]);
+		const res = await run(url, "tok", "d4", [lingerPath]);
 		expect(res.status).toBe(200);
-		await fetch(`${url}/detach`, { method: "POST" });
+		await fetch(`${url}/detach`, {
+			method: "POST",
+			headers: { "x-otwr-token": "tok" },
+		});
 		await res.text();
 		await pollUntil(
 			async () => (await detachedList(url)).length === 1,
@@ -3199,7 +3289,7 @@ describe("detach protocol", () => {
 	test("an expired running entry stays killable: the sweep keeps it and the kill lands", async () => {
 		const url = start({ ompPath: process.execPath, detachedTtlMs: 1500 });
 		const beatPath = join(dir, "d8-beat");
-		const res = await run(url, undefined, "d8", [sleepPath, beatPath]);
+		const res = await run(url, "tok", "d8", [sleepPath, beatPath]);
 		expect(res.status).toBe(200);
 		expect(
 			await (await fetch(`${url}/detach`, { method: "POST" })).json(),
@@ -3221,7 +3311,7 @@ describe("detach protocol", () => {
 		expect(kept[0]?.running).toBe(true);
 		const kill = await fetch(`${url}/detach/kill`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: JSON.stringify({ id: "d8" }),
 		});
 		expect(kill.status).toBe(200);
@@ -3234,7 +3324,7 @@ describe("detach protocol", () => {
 		await pollUntil(async () => (await detachedList(url)).length === 0, "reap");
 		const late = await fetch(`${url}/detach/kill`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: JSON.stringify({ id: "d8" }),
 		});
 		expect(late.status).toBe(410);
@@ -3393,7 +3483,7 @@ setTimeout(() => process.exit(0), 60000);`,
 	): Promise<Response> {
 		return await fetch(`${url}/run`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: JSON.stringify({
 				id,
 				argv: [gatePath, release],
@@ -3432,13 +3522,18 @@ setTimeout(() => process.exit(0), 60000);`,
 	}
 
 	async function detachedList(url: string): Promise<Record<string, unknown>[]> {
-		const res = await fetch(`${url}/detached`);
+		const res = await fetch(`${url}/detached`, {
+			headers: { "x-otwr-token": "tok" },
+		});
 		expect(res.status).toBe(200);
 		return (await res.json()) as Record<string, unknown>[];
 	}
 
 	async function detachAll(url: string, n: number): Promise<void> {
-		const res = await fetch(`${url}/detach`, { method: "POST" });
+		const res = await fetch(`${url}/detach`, {
+			method: "POST",
+			headers: { "x-otwr-token": "tok" },
+		});
 		expect(await res.json()).toEqual({ detached: n });
 	}
 
@@ -3619,7 +3714,7 @@ describe("serveWorker turn identity", () => {
 		// detach cleanup closes it. The callers await the response.
 		fetch(`${url}/run`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: { "content-type": "application/json", "x-otwr-token": "tok" },
 			body: JSON.stringify(body),
 		});
 
