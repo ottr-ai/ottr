@@ -8390,13 +8390,20 @@ describe("local runs pin a private layer copy", () => {
 			const dir = mkdtempSync(join("/tmp", "ottr-layercopy-uid-"));
 			const board = join(dir, "board-home");
 			mkdirSync(board, { recursive: true });
-			const scratch = mkdtempSync(join("/tmp", "ottr-run-"));
+			// The run scratch must let the dropped uid reach its copy: a bare
+			// mkdtemp is root 0700 and blocks the child before it reads its
+			// HOME (the root test gate's guest run, OTTR-1526). uidFixtureDir
+			// opens it like /tmp itself; the copy stays the uid's 0700.
+			const scratch = uidFixtureDir("ottr-run-");
 			try {
 				execFileSync("chown", ["-R", "root:root", board]);
 				const layer = layerFixture(board);
 				const home = localRunLayerHome(layer, scratch);
 				expect(home).not.toBe(layer);
 				execFileSync("chown", ["-R", `${uid}:${uid}`, home!]);
+				// Every ancestor of the copy is traversable by the dropped uid.
+				for (let p = dirname(home!); p !== "/"; p = dirname(p))
+					expect(statSync(p).mode & 0o001, `${p} not traversable`).toBe(1);
 				const script = [
 					"const fs = require('fs');",
 					"fs.mkdirSync(process.env.HOME + '/.agents/skills/x', { recursive: true });",
