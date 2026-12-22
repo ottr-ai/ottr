@@ -71,6 +71,7 @@ import {
 } from "./session.ts";
 import { type SQLiteDatabase, sqliteNumber } from "./sqliteDriver.ts";
 import { StoreQueue } from "./storeQueue.ts";
+import { appendSyncGateRun } from "./syncGate.ts";
 import { deriveTitle } from "./title.ts";
 import { assignTopics } from "./topics.ts";
 import type {
@@ -5708,6 +5709,24 @@ export class ProjectStore {
 	): Promise<RevisionResult> {
 		return this.queue.run(async () => {
 			return await this.runTaskUpdate(id, patch, expectedRevision);
+		});
+	}
+
+	/** Appends gate runs to a card's sync-gate log in one queued transaction: the
+	 * read, the append and the write never split, so two concurrent producers —
+	 * the sync-gate route and a merge settle's post-merge check — cannot lose a
+	 * record (OTTR-1521). The write goes through updateTask, so the append bumps
+	 * the revision and updated_at like any other task write. */
+	async appendSyncGateLog(
+		id: string,
+		runs: readonly SyncGateRun[],
+	): Promise<void> {
+		await this.transaction(async () => {
+			const task = await this.getTask(id);
+			if (task === null) throw new Error(`unknown task: ${id}`);
+			let log = task.syncGateLog;
+			for (const run of runs) log = appendSyncGateRun(log, run);
+			await this.updateTask(id, { syncGateLog: log });
 		});
 	}
 

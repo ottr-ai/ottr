@@ -36,6 +36,7 @@ import {
 import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { BunRequest, Server } from "bun";
 import * as webPush from "web-push";
 
@@ -13972,8 +13973,16 @@ describe("sync-gate endpoint", () => {
 			join(dir, "sync.mjs"),
 			[
 				`import { createHash } from "node:crypto";`,
-				`import { readFileSync } from "node:fs";`,
+				`import { existsSync, readFileSync } from "node:fs";`,
 				`import { join, resolve } from "node:path";`,
+				`import { setTimeout as sleep } from "node:timers/promises";`,
+				// The concurrency test holds this marker while a real store
+				// transaction pins the store queue, so the first gate run settles
+				// only when the test releases it. Every other run starts with the
+				// marker absent and waits not at all.
+				`const hold = ${JSON.stringify(join(gateRoot, "hold-a"))};`,
+				`const holdStart = Date.now();`,
+				`while (existsSync(hold) && Date.now() - holdStart < 10000) await sleep(5);`,
 				`console.log("argv " + JSON.stringify(process.argv));`,
 				`const flag = process.argv.indexOf("--data");`,
 				`const data = flag === -1 ? null : process.argv[flag + 1];`,
@@ -14334,6 +14343,60 @@ describe("sync-gate endpoint", () => {
 		expect(await errorOf(res)).toContain("no worktree");
 		await agentStore!.updateTask(card.id, { cancelledAt: Date.now() });
 	});
+
+	test("two concurrent gate runs both land their records", async () => {
+		// OTTR-1521: two overlapping sync-gate runs against the real store, with a
+		// real held transaction pinning the store queue between the handlers'
+		// store reads and their log appends. While the queue is held, both runs
+		// settle and both appends queue behind it, so the two read-modify-write
+		// windows overlap; before the transactional append, the last write drops
+		// the first run's record.
+		const { id, runToken } = await seedCard();
+		const holdPath = join(gateRoot, "hold-a");
+		writeFileSync(holdPath, "");
+		try {
+			const first = post(
+				"/api/projects/agent-data/sync-gate",
+				{},
+				asRunHeaders(runToken),
+			);
+			await sleep(30);
+			const second = post(
+				"/api/projects/agent-data/sync-gate",
+				{ gate: "agent-data-sync" },
+				asRunHeaders(runToken),
+			);
+			await sleep(30);
+			// The first run's probe waits on the marker, so both runs settle only
+			// after this real transaction holds the store queue.
+			const { promise: held, resolve: releaseHold } =
+				Promise.withResolvers<void>();
+			const holdTx = agentStore!.transaction(async () => {
+				await held;
+			});
+			await sleep(10);
+			rmSync(holdPath);
+			await sleep(150);
+			releaseHold();
+			await holdTx;
+			const [resA, resB] = await Promise.all([first, second]);
+			expect(resA.status).toBe(200);
+			expect(resB.status).toBe(200);
+			const syncRecord = (await resA.json()) as SyncGateRun;
+			const agentDataRecord = (await resB.json()) as SyncGateRun;
+			expect(syncRecord.gate).toBe("sync");
+			expect(agentDataRecord.gate).toBe("agent-data-sync");
+			// Each response is the record the board stored, and BOTH records
+			// survive the overlap.
+			const task = await agentStore!.getTask(id);
+			const byGate = new Map(task!.syncGateLog.map((r) => [r.gate, r]));
+			expect(byGate.get("sync")).toEqual(syncRecord);
+			expect(byGate.get("agent-data-sync")).toEqual(agentDataRecord);
+		} finally {
+			rmSync(holdPath, { force: true });
+			await agentStore!.updateTask(id, { cancelledAt: Date.now() });
+		}
+	}, 30_000);
 
 	// The read gates (docs/specs/server-run-gates.md, OTTR-1362): each case runs
 	// through the real route against the fixture worktree and checks the exact

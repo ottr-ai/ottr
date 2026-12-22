@@ -455,7 +455,6 @@ import {
 } from "./store.ts";
 import { prFeedbackReason } from "./supervisor.ts";
 import {
-	appendSyncGateRun,
 	assertFlatGateHome,
 	parseSyncGateChoice,
 	runSyncGateQueued,
@@ -16267,12 +16266,9 @@ export async function createApp(deps: AppDeps) {
 						},
 		);
 		// The record lands in the store before the turn sees it: tracked data the
-		// report can cite without the agent forging it. Re-read the current log so
-		// the append never drops a record a concurrent write added.
-		const cur = await e.store.getTask(grant.taskId);
-		await e.store.updateTask(grant.taskId, {
-			syncGateLog: appendSyncGateRun(cur?.syncGateLog ?? [], run),
-		});
+		// report can cite without the agent forging it. The store appends in one
+		// transaction, so a concurrent producer's record never drops.
+		await e.store.appendSyncGateLog(grant.taskId, [run]);
 		return json(run);
 	}
 

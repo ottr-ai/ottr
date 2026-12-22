@@ -296,7 +296,6 @@ import {
 } from "./store.ts";
 import { progressKey } from "./stryker.ts";
 import {
-	appendSyncGateRun,
 	runPostMergeGates,
 	SYNC_GATE_PROJECT,
 	workspaceRootFor,
@@ -11389,16 +11388,14 @@ export function createTurnLoop(
 			await st.log("- post-merge gates: the merge changed no project file");
 			return;
 		}
-		let log = (await st.store.getTask(st.id))?.syncGateLog ?? [];
+		await st.store.appendSyncGateLog(st.id, runs);
 		for (const run of runs) {
-			log = appendSyncGateRun(log, run);
 			const what = `${run.gate}${run.project === undefined ? "" : ` ${run.project}`}`;
 			const result = run.error ?? `exit ${run.code}`;
 			await st.log(
 				`${run.code === 0 ? "-" : "!"} post-merge gate ${what} at main ${(run.head ?? "unresolved").slice(0, 12)}: ${result}`,
 			);
 		}
-		await st.store.updateTask(st.id, { syncGateLog: log });
 	}
 
 	/** A retry that landed erases the earlier failure: the card lands instead of parking on an
