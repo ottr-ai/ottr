@@ -78,7 +78,7 @@ const FIXTURE_FILES: Record<string, string> = {
 		'import { appendFileSync } from "node:fs";',
 		"export function record(): void {",
 		"\tconst id = process.env.__STRYKER_ACTIVE_MUTANT__;",
-		"\tif (id !== undefined && process.env.FX_LOG) appendFileSync(process.env.FX_LOG, `${id}\\n`);",
+		`\tif (id !== undefined && process.env.FX_LOG) appendFileSync(process.env.FX_LOG, \`\${id}\\n\`);`,
 		"}",
 		"",
 	].join("\n"),
