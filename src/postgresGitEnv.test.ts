@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import {
 	mkdirSync,
 	mkdtempSync,
@@ -140,7 +140,7 @@ function expectFiltered(observations: Observation[], count: number): void {
 	}
 }
 
-describe.skipIf(process.platform === "win32")(
+describeWhen(process.platform !== "win32")(
 	"PostgreSQL Git child environments",
 	() => {
 		test("spawnPiped filters an explicit override without changing its record", async () => {

@@ -395,7 +395,7 @@ function keyList(keys: string[]): string {
 	return keys.length === 0 ? "(none)" : keys.join(", ");
 }
 
-describe.skipIf(process.env.OTTR_TEST_STRYKER_PROOF !== "1")(
+describeWhen(process.env.OTTR_TEST_STRYKER_PROOF === "1")(
 	"Stryker incremental reruns (OTTR-1486 proof)",
 	() => {
 		afterAll(() => {

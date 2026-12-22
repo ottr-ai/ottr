@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -92,7 +92,7 @@ test.skipIf(!hasPs)(
 	30_000,
 );
 
-describe.skipIf(process.platform === "win32")("unix platform", () => {
+describeWhen(process.platform !== "win32")("unix platform", () => {
 	test("listProcesses throws when the ps scan fails", () => {
 		const fail = ((command: string) => {
 			if (command !== "ps") throw new Error(`unexpected ${command}`);
@@ -179,7 +179,7 @@ const hasSetsid =
 const hasScript =
 	spawnSync("script", ["--version"], { stdio: "ignore" }).status === 0;
 
-describe.skipIf(process.platform !== "linux" || !hasSetsid || !hasScript)(
+describeWhen(process.platform === "linux" && hasSetsid && hasScript)(
 	"processesWithCwdUnder (OTTR-697 reap discovery)",
 	() => {
 		function reapRoot(): string {

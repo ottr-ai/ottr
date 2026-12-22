@@ -3896,7 +3896,7 @@ describe("releaseEnvNames", () => {
 	});
 });
 
-describe.skipIf(process.platform === "win32")(
+describeWhen(process.platform !== "win32")(
 	"runReleaseCommand env guard",
 	() => {
 		let root: string;

@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import {
 	existsSync,
 	mkdirSync,
@@ -82,7 +82,7 @@ function run(env: Record<string, string>, ...cmd: string[]) {
 	};
 }
 
-describe.skipIf(process.platform === "win32")("ottr-entry.sh", () => {
+describeWhen(process.platform !== "win32")("ottr-entry.sh", () => {
 	test("a planted shared home seeds nothing into absent pins", () => {
 		const f = fixture();
 		write(join(f.home, ".gitconfig"), PLANT);

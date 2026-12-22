@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import {
 	chmodSync,
 	mkdirSync,
@@ -77,7 +77,7 @@ async function withEnv<T>(
 	}
 }
 
-describe.skipIf(!posix)("hosted release boundary", () => {
+describeWhen(posix)("hosted release boundary", () => {
 	test("the release command never receives OTTR_HOSTED_SECRET", async () => {
 		const out = join(root, "secret.out");
 		await withEnv({ OTTR_HOSTED_SECRET: "signing-key" }, async () => {
