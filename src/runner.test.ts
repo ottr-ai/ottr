@@ -1702,6 +1702,31 @@ describe("classify", () => {
 		});
 	});
 
+	test("2h2. OTTR-1524: a model the runner's omp catalog lacks parks and names the runner", () => {
+		const stderrTail =
+			'Model "anthropic/claude-opus-5-6:medium" not found. Run "omp models" to see available models.\n';
+		const next = classify({
+			kind: "work",
+			result: result({ exitCode: 1, stderrTail }),
+			git: git(),
+			target: "origin/main",
+			previousError: null,
+			runner: "worker worker-a",
+		});
+		expect(next).toEqual({
+			stage: "in_progress",
+			state: "needs_you",
+			needsReason:
+				"omp on worker worker-a cannot find the model anthropic/claude-opus-5-6:medium, so the turn stopped at start. The board's model list offers it, but this runner's omp catalog does not. Pick another model on the card, then reply to retry.",
+		});
+		// No runner name: the reason still names the model.
+		expect(
+			run("work", result({ exitCode: 1, stderrTail })).needsReason,
+		).toContain(
+			"omp on this runner cannot find the model anthropic/claude-opus-5-6:medium",
+		);
+	});
+
 	test("2i. a usage-limit death keeps queueing with the continue prompt", () => {
 		// The z.ai gateway shape: the provider's structured error, no stderr line.
 		const gateway = run(

@@ -5,6 +5,8 @@ import {
 	closeSync,
 	existsSync,
 	fstatSync,
+	lstatSync,
+	mkdirSync,
 	mkdtempSync,
 	openSync,
 	readdirSync,
@@ -15,6 +17,7 @@ import {
 	rmSync,
 	type Stats,
 	statSync,
+	symlinkSync,
 	unlinkSync,
 } from "node:fs";
 import { homedir, hostname, tmpdir } from "node:os";
@@ -30,6 +33,7 @@ import { type CollectHostFaultsOpts, collectHostFaults } from "./hostFaults.ts";
 import { acquireLayerUse } from "./layers.ts";
 import { type SignIn, signIns } from "./login.ts";
 import { applyMirrorWiring } from "./mirror.ts";
+import { parseModelOptions } from "./models.ts";
 import { platform } from "./platform/index.ts";
 import { removeTree } from "./projectTree.ts";
 import { redirectProxyHint } from "./proxyHint.ts";
@@ -345,6 +349,8 @@ export function serveWorker(opts: {
 	} | null;
 	/** Only for tests: the sign-ins GET /signins reports instead of reading the worker's own store. */
 	readSignIns?: () => Promise<SignIn[]> | SignIn[];
+	/** Only for tests: the chat selectors GET /models reports instead of running `omp models --json`. */
+	readModels?: () => Promise<string[]> | string[];
 	/** Only for tests: the cgroup v2 directory GET /stats and the runs' OOM snapshots
 	 * read instead of /sys/fs/cgroup (docs/specs/worker-oom-continue.md). */
 	cgroupRoot?: string;
@@ -445,6 +451,21 @@ export function serveWorker(opts: {
 			});
 		}
 	};
+	// OTTR-1524: the worker reports the models its own omp resolves, so the board can
+	// mark models no worker can start. Always HTTP 200, like /signins.
+	const handleModels = async (request: Request): Promise<Response> => {
+		if (!tokenOk(request)) return new Response("unauthorized", { status: 401 });
+		try {
+			const models = await (opts.readModels ?? readWorkerModels)();
+			return Response.json({ models });
+		} catch (err) {
+			return Response.json({
+				models: null,
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
+	};
+
 	// The System view's per-container numbers: the worker reads its own cgroup, since
 	// the server's /proc sees only the whole Docker VM. Each live run's process tree
 	// (attached or detached) adds the turn's own share, keyed by the server's run id.
@@ -1197,6 +1218,8 @@ export function serveWorker(opts: {
 				return new Response(`devnull: ${dn.notice}`, { status: 503 });
 			return new Response("ok");
 		}
+		if (request.method === "GET" && url.pathname === "/models")
+			return handleModels(request);
 		if (request.method === "GET" && url.pathname === "/signins")
 			return handleSignIns(request);
 		if (request.method === "GET" && url.pathname === "/stats")
@@ -2909,4 +2932,92 @@ export async function staleFix(
 	)
 		return null;
 	return answer as { ok: boolean; reason?: string };
+}
+
+/** OTTR-1524: run `omp models --json` like a turn does (30 s cap) and return its chat
+ *  selectors. omp chmods the store it opens as owner, so the probe never runs as root:
+ *  a scratch home links the shared store and the child runs as nobody under root. */
+export function readWorkerModels(
+	opts: {
+		store?: string;
+		bin?: string;
+		ids?: { uid: number; gid: number } | null;
+	} = {},
+): Promise<string[]> {
+	const store = opts.store ?? workerAgentDb();
+	const bin = opts.bin ?? "omp";
+	const ids =
+		opts.ids !== undefined
+			? opts.ids
+			: process.getuid?.() === 0
+				? { uid: 65534, gid: 65534 }
+				: null;
+	const scratch = mkdtempSync(join(tmpdir(), "ottr-models-"));
+	const agentDir = join(scratch, ".omp", "agent");
+	const cleanup = () => rmSync(scratch, { recursive: true, force: true });
+	return new Promise((resolve, reject) => {
+		let child: ChildProcess;
+		try {
+			mkdirSync(agentDir, { recursive: true });
+			if (ids)
+				for (const d of [scratch, join(scratch, ".omp"), agentDir])
+					chownSync(d, ids.uid, ids.gid);
+			let linked = true;
+			try {
+				lstatSync(store);
+			} catch {
+				linked = false;
+			}
+			if (linked) symlinkSync(store, join(agentDir, "agent.db"));
+			child = spawn(bin, ["models", "--json"], {
+				stdio: ["ignore", "pipe", "pipe"],
+				env: { ...process.env, HOME: scratch, PI_CODING_AGENT_DIR: agentDir },
+				cwd: scratch,
+				...(ids ? { uid: ids.uid, gid: ids.gid } : {}),
+				windowsHide: true,
+			});
+		} catch (e) {
+			cleanup();
+			reject(e);
+			return;
+		}
+		let out = "";
+		let err = "";
+		let done = false;
+		const finish = (fn: () => void) => {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			cleanup();
+			fn();
+		};
+		const timer = setTimeout(() => {
+			child.kill("SIGKILL");
+			finish(() => reject(new Error("omp models --json timed out after 30 s")));
+		}, 30_000);
+		child.stdout?.on("data", (d) => {
+			out += d;
+		});
+		child.stderr?.on("data", (d) => {
+			err += d;
+		});
+		child.on("error", (e) => finish(() => reject(e)));
+		child.on("close", (code) =>
+			finish(() => {
+				if (code !== 0) {
+					reject(
+						new Error(
+							`omp models --json exited ${code}: ${err.trim().slice(0, 200)}`,
+						),
+					);
+					return;
+				}
+				try {
+					resolve(parseModelOptions(out).map((m) => m.selector));
+				} catch (e) {
+					reject(e);
+				}
+			}),
+		);
+	});
 }

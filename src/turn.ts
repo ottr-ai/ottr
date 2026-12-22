@@ -1481,6 +1481,10 @@ export interface TurnOps {
 		/** Values the run redacts from its log (the lent provider token). */
 		secrets?: string[];
 	}>;
+	/** OTTR-1524 (docs/specs/runner-model-catalog.md): the reason the classic worker pool
+	 * cannot start `model` (it names the model and the runner), null when it can. Not
+	 * consulted for a microVM or local turn. */
+	runnerModelError?: (model: string) => string | null;
 	/** Tools install lines and the PATH link dir for local runs only (a worker builds its own). */
 	prepareTurn?: (
 		project: string,
@@ -1624,6 +1628,19 @@ function enrichTmpReason(
 	return line === settled.needsReason
 		? settled
 		: { ...settled, needsReason: line };
+}
+
+/** OTTR-1524: the human name of the runner a settled turn ran on, for classify's reasons. */
+function settleRunnerName(st: TurnSettle): string {
+	if (st.route.vmTurn) return "the microVM runner";
+	if (st.route.local) return "the board server";
+	const url = st.dispatch.handle.url;
+	if (url === undefined) return "a worker";
+	try {
+		return `worker ${new URL(url).hostname}`;
+	} catch {
+		return "a worker";
+	}
 }
 
 /** Longest provider error a check failure message shows; a gateway can return a whole JSON body. */
@@ -8262,6 +8279,21 @@ export function createTurnLoop(
 			);
 			return null;
 		}
+		// OTTR-1524: park before dispatch when the worker's omp catalog lacks the model; the
+		// run would only die at start with `Model "…" not found`.
+		const runnerReason =
+			!vmTurn && worker !== null && execModel !== null
+				? (ops.runnerModelError?.(execModel) ?? null)
+				: null;
+		if (runnerReason !== null) {
+			await parkBeforeRun(
+				store,
+				id,
+				`${runnerReason.charAt(0).toUpperCase()}${runnerReason.slice(1)}. The turn did not start; pick another model on the card, then reply to retry.`,
+				log,
+			);
+			return null;
+		}
 		return { liveWorker };
 	}
 
@@ -11590,6 +11622,7 @@ export function createTurnLoop(
 			deltaRetry,
 			gateSlotQueued: await gateSlotQueuedFor(st),
 			...(st.vmOut !== null ? { vmDirty: st.vmOut.dirty } : {}),
+			runner: settleRunnerName(st),
 			images: st.input.imagePaths.length,
 			http400: () =>
 				findHttp400Rejection({

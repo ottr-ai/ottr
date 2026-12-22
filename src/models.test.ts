@@ -8,6 +8,7 @@ import {
 	closestSelector,
 	modelFallbacks,
 	modelRoles,
+	runnerModelError,
 	unresolvedRoleNotices,
 } from "./models.ts";
 import fc from "./test/properties.ts";
@@ -176,6 +177,62 @@ describe("cardModelError", () => {
 				expect(c.has(s) || (level !== "" && c.has(base))).toBe(true);
 				// A known level never breaks an accepted base.
 				expect(cardModelError(`${base}:high`, c)).toBeNull();
+			},
+		);
+		fc.assert(prop, { seed: 42, numRuns: 200 });
+	});
+});
+
+describe("runnerModelError (OTTR-1524)", () => {
+	const sel = "anthropic/claude-opus-5-6:medium";
+	const a = { runner: "worker a", models: ["anthropic/claude-opus-5-6"] };
+	const b = { runner: "worker b", models: ["anthropic/claude-opus-5-5"] };
+
+	test("a runner whose catalog lacks the model refuses, naming the model and only that runner", () => {
+		const why = runnerModelError(sel, [a, b], new Set());
+		expect(why).toContain(sel);
+		expect(why).toContain("cannot start on worker b:");
+		expect(why).not.toContain("worker a");
+	});
+
+	test("every runner listing the base selector accepts it at any level", () => {
+		expect(runnerModelError(sel, [a], new Set())).toBeNull();
+		expect(
+			runnerModelError("anthropic/claude-opus-5-6", [a], new Set()),
+		).toBeNull();
+	});
+
+	test("a lent provider and an unknown catalog never refuse", () => {
+		expect(runnerModelError(sel, [a, b], new Set(["anthropic"]))).toBeNull();
+		expect(
+			runnerModelError(
+				sel,
+				[a, { runner: "worker b", models: null }],
+				new Set(),
+			),
+		).toBeNull();
+	});
+
+	test("property: refused exactly when a known catalog lacks the base and the provider is not lent", () => {
+		const models = ["p/m1", "p/m2", "q/m1"];
+		const prop = fc.property(
+			fc.array(fc.option(fc.subarray(models), { nil: null }), { maxLength: 3 }),
+			fc.constantFrom(...models),
+			fc.constantFrom("", ":high"),
+			fc.subarray(["p", "q"]),
+			(lists, base, level, lentList) => {
+				const runners = lists.map((m, i) => ({
+					runner: `worker w${i}`,
+					models: m,
+				}));
+				const why = runnerModelError(base + level, runners, new Set(lentList));
+				const provider = base.slice(0, base.indexOf("/"));
+				const missing = runners.filter(
+					(r) => r.models !== null && !r.models.includes(base),
+				);
+				const refuse = !lentList.includes(provider) && missing.length > 0;
+				expect(why !== null).toBe(refuse);
+				for (const r of missing) if (refuse) expect(why).toContain(r.runner);
 			},
 		);
 		fc.assert(prop, { seed: 42, numRuns: 200 });

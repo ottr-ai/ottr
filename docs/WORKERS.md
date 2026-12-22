@@ -366,8 +366,11 @@ omp. Two parts do the work:
    that is not running and waits for the server's health; it recreates nothing.
 
    Versions can mix only as old server with new worker, during a roll and after a
-   stopped roll. The worker HTTP API (`GET /healthz`, `POST /run`, `POST /sweep`, `GET /signins`, `GET /stats`)
-   stays compatible for one version in this direction. New server with old worker
+   stopped roll. The worker HTTP API (`GET /healthz`, `POST /run`, `POST /sweep`, `GET /signins`, `GET /models`, `GET /stats`)
+   stays compatible for one version in this direction. `GET /models` returns
+   `{ "models": string[] }` from the worker's own `omp models --json`, or
+   `{ "models": null, "error": string }` when omp fails. The board uses it to mark
+   models that the workers cannot start (spec: docs/specs/runner-model-catalog.md). New server with old worker
    never persists: the server rolls after every worker rolled, and the per-runner
    holds and the detach before the server step mean no undetached turn runs on an
    old worker while the new server boots.

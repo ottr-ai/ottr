@@ -20,6 +20,7 @@ import {
 	ZoomableImage,
 	zoomAt,
 } from "./kit.tsx";
+import { type ModelMenu, ModelMenuBody } from "./model-menu.tsx";
 
 // React interaction needs browser globals; bun test has none. happy-dom (added
 // with the card's approval) registers them here; afterAll puts the originals
@@ -522,5 +523,76 @@ describe("useInstantSave reason", () => {
 		expect(latest?.failed).toBe(true);
 		expect(latest?.reason).toBeNull();
 		teardown(root, container);
+	});
+});
+
+describe("ModelMenuBody unavailable rows (OTTR-1524)", () => {
+	test("renders the row disabled with a tag and the reason, and a click picks nothing", async () => {
+		const picks: string[] = [];
+		const menu: ModelMenu = {
+			popId: "mm",
+			anchor: "--mm",
+			trigger: { current: null },
+			search: { current: null },
+			arrowOpen: { current: false },
+			setOpen: () => {},
+			keys: () => {},
+			openFromTrigger: () => {},
+			close: () => {},
+		};
+		const why = "Worker w1 cannot start z/slow.";
+		const el = document.createElement("div");
+		document.body.appendChild(el);
+		const root: Root = createRoot(el as unknown as Element);
+		await act(async () => {
+			root.render(
+				<ModelMenuBody
+					menu={menu}
+					query=""
+					setQuery={() => {}}
+					rows={[
+						{
+							key: "z/slow",
+							label: "Slow",
+							selector: "z/slow",
+							pressed: false,
+							unavailable: why,
+						},
+						{
+							key: "z/fast",
+							label: "Fast",
+							selector: "z/fast",
+							pressed: false,
+						},
+					]}
+					shown={2}
+					total={2}
+					onPick={(s) => picks.push(s)}
+				/>,
+			);
+		});
+		const [slow, fast] = [
+			...el.querySelectorAll("button.model-option"),
+		] as unknown as HTMLButtonElement[];
+		expect(slow!.disabled).toBe(true);
+		expect(slow!.getAttribute("aria-disabled")).toBe("true");
+		expect(slow!.getAttribute("title")).toBe(why);
+		expect(slow!.textContent).toContain("unavailable");
+		const hint = document.getElementById(
+			slow!.getAttribute("aria-describedby")!,
+		);
+		expect(hint?.textContent).toBe(why);
+		expect(fast!.disabled).toBe(false);
+		const onClickOf = (b: HTMLButtonElement) =>
+			(b as unknown as Record<string, { onClick: () => void }>)[
+				Object.keys(b).find((k) => k.startsWith("__reactProps$"))!
+			]!.onClick;
+		await act(async () => {
+			onClickOf(slow!)();
+			onClickOf(fast!)();
+		});
+		expect(picks).toEqual(["z/fast"]);
+		await act(async () => root.unmount());
+		el.remove();
 	});
 });

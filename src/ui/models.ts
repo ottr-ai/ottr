@@ -379,6 +379,8 @@ export type ModelRow = {
 	divider?: boolean;
 	/** Provider heading shown above this row; set on the first row of each provider group. */
 	heading?: string;
+	/** The reason the workers cannot start the model (OTTR-1524); the row is shown disabled. */
+	unavailable?: string;
 };
 
 /** Role names sorted, grouped by the selector each role pins. */
@@ -423,16 +425,20 @@ function roleRows(
 				(q === "" || `${s} ${rs.join(" ")}`.toLowerCase().includes(q)),
 		)
 		.sort(([a], [b]) => a.localeCompare(b))
-		.map(
-			([s, rs]): ModelRow => ({
+		.map(([s, rs]): ModelRow => {
+			const unavailable = models.find(
+				(m) => m.selector === splitLevel(s)[0],
+			)?.unavailable;
+			return {
 				key: `role-${s}`,
 				label: `${roleModelLabel(models, s)} (${rs.join(", ")})`,
 				selector: s,
 				// Suffix-insensitive: a task model "z/slow:high" marks both the "z/slow:low" role
 				// row and the "z/slow" catalog row, so both rewrite the same base.
 				pressed: splitLevel(s)[0] === selBase,
-			}),
-		);
+				...(unavailable === undefined ? {} : { unavailable }),
+			};
+		});
 }
 
 /** Catalog rows: `models` matching `query`, grouped by provider (the selector part
@@ -458,6 +464,7 @@ function catalogRows(
 				label: `${m.name} (${m.id})`,
 				selector: m.selector,
 				pressed: splitLevel(m.selector)[0] === selBase,
+				...(m.unavailable === undefined ? {} : { unavailable: m.unavailable }),
 			},
 		]);
 	}

@@ -928,3 +928,19 @@ test("stepIndex walks the picker rows with the arrow keys", () => {
 	expect(stepIndex(0, -1, true)).toBe(-1);
 	expect(stepIndex(0, -1, false)).toBe(-1);
 });
+
+test("modelRows marks catalog and role rows of an unavailable model, never the default row (OTTR-1524)", () => {
+	const why = "Model z/slow is not on worker w1.";
+	const rows = modelRows(
+		[{ ...m("z/slow", "Slow"), unavailable: why }, m("z/fast", "Fast")],
+		{ default: "z/slow", slow: "z/slow:high" },
+		"",
+		"",
+	);
+	expect(rows.find((r) => r.key === "z/slow")?.unavailable).toBe(why);
+	expect(rows.find((r) => r.key === "role-z/slow:high")?.unavailable).toBe(why);
+	expect(
+		rows.find((r) => r.key === "role-default")?.unavailable,
+	).toBeUndefined();
+	expect(rows.find((r) => r.key === "z/fast")?.unavailable).toBeUndefined();
+});

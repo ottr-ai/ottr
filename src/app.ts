@@ -233,6 +233,8 @@ import {
 	modelFallbacks,
 	modelList,
 	modelRoles,
+	type RunnerCatalog,
+	runnerModelError,
 	unresolvedRoleNotices,
 } from "./models.ts";
 import {
@@ -3981,16 +3983,72 @@ export async function createApp(deps: AppDeps) {
 			// A malformed configured url never warns.
 		}
 	}
+	// OTTR-1524: each worker's own model catalog by hostname; null = unknown (the
+	// probe failed or the worker's omp failed). runnerModelError skips unknown runners.
+	const workerModelReports = new Map<string, string[] | null>();
+	// OTTR-1524: providers the board lends to workers, refreshed by the tick so the
+	// synchronous workerModelError can read it. Null = the board store could not be read:
+	// the lend is unknown, so the check fails open instead of refusing every lent model.
+	let lentProviders: Set<string> | null = new Set<string>();
+	// The models probe runs omp on each worker: once per MODELS_PROBE_MS, not every tick.
+	const MODELS_PROBE_MS = 10 * 60_000;
+	let modelsProbedAt = Number.NEGATIVE_INFINITY;
+	/** One worker url's model selectors; null when unreachable, old, or omp failed there. */
+	async function probeWorkerModels(
+		url: string,
+		token: string | undefined,
+	): Promise<string[] | null> {
+		try {
+			const res = await fetch(`${url}/models`, {
+				headers: { ...(token ? { "x-otwr-token": token } : {}) },
+				// redirect: "manual": the worker token must never follow a redirect off-host.
+				redirect: "manual",
+				signal: AbortSignal.timeout(40_000),
+			});
+			if (res.status !== 200) return null;
+			const body = (await res.json()) as { models?: unknown };
+			return Array.isArray(body.models) &&
+				body.models.every((m) => typeof m === "string")
+				? (body.models as string[])
+				: null;
+		} catch {
+			return null; // An unreachable or old worker counts as unknown.
+		}
+	}
 	async function workerSignInTick(): Promise<void> {
 		const target = deps.workerTarget;
 		if (!target || target.urls.length === 0) return;
-		await Promise.all(
-			await Promise.all(
-				target.urls.map(async (url) =>
-					storeWorkerReport(url, await probeWorkerSignIns(url, target.token)),
-				),
+		const probeModels = Date.now() - modelsProbedAt >= MODELS_PROBE_MS;
+		if (probeModels) modelsProbedAt = Date.now();
+		await Promise.all([
+			...target.urls.map(async (url) =>
+				storeWorkerReport(url, await probeWorkerSignIns(url, target.token)),
 			),
-		);
+			...(!probeModels
+				? []
+				: target.urls.map(async (url) => {
+						const models = await probeWorkerModels(url, target.token);
+						try {
+							workerModelReports.set(new URL(url).hostname, models);
+						} catch {
+							// A malformed configured url is never a runner.
+						}
+					})),
+			(async () => {
+				try {
+					lentProviders = new Set(
+						(await signIns())
+							.filter((s) => s.active && s.lent)
+							.map((s) => s.provider),
+					);
+				} catch {
+					// A missing store lends nothing; an unreadable one is unknown.
+					lentProviders = existsSync(join(agentDir(), "agent.db"))
+						? null
+						: new Set();
+				}
+			})(),
+		]);
 		// Fresh self-reports feed the bell's advisories: publish now, not on the sweep.
 		publishSoon();
 	}
@@ -5981,13 +6039,39 @@ export async function createApp(deps: AppDeps) {
 	 *  (omp missing) still refuses a selector that names no provider. */
 	async function cardModelResponse(
 		model: string | null,
+		e: Entry,
 	): Promise<Response | null> {
 		if (model === null) return null;
 		const catalog = new Set(
 			(await (deps.models ?? modelList)()).map((m) => m.selector),
 		);
 		const why = cardModelError(model, catalog);
-		return why === null ? null : json({ error: why }, 400);
+		if (why !== null) return json({ error: why }, 400);
+		// OTTR-1524: a classic worker turn must resolve the model on the worker too.
+		if ((await e.store.getSettings()).microVm === true) return null;
+		const reason = workerModelError(model);
+		return reason === null ? null : json({ error: reason }, 400);
+	}
+	/** OTTR-1524: the worker-class reason a model cannot start on the configured
+	 *  workers, or null (no workers, or every known worker resolves it). */
+	function workerModelError(model: string): string | null {
+		const target = deps.workerTarget;
+		if (!target || target.urls.length === 0 || lentProviders === null)
+			return null;
+		const catalogs: RunnerCatalog[] = [];
+		for (const url of target.urls) {
+			let host: string;
+			try {
+				host = new URL(url).hostname;
+			} catch {
+				continue;
+			}
+			catalogs.push({
+				runner: `worker ${host}`,
+				models: workerModelReports.get(host) ?? null,
+			});
+		}
+		return runnerModelError(model, catalogs, lentProviders);
 	}
 
 	// PWA statics: the manifest lists icons by URL, and Bun's HTML bundler would hash those away,
@@ -10391,7 +10475,7 @@ export async function createApp(deps: AppDeps) {
 		// OTTR-1470: refuse a selector the catalog cannot resolve (the merge home
 		// carries the same registry), before any hold or edit logic runs. An empty
 		// string resets to the default and never reaches this check.
-		const badModel = await cardModelResponse(model);
+		const badModel = await cardModelResponse(model, e);
 		if (badModel !== null) return badModel;
 		// `resume: true` on a queued card held for a usage limit ends the hold with the switch,
 		// so the card starts on the new model; the start gate still checks that model's quota
@@ -11254,7 +11338,7 @@ export async function createApp(deps: AppDeps) {
 		if (!e) return json({ error: "unknown project" }, 404);
 		const model = modelParam(r.body);
 		if (model instanceof Response) return model;
-		const badModel = await cardModelResponse(model);
+		const badModel = await cardModelResponse(model, e);
 		if (badModel !== null) return badModel;
 		// The helper keeps the R1-8 ordering (git spawns before the guard; guard
 		// and createTask in one transaction). The manual route files
@@ -14495,7 +14579,7 @@ export async function createApp(deps: AppDeps) {
 		const { e, task } = found;
 		const facts = followUpFacts(task, r.body);
 		if (facts instanceof Response) return facts;
-		const badModel = await cardModelResponse(facts.model);
+		const badModel = await cardModelResponse(facts.model, e);
 		if (badModel !== null) return badModel;
 		const landed = await landFollowUp(
 			e,
@@ -16836,7 +16920,7 @@ export async function createApp(deps: AppDeps) {
 		}
 		const model = modelParam(body);
 		if (model instanceof Response) return model;
-		const badModel = await cardModelResponse(model);
+		const badModel = await cardModelResponse(model, e);
 		if (badModel !== null) return badModel;
 		let productionCheck: ProductionCheck | null = null;
 		if (body.productionCheck != null) {
@@ -18033,6 +18117,22 @@ export async function createApp(deps: AppDeps) {
 		);
 		if (bad !== null) return json(bad, 400);
 		const next = roles as Record<string, string>;
+		// OTTR-1524: a changed role must also start on the workers.
+		const workerFields: Record<string, string> = {};
+		for (const [role, sel] of Object.entries(next)) {
+			if (sel === current[role]) continue;
+			const reason = workerModelError(sel);
+			if (reason !== null) workerFields[role] = reason;
+		}
+		if (Object.keys(workerFields).length > 0)
+			return json(
+				{
+					error: "some model roles cannot start on the workers",
+					fields: workerFields,
+					fallbackFields: {},
+				},
+				400,
+			);
 		const nextFallbacks = fb as Fallbacks;
 		const content = editModelRoles(f.body.content, next, nextFallbacks);
 		const message = commitMessage(
@@ -18405,7 +18505,13 @@ export async function createApp(deps: AppDeps) {
 		"/api/models": {
 			GET: async (req) =>
 				await api(req, async () =>
-					json({ models: await modelList(), roles: modelRoles() }),
+					json({
+						models: (await (deps.models ?? modelList)()).map((m) => {
+							const reason = workerModelError(m.selector);
+							return reason === null ? m : { ...m, unavailable: reason };
+						}),
+						roles: modelRoles(),
+					}),
 				),
 		},
 		"/api/state": {
@@ -19453,6 +19559,7 @@ export async function createApp(deps: AppDeps) {
 						timeoutMs: deps.githubAuthProbe?.timeoutMs,
 					}),
 		// OTTR-454: a per-runner hold gates new turns on one runner only.
+		workerModelError,
 		drainedRunner: (id: string) =>
 			Date.now() <
 			Math.max(runnerDrains.get(id) ?? 0, updateCycle.holdUntil(Date.now())),

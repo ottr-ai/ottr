@@ -912,6 +912,7 @@ const loop = createTurnLoop(projects, {
 	drained: () => shuttingDown || app.drained(),
 	stopping: () => shuttingDown,
 	drainedRunner: (id) => app.drainedRunner(id),
+	runnerModelError: (model) => app.workerModelError(model),
 	publishSoon: () => app.publishSoon(),
 	notifyLog: (project, id) => app.notifyLog(project, id),
 	// OTTR-884: the late probe writes inside refreshRelease/refreshOpenPrs publish their own

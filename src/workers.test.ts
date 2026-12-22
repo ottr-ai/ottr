@@ -39,6 +39,7 @@ import {
 	MAX_STREAM_LINE_CHARS,
 	matchSweepTarget,
 	probeRun,
+	readWorkerModels,
 	runWorker,
 	serveWorker,
 	staleFix,
@@ -1564,6 +1565,96 @@ describe("serveWorker", () => {
 		}
 	}, 15000);
 });
+
+describe("GET /models (OTTR-1524)", () => {
+	test("reports the worker's chat selectors", async () => {
+		const url = start({ token: "tok", readModels: () => ["a/x", "b/y"] });
+		const res = await fetch(`${url}/models`, {
+			headers: { "x-otwr-token": "tok" },
+		});
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ models: ["a/x", "b/y"] });
+	});
+
+	test("a failed read answers models null with the error", async () => {
+		const url = start({
+			token: "tok",
+			readModels: () => {
+				throw new Error("omp broke");
+			},
+		});
+		const res = await fetch(`${url}/models`, {
+			headers: { "x-otwr-token": "tok" },
+		});
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ models: null, error: "omp broke" });
+	});
+
+	test("a missing or wrong token answers 401 like /signins", async () => {
+		const url = start({ token: "tok", readModels: () => ["a/x"] });
+		expect((await fetch(`${url}/models`)).status).toBe(401);
+		const wrong = await fetch(`${url}/models`, {
+			headers: { "x-otwr-token": "nope" },
+		});
+		expect(wrong.status).toBe(401);
+	});
+});
+
+describe.skipIf(process.platform === "win32")(
+	"readWorkerModels (OTTR-1524)",
+	() => {
+		test("runs omp in a scratch home that links the store, then removes it", async () => {
+			const root = mkdtempSync(join(tmpdir(), "ottr-models-test-"));
+			try {
+				const store = join(root, "agent.db");
+				writeFileSync(store, "");
+				chmodSync(store, 0o666);
+				const side = join(root, "side.txt");
+				const bin = join(root, "omp");
+				writeFileSync(
+					bin,
+					`#!/bin/sh
+echo "$HOME" > "${side}"
+echo "$PI_CODING_AGENT_DIR" >> "${side}"
+readlink "$PI_CODING_AGENT_DIR/agent.db" >> "${side}"
+echo '{"models":[{"id":"x","selector":"p/x","name":"X","kind":"chat"},{"id":"e","selector":"p/e","kind":"embedding"}]}'
+`,
+				);
+				chmodSync(bin, 0o755);
+				expect(await readWorkerModels({ store, bin, ids: null })).toEqual([
+					"p/x",
+				]);
+				const [home, agentDir, link] = readFileSync(side, "utf8")
+					.trim()
+					.split("\n");
+				expect(home).not.toBe(process.env.HOME);
+				expect(agentDir).toBe(join(home ?? "", ".omp", "agent"));
+				expect(link).toBe(store);
+				expect(statSync(store).mode & 0o777).toBe(0o666);
+				expect(existsSync(home ?? "")).toBe(false);
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		});
+
+		test("a failing omp rejects with its exit code and stderr", async () => {
+			const root = mkdtempSync(join(tmpdir(), "ottr-models-test-"));
+			try {
+				const bin = join(root, "omp");
+				writeFileSync(bin, "#!/bin/sh\necho boom >&2\nexit 3\n");
+				chmodSync(bin, 0o755);
+				const p = readWorkerModels({
+					store: join(root, "none.db"),
+					bin,
+					ids: null,
+				});
+				await expect(p).rejects.toThrow(/3[\s\S]*boom/);
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		});
+	},
+);
 
 describe("GET /signins", () => {
 	// omp's auth_credentials as a seeded sign-in writes it (src/app.test.ts builds the same).

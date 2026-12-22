@@ -5946,6 +5946,10 @@ function RoleModelPicker({
 						label: `${m.name} (${m.id})`,
 						selector: m.selector,
 						pressed: m.selector === base,
+						// OTTR-1524: a model the workers cannot start shows disabled.
+						...(m.unavailable === undefined
+							? {}
+							: { unavailable: m.unavailable }),
 					}),
 				)}
 				shown={filtered.length}

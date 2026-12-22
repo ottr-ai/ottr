@@ -14576,6 +14576,46 @@ describe("prepareTurn", () => {
 		);
 	});
 
+	test("OTTR-1524: a worker turn whose model the worker's omp catalog lacks does not start; a local turn is not checked", async () => {
+		const asked: string[] = [];
+		const runnerModelError = (model: string) => {
+			asked.push(model);
+			return `model ${model} cannot start on worker worker-b: its omp catalog lacks it`;
+		};
+		const turnEnv = async () => ({ env: {}, missing: [] });
+		const worker = await setup({
+			holdFollowUps: true,
+			workerTarget: { urls: ["http://worker-b:8787"] },
+			turnEnv,
+			runnerModelError,
+		});
+		const w = await worker.store.createTask(
+			"work please",
+			"anthropic/claude-opus-5-6:medium",
+		);
+		await worker.loop.runTurn(worker.store.name, w.id);
+		expect(worker.record.runs).toHaveLength(0);
+		const after = (await worker.store.getTask(w.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe(
+			"Model anthropic/claude-opus-5-6:medium cannot start on worker worker-b: its omp catalog lacks it. The turn did not start; pick another model on the card, then reply to retry.",
+		);
+		expect(asked).toEqual(["anthropic/claude-opus-5-6:medium"]);
+		// A local turn runs on the board server: the worker catalog does not apply.
+		const local = await setup({
+			holdFollowUps: true,
+			turnEnv,
+			runnerModelError,
+		});
+		const l = await local.store.createTask(
+			"work please",
+			"anthropic/claude-opus-5-6:medium",
+		);
+		await local.loop.runTurn(local.store.name, l.id);
+		expect(local.record.runs).toHaveLength(1);
+		expect(asked).toHaveLength(1);
+	});
+
 	test("a worker turn whose provider has no board sign-in does not start, and the card shows the cause", async () => {
 		const { store, record, loop } = await lendingSetup(boardStore({}));
 		const task = await store.createTask(

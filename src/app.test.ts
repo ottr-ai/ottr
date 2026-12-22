@@ -33756,6 +33756,110 @@ describe("worker sign-in warnings", () => {
 	});
 });
 
+/** OTTR-1524: the board refuses a card model that a worker cannot resolve. */
+describe("worker model catalogs", () => {
+	test("a model one worker lacks is refused and marked, a shared model passes", async () => {
+		const fake = (models: string[]) =>
+			Bun.serve({
+				port: 0,
+				fetch: (req) => {
+					if (req.headers.get("x-otwr-token") !== "tok")
+						return new Response("unauthorized", { status: 401 });
+					const path = new URL(req.url).pathname;
+					if (path === "/signins") return Response.json({ signIns: [] });
+					if (path === "/models") return Response.json({ models });
+					return new Response("not found", { status: 404 });
+				},
+			});
+		const ONLY_A = "zai/glm-5.3-flash";
+		const BOTH = "anthropic/claude-sonnet-5-5";
+		const a = fake([ONLY_A, BOTH]);
+		const b = fake([BOTH]);
+		// An empty agent dir: no board sign-in lends zai, so the host never skews the rule.
+		const agentTmp = mkdtempSync(join(tmpdir(), "ottr-worker-models"));
+		const savedAgent = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = agentTmp;
+		const workerApp = await createTestApp({
+			gstore,
+			defaultDir: root,
+			projects,
+			...loopStubs(),
+			schedule: () => {},
+			serverVersion: "test",
+			port: 0,
+			publicHosts: [],
+			tmpSpace: () => null,
+			models: async () =>
+				[ONLY_A, BOTH].map((selector) => ({
+					id: selector,
+					selector,
+					name: selector,
+					contextWindow: null,
+				})),
+			shared: {
+				maxTotalRuns: 3,
+				reviewCheck: true,
+				workCheck: true,
+				idleReviews: true,
+				trendingScan: true,
+				commitIdentity: null,
+				removedPaths: [],
+				envValues: {},
+				envPlain: {},
+				projectPaths: [],
+				projectOrder: [],
+			},
+			serverRef: { current: undefined },
+			// Two hostnames for one loopback: the runners differ by hostname.
+			workerTarget: {
+				urls: [`http://127.0.0.1:${a.port}`, `http://localhost:${b.port}`],
+				token: "tok",
+			},
+		});
+		const srv = Bun.serve({ port: 0, ...workerApp.serveOptions });
+		workerApp.serverRef.current = srv;
+		mounted.push(srv);
+		const headers = {
+			Host: "127.0.0.1:0",
+			Origin: "http://127.0.0.1:0",
+			"content-type": "application/json",
+		};
+		try {
+			await workerApp.workerSignInTick();
+			const res = await fetch(
+				new URL("/api/projects/p1/arch-review", srv.url),
+				{
+					method: "POST",
+					headers,
+					body: JSON.stringify({ model: ONLY_A }),
+				},
+			);
+			expect(res.status).toBe(400);
+			const { error } = (await res.json()) as { error: string };
+			expect(error).toContain(ONLY_A);
+			expect(error).toContain("worker localhost");
+			expect(error).not.toContain("worker 127.0.0.1");
+			const list = (await (
+				await fetch(new URL("/api/models", srv.url), { headers })
+			).json()) as { models: { selector: string; unavailable?: string }[] };
+			const by = new Map(list.models.map((m) => [m.selector, m]));
+			expect(by.get(ONLY_A)?.unavailable).toContain("worker localhost");
+			expect(by.get(BOTH)?.unavailable).toBeUndefined();
+			expect(workerApp.workerModelError(BOTH)).toBeNull();
+			// An unreadable board store leaves the lend unknown: the check fails open.
+			writeFileSync(join(agentTmp, "agent.db"), "not a sqlite file");
+			await workerApp.workerSignInTick();
+			expect(workerApp.workerModelError(ONLY_A)).toBeNull();
+		} finally {
+			a.stop(true);
+			b.stop(true);
+			if (savedAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = savedAgent;
+			rmSync(agentTmp, { recursive: true, force: true });
+		}
+	});
+});
+
 /** OTTR-1334: the server wiring of the candidate probe (OTTR-1287 fast track). The
  * tick reaches the vm-runner's validate channel only through deps.probeTransport, so
  * the recorded POST /validate bodies witness the probe never spawns on the server

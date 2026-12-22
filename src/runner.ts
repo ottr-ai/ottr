@@ -636,6 +636,9 @@ interface ClassifyInput {
 	target: string | null;
 	/** Error of the task's previous turn, null for none. */
 	previousError: string | null;
+	/** OTTR-1524: the human name of the runner that ran the turn: `worker <hostname>`,
+	 * `the microVM runner`, or `the board server`. Undefined reads as "this runner". */
+	runner?: string;
 	/** OTTR-1451 (docs/specs/release-delta-review.md "The interrupted round"): the
 	 * interrupted delta round's resume verdict for this settle, computed at the settle
 	 * over the run's delivered input and the card's queue-time state. Null when this run
@@ -830,6 +833,18 @@ const modelRestoreRule: ClassifyRule = (o, stage) => {
 	return null;
 };
 
+/** OTTR-1524 (docs/specs/runner-model-catalog.md): omp on the runner has no such model in
+ * its catalog, so the run died at start. A retry dies the same way: a human picks another
+ * model. */
+const modelNotFoundRule: ClassifyRule = (o, stage) => {
+	const m = /Model "([^"]+)" not found/.exec(deathContext(o) ?? "")?.[1];
+	if (m === undefined) return null;
+	return needsAt(
+		stage,
+		`omp on ${o.runner ?? "this runner"} cannot find the model ${m}, so the turn stopped at start. The board's model list offers it, but this runner's omp catalog does not. Pick another model on the card, then reply to retry.`,
+	);
+};
+
 /** The provider answered 401 "revoked" (OTTR-1490): the board refreshed the sign-in while
  * the run held the old access token, and the provider revoked that token. A worker holds no
  * refresh token, so the run cannot renew it: the card queues once, and the next turn start
@@ -992,6 +1007,8 @@ function deathRule(o: ClassifyInput, stage: Next["stage"]): Next | null {
 	if (reject !== null) return reject;
 	const restore = modelRestoreRule(o, stage);
 	if (restore !== null) return restore;
+	const notFound = modelNotFoundRule(o, stage);
+	if (notFound !== null) return notFound;
 	const revoked = revokedTokenRule(o, stage);
 	if (revoked !== null) return revoked;
 	const usage = usageLimitRule(o, stage);

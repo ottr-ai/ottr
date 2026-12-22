@@ -16,6 +16,8 @@ export interface ModelOption {
 	name: string;
 	/** Context window in tokens from the omp catalog; null when absent or not a positive finite number. */
 	contextWindow: number | null;
+	/** OTTR-1524: set by GET /api/models when a worker cannot start this model; the reason. */
+	unavailable?: string;
 }
 /** The chat models in `omp models --json` output; [] on junk. Shared by the board's
  *  catalog read (modelList) and the merge home's model preflight probe. */
@@ -190,6 +192,36 @@ export function cardModelError(
 function providerOf(selector: string): string {
 	const i = selector.indexOf("/");
 	return i > 0 ? selector.slice(0, i).toLowerCase() : "";
+}
+
+/** One runner's own `omp models --json` chat selectors (the worker's GET /models self-report),
+ *  or null when the board could not read them (unreachable, old worker, junk answer). */
+export interface RunnerCatalog {
+	/** The name a reason shows, e.g. "worker worker-a". */
+	runner: string;
+	models: readonly string[] | null;
+}
+
+/** OTTR-1524: the reason `selector` cannot start on a runner class, or null when every runner
+ *  of the class with a known catalog lists it. A runner's own catalog covers only the providers
+ *  its own store or env signs in; the board lends a worker turn the token of the turn model's
+ *  provider (login.ts LENT_ENV), and with that token the turn's omp lists the provider's models,
+ *  so a provider in `lent` never refuses. A runner whose catalog is unknown does not refuse (the
+ *  turn-start park still catches it). The reason names the model and each refusing runner.
+ *  Pure. */
+export function runnerModelError(
+	selector: string,
+	runners: readonly RunnerCatalog[],
+	lent: ReadonlySet<string>,
+): string | null {
+	const [base] = splitLevel(selector.trim());
+	const provider = providerOf(base);
+	if (provider === "" || lent.has(provider)) return null;
+	const missing = runners
+		.filter((r) => r.models !== null && !r.models.includes(base))
+		.map((r) => r.runner);
+	if (missing.length === 0) return null;
+	return `model ${selector} cannot start on ${missing.join(", ")}: the runner's omp catalog does not list ${base}, and the board does not lend a ${provider} sign-in to worker turns. Pick another model, or sign the workers in to ${provider}`;
 }
 
 /** Levenshtein distance over lowercase strings; the closest-model hint's only metric. */

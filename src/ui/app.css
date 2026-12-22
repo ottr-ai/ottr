@@ -1348,6 +1348,19 @@ textarea {
 .model-option[aria-pressed="true"] {
 	color: var(--text-strong);
 }
+/* OTTR-1524: a model the workers cannot start. The muted tag marks it; the reason
+   sits in the title and the .sr hint. */
+.model-option:disabled {
+	cursor: not-allowed;
+	color: var(--dim);
+}
+.model-option:disabled:hover {
+	background: transparent;
+}
+.model-unavailable {
+	font-size: 11.5px;
+	color: var(--dim);
+}
 /* Divider between the omp role rows and the provider-grouped catalog, and above the Thinking row. */
 .model-divider {
 	margin: 6px 0;

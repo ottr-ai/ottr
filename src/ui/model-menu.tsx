@@ -79,7 +79,9 @@ export function useModelMenu(onOpen?: () => void): ModelMenu {
 			e.currentTarget.closest<HTMLElement>("[popover]") ??
 			document.getElementById(popId);
 		const opts = [
-			...(menu?.querySelectorAll<HTMLElement>(".model-option") ?? []),
+			// A disabled (unavailable) row takes no focus: the walk skips it (OTTR-1524).
+			...(menu?.querySelectorAll<HTMLElement>(".model-option:not(:disabled)") ??
+				[]),
 		];
 		const idx = stepIndex(
 			opts.length,
@@ -203,7 +205,7 @@ export function ModelMenuBody({
 				if (menu.arrowOpen.current) {
 					document
 						.getElementById(menu.popId)
-						?.querySelector<HTMLElement>(".model-option")
+						?.querySelector<HTMLElement>(".model-option:not(:disabled)")
 						?.focus();
 				} else {
 					menu.search.current?.focus();
@@ -255,11 +257,30 @@ export function ModelMenuBody({
 								type="button"
 								className="model-option"
 								aria-pressed={r.pressed}
-								onClick={() => onPick(r.selector)}
+								// OTTR-1524: the workers cannot start this model, so the row cannot be picked.
+								disabled={r.unavailable !== undefined}
+								aria-disabled={r.unavailable !== undefined || undefined}
+								aria-describedby={
+									r.unavailable === undefined
+										? undefined
+										: `${menu.popId}-${r.key}-why`
+								}
+								title={r.unavailable}
+								onClick={() => {
+									if (r.unavailable === undefined) onPick(r.selector);
+								}}
 								onKeyDown={menu.keys}
 							>
 								<span>{r.label}</span>
 								<span className="model-option-end">
+									{r.unavailable !== undefined && (
+										<>
+											<span className="model-unavailable">unavailable</span>
+											<span id={`${menu.popId}-${r.key}-why`} className="sr">
+												{r.unavailable}
+											</span>
+										</>
+									)}
 									{/* The role rows sit above every provider heading: each names its own pace. */}
 									{r.key.startsWith("role-") &&
 										pace(r.selector === "" ? (defaultModel ?? "") : r.selector)}
