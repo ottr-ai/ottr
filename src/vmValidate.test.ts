@@ -640,6 +640,145 @@ describe("parseLimitsReadback", () => {
 	});
 });
 
+/**
+ * The host form of the code's own job wrapper: the captured spawn script with
+ * the guest-only pieces removed (the cgroup move, the setpriv drop, the root
+ * path's unshare and its ro-bind mounts), so the real dash, prlimit and probe
+ * run here as the guest runs them. Every strip is anchored to the wrapper's
+ * own text, so a wrapper change that moves a piece fails the strip loudly
+ * instead of testing a phantom script.
+ */
+const hostWrapper = (script: string): string => {
+	const cgroupEcho = `echo "$$" > ${VM_VALIDATE.jobCgroup}/cgroup.procs && `;
+	if (!script.includes(cgroupEcho))
+		throw new Error(`the wrapper lost its cgroup move: ${script}`);
+	let out = script.replace(cgroupEcho, "");
+	const drop = `setpriv --reuid=${VM_VALIDATE.jobUser.uid} --regid=${VM_VALIDATE.jobUser.gid} --clear-groups `;
+	if (out.includes(drop)) out = out.replace(drop, "");
+	if (out.includes("unshare -m ")) {
+		for (const piece of [
+			"unshare -m ",
+			`mount --bind ${VM_VALIDATE.jobCgroup} ${VM_VALIDATE.jobCgroup} && `,
+			`mount -o remount,ro,bind ${VM_VALIDATE.jobCgroup} ${VM_VALIDATE.jobCgroup} && `,
+		]) {
+			if (!out.includes(piece))
+				throw new Error(`the root wrapper lost ${piece}`);
+			out = out.replace(piece, "");
+		}
+	}
+	return out;
+};
+
+/** A real spawn that runs the wrapper's host form (the guest path minus the
+ * guest-only pieces), detached like the guest's realSpawn, with `prefix`
+ * prepended to the spawn argv. The cwd is /tmp, the guest's PROBE_CWD: the
+ * spec's /target does not exist on the test host. */
+const hostFormSpawn =
+	(prefix: string[] = []): JobSpawn =>
+	(argv, opts) => {
+		const script = argv[2] ?? "";
+		const proc = Bun.spawn(
+			[...prefix, ...argv.slice(0, 2), hostWrapper(script), ...argv.slice(3)],
+			{
+				cwd: "/tmp",
+				env: opts.env,
+				stdin: "ignore",
+				stdout: "pipe",
+				stderr: "pipe",
+				detached: true,
+			},
+		);
+		return {
+			pid: proc.pid,
+			exited: proc.exited,
+			get exitCode() {
+				return proc.exitCode;
+			},
+			get signalCode() {
+				return typeof proc.signalCode === "string" ? proc.signalCode : null;
+			},
+			stdout: proc.stdout,
+			stderr: proc.stderr,
+		};
+	};
+
+const allowlistLines = Object.entries(VM_VALIDATE.envAllowlist)
+	.map(([key, value]) => `${key}=${value}`)
+	.sort();
+
+describe("the job wrapper", () => {
+	// runProcess kills the job at timeoutSec; the real chain needs more than the
+	// default fixture's 50 ms under load.
+	const wrapperDeps = () =>
+		makeDeps({
+			spawnImpl: hostFormSpawn(),
+			overrides: { timeoutSec: 5 },
+		});
+
+	test("the wrapper execs with exactly the allowlist env (the shell's PWD stays out)", async () => {
+		const { deps } = wrapperDeps();
+		const run = await runJob(jobSpec({ argv: ["env"] }), deps);
+		expect(run.exitCode).toBe(0);
+		const printed = run.stdoutTail
+			.split("\n")
+			.filter((line) => line !== "")
+			.sort();
+		expect(printed).toEqual(allowlistLines);
+	});
+
+	test("the wrapper raises an inherited NPROC cap: the probe reads an unlimited row", async () => {
+		// The guest kernel boots init with RLIMIT_NPROC = max_threads/2 (7942 at
+		// 2048 MiB, kernel/fork.c fork_init) and the job inherits it. This
+		// precondition reproduces that inheritance on the host: a child whose
+		// soft NPROC is lowered reads 7942 in its own limits row.
+		const pre = Bun.spawn(
+			[
+				"prlimit",
+				"--nproc=7942:",
+				"sh",
+				"-c",
+				'grep "Max processes" /proc/self/limits',
+			],
+			{ stdout: "pipe", stderr: "pipe" },
+		);
+		const preOut = await new Response(pre.stdout).text();
+		expect(await pre.exited).toBe(0);
+		expect(preOut).toMatch(/^Max processes\s+7942\s/);
+
+		const { deps } = makeDeps({
+			// The same inherited cap rides into the wrapper spawn, as the guest's
+			// agent passes it on (only the wrapper's own prlimit undoes it).
+			spawnImpl: hostFormSpawn(["prlimit", "--nproc=7942:"]),
+			overrides: { timeoutSec: 5 },
+		});
+		const run = await runJob(jobSpec({ argv: LIMITS_PROBE_ARGV }), deps);
+		expect(run.exitCode).toBe(0);
+		const readback = parseLimitsReadback(run.stdoutTail);
+		expect(readback.nprocLimit).toBeNull();
+		expect(readback.cpus).not.toBeNull();
+		expect(readback.memKb).not.toBeNull();
+	});
+
+	test("the root wrapper forwards the job argv and execs with the allowlist env", async () => {
+		const { deps } = wrapperDeps();
+		const forwarded = await runJob(
+			jobSpec({ argv: ["sh", "-c", "echo forwarded-ok"], asRoot: true }),
+			deps,
+		);
+		// A wrapper that loses the outer argv execs its own $0 label instead
+		// (exit 127, command not found): the probe must actually run.
+		expect(forwarded.exitCode).toBe(0);
+		expect(forwarded.stdoutTail).toContain("forwarded-ok");
+		const envRun = await runJob(jobSpec({ argv: ["env"], asRoot: true }), deps);
+		expect(envRun.exitCode).toBe(0);
+		const printed = envRun.stdoutTail
+			.split("\n")
+			.filter((line) => line !== "")
+			.sort();
+		expect(printed).toEqual(allowlistLines);
+	});
+});
+
 describe("runJob", () => {
 	test("a hung job is killed at the timeout and still reported", async () => {
 		const proc = hangingProc(777);
