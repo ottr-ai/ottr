@@ -8422,7 +8422,7 @@ extensions:
 		}[] = [];
 		// gh api calls; `pending` holds the tree content and the commit's sha until the ref moves.
 		let ghCalls: string[][] = [];
-		let pending: { content: string; parent: string } | null = null;
+		let pending: { content: string; parent: string; sha: string } | null = null;
 		// The branch alate's source reports; "" plays a repo source on the default branch.
 		let repoRef = "main";
 		// The branch head GitHub answers for the save's head check; null follows headSha.
