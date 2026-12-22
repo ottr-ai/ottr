@@ -669,11 +669,16 @@ const DRAIN_MS = 30 * 60_000;
 const RESTART_WAIT_NOTICE_MS = 6 * 60 * 60_000;
 
 /** The New tab's folder-name rule (unchanged from before git hosts), shared with the clone
- * name: one path segment, never "." or "..". A leading "-" is safe because git clone gets the
- * destination after "--". */
+ * name: one path segment, never "." or "..", and never a leading "-". A dash-leading word is
+ * option-shaped, and both consumers hand the name to a CLI positional (the git clone
+ * destination and the gh repo create name), where it must not select flags. */
 function isFolderName(name: string): boolean {
 	return (
-		name !== "" && name !== "." && name !== ".." && !/[:*?"<>|\\/]/.test(name)
+		name !== "" &&
+		name !== "." &&
+		name !== ".." &&
+		!name.startsWith("-") &&
+		!/[:*?"<>|\\/]/.test(name)
 	);
 }
 
@@ -768,7 +773,8 @@ export async function releaseUsageHolds(
 
 interface AppDeps {
 	gstore: GlobalStore;
-	/** gh CLI seam; defaults to runGh. Tests inject a stub for the /github route. */
+	/** gh CLI seam; defaults to runGh. Tests inject a stub for the /github routes and
+	 * the add-project gh create. */
 	gh?: GhFn;
 	/** The local /tmp free-space probe (OTTR-754's local warning); defaults to the real
 	 * statfs probe of /tmp. Tests inject one, so warning assertions never read the host. */
@@ -8436,16 +8442,19 @@ export async function createApp(deps: AppDeps) {
 		if ("error" in n) return json({ error: n.error }, 400);
 		if (body.github === true) {
 			// gh creates the repo under the authenticated user, wires origin, and pushes.
-			const g = await runGh([
+			// Flags first, the name after "--": gh's argv must not parse an option-shaped
+			// name as a flag, and the seam keeps the call off the real gh in tests.
+			const g = await gh([
 				"repo",
 				"create",
-				name,
 				"--private",
 				"--source",
 				n.p,
 				"--remote",
 				"origin",
 				"--push",
+				"--",
+				name,
 			]).catch((err: unknown) => ({
 				code: -1,
 				stdout: "",

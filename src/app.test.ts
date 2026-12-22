@@ -31199,27 +31199,102 @@ describe("git-host urls on add project", () => {
 		expect(added.project.path).toBe(join(root, "custom-name"));
 	});
 
-	test("a GitHub repo named -repo clones under its own name, as before git hosts", async () => {
+	test("a GitHub repo named -repo rejects its proposed name; an explicit safe name still clones", async () => {
 		makeFixture("-dashed");
 		const res = await post("/api/projects", {
 			url: "https://github.com/octo/-dashed",
 		});
-		expect(res.status).toBe(200);
-		const added = (await res.json()) as AddProjectResponse;
-		expect(added.project.path).toBe(join(root, "-dashed"));
+		expect(res.status).toBe(400);
+		expect(await errorOf(res)).toBe(
+			"name must be a folder name without path separators",
+		);
+		// A dash-named remote stays addable under a safe explicit name.
+		const override = await post("/api/projects", {
+			url: "https://github.com/octo/-dashed",
+			name: "dashed-remote",
+		});
+		expect(override.status).toBe(200);
+		const added = (await override.json()) as AddProjectResponse;
+		expect(added.project.path).toBe(join(root, "dashed-remote"));
 	});
 
-	test("the New tab keeps its folder rule: dot- and dash-leading names are folders", async () => {
-		for (const name of [".local-new", "-local-new"]) {
-			const res = await post("/api/projects", { name });
-			expect(res.status).toBe(200);
-			const added = (await res.json()) as AddProjectResponse;
-			expect(added.project.path).toBe(join(root, name));
+	test("the New tab keeps its folder rule: dot-leading names are folders, dash-leading names are rejected", async () => {
+		const ok = await post("/api/projects", { name: ".local-new" });
+		expect(ok.status).toBe(200);
+		const added = (await ok.json()) as AddProjectResponse;
+		expect(added.project.path).toBe(join(root, ".local-new"));
+		// A leading "-" must fail on the dash rule alone, so the loop holds only
+		// dash-shaped names; "--template=owner/repo" is the addFromName attack string
+		// (its separators 400 too, so it rides the same message).
+		for (const name of ["-x", "--flag", "-", "--template=owner/repo"]) {
+			const bad = await post("/api/projects", { name });
+			expect(bad.status).toBe(400);
+			expect(await errorOf(bad)).toBe(
+				"name must be a folder name without path separators",
+			);
 		}
-		for (const name of [".", "..", "a/b"]) {
-			const res = await post("/api/projects", { name });
-			expect(res.status).toBe(400);
+		for (const name of ["a/b", ".", ".."]) {
+			const bad = await post("/api/projects", { name });
+			expect(bad.status).toBe(400);
 		}
+	});
+
+	test("gh repo create receives the name after -- through the gh seam", async () => {
+		const calls: string[][] = [];
+		const home = join(root, "gh-create-home");
+		mkdirSync(home, { recursive: true });
+		const m = await mount({
+			projects: new Map(),
+			defaultDir: home,
+			gh: async (args) => {
+				calls.push(args);
+				return { code: 0, stdout: "", stderr: "" };
+			},
+		});
+		const res = await m.call("/api/projects", {
+			name: "ghtest",
+			github: true,
+		});
+		expect(res.status).toBe(200);
+		// Flags stay parseable before the terminator; the name is the positional after
+		// "--", so an option-shaped name can never select a gh flag. The seam (not the
+		// direct runGh) must serve the add route's create call.
+		expect(calls).toEqual([
+			[
+				"repo",
+				"create",
+				"--private",
+				"--source",
+				join(home, "ghtest"),
+				"--remote",
+				"origin",
+				"--push",
+				"--",
+				"ghtest",
+			],
+		]);
+	});
+
+	test("a failed gh create answers 400 with gh's stderr after the local repo exists", async () => {
+		const home = join(root, "gh-create-fail");
+		mkdirSync(home, { recursive: true });
+		const m = await mount({
+			projects: new Map(),
+			defaultDir: home,
+			gh: async () => ({
+				code: 1,
+				stdout: "",
+				stderr: "gh: HTTP 422: name already exists on this account",
+			}),
+		});
+		const res = await m.call("/api/projects", {
+			name: "ghfail",
+			github: true,
+		});
+		expect(res.status).toBe(400);
+		const err = await errorOf(res);
+		expect(err).toContain("creating the GitHub repo failed");
+		expect(err).toContain("gh: HTTP 422: name already exists on this account");
 	});
 
 	test("a taken name is 409 before the clone; an on-disk destination keeps the existing 400", async () => {
