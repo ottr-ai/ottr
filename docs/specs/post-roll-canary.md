@@ -61,7 +61,7 @@ script runs these steps in this order and stops at the first failure:
 | `cache` | The same probe in `$HOME/.omp/cache` (the native diff cache of `commit.draft`) and `<agent dir>/cache`. |
 | `commit` | Writes one file in the cwd (the scratch worktree), then commits it through omp's own commit helper path: `createDraft` and `commitSelection` from `<omp package>/src/commit/selective/` (the code behind the eval `commit.draft()` and `draft.commit()`). The package is the one that `omp` (or `OMP_BIN`) resolves to. The helper runs with the turn env (`GIT_CONFIG_GLOBAL`, the commit identity, the hooks of the repo) and builds its native diff cache. No model takes part. Before the helper runs, the step pins the built-in identity (`Ottr <ottr@localhost>`, `DEFAULT_COMMIT_NAME`/`DEFAULT_COMMIT_EMAIL` in src/gitIdentity.ts) for each ident field the turn's git leaves empty: an ident env var the run env already carries wins, then the git config (`git config user.name` / `user.email` in the turn env), and only a field with neither gets `GIT_AUTHOR_*` and `GIT_COMMITTER_*` env vars. Bun copies no `process.env` write into the C environ that the commit helper's native git spawn reads, so the pin runs at script start: when it fills any field, the script re-executes itself once with the pin in the child env, and the child's git inherits it from process start. The env beats every config scope, so a configured identity keeps winning. Without this, a project whose identity resolves only in the board's git scope (the worker mounts no board gitconfig and strips `GIT_CONFIG_GLOBAL`) fails at `git commit` with "committer identity is not configured" — the 2026-12-03 roll failed vm-smoke this way on both workers; a project without an origin (vm-smoke) then commits like every other project, skipped by nobody. |
 | `git-status` | Runs `git status --porcelain` with the turn env (the turn `HOME`, so git reads `$HOME/.config/git`). |
-| `fork` | Starts 300 `sleep 2` children at the same time and waits for all of them. A spawn error fails the step, and the script stops the children it started. |
+| `fork` | Starts 300 `sleep 2` children at the same time and waits for all of them. A spawn error fails the step, and the script stops the children it started. `OTTR_CANARY_FORKS` (a positive integer) overrides the count for test runs under a finite job process cap. A real canary turn leaves it unset. |
 | `sync-gate` | Only when `OTTR_PROJECT` is `agent-data` (`SYNC_GATE_PROJECT`): `POST $OTTR_BOARD_URL/api/projects/agent-data/sync-gate` with `x-board-token` and `x-run-token`, like the `sync_gate` tool. The step passes only on HTTP 200 with `{"canary":true}`. |
 
 A probe dir that does not exist is created with `mkdir -p`, as omp does. A
@@ -305,7 +305,10 @@ clears it on the next run.
   - the git config dir with mode 000 fails `commit`: omp's commit helper
     cannot create its diff cache, the `commit.draft` failure of the operator
     report,
-  - a process cap below the fork count (`ulimit -u`) fails `fork`.
+  - a process cap below the fork count (`ulimit -u`) fails `fork`,
+  - under the same cap, `OTTR_CANARY_FORKS=32` lets `fork` pass.
+  The other tests that run every step set `OTTR_CANARY_FORKS=32`, so they fit
+  the 256-task job cap of the root test gate.
   The store, run and config faults go through the real dispatch path
   (`startRun` to `serveWorker`). Every test that reaches the `commit` step
   needs the installed omp and skips without it, like

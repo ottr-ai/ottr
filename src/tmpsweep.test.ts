@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
+	chmodSync,
 	chownSync,
 	existsSync,
 	mkdirSync,
@@ -335,8 +336,13 @@ describe("scratch liveness markers (OTTR-1295)", () => {
 		"a turn uid cannot create, touch, or delete the marker [requires uid 0]",
 		() => {
 			// The fixture owns this parent outside the caller's private TMPDIR.
-			// The daemon owns the 0711 parent and the marker, not the scratch.
+			// The daemon owns the 0711 parent and the marker, not the scratch:
+			// the worker's scratch parent is 0711 (prepareTurnCache,
+			// src/cachesweep.ts). uidFixtureDir opens its root 01777, which
+			// would let the turn uid create a marker beside its scratch, so the
+			// parent goes back to the production mode before the probe.
 			const uidRoot = uidFixtureDir("sweepmarker-uid-");
+			chmodSync(uidRoot, 0o711);
 			try {
 				const turnUid = 12345;
 				const scratch = join(uidRoot, "run-uid-proof");

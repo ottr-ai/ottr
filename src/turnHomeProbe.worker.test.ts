@@ -65,8 +65,14 @@ describe("worker turn-home probe", () => {
 		const workerHome = join(root, "worker-home");
 		const homesRoot = join(root, "turn-homes");
 		const workspaceRoot = join(root, "workspace");
-		const cwd = join(workspaceRoot, project);
-		for (const directory of [workerHome, homesRoot, workspaceRoot, cwd])
+		const projectDir = join(workspaceRoot, project);
+		// The run cwd is a worktree, like a real turn's run: as root the worker
+		// keeps a main-checkout cwd root-owned (protected layout, OTTR-1375),
+		// so the uid probe could not write its marker there, and git ignores
+		// the root-owned repo's config for the turn uid (dubious ownership),
+		// so the probe would never see core.excludesFile.
+		const cwd = join(projectDir, ".worktrees", "probe");
+		for (const directory of [workerHome, homesRoot, workspaceRoot, projectDir])
 			mkdirSync(directory, { recursive: true, mode: 0o755 });
 		// The run's cgroup parent: a plain dir stands for `ottr-runs/`.
 		mkdirSync(join(root, "ottr-runs"), { recursive: true, mode: 0o755 });
@@ -81,7 +87,12 @@ describe("worker turn-home probe", () => {
 		// close the uid-owned home and copy to 0700 afterwards. The turn-uid
 		// run's fixture stays unchanged.
 		if (isRoot)
-			for (const directory of [workerHome, homesRoot, workspaceRoot, cwd])
+			for (const directory of [
+				workerHome,
+				homesRoot,
+				workspaceRoot,
+				projectDir,
+			])
 				chmodSync(directory, 0o777);
 		const passwd = join(root, "passwd");
 		const group = join(root, "group");
@@ -95,16 +106,31 @@ describe("worker turn-home probe", () => {
 			GIT_CONFIG_NOSYSTEM: "1",
 			GIT_CONFIG_SYSTEM: "/dev/null",
 		};
-		const initialized = Bun.spawnSync(["git", "init", "-b", "main"], {
-			cwd,
-			env: gitEnv,
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		if (initialized.exitCode !== 0)
-			throw new Error(
-				`fixture git init failed: ${initialized.stderr.toString()}`,
-			);
+		const git = (...args: string[]) => {
+			const result = Bun.spawnSync(["git", ...args], {
+				cwd: projectDir,
+				env: gitEnv,
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			if (result.exitCode !== 0)
+				throw new Error(
+					`fixture git ${args[0]} failed: ${result.stderr.toString()}`,
+				);
+		};
+		git("init", "-b", "main");
+		git(
+			"-c",
+			"user.name=probe",
+			"-c",
+			"user.email=probe@example.invalid",
+			"commit",
+			"-q",
+			"--allow-empty",
+			"-m",
+			"base",
+		);
+		git("worktree", "add", "-q", "--detach", cwd, "HEAD");
 
 		const ignorePath = join(
 			cwd,
@@ -117,7 +143,8 @@ describe("worker turn-home probe", () => {
 		if (faulty) symlinkSync(join(cwd, "absent-ignore"), ignorePath);
 		else writeFileSync(ignorePath, "*.tmp\n");
 		appendFileSync(
-			join(cwd, ".git", "config"),
+			// Common config: git reads it from the worktree too.
+			join(projectDir, ".git", "config"),
 			`\n[user]\n\tname = Probe fixture\n\temail = probe@example.test\n[core]\n\texcludesFile = ${JSON.stringify(ignorePath)}\n`,
 		);
 

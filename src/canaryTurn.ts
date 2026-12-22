@@ -206,11 +206,23 @@ function gitStatus(): void {
 	if (bad !== undefined) throw new Error(bad);
 }
 
-/** CANARY_FORKS children at once; a spawn error stops the started ones. */
+/** The fork count: OTTR_CANARY_FORKS when it is a positive decimal integer, else
+ * CANARY_FORKS. The override exists so tests that run every step fit the fork step under
+ * a finite job process cap (the root test gate's 256 pids cap); a real canary turn leaves
+ * it unset, and an invalid value falls back to the stricter default. */
+export function canaryForks(env: Record<string, string | undefined>): number {
+	const raw = env.OTTR_CANARY_FORKS;
+	if (raw === undefined || !/^[1-9][0-9]*$/.test(raw)) return CANARY_FORKS;
+	const n = Number(raw);
+	return Number.isSafeInteger(n) ? n : CANARY_FORKS;
+}
+
+/** canaryForks children at once; a spawn error stops the started ones. */
 async function fork(): Promise<void> {
 	const children: Bun.Subprocess<"ignore", "ignore", "ignore">[] = [];
+	const forks = canaryForks(process.env);
 	try {
-		for (let i = 0; i < CANARY_FORKS; i++)
+		for (let i = 0; i < forks; i++)
 			children.push(
 				Bun.spawn(["sleep", "2"], { stdio: ["ignore", "ignore", "ignore"] }),
 			);

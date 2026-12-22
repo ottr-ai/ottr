@@ -10,7 +10,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CANARY_SCRIPT, parseCanaryFailure } from "./canaryTurn.ts";
+import fc from "fast-check";
+import {
+	CANARY_FORKS,
+	CANARY_SCRIPT,
+	canaryForks,
+	parseCanaryFailure,
+} from "./canaryTurn.ts";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { startRun } from "./runner.ts";
 import { uidFixtureDir } from "./test/uidFixture.ts";
@@ -26,12 +32,20 @@ const hasOmp = Bun.which("omp") !== null;
 const ompTest = hasOmp ? test : test.skip;
 const ompUserTest = hasOmp ? userTest : test.skip;
 const ompRootTest = isRoot && hasOmp ? test : test.skip;
+// These tests prove other steps; the fork step still runs. 32 fits three parallel
+// canaries plus bun's threads under the root gate's 256-task job cap
+// (VM_VALIDATE.maxProcesses). "a healthy turn HOME passes every step" and "a process
+// cap below the fork count fails fork" keep the default 300.
+const GATE_FORKS = { OTTR_CANARY_FORKS: "32" };
 
 const roots: string[] = [];
 const servers: Bun.Server<never>[] = [];
+const priorForks = process.env.OTTR_CANARY_FORKS;
 afterAll(() => {
 	for (const s of servers) s.stop(true);
 	for (const r of roots) rmSync(r, { recursive: true, force: true });
+	if (priorForks === undefined) delete process.env.OTTR_CANARY_FORKS;
+	else process.env.OTTR_CANARY_FORKS = priorForks;
 });
 
 function sqliteStore(path: string): void {
@@ -188,6 +202,29 @@ describe("parseCanaryFailure", () => {
 	});
 });
 
+describe("canaryForks", () => {
+	test("takes a positive decimal integer, else the default", () => {
+		expect(canaryForks({})).toBe(CANARY_FORKS);
+		expect(CANARY_FORKS).toBe(300);
+		expect(canaryForks({ OTTR_CANARY_FORKS: "32" })).toBe(32);
+		for (const bad of ["0", "-5", "abc", "", "1e3", " 7"])
+			expect(canaryForks({ OTTR_CANARY_FORKS: bad })).toBe(CANARY_FORKS);
+	});
+
+	test("any string gives the default or the positive integer it spells", () => {
+		fc.assert(
+			fc.property(fc.oneof(fc.string(), fc.nat().map(String)), (s) => {
+				const n = canaryForks({ OTTR_CANARY_FORKS: s });
+				return (
+					n === CANARY_FORKS ||
+					(Number.isSafeInteger(n) && n > 0 && String(n) === s)
+				);
+			}),
+			{ seed: 1526, numRuns: 150 },
+		);
+	});
+});
+
 describe("canary turn through the classic dispatch path", () => {
 	ompUserTest(
 		"a healthy turn HOME passes every step",
@@ -275,7 +312,10 @@ describe("canary turn script", () => {
 				// nothing while the store step waits on the sqlite lock, so the test has no
 				// signal to await and must release the lock on the real clock.
 				setTimeout(release, 400);
-				const r = await runCanary(fx.repo, directEnv(fx.home));
+				const r = await runCanary(fx.repo, {
+					...directEnv(fx.home),
+					...GATE_FORKS,
+				});
 				expect(r.exitCode).toBe(0);
 				expect(r.stderr).toBe("");
 			} finally {
@@ -291,7 +331,10 @@ describe("canary turn script", () => {
 			const fx = fixture({ noGitconfig: true });
 			const emptySystem = join(fx.root, "empty-system-gitconfig");
 			writeFileSync(emptySystem, "");
-			const env = directEnv(fx.home);
+			const env: Record<string, string> = {
+				...directEnv(fx.home),
+				...GATE_FORKS,
+			};
 			env.GIT_CONFIG_SYSTEM = emptySystem;
 			for (const key of [
 				"GIT_AUTHOR_NAME",
@@ -317,7 +360,10 @@ describe("canary turn script", () => {
 		"a home gitconfig keeps winning over the default",
 		async () => {
 			const fx = fixture();
-			const r = await runCanary(fx.repo, directEnv(fx.home));
+			const r = await runCanary(fx.repo, {
+				...directEnv(fx.home),
+				...GATE_FORKS,
+			});
 			expect(r.stderr).toBe("");
 			expect(r.exitCode).toBe(0);
 			const log = Bun.spawnSync(
@@ -350,6 +396,22 @@ describe("canary turn script", () => {
 		30_000,
 	);
 
+	ompUserTest(
+		"the fork override fits the fork step under the same process cap",
+		async () => {
+			const fx = fixture();
+			const r = await runCanary(
+				fx.repo,
+				{ ...directEnv(fx.home), ...GATE_FORKS },
+				capped(nprocInUse() + 100, []),
+			);
+			expect(r.stderr).toBe("");
+			expect(r.stdout).toContain("canary-step fork ok\n");
+			expect(r.exitCode).toBe(0);
+		},
+		30_000,
+	);
+
 	ompTest(
 		"the sync gate step passes only on HTTP 200 with canary true",
 		async () => {
@@ -374,6 +436,7 @@ describe("canary turn script", () => {
 				const fx = fixture();
 				return runCanary(fx.repo, {
 					...directEnv(fx.home),
+					...GATE_FORKS,
 					OTTR_PROJECT: "agent-data",
 					OTTR_BOARD_URL: base,
 					OTTR_BOARD_TOKEN: "board-secret",
@@ -406,6 +469,9 @@ describe("canary turn script", () => {
 ompRootTest(
 	"a canary turn under a real second uid passes and names the historic faults [requires uid 0]",
 	async () => {
+		// The worker env copies process.env, so the override reaches the dispatched
+		// canary; afterAll restores the prior value.
+		process.env.OTTR_CANARY_FORKS = GATE_FORKS.OTTR_CANARY_FORKS;
 		const workerHome = uidFixtureDir("ottr-canary-worker-");
 		const homesRoot = uidFixtureDir("ottr-canary-homes-");
 		const ws = uidFixtureDir("ottr-canary-ws-");
