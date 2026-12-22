@@ -63,6 +63,7 @@ import {
 	workerTurnLists,
 } from "./runner.ts";
 import fc from "./test/properties.ts";
+import { uidFixtureDir } from "./test/uidFixture.ts";
 import { CARD_ENV_NOTE } from "./tokens.ts";
 import { STORE_MOUNT_BLOCKED } from "./turnUid.ts";
 import type {
@@ -8416,7 +8417,7 @@ describe("local runs pin a private layer copy", () => {
 					stdout: "pipe",
 					stderr: "pipe",
 				});
-				expect(out.exitCode).toBe(0);
+				expect(out.exitCode, `child stderr: ${out.stderr.toString()}`).toBe(0);
 				// The write landed in the copy alone: the live layer is byte-identical.
 				expect(existsSync(join(home!, ".agents", "skills", "x", "f"))).toBe(
 					true,
