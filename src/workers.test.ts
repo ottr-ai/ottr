@@ -497,7 +497,10 @@ describe("serveWorker", () => {
 				(
 					await fetch(`${url}/run`, {
 						method: "POST",
-						headers: { "content-type": "application/json" },
+						headers: {
+							"content-type": "application/json",
+							"x-otwr-token": "tok",
+						},
 						body: JSON.stringify(body),
 					})
 				).status,
@@ -651,7 +654,10 @@ describe("serveWorker", () => {
 						: {};
 				const res = await fetch(`${url}/run`, {
 					method: "POST",
-					headers: { "content-type": "application/json" },
+					headers: {
+						"content-type": "application/json",
+						"x-otwr-token": "tok",
+					},
 					body: JSON.stringify({
 						id: `r-database-${source}`,
 						argv: [envDumpPath],
@@ -1030,7 +1036,10 @@ describe("serveWorker", () => {
 				(
 					await fetch(`${url}/run`, {
 						method: "POST",
-						headers: { "content-type": "application/json" },
+						headers: {
+							"content-type": "application/json",
+							"x-otwr-token": "tok",
+						},
 						body: JSON.stringify({
 							id: "lists-shape",
 							argv: [echoPath],
@@ -1058,7 +1067,10 @@ describe("serveWorker", () => {
 				(
 					await fetch(`${url}/run`, {
 						method: "POST",
-						headers: { "content-type": "application/json" },
+						headers: {
+							"content-type": "application/json",
+							"x-otwr-token": "tok",
+						},
 						body: JSON.stringify({
 							id: "main-files-shape",
 							argv: [echoPath],
@@ -1376,7 +1388,10 @@ describe("serveWorker", () => {
 			): Promise<Record<string, string>> => {
 				const res = await fetch(`${url}/run`, {
 					method: "POST",
-					headers: { "content-type": "application/json" },
+					headers: {
+						"content-type": "application/json",
+						"x-otwr-token": "tok",
+					},
 					body: JSON.stringify({
 						id,
 						argv: [envDumpPath],
@@ -3119,7 +3134,12 @@ describe("detach protocol", () => {
 		// No cancel before detach: a client abort would kill the child. The detach
 		// below closes the stream; drain it afterwards.
 		expect(
-			await (await fetch(`${url}/detach`, { method: "POST" })).json(),
+			await (
+				await fetch(`${url}/detach`, {
+					method: "POST",
+					headers: { "x-otwr-token": "tok" },
+				})
+			).json(),
 		).toEqual({ detached: 1 });
 		// The released stream carries what the child streamed live before the
 		// detach — its tick line — and nothing from the close: no partial tail and
@@ -3207,7 +3227,12 @@ describe("detach protocol", () => {
 				cwd: `${cwd} (deleted)`,
 			});
 			expect(
-				await (await fetch(`${url}/detach`, { method: "POST" })).json(),
+				await (
+					await fetch(`${url}/detach`, {
+						method: "POST",
+						headers: { "x-otwr-token": "tok" },
+					})
+				).json(),
 			).toEqual({ detached: 1 });
 			// The detach closed the silent stream: the head resolves now, status 200,
 			// and the drain carries nothing — the child never wrote stdout and the
@@ -3292,7 +3317,12 @@ describe("detach protocol", () => {
 		const res = await run(url, "tok", "d8", [sleepPath, beatPath]);
 		expect(res.status).toBe(200);
 		expect(
-			await (await fetch(`${url}/detach`, { method: "POST" })).json(),
+			await (
+				await fetch(`${url}/detach`, {
+					method: "POST",
+					headers: { "x-otwr-token": "tok" },
+				})
+			).json(),
 		).toEqual({ detached: 1 });
 		await res.text();
 		await pollUntil(

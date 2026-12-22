@@ -741,7 +741,10 @@ describe("production database environment boundary", () => {
 				const secondary = testEnv();
 				const res = await fetch(`http://127.0.0.1:${server.port}/run`, {
 					method: "POST",
-					headers: { "content-type": "application/json" },
+					headers: {
+						"content-type": "application/json",
+						"x-otwr-token": "tok",
+					},
 					body: JSON.stringify({
 						...request(fresh(), testEnv()),
 						githubReadEnv: secondary,
