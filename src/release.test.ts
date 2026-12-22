@@ -43,6 +43,7 @@ import {
 	runPostReleaseCommand,
 	runReleaseCommand,
 } from "./release.ts";
+import { describeWhen } from "./test/describeWhen.ts";
 import fc from "./test/properties.ts";
 import { protectMainCheckout } from "./turnUid.ts";
 import { gitExe, gitSecrets, setGitSecrets } from "./worktree.ts";

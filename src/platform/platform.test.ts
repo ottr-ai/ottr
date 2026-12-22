@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
+import { describeWhen } from "../test/describeWhen.ts";
 import { type CwdProcess, platform } from "./index.ts";
 import { unix } from "./unix.ts";
 

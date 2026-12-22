@@ -9,6 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { describeWhen } from "./test/describeWhen.ts";
 import { gitExe } from "./worktree.ts";
 
 type Observation = {

@@ -26,6 +26,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { describeWhen } from "../src/test/describeWhen.ts";
 
 const REPO = join(import.meta.dir, "..");
 const REPORT = "reports/stryker-incremental-fx.json";

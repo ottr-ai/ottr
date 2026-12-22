@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { hostedGh, publishRelease, runReleaseCommand } from "./release.ts";
+import { describeWhen } from "./test/describeWhen.ts";
 import { setHostedGitAuth } from "./worktree.ts";
 
 // Fake gh and a sh release command: POSIX only, like the release.test.ts notes checks.

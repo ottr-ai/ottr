@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { describeWhen } from "../src/test/describeWhen.ts";
 
 const script = join(import.meta.dir, "..", "docker", "ottr-entry.sh");
 const root = mkdtempSync(join(tmpdir(), "ottr-entry-"));
