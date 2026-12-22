@@ -422,7 +422,7 @@ describe("canary over the real worker transport", () => {
 			};
 			try {
 				holder.run("BEGIN EXCLUSIVE");
-				server = serveWorker({ port: 0, home: fx.home });
+				server = serveWorker({ port: 0, home: fx.home, token: WORKER_TOKEN });
 				// Not awaited: the turn blocks inside its store step on the lock.
 				// A real 300 ms wait, not fake timers: the canary runs in a separate
 				// process, so no test-side clock reaches it, and the 5 s busy timeout
@@ -472,7 +472,7 @@ describe("canary over the real worker transport", () => {
 			};
 			try {
 				holder.run("BEGIN EXCLUSIVE");
-				server = serveWorker({ port, home: fx.home });
+				server = serveWorker({ port, home: fx.home, token: WORKER_TOKEN });
 				// Not awaited; a real 300 ms wait (see test A: the canary is a
 				// separate process, and the lock holds it mid-run for the window).
 				const pending = runCanaries(deps(undefined, [fx.project]), [
@@ -484,7 +484,7 @@ describe("canary over the real worker transport", () => {
 				// No await between stop and serve: the retry (attempt 2) always finds
 				// the fresh worker listening on the same port, and the released lock
 				// lets its store step pass.
-				server = serveWorker({ port, home: fx.home });
+				server = serveWorker({ port, home: fx.home, token: WORKER_TOKEN });
 				release();
 				const [r] = await pending;
 				// Two real dispatches happened: the lost first one and a full pass.

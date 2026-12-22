@@ -176,6 +176,7 @@ process.stdout.write("probe omp started\\n");
 		}
 		const server = serveWorker({
 			port: 0,
+			token: "tok",
 			ompPath,
 			home: workerHome,
 			// The run ends with a full cgroup-backed cleanup, so the stderr tail
@@ -224,7 +225,7 @@ process.stdout.write("probe omp started\\n");
 			expectedHome,
 			request,
 			sink,
-			target: { urls: [server.url.origin] },
+			target: { urls: [server.url.origin], token: "tok" },
 		};
 	}
 

@@ -4643,13 +4643,13 @@ describe("startRun worker dispatch", () => {
 
 	test("a worker target runs the turn over HTTP, not the launcher", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "ottr-worker-"));
-		const server = serveWorker({ port: 0, ompPath: workerOmp });
+		const server = serveWorker({ port: 0, ompPath: workerOmp, token: "tok" });
 		try {
 			const logPath = join(dir, "run.log");
 			let launched = 0;
 			const { pid, done } = await startRun({
 				...baseOpts(dir, logPath),
-				worker: { urls: [`http://127.0.0.1:${server.port}`] },
+				worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
 				launcher: (() => {
 					launched++;
 					return new FakeOmp() as unknown as ChildProcess;
@@ -4673,13 +4673,13 @@ describe("startRun worker dispatch", () => {
 
 	test("a worker dispatch carries the memory overlay in the run request argv", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "ottr-worker-mem-"));
-		const server = serveWorker({ port: 0, ompPath: workerOmp });
+		const server = serveWorker({ port: 0, ompPath: workerOmp, token: "tok" });
 		try {
 			const logPath = join(dir, "run.log");
 			const overlay = join(dir, "omp-memory.yml");
 			const { done } = await startRun({
 				...baseOpts(dir, logPath),
-				worker: { urls: [`http://127.0.0.1:${server.port}`] },
+				worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
 				launcher: (() => {
 					throw new Error("a worker turn must never spawn locally");
 				}) as RunLauncher,
@@ -4728,7 +4728,7 @@ describe("startRun worker dispatch", () => {
 		try {
 			const { done } = await startRun({
 				...baseOpts(dir, join(dir, "run.log")),
-				worker: { urls: [`http://127.0.0.1:${server.port}`] },
+				worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
 				launcher: (() => {
 					throw new Error("a worker turn must never spawn locally");
 				}) as RunLauncher,
@@ -4867,7 +4867,7 @@ describe("startRun worker dispatch", () => {
 			const r = await (
 				await startRun({
 					...baseOpts(dir, join(dir, "run.log")),
-					worker: { urls: [`http://127.0.0.1:${server.port}`] },
+					worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
 				})
 			).done;
 			expect(r.workerLost).toBe(true);
@@ -4897,7 +4897,7 @@ describe("startRun worker dispatch", () => {
 		try {
 			const handle = await startRun({
 				...baseOpts(dir, join(dir, "run.log")),
-				worker: { urls: [`http://127.0.0.1:${server.port}`] },
+				worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
 			});
 			await handle.done;
 			const sent: string[] = argv ?? [];
@@ -4942,7 +4942,7 @@ describe("startRun worker dispatch", () => {
 		try {
 			const handle = await startRun({
 				...baseOpts(dir, join(dir, "run.log")),
-				worker: { urls: [`http://127.0.0.1:${server.port}`] },
+				worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
 			});
 			await handle.done;
 			expect(forwarded).not.toBeNull();
@@ -4995,7 +4995,7 @@ describe("startRun worker dispatch", () => {
 		try {
 			const handle = await startRun({
 				...baseOpts(dir, join(dir, "run.log")),
-				worker: { urls: [`http://127.0.0.1:${server.port}`] },
+				worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
 			});
 			await handle.done;
 			expect(forwarded).not.toBeNull();
@@ -5036,7 +5036,7 @@ describe("startRun worker dispatch", () => {
 		try {
 			const handle = await startRun({
 				...baseOpts(dir, join(dir, "run.log")),
-				worker: { urls: [`http://127.0.0.1:${server.port}`] },
+				worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
 				githubReadEnv: {
 					GH_HOST: "acme.ghe.com",
 					GH_ENTERPRISE_TOKEN: "tok-ent",
@@ -5096,7 +5096,7 @@ describe("startRun worker dispatch", () => {
 		try {
 			const handle = await startRun({
 				...baseOpts(dir, join(dir, "run.log")),
-				worker: { urls: [`http://127.0.0.1:${server.port}`] },
+				worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
 			});
 			await handle.done;
 			expect(forwarded).not.toBeNull();
@@ -5143,7 +5143,7 @@ describe("startRun worker dispatch", () => {
 				await (
 					await startRun({
 						...baseOpts(dir, join(dir, "run.log")),
-						worker: { urls: [`http://127.0.0.1:${server.port}`] },
+						worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
 						env: supplied ? testEnv : {},
 						githubReadEnv: { OTTR_DATABASE_URL: crypto.randomUUID() },
 					})
@@ -5261,7 +5261,7 @@ describe("startRun worker dispatch", () => {
 		try {
 			const handle = await startRun({
 				...baseOpts(dir, join(dir, "run.log")),
-				worker: { urls: [`http://127.0.0.1:${server.port}`] },
+				worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
 			});
 			await handle.kill();
 			const r = await handle.done;
@@ -5288,7 +5288,7 @@ describe("startRun worker dispatch", () => {
 			const r = await (
 				await startRun({
 					...baseOpts(dir, logPath),
-					worker: { urls: [`http://127.0.0.1:${server.port}`] },
+					worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
 					secrets: [lent],
 				})
 			).done;
@@ -6185,7 +6185,7 @@ describe("startRun agent layer pinning", () => {
 		const rel2 = join(shared, "release-2");
 		const out2 = join(shared, "env-2.json");
 		const dir = mkdtempSync(join(tmpdir(), "ottr-layer-run-"));
-		const server = serveWorker({ port: 0, ompPath: layerOmp });
+		const server = serveWorker({ port: 0, ompPath: layerOmp, token: "tok" });
 		try {
 			testHome = shared; // the worker branch resolves its shared home via homedir()
 			process.env.HINDSIGHT_API_URL = "https://hindsight.example/api";
@@ -6199,7 +6199,7 @@ describe("startRun agent layer pinning", () => {
 				resumeId: null,
 				logPath: join(dir, `run-${basename(out)}.log`),
 				dataRoot: dir,
-				worker: { urls: [`http://127.0.0.1:${server.port}`] },
+				worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
 				env: { LAYER_ENV_OUT: out, LAYER_RELEASE: rel },
 			});
 
@@ -6307,7 +6307,7 @@ describe("startRun agent layer pinning", () => {
 		// The real daemon runs runChildEnv: the container-side seed below must not take
 		// the request's bound values (OTTR-1006 send-back: the strip now runs before the
 		// merge), and the fake omp dumps the env it actually received.
-		const server = serveWorker({ port: 0, ompPath: layerOmp });
+		const server = serveWorker({ port: 0, ompPath: layerOmp, token: "tok" });
 		const tokens = new VmTokens({ file: null });
 		const saved = saveEnv();
 		try {
@@ -6322,7 +6322,7 @@ describe("startRun agent layer pinning", () => {
 				resumeId: null,
 				logPath: join(dir, "run.log"),
 				dataRoot: dir,
-				worker: { urls: [`http://127.0.0.1:${server.port}`] },
+				worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
 				launcher: (() => {
 					throw new Error("a worker turn must never spawn locally");
 				}) as RunLauncher,
@@ -6432,7 +6432,7 @@ describe("startRun agent layer pinning", () => {
 				resumeId: null,
 				logPath: join(dir, "run.log"),
 				dataRoot: dir,
-				worker: { urls: [`http://127.0.0.1:${server.port}`] },
+				worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
 				launcher: (() => {
 					throw new Error("a worker turn must never spawn locally");
 				}) as RunLauncher,
@@ -6873,7 +6873,7 @@ describe("startRun layer leases (OTTR-1132)", () => {
 				...(o.worker === undefined
 					? { launcher: realLaunch }
 					: {
-							worker: { urls: [o.worker] },
+							worker: { urls: [o.worker], token: "tok" },
 							extensionPath: join(run, "ext.ts"),
 						}),
 			}),
@@ -6963,7 +6963,7 @@ describe("startRun layer leases (OTTR-1132)", () => {
 		await inLeaseHome(async (home, run, cleanups) => {
 			const aDir = makeLayerDir(home, "A");
 			switchCurrentTo(home, "A");
-			const server = serveWorker({ port: 0, ompPath: layerOmp });
+			const server = serveWorker({ port: 0, ompPath: layerOmp, token: "tok" });
 			const url = `http://127.0.0.1:${server.port}`;
 			// A server that was stopped: the port refuses connections immediately.
 			const dead = Bun.serve({ port: 0, fetch: () => new Response("x") });
@@ -8103,7 +8103,7 @@ describe("startRun commit identity env", () => {
 				"process.exit(0);",
 			].join("\n"),
 		);
-		const server = serveWorker({ port: 0, ompPath: identOmp });
+		const server = serveWorker({ port: 0, ompPath: identOmp, token: "tok" });
 		const savedGlobal = process.env.GIT_CONFIG_GLOBAL;
 		process.env.GIT_CONFIG_GLOBAL = "/etc/ottr/gitconfig";
 		try {
@@ -8117,7 +8117,7 @@ describe("startRun commit identity env", () => {
 				resumeId: null,
 				logPath,
 				dataRoot: dir,
-				worker: { urls: [`http://127.0.0.1:${server.port}`] },
+				worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
 				gitProbe: async (o) => {
 					probes.push(o);
 					return { name: false, email: false };

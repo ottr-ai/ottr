@@ -93,7 +93,7 @@ async function dispatch(fx: Fixture) {
 	// and no XDG pointer moves git's config dir away from it.
 	process.env.HOME = fx.home;
 	delete process.env.XDG_CONFIG_HOME;
-	const server = serveWorker({ port: 0, home: fx.home });
+	const server = serveWorker({ port: 0, home: fx.home, token: "tok" });
 	servers.push(server);
 	const handle = await startRun({
 		cwd: fx.repo,
@@ -103,7 +103,7 @@ async function dispatch(fx: Fixture) {
 		resumeId: null,
 		logPath: join(fx.root, "run.log"),
 		dataRoot: fx.root,
-		worker: { urls: [`http://127.0.0.1:${server.port}`] },
+		worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
 		canary: true,
 	});
 	return await handle.done;
@@ -506,6 +506,7 @@ ompRootTest(
 		delete process.env.XDG_CONFIG_HOME;
 		const server = serveWorker({
 			port: 0,
+			token: "tok",
 			home: workerHome,
 			turnUid: {
 				homesRoot,
@@ -558,7 +559,7 @@ ompRootTest(
 				resumeId: null,
 				logPath: join(homesRoot, "run.log"),
 				dataRoot: homesRoot,
-				worker: { urls: [`http://127.0.0.1:${server.port}`] },
+				worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
 				project,
 				canary: true,
 			});
