@@ -6041,6 +6041,66 @@ describe("turn release cards", () => {
 		expect(log).toContain(`filed card ${filed.id}`);
 	});
 
+	test("a scheduler tick cannot dispatch a post-release card before its wiring completes", async () => {
+		const record = baseRecord();
+		const wiring = Promise.withResolvers<void>();
+		const { store, projects, loop } = await setupWith(record, {
+			isIntegrated: async () => true,
+			startRun: integratedRun(record),
+			publishRelease: publishingRelease(record),
+			runPostReleaseCommand: async () => ({
+				releasedSha: "shaR",
+				baseSha: "sha0",
+				commitSha: "shaC",
+				files: ["shots/a.png"],
+			}),
+			// The wiring gate: createWorktree blocks until the test releases it, so the
+			// release flow sits between createTask and the wiring write.
+			createWorktree: async (o: { worktreePath: string }) => {
+				record.createWorktree.push(o);
+				await wiring.promise;
+				mkdirSync(o.worktreePath, { recursive: true });
+			},
+		});
+		projects.get(store.name)!.target = "origin/main";
+		await store.setSettings({ postReleaseCommand: "bun run shots" });
+		const task = await releaseTask(store);
+		const release = loop.runTurn(store.name, task.id);
+		await eventually(() => {
+			const filed = record.createWorktree.length === 1;
+			return filed && store.listTasks().then((ts) => ts.length === 2);
+		});
+		const filed = (await store.listTasks()).find((t) => t.id !== task.id)!;
+		// A scheduler tick inside the wiring window must not claim the held card:
+		// no claim (state stays queued), no turn record, the birth hold still on.
+		await loop.schedule();
+		await flushPromises();
+		const held = (await store.getTask(filed.id))!;
+		expect(held.state).toBe("queued");
+		expect(held.holdUntil).not.toBeNull();
+		expect(await store.listTurns(held.id)).toHaveLength(0);
+		expect(record.runs.every((r) => r.prompt !== held.prompt)).toBe(true);
+		// The wiring completes and releases the hold in the same write.
+		wiring.resolve();
+		await release;
+		const wired = (await store.getTask(held.id))!;
+		expect(wired.stage).toBe("merging");
+		expect(wired.state).toBe("queued");
+		expect(wired.branch).toMatch(/^ott\//);
+		expect(wired.worktree).toBe(join(store.worktreesDir, wired.id));
+		expect(wired.base).toBe("sha0");
+		expect(wired.holdUntil).toBe(null);
+		expect(record.createWorktree[0]).toMatchObject({
+			base: "shaC",
+			branch: wired.branch,
+			worktreePath: wired.worktree,
+		});
+		// Released, the next tick dispatches the merge turn and the card lands.
+		await loop.schedule();
+		await settled(store, wired.id);
+		expect((await store.getTask(held.id))!.stage).toBe("done");
+	});
+
 	test("a failing post-release command keeps the release and parks the card", async () => {
 		const record = baseRecord();
 		const { store, projects, loop } = await setupWith(record, {

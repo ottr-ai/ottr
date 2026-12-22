@@ -254,6 +254,7 @@ import {
 	mergeHold,
 	nextWorkBlockerId,
 	openWorkBlockers,
+	PROMPT_EDIT_HELD,
 	parseCheckVerdicts,
 	parseWorkCheck,
 	pendingSandboxLead,
@@ -5018,7 +5019,20 @@ export function createTurnLoop(
 				"Changed files:",
 				...r.files.map((f) => `- ${f}`),
 			].join("\n");
-			const card = await store.createTask(prompt);
+			// The card must not dispatch before the wiring below completes: createTask lands
+			// todo/queued (runnable at once), and a scheduler tick inside the awaited
+			// createWorktree would claim a row with no branch or worktree. Birth it with the
+			// same creation hold the card-create route claims while its wiring runs; the
+			// wiring write releases it, and a wiring failure cancels the card.
+			const card = await store.transaction(async () => {
+				const card = await store.createTask(prompt);
+				return await store.updateTask(card.id, {
+					holdUntil: PROMPT_EDIT_HELD,
+					holdProvider: null,
+					holdWindow: null,
+					holdRole: null,
+				});
+			});
 			const branch = `ott/${card.id.toLowerCase()}-${slugify(card.title)}`;
 			const wt = join(store.worktreesDir, card.id);
 			try {
@@ -5038,6 +5052,10 @@ export function createTurnLoop(
 						worktree: wt,
 						stage: "merging",
 						state: "queued",
+						holdUntil: null,
+						holdProvider: null,
+						holdWindow: null,
+						holdRole: null,
 					});
 				});
 			} catch (err) {
