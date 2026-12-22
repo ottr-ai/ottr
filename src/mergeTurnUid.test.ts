@@ -299,6 +299,56 @@ identityTest(
 	},
 );
 
+// OTTR-1509: the probe runs omp as the turn uid, and every state database it
+// opens sits behind the daemon-created scratch dir (the home's agent.db link
+// targets scratch/omp-state). This test exercises the real probe — no seam:
+// prepareLocalMerge must hand the state to the uid before it probes, or the
+// probe dies with SQLiteError "unable to open database file" for every merge
+// of a card with its own model. A root host runs the probe as a real second
+// uid and fails this test on the pre-fix ordering; a same-uid host (this dev
+// container) cannot model the daemon's ownership, so its red path never fires
+// there.
+identityTest(
+	"the real merge-home model probe runs on the handed-over state",
+	async () => {
+		const f = fixture();
+		const env: Record<string, string | undefined> = { ...f.options.env };
+		delete env.HOME;
+		// The real probe must stay deterministic: the fixture's ambient broker
+		// env (dead http://ambient.invalid) makes omp retry auth for up to 30s.
+		// The state hand-over under test does not touch broker auth.
+		delete env.OMP_AUTH_BROKER_URL;
+		delete env.OMP_AUTH_BROKER_TOKEN;
+		// omp's merge-home catalog comes from the model registry snapshot, plus
+		// the static catalog of every provider the env configures. The fixture
+		// registry is empty, so a synthetic provider key gives the probe a
+		// catalog to resolve the card's model from, independent of the host's
+		// ambient credentials.
+		env.ZAI_API_KEY = "synthetic-probe-key";
+		setMergeModelProbeForTests(null);
+		let prepared: PreparedLocalMerge | null = null;
+		try {
+			prepared = await prepareLocalMerge(
+				{ ...f.options.localMerge, model: "zai/glm-5.3-flash:max" },
+				project,
+				f.cwd,
+				f.sessionDir,
+				env,
+			);
+			// The hand-over precedes the probe: the uid owns the scratch dir the
+			// state databases sit behind, so the probe's omp opened them.
+			expect(statSync(prepared.scratch).uid).toBe(prepared.ids.uid);
+			expect(statSync(prepared.scratch).gid).toBe(prepared.ids.gid);
+			prepared.release();
+			prepared = null;
+		} finally {
+			setMergeModelProbeForTests(null);
+			prepared?.release();
+			f.cleanup();
+		}
+	},
+);
+
 identityTest(
 	"sequential preparations exclude provider credentials and pin the explicit broker grant",
 	async () => {

@@ -300,6 +300,15 @@ export async function prepareLocalMerge(
 			ids,
 			env,
 		);
+		// OTTR-1509: hand the merge state to the turn uid before the model
+		// preflight. The probe runs omp as the uid, and every state database it
+		// opens sits behind this directory (the home's .omp/agent/agent.db link
+		// targets scratch/omp-state). A daemon-owned scratch hides them from the
+		// uid — SQLiteError "unable to open database file" — so every merge of a
+		// card with its own model failed the probe before the wiring reached the
+		// hand-over. The wiring below still writes the gradle state as the
+		// daemon; the daemon's writes do not depend on the parent's owner.
+		chownSync(scratch, ids.uid, ids.gid);
 		// OTTR-1470: the model preflight runs on the prepared home, before the
 		// slower mirror wiring: a model the merge home cannot resolve fails the
 		// turn here, so the card parks with the model named instead of omp's
@@ -356,7 +365,6 @@ export async function prepareLocalMerge(
 			// directly and never follows the link.
 			gradleHome: mergeGradleHome(join(scratch, "omp-state")),
 		});
-		chownSync(scratch, ids.uid, ids.gid);
 		const livePaths = [scratch, runtimeDir];
 		const refresh = (): void => {
 			for (const path of livePaths) touchRunMarker(path);
