@@ -14,6 +14,11 @@
     "test:mutation": "bun scripts/mutation-preflight.ts && stryker run stryker.store.config.mjs && stryker run stryker.supervisor.config.mjs && stryker run stryker.workers.config.mjs && stryker run stryker.vm.config.mjs && stryker run stryker.git.config.mjs && stryker run stryker.ui.config.mjs && stryker run stryker.integrations.config.mjs && stryker run stryker.insights.config.mjs && stryker run stryker.ops.config.mjs && stryker run stryker.rest.config.mjs && stryker run stryker.release.config.mjs && stryker run stryker.turn.config.mjs && stryker run stryker.worktree.config.mjs && stryker run stryker.update-image.config.mjs",
     "test:mutation:delta": "bun scripts/mutation-preflight.ts && bun scripts/mutation-delta.ts"
   },
+  "overrides": {
+    "cross-spawn": "^7.1.1",
+    "dompurify": "^3.5.0",
+    "ws": "^8.23.0"
+  },
   "dependencies": {
     "mermaid": "12.4.1",
     "react": "^19.3.1",
