@@ -83,7 +83,10 @@ The job env is a fixed allowlist of exactly three variables, never the request e
 - `LANG=C.UTF-8`
 
 The job spec cannot add, remove, or override entries. This is the harness's
-"launch from an empty environment" rule.
+"launch from an empty environment" rule. The job wrapper strips the spawn
+shell's own `PWD` and `OLDPWD` before every exec, so the env the job path
+execs with holds exactly these three; the job's own shells set `PWD` for their
+own subtrees, which the control does not govern.
 
 ## Resource limits
 
@@ -135,7 +138,16 @@ The limit value stays 256; the response's `limits.maxProcesses` reports it.
    through one spawn path. The limits check writes `maxProcesses` to the job
    cgroup's `pids.max`. The job spawn is a root wrapper that first moves its own
    pid into the job cgroup, then drops to `nobody` with `setpriv`, and execs
-   `prlimit` with `RLIMIT_CORE` 0 and `RLIMIT_FSIZE` 1 GiB; no `RLIMIT_NPROC`.
+   `prlimit` with `RLIMIT_CORE` 0, `RLIMIT_FSIZE` 1 GiB, and `RLIMIT_NPROC`
+   unlimited: the kernel boots the guest's init with that limit at
+   `max_threads/2` (kernel/fork.c fork_init, 7942 at 2048 MiB), every job
+   inherits it, and the wrapper runs as root so it raises both bounds back to
+   unlimited — the job carries no `RLIMIT_NPROC` cap of its own, and the pids
+   cgroup stays the only process cap. The wrapper also strips `PWD` and
+   `OLDPWD` (dash exports its own cwd as `PWD` at startup) before every exec,
+   so the env the job path execs with is exactly the allowlist. The root path's
+   inner shell (`unshare -m`) strips again inside the namespace and forwards the
+   job argv through `"$0" "$@"`.
    The move happens before any fork, so no job task is born outside the cgroup.
    `env` is exactly the allowlist, cwd under `/target`, the timeout kills the
    tree. The job spawns detached, so it leads its own process group. It

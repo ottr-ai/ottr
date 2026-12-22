@@ -38,15 +38,16 @@ import {
 
 /**
  * The job path's wrapper argv for `argv`, rebuilt here so the tests pin it without
- * an export (OTTR-1225): a root shell moves its own pid into the job's pids cgroup
- * first, then drops to nobody with setpriv, then execs prlimit with the file
- * rlimits. No RLIMIT_NPROC: that limit counts the shared uid's tasks on the whole
- * host, not the job's.
+ * an export (OTTR-1225): a root shell strips the shell's own PWD, moves its pid
+ * into the job's pids cgroup first, then drops to nobody with setpriv, then execs
+ * prlimit with the file rlimits and NPROC unlimited (the guest kernel boots init
+ * with that limit at max_threads/2 and the job inherits it; the pids cgroup stays
+ * the only process cap).
  */
 const jobWrapper = (argv: string[]): string[] => [
 	"sh",
 	"-c",
-	`echo "$$" > ${VM_VALIDATE.jobCgroup}/cgroup.procs && exec setpriv --reuid=${VM_VALIDATE.jobUser.uid} --regid=${VM_VALIDATE.jobUser.gid} --clear-groups prlimit --core=0 --fsize=${VM_VALIDATE.fileSizeBytes} -- "$0" "$@"`,
+	`unset PWD OLDPWD; echo "$$" > ${VM_VALIDATE.jobCgroup}/cgroup.procs && exec setpriv --reuid=${VM_VALIDATE.jobUser.uid} --regid=${VM_VALIDATE.jobUser.gid} --clear-groups prlimit --core=0 --fsize=${VM_VALIDATE.fileSizeBytes} --nproc=unlimited -- "$0" "$@"`,
 	...argv,
 ];
 
@@ -55,6 +56,7 @@ const hostPrefix = (): string[] => [
 	"prlimit",
 	"--core=0",
 	`--fsize=${VM_VALIDATE.fileSizeBytes}`,
+	"--nproc=unlimited",
 	"--",
 ];
 

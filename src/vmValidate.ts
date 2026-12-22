@@ -300,9 +300,10 @@ interface RunOutcome {
  * prlimit with the file rlimits. The env is the allowlist and the timeout kills
  * the whole tree. Probes and the real job share this path, so the self-check
  * proves the same controls the job runs under. The move precedes every fork, so
- * no job task is born outside the cgroup, and no RLIMIT_NPROC is set: that
- * limit counts the shared uid's tasks on the whole host (OTTR-1225), not the
- * job's.
+ * no job task is born outside the cgroup, and the wrapper raises RLIMIT_NPROC to
+ * unlimited (OTTR-1225): the kernel boots init with that limit at max_threads/2
+ * (kernel/fork.c fork_init; 7942 at 2048 MiB) and the job inherits it, while the
+ * job's process cap stays the pids cgroup's pids.max.
  */
 async function runProcess(
 	argv: string[],
@@ -320,9 +321,17 @@ async function runProcess(
 	// so the job cannot forge the result drive after the fact
 	// (docs/specs/root-only-test-gate.md, the guest-root containment).
 	const cgroup = VM_VALIDATE.jobCgroup;
+	// prlimit runs as root, so it raises both NPROC bounds even over a pre-set
+	// hard limit; core 0 and fsize 1 GiB keep the file limits the mode fixes.
+	const fileLimits = `--core=0 --fsize=${VM_VALIDATE.fileSizeBytes} --nproc=unlimited`;
+	// dash exports its own cwd as PWD at startup, so the wrapper strips it (and
+	// OLDPWD) before every exec: the env the job path execs with is exactly the
+	// allowlist. The root path's inner shell re-adds PWD the same way, so it
+	// strips again inside the unshare namespace. The job's own shells set PWD
+	// for their own subtrees, which the control does not govern.
 	const wrapper = asRoot
-		? `echo "$$" > ${cgroup}/cgroup.procs && exec unshare -m sh -c 'mount --bind ${cgroup} ${cgroup} && mount -o remount,ro,bind ${cgroup} ${cgroup} && exec prlimit --core=0 --fsize=${VM_VALIDATE.fileSizeBytes} -- "$0" "$@"' ottr-root-job`
-		: `echo "$$" > ${cgroup}/cgroup.procs && exec ${drop}prlimit --core=0 --fsize=${VM_VALIDATE.fileSizeBytes} -- "$0" "$@"`;
+		? `unset PWD OLDPWD; echo "$$" > ${cgroup}/cgroup.procs && exec unshare -m sh -c 'unset PWD OLDPWD; mount --bind ${cgroup} ${cgroup} && mount -o remount,ro,bind ${cgroup} ${cgroup} && exec prlimit ${fileLimits} -- "$0" "$@"' "$0" "$@"`
+		: `unset PWD OLDPWD; echo "$$" > ${cgroup}/cgroup.procs && exec ${drop}prlimit ${fileLimits} -- "$0" "$@"`;
 	const proc = deps.spawn(["sh", "-c", wrapper, ...argv], {
 		cwd,
 		env: buildJobEnv(),
