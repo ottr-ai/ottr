@@ -295,15 +295,17 @@ interface RunOutcome {
 /**
  * The one spawn path: a root wrapper moves its own pid into the job's pids
  * cgroup (the process cap is `pids.max` there, docs/specs/microvm-validation-mode.md),
- * drops to the job user with setpriv unless the job asked for the guest's uid 0
- * (the root test gate's own jobs, docs/specs/root-only-test-gate.md), and execs
- * prlimit with the file rlimits. The env is the allowlist and the timeout kills
- * the whole tree. Probes and the real job share this path, so the self-check
- * proves the same controls the job runs under. The move precedes every fork, so
- * no job task is born outside the cgroup, and the wrapper raises RLIMIT_NPROC to
- * unlimited (OTTR-1225): the kernel boots init with that limit at max_threads/2
- * (kernel/fork.c fork_init; 7942 at 2048 MiB) and the job inherits it, while the
- * job's process cap stays the pids cgroup's pids.max.
+ * execs prlimit with the file rlimits while it is still root, and then drops to
+ * the job user with setpriv unless the job asked for the guest's uid 0 (the root
+ * test gate's own jobs, docs/specs/root-only-test-gate.md). The env is the
+ * allowlist and the timeout kills the whole tree. Probes and the real job share
+ * this path, so the self-check proves the same controls the job runs under. The
+ * move precedes every fork, so no job task is born outside the cgroup, and the
+ * wrapper raises RLIMIT_NPROC to unlimited (OTTR-1225): the kernel boots init
+ * with that limit at max_threads/2 (kernel/fork.c fork_init; 7942 at 2048 MiB)
+ * and the job inherits it, while the job's process cap stays the pids cgroup's
+ * pids.max. Only root can raise the hard bound, so prlimit precedes the drop
+ * (OTTR-1513).
  */
 async function runProcess(
 	argv: string[],
@@ -321,8 +323,9 @@ async function runProcess(
 	// so the job cannot forge the result drive after the fact
 	// (docs/specs/root-only-test-gate.md, the guest-root containment).
 	const cgroup = VM_VALIDATE.jobCgroup;
-	// prlimit runs as root, so it raises both NPROC bounds even over a pre-set
-	// hard limit; core 0 and fsize 1 GiB keep the file limits the mode fixes.
+	// prlimit runs as root on both branches (before the setpriv drop), so it
+	// raises both NPROC bounds even over a pre-set hard limit; core 0 and fsize
+	// 1 GiB keep the file limits the mode fixes.
 	const fileLimits = `--core=0 --fsize=${VM_VALIDATE.fileSizeBytes} --nproc=unlimited`;
 	// dash exports its own cwd as PWD at startup, so the wrapper strips it (and
 	// OLDPWD) before every exec: the env the job path execs with is exactly the
@@ -331,7 +334,7 @@ async function runProcess(
 	// for their own subtrees, which the control does not govern.
 	const wrapper = asRoot
 		? `unset PWD OLDPWD; echo "$$" > ${cgroup}/cgroup.procs && exec unshare -m sh -c 'unset PWD OLDPWD; mount --bind ${cgroup} ${cgroup} && mount -o remount,ro,bind ${cgroup} ${cgroup} && exec prlimit ${fileLimits} -- "$0" "$@"' "$0" "$@"`
-		: `unset PWD OLDPWD; echo "$$" > ${cgroup}/cgroup.procs && exec ${drop}prlimit ${fileLimits} -- "$0" "$@"`;
+		: `unset PWD OLDPWD; echo "$$" > ${cgroup}/cgroup.procs && exec prlimit ${fileLimits} -- ${drop}"$0" "$@"`;
 	const proc = deps.spawn(["sh", "-c", wrapper, ...argv], {
 		cwd,
 		env: buildJobEnv(),

@@ -39,15 +39,16 @@ import {
 /**
  * The job path's wrapper argv for `argv`, rebuilt here so the tests pin it without
  * an export (OTTR-1225): a root shell strips the shell's own PWD, moves its pid
- * into the job's pids cgroup first, then drops to nobody with setpriv, then execs
- * prlimit with the file rlimits and NPROC unlimited (the guest kernel boots init
- * with that limit at max_threads/2 and the job inherits it; the pids cgroup stays
- * the only process cap).
+ * into the job's pids cgroup first, then execs prlimit as root with the file
+ * rlimits and NPROC unlimited (the guest kernel boots init with that limit at
+ * max_threads/2 and the job inherits it; the pids cgroup stays the only process
+ * cap), and only then drops to nobody with setpriv, because only root can raise
+ * the NPROC hard bound (OTTR-1513).
  */
 const jobWrapper = (argv: string[]): string[] => [
 	"sh",
 	"-c",
-	`unset PWD OLDPWD; echo "$$" > ${VM_VALIDATE.jobCgroup}/cgroup.procs && exec setpriv --reuid=${VM_VALIDATE.jobUser.uid} --regid=${VM_VALIDATE.jobUser.gid} --clear-groups prlimit --core=0 --fsize=${VM_VALIDATE.fileSizeBytes} --nproc=unlimited -- "$0" "$@"`,
+	`unset PWD OLDPWD; echo "$$" > ${VM_VALIDATE.jobCgroup}/cgroup.procs && exec prlimit --core=0 --fsize=${VM_VALIDATE.fileSizeBytes} --nproc=unlimited -- setpriv --reuid=${VM_VALIDATE.jobUser.uid} --regid=${VM_VALIDATE.jobUser.gid} --clear-groups "$0" "$@"`,
 	...argv,
 ];
 
@@ -648,13 +649,13 @@ describe("parseLimitsReadback", () => {
  * own text, so a wrapper change that moves a piece fails the strip loudly
  * instead of testing a phantom script.
  */
-const hostWrapper = (script: string): string => {
+const hostWrapper = (script: string, keepDrop = false): string => {
 	const cgroupEcho = `echo "$$" > ${VM_VALIDATE.jobCgroup}/cgroup.procs && `;
 	if (!script.includes(cgroupEcho))
 		throw new Error(`the wrapper lost its cgroup move: ${script}`);
 	let out = script.replace(cgroupEcho, "");
 	const drop = `setpriv --reuid=${VM_VALIDATE.jobUser.uid} --regid=${VM_VALIDATE.jobUser.gid} --clear-groups `;
-	if (out.includes(drop)) out = out.replace(drop, "");
+	if (!keepDrop && out.includes(drop)) out = out.replace(drop, "");
 	if (out.includes("unshare -m ")) {
 		for (const piece of [
 			"unshare -m ",
@@ -674,11 +675,16 @@ const hostWrapper = (script: string): string => {
  * prepended to the spawn argv. The cwd is /tmp, the guest's PROBE_CWD: the
  * spec's /target does not exist on the test host. */
 const hostFormSpawn =
-	(prefix: string[] = []): JobSpawn =>
+	(prefix: string[] = [], keepDrop = false): JobSpawn =>
 	(argv, opts) => {
 		const script = argv[2] ?? "";
 		const proc = Bun.spawn(
-			[...prefix, ...argv.slice(0, 2), hostWrapper(script), ...argv.slice(3)],
+			[
+				...prefix,
+				...argv.slice(0, 2),
+				hostWrapper(script, keepDrop),
+				...argv.slice(3),
+			],
 			{
 				cwd: "/tmp",
 				env: opts.env,
@@ -757,6 +763,41 @@ describe("the job wrapper", () => {
 		expect(readback.nprocLimit).toBeNull();
 		expect(readback.cpus).not.toBeNull();
 		expect(readback.memKb).not.toBeNull();
+	});
+
+	test("the non-root wrapper raises NPROC as root before it drops to nobody", async () => {
+		// OTTR-1513: the guest's init carries a hard NPROC of 7942, and a prlimit
+		// that runs after the setpriv drop cannot raise a hard bound as nobody, so
+		// every non-root job (the env and limits probes included) failed to start.
+		const probe = ["sh", "-c", 'id -u; grep "Max processes" /proc/self/limits'];
+		if (process.getuid?.() !== 0) {
+			// Without root, setpriv cannot run here: prove the order statically on
+			// the script the code itself spawns.
+			const { deps: staticDeps, spawns } = makeDeps();
+			await runJob(jobSpec({ argv: probe }), staticDeps);
+			const script = spawns[0]!.argv[2]!;
+			const limits = script.indexOf("prlimit ");
+			const setpriv = script.indexOf("setpriv ");
+			expect(limits).toBeGreaterThan(-1);
+			expect(setpriv).toBeGreaterThan(limits);
+			return;
+		}
+		const scripts: string[] = [];
+		const realSpawn = hostFormSpawn(["prlimit", "--nproc=7942:7942"], true);
+		const { deps } = makeDeps({
+			spawnImpl: (argv, opts) => {
+				scripts.push(argv[2] ?? "");
+				return realSpawn(argv, opts);
+			},
+			overrides: { timeoutSec: 5 },
+		});
+		const run = await runJob(jobSpec({ argv: probe }), deps);
+		expect(scripts[0]).toContain("setpriv ");
+		expect(run.stderrTail).toBe("");
+		expect(run.exitCode).toBe(0);
+		const [uid, limitsRow] = run.stdoutTail.trim().split("\n");
+		expect(uid).toBe(String(VM_VALIDATE.jobUser.uid));
+		expect(limitsRow).toMatch(/^Max processes\s+unlimited\s+unlimited\s/);
 	});
 
 	test("the root wrapper forwards the job argv and execs with the allowlist env", async () => {

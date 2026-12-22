@@ -137,12 +137,13 @@ The limit value stays 256; the response's `limits.maxProcesses` reports it.
 4. The agent reads `/job/job.json`, runs the self-check (below), then the job
    through one spawn path. The limits check writes `maxProcesses` to the job
    cgroup's `pids.max`. The job spawn is a root wrapper that first moves its own
-   pid into the job cgroup, then drops to `nobody` with `setpriv`, and execs
-   `prlimit` with `RLIMIT_CORE` 0, `RLIMIT_FSIZE` 1 GiB, and `RLIMIT_NPROC`
-   unlimited: the kernel boots the guest's init with that limit at
+   pid into the job cgroup, then execs `prlimit` with `RLIMIT_CORE` 0,
+   `RLIMIT_FSIZE` 1 GiB, and `RLIMIT_NPROC` unlimited, and only then drops to
+   `nobody` with `setpriv`: the kernel boots the guest's init with that limit at
    `max_threads/2` (kernel/fork.c fork_init, 7942 at 2048 MiB), every job
-   inherits it, and the wrapper runs as root so it raises both bounds back to
-   unlimited — the job carries no `RLIMIT_NPROC` cap of its own, and the pids
+   inherits it, and only root can raise the hard bound, so `prlimit` runs before
+   the drop (OTTR-1513) and raises both bounds back to unlimited — the job
+   carries no `RLIMIT_NPROC` cap of its own, and the pids
    cgroup stays the only process cap. The wrapper also strips `PWD` and
    `OLDPWD` (dash exports its own cwd as `PWD` at startup) before every exec,
    so the env the job path execs with is exactly the allowlist. The root path's
