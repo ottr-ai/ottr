@@ -223,18 +223,50 @@ describe("copyBackMutationCache", () => {
 		]);
 	});
 
-	test("refuses an oversized file before reading it", async () => {
+	test("copies back and seeds a turn-sized cache above the old 50 MiB cap (OTTR-1527)", async () => {
+		// The turn config's measured cache size on main 644ef3743.
+		const TURN_BYTES = 73_532_356;
+		expect(TURN_BYTES).toBeGreaterThan(50 * 1024 * 1024);
+		const f = fixture("old verdicts");
+		mkdirSync(join(f.wt, MUTATION_CACHE_REPORTS_DIR), { recursive: true });
+		writeFileSync(inReports(f), "run verdicts");
+		truncateSync(inReports(f), TURN_BYTES);
+		const r = await copyBackMutationCache({
+			cacheDir: f.cacheDir,
+			worktreePath: f.wt,
+		});
+		expect(r).toEqual({ copied: [NAME], refused: [] });
+		expect(statSync(saved(f)).size).toBe(TURN_BYTES);
+		const next = join(dir("wt2"), "wt");
+		mkdirSync(next, { recursive: true });
+		const seeded = await seedMutationCache({
+			cacheDir: f.cacheDir,
+			worktreePath: next,
+		});
+		expect(seeded.seeded).toEqual([NAME]);
+		expect(statSync(join(next, MUTATION_CACHE_REPORTS_DIR, NAME)).size).toBe(
+			TURN_BYTES,
+		);
+	});
+
+	test("refuses an oversized file before reading it and names it with its size", async () => {
 		const f = fixture("old verdicts");
 		mkdirSync(join(f.wt, MUTATION_CACHE_REPORTS_DIR), { recursive: true });
 		const big = inReports(f);
 		writeFileSync(big, "start");
 		truncateSync(big, MUTATION_CACHE_MAX_BYTES + 1);
+		const lines: string[] = [];
 		const r = await copyBackMutationCache({
 			cacheDir: f.cacheDir,
 			worktreePath: f.wt,
+			log: (line) => {
+				lines.push(line);
+			},
 		});
 		expect(r.copied).toEqual([]);
-		expect(r.refused[0]!.reason).toContain("larger than");
+		expect(lines).toEqual([
+			`! mutation cache: refused ${NAME}: ${MUTATION_CACHE_MAX_BYTES + 1} bytes, larger than ${MUTATION_CACHE_MAX_BYTES} bytes`,
+		]);
 		expect(readFileSync(saved(f), "utf8")).toBe("old verdicts");
 	});
 
@@ -287,8 +319,8 @@ describe("copyBackMutationCache", () => {
 	});
 });
 
-test("the cap matches the OTTR-1444 gate assumption", () => {
-	expect(MUTATION_CACHE_MAX_BYTES).toBe(50 * 1024 * 1024);
+test("the cap matches the OTTR-1527 measured bound", () => {
+	expect(MUTATION_CACHE_MAX_BYTES).toBe(128 * 1024 * 1024);
 });
 
 describe("seedMutationCache from the git snapshot", () => {

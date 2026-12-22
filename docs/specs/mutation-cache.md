@@ -53,8 +53,12 @@ A review run reuses the verdicts of the last review run on the same project.
    dir itself is listed through the anchored walk, so a planted symlink there
    refuses the listing with one bounded log line instead of naming what it
    points at), only direct children of `reports/`, only names that match
-   `stryker-incremental*.json`, and only files of at most 50 MiB. A refused
-   file is logged with its reason and is not copied.
+   `stryker-incremental*.json`, and only files of at most 128 MiB
+   (`MUTATION_CACHE_MAX_BYTES`, see "Cache size cap" below). A refused file
+   is not copied. The card log names it with its reason, and a file over
+   the cap also with its size: `! mutation cache: refused <name>: <size>
+   bytes, larger than <cap> bytes`. The seed names an oversized saved file
+   the same way.
 5. The seed adds `/reports/stryker-incremental-*.json` to the repo's
    `.git/info/exclude` (`ensureGitExclude`, the code-scan alerts file's
    mechanism) when the cache folder held files to transfer. An empty folder
@@ -122,7 +126,9 @@ plus a git snapshot after each full review.
    (regular file, name `stryker-incremental*.json`). A file larger than
    10 MiB (`MUTATION_CACHE_SNAPSHOT_MAX_BYTES`, gate assumption) is refused:
    the card log names it with its size, and the other files still go in. The
-   card log records the size of each committed file.
+   card log records the size of each committed file. The turn config's cache
+   (about 70 MB) is over this cap, so the snapshot never holds it: a lost
+   board cache starts the turn config cold.
 4. Path: `.mutation-cache/<name>` in the repo root
    (`MUTATION_CACHE_SNAPSHOT_DIR`).
 5. Commit path: the server's own commit path (gate assumption), the same as
@@ -183,6 +189,32 @@ finds the line `seeded from the git snapshot` in the card log.
   checkout's `git status` clean, makes no commit for an unchanged tree, and
   refuses a main checkout that is not on the target.
 - A file over the cap is refused and the others commit.
+
+## Cache size cap (OTTR-1527)
+
+The baseline run of `stryker.turn.config.mjs` on main 644ef3743 (13,534
+mutants) wrote `reports/stryker-incremental-turn.json` at 73,532,356 bytes.
+The old 50 MiB cap (OTTR-1444) refused it, so no review updated the turn
+cache. The other caches measured 29 MB (git), 27 MB (integrations), 6.3 MB
+(update-image), and 3 MB (release).
+
+Choice: raise the seed and copy-back cap to 128 MiB. Keep the 10 MiB
+snapshot cap. 128 MiB gives about 1.8 times the measured turn cache. The
+server holds one file in memory during a copy, so the cap also bounds that
+memory.
+
+Alternatives considered:
+
+- Split the turn area. Rejected: `src/turn.ts` alone holds the 13,534
+  mutants. A split must cut one file into line ranges, and the exactly-once
+  check in `scripts/stryker-areas.ts` counts whole files.
+- Store the cache compressed. Rejected: Stryker reads plain JSON, so the
+  seed and the copy-back must decompress and compress each file. That adds
+  code for a size that the raised cap already accepts.
+
+Risk: when `src/turn.ts` grows past about 128 MiB of cache, the copy-back
+refuses the file again. The card log line names the file and its size, so
+the operator sees the refusal and can raise the cap.
 
 ## Non-goals
 

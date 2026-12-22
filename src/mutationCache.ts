@@ -38,8 +38,14 @@ export const MUTATION_CACHE_REPORTS_DIR = "reports";
 /** Repo-relative exclude pattern that hides the cache files from git status. */
 export const MUTATION_CACHE_EXCLUDE = "reports/stryker-incremental-*.json";
 
-/** The copy-back's size cap for one cache file (OTTR-1444 gate assumption). */
-export const MUTATION_CACHE_MAX_BYTES = 50 * 1024 * 1024;
+/** The seed's and copy-back's size cap for one cache file. OTTR-1527 raised it from
+ * 50 MiB: the turn config's cache measured 73,532,356 bytes (13,534 mutants, main
+ * 644ef3743), and 128 MiB leaves about 1.8x headroom for src/turn.ts to grow. */
+export const MUTATION_CACHE_MAX_BYTES = 128 * 1024 * 1024;
+
+/** The refusal reason for a cache file over the cap: names its size. */
+const tooLarge = (size: number): string =>
+	`${size} bytes, larger than ${MUTATION_CACHE_MAX_BYTES} bytes`;
 
 /** The repo-relative dir that holds the git snapshot of the board caches. */
 export const MUTATION_CACHE_SNAPSHOT_DIR = ".mutation-cache";
@@ -148,8 +154,7 @@ function seedOneFromSnapshot(
 ): "seeded" | "skipped" | "gone" {
 	const st = statBelow(anchor, src);
 	if (st === null) return "gone";
-	if (st.size > MUTATION_CACHE_MAX_BYTES)
-		throw new Error(`larger than ${MUTATION_CACHE_MAX_BYTES} bytes`);
+	if (st.size > MUTATION_CACHE_MAX_BYTES) throw new Error(tooLarge(st.size));
 	// Any worktree copy wins, whatever its mtime: a snapshot checkout's mtime means nothing.
 	if (statBelow(anchor, dst) !== null) return "skipped";
 	const bytes = readBelow(anchor, src, MUTATION_CACHE_MAX_BYTES);
@@ -231,7 +236,7 @@ export async function seedMutationCache(
 		const st = lstatSync(src);
 		if (st.size > MUTATION_CACHE_MAX_BYTES) {
 			await o.log?.(
-				`! mutation cache seed: skipped ${name}: larger than ${MUTATION_CACHE_MAX_BYTES} bytes`,
+				`! mutation cache seed: skipped ${name}: ${tooLarge(st.size)}`,
 			);
 			continue;
 		}
@@ -310,7 +315,7 @@ async function copyOne(
 		return false;
 	}
 	if (size > MUTATION_CACHE_MAX_BYTES) {
-		decline(`larger than ${MUTATION_CACHE_MAX_BYTES} bytes`);
+		decline(tooLarge(size));
 		return false;
 	}
 	const dst = join(o.cacheDir, name);
