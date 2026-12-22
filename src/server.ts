@@ -1596,6 +1596,9 @@ every(() => loop.validationSweep(), 60_000);
 // provision path as Settings → Alate → Provision; a failed attempt waits an hour.
 every(() => app.alateProvisionTick(), 5 * 60_000);
 
+// OTTR-1523: a model roles save during an alate provision waits; import it and provision once when that provision ends.
+every(() => app.rolesImportTick(), 15_000);
+
 // Idle auto-start (docs/specs/mutation-delta.md §7): with the setting on, a board quiet for
 // two hours files the first due project's architecture-review card by itself.
 every(() => app.idleReviewTick(), 5 * 60_000);

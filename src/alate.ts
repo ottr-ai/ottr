@@ -553,6 +553,51 @@ export async function configBlobAt(
 		body: { bytes: new Uint8Array(Buffer.from(at.body.content, "base64")) },
 	};
 }
+/** The data repo's write branch: Alate's ref, else the repo's default branch. */
+export async function resolveDataBranch(
+	gh: GhFn,
+	repo: { name: string; ref: string },
+): Promise<AlateOut<{ branch: string }>> {
+	let branch = repo.ref;
+	if (branch === "") {
+		const info = await ghApi(gh, [`repos/${repo.name}`]);
+		if (!info.ok) return info;
+		branch =
+			typeof info.body.default_branch === "string"
+				? info.body.default_branch
+				: "";
+	}
+	if (!BRANCH.test(branch))
+		return {
+			ok: false,
+			status: 502,
+			error: `invalid data repo branch: ${branch.slice(0, 100)}`,
+		};
+	return { ok: true, body: { branch } };
+}
+/** The data repo's branch head commit and its config.yml bytes, read from GitHub (null
+ *  bytes: no config.yml at the head). The save reads it while alate refuses an import. */
+export async function readBranchHead(
+	gh: GhFn,
+	repo: { name: string; ref: string },
+): Promise<AlateOut<{ sha: string; bytes: Uint8Array | null }>> {
+	const b = await resolveDataBranch(gh, repo);
+	if (!b.ok) return b;
+	const headRef = await ghApi(gh, [
+		`repos/${repo.name}/git/ref/heads/${b.body.branch}`,
+	]);
+	if (!headRef.ok) return headRef;
+	const sha = (headRef.body.object as { sha?: unknown } | undefined)?.sha;
+	if (typeof sha !== "string" || !SHA.test(sha))
+		return {
+			ok: false,
+			status: 502,
+			error: "GitHub returned an invalid response",
+		};
+	const at = await configBlobAt(gh, repo, sha);
+	if (!at.ok) return at;
+	return { ok: true, body: { sha, bytes: at.body.bytes } };
+}
 /** Commits config.yml with `base` as its parent and moves the branch only as a fast-forward
  *  (`force: false`): a branch that moved since `base` gives 409, never a force push.
  *  `expectBranch` pins the write branch: after the branch resolves (Alate's ref, else the
@@ -570,21 +615,9 @@ export async function commitConfigYml(
 		status: 502,
 		error: "GitHub returned an invalid response",
 	} as const;
-	let branch = repo.ref;
-	if (branch === "") {
-		const info = await ghApi(gh, [`repos/${repo.name}`]);
-		if (!info.ok) return info;
-		branch =
-			typeof info.body.default_branch === "string"
-				? info.body.default_branch
-				: "";
-	}
-	if (!BRANCH.test(branch))
-		return {
-			ok: false,
-			status: 502,
-			error: `invalid data repo branch: ${branch.slice(0, 100)}`,
-		};
+	const resolved = await resolveDataBranch(gh, repo);
+	if (!resolved.ok) return resolved;
+	const { branch } = resolved.body;
 	if (expectBranch !== undefined && branch !== expectBranch)
 		return {
 			ok: false,

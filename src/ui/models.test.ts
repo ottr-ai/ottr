@@ -14,6 +14,7 @@ import {
 	modelMatches,
 	modelRows,
 	ownField,
+	pendingCommit,
 	resetCatalogCache,
 	reviewModel,
 	rolesDirty,
@@ -193,6 +194,7 @@ test("classifyRolesSave: saved needs commit, hash, roles and seed", () => {
 		kind: "saved",
 		...body,
 		fallbacks: {},
+		pending: false,
 	});
 	const { seed: _, ...noSeed } = body;
 	expect(classifyRolesSave(true, 200, noSeed)).toEqual({
@@ -201,6 +203,39 @@ test("classifyRolesSave: saved needs commit, hash, roles and seed", () => {
 		fields: {},
 		fallbackFields: {},
 	});
+});
+
+test("classifyRolesSave: only a literal true pending marks a waiting save", () => {
+	const body = { commit: "c1", base: "c1", hash: "h1", roles: {}, seed };
+	const pendingOf = (pending: unknown) => {
+		const r = classifyRolesSave(true, 200, { ...body, pending });
+		expect(r.kind).toBe("saved");
+		return r.kind === "saved" && r.pending;
+	};
+	expect(pendingOf(true)).toBe(true);
+	for (const v of [false, "true", 1, null, undefined, {}])
+		expect(pendingOf(v)).toBe(false);
+	// An inherited "pending" is not the answer's own field.
+	const inherited = Object.assign(Object.create({ pending: true }), body);
+	const r = classifyRolesSave(true, 200, inherited);
+	expect(r.kind === "saved" && r.pending).toBe(false);
+	expect(r.kind).toBe("saved");
+});
+
+test("pendingCommit reads only a non-empty own string commit", () => {
+	expect(pendingCommit({ pendingImport: { commit: "c1" } })).toBe("c1");
+	for (const body of [
+		{},
+		null,
+		"x",
+		{ pendingImport: null },
+		{ pendingImport: { commit: "" } },
+		{ pendingImport: { commit: 7 } },
+		{ pendingImport: "c1" },
+		{ pendingImport: ["c1"] },
+		Object.create({ pendingImport: { commit: "c1" } }),
+	])
+		expect(pendingCommit(body)).toBeNull();
 });
 
 test("classifyRolesSave: saved and conflict keep only string-list chains", () => {

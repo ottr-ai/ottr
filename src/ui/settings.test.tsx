@@ -6299,10 +6299,10 @@ describe("ModelRolesSection unlisted chains", () => {
 });
 
 describe("ModelRolesSection save source", () => {
-	/** The picker fixture's GET with alate's data-source fields merged in, and an
-	 *  optional POST /api/model-roles answer. */
+	/** The picker fixture's GET with alate's data-source fields (and any other GET field,
+	 *  read at each call) merged in, and an optional POST /api/model-roles answer. */
 	const sourceFetch = (
-		source: { repo: unknown; path: unknown; ro: unknown },
+		source: { repo: unknown; path: unknown; ro: unknown; [k: string]: unknown },
 		post?: () => Response,
 	): typeof fetch => {
 		const read = rolesFetch({ plan: "zai/glm-5.3-flash" });
@@ -6351,13 +6351,14 @@ describe("ModelRolesSection save source", () => {
 	};
 
 	/** The POST /api/model-roles save answer: the shared roles shape with this
-	 *  save's commit, base and seed. */
+	 *  save's commit, base, seed and pending flag. */
 	const saveAnswer =
 		(opts: {
 			NEW: string;
 			base: string | null;
 			repo: unknown;
 			seed?: Record<string, unknown>;
+			pending?: boolean;
 		}): (() => Response) =>
 		() =>
 			new Response(
@@ -6374,6 +6375,7 @@ describe("ModelRolesSection save source", () => {
 						fallbacks: null,
 						expiresAt: null,
 					},
+					pending: opts.pending ?? false,
 				}),
 				{ status: 200, headers: { "Content-Type": "application/json" } },
 			);
@@ -6539,6 +6541,157 @@ describe("ModelRolesSection save source", () => {
 			expect(container.textContent).not.toContain("hourly deploy");
 		} finally {
 			await unmount();
+		}
+	});
+
+	const repo = { name: "o/data", ref: "main" };
+	const pendingLine = (sha: string): string =>
+		`Saved as ${sha.slice(0, 7)}. A provision is running; the new roles apply when it ends.`;
+	const pendingNotice = (container: HTMLDivElement): string | null =>
+		container.querySelector('.role-steps[role="status"]')?.textContent ?? null;
+	/** Wraps `inner` and counts the POST /api/alate/provision calls the section sends. */
+	const countProvisions = (
+		inner: typeof fetch,
+	): { fetchMock: typeof fetch; provisions: () => number } => {
+		let calls = 0;
+		const fetchMock = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			if (String(input).endsWith("/api/alate/provision")) calls++;
+			return inner(input, init);
+		}) as typeof fetch;
+		return { fetchMock, provisions: () => calls };
+	};
+	/** Lets chained requests land without real timers, so fake timers stay in control. */
+	const flush = async (): Promise<void> => {
+		for (let i = 0; i < 5; i++) await act(async () => {});
+	};
+
+	test("a save during a running provision shows the wait and sends no provision", async () => {
+		resetCatalogCache();
+		const NEW = "e".repeat(40);
+		const { fetchMock, provisions } = countProvisions(
+			sourceFetch(
+				{ repo, path: null, ro: null },
+				saveAnswer({ NEW, base: NEW, repo, pending: true }),
+			),
+		);
+		const { container, unmount } = await mountRoles(fetchMock);
+		try {
+			await act(async () => {});
+			await armDirty(container);
+			await saveRoles(container);
+			// Alate refused the import: the board provisions once the running one ends,
+			// so the section neither provisions nor shows the steps yet.
+			expect(pendingNotice(container)).toBe(pendingLine(NEW));
+			expect(provisions()).toBe(0);
+			expect(container.textContent).not.toContain("Provisioning the workers");
+			expect(container.textContent).not.toContain("Committed");
+		} finally {
+			await unmount();
+		}
+	});
+
+	test("a load with a waiting save shows the wait", async () => {
+		resetCatalogCache();
+		const OLD = "a1b2c3d".repeat(6);
+		const { container, unmount } = await mountRoles(
+			sourceFetch({
+				repo,
+				path: null,
+				ro: null,
+				pendingImport: { commit: OLD },
+			}),
+		);
+		try {
+			await act(async () => {});
+			expect(pendingNotice(container)).toBe(pendingLine(OLD));
+		} finally {
+			await unmount();
+		}
+	});
+
+	test("the wait gives way to the save steps once the board imported", async () => {
+		resetCatalogCache();
+		jest.useFakeTimers();
+		const NEW = "f".repeat(40);
+		const source: Parameters<typeof sourceFetch>[0] = {
+			repo,
+			path: null,
+			ro: null,
+			pendingImport: null,
+		};
+		const { fetchMock, provisions } = countProvisions(
+			sourceFetch(source, saveAnswer({ NEW, base: NEW, repo, pending: true })),
+		);
+		const { container, unmount } = await mountRoles(fetchMock);
+		try {
+			await flush();
+			await armDirty(container);
+			await act(async () => {
+				onClickOf(saveButton(container))({});
+			});
+			await flush();
+			expect(pendingNotice(container)).toBe(pendingLine(NEW));
+
+			// The board still waits: the 10 s read keeps the line.
+			source.pendingImport = { commit: NEW };
+			await act(async () => {
+				jest.advanceTimersByTime(10_000);
+			});
+			await flush();
+			expect(pendingNotice(container)).toBe(pendingLine(NEW));
+
+			// The board imported and provisioned: the line goes, and the steps show the
+			// commit and the board's provision. The section itself never provisioned.
+			source.pendingImport = null;
+			await act(async () => {
+				jest.advanceTimersByTime(10_000);
+			});
+			await flush();
+			expect(pendingNotice(container)).toBeNull();
+			expect(container.textContent).not.toContain("A provision is running");
+			expect(container.textContent).toContain(
+				`Committed ${NEW.slice(0, 7)} to the data repo.`,
+			);
+			expect(container.textContent).toContain(
+				"The board started a provision after the running one ended.",
+			);
+			expect(provisions()).toBe(0);
+		} finally {
+			await unmount();
+			jest.useRealTimers();
+		}
+	});
+
+	test("a loaded wait takes the imported roles once the board imported", async () => {
+		resetCatalogCache();
+		jest.useFakeTimers();
+		const OLD = "d".repeat(40);
+		const source: Parameters<typeof sourceFetch>[0] = {
+			repo,
+			path: null,
+			ro: null,
+			pendingImport: { commit: OLD },
+		};
+		const { container, unmount } = await mountRoles(sourceFetch(source));
+		try {
+			await flush();
+			expect(pendingNotice(container)).toBe(pendingLine(OLD));
+			expect(container.textContent).not.toContain("triagezz");
+
+			// The import ran: the GET now holds the saved file, here a new chain.
+			source.pendingImport = null;
+			source.fallbacks = { triagezz: ["openai/gpt-5"] };
+			await act(async () => {
+				jest.advanceTimersByTime(10_000);
+			});
+			await flush();
+			expect(pendingNotice(container)).toBeNull();
+			expect(container.textContent).toContain("triagezz");
+			// No save ran on this page, so no steps show.
+			expect(container.textContent).not.toContain("Committed");
+		} finally {
+			await unmount();
+			jest.useRealTimers();
 		}
 	});
 });

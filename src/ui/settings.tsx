@@ -86,6 +86,7 @@ import {
 	missingCheckRoles,
 	modelMatches,
 	ownField,
+	pendingCommit,
 	type RolesState,
 	rolesDirty,
 	roleVendors,
@@ -5877,10 +5878,12 @@ export function ProvisionResults({ results }: { results: ProvisionResult[] }) {
 	);
 }
 
-/** The provision after a commit: running, still running on Alate (202), or its result. */
+/** The provision after a commit: running, still running on Alate (202), started by the
+    board after a save that waited for a running provision, or its result. */
 type ProvisionStep =
 	| { state: "running" }
 	| { state: "still" }
+	| { state: "board" }
 	| {
 			state: "done";
 			ok: boolean;
@@ -6400,6 +6403,14 @@ function ProvisionLine({
 				its result.
 			</>
 		);
+	if (prov.state === "board")
+		return (
+			<>
+				<Mark kind="done" />
+				The board started a provision after the running one ended. The Alate
+				section shows its result.
+			</>
+		);
 	if (prov.ok && failed.length === 0)
 		return (
 			<>
@@ -6890,8 +6901,10 @@ function ModelRolesContent({
 }
 
 /** The save steps once a save committed: the commit line, the provision line, and the
- *  seed line; then the failed scripts' logs. */
+ *  seed line; then the failed scripts' logs. While a saved commit waits for alate's
+ *  running provision to end, one pending line stands in for the steps. */
 function ModelRolesTail({
+	pending,
 	commit,
 	prov,
 	provSince,
@@ -6899,6 +6912,7 @@ function ModelRolesTail({
 	step,
 	seed,
 }: {
+	pending: string | null;
 	commit: string | null;
 	prov: ProvisionStep | null;
 	provSince: number | null;
@@ -6909,7 +6923,16 @@ function ModelRolesTail({
 	return (
 		<>
 			<div aria-live="polite">
-				{commit !== null && (
+				{pending !== null && (
+					<div className="hint role-steps" role="status">
+						<span>
+							<Mark kind="queued" />
+							Saved as <code>{shortSha(pending)}</code>. A provision is running;
+							the new roles apply when it ends.
+						</span>
+					</div>
+				)}
+				{pending === null && commit !== null && (
 					<ol className="hint role-steps">
 						<li>
 							<Mark kind="done" />
@@ -6971,7 +6994,12 @@ export function ModelRolesSection() {
 		[],
 	);
 	const applyLoaded = useCallback((s: RolesState): void => {
-		setState(s);
+		// The body is untrusted JSON: an absent or malformed pendingImport means no save waits.
+		const waitCommit = pendingCommit(s);
+		setState({
+			...s,
+			pendingImport: waitCommit === null ? null : { commit: waitCommit },
+		});
 		// A folder the board saw refuse a save locks the section before
 		// any edit; `?? null` keeps stale payloads from arming `ro`.
 		setRo(s.ro ?? null);
@@ -7027,7 +7055,10 @@ export function ModelRolesSection() {
 		seed === null || saved === null
 			? null
 			: seedStep(seed, saved.seedAtSave, saved.after, saved.afterFallbacks);
-	const seedWaits = commit !== null && step === "wait";
+	// A saved commit that waits for alate's running provision to end; the board imports
+	// and provisions it then.
+	const pending = state?.pendingImport?.commit ?? null;
+	const seedWaits = commit !== null && step === "wait" && pending === null;
 	// The board seed (every 5 minutes) installs the save on the board copy: read the seed state each minute until it holds the save.
 	useEffect(() => {
 		if (!seedWaits) return;
@@ -7056,6 +7087,40 @@ export function ModelRolesSection() {
 				chains,
 				state.fallbacks,
 			));
+	// While a save waits, read the board's pending entry every 10 s. Until the import runs,
+	// the GET holds alate's old snapshot, so only the pending entry and the seed are taken.
+	// A page that loaded the wait (no save here) takes the imported roles when the wait
+	// ends, unless the user edited the rows meanwhile.
+	const dirtyRef = useRef(dirty);
+	dirtyRef.current = dirty;
+	const waiting = pending !== null;
+	const savedHere = commit !== null;
+	useEffect(() => {
+		if (!waiting) return;
+		const t = setInterval(() => {
+			// A failed read keeps the wait; the next tick reads again.
+			load().then(
+				(s) => {
+					const next = pendingCommit(s);
+					if (next === null && !savedHere && !dirtyRef.current) {
+						applyLoaded(s);
+						return;
+					}
+					setState(
+						(old) =>
+							old && {
+								...old,
+								seed: s.seed,
+								pendingImport: next === null ? null : { commit: next },
+							},
+					);
+					if (next === null && savedHere) setProv({ state: "board" });
+				},
+				() => {},
+			);
+		}, 10_000);
+		return () => clearInterval(t);
+	}, [waiting, savedHere, load, applyLoaded]);
 	// The vendors in use with no cross-vendor check role: their checks fall back
 	// to the default model, which is often the model they check.
 	const missing = missingCheckRoles(Object.fromEntries(rows));
@@ -7167,8 +7232,19 @@ export function ModelRolesSection() {
 			}
 			if (r.kind === "saved") {
 				const { commit: sha, base, hash, roles, fallbacks, seed } = r;
+				// A save that imported supersedes an older wait: its import holds the newest roles.
+				const pendingImport = r.pending ? { commit: sha } : null;
 				setState(
-					(old) => old && { ...old, base, hash, roles, fallbacks, seed },
+					(old) =>
+						old && {
+							...old,
+							base,
+							hash,
+							roles,
+							fallbacks,
+							seed,
+							pendingImport,
+						},
 				);
 				setRows(Object.entries(roles));
 				setChains(rowChains(Object.keys(fallbacks), fallbacks));
@@ -7178,6 +7254,9 @@ export function ModelRolesSection() {
 					afterFallbacks: fallbacks,
 				});
 				setCommit(sha);
+				// Alate refused the import because a provision runs: the board imports and
+				// provisions once it ends, so a provision call now would be refused too.
+				if (r.pending) return true;
 				// The commit stands even when the provision fails; the steps list says so.
 				await provision();
 				return true;
@@ -7246,6 +7325,7 @@ export function ModelRolesSection() {
 				</p>
 			)}
 			<ModelRolesTail
+				pending={pending}
 				commit={commit}
 				prov={prov}
 				provSince={provSince}

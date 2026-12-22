@@ -8420,7 +8420,7 @@ extensions:
 			content: string;
 			message: string;
 		}[] = [];
-		// gh api calls; `pending` holds the tree content until the ref moves.
+		// gh api calls; `pending` holds the tree content and the commit's sha until the ref moves.
 		let ghCalls: string[][] = [];
 		let pending: { content: string; parent: string } | null = null;
 		// The branch alate's source reports; "" plays a repo source on the default branch.
@@ -8436,6 +8436,14 @@ extensions:
 		// (a test plants a doctored entry to play a snapshot that lies about `base`).
 		let blobs: Record<string, string> = {};
 		let blobMissing = false;
+		// OTTR-1523: alate runs a provision. Health answers running: true, and the import
+		// and the file PUT answer 409 "provision already running". `provisions` counts
+		// POST /provision calls; `importFail` makes the import fail with that answer.
+		let provisionRunning = false;
+		let provisions = 0;
+		let importFail: { status: number; error: string } | null = null;
+		// The shas the next commits get, in order; empty gives NEW.
+		let commitShas: string[] = [];
 		const blobAt = (s: string) => blobs[s] ?? (s === headSha ? head : ORIGINAL);
 		const reset = () => {
 			head = snapshot = ORIGINAL;
@@ -8457,6 +8465,10 @@ extensions:
 			beforeRefPatch = null;
 			blobs = {};
 			blobMissing = false;
+			provisionRunning = false;
+			provisions = 0;
+			importFail = null;
+			commitShas = [];
 		};
 		const source = () =>
 			pathMode
@@ -8530,25 +8542,41 @@ extensions:
 							? healthGitField
 								? {
 										ok: true,
-										running: false,
+										running: provisionRunning,
 										path: "/data",
 										git: folderGit,
 										writable: folderWritable,
 									}
-								: { ok: true, running: false, path: "/data" }
+								: { ok: true, running: provisionRunning, path: "/data" }
 							: {
 									ok: true,
-									running: false,
+									running: provisionRunning,
 									repo: "o/data",
 									git: null,
 									writable: null,
 								},
 					);
+				const busy = Response.json(
+					{ error: "provision already running" },
+					{ status: 409 },
+				);
 				if (u.pathname === "/api/file" && req.method === "PUT")
-					return alatePut(req);
+					return provisionRunning ? busy : alatePut(req);
 				if (u.pathname === "/api/state")
 					return Response.json({ source: source() });
-				if (u.pathname === "/api/import") return alateImport();
+				if (u.pathname === "/api/import") {
+					if (provisionRunning) return busy;
+					if (importFail)
+						return Response.json(
+							{ error: importFail.error },
+							{ status: importFail.status },
+						);
+					return alateImport();
+				}
+				if (u.pathname === "/provision") {
+					provisions++;
+					return Response.json({ ok: true, results: [] });
+				}
 				return Response.json({
 					path: u.searchParams.get("path"),
 					content: snapshot,
@@ -8590,12 +8618,19 @@ extensions:
 			if (path.startsWith("repos/o/data/git/commits/"))
 				return ok({ sha: path.split("/").at(-1), tree: { sha: "t0" } });
 			if (path === "repos/o/data/git/trees") {
-				pending = { content: field(args, "tree[][content]"), parent: "" };
+				pending = {
+					content: field(args, "tree[][content]"),
+					parent: "",
+					sha: NEW,
+				};
 				return ok({ sha: "t1" });
 			}
 			if (path === "repos/o/data/git/commits") {
-				if (pending) pending.parent = field(args, "parents[]");
-				return ok({ sha: NEW });
+				if (pending) {
+					pending.parent = field(args, "parents[]");
+					pending.sha = commitShas.shift() ?? NEW;
+				}
+				return ok({ sha: pending?.sha ?? NEW });
 			}
 			if (path === "repos/o/data/git/refs/heads/main") {
 				if (pending === null || pending.parent !== headSha)
@@ -8605,11 +8640,12 @@ extensions:
 						stderr: "gh: Update is not a fast forward (HTTP 422)",
 					};
 				head = pending.content;
-				headSha = NEW;
+				headSha = pending.sha;
+				const committed = headSha;
 				const next = afterRefMove;
 				afterRefMove = null;
 				next?.();
-				return ok({ object: { sha: NEW } });
+				return ok({ object: { sha: committed } });
 			}
 			return { code: 1, stdout: "", stderr: `unexpected gh call: ${path}` };
 		};
@@ -8642,6 +8678,12 @@ extensions:
 		const refMoves = () =>
 			ghCalls.filter((a) => a.includes("repos/o/data/git/refs/heads/main"));
 		const imports = () => alateReqs.filter((r) => r.url === "/api/import");
+		const pendingImport = async () => {
+			const view = (await (await m.call("/api/model-roles")).json()) as {
+				pendingImport: { commit: string } | null;
+			};
+			return view.pendingImport;
+		};
 
 		// The real-world shape: role chains next to an exact-model key with its comment.
 		const CHAINS = `${ORIGINAL}retry:
@@ -9178,6 +9220,7 @@ cycleOrder:
 					},
 					fallbacks: {},
 					seed: expect.anything(),
+					pending: false,
 				});
 				// The save went through alate's editor PUT with the hash the editor loaded.
 				expect(puts).toEqual([
@@ -9426,6 +9469,200 @@ cycleOrder:
 				});
 				expect(puts).toEqual([]);
 				expect(ghCalls).toEqual([]);
+			});
+
+			test("a save during an alate provision commits, then imports and provisions once when it ends (OTTR-1523)", async () => {
+				reset();
+				provisionRunning = true;
+				const roles = {
+					default: "anthropic/claude-opus-5-5:high",
+					slow: "anthropic/claude-opus-5-5:medium",
+				};
+				const want = ORIGINAL.replace(
+					"default: zai/glm-5.3-flash:max",
+					"default: anthropic/claude-opus-5-5:high",
+				);
+				const res = await m.call("/api/model-roles", {
+					base: BASE,
+					hash: sha(ORIGINAL),
+					roles,
+				});
+				expect(res.status).toBe(200);
+				expect(await res.json()).toMatchObject({
+					commit: NEW,
+					base: NEW,
+					hash: sha(want),
+					roles,
+					pending: true,
+				});
+				// The commit is on the data repo branch; alate refused the import, so its
+				// snapshot stays on the old commit.
+				expect(head).toBe(want);
+				expect(headSha).toBe(NEW);
+				expect(snapSha).toBe(BASE);
+				expect(await pendingImport()).toEqual({ commit: NEW });
+				// The provision still runs: the tick waits without an import or a provision.
+				const before = imports().length;
+				await m.app.rolesImportTick();
+				expect(imports()).toHaveLength(before);
+				expect(snapSha).toBe(BASE);
+				expect(provisions).toBe(0);
+				expect(await pendingImport()).toEqual({ commit: NEW });
+				// The provision ended: one import of the new commit, then one provision.
+				provisionRunning = false;
+				await m.app.rolesImportTick();
+				expect(imports()).toHaveLength(before + 1);
+				expect(snapSha).toBe(NEW);
+				expect(provisions).toBe(1);
+				await m.app.rolesImportTick();
+				expect(imports()).toHaveLength(before + 1);
+				expect(provisions).toBe(1);
+				expect(await pendingImport()).toBeNull();
+			});
+
+			test("two saves during one alate provision give one follow-up provision for the newest commit (OTTR-1523)", async () => {
+				reset();
+				provisionRunning = true;
+				const NEW2 = "d".repeat(40);
+				commitShas = [NEW, NEW2];
+				const roles = {
+					default: "anthropic/claude-opus-5-5:high",
+					slow: "anthropic/claude-opus-5-5:medium",
+				};
+				const first = await m.call("/api/model-roles", {
+					base: BASE,
+					hash: sha(ORIGINAL),
+					roles,
+				});
+				expect(first.status).toBe(200);
+				const b = (await first.json()) as {
+					base: string;
+					hash: string;
+					pending: boolean;
+				};
+				expect(b).toMatchObject({ base: NEW, pending: true });
+				const second = await m.call("/api/model-roles", {
+					base: b.base,
+					hash: b.hash,
+					roles: { ...roles, default: "anthropic/claude-opus-5-5:low" },
+				});
+				expect(second.status).toBe(200);
+				expect(await second.json()).toMatchObject({
+					commit: NEW2,
+					base: NEW2,
+					pending: true,
+				});
+				expect(head).toBe(
+					ORIGINAL.replace(
+						"default: zai/glm-5.3-flash:max",
+						"default: anthropic/claude-opus-5-5:low",
+					),
+				);
+				expect(await pendingImport()).toEqual({ commit: NEW2 });
+				provisionRunning = false;
+				await m.app.rolesImportTick();
+				expect(snapSha).toBe(NEW2);
+				expect(provisions).toBe(1);
+				await m.app.rolesImportTick();
+				expect(provisions).toBe(1);
+				expect(await pendingImport()).toBeNull();
+			});
+
+			test("a stale base during an alate provision gives 409 with the GitHub head's roles (OTTR-1523)", async () => {
+				reset();
+				provisionRunning = true;
+				const theirs = ORIGINAL.replace(
+					"anthropic/claude-opus-5-5:medium",
+					"zai/glm-5.3-flash",
+				);
+				head = theirs;
+				headSha = OTHER;
+				const res = await m.call("/api/model-roles", {
+					base: BASE,
+					hash: sha(ORIGINAL),
+					roles: {
+						default: "anthropic/claude-opus-5-5:high",
+						slow: "anthropic/claude-opus-5-5:medium",
+					},
+				});
+				expect(res.status).toBe(409);
+				expect(await res.json()).toMatchObject({
+					base: OTHER,
+					hash: sha(theirs),
+					roles: {
+						default: "zai/glm-5.3-flash:max",
+						slow: "zai/glm-5.3-flash",
+					},
+				});
+				expect(refMoves()).toEqual([]);
+				expect(await pendingImport()).toBeNull();
+			});
+
+			test("an import failure other than a running provision keeps the 502 after the commit (OTTR-1523)", async () => {
+				reset();
+				// The conflict check's import succeeds; the import after the commit fails.
+				afterImport = () => {
+					importFail = { status: 500, error: "disk full" };
+				};
+				const res = await m.call("/api/model-roles", {
+					base: BASE,
+					hash: sha(ORIGINAL),
+					roles: {
+						default: "anthropic/claude-opus-5-5:high",
+						slow: "anthropic/claude-opus-5-5:medium",
+					},
+				});
+				expect(res.status).toBe(502);
+				expect(await res.json()).toEqual({
+					error: `committed ${NEW.slice(0, 7)} to the data repo, but alate did not import it: disk full`,
+				});
+				expect(await pendingImport()).toBeNull();
+			});
+
+			test("a follow-up import that fails records the provision error and drops the pending commit (OTTR-1523)", async () => {
+				reset();
+				provisionRunning = true;
+				const res = await m.call("/api/model-roles", {
+					base: BASE,
+					hash: sha(ORIGINAL),
+					roles: {
+						default: "anthropic/claude-opus-5-5:high",
+						slow: "anthropic/claude-opus-5-5:medium",
+					},
+				});
+				expect(res.status).toBe(200);
+				provisionRunning = false;
+				importFail = { status: 500, error: "disk full" };
+				await m.app.rolesImportTick();
+				expect(provisions).toBe(0);
+				expect(await pendingImport()).toBeNull();
+				const view = (await (await m.call("/api/alate")).json()) as {
+					lastProvisionError: string | null;
+				};
+				expect(view.lastProvisionError).toBe(
+					`committed ${NEW.slice(0, 7)} to the data repo, but alate did not import it: disk full`,
+				);
+			});
+
+			test("a folder source during an alate provision keeps alate's refusal and writes nothing (OTTR-1523)", async () => {
+				reset();
+				pathMode = true;
+				provisionRunning = true;
+				const res = await m.call("/api/model-roles", {
+					base: null,
+					hash: sha(ORIGINAL),
+					roles: {
+						default: "zai/glm-5.3-flash:max",
+						slow: "zai/glm-5.3-flash:max",
+					},
+				});
+				expect(res.status).toBe(409);
+				expect(await res.json()).toEqual({
+					error: "provision already running",
+				});
+				expect(puts).toEqual([]);
+				expect(ghCalls).toEqual([]);
+				expect(await pendingImport()).toBeNull();
 			});
 
 			test("GET returns the fallback chains in file order", async () => {

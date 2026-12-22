@@ -45,6 +45,7 @@ import {
 	loadConfigYml,
 	noRedirectFetch,
 	REPO_NAME,
+	readBranchHead,
 	readOnlyMountError,
 	refreshAlateSnapshot,
 	saveConfigYml,
@@ -4019,6 +4020,10 @@ export async function createApp(deps: AppDeps) {
 	let alateProvisionError: string | null = null;
 	/** Epoch ms before which the automatic provision trigger stays silent after a failure. */
 	let alateBackoffUntil = 0;
+	/** OTTR-1523: the newest model roles commit alate refused to import because a provision
+	 *  ran; rolesImportTick imports it and provisions once when that provision ends. */
+	let pendingRolesImport: { commit: string } | null = null;
+	let rolesImportBusy = false;
 	/** Epoch ms when the provider's current pending episode was first seen; cleared when it reports
 	 *  pending false. Health-check errors keep the last known value, so the advisory survives a blip. */
 	let alatePendingSince: number | null = null;
@@ -4894,6 +4899,44 @@ export async function createApp(deps: AppDeps) {
 		if (!r.ok) alateBackoffUntil = Date.now() + 60 * 60_000;
 		// The attempt's outcome shows in alateView: publish now, not on the sweep.
 		publishSoon();
+	}
+	/** OTTR-1523: alate's refusal while it provisions (HTTP 409 on import and file PUT). */
+	function provisionRunning(r: { status: number; error: string }): boolean {
+		return r.status === 409 && /provision already running/.test(r.error);
+	}
+	/** OTTR-1523: once alate's provision ends, import the roles commit that a save made
+	 *  during it, then provision once. Any number of saves in one window give one provision. */
+	async function rolesImportTick(): Promise<void> {
+		const entry = pendingRolesImport;
+		if (entry === null || rolesImportBusy) return;
+		rolesImportBusy = true;
+		try {
+			const h = await probeAlateHealth();
+			if (h.ok && h.body.running === true) return;
+			const imported = await refreshAlateSnapshot(alate);
+			if (!imported.ok) {
+				if (provisionRunning(imported)) return;
+				alateProvisionError = `committed ${entry.commit.slice(0, 7)} to the data repo, but alate did not import it: ${imported.error}`;
+				if (pendingRolesImport === entry) pendingRolesImport = null;
+				publishSoon();
+				return;
+			}
+			// Cleared before the provision call: a save that lands during it records a
+			// new entry, and that entry must survive for the next tick.
+			if (pendingRolesImport === entry) pendingRolesImport = null;
+			const r = await provisionNow();
+			// A 409 is a provision that started after our import: it installs the
+			// imported snapshot too.
+			if (r.ok || r.running === true || r.status === 409)
+				alateProvisionError = null;
+			else {
+				alateProvisionError = r.error;
+				alateBackoffUntil = Date.now() + 60 * 60_000;
+			}
+			publishSoon();
+		} finally {
+			rolesImportBusy = false;
+		}
 	}
 
 	/** Files one architecture-review card; shared by the manual route and the idle auto-start
@@ -17784,7 +17827,43 @@ export async function createApp(deps: AppDeps) {
 			roles: readRoles(content),
 			fallbacks: readFallbacks(content),
 			seed: seedView(),
+			pending: false,
 		});
+	}
+
+	// The save's source, re-imported so `base` is the branch head. OTTR-1523: while
+	// alate provisions it refuses the import; a repo source then reads the head and its
+	// config.yml from GitHub instead. A path source, or any failure there, keeps
+	// alate's refusal.
+	async function loadRolesSource(): Promise<AlateOut<RolesSource>> {
+		const f = await loadConfigYml(alate, true);
+		if (f.ok || !provisionRunning(f)) return f;
+		const s = await loadConfigYml(alate, false);
+		if (!s.ok || s.body.repo === null) return f;
+		const h = await readBranchHead(gh, s.body.repo);
+		if (!h.ok) return f;
+		if (h.body.bytes === null)
+			return {
+				ok: false,
+				status: 409,
+				error:
+					"the data repo has no config.yml at the loaded commit; re-import in alate and load the roles again",
+			};
+		let content: string;
+		try {
+			content = new TextDecoder("utf-8", { fatal: true }).decode(h.body.bytes);
+		} catch {
+			return f;
+		}
+		return {
+			ok: true,
+			body: {
+				...s.body,
+				content,
+				hash: new Bun.CryptoHasher("sha256").update(content).digest("hex"),
+				base: h.body.sha,
+			},
+		};
 	}
 
 	// The commit's parent is the commit the user loaded, and the branch moves only
@@ -17810,7 +17889,7 @@ export async function createApp(deps: AppDeps) {
 			// The loaded commit is not the branch head (a move since the import,
 			// or alate's base was never the head): show the user the repo's
 			// current roles. The next save re-checks the head against its base.
-			const again = await loadConfigYml(alate, true);
+			const again = await loadRolesSource();
 			if (!again.ok) return json({ error: again.error }, again.status);
 			return json(
 				{
@@ -17828,13 +17907,17 @@ export async function createApp(deps: AppDeps) {
 		const sha = w.body.commit;
 		// The provision installs alate's snapshot, so alate must import the new commit.
 		const imported = await refreshAlateSnapshot(alate);
-		if (!imported.ok)
+		// OTTR-1523: alate refuses the import while it provisions. The commit stands;
+		// rolesImportTick imports the newest one and provisions once that provision ends.
+		const pending = !imported.ok && provisionRunning(imported);
+		if (!imported.ok && !pending)
 			return json(
 				{
 					error: `committed ${sha.slice(0, 7)} to the data repo, but alate did not import it: ${imported.error}`,
 				},
 				502,
 			);
+		if (pending) pendingRolesImport = { commit: sha };
 		// The answer describes the commit this save created, never the imported head:
 		// a commit that lands on main after ours must reach the user as a conflict
 		// on the next save, not as roles and a base that this save never wrote.
@@ -17848,6 +17931,7 @@ export async function createApp(deps: AppDeps) {
 			roles: readRoles(content),
 			fallbacks: readFallbacks(content),
 			seed: seedView(),
+			pending,
 		});
 	}
 
@@ -17862,7 +17946,7 @@ export async function createApp(deps: AppDeps) {
 		// Re-import first: `base` must be the branch head, so any commit on main
 		// since the read is a conflict. The check runs before validation, so a
 		// stale form sees the current roles even when they already hold its values.
-		const f = await loadConfigYml(alate, true);
+		const f = await loadRolesSource();
 		if (!f.ok) return json({ error: f.error }, f.status);
 		// The pin is the board's own trusted write target, independent of alate's
 		// snapshot: when it is set, alate's source must name that repository — a
@@ -18472,6 +18556,9 @@ export async function createApp(deps: AppDeps) {
 									}
 								})(),
 								seed: seedView(),
+								// OTTR-1523: the newest save alate could not import during a
+								// provision; null when nothing waits.
+								pendingImport: pendingRolesImport,
 							});
 						}),
 				),
@@ -19404,6 +19491,8 @@ export async function createApp(deps: AppDeps) {
 		checkServiceQuotas,
 		alateProvisionTick: () =>
 			backgroundTick("alate provision", alateProvisionTick),
+		rolesImportTick: () =>
+			backgroundTick("model roles import", rolesImportTick),
 		// OTTR-1476: the host-fault pass's Alate reach (the shared /health probe); null
 		// while no Alate URL is set.
 		alateReach: async (): Promise<{

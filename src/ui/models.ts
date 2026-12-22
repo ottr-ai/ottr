@@ -176,7 +176,19 @@ export type RolesState = {
 		fallbacks: Record<string, string[]> | null;
 		expiresAt: string | null;
 	};
+	/** The newest saved commit the board imports and provisions once alate's running
+	    provision ends; null when no save waits. */
+	pendingImport: { commit: string } | null;
 };
+
+/** The waiting commit of an untrusted GET /api/model-roles body; null when the field is
+    absent or malformed. */
+export function pendingCommit(body: unknown): string | null {
+	if (!isObj(body) || !Object.hasOwn(body, "pendingImport")) return null;
+	const p = body.pendingImport;
+	if (!isObj(p) || !Object.hasOwn(p, "commit")) return null;
+	return typeof p.commit === "string" && p.commit !== "" ? p.commit : null;
+}
 
 /** True when the edited rows differ from the saved roles, order included. */
 export function rolesDirty(
@@ -209,6 +221,9 @@ export type RolesSave =
 			roles: Record<string, string>;
 			fallbacks: Record<string, string[]>;
 			seed: RolesState["seed"];
+			/** True when alate refused the import because a provision runs: the board
+			    imports and provisions the commit once that provision ends. */
+			pending: boolean;
 	  }
 	| {
 			kind: "readonly";
@@ -296,6 +311,7 @@ export function classifyRolesSave(
 			roles,
 			fallbacks,
 			seed,
+			pending: own("pending") === true,
 		};
 	if (status === 409 && hash && roles)
 		return {
