@@ -712,6 +712,43 @@ const allowlistLines = Object.entries(VM_VALIDATE.envAllowlist)
 	.map(([key, value]) => `${key}=${value}`)
 	.sort();
 
+/** CAP_SETGID (6), CAP_SETUID (7) and CAP_SYS_RESOURCE (24): what the real
+ * drop chain needs to raise a pre-set hard NPROC and then drop to nobody. A
+ * uid-0 Docker container without --cap-add lacks CAP_SYS_RESOURCE. */
+const capsAllowDropChain = (capEff: string): boolean =>
+	[6n, 7n, 24n].every((bit) => ((BigInt(`0x${capEff}`) >> bit) & 1n) === 1n);
+
+/** True only where the guest's chain itself runs: the effective set holds the
+ * capabilities, and a live probe of the same chain exits 0 (a uid 0 inside a
+ * user namespace holds the bits but cannot raise a hard rlimit). */
+const canRunDropChain = (): boolean => {
+	let status: string;
+	try {
+		status = readFileSync("/proc/self/status", "utf8");
+	} catch {
+		return false;
+	}
+	const capEff = /^CapEff:\s*([0-9a-f]+)$/m.exec(status)?.[1];
+	if (capEff === undefined || !capsAllowDropChain(capEff)) return false;
+	const chain = Bun.spawnSync(
+		[
+			"prlimit",
+			"--nproc=7942:7942",
+			"--",
+			"prlimit",
+			"--nproc=unlimited",
+			"--",
+			"setpriv",
+			`--reuid=${VM_VALIDATE.jobUser.uid}`,
+			`--regid=${VM_VALIDATE.jobUser.gid}`,
+			"--clear-groups",
+			"true",
+		],
+		{ stdout: "ignore", stderr: "ignore" },
+	);
+	return chain.exitCode === 0;
+};
+
 describe("the job wrapper", () => {
 	// runProcess kills the job at timeoutSec; the real chain needs more than the
 	// default fixture's 50 ms under load.
@@ -770,24 +807,21 @@ describe("the job wrapper", () => {
 		// that runs after the setpriv drop cannot raise a hard bound as nobody, so
 		// every non-root job (the env and limits probes included) failed to start.
 		const probe = ["sh", "-c", 'id -u; grep "Max processes" /proc/self/limits'];
-		if (process.getuid?.() !== 0) {
-			// Without root, setpriv cannot run here: prove the order statically on
-			// the script the code itself spawns.
-			const { deps: staticDeps, spawns } = makeDeps();
-			await runJob(jobSpec({ argv: probe }), staticDeps);
-			const script = spawns[0]!.argv[2]!;
-			const limits = script.indexOf("prlimit ");
-			const setpriv = script.indexOf("setpriv ");
-			expect(limits).toBeGreaterThan(-1);
-			expect(setpriv).toBeGreaterThan(limits);
-			return;
-		}
+		// The order holds on every host: prove it on the script the code spawns.
+		const { deps: staticDeps, spawns } = makeDeps();
+		await runJob(jobSpec({ argv: probe }), staticDeps);
+		const script = spawns[0]!.argv[2]!;
+		const limits = script.indexOf("prlimit ");
+		expect(limits).toBeGreaterThan(-1);
+		expect(script.indexOf("setpriv ")).toBeGreaterThan(limits);
+		// The real chain needs the guest's capabilities, not only uid 0.
+		if (!canRunDropChain()) return;
 		const scripts: string[] = [];
-		const realSpawn = hostFormSpawn(["prlimit", "--nproc=7942:7942"], true);
+		const chainSpawn = hostFormSpawn(["prlimit", "--nproc=7942:7942"], true);
 		const { deps } = makeDeps({
 			spawnImpl: (argv, opts) => {
 				scripts.push(argv[2] ?? "");
-				return realSpawn(argv, opts);
+				return chainSpawn(argv, opts);
 			},
 			overrides: { timeoutSec: 5 },
 		});
@@ -798,6 +832,16 @@ describe("the job wrapper", () => {
 		const [uid, limitsRow] = run.stdoutTail.trim().split("\n");
 		expect(uid).toBe(String(VM_VALIDATE.jobUser.uid));
 		expect(limitsRow).toMatch(/^Max processes\s+unlimited\s+unlimited\s/);
+	});
+
+	test("the real drop chain runs only with CAP_SETGID, CAP_SETUID and CAP_SYS_RESOURCE", () => {
+		// Docker's default set for `--user 0:0` (the CI root suite and the root
+		// gate acceptance run): uid 0 without CAP_SYS_RESOURCE, so its prlimit
+		// cannot raise a pre-set hard NPROC even with no setpriv in the chain.
+		expect(capsAllowDropChain("00000000a80425fb")).toBe(false);
+		expect(capsAllowDropChain("0000000001000000")).toBe(false);
+		expect(capsAllowDropChain("00000000010000c0")).toBe(true);
+		expect(capsAllowDropChain("000001ffffffffff")).toBe(true);
 	});
 
 	test("the root wrapper forwards the job argv and execs with the allowlist env", async () => {
