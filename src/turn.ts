@@ -11194,8 +11194,13 @@ export function createTurnLoop(
 		);
 		// A landed merge has nothing to push: the remote target already holds every
 		// approved patch, and pushing the stale local branch would only fight it.
-		if (st.holdMismatch === null && !st.remoteLanded)
+		if (st.holdMismatch === null && !st.remoteLanded) {
+			// The audit's awaits (hold fetches, branch reads) are where a cancel lands
+			// after the run left `running`: re-read the latch here, immediately before
+			// the push, and let the cancel own the card instead of shipping it.
+			if (await shipCancelled(st)) return;
 			await pushMergeTarget(st, branch);
+		}
 	}
 
 	/** The approved hold heads vs the push set: exact head match judges nothing new; VELV-89
@@ -11331,6 +11336,10 @@ export function createTurnLoop(
 				await logPushAuthKind(st);
 			}
 			if (!(await retryFailedPush(st, branch, attempt))) break;
+			// The retry's fetch and wait are awaits a cancel can land in: the same
+			// fresh-row re-check as the audit's, so the second push cannot fire past
+			// the user's decision either.
+			if (await shipCancelled(st)) return;
 			p = await serverPush(st);
 		}
 	}
@@ -14553,6 +14562,26 @@ Do not push: the server pushes with its stored credentials.`;
 				exitCode: st.result.exitCode,
 				error: "cancelled",
 			});
+			return true;
+		}
+		return false;
+	}
+
+	/** The merge ship path's cancel re-check: a cancel that landed after the run left
+	 * `running` cannot reach the settle path, so the ship path reads the card row
+	 * fresh itself and refuses the push. Same ownership condition as settleCancelled
+	 * (the latch, or a state only the cancel family wrote), so the push refusal and
+	 * the settle write refusal cannot disagree about who owns the card. The refusal
+	 * writes nothing: the cancel's own dispose keeps or removes the worktree, and the
+	 * settle's finishTurnRow stops on the same row. */
+	async function shipCancelled(st: TurnSettle): Promise<boolean> {
+		const row = await st.store.getTask(st.id);
+		if (
+			row === null ||
+			row.cancelledAt !== null ||
+			(row.state !== "running" && row.state !== "preparing")
+		) {
+			await st.log("! cancelled before the server push: not pushing");
 			return true;
 		}
 		return false;

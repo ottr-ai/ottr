@@ -11018,6 +11018,92 @@ describe("turn ci watch pinning", () => {
 		expect(pushes).toBe(1);
 		expect(await logText(store, task.id)).toContain("not retrying the push");
 	});
+
+	// OTTR-1516: the run handle leaves `running` before the ship path, so a cancel
+	// during the merge audit cannot kill the settle — the ship path must re-read the
+	// cancel latch itself before it pushes.
+	test("a cancel during the merge audit's fetch refuses the server push", async () => {
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const pushes: unknown[] = [];
+		const { store, record, loop, task, projects } = await mergeDoneSetup({
+			mergeHoldMismatch: async () => {
+				reached.resolve();
+				await gate.promise;
+				return { mismatch: false, pushDiff: null, auditedTip: null };
+			},
+			serverMergePush: async (...args: unknown[]) => {
+				pushes.push(args);
+				return { status: "pushed" as const, output: "" };
+			},
+		});
+		await store.updateTask(task.id, {
+			base: "sha-base",
+			updateMergeHead: "sha-approved",
+		});
+		const run = loop.runTurn(store.name, task.id);
+		await reached.promise; // the audit's awaited fetch is in flight
+		// The race precondition: the run handle left `running` before the ship path,
+		// so the cancel finds no run to kill and cannot reach the settle path.
+		expect(loop.running.has(`${store.name}/${task.id}`)).toBe(false);
+		await loop.cancel(projects.get(store.name)!, task.id, false);
+		gate.resolve();
+		await run;
+
+		expect(pushes).toHaveLength(0);
+		const after = (await store.getTask(task.id))!;
+		expect(after.cancelledAt).not.toBeNull();
+		// No integrated report: the card keeps the cancel's own end state.
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("idle");
+		expect((await store.listTurns(task.id)).at(-1)?.error).toBe("cancelled");
+		const text = await logText(store, task.id);
+		expect(text).toContain("! cancelled before the server push: not pushing");
+		expect(text).not.toContain("pushed origin/main from the server");
+		expect(record.removeWorktree).toHaveLength(1);
+	});
+
+	test("a cancel during the push retry's origin re-check refuses the second push", async () => {
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		let pushes = 0;
+		const { store, loop, task, projects } = await mergeDoneSetup({
+			serverMergePush: async () => {
+				pushes += 1;
+				return { status: "failed" as const, error: "fatal: unable to access" };
+			},
+			fetchOriginBranch: async () => {
+				reached.resolve();
+				await gate.promise;
+				return null;
+			},
+			targetSha: async (_mainPath: string, ref: string) =>
+				ref === "refs/remotes/origin/main" ? "sha-base" : "sha-head",
+			targetContains: async () => true,
+			pushRetryDelayMs: 0,
+		});
+		await store.setSettings({
+			originUrl: "ssh://git.example.com/a/r.git",
+			maxParallel: 1,
+		});
+		await store.updateTask(task.id, { base: "sha-base" });
+		const run = loop.runTurn(store.name, task.id);
+		await reached.promise; // the first push failed; the retry's re-check fetch in flight
+		expect(loop.running.has(`${store.name}/${task.id}`)).toBe(false);
+		await loop.cancel(projects.get(store.name)!, task.id, false);
+		gate.resolve();
+		await run;
+
+		expect(pushes).toBe(1);
+		const after = (await store.getTask(task.id))!;
+		expect(after.cancelledAt).not.toBeNull();
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("idle");
+		expect((await store.listTurns(task.id)).at(-1)?.error).toBe("cancelled");
+		expect(await logText(store, task.id)).toContain(
+			"! cancelled before the server push: not pushing",
+		);
+	});
 });
 
 describe("turn survivor rounds 3", () => {
