@@ -301,17 +301,11 @@ export async function prepareLocalMerge(
 			ids,
 			env,
 		);
-		// OTTR-1509: hand the merge state to the turn uid before the model
-		// preflight. The probe runs omp as the uid, and every state database it
-		// opens sits behind this directory (the home's .omp/agent/agent.db link
-		// targets scratch/omp-state). A daemon-owned scratch hides them from the
-		// uid — SQLiteError "unable to open database file" — so every merge of a
-		// card with its own model failed the probe before the wiring reached the
-		// hand-over. The wiring below still writes the gradle state as the
-		// daemon; the daemon's writes do not depend on the parent's owner.
-		chownSync(scratch, ids.uid, ids.gid);
 		// OTTR-1528 (docs/specs/cache-seeds.md): board seeds fill the fresh
 		// xdg-cache before any child runs, so the merge skips registry fetches.
+		// The copy must run before the scratch hand-over below: root's
+		// path-based chown and chmod are link-safe only while the uid cannot
+		// enter the root-owned 0700 scratch.
 		const seedRoot = cacheSeedRoot(boardHome);
 		const seeded = seedMergeCache(
 			seedRoot,
@@ -323,6 +317,15 @@ export async function prepareLocalMerge(
 			console.log(
 				`cache seeds: ${project}: ${seeded.files} files (${formatBytes(seeded.bytes)}) from ${seedRoot}`,
 			);
+		// OTTR-1509: hand the merge state to the turn uid before the model
+		// preflight. The probe runs omp as the uid, and every state database it
+		// opens sits behind this directory (the home's .omp/agent/agent.db link
+		// targets scratch/omp-state). A daemon-owned scratch hides them from the
+		// uid — SQLiteError "unable to open database file" — so every merge of a
+		// card with its own model failed the probe before the wiring reached the
+		// hand-over. The wiring below still writes the gradle state as the
+		// daemon; the daemon's writes do not depend on the parent's owner.
+		chownSync(scratch, ids.uid, ids.gid);
 		// OTTR-1470: the model preflight runs on the prepared home, before the
 		// slower mirror wiring: a model the merge home cannot resolve fails the
 		// turn here, so the card parks with the model named instead of omp's

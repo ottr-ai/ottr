@@ -39,8 +39,9 @@ Central host that answers 429.
 
 `seedMergeCache(root, project, xdgCache, ids)` in `src/cacheSeeds.ts` runs in
 `prepareLocalMerge` (`src/mergeTurnUid.ts`) right after `prepareMergeHome`
-creates the empty per-run `xdg-cache`, before the mirror wiring and before the
-child starts.
+creates the empty per-run `xdg-cache`, before the scratch hand-over
+(`chownSync(scratch, ids.uid, ids.gid)`, OTTR-1509), the mirror wiring and the
+child start.
 
 - A missing `<root>/<project>/xdg` is no seed: nothing happens.
 - The walk uses `lstat` only. Every store directory and file must be a real
@@ -51,8 +52,10 @@ child starts.
 - A top-level `xdg/omp` entry throws: omp's own cache is never seeded.
 - Each directory is created below `xdgCache` with mode 0700 and chowned to the
   project uid. Each file is copied with `COPYFILE_EXCL`, chowned to the project
-  uid, and set to mode 0444. The target dir is fresh, so no turn-planted link
-  can sit on the path.
+  uid, and set to mode 0444. The chown and chmod calls resolve the path again.
+  They are link-safe only because the scratch dir is still root-owned 0700 at
+  that time: no uid process can enter it. The copy must stay before the
+  scratch hand-over.
 - The function returns `{ files, bytes }`. The caller logs one line
   `cache seeds: <project>: <files> files (<size>) from <root>` when files > 0.
 
