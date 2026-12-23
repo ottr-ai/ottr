@@ -23,6 +23,7 @@ import { signIns } from "./login.ts";
 import { bootedRunCgroups, type RunLimitsState } from "./runLimits.ts";
 import { createRunSink, type RunSink } from "./runner.ts";
 import type { KillExpect } from "./staleTurn.ts";
+import { describeWhen } from "./test/describeWhen.ts";
 import { uidFixtureDir } from "./test/uidFixture.ts";
 import { SWEEP_CLOCK_SKEW_MS, sweepTmpDirs } from "./tmpsweep.ts";
 import {
