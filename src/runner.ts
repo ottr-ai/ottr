@@ -3110,6 +3110,10 @@ export async function startRun(o: StartOptions): Promise<RunHandle> {
 						layerPin.layerEnv?.PI_CODING_AGENT_DIR ??
 						join(layerHome, ".omp", "agent"),
 				}),
+				// OTTR-1532: the model preflight probes with the provider access
+				// the run itself gets — the broker env rides the run env only
+				// after this preparation returns.
+				o.authBroker,
 			);
 		}
 		return await startPinnedRun(

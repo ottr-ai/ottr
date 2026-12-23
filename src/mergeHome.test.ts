@@ -373,29 +373,87 @@ describe("the merge home's model registry and preflight", () => {
 				owner,
 				"openai-codex/gpt-9-ghost",
 				mergeHomeCatalog,
+				// The board's own list does not show it either (OTTR-1532).
+				async () => [],
 			),
 		).rejects.toThrow(
 			"the merge turn cannot start on model openai-codex/gpt-9-ghost: unknown model openai-codex/gpt-9-ghost",
 		);
 	});
 
-	linuxTest("an empty registry refuses before the run spawns", async () => {
-		const root = mkdtempSync(join(tmpdir(), "merge-home-models-"));
-		roots.push(root);
-		const board = join(root, "board");
-		const agent = join(board, ".omp", "agent");
-		mkdirSync(agent, { recursive: true, mode: 0o755 });
-		writeFileSync(join(agent, "config.yml"), "{}\n", { mode: 0o644 });
-		// No source models.db: prepareMergeHome creates an empty one.
-		const home = join(root, "home");
-		prepareMergeHome(board, board, home, join(root, "state"), owner, {});
-		await expect(
-			assertMergeHomeModel(
-				{ HOME: home },
-				owner,
-				"openai-codex/gpt-6.2-sol:max",
-				mergeHomeCatalog,
-			),
-		).rejects.toThrow("the merge home's omp lists no models");
-	});
+	linuxTest(
+		"a model the home's catalog misses falls to the board's model list",
+		async () => {
+			const root = mkdtempSync(join(tmpdir(), "merge-home-models-"));
+			roots.push(root);
+			const board = join(root, "board");
+			const agent = join(board, ".omp", "agent");
+			mkdirSync(agent, { recursive: true, mode: 0o755 });
+			writeFileSync(join(agent, "config.yml"), "{}\n", { mode: 0o644 });
+			sourceModelRegistry(agent);
+			const home = join(root, "home");
+			prepareMergeHome(board, board, home, join(root, "state"), owner, {});
+			// The home's catalog is non-empty but incomplete: the run's provider
+			// access rides the auth broker, whose providers need not appear in
+			// it (OTTR-1531). A model the board's own list shows must pass.
+			await expect(
+				assertMergeHomeModel(
+					{ HOME: home },
+					owner,
+					"zai/glm-5.3-flash:max",
+					mergeHomeCatalog,
+					async () => ["zai/glm-5.3-flash"],
+				),
+			).resolves.toBeUndefined();
+		},
+	);
+
+	linuxTest(
+		"an empty registry falls back to the board's model list",
+		async () => {
+			const root = mkdtempSync(join(tmpdir(), "merge-home-models-"));
+			roots.push(root);
+			const board = join(root, "board");
+			const agent = join(board, ".omp", "agent");
+			mkdirSync(agent, { recursive: true, mode: 0o755 });
+			writeFileSync(join(agent, "config.yml"), "{}\n", { mode: 0o644 });
+			// No source models.db: prepareMergeHome creates an empty one.
+			const home = join(root, "home");
+			prepareMergeHome(board, board, home, join(root, "state"), owner, {});
+			await expect(
+				assertMergeHomeModel(
+					{ HOME: home },
+					owner,
+					"openai-codex/gpt-6.2-sol:max",
+					mergeHomeCatalog,
+					async () => ["openai-codex/gpt-6.2-sol"],
+				),
+			).resolves.toBeUndefined();
+		},
+	);
+
+	linuxTest(
+		"an empty registry and a board list without the model refuse with the model named",
+		async () => {
+			const root = mkdtempSync(join(tmpdir(), "merge-home-models-"));
+			roots.push(root);
+			const board = join(root, "board");
+			const agent = join(board, ".omp", "agent");
+			mkdirSync(agent, { recursive: true, mode: 0o755 });
+			writeFileSync(join(agent, "config.yml"), "{}\n", { mode: 0o644 });
+			const home = join(root, "home");
+			prepareMergeHome(board, board, home, join(root, "state"), owner, {});
+			await expect(
+				assertMergeHomeModel(
+					{ HOME: home },
+					owner,
+					"openai-codex/gpt-6.2-sol:max",
+					mergeHomeCatalog,
+					async () => [],
+				),
+			).rejects.toThrow(
+				"the merge turn cannot start on model openai-codex/gpt-6.2-sol:max: unknown model openai-codex/gpt-6.2-sol",
+			);
+		},
+	);
 });

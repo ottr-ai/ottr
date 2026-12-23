@@ -28,6 +28,7 @@ import { readLayerUse } from "./layers.ts";
 import {
 	type PreparedLocalMerge,
 	prepareLocalMerge,
+	setMergeBoardModelListForTests,
 	setMergeModelProbeForTests,
 	setMergeNpmHostsPathForTests,
 } from "./mergeTurnUid.ts";
@@ -213,6 +214,14 @@ identityTest(
 		const env: Record<string, string | undefined> = { ...f.options.env };
 		delete env.HOME;
 		setMergeModelProbeForTests(async () => ["other/model"]);
+		// The home's catalog is not the whole truth: the run's provider access
+		// rides the auth broker (OTTR-1531), so a miss falls to the board's own
+		// list. A model neither list shows refuses.
+		let boardReads = 0;
+		setMergeBoardModelListForTests(async () => {
+			boardReads += 1;
+			return ["other/model"];
+		});
 		try {
 			await expect(
 				prepareLocalMerge(
@@ -225,8 +234,10 @@ identityTest(
 			).rejects.toThrow(
 				"the merge turn cannot start on model openai-codex/gpt-6.2-sol:max",
 			);
+			expect(boardReads).toBe(1);
 		} finally {
 			setMergeModelProbeForTests(null);
+			setMergeBoardModelListForTests(null);
 			f.cleanup();
 		}
 	},
@@ -239,6 +250,11 @@ identityTest(
 		const env: Record<string, string | undefined> = { ...f.options.env };
 		delete env.HOME;
 		const homes: string[] = [];
+		let boardReads = 0;
+		setMergeBoardModelListForTests(async () => {
+			boardReads += 1;
+			return [];
+		});
 		setMergeModelProbeForTests(async (probeEnv) => {
 			homes.push(String(probeEnv.HOME));
 			return ["openai-codex/gpt-6.2-sol"];
@@ -257,10 +273,13 @@ identityTest(
 			expect(homes).toHaveLength(1);
 			expect(homes[0]).toContain("ottr-run-merge-config-");
 			expect(homes[0]).not.toBe(join(f.homesRoot, project, "home"));
+			// A listing in the home's catalog resolves the model: no board read.
+			expect(boardReads).toBe(0);
 			prepared.release();
 			prepared = null;
 		} finally {
 			setMergeModelProbeForTests(null);
+			setMergeBoardModelListForTests(null);
 			prepared?.release();
 			f.cleanup();
 		}
@@ -274,10 +293,15 @@ identityTest(
 		const env: Record<string, string | undefined> = { ...f.options.env };
 		delete env.HOME;
 		let probes = 0;
+		let boardReads = 0;
 		// An empty catalog refuses every model: if the probe ran without a
 		// model set, this preparation must fail, so probes === 0 is the proof.
 		setMergeModelProbeForTests(async () => {
 			probes += 1;
+			return [];
+		});
+		setMergeBoardModelListForTests(async () => {
+			boardReads += 1;
 			return [];
 		});
 		let prepared: PreparedLocalMerge | null = null;
@@ -290,10 +314,13 @@ identityTest(
 				env,
 			);
 			expect(probes).toBe(0);
+			// No model: the preflight never runs, so no board read either.
+			expect(boardReads).toBe(0);
 			prepared.release();
 			prepared = null;
 		} finally {
 			setMergeModelProbeForTests(null);
+			setMergeBoardModelListForTests(null);
 			prepared?.release();
 			f.cleanup();
 		}
@@ -344,6 +371,111 @@ identityTest(
 			prepared = null;
 		} finally {
 			setMergeModelProbeForTests(null);
+			setMergeBoardModelListForTests(null);
+			prepared?.release();
+			f.cleanup();
+		}
+	},
+);
+
+// OTTR-1532: the prepared merge home's catalog comes up empty when no provider
+// key configures the env — the registry snapshot is empty and the default
+// static catalog stays hidden behind it. The run's provider access rides the
+// auth broker, whose providers never appear in that catalog, so the preflight
+// must fall to the board's own model list (the model route's catalog read).
+// This test exercises the real probe — no seam — as the turn uid on the real
+// preparation path; the board-list seam stands in for the board's
+// `omp models --json` read. The pre-fix code refuses this same preparation
+// with "the merge home's omp lists no models".
+identityTest(
+	"the real merge-home probe passes a board-listed model the home does not list",
+	async () => {
+		const f = fixture();
+		const env: Record<string, string | undefined> = { ...f.options.env };
+		delete env.HOME;
+		// Dead ambient broker env makes omp retry auth for up to 30s (OTTR-1509).
+		delete env.OMP_AUTH_BROKER_URL;
+		delete env.OMP_AUTH_BROKER_TOKEN;
+		// No provider key configures the probe env, so the real probe's catalog
+		// in the prepared home cannot resolve the model (the fixture registry
+		// is empty and the merge home hides the default static catalog).
+		delete env.ZAI_API_KEY;
+		setMergeModelProbeForTests(null);
+		let boardReads = 0;
+		setMergeBoardModelListForTests(async () => {
+			boardReads += 1;
+			// The board's own list shows the card's model: the model route's
+			// catalog read validated it when the card was filed.
+			return ["zai/glm-5.3-flash"];
+		});
+		let prepared: PreparedLocalMerge | null = null;
+		try {
+			prepared = await prepareLocalMerge(
+				{ ...f.options.localMerge, model: "zai/glm-5.3-flash:max" },
+				project,
+				f.cwd,
+				f.sessionDir,
+				env,
+			);
+			// The board list was consulted: the real probe's catalog lacked the
+			// model, and the fallback resolved it.
+			expect(boardReads).toBe(1);
+			prepared.release();
+			prepared = null;
+		} finally {
+			setMergeModelProbeForTests(null);
+			setMergeBoardModelListForTests(null);
+			prepared?.release();
+			f.cleanup();
+		}
+	},
+);
+
+// OTTR-1532: the preflight probe must see the provider access the run itself
+// gets. The broker env rides the run env only after the preparation returns,
+// so prepareLocalMerge pins the explicit grant on the probe env itself; an
+// ambient broker value must not win.
+identityTest(
+	"the model preflight probes with the explicit auth broker grant",
+	async () => {
+		const f = fixture();
+		const env: Record<string, string | undefined> = {
+			...f.options.env,
+			OMP_AUTH_BROKER_URL: "http://ambient.invalid",
+			OMP_AUTH_BROKER_TOKEN: "synthetic-ambient-poison",
+		};
+		delete env.HOME;
+		const probeEnvs: (Record<string, string | undefined> | null)[] = [];
+		setMergeModelProbeForTests(async (probeEnv) => {
+			probeEnvs.push(probeEnv);
+			return ["openai-codex/gpt-6.2-sol"];
+		});
+		setMergeBoardModelListForTests(async () => []);
+		let prepared: PreparedLocalMerge | null = null;
+		try {
+			prepared = await prepareLocalMerge(
+				{ ...f.options.localMerge, model: "openai-codex/gpt-6.2-sol:max" },
+				project,
+				f.cwd,
+				f.sessionDir,
+				env,
+				f.options.authBroker,
+			);
+			expect(probeEnvs).toHaveLength(1);
+			// The probe env carries the explicit grant, never the ambient value.
+			const probeEnv = probeEnvs[0] as Record<string, string | undefined>;
+			expect(probeEnv.OMP_AUTH_BROKER_URL).toBe(f.options.authBroker.url);
+			expect(probeEnv.OMP_AUTH_BROKER_TOKEN).toBe(f.options.authBroker.token);
+			// The run env keeps the grant too.
+			expect(prepared.env.OMP_AUTH_BROKER_URL).toBe(f.options.authBroker.url);
+			expect(prepared.env.OMP_AUTH_BROKER_TOKEN).toBe(
+				f.options.authBroker.token,
+			);
+			prepared.release();
+			prepared = null;
+		} finally {
+			setMergeModelProbeForTests(null);
+			setMergeBoardModelListForTests(null);
 			prepared?.release();
 			f.cleanup();
 		}

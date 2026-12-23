@@ -23,7 +23,7 @@ import {
 	stripHostsPin,
 } from "./mirror.ts";
 import { selectorError } from "./modelRoles.ts";
-import { parseModelOptions } from "./models.ts";
+import { modelList, parseModelOptions } from "./models.ts";
 import { formatBytes, runMarkerPath, touchRunMarker } from "./tmpsweep.ts";
 import {
 	closeProjectDir,
@@ -80,6 +80,23 @@ export function setMergeModelProbeForTests(
 	mergeModelProbe = probe;
 }
 
+/** The board's own model selectors, the model route's catalog read
+ *  (`omp models --json` in the board env). Tests replace it with
+ *  setMergeBoardModelListForTests; production runs modelList. */
+export type MergeBoardModelList = () => Promise<string[]>;
+
+/** Test seam for the board's model list fallback: null runs the production read. */
+let mergeBoardModelList: MergeBoardModelList | null = null;
+
+export function setMergeBoardModelListForTests(
+	list: MergeBoardModelList | null,
+): void {
+	mergeBoardModelList = list;
+}
+
+const productionBoardModelList: MergeBoardModelList = async () =>
+	(await modelList()).map((m) => m.selector);
+
 function probeMergeHomeModels(
 	env: Record<string, string | undefined>,
 	ids: TurnIdentity,
@@ -123,23 +140,25 @@ function probeMergeHomeModels(
 
 /** The merge-turn model preflight (OTTR-1470): the prepared merge home's omp must
  *  resolve the card's model, or the run dies at omp startup with "Model ... not
- *  found" and the card parks without naming the model. The selector rule is the
- *  model route's (selectorError, `:level` suffixes included); an empty catalog
- *  refuses too — a merge home whose omp lists no model cannot start any listed
- *  model either. Throws before the child spawns, so the card parks with the model
- *  named. */
+ *  found" and the card parks without naming the model. The probe env carries the
+ *  auth broker connection, the provider access the run itself gets. The home's
+ *  catalog lists only what its env configures and what the registry snapshot
+ *  carries: the broker's providers need not appear in it (OTTR-1531), so a
+ *  missing entry proves nothing and falls to the board's own model list, the
+ *  model route's catalog read. A model neither list shows is refused with its
+ *  name (selectorError, `:level` suffixes included). Throws before the child
+ *  spawns, so the card parks with the model named. */
 export async function assertMergeHomeModel(
 	env: Record<string, string | undefined>,
 	ids: TurnIdentity,
 	model: string,
 	probe: MergeModelProbe = mergeModelProbe ?? probeMergeHomeModels,
+	boardList: MergeBoardModelList = mergeBoardModelList ??
+		productionBoardModelList,
 ): Promise<void> {
 	const catalog = new Set(await probe(env, ids));
-	if (catalog.size === 0)
-		throw new Error(
-			`the merge turn cannot start on model ${model}: the merge home's omp lists no models`,
-		);
-	const why = selectorError(model, catalog);
+	if (selectorError(model, catalog) === null) return;
+	const why = selectorError(model, new Set(await boardList()));
 	if (why !== null)
 		throw new Error(
 			`the merge turn cannot start on model ${model}: ${why}. Switch the card's model to one the board's model list shows, or reset it to the board default.`,
@@ -249,6 +268,7 @@ export async function prepareLocalMerge(
 	cwd: string,
 	sessionDir: string,
 	env: Record<string, string | undefined>,
+	authBroker?: { url: string; token: string } | null,
 ): Promise<PreparedLocalMerge> {
 	const boardHome = boardOmpHome();
 	const sourceHome = env.HOME ?? boardHome;
@@ -356,8 +376,18 @@ export async function prepareLocalMerge(
 		// slower mirror wiring: a model the merge home cannot resolve fails the
 		// turn here, so the card parks with the model named instead of omp's
 		// bare exit at startup.
-		if (typeof request.model === "string" && request.model.trim() !== "")
+		if (typeof request.model === "string" && request.model.trim() !== "") {
+			// OTTR-1532: the probe must see the provider access the run itself
+			// gets. The broker env rides the run env only later (startPinnedRun
+			// sets it on the child env), so without it here the probe's omp
+			// resolves no provider — and the merge home's catalog comes up
+			// empty for a model the turn can run (OTTR-1531).
+			if (authBroker?.url && authBroker.token) {
+				env.OMP_AUTH_BROKER_URL = authBroker.url;
+				env.OMP_AUTH_BROKER_TOKEN = authBroker.token;
+			}
 			await assertMergeHomeModel(env, ids, request.model.trim());
+		}
 		// Mirror wiring runs only after prepareMergeHome: it replaces HOME and
 		// points GRADLE_USER_HOME at the runtime merge home, and that effective
 		// HOME is the only place the merge turn's Gradle and Maven read
