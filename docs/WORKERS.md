@@ -794,6 +794,25 @@ Clipshelf changes its Robolectric versions, run the command again with the new
 versions in `--dir` and in the coordinates. Clipshelf joins the versions with `_` to
 make the directory name.
 
+The store also keeps a read-only Gradle module cache for each project:
+`<board home>/.ottr/cache-seeds/<project>/gradle/modules-2`. Before each merge turn
+of the project starts, the board copies that tree below the turn's private run
+directory and sets `GRADLE_RO_DEP_CACHE` to the copy. Gradle then reads the cached
+modules and sends no request for them. Fill it from the workers' Gradle cache in a
+one-off container. Never mount the workers' volume into the server (R5-1):
+
+    docker run --rm --entrypoint bun \
+      -v ottr_turn-homes:/seed-src:ro -v ottr_board-config:/etc/ottr \
+      "${OTTR_IMAGE:-ottr-worker:local}" /app/src/cacheSeedFetch.ts gradle \
+      --project clipshelf --from /seed-src/clipshelf/home/.gradle/caches \
+      --root /etc/ottr/home/.ottr/cache-seeds
+
+The command copies only the artifacts whose SHA-1 equals the `.sha1` that Maven
+Central, Google Maven or the Gradle plugin portal publishes. It exits 1 when it
+refuses a file or when a check request fails. When the project changes a
+dependency version, run the command again. Until then, a merge downloads the new
+module, as before.
+
 ### The compose mirror profile
 
 The stack runs local npm and Maven caches when the compose `mirror` profile

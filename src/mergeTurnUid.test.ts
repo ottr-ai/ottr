@@ -6,6 +6,7 @@ import {
 	type SpawnOptions,
 	spawn,
 } from "node:child_process";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
 	chmodSync,
@@ -573,6 +574,7 @@ printf '{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","c
 set -eu
 f="$XDG_CACHE_HOME/clipshelf/robolectric-all/ids/android-all-instrumented-x.jar"
 test "$(cat "$f")" = synthetic-robolectric-jar
+test "\${GRADLE_RO_DEP_CACHE-unset}" = unset
 if (printf x >> "$f") 2>/dev/null; then exit 9; fi
 printf '{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","content":[{"type":"text","text":"seeded"}]}]}\\n'
 `,
@@ -584,6 +586,108 @@ printf '{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","c
 				expect(result.stderrTail).toBe("");
 				expect(result.exitCode).toBe(0);
 				expect(result.finalText).toBe("seeded");
+			} finally {
+				f.cleanup();
+			}
+		},
+	);
+
+	identityTest(
+		"seeded gradle store lands read-only as the child's GRADLE_RO_DEP_CACHE",
+		async () => {
+			const f = fixture();
+			try {
+				const gradle = join(
+					f.boardHome,
+					".ottr",
+					"cache-seeds",
+					project,
+					"gradle",
+				);
+				const body = "synthetic-gradle-jar";
+				const sha1 = createHash("sha1").update(body).digest("hex");
+				const jarRel = `modules-2/files-2.1/org.example/lib/1.0/${sha1}/lib-1.0.jar`;
+				const metaRel = "modules-2/metadata-2.107/descriptors/x/descriptor.bin";
+				for (const [rel, content] of [
+					[jarRel, body],
+					[metaRel, "metadata"],
+				] as const) {
+					const file = join(gradle, rel);
+					mkdirSync(dirname(file), { recursive: true, mode: 0o755 });
+					writeFileSync(file, content, { mode: 0o444 });
+				}
+				for (const rel of [jarRel, metaRel])
+					for (
+						let dir = dirname(join(gradle, rel));
+						dir !== f.boardHome;
+						dir = dirname(dir)
+					)
+						chmodSync(dir, 0o755);
+				const handle = await startRun({
+					...f.options,
+					launcher: (_command, _args, options) =>
+						spawn(
+							"/bin/sh",
+							[
+								"-c",
+								`
+set -eu
+f="$GRADLE_RO_DEP_CACHE/${jarRel}"
+if (printf x >> "$f") 2>/dev/null; then exit 9; fi
+printf '{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","content":[{"type":"text","text":"%s|%s"}]}]}\\n' "$GRADLE_RO_DEP_CACHE" "$(cat "$f")"
+`,
+							],
+							options,
+						),
+				});
+				const result = await handle.done;
+				expect(result.stderrTail).toBe("");
+				expect(result.exitCode).toBe(0);
+				expect(result.finalText).toMatch(
+					/^\/tmp\/ottr-run-merge-config-[^/]+\/gradle-ro\|synthetic-gradle-jar$/,
+				);
+			} finally {
+				f.cleanup();
+			}
+		},
+	);
+
+	identityTest(
+		"a symlink in the gradle seed store refuses prep and launches no child",
+		async () => {
+			const f = fixture();
+			try {
+				const modules = join(
+					f.boardHome,
+					".ottr",
+					"cache-seeds",
+					project,
+					"gradle",
+					"modules-2",
+				);
+				mkdirSync(join(modules, "metadata-2.107"), {
+					recursive: true,
+					mode: 0o755,
+				});
+				for (
+					let dir = join(modules, "metadata-2.107");
+					dir !== f.boardHome;
+					dir = dirname(dir)
+				)
+					chmodSync(dir, 0o755);
+				const link = join(modules, "metadata-2.107", "descriptor.bin");
+				symlinkSync("/etc/passwd", link);
+				let launches = 0;
+				await expect(
+					startRun({
+						...f.options,
+						launcher: () => {
+							launches++;
+							return fakeChild();
+						},
+					}),
+				).rejects.toThrow(link);
+				expect(launches).toBe(0);
 			} finally {
 				f.cleanup();
 			}

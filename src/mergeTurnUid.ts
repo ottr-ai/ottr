@@ -2,7 +2,11 @@ import { execFile, spawn } from "node:child_process";
 import { chmodSync, chownSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { cacheSeedRoot, seedMergeCache } from "./cacheSeeds.ts";
+import {
+	cacheSeedRoot,
+	seedGradleCache,
+	seedMergeCache,
+} from "./cacheSeeds.ts";
 import { prepareTurnCache } from "./cachesweep.ts";
 import { errmsg } from "./errmsg.ts";
 import { boardOmpHome } from "./login.ts";
@@ -217,6 +221,27 @@ async function captureGitIdentity(
 	env.GIT_CONFIG_GLOBAL = undefined;
 }
 
+/**
+ * OTTR-1530 (docs/specs/cache-seeds.md): the board's Gradle module store
+ * becomes the merge's GRADLE_RO_DEP_CACHE. The copy stays daemon-owned inside
+ * runtimeDir (daemon 0750, project gid), so the uid can read it but not change
+ * it. The release deletes it with runtimeDir.
+ */
+function seedGradleReadOnlyCache(
+	seedRoot: string,
+	project: string,
+	runtimeDir: string,
+	env: Record<string, string | undefined>,
+): void {
+	const target = join(runtimeDir, "gradle-ro");
+	const seeded = seedGradleCache(seedRoot, project, target);
+	if (seeded.files === 0) return;
+	env.GRADLE_RO_DEP_CACHE = target;
+	console.log(
+		`cache seeds: ${project}: gradle ${seeded.files} files (${formatBytes(seeded.bytes)}) from ${seedRoot}`,
+	);
+}
+
 /** All root filesystem work precedes spawn; every failure keeps the child absent. */
 export async function prepareLocalMerge(
 	request: LocalMergeIdentity,
@@ -317,6 +342,7 @@ export async function prepareLocalMerge(
 			console.log(
 				`cache seeds: ${project}: ${seeded.files} files (${formatBytes(seeded.bytes)}) from ${seedRoot}`,
 			);
+		seedGradleReadOnlyCache(seedRoot, project, runtimeDir, env);
 		// OTTR-1509: hand the merge state to the turn uid before the model
 		// preflight. The probe runs omp as the uid, and every state database it
 		// opens sits behind this directory (the home's .omp/agent/agent.db link

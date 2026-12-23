@@ -1,19 +1,25 @@
-// The seed command for the board's cache seed store (docs/specs/cache-seeds.md, Seed command):
-// `bun src/cacheSeedFetch.ts maven --project <name> --dir <relative dir> [--root <dir>]
-//  [--repo <url>]... [--checksum-repo <url>] <group:artifact:version>...`
-// downloads each Maven jar into `<root>/<project>/xdg/<dir>/<artifact>-<version>.jar` and
-// lands it only when its SHA-512 matches the checksum repository's `.sha512` answer.
-// Output: one `seeded`, `present` or `failed` line per coordinate on stdout; usage errors on
-// stderr. Exit 0 when every coordinate is present or seeded, 1 when one failed, 2 on a usage error.
+// The seed commands for the board's cache seed store (docs/specs/cache-seeds.md):
+// - `bun src/cacheSeedFetch.ts maven --project <name> --dir <relative dir> [--root <dir>]
+//   [--repo <url>]... [--checksum-repo <url>] <group:artifact:version>...` (Seed command)
+//   downloads each Maven jar into `<root>/<project>/xdg/<dir>/<artifact>-<version>.jar` and
+//   lands it only when its SHA-512 matches the checksum repository's `.sha512` answer.
+//   Output: one `seeded`, `present` or `failed` line per coordinate on stdout.
+// - `bun src/cacheSeedFetch.ts gradle --project <name> --from <caches dir> [--root <dir>]
+//   [--checksum-repo <url>]...` (Gradle module store, Fill command) copies the verified
+//   artifacts and the metadata of `<from>/modules-2` into `<root>/<project>/gradle/modules-2`
+//   (src/cacheSeedGradle.ts). Output: one line per refused or failed file, then a summary.
+// Usage errors go to stderr. Exit 0 when nothing failed or was refused, 1 when something did,
+// 2 on a usage error.
 
 import { randomBytes } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, renameSync, rmSync } from "node:fs";
+import { chmodSync, lstatSync, renameSync, rmSync } from "node:fs";
 import { open } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 
+import { parseGradleCli, seedGradle } from "./cacheSeedGradle.ts";
+import { errorText, mkdirs, repoUrl, statusReason } from "./cacheSeedRepo.ts";
 import { cacheSeedRoot } from "./cacheSeeds.ts";
-import { retryAfterMs } from "./githubRetry.ts";
 import { assertProjectSegment } from "./turnUid.ts";
 
 export const DEFAULT_REPOS = [
@@ -22,8 +28,10 @@ export const DEFAULT_REPOS = [
 ];
 export const DEFAULT_CHECKSUM_REPO = "https://repo1.maven.org/maven2";
 const REQUEST_TIMEOUT_MS = 600_000;
-const USAGE =
-	"usage: bun src/cacheSeedFetch.ts maven --project <name> --dir <relative dir> [--root <dir>] [--repo <url>]... [--checksum-repo <url>] <group:artifact:version>...";
+const USAGE = [
+	"usage: bun src/cacheSeedFetch.ts maven --project <name> --dir <relative dir> [--root <dir>] [--repo <url>]... [--checksum-repo <url>] <group:artifact:version>...",
+	"       bun src/cacheSeedFetch.ts gradle --project <name> --from <caches dir> [--root <dir>] [--checksum-repo <url>]...",
+].join("\n");
 
 const SEGMENT = /^[A-Za-z0-9._-]+$/;
 const GROUP = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/;
@@ -73,20 +81,6 @@ function assertCoord(coord: string): void {
 		);
 }
 
-function repoUrl(value: string): string {
-	let url: URL;
-	try {
-		url = new URL(value);
-	} catch {
-		throw new Error(`bad repository URL ${JSON.stringify(value)}`);
-	}
-	if (url.protocol !== "https:" && url.protocol !== "http:")
-		throw new Error(
-			`repository URL must be http or https: ${JSON.stringify(value)}`,
-		);
-	return value.replace(/\/+$/, "");
-}
-
 /** Parses the command line; any throw is a usage error. */
 export function parseCli(argv: string[]): SeedOptions {
 	const { values, positionals } = parseArgs({
@@ -102,7 +96,8 @@ export function parseCli(argv: string[]): SeedOptions {
 		},
 	});
 	const [kind, ...coords] = positionals;
-	if (kind !== "maven") throw new Error("the first argument must be maven");
+	if (kind !== "maven")
+		throw new Error("the first argument must be maven or gradle");
 	if (values.project === undefined) throw new Error("--project is required");
 	assertProjectSegment(values.project);
 	if (values.dir === undefined) throw new Error("--dir is required");
@@ -118,20 +113,6 @@ export function parseCli(argv: string[]): SeedOptions {
 		checksumRepo: repoUrl(values["checksum-repo"] ?? DEFAULT_CHECKSUM_REPO),
 		coords,
 	};
-}
-
-/** The failure reason of a non-2xx answer; a 429 names its Retry-After time as an ISO time. */
-function statusReason(repo: string, res: Response): string {
-	if (res.status !== 429) return `${repo}: HTTP ${res.status}`;
-	const header = res.headers.get("retry-after");
-	const now = Date.now();
-	const ms = header === null ? null : retryAfterMs(header, now);
-	if (ms === null) return `${repo}: HTTP 429`;
-	return `${repo}: HTTP 429, Retry-After ${new Date(now + ms).toISOString()}`;
-}
-
-function errorText(err: unknown): string {
-	return err instanceof Error ? err.message : String(err);
 }
 
 /** The expected lowercase SHA-512 hex, or the failure reason. */
@@ -166,20 +147,6 @@ async function fileSha512(path: string): Promise<string | null> {
 	const hasher = new Bun.CryptoHasher("sha512");
 	for await (const chunk of Bun.file(path).stream()) hasher.update(chunk);
 	return hasher.digest("hex");
-}
-
-/** Creates `dir` and its missing parents with mode 0755, whatever the umask. */
-function mkdirs(dir: string): void {
-	const first = mkdirSync(dir, { recursive: true, mode: 0o755 });
-	if (first === undefined) return;
-	let current = first;
-	chmodSync(current, 0o755);
-	for (const segment of relative(first, dir)
-		.split("/")
-		.filter((s) => s !== "")) {
-		current = join(current, segment);
-		chmodSync(current, 0o755);
-	}
 }
 
 /** Downloads one jar from `repo` and renames it onto `target` when its hash is `expected`. */
@@ -261,17 +228,23 @@ export async function seedMaven(
 	return { lines, ok };
 }
 
-/** Runs the command; returns the exit code. */
+/** Runs the command: a first argument `gradle` selects the Gradle fill; returns the exit code. */
 export async function main(argv: string[]): Promise<number> {
-	let opts: SeedOptions;
+	let run: () => Promise<{ lines: string[]; ok: boolean }>;
 	try {
-		opts = parseCli(argv);
+		if (argv[0] === "gradle") {
+			const opts = parseGradleCli(argv);
+			run = () => seedGradle(opts);
+		} else {
+			const opts = parseCli(argv);
+			run = () => seedMaven(opts);
+		}
 	} catch (err) {
 		console.error(`cache-seed: ${errorText(err)}`);
 		console.error(USAGE);
 		return 2;
 	}
-	const { lines, ok } = await seedMaven(opts);
+	const { lines, ok } = await run();
 	for (const line of lines) console.log(line);
 	return ok ? 0 : 1;
 }
