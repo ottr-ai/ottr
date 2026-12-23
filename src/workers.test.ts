@@ -1600,7 +1600,7 @@ describe("GET /models (OTTR-1524)", () => {
 	});
 });
 
-describe.skipIf(process.platform === "win32")(
+describeWhen(process.platform !== "win32")(
 	"readWorkerModels (OTTR-1524)",
 	() => {
 		test("runs omp in a scratch home that links the store, then removes it", async () => {
