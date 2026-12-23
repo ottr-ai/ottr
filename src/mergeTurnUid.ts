@@ -268,7 +268,7 @@ export async function prepareLocalMerge(
 	cwd: string,
 	sessionDir: string,
 	env: Record<string, string | undefined>,
-	authBroker?: { url: string; token: string } | null,
+	authBroker: { url: string; token: string } | null,
 ): Promise<PreparedLocalMerge> {
 	const boardHome = boardOmpHome();
 	const sourceHome = env.HOME ?? boardHome;

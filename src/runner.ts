@@ -3112,8 +3112,9 @@ export async function startRun(o: StartOptions): Promise<RunHandle> {
 				}),
 				// OTTR-1532: the model preflight probes with the provider access
 				// the run itself gets — the broker env rides the run env only
-				// after this preparation returns.
-				o.authBroker,
+				// after this preparation returns. The parameter is required, so
+				// a caller that drops the grant fails at compile time.
+				o.authBroker ?? null,
 			);
 		}
 		return await startPinnedRun(

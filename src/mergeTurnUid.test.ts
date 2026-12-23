@@ -26,6 +26,7 @@ import { PassThrough } from "node:stream";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { readLayerUse } from "./layers.ts";
 import {
+	assertMergeHomeModel,
 	type PreparedLocalMerge,
 	prepareLocalMerge,
 	setMergeBoardModelListForTests,
@@ -48,6 +49,7 @@ import {
 	setMirrorProbeForTests,
 	snapshotBootMirrorCa,
 } from "./mirror.ts";
+import { freshModelList } from "./models.ts";
 import { configOverlayPaths, startRun } from "./runner.ts";
 import fc from "./test/properties.ts";
 import { runMarkerPath } from "./tmpsweep.ts";
@@ -230,6 +232,7 @@ identityTest(
 					f.cwd,
 					f.sessionDir,
 					env,
+					null,
 				),
 			).rejects.toThrow(
 				"the merge turn cannot start on model openai-codex/gpt-6.2-sol:max",
@@ -267,6 +270,7 @@ identityTest(
 				f.cwd,
 				f.sessionDir,
 				env,
+				null,
 			);
 			// The probe ran once, on the runtime merge home prepareMergeHome
 			// wrote — never the turn home or the board home.
@@ -312,6 +316,7 @@ identityTest(
 				f.cwd,
 				f.sessionDir,
 				env,
+				null,
 			);
 			expect(probes).toBe(0);
 			// No model: the preflight never runs, so no board read either.
@@ -362,6 +367,7 @@ identityTest(
 				f.cwd,
 				f.sessionDir,
 				env,
+				null,
 			);
 			// The hand-over precedes the probe: the uid owns the scratch dir the
 			// state databases sit behind, so the probe's omp opened them.
@@ -416,6 +422,7 @@ identityTest(
 				f.cwd,
 				f.sessionDir,
 				env,
+				null,
 			);
 			// The board list was consulted: the real probe's catalog lacked the
 			// model, and the fallback resolved it.
@@ -447,7 +454,9 @@ identityTest(
 		delete env.HOME;
 		const probeEnvs: (Record<string, string | undefined> | null)[] = [];
 		setMergeModelProbeForTests(async (probeEnv) => {
-			probeEnvs.push(probeEnv);
+			// Snapshot at probe time: the returned env object keeps mutating after
+			// the preparation, so a live reference would read the final state.
+			probeEnvs.push({ ...probeEnv });
 			return ["openai-codex/gpt-6.2-sol"];
 		});
 		setMergeBoardModelListForTests(async () => []);
@@ -477,6 +486,99 @@ identityTest(
 			setMergeModelProbeForTests(null);
 			setMergeBoardModelListForTests(null);
 			prepared?.release();
+			f.cleanup();
+		}
+	},
+);
+
+// OTTR-1532 (send-back 1): the fallback's default board-list reader —
+// productionBoardModelList → modelList() — is the code that decides the fix in
+// production. This test runs it for real: it primes the reader's process cache
+// through freshModelList with a controlled `omp models --json` payload, calls
+// assertMergeHomeModel with no board-list seam, and clears the cache with a
+// failing spawn afterwards. A production reader that answers an empty list
+// (or a fallback that never consults it) fails this test.
+test("the merge preflight's board fallback reads the board's own model list", async () => {
+	const payload = JSON.stringify({
+		models: [
+			{
+				provider: "zai",
+				kind: "chat",
+				id: "glm-5.3-flash",
+				selector: "zai/glm-5.3-flash",
+				name: "GLM 5.3 Flash",
+				contextWindow: 128000,
+			},
+		],
+	});
+	const spawnOnce = (out: string): typeof spawn => {
+		const child = fakeChild();
+		queueMicrotask(() => {
+			child.stdout?.emit("data", Buffer.from(out));
+			child.emit("close", 0);
+		});
+		return (() => child) as unknown as typeof spawn;
+	};
+	// The merge home's probe lists nothing: the fallback must run.
+	setMergeModelProbeForTests(async () => []);
+	try {
+		// Prime the production reader's process cache.
+		await freshModelList(spawnOnce(payload));
+		await expect(
+			assertMergeHomeModel(
+				{ HOME: "/tmp" },
+				projectTurnUid("ottr"),
+				"zai/glm-5.3-flash:max",
+			),
+		).resolves.toBeUndefined();
+	} finally {
+		setMergeModelProbeForTests(null);
+		// modelList clears its cache on junk output, so no other test sees
+		// the primed catalog.
+		await freshModelList(spawnOnce("not json"));
+	}
+});
+
+// OTTR-1532 (send-back 1): the production wiring of the broker pin is the
+// `o.authBroker` argument at the startRun call site (src/runner.ts). This test
+// runs the real startRun with a card model set and snapshots the probe env at
+// probe time: the explicit grant must ride the probe env, and the ambient
+// poison values must lose.
+identityTest(
+	"the merge dispatch pins the explicit broker grant on the preflight probe env",
+	async () => {
+		const f = fixture();
+		const env: Record<string, string> = {
+			...f.options.env,
+			OMP_AUTH_BROKER_URL: "http://project.invalid",
+			OMP_AUTH_BROKER_TOKEN: "synthetic-project-poison",
+		};
+		delete env.HOME;
+		const probeEnvs: (Record<string, string | undefined> | null)[] = [];
+		setMergeModelProbeForTests(async (probeEnv) => {
+			probeEnvs.push({ ...probeEnv });
+			return ["openai-codex/gpt-6.2-sol"];
+		});
+		const child = fakeChild();
+		try {
+			const handle = await startRun({
+				...f.options,
+				localMerge: {
+					...f.options.localMerge,
+					model: "openai-codex/gpt-6.2-sol:max",
+				},
+				env,
+				launcher: () => child,
+			});
+			expect(probeEnvs).toHaveLength(1);
+			const probeEnv = probeEnvs[0] as Record<string, string | undefined>;
+			expect(probeEnv.OMP_AUTH_BROKER_URL).toBe(f.options.authBroker.url);
+			expect(probeEnv.OMP_AUTH_BROKER_TOKEN).toBe(f.options.authBroker.token);
+			child.emit("close", 0);
+			await handle.done;
+		} finally {
+			setMergeModelProbeForTests(null);
+			setMergeBoardModelListForTests(null);
 			f.cleanup();
 		}
 	},
@@ -1373,6 +1475,7 @@ identityTest(
 				f.cwd,
 				f.sessionDir,
 				env,
+				null,
 			);
 			const effectiveHome = String(env.HOME);
 			// prepareMergeHome replaced HOME with the runtime merge home.
@@ -1508,6 +1611,7 @@ identityTest(
 				f.cwd,
 				f.sessionDir,
 				env,
+				null,
 			);
 			const effectiveHome = String(env.HOME);
 			expect(readFileSync(p.hostsPath, "utf8")).toBe(
@@ -1560,6 +1664,7 @@ identityTest(
 				f.cwd,
 				f.sessionDir,
 				env,
+				null,
 			);
 			const effectiveHome = String(env.HOME);
 			// The gate holds: no pin, no env, no CA copy, no bundle write, even
@@ -1603,6 +1708,7 @@ identityTest(
 				f.cwd,
 				f.sessionDir,
 				env,
+				null,
 			);
 			const effectiveHome = String(env.HOME);
 			expect(readFileSync(p.hostsPath, "utf8")).toBe(p.foreignHosts);
@@ -1632,6 +1738,7 @@ identityTest(
 				f.cwd,
 				f.sessionDir,
 				env2,
+				null,
 			);
 			expect(readFileSync(p.hostsPath, "utf8")).toBe(
 				pinnedHosts(p.foreignHosts),
@@ -1663,6 +1770,7 @@ identityTest(
 				f.cwd,
 				f.sessionDir,
 				gateEnv(f),
+				null,
 			);
 			prepared2 = await prepareLocalMerge(
 				{ ...f.options.localMerge, systemCaPath: p.systemCaPath },
@@ -1670,6 +1778,7 @@ identityTest(
 				f.cwd,
 				sessionDir2,
 				gateEnv(f),
+				null,
 			);
 			expect(readFileSync(p.hostsPath, "utf8")).toBe(
 				pinnedHosts(p.foreignHosts),
@@ -1708,6 +1817,7 @@ identityTest(
 				f.cwd,
 				f.sessionDir,
 				gateEnv(f),
+				null,
 			);
 			// Merge B parks inside applyMirrorWiring: its npm write lands, then
 			// the Maven probe waits on this gate. The npm-probe signal proves B
@@ -1736,6 +1846,7 @@ identityTest(
 				f.cwd,
 				sessionDir2,
 				gateEnv(f),
+				null,
 			);
 			await npmProbeCalled.promise;
 			// A finishes while B is parked at the Maven probe: B's reservation
@@ -1787,6 +1898,7 @@ identityTest(
 					f.cwd,
 					f.sessionDir,
 					gateEnv(f),
+					null,
 				),
 			).rejects.toThrow("maven probe exploded");
 			expect(readFileSync(p.hostsPath, "utf8")).toBe(p.foreignHosts);
@@ -1824,6 +1936,7 @@ identityTest(
 				f.cwd,
 				f.sessionDir,
 				env,
+				null,
 			);
 			const effectiveHome = String(env.HOME);
 			// The write-point trust check refuses: no pin, no env change, no
