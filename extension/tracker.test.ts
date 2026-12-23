@@ -329,6 +329,119 @@ describe("report_outcome refuses once while the session has no name", () => {
 	});
 });
 
+// The failed model call, in the shape omp's session log holds: OTTR-1530's session
+// (01a2a353, 2026-12-23) ended each retry cycle with exactly this record — an
+// assistant message with stopReason "error", empty content, zero usage, and the
+// retry budget's error text. omp hands the same message object to the session_stop
+// event as `last_assistant_message` and inside the settle's `messages`.
+const failedModelCall = {
+	role: "assistant",
+	content: [],
+	api: "anthropic-messages",
+	provider: "anthropic",
+	model: "claude-opus-5-5",
+	usage: {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	},
+	stopReason: "error",
+	timestamp: 1798036516884,
+	errorMessage: "Retry budget exhausted after 10 retries: Connection error.",
+	errorId: 135168,
+	duration: 46808.577170000004,
+	completedAt: 1798036563696,
+};
+// An ordinary settle: the agent answered in text and never called report_outcome.
+const ordinaryStop = {
+	role: "assistant",
+	content: [{ type: "text", text: "Work done; report follows." }],
+	usage: {
+		input: 100,
+		output: 10,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 110,
+		cost: {
+			input: 0.001,
+			output: 0.0001,
+			cacheRead: 0,
+			cacheWrite: 0,
+			total: 0.0011,
+		},
+	},
+	stopReason: "stop",
+	timestamp: 1798036516884,
+};
+// omp's session_stop event (shared-events.d.ts SessionStopEvent): the fields the
+// handler reads. `last_assistant_message` is the settle's last assistant message;
+// omp passes it alongside the settled messages.
+const stopEvent = (messages: unknown[], last?: unknown) => ({
+	type: "session_stop",
+	messages,
+	turn_id: 1,
+	last_assistant_message: last,
+	session_id: "01a2a353",
+	stop_hook_active: false,
+});
+const fireStop = (event?: unknown) =>
+	(stopHandlers[0] as (...args: unknown[]) => unknown)(event);
+
+describe("session_stop nudge", () => {
+	test("a failed model call gets no nudge: the run ends with its error", async () => {
+		await freshTools();
+		expect(
+			fireStop(stopEvent([failedModelCall], failedModelCall)),
+		).toBeUndefined();
+	});
+
+	test("an event without last_assistant_message skips on the log's error record", async () => {
+		await freshTools();
+		expect(fireStop(stopEvent([failedModelCall]))).toBeUndefined();
+	});
+
+	test("an ordinary stop without report_outcome keeps the nudge, text included", async () => {
+		await freshTools();
+		const stop = fireStop(stopEvent([ordinaryStop], ordinaryStop)) as {
+			decision?: string;
+			reason?: string;
+		};
+		expect(stop?.decision).toBe("block");
+		expect(stop?.reason).toBe(
+			"Before finishing, call the report_outcome tool (status ready | answered | integrated | needs_you, " +
+				"a 1-3 line summary, optional details and question). The task tracker reads it to decide what happens next.",
+		);
+	});
+
+	test("the cap holds at two nudges and an error stop consumes none of it", async () => {
+		await freshTools();
+		const ordinary = stopEvent([ordinaryStop], ordinaryStop);
+		expect(fireStop(ordinary)).toMatchObject({ decision: "block" });
+		// The failed model call: no nudge, and the cap does not move.
+		expect(
+			fireStop(stopEvent([failedModelCall], failedModelCall)),
+		).toBeUndefined();
+		expect(fireStop(ordinary)).toMatchObject({ decision: "block" });
+		expect(fireStop(ordinary)).toBeUndefined();
+	});
+
+	test("a stop that is not a failed model call keeps the nudge", async () => {
+		await freshTools();
+		const aborted = {
+			...ordinaryStop,
+			stopReason: "aborted",
+			errorMessage: "aborted by user",
+		};
+		const stop = fireStop(stopEvent([aborted], aborted)) as {
+			decision?: string;
+		};
+		expect(stop?.decision).toBe("block");
+	});
+});
+
 describe("report_outcome applies the pinned session name", () => {
 	const call = (tools: Record<string, RegisteredTool>) =>
 		tools.report_outcome!.execute("t1", { status: "ready", summary: "done" });

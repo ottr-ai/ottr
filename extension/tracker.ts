@@ -1275,6 +1275,53 @@ async function readProjectTree(
 	return `Snapshot of ${project} at ${sha} (ref ${ref}): ${dest}\nCommitted files only, read-only, removed when this turn ends.`;
 }
 
+// omp's session_stop event (shared-events.d.ts SessionStopEvent): only the fields
+// the stop check reads. The event stays untyped here, like the other handlers'.
+interface SessionStopEventShape {
+	messages?: unknown;
+	last_assistant_message?: unknown;
+}
+// The assistant-message fields the stop check reads (pi-ai's AssistantMessage:
+// role, stopReason). The event is outside-controlled, so the reads narrow instead
+// of casting to omp's real type, which this extension does not install.
+interface AssistantMessageShape {
+	role?: unknown;
+	stopReason?: unknown;
+}
+
+/** True when the record is an assistant message (the role tag omp writes). */
+function isAssistantMessage(v: unknown): v is AssistantMessageShape {
+	return (
+		typeof v === "object" && v !== null && "role" in v && v.role === "assistant"
+	);
+}
+
+/** The settled turn's last assistant message: omp's `last_assistant_message`, else
+ * the last `role:"assistant"` entry of the settle's messages — the same record the
+ * session log holds as `{type:"message", message:{role:"assistant",...}}`. */
+function lastAssistantMessageOf(
+	event: unknown,
+): AssistantMessageShape | undefined {
+	if (typeof event !== "object" || event === null) return undefined;
+	const e = event as SessionStopEventShape;
+	if (isAssistantMessage(e.last_assistant_message))
+		return e.last_assistant_message;
+	if (Array.isArray(e.messages)) {
+		for (let i = e.messages.length - 1; i >= 0; i--) {
+			if (isAssistantMessage(e.messages[i])) return e.messages[i];
+		}
+	}
+	return undefined;
+}
+
+/** The failed-model-call stop (OTTR-1533): the last assistant message carries
+ * stopReason "error" — the provider's retry budget is exhausted, the turn billed
+ * nothing and made no progress a nudge could report. */
+function lastStopIsFailedModelCall(event: unknown): boolean {
+	const last = lastAssistantMessageOf(event);
+	return last !== undefined && last.stopReason === "error";
+}
+
 export default function (pi: Pi) {
 	const z = pi.zod;
 
@@ -1957,9 +2004,17 @@ export default function (pi: Pi) {
 		});
 	}
 
-	pi.on("session_stop", () => {
+	// The stop nudge. omp fires session_stop with the settled turn's messages and
+	// its last assistant message (shared-events.d.ts SessionStopEvent). OTTR-1533:
+	// a dead provider settles with stopReason "error" (retry budget exhausted);
+	// blocking there started two more full retry cycles (~10 min each, $0 billed)
+	// before the run could end. An error stop gets no nudge, so the run ends with
+	// the failure it already has; every other stop without report_outcome keeps
+	// the nudge, its text and its cap.
+	pi.on("session_stop", (event: unknown) => {
 		if (asked && !reported) return undefined;
 		if (!reported && blocks < 2) {
+			if (lastStopIsFailedModelCall(event)) return undefined;
 			blocks += 1;
 			return {
 				decision: "block",
