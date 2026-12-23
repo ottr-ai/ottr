@@ -8511,3 +8511,121 @@ describe("startRun extra CA (OTTR-1507)", () => {
 		}
 	});
 });
+
+describe("startRun worker extra CA (OTTR-1531)", () => {
+	// The compose server sets NODE_EXTRA_CA_CERTS to the mirror CA path even with the
+	// mirror profile off; a worker turn that inherits a missing path fails every model call.
+	const caOmp = compiledFakeOmp(
+		"ottr-ca-omp-",
+		"fake-omp-ca.exe",
+		[
+			'process.stdout.write("CA " + JSON.stringify(process.env.NODE_EXTRA_CA_CERTS ?? null) + "\\n");',
+			'process.stdout.write(JSON.stringify({ type: "session", id: "sess-ca" }) + "\\n");',
+			'process.stdout.write(JSON.stringify({ type: "agent_end", isTerminal: true }) + "\\n");',
+			"process.exit(0);",
+		].join("\n"),
+	);
+
+	async function withServerCa<T>(
+		value: string,
+		run: () => Promise<T>,
+	): Promise<T> {
+		const saved = process.env.NODE_EXTRA_CA_CERTS;
+		process.env.NODE_EXTRA_CA_CERTS = value;
+		try {
+			return await run();
+		} finally {
+			if (saved === undefined) delete process.env.NODE_EXTRA_CA_CERTS;
+			else process.env.NODE_EXTRA_CA_CERTS = saved;
+		}
+	}
+
+	/** One worker turn through a real worker daemon; returns the CA value omp saw. */
+	async function caOnWorker(dir: string): Promise<string | null> {
+		const server = serveWorker({ port: 0, ompPath: caOmp, token: "tok" });
+		try {
+			const logPath = join(dir, `run-${crypto.randomUUID()}.log`);
+			const { done } = await startRun({
+				cwd: dir,
+				prompt: "do it",
+				sessionDir: join(dir, "sessions"),
+				extensionPath: join(dir, "ext.ts"),
+				resumeId: null,
+				logPath,
+				dataRoot: dir,
+				worker: { urls: [`http://127.0.0.1:${server.port}`], token: "tok" },
+				launcher: (() => {
+					throw new Error("a worker turn must never spawn locally");
+				}) as RunLauncher,
+			});
+			expect((await done).exitCode).toBe(0);
+			const line = readFileSync(logPath, "utf8")
+				.split("\n")
+				.find((l) => l.startsWith("CA "));
+			expect(line).toBeDefined();
+			return JSON.parse(line!.slice(3)) as string | null;
+		} finally {
+			server.stop(true);
+		}
+	}
+
+	test("a missing server CA path never reaches the omp child on the worker", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "ottr-worker-ca-"));
+		try {
+			const missing = join(dir, "_mirror", "ca.pem");
+			expect(await withServerCa(missing, () => caOnWorker(dir))).toBeNull();
+			// An inline PEM names no file: it holds on every host and stays.
+			const inline = "-----BEGIN CERTIFICATE-----MIIB-----END CERTIFICATE-----";
+			expect(await withServerCa(inline, () => caOnWorker(dir))).toBe(inline);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("the run request carries no server CA path, even one the server has", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "ottr-worker-ca-req-"));
+		const bodies: WorkerRequest[] = [];
+		const server = Bun.serve({
+			port: 0,
+			fetch: async (req) => {
+				bodies.push((await req.json()) as WorkerRequest);
+				return new Response(
+					`${JSON.stringify({ [WORKER_DONE]: { exitCode: 0, stderrTail: "" } })}\n`,
+				);
+			},
+		});
+		try {
+			// The path exists here, on the server: the worker resolves it on its own
+			// filesystem, so the server's path never rides the request.
+			const present = join(dir, "ca.pem");
+			writeFileSync(present, "-----BEGIN CERTIFICATE-----\n");
+			const inline = "-----BEGIN CERTIFICATE-----MIIB-----END CERTIFICATE-----";
+			for (const value of [present, inline])
+				await withServerCa(value, async () => {
+					const { done } = await startRun({
+						cwd: dir,
+						prompt: "do it",
+						sessionDir: join(dir, "sessions"),
+						extensionPath: join(dir, "ext.ts"),
+						resumeId: null,
+						logPath: join(dir, "run.log"),
+						dataRoot: dir,
+						worker: {
+							urls: [`http://127.0.0.1:${server.port}`],
+							token: "tok",
+						},
+						launcher: (() => {
+							throw new Error("a worker turn must never spawn locally");
+						}) as RunLauncher,
+					});
+					expect((await done).exitCode).toBe(0);
+				});
+			expect(bodies).toHaveLength(2);
+			expect(Object.hasOwn(bodies[0]!.env, "NODE_EXTRA_CA_CERTS")).toBe(false);
+			expect(bodies[1]!.env.NODE_EXTRA_CA_CERTS).toBe(inline);
+		} finally {
+			server.stop(true);
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}, 30_000);
+});

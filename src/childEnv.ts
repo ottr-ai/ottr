@@ -27,6 +27,19 @@ export function dropMissingExtraCa(
 }
 
 /**
+ * Deletes, in place, a NODE_EXTRA_CA_CERTS path from an env that leaves this
+ * host (OTTR-1531): the path names a file on this filesystem, not on the worker,
+ * and a missing CA file makes every omp model call fail with "Connection error".
+ * The worker supplies its own value (its container env, its per-turn mirror CA).
+ * An inline PEM value names no file and stays.
+ */
+export function dropExtraCaPath(env: Record<string, string | undefined>): void {
+	const value = env.NODE_EXTRA_CA_CERTS?.trim();
+	if (!value || value.includes("-----BEGIN")) return;
+	delete env.NODE_EXTRA_CA_CERTS;
+}
+
+/**
  * Deletes, in place, every credential and state-pointer name a local child must
  * never inherit. runner.ts childEnv strips this list for agent turns; the merge
  * gates (worktree.ts runMergeGates) strip it too, because they run repository

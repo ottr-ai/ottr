@@ -17,7 +17,11 @@ import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { aptListPath } from "./apt.ts";
 import { prepareTurnCache, serverTurnCacheRoot } from "./cachesweep.ts";
-import { dropMissingExtraCa, stripServerChildEnv } from "./childEnv.ts";
+import {
+	dropExtraCaPath,
+	dropMissingExtraCa,
+	stripServerChildEnv,
+} from "./childEnv.ts";
 import { mkdirBelow, touchBelow, writeBelow } from "./confine.ts";
 import { devNullGuard } from "./devNullGuard.ts";
 import { errmsg } from "./errmsg.ts";
@@ -2912,8 +2916,13 @@ function startWorkerRun(s: RunStart, worker: WorkerTarget): RunHandle {
 	// find no credentials. When the shared home holds an agent layer, the pin replaces the
 	// strip only with layer paths inside the shared home (HOME moves to the resolved layer,
 	// PI_CODING_AGENT_DIR to its agent dir); the board's private pins stay stripped.
+	// OTTR-1531: a CA path in the server's env names a file on the server's filesystem;
+	// on a worker that lacks it, every omp model call fails. The worker supplies its own
+	// value (container env, per-turn mirror CA); an inline PEM rides along.
+	const serverEnv = { ...process.env };
+	dropExtraCaPath(serverEnv);
 	const workerBase = withoutGitAuth({
-		...process.env,
+		...serverEnv,
 		...o.env,
 		GH_TOKEN: undefined,
 		GITHUB_TOKEN: undefined,

@@ -633,6 +633,53 @@ describe("serveWorker", () => {
 		}
 	}, 30_000);
 
+	test("omp gets an existing per-turn CA path and loses one this worker lacks (OTTR-1531)", async () => {
+		const saved = process.env.NODE_EXTRA_CA_CERTS;
+		delete process.env.NODE_EXTRA_CA_CERTS;
+		const caEnv = async (
+			id: string,
+			env: Record<string, string>,
+		): Promise<Record<string, string>> => {
+			const url = start({ ompPath: process.execPath });
+			const res = await fetch(`${url}/run`, {
+				method: "POST",
+				headers: { "content-type": "application/json", "x-otwr-token": "tok" },
+				body: JSON.stringify({
+					id,
+					argv: [envDumpPath],
+					cwd: dir,
+					stdin: "",
+					env,
+				}),
+			});
+			return JSON.parse((await readLines(res))[0] ?? "") as Record<
+				string,
+				string
+			>;
+		};
+		try {
+			// The mirror wiring's per-turn CA shape: a file in the turn home.
+			const turnCa = join(dir, "ca-home", ".ottr-mirror", "ca.pem");
+			mkdirSync(join(dir, "ca-home", ".ottr-mirror"), { recursive: true });
+			writeFileSync(turnCa, "-----BEGIN CERTIFICATE-----\n");
+			const kept = await caEnv("r-ca-kept", { NODE_EXTRA_CA_CERTS: turnCa });
+			expect(kept.NODE_EXTRA_CA_CERTS).toBe(turnCa);
+			const missing = join(dir, "_mirror", "ca.pem");
+			const dropped = await caEnv("r-ca-drop", {
+				NODE_EXTRA_CA_CERTS: missing,
+			});
+			expect(dropped).not.toHaveProperty("NODE_EXTRA_CA_CERTS");
+			// The container's own missing path drops the same way.
+			process.env.NODE_EXTRA_CA_CERTS = missing;
+			const container = await caEnv("r-ca-container", { FOO: "bar" });
+			expect(container).not.toHaveProperty("NODE_EXTRA_CA_CERTS");
+			expect(container).toHaveProperty("FOO", "bar");
+		} finally {
+			if (saved === undefined) delete process.env.NODE_EXTRA_CA_CERTS;
+			else process.env.NODE_EXTRA_CA_CERTS = saved;
+		}
+	}, 30_000);
+
 	test("worker children retain test variables but reject production URLs from every source", async () => {
 		const inherited = {
 			OTTR_DATABASE_URL: crypto.randomUUID(),

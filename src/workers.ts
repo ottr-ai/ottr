@@ -27,6 +27,7 @@ import { ensurePackages as ensureAptPackages, parseAptTxt } from "./apt.ts";
 import { secretsEqual } from "./auth.ts";
 import { prepareTurnCache } from "./cachesweep.ts";
 import { CANARY_SCRIPT } from "./canaryTurn.ts";
+import { dropMissingExtraCa } from "./childEnv.ts";
 import { pidAlive } from "./dblock.ts";
 import { devNullGuard } from "./devNullGuard.ts";
 import { type CollectHostFaultsOpts, collectHostFaults } from "./hostFaults.ts";
@@ -1471,6 +1472,10 @@ function runChildEnv(
 	// sealed credential store; a turn inherits it from neither the container env
 	// nor a request env.
 	delete env.OTTR_SECRET_KEY;
+	// OTTR-1531: a CA path this worker lacks (from the request or the container env)
+	// makes every omp model call fail. Dropped before the mirror wiring, which merges a
+	// foreign value into the per-turn CA and refuses the npm wire for a missing one.
+	dropMissingExtraCa(env);
 	// The tools link dir is per tool set: project pins, then _all pins, then the container
 	// PATH. The daemon's own PATH never changes, and two projects never see each
 	// other's pins because the dir is keyed by the project's own tool set.

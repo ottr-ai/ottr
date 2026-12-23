@@ -269,6 +269,11 @@ Trust for the pinned name reaches every consumer that needs it:
   so the value must be a regular file — a directory throws `EISDIR` there
   (OTTR-1508). If the foreign value names nothing readable, the mirror stays
   off for npm instead of leaving clients with less trust than before.
+- A work turn never carries the server's `NODE_EXTRA_CA_CERTS` path
+  (OTTR-1531): the board drops a path value from the server env before it
+  sends the worker run request, and the worker drops a path that its own
+  filesystem lacks before the wiring runs. An inline PEM value stays. So a
+  foreign value on a worker comes only from the worker container env.
 
 The added CA signs only the `registry.npmjs.org` server certificate, so no
 other TLS call in the turn (providers, GitHub) changes identity. The pinned
