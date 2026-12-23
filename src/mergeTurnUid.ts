@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { chmodSync, chownSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
+import { cacheSeedRoot, seedMergeCache } from "./cacheSeeds.ts";
 import { prepareTurnCache } from "./cachesweep.ts";
 import { errmsg } from "./errmsg.ts";
 import { boardOmpHome } from "./login.ts";
@@ -19,7 +20,7 @@ import {
 } from "./mirror.ts";
 import { selectorError } from "./modelRoles.ts";
 import { parseModelOptions } from "./models.ts";
-import { runMarkerPath, touchRunMarker } from "./tmpsweep.ts";
+import { formatBytes, runMarkerPath, touchRunMarker } from "./tmpsweep.ts";
 import {
 	closeProjectDir,
 	ensureProjectIdentity,
@@ -309,6 +310,19 @@ export async function prepareLocalMerge(
 		// hand-over. The wiring below still writes the gradle state as the
 		// daemon; the daemon's writes do not depend on the parent's owner.
 		chownSync(scratch, ids.uid, ids.gid);
+		// OTTR-1528 (docs/specs/cache-seeds.md): board seeds fill the fresh
+		// xdg-cache before any child runs, so the merge skips registry fetches.
+		const seedRoot = cacheSeedRoot(boardHome);
+		const seeded = seedMergeCache(
+			seedRoot,
+			project,
+			env.XDG_CACHE_HOME as string,
+			ids,
+		);
+		if (seeded.files > 0)
+			console.log(
+				`cache seeds: ${project}: ${seeded.files} files (${formatBytes(seeded.bytes)}) from ${seedRoot}`,
+			);
 		// OTTR-1470: the model preflight runs on the prepared home, before the
 		// slower mirror wiring: a model the merge home cannot resolve fails the
 		// turn here, so the card parks with the model named instead of omp's

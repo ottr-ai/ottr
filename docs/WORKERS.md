@@ -767,6 +767,33 @@ installs only. The image carries no JDK and no Maven; it carries `python3` and
     openjdk-21-jdk-headless
     maven
 
+### Cache seeds for merge turns
+
+A merge turn starts with an empty Gradle home and an empty `XDG_CACHE_HOME`, so
+each merge downloads what its gates need again. A registry that answers HTTP 429
+then parks the merge. For large pinned Maven files, the board keeps a seed store on
+the server: `<board home>/.ottr/cache-seeds/<project>/xdg/` (on compose,
+`/etc/ottr/home/.ottr/cache-seeds`, a server-only volume). Before each merge turn of
+the project starts, the board copies every file of that tree to the same relative
+path below the turn's `XDG_CACHE_HOME`. Spec:
+[docs/specs/cache-seeds.md](specs/cache-seeds.md).
+
+Fill the store with the seed command. It verifies each jar against the SHA-512 that
+Maven Central publishes and tries a second download host when one answers 429.
+Clipshelf's Robolectric jars, for example:
+
+    docker compose exec server bun /app/src/cacheSeedFetch.ts maven \
+      --project clipshelf \
+      --dir clipshelf/robolectric-all/14-robolectric-10818077-i7_15-robolectric-12650502-i7 \
+      org.robolectric:android-all-instrumented:14-robolectric-10818077-i7 \
+      org.robolectric:android-all-instrumented:15-robolectric-12650502-i7
+
+The command exits 0 when every file is present or seeded, and 1 when one failed. A
+failed line names each host's status and, for a 429, the Retry-After time. When
+Clipshelf changes its Robolectric versions, run the command again with the new
+versions in `--dir` and in the coordinates. Clipshelf joins the versions with `_` to
+make the directory name.
+
 ### The compose mirror profile
 
 The stack runs local npm and Maven caches when the compose `mirror` profile

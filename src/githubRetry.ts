@@ -116,7 +116,7 @@ export function parseRetryWait(
 }
 
 /** Retry-After: delay-seconds or an HTTP-date; `null` when the value is neither. */
-function retryAfterMs(value: string, now: number): number | null {
+export function retryAfterMs(value: string, now: number): number | null {
 	const raw = value.trim();
 	const secs = Number(raw);
 	if (raw !== "" && Number.isFinite(secs)) return Math.max(0, secs * 1000);

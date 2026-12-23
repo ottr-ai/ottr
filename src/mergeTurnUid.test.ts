@@ -542,6 +542,82 @@ printf '{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","c
 		},
 	);
 
+	identityTest(
+		"seeded cache store lands read-only in the child's XDG_CACHE_HOME",
+		async () => {
+			const f = fixture();
+			try {
+				const seedDir = join(
+					f.boardHome,
+					".ottr",
+					"cache-seeds",
+					project,
+					"xdg",
+					"clipshelf",
+					"robolectric-all",
+					"ids",
+				);
+				mkdirSync(seedDir, { recursive: true, mode: 0o755 });
+				for (let dir = seedDir; dir !== f.boardHome; dir = dirname(dir))
+					chmodSync(dir, 0o755);
+				const jar = join(seedDir, "android-all-instrumented-x.jar");
+				writeFileSync(jar, "synthetic-robolectric-jar", { mode: 0o444 });
+				const handle = await startRun({
+					...f.options,
+					launcher: (_command, _args, options) =>
+						spawn(
+							"/bin/sh",
+							[
+								"-c",
+								`
+set -eu
+f="$XDG_CACHE_HOME/clipshelf/robolectric-all/ids/android-all-instrumented-x.jar"
+test "$(cat "$f")" = synthetic-robolectric-jar
+if (printf x >> "$f") 2>/dev/null; then exit 9; fi
+printf '{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","content":[{"type":"text","text":"seeded"}]}]}\\n'
+`,
+							],
+							options,
+						),
+				});
+				const result = await handle.done;
+				expect(result.stderrTail).toBe("");
+				expect(result.exitCode).toBe(0);
+				expect(result.finalText).toBe("seeded");
+			} finally {
+				f.cleanup();
+			}
+		},
+	);
+
+	identityTest(
+		"a symlink in the cache seed store refuses prep and launches no child",
+		async () => {
+			const f = fixture();
+			try {
+				const xdg = join(f.boardHome, ".ottr", "cache-seeds", project, "xdg");
+				mkdirSync(xdg, { recursive: true, mode: 0o755 });
+				for (let dir = xdg; dir !== f.boardHome; dir = dirname(dir))
+					chmodSync(dir, 0o755);
+				const link = join(xdg, "planted");
+				symlinkSync("/etc/passwd", link);
+				let launches = 0;
+				await expect(
+					startRun({
+						...f.options,
+						launcher: () => {
+							launches++;
+							return fakeChild();
+						},
+					}),
+				).rejects.toThrow(link);
+				expect(launches).toBe(0);
+			} finally {
+				f.cleanup();
+			}
+		},
+	);
+
 	identityTest.each([0o022, 0o077])(
 		"real local child uses the project uid, protected config, writable state, scratch, cache and sessions under umask %i",
 		async (umask) => {
