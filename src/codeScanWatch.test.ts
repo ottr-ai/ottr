@@ -1055,6 +1055,47 @@ describe("createCodeScanWatcher", () => {
 		});
 	});
 
+	test("a cancelled follow-up beside a landed card never re-files its numbers", async () => {
+		const s = await setup();
+		s.open([alert(1), alert(2)]);
+		await s.watcher.tick();
+		const landed = (await s.cards())[0]!;
+		await s.store.updateTask(landed.id, { stage: "done" });
+		s.advance(60_000);
+		s.open([alert(1), alert(2), alert(3)]);
+		await s.watcher.tick();
+		const followUp = (await s.cards()).find((c) => c.id !== landed.id)!;
+		await s.store.cancelCodeScanCard(followUp.id, T0);
+		// Same open set: the cancelled follow-up's row keeps its skip mark. Its
+		// number has a row, so it neither appends nor files a duplicate card.
+		s.advance(60_000);
+		await s.watcher.tick();
+		expect(s.logs).toEqual([]);
+		expect((await s.cards()).length).toBe(2);
+		expect(await s.store.getCodeScanAlert(3)).toMatchObject({
+			taskId: followUp.id,
+			skipped: true,
+		});
+		// A new number files a follow-up with that number alone; the cancelled
+		// number stays the user's "do not file".
+		s.advance(60_000);
+		s.open([alert(1), alert(2), alert(3), alert(4)]);
+		await s.watcher.tick();
+		expect(s.logs).toEqual([]);
+		const next = (await s.cards()).find(
+			(c) => c.id !== landed.id && c.id !== followUp.id,
+		)!;
+		expect(next.title).toBe("Code scanning: js/a (1 alerts)");
+		expect(await s.store.getCodeScanAlert(4)).toMatchObject({
+			taskId: next.id,
+			skipped: false,
+		});
+		expect(await s.store.getCodeScanAlert(3)).toMatchObject({
+			taskId: followUp.id,
+			skipped: true,
+		});
+	});
+
 	test("a 403 or 404 fetch logs one line and files nothing", async () => {
 		const a = await setup();
 		a.failWith("gh: Advanced Security must be enabled (HTTP 403)");
