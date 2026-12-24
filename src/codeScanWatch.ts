@@ -374,8 +374,10 @@ export function createCodeScanWatcher(deps: {
 			const autoStart = settings.codeScanAutoStart === true;
 			const t = now();
 			await store.skipCancelledCodeScanCards();
-			// Known open rows, via the rule cards: a cancelled card's rows are skipped,
-			// so they never file again until the rule's refile below resets them.
+			// Known open rows (skipped = 0), via the rule cards: the removal pass
+			// drops the ones a complete fetch no longer lists. A cancelled card's
+			// rows are skipped, so they are not known here; the filing pass reads
+			// each number's own row to keep them from filing again.
 			const known = new Set<number>();
 			const ruleByTask = new Map<string, string>();
 			// One entry per card, not per row: a card's rows all carry its rule, so a
