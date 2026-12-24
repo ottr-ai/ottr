@@ -5,6 +5,7 @@
 import type { Stats } from "node:fs";
 import {
 	closeSync,
+	constants,
 	fstatSync,
 	openSync,
 	readdirSync,
@@ -197,10 +198,39 @@ export function sessionContext(
 	return null;
 }
 
+// The sessions dir is worker-writable (the turn uid owns it since v0.6.0), so a planted
+// entry is possible. O_NOFOLLOW refuses a symlink (a read of another project's
+// transcript); O_NONBLOCK keeps a planted FIFO from blocking the board's only thread on
+// open; fstat refuses anything but a regular file. The refusals of confine.ts's
+// readBoundedFile, in sync shape for the request-path readers below.
+const O_NOFOLLOW = constants.O_NOFOLLOW ?? 0;
+const O_NONBLOCK = constants.O_NONBLOCK ?? 0;
+
+/** Opens one transcript file with those refusals. Throws "refusing <file>"; the readers
+ *  below turn that into null. */
+function openTranscript(file: string): number {
+	let fd: number;
+	try {
+		fd = openSync(file, constants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ELOOP")
+			throw new Error(`refusing ${file}: a symlink`);
+		throw err;
+	}
+	try {
+		if (!fstatSync(fd).isFile())
+			throw new Error(`refusing ${file}: not a regular file`);
+		return fd;
+	} catch (err) {
+		closeSync(fd);
+		throw err;
+	}
+}
+
 /** The file's last ≤1 MiB as lines, dropping a partial first line; null when unreadable. */
 function tailLines(file: string): string[] | null {
 	try {
-		const fd = openSync(file, "r");
+		const fd = openTranscript(file);
 		try {
 			const size = fstatSync(fd).size;
 			// ponytail: 1 MiB tail read; a last assistant message line longer than the window is reported as no data. Scan the whole file if that ever matters.
@@ -441,7 +471,7 @@ export function titleProblem(title: string): string | null {
 /** omp's per-file pieces of firstSessionTitle: the latest title from line 1, and the first title_change record. */
 function latestTitle(file: string): string | null {
 	try {
-		const fd = openSync(file, "r");
+		const fd = openTranscript(file);
 		try {
 			// ponytail: 4 KiB first-line read; omp pads line 1 to a fixed width well under this.
 			const buf = Buffer.alloc(4096);

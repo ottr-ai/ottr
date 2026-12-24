@@ -1,8 +1,10 @@
 // Pure readers of omp's JSONL transcripts, tested directly against temp dirs —
 // no store fixture (SQLite, WAL, instance lock) needed.
 import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
 	appendFileSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -919,4 +921,89 @@ describe("OTTR-1442 byte-level title scan", () => {
 			{ seed: 1379, numRuns: 150 },
 		);
 	});
+});
+
+// OTTR-1549: the sessions dir is worker-writable (the turn uid owns it since v0.6.0),
+// so a planted FIFO must not block the board's only thread on open, and a planted
+// symlink must not read another project's transcript. The readers are sync, so the
+// pre-fix blocking open would hang this test process: each scenario runs the real
+// exported sessionContext and firstSessionTitle in a child process bounded by
+// spawnSync's 5 s timeout, and asserts null within 1 second (validation job
+// val-1798076495-fa57e996 blocked 5 s on the FIFO and read the symlink's target).
+describe("OTTR-1549 planted FIFO and symlink in the sessions dir", () => {
+	const fifoOk =
+		process.platform === "linux" &&
+		spawnSync("sh", ["-c", "command -v mkfifo"]).status === 0;
+
+	// Runtime-selected specifier (path passed to the child via env): a static import
+	// cannot target the parent's file URL from inside `bun -e`.
+	const sessionMod = new URL("./session.ts", import.meta.url).href;
+	const READER_SCRIPT = `
+		const { sessionContext, firstSessionTitle } = await import(process.env.SESSION_MOD);
+		const dir = process.env.SESSIONS_DIR;
+		const sid = process.env.SESSION_ID;
+		const t0 = performance.now();
+		const ctx = sessionContext(dir, sid);
+		const ctxMs = Math.round(performance.now() - t0);
+		const t1 = performance.now();
+		const title = firstSessionTitle(dir, sid);
+		const titleMs = Math.round(performance.now() - t1);
+		console.log(JSON.stringify({ ctx, ctxMs, title, titleMs }));
+	`;
+	const reader = (d: string, sid: string) => {
+		const p = Bun.spawnSync([process.execPath, "-e", READER_SCRIPT], {
+			stdout: "pipe",
+			stderr: "pipe",
+			env: {
+				...process.env,
+				SESSION_MOD: sessionMod,
+				SESSIONS_DIR: d,
+				SESSION_ID: sid,
+			},
+			timeout: 5000,
+		});
+		expect(p.exitCode).toBe(0);
+		return JSON.parse(p.stdout.toString()) as {
+			ctx: unknown;
+			ctxMs: number;
+			title: unknown;
+			titleMs: number;
+		};
+	};
+
+	test.skipIf(!fifoOk)(
+		"a FIFO with a session-file name returns null within 1 second, never blocks",
+		() => {
+			const d = dir("ottr-1549-fifo");
+			const f = join(d, "1_abc.jsonl");
+			expect(spawnSync("mkfifo", [f]).status).toBe(0);
+			expect(lstatSync(f).isFIFO()).toBe(true);
+			const r = reader(d, "abc");
+			expect(r.ctx).toBeNull();
+			expect(r.ctxMs).toBeLessThan(1000);
+			expect(r.title).toBeNull();
+			expect(r.titleMs).toBeLessThan(1000);
+		},
+	);
+
+	test.skipIf(!fifoOk)(
+		"a symlink with a session-file name returns null, never the target's data",
+		() => {
+			const d = dir("ottr-1549-symlink");
+			const target = join(dir("ottr-1549-symlink-target"), "9_x.jsonl");
+			writeFileSync(
+				target,
+				'{"type":"title","v":1,"title":"OTHER PROJECT SECRET TITLE"}\n{"type":"session"}\n',
+			);
+			// The fixture target really holds readable data: the null below is the
+			// guard, not a broken fixture.
+			expect(readFileSync(target, "utf8")).toContain(
+				"OTHER PROJECT SECRET TITLE",
+			);
+			symlinkSync(target, join(d, "1_abc.jsonl"));
+			const r = reader(d, "abc");
+			expect(r.ctx).toBeNull();
+			expect(r.title).toBeNull();
+		},
+	);
 });
