@@ -127,6 +127,31 @@ describe("handleLlm", () => {
 		expect(JSON.stringify(hit?.headers)).not.toContain(token);
 	});
 
+	test("operator-wide gateway routes answer 404 and never reach the gateway", async () => {
+		const token = tokens.issue(grant);
+		seen.length = 0;
+		// /v1/usage and /v1/credentials/check report over every stored credential; the
+		// gateway keeps them operator-only, and the proxy must not hand them to a VM under
+		// the board's master token (OTTR-1546).
+		for (const path of [
+			"/llm/v1/usage",
+			"/llm/v1/credentials/check",
+			"/llm/v1/systemone",
+		]) {
+			const res = await fetch(at(path), {
+				headers: { authorization: `Bearer ${token}` },
+			});
+			expect(`${path} ${res.status}`).toBe(`${path} 404`);
+		}
+		// Nothing reached the upstream; a model-call path still does.
+		expect(seen).toEqual([]);
+		const res = await fetch(at("/llm/v1/models"), {
+			headers: { authorization: `Bearer ${token}` },
+		});
+		expect(res.status).toBe(201);
+		expect(seen.map((s) => s.path)).toEqual(["/v1/models"]);
+	});
+
 	test("no token, an unknown or a revoked token gets 401 and never reaches the gateway", async () => {
 		const token = tokens.issue(grant);
 		tokens.revoke(token);

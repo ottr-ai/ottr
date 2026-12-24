@@ -102,6 +102,24 @@ export async function proxyTo(
 	});
 }
 
+/**
+ * The gateway routes a VM's provider traffic may reach: the model-call endpoints (omp
+ * auth-gateway serves /v1/chat/completions, /v1/messages and /v1/responses for the provider
+ * APIs, /v1/pi/stream for pi-native streaming) and the model lists. The gateway's remaining
+ * routes answer operator-wide questions — usage and credential health over every stored
+ * credential, judge, image and audio — and the proxy would carry them under the board's
+ * master token, so they answer 404 here instead (OTTR-1546). Methods stay unchecked: a wrong
+ * method on an allowed path reaches the gateway, which rejects it with its own 404.
+ */
+const LLM_PATHS: Record<string, true> = {
+	"/v1/chat/completions": true,
+	"/v1/messages": true,
+	"/v1/responses": true,
+	"/v1/pi/stream": true,
+	"/v1/pi/models": true,
+	"/v1/models": true,
+};
+
 /** VM provider traffic: `/llm/*` → the board's local auth-gateway, which holds the credentials. */
 export function handleLlm(
 	req: Request,
@@ -109,6 +127,8 @@ export function handleLlm(
 ): Promise<Response> {
 	if (o.tokens.check(vmTokenOf(req)) === null)
 		return Promise.resolve(text("unauthorized", 401));
+	if (LLM_PATHS[new URL(req.url).pathname.slice("/llm".length)] !== true)
+		return Promise.resolve(text("not found", 404));
 	if (o.gateway === null)
 		return Promise.resolve(text("the board's LLM gateway is not running", 503));
 	return proxyTo(req, {
