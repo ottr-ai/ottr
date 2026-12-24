@@ -35,6 +35,7 @@ import {
 	readBelow,
 	readBoundedFile,
 	readRegular,
+	readRegularNoFollow,
 	readTailBounded,
 	removeBelow,
 	renameBelow,
@@ -778,6 +779,26 @@ describe("a FIFO in place of the task log", () => {
 			);
 		},
 	);
+});
+
+describe("readRegularNoFollow", () => {
+	test("refuses a final symlink, not follows it", () => {
+		const { anchor } = fixture();
+		const target = join(anchor, "target");
+		writeFileSync(target, "secret bytes");
+		const link = join(anchor, "link");
+		symlinkSync(target, link);
+		expect(() => readRegularNoFollow(link, 1024 * 1024)).toThrow(
+			/refusing .*: a symlink/,
+		);
+	});
+
+	test("reads a regular file", () => {
+		const { anchor } = fixture();
+		const f = join(anchor, "f");
+		writeFileSync(f, "bytes");
+		expect(readRegularNoFollow(f, 1024 * 1024).toString()).toBe("bytes");
+	});
 });
 
 describe("readBoundedFile", () => {

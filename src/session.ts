@@ -15,7 +15,11 @@ import {
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 
-import { isSizeRefusal, readBoundedFile, readRegular } from "./confine.ts";
+import {
+	isSizeRefusal,
+	readBoundedFile,
+	readRegularNoFollow,
+} from "./confine.ts";
 
 import type { SessionContext } from "./types.ts";
 
@@ -96,7 +100,7 @@ export function sessionModel(
 	if (file === null) return null;
 	let text: string;
 	try {
-		text = readRegular(file, TRANSCRIPT_MAX_BYTES).toString("utf8");
+		text = readRegularNoFollow(file, TRANSCRIPT_MAX_BYTES).toString("utf8");
 	} catch {
 		return null; // unreadable or over-cap file -> no model
 	}
@@ -536,7 +540,7 @@ export function topTitleChanges(file: string): string[] {
 	if (cached !== undefined) return cached;
 	let buf: Buffer;
 	try {
-		buf = readRegular(file, TRANSCRIPT_MAX_BYTES);
+		buf = readRegularNoFollow(file, TRANSCRIPT_MAX_BYTES);
 	} catch {
 		return []; // unreadable or over-cap -> no titles; uncached, a later state may read
 	}

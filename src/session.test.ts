@@ -523,6 +523,31 @@ describe("readTranscript", () => {
 		expect(sessionModel(d, sid)).toBeNull();
 	});
 
+	test("the sync whole-file readers refuse a planted symlink, not follow it", () => {
+		const d = dir("sync-symlink-main");
+		const other = dir("sync-symlink-target");
+		writeFileSync(
+			join(other, "other-project.jsonl"),
+			'{"type":"title_change","title":"OTHER PROJECT SECRET TITLE"}\n' +
+				'{"type":"model_change","model":"other/leaked-model"}\n',
+		);
+		symlinkSync(join(other, "other-project.jsonl"), join(d, "1_abc.jsonl"));
+		expect(topTitleChanges(join(d, "1_abc.jsonl"))).toEqual([]);
+		expect(sessionModel(d, "abc")).toBeNull();
+
+		// A real transcript beside the planted one still resolves normally.
+		session(
+			d,
+			"real",
+			["Real Title"],
+			'{"type":"model_change","model":"real/provider-model"}\n',
+		);
+		expect(
+			topTitleChanges(join(d, "2026-09-27T10-00-00-000Z_real.jsonl")),
+		).toEqual(["Real Title"]);
+		expect(sessionModel(d, "real")).toBe("real/provider-model");
+	});
+
 	test("sessionHoldsPrompt on an over-cap transcript is false", async () => {
 		const d = dir("transcript-overcap-prompt");
 		session(d, sid, ["Add Task Priority Flag"]);

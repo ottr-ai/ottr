@@ -358,6 +358,26 @@ export function readRegular(path: string, maxBytes: number): Buffer {
 	}
 }
 
+/** Sync bounded read for a worker-writable path that refuses the final symlink: opens
+ * with O_NOFOLLOW ("refusing <path>: a symlink"), then readBoundedSync's refusals apply
+ * (non-regular entry, cap, growth). The sync sibling of readBoundedFile, for request-path
+ * readers that cannot await it. */
+export function readRegularNoFollow(path: string, maxBytes: number): Buffer {
+	let fd: number;
+	try {
+		fd = openSync(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	} catch (err) {
+		if (errCode(err) === "ELOOP")
+			throw new Error(`refusing ${path}: a symlink`);
+		throw err;
+	}
+	try {
+		return readBoundedSync(fd, path, maxBytes);
+	} finally {
+		closeSync(fd);
+	}
+}
+
 /**
  * Bounded async read for a path on a worker-writable volume: opens once with O_NOFOLLOW,
  * refuses a symlink ("refusing <path>: a symlink"), a non-regular file, a file over
