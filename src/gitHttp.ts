@@ -855,13 +855,16 @@ async function gitInput(
 		// A turn owns the loose refs under .git/refs/heads/ott and .git/refs/remotes, so it
 		// can plant the card branch itself as a symref to a server-owned ref (OTTR-1545);
 		// receive-pack would deref the update into that ref. The check reads the named ref
-		// before any packfile byte is buffered, like the command check above.
+		// before any packfile byte is buffered, like the command check above. Exit 1 is
+		// git's answer for a plain or absent ref and exit 0 for a symref. Any other exit (a
+		// chain deeper than git resolves, a loop, an unreadable ref) is a ref the board
+		// cannot prove plain, so only exit 1 passes: the check never fails open.
 		const symref = await git(
 			["symbolic-ref", "-q", `refs/heads/${grant.branch}`],
 			grant.repoPath,
 		);
-		if (symref.code === 0) {
-			const planted = `refs/heads/${grant.branch} is a symbolic ref; push refused`;
+		if (symref.code !== 1) {
+			const planted = `refs/heads/${grant.branch} is a symbolic ref or cannot be read; push refused`;
 			o.log(`${grant.project}/${grant.taskId}: push refused: ${planted}`);
 			return { response: plain(planted, 403) };
 		}

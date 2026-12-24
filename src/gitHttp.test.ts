@@ -466,44 +466,52 @@ describe("handleGit over real git", () => {
 	}, 60_000);
 
 	// OTTR-1545: the turn owns .git/refs/heads/ott, so it can plant its own card branch
-	// as a symref to refs/heads/main; receive-pack running as root would deref the push
-	// into main. The refusal names the planted ref before any packfile byte is read.
-	test("a push to a card branch planted as a symref is refused", async () => {
-		const branchRef = join(main, ".git", "refs", "heads", "ott", "alp-1-x");
-		const branchSha = await must(main, "rev-parse", `refs/heads/${BRANCH}`);
-		const mainSha = await must(main, "rev-parse", "refs/heads/main");
-		writeFileSync(branchRef, "ref: refs/heads/main\n");
-		try {
+	// as a symref; receive-pack running as root would deref a push into the target. The
+	// refusal comes before any packfile byte is read. A symref loop makes
+	// `git symbolic-ref -q` exit 128, not 0: the check must fail closed on it, because only
+	// a plain or absent ref (exit 1) is safe to hand to receive-pack.
+	for (const [shape, planted] of [
+		["a symref to main", "ref: refs/heads/main\n"],
+		["a symref loop", `ref: refs/heads/${BRANCH}\n`],
+	] as const) {
+		test(`a push to a card branch planted as ${shape} is refused`, async () => {
+			const branchRef = join(main, ".git", "refs", "heads", "ott", "alp-1-x");
+			const branchSha = await must(main, "rev-parse", `refs/heads/${BRANCH}`);
+			const mainSha = await must(main, "rev-parse", "refs/heads/main");
+			// The clone reads the plain ref; the plant comes after, as in a real attack.
 			const clone = await cloneWithCommit("symref.txt", "planted\n");
-			const r = await run(
-				clone,
-				...auth(token),
-				"push",
-				"origin",
-				`HEAD:refs/heads/${BRANCH}`,
-			);
-			expect(r.code).not.toBe(0);
-			expect(r.err).toContain("403");
-			// The raw answer names the refusal before the packfile section matters.
-			const line = `${mainSha} ${branchSha} refs/heads/${BRANCH}\0report-status\n`;
-			const pkt = `${(line.length + 4).toString(16).padStart(4, "0")}${line}0000`;
-			const res = await fetch(`${url()}/git-receive-pack`, {
-				method: "POST",
-				headers: {
-					authorization: `Bearer ${token}`,
-					"content-type": "application/x-git-receive-pack-request",
-				},
-				body: pkt,
-			});
-			expect(res.status).toBe(403);
-			expect(await res.text()).toContain("symbolic ref");
-			// main never moved and the planted symref survived the refusal.
-			expect(await must(main, "rev-parse", "refs/heads/main")).toBe(mainSha);
-			expect(readFileSync(branchRef, "utf8")).toBe("ref: refs/heads/main\n");
-		} finally {
-			writeFileSync(branchRef, `${branchSha}\n`);
-		}
-	}, 60_000);
+			writeFileSync(branchRef, planted);
+			try {
+				const r = await run(
+					clone,
+					...auth(token),
+					"push",
+					"origin",
+					`HEAD:refs/heads/${BRANCH}`,
+				);
+				expect(r.code).not.toBe(0);
+				expect(r.err).toContain("403");
+				// The raw answer names the refusal before the packfile section matters.
+				const line = `${mainSha} ${branchSha} refs/heads/${BRANCH}\0report-status\n`;
+				const pkt = `${(line.length + 4).toString(16).padStart(4, "0")}${line}0000`;
+				const res = await fetch(`${url()}/git-receive-pack`, {
+					method: "POST",
+					headers: {
+						authorization: `Bearer ${token}`,
+						"content-type": "application/x-git-receive-pack-request",
+					},
+					body: pkt,
+				});
+				expect(res.status).toBe(403);
+				expect(await res.text()).toContain("symbolic ref");
+				// main never moved and the planted file survived the refusal.
+				expect(await must(main, "rev-parse", "refs/heads/main")).toBe(mainSha);
+				expect(readFileSync(branchRef, "utf8")).toBe(planted);
+			} finally {
+				writeFileSync(branchRef, `${branchSha}\n`);
+			}
+		}, 60_000);
+	}
 });
 
 describe("receiveCommands", () => {

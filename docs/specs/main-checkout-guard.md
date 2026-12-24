@@ -112,10 +112,15 @@ Consequences for the turn uid:
   lock, and the closed `.git` denies the create. Server-side deletions run as
   root and are unaffected.
 - `git fetch` updates `refs/remotes`. `git stash` works through the sticky `refs`.
-- A symref file the turn plants in its ref parts (`refs/heads/ott`, `refs/remotes`) never
-  moves the ref it points at (OTTR-1545): every board `update-ref` on a card or
-  remote-tracking ref passes `--no-deref`, and a VM push to a branch that is a symbolic
-  ref is refused before receive-pack runs.
+- A turn can plant a symref file in its ref parts (`refs/heads/ott` and `refs/remotes`).
+  The board `update-ref` writes on card and remote-tracking refs use `--no-deref`
+  (OTTR-1545), so a planted symref does not redirect them. A VM push passes only when
+  `git symbolic-ref -q refs/heads/<branch>` exits with code 1. This means the ref is plain
+  or absent. Three paths stay open (OTTR-1553):
+  - `git fetch` into a tracking ref follows a planted symref.
+  - A turn can replace `refs/remotes/origin` with an OS symlink to `refs/heads`.
+    `--no-deref` does not stop this.
+  - The VM push check runs before the push body arrives, not when receive-pack applies the push.
 
 The deep walk of the main working tree runs once. The daemon then writes the root-owned
 marker `.git/ottr-main-protected`. A turn cannot create a file in the root-owned working
