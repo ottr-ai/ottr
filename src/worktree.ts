@@ -3,18 +3,22 @@ import {
 	constants,
 	cpSync,
 	existsSync,
+	fstatSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	openSync,
 	readdirSync,
 	readFileSync,
+	readSync,
 	realpathSync,
 	renameSync,
 	rmSync,
 	statSync,
 	symlinkSync,
+	unlinkSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -1348,17 +1352,46 @@ async function pinnedFetch(
 			return `the origin URL is not pinned yet; using the last fetched ${o.target}`;
 		const guard = await checkPinnedRemote(mainPath, originUrl);
 		if (guard !== null) return `not fetching ${o.target}: ${guard}`;
+		// OTTR-1553: the refspec's old destination sat in the turn-owned tracking chain,
+		// and a planted symref file or directory alias there redirected the write into
+		// refs/heads (verified, git 2.47.3). The fetch stages into refs/ottr/fetch/<b> —
+		// ensureFetchStageDir quarantines and rebuilds a hostile shape there — and the
+		// staging sha lands in the tracking ref through writeServerRef, which never
+		// traverses a planted component.
+		const stage = ensureFetchStageDir(mainPath, `refs/ottr/fetch/${o.short}`);
+		if (stage !== null) return `not fetching ${o.target}: ${stage}`;
 		const f = await git(
 			[
 				"fetch",
 				"--quiet",
 				originUrl,
-				`+${o.remoteRef}:refs/remotes/origin/${o.short}`,
+				`+${o.remoteRef}:refs/ottr/fetch/${o.short}`,
 			],
 			mainPath,
 		);
 		if (f.code !== 0)
 			return `git fetch ${originUrl} ${o.remoteRef} failed: ${f.stderr.trim()}`;
+		const staged = await git(
+			[
+				"rev-parse",
+				"--verify",
+				"--quiet",
+				`refs/ottr/fetch/${o.short}^{commit}`,
+			],
+			mainPath,
+		);
+		if (staged.code !== 0)
+			return `git fetch ${originUrl} ${o.remoteRef} recorded no staging ref`;
+		const writeErr = writeServerRef(
+			mainPath,
+			`refs/remotes/origin/${o.short}`,
+			staged.stdout.trim(),
+		);
+		// The tracking write is the refresh's last leg: a refusal there reports as the
+		// fetch failure it replaces (git's lock refusal worded the same way), so the
+		// trusted-refresh callers keep their fail-closed contract and message shape.
+		if (writeErr !== null)
+			return `git fetch ${originUrl} ${o.remoteRef} failed: ${writeErr}`;
 		return null;
 	}
 	// R5-1: a fetch by remote name runs the named repo's upload-pack in the server's
@@ -2285,21 +2318,24 @@ type MergePushResult =
 
 /** The bookkeeping a landed push runs: record the tip (R5-1) and track the branch on
  * origin (OTTR-605). Shared by the direct-success path and the OTTR-743 landed-before-attempt
- * path. */
-async function recordLandedPush(
+ * path. OTTR-1553: the tracking write goes through writeServerRef — the turn owns the
+ * loose refs under refs/heads/ott and refs/remotes and can plant a symref or alias
+ * there, and an update-ref followed it into refs/heads. The write's error text is the
+ * return value: callers append it to the push output, so a landed push is never
+ * misreported as failed. */
+export async function recordLandedPush(
 	mainPath: string,
 	branch: string,
 	tip: string,
-): Promise<void> {
-	// --no-deref (OTTR-1545): a turn owns the loose refs under .git/refs/heads/ott and
-	// .git/refs/remotes, so it can plant a symref there pointing at a server-owned ref.
-	// Every board update-ref on a card or remote-tracking ref must update the named ref
-	// itself; a deref would move or delete the ref the turn pointed it at (refs/heads/main).
-	await git(
-		["update-ref", "--no-deref", `refs/remotes/origin/${branch}`, tip],
+): Promise<string | null> {
+	const writeErr = writeServerRef(
 		mainPath,
+		`refs/remotes/origin/${branch}`,
+		tip,
 	);
+	if (writeErr !== null) return writeErr;
 	await git(["branch", "-u", `origin/${branch}`, branch], mainPath);
+	return null;
 }
 
 /** OTTR-743: a "cannot lock ref" rejection is the remote's race wording — another writer
@@ -2333,10 +2369,12 @@ async function lockRefAlreadyLanded(
 		mainPath,
 	);
 	if (landed.code !== 0) return null;
-	await recordLandedPush(mainPath, branch, remoteTip);
+	const bookErr = await recordLandedPush(mainPath, branch, remoteTip);
 	return {
 		status: "pushed",
-		output: `${PUSH_LANDED_BEFORE_ATTEMPT}: the remote ref moved while the push ran ("cannot lock ref"), and the fetched ${branch} already contains the pushed head ${local}`,
+		output: `${PUSH_LANDED_BEFORE_ATTEMPT}: the remote ref moved while the push ran ("cannot lock ref"), and the fetched ${branch} already contains the pushed head ${local}${
+			bookErr !== null ? `\ntracking-ref update failed: ${bookErr}` : ""
+		}`,
 	};
 }
 
@@ -2512,17 +2550,23 @@ export async function serverMergePush(
 		// effort: the tracking ref above already carries the push's state; a project whose
 		// derivation came from origin/HEAD loses nothing), so origin/<branch> stays the
 		// resolved target after "Push to origin".
-		await recordLandedPush(mainPath, branch, local);
+		const bookErr = await recordLandedPush(mainPath, branch, local);
 		// OTTR-1375: the landed push is the receipt for the published tip, also when the
 		// fast-forward above was a no-op because the merge agent had already moved the
 		// local target (a project whose AGENTS.md keeps the agent-side merge). One fire
 		// per operation: skip when the fast-forward already reported the same tip.
 		if (firedTip !== local) onTargetUpdate?.(local);
 		const pushOut = `${r.stdout}${r.stderr}`.trim();
+		const landed = ffOutput === "" ? pushOut : `${ffOutput}\n${pushOut}`.trim();
 		return {
 			status: "pushed",
 			tip: local,
-			output: ffOutput === "" ? pushOut : `${ffOutput}\n${pushOut}`.trim(),
+			// A landed push is never misreported as failed: a bookkeeping write that
+			// refused a planted tracking chain appends its error text to the output.
+			output:
+				bookErr === null
+					? landed
+					: `${landed}\ntracking-ref update failed: ${bookErr}`,
 		};
 	}
 	// OTTR-465: the card log gets git's complete output (URL credentials redacted), and
@@ -2926,12 +2970,21 @@ export async function pushBranch(
 		mainPath,
 	);
 	if (r.code === 0) {
-		if (local !== null)
-			await git(
-				["update-ref", "--no-deref", `refs/remotes/origin/${dstBranch}`, local],
+		let output = `${r.stdout}${r.stderr}`.trim();
+		if (local !== null) {
+			// OTTR-1553: the hardened writer replaces the post-push update-ref
+			// --no-deref (a planted alias or symref in the turn-owned tracking chain
+			// redirected the write into refs/heads). The push landed; a refused
+			// bookkeeping write only names itself in the output.
+			const writeErr = writeServerRef(
 				mainPath,
+				`refs/remotes/origin/${dstBranch}`,
+				local,
 			);
-		return { status: "pushed", output: `${r.stdout}${r.stderr}`.trim() };
+			if (writeErr !== null)
+				output = `${output}\ntracking-ref update failed: ${writeErr}`;
+		}
+		return { status: "pushed", output };
 	}
 	const output = cappedPushOutput(
 		redactUrlCredentials(`${r.stdout}${r.stderr}`).trim(),
@@ -2979,10 +3032,11 @@ export async function deleteRemoteBranch(
 		mainPath,
 	);
 	if (r.code === 0) {
-		await git(
-			["update-ref", "--no-deref", "-d", `refs/remotes/origin/${branch}`],
-			mainPath,
-		); // best effort
+		// OTTR-1553: the hardened delete replaces update-ref --no-deref -d, which a
+		// planted refs/remotes/origin alias redirected into refs/heads/<branch> (it
+		// deleted a branch head). Still best effort: the remote delete above is the
+		// card-end fact, and callers log the returned text without failing the card.
+		deleteServerRef(mainPath, `refs/remotes/origin/${branch}`);
 		return null;
 	}
 	const out = `${r.stdout}${r.stderr}`;
@@ -3019,12 +3073,18 @@ export async function fetchOriginBranch(
 ): Promise<string | null> {
 	const guard = await checkPinnedRemote(mainPath, originUrl);
 	if (guard !== null) return guard;
+	// OTTR-1553: stage into refs/ottr/fetch/<branch> (a hostile shape there is
+	// quarantined and rebuilt), then land the staging sha in the tracking ref through
+	// writeServerRef — the old refspec wrote into the turn-owned tracking chain, where
+	// a planted symref file or directory alias redirected the write into refs/heads.
+	const stage = ensureFetchStageDir(mainPath, `refs/ottr/fetch/${branch}`);
+	if (stage !== null) return stage;
 	const r = await git(
 		[
 			"fetch",
 			"--no-tags",
 			originUrl,
-			`+refs/heads/${branch}:refs/remotes/origin/${branch}`,
+			`+refs/heads/${branch}:refs/ottr/fetch/${branch}`,
 		],
 		mainPath,
 	);
@@ -3054,6 +3114,11 @@ export async function fetchPrHead(
 	if (!Number.isSafeInteger(n) || n <= 0) return `invalid PR number: ${n}`;
 	const guard = await checkPinnedRemote(mainPath, url);
 	if (guard !== null) return guard;
+	// OTTR-1553: the turn can pre-create refs/ottr inside the sticky refs/ and plant a
+	// symref leaf the refspec follows. Verify (quarantine and rebuild) the namespace
+	// before the fetch runs.
+	const stage = ensureFetchStageDir(mainPath, `refs/ottr/pr/${n}`);
+	if (stage !== null) return stage;
 	const r = await git(
 		["fetch", "--no-tags", url, `+refs/pull/${n}/head:refs/ottr/pr/${n}`],
 		mainPath,

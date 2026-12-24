@@ -112,15 +112,19 @@ Consequences for the turn uid:
   lock, and the closed `.git` denies the create. Server-side deletions run as
   root and are unaffected.
 - `git fetch` updates `refs/remotes`. `git stash` works through the sticky `refs`.
-- A turn can plant a symref file in its ref parts (`refs/heads/ott` and `refs/remotes`).
-  The board `update-ref` writes on card and remote-tracking refs use `--no-deref`
-  (OTTR-1545), so a planted symref does not redirect them. A VM push passes only when
-  `git symbolic-ref -q refs/heads/<branch>` exits with code 1. This means the ref is plain
-  or absent. Three paths stay open (OTTR-1553):
-  - `git fetch` into a tracking ref follows a planted symref.
-  - A turn can replace `refs/remotes/origin` with an OS symlink to `refs/heads`.
-    `--no-deref` does not stop this.
-  - The VM push check runs before the push body arrives, not when receive-pack applies the push.
+- A turn can plant a symref file, an OS symlink or a directory alias in its ref parts
+  (`refs/heads/ott` and `refs/remotes`). The invariant (OTTR-1553,
+  [ref-write-redirect.md](ref-write-redirect.md)): every board ref write resolves each
+  path component below the gitdir with `O_NOFOLLOW` and refuses a planted shape, and the
+  board's fetches land in the server-owned `refs/ottr/fetch` staging namespace before a
+  copy step writes the tracking ref through the same writer. A planted alias in the
+  tracking chain fails the write loudly; a hostile staging namespace is quarantined and
+  rebuilt. The board `update-ref` writes on card and remote-tracking refs go through this
+  writer, not git. A VM push passes only when `git symbolic-ref -q refs/heads/<branch>`
+  exits with code 1 (the ref is plain or absent). The check runs before the push body
+  arrives, so a symref planted in between is still followed (check-then-use); the
+  residual is accepted because no run holds both the git-route VM token and host write
+  access to `refs/heads`, and the decision is recorded in the spec.
 
 The deep walk of the main working tree runs once. The daemon then writes the root-owned
 marker `.git/ottr-main-protected`. A turn cannot create a file in the root-owned working
