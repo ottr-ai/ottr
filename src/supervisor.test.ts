@@ -71,7 +71,9 @@ import {
 } from "./supervisor.ts";
 import fc from "./test/properties.ts";
 import {
+	cancelKeptReason,
 	createTurnLoop,
+	keptReason,
 	replyPatch,
 	type TurnOps,
 	type TurnProject,
@@ -2120,6 +2122,46 @@ describe("resumeWaitPass (tracked resume waits)", () => {
 		expect(after.needsReason?.startsWith("Cancel kept the worktree:")).toBe(
 			true,
 		);
+		expect(ops.calls.scheduled).toBe(0);
+		await store.close();
+	});
+
+	// OTTR-1539's supervisor-side guard: rows written by the pre-fix cancel (or any
+	// stale write) can carry a live resume wait onto a kept park. The pass must skip
+	// a kept park whatever its columns hold — the user's keep/cancel decision stands.
+	for (const [label, reason] of [
+		["cancel-kept", cancelKeptReason("uncommitted changes")],
+		["finish-kept", keptReason("uncommitted changes")],
+	] as const) {
+		test(`a kept park (${label}) never resumes a stale resumeAfter`, async () => {
+			const { store, t } = await parkedCard(`rw-kept-${label}-stale`, {
+				needsReason: reason,
+				resumeAfter: 500, // already past: the fake clock holds 1_000_000
+			});
+			const ops = fakeOps();
+			ops.time = 1_000_000;
+			await tickProj(store, ops);
+			const after = (await store.getTask(t.id))!;
+			expect(after.state).toBe("needs_you");
+			expect(after.pendingPrompt).toBeNull();
+			expect(after.needsReason).toBe(reason);
+			expect(ops.calls.scheduled).toBe(0);
+			await store.close();
+		});
+	}
+
+	test("a kept park (cancel-kept) never resumes a stale resumeWhenDone", async () => {
+		const { store, t } = await parkedCard("rw-kept-cancel-done-stale", {
+			needsReason: cancelKeptReason("uncommitted changes"),
+			resumeWhenDone: "dep0001",
+		});
+		const ops = fakeOps();
+		ops.time = 1_000_000;
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.pendingPrompt).toBeNull();
+		expect(after.needsReason).toBe(cancelKeptReason("uncommitted changes"));
 		expect(ops.calls.scheduled).toBe(0);
 		await store.close();
 	});
