@@ -112,6 +112,10 @@ Consequences for the turn uid:
   lock, and the closed `.git` denies the create. Server-side deletions run as
   root and are unaffected.
 - `git fetch` updates `refs/remotes`. `git stash` works through the sticky `refs`.
+- A symref file the turn plants in its ref parts (`refs/heads/ott`, `refs/remotes`) never
+  moves the ref it points at (OTTR-1545): every board `update-ref` on a card or
+  remote-tracking ref passes `--no-deref`, and a VM push to a branch that is a symbolic
+  ref is refused before receive-pack runs.
 
 The deep walk of the main working tree runs once. The daemon then writes the root-owned
 marker `.git/ottr-main-protected`. A turn cannot create a file in the root-owned working

@@ -2291,7 +2291,14 @@ async function recordLandedPush(
 	branch: string,
 	tip: string,
 ): Promise<void> {
-	await git(["update-ref", `refs/remotes/origin/${branch}`, tip], mainPath);
+	// --no-deref (OTTR-1545): a turn owns the loose refs under .git/refs/heads/ott and
+	// .git/refs/remotes, so it can plant a symref there pointing at a server-owned ref.
+	// Every board update-ref on a card or remote-tracking ref must update the named ref
+	// itself; a deref would move or delete the ref the turn pointed it at (refs/heads/main).
+	await git(
+		["update-ref", "--no-deref", `refs/remotes/origin/${branch}`, tip],
+		mainPath,
+	);
 	await git(["branch", "-u", `origin/${branch}`, branch], mainPath);
 }
 
@@ -2921,7 +2928,7 @@ export async function pushBranch(
 	if (r.code === 0) {
 		if (local !== null)
 			await git(
-				["update-ref", `refs/remotes/origin/${dstBranch}`, local],
+				["update-ref", "--no-deref", `refs/remotes/origin/${dstBranch}`, local],
 				mainPath,
 			);
 		return { status: "pushed", output: `${r.stdout}${r.stderr}`.trim() };
@@ -2972,7 +2979,10 @@ export async function deleteRemoteBranch(
 		mainPath,
 	);
 	if (r.code === 0) {
-		await git(["update-ref", "-d", `refs/remotes/origin/${branch}`], mainPath); // best effort
+		await git(
+			["update-ref", "--no-deref", "-d", `refs/remotes/origin/${branch}`],
+			mainPath,
+		); // best effort
 		return null;
 	}
 	const out = `${r.stdout}${r.stderr}`;
@@ -4237,7 +4247,11 @@ export async function commitFileOnBranch(
 	if (commit.code !== 0)
 		throw new Error(`git commit-tree failed: ${commit.stderr.trim()}`);
 	const sha = commit.stdout.trim();
-	const ref = await git(["update-ref", `refs/heads/${branch}`, sha], mainPath);
+	const ref = await git(
+		// --no-deref (OTTR-1545): the card branch sits in the turn-owned .git/refs/heads/ott.
+		["update-ref", "--no-deref", `refs/heads/${branch}`, sha],
+		mainPath,
+	);
 	if (ref.code !== 0)
 		throw new Error(`git update-ref failed: ${ref.stderr.trim()}`);
 	return { kind: "committed", sha };

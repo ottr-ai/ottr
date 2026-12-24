@@ -852,6 +852,19 @@ async function gitInput(
 			o.log(`${grant.project}/${grant.taskId}: push refused: ${refusal}`);
 			return { response: plain(refusal, 403) };
 		}
+		// A turn owns the loose refs under .git/refs/heads/ott and .git/refs/remotes, so it
+		// can plant the card branch itself as a symref to a server-owned ref (OTTR-1545);
+		// receive-pack would deref the update into that ref. The check reads the named ref
+		// before any packfile byte is buffered, like the command check above.
+		const symref = await git(
+			["symbolic-ref", "-q", `refs/heads/${grant.branch}`],
+			grant.repoPath,
+		);
+		if (symref.code === 0) {
+			const planted = `refs/heads/${grant.branch} is a symbolic ref; push refused`;
+			o.log(`${grant.project}/${grant.taskId}: push refused: ${planted}`);
+			return { response: plain(planted, 403) };
+		}
 		// The supply check reads the packfile from a scratch file, not memory (OTTR-1003
 		// keeps the buffering on disk), and http-backend replays the whole body afterwards.
 		const scratch = mkdtempSync(path.join(tmpdir(), "ottr-push-body-"));

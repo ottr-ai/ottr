@@ -6985,6 +6985,34 @@ describe("commitFileOnBranch (OTTR-1064)", () => {
 			(await must(main, "rev-parse", `${base}:src.txt`)).trim(),
 		);
 	});
+
+	// OTTR-1545: the turn owns .git/refs/heads/ott, so it can plant the card branch
+	// itself as a symref to refs/heads/main. The commit's ref write must not deref it.
+	test("a planted symref card branch cannot move main", async () => {
+		const { main, base } = await baseRepo();
+		writeFileSync(join(main, "AGENTS.md"), "rules v1");
+		mkdirSync(join(main, ".git", "refs", "heads", "ott"), { recursive: true });
+		const planted = join(main, ".git", "refs", "heads", "ott", "rules");
+		writeFileSync(planted, "ref: refs/heads/main\n");
+
+		const r = await commitFileOnBranch(main, "AGENTS.md", "main", "ott/rules", {
+			add: "docs: add AGENTS.md for tracker agents",
+			update: "docs: update AGENTS.md for tracker agents",
+		});
+
+		expect(r).toEqual({ kind: "committed", sha: expect.any(String) });
+		if (r.kind !== "committed") return;
+		// main stayed at the base and the checkout never moved; the card branch holds
+		// the new commit as a plain ref, one commit on top of the base.
+		expect((await must(main, "rev-parse", "refs/heads/main")).trim()).toBe(
+			base,
+		);
+		expect((await must(main, "rev-parse", "HEAD")).trim()).toBe(base);
+		expect(
+			(await must(main, "rev-parse", "refs/heads/ott/rules^{commit}")).trim(),
+		).toBe(r.sha);
+		expect((await must(main, "rev-parse", `${r.sha}^`)).trim()).toBe(base);
+	});
 });
 
 // OTTR-1365: the non-PR rules interview's landing step. Real git: a bare origin, a clone
@@ -7487,6 +7515,41 @@ describe("pushBranch destination ref (OTTR-760)", () => {
 			rmSync(f.dir, { recursive: true, force: true });
 		}
 	});
+
+	// OTTR-1545: the turn owns .git/refs/remotes, so it can plant refs/remotes/origin/<branch>
+	// as a symref to refs/heads/main. The tracking-ref write must update the named ref
+	// itself, never deref into the ref the turn pointed it at.
+	test("a planted symref tracking ref cannot move main", async () => {
+		const f = fixture();
+		try {
+			// The remote card branch sits at the base, so the force-with-lease (read through
+			// the planted symref, which derefs to main) still matches the remote.
+			run(f.main, "switch", "-q", "-c", "ott/card");
+			run(f.main, "push", "-q", "origin", "ott/card");
+			const mainSha = run(f.main, "rev-parse", "refs/heads/main");
+			writeFileSync(
+				join(f.main, ".git", "refs", "remotes", "origin", "ott", "card"),
+				"ref: refs/heads/main\n",
+			);
+			writeFileSync(join(f.main, "fix.txt"), "f");
+			run(f.main, ...id, "add", ".");
+			run(f.main, ...id, "commit", "-qm", "the fix");
+			const tip = run(f.main, "rev-parse", "HEAD");
+
+			const res = await pushBranch(f.main, "ott/card", f.bare);
+			expect(res.status).toBe("pushed");
+			// main never moved; the tracking ref holds the pushed tip as a plain ref.
+			expect(run(f.main, "rev-parse", "refs/heads/main")).toBe(mainSha);
+			expect(run(f.main, "rev-parse", "refs/remotes/origin/ott/card")).toBe(
+				tip,
+			);
+			expect(() =>
+				run(f.main, "symbolic-ref", "-q", "refs/remotes/origin/ott/card"),
+			).toThrow();
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	});
 });
 
 // OTTR-800: the end-of-card remote branch delete, the mirror of pushBranch.
@@ -7594,6 +7657,29 @@ describe("deleteRemoteBranch (OTTR-800)", () => {
 			expect(run(f.main, "ls-remote", f.bare, "refs/heads/ott/card")).not.toBe(
 				"",
 			);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	});
+
+	// OTTR-1545: the delete's tracking-ref removal must delete the planted symref itself,
+	// never the ref the turn pointed it at (refs/heads/main).
+	test("a planted symref tracking ref cannot take main down", async () => {
+		const f = fixture();
+		try {
+			pushCardBranch(f);
+			const mainSha = run(f.main, "rev-parse", "refs/heads/main");
+			writeFileSync(
+				join(f.main, ".git", "refs", "remotes", "origin", "ott", "card"),
+				"ref: refs/heads/main\n",
+			);
+
+			expect(await deleteRemoteBranch(f.main, "ott/card", f.bare)).toBeNull();
+			// main survived; the planted symref went instead.
+			expect(run(f.main, "rev-parse", "refs/heads/main")).toBe(mainSha);
+			expect(() =>
+				run(f.main, "rev-parse", "refs/remotes/origin/ott/card"),
+			).toThrow();
 		} finally {
 			rmSync(f.dir, { recursive: true, force: true });
 		}
