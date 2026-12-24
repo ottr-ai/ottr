@@ -1997,6 +1997,133 @@ describe("resumeWaitPass (tracked resume waits)", () => {
 		await store.close();
 	});
 
+	test("OTTR-1539: a cancel that keeps the worktree spends the tracked resume wait", async () => {
+		const { store, t } = await parkedCard("rw-cancel-kept", {
+			resumeAfter: 1_100_000,
+		});
+		await store.updateTask(t.id, {
+			base: "sha0",
+			worktree: join(store.path, "wt"),
+		});
+		const ops = fakeOps();
+		// The real cancel path (createTurnLoop.cancel) with the worktree seams: the tree
+		// holds uncommitted work, so the cancel keeps it and re-parks the card.
+		const project: TurnProject = {
+			store,
+			name: store.name,
+			path: store.path,
+			target: null,
+			gitless: false,
+			github: null,
+			protectedTarget: false,
+			remote: null,
+			dirty: false,
+			mainUnpushed: false,
+			mainBranch: null,
+			latestRelease: null,
+			latestImage: null,
+			archReview: null,
+		};
+		const never = async (): Promise<never> => {
+			throw new Error("not reached in this test");
+		};
+		const noop = async () => {};
+		const turnOps: TurnOps = {
+			extensionPath: "ext.ts",
+			board: { url: "http://127.0.0.1:4747", token: "t" },
+			maxTotalRuns: () => 10,
+			drained: () => false,
+			drainedRunner: () => false,
+			modelRoles: () => ({ default: "fake/default-model" }),
+			modelFallbacks: () => ({}),
+			modelList: async () => [],
+			skillCatalog: () => [],
+			publishSoon: () => {},
+			notifyLog: () => {},
+			refreshRelease: noop,
+			refreshArchReview: noop,
+			targetTracksRules: async () => true,
+			resolveTarget: never,
+			createWorktree: never,
+			removeWorktree: noop,
+			commitsAhead: async () => 0,
+			changedFiles: async () => [],
+			diffStat: async () => [],
+			diffText: async () => null,
+			showFile: async () => null,
+			revListCount: async () => null,
+			cleanMergeTree: async () => null,
+			isClean: async () => false,
+			isIntegrated: async () => false,
+			checkoutState: async () => ({ head: "head0", status: " M src/a.ts" }),
+			unsavedWork: async () => "uncommitted changes",
+			scratchOnlyFiles: async () => null,
+			statusFiles: async () => ["src/a.ts"],
+			quarantineUntracked: async () => ({ moved: [], refused: [] }),
+			saveDoneFiles: async () => ({
+				moved: [],
+				copied: [],
+				tooLarge: [],
+				failed: [],
+			}),
+			worktreeHusk: async () => false,
+			trackedFiles: async () => [],
+			worktreeLinked: async () => true,
+			ignoreInMain: noop,
+			branchMergedOrGone: async () => false,
+			hasRules: () => true,
+			targetCommits: async () => 0,
+			targetSha: async () => null,
+			targetContains: async () => false,
+			serverMergePush: async () => ({ status: "skipped" as const }),
+			githubAuthHint: async () => null,
+			fetchOriginBranch: async () => null,
+			branchUnpushed: async () => false,
+			checkedOutBranch: async () => null,
+			rebaseTargetBranch: never,
+			runMergeGates: never,
+			mergeHoldMismatch: async () => ({
+				mismatch: false,
+				pushDiff: null,
+				auditedTip: null,
+			}),
+			mergeHoldLanded: async () => false,
+			resetBranchTo: async () => true,
+			pidAlive: () => true,
+			startRun: never,
+			ensurePackages: async () => [],
+			genTitle: async () => null,
+			publishRelease: never,
+			runReleaseCommand: never,
+			runPostReleaseCommand: never,
+			landPostReleaseCommand: never,
+			archReviewDelta: async () => ({ delta: 0, reviewed: true, anchor: "a" }),
+			commitSubjects: async () => [],
+		};
+		const loop = createTurnLoop(new Map([[store.name, project]]), turnOps);
+		await loop.cancel(project, t.id, false);
+		// The kept park replaced the cancelled card, and the resume wait died with it.
+		const kept = (await store.getTask(t.id))!;
+		expect(kept.state).toBe("needs_you");
+		expect(kept.needsReason?.startsWith("Cancel kept the worktree:")).toBe(
+			true,
+		);
+		expect(kept.resumeAfter).toBeNull();
+		expect(kept.resumeWhenDone).toBeNull();
+		// The clock moves past the spent wait: the supervisor tick must not re-queue
+		// a card the user cancelled.
+		ops.time = 1_200_000;
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.pendingPrompt).toBeNull();
+		expect(after.needsReason?.startsWith("Cancel kept the worktree:")).toBe(
+			true,
+		);
+		expect(ops.calls.scheduled).toBe(0);
+		await store.close();
+	});
+
 	// OTTR-1452 on OTTR-1451's record (docs/specs/release-delta-review.md "The
 	// interrupted round"): an interrupted release delta round parked by the timed
 	// rate-limit settle resumes through the round's record — the frozen board-authored
