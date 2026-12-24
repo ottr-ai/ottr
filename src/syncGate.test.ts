@@ -13,6 +13,7 @@ import {
 	readFileSync,
 	rmSync,
 	symlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -309,6 +310,40 @@ describe("checkCleanWorktree", () => {
 		if (!guard.ok) expect(guard.status).toContain("AGENTS.md");
 	});
 
+	/** A clean-filter command that writes a marker outside every worktree: the
+	 *  marker proves the command ran, and it never shows up in a tree's status. */
+	const cleanFilterPlant = (
+		root: string,
+	): { script: string; marker: string } => {
+		const script = join(root, "clean.sh");
+		const marker = join(root, "planted.clean");
+		writeFileSync(script, `#!/bin/sh\ncat\ntouch ${JSON.stringify(marker)}\n`);
+		chmodSync(script, 0o755);
+		return { script, marker };
+	};
+
+	/** Moves a tracked file's mtime a day ahead and keeps its bytes. Stat data
+	 *  cannot show that the bytes are unchanged, so every status hashes the file,
+	 *  and hashing runs the clean filter. Rewriting the file is no reliable
+	 *  trigger: git skips the hash when the size differs, except for racy index
+	 *  entries, which depend on the clock. */
+	const touchTracked = (file: string): void => {
+		const ahead = new Date(Date.now() + 24 * 60 * 60 * 1000);
+		utimesSync(file, ahead, ahead);
+	};
+
+	/** The control: plain git runs the planted filter on the touched file, so a
+	 *  marker that stays unwritten later is the guard's doing. Clears the marker. */
+	const provePlantLive = (worktree: string, marker: string): void => {
+		execSync("git status --porcelain", {
+			cwd: worktree,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		expect(existsSync(marker)).toBe(true);
+		rmSync(marker);
+	};
+
 	test("the guard's status never runs a planted clean filter (R5-1)", async () => {
 		const root = freshDir("cleanfilter");
 		const wt = join(root, "wt");
@@ -316,41 +351,62 @@ describe("checkCleanWorktree", () => {
 		seedWorktree(wt);
 		// The turn uid owns the worktree's .git/config and .git/info/attributes:
 		// no `-c` pin can clear a filter driver (its name is the planted part),
-		// and git reads info/attributes above every override. The script and its
-		// marker live outside the worktree, so the guard's own dirty-file report
-		// stays the only worktree change under test.
-		const script = join(root, "clean.sh");
-		writeFileSync(
-			script,
-			"#!/bin/sh\ncat\ntouch " +
-				JSON.stringify(join(root, "planted.clean")) +
-				"\n",
-		);
-		chmodSync(script, 0o755);
-		sh("git config filter.x.clean " + JSON.stringify(script), wt);
+		// and git reads info/attributes above every override.
+		const { script, marker } = cleanFilterPlant(root);
+		sh(`git config filter.x.clean ${JSON.stringify(script)}`, wt);
 		writeFileSync(join(wt, ".git", "info", "attributes"), "* filter=x\n");
-		const marker = join(root, "planted.clean");
-		// Control: the plant is live — plain git status runs the clean filter the
-		// moment a tracked file's stat data is dirty (probe git 2.47.3).
-		writeFileSync(join(wt, "README.md"), "dirty stat\n");
-		execSync("git status --porcelain", {
-			cwd: wt,
-			stdio: "ignore",
-			env: fixtureGitEnv(),
-		});
-		expect(existsSync(marker)).toBe(true);
-		rmSync(marker);
+		touchTracked(join(wt, "README.md"));
+		provePlantLive(wt, marker);
 		// The guard's sealed spawn reads no repo config and no info/attributes,
 		// so the planted driver resolves to nothing and the marker stays
-		// unwritten, while the dirty tracked file still names the refusal.
+		// unwritten. The touched file keeps its bytes, so the tree is clean.
 		const guard = await checkCleanWorktree(
 			wt,
 			join(root, "alate"),
 			join(root, "home"),
 		);
-		expect(guard.ok).toBe(false);
-		if (!guard.ok) expect(guard.status).toContain("README.md");
 		expect(existsSync(marker)).toBe(false);
+		expect(guard).toEqual({ ok: true });
+	});
+
+	test("the guard's status never runs a filter planted in a submodule's gitdir (R5-1)", async () => {
+		const root = freshDir("subfilter");
+		const wt = join(root, "wt");
+		mkdirSync(wt, { recursive: true });
+		seedWorktree(wt);
+		// A checked-out submodule: git status on the superproject starts a nested
+		// `git status` inside it, on the submodule's own gitdir below
+		// .git/modules. The turn uid owns that gitdir too (R5-1), and the stub
+		// the guard seals does not reach it: the nested process keeps the
+		// command-line pins but reads the planted config and info/attributes.
+		const subSrc = join(root, "subsrc");
+		mkdirSync(subSrc, { recursive: true });
+		sh("git init -q -b main", subSrc);
+		sh("git config user.email t@t && git config user.name t", subSrc);
+		writeFileSync(join(subSrc, "f.txt"), "a\n");
+		sh("git add f.txt && git commit -qm sub", subSrc);
+		sh(
+			`git -c protocol.file.allow=always submodule add -q ${JSON.stringify(subSrc)} sub`,
+			wt,
+		);
+		sh("git commit -qm addsub", wt);
+		const { script, marker } = cleanFilterPlant(root);
+		sh(`git config filter.x.clean ${JSON.stringify(script)}`, join(wt, "sub"));
+		writeFileSync(
+			join(wt, ".git", "modules", "sub", "info", "attributes"),
+			"* filter=x\n",
+		);
+		touchTracked(join(wt, "sub", "f.txt"));
+		provePlantLive(wt, marker);
+		// The guard never starts the nested status. A submodule's work-tree
+		// content is not part of the archived commit, so it does not refuse.
+		const guard = await checkCleanWorktree(
+			wt,
+			join(root, "alate"),
+			join(root, "home"),
+		);
+		expect(existsSync(marker)).toBe(false);
+		expect(guard).toEqual({ ok: true });
 	});
 
 	test("a non-git dir refuses", async () => {

@@ -384,10 +384,15 @@ export async function checkCleanWorktree(
 	// The status runs on the sealed stub: the worktree's .git/config and
 	// info/attributes are turn-writable (R5-1), and a tracked file's dirty stat
 	// data makes `git status` run a planted `filter.<driver>.clean` command as
-	// the server uid — no `-c` pin can clear the driver.
+	// the server uid — no `-c` pin can clear the driver. The stub seals only the
+	// superproject's gitdir: a checked-out submodule gets a nested `git status`
+	// on its own gitdir below .git/modules, which the turn plants the same way.
+	// `--ignore-submodules=dirty` never starts that process and still reports a
+	// moved submodule commit; a submodule's work-tree content is not part of the
+	// archived commit (sealedGit callers pass the same flag).
 	const out = await sealedGitBytes(
 		worktree,
-		["status", "--porcelain"],
+		["status", "--porcelain", "--ignore-submodules=dirty"],
 		alateDir,
 		home,
 		false,
