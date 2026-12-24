@@ -167,13 +167,25 @@ the release updates, `git describe --tags --abbrev=0 --match 'v*'`; the repo's f
 when no tag exists). A survivor without a reason is a finding. Timed-out mutants count as
 detected, the same as the full run.
 
-Time bound: a release review's delta gate must finish within 24 hours of wall clock. The
-gate prints its duration (`mutation delta gate: <n> config(s) in <s>s`); a run past the
-bound is investigated before its verdict is quoted, not blessed. Size reference: the
-`v0.5.0..45b9afff` (v0.6.0) range holds 41,662 in-range mutants over the fourteen run
-configs (instrumenter probe at the release commit, 2026-12-24), 11% of them static in the
-git config, so the wrapper's `ignoreStatic` skips them and the gate prints their count.
-Measured time and slot count of that gate's full run: recorded here after the run.
+Time bound: a release review's delta gate is planned against a 24 hour wall-clock
+expectation. The gate prints its duration (`mutation delta gate: <n> config(s) in <s>s`);
+a run past the bound is investigated before its verdict is quoted, not blessed. The bound
+is an expectation, not a proven fact: the full gate has not completed on a v0.6.0-sized
+range yet.
+
+Measured on the `v0.5.0..45b9afff` (v0.6.0) range on 2026-12-24, one config of fourteen
+(run stopped by the operator at about 45 minutes to free the slot): the git config's dry
+run took 25 minutes 18 seconds (10,398 tests), its 2,191 non-static mutants ran in about
+14.5 minutes at 6 slots, and the next config (insights) started 40 minutes after the gate
+start. Size: the range holds 41,662 in-range mutants over the fourteen run configs
+(instrumenter probe at the release commit, 2026-12-24), 11% of them static in the git
+config, so the wrapper's `ignoreStatic` skips them and the gate prints their count.
+
+Projection, not measured: the full gate over this range costs about 6 hours of dry runs
+(fourteen configs at the measured 25 minutes each) plus the mutant runs, about 8 to 9
+hours total at 6 slots. The release review that runs the same gate over the final range
+measures the real total; its measured time and slot count are recorded here in place of
+this projection.
 
 ## 4. Full reviews
 
