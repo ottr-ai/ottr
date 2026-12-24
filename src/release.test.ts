@@ -1391,6 +1391,9 @@ describe("release notes composed once over the full range", () => {
 				version,
 				notes,
 				marked: (await lateCommits(main, reviewed, sha, []))!,
+				// The settle's own call (settledDelta): the round just reviewed the whole
+				// range, so its commits take no ` (not reviewed)` mark.
+				rangeReviewed: true,
 			});
 		// Delta round 1.
 		await commit("fix: second bug");
@@ -1439,7 +1442,7 @@ describe("release notes composed once over the full range", () => {
 		});
 		if (published !== null)
 			expect(published).toBe(
-				"## New features\n\n- Alpha two\n\n## Bug fixes\n\n- Fourth bug\n- Third bug\n- Second bug\n- First bug",
+				"## New features\n\n- Alpha two\n\n## Bug fixes\n\n- Fourth bug (not reviewed)\n- Third bug\n- Second bug\n- First bug",
 			);
 		expect(logged).toEqual([]);
 	}, 60_000);
@@ -1471,8 +1474,87 @@ describe("release notes composed once over the full range", () => {
 				"## Bug fixes\n\n- Hand-written fix\n- fix: late bug (not reviewed)",
 			);
 		expect(logged).toEqual([
-			"release notes keep the stored text; the composed notes of the full range differ:\n- - Hand-written fix\n- - fix: late bug (not reviewed)\n+ - Late bug\n+ - Reviewed bug",
+			"release notes keep the stored text; the composed notes of the full range differ:\n- - Hand-written fix\n- - fix: late bug (not reviewed)\n+ - Late bug (not reviewed)\n+ - Reviewed bug",
 		]);
+	}, 60_000);
+
+	test("the board's composed notes mark the late commits no review covered", async () => {
+		const version = "v1.8.0";
+		await must(main, "tag", "v1.7.0");
+		const reviewed = await commit("fix: reviewed bug");
+		await commit("fix: outside bug");
+		await commit("feat: outside feature");
+		const head = await commit("test: internal");
+		const created = await composeRangeNotes({
+			mainPath: main,
+			sha: reviewed,
+			version,
+		});
+		expect(created).toEqual({
+			notes: "## Bug fixes\n\n- Reviewed bug",
+			releasable: true,
+		});
+		// The stored notes are the board's own composition, so the answer is the full-range
+		// composition — with the mark on every bullet no finding head anchors
+		// (docs/specs/late-commits-in-release-approval.md: never falsely reassuring).
+		const out = await releaseNotesFor({
+			mainPath: main,
+			reviewed,
+			sha: head,
+			version,
+			notes: created!.notes,
+			marked: (await lateCommits(main, reviewed, head, []))!,
+		});
+		expect(out).toEqual({
+			notes:
+				"## New features\n\n- Outside feature (not reviewed)\n\n## Bug fixes\n\n- Outside bug (not reviewed)\n- Reviewed bug",
+			diff: null,
+		});
+	}, 60_000);
+
+	test("a settled delta round stores the range it reviewed without the not-reviewed mark", async () => {
+		const version = "v1.9.0";
+		await must(main, "tag", "v1.8.0");
+		const base = await commit("fix: planned bug");
+		await commit("fix: delta found bug");
+		await commit("feat: delta feature");
+		const head = await must(main, "rev-parse", "HEAD");
+		const marked = (await lateCommits(main, base, head, []))!;
+		// The settle's call (settledDelta): rangeReviewed because the round just reviewed
+		// the whole base..head range, clean or with findings. An edited card keeps its text
+		// and gains the range's bullets without any mark.
+		const edited = await releaseNotesFor({
+			mainPath: main,
+			reviewed: base,
+			sha: head,
+			version,
+			notes: "Planned.\n\n## Changes\n\n- Planned thing",
+			marked,
+			rangeReviewed: true,
+		});
+		expect(edited.notes).toBe(
+			"Planned.\n\n## Changes\n\n- Planned thing\n\n## New features\n\n- feat: delta feature\n\n## Bug fixes\n\n- fix: delta found bug",
+		);
+		// The unedited card gets the full-range composition, also without the mark.
+		const created = await composeRangeNotes({
+			mainPath: main,
+			sha: base,
+			version,
+		});
+		const plain = await releaseNotesFor({
+			mainPath: main,
+			reviewed: base,
+			sha: head,
+			version,
+			notes: created!.notes,
+			marked,
+			rangeReviewed: true,
+		});
+		expect(plain).toEqual({
+			notes:
+				"## New features\n\n- Delta feature\n\n## Bug fixes\n\n- Delta found bug\n- Planned bug",
+			diff: null,
+		});
 	}, 60_000);
 });
 

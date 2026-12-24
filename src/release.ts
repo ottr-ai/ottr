@@ -161,6 +161,20 @@ function noteSection(c: ConventionalCommit | null): string {
 				: "## Changes";
 }
 
+/** The bullet text the composer builds for one commit: null when the composer gives it no
+ * bullet (an internal type that is not breaking). Shared with the late-commit marks, so the
+ * composed bullets and their ` (not reviewed)` marks cannot drift apart. */
+function composerBulletText(subject: string, body: string): string | null {
+	const c = parseCommit(subject, body);
+	if (c !== null && !LISTED[c.type] && !c.breaking) return null;
+	let text =
+		c === null
+			? upperFirst(subject.trim())
+			: (c.scope ? `${c.scope}: ` : "") + upperFirst(c.description);
+	if (c?.breaking) text = `**Breaking:** ${text}`;
+	return text;
+}
+
 /** One bullet per listed commit, in commit order; unlisted types only when breaking; dedupe.
  * A commit whose changed files all sit under non-product paths gets no bullet (OTTR-1213),
  * unless it is breaking — breaking items are never dropped. */
@@ -178,12 +192,8 @@ function buildNotes(
 	for (const [i, commit] of commits.entries()) {
 		const c = parsed[i] ?? null;
 		if (!keepCommitFiles(commit.files, globs, c?.breaking ?? false)) continue;
-		let text: string;
-		if (c === null) text = upperFirst(commit.subject.trim());
-		else if (!LISTED[c.type] && !c.breaking) continue;
-		else text = (c.scope ? `${c.scope}: ` : "") + upperFirst(c.description);
-		if (c?.breaking) text = `**Breaking:** ${text}`;
-		if (seen.has(text)) continue;
+		const text = composerBulletText(commit.subject, commit.body);
+		if (text === null || seen.has(text)) continue;
 		seen.add(text);
 		const section = noteSection(c);
 		const list = sections[section] ?? [];
@@ -1075,6 +1085,30 @@ export function lateNotes(notes: string, marked: LateCommitInfo[]): string {
 	return lines.join("\n");
 }
 
+/** Appends ` (not reviewed)` to the composed bullet of every commit in `marked` that no
+ * review covered (`reviewed: false`) — docs/specs/late-commits-in-release-approval.md keeps
+ * the label visible in the board's own composition too. The bullet text comes from the same
+ * derivation the composer uses; a commit the composer gives no bullet (an internal type,
+ * non-product paths) finds no line and takes no mark. */
+function markUnreviewed(
+	notes: string,
+	marked: readonly LateCommitInfo[],
+): string {
+	const texts = new Set(
+		marked
+			.filter((c) => !c.reviewed)
+			.map((c) => composerBulletText(c.subject, c.body))
+			.filter((t) => t !== null),
+	);
+	if (texts.size === 0) return notes;
+	const lines = notes.split("\n");
+	for (const [i, line] of lines.entries()) {
+		if (!line.startsWith("- ") || !texts.has(line.slice(2))) continue;
+		lines[i] = `${line} (not reviewed)`;
+	}
+	return lines.join("\n");
+}
+
 /** Lines only in `kept` as `- <line>`, then lines only in `composed` as `+ <line>`, in order;
  * blank lines skipped; null when no line differs. */
 function lineDiff(kept: string, composed: string): string | null {
@@ -1093,11 +1127,14 @@ function lineDiff(kept: string, composed: string): string | null {
  * The notes for the range up to `sha` (docs/specs/release-notes-compose-at-publish.md). `notes`
  * are the stored notes of the range up to `reviewed`; `marked` are the late commits
  * `reviewed..sha`. Stored notes that equal the composer's notes of the range up to `reviewed`
- * are the board's own: the answer is the composition of the full range up to `sha`. Any other
+ * are the board's own: the answer is the composition of the full range up to `sha`, with the
+ * ` (not reviewed)` mark on the bullets of the marked commits no review covered. Any other
  * stored notes (an operator edit, a model summary, carried or first-release notes), or a full
  * range without a releasable composition (git failed), stay with the late commits merged in by
- * `lateNotes`; `diff` then holds the line diff to the composed notes of the full range, or null
- * when they agree or no releasable composition exists.
+ * `lateNotes`; `diff` then holds the line diff to that marked composition of the full range, or
+ * null when they agree or no releasable composition exists. `rangeReviewed` covers the whole
+ * `reviewed..sha` range: the settle's settled delta round just reviewed it
+ * (docs/specs/release-delta-review.md), so no commit in it takes the mark.
  */
 export async function releaseNotesFor(o: {
 	mainPath: string;
@@ -1106,8 +1143,14 @@ export async function releaseNotesFor(o: {
 	version: string;
 	notes: string;
 	marked: LateCommitInfo[];
+	/** The whole `reviewed..sha` range is proven coverage (the settled delta round). */
+	rangeReviewed?: boolean;
 	nonProductPaths?: string[] | null;
 }): Promise<{ notes: string; diff: string | null }> {
+	const marked =
+		o.rangeReviewed === true
+			? o.marked.map((c) => ({ ...c, reviewed: true }))
+			: o.marked;
 	const range = {
 		mainPath: o.mainPath,
 		version: o.version,
@@ -1120,9 +1163,12 @@ export async function releaseNotesFor(o: {
 		stored?.releasable === true &&
 		stored.notes.trim() === o.notes.trim()
 	)
-		return { notes: full.notes, diff: null };
-	const kept = lateNotes(o.notes, o.marked);
-	const diff = full?.releasable === true ? lineDiff(kept, full.notes) : null;
+		return { notes: markUnreviewed(full.notes, marked), diff: null };
+	const kept = lateNotes(o.notes, marked);
+	const diff =
+		full?.releasable === true
+			? lineDiff(kept, markUnreviewed(full.notes, marked))
+			: null;
 	return { notes: kept, diff };
 }
 

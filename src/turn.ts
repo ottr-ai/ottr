@@ -4635,7 +4635,9 @@ export function createTurnLoop(
 			`delta review settled: base ${st.task.base.slice(0, 7)} -> ${head.slice(0, 7)}, ${marked.length} late commit(s) join the planned notes`,
 		);
 		// An unedited card gets the full-range composition, edited notes stay with the
-		// late commits merged in (docs/specs/release-notes-compose-at-publish.md).
+		// late commits merged in (docs/specs/release-notes-compose-at-publish.md). The
+		// round reviewed the whole base..head range (docs/specs/release-delta-review.md
+		// "The clean delta: base move"), so no commit in it takes the not-reviewed mark.
 		const settled = await releaseNotesFor({
 			mainPath: st.e.path,
 			reviewed: st.task.base,
@@ -4643,6 +4645,7 @@ export function createTurnLoop(
 			version: st.task.releaseVersion ?? "",
 			notes: st.task.releaseNotes ?? "",
 			marked,
+			rangeReviewed: true,
 			nonProductPaths: (await getSettingsLogged(st.e)).nonProductPaths,
 		});
 		if (settled.diff !== null)

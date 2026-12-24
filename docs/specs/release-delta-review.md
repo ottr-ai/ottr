@@ -107,7 +107,9 @@ hold above already catches recorded findings), the settle moves the card's base 
 `deltaReviewHead` — the head the delta actually reviewed — in the same card write as the
 outcome (`writeSettledCard` updateTask), and the planned notes become
 `releaseNotesFor({ reviewed: base-before-move, sha: deltaReviewHead, notes:
-task.releaseNotes, marked: lateCommits(base-before-move, deltaReviewHead, findingHeads) })`.
+task.releaseNotes, marked: lateCommits(base-before-move, deltaReviewHead, findingHeads),
+rangeReviewed: true })`. The round reviewed the whole range, so no commit in it takes the
+` (not reviewed)` mark, clean or with findings.
 For an unedited card, these notes are the composition of the full range since the
 previous tag. For edited notes, the late commits merge into the same-name sections
 (docs/specs/release-notes-compose-at-publish.md).
