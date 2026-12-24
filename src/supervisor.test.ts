@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
 	existsSync,
 	mkdirSync,
@@ -17,6 +17,7 @@ import {
 	type GateSlotView,
 } from "./gateSlot.ts";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
+import { GlobalStore } from "./globalStore.ts";
 import type { HostFaultReport } from "./hostFaults.ts";
 import type { MainFinding, MainOp } from "./mainCheckout.ts";
 import { mainCheckoutOps } from "./mainCheckoutOps.ts";
@@ -2403,7 +2404,9 @@ describe("resumeWaitPass (tracked resume waits)", () => {
 		await store.close();
 	});
 
-	test("a queued card with a stale resumeAfter is untouched", async () => {
+	// OTTR-1542: the store clears a stale wait on every leave-from-park, so the
+	// queued card carries no wait and the pass finds nothing to act on.
+	test("a queued card leaves its stale resumeAfter cleared", async () => {
 		const { store, t } = await parkedCard("rw-queued-stale", {
 			resumeAfter: 999_000,
 		});
@@ -2412,7 +2415,8 @@ describe("resumeWaitPass (tracked resume waits)", () => {
 		await tickProj(store, ops);
 		const after = (await store.getTask(t.id))!;
 		expect(after.state).toBe("queued");
-		expect(after.resumeAfter).toBe(999_000);
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
 		expect(after.pendingPrompt).toBeNull();
 		expect(ops.calls.scheduled).toBe(0);
 		await store.close();

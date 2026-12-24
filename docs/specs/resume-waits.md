@@ -125,6 +125,12 @@ reads the real clock (`Date.now()`), not `st.now`: `planSettleWrite` stamps
 `st.now` after the transform chain runs. Lost-turn and
 detached settles never set the fields (a running card always carries null:
 the columns are set only on a park, and every leave-from-park clears them).
+The store enforces the leave rule (OTTR-1542): a task update that moves
+state away from needs_you clears both columns in the one update builder
+(`ProjectStore.runTaskUpdate`), so the scattered leave clears are gone.
+A re-park that keeps needs_you keeps its columns unless the patch sets
+them (the settle writes both on every park, the spent delta bound
+clears both).
 
 ## Resume pass (supervisor)
 

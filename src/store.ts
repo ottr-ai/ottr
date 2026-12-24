@@ -5808,8 +5808,17 @@ export class ProjectStore {
 				sets.push("done_at = ?");
 				values.push(now);
 			}
+			// OTTR-1542 (docs/specs/resume-waits.md): the tracked resume wait lives only
+			// while the card sits parked. The store owns the rule in one place: a patch
+			// that moves state away from needs_you drops both columns, whatever the
+			// caller passed, so no scattered leave-from-park writer can keep a stale
+			// wait active and re-arm an automatic resume on the card's next park.
+			const effective: TaskPatch =
+				patch.state !== undefined && patch.state !== "needs_you"
+					? { ...patch, resumeAfter: null, resumeWhenDone: null }
+					: patch;
 			for (const key of Object.keys(TASK_COLUMNS) as (keyof TaskPatch)[]) {
-				const value = patch[key];
+				const value = effective[key];
 				if (value !== undefined) {
 					sets.push(`${TASK_COLUMNS[key]} = ?`);
 					values.push(bindTaskValue(value));

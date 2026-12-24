@@ -11492,8 +11492,6 @@ export async function createApp(deps: AppDeps) {
 						queuedAt: Date.now(),
 						needsReason: null,
 						asked: null,
-						resumeAfter: null,
-						resumeWhenDone: null,
 					});
 					return true;
 				});

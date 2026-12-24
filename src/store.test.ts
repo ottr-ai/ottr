@@ -843,6 +843,242 @@ describe("revision (optimistic locking)", () => {
 	});
 });
 
+describe("leave-from-park clears the tracked resume wait (OTTR-1542)", () => {
+	/** Parks a fresh card with both tracked resume columns armed and returns the stored row. */
+	const parkOnWait = async (
+		store: ProjectStore,
+		prompt: string,
+	): Promise<Task> => {
+		const task = await store.createTask(prompt);
+		await store.updateTask(task.id, {
+			state: "needs_you",
+			needsReason: "Parked on a tracked wait.",
+			resumeAfter: 500,
+			resumeWhenDone: "OTHER-1",
+		});
+		return (await store.getTask(task.id)) as Task;
+	};
+
+	test("a leave-from-park patch clears both columns", async () => {
+		const store = await open(join(root, "leave-from-park-leave"));
+		const task = await parkOnWait(store, "wait for a reply");
+		expect(task.state).toBe("needs_you");
+		expect(task.resumeAfter).toBe(500);
+		expect(task.resumeWhenDone).toBe("OTHER-1");
+		// The patch names no resume columns, so only the store's rule can drop the wait.
+		await store.updateTask(task.id, { state: "queued" });
+		const row = (await store.getTask(task.id)) as Task;
+		expect(row.resumeAfter).toBeNull();
+		expect(row.resumeWhenDone).toBeNull();
+		// The rule owns the two wait columns only: the park's reason stays.
+		expect(row.needsReason).toBe("Parked on a tracked wait.");
+		await store.close();
+	});
+
+	test("every enumerated leave-from-park writer's patch clears", async () => {
+		const store = await open(join(root, "leave-from-park-writers"));
+		// The real leave-from-park patches, one per writer, copied from the cited
+		// source (computed fields like Date.now() become literals). None of them
+		// names a resume column: the store's rule must clear the wait for each.
+		const writers: { name: string; patch: TaskPatch }[] = [
+			{
+				name: "replyPatch (the reply route, src/turn.ts)",
+				patch: {
+					pendingPrompt: ".",
+					pendingBy: "supervisor",
+					pendingImages: [],
+					pendingFeedback: false,
+					state: "queued",
+					holdUntil: null,
+					queuedAt: 1,
+					needsReason: null,
+					asked: null,
+				},
+			},
+			{
+				name: "restart-session route (src/app.ts)",
+				patch: {
+					sessionId: null,
+					pendingImages: [],
+					asked: null,
+					pendingPrompt: "the session is gone",
+					pendingBy: "supervisor",
+					state: "queued",
+					holdUntil: null,
+					queuedAt: 1,
+					needsReason: null,
+					pendingFeedback: false,
+				},
+			},
+			{
+				name: "inProgressToTodo (the back-to-todo final write, src/app.ts)",
+				patch: {
+					stage: "todo",
+					state: "queued",
+					queuedAt: 1,
+					holdUntil: null,
+					needsReason: null,
+					asked: null,
+					sessionId: null,
+					worktree: null,
+					branch: null,
+					keptFiles: [],
+					workCheckSendbacks: 0,
+					workCheckHead: null,
+					workCheckReport: null,
+				},
+			},
+			{
+				name: "supervisor applyReclassify (src/supervisor.ts)",
+				patch: {
+					stage: "in_progress",
+					state: "queued",
+					needsReason: null,
+					queuedAt: 1,
+					pendingPrompt: ".",
+					pendingBy: "supervisor",
+				},
+			},
+			{
+				name: "supervisor tendSend (src/supervisor.ts)",
+				patch: {
+					pendingPrompt: "tend note",
+					pendingBy: "supervisor",
+					pendingImages: [],
+					state: "queued",
+					queuedAt: 1,
+					needsReason: null,
+					asked: null,
+				},
+			},
+			{
+				name: "supervisor ciPrHeadReply (src/supervisor.ts)",
+				patch: {
+					stage: "in_progress",
+					state: "queued",
+					needsReason: null,
+					queuedAt: 1,
+					pendingPrompt: "CI failed",
+					pendingBy: "supervisor",
+					pendingFeedback: false,
+					pushSha: null,
+				},
+			},
+			{
+				name: "supervisor ciReopenDoneCard (src/supervisor.ts)",
+				patch: {
+					stage: "in_progress",
+					state: "queued",
+					needsReason: null,
+					queuedAt: 1,
+					pendingPrompt: "fix it",
+					pendingBy: "supervisor",
+					pushSha: null,
+					worktree: null,
+					branch: null,
+				},
+			},
+			{
+				name: "main-hold push requeue (src/app.ts)",
+				patch: {
+					state: "queued",
+					holdUntil: null,
+					queuedAt: 1,
+					needsReason: null,
+					asked: null,
+				},
+			},
+			{
+				name: "resumeDeltaRound (src/turn.ts)",
+				patch: {
+					stage: "in_progress",
+					state: "queued",
+					needsReason: null,
+					pendingPrompt: "delta input",
+					pendingBy: "supervisor",
+					holdUntil: null,
+					queuedAt: 1,
+					asked: null,
+				},
+			},
+			{
+				name: "applyWorkCheckSendBack (src/app.ts)",
+				patch: {
+					pendingPrompt: "send-back text",
+					pendingBy: "supervisor",
+					workCheckSendbacks: 1,
+					state: "queued",
+					holdUntil: null,
+					queuedAt: 1,
+					needsReason: null,
+					asked: null,
+				},
+			},
+			{
+				name: "holdApprovalReply (src/app.ts)",
+				patch: {
+					stage: "merging",
+					state: "queued",
+					holdUntil: null,
+					queuedAt: 1,
+					needsReason: null,
+					asked: null,
+					holdHead: null,
+				},
+			},
+		];
+		for (const writer of writers) {
+			const task = await parkOnWait(store, `parked for ${writer.name}`);
+			await store.updateTask(task.id, writer.patch);
+			const row = (await store.getTask(task.id)) as Task;
+			expect(
+				row.resumeAfter,
+				`${writer.name}: leaving the park must clear resumeAfter`,
+			).toBeNull();
+			expect(
+				row.resumeWhenDone,
+				`${writer.name}: leaving the park must clear resumeWhenDone`,
+			).toBeNull();
+		}
+		await store.close();
+	});
+
+	test("a parked card keeps its wait across reason-only and re-park writes", async () => {
+		const store = await open(join(root, "leave-from-park-keep"));
+		const task = await parkOnWait(store, "staying parked");
+		// A reason-only write carries no state: the wait must stay armed.
+		await store.updateTask(task.id, { needsReason: "still parked" });
+		let row = (await store.getTask(task.id)) as Task;
+		expect(row.needsReason).toBe("still parked");
+		expect(row.resumeAfter).toBe(500);
+		expect(row.resumeWhenDone).toBe("OTHER-1");
+		// A re-park stays on needs_you: the store clears only on a leave.
+		await store.updateTask(task.id, {
+			state: "needs_you",
+			needsReason: "re-parked",
+		});
+		row = (await store.getTask(task.id)) as Task;
+		expect(row.needsReason).toBe("re-parked");
+		expect(row.resumeAfter).toBe(500);
+		expect(row.resumeWhenDone).toBe("OTHER-1");
+		await store.close();
+	});
+
+	test("the guarded write clears too", async () => {
+		const store = await open(join(root, "leave-from-park-guarded"));
+		const task = await parkOnWait(store, "guarded leave");
+		const result = await store.updateTaskIfCurrent(
+			task.id,
+			{ state: "queued" },
+			task.revision,
+		);
+		expect(result.ok).toBe(true);
+		expect(result.task.resumeAfter).toBeNull();
+		expect(result.task.resumeWhenDone).toBeNull();
+		await store.close();
+	});
+});
+
 /** One fresh tracker.db per property run: the runs must not share queue state. */
 let propertyRuns = 0;
 

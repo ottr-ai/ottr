@@ -1901,10 +1901,6 @@ export function replyPatch(
 		holdUntil: null,
 		queuedAt: Date.now(),
 		needsReason: null,
-		// OTTR-1401: the tracked resume wait is spent: any queued transition clears it
-		// (docs/specs/resume-waits.md).
-		resumeAfter: null,
-		resumeWhenDone: null,
 		asked: null, // the answer to a "?" ask is queued; the badge goes back to plain needs-you flow
 	};
 }
@@ -5470,8 +5466,6 @@ export function createTurnLoop(
 				holdUntil: null,
 				queuedAt: Date.now(),
 				asked: null,
-				resumeAfter: null,
-				resumeWhenDone: null,
 			});
 			return true;
 		});
