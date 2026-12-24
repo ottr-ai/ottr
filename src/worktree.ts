@@ -1,3 +1,4 @@
+import type { Stats } from "node:fs";
 import {
 	closeSync,
 	constants,
@@ -1974,6 +1975,293 @@ const sameOrUnder = (child: string, root: string): boolean => {
 };
 
 /**
+ * OTTR-1553 (docs/specs/ref-write-redirect.md): the board's git runs as root, and the
+ * protected layout leaves `.git/refs/heads/ott` and `.git/refs/remotes` owned by the
+ * project's turn uid, so a turn can plant a symref file, an OS symlink, or a directory
+ * alias in the tracking chain and redirect any classic write that walks the name (a
+ * fetch refspec destination, an update-ref) into `refs/heads`. The helpers here resolve
+ * every component below the gitdir through pinned per-component opens
+ * (`/proc/self/fd/<fd>/<name>` with `O_NOFOLLOW|O_DIRECTORY`, turnUid.ts's private
+ * pinChildIfPresent pattern): root may traverse turn-owned real directories, it can
+ * never be redirected by one. `refs/ottr/**` — the fetch staging namespace the board
+ * owns outright — gets the same walk plus a quarantine: a hostile shape there is moved
+ * under `.git/ottr-quar-<random>/` (removeStaleLock's convention, never deleted) and
+ * rebuilt, so the fetch proceeds without following the plant.
+ */
+
+/** The uid a server-side ref write runs as: root (0) on the board, the process's own
+ * uid on a development host — isolationEnabled() is exactly "running as root", so this
+ * is the spec's server uid 0 wherever the protected layout applies. */
+function serverRefUid(): number {
+	return process.getuid?.() ?? 0;
+}
+
+/** The path components of a full ref below the gitdir. "." and ".." never occur in a
+ * ref name and would escape the pinned walk (openat accepts them through /proc/self/fd),
+ * so they refuse like any other non-ref. */
+function refComponents(ref: string): string[] | null {
+	const parts = ref.split("/");
+	if (
+		parts.length < 2 ||
+		parts.some((p) => p === "" || p === "." || p === "..")
+	)
+		return null;
+	return parts;
+}
+
+/** Open `name` below a pinned directory fd as a real directory. Mirrors turnUid.ts's
+ * private pinChildIfPresent, reporting instead of throwing: `absent` lets a caller
+ * create the entry, `refused` fails the write closed (a symlink at any component must
+ * never be followed, whatever the uid). */
+function pinServerChild(
+	parentFd: number,
+	name: string,
+): { fd: number } | { absent: true } | { refused: "ELOOP" | "ENOTDIR" } {
+	try {
+		return {
+			fd: openSync(
+				`/proc/self/fd/${parentFd}/${name}`,
+				constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY,
+			),
+		};
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException).code;
+		if (code === "ENOENT") return { absent: true };
+		if (code === "ELOOP" || code === "ENOTDIR") return { refused: code };
+		throw err;
+	}
+}
+
+/** Pin the main checkout's gitdir (O_NOFOLLOW: a planted `.git` fails closed; the
+ * directory itself is outside the turn-writable surface). */
+function pinGitDir(mainPath: string): number {
+	return openSync(
+		path.join(mainPath, ".git"),
+		constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY,
+	);
+}
+
+/**
+ * Writes one loose server ref (`<sha>\n`) below the main checkout's gitdir without
+ * traversing a planted component: every intermediate directory is pinned with
+ * O_NOFOLLOW|O_DIRECTORY (missing ones are created 0755), and the leaf is written
+ * through a `<leaf>.lock` file (O_CREAT|O_EXCL|O_NOFOLLOW) renamed onto whatever shape
+ * sits at the leaf — a symref file, an OS symlink, or a regular ref, all replaced
+ * atomically, none followed. A lock at the leaf refuses the write with git's own
+ * wording (the trusted-refresh callers turn that into their fail-closed path; the
+ * supervisor's stale-lock repair owns leftovers). Fail closed: a plant anywhere in
+ * the chain returns an error naming the ref, and the plant is never repaired (it is
+ * turn state; the supervisor's drift check owns repairs). Returns null on success,
+ * else a one-line error text naming the ref. restoreLayoutOwners runs after a
+ * successful write, the same contract every other server-side write follows.
+ */
+export function writeServerRef(
+	mainPath: string,
+	ref: string,
+	sha: string,
+): string | null {
+	if (!/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(sha))
+		return `writing ${ref}: "${sha.slice(0, 12)}…" is not a hex sha`;
+	const parts = refComponents(ref);
+	if (parts === null) return `writing ${ref}: not a full ref name`;
+	const fdStack: number[] = [];
+	try {
+		fdStack.push(pinGitDir(mainPath));
+		let parentFd = fdStack[0]!;
+		for (const name of parts.slice(0, -1)) {
+			let pinned = pinServerChild(parentFd, name);
+			if ("absent" in pinned) {
+				mkdirSync(`/proc/self/fd/${parentFd}/${name}`, { mode: 0o755 });
+				pinned = pinServerChild(parentFd, name);
+			}
+			if (!("fd" in pinned))
+				return `writing ${ref}: refusing ${
+					"absent" in pinned
+						? "a chain that did not reopen"
+						: `a planted entry (${pinned.refused})`
+				} at "${name}"`;
+			fdStack.push(pinned.fd);
+			parentFd = pinned.fd;
+		}
+		const leaf = parts[parts.length - 1]!;
+		const lockPath = `/proc/self/fd/${parentFd}/${leaf}.lock`;
+		const refPath = `/proc/self/fd/${parentFd}/${leaf}`;
+		let lockFd: number;
+		try {
+			lockFd = openSync(
+				lockPath,
+				constants.O_WRONLY |
+					constants.O_CREAT |
+					constants.O_EXCL |
+					constants.O_NOFOLLOW,
+				0o644,
+			);
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+			// A lock at the leaf refuses the write, exactly as git's own lock refusal
+			// did: the trusted-refresh callers turn this into their fail-closed path,
+			// and the supervisor's stale-lock repair owns leftovers. Nothing here
+			// follows the name; the refusal is the error, never a read.
+			return `cannot lock ref '${ref}': "${leaf}.lock" exists`;
+		}
+		try {
+			writeSync(lockFd, `${sha}\n`);
+		} finally {
+			closeSync(lockFd);
+		}
+		// The rename replaces the leaf whatever it holds (a symref file, an OS symlink,
+		// a regular ref) — rename never follows its target.
+		renameSync(lockPath, refPath);
+		restoreLayoutOwners(mainPath);
+		return null;
+	} catch (err) {
+		return `writing ${ref} failed: ${errmsg(err)}`;
+	} finally {
+		for (const fd of fdStack) closeSync(fd);
+	}
+}
+
+/**
+ * Deletes one loose server ref below the main checkout's gitdir without traversing a
+ * planted component (see writeServerRef): the chain walk pins every intermediate
+ * directory O_NOFOLLOW|O_DIRECTORY, then the leaf is unlinked through the pinned
+ * parent — rename-class semantics, never a follow. A missing chain or leaf is success
+ * (the ref is already gone); a directory at the leaf (EISDIR, EPERM) fails closed.
+ * Returns null on success, else a one-line error text naming the ref.
+ */
+export function deleteServerRef(mainPath: string, ref: string): string | null {
+	const parts = refComponents(ref);
+	if (parts === null) return `deleting ${ref}: not a full ref name`;
+	const fdStack: number[] = [];
+	try {
+		fdStack.push(pinGitDir(mainPath));
+		let parentFd = fdStack[0]!;
+		for (const name of parts.slice(0, -1)) {
+			const pinned = pinServerChild(parentFd, name);
+			if ("absent" in pinned) return null; // the ref cannot exist below a missing dir
+			if ("refused" in pinned)
+				return `deleting ${ref}: refusing a planted entry (${pinned.refused}) at "${name}"`;
+			fdStack.push(pinned.fd);
+			parentFd = pinned.fd;
+		}
+		try {
+			unlinkSync(`/proc/self/fd/${parentFd}/${parts[parts.length - 1]!}`);
+			return null;
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException).code;
+			if (code === "ENOENT") return null;
+			if (code === "EISDIR" || code === "EPERM")
+				return `deleting ${ref}: refusing the directory or unlink-proof shape at the leaf (${code})`;
+			throw err;
+		}
+	} catch (err) {
+		return `deleting ${ref} failed: ${errmsg(err)}`;
+	} finally {
+		for (const fd of fdStack) closeSync(fd);
+	}
+}
+
+/** True when `leaf` below the pinned parent reads as one hex sha line (the shape a
+ * fetch-refspec staging ref holds). The O_NOFOLLOW open re-verifies after the caller's
+ * lstat, so a swapped-in symlink fails the read, not the fetch. */
+function stagingLeafIsSha(parentFd: number, leaf: string): boolean {
+	let fd: number;
+	try {
+		fd = openSync(
+			`/proc/self/fd/${parentFd}/${leaf}`,
+			constants.O_RDONLY | constants.O_NOFOLLOW,
+		);
+	} catch {
+		return false;
+	}
+	try {
+		const buf = Buffer.alloc(128);
+		const n = readSync(fd, buf, 0, 128, 0);
+		return /^([0-9a-f]{40}|[0-9a-f]{64})\n?$/.test(buf.toString("utf8", 0, n));
+	} catch {
+		return false;
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/**
+ * Verifies the fetch staging namespace `ref` (a full ref under `refs/ottr/`, e.g.
+ * `refs/ottr/fetch/main` or `refs/ottr/pr/5`) before a fetch writes into it. Every
+ * directory component must be a real directory owned by the server uid; a hostile
+ * shape (a planted symlink, a non-directory, another uid's directory) is renamed into
+ * a quarantine directory inside the closed `.git` (`ottr-quar-*`, created on first
+ * need, never deleted) and the directory is rebuilt 0755, so the fetch proceeds without
+ * following the plant. The leaf must be absent or a server-owned regular file holding
+ * one hex sha; anything else (a symref file, a symlink, a directory, a foreign owner)
+ * moves to the quarantine and the fetch writes a fresh leaf. Returns null when the
+ * namespace is ready, else a one-line error text naming the ref.
+ */
+export function ensureFetchStageDir(
+	mainPath: string,
+	ref: string,
+	serverUid: number = serverRefUid(),
+): string | null {
+	const parts = refComponents(ref);
+	if (parts === null) return `staging ${ref}: not a full ref name`;
+	const fdStack: number[] = [];
+	let quarDir: string | null = null;
+	const quarantine = (): string => {
+		// Lazy: only a hostile shape pays for the mkdtemp. Inside the closed .git, so
+		// the turn cannot plant or read the move target; contents stay until an
+		// operator or a sweep removes them.
+		if (quarDir === null)
+			quarDir = mkdtempSync(path.join(mainPath, ".git", "ottr-quar-"));
+		return quarDir;
+	};
+	try {
+		fdStack.push(pinGitDir(mainPath));
+		let parentFd = fdStack[0]!;
+		for (const name of parts.slice(0, -1)) {
+			let pinned = pinServerChild(parentFd, name);
+			if ("fd" in pinned && fstatSync(pinned.fd).uid !== serverUid) {
+				closeSync(pinned.fd);
+				renameSync(
+					`/proc/self/fd/${parentFd}/${name}`,
+					path.join(quarantine(), name),
+				);
+				mkdirSync(`/proc/self/fd/${parentFd}/${name}`, { mode: 0o755 });
+				pinned = pinServerChild(parentFd, name);
+			} else if (!("fd" in pinned)) {
+				if ("refused" in pinned)
+					renameSync(
+						`/proc/self/fd/${parentFd}/${name}`,
+						path.join(quarantine(), name),
+					);
+				mkdirSync(`/proc/self/fd/${parentFd}/${name}`, { mode: 0o755 });
+				pinned = pinServerChild(parentFd, name);
+			}
+			if (!("fd" in pinned))
+				return `staging ${ref}: "${name}" did not reopen as a server-owned directory`;
+			fdStack.push(pinned.fd);
+			parentFd = pinned.fd;
+		}
+		const leaf = parts[parts.length - 1]!;
+		const leafPath = `/proc/self/fd/${parentFd}/${leaf}`;
+		let st: Stats;
+		try {
+			st = lstatSync(leafPath);
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+			return null; // absent: the fetch writes it fresh
+		}
+		if (st.isFile() && st.uid === serverUid && stagingLeafIsSha(parentFd, leaf))
+			return null;
+		renameSync(leafPath, path.join(quarantine(), leaf));
+		return null;
+	} catch (err) {
+		return `staging ${ref} failed: ${errmsg(err)}`;
+	} finally {
+		for (const fd of fdStack) closeSync(fd);
+	}
+}
+
+/**
  * Refuses to run network git for a pinned origin URL that a work turn could have bent (R5-1,
  * docs/specs/pinned-origin-url.md): a local pin under a worker-writable root would push into
  * a repo the turn can rewrite; a pin that is not a URL or path (a leading `-` would parse as
@@ -3088,12 +3376,25 @@ export async function fetchOriginBranch(
 		],
 		mainPath,
 	);
-	return r.code === 0
-		? null
-		: redactUrlCredentials(
-				r.stderr.trim().split("\n").filter(Boolean).pop() ??
-					`git fetch exited ${r.code}`,
-			);
+	if (r.code !== 0)
+		return redactUrlCredentials(
+			r.stderr.trim().split("\n").filter(Boolean).pop() ??
+				`git fetch exited ${r.code}`,
+		);
+	const staged = await git(
+		["rev-parse", "--verify", "--quiet", `refs/ottr/fetch/${branch}^{commit}`],
+		mainPath,
+	);
+	if (staged.code !== 0)
+		return redactUrlCredentials(
+			`git fetch ${originUrl} refs/heads/${branch} recorded no staging ref`,
+		);
+	const writeErr = writeServerRef(
+		mainPath,
+		`refs/remotes/origin/${branch}`,
+		staged.stdout.trim(),
+	);
+	return writeErr === null ? null : redactUrlCredentials(writeErr);
 }
 
 /**

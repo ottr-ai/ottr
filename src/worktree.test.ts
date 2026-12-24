@@ -6849,6 +6849,326 @@ describe("fetchPrHead (OTTR-755)", () => {
 	});
 });
 
+// OTTR-1553 (docs/specs/ref-write-redirect.md): the board's root ref writes must never
+// traverse a turn-owned path component. The protected layout leaves refs/heads/ott and
+// refs/remotes owned by the project's turn uid, so a turn can plant a symref file, an
+// OS symlink, or a directory alias there and redirect a classic write into refs/heads.
+// Plants go under the fixture repo's GITDIR (<repo>/.git/refs/...): git reads refs only
+// from there, so a top-level refs/ beside the worktree would prove nothing.
+describe("server ref writes (OTTR-1553)", () => {
+	// Fixtures use their own spawn, never git() under test.
+	const run = (cwd: string, ...args: string[]): string => {
+		const r = Bun.spawnSync(["git", ...args], {
+			cwd,
+			env: fixtureGitEnv(),
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+		return r.stdout.toString().trim();
+	};
+	const id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+	/** A bare origin (main at its base commit) and a clone of it one local-only commit
+	 * ahead on main. */
+	const fixture = () => {
+		const dir = mkdtempSync(join(tmpdir(), "ottr-refw-"));
+		const bare = join(dir, "origin.git");
+		run(dir, "init", "-q", "--bare", "-b", "main", bare);
+		const main = join(dir, "main");
+		run(dir, "clone", "-q", bare, main);
+		writeFileSync(join(main, "a.txt"), "a");
+		run(main, ...id, "add", ".");
+		run(main, ...id, "commit", "-qm", "base");
+		run(main, "push", "-q", "origin", "main");
+		writeFileSync(join(main, "local.txt"), "l");
+		run(main, ...id, "add", ".");
+		run(main, ...id, "commit", "-qm", "local work");
+		return { dir, bare, main };
+	};
+	const sha = (repo: string, ref: string): string =>
+		run(repo, "rev-parse", ref);
+	const gitdir = (main: string): string => join(main, ".git");
+	/** The turn's symref-file plant at a tracking leaf. */
+	const plantSymrefLeaf = (main: string, ref: string): void => {
+		writeFileSync(join(gitdir(main), ref), "ref: refs/heads/main\n");
+	};
+	/** The turn's directory-alias plant: refs/remotes/origin -> ../heads maps every
+	 * tracking write into refs/heads (sink census, git 2.47.3). */
+	const plantOriginAlias = (main: string): void => {
+		rmSync(join(gitdir(main), "refs", "remotes", "origin"), {
+			recursive: true,
+			force: true,
+		});
+		symlinkSync("../heads", join(gitdir(main), "refs", "remotes", "origin"));
+	};
+
+	test("a planted symref leaf cannot redirect fetchOriginBranch's tracking write", async () => {
+		const f = fixture();
+		try {
+			const o = sha(f.bare, "main");
+			const local = sha(f.main, "refs/heads/main");
+			expect(local).not.toBe(o);
+			plantSymrefLeaf(f.main, "refs/remotes/origin/main");
+			expect(await fetchOriginBranch(f.main, "main", f.bare)).toBeNull();
+			// The old refspec wrote refs/remotes/origin/main through the symref and
+			// force-moved refs/heads/main to origin's tip (the red run proves the plant
+			// is live). Now the leaf is replaced, never followed.
+			expect(sha(f.main, "refs/heads/main")).toBe(local);
+			expect(sha(f.main, "refs/remotes/origin/main")).toBe(o);
+			expect(
+				readFileSync(join(gitdir(f.main), "refs/remotes/origin/main"), "utf8"),
+			).toBe(`${o}\n`);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("a planted refs/remotes/origin alias fails fetchOriginBranch closed", async () => {
+		const f = fixture();
+		try {
+			const o = sha(f.bare, "main");
+			const local = sha(f.main, "refs/heads/main");
+			plantOriginAlias(f.main);
+			const err = await fetchOriginBranch(f.main, "main", f.bare);
+			expect(err).toBeString();
+			expect(err).toContain("refs/remotes/origin/main");
+			// The alias mapped the old write into refs/heads/main (red run); the staging
+			// fetch still landed origin's tip where the board stages it.
+			expect(sha(f.main, "refs/heads/main")).toBe(local);
+			expect(sha(f.main, "refs/ottr/fetch/main")).toBe(o);
+			// Fail closed: the plant is turn state, and the write does not repair it.
+			expect(readlinkSync(join(gitdir(f.main), "refs/remotes/origin"))).toBe(
+				"../heads",
+			);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("resolveTarget's pinned fetch runs against the planted shapes", async () => {
+		// Symref leaf: the fetch runs, the tracking write replaces the leaf, main holds.
+		const f = fixture();
+		try {
+			const o = sha(f.bare, "main");
+			const local = sha(f.main, "refs/heads/main");
+			plantSymrefLeaf(f.main, "refs/remotes/origin/main");
+			expect(await resolveTarget(f.main, true, f.bare)).toEqual({
+				target: "origin/main",
+				sha: o,
+				warning: null,
+			});
+			expect(sha(f.main, "refs/heads/main")).toBe(local);
+			expect(sha(f.main, "refs/remotes/origin/main")).toBe(o);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+		// Directory alias: the tracking write fails loudly; the target resolves to the
+		// last fetched value (through the alias, the stale refs/heads/main) with a
+		// warning, exactly like any other failed fetch, and main holds.
+		const g = fixture();
+		try {
+			const o = sha(g.bare, "main");
+			const local = sha(g.main, "refs/heads/main");
+			plantOriginAlias(g.main);
+			const t = await resolveTarget(g.main, true, g.bare);
+			expect(t.warning).toBeTruthy();
+			expect(t.sha).toBe(local);
+			expect(t.sha).not.toBe(o);
+			expect(sha(g.main, "refs/heads/main")).toBe(local);
+		} finally {
+			rmSync(g.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("recordLandedPush refuses a planted tracking alias and leaves main alone", async () => {
+		const f = fixture();
+		try {
+			const o = sha(f.bare, "main");
+			const local = sha(f.main, "refs/heads/main");
+			plantOriginAlias(f.main);
+			// Dynamic import: the export is new on this card, so the red run must still
+			// load the module (a static import would fail the whole file pre-fix).
+			const { recordLandedPush } = await import("./worktree.ts");
+			const err = await recordLandedPush(f.main, "main", o);
+			expect(err).toBeString();
+			expect(err).toContain("refs/remotes/origin/main");
+			// The alias mapped the old update-ref into refs/heads/main (red run).
+			expect(sha(f.main, "refs/heads/main")).toBe(local);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("pushBranch names its tracking-ref failure on a planted alias", async () => {
+		const f = fixture();
+		try {
+			run(f.main, "switch", "-q", "-c", "ott/card");
+			writeFileSync(join(f.main, "card.txt"), "c");
+			run(f.main, ...id, "add", ".");
+			run(f.main, ...id, "commit", "-qm", "card work");
+			run(f.main, "push", "-q", "origin", "ott/card");
+			const local = sha(f.main, "refs/heads/main");
+			plantOriginAlias(f.main);
+			const res = await pushBranch(f.main, "ott/card", f.bare);
+			expect(res.status).toBe("pushed");
+			// The push landed; only the bookkeeping write failed. The alias mapped the
+			// old update-ref into refs/heads/ott/card — same value, invisible — so the
+			// failure line is the red run's signal.
+			if (res.status !== "pushed") return;
+			expect(res.output).toContain("tracking-ref update failed");
+			expect(res.output).toContain("refs/remotes/origin/ott/card");
+			expect(sha(f.main, "refs/heads/main")).toBe(local);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("deleteRemoteBranch leaves refs/heads/card alive on a planted alias", async () => {
+		const f = fixture();
+		try {
+			run(f.main, "branch", "card");
+			run(f.main, "push", "-q", "origin", "card");
+			const local = sha(f.main, "refs/heads/card");
+			plantOriginAlias(f.main);
+			expect(await deleteRemoteBranch(f.main, "card", f.bare)).toBeNull();
+			// The old tracking delete followed the alias and removed refs/heads/card
+			// (red run, scratch-verified). Now it fails closed, best effort as today.
+			expect(sha(f.main, "refs/heads/card")).toBe(local);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("ensureFetchStageDir builds the chain and quarantines hostile shapes", async () => {
+		// Dynamic import: the export is new on this card (see recordLandedPush above).
+		const { ensureFetchStageDir } = await import("./worktree.ts");
+		const uid = process.getuid?.() ?? 0;
+		// An absent chain comes up as real directories, every namespace it serves.
+		const f = fixture();
+		try {
+			expect(
+				ensureFetchStageDir(f.main, "refs/ottr/fetch/main", uid),
+			).toBeNull();
+			expect(
+				statSync(join(gitdir(f.main), "refs/ottr/fetch")).isDirectory(),
+			).toBe(true);
+			expect(ensureFetchStageDir(f.main, "refs/ottr/pr/5", uid)).toBeNull();
+			expect(statSync(join(gitdir(f.main), "refs/ottr/pr")).isDirectory()).toBe(
+				true,
+			);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+		// A planted symlink at refs/ottr moves into the quarantine and the name is
+		// rebuilt as a real directory; the hostile shape itself survives there.
+		const g = fixture();
+		try {
+			const outside = mkdtempSync(join(tmpdir(), "ottr-refw-hostile-"));
+			symlinkSync(outside, join(gitdir(g.main), "refs", "ottr"));
+			expect(
+				ensureFetchStageDir(g.main, "refs/ottr/fetch/main", uid),
+			).toBeNull();
+			const rebuilt = lstatSync(join(gitdir(g.main), "refs", "ottr"));
+			expect(rebuilt.isDirectory() && !rebuilt.isSymbolicLink()).toBe(true);
+			const quars = readdirSync(gitdir(g.main)).filter((n) =>
+				n.startsWith("ottr-quar-"),
+			);
+			expect(quars).toHaveLength(1);
+			expect(readlinkSync(join(gitdir(g.main), quars[0]!, "ottr"))).toBe(
+				outside,
+			);
+			rmSync(outside, { recursive: true, force: true });
+		} finally {
+			rmSync(g.dir, { recursive: true, force: true });
+		}
+		// A symref-content leaf is not a sha: it moves to the quarantine and the fetch
+		// writes a fresh leaf.
+		const h = fixture();
+		try {
+			mkdirSync(join(gitdir(h.main), "refs/ottr/fetch"), { recursive: true });
+			writeFileSync(
+				join(gitdir(h.main), "refs/ottr/fetch/main"),
+				"ref: refs/heads/main\n",
+			);
+			expect(
+				ensureFetchStageDir(h.main, "refs/ottr/fetch/main", uid),
+			).toBeNull();
+			expect(existsSync(join(gitdir(h.main), "refs/ottr/fetch/main"))).toBe(
+				false,
+			);
+			const quars = readdirSync(gitdir(h.main)).filter((n) =>
+				n.startsWith("ottr-quar-"),
+			);
+			expect(quars).toHaveLength(1);
+			expect(
+				readFileSync(join(gitdir(h.main), quars[0]!, "main"), "utf8"),
+			).toBe("ref: refs/heads/main\n");
+		} finally {
+			rmSync(h.dir, { recursive: true, force: true });
+		}
+		// A foreign-uid chain (serverUid = uid + 1): the whole planted chain moves into
+		// the quarantine and a server-owned chain comes back.
+		const k = fixture();
+		try {
+			mkdirSync(join(gitdir(k.main), "refs/ottr/fetch"), { recursive: true });
+			const planted = sha(k.bare, "main");
+			writeFileSync(
+				join(gitdir(k.main), "refs/ottr/fetch/main"),
+				`${planted}\n`,
+			);
+			expect(
+				ensureFetchStageDir(k.main, "refs/ottr/fetch/main", uid + 1),
+			).toBeNull();
+			expect(existsSync(join(gitdir(k.main), "refs/ottr/fetch/main"))).toBe(
+				false,
+			);
+			const quars = readdirSync(gitdir(k.main)).filter((n) =>
+				n.startsWith("ottr-quar-"),
+			);
+			expect(quars).toHaveLength(1);
+			expect(
+				readFileSync(
+					join(gitdir(k.main), quars[0]!, "refs/ottr/fetch/main"),
+					"utf8",
+				),
+			).toBe(`${planted}\n`);
+			expect(statSync(join(gitdir(k.main), "refs/ottr")).isDirectory()).toBe(
+				true,
+			);
+		} finally {
+			rmSync(k.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("fetchPrHead quarantines a planted symref leaf and leaves main alone", async () => {
+		const f = fixture();
+		try {
+			// The PR head grows on its own branch: it must differ from refs/heads/main,
+			// or the redirected fetch would land main on a value it already holds.
+			run(f.main, "switch", "-q", "-c", "prhead");
+			run(f.main, ...id, "commit", "-q", "--allow-empty", "-m", "pr work");
+			const head = sha(f.main, "HEAD");
+			run(f.main, "push", "-q", "origin", "HEAD:refs/pull/5/head");
+			run(f.main, "switch", "-q", "main");
+			mkdirSync(join(gitdir(f.main), "refs/ottr/pr"), { recursive: true });
+			writeFileSync(
+				join(gitdir(f.main), "refs/ottr/pr/5"),
+				"ref: refs/heads/main\n",
+			);
+			const local = sha(f.main, "refs/heads/main");
+			expect(local).not.toBe(head);
+			expect(await fetchPrHead(f.main, 5, f.bare)).toBeNull();
+			// The old refspec followed the planted symref (red run): main would move to
+			// the PR head. The staging check moved the leaf aside and the fetch wrote a
+			// fresh ref.
+			expect(sha(f.main, "refs/heads/main")).toBe(local);
+			expect(sha(f.main, "refs/ottr/pr/5")).toBe(head);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+});
+
 // OTTR-1064: the rules-interview ship step's plumbing commit. Real git throughout: the
 // helper must leave HEAD, the index and the working tree alone while it builds the branch.
 describe("commitFileOnBranch (OTTR-1064)", () => {
