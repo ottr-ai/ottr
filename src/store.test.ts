@@ -39,6 +39,7 @@ import {
 	ProjectStore,
 	resetOversizeSessions,
 	shortTitle,
+	type TaskPatch,
 	tasksDirFor,
 } from "./store.ts";
 import { prConflictReason } from "./supervisor.ts";

@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { alateHealth } from "./alate.ts";
+import { type Entry as BoardEntry, createApp } from "./app.ts";
 import {
 	GATE_WAIT_BOUND_MS,
 	type GateSlotQueueRow,
@@ -2458,6 +2459,353 @@ describe("resumeWaitPass (tracked resume waits)", () => {
 		expect(after.resumeWhenDone).toBeNull();
 		await store.close();
 		await otherStore.close();
+	});
+});
+
+// ---- leave-from-park clears the tracked resume wait (OTTR-1542) --------------
+
+// docs/specs/resume-waits.md: the tracked wait lives only while the card sits
+// parked. The store clears both columns on any state write away from needs_you,
+// so no real leave-from-park writer can keep a stale wait active and re-arm an
+// automatic resume on the card's next park. Each test drives one real writer
+// through the tick on a card parked with a live wait, then re-parks the card
+// without columns past the old resume time: a surviving wait would queue the
+// card there.
+describe("leave-from-park clears the tracked resume wait (OTTR-1542)", () => {
+	const RESUME_AT = 1_060_000;
+
+	/** A needs_you card parked with a live tracked wait: a future resumeAfter and a
+	 * pending (not done) awaited card, so only a leave write can spend the wait. */
+	async function waitedCard(name: string, p: TaskPatch = {}) {
+		const dir = join(root, name);
+		mkdirSync(dir, { recursive: true });
+		const store = await ProjectStore.open(dir);
+		const dep = await store.createTask("dep work");
+		const t = await store.createTask("w");
+		await store.updateTask(t.id, {
+			...p,
+			state: "needs_you",
+			resumeAfter: RESUME_AT,
+			resumeWhenDone: dep.id,
+		});
+		return { store, t };
+	}
+
+	/** Re-park the card with no wait columns and run the tick once the old resume
+	 * time is over: resumeWaitPass fires on any parked card with a column set, so
+	 * a surviving wait queues the card here. It must stay parked, both columns null. */
+	async function expectNoReArm(
+		store: ProjectStore,
+		t: Task,
+		ops: FakeOps,
+	): Promise<void> {
+		const scheduledAfterLeave = ops.calls.scheduled;
+		await store.updateTask(t.id, {
+			state: "needs_you",
+			needsReason: "Operator parked.",
+			pendingPrompt: null,
+		});
+		ops.time = RESUME_AT + 1;
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.pendingPrompt).toBeNull();
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+		expect(ops.calls.scheduled).toBe(scheduledAfterLeave);
+		// A card with no supervisor log lines has no log file (the reply test writes
+		// through the store only); the resume marker check applies when one exists.
+		const logPath = await store.logPath(t.id);
+		const log = existsSync(logPath) ? await Bun.file(logPath).text() : "";
+		expect(log).not.toContain("resume time over");
+	}
+
+	test("the reclassify pass spends the wait when it queues a stale park", async () => {
+		mkdirSync(join(root, "rw-leave-reclassify", ".wt"), { recursive: true });
+		const { store, t } = await waitedCard("rw-leave-reclassify", {
+			needsReason:
+				"Reported ready, but git shows 2 commit(s) ahead of the base.",
+			branch: "ottr/w",
+			base: "aaaabbbb",
+			worktree: join(root, "rw-leave-reclassify", ".wt"),
+			updateIds: ["a@1"],
+		});
+		const turn = await store.startTurn(t.id, "work", "w", null);
+		await store.finishTurn(turn.id, {
+			endedAt: 999,
+			outcome: "ready",
+			summary: "did it",
+		});
+		await store.setSettings({ holdUpdateMerges: true });
+		const ops = fakeOps({ commitsAheadNow: 2 });
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("queued");
+		expect(after.pendingPrompt).toBe(".");
+		expect(after.needsReason).toBeNull();
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+		await expectNoReArm(store, t, ops);
+		await store.close();
+	});
+
+	test("the auto-tend reply spends the wait when it queues a kept park", async () => {
+		mkdirSync(join(root, "rw-leave-tend", ".wt"), { recursive: true });
+		const { store, t } = await waitedCard("rw-leave-tend", {
+			needsReason: KEPT,
+			worktree: join(root, "rw-leave-tend", ".wt"),
+			shots: [],
+		});
+		await store.setSettings({ autoTend: true });
+		const ops = fakeOps({ status: ["?? build.log", "?? shots/pic.png"] });
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("queued");
+		expect(after.pendingPrompt?.startsWith("[supervisor] ")).toBe(true);
+		expect(after.needsReason).toBeNull();
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+		await expectNoReArm(store, t, ops);
+		await store.close();
+	});
+
+	test("the CI PR-head reply spends the wait when it queues a parked merge", async () => {
+		const { store, t } = await waitedCard("rw-leave-ci-pr-head", {
+			stage: "merging",
+			needsReason: "PR feedback: the reviewer asked for a change.",
+			prNumber: 7,
+			prUrl: "https://github.com/acme/widget/pull/7",
+			prHeadSha: "abc1234567890",
+			pushSha: "abc1234567890",
+			branch: "ottr/552",
+			base: "main",
+		});
+		const ops = fakeOps({
+			ghResult: {
+				code: 0,
+				stdout: runsJson([
+					{
+						id: 42,
+						status: "completed",
+						conclusion: "failure",
+						name: "build",
+						html_url: "https://example.com/run/42",
+					},
+				]),
+				stderr: "",
+			},
+		});
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("queued");
+		expect(after.pendingBy).toBe("supervisor");
+		expect(after.pushSha).toBeNull();
+		expect(
+			after.pendingPrompt?.startsWith(
+				"CI failed on the PR head of this card (abc1234 on ottr/552):",
+			),
+		).toBe(true);
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+		await expectNoReArm(store, t, ops);
+		await store.close();
+	});
+
+	test("an operator reply spends the wait when it queues the park", async () => {
+		const { store, t } = await waitedCard("rw-leave-reply");
+		// The write src/app.ts's reply route makes when the operator answers a parked card.
+		await store.updateTask(t.id, {
+			pendingPrompt: "keep my draft and add the tests",
+			pendingBy: "user",
+			pendingImages: [],
+			state: "queued",
+			queuedAt: 42,
+			needsReason: null,
+			asked: null,
+		});
+		const ops = fakeOps();
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("queued");
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+		await expectNoReArm(store, t, ops);
+		await store.close();
+	});
+});
+
+describe("the OTTR-1542 route leaves spend the tracked wait", () => {
+	const RESUME_AT = 1_060_000;
+	let store: ProjectStore;
+	let post: (path: string, body: unknown) => Promise<Response>;
+	let teardown: () => Promise<void>;
+
+	beforeAll(async () => {
+		const dir = join(root, "rw-routes");
+		mkdirSync(dir, { recursive: true });
+		store = await ProjectStore.open(dir);
+		const gstore = await GlobalStore.open(join(root, "rw-routes-g"));
+		// One board app over the store, shaped like app.test.ts's narrow mount(): the
+		// two leave-from-park routes answer over real HTTP, so the acceptance proves
+		// the store rule on the routes' own writes, not on hand-made patches.
+		const projects = new Map<string, BoardEntry>();
+		projects.set("proj", {
+			path: dir,
+			name: "proj",
+			store,
+			target: null,
+			gitless: false,
+			github: null,
+			protectedTarget: false,
+			remote: null,
+			dirty: false,
+			mainUnpushed: false,
+			mainBranch: null,
+			latestRelease: null,
+			latestImage: null,
+			archReview: null,
+		});
+		const app = await createApp({
+			gstore,
+			projects,
+			cancel: async () => ({ removed: true }),
+			stopTurn: async () => ({ ok: true }),
+			finishKept: async () => ({ ok: true }),
+			claimedPids: () => new Set<number>(),
+			schedule: () => {},
+			serverVersion: "test",
+			port: 0,
+			publicHosts: [],
+			shared: {
+				maxTotalRuns: 3,
+				reviewCheck: true,
+				workCheck: true,
+				idleReviews: true,
+				trendingScan: true,
+				commitIdentity: null,
+				removedPaths: [],
+				envValues: {},
+				envPlain: {},
+				projectPaths: [],
+				projectOrder: [],
+			},
+			defaultDir: root,
+			serverRef: { current: undefined },
+		});
+		const srv = Bun.serve({ port: 0, ...app.serveOptions });
+		app.serverRef.current = srv;
+		// deps.port is 0 in the test mount; api() matches Host and Origin on it
+		// (the app.test.ts pattern).
+		post = (path, body) =>
+			fetch(new URL(path, srv.url), {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					Host: "127.0.0.1:0",
+					Origin: "http://127.0.0.1:0",
+				},
+				body: JSON.stringify(body),
+			});
+		teardown = async () => {
+			srv.stop(true);
+			await app.close();
+			await store.close();
+			await gstore.close();
+		};
+	});
+
+	afterAll(() => teardown());
+
+	test("a restart-session spend survives a settleTurnError re-park", async () => {
+		const t = await store.createTask("parked on a wait");
+		await store.updateTask(t.id, {
+			state: "needs_you",
+			needsReason: "Parked on a tracked wait.",
+			sessionId: "sess-1",
+			resumeAfter: RESUME_AT,
+			resumeWhenDone: null,
+		});
+		const res = await post(
+			`/api/projects/proj/tasks/${t.id}/restart-session`,
+			{},
+		);
+		expect(res.status).toBe(200);
+		const left = (await store.getTask(t.id))!;
+		expect(left.state).toBe("queued");
+		expect(left.resumeAfter).toBeNull();
+		expect(left.resumeWhenDone).toBeNull();
+		// The dispatch's exact claim patch (ProjectStore.claimTurn), the run's input
+		// spend (consumeTurnPending runs once startRun returns the handle), then
+		// settleTurnError's exact park (src/turn.ts): a mid-run tracker error parks a
+		// card whose queued prompt the run already sent.
+		await store.updateTask(t.id, {
+			state: "preparing",
+			needsReason: null,
+			asked: null,
+		});
+		await store.updateTask(t.id, {
+			pendingPrompt: null,
+			pendingImages: [],
+			pendingBy: null,
+			pendingFeedback: false,
+		});
+		await store.updateTask(t.id, {
+			state: "needs_you",
+			needsReason: "Tracker error: simulated",
+		});
+		const ops = fakeOps();
+		ops.time = RESUME_AT + 1;
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe("Tracker error: simulated");
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+		expect(after.pendingPrompt).toBeNull();
+		expect(ops.calls.scheduled).toBe(0);
+	});
+
+	test("a Back to todo spend survives a settleTurnError re-park", async () => {
+		const t = await store.createTask("parked on a wait");
+		await store.updateTask(t.id, {
+			state: "needs_you",
+			needsReason: "Parked on a tracked wait.",
+			stage: "in_progress",
+			resumeAfter: RESUME_AT,
+			resumeWhenDone: null,
+		});
+		const res = await post(`/api/projects/proj/tasks/${t.id}/backlog`, {
+			to: "todo",
+		});
+		expect(res.status).toBe(200);
+		const left = (await store.getTask(t.id))!;
+		expect(left.state).toBe("queued");
+		expect(left.stage).toBe("todo");
+		expect(left.resumeAfter).toBeNull();
+		expect(left.resumeWhenDone).toBeNull();
+		// The dispatch's exact claim patch (ProjectStore.claimTurn), then
+		// settleTurnError's exact park (src/turn.ts): the fresh work turn dies in the
+		// tracker before any reply, and the re-park must not resurrect the spent wait.
+		await store.updateTask(t.id, {
+			state: "preparing",
+			needsReason: null,
+			asked: null,
+		});
+		await store.updateTask(t.id, {
+			state: "needs_you",
+			needsReason: "Tracker error: simulated",
+		});
+		const ops = fakeOps();
+		ops.time = RESUME_AT + 1;
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe("Tracker error: simulated");
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+		expect(after.pendingPrompt).toBeNull();
+		expect(ops.calls.scheduled).toBe(0);
 	});
 });
 
