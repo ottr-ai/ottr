@@ -1353,6 +1353,22 @@ async function pinnedFetch(
 			return `the origin URL is not pinned yet; using the last fetched ${o.target}`;
 		const guard = await checkPinnedRemote(mainPath, originUrl);
 		if (guard !== null) return `not fetching ${o.target}: ${guard}`;
+		if (!refGuarded) {
+			// No /proc/self/fd (Windows, macOS): the pre-OTTR-1553 refspec lands in the
+			// tracking ref directly — no turn-uid layout exists there to plant.
+			const f = await git(
+				[
+					"fetch",
+					"--quiet",
+					originUrl,
+					`+${o.remoteRef}:refs/remotes/origin/${o.short}`,
+				],
+				mainPath,
+			);
+			if (f.code !== 0)
+				return `git fetch ${originUrl} ${o.remoteRef} failed: ${f.stderr.trim()}`;
+			return null;
+		}
 		// OTTR-1553: the refspec's old destination sat in the turn-owned tracking chain,
 		// and a planted symref file or directory alias there redirected the write into
 		// refs/heads (verified, git 2.47.3). The fetch stages into refs/ottr/fetch/<b> —
@@ -2041,6 +2057,20 @@ function pinGitDir(mainPath: string): number {
 	);
 }
 
+/** The confine.ts platform gate (the repo's convention for /proc/self/fd walks):
+ * Linux with /proc/self/fd. Everywhere else — Windows, macOS, a host without
+ * procfs — the hardened ref helpers keep the pre-OTTR-1553 git behavior, because
+ * those hosts run no turn-uid layout and the turn-owned plant class cannot exist
+ * there. */
+const REF_GUARD_DEFAULT =
+	process.platform === "linux" && existsSync("/proc/self/fd");
+let refGuarded = REF_GUARD_DEFAULT;
+/** Test seam for the unguarded fallback (the setLayoutOwnerProjects pattern);
+ * production never calls it. */
+export function setRefGuarded(guarded: boolean): void {
+	refGuarded = guarded;
+}
+
 /**
  * Writes one loose server ref (`<sha>\n`) below the main checkout's gitdir without
  * traversing a planted component: every intermediate directory is pinned with
@@ -2048,8 +2078,10 @@ function pinGitDir(mainPath: string): number {
  * through a `<leaf>.lock` file (O_CREAT|O_EXCL|O_NOFOLLOW) renamed onto whatever shape
  * sits at the leaf — a symref file, an OS symlink, or a regular ref, all replaced
  * atomically, none followed. A lock at the leaf refuses the write with git's own
- * wording (the trusted-refresh callers turn that into their fail-closed path; the
- * supervisor's stale-lock repair owns leftovers). Fail closed: a plant anywhere in
+ * wording (the trusted-refresh callers turn that into their fail-closed path). The
+ * lock is released on every error exit after the create; a crash between the create
+ * and the rename leaves it behind like git's own crash does, and the refusal names
+ * it. Fail closed: a plant anywhere in
  * the chain returns an error naming the ref, and the plant is never repaired (it is
  * turn state; the supervisor's drift check owns repairs). Returns null on success,
  * else a one-line error text naming the ref. restoreLayoutOwners runs after a
@@ -2105,13 +2137,27 @@ export function writeServerRef(
 			return `cannot lock ref '${ref}': "${leaf}.lock" exists`;
 		}
 		try {
-			writeSync(lockFd, `${sha}\n`);
-		} finally {
-			closeSync(lockFd);
+			try {
+				writeSync(lockFd, `${sha}\n`);
+			} finally {
+				closeSync(lockFd);
+			}
+			// The rename replaces the leaf whatever it holds (a symref file, an OS symlink,
+			// a regular ref) — rename never follows its target.
+			renameSync(lockPath, refPath);
+		} catch (err) {
+			// Release the lock the create acquired on every failure exit (write, close,
+			// rename): a leftover .lock would refuse every later write and refresh, and
+			// the supervisor's LOCK_FILES repair covers only index and packed-refs locks.
+			// The unlink runs through the pinned parent and never follows the name;
+			// ENOENT means the name is already gone.
+			try {
+				unlinkSync(lockPath);
+			} catch {
+				// the lock is already gone
+			}
+			return `writing ${ref} failed: ${errmsg(err)}`;
 		}
-		// The rename replaces the leaf whatever it holds (a symref file, an OS symlink,
-		// a regular ref) — rename never follows its target.
-		renameSync(lockPath, refPath);
 		restoreLayoutOwners(mainPath);
 		return null;
 	} catch (err) {
@@ -2616,6 +2662,22 @@ export async function recordLandedPush(
 	branch: string,
 	tip: string,
 ): Promise<string | null> {
+	if (!refGuarded) {
+		// No /proc/self/fd (Windows, macOS): the pre-OTTR-1553 write, which the turn
+		// --no-deref guards already cover where a turn uid exists at all.
+		await git(
+			["update-ref", "--no-deref", `refs/remotes/origin/${branch}`, tip],
+			mainPath,
+		);
+		await git(["branch", "-u", `origin/${branch}`, branch], mainPath);
+		return null;
+	}
+	// OTTR-1553: the tracking write goes through writeServerRef — the turn owns the
+	// loose refs under .git/refs/heads/ott and .git/refs/remotes, so it can plant a
+	// symref there pointing at a server-owned ref. Every board update-ref on a card
+	// or remote-tracking ref must update the named ref itself; a deref would move or
+	// delete the ref the turn pointed it at (refs/heads/main). The hardened writer
+	// refuses any planted component instead of following it.
 	const writeErr = writeServerRef(
 		mainPath,
 		`refs/remotes/origin/${branch}`,
@@ -3260,17 +3322,30 @@ export async function pushBranch(
 	if (r.code === 0) {
 		let output = `${r.stdout}${r.stderr}`.trim();
 		if (local !== null) {
-			// OTTR-1553: the hardened writer replaces the post-push update-ref
-			// --no-deref (a planted alias or symref in the turn-owned tracking chain
-			// redirected the write into refs/heads). The push landed; a refused
-			// bookkeeping write only names itself in the output.
-			const writeErr = writeServerRef(
-				mainPath,
-				`refs/remotes/origin/${dstBranch}`,
-				local,
-			);
-			if (writeErr !== null)
-				output = `${output}\ntracking-ref update failed: ${writeErr}`;
+			// OTTR-1553: on a guarded host the hardened writer replaces the post-push
+			// update-ref --no-deref (a planted alias or symref in the turn-owned
+			// tracking chain redirected the write into refs/heads). The push landed; a
+			// refused bookkeeping write only names itself in the output. Unguarded
+			// hosts (no /proc/self/fd) keep the pre-OTTR-1553 best-effort update-ref.
+			if (refGuarded) {
+				const writeErr = writeServerRef(
+					mainPath,
+					`refs/remotes/origin/${dstBranch}`,
+					local,
+				);
+				if (writeErr !== null)
+					output = `${output}\ntracking-ref update failed: ${writeErr}`;
+			} else {
+				await git(
+					[
+						"update-ref",
+						"--no-deref",
+						`refs/remotes/origin/${dstBranch}`,
+						local,
+					],
+					mainPath,
+				);
+			}
 		}
 		return { status: "pushed", output };
 	}
@@ -3320,11 +3395,18 @@ export async function deleteRemoteBranch(
 		mainPath,
 	);
 	if (r.code === 0) {
-		// OTTR-1553: the hardened delete replaces update-ref --no-deref -d, which a
-		// planted refs/remotes/origin alias redirected into refs/heads/<branch> (it
-		// deleted a branch head). Still best effort: the remote delete above is the
-		// card-end fact, and callers log the returned text without failing the card.
-		deleteServerRef(mainPath, `refs/remotes/origin/${branch}`);
+		// OTTR-1553: on a guarded host the hardened delete replaces update-ref
+		// --no-deref -d, which a planted refs/remotes/origin alias redirected into
+		// refs/heads/<branch> (it deleted a branch head). Unguarded hosts (no
+		// /proc/self/fd) keep the pre-OTTR-1553 best-effort delete. Either way the
+		// remote delete above is the card-end fact, and callers log the returned text
+		// without failing the card.
+		if (refGuarded) deleteServerRef(mainPath, `refs/remotes/origin/${branch}`);
+		else
+			await git(
+				["update-ref", "--no-deref", "-d", `refs/remotes/origin/${branch}`],
+				mainPath,
+			);
 		return null;
 	}
 	const out = `${r.stdout}${r.stderr}`;
@@ -3361,6 +3443,25 @@ export async function fetchOriginBranch(
 ): Promise<string | null> {
 	const guard = await checkPinnedRemote(mainPath, originUrl);
 	if (guard !== null) return guard;
+	if (!refGuarded) {
+		// No /proc/self/fd (Windows, macOS): the pre-OTTR-1553 refspec lands in the
+		// tracking ref directly — no turn-uid layout exists there to plant.
+		const r = await git(
+			[
+				"fetch",
+				"--no-tags",
+				originUrl,
+				`+refs/heads/${branch}:refs/remotes/origin/${branch}`,
+			],
+			mainPath,
+		);
+		return r.code === 0
+			? null
+			: redactUrlCredentials(
+					r.stderr.trim().split("\n").filter(Boolean).pop() ??
+						`git fetch exited ${r.code}`,
+				);
+	}
 	// OTTR-1553: stage into refs/ottr/fetch/<branch> (a hostile shape there is
 	// quarantined and rebuilt), then land the staging sha in the tracking ref through
 	// writeServerRef — the old refspec wrote into the turn-owned tracking chain, where
@@ -3415,11 +3516,14 @@ export async function fetchPrHead(
 	if (!Number.isSafeInteger(n) || n <= 0) return `invalid PR number: ${n}`;
 	const guard = await checkPinnedRemote(mainPath, url);
 	if (guard !== null) return guard;
-	// OTTR-1553: the turn can pre-create refs/ottr inside the sticky refs/ and plant a
-	// symref leaf the refspec follows. Verify (quarantine and rebuild) the namespace
-	// before the fetch runs.
-	const stage = ensureFetchStageDir(mainPath, `refs/ottr/pr/${n}`);
-	if (stage !== null) return stage;
+	if (refGuarded) {
+		// OTTR-1553: the turn can pre-create refs/ottr inside the sticky refs/ and
+		// plant a symref leaf the refspec follows. Verify (quarantine and rebuild) the
+		// namespace before the fetch runs. On hosts without /proc/self/fd no turn-uid
+		// layout exists and the fetch runs as before OTTR-1553.
+		const stage = ensureFetchStageDir(mainPath, `refs/ottr/pr/${n}`);
+		if (stage !== null) return stage;
+	}
 	const r = await git(
 		["fetch", "--no-tags", url, `+refs/pull/${n}/head:refs/ottr/pr/${n}`],
 		mainPath,

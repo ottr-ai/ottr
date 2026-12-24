@@ -43,8 +43,10 @@ Two mechanisms, both in src/worktree.ts:
    `O_CREAT|O_EXCL|O_NOFOLLOW`, writes one `<sha>\n` line, and renames it onto the
    leaf, which atomically replaces whatever shape sits there. A delete unlinks the
    leaf. A lock at the leaf refuses the write with git's own wording
-   (`cannot lock ref …`), the same refusal git's own update produced; the supervisor's
-   stale-lock repair owns leftovers. Root may traverse turn-owned real directories; it can never be redirected by
+   (`cannot lock ref …`), the same refusal git's own update produced. The lock is
+   released on every error exit after the create (write, close, rename); a crash
+   between the create and the rename leaves it behind like git's own crash does, and
+   the refusal names it. Root may traverse turn-owned real directories; it can never be redirected by
    one. After each write the caller restores the layout owner
    (`restoreLayoutOwners(mainPath)`), the same contract the git helper follows.
 2. **Fetch staging.** Before a fetch into `refs/ottr/**`, the helper verifies the
@@ -118,6 +120,7 @@ defense in depth; accept the residual race; no code change on this card.** Reaso
 
 ## Boundaries and error cases
 
+- Platform: the hardened path runs only on the hosts confine.ts guards (`process.platform === "linux" && existsSync("/proc/self/fd")`). Everywhere else — Windows, macOS, a host without procfs — the helpers keep the pre-OTTR-1553 git behavior: the fetches use the tracking-refspec destination and the tracking writes use `git update-ref --no-deref`. Those hosts run no turn-uid layout, so the turn-owned plant class cannot exist there. The new tests carry the same skip guard, and `setRefGuarded` (a test seam, the `setLayoutOwnerProjects` pattern) exercises the fallback everywhere.
 - A planted alias anywhere in the tracking chain: the write fails with an error naming
   the ref and the shape. The operation reports failed or skipped like any other git
   failure. The board does not repair turn-owned chains; the plant is turn state, and a
