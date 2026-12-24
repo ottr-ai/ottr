@@ -570,17 +570,43 @@ async function writeCopyOutMember(
 	written.push(abs);
 }
 
-/** The default copy-out byte budgets: one member, then the whole transfer. Exported for
- * tests: they must stay equal to the documented env defaults (256m, 1g). */
+/** The default copy-out budgets: bytes per member and per transfer, then the count caps.
+ * Exported for tests: they must stay equal to the documented env defaults (256m, 1g,
+ * 50000 members, 100000 entries, 1m of refused names). */
 export interface CopyOutBudgets {
 	/** No member's declared size may exceed this; larger members are refused. */
 	maxFileBytes: number;
 	/** The total declared size of the members written may not exceed this; crossing
 	 * it throws and ends the extraction. */
 	maxTotalBytes: number;
+	/** No transfer may carry more members than this, whatever their type; the member
+	 * past the cap throws and ends the extraction. */
+	maxMembers: number;
+	/** The extract may create no more files and directories than this; the create
+	 * past the cap throws and ends the extraction. */
+	maxEntries: number;
+	/** The total bytes of the recorded refused names may not exceed this; the name
+	 * past the cap throws and ends the extraction before it is recorded. */
+	maxRefusedBytes: number;
 }
 export const COPY_OUT_MAX_FILE_BYTES = 256 * 1024 ** 2;
 export const COPY_OUT_MAX_TOTAL_BYTES = 1024 ** 3;
+export const COPY_OUT_MAX_MEMBERS = 50_000;
+export const COPY_OUT_MAX_ENTRIES = 100_000;
+export const COPY_OUT_MAX_REFUSED_BYTES = 1024 ** 2;
+
+/**
+ * The recorded form of a refused name: names up to 256 chars stay whole; longer ones keep
+ * their first 256 chars and their length, so a guest cannot spend host memory on the
+ * refused list or on its per-name log lines (the validation run grew the runner's RSS to
+ * 1.3 GiB with 800 refused names of ~1 MiB each).
+ */
+function shortRefusedName(name: string): string {
+	const max = 256;
+	return name.length <= max
+		? name
+		: `${name.slice(0, max)}… (length ${name.length})`;
+}
 
 /**
  * Extracts the regular files of a guest's copy-out tar for the requested copy-out `dir`,
@@ -591,6 +617,11 @@ export const COPY_OUT_MAX_TOTAL_BYTES = 1024 ** 3;
  * above `budgets.maxFileBytes` is refused too, and members whose total declared size
  * crosses `budgets.maxTotalBytes` throw: the guest is root in its VM and serves this
  * tar, so only the budgets keep its sizes from becoming writes on the shared volume.
+ * The member count (all types), the created files and dirs and the bytes of the recorded
+ * refused names are capped the same way: empty files and dir members carry no bytes, and
+ * refused names are recorded in a short form first (256 chars plus the length), so none
+ * of them can grow host memory or inode use without bound. Crossing a cap throws and
+ * ends the extraction.
  * The parent dir is opened one component at a time from root's parent (the volume mount)
  * and held open (src/confine.ts), and files land through a temp file and rename inside
  * it, which replaces a link at the target instead of writing through it.
@@ -600,21 +631,57 @@ export async function extractCopyOut(
 	root: string,
 	dir: string,
 	copiedIn: ReadonlySet<string>,
-	budgets: CopyOutBudgets = {
-		maxFileBytes: COPY_OUT_MAX_FILE_BYTES,
-		maxTotalBytes: COPY_OUT_MAX_TOTAL_BYTES,
-	},
+	partialBudgets: Partial<CopyOutBudgets> = {},
 	/** Test seam: called after a member's temp file opens, before its body is read. */
 	onTempOpen?: () => void | Promise<void>,
 ): Promise<{ written: string[]; refused: string[] }> {
+	const budgets: CopyOutBudgets = {
+		maxFileBytes: COPY_OUT_MAX_FILE_BYTES,
+		maxTotalBytes: COPY_OUT_MAX_TOTAL_BYTES,
+		maxMembers: COPY_OUT_MAX_MEMBERS,
+		maxEntries: COPY_OUT_MAX_ENTRIES,
+		maxRefusedBytes: COPY_OUT_MAX_REFUSED_BYTES,
+		...partialBudgets,
+	};
 	const written: string[] = [];
 	const refused: string[] = [];
 	let total = 0;
+	let members = 0;
+	let entries = 0;
+	let refusedBytes = 0;
+	// Records the refused name in its short form; a name whose form would cross the
+	// refused-byte cap throws before it is recorded, so `refused` stays inside the cap.
+	const refuse = (name: string): void => {
+		const form = shortRefusedName(name);
+		const bytes = Buffer.byteLength(form);
+		if (refusedBytes + bytes > budgets.maxRefusedBytes)
+			throw new Error(
+				`copy-out refused-name budget exceeded (${budgets.maxRefusedBytes} bytes)`,
+			);
+		refusedBytes += bytes;
+		refused.push(form);
+	};
+	// One created file or directory. The check runs before the create, so the extract
+	// never holds more than `maxEntries` entries on the volume.
+	const countEntry = (): void => {
+		if (entries >= budgets.maxEntries)
+			throw new Error(
+				`copy-out entry budget exceeded (${budgets.maxEntries} created entries)`,
+			);
+		entries++;
+	};
 	const scope = posix.normalize(dir).replace(/\/+$/, "");
 	await readTar(stream, async (m, data) => {
+		// The member cap counts every type: dir members and refused members cost
+		// host work too, though they carry no bytes.
+		members++;
+		if (members > budgets.maxMembers)
+			throw new Error(
+				`copy-out member budget exceeded (${budgets.maxMembers} members)`,
+			);
 		if (m.type !== "0") return;
 		if (m.size > budgets.maxFileBytes) {
-			refused.push(m.name);
+			refuse(m.name);
 			return;
 		}
 		total += m.size;
@@ -623,14 +690,18 @@ export async function extractCopyOut(
 				`copy-out total byte budget exceeded (${budgets.maxTotalBytes} bytes)`,
 			);
 		const abs = copyOutTarget(m, root, scope);
-		const d = abs === null ? null : openCopyOutParent(root, dirname(abs));
+		const d =
+			abs === null ? null : openCopyOutParent(root, dirname(abs), countEntry);
 		if (abs === null || d === null) {
-			refused.push(m.name);
+			refuse(m.name);
 			return;
 		}
 		try {
-			if (!replaceableCopyOut(d, abs, copiedIn)) refused.push(m.name);
-			else await writeCopyOutMember(m, d, abs, data, written, onTempOpen);
+			if (!replaceableCopyOut(d, abs, copiedIn)) refuse(m.name);
+			else {
+				countEntry();
+				await writeCopyOutMember(m, d, abs, data, written, onTempOpen);
+			}
 		} finally {
 			d.close();
 		}
@@ -641,13 +712,19 @@ export async function extractCopyOut(
 /**
  * Opens `dir` below `root` without following a symlink at any component, root included,
  * and makes the missing components below root. Null when a component is a symlink or a
- * file, or when root itself is missing: the project's data dir must exist.
+ * file, or when root itself is missing: the project's data dir must exist. countCreate
+ * runs once for each directory the walk creates; a budget throw from it propagates (only
+ * the missing-root and symlink refusals map to null).
  */
-function openCopyOutParent(root: string, dir: string): Dir | null {
+function openCopyOutParent(
+	root: string,
+	dir: string,
+	countCreate: () => void,
+): Dir | null {
 	const anchor = dirname(root);
 	try {
 		withDir(anchor, root, {}, () => {});
-		return openDir(anchor, dir, { create: true });
+		return openDir(anchor, dir, { create: true, onCreate: countCreate });
 	} catch (err) {
 		const e = err as NodeJS.ErrnoException;
 		if (e.code === "ENOENT" || e.message?.startsWith("refusing ")) return null;
@@ -1211,6 +1288,12 @@ export interface VmRunnerOptions {
 	copyOutMaxFileBytes?: number;
 	/** OTTR_VM_COPY_OUT_MAX_TOTAL: whole-transfer copy-out write budget; 1 GiB. */
 	copyOutMaxTotalBytes?: number;
+	/** OTTR_VM_COPY_OUT_MAX_MEMBERS: copy-out member cap per transfer, all types; 50000. */
+	copyOutMaxMembers?: number;
+	/** OTTR_VM_COPY_OUT_MAX_ENTRIES: copy-out cap on created files and dirs; 100000. */
+	copyOutMaxEntries?: number;
+	/** OTTR_VM_COPY_OUT_MAX_REFUSED: copy-out cap on recorded refused-name bytes; 1 MiB. */
+	copyOutMaxRefusedBytes?: number;
 	stateDir: string;
 	kernel: string;
 	firecracker: string;
@@ -1770,6 +1853,10 @@ export function serveVmRunner(opts: VmRunnerOptions): Bun.Server<never> {
 				{
 					maxFileBytes: opts.copyOutMaxFileBytes ?? COPY_OUT_MAX_FILE_BYTES,
 					maxTotalBytes: opts.copyOutMaxTotalBytes ?? COPY_OUT_MAX_TOTAL_BYTES,
+					maxMembers: opts.copyOutMaxMembers ?? COPY_OUT_MAX_MEMBERS,
+					maxEntries: opts.copyOutMaxEntries ?? COPY_OUT_MAX_ENTRIES,
+					maxRefusedBytes:
+						opts.copyOutMaxRefusedBytes ?? COPY_OUT_MAX_REFUSED_BYTES,
 				},
 			);
 			for (const name of out.refused)

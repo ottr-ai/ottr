@@ -14,6 +14,7 @@ import {
 	renameSync,
 	rmdirSync,
 	rmSync,
+	type Stats,
 	symlinkSync,
 	unlinkSync,
 	writeFileSync,
@@ -116,16 +117,28 @@ function entryName(name: string): string {
 
 /**
  * One walk step: opens directory `name` inside the directory `fd` without following a
- * symlink there (making it first when `create`); `path` names it in the error.
+ * symlink there (making it first when `create`); `path` names it in the error. onCreate
+ * runs once for each directory the step is about to create, BEFORE the mkdir, so a
+ * caller's budget check can stop the create; an existing entry never reaches it.
  */
 function openChild(
 	fd: number,
 	name: string,
 	path: string,
 	create: boolean,
+	onCreate?: () => void,
 ): number {
 	const p = `${FD_DIR}/${fd}/${name}`;
 	if (create) {
+		if (onCreate) {
+			let st: Stats | null = null;
+			try {
+				st = lstatSync(p);
+			} catch {
+				// missing: the mkdir below must create it
+			}
+			if (st === null) onCreate();
+		}
 		try {
 			mkdirSync(p);
 		} catch (err) {
@@ -160,12 +173,14 @@ function heldDir(fd: number, path: string): Dir {
 /**
  * Opens `dir` below `anchor` without following any symlink under the anchor; `create`
  * makes the missing components (and the anchor). Throws "refusing <path>" when a component
- * is a symlink or a file. Close the result.
+ * is a symlink or a file. Close the result. onCreate runs once for each directory the
+ * walk creates (guarded hosts); the unguarded fallback creates with one recursive mkdir
+ * and counts none.
  */
 export function openDir(
 	anchor: string,
 	dir: string,
-	opts: { create?: boolean } = {},
+	opts: { create?: boolean; onCreate?: () => void } = {},
 ): Dir {
 	const names = parts(anchor, dir);
 	if (!guarded) {
@@ -183,7 +198,13 @@ export function openDir(
 	try {
 		for (const name of names) {
 			cur = join(cur, name);
-			const next = openChild(fd, name, cur, opts.create === true);
+			const next = openChild(
+				fd,
+				name,
+				cur,
+				opts.create === true,
+				opts.onCreate,
+			);
 			closeSync(fd);
 			fd = next;
 		}

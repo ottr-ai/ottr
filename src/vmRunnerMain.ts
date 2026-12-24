@@ -31,6 +31,12 @@ export interface VmRunnerEnv {
 	copyOutMaxFileBytes: number;
 	/** OTTR_VM_COPY_OUT_MAX_TOTAL: whole-transfer copy-out write budget. */
 	copyOutMaxTotalBytes: number;
+	/** OTTR_VM_COPY_OUT_MAX_MEMBERS: copy-out member cap per transfer, all types. */
+	copyOutMaxMembers: number;
+	/** OTTR_VM_COPY_OUT_MAX_ENTRIES: copy-out cap on created files and dirs. */
+	copyOutMaxEntries: number;
+	/** OTTR_VM_COPY_OUT_MAX_REFUSED: copy-out cap on recorded refused-name bytes. */
+	copyOutMaxRefusedBytes: number;
 	stateDir: string;
 	kernel: string;
 	firecracker: string;
@@ -68,6 +74,9 @@ export function readVmRunnerEnv(
 		diskBytes: size("OTTR_VM_DISK", "20g"),
 		copyOutMaxFileBytes: size("OTTR_VM_COPY_OUT_MAX_FILE", "256m"),
 		copyOutMaxTotalBytes: size("OTTR_VM_COPY_OUT_MAX_TOTAL", "1g"),
+		copyOutMaxMembers: count("OTTR_VM_COPY_OUT_MAX_MEMBERS", 50000),
+		copyOutMaxEntries: count("OTTR_VM_COPY_OUT_MAX_ENTRIES", 100000),
+		copyOutMaxRefusedBytes: size("OTTR_VM_COPY_OUT_MAX_REFUSED", "1m"),
 		stateDir: env.OTTR_VM_STATE_DIR || "/var/lib/ottr-vm",
 		kernel: env.OTTR_VM_KERNEL || "/opt/ottr-vm/vmlinux",
 		firecracker: env.OTTR_VM_FIRECRACKER || "/usr/local/bin/firecracker",

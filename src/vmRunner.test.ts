@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import fc from "fast-check";
 import type { CgroupReading, SystemVm, VmStateDisk } from "./types.ts";
 import { probeVmRunner } from "./vmHealth.ts";
 import {
@@ -36,7 +37,10 @@ import {
 	VmRootfs,
 } from "./vmRootfs.ts";
 import {
+	COPY_OUT_MAX_ENTRIES,
 	COPY_OUT_MAX_FILE_BYTES,
+	COPY_OUT_MAX_MEMBERS,
+	COPY_OUT_MAX_REFUSED_BYTES,
 	COPY_OUT_MAX_TOTAL_BYTES,
 	extractCopyOut,
 	firecrackerConfig,
@@ -2310,6 +2314,233 @@ describe("tar", () => {
 			expect(existsSync(join(proj, "b.txt"))).toBe(false);
 		},
 	);
+
+	test.skipIf(!linux)(
+		"copy-out throws at the member cap before writing the member past it",
+		async () => {
+			// Files: five empty members land, the sixth throws before its write.
+			const dataRoot = mkdtempSync(join(root, "members-"));
+			const proj = join(dataRoot, "proj");
+			mkdirSync(proj);
+			await expect(
+				extractCopyOut(
+					bodyOf(
+						rawTar(
+							Array.from({ length: 2000 }, (_, i) => ({
+								name: `${proj.slice(1)}/m/${i}.txt`,
+								content: "",
+							})),
+						),
+					),
+					proj,
+					proj,
+					new Set(),
+					{
+						maxFileBytes: 1024 ** 3,
+						maxTotalBytes: 1024 ** 3,
+						maxMembers: 5,
+						maxEntries: 100000,
+						maxRefusedBytes: 1024 ** 2,
+					},
+				),
+			).rejects.toThrow("member budget exceeded (5 members)");
+			expect(readdirSync(join(proj, "m"))).toHaveLength(5);
+			// Dir members count too, though they carry no bytes and write nothing:
+			// a type-5 member past the cap throws without creating anything.
+			const dataRootD = mkdtempSync(join(root, "members-dirs-"));
+			const projD = join(dataRootD, "proj");
+			mkdirSync(projD);
+			await expect(
+				extractCopyOut(
+					bodyOf(
+						rawTar([
+							...[0, 1, 2].map((i) => ({
+								name: `${projD.slice(1)}/d/${i}.txt`,
+								content: "",
+							})),
+							...[0, 1, 2, 3, 4].map((i) => ({
+								name: `${projD.slice(1)}/d/d${i}`,
+								type: "5",
+							})),
+						]),
+					),
+					projD,
+					projD,
+					new Set(),
+					{
+						maxFileBytes: 1024 ** 3,
+						maxTotalBytes: 1024 ** 3,
+						maxMembers: 5,
+						maxEntries: 100000,
+						maxRefusedBytes: 1024 ** 2,
+					},
+				),
+			).rejects.toThrow("member budget exceeded (5 members)");
+			expect(readdirSync(join(projD, "d")).sort()).toEqual([
+				"0.txt",
+				"1.txt",
+				"2.txt",
+			]);
+		},
+	);
+
+	test.skipIf(!linux)(
+		"copy-out throws at the created-entry cap and keeps the created dirs at the cap",
+		async () => {
+			const dataRoot = mkdtempSync(join(root, "entries-"));
+			const proj = join(dataRoot, "proj");
+			mkdirSync(proj);
+			// One member whose parent path needs 51 dirs: the walk creates ten and
+			// stops at the eleventh, before any file.
+			await expect(
+				extractCopyOut(
+					bodyOf(
+						rawTar([
+							{
+								name: `${proj.slice(1)}/d/${"c/".repeat(50)}f.txt`,
+								content: "x",
+							},
+						]),
+					),
+					proj,
+					proj,
+					new Set(),
+					{
+						maxFileBytes: 1024 ** 3,
+						maxTotalBytes: 1024 ** 3,
+						maxMembers: 100000,
+						maxEntries: 10,
+						maxRefusedBytes: 1024 ** 2,
+					},
+				),
+			).rejects.toThrow("entry budget exceeded (10 created entries)");
+			let dirs = 0;
+			let files = 0;
+			const walk = (p: string): void => {
+				for (const e of readdirSync(p, { withFileTypes: true })) {
+					if (e.isDirectory()) {
+						dirs++;
+						walk(join(p, e.name));
+					} else files++;
+				}
+			};
+			walk(proj);
+			expect(dirs).toBe(10);
+			expect(files).toBe(0);
+		},
+	);
+
+	test.skipIf(!linux)(
+		"copy-out throws at the refused-name byte cap before recording the name past it",
+		async () => {
+			const dataRoot = mkdtempSync(join(root, "refused-cap-"));
+			const proj = join(dataRoot, "proj");
+			mkdirSync(proj);
+			await expect(
+				extractCopyOut(
+					bodyOf(
+						rawTar(
+							Array.from({ length: 50 }, (_, i) => ({
+								name: `outside/${"x".repeat(300)}/${i}`,
+								content: "",
+							})),
+						),
+					),
+					proj,
+					proj,
+					new Set(),
+					{
+						maxFileBytes: 1024 ** 3,
+						maxTotalBytes: 1024 ** 3,
+						maxMembers: 100000,
+						maxEntries: 100000,
+						maxRefusedBytes: 2048,
+					},
+				),
+			).rejects.toThrow("refused-name budget exceeded (2048 bytes)");
+			expect(readdirSync(proj)).toEqual([]);
+		},
+	);
+
+	test.skipIf(!linux)(
+		"copy-out records long refused names in a short form",
+		async () => {
+			const dataRoot = mkdtempSync(join(root, "refused-short-"));
+			const proj = join(dataRoot, "proj");
+			mkdirSync(proj);
+			// The validation run's shape: hundreds of ~1 KiB names outside the scope.
+			const out = await extractCopyOut(
+				bodyOf(
+					rawTar(
+						Array.from({ length: 800 }, (_, i) => ({
+							name: `outside/${"x".repeat(1000)}/${i}`,
+							content: "",
+						})),
+					),
+				),
+				proj,
+				proj,
+				new Set(),
+			);
+			expect(out.written).toEqual([]);
+			expect(out.refused).toHaveLength(800);
+			for (const n of out.refused) {
+				// First 256 chars plus the length: never the whole name.
+				expect(n.length).toBeLessThanOrEqual(300);
+				expect(n).toMatch(/\(length \d+\)$/);
+			}
+		},
+	);
+
+	// Gate: 150 runs, fixed seed. fast-check prints the seed and path on failure.
+	test.skipIf(!linux)(
+		"property: refused recording stays short and inside the refused-byte cap",
+		() =>
+			fc.assert(
+				fc.asyncProperty(
+					fc.string({ minLength: 0, maxLength: 1200 }),
+					fc.array(fc.string({ minLength: 0, maxLength: 1200 }), {
+						maxLength: 40,
+					}),
+					async (first, rest) => {
+						const names = [first, ...rest].map((s) => `outside/${s}`);
+						const dataRoot = mkdtempSync(join(root, "prop-refused-"));
+						const proj = join(dataRoot, "proj");
+						mkdirSync(proj);
+						const cap = 4096;
+						let bytes = 0;
+						let thrown: string | null = null;
+						try {
+							const out = await extractCopyOut(
+								bodyOf(rawTar(names.map((n) => ({ name: n, content: "" })))),
+								proj,
+								proj,
+								new Set(),
+								{
+									maxFileBytes: 1024 ** 3,
+									maxTotalBytes: 1024 ** 3,
+									maxMembers: 100000,
+									maxEntries: 100000,
+									maxRefusedBytes: cap,
+								},
+							);
+							expect(out.written).toEqual([]);
+							for (const n of out.refused) {
+								expect(n.length).toBeLessThanOrEqual(300);
+								bytes += Buffer.byteLength(n);
+							}
+							expect(bytes).toBeLessThanOrEqual(cap);
+						} catch (err) {
+							thrown = (err as Error).message;
+						}
+						// The only error a refused-name stream may raise is the cap itself.
+						if (thrown !== null)
+							expect(thrown).toContain("refused-name budget exceeded");
+					},
+				),
+				{ seed: 20261224, numRuns: 150 },
+			),
+	);
 });
 
 describe("sizes and env", () => {
@@ -2334,6 +2565,9 @@ describe("sizes and env", () => {
 		// The in-code fallbacks and the env defaults must name the same sizes.
 		expect(COPY_OUT_MAX_FILE_BYTES).toBe(256 * 1024 ** 2);
 		expect(COPY_OUT_MAX_TOTAL_BYTES).toBe(1024 ** 3);
+		expect(COPY_OUT_MAX_MEMBERS).toBe(50000);
+		expect(COPY_OUT_MAX_ENTRIES).toBe(100000);
+		expect(COPY_OUT_MAX_REFUSED_BYTES).toBe(1024 ** 2);
 		const cfg = readVmRunnerEnv({});
 		expect(cfg).toEqual({
 			port: 8787,
@@ -2343,6 +2577,9 @@ describe("sizes and env", () => {
 			diskBytes: 20 * 1024 ** 3,
 			copyOutMaxFileBytes: 256 * 1024 ** 2,
 			copyOutMaxTotalBytes: 1024 ** 3,
+			copyOutMaxMembers: 50000,
+			copyOutMaxEntries: 100000,
+			copyOutMaxRefusedBytes: 1024 ** 2,
 			stateDir: "/var/lib/ottr-vm",
 			kernel: "/opt/ottr-vm/vmlinux",
 			firecracker: "/usr/local/bin/firecracker",
@@ -2359,6 +2596,15 @@ describe("sizes and env", () => {
 		expect(() =>
 			readVmRunnerEnv({ OTTR_VM_COPY_OUT_MAX_TOTAL: "big" }),
 		).toThrow("OTTR_VM_COPY_OUT_MAX_TOTAL");
+		expect(() =>
+			readVmRunnerEnv({ OTTR_VM_COPY_OUT_MAX_MEMBERS: "0" }),
+		).toThrow("OTTR_VM_COPY_OUT_MAX_MEMBERS");
+		expect(() =>
+			readVmRunnerEnv({ OTTR_VM_COPY_OUT_MAX_ENTRIES: "-2" }),
+		).toThrow("OTTR_VM_COPY_OUT_MAX_ENTRIES");
+		expect(() =>
+			readVmRunnerEnv({ OTTR_VM_COPY_OUT_MAX_REFUSED: "big" }),
+		).toThrow("OTTR_VM_COPY_OUT_MAX_REFUSED");
 	});
 });
 

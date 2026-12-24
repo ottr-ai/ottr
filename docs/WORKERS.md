@@ -1409,6 +1409,9 @@ Runner env (on the `vm-runner` service), with defaults:
 | `OTTR_VM_DISK` | `20g` | size of each VM's scratch disk, the turn's whole writable space |
 | `OTTR_VM_COPY_OUT_MAX_FILE` | `256m` | copy-out budget per file; a bigger changed file is refused |
 | `OTTR_VM_COPY_OUT_MAX_TOTAL` | `1g` | copy-out budget for one transfer; crossing it fails that copy-out |
+| `OTTR_VM_COPY_OUT_MAX_MEMBERS` | `50000` | copy-out member cap per transfer, all types; the member past it fails that copy-out |
+| `OTTR_VM_COPY_OUT_MAX_ENTRIES` | `100000` | copy-out cap on created files and directories; crossing it fails that copy-out |
+| `OTTR_VM_COPY_OUT_MAX_REFUSED` | `1m` | copy-out cap on the bytes of recorded refused names; refused names are recorded as their first 256 chars plus the length |
 | `OTTR_VM_STATE_DIR` | `/var/lib/ottr-vm` | rootfs cache, project layers and scratch disks |
 | `OTTR_VM_KERNEL` | `/opt/ottr-vm/vmlinux` | guest kernel |
 | `OTTR_VM_FIRECRACKER` | `/usr/local/bin/firecracker` | Firecracker binary |
