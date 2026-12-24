@@ -630,6 +630,49 @@ describe("createCodeScanWatcher", () => {
 		expect((await s.store.codeScanCardRows(cards[0]!.id)).length).toBe(3);
 	});
 
+	// OTTR-1540: the turn settle writes the report's own `topic:` line over the
+	// watcher's topic (settledCardText). The watch must find its cards through the
+	// code_scan_alert rows, so the clobbered topic hides nothing and breaks no tick.
+	test("a settled report topic cannot hide the card from the watch", async () => {
+		const s = await setup();
+		s.open([alert(1, { rule: "js/a" })]);
+		await s.watcher.tick();
+		const card = (await s.cards())[0]!;
+		// The settle's topic write, simulated on the store: the card's topic is no
+		// longer "code scanning", while its alert rows stay.
+		await s.store.updateTask(card.id, { topic: "security" });
+		s.advance(60_000);
+		s.open([alert(1, { rule: "js/a" }), alert(2, { rule: "js/b" })]);
+		await s.watcher.tick();
+		const cards = (await s.store.listTasks()).filter((t) =>
+			t.title.startsWith("Code scanning:"),
+		);
+		// Alert 1 stays known on its card; the new rule files its own card.
+		expect(cards.find((c) => c.id === card.id)?.title).toBe(
+			"Code scanning: js/a (1 alerts)",
+		);
+		expect(
+			cards.find((c) => c.title === "Code scanning: js/b (1 alerts)"),
+		).not.toBeNull();
+		// The tick ran clean: no rollback log, and a successful poll status.
+		expect(
+			s.logs.filter((l) => l.includes("already has a store row")),
+		).toHaveLength(0);
+		expect(s.watcher.pollStatus("p")).toEqual({ at: T0 + 60_000, error: null });
+	});
+
+	test("a failing tick records its error in the poll status", async () => {
+		// "x/y z" fails the repo id check inside scanProject, so the tick throws
+		// through scan()'s catch: the poll status must carry that error, not a
+		// stale success, so Settings shows the broken watch.
+		const s = await setup({ github: "x/y z" });
+		await s.watcher.tick();
+		const poll = s.watcher.pollStatus("p");
+		expect(poll).not.toBeNull();
+		expect(poll!.error).toContain("invalid repo id");
+		expect(s.logs.some((l) => l.includes("invalid repo id"))).toBe(true);
+	});
+
 	test("a running card that loses its last alert holds the rule until it lands", async () => {
 		const s = await setup();
 		await s.store.setSettings({ codeScanAutoStart: true });

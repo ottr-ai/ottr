@@ -36301,6 +36301,9 @@ describe("microVM dispatch (OTTR-532)", () => {
 			needsReason: null,
 			holdUntil: null,
 			queuedAt: Date.now(),
+			// OTTR-1540: the settle also wrote the report's own `topic:` line over
+			// the watcher's topic; the reply's delivery must not key on it.
+			topic: "security",
 		});
 		await loop.runTurn(store.name, card!.id);
 		expect(calls).toHaveLength(2);
@@ -44237,6 +44240,10 @@ describe("turn code scanning fallback file", () => {
 			now: Date.now(),
 			start: true,
 		});
+		// OTTR-1540: the turn settle writes the report's own `topic:` line over the
+		// watcher's topic. Simulated here before the turn: the prep write must key
+		// on the alert rows, never on the overwritable topic.
+		await store.updateTask(card!.id, { topic: "security" });
 
 		const record = baseRecord();
 		const projects = new Map([

@@ -7358,9 +7358,12 @@ export function createTurnLoop(
 		wt: string,
 		log: (line: string) => void | Promise<void>,
 	): Promise<void> {
-		if (task.topic !== "code scanning") return;
 		if (!task.prompt.includes(CODE_SCAN_FALLBACK_MARKER)) return;
+		// The alert rows are the watcher's ownership mark, not the topic: the turn
+		// settle writes the report's own topic: line over the card topic (OTTR-1540),
+		// and a topic gate would drop this file from every later turn on the card.
 		const rows = await store.codeScanCardRows(id);
+		if (rows.length === 0) return;
 		const repo = e.github === null ? "" : (ownerRepo(e.github) ?? "");
 		writeBelow(
 			worktreeAnchor(e.path, wt),
@@ -7388,15 +7391,13 @@ export function createTurnLoop(
 		loc: RunLocation,
 	): Promise<{ path: string; text: string }[] | undefined> {
 		const card = await store.getTask(id);
-		// The same gate as the prep write (writeCodeScanAlertsFile): topic plus marker.
-		// A plain card that quotes the marker text is not a fallback card and needs
-		// neither the delivery nor the missing-file failure.
-		if (
-			card === null ||
-			card.topic !== "code scanning" ||
-			!card.prompt.includes(CODE_SCAN_FALLBACK_MARKER)
-		)
+		// The same gate as the prep write (writeCodeScanAlertsFile): marker plus the
+		// alert rows, not the card topic — the settle's report topic: line overwrites
+		// the topic (OTTR-1540). A plain card that quotes the marker text has no rows,
+		// so it needs neither the delivery nor the missing-file failure.
+		if (card === null || !card.prompt.includes(CODE_SCAN_FALLBACK_MARKER))
 			return undefined;
+		if ((await store.codeScanCardRows(id)).length === 0) return undefined;
 		if (loc.special) return undefined;
 		const file = join(loc.wt, CODE_SCAN_ALERTS_FILE);
 		// A size refusal throws with its own "refusing <path>: larger than N bytes"

@@ -40,10 +40,6 @@ const PROMPT_LIMIT = 20_000;
 
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
-/** The topic every code scanning card carries; the card tasks double as the
- * watcher's registry of known alert rows (the row table has no list-all). */
-const TOPIC = "code scanning";
-
 /** Severity to rank order; unknown severities (and "") rank last. */
 const rank = (severity: string): number => ALERT_SEVERITY_RANK[severity] ?? 4;
 
@@ -374,29 +370,30 @@ export function createCodeScanWatcher(deps: {
 			const autoStart = settings.codeScanAutoStart === true;
 			const t = now();
 			await store.skipCancelledCodeScanCards();
-			// Known open rows (skipped = 0), via the rule cards: the removal pass
-			// drops the ones a complete fetch no longer lists. A cancelled card's
-			// rows are skipped, so they are not known here; the filing pass reads
-			// each number's own row to keep them from filing again.
+			// Known open rows (skipped = 0), via the alert rows' task ids: a watcher
+			// card is found through its rows, never through its topic — the turn
+			// settle writes the report's own topic: line over the card topic
+			// (OTTR-1540), and a topic match would then miss the card. The removal
+			// pass drops the rows a complete fetch no longer lists. A cancelled
+			// card's rows are skipped, so they are not known here; the filing pass
+			// reads each number's own row to keep them from filing again.
 			const known = new Set<number>();
 			const ruleByTask = new Map<string, string>();
 			// One entry per card, not per row: a card's rows all carry its rule, so a
 			// per-row push would turn one card into a list of duplicates and make the
 			// convergence pass below re-merge a rule onto itself.
 			const tasksByRule = new Map<string, string[]>();
-			for (const task of (await store.listTasks()).filter(
-				(x) => x.topic === TOPIC,
-			)) {
-				const rows = await store.codeScanCardRows(task.id);
+			for (const taskId of await store.codeScanRowTaskIds()) {
+				const rows = await store.codeScanCardRows(taskId);
 				for (const row of rows) {
 					known.add(row.number);
-					ruleByTask.set(task.id, row.rule);
+					ruleByTask.set(taskId, row.rule);
 				}
 				const rule = rows[0]?.rule;
 				if (rule === undefined) continue;
 				const list = tasksByRule.get(rule);
-				if (list === undefined) tasksByRule.set(rule, [task.id]);
-				else list.push(task.id);
+				if (list === undefined) tasksByRule.set(rule, [taskId]);
+				else list.push(taskId);
 			}
 			// Removal pass, complete fetches only: a fetch at the page cap may be
 			// truncated, and its absent numbers prove nothing.
@@ -627,7 +624,11 @@ export function createCodeScanWatcher(deps: {
 			try {
 				await scanProject(project);
 			} catch (e) {
-				deps.log(`code scanning: ${project.name}: ${(e as Error).message}`);
+				const msg = (e as Error).message;
+				deps.log(`code scanning: ${project.name}: ${msg}`);
+				// The failing tick's error lands in the poll status: a catch that only
+				// logs leaves the Settings row on a stale success (OTTR-1540).
+				polls.set(project.name, { at: now(), error: msg });
 			}
 		}
 	}

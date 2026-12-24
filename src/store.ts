@@ -4969,6 +4969,22 @@ export class ProjectStore {
 		});
 	}
 
+	/** Distinct task ids that own open (skipped = 0) code_scan_alert rows. The watch's
+	 * card registry: a watcher card is found through its rows, never through its topic,
+	 * because the turn settle writes the report's own topic: line over the card topic
+	 * (OTTR-1540) and a topic match would then miss the card on every tick. */
+	async codeScanRowTaskIds(): Promise<string[]> {
+		return this.queue.run(async () =>
+			(
+				await this.db
+					.query<{ task_id: string }, []>(
+						"SELECT DISTINCT task_id FROM code_scan_alert WHERE skipped = 0",
+					)
+					.all()
+			).map((r) => r.task_id),
+		);
+	}
+
 	/** Files one card per item and records its alert rows in one transaction; throws when an alert number already has a store row.
 	 * start: true files the card at the createTask defaults (stage todo, state queued, auto-start); the default backlog-ifies
 	 * (stage backlog, state idle, queuedAt null). */
