@@ -207,8 +207,12 @@ largest tier that fits, in order:
   keeps its prompt update and finishes its turn. Each cancel logs one line.
 - A cancelled card is the user's "do not file": its alerts' rows turn
   `skipped = 1` and stay filed nowhere. When a new alert number appears for that
-  rule, the watch re-files the rule: all currently open alerts of the rule
-  (skipped ones included) go into one fresh card, subject to cap and order.
+  rule — a number with no row at all (`getCodeScanAlert(n) === null`) — the
+  watch re-files the rule: all currently open alerts of the rule (skipped ones
+  included) go into one fresh card, subject to cap and order. The refile waits
+  for a free daily-cap slot: while the cap blocks it, the skipped rows keep
+  their marks and the cancel stands, so a tick with no new number never
+  re-files a cancelled rule and takes no slot for it.
 - A watcher tick never writes after the setting turned off mid-scan: every
   write runs inside a store transaction that rechecks the live setting first
   (the issue watch's `watching()` pattern).

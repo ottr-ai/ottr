@@ -504,38 +504,39 @@ export function createCodeScanWatcher(deps: {
 				// rule's in-flight turn, so the tracking cannot key on surviving rows.
 				const cardTasks = tasksByRule.get(rule) ?? [];
 				const cards = await store.codeScanRuleCards(rule);
-				let refile = false;
 				if (cards.length === 0 && cardTasks.length === 0) {
-					// A cancelled card is the user's "do not file" for its rows. With no
-					// open card left, a new number re-files the whole rule: unskip, drop
-					// the dead rows, and every still-open alert files into one fresh card.
-					if ((await store.resetCodeScanSkipped(rule)) > 0) {
-						refile = true;
+					// A cancelled card is the user's "do not file" for its rows. With
+					// no open card left, only a new number — one with no row at all —
+					// re-files the whole rule: unskip, drop the dead rows, and every
+					// still-open alert files into one fresh card. The reset waits for
+					// a free daily-cap slot: a cap-blocked tick keeps the skip marks,
+					// so the cancel stands and the rule re-files on a later tick.
+					let hasNew = false;
+					for (const a of open) {
+						if ((await store.getCodeScanAlert(a.number)) === null) {
+							hasNew = true;
+							break;
+						}
+					}
+					if (
+						hasNew &&
+						used < slots &&
+						(await store.resetCodeScanSkipped(rule)) > 0
+					) {
 						const dead: number[] = [];
 						for (const card of await store.codeScanRuleCards(rule))
 							for (const row of await store.codeScanCardRows(card.taskId))
 								dead.push(row.number);
-						for (const n of dead) known.delete(n);
 						if (dead.length > 0) await store.removeCodeScanAlerts(dead);
 					}
 				}
-				const fresh = open.filter((a) => !known.has(a.number));
+				// Fresh numbers hold no row at all: the rule's open rows are already
+				// filed, and a cancelled card's skipped row is the user's "do not
+				// file" — its number neither appends nor re-files.
+				const fresh: CodeScanAlert[] = [];
+				for (const a of open)
+					if ((await store.getCodeScanAlert(a.number)) === null) fresh.push(a);
 				if (fresh.length === 0) continue;
-				if (refile) {
-					// One card for the whole rule, however many alerts: one daily-cap slot.
-					await fileOne({
-						rule,
-						title: codeScanCardTitle(rule, fresh.length),
-						prompt: codeScanCardPrompt({
-							repo,
-							rule,
-							total: fresh.length,
-							alerts: fresh,
-						}),
-						alerts: fresh,
-					});
-					continue;
-				}
 				// The append target is the rule's single unstarted card (convergence
 				// keeps at most one; removal cancels an unstarted card whose rows all
 				// died). Started cards keep their prompt; their fresh alerts wait while
