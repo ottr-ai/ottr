@@ -958,6 +958,103 @@ describe("createCodeScanWatcher", () => {
 		});
 	});
 
+	test("a cancelled card does not re-file while its numbers keep their rows", async () => {
+		const s = await setup();
+		s.open([alert(1, { rule: "js/a" })]);
+		await s.watcher.tick();
+		const old = await cardByTitle(s, "Code scanning: js/a (1 alerts)");
+		await s.store.cancelCodeScanCard(old!.id, T0);
+		s.advance(60_000);
+		// Same open set, no new number: the cancel stands and nothing re-files.
+		s.open([alert(1, { rule: "js/a" })]);
+		await s.watcher.tick();
+		expect((await s.cards()).filter((c) => c.cancelledAt === null)).toEqual([]);
+		// The row keeps its skip mark on the cancelled card, no slot went to a
+		// second filing, and the tick logged no error.
+		expect(await s.store.getCodeScanAlert(1)).toMatchObject({
+			taskId: old!.id,
+			skipped: true,
+		});
+		expect(await s.store.codeScanCardsFiledSince(T0 - 1)).toBe(1);
+		expect(s.logs).toEqual([]);
+	});
+
+	test("a new alert number re-files a cancelled rule after same-set ticks", async () => {
+		const s = await setup();
+		s.open([alert(1, { rule: "js/a" })]);
+		await s.watcher.tick();
+		const old = await cardByTitle(s, "Code scanning: js/a (1 alerts)");
+		await s.store.cancelCodeScanCard(old!.id, T0);
+		s.advance(60_000);
+		s.open([alert(1, { rule: "js/a" })]);
+		await s.watcher.tick();
+		expect((await s.cards()).filter((c) => c.cancelledAt === null)).toEqual([]);
+		// A new number then re-files the whole rule into one fresh card.
+		s.advance(60_000);
+		s.open([alert(1, { rule: "js/a" }), alert(2, { rule: "js/a" })]);
+		await s.watcher.tick();
+		expect((await s.store.getTask(old!.id))!.cancelledAt).not.toBeNull();
+		const fresh = (await s.cards()).find((c) => c.id !== old!.id)!;
+		expect(fresh.cancelledAt).toBeNull();
+		expect(fresh.title).toBe("Code scanning: js/a (2 alerts)");
+		expect(await s.store.getCodeScanAlert(1)).toMatchObject({
+			taskId: fresh.id,
+			skipped: false,
+		});
+		expect(await s.store.getCodeScanAlert(2)).toMatchObject({
+			taskId: fresh.id,
+			skipped: false,
+		});
+	});
+
+	test("a cap-blocked refile keeps the cancel history and files next window", async () => {
+		const s = await setup();
+		const filler = Array.from(
+			{ length: CODE_SCAN_GATES.DAILY_CARDS - 1 },
+			(_, i) => alert(i + 2, { rule: `js/f${String(i + 1).padStart(2, "0")}` }),
+		);
+		s.open([alert(1, { rule: "js/a" }), ...filler]);
+		await s.watcher.tick();
+		expect((await s.cards()).length).toBe(CODE_SCAN_GATES.DAILY_CARDS);
+		const old = await cardByTitle(s, "Code scanning: js/a (1 alerts)");
+		await s.store.cancelCodeScanCard(old!.id, T0);
+		s.advance(60_000);
+		// A new js/a number while the cap is full: nothing files, the skip marks
+		// stay, and the waiting line names the rule.
+		s.open([
+			alert(1, { rule: "js/a" }),
+			...filler,
+			alert(20, { rule: "js/a" }),
+		]);
+		await s.watcher.tick();
+		expect((await s.cards()).filter((c) => c.cancelledAt === null).length).toBe(
+			CODE_SCAN_GATES.DAILY_CARDS - 1,
+		);
+		expect(await s.store.getCodeScanAlert(1)).toMatchObject({
+			taskId: old!.id,
+			skipped: true,
+		});
+		expect(await s.store.getCodeScanAlert(20)).toBeNull();
+		expect(
+			s.logs.some(
+				(l) =>
+					l.includes(`daily cap of ${CODE_SCAN_GATES.DAILY_CARDS}`) &&
+					l.includes("js/a"),
+			),
+		).toBe(true);
+		// Past the window the rule re-files into one fresh card.
+		s.advance(CODE_SCAN_GATES.DAY_MS + 1);
+		await s.watcher.tick();
+		const fresh = (await s.cards()).find(
+			(c) => c.id !== old!.id && c.title.startsWith("Code scanning: js/a"),
+		)!;
+		expect(fresh.title).toBe("Code scanning: js/a (2 alerts)");
+		expect(await s.store.getCodeScanAlert(1)).toMatchObject({
+			taskId: fresh.id,
+			skipped: false,
+		});
+	});
+
 	test("a 403 or 404 fetch logs one line and files nothing", async () => {
 		const a = await setup();
 		a.failWith("gh: Advanced Security must be enabled (HTTP 403)");
