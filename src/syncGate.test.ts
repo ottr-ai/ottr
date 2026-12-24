@@ -17,7 +17,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fixtureGitEnv } from "./gitRepoEnv.ts";
+import { fixtureGitEnv, GIT_REPO_ENV } from "./gitRepoEnv.ts";
 import {
 	appendSyncGateRun,
 	assertFlatGateHome,
@@ -307,6 +307,50 @@ describe("checkCleanWorktree", () => {
 		);
 		expect(guard.ok).toBe(false);
 		if (!guard.ok) expect(guard.status).toContain("AGENTS.md");
+	});
+
+	test("the guard's status never runs a planted clean filter (R5-1)", async () => {
+		const root = freshDir("cleanfilter");
+		const wt = join(root, "wt");
+		mkdirSync(wt, { recursive: true });
+		seedWorktree(wt);
+		// The turn uid owns the worktree's .git/config and .git/info/attributes:
+		// no `-c` pin can clear a filter driver (its name is the planted part),
+		// and git reads info/attributes above every override. The script and its
+		// marker live outside the worktree, so the guard's own dirty-file report
+		// stays the only worktree change under test.
+		const script = join(root, "clean.sh");
+		writeFileSync(
+			script,
+			"#!/bin/sh\ncat\ntouch " +
+				JSON.stringify(join(root, "planted.clean")) +
+				"\n",
+		);
+		chmodSync(script, 0o755);
+		sh("git config filter.x.clean " + JSON.stringify(script), wt);
+		writeFileSync(join(wt, ".git", "info", "attributes"), "* filter=x\n");
+		const marker = join(root, "planted.clean");
+		// Control: the plant is live — plain git status runs the clean filter the
+		// moment a tracked file's stat data is dirty (probe git 2.47.3).
+		writeFileSync(join(wt, "README.md"), "dirty stat\n");
+		execSync("git status --porcelain", {
+			cwd: wt,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		expect(existsSync(marker)).toBe(true);
+		rmSync(marker);
+		// The guard's sealed spawn reads no repo config and no info/attributes,
+		// so the planted driver resolves to nothing and the marker stays
+		// unwritten, while the dirty tracked file still names the refusal.
+		const guard = await checkCleanWorktree(
+			wt,
+			join(root, "alate"),
+			join(root, "home"),
+		);
+		expect(guard.ok).toBe(false);
+		if (!guard.ok) expect(guard.status).toContain("README.md");
+		expect(existsSync(marker)).toBe(false);
 	});
 
 	test("a non-git dir refuses", async () => {
@@ -939,6 +983,9 @@ describe("changed-file classification", () => {
 		// past the archived commit) and only then delegates to the real git. A
 		// changed set read from the mutable HEAD ref then classifies c3's
 		// notes.md change into the snapshot's run; the pinned sha keeps it out.
+		// The commit strips the gate child's repo-relocating env (GIT_DIR and
+		// friends — the sealed spawn rides them, worktree.ts): the mid-run
+		// committer models an external actor, which carries none of it.
 		const realGit = execSync("which git", { cwd: root }).toString().trim();
 		const shimDir = freshDir("shim");
 		const shim = join(shimDir, "git");
@@ -946,6 +993,7 @@ describe("changed-file classification", () => {
 			shim,
 			[
 				"#!/bin/sh",
+				`unset ${GIT_REPO_ENV.join(" ")}`,
 				'case "$*" in',
 				"*--name-only*)",
 				`printf 'c3 notes\\n' > ${JSON.stringify(join(wt, "projects/ottr/notes.md"))}`,

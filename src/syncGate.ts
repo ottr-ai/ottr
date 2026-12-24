@@ -274,8 +274,11 @@ function gateEnv(alateDir: string, home: string): NodeJS.ProcessEnv {
 	return env;
 }
 
-/** One pinned-env git query: stdout bytes, or null when git fails (no repo,
- *  unknown ref, missing path). Null never fails the gate step that tolerates it. */
+/** One pinned-env git query for board-owned checkouts: stdout bytes, or null
+ *  when git fails (no repo, unknown ref, missing path). Null never fails the
+ *  gate step that tolerates it. A turn-writable worktree never reaches this
+ *  spawn — its config and attributes are planted content, so its queries run
+ *  through sealedGitBytes instead. */
 function gitBytes(
 	cwd: string,
 	args: string[],
@@ -283,9 +286,10 @@ function gitBytes(
 	home: string,
 ): Promise<Buffer | null> {
 	const { promise, resolve } = Promise.withResolvers<Buffer | null>();
-	// The R5-1 pins ride every spawn: the worktree's .git/config is turn-writable,
-	// and an unpinned `git status` here would execute a planted fsmonitor command
-	// as the server uid (the board's own git pins the same list, src/worktree.ts).
+	// The R5-1 pins ride every spawn: a planted fsmonitor command must not run as
+	// the server uid (the board's own git pins the same list, src/worktree.ts).
+	// The pins cannot clear planted filter drivers, which is why turn-writable
+	// trees take the sealed path above.
 	const child = spawn("git", [...GIT_CONFIG_PINS, ...args], {
 		cwd,
 		env: gateEnv(alateDir, home),
@@ -312,6 +316,55 @@ async function gitOut(
 	return (await gitBytes(cwd, args, alateDir, home))?.toString() ?? null;
 }
 
+/** One sealed git query on a turn-writable worktree (R5-1): gitBytes' pins clear
+ *  the command names repo config can plant (fsmonitor, hooks, gpg), but no `-c`
+ *  can clear a filter driver, and a tracked file's dirty stat data makes
+ *  `git status` run the planted `filter.<driver>.clean` command as the server
+ *  uid. The stub gitdir from openGitStub carries no repo config and no
+ *  info/attributes, so a planted driver name resolves to nothing, while the
+ *  checkout's own index, objects and refs still answer the query. The gate's
+ *  allowlist env rides the spawn (like the sealed archive), and a missing blob
+ *  fails the query instead of starting a promisor fetch. liveRefs must be true
+ *  when args name a ref (`refs/heads/main`): the sealed stub's refs dir is
+ *  empty, so ref names resolve only through the symlinked real refs. Null on
+ *  any failure, like gitBytes. */
+async function sealedGitBytes(
+	worktree: string,
+	args: string[],
+	alateDir: string,
+	home: string,
+	liveRefs: boolean,
+): Promise<Buffer | null> {
+	const stub = await openGitStub(worktree, liveRefs);
+	if (!("run" in stub)) return null;
+	try {
+		const env: NodeJS.ProcessEnv = {
+			...gateEnv(alateDir, home),
+			GIT_DIR: stub.dir,
+			GIT_OBJECT_DIRECTORY: stub.objectsDir,
+			GIT_INDEX_FILE: stub.indexFile,
+			GIT_NO_LAZY_FETCH: "1",
+		};
+		const { promise, resolve } = Promise.withResolvers<Buffer | null>();
+		const child = spawn("git", [...stub.pins, ...GIT_CONFIG_PINS, ...args], {
+			cwd: worktree,
+			env,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		const chunks: Buffer[] = [];
+		child.stdout?.on("data", (chunk: Buffer) => {
+			chunks.push(chunk);
+		});
+		child.on("error", () => resolve(null));
+		child.on("close", (code) =>
+			resolve(code === 0 ? Buffer.concat(chunks) : null),
+		);
+		return await promise;
+	} finally {
+		stub.close();
+	}
+}
+
 /** Guards that run before the gate spawns. `status` carries `git status --porcelain`
  *  output when the tree is dirty, so the error names what the turn must commit. */
 export type SyncGateGuard =
@@ -328,9 +381,20 @@ export async function checkCleanWorktree(
 	alateDir: string,
 	home: string,
 ): Promise<SyncGateGuard> {
-	const out = await gitOut(worktree, ["status", "--porcelain"], alateDir, home);
+	// The status runs on the sealed stub: the worktree's .git/config and
+	// info/attributes are turn-writable (R5-1), and a tracked file's dirty stat
+	// data makes `git status` run a planted `filter.<driver>.clean` command as
+	// the server uid — no `-c` pin can clear the driver.
+	const out = await sealedGitBytes(
+		worktree,
+		["status", "--porcelain"],
+		alateDir,
+		home,
+		false,
+	);
 	if (out === null) return { ok: false, error: "not a git worktree" };
 	const status = out
+		.toString("utf8")
 		.split("\n")
 		.filter((l) => l.trim() !== "")
 		.join("\n");
@@ -526,17 +590,21 @@ async function changedFiles(
 	head: string,
 ): Promise<string[]> {
 	if (target.base === null) return [];
-	const out = await gitOut(
+	const out = await sealedGitBytes(
 		target.worktree,
 		["diff", ...NO_EXT_DIFF, "--name-only", "-z", `${target.base}...${head}`],
 		target.alateDir,
 		target.home,
+		false,
 	);
 	if (out === null) return [];
 	// The -z format separates names with NUL and never quotes them, so each
 	// entry equals the snapshot's raw path bytes: unicode, quotes, and
 	// whitespace survive the membership check.
-	return out.split("\0").filter((path) => path !== "");
+	return out
+		.toString("utf8")
+		.split("\0")
+		.filter((path) => path !== "");
 }
 
 /** The first component of a data-repo-relative path that is a symlink in the
@@ -652,13 +720,14 @@ export async function runSyncGate(
 			files: [],
 			error: clean.status ? `${clean.error}:\n${clean.status}` : clean.error,
 		});
-	const headOut = await gitOut(
+	const headOut = await sealedGitBytes(
 		target.worktree,
 		["rev-parse", "HEAD"],
 		target.alateDir,
 		target.home,
+		false,
 	);
-	const head = headOut?.trim().split("\n")[0]?.trim() ?? "";
+	const head = headOut?.toString("utf8").trim().split("\n")[0]?.trim() ?? "";
 	if (!/^[0-9a-f]{40}$/.test(head))
 		return record({
 			code: null,
@@ -760,8 +829,16 @@ async function resolveGateRef(
 			: t.ref === "head"
 				? "HEAD"
 				: "refs/heads/main";
-	const out = await gitOut(t.worktree, ["rev-parse", rev], t.alateDir, t.home);
-	const head = out?.trim().split("\n")[0]?.trim() ?? "";
+	// refs/heads/main names a branch: the sealed stub resolves ref names only
+	// through its symlinked real refs, so liveRefs rides this read.
+	const out = await sealedGitBytes(
+		t.worktree,
+		["rev-parse", rev],
+		t.alateDir,
+		t.home,
+		rev.startsWith("refs/"),
+	);
+	const head = out?.toString("utf8").trim().split("\n")[0]?.trim() ?? "";
 	if (!/^[0-9a-f]{40}$/.test(head))
 		return { error: `cannot resolve ${rev} to a commit; nothing to read` };
 	return { head };
@@ -867,11 +944,12 @@ export async function runAgentDataSyncGate(
 			target.alateDir,
 			target.home,
 		),
-		gitBytes(
+		sealedGitBytes(
 			target.worktree,
 			["show", ...NO_EXT_DIFF, sourcePath],
 			target.alateDir,
 			target.home,
+			false,
 		),
 		readFile(machinePath).catch(() => null),
 	]);

@@ -633,6 +633,10 @@ export interface GitStub {
 	 *  that spawns its own git child on the stub gitdir (the sync gate's sealed
 	 *  archive) passes it as GIT_OBJECT_DIRECTORY, exactly like run() does. */
 	objectsDir: string;
+	/** The checkout's real index file. A caller that spawns its own git child on the
+	 *  stub gitdir passes it as GIT_INDEX_FILE, so status-class commands read the
+	 *  checkout's own staged state; run() sets the same value. */
+	indexFile: string;
 	/** The argv prefix every run() call rides before the caller's args; the same
 	 *  child-spawning callers pass it too. */
 	pins: readonly string[];
@@ -818,6 +822,7 @@ export async function openGitStub(
 		built = {
 			dir: stub,
 			objectsDir: path.join(common, "objects"),
+			indexFile: path.join(gitDir, "index"),
 			pins,
 			run: (args) =>
 				git([...pins, ...args], worktreePath, undefined, undefined, {

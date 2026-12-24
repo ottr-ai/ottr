@@ -62,6 +62,7 @@ const fakeStubFactory = async () => ({
 	pins: ["--git-dir=/tmp/ottr-gate-stub"],
 	dir: "/tmp/ottr-gate-stub",
 	objectsDir: "/tmp/ottr-gate-stub/objects",
+	indexFile: "/tmp/ottr-gate-stub/index",
 	run: async () => ({ code: 0, stdout: "", stderr: "" }),
 	close: () => {},
 });
