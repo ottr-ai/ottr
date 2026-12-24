@@ -540,6 +540,44 @@ describe("verdict", () => {
 			},
 		]);
 	});
+
+	test("counts an Ignored static mutant separately from tested mutants", () => {
+		const ranges: DeltaRange[] = [{ file: "src/foo.ts", start: 3, end: 5 }];
+		const report: DeltaReport = {
+			files: {
+				"src/foo.ts": {
+					mutants: [
+						{
+							status: "Ignored",
+							statusReason: 'Static mutant (and "ignoreStatic" was enabled)',
+							mutatorName: "Block",
+							replacement: "{}",
+							location: { start: { line: 3 } },
+						},
+						{
+							// An Ignored mutant without the static reason is still not a
+							// verdict, but it is not the gate's static count either.
+							status: "Ignored",
+							statusReason: "some other skip",
+							mutatorName: "Block",
+							replacement: "{}",
+							location: { start: { line: 4 } },
+						},
+						{
+							status: "Killed",
+							mutatorName: "StringLiteral",
+							replacement: '"x"',
+							location: { start: { line: 5 } },
+						},
+					],
+				},
+			},
+		};
+		const v = verdict(report, ranges);
+		expect(v.tested).toBe(1);
+		expect(v.ignoredStatic).toBe(1);
+		expect(v.survivors).toEqual([]);
+	});
 });
 
 describe("main", () => {
@@ -586,7 +624,10 @@ describe("main", () => {
 			"mutation delta gate: FAILED (1 survivors)",
 			'src/foo.ts:3 [StringLiteral] "changed" (Survived)',
 		]);
-		expect(err).toEqual(["mutation delta gate: 1 config(s) in 7s"]);
+		expect(err).toEqual([
+			"mutation delta gate: 1 config(s) in 7s",
+			"mutation delta gate: static mutants ignored: 0 (not run)",
+		]);
 		// Only the owning config runs; the run goes through the generated wrapper
 		// config, and Stryker's own exit code (1) is ignored.
 		const wrapper = join(repoRoot, "ott-delta-stryker.fixturewide.config.mjs");
@@ -610,7 +651,7 @@ describe("main", () => {
 		);
 		expect(wrapperBody).toBe(
 			`import base from ${JSON.stringify(pathToFileURL(wide.path).href)};\n` +
-				`export default { ...base, reporters: ["clear-text", "json"], jsonReporter: { fileName: ${JSON.stringify(reportFile)} } };\n`,
+				`export default { ...base, reporters: ["clear-text", "json", "progress"], ignoreStatic: true, jsonReporter: { fileName: ${JSON.stringify(reportFile)} } };\n`,
 		);
 		expect(existsSync(wrapper)).toBe(false);
 	});
@@ -652,6 +693,43 @@ describe("main", () => {
 			"mutation delta gate: passed (2 mutants tested in changed lines, 0 survivors)",
 		]);
 		expect(stryker).toHaveLength(1);
+	});
+
+	test("an ignored static mutant is no survivor and the run reports its count", async () => {
+		const { deps } = fakeDeps(codeRepo.dir, [wide], (cmd) =>
+			writeReport(cmd, {
+				files: {
+					"src/foo.ts": {
+						mutants: [
+							{
+								status: "Ignored",
+								statusReason: 'Static mutant (and "ignoreStatic" was enabled)',
+								mutatorName: "Block",
+								replacement: "{}",
+								location: { start: { line: 3 } },
+							},
+							{
+								status: "Killed",
+								mutatorName: "StringLiteral",
+								replacement: '"other"',
+								location: { start: { line: 3 } },
+							},
+						],
+					},
+				},
+			}),
+		);
+		const { code, out, err } = await captured(() =>
+			main([codeRepo.base, codeRepo.head], deps),
+		);
+		expect(code).toBe(0);
+		expect(out).toEqual([
+			"mutation delta gate: passed (1 mutants tested in changed lines, 0 survivors)",
+		]);
+		expect(err).toEqual([
+			"mutation delta gate: 1 config(s) in 7s",
+			"mutation delta gate: static mutants ignored: 1 (not run)",
+		]);
 	});
 
 	test("ignores a Survived mutant outside all ranges", async () => {
@@ -705,7 +783,10 @@ describe("main", () => {
 		expect(code).toBe(0);
 		expect(seen).toEqual([true, true]);
 		expect(stryker[0]?.cmd).not.toContain("--force");
-		expect(err).toEqual(["mutation delta gate: 1 config(s) in 7s"]);
+		expect(err).toEqual([
+			"mutation delta gate: 1 config(s) in 7s",
+			"mutation delta gate: static mutants ignored: 0 (not run)",
+		]);
 		for (const name of [...CACHES, "mutation.json"])
 			expect(existsSync(join(reports, name))).toBe(true);
 	});

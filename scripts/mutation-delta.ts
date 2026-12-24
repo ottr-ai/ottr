@@ -30,6 +30,7 @@ export interface StrykerConfig {
 /** One mutant in the JSON report; only the fields the gate reads. */
 export interface ReportMutant {
 	status?: string;
+	statusReason?: string;
 	mutatorName?: string;
 	replacement?: string;
 	location?: { start?: { line?: number } };
@@ -174,23 +175,33 @@ function survivorOf(
 	};
 }
 
-/** The report verdict: `tested` mutants on changed lines, `survivors` the failing ones. */
+/** The report verdict: `tested` mutants on changed lines, `survivors` the failing ones,
+ * `ignoredStatic` the static mutants the run skipped (ignoreStatic). */
 export function verdict(
 	report: DeltaReport,
 	ranges: DeltaRange[],
-): { tested: number; survivors: Survivor[] } {
+): { tested: number; survivors: Survivor[]; ignoredStatic: number } {
 	let tested = 0;
+	let ignoredStatic = 0;
 	const survivors: Survivor[] = [];
 	for (const [file, fileResult] of Object.entries(report.files ?? {})) {
 		for (const m of fileResult.mutants ?? []) {
 			const line = mutantLine(m);
 			if (line === null || !onChangedLine(file, line, ranges)) continue;
+			if (m.status === "Ignored") {
+				// The wrapper sets ignoreStatic: Stryker marks a static mutant Ignored
+				// without running it (mutant-test-planner.js, "Static mutant and
+				// ignoreStatic"). A skipped mutant is not a verdict, so it counts
+				// neither as tested nor as a survivor.
+				if ((m.statusReason ?? "").includes("Static mutant")) ignoredStatic++;
+				continue;
+			}
 			tested++;
 			const s = survivorOf(m, file, line);
 			if (s !== null) survivors.push(s);
 		}
 	}
-	return { tested, survivors };
+	return { tested, survivors, ignoredStatic };
 }
 
 /**
@@ -299,7 +310,17 @@ function clearCaches(dir: string): number {
 
 /** A wrapper config next to the real one, removed again after the run: the JSON report
  * path has no CLI form (commander registers no --jsonReporter flags), so each run extends
- * the real config with the json reporter and an absolute report path. */
+ * the real config with the json reporter and an absolute report path.
+ *
+ * `progress` stays in the reporter list: the spread would otherwise replace the base
+ * reporters and leave the board without progress lines for the whole run (the global
+ * mutation rule requires progress in every reporter list).
+ *
+ * `ignoreStatic: true` bounds the run: a static mutant runs the whole dry-run suite once
+ * per mutant (measured 275 static mutants in the git config alone on 2026-12-23, about
+ * 8 minutes each at 2 slots — roughly 18 hours for one config), so a release range that
+ * changes bun.lock could never finish the gate. The gate reports the ignored static
+ * count on stderr; the Review button's full run still tests static mutants. */
 function writeWrapperConfig(
 	repoRoot: string,
 	config: StrykerConfig,
@@ -309,7 +330,7 @@ function writeWrapperConfig(
 	writeFileSync(
 		wrapper,
 		`import base from ${JSON.stringify(pathToFileURL(config.path).href)};\n` +
-			`export default { ...base, reporters: ["clear-text", "json"], jsonReporter: { fileName: ${JSON.stringify(reportPath)} } };\n`,
+			`export default { ...base, reporters: ["clear-text", "json", "progress"], ignoreStatic: true, jsonReporter: { fileName: ${JSON.stringify(reportPath)} } };\n`,
 	);
 	return wrapper;
 }
@@ -391,7 +412,9 @@ function runConfig(
 	config: StrykerConfig,
 	ranges: DeltaRange[],
 	deps: DeltaDeps,
-): { tested: number; survivors: Survivor[] } | { error: string } {
+):
+	| { tested: number; survivors: Survivor[]; ignoredStatic: number }
+	| { error: string } {
 	// tmpdir() is machine-global and the board runs several delta gates in
 	// parallel worktrees: a fixed name let one gate read a report another
 	// card's run had written in between (OTTR-479). One UUID per config run
@@ -478,6 +501,7 @@ export async function main(
 
 	const survivors: Survivor[] = [];
 	let tested = 0;
+	let ignoredStatic = 0;
 	for (const { config, ranges } of groups) {
 		const v = runConfig(repoRoot, config, ranges, deps);
 		if ("error" in v) {
@@ -485,11 +509,17 @@ export async function main(
 			return 2;
 		}
 		tested += v.tested;
+		ignoredStatic += v.ignoredStatic;
 		survivors.push(...v.survivors);
 	}
 
 	console.error(
 		`mutation delta gate: ${groups.length} config(s) in ${Math.round((deps.now() - started) / 1000)}s`,
+	);
+	// Always printed, also at 0: the reviewer must see that the wrapper skipped the
+	// static mutants and how many a changed line lost to the skip.
+	console.error(
+		`mutation delta gate: static mutants ignored: ${ignoredStatic} (not run)`,
 	);
 	if (survivors.length > 0) {
 		console.log(`mutation delta gate: FAILED (${survivors.length} survivors)`);

@@ -71,6 +71,13 @@ The [mutation preflight](mutation-preflight.md) checks resources and the lock be
   no match keeps the caches. A range with no owned ranges starts no Stryker run and deletes
   nothing.
 
+  The drop stays full by design: a dependency change can change the behavior of any test,
+  so it can change every verdict the caches hold. With the static mutants ignored, no
+  static verdict exists to invalidate, so the drop invalidates exactly the verdicts a
+  dependency change can affect. One cost (2026-12-24): Stryker saves a partial incremental
+  report when a run is interrupted, and the next delta run deletes it again, so an
+  interrupted gate starts over.
+
   Limit: the delete reaches only the worktree. The board cache (docs/specs/mutation-cache.md)
   keeps the old copy of a config that this gate did not run, because the copy-back copies
   only newer files. The guard's environment hash cold-starts that copy at its next run for
@@ -93,12 +100,33 @@ The [mutation preflight](mutation-preflight.md) checks resources and the lock be
   import base from "<real config as a file URL>";
   export default {
     ...base,
-    reporters: ["clear-text", "json"],
+    reporters: ["clear-text", "json", "progress"],
+    ignoreStatic: true,
     jsonReporter: {
       fileName: "<osTempDir>/ott-delta-<configName>-<randomUUID>.json",
     },
   };
   ```
+
+  Reporters: the wrapper must keep `progress` in its reporter list. The spread replaces the
+  base reporters, and a list without `progress` leaves the board without progress lines for
+  the whole run (the global mutation rule requires `progress` in every reporter list).
+
+  Static mutants (2026-12-24): the wrapper sets `ignoreStatic: true` (Stryker 10; it needs
+  `coverageAnalysis: "perTest"`, which every run config has). A static mutant runs the whole
+  dry-run suite once per mutant: the v0.6.0 range holds 275 static mutants in the git config
+  alone, about 8 minutes each at 2 slots, roughly 18 hours for one config. With the flag,
+  Stryker marks each static mutant `Ignored` with the status reason
+  `Static mutant (and "ignoreStatic" was enabled)` and does not run it; a hybrid mutant
+  (static, but with perTest coverage) still runs its covering tests. The gate counts each
+  ignored static mutant on a changed line into a separate count and prints
+  `mutation delta gate: static mutants ignored: N (not run)` on stderr, also at 0, so the
+  reviewer sees the policy ran. A skipped mutant counts neither as tested nor as a
+  survivor: the delta gate therefore does not report a surviving static mutant on a changed
+  line. The Review button's full run still tests static mutants.
+
+  The report is the mutation-testing-elements schema: parse `files[<path>].mutants`, each
+  with `status`, `mutatorName`, `replacement` and `location.start.line`.
 
   `tmpdir()` is machine-global and the board runs several delta gates in parallel worktrees,
   so a fixed report name let one gate read a report another card's run had written in
@@ -138,6 +166,14 @@ Replace the full mutation run with `bun run test:mutation:delta <last release ta
 the release updates, `git describe --tags --abbrev=0 --match 'v*'`; the repo's first commit
 when no tag exists). A survivor without a reason is a finding. Timed-out mutants count as
 detected, the same as the full run.
+
+Time bound: a release review's delta gate must finish within 24 hours of wall clock. The
+gate prints its duration (`mutation delta gate: <n> config(s) in <s>s`); a run past the
+bound is investigated before its verdict is quoted, not blessed. Size reference: the
+`v0.5.0..45b9afff` (v0.6.0) range holds 41,662 in-range mutants over the fourteen run
+configs (instrumenter probe at the release commit, 2026-12-24), 11% of them static in the
+git config, so the wrapper's `ignoreStatic` skips them and the gate prints their count.
+Measured time and slot count of that gate's full run: recorded here after the run.
 
 ## 4. Full reviews
 
