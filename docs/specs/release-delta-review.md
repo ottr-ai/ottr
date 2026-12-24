@@ -28,12 +28,15 @@ Two call sites attempt a release publish. Both run the delta gate first:
   findings are done.
 
 The gate is the single authority for the delta's range pair, and it never fails open.
-It resolves the head through `publishTargetHead` — the one read both the publish and the
-gate run (`resolveTarget` with a fetch, plus the pinned origin's own ls-remote tip) —
-re-reads the card's base from the store (or takes the settled base when the same settle
-just advanced it, which the row holds only after the settle's final write), and reads
-`lateCommits(base, head, findingHeads)` over that pair. An outside push that exists only
-remotely therefore makes the range non-empty before the publish tags it. Then:
+It resolves the head through `publishTargetHead` (`resolveTarget` with a fetch, plus the
+pinned origin's own ls-remote tip), re-reads the card's base from the store (or takes the
+settled base when the same settle just advanced it, which the row holds only after the
+settle's final write), and reads `lateCommits(base, head, findingHeads)` over that pair.
+An outside push that exists only remotely therefore makes the range non-empty before the
+publish tags it. The gate's head rides its `publish` decision, and the publish re-reads
+the head the same way before it tags: a read that names a different commit refuses the
+publish (OTTR-1537) — the card parks `needs_you`, and a reply runs the gate over the new
+range. Then:
 
 - Empty range: the publish runs as today.
 - Unreadable range (the head read or the range log fails): the card parks `needs_you`

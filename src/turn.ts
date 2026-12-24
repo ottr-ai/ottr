@@ -4395,10 +4395,12 @@ export function createTurnLoop(
 		warning: string | null;
 	}
 
-	/** The one head read both the publish and the delta gate run: `resolveTarget` with a
-	 * fetch, then the pinned origin's own ls-remote tip (OTTR-1025) — so the gate can only
-	 * ever cover the exact commit the publish tags. `warning` rides for the publish's log;
-	 * `refused` marks the trusted-refresh refusal the publish turns into its own error. */
+	/** The head read both the delta gate and the publish run: `resolveTarget` with a
+	 * fetch, then the pinned origin's own ls-remote tip (OTTR-1025). Two reads at two
+	 * times: the gate's result rides the publish decision, and the publish refuses to
+	 * tag when its own read names a different commit (OTTR-1537). `warning` rides for
+	 * the publish's log; `refused` marks the trusted-refresh refusal the publish turns
+	 * into its own error. */
 	async function publishTargetHead(
 		e: TurnProject,
 		settings: ProjectSettings,
@@ -4492,9 +4494,13 @@ export function createTurnLoop(
 		return `Delta review offer: ${n} commits moved onto the target after the reviewed commit and not all are merges of this release's finding cards. Start the delta review of the late commits from the drawer, or cancel this release and start a new one: the release publishes only reviewed commits, so it cannot ship the late ones.`;
 	}
 
-	/** The delta gate's decision before a release publish attempt. */
+	/** The delta gate's decision before a release publish attempt. `publish` carries the
+	 * head this gate run read (`deltaLateInfo`), or null when no gate read ran (the card
+	 * row vanished, or the card holds no base): the publish re-reads the head and refuses
+	 * to tag a different commit, so no push that lands between the two reads ships
+	 * unreviewed. */
 	type DeltaDecision =
-		| { kind: "publish" }
+		| { kind: "publish"; head: string | null }
 		| { kind: "queue"; base: string; head: string; commits: number }
 		| { kind: "park"; reason: string };
 
@@ -4525,15 +4531,15 @@ export function createTurnLoop(
 		baseOverride?: string,
 	): Promise<DeltaDecision> {
 		const current = await e.store.getTask(task.id);
-		if (current === null) return { kind: "publish" };
+		if (current === null) return { kind: "publish", head: null };
 		const base = baseOverride ?? current.base;
-		if (base === null) return { kind: "publish" };
+		if (base === null) return { kind: "publish", head: null };
 		const info = await deltaLateInfo(e, current, base);
 		// Fail closed: coverage that cannot be proved must not publish. The park
 		// names the read error; a reply retries with the gate again.
 		if (!info.ok)
 			return { kind: "park", reason: deltaReadFailedReason(info.error) };
-		if (info.marked.length === 0) return { kind: "publish" };
+		if (info.marked.length === 0) return { kind: "publish", head: info.head };
 		if (current.deltaReviews >= MAX_DELTA_ROUNDS)
 			return { kind: "park", reason: deltaBoundReason(current.deltaReviews) };
 		// Provenance is exact, not positional: without the setting, only a range made
@@ -4710,6 +4716,10 @@ export function createTurnLoop(
 		task: ListedTask,
 		releaseVersion: string,
 		base: string,
+		/** The head this release's gate run read (`deltaLateInfo`); null when no gate
+		 * read ran. The publish's own read must name the same commit, or the publish
+		 * refuses: a push that landed between the two reads was never reviewed. */
+		gateHead: string | null,
 		settings: ProjectSettings,
 		archReview: { delta: number } | null,
 		findings: string[],
@@ -4719,8 +4729,11 @@ export function createTurnLoop(
 		 * before the settle's card write, so the gained notes exist only here. */
 		notes?: string,
 	): Promise<string | null> {
-		// The one head read (publishTargetHead) is the same call the delta gate runs, so
-		// the gate's coverage decision can only ever name the commit this publish tags.
+		// The publish's own head read (publishTargetHead) is the call the delta gate ran
+		// at its decision, but the two reads happen at two times: a push that lands
+		// between them must not ship in the tag. The gate's head rides the decision; a
+		// different read refuses (OTTR-1537), and the reply path re-runs the gate over
+		// the new late range.
 		const read = await publishTargetHead(e, settings);
 		if (read.warning !== null) await log(redactUrlCredentials(read.warning));
 		if (!(await claimPublish())) return null;
@@ -4733,6 +4746,10 @@ export function createTurnLoop(
 				redactUrlCredentials(
 					read.refused ? `refusing to publish: ${read.error}` : read.error,
 				),
+			);
+		if (gateHead !== null && read.sha !== gateHead)
+			throw new Error(
+				`the target moved past the commit the delta gate reviewed (${gateHead.slice(0, 7)} -> ${read.sha.slice(0, 7)}) between the gate's read and this publish: the late commits were never reviewed`,
 			);
 		const head = { target: read.target, sha: read.sha };
 		// OTTR-882: the release runs as the configured GitHub app when one is set; a failed
@@ -4857,6 +4874,10 @@ export function createTurnLoop(
 		base: string,
 		wt: string,
 		target: string,
+		/** The head the delta gate read for this publish (`deltaLateInfo`);
+		 * publishTaggedRelease refuses to tag when its own re-read names a different
+		 * commit. Null when no gate read ran. */
+		gateHead: string | null,
 		notes?: string,
 	): Promise<string | null> {
 		const store = e.store;
@@ -4893,6 +4914,7 @@ export function createTurnLoop(
 							task,
 							releaseVersion,
 							base,
+							gateHead,
 							settings,
 							archReview,
 							findings,
@@ -5214,6 +5236,7 @@ export function createTurnLoop(
 			base,
 			t.worktree,
 			target,
+			decision.head,
 		);
 		if (await cancelled()) return;
 		if (err !== null) {
@@ -13045,6 +13068,7 @@ Do not push: the server pushes with its stored credentials.`;
 				base,
 				st.loc.wt,
 				st.header.target,
+				decision.head,
 				// The notes gain exists only in outcomeFields until the card write below:
 				// the publish runs first and must receive the gained notes, not the row's.
 				outcomeFields.releaseNotes,

@@ -5641,6 +5641,39 @@ describe("turn release cards", () => {
 		expect(record.removeWorktree).toHaveLength(1);
 	});
 
+	test("a target head that moves between the gate read and the publish read parks the release (OTTR-1537)", async () => {
+		const record = baseRecord();
+		let reads = 0;
+		const { store, projects, loop } = await setupWith(record, {
+			isIntegrated: async () => true,
+			startRun: integratedRun(record),
+			publishRelease: publishingRelease(record),
+			// Reads: the turn header (1) and the gate (2) name the reviewed base, so the
+			// gate publishes. The publish's own read (3) sees a push that landed between
+			// the two reads: the publish must refuse instead of tagging it.
+			resolveTarget: async () => {
+				reads += 1;
+				return {
+					target: "origin/main",
+					sha: reads <= 2 ? "shaR" : "sha9",
+					warning: null,
+				};
+			},
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const task = await releaseTask(store);
+		await loop.runTurn(store.name, task.id);
+		const after = (await store.getTask(task.id))!;
+		// The publish refused: the card parks instead of landing done.
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain(
+			"the target moved past the commit the delta gate reviewed",
+		);
+		expect(after.needsReason).toContain("(shaR -> sha9)");
+		expect(record.publishRelease).toHaveLength(0);
+	});
+
 	test("an approved release publishes with the configured GitHub app's token", async () => {
 		const record = baseRecord();
 		const asked: string[] = [];
@@ -7419,6 +7452,43 @@ describe("turn release delta reviews", () => {
 		expect(after.state).toBe("needs_you");
 		expect(after.needsReason).toContain("Delta review read failed:");
 		expect(after.needsReason).toContain("git log for the late commits failed");
+		expect(record.publishRelease).toHaveLength(0);
+		expect(record.runReleaseCommand).toHaveLength(0);
+	});
+
+	test("a target head that moves between the gate read and the publish read refuses to tag (OTTR-1537)", async () => {
+		const record = baseRecord();
+		let reads = 0;
+		const { store, projects, loop } = await setupWith(record, {
+			// The gate's read (1) names the reviewed base, so the late range is empty and
+			// the gate publishes. The publish's own read (2) sees a push that landed in
+			// the window between the two reads: the publish must refuse instead of
+			// tagging an unreviewed commit.
+			resolveTarget: async () => {
+				reads += 1;
+				return {
+					target: "origin/main",
+					sha: reads === 1 ? "b" : "c",
+					warning: null,
+				};
+			},
+			publishRelease: publishingRelease(record),
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const task = await heldRelease(store, { base: "b", wt: "wt" });
+
+		await loop.schedule();
+		await flushPromises();
+
+		const after = (await store.getTask(task.id))!;
+		// The publish refused: the card parks instead of landing done.
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain(
+			"the target moved past the commit the delta gate reviewed",
+		);
+		expect(after.needsReason).toContain("(b -> c)");
+		// Nothing shipped: no tag, no GitHub release, no release command.
 		expect(record.publishRelease).toHaveLength(0);
 		expect(record.runReleaseCommand).toHaveLength(0);
 	});
