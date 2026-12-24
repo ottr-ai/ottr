@@ -17462,6 +17462,10 @@ Do not push: the server pushes with its stored credentials.`;
 				await store.updateTask(id, {
 					cancelledAt: null,
 					state: "needs_you",
+					// OTTR-1539: the kept park replaces the cancelled card, so the spent
+					// resume wait must go with the cancel, or resumeWaitPass re-queues it.
+					resumeAfter: null,
+					resumeWhenDone: null,
 					// Its own prefix (R5-2): the supervisor's auto-tend matches "Kept the
 					// worktree: " and must not answer a card the user just cancelled; the
 					// kept counts and finish-kept still cover it via isKeptReason.
@@ -17589,7 +17593,14 @@ Do not push: the server pushes with its stored credentials.`;
 		const cancelledAt = Date.now();
 		const claimed = await store.transaction(async () => {
 			if (publishing.has(`${store.name}/${id}`)) return null;
-			return await store.updateTask(id, { cancelledAt });
+			// OTTR-1539: a cancel kills a tracked resume wait with it — the columns
+			// must not survive into the cancelled card or a later re-park, or the
+			// supervisor re-queues a card the user cancelled (docs/specs/resume-waits.md).
+			return await store.updateTask(id, {
+				cancelledAt,
+				resumeAfter: null,
+				resumeWhenDone: null,
+			});
 		});
 		if (!claimed) return { error: "release already publishing", status: 409 };
 		// OTTR-1387: the cancel owns the card now — its gate-slot queue rows and its

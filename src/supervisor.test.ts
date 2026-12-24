@@ -70,7 +70,12 @@ import {
 	tendFamily,
 } from "./supervisor.ts";
 import fc from "./test/properties.ts";
-import { replyPatch } from "./turn.ts";
+import {
+	createTurnLoop,
+	replyPatch,
+	type TurnOps,
+	type TurnProject,
+} from "./turn.ts";
 import type { LayoutDrift } from "./turnUid.ts";
 import type {
 	ListedTask,

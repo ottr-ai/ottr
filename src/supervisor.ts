@@ -1568,6 +1568,10 @@ export function createSupervisor(
 		t: ListedTask,
 	): Promise<void> {
 		if (t.state !== "needs_you" || t.cancelledAt !== null) return;
+		// OTTR-1539: a kept park (cancel kept the worktree, or a finished turn's kept
+		// files) is the user's decision point — a tracked wait that survives onto it
+		// must never auto-resume.
+		if (isKeptReason(t.needsReason)) return;
 		if (t.resumeAfter === null && t.resumeWhenDone === null) return;
 		// First satisfied condition wins: the time trigger runs before the card trigger.
 		if (t.resumeAfter !== null && t.resumeAfter <= ops.now()) {
