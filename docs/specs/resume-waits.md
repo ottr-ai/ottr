@@ -130,7 +130,9 @@ state away from needs_you clears both columns in the one update builder
 (`ProjectStore.runTaskUpdate`), so the scattered leave clears are gone.
 A re-park that keeps needs_you keeps its columns unless the patch sets
 them (the settle writes both on every park, the spent delta bound
-clears both).
+clears both). The Back to todo move's reservation is the one
+intermediate leave: its restore writes needs_you again and carries the
+parked row's wait back, so a refused or failed move keeps the wait.
 
 ## Resume pass (supervisor)
 

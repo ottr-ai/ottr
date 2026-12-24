@@ -13743,11 +13743,22 @@ export async function createApp(deps: AppDeps) {
 			await deps.backToTodoReserved(task.id);
 		// A refused or failed move puts the card back the way the operator found
 		// it; best-effort, because a writer that landed meanwhile owns the row.
+		// The reserve write cleared the tracked resume wait (the store's
+		// leave-from-park rule fires on any state write away from needs_you), so a
+		// restore that writes needs_you carries the parked row's wait back with
+		// the state (OTTR-1542).
+		const restoredState = live.state === "preparing" ? "needs_you" : live.state;
 		const restore = async (): Promise<void> => {
 			try {
 				await updateSnapshot(e, reserved, {
-					state: live.state === "preparing" ? "needs_you" : live.state,
+					state: restoredState,
 					needsReason: live.state === "preparing" ? null : live.needsReason,
+					...(restoredState === "needs_you"
+						? {
+								resumeAfter: live.resumeAfter,
+								resumeWhenDone: live.resumeWhenDone,
+							}
+						: {}),
 				});
 			} catch {
 				// the row moved: its writer decides the state

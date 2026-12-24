@@ -19459,6 +19459,44 @@ describe("dependsOn edit and back to todo (OTTR-1318)", () => {
 		}
 	});
 
+	// OTTR-1542 send-back: the move's reservation write clears the tracked wait (the
+	// store's leave-from-park rule), so a refused move must carry the parked row's
+	// wait back with the state.
+	test("a refused back-to-todo move restores the parked card's tracked wait", async () => {
+		const s = await setup("p-dep1318-wait409");
+		try {
+			const m = await mount({ projects: s.projects });
+			const wt = s.worktree("card-wait409");
+			const card = await parkCard(s, "parked on a wait", wt, "card-wait409");
+			const dep = await s.store.createTask("dep work");
+			await s.store.updateTask(card.id, {
+				resumeAfter: 5_000_000_000_000,
+				resumeWhenDone: dep.id,
+			});
+			writeFileSync(join(wt, "draft.txt"), "draft");
+			const res = await m.call(
+				`/api/projects/${s.entry.name}/tasks/${card.id}/backlog`,
+				{ to: "todo" },
+			);
+			expect(res.status).toBe(409);
+			expect(await errorOf(res)).toBe(
+				"cannot move back to todo, the worktree holds work: uncommitted changes",
+			);
+			// The refused move put the parked card back whole: state, reason, worktree
+			// and both tracked wait columns exactly as the park left them.
+			const after = (await s.store.getTask(card.id))!;
+			expect(after.stage).toBe("in_progress");
+			expect(after.state).toBe("needs_you");
+			expect(after.needsReason).toBe("asked a question");
+			expect(after.worktree).toBe(wt);
+			expect(existsSync(wt)).toBe(true);
+			expect(after.resumeAfter).toBe(5_000_000_000_000);
+			expect(after.resumeWhenDone).toBe(dep.id);
+		} finally {
+			s.cleanup();
+		}
+	});
+
 	test("a card moved back to todo waits for its open dependency, then starts", async () => {
 		const s = await setup("p-dep1318-seq");
 		try {
@@ -19597,6 +19635,43 @@ describe("dependsOn edit and back to todo (OTTR-1318)", () => {
 			expect(after.worktree).toBe(wt);
 			expect(after.branch).toBe("card-stuck");
 			expect(run(s.dir, "git rev-parse --verify card-stuck")).toBeTruthy();
+		} finally {
+			s.cleanup();
+		}
+	});
+
+	// OTTR-1542 send-back: the 500 path (a removal that did not land) restores too,
+	// and the restore must bring the tracked wait back with the parked state.
+	test("a failed back-to-todo move restores the tracked wait when the branch cannot be removed", async () => {
+		const s = await setup("p-dep1318-wait500");
+		try {
+			const m = await mount({ projects: s.projects });
+			const wt = s.worktree("card-wait500");
+			const card = await parkCard(s, "stuck on a wait", wt, "card-wait500");
+			const dep = await s.store.createTask("dep work");
+			await s.store.updateTask(card.id, {
+				resumeAfter: 5_000_000_000_000,
+				resumeWhenDone: dep.id,
+			});
+			// A second worktree holds the branch, so git branch -D fails best-effort
+			// inside removeWorktree; the route must notice and refuse to queue.
+			const holder = join(s.dir, ".worktrees", "holder");
+			run(s.dir, `git worktree add --force "${holder}" card-wait500`);
+			const res = await m.call(
+				`/api/projects/${s.entry.name}/tasks/${card.id}/backlog`,
+				{ to: "todo" },
+			);
+			expect(res.status).toBe(500);
+			expect(await errorOf(res)).toBe(
+				"the worktree or its branch could not be removed",
+			);
+			const after = (await s.store.getTask(card.id))!;
+			expect(after.stage).toBe("in_progress");
+			expect(after.state).toBe("needs_you");
+			expect(after.worktree).toBe(wt);
+			expect(after.branch).toBe("card-wait500");
+			expect(after.resumeAfter).toBe(5_000_000_000_000);
+			expect(after.resumeWhenDone).toBe(dep.id);
 		} finally {
 			s.cleanup();
 		}
