@@ -42,6 +42,9 @@ in the backlog.
 - `ProjectView.codeScanWatch: CodeScanWatchStatus`. `lastPollAt` and
   `lastError` come from the watcher's `pollStatus(project)`; `nextPollAt` comes
   from the server's hourly grid, like `prPollNextAt`.
+- A tick that throws records the caught error in `pollStatus`, not only the
+  log: a catch that only logs leaves the Settings row on a stale success
+  (OTTR-1540).
 
 ### Fetch
 
@@ -93,6 +96,10 @@ in the backlog.
   `codeScanAutoStart` on, no backlog-ify (the `createTask` defaults:
   `stage: "todo"`, `state: "queued"`). The prompt gate judges both shapes.
 - One card takes one daily-cap slot, however many alerts it holds.
+- The tick finds its cards through the distinct `code_scan_alert.task_id`
+  rows (`codeScanRowTaskIds`), never through the topic: the turn settle
+  writes the report's own `topic:` line over the card topic (OTTR-1540), and
+  a topic match would miss the card and file its alerts a second time.
 
 ### Card prompt (three tiers)
 
@@ -143,13 +150,16 @@ largest tier that fits, in order:
   the fallback marker line, and `codeScanAlertsFileText(rows)` (the full
   per-alert format of all the card's store rows, strings re-cleaned at build).
 - When a turn's worktree is prepared (`prepareTurnWorktree` in `src/turn.ts`)
-  for a card whose prompt carries the fallback marker, the board writes
-  `code-scan-alerts.md` at the worktree root from the card's `code_scan_alert`
-  rows, and adds `/code-scan-alerts.md` to the repo's common
-  `.git/info/exclude` (idempotent, the same write `excludeAndVerify` does for
-  copied untracked files). The file stays outside git: `git status` in the
-  worktree stays clean, and the tracker's uncommitted-files checks never see
-  it. A card whose prompt fits in tier 1 or 2 gets no file.
+  for a card whose prompt carries the fallback marker and whose
+  `code_scan_alert` rows are open, the board writes `code-scan-alerts.md` at
+  the worktree root from the card's `code_scan_alert` rows, and adds
+  `/code-scan-alerts.md` to the repo's common `.git/info/exclude` (idempotent,
+  the same write `excludeAndVerify` does for copied untracked files). The
+  rows, not the topic, are the ownership mark: a settle's report `topic:` line
+  overwrites the card topic, and a topic gate would drop the file from every
+  later turn on the card (OTTR-1540). The file stays outside git: `git status`
+  in the worktree stays clean, and the tracker's uncommitted-files checks
+  never see it. A card whose prompt fits in tier 1 or 2 gets no file.
 - A microVM guest clones the branch fresh, so the excluded file never crosses
   with the checkout. The turn dispatch carries the file text to vm-runner as
   `cloneFiles` on the VM spec (`{ path, text }`, every path inside the run's
@@ -339,6 +349,10 @@ export function createCodeScanWatcher(deps: {
     rule (skip, then re-file one card when a new number appears); the 403 path
     (one log line, no cards); the exact request URL; the daily cap;
     severity-first order; test-file note; fence-marker death in alert text.
+  - A card settled with a report `topic:` line (topic no longer `code
+    scanning`) still holds its known alert and files a new rule's alert (the
+    row-keyed registry, OTTR-1540); a tick that throws records its error in
+    `pollStatus`.
   - One fast-check property over `codeScanCardPrompt`: for arbitrary alert
     lists the prompt never throws, stays inside the limit, and carries every
     alert number (the existing `parseCodeScanAlerts` property stays).
