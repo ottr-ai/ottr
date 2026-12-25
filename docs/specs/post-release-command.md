@@ -77,7 +77,7 @@ from that release. Today a person must remember this step after each release.
 - The card's `base` is the commit's parent (the worktree base); its branch tip
   is the command's commit. A failure after the card row is created cancels the
   partial card best-effort and parks the release card.
-- The commit-push branch (`ott/post-release/<task id>`) is temporary: the push
+- The commit-push branch (`ott/post-release-<task id>`) is temporary: the push
   step removes it again; a failed removal is logged, not thrown. No hold gate
   rides this push (`leaseTip` null): the only commit it carries is the board's
   own landing refresh, and a moved origin still rejects it.

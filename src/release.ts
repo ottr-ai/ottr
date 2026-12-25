@@ -2262,13 +2262,19 @@ export async function landPostReleaseCommand(o: {
 	await o.log(
 		`post-release: landing ${o.commitSha.slice(0, 7)} on ${o.target} (tag ${o.version} at ${o.releasedSha.slice(0, 7)})`,
 	);
-	const made = await git(["branch", o.branchName, o.commitSha], o.mainPath);
+	// OTTR-1559: create-only and --no-deref, like addWorktree's card branch: `git
+	// branch` followed a dangling symref a turn planted at the name and created its
+	// target as root.
+	const made = await git(
+		["update-ref", "--no-deref", `refs/heads/${o.branchName}`, o.commitSha, ""],
+		o.mainPath,
+	);
 	if (made.code !== 0)
 		return {
 			status: "failed",
 			error: redactUrlCredentials(
 				made.stderr.trim().split("\n").filter(Boolean).pop() ??
-					`git branch exited ${made.code}`,
+					`git update-ref exited ${made.code}`,
 			),
 		};
 	// The push step reads the integration head from a linked worktree's HEAD

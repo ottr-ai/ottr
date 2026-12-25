@@ -3494,6 +3494,35 @@ describe("landPostReleaseCommand against real repos", () => {
 		).not.toBe(commitSha);
 		branchGone("ott/post-release/t3");
 	}, 60_000);
+
+	test("a planted dangling symref at the temporary branch is never followed (OTTR-1559)", async () => {
+		must(main, "fetch", "-q", "origin", "main");
+		must(main, "reset", "-q", "--hard", "refs/remotes/origin/main");
+		const releasedSha = seed(
+			"v1.3.0",
+			"artifact.txt",
+			Buffer.from("seed v1.3.0\n"),
+		);
+		const commitSha = await commandCommit("v1.3.0");
+		// The temporary branch sits in the turn-owned refs/heads/ott: `git branch`
+		// followed a dangling symref planted there and created its target as root.
+		const branchName = "ott/post-release-t-symref";
+		mkdirSync(join(main, ".git", "refs", "heads", "ott"), { recursive: true });
+		writeFileSync(
+			join(main, ".git", "refs", "heads", branchName),
+			"ref: refs/heads/planted\n",
+		);
+		const res = await land(
+			commitSha,
+			releasedSha,
+			origin,
+			branchName,
+			"v1.3.0",
+		);
+		expect(res.status).toBe("pushed");
+		branchGone("planted");
+		branchGone(branchName);
+	}, 60_000);
 });
 
 describe("latestImage", () => {

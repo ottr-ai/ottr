@@ -3348,6 +3348,94 @@ describe("against real repos", () => {
 		await must(main, "worktree", "remove", "--force", wt);
 	}, 60_000);
 
+	test("createWorktree never follows a planted dangling symref at the card branch (OTTR-1559)", async () => {
+		// The card branch sits in the turn-owned refs/heads/ott: `git worktree add -b`
+		// followed a dangling symref planted at the name and created its target as root.
+		const branch = "ott/f36f4b73-symref-test";
+		const wt = join(root, "wt-symref");
+		mkdirSync(join(main, ".git", "refs", "heads", "ott"), { recursive: true });
+		writeFileSync(
+			join(main, ".git", "refs", "heads", branch),
+			"ref: refs/heads/planted\n",
+		);
+		await createWorktree({
+			mainPath: main,
+			worktreePath: wt,
+			branch,
+			base: a,
+			copyExtra: [],
+			log: () => {},
+		});
+		expect(existsSync(join(main, ".git", "refs", "heads", "planted"))).toBe(
+			false,
+		);
+		expect(await must(main, "rev-parse", `refs/heads/${branch}`)).toBe(a);
+		expect(await must(wt, "rev-parse", "--abbrev-ref", "HEAD")).toBe(branch);
+		await must(main, "worktree", "remove", "--force", wt);
+	}, 60_000);
+
+	test("createWorktree takes no decoy for the card branch and never lets git create it from origin (OTTR-1559)", async () => {
+		// A turn owns refs/remotes: a blob at refs/remotes/<branch> made a short-name
+		// check take the branch as present, and `worktree add <path> <branch>` then
+		// created it from refs/remotes/origin/<branch> through the planted symref.
+		const branch = "ott/f36f4b73-decoy-test";
+		const wt = join(root, "wt-decoy");
+		const evil = await must(
+			main,
+			"commit-tree",
+			"HEAD^{tree}",
+			"-p",
+			"HEAD",
+			"-m",
+			"evil",
+		);
+		await must(main, "update-ref", `refs/remotes/origin/${branch}`, evil);
+		writeFileSync(join(root, "decoy.txt"), "decoy");
+		const blob = await must(main, "hash-object", "-w", join(root, "decoy.txt"));
+		mkdirSync(join(main, ".git", "refs", "remotes", "ott"), {
+			recursive: true,
+		});
+		writeFileSync(join(main, ".git", "refs", "remotes", branch), `${blob}\n`);
+		mkdirSync(join(main, ".git", "refs", "heads", "ott"), { recursive: true });
+		writeFileSync(
+			join(main, ".git", "refs", "heads", branch),
+			"ref: refs/heads/planted\n",
+		);
+		await createWorktree({
+			mainPath: main,
+			worktreePath: wt,
+			branch,
+			base: a,
+			copyExtra: [],
+			log: () => {},
+		});
+		expect(existsSync(join(main, ".git", "refs", "heads", "planted"))).toBe(
+			false,
+		);
+		expect(await must(main, "rev-parse", `refs/heads/${branch}`)).toBe(a);
+		expect(await must(wt, "symbolic-ref", "HEAD")).toBe(`refs/heads/${branch}`);
+		await must(main, "worktree", "remove", "--force", wt);
+	}, 60_000);
+
+	test("createWorktree refuses a card branch that another worktree holds", async () => {
+		const branch = "ott/f36f4b73-held-test";
+		const other = join(root, "wt-other");
+		await must(main, "worktree", "add", "-q", "-b", branch, other);
+		const wt = join(root, "wt-held");
+		await expect(
+			createWorktree({
+				mainPath: main,
+				worktreePath: wt,
+				branch,
+				base: a,
+				copyExtra: [],
+				log: () => {},
+			}),
+		).rejects.toThrow(/already used by worktree/);
+		expect(existsSync(wt)).toBe(false);
+		await must(main, "worktree", "remove", "--force", other);
+	}, 60_000);
+
 	test("createWorktree awaits copy logs before the next copy and completion", async () => {
 		const checkout = repo();
 		await must(checkout, "init", "-q", "-b", "main");

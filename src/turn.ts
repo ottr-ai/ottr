@@ -5022,7 +5022,9 @@ export function createTurnLoop(
 						target,
 						releasedSha: r.releasedSha,
 						commitSha: r.commitSha,
-						branchName: `ott/post-release/${task.id}`,
+						// Flat on purpose: a subdirectory in the turn-owned refs/heads/ott
+						// could be a planted directory alias (OTTR-1559).
+						branchName: `ott/post-release-${task.id}`,
 						version: releaseVersion,
 						// The landing scratch seals its parent itself; only an isolated
 						// host has a foreign turn uid to seal against.

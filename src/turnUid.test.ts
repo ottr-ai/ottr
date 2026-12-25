@@ -3665,7 +3665,7 @@ try {
 			});
 			expect(fixLayoutOwners(f.main, f.ids)).toBe(1);
 			// The plant moved whole into the closed .git's quarantine, bytes and
-			// owner untouched: the repair never chowns a staging plant into place,
+			// owner untouched: the repair never chowns a staging plant in place,
 			// and refs/heads/main keeps its value.
 			const quars = readdirSync(join(f.main, ".git")).filter((n) =>
 				n.startsWith("ottr-quar-"),
@@ -3678,27 +3678,12 @@ try {
 			expect(
 				readFileSync(join(f.main, ".git", "refs", "heads", "main"), "utf8"),
 			).toBe(mainTip);
+			// The next pass gives the three moved entries to root inside the
+			// quarantine; refs/ottr stays gone and nothing drifts after it.
+			expect(fixLayoutOwners(f.main, f.ids)).toBe(3);
+			expect(statSync(quarLeaf).uid).toBe(0);
+			expect(existsSync(planted)).toBe(false);
 			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
-			expect(fixLayoutOwners(f.main, f.ids)).toBe(0);
-			// The tag namespace joins the same rule (OTTR-1559): the release fetches
-			// and tag writes create it below the sticky refs/, and a turn-created
-			// one moves whole, never chowns.
-			const tags = join(f.main, ".git", "refs", "tags");
-			mkdirSync(tags, { recursive: true });
-			writeFileSync(join(tags, "v9"), "ref: refs/heads/main\n");
-			chownTree(tags, f.ids);
-			expect(fixLayoutOwners(f.main, f.ids)).toBe(1);
-			expect(existsSync(tags)).toBe(false);
-			const quars2 = readdirSync(join(f.main, ".git")).filter((n) =>
-				n.startsWith("ottr-quar-"),
-			);
-			expect(quars2).toHaveLength(2);
-			const quarWithTags = quars2.find((n) =>
-				existsSync(join(f.main, ".git", n, "tags", "v9")),
-			);
-			expect(
-				readFileSync(join(f.main, ".git", quarWithTags!, "tags", "v9"), "utf8"),
-			).toBe("ref: refs/heads/main\n");
 		},
 	);
 

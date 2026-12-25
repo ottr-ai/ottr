@@ -485,6 +485,9 @@ export async function git(
 	env: Record<string, string> = {},
 	input?: string,
 	maxOutputBytes?: number,
+	/** True leaves the layout owner restore to a later call of the same sequence: the
+	 * paths stay root-owned while root still writes them. */
+	deferOwnerRestore = false,
 ): Promise<GitResult> {
 	let at = -1;
 	for (let i = 0; i < args.length; i++) {
@@ -581,11 +584,17 @@ export async function git(
 		input,
 		maxOutputBytes,
 	);
-	// A status with --no-optional-locks (every sealedGit run) writes no index refresh.
+	// A status with --no-optional-locks (every sealedGit run) writes no index refresh. A
+	// symbolic-ref with one name and no -d/--delete only reads: restoring after it would
+	// hand a fresh worktree's admin entry to the turn before its checkout (OTTR-1559).
 	const readOnly =
 		READ_ONLY_GIT[sub] === true ||
-		(sub === "status" && args.includes("--no-optional-locks"));
-	if (!readOnly) restoreLayoutOwners(cwd);
+		(sub === "status" && args.includes("--no-optional-locks")) ||
+		(sub === "symbolic-ref" &&
+			!args.includes("-d") &&
+			!args.includes("--delete") &&
+			args.slice(at + 1).filter((a) => !a.startsWith("-")).length === 1);
+	if (!readOnly && !deferOwnerRestore) restoreLayoutOwners(cwd);
 	// Network git carries host tokens, and a remote may echo one back: its output reaches task
 	// logs and API errors, so stored secrets never leave this function raw.
 	if (!isNetwork || list.length === 0) return r;
@@ -1606,32 +1615,81 @@ async function addWorktree(o: {
 		removeBelow(worktreeAnchor(o.mainPath, o.worktreePath), o.worktreePath);
 	// a stale admin entry would fail the add with "missing but already registered"
 	await guardAdminEntries(o.mainPath, o.worktreePath);
+	// OTTR-1559: test the exact ref. A short-name rev-parse also resolves refs/<name>
+	// and refs/remotes/<name>, which the turn owns, and would skip the create below.
+	const ref = `refs/heads/${o.branch}`;
 	const branchExists =
-		(await git(["rev-parse", "--quiet", "--verify", o.branch], o.mainPath))
-			.code === 0;
-	const add = await git(
-		branchExists
-			? ["worktree", "add", "--no-checkout", o.worktreePath, o.branch]
-			: [
-					"worktree",
-					"add",
-					"--no-checkout",
-					"-b",
-					o.branch,
-					o.worktreePath,
-					o.base,
-				],
+		(await git(["show-ref", "--verify", "--quiet", ref], o.mainPath)).code ===
+		0;
+	if (!branchExists) {
+		// The card branch sits in the turn-owned refs/heads/ott: a create-only
+		// --no-deref write ("" as the old value: the ref must not exist) replaces a
+		// planted dangling symref and never follows it.
+		const made = await git(
+			["update-ref", "--no-deref", ref, o.base, ""],
+			o.mainPath,
+		);
+		if (made.code !== 0)
+			throw new Error(`git update-ref failed: ${made.stderr.trim()}`);
+	}
+	// `worktree add <path> <branch>` creates <branch> from origin/<branch> when the name
+	// does not resolve, and that create follows a symref planted in the meantime. So the
+	// add detaches at the exact ref and HEAD is attached after it. The detached form does
+	// not refuse a branch that another worktree holds, so refuse it here.
+	const held = await git(
+		["for-each-ref", "--format=%(worktreepath)", ref],
 		o.mainPath,
+	);
+	if (held.code !== 0)
+		throw new Error(`git for-each-ref failed: ${held.stderr.trim()}`);
+	if (held.stdout.trim() !== "")
+		throw new Error(
+			`git worktree add failed: '${o.branch}' is already used by worktree at '${held.stdout.trim()}'`,
+		);
+	// The new admin entry stays root-owned until checkoutFresh: once an owner restore
+	// gives it to the turn, a sibling turn can swap it for a symlink, and root's HEAD and
+	// index writes would land in another gitdir. Both calls defer the restore; the
+	// checkout's reset runs it.
+	const add = await git(
+		["worktree", "add", "--no-checkout", "--detach", o.worktreePath, ref],
+		o.mainPath,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		true,
 	);
 	if (add.code !== 0)
 		throw new Error(`git worktree add failed: ${add.stderr.trim()}`);
+	const head = await git(
+		["symbolic-ref", "HEAD", ref],
+		o.worktreePath,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		true,
+	);
+	if (head.code !== 0) {
+		// A detached worktree must not survive: a retry would reuse it as is.
+		await removeWorktree({
+			mainPath: o.mainPath,
+			worktreePath: o.worktreePath,
+			branch: null,
+			log: o.log,
+		});
+		throw new Error(`git symbolic-ref failed: ${head.stderr.trim()}`);
+	}
 	return true;
 }
 
 /** The checkout `worktree add` would run, minus planted smudge drivers (sealedGit). */
 async function checkoutFresh(worktreePath: string): Promise<void> {
-	// ponytail: a crash between add and this checkout leaves an empty worktree that a retry
-	// reuses as is; check for the missing index on reuse if that ever bites.
+	// ponytail: a crash between add, the HEAD attach and this checkout leaves an empty
+	// (maybe detached) worktree that a retry reuses as is; check for the missing index on
+	// reuse if that ever bites.
 	const co = await sealedGit(
 		["reset", "--hard", "--no-recurse-submodules", "-q"],
 		worktreePath,

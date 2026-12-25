@@ -124,8 +124,9 @@ Consequences for the turn uid:
   refspec runs and fail closed when it refuses. A planted alias in the tracking chain
   fails the write loudly; a hostile staging namespace is quarantined and rebuilt. The
   layout repair (`fixLayoutOwners`) quarantines a turn-created entry under
-  `refs/ottr` instead of chowning it to root. The board `update-ref` writes on card
-  and remote-tracking refs go through this writer, not git. A VM push passes only
+  `refs/ottr` instead of chowning it to root. The board's remote-tracking ref writes go
+  through this writer, not git; its card-branch writes are no-deref `git update-ref`
+  under flat names, and their reflog append is the open gap (OTTR-1571). A VM push passes only
   when `git symbolic-ref -q refs/heads/<branch>` exits with code 1 (the ref is plain
   or absent). The check runs before the push body arrives, so a symref planted in
   between is still followed (check-then-use); the residual is accepted because no run

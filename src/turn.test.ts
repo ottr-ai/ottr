@@ -6248,7 +6248,7 @@ describe("turn release cards", () => {
 			commitSha: landedSha,
 			releasedSha: "shaR",
 		});
-		expect(landed!.branchName).toMatch(/^ott\/post-release\//);
+		expect(landed!.branchName).toMatch(/^ott\/post-release-/);
 		// OTTR-1412: the landing is the board's own push; its pinned commit is
 		// the receipt the guards accept, so post-release dispatches baseline it.
 		expect(await store.getMainReceipt()).toMatchObject({
