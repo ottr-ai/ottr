@@ -11,7 +11,7 @@ const scriptPath = join(root, "scripts/verify-image-age-gate.ts");
 const ompLine =
 	// biome-ignore lint/suspicious/noTemplateCurlyInString: literal Dockerfile ARG expansion, not a TS template
 	'RUN bun install -g --ignore-scripts "@oh-my-pi/pi-coding-agent@${OMP_VERSION}" \\';
-const pinLine = "ARG OMP_VERSION=19.1.1";
+const pinLine = "ARG OMP_VERSION=19.8.14";
 const gatedLine = `RUN bun install -g --ignore-scripts --minimum-release-age 604800 "typescript@7.0.2" \\`;
 const otherLine =
 	'RUN bun install -g --ignore-scripts "@toon-format/cli@4.4.0" \\';
@@ -26,18 +26,18 @@ describe("grepGate waiver", () => {
 		expect(result.output).toContain("waiver");
 	});
 
-	test("the waived line passes with pin 19.1.1 while the waiver is live", () => {
+	test("the waived line passes with pin 19.8.14 while the waiver is live", () => {
 		const result = grepGate(
 			`${pinLine}\n${gatedLine}\n${ompLine}\n`,
 			new Date("2026-11-27T12:00:00Z"),
 		);
 		expect(result.ok).toBe(true);
-		expect(result.output).toContain("1 line(s) under the omp 19.1.1 waiver");
+		expect(result.output).toContain("1 line(s) under the omp 19.8.14 waiver");
 	});
 
 	test("a moved pin loses the waiver", () => {
 		const result = grepGate(
-			`${pinLine.replace("19.1.1", "19.1.2")}\n${gatedLine}\n${ompLine}\n`,
+			`${pinLine.replace("19.8.14", "19.8.15")}\n${gatedLine}\n${ompLine}\n`,
 			new Date("2026-11-27T12:00:00Z"),
 		);
 		expect(result.ok).toBe(false);

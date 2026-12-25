@@ -607,7 +607,7 @@ describe("buildOmpArgs", () => {
 		expect(existsSync(NO_DISCOVERY_CONFIG)).toBe(true);
 	});
 
-	test("run.yml keeps print mode single-shot on the pinned omp and on omp 19.4.10+", () => {
+	test("run.yml keeps print mode single-shot on the pinned omp 19.8.14", () => {
 		// A missing file makes every task run die at omp startup, so pin its presence too.
 		const path = join(dirname(NO_DISCOVERY_CONFIG), "run.yml");
 		expect(existsSync(path)).toBe(true);
@@ -615,14 +615,16 @@ describe("buildOmpArgs", () => {
 			bash?: { autoBackground?: { enabled?: unknown } };
 			async?: { printWake?: unknown };
 		};
-		// The pin (19.1.1): without it omp auto-backgrounds a command past 60 s and a
-		// one-shot run exits before the result arrives (runner.ts rides this overlay
-		// next to the extension).
+		// omp 19.4.10 removed bash.autoBackground.*; the pinned 19.8.14 ignores the
+		// unknown overlay key (never rejected). The key stays because src/prompts.ts
+		// names it as a key Ottr writes, and a prompts.ts wording change needs the
+		// operator's approval (AGENTS.md hard stop 3). On omp < 19.4.10 it stops the
+		// 60 s auto-background that would kill a one-shot run before the result
+		// arrives (runner.ts rides this overlay next to the extension).
 		expect(overlay.bash?.autoBackground?.enabled).toBe(false);
-		// omp 19.4.10 removed bash.autoBackground.* and flipped async.printWake's
-		// default to true, so print mode would keep running after the reply to wake
-		// on job results. The key exists in 19.1.1 too (default false), so the
-		// explicit false is a no-op there.
+		// omp 19.4.10 flipped async.printWake's default to true, so print mode would
+		// keep running after the reply to wake on job results. The explicit false is
+		// the load-bearing key on the pinned 19.8.14; on omp < 19.4.10 it is a no-op.
 		expect(overlay.async?.printWake).toBe(false);
 	});
 

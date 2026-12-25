@@ -18,16 +18,17 @@ import { readFileSync } from "node:fs";
 const AGE_FLAG = "--minimum-release-age 604800";
 
 /**
- * Time-boxed operator waiver (OTTR-1286, 2026-11-27): omp 19.1.1 shipped
- * before the 7-day floor cleared, so the omp install line drops the flag.
- * The waiver covers exactly pin `pin` on the exact install line below — a
+ * Time-boxed operator waiver (OTTR-1556, 2026-12-24): the model fast track
+ * (docs/specs/omp-watch.md, OTTR-1287) moved the pin to 19.8.14 on its
+ * publish day, before the 7-day floor cleared, so the omp install line drops
+ * the flag. The waiver covers exactly pin `pin` on the exact install line below — a
  * moved pin, an appended install target, or a changed line shape falls back
  * under the flag requirement. The waiver dies at `until`: the gate then
  * fails until the flag is restored, which is safe again once the pinned
  * version is at least 7 days old.
  */
 export const WAIVER = {
-	pin: "19.1.1",
+	pin: "19.8.14",
 	until: "2026-12-31",
 };
 

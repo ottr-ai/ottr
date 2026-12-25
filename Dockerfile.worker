@@ -249,14 +249,15 @@ RUN bun install -g --ignore-scripts --minimum-release-age 604800 "typescript@${T
 # omp is the main tool and follows its npm releases: .github/workflows/omp-bump.yml moves this
 # pin (docs/WORKERS.md, "Updates"). It is declared here, not with the other pins: a changed ARG
 # invalidates every later RUN, so a bump rebuilds only the layers below.
-ARG OMP_VERSION=19.1.1
+ARG OMP_VERSION=19.8.14
 # toon CLI (npm @toon-format/cli) for the bundled toon-json skill — must match
 # the host's toon so workers and host produce identical output.
 ARG TOON_VERSION=4.4.0
-# Operator waiver (OTTR-1286, 2026-11-27): omp 19.1.1 shipped before the 7-day floor
-# cleared, so this layer drops --minimum-release-age while scripts/verify-image-age-gate.ts
-# carries the matching time-boxed waiver (it fails again after 2026-12-31). Restore the flag
-# here once the pinned version is at least 7 days old.
+# Operator waiver (OTTR-1556, 2026-12-24): the model fast track (docs/specs/omp-watch.md,
+# OTTR-1287) moved the pin to 19.8.14 on its publish day, before the 7-day floor cleared,
+# so this layer drops --minimum-release-age while scripts/verify-image-age-gate.ts
+# carries the matching time-boxed waiver (it fails again after 2026-12-31, the day this
+# pin turns 7 days old). Restore the flag here once the pinned version is at least 7 days old.
 RUN bun install -g --ignore-scripts "@oh-my-pi/pi-coding-agent@${OMP_VERSION}" \
     && bun install -g --ignore-scripts --minimum-release-age 604800 "@toon-format/cli@${TOON_VERSION}" \
     && omp --version \
