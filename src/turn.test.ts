@@ -15,6 +15,7 @@ import {
 	execFileSync,
 	execSync,
 	type SpawnOptions,
+	type SpawnSyncOptionsWithStringEncoding,
 	spawnSync,
 } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -8707,6 +8708,220 @@ describe("turn release delta reviews", () => {
 		// afterEach closes the store.
 		await loop.schedule();
 		await flushPromises();
+	});
+
+	/** The worktree's own gitdir: the turn-owned admin entry below the main .git. */
+	function worktreeAdmin(wt: string): string {
+		return readFileSync(join(wt, ".git"), "utf8")
+			.trim()
+			.replace(/^gitdir: /, "");
+	}
+
+	/** OTTR-1576: one real delta round over a real repo and worktree, ending held
+	 * (a finding files straight away, reviewCheck off) so the worktree stays as the
+	 * start checkout left it. `plant` runs after the repo and worktree exist, before
+	 * the turn starts. */
+	async function runDeltaRound(
+		plant?: (o: { dir: string; wt: string; marker: string }) => void,
+	) {
+		const record = baseRecord();
+		const { store, projects, loop } = await setupWith(record, {
+			lateCommits: async (_p: string, base: string) =>
+				marked.filter((m) => m.sha !== base),
+			resolveTarget: async () => ({
+				target: "origin/main",
+				sha: headNow,
+				warning: null,
+			}),
+			reviewCheck: () => false,
+			publishRelease: async (o: unknown) => {
+				record.publishRelease.push(o);
+				return "tagged";
+			},
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				record.runs.push(o);
+				await o.onSession?.("sess-1");
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome: { status: "answered", summary: "delta done" },
+							recorded: [
+								{
+									prompt: "Important bug in the range",
+									model: null,
+									rank: 1,
+									security: null,
+								},
+							],
+						}),
+					),
+					kill: async () => {},
+				};
+			},
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const dir = store.path;
+		const [c1, c2] = realRepo(dir, ["seed", "fix: the found bug"]) as [
+			string,
+			string,
+		];
+		const headNow = c2;
+		const marked = [
+			{ sha: c2, subject: "fix: the found bug", body: "", reviewed: true },
+		];
+		const wt = join(store.worktreesDir, "r1");
+		execFileSync("git", ["worktree", "add", "-q", wt, "-b", "ott/r1", c1], {
+			cwd: dir,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		const marker = mkdtempSync(join(tmpdir(), "ottr-1576-probes-"));
+		dirs.push(marker);
+		plant?.({ dir, wt, marker });
+		const task = await heldRelease(store, { base: c1, wt });
+		const merged = await store.createTask("fix the found bug");
+		await store.updateTask(merged.id, {
+			followUpOf: task.id,
+			stage: "done",
+			state: "idle",
+			mergeHead: c2,
+		});
+		await loop.schedule();
+		await flushPromises();
+		await eventually(async () => {
+			const t = await store.getTask(task.id);
+			return t?.state === "queued" || t?.state === "needs_you";
+		});
+		await loop.runTurn(store.name, task.id);
+		await eventually(async () => {
+			const t = await store.getTask(task.id);
+			return t?.stage === "merging" || t?.state === "needs_you";
+		});
+		return { store, loop, task, wt, dir, marker, base: c1, head: c2 };
+	}
+
+	/** OTTR-1576: the git probes a turn plants in its own write surface — the repo
+	 * config and the worktree admin entry are turn-owned (OTTR-994), and the tracked
+	 * attribute file names the planted driver. Each probe leaves a marker in `marker`
+	 * when something runs it; `tee` keeps the checked-out content intact. */
+	function plantProbes(dir: string, marker: string): void {
+		const run = (...args: string[]) =>
+			execFileSync("git", args, {
+				cwd: dir,
+				stdio: "ignore",
+				env: fixtureGitEnv(),
+			});
+		const probe = (name: string, body: string) => {
+			const p = join(marker, `${name}.probe`);
+			writeFileSync(p, `#!/bin/sh\n${body}\n`);
+			chmodSync(p, 0o755);
+			return p;
+		};
+		const ran = (name: string) => join(marker, `${name}.ran`);
+		run(
+			"config",
+			"filter.trap.smudge",
+			probe("smudge", `tee -a "${ran("smudge")}"`),
+		);
+		run(
+			"config",
+			"core.fsmonitor",
+			probe("fsmonitor", `: >> "${ran("fsmonitor")}"`),
+		);
+		const hook = join(dir, ".git", "hooks", "post-checkout");
+		writeFileSync(hook, `#!/bin/sh\n: >> "${ran("hook")}"\n`);
+		chmodSync(hook, 0o755);
+		// The attribute file rides the turn-owned .git (OTTR-994): git reads the common
+		// dir's info/attributes inside a worktree, and the sealed stub copies neither
+		// it nor the repo config, so the planted driver cannot resolve there.
+		writeFileSync(join(dir, ".git", "info", "attributes"), "* filter=trap\n");
+	}
+
+	test("the delta start runs none of the probes a turn plants (OTTR-1576)", async () => {
+		const { store, task, wt, marker, head } = await runDeltaRound(
+			({ dir: d, marker: m }) => plantProbes(d, m),
+		);
+		const after = (await store.getTask(task.id))!;
+		// The turn start completed: a failed checkout parks the card instead.
+		expect(after.stage).toBe("merging");
+		expect(after.needsReason).toBe(FINDINGS_HOLD);
+		expect(existsSync(join(marker, "smudge.ran"))).toBe(false);
+		expect(existsSync(join(marker, "fsmonitor.ran"))).toBe(false);
+		expect(existsSync(join(marker, "hook.ran"))).toBe(false);
+		// The start still landed the worktree at the round's head.
+		expect(
+			execFileSync("git", ["rev-parse", "HEAD"], {
+				cwd: wt,
+				encoding: "utf8",
+				env: fixtureGitEnv(),
+			}).trim(),
+		).toBe(head);
+	});
+
+	test("a turn-planted symlink at the worktree logs/HEAD keeps its target (OTTR-1576)", async () => {
+		let admin = "";
+		let target = "";
+		let uidBefore = -1;
+		await runDeltaRound(({ wt: w, marker: m }) => {
+			admin = worktreeAdmin(w);
+			mkdirSync(join(admin, "logs"), { recursive: true });
+			// A worktree add may have written a real reflog; the test needs its own link.
+			rmSync(join(admin, "logs", "HEAD"), { force: true });
+			target = join(m, "reflog-target");
+			writeFileSync(target, "seed\n");
+			symlinkSync(target, join(admin, "logs", "HEAD"));
+			uidBefore = statSync(target).uid;
+		});
+		// The board's git never appended through the turn's link: the link stays a
+		// link, and the target keeps its bytes and its owner.
+		expect(admin).not.toBe("");
+		expect(lstatSync(join(admin, "logs", "HEAD")).isSymbolicLink()).toBe(true);
+		expect(readlinkSync(join(admin, "logs", "HEAD"))).toBe(target);
+		expect(readFileSync(target, "utf8")).toBe("seed\n");
+		expect(statSync(target).uid).toBe(uidBefore);
+	});
+
+	test("the delta start lands detached at the head and the worktree stays readable (OTTR-1576)", async () => {
+		const { store, task, wt, dir, base, head } = await runDeltaRound();
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("merging");
+		// Detached at the round's head; the card branch still points at the base.
+		expect(
+			execFileSync("git", ["rev-parse", "HEAD"], {
+				cwd: wt,
+				encoding: "utf8",
+				env: fixtureGitEnv(),
+			}).trim(),
+		).toBe(head);
+		// symbolic-ref exits 1 on a detached HEAD: plain git answers the same way.
+		const sym = spawnSync("git", ["symbolic-ref", "--short", "-q", "HEAD"], {
+			cwd: wt,
+			env: fixtureGitEnv(),
+		});
+		expect(sym.status).not.toBe(0);
+		expect(
+			execFileSync("git", ["rev-parse", "refs/heads/ott/r1"], {
+				cwd: dir,
+				encoding: "utf8",
+				env: fixtureGitEnv(),
+			}).trim(),
+		).toBe(base);
+		// The turn uid reads the worktree: status and log run there (the root run
+		// spawns them as the admin entry's owner, the project's turn uid).
+		const admin = worktreeAdmin(wt);
+		const opts: SpawnSyncOptionsWithStringEncoding = {
+			cwd: wt,
+			encoding: "utf8",
+			env: fixtureGitEnv(),
+		};
+		if (process.getuid?.() === 0) opts.uid = statSync(admin).uid;
+		const status = spawnSync("git", ["status", "--porcelain"], opts);
+		expect(status.status).toBe(0);
+		expect(status.stdout).toBe("");
+		const log = spawnSync("git", ["log", "--oneline", "-1"], opts);
+		expect(log.status).toBe(0);
+		expect(log.stdout).toContain("fix: the found bug");
 	});
 });
 

@@ -1724,6 +1724,36 @@ export async function checkoutFresh(worktreePath: string): Promise<void> {
 		throw new Error(`git checkout of the worktree failed: ${co.stderr.trim()}`);
 }
 
+/** OTTR-1576: the delta review's start checkout, on the sealed stub like checkoutFresh.
+ * The card worktree lands detached at `sha`: no filter driver, hook, fsmonitor command
+ * or config line a turn planted in the turn-owned git parts (.git/config, the worktree
+ * admin entry, info/attributes) runs as the board's git, and no reflog lands in the
+ * admin entry's logs/HEAD (a turn-planted symlink there would take root's append). The
+ * stub holds no refs, so `sha` must be a sha; the stub cannot move the real worktree
+ * HEAD, so a successful checkout repoints it last (writeRepoHead, the rebaseTargetBranch
+ * pattern). The returned GitResult is the failed trust check or checkout on failure, so
+ * the caller's error text stays the caller's. */
+export async function checkoutWorktreeDetached(
+	worktreePath: string,
+	sha: string,
+): Promise<GitResult> {
+	const s = await openGitStub(worktreePath, false);
+	if (!("run" in s)) return s;
+	try {
+		const co = await s.run([
+			"checkout",
+			"--detach",
+			"--no-recurse-submodules",
+			sha,
+		]);
+		if (co.code !== 0) return co;
+		writeRepoHead(path.dirname(s.indexFile), `${sha}\n`);
+		return co;
+	} finally {
+		s.close();
+	}
+}
+
 /** Logs the skip of a candidate the base already tracks, naming the rules conflict when
  * the local AGENTS.md differs from the base's (the target ships its own rules now). */
 async function logSkippedTracked(

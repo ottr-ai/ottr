@@ -382,6 +382,7 @@ import type {
 	worktreeLinked,
 } from "./worktree.ts";
 import {
+	checkoutWorktreeDetached,
 	checkPinnedRemote,
 	commitMeta,
 	commitSubjects,
@@ -7341,7 +7342,11 @@ export function createTurnLoop(
 			await log(
 				`+ delta review: checkout ${task.deltaReviewHead.slice(0, 7)} (late range after ${(task.base ?? "?").slice(0, 7)})`,
 			);
-			const co = await git(["checkout", "--detach", task.deltaReviewHead], wt);
+			// OTTR-1576: the checkout runs sealed (checkoutWorktreeDetached) — the review
+			// worktree's git parts are turn-owned, so the plain git() call would read
+			// planted filters/hooks/config and append a reflog through a turn-owned
+			// logs/HEAD as the board's uid.
+			const co = await checkoutWorktreeDetached(wt, task.deltaReviewHead);
 			if (co.code !== 0)
 				throw new Error(
 					`delta review checkout of ${task.deltaReviewHead.slice(0, 7)} failed: ${co.stderr.trim()}`,
