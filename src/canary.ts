@@ -20,7 +20,7 @@ import type {
 	CanaryView,
 	RunResult,
 } from "./types.ts";
-import { git, gitSecrets, redact } from "./worktree.ts";
+import { checkoutFresh, git, gitSecrets, redact } from "./worktree.ts";
 
 /** At most this many canary turns run at the same time. */
 const CONCURRENCY = 4;
@@ -123,9 +123,20 @@ async function canaryTurn(
 	let dir: string | null = null;
 	try {
 		try {
+			// The add's own checkout would run a filter a turn planted in the
+			// turn-writable .git config or info/attributes (OTTR-994) as the
+			// board's uid (the OTTR-1576 class): the add is no-checkout with a
+			// deferred owner restore, and the file checkout runs through the
+			// sealed stub.
 			const add = await git(
-				["worktree", "add", "--detach", wt, "HEAD"],
+				["worktree", "add", "--no-checkout", "--detach", wt, "HEAD"],
 				project.path,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				true,
 			);
 			if (add.code !== 0)
 				return result(
@@ -133,6 +144,7 @@ async function canaryTurn(
 					add.stderr.trim() || `git worktree add exited ${add.code}`,
 				);
 			added = true;
+			await checkoutFresh(wt);
 			dir = await mkdtemp(join(tmpdir(), "ottr-canary-"));
 		} catch (err) {
 			return result("prepare", errmsg(err));

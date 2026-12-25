@@ -1712,7 +1712,7 @@ async function addWorktree(o: {
 }
 
 /** The checkout `worktree add` would run, minus planted smudge drivers (sealedGit). */
-async function checkoutFresh(worktreePath: string): Promise<void> {
+export async function checkoutFresh(worktreePath: string): Promise<void> {
 	// ponytail: a crash between add, the HEAD attach and this checkout leaves an empty
 	// (maybe detached) worktree that a retry reuses as is; check for the missing index on
 	// reuse if that ever bites.

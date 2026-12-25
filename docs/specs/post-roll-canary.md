@@ -97,8 +97,11 @@ turn uid cannot read its git config dir, the helper fails with
 ## Board (`src/canary.ts`, `src/app.ts`)
 
 - `runCanaries` runs one canary run. For each project it creates a scratch
-  worktree with `git worktree add --detach <worktreesDir>/canary-<hex> HEAD`,
-  dispatches the canary turn with:
+  worktree with `git worktree add --no-checkout --detach
+  <worktreesDir>/canary-<hex> HEAD` (the owner restore is deferred) and
+  checks the files out through the sealed stub (`checkoutFresh`), so a filter
+  a turn planted in the turn-writable `.git` config or `info/attributes`
+  never runs as the board's uid. It then dispatches the canary turn with:
   - `cwd`: the scratch worktree.
   - `sessionDir`: the project store's sessions dir.
   - `board`: the board URL and token, the project, the task id `canary-<hex>`,

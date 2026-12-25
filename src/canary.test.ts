@@ -172,6 +172,62 @@ describe("runCanaries", () => {
 		).toHaveLength(1);
 	});
 
+	test("a turn-planted smudge filter does not run during the canary prepare", async () => {
+		const project = gitProject();
+		// A committed file the planted attributes name: an empty tree has nothing
+		// to smudge, so the plant could not prove anything.
+		writeFileSync(join(project.path, "probe.txt"), "probe-content");
+		gitFixture(["add", "probe.txt"], project.path);
+		gitFixture(
+			[
+				"-c",
+				"user.email=t@t",
+				"-c",
+				"user.name=t",
+				"commit",
+				"-q",
+				"-m",
+				"probe",
+			],
+			project.path,
+		);
+		const head = gitFixture(["rev-parse", "HEAD"], project.path);
+		const marker = join(root, `smudge-probe-${++repoSeq}`);
+		// OTTR-994 makes the whole main .git turn-writable: the filter and the
+		// attribute naming it sit where a work turn can plant them.
+		const cfgPath = join(project.path, ".git", "config");
+		writeFileSync(
+			cfgPath,
+			`${readFileSync(cfgPath, "utf8")}\n[filter "ottr-smudge-probe"]\n\tsmudge = touch ${marker}\n`,
+		);
+		writeFileSync(
+			join(project.path, ".git", "info", "attributes"),
+			"probe.txt filter=ottr-smudge-probe\n",
+		);
+		const seen: string[] = [];
+		const landed: string[] = [];
+		const [r] = await runCanaries(
+			deps(
+				fakeStart((o) => {
+					seen.push(o.cwd);
+					landed.push(readFileSync(join(o.cwd, "probe.txt"), "utf8"));
+					return runResult({});
+				}),
+				[project],
+			),
+			[WORKER],
+		);
+		// The board's uid must never run the planted smudge: no marker file.
+		expect(existsSync(marker)).toBe(false);
+		expect(r).toMatchObject({ ok: true, step: null, error: null });
+		// The normal prepare still lands the tree at HEAD, and the turn runs there.
+		const turnCwd = seen[0];
+		if (turnCwd === undefined) throw new Error("startRun never ran");
+		expect(turnCwd.startsWith(project.store.worktreesDir)).toBe(true);
+		expect(landed[0]).toBe("probe-content");
+		expect(head).toMatch(/^([0-9a-f]{40}|[0-9a-f]{64})$/);
+	});
+
 	test("a pass, a lost worker, a thrown dispatch and a missing repo map to ok, dispatch and prepare", async () => {
 		const project = gitProject();
 		const notGit = {
