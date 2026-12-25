@@ -3,14 +3,17 @@ import {
 	lstatSync,
 	mkdtempSync,
 	readdirSync,
-	readFileSync,
-	realpathSync,
 	rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { childDatabaseEnv } from "./childEnv.ts";
-import { removeBelow, trustedAnchor } from "./confine.ts";
+import {
+	adminEntryProblem,
+	pointerIs,
+	removeBelow,
+	trustedAnchor,
+} from "./confine.ts";
 import { gitAuthEnv, parseGitToken, parseGitUrl } from "./gitHosts.ts";
 import { ghEnvFor, githubHost, hostMatcher } from "./githubHost.ts";
 import { DEFAULT_COMMIT_EMAIL, DEFAULT_COMMIT_NAME } from "./gitIdentity.ts";
@@ -1667,59 +1670,6 @@ async function claimedTagSha(
 	if (f.code !== 0)
 		throw new Error(`git fetch ${originUrl} failed: ${f.stderr.trim()}`);
 	return remote;
-}
-
-/**
- * Whether `file` is a regular file (not a link) holding exactly `expected`, the way git
- * reads a one-line pointer file: only the trailing CR and LF are stripped and every
- * other byte counts. Byte equality with a string the board derived itself leaves nothing
- * to interpret. Every earlier version interpreted the value and was bypassed: a trimmed
- * read (a leading space is part of git's path), a whitespace-tolerant regex, a lexical
- * `..` (git walks it through a link), and an absolute `commondir` that the board
- * resolved in its own process context (`/proc/self/cwd` names another directory for
- * git). Reproduced with git 2.47.3 and a decoy repository's hook each time.
- */
-function pointerIs(file: string, expected: string): boolean {
-	try {
-		if (!lstatSync(file).isFile()) return false;
-		const raw = readFileSync(file);
-		let end = raw.length;
-		while (end > 0 && (raw[end - 1] === 0x0a || raw[end - 1] === 0x0d)) end--;
-		return raw.subarray(0, end).equals(Buffer.from(expected));
-	} catch {
-		return false;
-	}
-}
-
-/**
- * Why the release worktree's git admin entry (`<main>/.git/worktrees/<name>`) cannot be
- * trusted, or null. The entry sits in a directory the turn uid owns, and git takes the
- * repository's config, hooks and remote URLs from the `commondir` file inside it. The
- * safe.directory pins trust this worktree (OTTR-1404), so a `commondir` that names
- * another directory would run that directory's hooks and config as the server uid.
- * The entry must be a real directory whose physical path is `<real common dir>/
- * worktrees/<name>` (no link on the way), its `commondir` a regular file holding exactly
- * `../..` (the only value git writes; from that entry it is the real common dir by
- * construction), and no per-worktree config may exist. Checked before any git call
- * reads the worktree: the board's own status reads follow `commondir` too.
- */
-function adminEntryProblem(adminDir: string, commonDir: string): string | null {
-	try {
-		const realCommon = realpathSync(commonDir);
-		if (!lstatSync(adminDir).isDirectory()) return "it is not a directory";
-		if (
-			realpathSync(adminDir) !==
-			join(realCommon, "worktrees", basename(adminDir))
-		)
-			return "it is not the entry the board's repository holds under worktrees";
-		if (!pointerIs(join(adminDir, "commondir"), "../.."))
-			return "its commondir is not a regular file that holds exactly ../..";
-		if (existsSync(join(adminDir, "config.worktree")))
-			return "it carries a per-worktree config";
-		return null;
-	} catch (e) {
-		return `it cannot be read (${(e as Error).message})`;
-	}
 }
 
 /**

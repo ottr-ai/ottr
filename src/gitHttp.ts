@@ -12,7 +12,9 @@ import * as path from "node:path";
 import { type VmGrant, type VmTokens, vmTokenOf } from "./vmTokens.ts";
 import {
 	ensureReflogPathsSafe,
+	type GitAnchor,
 	git,
+	gitAnchor,
 	gitExe,
 	hostedGitAuth,
 	networkGitAuth,
@@ -518,16 +520,20 @@ export function parseLfsBatch(
  * Moves the server worktree's files and index to `sha` after a VM push. The pushed ref is the
  * branch checked out there, so HEAD already names `sha`; reset --hard brings the files along.
  * sealedGit: the shared gitdir's config is worker-writable, and a planted smudge filter must
- * not run in the board.
+ * not run in the board. Writer: the reset writes the worktree's admin entry and the
+ * repository's objects, so `anchor` derives them from the board's own state and a
+ * turn-chosen git dir is refused before any write runs.
  */
 export async function syncWorktreeTo(
 	worktree: string,
 	sha: string,
+	anchor: GitAnchor,
 ): Promise<void> {
 	if (!SHA.test(sha)) throw new Error(`not a commit sha: ${sha}`);
 	const r = await sealedGit(
 		["reset", "--hard", "--no-recurse-submodules", "-q", sha],
 		worktree,
+		anchor,
 	);
 	if (r.code !== 0)
 		throw new Error(
@@ -555,9 +561,13 @@ function syncAfterPush(
 			);
 			return;
 		}
-		await syncWorktreeTo(grant.worktree, head.stdout.trim()).catch((err) =>
-			log(`${grant.project}/${grant.taskId}: ${String(err)}`),
-		);
+		await syncWorktreeTo(
+			grant.worktree,
+			head.stdout.trim(),
+			// The grant names the project's main checkout (repoPath) and the server worktree
+			// (task.worktree): both board-owned, so the admin entry derives from them.
+			gitAnchor(grant.repoPath, grant.worktree),
+		).catch((err) => log(`${grant.project}/${grant.taskId}: ${String(err)}`));
 	});
 	syncing.set(grant.worktree, next);
 	void next.finally(() => {

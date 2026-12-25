@@ -13,7 +13,7 @@ import {
 	operationStates,
 	quitOperation,
 } from "./mainCheckout.ts";
-import { type GitStub, git, openGitStub } from "./worktree.ts";
+import { type GitAnchor, type GitStub, git, openGitStub } from "./worktree.ts";
 
 type StaleOp = Exclude<MainOp, "merge">;
 
@@ -159,8 +159,9 @@ async function pickReason(
 	s: GitStub,
 	op: "cherry-pick" | "revert",
 	commit: string,
+	anchor: GitAnchor,
 ): Promise<string | null> {
-	const [seq = ""] = await paths(wt, ["sequencer/todo"]);
+	const [seq = ""] = await paths(wt, ["sequencer/todo"], anchor);
 	const picked = new Set([commit]);
 	// The sequencer todo names its commits by abbreviated id.
 	for (const line of todoLines(readState(seq))) {
@@ -208,8 +209,12 @@ async function rebaseReason(
 	return await heldReason(s, picked, false, orig);
 }
 
-async function paths(wt: string, names: string[]): Promise<string[]> {
-	const p = await gitPaths(wt, names);
+async function paths(
+	wt: string,
+	names: string[],
+	anchor: GitAnchor | undefined,
+): Promise<string[]> {
+	const p = await gitPaths(wt, names, anchor);
 	if (!Array.isArray(p)) throw new Error(p.error);
 	return p;
 }
@@ -219,11 +224,15 @@ async function paths(wt: string, names: string[]): Promise<string[]> {
  * clean and whose every patch HEAD already holds (stable patch-id) is quit with git's sealed
  * `--quit`; every other state is named with its operation, commit, conflicted files and the
  * reason it stays. A failed quit stays named too. `{ error }` when the gitdir cannot be read.
+ * Writer: the quit removes the operation's state files, so `anchor` derives the admin entry
+ * (the worktree's .git pointer and the entry are turn-writable) and every resolution pins
+ * GIT_DIR to it; a turn-chosen git dir is refused before anything runs there.
  */
 export async function settleStaleOps(
 	wt: string,
+	anchor: GitAnchor,
 ): Promise<StaleOpReport | { error: string }> {
-	const states = await operationStates(wt);
+	const states = await operationStates(wt, anchor);
 	if (!Array.isArray(states)) return states;
 	const report: StaleOpReport = { cleaned: [], left: [] };
 	const found = states.filter(
@@ -231,7 +240,7 @@ export async function settleStaleOps(
 			st.op !== "merge",
 	);
 	if (found.length === 0) return report;
-	const s = await openGitStub(wt, false);
+	const s = await openGitStub(wt, false, anchor);
 	if (!("run" in s))
 		return { error: s.stderr.trim() || `git rev-parse exited ${s.code}` };
 	try {
@@ -251,7 +260,7 @@ export async function settleStaleOps(
 			.split("\n")
 			.filter(Boolean);
 		for (const { op, file } of found) {
-			const [real = ""] = await paths(wt, [file]);
+			const [real = ""] = await paths(wt, [file], anchor);
 			let commit: string | null = null;
 			let reason: string | null;
 			if (op === "rebase") reason = await rebaseReason(wt, s, real);
@@ -261,13 +270,13 @@ export async function settleStaleOps(
 				commit = SHA.test(text) ? text : null;
 				reason =
 					commit !== null
-						? await pickReason(wt, s, op, commit)
+						? await pickReason(wt, s, op, commit, anchor)
 						: `${file} holds no commit id`;
 			}
 			if (reason === null && status !== "")
 				reason = "the working tree has changes to tracked files";
 			if (reason === null) {
-				const err = await quitOperation(wt, op);
+				const err = await quitOperation(wt, op, anchor);
 				if (err === null) {
 					report.cleaned.push({ op, file, commit });
 					continue;

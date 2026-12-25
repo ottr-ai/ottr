@@ -8859,6 +8859,47 @@ describe("turn release delta reviews", () => {
 		).toBe(head);
 	});
 
+	test("the delta start refuses a .git pointer at the main checkout and keeps its bytes (OTTR-1586)", async () => {
+		let headBefore: Buffer | null = null;
+		let indexBefore: Buffer | null = null;
+		let admin = "";
+		let adminHead: Buffer | null = null;
+		const { store, task, dir, loop } = await runDeltaRound(
+			({ dir: d, wt: w }) => {
+				headBefore = readFileSync(join(d, ".git", "HEAD"));
+				indexBefore = readFileSync(join(d, ".git", "index"));
+				admin = readFileSync(join(w, ".git"), "utf8")
+					.trim()
+					.replace(/^gitdir: /, "");
+				adminHead = readFileSync(join(admin, "HEAD"));
+				// The release-review attack: the turn points its worktree at the main
+				// checkout's git dir, so the board's checkout would move it as root.
+				writeFileSync(join(w, ".git"), `gitdir: ${join(d, ".git")}\n`);
+			},
+		);
+		await eventually(async () => {
+			const t = await store.getTask(task.id);
+			return t?.state === "needs_you" || t?.stage === "done";
+		});
+		const after = (await store.getTask(task.id))!;
+		// The refusal parks the card; the start never checked anything out.
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("git pointer chain is unsafe");
+		// The main checkout's HEAD and index keep their bytes.
+		expect(readFileSync(join(dir, ".git", "HEAD")).equals(headBefore!)).toBe(
+			true,
+		);
+		expect(readFileSync(join(dir, ".git", "index")).equals(indexBefore!)).toBe(
+			true,
+		);
+		// The worktree's own admin entry keeps its bytes too: the start never
+		// moved the worktree off the base the round started from.
+		expect(readFileSync(join(admin, "HEAD")).equals(adminHead!)).toBe(true);
+		// Quiesce like the neighboring delta tests.
+		await loop.schedule();
+		await flushPromises();
+	});
+
 	test("a turn-planted symlink at the worktree logs/HEAD keeps its target (OTTR-1576)", async () => {
 		let admin = "";
 		let target = "";
@@ -36474,6 +36515,23 @@ describe("microVM dispatch (OTTR-532)", () => {
 		// host checkout runs real git, so the worktree is a real repo at that head.
 		const wtDir = mkdtempSync(join(tmpdir(), "ottr-delta-wt-"));
 		dirs.push(wtDir);
+		const repoRun = (...args: string[]): void => {
+			execFileSync("git", args, {
+				cwd: store.path,
+				stdio: "ignore",
+				env: fixtureGitEnv(),
+			});
+		};
+		// The anchored delta start refuses a worktree whose .git is not the board's
+		// admin-entry pointer (OTTR-1586), so wtDir is a linked worktree of the
+		// project's main checkout; the seed commit gives the worktree add a HEAD.
+		repoRun("init", "-q", "-b", "main");
+		repoRun("config", "user.email", "t@t");
+		repoRun("config", "user.name", "t");
+		writeFileSync(join(store.path, "seed.txt"), "seed\n");
+		repoRun("add", ".");
+		repoRun("commit", "-q", "-m", "seed");
+		repoRun("worktree", "add", "-q", wtDir, "-b", "ott/r1");
 		const gitRun = (...args: string[]): void => {
 			execFileSync("git", args, {
 				cwd: wtDir,
@@ -36481,9 +36539,6 @@ describe("microVM dispatch (OTTR-532)", () => {
 				env: fixtureGitEnv(),
 			});
 		};
-		gitRun("init", "-q", "-b", "main");
-		gitRun("config", "user.email", "t@t");
-		gitRun("config", "user.name", "t");
 		writeFileSync(join(wtDir, "f.txt"), "delta\n");
 		gitRun("add", ".");
 		gitRun("commit", "-q", "-m", "delta head");

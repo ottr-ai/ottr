@@ -19,12 +19,23 @@ import path from "node:path";
 import { layoutOwnerDrift, projectTurnUid } from "./turnUid.ts";
 import {
 	abortRealRebase,
+	type GitAnchor,
 	type GitResult,
 	git,
 	openGitStub,
 	sealedGit,
 	writeRepoHead,
 } from "./worktree.ts";
+
+/** The board-derived admin entry of an anchored card worktree (gitAnchor's pair): the
+ * GIT_DIR every anchored spawn here pins, so no path resolution follows the worktree's
+ * turn-writable .git pointer. The anchor check itself runs in openGitStub; the derived
+ * path never re-reads the pointer. */
+function anchorAdmin(anchor: GitAnchor): string {
+	return path.resolve(
+		path.join(anchor.mainPath, ".git", "worktrees", anchor.worktreeName),
+	);
+}
 
 export type MainOp = "merge" | "cherry-pick" | "revert" | "rebase";
 type OpAction = "--abort" | "--quit";
@@ -102,15 +113,21 @@ const STATE_CAP = 16 * 1024 * 1024;
 const gitError = (r: GitResult, what: string): string =>
 	r.stderr.trim() || `${what} exited ${r.code}`;
 
-/** Absolute real paths of gitdir entries (one rev-parse; plain reads, no driver runs). In a
- * linked worktree, per-worktree names resolve into its own admin dir. */
+/** Absolute real paths of gitdir entries (one rev-parse; plain reads, no driver run). In a
+ * linked worktree, per-worktree names resolve into its own admin dir. With `anchor`, the
+ * rev-parse pins GIT_DIR to the board-derived admin entry (the anchor check runs in the
+ * caller's openGitStub), so a planted .git pointer cannot redirect the resolution. */
 export async function gitPaths(
 	mainPath: string,
 	names: readonly string[],
+	anchor?: GitAnchor,
 ): Promise<string[] | { error: string }> {
 	const r = await git(
 		["rev-parse", ...names.flatMap((n) => ["--git-path", n])],
 		mainPath,
+		undefined,
+		undefined,
+		anchor === undefined ? undefined : { GIT_DIR: anchorAdmin(anchor) },
 	);
 	const lines = r.stdout.trim().split("\n");
 	if (r.code !== 0 || lines.length !== names.length)
@@ -128,13 +145,16 @@ function lstatOrNull(p: string) {
 	}
 }
 
-/** The operations in progress in `dir`'s own gitdir (a main checkout or a linked worktree). */
+/** The operations in progress in `dir`'s own gitdir (a main checkout or a linked worktree).
+ * With `anchor`, the state paths resolve inside the board-derived admin entry. */
 export async function operationStates(
 	dir: string,
+	anchor?: GitAnchor,
 ): Promise<{ op: MainOp; file: string; since: number }[] | { error: string }> {
 	const paths = await gitPaths(
 		dir,
 		OP_STATE.map(([name]) => name),
+		anchor,
 	);
 	if (!Array.isArray(paths)) return paths;
 	return OP_STATE.flatMap(([file, op], i) => {
@@ -425,9 +445,10 @@ async function sealedStep(
 	stub: { dir: string; run(args: string[]): Promise<GitResult> },
 	op: MainOp,
 	action: OpAction,
+	anchor?: GitAnchor,
 ): Promise<string | null> {
 	const names = op === "rebase" ? REBASE_STATE : BRANCH_STATE;
-	const paths = await gitPaths(mainPath, names);
+	const paths = await gitPaths(mainPath, names, anchor);
 	if (!Array.isArray(paths)) return paths.error;
 	const present = names.flatMap((name, i) =>
 		lstatOrNull(paths[i] as string) !== null
@@ -456,12 +477,13 @@ async function sealedStep(
 async function abortRebase(
 	mainPath: string,
 	stub: Parameters<typeof abortRealRebase>[0],
+	anchor?: GitAnchor,
 ): Promise<string | null> {
-	const paths = await gitPaths(mainPath, [
-		"rebase-merge",
-		"rebase-apply",
-		"HEAD",
-	]);
+	const paths = await gitPaths(
+		mainPath,
+		["rebase-merge", "rebase-apply", "HEAD"],
+		anchor,
+	);
 	if (!Array.isArray(paths)) return paths.error;
 	const [merge = "", apply = "", head = ""] = paths;
 	const dirs = [merge, apply].filter((d) => lstatOrNull(d) !== null);
@@ -494,30 +516,38 @@ export function abortOperation(
 /** git's own `--quit` of the operation, sealed (sealedStep): the state goes, while HEAD, the
  * index and the working tree stay as they are. Same result contract as abortOperation. The
  * stub has no live refs: a quit writes none, and a planted `rebase-merge/refs-to-delete`
- * would make git delete each named ref through them (OTTR-1479 security review). */
-export function quitOperation(dir: string, op: MainOp): Promise<string | null> {
-	return sealedOperation(dir, op, "--quit");
+ * would make git delete each named ref through them (OTTR-1479 security review). Writer
+ * on a card worktree (settleStaleOps): the step removes the operation's state files, so
+ * `anchor` derives the admin entry they resolve in and a turn-chosen git dir is refused
+ * (openGitStub's anchor check) before any removal runs. */
+export function quitOperation(
+	dir: string,
+	op: MainOp,
+	anchor?: GitAnchor,
+): Promise<string | null> {
+	return sealedOperation(dir, op, "--quit", anchor);
 }
 
 async function sealedOperation(
 	mainPath: string,
 	op: MainOp,
 	action: OpAction,
+	anchor?: GitAnchor,
 ): Promise<string | null> {
 	try {
-		const stub = await openGitStub(mainPath, action === "--abort");
+		const stub = await openGitStub(mainPath, action === "--abort", anchor);
 		if (!("run" in stub)) return gitError(stub, "git rev-parse");
 		try {
 			const err =
 				op === "rebase" && action === "--abort"
-					? await abortRebase(mainPath, stub)
-					: await sealedStep(mainPath, stub, op, action);
+					? await abortRebase(mainPath, stub, anchor)
+					: await sealedStep(mainPath, stub, op, action, anchor);
 			if (err !== null) return err;
 		} finally {
 			stub.close();
 		}
 		const names = OP_STATE.filter(([, o]) => o === op).map(([n]) => n);
-		const paths = await gitPaths(mainPath, names);
+		const paths = await gitPaths(mainPath, names, anchor);
 		if (!Array.isArray(paths)) return paths.error;
 		const left = names.filter(
 			(_, i) => lstatOrNull(paths[i] as string) !== null,

@@ -11,6 +11,7 @@ import {
 	readdirSync,
 	readlinkSync,
 	readSync,
+	realpathSync,
 	renameSync,
 	rmdirSync,
 	rmSync,
@@ -375,6 +376,67 @@ export function readRegularNoFollow(path: string, maxBytes: number): Buffer {
 		return readBoundedSync(fd, path, maxBytes);
 	} finally {
 		closeSync(fd);
+	}
+}
+
+/** The cap for a one-line git pointer file (.git, the admin entry's gitdir and commondir).
+ * Any realistic path fits far below it; a planted oversized file fails the check closed. */
+const POINTER_CAP = 4096;
+
+/**
+ * Whether `file` is a regular file (not a link) holding exactly `expected`, the way git
+ * reads a one-line pointer file: only the trailing CR and LF are stripped and every
+ * other byte counts. Byte equality with a string the board derived itself leaves nothing
+ * to interpret. Every earlier version interpreted the value and was bypassed: a trimmed
+ * read (a leading space is part of git's path), a whitespace-tolerant regex, a lexical
+ * `..` (git walks it through a link), and an absolute `commondir` that the board
+ * resolved in its own process context (`/proc/self/cwd` names another directory for
+ * git). Reproduced with git 2.47.3 and a decoy repository's hook each time. The read
+ * opens with O_NOFOLLOW and a size cap, so a planted symlink or oversized file cannot
+ * redirect or flood it.
+ */
+export function pointerIs(file: string, expected: string): boolean {
+	try {
+		const raw = readRegularNoFollow(file, POINTER_CAP);
+		let end = raw.length;
+		while (end > 0 && (raw[end - 1] === 0x0a || raw[end - 1] === 0x0d)) end--;
+		return raw.subarray(0, end).equals(Buffer.from(expected));
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Why a git worktree's admin entry (`<common>/worktrees/<name>`) cannot be trusted, or
+ * null. The entry sits in a directory the turn uid owns, and git takes the repository's
+ * config, hooks and remote URLs from the `commondir` file inside it. The safe.directory
+ * pins trust this worktree (OTTR-1404), so a `commondir` that names another directory
+ * would run that directory's hooks and config as the server uid. The entry must be a
+ * real directory whose physical path is `<real common dir>/worktrees/<name>` (no link
+ * on the way), its `commondir` a regular file holding exactly `../..` (the only value
+ * git writes; from that entry it is the real common dir by construction), and no
+ * per-worktree config may exist. Checked before any git call reads the worktree: the
+ * board's own status reads follow `commondir` too.
+ */
+export function adminEntryProblem(
+	adminDir: string,
+	commonDir: string,
+): string | null {
+	try {
+		const realCommon = realpathSync(commonDir);
+		if (!lstatSync(adminDir).isDirectory()) return "it is not a directory";
+		if (
+			realpathSync(adminDir) !==
+			join(realCommon, "worktrees", basename(adminDir))
+		)
+			return "it is not the entry the board's repository holds under worktrees";
+		if (!pointerIs(join(adminDir, "commondir"), "../.."))
+			return "its commondir is not a regular file that holds exactly ../..";
+		if (existsSync(join(adminDir, "config.worktree")))
+			return "it carries a per-worktree config";
+		return null;
+	} catch (e) {
+		return `it cannot be read (${(e as Error).message})`;
 	}
 }
 

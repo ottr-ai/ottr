@@ -387,7 +387,9 @@ import {
 	commitMeta,
 	commitSubjects,
 	ensureGitExclude,
+	type GitAnchor,
 	git,
+	gitAnchor,
 	PUSH_LANDED_BEFORE_ATTEMPT,
 	parseKeptChoices,
 	planKeptFinish,
@@ -1434,8 +1436,14 @@ export interface TurnOps {
 	 * vmTokens (`gateGlobal: () => global`). Absent (test fakes, until wired): every hook
 	 * skips and nothing touches the slot. */
 	gateGlobal?: () => GlobalStore | null;
-	/** OTTR-532: resets the server worktree to the head a microVM pushed (src/gitHttp.ts). */
-	syncWorktreeTo?: (worktree: string, sha: string) => Promise<void>;
+	/** OTTR-532: resets the server worktree to the head a microVM pushed (src/gitHttp.ts).
+	 * The anchor carries the board's project path and worktree name: the reset writes the
+	 * worktree's admin entry, so a turn-chosen git dir is refused. */
+	syncWorktreeTo?: (
+		worktree: string,
+		sha: string,
+		anchor: GitAnchor,
+	) => Promise<void>;
 	/** OTTR-454: asks a worker for the runs its restart detached; absent (tests, local spawn) keeps the re-bind off. */
 	detachedRuns?: (url: string, token: string) => Promise<DetachedRun[]>;
 	/** OTTR-454: kills a detached run on its worker (/detach/kill). */
@@ -5659,7 +5667,9 @@ export function createTurnLoop(
 
 			await captureMergeDiff(store, id, kind, wt, header, idn.interview, log);
 			const opBlock =
-				kind === "merge" ? await staleOpsAtMergeStart(wt, log) : "";
+				kind === "merge"
+					? await staleOpsAtMergeStart(wt, gitAnchor(e.path, wt), log)
+					: "";
 			const input = await buildTurnInput(
 				store,
 				id,
@@ -7345,8 +7355,14 @@ export function createTurnLoop(
 			// OTTR-1576: the checkout runs sealed (checkoutWorktreeDetached) — the review
 			// worktree's git parts are turn-owned, so the plain git() call would read
 			// planted filters/hooks/config and append a reflog through a turn-owned
-			// logs/HEAD as the board's uid.
-			const co = await checkoutWorktreeDetached(wt, task.deltaReviewHead);
+			// logs/HEAD as the board's uid. The anchor derives the admin entry from the
+			// project path and the card worktree name: a turn-planted .git pointer (for
+			// example at the main checkout's git dir) is refused before any write.
+			const co = await checkoutWorktreeDetached(
+				wt,
+				task.deltaReviewHead,
+				gitAnchor(e.path, wt),
+			);
 			if (co.code !== 0)
 				throw new Error(
 					`delta review checkout of ${task.deltaReviewHead.slice(0, 7)} failed: ${co.stderr.trim()}`,
@@ -7750,11 +7766,12 @@ export function createTurnLoop(
 	 * on a clean tree, logs each quit, and returns the facts block for every state left. */
 	async function staleOpsAtMergeStart(
 		wt: string,
+		anchor: GitAnchor,
 		log: (line: string) => void | Promise<void>,
 	): Promise<string> {
 		if (ops.settleStaleOps === undefined) return "";
 		const r = await ops
-			.settleStaleOps(wt)
+			.settleStaleOps(wt, anchor)
 			.catch((err: unknown) => ({ error: errmsg(err) }));
 		if ("error" in r) {
 			await log(`! worktree git state check failed: ${r.error}`);
@@ -9493,7 +9510,13 @@ export function createTurnLoop(
 			const syncTo = ops.syncWorktreeTo;
 			const current = await ops.targetSha(st.loc.wt, "HEAD").catch(() => null);
 			if (current !== tip)
-				await syncTo(st.loc.wt, tip).catch(
+				await syncTo(
+					st.loc.wt,
+					tip,
+					// The sync writes the worktree's admin entry and the repository's objects;
+					// the anchor derives them from the board's own state (src/gitHttp.ts).
+					gitAnchor(st.e.path, st.loc.wt),
+				).catch(
 					async (err: unknown) =>
 						await st.log(
 							`! microVM: syncing the worktree to ${tip} failed: ${errmsg(err)}`,

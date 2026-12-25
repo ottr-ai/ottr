@@ -21,7 +21,7 @@ import {
 } from "./gitHttp.ts";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { type VmGrant, VmTokens } from "./vmTokens.ts";
-import { gitExe } from "./worktree.ts";
+import { type GitAnchor, gitAnchor, gitExe } from "./worktree.ts";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -997,12 +997,63 @@ describe("packSupplyRefusal", () => {
 });
 
 describe("syncWorktreeTo", () => {
+	/** One real anchored fixture: a main repo with one commit and a linked card worktree
+	 * beside it, like the board owns them. The anchor is the pair syncWorktreeTo checks
+	 * the worktree's pointer chain against before it writes anything. */
+	async function makeSyncFixture(): Promise<{
+		m: string;
+		wt: string;
+		anchor: GitAnchor;
+	}> {
+		const root = dir();
+		const m = join(root, "m");
+		const wt = join(root, "wt");
+		mkdirSync(m);
+		await must(m, "init", "-q", "-b", "main");
+		writeFileSync(join(m, "a.txt"), "a\n");
+		await must(m, "add", ".");
+		await must(m, "commit", "-q", "-m", "first");
+		await must(m, "worktree", "add", "-q", wt, "-b", "card");
+		return { m, wt, anchor: gitAnchor(m, wt) };
+	}
+
 	test("refuses a value that is not a sha before running git", async () => {
-		await expect(syncWorktreeTo(dir(), "HEAD~1")).rejects.toThrow(
+		const { wt, anchor } = await makeSyncFixture();
+		await expect(syncWorktreeTo(wt, "HEAD~1", anchor)).rejects.toThrow(
 			"not a commit sha",
 		);
 		await expect(
-			syncWorktreeTo(dir(), `${"a".repeat(40)} --x`),
+			syncWorktreeTo(wt, `${"a".repeat(40)} --x`, anchor),
 		).rejects.toThrow("not a commit sha");
+	});
+
+	test("a planted .git pointer at the main checkout is refused and the main checkout keeps its bytes", async () => {
+		const { m, wt, anchor } = await makeSyncFixture();
+		const tip = await must(m, "rev-parse", "HEAD");
+		writeFileSync(join(wt, ".git"), `gitdir: ${join(m, ".git")}\n`);
+		const headBefore = readFileSync(join(m, ".git", "HEAD"));
+		const indexBefore = readFileSync(join(m, ".git", "index"));
+		await expect(syncWorktreeTo(wt, tip, anchor)).rejects.toThrow(
+			"git pointer chain is unsafe",
+		);
+		expect(readFileSync(join(m, ".git", "HEAD")).equals(headBefore)).toBe(true);
+		expect(readFileSync(join(m, ".git", "index")).equals(indexBefore)).toBe(
+			true,
+		);
+	});
+
+	test("a normal sync resets the worktree's files to the named sha", async () => {
+		const { m, wt, anchor } = await makeSyncFixture();
+		writeFileSync(join(m, "b.txt"), "b content\n");
+		await must(m, "add", "b.txt");
+		await must(m, "commit", "-q", "-m", "second");
+		const tip = await must(m, "rev-parse", "HEAD");
+		// In production the push moved the branch the worktree has checked out before the
+		// board resets. Mirror that, or the reset's tip index reads as staged work
+		// against card's old HEAD and status is not clean.
+		await must(m, "update-ref", "refs/heads/card", tip);
+		await syncWorktreeTo(wt, tip, anchor);
+		expect(readFileSync(join(wt, "b.txt"), "utf8")).toBe("b content\n");
+		expect(await must(wt, "status", "--porcelain")).toBe("");
 	});
 });

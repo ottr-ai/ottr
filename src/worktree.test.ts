@@ -21,7 +21,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, sep } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 import { GIT_AUTH_ENV_RE, gitAuthEnv } from "./gitHosts.ts";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { platform } from "./platform/index.ts";
@@ -35,11 +35,14 @@ import {
 	protectMainCheckout,
 } from "./turnUid.ts";
 import {
+	anchoredGitDirs,
 	archReviewDelta,
 	branchMergedOrGone,
 	branchUnpushed,
 	changedFiles,
 	checkedOutBranch,
+	checkoutFresh,
+	checkoutWorktreeDetached,
 	checkPinnedRemote,
 	commitFileOnBranch,
 	commitMeta,
@@ -56,7 +59,9 @@ import {
 	fetchOriginBranch,
 	fetchPrHead,
 	GIT_AUTH_ENV_NAME,
+	type GitAnchor,
 	git,
+	gitAnchor,
 	gitEnv,
 	gitExe,
 	githubRepoName,
@@ -10681,5 +10686,188 @@ describe("reflog guard (OTTR-1571)", () => {
 		expect(git("commit", "-m", "h", "--no-gpg-sign")).not.toBe("");
 		git("checkout", "-q", "-b", "ott/c2");
 		expect(git("rev-parse", "--abbrev-ref", "HEAD").trim()).toBe("ott/c2");
+	}, 60_000);
+});
+
+// OTTR-1586: the sealed writers derive the worktree's git admin entry from the board's own
+// state (gitAnchor) and refuse any pointer chain a turn planted: the .git pointer file, the
+// admin entry's commondir and its gitdir back-pointer must hold exactly the bytes git
+// writes, and the derived entry is used without re-reading the pointer.
+describe("anchored sealed writers (OTTR-1586)", () => {
+	/** One main repo (two commits) and its linked card worktree at the first commit. */
+	async function anchored(): Promise<{
+		main: string;
+		wt: string;
+		admin: string;
+		base: string;
+		late: string;
+		anchor: GitAnchor;
+	}> {
+		const main = repo();
+		await must(main, "init", "-q", "-b", "main");
+		writeFileSync(join(main, "a.txt"), "one\n");
+		await must(main, "add", ".");
+		await must(main, "commit", "-q", "-m", "one");
+		const base = await must(main, "rev-parse", "HEAD");
+		writeFileSync(join(main, "a.txt"), "two\n");
+		await must(main, "commit", "-q", "-a", "-m", "two");
+		const late = await must(main, "rev-parse", "HEAD");
+		const wt = mkdtempSync(join(tmpdir(), "ott-1586-"));
+		repos.push(wt);
+		await must(main, "worktree", "add", "-q", wt, "-b", "card", base);
+		const admin = join(main, ".git", "worktrees", basename(wt));
+		return {
+			main,
+			wt,
+			admin,
+			base,
+			late,
+			anchor: gitAnchor(main, wt),
+		};
+	}
+
+	test("refuses a .git pointer at the main checkout's git dir; the main checkout keeps its bytes", async () => {
+		const { main, wt, late, anchor } = await anchored();
+		// The release-review attack: the turn points its worktree at the main checkout's
+		// git dir, so the board's checkout would move the main checkout as root.
+		writeFileSync(join(wt, ".git"), `gitdir: ${join(main, ".git")}\n`);
+		const mainHead = readFileSync(join(main, ".git", "HEAD"));
+		const mainIndex = readFileSync(join(main, ".git", "index"));
+
+		const r = await checkoutWorktreeDetached(wt, late, anchor);
+		expect(r.code).toBe(128);
+		expect(r.stderr).toContain("git pointer chain is unsafe");
+		// Nothing wrote to the main checkout: the refusal ran before the checkout.
+		expect(readFileSync(join(main, ".git", "HEAD")).equals(mainHead)).toBe(
+			true,
+		);
+		expect(readFileSync(join(main, ".git", "index")).equals(mainIndex)).toBe(
+			true,
+		);
+		// The worktree's own files are untouched too.
+		expect(readFileSync(join(wt, "a.txt"), "utf8")).toBe("one\n");
+	}, 60_000);
+
+	test("refuses a .git pointer at another card's admin entry", async () => {
+		const { main, wt, base, late, anchor } = await anchored();
+		const otherWt = join(main, "wt2");
+		await must(main, "worktree", "add", "-q", otherWt, "-b", "card2", base);
+		writeFileSync(
+			join(wt, ".git"),
+			`gitdir: ${join(main, ".git", "worktrees", "wt2")}\n`,
+		);
+		const otherHead = readFileSync(
+			join(main, ".git", "worktrees", "wt2", "HEAD"),
+		);
+
+		const r = await checkoutWorktreeDetached(wt, late, anchor);
+		expect(r.code).toBe(128);
+		expect(r.stderr).toContain("does not hold exactly");
+		// The other card's admin entry is untouched.
+		expect(
+			readFileSync(join(main, ".git", "worktrees", "wt2", "HEAD")).equals(
+				otherHead,
+			),
+		).toBe(true);
+	}, 60_000);
+
+	test("refuses a planted commondir in the admin entry", async () => {
+		const { wt, admin, late, anchor } = await anchored();
+		writeFileSync(join(admin, "commondir"), "../../elsewhere\n");
+
+		const r = await checkoutWorktreeDetached(wt, late, anchor);
+		expect(r.code).toBe(128);
+		expect(r.stderr).toContain("commondir");
+	}, 60_000);
+
+	test("refuses a .git that is a symlink", async () => {
+		const { main, wt, late, anchor } = await anchored();
+		rmSync(join(wt, ".git"));
+		symlinkSync(join(main, ".git"), join(wt, ".git"));
+
+		const r = await checkoutWorktreeDetached(wt, late, anchor);
+		expect(r.code).toBe(128);
+		expect(r.stderr).toContain("does not hold exactly");
+	}, 60_000);
+
+	test("refuses a planted gitdir back-pointer in the admin entry", async () => {
+		const { main, wt, admin, late, anchor } = await anchored();
+		// A real absolute path that names the repository's git dir, not this checkout.
+		writeFileSync(join(admin, "gitdir"), `${join(main, ".git")}\n`);
+
+		const r = await checkoutWorktreeDetached(wt, late, anchor);
+		expect(r.code).toBe(128);
+		expect(r.stderr).toContain("does not hold exactly");
+	}, 60_000);
+
+	test("a normal delta start checks the worktree out detached and leaves the main checkout alone", async () => {
+		const { main, wt, admin, late, anchor } = await anchored();
+		const mainHead = readFileSync(join(main, ".git", "HEAD"));
+
+		const r = await checkoutWorktreeDetached(wt, late, anchor);
+		expect(r.code).toBe(0);
+		// The worktree sits detached at the late commit with its files and a clean index.
+		expect(await must(wt, "rev-parse", "HEAD")).toBe(late);
+		expect(readFileSync(join(wt, "a.txt"), "utf8")).toBe("two\n");
+		expect(await must(wt, "status", "--porcelain")).toBe("");
+		// The admin entry's HEAD holds the sha; the main checkout keeps its branch.
+		expect(readFileSync(join(admin, "HEAD"), "utf8")).toBe(`${late}\n`);
+		expect(readFileSync(join(main, ".git", "HEAD")).equals(mainHead)).toBe(
+			true,
+		);
+	}, 60_000);
+
+	test("checkoutFresh refuses a planted pointer and resets through the board's own admin entry", async () => {
+		const { main, wt, admin, anchor } = await anchored();
+		// Planted: the reset must refuse before it writes anything.
+		writeFileSync(join(wt, ".git"), `gitdir: ${join(main, ".git")}\n`);
+		const mainIndex = readFileSync(join(main, ".git", "index"));
+		await expect(checkoutFresh(wt, anchor)).rejects.toThrow(
+			"git pointer chain is unsafe",
+		);
+		expect(readFileSync(join(main, ".git", "index")).equals(mainIndex)).toBe(
+			true,
+		);
+		// Board's own entry: the reset lands the branch's files in the worktree.
+		writeFileSync(join(wt, ".git"), `gitdir: ${admin}\n`);
+		writeFileSync(join(main, "b.txt"), "b\n");
+		await must(main, "add", ".");
+		await must(main, "commit", "-q", "-m", "three");
+		// The worktree resets to its own branch: move card to the new tip first.
+		await must(main, "update-ref", "refs/heads/card", "main");
+		await checkoutFresh(wt, anchor);
+		expect(readFileSync(join(wt, "b.txt"), "utf8")).toBe("b\n");
+		expect(await must(wt, "status", "--porcelain")).toBe("");
+	}, 60_000);
+
+	test("the pointer check accepts exactly the bytes git wrote and refuses any corruption (property)", async () => {
+		const { wt, admin, anchor } = await anchored();
+		const exact = `gitdir: ${admin}`;
+		// The bytes git writes: the pointer value plus the trailing newline.
+		writeFileSync(join(wt, ".git"), `${exact}\n`);
+		const ok = await anchoredGitDirs(wt, anchor);
+		expect("admin" in ok).toBe(true);
+		if (!("admin" in ok)) throw new Error(`unexpected refusal: ${ok.stderr}`);
+		expect(ok.admin).toBe(admin);
+		expect(ok.common).toBe(join(admin, "..", ".."));
+		// Property: any one-byte-or-more corruption of the pointer value, inserted at any
+		// position inside it, fails the check. (A trailing CR/LF is git's own format, so
+		// the corruption never rides the stripped tail.)
+		await fc.assert(
+			fc.asyncProperty(
+				fc.nat(exact.length - 1),
+				fc
+					.string({ minLength: 1, maxLength: 12 })
+					.filter((s) => !s.includes("\n") && !s.includes("\r")),
+				async (pos, junk) => {
+					writeFileSync(
+						join(wt, ".git"),
+						`${exact.slice(0, pos)}${junk}${exact.slice(pos)}\n`,
+					);
+					const r = await anchoredGitDirs(wt, anchor);
+					return !("admin" in r);
+				},
+			),
+		);
 	}, 60_000);
 });

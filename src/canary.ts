@@ -20,7 +20,13 @@ import type {
 	CanaryView,
 	RunResult,
 } from "./types.ts";
-import { checkoutFresh, git, gitSecrets, redact } from "./worktree.ts";
+import {
+	checkoutFresh,
+	git,
+	gitAnchor,
+	gitSecrets,
+	redact,
+} from "./worktree.ts";
 
 /** At most this many canary turns run at the same time. */
 const CONCURRENCY = 4;
@@ -144,7 +150,7 @@ async function canaryTurn(
 					add.stderr.trim() || `git worktree add exited ${add.code}`,
 				);
 			added = true;
-			await checkoutFresh(wt);
+			await checkoutFresh(wt, gitAnchor(project.path, wt));
 			dir = await mkdtemp(join(tmpdir(), "ottr-canary-"));
 		} catch (err) {
 			return result("prepare", errmsg(err));

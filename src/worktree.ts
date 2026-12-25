@@ -25,9 +25,11 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { childDatabaseEnv, stripServerChildEnv } from "./childEnv.ts";
 import {
+	adminEntryProblem,
 	appendLineBelow,
 	copyBelow,
 	moveBelow,
+	pointerIs,
 	readBelow,
 	readRegular,
 	removeBelow,
@@ -660,6 +662,84 @@ export interface GitStub {
 	close(): void;
 }
 
+/** The board-derived git admin entry of a linked card worktree: built from the project's
+ * main checkout and the card worktree name, two values the board owns. A worktree's .git
+ * pointer file, its admin entry and its commondir file are turn-writable (R5-1), so a
+ * sealed git call that WRITES in the worktree's git parts derives this pair, checks the
+ * pointer chain against it, and refuses anything else. */
+export interface GitAnchor {
+	/** The project's main checkout (board-owned; its .git is the repository's common dir). */
+	mainPath: string;
+	/** The card worktree's admin-entry name (the worktree dir's basename). */
+	worktreeName: string;
+}
+
+/** Builds the anchor for a card worktree path the board itself chose. */
+export function gitAnchor(mainPath: string, worktreePath: string): GitAnchor {
+	return { mainPath, worktreeName: path.basename(worktreePath) };
+}
+
+/** The failed pointer check as a GitResult, with the refusal named. */
+function anchorRefusal(why: string): GitResult {
+	return {
+		code: 128,
+		stdout: "",
+		stderr: `the worktree's git pointer chain is unsafe: ${why}; refused`,
+	};
+}
+
+/** Absolute-path spellings of `p` (git's Windows build writes forward slashes), like the
+ * release publication check. */
+function pathSpellings(p: string): string[] {
+	return process.platform === "win32" ? [p, p.replaceAll("\\", "/")] : [p];
+}
+
+/**
+ * Checks a linked worktree's pointer chain against the board-derived admin entry and
+ * returns the dirs the sealed stub must use: `admin` (the entry itself) and `common`
+ * (the repository's shared gitdir). Every file the check reads must hold exactly the
+ * bytes the board's own git wrote, read without following a symlink and capped
+ * (pointerIs, adminEntryProblem in src/confine.ts):
+ *
+ * - `<worktree>/.git` holds `gitdir: <main>/.git/worktrees/<name>` — a pointer at the
+ *   main checkout's git dir, another card's entry, or a symlink is refused here;
+ * - the entry is the real admin entry of `main`'s repository, its `commondir` holds
+ *   exactly `../..`, and it carries no per-worktree config;
+ * - the entry's `gitdir` back-pointer holds the worktree's `.git` path (a plain path,
+ *   no `gitdir: ` prefix — git's format, probed 2026-12-25).
+ *
+ * Nothing after this check re-reads the pointer: the caller uses only the returned
+ * paths, and every git spawn it starts pins GIT_DIR to the derived admin entry, so no
+ * later git call follows the pointer either (no check/use race).
+ */
+export async function anchoredGitDirs(
+	worktreePath: string,
+	anchor: GitAnchor,
+): Promise<{ admin: string; common: string } | GitResult> {
+	const admin = path.resolve(
+		path.join(anchor.mainPath, ".git", "worktrees", anchor.worktreeName),
+	);
+	const common = path.join(anchor.mainPath, ".git");
+	if (
+		!pathSpellings(admin).some((p) =>
+			pointerIs(path.join(worktreePath, ".git"), `gitdir: ${p}`),
+		)
+	)
+		return anchorRefusal(
+			`the .git file does not hold exactly "gitdir: ${admin}"`,
+		);
+	const problem = adminEntryProblem(admin, common);
+	if (problem !== null) return anchorRefusal(`the admin entry: ${problem}`);
+	const back = path.resolve(path.join(worktreePath, ".git"));
+	if (
+		!pathSpellings(back).some((p) => pointerIs(path.join(admin, "gitdir"), p))
+	)
+		return anchorRefusal(
+			`the admin entry's gitdir file does not hold exactly "${back}"`,
+		);
+	return { admin, common };
+}
+
 /** The stub's trust check: validates the object format and resolves the stub HEAD form.
  * Returns the failed GitResult instead of the inputs when the repo cannot be trusted. */
 interface StubInputs {
@@ -673,6 +753,7 @@ async function stubInputs(
 	worktreePath: string,
 	liveRefs: boolean,
 	info: GitResult,
+	dirEnv: Record<string, string> | undefined,
 ): Promise<StubInputs | GitResult> {
 	const [gitDir = "", common = "", format = "", head = ""] =
 		info.stdout.split("\n");
@@ -694,7 +775,13 @@ async function stubInputs(
 	// is neither a sha nor a real symbolic ref fails closed.
 	let stubHead = `${head}\n`;
 	if (!/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(head)) {
-		const unborn = await git(["symbolic-ref", "HEAD"], worktreePath);
+		const unborn = await git(
+			["symbolic-ref", "HEAD"],
+			worktreePath,
+			undefined,
+			undefined,
+			dirEnv,
+		);
 		const name = unborn.stdout.trim();
 		if (unborn.code !== 0 || !/^refs\/\S+$/.test(name))
 			return {
@@ -708,7 +795,13 @@ async function stubInputs(
 		// check reads `symbolic-ref --short HEAD`, and a detached stub HEAD would fail it
 		// for every caller. A really detached HEAD stays a sha here, and that check fails
 		// on it exactly as plain git does.
-		const sym = await git(["symbolic-ref", "HEAD"], worktreePath);
+		const sym = await git(
+			["symbolic-ref", "HEAD"],
+			worktreePath,
+			undefined,
+			undefined,
+			dirEnv,
+		);
 		const name = sym.stdout.trim();
 		if (sym.code === 0 && /^refs\/\S+$/.test(name)) stubHead = `ref: ${name}\n`;
 	}
@@ -721,6 +814,7 @@ async function stubInputs(
 async function copyPromisorConfig(
 	stubConfig: string,
 	worktreePath: string,
+	dirEnv: Record<string, string> | undefined,
 ): Promise<GitResult | null> {
 	const pc = await git(
 		[
@@ -730,6 +824,9 @@ async function copyPromisorConfig(
 			"^(extensions\\.partialclone|remote\\..*\\.(url|promisor|partialclonefilter))$",
 		],
 		worktreePath,
+		undefined,
+		undefined,
+		dirEnv,
 	);
 	const entries = pc.stdout
 		.split("\0")
@@ -766,7 +863,19 @@ async function copyPromisorConfig(
 export async function openGitStub(
 	worktreePath: string,
 	liveRefs: boolean,
+	anchor?: GitAnchor,
 ): Promise<GitStub | GitResult> {
+	// The anchor check runs first and alone: when it passes, GIT_DIR pins every git read
+	// below to the derived admin entry, so no git call re-follows the turn-writable .git
+	// pointer (no check/use race), and the stub's index, objects and refs paths are the
+	// derived pair, never the rev-parse answer.
+	let derived: { admin: string; common: string } | null = null;
+	if (anchor !== undefined) {
+		const checked = await anchoredGitDirs(worktreePath, anchor);
+		if (!("admin" in checked)) return checked;
+		derived = checked;
+	}
+	const dirEnv = derived === null ? undefined : { GIT_DIR: derived.admin };
 	const info = await git(
 		[
 			"rev-parse",
@@ -777,13 +886,23 @@ export async function openGitStub(
 			"HEAD",
 		],
 		worktreePath,
+		undefined,
+		undefined,
+		dirEnv,
 	);
-	const inputs = await stubInputs(worktreePath, liveRefs, info);
+	const inputs = await stubInputs(worktreePath, liveRefs, info, dirEnv);
 	if (!("stubHead" in inputs)) return inputs;
-	const { gitDir, common, format, stubHead } = inputs;
+	const { format, stubHead } = inputs;
+	// With an anchor the derived pair replaces rev-parse's answers: the pointer was
+	// verified once above and is never consumed again.
+	const gitDir = derived !== null ? derived.admin : inputs.gitDir;
+	const common = derived !== null ? derived.common : inputs.common;
 	const probed = await git(
 		["config", "-z", "--get-regexp", PROBED_CORE],
 		worktreePath,
+		undefined,
+		undefined,
+		dirEnv,
 	);
 	const keep = probed.stdout
 		.split("\0")
@@ -824,6 +943,7 @@ export async function openGitStub(
 		const pc = await copyPromisorConfig(
 			path.join(stub, "config"),
 			worktreePath,
+			dirEnv,
 		);
 		if (pc !== null) return pc;
 		const pins: readonly string[] = [
@@ -873,8 +993,9 @@ export async function openGitStub(
 export async function sealedGit(
 	args: string[],
 	worktreePath: string,
+	anchor?: GitAnchor,
 ): Promise<GitResult> {
-	const s = await openGitStub(worktreePath, false);
+	const s = await openGitStub(worktreePath, false, anchor);
 	if (!("run" in s)) return s;
 	try {
 		return await s.run(args);
@@ -1711,14 +1832,20 @@ async function addWorktree(o: {
 	return true;
 }
 
-/** The checkout `worktree add` would run, minus planted smudge drivers (sealedGit). */
-export async function checkoutFresh(worktreePath: string): Promise<void> {
+/** The checkout `worktree add` would run, minus planted smudge drivers (sealedGit).
+ * Writer: the reset writes the admin entry's index and the repository's objects, so
+ * `anchor` derives them; a turn-chosen git dir is refused. */
+export async function checkoutFresh(
+	worktreePath: string,
+	anchor: GitAnchor,
+): Promise<void> {
 	// ponytail: a crash between add, the HEAD attach and this checkout leaves an empty
 	// (maybe detached) worktree that a retry reuses as is; check for the missing index on
 	// reuse if that ever bites.
 	const co = await sealedGit(
 		["reset", "--hard", "--no-recurse-submodules", "-q"],
 		worktreePath,
+		anchor,
 	);
 	if (co.code !== 0)
 		throw new Error(`git checkout of the worktree failed: ${co.stderr.trim()}`);
@@ -1731,13 +1858,17 @@ export async function checkoutFresh(worktreePath: string): Promise<void> {
  * admin entry's logs/HEAD (a turn-planted symlink there would take root's append). The
  * stub holds no refs, so `sha` must be a sha; the stub cannot move the real worktree
  * HEAD, so a successful checkout repoints it last (writeRepoHead, the rebaseTargetBranch
- * pattern). The returned GitResult is the failed trust check or checkout on failure, so
- * the caller's error text stays the caller's. */
+ * pattern). Writer: the checkout writes the admin entry's index, the repository's
+ * objects and the admin entry's HEAD, so `anchor` derives them from the board's own
+ * state and a turn-chosen git dir is refused before any write runs. The returned
+ * GitResult is the failed trust check or checkout on failure, so the caller's error
+ * text stays the caller's. */
 export async function checkoutWorktreeDetached(
 	worktreePath: string,
 	sha: string,
+	anchor: GitAnchor,
 ): Promise<GitResult> {
-	const s = await openGitStub(worktreePath, false);
+	const s = await openGitStub(worktreePath, false, anchor);
 	if (!("run" in s)) return s;
 	try {
 		const co = await s.run([
@@ -1950,7 +2081,11 @@ export async function createWorktree(o: {
 	await o.log(`worktree ${o.worktreePath} on ${o.branch}`);
 
 	try {
-		if (fresh) await checkoutFresh(o.worktreePath);
+		if (fresh)
+			await checkoutFresh(
+				o.worktreePath,
+				gitAnchor(o.mainPath, o.worktreePath),
+			);
 		const copied = await copyUntracked(o);
 		await excludeAndVerify(o, copied);
 	} catch (e) {
