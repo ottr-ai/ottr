@@ -46,6 +46,7 @@ import {
 	createWorktree,
 	deleteFailureText,
 	deleteRemoteBranch,
+	deleteServerRef,
 	describeVersion,
 	diffStat,
 	diffText,
@@ -69,6 +70,7 @@ import {
 	landFilesOnTarget,
 	mergeHoldLanded,
 	mergeHoldMismatch,
+	openGitStub,
 	originRemoteUrl,
 	parseKeptChoices,
 	parseNumstat,
@@ -7478,6 +7480,1320 @@ describe("server ref writes (OTTR-1553)", () => {
 		} finally {
 			rmSync(f.dir, { recursive: true, force: true });
 		}
+	}, 60_000);
+});
+
+// OTTR-1558 late-range delta gate: survivors and NoCoverage lines of the hardened ref
+// writers (commits 68f00a10..d7c30d00). Every test kills the named mutants through the
+// real exported API; a mutant no fixture can reach deterministically carries a
+// `// mutation reason:` line.
+describe("hardened ref writer refusals (OTTR-1558)", () => {
+	// Fixtures use their own spawn, never git() under test.
+	const run = (cwd: string, ...args: string[]): string => {
+		const r = Bun.spawnSync(["git", ...args], {
+			cwd,
+			env: fixtureGitEnv(),
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+		return r.stdout.toString().trim();
+	};
+	const id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+	/** A bare origin (main at its base commit) and a clone of it one local-only commit
+	 * ahead on main. */
+	const fixture = (mergeIt = false) => {
+		const dir = mkdtempSync(join(tmpdir(), "ottr-refmut-"));
+		const bare = join(dir, "origin.git");
+		run(dir, "init", "-q", "--bare", "-b", "main", bare);
+		const main = join(dir, "main");
+		run(dir, "clone", "-q", bare, main);
+		writeFileSync(join(main, "a.txt"), "a");
+		run(main, ...id, "add", ".");
+		run(main, ...id, "commit", "-qm", "base");
+		run(main, "push", "-q", "origin", "main");
+		writeFileSync(join(main, "local.txt"), "l");
+		run(main, ...id, "add", ".");
+		run(main, ...id, "commit", "-qm", "local work");
+		const wt = join(dir, "wt");
+		run(main, "worktree", "add", "-q", "-b", "ott/x", wt);
+		run(wt, ...id, "commit", "-q", "--allow-empty", "-m", "work");
+		if (mergeIt) run(main, "merge", "-q", "--ff-only", "ott/x");
+		return { dir, bare, main, wt };
+	};
+	const sha = (repo: string, ref: string): string =>
+		run(repo, "rev-parse", ref);
+	const gitdir = (main: string): string => join(main, ".git");
+	/** The turn's directory-alias plant: refs/remotes/origin -> ../heads. */
+	const plantOriginAlias = (main: string): void => {
+		rmSync(join(gitdir(main), "refs", "remotes", "origin"), {
+			recursive: true,
+			force: true,
+		});
+		symlinkSync("../heads", join(gitdir(main), "refs", "remotes", "origin"));
+	};
+	const quarDirs = (main: string): string[] =>
+		readdirSync(gitdir(main)).filter((n) => n.startsWith("ottr-quar-"));
+	// The hardened helpers walk /proc/self/fd (confine.ts's gate: Linux with procfs).
+	// The fallback tests pin the unguarded seam themselves and run everywhere.
+	const refGuardOn =
+		process.platform === "linux" && existsSync("/proc/self/fd");
+	/** Runs fn with the module's ref guard pinned, restoring the host value after. */
+	const withRefGuard = async (
+		guarded: boolean,
+		fn: () => Promise<void>,
+	): Promise<void> => {
+		setRefGuarded(guarded);
+		try {
+			await fn();
+		} finally {
+			setRefGuarded(refGuardOn);
+		}
+	};
+
+	// The unguarded seam (no /proc/self/fd: Windows, macOS) keeps the pre-OTTR-1553
+	// git behavior — the write, not a plant, defines these fixtures. A planted alias
+	// redirects those writes on purpose: the turn-uid plant class cannot exist on a
+	// host without the turn layout, and the tests document exactly what runs there.
+	test("the unguarded pinned fetch keeps the pre-1553 refspec and a staging-free layout", async () => {
+		const f = fixture();
+		try {
+			const o = sha(f.bare, "main");
+			await withRefGuard(false, async () => {
+				// kills: src/worktree.ts:1356 [ConditionalExpression] the fallback must run when the guard is off
+				// kills: src/worktree.ts:1359-1369 [StringLiteral] the old refspec destination
+				expect(await resolveTarget(f.main, true, f.bare)).toEqual({
+					target: "origin/main",
+					sha: o,
+					warning: null,
+				});
+			});
+			// The fallback wrote the tracking ref directly; no staging namespace exists.
+			expect(existsSync(join(gitdir(f.main), "refs", "ottr"))).toBe(false);
+			expect(
+				readFileSync(join(gitdir(f.main), "refs/remotes/origin/main"), "utf8"),
+			).toBe(`${o}\n`);
+			// kills: src/worktree.ts:1364 [StringLiteral] the fallback refspec must move the
+			// tracking ref: an emptied refspec fetch succeeds and writes no ref, so the stale
+			// value would survive the refresh
+			run(f.main, "push", "-q", "origin", "main");
+			const advanced = sha(f.main, "refs/heads/main");
+			await withRefGuard(false, async () => {
+				expect(await resolveTarget(f.main, true, f.bare)).toEqual({
+					target: "origin/main",
+					sha: advanced,
+					warning: null,
+				});
+			});
+			expect(
+				readFileSync(join(gitdir(f.main), "refs/remotes/origin/main"), "utf8"),
+			).toBe(`${advanced}\n`);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	// mutation reason: src/worktree.ts:2066 — REF_GUARD_DEFAULT evaluates at import on the
+	// host the suite runs on (Linux with procfs, where the expression is already true), so
+	// the platform-literal, the && and the whole-expression mutants are identical there;
+	// on other hosts the guarded branches never run, so no test observes the constant.
+	test("the unguarded pinned fetch reports the fetch failure and keeps the stale target", async () => {
+		const f = fixture();
+		try {
+			const stale = sha(f.main, "refs/remotes/origin/main");
+			run(f.bare, "update-ref", "-d", "refs/heads/main");
+			await withRefGuard(false, async () => {
+				const t = await resolveTarget(f.main, true, f.bare);
+				// kills: src/worktree.ts:1368 [ConditionalExpression] a failed fetch reports, never falls through
+				// kills: src/worktree.ts:1369 [StringLiteral] the failure names the pinned URL and the fetched ref
+				expect(
+					t.warning?.startsWith(`git fetch ${f.bare} refs/heads/main failed: `),
+				).toBe(true);
+				// kills: src/worktree.ts:1369 [MethodExpression] the embedded stderr is trimmed:
+				// git's fatal line ends with a newline and the mutant keeps it
+				expect(t.warning?.endsWith("\n")).toBe(false);
+				expect(t.sha).toBe(stale);
+			});
+			expect(existsSync(join(gitdir(f.main), "refs", "ottr"))).toBe(false);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("the unguarded recordLandedPush keeps the pre-1553 write and never derefs a planted symref", async () => {
+		const f = fixture();
+		try {
+			const local = sha(f.main, "refs/heads/main");
+			const o = sha(f.bare, "main");
+			// No upstream yet: the bookkeeping's branch -u must be the one to set it.
+			run(f.main, "config", "--unset", "branch.main.remote");
+			run(f.main, "config", "--unset", "branch.main.merge");
+			writeFileSync(
+				join(gitdir(f.main), "refs/remotes/origin/main"),
+				"ref: refs/heads/main\n",
+			);
+			await withRefGuard(false, async () => {
+				expect(await recordLandedPush(f.main, "main", o)).toBeNull();
+			});
+			// kills: src/worktree.ts:2668 [StringLiteral] --no-deref: a deref would have moved main through the symref
+			expect(sha(f.main, "refs/heads/main")).toBe(local);
+			// kills: src/worktree.ts:2668-2670 [TemplateLiteral] the tracking ref the write names
+			expect(
+				readFileSync(join(gitdir(f.main), "refs/remotes/origin/main"), "utf8"),
+			).toBe(`${o}\n`);
+			// kills: src/worktree.ts:2672 [StringLiteral] the upstream the bookkeeping sets
+			expect(run(f.main, "rev-parse", "--abbrev-ref", "main@{upstream}")).toBe(
+				"origin/main",
+			);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("the unguarded recordLandedPush writes through a planted alias (no turn-uid layout there)", async () => {
+		const f = fixture();
+		try {
+			const o = sha(f.bare, "main");
+			plantOriginAlias(f.main);
+			await withRefGuard(false, async () => {
+				expect(await recordLandedPush(f.main, "main", o)).toBeNull();
+			});
+			// kills: src/worktree.ts:2665 [ConditionalExpression] the guarded path would refuse
+			// the alias instead of following it; the pre-1553 fallback redirects the write
+			// into refs/heads/main, and the test documents exactly that.
+			expect(sha(f.main, "refs/heads/main")).toBe(o);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("the unguarded pushBranch keeps the pre-1553 tracking write and never derefs a planted symref", async () => {
+		const f = fixture();
+		try {
+			run(f.main, "switch", "-q", "-c", "ott/card");
+			run(f.main, "push", "-q", "origin", "ott/card");
+			const mainSha = sha(f.main, "refs/heads/main");
+			writeFileSync(
+				join(gitdir(f.main), "refs/remotes/origin/ott", "card"),
+				"ref: refs/heads/main\n",
+			);
+			writeFileSync(join(f.main, "fix.txt"), "f");
+			run(f.main, ...id, "add", ".");
+			run(f.main, ...id, "commit", "-qm", "the fix");
+			const tip = sha(f.main, "refs/heads/ott/card");
+			await withRefGuard(false, async () => {
+				expect((await pushBranch(f.main, "ott/card", f.bare)).status).toBe(
+					"pushed",
+				);
+			});
+			// kills: src/worktree.ts:3339-3345 [StringLiteral] --no-deref and the tracking ref the fallback writes
+			expect(sha(f.main, "refs/heads/main")).toBe(mainSha);
+			expect(sha(f.main, "refs/remotes/origin/ott/card")).toBe(tip);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("the unguarded pushBranch writes through a planted alias (no turn-uid layout there)", async () => {
+		const f = fixture();
+		try {
+			run(f.main, "switch", "-q", "-c", "ott/card");
+			writeFileSync(join(f.main, "fix.txt"), "f");
+			run(f.main, ...id, "add", ".");
+			run(f.main, ...id, "commit", "-qm", "the fix");
+			const tip = sha(f.main, "refs/heads/ott/card");
+			plantOriginAlias(f.main);
+			await withRefGuard(false, async () => {
+				expect(
+					(await pushBranch(f.main, "ott/card", f.bare, "contrib/head")).status,
+				).toBe("pushed");
+			});
+			// kills: src/worktree.ts:3330 [ConditionalExpression] the guarded path would refuse
+			// the alias instead of following it; the pre-1553 write lands in the mapped
+			// refs/heads/contrib/head — documented, the plant class cannot exist there.
+			expect(sha(f.main, "refs/heads/contrib/head")).toBe(tip);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("the unguarded deleteRemoteBranch keeps the pre-1553 tracking delete and never derefs a planted symref", async () => {
+		const f = fixture();
+		try {
+			run(f.main, "switch", "-q", "-c", "ott/card");
+			writeFileSync(join(f.main, "fix.txt"), "f");
+			run(f.main, ...id, "add", ".");
+			run(f.main, ...id, "commit", "-qm", "the fix");
+			run(f.main, "push", "-q", "origin", "ott/card");
+			const mainSha = sha(f.main, "refs/heads/main");
+			writeFileSync(
+				join(gitdir(f.main), "refs/remotes/origin/ott", "card"),
+				"ref: refs/heads/main\n",
+			);
+			await withRefGuard(false, async () => {
+				expect(await deleteRemoteBranch(f.main, "ott/card", f.bare)).toBeNull();
+			});
+			// kills: src/worktree.ts:3405-3407 [StringLiteral] --no-deref and -d: a deref would
+			// take main down, a dropped -d would leave the ref in place
+			expect(sha(f.main, "refs/heads/main")).toBe(mainSha);
+			expect(() =>
+				run(f.main, "rev-parse", "refs/remotes/origin/ott/card"),
+			).toThrow();
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("the unguarded deleteRemoteBranch deletes through a planted alias (no turn-uid layout there)", async () => {
+		const f = fixture();
+		try {
+			run(f.main, "switch", "-q", "-c", "ott/card");
+			writeFileSync(join(f.main, "fix.txt"), "f");
+			run(f.main, ...id, "add", ".");
+			run(f.main, ...id, "commit", "-qm", "the fix");
+			run(f.main, "push", "-q", "origin", "ott/card");
+			plantOriginAlias(f.main);
+			await withRefGuard(false, async () => {
+				expect(await deleteRemoteBranch(f.main, "ott/card", f.bare)).toBeNull();
+			});
+			// kills: src/worktree.ts:3404 [ConditionalExpression] the guarded delete must run
+			// when the guard is on; the pre-1553 delete follows the alias into refs/heads —
+			// documented, the plant class cannot exist there.
+			expect(() => run(f.main, "rev-parse", "refs/heads/ott/card")).toThrow();
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("the unguarded fetchOriginBranch reports a failed fetch as the redacted last line", async () => {
+		const f = fixture();
+		try {
+			run(f.bare, "update-ref", "-d", "refs/heads/main");
+			await withRefGuard(false, async () => {
+				const err = await fetchOriginBranch(f.main, "main", f.bare);
+				// kills: src/worktree.ts:3459-3464 [ConditionalExpression/StringLiteral] the
+				// failed fetch must report, never fall through to the staging read
+				expect(err).toContain("refs/heads/main");
+				expect(err).not.toContain("recorded no staging ref");
+			});
+			// mutation reason: src/worktree.ts:3461 — the trim() and filter(Boolean) of the
+			// last-line pick are redundant on every stderr: trim removes the trailing newline
+			// so split never yields a trailing empty element for pop, and filter drops only
+			// the empties trim already removed; dropping either leaves the same text.
+			// mutation reason: src/worktree.ts:3462 — the `git fetch exited ${r.code}` fallback
+			// fires only for a non-zero fetch exit with an empty stderr; git fetch writes every
+			// failure diagnostic to stderr, so the fallback text is never the return value.
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("the unguarded fetchPrHead fetches the PR head without the staging quarantine", async () => {
+		const f = fixture();
+		try {
+			// The PR head grows on its own branch, so a redirected fetch would be visible.
+			run(f.main, "switch", "-q", "-c", "prhead");
+			run(f.main, ...id, "commit", "-q", "--allow-empty", "-m", "pr work");
+			const head = sha(f.main, "HEAD");
+			run(f.main, "push", "-q", "origin", "HEAD:refs/pull/5/head");
+			mkdirSync(join(gitdir(f.main), "refs/ottr/pr"), { recursive: true });
+			writeFileSync(
+				join(gitdir(f.main), "refs/ottr/pr/5"),
+				"ref: refs/heads/main\n",
+			);
+			await withRefGuard(false, async () => {
+				expect(await fetchPrHead(f.main, 5, f.bare)).toBeNull();
+			});
+			// kills: src/worktree.ts:3519 [ConditionalExpression] the staging verify runs on
+			// guarded hosts only: the mutant quarantines the planted leaf and leaves an
+			// ottr-quar directory behind an unguarded fetch
+			expect(quarDirs(f.main)).toEqual([]);
+			// The fetch replaced the plant with the PR head.
+			expect(sha(f.main, "refs/ottr/pr/5")).toBe(head);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	describeWhen(refGuardOn)("guarded hosts", () => {
+		test("writeServerRef refuses a sha that is not 40 or 64 lowercase hex", async () => {
+			const f = fixture();
+			try {
+				const tip = sha(f.main, "refs/heads/main");
+				const badLen = `writing refs/remotes/origin/main: "${"a".repeat(
+					12,
+				)}…" is not a hex sha`;
+				// kills: src/worktree.ts:2095-2096 [StringLiteral/NumberLiteral] the sha check
+				// and its refusal text (the slice and the ellipsis included)
+				expect(
+					writeServerRef(f.main, "refs/remotes/origin/main", "not a sha"),
+				).toBe(
+					`writing refs/remotes/origin/main: "not a sha…" is not a hex sha`,
+				);
+				expect(
+					writeServerRef(f.main, "refs/remotes/origin/main", "a".repeat(39)),
+				).toBe(badLen);
+				expect(
+					writeServerRef(f.main, "refs/remotes/origin/main", "a".repeat(41)),
+				).toBe(badLen);
+				expect(
+					writeServerRef(f.main, "refs/remotes/origin/main", "A".repeat(40)),
+				).toBe(
+					`writing refs/remotes/origin/main: "AAAAAAAAAAAA…" is not a hex sha`,
+				);
+				const stray = `x${tip}`;
+				expect(writeServerRef(f.main, "refs/remotes/origin/main", stray)).toBe(
+					`writing refs/remotes/origin/main: "${stray.slice(0, 12)}…" is not a hex sha`,
+				);
+				// Both regex arms accept: a 40-hex and a 64-hex value write.
+				// kills: src/worktree.ts:2095 [StringLiteral] the {40} and {64} arms
+				expect(
+					writeServerRef(f.main, "refs/remotes/origin/main", tip),
+				).toBeNull();
+				expect(
+					writeServerRef(f.main, "refs/remotes/origin/sha256", "b".repeat(64)),
+				).toBeNull();
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("writeServerRef refuses a ref name that is not a full ref", async () => {
+			const f = fixture();
+			try {
+				const tip = sha(f.main, "refs/heads/main");
+				// kills: src/worktree.ts:2097-2098 [StringLiteral/ConditionalExpression] the
+				// full-name check and its refusal; the "." and ".." arms of refComponents
+				expect(writeServerRef(f.main, "HEAD", tip)).toBe(
+					`writing HEAD: not a full ref name`,
+				);
+				expect(writeServerRef(f.main, "refs//x", tip)).toBe(
+					`writing refs//x: not a full ref name`,
+				);
+				expect(writeServerRef(f.main, "refs/./x", tip)).toBe(
+					`writing refs/./x: not a full ref name`,
+				);
+				expect(writeServerRef(f.main, "refs/../x", tip)).toBe(
+					`writing refs/../x: not a full ref name`,
+				);
+				// A two-component ref is a full name: it writes and deletes cleanly.
+				// kills: src/worktree.ts:2062 [ConditionalExpression] parts.length < 2 accepts exactly two
+				expect(writeServerRef(f.main, "refs/x", tip)).toBeNull();
+				expect(deleteServerRef(f.main, "refs/x")).toBeNull();
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("writeServerRef refuses a non-directory planted in the chain", async () => {
+			const f = fixture();
+			try {
+				const tip = sha(f.main, "refs/heads/main");
+				writeFileSync(join(gitdir(f.main), "refs/remotes/origin", "x"), "f");
+				// kills: src/worktree.ts:2088-2089 [LogicalOperator] the ENOTDIR arm of the refused classification
+				expect(writeServerRef(f.main, "refs/remotes/origin/x/y", tip)).toBe(
+					`writing refs/remotes/origin/x/y: refusing a planted entry (ENOTDIR) at "x"`,
+				);
+				// mutation reason: src/worktree.ts:2045 — {absent: false} keeps the key, and
+				// every caller tests `"absent" in pinned` (key presence), never the value, so
+				// the flipped boolean is unobservable.
+				// mutation reason: src/worktree.ts:2046 (ELOOP arm) — on Linux the
+				// O_NOFOLLOW|O_DIRECTORY open of a planted symlink reports ENOTDIR, never
+				// ELOOP, and the walk plants nothing else that fails the open, so every mutant
+				// of the ELOOP operand (the false-side conditional, the !== flip and the
+				// emptied string literal) is unobserved.
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("writeServerRef refuses a leaf lock with git's wording and keeps the lock", async () => {
+			const f = fixture();
+			try {
+				const tip = sha(f.main, "refs/heads/main");
+				writeFileSync(
+					join(gitdir(f.main), "refs/remotes/origin/main.lock"),
+					"",
+				);
+				// kills: src/worktree.ts:2131-2137 [ConditionalExpression/StringLiteral] the EEXIST
+				// refusal names the ref and the leaf, and never rethrows EEXIST
+				expect(writeServerRef(f.main, "refs/remotes/origin/main", tip)).toBe(
+					`cannot lock ref 'refs/remotes/origin/main': "main.lock" exists`,
+				);
+				// The refusal is the error: the pre-existing lock is not the write's to remove.
+				expect(
+					existsSync(join(gitdir(f.main), "refs/remotes/origin/main.lock")),
+				).toBe(true);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		// mutation reason: src/worktree.ts:2111 and :2112 — the ternary's true arm fires only
+		// when the re-open after a successful mkdirSync returns absent again, a TOCTOU no
+		// single-threaded process can produce; on every reachable input the condition is
+		// false (the refused arm) and both mutants change only the unreachable text.
+		test("writeServerRef builds missing chain directories 0755 and closes every fd", () => {
+			const f = fixture();
+			try {
+				const tip = sha(f.main, "refs/heads/main");
+				// kills: src/worktree.ts:2046:7 [ConditionalExpression] ENOENT must take the
+				// absent-create path, not the refused path: the write through a missing chain
+				// component succeeds
+				// kills: src/worktree.ts:2106 [ObjectLiteral] the created directory carries
+				// mode 0755: with the umask cleared, the default mode lands 0777, the
+				// source's 0o755 lands 0755
+				// kills: src/worktree.ts:2115 [CallExpression] the walk pushes every pin fd
+				// kills: src/worktree.ts:2142/2143 [BlockStatement/CallExpression] the lock fd
+				// closes after the write
+				// kills: src/worktree.ts:2165/2166 [BlockStatement/CallExpression] the walk's
+				// pin fds close on the success exit
+				const before = readdirSync("/proc/self/fd").length;
+				const old = process.umask(0o000);
+				try {
+					expect(
+						writeServerRef(f.main, "refs/remotes/origin/deeper/leaf", tip),
+					).toBeNull();
+				} finally {
+					process.umask(old);
+				}
+				expect(
+					statSync(join(gitdir(f.main), "refs", "remotes", "origin", "deeper"))
+						.mode & 0o777,
+				).toBe(0o755);
+				expect(readdirSync("/proc/self/fd").length).toBe(before);
+				expect(
+					readFileSync(
+						join(gitdir(f.main), "refs/remotes/origin/deeper/leaf"),
+						"utf8",
+					),
+				).toBe(`${tip}\n`);
+				// mutation reason: src/worktree.ts:2161 — restoreLayoutOwners is a no-op off
+				// root and outside a registered layout project (isolationEnabled is false on
+				// every test host), so dropping the call changes nothing observable.
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("writeServerRef reports an unwritable chain dir as the lock-open failure", () => {
+			const f = fixture();
+			const originDir = join(gitdir(f.main), "refs", "remotes", "origin");
+			try {
+				// The turn owns the chain dirs and can drop their write bit: the leaf lock
+				// create then fails with EACCES, and the non-EEXIST error must rethrow into
+				// the outer catch that names the write.
+				// kills: src/worktree.ts:2132 [ConditionalExpression] the mutant swallows the
+				// EACCES and returns git's cannot-lock text instead
+				chmodSync(originDir, 0o555);
+				expect(
+					writeServerRef(
+						f.main,
+						"refs/remotes/origin/main",
+						sha(f.main, "refs/heads/main"),
+					),
+				).toMatch(/^writing refs\/remotes\/origin\/main failed: EACCES/);
+			} finally {
+				chmodSync(originDir, 0o755);
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("writeServerRef fails closed when the gitdir cannot be pinned", async () => {
+			const f = fixture();
+			try {
+				const tip = sha(f.main, "refs/heads/main");
+				// kills: src/worktree.ts:2163-2164 [TemplateLiteral] the outer catch names the ref
+				expect(
+					writeServerRef(
+						join(f.dir, "no-checkout"),
+						"refs/remotes/origin/main",
+						tip,
+					),
+				).toMatch(/^writing refs\/remotes\/origin\/main failed: /);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("deleteServerRef refuses bad names, shapes at the leaf, and fails closed on a missing gitdir", async () => {
+			const f = fixture();
+			try {
+				// kills: src/worktree.ts:2180 [TemplateLiteral] the full-name refusal
+				expect(deleteServerRef(f.main, "refs")).toBe(
+					`deleting refs: not a full ref name`,
+				);
+				// A missing chain is success: the ref cannot exist below it.
+				// kills: src/worktree.ts:2186 [Block] the absent-in-chain return
+				expect(
+					deleteServerRef(f.main, "refs/remotes/origin/missing/deeper"),
+				).toBeNull();
+				// kills: src/worktree.ts:2199-2200 [LogicalOperator/StringLiteral] the directory-at-leaf refusal
+				rmSync(join(gitdir(f.main), "refs/remotes/origin/main"));
+				mkdirSync(join(gitdir(f.main), "refs/remotes/origin/main"));
+				expect(deleteServerRef(f.main, "refs/remotes/origin/main")).toBe(
+					`deleting refs/remotes/origin/main: refusing the directory or unlink-proof shape at the leaf (EISDIR)`,
+				);
+				// mutation reason: src/worktree.ts:2199:29 and :2199:38 — the EPERM operand of
+				// the leaf refusal is evaluated only for a code that is neither EISDIR nor
+				// ENOENT (ENOENT returned above, EISDIR short-circuits the first operand): the
+				// leaf unlink reports exactly EISDIR for a directory and ENOENT for an absent
+				// ref on Linux, and EPERM needs a sticky parent with a foreign-owned child
+				// (or an immutable flag) that no single-uid fixture can plant, so no input
+				// distinguishes the operand mutants.
+				// kills: src/worktree.ts:2202-2203 [TemplateLiteral] the outer catch names the ref
+				expect(
+					deleteServerRef(
+						join(f.dir, "no-checkout"),
+						"refs/remotes/origin/main",
+					),
+				).toMatch(/^deleting refs\/remotes\/origin\/main failed: /);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("deleteServerRef names a planted chain entry and closes every fd", () => {
+			const f = fixture();
+			try {
+				// A missing leaf with an intact chain is success: the ref is already gone.
+				// kills: src/worktree.ts:2190 [CallExpression] the walk pushes every pin fd
+				// kills: src/worktree.ts:2198:8/:2198:17 [ConditionalExpression/StringLiteral]
+				// ENOENT returns null, never a throw into the outer catch
+				// kills: src/worktree.ts:2199:8 [ConditionalExpression] the EISDIR refusal must
+				// not swallow the ENOENT success
+				// kills: src/worktree.ts:2205/2206 [BlockStatement/CallExpression] the walk's
+				// pin fds close on every exit
+				const before = readdirSync("/proc/self/fd").length;
+				expect(
+					deleteServerRef(f.main, "refs/remotes/origin/no-such-leaf"),
+				).toBeNull();
+				expect(readdirSync("/proc/self/fd").length).toBe(before);
+				// kills: src/worktree.ts:2189 [StringLiteral] the planted-entry refusal names
+				// the ref and the component; the walk's pins also close on the refusal exit
+				plantOriginAlias(f.main);
+				expect(deleteServerRef(f.main, "refs/remotes/origin/main")).toBe(
+					`deleting refs/remotes/origin/main: refusing a planted entry (ENOTDIR) at "origin"`,
+				);
+				expect(readdirSync("/proc/self/fd").length).toBe(before);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("ensureFetchStageDir refuses a ref name that is not a full ref", async () => {
+			const f = fixture();
+			try {
+				// kills: src/worktree.ts:2252 [TemplateLiteral] the full-name refusal
+				expect(
+					ensureFetchStageDir(f.main, "refs", process.getuid?.() ?? 0),
+				).toBe(`staging refs: not a full ref name`);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("ensureFetchStageDir keeps server-owned sha leaves and quarantines every other shape", async () => {
+			const uid = process.getuid?.() ?? 0;
+			// A 40-hex leaf with the newline git writes survives untouched.
+			const a = fixture();
+			try {
+				mkdirSync(join(gitdir(a.main), "refs/ottr/fetch"), { recursive: true });
+				const tip = sha(a.bare, "main");
+				writeFileSync(join(gitdir(a.main), "refs/ottr/fetch/main"), `${tip}\n`);
+				expect(
+					ensureFetchStageDir(a.main, "refs/ottr/fetch/main", uid),
+				).toBeNull();
+				// kills: src/worktree.ts:2226 [StringLiteral] the {40} arm and the \n? tolerance
+				expect(
+					readFileSync(join(gitdir(a.main), "refs/ottr/fetch/main"), "utf8"),
+				).toBe(`${tip}\n`);
+				expect(quarDirs(a.main)).toEqual([]);
+			} finally {
+				rmSync(a.dir, { recursive: true, force: true });
+			}
+			// A 64-hex leaf survives too: the regex must keep both arms.
+			const b = fixture();
+			try {
+				mkdirSync(join(gitdir(b.main), "refs/ottr/fetch"), { recursive: true });
+				writeFileSync(
+					join(gitdir(b.main), "refs/ottr/fetch/main"),
+					`${"b".repeat(64)}\n`,
+				);
+				expect(
+					ensureFetchStageDir(b.main, "refs/ottr/fetch/main", uid),
+				).toBeNull();
+				// kills: src/worktree.ts:2226 [StringLiteral] the {64} arm (and Buffer.alloc(0))
+				expect(
+					readFileSync(join(gitdir(b.main), "refs/ottr/fetch/main"), "utf8"),
+				).toBe(`${"b".repeat(64)}\n`);
+			} finally {
+				rmSync(b.dir, { recursive: true, force: true });
+			}
+			// A newline-free leaf is still one sha line.
+			const c = fixture();
+			try {
+				mkdirSync(join(gitdir(c.main), "refs/ottr/fetch"), { recursive: true });
+				const tip = sha(c.bare, "main");
+				writeFileSync(join(gitdir(c.main), "refs/ottr/fetch/main"), tip);
+				expect(
+					ensureFetchStageDir(c.main, "refs/ottr/fetch/main", uid),
+				).toBeNull();
+				// kills: src/worktree.ts:2226 [StringLiteral] the \n? tolerance
+				expect(
+					readFileSync(join(gitdir(c.main), "refs/ottr/fetch/main"), "utf8"),
+				).toBe(tip);
+			} finally {
+				rmSync(c.dir, { recursive: true, force: true });
+			}
+			// A symref-content leaf is not a sha: it moves to the quarantine, content intact.
+			const d = fixture();
+			try {
+				mkdirSync(join(gitdir(d.main), "refs/ottr/fetch"), { recursive: true });
+				writeFileSync(
+					join(gitdir(d.main), "refs/ottr/fetch/main"),
+					"ref: refs/heads/main\n",
+				);
+				expect(
+					ensureFetchStageDir(d.main, "refs/ottr/fetch/main", uid),
+				).toBeNull();
+				// kills: src/worktree.ts:2290 [NumberLiteral] the leaf index must name the last component
+				// kills: src/worktree.ts:2301 [TemplateLiteral] the quarantine move carries the leaf
+				expect(existsSync(join(gitdir(d.main), "refs/ottr/fetch/main"))).toBe(
+					false,
+				);
+				const quars = quarDirs(d.main);
+				expect(quars).toHaveLength(1);
+				expect(
+					readFileSync(join(gitdir(d.main), quars[0]!, "main"), "utf8"),
+				).toBe("ref: refs/heads/main\n");
+			} finally {
+				rmSync(d.dir, { recursive: true, force: true });
+			}
+			// A directory at the leaf is not a file: it moves too.
+			const e = fixture();
+			try {
+				mkdirSync(join(gitdir(e.main), "refs/ottr/fetch/main"), {
+					recursive: true,
+				});
+				expect(
+					ensureFetchStageDir(e.main, "refs/ottr/fetch/main", uid),
+				).toBeNull();
+				expect(existsSync(join(gitdir(e.main), "refs/ottr/fetch/main"))).toBe(
+					false,
+				);
+				expect(quarDirs(e.main)).toHaveLength(1);
+			} finally {
+				rmSync(e.dir, { recursive: true, force: true });
+			}
+			// An absent leaf needs nothing: null, and no quarantine is paid for.
+			const g = fixture();
+			try {
+				expect(
+					ensureFetchStageDir(g.main, "refs/ottr/fetch/main", uid),
+				).toBeNull();
+				// kills: src/worktree.ts:2297 [BlockStatement] ENOENT is the absent case: the
+				// catch must still return null, never fall into the leaf checks below
+				expect(existsSync(join(gitdir(g.main), "refs/ottr/fetch/main"))).toBe(
+					false,
+				);
+				expect(quarDirs(g.main)).toEqual([]);
+			} finally {
+				rmSync(g.dir, { recursive: true, force: true });
+			}
+			// mutation reason: src/worktree.ts:2299 (|| mutant) — the mutant's extra disjunct
+			// needs a leaf that lstats as something other than a regular file yet reads one
+			// sha line through the O_NOFOLLOW open: a directory preads EISDIR, a FIFO ESPIPE,
+			// a symlink fails the open, and no other plantable shape preads, so the fast
+			// path's outcome never changes.
+			// mutation reason: src/worktree.ts:2299 (uid and isFile drops) — the dropped
+			// checks only matter for a foreign-uid regular-file leaf with sha content; a
+			// foreign uid requires chown (CAP_CHOWN) and every fixture runs as one uid, so
+			// no Linux test input reaches the difference.
+			// mutation reason: src/worktree.ts:2296 — the rethrow arm fires only for a
+			// non-ENOENT lstat below a successfully pinned parent; the pin proved r+x
+			// traversal, so lstat of the leaf can only report ENOENT, and the mutant's
+			// fall-through still runs the catch's `return null` below it.
+			// The :2224 neighbors (Buffer.alloc(127/129)) read the same ≤65-byte leaf
+			// unchanged; alloc(0) dies on the 64-hex assert above.
+			// mutation reason: src/worktree.ts:2227-2228 — stagingLeafIsSha's read-catch needs
+			// a pread failure on a valid O_RDONLY regular-file fd; a local filesystem has no
+			// deterministic such failure (only EIO-class device errors and a post-open swap
+			// race), so neither return value is observable.
+			// mutation reason: src/worktree.ts:2259 — one ensureFetchStageDir call quarantines at
+			// most one shape (a component repair renames the shape's whole subtree, erasing any
+			// deeper pre-planted leaf), so quarantine() runs once per call and the
+			// always-mkdtemp mutant is indistinguishable; the false-side mutant dies on the
+			// quarantine asserts above.
+			// mutation reason: src/worktree.ts:2285-2286 — the "did not reopen" refusal is the same
+			// TOCTOU guard as :2112 (the re-open after a successful mkdir cannot fail again).
+		}, 60_000);
+
+		test("ensureFetchStageDir treats the process uid as the server uid when none is injected", async () => {
+			const f = fixture();
+			try {
+				mkdirSync(join(gitdir(f.main), "refs/ottr/fetch"), { recursive: true });
+				const tip = sha(f.bare, "main");
+				writeFileSync(join(gitdir(f.main), "refs/ottr/fetch/main"), `${tip}\n`);
+				// kills: src/worktree.ts:2047-2048 [ConditionalExpression] the default server uid
+				// is the process uid, so a server-owned leaf survives
+				expect(ensureFetchStageDir(f.main, "refs/ottr/fetch/main")).toBeNull();
+				expect(existsSync(join(gitdir(f.main), "refs/ottr/fetch/main"))).toBe(
+					true,
+				);
+				// mutation reason: src/worktree.ts:2012 — process.getuid is always a function
+				// on Linux, the platform every guarded test runs on, so the optional chaining
+				// is dead in the test environment and the call-through mutant is identical.
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("ensureFetchStageDir quarantines an unreadable or junk-prefixed leaf", () => {
+			const uid = process.getuid?.() ?? 0;
+			// A leaf that lstats as a regular file but cannot be opened (mode 000): it must
+			// move to the quarantine, not pass as a sha.
+			const a = fixture();
+			try {
+				mkdirSync(join(gitdir(a.main), "refs/ottr/fetch"), { recursive: true });
+				const tip = sha(a.bare, "main");
+				const leaf = join(gitdir(a.main), "refs/ottr/fetch/main");
+				writeFileSync(leaf, `${tip}\n`);
+				chmodSync(leaf, 0o000);
+				// kills: src/worktree.ts:2220 [BlockStatement] the open failure returns false
+				// (the leaf moves); the removed catch would leave the read try running on an
+				// unset fd and fail the staging call with a close error
+				// kills: src/worktree.ts:2221 [BooleanLiteral] the open failure returns false,
+				// never true: a kept unreadable leaf skips the quarantine
+				expect(
+					ensureFetchStageDir(a.main, "refs/ottr/fetch/main", uid),
+				).toBeNull();
+				expect(existsSync(leaf)).toBe(false);
+				const quars = quarDirs(a.main);
+				expect(quars).toHaveLength(1);
+				const moved = join(gitdir(a.main), quars[0]!, "main");
+				chmodSync(moved, 0o644);
+				expect(readFileSync(moved, "utf8")).toBe(`${tip}\n`);
+			} finally {
+				rmSync(a.dir, { recursive: true, force: true });
+			}
+			// A junk prefix before the sha is not one sha line: it moves too.
+			const b = fixture();
+			try {
+				mkdirSync(join(gitdir(b.main), "refs/ottr/fetch"), { recursive: true });
+				const tip = sha(b.bare, "main");
+				writeFileSync(
+					join(gitdir(b.main), "refs/ottr/fetch/main"),
+					`x${tip}\n`,
+				);
+				expect(
+					ensureFetchStageDir(b.main, "refs/ottr/fetch/main", uid),
+				).toBeNull();
+				// kills: src/worktree.ts:2226 [Regex] the ^ anchor: without it the sha tail of
+				// a prefixed leaf matches and the plant survives the verification
+				expect(existsSync(join(gitdir(b.main), "refs/ottr/fetch/main"))).toBe(
+					false,
+				);
+				expect(quarDirs(b.main)).toHaveLength(1);
+			} finally {
+				rmSync(b.dir, { recursive: true, force: true });
+			}
+			// Trailing bytes after the sha line are not one sha line either.
+			const c = fixture();
+			try {
+				mkdirSync(join(gitdir(c.main), "refs/ottr/fetch"), { recursive: true });
+				const tip = sha(c.bare, "main");
+				writeFileSync(
+					join(gitdir(c.main), "refs/ottr/fetch/main"),
+					`${tip}\ntrailing`,
+				);
+				expect(
+					ensureFetchStageDir(c.main, "refs/ottr/fetch/main", uid),
+				).toBeNull();
+				// kills: src/worktree.ts:2226 [Regex] the \n?$ anchor: without it a sha prefix
+				// with trailing bytes matches and the plant survives the verification
+				expect(existsSync(join(gitdir(c.main), "refs/ottr/fetch/main"))).toBe(
+					false,
+				);
+				expect(quarDirs(c.main)).toHaveLength(1);
+			} finally {
+				rmSync(c.dir, { recursive: true, force: true });
+			}
+			// A server-owned sha leaf is kept, and its verification fd closes.
+			const d = fixture();
+			try {
+				mkdirSync(join(gitdir(d.main), "refs/ottr/fetch"), { recursive: true });
+				const tip = sha(d.bare, "main");
+				writeFileSync(join(gitdir(d.main), "refs/ottr/fetch/main"), `${tip}\n`);
+				// kills: src/worktree.ts:2229/2230 [BlockStatement/CallExpression] the leaf fd
+				// closes after the read
+				const before = readdirSync("/proc/self/fd").length;
+				expect(
+					ensureFetchStageDir(d.main, "refs/ottr/fetch/main", uid),
+				).toBeNull();
+				expect(readdirSync("/proc/self/fd").length).toBe(before);
+				expect(existsSync(join(gitdir(d.main), "refs/ottr/fetch/main"))).toBe(
+					true,
+				);
+			} finally {
+				rmSync(d.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("ensureFetchStageDir rebuilds hostile chains 0755 and closes every fd", () => {
+			const uid = process.getuid?.() ?? 0;
+			// An absent chain comes up as real directories, 0755 under a restrictive umask,
+			// with no fd left open.
+			const a = fixture();
+			try {
+				// kills: src/worktree.ts:2282 [ObjectLiteral] the absent-chain mkdir carries
+				// mode 0755: with the umask cleared, the default mode lands 0777, the
+				// source's 0o755 lands 0755
+				// kills: src/worktree.ts:2287 [CallExpression] the walk pushes every rebuilt pin fd
+				// kills: src/worktree.ts:2305/2306 [BlockStatement/CallExpression] the walk's
+				// pin fds close on every exit
+				const before = readdirSync("/proc/self/fd").length;
+				const old = process.umask(0o000);
+				try {
+					expect(
+						ensureFetchStageDir(a.main, "refs/ottr/fetch/main", uid),
+					).toBeNull();
+				} finally {
+					process.umask(old);
+				}
+				expect(
+					statSync(join(gitdir(a.main), "refs", "ottr")).mode & 0o777,
+				).toBe(0o755);
+				expect(
+					statSync(join(gitdir(a.main), "refs", "ottr", "fetch")).mode & 0o777,
+				).toBe(0o755);
+				expect(readdirSync("/proc/self/fd").length).toBe(before);
+			} finally {
+				rmSync(a.dir, { recursive: true, force: true });
+			}
+			// A foreign-uid chain (serverUid = uid + 1): the whole planted tree moves into
+			// the quarantine, the rebuild carries 0755, and no fd stays open.
+			const b = fixture();
+			try {
+				mkdirSync(join(gitdir(b.main), "refs/ottr/fetch"), { recursive: true });
+				const planted = sha(b.bare, "main");
+				writeFileSync(
+					join(gitdir(b.main), "refs/ottr/fetch/main"),
+					`${planted}\n`,
+				);
+				// kills: src/worktree.ts:2269 [CallExpression] the foreign fd closes before
+				// the rename
+				// kills: src/worktree.ts:2274 [ObjectLiteral] the rebuild mkdir carries mode
+				// 0755: with the umask cleared, the default mode lands 0777, the source's
+				// 0o755 lands 0755
+				const before = readdirSync("/proc/self/fd").length;
+				const old = process.umask(0o000);
+				try {
+					expect(
+						ensureFetchStageDir(b.main, "refs/ottr/fetch/main", uid + 1),
+					).toBeNull();
+				} finally {
+					process.umask(old);
+				}
+				expect(statSync(join(gitdir(b.main), "refs")).mode & 0o777).toBe(0o755);
+				const quars = quarDirs(b.main);
+				expect(quars).toHaveLength(1);
+				expect(
+					readFileSync(
+						join(gitdir(b.main), quars[0]!, "refs/ottr/fetch/main"),
+						"utf8",
+					),
+				).toBe(`${planted}\n`);
+				expect(readdirSync("/proc/self/fd").length).toBe(before);
+			} finally {
+				rmSync(b.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("ensureFetchStageDir fails closed when the gitdir cannot be pinned", async () => {
+			const f = fixture();
+			try {
+				// kills: src/worktree.ts:2303-2304 [TemplateLiteral] the outer catch names the ref
+				expect(
+					ensureFetchStageDir(
+						join(f.dir, "no-checkout"),
+						"refs/ottr/fetch/main",
+						process.getuid?.() ?? 0,
+					),
+				).toMatch(/^staging refs\/ottr\/fetch\/main failed: /);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("resolveTarget's guarded fetch stages into refs/ottr/fetch and lands the tracking ref", async () => {
+			const f = fixture();
+			try {
+				const o = sha(f.bare, "main");
+				const local = sha(f.main, "refs/heads/main");
+				expect(await resolveTarget(f.main, true, f.bare)).toEqual({
+					target: "origin/main",
+					sha: o,
+					warning: null,
+				});
+				// kills: src/worktree.ts:1385 [TemplateLiteral] the refspec stages into refs/ottr/fetch
+				expect(sha(f.main, "refs/ottr/fetch/main")).toBe(o);
+				// kills: src/worktree.ts:1391-1399 [TemplateLiteral] the staging sha the write lands
+				// kills: src/worktree.ts:1402-1408 [TemplateLiteral/StringLiteral] the write names the tracking ref
+				expect(sha(f.main, "refs/remotes/origin/main")).toBe(o);
+				expect(
+					readFileSync(
+						join(gitdir(f.main), "refs/remotes/origin/main"),
+						"utf8",
+					),
+				).toBe(`${o}\n`);
+				expect(sha(f.main, "refs/heads/main")).toBe(local);
+				// kills: src/worktree.ts:1378-1379 [TemplateLiteral/ConditionalExpression] the verified
+				// namespace is exactly refs/ottr/fetch, and an absent stage error never fires
+				expect(
+					readdirSync(join(gitdir(f.main), "refs", "ottr")).sort(),
+				).toEqual(["fetch"]);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("a non-commit origin tip reports the staging refusal, never a tracking write", async () => {
+			const f = fixture();
+			try {
+				// A remote branch ref can name a non-commit object (a hand-written loose ref):
+				// the force refspec fetch succeeds, but the staging ref dereferences to no
+				// commit, so the staged read fails and the refresh must refuse, not write.
+				const tree = run(f.bare, "rev-parse", "HEAD^{tree}");
+				writeFileSync(join(f.bare, "refs", "heads", "main"), `${tree}\n`);
+				// kills: src/worktree.ts:3489 [ConditionalExpression] the failed staging read
+				// returns, never falls through to a tracking write of an empty sha
+				// kills: src/worktree.ts:3491 [StringLiteral] the refusal names the fetch and
+				// the missing staging ref
+				expect(await fetchOriginBranch(f.main, "main", f.bare)).toBe(
+					`git fetch ${f.bare} refs/heads/main recorded no staging ref`,
+				);
+				// kills: src/worktree.ts:1400 [ConditionalExpression] resolveTarget's refresh
+				// reports the same refusal instead of writing an empty sha
+				// kills: src/worktree.ts:1401 [StringLiteral] the refusal text reaches the
+				// last-fetched warning
+				const stale = sha(f.main, "refs/remotes/origin/main");
+				expect(await resolveTarget(f.main, true, f.bare)).toEqual({
+					target: "origin/main",
+					sha: stale,
+					warning: `git fetch ${f.bare} refs/heads/main recorded no staging ref; using origin/main as last fetched`,
+				});
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("resolveTarget's guarded fetch reports a planted alias as the fetch failure", async () => {
+			const f = fixture();
+			try {
+				const o = sha(f.bare, "main");
+				const local = sha(f.main, "refs/heads/main");
+				plantOriginAlias(f.main);
+				const t = await resolveTarget(f.main, true, f.bare);
+				// kills: src/worktree.ts:1410-1411 [TemplateLiteral/StringLiteral] the write refusal
+				// reports as the fetch failure, worded like git's lock refusal, with the ladder's
+				// last-fetched suffix (the target still resolves through the alias)
+				expect(t.warning).toBe(
+					`git fetch ${f.bare} refs/heads/main failed: writing refs/remotes/origin/main: refusing a planted entry (ENOTDIR) at "origin"; using origin/main as last fetched`,
+				);
+				expect(t.sha).toBe(local);
+				expect(sha(f.main, "refs/heads/main")).toBe(local);
+				expect(sha(f.main, "refs/ottr/fetch/main")).toBe(o);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("resolveTarget refuses to fetch when the staging namespace cannot be verified", async () => {
+			const dir = mkdtempSync(join(tmpdir(), "ottr-refmut-stage-"));
+			try {
+				const bare = join(dir, "origin.git");
+				run(dir, "init", "-q", "--bare", "-b", "main", bare);
+				// A separated gitdir leaves .git a file, so the pinned gitdir open fails closed.
+				const main = join(dir, "main");
+				run(
+					dir,
+					"init",
+					"-q",
+					"-b",
+					"main",
+					`--separate-git-dir=${join(dir, "main.gitdir")}`,
+					main,
+				);
+				run(main, ...id, "commit", "-q", "--allow-empty", "-m", "base");
+				run(main, "remote", "add", "origin", bare);
+				run(main, "config", "branch.main.remote", "origin");
+				run(main, "config", "branch.main.merge", "refs/heads/main");
+				// kills: src/worktree.ts:1379 [ConditionalExpression] a failed stage check refuses
+				// the fetch instead of running it
+				await expect(resolveTarget(main, true, bare)).rejects.toThrow(
+					/staging refs\/ottr\/fetch\/main failed: /,
+				);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("resolveTarget's guarded fetch reports the fetch failure and keeps the stale target", async () => {
+			const f = fixture();
+			try {
+				const stale = sha(f.main, "refs/remotes/origin/main");
+				run(f.bare, "update-ref", "-d", "refs/heads/main");
+				const t = await resolveTarget(f.main, true, f.bare);
+				// kills: src/worktree.ts:1389-1390 [ConditionalExpression/StringLiteral] the failed
+				// staging fetch reports, never falls through to the staging read
+				expect(
+					t.warning?.startsWith(`git fetch ${f.bare} refs/heads/main failed: `),
+				).toBe(true);
+				expect(t.sha).toBe(stale);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("fetchOriginBranch reports a failed staging fetch as the redacted last line", async () => {
+			const f = fixture();
+			try {
+				run(f.bare, "update-ref", "-d", "refs/heads/main");
+				const err = await fetchOriginBranch(f.main, "main", f.bare);
+				// kills: src/worktree.ts:3480 [ConditionalExpression] the failed fetch must report
+				expect(err).toContain("refs/heads/main");
+				expect(err).not.toContain("recorded no staging ref");
+				// mutation reason: src/worktree.ts:3482 — the trim() and filter(Boolean) of the
+				// last-line pick are redundant on every stderr: trim removes the trailing
+				// newline so split never yields a trailing empty element for pop, and filter
+				// drops only the empties trim already removed.
+				// mutation reason: src/worktree.ts:3483 — the `git fetch exited ${r.code}`
+				// fallback fires only for a non-zero fetch exit with an empty stderr; git
+				// fetch writes every failure diagnostic to stderr, so the fallback text is
+				// never the return value. The :3489/:3491 staged-read refusal is killed by
+				// the non-commit origin tip test above.
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("fetchOriginBranch refuses to fetch when the staging namespace cannot be verified", async () => {
+			const dir = mkdtempSync(join(tmpdir(), "ottr-refmut-stage2-"));
+			try {
+				const bare = join(dir, "origin.git");
+				run(dir, "init", "-q", "--bare", "-b", "main", bare);
+				// A separated gitdir leaves .git a file, so the pinned gitdir open fails closed.
+				const main = join(dir, "main");
+				run(
+					dir,
+					"init",
+					"-q",
+					"-b",
+					"main",
+					`--separate-git-dir=${join(dir, "main.gitdir")}`,
+					main,
+				);
+				run(main, ...id, "commit", "-q", "--allow-empty", "-m", "base");
+				run(main, "remote", "add", "origin", bare);
+				run(main, "config", "branch.main.remote", "origin");
+				run(main, "config", "branch.main.merge", "refs/heads/main");
+				// kills: src/worktree.ts:3470 [ConditionalExpression] the stage refusal returns
+				// before the fetch runs: the mutant fetches (a separated gitdir is valid git)
+				// and reports the later tracking-write failure instead
+				expect(await fetchOriginBranch(main, "main", bare)).toMatch(
+					/^staging refs\/ottr\/fetch\/main failed: /,
+				);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("fetchPrHead refuses to run the fetch when the staging namespace cannot be verified", async () => {
+			const dir = mkdtempSync(join(tmpdir(), "ottr-refmut-pr-"));
+			try {
+				const bare = join(dir, "origin.git");
+				run(dir, "init", "-q", "--bare", "-b", "main", bare);
+				// A separated gitdir leaves .git a file, so the pinned gitdir open fails closed.
+				const main = join(dir, "main");
+				run(
+					dir,
+					"init",
+					"-q",
+					"-b",
+					"main",
+					`--separate-git-dir=${join(dir, "main.gitdir")}`,
+					main,
+				);
+				run(main, ...id, "commit", "-q", "--allow-empty", "-m", "base");
+				const err = await fetchPrHead(main, 5, bare);
+				// kills: src/worktree.ts:3524-3525 [TemplateLiteral/ConditionalExpression] the
+				// unverifiable namespace refuses the fetch, naming refs/ottr/pr/5
+				expect(err).toMatch(/^staging refs\/ottr\/pr\/5 failed: /);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("serverMergePush appends a refused tracking write to a landed push's output", async () => {
+			const f = fixture(true);
+			try {
+				writeFileSync(
+					join(gitdir(f.main), "refs/remotes/origin/main.lock"),
+					"",
+				);
+				const r = await serverMergePush(
+					f.main,
+					f.wt,
+					"origin/main",
+					"ott/x",
+					null,
+					f.bare,
+				);
+				if (r.status !== "pushed")
+					throw new Error(`push ${r.status}: ${"error" in r ? r.error : ""}`);
+				// kills: src/worktree.ts:2914-2917 [ConditionalExpression/TemplateLiteral] a landed
+				// push is never misreported as failed: the refused write appends its own text
+				expect(
+					r.output.endsWith(
+						`tracking-ref update failed: cannot lock ref 'refs/remotes/origin/main': "main.lock" exists`,
+					),
+				).toBe(true);
+				expect(r.tip).toBe(sha(f.main, "refs/heads/main"));
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("a cannot-lock rejection lands the card when the fetched branch already contains the head", async () => {
+			const dir = mkdtempSync(join(tmpdir(), "ottr-refmut-lock-"));
+			try {
+				const bare = join(dir, "origin.git");
+				run(dir, "init", "-q", "--bare", "-b", "main", bare);
+				const main = join(dir, "main");
+				run(dir, "clone", "-q", bare, main);
+				run(main, ...id, "commit", "-q", "--allow-empty", "-m", "base");
+				run(main, "push", "-q", "origin", "main");
+				const base = sha(bare, "main");
+				// The pushed head is already on origin (kept reachable via stash) while
+				// refs/heads/main still advertises the base.
+				run(main, ...id, "commit", "-q", "--allow-empty", "-m", "ahead");
+				const local = sha(main, "refs/heads/main");
+				run(main, "push", "-q", "origin", "main:refs/heads/stash");
+				// No upstream yet: the recovery's recordLandedPush must be the one to set it.
+				run(main, "config", "--unset", "branch.main.remote");
+				run(main, "config", "--unset", "branch.main.merge");
+				// A parallel writer moves the remote ref while the push runs: the pre-receive
+				// hook rewrites refs/heads/main to the pushed value, so receive-pack's
+				// expected-old check fails with its cannot-lock wording (git 2.47.3).
+				const hook = join(bare, "hooks", "pre-receive");
+				writeFileSync(
+					hook,
+					'#!/bin/sh\nread -r old new ref || exit 0\nprintf \'%s\\n\' "$new" > "$PWD/$ref"\nexit 0\n',
+				);
+				chmodSync(hook, 0o755);
+				const r = await serverMergePush(
+					main,
+					main,
+					"origin/main",
+					"",
+					null,
+					bare,
+				);
+				if (r.status !== "pushed")
+					throw new Error(`push ${r.status}: ${"error" in r ? r.error : ""}`);
+				// kills: src/worktree.ts:2704-2726 [ConditionalExpression/TemplateLiteral] the
+				// recovery fetches, proves the head landed, records the bookkeeping, and the
+				// output is exactly the fixed landed-before-attempt text
+				expect(r.output).toBe(
+					`push landed on origin before this attempt: the remote ref moved while the push ran ("cannot lock ref"), and the fetched main already contains the pushed head ${local}`,
+				);
+				// The recovery path issues no ownership receipt.
+				expect("tip" in r).toBe(false);
+				expect(sha(bare, "main")).toBe(local);
+				expect(sha(main, "refs/remotes/origin/main")).toBe(local);
+				expect(run(main, "rev-parse", "--abbrev-ref", "main@{upstream}")).toBe(
+					"origin/main",
+				);
+				expect(base).not.toBe(local);
+				// mutation reason: src/worktree.ts:2726 — both the ConditionalExpression mutant
+				// (false ?) and the emptied string are unobservable: bookErr is provably null
+				// there (the recovery fetch's writeServerRef to the same tracking ref just
+				// succeeded, so the record write cannot refuse), so the suffix never appears
+				// and the exact-output assert above sees the same text either way.
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("the local fast-forward joins the landed push output", async () => {
+			const f = fixture(false);
+			try {
+				const seen: string[] = [];
+				const r = await serverMergePush(
+					f.main,
+					f.wt,
+					"origin/main",
+					"ott/x",
+					null,
+					f.bare,
+					true,
+					(t) => seen.push(t),
+				);
+				if (r.status !== "pushed")
+					throw new Error(`push ${r.status}: ${"error" in r ? r.error : ""}`);
+				const local = sha(f.main, "refs/heads/main");
+				// kills: src/worktree.ts:2910 [ConditionalExpression/StringLiteral] the fast-forward
+				// output joins the push output, and a null bookkeeping write adds nothing
+				expect(r.output).toContain("Fast-forward");
+				expect(r.output).toContain("main -> main");
+				expect(r.output).not.toContain("tracking-ref update failed");
+				expect(r.tip).toBe(local);
+				expect(seen).toEqual([local]);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("pushBranch reports git's push output on a clean landing", async () => {
+			const f = fixture();
+			try {
+				// kills: src/worktree.ts:3323 [StringLiteral/MethodExpression] the output is
+				// git's report, trimmed: the emptied template drops it and the untrimmed one
+				// keeps git's trailing newline
+				// kills: src/worktree.ts:3336 [ConditionalExpression] a null bookkeeping write
+				// appends nothing: the mutant appends git's null refusal text
+				const res = await pushBranch(f.main, "ott/x", f.bare);
+				if (res.status !== "pushed")
+					throw new Error(
+						`push ${res.status}: ${"error" in res ? res.error : ""}`,
+					);
+				expect(res.output).toContain("ott/x -> ott/x");
+				expect(res.output.endsWith("ott/x")).toBe(true);
+				expect(res.output).not.toContain("tracking-ref update failed");
+				// The tracking ref holds the pushed tip.
+				expect(sha(f.main, "refs/remotes/origin/ott/x")).toBe(
+					sha(f.main, "refs/heads/ott/x"),
+				);
+				// mutation reason: src/worktree.ts:3324 — local is the pushed branch's own
+				// rev-parse, and a successful push of refs/heads/<branch> implies the branch
+				// resolves (git refuses a missing src refspec), so the guard's false arm is
+				// unreachable and the always-true mutant never changes the pushed path.
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+	});
+
+	test("openGitStub names the checkout's real index file", async () => {
+		const main = repo();
+		await must(main, "init", "-q", "-b", "main");
+		await must(main, "commit", "-q", "--allow-empty", "-m", "init");
+		const stub = await openGitStub(main, false);
+		if ("stderr" in stub) throw new Error(`stub refused: ${stub.stderr}`);
+		// kills: src/worktree.ts:830 [TemplateLiteral] the stub's indexFile names the checkout's index
+		expect(stub.indexFile).toBe(join(main, ".git", "index"));
+		stub.close();
 	}, 60_000);
 });
 

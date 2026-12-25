@@ -137,6 +137,7 @@ import {
 	WORK_CHECK_ASK_SPLIT,
 } from "./scheduler.ts";
 import { firstSessionTitle, type SessionDirCache } from "./session.ts";
+import type { SQLiteDatabase } from "./sqliteDriver.ts";
 import { DEFAULT_SETTINGS, ProjectStore } from "./store.ts";
 import { createSupervisor } from "./supervisor.ts";
 import { leadOutcomeCases } from "./test/leadOutcomeCases.ts";
@@ -8332,6 +8333,379 @@ describe("turn release delta reviews", () => {
 			false,
 		);
 		expect((await f.store.getTask(f.task.id))!.state).toBe("needs_you");
+	});
+
+	// ---- the gate's publish decision and its gate head (OTTR-1537) ------------
+
+	test("the gate's cleared publish tags the head the gate read", async () => {
+		// kills: src/turn.ts:4749 [ConditionalExpression] — forcing the gate-head
+		// refusal to always throw parks this publish, which must land done.
+		// kills: src/turn.ts:4538 [ObjectLiteral] — an emptied publish decision
+		// loses the head and parks instead of publishing.
+		// mutation reason: src/turn.ts:4538:48 [StringLiteral] — the "publish" kind
+		// literal is unobservable: both deltaGate consumers (src/turn.ts:5192 and
+		// :13029) test only "queue" and "park" and fall through to
+		// publishReleaseCard for every other kind, so kind "" publishes identically.
+		const record = baseRecord();
+		const { store, projects, loop } = await setupWith(record, {
+			resolveTarget: async () => ({
+				target: "origin/main",
+				sha: "gaaaaaa1",
+				warning: null,
+			}),
+			publishRelease: publishingRelease(record),
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const task = await heldRelease(store, { base: "c1", wt: "wt" });
+		await loop.schedule();
+		await flushPromises();
+		const after = await settled(store, task.id);
+		expect(after.stage).toBe("done");
+		const row = (await store.getTask(task.id))!;
+		expect(row.summary).toBe("Released v2.0.0");
+		// The gate's proved-empty late range publishes with the head it read, and
+		// the publish's own read names the same commit, so the refusal stays quiet.
+		expect(record.publishRelease).toHaveLength(1);
+		expect(record.publishRelease[0]).toMatchObject({
+			version: "v2.0.0",
+			reviewed: "c1",
+			sha: "gaaaaaa1",
+		});
+		// Quiesce: drain the settle tail's voided dispatch children before the
+		// afterEach closes the store.
+		await loop.schedule();
+		await flushPromises();
+	});
+
+	test("the publish refusal names the seven-char heads of both reads", async () => {
+		// kills: src/turn.ts:4751 [MethodExpression] — dropping either slice call
+		// puts a full sha in the message, so the seven-char form below stops
+		// matching.
+		// kills: src/turn.ts:4749 [ConditionalExpression] — the never-throw mutant
+		// tags the moved head instead of refusing.
+		const record = baseRecord();
+		const gateHead = "gatehead1";
+		const moved = "moved9999";
+		let reads = 0;
+		const { store, projects, loop } = await setupWith(record, {
+			isIntegrated: async () => true,
+			startRun: integratedRun(record),
+			publishRelease: publishingRelease(record),
+			// Reads: the turn header (1) and the gate (2) name the reviewed base, so
+			// the gate publishes; the publish's own read (3) sees the push that
+			// landed between the two reads.
+			resolveTarget: async () => {
+				reads += 1;
+				return {
+					target: "origin/main",
+					sha: reads <= 2 ? gateHead : moved,
+					warning: null,
+				};
+			},
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const task = await store.createTask("release v2.0.0");
+		await store.updateTask(task.id, {
+			stage: "merging",
+			state: "queued",
+			releaseVersion: "v2.0.0",
+			releaseNotes: "notes body",
+			base: gateHead,
+			worktree: "wt-x",
+			branch: "ott/rel",
+		});
+		await loop.runTurn(store.name, task.id);
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("needs_you");
+		// The refusal carries both heads in their seven-char form; the mutants put
+		// the full shas there instead.
+		expect(after.needsReason).toContain(
+			`the target moved past the commit the delta gate reviewed (${gateHead.slice(0, 7)} -> ${moved.slice(0, 7)}) between the gate's read and this publish: the late commits were never reviewed`,
+		);
+		expect(record.publishRelease).toHaveLength(0);
+		// Quiesce: drain the settle tail's voided dispatch children before the
+		// afterEach closes the store.
+		await loop.schedule();
+		await flushPromises();
+	});
+
+	test("a settled delta's notes carry no not-reviewed mark: the round reviewed the range", async () => {
+		// kills: src/turn.ts:4644 [BooleanLiteral] — rangeReviewed false would add
+		// the "(not reviewed)" mark to the round's own commits in the settled
+		// notes; the settled round reviewed the whole base..head range.
+		const record = baseRecord();
+		const state = { head: "" };
+		const { store, projects, loop } = await setupWith(record, {
+			lateCommits: realLateCommits,
+			resolveTarget: async () => ({
+				target: "origin/main",
+				sha: state.head,
+				warning: null,
+			}),
+			publishRelease: publishingRelease(record),
+		});
+		projects.get(store.name)!.target = "origin/main";
+		// The late commit is an outside push, so lateCommits marks it reviewed:
+		// false — only the settled round's whole-range proof clears the mark.
+		const [base, head] = realRepo(store.path, [
+			"seed",
+			"feat: outside change",
+		]) as [string, string];
+		state.head = head;
+		const wt = join(store.worktreesDir, "r1");
+		execFileSync("git", ["worktree", "add", "-q", wt, "-b", "ott/r1", base], {
+			cwd: store.path,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		const task = await store.createTask("release v2.0.0");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			state: "queued",
+			releaseVersion: "v2.0.0",
+			releaseNotes: "## Bug fixes\n\n- seeded note",
+			base,
+			worktree: wt,
+			branch: "ott/r1",
+			sessionId: "s1",
+			// The queued round the gate stamps: the delta turn's supervisor input
+			// names the exact range the round reviews.
+			pendingPrompt: deltaReviewPrompt({
+				version: "v2.0.0",
+				base,
+				head,
+				commits: 1,
+			}),
+			pendingBy: "supervisor",
+			deltaReviews: 1,
+			deltaReviewHead: head,
+			deltaRetries: 0,
+		});
+		await loop.runTurn(store.name, task.id);
+		await eventually(async () => {
+			const t = await store.getTask(task.id);
+			return t?.stage === "done" || t?.state === "needs_you";
+		});
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("done");
+		expect(after.base).toBe(head);
+		expect(after.deltaReviews).toBe(1);
+		// The publish ran on the settled base with the settled notes: the round's
+		// commits join the notes without the mark.
+		expect(record.publishRelease[0]).toMatchObject({
+			reviewed: head,
+			sha: head,
+			notes: after.releaseNotes,
+		});
+		expect(after.releaseNotes).toContain("- feat: outside change");
+		expect(after.releaseNotes).not.toContain("not reviewed");
+		// Quiesce: drain the settle tail's voided dispatch children before the
+		// afterEach closes the store.
+		await loop.schedule();
+		await flushPromises();
+	});
+
+	test("a release card with no base at the gate publishes with a null gate head", async () => {
+		// kills: src/turn.ts:4532 [ObjectLiteral] — an emptied decision's undefined
+		// head trips the refusal and parks the card.
+		// mutation reason: src/turn.ts:4532:37 [StringLiteral] — the "publish" kind
+		// literal is unobservable: both deltaGate consumers (src/turn.ts:5192 and
+		// :13029) test only "queue" and "park" and fall through to
+		// publishReleaseCard for every other kind.
+		// kills: src/turn.ts:4749 [ConditionalExpression] — the gateHead-operand
+		// true mutant refuses a publish whose gate head is null.
+		const record = baseRecord();
+		const cell: { store: ProjectStore | null; id: string } = {
+			store: null,
+			id: "",
+		};
+		const { store, projects, loop } = await setupWith(record, {
+			// The settled round's late read races the card's base away (the row
+			// race the gate's no-base branch defends): the gate's re-read finds no
+			// base and must still publish, with a null gate head.
+			lateCommits: async () => {
+				await cell.store!.updateTask(cell.id, { base: null });
+				return null;
+			},
+			resolveTarget: async () => ({
+				target: "origin/main",
+				sha: "pubread01",
+				warning: null,
+			}),
+			publishRelease: publishingRelease(record),
+		});
+		cell.store = store;
+		projects.get(store.name)!.target = "origin/main";
+		// The delta turn's prep checks the worktree out at the round's head, so the
+		// fixture needs the real repo and worktree the neighboring settled-delta
+		// test builds.
+		const [base, head] = realRepo(store.path, [
+			"seed",
+			"fix: the found bug",
+		]) as [string, string];
+		const wt = join(store.worktreesDir, "r1");
+		execFileSync("git", ["worktree", "add", "-q", wt, "-b", "ott/r1", base], {
+			cwd: store.path,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		const task = await store.createTask("release v2.0.0");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			state: "queued",
+			releaseVersion: "v2.0.0",
+			releaseNotes: "notes body",
+			base,
+			worktree: wt,
+			branch: "ott/r1",
+			sessionId: "s1",
+			pendingPrompt: deltaReviewPrompt({
+				version: "v2.0.0",
+				base,
+				head,
+				commits: 1,
+			}),
+			pendingBy: "supervisor",
+			deltaReviews: 1,
+			deltaReviewHead: head,
+			deltaRetries: 0,
+		});
+		cell.id = task.id;
+		await loop.runTurn(store.name, task.id);
+		await eventually(async () => {
+			const t = await store.getTask(task.id);
+			return t?.stage === "done" || t?.state === "needs_you";
+		});
+		const after = (await store.getTask(task.id))!;
+		// The gate's no-base decision publishes with a null gate head: the tag goes
+		// on the publish's own read and no refusal parks the card.
+		expect(after.stage).toBe("done");
+		expect(after.base).toBeNull();
+		expect(record.publishRelease).toHaveLength(1);
+		expect(record.publishRelease[0]).toMatchObject({
+			reviewed: base,
+			sha: "pubread01",
+		});
+		// Quiesce: drain the settle tail's voided dispatch children before the
+		// afterEach closes the store.
+		await loop.schedule();
+		await flushPromises();
+	});
+
+	test("a vanished card row at the gate publishes once the row is back", async () => {
+		// mutation reason: src/turn.ts:4530:40 [StringLiteral] — the "publish" kind
+		// literal is unobservable: both deltaGate consumers (src/turn.ts:5192 and
+		// :13029) test only "queue" and "park" and fall through to
+		// publishReleaseCard for every other kind.
+		// kills: src/turn.ts:4530 [ObjectLiteral] — an emptied decision's undefined
+		// head trips the refusal once the row is back, instead of publishing with
+		// the null gate head.
+		const record = baseRecord();
+		const cell: { store: ProjectStore | null; id: string } = {
+			store: null,
+			id: "",
+		};
+		type RawTaskRow = Record<string, string | number | null>;
+		let snapshot: RawTaskRow | null = null;
+		let vanished = false;
+		/** The store's own SQLite connection (bun:sql): the db file sits under the
+		 * store's exclusive lock, so row surgery must run on its connection. */
+		const storeDb = (at: ProjectStore): SQLiteDatabase =>
+			(at as unknown as { db: SQLiteDatabase }).db;
+		const restore = async (): Promise<void> => {
+			const row = snapshot;
+			const at = cell.store;
+			if (row === null || at === null) return;
+			const cols = Object.keys(row);
+			await storeDb(at).run(
+				`INSERT INTO tasks (${cols.map((c) => `"${c}"`).join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`,
+				cols.map((c) => row[c]),
+			);
+			vanished = false;
+		};
+		const { store, projects, loop } = await setupWith(record, {
+			// The settled round's late read deletes the card row (through the
+			// store's own connection, under its lock): the gate's re-read finds it
+			// gone and must still decide publish, with a null gate head.
+			lateCommits: async () => {
+				const raw = storeDb(cell.store!);
+				const select = raw.query<RawTaskRow, [string]>(
+					"SELECT * FROM tasks WHERE id = ?",
+				);
+				snapshot = (await select.get(cell.id)) ?? null;
+				await raw.run("DELETE FROM tasks WHERE id = ?", [cell.id]);
+				vanished = true;
+				return null;
+			},
+			// The publish's own read: the row is back by now, so the claim succeeds
+			// and the tag goes on that read.
+			resolveTarget: async () => {
+				if (vanished) await restore();
+				return {
+					target: "origin/main",
+					sha: "pubread01",
+					warning: null,
+				};
+			},
+			publishRelease: publishingRelease(record),
+		});
+		cell.store = store;
+		projects.get(store.name)!.target = "origin/main";
+		// The delta turn's prep checks the worktree out at the round's head, so the
+		// fixture needs the real repo and worktree the neighboring settled-delta
+		// test builds.
+		const [base, head] = realRepo(store.path, [
+			"seed",
+			"fix: the found bug",
+		]) as [string, string];
+		const wt = join(store.worktreesDir, "r1");
+		execFileSync("git", ["worktree", "add", "-q", wt, "-b", "ott/r1", base], {
+			cwd: store.path,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		const task = await store.createTask("release v2.0.0");
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			state: "queued",
+			releaseVersion: "v2.0.0",
+			releaseNotes: "notes body",
+			base,
+			worktree: wt,
+			branch: "ott/r1",
+			sessionId: "s1",
+			pendingPrompt: deltaReviewPrompt({
+				version: "v2.0.0",
+				base,
+				head,
+				commits: 1,
+			}),
+			pendingBy: "supervisor",
+			deltaReviews: 1,
+			deltaReviewHead: head,
+			deltaRetries: 0,
+		});
+		cell.id = task.id;
+		await loop.runTurn(store.name, task.id);
+		await eventually(async () => {
+			const t = await store.getTask(task.id);
+			return t?.stage === "done" || t?.state === "needs_you";
+		});
+		const after = (await store.getTask(task.id))!;
+		// The gate's vanished-row decision publishes with a null gate head: the
+		// restored row lands done and the tag carries the publish's own read.
+		expect(after.stage).toBe("done");
+		expect(after.base).toBe(base);
+		expect(record.publishRelease).toHaveLength(1);
+		expect(record.publishRelease[0]).toMatchObject({
+			reviewed: base,
+			sha: "pubread01",
+		});
+		// Quiesce: drain the settle tail's voided dispatch children before the
+		// afterEach closes the store.
+		await loop.schedule();
+		await flushPromises();
 	});
 });
 

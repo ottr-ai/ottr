@@ -152,6 +152,44 @@ describe("handleLlm", () => {
 		expect(seen.map((s) => s.path)).toEqual(["/v1/models"]);
 	});
 
+	test("every model-call and model-list route reaches the gateway, prefix stripped", async () => {
+		// kills: src/llmProxy.ts:115,116,117,119 [BooleanLiteral]. Each allowed route must
+		// stay in LLM_PATHS, or it answers 404 instead of reaching the gateway. The tests
+		// above already cover /v1/pi/stream and /v1/models.
+		const token = tokens.issue(grant);
+		seen.length = 0;
+		for (const p of [
+			"/llm/v1/chat/completions",
+			"/llm/v1/messages",
+			"/llm/v1/responses",
+			"/llm/v1/pi/models",
+		]) {
+			const res = await fetch(at(p), {
+				headers: { authorization: `Bearer ${token}` },
+			});
+			expect(res.status).toBe(201);
+		}
+		expect(seen.map((s) => s.path)).toEqual([
+			"/v1/chat/completions",
+			"/v1/messages",
+			"/v1/responses",
+			"/v1/pi/models",
+		]);
+	});
+
+	test("a disallowed route answers 404 with the proxy's own body and never reaches the gateway", async () => {
+		// kills: src/llmProxy.ts:131 [StringLiteral]. The 404 body is the proxy's own text,
+		// and the request must not reach the gateway under the board's bearer.
+		const token = tokens.issue(grant);
+		seen.length = 0;
+		const res = await fetch(at("/llm/v1/usage"), {
+			headers: { authorization: `Bearer ${token}` },
+		});
+		expect(res.status).toBe(404);
+		expect(await res.text()).toBe("not found\n");
+		expect(seen).toEqual([]);
+	});
+
 	test("no token, an unknown or a revoked token gets 401 and never reaches the gateway", async () => {
 		const token = tokens.issue(grant);
 		tokens.revoke(token);

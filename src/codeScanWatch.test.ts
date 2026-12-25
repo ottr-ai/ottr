@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -724,6 +724,37 @@ describe("createCodeScanWatcher", () => {
 		).toEqual([followUp.id]);
 	});
 
+	test("a running card that loses its rows rebuilds its prompt with its own rule", async () => {
+		const s = await setup();
+		await s.store.setSettings({ codeScanAutoStart: true });
+		s.open([alert(1, { rule: "js/a" }), alert(5, { rule: "js/b" })]);
+		await s.watcher.tick();
+		const a = await cardByTitle(s, "Code scanning: js/a (1 alerts)");
+		const b = await cardByTitle(s, "Code scanning: js/b (1 alerts)");
+		await s.store.updateTask(a!.id, { stage: "in_progress", state: "running" });
+		s.advance(60_000);
+		// #1 closes while the js/a card runs: the removal pass empties its rows,
+		// and the prompt rebuild falls back to the rule the tick's row scan
+		// recorded for this card — not the empty string, not another card's rule.
+		s.open([alert(5, { rule: "js/b" })]);
+		await s.watcher.tick();
+		const still = await s.store.getTask(a!.id);
+		expect(still!.cancelledAt).toBeNull();
+		// kills: src/codeScanWatch.ts:390 [CallExpression]
+		// The row-keyed lookup feeds the emptied card's prompt rebuild: without
+		// the ruleByTask.set call, the rebuild falls to `?? ""` and the head
+		// line loses the rule.
+		expect(still!.prompt).toBe(
+			codeScanCardPrompt({ repo: "o/r", rule: "js/a", total: 0, alerts: [] }),
+		);
+		// The untouched card keeps its own prompt: the scan keyed the rule on
+		// the card's own rows.
+		const other = await s.store.getTask(b!.id);
+		expect(other!.prompt).toContain("rule js/b: 1 open alert(s)");
+		expect(other!.prompt).toContain("#5 high src/a.ts:7 - msg 5");
+		expect(s.watcher.pollStatus("p")).toEqual({ at: T0 + 60_000, error: null });
+	});
+
 	test("a follow-up waits while the started card is in flight and files after it lands", async () => {
 		const s = await setup();
 		await s.store.setSettings({ codeScanAutoStart: true });
@@ -1096,6 +1127,74 @@ describe("createCodeScanWatcher", () => {
 			taskId: fresh.id,
 			skipped: false,
 		});
+	});
+
+	test("the refile gate splits on the reset count: zero drops nothing, a positive count re-files", async () => {
+		const s = await setup();
+		// The gate calls resetCodeScanSkipped whenever a new number and a free
+		// slot exist; its count decides the dead-row drop. Wrap it to read the
+		// boundary counts, and record the rule's card reads: the drop's row scan
+		// runs only on a positive count.
+		const resetCounts: number[] = [];
+		const realReset = s.store.resetCodeScanSkipped.bind(s.store);
+		const resetSpy = spyOn(s.store, "resetCodeScanSkipped");
+		resetSpy.mockImplementation(async (rule: string) => {
+			const count = await realReset(rule);
+			resetCounts.push(count);
+			return count;
+		});
+		const cardReadSpy = spyOn(s.store, "codeScanRuleCards");
+		try {
+			// Zero: a rule with no rows at all. The gate reads a reset count of 0
+			// and must skip the dead-row drop; the rule files its card through
+			// the plain fresh path alone.
+			s.open([alert(1, { rule: "js/a" })]);
+			await s.watcher.tick();
+			expect(resetSpy.mock.calls.map(([rule]) => rule)).toEqual(["js/a"]);
+			expect(resetCounts).toEqual([0]);
+			// kills: src/codeScanWatch.ts:523 [EqualityOperator]
+			// A zero count takes the no-refile branch: the drop's row scan never
+			// runs, so the tick reads the rule's cards exactly once. The `>= 0`
+			// mutant runs the drop, visible as a second codeScanRuleCards read.
+			expect(cardReadSpy.mock.calls.map(([rule]) => rule)).toEqual(["js/a"]);
+			const first = (await s.cards())[0]!;
+			expect(first.title).toBe("Code scanning: js/a (1 alerts)");
+			expect(await s.store.getCodeScanAlert(1)).toMatchObject({
+				taskId: first.id,
+				skipped: false,
+			});
+			// Positive: cancel the card, keep its row skipped, and add a new
+			// number. The gate now reads a count of 1 and re-files: the skipped
+			// row is dropped and every open alert lands on one fresh card.
+			await s.store.cancelCodeScanCard(first.id, T0);
+			s.advance(60_000);
+			resetCounts.length = 0;
+			cardReadSpy.mockClear();
+			s.open([alert(1, { rule: "js/a" }), alert(2, { rule: "js/a" })]);
+			await s.watcher.tick();
+			expect(resetCounts).toEqual([1]);
+			// mutation reason: the drop's `dead.length > 0` guard at
+			// src/codeScanWatch.ts:529 flips to `>=` without behavior change —
+			// removeCodeScanAlerts([]) returns [] without writing, so the extra
+			// call is invisible. The same holds for the hasNew loop's `break` at
+			// src/codeScanWatch.ts:517: hasNew is already true, and the leftover
+			// iterations only repeat row reads.
+			const fresh = (await s.cards()).find((c) => c.id !== first.id)!;
+			expect(fresh.cancelledAt).toBeNull();
+			expect(fresh.title).toBe("Code scanning: js/a (2 alerts)");
+			expect(await s.store.getCodeScanAlert(1)).toMatchObject({
+				taskId: fresh.id,
+				skipped: false,
+			});
+			expect(await s.store.getCodeScanAlert(2)).toMatchObject({
+				taskId: fresh.id,
+				skipped: false,
+			});
+			expect((await s.store.getTask(first.id))!.cancelledAt).not.toBeNull();
+		} finally {
+			resetSpy.mockRestore();
+			cardReadSpy.mockRestore();
+		}
 	});
 
 	test("a cancelled follow-up beside a landed card never re-files its numbers", async () => {

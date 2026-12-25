@@ -393,6 +393,9 @@ function startRunner(
 		) => { code: number | null; stdout: string; stderr: string } | null;
 		/** Extra exec behavior on top of the recording: snapshot at mkfs time, etc. */
 		exec?: Exec;
+		/** Extra VmRunnerOptions fields, e.g. the copy-out cap overrides the env parser
+		 * (readVmRunnerEnv) produces in production. */
+		over?: Partial<VmRunnerOptions>;
 	} = {},
 ): TestRunner {
 	const stateDir = mkdtempSync(join(root, "state-"));
@@ -430,6 +433,7 @@ function startRunner(
 		dataRoot,
 		homeRoot,
 		bootTimeoutMs: 5000,
+		...o.over,
 	});
 	stoppers.push(() => server.stop(true));
 	return {
@@ -934,6 +938,123 @@ describe("vm-runner /run", () => {
 		expect(readFileSync(join(sessions, "mine.jsonl"), "utf8")).toBe("updated");
 		expect(readFileSync(join(sessions, "fresh.jsonl"), "utf8")).toBe("new");
 		expect(sentinelOf(text)?.exitCode).toBe(0);
+	});
+
+	// The copy-out caps are runner options: readVmRunnerEnv parses the
+	// OTTR_VM_COPY_OUT_MAX_* env values into them (pinned in "sizes and env"). Each
+	// test sets a non-default cap and asserts the extract trips exactly at it, and
+	// that a failed dir only notes the failure and keeps the turn's result.
+	test("a copy-out member cap override ends the extract at the first member past it", async () => {
+		// kills: src/vmRunner.ts:1856 [LogicalOperator ?? -> &&]
+		let proj = "";
+		const r = startRunner({
+			over: { copyOutMaxMembers: 3 },
+			script: {
+				files: () =>
+					rawTar(
+						[1, 2, 3, 4].map((i) => ({
+							name: `${proj.slice(1)}/sessions/f${i}.jsonl`,
+							content: `run ${i}`,
+						})),
+					),
+			},
+		});
+		proj = join(r.dataRoot, "proj");
+		const sessions = join(proj, "sessions");
+		mkdirSync(sessions);
+		const res = await post(r.url, "/run", request({ copyOut: [sessions] }));
+		const text = await res.text();
+		expect(text).toContain(
+			`vm-runner: copy-out of ${sessions} failed: copy-out member budget exceeded (3 members)`,
+		);
+		expect(readFileSync(join(sessions, "f1.jsonl"), "utf8")).toBe("run 1");
+		expect(readFileSync(join(sessions, "f2.jsonl"), "utf8")).toBe("run 2");
+		expect(readFileSync(join(sessions, "f3.jsonl"), "utf8")).toBe("run 3");
+		expect(existsSync(join(sessions, "f4.jsonl"))).toBe(false);
+		expect(sentinelOf(text)?.exitCode).toBe(0);
+	});
+
+	test("a copy-out entry cap override stops the extract before the create past it", async () => {
+		// kills: src/vmRunner.ts:1857 [LogicalOperator ?? -> &&]
+		let proj = "";
+		const r = startRunner({
+			over: { copyOutMaxEntries: 2 },
+			script: {
+				files: () =>
+					rawTar([
+						{ name: `${proj.slice(1)}/sessions/f1.jsonl`, content: "run 1" },
+						{ name: `${proj.slice(1)}/sessions/f2.jsonl`, content: "run 2" },
+						{ name: `${proj.slice(1)}/sessions/f3.jsonl`, content: "run 3" },
+					]),
+			},
+		});
+		proj = join(r.dataRoot, "proj");
+		const sessions = join(proj, "sessions");
+		mkdirSync(sessions); // pre-created: every entry count comes from the file creates
+		const res = await post(r.url, "/run", request({ copyOut: [sessions] }));
+		const text = await res.text();
+		expect(text).toContain(
+			`vm-runner: copy-out of ${sessions} failed: copy-out entry budget exceeded (2 created entries)`,
+		);
+		expect(readFileSync(join(sessions, "f1.jsonl"), "utf8")).toBe("run 1");
+		expect(readFileSync(join(sessions, "f2.jsonl"), "utf8")).toBe("run 2");
+		expect(existsSync(join(sessions, "f3.jsonl"))).toBe(false);
+		expect(sentinelOf(text)?.exitCode).toBe(0);
+	});
+
+	test("a copy-out refused-byte cap override fails the dir at the first name past it", async () => {
+		// kills: src/vmRunner.ts:1859 [LogicalOperator ?? -> &&]
+		let proj = "";
+		const r = startRunner({
+			over: { copyOutMaxRefusedBytes: 64 },
+			script: {
+				files: () =>
+					rawTar([
+						{ name: `${proj.slice(1)}/sessions/f1.jsonl`, content: "run 1" },
+						{ name: `outside/${"r".repeat(80)}`, content: "" },
+					]),
+			},
+		});
+		proj = join(r.dataRoot, "proj");
+		const sessions = join(proj, "sessions");
+		mkdirSync(sessions);
+		const res = await post(r.url, "/run", request({ copyOut: [sessions] }));
+		const text = await res.text();
+		// The 88-byte refused name crosses the 64-byte cap: the dir fails with the
+		// cap error, the earlier file stays, and no per-name refused note goes out.
+		expect(text).toContain(
+			`vm-runner: copy-out of ${sessions} failed: copy-out refused-name budget exceeded (64 bytes)`,
+		);
+		expect(readFileSync(join(sessions, "f1.jsonl"), "utf8")).toBe("run 1");
+		expect(text).not.toContain("vm-runner: refused copy-out of ");
+		expect(sentinelOf(text)?.exitCode).toBe(0);
+	});
+
+	test("with no copy-out cap overrides the extract applies the documented defaults", async () => {
+		// With the option fields unset, each cap falls back to its COPY_OUT_MAX_*
+		// constant (the same values the env parser documents); the constants'
+		// numbers are pinned in "sizes and env". A small transfer only shows the
+		// fallback path working: files land and the refused name is only recorded.
+		let proj = "";
+		const r = startRunner({
+			script: {
+				files: () =>
+					rawTar([
+						{ name: `${proj.slice(1)}/sessions/f1.jsonl`, content: "run 1" },
+						{ name: `${proj.slice(1)}/sessions/f2.jsonl`, content: "run 2" },
+						{ name: "outside/x.txt", content: "" },
+					]),
+			},
+		});
+		proj = join(r.dataRoot, "proj");
+		const sessions = join(proj, "sessions");
+		mkdirSync(sessions);
+		const res = await post(r.url, "/run", request({ copyOut: [sessions] }));
+		const text = await res.text();
+		expect(readFileSync(join(sessions, "f1.jsonl"), "utf8")).toBe("run 1");
+		expect(readFileSync(join(sessions, "f2.jsonl"), "utf8")).toBe("run 2");
+		expect(text).toContain("vm-runner: refused copy-out of outside/x.txt\n");
+		expect(text).not.toContain("vm-runner: copy-out of ");
 	});
 
 	test("answers busy at OTTR_VM_MAX and takes a run again once a slot frees", async () => {
@@ -2440,6 +2561,36 @@ describe("tar", () => {
 	);
 
 	test.skipIf(!linux)(
+		"copy-out throws at the entry cap on the file create itself",
+		async () => {
+			// kills: src/vmRunner.ts:702 [CallExpression countEntry() removed]
+			const dataRoot = mkdtempSync(join(root, "entries-file-"));
+			const proj = join(dataRoot, "proj");
+			mkdirSync(proj);
+			// The parents all exist, so no dir creation counts: two files land and
+			// the third throws at the create before its write.
+			await expect(
+				extractCopyOut(
+					bodyOf(
+						rawTar([
+							{ name: `${proj.slice(1)}/f1.txt`, content: "one" },
+							{ name: `${proj.slice(1)}/f2.txt`, content: "two" },
+							{ name: `${proj.slice(1)}/f3.txt`, content: "three" },
+						]),
+					),
+					proj,
+					proj,
+					new Set(),
+					{ maxEntries: 2 },
+				),
+			).rejects.toThrow("entry budget exceeded (2 created entries)");
+			expect(readFileSync(join(proj, "f1.txt"), "utf8")).toBe("one");
+			expect(readFileSync(join(proj, "f2.txt"), "utf8")).toBe("two");
+			expect(existsSync(join(proj, "f3.txt"))).toBe(false);
+		},
+	);
+
+	test.skipIf(!linux)(
 		"copy-out throws at the refused-name byte cap before recording the name past it",
 		async () => {
 			const dataRoot = mkdtempSync(join(root, "refused-cap-"));
@@ -2468,6 +2619,46 @@ describe("tar", () => {
 				),
 			).rejects.toThrow("refused-name budget exceeded (2048 bytes)");
 			expect(readdirSync(proj)).toEqual([]);
+		},
+	);
+
+	test.skipIf(!linux)(
+		"the refused-byte budget admits the exact boundary and throws one byte past it",
+		async () => {
+			// kills: src/vmRunner.ts:657 [EqualityOperator > -> >=]
+			// kills: src/vmRunner.ts:657 [ArithmeticOperator + -> -]
+			const dataRoot = mkdtempSync(join(root, "refused-bound-"));
+			const proj = join(dataRoot, "proj");
+			mkdirSync(proj);
+			// At the boundary: the name's 10 bytes fill the 10-byte cap exactly and
+			// are recorded, not refused with the budget error.
+			const fits = await extractCopyOut(
+				bodyOf(rawTar([{ name: "a".repeat(10), content: "" }])),
+				proj,
+				proj,
+				new Set(),
+				{ maxRefusedBytes: 10 },
+			);
+			expect(fits.written).toEqual([]);
+			expect(fits.refused).toEqual(["a".repeat(10)]);
+			// One byte past: the second name crosses the filled cap, the extract
+			// throws the cap error, and the name is not recorded after it.
+			const proj2 = join(dataRoot, "proj2");
+			mkdirSync(proj2);
+			await expect(
+				extractCopyOut(
+					bodyOf(
+						rawTar([
+							{ name: "a".repeat(10), content: "" },
+							{ name: "b", content: "" },
+						]),
+					),
+					proj2,
+					proj2,
+					new Set(),
+					{ maxRefusedBytes: 10 },
+				),
+			).rejects.toThrow("refused-name budget exceeded (10 bytes)");
 		},
 	);
 
@@ -2560,6 +2751,33 @@ describe("tar", () => {
 				),
 			).rejects.toThrow("tar stream truncated");
 			expect(performance.now() - t0).toBeLessThan(1000);
+		},
+	);
+
+	test.skipIf(!linux)(
+		"copy-out records a refused name of exactly 256 chars whole and one past it short",
+		async () => {
+			// kills: src/vmRunner.ts:606 [EqualityOperator <= -> <]
+			const dataRoot = mkdtempSync(join(root, "refused-form-"));
+			const proj = join(dataRoot, "proj");
+			mkdirSync(proj);
+			const whole = "n".repeat(256);
+			const past = "n".repeat(257);
+			const out = await extractCopyOut(
+				bodyOf(
+					rawTar([
+						{ name: whole, content: "" },
+						{ name: past, content: "" },
+					]),
+				),
+				proj,
+				proj,
+				new Set(),
+			);
+			expect(out.written).toEqual([]);
+			// At the boundary the name stays whole; past it the short form holds
+			// the first 256 chars and the length.
+			expect(out.refused).toEqual([whole, `${whole}… (length 257)`]);
 		},
 	);
 

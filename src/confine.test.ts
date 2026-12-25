@@ -153,6 +153,42 @@ describe("openDir", () => {
 	});
 });
 
+describe("openDir onCreate budget hook", () => {
+	test("create calls onCreate once per missing dir, never for an existing one", () => {
+		const { anchor } = fixture();
+		const made: string[] = [];
+		const d = openDir(anchor, join(anchor, "a", "b"), {
+			create: true,
+			onCreate: () => made.push("x"),
+		});
+		d.close();
+		// kills: src/confine.ts:140 [EqualityOperator] the flipped check fires onCreate
+		// for the existing walk and skips it for the fresh one, so both halves fail.
+		// kills: src/confine.ts:205 [EqualityOperator] the flipped create flag stops the
+		// walk from making the dirs, and openDir below throws ENOENT.
+		// kills: src/confine.ts:205 [BooleanLiteral] `true` mutated to `false` stops the
+		// walk from making the dirs too, and openDir below throws ENOENT.
+		expect(made).toEqual(["x", "x"]);
+		expect(existsSync(join(anchor, "a", "b"))).toBe(true);
+		const again: string[] = [];
+		const d2 = openDir(anchor, join(anchor, "a", "b"), {
+			create: true,
+			onCreate: () => again.push("y"),
+		});
+		d2.close();
+		expect(again).toEqual([]);
+	});
+
+	test("without create, a missing dir is refused and never made", () => {
+		const { anchor } = fixture();
+		const target = join(anchor, "nope");
+		expect(code(() => openDir(anchor, target))).toBe("ENOENT");
+		// kills: src/confine.ts:205 [EqualityOperator] the flipped create flag turns a
+		// plain open into create:true, which makes the dir and returns instead of refusing.
+		expect(existsSync(target)).toBe(false);
+	});
+});
+
 describe("openBelow", () => {
 	test.skipIf(!linux)(
 		"descends two levels and reads through the held dir",
@@ -782,14 +818,60 @@ describe("a FIFO in place of the task log", () => {
 });
 
 describe("readRegularNoFollow", () => {
+	const fifoOk =
+		linux && spawnSync("sh", ["-c", "command -v mkfifo"]).status === 0;
+
+	/** Asserts the refusal by its exact message; a regex also matches mutant text. */
+	const exact = (fn: () => unknown, message: string) => {
+		try {
+			fn();
+			expect.unreachable();
+		} catch (err) {
+			expect((err as Error).message).toBe(message);
+		}
+	};
+
 	test("refuses a final symlink, not follows it", () => {
 		const { anchor } = fixture();
 		const target = join(anchor, "target");
 		writeFileSync(target, "secret bytes");
 		const link = join(anchor, "link");
 		symlinkSync(target, link);
-		expect(() => readRegularNoFollow(link, 1024 * 1024)).toThrow(
-			/refusing .*: a symlink/,
+		// kills: src/confine.ts:370 [EqualityOperator] the flipped check rethrows the raw
+		// ELOOP error, whose libuv text fails the equality below.
+		// kills: src/confine.ts:370 [StringLiteral] an empty code never matches ELOOP, so
+		// the raw ELOOP error escapes and fails the equality below.
+		// kills: src/confine.ts:371 [StringLiteral] the emptied message fails the equality.
+		// kills: src/confine.ts:369-373 [BlockStatement] the emptied catch reaches the read
+		// with fd undefined and throws a TypeError instead of this refusal.
+		exact(
+			() => readRegularNoFollow(link, 1024 * 1024),
+			`refusing ${link}: a symlink`,
+		);
+	});
+
+	test("refuses a symlink loop (ELOOP) with the same refusal", () => {
+		const { anchor } = fixture();
+		const loop = join(anchor, "loop");
+		// The target is the link itself, so the open fails with ELOOP at once.
+		symlinkSync("loop", loop);
+		exact(
+			() => readRegularNoFollow(loop, 1024 * 1024),
+			`refusing ${loop}: a symlink`,
+		);
+	});
+
+	test.skipIf(!fifoOk)("refuses a planted FIFO without hanging", () => {
+		const { anchor } = fixture();
+		const f = join(anchor, "f");
+		expect(spawnSync("mkfifo", [f]).status).toBe(0);
+		expect(lstatSync(f).isFIFO()).toBe(true);
+		// O_NONBLOCK makes the open return at once with no writer; readBoundedSync
+		// (confine.ts:375) then refuses the non-regular entry by its exact message. No
+		// in-range mutant changes this path; the assertion pins it against regressions.
+		exact(
+			() => readRegularNoFollow(f, 1024 * 1024),
+			`refusing ${f}: not a regular file`,
 		);
 	});
 

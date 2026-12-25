@@ -1556,6 +1556,71 @@ describe("release notes composed once over the full range", () => {
 			diff: null,
 		});
 	}, 60_000);
+
+	test("the mark lands on the composed bullet only, never on a heading it names", async () => {
+		// kills: src/release.ts:1106 [StringLiteral]. The mark matches only lines that
+		// start with "- ".
+		// mutation reason: src/release.ts:172 [MethodExpression] — subjects come from
+		// git log %s, which git already trims, so removing .trim() cannot change a bullet.
+		// mutation reason: src/release.ts:1101 [MethodExpression] — a null in the texts
+		// set never matches a string line, and an all-null set still marks no line.
+		const version = "v1.10.0";
+		await must(main, "tag", "v1.9.0");
+		const reviewed = await commit("fix: reviewed thing");
+		// "Bug fixes" is not a conventional subject, so it composes to the same text as
+		// the composer's own section heading. The heading must stay unmarked, the bullet
+		// takes the mark, and the scope and breaking prefixes must match the composition.
+		// The composer emits bullets newest-first (git log order), like the tests above.
+		await commit("fix(panel): late scope bug");
+		await commit("feat!: late break");
+		await commit("Update the readme");
+		await commit("Bug fixes");
+		const head = await commit("test: internal late");
+		const created = await composeRangeNotes({
+			mainPath: main,
+			sha: reviewed,
+			version,
+		});
+		expect(created).toEqual({
+			notes: "## Bug fixes\n\n- Reviewed thing",
+			releasable: true,
+		});
+		const out = await releaseNotesFor({
+			mainPath: main,
+			reviewed,
+			sha: head,
+			version,
+			notes: created!.notes,
+			marked: (await lateCommits(main, reviewed, head, []))!,
+		});
+		expect(out).toEqual({
+			notes:
+				"## New features\n\n- **Breaking:** Late break (not reviewed)\n\n## Bug fixes\n\n- panel: Late scope bug (not reviewed)\n- Reviewed thing\n\n## Changes\n\n- Bug fixes (not reviewed)\n- Update the readme (not reviewed)",
+			diff: null,
+		});
+	}, 60_000);
+
+	test("a full range with no releasable composition keeps the stored text and no diff", async () => {
+		// kills: src/release.ts:1169 [ConditionalExpression]. The diff stays null when the
+		// full range holds no releasable composition (docs only here); the ternary must
+		// run lineDiff only for a releasable full range.
+		const version = "v1.11.0";
+		await must(main, "tag", "v1.10.0");
+		const reviewed = await commit("docs: only notes");
+		const head = await commit("docs: another note");
+		const out = await releaseNotesFor({
+			mainPath: main,
+			reviewed,
+			sha: head,
+			version,
+			notes: "Planned.\n\n## Changes\n\n- Planned thing",
+			marked: (await lateCommits(main, reviewed, head, []))!,
+		});
+		expect(out).toEqual({
+			notes: "Planned.\n\n## Changes\n\n- Planned thing",
+			diff: null,
+		});
+	}, 60_000);
 });
 
 describe("lateNotes", () => {

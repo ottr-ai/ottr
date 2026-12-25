@@ -1031,4 +1031,32 @@ describe("OTTR-1549 planted FIFO and symlink in the sessions dir", () => {
 			expect(r.title).toBeNull();
 		},
 	);
+
+	test("a symlink loop with a session-file name returns null from both readers", () => {
+		const d = dir("ottr-1549-loop");
+		const f = join(d, "1_abc.jsonl");
+		// The target is the file name itself, so the open fails with ELOOP at once;
+		// in-process is safe here because the open cannot block the test process.
+		symlinkSync("1_abc.jsonl", f);
+		// The refusal is observable only as null: both exported readers of
+		// openTranscript (tailLines via sessionContext, latestTitle via
+		// firstSessionTitle) catch every open or stat error.
+		expect(sessionContext(d, "abc")).toBeNull();
+		expect(firstSessionTitle(d, "abc")).toBeNull();
+	});
+
+	// mutation reason: src/session.ts:219 [BlockStatement] — an emptied catch turns any
+	// open error into a later TypeError that the readers still catch, so both stay null.
+	// mutation reason: src/session.ts:220 [EqualityOperator] — flipped, the raw ELOOP
+	// error is rethrown instead of the refusal, and the readers catch both to null.
+	// mutation reason: src/session.ts:220 [StringLiteral] — an empty code never matches
+	// ELOOP, so the raw error is rethrown; the readers catch both to null.
+	// mutation reason: src/session.ts:221 [StringLiteral] — the emptied message is caught
+	// by the readers like the real one; both paths answer null.
+	// mutation reason: src/session.ts:226 [StringLiteral] — the emptied message is caught
+	// by the readers like the real one; both paths answer null.
+	// mutation reason: src/session.ts:228 [BlockStatement] — emptied, it only skips one
+	// closeSync on a refusal, which no cheap assertion can observe.
+	// mutation reason: src/session.ts:210-211 [LogicalOperator] — the `?? 0` fallbacks
+	// hold nonzero constants on every host, so `??` -> `||` cannot change behavior.
 });

@@ -512,6 +512,41 @@ describe("handleGit over real git", () => {
 			}
 		}, 60_000);
 	}
+
+	// The refusal must name the planted branch in the body and in the log line. Both
+	// strings are pinned exactly, so the two message templates cannot drift apart or
+	// lose their content (OTTR-1545).
+	test("the symref refusal names the planted branch in the body and the log", async () => {
+		// kills: src/gitHttp.ts:868 [StringLiteral]. The test also pins 867 and 869; the
+		// check at 866 and the git call at 863 die on the tests above.
+		const branchRef = join(main, ".git", "refs", "heads", "ott", "alp-1-x");
+		const branchSha = await must(main, "rev-parse", `refs/heads/${BRANCH}`);
+		const mainSha = await must(main, "rev-parse", "refs/heads/main");
+		writeFileSync(branchRef, "ref: refs/heads/main\n");
+		const before = logs.length;
+		try {
+			const line = `${mainSha} ${branchSha} refs/heads/${BRANCH}\0report-status\n`;
+			const pkt = `${(line.length + 4).toString(16).padStart(4, "0")}${line}0000`;
+			const res = await fetch(`${url()}/git-receive-pack`, {
+				method: "POST",
+				headers: {
+					authorization: `Bearer ${token}`,
+					"content-type": "application/x-git-receive-pack-request",
+				},
+				body: pkt,
+			});
+			expect(res.status).toBe(403);
+			expect(await res.text()).toBe(
+				"refs/heads/ott/alp-1-x is a symbolic ref or cannot be read; push refused\n",
+			);
+			expect(logs.length).toBe(before + 1);
+			expect(logs[logs.length - 1]).toBe(
+				"alpha/ALP-1: push refused: refs/heads/ott/alp-1-x is a symbolic ref or cannot be read; push refused",
+			);
+		} finally {
+			writeFileSync(branchRef, `${branchSha}\n`);
+		}
+	}, 60_000);
 });
 
 describe("receiveCommands", () => {

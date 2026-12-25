@@ -10,6 +10,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	symlinkSync,
@@ -18,12 +19,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { AGENT_DATA_SYNC_HEADER, AGENT_DATA_SYNC_OK } from "./agentDataSync.ts";
 import { fixtureGitEnv, GIT_REPO_ENV } from "./gitRepoEnv.ts";
 import {
 	appendSyncGateRun,
 	assertFlatGateHome,
 	checkCleanWorktree,
 	GATE_OUTPUT_CAP,
+	runAgentDataSyncGate,
 	runSyncGate,
 	runSyncGateQueued,
 	runSyncProjectsGate,
@@ -288,6 +291,20 @@ describe("appendSyncGateRun", () => {
 });
 
 describe("checkCleanWorktree", () => {
+	// Mutation reasons inside sealedGitBytes' spawn options, which every guard
+	// run below exercises: src/syncGate.ts:352 [ArrayDeclaration] — bun's spawn
+	// maps an empty stdio array to the default pipe triple and the sealed
+	// status reads no stdin, so the trio's removal changes nothing observable;
+	// :355 [OptionalChaining] — stdio pipes stdout and bun keeps the child's
+	// streams even when the spawn itself fails, so child.stdout is never null;
+	// :398 [BooleanLiteral] — with liveRefs=true the stub keeps a symbolic HEAD
+	// over the symlinked real refs, which resolve the branch to the same commit
+	// the written sha names, so the porcelain bytes stay identical. The :352
+	// [StringLiteral] empty stdio entries and [ObjectLiteral] options loss die
+	// in the runs below: the empty entries throw an Invalid stdio option
+	// (bun 1.4.5), and the lost options drop the sealed cwd; :402
+	// [StringLiteral] — an unknown toString encoding throws before any status
+	// is compared.
 	test("a committed tree passes", async () => {
 		const root = freshDir("clean");
 		seedWorktree(root);
@@ -308,6 +325,22 @@ describe("checkCleanWorktree", () => {
 		);
 		expect(guard.ok).toBe(false);
 		if (!guard.ok) expect(guard.status).toContain("AGENTS.md");
+	});
+
+	test("the guard's status lines are the porcelain v1 lines", async () => {
+		const root = freshDir("porcelain");
+		seedWorktree(root);
+		writeFileSync(join(root, "projects/ottr/AGENTS.md"), "uncommitted\n");
+		// kills: src/syncGate.ts:395 [StringLiteral] — a lost --porcelain makes
+		// the guard report git's long format, which never equals the machine
+		// line below.
+		const guard = await checkCleanWorktree(
+			root,
+			join(root, "alate"),
+			join(root, "home"),
+		);
+		expect(guard.ok).toBe(false);
+		if (!guard.ok) expect(guard.status).toBe(" M projects/ottr/AGENTS.md");
 	});
 
 	/** A clean-filter command that writes a marker outside every worktree: the
@@ -419,6 +452,82 @@ describe("checkCleanWorktree", () => {
 		);
 		expect(guard).toEqual({ ok: false, error: "not a git worktree" });
 	});
+
+	test("an unborn HEAD still answers through the seal: an orphan repo passes", async () => {
+		const root = freshDir("unborn");
+		const wt = join(root, "wt");
+		mkdirSync(wt, { recursive: true });
+		sh("git init -q -b main", wt);
+		// stubInputs keeps the stub HEAD symbolic for an unborn branch on purpose
+		// (src/worktree.ts): a checkout --orphan worktree must answer as plain git
+		// does, so an empty orphan repo is clean, not a refusal.
+		// mutation note: src/syncGate.ts:339 [ReturnStatement] — the fall-through
+		// dereferences stub.pins (undefined on the failed stub) and throws before
+		// any spawn, which the non-git-dir refusal below already kills; its
+		// negation dies in "a committed tree passes".
+		expect(
+			await checkCleanWorktree(wt, join(root, "alate"), join(root, "home")),
+		).toEqual({ ok: true });
+	});
+
+	test("a PATH without git breaks only the sealed spawn and refuses without bytes", async () => {
+		const root = freshDir("spawnerr");
+		seedWorktree(root);
+		// The sealed spawn's PATH comes from gateEnv, which reads process.env.PATH
+		// at call time, while openGitStub's own git resolves through Bun.which,
+		// which still finds /usr/bin/git when PATH carries no git dir — so this
+		// runtime PATH breaks exactly the sealed spawn (the "error" event,
+		// src/syncGate.ts:358): the query must refuse, and no bytes may be
+		// trusted.
+		const saved = process.env.PATH;
+		process.env.PATH = "/nonexistent-bin";
+		try {
+			// kills: src/syncGate.ts:358 [StringLiteral] — with the event name
+			// gone, bun treats the failed spawn's "error" event as unhandled and
+			// the run crashes instead of refusing.
+			// mutation reason: src/syncGate.ts:358 [ArrowFunction] — bun's spawn
+			// emits close(-2) after the failed spawn's "error" event, so the
+			// close handler still resolves the same null an empty error handler
+			// leaves (the earlier hang claim was wrong; the OTTR-1558 probe
+			// confirmed the mutant survives this test).
+			expect(
+				await checkCleanWorktree(root, join(root, "alate"), join(root, "home")),
+			).toEqual({ ok: false, error: "not a git worktree" });
+		} finally {
+			process.env.PATH = saved;
+		}
+	});
+
+	test("the sealed stub gitdir does not outlive the guard", async () => {
+		const root = freshDir("stubclose");
+		seedWorktree(root);
+		const head = execSync("git rev-parse HEAD", { cwd: root })
+			.toString()
+			.trim();
+		// kills: src/syncGate.ts:363 [BlockStatement] and :364 [CallExpression]
+		// — a skipped stub.close() leaves the guard's stub gitdir in the shared
+		// temp dir. The scan below flags any new ottr-git-* dir whose HEAD file
+		// is this worktree's resolved HEAD — a leak no parallel fixture can
+		// fake, because every other fixture's bytes hash to a different sha.
+		const before = new Set(
+			readdirSync(tmpdir()).filter((n) => n.startsWith("ottr-git-")),
+		);
+		expect(
+			await checkCleanWorktree(root, join(root, "alate"), join(root, "home")),
+		).toEqual({ ok: true });
+		const leaked = readdirSync(tmpdir())
+			.filter((n) => n.startsWith("ottr-git-") && !before.has(n))
+			.filter((n) => {
+				try {
+					return (
+						readFileSync(join(tmpdir(), n, "HEAD"), "utf8") === `${head}\n`
+					);
+				} catch {
+					return false;
+				}
+			});
+		expect(leaked).toEqual([]);
+	});
 });
 
 describe("syncGateFilesError", () => {
@@ -442,6 +551,12 @@ describe("syncGateFilesError", () => {
 	});
 });
 
+// Mutation reasons for runSyncGate's sealed head read (src/syncGate.ts): :733
+// [BooleanLiteral] liveRefs — rev-parse HEAD resolves through the stub's HEAD
+// file, never refs; :735 [StringLiteral] utf8 — an unknown toString encoding
+// throws before the head is tested; :735 [OptionalChaining] on headOut?. and
+// [0]?. — the clean guard refuses every case where headOut would be null, and
+// rev-parse's first line always exists, so `?.` never differs from `.`.
 describe("runSyncGate", () => {
 	test("spawns the documented command inside the HEAD snapshot and records it", async () => {
 		const root = freshDir("happy");
@@ -887,6 +1002,16 @@ describe("gate child env pinning", () => {
 	});
 });
 
+// Mutation reasons for changedFiles' sealed diff (src/syncGate.ts), which the
+// stale-skip and changed-classification runs below exercise: :603
+// [BooleanLiteral] liveRefs — the diff names two pinned shas and resolves no
+// ref names, so the refs symlink changes nothing; :610 [StringLiteral] utf8 —
+// an unknown toString encoding throws before any diff is read; :609
+// [MethodExpression] and :612 [ConditionalExpression] and [StringLiteral] —
+// git's -z diff always ends in NUL, so the split keeps one empty tail entry,
+// and that entry maps to no installed twin (installedTwin returns null for "")
+// and appears in no snapshot walk, so it reaches no decision; the
+// [EqualityOperator] and [StringLiteral] "\0" mutants die in the tests below.
 describe("stale-source skip (OTTR-1305)", () => {
 	test("an unchanged projects path whose twin differs is skipped: the child never sees the branch's bytes", async () => {
 		const root = freshDir("stale");
@@ -1275,4 +1400,223 @@ describe("agent-data uid cannot write the alate checkout", () => {
 			expect(existsSync(join(alateDir, "x"))).toBe(true);
 		},
 	);
+});
+
+/** The read gates resolve their ref through sealedGitBytes: ref main rides
+ *  liveRefs=true because the sealed stub's refs dir is empty and ref names
+ *  resolve only through the symlinked real refs (src/syncGate.ts:844). */
+describe("read gates resolve refs through the sealed stub", () => {
+	// mutation reason: src/syncGate.ts:844 [StringLiteral] — startsWith("") rides
+	// liveRefs on every rev: HEAD still resolves to the same commit without the
+	// symlinked refs (the stub's written sha) as with them (a symbolic HEAD over
+	// the symlinked real refs), `<sha>^{commit}` names no ref, and
+	// refs/heads/main already passes true, so nothing observable changes;
+	// src/syncGate.ts:846 [MethodExpression] x2 — git's rev-parse stdout is one
+	// `<sha>\n` line, the whole-buffer trim already cleans that line and the
+	// per-line trim cleans it when the whole-buffer trim is gone, so either
+	// trim's removal changes no head; :846 [StringLiteral] — the ?? fallback
+	// fires only on a failed query, and head is then only tested against the
+	// sha regex, whose refusal names rev, never head; :846 [StringLiteral] utf8
+	// — an unknown toString encoding throws before the head is tested; :846
+	// [OptionalChaining] on [0]?. — split("\n")[0] always exists when the chain
+	// runs because the null `out` case short-circuits before it (the `out?.`
+	// removal dies in the refusal test below).
+	test("a missing refs/heads/main records the exact refusal", async () => {
+		const root = freshDir("nomain");
+		const wt = join(root, "wt");
+		mkdirSync(wt, { recursive: true });
+		sh("git init -q -b ott/card", wt);
+		sh(
+			"git config user.email t@t && git config user.name t && git commit -qm base --allow-empty",
+			wt,
+		);
+		// kills: src/syncGate.ts:846 [OptionalChaining] — without `?.` the null
+		// query result throws instead of recording the refusal.
+		const record = await runSyncProjectsGate({
+			project: "agent-data",
+			worktree: wt,
+			alateDir: join(root, "alate"),
+			home: join(root, "home"),
+			workspaceRoot: workspaceRootFor(join(root, "agent-data")),
+			dataProject: "ottr",
+			ref: "main",
+		});
+		expect(record.code).toBe(null);
+		expect(record.error).toBe(
+			"cannot resolve refs/heads/main to a commit; nothing to read",
+		);
+		expect(record.head).toBeUndefined();
+	});
+
+	test("ref main resolves through the stub's live refs and hashes main's tree", async () => {
+		const root = freshDir("mainref");
+		const wt = join(root, "wt");
+		mkdirSync(wt, { recursive: true });
+		seedWorktree(wt);
+		mkdirSync(join(root, "ottr"), { recursive: true });
+		writeFileSync(join(root, "ottr/AGENTS.md"), "base agents\n");
+		const record = await runSyncProjectsGate({
+			project: "agent-data",
+			worktree: wt,
+			alateDir: join(root, "alate"),
+			home: join(root, "home"),
+			workspaceRoot: workspaceRootFor(join(root, "agent-data")),
+			dataProject: "ottr",
+			ref: "main",
+		});
+		expect(record.code).toBe(0);
+		expect(record.head).toBe(
+			execSync("git rev-parse main", { cwd: wt }).toString().trim(),
+		);
+		expect(record.files).toEqual([
+			{
+				path: "projects/ottr/AGENTS.md",
+				sourceSha256: shaOf("base agents\n"),
+				installedSha256: shaOf("base agents\n"),
+				match: true,
+			},
+		]);
+	});
+});
+
+/** The agent-data-sync gate reads the source AGENTS.md from the ref's commit
+ *  through sealedGitBytes (src/syncGate.ts:952), so the sealed spawn's
+ *  failure modes surface as the gate's problem lines. */
+describe("agent-data-sync gate", () => {
+	// mutation reason: src/syncGate.ts:957 [BooleanLiteral] — `git show
+	// <sha>:<path>` reads a blob by object id, never refs, so liveRefs changes
+	// nothing observable.
+	const seedAgentDataMain = (dir: string): void => {
+		mkdirSync(dir, { recursive: true });
+		sh("git init -q -b main", dir);
+		sh(
+			"git config user.email t@t && git config user.name t && git commit -qm base --allow-empty",
+			dir,
+		);
+	};
+
+	test("a matching machine copy passes with the ok line", async () => {
+		const root = freshDir("adhappy");
+		const wt = join(root, "wt");
+		mkdirSync(wt, { recursive: true });
+		seedWorktree(wt);
+		seedAgentDataMain(join(root, "agent-data"));
+		const ottrDir = join(root, "ottr-machine");
+		mkdirSync(ottrDir, { recursive: true });
+		writeFileSync(join(ottrDir, "AGENTS.md"), "card agents\n");
+		// kills: src/syncGate.ts:954 [StringLiteral] — a lost `show` subcommand
+		// fails the sealed query and turns the pass into a problem record;
+		// src/syncGate.ts:954 [ArrayDeclaration] — the emptied args list fails
+		// the query the same way.
+		const record = await runAgentDataSyncGate({
+			project: "agent-data",
+			worktree: wt,
+			alateDir: join(root, "alate"),
+			home: join(root, "home"),
+			ref: "head",
+			agentDataDir: join(root, "agent-data"),
+			ottrDir,
+		});
+		expect(record.code).toBe(0);
+		expect(record.head).toBe(
+			execSync("git rev-parse HEAD", { cwd: wt }).toString().trim(),
+		);
+		expect(record.truncated).toBe(false);
+		expect(record.output).toBe(`${AGENT_DATA_SYNC_OK}\n`);
+		expect(record.files).toEqual([
+			{
+				path: "projects/ottr/AGENTS.md",
+				sourceSha256: shaOf("card agents\n"),
+				installedSha256: shaOf("card agents\n"),
+				match: true,
+			},
+		]);
+	});
+
+	test("a missing blob fails the sealed query instead of a promisor fetch", async () => {
+		const root = freshDir("lazyfetch");
+		// The promisor remote (a local file:// checkout) holds the blob; the gate
+		// target holds the commit and trees only — a blob:none fetch with no
+		// checkout. The sealed `git show` must fail its query (GIT_NO_LAZY_FETCH=1,
+		// src/syncGate.ts:346) instead of fetching the blob through the promisor
+		// remote config the stub copies.
+		const src = join(root, "src");
+		mkdirSync(join(src, "projects/ottr"), { recursive: true });
+		writeFileSync(join(src, "projects/ottr/AGENTS.md"), "source agents\n");
+		sh("git init -q -b main", src);
+		sh(
+			"git config user.email t@t && git config user.name t && git config uploadpack.allowFilter true",
+			src,
+		);
+		sh("git add -A && git commit -qm base", src);
+		const wt = join(root, "wt");
+		mkdirSync(wt, { recursive: true });
+		sh("git init -q -b seed", wt);
+		sh(`git remote add origin file://${src}`, wt);
+		sh(
+			"git config remote.origin.promisor true && git config extensions.partialclone origin",
+			wt,
+		);
+		sh("git fetch --filter=blob:none origin refs/heads/main", wt);
+		const head = execSync("git rev-parse FETCH_HEAD", { cwd: wt })
+			.toString()
+			.trim();
+		sh(
+			`git update-ref refs/heads/main ${head} && git symbolic-ref HEAD refs/heads/main`,
+			wt,
+		);
+		// The committed file lands in the worktree and the index is rebuilt from
+		// the tree (git reset --mixed needs trees only), so the clean-tree guard
+		// sees stat-matched entries and hashes nothing — the blob stays absent.
+		mkdirSync(join(wt, "projects/ottr"), { recursive: true });
+		writeFileSync(join(wt, "projects/ottr/AGENTS.md"), "source agents\n");
+		sh("git reset -q --mixed", wt);
+		// Fixture sanity: the guard's plain status is clean and the blob is
+		// truly absent from the target's object store.
+		expect(
+			execSync("git status --porcelain", {
+				cwd: wt,
+				env: fixtureGitEnv(),
+			}).toString(),
+		).toBe("");
+		expect(() =>
+			sh(
+				`GIT_NO_LAZY_FETCH=1 git cat-file -e ${head}:projects/ottr/AGENTS.md`,
+				wt,
+			),
+		).toThrow();
+		seedAgentDataMain(join(root, "agent-data"));
+		const ottrDir = join(root, "ottr-machine");
+		mkdirSync(ottrDir, { recursive: true });
+		writeFileSync(join(ottrDir, "AGENTS.md"), "source agents\n");
+		// kills: src/syncGate.ts:346 [StringLiteral] — with the lazy fetch
+		// enabled, `git show` fetches the blob from the file:// remote and the
+		// gate passes where it must refuse;
+		// src/syncGate.ts:360 [ConditionalExpression] and
+		// src/syncGate.ts:360 [EqualityOperator] — returning the collected bytes
+		// for a failed close makes an empty source pass as present, which the
+		// exact problem line and the null sourceSha256 below both refuse.
+		const record = await runAgentDataSyncGate({
+			project: "agent-data",
+			worktree: wt,
+			alateDir: join(root, "alate"),
+			home: join(root, "home"),
+			ref: "head",
+			agentDataDir: join(root, "agent-data"),
+			ottrDir,
+		});
+		expect(record.code).toBe(1);
+		expect(record.head).toBe(head);
+		expect(record.output).toBe(
+			`${AGENT_DATA_SYNC_HEADER}\n  missing AGENTS.md copy: ${head}:projects/ottr/AGENTS.md\n`,
+		);
+		expect(record.files).toEqual([
+			{
+				path: "projects/ottr/AGENTS.md",
+				sourceSha256: null,
+				installedSha256: shaOf("source agents\n"),
+				match: false,
+			},
+		]);
+	});
 });
