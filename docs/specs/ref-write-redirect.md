@@ -17,6 +17,7 @@ card closes the sinks that remain.
 | 3 | `fetchPrHead` into `refs/ottr/pr/<n>` | turn pre-creates `refs/ottr` inside the sticky `refs/` (1770) and plants a symref leaf | the fetch follows it (same class as 1; found in this card's census, not in the task text) |
 | 4 | `recordLandedPush`, `pushBranch` post-push write, `deleteRemoteBranch` tracking delete | the alias of 2 | each traverses the turn-owned parent chain |
 | 5 | `mergeHoldMismatch`, `mergeHoldLanded` refspec into `refs/ottr/gate/<b>` (OTTR-1559) | turn pre-creates `refs/ottr` inside the sticky `refs/` and plants a symref leaf `gate/<b> -> refs/heads/<b>` | the fetch follows it; `refs/heads/<b>` force-moves to origin's tip outside the merge flow (verified at d7c30d00 on a guarded Linux host) |
+| 6 | `resolveTarget`'s default-branch read, `git symbolic-ref refs/remotes/origin/HEAD` (OTTR-1572) | turn rewrites the loose symref file in the turn-owned `.git/refs/remotes` to `ref: refs/remotes/origin/other` | no ref write redirects, but the merge target itself moved: `resolveTarget(main, true, originUrl)` answered `origin/other` (verified probe at OTTR-1559), so the merge turn rebased onto that branch and `serverFastForward` wrote and pushed its `refs/heads/<name>`. Closed on OTTR-1572: the board resolves the default branch from a server capture over the pinned origin URL (`git ls-remote --symref <pin> HEAD`, docs/specs/merge-target-branch.md); the plantable symref read runs only while no capture exists |
 
 Verified safe (no change needed):
 
@@ -86,9 +87,9 @@ Open gaps: (OTTR-1571) the reflog append that comes with a ref write follows sym
 turn owns `logs/refs/heads/ott`, `logs/refs/remotes` and the worktree admin dirs, so a
 planted log symlink makes a root ref write append to its target (probe: `git update-ref`
 appended to a file outside the repo; `core.logAllRefUpdates=false` does not stop it). The
-hardened writers write no reflog; the other card-branch writes still do. (OTTR-1572) a
-turn can rewrite `refs/remotes/origin/HEAD` and so choose the merge target of a project
-with no `targetBranch`.
+hardened writers write no reflog; the other card-branch writes still do. (OTTR-1572)
+closed: the default-branch read that chose the merge target moved to a server capture
+over the pinned origin URL (census row 6, docs/specs/merge-target-branch.md).
 
 ## Chosen design
 

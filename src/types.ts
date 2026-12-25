@@ -392,6 +392,15 @@ export interface ProjectSettings {
 	 * closed at the next push until the server pins again.
 	 */
 	originUrl: string | null;
+	/**
+	 * The default branch the server captured from the pinned origin (`git ls-remote
+	 * --symref <pin> HEAD`; docs/specs/merge-target-branch.md). A turn can rewrite the
+	 * clone's `refs/remotes/origin/HEAD` symref (OTTR-1572), so with no `targetBranch` the
+	 * board resolves the default branch from this capture, never from the symref. Captured
+	 * once where the origin URL is pinned; null (no origin, failed capture) falls back to
+	 * the symref read. Not operator-settable.
+	 */
+	originDefaultBranch: string | null;
 	/** Task id handle like OTTR; null = derived from the folder name. Uppercase letters and digits, at most 8. */
 	taskIdPrefix: string | null;
 	/** Name of the board-level Jira connection this project imports from; null = none. */

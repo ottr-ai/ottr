@@ -27,13 +27,23 @@ export type ProjectTreeArchive =
 export async function archiveProjectTree(
 	checkout: string,
 	ref: string,
-	opts: { originUrl: string | null; targetBranch: string | null },
+	opts: {
+		originUrl: string | null;
+		targetBranch: string | null;
+		originDefaultBranch: string | null;
+	},
 ): Promise<ProjectTreeArchive> {
 	let sha: string;
 	if (ref === "main") {
 		try {
 			sha = (
-				await resolveTarget(checkout, false, opts.originUrl, opts.targetBranch)
+				await resolveTarget(
+					checkout,
+					false,
+					opts.originUrl,
+					opts.targetBranch,
+					opts.originDefaultBranch,
+				)
 			).sha;
 		} catch (err) {
 			return {

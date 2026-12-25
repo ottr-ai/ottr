@@ -2544,6 +2544,7 @@ describe("settings", () => {
 			setupChecklist: false,
 			targetBranch: null,
 			originUrl: null,
+			originDefaultBranch: null,
 			taskIdPrefix: null,
 			nonProductPaths: [],
 		});
@@ -2597,6 +2598,7 @@ describe("settings", () => {
 			setupChecklist: false,
 			targetBranch: null,
 			originUrl: null,
+			originDefaultBranch: null,
 			taskIdPrefix: null,
 			nonProductPaths: [],
 		});
@@ -2676,6 +2678,28 @@ describe("settings", () => {
 		expect((await store.getSettings()).targetBranch).toBe("develop");
 		await store.setSettings({ targetBranch: null });
 		expect((await store.getSettings()).targetBranch).toBeNull();
+		await store.close();
+	});
+
+	test("originDefaultBranch persists across a reopen and a corrupt row keeps the default", async () => {
+		// The server captures this pin (OTTR-1572); the store only round-trips it.
+		const dir = join(root, "settings-origin-default-branch");
+		let store = await open(dir);
+		expect((await store.getSettings()).originDefaultBranch).toBeNull();
+		await store.setSettings({ originDefaultBranch: "trunk" });
+		await store.close();
+		store = await open(dir);
+		expect((await store.getSettings()).originDefaultBranch).toBe("trunk");
+		await store.close();
+		// A wrong-shape row keeps the null default, so resolution falls back to the
+		// turn-writable origin/HEAD read instead of surfacing a bogus branch.
+		const db = new Database(join(tasksDirFor(dir), "tasks.db"));
+		db.run("UPDATE settings SET value = '3' WHERE key = 'originDefaultBranch'");
+		db.close();
+		store = await open(dir);
+		expect((await store.getSettings()).originDefaultBranch).toBeNull();
+		await store.setSettings({ originDefaultBranch: null });
+		expect((await store.getSettings()).originDefaultBranch).toBeNull();
 		await store.close();
 	});
 

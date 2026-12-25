@@ -3305,7 +3305,13 @@ export function createTurnLoop(
 		// fails closed into the normal requeue.
 		if (settings.originUrl === null) return false;
 		const resolved = await ops
-			.resolveTarget(e.path, true, settings.originUrl, settings.targetBranch)
+			.resolveTarget(
+				e.path,
+				true,
+				settings.originUrl,
+				settings.targetBranch,
+				settings.originDefaultBranch,
+			)
 			.catch(() => null);
 		const target = resolved?.target ?? null;
 		if (target === null || !target.startsWith("origin/")) return false;
@@ -4416,6 +4422,7 @@ export function createTurnLoop(
 				true,
 				settings.originUrl,
 				settings.targetBranch,
+				settings.originDefaultBranch,
 			);
 		} catch (err) {
 			return { ok: false, error: errmsg(err), warning: null, refused: false };
@@ -5821,6 +5828,7 @@ export function createTurnLoop(
 			!task.worktree || !task.branch,
 			settings.originUrl,
 			settings.targetBranch,
+			settings.originDefaultBranch,
 		);
 		if (warning) await log(`! ${warning}`);
 		e.target = target;
@@ -6491,6 +6499,7 @@ export function createTurnLoop(
 			!task.worktree || !task.branch,
 			settings.originUrl,
 			settings.targetBranch,
+			settings.originDefaultBranch,
 		);
 		if (warning) await log(`! ${warning}`);
 		e.target = target;

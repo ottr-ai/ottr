@@ -1234,10 +1234,12 @@ export async function archReviewDelta(
  * 1. `targetBranch` set (project setting): target = `origin/<targetBranch>`; the main
  *    checkout's checked-out branch and its upstream stay irrelevant. A target that does
  *    not resolve fails loudly, never falls back to the checked-out branch.
- * 2. `targetBranch` null: `origin/HEAD` names the repo's default branch — target =
- *    `origin/<default>`. No `origin/HEAD` (solo repo, clone without it): today's
- *    derivation — the canonical `origin/<short>` for an origin upstream of the
- *    checked-out branch, else the upstream as registered, else the checked-out branch.
+ * 2. `targetBranch` null: the server-captured default branch (`defaultBranch` argument,
+ *    `originDefaultBranch` in settings, OTTR-1572) names the repo's default branch —
+ *    target = `origin/<default>`. No capture (no origin, a failed capture): the
+ *    plantable `origin/HEAD` symref read, else today's derivation — the canonical
+ *    `origin/<short>` for an origin upstream of the checked-out branch, else the
+ *    upstream as registered, else the checked-out branch.
  * fetch (before a new worktree): refresh the upstream first. A failed fetch only warns, but an upstream
  * that still doesn't resolve stops, instead of silently basing the work on the local branch.
  * The fetch names the server-pinned originUrl with an explicit refspec (R5-1,
@@ -1256,6 +1258,7 @@ export async function resolveTarget(
 	fetch = false,
 	originUrl: string | null = null,
 	targetBranch: string | null = null,
+	defaultBranch: string | null = null,
 ): Promise<{
 	target: string;
 	sha: string;
@@ -1288,8 +1291,23 @@ export async function resolveTarget(
 			fetchErrorNote: `cannot resolve origin/${targetBranch}`,
 		});
 	}
-	// The repo's default branch, when origin/HEAD names one; else the checked-out
-	// branch's upstream derivation below (byte-for-byte today's behavior).
+	// The repo's default branch, when the server captured it from the pinned origin
+	// (OTTR-1572): a turn can rewrite `refs/remotes/origin/HEAD` (a loose symref in the
+	// turn-owned `.git/refs/remotes`) to any other origin branch and so choose the merge
+	// target, so the plantable symref read only runs while no capture exists.
+	if (defaultBranch !== null) {
+		return resolveLadderTarget(mainPath, fetch, originUrl, {
+			target: `origin/${defaultBranch}`,
+			remote: "origin",
+			remoteRef: `refs/heads/${defaultBranch}`,
+			short: defaultBranch,
+			branch: defaultBranch,
+			upstream: "",
+			fetchErrorNote: `cannot resolve origin/${defaultBranch}`,
+		});
+	}
+	// No capture (no origin, a failed ls-remote at pin time): the plantable read below
+	// keeps the pre-OTTR-1572 behavior byte for byte.
 	const def = await git(
 		["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
 		mainPath,
@@ -2422,6 +2440,46 @@ export async function checkPinnedRemote(
 		const sub = /^remote\.(.+)\.[^.]+$/i.exec(key);
 		if (sub !== null && sub[1] === pinned)
 			return `repo config plants a remote named like the pinned origin: a remote.<…> section key would apply to the pinned call; remove that entry, the board pushes and fetches only the pinned URL`;
+	}
+	return null;
+}
+
+/**
+ * OTTR-1572: the origin's default branch, read over the pinned origin URL — the one
+ * default-branch source a work turn cannot write. The clone's `refs/remotes/origin/HEAD`
+ * is a loose symref inside the turn-owned `.git/refs/remotes`, so a turn can re-point it
+ * at any origin branch and choose the merge target; `ls-remote --symref` answers from the
+ * remote's own HEAD instead. The capture names the pinned URL, and checkPinnedRemote
+ * refuses the plantable config forms (an insteadOf rewrite, a remote named like the pin)
+ * first. Returns null on any failure — refused pin, unreachable origin, unborn HEAD, or a
+ * symref target that is not a bare branch name — so the caller keeps its previous pin or
+ * falls back to the turn-writable symref read, and never adopts a hostile name. The name
+ * shape mirrors parseTargetBranch's rule for the operator-set `targetBranch`.
+ */
+export async function pinnedDefaultBranch(
+	mainPath: string,
+	originUrl: string,
+): Promise<string | null> {
+	const guard = await checkPinnedRemote(mainPath, originUrl);
+	if (guard !== null) return null;
+	const r = await git(
+		["ls-remote", "--symref", "--", originUrl, "HEAD"],
+		mainPath,
+		20_000,
+	);
+	if (r.code !== 0) return null;
+	for (const line of r.stdout.split("\n")) {
+		const m = /^ref: (refs\/heads\/\S+)\tHEAD$/.exec(line);
+		const target = m?.[1];
+		if (target === undefined) continue;
+		const name = target.slice("refs/heads/".length);
+		return name.length > 0 &&
+			name.length <= 200 &&
+			!/[\p{Cc}\s]/u.test(name) &&
+			!name.startsWith("-") &&
+			!name.includes("..")
+			? name
+			: null;
 	}
 	return null;
 }

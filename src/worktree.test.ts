@@ -72,6 +72,7 @@ import {
 	originRemoteUrl,
 	parseKeptChoices,
 	parseNumstat,
+	pinnedDefaultBranch,
 	planKeptFinish,
 	pushBranch,
 	quarantineUntracked,
@@ -2255,6 +2256,33 @@ describe("pinned origin URL (OTTR-348)", () => {
 		}
 	}, 60_000);
 
+	test("pinnedDefaultBranch reads the origin's HEAD symref and refuses the planted pin forms (OTTR-1572)", async () => {
+		const f = fixture();
+		try {
+			// The bare's HEAD names main: the capture is the default branch the board
+			// merges into when no targetBranch is set.
+			expect(await pinnedDefaultBranch(f.main, f.bare)).toBe("main");
+			// An unborn origin HEAD (an origin awaiting its first push) captures nothing.
+			const empty = join(f.dir, "empty.git");
+			run(f.dir, "init", "-q", "--bare", empty);
+			expect(await pinnedDefaultBranch(f.main, empty)).toBeNull();
+			// A HEAD symref outside refs/heads is not a target: no adoption.
+			run(f.bare, "symbolic-ref", "HEAD", "refs/ottr/decoy");
+			expect(await pinnedDefaultBranch(f.main, f.bare)).toBeNull();
+			run(f.bare, "symbolic-ref", "HEAD", "refs/heads/main");
+			// The plantable pin forms stay refused, like every pinned call. The pin here
+			// is the raw path, so the rewrite base must prefix it and the planted
+			// remote section must carry the pin as its exact subsection name.
+			run(f.main, "config", "url.evil.insteadOf", f.dir);
+			expect(await pinnedDefaultBranch(f.main, f.bare)).toBeNull();
+			run(f.main, "config", "--unset", "url.evil.insteadOf");
+			run(f.main, "config", `remote.${f.bare}.url`, `file://${f.evil}`);
+			expect(await pinnedDefaultBranch(f.main, f.bare)).toBeNull();
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
 	test("a merge push without a pin fails closed instead of pushing by remote name", async () => {
 		const f = fixture();
 		try {
@@ -3902,6 +3930,49 @@ describe("against real repos", () => {
 			});
 		} finally {
 			await must(main, "checkout", "-q", "main");
+		}
+	}, 60_000);
+
+	test("a planted origin/HEAD cannot choose the merge target when the default branch is captured (OTTR-1572)", async () => {
+		// The OTTR-1559 probe: origin gains refs/heads/other, and the clone's
+		// refs/remotes/origin/HEAD — a loose symref file in the turn-owned
+		// .git/refs/remotes — is planted to point at it. With the server's capture the
+		// plant stays irrelevant; without it the plantable read keeps today's behavior.
+		const b = await must(
+			origin,
+			"commit-tree",
+			"-p",
+			"main",
+			"-m",
+			"other",
+			"main^{tree}",
+		);
+		await must(origin, "update-ref", "refs/heads/other", b);
+		const plant = join(main, ".git", "refs", "remotes", "origin", "HEAD");
+		writeFileSync(plant, "ref: refs/remotes/origin/other\n");
+		const mainTip = await must(main, "rev-parse", "refs/remotes/origin/main");
+		try {
+			// The capture wins: the merge target stays the origin's default branch.
+			expect(await resolveTarget(main, true, origin, null, "main")).toEqual({
+				target: "origin/main",
+				sha: mainTip,
+				warning: null,
+			});
+			// No capture (a failed boot ls-remote, no origin pin yet): the plant is
+			// effective — the fallback keeps the pre-OTTR-1572 behavior byte for byte.
+			expect(await resolveTarget(main, true, origin, null, null)).toEqual({
+				target: "origin/other",
+				sha: b,
+				warning: null,
+			});
+			// A stale capture fails loudly; it never falls back to the planted symref.
+			await expect(
+				resolveTarget(main, false, null, null, "gone"),
+			).rejects.toThrow("cannot resolve origin/gone");
+		} finally {
+			rmSync(plant);
+			await must(origin, "update-ref", "-d", "refs/heads/other");
+			await must(main, "update-ref", "-d", "refs/remotes/origin/other");
 		}
 	}, 60_000);
 

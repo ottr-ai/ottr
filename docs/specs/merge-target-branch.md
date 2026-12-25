@@ -17,22 +17,36 @@ merges into `develop`".
    state), validated per key by `SETTINGS_SHAPES` like `originUrl`. No schema
    migration: `parseSetting` reads a JSON object per key.
 2. Every server-side resolution of a project's integration target passes
-   `settings.targetBranch` as the fourth `resolveTarget` argument: boot
+   `settings.targetBranch` as the fourth `resolveTarget` argument and
+   `settings.originDefaultBranch` as the fifth: boot
    discovery and `refreshRemote` (both set `e.target`), the release GET/POST
    routes, the arch-review route (which also passes the pinned origin URL, so
    a configured branch the clone never fetched still resolves), the task
-   view's late-commits anchor, and both `turn.ts` call sites (release publish
+   view's late-commits anchor, the read_project_tree archive route, and both
+   `turn.ts` call sites (release publish
    and the per-turn worktree/target resolution). A settings save that changes
    `targetBranch` refreshes `e.target` at once through `refreshRemote`; a save
    that does not touch it leaves the target alone.
-3. Resolution ladder for `targetBranch === null` (the default):
-   - `git symbolic-ref refs/remotes/origin/HEAD` names the repo's default
-     branch: target = `origin/<default>`, canonical form;
-   - no `origin/HEAD` (a solo repo, a clone without it): today's derivation —
-     the canonical `origin/<short>` for an origin upstream of the checked-out
-     branch, else the upstream as registered, else the checked-out branch.
-   The fetch behavior is unchanged for every outcome the old code produced.
-   When `origin/HEAD` wins, the fetch refreshes `refs/heads/<default>` through
+3. Resolution ladder for `targetBranch === null` (the default), OTTR-1572:
+   - the server-captured default branch (`originDefaultBranch` in settings)
+     names the repo's default branch: target = `origin/<default>`, canonical
+     form. The server captures it where it pins the origin URL (boot, project
+     add, the git init endpoint) with `git ls-remote --symref <pinned origin
+     URL> HEAD`, and captures again only while the setting is null — never
+     refreshed while the board runs, like the origin URL pin. The symref read
+     stays out of the ladder while a capture exists: `refs/remotes/origin/HEAD`
+     is a loose symref in the turn-owned `.git/refs/remotes`, and a turn can
+     re-point it at any origin branch (verified probe at OTTR-1559) and so
+     choose the merge target, the merge turn's rebase base, and
+     `serverFastForward`'s write and push.
+   - no capture (no origin, a failed capture at pin time): the pre-OTTR-1572
+     ladder — `git symbolic-ref refs/remotes/origin/HEAD`, else today's
+     derivation: the canonical `origin/<short>` for an origin upstream of the
+     checked-out branch, else the upstream as registered, else the checked-out
+     branch. The plantable read is the documented residual and closes at the
+     next boot whose capture succeeds.
+   The fetch behavior is unchanged for every outcome either rung produces.
+   When the capture wins, the fetch refreshes `refs/heads/<default>` through
    the pinned origin URL with the same refspec shape as an origin upstream —
    not the checked-out branch's upstream, which may name another branch.
 4. `targetBranch` set: target = `origin/<targetBranch>` unconditionally; the
@@ -55,9 +69,12 @@ merges into `develop`".
 
 - No change to `serverMergePush`, `mergeHoldMismatch`, the release flow or
   the supervisor: they already consume the resolved target string.
-- No `git remote set-head` refresh of a stale `origin/HEAD`; a stale pointer
-  that stops resolving fails loudly until the setting is set or the clone is
-  refreshed.
+- No refresh of a stale default-branch capture (or a stale `origin/HEAD` on
+  the fallback rung): a name that stops resolving fails loudly until the
+  `targetBranch` setting is set, the project is re-added (which re-captures),
+  or the clone is refreshed. No `git remote set-head` refresh.
+- No operator path for the capture: `originDefaultBranch` is server-captured
+  only, and the settings API accepts no patch for it.
 - No per-task target override.
 
 ## Acceptance
@@ -65,10 +82,17 @@ merges into `develop`".
 - A project with `targetBranch: "develop"` resolves `origin/develop`, bases
   new worktrees on it, fetches it through the pinned origin, and fails loudly
   when `origin/develop` is absent.
-- A default project (setting `null`) with `origin/HEAD → main` resolves
-  `origin/main` even when the main checkout sits on another branch; a clone
-  without `origin/HEAD` keeps the old upstream derivation, including the solo
-  (no origin) case.
+- A default project (setting `null`) with a captured default branch resolves
+  `origin/<default>` even when the main checkout sits on another branch or its
+  `refs/remotes/origin/HEAD` symref is planted at another origin branch
+  (`src/worktree.test.ts`); a clone without a capture keeps the old
+  `origin/HEAD` and upstream derivation, including the solo (no origin) case.
+  A capture that names a branch origin lacks fails loudly
+  (`cannot resolve origin/<branch>`).
+- Boot, project add and the git init endpoint capture the default branch over
+  the pinned origin URL while the setting is null; a refused pin or an
+  unreachable origin keeps null (the fallback rung), and the next boot tries
+  again (`src/worktree.test.ts`).
 - The settings API rejects bad branch names with 400; empty string clears to
   `null`.
 - `bun run check` and `bun test` pass from the worktree root.

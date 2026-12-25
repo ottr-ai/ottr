@@ -20466,6 +20466,57 @@ describe("registration pins before refreshRemote (OTTR-1004)", () => {
 			else process.env.GIT_CONFIG_SYSTEM = savedSystem;
 		}
 	});
+
+	test("registration captures the origin's default branch over the pinned URL (OTTR-1572)", async () => {
+		makeFixture("reg-pin-d");
+		const regProjects = new Map<string, Entry>();
+		const m = await mount({ projects: regProjects });
+		try {
+			const add = await m.call("/api/projects", {
+				url: "https://github.com/octo/reg-pin-d",
+			});
+			expect(add.status).toBe(200);
+			const e = regProjects.get("reg-pin-d")!;
+			// The pinned origin's HEAD names main, so the capture holds the merge
+			// target default: a turn-planted refs/remotes/origin/HEAD can never
+			// choose it (docs/specs/merge-target-branch.md).
+			expect((await e.store.getSettings()).originDefaultBranch).toBe("main");
+		} finally {
+			const added = regProjects.get("reg-pin-d");
+			if (added) await closeTestStore(added.store);
+		}
+	});
+
+	test("init captures the default branch over the pin when registration left none (OTTR-1572)", async () => {
+		makeFixture("reg-pin-e", /*empty*/ true);
+		const regProjects = new Map<string, Entry>();
+		const m = await mount({ projects: regProjects });
+		try {
+			const add = await m.call("/api/projects", {
+				url: "https://github.com/octo/reg-pin-e",
+			});
+			expect(add.status).toBe(200);
+			const e = regProjects.get("reg-pin-e")!;
+			// An unborn origin HEAD captures nothing at registration.
+			expect((await e.store.getSettings()).originDefaultBranch).toBeNull();
+			// The origin gains its first commit (its HEAD names main); the init
+			// endpoint's capture reads the stored pin, never the checkout's remotes.
+			execSync(
+				"git -c user.name=t -c user.email=t@t commit -q --allow-empty -m seed",
+				{
+					cwd: join(fixtureRepos, "reg-pin-e"),
+					stdio: "ignore",
+					env: fixtureGitEnv(),
+				},
+			);
+			const init = await m.call("/api/projects/reg-pin-e/init", {});
+			expect(init.status).toBe(200);
+			expect((await e.store.getSettings()).originDefaultBranch).toBe("main");
+		} finally {
+			const added = regProjects.get("reg-pin-e");
+			if (added) await closeTestStore(added.store);
+		}
+	});
 });
 
 describe("project icon", () => {

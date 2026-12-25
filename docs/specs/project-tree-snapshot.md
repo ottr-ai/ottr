@@ -19,8 +19,9 @@ run kind that carries the board coordinates.
   (`src/sandboxRun.ts`).
 - `ref`: `main` (default) or a commit sha (7 to 64 hex characters).
   - `main` resolves to the project's integration target through
-    `resolveTarget` (the `targetBranch` setting, else `origin/HEAD`, else the
-    upstream ladder), without a fetch.
+    `resolveTarget` (the `targetBranch` setting, else the server-captured
+    default branch, else `origin/HEAD`, else the upstream ladder), without a
+    fetch.
   - A sha resolves through a sealed `git rev-parse --verify <sha>^{commit}`. An
     ambiguous or unknown sha fails.
 

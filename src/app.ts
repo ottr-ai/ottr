@@ -595,6 +595,7 @@ import {
 	httpsRemote,
 	isGitRepoWithCommit,
 	originRemoteUrl,
+	pinnedDefaultBranch,
 	recordLandedReceipt,
 	remoteUrl,
 	removeWorktree,
@@ -5035,6 +5036,7 @@ export async function createApp(deps: AppDeps) {
 				true,
 				(await e.store.getSettings()).originUrl,
 				(await e.store.getSettings()).targetBranch,
+				(await e.store.getSettings()).originDefaultBranch,
 			);
 		} catch (err) {
 			return { ok: false, status: 409, error: errmsg(err) };
@@ -8649,9 +8651,19 @@ export async function createApp(deps: AppDeps) {
 		// refreshRemote so the repo identity and the branch-rules probe it drives see the
 		// pinned URL, not the worker-writable remotes (OTTR-1004).
 		const pin = await originRemoteUrl(p);
+		// OTTR-1572: capture the origin's default branch over the pinned URL before any
+		// turn of this registration can run; a failed capture keeps null and the
+		// plantable origin/HEAD fallback. An existing capture stands.
+		const defBranch =
+			pin !== null ? await pinnedDefaultBranch(p, pin).catch(() => null) : null;
 		await e.store.transaction(async () => {
 			if (pin !== null && (await e.store.getSettings()).originUrl === null)
 				await e.store.setSettings({ originUrl: pin });
+			if (
+				defBranch !== null &&
+				(await e.store.getSettings()).originDefaultBranch === null
+			)
+				await e.store.setSettings({ originDefaultBranch: defBranch });
 
 			// The wizard/checklist opens for every newly added project; a set prefix must land
 			// before the interview so its first tasks already use it.
@@ -8726,6 +8738,7 @@ export async function createApp(deps: AppDeps) {
 				false,
 				null,
 				(await e.store.getSettings()).targetBranch,
+				(await e.store.getSettings()).originDefaultBranch,
 			);
 			e.target = r.target;
 			// OTTR-605: an origin that has no branch for the local branch yet (a repo awaiting
@@ -11853,11 +11866,22 @@ export async function createApp(deps: AppDeps) {
 		// URL. An existing pin stands: registration pinned the admin's clone URL, and the
 		// checkout's remotes are worker-writable — init must never adopt a planted one.
 		const pin = await originRemoteUrl(e.path).catch(() => null);
-		if (pin !== null)
-			await e.store.transaction(async () => {
-				if ((await e.store.getSettings()).originUrl === null)
-					await e.store.setSettings({ originUrl: pin });
-			});
+		// OTTR-1572: capture the origin's default branch over the pinned URL before any
+		// turn of this boot can run; a failed capture keeps null and the plantable
+		// origin/HEAD fallback. An existing capture stands.
+		const defBranch =
+			pin !== null
+				? await pinnedDefaultBranch(e.path, pin).catch(() => null)
+				: null;
+		await e.store.transaction(async () => {
+			if (pin !== null && (await e.store.getSettings()).originUrl === null)
+				await e.store.setSettings({ originUrl: pin });
+			if (
+				defBranch !== null &&
+				(await e.store.getSettings()).originDefaultBranch === null
+			)
+				await e.store.setSettings({ originDefaultBranch: defBranch });
+		});
 		await refreshRemote(e);
 		// The interview stays with POST /interview: the wizard's last step and the
 		// checklist call it after the settings steps saved
@@ -14867,6 +14891,7 @@ export async function createApp(deps: AppDeps) {
 			true,
 			settings.originUrl,
 			settings.targetBranch,
+			settings.originDefaultBranch,
 		)
 			.then((r) => (r.warning === null ? r.sha : null))
 			.catch(() => null);
@@ -16054,6 +16079,7 @@ export async function createApp(deps: AppDeps) {
 			false,
 			null,
 			(await e.store.getSettings()).targetBranch,
+			(await e.store.getSettings()).originDefaultBranch,
 		)
 			.then((r) => r.sha)
 			.catch(() => null);
@@ -16449,6 +16475,7 @@ export async function createApp(deps: AppDeps) {
 		const out = await archiveProjectTree(target.path, ref.ref, {
 			originUrl: settings.originUrl,
 			targetBranch: settings.targetBranch,
+			originDefaultBranch: settings.originDefaultBranch,
 		});
 		if (!out.ok) return json({ error: out.error }, out.status);
 		return new Response(out.tar, {
@@ -17294,6 +17321,7 @@ export async function createApp(deps: AppDeps) {
 				true,
 				(await e.store.getSettings()).originUrl,
 				(await e.store.getSettings()).targetBranch,
+				(await e.store.getSettings()).originDefaultBranch,
 			);
 		} catch (err) {
 			return json({ error: errmsg(err) }, 409);
@@ -17414,8 +17442,18 @@ export async function createApp(deps: AppDeps) {
 		if (patch.targetBranch === undefined) return null;
 		const targetBranch: string | null =
 			typeof patch.targetBranch === "string" ? patch.targetBranch : null;
+		// A cleared targetBranch validates the default ladder: against the pinned
+		// default branch when one is captured (OTTR-1572), so the operator sees the
+		// same resolution the board will run.
+		const settings = await e.store.getSettings();
 		try {
-			await resolveTarget(e.path, false, null, targetBranch);
+			await resolveTarget(
+				e.path,
+				false,
+				null,
+				targetBranch,
+				settings.originDefaultBranch,
+			);
 		} catch (err) {
 			return json({ error: errmsg(err) }, 409);
 		}

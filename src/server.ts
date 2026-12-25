@@ -179,6 +179,7 @@ import {
 	mergeHoldLanded,
 	mergeHoldMismatch,
 	originRemoteUrl,
+	pinnedDefaultBranch,
 	prIntegrated,
 	pushBranch,
 	quarantineUntracked,
@@ -758,16 +759,33 @@ for (const p of discoverProjects(
 
 	// R5-1 (docs/specs/pinned-origin-url.md): pin the origin URL before the loop starts and
 	// any turn can run — awaited, so a merge cannot dispatch against an unpinned origin.
+	// OTTR-1572: capture the origin's default branch over the pinned URL at the same
+	// moment; a turn can rewrite refs/remotes/origin/HEAD, so with no targetBranch the
+	// board resolves the default branch from this capture. A failed capture (an offline
+	// origin) keeps null and the plantable symref fallback for this boot; the next boot
+	// tries again. An existing capture stands — never refreshed while the board runs.
 	if (!e.gitless) {
 		const pin = await originRemoteUrl(p).catch(() => null);
-		if (pin !== null)
-			await store.transaction(async () => {
-				if ((await store.getSettings()).originUrl === null)
-					await store.setSettings({ originUrl: pin });
-			});
+		const defBranch =
+			pin !== null && (await store.getSettings()).originDefaultBranch === null
+				? await pinnedDefaultBranch(p, pin).catch(() => null)
+				: null;
+		await store.transaction(async () => {
+			if (pin !== null && (await store.getSettings()).originUrl === null)
+				await store.setSettings({ originUrl: pin });
+			if (defBranch !== null)
+				await store.setSettings({ originDefaultBranch: defBranch });
+		});
 	}
 
-	await resolveTarget(p, false, null, (await store.getSettings()).targetBranch)
+	const bootSettings = await store.getSettings();
+	await resolveTarget(
+		p,
+		false,
+		null,
+		bootSettings.targetBranch,
+		bootSettings.originDefaultBranch,
+	)
 		.then((r) => {
 			e.target = r.target;
 			// OTTR-605: a repo whose origin has no branch for the local branch yet (awaiting
