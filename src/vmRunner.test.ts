@@ -2501,6 +2501,68 @@ describe("tar", () => {
 		},
 	);
 
+	// OTTR-1560: a member name of ~1 MiB (4000 components of 250 chars) once walked the
+	// parent dir one open per component for ~1.8 s per member and kept the name whole on
+	// `written`. The refusal must happen on the name's shape alone, before any walk.
+	test.skipIf(!linux)(
+		"copy-out refuses an overlong deep name within 100 ms, before the parent walk (OTTR-1560)",
+		async () => {
+			const dataRoot = mkdtempSync(join(root, "deepname-"));
+			const proj = join(dataRoot, "proj");
+			mkdirSync(proj);
+			const name = [
+				proj.slice(1),
+				...Array.from({ length: 4000 }, () => "x".repeat(250)),
+			].join("/");
+			const recordBody = ` path=${name}\n`;
+			const record = `${recordBody.length + String(recordBody.length).length}${recordBody}`;
+			// Premise: the name passes the tar reader's own 1 MiB metadata cap but is far
+			// past the copy-out name caps.
+			expect(record.length).toBeLessThan(1024 * 1024);
+			expect(Buffer.byteLength(name)).toBeGreaterThan(2 * 4096);
+			const t0 = performance.now();
+			const out = await extractCopyOut(
+				bodyOf(paxTar([record], { name: "f", size: 0 })),
+				proj,
+				proj,
+				new Set(),
+			);
+			expect(performance.now() - t0).toBeLessThan(100);
+			expect(out.written).toEqual([]);
+			expect(out.refused).toEqual([
+				`${name.slice(0, 256)}… (length ${name.length})`,
+			]);
+			// Nothing was created below the project: the refusal happens on the name's
+			// shape, not after the walk has built the deep tree.
+			expect(readdirSync(proj)).toEqual([]);
+		},
+	);
+
+	// OTTR-1560: a header declaring 2^46 body bytes followed by end of stream once left
+	// skipBody looping ~2^46/1 MiB times over null takes (~4 s of event-loop starvation,
+	// zero timer ticks).
+	test.skipIf(!linux)(
+		"copy-out throws tar-stream-truncated within 1 s on a declared size past the stream (OTTR-1560)",
+		async () => {
+			const dataRoot = mkdtempSync(join(root, "trunc-"));
+			const proj = join(dataRoot, "proj");
+			mkdirSync(proj);
+			const size = 2 ** 46;
+			const recordBody = ` size=${size}\n`;
+			const record = `${recordBody.length + String(recordBody.length).length}${recordBody}`;
+			const t0 = performance.now();
+			await expect(
+				extractCopyOut(
+					bodyOf(paxTar([record], { name: "f", size: 0, endMarker: false })),
+					proj,
+					proj,
+					new Set(),
+				),
+			).rejects.toThrow("tar stream truncated");
+			expect(performance.now() - t0).toBeLessThan(1000);
+		},
+	);
+
 	// Gate: 150 runs, fixed seed. fast-check prints the seed and path on failure.
 	test.skipIf(!linux)(
 		"property: refused recording stays short and inside the refused-byte cap",
