@@ -276,3 +276,78 @@ defense in depth; accept the residual race; no code change on this card.** Reaso
   ref wins over a packed one).
 - The quarantine rename moves a hostile directory atomically; its contents stay until
   an operator or a sweep removes them.
+
+## The reflog sink guard (OTTR-1571)
+
+A second sink redirects where a ref *log line* lands: git appends a ref update's
+reflog with `O_APPEND|O_CREAT` and follows symlinks, so a turn-planted symlink at
+`.git/logs/refs/heads/ott/<branch>` (or at `.git/logs/refs/remotes/...`, or at
+`.git/logs/HEAD`, or at a card worktree's `.git/worktrees/<card>/logs/HEAD`)
+redirects the append to the link target, at any path root can write. Measured with
+git 2.47.3 (`git update-ref --no-deref refs/heads/ott/a HEAD` through the plant
+appends to the outside file, exit 0).
+
+### Design: walk the log path, refuse the plant, change nothing
+
+`ensureReflogPathsSafe(mainPath, logRels)` in src/worktree.ts walks every component
+of each `.git/logs/...` rel from the pinned gitdir with `O_NOFOLLOW` opens
+(`pinServerChild`, the writeServerRef walk) and checks the leaf by fstat on an
+`O_PATH|O_NOFOLLOW` open. A symlink at any component, a leaf that is neither a
+regular file nor a directory (a FIFO root's O_APPEND would hang on), and a leaf file
+with more than one link (a hard link the turn can keep alive outside the repo and
+write through after the check) refuse the write, naming the rel. A missing component
+passes: git creates what it needs itself. The guard creates, changes, removes and
+owns nothing; it reads only.
+
+Each root git write whose reflog lands below the turn's own parts walks its log path
+first and refuses: `commitFileOnBranch`'s card-branch update-ref, `addWorktree`'s
+branch create, `removeWorktree`'s branch delete (best effort: skipped and logged),
+`landPostReleaseCommand`'s landing branch create and cleanup delete,
+`serverFastForward`'s branch create, force move and ff-merge (`.git/logs/HEAD`
+included — the sticky `logs` parent allows the create while the file is absent), and
+the git endpoint's receive-pack dispatch (a planted path answers the push with a
+refusal, never an append).
+
+### The limit, stated openly
+
+The walk is check-then-use. A process of the turn uid that runs at the same moment
+can still swap the path between the check and the write, and this guard cannot close
+that race. The follow-up card owns the structural fix (running those writes as the
+project turn uid, so a plant redirects only writes the turn could make itself; the
+explored design is saved at `refs/ott-saved/OTTR-1571-uid` on this repository).
+
+### Tests
+
+- The guard walk: absent chains, regular files and directories pass; symlinks at
+  the leaf and mid-chain, dangling symlinks, FIFOs, hard-linked leaves and rels
+  outside the gitdir refuse, naming the rel.
+- Each guarded write: a planted symlink at the branch's reflog makes
+  `commitFileOnBranch`, `createWorktree` and `removeWorktree` report the refusal
+  while the victim file outside the repo keeps its bytes and its owner;
+  `serverFastForward`'s ff path refuses a planted `.git/logs/HEAD`; the landing
+  refuses a planted landing-branch reflog (release.test.ts); the receive-pack
+  answers a planted push with 403 (gitHttp.test.ts).
+- The tracking reflog and the worktree-log plants stay untouched by the board's
+  flows (the fetch staging and the hardened writers never write those reflogs; the
+  card worktree's HEAD moves run sealed on the stub, whose reflogs die with it).
+- The turn's flows stay as at base: stash push/list/pop/drop, `git checkout -b` and
+  `git commit` run green in a plain repo.
+- `bun run check` exits 0 and the focused suites exit 0. The root-gated tests skip
+  on the work runner; the operator runs them as root.
+
+### Non-goals
+
+- No layout or mode change, no uid switch, no env change, no worktree-directory
+  helper: the explored design is its own card (saved at
+  `refs/ott-saved/OTTR-1571-uid`).
+- No repair of turn-owned plants: the refusal names the path; the board changes
+  nothing.
+- No config change, no prompt change, no schema change.
+
+### Risks
+
+- The check-then-use race above: a same-uid turn toggling the path between the walk
+  and the write wins. Accepted for v0.6.0 with the limit stated here and in the
+  guard's doc comment; the follow-up card closes it structurally.
+- A planted path fails the guarded write until the plant is removed; the plant is
+  turn state and the board changes nothing.

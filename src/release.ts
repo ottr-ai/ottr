@@ -29,6 +29,7 @@ import { VERSION_RE } from "./types.ts";
 import {
 	checkPinnedRemote,
 	copyUntrackedCandidates,
+	ensureReflogPathsSafe,
 	git,
 	gitCommonDir,
 	gitSecrets,
@@ -2265,6 +2266,14 @@ export async function landPostReleaseCommand(o: {
 	// OTTR-1559: create-only and --no-deref, like addWorktree's card branch: `git
 	// branch` followed a dangling symref a turn planted at the name and created its
 	// target as root.
+	// OTTR-1571: the landing branch's create and delete append their reflogs
+	// in the turn-owned refs/heads/ott; a turn-planted symlink there would
+	// receive the append at any path root can write. Refuse before either git
+	// command runs.
+	const reflogErr = ensureReflogPathsSafe(o.mainPath, [
+		`.git/logs/refs/heads/${o.branchName}`,
+	]);
+	if (reflogErr !== null) return { status: "failed", error: reflogErr };
 	const made = await git(
 		["update-ref", "--no-deref", `refs/heads/${o.branchName}`, o.commitSha, ""],
 		o.mainPath,
@@ -2331,8 +2340,20 @@ export async function landPostReleaseCommand(o: {
 			label: "post-release landing",
 			log: o.log,
 		});
-		const rm = await git(["branch", "-D", o.branchName], o.mainPath);
-		if (rm.code !== 0)
-			await o.log(`! post-release: branch cleanup failed: ${rm.stderr.trim()}`);
+		// OTTR-1571: the landing branch's delete appends its reflog in the
+		// turn-owned refs/heads/ott; the create above was guarded. Refuse the
+		// cleanup delete (best effort) rather than append through a plant.
+		const rmErr = ensureReflogPathsSafe(o.mainPath, [
+			`.git/logs/refs/heads/${o.branchName}`,
+		]);
+		if (rmErr !== null) {
+			await o.log(`! post-release: branch cleanup skipped: ${rmErr}`);
+		} else {
+			const rm = await git(["branch", "-D", o.branchName], o.mainPath);
+			if (rm.code !== 0)
+				await o.log(
+					`! post-release: branch cleanup failed: ${rm.stderr.trim()}`,
+				);
+		}
 	}
 }

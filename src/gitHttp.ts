@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type VmGrant, type VmTokens, vmTokenOf } from "./vmTokens.ts";
 import {
+	ensureReflogPathsSafe,
 	git,
 	gitExe,
 	hostedGitAuth,
@@ -867,6 +868,17 @@ async function gitInput(
 			const planted = `refs/heads/${grant.branch} is a symbolic ref or cannot be read; push refused`;
 			o.log(`${grant.project}/${grant.taskId}: push refused: ${planted}`);
 			return { response: plain(planted, 403) };
+		}
+		// OTTR-1571: receive-pack appends its ref update's reflog through
+		// `.git/logs/refs/heads/<branch>` — a turn-planted symlink there would
+		// receive the append at any path root can write. The guard refuses the
+		// push before any packfile byte is buffered, like the checks above.
+		const reflog = ensureReflogPathsSafe(grant.repoPath, [
+			`.git/logs/refs/heads/${grant.branch}`,
+		]);
+		if (reflog !== null) {
+			o.log(`${grant.project}/${grant.taskId}: push refused: ${reflog}`);
+			return { response: plain(reflog, 403) };
 		}
 		// The supply check reads the packfile from a scratch file, not memory (OTTR-1003
 		// keeps the buffering on disk), and http-backend replays the whole body afterwards.

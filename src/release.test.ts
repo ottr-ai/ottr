@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import {
 	appendFileSync,
 	chmodSync,
+	lstatSync,
 	cpSync,
 	existsSync,
 	mkdirSync,
@@ -2908,6 +2909,8 @@ describe("runPostReleaseCommand against real repos", () => {
 		rmSync(root, { recursive: true, force: true, maxRetries: 5 });
 	}, 60_000);
 
+	
+
 	/** Tracks `file` with `bytes`, commits, pushes main, and tags: the command's precondition. */
 	function seed(tag: string, file: string, bytes: Buffer): string {
 		writeFileSync(join(main, file), bytes);
@@ -3440,6 +3443,63 @@ describe("landPostReleaseCommand against real repos", () => {
 		rmSync(root, { recursive: true, force: true, maxRetries: 5 });
 	}, 60_000);
 
+	test("a planted reflog symlink at the landing branch refuses the landing; the victim keeps its bytes and owner", async () => {
+		const releasedSha = seed(
+			"v1.3.0-guard",
+			"artifact.txt",
+			Buffer.from("seed v1.3.0-guard\n"),
+		);
+		const commitSha = await commandCommit("v1.3.0-guard");
+		const branchName = "ott/post-release/t4";
+		const logRef = join(
+			main,
+			".git",
+			"logs",
+			"refs",
+			"heads",
+			"ott",
+			"post-release",
+			"t4",
+		);
+		// The link target sits outside the repository: an append that followed the
+		// plant would change the file, so the bytes and the owner must match
+		// before and after.
+		const outside = join(root, "reflog-outside.log");
+		writeFileSync(outside, "sentinel\n");
+		const outsideBefore = readFileSync(outside);
+		const ownerBefore = lstatSync(outside);
+		mkdirSync(
+			join(main, ".git", "logs", "refs", "heads", "ott", "post-release"),
+			{
+				recursive: true,
+			},
+		);
+		symlinkSync(outside, logRef);
+		try {
+			const res = await land(
+				commitSha,
+				releasedSha,
+				origin,
+				branchName,
+				"v1.3.0",
+			);
+			if (res.status !== "failed")
+				throw new Error(`expected a failed landing, got ${res.status}`);
+			expect(res.error).toContain("reflog guard");
+			expect(res.error).toContain(`.git/logs/refs/heads/${branchName}`);
+			// The landing branch was never made, and the victim file kept its
+			// bytes and its owner.
+			expect(() =>
+				must(main, "rev-parse", "--verify", `refs/heads/${branchName}`),
+			).toThrow();
+			expect(readFileSync(outside).equals(outsideBefore)).toBe(true);
+			expect(lstatSync(outside).uid).toBe(ownerBefore.uid);
+			expect(lstatSync(outside).gid).toBe(ownerBefore.gid);
+		} finally {
+			rmSync(logRef, { force: true });
+		}
+	}, 60_000);
+
 	/** Tracks `file` with `bytes`, commits, pushes main, and tags: the command's precondition. */
 	function seed(tag: string, file: string, bytes: Buffer): string {
 		writeFileSync(join(main, file), bytes);
@@ -3478,6 +3538,7 @@ describe("landPostReleaseCommand against real repos", () => {
 			version,
 			log: () => {},
 		});
+
 	const branchGone = (branchName: string) =>
 		expect(() =>
 			must(main, "rev-parse", "--verify", `refs/heads/${branchName}`),

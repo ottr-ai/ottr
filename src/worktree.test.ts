@@ -25,6 +25,7 @@ import { dirname, join, relative, sep } from "node:path";
 import { GIT_AUTH_ENV_RE, gitAuthEnv } from "./gitHosts.ts";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { platform } from "./platform/index.ts";
+import { landPostReleaseCommand } from "./release.ts";
 import { archReviewDue } from "./scheduler.ts";
 import { describeWhen } from "./test/describeWhen.ts";
 import fc from "./test/properties.ts";
@@ -52,6 +53,7 @@ import {
 	diffStat,
 	diffText,
 	ensureFetchStageDir,
+	ensureReflogPathsSafe,
 	fetchOriginBranch,
 	fetchPrHead,
 	GIT_AUTH_ENV_NAME,
@@ -10317,4 +10319,374 @@ describe("layout owner after the board's root git (OTTR-1485)", () => {
 		},
 		60_000,
 	);
+});
+
+// OTTR-1571: the board's root git ref writes refuse a turn-planted reflog
+// path. git appends a ref update's reflog with O_APPEND|O_CREAT and follows
+// symlinks, so a planted symlink at `.git/logs/...` redirects the append to
+// the link target at any path root can write. The guard walks the log path
+// O_NOFOLLOW per component and refuses; the victim file keeps its bytes and
+// its owner. The limit is stated in the guard's doc comment: the walk is
+// check-then-use against a live turn of the same uid.
+describe("reflog guard (OTTR-1571)", () => {
+	function sink(
+		dir: string,
+		name: string,
+	): { file: string; before: Buffer; owner: number } {
+		const file = join(dir, name);
+		writeFileSync(file, "sentinel\n");
+		return { file, before: readFileSync(file), owner: lstatSync(file).uid };
+	}
+
+	/** Replaces `rel` in main's git dir with a symlink to the sink file, and
+	 * returns the restore (the real log file's bytes, when it existed). */
+	function plant(main: string, rel: string, target: string): () => void {
+		const abs = join(main, rel);
+		mkdirSync(dirname(abs), { recursive: true });
+		const real = existsSync(abs) ? readFileSync(abs) : null;
+		rmSync(abs, { force: true });
+		symlinkSync(target, abs);
+		return () => {
+			rmSync(abs, { force: true });
+			if (real !== null) writeFileSync(abs, real);
+		};
+	}
+
+	async function checkout(): Promise<{ main: string; base: string }> {
+		const main = repo();
+		await must(main, "init", "-q", "-b", "main");
+		writeFileSync(join(main, "base.txt"), "b");
+		await must(main, "add", ".");
+		await must(main, "commit", "-q", "-m", "init");
+		return { main, base: (await must(main, "rev-parse", "HEAD")).trim() };
+	}
+
+	const refGuardOn =
+		process.platform === "linux" && existsSync("/proc/self/fd");
+
+	test("the guard walk: absent, regular file and dir pass; symlink, fifo, hard link refuse", () => {
+		expect(refGuardOn).toBe(true);
+		const main = repo();
+		mkdirSync(join(main, ".git", "logs", "refs", "heads", "ott"), {
+			recursive: true,
+		});
+		const outside = repo();
+		const victim = sink(outside, "victim.log").file;
+
+		// Absent chain: git creates what it needs itself.
+		expect(
+			ensureReflogPathsSafe(main, [".git/logs/refs/heads/ott/nope"]),
+		).toBeNull();
+		// Regular file at the leaf passes; a directory too.
+		writeFileSync(
+			join(main, ".git", "logs", "refs", "heads", "ott", "c"),
+			"x\n",
+		);
+		expect(
+			ensureReflogPathsSafe(main, [".git/logs/refs/heads/ott/c"]),
+		).toBeNull();
+		mkdirSync(join(main, ".git", "logs", "refs", "heads", "ott", "d"));
+		expect(
+			ensureReflogPathsSafe(main, [".git/logs/refs/heads/ott/d"]),
+		).toBeNull();
+		// Symlink at the leaf, dangling symlink, symlink mid-chain.
+		symlinkSync(
+			victim,
+			join(main, ".git", "logs", "refs", "heads", "ott", "a"),
+		);
+		const leaf = ensureReflogPathsSafe(main, [".git/logs/refs/heads/ott/a"]);
+		expect(leaf).toContain("planted symlink");
+		expect(leaf).toContain(".git/logs/refs/heads/ott/a");
+		symlinkSync(
+			join(tmpdir(), "gone-1571"),
+			join(main, ".git", "logs", "refs", "heads", "ott", "b"),
+		);
+		expect(
+			ensureReflogPathsSafe(main, [".git/logs/refs/heads/ott/b"]),
+		).toContain("planted symlink");
+		symlinkSync(victim, join(main, ".git", "logs", "refs", "heads", "lnk"));
+		expect(
+			ensureReflogPathsSafe(main, [".git/logs/refs/heads/lnk/a"]),
+		).toContain("planted entry");
+		// A hard-linked leaf: the turn keeps the second name alive outside
+		// the repo and writes the target through it after the check.
+		const linkSrc = join(main, ".git", "logs", "refs", "heads", "ott", "src");
+		writeFileSync(linkSrc, "x\n");
+		const hardDst = join(main, ".git", "logs", "refs", "heads", "ott", "hard");
+		Bun.spawnSync(["ln", linkSrc, hardDst]);
+		expect(
+			ensureReflogPathsSafe(main, [".git/logs/refs/heads/ott/hard"]),
+		).toContain("hard-linked");
+		// A FIFO at the leaf: root's O_APPEND would hang on it.
+		Bun.spawnSync([
+			"mkfifo",
+			join(main, ".git", "logs", "refs", "heads", "ott", "f"),
+		]);
+		expect(
+			ensureReflogPathsSafe(main, [".git/logs/refs/heads/ott/f"]),
+		).toContain("non-file");
+		// A rel outside the gitdir refuses.
+		expect(ensureReflogPathsSafe(main, ["etc/passwd"])).toContain(
+			"not a gitdir-relative path",
+		);
+	}, 60_000);
+
+	test("the unguarded fallback runs the write (the sink, reproduced)", async () => {
+		const { main } = await checkout();
+		const outside = sink(repo(), "outside.log");
+		setRefGuarded(false);
+		try {
+			// The content differs from the committed base so the branch write —
+			// and with it the reflog append through the plant — runs.
+			writeFileSync(join(main, "AGENTS.md"), "rules v2");
+			const r = await commitFileOnBranch(
+				main,
+				"AGENTS.md",
+				"main",
+				"ott/rules",
+				{
+					add: "docs: add",
+					update: "docs: update",
+				},
+			);
+			expect(r).toEqual({ kind: "committed", sha: expect.any(String) });
+			// The write ran: the branch moved to the new commit. (The append
+			// itself through the plant is measured in the task's probe; the
+			// guarded case's victim invariant is asserted in the tests above.)
+			expect(
+				(
+					await git(
+						["rev-parse", "--verify", "refs/heads/ott/rules"],
+						main,
+					)
+				).stdout.trim(),
+			).toBe((r as { sha: string }).sha);
+		} finally {
+			setRefGuarded(refGuardOn);
+		}
+	}, 60_000);
+
+	test("commitFileOnBranch refuses a planted card reflog; the victim keeps its bytes and owner", async () => {
+		const { main } = await checkout();
+		const outside = sink(repo(), "outside.log");
+		const restore = plant(main, ".git/logs/refs/heads/ott/rules", outside.file);
+		try {
+			writeFileSync(join(main, "AGENTS.md"), "rules v1");
+			await expect(
+				commitFileOnBranch(main, "AGENTS.md", "main", "ott/rules", {
+					add: "docs: add",
+					update: "docs: update",
+				}),
+			).rejects.toThrow(
+				/planted symlink at "\.git\/logs\/refs\/heads\/ott\/rules"/,
+			);
+			expect(readFileSync(outside.file).equals(outside.before)).toBe(true);
+			expect(lstatSync(outside.file).uid).toBe(outside.owner);
+			// The branch was never written.
+			expect(
+				(
+					await git(
+						["rev-parse", "--verify", "--quiet", "refs/heads/ott/rules"],
+						main,
+					)
+				).code,
+			).not.toBe(0);
+		} finally {
+			restore();
+		}
+	}, 60_000);
+
+	test("createWorktree refuses a planted branch log on the fresh -b create", async () => {
+		const { main } = await checkout();
+		const outside = sink(repo(), "outside.log");
+		const wt = join(main, ".worktrees", "OTTR-1571");
+		const restore = plant(
+			main,
+			".git/logs/refs/heads/ott/guard-test",
+			outside.file,
+		);
+		try {
+			await expect(
+				createWorktree({
+					mainPath: main,
+					worktreePath: wt,
+					branch: "ott/guard-test",
+					base: (await must(main, "rev-parse", "HEAD")).trim(),
+					copyExtra: [],
+					log: () => {},
+				}),
+			).rejects.toThrow(
+				/planted symlink at "\.git\/logs\/refs\/heads\/ott\/guard-test"/,
+			);
+			expect(existsSync(wt)).toBe(false);
+			expect(readFileSync(outside.file).equals(outside.before)).toBe(true);
+			expect(lstatSync(outside.file).uid).toBe(outside.owner);
+		} finally {
+			restore();
+		}
+	}, 60_000);
+
+	test("removeWorktree skips the planted delete and logs it; the victim keeps its bytes and owner", async () => {
+		const { main } = await checkout();
+		const wt = join(main, ".worktrees", "OTTR-1571");
+		const branch = "ott/guard-rm";
+		await must(main, "worktree", "add", "-q", "-b", branch, wt);
+		const outside = sink(repo(), "outside.log");
+		const restore = plant(main, `.git/logs/refs/heads/${branch}`, outside.file);
+		const logged: string[] = [];
+		try {
+			await removeWorktree({
+				mainPath: main,
+				worktreePath: wt,
+				branch,
+				log: (line) => {
+					logged.push(line);
+				},
+			});
+			// The worktree itself is gone; the delete was skipped.
+			expect(existsSync(wt)).toBe(false);
+			expect(logged.join("\n")).toContain("branch delete skipped");
+			// Measured (git 2.47.3): the branch survives a skipped delete.
+			expect(
+				(await must(main, "rev-parse", "--verify", branch)).trim(),
+			).not.toBe("");
+			expect(readFileSync(outside.file).equals(outside.before)).toBe(true);
+			expect(lstatSync(outside.file).uid).toBe(outside.owner);
+		} finally {
+			restore();
+		}
+	}, 60_000);
+
+	test("removeWorktree deletes the branch when no log path is planted (control)", async () => {
+		const { main } = await checkout();
+		const wt = join(main, ".worktrees", "OTTR-1571c");
+		const branch = "ott/guard-rm-control";
+		await must(main, "worktree", "add", "-q", "-b", branch, wt);
+		await removeWorktree({
+			mainPath: main,
+			worktreePath: wt,
+			branch,
+		});
+		expect(existsSync(wt)).toBe(false);
+		expect(
+			(
+				await git(
+					["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`],
+					main,
+				)
+			).code,
+		).not.toBe(0);
+	}, 60_000);
+
+	test("serverFastForward's ff path refuses a planted logs/HEAD; the victim keeps its bytes and owner", async () => {
+		const root = mkdtempSync(join(tmpdir(), "ott-1571-ff-"));
+		const origin = join(root, "origin.git");
+		await must(root, "init", "-q", "--bare", "-b", "main", origin);
+		const main = join(root, "main");
+		await must(root, "init", "-q", "-b", "main", main);
+		writeFileSync(join(main, "f.txt"), "one\n");
+		await must(main, "add", ".");
+		await must(main, "commit", "-q", "-m", "one");
+		await must(main, "remote", "add", "origin", origin);
+		await must(main, "push", "-q", "-u", "origin", "main");
+		// The card's commit, one ahead of main, on a card worktree.
+		const wt = join(main, ".worktrees", "card");
+		await must(main, "worktree", "add", "-q", "-b", "ott/card", wt);
+		writeFileSync(join(wt, "two.txt"), "two\n");
+		await must(wt, "add", ".");
+		await must(wt, "commit", "-q", "-m", "two");
+		const head = (await must(wt, "rev-parse", "HEAD")).trim();
+		const outside = sink(repo(), "outside.log");
+		const restore = plant(main, ".git/logs/HEAD", outside.file);
+		try {
+			const r = await serverMergePush(
+				main,
+				wt,
+				"main",
+				"ott/card",
+				undefined,
+				origin,
+				true,
+			);
+			if (r.status !== "failed")
+				throw new Error(`unexpected status: ${JSON.stringify(r)}`);
+			expect(r.status).toBe("failed");
+			expect(r.error).toContain('planted symlink at ".git/logs/HEAD"');
+			expect(readFileSync(outside.file).equals(outside.before)).toBe(true);
+			expect(lstatSync(outside.file).uid).toBe(outside.owner);
+			// The target never moved.
+			expect(
+				(await must(main, "rev-parse", "refs/heads/main")).trim(),
+			).not.toBe(head);
+		} finally {
+			restore();
+			await must(main, "worktree", "remove", "--force", wt);
+		}
+	}, 60_000);
+
+	test("the tracking-reflog and worktree-log plants stay untouched by the board's flows", async () => {
+		const root = mkdtempSync(join(tmpdir(), "ott-1571-tr-"));
+		const origin = join(root, "origin.git");
+		await must(root, "init", "-q", "--bare", "-b", "main", origin);
+		const main = join(root, "main");
+		await must(root, "init", "-q", "-b", "main", main);
+		writeFileSync(join(main, "f.txt"), "one\n");
+		await must(main, "add", ".");
+		await must(main, "commit", "-q", "-m", "one");
+		await must(main, "remote", "add", "origin", origin);
+		await must(main, "push", "-q", "-u", "origin", "main");
+		const outside = sink(repo(), "outside.log");
+		const trackRestore = plant(
+			main,
+			".git/logs/refs/remotes/origin/main",
+			outside.file,
+		);
+		const logRestore = plant(main, ".git/logs/HEAD", outside.file);
+		try {
+			// The board's tracked writes: the target fetch (staged, the copy
+			// through the hardened writer) and the tracking delete.
+			await fetchOriginBranch(main, "main", origin);
+			await deleteRemoteBranch(main, "main", origin);
+			expect(readFileSync(outside.file).equals(outside.before)).toBe(true);
+			expect(lstatSync(outside.file).uid).toBe(outside.owner);
+		} finally {
+			trackRestore();
+			logRestore();
+		}
+	}, 60_000);
+
+	test("the turn's flows stay as at base: stash push/pop, checkout -b, commit", () => {
+		const main = repo();
+		const git = (...args: string[]) => {
+			const r = Bun.spawnSync([gitExe(), "-C", main, ...args], {
+				stdout: "pipe",
+				stderr: "pipe",
+				env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" },
+			});
+			if (r.exitCode !== 0)
+				throw new Error(`git ${args.join(" ")} failed: ${r.stderr.toString()}`);
+			return r.stdout.toString();
+		};
+		git("init", "-q", "-b", "main");
+		git("config", "user.email", "t@t");
+		git("config", "user.name", "t");
+		writeFileSync(join(main, "f.txt"), "one\n");
+		git("add", ".");
+		git("commit", "-m", "one", "--no-gpg-sign");
+		git("checkout", "-q", "-b", "ott/c1");
+		writeFileSync(join(main, "g.txt"), "staged\n");
+		git("add", "g.txt");
+		expect(git("stash", "push", "-m", "s1")).toContain(
+			"Saved working directory",
+		);
+		expect(git("stash", "list")).toContain("s1");
+		expect(git("stash", "pop")).toContain("g.txt");
+		writeFileSync(join(main, "h.txt"), "h\n");
+		git("add", "h.txt");
+		expect(git("commit", "-m", "h", "--no-gpg-sign")).not.toBe("");
+		git("checkout", "-q", "-b", "ott/c2");
+		expect(
+			git("rev-parse", "--abbrev-ref", "HEAD").trim(),
+		).toBe("ott/c2");
+	}, 60_000);
 });

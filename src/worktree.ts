@@ -1639,6 +1639,14 @@ async function addWorktree(o: {
 	const branchExists =
 		(await git(["show-ref", "--verify", "--quiet", ref], o.mainPath)).code ===
 		0;
+	// OTTR-1571: the branch create's reflog write (below) and the worktree
+	// add's reflog appends land in the turn-owned refs/heads/ott; a
+	// turn-planted symlink there would receive the append. Fail the add
+	// closed before any git write runs.
+	const reflogErr = ensureReflogPathsSafe(o.mainPath, [
+		`.git/logs/refs/heads/${o.branch}`,
+	]);
+	if (reflogErr !== null) throw new Error(reflogErr);
 	if (!branchExists) {
 		// The card branch sits in the turn-owned refs/heads/ott: a create-only
 		// --no-deref write ("" as the old value: the ref must not exist) replaces a
@@ -1982,7 +1990,20 @@ export async function removeWorktree(o: {
 		}
 	}
 	await guardAdminEntries(o.mainPath, o.worktreePath);
-	if (o.branch) await git(["branch", "-D", o.branch], o.mainPath); // best effort
+	if (o.branch) {
+		// OTTR-1571: a branch delete appends its reflog in the turn-owned
+		// refs/heads/ott; a turn-planted symlink there would receive the
+		// delete's reflog append. Refuse the delete (best effort, as at base)
+		// and never let git append through the plant.
+		const reflogErr = ensureReflogPathsSafe(o.mainPath, [
+			`.git/logs/refs/heads/${o.branch}`,
+		]);
+		if (reflogErr !== null) {
+			if (o.log) await o.log(`! branch delete skipped: ${reflogErr}`);
+		} else {
+			await git(["branch", "-D", o.branch], o.mainPath); // best effort
+		}
+	}
 }
 
 export async function commitsAhead(
@@ -2145,6 +2166,105 @@ let refGuarded = REF_GUARD_DEFAULT;
  * production never calls it. */
 export function setRefGuarded(guarded: boolean): void {
 	refGuarded = guarded;
+}
+
+/** O_PATH's stable Linux ABI value (asm-generic/fcntl.h): bun-types omits the
+ * constant, and an O_PATH open is the only open that neither follows a planted
+ * symlink (O_NOFOLLOW covers that) nor blocks on a planted FIFO at a reflog
+ * path. A kernel without it fails the guard's opens and the write fails
+ * closed. */
+const fsConstantsEx = constants as typeof constants & { O_PATH?: number };
+const oPathConst =
+	typeof fsConstantsEx.O_PATH === "number" ? fsConstantsEx.O_PATH : 0o10000000;
+
+/**
+ * Refuses a root git ref or HEAD write whose reflog path holds a plant
+ * (OTTR-1571, docs/specs/ref-write-redirect.md). git appends a ref update's
+ * reflog with `O_APPEND|O_CREAT` and follows symlinks, so a turn-planted
+ * symlink at any component of `.git/logs/...` redirects the append to the link
+ * target, at any path root can write. Every rel below the gitdir is walked
+ * with per-component O_NOFOLLOW opens (pinServerChild, the writeServerRef
+ * walk); the leaf is opened O_PATH|O_NOFOLLOW and checked by fstat. A symlink
+ * at any component, a leaf that is neither a regular file nor a directory (a
+ * FIFO root's O_APPEND would hang on, a socket, a device), and a leaf file
+ * with more than one link (a hard link the turn can keep alive outside the
+ * repo and write through after the check) refuse the write, naming the rel.
+ * The caller never runs its git command, and the guard itself creates,
+ * changes, removes and owns nothing. A missing component passes: git creates
+ * what it needs itself.
+ *
+ * The limit, stated openly: this walk is check-then-use. A process of the
+ * turn uid that runs at the same moment can still swap the path between the
+ * check and the write, and this guard cannot close that race — the follow-up
+ * card (the uid-side design, saved at refs/ott-saved/OTTR-1571-uid) owns it.
+ *
+ * `logRels` name paths relative to the project dir, for example
+ * `.git/logs/refs/heads/ott/<branch>` or `.git/logs/HEAD`. Returns null when
+ * every rel is safe, else a one-line error text naming the rel.
+ */
+export function ensureReflogPathsSafe(
+	mainPath: string,
+	logRels: readonly string[],
+): string | null {
+	if (!refGuarded) return null;
+	const fdStack: number[] = [];
+	try {
+		const rootFd = pinGitDir(mainPath);
+		fdStack.push(rootFd);
+		for (const rel of logRels) {
+			const parts = rel.split("/");
+			if (
+				parts[0] !== ".git" ||
+				parts.length < 2 ||
+				parts.some((p) => p === "" || p === "." || p === "..")
+			)
+				return `reflog guard: "${rel}" is not a gitdir-relative path`;
+			let parentFd = rootFd;
+			for (let i = 1; i < parts.length; i++) {
+				const name = parts[i]!;
+				const last = i === parts.length - 1;
+				if (!last) {
+					const pinned = pinServerChild(parentFd, name);
+					// Absent: git creates the rest of the chain itself.
+					if ("absent" in pinned) break;
+					if ("refused" in pinned)
+						return `reflog guard: refusing a planted entry (${pinned.refused}) at "${rel}"`;
+					fdStack.push(pinned.fd);
+					parentFd = pinned.fd;
+					continue;
+				}
+				let fd: number;
+				try {
+					// O_PATH|O_NOFOLLOW: an O_PATH open never blocks on a planted
+					// FIFO and, on Linux, does not fail ELOOP for a symlink — the
+					// shape check is the fstat below, not the open. Nothing is
+					// read or written here.
+					fd = openSync(
+						`/proc/self/fd/${parentFd}/${name}`,
+						oPathConst | constants.O_NOFOLLOW,
+					);
+				} catch (err) {
+					if ((err as NodeJS.ErrnoException).code === "ENOENT") break;
+					throw err;
+				}
+				fdStack.push(fd);
+				const st = fstatSync(fd);
+				if (st.isSymbolicLink())
+					return `reflog guard: refusing a planted symlink at "${rel}"`;
+				if (!st.isFile() && !st.isDirectory())
+					return `reflog guard: refusing a planted non-file entry at "${rel}"`;
+				// A hard link: the turn can keep the second name alive outside
+				// the repo and write the target through it after the check.
+				if (st.isFile() && st.nlink > 1)
+					return `reflog guard: refusing a hard-linked log file (nlink ${st.nlink}) at "${rel}"`;
+			}
+		}
+		return null;
+	} catch (err) {
+		return `reflog guard failed: ${errmsg(err)}`;
+	} finally {
+		for (const fd of fdStack) closeSync(fd);
+	}
 }
 
 /**
@@ -2653,6 +2773,16 @@ async function serverFastForward(
 	const head =
 		opts.head ?? (await integrationHead(worktreePath, taskBranch, sha));
 	if (head === null) return { status: "done", output: "" };
+	// OTTR-1571: the branch create below, the force move and the ff-merge
+	// append reflogs — the branch's own, and HEAD's when the branch is checked
+	// out — and `.git/logs/HEAD` sits in a turn-plantable surface (the sticky
+	// `logs` parent allows the create while the file is absent). Fail closed
+	// before any of the writes runs.
+	const reflogErr = ensureReflogPathsSafe(mainPath, [
+		`.git/logs/refs/heads/${branch}`,
+		".git/logs/HEAD",
+	]);
+	if (reflogErr !== null) return { status: "failed", error: reflogErr };
 	const local = await sha(`refs/heads/${branch}`);
 	if (local === null) {
 		// The target branch does not exist locally yet: create it at the head.
@@ -4859,6 +4989,14 @@ export async function commitFileOnBranch(
 	if (commit.code !== 0)
 		throw new Error(`git commit-tree failed: ${commit.stderr.trim()}`);
 	const sha = commit.stdout.trim();
+	// OTTR-1571: the card branch's reflog path sits in the turn-owned
+	// refs/heads/ott; a turn-planted symlink there would receive this write's
+	// reflog append at any path root can write. Fail the write closed before
+	// git runs.
+	const reflogErr = ensureReflogPathsSafe(mainPath, [
+		`.git/logs/refs/heads/${branch}`,
+	]);
+	if (reflogErr !== null) throw new Error(reflogErr);
 	const ref = await git(
 		// --no-deref (OTTR-1545): the card branch sits in the turn-owned .git/refs/heads/ott.
 		["update-ref", "--no-deref", `refs/heads/${branch}`, sha],
