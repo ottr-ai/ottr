@@ -4,9 +4,9 @@ import { execFileSync } from "node:child_process";
 import {
 	appendFileSync,
 	chmodSync,
-	lstatSync,
 	cpSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -2908,8 +2908,6 @@ describe("runPostReleaseCommand against real repos", () => {
 	afterAll(() => {
 		rmSync(root, { recursive: true, force: true, maxRetries: 5 });
 	}, 60_000);
-
-	
 
 	/** Tracks `file` with `bytes`, commits, pushes main, and tags: the command's precondition. */
 	function seed(tag: string, file: string, bytes: Buffer): string {

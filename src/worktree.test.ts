@@ -25,7 +25,6 @@ import { dirname, join, relative, sep } from "node:path";
 import { GIT_AUTH_ENV_RE, gitAuthEnv } from "./gitHosts.ts";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { platform } from "./platform/index.ts";
-import { landPostReleaseCommand } from "./release.ts";
 import { archReviewDue } from "./scheduler.ts";
 import { describeWhen } from "./test/describeWhen.ts";
 import fc from "./test/properties.ts";
@@ -10433,7 +10432,6 @@ describe("reflog guard (OTTR-1571)", () => {
 
 	test("the unguarded fallback runs the write (the sink, reproduced)", async () => {
 		const { main } = await checkout();
-		const outside = sink(repo(), "outside.log");
 		setRefGuarded(false);
 		try {
 			// The content differs from the committed base so the branch write —
@@ -10455,10 +10453,7 @@ describe("reflog guard (OTTR-1571)", () => {
 			// guarded case's victim invariant is asserted in the tests above.)
 			expect(
 				(
-					await git(
-						["rev-parse", "--verify", "refs/heads/ott/rules"],
-						main,
-					)
+					await git(["rev-parse", "--verify", "refs/heads/ott/rules"], main)
 				).stdout.trim(),
 			).toBe((r as { sha: string }).sha);
 		} finally {
@@ -10685,8 +10680,6 @@ describe("reflog guard (OTTR-1571)", () => {
 		git("add", "h.txt");
 		expect(git("commit", "-m", "h", "--no-gpg-sign")).not.toBe("");
 		git("checkout", "-q", "-b", "ott/c2");
-		expect(
-			git("rev-parse", "--abbrev-ref", "HEAD").trim(),
-		).toBe("ott/c2");
+		expect(git("rev-parse", "--abbrev-ref", "HEAD").trim()).toBe("ott/c2");
 	}, 60_000);
 });
