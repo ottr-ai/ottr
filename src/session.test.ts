@@ -1,3 +1,4 @@
+// OTTR-1558: the `kills:` and `mutation reason:` line numbers name lines of d7c30d00 (the delta gate's range head), not of the current source.
 // Pure readers of omp's JSONL transcripts, tested directly against temp dirs —
 // no store fixture (SQLite, WAL, instance lock) needed.
 import { afterAll, describe, expect, test } from "bun:test";

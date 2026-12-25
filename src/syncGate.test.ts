@@ -1,3 +1,4 @@
+// OTTR-1558: the `kills:` and `mutation reason:` line numbers name lines of d7c30d00 (the delta gate's range head), not of the current source.
 import { afterAll, describe, expect, test } from "bun:test";
 import { execSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
