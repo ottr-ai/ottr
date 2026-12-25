@@ -85,9 +85,10 @@ gate_slot { action: "status" }
   the total wait crosses `budgetSeconds` (default 2400) without a grant, the
   tool POSTs `POST /api/gate-slot/queue` (stamps the board-queue hold,
   idempotent) and returns the marker text `GATE_SLOT_WAIT position=<n>` with a
-  note that the card is queued and must end the turn with that marker line at
-  the start of the report `details` (OTTR-1449: `report_outcome` has no
-  `reason` field, so the contract names the field that exists).
+  note that the card is queued and must report status `needs_you`, a one-line
+  summary, and details that start with that marker line (OTTR-1449 and
+  OTTR-1570: `report_outcome` has no `reason` field, so the contract names the
+  fields that exist, all three of them).
 - Early park (OTTR-1494): a queued answer also carries `drainEstimateMs`, the
   board's estimate of the wait until the slot drains: the queue position times
   the mean duration of the class's last `GATE_DURATION_WINDOW` (10) released

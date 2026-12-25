@@ -258,6 +258,16 @@ describe("report_outcome tool", () => {
 		expect(fakePi().report_outcome?.description).toContain("dependsOn");
 	});
 
+	// The gate-slot park text and the tool description must name every required
+	// report_outcome argument (OTTR-1570): a park that omits status or summary
+	// fails the runner's report validation and costs a retry.
+	test("description names the report_outcome arguments for a gate-slot park", () => {
+		const d = fakePi().gate_slot?.description ?? "";
+		expect(d).toContain('status "needs_you"');
+		expect(d).toContain("one-line summary");
+		expect(d).toContain("details that start with");
+	});
+
 	test("records an outcome that carries dependsOn", async () => {
 		const tools = await freshTools();
 		currentSessionName = "Hold for siblings";
@@ -2612,8 +2622,16 @@ describe("gate_slot tool", () => {
 				budgetSeconds: 2,
 			});
 			expect(text(out)).toBe(
-				"GATE_SLOT_WAIT position=3 — this card is queued for the host gate slot. End the turn now: report needs_you with this marker line at the start of details and no question; the board restarts the card when the slot frees.",
+				'GATE_SLOT_WAIT position=3 — this card is queued for the host gate slot. End the turn now: report needs_you — pass status "needs_you", a one-line summary, and details that start with this marker line, with no question; the board restarts the card when the slot frees.',
 			);
+			// The park text names every required report_outcome argument
+			// (OTTR-1570): the runner's validation rejects a report that omits
+			// status or summary, and its classifier keys on the marker line
+			// (src/runner.ts), so the prefix must stay intact.
+			expect(text(out).startsWith("GATE_SLOT_WAIT position=3")).toBe(true);
+			expect(text(out)).toContain('status "needs_you"');
+			expect(text(out)).toContain("one-line summary");
+			expect(text(out)).toContain("details that start with");
 			expect(urls).toEqual([
 				"http://ottr:8080/api/gate-slot/acquire",
 				"http://ottr:8080/api/gate-slot/acquire",
