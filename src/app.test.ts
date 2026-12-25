@@ -20517,6 +20517,56 @@ describe("registration pins before refreshRemote (OTTR-1004)", () => {
 			if (added) await closeTestStore(added.store);
 		}
 	});
+
+	test("init captures over the stored pin, never a planted remote.origin.url (OTTR-1572)", async () => {
+		// Registration of an empty origin stores the pin and captures nothing. A turn
+		// then rewrites remote.origin.url to its own repo — checkPinnedRemote cannot see
+		// the rewrite when the fresh value is handed to it as the pin, so the capture
+		// must read the stored pin, whose HEAD names main, never the planted branch.
+		makeFixture("reg-pin-g", /*empty*/ true);
+		const evilPath = join(fixtureRepos, "reg-pin-g-evil");
+		mkdirSync(evilPath, { recursive: true });
+		execSync("git init -q -b evil", {
+			cwd: evilPath,
+			stdio: "ignore",
+			env: fixtureGitEnv(),
+		});
+		execSync(
+			"git -c user.name=t -c user.email=t@t commit -q --allow-empty -m evil",
+			{ cwd: evilPath, stdio: "ignore", env: fixtureGitEnv() },
+		);
+		const regProjects = new Map<string, Entry>();
+		const m = await mount({ projects: regProjects });
+		try {
+			const add = await m.call("/api/projects", {
+				url: "https://github.com/octo/reg-pin-g",
+			});
+			expect(add.status).toBe(200);
+			const e = regProjects.get("reg-pin-g")!;
+			expect((await e.store.getSettings()).originDefaultBranch).toBeNull();
+			// The work turn's plant: the checkout's remote now names the attacker repo.
+			execSync(`git remote set-url origin file://${evilPath}`, {
+				cwd: e.path,
+				stdio: "ignore",
+				env: fixtureGitEnv(),
+			});
+			// The real origin gains its first commit; its HEAD names main.
+			execSync(
+				"git -c user.name=t -c user.email=t@t commit -q --allow-empty -m seed",
+				{
+					cwd: join(fixtureRepos, "reg-pin-g"),
+					stdio: "ignore",
+					env: fixtureGitEnv(),
+				},
+			);
+			const init = await m.call("/api/projects/reg-pin-g/init", {});
+			expect(init.status).toBe(200);
+			expect((await e.store.getSettings()).originDefaultBranch).toBe("main");
+		} finally {
+			const added = regProjects.get("reg-pin-g");
+			if (added) await closeTestStore(added.store);
+		}
+	});
 });
 
 describe("project icon", () => {

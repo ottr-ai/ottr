@@ -765,9 +765,15 @@ for (const p of discoverProjects(
 	// origin) keeps null and the plantable symref fallback for this boot; the next boot
 	// tries again. An existing capture stands — never refreshed while the board runs.
 	if (!e.gitless) {
-		const pin = await originRemoteUrl(p).catch(() => null);
+		// OTTR-1572 (security review): the capture names the stored pin when one stands.
+		// A fresh remote read would run the planted .git/config URL — checkPinnedRemote
+		// compares against the pin it is handed, so a rewritten remote.origin.url passes
+		// its own guard. The fresh read only fills the null-pin store leg, as before.
+		const stored = await store.getSettings();
+		const pin =
+			stored.originUrl ?? (await originRemoteUrl(p).catch(() => null));
 		const defBranch =
-			pin !== null && (await store.getSettings()).originDefaultBranch === null
+			pin !== null && stored.originDefaultBranch === null
 				? await pinnedDefaultBranch(p, pin).catch(() => null)
 				: null;
 		await store.transaction(async () => {

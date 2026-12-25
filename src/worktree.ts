@@ -2473,11 +2473,19 @@ export async function pinnedDefaultBranch(
 		const target = m?.[1];
 		if (target === undefined) continue;
 		const name = target.slice("refs/heads/".length);
+		// The name shape mirrors parseTargetBranch's rule and adds git's ref-syntax
+		// characters: a hostile server's symref answer must never form a glob refspec,
+		// an odd rev-parse token, or the canonical origin/<branch> target shape.
 		return name.length > 0 &&
 			name.length <= 200 &&
 			!/[\p{Cc}\s]/u.test(name) &&
 			!name.startsWith("-") &&
-			!name.includes("..")
+			!name.startsWith(".") &&
+			!name.endsWith("/") &&
+			!name.endsWith(".lock") &&
+			!name.includes("..") &&
+			!name.startsWith("origin/") &&
+			!/[[\]:?*~^\\]/.test(name)
 			? name
 			: null;
 	}

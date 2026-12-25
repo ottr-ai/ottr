@@ -2270,6 +2270,15 @@ describe("pinned origin URL (OTTR-348)", () => {
 			run(f.bare, "symbolic-ref", "HEAD", "refs/ottr/decoy");
 			expect(await pinnedDefaultBranch(f.main, f.bare)).toBeNull();
 			run(f.bare, "symbolic-ref", "HEAD", "refs/heads/main");
+			// Hostile symref answers never form a refspec token, an odd rev-parse token,
+			// or the canonical origin/<branch> shape. git refuses to plant most invalid
+			// ref names here (check-ref-format), so the local bare can only carry the
+			// plantable one; the other refused shapes (`.hidden`, `x.lock`, `a~b`,
+			// `a:b`, `a..b`, `a*b`, `a[b`) guard the same expression against a hostile
+			// server's ls-remote answer.
+			run(f.bare, "symbolic-ref", "HEAD", "refs/heads/origin/evil");
+			expect(await pinnedDefaultBranch(f.main, f.bare)).toBeNull();
+			run(f.bare, "symbolic-ref", "HEAD", "refs/heads/main");
 			// The plantable pin forms stay refused, like every pinned call. The pin here
 			// is the raw path, so the rewrite base must prefix it and the planted
 			// remote section must carry the pin as its exact subsection name.

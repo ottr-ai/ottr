@@ -33,7 +33,12 @@ merges into `develop`".
      form. The server captures it where it pins the origin URL (boot, project
      add, the git init endpoint) with `git ls-remote --symref <pinned origin
      URL> HEAD`, and captures again only while the setting is null — never
-     refreshed while the board runs, like the origin URL pin. The symref read
+     refreshed while the board runs, like the origin URL pin. The capture
+     names the stored pin when one stands; the fresh `git remote get-url
+     origin` read only fills the null-pin store leg, so a planted
+     `remote.origin.url` rewrite (invisible to `checkPinnedRemote` against
+     itself) never reaches the capture (security review on OTTR-1572). The
+     symref read
      stays out of the ladder while a capture exists: `refs/remotes/origin/HEAD`
      is a loose symref in the turn-owned `.git/refs/remotes`, and a turn can
      re-point it at any origin branch (verified probe at OTTR-1559) and so

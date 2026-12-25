@@ -8650,7 +8650,10 @@ export async function createApp(deps: AppDeps) {
 		// board runs; a re-add or the settings API re-pins. The pin lands before
 		// refreshRemote so the repo identity and the branch-rules probe it drives see the
 		// pinned URL, not the worker-writable remotes (OTTR-1004).
-		const pin = await originRemoteUrl(p);
+		// OTTR-1572 (security review): the capture names the stored pin when one stands;
+		// the fresh read only fills the null-pin store leg, as before.
+		const stored = await e.store.getSettings();
+		const pin = stored.originUrl ?? (await originRemoteUrl(p));
 		// OTTR-1572: capture the origin's default branch over the pinned URL before any
 		// turn of this registration can run; a failed capture keeps null and the
 		// plantable origin/HEAD fallback. An existing capture stands.
@@ -11865,7 +11868,11 @@ export async function createApp(deps: AppDeps) {
 		// this boot can run, so the identity and every pinned push follow the operator's
 		// URL. An existing pin stands: registration pinned the admin's clone URL, and the
 		// checkout's remotes are worker-writable — init must never adopt a planted one.
-		const pin = await originRemoteUrl(e.path).catch(() => null);
+		// OTTR-1572 (security review): the capture names the stored pin when one stands;
+		// the fresh read only fills the null-pin store leg, as before.
+		const stored = await e.store.getSettings();
+		const pin =
+			stored.originUrl ?? (await originRemoteUrl(e.path).catch(() => null));
 		// OTTR-1572: capture the origin's default branch over the pinned URL before any
 		// turn of this boot can run; a failed capture keeps null and the plantable
 		// origin/HEAD fallback. An existing capture stands.
