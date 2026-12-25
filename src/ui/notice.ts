@@ -3,9 +3,7 @@
 
 /** True for a whitespace-delimited token whose shape is host detail the collapsed
  * line must not carry (OTTR-1084): a path (holds "/", but an http(s) link stays),
- * a CLI flag ("-d", "--no-deps"), a container-style name ("ottr-worker-1"), or
- * an arrow token ("->", "=>") that only notates a removed detail's relation
- * (OTTR-1590).
+ * a CLI flag ("-d", "--no-deps"), or a container-style name ("ottr-worker-1").
  * Card refs ("OTTR-1071", "ottr#OTTR-1071") match no shape. The tests run on the
  * token's bare core: sentence punctuation and brackets ride on the token
  * ("ottr-worker-1.", "(alate-seed-2)") and must not hide the shape from the
@@ -13,7 +11,6 @@
 function isNoticeDetailToken(token: string): boolean {
 	const core = token.replace(/^[^\w/@#-]+/, "").replace(/[^\w/@#-]+$/, "");
 	if (/^https?:\/\//i.test(core)) return false;
-	if (/^[-=<>]{1,3}$/.test(core)) return true;
 	if (core.includes("/")) return true;
 	if (/^-{1,2}[a-zA-Z0-9]/.test(core)) return true;
 	return /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*-\d+$/.test(core);
@@ -27,7 +24,9 @@ function isNoticeDetailToken(token: string): boolean {
  * word precedes it (a line of detail tokens alone strips empty). */
 function stripNoticeTokens(line: string): string {
 	let out = "";
-	for (const token of line.split(/\s+/)) {
+	// An arrow between two paths only relates them, so it goes with them.
+	const prose = line.replace(/(\/\S*) -> (?=\S*\/)/g, "$1 ");
+	for (const token of prose.split(/\s+/)) {
 		if (token === "") continue;
 		if (isNoticeDetailToken(token)) {
 			const punct = /[.,;:!?]+$/.exec(token)?.[0] ?? "";
@@ -45,13 +44,15 @@ function stripNoticeTokens(line: string): string {
 	return out;
 }
 
+/** The source tag of the board's own server findings (src/supervisor.ts). */
+const SERVER = "server: ";
+
 /** The collapsed form of a bell entry's text: the first line, stripped of host
  * detail first (stripNoticeTokens) so no cut point can still carry a path or
- * flag, then a leading one-word label ("server: ", "repaired: ") dropped so
- * the copy starts at the finding instead of the bare label (OTTR-1590), then
- * cut at the end of its first sentence when more sentence follows. A colon
- * never ends the collapsed sentence: a colon introduces content, so cutting
- * at one leaves a dangling clause ("server:", "…runs with no memory:").
+ * flag, then the "server: " tag dropped (OTTR-1590; a project or worker label
+ * says which one is at fault and stays), then cut at the end of its first
+ * sentence when more sentence follows. A colon never ends that sentence: it
+ * introduces content, so a cut there leaves only a label or a dangling clause.
  * Then capped at maxChars on a word boundary with an ellipsis. The cap is for
  * the update script's flattened records, which hold no line break to cut at
  * (SeedFailedLine passes 160); the default leaves the line uncapped. A line
@@ -64,8 +65,9 @@ export function shortNoticeText(
 	const nl = text.indexOf("\n");
 	const line = nl < 0 ? text : text.slice(0, nl);
 	const stripped = stripNoticeTokens(line);
-	const label = /^\S+: (.+)$/.exec(stripped)?.[1];
-	let out = label ?? stripped;
+	let out = stripped.startsWith(SERVER)
+		? stripped.slice(SERVER.length)
+		: stripped;
 	for (let i = 0; i < out.length - 1; i++) {
 		const ch = out[i];
 		if (

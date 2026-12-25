@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { describeFinding } from "../mainCheckout.ts";
 import { shortNoticeText } from "./notice.ts";
 
 describe("shortNoticeText server labels (OTTR-1590)", () => {
@@ -39,13 +40,41 @@ describe("shortNoticeText server labels (OTTR-1590)", () => {
 		],
 	];
 
-	test("a leading one-word label is stripped and a colon never ends the collapsed copy", () => {
+	test("the server label is stripped and a colon never ends the collapsed copy", () => {
 		for (const [text, want] of serverNotices) {
 			const short = shortNoticeText(text);
 			expect(short).not.toBe("server:");
 			expect(short.length).toBeGreaterThan("server:".length);
 			expect(short).toBe(want);
 		}
+	});
+
+	test("a project or worker label stays, so the line says which one is at fault", () => {
+		const dirty = describeFinding("ottr", {
+			kind: "dirty",
+			files: ["src/a.ts"],
+		});
+		expect(shortNoticeText(dirty)).toBe(
+			"ottr: main checkout has uncommitted files:",
+		);
+		// The PR watcher's skip notice (src/prs.ts) and a worker finding
+		// (src/supervisor.ts).
+		expect(
+			shortNoticeText(
+				"ottr: PR #42 review skipped: the daily review limit is reached",
+			),
+		).toBe("ottr: PR #42 review skipped: the daily review limit is reached");
+		expect(
+			shortNoticeText(
+				"worker-a: killed 2 processes of ended runs: 123 bun; the run cgroup outlived its run",
+			),
+		).toBe("worker-a: killed 2 processes of ended runs: 123 bun;");
+	});
+
+	test("a prose dash stays, and only an arrow between two paths goes", () => {
+		expect(shortNoticeText("The update is done - restart the board.")).toBe(
+			"The update is done - restart the board.",
+		);
 	});
 
 	test("a bare label with no finding after it stays whole", () => {
