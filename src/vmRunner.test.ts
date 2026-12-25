@@ -2078,8 +2078,14 @@ describe("firecracker config", () => {
 	});
 });
 
-/** A tar with one pax header carrying `record`, then one ordinary file member. */
-function paxTar(record: string): Uint8Array {
+/** A tar with one pax header carrying `records` (each a raw "len key=value\n" string),
+ * then one ordinary file member: "ok" by default, or `member.size` empty bytes with the
+ * ustar name field `member.name` (a record's `path` wins in memberFields). `member.endMarker`
+ * false drops the 512-byte end-marker pair, so the stream ends at the member boundary. */
+function paxTar(
+	records: string | string[],
+	member?: { name?: string; size?: number; endMarker?: boolean },
+): Uint8Array {
 	const header = (name: string, type: string, size: number): Uint8Array => {
 		const b = new Uint8Array(512);
 		const put = (off: number, s: string): void => b.set(enc.encode(s), off);
@@ -2093,19 +2099,22 @@ function paxTar(record: string): Uint8Array {
 		put(148, `${sum.toString(8).padStart(6, "0")}\0 `);
 		return b;
 	};
-	const payload = enc.encode(record);
+	const payload = enc.encode(
+		typeof records === "string" ? records : records.join(""),
+	);
 	const pad = (n: number): Uint8Array =>
 		new Uint8Array((512 - (n % 512)) % 512);
-	const member = enc.encode("ok");
+	const name = member?.name ?? "data/f.txt";
+	const body = member ? new Uint8Array(member.size ?? 0) : enc.encode("ok");
 	const blocks = [
 		header("././@PaxHeader", "x", payload.length),
 		payload,
 		pad(payload.length),
-		header("data/f.txt", "0", member.length),
-		member,
-		pad(member.length),
-		new Uint8Array(1024),
+		header(name, "0", body.length),
+		body,
+		pad(body.length),
 	];
+	if (member?.endMarker !== false) blocks.push(new Uint8Array(1024));
 	const out = new Uint8Array(blocks.reduce((n, b) => n + b.length, 0));
 	let off = 0;
 	for (const b of blocks) {

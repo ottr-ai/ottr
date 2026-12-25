@@ -423,10 +423,12 @@ async function skipBody(
 	let rest = left;
 	while (rest > 0) {
 		const n = Math.min(rest, 1024 * 1024);
-		await q.take(n);
-		rest -= n;
+		const chunk = await q.take(n);
+		if (chunk === null) throw new Error("tar stream truncated");
+		rest -= chunk.length;
 	}
-	await q.take(padding(body).length);
+	if ((await q.take(padding(body).length)) === null)
+		throw new Error("tar stream truncated");
 }
 
 /** True for the member types whose header never carries a body. */
@@ -504,6 +506,16 @@ function copyOutTarget(
 	scope: string,
 ): string | null {
 	const parts = m.name.split("/");
+	// Refuse the name on its shape alone before the parent walk: the walk opens one
+	// component at a time through /proc/self/fd (PATH_MAX does not bind it) and each
+	// `written` entry keeps the whole path, so a ~1 MiB pax name of 4000 components
+	// once spent ~1.8 s of synchronous walk per member and ~1 MiB of host memory on
+	// it (OTTR-1560). No real guest path comes near either cap.
+	if (
+		Buffer.byteLength(m.name) > COPY_OUT_MAX_NAME_BYTES ||
+		parts.length > COPY_OUT_MAX_NAME_COMPONENTS
+	)
+		return null;
 	const abs = posix.normalize(`/${m.name}`);
 	if (
 		m.name.startsWith("/") ||
@@ -594,6 +606,12 @@ export const COPY_OUT_MAX_TOTAL_BYTES = 1024 ** 3;
 export const COPY_OUT_MAX_MEMBERS = 50_000;
 export const COPY_OUT_MAX_ENTRIES = 100_000;
 export const COPY_OUT_MAX_REFUSED_BYTES = 1024 ** 2;
+/** The name caps of one copy-out member: PATH_MAX bytes, and a component count far
+ * above any real guest tree. `copyOutTarget` refuses a name past either before the
+ * one-open-per-component parent walk (which /proc/self/fd puts outside PATH_MAX's
+ * reach) and before the whole path lands on a `written` entry (OTTR-1560). */
+export const COPY_OUT_MAX_NAME_BYTES = 4096;
+export const COPY_OUT_MAX_NAME_COMPONENTS = 256;
 
 /**
  * The recorded form of a refused name: names up to 256 chars stay whole; longer ones keep
@@ -611,7 +629,9 @@ function shortRefusedName(name: string): string {
 /**
  * Extracts the regular files of a guest's copy-out tar for the requested copy-out `dir`,
  * under `root` (/data/<project>). A member outside `dir`, with a ".." component or an
- * absolute name is refused; so is one whose path on the host crosses a symlink or a
+ * absolute name is refused; so is a name over COPY_OUT_MAX_NAME_BYTES or with more
+ * than COPY_OUT_MAX_NAME_COMPONENTS components (refused on the name's shape alone,
+ * before the parent walk), one whose path on the host crosses a symlink or a
  * non-directory, and one whose target already exists unless it is a file this run copied
  * in (`copiedIn`): a VM creates new files and updates its own, never others. A member
  * above `budgets.maxFileBytes` is refused too, and members whose total declared size
