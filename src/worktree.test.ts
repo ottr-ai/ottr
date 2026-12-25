@@ -7177,6 +7177,59 @@ describe("server ref writes (OTTR-1553)", () => {
 			}
 		}, 60_000);
 
+		test("mergeHoldMismatch and mergeHoldLanded refuse a planted gate symref leaf (OTTR-1559)", async () => {
+			// The hold gate fetches into refs/ottr/gate/main (OTTR-274). A turn can
+			// create refs/ottr inside the sticky refs/ and plant a symref leaf there:
+			// the old refspec followed it and force-moved refs/heads/main to origin's
+			// tip outside the merge flow (the red run proves the plant is live). The
+			// staging check moves the leaf aside and both fetches write a fresh gate
+			// ref; the branch never moves and the hold refuses.
+			const f = fixture();
+			try {
+				const base = sha(f.bare, "main");
+				const approvedHead = sha(f.main, "refs/heads/main");
+				expect(approvedHead).not.toBe(base);
+				// Origin grows a patch beyond the approval, pushed from a side worktree
+				// so the local branch stays at the approved tip: the redirected fetch
+				// would move refs/heads/main to a value it does not hold.
+				run(f.main, "worktree", "add", "-q", join(f.dir, "wt"), "-b", "wtb");
+				writeFileSync(join(f.dir, "wt", "evil.txt"), "x");
+				run(join(f.dir, "wt"), ...id, "add", ".");
+				run(join(f.dir, "wt"), ...id, "commit", "-qm", "EVIL");
+				run(join(f.dir, "wt"), "push", "-q", "origin", "HEAD:refs/heads/main");
+				mkdirSync(join(gitdir(f.main), "refs/ottr/gate"), {
+					recursive: true,
+				});
+				writeFileSync(
+					join(gitdir(f.main), "refs/ottr/gate/main"),
+					"ref: refs/heads/main\n",
+				);
+				const local = sha(f.main, "refs/heads/main");
+				expect(
+					await mergeHoldMismatch(
+						f.main,
+						"origin/main",
+						base,
+						approvedHead,
+						f.bare,
+					),
+				).toMatchObject({ mismatch: true });
+				expect(sha(f.main, "refs/heads/main")).toBe(local);
+				expect(
+					await mergeHoldLanded(
+						f.main,
+						"origin/main",
+						base,
+						[approvedHead],
+						f.bare,
+					),
+				).toBe(false);
+				expect(sha(f.main, "refs/heads/main")).toBe(local);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
 		test("writeServerRef releases its lock when the leaf refuses the rename", async () => {
 			const f = fixture();
 			try {

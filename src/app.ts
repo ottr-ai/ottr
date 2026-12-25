@@ -1103,13 +1103,21 @@ export async function behindMain(
 	const none = { behind: 0, commits: [] };
 	const branch = await git(["symbolic-ref", "--quiet", "--short", "HEAD"], dir);
 	if (branch.code !== 0 || branch.stdout.trim() !== "main") return none;
-	if ((await git(["fetch", "origin", "main"], dir)).code !== 0) return none;
-	const c = await git(["rev-list", "--count", "HEAD..origin/main"], dir);
+	// OTTR-1559: the fetch must write no local ref. A plain `git fetch origin main`
+	// opportunistically updates refs/remotes/origin/main, and that update follows a
+	// planted refs/remotes/origin directory alias straight into refs/heads (probe,
+	// git 2.47.3: refs/heads/main force-moved to origin's tip). --refmap= removes
+	// the tracking update — the fetch writes FETCH_HEAD only, inside the closed
+	// .git — and the reads use FETCH_HEAD, so no board fetch writes through the
+	// turn-owned tracking chain.
+	if ((await git(["fetch", "--refmap=", "origin", "main"], dir)).code !== 0)
+		return none;
+	const c = await git(["rev-list", "--count", "HEAD..FETCH_HEAD"], dir);
 	if (c.code !== 0) return none;
 	// Subjects for the banner's bullet list. ponytail: capped at 50 so a long
 	// divergence cannot blow up the WS frame; the count above stays authoritative.
 	const l = await git(
-		["log", "--format=%s", "-n", "50", "HEAD..origin/main"],
+		["log", "--format=%s", "-n", "50", "HEAD..FETCH_HEAD"],
 		dir,
 	);
 	return {

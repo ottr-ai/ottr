@@ -113,18 +113,24 @@ Consequences for the turn uid:
   root and are unaffected.
 - `git fetch` updates `refs/remotes`. `git stash` works through the sticky `refs`.
 - A turn can plant a symref file, an OS symlink or a directory alias in its ref parts
-  (`refs/heads/ott` and `refs/remotes`). The invariant (OTTR-1553,
+  (`refs/heads/ott` and `refs/remotes`), and it can pre-create the whole `refs/ottr`
+  staging namespace inside the sticky `refs/` (OTTR-1559). The invariant (OTTR-1553,
   [ref-write-redirect.md](ref-write-redirect.md)): every board ref write resolves each
   path component below the gitdir with `O_NOFOLLOW` and refuses a planted shape, and the
   board's fetches land in the server-owned `refs/ottr/fetch` staging namespace before a
-  copy step writes the tracking ref through the same writer. A planted alias in the
-  tracking chain fails the write loudly; a hostile staging namespace is quarantined and
-  rebuilt. The board `update-ref` writes on card and remote-tracking refs go through this
-  writer, not git. A VM push passes only when `git symbolic-ref -q refs/heads/<branch>`
-  exits with code 1 (the ref is plain or absent). The check runs before the push body
-  arrives, so a symref planted in between is still followed (check-then-use); the
-  residual is accepted because no run holds both the git-route VM token and host write
-  access to `refs/heads`, and the decision is recorded in the spec.
+  copy step writes the tracking ref through the same writer; the fetches that keep
+  their staging destination (`fetchPrHead` into `refs/ottr/pr/<n>`, the merge-hold
+  gate into `refs/ottr/gate/<b>`) verify that namespace with the same walk before the
+  refspec runs and fail closed when it refuses. A planted alias in the tracking chain
+  fails the write loudly; a hostile staging namespace is quarantined and rebuilt. The
+  layout repair (`fixLayoutOwners`) quarantines a turn-created entry under
+  `refs/ottr` instead of chowning it to root. The board `update-ref` writes on card
+  and remote-tracking refs go through this writer, not git. A VM push passes only
+  when `git symbolic-ref -q refs/heads/<branch>` exits with code 1 (the ref is plain
+  or absent). The check runs before the push body arrives, so a symref planted in
+  between is still followed (check-then-use); the residual is accepted because no run
+  holds both the git-route VM token and host write access to `refs/heads`, and the
+  decision is recorded in the spec.
 
 The deep walk of the main working tree runs once. The daemon then writes the root-owned
 marker `.git/ottr-main-protected`. A turn cannot create a file in the root-owned working

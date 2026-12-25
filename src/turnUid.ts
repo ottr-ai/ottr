@@ -14,6 +14,7 @@ import {
 	lchownSync,
 	lstatSync,
 	mkdirSync,
+	mkdtempSync,
 	openSync,
 	readdirSync,
 	readFileSync,
@@ -1491,7 +1492,11 @@ function markerIsRootOwned(projectDir: string): boolean {
  * resolved per component from the pinned project dir (a planted symlink in a
  * middle part fails), and the final part is never followed. A path made
  * root's also loses group and other write, like protectMainCheckout's server
- * parts. Returns the count fixed.
+ * parts. A drift path below the board's staging namespaces `.git/refs/ottr` and
+ * `.git/refs/tags` is never chowned into place: a turn-created entry there is a
+ * plant (OTTR-1559), and it moves whole into the closed `.git`'s quarantine
+ * instead (ensureFetchStageDir's convention, contents kept). Returns the count
+ * fixed.
  */
 export function fixLayoutOwners(projectDir: string, ids: TurnIdentity): number {
 	const drift = layoutOwnerDrift(projectDir, ids, Number.POSITIVE_INFINITY);
@@ -1499,12 +1504,31 @@ export function fixLayoutOwners(projectDir: string, ids: TurnIdentity): number {
 	const projectFd = openPinnedDir(projectDir);
 	try {
 		let fixed = 0;
+		// Lazy: only a staging plant pays for the mkdtemp.
+		let quarDir: string | null = null;
 		for (const d of drift) {
+			// A parent repair above may have moved an entry's whole subtree, or
+			// another actor removed it: gone paths need no repair.
+			if (statOf(d.path) === null) continue;
 			const parts = relative(projectDir, d.path).split(sep).filter(Boolean);
 			const name = parts.pop();
 			if (name === undefined) {
 				setOwnerFd(projectFd, d.want, ids);
 				fixed++;
+				continue;
+			}
+			if (d.want === 0 && isStagingRel([...parts, name])) {
+				if (quarDir === null)
+					quarDir = mkdtempSync(join(projectDir, ".git", "ottr-quar-"));
+				const parentFd = pinUnder(projectFd, parts);
+				try {
+					renameSync(`/proc/self/fd/${parentFd}/${name}`, join(quarDir, name));
+					fixed++;
+				} catch (err) {
+					if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+				} finally {
+					if (parentFd !== projectFd) closeSync(parentFd);
+				}
 				continue;
 			}
 			const parentFd = pinUnder(projectFd, parts);
@@ -1519,6 +1543,15 @@ export function fixLayoutOwners(projectDir: string, ids: TurnIdentity): number {
 	} finally {
 		closeSync(projectFd);
 	}
+}
+
+/** True for a drift path at or below `.git/refs/ottr` or `.git/refs/tags` — the
+ * namespaces the board's fetches and tag writes create below the sticky `refs/`
+ * (role "server", so every non-root owner there is turn-created). */
+function isStagingRel(parts: readonly string[]): boolean {
+	if (parts.length < 3 || parts[0] !== ".git" || parts[1] !== "refs")
+		return false;
+	return parts[2] === "ottr" || parts[2] === "tags";
 }
 
 /** Owner `want`:gid for one anchored child; false when it is gone. */

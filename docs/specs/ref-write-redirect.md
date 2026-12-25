@@ -16,6 +16,7 @@ card closes the sinks that remain.
 | 2 | the same fetches, and any `git update-ref` write under `refs/remotes/origin/` | directory alias `refs/remotes/origin -> ../heads` | the write lands in the aliased directory: a fetch or an `update-ref` create moves `refs/heads/main` (verified), `update-ref --no-deref -d` deletes `refs/heads/ott/x` through the alias (verified) |
 | 3 | `fetchPrHead` into `refs/ottr/pr/<n>` | turn pre-creates `refs/ottr` inside the sticky `refs/` (1770) and plants a symref leaf | the fetch follows it (same class as 1; found in this card's census, not in the task text) |
 | 4 | `recordLandedPush`, `pushBranch` post-push write, `deleteRemoteBranch` tracking delete | the alias of 2 | each traverses the turn-owned parent chain |
+| 5 | `mergeHoldMismatch`, `mergeHoldLanded` refspec into `refs/ottr/gate/<b>` (OTTR-1559) | turn pre-creates `refs/ottr` inside the sticky `refs/` and plants a symref leaf `gate/<b> -> refs/heads/<b>` | the fetch follows it; `refs/heads/<b>` force-moves to origin's tip outside the merge flow (verified at d7c30d00 on a guarded Linux host) |
 
 Verified safe (no change needed):
 
@@ -30,6 +31,49 @@ Verified safe (no change needed):
   shapes are safe.
 - `landFileOnTarget` and `landFilesOnTarget` write only `refs/heads/<target>`
   (root-owned).
+
+## Board fetch and ref-write census (OTTR-1559)
+
+Every git fetch and every ref write the board runs as root, with the reason a planted
+symref or planted directory cannot redirect it. Probes ran on git 2.47.3 scratch repos;
+each row names the probe shape it rests on. One row was a live sink (behindMain) and is
+fixed on this card; the rest are guarded or safe by construction.
+
+Fetches:
+
+| Fetch | Destination | Why a plant cannot redirect it |
+|---|---|---|
+| `fetchOriginBranch`, the src/worktree.ts fetch loop | `refs/ottr/fetch/<b>` staging, then `writeServerRef` | `ensureFetchStageDir` quarantines and rebuilds the namespace before the fetch. The fetch names the pinned URL, and a URL fetch with an explicit refspec runs no opportunistic tracking update (probe: alias `refs/remotes/origin -> ../heads` planted, `git fetch <url> +refs/heads/main:refs/ottr/fetch/main`: `refs/heads/main` kept its sha, the staging ref took origin's tip) |
+| `fetchPrHead` | `refs/ottr/pr/<n>` | the same staging walk (`ensureFetchStageDir`) |
+| `mergeHoldMismatch`, `mergeHoldLanded` | `refs/ottr/gate/<b>` | the same staging walk (OTTR-1559, sink census row 5) |
+| `behindMain` (app.ts, the update banner) | FETCH_HEAD only | was the one name-based board fetch: `git fetch origin main` opportunistically updates the tracking ref, and that update followed the alias and force-moved `refs/heads/main` to origin's tip (probe: alias planted, main moved). Now `git fetch --refmap= origin main`: the empty refmap removes the tracking update (probe: alias planted, main kept its sha) and the reads use FETCH_HEAD inside the closed `.git`. `--refmap=` with an explicit staging refspec alone is not enough — the opportunistic update still ran (probe: alias planted, explicit `refs/ottr/fetch/main` refspec, main moved) |
+| `planRelease`, `claimedTagSha` (`git fetch --tags <pinnedUrl>`) | `refs/tags/<tag>` | a URL fetch runs no opportunistic branch update (probe above); a tag update through a planted symref leaf is skipped, not followed (probe: leaf `ref: refs/heads/watch`, origin tag v9 at another commit, `refs/heads/watch` kept its sha, exit 0); a tag update through a `refs/tags` directory alias refuses at git's lockfile creation (probe: `cannot lock ref 'refs/tags/main': unable to create directory`, `refs/heads/main` kept its sha) |
+| `fetchFork`, the forks upstream fetch | `refs/heads/pr-<n>`, `refs/heads/upstream` in the fork cache repo | the cache repos live under the server state dir (`store.serverDir/forks/<id>.git`), outside every project checkout and worker root: no turn can write there, so nothing is plantable |
+| VM guest git (vmGuest.ts) | inside the guest | the guest sees worktree files only through `cloneFiles` and holds no route to the host main checkout (recorded boundary) |
+
+Ref writes:
+
+| Write | Destination | Why a plant cannot redirect it |
+|---|---|---|
+| `recordLandedPush`, `pushBranch` post-push, `deleteRemoteBranch`, `fetchOriginBranch` landing | `refs/remotes/origin/<b>` | the hardened writers (`writeServerRef`, `deleteServerRef`): O_NOFOLLOW per component, a planted shape refuses loud |
+| `commitFileOnBranch` | `refs/heads/ott/<card>` via `update-ref --no-deref` | the turn owns the parent but cannot alias it (the parent `refs/heads` is root-owned and a rename needs write on the parent); the leaf shapes are safe: a symref file and an OS symlink are replaced, a directory fails loud |
+| `landFileOnTarget`, `landFilesOnTarget`, the rebase retry's CAS write (live-refs stub) | `refs/heads/<b>` with an expected old value | `refs/heads` is a closed root-owned namespace: the turn cannot plant anything inside it |
+| `serverFastForward` (`git branch`, `git branch -f`, `git merge --ff-only`) | `refs/heads/<target>` | the target is the project's integration branch, never a card-namespace name, and `refs/heads` is closed: nothing plantable on the path |
+| `addWorktree` + `checkoutFresh` (`worktree add -b`, `reset --hard`) | `refs/heads/ott/<card>` | a planted card-branch leaf makes the `-b` create skip (the name resolves) and `reset --hard` then writes the branch's own resolved tip — a value no-op (probe: leaf `ott/z -> refs/heads/main`, reset in the attached worktree, `refs/heads/main` kept its sha); the turn's own writes through such a leaf fail on the closed `refs/heads` permissions |
+| worktree cleanup and release scratch removal (`git branch -D`) | `refs/heads/ott/<card>`, the release scratch branch | `branch -D` deletes the leaf file itself and names the resolved value as "was": the pointed-to ref survives (probe: leaf `ott/x -> refs/heads/main`, main kept its sha) |
+| branch creation (`git branch <name> <sha>`) | `refs/heads/<name>` | an existing leaf of any shape refuses the create ("already exists"); the namespace is closed |
+| main-checkout ops (`merge`, `cherry-pick`, `revert`, `rebase` as root) | `refs/heads/<b>`, `HEAD`, sequencer files | all inside the closed `.git`: the turn can create no entry there outside its turn parts |
+| `tagReleasePart` (`git tag -a <version>`) | `refs/tags/<version>` | an existing leaf of any shape refuses the write ("tag already exists", probe); through a `refs/tags` alias git's lockfile creation refuses loud (probe above); a fresh leaf lands as a regular file |
+| release tag publish (`git push <pinnedUrl> refs/tags/<v>`) | origin's refs only | a push by URL updates no local tracking ref (probe: leaf `refs/remotes/origin/main -> refs/heads/watch`, fast-forward push by URL, `refs/heads/watch` kept its sha); a push by remote name does follow the leaf (probe: watch moved) and the board never pushes by name — the post-push tracking write runs through the hardened writer |
+| VM push (`handleGit` receive-pack) | `refs/heads/<branch>` on the board | `refs/heads` is closed; the pre-body `symbolic-ref` check refuses a planted symref (residual race recorded below) |
+| `gitInitWithCommit` and the app's first commit | `refs/heads/main` of a fresh project checkout | the write happens before the first run exists: no turn has had the checkout to plant in |
+| `git branch -u` (upstream wiring) | `.git/config` | writes config only, inside the closed `.git` |
+
+The opportunistic-update rule behind the behindMain row: a fetch by remote name maps
+fetched refs through `remote.<name>.fetch` and updates the tracking refs, following a
+planted alias; `--refmap=` removes that mapping. A fetch by URL has no configured
+refspec and writes no tracking ref. The board's name-based fetches are gone after this
+card; every other board fetch names the pinned URL.
 
 ## Chosen design
 
@@ -60,9 +104,20 @@ Two mechanisms, both in src/worktree.ts:
    `+refs/heads/<b>:refs/ottr/fetch/<b>`, read the staging sha with
    `git rev-parse refs/ottr/fetch/<b>^{commit}`, and land it in
    `refs/remotes/origin/<b>` through `writeServerRef`. `fetchPrHead` verifies its
-   `refs/ottr/pr/<n>` chain and keeps its destination. The recordLandedPush,
-   pushBranch and deleteRemoteBranch writes go through the hardened writers instead of
-   `git update-ref`.
+   `refs/ottr/pr/<n>` chain and keeps its destination. The merge-hold gate fetches
+   (`mergeHoldMismatch`, `mergeHoldLanded`, OTTR-1559) verify the `refs/ottr/gate/<b>`
+   namespace the same way and fail closed (a mismatch, a park) when it refuses. The
+   recordLandedPush, pushBranch and deleteRemoteBranch writes go through the hardened
+   writers instead of `git update-ref`.
+3. **No staging plant is chowned into place (OTTR-1559).** The layout repair
+   (`fixLayoutOwners`, reached through `restoreLayoutOwners` after every non-read-only
+   board git call and through the supervisor's owner pass) used to chown a
+   turn-created entry under `.git/refs/ottr` to root: `layoutRole` names the namespace
+   "server", so the plant was laundered into server state. The repair now quarantines
+   the topmost turn-owned entry there whole (rename into `.git/ottr-quar-<random>/`,
+   contents kept, bytes and owner untouched) and repairs nothing else inside the moved
+   subtree. `refs/ottr` is absent again afterwards, and `ensureFetchStageDir` rebuilds
+   it on demand.
 
 Guarantee: no board ref write traverses a planted component. A planted alias in the
 tracking chain fails the write loudly. A hostile staging namespace is quarantined and
@@ -154,6 +209,19 @@ defense in depth; accept the residual race; no code change on this card.** Reaso
 4. `ensureFetchStageDir` quarantines and rebuilds a hostile `refs/ottr` (wrong owner,
    planted symlink, planted symref leaf); the fetch then succeeds and main is
    untouched.
+4a. (OTTR-1559) In src/worktree.test.ts, a symref `ref: refs/heads/main` planted at
+   `refs/ottr/gate/main`: `mergeHoldMismatch` and `mergeHoldLanded` run with the
+   plant live, `refs/heads/main` keeps its sha, and both refuse (a mismatch, a park).
+   The test fails at d7c30d00, where the fetch force-moves the branch to origin's tip.
+4b. (OTTR-1559) In src/turnUid.test.ts, a turn-owned `refs/ottr/gate/main` symref
+   plant under a protected layout: `fixLayoutOwners` moves the plant whole into
+   `.git/ottr-quar-<random>/` (bytes and owner untouched) instead of chowning it to
+   root, `refs/ottr` is gone, and `refs/heads/main` keeps its value. The same holds
+   for a turn-created `refs/tags` with a symref leaf.
+4c. (OTTR-1559) In src/app.test.ts, the directory alias `refs/remotes/origin ->
+   ../heads` planted before `behindMain`: the banner still reports the fetched commit
+   through FETCH_HEAD and `refs/heads/main` keeps its sha. The test fails on
+   origin/main, where the tracking update follows the alias and moves the branch.
 5. `fetchPrHead` with a planted symref at `refs/ottr/pr/<n>`: main is untouched.
 6. `bun test src/worktree.test.ts src/gitHttp.test.ts` exits 0 and `bun run check`
    exits 0.

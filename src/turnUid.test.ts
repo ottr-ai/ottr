@@ -3641,6 +3641,68 @@ try {
 	);
 
 	rootTest(
+		"fixLayoutOwners quarantines a turn-created refs/ottr staging tree instead of chowning it",
+		() => {
+			const f = layoutFixture("quar-gate");
+			chownTree(f.wt, f.ids);
+			protectMainCheckout(f.main, f.ids);
+			// The turn's plant (OTTR-1559): refs/ottr under the sticky refs/, a gate
+			// leaf that aliases refs/heads/main. The old repair chowned the whole
+			// tree to root, laundering the plant into server state.
+			const planted = join(f.main, ".git", "refs", "ottr");
+			mkdirSync(join(planted, "gate"), { recursive: true });
+			writeFileSync(join(planted, "gate", "main"), "ref: refs/heads/main\n");
+			chownTree(planted, f.ids);
+			const mainTip = readFileSync(
+				join(f.main, ".git", "refs", "heads", "main"),
+				"utf8",
+			);
+
+			expect(layoutOwnerDrift(f.main, f.ids)).toContainEqual({
+				path: planted,
+				uid: f.ids.uid,
+				want: 0,
+			});
+			expect(fixLayoutOwners(f.main, f.ids)).toBe(1);
+			// The plant moved whole into the closed .git's quarantine, bytes and
+			// owner untouched: the repair never chowns a staging plant into place,
+			// and refs/heads/main keeps its value.
+			const quars = readdirSync(join(f.main, ".git")).filter((n) =>
+				n.startsWith("ottr-quar-"),
+			);
+			expect(quars).toHaveLength(1);
+			const quarLeaf = join(f.main, ".git", quars[0]!, "ottr/gate/main");
+			expect(readFileSync(quarLeaf, "utf8")).toBe("ref: refs/heads/main\n");
+			expect(statSync(quarLeaf).uid).toBe(f.ids.uid);
+			expect(existsSync(planted)).toBe(false);
+			expect(
+				readFileSync(join(f.main, ".git", "refs", "heads", "main"), "utf8"),
+			).toBe(mainTip);
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+			expect(fixLayoutOwners(f.main, f.ids)).toBe(0);
+			// The tag namespace joins the same rule (OTTR-1559): the release fetches
+			// and tag writes create it below the sticky refs/, and a turn-created
+			// one moves whole, never chowns.
+			const tags = join(f.main, ".git", "refs", "tags");
+			mkdirSync(tags, { recursive: true });
+			writeFileSync(join(tags, "v9"), "ref: refs/heads/main\n");
+			chownTree(tags, f.ids);
+			expect(fixLayoutOwners(f.main, f.ids)).toBe(1);
+			expect(existsSync(tags)).toBe(false);
+			const quars2 = readdirSync(join(f.main, ".git")).filter((n) =>
+				n.startsWith("ottr-quar-"),
+			);
+			expect(quars2).toHaveLength(2);
+			const quarWithTags = quars2.find((n) =>
+				existsSync(join(f.main, ".git", n, "tags", "v9")),
+			);
+			expect(
+				readFileSync(join(f.main, ".git", quarWithTags!, "tags", "v9"), "utf8"),
+			).toBe("ref: refs/heads/main\n");
+		},
+	);
+
+	rootTest(
 		"protectMainCheckout refuses a planted symlink for a sticky dir",
 		() => {
 			const f = layoutFixture("plant-logs");

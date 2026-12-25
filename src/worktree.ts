@@ -3925,6 +3925,16 @@ export async function mergeHoldMismatch(
 		(await checkPinnedRemote(mainPath, originUrl)) !== null
 	)
 		return failClosed();
+	// OTTR-1559: a turn can pre-create refs/ottr inside the sticky refs/ and plant a
+	// symref leaf at the gate destination the refspec follows — the fetch would then
+	// write origin's tip straight into refs/heads/<branch>, moving the merge target
+	// outside the merge flow. Verify (quarantine and rebuild) the namespace before the
+	// fetch runs. On hosts without /proc/self/fd no turn-uid layout exists and the
+	// fetch runs as before.
+	if (refGuarded) {
+		const stage = ensureFetchStageDir(mainPath, `refs/ottr/gate/${branch}`);
+		if (stage !== null) return failClosed();
+	}
 	const fetch = await git(
 		["fetch", originUrl, `+refs/heads/${branch}:refs/ottr/gate/${branch}`],
 		mainPath,
@@ -4104,6 +4114,14 @@ export async function mergeHoldLanded(
 		(await checkPinnedRemote(mainPath, originUrl)) !== null
 	)
 		return false;
+	// OTTR-1559: the same gate destination plant class as mergeHoldMismatch — a
+	// symref leaf at refs/ottr/gate/<branch> would point the fetch's refspec at
+	// refs/heads/<branch>. Verify the namespace before the fetch runs; false fails
+	// closed into the mismatch gate's park.
+	if (refGuarded) {
+		const stage = ensureFetchStageDir(mainPath, `refs/ottr/gate/${branch}`);
+		if (stage !== null) return false;
+	}
 	const fetch = await git(
 		["fetch", originUrl, `+refs/heads/${branch}:refs/ottr/gate/${branch}`],
 		mainPath,

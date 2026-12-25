@@ -35425,6 +35425,39 @@ describe("behindMain", () => {
 			await behindMain(mkdtempSync(join(tmpdir(), "ottr-nogit-"))),
 		).toEqual(none);
 	});
+
+	test("a planted refs/remotes/origin alias cannot move refs/heads/main (OTTR-1559)", async () => {
+		const f = setup();
+		try {
+			const before = execSync("git rev-parse refs/heads/main", {
+				cwd: f,
+				encoding: "utf8",
+			}).trim();
+			// The turn's directory-alias plant: it owns refs/remotes and maps every
+			// tracking write into refs/heads.
+			rmSync(join(f, ".git", "refs", "remotes", "origin"), {
+				recursive: true,
+				force: true,
+			});
+			symlinkSync("../heads", join(f, ".git", "refs", "remotes", "origin"));
+			// Red at origin/main: the fetch's opportunistic tracking update followed
+			// the alias, force-moved refs/heads/main to origin's tip, and the banner
+			// read 0 behind. The fetch now writes FETCH_HEAD only, so the branch
+			// keeps its sha and the banner still reports the commit.
+			expect(await behindMain(f)).toEqual({
+				behind: 1,
+				commits: ["feat: newer"],
+			});
+			expect(
+				execSync("git rev-parse refs/heads/main", {
+					cwd: f,
+					encoding: "utf8",
+				}).trim(),
+			).toBe(before);
+		} finally {
+			rmSync(f, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("fixed-path view routes (OTTR-405)", () => {
