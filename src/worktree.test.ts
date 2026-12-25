@@ -7977,28 +7977,35 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 			}
 		}, 60_000);
 
-		test("writeServerRef reports an unwritable chain dir as the lock-open failure", () => {
-			const f = fixture();
-			const originDir = join(gitdir(f.main), "refs", "remotes", "origin");
-			try {
-				// The turn owns the chain dirs and can drop their write bit: the leaf lock
-				// create then fails with EACCES, and the non-EEXIST error must rethrow into
-				// the outer catch that names the write.
-				// kills: src/worktree.ts:2132 [ConditionalExpression] the mutant swallows the
-				// EACCES and returns git's cannot-lock text instead
-				chmodSync(originDir, 0o555);
-				expect(
-					writeServerRef(
-						f.main,
-						"refs/remotes/origin/main",
-						sha(f.main, "refs/heads/main"),
-					),
-				).toMatch(/^writing refs\/remotes\/origin\/main failed: EACCES/);
-			} finally {
-				chmodSync(originDir, 0o755);
-				rmSync(f.dir, { recursive: true, force: true });
-			}
-		}, 60_000);
+		// Skipped for uid 0: uid 0 ignores file modes, so the dropped write bit does
+		// not make the lock-open fail; no planted `.lock` shape reaches the
+		// non-EEXIST branch (every shape gives EEXIST, the swallowed branch).
+		test.skipIf(isRoot)(
+			"writeServerRef reports an unwritable chain dir as the lock-open failure",
+			() => {
+				const f = fixture();
+				const originDir = join(gitdir(f.main), "refs", "remotes", "origin");
+				try {
+					// The turn owns the chain dirs and can drop their write bit: the leaf lock
+					// create then fails with EACCES, and the non-EEXIST error must rethrow into
+					// the outer catch that names the write.
+					// kills: src/worktree.ts:2132 [ConditionalExpression] the mutant swallows the
+					// EACCES and returns git's cannot-lock text instead
+					chmodSync(originDir, 0o555);
+					expect(
+						writeServerRef(
+							f.main,
+							"refs/remotes/origin/main",
+							sha(f.main, "refs/heads/main"),
+						),
+					).toMatch(/^writing refs\/remotes\/origin\/main failed: EACCES/);
+				} finally {
+					chmodSync(originDir, 0o755);
+					rmSync(f.dir, { recursive: true, force: true });
+				}
+			},
+			60_000,
+		);
 
 		test("writeServerRef fails closed when the gitdir cannot be pinned", async () => {
 			const f = fixture();
@@ -8250,34 +8257,47 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 			}
 		}, 60_000);
 
-		test("ensureFetchStageDir quarantines an unreadable or junk-prefixed leaf", () => {
+		// Skipped for uid 0: uid 0 ignores file modes, so the mode-000 leaf reads fine
+		// there and the quarantine never runs; no path shape makes a regular file
+		// unreadable for uid 0.
+		test.skipIf(isRoot)(
+			"ensureFetchStageDir quarantines an unreadable leaf",
+			() => {
+				const uid = process.getuid?.() ?? 0;
+				// A leaf that lstats as a regular file but cannot be opened (mode 000): it
+				// must move to the quarantine, not pass as a sha.
+				const a = fixture();
+				try {
+					mkdirSync(join(gitdir(a.main), "refs/ottr/fetch"), {
+						recursive: true,
+					});
+					const tip = sha(a.bare, "main");
+					const leaf = join(gitdir(a.main), "refs/ottr/fetch/main");
+					writeFileSync(leaf, `${tip}\n`);
+					chmodSync(leaf, 0o000);
+					// kills: src/worktree.ts:2220 [BlockStatement] the open failure returns
+					// false (the leaf moves); the removed catch would leave the read try
+					// running on an unset fd and fail the staging call with a close error
+					// kills: src/worktree.ts:2221 [BooleanLiteral] the open failure returns
+					// false, never true: a kept unreadable leaf skips the quarantine
+					expect(
+						ensureFetchStageDir(a.main, "refs/ottr/fetch/main", uid),
+					).toBeNull();
+					expect(existsSync(leaf)).toBe(false);
+					const quars = quarDirs(a.main);
+					expect(quars).toHaveLength(1);
+					const moved = join(gitdir(a.main), quars[0]!, "main");
+					chmodSync(moved, 0o644);
+					expect(readFileSync(moved, "utf8")).toBe(`${tip}\n`);
+				} finally {
+					rmSync(a.dir, { recursive: true, force: true });
+				}
+			},
+			60_000,
+		);
+
+		test("ensureFetchStageDir quarantines a junk-prefixed leaf", () => {
 			const uid = process.getuid?.() ?? 0;
-			// A leaf that lstats as a regular file but cannot be opened (mode 000): it must
-			// move to the quarantine, not pass as a sha.
-			const a = fixture();
-			try {
-				mkdirSync(join(gitdir(a.main), "refs/ottr/fetch"), { recursive: true });
-				const tip = sha(a.bare, "main");
-				const leaf = join(gitdir(a.main), "refs/ottr/fetch/main");
-				writeFileSync(leaf, `${tip}\n`);
-				chmodSync(leaf, 0o000);
-				// kills: src/worktree.ts:2220 [BlockStatement] the open failure returns false
-				// (the leaf moves); the removed catch would leave the read try running on an
-				// unset fd and fail the staging call with a close error
-				// kills: src/worktree.ts:2221 [BooleanLiteral] the open failure returns false,
-				// never true: a kept unreadable leaf skips the quarantine
-				expect(
-					ensureFetchStageDir(a.main, "refs/ottr/fetch/main", uid),
-				).toBeNull();
-				expect(existsSync(leaf)).toBe(false);
-				const quars = quarDirs(a.main);
-				expect(quars).toHaveLength(1);
-				const moved = join(gitdir(a.main), quars[0]!, "main");
-				chmodSync(moved, 0o644);
-				expect(readFileSync(moved, "utf8")).toBe(`${tip}\n`);
-			} finally {
-				rmSync(a.dir, { recursive: true, force: true });
-			}
 			// A junk prefix before the sha is not one sha line: it moves too.
 			const b = fixture();
 			try {
