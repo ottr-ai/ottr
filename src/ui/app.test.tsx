@@ -3101,8 +3101,10 @@ describe("card links in bell text", () => {
 		expect(shortNoticeText("First sentence. Second one follows.")).toBe(
 			"First sentence.",
 		);
+		// A one-word leading label ("Head:") names the source, not the finding:
+		// it is stripped, so the copy starts at the tail (OTTR-1590).
 		expect(shortNoticeText("Head: tail stays out of the collapsed line.")).toBe(
-			"Head:",
+			"tail stays out of the collapsed line.",
 		);
 		expect(shortNoticeText("No sentence end here\nsecond line\nthird")).toBe(
 			"No sentence end here",
@@ -3172,9 +3174,9 @@ describe("card links in bell text", () => {
 		expect(short).not.toContain("sync.mjs");
 		expect(short.length).toBeLessThanOrEqual(161);
 		expect(short.length).toBeLessThan(record.length);
-		// The cap cannot engage on this record: the stripped line's first clause
-		// end ("repair:") is a clean cut below 160 chars, so the line ends there
-		// and Details carries the repair steps. No partially cut word: whatever
+		// The cap cannot engage on a colon any more (OTTR-1590), so this record
+		// ends at the 160-char word boundary instead of the "repair:" label, and
+		// Details carries the repair steps. No partially cut word: whatever
 		// ends the line is a whole fixture word.
 		const body = short.endsWith("…") ? short.slice(0, -1) : short;
 		const lastWord = body.split(" ").at(-1) ?? "";
