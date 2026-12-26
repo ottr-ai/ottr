@@ -5,10 +5,12 @@ import {
 	appendFileSync,
 	chmodSync,
 	chownSync,
+	closeSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	readlinkSync,
@@ -27,6 +29,7 @@ import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { platform } from "./platform/index.ts";
 import { archReviewDue } from "./scheduler.ts";
 import { describeWhen } from "./test/describeWhen.ts";
+import { fdsUnder } from "./test/fdProbe.ts";
 import fc from "./test/properties.ts";
 import {
 	fixLayoutOwners,
@@ -7955,7 +7958,6 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 				// closes after the write
 				// kills: src/worktree.ts:2165/2166 [BlockStatement/CallExpression] the walk's
 				// pin fds close on the success exit
-				const before = readdirSync("/proc/self/fd").length;
 				const old = process.umask(0o000);
 				try {
 					expect(
@@ -7968,7 +7970,7 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 					statSync(join(gitdir(f.main), "refs", "remotes", "origin", "deeper"))
 						.mode & 0o777,
 				).toBe(0o755);
-				expect(readdirSync("/proc/self/fd").length).toBe(before);
+				expect(fdsUnder(f.dir)).toEqual([]);
 				expect(
 					readFileSync(
 						join(gitdir(f.main), "refs/remotes/origin/deeper/leaf"),
@@ -8078,18 +8080,17 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 				// not swallow the ENOENT success
 				// kills: src/worktree.ts:2205/2206 [BlockStatement/CallExpression] the walk's
 				// pin fds close on every exit
-				const before = readdirSync("/proc/self/fd").length;
 				expect(
 					deleteServerRef(f.main, "refs/remotes/origin/no-such-leaf"),
 				).toBeNull();
-				expect(readdirSync("/proc/self/fd").length).toBe(before);
+				expect(fdsUnder(f.dir)).toEqual([]);
 				// kills: src/worktree.ts:2189 [StringLiteral] the planted-entry refusal names
 				// the ref and the component; the walk's pins also close on the refusal exit
 				plantOriginAlias(f.main);
 				expect(deleteServerRef(f.main, "refs/remotes/origin/main")).toBe(
 					`deleting refs/remotes/origin/main: refusing a planted entry (ENOTDIR) at "origin"`,
 				);
-				expect(readdirSync("/proc/self/fd").length).toBe(before);
+				expect(fdsUnder(f.dir)).toEqual([]);
 			} finally {
 				rmSync(f.dir, { recursive: true, force: true });
 			}
@@ -8354,11 +8355,10 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 				writeFileSync(join(gitdir(d.main), "refs/ottr/fetch/main"), `${tip}\n`);
 				// kills: src/worktree.ts:2229/2230 [BlockStatement/CallExpression] the leaf fd
 				// closes after the read
-				const before = readdirSync("/proc/self/fd").length;
 				expect(
 					ensureFetchStageDir(d.main, "refs/ottr/fetch/main", uid),
 				).toBeNull();
-				expect(readdirSync("/proc/self/fd").length).toBe(before);
+				expect(fdsUnder(d.dir)).toEqual([]);
 				expect(existsSync(join(gitdir(d.main), "refs/ottr/fetch/main"))).toBe(
 					true,
 				);
@@ -8379,7 +8379,14 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 				// kills: src/worktree.ts:2287 [CallExpression] the walk pushes every rebuilt pin fd
 				// kills: src/worktree.ts:2305/2306 [BlockStatement/CallExpression] the walk's
 				// pin fds close on every exit
-				const before = readdirSync("/proc/self/fd").length;
+				// The leak check counts only fds whose targets sit below the fixture: the
+				// whole-process count this test shipped with flaked on unrelated fds of
+				// the bun process that closed between the two reads (OTTR-1575: expected
+				// 13, received 11 at the root gate) and passed a real leak when one
+				// closed. The proof fd opens outside the fixture and closes across the
+				// call — exactly the shape the old count failed on.
+				const proofPath = join(tmpdir(), `ottr-fd-proof-${process.pid}`);
+				const proofFd = openSync(proofPath, "a+");
 				const old = process.umask(0o000);
 				try {
 					expect(
@@ -8387,14 +8394,18 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 					).toBeNull();
 				} finally {
 					process.umask(old);
+					closeSync(proofFd);
+					rmSync(proofPath, { force: true });
 				}
+				// The flake's precondition held: the unrelated fd closed during the call.
+				expect(existsSync(`/proc/self/fd/${proofFd}`)).toBe(false);
 				expect(
 					statSync(join(gitdir(a.main), "refs", "ottr")).mode & 0o777,
 				).toBe(0o755);
 				expect(
 					statSync(join(gitdir(a.main), "refs", "ottr", "fetch")).mode & 0o777,
 				).toBe(0o755);
-				expect(readdirSync("/proc/self/fd").length).toBe(before);
+				expect(fdsUnder(a.dir)).toEqual([]);
 			} finally {
 				rmSync(a.dir, { recursive: true, force: true });
 			}
@@ -8413,7 +8424,6 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 				// kills: src/worktree.ts:2274 [ObjectLiteral] the rebuild mkdir carries mode
 				// 0755: with the umask cleared, the default mode lands 0777, the source's
 				// 0o755 lands 0755
-				const before = readdirSync("/proc/self/fd").length;
 				const old = process.umask(0o000);
 				try {
 					expect(
@@ -8431,7 +8441,7 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 						"utf8",
 					),
 				).toBe(`${planted}\n`);
-				expect(readdirSync("/proc/self/fd").length).toBe(before);
+				expect(fdsUnder(b.dir)).toEqual([]);
 			} finally {
 				rmSync(b.dir, { recursive: true, force: true });
 			}

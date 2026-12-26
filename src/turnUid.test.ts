@@ -28,6 +28,7 @@ import { dirname, join } from "node:path";
 import fc from "fast-check";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { holdLock } from "./layerLeaseLock.ts";
+import { fdsUnder } from "./test/fdProbe.ts";
 import { uidFixtureDir } from "./test/uidFixture.ts";
 import {
 	applyTurnGitEnv,
@@ -2953,10 +2954,8 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			`${sha} ${ref}
 `,
 		);
-		const before = readdirSync("/proc/self/fd").length;
 		unpackAt(fresh);
-		const after = readdirSync("/proc/self/fd").length;
-		expect(after - before).toBeLessThanOrEqual(5);
+		expect(fdsUnder(fresh)).toEqual([]);
 		expect(
 			readFileSync(join(fresh, "refs", "heads", "ott", ...segs), "utf8"),
 		).toBe(`${sha}
