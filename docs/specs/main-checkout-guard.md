@@ -151,7 +151,17 @@ field). Only the interview sets it, to `AGENTS.md`:
 - The project dir becomes root:gid `1770` for the run (sticky). The turn can create the
   file, or save it through a temp file and a rename over its own file. It cannot rename or
   remove `.git`, `.worktrees` or another root-owned entry.
-- A symlink, a dir or an invalid name fails the run.
+- A symlink, a dir or an invalid name fails the run. A file with more than one link fails
+  the run too, so a name that shares an inode never opens to the turn.
+
+Hard links: while the turn owns the file it can link it into a turn part below `.git` (for
+example `.git/objects/keep`). The layout walk and the owner repair never chown a regular
+file with `nlink` 2 or more: the chown would flip the inode's every name and hand the main
+file back to the turn uid on later runs. When the working-tree walk returns a multi-linked
+file to root, it replaces the file with a fresh root-owned copy (a temp file plus a
+rename), so the turn's link stops naming it. The owner repair replaces a drifted
+multi-linked file the same way, which keeps the repair from oscillating between the two
+names.
 
 A run with `mainFiles` removes the marker, so the next worktree run walks the working tree
 back to uid 0. No run gives the turn uid other main files or `refs/heads/<target>`.

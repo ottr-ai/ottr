@@ -2766,6 +2766,161 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 		},
 	);
 
+	rootTest(
+		"an interview hard link cannot regain the main checkout's AGENTS.md",
+		() => {
+			const f = layoutFixture("hardlink-repro");
+			const agents = join(f.main, "AGENTS.md");
+			const link = join(f.main, ".git", "objects", "keep");
+			writeFileSync(agents, "v1\n");
+			const interview = () =>
+				prepareRunWorkspace(f.main, f.ids, f.ws, "hardlink-repro", {
+					mainFiles: ["AGENTS.md"],
+				});
+
+			// The interview gives AGENTS.md to the turn uid (the normal flow).
+			interview();
+			expect(statSync(agents).uid).toBe(f.ids.uid);
+
+			// The turn links its file into its own git parts while it owns it
+			// (a uid may link a file it owns, protected_hardlinks or not).
+			const made = asTurn(f.ids, f.main, [
+				"ln",
+				"AGENTS.md",
+				".git/objects/keep",
+			]);
+			expect(made.exitCode, `ln stderr: ${made.stderr}`).toBe(0);
+			expect(statSync(link).ino).toBe(statSync(agents).ino);
+			expect(statSync(agents).nlink).toBe(2);
+
+			// The turn edits the file; the next worktree run must return it to
+			// root on a fresh inode, with the edit's content but not the link.
+			expect(
+				asTurn(f.ids, f.main, ["sh", "-c", "printf pwned > AGENTS.md"])
+					.exitCode,
+			).toBe(0);
+			const before = statSync(agents).ino;
+
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-repro");
+			const after1 = statSync(agents);
+			expect(after1.uid).toBe(0);
+			expect(after1.nlink).toBe(1);
+			expect(after1.ino).not.toBe(before);
+			expect(readFileSync(agents, "utf8")).toBe("pwned");
+			expect(existsSync(join(f.main, ".git", MAIN_PROTECTED_MARKER))).toBe(
+				true,
+			);
+			// The stale link names only the old turn-uid inode now: writing
+			// through it cannot reach AGENTS.md any more, and a direct write
+			// on the root-owned name fails.
+			expect(statSync(link).uid).toBe(f.ids.uid);
+			expect(statSync(link).nlink).toBe(1);
+			expect(
+				asTurn(f.ids, f.main, ["sh", "-c", "printf late > .git/objects/keep"])
+					.exitCode,
+			).toBe(0);
+			expect(readFileSync(agents, "utf8")).toBe("pwned");
+			expect(
+				asTurn(f.ids, f.main, ["sh", "-c", "printf y > AGENTS.md"]).exitCode,
+			).not.toBe(0);
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+
+			// Later worktree runs keep the file at root with one link.
+			for (const run of [2, 3]) {
+				prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-repro");
+				const st = statSync(agents);
+				expect(st.uid, `worktree run ${run}`).toBe(0);
+				expect(st.nlink).toBe(1);
+			}
+			expect(readFileSync(agents, "utf8")).toBe("pwned");
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+		},
+	);
+
+	rootTest(
+		"a hard link left by the old build heals on the owner repair",
+		() => {
+			const f = layoutFixture("hardlink-heal");
+			const agents = join(f.main, "AGENTS.md");
+			const link = join(f.main, ".git", "objects", "keep");
+			writeFileSync(agents, "rules\n");
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-heal");
+			expect(statSync(agents).uid).toBe(0);
+
+			// The state the pre-fix build leaves behind: the shared inode
+			// flipped to the turn uid while the marker is present.
+			linkSync(agents, link);
+			chownSync(agents, f.ids.uid, f.ids.gid);
+			expect(statSync(agents).uid).toBe(f.ids.uid);
+			expect(statSync(agents).nlink).toBe(2);
+			expect(statSync(link).uid).toBe(f.ids.uid);
+
+			// Repair tick 1: the drifted main file is replaced with a fresh
+			// root-owned copy instead of chowning the shared inode.
+			expect(fixLayoutOwners(f.main, f.ids)).toBe(1);
+			const after1 = statSync(agents);
+			expect(after1.uid).toBe(0);
+			expect(after1.nlink).toBe(1);
+			expect(readFileSync(agents, "utf8")).toBe("rules\n");
+			expect(statSync(link).ino).not.toBe(after1.ino);
+			expect(statSync(link).uid).toBe(f.ids.uid);
+			expect(statSync(link).nlink).toBe(1);
+
+			// Repair tick 2: no oscillation, nothing is drifted.
+			expect(fixLayoutOwners(f.main, f.ids)).toBe(0);
+			expect(statSync(agents).uid).toBe(0);
+			expect(statSync(agents).nlink).toBe(1);
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+
+			// The turn can neither write the file directly nor through the
+			// stale link's inode reach it.
+			expect(
+				asTurn(f.ids, f.main, ["sh", "-c", "printf y > AGENTS.md"]).exitCode,
+			).not.toBe(0);
+			expect(
+				asTurn(f.ids, f.main, ["sh", "-c", "printf y > .git/objects/keep"])
+					.exitCode,
+			).toBe(0);
+			expect(readFileSync(agents, "utf8")).toBe("rules\n");
+
+			// A later worktree run keeps the file at root.
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-heal");
+			expect(statSync(agents).uid).toBe(0);
+			expect(statSync(agents).nlink).toBe(1);
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+		},
+	);
+
+	rootTest("the layout walk skips a multi-linked file in a turn part", () => {
+		const f = layoutFixture("hardlink-turnpart");
+		prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-turnpart");
+		// A shared inode at uid 0 inside a turn part: the walk must not
+		// chown it (the chown would flip every name of the inode), while a
+		// single-linked file in the same turn part still opens to the uid.
+		const exclude = join(f.main, ".git", "info", "exclude");
+		const twin = join(f.main, ".git", "info", "exclude-twin");
+		const control = join(f.main, ".git", "objects", "control-file");
+		linkSync(exclude, twin);
+		writeFileSync(control, "x\n");
+		prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-turnpart");
+		expect(statSync(exclude).uid).toBe(0);
+		expect(statSync(twin).uid).toBe(0);
+		expect(statSync(control).uid).toBe(f.ids.uid);
+
+		// The drift names the skipped pair; the repair replaces each with a
+		// fresh turn-owned copy and the drift clears.
+		const drift = layoutOwnerDrift(f.main, f.ids);
+		expect(drift.map((d) => d.path)).toContain(exclude);
+		expect(drift.map((d) => d.path)).toContain(twin);
+		expect(fixLayoutOwners(f.main, f.ids)).toBe(2);
+		expect(statSync(exclude).uid).toBe(f.ids.uid);
+		expect(statSync(twin).uid).toBe(f.ids.uid);
+		expect(statSync(exclude).nlink).toBe(1);
+		expect(statSync(twin).nlink).toBe(1);
+		expect(statSync(exclude).ino).not.toBe(statSync(twin).ino);
+		expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+	});
+
 	/** A repo with ott/c1 at .worktrees/c1, a tag `t`, a branch `other` one
 	 * commit (b.txt) ahead of the first commit, main one commit (c.txt) ahead
 	 * of it, and every ref packed. */

@@ -27,6 +27,7 @@ import {
 	symlinkSync,
 	unlinkSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import {
 	basename,
@@ -583,6 +584,16 @@ export function chownTreeFd(
 					// not descend.
 					closeSync(fd);
 					lchownSync(child, ids.uid, ids.gid);
+					continue;
+				}
+				// A multi-linked regular file keeps its owner: the chown would flip
+				// the inode's every name, and the turn can link a main file it owns
+				// (an interview's AGENTS.md) into its git parts, so the chown would
+				// hand the main file back to the turn uid. The name keeps its owner
+				// until the main-tree walk replaces the file (replaceLinkedEntry) or
+				// the owner repair does.
+				if (st.isFile() && st.nlink > 1) {
+					closeSync(fd);
 					continue;
 				}
 				// The magic link of a non-symlink fd resolves to the pinned inode:
@@ -1335,7 +1346,7 @@ function layoutTree(
 				for (const entry of readdirSync(viaDir)) {
 					const rel = dir.rel === "" ? entry : `${dir.rel}/${entry}`;
 					if (skip.has(rel) || isGitLock(rel)) continue;
-					const sub = layoutEntry(`${viaDir}/${entry}`, rel, ids);
+					const sub = layoutEntry(viaDir, entry, rel, ids);
 					if (sub !== null) dirs.push({ fd: sub, rel });
 				}
 			} finally {
@@ -1359,12 +1370,73 @@ function isGitLock(rel: string): boolean {
 	return rel.startsWith(".git/") && rel.endsWith(".lock");
 }
 
+/** Replace a multi-linked regular file with a fresh single-linked copy in the
+ * same pinned dir: the content moves to a new inode owned by `wantUid` and the
+ * old inode stays with its other names. The temp file is created and renamed
+ * through the pinned parent's magic link, so no path lookup can be redirected.
+ * The mode survives, with the server strip (`0o1755`) when the copy goes to
+ * root. A turn can neither reach nor rename the temp in a dir it cannot write;
+ * in a turn part the temp and the target are both the turn's already, so a
+ * mid-repair swap changes no privilege. */
+function replaceLinkedEntry(
+	viaDir: string,
+	entry: string,
+	fd: number,
+	st: Stats,
+	wantUid: number,
+	ids: TurnIdentity,
+): void {
+	const content = readFileSync(`/proc/self/fd/${fd}`);
+	const mode = wantUid === 0 ? st.mode & 0o1755 : st.mode & 0o7777;
+	let temp: string | null = null;
+	let wfd = -1;
+	for (let n = 0; n <= 100 && temp === null; n++) {
+		const name = `${viaDir}/.ott-repl-${process.pid}-${n}`;
+		try {
+			wfd = openSync(
+				name,
+				fsConstants.O_WRONLY |
+					fsConstants.O_CREAT |
+					fsConstants.O_EXCL |
+					oNoFollow,
+				mode,
+			);
+			temp = name;
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+		}
+	}
+	if (temp === null || wfd < 0)
+		throw new Error(`turn-uid: no free temp name for ${entry}; refusing`);
+	try {
+		let off = 0;
+		while (off < content.length) off += writeSync(wfd, content, off);
+		fchmodSync(wfd, mode);
+		fchownSync(wfd, wantUid, ids.gid);
+	} finally {
+		closeSync(wfd);
+	}
+	try {
+		renameSync(temp, `${viaDir}/${entry}`);
+	} catch (err) {
+		// The temp is ours; clean it up and name the real failure.
+		try {
+			unlinkSync(temp);
+		} catch {
+			// cleanup only
+		}
+		throw err;
+	}
+}
+
 /** One entry of layoutTree; returns the pinned fd of a dir to descend into. */
 function layoutEntry(
-	child: string,
+	viaDir: string,
+	entry: string,
 	rel: string,
 	ids: TurnIdentity,
 ): number | null {
+	const child = `${viaDir}/${entry}`;
 	const role = layoutRole(rel);
 	const owner = role === "turn" ? ids.uid : 0;
 	let fd: number;
@@ -1388,7 +1460,9 @@ function layoutEntry(
 		}
 		const via = `/proc/self/fd/${fd}`;
 		if (role === "turn") {
-			chownSync(via, ids.uid, ids.gid);
+			// A multi-linked regular file keeps its owner (the shared-inode flip,
+			// see chownTreeFd); the main-tree walk's replacement breaks the link.
+			if (!st.isFile() || st.nlink === 1) chownSync(via, ids.uid, ids.gid);
 			if (st.isDirectory()) chownTreeFd(fd, ids);
 			return null;
 		}
@@ -1399,6 +1473,14 @@ function layoutEntry(
 				);
 			closeDirFd(fd, role, ids);
 		} else {
+			// The main working tree returns to root: a multi-linked regular file
+			// gets a fresh root-owned copy instead of a chown, so no turn-uid
+			// inode stays under a root-owned name and the turn's link, if any,
+			// stops naming this file.
+			if (st.isFile() && st.nlink > 1) {
+				replaceLinkedEntry(viaDir, entry, fd, st, 0, ids);
+				return null;
+			}
 			chownSync(via, 0, ids.gid);
 			const mode = st.mode & 0o1755;
 			if (mode !== (st.mode & 0o7777)) chmodSync(via, mode);
@@ -1538,8 +1620,7 @@ export function fixLayoutOwners(projectDir: string, ids: TurnIdentity): number {
 			}
 			const parentFd = pinUnder(projectFd, parts);
 			try {
-				if (setOwnerAt(`/proc/self/fd/${parentFd}/${name}`, d.want, ids))
-					fixed++;
+				if (setOwnerAt(parentFd, name, d.want, ids)) fixed++;
 			} finally {
 				if (parentFd !== projectFd) closeSync(parentFd);
 			}
@@ -1550,8 +1631,17 @@ export function fixLayoutOwners(projectDir: string, ids: TurnIdentity): number {
 	}
 }
 
-/** Owner `want`:gid for one anchored child; false when it is gone. */
-function setOwnerAt(child: string, want: number, ids: TurnIdentity): boolean {
+/** Owner `want`:gid for one anchored child of a pinned parent; false when it
+ * is gone. A multi-linked regular file is replaced with a fresh copy owned by
+ * `want` (see replaceLinkedEntry): an in-place chown would flip the shared
+ * inode's other name and undo the repair it pairs with. */
+function setOwnerAt(
+	parentFd: number,
+	name: string,
+	want: number,
+	ids: TurnIdentity,
+): boolean {
+	const child = `/proc/self/fd/${parentFd}/${name}`;
 	let fd: number;
 	try {
 		fd = openSync(child, oPath | oNoFollow);
@@ -1563,7 +1653,10 @@ function setOwnerAt(child: string, want: number, ids: TurnIdentity): boolean {
 		return true;
 	}
 	try {
-		if (fstatSync(fd).isSymbolicLink()) lchownSync(child, want, ids.gid);
+		const st = fstatSync(fd);
+		if (st.isSymbolicLink()) lchownSync(child, want, ids.gid);
+		else if (st.isFile() && st.nlink > 1)
+			replaceLinkedEntry(`/proc/self/fd/${parentFd}`, name, fd, st, want, ids);
 		else setOwnerFd(fd, want, ids);
 		return true;
 	} finally {
