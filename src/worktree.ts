@@ -703,7 +703,7 @@ function anchorRefusal(why: string): GitResult {
 
 /** Absolute-path spellings of `p` (git's Windows build writes forward slashes), like the
  * release publication check. */
-function pathSpellings(p: string): string[] {
+export function pathSpellings(p: string): string[] {
 	return process.platform === "win32" ? [p, p.replaceAll("\\", "/")] : [p];
 }
 

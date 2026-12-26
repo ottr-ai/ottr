@@ -2567,6 +2567,25 @@ done
 			});
 			expect(out).toMatch(/^release command published v3\.16\.0 at /);
 		}, 60_000);
+		test("a project registered through a symlinked path still releases (OTTR-1629)", async () => {
+			// A ~/projects symlink: the project registers as link/proj, and git writes
+			// the real path below the link into the release worktree's .git pointer.
+			// The board-derived expectation must hold git's realpath spelling (the
+			// OTTR-1602 fix in worktree.ts, same class in the release path), not the
+			// registered spelling that resolve() keeps.
+			const solo = join(root, "solo-symlinked");
+			must(root, "init", "-q", "-b", "main", solo);
+			must(solo, "commit", "-q", "--allow-empty", "-m", "a");
+			const registered = join(root, "link-solo");
+			symlinkSync(solo, registered);
+			const { sha, wt } = reviewed(registered, false);
+			const out = await run("trust", sha, wt, "v3.18.0", {
+				mainPath: registered,
+				target: "main",
+			});
+			expect(out).toMatch(/^release command published v3\.18\.0 at /);
+			expect(must(solo, "tag", "-l")).toBe("v3.18.0");
+		}, 60_000);
 
 		test("a gitfile whose dot-dot segment follows a link is refused before any hook runs", async () => {
 			const { solo, sha, wt, admin } = plantedRelease("gitfile-dotdot-link");

@@ -3,6 +3,7 @@ import {
 	lstatSync,
 	mkdtempSync,
 	readdirSync,
+	realpathSync,
 	rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -37,6 +38,7 @@ import {
 	gitCommonDir,
 	gitSecrets,
 	hostedGitAuth,
+	pathSpellings,
 	pushLfsObjects,
 	redact,
 	redactUrlCredentials,
@@ -1850,15 +1852,23 @@ export async function runReleaseCommand(o: {
 	// runs there: the .git link must name the board's gitdir (a planted link could
 	// speak for another repo), the tree must hold no tracked or untracked change,
 	// and HEAD must be the reviewed commit.
-	const expectedGitdir = resolve(
-		join(o.mainPath, ".git", "worktrees", basename(o.cwd)),
-	);
+	// Git writes realpaths into the worktree's .git pointer: a project registered
+	// through a symlinked root (link/repo) keeps the link component in every path the
+	// board derived, and resolve() does not resolve links, so the expected bytes come
+	// from realpathSync and stay exact (OTTR-1602's fix in worktree.ts, same class
+	// here). An unresolvable main path fails closed.
+	let mainReal: string;
+	try {
+		mainReal = realpathSync(o.mainPath);
+	} catch (e) {
+		throw new Error(
+			`the release worktree's main checkout cannot be resolved (${(e as Error).message}); publication refused`,
+		);
+	}
+	const expectedGitdir = join(mainReal, ".git", "worktrees", basename(o.cwd));
 	// Git writes the admin entry's absolute path after `gitdir: `; the Windows build
 	// writes it with forward slashes.
-	const gitfileSpellings =
-		process.platform === "win32"
-			? [expectedGitdir, expectedGitdir.replaceAll("\\", "/")]
-			: [expectedGitdir];
+	const gitfileSpellings = pathSpellings(expectedGitdir);
 	if (
 		!gitfileSpellings.some((p) =>
 			pointerIs(join(o.cwd, ".git"), `gitdir: ${p}`),
@@ -1869,7 +1879,7 @@ export async function runReleaseCommand(o: {
 		);
 	const adminProblem = adminEntryProblem(
 		expectedGitdir,
-		join(o.mainPath, ".git"),
+		join(mainReal, ".git"),
 	);
 	if (adminProblem !== null)
 		throw new Error(
