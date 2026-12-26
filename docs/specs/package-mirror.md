@@ -371,7 +371,7 @@ the cache.
 
 | Service | Image (pinned) | Notes |
 |---|---|---|
-| `verdaccio` | `verdaccio/verdaccio:7.1.3@sha256:f11a75a4fbdcde2fc515b7e8ab77ce0d18844788ee2988dd7c374322c49b3750` | TLS 443, cert from `mirror-tls` volume; storage on `mirror-npm-data`; config `docker/mirror/verdaccio.yaml`; publish impossible (no auth users, `max_users: -1`, `publish: $authenticated`); web UI off. |
+| `verdaccio` | `verdaccio/verdaccio:7.2.0@sha256:246ec50392b5c89f78fd1b8670d047d264ee1ea392963b1b970309e57ece8b5a` | TLS 443, cert from `mirror-tls` volume; storage on `mirror-npm-data`; config `docker/mirror/verdaccio.yaml`; publish impossible (no auth users, `max_users: -1`, `publish: $authenticated`); web UI off. |
 | `reposilite` | `dzikoysk/reposilite:3.6.9@sha256:324bf49d9ef869230469a5302d0474dfd4f1cc8481802fdb2e88990a0e76f22a` | HTTP 8080; data on `mirror-maven-data`; config `docker/mirror/reposilite.cdn` (repository `central`, proxied `https://repo.maven.apache.org/maven2/`, store enabled); JVM heap capped via `JAVA_OPTS`. |
 | `mirror-certs` | `${OTTR_IMAGE:-ottr-worker:local}` | One-off in the `mirror` profile, `restart: "no"`: generates the CA and the `registry.npmjs.org` server certificate into `mirror-tls`, and copies the CA into `<OTTR_DATA_DIR>/_mirror/ca.pem`. CA key is generated in `/tmp` and discarded. Pattern follows `buildkit-certs`. |
 | `mirror-janitor` | same verdaccio image | Enforces the size cap (below). |

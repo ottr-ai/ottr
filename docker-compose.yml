@@ -622,7 +622,7 @@ services:
   # stay the trust anchor: the caches re-serve upstream bytes under the same
   # names, and every hash a client checks is the public registry's hash.
   verdaccio:
-    # Digest-pinned 2026-12-01 (multiarch index). The image runs as uid 10001
+    # Digest-pinned 2026-12-26 (multiarch index). The image runs as uid 10001
     # (USER in the image config); its uid_entrypoint execs the CMD as that user.
     image: verdaccio/verdaccio:7.2.0@sha256:246ec50392b5c89f78fd1b8670d047d264ee1ea392963b1b970309e57ece8b5a
     profiles: [mirror]
