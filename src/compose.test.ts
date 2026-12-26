@@ -159,7 +159,7 @@ describe("the buildkit sidecar compose shape", () => {
 			"buildkit-v${BUILDKIT_VERSION}.linux-${BUILDKIT_ARCH}.tar.gz",
 			"sha256sum -c -",
 			"buildctl --version",
-			"ARG OPENSSL_VERSION=3.5.7-1~deb13u3",
+			"ARG OPENSSL_VERSION=3.5.10-1~deb13u1",
 		]) {
 			expect(workerDockerfile).toContain(line);
 		}

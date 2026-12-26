@@ -80,7 +80,7 @@ exist only when the profile is on (the `OTTR_VM_RUNNER_URL` pattern).
   to the build host. The release publishes no checksums file; both archive
   digests are pinned from the release assets. The release carries sigstore and
   provenance attestations for a deeper check.
-- `openssl 3.5.7-1~deb13u3` (trixie stable-security, 2026-11). New explicit
+- `openssl 3.5.10-1~deb13u1` (trixie stable-security, 2026-12). New explicit
   pin in `Dockerfile.worker`: the cert one-off runs openssl, and the image
   only had it as a transitive dependency of `ca-certificates`.
 

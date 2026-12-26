@@ -76,7 +76,7 @@ ARG AGENT_BROWSER_VERSION=0.41.1
 # docs/specs/turn-image-builds.md) generates the BuildKit TLS material with it.
 # ca-certificates pulls openssl in as a dependency; the pin makes that load-bearing
 # dependency loud. A wrong pin fails the build loudly (D1).
-ARG OPENSSL_VERSION=3.5.7-1~deb13u3
+ARG OPENSSL_VERSION=3.5.10-1~deb13u1
 
 # Keep bun's global bin outside /root — the HOME volume would shadow it.
 ENV BUN_INSTALL=/usr/local/bun
