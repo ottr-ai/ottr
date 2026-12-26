@@ -10508,7 +10508,16 @@ describe("layout owner after the board's root git (OTTR-1485)", () => {
 				// A card commit moves the index away from main, then the settle's reset
 				// brings it back: the install runs, and the restore must follow it.
 				writeFileSync(join(wt, "seed.txt"), "card work\n");
-				await must(wt, "commit", "-q", "-a", "-m", "card work");
+				await must(
+					wt,
+					"-c",
+					`safe.directory=${wt}`,
+					"commit",
+					"-q",
+					"-a",
+					"-m",
+					"card work",
+				);
 				const mainSha = await must(f.main, "rev-parse", "main");
 				await syncWorktreeTo(wt, mainSha, gitAnchor(f.main, wt));
 				expect(uidOf(join(entry, "index"))).toBe(f.ids.uid);
