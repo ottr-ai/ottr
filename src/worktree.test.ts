@@ -3485,6 +3485,41 @@ describe("against real repos", () => {
 		expect(existsSync(wt)).toBe(false);
 		await must(main, "worktree", "remove", "--force", other);
 	}, 60_000);
+	test("createWorktree refuses an admin-entry name another worktree holds (OTTR-1602)", async () => {
+		// git names the admin entry after the checkout's basename and appends a digit on
+		// a clash; the derived anchor would refuse the add's own pointer chain and the
+		// rollback would delete the card branch. The clash fails before any write.
+		const other = join(root, "clash-outer", "wt");
+		mkdirSync(dirname(other), { recursive: true });
+		await must(main, "worktree", "add", "-q", "-b", "ott/clash-other", other);
+		const wt = join(root, "clash-inner", "wt");
+		mkdirSync(dirname(wt), { recursive: true });
+		await expect(
+			createWorktree({
+				mainPath: main,
+				worktreePath: wt,
+				branch: "ott/clash-new",
+				base: a,
+				copyExtra: [],
+				log: () => {},
+			}),
+		).rejects.toThrow(
+			/admin entry name 'wt' is already taken by the worktree at/,
+		);
+		// Nothing was written: no branch, no checkout, the other worktree intact.
+		await expect(
+			must(
+				main,
+				"rev-parse",
+				"--verify",
+				"--quiet",
+				"refs/heads/ott/clash-new",
+			),
+		).rejects.toThrow();
+		expect(existsSync(wt)).toBe(false);
+		expect(await worktreeLinked(other)).toBe(true);
+		await must(main, "worktree", "remove", "--force", other);
+	}, 60_000);
 
 	test("createWorktree awaits copy logs before the next copy and completion", async () => {
 		const checkout = repo();
@@ -5413,6 +5448,79 @@ describe("server writes never follow planted symlinks", () => {
 			).rejects.toThrow(/refusing/);
 			expect(readFileSync(outside, "utf8")).toBe("# outside\n");
 			expect(existsSync(wt)).toBe(false);
+		},
+		60_000,
+	);
+	test.skipIf(process.platform !== "linux")(
+		"createWorktree works for a project registered through a symlinked path (OTTR-1602)",
+		async () => {
+			// A ~/projects symlink: the project registers as link/proj, and git writes the
+			// real path below the link into both the .git pointer and the admin entry's
+			// back-pointer. The derived anchor must expect those real bytes.
+			const outer = repo();
+			const real = join(outer, "real");
+			mkdirSync(real, { recursive: true });
+			const proj = join(real, "proj");
+			await must(outer, "init", "-q", "-b", "main", proj);
+			await must(proj, "commit", "-q", "--allow-empty", "-m", "init");
+			const base = await must(proj, "rev-parse", "HEAD");
+			symlinkSync(real, join(outer, "link"));
+			const main = join(outer, "link", "proj");
+			const wt = join(main, ".worktrees", "OTTR-1");
+			await createWorktree({
+				mainPath: main,
+				worktreePath: wt,
+				branch: "ott/linked",
+				base,
+				copyExtra: [],
+				log: () => {},
+			});
+			expect(await worktreeLinked(wt)).toBe(true);
+			expect(await must(wt, "rev-parse", "--abbrev-ref", "HEAD")).toBe(
+				"ott/linked",
+			);
+			// A later anchored call on the board-derived anchor keeps working.
+			await checkoutFresh(wt, gitAnchor(main, wt));
+			expect(await must(wt, "status", "--porcelain")).toBe("");
+		},
+		60_000,
+	);
+
+	test.skipIf(process.platform !== "linux")(
+		"createWorktree keeps a pre-existing branch that holds commits after a failed create (OTTR-1602)",
+		async () => {
+			const { main, base } = await checkout();
+			// The crashed-card state: the branch exists and holds a commit past base.
+			await must(main, "branch", "ott/keep", base);
+			const tmp = join(repo(), "tmp-keep");
+			await must(main, "worktree", "add", "-q", tmp, "ott/keep");
+			writeFileSync(join(tmp, "work.txt"), "keep\n");
+			await must(tmp, "add", ".");
+			await must(tmp, "commit", "-q", "-m", "keep");
+			const kept = await must(main, "rev-parse", "refs/heads/ott/keep");
+			await must(main, "worktree", "remove", "--force", tmp);
+			// The create fails after a successful add: the symlinked exclude refuses the copy.
+			const outside = join(repo(), "exclude");
+			writeFileSync(outside, "# outside\n");
+			const excludePath = join(main, ".git", "info", "exclude");
+			mkdirSync(join(main, ".git", "info"), { recursive: true });
+			rmSync(excludePath, { force: true });
+			symlinkSync(outside, excludePath);
+			writeFileSync(join(main, "AGENTS.md"), "rules\n");
+			const wt = join(repo(), "wt");
+			await expect(
+				createWorktree({
+					mainPath: main,
+					worktreePath: wt,
+					branch: "ott/keep",
+					base,
+					copyExtra: [],
+					log: () => {},
+				}),
+			).rejects.toThrow(/refusing/);
+			expect(existsSync(wt)).toBe(false);
+			// The branch and its unmerged commit survive the rollback.
+			expect(await must(main, "rev-parse", "refs/heads/ott/keep")).toBe(kept);
 		},
 		60_000,
 	);
@@ -10747,7 +10855,10 @@ describe("anchored sealed writers (OTTR-1586)", () => {
 		const wt = mkdtempSync(join(tmpdir(), "ott-1586-"));
 		repos.push(wt);
 		await must(main, "worktree", "add", "-q", wt, "-b", "card", base);
-		const admin = join(main, ".git", "worktrees", basename(wt));
+		// The real spelling: git writes realpaths, and hosts may reach the fixture
+		// through a symlinked component (macOS /var), so the expected bytes and the
+		// returned derived pair both name the real path.
+		const admin = realpathSync(join(main, ".git", "worktrees", basename(wt)));
 		return {
 			main,
 			wt,

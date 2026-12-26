@@ -717,10 +717,22 @@ export async function anchoredGitDirs(
 	worktreePath: string,
 	anchor: GitAnchor,
 ): Promise<{ admin: string; common: string } | GitResult> {
-	const admin = path.resolve(
-		path.join(anchor.mainPath, ".git", "worktrees", anchor.worktreeName),
-	);
-	const common = path.join(anchor.mainPath, ".git");
+	// Git writes realpaths into both pointer files: a project registered through a
+	// symlinked root (link/repo) keeps the link component in every path the board
+	// derived, and resolve() does not resolve links, so the expected bytes come from
+	// realpathSync and stay exact (OTTR-1602). Unresolvable paths fail closed.
+	let mainReal: string;
+	let wtReal: string;
+	try {
+		mainReal = realpathSync(anchor.mainPath);
+		wtReal = realpathSync(worktreePath);
+	} catch (e) {
+		return anchorRefusal(
+			`the anchor cannot be resolved (${(e as Error).message})`,
+		);
+	}
+	const admin = path.join(mainReal, ".git", "worktrees", anchor.worktreeName);
+	const common = path.join(mainReal, ".git");
 	if (
 		!pathSpellings(admin).some((p) =>
 			pointerIs(path.join(worktreePath, ".git"), `gitdir: ${p}`),
@@ -731,7 +743,7 @@ export async function anchoredGitDirs(
 		);
 	const problem = adminEntryProblem(admin, common);
 	if (problem !== null) return anchorRefusal(`the admin entry: ${problem}`);
-	const back = path.resolve(path.join(worktreePath, ".git"));
+	const back = path.join(wtReal, ".git");
 	if (
 		!pathSpellings(back).some((p) => pointerIs(path.join(admin, "gitdir"), p))
 	)
@@ -1737,24 +1749,32 @@ async function resolveLadderTarget(
  * Reuse is decided by behavior, not by comparing registered path strings: on Windows git prints
  * long paths while Node may hold 8.3 short forms (RUNNER~1), so a textual set lookup misreads a
  * registered worktree as a scratch dir and deletes it behind git's back, and the next add dies
- * with "already registered". Returns true when a fresh add ran. */
+ * with "already registered". createdBranch is true only when this call created the branch:
+ * the rollback may delete the branch only then (a branch a crashed attempt or an earlier
+ * card left behind holds unmerged commits, OTTR-1602). */
 async function addWorktree(o: {
 	mainPath: string;
 	worktreePath: string;
 	branch: string;
 	base: string;
 	log: (line: string) => void | Promise<void>;
-}): Promise<boolean> {
+}): Promise<{ fresh: boolean; createdBranch: boolean }> {
 	const onDisk = existsSync(o.worktreePath);
 	if (onDisk && (await worktreeLinked(o.worktreePath))) {
 		await o.log(`reusing worktree ${o.worktreePath} on ${o.branch}`);
-		return false;
+		return { fresh: false, createdBranch: false };
 	}
 	if (onDisk)
 		// scratch dir from an interrupted add; the tracker owns .worktrees/<id>
 		removeBelow(worktreeAnchor(o.mainPath, o.worktreePath), o.worktreePath);
 	// a stale admin entry would fail the add with "missing but already registered"
 	await guardAdminEntries(o.mainPath, o.worktreePath);
+	// OTTR-1602: git names the admin entry after the checkout's basename and appends a
+	// digit on a clash (`<name>1`), which the board-derived anchor never checks and the
+	// rollback would then answer by deleting the card branch. A clash fails here,
+	// before any write.
+	const clash = await adminEntryClash(o);
+	if (clash !== null) throw new Error(clash);
 	// OTTR-1559: test the exact ref. A short-name rev-parse also resolves refs/<name>
 	// and refs/remotes/<name>, which the turn owns, and would skip the create below.
 	const ref = `refs/heads/${o.branch}`;
@@ -1830,7 +1850,7 @@ async function addWorktree(o: {
 		});
 		throw new Error(`git symbolic-ref failed: ${head.stderr.trim()}`);
 	}
-	return true;
+	return { fresh: true, createdBranch: !branchExists };
 }
 
 /** The checkout `worktree add` would run, minus planted smudge drivers (sealedGit).
@@ -2078,11 +2098,11 @@ export async function createWorktree(o: {
 	// A crashed attempt (omp dying before its turn was recorded) can leave the branch and/or
 	// worktree behind; both names derive from the task id, so a retry reuses them instead of
 	// failing with "branch already exists".
-	const fresh = await addWorktree(o);
+	const added = await addWorktree(o);
 	await o.log(`worktree ${o.worktreePath} on ${o.branch}`);
 
 	try {
-		if (fresh)
+		if (added.fresh)
 			await checkoutFresh(
 				o.worktreePath,
 				gitAnchor(o.mainPath, o.worktreePath),
@@ -2090,12 +2110,14 @@ export async function createWorktree(o: {
 		const copied = await copyUntracked(o);
 		await excludeAndVerify(o, copied);
 	} catch (e) {
-		// worktree add succeeded; roll it back so a retry doesn't hit "already exists"
+		// worktree add succeeded; roll it back so a retry doesn't hit "already exists".
+		// The branch goes only when this call created it: a pre-existing branch holds
+		// commits past base that a delete would leave unreferenced (OTTR-1602).
 		try {
 			await removeWorktree({
 				mainPath: o.mainPath,
 				worktreePath: o.worktreePath,
-				branch: o.branch,
+				branch: added.createdBranch ? o.branch : null,
 				log: o.log,
 			});
 		} catch (rmErr) {
@@ -5912,6 +5934,14 @@ async function guardAdminEntries(
  * the board, and O_NOFOLLOW reads no planted link; the read is bounded, never whole.
  */
 function liveAdminEntry(entry: string): boolean {
+	const named = adminEntryGitdir(entry);
+	return named !== null && existsSync(named);
+}
+
+/** The checkout path an admin entry's gitdir file names, trimmed, or null when unreadable:
+ * no file (git itself prunes such an entry), a planted link or FIFO (the bounded
+ * O_NOFOLLOW, O_NONBLOCK read refuses both), or content over the 4096-byte cap. */
+function adminEntryGitdir(entry: string): string | null {
 	try {
 		const named = readRegularNoFollow(
 			path.join(entry, "gitdir"),
@@ -5919,8 +5949,34 @@ function liveAdminEntry(entry: string): boolean {
 		)
 			.toString("utf8")
 			.trim();
-		return existsSync(named);
+		return named === "" ? null : named;
 	} catch {
-		return false; // no readable gitdir file: git itself prunes such an entry
+		return null; // no readable gitdir file: git itself prunes such an entry
 	}
+}
+
+/** The error when another checkout already holds the admin entry name the board derives
+ * from the worktree's basename (OTTR-1602), or null. git would register this add's entry
+ * as `<name>1`; the anchored writers then refuse the pointer chain and the rollback
+ * deletes the card branch. Checked before any write, so a clash fails without creating
+ * the branch, and the error names the other checkout. */
+async function adminEntryClash(o: {
+	mainPath: string;
+	worktreePath: string;
+}): Promise<string | null> {
+	const dir = path.join(await gitCommonDir(o.mainPath), "worktrees");
+	const entry = path.join(dir, path.basename(o.worktreePath));
+	if (!statSync(entry, { throwIfNoEntry: false })?.isDirectory()) return null;
+	const named = adminEntryGitdir(entry);
+	if (named === null) return null;
+	const other = path.dirname(named);
+	const same = (() => {
+		try {
+			return realpathSync(other) === realpathSync(o.worktreePath);
+		} catch {
+			return path.resolve(other) === path.resolve(o.worktreePath);
+		}
+	})();
+	if (same) return null;
+	return `git worktree add failed: the admin entry name '${path.basename(o.worktreePath)}' is already taken by the worktree at '${other}'; refused`;
 }
