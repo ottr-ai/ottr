@@ -1191,8 +1191,8 @@ export function ompSessionStores(
 	return stores;
 }
 
-// OTTR-719: mermaid's prebuilt bundle is ~5.5 MB raw and ~1.2 MB brotli (OTTR-662 tips 9 and
-// 27). It is served at a versioned path (src/mermaidVersion.ts) with an immutable year cache,
+// OTTR-719: mermaid's prebuilt bundle is ~2.7 MB raw and ~0.75 MB brotli (mermaid 13.0.0).
+// It is served at a versioned path (src/mermaidVersion.ts) with an immutable year cache,
 // so a browser downloads it once per version. Compression runs once per process, on zlib's
 // threadpool: the first createApp kicks it off at boot, and a request that arrives earlier
 // just awaits the result.
@@ -18278,7 +18278,7 @@ export async function createApp(deps: AppDeps) {
 					token: process.env.HINDSIGHT_API_TOKEN,
 				}),
 			),
-		// The Diagrams modal loads mermaid's prebuilt bundle (~5.5 MB raw, ~1.2 MB brotli) on
+		// The Diagrams modal loads mermaid's prebuilt bundle (~2.7 MB raw, ~0.75 MB brotli) on
 		// first open, so the board's own bundle stays small: Bun's HTML bundler does not split a
 		// dynamic import into a chunk. The bundle is content at a versioned path (its exact key
 		// comes from src/mermaidVersion.ts; Bun's router has no mid-segment wildcard), so it
