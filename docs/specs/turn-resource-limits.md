@@ -101,6 +101,13 @@ the default. `0` turns that one limit off.
   processes in logs and dumps. It is not a cleanup proof: an environ read
   cannot prove which processes belong to a run (see the operator decision
   above), so no cleanup path reads it.
+- **Daemon dir**: the spawn sets `OMP_DAEMON_DIR` to an `omp-daemon` dir inside
+  the run's own `TMPDIR` scratch (OTTR-1605). omp's default
+  (`$HOME/.omp/run/daemon`) lands in the project's shared turn home, which the
+  layer copies' `.omp/run` links share. A second run of the project would
+  attach to the first run's daemon, and the first run's end (the cgroup kill,
+  then the scratch removal) would kill it mid-turn. Each run starts its own
+  daemon inside its own cgroup and scratch.
 - **Ownership proof**: the run cgroup is the only proof of which processes
   belong to a run. The kernel tracks the membership: a run's first process
   enters the cgroup before its first instruction (the spawn gate), and every

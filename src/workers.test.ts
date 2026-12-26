@@ -1477,6 +1477,21 @@ describe("serveWorker", () => {
 			expect(b1.TMPDIR!.startsWith(join(homes, "beta", "tmp", "run-b1-"))).toBe(
 				true,
 			);
+			// The omp daemon dir stays per run too (OTTR-1605): inside the run's own
+			// scratch, never below the project home's shared .omp/run.
+			expect(a1.OMP_DAEMON_DIR).not.toBe(a2.OMP_DAEMON_DIR);
+			expect(a1.OMP_DAEMON_DIR!.startsWith(a1.TMPDIR!)).toBe(true);
+			expect(a2.OMP_DAEMON_DIR!.startsWith(a2.TMPDIR!)).toBe(true);
+			for (const [env_, project] of [
+				[a1, "alpha"],
+				[a2, "alpha"],
+				[b1, "beta"],
+			] as const)
+				expect(
+					env_.OMP_DAEMON_DIR!.startsWith(
+						join(homes, project, "home", ".omp", "run"),
+					),
+				).toBe(false);
 			// Both runs ended (envDump exits): their scratch dirs are gone again.
 			for (const tmp of [a1.TMPDIR!, a2.TMPDIR!, b1.TMPDIR!]) {
 				const deadline = Date.now() + 10_000;

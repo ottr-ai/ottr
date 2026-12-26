@@ -58,6 +58,7 @@ import {
 	releaseLayerCopyUse,
 	resolvePinnedLayer,
 	retargetCacheLinks,
+	runDaemonDir,
 	STORE_MOUNT_BLOCKED,
 	servedProjects,
 	type TurnHome,
@@ -271,6 +272,7 @@ describe("applyTurnHomeEnv", () => {
 				PI_CODING_AGENT_DIR: "/foreign/agent",
 				PI_CONFIG_DIR: "/foreign/config",
 				OMP_DAEMON_DIR: "/foreign/daemons",
+				OMP_DAEMON_TCP: "/foreign/tcp",
 				XDG_DATA_HOME: "/foreign/data",
 				XDG_STATE_HOME: "/foreign/state",
 				XDG_CACHE_HOME: "/foreign/cache",
@@ -287,11 +289,41 @@ describe("applyTurnHomeEnv", () => {
 			for (const key of [
 				"PI_CONFIG_DIR",
 				"OMP_DAEMON_DIR",
+				"OMP_DAEMON_TCP",
 				"XDG_DATA_HOME",
 				"XDG_STATE_HOME",
 				"XDG_CACHE_HOME",
 			])
 				expect(env[key]).toBeUndefined();
+		}
+	});
+
+	test("two runs of one project get different private omp daemon dirs (OTTR-1605)", () => {
+		const turnHome = selfTurnHome("daemon-per-run");
+		// The shared per-project runtime: the omp default ($HOME/.omp/run/daemon)
+		// lands here, and every layer copy's .omp/run link points into it.
+		const sharedRun = join(turnHome.home, ".omp", "run");
+		mkdirSync(join(sharedRun, "daemon"), { recursive: true, mode: 0o700 });
+		const copy = join(turnHome.layers, "runtime-v1");
+		mkdirSync(join(copy, ".omp"), { recursive: true });
+		symlinkSync(sharedRun, join(copy, ".omp", "run"));
+		// Two runs of the project, each with its own scratch dir under the
+		// project's scratch parent, the way the worker creates them.
+		const tmp = join(turnHome.root, "tmp");
+		mkdirSync(tmp, { mode: 0o711 });
+		const scratchA = mkdtempSync(join(tmp, "run-a1-"));
+		const scratchB = mkdtempSync(join(tmp, "run-a2-"));
+		const dirA = runDaemonDir(scratchA);
+		const dirB = runDaemonDir(scratchB);
+		expect(dirA).not.toBe(dirB);
+		expect(dirname(dirA)).toBe(scratchA);
+		expect(dirname(dirB)).toBe(scratchB);
+		// Neither value sits below the shared .omp/run the copy links to.
+		for (const dir of [dirA, dirB]) {
+			expect(dir.startsWith(realpathSync(join(copy, ".omp", "run")))).toBe(
+				false,
+			);
+			expect(dir.startsWith(sharedRun)).toBe(false);
 		}
 	});
 
@@ -830,6 +862,7 @@ describe("OTTR-1339: private omp startup paths", () => {
 				PI_CODING_AGENT_DIR: join(fixture.workerHome, ".omp/agent"),
 				PI_CONFIG_DIR: join(fixture.workerHome, ".omp/agent"),
 				OMP_DAEMON_DIR: join(fixture.workerHome, ".omp/run/daemons"),
+				OMP_DAEMON_TCP: "127.0.0.1:9",
 				XDG_DATA_HOME: fixture.workerHome,
 				XDG_STATE_HOME: fixture.workerHome,
 				XDG_CACHE_HOME: join(fixture.workerHome, ".omp/cache"),
@@ -842,6 +875,7 @@ describe("OTTR-1339: private omp startup paths", () => {
 			for (const key of [
 				"PI_CONFIG_DIR",
 				"OMP_DAEMON_DIR",
+				"OMP_DAEMON_TCP",
 				"XDG_DATA_HOME",
 				"XDG_STATE_HOME",
 				"XDG_CACHE_HOME",
@@ -872,6 +906,7 @@ describe("OTTR-1339: private omp startup paths", () => {
 				PI_CODING_AGENT_DIR: join(layer, ".omp/agent"),
 				PI_CONFIG_DIR: join(fixture.workerHome, ".omp/agent"),
 				OMP_DAEMON_DIR: join(fixture.workerHome, ".omp/run/daemons"),
+				OMP_DAEMON_TCP: "127.0.0.1:9",
 				XDG_DATA_HOME: fixture.workerHome,
 				XDG_STATE_HOME: fixture.workerHome,
 				XDG_CACHE_HOME: join(fixture.workerHome, ".omp/cache"),
@@ -885,6 +920,7 @@ describe("OTTR-1339: private omp startup paths", () => {
 			for (const key of [
 				"PI_CONFIG_DIR",
 				"OMP_DAEMON_DIR",
+				"OMP_DAEMON_TCP",
 				"XDG_DATA_HOME",
 				"XDG_STATE_HOME",
 				"XDG_CACHE_HOME",

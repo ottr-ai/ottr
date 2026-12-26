@@ -1040,10 +1040,12 @@ Absolute links and links outside that tree go to recovery.
 Repeated starts reuse the same inode-specific recovery target.
 Foreign ownership, unsafe private paths, and I/O errors still fail the start.
 
-The spawn removes inherited `PI_CONFIG_DIR`, `OMP_DAEMON_DIR`, `XDG_DATA_HOME`,
-`XDG_STATE_HOME`, and `XDG_CACHE_HOME` overrides.
+The spawn removes inherited `PI_CONFIG_DIR`, `OMP_DAEMON_DIR`, `OMP_DAEMON_TCP`,
+`XDG_DATA_HOME`, `XDG_STATE_HOME`, and `XDG_CACHE_HOME` overrides.
 Defaults then derive from the private `HOME`.
 It sets `PI_CODING_AGENT_DIR` to `$HOME/.omp/agent`.
+The spawn sets `OMP_DAEMON_DIR` to an `omp-daemon` dir inside the run's own scratch.
+Two runs of one project never share a daemon, and a run's end kills only its own.
 Inherited overrides cannot redirect startup writes to root runtime paths.
 
 Before each start, setup migrates trusted flat `.omp` links and repairs

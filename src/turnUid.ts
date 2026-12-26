@@ -1751,6 +1751,18 @@ export function applyTurnHomeEnv(
 	return { pinned: true, home: copy };
 }
 
+/**
+ * The omp daemon dir of one run: inside the run's own scratch. omp's default
+ * (`$HOME/.omp/run/daemon`) lands in the per-project turn home, whose `.omp/run`
+ * every layer copy's link shares — a second run of the project would attach to
+ * the first run's daemon, and the first run's end (its cgroup kill, then the
+ * scratch removal) would kill it mid-turn (OTTR-1605). omp creates the dir
+ * itself, mode 0700, as the run uid.
+ */
+export function runDaemonDir(scratch: string): string {
+	return join(scratch, "omp-daemon");
+}
+
 /** Discard inherited pointers that can redirect omp startup state outside HOME. */
 function applyPrivateOmpEnv(
 	env: Record<string, string | undefined>,
@@ -1759,6 +1771,7 @@ function applyPrivateOmpEnv(
 	env.PI_CODING_AGENT_DIR = join(home, ".omp", "agent");
 	delete env.PI_CONFIG_DIR;
 	delete env.OMP_DAEMON_DIR;
+	delete env.OMP_DAEMON_TCP;
 	delete env.XDG_DATA_HOME;
 	delete env.XDG_STATE_HOME;
 	delete env.XDG_CACHE_HOME;

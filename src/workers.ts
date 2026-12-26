@@ -112,6 +112,7 @@ import {
 	prepareTurnHome,
 	projectTurnUid,
 	releaseLayerCopyUse,
+	runDaemonDir,
 	type TurnHome,
 	type TurnIdentity,
 	turnHomesRoot,
@@ -954,6 +955,11 @@ export function serveWorker(opts: {
 		touchRunMarker(scratch);
 		env.TMPDIR = scratch;
 		env.OTTR_TMP_ROOT = tmpdir();
+		// OTTR-1605: the run's omp daemon dir moves into the run's own scratch.
+		// The default ($HOME/.omp/run/daemon) sits in the per-project turn home,
+		// whose .omp/run every layer copy shares, so a second run of the project
+		// would attach to the first run's daemon and die with it at its run end.
+		env.OMP_DAEMON_DIR = runDaemonDir(scratch);
 		if (ids !== null) chownSync(scratch, ids.uid, ids.gid);
 		const removeScratch = (): void => {
 			// removeTree, not rm: a read_project_tree snapshot inside the scratch
