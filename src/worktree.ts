@@ -32,6 +32,7 @@ import {
 	pointerIs,
 	readBelow,
 	readRegular,
+	readRegularNoFollow,
 	removeBelow,
 	trustedAnchor,
 	writeBelow,
@@ -4625,13 +4626,17 @@ export async function worktreeLinked(path: string): Promise<boolean> {
  * A `.git` file whose gitdir still lives is NOT a husk (OTTR-349): git failed above for another reason (an index
  * lock, dubious ownership) and the worktree may be healthy — a husk verdict there would let the pre-dispatch guard
  * settle a zero-commit card done on a vacuous proof or rebuild a live checkout. */
-/** The gitdir a `.git` link file in `dir` names, resolved; null when the link is missing, unreadable, or names nothing. */
+/** Cap for a git pointer file (`.git`, the admin entry's gitdir): one short line; anything
+ * bigger is not one, and reading it whole would fill the board's thread with one sparse file. */
+const GIT_LINK_MAX_BYTES = 4096;
+
+/** The gitdir a `.git` link file in `dir` names, resolved; null when the link is missing, unreadable, or names nothing.
+ *  The read is bounded and never follows a symlink or opens a FIFO planted at the path. */
 export function readGitdir(dir: string): string | null {
 	try {
-		if (!statSync(path.join(dir, ".git")).isFile()) return null;
-		const m = readFileSync(path.join(dir, ".git"), "utf8").match(
-			/^gitdir:\s*(.+)$/m,
-		);
+		const m = readRegularNoFollow(path.join(dir, ".git"), GIT_LINK_MAX_BYTES)
+			.toString("utf8")
+			.match(/^gitdir:\s*(.+)$/m);
 		const named = m === null ? "" : (m[1] ?? "").trim();
 		if (named === "") return null;
 		return path.isAbsolute(named) ? named : path.resolve(dir, named);
@@ -5904,23 +5909,18 @@ async function guardAdminEntries(
 /**
  * True when the admin entry's gitdir file names a checkout that still exists: a same-named
  * worktree elsewhere, never this card's stale one. O_NONBLOCK: a planted FIFO cannot hang
- * the board, and O_NOFOLLOW reads no planted link.
+ * the board, and O_NOFOLLOW reads no planted link; the read is bounded, never whole.
  */
 function liveAdminEntry(entry: string): boolean {
-	let fd: number;
 	try {
-		fd = openSync(
+		const named = readRegularNoFollow(
 			path.join(entry, "gitdir"),
-			constants.O_RDONLY |
-				(constants.O_NONBLOCK ?? 0) |
-				(constants.O_NOFOLLOW ?? 0),
-		);
+			GIT_LINK_MAX_BYTES,
+		)
+			.toString("utf8")
+			.trim();
+		return existsSync(named);
 	} catch {
 		return false; // no readable gitdir file: git itself prunes such an entry
-	}
-	try {
-		return existsSync(readFileSync(fd, "utf8").trim());
-	} finally {
-		closeSync(fd);
 	}
 }

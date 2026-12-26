@@ -19,6 +19,7 @@ import {
 	rmSync,
 	statSync,
 	symlinkSync,
+	truncateSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
@@ -5211,6 +5212,27 @@ describe("unlinked worktree guards", () => {
 			force: true,
 		});
 		expect(await worktreeHusk(wt)).toBe(true);
+	}, 60_000);
+
+	test("an oversized sparse .git file is read bounded: not a husk, no whole-file read", async () => {
+		const main = repo();
+		await must(main, "init", "-q", "-b", "main");
+		writeFileSync(join(main, "a.txt"), "a");
+		await must(main, "add", ".");
+		await must(main, "commit", "-q", "-m", "init");
+		const wt = join(main, "wt");
+		await must(main, "worktree", "add", "-b", "side", wt);
+		// A sparse 100 MiB .git file: the pointer text stays, the rest is one hole. Git
+		// refuses the oversized link, so worktreeHusk falls to readGitdir — which must
+		// not read the whole file into the board's thread.
+		truncateSync(join(wt, ".git"), 100 * 1024 * 1024);
+		const before = process.memoryUsage.rss();
+		const t0 = Date.now();
+		expect(await worktreeHusk(wt)).toBe(false);
+		const ms = Date.now() - t0;
+		const grown = process.memoryUsage.rss() - before;
+		expect(ms).toBeLessThan(100);
+		expect(grown).toBeLessThan(10 * 1024 * 1024);
 	}, 60_000);
 
 	test("branchMergedOrGone: gone or contained counts as merged, diverged does not", async () => {
