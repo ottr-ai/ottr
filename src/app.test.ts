@@ -13754,6 +13754,35 @@ describe("sandbox endpoint", () => {
 		}
 	});
 
+	// OTTR-1604: a release card is a review through releaseVersion, not its
+	// kind, so the sandbox kind gate must take isReview's answer, and the
+	// card's run packs the checkout like a review's.
+	test("a release card's run packs the checkout like a review's", async () => {
+		const card = await store.createTask("Release v0.7.0");
+		await store.updateTask(card.id, { releaseVersion: "0.7.0" });
+		const { restore } = withRunnerEnv(true);
+		const { runnerCalls, restore: restoreFetch } = stubRunner();
+		seedCommit();
+		try {
+			const res = await post(
+				"/api/projects/p1/sandbox",
+				{ taskId: card.id, project: "p1", argv: ["sh", "-c", "true"] },
+				asRun(BOARD_TOKEN, runTokens.issue({ project: "p1", taskId: card.id })),
+			);
+			expect(res.status).toBe(200);
+			expect(runnerCalls.length).toBe(1);
+			const body = JSON.parse(String(runnerCalls[0]!.init.body)) as {
+				project: string;
+			};
+			expect(body.project).toBe("p1");
+		} finally {
+			await store.updateTask(card.id, { cancelledAt: Date.now() });
+			restoreFetch();
+			restore();
+			dropGit();
+		}
+	});
+
 	test("an unknown card and a missing taskId get the run-kind refusals", async () => {
 		// The credential names P1-999 because the run's card is gone: the binding
 		// passes, the store lookup misses, and the refusal names the run-kind rule.

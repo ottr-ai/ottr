@@ -16298,8 +16298,11 @@ export async function createApp(deps: AppDeps) {
 				},
 				403,
 			);
+		// isReview, not a kind list: a release card is a review through its
+		// releaseVersion (scheduler.ts), not its kind, and its run gets the
+		// tool too (OTTR-1604).
 		if (
-			task.kind !== "review" &&
+			!isReview(task) &&
 			task.kind !== "validation" &&
 			task.kind !== "trending"
 		)
