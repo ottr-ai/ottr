@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { readRegularNoFollow } from "./confine.ts";
 import { runGatewayWithFallbacks, type SpawnFn } from "./forkAnalysis.ts";
 import { modelFallbacks, modelRoles } from "./models.ts";
 import { keepSummaryCard, nonProductGlobs } from "./nonProductPaths.ts";
@@ -133,6 +133,10 @@ function breakingBullets(notes: string): string[] {
  * sits in the back half, so the model never sees a half word. */
 const DESCRIPTION_CAP = 500;
 
+/** Cap for reading package.json and the README: no real one approaches it, and a
+ * bounded read keeps a huge file out of the board's thread. */
+const PRODUCT_READ_MAX_BYTES = 1024 * 1024;
+
 function capDescription(text: string): string {
 	if (text.length <= DESCRIPTION_CAP) return text;
 	const cut = text.slice(0, DESCRIPTION_CAP);
@@ -158,12 +162,17 @@ function firstParagraph(text: string): string | null {
 }
 
 /** The short product description the release notes open with: the package.json
- * "description" when the repo has one, else the README's first paragraph, else null. */
+ * "description" when the repo has one, else the README's first paragraph, else null.
+ * The reads are bounded and never follow a symlink: the main checkout holds turn-written
+ * files, and a planted link would feed a server-only file to the model and the notes. */
 export function readProductDescription(dir: string): string | null {
 	let desc: unknown;
 	try {
 		desc = JSON.parse(
-			readFileSync(join(dir, "package.json"), "utf8"),
+			readRegularNoFollow(
+				join(dir, "package.json"),
+				PRODUCT_READ_MAX_BYTES,
+			).toString("utf8"),
 		).description;
 	} catch {
 		desc = undefined;
@@ -173,7 +182,10 @@ export function readProductDescription(dir: string): string | null {
 	for (const name of ["README.md", "README"]) {
 		let text: string;
 		try {
-			text = readFileSync(join(dir, name), "utf8");
+			text = readRegularNoFollow(
+				join(dir, name),
+				PRODUCT_READ_MAX_BYTES,
+			).toString("utf8");
 		} catch {
 			continue;
 		}

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { SpawnFn } from "./forkAnalysis.ts";
 import {
 	isNonProductPath,
@@ -672,6 +672,39 @@ describe("readProductDescription", () => {
 			expect(readProductDescription(dir)).toBeNull();
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a symlinked README.md is refused: the package.json description answers instead", () => {
+		const dir = temp();
+		writeFileSync(
+			join(dir, "package.json"),
+			JSON.stringify({ name: "x", description: "A widget manager" }),
+		);
+		// The link points outside the checkout, the way a merged symlink would reach a
+		// server-only file; its text must never surface in a description.
+		const secret = join(dirname(dir), "ottr-reldesc-secret");
+		writeFileSync(secret, "server-only TOKEN=dummy\nmore secret text\n");
+		symlinkSync(secret, join(dir, "README.md"));
+		try {
+			expect(readProductDescription(dir)).toBe("A widget manager");
+			expect(readProductDescription(dir)).not.toContain("server-only");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+			rmSync(secret, { force: true });
+		}
+	});
+
+	test("a symlinked README.md with no package.json answers null, never the target's text", () => {
+		const dir = temp();
+		const secret = join(dirname(dir), "ottr-reldesc-secret");
+		writeFileSync(secret, "server-only TOKEN=dummy\nmore secret text\n");
+		symlinkSync(secret, join(dir, "README.md"));
+		try {
+			expect(readProductDescription(dir)).toBeNull();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+			rmSync(secret, { force: true });
 		}
 	});
 });
