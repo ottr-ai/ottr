@@ -5,6 +5,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
+import { readRegularNoFollow } from "./confine.ts";
 import { pidAlive } from "./dblock.ts";
 import type {
 	CgroupReading,
@@ -23,6 +24,9 @@ import type {
 
 /** join(os.tmpdir(), "ott-stryker.lock") — the same file scripts/stryker-load.mjs creates. */
 export const MUTATION_LOCK_PATH = join(tmpdir(), "ott-stryker.lock");
+
+/** Cap for reading the lock: one small JSON object; anything bigger is not one. */
+const LOCK_MAX_BYTES = 4096;
 
 /** How far back history, counter growth and warnings look. */
 export const HOUR_MS = 60 * 60 * 1000;
@@ -114,11 +118,14 @@ export function parseMemoryEvents(
 }
 
 /** The mutation lock file `{"pid":N}`: an unparsable one still exists, but holds no pid.
- *  Liveness mirrors lockHolderAlive in scripts/stryker-load.mjs (EPERM counts as alive). */
+ *  Liveness mirrors lockHolderAlive in scripts/stryker-load.mjs (EPERM counts as alive).
+ *  The path sits in a tmpdir turns share with the daemons, so the read is bounded and
+ *  never follows a symlink or opens a FIFO planted there: a plain readFileSync would
+ *  block that thread for good. */
 export function readLock(lockPath: string): CgroupReading["lock"] {
 	let text: string;
 	try {
-		text = readFileSync(lockPath, "utf8");
+		text = readRegularNoFollow(lockPath, LOCK_MAX_BYTES).toString("utf8");
 	} catch (err) {
 		const exists = (err as NodeJS.ErrnoException)?.code !== "ENOENT";
 		return { exists, pid: null, alive: false };

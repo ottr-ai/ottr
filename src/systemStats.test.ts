@@ -1,6 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -232,6 +238,30 @@ describe("readCgroup", () => {
 	test("an unparsable lock exists without a pid", () => {
 		const lockPath = join(dir, "garbled.lock");
 		writeFileSync(lockPath, "");
+		expect(readCgroup({ root: fakeRoot({}), lockPath }).lock).toEqual({
+			exists: true,
+			pid: null,
+			alive: false,
+		});
+	});
+
+	test("a FIFO at the lock path exists without a pid and is not read", () => {
+		const lockPath = join(dir, "fifo.lock");
+		const made = spawnSync("mkfifo", [lockPath]);
+		if (made.status !== 0)
+			throw new Error(`mkfifo failed: ${made.stderr.toString()}`);
+		expect(readCgroup({ root: fakeRoot({}), lockPath }).lock).toEqual({
+			exists: true,
+			pid: null,
+			alive: false,
+		});
+	});
+
+	test("a symlink at the lock path exists without a pid and is not followed", () => {
+		const real = join(dir, "linked-real.lock");
+		writeFileSync(real, JSON.stringify({ pid: process.pid }));
+		const lockPath = join(dir, "linked.lock");
+		symlinkSync(real, lockPath);
 		expect(readCgroup({ root: fakeRoot({}), lockPath }).lock).toEqual({
 			exists: true,
 			pid: null,
