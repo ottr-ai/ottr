@@ -1437,6 +1437,28 @@ describe("classify", () => {
 		expect(other.needsReason).toStartWith("Wants your answer:");
 	});
 
+	test("2b-ottr1599a. a 19.8.14 packed-refs lock death (IO-error text) continues once with the plain-git fallback", () => {
+		const stderrTail =
+			"canary-fail commit: git commit: Another IO error occurred while obtaining the lock\n";
+		expect(run("work", result({ exitCode: 1, stderrTail }))).toEqual({
+			stage: "in_progress",
+			state: "queued",
+			needsReason: `${PACKED_LOCK_NOTE} (known board bug, fix in flight) - continuing automatically with the plain-git fallback. Cancel to stop it instead.`,
+			pendingPrompt: `${PACKED_LOCK_NOTE} (a known board bug, a fix is in flight). For this turn, commit with plain git instead of the commit helper: stage the same files with git add, commit with git commit, and go on. Do not ask about the lock error.`,
+		});
+	});
+
+	test("2b-ottr1599b. a 19.8.14 packed-refs lock death (could-not-lock text) continues once with the plain-git fallback", () => {
+		const stderrTail =
+			"canary-fail commit: git commit: Could not lock packed refs\n";
+		expect(run("work", result({ exitCode: 1, stderrTail }))).toEqual({
+			stage: "in_progress",
+			state: "queued",
+			needsReason: `${PACKED_LOCK_NOTE} (known board bug, fix in flight) - continuing automatically with the plain-git fallback. Cancel to stop it instead.`,
+			pendingPrompt: `${PACKED_LOCK_NOTE} (a known board bug, a fix is in flight). For this turn, commit with plain git instead of the commit helper: stage the same files with git add, commit with git commit, and go on. Do not ask about the lock error.`,
+		});
+	});
+
 	test("2c. a no-stderr death folds the dispatch context into the reason", () => {
 		const dispatch = "local, argv 12, cwd card-7, pid 76904, 41s";
 		expect(run("work", result({ exitCode: 1, dispatch }))).toEqual({

@@ -283,7 +283,11 @@ describe("canary turn through the classic dispatch path", () => {
 			const r = await withMode(config, 0o000, () => dispatch(fx));
 			const fail = parseCanaryFailure(r.stderrTail);
 			expect(fail?.step).toBe("commit");
-			expect(fail?.error).toContain("diff-cache");
+			// omp 19.1.1 names the diff cache; omp 19.8.14 fails earlier, at
+			// the attribute file read (OTTR-1599). Same fault, both accepted.
+			expect(fail?.error).toMatch(
+				/diff-cache|An attribute file could not be read/,
+			);
 			expect(r.exitCode).toBe(1);
 		},
 		30_000,

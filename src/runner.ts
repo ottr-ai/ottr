@@ -483,10 +483,13 @@ export const OOM_KILL = "The worker ran out of memory (OOM kill";
 
 /** gix-ref's packed-refs lock error (OTTR-1400): the commit helper fails with it in a
  * project whose main checkout guard has packed-refs behind its symlink, until the
- * layout fix is live everywhere. Matched in the run's stderr, provider error, or a
- * needs_you report or ask that quotes it. */
+ * layout fix is live everywhere. omp 19.1.1 words the fault "The lock for the
+ * packed-ref file could not be obtained"; omp 19.8.14 words the same fault "Another
+ * IO error occurred while obtaining the lock" (no lock file yet) or "Could not lock
+ * packed refs" (a stale lock file) (OTTR-1599). Matched in the run's stderr, provider
+ * error, or a needs_you report or ask that quotes it. */
 const PACKED_LOCK_ERROR =
-	/The lock for the packed-ref file could not be obtained/;
+	/The lock for the packed-ref file could not be obtained|Another IO error occurred while obtaining the lock|Could not lock packed refs/;
 
 /** Opens the packed-lock fallback reason; every occurrence of the error carries it,
  * so the board and the card log name the same known bug. */

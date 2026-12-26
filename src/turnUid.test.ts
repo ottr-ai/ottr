@@ -3237,8 +3237,10 @@ try {
 		expect(existsSync(lock)).toBe(true);
 		const closed = helper();
 		expect(closed.stdout).toContain("HELPER FAIL");
-		expect(closed.stdout).toContain(
-			"The lock for the packed-ref file could not be obtained",
+		// omp 19.1.1 words the packed-refs lock fault one way, omp 19.8.14
+		// another (OTTR-1599); the suite runs on both.
+		expect(closed.stdout).toMatch(
+			/The lock for the packed-ref file could not be obtained|Could not lock packed refs/,
 		);
 		heal();
 		expect(existsSync(lock)).toBe(false);
@@ -3272,8 +3274,10 @@ try {
 				chmodSync(f.gitDir, 0o555);
 				const closed = turnHelperCommit(ids, script, f.wt);
 				expect(closed.stdout).toContain("HELPER FAIL");
-				expect(closed.stdout).toContain(
-					"The lock for the packed-ref file could not be obtained",
+				// omp 19.1.1 words the packed-refs lock fault one way, omp
+				// 19.8.14 another (OTTR-1599); the suite runs on both.
+				expect(closed.stdout).toMatch(
+					/The lock for the packed-ref file could not be obtained|Another IO error occurred while obtaining the lock/,
 				);
 
 				// The fix (operator direction): no packed-refs file, no
