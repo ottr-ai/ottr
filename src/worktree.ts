@@ -5415,13 +5415,12 @@ export async function landFilesOnTarget(
 	}
 }
 
-/** The branch's unified diff (same base as diffStat), or null when git fails. */
-export async function diffText(
+/** The unified diff from one commit to the working tree, through one sealed call; null when
+ * git fails. `diffText` and `diffTextFrom` share it. */
+async function sealedDiffText(
 	worktreePath: string,
-	base: string,
-	target: string,
+	from: string,
 ): Promise<string | null> {
-	const from = await diffFrom(worktreePath, base, target);
 	const r = await sealedGit(
 		["diff", "--ignore-submodules=dirty", from, "--"],
 		worktreePath,
@@ -5450,6 +5449,26 @@ export async function diffText(
 		text += `${head}--- a/${rel}\n+++ b/${rel}\n@@ -1 +1 @@\n-Subproject commit ${sha}\n+Subproject commit ${sha}-dirty\n`;
 	}
 	return text;
+}
+
+/** The branch's unified diff (same base as diffStat), or null when git fails. */
+export async function diffText(
+	worktreePath: string,
+	base: string,
+	target: string,
+): Promise<string | null> {
+	const from = await diffFrom(worktreePath, base, target);
+	return sealedDiffText(worktreePath, from);
+}
+
+/** The unified diff from one explicit commit to the working tree, or null when git fails.
+ * No merge-base step: the caller names the range (OTTR-1601: the work check's re-check reads
+ * exactly workCheckHead..HEAD, so a rebased branch cannot widen the range). */
+export async function diffTextFrom(
+	worktreePath: string,
+	from: string,
+): Promise<string | null> {
+	return sealedDiffText(worktreePath, from);
 }
 
 /** One file's content at a ref (`git show <ref>:<path>`), or null when the path is not in

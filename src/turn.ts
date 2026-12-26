@@ -351,6 +351,7 @@ import type {
 	deleteRemoteBranch,
 	diffStat,
 	diffText,
+	diffTextFrom,
 	fetchOriginBranch,
 	fetchPrHead,
 	hasRules,
@@ -1304,6 +1305,9 @@ export interface TurnOps {
 	changedFiles: typeof changedFiles;
 	diffStat: typeof diffStat;
 	diffText: typeof diffText;
+	/** OTTR-1601: the re-check's exact range read (workCheckHead..HEAD); `diffText` cannot
+	 * express it (its merge-base step keys on a target branch). */
+	diffTextFrom: typeof diffTextFrom;
 	showFile: typeof showFile;
 	isClean: typeof isClean;
 	isIntegrated: typeof isIntegrated;
@@ -16029,6 +16033,9 @@ Do not push: the server pushes with its stored credentials.`;
 	 * clear a blocker. */
 	const WORK_CHECK_MAX_FORMAT_RETRIES = 2;
 
+	/** OTTR-1601: the run-record error a check that cannot read its diff carries. */
+	const WORK_CHECK_DIFF_FAILED = "git diff failed";
+
 	/** OTTR-1415: one fresh-citation retry per check flow. A blocker whose cited code the
 	 * judged head does not contain goes back to the check once — never to the work agent;
 	 * after the retry the stale blockers drop and the card proceeds without parking. */
@@ -16054,6 +16061,28 @@ Do not push: the server pushes with its stored credentials.`;
 		const roles = workCheckRoles(st);
 		// The routing's fallback explanation, once per check flow, before the first attempt.
 		if (roles.note !== null) await st.log(roles.note);
+		// OTTR-1601: no diff, no check. A git fault fails the check like a failed
+		// provider run: the same park records an error run and asks for a re-run.
+		// An empty diff would demote every quoted blocker and let the card merge.
+		if (built === null) {
+			const fromRole =
+				roles.selector === undefined ? "default" : roles.checkRole;
+			await parkFailedWorkCheck(
+				st,
+				priorLog,
+				roles.warn,
+				roles.checkModel,
+				fromRole,
+				Date.now(),
+				0,
+				WORK_CHECK_DIFF_FAILED,
+				false,
+				null,
+				null,
+				`The work check could not read the branch diff (git diff failed). Reply to re-run it, or cancel the card.`,
+			);
+			return false;
+		}
 		// The citation gate reads the judged head's tree (OTTR-1415); without a head
 		// there is nothing to read against, so the gate stays closed.
 		const reader =
@@ -16451,12 +16480,8 @@ Do not push: the server pushes with its stored credentials.`;
 		head: string | null,
 		open: WorkCheckBlocker[],
 		replies: string[],
-	): Promise<{ input: string; diff: string; transcriptText: string }> {
+	): Promise<{ input: string; diff: string; transcriptText: string } | null> {
 		const checkBase = st.task.base ?? st.header.target ?? "HEAD";
-		// OTTR-1415: one head per check. The sha resolved at check-prepare names every
-		// diff, the prompt input, the citation gate, and the workCheckHead stamp; nothing
-		// re-reads a relative HEAD.
-		const ref = head ?? "HEAD";
 		// A re-check sees only the commits since the head the last completed
 		// check stamped — empty at an unchanged head, where only the report
 		// moved. The checked code was already reviewed once, and repeat checks
@@ -16467,12 +16492,29 @@ Do not push: the server pushes with its stored credentials.`;
 				? cur.workCheckHead
 				: checkBase;
 		const sincePreviousCheck = checkFrom !== checkBase;
-		const diff =
-			(await ops.diffText(st.loc.wt, checkBase, ref).catch(() => null)) ?? "";
+		// OTTR-1601: the full read diffs merge-base(header.target, head)..HEAD — the
+		// branch's own work. diffText's third argument is the branch it merge-bases
+		// against, never the card's own head: that reads back as HEAD and leaves the
+		// committed work out of the diff. Null (a git fault) fails the check — an
+		// empty diff would silently demote every quoted blocker.
+		const diff = await ops
+			.diffText(st.loc.wt, checkBase, st.header.target)
+			.catch(() => null);
+		if (diff === null) {
+			await st.log(
+				`! work check: the branch diff from ${checkBase} could not be read (git diff failed)`,
+			);
+			return null;
+		}
 		const checkDiff = sincePreviousCheck
-			? ((await ops.diffText(st.loc.wt, checkFrom, ref).catch(() => null)) ??
-				diff)
+			? await ops.diffTextFrom(st.loc.wt, checkFrom).catch(() => null)
 			: diff;
+		if (checkDiff === null) {
+			await st.log(
+				`! work check: the diff since the last checked head ${checkFrom} could not be read (git diff failed)`,
+			);
+			return null;
+		}
 		const transcriptPath =
 			sessionFile(st.store.sessionsDir, st.result.sessionId) ?? "";
 		let transcriptText = "";
@@ -16897,7 +16939,9 @@ Do not push: the server pushes with its stored credentials.`;
 	/** A work check that failed twice (or hit a usage limit): park needs_you for a re-run, or
 	 * hold the card until the provider's reset. A final failure the board's validators
 	 * caused (format !== null) parks with the validator message and the attempt count
-	 * instead (OTTR-1265). No head stamp: the next ready at this head
+	 * instead (OTTR-1265). `reasonOverride` parks a pre-run failure (OTTR-1601's git-diff
+	 * fault) with its own reason: the templates below count provider attempts that never
+	 * ran. No head stamp: the next ready at this head
 	 * must run the check again. */
 	async function parkFailedWorkCheck(
 		st: WorkCheckSettle,
@@ -16911,6 +16955,7 @@ Do not push: the server pushes with its stored credentials.`;
 		limitHit: boolean,
 		hold: UsageHold | null,
 		format: { attempts: number; retries: number } | null,
+		reasonOverride?: string,
 	): Promise<void> {
 		const originalLog = st.log;
 		const lines: string[] = [];
@@ -16942,9 +16987,10 @@ Do not push: the server pushes with its stored credentials.`;
 								stage: "in_progress" as const,
 								state: "needs_you" as const,
 								needsReason:
-									format !== null
+									reasonOverride ??
+									(format !== null
 										? `The work check failed after ${format.attempts} attempts: ${checkFailed}. The board re-ran it ${format.retries} times with its validator message, and every attempt was rejected for its format. Reply to re-run it, or cancel the card.`
-										: `The work check failed${limitHit ? "" : " twice"}: ${checkFailed}. Reply to re-run it, or cancel the card.`,
+										: `The work check failed${limitHit ? "" : " twice"}: ${checkFailed}. Reply to re-run it, or cancel the card.`),
 								// The check ran past the limit: the probe count clears.
 								holdAttempts: 0,
 							}

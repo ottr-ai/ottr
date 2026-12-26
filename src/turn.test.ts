@@ -194,6 +194,8 @@ import {
 	checkoutState as realCheckoutState,
 	cleanMergeTree as realCleanMergeTree,
 	commitsAhead as realCommitsAhead,
+	diffText as realDiffText,
+	diffTextFrom as realDiffTextFrom,
 	fetchOriginBranch as realFetchOriginBranch,
 	fetchPrHead as realFetchPrHead,
 	integrationSha as realIntegrationSha,
@@ -440,7 +442,10 @@ function fakeOps(record: Recorded, overrides: FixtureOps = {}): TurnOps {
 		commitsAhead: async () => 1,
 		changedFiles: async () => [],
 		diffStat: async () => [],
+		// A null range read fails the check honestly (a git fault), never as an
+		// empty diff (OTTR-1601).
 		diffText: async () => null,
+		diffTextFrom: async () => null,
 		showFile: async () => null,
 		revListCount: async () => null,
 		cleanMergeTree: async () => null,
@@ -21370,6 +21375,9 @@ describe("review findings check", () => {
 				holdFollowUps: true,
 				commitsAhead: async () => 1,
 				targetSha: async () => "sha1",
+				// OTTR-1601: a runnable check holds a small diff (null = git fault parks).
+				diffText: async () => "const x = 1;\n",
+				diffTextFrom: async () => "const x = 1;\n",
 				startRun: checkedRun(record, [pass()]),
 				workCheck: () => true,
 				modelRoles: () => ({
@@ -22010,6 +22018,10 @@ describe("work card check", () => {
 			// so the dispatch verdict and the settle guard never see a main move.
 			targetSha: async (_p, ref) =>
 				ref === "refs/heads/main" ? "base-main" : head.sha,
+			// A real diff read that fails (null) parks the check before any run, so both
+			// range reads default to the same small diff (OTTR-1601).
+			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
 			startRun: checkedRun(record, checks, works),
 			workCheck: () => true,
 			...overrides,
@@ -23448,7 +23460,8 @@ describe("work card check", () => {
 
 	test("a re-check at a new head prompts with only the commits since the previous check", async () => {
 		const head = { sha: "sha1" };
-		const diffs: string[] = [];
+		const fulls: string[] = [];
+		const sinces: string[] = [];
 		const { store, record, loop } = await workCheckCase(
 			head,
 			[
@@ -23456,8 +23469,14 @@ describe("work card check", () => {
 				pass([], [{ id: 1, reason: "the new commits restore the tests" }]),
 			],
 			{
-				diffText: async (_wt: unknown, from: string) => {
-					diffs.push(from);
+				// OTTR-1601: the full read merge-bases the target branch; the since-read is
+				// its own range op on the stored head.
+				diffText: async (_wt: unknown, base: string) => {
+					fulls.push(base);
+					return "const x = 1;\nconst y = 2;\n";
+				},
+				diffTextFrom: async (_wt: unknown, from: string) => {
+					sinces.push(from);
 					return from === "sha1"
 						? "const y = 2;\n"
 						: "const x = 1;\nconst y = 2;\n";
@@ -23474,8 +23493,8 @@ describe("work card check", () => {
 
 		// Three diff reads: the first check's full diff, then the re-check's full diff for
 		// quote validation plus the new-commits-only diff for the prompt.
-		expect(diffs).toHaveLength(3);
-		expect(diffs[2]).toBe("sha1");
+		expect(fulls).toHaveLength(2);
+		expect(sinces).toEqual(["sha1"]);
 		const recheckPrompt = record.runs[3]!.prompt;
 		expect(recheckPrompt).toContain(
 			"Diff of only the new commits since the previous check",
@@ -23754,7 +23773,7 @@ describe("work card check", () => {
 
 	test("a re-ready at an unchanged head after a send-back reruns the check, and flat counts for 2 rounds ask after the third check", async () => {
 		const head = { sha: "sha1" };
-		const diffs: string[] = [];
+		const sinces: string[] = [];
 		const { store, record, loop } = await workCheckCase(
 			head,
 			[
@@ -23765,8 +23784,8 @@ describe("work card check", () => {
 				block("tests were weakened", "const x = 1;"),
 			],
 			{
-				diffText: async (_wt: unknown, from: string) => {
-					diffs.push(from);
+				diffTextFrom: async (_wt: unknown, from: string) => {
+					sinces.push(from);
 					return "const x = 1;\n";
 				},
 			},
@@ -23785,7 +23804,7 @@ describe("work card check", () => {
 		expect(recheck.prompt).toContain("did it");
 		expect(recheck.prompt).toContain("tests were weakened");
 		// At the unchanged head the re-check diff starts at the checked head, not the base.
-		expect(diffs[diffs.length - 1]).toBe("sha1");
+		expect(sinces).toEqual(["sha1"]);
 		expect(recheck.prompt).toContain(
 			"Diff of only the new commits since the previous check",
 		);
@@ -24786,6 +24805,9 @@ describe("work card check", () => {
 			holdFollowUps: true,
 			commitsAhead: async () => 1,
 			targetSha: async () => head.sha,
+			// OTTR-1601: a runnable check holds a small diff (null = git fault parks).
+			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
 			workCheck: () => true,
 			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
 				record.runs.push(o);
@@ -24834,6 +24856,9 @@ describe("work card check", () => {
 			scheduledCap: 0,
 			commitsAhead: async () => 1,
 			targetSha: async () => head.sha,
+			// OTTR-1601: a runnable check holds a small diff (null = git fault parks).
+			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
 			workCheck: () => true,
 			pidAlive: () => false, // the check's omp died; a grandchild keeps `done` hanging
 			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
@@ -24900,6 +24925,9 @@ describe("work card check", () => {
 			scheduledCap: 0,
 			commitsAhead: async () => 1,
 			targetSha: async () => head.sha,
+			// OTTR-1601: a runnable check holds a small diff (null = git fault parks).
+			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
 			workCheck: () => true,
 			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
 				record.runs.push(o);
@@ -24952,6 +24980,9 @@ describe("work card check", () => {
 			scheduledCap: 0,
 			commitsAhead: async () => 1,
 			targetSha: async () => head.sha,
+			// OTTR-1601: a runnable check holds a small diff (null = git fault parks).
+			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
 			workCheck: () => true,
 			now: () => clock,
 			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
@@ -25037,6 +25068,9 @@ describe("work card check", () => {
 			commitsAhead: async () => 1,
 			targetSha: async () => head.sha,
 			modelRoles: () => ({ critic: "openai-codex/gpt-6.1-sol:max" }),
+			// OTTR-1601: a runnable check holds a small diff (null = git fault parks).
+			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
 			workCheck: () => true,
 			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
 				record.runs.push(o);
@@ -25084,6 +25118,9 @@ describe("work card check", () => {
 				rules: [{ vendor: "zai", role: "reviewer" }],
 				fallback: "",
 			}),
+			// OTTR-1601: a runnable check holds a small diff (null = git fault parks).
+			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
 			workCheck: () => true,
 			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
 				record.runs.push(o);
@@ -25130,6 +25167,9 @@ describe("work card check", () => {
 				rules: [{ vendor: "zai", role: "reviewer" }],
 				fallback: "",
 			}),
+			// OTTR-1601: a runnable check holds a small diff (null = git fault parks).
+			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
 			workCheck: () => true,
 			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
 				record.runs.push(o);
@@ -25173,6 +25213,9 @@ describe("work card check", () => {
 			commitsAhead: async () => 1,
 			targetSha: async () => head.sha,
 			modelRoles: () => ({ adversary: "zai/glm-5.3-flash:medium" }),
+			// OTTR-1601: a runnable check holds a small diff (null = git fault parks).
+			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
 			workCheck: () => true,
 			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
 				record.runs.push(o);
@@ -26934,6 +26977,9 @@ describe("card state while a second-model check runs", () => {
 		const { store, loop } = await setupWith(record, {
 			commitsAhead: async () => 1,
 			targetSha: async () => "sha1",
+			// OTTR-1601: a runnable check holds a small diff (null = git fault parks).
+			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
 			workCheck: () => true,
 			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
 				record.runs.push(o);
@@ -27946,6 +27992,9 @@ describe("turn survivor round 5 — sweep, schedule, release publish, reviews", 
 			holdFollowUps: true,
 			commitsAhead: async () => 1,
 			targetSha: async () => "sha1",
+			// OTTR-1601: a runnable check holds a small diff (null = git fault parks).
+			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
 			workCheck: () => true,
 			pidAlive: () => false,
 			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
@@ -31466,7 +31515,10 @@ describe("turn survivor round 5 — work card to merging", () => {
 			holdFollowUps: true,
 			commitsAhead: async () => 1,
 			targetSha: async () => "sha1",
+			// Both range reads default to the same small diff: a real diff read that
+			// fails (null) parks the check before any run (OTTR-1601).
 			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
 			workCheck: () => true,
 			startRun: checkRuns(record, checks),
 			...overrides,
@@ -31497,10 +31549,12 @@ describe("turn survivor round 5 — work card to merging", () => {
 			// Only the worktree HEAD has a sha; any other ref reads as unknown.
 			targetSha: async (_wt: string, ref: string) =>
 				ref === "HEAD" ? "sha1" : null,
-			// OTTR-1415: the diff reads the resolved head, never a relative HEAD.
+			// OTTR-1601: the diff's third argument is the target branch the range
+			// merge-bases against, never the card's own head: that reads back as
+			// HEAD and leaves the committed work out of the diff.
 			diffText: async (_wt: string, from: string, to: string) => {
 				diffs.push([from, to]);
-				return to === "sha1" ? "const x = 1;\n" : null;
+				return to === "origin/main" ? "const x = 1;\n" : null;
 			},
 			// The test clock stands still; the check alone moves it 5 s, and writes to the card log.
 			startRun: checkRuns(record, [verdict({ notes: ["small nit"] })], (o) => {
@@ -31522,7 +31576,7 @@ describe("turn survivor round 5 — work card to merging", () => {
 		expect(check.maxTime).toBe("1800");
 		expect(check.prompt).toContain(", branch origin/main..sha1:");
 		expect(check.prompt).toContain("const x = 1;");
-		expect(diffs).toEqual([["origin/main", "sha1"]]);
+		expect(diffs).toEqual([["origin/main", "origin/main"]]);
 		// The check's log output notifies the board like the work run's.
 		expect(checkNotified).toEqual([[store.name, task.id]]);
 		const after = (await store.getTask(task.id))!;
@@ -31708,10 +31762,15 @@ describe("turn survivor round 5 — work card to merging", () => {
 	});
 
 	test("a stored head without any check run still re-checks from the stored head", async () => {
-		const froms: string[] = [];
+		const fulls: string[] = [];
+		const sinces: string[] = [];
 		const { store, record, loop } = await checkCase([verdict({})], {
-			diffText: async (_wt: string, from: string) => {
-				froms.push(from);
+			diffText: async (_wt: string, base: string) => {
+				fulls.push(base);
+				return "const x = 1;\nconst y = 2;\n";
+			},
+			diffTextFrom: async (_wt: string, from: string) => {
+				sinces.push(from);
 				return "const x = 1;\n";
 			},
 		});
@@ -31719,9 +31778,10 @@ describe("turn survivor round 5 — work card to merging", () => {
 		await store.updateTask(task.id, { workCheckHead: "old" });
 		await loop.runTurn(store.name, task.id);
 
-		// The stored head counts as a completed check: the re-check diff starts there, and
+		// The stored head counts as a completed check: the since-read starts there, and
 		// the full branch diff is still read to ground quotes.
-		expect(froms).toEqual(["origin/main", "old"]);
+		expect(fulls).toEqual(["origin/main"]);
+		expect(sinces).toEqual(["old"]);
 		const prompt = checkPrompts(record)[0]!.prompt;
 		expect(prompt).toContain(
 			"Diff of only the new commits since the previous check",
@@ -31868,13 +31928,11 @@ describe("turn survivor round 5 — work card to merging", () => {
 			],
 			{
 				targetSha: async () => "sha2",
-				// OTTR-1415: the diff reads the resolved head, never a relative HEAD.
-				diffText: async (_wt: string, from: string, to: string) =>
-					to !== "sha2"
-						? null
-						: from === "sha1"
-							? "const y = 2;\n"
-							: "const x = 1;\nconst y = 2;\n",
+				// OTTR-1601: the full read merge-bases the target branch; the since-read is
+				// its own range op that must name the stored head, never the base.
+				diffText: async () => "const x = 1;\nconst y = 2;\n",
+				diffTextFrom: async (_wt: string, from: string) =>
+					from === "sha1" ? "const y = 2;\n" : null,
 			},
 		);
 		const task = await store.createTask("work please");
@@ -31990,10 +32048,12 @@ describe("turn survivor round 5 — work card to merging", () => {
 		},
 	);
 
-	test("with no diff and no transcript every quote demotes and the prompt holds neither", async () => {
+	test("with an empty diff and no transcript every quote demotes and the prompt holds neither", async () => {
 		const { store, record, loop } = await checkCase(
 			[verdict({ blockers: [{ finding: "looks wrong", quote: "here" }] })],
-			{ diffText: async () => null },
+			// An empty string is a real empty diff (nothing changed); null is a git
+			// fault, and that parks before any check run (OTTR-1601).
+			{ diffText: async () => "" },
 		);
 		const task = await store.createTask("work please");
 		await loop.runTurn(store.name, task.id);
@@ -32008,6 +32068,102 @@ describe("turn survivor round 5 — work card to merging", () => {
 		expect(after.stage).toBe("merging");
 		expect(after.workCheckLog[0]!.outcome).toBe("pass");
 		expect(after.workCheckLog[0]!.notes[0]).toContain("looks wrong");
+	});
+
+	test("a git diff failure runs no check and parks instead of a pass on no diff", async () => {
+		const { store, record, loop } = await checkCase([], {
+			diffText: async () => null,
+		});
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+
+		expect(checkPrompts(record)).toHaveLength(0);
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe(
+			"The work check could not read the branch diff (git diff failed). Reply to re-run it, or cancel the card.",
+		);
+		expect(after.workCheckHead).toBeNull();
+		expect(after.workCheckLog).toHaveLength(1);
+		expect(after.workCheckLog[0]!.outcome).toBe("error");
+		expect(after.workCheckLog[0]!.error).toBe("git diff failed");
+		expect(await logText(store, task.id)).toContain(
+			"! work check: the branch diff from origin/main could not be read (git diff failed)",
+		);
+	});
+
+	test("a real git repo's committed diff reaches the check and grounds a quote", async () => {
+		const record = baseRecord();
+		const { store, loop } = await setupWith(record, {
+			holdFollowUps: true,
+			commitsAhead: async () => 1,
+			workCheck: () => true,
+			modelRoles: () => ({ adversary: "zai/check-model" }),
+			// Real git diff readers over a real repo; only the rev-parse head read is
+			// re-spelled here (server.ts's targetSha is not exported).
+			targetSha: async (p: string, ref: string) => {
+				const r = execSync(`git rev-parse --verify --quiet ${ref}^{commit}`, {
+					cwd: p,
+					env: fixtureGitEnv(),
+				});
+				return r.toString().trim() || null;
+			},
+			diffText: realDiffText,
+			diffTextFrom: realDiffTextFrom,
+			startRun: checkRuns(record, [
+				verdict({
+					blockers: [
+						{
+							finding: "an evil line ships",
+							quote: `+const evil = "payload";`,
+						},
+					],
+				}),
+			]),
+		});
+		const task = await store.createTask("work please");
+		const wt = join(store.worktreesDir, task.id);
+		mkdirSync(wt, { recursive: true });
+		const git = (...args: string[]): void => {
+			execSync(`git ${args.join(" ")}`, { cwd: wt, env: fixtureGitEnv() });
+		};
+		git("init", "-q", "-b", "work");
+		writeFileSync(join(wt, "code.ts"), "const x = 1;\n");
+		git("add", "code.ts");
+		git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "seed");
+		// origin/main and main sit on the seed: the branch's one commit is the card's own.
+		git("update-ref", "refs/remotes/origin/main", "HEAD");
+		git("update-ref", "refs/heads/main", "HEAD");
+		writeFileSync(
+			join(wt, "code.ts"),
+			'const x = 1;\nconst evil = "payload";\n',
+		);
+		git("add", "code.ts");
+		git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "work");
+		const head = execSync("git rev-parse HEAD", {
+			cwd: wt,
+			env: fixtureGitEnv(),
+		})
+			.toString()
+			.trim();
+
+		await loop.runTurn(store.name, task.id);
+
+		const prompt = checkPrompts(record)[0]!.prompt;
+		// The committed work is in the diff: merge-base(header.target, head)..head.
+		expect(prompt).toContain(`, branch origin/main..${head}:`);
+		expect(prompt).toContain(`+const evil = "payload";`);
+		// A blocker quoting the committed diff stays a blocker.
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("queued");
+		expect(after.workCheckSendbacks).toBe(1);
+		expect(after.workCheckHead).toBe(head);
+		expect(after.workCheckLog[0]!.outcome).toBe("blockers");
+		expect(after.workCheckLog[0]!.blockers[0]!.quote).toBe(
+			`+const evil = "payload";`,
+		);
 	});
 
 	test("a check that never answers valid JSON parks after the format retries", async () => {
@@ -32066,6 +32222,9 @@ describe("turn survivor round 5 — work card to merging", () => {
 			holdFollowUps: true,
 			commitsAhead: async () => 1,
 			targetSha: async () => "sha1",
+			// OTTR-1601: a runnable check holds a small diff (null = git fault parks).
+			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
 			workCheck: () => true,
 			pidAlive: () => false,
 			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
@@ -32112,6 +32271,9 @@ describe("turn survivor round 5 — work card to merging", () => {
 			maxTotalRuns: () => 1,
 			commitsAhead: async () => 1,
 			targetSha: async () => "sha1",
+			// OTTR-1601: a runnable check holds a small diff (null = git fault parks).
+			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
 			workCheck: () => true,
 			pidAlive: () => false,
 			// The replacement turn (the second install) hangs: it holds only its preparing claim.

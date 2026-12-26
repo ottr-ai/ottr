@@ -29,7 +29,11 @@ First check (no completed check yet):
 
 - the card prompt,
 - the ready report of the run being checked,
-- the full branch diff (`base..HEAD`),
+- the full branch diff (`base..HEAD`): the read merge-bases the card's target branch, so
+  a rebase it pulled in stays out; only the branch's own work and uncommitted edits are in.
+  A git fault on the read (null) fails the check: no check run starts, the card parks
+  needs_you with an error run, and the user can re-run it. An empty diff (`""`, nothing
+  changed) still checks: with no diff and no transcript, every quoted blocker demotes.
 - the transcript path only as evidence to verify claims of runs (the `fabricated-actions`
   class). It is never a source of claims to judge.
 
@@ -40,8 +44,9 @@ Re-check (a completed check exists, `workCheckHead` is set):
 - the blockers the last check sent back (numbered, as today),
 - the new ready report of the run being checked,
 - the diff since the last checked head (`workCheckHead..HEAD`), empty when no commit was added.
+  The read is an exact range read (no merge-base step), so a rebased branch cannot widen it.
   The full branch diff is still read once for quote grounding (`demoteUnquoted`), but the
-  prompt shows only the since-diff.
+  prompt shows only the since-diff. A git fault on either read fails the check (see above).
 
 The check judges the card's current state. The prompt labels the original report as historical:
 a claim that the new report corrects or takes back is not a blocker.

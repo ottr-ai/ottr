@@ -61,6 +61,7 @@ function burstOps(
 		changedFiles: async () => [],
 		diffStat: async () => [],
 		diffText: async () => null,
+		diffTextFrom: async () => null,
 		showFile: async () => null,
 		revListCount: async () => null,
 		cleanMergeTree: async () => null,

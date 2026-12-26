@@ -160,7 +160,10 @@ function fakeOps(record: Recorded, overrides: FixtureOps = {}): TurnOps {
 		commitsAhead: async () => 1,
 		changedFiles: async () => [],
 		diffStat: async () => [],
+		// A null range read fails the check honestly (a git fault), never as an
+		// empty diff (OTTR-1601).
 		diffText: async () => null,
+		diffTextFrom: async () => null,
 		showFile: async () => null,
 		revListCount: async () => null,
 		cleanMergeTree: async () => null,
@@ -592,6 +595,10 @@ describe("hosted metering at settle", () => {
 				// Holds the chained merge turn: each test asserts one work turn's settle.
 				holdFollowUps: true,
 				targetSha: async () => "sha1",
+				// A real diff read that fails (null) parks the check before any run, so
+				// both range reads default to the same small diff (OTTR-1601).
+				diffText: async () => "const x = 1;\n",
+				diffTextFrom: async () => "const x = 1;\n",
 				workCheck: () => true,
 				modelRoles: () => roles,
 				startRun: checkedRun(record, work, check),
@@ -686,6 +693,10 @@ describe("hosted metering at settle", () => {
 			fakeOps(record, {
 				holdFollowUps: true,
 				targetSha: async () => "sha1",
+				// Both range reads hold a small diff: a git fault parks before any check
+				// run (OTTR-1601).
+				diffText: async () => "const x = 1;\n",
+				diffTextFrom: async () => "const x = 1;\n",
 				workCheck: () => true,
 				modelRoles: () => ({
 					default: "fake/default-model",
@@ -1253,6 +1264,10 @@ describe("hosted credit stop", () => {
 			hosted,
 			holdFollowUps: true,
 			targetSha: async () => "sha1",
+			// Both range reads hold a small diff: a git fault parks before any check
+			// run, and this test kills a run, not the input build (OTTR-1601).
+			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
 			workCheck: () => true,
 			modelRoles: () => ({
 				default: "fake/default-model",
@@ -1351,6 +1366,10 @@ describe("hosted credit stop", () => {
 				hosted,
 				holdFollowUps: true,
 				targetSha: async () => "sha1",
+				// Both range reads hold a small diff: a git fault parks before any check
+				// run (OTTR-1601).
+				diffText: async () => "const x = 1;\n",
+				diffTextFrom: async () => "const x = 1;\n",
 				workCheck: () => kind === "work",
 				commitsAhead: async () => (kind === "work" ? 1 : 0),
 				modelRoles: () => ({
@@ -1727,6 +1746,10 @@ describe("hosted credit stop", () => {
 		const { store, loop } = await setup({
 			holdFollowUps: true,
 			targetSha: async () => "sha1",
+			// Both range reads hold a small diff: a git fault parks before any check
+			// run (OTTR-1601).
+			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
 			workCheck: () => true,
 			startRun: passCheck,
 		});
