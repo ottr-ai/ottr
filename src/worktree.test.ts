@@ -7,6 +7,7 @@ import {
 	chownSync,
 	closeSync,
 	existsSync,
+	linkSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
@@ -15,6 +16,7 @@ import {
 	readFileSync,
 	readlinkSync,
 	realpathSync,
+	renameSync,
 	rmdirSync,
 	rmSync,
 	statSync,
@@ -26,6 +28,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { GIT_AUTH_ENV_RE, gitAuthEnv } from "./gitHosts.ts";
+import { syncWorktreeTo } from "./gitHttp.ts";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { platform } from "./platform/index.ts";
 import { archReviewDue } from "./scheduler.ts";
@@ -10943,6 +10946,109 @@ describe("anchored sealed writers (OTTR-1586)", () => {
 		expect(r.stderr).toContain("does not hold exactly");
 	}, 60_000);
 
+	test("refuses an admin index that is a symlink into another repository", async () => {
+		const { wt, admin, late, anchor } = await anchored();
+		// OTTR-1603: the victim is another repository's index. The sealed writers pass
+		// the admin index to git as GIT_INDEX_FILE, so a planted link there takes the
+		// board's write outside the card's admin entry.
+		const victim = repo();
+		await must(victim, "init", "-q", "-b", "main");
+		writeFileSync(join(victim, "v.txt"), "one\n");
+		await must(victim, "add", ".");
+		await must(victim, "commit", "-q", "-m", "one");
+		const target = join(victim, ".git", "index");
+		const ino = lstatSync(target).ino;
+		const bytes = readFileSync(target);
+		rmSync(join(admin, "index"));
+		symlinkSync(target, join(admin, "index"));
+
+		const r = await checkoutWorktreeDetached(wt, late, anchor);
+		expect(r.code).toBe(128);
+		expect(r.stderr).toContain("its index is not absent");
+		// The victim's index keeps its inode and its bytes.
+		expect(lstatSync(target).ino).toBe(ino);
+		expect(readFileSync(target).equals(bytes)).toBe(true);
+	}, 60_000);
+
+	test("refuses an admin index that is a symlink at the main checkout's index", async () => {
+		const { main, wt, admin, late, anchor } = await anchored();
+		// The review's own repro: the link points at the main checkout's index, whose
+		// object store this repository shares, so the reset's write would land there.
+		const target = join(main, ".git", "index");
+		const ino = lstatSync(target).ino;
+		const bytes = readFileSync(target);
+		rmSync(join(admin, "index"));
+		symlinkSync(target, join(admin, "index"));
+
+		await expect(syncWorktreeTo(wt, late, anchor)).rejects.toThrow(
+			"its index is not absent",
+		);
+		expect(lstatSync(target).ino).toBe(ino);
+		expect(readFileSync(target).equals(bytes)).toBe(true);
+	}, 60_000);
+
+	test("refuses an admin index that is a hard link into another repository", async () => {
+		const { wt, admin, late, anchor } = await anchored();
+		const victim = repo();
+		await must(victim, "init", "-q", "-b", "main");
+		writeFileSync(join(victim, "v.txt"), "one\n");
+		await must(victim, "add", ".");
+		await must(victim, "commit", "-q", "-m", "one");
+		const target = join(victim, ".git", "index");
+		const ino = lstatSync(target).ino;
+		const bytes = readFileSync(target);
+		// One link is git's own state: a second name under the card's admin entry
+		// shares every write with the victim.
+		rmSync(join(admin, "index"));
+		linkSync(target, join(admin, "index"));
+
+		const r = await checkoutWorktreeDetached(wt, late, anchor);
+		expect(r.code).toBe(128);
+		expect(r.stderr).toContain("its index is not absent");
+		expect(lstatSync(target).ino).toBe(ino);
+		expect(readFileSync(target).equals(bytes)).toBe(true);
+	}, 60_000);
+
+	test("accepts an absent admin index and the checkout recreates it", async () => {
+		const { wt, admin, late, anchor } = await anchored();
+		// The fresh `worktree add --no-checkout` entry has no index and no files yet;
+		// the first checkout must still run.
+		rmSync(join(admin, "index"));
+		rmSync(join(wt, "a.txt"));
+
+		const r = await checkoutWorktreeDetached(wt, late, anchor);
+		expect(r.code).toBe(0);
+		const st = lstatSync(join(admin, "index"));
+		expect(st.isFile()).toBe(true);
+		expect(st.nlink).toBe(1);
+		expect(await must(wt, "status", "--porcelain")).toBe("");
+	}, 60_000);
+
+	test("a mid-checkout swap of the admin entry leaves the main checkout's HEAD alone", async () => {
+		const { main, wt, admin, late, anchor } = await anchored();
+		const mainHead = readFileSync(join(main, ".git", "HEAD"));
+		// The race the review won (OTTR-1603): while the checkout runs, a same-project
+		// process renames the turn-owned admin entry and plants a symlink at its path.
+		// The injected hook swaps at the last possible moment — after the stub checkout,
+		// before the HEAD install.
+		const stolen = `${admin}-stolen`;
+		let fired = false;
+		const r = await checkoutWorktreeDetached(wt, late, anchor, () => {
+			fired = true;
+			renameSync(admin, stolen);
+			symlinkSync(join(main, ".git"), admin);
+		});
+		expect(fired).toBe(true);
+		expect(lstatSync(admin).isSymbolicLink()).toBe(true);
+		expect(r.code).toBe(0);
+		// The HEAD install landed in the entry the check validated — the renamed dir,
+		// reached through the held descriptor — never in the planted symlink's target.
+		expect(readFileSync(join(stolen, "HEAD"), "utf8")).toBe(`${late}\n`);
+		expect(readFileSync(join(main, ".git", "HEAD")).equals(mainHead)).toBe(
+			true,
+		);
+	}, 60_000);
+
 	test("a normal delta start checks the worktree out detached and leaves the main checkout alone", async () => {
 		const { main, wt, admin, late, anchor } = await anchored();
 		const mainHead = readFileSync(join(main, ".git", "HEAD"));
@@ -10993,6 +11099,7 @@ describe("anchored sealed writers (OTTR-1586)", () => {
 		if (!("admin" in ok)) throw new Error(`unexpected refusal: ${ok.stderr}`);
 		expect(ok.admin).toBe(admin);
 		expect(ok.common).toBe(join(admin, "..", ".."));
+		ok.held.close();
 		// Property: any one-byte-or-more corruption of the pointer value, inserted at any
 		// position inside it, fails the check. (A trailing CR/LF is git's own format, so
 		// the corruption never rides the stripped tail.)

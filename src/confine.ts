@@ -407,6 +407,37 @@ export function pointerIs(file: string, expected: string): boolean {
 }
 
 /**
+ * The per-entry content rules shared by the string path (adminEntryProblem) and the
+ * held-descriptor path (anchoredGitDirs in src/worktree.ts): the `commondir` bytes, the
+ * per-worktree config's absence, and the index shape (OTTR-1603). Each path argument is
+ * a plain path or a /proc/self/fd path that names the file inside a held directory; the
+ * read refuses a symlink at the name either way.
+ */
+export function adminEntryContentsProblem(
+	commondir: string,
+	configWorktree: string,
+	index: string,
+): string | null {
+	if (!pointerIs(commondir, "../.."))
+		return "its commondir is not a regular file that holds exactly ../..";
+	if (existsSync(configWorktree)) return "it carries a per-worktree config";
+	// OTTR-1603: the sealed writers pass the entry's index to git as GIT_INDEX_FILE, and
+	// git resolves a planted symlink (or shares a planted hard link) before it takes its
+	// lock, so the write would land outside the entry — another working tree's index.
+	// Absent is the fresh `worktree add --no-checkout` entry; git creates the index on
+	// the first checkout.
+	try {
+		const indexStat = lstatSync(index);
+		if (!indexStat.isFile() || indexStat.nlink !== 1)
+			return "its index is not absent or a regular file with one link";
+	} catch (e) {
+		if (errCode(e) !== "ENOENT")
+			return `its index cannot be read (${(e as Error).message})`;
+	}
+	return null;
+}
+
+/**
  * Why a git worktree's admin entry (`<common>/worktrees/<name>`) cannot be trusted, or
  * null. The entry sits in a directory the turn uid owns, and git takes the repository's
  * config, hooks and remote URLs from the `commondir` file inside it. The safe.directory
@@ -414,9 +445,11 @@ export function pointerIs(file: string, expected: string): boolean {
  * would run that directory's hooks and config as the server uid. The entry must be a
  * real directory whose physical path is `<real common dir>/worktrees/<name>` (no link
  * on the way), its `commondir` a regular file holding exactly `../..` (the only value
- * git writes; from that entry it is the real common dir by construction), and no
- * per-worktree config may exist. Checked before any git call reads the worktree: the
- * board's own status reads follow `commondir` too.
+ * git writes; from that entry it is the real common dir by construction), no
+ * per-worktree config may exist, and its index must be absent (the fresh
+ * `--no-checkout` entry) or a regular file with one link (OTTR-1603: a planted link
+ * would take the sealed writers' index write outside the entry). Checked before any
+ * git call reads the worktree: the board's own status reads follow `commondir` too.
  */
 export function adminEntryProblem(
 	adminDir: string,
@@ -430,11 +463,11 @@ export function adminEntryProblem(
 			join(realCommon, "worktrees", basename(adminDir))
 		)
 			return "it is not the entry the board's repository holds under worktrees";
-		if (!pointerIs(join(adminDir, "commondir"), "../.."))
-			return "its commondir is not a regular file that holds exactly ../..";
-		if (existsSync(join(adminDir, "config.worktree")))
-			return "it carries a per-worktree config";
-		return null;
+		return adminEntryContentsProblem(
+			join(adminDir, "commondir"),
+			join(adminDir, "config.worktree"),
+			join(adminDir, "index"),
+		);
 	} catch (e) {
 		return `it cannot be read (${(e as Error).message})`;
 	}

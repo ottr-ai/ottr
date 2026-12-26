@@ -25,15 +25,20 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { childDatabaseEnv, stripServerChildEnv } from "./childEnv.ts";
 import {
+	adminEntryContentsProblem,
 	adminEntryProblem,
 	appendLineBelow,
 	copyBelow,
+	type Dir,
 	moveBelow,
+	openDir,
+	openExclusive,
 	pointerIs,
 	readBelow,
 	readRegular,
 	readRegularNoFollow,
 	removeBelow,
+	renameProven,
 	trustedAnchor,
 	writeBelow,
 } from "./confine.ts";
@@ -650,15 +655,22 @@ export interface GitStub {
 	 *  that spawns its own git child on the stub gitdir (the sync gate's sealed
 	 *  archive) passes it as GIT_OBJECT_DIRECTORY, exactly like run() does. */
 	objectsDir: string;
-	/** The checkout's real index file. A caller that spawns its own git child on the
-	 *  stub gitdir passes it as GIT_INDEX_FILE, so status-class commands read the
-	 *  checkout's own staged state; run() sets the same value. */
+	/** The index file run() reads and writes. A caller that spawns its own git child on
+	 *  the stub gitdir passes it as GIT_INDEX_FILE, so status-class commands read the
+	 *  checkout's own staged state; run() sets the same value. On an anchored stub this
+	 *  is the stub's private working copy (OTTR-1603): run() pre-copies the admin
+	 *  entry's index into it and installs it back through the held descriptor after a
+	 *  successful run, so the child git never resolves a turn-writable index path. */
 	indexFile: string;
 	/** The argv prefix every run() call rides before the caller's args; the same
 	 *  child-spawning callers pass it too. */
 	pins: readonly string[];
 	/** One git call on the stub; never throws for a non-zero exit. */
 	run(args: string[]): Promise<GitResult>;
+	/** Installs the real admin entry's HEAD through the held descriptor
+	 *  (writeRepoHead's replace-through-a-fresh-exclusive-file protocol, fd-backed).
+	 *  Present on anchored stubs only; undefined otherwise. */
+	writeHead?(content: string): void;
 	/** Deletes the stub. Every caller runs it, on every path. */
 	close(): void;
 }
@@ -705,18 +717,25 @@ function pathSpellings(p: string): string[] {
  * - `<worktree>/.git` holds `gitdir: <main>/.git/worktrees/<name>` — a pointer at the
  *   main checkout's git dir, another card's entry, or a symlink is refused here;
  * - the entry is the real admin entry of `main`'s repository, its `commondir` holds
- *   exactly `../..`, and it carries no per-worktree config;
+ *   exactly `../..`, it carries no per-worktree config, and its index is absent (the
+ *   fresh `--no-checkout` entry) or a regular file with one link — a planted link
+ *   would take the sealed writers' GIT_INDEX_FILE write outside the entry
+ *   (OTTR-1603);
  * - the entry's `gitdir` back-pointer holds the worktree's `.git` path (a plain path,
  *   no `gitdir: ` prefix — git's format, probed 2026-12-25).
  *
- * Nothing after this check re-reads the pointer: the caller uses only the returned
- * paths, and every git spawn it starts pins GIT_DIR to the derived admin entry, so no
- * later git call follows the pointer either (no check/use race).
+ * Nothing after this check re-reads the `.git` pointer: the caller uses only the
+ * returned paths, and every git spawn it starts pins GIT_DIR to the stub. The entry
+ * itself is used only through `held` (OTTR-1603): a same-project process can rename
+ * the turn-owned entry and plant a symlink at its path while this call runs, so the
+ * walk opens it with O_DIRECTORY|O_NOFOLLOW, the check re-reads the entry's files
+ * through that descriptor, and the writers install the index and HEAD through it —
+ * a swap degrades the call, it never redirects a write to another gitdir.
  */
 export async function anchoredGitDirs(
 	worktreePath: string,
 	anchor: GitAnchor,
-): Promise<{ admin: string; common: string } | GitResult> {
+): Promise<{ admin: string; common: string; held: Dir } | GitResult> {
 	// Git writes realpaths into both pointer files: a project registered through a
 	// symlinked root (link/repo) keeps the link component in every path the board
 	// derived, and resolve() does not resolve links, so the expected bytes come from
@@ -743,14 +762,33 @@ export async function anchoredGitDirs(
 		);
 	const problem = adminEntryProblem(admin, common);
 	if (problem !== null) return anchorRefusal(`the admin entry: ${problem}`);
+	let held: Dir;
+	try {
+		// The walk starts at the resolved anchor so its per-component no-symlink walk
+		// can reach the resolved admin path (a symlinked project root would otherwise
+		// never match, OTTR-1602).
+		held = openDir(path.join(mainReal, ".git", "worktrees"), admin);
+	} catch (e) {
+		return anchorRefusal(`the admin entry: ${(e as Error).message}`);
+	}
+	const heldProblem = adminEntryContentsProblem(
+		held.at("commondir"),
+		held.at("config.worktree"),
+		held.at("index"),
+	);
 	const back = path.join(wtReal, ".git");
-	if (
-		!pathSpellings(back).some((p) => pointerIs(path.join(admin, "gitdir"), p))
-	)
+	const backHoldsWorktree =
+		heldProblem === null &&
+		pathSpellings(back).some((p) => pointerIs(held.at("gitdir"), p));
+	if (heldProblem !== null || !backHoldsWorktree) {
+		held.close();
 		return anchorRefusal(
-			`the admin entry's gitdir file does not hold exactly "${back}"`,
+			heldProblem !== null
+				? `the admin entry: ${heldProblem}`
+				: `the admin entry's gitdir file does not hold exactly "${back}"`,
 		);
-	return { admin, common };
+	}
+	return { admin, common, held };
 }
 
 /** The stub's trust check: validates the object format and resolves the stub HEAD form.
@@ -879,10 +917,13 @@ export async function openGitStub(
 	anchor?: GitAnchor,
 ): Promise<GitStub | GitResult> {
 	// The anchor check runs first and alone: when it passes, GIT_DIR pins every git read
-	// below to the derived admin entry, so no git call re-follows the turn-writable .git
-	// pointer (no check/use race), and the stub's index, objects and refs paths are the
-	// derived pair, never the rev-parse answer.
-	let derived: { admin: string; common: string } | null = null;
+	// below to the stub, so no git call re-follows the turn-writable .git pointer, and
+	// the stub's objects and refs paths are the derived pair, never the rev-parse
+	// answer. The admin entry itself is held open (anchoredGitDirs) and reached only
+	// through that descriptor afterwards (OTTR-1603): the index lives privately in the
+	// stub and run() installs it back through the fd, so a rename-and-plant of the
+	// entry mid-call cannot redirect a write.
+	let derived: { admin: string; common: string; held: Dir } | null = null;
 	if (anchor !== undefined) {
 		const checked = await anchoredGitDirs(worktreePath, anchor);
 		if (!("admin" in checked)) return checked;
@@ -907,9 +948,11 @@ export async function openGitStub(
 	if (!("stubHead" in inputs)) return inputs;
 	const { format, stubHead } = inputs;
 	// With an anchor the derived pair replaces rev-parse's answers: the pointer was
-	// verified once above and is never consumed again.
+	// verified once above and is never consumed again, and `held` pins the entry's
+	// inode for every write.
 	const gitDir = derived !== null ? derived.admin : inputs.gitDir;
 	const common = derived !== null ? derived.common : inputs.common;
+	const held = derived !== null ? derived.held : null;
 	const probed = await git(
 		["config", "-z", "--get-regexp", PROBED_CORE],
 		worktreePath,
@@ -966,34 +1009,169 @@ export async function openGitStub(
 			"-c",
 			`lfs.storage=${path.join(common, "lfs")}`,
 		];
+		// OTTR-1603: on an anchored stub the child never resolves the turn-writable index
+		// path. The entry's index is pre-copied into the stub, the run works on that
+		// private copy, and a successful run installs it back through the held descriptor
+		// under git's own index.lock name, so the turn's plain git stays excluded during
+		// the install.
+		const stubIndex = path.join(stub, "index");
+		if (held !== null) {
+			try {
+				// A real index stays far below this cap; a planted oversized one fails closed.
+				writeFileSync(
+					stubIndex,
+					readRegularNoFollow(held.at("index"), 1024 * 1024 * 1024),
+				);
+			} catch (e) {
+				if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+					held.close();
+					return {
+						code: 128,
+						stdout: "",
+						stderr: `the admin entry's index: ${(e as Error).message}`,
+					};
+				}
+			}
+		}
+		const runIndex = held !== null ? stubIndex : path.join(gitDir, "index");
+		const writeAll = (fd: number, bytes: Buffer): void => {
+			for (let off = 0; off < bytes.length; )
+				off += writeSync(fd, bytes, off, bytes.length - off);
+		};
+		const installIndex =
+			held === null
+				? null
+				: async (): Promise<GitResult | null> => {
+						const after = statSync(stubIndex, { throwIfNoEntry: false });
+						// Skip only when the run left the stub index byte-identical to the
+						// entry's (a read-class run): a time-based gate would race the child's
+						// write and strand a stale index in the entry.
+						if (after === null) return null;
+						const bytes = readFileSync(stubIndex);
+						let current: Buffer | null = null;
+						try {
+							current = readRegularNoFollow(
+								held.at("index"),
+								1024 * 1024 * 1024,
+							);
+						} catch {
+							// absent or unreadable: the install replaces it either way
+						}
+						if (current !== null && current.equals(bytes)) return null;
+						// Git waits out a live index.lock too; past this budget the call fails
+						// and the caller retries, like it would on the child's own lock error.
+						const deadline = Date.now() + 2_000;
+						let lockFd: number;
+						for (;;) {
+							try {
+								lockFd = openExclusive(held, "index.lock");
+								break;
+							} catch (e) {
+								if (
+									(e as NodeJS.ErrnoException).code !== "EEXIST" ||
+									Date.now() > deadline
+								)
+									return {
+										code: 128,
+										stdout: "",
+										stderr: `the admin entry's index is locked: ${(e as Error).message}`,
+									};
+								const { promise, resolve } = Promise.withResolvers<void>();
+								setTimeout(resolve, 100);
+								await promise;
+							}
+						}
+						try {
+							writeAll(lockFd, bytes);
+							renameProven(held, "index.lock", "index", lockFd);
+						} catch (e) {
+							try {
+								unlinkSync(held.at("index.lock"));
+							} catch {
+								// the rename proof already removed it
+							}
+							return {
+								code: 128,
+								stdout: "",
+								stderr: `cannot install the admin entry's index: ${(e as Error).message}`,
+							};
+						} finally {
+							closeSync(lockFd);
+						}
+						return null;
+					};
+		const writeHead =
+			held === null
+				? undefined
+				: (content: string): void => {
+						const tmp = "HEAD.ottr-recovery";
+						try {
+							unlinkSync(held.at(tmp));
+						} catch (e) {
+							if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+						}
+						const fd = openExclusive(held, tmp);
+						try {
+							writeAll(fd, Buffer.from(content, "utf8"));
+							renameProven(held, tmp, "HEAD", fd);
+						} catch (e) {
+							try {
+								unlinkSync(held.at(tmp));
+							} catch {
+								// the rename proof already removed it
+							}
+							throw e;
+						} finally {
+							closeSync(fd);
+						}
+					};
 		built = {
 			dir: stub,
 			objectsDir: path.join(common, "objects"),
-			indexFile: path.join(gitDir, "index"),
+			indexFile: runIndex,
 			pins,
-			run: (args) =>
-				git([...pins, ...args], worktreePath, undefined, undefined, {
-					GIT_DIR: stub,
-					GIT_WORK_TREE: worktreePath,
-					GIT_INDEX_FILE: path.join(gitDir, "index"),
-					GIT_OBJECT_DIRECTORY: path.join(common, "objects"),
-					// gitEnv now prohibits the lazy fetch for plain local calls (OTTR-1001); the
-					// stub's copied promisor remote and the pins below are the allowed path.
-					GIT_NO_LAZY_FETCH: "0",
-					// The lazy promisor fetch shells out to ssh (gitEnv stripped GIT_SSH_COMMAND),
-					// and ssh reads ~/.ssh/config from the passwd home (/root), which the shared
-					// home volume makes worker-writable: a planted ProxyCommand would run here.
-					// gitAuthEnv pins the same way (OTTR-264); GIT_ALLOW_PROTOCOL pins the fetch
-					// transport.
-					GIT_SSH_COMMAND: "ssh -F /dev/null -o BatchMode=yes",
-					GIT_ALLOW_PROTOCOL: "https:ssh",
-				}),
-			close: () => rmSync(stub, { recursive: true, force: true }),
+			run: async (args) => {
+				const r = await git(
+					[...pins, ...args],
+					worktreePath,
+					undefined,
+					undefined,
+					{
+						GIT_DIR: stub,
+						GIT_WORK_TREE: worktreePath,
+						GIT_INDEX_FILE: runIndex,
+						GIT_OBJECT_DIRECTORY: path.join(common, "objects"),
+						// gitEnv now prohibits the lazy fetch for plain local calls (OTTR-1001); the
+						// stub's copied promisor remote and the pins below are the allowed path.
+						GIT_NO_LAZY_FETCH: "0",
+						// The lazy promisor fetch shells out to ssh (gitEnv stripped GIT_SSH_COMMAND),
+						// and ssh reads ~/.ssh/config from the passwd home (/root), which the shared
+						// home volume makes worker-writable: a planted ProxyCommand would run here.
+						// gitAuthEnv pins the same way (OTTR-264); GIT_ALLOW_PROTOCOL pins the fetch
+						// transport.
+						GIT_SSH_COMMAND: "ssh -F /dev/null -o BatchMode=yes",
+						GIT_ALLOW_PROTOCOL: "https:ssh",
+					},
+				);
+				if (r.code === 0 && installIndex !== null) {
+					const fail = await installIndex();
+					if (fail !== null) return fail;
+				}
+				return r;
+			},
+			writeHead,
+			close: () => {
+				rmSync(stub, { recursive: true, force: true });
+				if (held !== null) held.close();
+			},
 		};
 		return built;
 	} finally {
 		// A stub that never became a GitStub dies here; a built one belongs to its caller.
-		if (built === null) rmSync(stub, { recursive: true, force: true });
+		if (built === null) {
+			rmSync(stub, { recursive: true, force: true });
+			if (held !== null) held.close();
+		}
 	}
 }
 
@@ -1878,16 +2056,19 @@ export async function checkoutFresh(
  * admin entry, info/attributes) runs as the board's git, and no reflog lands in the
  * admin entry's logs/HEAD (a turn-planted symlink there would take root's append). The
  * stub holds no refs, so `sha` must be a sha; the stub cannot move the real worktree
- * HEAD, so a successful checkout repoints it last (writeRepoHead, the rebaseTargetBranch
- * pattern). Writer: the checkout writes the admin entry's index, the repository's
- * objects and the admin entry's HEAD, so `anchor` derives them from the board's own
- * state and a turn-chosen git dir is refused before any write runs. The returned
- * GitResult is the failed trust check or checkout on failure, so the caller's error
- * text stays the caller's. */
+ * HEAD, so a successful checkout repoints it last. Writer: the checkout writes the
+ * admin entry's index, the repository's objects and the admin entry's HEAD, so `anchor`
+ * derives them from the board's own state and a turn-chosen git dir is refused before
+ * any write runs. The returned GitResult is the failed trust check or checkout on
+ * failure, so the caller's error text stays the caller's. `afterCheckout` is a test
+ * seam: it runs after the stub checkout succeeded and before the admin HEAD install,
+ * where a same-project process that wins the entry-swap race would land (OTTR-1603);
+ * production callers omit it. */
 export async function checkoutWorktreeDetached(
 	worktreePath: string,
 	sha: string,
 	anchor: GitAnchor,
+	afterCheckout?: () => void | Promise<void>,
 ): Promise<GitResult> {
 	const s = await openGitStub(worktreePath, false, anchor);
 	if (!("run" in s)) return s;
@@ -1899,7 +2080,10 @@ export async function checkoutWorktreeDetached(
 			sha,
 		]);
 		if (co.code !== 0) return co;
-		writeRepoHead(path.dirname(s.indexFile), `${sha}\n`);
+		if (afterCheckout !== undefined) await afterCheckout();
+		if (s.writeHead === undefined)
+			return anchorRefusal("the admin entry is not held for the HEAD write");
+		s.writeHead(`${sha}\n`);
 		return co;
 	} finally {
 		s.close();
