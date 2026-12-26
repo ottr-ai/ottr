@@ -26,11 +26,11 @@ Ottr is mainly built with Ottr itself.
 
 ## Install
 
-Requirements: Windows 10/11 or Linux, with [Bun](https://bun.sh) ≥ 1.4.2, git, and `omp` on `PATH`. [Requirements](docs/install.md#requirements) has the details.
+Requirements: Windows 10/11 or Linux, with [Bun](https://bun.sh) ≥ 1.4.4, git, and `omp` on `PATH`. The Docker Compose stack needs Docker Engine ≥ 28.0 and Docker Compose ≥ 2.20.0. Engine 28.0 gives the worker containers writable cgroups, and the CPU and process run limits stay off on an older engine. [Requirements](docs/install.md#requirements) has the details.
 
 [docs/install.md](docs/install.md) has every full variant: Windows PowerShell, the Alate provisioning block, the agent-db seed, and the Podman notes.
 
-omp 19.3.0 can encrypt host credentials through the OS vault. Containers cannot decrypt that host snapshot.
+omp 19.8.14 can encrypt host credentials through the OS vault. Containers cannot decrypt that host snapshot.
 For an encrypted source, use an [empty credential snapshot](docs/install.md#after-the-first-start) and sign in inside the stack.
 
 ### Docker Compose, latest release

@@ -2,8 +2,9 @@
 
 ## Requirements
 
-- Windows 10/11 or Linux, with [Bun](https://bun.sh) ≥ 1.4.2, git, and `omp` on `PATH`. (macOS is not supported yet.)
+- Windows 10/11 or Linux, with [Bun](https://bun.sh) ≥ 1.4.4, git, and `omp` on `PATH`. (macOS is not supported yet.)
 - Container deployments need [Docker Compose ≥ 2.20.0](https://docs.docker.com/reference/compose-file/services/#depends_on), including when it is the provider for `podman compose`. The optional Alate dependency uses `depends_on.required: false`, introduced in that version.
+- The worker run limits need Docker Engine ≥ 28.0: that engine added the worker option `security_opt: [writable-cgroups=true]`. On an older Docker engine, run cgroups stay off, and the board shows the limits-off finding ([docs/WORKERS.md, "Run limits"](WORKERS.md#run-limits)).
 - `gh` ([GitHub CLI](https://cli.github.com)) only for releases, when **Settings** holds no GitHub token.
 - omp must run its tools without approval prompts; a one-shot `omp -p` run cannot answer them.
 - Ottr seals the token and key fields of `.tasks/tracker.db` at rest with the SecretBox key (`OTTR_SECRET_KEY` env wins, `.tasks/secret.key` next to `tracker.db` is the fallback). The sealed fields are: GitHub token, API key, session secret, per-host git tokens, GitHub App key, Alate key, Hindsight API key, the secret env values, and the Web Push private key. The database snapshots hold the sealed values. Treat that file as a credential store, together with its key, and protect the backup dir the same way. [ADR-0011](adr/0011-sealed-token-fields-encrypted-volumes.md) also records: run the state volume, the backup dir, and the SSH key dir on an encrypted volume.
@@ -210,7 +211,7 @@ named volumes remain intact; do not use `down -v` to refresh an image.
 
 The `VACUUM INTO` line copies the host omp `agent.db` only when the snapshot does not exist yet. The server and the workers write to the snapshot, so the host db stays unchanged. Do not copy the host db over the snapshot again: sign the stack in under **Settings → Provider sign-in** ([docs/WORKERS.md](WORKERS.md#env-settings) tells why).
 
-omp 19.3.0 can encrypt credential rows with a key in the host OS vault.
+omp 19.8.14 can encrypt credential rows with a key in the host OS vault.
 `VACUUM INTO` copies those encrypted rows, but it does not copy the key.
 For an encrypted source, use a new path for `OTTR_AGENT_DB`.
 Create an empty SQLite database at that path before the seed command. That command then preserves the empty database.
