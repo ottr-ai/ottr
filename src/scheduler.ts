@@ -1236,13 +1236,38 @@ export interface CheckVerdict {
 	reason: string;
 }
 
-/** Parses the check run's final message into verdicts; null when the text holds no JSON array at
- * all (the run failed and retries). Malformed entries are skipped: they surface per finding as
- * "the check gave no verdict" instead of failing the whole run. */
+/** Parses the check run's final message into verdicts; null when the text holds neither a
+ * JSON array nor JSON Lines verdict objects (the run failed and retries). Both forms are
+ * read bracket-aware, so brackets inside a reason never cut the JSON short (CLIP-355:
+ * JSON Lines whose first reason held "[]" parsed as an empty array and every finding
+ * dropped). Malformed entries are skipped: they surface per finding as "the check gave
+ * no verdict" instead of failing the whole run. */
 export function parseCheckVerdicts(text: string): CheckVerdict[] | null {
-	const start = text.indexOf("[");
-	const end = text.lastIndexOf("]");
-	if (start === -1 || end <= start) return null;
+	return extractVerdictArray(text) ?? parseVerdictLines(text);
+}
+
+/** The verdict entry of one parsed JSON value, else null (the entry is skipped). */
+function toCheckVerdict(v: unknown): CheckVerdict | null {
+	if (typeof v !== "object" || v === null) return null;
+	const r = v as Record<string, unknown>;
+	if (
+		typeof r.id !== "number" ||
+		!Number.isInteger(r.id) ||
+		typeof r.keep !== "boolean" ||
+		typeof r.reason !== "string"
+	)
+		return null;
+	return { id: r.id, keep: r.keep, reason: r.reason.trim() };
+}
+
+/** Reads the first JSON array of the text: from the first `[` outside any string literal
+ * to its matching `]`. Null when there is none, it does not close, or it does not parse
+ * into an array. */
+function extractVerdictArray(text: string): CheckVerdict[] | null {
+	const start = firstTopLevel(text);
+	if (start === -1) return null;
+	const end = matchingBracket(text, start);
+	if (end === -1) return null;
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(text.slice(start, end + 1));
@@ -1250,25 +1275,72 @@ export function parseCheckVerdicts(text: string): CheckVerdict[] | null {
 		return null;
 	}
 	if (!Array.isArray(parsed)) return null;
+	return parsed
+		.map(toCheckVerdict)
+		.filter((v): v is CheckVerdict => v !== null);
+}
+
+/** Reads JSON Lines: every non-empty line must parse as JSON (one verdict object per
+ * line). One unparseable line means the text is not JSON Lines and the read fails. */
+function parseVerdictLines(text: string): CheckVerdict[] | null {
+	const lines = text
+		.split("\n")
+		.map((line) => line.trim())
+		.filter((line) => line !== "");
+	if (lines.length === 0) return null;
 	const out: CheckVerdict[] = [];
-	for (const v of parsed) {
-		if (typeof v !== "object" || v === null) continue;
-		const r = v as Record<string, unknown>;
-		if (
-			typeof r.id !== "number" ||
-			!Number.isInteger(r.id) ||
-			typeof r.keep !== "boolean" ||
-			typeof r.reason !== "string"
-		)
-			continue;
-		out.push({ id: r.id, keep: r.keep, reason: r.reason.trim() });
+	for (const line of lines) {
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(line);
+		} catch {
+			return null;
+		}
+		const v = toCheckVerdict(parsed);
+		if (v !== null) out.push(v);
 	}
 	return out;
 }
 
-/** Splits the selected findings into kept and dropped by the check's verdicts. A finding the
- * check gave no verdict for drops with an explicit reason; a drop without evidence keeps the
- * reason "no reason given" so the review card never shows a silent drop. Pure. */
+/** The index of the first `[` outside any JSON string literal, else -1. */
+function firstTopLevel(text: string): number {
+	let inString = false;
+	for (let i = 0; i < text.length; i++) {
+		const c = text[i]!;
+		if (inString) {
+			if (c === "\\")
+				i++; // the escape skips the next char, a quote included
+			else if (c === '"') inString = false;
+		} else if (c === '"') inString = true;
+		else if (c === "[") return i;
+	}
+	return -1;
+}
+
+/** The index of the `]` that closes the `[` at `start`, ignoring strings and nested
+ * arrays, else -1. */
+function matchingBracket(text: string, start: number): number {
+	let depth = 0;
+	let inString = false;
+	for (let i = start; i < text.length; i++) {
+		const c = text[i]!;
+		if (inString) {
+			if (c === "\\") i++;
+			else if (c === '"') inString = false;
+		} else if (c === '"') inString = true;
+		else if (c === "[") depth++;
+		else if (c === "]") {
+			depth--;
+			if (depth === 0) return i;
+		}
+	}
+	return -1;
+}
+
+/** Splits the selected findings into kept and dropped by the check's verdicts. A finding
+ * the check gave no verdict for stays kept — only an explicit `keep: false` drops, and a
+ * drop without evidence keeps the reason "no reason given" so the review card never shows
+ * a silent drop. Pure. */
 export function applyCheckVerdicts(
 	selected: readonly RecordedFinding[],
 	verdicts: readonly CheckVerdict[],
@@ -1283,20 +1355,29 @@ export function applyCheckVerdicts(
 	selected.forEach((finding, i) => {
 		const id = i + 1;
 		const v = byId.get(id);
-		if (v?.keep === true) kept.push({ id, finding });
+		// No verdict never drops (CLIP-355): the finding stays kept. The caller retries
+		// an incomplete set before this runs, so this is the fail-safe direction.
+		if (v === undefined || v.keep) kept.push({ id, finding });
 		else
 			dropped.push({
 				id,
 				finding,
-				reason:
-					v === undefined
-						? "the check gave no verdict"
-						: v.reason === ""
-							? "no reason given"
-							: v.reason,
+				reason: v.reason === "" ? "no reason given" : v.reason,
 			});
 	});
 	return { kept, dropped };
+}
+
+/** True when the verdicts name every selected finding id (1..count); duplicates and ids
+ * beyond the selection are ignored. A set that misses an id is not a valid result: the
+ * caller retries the check instead of keeping an unjudged finding (CLIP-355). Pure. */
+export function verdictsNameAllIds(
+	verdicts: readonly CheckVerdict[],
+	count: number,
+): boolean {
+	const named = new Set(verdicts.map((v) => v.id));
+	for (let id = 1; id <= count; id++) if (!named.has(id)) return false;
+	return true;
 }
 
 /** One parsed verdict of a work-card check: the blockers it raises, its non-blocking notes,

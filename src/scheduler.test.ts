@@ -19,6 +19,7 @@ import {
 	archReviewView,
 	blockerCitations,
 	blockingReview,
+	type CheckVerdict,
 	checkModelWarning,
 	checkRoleFor,
 	checkRoutingNote,
@@ -87,6 +88,7 @@ import {
 	validationOutcomes,
 	validVerdictEntries,
 	verdictOpenBlockers,
+	verdictsNameAllIds,
 	WORK_CHECK_ASK_CANCEL,
 	WORK_CHECK_ASK_LIMIT,
 	WORK_CHECK_ASK_MERGE,
@@ -2628,23 +2630,106 @@ describe("review check policy", () => {
 			).toEqual([{ id: 1, keep: true, reason: "" }]);
 		});
 
-		test("null without a JSON array, without valid JSON, or with a non-array", () => {
+		test("null without a JSON array, without valid JSON, or without JSON Lines", () => {
 			expect(parseCheckVerdicts("no json here")).toBeNull();
 			expect(parseCheckVerdicts("[not json]")).toBeNull();
-			expect(parseCheckVerdicts('{"id":1}')).toBeNull();
+			expect(parseCheckVerdicts("")).toBeNull();
+			// A single JSON object is a one-line JSON Lines document: malformed entries
+			// are skipped, so a bare non-verdict object reads as an empty set (the caller
+			// retries an empty set instead of dropping every finding).
+			expect(parseCheckVerdicts('{"id":1}')).toEqual([]);
+			expect(parseCheckVerdicts('{"id":1,"keep":true,"reason":" x "}')).toEqual(
+				[{ id: 1, keep: true, reason: "x" }],
+			);
+		});
+
+		test("JSON Lines with brackets inside a reason parses both verdicts (CLIP-355)", () => {
+			expect(
+				parseCheckVerdicts(
+					'{"id": 1, "keep": true, "reason": "Verified: list is empty []"}\n{"id": 2, "keep": true, "reason": "Verified"}',
+				),
+			).toEqual([
+				{ id: 1, keep: true, reason: "Verified: list is empty []" },
+				{ id: 2, keep: true, reason: "Verified" },
+			]);
+		});
+
+		test("brackets inside reasons and a trailing note do not cut the JSON short", () => {
+			// A "]" in the note behind the array sent the old last-"]" slice past the
+			// array's own close and the whole verdict set was lost to a retry.
+			expect(
+				parseCheckVerdicts(
+					'[{"id":1,"keep":true,"reason":"empty list []"},{"id":2,"keep":false,"reason":"see {docs} \\"here\\""}] — see note [2].',
+				),
+			).toEqual([
+				{ id: 1, keep: true, reason: "empty list []" },
+				{ id: 2, keep: false, reason: 'see {docs} "here"' },
+			]);
+		});
+
+		test("JSON Lines reads like the array form, blank lines included", () => {
+			expect(
+				parseCheckVerdicts(
+					'{"id":1,"keep":false,"reason":"dup of open card #9"}\n\n{"id":2,"keep":true,"reason":" ok "}\n',
+				),
+			).toEqual(
+				parseCheckVerdicts(
+					'[{"id":1,"keep":false,"reason":"dup of open card #9"},{"id":2,"keep":true,"reason":"ok"}]',
+				),
+			);
+		});
+
+		test("an empty array parses to an empty set; the caller judges completeness", () => {
+			expect(parseCheckVerdicts("[]")).toEqual([]);
+			expect(parseCheckVerdicts("[ ]\n")).toEqual([]);
+		});
+
+		test("property: the array form and the JSON Lines form read the same verdicts", () => {
+			const tricky = fc.constantFrom(
+				"[]",
+				"{}",
+				'"q"',
+				"a b",
+				"[x]",
+				"] {",
+				"\\\\",
+				"tab\\tend",
+				"new\nline",
+			);
+			const verdictArb = fc.record({
+				id: fc.integer({ min: 1, max: 12 }),
+				keep: fc.boolean(),
+				reason: fc
+					.array(tricky, { minLength: 0, maxLength: 6 })
+					.map((parts) => parts.join(" ")),
+			});
+			fc.assert(
+				fc.property(
+					fc.array(verdictArb, { minLength: 1, maxLength: 12 }),
+					(entries) => {
+						const arrayForm = parseCheckVerdicts(JSON.stringify(entries));
+						const linesForm = parseCheckVerdicts(
+							entries.map((e) => JSON.stringify(e)).join("\n"),
+						);
+						expect(linesForm).toEqual(arrayForm);
+					},
+				),
+			);
 		});
 	});
 
 	describe("applyCheckVerdicts", () => {
-		test("splits kept and dropped by id, 1-based on the selection", () => {
+		test("keeps unnamed findings and splits the rest by id, 1-based on the selection", () => {
 			const selected = [f("a"), f("b"), f("c")];
 			const { kept, dropped } = applyCheckVerdicts(selected, [
 				{ id: 2, keep: false, reason: "duplicate of open card #9" },
 				{ id: 3, keep: true, reason: "" },
 			]);
-			expect(kept).toEqual([{ id: 3, finding: selected[2]! }]);
+			expect(kept).toEqual([
+				{ id: 1, finding: selected[0]! },
+				{ id: 3, finding: selected[2]! },
+			]);
 			expect(dropped).toEqual([
-				{ id: 1, finding: selected[0]!, reason: "the check gave no verdict" },
 				{
 					id: 2,
 					finding: selected[1]!,
@@ -2673,6 +2758,22 @@ describe("review check policy", () => {
 				{ id: 1, finding: selected[0]!, reason: "no reason given" },
 			]);
 			expect(kept).toEqual([{ id: 2, finding: selected[1]! }]);
+		});
+	});
+
+	describe("verdictsNameAllIds", () => {
+		test("demands every selected id; duplicates and extra ids do not help or hurt", () => {
+			const v = (id: number): CheckVerdict => ({
+				id,
+				keep: true,
+				reason: "",
+			});
+			expect(verdictsNameAllIds([v(1), v(2)], 2)).toBe(true);
+			expect(verdictsNameAllIds([v(1)], 2)).toBe(false);
+			expect(verdictsNameAllIds([], 2)).toBe(false);
+			expect(verdictsNameAllIds([], 0)).toBe(true);
+			expect(verdictsNameAllIds([v(1), v(1), v(3)], 2)).toBe(false);
+			expect(verdictsNameAllIds([v(1), v(2), v(7)], 2)).toBe(true);
 		});
 	});
 });

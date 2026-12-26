@@ -5478,6 +5478,41 @@ describe("turn release cards", () => {
 		return task;
 	}
 
+	type StartOpts = Parameters<TurnOps["startRun"]>[0];
+	type CheckStep =
+		| RunResult
+		| ((o: StartOpts) => RunResult | Promise<RunResult>);
+	/** The release turn's run records `findings`; every later run whose prompt carries the
+	 * check's "Findings:" input is served from `checks` in order. */
+	function releaseRuns(
+		record: Recorded,
+		findings: { prompt: string; rank: number | null }[],
+		checks: CheckStep[],
+	) {
+		return async (o: StartOpts) => {
+			record.runs.push(o);
+			await o.onSession?.("sess-1");
+			let result: RunResult;
+			if (o.prompt.includes("Findings:\n")) {
+				const step = checks.shift() ?? runResult({ finalText: "[]" });
+				result = typeof step === "function" ? await step(o) : step;
+			} else
+				result = runResult({
+					outcome: {
+						status: "integrated",
+						summary: "approved",
+					} satisfies Outcome,
+					recorded: findings.map((f) => ({
+						prompt: f.prompt,
+						model: null,
+						rank: f.rank,
+						security: null,
+					})),
+				});
+			return { pid: 4242, done: Promise.resolve(result), kill: async () => {} };
+		};
+	}
+
 	test("a release card's turn pins its session name", async () => {
 		const { store, record, loop } = await setup();
 		const task = await releaseTask(store);
@@ -5620,6 +5655,90 @@ describe("turn release cards", () => {
 		);
 		expect(record.publishRelease).toHaveLength(0);
 		expect(record.removeWorktree).toHaveLength(0);
+	});
+
+	test("a held release whose check gives no complete verdict never publishes", async () => {
+		const record = baseRecord();
+		const { store, projects, loop } = await setupWith(record, {
+			isIntegrated: async () => true,
+			holdFollowUps: true,
+			startRun: releaseRuns(
+				record,
+				[
+					{ prompt: "Bug A", rank: 1 },
+					{ prompt: "Bug B", rank: 2 },
+				],
+				[
+					runResult({
+						finalText: '[{"id":1,"keep":true,"reason":"ok"}]',
+					}),
+					runResult({
+						finalText: '[{"id":1,"keep":true,"reason":"ok"}]',
+					}),
+					runResult({
+						finalText: '[{"id":1,"keep":true,"reason":"ok"}]',
+					}),
+				],
+			),
+			publishRelease: publishingRelease(record),
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const task = await releaseTask(store);
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs).toHaveLength(4);
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain(
+			"failed 3 times: the check verdict was not valid JSON",
+		);
+		expect(
+			(await store.listTasks()).filter((t) => t.followUpOf === task.id),
+		).toEqual([]);
+		expect(record.publishRelease).toHaveLength(0);
+		expect(after.findingsCheckedAt).toBeNull();
+	});
+
+	test("the CLIP-355 JSON Lines keeps the release held across a second settle", async () => {
+		const record = baseRecord();
+		const { store, projects, loop } = await setupWith(record, {
+			isIntegrated: async () => true,
+			holdFollowUps: true,
+			startRun: releaseRuns(
+				record,
+				[
+					{ prompt: "Bug A", rank: 1 },
+					{ prompt: "Bug B", rank: 2 },
+				],
+				[
+					runResult({
+						finalText:
+							'{"id": 1, "keep": true, "reason": "Verified: list is empty []"}\n{"id": 2, "keep": true, "reason": "Verified"}',
+					}),
+				],
+			),
+			publishRelease: publishingRelease(record),
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const task = await releaseTask(store);
+		await loop.runTurn(store.name, task.id);
+		const kids = (await store.listTasks()).filter(
+			(t) => t.followUpOf === task.id,
+		);
+		expect(kids.map((k) => k.prompt).sort()).toEqual(["Bug A", "Bug B"]);
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("idle");
+		expect(after.needsReason).toBe(
+			"waiting for the review's findings to be implemented",
+		);
+		expect(after.findingsCheckedAt).not.toBeNull();
+		expect(record.publishRelease).toHaveLength(0);
+		// The next settle (the operator's reply) re-runs the gate: the open finding cards
+		// still hold the release, the publish never fires.
+		await store.updateTask(task.id, { state: "queued" });
+		await loop.runTurn(store.name, task.id);
+		expect(record.publishRelease).toHaveLength(0);
+		expect((await store.getTask(task.id))!.stage).toBe("merging");
 	});
 
 	test("an approved release publishes with the commits since the last review", async () => {
@@ -31183,11 +31302,113 @@ describe("turn survivor round 5 — post-finish branch", () => {
 		);
 		expect(after.details).not.toContain("L".repeat(121));
 		const log = await logText(store, review.id);
-		expect(log).toContain("below the cap of 10, not filed: Bug 11");
-		expect(log).toContain(`below the cap of 10, not filed: ${cut}\n`);
+		expect(log).toContain("- rank 11 not judged (cap): Bug 11");
+		expect(log).toContain(`- rank 12 not judged (cap): ${cut}\n`);
+		expect(after.details).toContain(
+			"- 2 findings above the cap of 10, not judged (cap):",
+		);
 		expect(log).toContain(
 			"review findings: 12 recorded, 10 filed, 2 not filed, check off",
 		);
+	});
+
+	test("a JSON Lines verdict files by id like the array form", async () => {
+		const record = baseRecord();
+		record.recorded = [finding("Bug A", 1), finding("Bug B", 2)];
+		const { store, loop } = await reviewSetup(record, {}, [
+			runResult({
+				finalText:
+					'{"id": 1, "keep": true, "reason": "Verified: list is empty []"}\n{"id": 2, "keep": false, "reason": "dup of open card #9"}',
+			}),
+		]);
+		const review = await reviewCard(store);
+		await loop.runTurn(store.name, review.id);
+		expect(record.runs).toHaveLength(2);
+		expect((await kidsOf(store, review.id)).map((k) => k.prompt)).toEqual([
+			"Bug A",
+		]);
+		const after = (await store.getTask(review.id))!;
+		expect(after.details).toContain("- dropped: Bug B — dup of open card #9");
+		expect(after.findingsCheckedAt).not.toBeNull();
+	});
+
+	test("a verdict set that misses a selected id is invalid: retry, then park", async () => {
+		const record = baseRecord();
+		record.recorded = [finding("Bug A", 1), finding("Bug B", 2)];
+		const missing = runResult({
+			finalText: '[{"id":1,"keep":true,"reason":"ok"}]',
+		});
+		const { store, loop } = await reviewSetup(record, {}, [
+			missing,
+			missing,
+			missing,
+		]);
+		const review = await reviewCard(store);
+		await loop.runTurn(store.name, review.id);
+		expect(record.runs).toHaveLength(4);
+		expect(await kidsOf(store, review.id)).toEqual([]);
+		const after = (await store.getTask(review.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain(
+			"failed 3 times: the check verdict was not valid JSON",
+		);
+		expect(after.findingsCheckedAt).toBeNull();
+		expect(after.details ?? "").not.toContain("## Findings");
+		const log = await logText(store, review.id);
+		for (const n of [1, 2, 3])
+			expect(log).toContain(
+				`attempt ${n} failed: the check verdict was not valid JSON`,
+			);
+	});
+
+	test("an empty verdict set is not a silent drop-all: it retries and parks", async () => {
+		const record = baseRecord();
+		record.recorded = [finding("Bug A", 1), finding("Bug B", 2)];
+		const empty = runResult({ finalText: "[]" });
+		const { store, loop } = await reviewSetup(record, {}, [
+			empty,
+			empty,
+			empty,
+		]);
+		const review = await reviewCard(store);
+		await loop.runTurn(store.name, review.id);
+		expect(record.runs).toHaveLength(4);
+		expect(await kidsOf(store, review.id)).toEqual([]);
+		const after = (await store.getTask(review.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain(
+			"failed 3 times: the check verdict was not valid JSON",
+		);
+		expect(after.findingsCheckedAt).toBeNull();
+	});
+
+	test("the check-on branch logs below-cap findings as not judged (cap) with their rank", async () => {
+		const record = baseRecord();
+		record.recorded = [
+			...Array.from({ length: 10 }, (_, i) => finding(`Bug ${i + 1}`, i + 1)),
+			finding("Bug 11", 11),
+			finding("Unranked bug", null),
+		];
+		const { store, loop } = await reviewSetup(record, {}, [
+			verdicts(
+				...(Array.from({ length: 10 }, (_, i) => [i + 1, true, ""]) as [
+					number,
+					boolean,
+					string,
+				][]),
+			),
+		]);
+		const review = await reviewCard(store);
+		await loop.runTurn(store.name, review.id);
+		expect(await kidsOf(store, review.id)).toHaveLength(10);
+		const log = await logText(store, review.id);
+		expect(log).toContain("- rank 11 not judged (cap): Bug 11");
+		expect(log).toContain("- rank unranked not judged (cap): Unranked bug");
+		const after = (await store.getTask(review.id))!;
+		expect(after.details).toContain(
+			"- 2 findings above the cap of 10, not judged (cap):",
+		);
+		expect(after.summary).toContain("12 recorded, 10 filed, 2 not filed");
 	});
 
 	test("a check that drops every finding: reasons, counts and the check time land in log and card", async () => {
@@ -38722,7 +38943,12 @@ describe("stored review findings", () => {
 				if (o.maxTime) {
 					// The second-model check over the stored set.
 					checkRuns.push(o);
-					done = Promise.resolve(runResult({ finalText: "[]" }));
+					// A complete set that drops the one confirmed finding: the check runs once.
+					done = Promise.resolve(
+						runResult({
+							finalText: '[{"id":1,"keep":false,"reason":"stale"}]',
+						}),
+					);
 				} else {
 					record.runs.push(o);
 					await o.onSession?.("sess");

@@ -272,6 +272,7 @@ import {
 	validationOutcomes,
 	validVerdictEntries,
 	verdictOpenBlockers,
+	verdictsNameAllIds,
 	withDepWriteLock,
 	workCheckAccountingError,
 	workCheckBlockerCounts,
@@ -15187,12 +15188,13 @@ Do not push: the server pushes with its stored credentials.`;
 			checkModel = attempt.checkModel;
 			checkWarn = attempt.checkWarn;
 			await settleReviewCheckFailure(st, attempt);
-		} else {
-			for (const f of belowCap)
-				await st.log(
-					`- finding below the cap of 10, not filed: ${findingHead(f)}`,
-				);
 		}
+		// Above the cap the check never judged them (OTTR-1600, CLIP-355): name each one
+		// with its rank and first line; the card write below shows the count.
+		for (const f of belowCap)
+			await st.log(
+				`- rank ${f.rank ?? "unranked"} not judged (cap): ${findingHead(f)}`,
+			);
 		await fileKeptFindings(st, {
 			kept,
 			dropped,
@@ -15438,7 +15440,9 @@ Do not push: the server pushes with its stored credentials.`;
 		const err = checkRunError(result);
 		if (err === null) {
 			const verdicts = parseCheckVerdicts(result.finalText);
-			if (verdicts === null)
+			// An incomplete set is no valid result either (CLIP-355): a set that skips a
+			// selected id must retry like invalid JSON, never drop the unnamed finding.
+			if (verdicts === null || !verdictsNameAllIds(verdicts, selected.length))
 				return {
 					split: null,
 					failed: INVALID_CHECK_VERDICT,
@@ -15880,8 +15884,16 @@ Do not push: the server pushes with its stored credentials.`;
 			checkMs: number;
 			checkModel: string | null;
 			checkWarn: "same model" | "same vendor" | null;
+			belowCap: RecordedFinding[];
 		},
 	): Promise<void> {
+		// The cap left these unjudged: the count leads the card's unfiled list.
+		const capCount =
+			args.belowCap.length > 0
+				? [
+						`- ${args.belowCap.length} finding${args.belowCap.length === 1 ? "" : "s"} above the cap of 10, not judged (cap):`,
+					]
+				: [];
 		await st.store.updateTask(st.id, {
 			// The review settled past any limit: the probe count clears.
 			holdAttempts: 0,
@@ -15890,7 +15902,7 @@ Do not push: the server pushes with its stored credentials.`;
 				filed.length > 0
 					? filed.map((cid) => `- filed as card #${cid}`).join("\n")
 					: "- none filed"
-			}\n${notFiled.join("\n")}`,
+			}\n${[...capCount, ...notFiled].join("\n")}`,
 		});
 	}
 
