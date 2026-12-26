@@ -21,7 +21,7 @@
     "ws": "^8.23.0"
   },
   "dependencies": {
-    "mermaid": "12.4.1",
+    "mermaid": "13.0.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "web-push": "4.0.0"
