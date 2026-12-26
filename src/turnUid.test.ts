@@ -20,6 +20,7 @@ import {
 	type Stats,
 	statSync,
 	symlinkSync,
+	truncateSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
@@ -48,6 +49,7 @@ import {
 	isolationEnabled,
 	layoutOwnerDrift,
 	layoutRole,
+	MAIN_LINK_REPLACE_CAP,
 	MAIN_PROTECTED_MARKER,
 	newLayerToken,
 	openPinned,
@@ -2891,34 +2893,100 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 		},
 	);
 
-	rootTest("the layout walk skips a multi-linked file in a turn part", () => {
+	rootTest("a wrong-owner multi-linked file in a turn part is replaced", () => {
 		const f = layoutFixture("hardlink-turnpart");
-		prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-turnpart");
-		// A shared inode at uid 0 inside a turn part: the walk must not
-		// chown it (the chown would flip every name of the inode), while a
-		// single-linked file in the same turn part still opens to the uid.
+		// Before the first run: the turn-part file has the wrong owner and a
+		// second name. The walk replaces it with a fresh turn-owned copy
+		// instead of chowning the shared inode; the other name keeps its
+		// inode, owner and content.
 		const exclude = join(f.main, ".git", "info", "exclude");
 		const twin = join(f.main, ".git", "info", "exclude-twin");
 		const control = join(f.main, ".git", "objects", "control-file");
+		writeFileSync(exclude, "excluderules\n");
 		linkSync(exclude, twin);
 		writeFileSync(control, "x\n");
-		prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-turnpart");
-		expect(statSync(exclude).uid).toBe(0);
-		expect(statSync(twin).uid).toBe(0);
-		expect(statSync(control).uid).toBe(f.ids.uid);
+		const shared = statSync(exclude).ino;
 
-		// The drift names the skipped pair; the repair replaces each with a
-		// fresh turn-owned copy and the drift clears.
-		const drift = layoutOwnerDrift(f.main, f.ids);
-		expect(drift.map((d) => d.path)).toContain(exclude);
-		expect(drift.map((d) => d.path)).toContain(twin);
-		expect(fixLayoutOwners(f.main, f.ids)).toBe(2);
-		expect(statSync(exclude).uid).toBe(f.ids.uid);
-		expect(statSync(twin).uid).toBe(f.ids.uid);
-		expect(statSync(exclude).nlink).toBe(1);
+		prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-turnpart");
+		const st = statSync(exclude);
+		expect(st.uid).toBe(f.ids.uid);
+		expect(st.nlink).toBe(1);
+		expect(st.ino).not.toBe(shared);
+		expect(readFileSync(exclude, "utf8")).toBe("excluderules\n");
+		// The other name keeps the old inode at its own role's owner.
+		expect(statSync(twin).ino).toBe(shared);
+		expect(statSync(twin).uid).toBe(0);
 		expect(statSync(twin).nlink).toBe(1);
-		expect(statSync(exclude).ino).not.toBe(statSync(twin).ino);
+		expect(readFileSync(twin, "utf8")).toBe("excluderules\n");
+		// A single-linked file in the same turn part still opens to the uid.
+		expect(statSync(control).uid).toBe(f.ids.uid);
 		expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+	});
+
+	rootTest("a local clone's hard-linked objects open to the turn uid", () => {
+		const ws = freshDir("hardlink-clone", true);
+		const origin = join(ws, "origin");
+		mkdirSync(origin);
+		fixtureGit(origin, "init", "-b", "main");
+		writeFileSync(join(origin, "f.txt"), "clone\n");
+		fixtureGit(origin, "add", "f.txt");
+		fixtureGit(origin, "commit", "-m", "init");
+		const main = join(ws, "cl-proj");
+		const ids = projectTurnUid("cl-proj");
+		fixtureGit(ws, "clone", "-q", origin, main);
+		// A local clone hard-links the objects: the layout hands them to the
+		// turn uid without chowning the shared inodes in place.
+		const fan = readdirSync(join(main, ".git", "objects")).find((e) =>
+			/^[0-9a-f]{2}$/.test(e),
+		);
+		if (fan === undefined) throw new Error("fixture: no loose objects");
+		const name = readdirSync(join(main, ".git", "objects", fan))[0];
+		if (name === undefined) throw new Error("fixture: empty object fan");
+		const obj = join(main, ".git", "objects", fan, name);
+		const srcObj = join(origin, ".git", "objects", fan, name);
+		expect(statSync(obj).nlink).toBe(2);
+		const shared = statSync(obj).ino;
+
+		protectMainCheckout(main, ids);
+		const st = statSync(obj);
+		expect(st.uid).toBe(ids.uid);
+		expect(st.nlink).toBe(1);
+		expect(st.ino).not.toBe(shared);
+		// The origin keeps its side of the link: inode, owner and bytes.
+		expect(statSync(srcObj).ino).toBe(shared);
+		expect(statSync(srcObj).uid).toBe(0);
+		expect(statSync(srcObj).nlink).toBe(1);
+		expect(readFileSync(obj)).toEqual(readFileSync(srcObj));
+		// The clone's git still reads its objects, and no drift remains.
+		expect(fixtureGit(main, "rev-parse", "HEAD")).toBe(
+			fixtureGit(origin, "rev-parse", "HEAD"),
+		);
+		expect(layoutOwnerDrift(main, ids)).toEqual([]);
+	});
+
+	rootTest("a main file above the replacement cap fails the run", () => {
+		const f = layoutFixture("hardlink-cap");
+		const agents = join(f.main, "AGENTS.md");
+		const link = join(f.main, ".git", "objects", "keep");
+		writeFileSync(agents, "v1\n");
+		linkSync(agents, link);
+		// The flipped shared inode a turn could leave: wrong owner, two
+		// names, and a size the replacement refuses to copy.
+		chownSync(agents, f.ids.uid, f.ids.gid);
+		truncateSync(agents, MAIN_LINK_REPLACE_CAP + 1);
+		const before = statSync(agents);
+		expect(before.size).toBe(MAIN_LINK_REPLACE_CAP + 1);
+
+		expect(() =>
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-cap"),
+		).toThrow(/replacement cap/);
+		// The refusal happened before any copy: the inode, owner and the
+		// link are exactly as the turn left them.
+		const after = statSync(agents);
+		expect(after.ino).toBe(before.ino);
+		expect(after.uid).toBe(f.ids.uid);
+		expect(after.nlink).toBe(2);
+		expect(statSync(link).ino).toBe(before.ino);
 	});
 
 	/** A repo with ott/c1 at .worktrees/c1, a tag `t`, a branch `other` one

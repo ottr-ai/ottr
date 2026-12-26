@@ -19,6 +19,7 @@ import {
 	readdirSync,
 	readFileSync,
 	readlinkSync,
+	readSync,
 	realpathSync,
 	renameSync,
 	rmdirSync,
@@ -586,13 +587,16 @@ export function chownTreeFd(
 					lchownSync(child, ids.uid, ids.gid);
 					continue;
 				}
-				// A multi-linked regular file keeps its owner: the chown would flip
-				// the inode's every name, and the turn can link a main file it owns
-				// (an interview's AGENTS.md) into its git parts, so the chown would
-				// hand the main file back to the turn uid. The name keeps its owner
-				// until the main-tree walk replaces the file (replaceLinkedEntry) or
-				// the owner repair does.
+				// A shared inode is never chowned in place: the chown would flip its
+				// every name, and the turn can link a main file it owns (an
+				// interview's AGENTS.md) into its git parts, so the chown would hand
+				// the main file back to the turn uid. A file with the wrong owner is
+				// replaced with a fresh copy (git hard-links the objects of a local
+				// clone, so this replacement is their normal hand-over); a file that
+				// already has the owner stays as it is.
 				if (st.isFile() && st.nlink > 1) {
+					if (st.uid !== ids.uid)
+						replaceLinkedEntry(viaDir, entry, fd, st, ids.uid, ids);
 					closeSync(fd);
 					continue;
 				}
@@ -1370,14 +1374,21 @@ function isGitLock(rel: string): boolean {
 	return rel.startsWith(".git/") && rel.endsWith(".lock");
 }
 
+/** The largest working-tree file the run's linked-file replacement copies:
+ * above it the run fails instead of copying, because a turn can plant a huge
+ * sparse file at its opened main file. Turn parts (git's hard-linked packs)
+ * stream without a cap. */
+export const MAIN_LINK_REPLACE_CAP = 1024 * 1024;
+
 /** Replace a multi-linked regular file with a fresh single-linked copy in the
- * same pinned dir: the content moves to a new inode owned by `wantUid` and the
- * old inode stays with its other names. The temp file is created and renamed
- * through the pinned parent's magic link, so no path lookup can be redirected.
- * The mode survives, with the server strip (`0o1755`) when the copy goes to
- * root. A turn can neither reach nor rename the temp in a dir it cannot write;
- * in a turn part the temp and the target are both the turn's already, so a
- * mid-repair swap changes no privilege. */
+ * same pinned dir: the content streams to a new inode owned by `wantUid` and
+ * the old inode stays with its other names. The temp file is created and
+ * renamed through the pinned parent's magic link, so no path lookup can be
+ * redirected. The mode survives, with the server strip (`0o1755`) when the
+ * copy goes to root. The copy streams between the pinned fds: a linked pack
+ * can be gigabytes. A turn can neither reach nor rename the temp in a dir it
+ * cannot write; in a turn part the temp and the target are both the turn's
+ * already, so a mid-repair swap changes no privilege. */
 function replaceLinkedEntry(
 	viaDir: string,
 	entry: string,
@@ -1386,46 +1397,60 @@ function replaceLinkedEntry(
 	wantUid: number,
 	ids: TurnIdentity,
 ): void {
-	const content = readFileSync(`/proc/self/fd/${fd}`);
 	const mode = wantUid === 0 ? st.mode & 0o1755 : st.mode & 0o7777;
+	const src = openSync(`/proc/self/fd/${fd}`, fsConstants.O_RDONLY);
 	let temp: string | null = null;
 	let wfd = -1;
-	for (let n = 0; n <= 100 && temp === null; n++) {
-		const name = `${viaDir}/.ott-repl-${process.pid}-${n}`;
-		try {
-			wfd = openSync(
-				name,
-				fsConstants.O_WRONLY |
-					fsConstants.O_CREAT |
-					fsConstants.O_EXCL |
-					oNoFollow,
-				mode,
-			);
-			temp = name;
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-		}
-	}
-	if (temp === null || wfd < 0)
-		throw new Error(`turn-uid: no free temp name for ${entry}; refusing`);
 	try {
-		let off = 0;
-		while (off < content.length) off += writeSync(wfd, content, off);
+		for (let n = 0; n <= 100 && temp === null; n++) {
+			const name = `${viaDir}/.ott-repl-${process.pid}-${n}`;
+			try {
+				wfd = openSync(
+					name,
+					fsConstants.O_WRONLY |
+						fsConstants.O_CREAT |
+						fsConstants.O_EXCL |
+						oNoFollow,
+					mode,
+				);
+				temp = name;
+			} catch (err) {
+				if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+			}
+		}
+		if (temp === null || wfd < 0)
+			throw new Error(`turn-uid: no free temp name for ${entry}; refusing`);
+		const chunk = Buffer.allocUnsafe(256 * 1024);
+		for (;;) {
+			const read = readSync(src, chunk, 0, chunk.length, null);
+			if (read === 0) break;
+			let off = 0;
+			while (off < read) off += writeSync(wfd, chunk, off, read - off);
+		}
 		fchmodSync(wfd, mode);
 		fchownSync(wfd, wantUid, ids.gid);
-	} finally {
 		closeSync(wfd);
-	}
-	try {
+		wfd = -1;
 		renameSync(temp, `${viaDir}/${entry}`);
 	} catch (err) {
-		// The temp is ours; clean it up and name the real failure.
-		try {
-			unlinkSync(temp);
-		} catch {
-			// cleanup only
+		if (wfd >= 0) {
+			try {
+				closeSync(wfd);
+			} catch {
+				// the close error must not mask the real failure
+			}
+		}
+		if (temp !== null) {
+			// The temp is ours; clean it up and name the real failure.
+			try {
+				unlinkSync(temp);
+			} catch {
+				// cleanup only
+			}
 		}
 		throw err;
+	} finally {
+		closeSync(src);
 	}
 }
 
@@ -1460,9 +1485,14 @@ function layoutEntry(
 		}
 		const via = `/proc/self/fd/${fd}`;
 		if (role === "turn") {
-			// A multi-linked regular file keeps its owner (the shared-inode flip,
-			// see chownTreeFd); the main-tree walk's replacement breaks the link.
-			if (!st.isFile() || st.nlink === 1) chownSync(via, ids.uid, ids.gid);
+			// A shared inode is never chowned in place (see chownTreeFd): the
+			// wrong-owner one is replaced, the right-owner one stays as it is.
+			if (st.isFile() && st.nlink > 1) {
+				if (st.uid !== ids.uid)
+					replaceLinkedEntry(viaDir, entry, fd, st, ids.uid, ids);
+			} else {
+				chownSync(via, ids.uid, ids.gid);
+			}
 			if (st.isDirectory()) chownTreeFd(fd, ids);
 			return null;
 		}
@@ -1473,12 +1503,20 @@ function layoutEntry(
 				);
 			closeDirFd(fd, role, ids);
 		} else {
-			// The main working tree returns to root: a multi-linked regular file
-			// gets a fresh root-owned copy instead of a chown, so no turn-uid
-			// inode stays under a root-owned name and the turn's link, if any,
-			// stops naming this file.
+			// The main working tree returns to root: a multi-linked file with the
+			// wrong owner (an interview link the turn made) is replaced with a
+			// fresh root-owned copy, so the turn's link stops naming it; above
+			// the cap the run fails before any byte moves (a turn can plant a
+			// huge sparse file). A multi-linked file that is already root's stays
+			// as it is, and openMainFiles refuses it at the hand-over.
 			if (st.isFile() && st.nlink > 1) {
-				replaceLinkedEntry(viaDir, entry, fd, st, 0, ids);
+				if (st.uid !== 0) {
+					if (st.size > MAIN_LINK_REPLACE_CAP)
+						throw new Error(
+							`turn-uid: refusing main file ${rel}: ${st.size} bytes is above the ${MAIN_LINK_REPLACE_CAP}-byte replacement cap`,
+						);
+					replaceLinkedEntry(viaDir, entry, fd, st, 0, ids);
+				}
 				return null;
 			}
 			chownSync(via, 0, ids.gid);

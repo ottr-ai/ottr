@@ -155,13 +155,19 @@ field). Only the interview sets it, to `AGENTS.md`:
   the run too, so a name that shares an inode never opens to the turn.
 
 Hard links: while the turn owns the file it can link it into a turn part below `.git` (for
-example `.git/objects/keep`). The layout walk and the owner repair never chown a regular
-file with `nlink` 2 or more: the chown would flip the inode's every name and hand the main
-file back to the turn uid on later runs. When the working-tree walk returns a multi-linked
-file to root, it replaces the file with a fresh root-owned copy (a temp file plus a
-rename), so the turn's link stops naming it. The owner repair replaces a drifted
-multi-linked file the same way, which keeps the repair from oscillating between the two
-names.
+example `.git/objects/keep`). No path chowns a regular file with `nlink` 2 or more in
+place: the chown would flip the inode's every name and hand the main file back to the turn
+uid on later runs. The one rule everywhere: a multi-linked regular file with the wrong
+owner is replaced with a fresh copy that has the right owner (the turn uid in a turn part,
+root in the working tree), and a file that already has the right owner stays as it is. The
+copy streams between pinned fds.
+
+The run's working-tree walk refuses a working-tree file above the 1 MiB replacement cap
+before any byte moves, because a turn can plant a huge sparse file. The owner repair
+streams it instead, so it can heal the plant. Git hard-links the objects of a local clone,
+so this replacement is also their normal hand-over. The owner repair replaces a drifted
+multi-linked file with the same rule, which keeps the repair from oscillating between the
+two names.
 
 A run with `mainFiles` removes the marker, so the next worktree run walks the working tree
 back to uid 0. No run gives the turn uid other main files or `refs/heads/<target>`.
