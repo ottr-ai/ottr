@@ -312,7 +312,12 @@ Every write the wiring makes under a turn home is symlink-refusing
 (`O_NOFOLLOW` on the final component, and every parent component validated as
 a real directory), so a planted link can never point the root daemon's write
 or delete at another path. A foreign file occupying a managed name — including
-our filename without our marker — is never rewritten or deleted.
+our filename without our marker — is never rewritten or deleted. The
+ownership handover to the turn uid runs on the held file descriptor
+(`fchown`), never on the path, so a link swapped in after the write cannot
+redirect a chown outside the home. Opens carry `O_NONBLOCK` and a
+regular-file check, so a planted FIFO fails the wiring instead of blocking
+the daemon.
 
 ### Probe, wiring, fallback
 

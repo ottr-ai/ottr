@@ -1,4 +1,6 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, mock, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import * as nodeFs from "node:fs";
 import {
 	existsSync,
 	lstatSync,
@@ -8,11 +10,13 @@ import {
 	readFileSync,
 	rmSync,
 	symlinkSync,
+	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { type AddressInfo, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import type * as mirrorModule from "./mirror.ts";
 import {
 	applyMirrorWiring,
 	defaultProbe,
@@ -128,6 +132,22 @@ const STALE_PIN = `${HOSTS_BEGIN}\n10.53.0.9 ${MIRROR_NPM_HOSTNAME}\n${HOSTS_END
 const FRESH_PIN_LINE = `127.0.0.1 ${MIRROR_NPM_HOSTNAME}`;
 const GRADLE_SCRIPT = join(".gradle", "init.d", "zz-ottr-mirror.gradle");
 const MANAGED_MARKER = "ottr-mirror managed file";
+
+/** Snapshot of the real node:fs namespace; the mock restore rule (OTTR-1399)
+ *  needs it, and the wrappers below must call the real chowns. */
+const realFs = { ...nodeFs };
+
+/** A FIFO the turn uid can plant in its own home (OTTR-1607 hung on one). */
+function mkfifo(path: string): void {
+	const r = spawnSync("mkfifo", [path]);
+	if (r.status !== 0) throw new Error(`mkfifo failed: ${r.stderr.toString()}`);
+}
+
+const fifoTest =
+	process.platform === "linux" &&
+	spawnSync("sh", ["-c", "command -v mkfifo"]).status === 0
+		? test
+		: test.skip;
 
 describe("defaultProbe", () => {
 	test("resolves the address of a live listener", async () => {
@@ -792,5 +812,157 @@ describe("host pin byte handling", () => {
 		expect(wired).toEqual([]);
 		expect(readFileSync(hostsPath, "utf8")).toBe(FOREIGN_HOSTS);
 		expect(readFileSync(bundle, "utf8")).toBe("EXISTING SYSTEM ROOT\n");
+	});
+});
+
+describe("planted FIFO hardening", () => {
+	fifoTest(
+		"a FIFO at the gradle init script cannot block the wiring",
+		async () => {
+			const home = freshDir("fifo-gradle-home");
+			mkdirSync(join(home, ".gradle", "init.d"), { recursive: true });
+			mkfifo(join(home, GRADLE_SCRIPT));
+			const npmPort = await releasedPort();
+			const mavenPort = await listenOnEphemeralPort();
+
+			const started = Date.now();
+			const { wired } = await wiring({
+				home,
+				hostsPath: join(freshDir("fifo-gradle-hosts"), "etc-hosts"),
+				dataDir: freshDir("fifo-gradle-data"),
+				npmPort,
+				mavenPort,
+			});
+
+			// The read refuses the FIFO instead of blocking on it forever, so
+			// the managed filename counts as foreign and the wiring moves on.
+			expect(Date.now() - started).toBeLessThan(1000);
+			expect(wired).toEqual(["maven"]);
+			expect(lstatSync(join(home, GRADLE_SCRIPT)).isFIFO()).toBe(true);
+		},
+	);
+
+	fifoTest(
+		"a FIFO at the turn CA path fails the wiring instead of blocking",
+		async () => {
+			const home = freshDir("fifo-ca-home");
+			const dataDir = freshDir("fifo-ca-data");
+			writeCa(dataDir);
+			mkdirSync(join(home, ".ottr-mirror"), { recursive: true });
+			mkfifo(join(home, ".ottr-mirror", "ca.pem"));
+			const npmPort = await listenOnEphemeralPort();
+			const mavenPort = await listenOnEphemeralPort();
+
+			const started = Date.now();
+			let threw: unknown = null;
+			try {
+				await wiring({
+					home,
+					hostsPath: join(freshDir("fifo-ca-hosts"), "etc-hosts"),
+					dataDir,
+					systemCaPath: writeBundle(freshDir("fifo-ca-bundle")),
+					npmPort,
+					mavenPort,
+				});
+			} catch (err) {
+				threw = err;
+			}
+
+			expect(Date.now() - started).toBeLessThan(1000);
+			expect(threw).not.toBeNull();
+		},
+	);
+
+	fifoTest(
+		"a FIFO at the maven settings name cannot block the wiring",
+		async () => {
+			const home = freshDir("fifo-maven-home");
+			mkdirSync(join(home, ".m2"), { recursive: true });
+			mkfifo(join(home, ".m2", "settings.xml"));
+			const npmPort = await releasedPort();
+			const mavenPort = await listenOnEphemeralPort();
+
+			const started = Date.now();
+			const { wired } = await wiring({
+				home,
+				hostsPath: join(freshDir("fifo-maven-hosts"), "etc-hosts"),
+				dataDir: freshDir("fifo-maven-data"),
+				npmPort,
+				mavenPort,
+			});
+
+			// The name is occupied, so the wiring never touches it; gradle
+			// (probed up alongside) wires normally.
+			expect(Date.now() - started).toBeLessThan(1000);
+			expect(wired).toEqual(["gradle"]);
+		},
+	);
+});
+
+describe("ownership handover", () => {
+	afterAll(() => {
+		mock.module("node:fs", () => ({ ...realFs }));
+	});
+
+	test("a symlink swapped in at the ownership call never chowns the outside target", async () => {
+		const home = freshDir("chown-window-home");
+		const outside = freshDir("chown-window-outside");
+		const victim = join(outside, "victim.conf");
+		writeFileSync(victim, "victim\n");
+		const before = lstatSync(victim);
+		const scriptPath = join(home, GRADLE_SCRIPT);
+		let swaps = 0;
+		const swapIn = (path: string): void => {
+			if (path !== scriptPath) return;
+			const st = lstatSync(path, { throwIfNoEntry: false });
+			if (st === undefined || st.isSymbolicLink() || !st.isFile()) return;
+			unlinkSync(path);
+			symlinkSync(victim, path);
+			swaps++;
+		};
+		const savedChown = realFs.chownSync;
+		const savedFchown = realFs.fchownSync;
+		mock.module("node:fs", () => ({
+			...realFs,
+			chownSync(path: string, uid: number, gid: number) {
+				// The vulnerable ordering (OTTR-1607): the swap lands first,
+				// then a chown by path follows the link outside the home.
+				swapIn(path);
+				savedChown(path, uid, gid);
+			},
+			fchownSync(fd: number, uid: number, gid: number) {
+				savedFchown(fd, uid, gid);
+				// The fixed ordering: the ownership already landed on the held
+				// inode, so the same swap touches nothing outside the home.
+				swapIn(scriptPath);
+			},
+		}));
+		let result: { wired: string[] } | null = null;
+		try {
+			const raced = (await import(
+				// The query re-evaluates mirror.ts, so its node:fs bindings pick
+				// up the mock above (mock.module cannot reach a live import).
+				// @ts-expect-error: the query suffix is bun-only cache busting.
+				"./mirror.ts?chown-window"
+			)) as typeof mirrorModule;
+			const npmPort = await releasedPort();
+			const mavenPort = await listenOnEphemeralPort();
+			result = await raced.applyMirrorWiring({
+				home,
+				env: {},
+				hostsPath: false,
+				dataDir: freshDir("chown-window-data"),
+				probe: localProbe(npmPort, mavenPort),
+				probeTimeoutMs: 500,
+			});
+		} finally {
+			mock.module("node:fs", () => ({ ...realFs }));
+		}
+		expect(swaps).toBe(1);
+		expect(result?.wired).toContain("gradle");
+		const after = lstatSync(victim);
+		expect(after.uid).toBe(before.uid);
+		expect(after.gid).toBe(before.gid);
+		expect(after.ctimeMs).toBe(before.ctimeMs);
 	});
 });

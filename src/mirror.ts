@@ -1,9 +1,10 @@
 import { promises as dnsPromises } from "node:dns";
 import {
-	chownSync,
 	closeSync,
 	existsSync,
+	fchownSync,
 	constants as fsConstants,
+	fstatSync,
 	lstatSync,
 	mkdirSync,
 	openSync,
@@ -295,70 +296,109 @@ function readBytesOrNull(path: string): Buffer | null {
  * `settings.xml -> /etc/passwd` or an init-script link fails the write with
  * ELOOP instead of pointing root's write outside the home. Parent dirs are
  * validated before every write (safeMkdirDir), so a symlinked middle part
- * cannot redirect it either.
+ * cannot redirect it either. O_NONBLOCK keeps a planted FIFO from blocking
+ * the daemon on the open (ENXIO without a reader), and the held-fd check
+ * fails anything but a regular file before the first byte. The ownership
+ * handover runs on the held fd (chownFd), never on the path: a symlink
+ * swapped in after the write cannot redirect the chown outside the home
+ * (OTTR-1607).
  */
 function safeWriteFile(
 	path: string,
 	data: string | Buffer,
 	mode: number,
+	owner?: { uid: number; gid: number },
 ): void {
 	const fd = openSync(
 		path,
 		fsConstants.O_WRONLY |
 			fsConstants.O_CREAT |
 			fsConstants.O_TRUNC |
-			fsConstants.O_NOFOLLOW,
+			fsConstants.O_NOFOLLOW |
+			fsConstants.O_NONBLOCK,
 		mode,
 	);
 	try {
+		if (!fstatSync(fd).isFile())
+			throw new Error(`refusing ${path}: not a regular file`);
 		writeFileSync(fd, data);
+		if (owner !== undefined) chownFd(fd, owner);
 	} finally {
 		closeSync(fd);
 	}
 }
 
-/** O_NOFOLLOW read; null on a missing file or a planted symlink on the last part. */
+/**
+ * O_NOFOLLOW read; null on a missing file, a planted symlink on the last
+ * part, or anything but a regular file. O_NONBLOCK keeps a planted FIFO
+ * from blocking the daemon on the open, and the held-fd check refuses one
+ * that carries a reader (OTTR-1607).
+ */
 function safeReadText(path: string): string | null {
+	let fd: number;
 	try {
-		const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-		try {
-			return readFileSync(fd, "utf8");
-		} finally {
-			closeSync(fd);
-		}
+		fd = openSync(
+			path,
+			fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+		);
 	} catch (err) {
 		if (isErrno(err, "ENOENT") || isErrno(err, "ELOOP")) return null;
 		throw err;
+	}
+	try {
+		if (!fstatSync(fd).isFile()) return null;
+		return readFileSync(fd, "utf8");
+	} finally {
+		closeSync(fd);
 	}
 }
 
 /**
  * Creates one directory level (never recursive: recursive mkdir follows
  * planted symlinks silently) and answers whether the path is a real
- * directory afterwards. A pre-existing symlink or file fails the wiring.
+ * directory afterwards. The O_DIRECTORY|O_NOFOLLOW open pins the dir inode:
+ * a symlink or file swapped in after the mkdir fails the open instead of
+ * redirecting the ownership handover, which runs on the fd (chownFd), never
+ * on the path (OTTR-1607). A pre-existing symlink or file fails the wiring.
  */
-function safeMkdirDir(path: string): boolean {
+function safeMkdirDir(
+	path: string,
+	owner: { uid: number; gid: number } | undefined,
+): boolean {
 	try {
 		mkdirSync(path, { mode: 0o755 });
 	} catch (err) {
 		if (!isErrno(err, "EEXIST")) throw err;
 	}
-	const st = lstatOf(path);
-	return st !== undefined && st.isDirectory() && !st.isSymbolicLink();
+	let fd: number;
+	try {
+		fd = openSync(
+			path,
+			fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW,
+		);
+	} catch (err) {
+		if (isErrno(err, "ELOOP") || isErrno(err, "ENOTDIR")) return false;
+		throw err;
+	}
+	try {
+		if (owner !== undefined) chownFd(fd, owner);
+	} finally {
+		closeSync(fd);
+	}
+	return true;
 }
 
 /**
- * Hands a path the wiring created to the turn uid, best effort: a
+ * Hands an already-open fd's inode to the turn uid, best effort: a
  * non-root daemon (development) cannot chown, and the wiring still works —
  * the ownership only decides whether the uid may manage its own caches.
+ * The fd pins the inode, so a same-uid rename or symlink swap after the
+ * open cannot retarget the chown outside the tree (the soundness rule in
+ * src/turnUid.ts).
  */
-function ownPath(
-	path: string,
-	owner: { uid: number; gid: number } | undefined,
-): void {
-	if (owner === undefined) return;
+function chownFd(fd: number, owner: { uid: number; gid: number }): void {
 	try {
-		chownSync(path, owner.uid, owner.gid);
+		fchownSync(fd, owner.uid, owner.gid);
 	} catch (err) {
 		if (!isErrno(err, "EPERM")) throw err;
 	}
@@ -388,8 +428,7 @@ function resolveRealDir(
 		const st = lstatOf(current);
 		if (st === undefined) {
 			if (!create) return null;
-			if (!safeMkdirDir(current)) return null;
-			ownPath(current, owner);
+			if (!safeMkdirDir(current, owner)) return null;
 			continue;
 		}
 		if (st.isSymbolicLink() || !st.isDirectory()) return null;
@@ -586,14 +625,12 @@ function installTurnCa(
 	if (!ensureRealDir(base, owner)) return null;
 	const file = join(base, "ca.pem");
 	if (foreign === undefined || foreign === "") {
-		safeWriteFile(file, caText, 0o644);
-		ownPath(file, owner);
+		safeWriteFile(file, caText, 0o644, owner);
 		return file;
 	}
 	const merged = mergedCaBuffer(caText, foreign);
 	if (merged === null) return null;
-	safeWriteFile(file, merged, 0o644);
-	ownPath(file, owner);
+	safeWriteFile(file, merged, 0o644, owner);
 	return file;
 }
 
@@ -672,8 +709,7 @@ function wireGradle(
 	}
 	if (!ensureRealDir(initD, owner)) return false;
 	if (gradleInitForeign(initD)) return false;
-	safeWriteFile(initScript, GRADLE_INIT_SCRIPT, 0o644);
-	ownPath(initScript, owner);
+	safeWriteFile(initScript, GRADLE_INIT_SCRIPT, 0o644, owner);
 	return true;
 }
 
@@ -708,8 +744,7 @@ function wireMaven(
 	if (existing !== undefined) return false;
 	const m2Dir = dirname(settingsXml);
 	if (!ensureRealDir(m2Dir, owner)) return false;
-	safeWriteFile(settingsXml, MAVEN_SETTINGS_XML, 0o644);
-	ownPath(settingsXml, owner);
+	safeWriteFile(settingsXml, MAVEN_SETTINGS_XML, 0o644, owner);
 	return true;
 }
 
