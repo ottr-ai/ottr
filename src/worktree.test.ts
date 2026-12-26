@@ -10419,6 +10419,109 @@ describe("layout owner after the board's root git (OTTR-1485)", () => {
 	);
 
 	rootTest(
+		"checkoutFresh's sealed install leaves its index with the layout owner",
+		async () => {
+			const f = await fixture("lo-fresh");
+			try {
+				writeFileSync(join(f.main, "seed.txt"), "seed\n");
+				await must(f.main, "add", ".");
+				await must(f.main, "commit", "-q", "-m", "seed");
+				const wt = join(f.main, ".worktrees", "LO-4");
+				await createWorktree({
+					mainPath: f.main,
+					worktreePath: wt,
+					branch: "ott/lo-4-fresh",
+					base: "main",
+					copyExtra: [],
+					log: () => {},
+				});
+				const entry = join(f.main, ".git", "worktrees", "LO-4");
+				// The tracked file's stat data changes per reset, so the stub's install
+				// really runs instead of skipping on an identical index.
+				writeFileSync(join(wt, "seed.txt"), "dirty\n");
+				await checkoutFresh(wt, gitAnchor(f.main, wt));
+				expect(uidOf(join(entry, "index"))).toBe(f.ids.uid);
+				expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+			} finally {
+				setLayoutOwnerProjects(() => []);
+				rmSync(f.ws, { recursive: true, force: true, maxRetries: 5 });
+			}
+		},
+		60_000,
+	);
+
+	rootTest(
+		"the delta start's sealed checkout leaves its index and HEAD with the layout owner",
+		async () => {
+			const f = await fixture("lo-detach");
+			try {
+				writeFileSync(join(f.main, "seed.txt"), "seed\n");
+				await must(f.main, "add", ".");
+				await must(f.main, "commit", "-q", "-m", "seed");
+				const wt = join(f.main, ".worktrees", "LO-5");
+				await createWorktree({
+					mainPath: f.main,
+					worktreePath: wt,
+					branch: "ott/lo-5-detach",
+					base: "main",
+					copyExtra: [],
+					log: () => {},
+				});
+				const entry = join(f.main, ".git", "worktrees", "LO-5");
+				writeFileSync(join(wt, "seed.txt"), "dirty\n");
+				const sha = await must(f.main, "rev-parse", "main");
+				const r = await checkoutWorktreeDetached(
+					wt,
+					sha,
+					gitAnchor(f.main, wt),
+				);
+				expect(r.code).toBe(0);
+				expect(uidOf(join(entry, "index"))).toBe(f.ids.uid);
+				expect(uidOf(join(entry, "HEAD"))).toBe(f.ids.uid);
+				expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+			} finally {
+				setLayoutOwnerProjects(() => []);
+				rmSync(f.ws, { recursive: true, force: true, maxRetries: 5 });
+			}
+		},
+		60_000,
+	);
+
+	rootTest(
+		"the push settle's sealed reset leaves its index with the layout owner",
+		async () => {
+			const f = await fixture("lo-sync");
+			try {
+				writeFileSync(join(f.main, "seed.txt"), "seed\n");
+				await must(f.main, "add", ".");
+				await must(f.main, "commit", "-q", "-m", "seed");
+				const wt = join(f.main, ".worktrees", "LO-6");
+				await createWorktree({
+					mainPath: f.main,
+					worktreePath: wt,
+					branch: "ott/lo-6-sync",
+					base: "main",
+					copyExtra: [],
+					log: () => {},
+				});
+				const entry = join(f.main, ".git", "worktrees", "LO-6");
+				// A card commit moves the index away from main, then the settle's reset
+				// brings it back: the install runs, and the restore must follow it.
+				writeFileSync(join(wt, "seed.txt"), "card work\n");
+				await must(wt, "commit", "-q", "-a", "-m", "card work");
+				const mainSha = await must(f.main, "rev-parse", "main");
+				await syncWorktreeTo(wt, mainSha, gitAnchor(f.main, wt));
+				expect(uidOf(join(entry, "index"))).toBe(f.ids.uid);
+				expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+			} finally {
+				setLayoutOwnerProjects(() => []);
+				rmSync(f.ws, { recursive: true, force: true, maxRetries: 5 });
+			}
+		},
+		60_000,
+	);
+
+	rootTest(
 		"a release worktree's detached checkout leaves its index with the layout owner",
 		async () => {
 			const f = await fixture("lo-release");

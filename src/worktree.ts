@@ -1124,6 +1124,9 @@ export async function openGitStub(
 						} finally {
 							closeSync(fd);
 						}
+						// The install created HEAD as root after the run's own restore: hand the
+						// entry back, the same contract every server-side write follows.
+						if (anchor !== undefined) restoreLayoutOwners(anchor.mainPath);
 					};
 		built = {
 			dir: stub,
@@ -1131,6 +1134,11 @@ export async function openGitStub(
 			indexFile: runIndex,
 			pins,
 			run: async (args) => {
+				// An anchored run installs the index after this call's owner restore, so the
+				// restore defers here and run() discharges it below (the deferOwnerRestore
+				// contract: the paths stay root-owned while root still writes them). The
+				// install then hands the entry back through restoreLayoutOwners — the same
+				// contract every server-side write follows (writeServerRef).
 				const r = await git(
 					[...pins, ...args],
 					worktreePath,
@@ -1152,12 +1160,15 @@ export async function openGitStub(
 						GIT_SSH_COMMAND: "ssh -F /dev/null -o BatchMode=yes",
 						GIT_ALLOW_PROTOCOL: "https:ssh",
 					},
+					undefined,
+					undefined,
+					installIndex !== null,
 				);
-				if (r.code === 0 && installIndex !== null) {
-					const fail = await installIndex();
-					if (fail !== null) return fail;
-				}
-				return r;
+				let fail: GitResult | null = null;
+				if (r.code === 0 && installIndex !== null) fail = await installIndex();
+				if (installIndex !== null && anchor !== undefined)
+					restoreLayoutOwners(anchor.mainPath);
+				return fail ?? r;
 			},
 			writeHead,
 			close: () => {
