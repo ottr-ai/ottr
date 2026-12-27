@@ -1433,12 +1433,6 @@ function isGitLock(rel: string): boolean {
 	return rel.startsWith(".git/") && rel.endsWith(".lock");
 }
 
-/** The largest working-tree file the run's linked-file replacement copies:
- * above it the run fails instead of copying, because a turn can plant a huge
- * sparse file at its opened main file. Turn parts (git's hard-linked packs)
- * stream without a cap. */
-export const MAIN_LINK_REPLACE_CAP = 1024 * 1024;
-
 /** Replace a multi-linked regular file with a fresh single-linked copy in the
  * same pinned dir: the content streams to a new inode owned by `wantUid` and
  * the old inode stays with its other names. The temp file is created and
@@ -1565,18 +1559,23 @@ function layoutEntry(
 				);
 			closeDirFd(fd, role, ids);
 		} else {
-			// The main working tree returns to root: a multi-linked file with the
-			// wrong owner (an interview link the turn made) is replaced with a
-			// fresh root-owned copy, so the turn's link stops naming it; above
-			// the cap the run fails before any byte moves (a turn can plant a
-			// huge sparse file). A multi-linked file that is already root's stays
-			// as it is, and openMainFiles refuses it at the hand-over.
+			// The main working tree returns to root: a multi-linked file whose
+			// owner, gid or mode is not the server's (an interview link the turn
+			// made, a package manager's big links, a root file that is still
+			// group or other writable) is replaced with a fresh root-owned copy,
+			// so the turn's link stops naming it and the file is not writable
+			// for the turn. The copy streams without a size cap: a refusal here
+			// fails every later run of the project and nothing repairs it, and
+			// the streamed copy heals the plant at this run's start. A multi-
+			// linked file that is already root's with the server's gid and a
+			// stripped mode stays as it is, and openMainFiles refuses a linked
+			// name at the hand-over.
 			if (st.isFile() && st.nlink > 1) {
-				if (st.uid !== 0) {
-					if (st.size > MAIN_LINK_REPLACE_CAP)
-						throw new Error(
-							`turn-uid: refusing main file ${rel}: ${st.size} bytes is above the ${MAIN_LINK_REPLACE_CAP}-byte replacement cap`,
-						);
+				if (
+					st.uid !== 0 ||
+					st.gid !== ids.gid ||
+					(st.mode & 0o7777) !== (st.mode & 0o1755)
+				) {
 					replaceLinkedEntry(viaDir, entry, fd, st, 0, ids);
 				}
 				return null;

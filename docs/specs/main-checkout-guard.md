@@ -178,18 +178,20 @@ field). Only the interview sets it, to `AGENTS.md`:
 
 Hard links: while the turn owns the file it can link it into a turn part below `.git` (for
 example `.git/objects/keep`). No path chowns a regular file with `nlink` 2 or more in
-place: the chown would flip the inode's every name and hand the main file back to the turn
-uid on later runs. The one rule everywhere: a multi-linked regular file with the wrong
-owner is replaced with a fresh copy that has the right owner (the turn uid in a turn part,
-root in the working tree), and a file that already has the right owner stays as it is. The
-copy streams between pinned fds.
+place, and no path chmods one in place either: the change would flip the inode's every
+name and hand the main file back to the turn uid on later runs. The one rule everywhere: a
+multi-linked regular file with the wrong owner is replaced with a fresh copy that has the
+right owner (the turn uid in a turn part, root in the working tree). A working-tree file
+with the right owner but a wrong gid or a group or other write bit gets the same fresh
+copy. A file that already has the right owner, gid and mode stays as it is. The copy
+streams between pinned fds.
 
-The run's working-tree walk refuses a working-tree file above the 1 MiB replacement cap
-before any byte moves, because a turn can plant a huge sparse file. The owner repair
-streams it instead, so it can heal the plant. Git hard-links the objects of a local clone,
-so this replacement is also their normal hand-over. The owner repair replaces a drifted
-multi-linked file with the same rule, which keeps the repair from oscillating between the
-two names.
+The walk streams the copy without a size cap. A refusal would fail every later run of the
+project: a package manager hard-links big `node_modules` files into a cache outside the
+project. The streamed copy heals an interview plant that the turn grew to any size at that
+run's start. Git hard-links the objects of a local clone, so this replacement is also
+their normal hand-over. The owner repair replaces a drifted multi-linked file with the
+same rule, which keeps the repair from oscillating between the two names.
 
 A run with `mainFiles` removes the marker, so the next worktree run walks the working tree
 back to uid 0. No run gives the turn uid other main files or `refs/heads/<target>`.

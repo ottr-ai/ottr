@@ -51,7 +51,6 @@ import {
 	isolationEnabled,
 	layoutOwnerDrift,
 	layoutRole,
-	MAIN_LINK_REPLACE_CAP,
 	MAIN_PROTECTED_MARKER,
 	newLayerToken,
 	openPinned,
@@ -2969,30 +2968,160 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 		expect(layoutOwnerDrift(main, ids)).toEqual([]);
 	});
 
-	rootTest("a main file above the replacement cap fails the run", () => {
-		const f = layoutFixture("hardlink-cap");
-		const agents = join(f.main, "AGENTS.md");
-		const link = join(f.main, ".git", "objects", "keep");
-		writeFileSync(agents, "v1\n");
-		linkSync(agents, link);
-		// The flipped shared inode a turn could leave: wrong owner, two
-		// names, and a size the replacement refuses to copy.
-		chownSync(agents, f.ids.uid, f.ids.gid);
-		truncateSync(agents, MAIN_LINK_REPLACE_CAP + 1);
-		const before = statSync(agents);
-		expect(before.size).toBe(MAIN_LINK_REPLACE_CAP + 1);
+	rootTest(
+		"a big hard-linked main file the project uid owns streams, and the run starts",
+		() => {
+			const f = layoutFixture("hardlink-big");
+			// A never-protected checkout whose package manager linked a big file
+			// into a cache outside the project: the file is the project uid's and
+			// two names share the inode. The walk must stream the copy, not fail
+			// the run: a refusal above the old 1 MiB cap failed every later run
+			// of the project, and nothing repaired it.
+			const big = join(f.main, "node_modules", "tool", "bin");
+			const twin = join(f.ws, "cache", "blob");
+			mkdirSync(dirname(big), { recursive: true });
+			mkdirSync(dirname(twin), { recursive: true });
+			writeFileSync(big, "payload\n");
+			truncateSync(big, 2 * 1024 * 1024);
+			linkSync(big, twin);
+			chownSync(big, f.ids.uid, f.ids.gid);
+			const before = statSync(big);
+			expect(before.size).toBe(2 * 1024 * 1024);
+			expect(before.nlink).toBe(2);
 
-		expect(() =>
-			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-cap"),
-		).toThrow(/replacement cap/);
-		// The refusal happened before any copy: the inode, owner and the
-		// link are exactly as the turn left them.
-		const after = statSync(agents);
-		expect(after.ino).toBe(before.ino);
-		expect(after.uid).toBe(f.ids.uid);
-		expect(after.nlink).toBe(2);
-		expect(statSync(link).ino).toBe(before.ino);
-	});
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-big");
+			const after = statSync(big);
+			expect(after.uid).toBe(0);
+			expect(after.nlink).toBe(1);
+			expect(after.ino).not.toBe(before.ino);
+			expect(after.size).toBe(before.size);
+			expect(after.mode & 0o7777).toBe(before.mode & 0o1755);
+			expect(readFileSync(big).subarray(0, 8)).toEqual(
+				Buffer.from("payload\n"),
+			);
+			// The cache's own name keeps the old inode, owner and link count.
+			const kept = statSync(twin);
+			expect(kept.ino).toBe(before.ino);
+			expect(kept.uid).toBe(f.ids.uid);
+			expect(kept.nlink).toBe(1);
+			expect(existsSync(join(f.main, ".git", MAIN_PROTECTED_MARKER))).toBe(
+				true,
+			);
+			// The next run starts too: the fresh copy is single-linked and stays.
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-big");
+			expect(statSync(big).ino).toBe(after.ino);
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+		},
+	);
+
+	rootTest(
+		"an interview plant above the old cap heals at the next run after the owner repair",
+		() => {
+			const f = layoutFixture("hardlink-plant");
+			const agents = join(f.main, "AGENTS.md");
+			const link = join(f.main, ".git", "objects", "keep");
+			const marker = join(f.main, ".git", MAIN_PROTECTED_MARKER);
+			writeFileSync(agents, "rules\n");
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-plant");
+			expect(existsSync(marker)).toBe(true);
+
+			// An interview opens AGENTS.md to the turn; the turn links it into
+			// its own git parts and grows it past the old cap.
+			prepareRunWorkspace(f.main, f.ids, f.ws, "hardlink-plant", {
+				mainFiles: ["AGENTS.md"],
+			});
+			expect(statSync(agents).uid).toBe(f.ids.uid);
+			expect(
+				asTurn(f.ids, f.main, ["ln", "AGENTS.md", ".git/objects/keep"])
+					.exitCode,
+				"ln stderr",
+			).toBe(0);
+			expect(
+				asTurn(f.ids, f.main, [
+					"dd",
+					"if=/dev/zero",
+					"of=AGENTS.md",
+					"bs=1M",
+					"count=2",
+					"conv=notrunc",
+				]).exitCode,
+			).toBe(0);
+			const planted = statSync(agents);
+			expect(planted.nlink).toBe(2);
+			expect(planted.size).toBe(2 * 1024 * 1024);
+
+			// The owner-repair tick between the runs checks turn parts only
+			// while the marker is absent (a live interview's opened main files
+			// must not count as drift), so it repairs nothing here.
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+			expect(fixLayoutOwners(f.main, f.ids)).toBe(0);
+			expect(statSync(agents).ino).toBe(planted.ino);
+
+			// The worktree run streams the plant and starts: the walk itself
+			// heals what the tick cannot see, on a fresh root-owned inode.
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-plant");
+			const healed = statSync(agents);
+			expect(healed.uid).toBe(0);
+			expect(healed.nlink).toBe(1);
+			expect(healed.ino).not.toBe(planted.ino);
+			expect(healed.size).toBe(planted.size);
+			expect(statSync(link).ino).toBe(planted.ino);
+			expect(statSync(link).uid).toBe(f.ids.uid);
+			expect(statSync(link).nlink).toBe(1);
+			expect(existsSync(marker)).toBe(true);
+
+			// The later runs start and keep the file at root with one link.
+			for (const run of [2, 3]) {
+				prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-plant");
+				const st = statSync(agents);
+				expect(st.uid, `worktree run ${run}`).toBe(0);
+				expect(st.nlink).toBe(1);
+			}
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+		},
+	);
+
+	rootTest(
+		"a hard-linked root-owned main file with a wrong gid or mode is replaced",
+		() => {
+			const f = layoutFixture("hardlink-mode");
+			// A linked root file that is still group and other writable, with
+			// the wrong gid: the owner is already right, so only the gid and
+			// the mode make the walk replace it. A chmod or chown in place
+			// would flip the shared inode's every name, so the twin sits
+			// outside the project and must keep the writable inode.
+			const agents = join(f.main, "AGENTS.md");
+			const twin = join(f.ws, "cache", "hook");
+			mkdirSync(dirname(twin), { recursive: true });
+			writeFileSync(agents, "rules\n");
+			linkSync(agents, twin);
+			chmodSync(agents, 0o666);
+			chownSync(agents, 0, 0);
+			const before = statSync(agents);
+			expect(before.uid).toBe(0);
+			expect(before.nlink).toBe(2);
+
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-mode");
+			const after = statSync(agents);
+			expect(after.uid).toBe(0);
+			expect(after.gid).toBe(f.ids.gid);
+			expect(after.mode & 0o7777).toBe(0o644);
+			expect(after.nlink).toBe(1);
+			expect(after.ino).not.toBe(before.ino);
+			expect(readFileSync(agents, "utf8")).toBe("rules\n");
+			const kept = statSync(twin);
+			expect(kept.ino).toBe(before.ino);
+			expect(kept.mode & 0o7777).toBe(0o666);
+			expect(kept.nlink).toBe(1);
+			// The replacement happened once: the next run leaves the correct
+			// file alone (OTTR-1631: no churn at every run start).
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-mode");
+			const stable = statSync(agents);
+			expect(stable.ino).toBe(after.ino);
+			expect(stable.nlink).toBe(1);
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+		},
+	);
 
 	/** A repo with ott/c1 at .worktrees/c1, a tag `t`, a branch `other` one
 	 * commit (b.txt) ahead of the first commit, main one commit (c.txt) ahead
