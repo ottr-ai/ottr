@@ -26,7 +26,7 @@ Ottr is mainly built with Ottr itself.
 
 ## Install
 
-Requirements: Windows 10/11 or Linux, with [Bun](https://bun.sh) ≥ 1.4.4, git, and `omp` on `PATH`. The Docker Compose stack needs Docker Engine ≥ 28.0 and Docker Compose ≥ 2.20.0. Engine 28.0 gives the worker containers writable cgroups, and the CPU and process run limits stay off on an older engine. [Requirements](docs/install.md#requirements) has the details.
+Requirements: Windows 10/11 or Linux, with [Bun](https://bun.sh) ≥ 1.4.4, git, and `omp` on `PATH`. The Docker Compose stack needs Docker Engine ≥ 28.0 and Docker Compose ≥ 2.20.0. Engine 28.0 gives the worker containers writable cgroups. On an older engine, remove the `security_opt: [writable-cgroups=true]` line from your compose copy. The run limits then stay off ([Run limits](docs/WORKERS.md#run-limits)). [Requirements](docs/install.md#requirements) has the details.
 
 [docs/install.md](docs/install.md) has every full variant: Windows PowerShell, the Alate provisioning block, the agent-db seed, and the Podman notes.
 
