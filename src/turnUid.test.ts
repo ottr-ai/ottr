@@ -4013,7 +4013,10 @@ try {
 			expect(
 				readFileSync(join(f.main, ".git", "refs", "heads", "main"), "utf8"),
 			).toBe(mainTip);
-			// The moved leaves were already root's below the git dir: nothing drifts.
+			// The moved leaves still carry the turn uid inside the quarantine; the
+			// next pass gives them to root there (the doc comment), and the pass
+			// after that fixes nothing.
+			expect(fixLayoutOwners(f.main, f.ids)).toBe(2);
 			expect(fixLayoutOwners(f.main, f.ids)).toBe(0);
 			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
 		},
@@ -4099,8 +4102,11 @@ try {
 					f.ids,
 					"close-proj",
 				);
+				// The snap above is the control: the old two-root close bumped the
+				// watched ctimes even though prepareRunWorkspace (the second half of
+				// prepareRunOwnership) hands .git/refs back to root at once.
 				expect(snap()).not.toEqual(before);
-				expect(statSync(join(f.main, ".git", "refs")).uid).toBe(f.ids.uid);
+				expect(statSync(join(f.main, ".git", "refs")).uid).toBe(0);
 				// The fix: the production per-run list is /data only, so a run
 				// start changes neither the owner nor the ctime of the checkout.
 				layoutOk();
