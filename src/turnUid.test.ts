@@ -3134,7 +3134,7 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 	);
 
 	rootTest(
-		"three links to one sparse file copy at most the link-copy budget",
+		"four names of one sparse file copy at most the link-copy budget",
 		() => {
 			const f = layoutFixture("hardlink-budget3");
 			// Many links to one large sparse file: the sticky project dir lets
@@ -3145,6 +3145,9 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			const src = join(f.main, "a.md");
 			writeFileSync(src, "x\n");
 			truncateSync(src, 2 * 1024 * 1024);
+			// The turn owns the file, so the budget counts every name; root
+			// files would copy outside the budget.
+			chownSync(src, f.ids.uid, f.ids.gid);
 			linkSync(src, join(f.main, "b.md"));
 			linkSync(src, join(f.main, "c.md"));
 			linkSync(src, join(f.main, "d.md"));
@@ -3173,7 +3176,7 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 				after += sparse(join(gitDir, quar[0] as string, name));
 			// Two names copied (2 MiB each, 4096 KiB of blocks); the other two
 			// moved to the quarantine untouched. The old unlimited walk copied
-			// all three links: 6144 KiB, over the 5120 KiB budget.
+			// all four names: 8192 KiB, over the 5120 KiB budget.
 			const deltaKib = (after - before) / 2;
 			expect(deltaKib).toBeLessThanOrEqual(5120 + 256);
 			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);

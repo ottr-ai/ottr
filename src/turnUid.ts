@@ -1492,6 +1492,13 @@ function quarantineLinkCopy(
 	);
 }
 
+/** A linked file that a walk moved to quarantine. It keeps its owner while the turn's
+ * other name exists: a chown would flip that name too, and a copy would spend the budget
+ * again. The root-only quarantine folder already closes it. */
+function isQuarantinedLink(rel: string, st: Stats): boolean {
+	return rel.startsWith(".git/ottr-quar-") && st.isFile() && st.nlink > 1;
+}
+
 /** Replace a multi-linked regular file with a fresh single-linked copy in the
  * same pinned dir: the content streams to a new inode owned by `wantUid` and
  * the old inode stays with its other names. The temp file is created and
@@ -1630,6 +1637,7 @@ function layoutEntry(
 			// linked file that is already root's with the server's gid and a
 			// stripped mode stays as it is, and openMainFiles refuses a linked
 			// name at the hand-over.
+			if (isQuarantinedLink(rel, st)) return null;
 			if (st.isFile() && st.nlink > 1) {
 				if (
 					st.uid !== 0 ||
@@ -1705,6 +1713,7 @@ export function layoutOwnerDrift(
 	const check = (rel: string, st: Stats): boolean => {
 		const role = layoutRole(rel);
 		if (!protectedMode && role !== "turn") return false;
+		if (isQuarantinedLink(rel, st)) return false;
 		const want = role === "turn" ? ids.uid : 0;
 		if (st.uid !== want)
 			found.push({ path: join(projectDir, rel), uid: st.uid, want });

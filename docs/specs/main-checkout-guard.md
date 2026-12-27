@@ -199,8 +199,11 @@ counts again. The first file above the remaining budget does not copy and does n
 the run: the walk renames it into the quarantine folder in the closed `.git`
 (`ottr-quar-*`) and names the move in the log. The name leaves the main tree, so the turn
 uid keeps no writable main file. Files with another owner are not counted: a turn cannot
-create them. The owner repair applies the same rule with its own counter of this shape,
-which also keeps its replacements from oscillating between two names.
+create them. A link the walk quarantined keeps its owner while the turn's other name
+exists: a chown would flip that name too and a copy would spend the budget again, so the
+walk and the drift check skip the quarantined `ottr-quar-*` entries. The owner repair
+applies the same rule with its own counter of this shape, which also keeps its
+replacements from oscillating between two names.
 
 A run with `mainFiles` removes the marker, so the next worktree run walks the working tree
 back to uid 0. No run gives the turn uid other main files or `refs/heads/<target>`.
