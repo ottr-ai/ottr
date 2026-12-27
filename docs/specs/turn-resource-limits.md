@@ -242,7 +242,7 @@ The server adds checks of its own host to the same tick:
   `src/boardHomeLinks.ts`): the walk lists every symlink under the board home
   roots that `prepareMergeHome` copies (`CONFIG_ROOTS` and the agent
   databases, `src/mergeHome.ts`) whose target does not exist. It does not
-  follow links into directories. It stops after 20,000 entries and then
+  follow links into directories. It stops after 100,000 entries and then
   reports the cap as a finding. Notice only (gate assumption below): the
   notice names the link and its target, because the safe target is unknown.
 - Alate reach (OTTR-1476): when an Alate URL is set, the tick runs the shared

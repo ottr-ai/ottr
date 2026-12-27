@@ -2,8 +2,12 @@ import { lstatSync, readdirSync, readlinkSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { AGENT_STATE, CONFIG_ROOTS, DATABASES } from "./mergeHome.ts";
 
-/** The walk stops after this many entries and reports the cap. */
-export const BOARD_LINK_MAX_ENTRIES = 20_000;
+/** The walk stops after this many entries and reports the cap. The live board
+ * home's `.omp/plugins` held 30,539 entries on 2026-12-26 (plugin packages), so
+ * the old 20,000 cap stopped that walk before its end (OTTR-1632). Measured on
+ * a 30,600-entry tree, the walk takes about 0.15 s, so 100,000 bounds the tick
+ * to well under a second. */
+export const BOARD_LINK_MAX_ENTRIES = 100_000;
 
 export interface DanglingLink {
 	path: string;

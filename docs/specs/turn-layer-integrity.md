@@ -86,7 +86,9 @@ in src/hostFaults.ts. For the layer `<home>/.alate/current` resolves to
 (`resolveAgentLayer` for the shape check):
 
 - every entry below the layer must be owned by `daemonUid` and must not be
-  group- or other-writable; violations are findings;
+  group- or other-writable; violations are findings; a symbolic link's mode
+  is exempt, because Linux reports mode 0777 for every symbolic link
+  (OTTR-1632), so only a link's owner is checked;
 - when the layer carries alate's installed record
   (`.alate/installed.json`), every file under `.agents` on disk must appear
   in the record; files absent from the record are findings (the incident's

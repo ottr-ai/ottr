@@ -8,7 +8,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { danglingBoardLinks } from "./boardHomeLinks.ts";
+import {
+	BOARD_LINK_MAX_ENTRIES,
+	danglingBoardLinks,
+} from "./boardHomeLinks.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -65,6 +68,32 @@ describe("danglingBoardLinks", () => {
 		const home = mkdtempSync(join(tmpdir(), "board-links-empty-"));
 		dirs.push(home);
 		expect(danglingBoardLinks(home)).toEqual({ links: [], capped: false });
+	});
+
+	// OTTR-1632: the live board home's .omp/plugins held 30,539 entries, so the
+	// old 20,000 default stopped the walk before its end. Creating 30,600 real
+	// entries costs about 5 s, so the walk runs on a scaled fixture through the
+	// existing option, and the default is pinned to the real size here.
+	test("the default cap covers a home of the live board's size and reaches its last entry", () => {
+		expect(BOARD_LINK_MAX_ENTRIES).toBeGreaterThan(30_600);
+		const home = boardHome();
+		const plugins = join(home, ".omp", "plugins");
+		for (let p = 0; p < 30; p++) {
+			const pkg = join(plugins, `pkg-${p}`);
+			mkdirSync(pkg, { recursive: true });
+			for (let f = 0; f < 100; f++)
+				writeFileSync(join(pkg, `f${f}`), "");
+		}
+		// 3,030 files + 30 dirs; .opencode is the last config root the walk
+		// reaches, so only a cap that covers the whole tree finds the link.
+		const opencode = join(home, ".opencode");
+		mkdirSync(opencode);
+		symlinkSync("../missing", join(opencode, "zz-dangling"));
+		const out = danglingBoardLinks(home, { maxEntries: 4_000 });
+		expect(out.capped).toBe(false);
+		expect(out.links).toEqual([
+			{ path: join(opencode, "zz-dangling"), target: "../missing" },
+		]);
 	});
 
 	test("stops at maxEntries and reports the cap", () => {

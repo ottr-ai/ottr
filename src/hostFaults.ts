@@ -317,7 +317,9 @@ function readInstalledRecord(layer: string): {
 
 /** OTTR-1466 (docs/specs/turn-layer-integrity.md): the integrity of `home`'s live
  * layer. Every entry below it must be owned by `daemonUid` and must not be group-
- * or other-writable; when the layer carries alate's installed record, every file
+ * or other-writable; a symbolic link's mode is exempt, because Linux reports
+ * mode 0777 for every link, so only its owner is checked (OTTR-1632). When the
+ * layer carries alate's installed record, every file
  * under `.agents` must appear in it. Reads are best-effort; findings cap at
  * LAYER_FAULT_CAP. */
 export function checkLayerIntegrity(
@@ -344,7 +346,9 @@ export function checkLayerIntegrity(
 	walkLayer(layer.dir, (path, st) => {
 		if (st.uid !== daemonUid)
 			add({ path, uid: st.uid, mode: st.mode, issue: "owner" });
-		if ((st.mode & 0o022) !== 0)
+		// A symbolic link's mode carries no signal: Linux reports 0777 for every
+		// link (OTTR-1632), so only its owner is checked.
+		if (!st.isSymbolicLink() && (st.mode & 0o022) !== 0)
 			add({ path, uid: st.uid, mode: st.mode, issue: "writable" });
 		return !out.capped;
 	});

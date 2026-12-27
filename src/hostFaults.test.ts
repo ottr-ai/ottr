@@ -701,6 +701,26 @@ describe("live layer integrity", () => {
 		expect(out.recordError).toBeNull();
 	});
 
+	// OTTR-1632: Linux reports mode 0777 for every symbolic link, so the old
+	// mode test turned 60 daemon-owned links into writable faults and tripped
+	// the cap, which then switched the extras and content checks off.
+	test("symbolic links never report a writable fault and do not trip the cap", () => {
+		const { home, layer } = layerFixture({
+			".agents/skills/x/SKILL.md": "x",
+		});
+		const file = join(layer, ".agents", "skills", "x", "SKILL.md");
+		chmodSync(file, 0o666);
+		const dir = join(layer, ".omp", "links");
+		mkdirSync(dir, { recursive: true, mode: 0o755 });
+		for (let i = 0; i < 60; i++)
+			symlinkSync("./nowhere", join(dir, `l${i}`));
+		const out = checkLayerIntegrity(home, uid);
+		expect(out.faults.map((f) => [f.issue, f.path, f.uid])).toEqual([
+			["writable", file, uid],
+		]);
+		expect(out.capped).toBe(false);
+	});
+
 	test("files under .agents absent from the record are extra faults", () => {
 		const { home, layer } = layerFixture({ ".agents/skills/x/SKILL.md": "x" });
 		const planted = join(layer, ".agents", "skills", "planted.md");
