@@ -911,6 +911,61 @@ async function copyPromisorConfig(
 	return null;
 }
 
+/** The copy cap for the admin entry's index (OTTR-1638): a real index of several
+ * hundred thousand entries stays far below it, and a planted oversized file fails
+ * closed at stat instead of being read whole on the board thread. */
+const INDEX_COPY_CAP = 64 * 1024 * 1024;
+/** The fixed bytes git writes ahead of every index entry (v2, v3 and v4); names and
+ * pads only add. The header's declared entry count must fit the file under it. */
+const INDEX_ENTRY_MIN = 62;
+
+/** Reads the admin entry's index through the held descriptor for the stub's private
+ * copy (OTTR-1638). Refuses a non-regular entry, a size past `cap`, and a file that
+ * does not start with a git index v2-4 header whose declared entry count fits the
+ * size: a planted sparse bomb is refused by stat or by its first 12 bytes, never read
+ * whole. Undefined when the entry has no index yet (the fresh --no-checkout entry). */
+function readEntryIndex(held: Dir, cap: number): Buffer | undefined {
+	let fd: number;
+	try {
+		fd = openSync(
+			held.at("index"),
+			constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+		);
+	} catch (e) {
+		const code = (e as NodeJS.ErrnoException).code;
+		if (code === "ENOENT") return undefined;
+		if (code === "ELOOP") throw new Error("it is a symlink");
+		throw e;
+	}
+	try {
+		const st = fstatSync(fd);
+		if (!st.isFile()) throw new Error("it is not a regular file");
+		if (st.size > cap)
+			throw new Error(`${st.size} bytes exceeds the ${cap}-byte copy cap`);
+		const bytes = Buffer.allocUnsafe(st.size);
+		let n = 0;
+		while (n < bytes.length) {
+			const r = readSync(fd, bytes, n, bytes.length - n, null);
+			if (r === 0) break;
+			n += r;
+		}
+		if (n < 12) throw new Error(`truncated at ${n} bytes`);
+		if (bytes.toString("latin1", 0, 4) !== "DIRC")
+			throw new Error("its first bytes are not the DIRC signature");
+		const version = bytes.readUInt32BE(4);
+		if (version < 2 || version > 4)
+			throw new Error(`unsupported index version ${version}`);
+		const entries = bytes.readUInt32BE(8);
+		if (n < 12 + entries * INDEX_ENTRY_MIN)
+			throw new Error(
+				`its declared entry count ${entries} does not fit ${n} bytes`,
+			);
+		return bytes.subarray(0, n);
+	} finally {
+		closeSync(fd);
+	}
+}
+
 export async function openGitStub(
 	worktreePath: string,
 	liveRefs: boolean,
@@ -929,44 +984,88 @@ export async function openGitStub(
 		if (!("admin" in checked)) return checked;
 		derived = checked;
 	}
-	const dirEnv = derived === null ? undefined : { GIT_DIR: derived.admin };
-	const info = await git(
-		[
-			"rev-parse",
-			"--path-format=absolute",
-			"--git-dir",
-			"--git-common-dir",
-			"--show-object-format",
-			"HEAD",
-		],
-		worktreePath,
-		undefined,
-		undefined,
-		dirEnv,
-	);
-	const inputs = await stubInputs(worktreePath, liveRefs, info, dirEnv);
-	if (!("stubHead" in inputs)) return inputs;
-	const { format, stubHead } = inputs;
-	// With an anchor the derived pair replaces rev-parse's answers: the pointer was
-	// verified once above and is never consumed again, and `held` pins the entry's
-	// inode for every write.
-	const gitDir = derived !== null ? derived.admin : inputs.gitDir;
-	const common = derived !== null ? derived.common : inputs.common;
-	const held = derived !== null ? derived.held : null;
-	const probed = await git(
-		["config", "-z", "--get-regexp", PROBED_CORE],
-		worktreePath,
-		undefined,
-		undefined,
-		dirEnv,
-	);
-	const keep = probed.stdout
-		.split("\0")
-		.filter(Boolean)
-		.flatMap((kv) => ["-c", kv.replace("\n", "=")]);
-	const stub = mkdtempSync(path.join(tmpdir(), "ottr-git-"));
+	// OTTR-1638: the held descriptor lives from here on, so this try/finally starts
+	// right after the open: the trust-check return below, a throw under it, and a
+	// failed stub build all release the entry lock this call created and close the
+	// held fd, instead of leaking one fd per call. A built stub belongs to its
+	// caller, whose close() runs the same release.
+	const held: Dir | null = derived === null ? null : derived.held;
+	let indexLockFd: number | null = null;
+	const acquireIndexLock = async (): Promise<GitResult | null> => {
+		if (held === null || indexLockFd !== null) return null;
+		// Git waits out a live index.lock too; past this budget the call fails before
+		// any worktree file changed, and the caller retries, like it would on the
+		// child's own lock error.
+		const deadline = Date.now() + 2_000;
+		for (;;) {
+			try {
+				indexLockFd = openExclusive(held, "index.lock");
+				return null;
+			} catch (e) {
+				if (
+					(e as NodeJS.ErrnoException).code !== "EEXIST" ||
+					Date.now() > deadline
+				)
+					return {
+						code: 128,
+						stdout: "",
+						stderr: `the admin entry's index is locked: ${(e as Error).message}`,
+					};
+				const { promise, resolve } = Promise.withResolvers<void>();
+				setTimeout(resolve, 100);
+				await promise;
+			}
+		}
+	};
+	const releaseIndexLock = (): void => {
+		if (held === null || indexLockFd === null) return;
+		try {
+			unlinkSync(held.at("index.lock"));
+		} catch {
+			// gone by the install's rename, or already removed
+		}
+		closeSync(indexLockFd);
+		indexLockFd = null;
+	};
+	let stubPath: string | null = null;
 	let built: GitStub | null = null;
 	try {
+		const dirEnv = derived === null ? undefined : { GIT_DIR: derived.admin };
+		const info = await git(
+			[
+				"rev-parse",
+				"--path-format=absolute",
+				"--git-dir",
+				"--git-common-dir",
+				"--show-object-format",
+				"HEAD",
+			],
+			worktreePath,
+			undefined,
+			undefined,
+			dirEnv,
+		);
+		const inputs = await stubInputs(worktreePath, liveRefs, info, dirEnv);
+		if (!("stubHead" in inputs)) return inputs;
+		const { format, stubHead } = inputs;
+		// With an anchor the derived pair replaces rev-parse's answers: the pointer was
+		// verified once above and is never consumed again, and `held` pins the entry's
+		// inode for every write.
+		const gitDir = derived !== null ? derived.admin : inputs.gitDir;
+		const common = derived !== null ? derived.common : inputs.common;
+		const probed = await git(
+			["config", "-z", "--get-regexp", PROBED_CORE],
+			worktreePath,
+			undefined,
+			undefined,
+			dirEnv,
+		);
+		const keep = probed.stdout
+			.split("\0")
+			.filter(Boolean)
+			.flatMap((kv) => ["-c", kv.replace("\n", "=")]);
+		const stub = mkdtempSync(path.join(tmpdir(), "ottr-git-"));
+		stubPath = stub;
 		if (liveRefs) {
 			// Writes go through: a ref update on the stub lands in the real refs store, and
 			// git takes its ref locks inside the symlinked dir, so a concurrent board git on
@@ -1011,26 +1110,22 @@ export async function openGitStub(
 		];
 		// OTTR-1603: on an anchored stub the child never resolves the turn-writable index
 		// path. The entry's index is pre-copied into the stub, the run works on that
-		// private copy, and a successful run installs it back through the held descriptor
-		// under git's own index.lock name, so the turn's plain git stays excluded during
-		// the install.
+		// private copy, and a successful run installs its own index change back through
+		// the held descriptor under git's own index.lock name, so the turn's plain git
+		// stays excluded during the install.
 		const stubIndex = path.join(stub, "index");
 		if (held !== null) {
+			// Validated before any read of the body (OTTR-1638): a planted sparse bomb
+			// fails closed here, before git runs and before any worktree file changes.
 			try {
-				// A real index stays far below this cap; a planted oversized one fails closed.
-				writeFileSync(
-					stubIndex,
-					readRegularNoFollow(held.at("index"), 1024 * 1024 * 1024),
-				);
+				const copied = readEntryIndex(held, INDEX_COPY_CAP);
+				if (copied !== undefined) writeFileSync(stubIndex, copied);
 			} catch (e) {
-				if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
-					held.close();
-					return {
-						code: 128,
-						stdout: "",
-						stderr: `the admin entry's index: ${(e as Error).message}`,
-					};
-				}
+				return {
+					code: 128,
+					stdout: "",
+					stderr: `the admin entry's index: ${(e as Error).message}`,
+				};
 			}
 		}
 		const runIndex = held !== null ? stubIndex : path.join(gitDir, "index");
@@ -1038,66 +1133,51 @@ export async function openGitStub(
 			for (let off = 0; off < bytes.length; )
 				off += writeSync(fd, bytes, off, bytes.length - off);
 		};
+		const stubIndexBytes = (): Buffer | undefined => {
+			try {
+				return readFileSync(stubIndex);
+			} catch (e) {
+				if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+				throw e;
+			}
+		};
 		const installIndex =
 			held === null
 				? null
-				: async (): Promise<GitResult | null> => {
-						const after = statSync(stubIndex, { throwIfNoEntry: false });
-						// Skip only when the run left the stub index byte-identical to the
-						// entry's (a read-class run): a time-based gate would race the child's
-						// write and strand a stale index in the entry.
-						if (after === null) return null;
-						const bytes = readFileSync(stubIndex);
-						let current: Buffer | null = null;
+				: async (before: Buffer | undefined): Promise<GitResult | null> => {
+						const after = stubIndexBytes();
+						// Install only what this run changed (OTTR-1638): the compare base
+						// is the run's own start snapshot, so a read-class run writes the
+						// entry's index never, and a plain git add that stages while the
+						// call is in flight survives it. (The entry cannot change under
+						// the run: the lock went down before the copy.)
+						if (
+							before !== undefined &&
+							after !== undefined &&
+							before.equals(after)
+						)
+							return null;
+						if (after === undefined) return null;
+						const lockFd = indexLockFd;
+						if (lockFd === null)
+							return {
+								code: 128,
+								stdout: "",
+								stderr: "the admin entry's index lock is not held",
+							};
 						try {
-							current = readRegularNoFollow(
-								held.at("index"),
-								1024 * 1024 * 1024,
-							);
-						} catch {
-							// absent or unreadable: the install replaces it either way
-						}
-						if (current !== null && current.equals(bytes)) return null;
-						// Git waits out a live index.lock too; past this budget the call fails
-						// and the caller retries, like it would on the child's own lock error.
-						const deadline = Date.now() + 2_000;
-						let lockFd: number;
-						for (;;) {
-							try {
-								lockFd = openExclusive(held, "index.lock");
-								break;
-							} catch (e) {
-								if (
-									(e as NodeJS.ErrnoException).code !== "EEXIST" ||
-									Date.now() > deadline
-								)
-									return {
-										code: 128,
-										stdout: "",
-										stderr: `the admin entry's index is locked: ${(e as Error).message}`,
-									};
-								const { promise, resolve } = Promise.withResolvers<void>();
-								setTimeout(resolve, 100);
-								await promise;
-							}
-						}
-						try {
-							writeAll(lockFd, bytes);
+							writeAll(lockFd, after);
 							renameProven(held, "index.lock", "index", lockFd);
 						} catch (e) {
-							try {
-								unlinkSync(held.at("index.lock"));
-							} catch {
-								// the rename proof already removed it
-							}
+							releaseIndexLock();
 							return {
 								code: 128,
 								stdout: "",
 								stderr: `cannot install the admin entry's index: ${(e as Error).message}`,
 							};
-						} finally {
-							closeSync(lockFd);
 						}
+						closeSync(lockFd);
+						indexLockFd = null;
 						return null;
 					};
 		const writeHead =
@@ -1139,6 +1219,19 @@ export async function openGitStub(
 				// contract: the paths stay root-owned while root still writes them). The
 				// install then hands the entry back through restoreLayoutOwners — the same
 				// contract every server-side write follows (writeServerRef).
+				// OTTR-1638: the entry's index.lock comes down through the held
+				// descriptor before git runs, so a stale lock fails the call closed
+				// before any worktree file changed, and this run's git child and install
+				// both sit inside it. The lock spans this one run: a nested board stub
+				// on the same checkout (settleStaleOps' quit) opens between runs, and a
+				// released lock never strands a stale index.lock here.
+				const locked =
+					installIndex === null ? null : await acquireIndexLock();
+				if (locked !== null) return locked;
+				// The compare base is this run's own start: a run that leaves the stub
+				// copy byte-identical installs nothing, so a read-class run writes the
+				// entry's index never.
+				const before = installIndex === null ? undefined : stubIndexBytes();
 				const r = await git(
 					[...pins, ...args],
 					worktreePath,
@@ -1165,7 +1258,9 @@ export async function openGitStub(
 					installIndex !== null,
 				);
 				let fail: GitResult | null = null;
-				if (r.code === 0 && installIndex !== null) fail = await installIndex();
+				if (r.code === 0 && installIndex !== null)
+					fail = await installIndex(before);
+				if (installIndex !== null) releaseIndexLock();
 				if (installIndex !== null && anchor !== undefined)
 					restoreLayoutOwners(anchor.mainPath);
 				return fail ?? r;
@@ -1173,14 +1268,17 @@ export async function openGitStub(
 			writeHead,
 			close: () => {
 				rmSync(stub, { recursive: true, force: true });
+				releaseIndexLock();
 				if (held !== null) held.close();
 			},
 		};
 		return built;
 	} finally {
-		// A stub that never became a GitStub dies here; a built one belongs to its caller.
+		// A stub that never became a GitStub dies here; a built one belongs to its
+		// caller, whose close() releases the same lock and fd.
 		if (built === null) {
-			rmSync(stub, { recursive: true, force: true });
+			releaseIndexLock();
+			if (stubPath !== null) rmSync(stubPath, { recursive: true, force: true });
 			if (held !== null) held.close();
 		}
 	}

@@ -11060,46 +11060,46 @@ describe("reflog guard (OTTR-1571)", () => {
 	}, 60_000);
 });
 
+/** One main repo (two commits) and its linked card worktree at the first commit. */
+async function anchored(): Promise<{
+	main: string;
+	wt: string;
+	admin: string;
+	base: string;
+	late: string;
+	anchor: GitAnchor;
+}> {
+	const main = repo();
+	await must(main, "init", "-q", "-b", "main");
+	writeFileSync(join(main, "a.txt"), "one\n");
+	await must(main, "add", ".");
+	await must(main, "commit", "-q", "-m", "one");
+	const base = await must(main, "rev-parse", "HEAD");
+	writeFileSync(join(main, "a.txt"), "two\n");
+	await must(main, "commit", "-q", "-a", "-m", "two");
+	const late = await must(main, "rev-parse", "HEAD");
+	const wt = mkdtempSync(join(tmpdir(), "ott-1586-"));
+	repos.push(wt);
+	await must(main, "worktree", "add", "-q", wt, "-b", "card", base);
+	// The real spelling: git writes realpaths, and hosts may reach the fixture
+	// through a symlinked component (macOS /var), so the expected bytes and the
+	// returned derived pair both name the real path.
+	const admin = realpathSync(join(main, ".git", "worktrees", basename(wt)));
+	return {
+		main,
+		wt,
+		admin,
+		base,
+		late,
+		anchor: gitAnchor(main, wt),
+	};
+}
+
 // OTTR-1586: the sealed writers derive the worktree's git admin entry from the board's own
 // state (gitAnchor) and refuse any pointer chain a turn planted: the .git pointer file, the
 // admin entry's commondir and its gitdir back-pointer must hold exactly the bytes git
 // writes, and the derived entry is used without re-reading the pointer.
 describe("anchored sealed writers (OTTR-1586)", () => {
-	/** One main repo (two commits) and its linked card worktree at the first commit. */
-	async function anchored(): Promise<{
-		main: string;
-		wt: string;
-		admin: string;
-		base: string;
-		late: string;
-		anchor: GitAnchor;
-	}> {
-		const main = repo();
-		await must(main, "init", "-q", "-b", "main");
-		writeFileSync(join(main, "a.txt"), "one\n");
-		await must(main, "add", ".");
-		await must(main, "commit", "-q", "-m", "one");
-		const base = await must(main, "rev-parse", "HEAD");
-		writeFileSync(join(main, "a.txt"), "two\n");
-		await must(main, "commit", "-q", "-a", "-m", "two");
-		const late = await must(main, "rev-parse", "HEAD");
-		const wt = mkdtempSync(join(tmpdir(), "ott-1586-"));
-		repos.push(wt);
-		await must(main, "worktree", "add", "-q", wt, "-b", "card", base);
-		// The real spelling: git writes realpaths, and hosts may reach the fixture
-		// through a symlinked component (macOS /var), so the expected bytes and the
-		// returned derived pair both name the real path.
-		const admin = realpathSync(join(main, ".git", "worktrees", basename(wt)));
-		return {
-			main,
-			wt,
-			admin,
-			base,
-			late,
-			anchor: gitAnchor(main, wt),
-		};
-	}
-
 	test("refuses a .git pointer at the main checkout's git dir; the main checkout keeps its bytes", async () => {
 		const { main, wt, late, anchor } = await anchored();
 		// The release-review attack: the turn points its worktree at the main checkout's
@@ -11347,5 +11347,103 @@ describe("anchored sealed writers (OTTR-1586)", () => {
 				},
 			),
 		);
+	}, 60_000);
+});
+
+// OTTR-1638: the sealed stub's private index copy raced the entry's index.lock — a
+// stale lock left a half-done checkout whose retry then failed, a read-class run
+// installed the pre-run snapshot over a concurrent stage, the held admin fd leaked on
+// the early trust-check return, and a planted sparse index was read whole on the board
+// thread. The lock is now taken through the held descriptor before git runs, the copy
+// is validated before it is read, a run installs only its own change, and one finally
+// started at the held open releases both.
+describe("the sealed stub's index lock (OTTR-1638)", () => {
+	test("a stale index.lock fails the checkout before any worktree file changes; the retry after its removal returns 0", async () => {
+		const { wt, admin, late, anchor } = await anchored();
+		writeFileSync(join(admin, "index.lock"), "stale\n");
+
+		const r = await checkoutWorktreeDetached(wt, late, anchor);
+		expect(r.code, r.stderr).toBe(128);
+		expect(r.stderr).toContain("index is locked");
+		// The refusal ran before the checkout: the file and the entry's HEAD hold the
+		// base state, not the half-done checkout the unlocked run left behind.
+		expect(readFileSync(join(wt, "a.txt"), "utf8")).toBe("one\n");
+		expect(readFileSync(join(admin, "HEAD"), "utf8")).toBe(
+			"ref: refs/heads/card\n",
+		);
+
+		rmSync(join(admin, "index.lock"));
+		const retry = await checkoutWorktreeDetached(wt, late, anchor);
+		expect(retry.code, retry.stderr).toBe(0);
+		expect(readFileSync(join(wt, "a.txt"), "utf8")).toBe("two\n");
+	}, 60_000);
+
+	test("a sealed status with a git add landing mid-run keeps the added entry staged", async () => {
+		const { wt, anchor } = await anchored();
+		writeFileSync(join(wt, "n.txt"), "new\n");
+		const stub = await openGitStub(wt, false, anchor);
+		if (!("run" in stub)) throw new Error(`no stub: ${stub.stderr}`);
+		let closed = false;
+		const finish = () => {
+			if (!closed) {
+				closed = true;
+				stub.close();
+			}
+		};
+		try {
+			// The add lands strictly inside the sealed call, between the stub open and
+			// the close, and is awaited before the run: the run's own start snapshot is
+			// its install baseline, so the staged entry survives the sealed read — the
+			// pre-fix install wrote the pre-run snapshot over it instead.
+			const midCall = await git(["add", "n.txt"], wt);
+			const r = await stub.run([
+				"status",
+				"--porcelain",
+				"--untracked-files=all",
+			]);
+			expect(r.code, r.stderr).toBe(0);
+			finish();
+			const added =
+				midCall.code === 0 ? midCall : await git(["add", "n.txt"], wt);
+			expect(added.code, added.stderr).toBe(0);
+			expect(await must(wt, "status", "--porcelain")).toContain("A  n.txt");
+		} finally {
+			finish();
+		}
+	}, 60_000);
+
+	test("a corrupt admin HEAD leaks no held fd across repeated syncWorktreeTo", async () => {
+		const { wt, admin, anchor } = await anchored();
+		// The trust check fails after anchoredGitDirs held the entry open: every one
+		// of the repeated calls must close that descriptor on its early return.
+		writeFileSync(join(admin, "HEAD"), "junk\n");
+		const at = dirname(admin);
+		expect(fdsUnder(at)).toEqual([]);
+
+		for (let i = 0; i < 20; i++)
+			await expect(
+				syncWorktreeTo(wt, "0".repeat(40), anchor),
+			).rejects.toThrow();
+		expect(fdsUnder(at)).toEqual([]);
+	}, 60_000);
+
+	test("a 1023 MiB sparse admin index is refused without being read", async () => {
+		const { wt, admin, late, anchor } = await anchored();
+		// The anchor check accepts the bomb (a regular file with one link); the stub
+		// copy must refuse it from its stat or its first bytes, never read it whole.
+		truncateSync(join(admin, "index"), 1023 * 1024 * 1024);
+		const rss0 = process.memoryUsage().rss;
+		const t0 = Date.now();
+
+		const r = await checkoutWorktreeDetached(wt, late, anchor);
+		const ms = Date.now() - t0;
+		const grown = process.memoryUsage().rss - rss0;
+
+		expect(r.code, r.stderr).toBe(128);
+		// Nothing read the bomb: no worktree file changed, RSS stayed flat, and the
+		// refusal did not sit in a full read of a sparse gigabyte.
+		expect(readFileSync(join(wt, "a.txt"), "utf8")).toBe("one\n");
+		expect(grown).toBeLessThan(20 * 1024 * 1024);
+		expect(ms).toBeLessThan(50);
 	}, 60_000);
 });
