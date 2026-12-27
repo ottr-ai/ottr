@@ -186,12 +186,21 @@ with the right owner but a wrong gid or a group or other write bit gets the same
 copy. A file that already has the right owner, gid and mode stays as it is. The copy
 streams between pinned fds.
 
-The walk streams the copy without a size cap. A refusal would fail every later run of the
-project: a package manager hard-links big `node_modules` files into a cache outside the
-project. The streamed copy heals an interview plant that the turn grew to any size at that
-run's start. Git hard-links the objects of a local clone, so this replacement is also
-their normal hand-over. The owner repair replaces a drifted multi-linked file with the
-same rule, which keeps the repair from oscillating between the two names.
+The walk streams the copy under a byte budget of 1 GiB per walk. A refusal would fail
+every later run of the project: a package manager hard-links big `node_modules` files
+into a cache outside the project. The streamed copy heals an interview plant inside the
+budget at that run's start. Git hard-links the objects of a local clone, so this
+replacement is also their normal hand-over.
+
+The turn uid can plant a sparse file of any size, or many links to one large file,
+through its opened main files and the sticky project dir. The walk counts the size of
+every multi-linked file that the project's turn uid owns and that it copies; each name
+counts again. The first file above the remaining budget does not copy and does not fail
+the run: the walk renames it into the quarantine folder in the closed `.git`
+(`ottr-quar-*`) and names the move in the log. The name leaves the main tree, so the turn
+uid keeps no writable main file. Files with another owner are not counted: a turn cannot
+create them. The owner repair applies the same rule with its own counter of this shape,
+which also keeps its replacements from oscillating between two names.
 
 A run with `mainFiles` removes the marker, so the next worktree run walks the working tree
 back to uid 0. No run gives the turn uid other main files or `refs/heads/<target>`.

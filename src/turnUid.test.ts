@@ -3082,6 +3082,105 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 	);
 
 	rootTest(
+		"a sparse plant above the link-copy budget moves to quarantine, and the run starts",
+		() => {
+			const f = layoutFixture("hardlink-budget");
+			const agents = join(f.main, "AGENTS.md");
+			const gitDir = join(f.main, ".git");
+			const marker = join(gitDir, MAIN_PROTECTED_MARKER);
+			writeFileSync(agents, "rules\n");
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-budget");
+			prepareRunWorkspace(f.main, f.ids, f.ws, "hardlink-budget", {
+				mainFiles: ["AGENTS.md"],
+			});
+			// The interview's opened file: the turn links it into its own git
+			// parts and grows it sparse far past the 1 GiB budget. The walk
+			// must rename it into the quarantine folder instead of streaming
+			// 2 GiB into the disk of all projects, and the run must start.
+			linkSync(agents, join(gitDir, "objects", "keep"));
+			truncateSync(agents, 2 * 1024 * 1024 * 1024);
+			const planted = statSync(agents);
+			expect(planted.size).toBe(2 * 1024 * 1024 * 1024);
+			expect(planted.nlink).toBe(2);
+			expect(planted.blocks).toBeLessThanOrEqual(64);
+			const warnings: string[] = [];
+			const originalWarn = console.warn;
+			console.warn = (line: unknown) => {
+				warnings.push(String(line));
+			};
+			try {
+				prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-budget");
+			} finally {
+				console.warn = originalWarn;
+			}
+			// The name left the main tree, so the turn uid keeps no writable
+			// main file; the quarantined inode keeps its sparse blocks, and
+			// the log names the move in the quarantine lines' shape.
+			expect(existsSync(agents)).toBe(false);
+			const quar = readdirSync(gitDir).filter((e) =>
+				e.startsWith("ottr-quar-"),
+			);
+			expect(quar).toHaveLength(1);
+			const kept = statSync(join(gitDir, quar[0] as string, "AGENTS.md"));
+			expect(kept.ino).toBe(planted.ino);
+			expect(kept.blocks).toBeLessThanOrEqual(64);
+			expect(warnings.join("\n")).toContain("quarantined 1 main file(s)");
+			expect(warnings.join("\n")).toContain("AGENTS.md");
+			expect(existsSync(marker)).toBe(true);
+			// The later runs start: the plant is out of the walk's way.
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-budget");
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+		},
+	);
+
+	rootTest(
+		"three links to one sparse file copy at most the link-copy budget",
+		() => {
+			const f = layoutFixture("hardlink-budget3");
+			// Many links to one large sparse file: the sticky project dir lets
+			// the turn create the names during an interview run, and the old
+			// unlimited walk copied every name and filled the disk. The walk
+			// here copies at most the 5 MiB budget and quarantines the names
+			// above it.
+			const src = join(f.main, "a.md");
+			writeFileSync(src, "x\n");
+			truncateSync(src, 2 * 1024 * 1024);
+			linkSync(src, join(f.main, "b.md"));
+			linkSync(src, join(f.main, "c.md"));
+			linkSync(src, join(f.main, "d.md"));
+			const sparse = (path: string) => statSync(path).blocks;
+			const before =
+				sparse(src) +
+				sparse(join(f.main, "b.md")) +
+				sparse(join(f.main, "c.md")) +
+				sparse(join(f.main, "d.md"));
+
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-budget3", {
+				linkCopyBudget: 5 * 1024 * 1024,
+			});
+			const gitDir = join(f.main, ".git");
+			const quar = readdirSync(gitDir).filter((e) =>
+				e.startsWith("ottr-quar-"),
+			);
+			expect(quar).toHaveLength(1);
+			const quarFiles = readdirSync(join(gitDir, quar[0] as string));
+			expect(quarFiles).toHaveLength(2);
+			const remaining = readdirSync(f.main).filter((e) => e.endsWith(".md"));
+			expect(remaining).toHaveLength(2);
+			let after = 0;
+			for (const name of remaining) after += sparse(join(f.main, name));
+			for (const name of quarFiles)
+				after += sparse(join(gitDir, quar[0] as string, name));
+			// Two names copied (2 MiB each, 4096 KiB of blocks); the other two
+			// moved to the quarantine untouched. The old unlimited walk copied
+			// all three links: 6144 KiB, over the 5120 KiB budget.
+			const deltaKib = (after - before) / 2;
+			expect(deltaKib).toBeLessThanOrEqual(5120 + 256);
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+		},
+	);
+
+	rootTest(
 		"a hard-linked root-owned main file with a wrong gid or mode is replaced",
 		() => {
 			const f = layoutFixture("hardlink-mode");

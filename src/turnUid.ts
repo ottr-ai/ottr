@@ -680,7 +680,7 @@ export function prepareRunWorkspace(
 	ids: TurnIdentity,
 	workspaceRoot: string,
 	project?: string,
-	opts?: { mainFiles?: readonly string[] },
+	opts?: { mainFiles?: readonly string[]; linkCopyBudget?: number },
 ): void {
 	const mainFiles = opts?.mainFiles ?? [];
 	for (const name of mainFiles) assertMainFileName(name);
@@ -733,7 +733,12 @@ export function prepareRunWorkspace(
 			// Only a main-checkout run opens its mainFiles; a worktree run
 			// ignores them.
 			if (privileged)
-				protectPinned(projectFd, ids, mode === "main" ? mainFiles : []);
+				protectPinned(
+					projectFd,
+					ids,
+					mode === "main" ? mainFiles : [],
+					opts?.linkCopyBudget,
+				);
 			else {
 				const gitFd = pinChild(projectFd, ".git");
 				try {
@@ -773,7 +778,7 @@ export function prepareRunOwnership(
 	cwd: string,
 	ids: TurnIdentity,
 	project: string,
-	opts?: { mainFiles?: readonly string[] },
+	opts?: { mainFiles?: readonly string[]; linkCopyBudget?: number },
 ): void {
 	for (const root of roots) closeProjectDir(join(root, project), ids);
 	prepareRunWorkspace(cwd, ids, workspaceRoot, project, opts);
@@ -905,10 +910,11 @@ export function layoutRole(rel: string): LayoutRole {
 export function protectMainCheckout(
 	projectDir: string,
 	ids: TurnIdentity,
+	linkCopyBudget?: number,
 ): void {
 	const projectFd = openPinnedDir(projectDir);
 	try {
-		protectPinned(projectFd, ids, []);
+		protectPinned(projectFd, ids, [], linkCopyBudget);
 	} finally {
 		closeSync(projectFd);
 	}
@@ -934,11 +940,19 @@ function protectPinned(
 	projectFd: number,
 	ids: TurnIdentity,
 	mainFiles: readonly string[],
+	linkCopyBudget: number = MAIN_LINK_COPY_BUDGET,
 ): void {
 	// Top-down: each dir is closed before its entries are walked, so a running
 	// turn of the same uid cannot rename an entry of a dir the walk passed.
 	closeDirFd(projectFd, layoutRole(""), ids);
 	const gitFd = pinChild(projectFd, ".git");
+	// One counter for the whole run start: the `.git` walk and the main-tree
+	// walk share it, and the quarantine folder lands in the closed `.git`.
+	const budget: LinkCopyBudget = {
+		remaining: linkCopyBudget,
+		gitAnchor: `/proc/self/fd/${gitFd}`,
+		quarDir: null,
+	};
 	try {
 		closeDirFd(gitFd, layoutRole(".git"), ids);
 		// Read before the `.git` walk: the walk makes any marker root-owned.
@@ -947,7 +961,7 @@ function protectPinned(
 		unpackPackedRefs(gitFd);
 		ensureNoAutoPackRefs(gitFd);
 		ensureExclude(gitFd, ids);
-		layoutTree(gitFd, ".git", ids);
+		layoutTree(gitFd, ".git", ids, new Set(), budget);
 		const worktreesFd = pinChildIfPresent(projectFd, ".worktrees");
 		if (worktreesFd !== null) {
 			try {
@@ -957,7 +971,7 @@ function protectPinned(
 			}
 		}
 		if (!marked) {
-			layoutTree(projectFd, "", ids, MAIN_TREE_SKIP);
+			layoutTree(projectFd, "", ids, MAIN_TREE_SKIP, budget);
 			removeMarker(gitFd);
 			createExclusive(`/proc/self/fd/${gitFd}/${MAIN_PROTECTED_MARKER}`, "");
 		}
@@ -1399,7 +1413,8 @@ function layoutTree(
 	rootFd: number,
 	rootRel: string,
 	ids: TurnIdentity,
-	skip: ReadonlySet<string> = new Set(),
+	skip: ReadonlySet<string>,
+	budget: LinkCopyBudget,
 ): void {
 	const dirs: { fd: number; rel: string }[] = [{ fd: rootFd, rel: rootRel }];
 	try {
@@ -1409,7 +1424,7 @@ function layoutTree(
 				for (const entry of readdirSync(viaDir)) {
 					const rel = dir.rel === "" ? entry : `${dir.rel}/${entry}`;
 					if (skip.has(rel) || isGitLock(rel)) continue;
-					const sub = layoutEntry(viaDir, entry, rel, ids);
+					const sub = layoutEntry(viaDir, entry, rel, ids, budget);
 					if (sub !== null) dirs.push({ fd: sub, rel });
 				}
 			} finally {
@@ -1431,6 +1446,50 @@ function layoutTree(
  */
 function isGitLock(rel: string): boolean {
 	return rel.startsWith(".git/") && rel.endsWith(".lock");
+}
+
+/** The byte budget one layout walk or owner repair may spend streaming copies
+ * of multi-linked files the project's turn uid owns
+ * (docs/specs/main-checkout-guard.md). The turn uid can plant a sparse file
+ * of any size, or many links to one large file, through its opened main files
+ * and the sticky project dir, so an unbounded streamed copy would fill the
+ * disk of all projects at the next run start. */
+export const MAIN_LINK_COPY_BUDGET = 1024 * 1024 * 1024;
+
+/** One walk's or repair's shared copy budget and its quarantine folder. The
+ * walk streams the copy while the sizes it copies stay within the budget;
+ * the first file above it renames into the quarantine folder in the closed
+ * `.git`, so the run neither fails nor fills the disk and the turn uid keeps
+ * no writable main file. Files with another owner are not counted: a turn
+ * cannot create them. */
+type LinkCopyBudget = {
+	remaining: number;
+	/** The pinned `.git` dir's magic link (walk) or the `.git` path (repair). */
+	gitAnchor: string;
+	quarDir: string | null;
+};
+
+/** Moves the entry into the walk's quarantine folder and names the move in
+ * the log, in the quarantine lines' shape. The rename is atomic and keeps
+ * the inode, so a sparse plant stays sparse and the disk use does not grow. */
+function quarantineLinkCopy(
+	budget: LinkCopyBudget,
+	viaDir: string,
+	entry: string,
+	rel: string,
+): void {
+	if (budget.quarDir === null)
+		budget.quarDir = mkdtempSync(`${budget.gitAnchor}/ottr-quar-`);
+	const dirs = rel.split("/");
+	const name = dirs.pop();
+	if (name === undefined)
+		throw new Error("turn-uid: empty path for the quarantine; refusing");
+	if (dirs.length > 0)
+		mkdirSync(join(budget.quarDir, ...dirs), { recursive: true });
+	renameSync(`${viaDir}/${entry}`, join(budget.quarDir, ...dirs, name));
+	console.warn(
+		`turn-uid: quarantined 1 main file(s) to ${basename(budget.quarDir)}: ${rel} — above the remaining link-copy budget`,
+	);
 }
 
 /** Replace a multi-linked regular file with a fresh single-linked copy in the
@@ -1513,6 +1572,7 @@ function layoutEntry(
 	entry: string,
 	rel: string,
 	ids: TurnIdentity,
+	budget: LinkCopyBudget,
 ): number | null {
 	const child = `${viaDir}/${entry}`;
 	const role = layoutRole(rel);
@@ -1576,6 +1636,19 @@ function layoutEntry(
 					st.gid !== ids.gid ||
 					(st.mode & 0o7777) !== (st.mode & 0o1755)
 				) {
+					// The turn uid is the only creator of a huge sparse plant, so
+					// only its files count against the budget. The first file
+					// above the remaining budget renames into the quarantine
+					// folder instead of copying: the run starts, and the name
+					// leaves the main tree, so the turn keeps no writable main
+					// file. The root-owned files below the budget copy as before.
+					if (st.uid === ids.uid) {
+						if (st.size > budget.remaining) {
+							quarantineLinkCopy(budget, viaDir, entry, rel);
+							return null;
+						}
+						budget.remaining -= st.size;
+					}
 					replaceLinkedEntry(viaDir, entry, fd, st, 0, ids);
 				}
 				return null;
@@ -1683,9 +1756,18 @@ function markerIsRootOwned(projectDir: string): boolean {
  * path below the git dir so two plants that share a leaf name cannot overwrite
  * one another (OTTR-1631). Returns the count fixed.
  */
-export function fixLayoutOwners(projectDir: string, ids: TurnIdentity): number {
+export function fixLayoutOwners(
+	projectDir: string,
+	ids: TurnIdentity,
+	linkCopyBudget: number = MAIN_LINK_COPY_BUDGET,
+): number {
 	const drift = layoutOwnerDrift(projectDir, ids, Number.POSITIVE_INFINITY);
 	if (drift.length === 0) return 0;
+	const budget: LinkCopyBudget = {
+		remaining: linkCopyBudget,
+		gitAnchor: join(projectDir, ".git"),
+		quarDir: null,
+	};
 	const projectFd = openPinnedDir(projectDir);
 	try {
 		let fixed = 0;
@@ -1731,7 +1813,7 @@ export function fixLayoutOwners(projectDir: string, ids: TurnIdentity): number {
 			}
 			const parentFd = pinUnder(projectFd, parts);
 			try {
-				if (setOwnerAt(parentFd, name, d.want, ids)) fixed++;
+				if (setOwnerAt(parentFd, name, d.want, ids, budget, rel)) fixed++;
 			} finally {
 				if (parentFd !== projectFd) closeSync(parentFd);
 			}
@@ -1751,6 +1833,8 @@ function setOwnerAt(
 	name: string,
 	want: number,
 	ids: TurnIdentity,
+	budget: LinkCopyBudget,
+	rel: string,
 ): boolean {
 	const child = `/proc/self/fd/${parentFd}/${name}`;
 	let fd: number;
@@ -1766,9 +1850,19 @@ function setOwnerAt(
 	try {
 		const st = fstatSync(fd);
 		if (st.isSymbolicLink()) lchownSync(child, want, ids.gid);
-		else if (st.isFile() && st.nlink > 1)
+		else if (st.isFile() && st.nlink > 1) {
+			// The same budget rule as the run walk: only a file the turn uid
+			// owns can be a huge plant, and a file above the remaining budget
+			// renames into the quarantine folder instead of copying.
+			if (st.uid === ids.uid && want === 0) {
+				if (st.size > budget.remaining) {
+					quarantineLinkCopy(budget, `/proc/self/fd/${parentFd}`, name, rel);
+					return true;
+				}
+				budget.remaining -= st.size;
+			}
 			replaceLinkedEntry(`/proc/self/fd/${parentFd}`, name, fd, st, want, ids);
-		else setOwnerFd(fd, want, ids);
+		} else setOwnerFd(fd, want, ids);
 		return true;
 	} finally {
 		closeSync(fd);
