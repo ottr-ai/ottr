@@ -1225,8 +1225,7 @@ export async function openGitStub(
 				// both sit inside it. The lock spans this one run: a nested board stub
 				// on the same checkout (settleStaleOps' quit) opens between runs, and a
 				// released lock never strands a stale index.lock here.
-				const locked =
-					installIndex === null ? null : await acquireIndexLock();
+				const locked = installIndex === null ? null : await acquireIndexLock();
 				if (locked !== null) return locked;
 				// The compare base is this run's own start: a run that leaves the stub
 				// copy byte-identical installs nothing, so a read-class run writes the
