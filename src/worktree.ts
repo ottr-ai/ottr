@@ -5725,12 +5725,40 @@ export async function diffText(
 
 /** The unified diff from one explicit commit to the working tree, or null when git fails.
  * No merge-base step: the caller names the range (OTTR-1601: the work check's re-check reads
- * exactly workCheckHead..HEAD, so a rebased branch cannot widen the range). */
+ * exactly workCheckHead..HEAD; OTTR-1637 guards when that range is still the card's own work). */
 export async function diffTextFrom(
 	worktreePath: string,
 	from: string,
 ): Promise<string | null> {
 	return sealedDiffText(worktreePath, from);
+}
+
+/** OTTR-1637: true when the range `from`..HEAD still holds only the branch's own commits —
+ * `from` is an ancestor of HEAD (no history rewrite) and the merge-base with `target` is
+ * the one `from` was checked against (no rebase or merge pulled the target's new commits
+ * into the range). False on every git fault too: the caller then re-checks on the full
+ * branch diff, which the target merge-base keeps to the branch's own work. */
+export async function sinceDiffOwnWork(
+	worktreePath: string,
+	from: string,
+	target: string,
+): Promise<boolean> {
+	try {
+		const anc = await git(
+			["merge-base", "--is-ancestor", from, "HEAD"],
+			worktreePath,
+		);
+		if (anc.code !== 0) return false;
+		const now = await git(["merge-base", target, "HEAD"], worktreePath);
+		const checked = await git(["merge-base", target, from], worktreePath);
+		return (
+			now.code === 0 &&
+			checked.code === 0 &&
+			now.stdout.trim() === checked.stdout.trim()
+		);
+	} catch {
+		return false;
+	}
 }
 
 /** One file's content at a ref (`git show <ref>:<path>`), or null when the path is not in

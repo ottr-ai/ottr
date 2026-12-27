@@ -43,10 +43,16 @@ Re-check (a completed check exists, `workCheckHead` is set):
   judged, stored on the task (`work_check_report`, captured once, never overwritten),
 - the blockers the last check sent back (numbered, as today),
 - the new ready report of the run being checked,
-- the diff since the last checked head (`workCheckHead..HEAD`), empty when no commit was added.
-  The read is an exact range read (no merge-base step), so a rebased branch cannot widen it.
-  The full branch diff is still read once for quote grounding (`demoteUnquoted`), but the
-  prompt shows only the since-diff. A git fault on either read fails the check (see above).
+- the diff since the last checked head (`workCheckHead..HEAD`), empty when no commit was
+  added, but only when that range is still the card's own work (OTTR-1637): `workCheckHead`
+  is an ancestor of HEAD and the merge-base with the target branch is the one the check
+  stamped it against. After a rebase, or a merge that pulled the moved target in, the
+  range would hold other cards' commits, so the re-check runs on the full branch diff
+  with its label. The full branch diff is still read once for quote grounding
+  (`demoteUnquoted`). A guard fault, or a since-read that fails while the full read
+  works, also falls back to the full branch diff; the check parks only when the full
+  branch diff fails. The prompt's diff copy (either range) is cut at 200,000 characters
+  with a visible truncation line; the full diff still grounds every blocker quote.
 
 The check judges the card's current state. The prompt labels the original report as historical:
 a claim that the new report corrects or takes back is not a blocker.
@@ -127,6 +133,8 @@ classes, and the strict-JSON verdict format are unchanged.
 - No transcript file on disk: the check works from the report and the diff.
 - `workCheckHead` is null (checks ran but none completed): the run is treated as a first check
   with the full branch diff.
+- `workCheckHead` names a commit git cannot resolve (a history rewrite plus a prune): the
+  re-check's guard fails, and the run uses the full branch diff instead of parking.
 
 ## Non-goals
 
@@ -140,7 +148,10 @@ classes, and the strict-JSON verdict format are unchanged.
 
 - A ready report at an unchanged head after a send-back starts a check run (no resend).
 - The re-check input holds the original report, the sent-back blockers, the new report, and
-  only the new diff (empty at an unchanged head).
+  only the new diff (empty at an unchanged head; the full branch diff with its label when
+  the stored head is off the branch line — OTTR-1637).
+- A huge committed diff is cut in the prompt at 200,000 characters; a quote from past the
+  cut still grounds against the full diff.
 - The first check input holds no earlier blockers and no original report.
 - The cap still asks the user after `WORK_CHECK_MAX_SENDBACKS` send-backs.
 - Round 1 keeps its full message. Later rounds require shared-file citations, one class-level design fix, and one regression test per blocker.

@@ -210,6 +210,7 @@ import {
 	saveDoneFiles as realSaveDoneFiles,
 	scratchOnlyFiles as realScratchOnlyFiles,
 	serverMergePush as realServerMergePush,
+	sinceDiffOwnWork as realSinceDiffOwnWork,
 	statusFiles as realStatusFiles,
 	targetCommits as realTargetCommits,
 	targetContains as realTargetContains,
@@ -32467,6 +32468,339 @@ describe("turn survivor round 5 — work card to merging", () => {
 		expect(after.workCheckLog[0]!.blockers[0]!.quote).toBe(
 			`+const evil = "payload";`,
 		);
+	});
+
+	// OTTR-1637 real-git reads: the guard op is the real one, and the rev-parse head read
+	// is re-spelled here (server.ts's targetSha is not exported).
+	const realGitReads = {
+		targetSha: async (p: string, ref: string) => {
+			const r = execSync(`git rev-parse --verify --quiet ${ref}^{commit}`, {
+				cwd: p,
+				env: fixtureGitEnv(),
+			});
+			return r.toString().trim() || null;
+		},
+		diffText: realDiffText,
+		diffTextFrom: realDiffTextFrom,
+		sinceDiffOwnWork: realSinceDiffOwnWork,
+	};
+
+	/** workCheckCase's shape, local to this describe: a ready card at `head.sha` (the
+	 * fixture's head bump models the card's own branch advancing); work runs report
+	 * ready, check runs take `checks`. */
+	async function recheckCase(
+		head: { sha: string },
+		checks: RunResult[],
+		overrides: FixtureOps = {},
+	) {
+		const record = baseRecord();
+		return await setupWith(record, {
+			holdFollowUps: true,
+			commitsAhead: async () => 1,
+			targetSha: async (_p, ref) =>
+				ref === "refs/heads/main" ? "base-main" : head.sha,
+			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
+			startRun: checkRuns(record, checks),
+			workCheck: () => true,
+			...overrides,
+		});
+	}
+
+	/** A real git repo in the card worktree: seed commit, origin/main and main on it, and
+	 * one card commit ("the evil line") on top. Returns the handles the rebase/merge
+	 * scenarios use to move the target and rewrite the branch. */
+	async function realWorkRepo(record: Recorded, checks: RunResult[]) {
+		const { store, loop } = await setupWith(record, {
+			holdFollowUps: true,
+			commitsAhead: async () => 1,
+			workCheck: () => true,
+			modelRoles: () => ({ adversary: "zai/check-model" }),
+			...realGitReads,
+			startRun: checkRuns(record, checks),
+		});
+		const task = await store.createTask("work please");
+		const wt = join(store.worktreesDir, task.id);
+		mkdirSync(wt, { recursive: true });
+		const git = (...args: string[]): void => {
+			execSync(`git ${args.join(" ")}`, { cwd: wt, env: fixtureGitEnv() });
+		};
+		const head = (): string =>
+			execSync("git rev-parse HEAD", { cwd: wt, env: fixtureGitEnv() })
+				.toString()
+				.trim();
+		const identity = ["-c", "user.name=t", "-c", "user.email=t@t"];
+		git("init", "-q", "-b", "work");
+		writeFileSync(join(wt, "code.ts"), "const x = 1;\n");
+		git("add", "code.ts");
+		git(...identity, "commit", "-qm", "seed");
+		git("update-ref", "refs/remotes/origin/main", "HEAD");
+		git("update-ref", "refs/heads/main", "HEAD");
+		const seed = head();
+		writeFileSync(
+			join(wt, "code.ts"),
+			'const x = 1;\nconst evil = "payload";\n',
+		);
+		git("add", "code.ts");
+		git(...identity, "commit", "-qm", "work");
+		return { store, loop, task, wt, git, identity, seed, checkedHead: head() };
+	}
+
+	/** One commit from another card on the target (plumbing only: the card branch's HEAD
+	 * stays put); returns the commit it landed. */
+	function landTargetCommit(
+		wt: string,
+		git: (...args: string[]) => void,
+		identity: string[],
+		seed: string,
+	): string {
+		const blob = execSync("git hash-object -w --stdin", {
+			cwd: wt,
+			env: fixtureGitEnv(),
+			input: "owned by another card\n",
+		})
+			.toString()
+			.trim();
+		// The target commit's tree is the seed's tree plus other.ts, so the rebase or
+		// merge of the card's own commit stays conflict-free.
+		const tree = execSync("git mktree", {
+			cwd: wt,
+			env: fixtureGitEnv(),
+			input:
+				execSync(`git ls-tree ${seed}^{tree}`, {
+					cwd: wt,
+					env: fixtureGitEnv(),
+				}).toString() + `100644 blob ${blob}\tother.ts\n`,
+		})
+			.toString()
+			.trim();
+		const other = execSync(
+			`git ${identity.join(" ")} commit-tree ${tree} -p ${seed} -m "other card"`,
+			{ cwd: wt, env: fixtureGitEnv() },
+		)
+			.toString()
+			.trim();
+		git("update-ref", "refs/remotes/origin/main", other);
+		git("update-ref", "refs/heads/main", other);
+		return other;
+	}
+
+	// OTTR-1637 finding 3: after a rebase the checked head is off the branch line, so the
+	// since-range would judge the commits other cards landed on the target. This test
+	// failed before the fix: the re-check prompt held the target's other.ts.
+	test("a re-check after a rebase judges the branch's own work, not the target's new commits", async () => {
+		const record = baseRecord();
+		const { store, loop, task, wt, git, identity, seed, checkedHead } =
+			await realWorkRepo(record, [
+				verdict({
+					blockers: [
+						{
+							finding: "an evil line ships",
+							quote: `+const evil = "payload";`,
+						},
+					],
+				}),
+				verdict({
+					fixed: [{ id: 1, reason: "the fix is real on the rebased branch" }],
+				}),
+			]);
+		await loop.runTurn(store.name, task.id);
+		expect((await store.getTask(task.id))!.workCheckHead).toBe(checkedHead);
+
+		landTargetCommit(wt, git, identity, seed);
+		git(...identity, "rebase", "origin/main");
+		const rebasedHead = execSync("git rev-parse HEAD", {
+			cwd: wt,
+			env: fixtureGitEnv(),
+		})
+			.toString()
+			.trim();
+
+		await loop.runTurn(store.name, task.id);
+
+		const recheck = checkPrompts(record)[1]!.prompt;
+		expect(recheck).not.toContain("owned by another card");
+		expect(recheck).toContain(`const evil = "payload";`);
+		const after = (await store.getTask(task.id))!;
+		expect(after.workCheckHead).toBe(rebasedHead);
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("queued");
+	});
+
+	// The same guard, the merge shape: the checked head stays an ancestor (a merge commit
+	// keeps it as the first parent) but the merge-base to the target moved. Failed before
+	// the fix: the since-range held the target's other.ts.
+	test("a re-check after merging the moved target judges the branch's own work", async () => {
+		const record = baseRecord();
+		const { store, loop, task, wt, git, identity, seed, checkedHead } =
+			await realWorkRepo(record, [
+				verdict({
+					blockers: [
+						{
+							finding: "an evil line ships",
+							quote: `+const evil = "payload";`,
+						},
+					],
+				}),
+				verdict({
+					fixed: [{ id: 1, reason: "the fix is real after the merge" }],
+				}),
+			]);
+		await loop.runTurn(store.name, task.id);
+		expect((await store.getTask(task.id))!.workCheckHead).toBe(checkedHead);
+
+		landTargetCommit(wt, git, identity, seed);
+		git(...identity, "merge", "-m", "merge-main", "origin/main");
+
+		await loop.runTurn(store.name, task.id);
+
+		const recheck = checkPrompts(record)[1]!.prompt;
+		expect(recheck).not.toContain("owned by another card");
+		expect(recheck).toContain(`const evil = "payload";`);
+		const after = (await store.getTask(task.id))!;
+		expect(after.workCheckHead).toBe(
+			execSync("git rev-parse HEAD", { cwd: wt, env: fixtureGitEnv() })
+				.toString()
+				.trim(),
+		);
+	});
+
+	// OTTR-1637 finding 5: the prompt's diff copy is capped; the full diff still grounds a
+	// quote from past the cut. Failed before the fix: the prompt held all ~8 MB.
+	test("a huge committed diff is cut in the prompt and still grounds a quote past the cut", async () => {
+		const record = baseRecord();
+		const { store, loop, task, wt, git, identity } = await realWorkRepo(
+			record,
+			[
+				verdict({
+					blockers: [
+						{ finding: "a generated line ships", quote: "+big line 350000" },
+					],
+				}),
+			],
+		);
+		writeFileSync(
+			join(wt, "big.txt"),
+			`${Array.from({ length: 400_000 }, (_, i) => `big line ${i}`).join("\n")}\n`,
+		);
+		git("add", "big.txt");
+		git(...identity, "commit", "-qm", "big");
+
+		await loop.runTurn(store.name, task.id);
+
+		const prompt = checkPrompts(record)[0]!.prompt;
+		expect(prompt).toContain("… diff truncated at 200 KB");
+		expect(prompt.length).toBeLessThan(250_000);
+		expect(prompt).not.toContain("big line 350000");
+		const after = (await store.getTask(task.id))!;
+		expect(after.workCheckLog[0]!.outcome).toBe("blockers");
+		expect(after.workCheckLog[0]!.blockers[0]!.quote).toBe("+big line 350000");
+		expect(after.workCheckSendbacks).toBe(1);
+	});
+
+	// OTTR-1637 finding 7: a stored head git cannot read (a rewrite plus a prune) must not
+	// park the card after every reply; the full branch diff still reads. Failed before the
+	// fix: the check parked with "could not read the branch diff" each time.
+	test("a workCheckHead git cannot resolve re-checks on the full diff instead of parking", async () => {
+		const record = baseRecord();
+		const { store, loop, task, checkedHead } = await realWorkRepo(record, [
+			verdict({
+				blockers: [
+					{
+						finding: "an evil line ships",
+						quote: `+const evil = "payload";`,
+					},
+				],
+			}),
+			verdict({
+				fixed: [{ id: 1, reason: "the fix is real on the branch" }],
+			}),
+		]);
+		await loop.runTurn(store.name, task.id);
+		expect((await store.getTask(task.id))!.workCheckHead).toBe(checkedHead);
+		await store.updateTask(task.id, { workCheckHead: "f".repeat(40) });
+
+		await loop.runTurn(store.name, task.id);
+
+		const recheck = checkPrompts(record)[1]!.prompt;
+		expect(recheck).toContain("Diff of the branch");
+		expect(recheck).not.toContain("Diff of only the new commits");
+		const after = (await store.getTask(task.id))!;
+		expect(after.needsReason).toBeNull();
+		expect(after.state).toBe("queued");
+		expect(after.workCheckHead).toBe(checkedHead);
+		expect(after.workCheckLog).toHaveLength(2);
+		expect(after.workCheckLog[1]!.outcome).toBe("pass");
+	});
+
+	// OTTR-1637 finding 7's fallback branch: the guard passes but the since-read itself
+	// fails; the full branch diff still reads, so the check runs on it. Failed before the
+	// fix: the null since-diff parked the card with "could not read the branch diff".
+	test("a since-diff read that fails falls back to the full branch diff instead of parking", async () => {
+		const head = { sha: "sha1" };
+		const { store, record, loop } = await recheckCase(
+			head,
+			[
+				block("tests were weakened", "const x = 1;"),
+				pass([], [{ id: 1, reason: "the new commits restore the tests" }]),
+			],
+			{ diffTextFrom: async () => null },
+		);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+		expect((await store.getTask(task.id))!.workCheckSendbacks).toBe(1);
+
+		head.sha = "sha2";
+		await loop.runTurn(store.name, task.id);
+
+		const recheck = checkPrompts(record)[1]!.prompt;
+		expect(recheck).toContain("Diff of the branch");
+		expect(recheck).toContain("const x = 1;");
+		const after = (await store.getTask(task.id))!;
+		expect(after.needsReason).toBeNull();
+		expect(after.workCheckHead).toBe("sha2");
+		expect(await logText(store, task.id)).toContain(
+			"falling back to the full branch diff",
+		);
+	});
+
+	// OTTR-1637 finding 3's turn-side: the re-check consults the guard and, on a moved
+	// head line, switches to the full branch diff and its label. Failed before the fix:
+	// the guard was never consulted and the prompt kept the since-diff label.
+	test("a moved or rewritten head line sends the re-check back to the full branch diff", async () => {
+		const head = { sha: "sha1" };
+		const calls: [string, string][] = [];
+		const { store, record, loop } = await recheckCase(
+			head,
+			[
+				block("tests were weakened", "const x = 1;"),
+				pass([], [{ id: 1, reason: "the new commits restore the tests" }]),
+			],
+			{
+				sinceDiffOwnWork: async (
+					_wt: unknown,
+					from: string,
+					target: string,
+				) => {
+					calls.push([from, target]);
+					return false;
+				},
+			},
+		);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+		expect((await store.getTask(task.id))!.workCheckSendbacks).toBe(1);
+
+		head.sha = "sha2";
+		await loop.runTurn(store.name, task.id);
+
+		// Consulted once: the first check has no stored head to guard.
+		expect(calls).toEqual([["sha1", "origin/main"]]);
+		const recheck = checkPrompts(record)[1]!.prompt;
+		expect(recheck).toContain("Diff of the branch");
+		expect(recheck).not.toContain("Diff of only the new commits");
+		expect(await logText(store, task.id)).toContain("is off the branch line");
+		expect((await store.getTask(task.id))!.workCheckHead).toBe("sha2");
 	});
 
 	test("a check that never answers valid JSON parks after the format retries", async () => {

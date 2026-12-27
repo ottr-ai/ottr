@@ -375,6 +375,7 @@ import type {
 	scratchOnlyFiles,
 	serverMergePush,
 	showFile,
+	sinceDiffOwnWork,
 	statusFiles,
 	targetContains,
 	trackedFiles,
@@ -1309,6 +1310,11 @@ export interface TurnOps {
 	/** OTTR-1601: the re-check's exact range read (workCheckHead..HEAD); `diffText` cannot
 	 * express it (its merge-base step keys on a target branch). */
 	diffTextFrom: typeof diffTextFrom;
+	/** OTTR-1637: true when the re-check's since-range (workCheckHead..HEAD) still holds only
+	 * the branch's own work — the stored head is an ancestor of HEAD and the merge-base with
+	 * the target did not move. Optional so existing fakes stay valid; absent treats the
+	 * since-range as safe (the pre-OTTR-1637 behavior). */
+	sinceDiffOwnWork?: typeof sinceDiffOwnWork;
 	showFile: typeof showFile;
 	isClean: typeof isClean;
 	isIntegrated: typeof isIntegrated;
@@ -16048,6 +16054,10 @@ Do not push: the server pushes with its stored credentials.`;
 	/** OTTR-1601: the run-record error a check that cannot read its diff carries. */
 	const WORK_CHECK_DIFF_FAILED = "git diff failed";
 
+	/** OTTR-1637: the check prompt's diff copy cuts here (the other diff captures in this
+	 * file cut at the same size). The uncapped diff still grounds every blocker quote. */
+	const WORK_CHECK_PROMPT_DIFF_MAX = 200_000;
+
 	/** OTTR-1415: one fresh-citation retry per check flow. A blocker whose cited code the
 	 * judged head does not contain goes back to the check once — never to the work agent;
 	 * after the retry the stale blockers drop and the card proceeds without parking. */
@@ -16484,8 +16494,12 @@ Do not push: the server pushes with its stored credentials.`;
 	/** The check's input: at an unchanged head (a reply- or evidence-driven re-check) the full
 	 * diff stays, so the check can re-cite an earlier blocker's quote verbatim; a re-check
 	 * after new commits sees only those commits: the checked code was already reviewed once,
-	 * and repeat checks mostly re-flag old code. The run transcript rides when it is on disk;
-	 * without it the check works from the diff alone. */
+	 * and repeat checks mostly re-flag old code. OTTR-1637: the since-diff runs only while
+	 * the stored head is still an ancestor of HEAD and the merge-base with the target did
+	 * not move; after a rebase or a target merge, with a stored head git cannot resolve, or
+	 * on a failed since-read, the re-check uses the full branch diff with its label, and
+	 * the prompt's diff copy is capped while the full diff still grounds quotes. The run
+	 * transcript rides when it is on disk; without it the check works from the diff alone. */
 	async function workCheckInput(
 		st: WorkCheckSettle,
 		cur: Task,
@@ -16499,11 +16513,16 @@ Do not push: the server pushes with its stored credentials.`;
 		// moved. The checked code was already reviewed once, and repeat checks
 		// mostly re-flag old code; the full branch diff is still read below for
 		// quote grounding, so a re-cited blocker's quote stays verbatim there.
-		const checkFrom =
-			head !== null && cur.workCheckHead !== null
-				? cur.workCheckHead
-				: checkBase;
-		const sincePreviousCheck = checkFrom !== checkBase;
+		// OTTR-1637: the since-range is the card's own new commits only while the
+		// stored head is still on the branch line — an ancestor of HEAD, with the
+		// merge-base to the target unmoved since its check. After a rebase (or a
+		// merge of the moved target) a plain from..HEAD diff widens into commits
+		// other cards landed, and a stored head git cannot resolve fails the read,
+		// so every such case re-checks on the full branch diff with its label.
+		const sinceHead =
+			head !== null && cur.workCheckHead !== null && st.header.target !== null
+				? { head: cur.workCheckHead, target: st.header.target }
+				: null;
 		// OTTR-1601: the full read diffs merge-base(header.target, head)..HEAD — the
 		// branch's own work. diffText's third argument is the branch it merge-bases
 		// against, never the card's own head: that reads back as HEAD and leaves the
@@ -16518,14 +16537,39 @@ Do not push: the server pushes with its stored credentials.`;
 			);
 			return null;
 		}
-		const checkDiff = sincePreviousCheck
-			? await ops.diffTextFrom(st.loc.wt, checkFrom).catch(() => null)
-			: diff;
-		if (checkDiff === null) {
-			await st.log(
-				`! work check: the diff since the last checked head ${checkFrom} could not be read (git diff failed)`,
-			);
-			return null;
+		let checkDiff = diff;
+		let sincePreviousCheck = false;
+		if (sinceHead !== null) {
+			// OTTR-1637: the since-range is the card's own new commits only while the
+			// stored head is still on the branch line — an ancestor of HEAD, with the
+			// merge-base to the target unmoved since its check. After a rebase (or a
+			// merge of the moved target) a plain from..HEAD diff widens into commits
+			// other cards landed, so the guard's refusal (and its fault, and the
+			// since-read's own failure below) keeps the full branch diff and its label.
+			const own =
+				(await ops
+					.sinceDiffOwnWork?.(st.loc.wt, sinceHead.head, sinceHead.target)
+					.catch(() => false)) ?? true;
+			const since = own
+				? await ops.diffTextFrom(st.loc.wt, sinceHead.head).catch(() => null)
+				: null;
+			if (since === null) {
+				if (own) {
+					// The since-read can fail alone (a rewritten, pruned head) while
+					// the full read works; the full branch diff keeps the check
+					// running instead of a park the reply cannot clear.
+					await st.log(
+						`! work check: the diff since the last checked head ${sinceHead.head} could not be read (git diff failed); falling back to the full branch diff`,
+					);
+				} else {
+					await st.log(
+						`- work check: the stored head ${sinceHead.head} is off the branch line (a rebase moved it, or its merge-base with ${sinceHead.target} moved); the re-check runs on the full branch diff`,
+					);
+				}
+			} else {
+				checkDiff = since;
+				sincePreviousCheck = true;
+			}
 		}
 		const transcriptPath =
 			sessionFile(st.store.sessionsDir, st.result.sessionId) ?? "";
@@ -16550,12 +16594,19 @@ Do not push: the server pushes with its stored credentials.`;
 		// The ready report of the run being checked; on a re-check the report the
 		// first completed check judged rides along as the original result.
 		const readyReport = readyReportText(st.result.outcome, st.result.finalText);
+		// OTTR-1637: the prompt's diff copy is capped so a vendored or generated file
+		// cannot send a multi-megabyte prompt — each reply-driven re-run resends it.
+		// The uncapped diff above still grounds every blocker quote (demoteUnquoted).
+		const promptDiff =
+			checkDiff.length > WORK_CHECK_PROMPT_DIFF_MAX
+				? `${checkDiff.slice(0, WORK_CHECK_PROMPT_DIFF_MAX)}\n… diff truncated at 200 KB`
+				: checkDiff;
 		const input = workCheckPrompt({
 			title: st.task.title,
 			prompt: st.task.prompt,
 			base: checkBase,
 			head: head ?? "HEAD",
-			diff: checkDiff,
+			diff: promptDiff,
 			sincePreviousCheck,
 			report: readyReport,
 			originalReport: cur.workCheckReport ?? undefined,
