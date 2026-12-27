@@ -4796,7 +4796,9 @@ export async function mergeHoldLanded(
  * checkout has checked out back to `tip` (the gate's audited origin fetch) with --keep, which
  * refuses instead of overwriting uncommitted changes there. False when HEAD is another branch,
  * the tip is unknown to git, or the reset refused: the caller parks the card anyway and logs
- * that the patches stayed. Runs in the main repo, where the target branch lives — on the
+ * that the patches stayed. A sealed `update-index --refresh` first renews the cached stat
+ * data a worker-run chown staled (OTTR-1631), so a checkout with unchanged content still
+ * moves. Runs in the main repo, where the target branch lives — on the
  * live-refs stub, so a planted filter driver never runs on the rewritten files (OTTR-1038).
  */
 export async function resetBranchTo(
@@ -4809,6 +4811,16 @@ export async function resetBranchTo(
 	try {
 		const head = await s.run(["symbolic-ref", "--quiet", "--short", "HEAD"]);
 		if (head.code !== 0 || head.stdout.trim() !== branch) return false;
+		// A worker run chowns the whole checkout (OTTR-1631), so the index's cached
+		// stat data goes stale while the content stays; `reset --keep` compares that
+		// stat data and would refuse every move as if the files were edited. Refresh
+		// the cached stat first: --refresh rewrites only entries whose content still
+		// matches the index, so a real edit keeps its stale entry and the reset below
+		// refuses on it exactly as before. The refresh runs on the same sealed stub
+		// (no repo config, no info/attributes), so a planted filter driver never
+		// loads during it either (OTTR-1038). Its exit code is not a verdict: a truly
+		// edited file makes it fail, and the reset's refusal decides.
+		await s.run(["update-index", "-q", "--refresh"]);
 		const r = await s.run(["reset", "--keep", tip]);
 		return r.code === 0;
 	} finally {

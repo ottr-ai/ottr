@@ -2947,6 +2947,24 @@ describe("resetBranchTo", () => {
 			rmSync(f.dir, { recursive: true, force: true });
 		}
 	});
+	test("moves the branch when only a file's cached timestamps went stale", async () => {
+		const f = fixture();
+		try {
+			// A worker run chowns the whole checkout (OTTR-1631), so the index's cached
+			// stat data goes stale while the content stays; `reset --keep` compares that
+			// stat data and must not refuse. A fixed past date gives the staleness
+			// without a clock race against the fixture's own writes.
+			const past = new Date(1000000000000);
+			for (const name of ["a.txt", "b.txt"])
+				utimesSync(join(f.main, name), past, past);
+			expect(await resetBranchTo(f.main, "main", f.tip)).toBe(true);
+			expect(run(f.main, "rev-parse", "refs/heads/main")).toBe(f.tip);
+			expect(readFileSync(join(f.main, "a.txt"), "utf8")).toBe("A");
+			expect(run(f.main, "status", "--porcelain")).toBe("");
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	});
 
 	test("refuses when the move would overwrite an uncommitted edit", async () => {
 		const f = fixture();
@@ -3058,6 +3076,12 @@ describe("planted git drivers (OTTR-1038)", () => {
 			expect(readFileSync(f.log, "utf8")).toContain("clean-fired");
 			rmSync(f.log);
 			writeFileSync(join(f.main, "a.txt"), "a");
+			// resetBranchTo refreshes stale cached stat data before the reset; give it
+			// one deterministically, so the log assert below proves the seal holds
+			// during the refresh too, not only when the fixture crosses no second.
+			const past = new Date(1000000000000);
+			for (const name of ["a.txt", "b.txt"])
+				utimesSync(join(f.main, name), past, past);
 
 			// The held tip rewrites a.txt, so plain git smudges it during the reset.
 			expect(await resetBranchTo(f.main, "main", f.tip)).toBe(true);
