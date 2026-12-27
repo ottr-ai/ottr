@@ -148,12 +148,10 @@ const SHIM_TEMPLATE = [
 	'        case "${args[$j]}" in --file|-f)',
 	'          if [ $((j+1)) -lt "$n" ]; then',
 	'            f="${args[$((j+1))]}"',
-	// biome-ignore lint/suspicious/noTemplateCurlyInString: literal bash expansion, not a TS template
 	'            case "$f" in /*) fp="$f";; *) fp="$PWD/$f";; esac',
 	'            fd="$(dirname "$fp" 2>/dev/null)" || fd=""',
 	'            fr="$(cd "$fd" 2>/dev/null && pwd -P)" || fr=""',
 	'            if [ -n "$fr" ]; then',
-	// biome-ignore lint/suspicious/noTemplateCurlyInString: literal bash expansion, not a TS template
 	'              case "$fr/" in "$repodir"/*) write=1;; esac',
 	"            fi",
 	"          fi",

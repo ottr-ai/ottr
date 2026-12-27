@@ -81,8 +81,7 @@ describe("danglingBoardLinks", () => {
 		for (let p = 0; p < 30; p++) {
 			const pkg = join(plugins, `pkg-${p}`);
 			mkdirSync(pkg, { recursive: true });
-			for (let f = 0; f < 100; f++)
-				writeFileSync(join(pkg, `f${f}`), "");
+			for (let f = 0; f < 100; f++) writeFileSync(join(pkg, `f${f}`), "");
 		}
 		// 3,030 files + 30 dirs; .opencode is the last config root the walk
 		// reaches, so only a cap that covers the whole tree finds the link.

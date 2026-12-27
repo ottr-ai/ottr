@@ -712,8 +712,7 @@ describe("live layer integrity", () => {
 		chmodSync(file, 0o666);
 		const dir = join(layer, ".omp", "links");
 		mkdirSync(dir, { recursive: true, mode: 0o755 });
-		for (let i = 0; i < 60; i++)
-			symlinkSync("./nowhere", join(dir, `l${i}`));
+		for (let i = 0; i < 60; i++) symlinkSync("./nowhere", join(dir, `l${i}`));
 		const out = checkLayerIntegrity(home, uid);
 		expect(out.faults.map((f) => [f.issue, f.path, f.uid])).toEqual([
 			["writable", file, uid],
