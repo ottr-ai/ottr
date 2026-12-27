@@ -2900,9 +2900,9 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 	rootTest("a wrong-owner multi-linked file in a turn part is replaced", () => {
 		const f = layoutFixture("hardlink-turnpart");
 		// Before the first run: the turn-part file has the wrong owner and a
-		// second name. The walk replaces it with a fresh turn-owned copy
-		// instead of chowning the shared inode; the other name keeps its
-		// inode, owner and content.
+		// second name. The walk replaces the name it reads first with a fresh
+		// copy at that name's role's owner instead of chowning the shared
+		// inode; the other name keeps the shared inode, its owner and content.
 		const exclude = join(f.main, ".git", "info", "exclude");
 		const twin = join(f.main, ".git", "info", "exclude-twin");
 		const control = join(f.main, ".git", "objects", "control-file");
@@ -2915,10 +2915,11 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 		const st = statSync(exclude);
 		expect(st.uid).toBe(f.ids.uid);
 		expect(st.nlink).toBe(1);
-		expect(st.ino).not.toBe(shared);
 		expect(readFileSync(exclude, "utf8")).toBe("excluderules\n");
-		// The other name keeps the old inode at its own role's owner.
-		expect(statSync(twin).ino).toBe(shared);
+		// The walk replaces the name it reads first; the other name keeps
+		// the shared inode at its own role's owner.
+		expect(statSync(twin).ino).not.toBe(st.ino);
+		expect([st.ino, statSync(twin).ino]).toContain(shared);
 		expect(statSync(twin).uid).toBe(0);
 		expect(statSync(twin).nlink).toBe(1);
 		expect(readFileSync(twin, "utf8")).toBe("excluderules\n");
@@ -3089,18 +3090,22 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			const gitDir = join(f.main, ".git");
 			const marker = join(gitDir, MAIN_PROTECTED_MARKER);
 			writeFileSync(agents, "rules\n");
-			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-budget");
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-budget", {
+				linkCopyBudget: 4 * 1024 * 1024,
+			});
 			prepareRunWorkspace(f.main, f.ids, f.ws, "hardlink-budget", {
 				mainFiles: ["AGENTS.md"],
 			});
 			// The interview's opened file: the turn links it into its own git
-			// parts and grows it sparse far past the 1 GiB budget. The walk
-			// must rename it into the quarantine folder instead of streaming
-			// 2 GiB into the disk of all projects, and the run must start.
+			// parts and grows it sparse past this test's 4 MiB budget. The
+			// walk must rename it into the quarantine folder instead of
+			// streaming it into the disk of all projects, and the run must
+			// start. The plant stays under 1 GiB: the root-gate guest caps
+			// every file at RLIMIT_FSIZE 1 GiB.
 			linkSync(agents, join(gitDir, "objects", "keep"));
-			truncateSync(agents, 2 * 1024 * 1024 * 1024);
+			truncateSync(agents, 8 * 1024 * 1024);
 			const planted = statSync(agents);
-			expect(planted.size).toBe(2 * 1024 * 1024 * 1024);
+			expect(planted.size).toBe(8 * 1024 * 1024);
 			expect(planted.nlink).toBe(2);
 			expect(planted.blocks).toBeLessThanOrEqual(64);
 			const warnings: string[] = [];
@@ -3109,7 +3114,9 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 				warnings.push(String(line));
 			};
 			try {
-				prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-budget");
+				prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-budget", {
+					linkCopyBudget: 4 * 1024 * 1024,
+				});
 			} finally {
 				console.warn = originalWarn;
 			}
@@ -3128,7 +3135,9 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			expect(warnings.join("\n")).toContain("AGENTS.md");
 			expect(existsSync(marker)).toBe(true);
 			// The later runs start: the plant is out of the walk's way.
-			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-budget");
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-budget", {
+				linkCopyBudget: 4 * 1024 * 1024,
+			});
 			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
 		},
 	);
