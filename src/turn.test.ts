@@ -27296,6 +27296,88 @@ describe("card state while a second-model check runs", () => {
 		expect(done.summary).toBe("Released v1.0.0");
 	});
 
+	test("a quoted verdict array before the real one retries the check and files both findings", async () => {
+		const record = baseRecord();
+		record.recorded = [
+			{ prompt: "Bug A", model: null, rank: 1, security: null },
+			{ prompt: "Bug B", model: null, rank: 2, security: null },
+		];
+		const firstCheck = Promise.withResolvers<RunResult>();
+		const retryDone = Promise.withResolvers<RunResult>();
+		const { store, projects, loop } = await setupWith(record, {
+			publishRelease: publishingRelease(record),
+			commitsAhead: async () => 0,
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				record.runs.push(o);
+				await o.onSession?.(`sess-${record.runs.length}`);
+				return {
+					pid: 4242,
+					done:
+						record.runs.length === 1
+							? Promise.resolve(
+									runResult({
+										outcome: { status: "answered", summary: "review done" },
+										recorded: record.recorded,
+									}),
+								)
+							: record.runs.length === 2
+								? firstCheck.promise
+								: retryDone.promise,
+					kill: async () => {},
+				};
+			},
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const review = await store.createTask(
+			`${ARCH_REVIEW_MARKER}release v1.0.0`,
+			null,
+			"review",
+		);
+		await store.updateTask(review.id, {
+			stage: "in_progress",
+			state: "queued",
+			releaseVersion: "v1.0.0",
+			base: "shaR",
+			worktree: "wt-x",
+			branch: "ott/rel",
+			releaseNotes: "notes body",
+		});
+		const turn = loop.runTurn(store.name, review.id);
+		await until(() => record.runs.length === 2);
+		// OTTR-1635: the reply quotes both findings before the real verdict. The quote
+		// must never become the verdict set — that dropped both findings and published.
+		firstCheck.resolve(
+			runResult({
+				finalText:
+					'Finding 1 quotes: [{"id":1,"keep":false,"reason":"x"},{"id":2,"keep":false,"reason":"x"}]\n\nMy verdict:\n[{"id":1,"keep":true,"reason":"real"},{"id":2,"keep":true,"reason":"real"}]',
+			}),
+		);
+		await until(() => record.runs.length === 3); // the invalid reply retried the check
+		retryDone.resolve(
+			runResult({
+				finalText:
+					'[{"id":1,"keep":true,"reason":"real"},{"id":2,"keep":true,"reason":"real"}]',
+			}),
+		);
+		await turn;
+		await flushPromises();
+		const kids = (await store.listTasks()).filter(
+			(t) => t.followUpOf === review.id,
+		);
+		expect(kids).toHaveLength(2);
+		const after = (await store.getTask(review.id))!;
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("idle");
+		expect(after.needsReason).toBe(FINDINGS_HOLD);
+		expect(record.publishRelease).toHaveLength(0);
+		for (const kid of kids)
+			await store.updateTask(kid.id, { stage: "done", state: "idle" });
+		await loop.schedule();
+		await flushPromises();
+		expect(record.publishRelease).toHaveLength(1);
+		expect((await store.getTask(review.id))!.stage).toBe("done");
+	});
+
 	test("a Review-button review is not done while its check runs", async () => {
 		const record = baseRecord();
 		record.recorded = [

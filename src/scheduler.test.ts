@@ -2684,25 +2684,27 @@ describe("review check policy", () => {
 			expect(parseCheckVerdicts("[ ]\n")).toEqual([]);
 		});
 
+		// Verdict-shaped entries with tricky reason text, shared by the properties below.
+		const tricky = fc.constantFrom(
+			"[]",
+			"{}",
+			'"q"',
+			"a b",
+			"[x]",
+			"] {",
+			"\\\\",
+			"tab\\tend",
+			"new\nline",
+		);
+		const verdictArb = fc.record({
+			id: fc.integer({ min: 1, max: 12 }),
+			keep: fc.boolean(),
+			reason: fc
+				.array(tricky, { minLength: 0, maxLength: 6 })
+				.map((parts) => parts.join(" ")),
+		});
+
 		test("property: the array form and the JSON Lines form read the same verdicts", () => {
-			const tricky = fc.constantFrom(
-				"[]",
-				"{}",
-				'"q"',
-				"a b",
-				"[x]",
-				"] {",
-				"\\\\",
-				"tab\\tend",
-				"new\nline",
-			);
-			const verdictArb = fc.record({
-				id: fc.integer({ min: 1, max: 12 }),
-				keep: fc.boolean(),
-				reason: fc
-					.array(tricky, { minLength: 0, maxLength: 6 })
-					.map((parts) => parts.join(" ")),
-			});
 			fc.assert(
 				fc.property(
 					fc.array(verdictArb, { minLength: 1, maxLength: 12 }),
@@ -2712,6 +2714,29 @@ describe("review check policy", () => {
 							entries.map((e) => JSON.stringify(e)).join("\n"),
 						);
 						expect(linesForm).toEqual(arrayForm);
+					},
+				),
+			);
+		});
+
+		test("a quoted verdict array before the real one is invalid (OTTR-1635)", () => {
+			// 8f980507 took the first top-level array: a reply that quotes every finding
+			// before its verdict parsed the quote, dropped every finding and published.
+			const text =
+				'Finding 1 quotes: [{"id":1,"keep":false,"reason":"x"},{"id":2,"keep":false,"reason":"x"}]\n\nMy verdict:\n[{"id":1,"keep":true,"reason":"real"},{"id":2,"keep":true,"reason":"real"}]';
+			expect(parseCheckVerdicts(text)).toBeNull();
+		});
+
+		test("property: a quoted verdict array before the real one never yields the quoted verdicts", () => {
+			fc.assert(
+				fc.property(
+					fc.array(verdictArb, { minLength: 1, maxLength: 12 }),
+					fc.array(verdictArb, { minLength: 1, maxLength: 12 }),
+					fc.constantFrom("Review notes:\n", "", "Draft:\n"),
+					(quoted, real, lead) => {
+						const text = `${lead}${JSON.stringify(quoted)}\n\nMy verdict:\n${JSON.stringify(real)}`;
+						// Two verdict arrays are invalid, so the check retries (strict rule).
+						expect(parseCheckVerdicts(text)).toBeNull();
 					},
 				),
 			);

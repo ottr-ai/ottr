@@ -1236,12 +1236,15 @@ export interface CheckVerdict {
 	reason: string;
 }
 
-/** Parses the check run's final message into verdicts; null when the text holds neither a
- * JSON array nor JSON Lines verdict objects (the run failed and retries). Both forms are
- * read bracket-aware, so brackets inside a reason never cut the JSON short (CLIP-355:
- * JSON Lines whose first reason held "[]" parsed as an empty array and every finding
- * dropped). Malformed entries are skipped: they surface per finding as "the check gave
- * no verdict" instead of failing the whole run. */
+/** Parses the check run's final message into verdicts; null when the text holds neither
+ * a valid verdict array nor JSON Lines verdict objects (the run failed and retries).
+ * The array form must be the reply's one top-level verdict array: a quoted or drafted
+ * copy before the real answer is a second one, and the text is invalid (OTTR-1635 — the
+ * first array won, a quoted verdict set dropped every finding, the release published).
+ * Both forms are read bracket-aware, so brackets inside a reason never cut the JSON
+ * short (CLIP-355: JSON Lines whose first reason held "[]" parsed as an empty array and
+ * every finding dropped). Malformed entries are skipped: they surface per finding as
+ * "the check gave no verdict" instead of failing the whole run. */
 export function parseCheckVerdicts(text: string): CheckVerdict[] | null {
 	return extractVerdictArray(text) ?? parseVerdictLines(text);
 }
@@ -1260,24 +1263,40 @@ function toCheckVerdict(v: unknown): CheckVerdict | null {
 	return { id: r.id, keep: r.keep, reason: r.reason.trim() };
 }
 
-/** Reads the first JSON array of the text: from the first `[` outside any string literal
- * to its matching `]`. Null when there is none, it does not close, or it does not parse
- * into an array. */
+/** Reads the reply's one verdict array. Every top-level `[`...`]` span is scanned, and a
+ * span counts as a verdict array when it parses into an array with at least one verdict
+ * entry. More than one verdict array is invalid: the quoted copy must not win, so the
+ * check retries. One verdict array beats a verdict-less array (an empty `[]`, a `[2]`
+ * note — prose brackets), which alone still reads as an empty set. Null when invalid,
+ * when nothing closes, or when there is no array. */
 function extractVerdictArray(text: string): CheckVerdict[] | null {
-	const start = firstTopLevel(text);
-	if (start === -1) return null;
-	const end = matchingBracket(text, start);
-	if (end === -1) return null;
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(text.slice(start, end + 1));
-	} catch {
-		return null;
+	let verdicts: CheckVerdict[] | null = null;
+	let emptySet = false;
+	let start = firstTopLevel(text, 0);
+	while (start !== -1) {
+		const end = matchingBracket(text, start);
+		if (end === -1) break; // unterminated: nothing later is provably top level
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(text.slice(start, end + 1));
+		} catch {
+			parsed = null;
+		}
+		if (Array.isArray(parsed)) {
+			const vs = parsed
+				.map(toCheckVerdict)
+				.filter((v): v is CheckVerdict => v !== null);
+			if (vs.length > 0) {
+				if (verdicts !== null) return null; // quoted copy + real answer: invalid
+				verdicts = vs;
+			} else {
+				emptySet = true;
+			}
+		}
+		start = firstTopLevel(text, end + 1);
 	}
-	if (!Array.isArray(parsed)) return null;
-	return parsed
-		.map(toCheckVerdict)
-		.filter((v): v is CheckVerdict => v !== null);
+	if (verdicts !== null) return verdicts;
+	return emptySet ? [] : null;
 }
 
 /** Reads JSON Lines: every non-empty line must parse as JSON (one verdict object per
@@ -1302,8 +1321,10 @@ function parseVerdictLines(text: string): CheckVerdict[] | null {
 	return out;
 }
 
-/** The index of the first `[` outside any JSON string literal, else -1. */
-function firstTopLevel(text: string): number {
+/** The index of the first `[` at or after `from` and outside any JSON string literal,
+ * else -1. The string state builds from the text start, so a stray quote before `from`
+ * hides the brackets after it. */
+function firstTopLevel(text: string, from: number): number {
 	let inString = false;
 	for (let i = 0; i < text.length; i++) {
 		const c = text[i]!;
@@ -1312,7 +1333,7 @@ function firstTopLevel(text: string): number {
 				i++; // the escape skips the next char, a quote included
 			else if (c === '"') inString = false;
 		} else if (c === '"') inString = true;
-		else if (c === "[") return i;
+		else if (c === "[" && i >= from) return i;
 	}
 	return -1;
 }
