@@ -103,12 +103,11 @@ import { probeTurnHome } from "./turnHomeProbe.ts";
 import {
 	applyTurnGitEnv,
 	applyTurnHomeEnv,
-	closeProjectDir,
 	ensureProjectIdentity,
 	ensureTurnStoreAccess,
 	newLayerToken,
 	type ProvisionPaths,
-	prepareRunWorkspace,
+	prepareRunOwnership,
 	prepareTurnHome,
 	projectTurnUid,
 	releaseLayerCopyUse,
@@ -336,7 +335,10 @@ export function serveWorker(opts: {
 	turnUid?: {
 		homesRoot: string;
 		workerHome: string;
-		/** Shared roots whose per-project dir is closed for other projects per run. */
+		/** Shared roots whose per-project dir the per-run close hands to the
+		 * project uid: the production value is runDataRoots, /data only — never
+		 * the workspace mount, the protected layout owns that checkout
+		 * (OTTR-1631). */
 		dataRoots: readonly string[];
 		/** The workspace mount root: run cwds must live under it (fail closed). */
 		workspaceRoot: string;
@@ -888,11 +890,14 @@ export function serveWorker(opts: {
 					if (drift !== null) runNotes += `${drift}\n`;
 					ensureProjectIdentity(project, ids, turnHome, turnUid.provisionPaths);
 					applyTurnGitEnv(env, project, turnHome);
-					for (const root of turnUid.dataRoots)
-						closeProjectDir(join(root, project), ids);
-					prepareRunWorkspace(body.cwd, ids, turnUid.workspaceRoot, project, {
-						mainFiles: body.mainFiles,
-					});
+					prepareRunOwnership(
+						turnUid.dataRoots,
+						turnUid.workspaceRoot,
+						body.cwd,
+						ids,
+						project,
+						{ mainFiles: body.mainFiles },
+					);
 				} catch (err) {
 					return new Response(`turn-uid: ${String(err)}`, { status: 500 });
 				}

@@ -37,7 +37,7 @@ board is root. The same layout applies to every board project, the data repo
 | Work-turn main guard reset | `resetBranchTo` | `refs/heads/<target>`, main working tree | server (0) |
 | Fetches | `fetchOriginBranch`, `fetchPrHead`, `deleteRemoteBranch` | `objects`, `refs/remotes`, PR refs | server (0) |
 | Interview plumbing commit (PR mode) | `commitFileOnBranch` | `objects`, a card ref | server (0) |
-| Per-run ownership | `prepareRunWorkspace` (worker daemon, local merge prepare) | owner and mode of the project dir, `.git`, the run's cwd | daemon (0) |
+| Per-run ownership | `prepareRunOwnership`: the `/data/<project>` close (`runDataRoots`), then `prepareRunWorkspace` (worker daemon, local merge prepare) | owner and mode of `/data/<project>`, the project dir, `.git`, the run's cwd | daemon (0) |
 | Work turn, merge turn | the agent's own git in its worktree | `objects`, its card ref, `.git/worktrees/<id>` | turn uid |
 | Interview turn, non-PR project | before 2026-11-30 the agent committed `AGENTS.md` on main; now the server lands it (`landFileOnTarget`) | main working tree, `refs/heads/<target>` | server (0) |
 | Push-retry rebase turn | before 2026-11-30 the agent rebased the local target in the main checkout; now the agent rebases its card branch in its worktree and the server moves main | `refs/heads/<target>` | server (0) |
@@ -140,6 +140,28 @@ tree dirs, so later runs walk only `.git`. A run that opens a main file (below) 
 At worker boot, `closeRootProjectDirs` keeps a project dir with the root-owned marker at
 root:gid `0750`. A uid-owned project dir would let a turn rename `.git` before the next
 protected run.
+The per-run close before the protected layout covers the state-data root only:
+`prepareRunOwnership(runDataRoots(), …)` hands `/data/<project>` to the project uid
+(OTTR-1631). It never covers the workspace mount. The old two-root list chowned the
+whole `/workspace/<project>` to the turn uid at every run start: the main working
+tree, `.git/config`, `.git/hooks`, `.git/refs` and `refs/heads/main` were the turn
+uid's for the seconds of run preparation (OTTR-1632 measured them live), and a fetch
+in that window saw the foreign-owned `refs` and quarantined it whole. That was the
+2026-12-26 16:02 incident, where the refs of a project left the checkout.
+
+Boot keeps both container roots (`bootDataRoots`). Its per-root pass
+(`closeRootProjectDirs`) respects the protected layout: a project dir with the
+root-owned marker is re-rooted to `0:gid 0750` and its tree is never chowned. So boot
+cannot hand a checkout to a turn uid. It covers the projects that carry no marker yet
+and re-roots a project dir that a crash left uid-owned. The production lists live in
+one exported place (src/turnUid.ts, with the `OTTR_WORKSPACE_ROOT` and
+`OTTR_DATA_ROOT` env seams for tests), and src/worker.ts reads them.
+
+The layout walks write nothing when the layout is already correct: a walk entry whose
+owner, group and mode already match its role keeps its ctime (OTTR-1631). A run start
+over a correct checkout changes neither the owner nor the ctime of `.git/config`,
+`.git/refs`, `refs/heads/main` or the main working tree, and the once-per-marker
+working-tree walk stays once per marker in practice.
 
 Main-checkout runs: a run whose cwd is the project dir itself (interview, grill, trending
 scout, inbox sweep) gets the same protected layout, with no write access to the main

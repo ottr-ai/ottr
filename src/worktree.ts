@@ -2809,6 +2809,14 @@ function stagingLeafIsSha(parentFd: number, leaf: string): boolean {
 		closeSync(fd);
 	}
 }
+/** The owner uid of a pinned path, for the quarantine log; null when it is gone. */
+function lstatUid(p: string): number | null {
+	try {
+		return lstatSync(p).uid;
+	} catch {
+		return null;
+	}
+}
 
 /**
  * Verifies the fetch staging namespace `ref` (a full ref under `refs/ottr/`, e.g.
@@ -2819,7 +2827,13 @@ function stagingLeafIsSha(parentFd: number, leaf: string): boolean {
  * need, never deleted) and the directory is rebuilt 0755, so the fetch proceeds without
  * following the plant. The leaf must be absent or a server-owned regular file holding
  * one hex sha; anything else (a symref file, a symlink, a directory, a foreign owner)
- * moves to the quarantine and the fetch writes a fresh leaf. Returns null when the
+ * moves to the quarantine and the fetch writes a fresh leaf. Every quarantine move is
+ * logged with the path and the found uid (OTTR-1631: the 2026-12-26 incident moved a
+ * project's whole refs tree with no log line and no notice). The shared "refs"
+ * component itself is never renamed and never recreated: a foreign owner or a hostile
+ * shape there fails the staging closed with an error that names the path (and the
+ * found uid for an owner mismatch), because the quarantine is only safe for refs/ottr
+ * and below — "refs" holds every branch of the repo. Returns null when the
  * namespace is ready, else a one-line error text naming the ref.
  */
 export function ensureFetchStageDir(
@@ -2839,25 +2853,64 @@ export function ensureFetchStageDir(
 			quarDir = mkdtempSync(path.join(mainPath, ".git", "ottr-quar-"));
 		return quarDir;
 	};
+	// OTTR-1631: a quarantine move is never silent again — the log carries the
+	// path and the found uid, so an operator can trace and restore what moved.
+	const quarLog = (rel: string, uid: number | null): void => {
+		const dir = quarDir === null ? "ottr-quar-*" : path.basename(quarDir);
+		console.warn(
+			`[refs] staging ${ref}: quarantined "${rel}" (uid ${uid ?? "unknown"}) into ${dir}`,
+		);
+	};
 	try {
 		fdStack.push(pinGitDir(mainPath));
 		let parentFd = fdStack[0]!;
-		for (const name of parts.slice(0, -1)) {
-			let pinned = pinServerChild(parentFd, name);
-			if ("fd" in pinned && fstatSync(pinned.fd).uid !== serverUid) {
-				closeSync(pinned.fd);
-				renameSync(
-					`/proc/self/fd/${parentFd}/${name}`,
-					path.join(quarantine(), name),
-				);
-				mkdirSync(`/proc/self/fd/${parentFd}/${name}`, { mode: 0o755 });
-				pinned = pinServerChild(parentFd, name);
-			} else if (!("fd" in pinned)) {
+		for (const [depth, name] of parts.slice(0, -1).entries()) {
+			const rel = `.git/${parts.slice(0, depth + 1).join("/")}`;
+			// OTTR-1631: "refs" is the shared parent of every branch, tag and note
+			// in the repo. The quarantine below is safe only for refs/ottr and
+			// below; a foreign owner or a hostile shape at "refs" fails the staging
+			// closed with the path and the found uid, and the name is never renamed
+			// and never recreated.
+			if (name === "refs") {
+				const pinned = pinServerChild(parentFd, name);
+				if ("fd" in pinned) {
+					const uid = fstatSync(pinned.fd).uid;
+					if (uid !== serverUid) {
+						closeSync(pinned.fd);
+						return `staging ${ref}: refusing "${rel}": owner uid ${uid} is not the server uid ${serverUid}`;
+					}
+					fdStack.push(pinned.fd);
+					parentFd = pinned.fd;
+					continue;
+				}
 				if ("refused" in pinned)
+					return `staging ${ref}: refusing "${rel}": a planted symlink or non-directory (${pinned.refused})`;
+				return `staging ${ref}: refusing: "${rel}" is missing`;
+			}
+			let pinned = pinServerChild(parentFd, name);
+			if ("fd" in pinned) {
+				const uid = fstatSync(pinned.fd).uid;
+				if (uid !== serverUid) {
+					closeSync(pinned.fd);
+					const target = quarantine();
 					renameSync(
 						`/proc/self/fd/${parentFd}/${name}`,
-						path.join(quarantine(), name),
+						path.join(target, name),
 					);
+					quarLog(rel, uid);
+					mkdirSync(`/proc/self/fd/${parentFd}/${name}`, { mode: 0o755 });
+					pinned = pinServerChild(parentFd, name);
+				}
+			} else {
+				if ("refused" in pinned) {
+					const uid = lstatUid(`/proc/self/fd/${parentFd}/${name}`);
+					const target = quarantine();
+					renameSync(
+						`/proc/self/fd/${parentFd}/${name}`,
+						path.join(target, name),
+					);
+					quarLog(rel, uid);
+				}
 				mkdirSync(`/proc/self/fd/${parentFd}/${name}`, { mode: 0o755 });
 				pinned = pinServerChild(parentFd, name);
 			}
@@ -2877,7 +2930,9 @@ export function ensureFetchStageDir(
 		}
 		if (st.isFile() && st.uid === serverUid && stagingLeafIsSha(parentFd, leaf))
 			return null;
-		renameSync(leafPath, path.join(quarantine(), leaf));
+		const target = quarantine();
+		renameSync(leafPath, path.join(target, leaf));
+		quarLog(`.git/${ref}`, st.uid);
 		return null;
 	} catch (err) {
 		return `staging ${ref} failed: ${errmsg(err)}`;

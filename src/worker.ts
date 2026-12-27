@@ -13,10 +13,13 @@ import {
 	touchRunMarkers,
 } from "./tmpsweep.ts";
 import {
+	bootDataRoots,
 	bootTurnIsolation,
 	ensureForkCapacity,
 	isolationEnabled,
+	runDataRoots,
 	turnHomesRoot,
+	workspaceRoot,
 } from "./turnUid.ts";
 import { serveWorker } from "./workers.ts";
 
@@ -41,10 +44,15 @@ if (import.meta.main) {
 	// and the dirs of the projects with a turn home take their project uid under the
 	// shared roots; every other entry there (alate's .alate, the mirror CA) keeps its
 	// owner. A non-root daemon gets one off note and no change.
-	const dataRoots = ["/workspace", "/data"] as const;
+	// OTTR-1631: boot keeps both roots (bootDataRoots) — its per-root pass
+	// respects the protected layout (a marked project dir is re-rooted, its
+	// tree is never chowned) — while the per-run close is /data only
+	// (runDataRoots): a /workspace/<project> close handed the checkout
+	// (.git/config, .git/hooks, .git/refs) to the turn for the run-prep
+	// window (OTTR-1632's live measurement).
 	for (const note of bootTurnIsolation(
 		homedir(),
-		[...dataRoots],
+		bootDataRoots(),
 		turnHomesRoot(),
 	))
 		console.log(`turn-uid: ${note}`);
@@ -81,8 +89,8 @@ if (import.meta.main) {
 			? {
 					homesRoot: turnHomesRoot(),
 					workerHome: homedir(),
-					dataRoots,
-					workspaceRoot: "/workspace",
+					dataRoots: runDataRoots(),
+					workspaceRoot: workspaceRoot(),
 				}
 			: null,
 	});

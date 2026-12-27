@@ -104,6 +104,40 @@ export function isolationEnabled(): boolean {
 export function turnHomesRoot(): string {
 	return process.env.OTTR_TURN_HOMES || "/turn-homes";
 }
+/** The workspace mount root: /workspace/<project> is a project's main checkout,
+ * the protected layout's (docs/specs/main-checkout-guard.md). The env override
+ * keeps tests off the live roots, like OTTR_TURN_HOMES. */
+export function workspaceRoot(): string {
+	return process.env.OTTR_WORKSPACE_ROOT || "/workspace";
+}
+
+/** The state-data root: /data/<project> holds a project's run state. */
+export function dataRoot(): string {
+	return process.env.OTTR_DATA_ROOT || "/data";
+}
+
+/**
+ * The production root lists, one exported place (OTTR-1631): src/worker.ts and
+ * the tests read the same values.
+ * - bootDataRoots: both roots, boot only. bootTurnIsolation's per-root pass
+ *   respects the protected layout (closeRootProjectDirs re-roots a marked
+ *   project dir to root:gid 0750 and never chowns its tree), so boot cannot
+ *   hand a main checkout to a turn uid; it covers the unprotected state roots
+ *   and re-roots a project dir that a crash left uid-owned.
+ * - runDataRoots: /data only. The per-run close hands the WHOLE
+ *   <root>/<project> tree to the uid with no marker check, so a /workspace
+ *   entry here handed .git/config, .git/hooks, .git/refs and refs/heads/main
+ *   to the turn for the run-prep window (OTTR-1632 measured seconds per run
+ *   start), and ensureFetchStageDir then saw the foreign-owned refs.
+ */
+export function bootDataRoots(): string[] {
+	return [workspaceRoot(), dataRoot()];
+}
+
+/** The per-run close's roots: the state-data root only (see bootDataRoots). */
+export function runDataRoots(): string[] {
+	return [dataRoot()];
+}
 
 /** Project names are single path segments with no field separators; anything
  * else is refused (fail closed). The colon and line breaks keep request names
@@ -725,6 +759,25 @@ function ownTreeFd(fd: number, ids: TurnIdentity): void {
 	chownTreeFd(fd, ids);
 	chmodSync(`/proc/self/fd/${fd}`, 0o700);
 }
+/**
+ * One run's ownership handover, in the order the /run handler uses it: first
+ * the per-run close hands the project's state dirs under `roots` to the
+ * project uid (closeProjectDir; the production roots are runDataRoots, /data
+ * only), then prepareRunWorkspace applies the protected layout to the
+ * checkout and hands the run cwd to the uid. One function so a test runs the
+ * same two steps in the same order the daemon runs.
+ */
+export function prepareRunOwnership(
+	roots: readonly string[],
+	workspaceRoot: string,
+	cwd: string,
+	ids: TurnIdentity,
+	project: string,
+	opts?: { mainFiles?: readonly string[] },
+): void {
+	for (const root of roots) closeProjectDir(join(root, project), ids);
+	prepareRunWorkspace(cwd, ids, workspaceRoot, project, opts);
+}
 
 /** Names a main-checkout run may open: one plain entry of the project dir,
  * never a path, `.git`, `.worktrees` or a dot name. */
@@ -1001,10 +1054,16 @@ function openMainFiles(
 	if (mainFiles.length > 0) closeDirFd(projectFd, "sticky", ids);
 }
 
-/** Owner root:gid and the fixed mode of a closed or sticky dir. */
+/** Owner root:gid and the fixed mode of a closed or sticky dir. A correct
+ * entry is left alone: a repeated chown or chmod of a correct entry would
+ * bump its ctime at every run start (OTTR-1631), and the spec's walks are
+ * once per marker. */
 function closeDirFd(fd: number, role: LayoutRole, ids: TurnIdentity): void {
+	const st = fstatSync(fd);
+	const mode = role === "sticky" ? 0o1770 : 0o750;
+	if (st.uid === 0 && st.gid === ids.gid && (st.mode & 0o7777) === mode) return;
 	chownSync(`/proc/self/fd/${fd}`, 0, ids.gid);
-	chmodSync(`/proc/self/fd/${fd}`, role === "sticky" ? 0o1770 : 0o750);
+	chmodSync(`/proc/self/fd/${fd}`, mode);
 }
 
 function rootOwnedMarker(gitFd: number): boolean {
@@ -1490,7 +1549,10 @@ function layoutEntry(
 			if (st.isFile() && st.nlink > 1) {
 				if (st.uid !== ids.uid)
 					replaceLinkedEntry(viaDir, entry, fd, st, ids.uid, ids);
-			} else {
+			} else if (st.uid !== ids.uid || st.gid !== ids.gid) {
+				// OTTR-1631: an entry that already carries the layout's owner
+				// keeps its ctime — a chown of a correct entry would dirty every
+				// run start.
 				chownSync(via, ids.uid, ids.gid);
 			}
 			if (st.isDirectory()) chownTreeFd(fd, ids);
@@ -1519,7 +1581,9 @@ function layoutEntry(
 				}
 				return null;
 			}
-			chownSync(via, 0, ids.gid);
+			// OTTR-1631: skip the chown of an already-correct server entry, like
+			// the chmod below skips an already-correct mode.
+			if (st.uid !== 0 || st.gid !== ids.gid) chownSync(via, 0, ids.gid);
 			const mode = st.mode & 0o1755;
 			if (mode !== (st.mode & 0o7777)) chmodSync(via, mode);
 		}
@@ -1616,8 +1680,9 @@ function markerIsRootOwned(projectDir: string): boolean {
  * `.git/refs/ottr` is never chowned in place: a turn-created entry there is a
  * plant (OTTR-1559), and it moves whole into a root-only quarantine dir in the
  * closed `.git` (ensureFetchStageDir's convention, contents kept; a later pass
- * gives the moved copy to root there, where no git path reads it). Returns the
- * count fixed.
+ * gives the moved copy to root there, where no git path reads it), under its own
+ * path below the git dir so two plants that share a leaf name cannot overwrite
+ * one another (OTTR-1631). Returns the count fixed.
  */
 export function fixLayoutOwners(projectDir: string, ids: TurnIdentity): number {
 	const drift = layoutOwnerDrift(projectDir, ids, Number.POSITIVE_INFINITY);
@@ -1647,7 +1712,16 @@ export function fixLayoutOwners(projectDir: string, ids: TurnIdentity): number {
 					quarDir = mkdtempSync(join(projectDir, ".git", "ottr-quar-"));
 				const parentFd = pinUnder(projectFd, parts);
 				try {
-					renameSync(`/proc/self/fd/${parentFd}/${name}`, join(quarDir, name));
+					// OTTR-1631: the target is the move's own path below the git dir,
+					// not the bare leaf name. Two staging plants can share a leaf name
+					// (a fetch/main beside a gate/main): a second rename onto the first
+					// leaf would silently replace it, or fail on its shape.
+					const below = parts.slice(1); // below ".git"
+					mkdirSync(join(quarDir, ...below), { recursive: true });
+					renameSync(
+						`/proc/self/fd/${parentFd}/${name}`,
+						join(quarDir, ...below, name),
+					);
 					fixed++;
 				} catch (err) {
 					if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;

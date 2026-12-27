@@ -22,6 +22,7 @@ import {
 	statSync,
 	symlinkSync,
 	truncateSync,
+	unlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
@@ -7407,13 +7408,30 @@ describe("server ref writes (OTTR-1553)", () => {
 			}
 			// A planted symlink at refs/ottr moves into the quarantine and the name is
 			// rebuilt as a real directory; the hostile shape itself survives there.
+			// OTTR-1631: the move is logged with the path, the found uid and the
+			// quarantine dir — the incident's move was silent.
 			const g = fixture();
 			try {
 				const outside = mkdtempSync(join(tmpdir(), "ottr-refw-hostile-"));
 				symlinkSync(outside, join(gitdir(g.main), "refs", "ottr"));
-				expect(
-					ensureFetchStageDir(g.main, "refs/ottr/fetch/main", uid),
-				).toBeNull();
+				const logged: string[] = [];
+				const origWarn = console.warn;
+				console.warn = (line: unknown) => {
+					logged.push(String(line));
+				};
+				let staged: string | null = null;
+				try {
+					staged = ensureFetchStageDir(g.main, "refs/ottr/fetch/main", uid);
+				} finally {
+					console.warn = origWarn;
+				}
+				expect(staged).toBeNull();
+				expect(logged).toHaveLength(1);
+				expect(logged[0]).toMatch(
+					new RegExp(
+						`^\\[refs\\] staging refs/ottr/fetch/main: quarantined "\\.git/refs/ottr" \\(uid ${uid}\\) into ottr-quar-[A-Za-z0-9]+$`,
+					),
+				);
 				const rebuilt = lstatSync(join(gitdir(g.main), "refs", "ottr"));
 				expect(rebuilt.isDirectory() && !rebuilt.isSymbolicLink()).toBe(true);
 				const quars = readdirSync(gitdir(g.main)).filter((n) =>
@@ -7452,8 +7470,12 @@ describe("server ref writes (OTTR-1553)", () => {
 			} finally {
 				rmSync(h.dir, { recursive: true, force: true });
 			}
-			// A foreign-uid chain (serverUid = uid + 1): the whole planted chain moves into
-			// the quarantine and a server-owned chain comes back.
+			// OTTR-1631: a foreign-owned ".git/refs" (serverUid = uid + 1) is the
+			// incident shape: the old walk renamed the whole shared refs tree into
+			// the quarantine and every branch vanished. Now the staging fails closed
+			// with the path and the found uid, every ref stays, and no quarantine is
+			// paid for. The serverUid parameter keeps the fixture root-free: the test
+			// process owns the chain, so uid + 1 is foreign without CAP_CHOWN.
 			const k = fixture();
 			try {
 				mkdirSync(join(gitdir(k.main), "refs/ottr/fetch"), { recursive: true });
@@ -7462,27 +7484,57 @@ describe("server ref writes (OTTR-1553)", () => {
 					join(gitdir(k.main), "refs/ottr/fetch/main"),
 					`${planted}\n`,
 				);
-				expect(
-					ensureFetchStageDir(k.main, "refs/ottr/fetch/main", uid + 1),
-				).toBeNull();
-				expect(existsSync(join(gitdir(k.main), "refs/ottr/fetch/main"))).toBe(
-					false,
+				const refsBefore = run(k.main, "for-each-ref", "--format=%(refname)");
+				expect(refsBefore).toContain("refs/heads/main");
+				expect(ensureFetchStageDir(k.main, "refs/ottr/pr/1", uid + 1)).toMatch(
+					/^staging refs\/ottr\/pr\/1: refusing "\.git\/refs": owner uid \d+ is not the server uid \d+$/,
 				);
-				const quars = readdirSync(gitdir(k.main)).filter((n) =>
-					n.startsWith("ottr-quar-"),
+				// kills: the refs guard's return paths — the walk must stop at "refs"
+				// before any rename, any rebuild and any leaf check.
+				expect(run(k.main, "for-each-ref", "--format=%(refname)")).toBe(
+					refsBefore,
 				);
-				expect(quars).toHaveLength(1);
+				expect(existsSync(join(gitdir(k.main), "refs/ottr/pr"))).toBe(false);
 				expect(
-					readFileSync(
-						join(gitdir(k.main), quars[0]!, "refs/ottr/fetch/main"),
-						"utf8",
-					),
+					readdirSync(gitdir(k.main)).filter((n) => n.startsWith("ottr-quar-")),
+				).toEqual([]);
+				expect(
+					readFileSync(join(gitdir(k.main), "refs/ottr/fetch/main"), "utf8"),
 				).toBe(`${planted}\n`);
-				expect(statSync(join(gitdir(k.main), "refs/ottr")).isDirectory()).toBe(
-					true,
-				);
 			} finally {
 				rmSync(k.dir, { recursive: true, force: true });
+			}
+			// The other hostile refs shapes fail closed the same way: a planted
+			// symlink at "refs" is never moved, and a missing "refs" is never
+			// recreated. Each refusal names ".git/refs" and moves nothing.
+			const l = fixture();
+			try {
+				const outside = mkdtempSync(join(tmpdir(), "ottr-refs-hostile-"));
+				renameSync(join(gitdir(l.main), "refs"), join(l.dir, "refs-held"));
+				symlinkSync(outside, join(gitdir(l.main), "refs"));
+				// The errno is host-dependent: O_NOFOLLOW|O_DIRECTORY on a symlink
+				// final component reports ELOOP here and ENOTDIR on some kernels —
+				// pinServerChild refuses both, and so does the guard's text.
+				expect(ensureFetchStageDir(l.main, "refs/ottr/pr/1", uid)).toMatch(
+					/^staging refs\/ottr\/pr\/1: refusing "\.git\/refs": a planted symlink or non-directory \((ELOOP|ENOTDIR)\)$/,
+				);
+				expect(readlinkSync(join(gitdir(l.main), "refs"))).toBe(outside);
+				expect(readdirSync(outside)).toEqual([]);
+				expect(
+					readdirSync(gitdir(l.main)).filter((n) => n.startsWith("ottr-quar-")),
+				).toEqual([]);
+				// A missing "refs" is refused, never recreated.
+				unlinkSync(join(gitdir(l.main), "refs"));
+				expect(ensureFetchStageDir(l.main, "refs/ottr/pr/1", uid)).toBe(
+					`staging refs/ottr/pr/1: refusing: ".git/refs" is missing`,
+				);
+				expect(existsSync(join(gitdir(l.main), "refs"))).toBe(false);
+				expect(
+					readdirSync(gitdir(l.main)).filter((n) => n.startsWith("ottr-quar-")),
+				).toEqual([]);
+				rmSync(outside, { recursive: true, force: true });
+			} finally {
+				rmSync(l.dir, { recursive: true, force: true });
 			}
 		}, 60_000);
 
@@ -8566,8 +8618,9 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 			} finally {
 				rmSync(a.dir, { recursive: true, force: true });
 			}
-			// A foreign-uid chain (serverUid = uid + 1): the whole planted tree moves into
-			// the quarantine, the rebuild carries 0755, and no fd stays open.
+			// OTTR-1631: a foreign ".git/refs" (serverUid = uid + 1) never quarantines
+			// the shared refs tree. The staging fails closed, every ref and mode stays
+			// as it was, and no fd and no quarantine stay behind.
 			const b = fixture();
 			try {
 				mkdirSync(join(gitdir(b.main), "refs/ottr/fetch"), { recursive: true });
@@ -8576,33 +8629,72 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 					join(gitdir(b.main), "refs/ottr/fetch/main"),
 					`${planted}\n`,
 				);
-				// kills: src/worktree.ts:2269 [CallExpression] the foreign fd closes before
-				// the rename
-				// kills: src/worktree.ts:2274 [ObjectLiteral] the rebuild mkdir carries mode
-				// 0755: with the umask cleared, the default mode lands 0777, the source's
-				// 0o755 lands 0755
-				const old = process.umask(0o000);
-				try {
-					expect(
-						ensureFetchStageDir(b.main, "refs/ottr/fetch/main", uid + 1),
-					).toBeNull();
-				} finally {
-					process.umask(old);
-				}
-				expect(statSync(join(gitdir(b.main), "refs")).mode & 0o777).toBe(0o755);
-				const quars = quarDirs(b.main);
-				expect(quars).toHaveLength(1);
+				const refsBefore = run(b.main, "for-each-ref", "--format=%(refname)");
 				expect(
-					readFileSync(
-						join(gitdir(b.main), quars[0]!, "refs/ottr/fetch/main"),
-						"utf8",
-					),
-				).toBe(`${planted}\n`);
+					ensureFetchStageDir(b.main, "refs/ottr/fetch/main", uid + 1),
+				).toMatch(/refusing "\.git\/refs": owner uid \d+/);
+				expect(run(b.main, "for-each-ref", "--format=%(refname)")).toBe(
+					refsBefore,
+				);
+				expect(statSync(join(gitdir(b.main), "refs")).mode & 0o777).toBe(0o755);
+				expect(quarDirs(b.main)).toEqual([]);
 				expect(fdsUnder(b.dir)).toEqual([]);
 			} finally {
 				rmSync(b.dir, { recursive: true, force: true });
 			}
 		}, 60_000);
+
+		rootTest(
+			"ensureFetchStageDir quarantines a foreign-uid chain below refs",
+			() => {
+				// Root only: the uid-mismatch branch needs a component below refs whose
+				// owner differs from serverUid. A foreign ".git/refs" itself is refused
+				// first (OTTR-1631), so with every fixture dir owned by one uid no
+				// non-root serverUid reaches this branch: any uid that misses a
+				// component below refs misses refs first. Root chowns the component
+				// instead.
+				// kills: the foreign fd closes before the rename (the fd probe below
+				// catches a kept-open pin).
+				// kills: the rebuild mkdir carries mode 0755: with the umask cleared,
+				// the default mode lands 0777, the source's 0o755 lands 0755.
+				const uid = process.getuid?.() ?? 0;
+				const f = fixture();
+				try {
+					mkdirSync(join(gitdir(f.main), "refs/ottr/fetch"), {
+						recursive: true,
+					});
+					const planted = sha(f.bare, "main");
+					writeFileSync(
+						join(gitdir(f.main), "refs/ottr/fetch/main"),
+						`${planted}\n`,
+					);
+					chownSync(join(gitdir(f.main), "refs", "ottr"), 65534, 65534);
+					const old = process.umask(0o000);
+					try {
+						expect(
+							ensureFetchStageDir(f.main, "refs/ottr/fetch/main", uid),
+						).toBeNull();
+					} finally {
+						process.umask(old);
+					}
+					const quars = quarDirs(f.main);
+					expect(quars).toHaveLength(1);
+					expect(
+						readFileSync(
+							join(gitdir(f.main), quars[0]!, "ottr/fetch/main"),
+							"utf8",
+						),
+					).toBe(`${planted}\n`);
+					expect(
+						statSync(join(gitdir(f.main), "refs", "ottr")).mode & 0o777,
+					).toBe(0o755);
+					expect(fdsUnder(f.dir)).toEqual([]);
+				} finally {
+					rmSync(f.dir, { recursive: true, force: true });
+				}
+			},
+			60_000,
+		);
 
 		test("ensureFetchStageDir fails closed when the gitdir cannot be pinned", async () => {
 			const f = fixture();
