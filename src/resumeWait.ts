@@ -33,9 +33,9 @@ export function parseResumeAfter(
 	const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
 	const monthDays = month === 2 && leap ? 29 : (MONTH_DAYS[month - 1] ?? 0);
 	if (day < 1 || day > monthDays) return { ok: false, why: "invalid" };
-	if (m[4] !== undefined) {
+	if (m[4] !== undefined && m[5] !== undefined) {
 		const hour = Number(m[4]);
-		const minute = Number(m[5]!);
+		const minute = Number(m[5]);
 		const second = m[6] !== undefined ? Number(m[6]) : 0;
 		if (hour > 23 || minute > 59 || second > 59)
 			return { ok: false, why: "invalid" };

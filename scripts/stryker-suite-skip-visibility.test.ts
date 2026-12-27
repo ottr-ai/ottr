@@ -210,6 +210,7 @@ test("a suite gated by describeWhen(false) registers nothing and both counts agr
 				'describeWhen(false)("gated suite", () => {',
 				"\tafterAll(() => {});",
 				'\tfor (const c of ["a", "b"]) {',
+				// biome-ignore lint/suspicious/noTemplateCurlyInString: the fixture text must hold a literal `${c}` for the scanner under test
 				"\t\ttest(`case ${c}`, () => {});",
 				"\t}",
 				"});",

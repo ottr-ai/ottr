@@ -86,7 +86,8 @@ export function stepsEvidence(report: string): string {
 	if (start === -1) return report.slice(0, 2000);
 	let end = lines.length;
 	for (let i = start + 1; i < lines.length; i++) {
-		if (/^##\s/.test(lines[i]!)) {
+		const line = lines[i];
+		if (line !== undefined && /^##\s/.test(line)) {
 			end = i;
 			break;
 		}
