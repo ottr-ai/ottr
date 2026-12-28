@@ -11814,6 +11814,34 @@ describe("the half-done review checkout (OTTR-1664)", () => {
 	);
 
 	posixTest(
+		"a missing head blob fails the recovery instead of a lazy fetch",
+		async () => {
+			const { main, wt, admin, late, anchor } = await wide();
+			await killMidCheckout({ wt, admin, late });
+			// The partial-write shape, so the prefix check really runs for f001, and
+			// its blob is gone from the object store (what a partial clone looks like
+			// on disk). The raw cat-file must fail the read — GIT_NO_LAZY_FETCH=1 —
+			// so the recovery refuses instead of starting a fetch whose transport
+			// the repo config could steer.
+			writeFileSync(join(wt, "f001.txt"), lateContent(1).slice(0, 20));
+			const blob = await must(main, "rev-parse", `${late}:f001.txt`);
+			rmSync(join(main, ".git", "objects", blob.slice(0, 2), blob.slice(2)), {
+				force: true,
+			});
+
+			const r = await checkoutWorktreeDetached(wt, late, anchor);
+			expect(r.code).not.toBe(0);
+			expect(r.stderr).toContain("would be overwritten by checkout");
+			// The killed-checkout state is untouched: the tree still sits mid-rewrite.
+			expect(readFileSync(join(wt, "f000.txt"), "utf8")).toBe(lateContent(0));
+			expect(readFileSync(join(admin, "HEAD"), "utf8")).toBe(
+				"ref: refs/heads/card\n",
+			);
+		},
+		60_000,
+	);
+
+	posixTest(
 		"a same-size foreign rewrite of a rewritten path still refuses",
 		async () => {
 			const { wt, admin, late, anchor } = await wide();

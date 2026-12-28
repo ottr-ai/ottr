@@ -2277,11 +2277,21 @@ async function worktreeHoldsPrefixOfHead(
 		return false; // vanished between the status and this read: not a finished write
 	}
 	if (disk.length >= CAP) return false;
-	// The same minimal env the stub's own reads run under: the blob comes from the
-	// shared object store, and cat-file runs no filter, hook or network transport.
+	// The same minimal env the stub's own reads run under, plus the guard
+	// gitEnv() gives every plain local call: GIT_NO_LAZY_FETCH=1 makes a missing
+	// blob fail the read instead of starting the lazy promisor fetch, whose
+	// transport re-reads the repo config a turn writes (R5-1) and runs its
+	// planted uploadpack — the raw child carries no transport pins of its own,
+	// so a missing blob must fail here and the recovery refuse (fail closed;
+	// a half-written file implies the checkout was writing the blob, so the
+	// honest states always had the blob).
 	const child = Bun.spawn([gitExe(), "cat-file", "blob", `${sha}:${p}`], {
 		cwd: wt,
-		env: { GIT_DIR: s.dir, GIT_OBJECT_DIRECTORY: s.objectsDir },
+		env: {
+			GIT_DIR: s.dir,
+			GIT_OBJECT_DIRECTORY: s.objectsDir,
+			GIT_NO_LAZY_FETCH: "1",
+		},
 		stdin: "ignore",
 		stdout: "pipe",
 		stderr: "ignore",
