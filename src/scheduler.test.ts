@@ -2617,27 +2617,33 @@ describe("review check policy", () => {
 			expect(parseCheckVerdicts('[{"id":1,"keep":true,"reason":""}]')).toEqual([
 				{ id: 1, keep: true, reason: "" },
 			]);
+			// The array is no longer the reply's tail, so the reply is invalid.
 			expect(
 				parseCheckVerdicts(
 					'preamble [ {"id":2,"keep":false,"reason":" dup "} ] tail',
 				),
+			).toBeNull();
+			expect(
+				parseCheckVerdicts('[ {"id":2,"keep":false,"reason":" dup "} ]'),
 			).toEqual([{ id: 2, keep: false, reason: "dup" }]);
 		});
 
-		test("skips malformed entries instead of failing the run", () => {
+		test("a malformed entry invalidates the whole reply", () => {
 			expect(
 				parseCheckVerdicts('[{"id":1,"keep":true,"reason":""},{"bad":1},3]'),
-			).toEqual([{ id: 1, keep: true, reason: "" }]);
+			).toBeNull();
+			expect(
+				parseCheckVerdicts('[{"id":1,"keep":true,"reason":"x","extra":1}]'),
+			).toBeNull();
 		});
 
 		test("null without a JSON array, without valid JSON, or without JSON Lines", () => {
 			expect(parseCheckVerdicts("no json here")).toBeNull();
 			expect(parseCheckVerdicts("[not json]")).toBeNull();
 			expect(parseCheckVerdicts("")).toBeNull();
-			// A single JSON object is a one-line JSON Lines document: malformed entries
-			// are skipped, so a bare non-verdict object reads as an empty set (the caller
-			// retries an empty set instead of dropping every finding).
-			expect(parseCheckVerdicts('{"id":1}')).toEqual([]);
+			// A bare object parses but is no verdict entry: the strict shape invalidates
+			// the whole reply instead of reading it as an empty set.
+			expect(parseCheckVerdicts('{"id":1}')).toBeNull();
 			expect(parseCheckVerdicts('{"id":1,"keep":true,"reason":" x "}')).toEqual(
 				[{ id: 1, keep: true, reason: "x" }],
 			);
@@ -2654,17 +2660,24 @@ describe("review check policy", () => {
 			]);
 		});
 
-		test("brackets inside reasons and a trailing note do not cut the JSON short", () => {
-			// A "]" in the note behind the array sent the old last-"]" slice past the
-			// array's own close and the whole verdict set was lost to a retry.
+		test("brackets and quotes inside reasons do not cut the JSON short", () => {
 			expect(
 				parseCheckVerdicts(
-					'[{"id":1,"keep":true,"reason":"empty list []"},{"id":2,"keep":false,"reason":"see {docs} \\"here\\""}] — see note [2].',
+					'[{"id":1,"keep":true,"reason":"empty list []"},{"id":2,"keep":false,"reason":"see {docs} \\"here\\""}]',
 				),
 			).toEqual([
 				{ id: 1, keep: true, reason: "empty list []" },
 				{ id: 2, keep: false, reason: 'see {docs} "here"' },
 			]);
+		});
+
+		test("a trailing note behind the answer invalidates the reply", () => {
+			// The array is no longer the reply's tail, so the check retries.
+			expect(
+				parseCheckVerdicts(
+					'[{"id":1,"keep":true,"reason":"empty list []"}] — see note [2].',
+				),
+			).toBeNull();
 		});
 
 		test("JSON Lines reads like the array form, blank lines included", () => {
@@ -2737,6 +2750,98 @@ describe("review check policy", () => {
 						const text = `${lead}${JSON.stringify(quoted)}\n\nMy verdict:\n${JSON.stringify(real)}`;
 						// Two verdict arrays are invalid, so the check retries (strict rule).
 						expect(parseCheckVerdicts(text)).toBeNull();
+					},
+				),
+			);
+		});
+		// The quoted verdict copy and the real answer, shared by the tests below.
+		const A =
+			'[{"id":1,"keep":false,"reason":"quoted"},{"id":2,"keep":false,"reason":"quoted"}]';
+		const B =
+			'[{"id":1,"keep":true,"reason":"real"},{"id":2,"keep":true,"reason":"real"}]';
+
+		test("quoted verdict arrays behind prose with unbalanced brackets or quotes are invalid (OTTR-1654)", () => {
+			// The quote carries a keep key before the answer, so the reply is invalid
+			// whatever the prose around it does (OTTR-1654: the quote won, every finding
+			// dropped and the release published). The check retries.
+			expect(
+				parseCheckVerdicts(
+					`quote: ${A}\nThe loop range [0, n) is off by one.\nverdict:\n${B}`,
+				),
+			).toBeNull();
+			expect(
+				parseCheckVerdicts(`quote: ${A}\nThe 5" size is wrong.\n${B}`),
+			).toBeNull();
+			// The answer with a trailing comma is not JSON at all.
+			expect(
+				parseCheckVerdicts(`quote: ${A}\n[${B.slice(1, -1)},]`),
+			).toBeNull();
+			expect(parseCheckVerdicts(`quote: ${A}\n[My verdict: ${B}]`)).toBeNull();
+			// The answer as JSON Lines behind the quote.
+			expect(
+				parseCheckVerdicts(
+					`quote: ${A}\n{"id":1,"keep":true,"reason":"real"}\n{"id":2,"keep":true,"reason":"real"}`,
+				),
+			).toBeNull();
+			// A JSON Lines entry whose extra field holds the quote: strict shape.
+			expect(
+				parseCheckVerdicts(
+					`{"id":1,"keep":true,"reason":"real","quote":${A}}\n{"id":2,"keep":true,"reason":"real"}`,
+				),
+			).toBeNull();
+		});
+
+		test("prose with brackets, quotes and a fence before the answer still reads the real verdicts", () => {
+			const real = [
+				{ id: 1, keep: true, reason: "real" },
+				{ id: 2, keep: true, reason: "real" },
+			];
+			expect(
+				parseCheckVerdicts(
+					`The loop range [0, n) is off by one.\nThe 5" size is wrong.\n\`\`\`json\n${B}\n\`\`\``,
+				),
+			).toEqual(real);
+			expect(
+				parseCheckVerdicts(
+					`The loop range [0, n) is off by one.\nThe 5" size is wrong.\nMy notes:\n${B}`,
+				),
+			).toEqual(real);
+		});
+
+		test("a quoted verdict array after the answer is invalid", () => {
+			expect(
+				parseCheckVerdicts(`${B}\nNote: the draft ${A} was wrong.`),
+			).toBeNull();
+			expect(parseCheckVerdicts(`${B}\n${A}`)).toBeNull();
+		});
+
+		test("property: prose with stray brackets, quotes, fences and quoted arrays never yields anything but the real verdicts or null", () => {
+			fc.assert(
+				fc.property(
+					fc.array(
+						fc.constantFrom(
+							"The loop range [0, n) is off by one.",
+							'The 5" size is wrong.',
+							"```",
+							"```json",
+							"My verdict:",
+							"Review notes:",
+							"Draft:",
+							`draft: ${A}`,
+						),
+						{ minLength: 0, maxLength: 5 },
+					),
+					fc.array(verdictArb, { minLength: 1, maxLength: 12 }),
+					fc.constantFrom("array", "lines"),
+					(lead, real, form) => {
+						const answer =
+							form === "array"
+								? JSON.stringify(real)
+								: real.map((e) => JSON.stringify(e)).join("\n");
+						const reply =
+							lead.length > 0 ? `${lead.join("\n")}\n${answer}` : answer;
+						const parsed = parseCheckVerdicts(reply);
+						if (parsed !== null) expect(parsed).toEqual(real);
 					},
 				),
 			);

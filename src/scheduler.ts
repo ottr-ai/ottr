@@ -1236,23 +1236,60 @@ export interface CheckVerdict {
 	reason: string;
 }
 
-/** Parses the check run's final message into verdicts; null when the text holds neither
- * a valid verdict array nor JSON Lines verdict objects (the run failed and retries).
- * The array form must be the reply's one top-level verdict array: a quoted or drafted
- * copy before the real answer is a second one, and the text is invalid (OTTR-1635 — the
- * first array won, a quoted verdict set dropped every finding, the release published).
- * Both forms are read bracket-aware, so brackets inside a reason never cut the JSON
- * short (CLIP-355: JSON Lines whose first reason held "[]" parsed as an empty array and
- * every finding dropped). Malformed entries are skipped: they surface per finding as
- * "the check gave no verdict" instead of failing the whole run. */
+/** Parses the check run's final message into verdicts; null when no suffix of the reply
+ * is a valid verdict (the run failed and retries), [] for an empty verdict set (the
+ * caller judges completeness). The rule is strict-tail: the answer must be a suffix of
+ * the trimmed reply that starts at a line start and runs to the end, wrapped in at most
+ * one code fence. Candidates run from the whole reply down, and the first one that is
+ * JSON at all — one array, or JSON Lines with every line parsing — is the answer. Every
+ * entry must then be a plain object with exactly the keys id, keep and reason, and the
+ * ids must be unique; anything else invalidates the whole reply. A verdict-shaped
+ * `keep:` key in the text before the answer invalidates it too (OTTR-1635 and OTTR-1654
+ * — a quoted verdict array plus prose holding an unbalanced `[` or a lone `"` used to
+ * win and the release published with no findings). */
 export function parseCheckVerdicts(text: string): CheckVerdict[] | null {
-	return extractVerdictArray(text) ?? parseVerdictLines(text);
+	const reply = text.trim();
+	if (reply === "") return null;
+	let start = 0;
+	while (start < reply.length) {
+		const entries = readVerdictBody(stripFence(reply.slice(start)));
+		if (entries === null) {
+			// Not JSON at all: the next line start holds the next candidate.
+			const nl = reply.indexOf("\n", start);
+			if (nl === -1) return null;
+			start = nl + 1;
+			continue;
+		}
+		const verdicts: CheckVerdict[] = [];
+		const ids = new Set<number>();
+		for (const entry of entries) {
+			const v = toCheckVerdict(entry);
+			// A malformed entry or a duplicate id invalidates the whole reply.
+			if (v === null || ids.has(v.id)) return null;
+			ids.add(v.id);
+			verdicts.push(v);
+		}
+		// A keep key in the text before the answer is a quoted verdict: invalid.
+		if (hasVerdictKey(reply.slice(0, start))) return null;
+		return verdicts;
+	}
+	return null;
 }
 
-/** The verdict entry of one parsed JSON value, else null (the entry is skipped). */
+/** The verdict entry of one parsed JSON value, else null. The shape is strict: exactly
+ * the own keys id, keep and reason, with id an integer number, keep a boolean and
+ * reason a string (trimmed in the result); any other shape is no verdict entry. */
 function toCheckVerdict(v: unknown): CheckVerdict | null {
 	if (typeof v !== "object" || v === null) return null;
 	const r = v as Record<string, unknown>;
+	const keys = Object.keys(r);
+	if (
+		keys.length !== 3 ||
+		!keys.includes("id") ||
+		!keys.includes("keep") ||
+		!keys.includes("reason")
+	)
+		return null;
 	if (
 		typeof r.id !== "number" ||
 		!Number.isInteger(r.id) ||
@@ -1263,99 +1300,52 @@ function toCheckVerdict(v: unknown): CheckVerdict | null {
 	return { id: r.id, keep: r.keep, reason: r.reason.trim() };
 }
 
-/** Reads the reply's one verdict array. Every top-level `[`...`]` span is scanned, and a
- * span counts as a verdict array when it parses into an array with at least one verdict
- * entry. More than one verdict array is invalid: the quoted copy must not win, so the
- * check retries. One verdict array beats a verdict-less array (an empty `[]`, a `[2]`
- * note — prose brackets), which alone still reads as an empty set. Null when invalid,
- * when nothing closes, or when there is no array. */
-function extractVerdictArray(text: string): CheckVerdict[] | null {
-	let verdicts: CheckVerdict[] | null = null;
-	let emptySet = false;
-	let start = firstTopLevel(text, 0);
-	while (start !== -1) {
-		const end = matchingBracket(text, start);
-		if (end === -1) break; // unterminated: nothing later is provably top level
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(text.slice(start, end + 1));
-		} catch {
-			parsed = null;
-		}
-		if (Array.isArray(parsed)) {
-			const vs = parsed
-				.map(toCheckVerdict)
-				.filter((v): v is CheckVerdict => v !== null);
-			if (vs.length > 0) {
-				if (verdicts !== null) return null; // quoted copy + real answer: invalid
-				verdicts = vs;
-			} else {
-				emptySet = true;
-			}
-		}
-		start = firstTopLevel(text, end + 1);
+/** Reads the candidate body as JSON: one array yields the array's items as entries,
+ * anything else reads as JSON Lines, where every non-empty trimmed line must parse and
+ * each parsed value is an entry. A body with no line, or one line that is not JSON,
+ * returns null: the candidate is not JSON at all and the next candidate is tried. */
+function readVerdictBody(body: string): unknown[] | null {
+	let whole: unknown;
+	try {
+		whole = JSON.parse(body);
+	} catch {
+		whole = null;
 	}
-	if (verdicts !== null) return verdicts;
-	return emptySet ? [] : null;
-}
-
-/** Reads JSON Lines: every non-empty line must parse as JSON (one verdict object per
- * line). One unparseable line means the text is not JSON Lines and the read fails. */
-function parseVerdictLines(text: string): CheckVerdict[] | null {
-	const lines = text
+	if (Array.isArray(whole)) return whole;
+	const lines = body
 		.split("\n")
 		.map((line) => line.trim())
 		.filter((line) => line !== "");
 	if (lines.length === 0) return null;
-	const out: CheckVerdict[] = [];
+	const entries: unknown[] = [];
 	for (const line of lines) {
-		let parsed: unknown;
 		try {
-			parsed = JSON.parse(line);
+			entries.push(JSON.parse(line));
 		} catch {
-			return null;
-		}
-		const v = toCheckVerdict(parsed);
-		if (v !== null) out.push(v);
-	}
-	return out;
-}
-
-/** The index of the first `[` at or after `from` and outside any JSON string literal,
- * else -1. The string state builds from the text start, so a stray quote before `from`
- * hides the brackets after it. */
-function firstTopLevel(text: string, from: number): number {
-	let inString = false;
-	for (let i = 0; i < text.length; i++) {
-		const c = text[i]!;
-		if (inString) {
-			if (c === "\\")
-				i++; // the escape skips the next char, a quote included
-			else if (c === '"') inString = false;
-		} else if (c === '"') inString = true;
-		else if (c === "[" && i >= from) return i;
-	}
-	return -1;
-}
-
-/** The index of the `]` that closes the `[` at `start`, ignoring strings and nested
- * arrays, else -1. */
-function matchingBracket(text: string, start: number): number {
-	let depth = 0;
-	let inString = false;
-	for (let i = start; i < text.length; i++) {
-		const c = text[i]!;
-		if (inString) {
-			if (c === "\\") i++;
-			else if (c === '"') inString = false;
-		} else if (c === '"') inString = true;
-		else if (c === "[") depth++;
-		else if (c === "]") {
-			depth--;
-			if (depth === 0) return i;
+			return null; // one line that is not JSON: not JSON Lines either
 		}
 	}
-	return -1;
+	return entries;
+}
+
+/** Strips one wrapping code fence: the first line starts with ``` and the trimmed last
+ * line is ``` over more than one line. Any other candidate is used as is. */
+function stripFence(candidate: string): string {
+	const lines = candidate.split("\n");
+	if (
+		lines.length > 1 &&
+		lines[0]!.startsWith("```") &&
+		lines[lines.length - 1]!.trim() === "```"
+	)
+		return lines.slice(1, -1).join("\n");
+	return candidate;
+}
+
+/** True when the text holds a verdict-shaped keep key: `"keep":` or `keep:`, quotes
+ * optional, whitespace allowed before the colon, word-bounded so `doorkeeper:` stays
+ * prose. Pure. */
+function hasVerdictKey(text: string): boolean {
+	return /(?<!\w)"?keep"?\s*:/.test(text);
 }
 
 /** Splits the selected findings into kept and dropped by the check's verdicts. A finding
