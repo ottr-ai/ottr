@@ -284,7 +284,7 @@ describe("issueCardPrompt", () => {
 		expect(p).toContain("TITLE\n<<<DATA\nt [fence marker removed] x\nDATA>>>");
 	});
 
-	test("whatever the issue text, the prompt holds exactly two fenced blocks", () => {
+	test("whatever the issue text, the prompt holds exactly two fenced blocks", async () => {
 		const piece = fc.constantFrom(
 			"<<<DATA",
 			"DATA>>>",
@@ -296,7 +296,7 @@ describe("issueCardPrompt", () => {
 			"[fence marker removed]",
 		);
 		const text = fc.array(piece, { maxLength: 30 }).map((a) => a.join(""));
-		fc.assert(
+		await fc.assert(
 			fc.property(text, text, (title, body) => {
 				const p = issueCardPrompt({ repo: "o/r", number: 7, title, body });
 				expect(p.match(/<<<DATA/g)?.length).toBe(2);

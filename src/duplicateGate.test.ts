@@ -418,7 +418,7 @@ describe("parseDupVerdict", () => {
 		expect(v.matches).toEqual(matches.slice(0, 10) as DupVerdict["matches"]);
 	});
 
-	test("property: only RangeError escapes, and an accepted verdict names only known ids and paths", () => {
+	test("property: only RangeError escapes, and an accepted verdict names only known ids and paths", async () => {
 		const ref = fc.oneof(
 			fc.constantFrom(
 				"OTTR-1",
@@ -466,7 +466,7 @@ describe("parseDupVerdict", () => {
 		const raw = fc
 			.tuple(fc.oneof(answer, fc.json(), fc.string()), fc.boolean())
 			.map(([s, fence]) => (fence ? `\`\`\`json\n${s}\n\`\`\`` : s));
-		fc.assert(
+		await fc.assert(
 			fc.property(raw, (s) => {
 				let v: DupVerdict;
 				try {

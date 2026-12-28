@@ -1116,8 +1116,8 @@ describe("ledger and id validation properties (OTTR-1132)", () => {
 		recovery: fc.array(fc.record({ id: layerId, since }), { maxLength: 6 }),
 	});
 
-	test("an accepted id is one path segment", () => {
-		fc.assert(
+	test("an accepted id is one path segment", async () => {
+		await fc.assert(
 			fc.property(fc.string({ maxLength: 300 }), (id) => {
 				if (!isLayerId(id)) return;
 				expect(basename(id)).toBe(id);
@@ -1130,15 +1130,15 @@ describe("ledger and id validation properties (OTTR-1132)", () => {
 		);
 	});
 
-	test("a valid ledger round-trips through its text", () => {
-		fc.assert(
+	test("a valid ledger round-trips through its text", async () => {
+		await fc.assert(
 			fc.property(ledger, (l) => {
 				expect(parseLayerLedger(ledgerText(l))).toEqual(l);
 			}),
 		);
 	});
 
-	test("any other input either fails closed or parses to valid rows only", () => {
+	test("any other input either fails closed or parses to valid rows only", async () => {
 		const input = fc.oneof(
 			fc.string(),
 			fc.jsonValue().map((v) => JSON.stringify(v)),
@@ -1149,7 +1149,7 @@ describe("ledger and id validation properties (OTTR-1132)", () => {
 			}),
 			ledger.map((l) => ledgerText(l).replace('"version":1', '"version":2')),
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(input, (text) => {
 				let parsed: LayerLedger;
 				try {

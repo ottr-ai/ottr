@@ -559,12 +559,12 @@ describe("moveBelow", () => {
 });
 
 describe("writeBelow property", () => {
-	test.skipIf(!linux)("never writes outside the anchor", () => {
+	test.skipIf(!linux)("never writes outside the anchor", async () => {
 		const { anchor, outside } = fixture();
 		symlinkSync(outside, join(anchor, "ln"));
 		const realAnchor = realpathSync(anchor);
 		const seg = fc.constantFrom("..", ".", "a", "b", "ln");
-		fc.assert(
+		await fc.assert(
 			fc.property(fc.array(seg, { minLength: 1, maxLength: 4 }), (segs) => {
 				const file = join(anchor, ...segs);
 				try {
@@ -796,10 +796,10 @@ describe("a FIFO in place of the task log", () => {
 
 	test.skipIf(!linux)(
 		"readRegular property: a cap at or above the size reads exactly",
-		() => {
+		async () => {
 			const { anchor } = fixture();
 			const f = join(anchor, "f");
-			fc.assert(
+			await fc.assert(
 				fc.property(
 					fc.uint8Array({ minLength: 0, maxLength: 64 }),
 					fc.integer({ min: -2, max: 2 }),
@@ -1072,14 +1072,14 @@ describe("removeBelow", () => {
 });
 
 describe("removeBelow property", () => {
-	test.skipIf(!linux)("never removes anything outside the anchor", () => {
+	test.skipIf(!linux)("never removes anything outside the anchor", async () => {
 		const { root, anchor, outside } = fixture();
 		mkdirSync(join(outside, "d"));
 		writeFileSync(join(outside, "d", "f"), "keep");
 		writeFileSync(join(root, "beside"), "keep");
 		// "d" and "f" name real entries behind the links: ln/d/f is outside/d/f
 		const seg = fc.constantFrom("..", ".", "a", "b", "ln", "d", "f");
-		fc.assert(
+		await fc.assert(
 			fc.property(fc.array(seg, { minLength: 1, maxLength: 4 }), (segs) => {
 				// rebuild the tree each run; rmSync does not follow symlinks
 				rmSync(anchor, { recursive: true, force: true });

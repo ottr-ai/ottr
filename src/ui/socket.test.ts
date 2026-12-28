@@ -193,7 +193,7 @@ describe("parseServerMessage", () => {
 		).toBeNull();
 	});
 
-	test("never throws; returns null or a ServerMessage shape (property)", () => {
+	test("never throws; returns null or a ServerMessage shape (property)", async () => {
 		// Mirrors the guards in parseServerMessage: null, or one of the five shapes it returns.
 		const matches = (r: unknown): boolean => {
 			if (r === null) return true;
@@ -242,7 +242,7 @@ describe("parseServerMessage", () => {
 			fc.string(),
 			fc.jsonValue().map((v) => JSON.stringify(v)),
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(frame, (raw) => {
 				const out = parseServerMessage(raw);
 				expect(out === null || matches(out)).toBe(true);

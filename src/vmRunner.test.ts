@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import type { CgroupReading, SystemVm, VmStateDisk } from "./types.ts";
 import { probeVmRunner } from "./vmHealth.ts";
 import {
@@ -2785,8 +2785,8 @@ describe("tar", () => {
 	// Gate: 150 runs, fixed seed. fast-check prints the seed and path on failure.
 	test.skipIf(!linux)(
 		"property: refused recording stays short and inside the refused-byte cap",
-		() =>
-			fc.assert(
+		async () => {
+			await fc.assert(
 				fc.asyncProperty(
 					fc.string({ minLength: 0, maxLength: 1200 }),
 					fc.array(fc.string({ minLength: 0, maxLength: 1200 }), {
@@ -2829,7 +2829,8 @@ describe("tar", () => {
 					},
 				),
 				{ seed: 20261224, numRuns: 150 },
-			),
+			);
+		},
 	);
 });
 

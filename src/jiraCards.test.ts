@@ -266,7 +266,7 @@ describe("jiraCardPrompt", () => {
 		expectWellFenced(p, 3 + kept);
 	});
 
-	test("whatever the ticket text, the prompt fits and holds only its own fences", () => {
+	test("whatever the ticket text, the prompt fits and holds only its own fences", async () => {
 		const piece = fc.constantFrom(
 			"<<<DATA",
 			"DATA>>>",
@@ -302,7 +302,7 @@ describe("jiraCardPrompt", () => {
 			comments: fc.array(comment, { maxLength: 8 }),
 			links: fc.array(link, { maxLength: 8 }),
 		});
-		fc.assert(
+		await fc.assert(
 			fc.property(ticket, (t) => {
 				const p = jiraCardPrompt(SITE, t);
 				expect(p.length).toBeLessThanOrEqual(20_000);

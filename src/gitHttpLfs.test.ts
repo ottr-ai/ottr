@@ -461,8 +461,8 @@ describe("parseLfsBatch", () => {
 	});
 
 	// Gate: 100 runs, fixed seed, so the mutation runs see the same inputs.
-	test("arbitrary JSON never throws and only ever answers download or an error", () => {
-		fc.assert(prop, { seed: 20261120, numRuns: 100 });
+	test("arbitrary JSON never throws and only ever answers download or an error", async () => {
+		await fc.assert(prop, { seed: 20261120, numRuns: 100 });
 	});
 
 	// Batch-shaped junk: hex64 or garbage oids, sane or hostile sizes, missing keys.
@@ -504,7 +504,7 @@ describe("parseLfsBatch", () => {
 		{ requiredKeys: [] },
 	);
 
-	test("batch-shaped junk never throws and answers download or an error", () => {
+	test("batch-shaped junk never throws and answers download or an error", async () => {
 		const junkProp = fc.property(batchArb, (v) => {
 			let r: ParsedBatch;
 			try {
@@ -516,6 +516,6 @@ describe("parseLfsBatch", () => {
 			}
 			check(r);
 		});
-		fc.assert(junkProp, { seed: 20261120, numRuns: 100 });
+		await fc.assert(junkProp, { seed: 20261120, numRuns: 100 });
 	});
 });

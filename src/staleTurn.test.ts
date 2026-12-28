@@ -235,13 +235,13 @@ describe("parseLockPid", () => {
 		expect(parseLockPid('{"pid":5')).toBeNull(); // truncated write
 	});
 
-	test("property: never throws, result is null or the embedded positive safe integer", () => {
-		fc.assert(
+	test("property: never throws, result is null or the embedded positive safe integer", async () => {
+		await fc.assert(
 			fc.property(fc.integer({ min: 1, max: Number.MAX_SAFE_INTEGER }), (n) => {
 				expect(parseLockPid(JSON.stringify({ pid: n }))).toBe(n);
 			}),
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(fc.string(), (s) => {
 				const r = parseLockPid(s);
 				if (r !== null) expect(r > 0 && Number.isSafeInteger(r)).toBe(true);
@@ -335,8 +335,8 @@ describe("extractLockPaths", () => {
 		expect(extractLockPaths(over)).toEqual([]);
 	});
 
-	test("property: candidates are deduped, capped, path-shaped lock names", () => {
-		fc.assert(
+	test("property: candidates are deduped, capped, path-shaped lock names", async () => {
+		await fc.assert(
 			fc.property(fc.string(), (s) => {
 				const paths = extractLockPaths(s);
 				expect(paths.length).toBeLessThanOrEqual(5);

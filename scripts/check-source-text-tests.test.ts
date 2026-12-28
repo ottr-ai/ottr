@@ -97,9 +97,9 @@ describe("mutatePatterns", () => {
 		]);
 	});
 
-	test("round-trips any array of glob strings", () => {
+	test("round-trips any array of glob strings", async () => {
 		const glob = fc.stringMatching(/^[!]?[a-z0-9/*._[\]{},-]{1,24}$/);
-		fc.assert(
+		await fc.assert(
 			fc.property(fc.array(glob, { maxLength: 6 }), (globs) => {
 				const text = `export default {\n  mutate: [${globs.map((g) => JSON.stringify(g)).join(", ")}],\n  x: 1,\n};`;
 				expect(mutatePatterns(text, "c")).toEqual(globs);

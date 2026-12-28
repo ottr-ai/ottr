@@ -26,7 +26,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { holdLock } from "./layerLeaseLock.ts";
 import { fdsUnder } from "./test/fdProbe.ts";
@@ -141,14 +141,14 @@ describe("projectTurnUid", () => {
 		expect(new Set(uids).size).toBe(names.length);
 	});
 
-	test("property: in range and deterministic for arbitrary names", () => {
+	test("property: in range and deterministic for arbitrary names", async () => {
 		const nameArb = fc
 			.array(fc.constantFrom(..."abcdefghijklmnopqrstuvwxyz0123456789-._"), {
 				minLength: 1,
 				maxLength: 64,
 			})
 			.map((chars) => chars.join(""));
-		fc.assert(
+		await fc.assert(
 			fc.property(nameArb, (name) => {
 				const a = projectTurnUid(name);
 				const b = projectTurnUid(name);
@@ -354,9 +354,9 @@ describe("applyTurnHomeEnv", () => {
 		}
 	});
 
-	test("property: no pinned HOME means no copyLayer call", () => {
+	test("property: no pinned HOME means no copyLayer call", async () => {
 		let calls = 0;
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.option(fc.constantFrom("/root", "/home/x", "/tmp"), {
 					nil: undefined,
@@ -1456,14 +1456,14 @@ describe("OTTR-1339: private omp startup paths", () => {
 		}
 	}, 30_000);
 
-	test("property: normalized foreign symlink targets never become private startup paths", () => {
+	test("property: normalized foreign symlink targets never become private startup paths", async () => {
 		const fixture = runtimeFixture();
 		const ids = selfIds();
 		const victim = join(fixture.root, "property-victim");
 		mkdirSync(join(victim, "nested"), { recursive: true, mode: 0o700 });
 		writeFileSync(join(victim, "sentinel"), "untouched");
 		let index = 0;
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.constantFrom(".omp", ".omp/agent", ...OMP_RUNTIME_DIRS),
 				fc.constantFrom("", "/.", "/nested/..", "//"),
@@ -4041,12 +4041,12 @@ try {
 		expect(statSync(main).mode & 0o7777).toBe(0o755);
 	});
 
-	test("property: a main file name passes only as one plain entry name", () => {
+	test("property: a main file name passes only as one plain entry name", async () => {
 		const ws = freshDir("ws-mainfiles-prop");
 		const main = join(ws, "mfp-proj");
 		mkdirSync(join(main, ".git"), { recursive: true });
 		const reserved = [".", "..", ".git", ".worktrees"];
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.oneof(
 					fc.constantFrom(
@@ -5321,14 +5321,14 @@ describe("ensureProjectIdentity", () => {
 		).toThrow();
 	});
 
-	test("property: one line per file, ids match, repeat is a no-op", () => {
+	test("property: one line per file, ids match, repeat is a no-op", async () => {
 		const nameArb = fc
 			.array(fc.constantFrom(..."abcdefghijklmnopqrstuvwxyz0123456789-._ "), {
 				minLength: 1,
 				maxLength: 40,
 			})
 			.map((chars) => chars.join("").replace(/^[.\- ]+/, "") || "p");
-		fc.assert(
+		await fc.assert(
 			fc.property(nameArb, (project) => {
 				const dir = mkdtempSync(join(tmpdir(), "ottr-turnuid-prop-"));
 				try {
@@ -5919,7 +5919,7 @@ describe("OTTR-1339: non-blocking runtime recovery", () => {
 		expect(sharedRuntimeSnapshot(fixture.workerHome)).toEqual(before);
 	});
 
-	test("property: runtime recovery preserves filenames and confines symlinks", () => {
+	test("property: runtime recovery preserves filenames and confines symlinks", async () => {
 		const fixture = runtimeFixture();
 		const ids = selfIds();
 		const turnHome = prepareTurnHome(
@@ -5954,7 +5954,7 @@ describe("OTTR-1339: non-blocking runtime recovery", () => {
 				},
 			)
 			.map((chars) => `file-${chars.join("")}.cache`);
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				names,
 				fc.constantFrom("internal", "absolute", "escape"),

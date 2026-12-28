@@ -229,8 +229,8 @@ describe("highestTag", () => {
 		expect(highestTag([])).toBeNull();
 	});
 
-	test("property: never throws for arbitrary subject/body; matches are well-formed", () => {
-		fc.assert(
+	test("property: never throws for arbitrary subject/body; matches are well-formed", async () => {
+		await fc.assert(
 			fc.property(fc.string(), fc.string(), (subject, body) => {
 				const c = parseCommit(subject, body);
 				if (c === null) return;
@@ -258,8 +258,8 @@ describe("highestTag", () => {
 		.map(([a, b, c]) => `v${a}.${b}.${c}`);
 	const junk = fc.string().filter((s) => !/^v\d+\.\d+\.\d+$/.test(s.trim()));
 
-	test("property: result is null or a maximal parseable input tag", () => {
-		fc.assert(
+	test("property: result is null or a maximal parseable input tag", async () => {
+		await fc.assert(
 			fc.property(fc.array(fc.oneof(tag, junk, tag)), (lines) => {
 				// Mirror of the implementation's parse: trimmed, strictly vX.Y.Z.
 				const parsed: [string, [number, number, number]][] = [];
@@ -497,9 +497,9 @@ describe("computeRelease", () => {
 		).toBe("## Bug fixes\n\n- Y");
 	});
 
-	test("property: without trailers every listed commit keeps its bullet", () => {
+	test("property: without trailers every listed commit keeps its bullet", async () => {
 		const hex = fc.stringMatching(/^[0-9a-f]{40}$/);
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.array(fc.tuple(hex, fc.stringMatching(/^[a-z ]{1,10}$/)), {
 					maxLength: 8,
@@ -1780,13 +1780,13 @@ describe("releasePushAuth", () => {
 		).toBeNull();
 	});
 
-	test("keeps the token in exactly one env value or rejects it", () => {
+	test("keeps the token in exactly one env value or rejects it", async () => {
 		const url = "https://github.com/octo/widget";
 		// Tokens the fixed scaffolding names would double-count, so the property drops them.
 		const scaffold = Object.values(
 			releasePushAuth("zzScafFold01", url) ?? {},
 		).filter((v) => !v.includes("zzScafFold01"));
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc
 					.stringMatching(/^[A-Za-z0-9]{8,40}$/)
@@ -1799,7 +1799,7 @@ describe("releasePushAuth", () => {
 				},
 			),
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(fc.stringMatching(/^[!-~]{1,7}$/), (token) => {
 				expect(releasePushAuth(token, url)).toBeNull(); // parseGitToken wants 8+
 			}),
@@ -4138,10 +4138,10 @@ describe("releaseEnvNames", () => {
 		expect(() => releaseEnvNames("A.B")).toThrow("A.B");
 	});
 
-	test("property: valid name lists round-trip and are idempotent", () => {
+	test("property: valid name lists round-trip and are idempotent", async () => {
 		const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 		const nameArb = fc.string().filter((s) => NAME.test(s) && s.length <= 30);
-		fc.assert(
+		await fc.assert(
 			fc.property(fc.array(nameArb, { maxLength: 8 }), (names) => {
 				const parsed = releaseEnvNames(names.join(" "));
 				expect(parsed).toEqual([...new Set(names)]);

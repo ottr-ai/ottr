@@ -305,14 +305,14 @@ describe("draftGithubSource", () => {
 		}
 	});
 
-	test("generated source hosts cannot gain GitHub capability through a suffix", () => {
+	test("generated source hosts cannot gain GitHub capability through a suffix", async () => {
 		const hostLabel = fc
 			.array(fc.constantFrom(..."abcdefghijklmnopqrstuvwxyz"), {
 				minLength: 1,
 				maxLength: 20,
 			})
 			.map((characters) => characters.join(""));
-		fc.assert(
+		await fc.assert(
 			fc.property(hostLabel, (label) => {
 				const host = `${label}.example.test`;
 				for (const source of [
@@ -3362,8 +3362,8 @@ describe("card links in bell text", () => {
 		return null;
 	};
 
-	test("property: the collapsed line leaks no path, flag, or container token", () => {
-		fc.assert(
+	test("property: the collapsed line leaks no path, flag, or container token", async () => {
+		await fc.assert(
 			fc.property(noticeText, (text) => {
 				for (const line of [
 					shortNoticeText(text, 160),
@@ -3377,8 +3377,8 @@ describe("card links in bell text", () => {
 		);
 	});
 
-	test("property: every bare card id reaches the collapsed line unchanged", () => {
-		fc.assert(
+	test("property: every bare card id reaches the collapsed line unchanged", async () => {
+		await fc.assert(
 			fc.property(noticeText, (text) => {
 				const short = shortNoticeText(text, 160);
 				for (const token of text.split(/\s+/)) {
@@ -3398,8 +3398,8 @@ describe("card links in bell text", () => {
 		);
 	});
 
-	test("property: the seed-line cap bounds the collapsed line", () => {
-		fc.assert(
+	test("property: the seed-line cap bounds the collapsed line", async () => {
+		await fc.assert(
 			fc.property(noticeText, (text) => {
 				// 160 cap characters, plus the ellipsis the code appends on a cut.
 				expect(shortNoticeText(text, 160).length).toBeLessThanOrEqual(161);
@@ -18584,8 +18584,8 @@ describe("service quotas in the overview", () => {
 		expect(document.body.textContent).toContain(`Plan: ${unsafe}`);
 	});
 
-	test("generated balances preserve numeric values without a percentage denominator", () => {
-		fc.assert(
+	test("generated balances preserve numeric values without a percentage denominator", async () => {
+		await fc.assert(
 			fc.property(fc.integer({ min: -1_000_000, max: 1_000_000 }), (n) => {
 				const remaining = n / 8;
 				const document = services([

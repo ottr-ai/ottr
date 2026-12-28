@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { loadSecretBox } from "./secretBox";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "ottr-secretbox-"));
@@ -127,9 +127,9 @@ describe("loadSecretBox", () => {
 		);
 	});
 
-	test("property: open(seal(s)) === s", () => {
+	test("property: open(seal(s)) === s", async () => {
 		const box = loadSecretBox({ dir: tmp(), env: { OTTR_SECRET_KEY: HEX_A } });
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.string({ unit: "grapheme" }),
 				(s) => box.open(box.seal(s)) === s,

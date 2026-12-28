@@ -341,7 +341,7 @@ describe("addedRanges", () => {
 		]);
 	});
 
-	test("keeps ranges well formed on arbitrary diff text", () => {
+	test("keeps ranges well formed on arbitrary diff text", async () => {
 		const line = fc.oneof(
 			fc.constant("diff --git a/src/a.ts b/src/a.ts"),
 			fc.constant("index 1111111..2222222 100644"),
@@ -355,7 +355,7 @@ describe("addedRanges", () => {
 			fc.string({ maxLength: 30 }).map((s) => `+${s}`),
 			fc.string({ maxLength: 30 }).map((s) => `-${s}`),
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(fc.array(line, { maxLength: 80 }), (lines) => {
 				for (const r of addedRanges(lines.join("\n"))) {
 					expect(r.start).toBeGreaterThanOrEqual(1);
@@ -399,7 +399,7 @@ describe("cacheBreaker", () => {
 			expect(cacheBreaker([path])).toBeNull();
 	});
 
-	test("returns the first breaker of any path list", () => {
+	test("returns the first breaker of any path list", async () => {
 		const quiet = fc
 			.array(fc.stringMatching(/^[a-z]{1,8}$/), { minLength: 1, maxLength: 4 })
 			.filter((segments) => !segments.includes("fixtures"))
@@ -411,7 +411,7 @@ describe("cacheBreaker", () => {
 				.array(fc.stringMatching(/^[a-z]{1,8}$/), { maxLength: 3 })
 				.map((dirs) => [...dirs, "fixtures", "x.json"].join("/")),
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.array(quiet, { maxLength: 6 }),
 				fc.array(fc.oneof(quiet, breaker), { maxLength: 6 }),

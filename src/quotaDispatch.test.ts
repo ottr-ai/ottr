@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import {
 	dispatchChain,
 	fallbackReason,
@@ -114,7 +114,7 @@ describe("pickDispatchModel", () => {
 		).toBe(false);
 	});
 
-	test("property: a pick never runs a blocked model, and holds only at the earliest reset", () => {
+	test("property: a pick never runs a blocked model, and holds only at the earliest reset", async () => {
 		const providers = ["zai", "anthropic", "openai-codex", "google"];
 		const arbLimit = fc.record({
 			provider: fc.constantFrom(...providers),
@@ -184,7 +184,7 @@ describe("pickDispatchModel", () => {
 				expect(pick.resetsAt).toBe(Math.min(...binding));
 			},
 		);
-		fc.assert(prop, {
+		await fc.assert(prop, {
 			seed: 42,
 			numRuns: 200,
 			examples: [[[], "bare", []]],

@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import {
 	CANARY_FORKS,
 	CANARY_SCRIPT,
@@ -211,8 +211,8 @@ describe("canaryForks", () => {
 			expect(canaryForks({ OTTR_CANARY_FORKS: bad })).toBe(CANARY_FORKS);
 	});
 
-	test("any string gives the default or the positive integer it spells", () => {
-		fc.assert(
+	test("any string gives the default or the positive integer it spells", async () => {
+		await fc.assert(
 			fc.property(fc.oneof(fc.string(), fc.nat().map(String)), (s) => {
 				const n = canaryForks({ OTTR_CANARY_FORKS: s });
 				return (

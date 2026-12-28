@@ -116,15 +116,15 @@ describe("adfToMarkdown", () => {
 		);
 	});
 
-	test("never throws on any value", () => {
-		fc.assert(
+	test("never throws on any value", async () => {
+		await fc.assert(
 			fc.property(fc.anything(), (v) => {
 				expect(typeof adfToMarkdown(v)).toBe("string");
 			}),
 		);
 	});
 
-	test("never throws on ADF-like trees", () => {
+	test("never throws on ADF-like trees", async () => {
 		const type = fc.constantFrom(
 			"doc",
 			"paragraph",
@@ -179,7 +179,7 @@ describe("adfToMarkdown", () => {
 				{ requiredKeys: ["type"] },
 			),
 		}));
-		fc.assert(
+		await fc.assert(
 			fc.property(node, (n) => {
 				expect(typeof adfToMarkdown(n)).toBe("string");
 			}),
@@ -245,7 +245,7 @@ describe("wikiToMarkdown", () => {
 		);
 	});
 
-	test("never throws on any string", () => {
+	test("never throws on any string", async () => {
 		const piece = fc.constantFrom(
 			"{code}",
 			"{code:java}",
@@ -268,7 +268,7 @@ describe("wikiToMarkdown", () => {
 			"`",
 		);
 		const markup = fc.array(piece, { maxLength: 40 }).map((a) => a.join(""));
-		fc.assert(
+		await fc.assert(
 			fc.property(fc.oneof(fc.string({ unit: "binary" }), markup), (s) => {
 				expect(typeof wikiToMarkdown(s)).toBe("string");
 			}),

@@ -149,7 +149,7 @@ describe("parseGitUrl", () => {
 			expect(parseGitUrl(b)).toEqual({ error: GIT_URL_ERROR });
 	});
 
-	test("property: total on any input, and every accepted URL is clean", () => {
+	test("property: total on any input, and every accepted URL is clean", async () => {
 		const seg = fc
 			.string({ minLength: 1, maxLength: 8 })
 			.filter((s) => /^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(s));
@@ -168,7 +168,7 @@ describe("parseGitUrl", () => {
 					? `https://${auth}/${path}`
 					: `ssh://git@${auth}/${path}`;
 			});
-		fc.assert(
+		await fc.assert(
 			fc.property(fc.oneof(fc.string(), fc.webUrl(), urlish), (input) => {
 				const r = parseGitUrl(input);
 				if ("error" in r) return;

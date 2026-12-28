@@ -15464,7 +15464,7 @@ describe("manual validation start route (OTTR-1047)", () => {
 	// OTTR-1129: the parser's contract, property-checked. Exactly the string
 	// "blocked" with a before Date.parse reads as a finite number wins; every
 	// other shape is an error result, and the parser never throws.
-	test("parseValidateAgainBody accepts only blocked with a parseable before (OTTR-1129)", () => {
+	test("parseValidateAgainBody accepts only blocked with a parseable before (OTTR-1129)", async () => {
 		const props = fc.property(
 			fc.string({ maxLength: 40 }),
 			fc.string({ maxLength: 40 }),
@@ -15476,7 +15476,7 @@ describe("manual validation start route (OTTR-1047)", () => {
 				else expect("error" in r && r.error.length > 0).toBe(true);
 			},
 		);
-		fc.assert(props);
+		await fc.assert(props);
 	});
 });
 
@@ -23107,7 +23107,7 @@ describe("web push (R1-1, R2-3)", () => {
 		},
 	);
 
-	test("stored digest normalization rejects invalid inputs and preserves valid batches", () => {
+	test("stored digest normalization rejects invalid inputs and preserves valid batches", async () => {
 		const entry: CompletionDigest["entries"][number] = {
 			event: {
 				key: "done:task",
@@ -23122,7 +23122,7 @@ describe("web push (R1-1, R2-3)", () => {
 			doneAt: 1,
 			to: ["a".repeat(64)],
 		};
-		fc.assert(
+		await fc.assert(
 			fc.property(fc.jsonValue(), (raw) => {
 				const parsed = normalizeCompletionDigest(raw);
 				expect(normalizeCompletionDigest(parsed)).toEqual(parsed);
@@ -23138,7 +23138,7 @@ describe("web push (R1-1, R2-3)", () => {
 				}
 			}),
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.nat({ max: 2_000_000_000 }),
 				fc.string(),

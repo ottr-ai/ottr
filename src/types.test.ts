@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import {
 	answeredCard,
 	askAnswerParts,
@@ -231,7 +231,7 @@ test("askQuestions: no usable question yields null", () => {
 });
 
 // Gate: 150 runs, fixed seed. fast-check prints the seed and path on failure.
-test("property: askQuestions never throws, keeps the text invariant and is idempotent", () => {
+test("property: askQuestions never throws, keeps the text invariant and is idempotent", async () => {
 	const junkEntry = fc.constantFrom(
 		"junk",
 		42,
@@ -261,7 +261,7 @@ test("property: askQuestions never throws, keeps the text invariant and is idemp
 			options: fc.constantFrom("nope", 3, null),
 		}),
 	);
-	fc.assert(
+	await fc.assert(
 		fc.property(fc.array(rawQuestion, { maxLength: 5 }), (questions) => {
 			const out = askQuestions({ questions });
 			if (out === null) return;
@@ -298,12 +298,12 @@ test("askAnswerWithNote: a blank note adds nothing, a note rides on its own line
 });
 
 // Gate: 150 runs, fixed seed. fast-check prints the seed and path on failure.
-test("property: askAnswerParts splits askAnswerWithNote back into any pick and its folded note", () => {
+test("property: askAnswerParts splits askAnswerWithNote back into any pick and its folded note", async () => {
 	const text = fc.oneof(
 		fc.string(),
 		fc.constantFrom("\nNote: ", "x\nNote: y", " — note: ", "\n"),
 	);
-	fc.assert(
+	await fc.assert(
 		fc.property(text, text, (p, n) => {
 			const { pick: back, note } = askAnswerParts(askAnswerWithNote(p, n));
 			expect(back).toBe(p);

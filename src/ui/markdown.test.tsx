@@ -269,8 +269,8 @@ describe("Markdown", () => {
 		expect(out).toContain("<td>a</td>");
 	});
 
-	test("property: any input renders without handlers or script tags", () => {
-		fc.assert(
+	test("property: any input renders without handlers or script tags", async () => {
+		await fc.assert(
 			fc.property(fc.string(), (text) => {
 				const out = render(text);
 				expect(out).not.toMatch(/on\w+\s*=|<script/i);
@@ -278,8 +278,8 @@ describe("Markdown", () => {
 		);
 	});
 
-	test("property: parse never throws and renders content for any string", () => {
-		fc.assert(
+	test("property: parse never throws and renders content for any string", async () => {
+		await fc.assert(
 			fc.property(fc.string(), (text) => {
 				const out = render(text);
 				if (text.trim() !== "") expect(out.length).toBeGreaterThan(0);

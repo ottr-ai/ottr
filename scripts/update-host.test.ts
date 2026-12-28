@@ -868,8 +868,8 @@ describe("host transport and external input", () => {
 		).rejects.toThrow("The board update control is unavailable.");
 	});
 
-	test("strict reply parsing rejects arbitrary invalid JSON values without input in errors", () => {
-		fc.assert(
+	test("strict reply parsing rejects arbitrary invalid JSON values without input in errors", async () => {
+		await fc.assert(
 			fc.property(fc.jsonValue(), (value) => {
 				let valid = false;
 				if (
@@ -903,8 +903,8 @@ describe("host transport and external input", () => {
 		);
 	});
 
-	test("reply fields enforce their character bounds", () => {
-		fc.assert(
+	test("reply fields enforce their character bounds", async () => {
+		await fc.assert(
 			fc.property(fc.string(), fc.string(), (requestId, runningCommit) => {
 				const valid =
 					/^[A-Za-z0-9_-]{1,128}$/.test(requestId) &&
@@ -926,11 +926,11 @@ describe("host transport and external input", () => {
 			expect(() => parseHostReply(JSON.stringify(value))).toThrow();
 	});
 
-	test("commit subjects remain bounded, plain, trimmed, and idempotent", () => {
+	test("commit subjects remain bounded, plain, trimmed, and idempotent", async () => {
 		const text = fc
 			.array(fc.integer({ min: 0, max: 0x10ffff }), { maxLength: 500 })
 			.map((points) => String.fromCodePoint(...points));
-		fc.assert(
+		await fc.assert(
 			fc.property(text, (input) => {
 				const subjects = hostCommitSubjects(input);
 				expect(subjects.length).toBeLessThanOrEqual(50);
@@ -956,10 +956,10 @@ describe("host transport and external input", () => {
 		).toHaveLength(50);
 	});
 
-	test("valid reply identifiers round trip", () => {
+	test("valid reply identifiers round trip", async () => {
 		const id = fc.stringMatching(/^[A-Za-z0-9_-]{1,128}$/);
 		const sha = fc.stringMatching(/^[a-f0-9]{7,40}$/);
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.option(id, { nil: null }),
 				fc.option(sha, { nil: null }),

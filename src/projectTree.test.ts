@@ -137,14 +137,14 @@ describe("projectTreeRef", () => {
 			expect(projectTreeRef(ref)).toHaveProperty("error");
 	});
 
-	test("property: an accepted ref is main or hex and never an option", () => {
+	test("property: an accepted ref is main or hex and never an option", async () => {
 		const input = fc.oneof(
 			fc.string(),
 			fc.stringMatching(/^-?[0-9a-fA-F]{0,70}$/),
 			fc.constantFrom("main", " main ", "-main", "--output=x"),
 			fc.anything(),
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(input, (value) => {
 				const r = projectTreeRef(value);
 				if (!("ref" in r)) return;

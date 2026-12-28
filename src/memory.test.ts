@@ -353,8 +353,8 @@ describe("properties", () => {
 		}),
 	});
 
-	test("hindsight iff the trimmed URL is non-empty; the overlay names exactly that backend", () => {
-		fc.assert(
+	test("hindsight iff the trimmed URL is non-empty; the overlay names exactly that backend", async () => {
+		await fc.assert(
 			fc.property(envRecord, (env) => {
 				const choice = memoryBackendFromEnv(env);
 				const url = env.HINDSIGHT_API_URL?.trim();
@@ -386,8 +386,8 @@ describe("memoryBankId and memoryTurnEnv", () => {
 		});
 	});
 
-	test("properties: distinct projects derive distinct banks, and the env bank matches the id", () => {
-		fc.assert(
+	test("properties: distinct projects derive distinct banks, and the env bank matches the id", async () => {
+		await fc.assert(
 			fc.property(
 				fc.stringMatching(/^[a-z][a-z0-9-]{0,30}$/),
 				fc.stringMatching(/^[a-z][a-z0-9-]{0,30}$/),

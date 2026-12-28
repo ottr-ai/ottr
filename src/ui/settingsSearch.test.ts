@@ -46,8 +46,8 @@ describe("settingsMatch", () => {
 		}
 	});
 
-	test("arbitrary queries and separate fields agree with literal contains", () => {
-		fc.assert(
+	test("arbitrary queries and separate fields agree with literal contains", async () => {
+		await fc.assert(
 			fc.property(
 				fc.string({ maxLength: 80 }),
 				fc.array(fc.string({ maxLength: 120 }), { maxLength: 6 }),
@@ -60,8 +60,8 @@ describe("settingsMatch", () => {
 		);
 	});
 
-	test("contains matches survive mixed case and query-edge whitespace", () => {
-		fc.assert(
+	test("contains matches survive mixed case and query-edge whitespace", async () => {
+		await fc.assert(
 			fc.property(
 				token,
 				fc.string({ maxLength: 30 }),
@@ -84,8 +84,8 @@ describe("settingsMatch", () => {
 		);
 	});
 
-	test("a match cannot cross separate field boundaries", () => {
-		fc.assert(
+	test("a match cannot cross separate field boundaries", async () => {
+		await fc.assert(
 			fc.property(token, token, (left, right) => {
 				const fields = [left, right];
 				const query = `${left} ${right}`;

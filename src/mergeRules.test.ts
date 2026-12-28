@@ -48,7 +48,7 @@ describe("scanMergeRules", () => {
 		expect(scanMergeRules("AGENTS.md", text).map((h) => h.line)).toEqual([4]);
 	});
 
-	test("property: every hit names a real line that holds its command", () => {
+	test("property: every hit names a real line that holds its command", async () => {
 		const piece = fc.constantFrom(
 			"git merge --ff-only x",
 			"git worktree remove y",
@@ -62,7 +62,7 @@ describe("scanMergeRules", () => {
 			"\r\n",
 			"text",
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(fc.array(piece, { maxLength: 40 }), (parts) => {
 				const text = parts.join("");
 				const lines = text.split(/\r?\n/);

@@ -267,8 +267,8 @@ describe("PostgreSQL test configuration", () => {
 		});
 	});
 
-	test("arbitrary input either normalizes idempotently or gives a safe error", () => {
-		fc.assert(
+	test("arbitrary input either normalizes idempotently or gives a safe error", async () => {
+		await fc.assert(
 			fc.property(fc.string(), (raw) => {
 				let target: NormalizedPostgresUrl;
 				try {
@@ -290,8 +290,8 @@ describe("PostgreSQL test configuration", () => {
 			maxLength: 16,
 		})
 		.map((letters) => letters.join(""));
-	test("equivalent encoded production targets always fail", () => {
-		fc.assert(
+	test("equivalent encoded production targets always fail", async () => {
+		await fc.assert(
 			fc.property(word, word, (host, database) => {
 				const encodedDatabase = [...database]
 					.map((letter) => `%${letter.charCodeAt(0).toString(16)}`)
@@ -306,8 +306,8 @@ describe("PostgreSQL test configuration", () => {
 		);
 	});
 
-	test("generated valid URLs normalize idempotently and preserve the destination", () => {
-		fc.assert(
+	test("generated valid URLs normalize idempotently and preserve the destination", async () => {
+		await fc.assert(
 			fc.property(
 				word,
 				word,
@@ -325,8 +325,8 @@ describe("PostgreSQL test configuration", () => {
 		);
 	});
 
-	test("arbitrary query override values never alter the destination", () => {
-		fc.assert(
+	test("arbitrary query override values never alter the destination", async () => {
+		await fc.assert(
 			fc.property(fc.string(), (value) => {
 				const url = new URL(adminUrl);
 				url.searchParams.set("host", value);

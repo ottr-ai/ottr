@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import type { DoneTopicRow } from "../types.ts";
 import {
 	CANCELLED_KEY,
@@ -116,7 +116,7 @@ test("rows inside a group follow compareDoneRows", () => {
 	expect(ids(group?.rows ?? [])).toEqual(ids([...rows].sort(compareDoneRows)));
 });
 
-test("every row lands in exactly one non-empty, sorted group", () => {
+test("every row lands in exactly one non-empty, sorted group", async () => {
 	const topicPool = [
 		"UI",
 		"ui",
@@ -167,5 +167,5 @@ test("every row lands in exactly one non-empty, sorted group", () => {
 		expect(keys.slice(keys.length - tail.length)).toEqual(tail);
 		expect(new Set(keys).size).toBe(keys.length);
 	});
-	fc.assert(prop, { seed: 42, numRuns: 150 });
+	await fc.assert(prop, { seed: 42, numRuns: 150 });
 });

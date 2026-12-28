@@ -387,7 +387,7 @@ describe("perfFindings", () => {
 		).toEqual([{ kind: "n+1", path: "x", line: 3, snippet: "db.query(q);" }]);
 	});
 
-	test("any string is tolerated: the scan never throws and stays capped", () => {
+	test("any string is tolerated: the scan never throws and stays capped", async () => {
 		const piece = fc.constantFrom(
 			"diff --git a/f b/f",
 			"+++ b/f",
@@ -404,7 +404,7 @@ describe("perfFindings", () => {
 			"x",
 		);
 		const text = fc.array(piece, { maxLength: 60 }).map((a) => a.join("\n"));
-		fc.assert(
+		await fc.assert(
 			fc.property(text, (s) => {
 				const findings = perfFindings(s, ["perf"]);
 				expect(findings.length).toBeLessThanOrEqual(20);

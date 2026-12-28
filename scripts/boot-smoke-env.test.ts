@@ -78,7 +78,7 @@ describe("smokeEnv", () => {
 		expect(env.OTTR_WORKER_TOKEN).toBe("case-token");
 	});
 
-	test("property: only allowlisted keys survive, overrides always win", () => {
+	test("property: only allowlisted keys survive, overrides always win", async () => {
 		stage({ PATH: "/usr/bin:/bin", HOME: "/home/smoke" });
 		const foreignKey = fc
 			.stringMatching(/^[A-Z][A-Z0-9_]{0,23}$/)
@@ -96,6 +96,6 @@ describe("smokeEnv", () => {
 				expect(env.HOME).toBe("/home/smoke");
 			},
 		);
-		fc.assert(property);
+		await fc.assert(property);
 	});
 });

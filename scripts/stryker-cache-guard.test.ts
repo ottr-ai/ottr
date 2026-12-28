@@ -490,7 +490,7 @@ describe("importClosure", () => {
 	];
 	const fileOf = (i: number) => `d${i % 3}/f${i}.ts`;
 
-	test("equals the reachable set of the import graph (property)", () => {
+	test("equals the reachable set of the import graph (property)", async () => {
 		let run = 0;
 		const graph = fc.integer({ min: 1, max: 8 }).chain((n) =>
 			fc.array(
@@ -505,7 +505,7 @@ describe("importClosure", () => {
 				{ minLength: n, maxLength: n },
 			),
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(graph, (edges) => {
 				run++;
 				const dir = join(root, `run-${run}`);

@@ -214,7 +214,7 @@ describe("open questions section", () => {
 		expect(removeOpenQuestionsSection("just prose\n\n")).toBe("just prose\n\n");
 	});
 
-	test("properties: removal leaves no section, keeps section-free text, and is idempotent", () => {
+	test("properties: removal leaves no section, keeps section-free text, and is idempotent", async () => {
 		// Headings come from the constant pool; the free lines carry no "#" or
 		// "*", so only the pool can build a section or end one.
 		const piece = fc.oneof(
@@ -228,7 +228,7 @@ describe("open questions section", () => {
 			),
 			fc.stringMatching(/^[\w .,!?()/-]{0,40}$/),
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.array(piece, { maxLength: 14 }).map((lines) => lines.join("\n")),
 				(t) => {
@@ -350,7 +350,7 @@ describe("parseOpenQuestions", () => {
 		});
 	});
 
-	test("properties: questions carry no marker or ask instruction, and the caps hold", () => {
+	test("properties: questions carry no marker or ask instruction, and the caps hold", async () => {
 		// Free lines carry no list markers ("-", "*", "+"), so only the pool can
 		// start a question; the pool's instruction line stays context and drops.
 		const piece = fc.oneof(
@@ -366,7 +366,7 @@ describe("parseOpenQuestions", () => {
 			),
 			fc.stringMatching(/^[\w .,!?()/]{0,40}$/),
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.array(piece, { maxLength: 14 }).map((lines) => lines.join("\n")),
 				(t) => {

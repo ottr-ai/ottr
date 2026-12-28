@@ -279,7 +279,7 @@ describe("redactSecrets", () => {
 		expect(r.hits).toBe(0);
 		expect(r.text).toBe(s);
 	});
-	test("property: no quoted suspicious value survives redaction", () => {
+	test("property: no quoted suspicious value survives redaction", async () => {
 		const key = fc.constantFrom(
 			"password",
 			"passwd",
@@ -295,7 +295,7 @@ describe("redactSecrets", () => {
 			.map((a) => a.join(""));
 		// The pad ends with a non-word character (or is empty), so the keyword
 		// keeps its \b boundary and the assignment matches.
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				key,
 				value,
@@ -313,7 +313,7 @@ describe("redactSecrets", () => {
 			),
 		);
 	});
-	test("property: bounded token shapes never survive redaction (OTTR-997)", () => {
+	test("property: bounded token shapes never survive redaction (OTTR-997)", async () => {
 		const secret = fc.constantFrom(
 			"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4",
 			"-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----",
@@ -330,7 +330,7 @@ describe("redactSecrets", () => {
 			"a",
 			"postgres://",
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.array(filler, { maxLength: 3 }),
 				secret,

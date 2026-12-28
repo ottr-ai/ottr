@@ -118,8 +118,8 @@ describe("validateUpdates", () => {
 		).toBeNull();
 	});
 
-	test("property: never throws; result is a well-shaped envelope or null, counts conserve", () => {
-		fc.assert(
+	test("property: never throws; result is a well-shaped envelope or null, counts conserve", async () => {
+		await fc.assert(
 			fc.property(fc.jsonValue(), (body) => {
 				const v = validateUpdates(body);
 				if (v === null) return;

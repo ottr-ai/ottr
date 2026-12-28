@@ -17,7 +17,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import fc from "fast-check";
+import * as fc from "fast-check";
 // The wall-clock bounds that a Stryker dry run can hit scale on this gate
 // (OTTR-1423): per-test coverage instrumentation inflates every measured call.
 import { isStrykerTestRun } from "../scripts/stryker-load.mjs";
@@ -615,7 +615,7 @@ describe("OTTR-1379 board-build dir snapshot", () => {
 		expect(sessionFile(d, sid, {})).toBe(sessionFile(d, sid));
 	});
 
-	test("property: the snapshot lookup always equals the per-call lookup", () => {
+	test("property: the snapshot lookup always equals the per-call lookup", async () => {
 		// The sessions dir is worker-writable, so file names are untrusted input to
 		// the suffix map. Oracle: the uncached lookup (the pre-snapshot behavior).
 		// Files are built from the id, so most runs hit a match: ids with
@@ -627,7 +627,7 @@ describe("OTTR-1379 board-build dir snapshot", () => {
 					maxLength: max,
 				})
 				.map((a) => a.join(""));
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				text(1, 5),
 				fc.uniqueArray(text(0, 4), { minLength: 0, maxLength: 4 }),
@@ -856,7 +856,7 @@ describe("OTTR-1442 byte-level title scan", () => {
 		expect(topTitleChanges(f)).toEqual(["Grüße — 東京 🚀", "Zweite"]);
 	});
 
-	test("property: the byte scan always equals the decoded-text scan", () => {
+	test("property: the byte scan always equals the decoded-text scan", async () => {
 		// Oracle: the algorithm the byte scan replaced (decode whole file, split lines,
 		// parse the needle-holding lines). Transcripts are worker-writable bytes, so the
 		// equivalence must hold for generated record shapes: real title_change lines,
@@ -924,7 +924,7 @@ describe("OTTR-1442 byte-level title scan", () => {
 					maxLength: max,
 				},
 			);
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				linesArb(0, 12),
 				linesArb(0, 6),

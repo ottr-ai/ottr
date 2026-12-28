@@ -212,7 +212,7 @@ describe("parseCodeScanAlerts", () => {
 		expect(parseCodeScanAlerts({ not: "a list" })).toEqual([]);
 	});
 
-	test("never throws on arbitrary input and returns clean well-typed alerts", () => {
+	test("never throws on arbitrary input and returns clean well-typed alerts", async () => {
 		const entry = fc.record({
 			number: fc.nat({ max: 100_000 }).map((n) => n + 1),
 			state: fc.constant("open"),
@@ -238,7 +238,7 @@ describe("parseCodeScanAlerts", () => {
 			}),
 		});
 		const body = fc.array(fc.oneof(fc.jsonValue(), entry), { maxLength: 20 });
-		fc.assert(
+		await fc.assert(
 			fc.property(body, (entries) => {
 				const out = parseCodeScanAlerts(entries);
 				for (const a of out) {
@@ -469,7 +469,7 @@ describe("codeScanCardPrompt", () => {
 		expect(p.endsWith("DATA>>>")).toBe(true);
 	});
 
-	test("property: any alert list yields a prompt inside the limit, with every number or the file marker", () => {
+	test("property: any alert list yields a prompt inside the limit, with every number or the file marker", async () => {
 		const arbAlert = fc.record({
 			number: fc.nat({ max: 599 }).map((n) => n + 1),
 			rule: fc.constant("js/x"),
@@ -495,7 +495,7 @@ describe("codeScanCardPrompt", () => {
 				fc.constant("x".repeat(300)),
 			),
 		});
-		fc.assert(
+		await fc.assert(
 			fc.property(fc.array(arbAlert, { maxLength: 500 }), (alerts) => {
 				const p = codeScanCardPrompt({
 					repo: "o/r",

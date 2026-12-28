@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { turnLogStart } from "./turnlog.ts";
 
 const iso = (at: number): string => new Date(at).toISOString();
@@ -82,7 +82,7 @@ describe("turnLogStart", () => {
 		return at;
 	};
 
-	test("agrees with a line-walking reference on generated logs", () => {
+	test("agrees with a line-walking reference on generated logs", async () => {
 		const junk = fc.constantFrom(
 			"- agent output",
 			"supervisor: stopped leftover process",
@@ -118,6 +118,6 @@ describe("turnLogStart", () => {
 		const prop = fc.property(logArb, startedArb, (text, startedAt) => {
 			expect(turnLogStart(text, startedAt)).toBe(reference(text, startedAt));
 		});
-		fc.assert(prop, { seed: 466, numRuns: 150 });
+		await fc.assert(prop, { seed: 466, numRuns: 150 });
 	});
 });

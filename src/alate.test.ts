@@ -1376,19 +1376,19 @@ describe("alateUrlError property", () => {
 		.tuple(labelArb, labelArb, labelArb)
 		.map(([a, b, c]) => `${a}.${b}.${c}`);
 
-	test("arbitrary strings never throw", () => {
+	test("arbitrary strings never throw", async () => {
 		const prop = fc.property(fc.string(), (s) => {
 			const result = alateUrlError(s);
 			expect(result === null || typeof result === "string").toBe(true);
 		});
-		fc.assert(prop, { seed: 42, numRuns: 200 });
+		await fc.assert(prop, { seed: 42, numRuns: 200 });
 	});
 
-	test("never accepts http: with a public DNS name; https: is never refused", () => {
+	test("never accepts http: with a public DNS name; https: is never refused", async () => {
 		const prop = fc.property(hostArb, (h) => {
 			expect(alateUrlError(`http://${h}`)).not.toBeNull();
 			expect(alateUrlError(`https://${h}`)).toBeNull();
 		});
-		fc.assert(prop, { seed: 42, numRuns: 200 });
+		await fc.assert(prop, { seed: 42, numRuns: 200 });
 	});
 });

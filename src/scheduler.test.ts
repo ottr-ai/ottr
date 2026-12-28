@@ -2741,8 +2741,8 @@ describe("review check policy", () => {
 			selector: (e) => e.id,
 		});
 
-		test("property: the array form and the JSON Lines form read the same verdicts", () => {
-			fc.assert(
+		test("property: the array form and the JSON Lines form read the same verdicts", async () => {
+			await fc.assert(
 				fc.property(verdictsArb, (entries) => {
 					const arrayForm = parseCheckVerdicts(JSON.stringify(entries));
 					const linesForm = parseCheckVerdicts(
@@ -2761,8 +2761,8 @@ describe("review check policy", () => {
 			expect(parseCheckVerdicts(text)).toBeNull();
 		});
 
-		test("property: a quoted verdict array before the real one never yields the quoted verdicts", () => {
-			fc.assert(
+		test("property: a quoted verdict array before the real one never yields the quoted verdicts", async () => {
+			await fc.assert(
 				fc.property(
 					verdictsArb,
 					verdictsArb,
@@ -2853,8 +2853,8 @@ describe("review check policy", () => {
 			expect(parseCheckVerdicts(`${B}\n${A}`)).toBeNull();
 		});
 
-		test("property: prose with stray brackets, quotes, fences and quoted arrays never yields anything but the real verdicts or null", () => {
-			fc.assert(
+		test("property: prose with stray brackets, quotes, fences and quoted arrays never yields anything but the real verdicts or null", async () => {
+			await fc.assert(
 				fc.property(
 					fc.array(
 						fc.constantFrom(
@@ -3617,8 +3617,8 @@ describe("work check helpers", () => {
 			},
 		);
 
-		test("property: a no-blocker verdict passes only with a reason for every earlier blocker", () => {
-			fc.assert(
+		test("property: a no-blocker verdict passes only with a reason for every earlier blocker", async () => {
+			await fc.assert(
 				fc.property(
 					fc.array(
 						fc.record({
@@ -3657,8 +3657,8 @@ describe("work check helpers", () => {
 			);
 		});
 
-		test("property: an omitted or malformed fix cannot close an earlier blocker", () => {
-			fc.assert(
+		test("property: an omitted or malformed fix cannot close an earlier blocker", async () => {
+			await fc.assert(
 				fc.property(
 					fc.array(fc.string(), { minLength: 1, maxLength: 8 }),
 					fc.nat(),
@@ -3692,8 +3692,8 @@ describe("work check helpers", () => {
 				),
 			);
 		});
-		test("property: a still-open reference accounts for a blocker only with a quote and a reason", () => {
-			fc.assert(
+		test("property: a still-open reference accounts for a blocker only with a quote and a reason", async () => {
+			await fc.assert(
 				fc.property(
 					fc.array(
 						fc.record({
@@ -3907,9 +3907,9 @@ describe("work check helpers", () => {
 			});
 		});
 
-		test("property: the result always passes the account, and only a valid fix clears a blocker", () => {
+		test("property: the result always passes the account, and only a valid fix clears a blocker", async () => {
 			const id = fc.integer({ min: -1, max: 13 });
-			fc.assert(
+			await fc.assert(
 				fc.property(
 					fc.uniqueArray(
 						fc.record({
@@ -4464,13 +4464,13 @@ describe("the cycle walk's findings edges (OTTR-1440)", () => {
 		).toEqual(["rel"]);
 	});
 
-	test("property: the walk flags exactly the ids whose edge closes a combined cycle", () => {
+	test("property: the walk flags exactly the ids whose edge closes a combined cycle", async () => {
 		// The committed dependsOn links only point at older cards (a store invariant:
 		// a card's dependencies exist before it), so the committed graph is acyclic.
 		// The findings edges point anywhere: a finding's dependency may be younger than
 		// the review. The oracle is plain reachability over the combined graph.
 		const card = (i: number) => `c${i}`;
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.nat(6),
 				fc.nat(30),
@@ -4975,8 +4975,8 @@ describe("resolveResumeTarget (report_outcome resumeWhenDone forms)", () => {
 		.map(([prefix, n]) => `${prefix}-${n}`);
 	const blanks = fc.constantFrom("", " ", "\t", "  ", "\u00a0");
 
-	test("property: a decorated own card id resolves to that card", () => {
-		fc.assert(
+	test("property: a decorated own card id resolves to that card", async () => {
+		await fc.assert(
 			fc.property(
 				cardId.chain((id) =>
 					fc.record({
@@ -5001,14 +5001,14 @@ describe("resolveResumeTarget (report_outcome resumeWhenDone forms)", () => {
 		);
 	});
 
-	test("property: resumeIdCandidates gives 1-2 forms, the first bare; givenResumeField is idempotent", () => {
+	test("property: resumeIdCandidates gives 1-2 forms, the first bare; givenResumeField is idempotent", async () => {
 		const text = fc.oneof(
 			fc.string(),
 			fc.string({
 				unit: fc.constantFrom("#", " ", "\t", "\u00a0", "v", "V", "-", "4"),
 			}),
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(text, (s) => {
 				const c = resumeIdCandidates(s);
 				expect(c.length).toBeGreaterThanOrEqual(1);

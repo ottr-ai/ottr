@@ -20,8 +20,8 @@ describe("orderBy", () => {
 		expect(orderBy(["b", "a"], [])).toEqual(["b", "a"]);
 	});
 
-	test("always a permutation of the input, and idempotent under its own order", () => {
-		fc.assert(
+	test("always a permutation of the input, and idempotent under its own order", async () => {
+		await fc.assert(
 			fc.property(
 				fc.array(fc.string()),
 				fc.array(fc.string()),
@@ -52,8 +52,8 @@ describe("mergeProjectOrder", () => {
 		expect(mergeProjectOrder([], ["a", "b"])).toEqual(["a", "b"]);
 	});
 
-	test("always a permutation of the known names that starts with exactly the order", () => {
-		fc.assert(
+	test("always a permutation of the known names that starts with exactly the order", async () => {
+		await fc.assert(
 			fc.property(
 				fc.shuffledSubarray(["a", "b", "c", "d"], {
 					minLength: 0,
@@ -79,8 +79,8 @@ describe("rankInOrder", () => {
 		expect(rankInOrder("x", ["a", "b"])).toBe(Number.MAX_SAFE_INTEGER);
 	});
 
-	test("sorting by the rank is the same reorder orderBy produces", () => {
-		fc.assert(
+	test("sorting by the rank is the same reorder orderBy produces", async () => {
+		await fc.assert(
 			fc.property(
 				fc.array(fc.string()),
 				fc.array(fc.string()),

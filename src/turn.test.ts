@@ -3221,8 +3221,8 @@ describe("turn helpers", () => {
 		expect(parseTopicReport("topic: .")).toBe(null);
 	});
 
-	test("parseTopicReport: topic has no outer whitespace", () => {
-		fc.assert(
+	test("parseTopicReport: topic has no outer whitespace", async () => {
+		await fc.assert(
 			fc.property(fc.string(), (body) => {
 				const topic = parseTopicReport(`topic: ${body}`);
 				fc.pre(topic !== null);

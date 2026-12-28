@@ -461,8 +461,8 @@ test("classifyRolesSave: failed fallback names the save, status and next step", 
 	});
 });
 
-test("classifyRolesSave never throws; saved needs ok, conflict needs 409", () => {
-	fc.assert(
+test("classifyRolesSave never throws; saved needs ok, conflict needs 409", async () => {
+	await fc.assert(
 		fc.property(
 			fc.jsonValue(),
 			fc.boolean(),

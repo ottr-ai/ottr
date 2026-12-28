@@ -249,8 +249,8 @@ describe("update host validators", () => {
 		expect(isUpdateCommit("abcdef0")).toBe(true);
 	});
 
-	test("accepted external messages stay bounded and survive a JSON round trip", () => {
-		fc.assert(
+	test("accepted external messages stay bounded and survive a JSON round trip", async () => {
+		await fc.assert(
 			fc.property(fc.jsonValue(), (input) => {
 				const parsed = parseUpdateHostHeartbeat(input);
 				if (parsed === null) return;
@@ -269,9 +269,9 @@ describe("update host validators", () => {
 		);
 	});
 
-	test("valid external messages preserve their values and cannot exceed the text bounds", () => {
+	test("valid external messages preserve their values and cannot exceed the text bounds", async () => {
 		const word = fc.stringMatching(/^[A-Za-z0-9_-]{1,60}$/);
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				word,
 				fc.integer({ min: 1, max: 2_000_000_000_000 }),
@@ -297,8 +297,8 @@ describe("update host validators", () => {
 		);
 	});
 
-	test("reply validation preserves generated ids and commits and rejects extra fields", () => {
-		fc.assert(
+	test("reply validation preserves generated ids and commits and rejects extra fields", async () => {
+		await fc.assert(
 			fc.property(
 				fc.option(fc.stringMatching(/^[A-Za-z0-9_-]{1,128}$/), { nil: null }),
 				fc.option(fc.stringMatching(/^[0-9a-f]{7,40}$/), { nil: null }),
@@ -314,8 +314,8 @@ describe("update host validators", () => {
 		);
 	});
 
-	test("invalid external fields cannot renew or alter a pending request", () => {
-		fc.assert(
+	test("invalid external fields cannot renew or alter a pending request", async () => {
+		await fc.assert(
 			fc.property(fc.string(), fc.jsonValue(), (name, value) => {
 				const control = new UpdateCycleController();
 				const requestId = requested(control);
@@ -329,8 +329,8 @@ describe("update host validators", () => {
 		);
 	});
 
-	test("repeated valid polls preserve the same request and release at lease expiry", () => {
-		fc.assert(
+	test("repeated valid polls preserve the same request and release at lease expiry", async () => {
+		await fc.assert(
 			fc.property(
 				fc.array(fc.integer({ min: 1, max: 5_000 }), {
 					minLength: 1,

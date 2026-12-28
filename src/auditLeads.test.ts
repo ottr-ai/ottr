@@ -147,7 +147,7 @@ describe("the lead prompt contract", () => {
 		expect(leadFingerprint(prompt)).toBe("fp-real");
 	});
 
-	test("any body stays total: the readers take lines 1-2 and never a body line", () => {
+	test("any body stays total: the readers take lines 1-2 and never a body line", async () => {
 		// A fingerprint or title rides one physical line: no line terminators
 		// (\r and the Unicode separators end a line in JS regex semantics too).
 		const notMultiline = (s: string) => !/[\n\r\u2028\u2029]/.test(s);
@@ -171,7 +171,7 @@ describe("the lead prompt contract", () => {
 			expect(key.startsWith("needs validation:")).toBe(true);
 			expect(key).not.toContain("\n");
 		});
-		fc.assert(props);
+		await fc.assert(props);
 	});
 });
 
@@ -230,7 +230,7 @@ describe("validationResult", () => {
 		expect(validationResult("Validation: 9 confirmed")).toBeNull();
 	});
 
-	test("any prompt stays total: only an exact first line parses", () => {
+	test("any prompt stays total: only an exact first line parses", async () => {
 		// Arbitrary text never throws, and near misses that carry a valid result
 		// line as a body line or with padding stay null.
 		const resultLine =
@@ -261,6 +261,6 @@ describe("validationResult", () => {
 				evidence: prompt.split("\n").slice(1).join("\n").trim(),
 			});
 		});
-		fc.assert(props);
+		await fc.assert(props);
 	});
 });

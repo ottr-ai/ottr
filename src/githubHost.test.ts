@@ -197,8 +197,8 @@ describe("githubHost", () => {
 			.array(label, { minLength: 1, maxLength: 4 })
 			.map((labels) => labels.join("."));
 
-		test("every accepted host keeps its derived URLs on that host", () => {
-			fc.assert(
+		test("every accepted host keeps its derived URLs on that host", async () => {
+			await fc.assert(
 				fc.property(hostStr, (raw) => {
 					const h = host(raw);
 					expect(new URL(h.webBase).hostname).toBe(h.host);
@@ -211,9 +211,9 @@ describe("githubHost", () => {
 			);
 		});
 
-		test("one foreign character anywhere in a host is refused", () => {
+		test("one foreign character anywhere in a host is refused", async () => {
 			const evil = fc.constantFrom(":", "/", " ", "@", "?", "#", "\t", "\\");
-			fc.assert(
+			await fc.assert(
 				fc.property(hostStr, evil, fc.nat(20), (raw, ch, at) => {
 					const i = at % (raw.length + 1);
 					const bad = raw.slice(0, i) + ch + raw.slice(i);

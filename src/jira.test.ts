@@ -521,7 +521,7 @@ describe("normalizeSiteUrl", () => {
 		expect("error" in r && r.error.length > 0).toBe(true);
 	});
 
-	test("property: never throws; accepted sites are clean and stable", () => {
+	test("property: never throws; accepted sites are clean and stable", async () => {
 		const url = fc.webUrl({
 			validSchemes: ["https", "http"],
 			withQueryParameters: true,
@@ -535,7 +535,7 @@ describe("normalizeSiteUrl", () => {
 				.tuple(url, fc.constantFrom("", "/", "//", "?", "#", " ", "@x"))
 				.map(([u, s]) => u + s),
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(input, (raw) => {
 				const r = normalizeSiteUrl(raw);
 				if ("error" in r) return;

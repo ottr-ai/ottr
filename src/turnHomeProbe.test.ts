@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { probeTurnHome } from "./turnHomeProbe.ts";
 import type { TurnIdentity } from "./turnUid.ts";
 
@@ -233,7 +233,7 @@ describe("probeTurnHome", () => {
 		expect(readdirSync(f.blobs)).toEqual([]);
 	});
 
-	test("pathname round trips through real Git preserve reads and quoted faults", () => {
+	test("pathname round trips through real Git preserve reads and quoted faults", async () => {
 		const f = fixture();
 		const names = fc
 			.array(
@@ -255,7 +255,7 @@ describe("probeTurnHome", () => {
 				{ minLength: 1, maxLength: 24 },
 			)
 			.map((characters) => `ignore-${characters.join("")}`);
-		fc.assert(
+		await fc.assert(
 			fc.property(names, (name) => {
 				const path = join(f.home, name);
 				writeFileSync(path, "ignored\n");

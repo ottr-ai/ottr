@@ -387,7 +387,7 @@ describe("rangeCommits", () => {
 // The ingestion budget folds generated patch sequences: the caps hold, kept commits
 // stay in candidate order as a prefix, and the deferred set is exactly the rest.
 describe("createPatchBudget", () => {
-	test("caps hold, order is preserved, and admitted patches fit", () => {
+	test("caps hold, order is preserved, and admitted patches fit", async () => {
 		const maxPatchArb = fc.nat({ max: 4_000 });
 		const prop = fc.property(
 			fc.nat({ max: 30 }),
@@ -437,7 +437,7 @@ describe("createPatchBudget", () => {
 		);
 		// Pinned gate parameters: the fixed seed and run count come from this call,
 		// not from the shared global configuration.
-		fc.assert(prop, { seed: 42, numRuns: 200 });
+		await fc.assert(prop, { seed: 42, numRuns: 200 });
 	});
 });
 

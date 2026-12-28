@@ -343,8 +343,8 @@ describe("parseProductionCheck properties", () => {
 			{ requiredKeys: ["kind"] },
 		),
 	);
-	test("never throws; every accepted check round-trips through JSON unchanged", () => {
-		fc.assert(
+	test("never throws; every accepted check round-trips through JSON unchanged", async () => {
+		await fc.assert(
 			fc.property(candidate, (value) => {
 				const parsed = parseProductionCheck(value);
 				if ("error" in parsed) {

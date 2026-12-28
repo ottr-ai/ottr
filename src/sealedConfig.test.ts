@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { GlobalStore } from "./globalStore.ts";
 import { migrateSealedConfig, sealStoredConfigRow } from "./sealedConfig.ts";
 import { isSealed, loadSecretBox } from "./secretBox.ts";
@@ -160,7 +160,7 @@ describe("sealStoredConfigRow", () => {
 		}
 	});
 
-	test("property: re-sealing an already sealed row is a no-op and seals open back", () => {
+	test("property: re-sealing an already sealed row is a no-op and seals open back", async () => {
 		const printable = fc
 			.string({
 				unit: fc.constantFrom(
@@ -191,6 +191,6 @@ describe("sealStoredConfigRow", () => {
 				expect(isSealed(box.seal(envVal))).toBe(true);
 			},
 		);
-		fc.assert(prop, { seed: 42, numRuns: 150 });
+		await fc.assert(prop, { seed: 42, numRuns: 150 });
 	});
 });

@@ -245,8 +245,8 @@ describe("settledLineTarget properties", () => {
 	const registry = fc.array(release, { maxLength: 12 });
 	const now = 10 * DAY;
 
-	test("the pick is always a counted, aged release or null", () => {
-		fc.assert(
+	test("the pick is always a counted, aged release or null", async () => {
+		await fc.assert(
 			fc.property(
 				registry,
 				fc.integer({ min: 1, max: 5 * DAY }),
@@ -268,8 +268,8 @@ describe("settledLineTarget properties", () => {
 		);
 	});
 
-	test("with the cap disabled the pick is never a blocked release", () => {
-		fc.assert(
+	test("with the cap disabled the pick is never a blocked release", async () => {
+		await fc.assert(
 			fc.property(
 				registry,
 				fc.integer({ min: 1, max: 5 * DAY }),

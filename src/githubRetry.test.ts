@@ -226,11 +226,11 @@ describe("parseRetryWait", () => {
 		).toEqual({ waitMs: 1000 });
 	});
 
-	test("arbitrary header text never throws and never leaves [0, cap]", () => {
+	test("arbitrary header text never throws and never leaves [0, cap]", async () => {
 		// Header values a Response can carry: printable ASCII only (a Response
 		// itself rejects the rest, so the parser never sees it).
 		const headerText = fc.string().map((v) => v.replace(/[^\x20-\x7e]/g, "a"));
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.option(headerText, { nil: undefined }),
 				fc.option(headerText, { nil: undefined }),

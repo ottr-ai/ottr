@@ -273,7 +273,7 @@ describe("decodeImages properties", () => {
 		]);
 	};
 
-	test("property: never throws and returns images or a string error", () => {
+	test("property: never throws and returns images or a string error", async () => {
 		const input = fc.oneof(
 			fc.constant(undefined),
 			fc.string(),
@@ -286,7 +286,7 @@ describe("decodeImages properties", () => {
 				{ maxLength: 8 },
 			),
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(input, fc.nat({ max: 8 }), (value, max) => {
 				const r = decodeImages(value, max);
 				if ("error" in r) {
@@ -300,8 +300,8 @@ describe("decodeImages properties", () => {
 		);
 	});
 
-	test("property: a generated PNG round trips to itself with ext png", () => {
-		fc.assert(
+	test("property: a generated PNG round trips to itself with ext png", async () => {
+		await fc.assert(
 			fc.property(
 				fc.integer({ min: 1, max: 64 }),
 				fc.integer({ min: 1, max: 64 }),
@@ -642,8 +642,8 @@ describe("decodePng, gray16 and visuallyIdentical", () => {
 		expect(visuallyIdentical(base, nine)).toBe(false);
 	});
 
-	test("property: decodePng never throws on arbitrary bytes", () => {
-		fc.assert(
+	test("property: decodePng never throws on arbitrary bytes", async () => {
+		await fc.assert(
 			fc.property(fc.uint8Array({ maxLength: 512 }), (bytes) => {
 				const d = decodePng(bytes);
 				if (d !== null) {
@@ -655,8 +655,8 @@ describe("decodePng, gray16 and visuallyIdentical", () => {
 		);
 	});
 
-	test("property: encode/decode round trips random images through every filter", () => {
-		fc.assert(
+	test("property: encode/decode round trips random images through every filter", async () => {
+		await fc.assert(
 			fc.property(
 				fc.integer({ min: 1, max: 24 }),
 				fc.integer({ min: 1, max: 24 }),

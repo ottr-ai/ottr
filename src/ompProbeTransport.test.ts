@@ -18,7 +18,7 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import {
 	buildRedactedStore,
 	CATALOG_ARTIFACT,

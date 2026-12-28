@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Stats } from "node:fs";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import {
 	createDevNullGuard,
 	DEV_NULL_RDEV,
@@ -203,8 +203,8 @@ describe("dev_t number decomposition", () => {
 		expect(makedev(1, 3)).toBe((1 << 8) | 3);
 	});
 
-	test("makedev round-trips through majorOf and minorOf", () => {
-		fc.assert(
+	test("makedev round-trips through majorOf and minorOf", async () => {
+		await fc.assert(
 			fc.property(
 				fc.nat({ max: 2 ** 20 - 1 }),
 				fc.nat({ max: 2 ** 20 - 1 }),

@@ -124,8 +124,8 @@ describe("repository homepage", () => {
 		).toBeNull();
 	});
 
-	test("property: accepted homepages are safe normalized URLs", () => {
-		fc.assert(
+	test("property: accepted homepages are safe normalized URLs", async () => {
+		await fc.assert(
 			fc.property(fc.string(), (homepage) => {
 				const parsed = parseRepoHomepage({ homepage });
 				if (parsed === null) return;
@@ -139,8 +139,8 @@ describe("repository homepage", () => {
 		);
 	});
 
-	test("property: parsing arbitrary input never throws", () => {
-		fc.assert(
+	test("property: parsing arbitrary input never throws", async () => {
+		await fc.assert(
 			fc.property(fc.anything(), (body) => {
 				expect(() => parseRepoHomepage(body)).not.toThrow();
 			}),

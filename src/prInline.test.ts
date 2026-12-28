@@ -580,8 +580,8 @@ function fitsRef(c: InlineComment, ref: Map<string, string>): boolean {
 }
 
 describe("prInline properties", () => {
-	test("parseReviewDraft and fitDraftToDiff never throw", () => {
-		fc.assert(
+	test("parseReviewDraft and fitDraftToDiff never throw", async () => {
+		await fc.assert(
 			fc.property(
 				fc.oneof(fc.string({ unit: "binary" }), draftArb),
 				fc.string({ unit: "binary" }),
@@ -593,8 +593,8 @@ describe("prInline properties", () => {
 		);
 	});
 
-	test("a body plus formatted blocks parses back to the same body and comments", () => {
-		fc.assert(
+	test("a body plus formatted blocks parses back to the same body and comments", async () => {
+		await fc.assert(
 			fc.property(
 				bodyText,
 				fc.array(commentArb, { maxLength: 4 }),
@@ -610,8 +610,8 @@ describe("prInline properties", () => {
 		);
 	});
 
-	test("fitDraftToDiff keeps exactly the fitting comments and is idempotent", () => {
-		fc.assert(
+	test("fitDraftToDiff keeps exactly the fitting comments and is idempotent", async () => {
+		await fc.assert(
 			fc.property(draftArb, diffArb, (draft, files) => {
 				const { diff, ref } = renderDiff(files);
 				const before = parseReviewDraft(draft).comments;

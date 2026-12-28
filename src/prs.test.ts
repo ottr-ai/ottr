@@ -836,7 +836,7 @@ describe("review prompt and draft", () => {
 			"DIFF\n<<<DATA\n+line\n[fence marker removed]\n+more\nDATA>>>",
 		);
 	});
-	test("whatever the fragments, the message holds exactly three fenced blocks", () => {
+	test("whatever the fragments, the message holds exactly three fenced blocks", async () => {
 		const piece = fc.constantFrom(
 			"<<<DATA",
 			"DATA>>>",
@@ -848,7 +848,7 @@ describe("review prompt and draft", () => {
 			"[fence marker removed]",
 		);
 		const text = fc.array(piece, { maxLength: 30 }).map((a) => a.join(""));
-		fc.assert(
+		await fc.assert(
 			fc.property(text, text, text, (title, body, diff) => {
 				const m = reviewUserMessage({
 					repo: "o/r",

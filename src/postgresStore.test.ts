@@ -714,7 +714,7 @@ describe("application schema comparison", () => {
 });
 
 describe("project schema identities", () => {
-	test("Unicode, case, long names, and equal stems retain exact identities", () => {
+	test("Unicode, case, long names, and equal stems retain exact identities", async () => {
 		const names = [
 			"Project",
 			"project",
@@ -726,7 +726,7 @@ describe("project schema identities", () => {
 			`${"a".repeat(300)}b`,
 		];
 		expect(new Set(names.map(projectSchemaName)).size).toBe(names.length);
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.array(
 					fc

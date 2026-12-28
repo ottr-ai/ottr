@@ -133,9 +133,9 @@ describe("formatStamp and parseStamp", () => {
 			expect(parseStamp(name)).toBeNull();
 	});
 
-	test("property: a formatted time parses to the same whole second", () => {
+	test("property: a formatted time parses to the same whole second", async () => {
 		const max = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
-		fc.assert(
+		await fc.assert(
 			fc.property(fc.integer({ min: 0, max }), (ms) => {
 				const parsed = parseStamp(formatStamp(new Date(ms)));
 				expect(parsed?.getTime()).toBe(Math.floor(ms / 1000) * 1000);
@@ -165,12 +165,12 @@ describe("formatStamp and parseStamp", () => {
 			s,
 		}));
 
-	test("property: each accepted name formats to itself", () => {
+	test("property: each accepted name formats to itself", async () => {
 		const nameArb = fc.oneof(
 			fc.string(),
 			shapedArb.map((shaped) => shaped.name),
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(nameArb, (name) => {
 				const parsed = parseStamp(name);
 				if (parsed !== null) expect(formatStamp(parsed)).toBe(name);
@@ -178,8 +178,8 @@ describe("formatStamp and parseStamp", () => {
 		);
 	});
 
-	test("property: parseStamp accepts exactly the real calendar times", () => {
-		fc.assert(
+	test("property: parseStamp accepts exactly the real calendar times", async () => {
+		await fc.assert(
 			fc.property(shapedArb, ({ name, y, mo, d, h, mi, s }) => {
 				const lastDay = new Date(Date.UTC(y, mo, 0)).getUTCDate();
 				const real =
@@ -386,7 +386,7 @@ describe("resolveBackup", () => {
 
 	test.skipIf(process.platform === "win32")(
 		"property: each dir below a link into a root makes no backups",
-		() => {
+		async () => {
 			const { workers, link, target } = linked("link-prop", "data/loot");
 			mkdirSync(target);
 			const segmentArb = fc
@@ -395,7 +395,7 @@ describe("resolveBackup", () => {
 					maxLength: 8,
 				})
 				.map((chars) => chars.join(""));
-			fc.assert(
+			await fc.assert(
 				fc.property(
 					fc.array(segmentArb, { minLength: 1, maxLength: 3 }),
 					fc.boolean(),
@@ -1164,16 +1164,16 @@ describe("readManifest", () => {
 			expect(read(text)).toBeNull();
 	});
 
-	test("property: a valid manifest reads back as it was written", () => {
-		fc.assert(
+	test("property: a valid manifest reads back as it was written", async () => {
+		await fc.assert(
 			fc.property(manifestArb, (manifest) => {
 				expect(read(JSON.stringify(manifest))).toEqual(manifest);
 			}),
 		);
 	});
 
-	test("property: one unsafe file name makes the whole manifest not valid", () => {
-		fc.assert(
+	test("property: one unsafe file name makes the whole manifest not valid", async () => {
+		await fc.assert(
 			fc.property(
 				manifestArb,
 				fc.oneof(fc.string(), fileArb),
@@ -1193,8 +1193,8 @@ describe("readManifest", () => {
 		);
 	});
 
-	test("property: arbitrary text never throws and gives null or only safe file names", () => {
-		fc.assert(
+	test("property: arbitrary text never throws and gives null or only safe file names", async () => {
+		await fc.assert(
 			fc.property(fc.oneof(fc.string(), fc.json()), (text) => {
 				const manifest = read(text);
 				if (manifest === null) return;

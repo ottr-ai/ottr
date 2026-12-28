@@ -267,8 +267,8 @@ describe("childEnv", () => {
 			}),
 		).toEqual({ PATH: "/bin", OTHER: "kept" });
 	});
-	test("keeps test database variables but never the production URL", () => {
-		fc.assert(
+	test("keeps test database variables but never the production URL", async () => {
+		await fc.assert(
 			fc.property(
 				fc.string(),
 				fc.string(),

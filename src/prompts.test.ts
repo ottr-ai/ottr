@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import {
 	ARCH_REVIEW_MARKER,
 	deepenPrompt,
@@ -1003,8 +1003,8 @@ Name the bug class of each blocker. Before you fix one instance, search for its 
 		}
 	});
 
-	test("no attempt within the cap renders an N of M with N greater than M", () => {
-		fc.assert(
+	test("no attempt within the cap renders an N of M with N greater than M", async () => {
+		await fc.assert(
 			fc.property(
 				fc.nat({ max: 60 }),
 				fc.integer({ min: 1, max: 20 }),

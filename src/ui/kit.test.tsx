@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { type Node as HappyNode, Window } from "happy-dom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -86,7 +86,7 @@ describe("zoomAt", () => {
 		expect(zoomAt(z, rect, 0, 0, 99).scale).toBe(8);
 	});
 
-	test("property: anchored point is invariant and scale stays in [1, 8]", () => {
+	test("property: anchored point is invariant and scale stays in [1, 8]", async () => {
 		const stateArb = fc.record({
 			scale: fc.float({ min: 1, max: 8, noNaN: true }),
 			x: fc.float({ min: -2000, max: 0, noNaN: true }),
@@ -115,7 +115,7 @@ describe("zoomAt", () => {
 				expect(after.scale).toBeLessThanOrEqual(8);
 			},
 		);
-		fc.assert(props, { seed: 424242, numRuns: 200 });
+		await fc.assert(props, { seed: 424242, numRuns: 200 });
 	});
 });
 

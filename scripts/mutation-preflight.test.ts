@@ -252,8 +252,8 @@ test.each(["identity", "contents"])(
 	},
 );
 
-test("property: only positive 32-bit integer JSON PIDs can reach the probe", () => {
-	fc.assert(
+test("property: only positive 32-bit integer JSON PIDs can reach the probe", async () => {
+	await fc.assert(
 		fc.property(
 			fc.oneof(
 				fc.jsonValue(),
@@ -278,8 +278,8 @@ test("property: only positive 32-bit integer JSON PIDs can reach the probe", () 
 	);
 });
 
-test("property: a threshold accepts only safe decimal counts at or above its floor", () => {
-	fc.assert(
+test("property: a threshold accepts only safe decimal counts at or above its floor", async () => {
+	await fc.assert(
 		fc.property(
 			fc.option(fc.oneof(fc.string(), fc.maxSafeInteger().map(String)), {
 				nil: undefined,

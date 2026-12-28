@@ -277,8 +277,8 @@ describe("PostgreSQL server configuration", () => {
 		},
 	);
 
-	test("malformed percent escapes fail safely in every URL component", () => {
-		fc.assert(
+	test("malformed percent escapes fail safely in every URL component", async () => {
+		await fc.assert(
 			fc.property(
 				fc.constantFrom("%", "%Q0", "%0", "%FF", "%C0%AF", "%ED%A0%80"),
 				fc.integer({ min: 0, max: 4 }),
@@ -299,13 +299,13 @@ describe("PostgreSQL server configuration", () => {
 		);
 	});
 
-	test("encoded credentials stay private while Unicode database names round trip", () => {
+	test("encoded credentials stay private while Unicode database names round trip", async () => {
 		const unicode = fc.string({
 			unit: fc.constantFrom("λ", "界", "é", "🦦", "a", " ", '"', "/", "%", "?"),
 			minLength: 1,
 			maxLength: 30,
 		});
-		fc.assert(
+		await fc.assert(
 			fc.property(unicode, unicode, (database, credentials) => {
 				const marker = `private-${encodeURIComponent(credentials)}`;
 				const raw = `postgresql://${marker}:${marker}@db.example/${encodeURIComponent(database)}?sslmode=verify-full`;
@@ -329,7 +329,7 @@ describe("PostgreSQL server configuration", () => {
 		);
 	});
 
-	test("raw and percent-encoded controls never enter log fields", () => {
+	test("raw and percent-encoded controls never enter log fields", async () => {
 		const controls = fc.constantFrom(
 			0,
 			9,
@@ -343,7 +343,7 @@ describe("PostgreSQL server configuration", () => {
 			0x2029,
 			0x202e,
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				controls,
 				fc.boolean(),
@@ -371,8 +371,8 @@ describe("PostgreSQL server configuration", () => {
 		);
 	});
 
-	test("arbitrary URL text either refuses safely or returns the supported invariant", () => {
-		fc.assert(
+	test("arbitrary URL text either refuses safely or returns the supported invariant", async () => {
+		await fc.assert(
 			fc.property(fc.string({ unit: "binary" }), (raw) => {
 				let config: DatabaseConfig;
 				try {
@@ -415,8 +415,8 @@ describe("safe PostgreSQL errors", () => {
 		);
 	});
 
-	test("nested errors, driver fields and arbitrary phases cannot expose secrets", () => {
-		fc.assert(
+	test("nested errors, driver fields and arbitrary phases cannot expose secrets", async () => {
+		await fc.assert(
 			fc.property(
 				fc.array(fc.string(), { maxLength: 8 }),
 				fc.string(),
@@ -591,8 +591,8 @@ function vmRunner() {
 }
 
 describe("production database environment boundary", () => {
-	test("record helpers omit production selection and retain isolated test settings", () => {
-		fc.assert(
+	test("record helpers omit production selection and retain isolated test settings", async () => {
+		await fc.assert(
 			fc.property(
 				fc.string(),
 				fc.string(),

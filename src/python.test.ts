@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { childDatabaseEnv } from "./childEnv.ts";
 import {
 	ensureProjectPython,
@@ -358,7 +358,7 @@ describe("parseRequirements property", () => {
 		})
 		.map((hs) => [...new Set(hs)]);
 
-	test("valid lines round-trip through parse and canonical form", () => {
+	test("valid lines round-trip through parse and canonical form", async () => {
 		const prop = fc.property(
 			nameArb,
 			versionArb,
@@ -376,10 +376,10 @@ describe("parseRequirements property", () => {
 				).toEqual(parsed);
 			},
 		);
-		fc.assert(prop, { seed: 42, numRuns: 200 });
+		await fc.assert(prop, { seed: 42, numRuns: 200 });
 	});
 
-	test("every malformed mutation throws", () => {
+	test("every malformed mutation throws", async () => {
 		const prop = fc.property(
 			nameArb,
 			versionArb,
@@ -399,6 +399,6 @@ describe("parseRequirements property", () => {
 				expect(() => parseRequirements(mutate(line))).toThrow();
 			},
 		);
-		fc.assert(prop, { seed: 42, numRuns: 200 });
+		await fc.assert(prop, { seed: 42, numRuns: 200 });
 	});
 });

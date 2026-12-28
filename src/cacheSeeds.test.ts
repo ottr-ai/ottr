@@ -234,8 +234,8 @@ describe("gradleStoreEntry", () => {
 			segment,
 		),
 	);
-	test("an accepted path never escapes modules-2 and an artifact round-trips", () => {
-		fc.assert(
+	test("an accepted path never escapes modules-2 and an artifact round-trips", async () => {
+		await fc.assert(
 			fc.property(paths, (parts) => {
 				const rel = parts.join("/");
 				const entry = gradleStoreEntry(rel);

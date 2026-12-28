@@ -377,8 +377,8 @@ describe("parseVerdict", () => {
 			expect(parseVerdict(r)).toBeNull();
 	});
 
-	test("never a pass unless the first line is PASS", () => {
-		fc.assert(
+	test("never a pass unless the first line is PASS", async () => {
+		await fc.assert(
 			fc.property(fc.string({ maxLength: 200 }), (reply) => {
 				const v = parseVerdict(reply);
 				const head = reply
@@ -778,8 +778,8 @@ describe("reviewMessage and failCardPrompt", () => {
 	);
 	const text = fc.array(piece, { maxLength: 30 }).map((a) => a.join(""));
 
-	test("whatever the notes, the review message holds exactly one DATA block", () => {
-		fc.assert(
+	test("whatever the notes, the review message holds exactly one DATA block", async () => {
+		await fc.assert(
 			fc.property(text, (notes) => {
 				const m = reviewMessage({ version: "1.0.1", pin: PIN, notes });
 				expect(m.match(/<<<DATA/g)?.length).toBe(1);
@@ -789,8 +789,8 @@ describe("reviewMessage and failCardPrompt", () => {
 		);
 	});
 
-	test("whatever the notes and reasons, the fail card holds exactly two DATA blocks", () => {
-		fc.assert(
+	test("whatever the notes and reasons, the fail card holds exactly two DATA blocks", async () => {
+		await fc.assert(
 			fc.property(text, fc.array(text, { maxLength: 3 }), (notes, reasons) => {
 				const p = failCardPrompt({
 					version: "1.0.1",

@@ -231,12 +231,12 @@ describe("acceptanceReachError", () => {
 
 	// For any suffix: a path under a foreign root on an uncovered line is refused, and a
 	// path under no foreign root never is.
-	test("property: foreign roots refuse, other paths pass", () => {
+	test("property: foreign roots refuse, other paths pass", async () => {
 		const segment = fc
 			.stringMatching(/^[A-Za-z0-9._-]{1,12}$/)
 			.filter((s) => !/^\.+$/.test(s));
 		const suffix = fc.array(segment, { maxLength: 4 }).map((s) => s.join("/"));
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				suffix,
 				fc.constantFrom("alate", "ottr", "web"),

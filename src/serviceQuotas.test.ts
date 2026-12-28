@@ -221,8 +221,8 @@ describe("service quota validation", () => {
 			expect(validateServiceQuotaMetrics([{ ...balance(), unit }])).toBeNull();
 	});
 
-	test("properties preserve every finite balance and explicit unknowns", () => {
-		fc.assert(
+	test("properties preserve every finite balance and explicit unknowns", async () => {
+		await fc.assert(
 			fc.property(
 				fc.double({ noNaN: true, noDefaultInfinity: true }),
 				fc.option(fc.double({ noNaN: true, noDefaultInfinity: true }), {
@@ -251,8 +251,8 @@ describe("service quota validation", () => {
 		}
 	});
 
-	test("properties enforce window nonnegativity and timestamp order", () => {
-		fc.assert(
+	test("properties enforce window nonnegativity and timestamp order", async () => {
+		await fc.assert(
 			fc.property(
 				fc.integer(),
 				fc.integer(),
@@ -285,8 +285,8 @@ describe("service quota validation", () => {
 		}
 	});
 
-	test("properties enforce display caps and stable units", () => {
-		fc.assert(
+	test("properties enforce display caps and stable units", async () => {
+		await fc.assert(
 			fc.property(
 				fc.string({ maxLength: 280 }),
 				fc.string({ maxLength: 280 }),
@@ -749,8 +749,8 @@ describe("service quota coordinator", () => {
 		expect(h.coordinator.getState()).toEqual([]);
 	});
 
-	test("credential acceptance rejects only ASCII control code units", () => {
-		fc.assert(
+	test("credential acceptance rejects only ASCII control code units", async () => {
+		await fc.assert(
 			fc.property(fc.integer({ min: 0, max: 0xffff }), (code) => {
 				const credential = `${randomUUID()}${String.fromCharCode(code)}`;
 				let calls = 0;

@@ -36,13 +36,13 @@ describe("isoWeek", () => {
 		expect(isoWeek(Date.parse("2026-12-07T00:00:00Z"))).toBe("2026-W50");
 	});
 
-	test("property: the format holds and one Monday-start UTC week has one key", () => {
+	test("property: the format holds and one Monday-start UTC week has one key", async () => {
 		// 1970-01-05 is a Monday; the range stays inside four-digit years.
 		const monday0 = Date.parse("1970-01-05T00:00:00Z");
 		const maxWeeks = Math.floor(
 			(Date.parse("9999-12-20T00:00:00Z") - monday0) / (7 * DAY_MS),
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.integer({ min: 0, max: maxWeeks }),
 				fc.integer({ min: 0, max: 7 * DAY_MS - 1 }),

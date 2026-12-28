@@ -1,4 +1,4 @@
-import fc from "fast-check";
+import * as fc from "fast-check";
 
 // Gate: 200 runs, fixed seed. Deep tier (FC_RUNS set): random seed. fast-check prints the seed and path on failure.
 const runs = Number(process.env.FC_RUNS ?? 200);

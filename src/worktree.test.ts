@@ -3144,12 +3144,12 @@ describe("planted git drivers (OTTR-1038)", () => {
 });
 
 describe("redactingWriter", () => {
-	test("property: any split of the input gives the same output as one redact()", () => {
+	test("property: any split of the input gives the same output as one redact()", async () => {
 		const alpha = fc.constantFrom("a", "b", "R", "E", "D", "[", "]", "-");
 		const word = fc
 			.array(alpha, { minLength: 1, maxLength: 6 })
 			.map((a) => a.join(""));
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.array(word, { minLength: 1, maxLength: 3 }),
 				fc.array(word, { maxLength: 12 }),
@@ -3238,8 +3238,8 @@ describe("slugify", () => {
 });
 
 describe("slugify properties", () => {
-	test("output is a bounded idempotent slug", () => {
-		fc.assert(
+	test("output is a bounded idempotent slug", async () => {
+		await fc.assert(
 			fc.property(fc.string(), (x) => {
 				const s = slugify(x);
 				expect(s).toMatch(/^[a-z0-9-]*$/);
@@ -3276,8 +3276,8 @@ describe("validateCopyPath properties", () => {
 		expect(validateCopyPath(".git.")).toBe("path must not contain '.git'");
 	});
 
-	test("accepted paths resolve strictly below the worktree root", () => {
-		fc.assert(
+	test("accepted paths resolve strictly below the worktree root", async () => {
+		await fc.assert(
 			fc.property(relPath, (p) => {
 				fc.pre(validateCopyPath(p) === null);
 				const root = "/fake/root";
@@ -3290,8 +3290,8 @@ describe("validateCopyPath properties", () => {
 		);
 	});
 
-	test("accepted paths never contain a .git segment, any case", () => {
-		fc.assert(
+	test("accepted paths never contain a .git segment, any case", async () => {
+		await fc.assert(
 			fc.property(relPath, (p) => {
 				fc.pre(validateCopyPath(p) === null);
 				for (const s of p.split("/")) expect(s.toLowerCase()).not.toBe(".git");
@@ -4233,8 +4233,8 @@ describe("against real repos", () => {
 		).toBeNull();
 	}, 60_000);
 
-	test("isScratchRow accepts only untracked rows", () => {
-		fc.assert(
+	test("isScratchRow accepts only untracked rows", async () => {
+		await fc.assert(
 			fc.property(
 				fc.constantFrom("research-report.md", "a.log", "shots/x.png"),
 				fc.string({ minLength: 2, maxLength: 2 }),

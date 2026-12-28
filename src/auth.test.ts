@@ -346,8 +346,8 @@ describe("parseCookies properties", () => {
 		..."abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.~%",
 	);
 
-	test("never throws on any header string", () => {
-		fc.assert(
+	test("never throws on any header string", async () => {
+		await fc.assert(
 			fc.property(fc.string(), (header) => {
 				expect(() => parseCookies(header)).not.toThrow();
 			}),
@@ -359,11 +359,11 @@ describe("parseCookies properties", () => {
 		expect(Reflect.get(poisoned, "__proto__")).toBe("a");
 	});
 
-	test("token-safe name/value pairs round-trip", () => {
+	test("token-safe name/value pairs round-trip", async () => {
 		const pair = fc
 			.record({ n: tokenChar, v: tokenChar })
 			.filter((p) => p.n.length > 0);
-		fc.assert(
+		await fc.assert(
 			fc.property(fc.array(pair, { maxLength: 20 }), (pairs) => {
 				fc.pre(new Set(pairs.map((p) => p.n)).size === pairs.length);
 				const header = pairs.map((p) => `${p.n}=${p.v}`).join("; ");

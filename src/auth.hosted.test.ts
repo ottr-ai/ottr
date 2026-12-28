@@ -119,10 +119,10 @@ describe("signIdentity / verifyIdentity", () => {
 		expect(nonces.claim("a", NOW + 3000, NOW + 1000)).toBe(false);
 	});
 
-	test("property: changing any one character of a valid header is refused", () => {
+	test("property: changing any one character of a valid header is refused", async () => {
 		const alphabet =
 			"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.";
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.nat(),
 				fc.integer({ min: 0, max: alphabet.length - 1 }),

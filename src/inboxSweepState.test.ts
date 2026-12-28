@@ -18,8 +18,8 @@ const verdict = fc.record({
 	drafts: fc.array(fc.string(), { maxLength: 4 }),
 });
 
-test("saved sweep state preserves batch, verdict data, and receipt delivery across a round trip", () => {
-	fc.assert(
+test("saved sweep state preserves batch, verdict data, and receipt delivery across a round trip", async () => {
+	await fc.assert(
 		fc.property(
 			fc.uniqueArray(verdict, { selector: (v) => v.cardId, maxLength: 10 }),
 			fc.boolean(),
@@ -41,8 +41,8 @@ test("saved sweep state preserves batch, verdict data, and receipt delivery acro
 	);
 });
 
-test("invalid persisted state cannot become an empty batch or an approval", () => {
-	fc.assert(
+test("invalid persisted state cannot become an empty batch or an approval", async () => {
+	await fc.assert(
 		fc.property(fc.jsonValue(), (value) => {
 			const invalid = {
 				...newSweepState(["P-1"]),

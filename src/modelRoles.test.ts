@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import {
 	commitMessage,
 	editModelRoles,
@@ -399,7 +399,7 @@ retry:
 		);
 	});
 
-	test("random chains land on the managed keys and leave the rest alone", () => {
+	test("random chains land on the managed keys and leave the rest alone", async () => {
 		const selectors = [
 			"zai/glm-5.3",
 			"zai/glm-5.3:max",
@@ -432,7 +432,7 @@ retry:
 				expect(editModelRoles(out, ROLES, want)).toBe(out);
 			},
 		);
-		fc.assert(prop, { seed: 42, numRuns: 150 });
+		await fc.assert(prop, { seed: 42, numRuns: 150 });
 	});
 
 	test("nonrole chain edits and removals affect only their own lines", () => {
@@ -463,8 +463,8 @@ retry:
 		);
 	});
 
-	test("role edits preserve nonrole YAML bytes across quotes, comments and line ends", () => {
-		fc.assert(
+	test("role edits preserve nonrole YAML bytes across quotes, comments and line ends", async () => {
+		await fc.assert(
 			fc.property(
 				fc.constantFrom("plain", "single", "double"),
 				fc.boolean(),
@@ -727,7 +727,7 @@ describe("validateRoles", () => {
 			}
 		});
 
-		test("fallback key validation agrees with known names and a split-based model oracle", () => {
+		test("fallback key validation agrees with known names and a split-based model oracle", async () => {
 			const old = { ...ok, current_role: "anthropic/claude-opus-5-5" };
 			const next = { ...ok, "requested-role": "anthropic/claude-opus-5-5" };
 			const existing = { judge: ["gone/judge"] };
@@ -740,7 +740,7 @@ describe("validateRoles", () => {
 					.map(([provider, model]) => `${provider}/${model}`),
 				fc.constantFrom(...known),
 			);
-			fc.assert(
+			await fc.assert(
 				fc.property(key, (name) => {
 					const [provider, ...model] = name.split("/");
 					const modelKey =

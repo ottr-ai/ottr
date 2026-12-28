@@ -158,7 +158,7 @@ describe("cardModelError", () => {
 		expect(cardModelError("provider/model:high", new Set())).toBeNull();
 	});
 
-	test("property: accepted means shaped and catalog-backed; a known level keeps acceptance", () => {
+	test("property: accepted means shaped and catalog-backed; a known level keeps acceptance", async () => {
 		const prop = fc.property(
 			fc.array(
 				fc.constantFrom("zai/glm-5.3-flash", "anthropic/claude-opus-5-5"),
@@ -179,7 +179,7 @@ describe("cardModelError", () => {
 				expect(cardModelError(`${base}:high`, c)).toBeNull();
 			},
 		);
-		fc.assert(prop, { seed: 42, numRuns: 200 });
+		await fc.assert(prop, { seed: 42, numRuns: 200 });
 	});
 });
 
@@ -213,7 +213,7 @@ describe("runnerModelError (OTTR-1524)", () => {
 		).toBeNull();
 	});
 
-	test("property: refused exactly when a known catalog lacks the base and the provider is not lent", () => {
+	test("property: refused exactly when a known catalog lacks the base and the provider is not lent", async () => {
 		const models = ["p/m1", "p/m2", "q/m1"];
 		const prop = fc.property(
 			fc.array(fc.option(fc.subarray(models), { nil: null }), { maxLength: 3 }),
@@ -235,7 +235,7 @@ describe("runnerModelError (OTTR-1524)", () => {
 				for (const r of missing) if (refuse) expect(why).toContain(r.runner);
 			},
 		);
-		fc.assert(prop, { seed: 42, numRuns: 200 });
+		await fc.assert(prop, { seed: 42, numRuns: 200 });
 	});
 });
 
@@ -387,7 +387,7 @@ describe("unresolvedRoleNotices (OTTR-1432)", () => {
 	// Property: the notices follow the editor's resolution rule exactly — a role that
 	// resolves (an exact selector, or a level on a listed base) never warns, every other
 	// role warns once, and each line names its role and its configured selector.
-	test("property: notices match the editor's resolution rule", () => {
+	test("property: notices match the editor's resolution rule", async () => {
 		const roles = fc.constantFrom("critic", "default", "smol");
 		const selectors = fc.constantFrom(
 			"zai/glm-5.3-flash",
@@ -398,7 +398,7 @@ describe("unresolvedRoleNotices (OTTR-1432)", () => {
 			"openai-codex/gpt-6.1-sol:xhigh",
 			"nope",
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.dictionary(roles, selectors),
 				(input: Record<string, string>) => {
@@ -423,8 +423,8 @@ describe("unresolvedRoleNotices (OTTR-1432)", () => {
 		);
 	});
 
-	test("property: closestSelector stays inside the catalog", () => {
-		fc.assert(
+	test("property: closestSelector stays inside the catalog", async () => {
+		await fc.assert(
 			fc.property(
 				fc.array(fc.constantFrom(...CATALOG), { maxLength: 5 }),
 				fc.constantFrom(...CATALOG, "openai-codex/gpt-6.2-sol:max", "zzz"),

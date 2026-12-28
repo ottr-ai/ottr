@@ -35,8 +35,8 @@ describe("dependabotStateOf", () => {
 		expect(dependabotStateOf(1, "")).toBe("unknown");
 	});
 
-	test("property: only a first line ending in (HTTP 404) disables", () => {
-		fc.assert(
+	test("property: only a first line ending in (HTTP 404) disables", async () => {
+		await fc.assert(
 			fc.property(fc.string(), (stderr: string) => {
 				const first = stderr.split("\n")[0] ?? "";
 				expect(dependabotStateOf(1, stderr)).toBe(

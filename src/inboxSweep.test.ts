@@ -134,8 +134,8 @@ describe("sweepResult", () => {
 			).toBeNull();
 	});
 
-	test("verdicts preserve evidence and drafts across LF and CRLF lines", () => {
-		fc.assert(
+	test("verdicts preserve evidence and drafts across LF and CRLF lines", async () => {
+		await fc.assert(
 			fc.property(
 				fc.constantFrom("done", "partial", "none", "info"),
 				fc.stringMatching(/^[a-z0-9 ]{0,40}$/),
@@ -274,12 +274,12 @@ describe("reportPathTokens", () => {
 		).toEqual(["a/b"]);
 	});
 
-	test("normalized path evidence matches the named repository paths", () => {
+	test("normalized path evidence matches the named repository paths", async () => {
 		const segment = fc.stringMatching(/^[a-z][a-z0-9_-]{0,10}$/);
 		const path = fc
 			.array(segment, { minLength: 2, maxLength: 5 })
 			.map((parts) => `${parts.join("/")}.ts`);
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.array(fc.record({ path, dot: fc.boolean(), period: fc.boolean() }), {
 					minLength: 1,

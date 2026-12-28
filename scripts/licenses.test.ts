@@ -2,7 +2,7 @@
 // of the script against this tree's real `bun pm licenses` output.
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { ALLOWED, checkLicenses } from "./licenses.ts";
 
 describe("checkLicenses", () => {
@@ -45,7 +45,7 @@ describe("checkLicenses", () => {
 	});
 
 	// Gate: 200 runs, fixed seed. fast-check prints the seed and path on failure.
-	test("property: ok exactly when every non-empty group is allowed or the recorded Unknown", () => {
+	test("property: ok exactly when every non-empty group is allowed or the recorded Unknown", async () => {
 		const key = fc.string({ minLength: 1, maxLength: 20 });
 		const name = fc.string({ minLength: 1, maxLength: 15 });
 		const groups = fc.array(fc.tuple(key, fc.array(name, { maxLength: 3 })), {
@@ -58,7 +58,7 @@ describe("checkLicenses", () => {
 					ALLOWED[k] === true ||
 					(k === "Unknown" && ns.every((n) => n === "khroma")),
 			);
-		fc.assert(
+		await fc.assert(
 			fc.property(groups, (gs) => {
 				const names: Record<string, string[]> = {};
 				for (const [k, ns] of gs) names[k] = ns;
