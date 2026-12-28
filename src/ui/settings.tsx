@@ -9439,6 +9439,39 @@ function microVmDesc(vm: ProjectView["vmRunner"], on: boolean): ReactNode {
 	);
 }
 
+/**
+ * The repo's GitHub private flag from the visibility route: true private, false
+ * public, null unknown (no remote, still loading, or the check failed). Internal
+ * repos report private: true, so consumers treat them as private. The watches
+ * section marks a row only on a confirmed private answer; the setup checklist
+ * suggests fork research only on a confirmed public answer.
+ */
+export function usePrivateRepo(project: ProjectView): boolean | null {
+	const [privateRepo, setPrivateRepo] = useState<boolean | null>(null);
+	useEffect(() => {
+		setPrivateRepo(null);
+		if (project.github === null) return;
+		let live = true;
+		const run = async (): Promise<void> => {
+			try {
+				const r = await unwrap<{ private: boolean }>(
+					await fetch(
+						`/api/projects/${encodeURIComponent(project.name)}/github/visibility`,
+					),
+				);
+				if (live) setPrivateRepo(r.private);
+			} catch {
+				// Unknown stays null: both consumers act only on a confirmed answer.
+			}
+		};
+		void run();
+		return () => {
+			live = false;
+		};
+	}, [project.name, project.github]);
+	return privateRepo;
+}
+
 /** The switch tag when the repo is known-private: the outside watch is not needed. */
 const privateTagFor = (privateRepo: boolean | null): string | undefined =>
 	privateRepo === true ? "Not needed: private repo" : undefined;
@@ -10805,28 +10838,7 @@ export function ProjectSettingsForm({
 	const st = project.settings;
 	// Private repo: fork research, PR reviews and issue watch have no outside activity to watch.
 	// null = unknown (no remote, still loading, or the check failed); then no mark shows.
-	const [privateRepo, setPrivateRepo] = useState<boolean | null>(null);
-	useEffect(() => {
-		setPrivateRepo(null);
-		if (project.github === null) return;
-		let live = true;
-		const run = async (): Promise<void> => {
-			try {
-				const r = await unwrap<{ private: boolean }>(
-					await fetch(
-						`/api/projects/${encodeURIComponent(project.name)}/github/visibility`,
-					),
-				);
-				if (live) setPrivateRepo(r.private);
-			} catch {
-				// The mark is a hint only: an unknown visibility shows no mark.
-			}
-		};
-		void run();
-		return () => {
-			live = false;
-		};
-	}, [project.name, project.github]);
+	const privateRepo = usePrivateRepo(project);
 	const privateTag = privateTagFor(privateRepo);
 	const privateNote = (what: string): string =>
 		privateNoteFor(privateRepo, what);

@@ -14790,6 +14790,82 @@ describe("SetupChecklist rules item", () => {
 	});
 });
 
+describe("SetupChecklist fork research item", () => {
+	installBrowserGlobals([
+		"Event",
+		"HTMLElement",
+		"HTMLInputElement",
+		"Node",
+		"getComputedStyle",
+		"requestAnimationFrame",
+		"cancelAnimationFrame",
+	]);
+
+	// Rules and retro are settled and fork research is off, so the checklist's only
+	// candidate item is the fork research one (docs/specs/add-project-wizard.md).
+	const forkProject = {
+		name: "proj",
+		hasRules: true,
+		gitless: false,
+		github: "octo/repo",
+		settings: {
+			retroSince: 1,
+			retroFilter: false,
+			forkResearch: false,
+			setupChecklist: true,
+		},
+	} as unknown as ProjectView;
+
+	/** Mounts the checklist with the visibility route answering `status`/`body`;
+	 *  returns the panel's text after the visibility fetch lands. */
+	async function checklistText(status: number, body: unknown): Promise<string> {
+		const { restore } = stubFetch(async (url) => {
+			if (url.endsWith("/api/projects/proj/github/visibility"))
+				return new Response(JSON.stringify(body), {
+					status,
+					headers: { "content-type": "application/json" },
+				});
+			return new Response("{}", { status: 200 });
+		});
+		const { container, unmount } = await mount(
+			<SetupChecklist
+				project={forkProject}
+				save={async () => true}
+				rulesTask={null}
+				openTask={() => {}}
+				interview={async () => true}
+				initGit={async () => true}
+				onOpenSetup={() => {}}
+			/>,
+		);
+		try {
+			const settled = Promise.withResolvers<void>();
+			setTimeout(settled.resolve, 0);
+			await act(async () => {
+				await settled.promise;
+			});
+			return container.querySelector(".setup-checklist")?.textContent ?? "";
+		} finally {
+			await unmount();
+			restore();
+		}
+	}
+
+	test("a private repo suggests no fork research", async () => {
+		expect(await checklistText(200, { private: true })).toBe("");
+	});
+
+	test("a public repo still suggests fork research", async () => {
+		expect(await checklistText(200, { private: false })).toContain(
+			"Fork research",
+		);
+	});
+
+	test("an unknown visibility suggests no fork research until the check confirms public", async () => {
+		expect(await checklistText(502, { error: "gh failed" })).toBe("");
+	});
+});
+
 describe("AuthPage setup form", () => {
 	const { window } = installBrowserGlobals([
 		"location",

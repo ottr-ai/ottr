@@ -165,6 +165,10 @@ Automation and Runners appear when the current checklist facts are unsettled:
 - `settings.retroSince === null`.
 - `project.github !== null && !settings.forkResearch`.
 
+The checklist panel above the lanes suggests fork research only for a
+confirmed-public repo. A private or internal repo hides the item. An unknown
+visibility hides it too, until the check confirms public.
+
 The existing gitless init panel still returns to the first unsettled settings step.
 The checklist and no-rules advisory keep their current rules actions.
 The existing setup retains **Finish later**, immediate settings saves, and **Skip, use defaults**.

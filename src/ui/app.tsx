@@ -288,6 +288,7 @@ import {
 	SshTestRow,
 	type TestAnswer,
 	type TrustNeeded,
+	usePrivateRepo,
 } from "./settings.tsx";
 import {
 	connectLive,
@@ -9532,6 +9533,8 @@ export function SetupChecklist({
 	initGit: () => Promise<boolean>;
 	onOpenSetup: () => void;
 }) {
+	// null until the visibility route answers: an unknown visibility suggests nothing.
+	const privateRepo = usePrivateRepo(project);
 	const items: ReactNode[] = [];
 	// The rules interview first: tasks wait on AGENTS.md. The add wizard queues it only
 	// on its last step, so a project closed mid-way finds its way back here (OTTR-1065).
@@ -9564,7 +9567,14 @@ export function SetupChecklist({
 				<BusyButton run={() => save({ retro: true })}>Turn on</BusyButton>
 			</li>,
 		);
-	if (project.github !== null && !project.settings.forkResearch)
+	// Fork research needs a confirmed-public repo: private and internal repos have no
+	// outside fork network to watch, and an unknown visibility holds the suggestion
+	// back until the check confirms public.
+	if (
+		project.github !== null &&
+		!project.settings.forkResearch &&
+		privateRepo === false
+	)
 		items.push(
 			<li key="fork">
 				<span>
