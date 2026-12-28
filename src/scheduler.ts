@@ -2054,10 +2054,7 @@ export function validatableReview(
 /** The per-lead outcome vocabulary a details `Validated by ` segment records
  * ("blocked" there reads as "still blocked"). */
 export type LeadSegmentOutcome =
-	| "confirmed"
-	| "refuted"
-	| "still blocked"
-	| "deployment";
+	"confirmed" | "refuted" | "still blocked" | "deployment";
 
 /** The newest recorded validation outcome in a lead's details, else null: the
  * settle and reset paths append one `Validated by ` segment per result, newest
@@ -2090,10 +2087,7 @@ export function leadValidationOutcome(
  * (auditLeads.ts validationResult): "blocked" there, "still blocked" in the
  * details segment the settle also writes. */
 export type LeadFindingOutcome =
-	| "confirmed"
-	| "refuted"
-	| "blocked"
-	| "deployment";
+	"confirmed" | "refuted" | "blocked" | "deployment";
 
 /** The fields one recorded result carries for its reader: the outcome, the
  * evidence lines after the prompt's first line, and the validation card

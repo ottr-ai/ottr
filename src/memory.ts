@@ -6,8 +6,7 @@ import { mkdirBelow, readBelow, unlinkBelow, writeBelow } from "./confine.ts";
 export type MemoryBackendName = "hindsight" | "mnemopi";
 
 export type MemoryChoice =
-	| { backend: "hindsight"; url: string; token: string }
-	| { backend: "mnemopi" };
+	{ backend: "hindsight"; url: string; token: string } | { backend: "mnemopi" };
 
 /** The deployment picks the backend; omp gets it as a `--config` overlay, so config.yml stops being the switch. */
 export function memoryBackendFromEnv(

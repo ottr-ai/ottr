@@ -368,8 +368,7 @@ async function sealedGitBytes(
 /** Guards that run before the gate spawns. `status` carries `git status --porcelain`
  *  output when the tree is dirty, so the error names what the turn must commit. */
 export type SyncGateGuard =
-	| { ok: true }
-	| { ok: false; error: string; status?: string };
+	{ ok: true } | { ok: false; error: string; status?: string };
 
 /** Checks the worktree is a clean git tree: the evidence must describe the commit
  *  the run installs, and a dirty tree means the turn has not committed its work.

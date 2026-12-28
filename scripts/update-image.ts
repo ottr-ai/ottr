@@ -1970,9 +1970,7 @@ async function freePreviousTags(d: Deps, rolled: Rolled[]): Promise<void> {
 
 /** The canary's outcome; a fail names why, for the log and the board's rollback notice. */
 type CanaryOutcome =
-	| { verdict: "pass" }
-	| { verdict: "skip" }
-	| { verdict: "fail"; why: string };
+	{ verdict: "pass" } | { verdict: "skip" } | { verdict: "fail"; why: string };
 
 /**
  * Starts the board's canary on the rolled workers and polls it to its end. "skip" when
@@ -2253,9 +2251,7 @@ async function canaryGate(
  * drain, so the held runners release without an undrain call.
  */
 type ServerRoll =
-	| { kind: "early"; early: number }
-	| { kind: "deferred" }
-	| { kind: "done" };
+	{ kind: "early"; early: number } | { kind: "deferred" } | { kind: "done" };
 
 /**
  * Ends every hold on the board: a deferred step released nothing itself, so

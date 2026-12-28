@@ -2060,13 +2060,10 @@ export async function getSettingsLogged(
 }
 
 export type CancelOutcome =
-	| { kept: string }
-	| { removed: true }
-	| { error: string; status: 409 };
+	{ kept: string } | { removed: true } | { error: string; status: 409 };
 export type StopOutcome = { ok: true } | { error: string; status: 404 | 409 };
 export type FinishKeptOutcome =
-	| { ok: true }
-	| { error: string; status: 400 | 404 | 409 };
+	{ ok: true } | { error: string; status: 400 | 404 | 409 };
 
 /** The engine handle the server binds: scheduler ticks, live-run kills, boot recovery. */
 export interface TurnLoop {

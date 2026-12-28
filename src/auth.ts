@@ -218,8 +218,7 @@ export class NonceCache {
 }
 
 export type IdentityCheck =
-	| { ok: true; role: IdentityRole }
-	| { ok: false; reason: string };
+	{ ok: true; role: IdentityRole } | { ok: false; reason: string };
 
 /**
  * Verifies one header value for this tenant: shape, tenant, HMAC (constant time), timestamp

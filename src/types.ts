@@ -16,19 +16,11 @@ export type Stage = "todo" | "in_progress" | "merging" | "done" | "backlog";
  * not running and not waiting for you: done, cancelled, or a parked card (e.g. a release card in
  * stage `merging`) — it may occur with any stage, not only `done`. */
 export type RunState =
-	| "queued"
-	| "preparing"
-	| "running"
-	| "needs_you"
-	| "idle";
+	"queued" | "preparing" | "running" | "needs_you" | "idle";
 /** Turn 1 (and its replies) is `work`; the integrate turn (and its replies) is `merge`. */
 export type TurnKind = "work" | "merge";
 export type OutcomeStatus =
-	| "ready"
-	| "answered"
-	| "integrated"
-	| "needs_you"
-	| "superseded";
+	"ready" | "answered" | "integrated" | "needs_you" | "superseded";
 
 /** The fixed reply text that approves a parked merge hold; the drawer's approve button sends it. */
 export const APPROVE_REPLY = "approved";
@@ -2108,8 +2100,7 @@ export interface QuotaState {
 }
 
 export type ServiceQuotaUnit =
-	| { kind: "currency"; code: string }
-	| { kind: "count"; name: string };
+	{ kind: "currency"; code: string } | { kind: "count"; name: string };
 
 export type ServiceQuotaMetric = {
 	id: string;

@@ -94,8 +94,7 @@ export interface SandboxJobOptions {
 }
 
 export type SandboxJobResult =
-	| { ok: true; result: ValidateResponse }
-	| { ok: false; error: string };
+	{ ok: true; result: ValidateResponse } | { ok: false; error: string };
 
 function argvError(argv: string[]): string | null {
 	if (argv.length === 0 || !argv.every((x) => typeof x === "string"))
@@ -385,8 +384,7 @@ export function sandboxRequestError(body: unknown): string | null {
 }
 
 export type SandboxBoardResult =
-	| { ok: true; result: ValidateResponse }
-	| { ok: false; error: string };
+	{ ok: true; result: ValidateResponse } | { ok: false; error: string };
 
 /**
  * The fetch init of every board leg that waits minutes without a byte (the

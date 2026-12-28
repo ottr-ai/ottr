@@ -43,8 +43,7 @@ export interface GateSlotRequest {
 }
 
 export type GateSlotAcquireResult =
-	| { status: "granted" }
-	| { status: "queued"; position: number };
+	{ status: "granted" } | { status: "queued"; position: number };
 
 /** The acquire route's answer: a queued answer also carries the drain estimate
  * the tool's early park reads (OTTR-1494). */

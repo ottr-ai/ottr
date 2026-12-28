@@ -9,11 +9,7 @@ import type {
  * timeout, the 15 s watchdog, the poll flight aborted at its deadline ("timeout"),
  * or the socket's error/close event pair. */
 export type OfflineReason =
-	| "connect-timeout"
-	| "watchdog"
-	| "timeout"
-	| "error"
-	| "close";
+	"connect-timeout" | "watchdog" | "timeout" | "error" | "close";
 
 /** What onOffline carries. reason rides when the transport itself died (a dead
  * socket names its cause; a poll names it only for transport failures); status

@@ -3736,7 +3736,10 @@ try {
 	function expectUpdateFlow(
 		f: { wt: string; gitDir: string },
 		pick: string,
-		attempt: (argv: readonly string[]) => { exitCode: number | null; stderr: string },
+		attempt: (argv: readonly string[]) => {
+			exitCode: number | null;
+			stderr: string;
+		},
 	): void {
 		const pickResult = attempt(["cherry-pick", pick]);
 		expect(pickResult.exitCode, `git stderr: ${pickResult.stderr}`).toBe(0);

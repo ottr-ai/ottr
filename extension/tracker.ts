@@ -941,8 +941,7 @@ interface GateSlotQueueRow {
 // sends no bytes until the server's own step ends, past Bun's 300 s byteless
 // cut (OTTR-1432).
 type GateSlotReply =
-	| { ok: true; body: Record<string, unknown> }
-	| { ok: false; text: string };
+	{ ok: true; body: Record<string, unknown> } | { ok: false; text: string };
 
 async function gateSlotFetch(
 	env: BoardEnv,

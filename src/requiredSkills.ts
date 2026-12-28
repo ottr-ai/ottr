@@ -5,11 +5,7 @@
 
 /** Which prompt or button needs the entry; the UI maps these to the controls. */
 export type SkillUse =
-	| "review"
-	| "merge"
-	| "diagrams"
-	| "board-check"
-	| "retro";
+	"review" | "merge" | "diagrams" | "board-check" | "retro";
 
 export interface RequiredSkill {
 	/** Skill folder name in an agent home; kind "rules" matches a rule-file prefix. */

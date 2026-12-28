@@ -185,9 +185,7 @@ export function pluginSkillsOverlayYaml(dirs: readonly string[]): string {
 
 /** Which container spawns omp for a run; it picks the overlay dir. */
 export type PluginSkillsRun =
-	| { kind: "board" }
-	| { kind: "worker" }
-	| { kind: "vm"; sessionDir: string };
+	{ kind: "board" } | { kind: "worker" } | { kind: "vm"; sessionDir: string };
 
 /** The overlay dir for one run's dispatch (OTTR-1020 validation). A board-side run
  * spawns omp in the server container, so its overlay lives on the server-only state

@@ -86,8 +86,7 @@ export interface BakeResult {
 }
 
 export type LayerResult =
-	| { ok: true; path: string }
-	| { ok: false; stderrTail: string };
+	{ ok: true; path: string } | { ok: false; stderrTail: string };
 
 function baseKey(i: {
 	ottrVersion: string;

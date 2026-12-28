@@ -1334,8 +1334,7 @@ export interface AskDraft {
 /** Result of a revision-guarded write: ok carries the written task, a conflict
  * carries the row as it stands now (the route answers 409 with it). */
 export type RevisionResult =
-	| { ok: true; task: Task }
-	| { ok: false; task: Task };
+	{ ok: true; task: Task } | { ok: false; task: Task };
 
 export type TaskPatch = Partial<
 	// kind stays out of TaskPatch: it is set once by createTask and never patched.

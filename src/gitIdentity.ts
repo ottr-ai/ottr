@@ -28,8 +28,7 @@ export function identityArgs(identity: CommitIdentity | null): string[] {
 }
 
 export type ParsedField =
-	| { ok: true; value: string | null | undefined }
-	| { ok: false; error: string };
+	{ ok: true; value: string | null | undefined } | { ok: false; error: string };
 
 /** One git ident value: no control characters, no `<`/`>`, no line breaks, 1–100 chars. */
 const OK_NAME = /^(?!.*[\p{Cc}<>])[\P{Cc}]{1,100}$/u;

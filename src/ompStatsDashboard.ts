@@ -27,11 +27,7 @@ export interface OmpStatsDashboardInfo {
 }
 
 export type DashboardPhase =
-	| "stopped"
-	| "copying"
-	| "starting"
-	| "running"
-	| "failed";
+	"stopped" | "copying" | "starting" | "running" | "failed";
 
 /** `port` is the child's upstream port while running; `error` the reason of a failed start
  *  or exit. */

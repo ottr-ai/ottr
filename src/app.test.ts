@@ -472,8 +472,7 @@ const vmTokens = new VmTokens({ file: null });
 const runTokens = new RunTokens();
 type CancelOutcome = { kept: string } | { removed: true };
 type FinishKeptOutcome =
-	| { ok: true }
-	| { error: string; status: 400 | 404 | 409 };
+	{ ok: true } | { error: string; status: 400 | 404 | 409 };
 type StopOutcome = { ok: true } | { error: string; status: 404 | 409 };
 let cancelImpl: (
 	e: Entry,

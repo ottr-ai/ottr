@@ -5514,8 +5514,7 @@ describe("turn release cards", () => {
 
 	type StartOpts = Parameters<TurnOps["startRun"]>[0];
 	type CheckStep =
-		| RunResult
-		| ((o: StartOpts) => RunResult | Promise<RunResult>);
+		RunResult | ((o: StartOpts) => RunResult | Promise<RunResult>);
 	/** The release turn's run records `findings`; every later run whose prompt carries the
 	 * check's "Findings:" input is served from `checks` in order. */
 	function releaseRuns(
@@ -31210,8 +31209,7 @@ describe("turn survivor round 5 — run finish", () => {
 describe("turn survivor round 5 — post-finish branch", () => {
 	type StartOpts = Parameters<TurnOps["startRun"]>[0];
 	type CheckStep =
-		| RunResult
-		| ((o: StartOpts) => RunResult | Promise<RunResult>);
+		RunResult | ((o: StartOpts) => RunResult | Promise<RunResult>);
 	const finding = (
 		prompt: string,
 		rank: number | null = null,

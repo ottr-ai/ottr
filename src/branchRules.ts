@@ -21,8 +21,7 @@ export function hasPullRequestRule(body: unknown): boolean {
 /** The lookup's total result: `ok: false` on any failure (non-200, timeout, unreadable
  * body, transport throw) — the caller never surfaces a probe error. */
 export type BranchRuleLookup =
-	| { ok: true; pullRequest: boolean }
-	| { ok: false };
+	{ ok: true; pullRequest: boolean } | { ok: false };
 
 export interface BranchRulesOpts {
 	/** The REST API base of the remote's GitHub host (githubHost().apiBase shape). */
