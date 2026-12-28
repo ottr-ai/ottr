@@ -29,6 +29,7 @@ const F: Facts = {
 	depsOpen: [],
 	drain: false,
 	capFull: false,
+	projectCap: null,
 	cards: [],
 };
 
@@ -283,6 +284,26 @@ describe("verdict", () => {
 		const v = verdict(card({ state: "queued" }), { ...F, capFull: true });
 		expect(v.verdict).toBe("OK");
 		expect(v.note).toContain("cap full");
+	});
+
+	test("a queued card at a full project cap holds on it", () => {
+		const v = verdict(card({ state: "queued" }), {
+			...F,
+			projectCap: "queued: project cap (maxParallel 1, 1 running)",
+		});
+		expect(v.verdict).toBe("OK");
+		expect(v.note).toBe("queued: project cap (maxParallel 1, 1 running)");
+	});
+
+	test("the project cap hold joins the other holds in note order", () => {
+		const v = verdict(card({ state: "queued" }), {
+			...F,
+			drain: true,
+			projectCap: "queued: project cap (maxParallel 1, 1 running)",
+		});
+		expect(v.note).toBe(
+			"drain; queued: project cap (maxParallel 1, 1 running)",
+		);
 	});
 
 	test("a queued merge behind the findings hold is OK with the hold text", () => {
@@ -997,6 +1018,85 @@ describe("report", () => {
 		);
 		expect(findings).not.toContain("- gp:");
 		expect(findings).not.toContain("- qq:");
+	});
+
+	// The settings.maxParallel cap: a queued card whose project's cap is full
+	// reads the cap hold, not "queued with no hold found". A project without
+	// the setting, and one with free slots, keeps the old output.
+	test("a queued card behind a full settings.maxParallel cap reads the cap hold", async () => {
+		const capRows = [
+			card({
+				id: "C-1",
+				project: "capped",
+				stage: "in_progress",
+				state: "running",
+			}),
+			card({ id: "C-2", project: "capped", stage: "queued", state: "queued" }),
+			card({
+				id: "F-1",
+				project: "freecap",
+				stage: "in_progress",
+				state: "running",
+			}),
+			card({ id: "F-2", project: "freecap", stage: "queued", state: "queued" }),
+			card({
+				id: "U-1",
+				project: "uncapped",
+				stage: "in_progress",
+				state: "running",
+			}),
+			card({
+				id: "U-2",
+				project: "uncapped",
+				stage: "queued",
+				state: "queued",
+			}),
+		];
+		const out = await report(
+			{
+				tasks: capRows,
+				allCards: capRows.map((t) => ref(t)),
+				projects: [
+					{
+						name: "capped",
+						path: join(tmp, "capped"),
+						taskPrefix: "C",
+						target: null,
+						gitless: true,
+						settings: { maxParallel: 1 },
+					},
+					{
+						name: "freecap",
+						path: join(tmp, "freecap"),
+						taskPrefix: "F",
+						target: null,
+						gitless: true,
+						settings: { maxParallel: 2 },
+					},
+					{
+						name: "uncapped",
+						path: join(tmp, "uncapped"),
+						taskPrefix: "U",
+						target: null,
+						gitless: true,
+					},
+				],
+				maxTotal: null,
+				drainUntil: null,
+			},
+			F.now,
+		);
+		expect(out).toContain(
+			"| capped/C-2 T | queued/queued | OK | queued: project cap (maxParallel 1, 1 running) |  |",
+		);
+		// The cap with a free slot holds nothing, and a project without the
+		// setting holds nothing: both keep the old no-hold output.
+		expect(out).toContain(
+			"| freecap/F-2 T | queued/queued | check | queued with no hold found |  |",
+		);
+		expect(out).toContain(
+			"| uncapped/U-2 T | queued/queued | check | queued with no hold found |  |",
+		);
 	});
 
 	test("a merge-hold import failure warns loudly and still renders", async () => {

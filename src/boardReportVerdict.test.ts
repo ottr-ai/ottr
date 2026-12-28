@@ -19,6 +19,7 @@ const facts: Facts = {
 	depsOpen: [],
 	drain: false,
 	capFull: false,
+	projectCap: null,
 	cards: [],
 };
 

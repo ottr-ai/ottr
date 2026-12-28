@@ -61,6 +61,10 @@ export type Project = {
 	 * the tip `main` waits on and the card that moved it. Absent on older
 	 * servers. */
 	mainHold?: { tip: string; at: number; by?: string } | null;
+	/** The project's settings (src/types.ts ProjectSettings), the fields this
+	 * report reads. maxParallel caps the omp processes the project runs at
+	 * once; null or absent (an older server) = no cap. */
+	settings?: { maxParallel?: number | null } | null;
 };
 
 /** The compact card index the state ships next to tasks: every card
@@ -155,6 +159,9 @@ export type Facts = {
 	depsOpen: string[];
 	drain: boolean;
 	capFull: boolean;
+	/** The project cap's hold note for this card (settings.maxParallel full),
+	 * null when the project has no cap or a slot is free. */
+	projectCap: string | null;
 	/** The board's cards. The queued merge scans them for a merge turn of the same
 	 * project that runs or prepares: the scheduler runs one merge per project. */
 	cards: Card[];
@@ -341,6 +348,41 @@ function otherRunningMerge(c: Card, t: Card): boolean {
 	);
 }
 
+/** The per-project running counts (pickRunnable's slot math): cancelled, done
+ * and backlog cards never run, so the header's open set is the count's source. */
+function runningByProject(open: Card[]): Map<string, number> {
+	const counts = new Map<string, number>();
+	for (const t of open) {
+		if (runsOrPrepares(t))
+			counts.set(t.project, (counts.get(t.project) ?? 0) + 1);
+	}
+	return counts;
+}
+
+/** The project cap's hold note per project (settings.maxParallel), null when
+ * the project has no cap or a slot is free. */
+function projectCapNotes(
+	projects: Project[],
+	running: ReadonlyMap<string, number>,
+): Map<string, string | null> {
+	const notes = new Map<string, string | null>();
+	for (const p of projects) {
+		const cap = p.settings?.maxParallel;
+		if (typeof cap !== "number") {
+			notes.set(p.name, null);
+			continue;
+		}
+		const run = running.get(p.name) ?? 0;
+		notes.set(
+			p.name,
+			run >= cap
+				? `queued: project cap (maxParallel ${cap}, ${run} running)`
+				: null,
+		);
+	}
+	return notes;
+}
+
 /** Every hold that keeps the queued card waiting, in note order. An empty list
  * means no hold explains the wait. */
 function queuedHolds(c: Card, f: Facts): string[] {
@@ -354,6 +396,7 @@ function queuedHolds(c: Card, f: Facts): string[] {
 	return [
 		f.drain && "drain",
 		f.capFull && "cap full",
+		f.projectCap,
 		f.depsOpen.length > 0 && `waits for ${f.depsOpen.join(",")}`,
 		hu !== null &&
 			hu !== undefined &&
@@ -805,6 +848,7 @@ export async function report(
 	} = await resolveMergeHold(SCHEDULER_CANDIDATES);
 	const running = open.filter(runsOrPrepares).length;
 	const drain = s.drainUntil !== null && s.drainUntil > now;
+	const projectCapOf = projectCapNotes(s.projects, runningByProject(open));
 	const out: string[] = [];
 	out.push(
 		`Board at ${new Date(now).toISOString()}: ${open.length} open, ${running} running, maxTotal ${s.maxTotal}, drain ${drain ? new Date(s.drainUntil ?? 0).toISOString() : "none"}.`,
@@ -878,6 +922,7 @@ export async function report(
 				depsOpen: openDeps(c, byId, prefixOf),
 				drain,
 				capFull: s.maxTotal !== null && running >= s.maxTotal,
+				projectCap: projectCapOf.get(c.project) ?? null,
 				cards: s.tasks,
 				gate: gateView,
 			});
