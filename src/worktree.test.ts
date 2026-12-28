@@ -11637,3 +11637,260 @@ describe("the sealed stub's index lock (OTTR-1638)", () => {
 		60_000,
 	);
 });
+
+// OTTR-1664: a board process killed during the delta review's detached checkout leaves
+// part of the worktree at the head while the admin entry's index and HEAD stay behind,
+// so every later checkout refuses ("... would be overwritten by checkout") and the card
+// cannot start its review. The recovery forces the retry only for that one state: every
+// path the status flags must already hold the head's bytes, and no staged, renamed,
+// copied, typechanged or unmerged entry may exist.
+
+/** One main repo whose base and late commits differ across many sized files, and its
+ * linked card worktree at the base. The sized files give a killed `git checkout
+ * --detach` a wide kill window, and the late commit also adds one file (f119) and
+ * deletes one (f118), so all three diff classes are in the rewrite. */
+async function wide(): Promise<{
+	main: string;
+	wt: string;
+	admin: string;
+	base: string;
+	late: string;
+	anchor: GitAnchor;
+	files: string[];
+}> {
+	const main = repo();
+	await must(main, "init", "-q", "-b", "main");
+	const files: string[] = [];
+	for (let i = 0; i < 120; i++) {
+		const name = `f${String(i).padStart(3, "0")}.txt`;
+		files.push(name);
+		if (i === 119) continue; // f119 exists only in the late commit
+		writeFileSync(join(main, name), `base-${i}\n${"b".repeat(48_000)}\n`);
+	}
+	await must(main, "add", ".");
+	await must(main, "commit", "-q", "-m", "base");
+	const base = await must(main, "rev-parse", "HEAD");
+	for (const [i, name] of files.entries()) {
+		if (i === 118) continue; // f118 is deleted in the late commit
+		writeFileSync(join(main, name), `late-${i}\n${"L".repeat(48_000)}\n`);
+	}
+	rmSync(join(main, "f118.txt"), { force: true });
+	await must(main, "add", ".");
+	await must(main, "commit", "-q", "-m", "late");
+	const late = await must(main, "rev-parse", "HEAD");
+	const wt = mkdtempSync(join(tmpdir(), "ott-1664-"));
+	repos.push(wt);
+	await must(main, "worktree", "add", "-q", wt, "-b", "card", base);
+	const admin = realpathSync(join(main, ".git", "worktrees", basename(wt)));
+	return { main, wt, admin, base, late, anchor: gitAnchor(main, wt), files };
+}
+
+/** One main repo where the late commit adds `added.txt`, and its linked card worktree
+ * at the base: the smallest fixture that reaches the untracked-file refusal class. */
+async function addedFile(): Promise<{
+	wt: string;
+	admin: string;
+	late: string;
+	anchor: GitAnchor;
+}> {
+	const main = repo();
+	await must(main, "init", "-q", "-b", "main");
+	writeFileSync(join(main, "a.txt"), "one\n");
+	await must(main, "add", ".");
+	await must(main, "commit", "-q", "-m", "one");
+	writeFileSync(join(main, "a.txt"), "two\n");
+	await must(main, "commit", "-q", "-a", "-m", "two");
+	const wt = mkdtempSync(join(tmpdir(), "ott-1664-add-"));
+	repos.push(wt);
+	await must(main, "worktree", "add", "-q", wt, "-b", "card", "HEAD~1");
+	writeFileSync(join(main, "added.txt"), "added\n");
+	await must(main, "add", ".");
+	await must(main, "commit", "-q", "-m", "add");
+	const late = await must(main, "rev-parse", "HEAD");
+	const admin = realpathSync(join(main, ".git", "worktrees", basename(wt)));
+	return { wt, admin, late, anchor: gitAnchor(main, wt) };
+}
+
+describe("the half-done review checkout (OTTR-1664)", () => {
+	const lateContent = (i: number): string =>
+		`late-${i}\n${"L".repeat(48_000)}\n`;
+	const posixTest = test.skipIf(process.platform === "win32");
+	// The kill target is an OS child mid-rewrite; the waited condition is a worktree
+	// file's content flip, so the test polls for it. No promise or event exposes the
+	// child's progress across processes, so fake timers cannot drive this wait —
+	// real clock, bounded.
+	const untilFlip = async (p: string, want: string) => {
+		const deadline = Date.now() + 10_000;
+		for (;;) {
+			if (readFileSync(p, "utf8") === want) return;
+			if (Date.now() > deadline)
+				throw new Error(`the checkout never reached ${p}`);
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setTimeout(resolve, 5);
+			await promise;
+		}
+	};
+	/** Kills a plain `git checkout --detach <late>` child after it rewrote some
+	 * worktree files but before it installed the index: the killed board's state,
+	 * including the index.lock it leaves in the admin entry. The backdated lock mtime
+	 * plays the restarted board process, whose start postdates the lock. */
+	const killMidCheckout = async (o: {
+		wt: string;
+		admin: string;
+		late: string;
+	}) => {
+		const indexBefore = readFileSync(join(o.admin, "index"));
+		const child = Bun.spawn(
+			[
+				gitExe(),
+				"-C",
+				o.wt,
+				"checkout",
+				"--detach",
+				"--no-recurse-submodules",
+				o.late,
+			],
+			{ env: fixtureGitEnv(), stdout: "ignore", stderr: "pipe" },
+		);
+		await untilFlip(join(o.wt, "f000.txt"), lateContent(0));
+		child.kill("SIGKILL");
+		await child.exited;
+		// The fault state is on disk: the child died holding the entry's index.lock,
+		// files are mid-rewrite, and the entry's index and HEAD never moved.
+		const lock = join(o.admin, "index.lock");
+		expect(existsSync(lock)).toBe(true);
+		expect(readFileSync(join(o.admin, "index")).equals(indexBefore)).toBe(true);
+		expect(readFileSync(join(o.admin, "HEAD"), "utf8")).toBe(
+			"ref: refs/heads/card\n",
+		);
+		const old = new Date(Date.now() - 60 * 60_000);
+		utimesSync(lock, old, old);
+	};
+
+	posixTest(
+		"a killed checkout's half-written worktree recovers on the next detached checkout",
+		async () => {
+			const { wt, admin, late, anchor, files } = await wide();
+			await killMidCheckout({ wt, admin, late });
+
+			const r = await checkoutWorktreeDetached(wt, late, anchor);
+			expect(r.code, r.stderr).toBe(0);
+			// The tree matches the sha: every changed file holds the late content, the
+			// deleted file is gone, the added file is there, and the worktree is clean
+			// against the installed index.
+			for (const [i, name] of files.entries()) {
+				const p = join(wt, name);
+				if (i === 118) expect(existsSync(p)).toBe(false);
+				else if (i === 119)
+					expect(readFileSync(p, "utf8")).toBe(lateContent(i));
+				else expect(readFileSync(p, "utf8")).toBe(lateContent(i));
+			}
+			expect(await must(wt, "status", "--porcelain")).toBe("");
+			expect(readFileSync(join(admin, "HEAD"), "utf8")).toBe(`${late}\n`);
+			expect(existsSync(join(admin, "index.lock"))).toBe(false);
+			// The repro's retry loop: once recovered, every later checkout passes.
+			const again = await checkoutWorktreeDetached(wt, late, anchor);
+			expect(again.code, again.stderr).toBe(0);
+		},
+		60_000,
+	);
+
+	posixTest(
+		"a partial write the kill left mid-file recovers",
+		async () => {
+			const { wt, admin, late, anchor } = await wide();
+			await killMidCheckout({ wt, admin, late });
+			// The kill can land inside one file's own write: the path then holds the
+			// head's first bytes only. That shape is the checkout's own, and the
+			// recovery resets it with the rest.
+			writeFileSync(join(wt, "f001.txt"), lateContent(1).slice(0, 20));
+
+			const r = await checkoutWorktreeDetached(wt, late, anchor);
+			expect(r.code, r.stderr).toBe(0);
+			expect(readFileSync(join(wt, "f001.txt"), "utf8")).toBe(lateContent(1));
+			expect(await must(wt, "status", "--porcelain")).toBe("");
+		},
+		60_000,
+	);
+
+	posixTest(
+		"a same-size foreign rewrite of a rewritten path still refuses",
+		async () => {
+			const { wt, admin, late, anchor } = await wide();
+			await killMidCheckout({ wt, admin, late });
+			// Same size as the head's blob, different bytes: not a prefix, so not a
+			// write the checkout left behind.
+			const foreign = `late-1X${"L".repeat(48_000)}\n`;
+			writeFileSync(join(wt, "f001.txt"), foreign);
+
+			const r = await checkoutWorktreeDetached(wt, late, anchor);
+			expect(r.code).not.toBe(0);
+			expect(r.stderr).toContain("would be overwritten by checkout");
+			expect(readFileSync(join(wt, "f001.txt"), "utf8")).toBe(foreign);
+		},
+		60_000,
+	);
+
+	posixTest(
+		"a half-done checkout mixed with a real edit still refuses",
+		async () => {
+			const { wt, admin, late, anchor } = await wide();
+			await killMidCheckout({ wt, admin, late });
+			// A file the killed checkout already rewrote now holds a third content:
+			// neither the base's nor the head's. The recovery must not force over it.
+			writeFileSync(join(wt, "f000.txt"), "user edit\n");
+
+			const r = await checkoutWorktreeDetached(wt, late, anchor);
+			expect(r.code).not.toBe(0);
+			expect(r.stderr).toContain("would be overwritten by checkout");
+			expect(readFileSync(join(wt, "f000.txt"), "utf8")).toBe("user edit\n");
+			expect(readFileSync(join(admin, "HEAD"), "utf8")).toBe(
+				"ref: refs/heads/card\n",
+			);
+		},
+		60_000,
+	);
+
+	test("a real local edit without an interrupted checkout still refuses", async () => {
+		const { wt, admin, late, anchor } = await addedFile();
+		writeFileSync(join(wt, "a.txt"), "dirty\n");
+		const indexBefore = readFileSync(join(admin, "index"));
+
+		const r = await checkoutWorktreeDetached(wt, late, anchor);
+		expect(r.code).not.toBe(0);
+		expect(r.stderr).toContain("would be overwritten by checkout");
+		// Nothing was written: the edit, the index and the HEAD are untouched.
+		expect(readFileSync(join(wt, "a.txt"), "utf8")).toBe("dirty\n");
+		expect(readFileSync(join(admin, "index")).equals(indexBefore)).toBe(true);
+		expect(readFileSync(join(admin, "HEAD"), "utf8")).toBe(
+			"ref: refs/heads/card\n",
+		);
+	}, 60_000);
+
+	test("an untracked file already holding the head's bytes recovers", async () => {
+		const { wt, admin, late, anchor } = await addedFile();
+		// What a killed checkout leaves behind for a file the head adds: the path is
+		// untracked against the base index, and its bytes already match the head.
+		writeFileSync(join(wt, "added.txt"), "added\n");
+
+		const r = await checkoutWorktreeDetached(wt, late, anchor);
+		expect(r.code, r.stderr).toBe(0);
+		expect(readFileSync(join(wt, "added.txt"), "utf8")).toBe("added\n");
+		expect(readFileSync(join(wt, "a.txt"), "utf8")).toBe("two\n");
+		expect(await must(wt, "status", "--porcelain")).toBe("");
+		expect(readFileSync(join(admin, "HEAD"), "utf8")).toBe(`${late}\n`);
+	}, 60_000);
+
+	test("an untracked file with foreign bytes still refuses", async () => {
+		const { wt, admin, late, anchor } = await addedFile();
+		writeFileSync(join(wt, "added.txt"), "mine\n");
+
+		const r = await checkoutWorktreeDetached(wt, late, anchor);
+		expect(r.code).not.toBe(0);
+		expect(r.stderr).toContain("would be overwritten by checkout");
+		expect(readFileSync(join(wt, "added.txt"), "utf8")).toBe("mine\n");
+		expect(readFileSync(join(admin, "HEAD"), "utf8")).toBe(
+			"ref: refs/heads/card\n",
+		);
+	}, 60_000);
+});

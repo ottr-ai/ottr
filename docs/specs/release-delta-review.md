@@ -93,7 +93,12 @@ The turn reviews only the late range: read-only, in the release card's worktree,
 `prepareTurnWorktree` checks out (`git checkout --detach`) at `deltaReviewHead` before the
 run when the card is a release card with a supervisor pending prompt that starts with the
 delta marker and a non-null `deltaReviewHead`. A failed checkout fails the turn start
-loudly. The prompt scopes the review to the range, runs the project gates on the head
+loudly. One state recovers: a board process killed mid-checkout leaves some worktree
+files at the head while the entry's index and HEAD stay at the base, and every retry
+then refuses with an overwrite error. The checkout detects that one state and forces
+the checkout when every changed path already holds the head's bytes or a state the
+checkout reaches anyway; any other local change still fails the turn start loudly.
+The prompt scopes the review to the range, runs the project gates on the head
 worktree, and runs the delta mutation gate over the range
 (`bun run test:mutation:delta <base> <head>`; scripts/mutation-delta.ts takes any refs).
 Findings are recorded with `propose_task` like a release review's; the second-model check

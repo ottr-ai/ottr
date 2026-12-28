@@ -672,8 +672,14 @@ export interface GitStub {
 	 *  stub it then holds the admin entry's index.lock, copies the entry's index in
 	 *  under that lock, and installs its own index change back through the held
 	 *  descriptor. Every other run is a read: it takes no entry lock and installs
-	 *  nothing — the stub's index copy dies with the stub. */
-	run(args: string[], opts?: { writesIndex: boolean }): Promise<GitResult>;
+	 *  nothing — the stub's index copy dies with the stub. A read may pass
+	 *  `indexFile` to point GIT_INDEX_FILE at a private index inside the stub (the
+	 *  half-done-checkout recovery seeds and diffs one); a write run always works
+	 *  on the stub's own copy, because its install compares that copy. */
+	run(
+		args: string[],
+		opts?: { writesIndex?: boolean; indexFile?: string },
+	): Promise<GitResult>;
 	/** Installs the real admin entry's HEAD through the held descriptor
 	 *  (writeRepoHead's replace-through-a-fresh-exclusive-file protocol, fd-backed).
 	 *  Present on anchored stubs only; undefined otherwise. */
@@ -1279,7 +1285,7 @@ export async function openGitStub(
 					return git([...pins, ...args], worktreePath, undefined, undefined, {
 						GIT_DIR: stub,
 						GIT_WORK_TREE: worktreePath,
-						GIT_INDEX_FILE: runIndex,
+						GIT_INDEX_FILE: opts?.indexFile ?? runIndex,
 						GIT_OBJECT_DIRECTORY: path.join(common, "objects"),
 						// gitEnv now prohibits the lazy fetch for plain local calls (OTTR-1001); the
 						// stub's copied promisor remote and the pins below are the allowed path.
@@ -2246,6 +2252,161 @@ export async function checkoutFresh(
 		throw new Error(`git checkout of the worktree failed: ${co.stderr.trim()}`);
 }
 
+/** Both checkout refusals a half-written worktree produces share this text:
+ * "Your local changes to the following files would be overwritten by checkout" and
+ * "The following untracked working tree files would be overwritten by checkout". */
+const OVERWRITE_REFUSAL = "would be overwritten by checkout";
+
+/** Whether the worktree file `p` holds a strict prefix of `sha`'s blob for the path:
+ * the signature of a kill inside the checkout's own write, which starts the file at
+ * offset 0 and never finishes it. The blob rides one raw `cat-file` child on the
+ * stub's own gitdir pair, because GitResult decodes stdout as text and a partial
+ * write can cut a utf8 character in half. A side at least the cap large refuses:
+ * the recovery never reads a blob or a worktree file it cannot bound. */
+async function worktreeHoldsPrefixOfHead(
+	s: GitStub,
+	wt: string,
+	sha: string,
+	p: string,
+): Promise<boolean> {
+	const CAP = 16 * 1024 * 1024;
+	let disk: Buffer;
+	try {
+		disk = readFileSync(path.join(wt, p));
+	} catch {
+		return false; // vanished between the status and this read: not a finished write
+	}
+	if (disk.length >= CAP) return false;
+	// The same minimal env the stub's own reads run under: the blob comes from the
+	// shared object store, and cat-file runs no filter, hook or network transport.
+	const child = Bun.spawn([gitExe(), "cat-file", "blob", `${sha}:${p}`], {
+		cwd: wt,
+		env: { GIT_DIR: s.dir, GIT_OBJECT_DIRECTORY: s.objectsDir },
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "ignore",
+		timeout: 10_000,
+	});
+	// One byte more than the worktree file decides the question: the blob must be
+	// longer than a partial write, and equal bytes were already clean in the status
+	// comparison, so an equal-size blob here means a same-size rewrite.
+	const reader = child.stdout.getReader();
+	const head = Buffer.alloc(disk.length + 1);
+	let read = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (value !== undefined && value.length > 0) {
+			const take = Math.min(value.length, head.length - read);
+			head.set(value.subarray(0, take), read);
+			read += take;
+			if (read === head.length) {
+				// The blob is longer than the worktree file, which is the expected
+				// shape: drop the rest of the stream instead of reading it whole.
+				await reader.cancel().catch(() => {});
+				child.kill();
+				break;
+			}
+		}
+		if (done) break;
+	}
+	await child.exited;
+	if (read !== head.length) return false; // the blob is not longer than the file
+	// A plain loop, not Buffer.subarray: Bun's subarray result lost startsWith.
+	for (let i = 0; i < disk.length; i++) if (head[i] !== disk[i]) return false;
+	return true;
+}
+
+/** Whether the worktree's dirt is exactly a detached checkout the board's own process
+ * left half-written (OTTR-1664: a kill between the file writes and the index install).
+ * Sealed reads on `s` prove it. The porcelain classification allows only the shapes
+ * that state carries — worktree-column modifications and deletions, and untracked
+ * files; a staged, renamed, copied, typechanged or unmerged path is work the board
+ * never wrote, and the recovery must not force over it. The sha comparison seeds
+ * `sha`'s tree into a private stub index and lists the paths whose bytes differ from
+ * it: a flagged path on that list holds content the checkout did not write, so the
+ * recovery refuses — except the shapes a kill leaves inside the checkout's own
+ * write of a path whose bytes the checkout replaces anyway: the path absent (the
+ * old bytes unlinked, the new write not started) and the path holding a strict
+ * prefix of `sha`'s blob (the new write not finished). The forced checkout
+ * rewrites both from `sha`. Paths the killed checkout has not reached yet sit
+ * clean against the entry's index, are not flagged, and pass. */
+async function halfCheckoutRecoverable(
+	s: GitStub,
+	wt: string,
+	sha: string,
+): Promise<boolean> {
+	const st = await s.run([
+		"status",
+		"--porcelain",
+		"-z",
+		"--untracked-files=all",
+	]);
+	if (st.code !== 0) return false;
+	const flagged = new Map<string, string>();
+	const fields = st.stdout.split("\0");
+	for (let i = 0; i < fields.length; i++) {
+		const entry = fields[i];
+		// split never produces undefined; the guard exists for the index typing.
+		if (entry === undefined || entry === "") continue;
+		if (entry.length < 4) return false;
+		const x = entry[0];
+		const y = entry[1];
+		if (x === "R" || x === "C") i += 1; // porcelain -z: the original path follows
+		if (x === "?" && y === "?") flagged.set(entry.slice(3), y);
+		else if (x === " " && (y === "M" || y === "D"))
+			flagged.set(entry.slice(3), y);
+		else return false;
+	}
+	if (flagged.size === 0) return true;
+	const tmp = path.join(s.dir, "index.recovery");
+	const seed = await s.run(["read-tree", sha], { indexFile: tmp });
+	if (seed.code !== 0) return false;
+	// A read-tree index carries no stat data, so diff-files would report every path;
+	// --really-refresh hashes content and fills the stat of the entries the worktree
+	// already matches. What diff-files then lists is exactly the paths whose bytes
+	// differ from `sha` (plus the paths `sha` tracks but the worktree lacks).
+	await s.run(["update-index", "-q", "--really-refresh"], { indexFile: tmp });
+	const diff = await s.run(["diff-files", "--name-only", "-z"], {
+		indexFile: tmp,
+	});
+	// The diff family exits 1 when differences exist, which is the expected listing
+	// here; only another code is a real error.
+	if (diff.code !== 0 && diff.code !== 1) return false;
+	const differing = new Set(diff.stdout.split("\0"));
+	// One index's stage record per path: `<mode> <oid> <stage>\t<path>`. Two indexes
+	// that disagree on a path name bytes the checkout rewrites from `sha`.
+	const entryOf = async (
+		indexFile: string | undefined,
+	): Promise<Map<string, string> | null> => {
+		const ls = await s.run(["ls-files", "-s", "-z"], { indexFile });
+		if (ls.code !== 0) return null;
+		const out = new Map<string, string>();
+		for (const rec of ls.stdout.split("\0")) {
+			const tab = rec.indexOf("\t");
+			if (tab <= 0) continue;
+			out.set(rec.slice(tab + 1), rec.slice(0, tab));
+		}
+		return out;
+	};
+	const late = await entryOf(tmp);
+	const base = await entryOf(undefined);
+	if (late === null || base === null) return false;
+	for (const [p, y] of flagged) {
+		if (!differing.has(p)) continue;
+		// A path the checkout does not rewrite the checkout never touched: any
+		// difference is other work, and the refusal stays.
+		if (base.get(p) === late.get(p)) return false;
+		// The two shapes the checkout's own write leaves behind: the old bytes
+		// unlinked (D) and the new bytes not finished (a prefix of the head's blob).
+		// Anything else on the path is other work, and the refusal stays.
+		if (y === "D") continue;
+		if (y !== "M" && y !== "?") return false;
+		if (await worktreeHoldsPrefixOfHead(s, wt, sha, p)) continue;
+		return false;
+	}
+	return true;
+}
+
 /** OTTR-1576: the delta review's start checkout, on the sealed stub like checkoutFresh.
  * The card worktree lands detached at `sha`: no filter driver, hook, fsmonitor command
  * or config line a turn planted in the turn-owned git parts (.git/config, the worktree
@@ -2255,8 +2416,15 @@ export async function checkoutFresh(
  * HEAD, so a successful checkout repoints it last. Writer: the checkout writes the
  * admin entry's index, the repository's objects and the admin entry's HEAD, so `anchor`
  * derives them from the board's own state and a turn-chosen git dir is refused before
- * any write runs. The returned GitResult is the failed trust check or checkout on
- * failure, so the caller's error text stays the caller's. `afterCheckout` is a test
+ * any write runs. A checkout the board's own killed process left half-written
+ * recovers (OTTR-1664): when the refusal names the overwrite class, no staged,
+ * renamed, copied, typechanged or unmerged entry exists, and every flagged path
+ * already holds `sha`'s bytes or a state the checkout reaches anyway, the recovery
+ * resets the index and files to `sha` (`read-tree --reset -u`, the body of
+ * `reset --hard`); any other dirt keeps the refusal, so real local work still
+ * fails the turn start loudly. The returned GitResult is the failed trust check or
+ * checkout on failure, so the caller's error text stays the caller's. `afterCheckout`
+ * is a test
  * seam: it runs after the stub checkout succeeded and before the admin HEAD install,
  * where a same-project process that wins the entry-swap race would land (OTTR-1603);
  * production callers omit it. */
@@ -2269,10 +2437,30 @@ export async function checkoutWorktreeDetached(
 	const s = await openGitStub(worktreePath, false, anchor);
 	if (!("run" in s)) return s;
 	try {
-		const co = await s.run(
+		let co = await s.run(
 			["checkout", "--detach", "--no-recurse-submodules", sha],
 			{ writesIndex: true },
 		);
+		if (co.code !== 0 && co.stderr.includes(OVERWRITE_REFUSAL)) {
+			// A board process killed mid-checkout left part of the worktree at `sha`
+			// while the entry's index and HEAD stayed behind (OTTR-1664), so every
+			// retry refuses with this text and the card cannot start its review.
+			// Reset the index and files to `sha` only when the dirt is provably that
+			// half-done checkout; anything else keeps the refusal and fails the turn
+			// start loudly. The reset is the body of `reset --hard sha` without the
+			// ref update: the sealed stub's HEAD names an unresolvable ref (the stub
+			// holds no refs), so a checkout here cannot see the old tree's deletions,
+			// while read-tree --reset -u removes every path the head drops and needs
+			// no HEAD at all. The admin entry's HEAD install below stays the same.
+			if (await halfCheckoutRecoverable(s, worktreePath, sha)) {
+				console.warn(
+					`recovered a half-done checkout (a killed board process) in ${worktreePath}: reset the detached checkout to ${sha}`,
+				);
+				co = await s.run(["read-tree", "--reset", "-u", sha], {
+					writesIndex: true,
+				});
+			}
+		}
 		if (co.code !== 0) return co;
 		if (afterCheckout !== undefined) await afterCheckout();
 		if (s.writeHead === undefined)
