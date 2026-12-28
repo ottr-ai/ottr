@@ -11446,4 +11446,194 @@ describe("the sealed stub's index lock (OTTR-1638)", () => {
 		expect(grown).toBeLessThan(20 * 1024 * 1024);
 		expect(ms).toBeLessThan(50);
 	}, 60_000);
+
+	// A lock whose holder died by SIGKILL (a board process an OOM kill or a container
+	// restart took down mid-run): the file outlives the process, and every later
+	// writer must not need a hand to remove it. Signals are POSIX shapes; the filter
+	// scripts below run git children that sleep, so the live-lock tests skip Windows.
+	const posixTest = test.skipIf(process.platform === "win32");
+	// The waited condition is a separate OS process taking a file lock (a filter
+	// driver inside a live `git add`, a child holding the stub lock): no promise or
+	// event exposes it across processes, so these tests poll for the marker file —
+	// real clock, bounded; the wait ends the moment the lock is down, never later.
+	const until = async (probe: () => boolean, what: string) => {
+		const deadline = Date.now() + 10_000;
+		while (!probe()) {
+			if (Date.now() > deadline) throw new Error(`timed out: ${what}`);
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setTimeout(resolve, 20);
+			await promise;
+		}
+	};
+	posixTest(
+		"a killed holder's stale index.lock is cleared once and the next detached checkout succeeds",
+		async () => {
+			const { wt, admin, late, anchor } = await anchored();
+			const lock = join(admin, "index.lock");
+			const marker = `${lock}.held`;
+			// The killed board: a child takes the stub's lock (openExclusive, the same
+			// way acquireIndexLock does) and holds the fd until the SIGKILL lands.
+			const script = `const fs=require("node:fs");const fd=fs.openSync(${JSON.stringify(lock)},"wx");fs.writeSync(fd,"locked\\n");fs.writeFileSync(${JSON.stringify(marker)},"held");setInterval(()=>{},10000);`;
+			const child = Bun.spawn([process.execPath, "-e", script], {
+				stdout: "ignore",
+				stderr: "pipe",
+			});
+			try {
+				await until(() => existsSync(marker), "the child never took the lock");
+				expect(existsSync(lock)).toBe(true);
+			} finally {
+				child.kill("SIGKILL");
+				await child.exited;
+			}
+			// The lock outlives the kill. This test process plays both the killed board
+			// and the recovering one; a real recovery runs in a board process started
+			// after the lock's mtime, so the fixture ages the lock past this process's
+			// start (the recovering process's own rule) — an hour, so the rule also
+			// holds when the whole suite has run for minutes under this process — and
+			// past the same-uid age rule of removeStaleLock.
+			const old = new Date(Date.now() - 60 * 60_000);
+			utimesSync(lock, old, old);
+			const r = await checkoutWorktreeDetached(wt, late, anchor);
+			expect(r.code, r.stderr).toBe(0);
+			// Removed exactly once: the checkout's write run went through the freed
+			// name, the checkout landed, and no lock is left behind (the marker is this
+			// test's bookkeeping file, not the checkout's).
+			expect(readFileSync(join(wt, "a.txt"), "utf8")).toBe("two\n");
+			expect(existsSync(lock)).toBe(false);
+			rmSync(marker, { force: true });
+		},
+		60_000,
+	);
+
+	posixTest(
+		"a write run that starts while a git add holds the lock keeps the added path staged",
+		async () => {
+			const { main, wt, admin, late, anchor } = await anchored();
+			// A live turn's git add holds the admin entry's index.lock for its whole
+			// body; a slow clean filter marks the moment the lock is down.
+			const marker = join(admin, "add-filter-fired");
+			const script = join(main, "slow-clean.sh");
+			writeFileSync(script, `#!/bin/sh\ntouch '${marker}'\nsleep 1\ncat\n`);
+			chmodSync(script, 0o755);
+			await must(main, "config", "filter.slow.clean", script);
+			writeFileSync(join(wt, ".gitattributes"), "n.txt filter=slow\n");
+			writeFileSync(join(wt, "n.txt"), "new\n");
+			const child = Bun.spawn([gitExe(), "-C", wt, "add", "n.txt"], {
+				env: fixtureGitEnv(),
+				stdout: "ignore",
+				stderr: "pipe",
+			});
+			try {
+				await until(() => existsSync(marker), "the add never took the lock");
+				expect(existsSync(join(admin, "index.lock"))).toBe(true);
+				// The write run starts under the live lock, waits it out, copies the
+				// entry's index under the lock (the staged entry is part of its base),
+				// and installs only its own change on top.
+				const r = await checkoutWorktreeDetached(wt, late, anchor);
+				expect(r.code, r.stderr).toBe(0);
+				expect(await child.exited).toBe(0);
+				// Both finished, and the added path is still staged.
+				expect(await must(wt, "ls-files", "--stage", "n.txt")).toContain(
+					"n.txt",
+				);
+			} finally {
+				rmSync(marker, { force: true });
+			}
+		},
+		60_000,
+	);
+
+	posixTest(
+		"a read that runs while a git add holds the lock neither fails nor blocks the add",
+		async () => {
+			const { main, wt, admin, anchor } = await anchored();
+			const marker = join(admin, "read-filter-fired");
+			const script = join(main, "slow-clean-2.sh");
+			// Longer than the stub's 2 s lock budget: a read that took the entry lock
+			// would fail at the deadline instead of returning during the add.
+			writeFileSync(script, `#!/bin/sh\ntouch '${marker}'\nsleep 4\ncat\n`);
+			chmodSync(script, 0o755);
+			await must(main, "config", "filter.slow.clean", script);
+			writeFileSync(join(wt, ".gitattributes"), "n.txt filter=slow\n");
+			writeFileSync(join(wt, "n.txt"), "new\n");
+			const child = Bun.spawn([gitExe(), "-C", wt, "add", "n.txt"], {
+				env: fixtureGitEnv(),
+				stdout: "ignore",
+				stderr: "pipe",
+			});
+			const stub = await openGitStub(wt, false, anchor);
+			if (!("run" in stub)) throw new Error(`no stub: ${stub.stderr}`);
+			try {
+				await until(() => existsSync(marker), "the add never took the lock");
+				const r = await stub.run(["status", "--porcelain"]);
+				expect(r.code, r.stderr).toBe(0);
+				// The add still holds its lock: the read took none, removed none, and
+				// waited none of the budget out.
+				expect(existsSync(join(admin, "index.lock"))).toBe(true);
+				const r2 = await stub.run(["status", "--porcelain"]);
+				expect(r2.code, r2.stderr).toBe(0);
+			} finally {
+				stub.close();
+				rmSync(marker, { force: true });
+			}
+			expect(await child.exited).toBe(0);
+			// The read installed nothing over the add: the added path is still staged.
+			expect(await must(wt, "ls-files", "--stage", "n.txt")).toContain("n.txt");
+		},
+		60_000,
+	);
+
+	test("a fresh index.lock is never removed; the write run fails closed and leaves it", async () => {
+		const { wt, admin, late, anchor } = await anchored();
+		const lock = join(admin, "index.lock");
+		writeFileSync(lock, "someone\n");
+		// A lock this new belongs to a live holder (in the tests' shared uid any
+		// lock can be a turn's git add): no rule may remove it, and the write run
+		// fails at its 2 s budget before any worktree file changed.
+		const r = await checkoutWorktreeDetached(wt, late, anchor);
+		expect(r.code).toBe(128);
+		expect(r.stderr).toContain("index is locked");
+		expect(existsSync(lock)).toBe(true);
+		expect(readFileSync(join(wt, "a.txt"), "utf8")).toBe("one\n");
+	}, 60_000);
+
+	// Under uid isolation the owner check is the guard that keeps a turn-owned lock
+	// safe: a root test process is the server, and a lock owned by another uid never
+	// matches the server uid, old or new.
+	rootTest(
+		"a turn-owned lock never matches the server uid and is never removed",
+		async () => {
+			const { wt, admin, late, anchor } = await anchored();
+			const lock = join(admin, "index.lock");
+			writeFileSync(lock, "turn\n");
+			chownSync(lock, 65534, 65534);
+			utimesSync(
+				lock,
+				new Date(Date.now() - 10 * 60_000),
+				new Date(Date.now() - 10 * 60_000),
+			);
+			const r = await checkoutWorktreeDetached(wt, late, anchor);
+			expect(r.code).toBe(128);
+			expect(r.stderr).toContain("index is locked");
+			expect(existsSync(lock)).toBe(true);
+		},
+		60_000,
+	);
+
+	// Under uid isolation no age rule joins the mtime rule, so the decisive guard for
+	// "newer than this server process" is testable only as root: the lock is owned by
+	// the server uid, but this process started after it was made.
+	rootTest(
+		"a lock newer than the server process start is never removed",
+		async () => {
+			const { wt, admin, late, anchor } = await anchored();
+			const lock = join(admin, "index.lock");
+			writeFileSync(lock, "fresh board\n");
+			const r = await checkoutWorktreeDetached(wt, late, anchor);
+			expect(r.code).toBe(128);
+			expect(r.stderr).toContain("index is locked");
+			expect(existsSync(lock)).toBe(true);
+		},
+		60_000,
+	);
 });

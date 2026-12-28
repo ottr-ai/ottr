@@ -442,7 +442,10 @@ export async function removeStaleLock(
  */
 async function sealedStep(
 	mainPath: string,
-	stub: { dir: string; run(args: string[]): Promise<GitResult> },
+	stub: {
+		dir: string;
+		run(args: string[], opts?: { writesIndex: boolean }): Promise<GitResult>;
+	},
 	op: MainOp,
 	action: OpAction,
 	anchor?: GitAnchor,
@@ -463,7 +466,12 @@ async function sealedStep(
 	} catch (e) {
 		return `cannot copy the ${op} state: ${e instanceof Error ? e.message : String(e)}`;
 	}
-	const step = await stub.run([op, action]);
+	const step = await stub.run(
+		[op, action],
+		// An abort resets the index and the working tree through the stub; a quit
+		// removes the operation's state files only, so it stays a read.
+		action === "--abort" ? { writesIndex: true } : undefined,
+	);
 	if (step.code !== 0)
 		return `git ${op} ${action} failed: ${gitError(step, `git ${op} ${action}`)}`;
 	for (const p of present)

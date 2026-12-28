@@ -52,6 +52,7 @@ import {
 	fixLayoutOwners,
 	isolationEnabled,
 	projectTurnUid,
+	STALE_LOCK_MIN_AGE_MS,
 } from "./turnUid.ts";
 import type { DiffFileStat, KeptChoice } from "./types.ts";
 
@@ -658,15 +659,21 @@ export interface GitStub {
 	/** The index file run() reads and writes. A caller that spawns its own git child on
 	 *  the stub gitdir passes it as GIT_INDEX_FILE, so status-class commands read the
 	 *  checkout's own staged state; run() sets the same value. On an anchored stub this
-	 *  is the stub's private working copy (OTTR-1603): run() pre-copies the admin
-	 *  entry's index into it and installs it back through the held descriptor after a
-	 *  successful run, so the child git never resolves a turn-writable index path. */
+	 *  is the stub's private working copy (OTTR-1603): the open pre-copies the admin
+	 *  entry's index into it for reads, and a writesIndex run re-copies it under the
+	 *  entry's index.lock and installs its own change back through the held descriptor,
+	 *  so the child git never resolves a turn-writable index path. */
 	indexFile: string;
 	/** The argv prefix every run() call rides before the caller's args; the same
 	 *  child-spawning callers pass it too. */
 	pins: readonly string[];
-	/** One git call on the stub; never throws for a non-zero exit. */
-	run(args: string[]): Promise<GitResult>;
+	/** One git call on the stub; never throws for a non-zero exit. A run that
+	 *  deliberately changes the index passes `{ writesIndex: true }`: on an anchored
+	 *  stub it then holds the admin entry's index.lock, copies the entry's index in
+	 *  under that lock, and installs its own index change back through the held
+	 *  descriptor. Every other run is a read: it takes no entry lock and installs
+	 *  nothing — the stub's index copy dies with the stub. */
+	run(args: string[], opts?: { writesIndex: boolean }): Promise<GitResult>;
 	/** Installs the real admin entry's HEAD through the held descriptor
 	 *  (writeRepoHead's replace-through-a-fresh-exclusive-file protocol, fd-backed).
 	 *  Present on anchored stubs only; undefined otherwise. */
@@ -918,6 +925,10 @@ const INDEX_COPY_CAP = 64 * 1024 * 1024;
 /** The fixed bytes git writes ahead of every index entry (v2, v3 and v4); names and
  * pads only add. The header's declared entry count must fit the file under it. */
 const INDEX_ENTRY_MIN = 62;
+/** When this server process started, back-computed from the monotonic uptime: an
+ * admin-entry index.lock with an older mtime was left by a board process that is gone
+ * (SIGKILL, OOM kill, container restart mid-run), never by this one or anything alive now. */
+const serverProcessStart = Date.now() - process.uptime() * 1000;
 
 /** Reads the admin entry's index through the held descriptor for the stub's private
  * copy (OTTR-1638). Refuses a non-regular entry, a size past `cap`, and a file that
@@ -991,6 +1002,43 @@ export async function openGitStub(
 	// caller, whose close() runs the same release.
 	const held: Dir | null = derived === null ? null : derived.held;
 	let indexLockFd: number | null = null;
+	// One stale-lock attempt per stub open: a lock this call removed is gone, and a lock
+	// a later run of the same stub finds again belongs to somebody live now (a turn's
+	// git add, or another board process) — only the 2 s wait below may answer it.
+	let staleEntryLockTried = false;
+	const clearStaleEntryLock = (): boolean => {
+		if (held === null || staleEntryLockTried) return false;
+		staleEntryLockTried = true;
+		const st = lstatSync(held.at("index.lock"), { throwIfNoEntry: false });
+		// A board process killed during a sealed run leaves its index.lock in the admin
+		// entry, and git refuses every later writer until it goes. Remove it once,
+		// through the held descriptor, only when it cannot belong to anybody alive now:
+		// a regular file with one link, owned by the server uid (a turn-owned lock never
+		// matches), with an mtime before this server process started. Without uid
+		// isolation the server and the turn share a uid, so the owner check proves
+		// nothing there and removeStaleLock's age rule joins: only a lock minutes old
+		// may go. Every other case waits out the 2 s budget and fails before any
+		// worktree file changed.
+		if (
+			st === undefined ||
+			!st.isFile() ||
+			st.nlink !== 1 ||
+			st.uid !== (process.getuid?.() ?? -1) ||
+			st.mtimeMs >= serverProcessStart ||
+			(!isolationEnabled() && Date.now() - st.mtimeMs < STALE_LOCK_MIN_AGE_MS)
+		)
+			return false;
+		try {
+			unlinkSync(held.at("index.lock"));
+		} catch {
+			// Gone between the stat and the unlink, or refused: the retry answers it.
+			return false;
+		}
+		console.warn(
+			`removed the stale index.lock of a killed board process in ${held.path} (mtime ${new Date(st.mtimeMs).toISOString()})`,
+		);
+		return true;
+	};
 	const acquireIndexLock = async (): Promise<GitResult | null> => {
 		if (held === null || indexLockFd !== null) return null;
 		// Git waits out a live index.lock too; past this budget the call fails before
@@ -1002,10 +1050,14 @@ export async function openGitStub(
 				indexLockFd = openExclusive(held, "index.lock");
 				return null;
 			} catch (e) {
-				if (
-					(e as NodeJS.ErrnoException).code !== "EEXIST" ||
-					Date.now() > deadline
-				)
+				if ((e as NodeJS.ErrnoException).code !== "EEXIST")
+					return {
+						code: 128,
+						stdout: "",
+						stderr: `the admin entry's index is locked: ${(e as Error).message}`,
+					};
+				if (clearStaleEntryLock()) continue;
+				if (Date.now() > deadline)
 					return {
 						code: 128,
 						stdout: "",
@@ -1109,10 +1161,10 @@ export async function openGitStub(
 			`lfs.storage=${path.join(common, "lfs")}`,
 		];
 		// OTTR-1603: on an anchored stub the child never resolves the turn-writable index
-		// path. The entry's index is pre-copied into the stub, the run works on that
-		// private copy, and a successful run installs its own index change back through
-		// the held descriptor under git's own index.lock name, so the turn's plain git
-		// stays excluded during the install.
+		// path. The entry's index is pre-copied into the stub for reads; a write run
+		// re-copies it under the entry's index.lock, works on that copy, and installs only
+		// its own change back through the held descriptor under git's own index.lock name,
+		// so the turn's plain git stays excluded during the install.
 		const stubIndex = path.join(stub, "index");
 		if (held !== null) {
 			// Validated before any read of the body (OTTR-1638): a planted sparse bomb
@@ -1147,10 +1199,9 @@ export async function openGitStub(
 				: async (before: Buffer | undefined): Promise<GitResult | null> => {
 						const after = stubIndexBytes();
 						// Install only what this run changed (OTTR-1638): the compare base
-						// is the run's own start snapshot, so a read-class run writes the
-						// entry's index never, and a plain git add that stages while the
-						// call is in flight survives it. (The entry cannot change under
-						// the run: the lock went down before the copy.)
+						// is the copy this write run took under the entry's index.lock, so
+						// the entry cannot change under the run and a plain git add that
+						// staged before the lock came down survives the install.
 						if (
 							before !== undefined &&
 							after !== undefined &&
@@ -1213,30 +1264,17 @@ export async function openGitStub(
 			objectsDir: path.join(common, "objects"),
 			indexFile: runIndex,
 			pins,
-			run: async (args) => {
-				// An anchored run installs the index after this call's owner restore, so the
-				// restore defers here and run() discharges it below (the deferOwnerRestore
-				// contract: the paths stay root-owned while root still writes them). The
-				// install then hands the entry back through restoreLayoutOwners — the same
-				// contract every server-side write follows (writeServerRef).
-				// OTTR-1638: the entry's index.lock comes down through the held
-				// descriptor before git runs, so a stale lock fails the call closed
-				// before any worktree file changed, and this run's git child and install
-				// both sit inside it. The lock spans this one run: a nested board stub
-				// on the same checkout (settleStaleOps' quit) opens between runs, and a
-				// released lock never strands a stale index.lock here.
-				const locked = installIndex === null ? null : await acquireIndexLock();
-				if (locked !== null) return locked;
-				// The compare base is this run's own start: a run that leaves the stub
-				// copy byte-identical installs nothing, so a read-class run writes the
-				// entry's index never.
-				const before = installIndex === null ? undefined : stubIndexBytes();
-				const r = await git(
-					[...pins, ...args],
-					worktreePath,
-					undefined,
-					undefined,
-					{
+			run: async (args, opts) => {
+				// A read (the default) takes no entry lock and installs nothing: git's own
+				// index.lock serializes it with the turn's git, and the stub's private
+				// copy from the open dies with the stub. Nothing writes the entry after
+				// this git, so the owner restore does not defer (git() runs it itself).
+				if (
+					held === null ||
+					installIndex === null ||
+					opts?.writesIndex !== true
+				) {
+					return git([...pins, ...args], worktreePath, undefined, undefined, {
 						GIT_DIR: stub,
 						GIT_WORK_TREE: worktreePath,
 						GIT_INDEX_FILE: runIndex,
@@ -1251,18 +1289,62 @@ export async function openGitStub(
 						// transport.
 						GIT_SSH_COMMAND: "ssh -F /dev/null -o BatchMode=yes",
 						GIT_ALLOW_PROTOCOL: "https:ssh",
-					},
-					undefined,
-					undefined,
-					installIndex !== null,
-				);
-				let fail: GitResult | null = null;
-				if (r.code === 0 && installIndex !== null)
-					fail = await installIndex(before);
-				if (installIndex !== null) releaseIndexLock();
-				if (installIndex !== null && anchor !== undefined)
-					restoreLayoutOwners(anchor.mainPath);
-				return fail ?? r;
+					});
+				}
+				// A write run owns the entry's index for its whole body (OTTR-1638): the
+				// entry's index.lock comes down through the held descriptor, the entry's
+				// index is copied in under that lock (OTTR-1659: a git add that finished
+				// before the lock came down is part of the copy, and one that holds the
+				// lock now keeps it past the wait below), the run works on that copy, and
+				// only this run's own change installs back through the lock's rename. A
+				// stale lock of a killed board process is removed once here; past the 2 s
+				// budget the run fails before any worktree file changed. An anchored run
+				// installs the index after this call's owner restore, so the restore
+				// defers into git() and the finally discharges it — the same contract
+				// every server-side write follows (writeServerRef).
+				const locked = await acquireIndexLock();
+				if (locked !== null) return locked;
+				try {
+					// The compare base is the copy this run took under the lock: a run
+					// that leaves the stub copy byte-identical installs nothing.
+					let before: Buffer | undefined;
+					try {
+						const copied = readEntryIndex(held, INDEX_COPY_CAP);
+						if (copied === undefined) rmSync(stubIndex, { force: true });
+						else writeFileSync(stubIndex, copied);
+						before = copied;
+					} catch (e) {
+						return {
+							code: 128,
+							stdout: "",
+							stderr: `the admin entry's index: ${(e as Error).message}`,
+						};
+					}
+					const r = await git(
+						[...pins, ...args],
+						worktreePath,
+						undefined,
+						undefined,
+						{
+							GIT_DIR: stub,
+							GIT_WORK_TREE: worktreePath,
+							GIT_INDEX_FILE: runIndex,
+							GIT_OBJECT_DIRECTORY: path.join(common, "objects"),
+							GIT_NO_LAZY_FETCH: "0",
+							GIT_SSH_COMMAND: "ssh -F /dev/null -o BatchMode=yes",
+							GIT_ALLOW_PROTOCOL: "https:ssh",
+						},
+						undefined,
+						undefined,
+						true,
+					);
+					let fail: GitResult | null = null;
+					if (r.code === 0) fail = await installIndex(before);
+					return fail ?? r;
+				} finally {
+					releaseIndexLock();
+					if (anchor !== undefined) restoreLayoutOwners(anchor.mainPath);
+				}
 			},
 			writeHead,
 			close: () => {
@@ -1288,16 +1370,18 @@ export async function openGitStub(
  * One sealed call on a fresh stub (openGitStub holds the seal). Callers pass
  * `--ignore-submodules=dirty`: a submodule status runs git in the submodule's own gitdir,
  * which is planted the same way. dirtySubmodules probes each submodule through this stub.
+ * `runOpts` rides the one run: an index-writing sealed call passes `{ writesIndex: true }`.
  */
 export async function sealedGit(
 	args: string[],
 	worktreePath: string,
 	anchor?: GitAnchor,
+	runOpts?: { writesIndex: boolean },
 ): Promise<GitResult> {
 	const s = await openGitStub(worktreePath, false, anchor);
 	if (!("run" in s)) return s;
 	try {
-		return await s.run(args);
+		return await s.run(args, runOpts);
 	} finally {
 		s.close();
 	}
@@ -2153,6 +2237,7 @@ export async function checkoutFresh(
 		["reset", "--hard", "--no-recurse-submodules", "-q"],
 		worktreePath,
 		anchor,
+		{ writesIndex: true },
 	);
 	if (co.code !== 0)
 		throw new Error(`git checkout of the worktree failed: ${co.stderr.trim()}`);
@@ -2181,12 +2266,10 @@ export async function checkoutWorktreeDetached(
 	const s = await openGitStub(worktreePath, false, anchor);
 	if (!("run" in s)) return s;
 	try {
-		const co = await s.run([
-			"checkout",
-			"--detach",
-			"--no-recurse-submodules",
-			sha,
-		]);
+		const co = await s.run(
+			["checkout", "--detach", "--no-recurse-submodules", sha],
+			{ writesIndex: true },
+		);
 		if (co.code !== 0) return co;
 		if (afterCheckout !== undefined) await afterCheckout();
 		if (s.writeHead === undefined)
@@ -4392,7 +4475,9 @@ export async function rebaseTargetBranch(
 			symbolic.code !== 0 ||
 			symbolic.stdout.trim() !== `refs/heads/${branch}`
 		) {
-			const co = await s.run(["checkout", "--quiet", branch]);
+			const co = await s.run(["checkout", "--quiet", branch], {
+				writesIndex: true,
+			});
 			if (co.code !== 0)
 				return {
 					ok: false,
@@ -4439,14 +4524,17 @@ export async function rebaseTargetBranch(
 			};
 		// The receipt supplies the input. Only this operation writes the stub HEAD.
 		writeFileSync(path.join(s.dir, "HEAD"), `${expectedTip}\n`);
-		const r = await s.run([
-			// The replay re-creates commits, so it needs a committer identity; pin the board's
-			// own (the same app.ts pins) so a checkout without git config cannot wedge the
-			// automatic retry.
-			...identityArgs(identity),
-			"rebase",
-			upstream,
-		]);
+		const r = await s.run(
+			[
+				// The replay re-creates commits, so it needs a committer identity; pin the board's
+				// own (the same app.ts pins) so a checkout without git config cannot wedge the
+				// automatic retry.
+				...identityArgs(identity),
+				"rebase",
+				upstream,
+			],
+			{ writesIndex: true },
+		);
 		if (r.code === 0) {
 			const result = await s.run(["rev-parse", "--verify", "HEAD^{commit}"]);
 			if (result.code !== 0) return failed(result);
@@ -4471,7 +4559,9 @@ export async function rebaseTargetBranch(
 			(applyPath.code === 0 &&
 				existsSync(path.resolve(mainPath, applyPath.stdout.trim())));
 		if (out.includes("CONFLICT") || inProgress) {
-			const abort = await s.run(["rebase", "--abort"]);
+			const abort = await s.run(["rebase", "--abort"], {
+				writesIndex: true,
+			});
 			if (abort.code !== 0)
 				return {
 					ok: false,
@@ -4560,7 +4650,7 @@ export async function abortRealRebase(
 			return `cannot copy the leftover rebase state ${dir}: ${String(e)}`;
 		}
 	}
-	const abort = await s.run(["rebase", "--abort"]);
+	const abort = await s.run(["rebase", "--abort"], { writesIndex: true });
 	if (abort.code !== 0)
 		return `git rebase --abort also failed: ${abort.stderr.trim()}`;
 	for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
@@ -4972,8 +5062,8 @@ export async function resetBranchTo(
 		// (no repo config, no info/attributes), so a planted filter driver never
 		// loads during it either (OTTR-1038). Its exit code is not a verdict: a truly
 		// edited file makes it fail, and the reset's refusal decides.
-		await s.run(["update-index", "-q", "--refresh"]);
-		const r = await s.run(["reset", "--keep", tip]);
+		await s.run(["update-index", "-q", "--refresh"], { writesIndex: true });
+		const r = await s.run(["reset", "--keep", tip], { writesIndex: true });
 		return r.code === 0;
 	} finally {
 		s.close();
@@ -5605,7 +5695,9 @@ export async function landFileOnTarget(
 		]);
 		if (moved.code !== 0)
 			throw new Error(`git update-ref failed: ${moved.stderr.trim()}`);
-		const reset = await s.run(["reset", "-q", "--", file]);
+		const reset = await s.run(["reset", "-q", "--", file], {
+			writesIndex: true,
+		});
 		if (reset.code !== 0)
 			throw new Error(
 				`${branch} moved to ${built.sha.slice(0, 7)}, but the index reset of ${file} failed: ${reset.stderr.trim()}`,
@@ -5763,7 +5855,9 @@ export async function landFilesOnTarget(
 		const moved = await s.run(["update-ref", `refs/heads/${branch}`, sha, old]);
 		if (moved.code !== 0)
 			throw new Error(`git update-ref failed: ${moved.stderr.trim()}`);
-		const sync = await s.run(["checkout", sha, "--", dir]);
+		const sync = await s.run(["checkout", sha, "--", dir], {
+			writesIndex: true,
+		});
 		if (sync.code !== 0)
 			throw new Error(
 				`${branch} moved to ${sha.slice(0, 7)}, but the checkout of ${dir} failed: ${sync.stderr.trim()}`,

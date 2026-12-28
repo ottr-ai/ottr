@@ -5,10 +5,11 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { settleStaleOps, staleOpBlock } from "./staleOp.ts";
 import { gitAnchor } from "./worktree.ts";
@@ -90,6 +91,30 @@ describe("settleStaleOps", () => {
 		expect(g(wt, ["symbolic-ref", "HEAD"])).toBe("refs/heads/card");
 		if ("error" in r) throw new Error(r.error);
 		expect(staleOpBlock(r)).toBe("");
+	});
+
+	test("a stale admin index.lock of a killed board does not stop the settle", async () => {
+		const { main, wt, other } = cardRepo();
+		// A board process killed mid-run left its index.lock in the card's admin
+		// entry. The settle's runs are reads: they take no entry lock, so the stale
+		// lock blocks nothing, and no settle step may remove what a live holder could
+		// still own — the lock stays for the next write run's one-time stale check.
+		// The fixture's own git runs first: the planted lock is theirs to hold.
+		commit(wt, "c.txt", "card\n", "card work");
+		g(wt, ["cherry-pick", other]);
+		writeFileSync(statePath(wt, "CHERRY_PICK_HEAD"), `${other}\n`);
+		const lock = resolve(dirname(statePath(wt, "index")), "index.lock");
+		writeFileSync(lock, "killed board\n");
+		const old = new Date(Date.now() - 60 * 60_000);
+		utimesSync(lock, old, old);
+
+		const r = await settleStaleOps(wt, gitAnchor(main, wt));
+		expect(r).toEqual({
+			cleaned: [{ op: "cherry-pick", file: "CHERRY_PICK_HEAD", commit: other }],
+			left: [],
+		});
+		expect(existsSync(statePath(wt, "CHERRY_PICK_HEAD"))).toBe(false);
+		expect(existsSync(lock)).toBe(true);
 	});
 
 	test("a cherry-pick with a real conflict is left alone and named", async () => {

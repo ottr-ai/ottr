@@ -534,6 +534,7 @@ export async function syncWorktreeTo(
 		["reset", "--hard", "--no-recurse-submodules", "-q", sha],
 		worktree,
 		anchor,
+		{ writesIndex: true },
 	);
 	if (r.code !== 0)
 		throw new Error(
