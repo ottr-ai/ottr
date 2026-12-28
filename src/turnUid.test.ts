@@ -2380,7 +2380,7 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 		ids: TurnIdentity,
 		cwd: string,
 		argv: string[],
-	): { exitCode: number; stderr: string } {
+	): { exitCode: number | null; stderr: string } {
 		// The dropped uid's exec has failed on PATH lookup for a bare "git" on
 		// some hosts: pin the absolute binary and a writable TMPDIR.
 		const gitBin = Bun.which("git") || "git";
@@ -3711,7 +3711,7 @@ try {
 	 * level, the real second uid's setpriv spawn as root). */
 	function expectClosedDirWriteRefusals(
 		gitDir: string,
-		attempt: (argv: readonly string[]) => { exitCode: number },
+		attempt: (argv: readonly string[]) => { exitCode: number | null },
 	): void {
 		const targets = [
 			"ATTACK",
@@ -3736,7 +3736,7 @@ try {
 	function expectUpdateFlow(
 		f: { wt: string; gitDir: string },
 		pick: string,
-		attempt: (argv: readonly string[]) => { exitCode: number; stderr: string },
+		attempt: (argv: readonly string[]) => { exitCode: number | null; stderr: string },
 	): void {
 		const pickResult = attempt(["cherry-pick", pick]);
 		expect(pickResult.exitCode, `git stderr: ${pickResult.stderr}`).toBe(0);
@@ -3772,7 +3772,7 @@ try {
 		plant: (old: boolean) => void,
 		heal: () => void,
 		helper: () => { stdout: string },
-		deleteRef: () => { exitCode: number },
+		deleteRef: () => { exitCode: number | null },
 	): void {
 		const lock = join(f.gitDir, "packed-refs.lock");
 		plant(true);
