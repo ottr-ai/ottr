@@ -97,9 +97,9 @@ describe("settleStaleOps", () => {
 		const { main, wt, other } = cardRepo();
 		// A board process killed mid-run left its index.lock in the card's admin
 		// entry. The settle's runs are reads: they take no entry lock, so the stale
-		// lock blocks nothing, and no settle step may remove what a live holder could
-		// still own — the lock stays for the next write run's one-time stale check.
-		// The fixture's own git runs first: the planted lock is theirs to hold.
+		// lock blocks nothing, and the stub open clears a lock that is provably from
+		// a dead board while it leaves every other lock. The fixture's own git runs
+		// first: the planted lock is theirs to hold.
 		commit(wt, "c.txt", "card\n", "card work");
 		g(wt, ["cherry-pick", other]);
 		writeFileSync(statePath(wt, "CHERRY_PICK_HEAD"), `${other}\n`);
@@ -114,7 +114,7 @@ describe("settleStaleOps", () => {
 			left: [],
 		});
 		expect(existsSync(statePath(wt, "CHERRY_PICK_HEAD"))).toBe(false);
-		expect(existsSync(lock)).toBe(true);
+		expect(existsSync(lock)).toBe(false);
 	});
 
 	test("a cherry-pick with a real conflict is left alone and named", async () => {

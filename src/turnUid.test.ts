@@ -72,6 +72,7 @@ import {
 	unpackPackedRefs,
 	workspaceRoot,
 } from "./turnUid.ts";
+import { gitAnchor, openGitStub } from "./worktree.ts";
 
 const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
 // chown and uid-drop need root; the pure property and env tests run everywhere.
@@ -2468,6 +2469,43 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 		const tip = (ref: string) => fixtureGit(main, "rev-parse", ref);
 		return { ws, main, wt, ids: projectTurnUid(project), tip };
 	}
+
+	rootTest(
+		"a killed board's stale admin index.lock survives the layout walk and a read clears it",
+		async () => {
+			const f = layoutFixture("lock-settle");
+			const lock = join(f.main, ".git", "worktrees", "c1", "index.lock");
+			// A board process killed mid-run left its lock: root's, an hour old.
+			writeFileSync(lock, "killed board\n");
+			const old = new Date(Date.now() - 60 * 60_000);
+			utimesSync(lock, old, old);
+
+			// Any card of the project starts. The turn-part walk must skip the
+			// board's own lock: a chown here would make it the turn's, and the
+			// owner rule of openGitStub could never match it again. The owner
+			// read fails this test without the layout fix.
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "lock-settle");
+			expect(statSync(lock).uid).toBe(0);
+
+			// An anchored read (a merge turn's settle, a work turn's status)
+			// clears the provably dead lock at the stub open, so no board write
+			// has to come first.
+			const s = await openGitStub(f.wt, false, gitAnchor(f.main, f.wt));
+			if (!("run" in s)) throw new Error(`no stub: ${s.stderr}`);
+			try {
+				const r = await s.run(["status", "--porcelain"]);
+				expect(r.code, r.stderr).toBe(0);
+			} finally {
+				s.close();
+			}
+			expect(existsSync(lock)).toBe(false);
+
+			// The turn's git works again: the add takes the freed lock name.
+			writeFileSync(join(f.wt, "n.txt"), "new\n");
+			const add = turnGit(f.ids, f.wt, "add", "n.txt");
+			expect(add.exitCode, add.stderr).toBe(0);
+		},
+	);
 
 	rootTest(
 		"the turn uid commits on its card branch but cannot move main",

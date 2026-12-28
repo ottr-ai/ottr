@@ -1573,6 +1573,15 @@ function replaceLinkedEntry(
 	}
 }
 
+/** The turn-part listing without the board's own index.lock files. A killed board leaves
+ * one behind, and openGitStub removes it by its owner. A chown here would make it the
+ * turn's, so nothing could remove it any more. */
+function listWithoutBoardLocks(viaDir: string): string[] {
+	return readdirSync(viaDir).filter(
+		(e) => e !== "index.lock" || statOf(join(viaDir, e))?.uid !== 0,
+	);
+}
+
 /** One entry of layoutTree; returns the pinned fd of a dir to descend into. */
 function layoutEntry(
 	viaDir: string,
@@ -1616,7 +1625,7 @@ function layoutEntry(
 				// run start.
 				chownSync(via, ids.uid, ids.gid);
 			}
-			if (st.isDirectory()) chownTreeFd(fd, ids);
+			if (st.isDirectory()) chownTreeFd(fd, ids, listWithoutBoardLocks);
 			return null;
 		}
 		if (role !== "server") {

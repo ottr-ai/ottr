@@ -1082,6 +1082,8 @@ export async function openGitStub(
 	let stubPath: string | null = null;
 	let built: GitStub | null = null;
 	try {
+		// Reads clear it too: a merge turn or a git add must not wait for a board write.
+		clearStaleEntryLock();
 		const dirEnv = derived === null ? undefined : { GIT_DIR: derived.admin };
 		const info = await git(
 			[
@@ -1296,12 +1298,13 @@ export async function openGitStub(
 				// index is copied in under that lock (OTTR-1659: a git add that finished
 				// before the lock came down is part of the copy, and one that holds the
 				// lock now keeps it past the wait below), the run works on that copy, and
-				// only this run's own change installs back through the lock's rename. A
-				// stale lock of a killed board process is removed once here; past the 2 s
-				// budget the run fails before any worktree file changed. An anchored run
-				// installs the index after this call's owner restore, so the restore
-				// defers into git() and the finally discharges it — the same contract
-				// every server-side write follows (writeServerRef).
+				// only this run's own change installs back through the lock's rename. The
+				// open cleared the stale lock of a killed board process already (reads
+				// clear it too); past the 2 s budget the run fails before any worktree
+				// file changed. An anchored run installs the index after this call's
+				// owner restore, so the restore defers into git() and the finally
+				// discharges it — the same contract every server-side write follows
+				// (writeServerRef).
 				const locked = await acquireIndexLock();
 				if (locked !== null) return locked;
 				try {
