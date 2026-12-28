@@ -8,6 +8,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isStrykerTestRun } from "../scripts/stryker-load.mjs";
 import { ARCH_REVIEW_MARKER, RULES_INTERVIEW_MARKER } from "./prompts.ts";
 import {
 	givenResumeField,
@@ -2882,6 +2883,34 @@ describe("review check policy", () => {
 					},
 				),
 			);
+		});
+
+		// Timing pins the linear-time contract (OTTR-1666): parseCheckVerdicts makes
+		// one whole-reply parse attempt (after at most one fence strip) with no
+		// per-line or per-candidate loop, so reply length can no longer stall the
+		// board's event loop quadratically. The fixed bound is the board budget; the
+		// Stryker-scaled bound follows every other timing test (OTTR-1423), because
+		// src/scheduler.ts is in the base mutate set and its coverage instrumentation
+		// inflates the measured call.
+		const linearBound = isStrykerTestRun() ? 250 : 50;
+		test("20,000 one-character lines parse in under 50 ms (OTTR-1666)", () => {
+			const reply = Array.from({ length: 20000 }, () => "a").join("\n");
+			const t0 = performance.now();
+			const parsed = parseCheckVerdicts(reply);
+			const ms = performance.now() - t0;
+			expect(parsed).toBeNull();
+			expect(ms).toBeLessThan(linearBound);
+		});
+
+		test("20,000 one-character [ lines parse in under 50 ms (OTTR-1666)", () => {
+			// These lines read JSON-ish, so the single whole-reply JSON.parse scans
+			// the full 40 KB before it fails: the cost stays linear even here.
+			const reply = Array.from({ length: 20000 }, () => "[").join("\n");
+			const t0 = performance.now();
+			const parsed = parseCheckVerdicts(reply);
+			const ms = performance.now() - t0;
+			expect(parsed).toBeNull();
+			expect(ms).toBeLessThan(linearBound);
 		});
 	});
 
