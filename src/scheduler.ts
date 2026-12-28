@@ -1236,44 +1236,29 @@ export interface CheckVerdict {
 	reason: string;
 }
 
-/** Parses the check run's final message into verdicts; null when no suffix of the reply
- * is a valid verdict (the run failed and retries), [] for an empty verdict set (the
- * caller judges completeness). The rule is strict-tail: the answer must be a suffix of
- * the trimmed reply that starts at a line start and runs to the end, wrapped in at most
- * one code fence. Candidates run from the whole reply down, and the first one that is
- * JSON at all — one array, or JSON Lines with every line parsing — is the answer. Every
- * entry must then be a plain object with exactly the keys id, keep and reason, and the
- * ids must be unique; anything else invalidates the whole reply. A verdict-shaped
- * `keep:` key in the text before the answer invalidates it too (OTTR-1635 and OTTR-1654
- * — a quoted verdict array plus prose holding an unbalanced `[` or a lone `"` used to
- * win and the release published with no findings). */
+/** Parses the check run's final message into verdicts; null when the reply is no valid
+ * verdict answer (the run failed and retries), [] for an empty verdict set (the caller
+ * judges completeness). The rule is whole-reply: the trimmed reply, after the removal
+ * of at most one wrapping code fence, must be the whole JSON array, or valid JSON Lines
+ * with every non-empty line parsing. No other text is accepted — the check prompt
+ * demands "STRICT JSON only, no markdown fence and no other text", and free-text
+ * extraction let a quoted drop-all verdict array win as the tail of a prose reply, so
+ * the release published with no findings (OTTR-1635, OTTR-1654 and OTTR-1663). Every
+ * entry must be a plain object with exactly the keys id, keep and reason, and the ids
+ * must be unique; anything else invalidates the whole reply. Pure. */
 export function parseCheckVerdicts(text: string): CheckVerdict[] | null {
-	const reply = text.trim();
-	if (reply === "") return null;
-	let start = 0;
-	while (start < reply.length) {
-		const entries = readVerdictBody(stripFence(reply.slice(start)));
-		if (entries === null) {
-			// Not JSON at all: the next line start holds the next candidate.
-			const nl = reply.indexOf("\n", start);
-			if (nl === -1) return null;
-			start = nl + 1;
-			continue;
-		}
-		const verdicts: CheckVerdict[] = [];
-		const ids = new Set<number>();
-		for (const entry of entries) {
-			const v = toCheckVerdict(entry);
-			// A malformed entry or a duplicate id invalidates the whole reply.
-			if (v === null || ids.has(v.id)) return null;
-			ids.add(v.id);
-			verdicts.push(v);
-		}
-		// A keep key in the text before the answer is a quoted verdict: invalid.
-		if (hasVerdictKey(reply.slice(0, start))) return null;
-		return verdicts;
+	const entries = readVerdictBody(stripFence(text.trim()));
+	if (entries === null) return null;
+	const verdicts: CheckVerdict[] = [];
+	const ids = new Set<number>();
+	for (const entry of entries) {
+		const v = toCheckVerdict(entry);
+		// A malformed entry or a duplicate id invalidates the whole reply.
+		if (v === null || ids.has(v.id)) return null;
+		ids.add(v.id);
+		verdicts.push(v);
 	}
-	return null;
+	return verdicts;
 }
 
 /** The verdict entry of one parsed JSON value, else null. The shape is strict: exactly
@@ -1339,13 +1324,6 @@ function stripFence(candidate: string): string {
 	)
 		return lines.slice(1, -1).join("\n");
 	return candidate;
-}
-
-/** True when the text holds a verdict-shaped keep key: `"keep":` or `keep:`, quotes
- * optional, whitespace allowed before the colon, word-bounded so `doorkeeper:` stays
- * prose. Pure. */
-function hasVerdictKey(text: string): boolean {
-	return /(?<!\w)"?keep"?\s*:/.test(text);
 }
 
 /** Splits the selected findings into kept and dropped by the check's verdicts. A finding

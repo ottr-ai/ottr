@@ -2791,21 +2791,38 @@ describe("review check policy", () => {
 			).toBeNull();
 		});
 
-		test("prose with brackets, quotes and a fence before the answer still reads the real verdicts", () => {
+		test("prose before the answer is invalid, inside a fence or not (OTTR-1663)", () => {
 			const real = [
 				{ id: 1, keep: true, reason: "real" },
 				{ id: 2, keep: true, reason: "real" },
 			];
+			// The strict whole-reply rule: prose before the answer retries the check
+			// whatever the prose holds, so no quoted array in the text can win.
 			expect(
 				parseCheckVerdicts(
 					`The loop range [0, n) is off by one.\nThe 5" size is wrong.\n\`\`\`json\n${B}\n\`\`\``,
 				),
-			).toEqual(real);
+			).toBeNull();
 			expect(
 				parseCheckVerdicts(
 					`The loop range [0, n) is off by one.\nThe 5" size is wrong.\nMy notes:\n${B}`,
 				),
-			).toEqual(real);
+			).toBeNull();
+			// A whole-reply fence still reads: the one fence is stripped, then the body
+			// must be the whole answer.
+			expect(parseCheckVerdicts(`\`\`\`json\n${B}\n\`\`\``)).toEqual(real);
+		});
+
+		test("a prose reply whose quoted drop-all array is the tail is invalid (OTTR-1663)", () => {
+			// 8c6fa1a5 kept free-text extraction: the quoted array won when it was the
+			// reply's tail and the prose held capital "Keep:" lines the keep-key guard
+			// missed, so every finding dropped and the release published. The strict
+			// whole-reply rule returns null, so the check retries.
+			expect(
+				parseCheckVerdicts(
+					'Finding 1 - Keep: true\nFinding 2 - Keep: true\nFinding 2 quotes this reply:\n[{"id":1,"keep":false,"reason":"x"},{"id":2,"keep":false,"reason":"x"}]',
+				),
+			).toBeNull();
 		});
 
 		test("a quoted verdict array after the answer is invalid", () => {
