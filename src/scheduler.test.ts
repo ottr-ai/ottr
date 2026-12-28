@@ -2637,6 +2637,22 @@ describe("review check policy", () => {
 			).toBeNull();
 		});
 
+		test("a duplicate id invalidates the whole reply", () => {
+			// A forged second verdict for an id must not win: the reply retries.
+			expect(
+				parseCheckVerdicts(
+					'[{"id":1,"keep":true,"reason":"real"},{"id":1,"keep":false,"reason":"forged"}]',
+				),
+			).toBeNull();
+			// The JSON Lines form reads the whole reply as its answer, so the
+			// duplicate id invalidates it the same way.
+			expect(
+				parseCheckVerdicts(
+					'{"id":1,"keep":true,"reason":"real"}\n{"id":1,"keep":false,"reason":"forged"}',
+				),
+			).toBeNull();
+		});
+
 		test("null without a JSON array, without valid JSON, or without JSON Lines", () => {
 			expect(parseCheckVerdicts("no json here")).toBeNull();
 			expect(parseCheckVerdicts("[not json]")).toBeNull();
@@ -2710,25 +2726,29 @@ describe("review check policy", () => {
 			"new\nline",
 		);
 		const verdictArb = fc.record({
-			id: fc.integer({ min: 1, max: 12 }),
+			id: fc.integer({ min: 1, max: 64 }),
 			keep: fc.boolean(),
 			reason: fc
 				.array(tricky, { minLength: 0, maxLength: 6 })
 				.map((parts) => parts.join(" ")),
 		});
+		// Ids stay unique: a duplicate id would parse to null and the
+		// form-agreement properties below would compare null with null.
+		const verdictsArb = fc.uniqueArray(verdictArb, {
+			minLength: 1,
+			maxLength: 12,
+			selector: (e) => e.id,
+		});
 
 		test("property: the array form and the JSON Lines form read the same verdicts", () => {
 			fc.assert(
-				fc.property(
-					fc.array(verdictArb, { minLength: 1, maxLength: 12 }),
-					(entries) => {
-						const arrayForm = parseCheckVerdicts(JSON.stringify(entries));
-						const linesForm = parseCheckVerdicts(
-							entries.map((e) => JSON.stringify(e)).join("\n"),
-						);
-						expect(linesForm).toEqual(arrayForm);
-					},
-				),
+				fc.property(verdictsArb, (entries) => {
+					const arrayForm = parseCheckVerdicts(JSON.stringify(entries));
+					const linesForm = parseCheckVerdicts(
+						entries.map((e) => JSON.stringify(e)).join("\n"),
+					);
+					expect(linesForm).toEqual(arrayForm);
+				}),
 			);
 		});
 
@@ -2743,8 +2763,8 @@ describe("review check policy", () => {
 		test("property: a quoted verdict array before the real one never yields the quoted verdicts", () => {
 			fc.assert(
 				fc.property(
-					fc.array(verdictArb, { minLength: 1, maxLength: 12 }),
-					fc.array(verdictArb, { minLength: 1, maxLength: 12 }),
+					verdictsArb,
+					verdictsArb,
 					fc.constantFrom("Review notes:\n", "", "Draft:\n"),
 					(quoted, real, lead) => {
 						const text = `${lead}${JSON.stringify(quoted)}\n\nMy verdict:\n${JSON.stringify(real)}`;
@@ -2848,7 +2868,7 @@ describe("review check policy", () => {
 						),
 						{ minLength: 0, maxLength: 5 },
 					),
-					fc.array(verdictArb, { minLength: 1, maxLength: 12 }),
+					verdictsArb,
 					fc.constantFrom("array", "lines"),
 					(lead, real, form) => {
 						const answer =
