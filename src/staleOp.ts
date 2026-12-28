@@ -13,7 +13,13 @@ import {
 	operationStates,
 	quitOperation,
 } from "./mainCheckout.ts";
-import { type GitAnchor, type GitStub, git, openGitStub } from "./worktree.ts";
+import {
+	clearStaleWorktreeLock,
+	type GitAnchor,
+	type GitStub,
+	git,
+	openGitStub,
+} from "./worktree.ts";
 
 type StaleOp = Exclude<MainOp, "merge">;
 
@@ -239,6 +245,17 @@ export async function settleStaleOps(
 		(st): st is { op: StaleOp; file: string; since: number } =>
 			st.op !== "merge",
 	);
+	// OTTR-1665: the early return used to skip the stub open, so a stale admin
+	// index.lock of a killed board process outlived the settle in the normal case (no
+	// operation in progress) and the turn's own git add then refused. Clear it here,
+	// before any state check runs; the stub open below clears it for every state that
+	// reaches one. An anchor refusal returns the failed result instead of throwing,
+	// like operationStates' own refusal below — nothing runs through an unsafe chain.
+	try {
+		await clearStaleWorktreeLock(wt, anchor);
+	} catch (e) {
+		return { error: e instanceof Error ? e.message : String(e) };
+	}
 	if (found.length === 0) return report;
 	const s = await openGitStub(wt, false, anchor);
 	if (!("run" in s))

@@ -157,6 +157,7 @@ import {
 	checkedOutBranch,
 	checkoutState,
 	cleanMergeTree,
+	clearStaleWorktreeLock,
 	commitFileOnBranch,
 	commitsAhead,
 	createWorktree,
@@ -968,6 +969,9 @@ const loop = createTurnLoop(projects, {
 	worktreeLinked,
 	ignoreInMain,
 	settleStaleOps,
+	// OTTR-1665: every card turn start clears a stale admin index.lock a killed board
+	// process left behind, before the turn's own git add can refuse on it.
+	clearStaleWorktreeLock,
 	branchMergedOrGone,
 	hasRules,
 	targetTracksRules,

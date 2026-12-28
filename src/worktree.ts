@@ -983,6 +983,63 @@ function readEntryIndex(held: Dir, cap: number): Buffer | undefined {
 	}
 }
 
+/**
+ * Removes the admin entry's stale index.lock through the held descriptor (OTTR-1638) and
+ * returns the removal's warn line, null when there was no provably dead lock. A board
+ * process killed during a sealed run leaves its index.lock in the admin entry, and git
+ * refuses every later writer until it goes. Remove it only when it cannot belong to
+ * anybody alive now: a regular file with one link, owned by the server uid (a turn-owned
+ * lock never matches), with an mtime before this server process started. Without uid
+ * isolation the server and the turn share a uid, so the owner check proves nothing there
+ * and removeStaleLock's age rule joins: only a lock minutes old may go. Every other case
+ * waits out the caller's lock budget and fails before any worktree file changed.
+ */
+function removeStaleEntryLock(held: Dir): string | null {
+	const st = lstatSync(held.at("index.lock"), { throwIfNoEntry: false });
+	if (
+		st === undefined ||
+		!st.isFile() ||
+		st.nlink !== 1 ||
+		st.uid !== (process.getuid?.() ?? -1) ||
+		st.mtimeMs >= serverProcessStart ||
+		(!isolationEnabled() && Date.now() - st.mtimeMs < STALE_LOCK_MIN_AGE_MS)
+	)
+		return null;
+	try {
+		unlinkSync(held.at("index.lock"));
+	} catch {
+		// Gone between the stat and the unlink, or refused: the retry answers it.
+		return null;
+	}
+	const line = `removed the stale index.lock of a killed board process in ${held.path} (mtime ${new Date(st.mtimeMs).toISOString()})`;
+	console.warn(line);
+	return line;
+}
+
+/**
+ * Removes a stale admin-entry index.lock without opening a stub (OTTR-1665). A board
+ * process killed during a sealed run leaves its index.lock in the card worktree's admin
+ * entry, and the turn's own `git add` then refuses until it goes — but the usual merge
+ * and work turn starts open no anchored stub: settleStaleOps returned before its stub
+ * when no operation is in progress (the normal case), and a createWorktree retry reuses
+ * the tree and skips checkoutFresh. This runs the same owner and age rules as
+ * openGitStub's clear, through the anchored walk's held descriptor, and closes it.
+ * Returns the removal's warn line, null when there was no lock to remove; throws when
+ * the anchor check refuses the worktree, like every turn-start prep step.
+ */
+export async function clearStaleWorktreeLock(
+	worktreePath: string,
+	anchor: GitAnchor,
+): Promise<string | null> {
+	const checked = await anchoredGitDirs(worktreePath, anchor);
+	if (!("admin" in checked)) throw new Error(checked.stderr.trim());
+	try {
+		return removeStaleEntryLock(checked.held);
+	} finally {
+		checked.held.close();
+	}
+}
+
 export async function openGitStub(
 	worktreePath: string,
 	liveRefs: boolean,
@@ -1015,35 +1072,7 @@ export async function openGitStub(
 	const clearStaleEntryLock = (): boolean => {
 		if (held === null || staleEntryLockTried) return false;
 		staleEntryLockTried = true;
-		const st = lstatSync(held.at("index.lock"), { throwIfNoEntry: false });
-		// A board process killed during a sealed run leaves its index.lock in the admin
-		// entry, and git refuses every later writer until it goes. Remove it once,
-		// through the held descriptor, only when it cannot belong to anybody alive now:
-		// a regular file with one link, owned by the server uid (a turn-owned lock never
-		// matches), with an mtime before this server process started. Without uid
-		// isolation the server and the turn share a uid, so the owner check proves
-		// nothing there and removeStaleLock's age rule joins: only a lock minutes old
-		// may go. Every other case waits out the 2 s budget and fails before any
-		// worktree file changed.
-		if (
-			st === undefined ||
-			!st.isFile() ||
-			st.nlink !== 1 ||
-			st.uid !== (process.getuid?.() ?? -1) ||
-			st.mtimeMs >= serverProcessStart ||
-			(!isolationEnabled() && Date.now() - st.mtimeMs < STALE_LOCK_MIN_AGE_MS)
-		)
-			return false;
-		try {
-			unlinkSync(held.at("index.lock"));
-		} catch {
-			// Gone between the stat and the unlink, or refused: the retry answers it.
-			return false;
-		}
-		console.warn(
-			`removed the stale index.lock of a killed board process in ${held.path} (mtime ${new Date(st.mtimeMs).toISOString()})`,
-		);
-		return true;
+		return removeStaleEntryLock(held) !== null;
 	};
 	const acquireIndexLock = async (): Promise<GitResult | null> => {
 		if (held === null || indexLockFd !== null) return null;
@@ -2656,6 +2685,30 @@ export async function ensureGitExclude(
 	appendLineBelow(exclude.anchor, exclude.file, line);
 }
 
+/**
+ * True when a reused worktree's checkout is complete (OTTR-1665): the admin entry holds
+ * a readable git index. `worktree add --no-checkout` writes none, and the checkout and
+ * every stub write install the index only after their run, so an entry without one
+ * proves the checkout never completed. The index read is the anchor walk's, with the
+ * same caps and header checks as the stub's copy. A tree that holds a killed turn's
+ * uncommitted changes by design still reads complete here; only the checkout's own
+ * state decides. Throws when the anchor check refuses the entry, or when the index
+ * content fails the read's own checks: a planted or corrupt index fails closed, it is
+ * never quietly rebuilt over.
+ */
+async function checkoutComplete(
+	worktreePath: string,
+	anchor: GitAnchor,
+): Promise<boolean> {
+	const checked = await anchoredGitDirs(worktreePath, anchor);
+	if (!("admin" in checked)) throw new Error(checked.stderr.trim());
+	try {
+		return readEntryIndex(checked.held, INDEX_COPY_CAP) !== undefined;
+	} finally {
+		checked.held.close();
+	}
+}
+
 export async function createWorktree(o: {
 	mainPath: string;
 	worktreePath: string;
@@ -2674,7 +2727,7 @@ export async function createWorktree(o: {
 	// A crashed attempt (omp dying before its turn was recorded) can leave the branch and/or
 	// worktree behind; both names derive from the task id, so a retry reuses them instead of
 	// failing with "branch already exists".
-	const added = await addWorktree(o);
+	let added = await addWorktree(o);
 	await o.log(`worktree ${o.worktreePath} on ${o.branch}`);
 
 	try {
@@ -2683,6 +2736,28 @@ export async function createWorktree(o: {
 				o.worktreePath,
 				gitAnchor(o.mainPath, o.worktreePath),
 			);
+		else {
+			const anchor = gitAnchor(o.mainPath, o.worktreePath);
+			// OTTR-1665: the reuse skipped checkoutFresh unconditionally, so a create
+			// killed before the checkout's index install was reused as if it were done
+			// — the retry reported create ok on a tree that held 236 of 4000 files.
+			// Rebuild instead of reusing: nothing of value sits in a checkout that
+			// never completed, and the branch survives (branch is null below, so a
+			// pre-existing branch keeps its commits, OTTR-1602).
+			if (!(await checkoutComplete(o.worktreePath, anchor))) {
+				await o.log(
+					"reused worktree holds an incomplete checkout; recreating it",
+				);
+				await removeWorktree({
+					mainPath: o.mainPath,
+					worktreePath: o.worktreePath,
+					branch: null,
+					log: o.log,
+				});
+				added = await addWorktree(o);
+				await checkoutFresh(o.worktreePath, anchor);
+			}
+		}
 		const copied = await copyUntracked(o);
 		await excludeAndVerify(o, copied);
 	} catch (e) {

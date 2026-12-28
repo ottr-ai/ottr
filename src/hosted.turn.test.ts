@@ -132,6 +132,8 @@ function fakeOps(record: Recorded, overrides: FixtureOps = {}): TurnOps {
 		maxTotalRuns: () => 10,
 		drained: () => false,
 		drainedRunner: () => false,
+		// OTTR-1665: the turn start's stale-lock clear, never wired to real git here.
+		clearStaleWorktreeLock: async () => null,
 		modelRoles: () => ({ default: "fake/default-model" }),
 		// No fallback chains unless a test sets one: the real modelFallbacks reads this
 		// machine's omp config.yml, whose chains would move the quota pick (OTTR-1364).

@@ -17886,6 +17886,8 @@ describe("the Split sequence on a release review (OTTR-1440)", () => {
 			maxTotalRuns: () => 10,
 			drained: () => false,
 			drainedRunner: () => false,
+			// OTTR-1665: the turn start's stale-lock clear, never wired to real git here.
+			clearStaleWorktreeLock: async () => null,
 			modelRoles: () => ({ default: "fake/default-model" }),
 			modelFallbacks: () => ({}),
 			modelList: async () => [],

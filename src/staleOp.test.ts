@@ -117,6 +117,30 @@ describe("settleStaleOps", () => {
 		expect(existsSync(lock)).toBe(false);
 	});
 
+	test("a stale admin index.lock is cleared before the no-op early return; the turn's git add then works", async () => {
+		const { main, wt } = cardRepo();
+		// The killed board left its index.lock in the admin entry, and the worktree
+		// holds no cherry-pick, revert or rebase state — the normal case, where the
+		// settle used to return before any stub opened and the lock stayed. The
+		// fixture's own git runs first: the planted lock is theirs to hold.
+		const lock = resolve(dirname(statePath(wt, "index")), "index.lock");
+		writeFileSync(lock, "killed board\n");
+		const old = new Date(Date.now() - 60 * 60_000);
+		utimesSync(lock, old, old);
+
+		const r = await settleStaleOps(wt, gitAnchor(main, wt));
+		expect(r).toEqual({ cleaned: [], left: [] });
+		expect(existsSync(lock)).toBe(false);
+		// The turn's own git add — the command the killed board's lock refused.
+		const add = Bun.spawnSync(["git", "add", "a.txt"], {
+			cwd: wt,
+			env: fixtureGitEnv(),
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		expect(add.exitCode).toBe(0);
+	});
+
 	test("a cherry-pick with a real conflict is left alone and named", async () => {
 		const { main, wt, other } = cardRepo();
 		commit(wt, "a.txt", "card\n", "card change");

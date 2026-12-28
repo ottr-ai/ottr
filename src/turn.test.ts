@@ -423,6 +423,9 @@ function fakeOps(record: Recorded, overrides: FixtureOps = {}): TurnOps {
 		// real repo fixture. A real spawn here would make the settle a macrotask that
 		// flushPromises never crosses.
 		lateCommits: async () => [],
+		// OTTR-1665: the turn start's stale admin index.lock clear; a no-op fake here,
+		// real one in server.ts. Tests that need the real walk use the worktree suite.
+		clearStaleWorktreeLock: async () => null,
 		createWorktree: async (o: { worktreePath: string }) => {
 			record.createWorktree.push(o);
 			mkdirSync(o.worktreePath, { recursive: true });
@@ -3543,6 +3546,36 @@ describe("merge-turn stale git state (OTTR-1479)", () => {
 		expect(await logText(store, task.id)).toContain(
 			"! worktree git state check failed: not a git repository",
 		);
+	});
+
+	test("every card turn start clears the card worktree's stale lock; a special card does not", async () => {
+		const seen: string[] = [];
+		const { store, record, loop } = await setup({
+			clearStaleWorktreeLock: async (wt: string) => {
+				seen.push(wt);
+				return "removed the stale index.lock";
+			},
+		});
+		// A work turn on an existing worktree opens no anchored stub; the turn start
+		// clears there. (Worktree and branch both set: the card keeps its tree.)
+		const work = await store.createTask("work please");
+		await store.updateTask(work.id, { worktree: "wt-x", branch: "ott/x" });
+		await loop.runTurn(store.name, work.id);
+		expect(seen).toEqual(["wt-x"]);
+		expect(await logText(store, work.id)).toContain(
+			"removed the stale index.lock",
+		);
+
+		// The merge turn's start clears too, before its settle runs.
+		const task = await merging(store);
+		await loop.runTurn(store.name, task.id);
+		expect(seen).toHaveLength(2);
+
+		// A special card runs in the main checkout: no card admin entry to clear.
+		const scoutCard = await store.createTask("scout please", null, "trending");
+		await loop.runTurn(store.name, scoutCard.id);
+		expect(seen).toHaveLength(2);
+		expect(record.runs.at(-1)!.cwd).toBe(store.path);
 	});
 });
 

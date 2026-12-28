@@ -387,6 +387,7 @@ import type {
 import {
 	checkoutWorktreeDetached,
 	checkPinnedRemote,
+	type clearStaleWorktreeLock,
 	commitMeta,
 	commitSubjects,
 	ensureGitExclude,
@@ -1301,6 +1302,11 @@ export interface TurnOps {
 	 * revert or rebase state (src/staleOp.ts). Optional so existing fakes stay valid; absent
 	 * skips the check (server.ts wires the real one). */
 	settleStaleOps?: typeof settleStaleOps;
+	/** OTTR-1665: the turn start's removal of a stale admin index.lock a killed board
+	 * process left in the card worktree's admin entry. Required: every card turn must
+	 * clear it (the usual turn start opens no anchored stub), so a missing wire is a
+	 * type error, not a silent skip (server.ts wires the real one). */
+	clearStaleWorktreeLock: typeof clearStaleWorktreeLock;
 	createWorktree: typeof createWorktree;
 	removeWorktree: typeof removeWorktree;
 	commitsAhead: typeof commitsAhead;
@@ -7331,6 +7337,17 @@ export function createTurnLoop(
 			)
 		)
 			return null;
+		// OTTR-1665: a board process killed during a sealed run leaves its index.lock in
+		// the card worktree's admin entry, and the turn's own git add then refuses until
+		// it goes. The usual turn start opens no anchored stub — settleStaleOps only
+		// runs at merge start, and a createWorktree retry reuses the tree and skips
+		// checkoutFresh — so the turn start clears a provably dead lock here, once,
+		// after the husk settlement decided the tree this turn will use. A special card
+		// runs in the main checkout and has no card admin entry to clear.
+		if (!special) {
+			const line = await ops.clearStaleWorktreeLock(wt, gitAnchor(e.path, wt));
+			if (line !== null) await log(line);
+		}
 		// OTTR-1444: review and release cards start warm — seed the project's saved
 		// Stryker caches into reports/ and keep them out of git status. The exclude
 		// rides a real cache transfer: an empty cache folder needs no git spawn, and

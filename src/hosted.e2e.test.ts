@@ -610,6 +610,8 @@ async function mountBoard(
 		extensionPath: resolve(import.meta.dir, "..", "extension", "tracker.ts"),
 		board,
 		maxTotalRuns: () => shared.maxTotalRuns,
+		// OTTR-1665: the turn start's stale-lock clear, never wired to real git here.
+		clearStaleWorktreeLock: async () => null,
 		reviewCheck: () => shared.reviewCheck,
 		workCheck: () => shared.workCheck,
 		checkRouting: () => shared.checkRouting ?? null,

@@ -52,6 +52,7 @@ import {
 	checkoutFresh,
 	checkoutWorktreeDetached,
 	checkPinnedRemote,
+	clearStaleWorktreeLock,
 	commitFileOnBranch,
 	commitMeta,
 	commitsAhead,
@@ -3422,6 +3423,79 @@ describe("against real repos", () => {
 		writeFileSync(join(wt, "junk.txt"), "leftover");
 		await createWorktree(opts);
 		expect(existsSync(join(wt, "junk.txt"))).toBe(false);
+		expect(await must(wt, "rev-parse", "--abbrev-ref", "HEAD")).toBe(branch);
+		await must(main, "worktree", "remove", "--force", wt);
+	}, 60_000);
+
+	test("createWorktree rebuilds a reused worktree whose checkout never completed (OTTR-1665)", async () => {
+		const logs: string[] = [];
+		const branch = "ott/ottr-1665-incomplete";
+		const wt = join(root, "wt-incomplete");
+		const opts = {
+			mainPath: main,
+			worktreePath: wt,
+			branch,
+			base: a,
+			copyExtra: [],
+			log: (line: string) => {
+				logs.push(line);
+			},
+		};
+		await createWorktree(opts);
+		// The card branch gains a commit; then the killed create's shape: the checkout's
+		// index install never ran, so the admin entry holds no index and the tree holds
+		// only part of the checkout (the branch's own file is gone with the rest).
+		writeFileSync(join(wt, "lost.txt"), "lost\n");
+		await must(wt, "add", "lost.txt");
+		await must(wt, "commit", "-q", "-m", "lost file");
+		const admin = join(main, ".git", "worktrees", "wt-incomplete");
+		rmSync(join(admin, "index"));
+		for (const name of readdirSync(wt))
+			if (name !== ".git")
+				rmSync(join(wt, name), { recursive: true, force: true });
+		expect(existsSync(join(admin, "index"))).toBe(false);
+
+		// The retry reuses the linked tree, proves the checkout incomplete, rebuilds.
+		logs.length = 0;
+		await createWorktree(opts);
+		expect(logs).toContain(
+			"reused worktree holds an incomplete checkout; recreating it",
+		);
+		// Rebuilt fresh at the branch: its commit's file is checked out again, the
+		// tree is clean, and the entry holds an index again.
+		expect(await must(wt, "rev-parse", "--abbrev-ref", "HEAD")).toBe(branch);
+		expect(existsSync(join(wt, "lost.txt"))).toBe(true);
+		expect(await must(wt, "status", "--porcelain")).toBe("");
+		expect(existsSync(join(admin, "index"))).toBe(true);
+		await must(main, "worktree", "remove", "--force", wt);
+	}, 60_000);
+
+	test("createWorktree keeps a complete reused worktree's uncommitted changes (OTTR-1665)", async () => {
+		const logs: string[] = [];
+		const branch = "ott/ottr-1665-keep";
+		const wt = join(root, "wt-keep");
+		const opts = {
+			mainPath: main,
+			worktreePath: wt,
+			branch,
+			base: a,
+			copyExtra: [],
+			log: (line: string) => {
+				logs.push(line);
+			},
+		};
+		await createWorktree(opts);
+		// A killed turn's uncommitted work: a staged change the reuse must keep.
+		writeFileSync(join(wt, "kept.txt"), "kept\n");
+		await must(wt, "add", "kept.txt");
+		logs.length = 0;
+		await createWorktree(opts);
+		// No rebuild: the index proves the checkout complete, so the reuse keeps the
+		// staged change and the branch exactly as the killed turn left them.
+		expect(logs).not.toContain(
+			"reused worktree holds an incomplete checkout; recreating it",
+		);
+		expect(await must(wt, "status", "--porcelain")).toContain("A  kept.txt");
 		expect(await must(wt, "rev-parse", "--abbrev-ref", "HEAD")).toBe(branch);
 		await must(main, "worktree", "remove", "--force", wt);
 	}, 60_000);
@@ -11501,6 +11575,44 @@ describe("the sealed stub's index lock (OTTR-1638)", () => {
 			expect(readFileSync(join(wt, "a.txt"), "utf8")).toBe("two\n");
 			expect(existsSync(lock)).toBe(false);
 			rmSync(marker, { force: true });
+		},
+		60_000,
+	);
+
+	posixTest(
+		"clearStaleWorktreeLock removes a killed board's lock without opening a stub",
+		async () => {
+			const { wt, admin, anchor } = await anchored();
+			// The killed board's lock, aged past this process's start and the
+			// same-uid age rule, exactly as the recovery sees it after a restart.
+			const lock = join(admin, "index.lock");
+			writeFileSync(lock, "killed board\n");
+			const old = new Date(Date.now() - 60 * 60_000);
+			utimesSync(lock, old, old);
+
+			const line = await clearStaleWorktreeLock(wt, anchor);
+			expect(line).toContain("removed the stale index.lock");
+			expect(existsSync(lock)).toBe(false);
+			// Nothing left to remove: null again, and the admin entry keeps its bytes.
+			expect(await clearStaleWorktreeLock(wt, anchor)).toBe(null);
+			expect(readFileSync(join(admin, "commondir"), "utf8")).toBe("../..\n");
+		},
+		60_000,
+	);
+
+	posixTest(
+		"clearStaleWorktreeLock refuses a planted pointer instead of clearing through it",
+		async () => {
+			const { wt, main, anchor } = await anchored();
+			// The .git pointer at the main checkout's git dir: the anchor walk refuses
+			// it, and the turn start fails loudly — a provably dead lock is never
+			// cleared through an entry the pointer does not name.
+			writeFileSync(join(wt, ".git"), `gitdir: ${join(main, ".git")}\n`);
+			expect(clearStaleWorktreeLock(wt, anchor)).rejects.toThrow("unsafe");
+			// The planted pointer keeps its bytes: nothing followed it.
+			expect(readFileSync(join(wt, ".git"), "utf8")).toBe(
+				`gitdir: ${join(main, ".git")}\n`,
+			);
 		},
 		60_000,
 	);

@@ -44,6 +44,8 @@ function burstOps(
 		board,
 		maxTotalRuns: () => 10,
 		drained: () => false,
+		// OTTR-1665: the turn start's stale-lock clear, never wired to real git here.
+		clearStaleWorktreeLock: async () => null,
 		...gate,
 		modelRoles: () => ({ default: "fake/default-model" }),
 		modelFallbacks: () => ({}),
