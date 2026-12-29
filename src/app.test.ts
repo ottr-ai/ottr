@@ -825,6 +825,10 @@ async function mount(
 		/** Test seam (OTTR-866 send-back): awaited at each state build's start; passed
 		 * through to createApp so a test can park builds across a guaranteed window. */
 		stateBuildGate?: Parameters<typeof createApp>[0]["stateBuildGate"];
+		/** OTTR-1573 send-back #30: the CI-watch version and warning lines, so a test
+		 * can change CI state with no store write and probe the publish gate. */
+		ciBranchVersion?: Parameters<typeof createApp>[0]["ciBranchVersion"];
+		ciBranchWarnings?: Parameters<typeof createApp>[0]["ciBranchWarnings"];
 	} = {},
 ) {
 	const g =
@@ -902,6 +906,8 @@ async function mount(
 		liveRuns: input.liveRuns,
 		vmTarget: input.vmTarget,
 		stateBuildGate: input.stateBuildGate,
+		ciBranchVersion: input.ciBranchVersion,
+		ciBranchWarnings: input.ciBranchWarnings,
 		runnerTurns: input.runnerTurns,
 		runners: input.runners,
 		hosted: input.hosted,
@@ -22367,6 +22373,44 @@ describe("web push (R1-1, R2-3)", () => {
 		expect(m.app.stateBuilds()).toBe(2);
 		// The publishSoon above arms a timer that outlives this test; the shared afterAll
 		// closes the store (mountStores), like every other test that arms one.
+		mountStores.push(g);
+	});
+
+	// OTTR-1573 send-back #30: a CI-watch state change reaches an idle client — the
+	// supervisor's version bump opens the publish gate with no store write and no
+	// publishSoon, like a mutation does. The checker's probe: change CI state
+	// (red lands, then clears) through the deps alone and assert the rebuilds.
+	test("a CI-watch state change rebuilds the frame with no store write (OTTR-1573)", async () => {
+		const g = await GlobalStore.open(join(root, "g-ci-gate"));
+		let ciVersion = 0;
+		let warnings: string[] = [];
+		const m = await mount({
+			gstore: g,
+			ciBranchVersion: () => ciVersion,
+			ciBranchWarnings: () => warnings,
+		});
+		await saveSubs(g, [pushSub]);
+		// First build, then the idle-tick skip: the gate closes with no change.
+		expect(await m.app.publishState()).toBe(true);
+		expect(m.app.stateBuilds()).toBe(1);
+		expect(await m.app.publishState()).toBe(false);
+		expect(m.app.stateBuilds()).toBe(1);
+		// A red lands: only the CI version and the warnings change. The gate opens
+		// and the rebuild carries the new warning — no store write happened.
+		ciVersion = 1;
+		warnings = [
+			"CI on main is red - https://github.com/acme/widget/actions/runs/901",
+		];
+		expect(await m.app.publishState()).toBe(true);
+		expect(m.app.stateBuilds()).toBe(2);
+		// Quiet again: the unchanged version keeps the gate closed.
+		expect(await m.app.publishState()).toBe(false);
+		expect(m.app.stateBuilds()).toBe(2);
+		// The recovery clears: the next version bump rebuilds, the warning is gone.
+		ciVersion = 2;
+		warnings = [];
+		expect(await m.app.publishState()).toBe(true);
+		expect(m.app.stateBuilds()).toBe(3);
 		mountStores.push(g);
 	});
 
