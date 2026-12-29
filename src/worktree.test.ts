@@ -53,6 +53,7 @@ import {
 	checkoutWorktreeDetached,
 	checkPinnedRemote,
 	clearStaleWorktreeLock,
+	clearSymrefLeaf,
 	commitFileOnBranch,
 	commitMeta,
 	commitsAhead,
@@ -108,6 +109,7 @@ import {
 	saveDoneFiles,
 	scratchOnlyFiles,
 	serverMergePush,
+	setGitExeForTests,
 	setGitSecrets,
 	setLayoutOwnerProjects,
 	setNetworkGitAuth,
@@ -7469,34 +7471,47 @@ describe("server ref writes (OTTR-1553)", () => {
 			}
 		}, 60_000);
 
-		test("pushBranch fails closed on a planted tracking alias (OTTR-1573)", async () => {
+		test("a planted tracking alias cannot redirect the push (OTTR-1573 send-back)", async () => {
 			const f = fixture();
 			try {
 				run(f.main, "switch", "-q", "-c", "ott/card");
 				writeFileSync(join(f.main, "card.txt"), "c");
 				run(f.main, ...id, "add", ".");
 				run(f.main, ...id, "commit", "-qm", "card work");
-				run(f.main, "push", "-q", "origin", "ott/card");
+				// The remote card branch sits at main's tip while the local branch is
+				// ahead: the post-call remote tip therefore proves the push ran and
+				// landed exactly the local tip (send-back #18: a pre-call remote tip
+				// equal to the local tip cannot tell a landed push from an unrun one).
+				run(
+					f.main,
+					"push",
+					"-q",
+					"origin",
+					"refs/heads/main:refs/heads/ott/card",
+				);
 				const local = sha(f.main, "refs/heads/main");
 				const cardTip = sha(f.main, "refs/heads/ott/card");
+				expect(cardTip).not.toBe(local);
 				plantOriginAlias(f.main);
 				// git 2.51+ (verified 2.56.1) runs the tracking update for a by-URL push
-				// whose URL matches the configured origin (repo_remote_for_push_tracking);
-				// through the alias it wrote refs/heads/ott/card, and a symref leaf in the
-				// same chain moved main (red run). The pre-clear refuses the chain, so the
-				// push never runs.
+				// whose URL matches the configured origin; through the alias it wrote
+				// refs/heads/ott/card and a symref leaf in the same chain moved main (the
+				// red runs). The push now runs in a throwaway gitdir, so the alias can
+				// never redirect the tracking write. The lease still reads through the
+				// alias (a read cannot move anything), so the poisoned lease value
+				// mismatches the true remote tip and git rejects the push closed —
+				// "(stale info)" — on every git version.
 				const res = await pushBranch(f.main, "ott/card", f.bare);
-				expect(res.status).toBe("failed");
-				if (res.status !== "failed") return;
-				expect(res.error).toContain("refs/remotes/origin");
-				// Fail closed: main, the card branch and origin's branch all keep their
-				// pre-call state.
+				expect(res.status).toBe("rejected");
+				if (res.status !== "rejected") return;
+				expect(res.error).toContain("(stale info)");
+				// Fail closed: main, the card branch and origin's branch keep their
+				// pre-call state, and the plant stays for the drift check.
 				expect(sha(f.main, "refs/heads/main")).toBe(local);
 				expect(sha(f.main, "refs/heads/ott/card")).toBe(cardTip);
 				expect(
 					run(f.main, "ls-remote", f.bare, "refs/heads/ott/card"),
-				).toContain(cardTip);
-				// The plant itself is turn state and stays for the drift check.
+				).toContain(local);
 				expect(readlinkSync(join(gitdir(f.main), "refs/remotes/origin"))).toBe(
 					"../heads",
 				);
@@ -7505,28 +7520,163 @@ describe("server ref writes (OTTR-1553)", () => {
 			}
 		}, 60_000);
 
-		test("deleteRemoteBranch refuses a planted tracking alias closed (OTTR-1573)", async () => {
+		test("a planted tracking alias cannot redirect the remote delete (OTTR-1573 send-back)", async () => {
 			const f = fixture();
 			try {
 				run(f.main, "branch", "card");
 				run(f.main, "push", "-q", "origin", "card");
 				const local = sha(f.main, "refs/heads/card");
+				const localMain = sha(f.main, "refs/heads/main");
 				plantOriginAlias(f.main);
 				// git 2.51+ deletes the remote-tracking ref on a by-URL delete whose URL
 				// matches the configured origin; through the alias it removed
-				// refs/heads/card (red run, scratch-verified). The pre-clear refuses the
-				// chain before git runs, so neither the remote delete nor the tracking
-				// delete happens on this pass.
+				// refs/heads/card (the red runs). The delete push runs in a throwaway
+				// gitdir, so the alias cannot redirect it: the remote branch goes, main
+				// and the local branch never move. The tracking cleanup refuses the
+				// chain best-effort; the delete's null contract stays the card-end fact.
 				const err = await deleteRemoteBranch(f.main, "card", f.bare);
-				expect(err).toBeString();
-				expect(err).toContain("refs/remotes/origin");
-				// Fail closed: the local branch and origin's branch both survive.
+				expect(err).toBeNull();
+				// The card-end fact landed: origin's branch is gone, the local branch
+				// and main are intact (a redirected cleanup would have deleted
+				// refs/heads/card through the alias — the red run's shape).
+				expect(run(f.main, "ls-remote", f.bare, "refs/heads/card")).toBe("");
 				expect(sha(f.main, "refs/heads/card")).toBe(local);
-				expect(run(f.main, "ls-remote", f.bare, "refs/heads/card")).not.toBe(
-					"",
-				);
+				expect(sha(f.main, "refs/heads/main")).toBe(localMain);
 			} finally {
 				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		// OTTR-1573 send-back #9: git's loose-symref grammar is "ref:" plus any run of
+		// whitespace and the referent — no newline, no space required. The pre-send-back
+		// pattern (^ref: .*\n?$) left the tab, no-space and no-newline forms in place,
+		// and git 2.51+'s tracking write follows each of them.
+		test("clearSymrefLeaf clears git's whole loose-symref grammar", () => {
+			const f = fixture();
+			try {
+				const leafPath = join(
+					gitdir(f.main),
+					"refs",
+					"remotes",
+					"origin",
+					"ott",
+					"card",
+				);
+				mkdirSync(dirname(leafPath), { recursive: true });
+				for (const content of [
+					"ref:\trefs/heads/main",
+					"ref:refs/heads/main",
+					"ref: refs/heads/main",
+					"ref: refs/heads/main \n",
+				]) {
+					writeFileSync(leafPath, content);
+					expect(
+						clearSymrefLeaf(f.main, "refs/remotes/origin/ott/card"),
+					).toBeNull();
+					expect(existsSync(leafPath)).toBe(false);
+				}
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		});
+
+		// OTTR-1573 send-back #8/#10: the type check must come before any readable
+		// open (a planted FIFO blocked the pre-send-back O_RDONLY open, hanging the
+		// board process), and a symlink leaf must lose the link, never the target —
+		// git reads a loose ref through a symlink, so the write would follow it.
+		test("clearSymrefLeaf never blocks on a FIFO and unlinks a symlink leaf without its target", () => {
+			const f = fixture();
+			try {
+				const leafDir = join(
+					gitdir(f.main),
+					"refs",
+					"remotes",
+					"origin",
+					"ott",
+				);
+				mkdirSync(leafDir, { recursive: true });
+				const leafPath = join(leafDir, "card");
+				spawnSync("mkfifo", [leafPath], { stdio: "ignore" });
+				expect(existsSync(leafPath)).toBe(true);
+				const started = Date.now();
+				// A FIFO is not a symref shape: the clear leaves it for git's own
+				// handling, and — the regression — it returns at once instead of
+				// blocking the board process on the FIFO's open.
+				expect(
+					clearSymrefLeaf(f.main, "refs/remotes/origin/ott/card"),
+				).toBeNull();
+				expect(Date.now() - started).toBeLessThan(5000);
+				expect(existsSync(leafPath)).toBe(true);
+				rmSync(leafPath, { force: true });
+				const target = join(gitdir(f.main), "refs", "ottr", "symref-target");
+				mkdirSync(dirname(target), { recursive: true });
+				writeFileSync(target, "ref: refs/heads/main\n");
+				symlinkSync(target, leafPath);
+				expect(
+					clearSymrefLeaf(f.main, "refs/remotes/origin/ott/card"),
+				).toBeNull();
+				expect(existsSync(leafPath)).toBe(false);
+				expect(readFileSync(target, "utf8")).toBe("ref: refs/heads/main\n");
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		});
+
+		// OTTR-1573 send-back #11-#13: the race. The wrapper replants the leaf on
+		// every git invocation, so the plant is present at the push itself — the shape
+		// a pre-push clear leaves open once the LFS upload and the later reads have
+		// run. The push runs in a throwaway gitdir, so the replant cannot redirect it:
+		// main never moves and the push lands. On the pre-send-back design (one clear
+		// before the push) this test fails on git 2.51+: the replant at push time
+		// redirects the tracking write into refs/heads/main.
+		test("a leaf replanted during the push cannot redirect it", async () => {
+			const f = fixture();
+			const shim = mkdtempSync(join(tmpdir(), "ottr-race-shim-"));
+			try {
+				run(f.main, "switch", "-q", "-c", "ott/card");
+				writeFileSync(join(f.main, "card.txt"), "c");
+				run(f.main, ...id, "add", ".");
+				run(f.main, ...id, "commit", "-qm", "card work");
+				run(f.main, "push", "-q", "origin", "ott/card");
+				const local = sha(f.main, "refs/heads/main");
+				const cardTip = sha(f.main, "refs/heads/ott/card");
+				const leaf = join(
+					gitdir(f.main),
+					"refs",
+					"remotes",
+					"origin",
+					"ott",
+					"card",
+				);
+				plantSymrefLeaf(f.main, "refs/remotes/origin/ott/card");
+				const marker = join(shim, "replanted");
+				const realGit = Bun.which("git") ?? "/usr/bin/git";
+				writeFileSync(
+					join(shim, "git"),
+					`#!/bin/sh\n[ -n "$OTTR_RACE_PLANT" ] && { printf 'ref: refs/heads/main\\n' > "$OTTR_RACE_PLANT"; : > "$OTTR_RACE_MARKER"; }\nexec ${JSON.stringify(realGit)} "$@"\n`,
+					{ mode: 0o755 },
+				);
+				process.env.OTTR_RACE_PLANT = leaf;
+				process.env.OTTR_RACE_MARKER = marker;
+				setGitExeForTests(join(shim, "git"));
+				try {
+					const res = await pushBranch(f.main, "ott/card", f.bare);
+					expect(res.status).toBe("pushed");
+					// The replant fired (the race attempt happened at git-call time).
+					expect(existsSync(marker)).toBe(true);
+					// The security property: main never moved, and the push landed.
+					expect(sha(f.main, "refs/heads/main")).toBe(local);
+					expect(
+						run(f.main, "ls-remote", f.bare, "refs/heads/ott/card"),
+					).toContain(cardTip);
+				} finally {
+					setGitExeForTests(null);
+					delete process.env.OTTR_RACE_PLANT;
+					delete process.env.OTTR_RACE_MARKER;
+				}
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+				rmSync(shim, { recursive: true, force: true });
 			}
 		}, 60_000);
 

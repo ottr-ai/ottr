@@ -67,7 +67,15 @@ export interface GitResult {
  * Git for Windows' cmd\git.exe) that re-exec the real binary and add ~0.4 s per spawn, while
  * the native mingw64\bin\git.exe in the same install costs ~0.05 s. `resolved` is injectable for tests.
  */
+let gitExeOverride: string | null = null;
+/** Test seam for the spawn binary (the setRefGuarded pattern): every git() spawn
+ * runs this path while it is set. Production never sets it. */
+export function setGitExeForTests(path: string | null): void {
+	gitExeOverride = path;
+}
+
 export function gitExe(resolved: string | null = Bun.which("git")): string {
+	if (gitExeOverride !== null) return gitExeOverride;
 	if (!resolved) return "git";
 	if (process.platform !== "win32") return resolved;
 	// A scoop shim is a stub exe whose sibling <name>.shim (no .exe) names the real binary.
@@ -497,6 +505,10 @@ export async function git(
 	/** True leaves the layout owner restore to a later call of the same sequence: the
 	 * paths stay root-owned while root still writes them. */
 	deferOwnerRestore = false,
+	/** The cwd the network auth resolves against (hosted project lookup, the network
+	 * auth resolver). Defaults to cwd; an isolated push runs in a throwaway gitdir and
+	 * passes the real checkout here, so its credentials stay the project's. */
+	authCwd?: string,
 ): Promise<GitResult> {
 	let at = -1;
 	for (let i = 0; i < args.length; i++) {
@@ -540,11 +552,14 @@ export async function git(
 			}
 		}
 	}
+	const authFor = authCwd ?? cwd;
 	const hosted =
 		isNetwork && authEnv === undefined && hostedAuth !== null
-			? await hostedAuth.network(cwd, args)
+			? await hostedAuth.network(authFor, args)
 			: null;
-	const auth = isNetwork ? (authEnv ?? hosted?.env ?? networkGitAuth(cwd)) : {};
+	const auth = isNetwork
+		? (authEnv ?? hosted?.env ?? networkGitAuth(authFor))
+		: {};
 	// The redaction list is fixed at spawn: the stored secrets now, plus the tokens this call
 	// itself carries. A token rotated or removed while the call runs stays redacted in its output.
 	const list = [
@@ -3304,23 +3319,68 @@ export function clearSymrefLeaf(mainPath: string, ref: string): string | null {
 			parentFd = pinned.fd;
 		}
 		const leaf = parts[parts.length - 1]!;
+		// OTTR-1573 send-back #8: the type check comes before any readable open, so a
+		// planted FIFO can never block this process — an O_PATH|O_NOFOLLOW open neither
+		// follows symlinks nor blocks on a FIFO (pinServerChild's own contract).
 		let fd: number;
 		try {
 			fd = openSync(
 				`/proc/self/fd/${parentFd}/${leaf}`,
-				constants.O_RDONLY | constants.O_NOFOLLOW,
+				oPathConst | constants.O_NOFOLLOW,
 			);
-		} catch {
-			// Absent (ENOENT) or an open the leaf refuses (ELOOP, EISDIR): git's
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException).code;
+			if (code === "ELOOP") {
+				// OTTR-1573 send-back #10: a filesystem symlink at the leaf. git reads a
+				// loose ref through a symlink, so a target holding "ref: <target>" is a
+				// symref the write follows. Unlink the link itself (unlink never follows
+				// its final component), never the target file; the next tracking write
+				// recreates a plain file at the name.
+				try {
+					unlinkSync(`/proc/self/fd/${parentFd}/${leaf}`);
+					return null;
+				} catch (unlinkErr) {
+					if ((unlinkErr as NodeJS.ErrnoException).code === "ENOENT")
+						return null;
+					throw unlinkErr;
+				}
+			}
+			// Absent (ENOENT) or a shape the open refuses for other reasons: git's
 			// own handling decides, the same on both versions. Nothing to clear.
 			return null;
 		}
 		try {
-			const buf = Buffer.alloc(1024);
-			const n = readSync(fd, buf, 0, 1024, 0);
-			// A git symref file reads "ref: <target>\n"; anything else is a shape
-			// the write's own refusal covers.
-			if (!/^ref: .{1,1000}\n?$/.test(buf.toString("utf8", 0, n))) return null;
+			const st = fstatSync(fd);
+			// O_PATH|O_NOFOLLOW opens a symlink leaf successfully — the fd then refers
+			// to the link itself (send-back #10). git reads a loose ref through a
+			// symlink, so the write would follow it: unlink the link (unlink never
+			// follows its final component), never the target file.
+			if ((st.mode & 0o170000) === 0o120000) {
+				try {
+					unlinkSync(`/proc/self/fd/${parentFd}/${leaf}`);
+					return null;
+				} catch (unlinkErr) {
+					if ((unlinkErr as NodeJS.ErrnoException).code === "ENOENT")
+						return null;
+					throw unlinkErr;
+				}
+			}
+			if (!st.isFile()) return null; // FIFO, dir, socket: git's own handling
+			// Read through the pinned inode: /proc/self/fd/<fd> reopens exactly this
+			// file (no path re-resolution, no race against a swapped-in shape), and a
+			// regular-file open cannot block.
+			const readFd = openSync(`/proc/self/fd/${fd}`, constants.O_RDONLY);
+			try {
+				const buf = Buffer.alloc(1024);
+				const n = readSync(readFd, buf, 0, 1024, 0);
+				// OTTR-1573 send-back #9: git's loose-symref grammar is "ref:" followed
+				// by any run of whitespace and then the referent — no newline required
+				// and no space required (refs/files-backend.c parse_loose_ref_contents).
+				// Anything starting with "ref:" is symref-shaped; a hex sha never is.
+				if (!/^ref:/.test(buf.toString("utf8", 0, n))) return null;
+			} finally {
+				closeSync(readFd);
+			}
 		} finally {
 			closeSync(fd);
 		}
@@ -4043,6 +4103,74 @@ async function mergePushPreflight(
 	return { branch, local, base, originUrl };
 }
 
+/**
+ * OTTR-1573 send-back: a network push runs in a throwaway GIT_DIR, not the checkout.
+ * git 2.51+ (verified 2.56.1) updates and deletes remote-tracking refs even for a
+ * by-URL push whose URL matches the configured origin's push URL
+ * (repo_remote_for_push_tracking), and the update follows whatever sits at the
+ * tracking name at write time — the red runs moved and deleted refs/heads/main
+ * through a planted symref leaf. A pre-push clear cannot close that: the push's LFS
+ * upload and later reads leave the turn-owned path unprotected until git resolves it
+ * again, and a re-plant in that window re-opens the hole. Config cannot suppress the
+ * update either (remote.origin.fetch is a multi-valued key, so a -c override appends
+ * instead of replacing; the URL match keys on the configured push URL alone). The
+ * push therefore runs from a temp gitdir whose objects come from the checkout
+ * through alternates and whose refs are only the pushed branch: git's implicit
+ * tracking write lands in the temp refs and never resolves a path in the real
+ * checkout, on every git version. recordLandedPush's hardened writer records the
+ * landed tip back into the real checkout, as before. Network auth resolves against
+ * mainPath (authCwd), so hosted project tokens and the auth resolver still see the
+ * real checkout.
+ */
+async function isolatedNetworkPush(
+	mainPath: string,
+	branch: string,
+	tip: string | null,
+	originUrl: string,
+	args: string[],
+): Promise<GitResult> {
+	// A relative local pin resolves against the repo — the cwd the push ran in
+	// before the throwaway gitdir existed (OTTR-348). Keep that contract: the
+	// pushed URL becomes absolute against the checkout, so the temp-dir cwd
+	// cannot re-point it.
+	const url =
+		/^[a-z][a-z0-9+.-]*:\/\//i.test(originUrl) || originUrl.startsWith("/")
+			? originUrl
+			: path.resolve(mainPath, originUrl);
+	const argv = args.map((a) => (a === originUrl ? url : a));
+	const dir = mkdtempSync(path.join(tmpdir(), "ottr-push-"));
+	try {
+		const realGitDir = (
+			await git(["rev-parse", "--absolute-git-dir"], mainPath)
+		).stdout.trim();
+		mkdirSync(path.join(dir, "objects", "info"), { recursive: true });
+		const headParts = branch.split("/");
+		mkdirSync(path.join(dir, "refs", "heads", ...headParts.slice(0, -1)), {
+			recursive: true,
+		});
+		writeFileSync(path.join(dir, "HEAD"), `ref: refs/heads/${branch}\n`);
+		if (tip !== null)
+			writeFileSync(path.join(dir, "refs", "heads", ...headParts), `${tip}\n`);
+		writeFileSync(
+			path.join(dir, "objects", "info", "alternates"),
+			`${realGitDir}/objects\n`,
+		);
+		return await git(
+			argv,
+			dir,
+			10 * 60_000,
+			undefined,
+			{},
+			"",
+			undefined,
+			false,
+			mainPath,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
 export async function serverMergePush(
 	mainPath: string,
 	worktreePath: string,
@@ -4123,29 +4251,20 @@ export async function serverMergePush(
 	const lfs = await pushLfsObjects(mainPath, pinnedUrl, branch, local, base);
 	if (lfs !== null)
 		return { status: "failed", error: lfs.error, output: lfs.output };
-	// OTTR-1573: like pushBranch — git 2.51+ runs the tracking update for a by-URL
-	// push whose URL matches a configured remote, and a planted symref at
-	// refs/remotes/origin/<target> would redirect that update into
-	// refs/heads/<target> (it could move main during the integration push). Clear
-	// a symref-shaped leaf first; a planted chain fails the push closed.
-	if (refGuarded) {
-		const cleared = clearSymrefLeaf(mainPath, `refs/remotes/origin/${branch}`);
-		if (cleared !== null) return { status: "failed", error: cleared };
-	}
-	const r = await git(
-		[
-			"push",
-			// With the lease the update is a fast-forward by construction (the local target
-			// contains the audited tip the remote must still sit at), so the force part of
-			// the lease never fires; it only rejects a remote that moved off the audited tip.
-			...(leaseTip !== null
-				? [`--force-with-lease=refs/heads/${branch}:${leaseTip}`]
-				: []),
-			pinnedUrl,
-			`refs/heads/${branch}:refs/heads/${branch}`,
-		],
-		mainPath,
-	);
+	// The push runs isolated (isolatedNetworkPush): git's implicit tracking write can
+	// never resolve a path in the real checkout, so no plant in the turn-owned
+	// tracking chain can redirect it (OTTR-1573 send-back).
+	const r = await isolatedNetworkPush(mainPath, branch, local, pinnedUrl, [
+		"push",
+		// With the lease the update is a fast-forward by construction (the local target
+		// contains the audited tip the remote must still sit at), so the force part of
+		// the lease never fires; it only rejects a remote that moved off the audited tip.
+		...(leaseTip !== null
+			? [`--force-with-lease=refs/heads/${branch}:${leaseTip}`]
+			: []),
+		pinnedUrl,
+		`refs/heads/${branch}:refs/heads/${branch}`,
+	]);
 	if (r.code === 0) {
 		// A push by URL moves no remote-tracking ref (and a planted fetch refspec could point
 		// it anywhere), so record the tip this push landed: the next merge's skip check and
@@ -4668,34 +4787,8 @@ export async function pushBranch(
 	};
 	const guard = await checkPinnedRemote(mainPath, originUrl);
 	if (guard !== null) return { status: "failed", error: guard };
-	// OTTR-1573: git 2.51+ (verified 2.56.1) updates remote-tracking refs even for
-	// a by-URL push whose URL matches a configured remote's push URL
-	// (repo_remote_for_push_tracking), and that update derefs a symref planted in
-	// the turn-owned tracking chain — the red runs moved refs/heads/main through
-	// it. Clear a symref-shaped leaf before the tip read, so the lease never pins
-	// a value read through the plant; a planted chain fails the push closed, like
-	// fetchOriginBranch. git ≤2.47.3 leaves tracking refs alone here.
-	if (refGuarded) {
-		const cleared = clearSymrefLeaf(
-			mainPath,
-			`refs/remotes/origin/${dstBranch}`,
-		);
-		if (cleared !== null) return { status: "failed", error: cleared };
-	} else {
-		// Unguarded hosts keep the plain git plumbing. No pinned walk exists there,
-		// so ask git itself whether the name holds a symref (a real unguarded host
-		// has no turn-uid layout and no plants) and drop that symref before the
-		// push, so 2.51+'s tracking update cannot deref it. A plain leaf stays.
-		const sym = await git(
-			["symbolic-ref", "-q", `refs/remotes/origin/${dstBranch}`],
-			mainPath,
-		);
-		if (sym.code === 0)
-			await git(
-				["update-ref", "--no-deref", "-d", `refs/remotes/origin/${dstBranch}`],
-				mainPath,
-			);
-	}
+	// The lease read happens in the real checkout: a plant can only skew the lease
+	// value, which rejects the push closed — a read cannot move anything.
 	const tip = await sha(`refs/remotes/origin/${dstBranch}`);
 	const local = await sha(`refs/heads/${branch}`);
 	// The LFS objects go first (OTTR-1058), same as the merge push; the upload failure
@@ -4706,22 +4799,22 @@ export async function pushBranch(
 			: await pushLfsObjects(mainPath, originUrl, branch, local, tip);
 	if (lfs !== null)
 		return { status: "failed", error: lfs.error, output: lfs.output };
-	const r = await git(
-		[
-			"push",
-			// Absent a remote-tracking tip (first push of the branch) there is nothing to lease
-			// against: the push itself establishes the branch on origin. A different
-			// destination (OTTR-760: a source PR's head branch) never forces — the push must
-			// be the fast-forward the ancestor check proved, and a moved remote branch
-			// rejects instead of overwriting someone else's new commits.
-			...(tip !== null && dstBranch === branch
-				? [`--force-with-lease=refs/heads/${dstBranch}:${tip}`]
-				: []),
-			originUrl,
-			`refs/heads/${branch}:refs/heads/${dstBranch}`,
-		],
-		mainPath,
-	);
+	// The push runs isolated (isolatedNetworkPush): git's implicit tracking update and
+	// delete can never resolve a path in the real checkout, so no plant in the
+	// turn-owned tracking chain can redirect them (OTTR-1573 send-back).
+	const r = await isolatedNetworkPush(mainPath, branch, local, originUrl, [
+		"push",
+		// Absent a remote-tracking tip (first push of the branch) there is nothing to lease
+		// against: the push itself establishes the branch on origin. A different
+		// destination (OTTR-760: a source PR's head branch) never forces — the push must
+		// be the fast-forward the ancestor check proved, and a moved remote branch
+		// rejects instead of overwriting someone else's new commits.
+		...(tip !== null && dstBranch === branch
+			? [`--force-with-lease=refs/heads/${dstBranch}:${tip}`]
+			: []),
+		originUrl,
+		`refs/heads/${branch}:refs/heads/${dstBranch}`,
+	]);
 	if (r.code === 0) {
 		let output = `${r.stdout}${r.stderr}`.trim();
 		if (local !== null) {
@@ -4793,31 +4886,15 @@ export async function deleteRemoteBranch(
 		return `refusing to delete refs/heads/${branch}: the card does not own it (target branch or source-PR head)`;
 	const guard = await checkPinnedRemote(mainPath, originUrl);
 	if (guard !== null) return guard;
-	// OTTR-1573: git 2.51+ also DELETES the remote-tracking ref on a by-URL delete
-	// push whose URL matches a configured remote, deref through a planted symref —
-	// the red run took refs/heads/main down with it. Clear a symref-shaped leaf
-	// first; a planted chain refuses the delete closed before git runs, so the
-	// remote branch keeps its old end-of-card cleanup candidate for the next pass.
-	if (refGuarded) {
-		const cleared = clearSymrefLeaf(mainPath, `refs/remotes/origin/${branch}`);
-		if (cleared !== null) return cleared;
-	} else {
-		// Unguarded: the same git-level drop as pushBranch, so 2.51+'s by-URL
-		// tracking delete cannot deref a planted symref leaf. A plain leaf stays.
-		const sym = await git(
-			["symbolic-ref", "-q", `refs/remotes/origin/${branch}`],
-			mainPath,
-		);
-		if (sym.code === 0)
-			await git(
-				["update-ref", "--no-deref", "-d", `refs/remotes/origin/${branch}`],
-				mainPath,
-			);
-	}
-	const r = await git(
-		["push", originUrl, "--delete", `refs/heads/${branch}`],
-		mainPath,
-	);
+	// The delete push runs isolated (isolatedNetworkPush): git's implicit tracking
+	// delete can never resolve a path in the real checkout, so no plant in the
+	// turn-owned tracking chain can redirect it (OTTR-1573 send-back).
+	const r = await isolatedNetworkPush(mainPath, branch, null, originUrl, [
+		"push",
+		originUrl,
+		"--delete",
+		`refs/heads/${branch}`,
+	]);
 	if (r.code === 0) {
 		// OTTR-1553: on a guarded host the hardened delete replaces update-ref
 		// --no-deref -d, which a planted refs/remotes/origin alias redirected into
