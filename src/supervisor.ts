@@ -55,7 +55,12 @@ import {
 	listPrComments,
 	parsePullPage,
 } from "./prs.ts";
-import { type DeltaRetry, deltaRetryVerdict, ownerRepo } from "./release.ts";
+import {
+	type DeltaRetry,
+	deltaRetryVerdict,
+	hostedGh,
+	ownerRepo,
+} from "./release.ts";
 import {
 	collectRetroFacts,
 	factsMarkdown,
@@ -124,7 +129,7 @@ import type {
 	worktreeHusk,
 	worktreeLinked,
 } from "./worktree.ts";
-import { rowPath } from "./worktree.ts";
+import { hostedGitAuth, rowPath } from "./worktree.ts";
 
 export interface SupervisorEntry {
 	name: string; // project name
@@ -154,6 +159,11 @@ export interface SupervisorOps {
 	statusRows(worktreePath: string): Promise<string[]>;
 	statusFiles(worktreePath: string): Promise<string[]>;
 	gh(args: string[]): Promise<{ code: number; stdout: string; stderr: string }>;
+	/** OTTR-1573 send-back #26+#34: the branch watch reads GitHub through the
+	 * project's own client — a hosted board resolves the project token
+	 * (release.ts hostedGh), a plain board uses the global login. Absent, the
+	 * supervisor falls back to hostedGh under a hosted auth and to gh otherwise. */
+	ghFor?(e: SupervisorEntry): Promise<SupervisorOps["gh"]>;
 	commitsAhead: typeof commitsAhead;
 	isClean: typeof isClean;
 	isIntegrated: typeof isIntegrated;
@@ -292,8 +302,12 @@ const CI_WORKFLOW_PATH = ".github/workflows/ci.yml"; // the branch watch's workf
 const CI_BRANCH_JOB_CAP = 6; // failed-job names kept in the warning, "…" when more
 const CI_BRANCH_JOB_NAME_MAX = 100; // one job name's cap, so the warning stays one line
 const CI_BRANCH_PAGE_SIZE = 100; // one api page of the runs or jobs walk
-const CI_BRANCH_RUN_PAGE_CAP = 5; // runs pages at most; the newest run sits on page 1
-const CI_BRANCH_JOBS_PAGE_CAP = 10; // jobs pages at most for one red run
+// OTTR-1573 send-back #40: the runs walk ends at its decision — the newest two
+// finished target-branch runs decide red and persistence — or at a short page.
+// The page caps below are runaway guards against an API that never advances,
+// never the walk's own end condition.
+const CI_BRANCH_RUN_PAGE_CAP = 10;
+const CI_BRANCH_JOBS_PAGE_CAP = 25;
 // OTTR-877: per-list cap of the feedback sweep; on a cap stop what was read still advances
 // the cutoff, so the rest stays reachable in a later window.
 const PR_FEEDBACK_PAGES = 30;
@@ -383,7 +397,10 @@ function finishedCiRuns(runs: WorkflowRun[]): WorkflowRun[] {
 
 /** The runs list of one branch-query page. OTTR-1573 send-back #24: a parsed body
  * without the list throws, so a mangled payload fails the poll instead of reading
- * as "no runs" (green). Pure. */
+ * as "no runs" (green). OTTR-1573 send-back #41: every entry must carry the fields
+ * the decision reads — a numeric id, a string status and a string-or-null
+ * conclusion — so a list of empty objects fails the poll instead of clearing a
+ * warning without a valid result. Pure. */
 function runsPayload(body: unknown): WorkflowRun[] {
 	if (
 		typeof body !== "object" ||
@@ -392,15 +409,18 @@ function runsPayload(body: unknown): WorkflowRun[] {
 		!Array.isArray(body.workflow_runs)
 	)
 		throw new Error("unexpected runs body");
+	if (!body.workflow_runs.every(isRunEntry))
+		throw new Error("unexpected runs entry");
 	return body.workflow_runs;
 }
 
 /** The jobs list of one run's jobs page. OTTR-1573 send-back #25: a parsed body
  * without the list throws, so a mangled payload fails the read instead of reading
- * as "no failed jobs". Pure. */
-function jobsPayload(
-	body: unknown,
-): { name?: string; conclusion?: string | null }[] {
+ * as "no failed jobs". OTTR-1573 send-back #42: every entry must carry a string
+ * name and a string-or-null conclusion — the fields the failed-name decision
+ * reads — so a list of bare objects fails the read instead of erasing known
+ * failed job names. Pure. */
+function jobsPayload(body: unknown): JobEntry[] {
 	if (
 		typeof body !== "object" ||
 		body === null ||
@@ -408,15 +428,43 @@ function jobsPayload(
 		!Array.isArray(body.jobs)
 	)
 		throw new Error("unexpected jobs body");
+	if (!body.jobs.every(isJobEntry)) throw new Error("unexpected jobs entry");
 	return body.jobs;
+}
+
+/** One jobs-payload entry after validation: the fields the failed-name decision reads. */
+interface JobEntry {
+	name: string;
+	conclusion: string | null;
+}
+
+/** The validated shape of one runs-payload entry: a numeric id, a string status,
+ * a string-or-null conclusion, and the name and link the follow-up reads. */
+function isRunEntry(r: unknown): r is WorkflowRun {
+	if (typeof r !== "object" || r === null) return false;
+	if (!("id" in r) || typeof r.id !== "number" || !Number.isFinite(r.id))
+		return false;
+	if (!("status" in r) || typeof r.status !== "string") return false;
+	if (!("conclusion" in r)) return false;
+	if (r.conclusion !== null && typeof r.conclusion !== "string") return false;
+	if (!("html_url" in r) || typeof r.html_url !== "string") return false;
+	if (!("name" in r) || typeof r.name !== "string") return false;
+	return true;
+}
+
+/** The validated shape of one jobs-payload entry. */
+function isJobEntry(j: unknown): j is JobEntry {
+	if (typeof j !== "object" || j === null) return false;
+	if (!("name" in j) || typeof j.name !== "string") return false;
+	if (!("conclusion" in j)) return false;
+	if (j.conclusion !== null && typeof j.conclusion !== "string") return false;
+	return true;
 }
 
 /** The failed job names of one run's jobs payload (untrusted JSON: one line per name).
  * OTTR-1573 send-back #23: a finished run's failed jobs end "failure" or "timed_out";
  * cancelled, skipped, neutral and unfinished jobs are not failures. Pure. */
-function failedJobNames(
-	jobs: { name?: string; conclusion?: string | null }[],
-): string[] {
+function failedJobNames(jobs: JobEntry[]): string[] {
 	return jobs
 		.filter((j) => j.conclusion === "failure" || j.conclusion === "timed_out")
 		.map((j) => oneLine(j.name ?? "", CI_BRANCH_JOB_NAME_MAX))
@@ -1272,7 +1320,20 @@ export function createSupervisor(
 	/** OTTR-1573: one warning line per project whose target branch's newest finished
 	 * ci.yml run is red; a red that persists across runs warns through hostFaults. */
 	ciBranchWarnings(): string[];
+	/** OTTR-1573 send-back #30: bumped on every branch-watch state change. */
+	ciBranchVersion(): number;
 } {
+	// OTTR-1573 send-back #26+#34: one GitHub client per watch pass — the project's
+	// own under a hosted auth (the project token), the board-global login otherwise.
+	const ghFor: (e: SupervisorEntry) => Promise<SupervisorOps["gh"]> =
+		ops.ghFor ??
+		(async (e) =>
+			hostedGitAuth() !== null ? await hostedGh(e.path, e.github) : ops.gh);
+	// OTTR-1573 send-back #30: bumped on every branch-watch state change, so the
+	// server's publish gate can rebuild the state frame for an idle client — the
+	// frame build otherwise skips when no store write landed, and a red result or
+	// its recovery never touches the store.
+	let ciBranchVersion = 0;
 	let running = false;
 	const cleanup = new Map<string, CleanupState>();
 	const ghFails = new Map<string, number>();
@@ -3355,7 +3416,7 @@ export function createSupervisor(
 		if (e.github === null || e.target === null) {
 			// OTTR-1573 send-back #28: nothing to watch any more — the stale finding
 			// and its throttle go, so a later target starts fresh.
-			ciBranchState.delete(e.name);
+			if (ciBranchState.delete(e.name)) ciBranchVersion++;
 			return;
 		}
 		const repo = ownerRepo(e.github);
@@ -3369,7 +3430,17 @@ export function createSupervisor(
 				? prev
 				: // OTTR-1573 send-back #29: a repo or branch change resets the watch,
 					// so the new target polls at once with no stale finding.
-					{ repo, branch, polledAt: 0, loggedCause: null, finding: null };
+					{
+						repo,
+						branch,
+						polledAt: 0,
+						loggedCause: null,
+						finding: null,
+					};
+		// The reset dropped the old target's finding: the frame must lose it even
+		// when the new target's first poll is green (send-back #30).
+		if (st !== prev && prev?.finding !== undefined && prev.finding !== null)
+			ciBranchVersion++;
 		if (ops.now() - st.polledAt < CI_BRANCH_POLL_MS) return;
 		st.polledAt = ops.now();
 		// One console line per changed cause while GitHub is unreachable; a project
@@ -3382,12 +3453,16 @@ export function createSupervisor(
 				`supervisor: project ${e.name}: the target-branch CI check failed (${oneLine(cause)}); the last CI warning stays`,
 			);
 		};
-		// OTTR-1573 send-back #19: the walk stops once a page holds a finished
-		// ci.yml run or ends short, five pages at most.
+		const gh = await ghFor(e);
+		// OTTR-1573 send-back #40: the walk ends at its decision — the red verdict
+		// and the persistence check read the newest two finished target-branch
+		// runs — or at a short page. It never stops at the first match: a red run
+		// last on its page keeps walking, so the run before it decides the
+		// persistence. The cap is a runaway guard only.
 		let finished: WorkflowRun[] = [];
 		try {
 			for (let page = 1; page <= CI_BRANCH_RUN_PAGE_CAP; page++) {
-				const res = await ops.gh([
+				const res = await gh([
 					"api",
 					`repos/${repo}/actions/runs?branch=${encodeURIComponent(branch)}&per_page=${CI_BRANCH_PAGE_SIZE}&page=${page}`,
 				]);
@@ -3397,7 +3472,10 @@ export function createSupervisor(
 				// poll instead of reading as "no runs".
 				const runs = runsPayload(JSON.parse(res.stdout));
 				finished.push(...runs);
-				if (runs.some(isTargetBranchRun) || runs.length < CI_BRANCH_PAGE_SIZE)
+				if (
+					finishedCiRuns(finished).length >= 2 ||
+					runs.length < CI_BRANCH_PAGE_SIZE
+				)
 					break;
 			}
 		} catch (err) {
@@ -3408,9 +3486,12 @@ export function createSupervisor(
 		const newest = finished[0];
 		if (newest === undefined || isGoodConclusion(newest.conclusion)) {
 			// Green, or no finished ci.yml run yet: the warning and the host-fault
-			// entry are both gone.
+			// entry are both gone. The version bumps only on a real clear — an
+			// already-quiet project must not reopen the publish gate every poll.
+			const cleared = st.finding !== null;
 			st.finding = null;
 			st.loggedCause = null;
+			if (cleared) ciBranchVersion++;
 			ciBranchState.set(e.name, st);
 			return;
 		}
@@ -3420,9 +3501,10 @@ export function createSupervisor(
 		const jobs: string[] = [];
 		try {
 			// OTTR-1573 send-back #22: one red run can hold more jobs than one page;
-			// the walk ends on the first short page, ten pages at most.
+			// the walk ends on the first short page — the definitive feed end — with
+			// the cap as a runaway guard only.
 			for (let page = 1; page <= CI_BRANCH_JOBS_PAGE_CAP; page++) {
-				const res = await ops.gh([
+				const res = await gh([
 					"api",
 					`repos/${repo}/actions/runs/${newest.id}/jobs?per_page=${CI_BRANCH_PAGE_SIZE}&page=${page}`,
 				]);
@@ -3435,34 +3517,46 @@ export function createSupervisor(
 				if (pageJobs.length < CI_BRANCH_PAGE_SIZE) break;
 			}
 		} catch (err) {
-			// OTTR-1573 send-back #21: the runs response already proved the failure,
-			// so the warning stays — without names — and the cause logs once, instead
-			// of the read going silent with the stale names.
-			st.finding = {
+			// OTTR-1573 send-back #21+#25: the runs response already proved the
+			// failure, so the warning stays, and the same run's already-known failed
+			// job names stay too — a failed jobs read must never erase them.
+			const kept = st.finding?.runId === newest.id ? st.finding.jobs : [];
+			const at = st.finding?.runId === newest.id ? st.finding.at : ops.now();
+			const next: CiBranchFinding = {
 				branch,
 				runId: newest.id,
 				url,
-				jobs: [],
+				jobs: kept,
 				persistent,
 				// The same run staying red keeps its first-seen time, like a host fault.
-				at: st.finding?.runId === newest.id ? st.finding.at : ops.now(),
-				text: ciBranchText(branch, [], url),
+				at,
+				text: ciBranchText(branch, kept, url),
 			};
+			if (JSON.stringify(next) !== JSON.stringify(st.finding))
+				ciBranchVersion++;
+			st.finding = next;
+			ciBranchState.set(e.name, st);
 			fail(errmsg(err));
 			return;
 		}
 		const shown = jobs.slice(0, CI_BRANCH_JOB_CAP);
 		if (jobs.length > CI_BRANCH_JOB_CAP) shown.push("…");
-		st.finding = {
+		const at = st.finding?.runId === newest.id ? st.finding.at : ops.now();
+		const next: CiBranchFinding = {
 			branch,
 			runId: newest.id,
 			url,
 			jobs: shown,
 			persistent,
 			// The same run staying red keeps its first-seen time, like a host fault.
-			at: st.finding?.runId === newest.id ? st.finding.at : ops.now(),
+			at,
 			text: ciBranchText(branch, shown, url),
 		};
+		// The version bumps only when the finding changed (send-back #30): a run
+		// that stays red with the same jobs rewrites the same state and must not
+		// reopen the publish gate every poll.
+		if (JSON.stringify(next) !== JSON.stringify(st.finding)) ciBranchVersion++;
+		st.finding = next;
 		st.loggedCause = null;
 		ciBranchState.set(e.name, st);
 	}
@@ -5146,7 +5240,8 @@ export function createSupervisor(
 				// OTTR-1573 send-back #27: a project gone from the board takes its CI
 				// watch state with it, so a later project of the same name starts fresh.
 				for (const name of ciBranchState.keys())
-					if (!projects.has(name)) ciBranchState.delete(name);
+					if (!projects.has(name) && ciBranchState.delete(name))
+						ciBranchVersion++;
 				// Periodic shared-pool maintenance, not project work an event kick should run.
 				if (opts?.manual === undefined) {
 					await workerSweepPass();
@@ -5190,6 +5285,12 @@ export function createSupervisor(
 				if (st.finding !== null && !st.finding.persistent)
 					out.push(st.finding.text);
 			return out;
+		},
+		/** OTTR-1573 send-back #30: bumped on every branch-watch state change, so the
+		 * server's publish gate rebuilds the state frame for an idle client when a
+		 * red lands or clears. */
+		ciBranchVersion(): number {
+			return ciBranchVersion;
 		},
 	};
 }

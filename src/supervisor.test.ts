@@ -1026,30 +1026,33 @@ describe("CI branch watch (OTTR-1573)", () => {
 		await store.close();
 	});
 
-	test("OTTR-1573 send-back #31+#32: the fixtures answer only the watch's own queries", () => {
-		const runs = [branchRun("failure", 901, "2026-01-02T10:05:00Z")];
-		const jobs = [branchJob("build", "failure")];
-		const api = branchApi(runs, jobs);
-		// The exact runs query of the watch reads the fixture.
-		expect(
-			api("repos/acme/widget/actions/runs?branch=main&per_page=100&page=1"),
-		).toEqual({ code: 0, stdout: runsJson(runs), stderr: "" });
-		// Another branch reads as no data, never as the fixture's runs.
-		expect(
-			api("repos/acme/widget/actions/runs?branch=release&per_page=100&page=1"),
-		).toEqual({ code: 0, stdout: "[]", stderr: "" });
-		// The planted run's jobs query reads the fixture's jobs.
-		expect(
-			api("repos/acme/widget/actions/runs/901/jobs?per_page=100&page=1"),
-		).toEqual({
-			code: 0,
-			stdout: JSON.stringify({ total_count: 1, jobs }),
-			stderr: "",
+	test("OTTR-1573 send-back #45: the watch's exact requests, asserted from a tick", async () => {
+		// The stub answers only acme/widget on main — any other repository or
+		// branch reads as no data, so a watch polling the wrong target cannot
+		// produce this warning. The assertions read the requests a real
+		// supervisor tick made, not the stub's answers.
+		const store = await ProjectStore.open(join(root, "ci-branch-urls"));
+		const ops = fakeOps({
+			apiResult: branchApi(
+				[branchRun("failure", 901, "2026-01-02T10:05:00Z")],
+				[branchJob("build", "failure")],
+			),
 		});
-		// Another run id is not answered as the fixture's run.
+		const projects = new Map([["proj", entry(store)]]);
+		await tick(projects, ops);
+		const sv = supervisorOf(ops);
+		expect(sv.ciBranchWarnings()).toEqual([
+			"CI on main is red: build - https://github.com/acme/widget/actions/runs/901",
+		]);
 		expect(
-			api("repos/acme/widget/actions/runs/902/jobs?per_page=100&page=1"),
-		).toEqual({ code: 0, stdout: "[]", stderr: "" });
+			ops.apiCalls
+				.filter((a) => a[1]!.includes("/actions/runs"))
+				.map((a) => a[1]),
+		).toEqual([
+			"repos/acme/widget/actions/runs?branch=main&per_page=100&page=1",
+			"repos/acme/widget/actions/runs/901/jobs?per_page=100&page=1",
+		]);
+		await store.close();
 	});
 
 	test("OTTR-1573 send-back #19: the runs walk reads page 2 and sorts the runs newest first", async () => {
@@ -1444,6 +1447,312 @@ describe("CI branch watch (OTTR-1573)", () => {
 			ops.apiCalls.filter((a) => a[1]!.includes("branch=release")),
 		).toHaveLength(1);
 		expect(sv.ciBranchWarnings()).toEqual([]);
+		await store.close();
+	});
+
+	// OTTR-1573 send-back #40: the walk never stops at the first matching page —
+	// the red run sits last on page 1 and the run before it on page 2, so the
+	// persistence decision needs the walk to continue. The pre-send-back walk
+	// broke at page 1 and showed a plain warning instead of the host fault.
+	test("a red run last on its page still reads the persistence page", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-page-end"));
+		const filler = (i: number) => ({
+			status: "in_progress",
+			conclusion: null,
+			name: "ci",
+			path: ".github/workflows/ci.yml",
+			html_url: `https://github.com/acme/widget/actions/runs/${i}`,
+			id: i,
+			created_at: "2026-01-02T10:00:00Z",
+			event: "push",
+		});
+		// Page 1: 99 unfinished runs, then the newest red as the page's last entry.
+		// Page 2: the older red. The decision needs both.
+		const pages: string[] = [
+			runsJson([
+				...Array.from({ length: 99 }, (_, i) => filler(2000 - i)),
+				branchRun("failure", 901, "2026-01-02T10:05:00Z"),
+			]),
+			runsJson([branchRun("failure", 900, "2026-01-02T09:00:00Z")]),
+		];
+		const calls: string[] = [];
+		const ops = fakeOps({
+			apiResult: (url) => {
+				const m = url.match(
+					/actions\/runs\?branch=main&per_page=100&page=(\d+)/,
+				);
+				if (m !== null) {
+					const page = Number(m[1]);
+					calls.push(url);
+					return { code: 0, stdout: pages[page - 1] ?? "[]", stderr: "" };
+				}
+				if (url.includes("/runs/901/jobs"))
+					return {
+						code: 0,
+						stdout: JSON.stringify({
+							total_count: 1,
+							jobs: [branchJob("build", "failure")],
+						}),
+						stderr: "",
+					};
+				return { code: 0, stdout: "[]", stderr: "" };
+			},
+		});
+		const projects = new Map([["proj", entry(store)]]);
+		await tick(projects, ops);
+		const sv = supervisorOf(ops);
+		// The walk read page 2: the red persists and warns through the host fault.
+		expect(calls.some((u) => u.endsWith("page=2"))).toBe(true);
+		expect(sv.ciBranchWarnings()).toEqual([]);
+		expect(sv.hostFaults().map((f) => f.key)).toEqual(["ci-branch:proj"]);
+		await store.close();
+	});
+
+	// OTTR-1573 send-back #22: a jobs walk that ends only at a short page — a
+	// matrix run whose failed jobs sit past the runaway-guard cap still names
+	// them. The pre-send-back cap stopped at ten pages, so the eleventh page's
+	// failure never reached the warning.
+	test("the jobs walk reads past the old page cap", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-jobs-pages"));
+		// Ten full pages of healthy jobs, then a short page with the failures —
+		// the definitive feed end. Every failure sits past the old page cap, so
+		// only a walk that reads page 11 can name them.
+		const jobsPages: unknown[][] = [
+			...Array.from({ length: 10 }, () =>
+				Array.from({ length: 100 }, (_, i) => branchJob(`ok-${i}`, "success")),
+			),
+			[
+				branchJob("late-failed", "failure"),
+				branchJob("timeout-job", "timed_out"),
+			],
+		];
+		const ops = fakeOps({
+			apiResult: (url) => {
+				const runs = url.match(
+					/actions\/runs\?branch=main&per_page=100&page=(\d+)/,
+				);
+				if (runs !== null)
+					return {
+						code: 0,
+						stdout: runsJson([
+							branchRun("failure", 901, "2026-01-02T10:05:00Z"),
+						]),
+						stderr: "",
+					};
+				const jobs = url.match(
+					/actions\/runs\/901\/jobs\?per_page=100&page=(\d+)/,
+				);
+				if (jobs !== null) {
+					const page = Number(jobs[1]) - 1;
+					return {
+						code: 0,
+						stdout: JSON.stringify({
+							total_count: jobsPages.flat().length,
+							jobs: jobsPages[page] ?? [],
+						}),
+						stderr: "",
+					};
+				}
+				return { code: 0, stdout: "[]", stderr: "" };
+			},
+		});
+		const projects = new Map([["proj", entry(store)]]);
+		await tick(projects, ops);
+		const sv = supervisorOf(ops);
+		const warning = sv.ciBranchWarnings()[0] ?? "";
+		expect(warning).toContain("late-failed");
+		expect(warning).toContain("timeout-job");
+		await store.close();
+	});
+
+	// OTTR-1573 send-back #25: a failed jobs read on the same red run keeps the
+	// already-known failed job names — it must never erase them into a names-less
+	// warning (the read failure is not evidence the jobs went green).
+	test("a failed jobs read keeps the known names", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-jobs-err"));
+		const ops = fakeOps({
+			apiResult: branchApi(
+				[
+					branchRun("failure", 901, "2026-01-02T10:05:00Z"),
+					branchRun("success", 900, "2026-01-02T09:00:00Z"),
+				],
+				[branchJob("build", "failure")],
+			),
+		});
+		const projects = new Map([["proj", entry(store)]]);
+		await tick(projects, ops);
+		const sv = supervisorOf(ops);
+		expect(sv.ciBranchWarnings()).toEqual([
+			"CI on main is red: build - https://github.com/acme/widget/actions/runs/901",
+		]);
+		// Same red run; the jobs request now fails.
+		ops.apiResult = (url) => {
+			if (url.includes("/actions/runs?branch=main"))
+				return {
+					code: 0,
+					stdout: runsJson([branchRun("failure", 901, "2026-01-02T10:05:00Z")]),
+					stderr: "",
+				};
+			return { code: 1, stdout: "", stderr: "rate limited" };
+		};
+		ops.time += 10 * 60 * 1000 + 1;
+		await tick(projects, ops);
+		expect(sv.ciBranchWarnings()).toEqual([
+			"CI on main is red: build - https://github.com/acme/widget/actions/runs/901",
+		]);
+		await store.close();
+	});
+
+	// OTTR-1573 send-back #41: a runs payload whose entries carry none of the
+	// fields the decision reads fails the poll — the last finding stays instead
+	// of reading as green. The pre-send-back parser accepted the empty objects
+	// and cleared the warning.
+	test("runs entries without decision fields keep the last finding", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-runs-shape"));
+		const ops = fakeOps({
+			apiResult: branchApi(
+				[
+					branchRun("failure", 901, "2026-01-02T10:05:00Z"),
+					branchRun("success", 900, "2026-01-02T09:00:00Z"),
+				],
+				[branchJob("build", "failure")],
+			),
+		});
+		const projects = new Map([["proj", entry(store)]]);
+		await tick(projects, ops);
+		const sv = supervisorOf(ops);
+		expect(sv.ciBranchWarnings()).toEqual([
+			"CI on main is red: build - https://github.com/acme/widget/actions/runs/901",
+		]);
+		ops.apiResult = () => ({
+			code: 0,
+			stdout: JSON.stringify({ workflow_runs: [{}, {}] }),
+			stderr: "",
+		});
+		ops.time += 10 * 60 * 1000 + 1;
+		await tick(projects, ops);
+		expect(sv.ciBranchWarnings()).toEqual([
+			"CI on main is red: build - https://github.com/acme/widget/actions/runs/901",
+		]);
+		await store.close();
+	});
+
+	// OTTR-1573 send-back #42: a jobs payload of bare objects fails the read and
+	// keeps the known names — it must not read as a valid result with no failures.
+	test("jobs entries without decision fields keep the known names", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-jobs-shape"));
+		const ops = fakeOps({
+			apiResult: branchApi(
+				[branchRun("failure", 901, "2026-01-02T10:05:00Z")],
+				[branchJob("build", "failure")],
+			),
+		});
+		const projects = new Map([["proj", entry(store)]]);
+		await tick(projects, ops);
+		const sv = supervisorOf(ops);
+		expect(sv.ciBranchWarnings()).toEqual([
+			"CI on main is red: build - https://github.com/acme/widget/actions/runs/901",
+		]);
+		ops.apiResult = (url) => {
+			if (url.includes("/actions/runs?branch=main"))
+				return {
+					code: 0,
+					stdout: runsJson([branchRun("failure", 901, "2026-01-02T10:05:00Z")]),
+					stderr: "",
+				};
+			return {
+				code: 0,
+				stdout: JSON.stringify({ total_count: 2, jobs: [{}, {}] }),
+				stderr: "",
+			};
+		};
+		ops.time += 10 * 60 * 1000 + 1;
+		await tick(projects, ops);
+		expect(sv.ciBranchWarnings()).toEqual([
+			"CI on main is red: build - https://github.com/acme/widget/actions/runs/901",
+		]);
+		await store.close();
+	});
+
+	// OTTR-1573 send-back #26+#34: the watch reads GitHub through the project's
+	// own client (ghFor) — the board-global gh must see none of the watch's calls.
+	// The pre-send-back watch used ops.gh for both requests.
+	test("the watch reads through the project-scoped gh client", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-ghfor"));
+		const seen: string[] = [];
+		const projectGh = async (args: string[]) => {
+			seen.push(args[1] ?? "");
+			if ((args[1] ?? "").includes("/actions/runs?branch=main"))
+				return {
+					code: 0,
+					stdout: runsJson([branchRun("failure", 901, "2026-01-02T10:05:00Z")]),
+					stderr: "",
+				};
+			return {
+				code: 0,
+				stdout: JSON.stringify({
+					total_count: 1,
+					jobs: [branchJob("build", "failure")],
+				}),
+				stderr: "",
+			};
+		};
+		const ops = fakeOps({
+			ghFor: async () => projectGh,
+		});
+		const projects = new Map([["proj", entry(store)]]);
+		await tick(projects, ops);
+		const sv = supervisorOf(ops);
+		expect(sv.ciBranchWarnings()).toEqual([
+			"CI on main is red: build - https://github.com/acme/widget/actions/runs/901",
+		]);
+		// Every watch request went through the project client.
+		expect(seen.some((u) => u.includes("/actions/runs?branch=main"))).toBe(
+			true,
+		);
+		// The board-global client saw none of them.
+		expect(ops.apiCalls.filter((a) => a[1]!.includes("/actions/runs"))).toEqual(
+			[],
+		);
+		await store.close();
+	});
+
+	// OTTR-1573 send-back #30: the watch's version bumps on a real state change
+	// only — red lands, green clears, the project goes away — and stays flat when
+	// a poll rewrites the same finding, so the server's publish gate can rebuild
+	// the frame for idle clients on exactly the changes that matter.
+	test("the CI watch version tracks real state changes", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-version"));
+		const ops = fakeOps({
+			apiResult: branchApi(
+				[
+					branchRun("failure", 901, "2026-01-02T10:05:00Z"),
+					branchRun("success", 900, "2026-01-02T09:00:00Z"),
+				],
+				[branchJob("build", "failure")],
+			),
+		});
+		const projects = new Map([["proj", entry(store)]]);
+		// Register the supervisor before the first tick, so the zero state is readable.
+		let sv = supervisors.get(ops);
+		if (!sv) {
+			sv = createSupervisor(projects, ops);
+			supervisors.set(ops, sv);
+		}
+		expect(sv.ciBranchVersion()).toBe(0);
+		await tick(projects, ops); // red lands
+		const afterRed = sv.ciBranchVersion();
+		expect(afterRed).toBeGreaterThan(0);
+		ops.time += 10 * 60 * 1000 + 1;
+		await tick(projects, ops); // same finding rewritten: no change
+		expect(sv.ciBranchVersion()).toBe(afterRed);
+		ops.apiResult = branchApi(
+			[branchRun("success", 902, "2026-01-02T11:00:00Z")],
+			[],
+		);
+		ops.time += 10 * 60 * 1000 + 1;
+		await tick(projects, ops); // green clears the warning
+		expect(sv.ciBranchVersion()).toBe(afterRed + 1);
 		await store.close();
 	});
 });
