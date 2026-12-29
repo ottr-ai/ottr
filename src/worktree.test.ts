@@ -11831,19 +11831,30 @@ describe("the half-done review checkout (OTTR-1664)", () => {
 	// file's content flip, so the test polls for it. No promise or event exposes the
 	// child's progress across processes, so fake timers cannot drive this wait —
 	// real clock, bounded.
-	const untilFlip = async (p: string, want: string) => {
+	/** Polls until p holds `want`. `enoentAt` replays git's unlink-then-rewrite
+	 * window for that one poll: capture the file, unlink it, read it (a real
+	 * ENOENT from readFileSync), write the bytes back. Poll 0 runs while the
+	 * checkout child is still starting, so the captured bytes are the file's
+	 * own and the replay cannot race the child's rewrite. */
+	const untilFlip = async (p: string, want: string, enoentAt?: number) => {
 		const deadline = Date.now() + 10_000;
-		for (;;) {
+		for (let poll = 0; ; poll++) {
 			// git rewrites a file by unlinking it first, so a poll can land inside
 			// that window and the read throws ENOENT instead of old or new bytes.
 			// f000.txt pre-exists and nothing in these tests removes it, so a miss
 			// is mid-rewrite — the same retry case as a not-yet-flipped read.
+			let kept: Buffer | undefined;
+			if (poll === enoentAt) {
+				kept = readFileSync(p);
+				rmSync(p, { force: true });
+			}
 			let cur = "";
 			try {
 				cur = readFileSync(p, "utf8");
 			} catch (err) {
 				if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
 			}
+			if (kept !== undefined) writeFileSync(p, kept);
 			if (cur === want) return;
 			if (Date.now() > deadline)
 				throw new Error(`the checkout never reached ${p}`);
@@ -11860,6 +11871,7 @@ describe("the half-done review checkout (OTTR-1664)", () => {
 		wt: string;
 		admin: string;
 		late: string;
+		enoentAt?: number;
 	}) => {
 		const indexBefore = readFileSync(join(o.admin, "index"));
 		const child = Bun.spawn(
@@ -11874,7 +11886,7 @@ describe("the half-done review checkout (OTTR-1664)", () => {
 			],
 			{ env: fixtureGitEnv(), stdout: "ignore", stderr: "pipe" },
 		);
-		await untilFlip(join(o.wt, "f000.txt"), lateContent(0));
+		await untilFlip(join(o.wt, "f000.txt"), lateContent(0), o.enoentAt);
 		child.kill("SIGKILL");
 		await child.exited;
 		// The fault state is on disk: the child died holding the entry's index.lock,
@@ -11913,6 +11925,24 @@ describe("the half-done review checkout (OTTR-1664)", () => {
 			// The repro's retry loop: once recovered, every later checkout passes.
 			const again = await checkoutWorktreeDetached(wt, late, anchor);
 			expect(again.code, again.stderr).toBe(0);
+		},
+		60_000,
+	);
+
+	posixTest(
+		"a poll inside the rewrite window does not fail the kill wait",
+		async () => {
+			const { wt, admin, late, anchor } = await wide();
+			// Poll 0 of the kill wait replays git's unlink-then-rewrite window:
+			// untilFlip's readFileSync really throws ENOENT (OTTR-1595's flake).
+			// An unguarded untilFlip fails this test at that poll; the guard
+			// rides it out and the kill scenario runs unchanged.
+			await killMidCheckout({ wt, admin, late, enoentAt: 0 });
+
+			const r = await checkoutWorktreeDetached(wt, late, anchor);
+			expect(r.code, r.stderr).toBe(0);
+			expect(await must(wt, "status", "--porcelain")).toBe("");
+			expect(readFileSync(join(wt, "f000.txt"), "utf8")).toBe(lateContent(0));
 		},
 		60_000,
 	);
