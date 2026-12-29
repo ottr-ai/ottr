@@ -1755,7 +1755,218 @@ describe("CI branch watch (OTTR-1573)", () => {
 		expect(sv.ciBranchVersion()).toBe(afterRed + 1);
 		await store.close();
 	});
+
+	// OTTR-1573 send-back #49: a run landing between two page requests moves the
+	// pages, so the same red run can arrive on both. The walk counts each run once
+	// by id: the red is the newest, the green one the previous — one failure, a
+	// notice, never a persistent host fault.
+	test("a run shifted across pages counts once (send-back #49)", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-dupe"));
+		const red = branchRun("failure", 901, "2026-01-02T10:05:00Z");
+		const green = branchRun("success", 900, "2026-01-02T09:00:00Z");
+		// Both pages are FULL, so the walk cannot stop early: only holding two
+		// DISTINCT finished target runs ends it — and the red arrives on both
+		// pages (a run landing mid-walk shifts the pages), so without the id
+		// dedupe the same red fills the second slot and reads as persistent.
+		const flood = Array.from({ length: 99 }, (_, i) => ({
+			...branchRun("success", 11_000 + i, "2026-01-03T00:00:00Z"),
+			path: ".github/workflows/release.yml",
+		}));
+		// Both of the first two pages hold PAGE_SIZE entries (100), so the walk
+		// cannot stop early; page three is short and never reached when the two
+		// distinct finished target runs end the walk at page two.
+		opsFakePaged([
+			[red, ...flood],
+			[green, red, ...flood.slice(0, 98)],
+			[green],
+		]);
+		const ops = pagedOps;
+		const projects = new Map([["proj", entry(store)]]);
+		await tick(projects, ops);
+		const sv = supervisorOf(ops);
+		expect(sv.ciBranchWarnings()).toEqual([
+			"CI on main is red - https://github.com/acme/widget/actions/runs/901",
+		]);
+		expect(sv.hostFaults()).toEqual([]);
+		await store.close();
+	});
+
+	// OTTR-1573 send-back #19/#40: a walk that hits its page cap on full pages
+	// holds an unknown tail. The watch keeps the established warning — it never
+	// clears on incomplete evidence, because a red run can hide behind the cap.
+	test("a cap-exhausted walk keeps the warning (send-back #19)", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-cap"));
+		// First poll: a red lands with complete evidence (short page).
+		opsFakePaged([[branchRun("failure", 901, "2026-01-02T10:05:00Z")]]);
+		const ops = pagedOps;
+		const projects = new Map([["proj", entry(store)]]);
+		await tick(projects, ops);
+		const sv = supervisorOf(ops);
+		expect(sv.ciBranchWarnings()).toHaveLength(1);
+		const versionAtRed = sv.ciBranchVersion();
+		// Second poll on the SAME supervisor: every page full of non-target runs
+		// (a foreign workflow's flood), cap exhausted, no finished target run in
+		// hand — incomplete evidence keeps the warning and moves no state.
+		ops.apiResult = floodApiResult();
+		ops.time += 10 * 60 * 1000 + 1;
+		await tick(projects, ops);
+		expect(supervisorOf(ops).ciBranchWarnings()).toHaveLength(1);
+		expect(supervisorOf(ops).ciBranchVersion()).toBe(versionAtRed);
+		await store.close();
+	});
+
+	// OTTR-1573 send-back #40's second half: incomplete evidence must not invent
+	// a first warning either — a red seen without the run behind it stays quiet
+	// until the walk completes.
+	test("a cap-exhausted walk invents no first warning (send-back #40)", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-cap-first"));
+		const red = branchRun("failure", 901, "2026-01-02T10:05:00Z");
+		const flood = Array.from({ length: 100 }, (_, i) => ({
+			...branchRun("success", 10_000 + i, "2026-01-03T00:00:00Z"),
+			path: ".github/workflows/release.yml",
+		}));
+		// Page one is FULL (the red plus 99 non-target runs), so the walk must go
+		// on; every later page is full too, so the cap exhausts with only the one
+		// finished target run in hand — incomplete evidence invents no warning.
+		opsFakePaged([
+			[red, ...flood.slice(1)],
+			...Array.from({ length: 9 }, () => flood),
+		]);
+		const ops = pagedOps;
+		const projects = new Map([["proj", entry(store)]]);
+		await tick(projects, ops);
+		expect(supervisorOf(ops).ciBranchWarnings()).toEqual([]);
+		await store.close();
+	});
+
+	// OTTR-1573 send-back #41: a runs entry without the fields the decision reads
+	// fails the poll — it must not silently drop out of the target filter (a
+	// missing path reads as "no finished runs" and clears a warning) or sort
+	// behind a real run (an unparsable created_at stamps 0).
+	test("an entry missing path, event or created_at fails the poll (send-back #41)", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-entry"));
+		opsFakePaged([[branchRun("failure", 901, "2026-01-02T10:05:00Z")]]);
+		const ops = pagedOps;
+		const projects = new Map([["proj", entry(store)]]);
+		await tick(projects, ops);
+		expect(supervisorOf(ops).ciBranchWarnings()).toHaveLength(1);
+		const callsAfterRed = branchCalls(ops).length;
+		// The next poll's newest entry has no path: the poll fails, the warning stays.
+		const noPath = branchRun("success", 902, "2026-01-02T11:00:00Z");
+		delete (noPath as { path?: string }).path;
+		ops.apiResult = opsFakePaged([[noPath]]).apiResult;
+		ops.time += 10 * 60 * 1000 + 1;
+		await tick(projects, ops);
+		expect(branchCalls(ops).length).toBeGreaterThan(callsAfterRed); // the poll ran
+		expect(supervisorOf(ops).ciBranchWarnings()).toHaveLength(1);
+		// And an unparsable created_at fails the poll the same way.
+		const badStamp = branchRun("success", 903, "not-a-date");
+		ops.apiResult = opsFakePaged([[badStamp]]).apiResult;
+		ops.time += 10 * 60 * 1000 + 1;
+		await tick(projects, ops);
+		expect(supervisorOf(ops).ciBranchWarnings()).toHaveLength(1);
+		await store.close();
+	});
+
+	// OTTR-1573 send-back #22: a jobs walk that hits its cap on a full page is
+	// INCOMPLETE — the names the board already knew for this run merge with the
+	// fresh ones instead of being replaced by the partial page.
+	test("an incomplete jobs walk keeps the known names (send-back #22)", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-jobs-cap"));
+		const red = branchRun("failure", 901, "2026-01-02T10:05:00Z");
+		const green = branchRun("success", 900, "2026-01-02T09:00:00Z");
+		// First poll: a complete short jobs page puts one failed name on the board.
+		const ops = opsFakePagedJobs([[red, green]], (page) =>
+			page === 1 ? [branchJob("old-fail", "failure")] : [],
+		);
+		const projects = new Map([["proj", entry(store)]]);
+		await tick(projects, ops);
+		const sv = supervisorOf(ops);
+		expect(sv.ciBranchWarnings()[0]).toContain("old-fail");
+		// Second poll on the same run, same supervisor: the jobs walk exhausts
+		// its cap on full pages (the re-run added jobs), so the tail is unknown —
+		// the earlier name must survive, and the fresh one joins it.
+		ops.apiResult = opsFakePagedJobs([[red, green]], (page) =>
+			page === 1
+				? [
+						branchJob("new-fail", "failure"),
+						...Array.from({ length: 99 }, (_, i) =>
+							branchJob(`ok-1-${i}`, "success"),
+						),
+					]
+				: Array.from({ length: 100 }, (_, i) =>
+						branchJob(`ok-${page}-${i}`, "success"),
+					),
+		).apiResult;
+		ops.time += 10 * 60 * 1000 + 1;
+		await tick(projects, ops);
+		const warning = supervisorOf(ops).ciBranchWarnings()[0] ?? "";
+		expect(warning).toContain("new-fail");
+		expect(warning).toContain("old-fail");
+		await store.close();
+	});
 });
+
+/** A per-page runs fixture: page N of the target query answers pages[N-1]; a page
+ * past the array answers empty, ending the walk. Each call resets pagedOps. */
+let pagedOps: FakeOps;
+function opsFakePaged(pages: unknown[][]): FakeOps {
+	pagedOps = fakeOps({
+		apiResult: (url) => {
+			const m = url.match(
+				/^repos\/acme\/widget\/actions\/runs\?branch=main&per_page=100&page=(\d+)$/,
+			);
+			if (m === null) return { code: 0, stdout: "[]", stderr: "" };
+			const page = Number(m[1]);
+			return {
+				code: 0,
+				stdout: runsJson(pages[page - 1] ?? []),
+				stderr: "",
+			};
+		},
+	});
+	return pagedOps;
+}
+
+/** Ten full pages of a foreign workflow's runs (send-back #19's flood): the
+ * walk exhausts its cap holding no finished target run. */
+function floodApiResult(): NonNullable<FakeOps["apiResult"]> {
+	const flood = Array.from({ length: 100 }, (_, i) => ({
+		...branchRun("success", 10_000 + i, "2026-01-03T00:00:00Z"),
+		path: ".github/workflows/release.yml",
+	}));
+	return (url: string) => {
+		const m = url.match(
+			/^repos\/acme\/widget\/actions\/runs\?branch=main&per_page=100&page=(\d+)$/,
+		);
+		if (m === null) return { code: 0, stdout: "[]", stderr: "" };
+		return { code: 0, stdout: runsJson(flood), stderr: "" };
+	};
+}
+
+/** A jobs fixture on top of opsFakePaged: page N of run 901's jobs walk answers
+ * jobs(page); page past the array answers empty (a complete short page). */
+function opsFakePagedJobs(
+	pages: unknown[][],
+	jobs: (page: number) => { name: string; conclusion: string | null }[],
+): FakeOps {
+	const base = opsFakePaged(pages);
+	const prior = base.apiResult as NonNullable<FakeOps["apiResult"]>;
+	return fakeOps({
+		apiResult: (url) => {
+			const m = url.match(
+				/^repos\/acme\/widget\/actions\/runs\/901\/jobs\?per_page=100&page=(\d+)$/,
+			);
+			if (m !== null)
+				return {
+					code: 0,
+					stdout: JSON.stringify({ jobs: jobs(Number(m[1])) }),
+					stderr: "",
+				};
+			return prior(url);
+		},
+	});
+}
 
 // ---- failedCheckNames -------------------------------------------------------
 

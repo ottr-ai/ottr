@@ -340,12 +340,18 @@ interface WorkflowRun {
 	id: number;
 	/** GitHub's re-run counter; absent in older payloads. Untrusted JSON — read it through runAttempt. */
 	run_attempt?: number;
-	/** The workflow file path; the target-branch watch filters ci.yml runs with it. */
-	path?: string;
-	/** The run's creation stamp; the target-branch watch sorts newest first with it. */
-	created_at?: string;
-	/** The event that started the run; the branch watch keeps push runs only. */
-	event?: string;
+	/** The workflow file path; the target-branch watch filters ci.yml runs with it.
+	 * Required by isRunEntry since send-back #41: an absent path must fail the
+	 * poll, not read as a non-target run. */
+	path: string;
+	/** The run's creation stamp; the target-branch watch sorts newest first with it.
+	 * Required by isRunEntry since send-back #41: an unparsable stamp must fail the
+	 * poll, not sort the run behind a real one. */
+	created_at: string;
+	/** The event that started the run; the branch watch keeps push runs only.
+	 * Required by isRunEntry since send-back #41: an absent event must fail the
+	 * poll, not read as a non-push run and clear a warning. */
+	event: string;
 }
 
 /** The run's re-run counter for the answered-CI key: 1 when GitHub omits run_attempt or
@@ -439,7 +445,11 @@ interface JobEntry {
 }
 
 /** The validated shape of one runs-payload entry: a numeric id, a string status,
- * a string-or-null conclusion, and the name and link the follow-up reads. */
+ * a string-or-null conclusion, the name and link the follow-up reads, and —
+ * OTTR-1573 send-back #41 — the workflow path, the event and a parseable
+ * created_at. An entry without them must fail the poll, not silently drop out of
+ * the target filter (a missing path reads as "no finished runs" and clears a
+ * warning) or sort behind a real run (a missing timestamp stamps 0). */
 function isRunEntry(r: unknown): r is WorkflowRun {
 	if (typeof r !== "object" || r === null) return false;
 	if (!("id" in r) || typeof r.id !== "number" || !Number.isFinite(r.id))
@@ -449,6 +459,14 @@ function isRunEntry(r: unknown): r is WorkflowRun {
 	if (r.conclusion !== null && typeof r.conclusion !== "string") return false;
 	if (!("html_url" in r) || typeof r.html_url !== "string") return false;
 	if (!("name" in r) || typeof r.name !== "string") return false;
+	if (!("path" in r) || typeof r.path !== "string") return false;
+	if (!("event" in r) || typeof r.event !== "string") return false;
+	if (
+		!("created_at" in r) ||
+		typeof r.created_at !== "string" ||
+		!Number.isFinite(Date.parse(r.created_at))
+	)
+		return false;
 	return true;
 }
 
@@ -3459,7 +3477,16 @@ export function createSupervisor(
 		// runs — or at a short page. It never stops at the first match: a red run
 		// last on its page keeps walking, so the run before it decides the
 		// persistence. The cap is a runaway guard only.
-		let finished: WorkflowRun[] = [];
+		// OTTR-1573 send-back #49: a run landing between two page requests moves the
+		// pages, so the same run can arrive on both — every run enters once, by id.
+		const seen = new Set<number>();
+		const finished: WorkflowRun[] = [];
+		// OTTR-1573 send-back #19/#40: the walk is COMPLETE when it holds the two
+		// distinct finished target runs the decision reads, or when a short page ends
+		// the feed. A cap exhausted on full pages holds an unknown tail: the watch
+		// then keeps its previous state — it never clears a warning (a red run could
+		// hide behind the cap) and never invents persistence for a first red.
+		let walkComplete = false;
 		try {
 			for (let page = 1; page <= CI_BRANCH_RUN_PAGE_CAP; page++) {
 				const res = await gh([
@@ -3471,18 +3498,29 @@ export function createSupervisor(
 				// OTTR-1573 send-back #24: a body without the runs list fails the
 				// poll instead of reading as "no runs".
 				const runs = runsPayload(JSON.parse(res.stdout));
-				finished.push(...runs);
-				if (
-					finishedCiRuns(finished).length >= 2 ||
-					runs.length < CI_BRANCH_PAGE_SIZE
-				)
+				for (const run of finishedCiRuns(runs)) {
+					if (seen.has(run.id)) continue;
+					seen.add(run.id);
+					finished.push(run);
+				}
+				if (finished.length >= 2 || runs.length < CI_BRANCH_PAGE_SIZE) {
+					walkComplete = true;
 					break;
+				}
 			}
 		} catch (err) {
 			fail(errmsg(err));
 			return;
 		}
-		finished = finishedCiRuns(finished);
+		if (!walkComplete) {
+			// Incomplete evidence: keep the last finding (or stay quiet on a first
+			// poll) and wait for the next poll, like a failed read does.
+			ciBranchState.set(e.name, st);
+			return;
+		}
+		// A run landing mid-walk shifts pages, so the accumulated order is not
+		// trusted: the newest-first decision sorts by the validated created_at.
+		finished.sort((a, b) => runStamp(b) - runStamp(a));
 		const newest = finished[0];
 		if (newest === undefined || isGoodConclusion(newest.conclusion)) {
 			// Green, or no finished ci.yml run yet: the warning and the host-fault
@@ -3498,11 +3536,16 @@ export function createSupervisor(
 		const persistent =
 			finished[1] !== undefined && !isGoodConclusion(finished[1].conclusion);
 		const url = oneLine(newest.html_url);
-		const jobs: string[] = [];
+		let jobs: string[] = [];
 		try {
 			// OTTR-1573 send-back #22: one red run can hold more jobs than one page;
 			// the walk ends on the first short page — the definitive feed end — with
 			// the cap as a runaway guard only.
+			// OTTR-1573 send-back #22: a full final page at the cap leaves the job
+			// feed's tail unknown, so the read is INCOMPLETE — the known names merge
+			// with the previous finding's names for the same run instead of
+			// replacing them. A short page ends the feed: the read is complete.
+			let jobsComplete = false;
 			for (let page = 1; page <= CI_BRANCH_JOBS_PAGE_CAP; page++) {
 				const res = await gh([
 					"api",
@@ -3514,7 +3557,14 @@ export function createSupervisor(
 				// read instead of reading as "no failed jobs".
 				const pageJobs = jobsPayload(JSON.parse(res.stdout));
 				jobs.push(...failedJobNames(pageJobs));
-				if (pageJobs.length < CI_BRANCH_PAGE_SIZE) break;
+				if (pageJobs.length < CI_BRANCH_PAGE_SIZE) {
+					jobsComplete = true;
+					break;
+				}
+			}
+			if (!jobsComplete) {
+				const prior = st.finding?.runId === newest.id ? st.finding.jobs : [];
+				jobs = [...new Set([...prior, ...jobs])];
 			}
 		} catch (err) {
 			// OTTR-1573 send-back #21+#25: the runs response already proved the
