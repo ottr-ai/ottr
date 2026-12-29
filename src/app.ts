@@ -16731,7 +16731,14 @@ export async function createApp(deps: AppDeps) {
 				{ error: "gate_slot needs this run's own credential (OTTR_RUN_TOKEN)" },
 				403,
 			);
-		return json(await gateSlotOps.global.gateSlotView());
+		// OTTR-1552: the payload adds the full holder list and the suite-slot
+		// capacity beside the pinned two-field view.
+		const [view, holders, suiteSlots] = await Promise.all([
+			gateSlotOps.global.gateSlotView(),
+			gateSlotOps.global.gateSlotHolderRows(),
+			gateSlotOps.global.gateSlotSuiteSlots(),
+		]);
+		return json({ ...view, holders, suiteSlots });
 	}
 
 	async function handlePOSTGateSlotRelease(
@@ -16771,7 +16778,39 @@ export async function createApp(deps: AppDeps) {
 	}
 
 	async function handleGETGateSlot(): Promise<Response> {
-		return json(await deps.gstore.gateSlotView());
+		// OTTR-1552: the payload adds the full holder list and the suite-slot
+		// capacity beside the pinned two-field view.
+		const [view, holders, suiteSlots] = await Promise.all([
+			deps.gstore.gateSlotView(),
+			deps.gstore.gateSlotHolderRows(),
+			deps.gstore.gateSlotSuiteSlots(),
+		]);
+		return json({ ...view, holders, suiteSlots });
+	}
+
+	/** OTTR-1552: the settings body's suite-slot capacity; null when it is not
+	 * an integer from 1 to 8. */
+	function gateSlotSuiteSlotsOf(body: Record<string, unknown>): number | null {
+		const n = body.suiteSlots;
+		return typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 8
+			? n
+			: null;
+	}
+
+	async function handleGETGateSlotSettings(): Promise<Response> {
+		return json({ suiteSlots: await deps.gstore.gateSlotSuiteSlots() });
+	}
+
+	async function handlePOSTGateSlotSettings(
+		req: BunRequest<"/api/gate-slot/settings">,
+	): Promise<Response> {
+		const r = await readJson(req);
+		if ("error" in r) return r.error;
+		const n = gateSlotSuiteSlotsOf(r.body);
+		if (n === null)
+			return json({ error: "suiteSlots must be an integer from 1 to 8" }, 400);
+		await deps.gstore.gateSlotSetSuiteSlots(n);
+		return json({ suiteSlots: n });
 	}
 
 	async function resolveFollowUpOf(
@@ -19100,6 +19139,12 @@ export async function createApp(deps: AppDeps) {
 		},
 		"/api/gate-slot": {
 			GET: async (req) => await api(req, async () => await handleGETGateSlot()),
+		},
+		"/api/gate-slot/settings": {
+			GET: async (req) =>
+				await api(req, async () => await handleGETGateSlotSettings()),
+			POST: async (req) =>
+				await api(req, async () => await handlePOSTGateSlotSettings(req)),
 		},
 		"/api/projects/:project/tasks/:id": {
 			GET: async (req) =>

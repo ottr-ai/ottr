@@ -1090,20 +1090,28 @@ async function gateSlotAcquire(
 	}
 }
 
-// The status answer: one line for the holder and one per queued entry.
+// The status answer: one line per holder, the capacity when the payload
+// carries it, and one line per queued entry (OTTR-1552).
 function gateSlotStatusText(body: Record<string, unknown>): string {
 	const holder = body.holder;
 	const queue = Array.isArray(body.queue) ? body.queue : [];
 	const lines: string[] = [];
-	if (typeof holder !== "object" || holder === null) {
+	const holders = Array.isArray(body.holders)
+		? (body.holders as GateSlotHolder[])
+		: typeof holder === "object" && holder !== null
+			? [holder as GateSlotHolder]
+			: [];
+	if (holders.length === 0) {
 		lines.push("gate slot: idle (no holder)");
 	} else {
 		// The server's own wire shape; only its presence is checked here.
-		const h = holder as GateSlotHolder;
-		lines.push(
-			`gate slot: held by ${h.project}/${h.task} (turn ${h.turn}, ${h.class}, since ${new Date(h.acquiredAt).toISOString()})`,
-		);
+		for (const h of holders)
+			lines.push(
+				`gate slot: held by ${h.project}/${h.task} (turn ${h.turn}, ${h.class}, since ${new Date(h.acquiredAt).toISOString()})`,
+			);
 	}
+	if (typeof body.suiteSlots === "number")
+		lines.push(`gate slot capacity: ${body.suiteSlots} suite slot(s)`);
 	if (queue.length === 0) lines.push("queue: empty");
 	queue.forEach((row, i) => {
 		// The server's own wire shape, one pinned row per queued card.

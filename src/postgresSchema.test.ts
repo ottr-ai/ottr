@@ -491,8 +491,18 @@ describe("PostgreSQL migration surface", () => {
 					statement.startsWith("CREATE TABLE project_registry"),
 				),
 		).toBe(true);
-		// Both steps recorded their versions; a re-run runs no step statement.
-		expect([...db.applied].sort((a, b) => a - b)).toEqual([1, 2]);
+		// Step 3 (the multi-holder rebuild) runs after the fresh tables: it
+		// carries the pre-rebuild holder rows into the per-holder shape.
+		const rebuild = db.executed.indexOf(
+			"CREATE TABLE gate_slots_v2 (id text NOT NULL, holder_project text NOT NULL, holder_task text NOT NULL, holder_turn bigint NOT NULL, holder_class text NOT NULL, acquired_at bigint, updated_at bigint NOT NULL, PRIMARY KEY (holder_project, holder_task, holder_turn))",
+		);
+		expect(rebuild).toBeGreaterThan(slots);
+		expect(db.executed).toContain("DROP TABLE gate_slots");
+		expect(db.executed).toContain(
+			"ALTER TABLE gate_slots_v2 RENAME TO gate_slots",
+		);
+		// Every step recorded its version; a re-run runs no step statement.
+		expect([...db.applied].sort((a, b) => a - b)).toEqual([1, 2, 3]);
 		db.executed.length = 0;
 		await applyPostgresMigrations(db.asDatabase(), globalMigrations);
 		// Only the migrations-table re-ensure runs; no step statement repeats.

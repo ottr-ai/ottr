@@ -3,8 +3,9 @@
 // release interleaves (docs/specs/full-suite-slot.md, "Identity, liveness, and
 // sweeps": the service layer owns liveness, outside every store transaction).
 
+import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as fc from "fast-check";
@@ -84,6 +85,9 @@ const brokenGlobal = (): GateSlotGlobalStore => {
 	};
 	return {
 		gateSlotView: boom,
+		gateSlotHolderRows: boom,
+		gateSlotSuiteSlots: boom,
+		gateSlotSetSuiteSlots: boom,
 		gateSlotAcquire: boom,
 		gateSlotQueueStamp: boom,
 		gateSlotRelease: boom,
@@ -1783,4 +1787,525 @@ describe("liveGateWaitRow", () => {
 		expect(call({ holder, queue: [] })).toBeNull();
 		expect(call(null)).toBeNull();
 	});
+});
+
+describe("suite slot capacity (OTTR-1552)", () => {
+	// Acceptance tests of docs/specs/full-suite-slot.md "Second suite slot
+	// setting". They use only the pre-1552 APIs (kv set, acquire answers,
+	// exact-identity releases), so the capacity assertions run red against the
+	// one-holder store and green once the setting works.
+
+	const threeTasks = async (p: ProjectStore, tag: string) => {
+		const cards: { id: string }[] = [];
+		const turns: { id: number }[] = [];
+		for (const name of [`${tag} a`, `${tag} b`, `${tag} c`]) {
+			const card = await p.createTask(name);
+			cards.push(card);
+			turns.push(await p.startTurn(card.id, "work", `${card.id} turn`, null));
+		}
+		return { cards, turns };
+	};
+
+	test("three overlapping suite acquires with two slots grant exactly two", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-cap-${seq}`);
+		const { cards, turns } = await threeTasks(p, "cap");
+		await g.set("gate.suiteSlots", 2);
+		const ops = opsFor(g, { proj: p });
+		const results = await Promise.all([
+			acquireGateSlot(
+				ops,
+				{
+					project: "proj",
+					task: cards[0]!.id,
+					turn: turns[0]!.id,
+					class: "suite",
+				},
+				0,
+			),
+			acquireGateSlot(
+				ops,
+				{
+					project: "proj",
+					task: cards[1]!.id,
+					turn: turns[1]!.id,
+					class: "suite",
+				},
+				0,
+			),
+			acquireGateSlot(
+				ops,
+				{
+					project: "proj",
+					task: cards[2]!.id,
+					turn: turns[2]!.id,
+					class: "suite",
+				},
+				0,
+			),
+		]);
+		expect(results.filter((r) => r.status === "granted")).toHaveLength(2);
+		expect(results.filter((r) => r.status === "queued")).toHaveLength(1);
+	}, 30_000);
+
+	test("a suite and a mutation run never hold the gate together, in each order", async () => {
+		// Order 1: the suite arrives first.
+		{
+			const g = await openGlobal();
+			const p = await openProject(`p-mix1-${seq}`);
+			const a = await p.createTask("mix suite");
+			const b = await p.createTask("mix mutation");
+			const aTurn = await p.startTurn(a.id, "work", "a turn", null);
+			const bTurn = await p.startTurn(b.id, "work", "b turn", null);
+			await g.set("gate.suiteSlots", 2);
+			expect(
+				await g.gateSlotAcquire({
+					project: "proj",
+					task: a.id,
+					turn: aTurn.id,
+					class: "suite",
+					now: 1_000,
+				}),
+			).toEqual({ status: "granted" });
+			expect(
+				await g.gateSlotAcquire({
+					project: "proj",
+					task: b.id,
+					turn: bTurn.id,
+					class: "mutation",
+					now: 2_000,
+				}),
+			).toMatchObject({ status: "queued" });
+			// The suite gate freed; the waiting mutation takes the whole gate.
+			expect(await g.gateSlotRelease("proj", a.id, aTurn.id, 3_000)).toEqual({
+				freed: true,
+			});
+			expect(
+				await g.gateSlotAcquire({
+					project: "proj",
+					task: b.id,
+					turn: bTurn.id,
+					class: "mutation",
+					now: 4_000,
+				}),
+			).toEqual({ status: "granted" });
+			// While the mutation holds, a suite never grants, whatever the capacity.
+			expect(
+				await g.gateSlotAcquire({
+					project: "proj",
+					task: a.id,
+					turn: aTurn.id,
+					class: "suite",
+					now: 5_000,
+				}),
+			).toMatchObject({ status: "queued" });
+		}
+		// Order 2: the mutation arrives first.
+		{
+			const g = await openGlobal();
+			const p = await openProject(`p-mix2-${seq}`);
+			const a = await p.createTask("mix suite");
+			const b = await p.createTask("mix mutation");
+			const aTurn = await p.startTurn(a.id, "work", "a turn", null);
+			const bTurn = await p.startTurn(b.id, "work", "b turn", null);
+			await g.set("gate.suiteSlots", 2);
+			expect(
+				await g.gateSlotAcquire({
+					project: "proj",
+					task: b.id,
+					turn: bTurn.id,
+					class: "mutation",
+					now: 1_000,
+				}),
+			).toEqual({ status: "granted" });
+			expect(
+				await g.gateSlotAcquire({
+					project: "proj",
+					task: a.id,
+					turn: aTurn.id,
+					class: "suite",
+					now: 2_000,
+				}),
+			).toMatchObject({ status: "queued" });
+			expect(await g.gateSlotRelease("proj", b.id, bTurn.id, 3_000)).toEqual({
+				freed: true,
+			});
+			expect(
+				await g.gateSlotAcquire({
+					project: "proj",
+					task: a.id,
+					turn: aTurn.id,
+					class: "suite",
+					now: 4_000,
+				}),
+			).toEqual({ status: "granted" });
+		}
+	}, 30_000);
+
+	test("a release of one holder never frees another holder's slot", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-two-${seq}`);
+		const { cards, turns } = await threeTasks(p, "two");
+		await g.set("gate.suiteSlots", 2);
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: cards[0]!.id,
+				turn: turns[0]!.id,
+				class: "suite",
+				now: 1_000,
+			}),
+		).toEqual({ status: "granted" });
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: cards[1]!.id,
+				turn: turns[1]!.id,
+				class: "suite",
+				now: 2_000,
+			}),
+		).toEqual({ status: "granted" });
+		expect(
+			await g.gateSlotRelease("proj", cards[0]!.id, turns[0]!.id, 3_000),
+		).toEqual({ freed: true });
+		// The second holder still holds: its own exact release still frees, and
+		// a third suite fits the free capacity again.
+		expect(
+			await g.gateSlotRelease("proj", cards[1]!.id, turns[1]!.id, 4_000),
+		).toEqual({ freed: true });
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: cards[2]!.id,
+				turn: turns[2]!.id,
+				class: "suite",
+				now: 5_000,
+			}),
+		).toEqual({ status: "granted" });
+	}, 30_000);
+
+	test("a cancel release of one holder never frees another holder's slot", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-cancel-${seq}`);
+		const { cards, turns } = await threeTasks(p, "cancel");
+		await g.set("gate.suiteSlots", 2);
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: cards[0]!.id,
+				turn: turns[0]!.id,
+				class: "suite",
+				now: 1_000,
+			}),
+		).toEqual({ status: "granted" });
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: cards[1]!.id,
+				turn: turns[1]!.id,
+				class: "suite",
+				now: 2_000,
+			}),
+		).toEqual({ status: "granted" });
+		expect(
+			await g.gateSlotReleaseHolderOfTask("proj", cards[0]!.id, 3_000),
+		).toEqual({ freed: true });
+		// The other holder keeps its slot through the cancel release.
+		expect(
+			await g.gateSlotRelease("proj", cards[1]!.id, turns[1]!.id, 4_000),
+		).toEqual({ freed: true });
+	}, 30_000);
+
+	test("an expired claim never frees a holder", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-claim-${seq}`);
+		const { cards, turns } = await threeTasks(p, "claim");
+		await g.set("gate.suiteSlots", 2);
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: cards[0]!.id,
+				turn: turns[0]!.id,
+				class: "suite",
+				now: 1_000,
+			}),
+		).toEqual({ status: "granted" });
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: cards[1]!.id,
+				turn: turns[1]!.id,
+				class: "suite",
+				now: 2_000,
+			}),
+		).toEqual({ status: "granted" });
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: cards[2]!.id,
+			turn: turns[2]!.id,
+			class: "suite",
+			now: 3_000,
+		});
+		expect(await g.gateSlotClaimHead("proj", cards[2]!.id, 3_500)).toEqual({
+			claimed: true,
+		});
+		expect(await g.gateSlotClaimExpire(10_000, 1_000)).toEqual([
+			`proj/${cards[2]!.id}`,
+		]);
+		// Both holders keep their slots through the claim expiry.
+		expect(
+			await g.gateSlotRelease("proj", cards[0]!.id, turns[0]!.id, 11_000),
+		).toEqual({ freed: true });
+		expect(
+			await g.gateSlotRelease("proj", cards[1]!.id, turns[1]!.id, 12_000),
+		).toEqual({ freed: true });
+	}, 30_000);
+
+	test("the unset setting keeps today's single-holder behavior", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-default-${seq}`);
+		const { cards, turns } = await threeTasks(p, "default");
+		const ops = opsFor(g, { proj: p });
+		const results = await Promise.all([
+			acquireGateSlot(
+				ops,
+				{
+					project: "proj",
+					task: cards[0]!.id,
+					turn: turns[0]!.id,
+					class: "suite",
+				},
+				0,
+			),
+			acquireGateSlot(
+				ops,
+				{
+					project: "proj",
+					task: cards[1]!.id,
+					turn: turns[1]!.id,
+					class: "suite",
+				},
+				0,
+			),
+			acquireGateSlot(
+				ops,
+				{
+					project: "proj",
+					task: cards[2]!.id,
+					turn: turns[2]!.id,
+					class: "suite",
+				},
+				0,
+			),
+		]);
+		expect(results.filter((r) => r.status === "granted")).toHaveLength(1);
+		expect(results.filter((r) => r.status === "queued")).toHaveLength(2);
+	}, 30_000);
+
+	test("the view keeps its two fields while the rows list carries every holder", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-shape-${seq}`);
+		const { cards, turns } = await threeTasks(p, "shape");
+		await g.gateSlotSetSuiteSlots(2);
+		expect(await g.gateSlotSuiteSlots()).toBe(2);
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: cards[0]!.id,
+			turn: turns[0]!.id,
+			class: "suite",
+			now: 1_000,
+		});
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: cards[1]!.id,
+			turn: turns[1]!.id,
+			class: "suite",
+			now: 2_000,
+		});
+		const view = await g.gateSlotView();
+		expect(Object.keys(view).sort()).toEqual(["holder", "queue"]);
+		const rows = await g.gateSlotHolderRows();
+		expect(rows).toHaveLength(2);
+		expect(rows[0]).toMatchObject({ task: cards[0]!.id, class: "suite" });
+		expect(view.holder).toMatchObject({ task: cards[0]!.id });
+	}, 30_000);
+
+	test("a class switch replaces the holder's own row", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-switch-${seq}`);
+		const a = await p.createTask("switch a");
+		const aTurn = await p.startTurn(a.id, "work", "a turn", null);
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: a.id,
+			turn: aTurn.id,
+			class: "suite",
+			now: 1_000,
+		});
+		// The sole holder switches class: the gate empties, so the mutation grants.
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: a.id,
+				turn: aTurn.id,
+				class: "mutation",
+				now: 2_000,
+			}),
+		).toEqual({ status: "granted" });
+		const rows = await g.gateSlotHolderRows();
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({ task: a.id, class: "mutation" });
+		// The exact-identity release still frees the replaced row.
+		expect(await g.gateSlotRelease("proj", a.id, aTurn.id, 3_000)).toEqual({
+			freed: true,
+		});
+	}, 30_000);
+
+	test("the queue pass hands a fitting head and never passes a mutation", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-advance-${seq}`);
+		const { cards, turns } = await threeTasks(p, "advance");
+		const d = await p.createTask("advance d");
+		const dTurn = await p.startTurn(d.id, "work", "d turn", null);
+		await g.gateSlotSetSuiteSlots(2);
+		// a holds a suite gate; b (suite), c (mutation), d (suite) queue behind it.
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: cards[0]!.id,
+			turn: turns[0]!.id,
+			class: "suite",
+			now: 1_000,
+		});
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: cards[1]!.id,
+			turn: turns[1]!.id,
+			class: "suite",
+			now: 2_000,
+		});
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: cards[2]!.id,
+			turn: turns[2]!.id,
+			class: "mutation",
+			now: 3_000,
+		});
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: d.id,
+			turn: dTurn.id,
+			class: "suite",
+			now: 4_000,
+		});
+		const log: string[] = [];
+		// One hand per call: the suite head b fits the free unit.
+		await advanceGateSlotQueue(opsFor(g, { proj: p }, log));
+		expect(log.join("\n")).toContain(`handed to proj/${cards[1]!.id}`);
+		expect(log.join("\n")).not.toContain(`handed to proj/${cards[2]!.id}`);
+		// The handed card's own acquire takes its suite unit (the scheduler's
+		// next step in production).
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: cards[1]!.id,
+			turn: turns[1]!.id,
+			class: "suite",
+			now: 5_000,
+		});
+		// Both suite units are busy: nothing hands.
+		log.length = 0;
+		await advanceGateSlotQueue(opsFor(g, { proj: p }, log));
+		expect(log.join("\n")).not.toContain("handed to");
+		// The mutation head never passes a holder.
+		await g.gateSlotRelease("proj", cards[0]!.id, turns[0]!.id, 6_000);
+		log.length = 0;
+		await advanceGateSlotQueue(opsFor(g, { proj: p }, log));
+		expect(log.join("\n")).not.toContain("handed to");
+		// With the gate fully free, the mutation head takes the whole gate.
+		await g.gateSlotRelease("proj", cards[1]!.id, turns[1]!.id, 7_000);
+		log.length = 0;
+		await advanceGateSlotQueue(opsFor(g, { proj: p }, log));
+		expect(log.join("\n")).toContain(`handed to proj/${cards[2]!.id}`);
+		expect(log.join("\n")).not.toContain(`handed to proj/${d.id}`);
+	}, 30_000);
+
+	test("the hold stamp counts every holder in the position", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-stamp2-${seq}`);
+		const { cards, turns } = await threeTasks(p, "stamp");
+		await g.gateSlotSetSuiteSlots(2);
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: cards[0]!.id,
+			turn: turns[0]!.id,
+			class: "suite",
+			now: 1_000,
+		});
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: cards[1]!.id,
+			turn: turns[1]!.id,
+			class: "suite",
+			now: 2_000,
+		});
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: cards[2]!.id,
+			turn: turns[2]!.id,
+			class: "suite",
+			now: 3_000,
+		});
+		await stampGateSlotHolds(opsFor(g, { proj: p }));
+		const held = await p.getTask(cards[2]!.id);
+		expect(held?.needsReason).toBe(
+			"waiting for the host gate slot (position 3)",
+		);
+	}, 30_000);
+
+	test("a pre-1552 database rebuilds with its holder and queue carried", async () => {
+		const dir = join(root, `legacy-${seq++}`);
+		mkdirSync(join(dir, ".tasks"), { recursive: true });
+		const dbPath = join(dir, ".tasks", "tracker.db");
+		const raw = new Database(dbPath);
+		raw.exec("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+		raw.exec(
+			"CREATE TABLE gate_slots (id TEXT PRIMARY KEY, holder_project TEXT, holder_task TEXT, holder_turn INTEGER, holder_class TEXT, acquired_at INTEGER, updated_at INTEGER NOT NULL)",
+		);
+		raw.exec(
+			"CREATE TABLE gate_slot_queue (slot_id TEXT NOT NULL, project TEXT NOT NULL, task_id TEXT NOT NULL, turn INTEGER NOT NULL, class TEXT NOT NULL, mode TEXT NOT NULL, requested_at INTEGER NOT NULL, claimed_at INTEGER, PRIMARY KEY (slot_id, project, task_id))",
+		);
+		raw.run("INSERT INTO gate_slots VALUES (?, ?, ?, ?, ?, ?, ?)", [
+			"host",
+			"proj",
+			"OTTR-1",
+			7,
+			"suite",
+			1_000,
+			1_000,
+		]);
+		raw.run("INSERT INTO gate_slot_queue VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
+			"host",
+			"proj",
+			"OTTR-2",
+			8,
+			"suite",
+			"queue",
+			500,
+			null,
+		]);
+		raw.close();
+		const g = await GlobalStore.open(dir);
+		opened.push(g);
+		const rows = await g.gateSlotHolderRows();
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({
+			project: "proj",
+			task: "OTTR-1",
+			turn: 7,
+			class: "suite",
+		});
+		const view = await g.gateSlotView();
+		expect(view.holder).toMatchObject({ task: "OTTR-1" });
+		expect(view.queue).toHaveLength(1);
+		expect(view.queue[0]).toMatchObject({ task: "OTTR-2", mode: "queue" });
+	}, 30_000);
 });

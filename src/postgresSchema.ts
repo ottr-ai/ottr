@@ -111,6 +111,22 @@ export const globalMigrations: readonly PostgresMigration[] = [
 			"CREATE TABLE gate_slot_queue (slot_id text NOT NULL, project text NOT NULL, task_id text NOT NULL, turn bigint NOT NULL, class text NOT NULL, mode text NOT NULL, requested_at bigint NOT NULL, claimed_at bigint, PRIMARY KEY (slot_id, project, task_id))",
 		);
 	},
+	// OTTR-1552 the gate slot holds one row PER holder (docs/specs/full-suite-slot.md
+	// "Second suite slot setting"): the pre-1552 table keyed its one row by id. The
+	// column set does not change, so the SQLite/PostgreSQL parity stays equal, and
+	// the family id column stays for the queue rows. The migration runner wraps
+	// every step (and its schema-version record) in one transaction, so a failed
+	// rebuild commits neither side.
+	async (db) => {
+		await db.exec(
+			"CREATE TABLE gate_slots_v2 (id text NOT NULL, holder_project text NOT NULL, holder_task text NOT NULL, holder_turn bigint NOT NULL, holder_class text NOT NULL, acquired_at bigint, updated_at bigint NOT NULL, PRIMARY KEY (holder_project, holder_task, holder_turn))",
+		);
+		await db.exec(
+			"INSERT INTO gate_slots_v2 (id, holder_project, holder_task, holder_turn, holder_class, acquired_at, updated_at) SELECT id, holder_project, holder_task, holder_turn, holder_class, acquired_at, updated_at FROM gate_slots WHERE holder_project IS NOT NULL AND holder_task IS NOT NULL AND holder_turn IS NOT NULL AND holder_class IS NOT NULL",
+		);
+		await db.exec("DROP TABLE gate_slots");
+		await db.exec("ALTER TABLE gate_slots_v2 RENAME TO gate_slots");
+	},
 ];
 
 export async function initializeGlobalSchema(

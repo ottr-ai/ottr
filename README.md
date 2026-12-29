@@ -132,10 +132,12 @@ operator's "Trust this tip" action lift the hold without a rewind. See the
 [main guard specification](docs/specs/work-turn-main-guard.md).
 
 Heavy gates serialize on one per-host gate slot. A turn takes the slot with the `gate_slot`
-tool before a full test suite or a mutation run and releases it after. While another gate
-holds the slot, the tool reports the queue position; when a turn's wait budget is spent, the
-card joins the board queue for the slot and restarts by itself when the slot frees — it never
-parks for the operator over host load. See the [gate slot specification](docs/specs/full-suite-slot.md).
+tool before a full test suite or a mutation run and releases it after. A mutation run always
+takes the whole gate; full-suite runs share the gate up to the suite-slot setting (default 1,
+so one suite at a time; `POST /api/gate-slot/settings` sets it). While another gate holds the
+slot, the tool reports the queue position; when a turn's wait budget is spent, the card joins
+the board queue for the slot and restarts by itself when the slot frees — it never parks for
+the operator over host load. See the [gate slot specification](docs/specs/full-suite-slot.md).
 
 A card that must read another project's committed files calls the `read_project_tree` tool.
 The board archives that project at `main` or at a commit, and the tool extracts the files

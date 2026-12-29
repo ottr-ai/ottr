@@ -142,6 +142,10 @@ export type GateSlotQueueRow = {
  * once per report run: it tells a live gate-slot wait from a stalled log. */
 export type GateSlotView = {
 	holder: GateSlotHolder | null;
+	/** Every holder row of the multi-holder gate slot; absent in payloads from
+	 * a board before the second-suite-slot change (docs/specs/full-suite-slot.md,
+	 * "Second suite slot setting"). */
+	holders?: GateSlotHolder[];
 	queue: GateSlotQueueRow[];
 };
 
@@ -315,11 +319,15 @@ function runningVerdict(c: Card, f: Facts): Verdict {
 			note: a === null ? "no log yet" : `log ${a}s old`,
 		};
 	const idleNote = `log idle ${Math.round(a / 60)} min`;
-	const h = f.gate?.holder ?? null;
-	if (h !== null && h.project === c.project && h.task === c.id)
+	// The holders list; a payload from before the second-suite-slot change
+	// (docs/specs/full-suite-slot.md) degrades to its single holder field.
+	const holders =
+		f.gate?.holders ?? (f.gate?.holder != null ? [f.gate.holder] : []);
+	const own = holders.find((h) => h.project === c.project && h.task === c.id);
+	if (own !== undefined)
 		return {
 			verdict: "stuck",
-			note: `${idleNote}; the card holds the gate slot (turn ${h.turn}, class ${h.class})`,
+			note: `${idleNote}; the card holds the gate slot (turn ${own.turn}, class ${own.class})`,
 		};
 	const row = f.gate?.queue.find(
 		(r) => r.mode === "poll" && r.project === c.project && r.task === c.id,
@@ -328,9 +336,13 @@ function runningVerdict(c: Card, f: Facts): Verdict {
 	if (row === undefined || waitedMs === null)
 		return { verdict: "stuck", note: idleNote };
 	const holderPart =
-		h === null
+		holders.length === 0
 			? "slot free"
-			: `held by ${h.project}/${h.task} turn ${h.turn} (class ${h.class})`;
+			: `held by ${holders
+					.map(
+						(h) => `${h.project}/${h.task} turn ${h.turn} (class ${h.class})`,
+					)
+					.join(", ")}`;
 	return {
 		verdict: "waits",
 		note: `gate slot wait (class ${row.class}): ${holderPart}; waited ${Math.round(waitedMs / 60_000)}m of ${GATE_BUDGET_MS / 60_000}m budget`,

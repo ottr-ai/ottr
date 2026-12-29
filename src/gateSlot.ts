@@ -166,6 +166,12 @@ export interface GateSlotDead {
  * service layer owns liveness and the queue advance, outside the transactions. */
 export interface GateSlotGlobalStore {
 	gateSlotView(): Promise<GateSlotView>;
+	/** Every active holder row, oldest first (OTTR-1552: one row per holder). */
+	gateSlotHolderRows(): Promise<GateSlotHolder[]>;
+	/** The suite-slot capacity setting (kv `gate.suiteSlots`, default 1). */
+	gateSlotSuiteSlots(): Promise<number>;
+	/** Stores the suite-slot capacity setting (clamped like the read path). */
+	gateSlotSetSuiteSlots(n: number): Promise<void>;
 	gateSlotAcquire(g: GateSlotRequest): Promise<GateSlotAcquireResult>;
 	gateSlotQueueStamp(g: GateSlotRequest): Promise<void>;
 	gateSlotRelease(
@@ -340,13 +346,16 @@ async function deadEntries(
  */
 export async function sweepGateSlot(ops: GateSlotOps): Promise<void> {
 	try {
-		const view = await ops.global.gateSlotView();
+		const [view, holderRows] = await Promise.all([
+			ops.global.gateSlotView(),
+			ops.global.gateSlotHolderRows(),
+		]);
 		const entries: GateSlotDead[] = [];
-		if (view.holder !== null)
+		for (const h of holderRows)
 			entries.push({
-				project: view.holder.project,
-				task: view.holder.task,
-				turn: view.holder.turn,
+				project: h.project,
+				task: h.task,
+				turn: h.turn,
 				mode: "holder",
 			});
 		for (const row of view.queue)
@@ -368,19 +377,31 @@ export async function sweepGateSlot(ops: GateSlotOps): Promise<void> {
 }
 
 /**
- * Advances the queue by one card per freed slot: reads the slot, skips while a
- * holder exists, sweeps dead rows, and takes the head row after liveness
- * filtering. A queue-mode unclaimed head is claimed (a global compare-and-set)
- * and, while the card still waits as queued and uncancelled, its gate-slot
- * hold clears (the four hold fields; needsReason stays) and the scheduler kick
- * starts it. A head whose card left the queued state has its row swept. A live
- * poll head does nothing here: its own next acquire grants. Never throws.
+ * Advances the queue by one card per freed slot: reads the slot, the holder
+ * rows and the suite capacity, skips while the head's class cannot start (a
+ * mutation holder owns the whole gate; no free suite unit beside suites), and
+ * takes the head row after liveness filtering. A queue-mode unclaimed head is
+ * claimed (a global compare-and-set) and, while the card still waits as queued
+ * and uncancelled, its gate-slot hold clears (the four hold fields;
+ * needsReason stays) and the scheduler kick starts it. A head whose card left
+ * the queued state has its row swept. A live poll head does nothing here: its
+ * own next acquire grants, and the store's acquire re-checks the eligibility,
+ * so the advance never over-hands. Never throws.
  */
 export async function advanceGateSlotQueue(ops: GateSlotOps): Promise<void> {
 	const now = ops.now ?? Date.now;
 	try {
-		const view = await ops.global.gateSlotView();
-		if (view.holder !== null) return;
+		const [view, holders, capacity] = await Promise.all([
+			ops.global.gateSlotView(),
+			ops.global.gateSlotHolderRows(),
+			ops.global.gateSlotSuiteSlots(),
+		]);
+		// A mutation holder owns the whole gate: nobody starts beside it. A
+		// suite head fits a free suite unit; the store's acquire re-checks both
+		// at grant time, so a stale fit cannot double-grant.
+		if (holders.some((h) => h.class === "mutation")) return;
+		const suiteActive = holders.filter((h) => h.class === "suite").length;
+		if (suiteActive >= capacity) return;
 		const rows = view.queue.map(
 			(row): GateSlotDead => ({
 				project: row.project,
@@ -399,6 +420,9 @@ export async function advanceGateSlotQueue(ops: GateSlotOps): Promise<void> {
 			headRow.claimedAt !== null
 		)
 			return;
+		// Nothing passes an ungranted mutation row: a mutation head starts only
+		// into a fully free gate (the store's grant rule keeps the same line).
+		if (headRow.class === "mutation" && holders.length > 0) return;
 		const claimed = await ops.global.gateSlotClaimHead(
 			headRow.project,
 			headRow.task,
@@ -481,17 +505,15 @@ export async function releaseGateSlotForTask(
 	const now = ops.now ?? Date.now;
 	try {
 		await sweepGateSlot(ops);
-		const { holder } = await ops.global.gateSlotView();
+		const holderRows = await ops.global.gateSlotHolderRows();
 		const out = await ops.global.gateSlotRelease(project, task, turn, now());
 		if (!out.freed) return { freed: false };
-		// The freed holder is the view's holder when its identity matches; its
-		// run time feeds the drain estimate (OTTR-1494).
-		if (
-			holder !== null &&
-			holder.project === project &&
-			holder.task === task &&
-			holder.turn === turn
-		)
+		// The freed holder is the row whose identity matches; its run time feeds
+		// the drain estimate (OTTR-1494).
+		const holder = holderRows.find(
+			(h) => h.project === project && h.task === task && h.turn === turn,
+		);
+		if (holder !== undefined)
 			recordGateDuration(ops.global, holder.class, now() - holder.acquiredAt);
 		await advanceGateSlotQueue(ops);
 		ops.log?.(`gate-slot released by ${project}/${task}`);
@@ -538,10 +560,11 @@ export async function stampGateSlotHolds(ops: GateSlotOps): Promise<void> {
 	try {
 		const view = await ops.global.gateSlotView();
 		const holdUntil = now() + HOLD_TTL_MS;
-		// The store's acquire numbering (globalStore.ts gateSlotAcquire): the holder
-		// counts as place 1, so a row's position is its rank among the rows plus
-		// one while a holder keeps the slot.
-		const heldOffset = view.holder === null ? 0 : 1;
+		// The store's acquire numbering (globalStore.ts gateSlotAcquire): every
+		// holder counts as a place, so a row's position is its rank among the
+		// rows plus the holder count (OTTR-1552: one row per holder).
+		const holderRows = await ops.global.gateSlotHolderRows();
+		const heldOffset = holderRows.length;
 		let rank = 0;
 		for (const row of view.queue) {
 			rank++;

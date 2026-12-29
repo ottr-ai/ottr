@@ -19,8 +19,9 @@ import type {
 } from "./store.ts";
 import { StoreQueue } from "./storeQueue.ts";
 
-/** The gate slot lives in one single row of gate_slots (OTTR-1387,
- * docs/specs/full-suite-slot.md); its waiters share that slot id. */
+/** The gate slot lives in rows of gate_slots, one row per holder since
+ * OTTR-1552 (docs/specs/full-suite-slot.md "Second suite slot setting"); its
+ * waiters share the family id. */
 const GATE_SLOT_ID = "host";
 
 /** The gate slot tables in the fresh global DDL. Timestamps are INTEGER epoch ms,
@@ -32,13 +33,14 @@ const GATE_SLOT_TABLES: readonly (readonly [string, string])[] = [
 	[
 		"gate_slots",
 		`CREATE TABLE IF NOT EXISTS gate_slots (
-			id TEXT PRIMARY KEY,
-			holder_project TEXT,
-			holder_task TEXT,
-			holder_turn INTEGER,
-			holder_class TEXT,
+			id TEXT NOT NULL,
+			holder_project TEXT NOT NULL,
+			holder_task TEXT NOT NULL,
+			holder_turn INTEGER NOT NULL,
+			holder_class TEXT NOT NULL,
 			acquired_at INTEGER,
-			updated_at INTEGER NOT NULL
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (holder_project, holder_task, holder_turn)
 		)`,
 	],
 	[
@@ -60,10 +62,8 @@ const GATE_SLOT_TABLES: readonly (readonly [string, string])[] = [
 const HOLDER_UPSERT_SQL = `INSERT INTO gate_slots
 	(id, holder_project, holder_task, holder_turn, holder_class, acquired_at, updated_at)
 	VALUES (?, ?, ?, ?, ?, ?, ?)
-	ON CONFLICT(id) DO UPDATE SET
-		holder_project = excluded.holder_project,
-		holder_task = excluded.holder_task,
-		holder_turn = excluded.holder_turn,
+	ON CONFLICT(holder_project, holder_task, holder_turn) DO UPDATE SET
+		id = excluded.id,
 		holder_class = excluded.holder_class,
 		acquired_at = excluded.acquired_at,
 		updated_at = excluded.updated_at`;
@@ -164,6 +164,56 @@ export class GlobalStore {
 					.get(table);
 				if (existing === null) await db.exec(ddl);
 			}
+			// OTTR-1552 convergence: a pre-1552 database keeps the one-row shape
+			// (PRIMARY KEY id). Rebuild it into the multi-holder shape in one
+			// transaction — create the new table, carry the live holder rows over
+			// by explicit columns, verify the row count, swap (the
+			// constraint-rebuild pattern). The column set does not change.
+			const shape = await db
+				.query<{ sql: string }, [string]>(
+					"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+				)
+				.get("gate_slots");
+			if (
+				shape !== null &&
+				shape.sql.includes("id TEXT PRIMARY KEY") &&
+				!shape.sql.includes("PRIMARY KEY (holder_project")
+			) {
+				await db.exec("BEGIN IMMEDIATE");
+				try {
+					await db.exec(`CREATE TABLE gate_slots_v2 (
+						id TEXT NOT NULL,
+						holder_project TEXT NOT NULL,
+						holder_task TEXT NOT NULL,
+						holder_turn INTEGER NOT NULL,
+						holder_class TEXT NOT NULL,
+						acquired_at INTEGER,
+						updated_at INTEGER NOT NULL,
+						PRIMARY KEY (holder_project, holder_task, holder_turn)
+					)`);
+					const carried = await db.run(
+						`INSERT INTO gate_slots_v2
+							(id, holder_project, holder_task, holder_turn, holder_class, acquired_at, updated_at)
+						SELECT id, holder_project, holder_task, holder_turn, holder_class, acquired_at, updated_at
+						FROM gate_slots
+						WHERE holder_project IS NOT NULL AND holder_task IS NOT NULL
+							AND holder_turn IS NOT NULL AND holder_class IS NOT NULL`,
+					);
+					const kept = await db
+						.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM gate_slots_v2")
+						.get();
+					if (kept === null || kept.n !== carried.changes)
+						throw new Error(
+							`gate_slots rebuild lost rows: carried ${carried.changes}, kept ${kept === null ? "none" : kept.n}`,
+						);
+					await db.exec("DROP TABLE gate_slots");
+					await db.exec("ALTER TABLE gate_slots_v2 RENAME TO gate_slots");
+					await db.exec("COMMIT");
+				} catch (error) {
+					await db.exec("ROLLBACK");
+					throw error;
+				}
+			}
 			return new GlobalStore(db);
 		} catch (error) {
 			await closeLocked(db);
@@ -210,14 +260,51 @@ export class GlobalStore {
 		});
 	}
 
-	/** The holder row of the one gate slot, or null when the slot is free. */
-	private async gateSlotHolder(): Promise<GateSlotHolder | null> {
-		const row = await this.db
+	/** Every active holder row, oldest first (OTTR-1552: one row per holder).
+	 * Empty when the gate is free. Part of the gate-slot store surface
+	 * (GateSlotGlobalStore), so the service layer and the routes read it too. */
+	async gateSlotHolderRows(): Promise<GateSlotHolder[]> {
+		const rows = await this.db
 			.query<GateSlotHolderRow, [string]>(
-				"SELECT holder_project, holder_task, holder_turn, holder_class, acquired_at FROM gate_slots WHERE id = ?",
+				"SELECT holder_project, holder_task, holder_turn, holder_class, acquired_at FROM gate_slots WHERE id = ? ORDER BY acquired_at, holder_turn",
 			)
-			.get(GATE_SLOT_ID);
-		return row === null ? null : toGateSlotHolder(row);
+			.all(GATE_SLOT_ID);
+		return rows.map(toGateSlotHolder);
+	}
+
+	/** The suite-slot capacity (OTTR-1552): the kv key `gate.suiteSlots`.
+	 * Unset, corrupt, or below 1 reads as 1 — exactly the pre-1552 behavior.
+	 * Values above 8 clamp to 8: the measurement supported 2, and a huge count
+	 * would recreate the pre-slot host overload. */
+	private async gateSlotCapacity(): Promise<number> {
+		const row = await this.db
+			.query<{ value: string }, [string]>("SELECT value FROM kv WHERE key = ?")
+			.get("gate.suiteSlots");
+		if (row === null) return 1;
+		try {
+			const parsed: unknown = JSON.parse(row.value);
+			const n = typeof parsed === "number" ? parsed : NaN;
+			if (!Number.isInteger(n) || n < 1) return 1;
+			return Math.min(n, 8);
+		} catch {
+			return 1;
+		}
+	}
+
+	/** The suite-slot capacity setting (see gateSlotCapacity). One queued read;
+	 * the acquire re-checks the capacity inside its own transaction. */
+	async gateSlotSuiteSlots(): Promise<number> {
+		return this.queue.run(async () => await this.gateSlotCapacity());
+	}
+
+	/** Stores the suite-slot capacity setting. The stored value clamps like the
+	 * read path, so a junk write can never widen the gate. */
+	async gateSlotSetSuiteSlots(n: number): Promise<void> {
+		const value =
+			typeof n === "number" && Number.isInteger(n) && n >= 1
+				? Math.min(n, 8)
+				: 1;
+		await this.set("gate.suiteSlots", value);
 	}
 
 	/** Upserts one waiter row, keeping the oldest requestedAt (the restarted
@@ -252,13 +339,15 @@ export class GlobalStore {
 		);
 	}
 
-	/** The gate slot state for logs and the card drawer (OTTR-1387): the single
-	 * holder row, plus every waiter in first-requested order (ties break by task).
-	 * One transaction over the global database only (no cross-store awaits — see
-	 * gateSlotRelease). */
+	/** The gate slot state for logs and the card drawer (OTTR-1387): the oldest
+	 * holder row (OTTR-1552 keeps the one-field shape for its pinned readers;
+	 * the full list rides gateSlotHolderRows), plus every waiter in
+	 * first-requested order (ties break by task). One transaction over the
+	 * global database only (no cross-store awaits — see gateSlotRelease). */
 	async gateSlotView(): Promise<GateSlotView> {
 		return this.queue.run(async () => {
-			const holder = await this.gateSlotHolder();
+			const holders = await this.gateSlotHolderRows();
+			const holder = holders[0] ?? null;
 			const queue = (
 				await this.db
 					.query<GateSlotQueueDbRow, [string]>(
@@ -291,14 +380,36 @@ export class GlobalStore {
 		now: number;
 	}): Promise<{ status: "granted" } | { status: "queued"; position: number }> {
 		return this.transaction(async () => {
-			const holder = await this.gateSlotHolder();
-			if (
-				holder !== null &&
-				holder.project === g.project &&
-				holder.task === g.task &&
-				holder.turn === g.turn
-			)
+			let holders = await this.gateSlotHolderRows();
+			const ownIndex = holders.findIndex(
+				(h) =>
+					h.project === g.project && h.task === g.task && h.turn === g.turn,
+			);
+			const own = ownIndex === -1 ? undefined : holders[ownIndex];
+			// The holder's own (project, task, turn) re-acquires idempotently —
+			// turn ids are per-project autoincrements, so the turn number alone
+			// never identifies the holder across projects.
+			if (own !== undefined && own.class === g.class)
 				return { status: "granted" };
+			if (own !== undefined) {
+				// A class switch replaces the turn's own row (the pre-1552 upsert
+				// overwrote it): one turn never holds two classes at once.
+				await this.db.run(
+					"DELETE FROM gate_slots WHERE id = ? AND holder_project = ? AND holder_task = ? AND holder_turn = ? AND holder_class <> ?",
+					[GATE_SLOT_ID, g.project, g.task, g.turn, g.class],
+				);
+				holders = holders.filter((_, i) => i !== ownIndex);
+			}
+			const capacity = await this.gateSlotCapacity();
+			const mutationActive = holders.some((h) => h.class === "mutation");
+			const suiteActive = holders.filter((h) => h.class === "suite").length;
+			// OTTR-1552 eligibility: a mutation grants only into a fully free
+			// gate (a mutation run never shares it), a suite grants into a free
+			// suite unit beside suites and never beside a mutation.
+			const eligible =
+				g.class === "mutation"
+					? holders.length === 0
+					: !mutationActive && suiteActive < capacity;
 			const head = await this.db
 				.query<
 					Pick<GateSlotQueueDbRow, "project" | "task_id" | "turn">,
@@ -313,7 +424,12 @@ export class GlobalStore {
 			// before this guard a free slot plus own head granted to the dead
 			// turn and destroyed the reservation with it.
 			const staleHead = ownHead && head !== null && head.turn > g.turn;
-			if (holder === null && (head === null || (ownHead && !staleHead))) {
+			// A free gate grants when no waiter waits or the requester's own row
+			// is the current head, any mode, claimed or not (a claim only marks
+			// the scheduler's hand-off; it never gates the grant, so an expired
+			// claim cannot stall the head). Nothing passes an ungranted
+			// mutation row: a suite whose head row belongs to another card waits.
+			if (eligible && (head === null || (ownHead && !staleHead))) {
 				await this.db.run(
 					"DELETE FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ?",
 					[GATE_SLOT_ID, g.project, g.task],
@@ -330,22 +446,23 @@ export class GlobalStore {
 				return { status: "granted" };
 			}
 			await this.upsertGateSlotWaiter({ ...g, mode: "poll" });
-			const own = await this.db
+			const ownRow = await this.db
 				.query<{ requested_at: number }, [string, string, string]>(
 					"SELECT requested_at FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ?",
 				)
 				.get(GATE_SLOT_ID, g.project, g.task);
 			// The upsert keeps the oldest requestedAt; the fallback is unreachable
 			// inside this transaction but keeps the ranking defined.
-			const requestedAt = own === null ? g.now : own.requested_at;
+			const requestedAt = ownRow === null ? g.now : ownRow.requested_at;
 			const ahead = await this.db
 				.query<{ n: number }, [string, number, number, string]>(
 					"SELECT COUNT(*) AS n FROM gate_slot_queue WHERE slot_id = ? AND (requested_at < ? OR (requested_at = ? AND task_id < ?))",
 				)
 				.get(GATE_SLOT_ID, requestedAt, requestedAt, g.task);
+			// The position counts every holder as places, then the queue's rank.
 			return {
 				status: "queued",
-				position: Number(ahead?.n ?? 0) + (holder === null ? 1 : 2),
+				position: Number(ahead?.n ?? 0) + holders.length + 1,
 			};
 		});
 	}
@@ -384,16 +501,13 @@ export class GlobalStore {
 	): Promise<{ freed: boolean }> {
 		void now; // Pinned signature: the delete needs no clock.
 		return this.transaction(async () => {
-			const holder = await this.gateSlotHolder();
-			if (
-				holder === null ||
-				holder.project !== project ||
-				holder.task !== task ||
-				holder.turn !== turn
-			)
-				return { freed: false };
-			await this.db.run("DELETE FROM gate_slots WHERE id = ?", [GATE_SLOT_ID]);
-			return { freed: true };
+			// The exact (project, task, turn) delete frees only this holder's row;
+			// another holder's slot never moves (OTTR-1552).
+			const res = await this.db.run(
+				"DELETE FROM gate_slots WHERE id = ? AND holder_project = ? AND holder_task = ? AND holder_turn = ?",
+				[GATE_SLOT_ID, project, task, turn],
+			);
+			return { freed: res.changes > 0 };
 		});
 	}
 
@@ -408,11 +522,13 @@ export class GlobalStore {
 	): Promise<{ freed: boolean }> {
 		void now; // Pinned signature: the delete needs no clock.
 		return this.transaction(async () => {
-			const holder = await this.gateSlotHolder();
-			if (holder === null || holder.project !== project || holder.task !== task)
-				return { freed: false };
-			await this.db.run("DELETE FROM gate_slots WHERE id = ?", [GATE_SLOT_ID]);
-			return { freed: true };
+			// The cancel release frees every holder row of the task, any turn —
+			// and only that task's rows (OTTR-1552).
+			const res = await this.db.run(
+				"DELETE FROM gate_slots WHERE id = ? AND holder_project = ? AND holder_task = ?",
+				[GATE_SLOT_ID, project, task],
+			);
+			return { freed: res.changes > 0 };
 		});
 	}
 
@@ -460,24 +576,18 @@ export class GlobalStore {
 		}[],
 	): Promise<{ droppedRows: number; freedHolder: boolean }> {
 		return this.transaction(async () => {
-			const holder = await this.gateSlotHolder();
 			let droppedRows = 0;
 			let freedHolder = false;
 			for (const entry of dead) {
 				if (entry.mode === "holder") {
 					// The holder entry frees on the exact triple, which the holder
-					// row itself proves — no waiter row to re-read.
-					if (
-						holder !== null &&
-						holder.project === entry.project &&
-						holder.task === entry.task &&
-						holder.turn === entry.turn
-					) {
-						await this.db.run("DELETE FROM gate_slots WHERE id = ?", [
-							GATE_SLOT_ID,
-						]);
-						freedHolder = true;
-					}
+					// row itself proves — no waiter row to re-read. The exact delete
+					// touches only this holder's row (OTTR-1552).
+					const res = await this.db.run(
+						"DELETE FROM gate_slots WHERE id = ? AND holder_project = ? AND holder_task = ? AND holder_turn = ?",
+						[GATE_SLOT_ID, entry.project, entry.task, entry.turn],
+					);
+					if (res.changes > 0) freedHolder = true;
 					continue;
 				}
 				// Commit-time revalidation (the sweep-transition blocker): the
@@ -499,17 +609,12 @@ export class GlobalStore {
 					[GATE_SLOT_ID, entry.project, entry.task, entry.turn],
 				);
 				droppedRows += res.changes;
-				if (
-					!freedHolder &&
-					holder !== null &&
-					holder.project === entry.project &&
-					holder.task === entry.task &&
-					holder.turn === entry.turn
-				) {
-					await this.db.run("DELETE FROM gate_slots WHERE id = ?", [
-						GATE_SLOT_ID,
-					]);
-					freedHolder = true;
+				if (!freedHolder) {
+					const freed = await this.db.run(
+						"DELETE FROM gate_slots WHERE id = ? AND holder_project = ? AND holder_task = ? AND holder_turn = ?",
+						[GATE_SLOT_ID, entry.project, entry.task, entry.turn],
+					);
+					if (freed.changes > 0) freedHolder = true;
 				}
 			}
 			return { droppedRows, freedHolder };

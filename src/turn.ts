@@ -14326,17 +14326,33 @@ Do not push: the server pushes with its stored credentials.`;
 	 * gate wiring, or a read fault) preserves the queued Next: liveness reads
 	 * preserve on a fault (the fail-open-liveness blocker), and the bound below
 	 * still caps the loop. */
-	function gateSlotHoldsReservation(
+	async function gateSlotHoldsReservation(
 		view: GateSlotView,
 		project: string,
 		task: string,
 		turn: number,
-	): boolean {
+	): Promise<boolean> {
+		// OTTR-1552: the reservation may name any holder row, so the exact check
+		// reads the full holder list; a missing wiring or a read fault falls back
+		// to the view's oldest holder (the pre-1552 check).
+		const gate = gateOps();
+		let rows: GateSlotHolder[] | null = null;
+		if (gate !== null) {
+			try {
+				rows = await gate.global.gateSlotHolderRows();
+			} catch {
+				rows = null;
+			}
+		}
 		const held =
-			view.holder !== null &&
-			view.holder.project === project &&
-			view.holder.task === task &&
-			view.holder.turn === turn;
+			rows !== null
+				? rows.some(
+						(h) => h.project === project && h.task === task && h.turn === turn,
+					)
+				: view.holder !== null &&
+					view.holder.project === project &&
+					view.holder.task === task &&
+					view.holder.turn === turn;
 		return held || ownQueueRow(view, project, task, turn) !== undefined;
 	}
 
@@ -14403,7 +14419,7 @@ Do not push: the server pushes with its stored credentials.`;
 			view !== null &&
 			(turn === null ||
 				turn === undefined ||
-				!gateSlotHoldsReservation(view, st.store.name, st.id, turn))
+				!(await gateSlotHoldsReservation(view, st.store.name, st.id, turn)))
 		) {
 			// Forged marker: the report text (details, summary) stays on the turn row;
 			// this park reason never starts with the marker, so the hold stamp treats

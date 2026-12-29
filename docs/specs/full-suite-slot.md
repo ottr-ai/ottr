@@ -519,3 +519,134 @@ satisfied).
   migration test.
 - Docs: this spec; README paragraph on the gate slot; the agent-data card for
   the AGENTS.md rule.
+
+## Second suite slot setting (OTTR-1552, measured 2026-12-29)
+
+This section supersedes the single-suite-slot parts of "Decision: one slot,
+both classes, FIFO" above. The classes stay mutually exclusive; the suite
+class gains a capacity setting.
+
+### Measured pairs
+
+Host: 24 CPUs (affinity 0-23), worker container cgroup 12 GiB, quiet board
+slot held by this card, fresh TMPDIR per run, ambient load recorded before
+each run and sampled every 5 s. Full suite: 10746 tests across 250 files.
+
+| run | context | suite wall | other wall | load before | peak 1m load | peak proc RSS | red |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| baseline | ottr suite alone | 1024 s | — | 2.33 | 5.04 | 1.20 GiB | 0 fail |
+| pair A1 | ottr suite + ottr suite | 1360 s / 1353 s | — | 10.10 | 13.36 | 1.96 GiB | 1 fail (see reds) |
+| pair A2 | ottr suite + ottr suite | 1096 s / 1093 s | — | 9.69 | 14.38 | 2.20 GiB | 0 fail |
+| pair A3 | ottr suite + ottr suite | 1181 s / 1188 s | — | 3.21 | 10.46 | 2.19 GiB | 0 fail |
+| pair B1 | ottr suite + alate chain | 1178 s | 184 s, harness fault | 9.25 | 10.60 | 1.22 GiB | 0 fail |
+| pair B2 | ottr suite + alate chain | 1354 s | 202 s, harness fault | 4.10 | 16.27 | 1.22 GiB | 1 fail (see reds) |
+| pair B3 | ottr suite + alate chain | 1085 s | 634 s, chain exit 0 | 5.78 | 11.25 | 1.14 GiB | 0 fail |
+
+The alate chain faults in B1 and B2 were the measurement harness's own: the
+copied tree had no `.git`, so alate's `mutation-delta` asserted
+`unknown ref HEAD` and the chain died after 3 minutes. After a baseline
+`git init` commit in the copy, B3's chain ran the full 634 s (its known
+8-11 minute range) beside the suite. B1/B2 therefore measure a suite with a
+short early overlap, not a full chain beside it.
+
+Suite slowdown versus the 1024 s baseline: +6 % to +33 % per run. Peak load
+stayed between 10.5 and 16.3 of 24 CPUs, on top of an ambient load of up to
+10. Peak process RSS doubled from about 1.2 GiB alone to about 2.2 GiB in a
+pair (cgroup limit 12 GiB).
+
+### Parallel-only red tests
+
+1. `OTTR-1379: GET /api/state stays bounded under uptime-grown session data >
+   a rebuild after the transcripts grew answers under the 2 s bound` —
+   3430.77 ms in pair A1's second suite (bound 2 s). Cause: CPU contention;
+   the 2 s bound assumes a quiet host, and the pair plus an ambient load of
+   about 10 pushed the request past it. The same test passed in the other
+   four parallel suite runs. The fix would be a bound raise, which the card
+   forbids, so the test stays as it is and counts against the default.
+2. `the half-done review checkout (OTTR-1664) > a half-done checkout mixed
+   with a real edit still refuses` — pair B2's suite. This test's file has a
+   known flake class that open card OTTR-1680 owns; the failure matches that
+   class under load. Not a two-holder logic break.
+
+### Decision
+
+- The suite capacity is one setting: the global kv key `gate.suiteSlots`,
+  an integer 1 to 8, default 1. The value 1 is exactly the pre-1552
+  behavior, so every pre-1552 gate-slot test passes unchanged.
+- Default 1: the pairs showed two parallel-only red tests and slowdowns up
+  to 33 %; the rule for shipping default 2 required no red test and less
+  than about 30 %. The operator raises the value through
+  `POST /api/gate-slot/settings` when the flaky bounds are fixed.
+- Suite holders: at most `suiteSlots` rows of class suite. A mutation run
+  still holds the gate alone: a mutation acquire grants only when no holder
+  of any class exists, and nothing passes an ungranted mutation row in the
+  queue.
+- Grant rule (one store transaction): a suite grants when no mutation holder
+  exists, suite holders sit below the setting, and the requester is the
+  queue head (its own row is the oldest, stale-head guard kept). A mutation
+  grants when no holder exists at all and it is the queue head. A turn that
+  holds one class and acquires the other replaces its own row, so one turn
+  never holds two classes at once.
+- The queue stays one FIFO list ordered by `(requested_at, task_id)`.
+  Position numbers count every holder plus the rank.
+- The tick's queue pass hands one claimed queue-mode head per call when the
+  head's class fits (suite capacity left, or no holder for a mutation head);
+  a live poll head grants through its own acquire, as before. The next tick
+  hands the next fitting head, so two free slots start queued cards at most
+  one tick (5 s) apart.
+- Release, settle release, cancel release, sweep, and claim reap stay exact
+  per-`(project, task, turn)` deletes: they touch only the caller's holder
+  row and never another holder's slot.
+
+### Store and migrations
+
+- `gate_slots` now holds one row per holder:
+  `PRIMARY KEY (holder_project, holder_task, holder_turn)`. The `id` column
+  stays the gate family id (`host`) that the queue rows reference. The
+  column set does not change, so the SQLite/PostgreSQL parity test needs no
+  update. `GateSlotView` keeps its two fields (`holder` is the oldest
+  holder, or null); the full holder list and the setting ride new store
+  methods (`gateSlotHolderRows`, `gateSlotSuiteSlots`,
+  `gateSlotSetSuiteSlots`).
+- SQLite: fresh databases get the new shape from the global DDL; an existing
+  database is detected by its old `id TEXT PRIMARY KEY` shape in
+  `sqlite_master` and rebuilt in one transaction (create the new table,
+  insert the live holder rows by explicit columns, verify the row count,
+  swap).
+- PostgreSQL: one numbered step appended to the global migration list
+  performs the same rebuild; `applyPostgresMigrations` runs each step
+  atomically with its schema-version record.
+- The setting lives in the existing global `kv` table. No new table, no new
+  column.
+
+### Readers of the holder and queue state (updated in this card)
+
+- `src/globalStore.ts`: view, acquire, release, releaseHolderOfTask, sweep,
+  claim head/expire, drop task, holder rows, setting read/write.
+- `src/gateSlot.ts`: sweep, queue advance, hold stamp, release duration
+  record, the store interface; `liveGateWaitRow` stays queue-only.
+- `src/app.ts`: the four run-token routes, the admin GET view, the grant
+  record; new admin settings routes (`GET`/`POST /api/gate-slot/settings`).
+- `src/turn.ts`: settle release and cancel drop hooks, the tick pass,
+  `gateSlotHoldsReservation`, the loop-bound park reason.
+- `extension/tracker.ts`: the `gate_slot` tool's status text (one line per
+  holder, plus the capacity when the payload carries it).
+- `.agents/skills/check-ottr-board/scripts/board-report.ts`: the
+  running-verdict gate excusal (the holders list).
+- `src/server.ts`: the stale-pass view passthrough (shape only).
+- `src/ui`: no direct gate-slot reader; the drawer renders the hold reason
+  text only. The task text names `scripts/board-report.ts`; that path does
+  not exist — the board report lives at the skill path above.
+
+### OTTR-1456 compatibility
+
+The queue pass still claims only the live unclaimed head and stops there; a
+later "skip a head that cannot start" change inserts at that same single
+point.
+
+### Risks
+
+- Lowering the setting below the active holder count does not evict
+  anybody; new grants wait until the count drops under the setting.
+- A queued card whose head class does not fit waits one extra tick per free
+  unit; the tick cadence bounds the delay.
