@@ -348,12 +348,13 @@ function otherRunningMerge(c: Card, t: Card): boolean {
 	);
 }
 
-/** The per-project running counts (pickRunnable's slot math): cancelled, done
- * and backlog cards never run, so the header's open set is the count's source. */
-function runningByProject(open: Card[]): Map<string, number> {
+/** The per-project running counts (pickRunnable's slot math): every live card
+ * that runs or prepares, whatever its stage — a backlog card running aside
+ * still holds its slot. Cancelled and settled cards never run. */
+function runningByProject(tasks: Card[]): Map<string, number> {
 	const counts = new Map<string, number>();
-	for (const t of open) {
-		if (runsOrPrepares(t))
+	for (const t of tasks) {
+		if (t.cancelledAt === null && runsOrPrepares(t))
 			counts.set(t.project, (counts.get(t.project) ?? 0) + 1);
 	}
 	return counts;
@@ -848,7 +849,12 @@ export async function report(
 	} = await resolveMergeHold(SCHEDULER_CANDIDATES);
 	const running = open.filter(runsOrPrepares).length;
 	const drain = s.drainUntil !== null && s.drainUntil > now;
-	const projectCapOf = projectCapNotes(s.projects, runningByProject(open));
+	// The cap holds read the live running counts (the scheduler's slot math
+	// counts every live card), never the report's filtered rows: a backlog
+	// card running aside fills the project and board caps the same way.
+	const liveRunning = runningByProject(s.tasks);
+	const liveRunningTotal = [...liveRunning.values()].reduce((a, n) => a + n, 0);
+	const projectCapOf = projectCapNotes(s.projects, liveRunning);
 	const out: string[] = [];
 	out.push(
 		`Board at ${new Date(now).toISOString()}: ${open.length} open, ${running} running, maxTotal ${s.maxTotal}, drain ${drain ? new Date(s.drainUntil ?? 0).toISOString() : "none"}.`,
@@ -921,7 +927,7 @@ export async function report(
 				mainHold: mainHoldOf.get(c.project) ?? null,
 				depsOpen: openDeps(c, byId, prefixOf),
 				drain,
-				capFull: s.maxTotal !== null && running >= s.maxTotal,
+				capFull: s.maxTotal !== null && liveRunningTotal >= s.maxTotal,
 				projectCap: projectCapOf.get(c.project) ?? null,
 				cards: s.tasks,
 				gate: gateView,

@@ -1099,6 +1099,95 @@ describe("report", () => {
 		);
 	});
 
+	// Regression (project-cap-undercount): pickRunnable's slot math counts
+	// every live card in the running and preparing states, whatever its
+	// stage — a backlog card running aside still holds its slot. The count
+	// must read the live set, not the report's filtered rows.
+	test("a running or preparing backlog card fills its project's cap", async () => {
+		const backRows = [
+			card({
+				id: "B-1",
+				project: "brun",
+				stage: "backlog",
+				state: "running",
+			}),
+			card({ id: "B-2", project: "brun", stage: "todo", state: "queued" }),
+			card({
+				id: "P-1",
+				project: "bprep",
+				stage: "backlog",
+				state: "preparing",
+			}),
+			card({ id: "P-2", project: "bprep", stage: "todo", state: "queued" }),
+		];
+		const out = await report(
+			{
+				tasks: backRows,
+				allCards: backRows.map((t) => ref(t)),
+				projects: [
+					{
+						name: "brun",
+						path: join(tmp, "brun"),
+						taskPrefix: "B",
+						target: null,
+						gitless: true,
+						settings: { maxParallel: 1 },
+					},
+					{
+						name: "bprep",
+						path: join(tmp, "bprep"),
+						taskPrefix: "P",
+						target: null,
+						gitless: true,
+						settings: { maxParallel: 1 },
+					},
+				],
+				maxTotal: null,
+				drainUntil: null,
+			},
+			F.now,
+		);
+		expect(out).toContain(
+			"| brun/B-2 T | todo/queued | OK | queued: project cap (maxParallel 1, 1 running) |  |",
+		);
+		expect(out).toContain(
+			"| bprep/P-2 T | todo/queued | OK | queued: project cap (maxParallel 1, 1 running) |  |",
+		);
+	});
+
+	// Sibling of the same class: the board-wide cap full hold reads the same
+	// live count, else a running backlog card hides the hold from a queued card.
+	test("a running backlog card fills the board cap for a queued card", async () => {
+		const capRows = [
+			card({
+				id: "G-1",
+				project: "bwide",
+				stage: "backlog",
+				state: "running",
+			}),
+			card({ id: "G-2", project: "bwide", stage: "todo", state: "queued" }),
+		];
+		const out = await report(
+			{
+				tasks: capRows,
+				allCards: capRows.map((t) => ref(t)),
+				projects: [
+					{
+						name: "bwide",
+						path: join(tmp, "bwide"),
+						taskPrefix: "G",
+						target: null,
+						gitless: true,
+					},
+				],
+				maxTotal: 1,
+				drainUntil: null,
+			},
+			F.now,
+		);
+		expect(out).toContain("| bwide/G-2 T | todo/queued | OK | cap full |  |");
+	});
+
 	test("a merge-hold import failure warns loudly and still renders", async () => {
 		const original = [...SCHEDULER_CANDIDATES];
 		try {
