@@ -308,6 +308,53 @@ describe("serverMergePush", () => {
 		}
 	});
 
+	// OTTR-1573: git 2.51+ (verified 2.56.1) runs the tracking update for a by-URL
+	// push whose URL matches the configured origin, deref through a planted symref
+	// leaf (the red runs moved and deleted refs/heads/main through it). The
+	// pre-clear must remove the leaf before the push runs, so the target never
+	// moves and the landing write records the tip on a plain ref. A dangling leaf
+	// keeps preflight from reading the plant as origin's state.
+	test("a planted tracking symref leaf cannot move the target through the push", async () => {
+		const f = fixture();
+		try {
+			const local = run(f.main, "rev-parse", "refs/heads/main");
+			mkdirSync(join(f.main, ".git", "refs", "remotes", "origin"), {
+				recursive: true,
+			});
+			writeFileSync(
+				join(f.main, ".git", "refs", "remotes", "origin", "main"),
+				"ref: refs/heads/planted\n",
+			);
+			const r = await serverMergePush(
+				f.main,
+				f.wt,
+				"origin/main",
+				"ott/x",
+				null,
+				f.bare,
+			);
+			if (r.status !== "pushed")
+				throw new Error(
+					`push failed: ${r.status} ${"error" in r ? r.error : ""}`,
+				);
+			expect(run(f.main, "rev-parse", "refs/heads/main")).toBe(local);
+			// The leaf reads as a plain ref again: the plant is replaced, never followed.
+			expect(
+				readFileSync(
+					join(f.main, ".git", "refs", "remotes", "origin", "main"),
+					"utf8",
+				),
+			).toBe(`${local}\n`);
+			// The leaf's target was never created: the tracking write stayed on the
+			// named ref, exactly like the create-only card branch writes.
+			expect(existsSync(join(f.main, ".git", "refs", "heads", "planted"))).toBe(
+				false,
+			);
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	});
+
 	// OTTR-1375: the landed push is the receipt for the published tip, so the main
 	// guard can exempt a merge agent's own fast-forward. The receipt names the exact
 	// commit the operation published, never a later ref read.
@@ -7422,7 +7469,7 @@ describe("server ref writes (OTTR-1553)", () => {
 			}
 		}, 60_000);
 
-		test("pushBranch names its tracking-ref failure on a planted alias", async () => {
+		test("pushBranch fails closed on a planted tracking alias (OTTR-1573)", async () => {
 			const f = fixture();
 			try {
 				run(f.main, "switch", "-q", "-c", "ott/card");
@@ -7431,32 +7478,53 @@ describe("server ref writes (OTTR-1553)", () => {
 				run(f.main, ...id, "commit", "-qm", "card work");
 				run(f.main, "push", "-q", "origin", "ott/card");
 				const local = sha(f.main, "refs/heads/main");
+				const cardTip = sha(f.main, "refs/heads/ott/card");
 				plantOriginAlias(f.main);
+				// git 2.51+ (verified 2.56.1) runs the tracking update for a by-URL push
+				// whose URL matches the configured origin (repo_remote_for_push_tracking);
+				// through the alias it wrote refs/heads/ott/card, and a symref leaf in the
+				// same chain moved main (red run). The pre-clear refuses the chain, so the
+				// push never runs.
 				const res = await pushBranch(f.main, "ott/card", f.bare);
-				expect(res.status).toBe("pushed");
-				// The push landed; only the bookkeeping write failed. The alias mapped the
-				// old update-ref into refs/heads/ott/card — same value, invisible — so the
-				// failure line is the red run's signal.
-				if (res.status !== "pushed") return;
-				expect(res.output).toContain("tracking-ref update failed");
-				expect(res.output).toContain("refs/remotes/origin/ott/card");
+				expect(res.status).toBe("failed");
+				if (res.status !== "failed") return;
+				expect(res.error).toContain("refs/remotes/origin");
+				// Fail closed: main, the card branch and origin's branch all keep their
+				// pre-call state.
 				expect(sha(f.main, "refs/heads/main")).toBe(local);
+				expect(sha(f.main, "refs/heads/ott/card")).toBe(cardTip);
+				expect(
+					run(f.main, "ls-remote", f.bare, "refs/heads/ott/card"),
+				).toContain(cardTip);
+				// The plant itself is turn state and stays for the drift check.
+				expect(readlinkSync(join(gitdir(f.main), "refs/remotes/origin"))).toBe(
+					"../heads",
+				);
 			} finally {
 				rmSync(f.dir, { recursive: true, force: true });
 			}
 		}, 60_000);
 
-		test("deleteRemoteBranch leaves refs/heads/card alive on a planted alias", async () => {
+		test("deleteRemoteBranch refuses a planted tracking alias closed (OTTR-1573)", async () => {
 			const f = fixture();
 			try {
 				run(f.main, "branch", "card");
 				run(f.main, "push", "-q", "origin", "card");
 				const local = sha(f.main, "refs/heads/card");
 				plantOriginAlias(f.main);
-				expect(await deleteRemoteBranch(f.main, "card", f.bare)).toBeNull();
-				// The old tracking delete followed the alias and removed refs/heads/card
-				// (red run, scratch-verified). Now it fails closed, best effort as today.
+				// git 2.51+ deletes the remote-tracking ref on a by-URL delete whose URL
+				// matches the configured origin; through the alias it removed
+				// refs/heads/card (red run, scratch-verified). The pre-clear refuses the
+				// chain before git runs, so neither the remote delete nor the tracking
+				// delete happens on this pass.
+				const err = await deleteRemoteBranch(f.main, "card", f.bare);
+				expect(err).toBeString();
+				expect(err).toContain("refs/remotes/origin");
+				// Fail closed: the local branch and origin's branch both survive.
 				expect(sha(f.main, "refs/heads/card")).toBe(local);
+				expect(run(f.main, "ls-remote", f.bare, "refs/heads/card")).not.toBe(
+					"",
+				);
 			} finally {
 				rmSync(f.dir, { recursive: true, force: true });
 			}

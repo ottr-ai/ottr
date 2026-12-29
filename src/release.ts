@@ -32,6 +32,7 @@ import type { LateCommit, LatestImage, ReleasePlan, Task } from "./types.ts";
 import { VERSION_RE } from "./types.ts";
 import {
 	checkPinnedRemote,
+	clearSymrefLeaf,
 	copyUntrackedCandidates,
 	ensureReflogPathsSafe,
 	git,
@@ -42,6 +43,7 @@ import {
 	pushLfsObjects,
 	redact,
 	redactUrlCredentials,
+	refGuardEnabled,
 	rowPath,
 	serverMergePush,
 	spawnPiped,
@@ -2234,6 +2236,15 @@ export async function landPostReleaseCommand(o: {
 		`.git/logs/refs/heads/${o.branchName}`,
 	]);
 	if (reflogErr !== null) return { status: "failed", error: reflogErr };
+	// OTTR-1573: git 2.51+ refuses this create-only --no-deref write while a
+	// symref file sits at the name ("dangling symref already exists"); git 2.47.3
+	// clobbered it. On a guarded host clear a symref-shaped leaf first, so both
+	// versions create the landing branch as a plain ref and never follow the plant.
+	if (refGuardEnabled()) {
+		const cleared = clearSymrefLeaf(o.mainPath, `refs/heads/${o.branchName}`);
+		if (cleared !== null)
+			return { status: "failed", error: redactUrlCredentials(cleared) };
+	}
 	const made = await git(
 		["update-ref", "--no-deref", `refs/heads/${o.branchName}`, o.commitSha, ""],
 		o.mainPath,

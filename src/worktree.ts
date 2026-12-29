@@ -2198,6 +2198,14 @@ async function addWorktree(o: {
 	]);
 	if (reflogErr !== null) throw new Error(reflogErr);
 	if (!branchExists) {
+		// OTTR-1573: git 2.51+ refuses the create-only --no-deref write while a
+		// symref file sits at the name; git 2.47.3 clobbered it. Clear a
+		// symref-shaped leaf first (guarded hosts) so both versions create the
+		// card branch as a plain ref and never follow the plant.
+		if (refGuarded) {
+			const cleared = clearSymrefLeaf(o.mainPath, ref);
+			if (cleared !== null) throw new Error(cleared);
+		}
 		// The card branch sits in the turn-owned refs/heads/ott: a create-only
 		// --no-deref write ("" as the old value: the ref must not exist) replaces a
 		// planted dangling symref and never follows it.
@@ -3021,6 +3029,14 @@ export function setRefGuarded(guarded: boolean): void {
 	refGuarded = guarded;
 }
 
+/** True on the guarded platform class (Linux with /proc/self/fd): the hardened
+ * ref helpers and the OTTR-1573 pre-clears run. release.ts asks before it clears
+ * a planted landing-branch leaf; callers outside this module never read the
+ * module state any other way. */
+export function refGuardEnabled(): boolean {
+	return refGuarded;
+}
+
 /** O_PATH's stable Linux ABI value (asm-generic/fcntl.h): bun-types omits the
  * constant, and an O_PATH open is the only open that neither follows a planted
  * symlink (O_NOFOLLOW covers that) nor blocks on a planted FIFO at a reflog
@@ -3251,6 +3267,75 @@ export function deleteServerRef(mainPath: string, ref: string): string | null {
 		}
 	} catch (err) {
 		return `deleting ${ref} failed: ${errmsg(err)}`;
+	} finally {
+		for (const fd of fdStack) closeSync(fd);
+	}
+}
+
+/**
+ * Clears a symref-shaped leaf (`ref: <target>`) through the pinned chain, never
+ * following a planted component (deleteServerRef's walk). OTTR-1573: git 2.51+
+ * (verified on 2.56.1, 450fc2bace "refs: do not clobber dangling symrefs")
+ * refuses a create-only --no-deref write while a symref file sits at the name
+ * ("cannot lock ref '…': dangling symref already exists"), and git 2.51+'s
+ * by-URL push runs the remote-tracking update (repo_remote_for_push_tracking),
+ * whose deref moved and deleted refs/heads/main through a planted leaf. git
+ * 2.47.3 clobbered the leaf instead and left by-URL pushes alone. Callers clear
+ * a symref-shaped leaf before such writes, so both versions behave the same:
+ * the plant is replaced or removed, never followed. A plain leaf, an OS symlink
+ * leaf (ELOOP) and a missing leaf stay untouched — git's own handling of those
+ * shapes is identical on both versions. A planted chain component refuses the
+ * clear, naming the ref. Guarded hosts only; returns null when nothing needed
+ * clearing or the clear landed, else a one-line error text naming the ref.
+ */
+export function clearSymrefLeaf(mainPath: string, ref: string): string | null {
+	const parts = refComponents(ref);
+	if (parts === null) return `clearing ${ref}: not a full ref name`;
+	const fdStack: number[] = [];
+	try {
+		fdStack.push(pinGitDir(mainPath));
+		let parentFd = fdStack[0]!;
+		for (const name of parts.slice(0, -1)) {
+			const pinned = pinServerChild(parentFd, name);
+			if ("absent" in pinned) return null; // the leaf cannot exist below a missing dir
+			if ("refused" in pinned)
+				return `clearing ${ref}: refusing a planted entry (${pinned.refused}) at "${name}"`;
+			fdStack.push(pinned.fd);
+			parentFd = pinned.fd;
+		}
+		const leaf = parts[parts.length - 1]!;
+		let fd: number;
+		try {
+			fd = openSync(
+				`/proc/self/fd/${parentFd}/${leaf}`,
+				constants.O_RDONLY | constants.O_NOFOLLOW,
+			);
+		} catch {
+			// Absent (ENOENT) or an open the leaf refuses (ELOOP, EISDIR): git's
+			// own handling decides, the same on both versions. Nothing to clear.
+			return null;
+		}
+		try {
+			const buf = Buffer.alloc(1024);
+			const n = readSync(fd, buf, 0, 1024, 0);
+			// A git symref file reads "ref: <target>\n"; anything else is a shape
+			// the write's own refusal covers.
+			if (!/^ref: .{1,1000}\n?$/.test(buf.toString("utf8", 0, n))) return null;
+		} finally {
+			closeSync(fd);
+		}
+		try {
+			unlinkSync(`/proc/self/fd/${parentFd}/${leaf}`);
+			return null;
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException).code;
+			if (code === "ENOENT") return null;
+			if (code === "EISDIR" || code === "EPERM")
+				return `clearing ${ref}: refusing the directory shape at the leaf (${code})`;
+			throw err;
+		}
+	} catch (err) {
+		return `clearing ${ref} failed: ${errmsg(err)}`;
 	} finally {
 		for (const fd of fdStack) closeSync(fd);
 	}
@@ -4038,6 +4123,15 @@ export async function serverMergePush(
 	const lfs = await pushLfsObjects(mainPath, pinnedUrl, branch, local, base);
 	if (lfs !== null)
 		return { status: "failed", error: lfs.error, output: lfs.output };
+	// OTTR-1573: like pushBranch — git 2.51+ runs the tracking update for a by-URL
+	// push whose URL matches a configured remote, and a planted symref at
+	// refs/remotes/origin/<target> would redirect that update into
+	// refs/heads/<target> (it could move main during the integration push). Clear
+	// a symref-shaped leaf first; a planted chain fails the push closed.
+	if (refGuarded) {
+		const cleared = clearSymrefLeaf(mainPath, `refs/remotes/origin/${branch}`);
+		if (cleared !== null) return { status: "failed", error: cleared };
+	}
 	const r = await git(
 		[
 			"push",
@@ -4574,6 +4668,34 @@ export async function pushBranch(
 	};
 	const guard = await checkPinnedRemote(mainPath, originUrl);
 	if (guard !== null) return { status: "failed", error: guard };
+	// OTTR-1573: git 2.51+ (verified 2.56.1) updates remote-tracking refs even for
+	// a by-URL push whose URL matches a configured remote's push URL
+	// (repo_remote_for_push_tracking), and that update derefs a symref planted in
+	// the turn-owned tracking chain — the red runs moved refs/heads/main through
+	// it. Clear a symref-shaped leaf before the tip read, so the lease never pins
+	// a value read through the plant; a planted chain fails the push closed, like
+	// fetchOriginBranch. git ≤2.47.3 leaves tracking refs alone here.
+	if (refGuarded) {
+		const cleared = clearSymrefLeaf(
+			mainPath,
+			`refs/remotes/origin/${dstBranch}`,
+		);
+		if (cleared !== null) return { status: "failed", error: cleared };
+	} else {
+		// Unguarded hosts keep the plain git plumbing. No pinned walk exists there,
+		// so ask git itself whether the name holds a symref (a real unguarded host
+		// has no turn-uid layout and no plants) and drop that symref before the
+		// push, so 2.51+'s tracking update cannot deref it. A plain leaf stays.
+		const sym = await git(
+			["symbolic-ref", "-q", `refs/remotes/origin/${dstBranch}`],
+			mainPath,
+		);
+		if (sym.code === 0)
+			await git(
+				["update-ref", "--no-deref", "-d", `refs/remotes/origin/${dstBranch}`],
+				mainPath,
+			);
+	}
 	const tip = await sha(`refs/remotes/origin/${dstBranch}`);
 	const local = await sha(`refs/heads/${branch}`);
 	// The LFS objects go first (OTTR-1058), same as the merge push; the upload failure
@@ -4671,6 +4793,27 @@ export async function deleteRemoteBranch(
 		return `refusing to delete refs/heads/${branch}: the card does not own it (target branch or source-PR head)`;
 	const guard = await checkPinnedRemote(mainPath, originUrl);
 	if (guard !== null) return guard;
+	// OTTR-1573: git 2.51+ also DELETES the remote-tracking ref on a by-URL delete
+	// push whose URL matches a configured remote, deref through a planted symref —
+	// the red run took refs/heads/main down with it. Clear a symref-shaped leaf
+	// first; a planted chain refuses the delete closed before git runs, so the
+	// remote branch keeps its old end-of-card cleanup candidate for the next pass.
+	if (refGuarded) {
+		const cleared = clearSymrefLeaf(mainPath, `refs/remotes/origin/${branch}`);
+		if (cleared !== null) return cleared;
+	} else {
+		// Unguarded: the same git-level drop as pushBranch, so 2.51+'s by-URL
+		// tracking delete cannot deref a planted symref leaf. A plain leaf stays.
+		const sym = await git(
+			["symbolic-ref", "-q", `refs/remotes/origin/${branch}`],
+			mainPath,
+		);
+		if (sym.code === 0)
+			await git(
+				["update-ref", "--no-deref", "-d", `refs/remotes/origin/${branch}`],
+				mainPath,
+			);
+	}
 	const r = await git(
 		["push", originUrl, "--delete", `refs/heads/${branch}`],
 		mainPath,
