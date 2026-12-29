@@ -57,7 +57,7 @@ const hostPrefix = (): string[] => [
 	"prlimit",
 	"--core=0",
 	`--fsize=${VM_VALIDATE.fileSizeBytes}`,
-	"--nproc=unlimited",
+	`--nproc=${hostNprocRaiseArg()}`,
 	"--",
 ];
 
@@ -554,10 +554,9 @@ describe("runSelfCheck", () => {
 		// than 256 real tasks of this uid, then runs the job path's rlimit prefix
 		// (its host form: prlimit, no cgroup move, no setpriv) over the real limits
 		// probe and over a job that forks eight subshells. Both must fork and pass.
-		if (!canRaiseNproc()) {
-			console.warn(nprocRaiseSkip);
-			return;
-		}
+		// OTTR-1573 send-back #3: no canRaiseNproc() gate — the shim rewrites the
+		// raise to the hard value on a finite-hard host, so the held-task fork run
+		// happens on every host class and the row expectation is ceiling-relative.
 		const holders: Bun.Subprocess<"ignore", "ignore", "ignore">[] = [];
 		try {
 			while (holders.length <= VM_VALIDATE.maxProcesses) {
@@ -589,6 +588,14 @@ describe("runSelfCheck", () => {
 			// the fixture tests cover that line's parsing. The probe's pids line names
 			// nothing on a host without the job cgroup, which the parser reads as null.
 			expect(readback.pidsMax).toBeNull();
+			// OTTR-1573 send-back #3: ceiling-relative row. The wrapper's raise is
+			// `unlimited` here and the neutralized hard value (a string number) on a
+			// finite-hard runner; both stay above the task count this uid holds.
+			expect(
+				readback.nprocLimit === null
+					? Number.POSITIVE_INFINITY
+					: Number(readback.nprocLimit),
+			).toBeGreaterThan(VM_VALIDATE.maxProcesses);
 			const job = Bun.spawn(
 				[
 					...hostPrefix(),
@@ -645,13 +652,43 @@ describe("parseLimitsReadback", () => {
 	});
 });
 
+describe("nprocRaiseArgForHost", () => {
+	// OTTR-1573 send-back #3-#6: the shim's raise rewrite is one pure decision,
+	// so its two branches get a direct unit test — the unlimited branch against
+	// this host's real limits text, the finite branch against a fixture string
+	// (this host's hard bound is unlimited, so the finite branch never runs
+	// live here).
+	test("keeps unlimited where the raise can run, else substitutes the hard value", () => {
+		const hostLimits = readFileSync("/proc/self/limits", "utf8");
+		// An unlimited hard bound keeps the raise `unlimited`, and so does the
+		// raise-capable branch (root or CAP_SYS_RESOURCE over a finite bound).
+		expect(nprocRaiseArgForHost(canRaiseNproc(), hostLimits)).toBe("unlimited");
+		expect(nprocRaiseArgForHost(true, hostLimits)).toBe("unlimited");
+		// The parse alone decides too: an unlimited hard row keeps `unlimited`
+		// even where the raise capability is absent.
+		expect(nprocRaiseArgForHost(false, hostLimits)).toBe("unlimited");
+		// The finite branch parses the hard value out of the row's third field
+		// and substitutes it: setting a hard limit to its own value runs
+		// unprivileged, where a raise to unlimited would exit 1.
+		const finiteLimits = [
+			"Limit                     Soft Limit           Hard Limit           Units",
+			"Max processes             62833                62833                processes",
+			"Max open files            1024                 4096                 files",
+		].join("\n");
+		expect(nprocRaiseArgForHost(false, finiteLimits)).toBe("62833");
+	});
+});
+
 /**
  * The host form of the code's own job wrapper: the captured spawn script with
  * the guest-only pieces removed (the cgroup move, the setpriv drop, the root
  * path's unshare and its ro-bind mounts), so the real dash, prlimit and probe
- * run here as the guest runs them. Every strip is anchored to the wrapper's
- * own text, so a wrapper change that moves a piece fails the strip loudly
- * instead of testing a phantom script.
+ * run here as the guest runs them. Where this uid cannot raise the hard NPROC
+ * bound to unlimited, the raise element itself is rewritten to the current
+ * hard value (nprocRaiseArgForHost), so the shim's prlimit succeeds
+ * unprivileged and the real job still runs. Every strip is anchored to the
+ * wrapper's own text, so a wrapper change that moves a piece fails the strip
+ * loudly instead of testing a phantom script.
  */
 const hostWrapper = (script: string, keepDrop = false): string => {
 	const cgroupEcho = `echo "$$" > ${VM_VALIDATE.jobCgroup}/cgroup.procs && `;
@@ -671,6 +708,11 @@ const hostWrapper = (script: string, keepDrop = false): string => {
 			out = out.replace(piece, "");
 		}
 	}
+	if (!out.includes("--nproc=unlimited"))
+		throw new Error(`the wrapper lost its NPROC raise: ${script}`);
+	const raiseArg = hostNprocRaiseArg();
+	if (raiseArg !== "unlimited")
+		out = out.replaceAll("--nproc=unlimited", `--nproc=${raiseArg}`);
 	return out;
 };
 
@@ -777,9 +819,36 @@ const canRaiseNproc = (): boolean => {
 	);
 };
 
-/** The skip reason for the tests whose shim execs the wrapper's own raise. */
-const nprocRaiseSkip =
-	"skip: this uid cannot raise the hard NPROC bound to unlimited (needs root, CAP_SYS_RESOURCE, or an unlimited hard limit), so the wrapper's own prlimit --nproc=unlimited exits 1 before the job runs";
+/** The hard Max processes value a limits text names: the row's third field. */
+const hardNprocFrom = (limits: string): string | undefined =>
+	/^Max processes\s+\S+\s+(\S+)/m.exec(limits)?.[1];
+
+/**
+ * The NPROC raise argument the host shims run (OTTR-1573 send-back #3-#6):
+ * `unlimited` where the raise to it can run — root or CAP_SYS_RESOURCE, or the
+ * hard bound is already unlimited — else the current hard value. setrlimit(2)
+ * lets an unprivileged uid set a hard limit to its own value, so the
+ * neutralized raise still succeeds on a finite-hard non-root runner and the
+ * wrapper reaches the real job. The guest keeps the real raise; only the test
+ * harness's host-form rewrite changes it, like the cgroup move and the drop
+ * strips.
+ */
+export const nprocRaiseArgForHost = (
+	canRaise: boolean,
+	limits: string,
+): string => (canRaise ? "unlimited" : (hardNprocFrom(limits) ?? "unlimited"));
+
+/** The host's raise argument, decided once per run: the raise capability of
+ * this uid against the current hard bound, so every shim rewrites the same
+ * element the same way. */
+let hostNprocRaiseArgCache: string | undefined;
+const hostNprocRaiseArg = (): string => {
+	hostNprocRaiseArgCache ??= nprocRaiseArgForHost(
+		canRaiseNproc(),
+		readFileSync("/proc/self/limits", "utf8"),
+	);
+	return hostNprocRaiseArgCache;
+};
 
 describe("the job wrapper", () => {
 	// runProcess kills the job at timeoutSec; the real chain needs more than the
@@ -791,10 +860,9 @@ describe("the job wrapper", () => {
 		});
 
 	test("the wrapper execs with exactly the allowlist env (the shell's PWD stays out)", async () => {
-		if (!canRaiseNproc()) {
-			console.warn(nprocRaiseSkip);
-			return;
-		}
+		// OTTR-1573 send-back #4: no canRaiseNproc() gate — the shim's
+		// neutralized raise lets the wrapper reach the `env` probe on a
+		// finite-hard non-root runner too. The assertions are unchanged.
 		const { deps } = wrapperDeps();
 		const run = await runJob(jobSpec({ argv: ["env"] }), deps);
 		expect(run.exitCode).toBe(0);
@@ -805,15 +873,13 @@ describe("the job wrapper", () => {
 		expect(printed).toEqual(allowlistLines);
 	});
 
-	test("the wrapper raises an inherited NPROC cap: the probe reads an unlimited row", async () => {
+	test("the wrapper lifts an inherited NPROC cap above 7942 on every host class", async () => {
 		// The guest kernel boots init with RLIMIT_NPROC = max_threads/2 (7942 at
 		// 2048 MiB, kernel/fork.c fork_init) and the job inherits it. This
 		// precondition reproduces that inheritance on the host: a child whose
 		// soft NPROC is lowered reads 7942 in its own limits row.
-		if (!canRaiseNproc()) {
-			console.warn(nprocRaiseSkip);
-			return;
-		}
+		// OTTR-1573 send-back #5: no canRaiseNproc() gate — the raise is
+		// ceiling-relative below, so the lift runs on every host class.
 		const pre = Bun.spawn(
 			[
 				"prlimit",
@@ -837,7 +903,16 @@ describe("the job wrapper", () => {
 		const run = await runJob(jobSpec({ argv: LIMITS_PROBE_ARGV }), deps);
 		expect(run.exitCode).toBe(0);
 		const readback = parseLimitsReadback(run.stdoutTail);
-		expect(readback.nprocLimit).toBeNull();
+		// OTTR-1573 send-back #5: the row expectation is ceiling-relative. The
+		// probe row is `unlimited` (null to the parser) where the raise keeps
+		// `unlimited`, else the neutralized hard value (a string number) — and
+		// both lift the inherited 7942 on every host class.
+		const row = readback.nprocLimit;
+		const raised = hostNprocRaiseArg();
+		expect(row).toBe(raised === "unlimited" ? null : raised);
+		expect(
+			row === null ? Number.POSITIVE_INFINITY : Number(row),
+		).toBeGreaterThan(7942);
 		expect(readback.cpus).not.toBeNull();
 		expect(readback.memKb).not.toBeNull();
 	});
@@ -885,10 +960,9 @@ describe("the job wrapper", () => {
 	});
 
 	test("the root wrapper forwards the job argv and execs with the allowlist env", async () => {
-		if (!canRaiseNproc()) {
-			console.warn(nprocRaiseSkip);
-			return;
-		}
+		// OTTR-1573 send-back #6: no canRaiseNproc() gate — the shim's
+		// neutralized raise lets the root wrapper reach both probes on a
+		// finite-hard non-root runner too. The assertions are unchanged.
 		const { deps } = wrapperDeps();
 		const forwarded = await runJob(
 			jobSpec({ argv: ["sh", "-c", "echo forwarded-ok"], asRoot: true }),
