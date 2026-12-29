@@ -434,6 +434,25 @@ export function sweepRecordValidationError(prompt: unknown): string | null {
 		: `Error: prompts starting with "${hit.trim()}" are board-written sweep records and refuse here. Record verdicts with a first line of "Sweep: #<card id> <verdict>".`;
 }
 
+// The local:// refusal (OTTR-1687): omp resolves a local:// URI inside the running
+// session's own folder only (/data/<project>/sessions/<session>/local/), and a new
+// card runs in a fresh session — ALAT-288 staged a tarball as local://…, the filed
+// cards searched everywhere they could read, and one stalled 17 hours. Every tool
+// that files a card from prompt text checks this before it files or records.
+// Returns the ready-to-show error text or null.
+export function localRefValidationError(
+	prompt: unknown,
+	tool: string,
+): string | null {
+	if (typeof prompt !== "string") return null;
+	if (!prompt.toLowerCase().includes("local://")) return null;
+	return (
+		"Error: the prompt references local://, and only this session's folder holds that path. " +
+		"A new card runs in a fresh session that cannot read it. " +
+		`Put the content into the prompt, or commit the file to a branch the card can read, and call ${tool} again.`
+	);
+}
+
 // An optional productionCheck must parse: the retro files its proposal after the run,
 // past any board answer, so the refusal must come here. Returns the error text or null.
 function productionCheckValidationError(
@@ -451,9 +470,11 @@ function proposeValidationError(
 	reviewMode: boolean,
 	knownProjects: string[] = [],
 ): string | null {
+	const prompt = trimmed(params.prompt);
 	return (
 		promptValidationError(params) ??
-		acceptanceError(trimmed(params.prompt), "propose_task") ??
+		acceptanceError(prompt, "propose_task") ??
+		localRefValidationError(prompt, "propose_task") ??
 		modelValidationError(params) ??
 		projectValidationError(params, knownProjects) ??
 		reachValidationError(params) ??
@@ -475,7 +496,8 @@ function proposeModeValidationError(
 ): string | null {
 	return sweepMode
 		? (promptValidationError(params) ??
-				sweepRecordValidationError(params.prompt))
+				sweepRecordValidationError(params.prompt) ??
+				localRefValidationError(params.prompt, "propose_task"))
 		: proposeValidationError(params, reviewMode, retroKnownProjects());
 }
 
@@ -499,6 +521,7 @@ function createTaskValidationError(params: CreateTaskParams): string | null {
 	}
 	return (
 		acceptanceError(prompt, "create_task") ??
+		localRefValidationError(prompt, "create_task") ??
 		projectValidationError(params, []) ??
 		modelValidationError(params)
 	);
@@ -1188,6 +1211,8 @@ function proposeRepoDraft(params: TrendingParams): ProposeRepoDraft {
 			ok: false,
 			text: "Error: prompt must be a string of 1-20000 characters (trimmed).",
 		};
+	const local = localRefValidationError(prompt, "propose_repo");
+	if (local !== null) return { ok: false, text: local };
 	return { ok: true, repo, title, prompt };
 }
 

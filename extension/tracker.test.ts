@@ -31,6 +31,7 @@ import { CARD_ENV_NOTE } from "../src/tokens.ts";
 import { VM_VALIDATE } from "../src/vmValidateShared.ts";
 import createTracker, {
 	hasAcceptanceSection,
+	localRefValidationError,
 	sweepRecordValidationError,
 } from "./tracker.ts";
 
@@ -150,6 +151,7 @@ const envKeys = [
 	"OTTR_RUN_TOKEN",
 	"OTTR_RETRO",
 	"OTTR_REVIEW",
+	"OTTR_SWEEP",
 	"OTTR_TRENDING",
 	"OTTR_MODELS",
 	"OTTR_VM_RUNNER_URL",
@@ -962,6 +964,59 @@ describe("create_task tool", () => {
 			listener.stop(true);
 		}
 	});
+
+	test("refuses a prompt that references local:// and files no card", async () => {
+		// OTTR-1687: omp resolves local:// inside this session's own folder only,
+		// and a new card runs in a fresh session (often another project's uid)
+		// that can never read it. The seeded URL is the listener's own host and
+		// port, so a wrongly sent request is observable on the wire and its
+		// count must stay zero.
+		let received = 0;
+		const listener = Bun.serve({
+			port: 0,
+			fetch: () => {
+				received++;
+				return new Response(JSON.stringify({ id: "x" }), { status: 200 });
+			},
+		});
+		setEnv({
+			OTTR_BOARD_URL: `http://localhost.:${listener.port}`,
+			OTTR_PROJECT: "p",
+			OTTR_TASK_ID: "t",
+		});
+		try {
+			for (const ref of ["local://payload.tar.gz", "LOCAL://payload.tar.gz"]) {
+				const out = await fakePi().create_task!.execute("t1", {
+					prompt: `Unpack ${ref} and continue${acceptance}`,
+				});
+				expect(text(out)).toContain("references local://");
+				expect(text(out)).toContain("A new card runs in a fresh session");
+				expect(text(out)).toContain("Put the content into the prompt");
+				expect(text(out)).toContain("commit the file to a branch");
+				expect(text(out)).toContain("call create_task again");
+			}
+			expect(received).toBe(0);
+		} finally {
+			listener.stop(true);
+		}
+	});
+
+	test("files a prompt that only says local or names a localhost URL", async () => {
+		setEnv({
+			OTTR_BOARD_URL: "http://127.0.0.1:4747",
+			OTTR_PROJECT: "p",
+			OTTR_TASK_ID: "t",
+		});
+		let body: unknown = null;
+		globalThis.fetch = (async (_url: string | URL, init: RequestInit) => {
+			body = JSON.parse(String(init.body));
+			return new Response(JSON.stringify({ id: "x" }), { status: 200 });
+		}) as unknown as typeof fetch;
+		const prompt = `Check the service at http://localhost:4852 and the local cache${acceptance}`;
+		const out = await fakePi().create_task!.execute("t1", { prompt });
+		expect(text(out)).toContain("x");
+		expect(body).toEqual({ prompt, followUpOf: "t" });
+	});
 });
 
 describe("trending scout tools", () => {
@@ -1103,6 +1158,35 @@ describe("trending scout tools", () => {
 				"Error: ",
 			);
 		expect(called).toBe(false);
+	});
+
+	test("propose_repo refuses a prompt that references local:// before any HTTP call", async () => {
+		// The trending proposal becomes a card prompt; the same local:// gap
+		// applies. The seeded URL is the listener's own host and port, so a
+		// wrongly sent verdict is observable and its count must stay zero.
+		let received = 0;
+		const listener = Bun.serve({
+			port: 0,
+			fetch: () => {
+				received++;
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			},
+		});
+		setEnv({
+			...scoutEnv,
+			OTTR_BOARD_URL: `http://localhost.:${listener.port}`,
+		});
+		try {
+			const out = await fakePi().propose_repo!.execute("t1", {
+				repo: "acme/widget",
+				prompt: `Header\nThe scan staged its bundle at local://scan.tar.gz\nDraft${acceptance}`,
+			});
+			expect(text(out)).toContain("references local://");
+			expect(text(out)).toContain("call propose_repo again");
+			expect(received).toBe(0);
+		} finally {
+			listener.stop(true);
+		}
 	});
 });
 
@@ -1335,6 +1419,31 @@ describe("propose_task tool", () => {
 			'Error: The Acceptance section names /workspace/alate, which is in the checkout of project alate. The turn of a card in project agent-data cannot read that path. Write the check without the path, as the stored sync_gate record: for example "the sync_gate gate "sync" record shows code 0". Fix the Acceptance section and call propose_task again.',
 		);
 	});
+
+	test("refuses a proposal whose prompt references local:// and spends nothing", async () => {
+		// OTTR-1687: the settle files the card into a fresh session that cannot
+		// read this session's local:// folder, so the call refuses at record time.
+		process.env.OTTR_RETRO = "1";
+		let fetched = false;
+		globalThis.fetch = (async () => {
+			fetched = true;
+			return new Response("{}", { status: 200 });
+		}) as unknown as typeof fetch;
+		const tools = await freshTools();
+		const refused = await tools.propose_task!.execute("t1", {
+			prompt: `Move the staged scan at local://scan.tar.gz into the repo${acceptance}`,
+		});
+		expect(text(refused)).toContain("references local://");
+		expect(text(refused)).toContain("call propose_task again");
+		// The refusal left the one-proposal lock unspent.
+		const ok = await tools.propose_task!.execute("t2", {
+			prompt: `p${acceptance}`,
+		});
+		expect(text(ok)).toBe(
+			"Recorded. Ottr files it as a held card when this retro ends.",
+		);
+		expect(fetched).toBe(false);
+	});
 });
 
 describe("propose_task tool in review runs", () => {
@@ -1427,6 +1536,24 @@ describe("propose_task tool in review runs", () => {
 			"Recorded. Ottr checks the best findings with a second model when this review ends, and files the ones that pass as cards.",
 		);
 	});
+
+	test("refuses a finding whose prompt references local:// and records nothing", async () => {
+		// OTTR-1687: a filed finding card runs in a fresh session; a local://
+		// reference would stall it the way AGEN-328 stalled.
+		process.env.OTTR_REVIEW = "1";
+		const tools = await freshTools();
+		const refused = await tools.propose_task!.execute("t1", {
+			prompt: `Finding: a filed card staged data at local://big.bin${acceptance}`,
+			rank: 1,
+		});
+		expect(text(refused)).toContain("references local://");
+		expect(text(refused)).toContain("call propose_task again");
+		const ok = await tools.propose_task!.execute("t2", {
+			prompt: `Another finding without the scheme${acceptance}`,
+			rank: 2,
+		});
+		expect(text(ok)).toContain("Recorded.");
+	});
 });
 
 describe("hasAcceptanceSection", () => {
@@ -1469,6 +1596,56 @@ describe("sweepRecordValidationError", () => {
 			sweepRecordValidationError("Sweep: #P1-1 done\nevidence"),
 		).toBeNull();
 		expect(sweepRecordValidationError("A plain finding text")).toBeNull();
+	});
+});
+
+describe("propose_task tool in sweep runs", () => {
+	test("a verdict prompt that references local:// refuses; a clean verdict records", async () => {
+		// OTTR-1687: a verdict's card drafts become cards through the operator's
+		// apply step, so the whole verdict record refuses a local:// reference.
+		process.env.OTTR_SWEEP = "1";
+		const tools = fakePi();
+		const refused = await tools.propose_task!.execute("t1", {
+			prompt:
+				"Sweep: #P1-1 partial\nevidence\n--- card draft ---\nFirst fetch local://scrape.json",
+		});
+		expect(text(refused)).toContain("references local://");
+		expect(text(refused)).toContain("call propose_task again");
+		const ok = await tools.propose_task!.execute("t2", {
+			prompt: "Sweep: #P1-1 done\nevidence",
+		});
+		expect(text(ok)).toContain("Recorded.");
+	});
+});
+
+describe("localRefValidationError", () => {
+	test("a local:// reference refuses with the reason and both ways that work", () => {
+		const hit = localRefValidationError(
+			"Fetch local://payload.tar.gz first",
+			"create_task",
+		);
+		expect(hit).toContain("references local://");
+		expect(hit).toContain("only this session's folder holds that path");
+		expect(hit).toContain("A new card runs in a fresh session");
+		expect(hit).toContain("Put the content into the prompt");
+		expect(hit).toContain("commit the file to a branch");
+		expect(hit).toContain("call create_task again");
+		// omp resolves the scheme case-insensitively, so an uppercase scheme
+		// refuses too.
+		expect(
+			localRefValidationError("Fetch LOCAL://payload.tar.gz", "propose_repo"),
+		).toContain("call propose_repo again");
+	});
+
+	test("plain local wording, a localhost URL and non-strings pass", () => {
+		expect(
+			localRefValidationError(
+				"the local cache and http://localhost:4852",
+				"create_task",
+			),
+		).toBeNull();
+		expect(localRefValidationError("p", "create_task")).toBeNull();
+		expect(localRefValidationError(undefined, "create_task")).toBeNull();
 	});
 });
 

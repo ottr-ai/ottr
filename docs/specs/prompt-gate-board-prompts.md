@@ -82,6 +82,12 @@ outside check.
      the prompt must carry an "Acceptance" section with at least one non-empty
      line. A call without one returns a clear error text and files no card, so the
      agent fixes it in the same turn.
+   - The same tools, and propose_repo (the trending scout files its proposal as a
+     card), refuse a prompt that references `local://` (OTTR-1687). omp resolves
+     that URI inside the running session's own folder only, and a new card runs
+     in a fresh session that cannot read it. The error names the two ways that
+     work: put the content into the prompt, or commit the file to a branch that
+     the card can read.
 
 ## Boundaries and error cases
 
