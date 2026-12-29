@@ -4098,9 +4098,28 @@ async function mergePushPreflight(
 			error:
 				"no pinned origin URL; restart the board (or set it in project settings) so the server pins the origin remote before merging",
 		};
+	// The exact destination git receives; the pin check validates it (send-back #38),
+	// and every downstream use — the LFS upload, the push args — pushes to it.
+	originUrl = resolvePushUrl(mainPath, originUrl);
 	const guard = await checkPinnedRemote(mainPath, originUrl);
 	if (guard !== null) return { status: "failed", error: guard };
 	return { branch, local, base, originUrl };
+}
+
+/**
+ * The exact URL the push must receive: git's own local-path rule — anything with a
+ * colon before the first slash is a remote (scheme:// or SCP-style host:path) and
+ * stays verbatim; a relative path (no colon before the first slash, not absolute)
+ * resolves against the repo, the cwd the push ran in before the throwaway gitdir
+ * existed (OTTR-348; a filename colon after a slash stays a relative path).
+ * OTTR-1573 send-back #37: an SCP-style remote is never a path. The call sites
+ * resolve once, before checkPinnedRemote, so the pin check validates the exact
+ * destination git receives — an insteadOf rewrite matching the resolved argument
+ * without the checked pin cannot slip past (send-back #38).
+ */
+function resolvePushUrl(mainPath: string, originUrl: string): string {
+	if (/^[^/]*:/.test(originUrl) || originUrl.startsWith("/")) return originUrl;
+	return path.resolve(mainPath, originUrl);
 }
 
 /**
@@ -4126,24 +4145,43 @@ async function isolatedNetworkPush(
 	mainPath: string,
 	branch: string,
 	tip: string | null,
-	originUrl: string,
 	args: string[],
 ): Promise<GitResult> {
-	// A relative local pin resolves against the repo — the cwd the push ran in
-	// before the throwaway gitdir existed (OTTR-348). Keep that contract: the
-	// pushed URL becomes absolute against the checkout, so the temp-dir cwd
-	// cannot re-point it.
-	const url =
-		/^[a-z][a-z0-9+.-]*:\/\//i.test(originUrl) || originUrl.startsWith("/")
-			? originUrl
-			: path.resolve(mainPath, originUrl);
-	const argv = args.map((a) => (a === originUrl ? url : a));
+	// The args carry the push URL the caller resolved with resolvePushUrl and the
+	// pin check validated (send-back #37+#38) — this helper never re-resolves.
 	const dir = mkdtempSync(path.join(tmpdir(), "ottr-push-"));
 	try {
 		const realGitDir = (
 			await git(["rev-parse", "--absolute-git-dir"], mainPath)
 		).stdout.trim();
 		mkdirSync(path.join(dir, "objects", "info"), { recursive: true });
+		// OTTR-1573 send-back #39: the temp gitdir keeps the source repository's
+		// object format — git opens a bare gitdir as SHA-1 by default, so a SHA-256
+		// checkout's tip and objects would be unusable there. Only a real format
+		// name is copied: a git too old for a query echoes the flag itself to
+		// stdout (rev-parse's pass-through), which must never reach the config.
+		const gitFormat = async (flag: string): Promise<string> => {
+			const r = await git(["rev-parse", flag], mainPath);
+			const out = r.stdout.trim();
+			return r.code === 0 && (out === "sha1" || out === "sha256") ? out : "";
+		};
+		const format = await gitFormat("--show-object-format");
+		const compat = await gitFormat("--show-compat-object-format");
+		if (format !== "" && format !== "sha1") {
+			// repositoryformatversion = 1 is what makes git read the extensions
+			// section at all; without it the temp repo stays SHA-1 and the push
+			// hangs up on the hash mismatch.
+			writeFileSync(
+				path.join(dir, "config"),
+				`[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = ${format}\n`,
+			);
+			if (compat !== "" && compat !== "sha1")
+				writeFileSync(
+					path.join(dir, "config"),
+					`[extensions]\n\tcompatobjectformat = ${compat}\n`,
+					{ flag: "a" },
+				);
+		}
 		const headParts = branch.split("/");
 		mkdirSync(path.join(dir, "refs", "heads", ...headParts.slice(0, -1)), {
 			recursive: true,
@@ -4156,7 +4194,7 @@ async function isolatedNetworkPush(
 			`${realGitDir}/objects\n`,
 		);
 		return await git(
-			argv,
+			args,
 			dir,
 			10 * 60_000,
 			undefined,
@@ -4254,7 +4292,7 @@ export async function serverMergePush(
 	// The push runs isolated (isolatedNetworkPush): git's implicit tracking write can
 	// never resolve a path in the real checkout, so no plant in the turn-owned
 	// tracking chain can redirect it (OTTR-1573 send-back).
-	const r = await isolatedNetworkPush(mainPath, branch, local, pinnedUrl, [
+	const r = await isolatedNetworkPush(mainPath, branch, local, [
 		"push",
 		// With the lease the update is a fast-forward by construction (the local target
 		// contains the audited tip the remote must still sit at), so the force part of
@@ -4771,13 +4809,15 @@ export async function loadMissingLfs(
 export async function pushBranch(
 	mainPath: string,
 	branch: string,
-	originUrl: string,
+	rawOriginUrl: string,
 	/** Push to a different ref name on origin (OTTR-760: a source PR's head branch); default the branch's own name. */
 	dstBranch: string = branch,
 ): Promise<
 	| { status: "pushed"; output: string }
 	| { status: "failed" | "rejected"; error: string; output?: string }
 > {
+	// The exact destination git receives; the pin check below validates it (send-back #38).
+	const originUrl = resolvePushUrl(mainPath, rawOriginUrl);
 	const sha = async (ref: string) => {
 		const r = await git(
 			["rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
@@ -4802,7 +4842,7 @@ export async function pushBranch(
 	// The push runs isolated (isolatedNetworkPush): git's implicit tracking update and
 	// delete can never resolve a path in the real checkout, so no plant in the
 	// turn-owned tracking chain can redirect them (OTTR-1573 send-back).
-	const r = await isolatedNetworkPush(mainPath, branch, local, originUrl, [
+	const r = await isolatedNetworkPush(mainPath, branch, local, [
 		"push",
 		// Absent a remote-tracking tip (first push of the branch) there is nothing to lease
 		// against: the push itself establishes the branch on origin. A different
@@ -4884,12 +4924,14 @@ export async function deleteRemoteBranch(
 ): Promise<string | null> {
 	if (keep.includes(branch))
 		return `refusing to delete refs/heads/${branch}: the card does not own it (target branch or source-PR head)`;
+	// The exact destination git receives is what the pin check validates (send-back #38).
+	originUrl = resolvePushUrl(mainPath, originUrl);
 	const guard = await checkPinnedRemote(mainPath, originUrl);
 	if (guard !== null) return guard;
 	// The delete push runs isolated (isolatedNetworkPush): git's implicit tracking
 	// delete can never resolve a path in the real checkout, so no plant in the
 	// turn-owned tracking chain can redirect it (OTTR-1573 send-back).
-	const r = await isolatedNetworkPush(mainPath, branch, null, originUrl, [
+	const r = await isolatedNetworkPush(mainPath, branch, null, [
 		"push",
 		originUrl,
 		"--delete",

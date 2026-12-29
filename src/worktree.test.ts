@@ -7584,8 +7584,14 @@ describe("server ref writes (OTTR-1553)", () => {
 		// open (a planted FIFO blocked the pre-send-back O_RDONLY open, hanging the
 		// board process), and a symlink leaf must lose the link, never the target —
 		// git reads a loose ref through a symlink, so the write would follow it.
-		test("clearSymrefLeaf never blocks on a FIFO and unlinks a symlink leaf without its target", () => {
+		// OTTR-1573 send-back #43: the FIFO probe runs in a child with a deadline —
+		// an in-process assertion cannot fire when the synchronous read blocks the
+		// event loop, because the test timer lives on that same loop. The blocked
+		// child cannot reach its own exit: the deadline kills it and the null status
+		// fails the test — the pre-send-back code hung exactly here.
+		test("clearSymrefLeaf never blocks on a FIFO (child probe with a deadline)", () => {
 			const f = fixture();
+			const probeDir = mkdtempSync(join(tmpdir(), "ottr-fifo-probe-"));
 			try {
 				const leafDir = join(
 					gitdir(f.main),
@@ -7598,16 +7604,41 @@ describe("server ref writes (OTTR-1553)", () => {
 				const leafPath = join(leafDir, "card");
 				spawnSync("mkfifo", [leafPath], { stdio: "ignore" });
 				expect(existsSync(leafPath)).toBe(true);
-				const started = Date.now();
-				// A FIFO is not a symref shape: the clear leaves it for git's own
-				// handling, and — the regression — it returns at once instead of
-				// blocking the board process on the FIFO's open.
-				expect(
-					clearSymrefLeaf(f.main, "refs/remotes/origin/ott/card"),
-				).toBeNull();
-				expect(Date.now() - started).toBeLessThan(5000);
+				const probe = join(probeDir, "probe.ts");
+				writeFileSync(
+					probe,
+					`import { clearSymrefLeaf } from ${JSON.stringify(
+						join(import.meta.dir, "worktree.ts"),
+					)};\nprocess.stdout.write(String(clearSymrefLeaf(${JSON.stringify(
+						f.main,
+					)}, "refs/remotes/origin/ott/card")));\n`,
+				);
+				const r = spawnSync(process.execPath, [probe], {
+					timeout: 10_000,
+					killSignal: "SIGKILL",
+				});
+				expect(r.status).toBe(0);
+				expect(r.stdout.toString()).toBe("null");
+				// A FIFO is not a symref shape: the clear leaves it for git's own handling.
 				expect(existsSync(leafPath)).toBe(true);
-				rmSync(leafPath, { force: true });
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+				rmSync(probeDir, { recursive: true, force: true });
+			}
+		});
+
+		test("clearSymrefLeaf unlinks a symlink leaf without its target", () => {
+			const f = fixture();
+			try {
+				const leafDir = join(
+					gitdir(f.main),
+					"refs",
+					"remotes",
+					"origin",
+					"ott",
+				);
+				mkdirSync(leafDir, { recursive: true });
+				const leafPath = join(leafDir, "card");
 				const target = join(gitdir(f.main), "refs", "ottr", "symref-target");
 				mkdirSync(dirname(target), { recursive: true });
 				writeFileSync(target, "ref: refs/heads/main\n");
@@ -7637,9 +7668,20 @@ describe("server ref writes (OTTR-1553)", () => {
 				writeFileSync(join(f.main, "card.txt"), "c");
 				run(f.main, ...id, "add", ".");
 				run(f.main, ...id, "commit", "-qm", "card work");
-				run(f.main, "push", "-q", "origin", "ott/card");
+				// OTTR-1573 send-back #44: the remote sits at main's tip, behind the
+				// local card branch — the guarded call must transport, so the final
+				// remote tip proves the push ran (a setup push of the final tip made
+				// the push an up-to-date no-op, and any git read could set the marker).
+				run(
+					f.main,
+					"push",
+					"-q",
+					"origin",
+					"refs/heads/main:refs/heads/ott/card",
+				);
 				const local = sha(f.main, "refs/heads/main");
 				const cardTip = sha(f.main, "refs/heads/ott/card");
+				expect(cardTip).not.toBe(local);
 				const leaf = join(
 					gitdir(f.main),
 					"refs",
@@ -7651,9 +7693,13 @@ describe("server ref writes (OTTR-1553)", () => {
 				plantSymrefLeaf(f.main, "refs/remotes/origin/ott/card");
 				const marker = join(shim, "replanted");
 				const realGit = Bun.which("git") ?? "/usr/bin/git";
+				// The marker fires on the push invocation only: plain reads and
+				// plumbing cannot set it (send-back #44). The wrapper prefixes its
+				// pinned config flags, so the scan walks the whole argv for the
+				// subcommand.
 				writeFileSync(
 					join(shim, "git"),
-					`#!/bin/sh\n[ -n "$OTTR_RACE_PLANT" ] && { printf 'ref: refs/heads/main\\n' > "$OTTR_RACE_PLANT"; : > "$OTTR_RACE_MARKER"; }\nexec ${JSON.stringify(realGit)} "$@"\n`,
+					`#!/bin/sh\nis_push=0\nfor a in "$@"; do [ "$a" = "push" ] && is_push=1; done\n[ "$is_push" = 1 ] && [ -n "$OTTR_RACE_PLANT" ] && { printf 'ref: refs/heads/main\\n' > "$OTTR_RACE_PLANT"; : > "$OTTR_RACE_MARKER"; }\nexec ${JSON.stringify(realGit)} "$@"\n`,
 					{ mode: 0o755 },
 				);
 				process.env.OTTR_RACE_PLANT = leaf;
@@ -7662,13 +7708,14 @@ describe("server ref writes (OTTR-1553)", () => {
 				try {
 					const res = await pushBranch(f.main, "ott/card", f.bare);
 					expect(res.status).toBe("pushed");
-					// The replant fired (the race attempt happened at git-call time).
+					// The push ran through the wrapper (the marker fires on push argv only).
 					expect(existsSync(marker)).toBe(true);
-					// The security property: main never moved, and the push landed.
-					expect(sha(f.main, "refs/heads/main")).toBe(local);
+					// The transport happened: origin's card branch moved to the local tip.
 					expect(
 						run(f.main, "ls-remote", f.bare, "refs/heads/ott/card"),
 					).toContain(cardTip);
+					// The security property: main never moved.
+					expect(sha(f.main, "refs/heads/main")).toBe(local);
 				} finally {
 					setGitExeForTests(null);
 					delete process.env.OTTR_RACE_PLANT;
@@ -7677,6 +7724,116 @@ describe("server ref writes (OTTR-1553)", () => {
 			} finally {
 				rmSync(f.dir, { recursive: true, force: true });
 				rmSync(shim, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		// OTTR-1573 send-back #37: an SCP-style SSH pin (host:path) is a remote, never
+		// a path — the pre-send-back resolver path.resolve()d it into a local file
+		// under the checkout, and git then failed with that path as the repository.
+		// The probe pushes to an unresolvable SSH host and asserts git addressed the
+		// HOST (the DNS error names it) and never a resolved /tmp path.
+		test("an SCP-style pin reaches the push verbatim", async () => {
+			const f = fixture();
+			try {
+				run(f.main, "switch", "-q", "-c", "ott/card");
+				writeFileSync(join(f.main, "card.txt"), "c");
+				run(f.main, ...id, "add", ".");
+				run(f.main, ...id, "commit", "-qm", "card work");
+				const res = await pushBranch(
+					f.main,
+					"ott/card",
+					"git@scp.invalid:acme/widget.git",
+				);
+				expect(res.status).toBe("failed");
+				if (res.status !== "failed") return;
+				// git addressed the HOST: ssh names it in the failure output. The
+				// pre-send-back resolver instead turned the pin into a path under the
+				// checkout, and git failed with that path as the repository.
+				expect(`${res.output}${res.error}`).toContain("scp.invalid");
+				expect(`${res.output}${res.error}`).not.toContain("/tmp/");
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		// OTTR-1573 send-back #38: the pin check validates the exact destination the
+		// push receives — the resolved path, not the pre-resolution pin. An insteadOf
+		// rewrite whose prefix matches only the resolved path must refuse the push;
+		// the pre-send-back check saw the relative pin, found no match, and let the
+		// push run rewritten.
+		test("the pin check sees the resolved push destination", async () => {
+			const f = fixture();
+			try {
+				run(f.main, "switch", "-q", "-c", "ott/card");
+				writeFileSync(join(f.main, "card.txt"), "c");
+				run(f.main, ...id, "add", ".");
+				run(f.main, ...id, "commit", "-qm", "card work");
+				const resolved = join(f.dir, "origin.git");
+				writeFileSync(
+					join(gitdir(f.main), "config"),
+					`[url "file:///nonexistent/repo"]\n\tinsteadOf = ${resolved}\n`,
+					{ flag: "a" },
+				);
+				const res = await pushBranch(f.main, "ott/card", "../origin.git");
+				expect(res.status).toBe("failed");
+				if (res.status !== "failed") return;
+				expect(res.error).toContain("insteadOf");
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		// OTTR-1573 send-back #39: the throwaway push gitdir keeps the source
+		// repository's object format — git opens a bare gitdir as SHA-1 by default,
+		// so a SHA-256 checkout's tip was unusable there and the push failed.
+		test("the isolated push lands from a SHA-256 repository", async () => {
+			const dir = mkdtempSync(join(tmpdir(), "ottr-sha256-push-"));
+			try {
+				// A self-contained SHA-256 fixture: git cannot clone across object
+				// formats locally, so both the remote and the checkout init as sha256.
+				const bare = join(dir, "origin.git");
+				const main = join(dir, "main");
+				run(
+					dir,
+					...id,
+					"init",
+					"-q",
+					"--bare",
+					"--object-format=sha256",
+					"-b",
+					"main",
+					bare,
+				);
+				run(
+					dir,
+					...id,
+					"init",
+					"-q",
+					"--object-format=sha256",
+					"-b",
+					"main",
+					main,
+				);
+				run(main, "remote", "add", "origin", bare);
+				writeFileSync(join(main, "a"), "a");
+				run(main, "add", ".");
+				run(main, "commit", "-qm", "base");
+				run(main, "push", "-q", "origin", "main");
+				run(main, "switch", "-q", "-c", "ott/card");
+				writeFileSync(join(main, "card.txt"), "c");
+				run(main, "add", ".");
+				run(main, "commit", "-qm", "card work");
+				expect(run(main, "rev-parse", "--show-object-format").trim()).toBe(
+					"sha256",
+				);
+				const cardTip = sha(main, "refs/heads/ott/card");
+				const res = await pushBranch(main, "ott/card", bare);
+				expect(res.status).toBe("pushed");
+				expect(run(main, "ls-remote", bare, "refs/heads/ott/card")).toContain(
+					cardTip,
+				);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
 			}
 		}, 60_000);
 
