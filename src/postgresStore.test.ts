@@ -96,6 +96,25 @@ try {
   assert.deepEqual((await global.gateSlotView()).queue.map(row => row.task), ['g-queued']);
   await global.gateSlotDropTask(project, 'g-queued');
   assert.deepEqual(await global.gateSlotView(), { holder: null, queue: [] });
+  // OTTR-1456 operator rule: a queue-mode head whose claim is more than 60
+  // seconds old hands the free gate to the first poll waiter; the head row
+  // keeps its place. The same sequence runs on both engines.
+  const staleAt = gateNow + 20;
+  await global.gateSlotQueueStamp({ project, task: 'stale-head', turn: 61, class: 'suite', now: staleAt });
+  assert.deepEqual(await global.gateSlotClaimHead(project, 'stale-head', staleAt + 1), { claimed: true });
+  assert.deepEqual(await global.gateSlotAcquire({ project, task: 'stale-poll', turn: 62, class: 'suite', now: staleAt + 2 }), { status: 'queued', position: 2 });
+  assert.deepEqual(await global.gateSlotAcquire({ project, task: 'stale-poll', turn: 62, class: 'suite', now: staleAt + 1 + 59_000 }), { status: 'queued', position: 2 });
+  assert.deepEqual(await global.gateSlotAcquire({ project, task: 'stale-poll', turn: 62, class: 'suite', now: staleAt + 1 + 61_000 }), { status: 'granted' });
+  assert.deepEqual(await global.gateSlotView(), {
+    holder: { project, task: 'stale-poll', turn: 62, class: 'suite', acquiredAt: staleAt + 1 + 61_000 },
+    queue: [
+      { slotId: 'host', project, task: 'stale-head', turn: 61, class: 'suite', mode: 'queue', requestedAt: staleAt, claimedAt: staleAt + 1 },
+    ],
+  });
+  assert.deepEqual(await global.gateSlotRelease(project, 'stale-poll', 62, 0), { freed: true });
+  assert.deepEqual(await global.gateSlotAcquire({ project, task: 'stale-head', turn: 61, class: 'suite', now: staleAt + 1 + 62_000 }), { status: 'granted' });
+  assert.deepEqual(await global.gateSlotRelease(project, 'stale-head', 61, 0), { freed: true });
+  assert.deepEqual(await global.gateSlotView(), { holder: null, queue: [] });
   await store.setSettings({ displayName: 'λ', maxParallel: 4, copyExtra: ["O'Brien"] });
   await store.setSettings({ displayName: 'changed' });
   assert.equal((await store.getSettings()).displayName, 'changed');

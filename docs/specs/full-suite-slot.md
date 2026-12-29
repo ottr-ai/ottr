@@ -937,3 +937,37 @@ hook sits in the slot helpers. The tick fingerprints the watched WAL files
 changed. Two limits follow. The view is at most one tick (5 s) behind a
 slot write. On PostgreSQL the global store has no WAL file, so the tick
 cannot see a slot write: the view there changes with the next other frame.
+
+## Stale queue-head hand to the first poll waiter (OTTR-1456, 2027-01-01)
+
+An idle gate can sit behind a queue-mode head whose claim went stale: the
+tick claimed the head, the scheduler could not start the card, and the row
+kept the claim. The operator rule for the store grant adds one case to
+`GlobalStore.gateSlotAcquire`: when the gate is free for the requester's
+class, the head row has mode `queue`, its `claimed_at` is more than 60
+seconds old (`GATE_STALE_CLAIM_MS`), and the requester is the first poll
+waiter in queue order (`requested_at, task_id`), the gate grants to the
+requester. The head row keeps its `requested_at`, its claim and its place;
+its own acquire still grants through the head rule, so the blocked card
+returns to normal order the moment its card can start.
+
+The rule reads only columns that exist. It stores no refusal, asks no
+scheduler, and adds no table, column, or mark; the acquire retry loop
+already re-runs every 500 ms, so the rule needs no extra signal. Identity
+stays project-qualified end to end: a card with the same id in another
+project never matches the head row or the first-poll row.
+
+Operator fallback used for the queue-mode extension: the 2027-01-01 night
+case (a head at its project's parallel limit, below-limit queue waiters
+behind it, no poll waiter) needs each waiter project's running-turn count
+and `maxParallel`. Both live in the per-project stores; the global store
+holds only holders and waiters, so the extension needs cross-store
+plumbing in the grant path — more than a few lines. That extension ships
+separately; this change grants poll waiters only.
+
+Acceptance: the five operator tests in `src/gateSlot.test.ts` (61 s grant
+with the head row unchanged, 59 s stays queued, two simultaneous waiters
+grant exactly one, head-first again after the bypass holder releases,
+same-id card in another project never matches) and the same sequence
+mirrored in `src/postgresStore.test.ts`. The 61 s test and the
+head-first-again test fail without the new grant case.

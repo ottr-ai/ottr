@@ -27,6 +27,11 @@ import { StoreQueue } from "./storeQueue.ts";
  * OTTR-1552 (docs/specs/full-suite-slot.md "Second suite slot setting"); its
  * waiters share the family id. */
 const GATE_SLOT_ID = "host";
+/** A queue head's claim older than this is a hand-off that went nowhere: the
+ * scheduler claimed the row and never started the card (OTTR-1456 operator
+ * rule). The store cannot see the scheduler's dispatch state, so the age is
+ * the only stuck signal the grant rule may use. */
+const GATE_STALE_CLAIM_MS = 60_000;
 
 /** The gate slot tables in the fresh global DDL. Timestamps are INTEGER epoch ms,
  * turns are INTEGER ids. CREATE TABLE IF NOT EXISTS never updates a live database,
@@ -479,7 +484,10 @@ export class GlobalStore {
 					: !mutationActive && suiteActive < capacity;
 			const head = await this.db
 				.query<
-					Pick<GateSlotQueueDbRow, "project" | "task_id" | "turn">,
+					Pick<
+						GateSlotQueueDbRow,
+						"project" | "task_id" | "turn" | "mode" | "claimed_at"
+					>,
 					[string]
 				>(QUEUE_HEAD_SQL)
 				.get(GATE_SLOT_ID);
@@ -512,6 +520,50 @@ export class GlobalStore {
 					g.now,
 				]);
 				return { status: "granted" };
+			}
+			// OTTR-1456 (operator rule): a free gate hands past a stuck queue-mode
+			// head. The head's claim marks the scheduler's hand-off; when that
+			// claim is more than 60 seconds old and the row still queues, the
+			// hand-off went nowhere. The first poll waiter in queue order then
+			// takes the free unit, because a poll waiter needs no new scheduler
+			// pick. The head row keeps its requested_at, its claim and its place;
+			// its own acquire still grants through the head rule above. The
+			// scheduler's dispatch state (a card that runs, a project's parallel
+			// limit) lives in the project stores, so this rule cannot see it and
+			// stays poll-only (operator fallback: ship the first rule alone).
+			if (
+				eligible &&
+				head !== null &&
+				!ownHead &&
+				head.mode === "queue" &&
+				head.claimed_at !== null &&
+				g.now - head.claimed_at > GATE_STALE_CLAIM_MS
+			) {
+				const firstPoll = await this.db
+					.query<{ project: string; task_id: string }, [string]>(
+						"SELECT project, task_id FROM gate_slot_queue WHERE slot_id = ? AND mode = 'poll' ORDER BY requested_at, task_id LIMIT 1",
+					)
+					.get(GATE_SLOT_ID);
+				if (
+					firstPoll !== null &&
+					firstPoll.project === g.project &&
+					firstPoll.task_id === g.task
+				) {
+					await this.db.run(
+						"DELETE FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ?",
+						[GATE_SLOT_ID, g.project, g.task],
+					);
+					await this.db.run(HOLDER_UPSERT_SQL, [
+						GATE_SLOT_ID,
+						g.project,
+						g.task,
+						g.turn,
+						g.class,
+						g.now,
+						g.now,
+					]);
+					return { status: "granted" };
+				}
 			}
 			// The base queue branch: upsert the poll waiter and answer queued.
 			// The rank counts every holder RAW (a dead predecessor keeps its
