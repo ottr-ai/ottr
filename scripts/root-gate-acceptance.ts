@@ -272,6 +272,12 @@ async function main(): Promise<void> {
 		// fixtures drop to second uids, whose exec and temp access traverse this
 		// dir — the image default /tmp has failed the drop on some hosts.
 		"mkdir -p /tmp/rt && chmod 0777 /tmp/rt && export TMPDIR=/tmp/rt && " +
+		// OTTR-1573: the clone is foreign-owned inside the uid-0 container, so git
+		// needs the safe.directory pin; it names exactly the mounted clone (a
+		// wildcard would also trust the suite's foreign-owned fixtures and defeat
+		// worktree.test.ts's foreign-UID control), the same pin ci.yml's root-tests
+		// job exports for the workspace checkout.
+		"export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/src && " +
 		"bun install --frozen-lockfile && bun test --timeout 20000";
 
 	// Fresh log per script invocation; the three runs (suite, plant red,
