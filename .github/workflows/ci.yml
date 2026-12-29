@@ -104,7 +104,11 @@ jobs:
           # every repo read with "dubious ownership" (OTTR-1573): the marker
           # scan's git ls-files fails, and so does any git-shelling child.
           # The pin exports inside the container shell because a step env
-          # does not cross the docker run boundary without --env flags.
+          # does not cross the docker run boundary without --env flags. The
+          # value names exactly the mounted checkout: a wildcard would also
+          # trust the suite's temp fixtures and defeat the foreign-UID control
+          # in worktree.test.ts, which needs git to refuse a foreign-owned
+          # repository (OTTR-1573 send-back).
           docker run --rm --user 0:0 --entrypoint /bin/sh \
             -v "$GITHUB_WORKSPACE:/src" -w /src ottr-worker:ci \
-            -c 'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="*" && bun install --frozen-lockfile && bun test --timeout 20000'
+            -c 'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="/src" && bun install --frozen-lockfile && bun test --timeout 20000'

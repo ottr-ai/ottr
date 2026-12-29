@@ -24,8 +24,27 @@ const postgresTestImage =
 	"docker.io/library/postgres:19.0@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e";
 const ci = Bun.YAML.parse(
 	readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8"),
-) as { jobs: { check: Service } };
+) as { jobs: { check: Service; "root-tests": Service } };
 const ciCheck = ci.jobs.check;
+const ciRootTests = ci.jobs["root-tests"];
+
+test("the root suite's git trust names exactly the mounted checkout (OTTR-1573 send-back)", () => {
+	// The uid-0 docker run needs git to accept the runner-owned checkout mounted
+	// at /src, and it must trust nothing more: the suite's temp fixtures stay
+	// foreign-owned on purpose, and worktree.test.ts's foreign-UID control needs
+	// git to refuse them even inside this container.
+	const runSteps = (ciRootTests.steps as Service[]).filter(
+		(s) => typeof s?.run === "string",
+	);
+	const suiteStep = runSteps.find((s) =>
+		(s.run as string).includes("bun test"),
+	);
+	expect(suiteStep).toBeDefined();
+	const script = suiteStep?.run as string;
+	expect(script).toContain('GIT_CONFIG_VALUE_0="/src"');
+	expect(script).not.toContain('GIT_CONFIG_VALUE_0="*"');
+	expect(script).toContain("GIT_CONFIG_KEY_0=safe.directory");
+});
 
 /** A compose service that must exist: a missing sidecar service fails the pin loudly. */
 function svc(name: string): Service {
