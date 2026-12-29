@@ -1017,6 +1017,25 @@ describe("create_task tool", () => {
 		expect(text(out)).toContain("x");
 		expect(body).toEqual({ prompt, followUpOf: "t" });
 	});
+
+	test("files a prompt whose text names a different scheme, notlocal://", async () => {
+		// Send-back fix (OTTR-1687): the matcher reads the URI scheme, so a
+		// scheme like notlocal:// — not this session's folder — files.
+		setEnv({
+			OTTR_BOARD_URL: "http://127.0.0.1:4747",
+			OTTR_PROJECT: "p",
+			OTTR_TASK_ID: "t",
+		});
+		let body: unknown = null;
+		globalThis.fetch = (async (_url: string | URL, init: RequestInit) => {
+			body = JSON.parse(String(init.body));
+			return new Response(JSON.stringify({ id: "y" }), { status: 200 });
+		}) as unknown as typeof fetch;
+		const prompt = `Re-run the loader at notlocal://asset and continue${acceptance}`;
+		const out = await fakePi().create_task!.execute("t1", { prompt });
+		expect(text(out)).toContain("y");
+		expect(body).toEqual({ prompt, followUpOf: "t" });
+	});
 });
 
 describe("trending scout tools", () => {
@@ -1554,6 +1573,25 @@ describe("propose_task tool in review runs", () => {
 		});
 		expect(text(ok)).toContain("Recorded.");
 	});
+
+	test("a lead validation record that cites local:// evidence records", async () => {
+		// Send-back fix (OTTR-1687): a review run's lead validation results
+		// (src/auditLeads.ts, first line "Validation: #<lead id> <outcome>")
+		// update an existing lead and file no card, so the local:// check does
+		// not reject them. A plain finding still refuses.
+		process.env.OTTR_REVIEW = "1";
+		const tools = await freshTools();
+		const out = await tools.propose_task!.execute("t1", {
+			prompt: `Validation: #P1-9 refuted\nThe job output shows the loader reads the repo copy, not the removed local://stage.bin path.${acceptance}`,
+			rank: 1,
+		});
+		expect(text(out)).toContain("Recorded.");
+		const finding = await tools.propose_task!.execute("t2", {
+			prompt: `Finding: a finding card staged data at local://big.bin${acceptance}`,
+			rank: 2,
+		});
+		expect(text(finding)).toContain("references local://");
+	});
 });
 
 describe("hasAcceptanceSection", () => {
@@ -1600,9 +1638,9 @@ describe("sweepRecordValidationError", () => {
 });
 
 describe("propose_task tool in sweep runs", () => {
-	test("a verdict prompt that references local:// refuses; a clean verdict records", async () => {
+	test("a verdict whose card draft references local:// refuses; a clean verdict records", async () => {
 		// OTTR-1687: a verdict's card drafts become cards through the operator's
-		// apply step, so the whole verdict record refuses a local:// reference.
+		// apply step, so a draft that references local:// refuses.
 		process.env.OTTR_SWEEP = "1";
 		const tools = fakePi();
 		const refused = await tools.propose_task!.execute("t1", {
@@ -1615,6 +1653,29 @@ describe("propose_task tool in sweep runs", () => {
 			prompt: "Sweep: #P1-1 done\nevidence",
 		});
 		expect(text(ok)).toContain("Recorded.");
+	});
+
+	test("a done verdict that cites a removed local:// link as evidence records", async () => {
+		// Send-back fix (OTTR-1687): only the card drafts file (the operator
+		// applies them). Evidence text files nothing, so a done verdict whose
+		// evidence cites a removed local:// link records.
+		process.env.OTTR_SWEEP = "1";
+		const tools = fakePi();
+		const out = await tools.propose_task!.execute("t1", {
+			prompt:
+				"Sweep: #P1-2 done\nThe card's data moved into the repo; the removed link local://old.json no longer resolves.",
+		});
+		expect(text(out)).toContain("Recorded.");
+	});
+
+	test("a verdict whose second draft references local:// refuses", async () => {
+		process.env.OTTR_SWEEP = "1";
+		const tools = fakePi();
+		const refused = await tools.propose_task!.execute("t1", {
+			prompt:
+				"Sweep: #P1-3 partial\nfirst draft is clean\n--- card draft ---\nDraft one without the scheme\n--- card draft ---\nDraft two fetches local://late.bin",
+		});
+		expect(text(refused)).toContain("references local://");
 	});
 });
 
@@ -1646,6 +1707,27 @@ describe("localRefValidationError", () => {
 		).toBeNull();
 		expect(localRefValidationError("p", "create_task")).toBeNull();
 		expect(localRefValidationError(undefined, "create_task")).toBeNull();
+	});
+
+	test("a different URI scheme that merely contains the word local passes", () => {
+		// Send-back fix (OTTR-1687): the match reads the URI scheme (RFC 3986:
+		// ALPHA / DIGIT / "+" / "-" / "." before "local" name another scheme),
+		// so notlocal:// is not a reference to this session's folder.
+		expect(
+			localRefValidationError("see notlocal://asset", "create_task"),
+		).toBeNull();
+		expect(
+			localRefValidationError("try ssh+local://host", "create_task"),
+		).toBeNull();
+		expect(
+			localRefValidationError("mirror x.local://asset", "create_task"),
+		).toBeNull();
+		expect(
+			localRefValidationError("read local://payload", "create_task"),
+		).toContain("references local://");
+		expect(
+			localRefValidationError("(local://payload)", "create_task"),
+		).toContain("references local://");
 	});
 });
 

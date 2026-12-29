@@ -10,6 +10,11 @@ import {
 	hasAcceptanceSection,
 	parseProjectRoots,
 } from "../src/acceptanceReach.ts";
+// The strict first-line readers the board's settle applies to a review run's
+// records (auditLeads) and a sweep run's records (inboxSweep). The local://
+// scope follows exactly what files, so it needs the same readers here.
+import { validationResult } from "../src/auditLeads.ts";
+import { sweepResult } from "../src/inboxSweep.ts";
 // The production check parser: a leaf module (no node or server imports).
 import { parseProductionCheck } from "../src/productionCheck.ts";
 // The read_project_tree snapshot rules: a leaf module (node builtins only).
@@ -439,18 +444,33 @@ export function sweepRecordValidationError(prompt: unknown): string | null {
 // card runs in a fresh session — ALAT-288 staged a tarball as local://…, the filed
 // cards searched everywhere they could read, and one stalled 17 hours. Every tool
 // that files a card from prompt text checks this before it files or records.
-// Returns the ready-to-show error text or null.
+// The character before "local" must not be one a URI scheme can hold (RFC 3986:
+// ALPHA / DIGIT / "+" / "-" / "."), so a scheme such as notlocal:// or x.local://
+// is not this session's folder. Returns the ready-to-show error text or null.
+const LOCAL_REF_PATTERN = /(^|[^A-Za-z0-9+.-])local:\/\//i;
+
 export function localRefValidationError(
 	prompt: unknown,
 	tool: string,
 ): string | null {
 	if (typeof prompt !== "string") return null;
-	if (!prompt.toLowerCase().includes("local://")) return null;
+	if (!LOCAL_REF_PATTERN.test(prompt)) return null;
 	return (
 		"Error: the prompt references local://, and only this session's folder holds that path. " +
 		"A new card runs in a fresh session that cannot read it. " +
 		`Put the content into the prompt, or commit the file to a branch the card can read, and call ${tool} again.`
 	);
+}
+
+// The local:// check for one propose_task record. A review run's lead validation
+// record (src/auditLeads.ts) updates an existing lead and files no card, so it is
+// exempt; every other retro or review record files its prompt as a card.
+function filingLocalRefError(
+	prompt: string,
+	reviewMode: boolean,
+): string | null {
+	if (reviewMode && validationResult(prompt) !== null) return null;
+	return localRefValidationError(prompt, "propose_task");
 }
 
 // An optional productionCheck must parse: the retro files its proposal after the run,
@@ -474,7 +494,7 @@ function proposeValidationError(
 	return (
 		promptValidationError(params) ??
 		acceptanceError(prompt, "propose_task") ??
-		localRefValidationError(prompt, "propose_task") ??
+		filingLocalRefError(prompt, reviewMode) ??
 		modelValidationError(params) ??
 		projectValidationError(params, knownProjects) ??
 		reachValidationError(params) ??
@@ -494,11 +514,24 @@ function proposeModeValidationError(
 	sweepMode: boolean,
 	reviewMode: boolean,
 ): string | null {
-	return sweepMode
-		? (promptValidationError(params) ??
-				sweepRecordValidationError(params.prompt) ??
-				localRefValidationError(params.prompt, "propose_task"))
-		: proposeValidationError(params, reviewMode, retroKnownProjects());
+	if (!sweepMode)
+		return proposeValidationError(params, reviewMode, retroKnownProjects());
+	const shapeError =
+		promptValidationError(params) ?? sweepRecordValidationError(params.prompt);
+	if (shapeError !== null) return shapeError;
+	// Only a verdict's card drafts become cards: the operator applies them from
+	// the run card's table, and the board files each draft's text. The verdict
+	// line and the evidence file nothing, so the local:// check reads the drafts
+	// the board's own reader parses; a prompt that parses to no verdict records
+	// nothing the board files.
+	if (typeof params.prompt !== "string") return null;
+	const record = sweepResult(params.prompt);
+	if (record === null) return null;
+	for (const draft of record.drafts) {
+		const draftError = localRefValidationError(draft, "propose_task");
+		if (draftError !== null) return draftError;
+	}
+	return null;
 }
 
 // The propose_task success text per run mode: what becomes of the record.

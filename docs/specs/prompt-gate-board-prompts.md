@@ -83,11 +83,16 @@ outside check.
      line. A call without one returns a clear error text and files no card, so the
      agent fixes it in the same turn.
    - The same tools, and propose_repo (the trending scout files its proposal as a
-     card), refuse a prompt that references `local://` (OTTR-1687). omp resolves
-     that URI inside the running session's own folder only, and a new card runs
-     in a fresh session that cannot read it. The error names the two ways that
-     work: put the content into the prompt, or commit the file to a branch that
-     the card can read.
+     card), refuse a `local://` reference in the text that files (OTTR-1687). omp
+     resolves that URI inside the running session's own folder only, and a new
+     card runs in a fresh session that cannot read it. The match reads the URI
+     scheme, so a scheme such as `notlocal://` passes. The scope follows what
+     files: the whole prompt for create_task, retro proposals and review
+     findings; only a sweep verdict's card drafts, because its evidence files
+     nothing; and a review run's lead validation records stay exempt, because
+     they update an existing lead and file no card (src/auditLeads.ts). The
+     error names the two ways that work: put the content into the prompt, or
+     commit the file to a branch that the card can read.
 
 ## Boundaries and error cases
 
