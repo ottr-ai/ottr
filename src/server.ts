@@ -1552,6 +1552,9 @@ const app = await createApp({
 	hostFaults: () => supervisor.hostFaults(),
 	// OTTR-1573: the target branches' red-CI warning lines for the state frame.
 	ciBranchWarnings: () => supervisor.ciBranchWarnings(),
+	// OTTR-1573 send-back #30: a watch state change rebuilds the state frame for
+	// idle clients, like a store write does.
+	ciBranchVersion: () => supervisor.ciBranchVersion(),
 	// The /system view's live runs: the loop keys entries `${project}/${id}`; split at the first "/".
 	liveRuns: () =>
 		[...loop.running].map(([key, e]) => {

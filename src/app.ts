@@ -959,6 +959,10 @@ interface AppDeps {
 	hostFaults?: () => HostFault[];
 	/** OTTR-1573: the supervisor's red-CI warning lines for the state frame; absent = none. */
 	ciBranchWarnings?: () => string[];
+	/** OTTR-1573 send-back #30: bumped on every branch-watch state change, so the
+	 * publish gate rebuilds the state frame for an idle client when a red lands or
+	 * clears; absent = never rebuilds for CI. */
+	ciBranchVersion?: () => number;
 	/** The board's live runs (project, id, runner hostname or "server", Stryker progress), so the
 	 * /system view can name the runs waiting on a runner's mutation lock; absent = none. */
 	liveRuns?: () => LiveRun[];
@@ -5897,6 +5901,11 @@ export async function createApp(deps: AppDeps) {
 	let stateVersion = 0;
 	/** Version of the last built frame; -1 = nothing built yet, so the first build always runs. */
 	let builtVersion = -1;
+	/** OTTR-1573 send-back #30: the CI-watch version the last build carried; -1 =
+	 * nothing built yet. A branch-watch state change (a red lands or clears) never
+	 * touches the store, so the store-version skip would leave an idle client on a
+	 * stale frame; the CI version folds into the same gate. */
+	let builtCiVersion = -1;
 	/** Test seam: how often the state rebuilt (GET-triggered or publish-triggered,
 	 * one increment per completed build; OTTR-866). */
 	let builds = 0;
@@ -9158,7 +9167,10 @@ export async function createApp(deps: AppDeps) {
 			)
 		)
 			return false;
-		if (builtVersion === stateVersion) {
+		// OTTR-1573 send-back #30: a CI-watch state change opens the gate like a store
+		// write does — the supervisor bumps its version on every watch state change.
+		const ciVersion = deps.ciBranchVersion?.() ?? builtCiVersion;
+		if (builtVersion === stateVersion && builtCiVersion === ciVersion) {
 			// OTTR-866: no publishSoon since the last build, so no store write can have
 			// landed (guarded() fires it after every mutation; the scheduler tick
 			// re-opens the gate on its flag and settle edges, OTTR-884). Skip the rebuild
@@ -9178,8 +9190,10 @@ export async function createApp(deps: AppDeps) {
 		}
 		// The version the build observed at its start, not the live one: a mutation
 		// landing mid-build bumped stateVersion, so the gate must stay open for the
-		// next call (OTTR-866).
+		// next call (OTTR-866). The CI version reads at build START for the same
+		// reason (send-back #30).
 		builtVersion = entry.version;
+		builtCiVersion = ciVersion;
 		const state = entry.state;
 		// The prune runs on every publish, consumers or not: a card that leaves needs_you and
 		// comes back with the same key must light the bell again, also on a board polled over
