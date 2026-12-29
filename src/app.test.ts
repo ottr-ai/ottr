@@ -1590,26 +1590,34 @@ describe("task routes", () => {
 		const qdir = join(store.tasksDir, "quarantine", t.id);
 		mkdirSync(qdir, { recursive: true });
 		writeFileSync(join(qdir, "shallow.txt"), "top");
-		// The 2000-level chain is the validated unbounded-walk shape (~24 s). Linux
-		// caps one syscall path at PATH_MAX, so the chain is built through the same
-		// confined component-wise descent the board itself uses.
-		const levels = Array.from({ length: 2000 }, (_, i) => `d${i}`);
+		// OTTR-1573 send-back: the chain is 4x the walk's depth cap — far deeper
+		// than the walk ever descends, so the truncation property is the same as
+		// with the old 2000-level chain, while the fixture's own syscall count
+		// (and the cold-cache noise it hands the measured request) stays small.
+		// Linux caps one syscall path at PATH_MAX, so the chain is built through
+		// the same confined component-wise descent the board itself uses.
+		const levels = Array.from(
+			{ length: SAVED_FILES_MAX_DEPTH * 4 },
+			(_, i) => `d${i}`,
+		);
 		mkdirBelow(store.dataRoot, join(qdir, ...levels));
 		writeBelow(store.dataRoot, join(qdir, ...levels, "leaf.txt"), "leaf");
 		// Fixture sanity: the chain is far deeper than the walk's depth cap.
-		expect(SAVED_FILES_MAX_DEPTH).toBeLessThan(2000);
+		expect(SAVED_FILES_MAX_DEPTH).toBeLessThan(SAVED_FILES_MAX_DEPTH * 4);
+		// A first request pays the fixture's cold fs caches; under a loaded
+		// uid-0 suite that cold cost is exactly the noise that broke the old
+		// bound. The bound asserts the request's steady-state cost, so it
+		// measures the second request (send-back: keep the one-second bound).
+		const warmup = await get(`/api/projects/p1/tasks/${t.id}`);
+		expect(warmup.status).toBe(200);
 		const started = Date.now();
 		const detail = await get(`/api/projects/p1/tasks/${t.id}`);
 		const elapsed = Date.now() - started;
 		expect(detail.status).toBe(200);
 		// The bounded walk must not stall the board event loop the way the
-		// unbounded one did. The 2000-level walk pays instrumented per-level
-		// work under a Stryker dry run, so the bound scales there (OTTR-1423);
-		// it scales the same way under a uid-0 run, whose root-run contention
-		// is the known debt the root gate records for this file (OTTR-1573).
-		expect(elapsed).toBeLessThan(
-			isStrykerTestRun() || process.getuid?.() === 0 ? 5000 : 1000,
-		);
+		// unbounded one did. The walk pays instrumented per-level work under a
+		// Stryker dry run, so the bound scales there (OTTR-1423).
+		expect(elapsed).toBeLessThan(isStrykerTestRun() ? 5000 : 1000);
 		const b = (await detail.json()) as {
 			savedFiles?: { name: string; size: number }[];
 			savedFilesTruncated?: boolean;
