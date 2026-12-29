@@ -4100,6 +4100,14 @@ async function mergePushPreflight(
 		};
 	// The exact destination git receives; the pin check validates it (send-back #38),
 	// and every downstream use — the LFS upload, the push args — pushes to it.
+	// The option-like refusal sees the RAW pin first: a resolved option is a path
+	// that no longer starts with a dash (send-back #50).
+	const optionPin = refuseOptionPin(originUrl);
+	if (optionPin !== null)
+		return {
+			status: "failed",
+			error: optionPin,
+		};
 	originUrl = resolvePushUrl(mainPath, originUrl);
 	const guard = await checkPinnedRemote(mainPath, originUrl);
 	if (guard !== null) return { status: "failed", error: guard };
@@ -4120,6 +4128,32 @@ async function mergePushPreflight(
 function resolvePushUrl(mainPath: string, originUrl: string): string {
 	if (/^[^/]*:/.test(originUrl) || originUrl.startsWith("/")) return originUrl;
 	return path.resolve(mainPath, originUrl);
+}
+
+/** The throwaway push gitdir's config for one repository's formats
+ * (OTTR-1573 send-back #51): the compatibility format is always kept — a
+ * sha256 repository keeps its sha1 compat written out, a sha1 repository with
+ * a sha256 compat keeps it — and the object format rides along explicitly. A
+ * plain sha1 repository needs no config at all: git reads extensions only at
+ * repositoryformatversion 1, and a v1-only extension at version 0 makes git
+ * refuse the repository ("" = write nothing). Exported pure for the
+ * format-retention tests. */
+export function pushGitdirConfig(format: string, compat: string): string {
+	if (format === "sha1" && compat === "") return "";
+	const compatLine = compat === "" ? "" : `\n\tcompatobjectformat = ${compat}`;
+	return `[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = ${format}${compatLine}\n`;
+}
+
+/** OTTR-1573 send-back #50: the option-like refusal must see the pin the OPERATOR
+ * pinned, before any resolution — path.resolve(mainPath, "--upload-pack=x") is an
+ * absolute path that no longer starts with a dash, so a check after resolution
+ * would treat an option as a local repository. Every push entry runs this on the
+ * raw pin before resolvePushUrl; checkPinnedRemote keeps the same refusal for
+ * direct callers. Pure. */
+function refuseOptionPin(originUrl: string): string | null {
+	return originUrl.startsWith("-")
+		? `the pinned origin ${originUrl} is not a URL or path; re-pin the origin remote`
+		: null;
 }
 
 /**
@@ -4167,21 +4201,11 @@ async function isolatedNetworkPush(
 		};
 		const format = await gitFormat("--show-object-format");
 		const compat = await gitFormat("--show-compat-object-format");
-		if (format !== "" && format !== "sha1") {
-			// repositoryformatversion = 1 is what makes git read the extensions
-			// section at all; without it the temp repo stays SHA-1 and the push
-			// hangs up on the hash mismatch.
-			writeFileSync(
-				path.join(dir, "config"),
-				`[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = ${format}\n`,
-			);
-			if (compat !== "" && compat !== "sha1")
-				writeFileSync(
-					path.join(dir, "config"),
-					`[extensions]\n\tcompatobjectformat = ${compat}\n`,
-					{ flag: "a" },
-				);
-		}
+		// OTTR-1573 send-back #51: the compatibility format is kept explicitly; a
+		// plain sha1 repository writes no config at all (an extensions line at
+		// repositoryformatversion 0 makes git refuse the repository).
+		const config = format === "" ? "" : pushGitdirConfig(format, compat);
+		if (config !== "") writeFileSync(path.join(dir, "config"), config);
 		const headParts = branch.split("/");
 		mkdirSync(path.join(dir, "refs", "heads", ...headParts.slice(0, -1)), {
 			recursive: true,
@@ -4817,6 +4841,8 @@ export async function pushBranch(
 	| { status: "failed" | "rejected"; error: string; output?: string }
 > {
 	// The exact destination git receives; the pin check below validates it (send-back #38).
+	const optionPin = refuseOptionPin(rawOriginUrl);
+	if (optionPin !== null) return { status: "failed", error: optionPin };
 	const originUrl = resolvePushUrl(mainPath, rawOriginUrl);
 	const sha = async (ref: string) => {
 		const r = await git(
@@ -4925,6 +4951,9 @@ export async function deleteRemoteBranch(
 	if (keep.includes(branch))
 		return `refusing to delete refs/heads/${branch}: the card does not own it (target branch or source-PR head)`;
 	// The exact destination git receives is what the pin check validates (send-back #38).
+	// The option-like refusal sees the RAW pin first (send-back #50).
+	const optionPin = refuseOptionPin(originUrl);
+	if (optionPin !== null) return optionPin;
 	originUrl = resolvePushUrl(mainPath, originUrl);
 	const guard = await checkPinnedRemote(mainPath, originUrl);
 	if (guard !== null) return guard;

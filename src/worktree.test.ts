@@ -94,6 +94,7 @@ import {
 	pinnedDefaultBranch,
 	planKeptFinish,
 	pushBranch,
+	pushGitdirConfig,
 	quarantineUntracked,
 	rebaseTargetBranch,
 	recordLandedPush,
@@ -168,6 +169,33 @@ describe("gitExe", () => {
 		expect(gitExe(null)).toBe("git");
 		if (process.platform !== "win32") return;
 		expect(gitExe("Q:\\nowhere\\git.exe")).toBe("Q:\\nowhere\\git.exe");
+	});
+});
+
+// OTTR-1573 send-back #51: the throwaway push gitdir writes both formats
+// explicitly — a sha256 repository keeps its sha1 compatibility written out,
+// a sha1 repository with a sha256 compat keeps it (the old shape dropped the
+// whole section for sha1), and a plain sha1 repository stays plain.
+describe("pushGitdirConfig", () => {
+	test("keeps sha1 compatibility for a sha256 repository", () => {
+		const config = pushGitdirConfig("sha256", "sha1");
+		expect(config).toContain("objectformat = sha256");
+		expect(config).toContain("compatobjectformat = sha1");
+		expect(config).toContain("repositoryformatversion = 1");
+	});
+
+	test("keeps a sha256 compatibility format for a sha1 repository", () => {
+		const config = pushGitdirConfig("sha1", "sha256");
+		expect(config).toContain("objectformat = sha1");
+		expect(config).toContain("compatobjectformat = sha256");
+		expect(config).toContain("repositoryformatversion = 1");
+	});
+
+	test("a plain sha1 repository writes no config", () => {
+		// An extensions line at repositoryformatversion 0 makes git refuse the
+		// repository ("repo version is 0, but v1-only extension found"), so the
+		// plain default case writes nothing at all.
+		expect(pushGitdirConfig("sha1", "")).toBe("");
 	});
 });
 
@@ -7751,6 +7779,30 @@ describe("server ref writes (OTTR-1553)", () => {
 				// checkout, and git failed with that path as the repository.
 				expect(`${res.output}${res.error}`).toContain("scp.invalid");
 				expect(`${res.output}${res.error}`).not.toContain("/tmp/");
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		// OTTR-1573 send-back #50: the option-like refusal must see the pin the
+		// operator pinned, before resolution — path.resolve(mainPath, "--flag") is
+		// an absolute path that no longer starts with a dash, so a check after
+		// resolution would treat an option as a local repository.
+		test("an option-like pin is refused before resolution", async () => {
+			const f = fixture();
+			try {
+				run(f.main, "switch", "-q", "-c", "ott/card");
+				writeFileSync(join(f.main, "card.txt"), "c");
+				run(f.main, ...id, "add", ".");
+				run(f.main, ...id, "commit", "-qm", "card work");
+				const res = await pushBranch(f.main, "ott/card", "--upload-pack=evil");
+				expect(res.status).toBe("failed");
+				if (res.status !== "failed") return;
+				// The refusal names the pin as an option-like value; the pre-fix code
+				// resolved it to a path under the checkout and failed with git's
+				// repository-not-found error instead.
+				expect(res.error).toContain("not a URL or path");
+				expect(res.error).toContain("--upload-pack=evil");
 			} finally {
 				rmSync(f.dir, { recursive: true, force: true });
 			}
