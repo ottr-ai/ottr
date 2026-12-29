@@ -653,29 +653,33 @@ describe("parseLimitsReadback", () => {
 });
 
 describe("nprocRaiseArgForHost", () => {
-	// OTTR-1573 send-back #3-#6: the shim's raise rewrite is one pure decision,
-	// so its two branches get a direct unit test — the unlimited branch against
-	// this host's real limits text, the finite branch against a fixture string
-	// (this host's hard bound is unlimited, so the finite branch never runs
-	// live here).
+	// OTTR-1573 send-back #3-#6: the shim's raise rewrite is one pure decision, so
+	// its four cells get a direct unit test against fixed fixtures — never this
+	// host's live limits or raise capability, which differ per runner (a runner
+	// with a finite hard bound failed the earlier host-dependent assertions,
+	// send-back #35+#36).
 	test("keeps unlimited where the raise can run, else substitutes the hard value", () => {
-		const hostLimits = readFileSync("/proc/self/limits", "utf8");
-		// An unlimited hard bound keeps the raise `unlimited`, and so does the
-		// raise-capable branch (root or CAP_SYS_RESOURCE over a finite bound).
-		expect(nprocRaiseArgForHost(canRaiseNproc(), hostLimits)).toBe("unlimited");
-		expect(nprocRaiseArgForHost(true, hostLimits)).toBe("unlimited");
-		// The parse alone decides too: an unlimited hard row keeps `unlimited`
-		// even where the raise capability is absent.
-		expect(nprocRaiseArgForHost(false, hostLimits)).toBe("unlimited");
+		// An unlimited hard bound keeps the raise `unlimited` on both branches:
+		// there is nothing to substitute, and the raise itself can run.
+		const unlimitedLimits = [
+			"Limit                     Soft Limit           Hard Limit           Units",
+			"Max processes             62833                unlimited            processes",
+			"Max open files            1024                 4096                 files",
+		].join("\n");
+		expect(nprocRaiseArgForHost(true, unlimitedLimits)).toBe("unlimited");
+		expect(nprocRaiseArgForHost(false, unlimitedLimits)).toBe("unlimited");
 		// The finite branch parses the hard value out of the row's third field
-		// and substitutes it: setting a hard limit to its own value runs
-		// unprivileged, where a raise to unlimited would exit 1.
+		// and substitutes it where the raise cannot run: setting a hard limit to
+		// its own value runs unprivileged, where a raise to unlimited would exit 1.
+		// A raise-capable caller over a finite bound keeps `unlimited` (the raise
+		// is the point of the prlimit call there).
 		const finiteLimits = [
 			"Limit                     Soft Limit           Hard Limit           Units",
 			"Max processes             62833                62833                processes",
 			"Max open files            1024                 4096                 files",
 		].join("\n");
 		expect(nprocRaiseArgForHost(false, finiteLimits)).toBe("62833");
+		expect(nprocRaiseArgForHost(true, finiteLimits)).toBe("unlimited");
 	});
 });
 
