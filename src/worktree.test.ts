@@ -11831,30 +11831,41 @@ describe("the half-done review checkout (OTTR-1664)", () => {
 	// file's content flip, so the test polls for it. No promise or event exposes the
 	// child's progress across processes, so fake timers cannot drive this wait —
 	// real clock, bounded.
+	/** One filesystem operation the kill wait performed, reported by its onOp
+	 * hook; kind "read" carries enoent for a swallowed miss. */
+	type FlipOp = {
+		poll: number;
+		kind: "read" | "unlink" | "write";
+		path: string;
+		enoent?: boolean;
+	};
 	/** Polls until p holds `want`. `enoentAt` replays git's unlink-then-rewrite
-	 * window for that one poll: capture the file, unlink it, read it (a real
-	 * ENOENT from readFileSync), write the bytes back. Poll 0 runs while the
-	 * checkout child is still starting, so the captured bytes are the file's
-	 * own and the replay cannot race the child's rewrite. */
-	const untilFlip = async (p: string, want: string, enoentAt?: number) => {
+	 * window for that one poll: the poll reads a sentinel path nothing creates,
+	 * so readFileSync throws a real ENOENT while the watched file stays
+	 * untouched — the replay cannot race the checkout child's rewrite in either
+	 * direction. `onOp` reports every op the wait performs, so a test can pin
+	 * that the injection adds no writes and no unlinks. */
+	const untilFlip = async (
+		p: string,
+		want: string,
+		enoentAt?: number,
+		onOp?: (op: FlipOp) => void,
+	) => {
 		const deadline = Date.now() + 10_000;
 		for (let poll = 0; ; poll++) {
 			// git rewrites a file by unlinking it first, so a poll can land inside
 			// that window and the read throws ENOENT instead of old or new bytes.
 			// f000.txt pre-exists and nothing in these tests removes it, so a miss
 			// is mid-rewrite — the same retry case as a not-yet-flipped read.
-			let kept: Buffer | undefined;
-			if (poll === enoentAt) {
-				kept = readFileSync(p);
-				rmSync(p, { force: true });
-			}
+			const readPath = poll === enoentAt ? `${p}.enoent-injected` : p;
 			let cur = "";
 			try {
-				cur = readFileSync(p, "utf8");
+				cur = readFileSync(readPath, "utf8");
+				onOp?.({ poll, kind: "read", path: readPath, enoent: false });
 			} catch (err) {
 				if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+				onOp?.({ poll, kind: "read", path: readPath, enoent: true });
 			}
-			if (kept !== undefined) writeFileSync(p, kept);
 			if (cur === want) return;
 			if (Date.now() > deadline)
 				throw new Error(`the checkout never reached ${p}`);
@@ -11872,6 +11883,7 @@ describe("the half-done review checkout (OTTR-1664)", () => {
 		admin: string;
 		late: string;
 		enoentAt?: number;
+		onOp?: (op: FlipOp) => void;
 	}) => {
 		const indexBefore = readFileSync(join(o.admin, "index"));
 		const child = Bun.spawn(
@@ -11886,7 +11898,7 @@ describe("the half-done review checkout (OTTR-1664)", () => {
 			],
 			{ env: fixtureGitEnv(), stdout: "ignore", stderr: "pipe" },
 		);
-		await untilFlip(join(o.wt, "f000.txt"), lateContent(0), o.enoentAt);
+		await untilFlip(join(o.wt, "f000.txt"), lateContent(0), o.enoentAt, o.onOp);
 		child.kill("SIGKILL");
 		await child.exited;
 		// The fault state is on disk: the child died holding the entry's index.lock,
@@ -11934,15 +11946,105 @@ describe("the half-done review checkout (OTTR-1664)", () => {
 		async () => {
 			const { wt, admin, late, anchor } = await wide();
 			// Poll 0 of the kill wait replays git's unlink-then-rewrite window:
-			// untilFlip's readFileSync really throws ENOENT (OTTR-1595's flake).
-			// An unguarded untilFlip fails this test at that poll; the guard
-			// rides it out and the kill scenario runs unchanged.
+			// that poll's readFileSync really throws ENOENT (OTTR-1595's flake),
+			// read from a sentinel path the checkout never writes. An unguarded
+			// untilFlip fails this test at that poll; the guard rides it out and
+			// the kill scenario runs unchanged.
 			await killMidCheckout({ wt, admin, late, enoentAt: 0 });
 
 			const r = await checkoutWorktreeDetached(wt, late, anchor);
 			expect(r.code, r.stderr).toBe(0);
 			expect(await must(wt, "status", "--porcelain")).toBe("");
 			expect(readFileSync(join(wt, "f000.txt"), "utf8")).toBe(lateContent(0));
+		},
+		60_000,
+	);
+
+	posixTest(
+		"the injected ENOENT poll tolerates an absent watched file",
+		async () => {
+			const { wt, admin, late, anchor } = await wide();
+			// The old injection snapshotted f000.txt before its unlink, so a
+			// snapshot racing git's own unlink threw ENOENT outside the guard.
+			// The sentinel replay rides the watched file being absent out too:
+			// the injected poll still delivers its ENOENT, and the guard retries
+			// the real path until the child writes it.
+			rmSync(join(wt, "f000.txt"), { force: true });
+			const ops: FlipOp[] = [];
+			await killMidCheckout({
+				wt,
+				admin,
+				late,
+				enoentAt: 0,
+				onOp: (op) => ops.push(op),
+			});
+			expect(
+				ops.some(
+					(o) =>
+						o.enoent === true &&
+						o.path === `${join(wt, "f000.txt")}.enoent-injected`,
+				),
+			).toBe(true);
+
+			const r = await checkoutWorktreeDetached(wt, late, anchor);
+			expect(r.code, r.stderr).toBe(0);
+			expect(await must(wt, "status", "--porcelain")).toBe("");
+			expect(readFileSync(join(wt, "f000.txt"), "utf8")).toBe(lateContent(0));
+		},
+		60_000,
+	);
+
+	posixTest(
+		"the injected ENOENT poll reads a path the checkout never writes",
+		async () => {
+			const { wt, admin, late, anchor } = await wide();
+			// The old injection unlinked f000.txt and relied on git not recreating
+			// it before the poll read: a recreate swallowed the fault and the test
+			// passed without exercising the guard. The sentinel sits outside the
+			// checkout's write set, so the injected poll is exactly one op and its
+			// ENOENT is unconditional.
+			const ops: FlipOp[] = [];
+			await killMidCheckout({
+				wt,
+				admin,
+				late,
+				enoentAt: 0,
+				onOp: (op) => ops.push(op),
+			});
+			const injected = ops.filter((o) => o.poll === 0);
+			expect(injected).toHaveLength(1);
+			expect(injected[0]?.path).not.toBe(join(wt, "f000.txt"));
+			expect(injected[0]?.enoent).toBe(true);
+
+			const r = await checkoutWorktreeDetached(wt, late, anchor);
+			expect(r.code, r.stderr).toBe(0);
+			expect(await must(wt, "status", "--porcelain")).toBe("");
+		},
+		60_000,
+	);
+
+	posixTest(
+		"the injected ENOENT wait writes and unlinks nothing",
+		async () => {
+			const { wt, admin, late, anchor } = await wide();
+			// The old injection restored its snapshot after the poll read: a
+			// restore racing git's rewrite could clobber the late bytes and hang
+			// the wait until its deadline. The wait now mutates nothing — every
+			// op it performs is a read — so no step of it can overwrite or remove
+			// bytes the child wrote.
+			const ops: FlipOp[] = [];
+			await killMidCheckout({
+				wt,
+				admin,
+				late,
+				enoentAt: 0,
+				onOp: (op) => ops.push(op),
+			});
+			expect(ops.filter((o) => o.kind !== "read")).toEqual([]);
+
+			const r = await checkoutWorktreeDetached(wt, late, anchor);
+			expect(r.code, r.stderr).toBe(0);
+			expect(await must(wt, "status", "--porcelain")).toBe("");
 		},
 		60_000,
 	);
