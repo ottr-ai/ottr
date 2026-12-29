@@ -100,6 +100,11 @@ jobs:
         run: docker build -f Dockerfile.worker -t ottr-worker:ci .
       - name: Run the suite as uid 0 in the image
         run: |
+          # The checkout belongs to the runner user, so git as uid 0 refuses
+          # every repo read with "dubious ownership" (OTTR-1573): the marker
+          # scan's git ls-files fails, and so does any git-shelling child.
+          # The pin exports inside the container shell because a step env
+          # does not cross the docker run boundary without --env flags.
           docker run --rm --user 0:0 --entrypoint /bin/sh \
             -v "$GITHUB_WORKSPACE:/src" -w /src ottr-worker:ci \
-            -c 'bun install --frozen-lockfile && bun test --timeout 20000'
+            -c 'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="*" && bun install --frozen-lockfile && bun test --timeout 20000'

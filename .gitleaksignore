@@ -18,3 +18,7 @@
 # Historical ssh-keygen stub wraps a fixed ottr-stub passphrase sentinel, not key bytes.
 # Its usable keys are generated at runtime; current stub uses real encrypted PKCS8 export.
 42741447f27ea9935a041a95647c928ac0e7bed0:src/test/sshKeygenStub.ts:private-key:76
+
+# OTTR-1573: the probe lockfile fixture stores package edges of the bun lockfile
+# ("@oh-my-pi/pi-coding-agent>child@1.0.0" form: a dependency graph edge, not a key).
+e953fdbc645949c2e1071e505ad650f4993d94c6:src/ompProbeTransport.test.ts:generic-api-key:1091

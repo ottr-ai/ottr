@@ -554,6 +554,10 @@ describe("runSelfCheck", () => {
 		// than 256 real tasks of this uid, then runs the job path's rlimit prefix
 		// (its host form: prlimit, no cgroup move, no setpriv) over the real limits
 		// probe and over a job that forks eight subshells. Both must fork and pass.
+		if (!canRaiseNproc()) {
+			console.warn(nprocRaiseSkip);
+			return;
+		}
 		const holders: Bun.Subprocess<"ignore", "ignore", "ignore">[] = [];
 		try {
 			while (holders.length <= VM_VALIDATE.maxProcesses) {
@@ -749,6 +753,34 @@ const canRunDropChain = (): boolean => {
 	return chain.exitCode === 0;
 };
 
+/** True only where the wrapper's own `prlimit --nproc=unlimited` can run: the
+ * host shims exec it as the current user, and a raise of the hard RLIMIT_NPROC
+ * to unlimited needs root or CAP_SYS_RESOURCE. A hard bound that is already
+ * unlimited needs no raise, so a non-root uid on such a host (the worker) can
+ * run it; the read-back value decides there, and the live probe decides the
+ * finite-hard case, where only the capability raises the bound. */
+const canRaiseNproc = (): boolean => {
+	let hard: string | undefined;
+	try {
+		hard = /^Max processes\s+\S+\s+(\S+)/m.exec(
+			readFileSync("/proc/self/limits", "utf8"),
+		)?.[1];
+	} catch {
+		return false;
+	}
+	if (hard === "unlimited") return true;
+	return (
+		Bun.spawnSync(["prlimit", "--nproc=unlimited", "--", "true"], {
+			stdout: "ignore",
+			stderr: "ignore",
+		}).exitCode === 0
+	);
+};
+
+/** The skip reason for the tests whose shim execs the wrapper's own raise. */
+const nprocRaiseSkip =
+	"skip: this uid cannot raise the hard NPROC bound to unlimited (needs root, CAP_SYS_RESOURCE, or an unlimited hard limit), so the wrapper's own prlimit --nproc=unlimited exits 1 before the job runs";
+
 describe("the job wrapper", () => {
 	// runProcess kills the job at timeoutSec; the real chain needs more than the
 	// default fixture's 50 ms under load.
@@ -759,6 +791,10 @@ describe("the job wrapper", () => {
 		});
 
 	test("the wrapper execs with exactly the allowlist env (the shell's PWD stays out)", async () => {
+		if (!canRaiseNproc()) {
+			console.warn(nprocRaiseSkip);
+			return;
+		}
 		const { deps } = wrapperDeps();
 		const run = await runJob(jobSpec({ argv: ["env"] }), deps);
 		expect(run.exitCode).toBe(0);
@@ -774,6 +810,10 @@ describe("the job wrapper", () => {
 		// 2048 MiB, kernel/fork.c fork_init) and the job inherits it. This
 		// precondition reproduces that inheritance on the host: a child whose
 		// soft NPROC is lowered reads 7942 in its own limits row.
+		if (!canRaiseNproc()) {
+			console.warn(nprocRaiseSkip);
+			return;
+		}
 		const pre = Bun.spawn(
 			[
 				"prlimit",
@@ -845,6 +885,10 @@ describe("the job wrapper", () => {
 	});
 
 	test("the root wrapper forwards the job argv and execs with the allowlist env", async () => {
+		if (!canRaiseNproc()) {
+			console.warn(nprocRaiseSkip);
+			return;
+		}
 		const { deps } = wrapperDeps();
 		const forwarded = await runJob(
 			jobSpec({ argv: ["sh", "-c", "echo forwarded-ok"], asRoot: true }),

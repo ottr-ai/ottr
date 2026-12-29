@@ -1679,6 +1679,11 @@ describe("ompProbeTransport", () => {
 			const cliPath = realpathSync(Bun.which("omp")!);
 			const run = (dir: string) =>
 				Bun.spawnSync(["bun", cliPath, "models", "--json"], {
+					// Neutral cwd, never the suite's checkout (OTTR-1573): the
+					// production wrapper stages a scratch cwd the same way
+					// (src/ompProbeTransport.ts probe wrapper), so the child's
+					// catalog read never depends on the directory it inherits.
+					cwd: home,
 					env: {
 						PATH: process.env.PATH ?? "",
 						HOME: home,
