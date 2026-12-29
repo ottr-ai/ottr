@@ -957,6 +957,8 @@ interface AppDeps {
 	/** OTTR-1366: the supervisor's host-fault findings for the state frame and the bell;
 	 * absent = none. */
 	hostFaults?: () => HostFault[];
+	/** OTTR-1573: the supervisor's red-CI warning lines for the state frame; absent = none. */
+	ciBranchWarnings?: () => string[];
 	/** The board's live runs (project, id, runner hostname or "server", Stryker progress), so the
 	 * /system view can name the runs waiting on a runner's mutation lock; absent = none. */
 	liveRuns?: () => LiveRun[];
@@ -7557,6 +7559,9 @@ export async function createApp(deps: AppDeps) {
 		}
 		const scan = await currentOrphanScan();
 		const hostFaults = deps.hostFaults?.() ?? [];
+		// OTTR-1573: the target branches' red-CI warning lines; a red that persists
+		// across runs warns through hostFaults instead.
+		const ciBranchWarnings = deps.ciBranchWarnings?.() ?? [];
 		// OTTR-1393 (carried from OTTR-1379): the event-loop monitor's jam notice; one
 		// line while five straight minutes held above 1 s, naming the window's slowest route.
 		const loopNotice = eventLoop().notice();
@@ -7661,6 +7666,9 @@ export async function createApp(deps: AppDeps) {
 				...hostFaults
 					.filter((f) => !(f.host === "server" && f.kind === "devnull"))
 					.map((f) => f.text),
+				// OTTR-1573: one line per project whose target branch's newest finished
+				// ci.yml run is red; the persistent ones warn through hostFaults above.
+				...ciBranchWarnings,
 				// OTTR-942: the PR watcher's skipped-review notices; one per PR and head.
 				...prWatcher.skipNotices(),
 				...(githubApp === null ? [] : [appCheckWarning(appCheck)]).filter(

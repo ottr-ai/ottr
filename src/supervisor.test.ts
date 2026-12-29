@@ -746,6 +746,254 @@ describe("CI watch", () => {
 	});
 });
 
+// ---- CI branch watch (OTTR-1573) -------------------------------------------
+
+/** One completed ci.yml run for the target-branch watch; created_at drives the
+ * newest-first sort, and html_url carries the run link of the warning line. */
+const branchRun = (conclusion: string, id: number, createdAt: string) => ({
+	status: "completed",
+	conclusion,
+	name: "ci",
+	path: ".github/workflows/ci.yml",
+	html_url: `https://github.com/acme/widget/actions/runs/${id}`,
+	id,
+	created_at: createdAt,
+});
+
+/** One job of a run's jobs payload. */
+const branchJob = (name: string, conclusion: string | null) => ({
+	name,
+	conclusion,
+});
+
+/** The gh api stub for the branch watch: the branch query reads runs, a run's jobs
+ * query reads jobs; other urls read an empty list. */
+function branchApi(
+	runs: unknown[],
+	jobs: unknown[] = [],
+): NonNullable<FakeOps["apiResult"]> {
+	return (url) => {
+		if (url.includes("/actions/runs?branch="))
+			return { code: 0, stdout: runsJson(runs), stderr: "" };
+		if (url.includes("/jobs?"))
+			return {
+				code: 0,
+				stdout: JSON.stringify({ total_count: jobs.length, jobs }),
+				stderr: "",
+			};
+		return { code: 0, stdout: "[]", stderr: "" };
+	};
+}
+
+/** The api calls of the target-branch watch, in order. */
+const branchCalls = (ops: FakeOps) =>
+	ops.apiCalls.filter((a) => a[1]!.includes("branch="));
+
+/** The supervisor bound to ops by tick(); the watch's state lives there. */
+function supervisorOf(ops: SupervisorOps) {
+	return supervisors.get(ops)!;
+}
+
+describe("CI branch watch (OTTR-1573)", () => {
+	test("a red run warns with the failed job names and the run link", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-red"));
+		const ops = fakeOps({
+			apiResult: branchApi(
+				[
+					branchRun("failure", 901, "2026-01-02T10:05:00Z"),
+					branchRun("success", 900, "2026-01-02T09:00:00Z"),
+				],
+				[
+					branchJob("build", "failure"),
+					branchJob("test", "failure"),
+					branchJob("lint", "success"),
+				],
+			),
+		});
+		await tick(new Map([["proj", entry(store)]]), ops);
+		const sv = supervisorOf(ops);
+		expect(sv.ciBranchWarnings()).toEqual([
+			"CI on main is red: build, test - https://github.com/acme/widget/actions/runs/901",
+		]);
+		// One red run is not persistent yet: no host-fault entry.
+		expect(sv.hostFaults()).toEqual([]);
+		await store.close();
+	});
+
+	test("a red that persists across runs moves to a host-fault entry", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-persist"));
+		const ops = fakeOps({
+			apiResult: branchApi(
+				[
+					branchRun("failure", 901, "2026-01-02T10:05:00Z"),
+					branchRun("success", 900, "2026-01-02T09:00:00Z"),
+				],
+				[branchJob("build", "failure")],
+			),
+		});
+		const projects = new Map([["proj", entry(store)]]);
+		await tick(projects, ops);
+		const sv = supervisorOf(ops);
+		expect(sv.ciBranchWarnings()).toEqual([
+			"CI on main is red: build - https://github.com/acme/widget/actions/runs/901",
+		]);
+		expect(sv.hostFaults()).toEqual([]);
+		// The run before the newest failed too: the finding is persistent and the
+		// warning moves to the host-fault entry.
+		ops.apiResult = branchApi(
+			[
+				branchRun("failure", 901, "2026-01-02T10:05:00Z"),
+				branchRun("failure", 900, "2026-01-02T09:00:00Z"),
+			],
+			[branchJob("build", "failure")],
+		);
+		ops.time += 10 * 60 * 1000 + 1;
+		await tick(projects, ops);
+		expect(sv.ciBranchWarnings()).toEqual([]);
+		expect(sv.hostFaults()).toEqual([
+			{
+				key: "ci-branch:proj",
+				host: "server",
+				kind: "ci",
+				repaired: false,
+				at: 1_000_000, // first seen on the first red pass, kept like a host fault
+				text: "CI on main is red: build - https://github.com/acme/widget/actions/runs/901",
+			},
+		]);
+		await store.close();
+	});
+
+	test("green again clears the warning and the host-fault entry", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-green"));
+		const ops = fakeOps({
+			apiResult: branchApi(
+				[
+					branchRun("failure", 901, "2026-01-02T10:05:00Z"),
+					branchRun("failure", 900, "2026-01-02T09:00:00Z"),
+				],
+				[branchJob("build", "failure")],
+			),
+		});
+		const projects = new Map([["proj", entry(store)]]);
+		await tick(projects, ops);
+		const sv = supervisorOf(ops);
+		expect(sv.hostFaults().map((f) => f.key)).toEqual(["ci-branch:proj"]);
+		// The fix landed: the newest run is green.
+		ops.apiResult = branchApi(
+			[
+				branchRun("success", 902, "2026-01-02T11:00:00Z"),
+				branchRun("failure", 901, "2026-01-02T10:05:00Z"),
+			],
+			[],
+		);
+		ops.time += 10 * 60 * 1000 + 1;
+		await tick(projects, ops);
+		expect(sv.ciBranchWarnings()).toEqual([]);
+		expect(sv.hostFaults()).toEqual([]);
+		await store.close();
+	});
+
+	test("an unreachable GitHub keeps the last warning and stays silent without one", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-unreach"));
+		const ops = fakeOps({
+			ghResult: { code: 1, stdout: "", stderr: "rate limited" },
+		});
+		const projects = new Map([["proj", entry(store)]]);
+		await tick(projects, ops); // no finding yet: nothing surfaces
+		const sv = supervisorOf(ops);
+		expect(sv.ciBranchWarnings()).toEqual([]);
+		expect(sv.hostFaults()).toEqual([]);
+		const errLines: string[] = [];
+		const orig = console.error;
+		console.error = (...a: unknown[]) => {
+			errLines.push(a.map(String).join(" "));
+		};
+		try {
+			ops.apiResult = branchApi(
+				[branchRun("failure", 901, "2026-01-02T10:05:00Z")],
+				[branchJob("build", "failure")],
+			);
+			ops.time += 10 * 60 * 1000 + 1;
+			await tick(projects, ops);
+			expect(sv.ciBranchWarnings()).toEqual([
+				"CI on main is red: build - https://github.com/acme/widget/actions/runs/901",
+			]);
+			// GitHub down again: the finding stays, one console line per changed cause.
+			ops.apiResult = null; // the branch query falls through to the failing ghResult
+			ops.time += 10 * 60 * 1000 + 1;
+			await tick(projects, ops);
+			ops.time += 10 * 60 * 1000 + 1;
+			await tick(projects, ops);
+			expect(sv.ciBranchWarnings()).toEqual([
+				"CI on main is red: build - https://github.com/acme/widget/actions/runs/901",
+			]);
+		} finally {
+			console.error = orig;
+		}
+		expect(errLines).toEqual([
+			"supervisor: project proj: the target-branch CI check failed (rate limited); the last CI warning stays",
+		]);
+		await store.close();
+	});
+
+	test("the throttle skips an immediate second pass", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-throttle"));
+		const ops = fakeOps({
+			apiResult: branchApi(
+				[branchRun("failure", 901, "2026-01-02T10:05:00Z")],
+				[branchJob("build", "failure")],
+			),
+		});
+		const projects = new Map([["proj", entry(store)]]);
+		await tick(projects, ops);
+		await tick(projects, ops);
+		// One runs query and one jobs query from the first pass; the immediate second
+		// pass re-queried nothing.
+		expect(branchCalls(ops)).toHaveLength(1);
+		expect(ops.apiCalls.filter((a) => a[1]!.includes("/jobs?"))).toHaveLength(
+			1,
+		);
+		// Past the window the watch queries again.
+		ops.time += 10 * 60 * 1000 + 1;
+		await tick(projects, ops);
+		expect(branchCalls(ops)).toHaveLength(2);
+		await store.close();
+	});
+
+	test("the origin/ prefix reads as the bare branch, with no jobs the link stays alone", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-origin"));
+		const ops = fakeOps({
+			apiResult: branchApi([branchRun("failure", 901, "2026-01-02T10:05:00Z")]),
+		});
+		await tick(
+			new Map([["proj", entry(store, { target: "origin/main" })]]),
+			ops,
+		);
+		expect(supervisorOf(ops).ciBranchWarnings()).toEqual([
+			"CI on main is red - https://github.com/acme/widget/actions/runs/901",
+		]);
+		await store.close();
+	});
+
+	test("more than six failed jobs cap at six names and an ellipsis", async () => {
+		const store = await ProjectStore.open(join(root, "ci-branch-cap"));
+		const jobs = Array.from({ length: 8 }, (_, i) =>
+			branchJob(`job${i}`, "failure"),
+		);
+		const ops = fakeOps({
+			apiResult: branchApi(
+				[branchRun("failure", 901, "2026-01-02T10:05:00Z")],
+				jobs,
+			),
+		});
+		await tick(new Map([["proj", entry(store)]]), ops);
+		expect(supervisorOf(ops).ciBranchWarnings()).toEqual([
+			"CI on main is red: job0, job1, job2, job3, job4, job5, … - https://github.com/acme/widget/actions/runs/901",
+		]);
+		await store.close();
+	});
+});
+
 // ---- failedCheckNames -------------------------------------------------------
 
 describe("failedCheckNames", () => {
@@ -4122,10 +4370,12 @@ describe("Dependabot pass", () => {
 
 	test("polls with --author app/dependabot and --repo owner/name", async () => {
 		const { store, e } = await depProject("dep-args");
+		// The first call: the branch watch (OTTR-1573) runs after the Dependabot
+		// pass and makes its own query.
 		let args: string[] = [];
 		const ops = fakeOps({
 			gh: async (a) => {
-				args = a;
+				if (args.length === 0) args = a;
 				return { code: 0, stdout: "[]", stderr: "" };
 			},
 		});
@@ -5801,7 +6051,10 @@ describe("prPass", () => {
 			apiResult: prApi(pullBody({ state: "open", mergeable: false })),
 		});
 		await tickProj(store, ops);
-		expect(ops.apiCalls).toEqual([]);
+		// The branch watch's runs poll (OTTR-1573) is the tick's only api call here.
+		expect(
+			ops.apiCalls.filter((a) => !a[1]!.includes("/actions/runs?")),
+		).toEqual([]);
 		expect((await store.getTask(t.id))!).toEqual(before);
 		await store.close();
 	});

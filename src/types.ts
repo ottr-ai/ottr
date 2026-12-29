@@ -1890,7 +1890,8 @@ export interface HostFault {
 		| "limits-off"
 		| "alate-unreachable"
 		| "store-mode"
-		| "check-failed";
+		| "check-failed"
+		| "ci";
 	/** One line: the fault, its cause, and the repair or the operator action. */
 	text: string;
 	/** A repair finding stays 24 hours; a condition finding stays while the fault does. */

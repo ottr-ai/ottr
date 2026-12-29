@@ -37731,6 +37731,11 @@ describe("turn PR-mode merge settle", () => {
 						if (args[0] === "pr") return { code: 0, stdout: "[]", stderr: "" };
 						if (args[1] === "repos/acme/repo/pulls?state=open&per_page=100")
 							return { code: 0, stdout: "[]", stderr: "" };
+						// The target-branch watch (OTTR-1573) is separate behavior with its
+						// own supervisor tests; answer it without recording so the exact
+						// OTTR-841 call sequence below stays the assertion.
+						if (args[1] === "repos/acme/repo/actions/runs?branch=main&per_page=20")
+							return { code: 0, stdout: '{"workflow_runs":[]}', stderr: "" };
 						if (args[1] === "repos/acme/repo/pulls/12")
 							return {
 								code: 0,

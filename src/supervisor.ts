@@ -287,6 +287,10 @@ const CLEANUP_RETRY_MS = 10 * 60 * 1000; // spacing between removal retries
 const CLEANUP_TRIES = 3; // then give up (folder stays; logged)
 const DEPENDABOT_POLL_MS = 60 * 60 * 1000; // one gh pr list per project per hour
 const PR_POLL_MS = 5 * 60_000; // one open-PR list per project per poll window
+const CI_BRANCH_POLL_MS = 10 * 60_000; // one target-branch ci.yml query per project per 10 minutes
+const CI_WORKFLOW_PATH = ".github/workflows/ci.yml"; // the branch watch's workflow file
+const CI_BRANCH_JOB_CAP = 6; // failed-job names kept in the warning, "…" when more
+const CI_BRANCH_JOB_NAME_MAX = 100; // one job name's cap, so the warning stays one line
 // OTTR-877: per-list cap of the feedback sweep; on a cap stop what was read still advances
 // the cutoff, so the rest stays reachable in a later window.
 const PR_FEEDBACK_PAGES = 30;
@@ -319,6 +323,10 @@ interface WorkflowRun {
 	id: number;
 	/** GitHub's re-run counter; absent in older payloads. Untrusted JSON — read it through runAttempt. */
 	run_attempt?: number;
+	/** The workflow file path; the target-branch watch filters ci.yml runs with it. */
+	path?: string;
+	/** The run's creation stamp; the target-branch watch sorts newest first with it. */
+	created_at?: string;
 }
 
 /** The run's re-run counter for the answered-CI key: 1 when GitHub omits run_attempt or
@@ -327,6 +335,56 @@ function runAttempt(r: WorkflowRun): number {
 	return typeof r.run_attempt === "number" && Number.isFinite(r.run_attempt)
 		? r.run_attempt
 		: 1;
+}
+
+/** OTTR-1573: the red CI finding of a project's target branch; memory state on the
+ * supervisor, like a host fault. */
+interface CiBranchFinding {
+	branch: string;
+	runId: number;
+	url: string;
+	jobs: string[];
+	persistent: boolean;
+	/** First seen, epoch ms; kept while the same run stays the newest red one. */
+	at: number;
+	/** The warning line, also the persistent host-fault entry's text. */
+	text: string;
+}
+
+/** The run's creation stamp for the newest-first sort; 0 when GitHub omits or mangles
+ * created_at, so the run sorts last. Pure. */
+function runStamp(r: WorkflowRun): number {
+	const t = Date.parse(r.created_at ?? "");
+	return Number.isFinite(t) ? t : 0;
+}
+
+/** The finished ci.yml runs of one branch query, newest first. Pure. */
+function finishedCiRuns(runs: WorkflowRun[]): WorkflowRun[] {
+	return runs
+		.filter((r) => r.status === "completed" && r.path === CI_WORKFLOW_PATH)
+		.sort((a, b) => runStamp(b) - runStamp(a));
+}
+
+/** The failed job names of one run's jobs payload (untrusted JSON: one line per name). Pure. */
+function failedJobNames(
+	jobs: { name?: string; conclusion?: string | null }[],
+): string[] {
+	return jobs
+		.filter((j) => !isGoodConclusion(j.conclusion ?? null))
+		.map((j) => oneLine(j.name ?? "", CI_BRANCH_JOB_NAME_MAX))
+		.filter((n) => n !== "");
+}
+
+/** The operator warning line for one red branch: the failed job names when the jobs
+ * query found them, the run link always. Pure. */
+function ciBranchText(
+	branch: string,
+	jobs: readonly string[],
+	url: string,
+): string {
+	return jobs.length === 0
+		? `CI on ${branch} is red - ${url}`
+		: `CI on ${branch} is red: ${jobs.join(", ")} - ${url}`;
 }
 
 interface CleanupState {
@@ -1163,6 +1221,9 @@ export function createSupervisor(
 	notices(): string[];
 	/** OTTR-1366: the current host-fault findings, expired repairs removed, oldest first. */
 	hostFaults(): HostFault[];
+	/** OTTR-1573: one warning line per project whose target branch's newest finished
+	 * ci.yml run is red; a red that persists across runs warns through hostFaults. */
+	ciBranchWarnings(): string[];
 } {
 	let running = false;
 	const cleanup = new Map<string, CleanupState>();
@@ -1178,6 +1239,17 @@ export function createSupervisor(
 	// key -> host-fault finding (OTTR-1366); memory only, so a restart notices each
 	// open fault once more.
 	const hostFaultFindings = new Map<string, HostFault>();
+	// project -> the target-branch CI watch state: the last poll stamp, the gh failure
+	// cause already logged once, and the current red finding; memory only, so a
+	// restart re-reports an ongoing red (OTTR-1573).
+	const ciBranchState = new Map<
+		string,
+		{
+			polledAt: number;
+			loggedCause: string | null;
+			finding: CiBranchFinding | null;
+		}
+	>();
 
 	// One failure bookkeeping path for both retry points: the count and spacing live in
 	// `cleanup`, and the card's log names the reason once, at the give-up try.
@@ -3224,6 +3296,88 @@ export function createSupervisor(
 		await ciFileFollowUp(e, t, pushSha, failed, repo, head, refetch, stop);
 	}
 
+	/** OTTR-1573: the newest finished ci.yml run on the target branch warns the operator
+	 * when red, with the failed job names and the run link; green clears the warning and
+	 * an unreachable GitHub keeps the last finding. The red is a host-fault entry only
+	 * when the run before it failed too (persistent). */
+	async function ciBranchPass(e: SupervisorEntry): Promise<void> {
+		if (e.github === null || e.target === null) return;
+		const repo = ownerRepo(e.github);
+		if (repo === null) return;
+		const branch = e.target.startsWith("origin/")
+			? e.target.slice("origin/".length)
+			: e.target;
+		const st = ciBranchState.get(e.name) ?? {
+			polledAt: 0,
+			loggedCause: null,
+			finding: null,
+		};
+		if (ops.now() - st.polledAt < CI_BRANCH_POLL_MS) return;
+		st.polledAt = ops.now();
+		// One console line per changed cause while GitHub is unreachable; a project
+		// with no finding stays silent, and a failure keeps the last finding as-is.
+		const fail = (cause: string): void => {
+			ciBranchState.set(e.name, st);
+			if (st.finding === null || st.loggedCause === cause) return;
+			st.loggedCause = cause;
+			console.error(
+				`supervisor: project ${e.name}: the target-branch CI check failed (${oneLine(cause)}); the last CI warning stays`,
+			);
+		};
+		let finished: WorkflowRun[];
+		try {
+			const res = await ops.gh([
+				"api",
+				`repos/${repo}/actions/runs?branch=${encodeURIComponent(branch)}&per_page=20`,
+			]);
+			if (res.code !== 0)
+				throw new Error(oneLine(res.stderr || "unknown error"));
+			finished = finishedCiRuns(JSON.parse(res.stdout).workflow_runs ?? []);
+		} catch (err) {
+			fail(errmsg(err));
+			return;
+		}
+		const newest = finished[0];
+		if (newest === undefined || isGoodConclusion(newest.conclusion)) {
+			// Green, or no finished ci.yml run yet: the warning and the host-fault
+			// entry are both gone.
+			st.finding = null;
+			st.loggedCause = null;
+			ciBranchState.set(e.name, st);
+			return;
+		}
+		const persistent =
+			finished[1] !== undefined && !isGoodConclusion(finished[1].conclusion);
+		let jobs: string[];
+		try {
+			const res = await ops.gh([
+				"api",
+				`repos/${repo}/actions/runs/${newest.id}/jobs?per_page=100`,
+			]);
+			if (res.code !== 0)
+				throw new Error(oneLine(res.stderr || "unknown error"));
+			jobs = failedJobNames(JSON.parse(res.stdout).jobs ?? []);
+		} catch (err) {
+			fail(errmsg(err));
+			return;
+		}
+		const shown = jobs.slice(0, CI_BRANCH_JOB_CAP);
+		if (jobs.length > CI_BRANCH_JOB_CAP) shown.push("…");
+		const url = oneLine(newest.html_url);
+		st.finding = {
+			branch,
+			runId: newest.id,
+			url,
+			jobs: shown,
+			persistent,
+			// The same run staying red keeps its first-seen time, like a host fault.
+			at: st.finding?.runId === newest.id ? st.finding.at : ops.now(),
+			text: ciBranchText(branch, shown, url),
+		};
+		st.loggedCause = null;
+		ciBranchState.set(e.name, st);
+	}
+
 	/** File a card per open PR newer than any card already naming it. GitHub JSON is
 	 * untrusted: the URL is built from the repo, never taken from the entry. The board
 	 * fetches each PR head into the main checkout first (OTTR-755): a turn holds no git
@@ -4885,6 +5039,7 @@ export function createSupervisor(
 		if (settings.autoTend) await tendPass(e, tasks, settings);
 		await dependabotPass(e);
 		await prPass(e, settings);
+		await ciBranchPass(e);
 	}
 
 	return {
@@ -4914,10 +5069,34 @@ export function createSupervisor(
 		},
 		hostFaults(): HostFault[] {
 			const now = ops.now();
+			// OTTR-1573: a red CI on the target branch that persists across runs is a
+			// host-fault entry too, kept and cleared with the warning.
+			const ciFaults: HostFault[] = [];
+			for (const [name, st] of ciBranchState) {
+				if (st.finding?.persistent === true)
+					ciFaults.push({
+						key: `ci-branch:${name}`,
+						host: "server",
+						kind: "ci",
+						repaired: false,
+						at: st.finding.at,
+						text: st.finding.text,
+					});
+			}
 			return [...hostFaultFindings.values()]
 				.filter((f) => !f.repaired || now - f.at < REPAIR_NOTICE_MS)
+				.concat(ciFaults)
 				.sort((a, b) => a.at - b.at || a.key.localeCompare(b.key))
 				.map((f) => ({ ...f }));
+		},
+		/** OTTR-1573: one warning line per project whose target branch's newest finished
+		 * ci.yml run is red; a red that persists across runs warns through hostFaults. */
+		ciBranchWarnings(): string[] {
+			const out: string[] = [];
+			for (const st of ciBranchState.values())
+				if (st.finding !== null && !st.finding.persistent)
+					out.push(st.finding.text);
+			return out;
 		},
 	};
 }

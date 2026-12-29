@@ -1550,6 +1550,8 @@ const app = await createApp({
 	mainCheckoutNotices: () => supervisor.notices(),
 	// OTTR-1366: the supervisor's host-fault findings for the state frame and the bell.
 	hostFaults: () => supervisor.hostFaults(),
+	// OTTR-1573: the target branches' red-CI warning lines for the state frame.
+	ciBranchWarnings: () => supervisor.ciBranchWarnings(),
 	// The /system view's live runs: the loop keys entries `${project}/${id}`; split at the first "/".
 	liveRuns: () =>
 		[...loop.running].map(([key, e]) => {
