@@ -11834,7 +11834,17 @@ describe("the half-done review checkout (OTTR-1664)", () => {
 	const untilFlip = async (p: string, want: string) => {
 		const deadline = Date.now() + 10_000;
 		for (;;) {
-			if (readFileSync(p, "utf8") === want) return;
+			// git rewrites a file by unlinking it first, so a poll can land inside
+			// that window and the read throws ENOENT instead of old or new bytes.
+			// f000.txt pre-exists and nothing in these tests removes it, so a miss
+			// is mid-rewrite — the same retry case as a not-yet-flipped read.
+			let cur = "";
+			try {
+				cur = readFileSync(p, "utf8");
+			} catch (err) {
+				if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+			}
+			if (cur === want) return;
 			if (Date.now() > deadline)
 				throw new Error(`the checkout never reached ${p}`);
 			const { promise, resolve } = Promise.withResolvers<void>();
