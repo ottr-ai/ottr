@@ -145,6 +145,18 @@ describe("clampPan", () => {
 	});
 });
 
+/** A plain bubbling Event with pointer fields assigned, per the wheel trick below. */
+function pointerEvent(type: string, id: number, x: number, y: number): Event {
+	const e = new window.Event(type, { bubbles: true }) as unknown as Event;
+	Object.assign(e, {
+		pointerId: id,
+		clientX: x,
+		clientY: y,
+		pointerType: "mouse",
+	});
+	return e;
+}
+
 describe("ZoomableImage", () => {
 	function render(src = "/img.png"): {
 		container: HTMLElement;
@@ -243,6 +255,152 @@ describe("ZoomableImage", () => {
 			root.render(<ZoomableImage src="/b.png" alt="Attachment, full size" />);
 		});
 		expect(img.style.transform).toBe("translate(0px, 0px) scale(1)");
+		act(() => root.unmount());
+		container.remove();
+	});
+
+	test("pan accumulates across pointer moves and persists after release", () => {
+		const { container, root } = render();
+		const wrap = container.querySelector(".zoomable") as HTMLElement;
+		const img = container.querySelector("img") as HTMLElement;
+		const [zoomIn] = [...container.querySelectorAll("button")];
+		if (zoomIn === undefined) throw new Error("zoom button missing");
+		// happy-dom computes no layout: stub the geometry clampPan reads.
+		Object.defineProperty(img, "offsetWidth", {
+			value: 800,
+			configurable: true,
+		});
+		Object.defineProperty(img, "offsetHeight", {
+			value: 600,
+			configurable: true,
+		});
+		act(() => {
+			zoomIn.dispatchEvent(
+				new window.Event("click", { bubbles: true }) as unknown as Event,
+			);
+		});
+		expect(img.style.transform).toBe("translate(0px, 0px) scale(1.25)");
+		act(() => {
+			img.dispatchEvent(pointerEvent("pointerdown", 1, 200, 150));
+		});
+		act(() => {
+			wrap.dispatchEvent(pointerEvent("pointermove", 1, 170, 130));
+		});
+		expect(img.style.transform).toBe("translate(-30px, -20px) scale(1.25)");
+		act(() => {
+			wrap.dispatchEvent(pointerEvent("pointermove", 1, 140, 110));
+		});
+		// The second move must chain from the first, not restart from the press point.
+		expect(img.style.transform).toBe("translate(-60px, -40px) scale(1.25)");
+		act(() => {
+			wrap.dispatchEvent(pointerEvent("pointerup", 1, 140, 110));
+		});
+		expect(img.style.transform).toBe("translate(-60px, -40px) scale(1.25)");
+		act(() => root.unmount());
+		container.remove();
+	});
+
+	test("+ zoom keeps the anchored image center across clicks", () => {
+		const { container, root } = render();
+		const img = container.querySelector("img") as HTMLElement;
+		Object.defineProperty(img, "offsetWidth", {
+			value: 800,
+			configurable: true,
+		});
+		Object.defineProperty(img, "offsetHeight", {
+			value: 600,
+			configurable: true,
+		});
+		// happy-dom computes no layout: mirror the browser's transformed box from
+		// the inline transform, with the image's layout origin at page (0, 0).
+		img.getBoundingClientRect = () => {
+			const m =
+				/translate\((-?[\d.]+)px, (-?[\d.]+)px\) scale\(([\d.]+)\)/.exec(
+					img.style.transform,
+				);
+			const x = m === null ? 0 : Number(m[1]);
+			const y = m === null ? 0 : Number(m[2]);
+			const s = m === null ? 1 : Number(m[3]);
+			return {
+				left: x,
+				top: y,
+				right: x + 800 * s,
+				bottom: y + 600 * s,
+				width: 800 * s,
+				height: 600 * s,
+				x,
+				y,
+				toJSON: () => ({}),
+			} as DOMRect;
+		};
+		const [zoomIn] = [...container.querySelectorAll("button")];
+		if (zoomIn === undefined) throw new Error("zoom button missing");
+		act(() => {
+			zoomIn.dispatchEvent(
+				new window.Event("click", { bubbles: true }) as unknown as Event,
+			);
+		});
+		expect(img.style.transform).toBe("translate(-100px, -75px) scale(1.25)");
+		act(() => {
+			zoomIn.dispatchEvent(
+				new window.Event("click", { bubbles: true }) as unknown as Event,
+			);
+		});
+		// The image's center point stays at client (400, 300): -225 + 400*1.5625 = 400.
+		expect(img.style.transform).toBe(
+			"translate(-225px, -168.75px) scale(1.5625)",
+		);
+		act(() => root.unmount());
+		container.remove();
+	});
+
+	test("pinch zoom accumulates across move steps", () => {
+		const { container, root } = render();
+		const wrap = container.querySelector(".zoomable") as HTMLElement;
+		const img = container.querySelector("img") as HTMLElement;
+		Object.defineProperty(img, "offsetWidth", {
+			value: 800,
+			configurable: true,
+		});
+		Object.defineProperty(img, "offsetHeight", {
+			value: 600,
+			configurable: true,
+		});
+		img.getBoundingClientRect = () => {
+			const m =
+				/translate\((-?[\d.]+)px, (-?[\d.]+)px\) scale\(([\d.]+)\)/.exec(
+					img.style.transform,
+				);
+			const x = m === null ? 0 : Number(m[1]);
+			const y = m === null ? 0 : Number(m[2]);
+			const s = m === null ? 1 : Number(m[3]);
+			return {
+				left: x,
+				top: y,
+				right: x + 800 * s,
+				bottom: y + 600 * s,
+				width: 800 * s,
+				height: 600 * s,
+				x,
+				y,
+				toJSON: () => ({}),
+			} as DOMRect;
+		};
+		act(() => {
+			img.dispatchEvent(pointerEvent("pointerdown", 1, 100, 300));
+		});
+		act(() => {
+			img.dispatchEvent(pointerEvent("pointerdown", 2, 200, 300));
+		});
+		act(() => {
+			wrap.dispatchEvent(pointerEvent("pointermove", 1, 0, 300));
+		});
+		act(() => {
+			wrap.dispatchEvent(pointerEvent("pointermove", 2, 250, 300));
+		});
+		// Step 1 doubles the span (100 -> 200 px); step 2 multiplies by 1.25
+		// (200 -> 250 px): 2 * 1.25 = 2.5, not the last step's ratio alone.
+		expect(img.style.transform).toBe("translate(-193.75px, -450px) scale(2.5)");
 		act(() => root.unmount());
 		container.remove();
 	});

@@ -1350,7 +1350,11 @@ const ZOOM_TAP_TARGET = 2.5;
 const ZOOM_TAP_MS = 300;
 const ZOOM_TAP_PX = 20;
 
-/** Anchor-preserving zoom: the image point under the cursor stays under it after the scale change. */
+/**
+ * Anchor-preserving zoom: the image point under the cursor stays under it after the scale change.
+ * rect is the image's untransformed layout box, not getBoundingClientRect()'s transformed one
+ * (layoutRect converts).
+ */
 export function zoomAt(
 	z: ZoomState,
 	rect: { left: number; top: number },
@@ -1376,6 +1380,15 @@ export function clampPan(z: ZoomState, w: number, h: number): ZoomState {
 		x: clamp(z.x, w * (1 - z.scale), 0),
 		y: clamp(z.y, h * (1 - z.scale), 0),
 	};
+}
+
+/** getBoundingClientRect() reports the transformed box; zoomAt works on the layout box. */
+function layoutRect(
+	img: HTMLImageElement,
+	z: ZoomState,
+): { left: number; top: number } {
+	const r = img.getBoundingClientRect();
+	return { left: r.left - z.x, top: r.top - z.y };
 }
 
 /** Wheel zoom factor from a wheel event's deltaY, per the shared lightbox zoom constants. */
@@ -1412,23 +1425,27 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 		setZoom({ scale: 1, x: 0, y: 0 });
 	}, [src]);
 
-	const applyZoom = useCallback((next: ZoomState) => {
+	/** Applies next through clampPan and returns the applied state, so pan and pinch
+	 *  steps can chain from what is actually on screen, not from a stale base. */
+	const applyZoom = useCallback((next: ZoomState): ZoomState => {
 		const img = imgRef.current;
-		if (img === null) return;
-		setZoom(clampPan(next, img.offsetWidth || 1, img.offsetHeight || 1));
+		if (img === null) return next;
+		const applied = clampPan(next, img.offsetWidth || 1, img.offsetHeight || 1);
+		setZoom(applied);
+		return applied;
 	}, []);
 
 	const zoomBy = useCallback(
 		(factor: number) => {
 			const img = imgRef.current;
 			if (img === null) return;
-			const rect = img.getBoundingClientRect();
+			const visual = img.getBoundingClientRect();
 			applyZoom(
 				zoomAt(
 					zoom,
-					rect,
-					rect.left + rect.width / 2,
-					rect.top + rect.height / 2,
+					layoutRect(img, zoom),
+					visual.left + visual.width / 2,
+					visual.top + visual.height / 2,
 					zoom.scale * factor,
 				),
 			);
@@ -1444,11 +1461,10 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 			if (img === null) return;
 			// Trackpad pinch arrives as ctrl+wheel; always stop the browser page zoom.
 			e.preventDefault();
-			const rect = img.getBoundingClientRect();
 			applyZoom(
 				zoomAt(
 					zoom,
-					rect,
+					layoutRect(img, zoom),
 					e.clientX,
 					e.clientY,
 					zoom.scale * wheelFactor(e.deltaY, e.deltaMode),
@@ -1477,8 +1493,15 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 		}
 		const img = imgRef.current;
 		if (img !== null) {
-			const rect = img.getBoundingClientRect();
-			applyZoom(zoomAt(zoom, rect, e.clientX, e.clientY, ZOOM_TAP_TARGET));
+			applyZoom(
+				zoomAt(
+					zoom,
+					layoutRect(img, zoom),
+					e.clientX,
+					e.clientY,
+					ZOOM_TAP_TARGET,
+				),
+			);
 		}
 		return true;
 	};
@@ -1523,26 +1546,26 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 		const img = imgRef.current;
 		if (img === null || pinch.current === null || pinch.current.dist === 0)
 			return;
-		const rect = img.getBoundingClientRect();
 		const next = zoomAt(
 			pinch.current.zoom,
-			rect,
+			layoutRect(img, pinch.current.zoom),
 			mid.x,
 			mid.y,
 			pinch.current.zoom.scale * (dist / pinch.current.dist),
 		);
-		applyZoom({
+		const applied = applyZoom({
 			...next,
 			x: next.x + mid.x - pinch.current.mid.x,
 			y: next.y + mid.y - pinch.current.mid.y,
 		});
-		pinch.current = { dist, mid, zoom: pinch.current.zoom };
+		pinch.current = { dist, mid, zoom: applied };
 	};
 
-	/** The pan step: translate the image by the one tracked pointer's move. */
+	/** The pan step: translate the image by the one tracked pointer's move; the base
+	 *  carries the applied state, so each move chains from where the image now sits. */
 	const movePan = (e: React.PointerEvent<HTMLDivElement>) => {
 		if (pan.current === null) return;
-		applyZoom({
+		const applied = applyZoom({
 			...pan.current.zoom,
 			x: pan.current.zoom.x + e.clientX - pan.current.px,
 			y: pan.current.zoom.y + e.clientY - pan.current.py,
@@ -1550,7 +1573,7 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 		pan.current = {
 			px: e.clientX,
 			py: e.clientY,
-			zoom: pan.current.zoom,
+			zoom: applied,
 		};
 	};
 
