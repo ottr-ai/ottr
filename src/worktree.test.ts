@@ -11894,21 +11894,38 @@ describe("the half-done review checkout (OTTR-1664)", () => {
 		// land inside git's unlink-then-rewrite window and see ENOENT. This test
 		// proves the guard alone and starts no Git process: the path stays
 		// absent at the first poll, and a microtask writer lands the expected
-		// content after it. An unguarded untilFlip fails at its first poll; the
-		// guarded one retries and resolves.
+		// content after it, while the wait is still pending. An unguarded
+		// untilFlip fails at its first poll; a wait that returns on that ENOENT
+		// without retrying resolves before the writer runs and trips the
+		// resolvedAtWrite assertion; the guarded one retries and resolves.
 		const dir = mkdtempSync(join(tmpdir(), "ott-1664-flip-"));
 		repos.push(dir);
 		const p = join(dir, "f000.txt");
+		let resolvedBeforeWrite = false;
+		const pending = untilFlip(p, lateContent(0));
+		pending.then(
+			() => {
+				resolvedBeforeWrite = true;
+			},
+			() => {},
+		);
 		// untilFlip's first poll runs synchronously on the call, before any
-		// await, so a microtask writer lands the content after that poll and
-		// before the next one — no wall-clock wait, deterministic order.
+		// await, so this microtask runs while the wait is still parked on its
+		// poll timer and lands the content before the second read — no
+		// wall-clock wait, deterministic order.
 		const { promise: wrote, resolve } = Promise.withResolvers<void>();
+		let resolvedAtWrite = false;
 		queueMicrotask(() => {
+			resolvedAtWrite = resolvedBeforeWrite;
 			writeFileSync(p, lateContent(0));
 			resolve();
 		});
-		await untilFlip(p, lateContent(0));
+		await pending;
 		await wrote;
+		// The write must have landed while the wait was still pending. A wait
+		// that returned on the first ENOENT — no retry, no second read —
+		// resolves before this microtask runs, and this assertion fails.
+		expect(resolvedAtWrite).toBe(false);
 	});
 
 	posixTest(
