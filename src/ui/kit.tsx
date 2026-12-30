@@ -7,6 +7,7 @@ import {
 	useRef,
 	useState,
 } from "react";
+import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { forModel, usageReset } from "../quota.ts";
 import type {
@@ -1405,7 +1406,6 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 	const pinch = useRef<{
 		dist0: number;
 		uMid: { x: number; y: number };
-		layout: { left: number; top: number };
 		scale0: number;
 	} | null>(null);
 	const pan = useRef<{ px: number; py: number; zoom: ZoomState } | null>(null);
@@ -1415,38 +1415,36 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 		y: number;
 		type: string;
 	} | null>(null);
-	// The image's untransformed client-space origin, recorded when the DOM matches
-	// the applied zoom; gesture steps reuse it so they never read a lagging box.
-	const layout = useRef<{ left: number; top: number } | null>(null);
-
 	useEffect(() => {
 		zoomRef.current = { scale: 1, x: 0, y: 0 };
 		setZoom({ scale: 1, x: 0, y: 0 });
 	}, [src]);
 
-	// Right after each commit the DOM and the applied zoom agree: record the image's
-	// untransformed origin there.
-	useLayoutEffect(() => {
-		const img = imgRef.current;
-		if (img === null) return;
-		const r = img.getBoundingClientRect();
-		layout.current = { left: r.left - zoom.x, top: r.top - zoom.y };
-	}, [zoom, src]);
-
-	/** Applies next through clampPan and returns the applied state, so pan and pinch
-	 *  steps can chain from what is actually on screen, not from a stale base. */
+	/** Applies next through clampPan and returns the applied state. The setZoom
+	 *  commit is flushed synchronously, so from the next event on the DOM and
+	 *  zoomRef.current describe the same frame: every geometry read pairs the box
+	 *  it sees with the applied translation, whatever moved or committed lately. */
 	const applyZoom = useCallback((next: ZoomState): ZoomState => {
 		const img = imgRef.current;
 		if (img === null) return next;
 		const applied = clampPan(next, img.offsetWidth || 1, img.offsetHeight || 1);
 		zoomRef.current = applied;
-		setZoom(applied);
+		flushSync(() => {
+			setZoom(applied);
+		});
 		return applied;
 	}, []);
 
-	/** The recorded layout origin; the commit-time effect keeps it current. */
-	const layoutBox = useCallback((): { left: number; top: number } => {
-		return layout.current ?? { left: 0, top: 0 };
+	/** The image's untransformed layout origin right now: the fresh visual box minus
+	 *  the applied translation. No origin is cached between events, so a viewport or
+	 *  dialog move cannot leave a stale one behind, and the synchronous commits keep
+	 *  the subtraction paired with the box. */
+	const layoutNow = useCallback((): { left: number; top: number } => {
+		const img = imgRef.current;
+		if (img === null) return { left: 0, top: 0 };
+		const r = img.getBoundingClientRect();
+		const z = zoomRef.current;
+		return { left: r.left - z.x, top: r.top - z.y };
 	}, []);
 
 	const zoomBy = useCallback(
@@ -1454,19 +1452,20 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 			const img = imgRef.current;
 			if (img === null) return;
 			const base = zoomRef.current;
-			const box = layoutBox();
+			const box = layoutNow();
+			const visual = img.getBoundingClientRect();
 			// The buttons anchor at the image's visible center, not at the pointer.
 			applyZoom(
 				zoomAt(
 					base,
 					box,
-					box.left + base.x + (img.offsetWidth * base.scale) / 2,
-					box.top + base.y + (img.offsetHeight * base.scale) / 2,
+					visual.left + visual.width / 2,
+					visual.top + visual.height / 2,
 					base.scale * factor,
 				),
 			);
 		},
-		[applyZoom, layoutBox],
+		[applyZoom, layoutNow],
 	);
 
 	useEffect(() => {
@@ -1481,7 +1480,7 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 			applyZoom(
 				zoomAt(
 					base,
-					layoutBox(),
+					layoutNow(),
 					e.clientX,
 					e.clientY,
 					base.scale * wheelFactor(e.deltaY, e.deltaMode),
@@ -1490,7 +1489,7 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 		};
 		wrap.addEventListener("wheel", onWheel, { passive: false });
 		return () => wrap.removeEventListener("wheel", onWheel);
-	}, [applyZoom, layoutBox]);
+	}, [applyZoom, layoutNow]);
 
 	/** The zoom reset or tap-zoom a second tap within ZOOM_TAP_MS applies; false when e
 	 *  is not that second tap, so the caller records it as a first tap instead. */
@@ -1506,7 +1505,9 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 		lastTap.current = null;
 		if (zoomRef.current.scale > 1) {
 			zoomRef.current = { scale: 1, x: 0, y: 0 };
-			setZoom({ scale: 1, x: 0, y: 0 });
+			flushSync(() => {
+				setZoom({ scale: 1, x: 0, y: 0 });
+			});
 			return true;
 		}
 		const img = imgRef.current;
@@ -1514,7 +1515,7 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 			applyZoom(
 				zoomAt(
 					zoomRef.current,
-					layoutBox(),
+					layoutNow(),
 					e.clientX,
 					e.clientY,
 					ZOOM_TAP_TARGET,
@@ -1524,13 +1525,14 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 		return true;
 	};
 
-	/** Pinch bookkeeping: the start span, the image point under the start midpoint,
-	 *  the layout box and the start scale — every step composes from the start view
-	 *  alone, so it never reads a box React has not committed. */
+	/** Pinch bookkeeping: the start span, the image point under the start midpoint
+	 *  and the start scale. The zoom ratio chains from the start view; each step
+	 *  reads the layout origin fresh, so a dialog move mid-gesture cannot desync
+	 *  the anchor from the fingers. */
 	const startPinch = (base: ZoomState) => {
 		const [a, b] = [...pointers.current.values()];
 		if (a === undefined || b === undefined) return;
-		const box = layoutBox();
+		const box = layoutNow();
 		const mid0 = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
 		pinch.current = {
 			dist0: Math.hypot(a.x - b.x, a.y - b.y),
@@ -1538,7 +1540,6 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 				x: (mid0.x - box.left - base.x) / base.scale,
 				y: (mid0.y - box.top - base.y) / base.scale,
 			},
-			layout: box,
 			scale0: base.scale,
 		};
 		pan.current = null;
@@ -1563,9 +1564,10 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 		}
 	};
 
-	/** The pinch step: the image points under the two fingers stay under them. The
-	 *  anchor is the image point under the start midpoint, held against the start
-	 *  view, so per-step re-anchoring cannot drift and the step reads no DOM. */
+	/** The pinch step: the image point under the start midpoint stays under the
+	 *  moving midpoint. The zoom ratio chains from the start view; the layout
+	 *  origin is read fresh each step, so a viewport move mid-gesture moves the
+	 *  image with the dialog instead of against a stale origin. */
 	const movePinch = (pts: { x: number; y: number }[]) => {
 		const [a, b] = pts;
 		if (a === undefined || b === undefined) return;
@@ -1578,10 +1580,11 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 			ZOOM_MIN,
 			ZOOM_MAX,
 		);
+		const box = layoutNow();
 		applyZoom({
 			scale,
-			x: mid.x - start.layout.left - start.uMid.x * scale,
-			y: mid.y - start.layout.top - start.uMid.y * scale,
+			x: mid.x - box.left - start.uMid.x * scale,
+			y: mid.y - box.top - start.uMid.y * scale,
 		});
 	};
 
@@ -1619,7 +1622,9 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 			setPanning(false);
 			if (zoomRef.current.scale <= 1.001) {
 				zoomRef.current = { scale: 1, x: 0, y: 0 };
-				setZoom({ scale: 1, x: 0, y: 0 });
+				flushSync(() => {
+					setZoom({ scale: 1, x: 0, y: 0 });
+				});
 			}
 		}
 	};

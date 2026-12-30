@@ -157,6 +157,51 @@ function pointerEvent(type: string, id: number, x: number, y: number): Event {
 	return e;
 }
 
+/** A parsed translate(x, y) scale(s) transform string. */
+function transformOf(img: HTMLElement): {
+	x: number;
+	y: number;
+	s: number;
+} {
+	const m = /translate\((-?[\d.]+)px, (-?[\d.]+)px\) scale\(([\d.]+)\)/.exec(
+		img.style.transform,
+	);
+	if (m === null) throw new Error(`no transform: ${img.style.transform}`);
+	return { x: Number(m[1]), y: Number(m[2]), s: Number(m[3]) };
+}
+
+/** happy-dom computes no layout: mirror the browser's transformed box for the
+ *  800x600 stub image. The component uses transformOrigin "0 0", so the box sits
+ *  at the viewport origin plus the translate; a test moves `viewport` between
+ *  events to model a moved dialog, and the component reads the moved box. */
+function movableStub(
+	img: HTMLElement,
+	viewport: { left: number; top: number },
+): void {
+	Object.defineProperty(img, "offsetWidth", {
+		value: 800,
+		configurable: true,
+	});
+	Object.defineProperty(img, "offsetHeight", {
+		value: 600,
+		configurable: true,
+	});
+	img.getBoundingClientRect = () => {
+		const t = transformOf(img);
+		return {
+			left: viewport.left + t.x,
+			top: viewport.top + t.y,
+			right: viewport.left + t.x + 800 * t.s,
+			bottom: viewport.top + t.y + 600 * t.s,
+			width: 800 * t.s,
+			height: 600 * t.s,
+			x: viewport.left + t.x,
+			y: viewport.top + t.y,
+			toJSON: () => ({}),
+		} as DOMRect;
+	};
+}
+
 describe("ZoomableImage", () => {
 	function render(src = "/img.png"): {
 		container: HTMLElement;
@@ -265,15 +310,7 @@ describe("ZoomableImage", () => {
 		const img = container.querySelector("img") as HTMLElement;
 		const [zoomIn] = [...container.querySelectorAll("button")];
 		if (zoomIn === undefined) throw new Error("zoom button missing");
-		// happy-dom computes no layout: stub the geometry clampPan reads.
-		Object.defineProperty(img, "offsetWidth", {
-			value: 800,
-			configurable: true,
-		});
-		Object.defineProperty(img, "offsetHeight", {
-			value: 600,
-			configurable: true,
-		});
+		movableStub(img, { left: 0, top: 0 });
 		act(() => {
 			zoomIn.dispatchEvent(
 				new window.Event("click", { bubbles: true }) as unknown as Event,
@@ -304,36 +341,7 @@ describe("ZoomableImage", () => {
 	test("+ zoom keeps the anchored image center across clicks", () => {
 		const { container, root } = render();
 		const img = container.querySelector("img") as HTMLElement;
-		Object.defineProperty(img, "offsetWidth", {
-			value: 800,
-			configurable: true,
-		});
-		Object.defineProperty(img, "offsetHeight", {
-			value: 600,
-			configurable: true,
-		});
-		// happy-dom computes no layout: mirror the browser's transformed box from
-		// the inline transform, with the image's layout origin at page (0, 0).
-		img.getBoundingClientRect = () => {
-			const m =
-				/translate\((-?[\d.]+)px, (-?[\d.]+)px\) scale\(([\d.]+)\)/.exec(
-					img.style.transform,
-				);
-			const x = m === null ? 0 : Number(m[1]);
-			const y = m === null ? 0 : Number(m[2]);
-			const s = m === null ? 1 : Number(m[3]);
-			return {
-				left: x,
-				top: y,
-				right: x + 800 * s,
-				bottom: y + 600 * s,
-				width: 800 * s,
-				height: 600 * s,
-				x,
-				y,
-				toJSON: () => ({}),
-			} as DOMRect;
-		};
+		movableStub(img, { left: 0, top: 0 });
 		const [zoomIn] = [...container.querySelectorAll("button")];
 		if (zoomIn === undefined) throw new Error("zoom button missing");
 		act(() => {
@@ -359,34 +367,7 @@ describe("ZoomableImage", () => {
 		const { container, root } = render();
 		const wrap = container.querySelector(".zoomable") as HTMLElement;
 		const img = container.querySelector("img") as HTMLElement;
-		Object.defineProperty(img, "offsetWidth", {
-			value: 800,
-			configurable: true,
-		});
-		Object.defineProperty(img, "offsetHeight", {
-			value: 600,
-			configurable: true,
-		});
-		img.getBoundingClientRect = () => {
-			const m =
-				/translate\((-?[\d.]+)px, (-?[\d.]+)px\) scale\(([\d.]+)\)/.exec(
-					img.style.transform,
-				);
-			const x = m === null ? 0 : Number(m[1]);
-			const y = m === null ? 0 : Number(m[2]);
-			const s = m === null ? 1 : Number(m[3]);
-			return {
-				left: x,
-				top: y,
-				right: x + 800 * s,
-				bottom: y + 600 * s,
-				width: 800 * s,
-				height: 600 * s,
-				x,
-				y,
-				toJSON: () => ({}),
-			} as DOMRect;
-		};
+		movableStub(img, { left: 0, top: 0 });
 		act(() => {
 			img.dispatchEvent(pointerEvent("pointerdown", 1, 100, 300));
 		});
@@ -411,34 +392,7 @@ describe("ZoomableImage", () => {
 		const { container, root } = render();
 		const wrap = container.querySelector(".zoomable") as HTMLElement;
 		const img = container.querySelector("img") as HTMLElement;
-		Object.defineProperty(img, "offsetWidth", {
-			value: 800,
-			configurable: true,
-		});
-		Object.defineProperty(img, "offsetHeight", {
-			value: 600,
-			configurable: true,
-		});
-		img.getBoundingClientRect = () => {
-			const m =
-				/translate\((-?[\d.]+)px, (-?[\d.]+)px\) scale\(([\d.]+)\)/.exec(
-					img.style.transform,
-				);
-			const x = m === null ? 0 : Number(m[1]);
-			const y = m === null ? 0 : Number(m[2]);
-			const s = m === null ? 1 : Number(m[3]);
-			return {
-				left: x,
-				top: y,
-				right: x + 800 * s,
-				bottom: y + 600 * s,
-				width: 800 * s,
-				height: 600 * s,
-				x,
-				y,
-				toJSON: () => ({}),
-			} as DOMRect;
-		};
+		movableStub(img, { left: 0, top: 0 });
 		act(() => {
 			img.dispatchEvent(pointerEvent("pointerdown", 1, 100, 300));
 		});
@@ -477,6 +431,104 @@ describe("ZoomableImage", () => {
 		const match = /scale\(([\d.]+)\)/.exec(img.style.transform);
 		expect(match).not.toBeNull();
 		expect(Number(match?.[1] ?? 0)).toBeCloseTo(Math.exp(0.96), 8);
+		act(() => root.unmount());
+		container.remove();
+	});
+
+	test("wheel zoom keeps the anchored point when the dialog moved since the last zoom", () => {
+		const { container, root } = render();
+		const wrap = container.querySelector(".zoomable") as HTMLElement;
+		const img = container.querySelector("img") as HTMLElement;
+		const viewport = { left: 0, top: 0 };
+		movableStub(img, viewport);
+		const wheel = (dy: number, cx: number, cy: number): Event => {
+			const e = new window.Event("wheel", {
+				bubbles: true,
+			}) as unknown as Event;
+			Object.assign(e, {
+				deltaY: dy,
+				clientX: cx,
+				clientY: cy,
+				deltaMode: 0,
+			});
+			return e;
+		};
+		act(() => {
+			wrap.dispatchEvent(wheel(-240, 400, 300));
+		});
+		const t1 = transformOf(img);
+		// The dialog moves without a zoom commit; the cached-origin design kept the
+		// old origin here and zoomed the wrong image point.
+		viewport.left = 100;
+		viewport.top = 100;
+		// The image point under the cursor just before the second wheel.
+		const p2x = (400 - (viewport.left + t1.x)) / t1.s;
+		const p2y = (300 - (viewport.top + t1.y)) / t1.s;
+		act(() => {
+			wrap.dispatchEvent(wheel(-240, 400, 300));
+		});
+		const t2 = transformOf(img);
+		expect(t2.s).toBeCloseTo(Math.exp(0.96), 9);
+		// The cursor still sits over the same image point after the zoom.
+		expect((400 - (viewport.left + t2.x)) / t2.s).toBeCloseTo(p2x, 9);
+		expect((300 - (viewport.top + t2.y)) / t2.s).toBeCloseTo(p2y, 9);
+		act(() => root.unmount());
+		container.remove();
+	});
+
+	test("double-tap zoom keeps the anchored point when the dialog moved between taps", () => {
+		const { container, root } = render();
+		const img = container.querySelector("img") as HTMLElement;
+		const viewport = { left: 0, top: 0 };
+		movableStub(img, viewport);
+		act(() => {
+			img.dispatchEvent(pointerEvent("pointerdown", 1, 400, 300));
+		});
+		viewport.left = 100;
+		viewport.top = 100;
+		act(() => {
+			img.dispatchEvent(pointerEvent("pointerdown", 1, 400, 300));
+		});
+		// The tap point (400, 300) maps to image point (300, 200) at the moved
+		// origin: x = 400 - 100 - 300*2.5 = -450, y = 300 - 100 - 200*2.5 = -300.
+		expect(img.style.transform).toBe("translate(-450px, -300px) scale(2.5)");
+		const t = transformOf(img);
+		expect((400 - (100 + t.x)) / t.s).toBeCloseTo(300, 9);
+		expect((300 - (100 + t.y)) / t.s).toBeCloseTo(200, 9);
+		act(() => root.unmount());
+		container.remove();
+	});
+
+	test("pinch keeps the anchor when the dialog moves mid-gesture", () => {
+		const { container, root } = render();
+		const wrap = container.querySelector(".zoomable") as HTMLElement;
+		const img = container.querySelector("img") as HTMLElement;
+		const viewport = { left: 0, top: 0 };
+		movableStub(img, viewport);
+		act(() => {
+			img.dispatchEvent(pointerEvent("pointerdown", 1, 100, 300));
+		});
+		act(() => {
+			img.dispatchEvent(pointerEvent("pointerdown", 2, 200, 300));
+		});
+		act(() => {
+			wrap.dispatchEvent(pointerEvent("pointermove", 1, 50, 300));
+			wrap.dispatchEvent(pointerEvent("pointermove", 2, 250, 300));
+		});
+		// The start midpoint's image point is (150, 300).
+		expect(img.style.transform).toBe("translate(-150px, -300px) scale(2)");
+		viewport.left = 100;
+		viewport.top = 100;
+		act(() => {
+			wrap.dispatchEvent(pointerEvent("pointermove", 1, 0, 300));
+			wrap.dispatchEvent(pointerEvent("pointermove", 2, 250, 300));
+		});
+		// The midpoint moved to (125, 300) in the moved dialog; the start anchor
+		// follows: x = 125 - 100 - 150*2.5 = -350, y = 300 - 100 - 300*2.5 = -550.
+		expect(img.style.transform).toBe("translate(-350px, -550px) scale(2.5)");
+		const t = transformOf(img);
+		expect((125 - (100 + t.x)) / t.s).toBeCloseTo(150, 9);
+		expect((300 - (100 + t.y)) / t.s).toBeCloseTo(300, 9);
 		act(() => root.unmount());
 		container.remove();
 	});
