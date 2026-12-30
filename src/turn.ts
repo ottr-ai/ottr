@@ -14333,26 +14333,22 @@ Do not push: the server pushes with its stored credentials.`;
 		turn: number,
 	): Promise<boolean> {
 		// OTTR-1552: the reservation may name any holder row, so the exact check
-		// reads the full holder list; a missing wiring or a read fault falls back
-		// to the view's oldest holder (the pre-1552 check).
+		// reads the full holder list. A read fault fails OPEN (OTTR-1552
+		// send-back): with more than one holder, falling back to the view's
+		// oldest holder would brand a valid second holder's wait marker as
+		// forged; accepting is safe because the release path frees only the
+		// exact (project, task, turn) row.
 		const gate = gateOps();
-		let rows: GateSlotHolder[] | null = null;
-		if (gate !== null) {
-			try {
-				rows = await gate.global.gateSlotHolderRows();
-			} catch {
-				rows = null;
-			}
+		if (gate === null) return true;
+		let rows: GateSlotHolder[];
+		try {
+			rows = await gate.global.gateSlotHolderRows();
+		} catch {
+			return true;
 		}
-		const held =
-			rows !== null
-				? rows.some(
-						(h) => h.project === project && h.task === task && h.turn === turn,
-					)
-				: view.holder !== null &&
-					view.holder.project === project &&
-					view.holder.task === task &&
-					view.holder.turn === turn;
+		const held = rows.some(
+			(h) => h.project === project && h.task === task && h.turn === turn,
+		);
 		return held || ownQueueRow(view, project, task, turn) !== undefined;
 	}
 

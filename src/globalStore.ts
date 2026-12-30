@@ -347,16 +347,24 @@ export class GlobalStore {
 	async gateSlotView(): Promise<GateSlotView> {
 		return this.queue.run(async () => {
 			const holders = await this.gateSlotHolderRows();
-			const holder = holders[0] ?? null;
-			const queue = (
-				await this.db
-					.query<GateSlotQueueDbRow, [string]>(
-						"SELECT slot_id, project, task_id, turn, class, mode, requested_at, claimed_at FROM gate_slot_queue WHERE slot_id = ? ORDER BY requested_at, task_id",
-					)
-					.all(GATE_SLOT_ID)
-			).map(toGateSlotQueueRow);
-			return { holder, queue };
+			return await this.gateSlotViewRows(holders);
 		});
+	}
+
+	/** The view rows without the serialization wrapper; the caller holds the
+	 * read order (gateSlotView and gateSlotFullState). */
+	private async gateSlotViewRows(
+		holders: GateSlotHolder[],
+	): Promise<GateSlotView> {
+		const holder = holders[0] ?? null;
+		const queue = (
+			await this.db
+				.query<GateSlotQueueDbRow, [string]>(
+					"SELECT slot_id, project, task_id, turn, class, mode, requested_at, claimed_at FROM gate_slot_queue WHERE slot_id = ? ORDER BY requested_at, task_id",
+				)
+				.all(GATE_SLOT_ID)
+		).map(toGateSlotQueueRow);
+		return { holder, queue };
 	}
 
 	/** One transaction, over the global database only — it never takes a
@@ -380,7 +388,8 @@ export class GlobalStore {
 		now: number;
 	}): Promise<{ status: "granted" } | { status: "queued"; position: number }> {
 		return this.transaction(async () => {
-			let holders = await this.gateSlotHolderRows();
+			const holders = await this.gateSlotHolderRows();
+			const heldCount = holders.length;
 			const ownIndex = holders.findIndex(
 				(h) =>
 					h.project === g.project && h.task === g.task && h.turn === g.turn,
@@ -391,24 +400,30 @@ export class GlobalStore {
 			// never identifies the holder across projects.
 			if (own !== undefined && own.class === g.class)
 				return { status: "granted" };
-			if (own !== undefined) {
-				// A class switch replaces the turn's own row (the pre-1552 upsert
-				// overwrote it): one turn never holds two classes at once.
-				await this.db.run(
-					"DELETE FROM gate_slots WHERE id = ? AND holder_project = ? AND holder_task = ? AND holder_turn = ? AND holder_class <> ?",
-					[GATE_SLOT_ID, g.project, g.task, g.turn, g.class],
-				);
-				holders = holders.filter((_, i) => i !== ownIndex);
-			}
+			// Stale-turn guard (OTTR-1414 guard class): a holder row of the same
+			// card naming a HIGHER turn is the card's live replacement. An old
+			// acquire that resumes after its replacement took a slot must never
+			// widen the gate with a dead turn's row — the stale-head guard below
+			// covers the queue row; this covers the holder.
+			const superseded = holders.some(
+				(h) => h.project === g.project && h.task === g.task && h.turn > g.turn,
+			);
+			// A different-class re-acquire never drops the held row here: the row
+			// switches only inside the grant branch, so a queued answer keeps the
+			// turn's reservation and the old class keeps ruling eligibility (a
+			// queued switch must not free the mutation's exclusive gate or spend a
+			// suite unit the turn does not own).
+			const switched = own !== undefined;
+			const future = switched ? holders.toSpliced(ownIndex, 1) : holders;
 			const capacity = await this.gateSlotCapacity();
-			const mutationActive = holders.some((h) => h.class === "mutation");
-			const suiteActive = holders.filter((h) => h.class === "suite").length;
+			const mutationActive = future.some((h) => h.class === "mutation");
+			const suiteActive = future.filter((h) => h.class === "suite").length;
 			// OTTR-1552 eligibility: a mutation grants only into a fully free
 			// gate (a mutation run never shares it), a suite grants into a free
 			// suite unit beside suites and never beside a mutation.
 			const eligible =
 				g.class === "mutation"
-					? holders.length === 0
+					? future.length === 0
 					: !mutationActive && suiteActive < capacity;
 			const head = await this.db
 				.query<
@@ -424,12 +439,25 @@ export class GlobalStore {
 			// before this guard a free slot plus own head granted to the dead
 			// turn and destroyed the reservation with it.
 			const staleHead = ownHead && head !== null && head.turn > g.turn;
-			// A free gate grants when no waiter waits or the requester's own row
-			// is the current head, any mode, claimed or not (a claim only marks
-			// the scheduler's hand-off; it never gates the grant, so an expired
-			// claim cannot stall the head). Nothing passes an ungranted
-			// mutation row: a suite whose head row belongs to another card waits.
-			if (eligible && (head === null || (ownHead && !staleHead))) {
+			// A gate grants when the class fits and no waiter waits or the
+			// requester's own row is the current head, any mode, claimed or not
+			// (a claim only marks the scheduler's hand-off; it never gates the
+			// grant, so an expired claim cannot stall the head). Nothing passes
+			// an ungranted mutation row: a suite whose head row belongs to
+			// another card waits.
+			if (
+				!superseded &&
+				eligible &&
+				(head === null || (ownHead && !staleHead))
+			) {
+				if (switched) {
+					// The class switch commits only with the grant: one atomic swap
+					// of the turn's own row, so one turn never holds two classes.
+					await this.db.run(
+						"DELETE FROM gate_slots WHERE id = ? AND holder_project = ? AND holder_task = ? AND holder_turn = ?",
+						[GATE_SLOT_ID, g.project, g.task, g.turn],
+					);
+				}
 				await this.db.run(
 					"DELETE FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ?",
 					[GATE_SLOT_ID, g.project, g.task],
@@ -445,25 +473,59 @@ export class GlobalStore {
 				]);
 				return { status: "granted" };
 			}
-			await this.upsertGateSlotWaiter({ ...g, mode: "poll" });
-			const ownRow = await this.db
-				.query<{ requested_at: number }, [string, string, string]>(
-					"SELECT requested_at FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ?",
-				)
-				.get(GATE_SLOT_ID, g.project, g.task);
-			// The upsert keeps the oldest requestedAt; the fallback is unreachable
-			// inside this transaction but keeps the ranking defined.
-			const requestedAt = ownRow === null ? g.now : ownRow.requested_at;
-			const ahead = await this.db
-				.query<{ n: number }, [string, number, number, string]>(
-					"SELECT COUNT(*) AS n FROM gate_slot_queue WHERE slot_id = ? AND (requested_at < ? OR (requested_at = ? AND task_id < ?))",
-				)
-				.get(GATE_SLOT_ID, requestedAt, requestedAt, g.task);
-			// The position counts every holder as places, then the queue's rank.
-			return {
-				status: "queued",
-				position: Number(ahead?.n ?? 0) + holders.length + 1,
-			};
+			return await this.gateSlotQueueAndRank(g, heldCount);
+		});
+	}
+
+	/** The queue path of gateSlotAcquire, inside its caller's transaction:
+	 * upserts the poll waiter and answers queued. The position counts every
+	 * holder as places (the caller's own held row included), then the queue's
+	 * rank. */
+	private async gateSlotQueueAndRank(
+		g: {
+			project: string;
+			task: string;
+			turn: number;
+			class: GateSlotClass;
+			now: number;
+		},
+		heldCount: number,
+	): Promise<{ status: "queued"; position: number }> {
+		await this.upsertGateSlotWaiter({ ...g, mode: "poll" });
+		const ownRow = await this.db
+			.query<{ requested_at: number }, [string, string, string]>(
+				"SELECT requested_at FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ?",
+			)
+			.get(GATE_SLOT_ID, g.project, g.task);
+		// The upsert keeps the oldest requestedAt; the fallback is unreachable
+		// inside this transaction but keeps the ranking defined.
+		const requestedAt = ownRow === null ? g.now : ownRow.requested_at;
+		const ahead = await this.db
+			.query<{ n: number }, [string, number, number, string]>(
+				"SELECT COUNT(*) AS n FROM gate_slot_queue WHERE slot_id = ? AND (requested_at < ? OR (requested_at = ? AND task_id < ?))",
+			)
+			.get(GATE_SLOT_ID, requestedAt, requestedAt, g.task);
+		return {
+			status: "queued",
+			position: Number(ahead?.n ?? 0) + heldCount + 1,
+		};
+	}
+
+	/** The whole gate state in one serialized read (OTTR-1552 send-back): the
+	 * view, every holder row, and the suite capacity, taken at one instant. The
+	 * routes, the stamp pass, and the queue advance read this instead of three
+	 * separate reads, so a concurrent grant can never mix a holder list from
+	 * one instant with a queue from another. */
+	async gateSlotFullState(): Promise<{
+		view: GateSlotView;
+		holders: GateSlotHolder[];
+		suiteSlots: number;
+	}> {
+		return this.queue.run(async () => {
+			const holders = await this.gateSlotHolderRows();
+			const view = await this.gateSlotViewRows(holders);
+			const suiteSlots = await this.gateSlotCapacity();
+			return { view, holders, suiteSlots };
 		});
 	}
 
@@ -541,6 +603,7 @@ export class GlobalStore {
 		project: string,
 		task: string,
 		now: number,
+		opts?: { expectClass?: GateSlotClass },
 	): Promise<{ claimed: boolean }> {
 		return this.transaction(async () => {
 			const head = await this.db
@@ -554,6 +617,30 @@ export class GlobalStore {
 				head.claimed_at !== null
 			)
 				return { claimed: false };
+			if (opts?.expectClass !== undefined) {
+				// The queue pass's guarded claim (OTTR-1552 send-back): the pass's
+				// pre-checks read an older state, so the claim re-checks the grant
+				// rules at claim time. A capacity drop, a class change, or a card
+				// whose live turn moved past the row must refuse the claim — the
+				// hold then stays and the next tick re-evaluates.
+				const holders = await this.gateSlotHolderRows();
+				if (
+					holders.some(
+						(h) =>
+							h.project === project && h.task === task && h.turn > head.turn,
+					)
+				)
+					return { claimed: false };
+				if (head.class !== opts.expectClass) return { claimed: false };
+				const capacity = await this.gateSlotCapacity();
+				const mutationActive = holders.some((h) => h.class === "mutation");
+				const suiteActive = holders.filter((h) => h.class === "suite").length;
+				const fits =
+					opts.expectClass === "mutation"
+						? holders.length === 0
+						: !mutationActive && suiteActive < capacity;
+				if (!fits) return { claimed: false };
+			}
 			await this.db.run(
 				"UPDATE gate_slot_queue SET claimed_at = ? WHERE slot_id = ? AND project = ? AND task_id = ?",
 				[now, GATE_SLOT_ID, project, task],

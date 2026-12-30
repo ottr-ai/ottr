@@ -14390,6 +14390,113 @@ describe("turn gate slot", () => {
 		}
 	});
 
+	test("a holder-read fault fails open: the second holder's marker is not forged", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			await g.gateSlotSetSuiteSlots(2);
+			const record = baseRecord();
+			const marker = gateMarkerRun(record);
+			// The loop's gate global rejects holder-list reads: the settle's
+			// authority check must fail open, because with two holders the view's
+			// oldest holder is not the settling turn.
+			const flaky = Object.assign(Object.create(Object.getPrototypeOf(g)), g, {
+				gateSlotHolderRows: async () => {
+					throw new Error("holder read down");
+				},
+			});
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => flaky,
+					startRun: marker.startRun,
+				}),
+			);
+			// The first holder is older, so the view's holder field names it.
+			const other = await store.createTask("first holder");
+			const otherTurn = await store.startTurn(other.id, "work", ".", null);
+			await g.gateSlotAcquire({
+				project: store.name,
+				task: other.id,
+				turn: otherTurn.id,
+				class: "suite",
+				now: 1_000,
+			});
+			const task = await store.createTask("second holder");
+			const run = loop.runTurn(store.name, task.id);
+			await flushPromises();
+			const turnId = (await store.listTurns(task.id))
+				.filter((x) => x.endedAt === null)
+				.at(-1)!.id;
+			// The settling turn holds the second suite unit — provable only
+			// through the holder-list read that faults below.
+			await g.gateSlotAcquire({
+				project: store.name,
+				task: task.id,
+				turn: turnId,
+				class: "suite",
+				now: 3_000,
+			});
+			marker.resolve(detailsMarkerOutcome(5));
+			await run;
+			await flushPromises();
+			const after = (await store.getTask(task.id))!;
+			expect(after.needsReason).not.toBe(
+				"Reported a gate-slot wait, but the board holds no gate-slot reservation for this card and turn; the marker text is kept on the turn.",
+			);
+			expect(after.holdKind).toBe("gate-slot");
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("the settle release frees only its own holder: the second suite holder keeps its slot and hold", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			await g.gateSlotSetSuiteSlots(2);
+			const a = await store.createTask("holder a");
+			const aTurn = await store.startTurn(a.id, "work", ".", null);
+			const b = await store.createTask("holder b");
+			const bTurn = await store.startTurn(b.id, "work", ".", null);
+			await g.gateSlotAcquire({
+				project: store.name,
+				task: a.id,
+				turn: aTurn.id,
+				class: "suite",
+				now: 1_000,
+			});
+			await g.gateSlotAcquire({
+				project: store.name,
+				task: b.id,
+				turn: bTurn.id,
+				class: "suite",
+				now: 2_000,
+			});
+			// A waiting-style hold on b: the settle release of a must not touch it.
+			await store.updateTask(b.id, {
+				holdKind: "gate-slot",
+				holdUntil: 9_000,
+				needsReason: `${GATE_SLOT_WAIT} position=3`,
+			});
+			const gateOps: GateSlotOps = {
+				global: g,
+				storeFor: (name: string) => (name === store.name ? store : undefined),
+				schedule: () => {},
+				now: () => 3_000,
+			};
+			expect(
+				await releaseGateSlotForTask(gateOps, store.name, a.id, aTurn.id),
+			).toEqual({ freed: true });
+			expect((await store.getTask(b.id))!.holdUntil).not.toBeNull();
+			const rows = await g.gateSlotHolderRows();
+			expect(rows).toHaveLength(1);
+			expect(rows[0]).toMatchObject({ task: b.id, turn: bTurn.id });
+		} finally {
+			await g.close();
+		}
+	});
+
 	test("a marker end does not queue off another project's reservation with the same card id", async () => {
 		const store = await freshStore();
 		const other = await freshStore();

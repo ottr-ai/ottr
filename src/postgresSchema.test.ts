@@ -497,10 +497,21 @@ describe("PostgreSQL migration surface", () => {
 			"CREATE TABLE gate_slots_v2 (id text NOT NULL, holder_project text NOT NULL, holder_task text NOT NULL, holder_turn bigint NOT NULL, holder_class text NOT NULL, acquired_at bigint, updated_at bigint NOT NULL, PRIMARY KEY (holder_project, holder_task, holder_turn))",
 		);
 		expect(rebuild).toBeGreaterThan(slots);
-		expect(db.executed).toContain("DROP TABLE gate_slots");
-		expect(db.executed).toContain(
-			"ALTER TABLE gate_slots_v2 RENAME TO gate_slots",
+		// The copy carries every holder column by name and sits between the
+		// create and the drop: deleting the copy line, or copying a truncated
+		// column list, breaks this order. The live-copy behavior itself is
+		// proven by the SQLite rebuild test (gateSlot.test.ts "a pre-1552
+		// database rebuilds with its holder and queue carried"), which runs the
+		// same statement sequence against a real database with a live holder.
+		const copy = db.executed.indexOf(
+			"INSERT INTO gate_slots_v2 (id, holder_project, holder_task, holder_turn, holder_class, acquired_at, updated_at) SELECT id, holder_project, holder_task, holder_turn, holder_class, acquired_at, updated_at FROM gate_slots WHERE holder_project IS NOT NULL AND holder_task IS NOT NULL AND holder_turn IS NOT NULL AND holder_class IS NOT NULL",
 		);
+		expect(copy).toBeGreaterThan(rebuild);
+		const drop = db.executed.indexOf("DROP TABLE gate_slots");
+		expect(drop).toBeGreaterThan(copy);
+		expect(
+			db.executed.indexOf("ALTER TABLE gate_slots_v2 RENAME TO gate_slots"),
+		).toBeGreaterThan(drop);
 		// Every step recorded its version; a re-run runs no step statement.
 		expect([...db.applied].sort((a, b) => a - b)).toEqual([1, 2, 3]);
 		db.executed.length = 0;

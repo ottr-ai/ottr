@@ -90,24 +90,39 @@ export function gateDrainEstimateMs(
 	global: GateSlotGlobalStore,
 	cls: GateSlotClass,
 	position: number,
+	slots?: number,
 ): number {
 	const list = recentGateMs.get(global)?.[cls] ?? [];
 	const mean =
 		list.length === 0 ? 0 : list.reduce((a, b) => a + b, 0) / list.length;
-	return position * Math.max(mean, GATE_DRAIN_FLOOR_MS);
+	const perGate = Math.max(mean, GATE_DRAIN_FLOOR_MS);
+	// One suite slot, or an unknown capacity, or a mutation run: the gate
+	// drains serially, so the estimate stays position gates (the pre-1552
+	// shape, byte for byte).
+	if (slots === undefined || slots <= 1 || cls !== "suite")
+		return position * perGate;
+	// Parallel suites drain together (OTTR-1552 send-back): the position counts
+	// every holder plus the queue rank, and the waiter crosses them in batches
+	// of `slots`, so the wait is the batch count, not the position. At least one
+	// gate must finish. With two slots and two holders the first waiter reads
+	// one gate, not three.
+	const batches = Math.max(1, Math.ceil((position - slots) / slots));
+	return batches * perGate;
 }
 
 /** The route's answer for one acquire result: a queued result gains the drain
- * estimate of its class and position. */
+ * estimate of its class and position. `slots` widens the estimate's drain
+ * model; without it the answer keeps the serial shape. */
 export function withDrainEstimate(
 	global: GateSlotGlobalStore,
 	cls: GateSlotClass,
 	res: GateSlotAcquireResult,
+	slots?: number,
 ): GateSlotAcquireAnswer {
 	if (res.status === "granted") return res;
 	return {
 		...res,
-		drainEstimateMs: gateDrainEstimateMs(global, cls, res.position),
+		drainEstimateMs: gateDrainEstimateMs(global, cls, res.position, slots),
 	};
 }
 
@@ -172,6 +187,13 @@ export interface GateSlotGlobalStore {
 	gateSlotSuiteSlots(): Promise<number>;
 	/** Stores the suite-slot capacity setting (clamped like the read path). */
 	gateSlotSetSuiteSlots(n: number): Promise<void>;
+	/** The view, the holder rows, and the capacity at one instant: readers that
+	 * need them together take this, never three separate calls. */
+	gateSlotFullState(): Promise<{
+		view: GateSlotView;
+		holders: GateSlotHolder[];
+		suiteSlots: number;
+	}>;
 	gateSlotAcquire(g: GateSlotRequest): Promise<GateSlotAcquireResult>;
 	gateSlotQueueStamp(g: GateSlotRequest): Promise<void>;
 	gateSlotRelease(
@@ -189,6 +211,7 @@ export interface GateSlotGlobalStore {
 		project: string,
 		task: string,
 		now: number,
+		opts?: { expectClass?: GateSlotClass },
 	): Promise<{ claimed: boolean }>;
 	gateSlotSweep(
 		dead: readonly GateSlotDead[],
@@ -391,11 +414,14 @@ export async function sweepGateSlot(ops: GateSlotOps): Promise<void> {
 export async function advanceGateSlotQueue(ops: GateSlotOps): Promise<void> {
 	const now = ops.now ?? Date.now;
 	try {
-		const [view, holders, capacity] = await Promise.all([
-			ops.global.gateSlotView(),
-			ops.global.gateSlotHolderRows(),
-			ops.global.gateSlotSuiteSlots(),
-		]);
+		// One atomic read: the pre-checks stay advisory either way — the claim
+		// re-checks the rules at claim time, so a state change between this read
+		// and the claim cannot start a card that cannot acquire.
+		const {
+			view,
+			holders,
+			suiteSlots: capacity,
+		} = await ops.global.gateSlotFullState();
 		// A mutation holder owns the whole gate: nobody starts beside it. A
 		// suite head fits a free suite unit; the store's acquire re-checks both
 		// at grant time, so a stale fit cannot double-grant.
@@ -411,8 +437,36 @@ export async function advanceGateSlotQueue(ops: GateSlotOps): Promise<void> {
 			}),
 		);
 		const dead = await deadEntries(ops, rows);
+		// A queue row whose card already holds with a HIGHER turn is the stale
+		// row of a replaced turn (the stale-turn guard's queue sibling): sweep it
+		// here, or the guarded claim would refuse it every tick forever.
+		const staleRows = view.queue
+			.filter(
+				(row) =>
+					holders.some(
+						(h) =>
+							h.project === row.project &&
+							h.task === row.task &&
+							h.turn > row.turn,
+					) &&
+					!dead.some(
+						(d) =>
+							d.project === row.project &&
+							d.task === row.task &&
+							d.turn === row.turn,
+					),
+			)
+			.map(
+				(row): GateSlotDead => ({
+					project: row.project,
+					task: row.task,
+					turn: row.turn,
+					mode: row.mode,
+				}),
+			);
+		if (staleRows.length > 0) await ops.global.gateSlotSweep(staleRows);
 		if (dead.length > 0) await ops.global.gateSlotSweep(dead);
-		const deadKeys = new Set(dead.map(entryKey));
+		const deadKeys = new Set([...dead, ...staleRows].map(entryKey));
 		const headRow = view.queue.find((row) => !deadKeys.has(entryKey(row)));
 		if (
 			headRow === undefined ||
@@ -423,10 +477,15 @@ export async function advanceGateSlotQueue(ops: GateSlotOps): Promise<void> {
 		// Nothing passes an ungranted mutation row: a mutation head starts only
 		// into a fully free gate (the store's grant rule keeps the same line).
 		if (headRow.class === "mutation" && holders.length > 0) return;
+		// The guarded claim re-checks capacity, head identity, the row's class,
+		// and the stale-turn guard inside its own transaction (OTTR-1552
+		// send-back): the pre-checks above only keep obviously dead ticks off
+		// the store.
 		const claimed = await ops.global.gateSlotClaimHead(
 			headRow.project,
 			headRow.task,
 			now(),
+			{ expectClass: headRow.class },
 		);
 		if (!claimed.claimed) return;
 		const store = ops.storeFor(headRow.project);
@@ -558,13 +617,15 @@ export async function dropGateSlotForTask(
 export async function stampGateSlotHolds(ops: GateSlotOps): Promise<void> {
 	const now = ops.now ?? Date.now;
 	try {
-		const view = await ops.global.gateSlotView();
+		// One atomic read (OTTR-1552 send-back): the queue and the holder count
+		// come from the same instant, so a card that acquires between two reads
+		// can never be counted once as a holder and once as a waiter.
+		const { view, holders } = await ops.global.gateSlotFullState();
 		const holdUntil = now() + HOLD_TTL_MS;
 		// The store's acquire numbering (globalStore.ts gateSlotAcquire): every
 		// holder counts as a place, so a row's position is its rank among the
 		// rows plus the holder count (OTTR-1552: one row per holder).
-		const holderRows = await ops.global.gateSlotHolderRows();
-		const heldOffset = holderRows.length;
+		const heldOffset = holders.length;
 		let rank = 0;
 		for (const row of view.queue) {
 			rank++;

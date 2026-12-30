@@ -526,47 +526,92 @@ This section supersedes the single-suite-slot parts of "Decision: one slot,
 both classes, FIFO" above. The classes stay mutually exclusive; the suite
 class gains a capacity setting.
 
-### Measured pairs
+### Measurement environment and limits
 
-Host: 24 CPUs (affinity 0-23), worker container cgroup 12 GiB, quiet board
-slot held by this card, fresh TMPDIR per run, ambient load recorded before
-each run and sampled every 5 s. Full suite: 10746 tests across 250 files.
+Host: 24 CPUs (affinity 0-23), worker container cgroup 12 GiB, fresh TMPDIR
+per run, ambient load recorded before each run and sampled every 5 s. Full
+suite: 10757 tests across 250 files. Both runs of a pair started inside ONE
+worker container: they shared the 12 GiB cgroup limit and the container's
+home. Production pairs run in two worker containers with separate limits
+and separate homes, so this measurement is the CONSERVATIVE bound for
+memory (one shared cap is tighter than two per-container caps; the
+container allows no docker socket and no cgroup delegation, so the
+two-container shape could not be measured from inside). CPU and load
+numbers are host-wide and carry over. The shared-home point matters for
+trial 1 below: the chain failure it hit is a shared-home artifact that
+separate containers cannot hit.
 
-| run | context | suite wall | other wall | load before | peak 1m load | peak proc RSS | red |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| baseline | ottr suite alone | 1024 s | — | 2.33 | 5.04 | 1.20 GiB | 0 fail |
-| pair A1 | ottr suite + ottr suite | 1360 s / 1353 s | — | 10.10 | 13.36 | 1.96 GiB | 1 fail (see reds) |
-| pair A2 | ottr suite + ottr suite | 1096 s / 1093 s | — | 9.69 | 14.38 | 2.20 GiB | 0 fail |
-| pair A3 | ottr suite + ottr suite | 1181 s / 1188 s | — | 3.21 | 10.46 | 2.19 GiB | 0 fail |
-| pair B1 | ottr suite + alate chain | 1178 s | 184 s, harness fault | 9.25 | 10.60 | 1.22 GiB | 0 fail |
-| pair B2 | ottr suite + alate chain | 1354 s | 202 s, harness fault | 4.10 | 16.27 | 1.22 GiB | 1 fail (see reds) |
-| pair B3 | ottr suite + alate chain | 1085 s | 634 s, chain exit 0 | 5.78 | 11.25 | 1.14 GiB | 0 fail |
+### Round one: two suites, and suites beside a half-run chain
+
+| run | context | suite wall | other wall | load before | peak 1m load | peak proc RSS | cgroup counter peak | red |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| baseline | ottr suite alone | 1024 s | — | 2.33 | 5.04 | 1.14 GiB (1197244 KiB) | 12.00 GiB (12582912 KiB, the cap) | 0 fail |
+| pair A1 | ottr suite + ottr suite | 1360 s / 1353 s | — | 10.10 | 13.36 | 1.87 GiB (1963224 KiB) | — | 1 fail (see reds) |
+| pair A2 | ottr suite + ottr suite | 1096 s / 1093 s | — | 9.69 | 14.38 | 2.10 GiB (2197988 KiB) | — | 0 fail |
+| pair A3 | ottr suite + ottr suite | 1181 s / 1188 s | — | 3.21 | 10.46 | 2.09 GiB (2186484 KiB) | — | 0 fail |
+| pair B1 | ottr suite + alate chain | 1178 s | 184 s, harness fault | 9.25 | 10.60 | 1.17 GiB (1223448 KiB) | — | 0 fail |
+| pair B2 | ottr suite + alate chain | 1354 s | 202 s, harness fault | 4.10 | 16.27 | not captured | — | 1 fail (see reds) |
+| pair B3 | ottr suite + alate chain | 1085 s | 634 s, chain exit 0 | 5.78 | 11.25 | 1.09 GiB (1140392 KiB) | — | 0 fail |
 
 The alate chain faults in B1 and B2 were the measurement harness's own: the
 copied tree had no `.git`, so alate's `mutation-delta` asserted
-`unknown ref HEAD` and the chain died after 3 minutes. After a baseline
-`git init` commit in the copy, B3's chain ran the full 634 s (its known
-8-11 minute range) beside the suite. B1/B2 therefore measure a suite with a
-short early overlap, not a full chain beside it.
+`unknown ref HEAD` and the chain died after 3 minutes. B1/B2 therefore
+measure a suite with a short early overlap, not a full chain beside it;
+round two below supplies three complete chains.
 
-Suite slowdown versus the 1024 s baseline: +6 % to +33 % per run. Peak load
-stayed between 10.5 and 16.3 of 24 CPUs, on top of an ambient load of up to
-10. Peak process RSS doubled from about 1.2 GiB alone to about 2.2 GiB in a
-pair (cgroup limit 12 GiB).
+The kernel's cgroup memory counter includes page cache. It reached the
+12 GiB cap in the baseline and in every sampled pair (round-two trials
+below peak at 11.0 to 12.0 GiB); reclaim absorbed it and no run died of
+memory. Process RSS is the meaningful per-run number: about 1.1 GiB alone
+and up to 2.10 GiB across a pair. Suite slowdown versus the 1024 s
+baseline: +6 % to +33 % per run, on top of an ambient load of up to 10.
+
+### Round two (send-back): three complete mixed trials
+
+Suite + alate chain side by side, the chain from a copy with a baseline
+`git init` commit, a fresh guard snapshot per trial. A watcher sampled the
+chain home's `agent` subtree mtimes every 10 s in trials 2 to 4.
+
+| trial | suite wall | chain wall | load before | peak 1m load | peak proc RSS | cgroup counter peak | chain result |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| trial 1 | 979 s, 0 fail | 615 s, exit 1 | 1.30 | 10.05 | 1.10 GiB | 10.99 GiB | home-guard aborted the chain |
+| trial 2 | 1041 s, 0 fail | 647 s, exit 0 | 10.29 | 12.53 | 1.13 GiB | 12.00 GiB (the cap) | home-guard ok |
+| trial 3 | 1049 s, 0 fail | 668 s, exit 0 | 16.65 | 15.63 | 1.10 GiB | 11.67 GiB | home-guard ok |
+| trial 4 | 1046 s, 0 fail | 658 s, exit 0 | 5.85 | 13.12 | 1.08 GiB | 12.00 GiB (the cap) | home-guard ok |
+
+Trial 1's chain died on alate's own home-guard test (`home-guard: mtime
+changed: agent`, `agent/codex-client-version.json`), with zero failing
+chain tests. The watcher in trials 2 to 4 recorded NO home writes while
+the pairs ran, so the pairing does not write the shared home; the trial 1
+writer was an external process in the same container during a window with
+an ambient load of 10 to 15, and stayed unattributed. The guard watches
+the shared omp home, which production separates per worker container, so
+this failure class cannot occur in the production pairing.
 
 ### Parallel-only red tests
 
 1. `OTTR-1379: GET /api/state stays bounded under uptime-grown session data >
    a rebuild after the transcripts grew answers under the 2 s bound` —
-   3430.77 ms in pair A1's second suite (bound 2 s). Cause: CPU contention;
-   the 2 s bound assumes a quiet host, and the pair plus an ambient load of
-   about 10 pushed the request past it. The same test passed in the other
-   four parallel suite runs. The fix would be a bound raise, which the card
-   forbids, so the test stays as it is and counts against the default.
+   3430.77 ms in pair A1's second suite (bound 2 s), once in five parallel
+   suite runs of round one; round two added three green parallel suite runs.
+   Cause: UNRESOLVED. A controlled experiment (2026-12-30) timed the
+   filtered test three times alone (10.15-10.34 s wall per filtered run) and
+   six times beside a 20-thread busy loop (10.82-11.50 s wall, load
+   13.5-17.5 of 24 CPUs): +5 % to +11 %, far from the 1.7x request overshoot
+   the red shows. CPU contention alone therefore does not establish the
+   cause; the residual candidates are file IO and page-cache pressure (the
+   pairs hit the 12 GiB cgroup counter cap) or scheduling bursts. The fix
+   would be a bound raise, which the card forbids, so the red counts
+   against a default of 2 regardless of its mechanism.
 2. `the half-done review checkout (OTTR-1664) > a half-done checkout mixed
-   with a real edit still refuses` — pair B2's suite. This test's file has a
-   known flake class that open card OTTR-1680 owns; the failure matches that
-   class under load. Not a two-holder logic break.
+   with a real edit still refuses` — pair B2's suite, 655.55 ms. The test
+   lives in `src/worktree.test.ts` and is the exact test the open card
+   OTTR-1680 names as flaky (`throw ENOENT mid-poll`), so the firing is a
+   known-flake firing by test identity; the B2 log captured the failing
+   test's name and duration but not its error body, so the body-level match
+   to the ENOENT class is NOT proven. Three controlled load runs of the same
+   test on 2026-12-30 passed, so it did not reproduce. Not a two-holder
+   logic break; the flake card owns it.
 
 ### Decision
 
@@ -584,19 +629,40 @@ pair (cgroup limit 12 GiB).
 - Grant rule (one store transaction): a suite grants when no mutation holder
   exists, suite holders sit below the setting, and the requester is the
   queue head (its own row is the oldest, stale-head guard kept). A mutation
-  grants when no holder exists at all and it is the queue head. A turn that
-  holds one class and acquires the other replaces its own row, so one turn
-  never holds two classes at once.
+  grants when no holder exists at all and it is the queue head. A holder
+  row of the same card naming a higher turn (the live replacement) refuses
+  the grant, exactly like the stale-head guard refuses a newer queue row.
+  A turn that holds one class and acquires the other keeps its held row
+  until the switch can GRANT: the row swaps only inside the grant branch,
+  so a queued switch answer never drops the old reservation (a queued
+  switch must not free a mutation's exclusive gate or spend a suite unit
+  the turn does not own). One turn never holds two classes at once.
 - The queue stays one FIFO list ordered by `(requested_at, task_id)`.
   Position numbers count every holder plus the rank.
 - The tick's queue pass hands one claimed queue-mode head per call when the
   head's class fits (suite capacity left, or no holder for a mutation head);
-  a live poll head grants through its own acquire, as before. The next tick
-  hands the next fitting head, so two free slots start queued cards at most
-  one tick (5 s) apart.
+  a live poll head grants through its own acquire, as before. The claim is
+  a guarded store transaction that re-checks capacity, head identity, the
+  row's class, and the stale-turn guard at claim time, so a state change
+  between the pass's read and the claim cannot start a card that cannot
+  acquire. While a handed head stays claimed, the next hand waits: the
+  second slot stays reserved for the in-flight head, so a slow start delays
+  the next hand until the head acquires or its claim expires (the reap's
+  10 minute bound) — the wait is NOT bounded by one tick. A queue row whose
+  card already holds with a higher turn is swept, so the pass never claims
+  a replaced turn's row forever.
+- The drain estimate (the tool's early-park number) models parallel suites:
+  with `slots` above 1 and class suite, the wait is the batch count
+  `max(1, ceil((position - slots) / slots))` times the per-gate estimate,
+  not `position` times it. With one slot, an unknown capacity, or class
+  mutation, the pre-1552 serial shape stands byte for byte.
 - Release, settle release, cancel release, sweep, and claim reap stay exact
   per-`(project, task, turn)` deletes: they touch only the caller's holder
-  row and never another holder's slot.
+  row and never another holder's slot. The settle's reservation check reads
+  the full holder list and fails open on a read fault: with several holders,
+  falling back to the oldest holder would brand a valid holder's wait
+  marker as forged, and accepting is safe because the release frees only
+  the exact row.
 
 ### Store and migrations
 
@@ -607,7 +673,10 @@ pair (cgroup limit 12 GiB).
   update. `GateSlotView` keeps its two fields (`holder` is the oldest
   holder, or null); the full holder list and the setting ride new store
   methods (`gateSlotHolderRows`, `gateSlotSuiteSlots`,
-  `gateSlotSetSuiteSlots`).
+  `gateSlotSetSuiteSlots`, and `gateSlotFullState`, which returns the view,
+  the holder rows, and the capacity at one instant — the routes, the stamp
+  pass, and the queue advance read it instead of three separate reads, so a
+  concurrent grant can never mix states).
 - SQLite: fresh databases get the new shape from the global DDL; an existing
   database is detected by its old `id TEXT PRIMARY KEY` shape in
   `sqlite_master` and rebuilt in one transaction (create the new table,
@@ -627,6 +696,10 @@ pair (cgroup limit 12 GiB).
   record, the store interface; `liveGateWaitRow` stays queue-only.
 - `src/app.ts`: the four run-token routes, the admin GET view, the grant
   record; new admin settings routes (`GET`/`POST /api/gate-slot/settings`).
+  The STATUS route and the admin GET add the holder list and the capacity
+  to their payloads (both from `gateSlotFullState`); the acquire, queue,
+  and release answers keep their exact shapes, and the acquire answer's
+  drain estimate reads the capacity from the same full-state read.
 - `src/turn.ts`: settle release and cancel drop hooks, the tick pass,
   `gateSlotHoldsReservation`, the loop-bound park reason.
 - `extension/tracker.ts`: the `gate_slot` tool's status text (one line per

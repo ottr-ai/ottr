@@ -16671,7 +16671,13 @@ export async function createApp(deps: AppDeps) {
 				);
 			}
 		}
-		return json(withDrainEstimate(gateSlotOps.global, cls, out));
+		// The capacity rides along so the drain estimate models parallel suites
+		// (OTTR-1552 send-back); one atomic read also keeps the estimate off a
+		// stale state.
+		const state = await gateSlotOps.global.gateSlotFullState();
+		return json(
+			withDrainEstimate(gateSlotOps.global, cls, out, state.suiteSlots),
+		);
 	}
 
 	async function handlePOSTGateSlotQueue(
@@ -16732,12 +16738,9 @@ export async function createApp(deps: AppDeps) {
 				403,
 			);
 		// OTTR-1552: the payload adds the full holder list and the suite-slot
-		// capacity beside the pinned two-field view.
-		const [view, holders, suiteSlots] = await Promise.all([
-			gateSlotOps.global.gateSlotView(),
-			gateSlotOps.global.gateSlotHolderRows(),
-			gateSlotOps.global.gateSlotSuiteSlots(),
-		]);
+		// capacity beside the pinned two-field view, all from one atomic read.
+		const { view, holders, suiteSlots } =
+			await gateSlotOps.global.gateSlotFullState();
 		return json({ ...view, holders, suiteSlots });
 	}
 
@@ -16779,12 +16782,9 @@ export async function createApp(deps: AppDeps) {
 
 	async function handleGETGateSlot(): Promise<Response> {
 		// OTTR-1552: the payload adds the full holder list and the suite-slot
-		// capacity beside the pinned two-field view.
-		const [view, holders, suiteSlots] = await Promise.all([
-			deps.gstore.gateSlotView(),
-			deps.gstore.gateSlotHolderRows(),
-			deps.gstore.gateSlotSuiteSlots(),
-		]);
+		// capacity beside the pinned two-field view, all from one atomic read so
+		// a concurrent grant cannot mix states.
+		const { view, holders, suiteSlots } = await deps.gstore.gateSlotFullState();
 		return json({ ...view, holders, suiteSlots });
 	}
 
