@@ -419,6 +419,7 @@ import {
 	reviewBlocked,
 	reviewFindings,
 	reviewWaitsFindings,
+	seriousWorkBlockers,
 	silentSince,
 	validatableReview,
 	WORK_CHECK_ASK_BLOCK,
@@ -14754,10 +14755,13 @@ export async function createApp(deps: AppDeps) {
 				},
 				409,
 			);
-		if (task.stage !== "in_progress")
-			return json({ error: "only a work card can merge anyway" }, 409);
+		// OTTR-1688: the open-blockers check runs first, so a card whose small-only
+		// pass rode its findings to the merge queue is refused for the reason the
+		// drawer already used to hide the action: nothing is outstanding.
 		if (openWorkBlockers(task.workCheckLog).length === 0)
 			return json({ error: "no outstanding work-check blockers" }, 409);
+		if (task.stage !== "in_progress")
+			return json({ error: "only a work card can merge anyway" }, 409);
 		return { trimmed: reason.trim() };
 	}
 	async function handlePOSTProjectsTasksMergeByProjectAndId(
@@ -14980,8 +14984,13 @@ export async function createApp(deps: AppDeps) {
 								}
 							: r,
 					);
+		// OTTR-1688: the ask's send-back carries the serious blockers as its fix list
+		// and the small ones as marked context, the same split a queued send-back uses.
+		const serious = seriousWorkBlockers(open);
+		const small = open.filter((b) => !serious.includes(b));
 		const text = workCheckSendBack({
-			blockers: open,
+			blockers: serious,
+			small,
 			attempt: 1,
 			max: WORK_CHECK_MAX_SENDBACKS,
 			repeatedClasses: repeated,

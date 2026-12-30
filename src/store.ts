@@ -1146,9 +1146,8 @@ function parseWorkCheckBlocker(b: unknown): WorkCheckBlocker | null {
 		bugClass:
 			typeof blocker.bugClass === "string" ? blocker.bugClass : undefined,
 		consequence:
-			typeof blocker.consequence === "string" &&
-			blocker.consequence.trim() !== ""
-				? blocker.consequence.trim()
+			typeof blocker.consequence === "string" && blocker.consequence !== ""
+				? blocker.consequence
 				: undefined,
 		status:
 			blocker.status === "fixed" ||

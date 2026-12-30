@@ -34,7 +34,11 @@ import {
 } from "./prompts.ts";
 import { deltaRetriesSpentReason, MAX_DELTA_RETRIES } from "./release.ts";
 import { classify, RATE_LIMIT_PARK } from "./runner.ts";
-import { mergeHold, pickRunnable } from "./scheduler.ts";
+import {
+	mergeHold,
+	pickRunnable,
+	WORK_CHECK_SMALL_RODE_REASON,
+} from "./scheduler.ts";
 import {
 	diagnoseStale,
 	isStaleAskReason,
@@ -837,6 +841,13 @@ describe("stale needs_you re-classification", () => {
 		// done card must keep naming them.
 		mkdirSync(join(root, "re-done", ".wt"), { recursive: true });
 		ops.statusFiles = async () => ["radio.conf"];
+		// The card holds the rode findings of its small-only second check.
+		await store.updateTask(t.id, {
+			workCheckHead: "sha2",
+			workCheckLog: rodeLog([
+				{ id: 1, finding: "the helper repeats work", quote: "const x = 1;" },
+			]),
+		});
 		await tickProj(store, ops);
 		expect(ops.calls.quarantine).toEqual([
 			{
@@ -853,6 +864,12 @@ describe("stale needs_you re-classification", () => {
 		expect(ops.calls.scheduled).toBe(0);
 		const log = await Bun.file(await store.logPath(t.id)).text();
 		expect(log).toContain("git now proves the work integrated; card resolved");
+		// OTTR-1688: the reclassify done write files exactly one follow-up card.
+		const kids = (await store.listTasks()).filter((x) => x.followUpOf === t.id);
+		expect(kids).toHaveLength(1);
+		expect(kids[0]!.stage).toBe("backlog");
+		expect(kids[0]!.promptAuthor).toBe("board");
+		expect(kids[0]!.prompt).toContain("the helper repeats work");
 		await store.close();
 	});
 
@@ -4762,6 +4779,31 @@ const MERGED_OTHER_MAIN = {
 };
 
 /** Merging card with an open PR whose head is CI-watched. */
+/** OTTR-1688: the workCheckLog literal a card holds after a small-only second check
+ * recorded its pass: the small findings sit rode-marked in the log, so the done paths
+ * collect them through smallRodeWorkBlockers and file one follow-up card. */
+function rodeLog(
+	blockers: { id: number; finding: string; quote: string }[],
+): Task["workCheckLog"] {
+	return [
+		{
+			at: 1,
+			model: null,
+			role: "default",
+			outcome: "pass",
+			blockers: blockers.map((b) => ({
+				...b,
+				consequence: "small" as const,
+				status: "overridden" as const,
+				statusReason: WORK_CHECK_SMALL_RODE_REASON,
+			})),
+			notes: [],
+			durationMs: 1000,
+			lastBlockerId: blockers.length,
+		},
+	];
+}
+
 async function prCard(
 	store: ProjectStore,
 	n = 7,
@@ -4923,7 +4965,19 @@ describe("prPass", () => {
 		});
 		mkdirSync(join(root, "pr-merged", ".wt"), { recursive: true });
 		const t = await prCard(store);
-		await store.updateTask(t.id, { worktree: join(root, "pr-merged", ".wt") });
+		// The card's small-only second check rode its findings to the merge.
+		await store.updateTask(t.id, {
+			worktree: join(root, "pr-merged", ".wt"),
+			workCheckHead: "sha2",
+			workCheckLog: rodeLog([
+				{ id: 1, finding: "the helper repeats work", quote: "const x = 1;" },
+				{
+					id: 2,
+					finding: "the test only checks the happy path",
+					quote: "const y = 2;",
+				},
+			]),
+		});
 		const ops = fakeOps({
 			apiResult: pullRead(7, MERGED_CARD),
 			targetShas: { "refs/remotes/origin/main": MERGE_SHA },
@@ -4948,6 +5002,22 @@ describe("prPass", () => {
 		// OTTR-800: the pushed remote card branch goes when the done write landed.
 		expect(ops.calls.deletes).toEqual([cardDelete("ottr/552", ["main"])]);
 		expect(log).toContain("supervisor: removed remote branch ottr/552");
+		// OTTR-1688: the done write files exactly one follow-up card for the rode
+		// findings, and the markers name it.
+		const kids = (await store.listTasks()).filter((x) => x.followUpOf === t.id);
+		expect(kids).toHaveLength(1);
+		expect(kids[0]!.stage).toBe("backlog");
+		expect(kids[0]!.promptAuthor).toBe("board");
+		expect(kids[0]!.prompt).toContain("the helper repeats work");
+		expect(kids[0]!.prompt).toContain("the test only checks the happy path");
+		expect(
+			after.workCheckLog[0]!.blockers.every(
+				(b) =>
+					b.status === "overridden" &&
+					b.statusReason ===
+						`Moved to follow-up card #${kids[0]!.id} (small findings)`,
+			),
+		).toBe(true);
 		await store.close();
 	});
 
@@ -5107,7 +5177,15 @@ describe("prPass", () => {
 	test("OTTR-1063: a superseded card finishes done when its source PR closes unmerged", async () => {
 		const store = await prModeProject("pr-superseded-close");
 		const t = await prCard(store);
-		await store.updateTask(t.id, { sourcePrSuperseded: true });
+		// The rode findings sit on the card: a superseded close merged nothing, so
+		// the done write files no follow-up card for them.
+		await store.updateTask(t.id, {
+			sourcePrSuperseded: true,
+			workCheckHead: "sha2",
+			workCheckLog: rodeLog([
+				{ id: 1, finding: "the helper repeats work", quote: "const x = 1;" },
+			]),
+		});
 		await store.setSettings({
 			originUrl: "https://github.com/acme/widget.git",
 		});
@@ -5129,6 +5207,10 @@ describe("prPass", () => {
 		const log = await Bun.file(await store.logPath(t.id)).text();
 		expect(log).toContain(
 			"the card's work was already on the target; card done",
+		);
+		// OTTR-1688: a superseded close (merge commit null) files nothing.
+		expect((await store.listTasks()).some((x) => x.followUpOf === t.id)).toBe(
+			false,
 		);
 		await store.close();
 	});

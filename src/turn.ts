@@ -251,10 +251,11 @@ import {
 	leadBlocker,
 	leadValidationOutcome,
 	leadValidationStartRefusal,
+	markSmallFindingsMoved,
+	markSmallRodeWorkBlockers,
 	mergeHold,
 	nextWorkBlockerId,
 	openWorkBlockers,
-	overrideSmallOpenWorkBlockers,
 	PROMPT_EDIT_HELD,
 	parseCheckVerdicts,
 	parseWorkCheck,
@@ -267,6 +268,7 @@ import {
 	reviewFindings,
 	selectFindings,
 	seriousWorkBlockers,
+	smallRodeWorkBlockers,
 	staleCitationMessage,
 	staleCitedBlockers,
 	UNCHECKED_FINDINGS_HOLD,
@@ -1617,6 +1619,49 @@ export async function appendLog(
 ): Promise<void> {
 	writeBelow(store.dataRoot, await store.logPath(id), `${line}\n`, "append");
 	notifyHook(store.name, id);
+}
+/** OTTR-1688: one follow-up card in Backlog for the small findings a card merged with
+ * (docs/specs/work-check.md). Collects the rode-marked entries, files the child
+ * (board-authored, followUpOf), and re-stamps the markers with the child id in the same
+ * transaction as the caller's done write — a second settle and a restart file no second
+ * card. No-op outside a done card and when nothing rode. */
+export async function fileSmallFindingsFollowUp(
+	store: ProjectStore,
+	id: string,
+	log: (line: string) => void | Promise<void> = (line) =>
+		appendLog(store, id, line),
+): Promise<void> {
+	await store.transaction(async () => {
+		const current = await store.getTask(id);
+		if (
+			current === null ||
+			current.cancelledAt !== null ||
+			current.stage !== "done"
+		)
+			return;
+		const rode = smallRodeWorkBlockers(current.workCheckLog);
+		if (rode.length === 0) return;
+		const child = await store.createTask(
+			workCheckSmallFindingsCardPrompt({
+				parentId: id,
+				parentTitle: current.title,
+				blockers: rode,
+			}),
+		);
+		await store.updateTask(child.id, {
+			stage: "backlog",
+			state: "idle",
+			queuedAt: null,
+			promptAuthor: "board",
+			followUpOf: id,
+		});
+		await store.updateTask(id, {
+			workCheckLog: markSmallFindingsMoved(current.workCheckLog, child.id),
+		});
+		await log(
+			`- merged with ${rode.length} small work-check finding(s) open; filed follow-up card #${child.id}`,
+		);
+	});
 }
 
 /**
@@ -3409,6 +3454,11 @@ export function createTurnLoop(
 					? { pushSha: pushedTip }
 					: {}),
 			});
+			await fileSmallFindingsFollowUp(
+				store,
+				t.id,
+				async (line) => await appendLog(store, t.id, line),
+			);
 			return true;
 		});
 		if (!applied) return false;
@@ -7644,6 +7694,7 @@ export function createTurnLoop(
 				commits,
 				mergeHead,
 			});
+			await fileSmallFindingsFollowUp(store, id, log);
 		});
 		return true;
 	}
@@ -9438,9 +9489,17 @@ export function createTurnLoop(
 			if (await finishTurnRow(st, planned)) return true;
 			await planTurnChecks(st, planned);
 			await writeSettledCard(st, planned);
-			// OTTR-1688: the follow-up card for the card's open small findings files
-			// inside the settle's transaction, on the done write.
-			if (planned.stage === "done") await fileSmallFindingsCard(st);
+			// OTTR-1688: the follow-up card for the card's rode-marked small findings
+			// files inside the settle's transaction, on the done write. Only a merge
+			// kind files: a work turn that lands done without a merge files nothing,
+			// and a superseded close merged nothing.
+			if (
+				planned.stage === "done" &&
+				st.kind === "merge" &&
+				!st.idn.releaseCard &&
+				st.result.outcome?.status !== "superseded"
+			)
+				await fileSmallFindingsFollowUp(st.store, st.id, st.log);
 			// OTTR-1387: after the card write (a plain queue clears the count), the marker
 			// end stamps its gate-slot hold, another end clears a spent one.
 			await stampGateSlotHold(st, planned);
@@ -16007,8 +16066,10 @@ Do not push: the server pushes with its stored credentials.`;
 	 * question; the reply route turns the answer into a send-back, a split, the merge, or a
 	 * cancel. A repeated bug class alone never parks: the send-back names it. The
 	 * send-back text carries `stopping` (serious only from the second check on,
-	 * OTTR-1688); the limit reason and ask keep the full open list so the question
-	 * names the serious count. */
+	 * OTTR-1688) as its fix list and the small ones as marked context; the limit
+	 * reason and ask keep the full open list so the question names the serious
+	 * count. The work prompt's open-blockers data block stays skipped for queued
+	 * send-backs because the send-back text itself carries them. */
 	async function sendWorkCheckBack(
 		st: WorkCheckSettle,
 		cur: Task,
@@ -16047,12 +16108,14 @@ Do not push: the server pushes with its stored credentials.`;
 			);
 			return;
 		}
+		const small = blockers.filter((b) => !stopping.includes(b));
 		await st.store.updateTask(st.id, {
 			stage: "in_progress",
 			state: "queued",
 			queuedAt: Date.now(),
 			pendingPrompt: workCheckSendBack({
 				blockers: stopping,
+				small,
 				attempt: sendbacks + 1,
 				max: WORK_CHECK_MAX_SENDBACKS,
 				repeatedClasses: repeatedBugClasses(runs),
@@ -16815,12 +16878,12 @@ Do not push: the server pushes with its stored credentials.`;
 					// so the card shows the fallback instead of the unset role.
 					model: checkModel,
 					role: checkRole,
-					outcome: active.length === 0 ? "pass" : "blockers",
+					outcome: stopping.length === 0 ? "pass" : "blockers",
 					blockers: active,
 					notes: split.notes,
 					durationMs: checkMs,
 					...warn,
-					...(active.length > 0 ? { stoppedMerge: stopping.length } : {}),
+					...(stopping.length > 0 ? { stoppedMerge: stopping.length } : {}),
 				};
 				const allRuns = appendWorkCheckRun(runs, run);
 				await st.log(
@@ -16828,11 +16891,11 @@ Do not push: the server pushes with its stored credentials.`;
 				);
 				if (stopping.length === 0) {
 					// Pass, or small findings only (OTTR-1688): the card goes to the merge
-					// queue. The run record keeps the small blockers open; the follow-up card
-					// that holds them is filed when the card merges
-					// (docs/specs/work-check.md).
+					// queue exactly as after a clean pass. The rode-marked small findings
+					// ride as data; the follow-up card that holds them is filed when the
+					// card merges (docs/specs/work-check.md).
 					await st.store.updateTask(st.id, {
-						workCheckLog: allRuns,
+						workCheckLog: markSmallRodeWorkBlockers(allRuns),
 						workCheckHead: head,
 						workCheckSendbacks: cur.workCheckSendbacks,
 						holdAttempts: 0,
@@ -17218,56 +17281,6 @@ Do not push: the server pushes with its stored credentials.`;
 			limitHit: hitUsageLimit(result),
 			formatError: null,
 		};
-	}
-
-	/** OTTR-1688: one follow-up card in Backlog for the open small findings a work card
-	 * merged with (docs/specs/work-check.md). The markers empty the open-small set in the
-	 * same transaction as the done write, so a second settle and a restart file no second
-	 * card. A superseded close files nothing: its branch merged nothing. Runs inside the
-	 * settle's transaction. */
-	async function fileSmallFindingsCard(st: TurnSettle): Promise<void> {
-		if (
-			!(
-				(st.kind === "work" || st.kind === "merge") &&
-				!st.idn.releaseCard &&
-				st.result.outcome?.status !== "superseded"
-			)
-		)
-			return;
-		const current = await st.store.getTask(st.id);
-		if (
-			current === null ||
-			current.cancelledAt !== null ||
-			current.stage !== "done"
-		)
-			return;
-		const small = openWorkBlockers(current.workCheckLog).filter(
-			(b) => b.consequence === "small",
-		);
-		if (small.length === 0) return;
-		const child = await st.store.createTask(
-			workCheckSmallFindingsCardPrompt({
-				parentId: st.id,
-				parentTitle: current.title,
-				blockers: small,
-			}),
-		);
-		await st.store.updateTask(child.id, {
-			stage: "backlog",
-			state: "idle",
-			queuedAt: null,
-			promptAuthor: "board",
-			followUpOf: st.id,
-		});
-		await st.store.updateTask(st.id, {
-			workCheckLog: overrideSmallOpenWorkBlockers(
-				current.workCheckLog,
-				`Moved to follow-up card #${child.id} (small findings)`,
-			),
-		});
-		await st.log(
-			`- merged with ${small.length} small work-check finding(s) open; filed follow-up card #${child.id}`,
-		);
 	}
 
 	/** The done card: stamp the released version and remove the worktree. */
@@ -18041,6 +18054,11 @@ Do not push: the server pushes with its stored credentials.`;
 				commits,
 				mergeHead,
 			});
+			await fileSmallFindingsFollowUp(
+				store,
+				id,
+				async (line) => await appendLog(store, id, line),
+			);
 			return { ok: true };
 		});
 	}

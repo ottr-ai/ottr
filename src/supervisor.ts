@@ -90,6 +90,7 @@ import type { ProjectStore, TaskPatch } from "./store.ts";
 import { formatBytes } from "./tmpsweep.ts";
 import {
 	dependabotHead,
+	fileSmallFindingsFollowUp,
 	isKeptReason,
 	parseReleaseVersion,
 	queuedReply,
@@ -1472,22 +1473,33 @@ export function createSupervisor(
 			if (await wentStale(e.store, t)) return;
 			// ponytail: a tick-done card skips the finish path's kept-files UI; quarantine already
 			// cleared scratch, and cleanupPass keeps the worktree (logged) if tracked changes remain.
-			if (
-				!(await applyTask(
-					e,
-					t,
-					{
-						stage: "done",
-						state: "idle",
-						needsReason: null,
-						commits,
-						mergeHead,
-						uncommittedFiles: uncommitted,
-					},
-					currentTurn,
-				))
-			)
-				return;
+			// OTTR-1688: the done write and the follow-up filing share one transaction, so a
+			// crash between them files no half state and a rerun files no second card.
+			const applied = await e.store.transaction(async () => {
+				if (
+					!(await applyTask(
+						e,
+						t,
+						{
+							stage: "done",
+							state: "idle",
+							needsReason: null,
+							commits,
+							mergeHead,
+							uncommittedFiles: uncommitted,
+						},
+						currentTurn,
+					))
+				)
+					return false;
+				await fileSmallFindingsFollowUp(
+					e.store,
+					t.id,
+					async (line) => await ops.appendLog(e.store, t.id, line),
+				);
+				return true;
+			});
+			if (!applied) return;
 			await ops.appendLog(
 				e.store,
 				t.id,
@@ -3398,7 +3410,7 @@ export function createSupervisor(
 				(e.target ?? t.base) !== target
 			)
 				return null;
-			return e.store.updateTask(t.id, {
+			const updated = await e.store.updateTask(t.id, {
 				stage: "done",
 				state: "idle",
 				needsReason: null,
@@ -3412,6 +3424,18 @@ export function createSupervisor(
 				mergeHead: mergeCommit,
 				uncommittedFiles: uncommitted,
 			});
+			// OTTR-1688: the rode-marked small findings ride into one follow-up card on
+			// the done write; a superseded close (mergeCommit null) merged nothing and
+			// files nothing.
+			if (mergeCommit !== null)
+				await fileSmallFindingsFollowUp(
+					e.store,
+					t.id,
+					async (line) => await ops.appendLog(e.store, t.id, line),
+				);
+			// The filing bumps the card's revision (the marker re-stamp); the caller's
+			// staleness checks compare the returned row, so return a fresh read.
+			return (await e.store.getTask(t.id)) ?? updated;
 		});
 	}
 

@@ -3759,7 +3759,12 @@ describe("work check log", () => {
 							quote: "fs.renameSync(a, b)",
 							consequence: "data-loss",
 						},
-						{ id: 2, finding: "weak test", quote: "expect(x);" },
+						{
+							id: 2,
+							finding: "weak test",
+							quote: "expect(x);",
+							consequence: " small ",
+						},
 					],
 					notes: [],
 					durationMs: 4000,
@@ -3779,11 +3784,12 @@ describe("work check log", () => {
 		const reopened = await open(join(root, "wc-log-consequence"));
 		const log = (await reopened.getTask(task.id))?.workCheckLog ?? [];
 		expect(log).toHaveLength(2);
-		// The stamp and the consequence ride the JSON round trip verbatim.
+		// The stamp and the consequence ride the JSON round trip verbatim: the padded
+		// " small " survives byte for byte, the board never trims or normalizes it.
 		expect(log[0]?.stoppedMerge).toBe(1);
 		expect(log[0]?.blockers[0]?.consequence).toBe("data-loss");
+		expect(log[0]?.blockers[1]?.consequence).toBe(" small ");
 		// A blocker without the field and a run without the stamp read as undefined.
-		expect(log[0]?.blockers[1]?.consequence).toBeUndefined();
 		expect(log[1]?.stoppedMerge).toBeUndefined();
 		expect(log[1]?.blockers[0]?.consequence).toBeUndefined();
 		await reopened.close();

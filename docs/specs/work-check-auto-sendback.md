@@ -220,6 +220,11 @@ Card log lines (`src/turn.ts`):
   verdict JSON gains the blocker `consequence` field and the second-check rule of
   `docs/specs/work-check.md` (OTTR-1688).
 - No change to the provider-failure, parse-failure, and usage-hold parks.
+- The work-check sentence above this list and the OTTR-1688 rules of
+  `docs/specs/work-check.md` ("Consequence of a blocker", "From the second check on,
+  only serious blockers stop the merge") hold after the 2026-12-30 pre-merge check:
+  pass runs, ride-along markers, verbatim consequences, and consequence-agreeing claims
+  are part of the OTTR-1688 design, not departures from it.
 - No board UI change: the drawer renders `workCheckLog` and the question as data.
 
 ## Acceptance checks

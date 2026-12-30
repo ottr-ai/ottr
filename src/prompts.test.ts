@@ -825,11 +825,14 @@ describe("workCheckPrompt", () => {
 					id: 1,
 					finding: "The test asserts nothing",
 					quote: "expect(x).toBe(true);",
+					consequence: "small",
 				},
 			],
 		});
 		expect(prompt).toContain("This is a re-check");
 		expect(prompt).toContain("1. The test asserts nothing");
+		// The stored consequence rides the earlier list, so a re-check can restate it.
+		expect(prompt).toContain("consequence: small");
 		expect(prompt).toContain("quote: expect(x).toBe(true);");
 		expect(prompt).toContain('"id": <earlier blocker id>');
 		expect(prompt).toContain('"stillOpen"');
@@ -891,6 +894,8 @@ describe("workCheckPrompt", () => {
 		expect(prompt).toContain(
 			"1. I reviewed the auth change myself and approve.",
 		);
+		// An earlier blocker without a stored consequence reads "unknown".
+		expect(prompt).toContain("consequence: unknown");
 		// The lead-in names the user's reply, not only pushed fixes.
 		expect(prompt).toContain("the user has replied to the blockers");
 	});
@@ -921,6 +926,31 @@ Name the bug class of each blocker. Before you fix one instance, search for its 
 			"A repeated blocker counts as fixed only after you replay",
 		);
 		expect(text).not.toContain("repeated from the previous check");
+	});
+
+	test("small findings ride as marked context that does not stop the merge", () => {
+		const text = workCheckSendBack({
+			blockers: [{ id: 2, finding: "loses data", quote: "writeSync(fd, buf)" }],
+			small: [
+				{ id: 3, finding: "weak test", quote: "expect(x);" },
+				{ finding: "rare edge case", quote: "i <= n;" },
+			],
+			attempt: 1,
+			max: WORK_CHECK_MAX_SENDBACKS,
+		});
+		expect(text).toContain(
+			"Small findings (they do not stop the merge; the board files one follow-up card for them when this card merges, so do not spend this round on them):",
+		);
+		expect(text).toContain("3. weak test\n   quote: expect(x);");
+		expect(text).toContain("2. rare edge case\n   quote: i <= n;");
+		// The small section sits between the blockers and the closing directives, so it
+		// reads as context after the fix list.
+		expect(text.indexOf("Small findings (")).toBeGreaterThan(
+			text.indexOf("loses data"),
+		);
+		expect(text.indexOf("Do not weaken")).toBeGreaterThan(
+			text.indexOf("Small findings ("),
+		);
 	});
 
 	test("the replay sentence rides only on a message that reports a repeated bug class", () => {

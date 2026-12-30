@@ -148,6 +148,7 @@ import {
 	LEAD_NOT_APPLY_OPTION,
 	LEAD_QUESTIONS_PROMPT_PREFIX,
 	LEAD_UNSURE_OPTION,
+	openWorkBlockers,
 	PROMPT_EDIT_HELD,
 	pickRunnable,
 	type ReviewTask,
@@ -160,6 +161,7 @@ import {
 	WORK_CHECK_ASK_NEW_APPROACH,
 	WORK_CHECK_ASK_SEND_BACK,
 	WORK_CHECK_ASK_SPLIT,
+	WORK_CHECK_SMALL_RODE_REASON,
 	workCheckLimit,
 	workCheckLimitAsk,
 	workCheckLimitReason,
@@ -16990,7 +16992,8 @@ describe("merge anyway (OTTR-28)", () => {
 		notes: [],
 		durationMs: 5,
 		blockers: [
-			{ finding: "still open", quote: "q1" },
+			// An open serious blocker: the 200 merge-anyway path stays (OTTR-1688).
+			{ finding: "still open", quote: "q1", consequence: "security" },
 			{
 				finding: "already fixed",
 				quote: "q2",
@@ -17045,6 +17048,48 @@ describe("merge anyway (OTTR-28)", () => {
 
 	test("no outstanding blockers is a 409", async () => {
 		const t = await inProgress([]);
+		const res = await post(`/api/projects/p1/tasks/${t.id}/merge-anyway`, {
+			reason: "why not",
+		});
+		expect(res.status).toBe(409);
+		expect(await errorOf(res)).toBe("no outstanding work-check blockers");
+	});
+
+	// OTTR-1688: a small-only second check rode its findings to the merge queue.
+	// The rode entries are not open, so the endpoint refuses with the same reason
+	// the drawer uses to hide the action; the 200 path for a real open blocker
+	// stays (the override test above).
+	test("a merging card with a rode small-only pass is a 409: the findings are not open", async () => {
+		const rode = (id: number, finding: string, quote: string) => ({
+			id,
+			finding,
+			quote,
+			consequence: "small" as const,
+			status: "overridden" as const,
+			statusReason: WORK_CHECK_SMALL_RODE_REASON,
+		});
+		const log = [
+			{
+				at: 1,
+				model: null,
+				role: "default",
+				outcome: "pass" as const,
+				blockers: [
+					rode(1, "the helper repeats work", "const x = 1;"),
+					rode(2, "the test only checks the happy path", "const y = 2;"),
+				],
+				notes: [],
+				durationMs: 5,
+				lastBlockerId: 2,
+			},
+		] as Task["workCheckLog"];
+		expect(openWorkBlockers(log)).toHaveLength(0);
+		const t = await store.createTask("merge anyway card");
+		await store.updateTask(t.id, {
+			stage: "merging",
+			state: "queued",
+			workCheckLog: log,
+		});
 		const res = await post(`/api/projects/p1/tasks/${t.id}/merge-anyway`, {
 			reason: "why not",
 		});
@@ -17800,6 +17845,69 @@ describe("work-check limit ask (OTTR-1363)", () => {
 			WORK_CHECK_ASK_MERGE,
 			WORK_CHECK_ASK_CANCEL,
 		]);
+		// OTTR-1688: the question names the serious count of the card's open set
+		// (2 serious + 1 small), and the send-back pick splits the set: the serious
+		// findings go out as the fix list, the small one rides as marked context.
+		const mixed: WorkCheckBlocker[] = [
+			{
+				id: 1,
+				finding: "alpha finding one",
+				quote: "alphaQuoteOne",
+				bugClass: "alpha",
+				consequence: "security",
+			},
+			{
+				id: 2,
+				finding: "alpha finding two",
+				quote: "alphaQuoteTwo",
+				bugClass: "alpha",
+				consequence: "data-loss",
+			},
+			{
+				id: 3,
+				finding: "beta finding",
+				quote: "betaQuote",
+				bugClass: "beta",
+				consequence: "small",
+			},
+		];
+		const mlog = [
+			{
+				at: Date.now(),
+				model: null,
+				outcome: "blockers" as const,
+				blockers: mixed,
+				notes: [],
+				durationMs: 1,
+			},
+		] as Task["workCheckLog"];
+		const t2 = await store.createTask("limit card mixed");
+		await store.updateTask(t2.id, {
+			stage: "in_progress",
+			state: "needs_you",
+			workCheckLog: mlog,
+			needsReason: workCheckLimitReason(mlog, "flat", mixed),
+			asked: workCheckLimitAsk(mlog, "flat", mixed),
+			workCheckSendbacks: 2,
+		});
+		const mixedRow = (await store.getTask(t2.id))!;
+		expect(mixedRow.asked![0]!.question).toContain(
+			"2 of the 3 open findings are serious",
+		);
+		const res = await reply(t2.id, WORK_CHECK_ASK_SEND_BACK);
+		expect(res.status).toBe(200);
+		const sent = (await store.getTask(t2.id))!;
+		expect(sent.stage).toBe("in_progress");
+		expect(sent.state).toBe("queued");
+		// The serious findings ride as the fix list.
+		expect(sent.pendingPrompt).toContain("1. [alpha] alpha finding one");
+		expect(sent.pendingPrompt).toContain("2. [alpha] alpha finding two");
+		// The small finding is not a fix-list blocker; it rides as context.
+		expect(sent.pendingPrompt).not.toContain("3. [beta] beta finding");
+		expect(sent.pendingPrompt).toContain(
+			"Small findings (they do not stop the merge",
+		);
+		expect(sent.pendingPrompt).toContain("beta finding");
 	});
 });
 

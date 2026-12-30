@@ -77,14 +77,23 @@ card text that lists blockers:
 - `small`: a weak test, a rare edge case, the wording or the proof of a claim, or more
   change than the card asks for.
 
-- A blocker without a `consequence`, or with an unknown one, counts as serious. No
-  format problem can let a real problem pass.
+- A blocker without a `consequence`, or with an unknown or padded one, counts as
+  serious. The stored value stays verbatim: the board never trims or normalizes it, so
+  `" small "` is not `"small"` and stops the merge. No format problem can let a real
+  problem pass.
 - The check prompt asks for the consequence and gives the list. It does not say which
   consequences stop the merge, so the model cannot sort findings into `small` to slip
   them past.
-- A re-quote of an earlier blocker keeps that blocker's stored consequence when the
-  verdict omits the field. A carried `stillOpen` reference keeps the stored consequence.
-  A new blocker takes the consequence its verdict entry gives.
+- A carried `stillOpen` reference keeps the stored consequence. A new or re-quoted
+  blocker takes the consequence its verdict entry gives; the board never inherits a
+  consequence the verdict did not state. The re-check prompt lists every earlier
+  blocker's stored consequence, so the check can restate it.
+- A re-quote claims an earlier blocker's id only when the two consequences agree (equal
+  values, or one side has none). A `small` entry quoting an earlier serious finding's
+  line claims nothing: the earlier finding stays active, and the small entry gets its own
+  id. The same rule decides whether a re-quote accounts for an earlier blocker in the
+  format-retry validator and in the board's kept-open fallback, so one repeated quote
+  can never silence a serious finding.
 - A `small` blocker behaves like every other blocker in the quote grounding, the
   citation gate, and the earlier-blocker accounting: the check must account for it as
   today, so a fixed small finding clears and an open one rides forward.
@@ -122,27 +131,40 @@ rule: every blocker stops the merge.
 - From the second check on, a blocker stops the merge only when its consequence is not
   `small`. The rule covers the check's new blockers and the open blockers of earlier
   checks.
-- When the check finds only `small` blockers on a second check, the card goes to the
-  merge queue. The run record keeps the blockers open, stamps the head, and logs the
-  pass-through. No send-back goes out.
-- When serious blockers stay open, the send-back lists the serious blockers only. The
-  small ones stay open in the log and ride to the merge. The work prompt's
-  open-blockers block still lists every open blocker (OTTR-1363), so the agent sees both.
+- When the check finds only `small` blockers on a second check, the run records outcome
+  `pass`: the card goes to the merge queue, exactly as after a clean pass. The run keeps
+  the small findings as data, stamps the head, and logs the pass-through. No send-back
+  goes out, and the small findings never sit open in the merge queue.
+- At that pass, the board marks the small findings — in the pass run and in the blocking
+  run before it — with status `overridden` and a fixed ride-along reason. `Merge anyway`
+  offers itself only while the newest blocking run still has an open blocker, so it can
+  never offer itself on a card that is merging, and it can never bypass a merge-approval
+  hold through ride-along findings.
+- When serious blockers stay open, the send-back lists the serious blockers as its fix
+  list and carries the small ones as marked context ("they do not stop the merge; a
+  follow-up card holds them when the card merges"). The work prompt's open-blockers data
+  block still lists every open blocker on turns that follow (OTTR-1363). The limit
+  question's send-back action uses the same split.
 - Each blocking run stamps how many of its blockers stopped the merge under the rule in
   force when it was recorded (`stoppedMerge`): all of them on a first check, the
-  non-`small` ones from the second check on. The flat-count rule of the send-back limit
-  reads that stamp, so a falling serious count cannot read as a flat total.
+  non-`small` ones from the second check on. A pass run — clean or small-only — stamps
+  nothing and never enters the flat-count rule, so a zero count cannot read as a rising
+  trend.
 - The limit question keeps its three send-backs and its four answers, and now says how
   many open findings are serious.
 - While a send-back lists serious blockers, it first asks the agent to remove the code
   the card did not ask for, and to prefer a smaller design over a new guard.
-- When a card lands done after its merge, the board files one follow-up card in Backlog
-  that holds every open `small` finding of the card, and marks those findings
-  `overridden` with a reason that names the follow-up card's id. The follow-up card
-  points at the merged card (`followUpOf`, board-authored). The filing is one store
-  transaction with the done write, and the markers empty the open-small set, so a second
-  settle and a server restart file no second card. A superseded close files nothing:
-  its branch merged nothing.
+- When a card merges, the board files one follow-up card in Backlog that holds every
+  rode-marked `small` finding of the card, deduped by blocker id, and re-stamps those
+  markers with a reason that names the follow-up card's id. The follow-up card points at
+  the merged card (`followUpOf`, board-authored). The filing runs in the same store
+  transaction as the done write on every path that writes done after a merge: the turn
+  settle, the PR supervisor's done write (`prPinDone`, skipped for a superseded close
+  whose merge commit is null), the boot finisher of a push that landed before the
+  restart, the supervisor's git-proof reclassify, the landed-husk settle, and the kept
+  worktree finish. The markers empty the rode set, so a second settle and a server
+  restart file no second card. A superseded close files nothing: its branch merged
+  nothing. A work-kind turn that reaches done without a merge files nothing.
 
 `docs/specs/work-check-auto-sendback.md` (OTTR-1363) owns this section's rules:
 
