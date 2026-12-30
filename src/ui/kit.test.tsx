@@ -279,23 +279,24 @@ describe("ZoomableImage", () => {
 				new window.Event("click", { bubbles: true }) as unknown as Event,
 			);
 		});
-		expect(img.style.transform).toBe("translate(0px, 0px) scale(1.25)");
+		// The + button anchors at the image's visible center: 400 - 400*1.25 = -100.
+		expect(img.style.transform).toBe("translate(-100px, -75px) scale(1.25)");
 		act(() => {
 			img.dispatchEvent(pointerEvent("pointerdown", 1, 200, 150));
 		});
 		act(() => {
 			wrap.dispatchEvent(pointerEvent("pointermove", 1, 170, 130));
 		});
-		expect(img.style.transform).toBe("translate(-30px, -20px) scale(1.25)");
+		expect(img.style.transform).toBe("translate(-130px, -95px) scale(1.25)");
 		act(() => {
 			wrap.dispatchEvent(pointerEvent("pointermove", 1, 140, 110));
 		});
 		// The second move must chain from the first, not restart from the press point.
-		expect(img.style.transform).toBe("translate(-60px, -40px) scale(1.25)");
+		expect(img.style.transform).toBe("translate(-160px, -115px) scale(1.25)");
 		act(() => {
 			wrap.dispatchEvent(pointerEvent("pointerup", 1, 140, 110));
 		});
-		expect(img.style.transform).toBe("translate(-60px, -40px) scale(1.25)");
+		expect(img.style.transform).toBe("translate(-160px, -115px) scale(1.25)");
 		act(() => root.unmount());
 		container.remove();
 	});
@@ -398,9 +399,84 @@ describe("ZoomableImage", () => {
 		act(() => {
 			wrap.dispatchEvent(pointerEvent("pointermove", 2, 250, 300));
 		});
-		// Step 1 doubles the span (100 -> 200 px); step 2 multiplies by 1.25
-		// (200 -> 250 px): 2 * 1.25 = 2.5, not the last step's ratio alone.
-		expect(img.style.transform).toBe("translate(-193.75px, -450px) scale(2.5)");
+		// The span doubles (100 -> 200 px) and then grows by 1.25 (200 -> 250 px),
+		// so the scale is 2 * 1.25 = 2.5. The image point under the start midpoint
+		// (image x 150) stays under it: x = 125 - 150*2.5 = -250, y = 300 - 300*2.5.
+		expect(img.style.transform).toBe("translate(-250px, -450px) scale(2.5)");
+		act(() => root.unmount());
+		container.remove();
+	});
+
+	test("pinch steps compose when React has not committed the earlier ones", () => {
+		const { container, root } = render();
+		const wrap = container.querySelector(".zoomable") as HTMLElement;
+		const img = container.querySelector("img") as HTMLElement;
+		Object.defineProperty(img, "offsetWidth", {
+			value: 800,
+			configurable: true,
+		});
+		Object.defineProperty(img, "offsetHeight", {
+			value: 600,
+			configurable: true,
+		});
+		img.getBoundingClientRect = () => {
+			const m =
+				/translate\((-?[\d.]+)px, (-?[\d.]+)px\) scale\(([\d.]+)\)/.exec(
+					img.style.transform,
+				);
+			const x = m === null ? 0 : Number(m[1]);
+			const y = m === null ? 0 : Number(m[2]);
+			const s = m === null ? 1 : Number(m[3]);
+			return {
+				left: x,
+				top: y,
+				right: x + 800 * s,
+				bottom: y + 600 * s,
+				width: 800 * s,
+				height: 600 * s,
+				x,
+				y,
+				toJSON: () => ({}),
+			} as DOMRect;
+		};
+		act(() => {
+			img.dispatchEvent(pointerEvent("pointerdown", 1, 100, 300));
+		});
+		act(() => {
+			img.dispatchEvent(pointerEvent("pointerdown", 2, 200, 300));
+		});
+		// Both moves batch inside one act: React commits once, so a step that read
+		// the rendered box would anchor on a stale view. The result must match the
+		// step-by-step gesture exactly.
+		act(() => {
+			wrap.dispatchEvent(pointerEvent("pointermove", 1, 0, 300));
+			wrap.dispatchEvent(pointerEvent("pointermove", 2, 250, 300));
+		});
+		expect(img.style.transform).toBe("translate(-250px, -450px) scale(2.5)");
+		act(() => root.unmount());
+		container.remove();
+	});
+
+	test("wheel steps compose when React has not committed the earlier ones", () => {
+		const { container, root } = render();
+		const wrap = container.querySelector(".zoomable") as HTMLElement;
+		const img = container.querySelector("img") as HTMLElement;
+		const wheel = (dy: number): Event => {
+			const e = new window.Event("wheel", {
+				bubbles: true,
+			}) as unknown as Event;
+			Object.assign(e, { deltaY: dy, clientX: 0, clientY: 0, deltaMode: 0 });
+			return e;
+		};
+		// Both wheels batch inside one act; each step must chain from the previous
+		// one's applied scale, not from the last committed render.
+		act(() => {
+			wrap.dispatchEvent(wheel(-240));
+			wrap.dispatchEvent(wheel(-240));
+		});
+		const match = /scale\(([\d.]+)\)/.exec(img.style.transform);
+		expect(match).not.toBeNull();
+		expect(Number(match?.[1] ?? 0)).toBeCloseTo(Math.exp(0.96), 8);
 		act(() => root.unmount());
 		container.remove();
 	});

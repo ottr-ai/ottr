@@ -1382,15 +1382,6 @@ export function clampPan(z: ZoomState, w: number, h: number): ZoomState {
 	};
 }
 
-/** getBoundingClientRect() reports the transformed box; zoomAt works on the layout box. */
-function layoutRect(
-	img: HTMLImageElement,
-	z: ZoomState,
-): { left: number; top: number } {
-	const r = img.getBoundingClientRect();
-	return { left: r.left - z.x, top: r.top - z.y };
-}
-
 /** Wheel zoom factor from a wheel event's deltaY, per the shared lightbox zoom constants. */
 function wheelFactor(dy: number, deltaMode: number): number {
 	const y = deltaMode === 1 ? dy * 16 : dy;
@@ -1407,11 +1398,15 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 	const imgRef = useRef<HTMLImageElement>(null);
 	const [zoom, setZoom] = useState<ZoomState>({ scale: 1, x: 0, y: 0 });
 	const [panning, setPanning] = useState(false);
+	// The applied zoom as a ref: event handlers chain from it synchronously, so a
+	// batch of events composes even when React has not committed the earlier ones.
+	const zoomRef = useRef<ZoomState>({ scale: 1, x: 0, y: 0 });
 	const pointers = useRef(new Map<number, { x: number; y: number }>());
 	const pinch = useRef<{
-		dist: number;
-		mid: { x: number; y: number };
-		zoom: ZoomState;
+		dist0: number;
+		uMid: { x: number; y: number };
+		layout: { left: number; top: number };
+		scale0: number;
 	} | null>(null);
 	const pan = useRef<{ px: number; py: number; zoom: ZoomState } | null>(null);
 	const lastTap = useRef<{
@@ -1420,10 +1415,23 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 		y: number;
 		type: string;
 	} | null>(null);
+	// The image's untransformed client-space origin, recorded when the DOM matches
+	// the applied zoom; gesture steps reuse it so they never read a lagging box.
+	const layout = useRef<{ left: number; top: number } | null>(null);
 
 	useEffect(() => {
+		zoomRef.current = { scale: 1, x: 0, y: 0 };
 		setZoom({ scale: 1, x: 0, y: 0 });
 	}, [src]);
+
+	// Right after each commit the DOM and the applied zoom agree: record the image's
+	// untransformed origin there.
+	useLayoutEffect(() => {
+		const img = imgRef.current;
+		if (img === null) return;
+		const r = img.getBoundingClientRect();
+		layout.current = { left: r.left - zoom.x, top: r.top - zoom.y };
+	}, [zoom, src]);
 
 	/** Applies next through clampPan and returns the applied state, so pan and pinch
 	 *  steps can chain from what is actually on screen, not from a stale base. */
@@ -1431,26 +1439,34 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 		const img = imgRef.current;
 		if (img === null) return next;
 		const applied = clampPan(next, img.offsetWidth || 1, img.offsetHeight || 1);
+		zoomRef.current = applied;
 		setZoom(applied);
 		return applied;
+	}, []);
+
+	/** The recorded layout origin; the commit-time effect keeps it current. */
+	const layoutBox = useCallback((): { left: number; top: number } => {
+		return layout.current ?? { left: 0, top: 0 };
 	}, []);
 
 	const zoomBy = useCallback(
 		(factor: number) => {
 			const img = imgRef.current;
 			if (img === null) return;
-			const visual = img.getBoundingClientRect();
+			const base = zoomRef.current;
+			const box = layoutBox();
+			// The buttons anchor at the image's visible center, not at the pointer.
 			applyZoom(
 				zoomAt(
-					zoom,
-					layoutRect(img, zoom),
-					visual.left + visual.width / 2,
-					visual.top + visual.height / 2,
-					zoom.scale * factor,
+					base,
+					box,
+					box.left + base.x + (img.offsetWidth * base.scale) / 2,
+					box.top + base.y + (img.offsetHeight * base.scale) / 2,
+					base.scale * factor,
 				),
 			);
 		},
-		[applyZoom, zoom],
+		[applyZoom, layoutBox],
 	);
 
 	useEffect(() => {
@@ -1461,19 +1477,20 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 			if (img === null) return;
 			// Trackpad pinch arrives as ctrl+wheel; always stop the browser page zoom.
 			e.preventDefault();
+			const base = zoomRef.current;
 			applyZoom(
 				zoomAt(
-					zoom,
-					layoutRect(img, zoom),
+					base,
+					layoutBox(),
 					e.clientX,
 					e.clientY,
-					zoom.scale * wheelFactor(e.deltaY, e.deltaMode),
+					base.scale * wheelFactor(e.deltaY, e.deltaMode),
 				),
 			);
 		};
 		wrap.addEventListener("wheel", onWheel, { passive: false });
 		return () => wrap.removeEventListener("wheel", onWheel);
-	}, [applyZoom, zoom]);
+	}, [applyZoom, layoutBox]);
 
 	/** The zoom reset or tap-zoom a second tap within ZOOM_TAP_MS applies; false when e
 	 *  is not that second tap, so the caller records it as a first tap instead. */
@@ -1487,7 +1504,8 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 		)
 			return false;
 		lastTap.current = null;
-		if (zoom.scale > 1) {
+		if (zoomRef.current.scale > 1) {
+			zoomRef.current = { scale: 1, x: 0, y: 0 };
 			setZoom({ scale: 1, x: 0, y: 0 });
 			return true;
 		}
@@ -1495,8 +1513,8 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 		if (img !== null) {
 			applyZoom(
 				zoomAt(
-					zoom,
-					layoutRect(img, zoom),
+					zoomRef.current,
+					layoutBox(),
 					e.clientX,
 					e.clientY,
 					ZOOM_TAP_TARGET,
@@ -1506,14 +1524,22 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 		return true;
 	};
 
-	/** Pinch bookkeeping for the tracked pointers: the span's distance and midpoint. */
+	/** Pinch bookkeeping: the start span, the image point under the start midpoint,
+	 *  the layout box and the start scale — every step composes from the start view
+	 *  alone, so it never reads a box React has not committed. */
 	const startPinch = (base: ZoomState) => {
 		const [a, b] = [...pointers.current.values()];
 		if (a === undefined || b === undefined) return;
+		const box = layoutBox();
+		const mid0 = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
 		pinch.current = {
-			dist: Math.hypot(a.x - b.x, a.y - b.y),
-			mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
-			zoom: base,
+			dist0: Math.hypot(a.x - b.x, a.y - b.y),
+			uMid: {
+				x: (mid0.x - box.left - base.x) / base.scale,
+				y: (mid0.y - box.top - base.y) / base.scale,
+			},
+			layout: box,
+			scale0: base.scale,
 		};
 		pan.current = null;
 	};
@@ -1529,36 +1555,34 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 			y: e.clientY,
 			type: e.pointerType,
 		};
-		if (pointers.current.size === 1 && zoom.scale > 1) {
-			pan.current = { px: e.clientX, py: e.clientY, zoom };
+		if (pointers.current.size === 1 && zoomRef.current.scale > 1) {
+			pan.current = { px: e.clientX, py: e.clientY, zoom: zoomRef.current };
 			setPanning(true);
 		} else if (pointers.current.size === 2) {
-			startPinch(zoom);
+			startPinch(zoomRef.current);
 		}
 	};
 
-	/** The pinch step: zoom around the new midpoint by the distance ratio. */
+	/** The pinch step: the image points under the two fingers stay under them. The
+	 *  anchor is the image point under the start midpoint, held against the start
+	 *  view, so per-step re-anchoring cannot drift and the step reads no DOM. */
 	const movePinch = (pts: { x: number; y: number }[]) => {
 		const [a, b] = pts;
 		if (a === undefined || b === undefined) return;
+		const start = pinch.current;
+		if (start === null || start.dist0 === 0) return;
 		const dist = Math.hypot(a.x - b.x, a.y - b.y);
 		const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-		const img = imgRef.current;
-		if (img === null || pinch.current === null || pinch.current.dist === 0)
-			return;
-		const next = zoomAt(
-			pinch.current.zoom,
-			layoutRect(img, pinch.current.zoom),
-			mid.x,
-			mid.y,
-			pinch.current.zoom.scale * (dist / pinch.current.dist),
+		const scale = clamp(
+			start.scale0 * (dist / start.dist0),
+			ZOOM_MIN,
+			ZOOM_MAX,
 		);
-		const applied = applyZoom({
-			...next,
-			x: next.x + mid.x - pinch.current.mid.x,
-			y: next.y + mid.y - pinch.current.mid.y,
+		applyZoom({
+			scale,
+			x: mid.x - start.layout.left - start.uMid.x * scale,
+			y: mid.y - start.layout.top - start.uMid.y * scale,
 		});
-		pinch.current = { dist, mid, zoom: applied };
 	};
 
 	/** The pan step: translate the image by the one tracked pointer's move; the base
@@ -1593,7 +1617,10 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 			pan.current = null;
 			pinch.current = null;
 			setPanning(false);
-			setZoom((z) => (z.scale <= 1.001 ? { scale: 1, x: 0, y: 0 } : z));
+			if (zoomRef.current.scale <= 1.001) {
+				zoomRef.current = { scale: 1, x: 0, y: 0 };
+				setZoom({ scale: 1, x: 0, y: 0 });
+			}
 		}
 	};
 
