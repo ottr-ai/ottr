@@ -1353,7 +1353,7 @@ const ZOOM_TAP_PX = 20;
 /**
  * Anchor-preserving zoom: the image point under the cursor stays under it after the scale change.
  * rect is the image's untransformed layout box, not getBoundingClientRect()'s transformed one
- * (layoutRect converts).
+ * (the committed layout cache converts).
  */
 export function zoomAt(
 	z: ZoomState,
