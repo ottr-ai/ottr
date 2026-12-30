@@ -630,9 +630,11 @@ not isolation.
    and six beside a 20-thread busy loop (10.82-11.50 s, load 13.5-17.5 of
    24 CPUs), a +5 % to +11 % test-wall sensitivity. That is consistent with
    contention sensitivity, but it measures the test, not the request, so it
-   neither establishes nor rules out a mechanism. The disposition is a user
-   decision (asked on the card): keep the bound and the default of 1,
-   investigate the test under parallel IO, or approve a bound raise.
+   neither establishes nor rules out a mechanism. Disposition (user
+   decision, 2026-12-30): keep the 2 s bound and ship the slot setting
+   with default 1; tracker card OTTR-1690 investigates the mechanism with
+   request-level timings. A bound raise happens only through that card,
+   with a proven mechanism and the user's approval.
 2. `the half-done review checkout (OTTR-1664) > a half-done checkout mixed
    with a real edit still refuses` — pair B2's suite, 655.55 ms. The test
    lives in `src/worktree.test.ts` and is the exact test the open card
@@ -641,8 +643,9 @@ not isolation.
    test's name and duration but not its error body, so the body-level match
    to the ENOENT class is NOT proven. Three controlled load runs of the same
    test on 2026-12-30 passed, so it did not reproduce. Not a two-holder
-   logic break. The disposition follows the card that owns the flake
-   (OTTR-1680); the user decision on this card records the choice.
+   logic break. Disposition (user decision, 2026-12-30): leave the flake to
+   OTTR-1680, which owns the test; OTTR-1680's fix merged to origin/main on
+   2026-12-30, so this branch carries it after the rebase.
 
 ### Two-container trial (host-run appendix)
 
