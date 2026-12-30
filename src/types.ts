@@ -897,6 +897,11 @@ export interface WorkCheckBlocker {
 	severity?: "important" | "nit" | "pre-existing";
 	/** Short bug-class name the check assigned, so one send-back fixes every instance. */
 	bugClass?: string;
+	/** OTTR-1688: the check's consequence for this blocker, one of "security", "data-loss",
+	 * "regression", "missing-behavior", or "small" (docs/specs/work-check.md). A missing or
+	 * unknown value counts as serious: from the second check on, only a blocker whose
+	 * consequence is not "small" stops the merge. Absent on records written before the field. */
+	consequence?: string;
 	/** Set once resolved: "fixed" = a later check confirmed the fix, "overridden" = Merge anyway with a reason, "stale" = the board dropped it because the code it cites is not at the judged head (OTTR-1415). */
 	status?: "fixed" | "overridden" | "stale";
 	/** Why it resolved: the confirming check's reason, or the Merge-anyway reason. */
@@ -960,6 +965,12 @@ export interface WorkCheckRun {
 	 *  Every run carries it, so the 20-run history cap never lets an evicted id come back
 	 *  (nextWorkBlockerId). Absent on old records. */
 	lastBlockerId?: number;
+	/** OTTR-1688: how many of this run's blockers stopped the merge under the rule in force
+	 * when it was recorded: all of them on a first check, the non-"small" ones from the
+	 * second check on (docs/specs/work-check.md). The flat-count rule reads this stamp.
+	 * Absent on old records, where every blocker stopped the merge, and on pass and error
+	 * runs. */
+	stoppedMerge?: number;
 }
 
 /** One sha256 comparison the sync gate recorded: the card's changed `projects/` file

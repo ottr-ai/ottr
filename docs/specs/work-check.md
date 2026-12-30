@@ -61,8 +61,34 @@ a claim that the new report corrects or takes back is not a blocker.
 
 A blocker must quote a verbatim part of the ready report or of the diff. `demoteUnquoted`
 keeps only quotes that the diff, the ready report, or the transcript contains (the transcript
-still grounds a `fabricated-actions` quote); anything else demotes to a note. Severities,
-classes, and the strict-JSON verdict format are unchanged.
+still grounds a `fabricated-actions` quote); anything else demotes to a note. Severities
+and classes are unchanged; the verdict JSON gains the blocker `consequence` field (below).
+
+## Consequence of a blocker
+
+Decided 2026-12-30 (OTTR-1688). Every blocker carries a `consequence`, exactly one value
+from a fixed list. The field rides the verdict JSON, the stored `workCheckLog`, and every
+card text that lists blockers:
+
+- `security`: an attacker can use the flaw.
+- `data-loss`: the code loses or corrupts data.
+- `regression`: something that works on the target branch today breaks.
+- `missing-behavior`: the card asks for it, and the branch does not do it in normal use.
+- `small`: a weak test, a rare edge case, the wording or the proof of a claim, or more
+  change than the card asks for.
+
+- A blocker without a `consequence`, or with an unknown one, counts as serious. No
+  format problem can let a real problem pass.
+- The check prompt asks for the consequence and gives the list. It does not say which
+  consequences stop the merge, so the model cannot sort findings into `small` to slip
+  them past.
+- A re-quote of an earlier blocker keeps that blocker's stored consequence when the
+  verdict omits the field. A carried `stillOpen` reference keeps the stored consequence.
+  A new blocker takes the consequence its verdict entry gives.
+- A `small` blocker behaves like every other blocker in the quote grounding, the
+  citation gate, and the earlier-blocker accounting: the check must account for it as
+  today, so a fixed small finding clears and an open one rides forward.
+- The board UI stays unchanged: the drawer renders `workCheckLog` as data.
 
 ## Earlier blocker accounts
 
@@ -86,6 +112,37 @@ classes, and the strict-JSON verdict format are unchanged.
 - Cancellation and takeover guards still control all check state changes.
 
 ## Send-backs and the limit
+
+### From the second check on, only serious blockers stop the merge
+
+Decided 2026-12-30 (OTTR-1688). "The second check" means a check that runs after a
+completed check: the card holds a stamped `workCheckHead`. The first check keeps today's
+rule: every blocker stops the merge.
+
+- From the second check on, a blocker stops the merge only when its consequence is not
+  `small`. The rule covers the check's new blockers and the open blockers of earlier
+  checks.
+- When the check finds only `small` blockers on a second check, the card goes to the
+  merge queue. The run record keeps the blockers open, stamps the head, and logs the
+  pass-through. No send-back goes out.
+- When serious blockers stay open, the send-back lists the serious blockers only. The
+  small ones stay open in the log and ride to the merge. The work prompt's
+  open-blockers block still lists every open blocker (OTTR-1363), so the agent sees both.
+- Each blocking run stamps how many of its blockers stopped the merge under the rule in
+  force when it was recorded (`stoppedMerge`): all of them on a first check, the
+  non-`small` ones from the second check on. The flat-count rule of the send-back limit
+  reads that stamp, so a falling serious count cannot read as a flat total.
+- The limit question keeps its three send-backs and its four answers, and now says how
+  many open findings are serious.
+- While a send-back lists serious blockers, it first asks the agent to remove the code
+  the card did not ask for, and to prefer a smaller design over a new guard.
+- When a card lands done after its merge, the board files one follow-up card in Backlog
+  that holds every open `small` finding of the card, and marks those findings
+  `overridden` with a reason that names the follow-up card's id. The follow-up card
+  points at the merged card (`followUpOf`, board-authored). The filing is one store
+  transaction with the done write, and the markers empty the open-small set, so a second
+  settle and a server restart file no second card. A superseded close files nothing:
+  its branch merged nothing.
 
 `docs/specs/work-check-auto-sendback.md` (OTTR-1363) owns this section's rules:
 
@@ -138,7 +195,8 @@ classes, and the strict-JSON verdict format are unchanged.
 
 ## Non-goals
 
-- No change to blocker classes, severities, or the JSON verdict format.
+- No change to blocker classes or severities. The verdict JSON gains the blocker
+  `consequence` field (see "Consequence of a blocker").
 - No change to the post-cap ask route (`src/app.ts`) or the send-back cap.
 - No board UI change: the drawer renders `workCheckLog` as data.
 - OTTR-726 (park a byte-identical replay) targets the resend path this card removes. At the
@@ -164,3 +222,13 @@ classes, and the strict-JSON verdict format are unchanged.
   accounts for every earlier blocker.
 - The human override still records its reason and queues the merge.
 - Repeated incomplete re-checks keep the open blockers after the history reaches its 20-run cap.
+- A first check with only `small` blockers sends the card back, as today.
+- A second check with only `small` blockers, new ones and open earlier ones, sends the
+  card to the merge queue; the merge files exactly one follow-up card with all of them;
+  a second settle and a store reopen file no second card.
+- A second check with one blocker of each serious consequence (`security`, `data-loss`,
+  `regression`, `missing-behavior`) sends the card back.
+- A second check with a blocker that has no consequence, or an unknown one, sends the
+  card back.
+- The send-back limit still asks after three send-backs, and the question names the
+  serious count.

@@ -216,8 +216,9 @@ Card log lines (`src/turn.ts`):
 
 ## Non-goals
 
-- No change to how the check model judges code, to blocker classes, severities, or the
-  verdict JSON shape.
+- No change to how the check model judges code, to blocker classes, or severities. The
+  verdict JSON gains the blocker `consequence` field and the second-check rule of
+  `docs/specs/work-check.md` (OTTR-1688).
 - No change to the provider-failure, parse-failure, and usage-hold parks.
 - No board UI change: the drawer renders `workCheckLog` and the question as data.
 

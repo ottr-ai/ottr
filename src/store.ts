@@ -1145,6 +1145,11 @@ function parseWorkCheckBlocker(b: unknown): WorkCheckBlocker | null {
 				: undefined,
 		bugClass:
 			typeof blocker.bugClass === "string" ? blocker.bugClass : undefined,
+		consequence:
+			typeof blocker.consequence === "string" &&
+			blocker.consequence.trim() !== ""
+				? blocker.consequence.trim()
+				: undefined,
 		status:
 			blocker.status === "fixed" ||
 			blocker.status === "overridden" ||
@@ -1193,6 +1198,10 @@ function parseWorkCheckRun(r: unknown): WorkCheckRun | null {
 		lastBlockerId:
 			Number.isInteger(e.lastBlockerId) && (e.lastBlockerId as number) > 0
 				? (e.lastBlockerId as number)
+				: undefined,
+		stoppedMerge:
+			Number.isInteger(e.stoppedMerge) && (e.stoppedMerge as number) >= 0
+				? (e.stoppedMerge as number)
 				: undefined,
 	};
 }

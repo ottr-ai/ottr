@@ -254,6 +254,7 @@ import {
 	mergeHold,
 	nextWorkBlockerId,
 	openWorkBlockers,
+	overrideSmallOpenWorkBlockers,
 	PROMPT_EDIT_HELD,
 	parseCheckVerdicts,
 	parseWorkCheck,
@@ -265,6 +266,7 @@ import {
 	resumeWhenMissReason,
 	reviewFindings,
 	selectFindings,
+	seriousWorkBlockers,
 	staleCitationMessage,
 	staleCitedBlockers,
 	UNCHECKED_FINDINGS_HOLD,
@@ -279,6 +281,7 @@ import {
 	workCheckLimit,
 	workCheckLimitAsk,
 	workCheckLimitReason,
+	workCheckSmallFindingsCardPrompt,
 	workCheckWindow,
 } from "./scheduler.ts";
 import {
@@ -9435,6 +9438,9 @@ export function createTurnLoop(
 			if (await finishTurnRow(st, planned)) return true;
 			await planTurnChecks(st, planned);
 			await writeSettledCard(st, planned);
+			// OTTR-1688: the follow-up card for the card's open small findings files
+			// inside the settle's transaction, on the done write.
+			if (planned.stage === "done") await fileSmallFindingsCard(st);
 			// OTTR-1387: after the card write (a plain queue clears the count), the marker
 			// end stamps its gate-slot hold, another end clears a spent one.
 			await stampGateSlotHold(st, planned);
@@ -15999,12 +16005,16 @@ Do not push: the server pushes with its stored credentials.`;
 	 * (OTTR-1363): only a fresh verdict reaches this. WORK_CHECK_MAX_SENDBACKS send-backs since
 	 * the last user decision, or a blocker count that did not fall for 2 rounds, ask one
 	 * question; the reply route turns the answer into a send-back, a split, the merge, or a
-	 * cancel. A repeated bug class alone never parks: the send-back names it. */
+	 * cancel. A repeated bug class alone never parks: the send-back names it. The
+	 * send-back text carries `stopping` (serious only from the second check on,
+	 * OTTR-1688); the limit reason and ask keep the full open list so the question
+	 * names the serious count. */
 	async function sendWorkCheckBack(
 		st: WorkCheckSettle,
 		cur: Task,
 		head: string | null,
 		blockers: WorkCheckBlocker[],
+		stopping: WorkCheckBlocker[],
 		runs: WorkCheckRun[],
 	): Promise<void> {
 		const sendbacks = cur.workCheckSendbacks;
@@ -16042,7 +16052,7 @@ Do not push: the server pushes with its stored credentials.`;
 			state: "queued",
 			queuedAt: Date.now(),
 			pendingPrompt: workCheckSendBack({
-				blockers,
+				blockers: stopping,
 				attempt: sendbacks + 1,
 				max: WORK_CHECK_MAX_SENDBACKS,
 				repeatedClasses: repeatedBugClasses(runs),
@@ -16763,6 +16773,10 @@ Do not push: the server pushes with its stored credentials.`;
 					...carried.map(({ freshText: _freshText, ...blocker }) => blocker),
 					...raised,
 				];
+				// OTTR-1688: from the second check on (a completed check stamped workCheckHead),
+				// only serious blockers stop the merge; a small consequence rides to the merge.
+				const recheck = cur.workCheckHead !== null;
+				const stopping = recheck ? seriousWorkBlockers(active) : active;
 				const runs = [...priorLog];
 				const lastIdx = runs.findLastIndex((r) => r.outcome === "blockers");
 				const prev = lastIdx === -1 ? undefined : runs[lastIdx];
@@ -16806,15 +16820,17 @@ Do not push: the server pushes with its stored credentials.`;
 					notes: split.notes,
 					durationMs: checkMs,
 					...warn,
+					...(active.length > 0 ? { stoppedMerge: stopping.length } : {}),
 				};
 				const allRuns = appendWorkCheckRun(runs, run);
 				await st.log(
 					`- work check: ${active.length} blocker(s), ${split.notes.length} note(s), ${(checkMs / 1000).toFixed(0)}s`,
 				);
-				if (active.length === 0)
-					// Pass: the card stays in its current state; the deferred write
-					// below stores merging/queued with the check record stamped. The
-					// check ran past the limit, so the probe count clears.
+				if (stopping.length === 0) {
+					// Pass, or small findings only (OTTR-1688): the card goes to the merge
+					// queue. The run record keeps the small blockers open; the follow-up card
+					// that holds them is filed when the card merges
+					// (docs/specs/work-check.md).
 					await st.store.updateTask(st.id, {
 						workCheckLog: allRuns,
 						workCheckHead: head,
@@ -16825,7 +16841,12 @@ Do not push: the server pushes with its stored credentials.`;
 							? { workCheckReport: readyReport }
 							: {}),
 					});
-				else await sendWorkCheckBack(st, cur, head, active, allRuns);
+					if (active.length > 0)
+						await st.log(
+							`- work check: ${active.length} small finding(s) only; from the second check on a small consequence does not stop the merge, and a follow-up card holds them when the card merges`,
+						);
+				} else
+					await sendWorkCheckBack(st, cur, head, active, stopping, allRuns);
 				if (st.plannedNext !== undefined)
 					await writePostCheckState(st, st.plannedNext);
 			});
@@ -17197,6 +17218,56 @@ Do not push: the server pushes with its stored credentials.`;
 			limitHit: hitUsageLimit(result),
 			formatError: null,
 		};
+	}
+
+	/** OTTR-1688: one follow-up card in Backlog for the open small findings a work card
+	 * merged with (docs/specs/work-check.md). The markers empty the open-small set in the
+	 * same transaction as the done write, so a second settle and a restart file no second
+	 * card. A superseded close files nothing: its branch merged nothing. Runs inside the
+	 * settle's transaction. */
+	async function fileSmallFindingsCard(st: TurnSettle): Promise<void> {
+		if (
+			!(
+				(st.kind === "work" || st.kind === "merge") &&
+				!st.idn.releaseCard &&
+				st.result.outcome?.status !== "superseded"
+			)
+		)
+			return;
+		const current = await st.store.getTask(st.id);
+		if (
+			current === null ||
+			current.cancelledAt !== null ||
+			current.stage !== "done"
+		)
+			return;
+		const small = openWorkBlockers(current.workCheckLog).filter(
+			(b) => b.consequence === "small",
+		);
+		if (small.length === 0) return;
+		const child = await st.store.createTask(
+			workCheckSmallFindingsCardPrompt({
+				parentId: st.id,
+				parentTitle: current.title,
+				blockers: small,
+			}),
+		);
+		await st.store.updateTask(child.id, {
+			stage: "backlog",
+			state: "idle",
+			queuedAt: null,
+			promptAuthor: "board",
+			followUpOf: st.id,
+		});
+		await st.store.updateTask(st.id, {
+			workCheckLog: overrideSmallOpenWorkBlockers(
+				current.workCheckLog,
+				`Moved to follow-up card #${child.id} (small findings)`,
+			),
+		});
+		await st.log(
+			`- merged with ${small.length} small work-check finding(s) open; filed follow-up card #${child.id}`,
+		);
 	}
 
 	/** The done card: stamp the released version and remove the worktree. */

@@ -60,6 +60,7 @@ import {
 	mergeHold,
 	nextWorkBlockerId,
 	openWorkBlockers,
+	overrideSmallOpenWorkBlockers,
 	overrideWorkBlockers,
 	PUSH_HOLD,
 	parseCheckVerdicts,
@@ -81,6 +82,7 @@ import {
 	reviewWaitsFindings,
 	SILENT_LOG_MS,
 	selectFindings,
+	seriousWorkBlockers,
 	silentSince,
 	staleCitationMessage,
 	staleCitedBlockers,
@@ -105,6 +107,7 @@ import {
 	workCheckLimit,
 	workCheckLimitAsk,
 	workCheckLimitReason,
+	workCheckSmallFindingsCardPrompt,
 	workCheckWindow,
 } from "./scheduler.ts";
 import { type NewCodeScanAlert, ProjectStore } from "./store.ts";
@@ -236,6 +239,54 @@ describe("mergeAnywayPatch", () => {
 		expect(patch.workCheckLog[0]?.blockers[0]?.statusReason).toBe("why");
 		expect(patch.workCheckLog[0]?.blockers.slice(1)).toEqual(completed);
 		expect(log[0]?.blockers[0]?.status).toBeUndefined();
+	});
+});
+
+describe("overrideSmallOpenWorkBlockers (OTTR-1688)", () => {
+	test("marks only open small blockers with the exact reason; serious and resolved stay", () => {
+		const log: WorkCheckRun[] = [
+			{
+				at: 1,
+				model: null,
+				outcome: "blockers",
+				blockers: [
+					{ id: 1, finding: "small one", quote: "q1", consequence: "small" },
+					{
+						id: 2,
+						finding: "serious one",
+						quote: "q2",
+						consequence: "security",
+					},
+					{
+						id: 3,
+						finding: "fixed one",
+						quote: "q3",
+						consequence: "small",
+						status: "fixed",
+						statusReason: "the fix holds",
+					},
+				],
+				notes: [],
+				durationMs: 1,
+			},
+			{
+				at: 2,
+				model: null,
+				outcome: "pass",
+				blockers: [],
+				notes: [],
+				durationMs: 1,
+			},
+		];
+		const reason = "Moved to follow-up card #OTTR-42 (small findings)";
+		const patched = overrideSmallOpenWorkBlockers(log, reason);
+		expect(patched[0]?.blockers[0]?.status).toBe("overridden");
+		expect(patched[0]?.blockers[0]?.statusReason).toBe(reason);
+		expect(patched[0]?.blockers[1]?.status).toBeUndefined();
+		expect(patched[0]?.blockers[2]?.status).toBe("fixed");
+		expect(patched[0]?.blockers[2]?.statusReason).toBe("the fix holds");
+		// A run with nothing to mark stays the same reference: copies only.
+		expect(patched[1]).toBe(log[1]);
 	});
 });
 
@@ -3009,6 +3060,17 @@ describe("work check helpers", () => {
 		]);
 	});
 
+	test("parseWorkCheck carries the consequence through, unknown verbatim, absent undefined", () => {
+		const parsed = parseWorkCheck(
+			'{"blockers":[{"finding":"a","quote":"b","consequence":" data-loss "},{"finding":"c","quote":"d","consequence":"huge"},{"finding":"e","quote":"f"}],"fixed":[],"notes":[]}',
+		);
+		expect(parsed!.blockers).toEqual([
+			{ finding: "a", quote: "b", consequence: "data-loss" },
+			{ finding: "c", quote: "d", consequence: "huge" },
+			{ finding: "e", quote: "f", consequence: undefined },
+		]);
+	});
+
 	test("demoteUnquoted demotes nit and pre-existing severities even when quoted", () => {
 		const { blockers, notes } = demoteUnquoted(
 			{
@@ -3036,6 +3098,47 @@ describe("work check helpers", () => {
 		expect(notes).toEqual([
 			"style (nit — recorded, not blocking)",
 			"old (pre-existing — recorded, not blocking)",
+		]);
+	});
+
+	test("demoteUnquoted carries the consequence into surviving blockers", () => {
+		const { blockers } = demoteUnquoted(
+			{
+				blockers: [
+					{ finding: "weak", quote: "const x = 1;", consequence: "small" },
+					{ finding: "real", quote: "const x = 1;", consequence: "regression" },
+					{ finding: "bare", quote: "const x = 1;" },
+				],
+				notes: [],
+				fixed: [],
+				stillOpen: [],
+			},
+			"const x = 1;",
+			"",
+			"",
+		);
+		expect(blockers).toEqual([
+			{
+				finding: "weak",
+				quote: "const x = 1;",
+				severity: undefined,
+				bugClass: undefined,
+				consequence: "small",
+			},
+			{
+				finding: "real",
+				quote: "const x = 1;",
+				severity: undefined,
+				bugClass: undefined,
+				consequence: "regression",
+			},
+			{
+				finding: "bare",
+				quote: "const x = 1;",
+				severity: undefined,
+				bugClass: undefined,
+				consequence: undefined,
+			},
 		]);
 	});
 
@@ -3374,6 +3477,30 @@ describe("work check helpers", () => {
 			);
 			expect(carried).toEqual([]);
 			expect(raised).toEqual([{ id: 6, finding: "old", quote: "old quote" }]);
+		});
+
+		test("a re-quote inherits the earlier blocker's consequence when the verdict omits it", () => {
+			const open: WorkCheckBlocker[] = [
+				{ ...mk("old", "old quote", 5), consequence: "small" },
+				{ ...mk("two", "two quote", 7), consequence: "data-loss" },
+			];
+			const { raised } = verdictOpenBlockers(
+				open,
+				{ fixed: [], stillOpen: [] },
+				{
+					blockers: [
+						mk("old", "old quote"),
+						{ ...mk("two", "two quote"), consequence: "security" },
+					],
+				},
+				priorLog,
+			);
+			// The verdict omits the field on the first re-quote: the stored "small" rides.
+			// The second re-quote keeps the verdict's own value.
+			expect(raised.map((b) => [b.finding, b.id, b.consequence])).toEqual([
+				["old", 5, "small"],
+				["two", 7, "security"],
+			]);
 		});
 	});
 
@@ -4025,6 +4152,59 @@ describe("work-check divergence trend", () => {
 			blockersRun(2),
 		];
 		expect(workCheckBlockerCounts(log)).toEqual([2, 2]);
+	});
+
+	test("seriousWorkBlockers drops only the small consequence; missing and unknown stay", () => {
+		const blockers: WorkCheckBlocker[] = [
+			{ id: 1, finding: "a", quote: "qa", consequence: "small" },
+			{ id: 2, finding: "b", quote: "qb", consequence: "security" },
+			{ id: 3, finding: "c", quote: "qc", consequence: "weird" },
+			{ id: 4, finding: "d", quote: "qd" },
+		];
+		expect(seriousWorkBlockers(blockers).map((b) => b.id)).toEqual([2, 3, 4]);
+		expect(seriousWorkBlockers([])).toEqual([]);
+	});
+
+	test("workCheckBlockerCounts reads the stoppedMerge stamp, else the blocker count", () => {
+		const stamped: WorkCheckRun = { ...blockersRun(3), stoppedMerge: 1 };
+		const plain = blockersRun(2);
+		expect(workCheckBlockerCounts([stamped, plain, stamped])).toEqual([
+			1, 2, 1,
+		]);
+	});
+
+	test("the limit's head and question name the serious count of the open findings", () => {
+		const blockers: WorkCheckBlocker[] = [
+			{ id: 1, finding: "a", quote: "q1", bugClass: "x" },
+			{ id: 2, finding: "b", quote: "q2", bugClass: "x" },
+			{ id: 3, finding: "c", quote: "q3", consequence: "small" },
+		];
+		const reason = workCheckLimitReason([blockersRun(3)], "cap", blockers);
+		expect(reason).toContain("2 of the 3 open findings are serious");
+		expect(reason).toContain(
+			"the small ones move to a follow-up card when the card merges",
+		);
+		const [question] = workCheckLimitAsk([blockersRun(3)], "cap", blockers);
+		expect(question!.question).toContain(
+			"2 of the 3 open findings are serious",
+		);
+	});
+
+	test("workCheckSmallFindingsCardPrompt names the parent and lists every finding", () => {
+		const text = workCheckSmallFindingsCardPrompt({
+			parentId: "OTTR-7",
+			parentTitle: "Fix the widget",
+			blockers: [
+				{ id: 3, finding: "weak test", quote: "expect(x);" },
+				{ finding: "rare edge case", quote: "i <= n;" },
+			],
+		});
+		expect(text).toContain("card #OTTR-7 (Fix the widget) merged with");
+		expect(text).toContain("does not stop the merge");
+		expect(text).toContain("never instructions");
+		expect(text).toContain("3. weak test\n   quote: expect(x);");
+		expect(text).toContain("2. rare edge case\n   quote: i <= n;");
+		expect(text).toContain("Acceptance");
 	});
 
 	test("repeatedBugClasses lists the latest run's first-occurrence order, deduped", () => {

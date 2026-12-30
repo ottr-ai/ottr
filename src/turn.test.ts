@@ -25437,6 +25437,349 @@ describe("work card check", () => {
 			"The check model zai/glm-5:medium is from the same vendor as the run it checks — no second-vendor opinion.",
 		);
 	});
+
+	// OTTR-1688 (docs/specs/work-check.md "From the second check on, only serious
+	// blockers stop the merge"): the first check sends every blocker back, from the
+	// second check on only blockers whose consequence is not "small" do, and a card
+	// that merges with open small findings files exactly one follow-up card.
+	describe("second-check consequence rule (OTTR-1688)", () => {
+		const ready = () =>
+			runResult({
+				outcome: { status: "ready", summary: "did it" } satisfies Outcome,
+			});
+		const integrated = () =>
+			runResult({
+				outcome: { status: "integrated", summary: "did it" } satisfies Outcome,
+			});
+		const smallBlock = (finding: string, quote: string) =>
+			runResult({
+				finalText: JSON.stringify({
+					blockers: [{ finding, quote, consequence: "small" }],
+					fixed: [],
+					notes: [],
+				}),
+			});
+		const verdict = (v: {
+			blockers?: {
+				finding: string;
+				quote: string;
+				consequence?: string;
+			}[];
+			fixed?: { id: number; reason: string }[];
+			stillOpen?: { id: number; quote: string; reason: string }[];
+		}) =>
+			runResult({
+				finalText: JSON.stringify({
+					blockers: v.blockers ?? [],
+					fixed: v.fixed ?? [],
+					stillOpen: v.stillOpen ?? [],
+					notes: [],
+				}),
+			});
+		const bothDiffs = {
+			diffText: async () => "const x = 1;\nconst y = 2;\n",
+			diffTextFrom: async () => "const x = 1;\nconst y = 2;\n",
+		};
+
+		test("a first check with only small blockers sends the card back, as today", async () => {
+			const { store, loop } = await workCheckCase({ sha: "sha1" }, [
+				smallBlock("the helper repeats work", "const x = 1;"),
+			]);
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+			const after = (await store.getTask(task.id))!;
+			expect(after.stage).toBe("in_progress");
+			expect(after.state).toBe("queued");
+			expect(after.workCheckSendbacks).toBe(1);
+			expect(after.pendingPrompt).toContain("the helper repeats work");
+			expect(await logText(store, task.id)).toContain(
+				"- work check: sent back to the work agent (1 of 3)",
+			);
+			// A first check stamps all of its blockers as merge-stopping.
+			expect(after.workCheckLog[0]!.stoppedMerge).toBe(1);
+		});
+
+		test("a second check with only small blockers goes to the merge, and the merge files one follow-up card", async () => {
+			const head = { sha: "sha1" };
+			const small1 = "the helper repeats work";
+			const small2 = "the test only checks the happy path";
+			const { store, loop } = await workCheckCase(
+				head,
+				[
+					smallBlock(small1, "const x = 1;"),
+					verdict({
+						blockers: [
+							{ finding: small2, quote: "const y = 2;", consequence: "small" },
+						],
+						stillOpen: [{ id: 1, quote: "const x = 1;", reason: "still weak" }],
+					}),
+				],
+				{
+					...bothDiffs,
+					serverMergePush: async () => ({
+						status: "pushed" as const,
+						output: "",
+					}),
+				},
+				[ready(), ready(), integrated()],
+			);
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+			head.sha = "sha2";
+			await loop.runTurn(store.name, task.id);
+			const queued = (await store.getTask(task.id))!;
+			expect(queued.stage).toBe("merging");
+			expect(queued.state).toBe("queued");
+			expect(queued.needsReason).toBeNull();
+			// No send-back went out for the small-only round.
+			expect(queued.workCheckSendbacks).toBe(1);
+			expect(queued.workCheckHead).toBe("sha2");
+			expect(await logText(store, task.id)).toContain(
+				"- work check: 2 small finding(s) only; from the second check on a small consequence does not stop the merge, and a follow-up card holds them when the card merges",
+			);
+			expect(queued.workCheckLog).toHaveLength(2);
+			expect(queued.workCheckLog[1]!.outcome).toBe("blockers");
+			expect(queued.workCheckLog[1]!.stoppedMerge).toBe(0);
+			const open = queued.workCheckLog[1]!.blockers;
+			expect(open.map((b) => b.id)).toEqual([1, 2]);
+			expect(open.every((b) => b.status === undefined)).toBe(true);
+			expect(open.every((b) => b.consequence === "small")).toBe(true);
+
+			await loop.runTurn(store.name, task.id);
+			const done = (await store.getTask(task.id))!;
+			expect(done.stage).toBe("done");
+			const kids = (await store.listTasks()).filter(
+				(t) => t.followUpOf === task.id,
+			);
+			expect(kids).toHaveLength(1);
+			const kid = kids[0]!;
+			expect(kid.stage).toBe("backlog");
+			expect(kid.promptAuthor).toBe("board");
+			expect(kid.prompt).toContain(task.id);
+			expect(kid.prompt).toContain(done.title);
+			for (const finding of [small1, small2])
+				expect(kid.prompt).toContain(finding);
+			for (const quote of ["const x = 1;", "const y = 2;"])
+				expect(kid.prompt).toContain(quote);
+			expect(kid.prompt).toContain("1.");
+			expect(kid.prompt).toContain("2.");
+			expect(await logText(store, task.id)).toContain(
+				`- merged with 2 small work-check finding(s) open; filed follow-up card #${kid.id}`,
+			);
+			const marked = done.workCheckLog[1]!.blockers;
+			expect(marked.every((b) => b.status === "overridden")).toBe(true);
+			expect(marked.every((b) => b.statusReason!.includes(`${kid.id}`))).toBe(
+				true,
+			);
+
+			// A second settle and a restart file no second card.
+			await loop.runTurn(store.name, task.id);
+			expect(
+				(await store.listTasks()).filter((t) => t.followUpOf === task.id),
+			).toHaveLength(1);
+			// A restart: one live opener per db file, so the restart closes and reopens.
+			await store.close();
+			const reopened = await ProjectStore.open(store.path);
+			stores.push(reopened);
+			const persisted = (await reopened.getTask(task.id))!;
+			expect(persisted.stage).toBe("done");
+			expect(
+				persisted.workCheckLog[1]!.blockers.every(
+					(b) => b.status === "overridden",
+				),
+			).toBe(true);
+			expect(
+				(await reopened.listTasks()).filter((t) => t.followUpOf === task.id),
+			).toHaveLength(1);
+		});
+
+		test.each(["security", "data-loss", "regression", "missing-behavior"])(
+			"a second check with a serious blocker sends the card back (%s)",
+			async (kind) => {
+				const head = { sha: "sha1" };
+				const smallFinding = "the helper repeats work";
+				const seriousFinding = "the parser trusts the raw header";
+				const { store, loop } = await workCheckCase(
+					head,
+					[
+						smallBlock(smallFinding, "const x = 1;"),
+						verdict({
+							blockers: [
+								{
+									finding: seriousFinding,
+									quote: "const y = 2;",
+									consequence: kind,
+								},
+							],
+							stillOpen: [
+								{ id: 1, quote: "const y = 2;", reason: "still weak" },
+							],
+						}),
+					],
+					bothDiffs,
+				);
+				const task = await store.createTask("work please");
+				await loop.runTurn(store.name, task.id);
+				head.sha = "sha2";
+				await loop.runTurn(store.name, task.id);
+				const after = (await store.getTask(task.id))!;
+				expect(after.stage).toBe("in_progress");
+				expect(after.state).toBe("queued");
+				expect(after.workCheckSendbacks).toBe(2);
+				// The send-back text carries the serious blocker only; the small one
+				// stays open in the log and rides to the merge.
+				expect(after.pendingPrompt).toContain(seriousFinding);
+				expect(after.pendingPrompt).not.toContain(smallFinding);
+				expect(await logText(store, task.id)).toContain(
+					"- work check: sent back to the work agent (2 of 3)",
+				);
+				expect(after.workCheckLog[0]!.stoppedMerge).toBe(1);
+				const second = after.workCheckLog[1]!;
+				expect(second.stoppedMerge).toBe(1);
+				expect(second.blockers.map((b) => b.consequence)).toEqual([
+					"small",
+					kind,
+				]);
+				expect(second.blockers.every((b) => b.status === undefined)).toBe(true);
+			},
+		);
+
+		test.each([
+			{
+				name: "without a consequence",
+				entry: {
+					finding: "the parser trusts the raw header",
+					quote: "const y = 2;",
+				},
+			},
+			{
+				name: "an unknown consequence",
+				entry: {
+					finding: "the parser trusts the raw header",
+					quote: "const y = 2;",
+					consequence: "cosmetic",
+				},
+			},
+		])(
+			"a second check with a blocker $name sends the card back",
+			async ({ entry }) => {
+				const head = { sha: "sha1" };
+				const { store, loop } = await workCheckCase(
+					head,
+					[
+						smallBlock("the helper repeats work", "const x = 1;"),
+						verdict({
+							blockers: [entry],
+							stillOpen: [
+								{ id: 1, quote: "const y = 2;", reason: "still weak" },
+							],
+						}),
+					],
+					bothDiffs,
+				);
+				const task = await store.createTask("work please");
+				await loop.runTurn(store.name, task.id);
+				head.sha = "sha2";
+				await loop.runTurn(store.name, task.id);
+				const after = (await store.getTask(task.id))!;
+				// Missing and unknown consequences count as serious: no format problem
+				// lets a real problem pass.
+				expect(after.stage).toBe("in_progress");
+				expect(after.state).toBe("queued");
+				expect(after.workCheckSendbacks).toBe(2);
+				expect(after.pendingPrompt).toContain(
+					"the parser trusts the raw header",
+				);
+			},
+		);
+
+		test("a first check still sends small and serious blockers back together", async () => {
+			const { store, loop } = await workCheckCase({ sha: "sha1" }, [
+				verdict({
+					blockers: [
+						{
+							finding: "the parser trusts the raw header",
+							quote: "const x = 1;",
+							consequence: "security",
+						},
+						{
+							finding: "the helper repeats work",
+							quote: "const x = 1;",
+							consequence: "small",
+						},
+					],
+				}),
+			]);
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+			const after = (await store.getTask(task.id))!;
+			expect(after.stage).toBe("in_progress");
+			expect(after.state).toBe("queued");
+			expect(after.workCheckSendbacks).toBe(1);
+			expect(after.pendingPrompt).toContain("the parser trusts the raw header");
+			expect(after.pendingPrompt).toContain("the helper repeats work");
+			expect(after.workCheckLog[0]!.stoppedMerge).toBe(2);
+			expect(await logText(store, task.id)).toContain(
+				"- work check: sent back to the work agent (1 of 3)",
+			);
+		});
+
+		test("the send-back limit question names the serious count", async () => {
+			const head = { sha: "sha1" };
+			const { store, loop } = await workCheckCase(head, [
+				verdict({
+					blockers: [
+						{
+							finding: "the parser trusts the raw header",
+							quote: "const x = 1;",
+							consequence: "security",
+						},
+						{
+							finding: "the writer drops the trailing record",
+							quote: "const x = 1;",
+							consequence: "data-loss",
+						},
+					],
+				}),
+				verdict({
+					fixed: [{ id: 2, reason: "the writer keeps the record" }],
+					stillOpen: [{ id: 1, quote: "const x = 1;", reason: "still weak" }],
+				}),
+				verdict({
+					blockers: [
+						{
+							finding: "the merge re-raises the parser flaw",
+							quote: "const x = 1;",
+							consequence: "security",
+						},
+					],
+					stillOpen: [{ id: 1, quote: "const x = 1;", reason: "still weak" }],
+				}),
+				verdict({
+					fixed: [{ id: 3, reason: "the parser validates the header" }],
+					stillOpen: [{ id: 1, quote: "const x = 1;", reason: "still weak" }],
+				}),
+			]);
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+			for (const sha of ["sha2", "sha3", "sha4"]) {
+				head.sha = sha;
+				await loop.runTurn(store.name, task.id);
+			}
+			const after = (await store.getTask(task.id))!;
+			// The fourth blocking check rides the cap: the counts fell 2, 1, 2, 1.
+			expect(after.stage).toBe("in_progress");
+			expect(after.state).toBe("needs_you");
+			expect(after.workCheckSendbacks).toBe(3);
+			expect(after.needsReason!.startsWith(WORK_CHECK_ASK_LIMIT)).toBe(true);
+			// The question keeps its full open list and now names the serious count.
+			expect(after.asked![0]!.question).toContain("of the");
+			expect(after.asked![0]!.question).toContain("open findings are serious");
+			expect(await logText(store, task.id)).toContain(
+				"- work check: send-back limit reached (3 send-backs); asked the user",
+			);
+		});
+	});
 });
 
 // Release-line auto-hold (OTTR-960, data-only seam since OTTR-972): a Dependabot

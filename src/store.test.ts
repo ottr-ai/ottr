@@ -3742,6 +3742,53 @@ describe("work check log", () => {
 		await reopened.close();
 	});
 
+	test("a run's stoppedMerge stamp and a blocker's consequence survive a reopen (OTTR-1688)", async () => {
+		const store = await open(join(root, "wc-log-consequence"));
+		const task = await store.createTask("checked work");
+		await store.updateTask(task.id, {
+			workCheckLog: [
+				{
+					at: 1000,
+					model: "anthropic/claude-opus-5-5",
+					role: "adversary",
+					outcome: "blockers",
+					blockers: [
+						{
+							id: 1,
+							finding: "loses data on rename",
+							quote: "fs.renameSync(a, b)",
+							consequence: "data-loss",
+						},
+						{ id: 2, finding: "weak test", quote: "expect(x);" },
+					],
+					notes: [],
+					durationMs: 4000,
+					stoppedMerge: 1,
+				},
+				{
+					at: 2000,
+					model: null,
+					outcome: "blockers",
+					blockers: [{ finding: "old record", quote: "q" }],
+					notes: [],
+					durationMs: 1,
+				},
+			],
+		});
+		await store.close();
+		const reopened = await open(join(root, "wc-log-consequence"));
+		const log = (await reopened.getTask(task.id))?.workCheckLog ?? [];
+		expect(log).toHaveLength(2);
+		// The stamp and the consequence ride the JSON round trip verbatim.
+		expect(log[0]?.stoppedMerge).toBe(1);
+		expect(log[0]?.blockers[0]?.consequence).toBe("data-loss");
+		// A blocker without the field and a run without the stamp read as undefined.
+		expect(log[0]?.blockers[1]?.consequence).toBeUndefined();
+		expect(log[1]?.stoppedMerge).toBeUndefined();
+		expect(log[1]?.blockers[0]?.consequence).toBeUndefined();
+		await reopened.close();
+	});
+
 	test("a stale blocker's status survives a reopen and reads not-open (OTTR-1415)", async () => {
 		const store = await open(join(root, "wc-log-stale"));
 		const task = await store.createTask("checked work");
