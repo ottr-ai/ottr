@@ -16674,26 +16674,29 @@ export async function createApp(deps: AppDeps) {
 		// A granted answer is final: no read may sit between the grant and the
 		// response, or a failed read answers 500 for a slot that is already
 		// held (OTTR-1552 send-back 2). The drain estimate is queued-only
-		// decoration, computed from one atomic full-state read; `mutationAhead`
-		// marks exclusive work the waiter must not pass, so the estimate counts
-		// it serially instead of as a parallel suite batch.
+		// decoration, computed from one atomic full-state read. `ahead` carries
+		// the class counts of the work before the waiter — holders plus queue
+		// rows — so the additive model batches the suite work and counts every
+		// mutation ahead as one exclusive gate (OTTR-1552 send-back 3).
 		if (out.status !== "queued") return json(out);
 		const state = await gateSlotOps.global.gateSlotFullState();
-		const headRow = state.view.queue[0];
-		const ownRow = state.view.queue.find(
+		const myIndex = state.view.queue.findIndex(
 			(row) => row.project === grant.project && row.task === grant.taskId,
 		);
-		const mutationAhead =
-			state.holders.some((h) => h.class === "mutation") ||
-			(headRow !== undefined &&
-				headRow.class === "mutation" &&
-				(ownRow === undefined ||
-					headRow.project !== ownRow.project ||
-					headRow.task !== ownRow.task));
+		const before =
+			myIndex === -1 ? state.view.queue : state.view.queue.slice(0, myIndex);
+		const ahead = {
+			suite:
+				state.holders.filter((h) => h.class === "suite").length +
+				before.filter((r) => r.class === "suite").length,
+			mutation:
+				state.holders.filter((h) => h.class === "mutation").length +
+				before.filter((r) => r.class === "mutation").length,
+		};
 		return json(
 			withDrainEstimate(gateSlotOps.global, cls, out, {
 				slots: state.suiteSlots,
-				mutationAhead,
+				ahead,
 			}),
 		);
 	}
@@ -16827,7 +16830,16 @@ export async function createApp(deps: AppDeps) {
 		const n = gateSlotSuiteSlotsOf(r.body);
 		if (n === null)
 			return json({ error: "suiteSlots must be an integer from 1 to 8" }, 400);
-		await deps.gstore.gateSlotSetSuiteSlots(n);
+		try {
+			await deps.gstore.gateSlotSetSuiteSlots(n);
+		} catch (err) {
+			// A queue claim is in flight (send-back 3): the change would race the
+			// pass's claim-to-clear window. The admin retries in a moment.
+			return json(
+				{ error: err instanceof Error ? err.message : String(err) },
+				409,
+			);
+		}
 		return json({ suiteSlots: n });
 	}
 

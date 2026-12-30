@@ -1832,44 +1832,11 @@ describe("gate slot store (OTTR-1387)", () => {
 											holder !== null &&
 											holder.project === project &&
 											holder.task === task &&
-											holder.turn === turn &&
-											holder.class === command.kind
-										) {
-											status = "granted";
-										} else if (
-											holder !== null &&
-											holder.project === project &&
-											holder.task === task &&
 											holder.turn === turn
 										) {
-											// OTTR-1552: a holding turn's different-class
-											// re-request queues without a waiter row — the held
-											// row never swaps class on a queued answer, and the
-											// mutation upgrade cannot grant while the row itself
-											// holds (the gate is not empty).
-											status = "queued";
-											position = 2;
-										} else if (
-											holder !== null &&
-											holder.project === project &&
-											holder.task === task &&
-											holder.turn < turn
-										) {
-											// OTTR-1552 displacement: the live replacement takes
-											// over the card's own predecessor row; the gate looks
-											// empty after the filter, so the grant bypasses the
-											// head rule and passes no waiter.
-											holder = {
-												project,
-												task,
-												turn,
-												class: command.kind,
-												acquiredAt: now,
-											};
-											queue = queue.filter(
-												(row) =>
-													!(row.project === project && row.task === task),
-											);
+											// The base contract (OTTR-1552 send-back 3): the
+											// holder's own re-acquire is idempotent, any class,
+											// row untouched — no swap, no queued answer.
 											status = "granted";
 										} else if (
 											holder === null &&

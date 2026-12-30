@@ -91,7 +91,7 @@ export function gateDrainEstimateMs(
 	cls: GateSlotClass,
 	position: number,
 	slots?: number,
-	mutationAhead?: boolean,
+	ahead?: { suite: number; mutation: number },
 ): number {
 	const list = recentGateMs.get(global)?.[cls] ?? [];
 	const mean =
@@ -99,20 +99,29 @@ export function gateDrainEstimateMs(
 	const perGate = Math.max(mean, GATE_DRAIN_FLOOR_MS);
 	// One suite slot, or an unknown capacity, or a mutation run: the gate
 	// drains serially, so the estimate stays position gates (the pre-1552
-	// shape, byte for byte). `mutationAhead` marks exclusive work in the gate
-	// (a mutation holder, or a mutation row the waiter must not pass): the
-	// waiter crosses it serially, so the estimate counts it as one gate each,
-	// never as a parallel suite batch (OTTR-1552 send-back 2) — the tool then
-	// joins the board queue at once instead of polling through its budget.
-	if (slots === undefined || slots <= 1 || cls !== "suite" || mutationAhead)
+	// shape, byte for byte).
+	if (slots === undefined || slots <= 1 || cls !== "suite")
 		return position * perGate;
-	// Parallel suites drain together (OTTR-1552 send-back): the position counts
-	// every holder plus the queue rank, and the waiter crosses them in batches
-	// of `slots`, so the wait is the batch count, not the position. At least one
-	// gate must finish. With two slots and two holders the first waiter reads
-	// one gate, not three.
-	const batches = Math.max(1, Math.ceil((position - slots) / slots));
-	return batches * perGate;
+	// Additive drain model (OTTR-1552 send-back 3): suite work ahead drains in
+	// parallel eras of `slots` units; each exclusive mutation ahead drains the
+	// whole gate alone and adds one gate. `ahead` carries the class counts of
+	// the work before the waiter (holders plus queue rows); without it the
+	// work ahead is assumed all-suite (`position - 1`), which reproduces the
+	// round-one batch shape for pure suite queues. A mutation anywhere ahead
+	// makes the waiter cross it serially, so the tool joins the board queue at
+	// once instead of polling through its budget.
+	const suiteAhead =
+		ahead === undefined ? Math.max(0, position - 1) : ahead.suite;
+	const mutationAhead = ahead === undefined ? 0 : ahead.mutation;
+	// Without a mutation ahead the waiter starts beside the tail unit of the
+	// last suite era; with one ahead, the gate must empty before the mutation
+	// runs, so every suite era completes first and each mutation adds one
+	// exclusive gate.
+	const eras =
+		mutationAhead > 0
+			? Math.ceil(suiteAhead / slots) + mutationAhead
+			: Math.max(0, Math.ceil((suiteAhead + 1 - slots) / slots));
+	return eras * perGate;
 }
 
 /** The route's answer for one acquire result: a queued result gains the drain
@@ -122,7 +131,7 @@ export function withDrainEstimate(
 	global: GateSlotGlobalStore,
 	cls: GateSlotClass,
 	res: GateSlotAcquireResult,
-	opts?: { slots?: number; mutationAhead?: boolean },
+	opts?: { slots?: number; ahead?: { suite: number; mutation: number } },
 ): GateSlotAcquireAnswer {
 	if (res.status === "granted") return res;
 	return {
@@ -132,27 +141,9 @@ export function withDrainEstimate(
 			cls,
 			res.position,
 			opts?.slots,
-			opts?.mutationAhead,
+			opts?.ahead,
 		),
 	};
-}
-
-/** The grant rules on one fresh full-state read. The queue pass calls this
- * immediately before it clears a claimed card's hold (OTTR-1552 send-back 2):
- * capacity or the gate's class mix can change between the claim and the
- * clear, and dispatching then would start a card whose own acquire queues.
- * The store's claim keeps its own in-transaction re-check; this closes the
- * remaining claim-to-clear gap. */
-async function gateSlotGrantFits(
-	ops: GateSlotOps,
-	cls: GateSlotClass,
-): Promise<boolean> {
-	const { holders, suiteSlots } = await ops.global.gateSlotFullState();
-	if (cls === "mutation") return holders.length === 0;
-	return (
-		!holders.some((h) => h.class === "mutation") &&
-		holders.filter((h) => h.class === "suite").length < suiteSlots
-	);
 }
 
 /** The stale pass's live-wait bound (OTTR-1448): the tracker extension's default
@@ -555,16 +546,13 @@ export async function advanceGateSlotQueue(ops: GateSlotOps): Promise<void> {
 				]);
 				return;
 			}
-			// Last-moment fit re-check (OTTR-1552 send-back 2): the capacity or
-			// the gate's class mix can drop between the claim and this clear.
-			// Dispatching then would start a card that cannot acquire, so the
-			// pass skips the clear; the claim stands and the reap expires it.
-			if (!(await gateSlotGrantFits(ops, headRow.class))) {
-				ops.log?.(
-					`gate-slot queue pass: ${headRow.project}/${headRow.task} no longer fits; claim kept`,
-				);
-				return;
-			}
+			// The claim transaction is the authorization (OTTR-1552 send-back 3):
+			// its guarded mode verified the head identity, the row's class, the
+			// stale-turn guard, and the grant rules (holders and capacity) inside
+			// ONE transaction, so there is no separate fit read to race. A
+			// capacity change after the claim cannot slip in either: the store's
+			// gateSlotSetSuiteSlots refuses while any queue row is claimed, so
+			// the claim-to-clear window has no capacity write to interleave.
 			await store.updateTask(held.id, {
 				holdUntil: null,
 				holdKind: null,

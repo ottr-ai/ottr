@@ -3,9 +3,11 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { PostgresDatabase } from "./postgresDriver.ts";
 import {
 	type ApplicationSchema,
 	applicationSchemaDifferences,
+	globalMigrations,
 	projectSchemaName,
 } from "./postgresSchema.ts";
 import {
@@ -556,6 +558,76 @@ describe("shared real-driver store behavior", () => {
 		const result = await sqliteScenarios();
 		expect(result.tasks).toBeGreaterThan(2);
 	}, 30_000);
+
+	(config ? test : test.skip)(
+		"PostgreSQL carries a live pre-1552 holder through the rebuild migration",
+		async () => {
+			// OTTR-1552 send-back 3: the SQLite rebuild test proves the statement
+			// sequence; only a LIVE PostgreSQL database with a holder row proves
+			// the row survives the numbered steps on this engine.
+			if (config === null)
+				throw new Error("PostgreSQL fixture configuration is absent");
+			const fixture = await createPostgresFixture(config);
+			try {
+				// The steps only call db.exec, and the runner's bookkeeping is a
+				// version table plus one transaction per step; replicate that here
+				// because the fixture's raw connection cannot build the driver's
+				// PostgresDatabase (its private backend). applyPostgresMigrations's
+				// own runner semantics stay covered by the probe test.
+				const execOnly = { exec: (sql: string) => fixture.sql.unsafe(sql) };
+				const runStep = async (index: number): Promise<void> => {
+					await fixture.sql.unsafe("BEGIN");
+					try {
+						await globalMigrations[index]!(
+							execOnly as unknown as PostgresDatabase,
+						);
+						await fixture.sql.unsafe(
+							"INSERT INTO schema_migrations (version) VALUES ($1)",
+							[String(index + 1)],
+						);
+						await fixture.sql.unsafe("COMMIT");
+					} catch (err) {
+						await fixture.sql.unsafe("ROLLBACK");
+						throw err;
+					}
+				};
+				await fixture.sql.unsafe(
+					"CREATE TABLE IF NOT EXISTS schema_migrations (version bigint PRIMARY KEY)",
+				);
+				// Steps 0 and 1 are the pre-1552 global shape: the single-row
+				// gate_slots with nullable holder columns. The per-holder rebuild
+				// is the last global step.
+				await runStep(0);
+				await runStep(1);
+				await fixture.sql.unsafe(
+					"INSERT INTO gate_slots (id, holder_project, holder_task, holder_turn, holder_class, acquired_at, updated_at) VALUES ('host', 'p1', 'card-7', 42, 'mutation', 1000, 1000)",
+				);
+				await runStep(2);
+				const rows = await fixture.sql.unsafe<
+					{
+						holder_project: string;
+						holder_task: string;
+						holder_turn: string;
+						holder_class: string;
+						acquired_at: string;
+					}[]
+				>(
+					"SELECT holder_project, holder_task, holder_turn, holder_class, acquired_at FROM gate_slots",
+				);
+				expect(rows).toHaveLength(1);
+				expect(rows[0]).toEqual({
+					holder_project: "p1",
+					holder_task: "card-7",
+					holder_turn: "42",
+					holder_class: "mutation",
+					acquired_at: "1000",
+				});
+			} finally {
+				await fixture.close();
+			}
+		},
+		60_000,
+	);
 
 	(config ? test : test.skip)(
 		"PostgreSQL preserves behavior and the fully opened SQLite schema",

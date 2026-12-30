@@ -39200,6 +39200,60 @@ describe("gate-slot endpoint", () => {
 		}
 	});
 
+	test("the settings change answers 409 while a queue claim is in flight", async () => {
+		// Send-back 3: the pass clears a claimed card's hold after its claim
+		// transaction, so a capacity write in that window could start a card
+		// that cannot acquire. The store refuses the write and the route maps
+		// the refusal to 409.
+		const holder = await store.createTask("settings holder", null);
+		const holderTurn = await store.startTurn(holder.id, "work", "gate", null);
+		const waiter = await store.createTask("settings waiter", null);
+		const waiterTurn = await store.startTurn(waiter.id, "work", "gate", null);
+		const holderToken = runTokens.issue({
+			project: "p1",
+			taskId: holder.id,
+		});
+		const waiterToken = runTokens.issue({
+			project: "p1",
+			taskId: waiter.id,
+		});
+		expect(runTokens.bindTurn(holderToken, holderTurn.id)).toBe(true);
+		expect(runTokens.bindTurn(waiterToken, waiterTurn.id)).toBe(true);
+		// Two units: the holder takes one, the waiter's stamp is the queue head,
+		// and the guarded claim's fit check (holders + capacity) passes.
+		await gstore.gateSlotSetSuiteSlots(2);
+		await post(
+			"/api/gate-slot/acquire",
+			{ class: "suite" },
+			asRun(holderToken),
+		);
+		await post("/api/gate-slot/queue", { class: "suite" }, asRun(waiterToken));
+		try {
+			expect(
+				await gstore.gateSlotClaimHead("p1", waiter.id, 1_000, {
+					expectClass: "suite",
+				}),
+			).toEqual({ claimed: true });
+			const blocked = await post("/api/gate-slot/settings", { suiteSlots: 1 });
+			expect(blocked.status).toBe(409);
+			// The head's acquire deletes its own row and clears the claim; the
+			// change succeeds then.
+			await post(
+				"/api/gate-slot/acquire",
+				{ class: "suite" },
+				asRun(waiterToken),
+			);
+			const ok = await post("/api/gate-slot/settings", { suiteSlots: 2 });
+			expect(ok.status).toBe(200);
+		} finally {
+			// Leave the gate empty and the capacity at 1: the fixture's later
+			// acquire tests grant only from a free one-slot gate.
+			await gstore.gateSlotRelease("p1", holder.id, holderTurn.id, 2_000);
+			await gstore.gateSlotRelease("p1", waiter.id, waiterTurn.id, 3_000);
+			await gstore.gateSlotSetSuiteSlots(1);
+		}
+	});
+
 	test("a granted acquire records the grant turn; a queued one leaves it alone", async () => {
 		// OTTR-1492 (docs/specs/gate-slot-grant-reset.md): the grant record is the
 		// fact the settle's restart bound counts from — a run that took the slot and

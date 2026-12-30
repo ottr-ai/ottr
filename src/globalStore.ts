@@ -262,8 +262,19 @@ export class GlobalStore {
 
 	/** Every active holder row, oldest first (OTTR-1552: one row per holder).
 	 * Empty when the gate is free. Part of the gate-slot store surface
-	 * (GateSlotGlobalStore), so the service layer and the routes read it too. */
+	 * (GateSlotGlobalStore), so the service layer and the routes read it too.
+	 * The read runs on the store queue (send-back 3): a direct read could sit
+	 * between the DELETE and INSERT of a class swap — bun:sqlite is sync, so
+	 * only the queue serializes the read against another task's async
+	 * transaction — and the settle uses this list to decide whether a
+	 * reservation exists. */
 	async gateSlotHolderRows(): Promise<GateSlotHolder[]> {
+		return this.queue.run(async () => await this.gateSlotHolderRowsRaw());
+	}
+
+	/** The raw holder read for callers already inside a queue task (the
+	 * full-state snapshot; a nested queue.run would deadlock). */
+	private async gateSlotHolderRowsRaw(): Promise<GateSlotHolder[]> {
 		const rows = await this.db
 			.query<GateSlotHolderRow, [string]>(
 				"SELECT holder_project, holder_task, holder_turn, holder_class, acquired_at FROM gate_slots WHERE id = ? ORDER BY acquired_at, holder_turn",
@@ -304,7 +315,25 @@ export class GlobalStore {
 			typeof n === "number" && Number.isInteger(n) && n >= 1
 				? Math.min(n, 8)
 				: 1;
-		await this.set("gate.suiteSlots", value);
+		await this.queue.run(async () => {
+			// Fail-safe for the claim-to-clear window (OTTR-1552 send-back 3):
+			// the queue pass verifies the grant rules inside its claim
+			// transaction and then clears the card's hold outside the global
+			// store, so a capacity change between the claim and the clear could
+			// start a card that cannot acquire. While any queue row is claimed,
+			// a capacity change refuses; the claim lives seconds and the admin
+			// retries.
+			const claimed = await this.db
+				.query<{ n: number }, [string]>(
+					"SELECT COUNT(*) AS n FROM gate_slot_queue WHERE slot_id = ? AND claimed_at IS NOT NULL",
+				)
+				.get(GATE_SLOT_ID);
+			if (Number(claimed?.n ?? 0) > 0)
+				throw new Error(
+					"a gate-slot queue claim is in flight; retry the capacity change in a moment",
+				);
+			await this.set("gate.suiteSlots", value);
+		});
 	}
 
 	/** Upserts one waiter row, keeping the oldest requestedAt (the restarted
@@ -346,7 +375,7 @@ export class GlobalStore {
 	 * global database only (no cross-store awaits — see gateSlotRelease). */
 	async gateSlotView(): Promise<GateSlotView> {
 		return this.queue.run(async () => {
-			const holders = await this.gateSlotHolderRows();
+			const holders = await this.gateSlotHolderRowsRaw();
 			return await this.gateSlotViewRows(holders);
 		});
 	}
@@ -388,71 +417,43 @@ export class GlobalStore {
 		now: number;
 	}): Promise<{ status: "granted" } | { status: "queued"; position: number }> {
 		return this.transaction(async () => {
-			// A same-card row naming a LOWER turn is a stale predecessor (the
-			// replacement started after the old turn ended): the working set drops
-			// it, and a grant displaces it below, so one card never holds two
-			// turns (OTTR-1552 send-back 2: both turns can pass their liveness
-			// checks before either holds, and old-commits-first must not leave
-			// two rows for the card).
-			const held = await this.gateSlotHolderRows();
-			const holders = held.filter(
-				(h) =>
-					!(h.project === g.project && h.task === g.task && h.turn < g.turn),
-			);
+			// The base contract (OTTR-1552 send-back 3): the holder's own
+			// (project, task, turn) re-acquires idempotently, ANY class, and the
+			// held row stays exactly as it is. There is no swap-on-acquire and no
+			// queued answer for a holding turn: the tool releases and
+			// re-acquires to switch classes, and until then the old class keeps
+			// ruling the gate (a mutation holder's row never downgrades). Turn
+			// ids are per-project autoincrements, so the turn number alone never
+			// identifies the holder across projects.
+			const holders = await this.gateSlotHolderRowsRaw();
 			const heldCount = holders.length;
-			// True when the filter dropped a same-card lower-turn row: the
-			// requester is the card's live replacement taking over its own dead
-			// predecessor's hold. The grant below then bypasses the head rule —
-			// the card already holds through the predecessor, so the grant passes
-			// no waiter (the waiters' ranks stay exactly where they were).
-			const displaced = held.length !== holders.length;
-			const ownIndex = holders.findIndex(
+			const own = holders.find(
 				(h) =>
 					h.project === g.project && h.task === g.task && h.turn === g.turn,
 			);
-			const own = ownIndex === -1 ? undefined : holders[ownIndex];
-			// The holder's own (project, task, turn) re-acquires idempotently —
-			// turn ids are per-project autoincrements, so the turn number alone
-			// never identifies the holder across projects.
-			if (own !== undefined && own.class === g.class)
-				return { status: "granted" };
-			if (own !== undefined && own.class === "mutation") {
-				// A mutation run's exclusive reservation never downgrades to suite
-				// (OTTR-1552 send-back 2): swapping the row would let another
-				// suite start beside the still-running exclusive gate. The suite
-				// request queues without a waiter row — the row would be a
-				// phantom second wait of the holding turn and would block the
-				// queue after the release. The tool releases the held row before
-				// it re-acquires the other class; its own poll loop drives the
-				// wait meanwhile.
-				return { status: "queued", position: heldCount + 1 };
-			}
+			if (own !== undefined) return { status: "granted" };
 			// Stale-turn guard (OTTR-1414 guard class): a holder row of the same
 			// card naming a HIGHER turn is the card's live replacement. An old
-			// acquire that resumes after its replacement took a slot must never
-			// widen the gate with a dead turn's row — the stale-head guard below
-			// covers the queue row; this covers the holder.
+			// acquire that resumes after its replacement took over must not
+			// upsert the card's queue row with the dead turn's id (the stamp's
+			// refresh moves forward for the same reason) — answer queued without
+			// a row write.
 			const superseded = holders.some(
 				(h) => h.project === g.project && h.task === g.task && h.turn > g.turn,
 			);
-			// A different-class re-acquire never drops the held row here: the row
-			// switches only inside the grant branch, so a queued answer keeps the
-			// turn's reservation and the old class keeps ruling eligibility (a
-			// queued switch must not free the mutation's exclusive gate or spend a
-			// suite unit the turn does not own). `switched` is now the suite
-			// holder's mutation upgrade only: the downgrade branch above already
-			// returned.
-			const switched = own !== undefined;
-			const future = switched ? holders.toSpliced(ownIndex, 1) : holders;
+			if (superseded) return { status: "queued", position: heldCount + 1 };
 			const capacity = await this.gateSlotCapacity();
-			const mutationActive = future.some((h) => h.class === "mutation");
-			const suiteActive = future.filter((h) => h.class === "suite").length;
-			// OTTR-1552 eligibility: a mutation grants only into a fully free
-			// gate (a mutation run never shares it), a suite grants into a free
-			// suite unit beside suites and never beside a mutation.
+			// OTTR-1552 eligibility on the RAW holder set: a mutation grants only
+			// into a fully free gate (a mutation run never shares it), a suite
+			// grants into a free suite unit beside suites and never beside a
+			// mutation. No row is ever filtered out for the requester — a dead
+			// predecessor keeps its place until its own release or the expiry
+			// sweep reaps it (send-back 3: no displacement).
+			const mutationActive = holders.some((h) => h.class === "mutation");
+			const suiteActive = holders.filter((h) => h.class === "suite").length;
 			const eligible =
 				g.class === "mutation"
-					? future.length === 0
+					? heldCount === 0
 					: !mutationActive && suiteActive < capacity;
 			const head = await this.db
 				.query<
@@ -474,25 +475,7 @@ export class GlobalStore {
 			// grant, so an expired claim cannot stall the head). Nothing passes
 			// an ungranted mutation row: a suite whose head row belongs to
 			// another card waits.
-			if (
-				!superseded &&
-				eligible &&
-				(displaced || head === null || (ownHead && !staleHead))
-			) {
-				if (switched) {
-					// The class switch commits only with the grant: one atomic swap
-					// of the turn's own row, so one turn never holds two classes.
-					await this.db.run(
-						"DELETE FROM gate_slots WHERE id = ? AND holder_project = ? AND holder_task = ? AND holder_turn = ?",
-						[GATE_SLOT_ID, g.project, g.task, g.turn],
-					);
-				}
-				// Displace stale predecessor rows of the same card (the working set
-				// above): the grant commits with exactly one row for this card.
-				await this.db.run(
-					"DELETE FROM gate_slots WHERE id = ? AND holder_project = ? AND holder_task = ? AND holder_turn < ?",
-					[GATE_SLOT_ID, g.project, g.task, g.turn],
-				);
+			if (eligible && (head === null || (ownHead && !staleHead))) {
 				await this.db.run(
 					"DELETE FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ?",
 					[GATE_SLOT_ID, g.project, g.task],
@@ -508,11 +491,11 @@ export class GlobalStore {
 				]);
 				return { status: "granted" };
 			}
-			// A holding turn's queued different-class wait never persists a
-			// waiter row (the phantom would block the queue after the release);
-			// its poll loop drives the wait, and the board-queue fallback stamps
-			// the persistent row only when the tool parks.
-			if (switched) return { status: "queued", position: heldCount + 1 };
+			// The base queue branch: upsert the poll waiter and answer queued.
+			// The rank counts every holder RAW (a dead predecessor keeps its
+			// place until its release or the expiry sweep reaps it), so the
+			// answer's position matches the board stamp's count exactly
+			// (send-back 3: no filtered working set).
 			return await this.gateSlotQueueAndRank(g, heldCount);
 		});
 	}
@@ -562,7 +545,7 @@ export class GlobalStore {
 		suiteSlots: number;
 	}> {
 		return this.queue.run(async () => {
-			const holders = await this.gateSlotHolderRows();
+			const holders = await this.gateSlotHolderRowsRaw();
 			const view = await this.gateSlotViewRows(holders);
 			const suiteSlots = await this.gateSlotCapacity();
 			return { view, holders, suiteSlots };
@@ -663,7 +646,7 @@ export class GlobalStore {
 				// rules at claim time. A capacity drop, a class change, or a card
 				// whose live turn moved past the row must refuse the claim — the
 				// hold then stays and the next tick re-evaluates.
-				const holders = await this.gateSlotHolderRows();
+				const holders = await this.gateSlotHolderRowsRaw();
 				if (
 					holders.some(
 						(h) =>

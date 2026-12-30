@@ -349,6 +349,17 @@ tables and column. OTTR-1492 later adds `tasks.gate_slot_grant_turn`
 (nullable) with the same dual migration paths; it records the turn whose run
 the slot granted, and docs/specs/gate-slot-grant-reset.md holds its contract.
 
+The per-holder rebuild (send-back 3) ships with two proofs: the SQLite open
+path rebuilds a live pre-1552 database and carries its holder and queue rows
+(src/gateSlot.test.ts "a pre-1552 database rebuilds with its holder and queue
+carried"), and a LIVE PostgreSQL test upgrades a real database that contains a
+holder row and asserts the row survives the numbered steps
+(src/postgresStore.test.ts "PostgreSQL carries a live pre-1552 holder through
+the rebuild migration"; it runs wherever the PostgreSQL fixture is configured,
+as the other live PG tests do, and skips without one). The SQL-order probe in
+src/postgresSchema.test.ts binds the copy statement between the create and the
+drop for containers with no server.
+
 ## Measured numbers
 
 All runs on the final tree of this card, one host, quiet otherwise, full suite
@@ -526,7 +537,22 @@ This section supersedes the single-suite-slot parts of "Decision: one slot,
 both classes, FIFO" above. The classes stay mutually exclusive; the suite
 class gains a capacity setting.
 
-### Send-back premise (2026-12-30, send-back 2)
+### Send-back premise (2026-12-30, rounds 2 and 3)
+
+Round 3 re-tested the round-2 premise and broke it: the displacement
+mechanism and the special-cased class-switch answers were new grant paths
+and new answer kinds on top of the base contract, and they carried FIFO
+bypasses (a replacement jumping a mutation head, a delayed mid-turn
+acquire destroying a newer reservation), a rank undercount, and two
+weakened property models. The standing premise for every remaining change
+is: the base (pre-OTTR-1552) contract is restored verbatim wherever the
+base had one behavior — a holder's re-acquire is granted with its row
+kept, the queue branch is byte-identical — and multi-holder capacity is
+added ONLY where the base had none (the eligibility arithmetic, the
+capacity setting and its claim-flight guard, the additive estimate
+extension). No new answer kinds, no new grant paths, no bypasses.
+
+### Send-back 2 (superseded premise, kept for the record)
 
 The fixes of the first two rounds shared one premise: per-instance guards
 inside the existing acquire, claim, and estimate shapes suffice, and
@@ -655,19 +681,25 @@ The operator runs this trial on the host before relying on slots above 1
 in production (the setting ships at 1, so nothing depends on it today).
 `<worker-service>` is the compose file's worker service name.
 
-    # On the ottr host, from the checkout root:
-    docker compose ps
-    # Start two suites in two fresh worker containers at once:
-    docker compose run --rm -d --name bench-suite-a <worker-service> \
-      bash -lc 'cd /workspace/ottr && git fetch origin && git checkout --detach origin/main && bun install --frozen-lockfile && mkdir -p /tmp/b && TMPDIR=/tmp/b bun test --timeout=20000 > /tmp/b/suite-a.log 2>&1'
-    docker compose run --rm -d --name bench-suite-b <worker-service> \
-      bash -lc 'cd /workspace/ottr && git fetch origin && git checkout --detach origin/main && bun install --frozen-lockfile && mkdir -p /tmp/b && TMPDIR=/tmp/b bun test --timeout=20000 > /tmp/b/suite-b.log 2>&1'
-    # Sample each container's own memory use every 5 s:
+    # On the ottr host, from a scratch directory (NEVER the board checkout):
+    mkdir -p bench-a bench-b
+    # Each container clones its OWN tree from origin into a bind mount, so
+    # no command touches the live checkout, and the two containers never
+    # share a source tree (send-back 3: the earlier draft ran git and bun
+    # install in the shared /workspace/ottr checkout).
+    docker compose run --rm --name bench-suite-a -v "$PWD/bench-a:/bench" <worker-service> \
+      bash -lc 'git clone --depth 1 https://github.com/ottr-ai/ottr /bench/src && cd /bench/src && bun install --frozen-lockfile && mkdir -p /bench/tmp && TMPDIR=/bench/tmp bun test --timeout=20000 > /bench/suite.log 2>&1; tail -8 /bench/suite.log'
+    docker compose run --rm --name bench-suite-b -v "$PWD/bench-b:/bench" <worker-service> \
+      bash -lc 'git clone --depth 1 https://github.com/ottr-ai/ottr /bench/src && cd /bench/src && bun install --frozen-lockfile && mkdir -p /bench/tmp && TMPDIR=/bench/tmp bun test --timeout=20000 > /bench/suite.log 2>&1; tail -8 /bench/suite.log'
+    # Sample each container's own memory use while both run:
     watch -n 5 'docker stats --no-stream --format "{{.Name}} {{.MemUsage}} {{.CPUPerc}}" bench-suite-a bench-suite-b'
-    # Collect when both containers exit (read both logs' pass/fail tails and
-    # every red test with its error body):
-    docker logs bench-suite-a | tail -8; docker logs bench-suite-b | tail -8
-    docker rm -f bench-suite-a bench-suite-b
+    # Collect: the bind mounts keep the logs on the host (send-back 3: the
+    # earlier draft wrote them inside --rm containers and read them back
+    # with docker logs, which never saw them).
+    tail -8 bench-a/suite.log; tail -8 bench-b/suite.log
+    docker rm -f bench-suite-a bench-suite-b 2>/dev/null
+    # Read every red test with its error body from the mounted logs before
+    # deleting the scratch directories.
 
 Record here afterwards: both walls, each container's memory use against
 its own limit, and each red test with its error body. The
@@ -687,17 +719,23 @@ the two-container run adds the per-container memory verdict.
   still holds the gate alone: a mutation acquire grants only when no holder
   of any class exists, and nothing passes an ungranted mutation row in the
   queue.
-- Grant rule (one store transaction): a suite grants when no mutation holder
-  exists, suite holders sit below the setting, and the requester is the
-  queue head (its own row is the oldest, stale-head guard kept). A mutation
-  grants when no holder exists at all and it is the queue head. A holder
-  row of the same card naming a higher turn (the live replacement) refuses
-  the grant, exactly like the stale-head guard refuses a newer queue row.
-  A turn that holds one class and acquires the other keeps its held row
-  until the switch can GRANT: the row swaps only inside the grant branch,
-  so a queued switch answer never drops the old reservation (a queued
-  switch must not free a mutation's exclusive gate or spend a suite unit
-  the turn does not own). One turn never holds two classes at once.
+- Grant rule (one store transaction, send-back 3 shape): a suite grants
+  when no mutation holder exists, suite holders sit below the setting, and
+  the requester is the queue head (its own row is the oldest, stale-head
+  guard kept). A mutation grants when no holder exists at all and it is the
+  queue head. Eligibility reads the RAW holder set: no row is ever filtered
+  out for the requester, so a dead predecessor keeps its place until its
+  own release or the expiry sweep reaps it, and a queued answer's rank
+  counts every holder exactly like the board stamp does. A holder row of
+  the same card naming a higher turn (the live replacement) refuses the
+  grant and answers queued WITHOUT upserting a row, exactly like the
+  stale-head guard refuses a newer queue row. There is NO displacement and
+  NO swap-on-acquire: a holder's own re-acquire answers GRANTED with the
+  held row untouched (any class — the base contract), so one turn never
+  holds two classes and a mutation holder's row never downgrades; the tool
+  releases and re-acquires to switch classes. A replacement queues FIFO
+  like any waiter and can never take its predecessor's unit ahead of an
+  older waiter.
 - The queue stays one FIFO list ordered by `(requested_at, task_id)`.
   Position numbers count every holder plus the rank.
 - The tick's queue pass hands one claimed queue-mode head per call when the
@@ -707,16 +745,24 @@ the two-container run adds the per-container memory verdict.
   row's class, and the stale-turn guard at claim time, so a state change
   between the pass's read and the claim cannot start a card that cannot
   acquire. While a handed head stays claimed, the next hand waits: the
-  second slot stays reserved for the in-flight head, so a slow start delays
-  the next hand until the head acquires or its claim expires (the reap's
-  10 minute bound) — the wait is NOT bounded by one tick. A queue row whose
-  card already holds with a higher turn is swept, so the pass never claims
-  a replaced turn's row forever.
-- The drain estimate (the tool's early-park number) models parallel suites:
-  with `slots` above 1 and class suite, the wait is the batch count
-  `max(1, ceil((position - slots) / slots))` times the per-gate estimate,
-  not `position` times it. With one slot, an unknown capacity, or class
-  mutation, the pre-1552 serial shape stands byte for byte.
+  slot the head is destined for stays idle, and NO promise bounds that
+  wait (send-back 3 corrects this paragraph). Claim expiry only clears
+  the claim stamp — the row stays the head, so the next pass claims the
+  SAME card again; the slot may sit idle across several ticks while a
+  claimed head is slow to start. The reap's 10 minute bound is what makes
+  the head claimable again after a dead claim; it selects no other card.
+- The drain estimate (the tool's early-park number) models parallel suites
+  additively (send-back 3): with `slots` above 1 and class suite, the
+  waiter crosses the suite units ahead of it (holders plus queue rows) in
+  parallel eras and then pays one gate per mutation ahead of it. Without a
+  mutation ahead, the waiter starts beside the tail unit of the last era,
+  so its wait is `max(0, ceil((suiteAhead + 1 - slots) / slots))` gates;
+  with one ahead, `ceil(suiteAhead / slots) + mutationAhead` gates. Two
+  active suites, one queued suite, and one queued mutation ahead of a
+  suite at two slots read three gates — 54 minutes at an 18-minute mean —
+  so the tool joins the board queue at once instead of polling through its
+  budget. With one slot, an unknown capacity, or class mutation, the
+  pre-1552 serial shape stands byte for byte.
 - Release, settle release, cancel release, sweep, and claim reap stay exact
   per-`(project, task, turn)` deletes: they touch only the caller's holder
   row and never another holder's slot. The settle's reservation check reads
