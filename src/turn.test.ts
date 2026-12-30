@@ -40399,9 +40399,12 @@ describe("stored review findings", () => {
 		).toHaveLength(1);
 
 		// The run carries the review env: the extension registers propose_task and
-		// sandbox_run from OTTR_REVIEW=1.
+		// sandbox_run from OTTR_REVIEW=1. The run kind also carries OTTR_LEADS=1:
+		// the extension scopes its local:// refusal per kind (extension/tracker.ts),
+		// and a validation result updates a lead instead of filing a card.
 		await loop.runTurn(store.name, filed.id);
 		expect(record.runs[0]!.env?.OTTR_REVIEW).toBe("1");
+		expect(record.runs[0]!.env?.OTTR_LEADS).toBe("1");
 
 		// A run that records no results parks needs_you and touches no lead.
 		const after = await settled(store, filed.id);

@@ -10,10 +10,10 @@ import {
 	hasAcceptanceSection,
 	parseProjectRoots,
 } from "../src/acceptanceReach.ts";
-// The strict first-line readers the board's settle applies to a review run's
-// records (auditLeads) and a sweep run's records (inboxSweep). The local://
-// scope follows exactly what files, so it needs the same readers here.
-import { validationResult } from "../src/auditLeads.ts";
+// The sweep verdict reader the board's settle applies to a sweep run's records
+// (src/inboxSweep.ts). The local:// scope follows what the run kind files, and
+// only a sweep verdict's card drafts file, so the check locates them with the
+// same reader the board files them with.
 import { sweepResult } from "../src/inboxSweep.ts";
 // The production check parser: a leaf module (no node or server imports).
 import { parseProductionCheck } from "../src/productionCheck.ts";
@@ -462,14 +462,14 @@ export function localRefValidationError(
 	);
 }
 
-// The local:// check for one propose_task record. A review run's lead validation
-// record (src/auditLeads.ts) updates an existing lead and files no card, so it is
-// exempt; every other retro or review record files its prompt as a card.
-function filingLocalRefError(
-	prompt: string,
-	reviewMode: boolean,
-): string | null {
-	if (reviewMode && validationResult(prompt) !== null) return null;
+// The local:// check for one propose_task record. The scope follows the run kind
+// the board injects, never the prompt's own text: a lead validation run
+// (OTTR_LEADS=1, set in src/turn.ts retroEnvMarks) records results that update
+// existing leads and file no card, so the whole run kind is exempt. An ordinary
+// review run exempts nothing — every finding files its prompt as a card,
+// whatever its first line says, so a record cannot talk its way out of the check.
+function filingLocalRefError(prompt: string): string | null {
+	if (process.env.OTTR_LEADS === "1") return null;
 	return localRefValidationError(prompt, "propose_task");
 }
 
@@ -494,7 +494,7 @@ function proposeValidationError(
 	return (
 		promptValidationError(params) ??
 		acceptanceError(prompt, "propose_task") ??
-		filingLocalRefError(prompt, reviewMode) ??
+		filingLocalRefError(prompt) ??
 		modelValidationError(params) ??
 		projectValidationError(params, knownProjects) ??
 		reachValidationError(params) ??

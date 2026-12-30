@@ -86,13 +86,16 @@ outside check.
      card), refuse a `local://` reference in the text that files (OTTR-1687). omp
      resolves that URI inside the running session's own folder only, and a new
      card runs in a fresh session that cannot read it. The match reads the URI
-     scheme, so a scheme such as `notlocal://` passes. The scope follows what
-     files: the whole prompt for create_task, retro proposals and review
-     findings; only a sweep verdict's card drafts, because its evidence files
-     nothing; and a review run's lead validation records stay exempt, because
-     they update an existing lead and file no card (src/auditLeads.ts). The
-     error names the two ways that work: put the content into the prompt, or
-     commit the file to a branch that the card can read.
+     scheme, so a scheme such as `notlocal://` passes. The scope follows the run
+     kind the board injects, never the prompt's own text: the whole prompt for
+     create_task, retro proposals and ordinary review findings; only a sweep
+     verdict's card drafts (located with the board's own sweepResult reader),
+     because its evidence files nothing; and a lead validation run's results
+     stay exempt, because they update an existing lead and file no card — that
+     run kind carries OTTR_LEADS=1 (src/turn.ts retroEnvMarks), and an ordinary
+     review run without the mark exempts nothing. The error names the two ways
+     that work: put the content into the prompt, or commit the file to a branch
+     that the card can read.
 
 ## Boundaries and error cases
 

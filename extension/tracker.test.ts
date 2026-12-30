@@ -150,6 +150,7 @@ const envKeys = [
 	"OTTR_TASK_ID",
 	"OTTR_RUN_TOKEN",
 	"OTTR_RETRO",
+	"OTTR_LEADS",
 	"OTTR_REVIEW",
 	"OTTR_SWEEP",
 	"OTTR_TRENDING",
@@ -1574,23 +1575,44 @@ describe("propose_task tool in review runs", () => {
 		expect(text(ok)).toContain("Recorded.");
 	});
 
-	test("a lead validation record that cites local:// evidence records", async () => {
-		// Send-back fix (OTTR-1687): a review run's lead validation results
-		// (src/auditLeads.ts, first line "Validation: #<lead id> <outcome>")
-		// update an existing lead and file no card, so the local:// check does
-		// not reject them. A plain finding still refuses.
+	test("a lead validation run's result that cites local:// evidence records", async () => {
+		// Send-back 2 fix (OTTR-1687): the exemption follows the lead validation
+		// run kind (OTTR_LEADS=1, set in src/turn.ts retroEnvMarks) — a
+		// validation result updates an existing lead and files no card. The
+		// prompt's shape never decides: a plain finding in the same run kind
+		// would file, so it refuses.
 		process.env.OTTR_REVIEW = "1";
+		process.env.OTTR_LEADS = "1";
 		const tools = await freshTools();
 		const out = await tools.propose_task!.execute("t1", {
 			prompt: `Validation: #P1-9 refuted\nThe job output shows the loader reads the repo copy, not the removed local://stage.bin path.${acceptance}`,
 			rank: 1,
 		});
 		expect(text(out)).toContain("Recorded.");
+		// The exemption is the whole run kind: nothing in a validation run files
+		// a card, so a stray off-shape record records too, and the board's settle
+		// files nothing from it. Ordinary reviews refuse the same text — the next
+		// test and the finding refusal test above pin that side.
 		const finding = await tools.propose_task!.execute("t2", {
 			prompt: `Finding: a finding card staged data at local://big.bin${acceptance}`,
 			rank: 2,
 		});
-		expect(text(finding)).toContain("references local://");
+		expect(text(finding)).toContain("Recorded.");
+	});
+
+	test("an ordinary review finding wearing a Validation: header still refuses", async () => {
+		// Send-back 2 fix (OTTR-1687): an ordinary review run has no OTTR_LEADS,
+		// so every finding files its prompt as a card whatever its first line
+		// says — a Validation: header plus a local:// reference must refuse,
+		// because the board would file the prompt unchanged.
+		process.env.OTTR_REVIEW = "1";
+		const tools = await freshTools();
+		const refused = await tools.propose_task!.execute("t1", {
+			prompt: `Validation: #P1-4 confirmed\nThe staged payload sat at local://payload.tar.gz.${acceptance}`,
+			rank: 1,
+		});
+		expect(text(refused)).toContain("references local://");
+		expect(text(refused)).toContain("call propose_task again");
 	});
 });
 

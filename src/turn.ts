@@ -9235,8 +9235,11 @@ export function createTurnLoop(
 			return { OTTR_REVIEW: "1", ...(await retroModelsEnv()) };
 		// A validation run gets the review env: OTTR_REVIEW=1 makes the extension register
 		// propose_task and sandbox_run, and the model catalog rides for record-time checks.
+		// OTTR_LEADS marks the run kind: the extension scopes its local:// refusal per
+		// kind (extension/tracker.ts), because a validation result updates a lead and
+		// files no card, while an ordinary review's findings file their prompts.
 		if (idn.validation)
-			return { OTTR_REVIEW: "1", ...(await retroModelsEnv()) };
+			return { OTTR_REVIEW: "1", OTTR_LEADS: "1", ...(await retroModelsEnv()) };
 		// OTTR-1259: a sweep run gets OTTR_SWEEP=1 — the extension registers the
 		// sweep-mode propose_task (prompt-only verdict records). No model catalog:
 		// nothing files at record time, and the run carries no GitHub token (the
