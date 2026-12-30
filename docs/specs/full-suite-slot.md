@@ -526,20 +526,37 @@ This section supersedes the single-suite-slot parts of "Decision: one slot,
 both classes, FIFO" above. The classes stay mutually exclusive; the suite
 class gains a capacity setting.
 
+### Send-back premise (2026-12-30, send-back 2)
+
+The fixes of the first two rounds shared one premise: per-instance guards
+inside the existing acquire, claim, and estimate shapes suffice, and
+measurement gaps need better documentation. The second check broke that
+premise: three new siblings appeared in the same shapes (a mutation
+holder's downgrade swap, a stale predecessor's second row, a post-grant
+read), and two of the round-two tests did not bind their fixes. The
+premise is replaced by one state rule instead of more per-instance
+guards: a held row never changes class except by a release (a downgrade
+request queues), a grant leaves exactly one row per card (same-card
+lower-turn rows are displaced), a granted answer performs no further
+read, and every read a consumer acts on comes from one transaction. The
+measurement blockers are not documentation-fixable either: the
+two-container trial needs the host (the appendix below), and the two
+unresolved reds need the user decision the card names.
+
 ### Measurement environment and limits
 
 Host: 24 CPUs (affinity 0-23), worker container cgroup 12 GiB, fresh TMPDIR
 per run, ambient load recorded before each run and sampled every 5 s. Full
 suite: 10757 tests across 250 files. Both runs of a pair started inside ONE
-worker container: they shared the 12 GiB cgroup limit and the container's
-home. Production pairs run in two worker containers with separate limits
-and separate homes, so this measurement is the CONSERVATIVE bound for
-memory (one shared cap is tighter than two per-container caps; the
-container allows no docker socket and no cgroup delegation, so the
-two-container shape could not be measured from inside). CPU and load
-numbers are host-wide and carry over. The shared-home point matters for
-trial 1 below: the chain failure it hit is a shared-home artifact that
-separate containers cannot hit.
+worker container: they shared the container's 12 GiB cgroup limit and its
+home volume. Production pairs run in two worker containers with separate
+memory limits; compose mounts the home volumes shared, so only the memory
+shape gets a separate cap. The container allows no docker socket and no
+cgroup delegation, so the two-container shape could not be measured from
+inside; the host-run appendix below gives the operator the exact trial.
+CPU and load numbers are host-wide and carry over. The shared home matters
+for trial 1 below: the guard watches a home that production workers share,
+so the trial-1 class stays possible in production.
 
 ### Round one: two suites, and suites beside a half-run chain
 
@@ -559,12 +576,20 @@ copied tree had no `.git`, so alate's `mutation-delta` asserted
 measure a suite with a short early overlap, not a full chain beside it;
 round two below supplies three complete chains.
 
-The kernel's cgroup memory counter includes page cache. It reached the
-12 GiB cap in the baseline and in every sampled pair (round-two trials
-below peak at 11.0 to 12.0 GiB); reclaim absorbed it and no run died of
-memory. Process RSS is the meaningful per-run number: about 1.1 GiB alone
-and up to 2.10 GiB across a pair. Suite slowdown versus the 1024 s
-baseline: +6 % to +33 % per run, on top of an ambient load of up to 10.
+The kernel's cgroup memory counter includes page cache. The cap hits on
+record are exact: the baseline and trials 2 and 4 read 12582912 KiB, the
+cap itself; trials 1 and 3 peaked below it (10.99 and 11.67 GiB). The
+round-one pairs were NOT sampled for the counter (the column exists from
+round two on), so no cap claim is made for them. Reclaim absorbed every
+peak and no run died of memory. The proc RSS column is a container-wide
+sum over all `bun` and `node` processes (the sampler cannot select the
+measured runs' process trees), so it also counts this measurement turn's
+own runtime and any ambient processes in the same container; it is an
+upper bound, not a per-run figure. Its usable signal is comparative:
+about 1.1 GiB with one suite running versus up to 2.10 GiB with a pair,
+on a quiet board. Suite slowdown versus the 1024 s baseline: +6 % to
++33 % per run, on top of an ambient load of up to 10 (host-wide; other
+worker containers' work shows in it).
 
 ### Round two (send-back): three complete mixed trials
 
@@ -581,12 +606,15 @@ chain home's `agent` subtree mtimes every 10 s in trials 2 to 4.
 
 Trial 1's chain died on alate's own home-guard test (`home-guard: mtime
 changed: agent`, `agent/codex-client-version.json`), with zero failing
-chain tests. The watcher in trials 2 to 4 recorded NO home writes while
-the pairs ran, so the pairing does not write the shared home; the trial 1
-writer was an external process in the same container during a window with
-an ambient load of 10 to 15, and stayed unattributed. The guard watches
-the shared omp home, which production separates per worker container, so
-this failure class cannot occur in the production pairing.
+chain tests. The watcher ran in trials 2 to 4 ONLY, so it cannot identify
+who wrote the files in trial 1: the writer could have been either process
+of that pair or an external one, and it stays unattributed. What the
+watcher shows is narrower: in three watched pairs neither the suite nor
+the chain wrote the guarded home subtree. Production does NOT rule this
+fault out: compose workers share the home volumes, and the turn home is
+per project, not per container, so a pairing can hit the same guard trip
+in production. The mitigation is the guard's own detection and the retry,
+not isolation.
 
 ### Parallel-only red tests
 
@@ -594,15 +622,17 @@ this failure class cannot occur in the production pairing.
    a rebuild after the transcripts grew answers under the 2 s bound` —
    3430.77 ms in pair A1's second suite (bound 2 s), once in five parallel
    suite runs of round one; round two added three green parallel suite runs.
-   Cause: UNRESOLVED. A controlled experiment (2026-12-30) timed the
-   filtered test three times alone (10.15-10.34 s wall per filtered run) and
-   six times beside a 20-thread busy loop (10.82-11.50 s wall, load
-   13.5-17.5 of 24 CPUs): +5 % to +11 %, far from the 1.7x request overshoot
-   the red shows. CPU contention alone therefore does not establish the
-   cause; the residual candidates are file IO and page-cache pressure (the
-   pairs hit the 12 GiB cgroup counter cap) or scheduling bursts. The fix
-   would be a bound raise, which the card forbids, so the red counts
-   against a default of 2 regardless of its mechanism.
+   Cause: UNRESOLVED, and the available numbers do not measure the request.
+   Bun's 3430.77 ms is the TEST's wall time (fixture build plus the timed
+   request); the 2 s bound applies to the request alone, so no request-level
+   overshoot factor is established from it. The controlled experiment
+   (2026-12-30) timed filtered TEST walls: three runs alone (10.15-10.34 s)
+   and six beside a 20-thread busy loop (10.82-11.50 s, load 13.5-17.5 of
+   24 CPUs), a +5 % to +11 % test-wall sensitivity. That is consistent with
+   contention sensitivity, but it measures the test, not the request, so it
+   neither establishes nor rules out a mechanism. The disposition is a user
+   decision (asked on the card): keep the bound and the default of 1,
+   investigate the test under parallel IO, or approve a bound raise.
 2. `the half-done review checkout (OTTR-1664) > a half-done checkout mixed
    with a real edit still refuses` — pair B2's suite, 655.55 ms. The test
    lives in `src/worktree.test.ts` and is the exact test the open card
@@ -611,7 +641,35 @@ this failure class cannot occur in the production pairing.
    test's name and duration but not its error body, so the body-level match
    to the ENOENT class is NOT proven. Three controlled load runs of the same
    test on 2026-12-30 passed, so it did not reproduce. Not a two-holder
-   logic break; the flake card owns it.
+   logic break. The disposition follows the card that owns the flake
+   (OTTR-1680); the user decision on this card records the choice.
+
+### Two-container trial (host-run appendix)
+
+The in-container measurement cannot produce the two-container numbers: the
+turn's container exposes no docker socket and allows no cgroup delegation.
+The operator runs this trial on the host before relying on slots above 1
+in production (the setting ships at 1, so nothing depends on it today).
+`<worker-service>` is the compose file's worker service name.
+
+    # On the ottr host, from the checkout root:
+    docker compose ps
+    # Start two suites in two fresh worker containers at once:
+    docker compose run --rm -d --name bench-suite-a <worker-service> \
+      bash -lc 'cd /workspace/ottr && git fetch origin && git checkout --detach origin/main && bun install --frozen-lockfile && mkdir -p /tmp/b && TMPDIR=/tmp/b bun test --timeout=20000 > /tmp/b/suite-a.log 2>&1'
+    docker compose run --rm -d --name bench-suite-b <worker-service> \
+      bash -lc 'cd /workspace/ottr && git fetch origin && git checkout --detach origin/main && bun install --frozen-lockfile && mkdir -p /tmp/b && TMPDIR=/tmp/b bun test --timeout=20000 > /tmp/b/suite-b.log 2>&1'
+    # Sample each container's own memory use every 5 s:
+    watch -n 5 'docker stats --no-stream --format "{{.Name}} {{.MemUsage}} {{.CPUPerc}}" bench-suite-a bench-suite-b'
+    # Collect when both containers exit (read both logs' pass/fail tails and
+    # every red test with its error body):
+    docker logs bench-suite-a | tail -8; docker logs bench-suite-b | tail -8
+    docker rm -f bench-suite-a bench-suite-b
+
+Record here afterwards: both walls, each container's memory use against
+its own limit, and each red test with its error body. The
+single-container pairs above stay the conservative CPU and load evidence;
+the two-container run adds the per-container memory verdict.
 
 ### Decision
 

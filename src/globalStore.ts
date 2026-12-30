@@ -388,8 +388,24 @@ export class GlobalStore {
 		now: number;
 	}): Promise<{ status: "granted" } | { status: "queued"; position: number }> {
 		return this.transaction(async () => {
-			const holders = await this.gateSlotHolderRows();
+			// A same-card row naming a LOWER turn is a stale predecessor (the
+			// replacement started after the old turn ended): the working set drops
+			// it, and a grant displaces it below, so one card never holds two
+			// turns (OTTR-1552 send-back 2: both turns can pass their liveness
+			// checks before either holds, and old-commits-first must not leave
+			// two rows for the card).
+			const held = await this.gateSlotHolderRows();
+			const holders = held.filter(
+				(h) =>
+					!(h.project === g.project && h.task === g.task && h.turn < g.turn),
+			);
 			const heldCount = holders.length;
+			// True when the filter dropped a same-card lower-turn row: the
+			// requester is the card's live replacement taking over its own dead
+			// predecessor's hold. The grant below then bypasses the head rule —
+			// the card already holds through the predecessor, so the grant passes
+			// no waiter (the waiters' ranks stay exactly where they were).
+			const displaced = held.length !== holders.length;
 			const ownIndex = holders.findIndex(
 				(h) =>
 					h.project === g.project && h.task === g.task && h.turn === g.turn,
@@ -400,6 +416,17 @@ export class GlobalStore {
 			// never identifies the holder across projects.
 			if (own !== undefined && own.class === g.class)
 				return { status: "granted" };
+			if (own !== undefined && own.class === "mutation") {
+				// A mutation run's exclusive reservation never downgrades to suite
+				// (OTTR-1552 send-back 2): swapping the row would let another
+				// suite start beside the still-running exclusive gate. The suite
+				// request queues without a waiter row — the row would be a
+				// phantom second wait of the holding turn and would block the
+				// queue after the release. The tool releases the held row before
+				// it re-acquires the other class; its own poll loop drives the
+				// wait meanwhile.
+				return { status: "queued", position: heldCount + 1 };
+			}
 			// Stale-turn guard (OTTR-1414 guard class): a holder row of the same
 			// card naming a HIGHER turn is the card's live replacement. An old
 			// acquire that resumes after its replacement took a slot must never
@@ -412,7 +439,9 @@ export class GlobalStore {
 			// switches only inside the grant branch, so a queued answer keeps the
 			// turn's reservation and the old class keeps ruling eligibility (a
 			// queued switch must not free the mutation's exclusive gate or spend a
-			// suite unit the turn does not own).
+			// suite unit the turn does not own). `switched` is now the suite
+			// holder's mutation upgrade only: the downgrade branch above already
+			// returned.
 			const switched = own !== undefined;
 			const future = switched ? holders.toSpliced(ownIndex, 1) : holders;
 			const capacity = await this.gateSlotCapacity();
@@ -448,7 +477,7 @@ export class GlobalStore {
 			if (
 				!superseded &&
 				eligible &&
-				(head === null || (ownHead && !staleHead))
+				(displaced || head === null || (ownHead && !staleHead))
 			) {
 				if (switched) {
 					// The class switch commits only with the grant: one atomic swap
@@ -458,6 +487,12 @@ export class GlobalStore {
 						[GATE_SLOT_ID, g.project, g.task, g.turn],
 					);
 				}
+				// Displace stale predecessor rows of the same card (the working set
+				// above): the grant commits with exactly one row for this card.
+				await this.db.run(
+					"DELETE FROM gate_slots WHERE id = ? AND holder_project = ? AND holder_task = ? AND holder_turn < ?",
+					[GATE_SLOT_ID, g.project, g.task, g.turn],
+				);
 				await this.db.run(
 					"DELETE FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ?",
 					[GATE_SLOT_ID, g.project, g.task],
@@ -473,6 +508,11 @@ export class GlobalStore {
 				]);
 				return { status: "granted" };
 			}
+			// A holding turn's queued different-class wait never persists a
+			// waiter row (the phantom would block the queue after the release);
+			// its poll loop drives the wait, and the board-queue fallback stamps
+			// the persistent row only when the tool parks.
+			if (switched) return { status: "queued", position: heldCount + 1 };
 			return await this.gateSlotQueueAndRank(g, heldCount);
 		});
 	}

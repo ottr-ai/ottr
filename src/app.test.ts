@@ -39171,6 +39171,35 @@ describe("gate-slot endpoint", () => {
 		}
 	});
 
+	test("a granted acquire answers even when a follow-up state read fails", async () => {
+		// OTTR-1552 send-back 2: the drain-estimate decoration is queued-only.
+		// A read after a committed grant used to turn a held slot into a 500.
+		const card = await store.createTask("grant survives state fault", null);
+		const turn = await store.startTurn(card.id, "work", "gate", null);
+		const token = runTokens.issue({ project: "p1", taskId: card.id });
+		expect(runTokens.bindTurn(token, turn.id)).toBe(true);
+		const real = gstore.gateSlotFullState.bind(gstore);
+		gstore.gateSlotFullState = async () => {
+			throw new Error("state read down");
+		};
+		let granted = false;
+		try {
+			const res = await post(
+				"/api/gate-slot/acquire",
+				{ class: "suite" },
+				asRun(token),
+			);
+			expect(res.status).toBe(200);
+			expect(await res.json()).toEqual({ status: "granted" });
+			granted = true;
+		} finally {
+			gstore.gateSlotFullState = real;
+			if (granted)
+				await gstore.gateSlotRelease("p1", card.id, turn.id, Date.now());
+			await store.finishTurn(turn.id, { endedAt: Date.now() });
+		}
+	});
+
 	test("a granted acquire records the grant turn; a queued one leaves it alone", async () => {
 		// OTTR-1492 (docs/specs/gate-slot-grant-reset.md): the grant record is the
 		// fact the settle's restart bound counts from — a run that took the slot and

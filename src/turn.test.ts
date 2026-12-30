@@ -14401,6 +14401,11 @@ describe("turn gate slot", () => {
 			// authority check must fail open, because with two holders the view's
 			// oldest holder is not the settling turn.
 			const flaky = Object.assign(Object.create(Object.getPrototypeOf(g)), g, {
+				// Only the holder-list read faults: the settle's gateSlotView read
+				// (the real one, delegated) must still succeed, or the settle would
+				// skip the reservation check entirely and this test would pass on
+				// the old fallback too.
+				gateSlotView: async () => g.gateSlotView(),
 				gateSlotHolderRows: async () => {
 					throw new Error("holder read down");
 				},
@@ -14445,6 +14450,60 @@ describe("turn gate slot", () => {
 				"Reported a gate-slot wait, but the board holds no gate-slot reservation for this card and turn; the marker text is kept on the turn.",
 			);
 			expect(after.holdKind).toBe("gate-slot");
+			// Under the fault the release itself is best-effort and fails logged
+			// (the sweep and the next settle free the row when reads recover);
+			// the exact-row survival proof lives in the fault-free settle test
+			// below.
+		} finally {
+			await g.close();
+		}
+	});
+
+	test("the settle frees exactly its own row beside a second suite holder", async () => {
+		const store = await freshStore();
+		const g = await freshGlobal();
+		try {
+			await g.gateSlotSetSuiteSlots(2);
+			const record = baseRecord();
+			const marker = gateMarkerRun(record);
+			// The REAL settle path, no fault: two suite holders, one turn ends.
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					gateGlobal: () => g,
+					startRun: marker.startRun,
+				}),
+			);
+			const other = await store.createTask("kept holder");
+			const otherTurn = await store.startTurn(other.id, "work", ".", null);
+			await g.gateSlotAcquire({
+				project: store.name,
+				task: other.id,
+				turn: otherTurn.id,
+				class: "suite",
+				now: 1_000,
+			});
+			const task = await store.createTask("settling holder");
+			const run = loop.runTurn(store.name, task.id);
+			await flushPromises();
+			const turnId = (await store.listTurns(task.id))
+				.filter((x) => x.endedAt === null)
+				.at(-1)!.id;
+			await g.gateSlotAcquire({
+				project: store.name,
+				task: task.id,
+				turn: turnId,
+				class: "suite",
+				now: 3_000,
+			});
+			marker.resolve(detailsMarkerOutcome(5));
+			await run;
+			await flushPromises();
+			// The settle freed the settling turn's row and ONLY that row: a
+			// settle that released both suite holders fails here.
+			const rows = await g.gateSlotHolderRows();
+			expect(rows.map((h) => h.task)).toEqual([other.id]);
+			expect(rows[0]).toMatchObject({ task: other.id, turn: otherTurn.id });
 		} finally {
 			await g.close();
 		}

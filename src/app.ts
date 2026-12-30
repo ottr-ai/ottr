@@ -16671,12 +16671,30 @@ export async function createApp(deps: AppDeps) {
 				);
 			}
 		}
-		// The capacity rides along so the drain estimate models parallel suites
-		// (OTTR-1552 send-back); one atomic read also keeps the estimate off a
-		// stale state.
+		// A granted answer is final: no read may sit between the grant and the
+		// response, or a failed read answers 500 for a slot that is already
+		// held (OTTR-1552 send-back 2). The drain estimate is queued-only
+		// decoration, computed from one atomic full-state read; `mutationAhead`
+		// marks exclusive work the waiter must not pass, so the estimate counts
+		// it serially instead of as a parallel suite batch.
+		if (out.status !== "queued") return json(out);
 		const state = await gateSlotOps.global.gateSlotFullState();
+		const headRow = state.view.queue[0];
+		const ownRow = state.view.queue.find(
+			(row) => row.project === grant.project && row.task === grant.taskId,
+		);
+		const mutationAhead =
+			state.holders.some((h) => h.class === "mutation") ||
+			(headRow !== undefined &&
+				headRow.class === "mutation" &&
+				(ownRow === undefined ||
+					headRow.project !== ownRow.project ||
+					headRow.task !== ownRow.task));
 		return json(
-			withDrainEstimate(gateSlotOps.global, cls, out, state.suiteSlots),
+			withDrainEstimate(gateSlotOps.global, cls, out, {
+				slots: state.suiteSlots,
+				mutationAhead,
+			}),
 		);
 	}
 
