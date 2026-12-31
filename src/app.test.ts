@@ -17032,6 +17032,52 @@ describe("merge anyway (OTTR-28)", () => {
 		expect(calls).toBe(before + 1);
 	});
 
+	// OTTR-1688 send-back 2: Merge anyway on a mixed open set rides the small
+	// findings: the small override carries the rode provenance, the serious one
+	// stays a plain override, so the done-time finalizer collects only the small.
+	test("merge-anyway stamps rode on the open small findings only", async () => {
+		const t = await inProgress([
+			{
+				at: 1,
+				model: null,
+				outcome: "blockers" as const,
+				notes: [],
+				durationMs: 5,
+				lastBlockerId: 2,
+				blockers: [
+					{
+						id: 1,
+						finding: "the parser trusts the raw header",
+						quote: "q1",
+						consequence: "security",
+					},
+					{
+						id: 2,
+						finding: "the helper repeats work",
+						quote: "q2",
+						consequence: "small",
+					},
+				],
+			},
+		]);
+		const res = await post(`/api/projects/p1/tasks/${t.id}/merge-anyway`, {
+			reason: "reviewed by hand",
+		});
+		expect(res.status).toBe(200);
+		const row = (await store.getTask(t.id))!;
+		expect(row.stage).toBe("merging");
+		expect(row.state).toBe("queued");
+		const [b1, b2] = row.workCheckLog[0]!.blockers;
+		// The serious finding stays a plain override.
+		expect(b1!.status).toBe("overridden");
+		expect(b1!.statusReason).toBe("reviewed by hand");
+		expect(b1!.rode).toBeUndefined();
+		// The small finding rides: the rode provenance marks it for the follow-up.
+		expect(b2!.status).toBe("overridden");
+		expect(b2!.statusReason).toBe("reviewed by hand");
+		expect(b2!.rode).toBe(true);
+	});
+
 	test("an empty or oversized reason is refused", async () => {
 		const t = await inProgress([blockersRun()]);
 		const empty = await post(`/api/projects/p1/tasks/${t.id}/merge-anyway`, {

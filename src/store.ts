@@ -1159,6 +1159,7 @@ function parseWorkCheckBlocker(b: unknown): WorkCheckBlocker | null {
 			typeof blocker.statusReason === "string"
 				? blocker.statusReason
 				: undefined,
+		rode: blocker.rode === true ? true : undefined,
 	};
 }
 

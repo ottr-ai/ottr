@@ -1551,13 +1551,15 @@ export function nextWorkBlockerId(log: readonly WorkCheckRun[]): number {
 /** Rejects a verdict unless each earlier blocker has an explicit fix, a grounded recurrence,
  * or an explicit still-open reference with fresh evidence. Ids are the open blockers'
  * stable ids (openWorkBlockers). A blocker is never cleared without an explicit fix
- * reason. A repeated quote accounts for an earlier blocker only when the raised entry's
- * consequence agrees with the stored one (OTTR-1688): a small re-quote never accounts
- * for a serious finding. Pure. */
+ * reason. One claim per earlier id (OTTR-1688 send-back 2): a quote accounts for as
+ * many earlier blockers as the verdict has compatible entries at it — the same
+ * predicate the open-set derivation (verdictOpenBlockers) uses — so one repeated quote
+ * can never account for two same-quote findings. Pure. */
 export function workCheckAccountingError(
 	verdict: WorkCheckVerdict,
 	open: readonly WorkCheckBlocker[],
 	blockers: readonly WorkCheckBlocker[],
+	priorLog: readonly WorkCheckRun[],
 ): string | null {
 	const ids = new Set(open.map((b) => b.id));
 	const fixed = new Set<number>();
@@ -1572,20 +1574,9 @@ export function workCheckAccountingError(
 			return "the work check used an invalid stillOpen blocker ID or an empty quote or reason";
 		still.add(s.id);
 	}
-	const quoteConsequences = new Map<string, (string | undefined)[]>();
-	for (const b of blockers) {
-		const list = quoteConsequences.get(b.quote) ?? [];
-		list.push(b.consequence);
-		quoteConsequences.set(b.quote, list);
-	}
-	for (const b of open) {
-		const id = b.id ?? 0;
-		const quoted = (quoteConsequences.get(b.quote) ?? []).some((c) =>
-			consequenceCompatible(c, b.consequence),
-		);
-		if (!fixed.has(id) && !quoted && !still.has(id))
-			return `the work check did not account for earlier blocker ${id}`;
-	}
+	const { kept } = verdictOpenBlockers(open, verdict, { blockers }, priorLog);
+	if (kept.length > 0)
+		return `the work check did not account for earlier blocker ${kept[0]!.id}`;
 	return null;
 }
 
@@ -1790,15 +1781,18 @@ export interface GateEntry {
 	freshText?: string;
 }
 
-/** True when a verdict entry may stand in for an earlier blocker: the two name the same
- * finding only when their consequences agree — equal values, or one side has none (a
- * missing, unknown, or padded consequence is serious, so an explicit "small" never
- * claims a serious earlier blocker). Pure. */
+/** True when a verdict entry may stand in for an earlier blocker. An explicit "small"
+ * claims only an earlier "small" (OTTR-1688 send-back 2): a small entry never claims a
+ * serious or unknown-consequence finding, so it can never downgrade one. Any other
+ * entry claims an equal consequence or an unknown one; a conflicting serious
+ * consequence never claims. Pure. */
 function consequenceCompatible(
 	raised: string | undefined,
 	earlier: string | undefined,
 ): boolean {
-	return raised === undefined || earlier === undefined || raised === earlier;
+	return raised === "small"
+		? earlier === "small"
+		: raised === undefined || earlier === undefined || raised === earlier;
 }
 
 /** The open set one verdict produces (OTTR-1415): carried still-open references keep
@@ -1818,7 +1812,7 @@ function consequenceCompatible(
 export function verdictOpenBlockers(
 	open: readonly WorkCheckBlocker[],
 	verdict: Pick<WorkCheckVerdict, "fixed" | "stillOpen">,
-	split: Pick<WorkCheckSplit, "blockers">,
+	split: { blockers: readonly WorkCheckBlocker[] },
 	priorLog: readonly WorkCheckRun[],
 ): {
 	carried: (WorkCheckBlocker & { id: number; freshText: string })[];
@@ -1832,7 +1826,11 @@ export function verdictOpenBlockers(
 	const requotable = [
 		...open.filter((b) => b.id !== undefined && !fixedById.has(b.id)),
 	];
-	let nextId = nextWorkBlockerId(priorLog);
+	let nextIdCache: number | null = null;
+	const nextId = (): number => {
+		if (nextIdCache === null) nextIdCache = nextWorkBlockerId(priorLog);
+		return nextIdCache++;
+	};
 	const claimed = new Set<number>();
 	const raised = split.blockers.map((b) => {
 		const i = requotable.findIndex(
@@ -1842,7 +1840,7 @@ export function verdictOpenBlockers(
 		);
 		const earlier = i === -1 ? undefined : requotable.splice(i, 1)[0];
 		if (earlier !== undefined) claimed.add(earlier.id!);
-		return { ...b, id: earlier?.id ?? nextId++ };
+		return { ...b, id: earlier?.id ?? nextId() };
 	});
 	const carried = open.flatMap((b) => {
 		if (
@@ -2375,8 +2373,11 @@ export function workCheckLimitAsk(
 	];
 }
 
-/** The log with every open blocker marked overridden with `reason` (Merge anyway). Copies only:
- * the store's change detection needs a new log. Pure. */
+/** The log with every open blocker marked overridden with `reason` (Merge anyway). An
+ * open entry with a "small" consequence also gets the rode provenance (OTTR-1688
+ * send-back 2), so a merge filed with open small findings (Merge anyway on a mixed
+ * verdict) still rides them to the follow-up card; a serious entry stays a plain
+ * override. Copies only: the store's change detection needs a new log. Pure. */
 export function overrideWorkBlockers(
 	log: readonly WorkCheckRun[],
 	reason: string,
@@ -2387,7 +2388,12 @@ export function overrideWorkBlockers(
 					...run,
 					blockers: run.blockers.map((b) =>
 						b.status === undefined
-							? { ...b, status: "overridden" as const, statusReason: reason }
+							? {
+									...b,
+									status: "overridden" as const,
+									statusReason: reason,
+									...(b.consequence === "small" ? { rode: true as const } : {}),
+								}
 							: b,
 					),
 				}
@@ -2419,6 +2425,7 @@ export function markSmallRodeWorkBlockers(
 					...b,
 					status: "overridden" as const,
 					statusReason: WORK_CHECK_SMALL_RODE_REASON,
+					rode: true,
 				}
 			: b;
 	return log.map((run, i) =>
@@ -2428,47 +2435,41 @@ export function markSmallRodeWorkBlockers(
 	);
 }
 
-/** The small findings a card rode to its merge with (OTTR-1688): the rode-marked entries
- * the log still holds, deduped by blocker id (the carrying run and the run before it hold
- * the same id). Pure. */
+/** The small findings a card rode to its merge with (OTTR-1688): entries are matched by
+ * the rode provenance field, never by the statusReason text (an operator's Merge-anyway
+ * reason can equal the ride marker — OTTR-1688 send-back 2). Deduped by blocker id with
+ * the later run's copy winning, so a stillOpen re-quote's fresh quote reaches the
+ * follow-up card. Pure. */
 export function smallRodeWorkBlockers(
 	log: readonly WorkCheckRun[],
 ): WorkCheckBlocker[] {
-	const out: WorkCheckBlocker[] = [];
-	const seen = new Set<number>();
+	const byId = new Map<number, WorkCheckBlocker>();
+	const anonymous: WorkCheckBlocker[] = [];
 	for (const run of log)
 		for (const b of run.blockers) {
-			if (
-				b.status !== "overridden" ||
-				b.statusReason !== WORK_CHECK_SMALL_RODE_REASON
-			)
-				continue;
-			if (b.id === undefined) out.push(b);
-			else if (!seen.has(b.id)) {
-				seen.add(b.id);
-				out.push(b);
-			}
+			if (b.rode !== true) continue;
+			if (b.id === undefined) anonymous.push(b);
+			else byId.set(b.id, b);
 		}
-	return out;
+	return [...byId.values(), ...anonymous];
 }
 
 /** OTTR-1688: re-stamps the rode small findings with the follow-up card that now holds
- * them, so a second settle and a restart file no second card. Exact rode-reason entries
- * only. Copies only. Pure. */
+ * them, so a second settle and a restart file no second card. Matches the rode
+ * provenance field and clears it, so the moved entries can never be collected again.
+ * Copies only. Pure. */
 export function markSmallFindingsMoved(
 	log: readonly WorkCheckRun[],
 	childId: string,
 ): WorkCheckRun[] {
 	const moved = `Moved to follow-up card #${childId} (small findings)`;
-	const isRode = (b: WorkCheckBlocker): boolean =>
-		b.status === "overridden" &&
-		b.statusReason === WORK_CHECK_SMALL_RODE_REASON;
+	const isRode = (b: WorkCheckBlocker): boolean => b.rode === true;
 	return log.map((run) =>
 		run.blockers.some(isRode)
 			? {
 					...run,
 					blockers: run.blockers.map((b) =>
-						isRode(b) ? { ...b, statusReason: moved } : b,
+						isRode(b) ? { ...b, statusReason: moved, rode: undefined } : b,
 					),
 				}
 			: run,

@@ -634,7 +634,6 @@ async function targetSha(
 	).catch(() => null);
 	return r && r.code === 0 ? r.stdout.trim() || null : null;
 }
-
 // The server's own checkout; in the stable deployment this is the live clone.
 const SELF_ROOT = resolve(import.meta.dir, "..");
 
@@ -1346,6 +1345,7 @@ const supervisor = createSupervisor(
 		quarantineUntracked,
 		targetCommits,
 		targetSha,
+		targetContains,
 		fetchOriginBranch,
 		fetchPrHead,
 		deleteRemoteBranch,

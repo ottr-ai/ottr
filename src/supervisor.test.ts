@@ -134,6 +134,9 @@ interface FakeOps extends SupervisorOps {
 		| null;
 	// prPass: ref -> sha; missing refs read null (git failure / absent ref)
 	targetShas: Record<string, string | null>;
+	// OTTR-1688: the reclassify done proof's containment read; null keeps false
+	// (no proof, so the done write files no follow-up card).
+	containsNow: boolean | null;
 	// prPass: fetchOriginBranch returns this error text instead of null when set
 	fetchErr: string | null;
 	// dependabotPass: fetchPrHead returns this error text instead of null when set
@@ -233,6 +236,7 @@ function fakeOps(p: Partial<FakeOps> = {}): FakeOps {
 		apiCalls: [],
 		apiResult: null,
 		targetShas: {},
+		containsNow: null,
 		fetchErr: null,
 		prFetchErr: null,
 		unsaved: null,
@@ -315,6 +319,7 @@ function fakeOps(p: Partial<FakeOps> = {}): FakeOps {
 			ops.targetShas[ref] ??
 			// OTTR-760: a successful dependabot fetch leaves the PR head ref readable.
 			(ref.startsWith("refs/ottr/pr/") ? DEP_PR_SHA : null),
+		targetContains: async () => ops.containsNow ?? false,
 		fetchOriginBranch: async (_mainPath, branch) => {
 			ops.calls.fetches.push(branch);
 			return ops.fetchErr;
@@ -836,7 +841,13 @@ describe("stale needs_you re-classification", () => {
 			needsReason: READY_STUCK,
 			outcome: "ready",
 		});
-		const ops = fakeOps({ cleanNow: false, integratedNow: true });
+		const ops = fakeOps({
+			cleanNow: false,
+			integratedNow: true,
+			// The merge proof: the card's branch tip sits past its base, on the target.
+			targetShas: { "refs/heads/ottr/w": "ccccdddd" },
+			containsNow: true,
+		});
 		// The tracked changes that kept the card parked live in the worktree: the
 		// done card must keep naming them.
 		mkdirSync(join(root, "re-done", ".wt"), { recursive: true });
@@ -870,6 +881,45 @@ describe("stale needs_you re-classification", () => {
 		expect(kids[0]!.stage).toBe("backlog");
 		expect(kids[0]!.promptAuthor).toBe("board");
 		expect(kids[0]!.prompt).toContain("the helper repeats work");
+		await store.close();
+	});
+
+	// OTTR-1688 send-back 2: a no-commit work card (branch tip at its base) proves
+	// no merge, so the reclassify done write files no follow-up card.
+	test("a reclassify done write on a no-commit card files no follow-up card", async () => {
+		const { store, t } = await staleCard("re-done-no-commit", {
+			needsReason: READY_STUCK,
+			outcome: "ready",
+		});
+		await store.updateTask(t.id, {
+			workCheckHead: "sha2",
+			workCheckLog: rodeLog([
+				{ id: 1, finding: "the helper repeats work", quote: "const x = 1;" },
+			]),
+		});
+		const ops = fakeOps({
+			cleanNow: false,
+			integratedNow: true,
+			// The branch tip still sits at the base: no commit ever left it.
+			targetShas: { "refs/heads/ottr/w": "aaaabbbb" },
+			containsNow: true,
+		});
+		await tickProj(store, ops);
+		const after = (await store.getTask(t.id))!;
+		expect(after.stage).toBe("done");
+		expect(after.state).toBe("idle");
+		// The done write landed, but no merge proof — no follow-up card, and the
+		// rode markers stay.
+		expect(
+			(await store.listTasks()).filter((x) => x.followUpOf === t.id),
+		).toHaveLength(0);
+		expect(
+			after.workCheckLog[0]!.blockers.every(
+				(b) =>
+					b.status === "overridden" &&
+					b.statusReason === WORK_CHECK_SMALL_RODE_REASON,
+			),
+		).toBe(true);
 		await store.close();
 	});
 
@@ -4781,7 +4831,8 @@ const MERGED_OTHER_MAIN = {
 /** Merging card with an open PR whose head is CI-watched. */
 /** OTTR-1688: the workCheckLog literal a card holds after a small-only second check
  * recorded its pass: the small findings sit rode-marked in the log, so the done paths
- * collect them through smallRodeWorkBlockers and file one follow-up card. */
+ * collect them through smallRodeWorkBlockers — by the rode provenance field (OTTR-1688
+ * send-back 2), never by the marker text — and file one follow-up card. */
 function rodeLog(
 	blockers: { id: number; finding: string; quote: string }[],
 ): Task["workCheckLog"] {
@@ -4796,6 +4847,7 @@ function rodeLog(
 				consequence: "small" as const,
 				status: "overridden" as const,
 				statusReason: WORK_CHECK_SMALL_RODE_REASON,
+				rode: true as const,
 			})),
 			notes: [],
 			durationMs: 1000,

@@ -246,6 +246,71 @@ describe("mergeAnywayPatch", () => {
 });
 
 describe("small rode helpers (OTTR-1688)", () => {
+	test("overrideWorkBlockers gives open small entries the rode provenance; serious and fixed entries stay plain", () => {
+		const log: WorkCheckRun[] = [
+			{
+				at: 1,
+				model: null,
+				outcome: "blockers",
+				blockers: [
+					{ id: 1, finding: "small", quote: "q1", consequence: "small" },
+					{ id: 2, finding: "serious", quote: "q2", consequence: "security" },
+					{
+						id: 3,
+						finding: "fixed small",
+						quote: "q3",
+						consequence: "small",
+						status: "fixed",
+						statusReason: "the fix holds",
+					},
+					{ id: 4, finding: "unknown", quote: "q4" },
+				],
+				notes: [],
+				durationMs: 1,
+			},
+		];
+		const patched = overrideWorkBlockers(log, "operator accepted");
+		// Merge anyway on a mixed verdict: an open small rides to the follow-up card.
+		expect(patched[0]?.blockers[0]).toEqual({
+			id: 1,
+			finding: "small",
+			quote: "q1",
+			consequence: "small",
+			status: "overridden",
+			statusReason: "operator accepted",
+			rode: true,
+		});
+		// A serious open entry stays a plain override: a Merge-anyway reason on it
+		// never marks it as riding.
+		expect(patched[0]?.blockers[1]).toEqual({
+			id: 2,
+			finding: "serious",
+			quote: "q2",
+			consequence: "security",
+			status: "overridden",
+			statusReason: "operator accepted",
+		});
+		expect(patched[0]?.blockers[1]?.rode).toBeUndefined();
+		// A resolved entry keeps its status and gains nothing.
+		expect(patched[0]?.blockers[2]).toEqual({
+			id: 3,
+			finding: "fixed small",
+			quote: "q3",
+			consequence: "small",
+			status: "fixed",
+			statusReason: "the fix holds",
+		});
+		// A missing consequence counts as serious, not small: plain override.
+		expect(patched[0]?.blockers[3]).toEqual({
+			id: 4,
+			finding: "unknown",
+			quote: "q4",
+			status: "overridden",
+			statusReason: "operator accepted",
+		});
+		expect(patched[0]?.blockers[3]?.rode).toBeUndefined();
+	});
+
 	test("markSmallRodeWorkBlockers stamps the final run's small entries and the previous blocking run's open small entries", () => {
 		const log: WorkCheckRun[] = [
 			{
@@ -301,6 +366,7 @@ describe("small rode helpers (OTTR-1688)", () => {
 			consequence: "small",
 			status: "overridden",
 			statusReason: WORK_CHECK_SMALL_RODE_REASON,
+			rode: true,
 		});
 		expect(patched[1]?.blockers[1]?.statusReason).toBe("human review");
 		// The blocking run before the pass: open small rides, serious and fixed stay.
@@ -311,6 +377,7 @@ describe("small rode helpers (OTTR-1688)", () => {
 			consequence: "small",
 			status: "overridden",
 			statusReason: WORK_CHECK_SMALL_RODE_REASON,
+			rode: true,
 		});
 		expect(patched[0]?.blockers[1]?.status).toBeUndefined();
 		expect(patched[0]?.blockers[2]).toEqual({
@@ -354,16 +421,18 @@ describe("small rode helpers (OTTR-1688)", () => {
 			consequence: "small",
 			status: "overridden",
 			statusReason: WORK_CHECK_SMALL_RODE_REASON,
+			rode: true,
 		});
 	});
 
-	test("smallRodeWorkBlockers dedupes by id and ignores moved markers and other override reasons", () => {
+	test("smallRodeWorkBlockers collects by the rode provenance, dedupes by id with the later run's copy winning", () => {
 		const rode = (over: Partial<WorkCheckBlocker>): WorkCheckBlocker => ({
 			finding: "rode",
 			quote: "q",
 			consequence: "small",
 			status: "overridden",
 			statusReason: WORK_CHECK_SMALL_RODE_REASON,
+			rode: true,
 			...over,
 		});
 		const log: WorkCheckRun[] = [
@@ -373,11 +442,27 @@ describe("small rode helpers (OTTR-1688)", () => {
 				outcome: "blockers",
 				blockers: [
 					rode({ id: 1, finding: "rode one", quote: "q1" }),
-					rode({ id: 2, statusReason: "operator merge anyway" }),
-					rode({
+					// An operator's Merge-anyway reason can equal the ride marker (OTTR-1688
+					// send-back 2): without the rode flag the entry never collects, even
+					// with a serious consequence.
+					{
+						id: 2,
+						finding: "operator merge anyway",
+						quote: "q2",
+						consequence: "security",
+						status: "overridden",
+						statusReason: WORK_CHECK_SMALL_RODE_REASON,
+					},
+					// A moved entry: markSmallFindingsMoved cleared the rode flag, so the
+					// collector ignores it even though the moved reason is still there.
+					{
 						id: 3,
+						finding: "rode",
+						quote: "q",
+						consequence: "small",
+						status: "overridden",
 						statusReason: "Moved to follow-up card #OTTR-9 (small findings)",
-					}),
+					},
 					rode({ finding: "no id rode", quote: "q4" }),
 				],
 				notes: [],
@@ -388,24 +473,26 @@ describe("small rode helpers (OTTR-1688)", () => {
 				model: null,
 				outcome: "pass",
 				blockers: [
-					rode({ id: 1, finding: "rode one carried", quote: "q1" }),
+					// A carried stillOpen ref's fresh quote lives in the LATER run: the
+					// newest copy of an id wins, so the fresh quote reaches the card.
+					rode({ id: 1, finding: "rode one carried", quote: "q1 fresh" }),
 					rode({ id: 9, finding: "second run rode", quote: "q9" }),
 				],
 				notes: [],
 				durationMs: 1,
 			},
 		];
-		// The carrying run and the run before it hold the same id: once. Other override
-		// reasons and moved markers never count as rode.
-		expect(smallRodeWorkBlockers(log).map((b) => [b.id, b.finding])).toEqual([
-			[1, "rode one"],
-			[undefined, "no id rode"],
-			[9, "second run rode"],
+		expect(
+			smallRodeWorkBlockers(log).map((b) => [b.id, b.finding, b.quote]),
+		).toEqual([
+			[1, "rode one carried", "q1 fresh"],
+			[9, "second run rode", "q9"],
+			[undefined, "no id rode", "q4"],
 		]);
 		expect(smallRodeWorkBlockers([])).toEqual([]);
 	});
 
-	test("markSmallFindingsMoved re-stamps exact rode entries only", () => {
+	test("markSmallFindingsMoved re-stamps rode entries by provenance, clears the flag, and a second pass collects nothing", () => {
 		const log: WorkCheckRun[] = [
 			{
 				at: 1,
@@ -419,6 +506,7 @@ describe("small rode helpers (OTTR-1688)", () => {
 						consequence: "small",
 						status: "overridden",
 						statusReason: WORK_CHECK_SMALL_RODE_REASON,
+						rode: true,
 					},
 					{
 						id: 2,
@@ -456,6 +544,8 @@ describe("small rode helpers (OTTR-1688)", () => {
 			},
 		];
 		const patched = markSmallFindingsMoved(log, "OTTR-42");
+		// The rode entry re-stamps with the exact moved text and loses the flag, so the
+		// moved entries can never be collected again.
 		expect(patched[0]?.blockers[0]).toEqual({
 			id: 1,
 			finding: "rode one",
@@ -463,6 +553,7 @@ describe("small rode helpers (OTTR-1688)", () => {
 			consequence: "small",
 			status: "overridden",
 			statusReason: "Moved to follow-up card #OTTR-42 (small findings)",
+			rode: undefined,
 		});
 		expect(patched[0]?.blockers[1]?.statusReason).toBe("operator merge anyway");
 		expect(patched[0]?.blockers[2]?.statusReason).toBe(
@@ -471,6 +562,8 @@ describe("small rode helpers (OTTR-1688)", () => {
 		expect(patched[0]?.blockers[3]?.status).toBeUndefined();
 		// A run without rode entries keeps its reference: copies only.
 		expect(patched[1]).toBe(log[1]);
+		// A second merge files nothing: the moved entries carry no rode provenance.
+		expect(smallRodeWorkBlockers(patched)).toEqual([]);
 	});
 });
 
@@ -3732,6 +3825,140 @@ describe("work check helpers", () => {
 			expect(carried).toEqual([]);
 		});
 
+		test("an explicit-small re-quote of an unknown-consequence finding claims nothing (OTTR-1688 send-back 2)", () => {
+			const open: WorkCheckBlocker[] = [mk("unknown", "shared quote", 5)];
+			const { carried, raised, kept } = verdictOpenBlockers(
+				open,
+				{ fixed: [], stillOpen: [] },
+				{
+					blockers: [
+						{ ...mk("small take", "shared quote"), consequence: "small" },
+					],
+				},
+				priorLog,
+			);
+			// A missing consequence counts as serious: an explicit "small" never claims
+			// it, so the small entry gets a fresh id and the earlier blocker stays open.
+			expect(raised).toEqual([
+				{
+					finding: "small take",
+					quote: "shared quote",
+					consequence: "small",
+					id: 6,
+				},
+			]);
+			expect(kept).toEqual([
+				{ id: 5, finding: "unknown", quote: "shared quote" },
+			]);
+			expect(carried).toEqual([]);
+		});
+
+		test("an explicit-small re-quote leaves a security earlier to its stillOpen reference (OTTR-1688 send-back 2)", () => {
+			const open: WorkCheckBlocker[] = [
+				{ ...mk("serious", "shared quote", 5), consequence: "security" },
+			];
+			const { carried, raised, kept } = verdictOpenBlockers(
+				open,
+				{
+					fixed: [],
+					stillOpen: [{ id: 5, quote: "fresh evidence", reason: "still" }],
+				},
+				{
+					blockers: [
+						{ ...mk("small take", "shared quote"), consequence: "small" },
+					],
+				},
+				priorLog,
+			);
+			// The small entry cannot claim the security finding; its stillOpen reference
+			// carries it beside the small entry, and nothing stays kept.
+			expect(carried).toEqual([
+				{
+					id: 5,
+					finding: "serious",
+					quote: "fresh evidence",
+					consequence: "security",
+					freshText: "fresh evidence\nstill",
+				},
+			]);
+			expect(raised).toEqual([
+				{
+					finding: "small take",
+					quote: "shared quote",
+					consequence: "small",
+					id: 6,
+				},
+			]);
+			expect(kept).toEqual([]);
+		});
+
+		test("small and consequence-less re-quotes still claim their matching earliers (OTTR-1688 send-back 2)", () => {
+			const open: WorkCheckBlocker[] = [
+				{ ...mk("small one", "quote a", 5), consequence: "small" },
+				mk("unknown one", "quote b", 6),
+			];
+			const { raised, kept } = verdictOpenBlockers(
+				open,
+				{ fixed: [], stillOpen: [] },
+				{
+					blockers: [
+						{ ...mk("small again", "quote a"), consequence: "small" },
+						mk("unknown again", "quote b"),
+					],
+				},
+				priorLog,
+			);
+			// small claims small; a missing raised consequence claims an unknown one.
+			expect(raised.map((b) => [b.finding, b.id])).toEqual([
+				["small again", 5],
+				["unknown again", 6],
+			]);
+			expect(kept).toEqual([]);
+		});
+
+		test("one repeated quote cannot account for two same-quote findings: the second stays kept (OTTR-1688 send-back 2)", () => {
+			const open = [
+				mk("first twin", "twin quote", 3),
+				mk("second twin", "twin quote", 7),
+			];
+			const twinLog: WorkCheckRun[] = [
+				{
+					at: 1,
+					model: null,
+					outcome: "blockers",
+					blockers: open,
+					notes: [],
+					durationMs: 1,
+				},
+			];
+			const split = {
+				blockers: [{ finding: "one entry", quote: "twin quote" }],
+			};
+			const { raised, kept } = verdictOpenBlockers(
+				open,
+				{ fixed: [], stillOpen: [] },
+				split,
+				twinLog,
+			);
+			// One re-quote claims the first earlier id only.
+			expect(raised).toEqual([
+				{ finding: "one entry", quote: "twin quote", id: 3 },
+			]);
+			// The second same-quote blocker is unaccounted: it lands in kept, and the
+			// account check names it.
+			expect(kept).toEqual([
+				{ id: 7, finding: "second twin", quote: "twin quote" },
+			]);
+			expect(
+				workCheckAccountingError(
+					{ blockers: split.blockers, notes: [], fixed: [], stillOpen: [] },
+					open,
+					split.blockers,
+					twinLog,
+				),
+			).toBe("the work check did not account for earlier blocker 7");
+		});
+
 		test("a compatible re-quote still claims the earlier blocker's id", () => {
 			const open: WorkCheckBlocker[] = [
 				{ ...mk("again", "same quote", 5), consequence: "regression" },
@@ -3810,6 +4037,19 @@ describe("work check helpers", () => {
 			{ id: 3, reason: "the code now rejects it" },
 			{ id: 7, reason: "the regression test covers it" },
 		];
+		// OTTR-1688 send-back 2: the account check derives the open set, so it takes the
+		// prior log for the id high-water mark (ids 3 and 7 are taken; fresh ids start
+		// at 8).
+		const priorLog: WorkCheckRun[] = [
+			{
+				at: 1,
+				model: null,
+				outcome: "blockers",
+				blockers: [{ id: 7, finding: "second", quote: "second quote" }],
+				notes: [],
+				durationMs: 1,
+			},
+		];
 
 		test("accepts complete fixes, with no account needed when no blockers precede the check", () => {
 			expect(
@@ -3817,6 +4057,7 @@ describe("work check helpers", () => {
 					{ blockers: [], notes: [], fixed, stillOpen: [] },
 					open,
 					[],
+					priorLog,
 				),
 			).toBeNull();
 			expect(
@@ -3824,6 +4065,7 @@ describe("work check helpers", () => {
 					{ blockers: [], notes: [], fixed: [], stillOpen: [] },
 					[],
 					[],
+					priorLog,
 				),
 			).toBeNull();
 			expect(
@@ -3836,6 +4078,7 @@ describe("work check helpers", () => {
 					},
 					open.slice(0, 1),
 					[],
+					priorLog,
 				),
 			).toBeNull();
 		});
@@ -3856,6 +4099,7 @@ describe("work check helpers", () => {
 					{ blockers: [], notes: [], fixed: [...account], stillOpen: [] },
 					open,
 					[],
+					priorLog,
 				),
 			).not.toBeNull();
 		});
@@ -3874,7 +4118,9 @@ describe("work check helpers", () => {
 					JSON.stringify({ blockers: [], fixed: [fixed[0], bad], notes: [] }),
 				);
 				expect(parsed).not.toBeNull();
-				expect(workCheckAccountingError(parsed!, open, [])).not.toBeNull();
+				expect(
+					workCheckAccountingError(parsed!, open, [], priorLog),
+				).not.toBeNull();
 			},
 		);
 
@@ -3896,7 +4142,9 @@ describe("work check helpers", () => {
 					sources[1],
 					sources[2],
 				);
-				expect(workCheckAccountingError(parsed, open, blockers)).toBeNull();
+				expect(
+					workCheckAccountingError(parsed, open, blockers, priorLog),
+				).toBeNull();
 			}
 		});
 		// OTTR-1688: a small re-quote of a serious finding's quote accounts for nothing.
@@ -3916,7 +4164,12 @@ describe("work check helpers", () => {
 				}),
 			)!;
 			expect(
-				workCheckAccountingError(parsed, seriousOpen, parsed.blockers),
+				workCheckAccountingError(
+					parsed,
+					seriousOpen,
+					parsed.blockers,
+					priorLog,
+				),
 			).toBe("the work check did not account for earlier blocker 3");
 			const agree = parseWorkCheck(
 				JSON.stringify({
@@ -3931,8 +4184,26 @@ describe("work check helpers", () => {
 				}),
 			)!;
 			expect(
-				workCheckAccountingError(agree, seriousOpen, agree.blockers),
+				workCheckAccountingError(agree, seriousOpen, agree.blockers, priorLog),
 			).toBeNull();
+		});
+
+		test("one repeated quote cannot account for two same-quote findings (OTTR-1688 send-back 2)", () => {
+			const twins = [
+				{ id: 3, finding: "first twin", quote: "twin quote" },
+				{ id: 7, finding: "second twin", quote: "twin quote" },
+			];
+			const parsed = parseWorkCheck(
+				JSON.stringify({
+					blockers: [{ finding: "one entry", quote: "twin quote" }],
+					fixed: [],
+				}),
+			)!;
+			// One compatible entry claims only the first earlier id; the second
+			// same-quote finding stays open, so the account is incomplete.
+			expect(
+				workCheckAccountingError(parsed, twins, parsed.blockers, priorLog),
+			).toBe("the work check did not account for earlier blocker 7");
 		});
 
 		test("accepts a still-open reference with a fresh quote and a reason, and keeps the blocker open", () => {
@@ -3960,7 +4231,7 @@ describe("work check helpers", () => {
 			]);
 			// Blocker 2 is neither fixed nor re-quoted: the check passes, and the
 			// blocker stays open (applyWorkCheckVerdict stamps only fixed ids).
-			expect(workCheckAccountingError(parsed, open, [])).toBeNull();
+			expect(workCheckAccountingError(parsed, open, [], priorLog)).toBeNull();
 			expect(parsed.fixed.map((f) => f.id)).toEqual([3]);
 		});
 
@@ -3974,7 +4245,7 @@ describe("work check helpers", () => {
 					],
 				}),
 			)!;
-			expect(workCheckAccountingError(parsed, open, [])).toBe(
+			expect(workCheckAccountingError(parsed, open, [], priorLog)).toBe(
 				"the work check did not account for earlier blocker 7",
 			);
 		});
@@ -3991,7 +4262,9 @@ describe("work check helpers", () => {
 				JSON.stringify({ blockers: [], fixed: [fixed[0]], stillOpen: [bad] }),
 			)!;
 			expect(parsed.stillOpen).toHaveLength(1);
-			expect(workCheckAccountingError(parsed, open, [])).not.toBeNull();
+			expect(
+				workCheckAccountingError(parsed, open, [], priorLog),
+			).not.toBeNull();
 		});
 
 		test.each([
@@ -4009,7 +4282,9 @@ describe("work check helpers", () => {
 				);
 				expect(parsed).not.toBeNull();
 				expect(parsed!.stillOpen).toHaveLength(0); // skipped, like a malformed fix
-				expect(workCheckAccountingError(parsed!, open, [])).not.toBeNull();
+				expect(
+					workCheckAccountingError(parsed!, open, [], priorLog),
+				).not.toBeNull();
 			},
 		);
 
@@ -4029,7 +4304,9 @@ describe("work check helpers", () => {
 					}),
 				)!;
 				const { blockers } = demoteUnquoted(parsed, source, "", "");
-				expect(workCheckAccountingError(parsed, open, blockers)).not.toBeNull();
+				expect(
+					workCheckAccountingError(parsed, open, blockers, priorLog),
+				).not.toBeNull();
 			},
 		);
 
@@ -4063,7 +4340,9 @@ describe("work check helpers", () => {
 								),
 							}),
 						)!;
-						expect(workCheckAccountingError(parsed, earlier, []) === null).toBe(
+						expect(
+							workCheckAccountingError(parsed, earlier, [], priorLog) === null,
+						).toBe(
 							accounts.every(
 								(account) => account.include && account.reason.trim() !== "",
 							),
@@ -4102,7 +4381,7 @@ describe("work check helpers", () => {
 							}),
 						)!;
 						expect(
-							workCheckAccountingError(parsed, earlier, []),
+							workCheckAccountingError(parsed, earlier, [], priorLog),
 						).not.toBeNull();
 					},
 				),
@@ -4151,8 +4430,12 @@ describe("work check helpers", () => {
 									: m.mode === "requote",
 						);
 						expect(
-							workCheckAccountingError(parsed, earlier, parsed.blockers) ===
-								null,
+							workCheckAccountingError(
+								parsed,
+								earlier,
+								parsed.blockers,
+								priorLog,
+							) === null,
 						).toBe(accounted);
 					},
 				),
@@ -4274,6 +4557,16 @@ describe("work check helpers", () => {
 			finding: `finding ${id}`,
 			quote: `quote ${id}`,
 		}));
+		const priorLog: WorkCheckRun[] = [
+			{
+				at: 1,
+				model: null,
+				outcome: "blockers",
+				blockers: [{ id: 11, finding: "finding 11", quote: "quote 11" }],
+				notes: [],
+				durationMs: 1,
+			},
+		];
 		const requoted = [{ finding: "again", quote: "quote 7" }];
 		const verdict: WorkCheckVerdict = {
 			blockers: requoted,
@@ -4290,7 +4583,9 @@ describe("work check helpers", () => {
 		};
 
 		test("drops invalid entries and keeps every unaccounted blocker open with its stored quote", () => {
-			expect(workCheckAccountingError(verdict, open, requoted)).not.toBeNull();
+			expect(
+				workCheckAccountingError(verdict, open, requoted, priorLog),
+			).not.toBeNull();
 			const { verdict: out, kept } = keepUnaccountedOpen(
 				verdict,
 				open,
@@ -4307,7 +4602,9 @@ describe("work check helpers", () => {
 					{ id: 11, quote: "quote 11", reason: WORK_CHECK_KEPT_OPEN_REASON },
 				],
 			});
-			expect(workCheckAccountingError(out, open, requoted)).toBeNull();
+			expect(
+				workCheckAccountingError(out, open, requoted, priorLog),
+			).toBeNull();
 		});
 
 		test("a small re-quote of a serious blocker's quote keeps it open; a compatible re-quote accounts", () => {
@@ -4414,7 +4711,9 @@ describe("work check helpers", () => {
 							earlier,
 							blockers,
 						);
-						expect(workCheckAccountingError(out, earlier, blockers)).toBeNull();
+						expect(
+							workCheckAccountingError(out, earlier, blockers, priorLog),
+						).toBeNull();
 						const validFix = new Set(
 							fixed
 								.filter(

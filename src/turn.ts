@@ -1624,13 +1624,19 @@ export async function appendLog(
  * (docs/specs/work-check.md). Collects the rode-marked entries, files the child
  * (board-authored, followUpOf), and re-stamps the markers with the child id in the same
  * transaction as the caller's done write — a second settle and a restart file no second
- * card. No-op outside a done card and when nothing rode. */
+ * card. No-op outside a done card, when nothing rode, and without a merge proof: `proof`
+ * is the merged branch tip the caller established with its own git evidence (the tip
+ * sits on the target, past the base), or null — a done write that proves no merge files
+ * nothing, so a dispose, an answered close, or a no-commit reclassify can never file a
+ * merge follow-up. */
 export async function fileSmallFindingsFollowUp(
 	store: ProjectStore,
 	id: string,
+	proof: string | null,
 	log: (line: string) => void | Promise<void> = (line) =>
 		appendLog(store, id, line),
 ): Promise<void> {
+	if (proof === null) return;
 	await store.transaction(async () => {
 		const current = await store.getTask(id);
 		if (
@@ -2439,6 +2445,11 @@ type TurnSettle = {
 	now: number;
 	// settle writes
 	unsaved: string | null;
+	/** OTTR-1688: the card branch's tip, read with the settle's other git facts
+	 * (measureSettleGit) — the merge proof the done-time follow-up filing needs. Null
+	 * when this settle merges nothing provable (a special run, an unreadable ref, a
+	 * superseded close), and the filing then files nothing. */
+	branchTip: string | null;
 	report: string | null | undefined;
 	steps: "yes" | "no" | undefined;
 	commits: number | null | undefined;
@@ -3457,6 +3468,7 @@ export function createTurnLoop(
 			await fileSmallFindingsFollowUp(
 				store,
 				t.id,
+				branchTip,
 				async (line) => await appendLog(store, t.id, line),
 			);
 			return true;
@@ -7694,7 +7706,7 @@ export function createTurnLoop(
 				commits,
 				mergeHead,
 			});
-			await fileSmallFindingsFollowUp(store, id, log);
+			await fileSmallFindingsFollowUp(store, id, head, log);
 		});
 		return true;
 	}
@@ -9409,6 +9421,7 @@ export function createTurnLoop(
 			steered: false,
 			now: 0,
 			unsaved: null,
+			branchTip: null,
 			report: undefined,
 			steps: undefined,
 			commits: undefined,
@@ -9499,7 +9512,7 @@ export function createTurnLoop(
 				!st.idn.releaseCard &&
 				st.result.outcome?.status !== "superseded"
 			)
-				await fileSmallFindingsFollowUp(st.store, st.id, st.log);
+				await fileSmallFindingsFollowUp(st.store, st.id, st.branchTip, st.log);
 			// OTTR-1387: after the card write (a plain queue clears the count), the marker
 			// end stamps its gate-slot hold, another end clears a spent one.
 			await stampGateSlotHold(st, planned);
@@ -14521,6 +14534,15 @@ Do not push: the server pushes with its stored credentials.`;
 				: st.unsaved
 					? await ops.statusFiles(st.loc.wt)
 					: undefined;
+		// OTTR-1688: the card branch's tip — the merge proof the done-time follow-up
+		// filing needs. A special run holds no card branch; the null fails closed and
+		// the filing files nothing.
+		st.branchTip =
+			landed && st.kind === "merge" && !st.idn.releaseCard && !st.loc.special
+				? await ops
+						.targetSha(st.e.path, `refs/heads/${st.loc.branch}`)
+						.catch(() => null)
+				: null;
 	}
 
 	/** True when a card descends from a fork-research card: the parent existing implies the
@@ -16401,6 +16423,7 @@ Do not push: the server pushes with its stored credentials.`;
 					verdictNow,
 					open,
 					split.blockers,
+					priorLog,
 				);
 				if (accountingError === null) {
 					await applyWorkCheckVerdict(
@@ -16706,6 +16729,9 @@ Do not push: the server pushes with its stored credentials.`;
 				id: b.id ?? i + 1,
 				finding: b.finding,
 				quote: b.quote,
+				// The stored consequence rides verbatim (OTTR-1688): the re-check prompt
+				// renders the real value, never "unknown".
+				...(b.consequence !== undefined ? { consequence: b.consequence } : {}),
 			})),
 			replies,
 		});
@@ -18031,6 +18057,23 @@ Do not push: the server pushes with its stored credentials.`;
 		const mergeHead = await ops
 			.targetSha(e.path, plan.target)
 			.catch(() => null);
+		// OTTR-1688: prove the merge before the transaction — the kept card's branch
+		// tip counts only when it is past the base and the target contains it. A
+		// dispose without a merge proves null and files no follow-up.
+		const keptTip =
+			task.branch !== null
+				? await ops
+						.targetSha(e.path, `refs/heads/${task.branch}`)
+						.catch(() => null)
+				: null;
+		const mergedTip =
+			keptTip !== null &&
+			keptTip !== task.base &&
+			(await ops
+				.targetContains(e.path, keptTip, plan.target)
+				.catch(() => false))
+				? keptTip
+				: null;
 		return await store.transaction<FinishKeptOutcome>(async () => {
 			const current = await store.getTask(id);
 			if (
@@ -18057,6 +18100,7 @@ Do not push: the server pushes with its stored credentials.`;
 			await fileSmallFindingsFollowUp(
 				store,
 				id,
+				mergedTip,
 				async (line) => await appendLog(store, id, line),
 			);
 			return { ok: true };

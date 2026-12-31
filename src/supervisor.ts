@@ -163,6 +163,14 @@ export interface SupervisorOps {
 	quarantineUntracked: typeof quarantineUntracked;
 	/** OTTR-552 prPass: reads a ref in the main checkout; null on git failure. */
 	targetSha(mainPath: string, ref: string): Promise<string | null>;
+	/** OTTR-1688: the reclassify done proof's containment read (merge-base
+	 * --is-ancestor). Absent op reads false — no proof, so the done write files no
+	 * follow-up — and the existing fakes stay valid. */
+	targetContains?(
+		mainPath: string,
+		sha: string,
+		target: string,
+	): Promise<boolean>;
 	/** OTTR-552 prPass: fetches a branch from the pinned origin (git() adds the host auth). */
 	fetchOriginBranch: typeof fetchOriginBranch;
 	/** OTTR-755 dependabotPass: fetches one PR head ref into the main checkout (git() adds the host auth). */
@@ -1461,6 +1469,25 @@ export function createSupervisor(
 			// The integration head, as the turn settle stamps it: release attribution and
 			// the production check's deploy anchor (OTTR-1367) read it.
 			const mergeHead = await ops.targetSha(e.path, target).catch(() => null);
+			// OTTR-1688: prove the merge before the transaction — the card's branch tip
+			// counts only when it is past the base and the target contains it. A
+			// no-commit reclassify (tip at base) proves null and files no follow-up.
+			// reclassifyCandidate already guarded branch and base non-null.
+			const reclassTip =
+				t.branch !== null && t.base !== null
+					? await ops
+							.targetSha(e.path, `refs/heads/${t.branch}`)
+							.catch(() => null)
+					: null;
+			const mergedTip =
+				reclassTip !== null &&
+				reclassTip !== t.base &&
+				((await ops
+					.targetContains?.(e.path, reclassTip, target)
+					.catch(() => false)) ??
+					false)
+					? reclassTip
+					: null;
 			// The tracked changes that kept this card parked stay in the worktree (only
 			// untracked scratch was quarantined above): capture them for the done drawer
 			// before cleanupPass can remove the tree, like the turn settle does.
@@ -1495,6 +1522,7 @@ export function createSupervisor(
 				await fileSmallFindingsFollowUp(
 					e.store,
 					t.id,
+					mergedTip,
 					async (line) => await ops.appendLog(e.store, t.id, line),
 				);
 				return true;
@@ -3426,11 +3454,12 @@ export function createSupervisor(
 			});
 			// OTTR-1688: the rode-marked small findings ride into one follow-up card on
 			// the done write; a superseded close (mergeCommit null) merged nothing and
-			// files nothing.
+			// files nothing. The PR's merge commit is the proof.
 			if (mergeCommit !== null)
 				await fileSmallFindingsFollowUp(
 					e.store,
 					t.id,
+					mergeCommit,
 					async (line) => await ops.appendLog(e.store, t.id, line),
 				);
 			// The filing bumps the card's revision (the marker re-stamp); the caller's

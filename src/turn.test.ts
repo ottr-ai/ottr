@@ -614,7 +614,8 @@ async function freshStore(): Promise<ProjectStore> {
 }
 /** OTTR-1688: the workCheckLog literal a card holds after a small-only second check
  * recorded its pass: the small findings sit rode-marked in the log, so nothing reads
- * open and the done paths collect them through smallRodeWorkBlockers. */
+ * open and the done paths collect them through smallRodeWorkBlockers — by the rode
+ * provenance field (OTTR-1688 send-back 2), never by the marker text. */
 function rodeLog(
 	blockers: { id: number; finding: string; quote: string }[],
 ): Task["workCheckLog"] {
@@ -629,6 +630,7 @@ function rodeLog(
 				consequence: "small" as const,
 				status: "overridden" as const,
 				statusReason: WORK_CHECK_SMALL_RODE_REASON,
+				rode: true as const,
 			})),
 			notes: [],
 			durationMs: 1000,
@@ -8004,6 +8006,9 @@ describe("turn release delta reviews", () => {
 		});
 		await store.startTurn(task.id, "merge", "merge prompt", 4242);
 
+		await loop.recoverRestarted();
+		// OTTR-1688 send-back 2: a second boot pass on the already-done card runs the
+		// sweep again and files nothing — the follow-up stays one card.
 		await loop.recoverRestarted();
 
 		const after = (await store.getTask(task.id))!;
@@ -18059,9 +18064,15 @@ describe("arch-review survivor kills", () => {
 	});
 
 	// OTTR-1688: the kept-worktree finish is one of the done writes, so it files the
-	// same single follow-up card for the card's rode findings.
+	// same single follow-up card for the card's rode findings. The finish proves the
+	// merge first: the branch tip sits past the base and the target contains it.
 	test("finishing a kept worktree files the follow-up card for the rode findings", async () => {
-		const { store, loop, record } = await setup();
+		const { store, loop, record } = await setup({
+			// The kept card's branch holds a merged tip: the proof the filing needs.
+			targetSha: async (_p: string, ref: string) =>
+				ref.startsWith("refs/heads/ott/") ? "merged-tip" : null,
+			targetContains: async () => true,
+		});
 		const task = await store.createTask("kept work");
 		const wt = join(store.worktreesDir, task.id);
 		await store.updateTask(task.id, {
@@ -18097,6 +18108,58 @@ describe("arch-review survivor kills", () => {
 		expect(kids[0]!.stage).toBe("backlog");
 		expect(kids[0]!.promptAuthor).toBe("board");
 		expect(kids[0]!.prompt).toContain("the helper repeats work");
+		expect(record.removeWorktree).toHaveLength(1);
+	});
+
+	// OTTR-1688 send-back 2: a dispose without a merge proves no tip — the branch read
+	// returns the base, so containment never matters — and files no follow-up card.
+	test("finishing a kept worktree without a merge files no follow-up card", async () => {
+		const { store, loop, record } = await setup({
+			// The kept card's branch tip still sits at its base: no commit left it.
+			targetSha: async (_p: string, ref: string) =>
+				ref.startsWith("refs/heads/ott/") ? "abc" : null,
+			targetContains: async () => true,
+		});
+		const task = await store.createTask("kept work");
+		const wt = join(store.worktreesDir, task.id);
+		await store.updateTask(task.id, {
+			state: "needs_you",
+			stage: "in_progress",
+			needsReason: keptReason("M a.txt"),
+			keptFiles: ["a.txt"],
+			worktree: wt,
+			branch: `ott/${task.id}`,
+			base: "abc",
+			workCheckHead: "sha2",
+			workCheckLog: rodeLog([
+				{ id: 1, finding: "the helper repeats work", quote: "const x = 1;" },
+				{
+					id: 2,
+					finding: "the test only checks the happy path",
+					quote: "const y = 2;",
+				},
+			]),
+		});
+		mkdirSync(wt, { recursive: true });
+		writeFileSync(join(wt, "a.txt"), "moved");
+		const e = fakeProject(store);
+
+		await loop.finishKept(e, task.id, {});
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("done");
+		// The done write landed, but no merge proof — no follow-up card, and the
+		// rode markers stay for a later done write that proves one.
+		expect(
+			(await store.listTasks()).filter((t) => t.followUpOf === task.id),
+		).toHaveLength(0);
+		expect(
+			after.workCheckLog[0]!.blockers.every(
+				(b) =>
+					b.status === "overridden" &&
+					b.statusReason === WORK_CHECK_SMALL_RODE_REASON,
+			),
+		).toBe(true);
 		expect(record.removeWorktree).toHaveLength(1);
 	});
 
@@ -19084,56 +19147,23 @@ describe("turn update-card merge hold (U7)", () => {
 		expect(record.runs).toHaveLength(2);
 	});
 
-	// OTTR-1688: the landed-husk settle is one of the done writes a merge can reach,
-	// so it files the same single follow-up card for the card's rode findings.
+	// OTTR-1688 send-back 2: the REAL husk path. The worktree is already a husk before
+	// the turn dispatches, so the pre-dispatch guard settles the card through
+	// settleLandedHusk (never the ordinary settle), and the landed head it proved
+	// (head past base, contained in the target) is the merge proof the follow-up
+	// filing needs. The earlier shape rode the ordinary settle, whose fixture proves
+	// no branch tip.
 	test("a landed-husk settle files the follow-up card for the rode findings", async () => {
-		let head: string | null = "sha-1";
-		let merged = false;
 		const { store, record, loop } = await setup({
-			commitsAhead: async () => 0,
-			targetSha: async (_p: string, ref: string) =>
-				ref === "HEAD" ? head : null,
-			worktreeHusk: async () => merged,
-			worktreeLinked: async () => !merged,
-			branchMergedOrGone: async () => merged,
-			isIntegrated: async () => merged,
-			targetContains: async () => merged,
-			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
-				record.runs.push(o);
-				if (record.runs.length === 2) {
-					merged = true;
-					head = null; // the worktree is gone: the HEAD read fails
-				}
-				await o.onSession?.("sess-1");
-				return {
-					pid: 4242,
-					done: Promise.resolve(
-						runResult({
-							outcome: merged
-								? {
-										status: "integrated",
-										summary: "merged and removed the worktree",
-									}
-								: { status: "answered", summary: "did it" },
-						}),
-					),
-					kill: async () => {},
-				};
-			},
+			worktreeHusk: async () => true,
+			// The target proves the approved head landed (the husk containment read).
+			targetContains: async () => true,
 		});
 		const task = await store.createTask("update pins");
-		await store.updateTask(task.id, { updateIds: ["a@1"] });
-		await store.setSettings({ holdUpdateMerges: true });
-		await loop.runTurn(store.name, task.id);
-		// What POST /reply does now: the approval queues the merge turn. The card
-		// already holds the rode log of its small-only second check.
 		await store.updateTask(task.id, {
-			stage: "merging",
-			state: "queued",
-			queuedAt: Date.now(),
-			needsReason: null,
-			updateMergeHead: (await store.getTask(task.id))!.holdHead,
-			holdHead: null,
+			updateIds: ["a@1"],
+			worktree: "/nonexistent/ottr-1688-worktree",
+			branch: "ott/update-pins",
 			workCheckHead: "sha-1",
 			workCheckLog: rodeLog([
 				{ id: 1, finding: "the helper repeats work", quote: "const x = 1;" },
@@ -19144,12 +19174,42 @@ describe("turn update-card merge hold (U7)", () => {
 				},
 			]),
 		});
+		// The approval state (the parked head spent, holdHead cleared); the
+		// pre-dispatch guard consumes the queued reply text.
+		await store.updateTask(task.id, {
+			pendingPrompt: "Approved.",
+			pendingBy: "user",
+			state: "queued",
+			queuedAt: Date.now(),
+			needsReason: null,
+			updateMergeHead: "sha-1",
+			holdHead: null,
+		});
 		await loop.runTurn(store.name, task.id);
+		// The fixture exercised the real husk path: settleLandedHusk's own log line
+		// is the proof (the ordinary settle never writes it).
+		expect(await logText(store, task.id)).toContain("worktree is gone; head");
 		const after = (await store.getTask(task.id))!;
 		expect(after.stage).toBe("done");
+		expect(after.state).toBe("idle");
+		// The turn never ran: the husk settle owned the card before any dispatch.
+		expect(record.runs).toHaveLength(0);
+		const kids = (await store.listTasks()).filter(
+			(t) => t.followUpOf === task.id,
+		);
+		expect(kids).toHaveLength(1);
+		const kid = kids[0]!;
+		expect(kid.stage).toBe("backlog");
+		expect(kid.promptAuthor).toBe("board");
+		expect(kid.prompt).toContain("the helper repeats work");
 		expect(
-			(await store.listTasks()).filter((t) => t.followUpOf === task.id),
-		).toHaveLength(1);
+			after.workCheckLog[0]!.blockers.every(
+				(b) =>
+					b.status === "overridden" &&
+					b.statusReason ===
+						`Moved to follow-up card #${kid.id} (small findings)`,
+			),
+		).toBe(true);
 	});
 
 	// OTTR-341: an approval whose worktree is already gone must not dispatch a turn into
@@ -25665,6 +25725,7 @@ describe("work card check", () => {
 				finding: string;
 				quote: string;
 				consequence?: string;
+				bugClass?: string;
 			}[];
 			fixed?: { id: number; reason: string }[];
 			stillOpen?: { id: number; quote: string; reason: string }[];
@@ -25947,55 +26008,109 @@ describe("work card check", () => {
 
 		test("the send-back limit question names the serious count", async () => {
 			const head = { sha: "sha1" };
-			const { store, loop } = await workCheckCase(head, [
-				verdict({
-					blockers: [
-						{
-							finding: "the parser trusts the raw header",
-							quote: "const x = 1;",
-							consequence: "security",
-						},
-						{
-							finding: "the writer drops the trailing record",
-							quote: "const x = 1;",
-							consequence: "data-loss",
-						},
-					],
-				}),
-				verdict({
-					fixed: [{ id: 2, reason: "the writer keeps the record" }],
-					stillOpen: [{ id: 1, quote: "const x = 1;", reason: "still weak" }],
-				}),
-				verdict({
-					blockers: [
-						{
-							finding: "the merge re-raises the parser flaw",
-							quote: "const x = 1;",
-							consequence: "security",
-						},
-					],
-					stillOpen: [{ id: 1, quote: "const x = 1;", reason: "still weak" }],
-				}),
-				verdict({
-					fixed: [{ id: 3, reason: "the parser validates the header" }],
-					stillOpen: [{ id: 1, quote: "const x = 1;", reason: "still weak" }],
-				}),
-			]);
+			const serious1 = "the parser trusts the raw header";
+			const serious2 = "the writer drops the trailing record";
+			const small = "the helper repeats work";
+			const carry = (ids: number[]) => ({
+				stillOpen: ids.map((id) => ({
+					id,
+					quote: "const x = 1;",
+					reason: "still weak",
+				})),
+			});
+			const { store, record, loop } = await workCheckCase(
+				head,
+				[
+					// A mixed first check: two serious findings and one small.
+					verdict({
+						blockers: [
+							{
+								finding: serious1,
+								quote: "const x = 1;",
+								consequence: "security",
+								bugClass: "parser",
+							},
+							{
+								finding: serious2,
+								quote: "const x = 1;",
+								consequence: "data-loss",
+								bugClass: "writer",
+							},
+							{
+								finding: small,
+								quote: "const x = 1;",
+								consequence: "small",
+								bugClass: "nit",
+							},
+						],
+					}),
+					// The second check carries all three open (counts 3, 3 — too short to
+					// diverge), so the small stays open beside both serious findings.
+					verdict(carry([1, 2, 3])),
+					// The writer finding fixes; the parser and the small stay open (2).
+					verdict({
+						fixed: [{ id: 2, reason: "the writer keeps it" }],
+						...carry([1, 3]),
+					}),
+					// A fresh serious finding lands: the open set is 2 serious + 1 small,
+					// and the cap rides this blocking check.
+					verdict({
+						blockers: [
+							{
+								finding: "the merge re-raises the writer flaw",
+								quote: "const y = 2;",
+								consequence: "data-loss",
+								bugClass: "writer",
+							},
+						],
+						...carry([1, 3]),
+					}),
+				],
+				bothDiffs,
+			);
 			const task = await store.createTask("work please");
 			await loop.runTurn(store.name, task.id);
-			for (const sha of ["sha2", "sha3", "sha4"]) {
-				head.sha = sha;
-				await loop.runTurn(store.name, task.id);
-			}
+			// The settle-path send-back splits the mixed open set: the serious findings
+			// go out as the numbered fix list, the small one rides only as marked
+			// context under its own header.
+			head.sha = "sha2";
+			await loop.runTurn(store.name, task.id);
+			const sentBack = (await store.getTask(task.id))!;
+			expect(sentBack.workCheckSendbacks).toBe(2);
+			expect(sentBack.pendingPrompt).toContain(`1. [parser] ${serious1}`);
+			expect(sentBack.pendingPrompt).toContain(`2. [writer] ${serious2}`);
+			expect(sentBack.pendingPrompt).toContain(
+				"Small findings (they do not stop the merge",
+			);
+			expect(sentBack.pendingPrompt).toContain(small);
+			expect(sentBack.pendingPrompt).not.toContain("[nit]");
+			// The writer fix makes the counts fall (3, 3, 2 — no flat ask), and the
+			// fresh serious finding rides the fourth blocking check into the cap.
+			head.sha = "sha3";
+			await loop.runTurn(store.name, task.id);
+			head.sha = "sha4";
+			await loop.runTurn(store.name, task.id);
 			const after = (await store.getTask(task.id))!;
-			// The fourth blocking check rides the cap: the counts fell 2, 1, 2, 1.
 			expect(after.stage).toBe("in_progress");
 			expect(after.state).toBe("needs_you");
 			expect(after.workCheckSendbacks).toBe(3);
 			expect(after.needsReason!.startsWith(WORK_CHECK_ASK_LIMIT)).toBe(true);
-			// The question keeps its full open list and now names the serious count.
-			expect(after.asked![0]!.question).toContain("of the");
-			expect(after.asked![0]!.question).toContain("open findings are serious");
+			// The question names the exact serious count of the mixed open set.
+			expect(after.asked![0]!.question).toContain(
+				"2 of the 3 open findings are serious",
+			);
+			// OTTR-1688 send-back 2: the re-check prompt carries the stored consequence
+			// of every earlier blocker verbatim, never the "unknown" filler. The third
+			// check's earlier list is the mixed open set (all three findings).
+			const mixedRecheck = record.runs.at(-3)!.prompt;
+			expect(mixedRecheck).toContain("consequence: security");
+			expect(mixedRecheck).toContain("consequence: data-loss");
+			expect(mixedRecheck).toContain("consequence: small");
+			expect(mixedRecheck).not.toContain("consequence: unknown");
+			const lastCheck = record.runs.at(-1)!.prompt;
+			expect(lastCheck).toContain("consequence: security");
+			expect(lastCheck).toContain("consequence: small");
+			expect(lastCheck).not.toContain("consequence: unknown");
 			expect(await logText(store, task.id)).toContain(
 				"- work check: send-back limit reached (3 send-backs); asked the user",
 			);

@@ -3795,6 +3795,42 @@ describe("work check log", () => {
 		await reopened.close();
 	});
 
+	test("a blocker's rode provenance survives a reopen; absent stays undefined (OTTR-1688 send-back 2)", async () => {
+		const store = await open(join(root, "wc-log-rode"));
+		const task = await store.createTask("rode work");
+		await store.updateTask(task.id, {
+			workCheckLog: [
+				{
+					at: 1000,
+					model: null,
+					outcome: "blockers",
+					blockers: [
+						{
+							id: 1,
+							finding: "rode small",
+							quote: "q1",
+							consequence: "small",
+							status: "overridden",
+							statusReason: "the ride reason",
+							rode: true,
+						},
+						{ id: 2, finding: "plain", quote: "q2" },
+					],
+					notes: [],
+					durationMs: 4000,
+				},
+			],
+		});
+		await store.close();
+		const reopened = await open(join(root, "wc-log-rode"));
+		const blockers =
+			(await reopened.getTask(task.id))?.workCheckLog[0]?.blockers ?? [];
+		// true survives the JSON round trip; a blocker without the field reads undefined.
+		expect(blockers[0]?.rode).toBe(true);
+		expect(blockers[1]?.rode).toBeUndefined();
+		await reopened.close();
+	});
+
 	test("a stale blocker's status survives a reopen and reads not-open (OTTR-1415)", async () => {
 		const store = await open(join(root, "wc-log-stale"));
 		const task = await store.createTask("checked work");

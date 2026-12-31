@@ -906,6 +906,11 @@ export interface WorkCheckBlocker {
 	status?: "fixed" | "overridden" | "stale";
 	/** Why it resolved: the confirming check's reason, or the Merge-anyway reason. */
 	statusReason?: string;
+	/** OTTR-1688: true when the board stamped this small finding to ride to the merge
+	 * queue — the second-check pass rule or a merge-anyway decision on it. The done-time
+	 * finalizer collects entries by this field, never by the statusReason text (an
+	 * operator's Merge-anyway reason can equal the ride marker). Absent otherwise. */
+	rode?: true;
 }
 
 /** One user-set vendor rule of the check routing: a work model whose vendor is `vendor`
