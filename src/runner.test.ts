@@ -8209,6 +8209,47 @@ test("withoutGitAuth strips the repo-relocating vars and keeps git auth (OTTR-11
 });
 
 describe("createRunSink stream line cap", () => {
+	test.each([true, false])(
+		"a run whose closing event is too long keeps its answer only when it really ended (isTerminal %p)",
+		(isTerminal) => {
+			const dir = mkdtempSync(join(tmpdir(), "ottr-sink-end-"));
+			try {
+				const sink = createRunSink({
+					logPath: join(dir, "run.log"),
+					dataRoot: dir,
+				});
+				const answer = {
+					role: "assistant",
+					content: [{ type: "text", text: "the verdict" }],
+				};
+				const closing = `${JSON.stringify({
+					type: "agent_end",
+					messages: [
+						{ role: "toolResult", content: "a".repeat(MAX_STREAM_LINE_CHARS) },
+						answer,
+					],
+					isTerminal,
+					yielded: true,
+				})}\n`;
+				sink.stdout(
+					`${JSON.stringify({ type: "message_end", message: answer })}\n`,
+				);
+				for (let at = 0; at < closing.length; at += 65_536)
+					sink.stdout(closing.slice(at, at + 65_536));
+				const r = sink.result({
+					exitCode: 0,
+					killed: false,
+					stderrTail: "",
+					dispatch: "local, argv 6, cwd d, pid 1, 2s",
+				});
+				expect(r.sawTerminalEnd).toBe(isTerminal);
+				expect(r.finalText).toBe(isTerminal ? "the verdict" : "");
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+
 	test("a newline-free stdout chunk over the cap logs the notice instead of buffering, and the next event still lands", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "ottr-sink-cap-"));
 		try {

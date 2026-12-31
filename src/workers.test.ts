@@ -5830,6 +5830,58 @@ describe("feedCappedLines", () => {
 		expect(cap.dropping).toBe(false);
 	});
 
+	test("an oversized closing event keeps its end mark, wherever the chunks are cut", () => {
+		const picture = "x".repeat(MAX_STREAM_LINE_CHARS);
+		// The form that omp 19.8 writes (toWireEvent): the flags stand behind the messages.
+		const closing = (last: unknown, flags: string): string =>
+			`${JSON.stringify({ type: "agent_end", messages: [picture, last] }).slice(0, -1)}${flags}}`;
+		const ended = '{"type":"agent_end","isTerminal":true}';
+		const paused = '{"type":"agent_end","isTerminal":false}';
+		const cases: [string, string[]][] = [
+			[closing("", ',"isTerminal":true,"yielded":true'), [ended]],
+			[
+				closing(
+					"",
+					',"isTerminal":false,"yielded":true,"awaitingAsyncWork":true',
+				),
+				[paused],
+			],
+			// The same key inside a message is not the mark, and neither is a different event.
+			[closing({ a: 1, isTerminal: true }, ""), []],
+			[`{"type":"turn_end","text":"${picture}","isTerminal":true}`, []],
+		];
+		for (const [text, events] of cases)
+			for (let i = 0; i <= 70; i++) {
+				const cap = { partial: "", dropping: false };
+				const out: string[] = [];
+				const all = `${text}\nok\n`;
+				const cuts = [0, i % 26, all.length - i, all.length];
+				for (let c = 1; c < cuts.length; c++)
+					feedCappedLines(cap, all.slice(cuts[c - 1], cuts[c]), emit(out), () =>
+						out.push("<dropped>"),
+					);
+				expect(out, `cut ${i}`).toEqual(["<dropped>", ...events, "ok"]);
+			}
+	});
+
+	test("the end mark of a closing event does not count for the next dropped line", () => {
+		const cap = { partial: "", dropping: false };
+		const out: string[] = [];
+		const picture = "x".repeat(MAX_STREAM_LINE_CHARS);
+		for (const type of ["agent_end", "turn_end"])
+			feedCappedLines(
+				cap,
+				`{"type":"${type}","messages":["${picture}"],"isTerminal":true}\n`,
+				emit(out),
+				() => out.push("<dropped>"),
+			);
+		expect(out).toEqual([
+			"<dropped>",
+			'{"type":"agent_end","isTerminal":true}',
+			"<dropped>",
+		]);
+	});
+
 	test("flushCappedLines emits the bounded tail once and clears it", () => {
 		const cap = { partial: "", dropping: false };
 		const out: string[] = [];

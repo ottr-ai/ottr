@@ -1321,6 +1321,8 @@ export interface EventState {
 	approvalRefused: boolean;
 	sawTerminalEnd: boolean;
 	finalText: string;
+	/** Text of the last assistant message_end. */
+	lastText: string;
 	providerError: string | null;
 	/** toolCallId -> args of report_outcome and propose_task calls awaiting their tool_execution_end. */
 	remembered: Map<string, unknown>;
@@ -1361,6 +1363,7 @@ export function newEventState(): EventState {
 		approvalRefused: false,
 		sawTerminalEnd: false,
 		finalText: "",
+		lastText: "",
 		providerError: null,
 		remembered: new Map(),
 		asked: null,
@@ -1395,6 +1398,7 @@ function applyMessageEnd(state: EventState, e: AnyRec, meter: boolean): void {
 		(m as AnyRec).role === "assistant"
 	) {
 		state.providerError = providerError(m as AnyRec);
+		state.lastText = textParts((m as AnyRec).content);
 		if (meter) addUsage(state, (m as AnyRec).usage);
 	}
 }
@@ -1566,9 +1570,13 @@ function applyToolEnd(state: EventState, e: AnyRec): void {
 
 function applyAgentEnd(state: EventState, e: AnyRec): void {
 	state.sawTerminalEnd = true;
-	const messages = Array.isArray(e.messages) ? e.messages : [];
+	// The short form of an oversized event (workers.ts closingEvent) has no messages.
+	if (!Array.isArray(e.messages)) {
+		state.finalText = state.lastText;
+		return;
+	}
 	let lastAssistant: AnyRec | undefined;
-	for (const m of messages) {
+	for (const m of e.messages) {
 		const rec = m as AnyRec;
 		if (typeof rec === "object" && rec !== null && rec.role === "assistant")
 			lastAssistant = rec;

@@ -1509,17 +1509,39 @@ export const lineDropNotice = (): string =>
 	`[ottr] dropped a stream line over ${MAX_STREAM_LINE_CHARS} characters; the rest of the line is skipped`;
 
 /** Line-splitting state of one stream: the unterminated tail, bounded by
- * MAX_STREAM_LINE_CHARS, and whether the reader is inside a dropped oversized line. */
+ * MAX_STREAM_LINE_CHARS, and whether the reader is inside a dropped oversized line.
+ * `ending` holds the last characters of that line while it can be omp's closing event. */
 export interface LineCapState {
 	partial: string;
 	dropping: boolean;
+	ending?: string;
+}
+
+const CLOSING_EVENT = '{"type":"agent_end",';
+
+/** Enough characters for all flags behind the messages of a closing event. */
+const ENDING_CHARS = 256;
+
+const lastChars = (a: string, b: string): string =>
+	(a.slice(-ENDING_CHARS) + b.slice(-ENDING_CHARS)).slice(-ENDING_CHARS);
+
+/** omp's closing event without its messages, or null when `ending` shows no end mark. That
+ * event repeats the whole conversation, so a run that read many pictures ends with an
+ * oversized line. Without the event, a finished run counts as one that waits for a background
+ * job, and a check run has no answer (TANN-46, TANN-48). */
+function closingEvent(ending: string): string | null {
+	const flag = /,"isTerminal":(true|false)(?:,"\w+":(?:true|false))*\}$/.exec(
+		ending,
+	);
+	return flag === null ? null : `{"type":"agent_end","isTerminal":${flag[1]}}`;
 }
 
 /** Feeds one decoded chunk through `line` a full line at a time, with a per-line cap.
  * The newline search runs over the new chunk only, never a rescan of the accumulated
  * tail. A line whose accumulation would pass MAX_STREAM_LINE_CHARS is dropped: the
  * tail is discarded, `dropped` fires once, the rest of that line is skipped up to its
- * newline (in this chunk or a later one), and following lines are kept. Every stdout
+ * newline (in this chunk or a later one), and following lines are kept. Of an oversized
+ * closing event, `line` gets the short form (closingEvent). Every stdout
  * and event stream reader feeds through this, so one oversized line can neither grow
  * memory without bound nor pay a full-buffer rescan per chunk (OTTR-1035). */
 export function feedCappedLines(
@@ -1528,18 +1550,33 @@ export function feedCappedLines(
 	line: (text: string) => void,
 	dropped: () => void,
 ): void {
+	/** Takes the next part of an oversized line; its first part starts the drop. */
+	const skip = (text: string): void => {
+		if (cap.dropping) {
+			if (cap.ending !== undefined) cap.ending = lastChars(cap.ending, text);
+			return;
+		}
+		const n = CLOSING_EVENT.length;
+		if ((cap.partial.slice(0, n) + text.slice(0, n)).startsWith(CLOSING_EVENT))
+			cap.ending = lastChars(cap.partial, text);
+		cap.partial = "";
+		cap.dropping = true;
+		dropped();
+	};
+	const oversized = (text: string): boolean =>
+		cap.dropping || cap.partial.length + text.length > MAX_STREAM_LINE_CHARS;
 	let start = 0;
 	for (;;) {
 		const end = chunk.indexOf("\n", start);
 		if (end === -1) break;
 		const seg = chunk.slice(start, end);
-		if (cap.dropping)
+		if (oversized(seg)) {
+			skip(seg);
 			cap.dropping = false; // the dropped line ends here; keep the next
-		else if (cap.partial.length + seg.length > MAX_STREAM_LINE_CHARS) {
-			// This line completes over the cap inside one chunk: drop it whole. The
-			// newline already ended it, so no skip mode is needed for the rest.
-			cap.partial = "";
-			dropped();
+			const closing =
+				cap.ending === undefined ? null : closingEvent(cap.ending);
+			cap.ending = undefined;
+			if (closing !== null) line(closing);
 		} else {
 			line(cap.partial ? cap.partial + seg : seg);
 			cap.partial = "";
@@ -1547,14 +1584,9 @@ export function feedCappedLines(
 		start = end + 1;
 	}
 	const rest = start === 0 ? chunk : chunk.slice(start);
-	if (!rest || cap.dropping) return;
-	if (cap.partial.length + rest.length > MAX_STREAM_LINE_CHARS) {
-		cap.partial = "";
-		cap.dropping = true;
-		dropped();
-		return;
-	}
-	cap.partial += rest;
+	if (!rest) return;
+	if (oversized(rest)) skip(rest);
+	else cap.partial += rest;
 }
 
 /** End-of-stream flush for feedCappedLines: emits the bounded unterminated tail as
