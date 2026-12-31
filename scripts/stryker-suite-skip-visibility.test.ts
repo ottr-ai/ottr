@@ -17,7 +17,7 @@
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const REPO_ROOT = join(import.meta.dir, "..");
@@ -26,7 +26,7 @@ const LISTENING_LINE = /Listening:[^\n]*\n\s*(ws:\/\/\S+)/;
 const RAN_LINE = /^\s*Ran\s+(\d+)\s+tests?\b/;
 const PASS_LINE = /^\s*\d+\s+pass\s*$/;
 const COUNT_LINE = /^\s*(\d+)\s+(pass|skip|todo|fail|errors?)\s*$/;
-const KEEPALIVE_MS = 2500;
+const LAST_TEST = "keep-alive";
 
 type EndEvent = { id?: unknown; status?: unknown };
 
@@ -60,17 +60,39 @@ function readBunSummary(output: string): Record<string, number | undefined> {
 	return summary;
 }
 
+/** The child and the harness wait for each other through two empty files: a busy machine
+ *  otherwise runs the first test before the reporter is on, or ends the process before the
+ *  last event is delivered, and the count is one too low. */
+const flagsOf = (dir: string) => ({
+	reporterOn: join(dir, "reporter-on"),
+	lastTestReported: join(dir, "last-test-reported"),
+});
+
+/** Source line for the child: waits for the file, at most 10 s. */
+const waitFor = (flag: string): string =>
+	`for (let i = 0; i < 1000 && !existsSync(${JSON.stringify(flag)}); i++) await Bun.sleep(10);`;
+
+function writeGate(dir: string): string {
+	const file = join(dir, "gate.ts");
+	writeFileSync(
+		file,
+		`import { existsSync } from "node:fs";\n${waitFor(flagsOf(dir).reporterOn)}\n`,
+	);
+	return file;
+}
+
 function writeKeepaliveFixture(dir: string): string {
 	const file = join(dir, "zz-keepalive.test.ts");
-	// The child must outlive the inspector's async start-up so the runner-style
-	// collection sees the socket close instead of racing the process exit.
 	writeFileSync(
 		file,
 		[
-			'import { expect, test } from "bun:test";',
-			`test("keep-alive", async () => {`,
-			`\tawait Bun.sleep(${KEEPALIVE_MS});`,
-			`\texpect(1).toBe(1);`,
+			'import { afterAll, expect, test } from "bun:test";',
+			'import { existsSync } from "node:fs";',
+			`test("${LAST_TEST}", () => {`,
+			"\texpect(1).toBe(1);",
+			"});",
+			"afterAll(async () => {",
+			`\t${waitFor(flagsOf(dir).lastTestReported)}`,
 			"});",
 			"",
 		].join("\n"),
@@ -91,10 +113,13 @@ async function collectCounts(
 	summaryPass: number;
 	inspectorPass: number;
 }> {
+	const dir = dirname(testFiles.at(-1)!);
 	const args = [
 		"test",
 		"--inspect=127.0.0.1:0",
 		"--max-concurrency=1",
+		"--preload",
+		writeGate(dir),
 		...testFiles,
 	];
 	const proc = Bun.spawn(["bun", ...args], {
@@ -104,6 +129,7 @@ async function collectCounts(
 	});
 	const events: { method?: unknown; params?: Record<string, unknown> }[] = [];
 	const stderrChunks: string[] = [];
+	let lastId: unknown;
 	let connected = false;
 	let wsClosed = false;
 	const decoder = new TextDecoder();
@@ -133,7 +159,13 @@ async function collectCounts(
 					for (const frame of raw.split("\n")) {
 						if (!frame.trim()) continue;
 						try {
-							events.push(JSON.parse(frame));
+							const event = JSON.parse(frame);
+							events.push(event);
+							const { id, name } = event.params ?? {};
+							if (event.id === 1) writeFileSync(flagsOf(dir).reporterOn, "");
+							if (name === LAST_TEST) lastId = id;
+							if (event.method === "TestReporter.end" && id === lastId)
+								writeFileSync(flagsOf(dir).lastTestReported, "");
 						} catch {
 							// Non-JSON frames carry no test events.
 						}
