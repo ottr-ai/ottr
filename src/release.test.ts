@@ -414,6 +414,57 @@ describe("computeRelease", () => {
 		});
 	});
 
+	// Send-back 3 (OTTR-1692, blockers 21-23): the composer must not police commit body
+	// prose. A list-markered trailer line, a Markdown example, or a lone "-" bullet stays
+	// prose; only a trailer at the start of a body line cancels a bullet.
+	test("blocker 21: a list-markered Supersedes line composes notes normally", () => {
+		const c = (sha: string, subject: string, body = "") => ({
+			sha,
+			subject,
+			body,
+		});
+		expect(
+			computeRelease("v1.0.0", [
+				c("bbbbbbb2", "fix: scope the change", "- Supersedes: aaaaaaa1"),
+				c("aaaaaaa1", "fix: the scoped change"),
+			]).notes,
+		).toBe("## Bug fixes\n\n- Scope the change\n- The scoped change");
+	});
+
+	test("blocker 22: a Markdown example trailer with no matching sha composes notes normally", () => {
+		const c = (sha: string, subject: string, body = "") => ({
+			sha,
+			subject,
+			body,
+		});
+		expect(
+			computeRelease("v1.0.0", [
+				c(
+					"bbbbbbb2",
+					"fix: document the flag",
+					"Example usage:\n- Fixes: deadbeef",
+				),
+				c("aaaaaaa1", "fix: the flag"),
+			]).notes,
+		).toBe("## Bug fixes\n\n- Document the flag\n- The flag");
+	});
+
+	test("blocker 23: a lone dash bullet before a valid trailer changes nothing", () => {
+		const c = (sha: string, subject: string, body = "") => ({
+			sha,
+			subject,
+			body,
+		});
+		// The trailer sits at a real line start and still cancels its target; the dash
+		// line must not make the composer reject the valid trailer.
+		expect(
+			computeRelease("v1.0.0", [
+				c("bbbbbbb2", "fix: tidy", "-\nSupersedes: aaaaaaa1"),
+				c("aaaaaaa1", "fix: the tidy change"),
+			]).notes,
+		).toBe("## Bug fixes\n\n- Tidy");
+	});
+
 	test("cancel chains, breaking folds and partly out-of-range trailers", () => {
 		const c = (sha: string, subject: string, body = "") => ({
 			sha,
