@@ -544,18 +544,26 @@ host version it mirrors — a host tool upgrade is the reminder to bump the pin.
 pin or sha fails the image build loudly. To update ripwire: take the new version's
 `ripwire-<v>-linux-x64.tar.gz` digest from the GitHub release and move both ARGs.
 
-To update the host ripwire copy, run:
+To update the host ripwire copy on a Linux amd64 or arm64 host, run:
 
 ```sh
-d="$(mktemp -d)" \
-  && curl -fsSL -o "$d/ripwire.tar.gz" https://github.com/redhat-et/ripwire/releases/download/v0.7.3/ripwire-0.7.3-linux-x64.tar.gz \
-  && echo "96d9d14467af645f0d1183a19b52b71292d02b59e28fbcac1cd6c508c07df14b  $d/ripwire.tar.gz" | sha256sum -c - \
+arch="$(dpkg --print-architecture)" \
+  && case "$arch" in \
+    amd64) a=x64; sha=96d9d14467af645f0d1183a19b52b71292d02b59e28fbcac1cd6c508c07df14b ;; \
+    arm64) a=arm64; sha=9530adc7252e69f49323eb5ba2d32a3dcf520a3a7a1aea7b5293edaaeb0480ea ;; \
+    *) echo "unsupported host architecture: $arch" >&2; exit 1 ;; \
+  esac \
+  && d="$(mktemp -d)" \
+  && curl -fsSL -o "$d/ripwire.tar.gz" "https://github.com/redhat-et/ripwire/releases/download/v0.7.3/ripwire-0.7.3-linux-$a.tar.gz" \
+  && echo "$sha  $d/ripwire.tar.gz" | sha256sum -c - \
   && tar -xzf "$d/ripwire.tar.gz" -C "$d" \
-  && install -m 0755 "$d/ripwire-0.7.3-linux-x64/ripwire" /usr/local/bin/ripwire \
+  && install -m 0755 "$d/ripwire-0.7.3-linux-$a/ripwire" /usr/local/bin/ripwire \
   && rm -rf "$d"
 ```
 
-The digest must equal the `RIPWIRE_SHA256_AMD64` ARG, and the URL version the
+The command derives the host architecture. On another architecture it exits and
+installs nothing. The digests must equal the `RIPWIRE_SHA256_AMD64` and
+`RIPWIRE_SHA256_ARM64` ARGs, and the release tag and the file name must follow the
 `RIPWIRE_VERSION` ARG. The suite's host-update doc check fails when the block and the
 ARGs drift. The install step needs write access to `/usr/local/bin`.
 
