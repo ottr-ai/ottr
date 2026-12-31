@@ -2,7 +2,7 @@ import { describe, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import fc from "fast-check";
+import * as fc from "fast-check";
 
 import { grepGate } from "../scripts/verify-image-age-gate.ts";
 
@@ -86,7 +86,7 @@ describe("grepGate properties", () => {
 		"ARG OMP_VERSION=19.9.0",
 	);
 
-	test("ok exactly when every install line carries the flag, and failures name each offender", () => {
+	test("ok exactly when every install line carries the flag, and failures name each offender", async () => {
 		const prop = fc.property(
 			fc.array(candidate, { maxLength: 12 }),
 			(lines) => {
@@ -108,7 +108,7 @@ describe("grepGate properties", () => {
 				}
 			},
 		);
-		fc.assert(prop, { seed: 42, numRuns: 200 });
+		await fc.assert(prop, { seed: 42, numRuns: 200 });
 	});
 });
 
