@@ -1,88 +1,114 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import fc from "fast-check";
 
-import { grepGate, WAIVER } from "../scripts/verify-image-age-gate.ts";
+import { grepGate } from "../scripts/verify-image-age-gate.ts";
 
 const root = join(import.meta.dir, "..");
 const scriptPath = join(root, "scripts/verify-image-age-gate.ts");
 
+const AGE_FLAG = "--minimum-release-age 604800";
+
 const ompLine =
 	// biome-ignore lint/suspicious/noTemplateCurlyInString: literal Dockerfile ARG expansion, not a TS template
 	'RUN bun install -g --ignore-scripts "@oh-my-pi/pi-coding-agent@${OMP_VERSION}" \\';
-const pinLine = "ARG OMP_VERSION=19.8.14";
-const gatedLine = `RUN bun install -g --ignore-scripts --minimum-release-age 604800 "typescript@7.0.2" \\`;
+const gatedOmpLine =
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: literal Dockerfile ARG expansion, not a TS template
+	'RUN bun install -g --ignore-scripts --minimum-release-age 604800 "@oh-my-pi/pi-coding-agent@${OMP_VERSION}" \\';
+const gatedLine =
+	'RUN bun install -g --ignore-scripts --minimum-release-age 604800 "typescript@7.0.2" \\';
 const otherLine =
 	'RUN bun install -g --ignore-scripts "@toon-format/cli@4.4.0" \\';
 
-describe("grepGate waiver", () => {
-	test("the real Dockerfile passes with the live waiver", () => {
-		const result = grepGate(
-			readFileSync(join(root, "Dockerfile.worker"), "utf8"),
-		);
+function realDockerfile(): string {
+	return readFileSync(join(root, "Dockerfile.worker"), "utf8");
+}
+
+describe("grepGate", () => {
+	test("the real Dockerfile passes", () => {
+		const result = grepGate(realDockerfile());
 		expect(result.ok).toBe(true);
 		expect(result.output).toContain("age-gate: ok");
-		expect(result.output).toContain("waiver");
+		expect(result.output).not.toContain("waiver");
 	});
 
-	test("the waived line passes with pin 19.8.14 while the waiver is live", () => {
-		const result = grepGate(
-			`${pinLine}\n${gatedLine}\n${ompLine}\n`,
-			new Date("2026-11-27T12:00:00Z"),
+	test("a bumped OMP_VERSION alone still passes", () => {
+		const file = realDockerfile().replace(
+			"ARG OMP_VERSION=19.8.14",
+			"ARG OMP_VERSION=19.9.0",
 		);
+		expect(file).toContain("ARG OMP_VERSION=19.9.0");
+		const result = grepGate(file);
 		expect(result.ok).toBe(true);
-		expect(result.output).toContain("1 line(s) under the omp 19.8.14 waiver");
+		expect(result.output).toContain("age-gate: ok");
 	});
 
-	test("a moved pin loses the waiver", () => {
-		const result = grepGate(
-			`${pinLine.replace("19.8.14", "19.8.15")}\n${gatedLine}\n${ompLine}\n`,
-			new Date("2026-11-27T12:00:00Z"),
-		);
-		expect(result.ok).toBe(false);
-		expect(result.output).toContain("FAIL");
+	test("the gate passes with the clock at 2027-01-02 and a bumped pin", () => {
+		try {
+			setSystemTime(new Date("2027-01-02T12:00:00Z"));
+			const file = realDockerfile().replace(
+				"ARG OMP_VERSION=19.8.14",
+				"ARG OMP_VERSION=19.9.0",
+			);
+			const result = grepGate(file);
+			expect(result.ok).toBe(true);
+			expect(result.output).toContain("age-gate: ok");
+		} finally {
+			setSystemTime();
+		}
 	});
 
-	test("an appended install target on the waived line loses the waiver", () => {
-		const appended =
-			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal Dockerfile ARG expansion, not a TS template
-			'RUN bun install -g --ignore-scripts "@oh-my-pi/pi-coding-agent@${OMP_VERSION}" "new-tool@0.1.0" \\';
-		const result = grepGate(
-			`${pinLine}\n${gatedLine}\n${appended}\n`,
-			new Date("2026-11-27T12:00:00Z"),
-		);
+	test("an unflagged install line fails with the count and the line", () => {
+		const result = grepGate(`${gatedLine}\n${ompLine}\n`);
 		expect(result.ok).toBe(false);
-		expect(result.output).toContain("FAIL");
-		expect(result.output).toContain("new-tool");
-	});
-
-	test("the same line fails after the waiver expires, naming the expiry", () => {
-		const result = grepGate(
-			`${pinLine}\n${gatedLine}\n${ompLine}\n`,
-			new Date("2027-01-01T00:00:00Z"),
+		expect(result.output).toContain(
+			"FAIL: 1 of 2 'bun install -g' lines lack --minimum-release-age 604800",
 		);
-		expect(result.ok).toBe(false);
-		expect(result.output).toContain(`waiver expired ${WAIVER.until}`);
-	});
-
-	test("a non-waived ungated line still fails while the waiver is live", () => {
-		const result = grepGate(
-			`${gatedLine}\n${otherLine}\n`,
-			new Date("2026-11-27T12:00:00Z"),
-		);
-		expect(result.ok).toBe(false);
-		expect(result.output).toContain("FAIL");
-		expect(result.output).toContain("@toon-format/cli");
+		expect(result.output).toContain(ompLine.trim());
 	});
 
 	test("a file with no install lines still fails", () => {
-		const result = grepGate(
-			"FROM oven/bun:1.4.5\n",
-			new Date("2026-11-27T12:00:00Z"),
-		);
+		const result = grepGate("FROM oven/bun:1.4.5\n");
 		expect(result.ok).toBe(false);
-		expect(result.output).toContain("FAIL");
+		expect(result.output).toContain("FAIL: 0 of 0");
+	});
+});
+
+describe("grepGate properties", () => {
+	const candidate = fc.constantFrom(
+		gatedLine,
+		gatedOmpLine,
+		otherLine,
+		ompLine,
+		"# a comment line",
+		"ARG OMP_VERSION=19.9.0",
+	);
+
+	test("ok exactly when every install line carries the flag, and failures name each offender", () => {
+		const prop = fc.property(
+			fc.array(candidate, { maxLength: 12 }),
+			(lines) => {
+				const result = grepGate(lines.join("\n"));
+				const installLines = lines.filter((line) =>
+					line.includes("bun install -g"),
+				);
+				const expectedOk =
+					installLines.length > 0 &&
+					installLines.every((line) => line.includes(AGE_FLAG));
+				expect(result.ok).toBe(expectedOk);
+				if (!expectedOk) {
+					const offenders = installLines.filter(
+						(line) => !line.includes(AGE_FLAG),
+					);
+					for (const line of offenders) {
+						expect(result.output).toContain(line.trim());
+					}
+				}
+			},
+		);
+		fc.assert(prop, { seed: 42, numRuns: 200 });
 	});
 });
 

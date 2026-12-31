@@ -171,6 +171,8 @@ server host is not an acceptable boundary for unapproved code.
   unchanged, and the settled-line rule applies to the normal path only.
 - The fast-tracked bump card gets priority `P1`. Its prompt names the added models (up to
   40) and says that the release-age wait was skipped for model access.
+- The 7-day install floor still applies at build time: a fast-tracked pin younger than
+  7 days fails the image build, and its card stops there (OTTR-1621).
 - No added model for a signed-in provider, or no usable model set: today's rule (7 days,
   normal priority).
 
@@ -192,10 +194,12 @@ filed again for the same version: only a higher target files a new one.
 
 Bump card: `createTask(prompt, null, "work")`, title `Bump omp to <version>`, topic `omp`,
 queued. A fast-tracked card also gets priority `P1`; a normal card stays unrated. Prompt
-(`ompBumpCardPrompt`): set `ARG OMP_VERSION=<version>` in `Dockerfile.worker`, change
-nothing else, commit `chore: bump omp to <version>`. It names the reviewed versions it
-covers. A fast-tracked prompt names the added models (up to 40) and says that the
-release-age wait was skipped for model access.
+(`ompBumpCardPrompt`): set `ARG OMP_VERSION=<version>` in `Dockerfile.worker`, keep the
+`--minimum-release-age 604800` flag on the omp install line (the age-gate test fails
+without it, and the install refuses a version younger than 7 days), change nothing else,
+commit `chore: bump omp to <version>`. It names the reviewed versions it covers. A
+fast-tracked prompt names the added models (up to 40) and says that the release-age wait
+was skipped for model access.
 After a card is filed, the watcher calls `deps.schedule()`.
 
 ## State

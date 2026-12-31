@@ -1243,7 +1243,7 @@ export function ompBumpCardPrompt(o: {
 		? `The 7-day release-age wait was skipped for model access: this card is priority P1, and omp ${o.version} adds models that the pinned omp ${o.pin} does not list for providers the board is signed in to: ${names}${more}.`
 		: `${o.version} is at least 7 days old.`;
 	return `Bump omp to ${o.version}
-Set \`ARG OMP_VERSION=${o.version}\` in Dockerfile.worker (today ${o.pin}). Change nothing else. Commit with the message \`chore: bump omp to ${o.version}\`.
+Set \`ARG OMP_VERSION=${o.version}\` in Dockerfile.worker (today ${o.pin}). Keep the \`--minimum-release-age 604800\` flag on the omp install line: the age-gate test fails without it, and the install refuses a version younger than 7 days. Change nothing else. Commit with the message \`chore: bump omp to ${o.version}\`.
 The board's omp watch filed this card. It covers these omp releases above the pin, and ${ageLine}
 ${list}
 Check: the image builds with the new pin, and omp starts on its bun.`;
