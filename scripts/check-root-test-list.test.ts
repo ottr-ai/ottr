@@ -32,8 +32,8 @@ describe("root test list drift check", () => {
 			);
 			const problems = rootGateListProblems([join(dir, "src")], [], dir);
 			expect(problems).toHaveLength(2);
-			expect(problems[0]).toContain("src/newRootThing.test.ts");
-			expect(problems[1]).toContain("src/nested/deepRootThing.test.ts");
+			expect(problems[0]).toContain("src/nested/deepRootThing.test.ts");
+			expect(problems[1]).toContain("src/newRootThing.test.ts");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

@@ -63,7 +63,8 @@ function walkTestFiles(dir: string): string[] {
 		if (entry.isDirectory()) out.push(...walkTestFiles(full));
 		else if (entry.name.endsWith(".test.ts")) out.push(full);
 	}
-	return out;
+	// Each file system lists a directory in its own order.
+	return out.sort();
 }
 
 /** Paths relative to the given repo root match the problem keys; anything

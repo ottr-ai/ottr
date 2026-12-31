@@ -80,7 +80,8 @@ function walkTestFiles(dir: string): string[] {
 			if (MARKERS.some((m) => readFileSync(full, "utf8").includes(m)))
 				out.push(full);
 	}
-	return out;
+	// Each file system lists a directory in its own order.
+	return out.sort();
 }
 
 /** Paths relative to the given repo root match the gate's list keys; anything
