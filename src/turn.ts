@@ -369,6 +369,7 @@ import type {
 	isIntegrated,
 	landFileOnTarget,
 	landFilesOnTarget,
+	loadMergeLfs,
 	MergePushOptions,
 	mergeHoldLanded,
 	mergeHoldMismatch,
@@ -1365,6 +1366,10 @@ export interface TurnOps {
 	githubAuthHint: (url: string) => Promise<string | null>;
 	/** OTTR-394: fetches the target branch from the pinned origin so a queued rebase turn rebases onto the moved tip (git() adds the host auth). */
 	fetchOriginBranch: typeof fetchOriginBranch;
+	/** OTTR-1684: loads the missing LFS objects of the fetched target tip before a merge
+	 * turn's rebase or the automatic rebase of the target checks it out (the same load a
+	 * card start runs; the same guards and endpoint rule; the turn holds no token). */
+	loadMergeLfs: typeof loadMergeLfs;
 	/** OTTR-510: the automatic push-race retry rebases the local target branch onto the fetched
 	 * origin tip and runs the merge gates (bun run check, bun test) in the main checkout before
 	 * the server pushes again, so the automatic path skips no gate; a rebase conflict, failed
@@ -5758,6 +5763,18 @@ export function createTurnLoop(
 			const wt = loc.wt;
 
 			await captureMergeDiff(store, id, kind, wt, header, idn.interview, log);
+			// OTTR-1684: the merge agent's rebase checks out the fetched target's tree, so
+			// the objects of new LFS pointers there load before the agent starts — the
+			// same load a card start runs, with the project's credentials and never a
+			// turn token. A failed load logs and continues: the rebase's own error then
+			// names the file.
+			if (kind === "merge" && header.settings.originUrl !== null)
+				await ops.loadMergeLfs({
+					mainPath: e.path,
+					originUrl: header.settings.originUrl,
+					tip: header.sha,
+					log,
+				});
 			const opBlock =
 				kind === "merge"
 					? await staleOpsAtMergeStart(wt, gitAnchor(e.path, wt), log)
@@ -12390,6 +12407,17 @@ Do not push: the server pushes with its stored credentials.`;
 				state: "needs_you",
 				needsReason: `Server push to origin failed: ${st.pushError}${ruleHint}`,
 			};
+		// OTTR-1684: the checkout this rebase runs materializes the fetched tip's tree,
+		// so its missing LFS objects load first — the same load a merge turn start runs.
+		const fetchedTip = await ops
+			.targetSha(st.e.path, `refs/remotes/origin/${branch}`)
+			.catch(() => null);
+		await ops.loadMergeLfs({
+			mainPath: st.e.path,
+			originUrl: st.header.settings.originUrl,
+			tip: fetchedTip,
+			log: st.log,
+		});
 		await st.log(
 			`- push rejected and origin moved: trying the automatic rebase of ${branch} onto the fetched tip first`,
 		);

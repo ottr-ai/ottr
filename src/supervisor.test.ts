@@ -3324,6 +3324,7 @@ describe("resumeWaitPass (tracked resume waits)", () => {
 		const turnOps: TurnOps = {
 			extensionPath: "ext.ts",
 			board: { url: "http://127.0.0.1:4747", token: "t" },
+			loadMergeLfs: async () => {},
 			maxTotalRuns: () => 10,
 			drained: () => false,
 			drainedRunner: () => false,

@@ -193,6 +193,7 @@ function fakeOps(record: Recorded, overrides: FixtureOps = {}): TurnOps {
 		serverMergePush: async () => ({ status: "skipped" as const }),
 		githubAuthHint: async () => null,
 		fetchOriginBranch: async () => null,
+		loadMergeLfs: async () => {},
 		branchUnpushed: async () => false,
 		checkedOutBranch: async () => null,
 		checkoutState: async () => ({ head: "head0", status: "" }),

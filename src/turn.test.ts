@@ -278,6 +278,12 @@ interface Recorded {
 	landPostReleaseCommand: unknown[];
 	quarantine: { worktreePath: string; quarantineDir: string }[];
 	ignoreInMain: { mainPath: string; rel: string }[];
+	/** OTTR-1684: the merge turn's LFS load calls, in order. */
+	loadMergeLfs: {
+		mainPath: string;
+		originUrl: string | null;
+		tip: string | null;
+	}[];
 	/** OTTR-800: the cancel-path remote branch delete calls, in order. */
 	deletes: {
 		mainPath: string;
@@ -501,6 +507,14 @@ function fakeOps(record: Recorded, overrides: FixtureOps = {}): TurnOps {
 		serverMergePush: async () => ({ status: "skipped" as const }),
 		githubAuthHint: async () => null,
 		fetchOriginBranch: async () => null,
+		// OTTR-1684: the merge turn's LFS load records its calls; wiring tests assert them.
+		loadMergeLfs: async (o: {
+			mainPath: string;
+			originUrl: string | null;
+			tip: string | null;
+		}) => {
+			record.loadMergeLfs.push(o);
+		},
 		// No rejected push in the default fixtures: the merge hold's git fact stays false.
 		branchUnpushed: async () => false,
 		// The default main checkout sits on main, so no off-default finding fires.
@@ -729,6 +743,7 @@ describe("turn loop", () => {
 		const record: Recorded = {
 			createWorktree: [],
 			removeWorktree: [],
+			loadMergeLfs: [],
 			runs: [],
 			publishRelease: [],
 			runReleaseCommand: [],
@@ -1819,6 +1834,7 @@ describe("turn loop", () => {
 		const record: Recorded = {
 			createWorktree: [],
 			removeWorktree: [],
+			loadMergeLfs: [],
 			runs: [],
 			publishRelease: [],
 			runReleaseCommand: [],
@@ -1868,6 +1884,7 @@ describe("turn loop", () => {
 		const record: Recorded = {
 			createWorktree: [],
 			removeWorktree: [],
+			loadMergeLfs: [],
 			runs: [],
 			publishRelease: [],
 			runReleaseCommand: [],
@@ -1906,6 +1923,7 @@ describe("turn loop", () => {
 		const record: Recorded = {
 			createWorktree: [],
 			removeWorktree: [],
+			loadMergeLfs: [],
 			runs: [],
 			publishRelease: [],
 			runReleaseCommand: [],
@@ -2318,6 +2336,7 @@ describe("turn loop", () => {
 		const record: Recorded = {
 			createWorktree: [],
 			removeWorktree: [],
+			loadMergeLfs: [],
 			runs: [],
 			publishRelease: [],
 			runReleaseCommand: [],
@@ -2755,6 +2774,7 @@ describe("turn loop", () => {
 		const record: Recorded = {
 			createWorktree: [],
 			removeWorktree: [],
+			loadMergeLfs: [],
 			runs: [],
 			publishRelease: [],
 			runReleaseCommand: [],
@@ -2813,6 +2833,7 @@ describe("turn loop", () => {
 		const record: Recorded = {
 			createWorktree: [],
 			removeWorktree: [],
+			loadMergeLfs: [],
 			runs: [],
 			publishRelease: [],
 			runReleaseCommand: [],
@@ -2872,6 +2893,7 @@ describe("turn loop", () => {
 		const record: Recorded = {
 			createWorktree: [],
 			removeWorktree: [],
+			loadMergeLfs: [],
 			runs: [],
 			publishRelease: [],
 			runReleaseCommand: [],
@@ -2944,6 +2966,7 @@ describe("turn loop", () => {
 		const record: Recorded = {
 			createWorktree: [],
 			removeWorktree: [],
+			loadMergeLfs: [],
 			runs: [],
 			publishRelease: [],
 			runReleaseCommand: [],
@@ -3066,6 +3089,7 @@ function baseRecord(): Recorded {
 	return {
 		createWorktree: [],
 		removeWorktree: [],
+		loadMergeLfs: [],
 		runs: [],
 		publishRelease: [],
 		runReleaseCommand: [],
@@ -11188,6 +11212,112 @@ describe("turn ci watch pinning", () => {
 		expect(record.removeWorktree).toHaveLength(1);
 	});
 
+	test("OTTR-1684: a merge turn loads the fetched target's missing LFS files before the agent starts", async () => {
+		const order: string[] = [];
+		const calls: {
+			mainPath: string;
+			originUrl: string | null;
+			tip: string | null;
+		}[] = [];
+		const runPrompts: string[] = [];
+		const { store, loop, task } = await mergeDoneSetup({
+			loadMergeLfs: async (o) => {
+				calls.push(o);
+				order.push("load");
+			},
+			startRun: async (o: {
+				prompt: string;
+				onSession?: (sid: string) => void;
+			}) => {
+				runPrompts.push(o.prompt);
+				order.push("run");
+				await o.onSession?.("sess-1");
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome: {
+								status: "integrated",
+								summary: "landed",
+							} satisfies Outcome,
+						}),
+					),
+					kill: async () => {},
+				};
+			},
+		});
+		await store.setSettings({ originUrl: "ssh://git.example.com/a/r.git" });
+		await loop.runTurn(store.name, task.id);
+		// The load runs once, for the resolved target tip, and before the agent run.
+		expect(
+			calls.map(({ mainPath, originUrl, tip }) => ({
+				mainPath,
+				originUrl,
+				tip,
+			})),
+		).toEqual([
+			{
+				mainPath: store.path,
+				originUrl: "ssh://git.example.com/a/r.git",
+				tip: "sha0",
+			},
+		]);
+		expect(order).toEqual(["load", "run"]);
+		expect(runPrompts[0]).toContain("Your turn to integrate");
+	});
+
+	test("OTTR-1684: a work turn and a project without a pinned origin run no LFS load", async () => {
+		const work = await setup({});
+		const w = await work.store.createTask("work please");
+		await work.loop.runTurn(work.store.name, w.id);
+		expect(work.record.loadMergeLfs).toEqual([]);
+
+		const merge = await mergeDoneSetup({});
+		await merge.loop.runTurn(merge.store.name, merge.task.id);
+		expect(merge.record.loadMergeLfs).toEqual([]);
+	});
+
+	test("OTTR-1684: the automatic rebase loads the fetched tip before its checkout", async () => {
+		const order: string[] = [];
+		const { store, record, loop, task } = await mergeDoneSetup({
+			targetSha: async (_mainPath: string, ref: string) =>
+				ref === "refs/remotes/origin/main" ? "sha-origin" : null,
+			fetchOriginBranch: async () => {
+				order.push("fetch");
+				return null;
+			},
+			rebaseTargetBranch: async () => {
+				order.push("rebase");
+				return {
+					ok: false as const,
+					conflict: true,
+					error: "CONFLICT (content): Merge conflict in src/a.ts",
+				};
+			},
+			serverMergePush: async () => {
+				order.push("push");
+				return {
+					status: "rejected" as const,
+					error: "! [rejected] main -> main (non-fast-forward)",
+				};
+			},
+		});
+		await store.setSettings({ originUrl: "ssh://git.example.com/a/r.git" });
+		await loop.runTurn(store.name, task.id);
+		// The turn start, then the recovery: push rejected, fetch, rebase (its conflict
+		// queues the turn), and the queue's re-fetch of the moved tip.
+		expect(order).toEqual(["push", "fetch", "rebase", "fetch"]);
+		// Two loads: the turn start's (the resolved target tip) and the automatic
+		// rebase's (the fetched tip the recovery read after its fetch, before its
+		// rebaseTargetBranch call — the checkout whose smudge needs the objects).
+		expect(
+			record.loadMergeLfs.map(({ originUrl, tip }) => ({ originUrl, tip })),
+		).toEqual([
+			{ originUrl: "ssh://git.example.com/a/r.git", tip: "sha0" },
+			{ originUrl: "ssh://git.example.com/a/r.git", tip: "sha-origin" },
+		]);
+	});
+
 	/** OTTR-1365: the push-retry rebase turn's settle. Local main still holds the rejected
 	 * merge (the receipt sha-merge); origin moved to sha-origin, and the turn rebased its
 	 * card branch ott/m onto it. `live` is the local main the fake ref reads return, and a
@@ -12379,6 +12509,7 @@ describe("turn research cards", () => {
 		const record: Recorded = {
 			createWorktree: [],
 			removeWorktree: [],
+			loadMergeLfs: [],
 			runs: [],
 			publishRelease: [],
 			runReleaseCommand: [],

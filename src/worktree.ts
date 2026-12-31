@@ -4821,6 +4821,30 @@ export async function loadMissingLfs(
 }
 
 /**
+ * OTTR-1684: a merge turn's rebase checks out the fetched target's tree, so the objects
+ * of new LFS pointers there must sit in the project's store before any checkout runs.
+ * This is the same load a card start runs (docs/WORKERS.md "Git LFS before a card
+ * start"): the same guards and endpoint rule, the project's credentials, never a turn
+ * token. A failed load logs and continues — the checkout then decides, and its own
+ * error names the file, the same shape as a card start.
+ */
+export async function loadMergeLfs(o: {
+	mainPath: string;
+	originUrl: string | null;
+	/** The fetched target tip the checkout materializes; null loads nothing. */
+	tip: string | null;
+	log: (line: string) => void | Promise<void>;
+}): Promise<void> {
+	if (o.tip === null || o.originUrl === null) return;
+	try {
+		const loaded = await loadMissingLfs(o.mainPath, o.originUrl, o.tip);
+		if (loaded > 0) await o.log(`loaded ${loaded} LFS file(s) from origin`);
+	} catch (e) {
+		await o.log(`! ${errmsg(e)}`);
+	}
+}
+
+/**
  * PR mode's server-side branch push: pushes the card branch's tip to the pinned origin from the
  * main checkout with the same credential plumbing as serverMergePush (git() adds the host auth;
  * per-host tokens or the ssh key), the server-pinned originUrl named instead of the remote name

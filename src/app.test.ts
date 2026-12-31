@@ -18186,6 +18186,7 @@ describe("the Split sequence on a release review (OTTR-1440)", () => {
 			serverMergePush: async () => ({ status: "skipped" as const }),
 			githubAuthHint: async () => null,
 			fetchOriginBranch: async () => null,
+			loadMergeLfs: async () => {},
 			branchUnpushed: async () => false,
 			checkedOutBranch: async () => null,
 			rebaseTargetBranch: async () => ({

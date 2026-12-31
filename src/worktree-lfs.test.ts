@@ -19,8 +19,10 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import {
 	createWorktree,
+	fetchOriginBranch,
 	lfsEndpointPin,
 	lfsPointerOids,
+	loadMergeLfs,
 	loadMissingLfs,
 	pushBranch,
 	pushLfsObjects,
@@ -1321,6 +1323,191 @@ describe("a card start loads the LFS files that the project lacks (OTTR-1685)", 
 			expect(f.sprite("card")).toBe(BYTES);
 			expect(f.requests).toEqual([]);
 		} finally {
+			cleanup(f.dir, f.close);
+		}
+	}, 60_000);
+});
+
+describe("a merge turn's rebase loads the LFS files origin moved in (OTTR-1684)", () => {
+	const SPRITE = "assets/art/props/tree_oak/oak.png";
+	const BYTES = "sprite-bytes-for-the-fixture";
+	const ART = "assets/art/props/tree_oak/fern.png";
+	const ART_BYTES = "art-bytes-the-user-pushed";
+
+	/** A git spawn whose non-zero exit is the answer under test, not a fixture error. */
+	const tryRun = async (
+		cwd: string,
+		...args: string[]
+	): Promise<{ out: string; err: string; code: number }> => {
+		const proc = Bun.spawn(["git", ...args], {
+			cwd,
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [out, err, code] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		return { out, err, code };
+	};
+
+	/** A card mid-merge, the shape of the my-rpg incident: origin's main tracks *.png
+	 * (the attribute went long ago), the card's worktree holds its own sprite commit
+	 * (its object sits in the project's store), and a second clone — the user's machine
+	 * — has pushed a commit with a new LFS file to origin without the board: the object
+	 * rides the LFS endpoint, the pointer rides plain git past the GH008 hook. The
+	 * board's fetch has brought the commit into the tracking ref, so the merge turn's
+	 * rebase checks out a tree whose new LFS pointer has no object in the store. */
+	const mergeFixture = async () => {
+		const f = await fixture({ lfs: false, requireAuth: true });
+		// The attribute commit rides origin first, like a repo that has tracked *.png
+		// for a while; the card branch adds its own sprite on top of it.
+		await run(f.wt, "lfs", "track", "*.png");
+		await run(f.wt, "add", ".gitattributes");
+		await run(f.wt, ...id, "commit", "-q", "-m", "track art");
+		await run(f.main, "merge", "-q", "--ff-only", "ott/x");
+		// --no-verify: git-lfs's auto-installed pre-push hook needs credentials the
+		// fixture push does not model; the GH008 receive hook on the bare repo stays.
+		await run(f.main, "push", "-q", "--no-verify", "origin", "main");
+		mkdirSync(join(f.wt, dirname(ART)), { recursive: true });
+		writeFileSync(join(f.wt, SPRITE), BYTES);
+		await run(f.wt, "add", SPRITE);
+		await run(f.wt, ...id, "commit", "-q", "-m", "sprites");
+		const c2 = join(f.dir, "c2");
+		await run(f.dir, "clone", "-q", f.url, c2);
+		const oid = createHash("sha256").update(ART_BYTES).digest("hex");
+		const put = await fetch(
+			`${f.url.replace(/\/origin\.git$/, "")}/storage/${oid}`,
+			{ method: "PUT", body: ART_BYTES },
+		);
+		if (put.status !== 200) throw new Error(`LFS upload failed: ${put.status}`);
+		const pointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize ${ART_BYTES.length}\n`;
+		mkdirSync(dirname(join(c2, ART)), { recursive: true });
+		writeFileSync(join(c2, ART), pointer);
+		const blob = await run(c2, "hash-object", "-w", "--no-filters", ART);
+		await run(
+			c2,
+			"update-index",
+			"--add",
+			"--cacheinfo",
+			`100644,${blob},${ART}`,
+		);
+		await run(c2, ...id, "commit", "-q", "-m", "new art");
+		await run(c2, "push", "-q", "--no-verify", "origin", "main");
+		expect(await fetchOriginBranch(f.main, "main", f.url)).toBeNull();
+		return { ...f, c2, artOid: oid };
+	};
+
+	test("without the load the rebase fails on the missing object (the incident's error)", async () => {
+		const f = await mergeFixture();
+		try {
+			const before = await run(f.wt, "rev-parse", "refs/heads/ott/x");
+			const r = await tryRun(f.wt, "rebase", "origin/main");
+			expect(r.code).not.toBe(0);
+			// A turn's checkout holds no origin credentials, so the smudge cannot
+			// download the object: the filter fails and names itself.
+			expect(r.err).toMatch(/smudge|lfs/i);
+			// The failed checkout left the card branch untouched on its old tip, and
+			// the file never became its real content.
+			expect(await run(f.wt, "rev-parse", "refs/heads/ott/x")).toBe(before);
+			const art = existsSync(join(f.wt, ART))
+				? readFileSync(join(f.wt, ART), "utf8")
+				: "";
+			expect(art).not.toBe(ART_BYTES);
+			// The turn's smudge reached the endpoint and was refused (no credentials):
+			// the object's bytes never came, and no download answer carried them.
+			expect(f.requests.filter((q) => q.startsWith("GET"))).toEqual([]);
+		} finally {
+			cleanup(f.dir, f.close);
+		}
+	}, 60_000);
+
+	test("after the merge turn's load the rebase works and the file is real", async () => {
+		const f = await mergeFixture();
+		const asked: string[] = [];
+		setNetworkGitAuth((cwd) => {
+			asked.push(cwd);
+			return credentialEnv(f.url, "merge-token");
+		});
+		try {
+			const lines: string[] = [];
+			await loadMergeLfs({
+				mainPath: f.main,
+				originUrl: f.url,
+				tip: await run(f.main, "rev-parse", "refs/remotes/origin/main"),
+				log: (line) => void lines.push(line),
+			});
+			const r = await tryRun(f.wt, "rebase", "origin/main");
+			expect(r.code).toBe(0);
+			expect(readFileSync(join(f.wt, ART), "utf8")).toBe(ART_BYTES);
+			expect(readFileSync(join(f.wt, SPRITE), "utf8")).toBe(BYTES);
+			// The card's commit is replayed on the fetched tip.
+			expect(await run(f.wt, "rev-list", "--count", "origin/main..ott/x")).toBe(
+				"1",
+			);
+			// The object came from origin through the load, which named it in the log.
+			expect(lines).toEqual(["loaded 1 LFS file(s) from origin"]);
+			expect(f.requests.filter((q) => q.startsWith("GET"))).toEqual([
+				`GET /storage/${f.artOid}`,
+			]);
+			// The load ran with the project's credentials, not the worktree's.
+			expect([...new Set(asked)]).toEqual([f.main]);
+		} finally {
+			setNetworkGitAuth(() => ({}));
+			cleanup(f.dir, f.close);
+		}
+	}, 60_000);
+
+	test("a merge turn whose target carries no new LFS pointers runs no git-lfs command", async () => {
+		const f = await fixture({ requireAuth: true });
+		const c2 = join(f.dir, "c2");
+		await run(f.dir, "clone", "-q", f.url, c2);
+		writeFileSync(join(c2, "notes.txt"), "plain text\n");
+		await run(c2, "add", "notes.txt");
+		await run(c2, ...id, "commit", "-q", "-m", "notes");
+		await run(c2, "push", "-q", "--no-verify", "origin", "main");
+		expect(await fetchOriginBranch(f.main, "main", f.url)).toBeNull();
+		const lines: string[] = [];
+		try {
+			await loadMergeLfs({
+				mainPath: f.main,
+				originUrl: f.url,
+				tip: await run(f.main, "rev-parse", "refs/remotes/origin/main"),
+				log: (line) => void lines.push(line),
+			});
+			// The pointer scan found nothing: no git-lfs spawn, no network, no log line.
+			expect(lines).toEqual([]);
+			expect(f.requests).toEqual([]);
+		} finally {
+			cleanup(f.dir, f.close);
+		}
+	}, 60_000);
+
+	test("a failed load names the file and the server's answer, and the rebase stays broken", async () => {
+		const f = await mergeFixture();
+		// The endpoint lost the object after the user's push: the batch answers 404.
+		rmSync(join(f.dir, "lfs-store", f.artOid));
+		const lines: string[] = [];
+		setNetworkGitAuth(() => credentialEnv(f.url, "merge-token"));
+		try {
+			await loadMergeLfs({
+				mainPath: f.main,
+				originUrl: f.url,
+				tip: await run(f.main, "rev-parse", "refs/remotes/origin/main"),
+				log: (line) => void lines.push(line),
+			});
+			expect(lines).toEqual([
+				`! 1 of 1 missing LFS file(s) did not load: [${f.artOid}] Object does not exist: [404] Object does not exist`,
+			]);
+			// The checkout decides, as at a card start: the object is still missing.
+			await tryRun(f.wt, "rebase", "origin/main");
+			const art = existsSync(join(f.wt, ART))
+				? readFileSync(join(f.wt, ART), "utf8")
+				: "";
+			expect(art).not.toBe(ART_BYTES);
+		} finally {
+			setNetworkGitAuth(() => ({}));
 			cleanup(f.dir, f.close);
 		}
 	}, 60_000);

@@ -178,6 +178,7 @@ import {
 	isIntegrated,
 	landFileOnTarget,
 	landFilesOnTarget,
+	loadMergeLfs,
 	mergeHoldLanded,
 	mergeHoldMismatch,
 	originRemoteUrl,
@@ -1014,6 +1015,8 @@ const loop = createTurnLoop(projects, {
 	pushAuthKind: (url) => app.pushAuthKind(url),
 	githubAuthHint: (url) => app.githubAuthHint(url),
 	fetchOriginBranch,
+	// OTTR-1684: the merge turn's LFS load, before the rebase's checkout.
+	loadMergeLfs,
 	rebaseTargetBranch: (mainPath, branch, expectedTip) =>
 		rebaseTargetBranch(mainPath, branch, expectedTip, shared.commitIdentity),
 	// OTTR-693: the commit identity every turn falls back to when its home names none.
