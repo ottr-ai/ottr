@@ -543,6 +543,22 @@ build. Each pin's comment names the release asset, where its checksum comes from
 host version it mirrors — a host tool upgrade is the reminder to bump the pin. A wrong
 pin or sha fails the image build loudly. To update ripwire: take the new version's
 `ripwire-<v>-linux-x64.tar.gz` digest from the GitHub release and move both ARGs.
+
+To update the host ripwire copy, run:
+
+```sh
+d="$(mktemp -d)" \
+  && curl -fsSL -o "$d/ripwire.tar.gz" https://github.com/redhat-et/ripwire/releases/download/v0.7.3/ripwire-0.7.3-linux-x64.tar.gz \
+  && echo "96d9d14467af645f0d1183a19b52b71292d02b59e28fbcac1cd6c508c07df14b  $d/ripwire.tar.gz" | sha256sum -c - \
+  && tar -xzf "$d/ripwire.tar.gz" -C "$d" \
+  && install -m 0755 "$d/ripwire-0.7.3-linux-x64/ripwire" /usr/local/bin/ripwire \
+  && rm -rf "$d"
+```
+
+The digest must equal the `RIPWIRE_SHA256_AMD64` ARG, and the URL version the
+`RIPWIRE_VERSION` ARG. The suite's host-update doc check fails when the block and the
+ARGs drift. The install step needs write access to `/usr/local/bin`.
+
 To update gitleaks: bump the CI pin first (.github/workflows/ci.yml, `Install gitleaks`),
 then move both ARGs to the same version and asset digest.
 
