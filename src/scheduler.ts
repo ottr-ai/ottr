@@ -1588,13 +1588,16 @@ export const WORK_CHECK_KEPT_OPEN_REASON =
 /** The verdict the board applies when the account is still incomplete after the format
  * retries (OTTR-1363): each invalid fixed or stillOpen entry drops, and every earlier
  * blocker the verdict does not account for stays open as a stillOpen entry with its stored
- * quote. Nothing clears without a valid fix reason (OTTR-1113). A repeated quote accounts
- * for an earlier blocker only when some raised entry's consequence agrees (OTTR-1688).
+ * quote. Nothing clears without a valid fix reason (OTTR-1113). The kept set reuses the
+ * open-set derivation's claim list (verdictOpenBlockers, OTTR-1688 send-back 3): the
+ * fallback judges the same entries accounting judged, so one repeated quote can never
+ * silence a twin with the same quote — the same predicate accounting rejects with.
  * `kept` names the ids the board kept open. Pure. */
 export function keepUnaccountedOpen(
 	verdict: WorkCheckVerdict,
 	open: readonly WorkCheckBlocker[],
 	blockers: readonly WorkCheckBlocker[],
+	priorLog: readonly WorkCheckRun[],
 ): { verdict: WorkCheckVerdict; kept: number[] } {
 	const ids = new Set(open.map((b) => b.id));
 	const fixed = verdict.fixed.filter(
@@ -1603,23 +1606,17 @@ export function keepUnaccountedOpen(
 	const stillOpen = verdict.stillOpen.filter(
 		(s) => ids.has(s.id) && s.quote.trim() !== "" && s.reason.trim() !== "",
 	);
-	const accounted = new Set([
-		...fixed.map((f) => f.id),
-		...stillOpen.map((s) => s.id),
-	]);
-	const quoteConsequences = new Map<string, (string | undefined)[]>();
-	for (const b of blockers) {
-		const list = quoteConsequences.get(b.quote) ?? [];
-		list.push(b.consequence);
-		quoteConsequences.set(b.quote, list);
-	}
+	const { kept: keptBlockers } = verdictOpenBlockers(
+		open,
+		{ fixed, stillOpen },
+		{ blockers },
+		priorLog,
+	);
+	const keptIds: (number | undefined)[] = keptBlockers.map((b) => b.id);
 	const kept: number[] = [];
-	for (const b of open) {
-		const id = b.id ?? 0;
-		const quoted = (quoteConsequences.get(b.quote) ?? []).some((c) =>
-			consequenceCompatible(c, b.consequence),
-		);
-		if (accounted.has(id) || quoted) continue;
+	for (const id of keptIds) {
+		if (id === undefined) continue;
+		const b = open.find((o) => o.id === id)!;
 		kept.push(id);
 		stillOpen.push({ id, quote: b.quote, reason: WORK_CHECK_KEPT_OPEN_REASON });
 	}
@@ -2377,11 +2374,16 @@ export function workCheckLimitAsk(
  * open entry with a "small" consequence also gets the rode provenance (OTTR-1688
  * send-back 2), so a merge filed with open small findings (Merge anyway on a mixed
  * verdict) still rides them to the follow-up card; a serious entry stays a plain
- * override. Copies only: the store's change detection needs a new log. Pure. */
+ * override. opts.ride false (the split action, OTTR-1688 send-back 3) overrides without
+ * the ride provenance: the split's own per-class children hold those findings, so the
+ * merge-time finalizer files nothing for them. Copies only: the store's change detection
+ * needs a new log. Pure. */
 export function overrideWorkBlockers(
 	log: readonly WorkCheckRun[],
 	reason: string,
+	opts?: { ride?: boolean },
 ): WorkCheckRun[] {
+	const ride = opts?.ride ?? true;
 	return log.map((run) =>
 		run.blockers.some((b) => b.status === undefined)
 			? {
@@ -2392,7 +2394,9 @@ export function overrideWorkBlockers(
 									...b,
 									status: "overridden" as const,
 									statusReason: reason,
-									...(b.consequence === "small" ? { rode: true as const } : {}),
+									...(ride && b.consequence === "small"
+										? { rode: true as const }
+										: {}),
 								}
 							: b,
 					),
@@ -2431,6 +2435,25 @@ export function markSmallRodeWorkBlockers(
 	return log.map((run, i) =>
 		i === lastIdx || i === prevIdx
 			? { ...run, blockers: run.blockers.map(stamp) }
+			: run,
+	);
+}
+
+/** OTTR-1688: strips the ride provenance from every entry (send-back 3). A new check
+ * invalidates every earlier ride: PR feedback sent the card back to work, the new
+ * verdict re-judged the branch, and only the ride the last check stamps itself may
+ * reach the follow-up card. Copies only. Pure. */
+export function clearRodeWorkBlockers(
+	log: readonly WorkCheckRun[],
+): WorkCheckRun[] {
+	return log.map((run) =>
+		run.blockers.some((b) => b.rode === true)
+			? {
+					...run,
+					blockers: run.blockers.map((b) =>
+						b.rode === true ? { ...b, rode: undefined } : b,
+					),
+				}
 			: run,
 	);
 }
@@ -2477,13 +2500,15 @@ export function markSmallFindingsMoved(
 }
 
 /** Merge anyway: the user's override of the open work-check blockers, with `reason` on each,
- * then the merge queue. Shared by the Merge anyway button and the work-check ask. */
+ * then the merge queue. Shared by the Merge anyway button and the work-check ask; opts
+ * passes through to overrideWorkBlockers. */
 export function mergeAnywayPatch(
 	task: Pick<Task, "workCheckLog">,
 	reason: string,
+	opts?: { ride?: boolean },
 ) {
 	return {
-		workCheckLog: overrideWorkBlockers(task.workCheckLog, reason),
+		workCheckLog: overrideWorkBlockers(task.workCheckLog, reason, opts),
 		stage: "merging" as const,
 		state: "queued" as const,
 		queuedAt: Date.now(),

@@ -155,6 +155,7 @@ import {
 	createTurnLoop,
 	dependabotHead,
 	FORK_HOLD_REASON,
+	fileSmallFindingsFollowUp,
 	generateTitle,
 	getSettingsLogged,
 	isKeptReason,
@@ -8028,6 +8029,67 @@ describe("turn release delta reviews", () => {
 					b.status === "overridden" &&
 					b.statusReason ===
 						`Moved to follow-up card #${kid.id} (small findings)`,
+			),
+		).toBe(true);
+	});
+
+	// OTTR-1688 send-back 3 (blocker 35): a no-commit merge interrupted at restart —
+	// the local branch tip still sits at the card's base — proves no commit, so the
+	// boot finisher files no follow-up card and the rode markers stay.
+	test("the boot merge finisher files no follow-up when the branch tip sits at the base", async () => {
+		const record = baseRecord();
+		const store = await freshStore();
+		const loop = holdFollowUps(
+			new Map([[store.name, fakeProject(store)]]),
+			fakeOps(record, {
+				pidAlive: (pid: number) => pid !== 4242,
+				targetSha: async () => "tip-on-origin",
+				targetContains: async () => true,
+				fetchOriginBranch: async () => null,
+				resolveTarget: async () => ({
+					target: "origin/main",
+					sha: "tip-on-origin",
+					warning: null,
+				}),
+			}),
+		);
+		await store.setSettings({
+			originUrl: "https://example.com/ottr/lumen",
+			targetBranch: "main",
+		});
+		const task = await store.createTask("merge the scheduler fix");
+		await store.updateTask(task.id, {
+			stage: "merging",
+			state: "running",
+			branch: "ott/x",
+			worktree: "wt-x",
+			// The branch tip the fake reads back equals the base: no commit left it.
+			base: "tip-on-origin",
+			workCheckHead: "sha2",
+			workCheckLog: rodeLog([
+				{ id: 1, finding: "the helper repeats work", quote: "const x = 1;" },
+				{
+					id: 2,
+					finding: "the test only checks the happy path",
+					quote: "const y = 2;",
+				},
+			]),
+		});
+		await store.startTurn(task.id, "merge", "merge prompt", 4242);
+
+		await loop.recoverRestarted();
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("done");
+		expect(
+			(await store.listTasks()).filter((t) => t.followUpOf === task.id),
+		).toHaveLength(0);
+		// The rode markers stand intact.
+		expect(
+			after.workCheckLog[0]!.blockers.every(
+				(b) =>
+					b.status === "overridden" &&
+					b.statusReason === WORK_CHECK_SMALL_RODE_REASON,
 			),
 		).toBe(true);
 	});
@@ -18066,12 +18128,22 @@ describe("arch-review survivor kills", () => {
 	// OTTR-1688: the kept-worktree finish is one of the done writes, so it files the
 	// same single follow-up card for the card's rode findings. The finish proves the
 	// merge first: the branch tip sits past the base and the target contains it.
+	// OTTR-1688 send-back 3 (blockers 38/32): removeWorktree deletes the branch ref,
+	// so once it ran the branch read returns null. The production proof must run
+	// BEFORE the removal — a revert that reorders the reads files no child and fails
+	// the child assertion below, and the proof fails closed on the null read.
 	test("finishing a kept worktree files the follow-up card for the rode findings", async () => {
+		let removed = false;
 		const { store, loop, record } = await setup({
 			// The kept card's branch holds a merged tip: the proof the filing needs.
+			// After the removal the branch ref is gone and the read fails closed.
 			targetSha: async (_p: string, ref: string) =>
-				ref.startsWith("refs/heads/ott/") ? "merged-tip" : null,
+				removed || !ref.startsWith("refs/heads/ott/") ? null : "merged-tip",
 			targetContains: async () => true,
+			removeWorktree: async (o: unknown) => {
+				record.removeWorktree.push(o);
+				removed = true;
+			},
 		});
 		const task = await store.createTask("kept work");
 		const wt = join(store.worktreesDir, task.id);
@@ -25778,6 +25850,9 @@ describe("work card check", () => {
 				],
 				{
 					...bothDiffs,
+					// OTTR-1688 send-back 3: the merge proof now includes containment —
+					// the fixture's tip sits on the target.
+					targetContains: async () => true,
 					serverMergePush: async () => ({
 						status: "pushed" as const,
 						output: "",
@@ -25870,6 +25945,212 @@ describe("work card check", () => {
 			expect(
 				(await reopened.listTasks()).filter((t) => t.followUpOf === task.id),
 			).toHaveLength(1);
+			// OTTR-1688 send-back 3 (blocker 19): the finalizer is idempotent on its
+			// own — a direct second call with the same proof files no second card,
+			// and the moved markers stand.
+			await fileSmallFindingsFollowUp(reopened, task.id, "merged-tip");
+			expect(
+				(await reopened.listTasks()).filter((t) => t.followUpOf === task.id),
+			).toHaveLength(1);
+			const settled = (await reopened.getTask(task.id))!;
+			expect(
+				settled.workCheckLog[1]!.blockers.every(
+					(b) =>
+						b.statusReason ===
+							`Moved to follow-up card #${kid.id} (small findings)` &&
+						b.rode !== true,
+				),
+			).toBe(true);
+		});
+
+		// OTTR-1688 send-back 3 (blockers 14/37): a new check invalidates every earlier
+		// ride. PR feedback requeues a merged-in-queue card, the new check fixes the
+		// rode small and raises a fresh one, and only the CURRENT ride may reach the
+		// merge-time follow-up — the earlier pass's rode marks are stale history.
+		test("a new check clears an earlier pass's ride, and the merge files only the current smalls", async () => {
+			const head = { sha: "sha1" };
+			const small1 = "the helper repeats work";
+			const small2 = "the test only checks the happy path";
+			const fresh = "the retry swallows errors";
+			const { store, loop } = await workCheckCase(
+				head,
+				[
+					smallBlock(small1, "const x = 1;"),
+					verdict({
+						blockers: [
+							{ finding: small2, quote: "const y = 2;", consequence: "small" },
+						],
+						stillOpen: [{ id: 1, quote: "const x = 1;", reason: "still weak" }],
+					}),
+					verdict({
+						blockers: [
+							{ finding: fresh, quote: "const z = 3;", consequence: "small" },
+						],
+						fixed: [{ id: 1, reason: "the helper is gone" }],
+					}),
+				],
+				{
+					...bothDiffs,
+					// The third check's fresh small must ground: its quote sits in the diff.
+					diffText: async () => "const x = 1;\nconst y = 2;\nconst z = 3;\n",
+					diffTextFrom: async () => "const y = 2;\nconst z = 3;\n",
+					targetContains: async () => true,
+					serverMergePush: async () => ({
+						status: "pushed" as const,
+						output: "",
+					}),
+				},
+				[ready(), ready(), ready(), integrated()],
+			);
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+			head.sha = "sha2";
+			await loop.runTurn(store.name, task.id);
+			// The pass rode both smalls to the merge queue.
+			const queued = (await store.getTask(task.id))!;
+			expect(queued.stage).toBe("merging");
+			expect(
+				smallRodeWorkBlockers(queued.workCheckLog)
+					.map((b) => b.id)
+					.sort(),
+			).toEqual([1, 2]);
+			// PR feedback: the card goes back to work, the new check re-judges.
+			await store.updateTask(task.id, {
+				stage: "in_progress",
+				state: "queued",
+				needsReason: null,
+				pendingPrompt: "ci failed",
+			});
+			head.sha = "sha3";
+			await loop.runTurn(store.name, task.id);
+			const rechecked = (await store.getTask(task.id))!;
+			expect(rechecked.stage).toBe("merging");
+			// The earlier pass's ride is stale: its rode flag is cleared, and only the
+			// current small carries the provenance.
+			expect(rechecked.workCheckLog[0]!.blockers[0]!.rode).not.toBe(true);
+			expect(rechecked.workCheckLog[1]!.blockers[0]!.rode).not.toBe(true);
+			expect(
+				smallRodeWorkBlockers(rechecked.workCheckLog).map((b) => b.id),
+			).toEqual([3]);
+			await loop.runTurn(store.name, task.id);
+			const done = (await store.getTask(task.id))!;
+			expect(done.stage).toBe("done");
+			const kids = (await store.listTasks()).filter(
+				(t) => t.followUpOf === task.id,
+			);
+			expect(kids).toHaveLength(1);
+			// The follow-up holds only the CURRENT smalls: the stale ride never re-files.
+			expect(kids[0]!.prompt).toContain(fresh);
+			expect(kids[0]!.prompt).not.toContain(small1);
+			expect(kids[0]!.prompt).not.toContain(small2);
+		});
+
+		// OTTR-1688 send-back 3 (blocker 34): a tip equal to the base proves no commit.
+		// A no-commit merge — the branch held nothing beyond the target — must file no
+		// follow-up card; the rode markers stay for a later done write that proves one.
+		test("a no-commit merge's settle proves no tip past the base and files no follow-up card", async () => {
+			const head = { sha: "sha1" };
+			const small1 = "the helper repeats work";
+			const small2 = "the test only checks the happy path";
+			const { store, loop } = await workCheckCase(
+				head,
+				[
+					smallBlock(small1, "const x = 1;"),
+					verdict({
+						blockers: [
+							{ finding: small2, quote: "const y = 2;", consequence: "small" },
+						],
+						stillOpen: [{ id: 1, quote: "const x = 1;", reason: "still weak" }],
+					}),
+				],
+				{
+					...bothDiffs,
+					// The branch tip still sits at the card's base ("sha0", stamped at
+					// worktree creation): the merge proved no commit of its own.
+					targetSha: async (_p, ref) =>
+						ref === "refs/heads/main"
+							? "base-main"
+							: ref.startsWith("refs/heads/ott/")
+								? "sha0"
+								: head.sha,
+					targetContains: async () => true,
+					serverMergePush: async () => ({
+						status: "pushed" as const,
+						output: "",
+					}),
+				},
+				[ready(), ready(), integrated()],
+			);
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+			head.sha = "sha2";
+			await loop.runTurn(store.name, task.id);
+			const queued = (await store.getTask(task.id))!;
+			expect(queued.stage).toBe("merging");
+			await loop.runTurn(store.name, task.id);
+			const done = (await store.getTask(task.id))!;
+			expect(done.stage).toBe("done");
+			expect(
+				(await store.listTasks()).filter((t) => t.followUpOf === task.id),
+			).toHaveLength(0);
+			// The rode markers stand intact.
+			for (const run of done.workCheckLog)
+				for (const b of run.blockers) {
+					expect(b.status).toBe("overridden");
+					expect(b.statusReason).toBe(WORK_CHECK_SMALL_RODE_REASON);
+				}
+		});
+
+		// OTTR-1688 send-back 3 (blocker 33): the approved update head backs the branch
+		// read up — a landed update whose branch ref is gone still proves its merge tip,
+		// and the settle files the follow-up exactly once.
+		test("the settle's approved-head fallback files the follow-up when the branch ref is gone", async () => {
+			const head = { sha: "sha1" };
+			const small1 = "the helper repeats work";
+			const small2 = "the test only checks the happy path";
+			const { store, loop } = await workCheckCase(
+				head,
+				[
+					smallBlock(small1, "const x = 1;"),
+					verdict({
+						blockers: [
+							{ finding: small2, quote: "const y = 2;", consequence: "small" },
+						],
+						stillOpen: [{ id: 1, quote: "const x = 1;", reason: "still weak" }],
+					}),
+				],
+				{
+					...bothDiffs,
+					// The branch ref is gone (a landed update's local branch deleted);
+					// the approved head and the containment read prove the merge.
+					targetSha: async (_p, ref) =>
+						ref === "refs/heads/main"
+							? "base-main"
+							: ref.startsWith("refs/heads/ott/")
+								? null
+								: head.sha,
+					targetContains: async () => true,
+					serverMergePush: async () => ({
+						status: "pushed" as const,
+						output: "",
+					}),
+				},
+				[ready(), ready(), integrated()],
+			);
+			const task = await store.createTask("work please");
+			await store.updateTask(task.id, { updateMergeHead: "approved-tip" });
+			await loop.runTurn(store.name, task.id);
+			head.sha = "sha2";
+			await loop.runTurn(store.name, task.id);
+			await loop.runTurn(store.name, task.id);
+			const done = (await store.getTask(task.id))!;
+			expect(done.stage).toBe("done");
+			const kids = (await store.listTasks()).filter(
+				(t) => t.followUpOf === task.id,
+			);
+			expect(kids).toHaveLength(1);
+			expect(kids[0]!.prompt).toContain(small1);
+			expect(kids[0]!.prompt).toContain(small2);
 		});
 
 		test.each(["security", "data-loss", "regression", "missing-behavior"])(

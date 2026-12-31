@@ -17748,6 +17748,64 @@ describe("work-check limit ask (OTTR-1363)", () => {
 		}
 	});
 
+	// OTTR-1688 send-back 3 (blocker 36): a mixed open set — one serious, one small.
+	// The split's per-class children hold these findings, so the parent's override
+	// stamps no ride provenance: the merge-time finalizer must not file them a second
+	// time behind the split children.
+	test("Split on a mixed open set stamps no ride provenance on the parent", async () => {
+		const mixed = [
+			{
+				id: 1,
+				finding: "alpha finding one",
+				quote: "alphaQuoteOne",
+				bugClass: "alpha",
+			},
+			{
+				id: 2,
+				finding: "beta finding",
+				quote: "betaQuote",
+				bugClass: "beta",
+				consequence: "small",
+			},
+		];
+		const blockersRun = () => ({
+			at: Date.now(),
+			model: null,
+			outcome: "blockers" as const,
+			blockers: mixed,
+			notes: [],
+			durationMs: 1,
+		});
+		const log = [
+			blockersRun(),
+			blockersRun(),
+			blockersRun(),
+		] as Task["workCheckLog"];
+		const t = await store.createTask("mixed card");
+		await store.updateTask(t.id, {
+			stage: "in_progress",
+			state: "needs_you",
+			workCheckLog: log,
+			needsReason: workCheckLimitReason(log, "flat", mixed),
+			asked: workCheckLimitAsk(log, "flat", mixed),
+			workCheckSendbacks: 2,
+		});
+		const res = await reply(t.id, WORK_CHECK_ASK_SPLIT);
+		expect(res.status).toBe(200);
+		const row = (await store.getTask(t.id))!;
+		expect(row.stage).toBe("merging");
+		expect(row.state).toBe("queued");
+		// No entry — the small one included — carries the ride provenance.
+		for (const run of row.workCheckLog)
+			for (const b of run.blockers) expect(b.rode).not.toBe(true);
+		// The children still hold them, one card per bug class.
+		const children = (await store.listTasks()).filter(
+			(c) => c.followUpOf === t.id,
+		);
+		expect(children).toHaveLength(2);
+		expect(children.some((c) => c.prompt.includes('class "beta"'))).toBe(true);
+	});
+
 	test("a noted Split keeps the note on the overridden blockers", async () => {
 		const t = await limitPark();
 		const res = await reply(

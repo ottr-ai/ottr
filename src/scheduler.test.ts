@@ -24,6 +24,7 @@ import {
 	checkModelWarning,
 	checkRoleFor,
 	checkRoutingNote,
+	clearRodeWorkBlockers,
 	cyclicDepIds,
 	type DepCard,
 	type DepIndex,
@@ -243,6 +244,34 @@ describe("mergeAnywayPatch", () => {
 		expect(patch.workCheckLog[0]?.blockers.slice(1)).toEqual(completed);
 		expect(log[0]?.blockers[0]?.status).toBeUndefined();
 	});
+
+	test("passes the ride option through: { ride: false } rides nothing (OTTR-1688 send-back 3)", () => {
+		const log: WorkCheckRun[] = [
+			{
+				at: 1,
+				model: null,
+				outcome: "blockers",
+				blockers: [
+					{ id: 1, finding: "small", quote: "q1", consequence: "small" },
+				],
+				notes: [],
+				durationMs: 1,
+			},
+		];
+		const patch = mergeAnywayPatch({ workCheckLog: log }, "split", {
+			ride: false,
+		});
+		// The split's mergeAnywayPatch: a plain override, no ride provenance.
+		expect(patch.workCheckLog[0]?.blockers[0]).toEqual({
+			id: 1,
+			finding: "small",
+			quote: "q1",
+			consequence: "small",
+			status: "overridden",
+			statusReason: "split",
+		});
+		expect(patch.workCheckLog[0]?.blockers[0]?.rode).toBeUndefined();
+	});
 });
 
 describe("small rode helpers (OTTR-1688)", () => {
@@ -309,6 +338,39 @@ describe("small rode helpers (OTTR-1688)", () => {
 			statusReason: "operator accepted",
 		});
 		expect(patched[0]?.blockers[3]?.rode).toBeUndefined();
+	});
+
+	test("overrideWorkBlockers with { ride: false } stamps no rode; the default still rides (OTTR-1688 send-back 3)", () => {
+		const log: WorkCheckRun[] = [
+			{
+				at: 1,
+				model: null,
+				outcome: "blockers",
+				blockers: [
+					{ id: 1, finding: "small", quote: "q1", consequence: "small" },
+					{ id: 2, finding: "serious", quote: "q2", consequence: "security" },
+				],
+				notes: [],
+				durationMs: 1,
+			},
+		];
+		// The split action overrides without ride provenance: its per-class children
+		// hold those findings, so the merge-time finalizer files nothing for them.
+		const patched = overrideWorkBlockers(log, "split holds these", {
+			ride: false,
+		});
+		expect(patched[0]?.blockers[0]).toEqual({
+			id: 1,
+			finding: "small",
+			quote: "q1",
+			consequence: "small",
+			status: "overridden",
+			statusReason: "split holds these",
+		});
+		expect(patched[0]?.blockers[0]?.rode).toBeUndefined();
+		expect(patched[0]?.blockers[1]?.rode).toBeUndefined();
+		// The default keeps today's behavior: an open small rides.
+		expect(overrideWorkBlockers(log, "why")[0]?.blockers[0]?.rode).toBe(true);
 	});
 
 	test("markSmallRodeWorkBlockers stamps the final run's small entries and the previous blocking run's open small entries", () => {
@@ -564,6 +626,162 @@ describe("small rode helpers (OTTR-1688)", () => {
 		expect(patched[1]).toBe(log[1]);
 		// A second merge files nothing: the moved entries carry no rode provenance.
 		expect(smallRodeWorkBlockers(patched)).toEqual([]);
+	});
+});
+
+describe("clearRodeWorkBlockers (OTTR-1688 send-back 3)", () => {
+	const ridden = (id: number): WorkCheckBlocker => ({
+		id,
+		finding: `finding ${id}`,
+		quote: `quote ${id}`,
+		consequence: "small",
+		status: "overridden",
+		statusReason: WORK_CHECK_SMALL_RODE_REASON,
+		rode: true,
+	});
+
+	test("strips rode from every entry in every run and leaves the rest untouched", () => {
+		const log: WorkCheckRun[] = [
+			{
+				at: 1,
+				model: null,
+				outcome: "blockers",
+				blockers: [
+					ridden(1),
+					{
+						id: 2,
+						finding: "plain override",
+						quote: "quote 2",
+						consequence: "security",
+						status: "overridden",
+						statusReason: "operator accepted",
+					},
+					{ id: 3, finding: "open", quote: "quote 3" },
+				],
+				notes: [],
+				durationMs: 1,
+			},
+			{
+				at: 2,
+				model: null,
+				outcome: "pass",
+				blockers: [ridden(4)],
+				notes: [],
+				durationMs: 1,
+			},
+		];
+		const cleared = clearRodeWorkBlockers(log);
+		for (const run of cleared)
+			for (const b of run.blockers) expect(b.rode).toBeUndefined();
+		// Status, statusReason, finding, and quote stay exactly as they were.
+		expect(cleared[0]?.blockers[0]).toEqual({
+			id: 1,
+			finding: "finding 1",
+			quote: "quote 1",
+			consequence: "small",
+			status: "overridden",
+			statusReason: WORK_CHECK_SMALL_RODE_REASON,
+		});
+		expect(cleared[0]?.blockers[1]).toEqual(log[0]?.blockers[1]);
+		expect(cleared[0]?.blockers[2]).toEqual(log[0]?.blockers[2]);
+		expect(cleared[1]?.blockers[0]?.statusReason).toBe(
+			WORK_CHECK_SMALL_RODE_REASON,
+		);
+	});
+
+	test("copies: a log with nothing rode comes back unchanged and the input is never touched", () => {
+		const log: WorkCheckRun[] = [
+			{
+				at: 1,
+				model: null,
+				outcome: "blockers",
+				blockers: [{ id: 1, finding: "f", quote: "q" }],
+				notes: [],
+				durationMs: 1,
+			},
+		];
+		const before = structuredClone(log);
+		const cleared = clearRodeWorkBlockers(log);
+		expect(cleared).toEqual(before);
+		expect(log).toEqual(before);
+	});
+
+	test("a pass-time stamp after a clear re-rides only the current smalls", () => {
+		const log: WorkCheckRun[] = [
+			{
+				at: 1,
+				model: null,
+				outcome: "blockers",
+				blockers: [
+					// An old ride from a pass that is no longer the last: the clear strips
+					// it, and the re-stamp must not bring it back (its status holds).
+					ridden(1),
+					// The previous blocking run's open small: only a fresh stamp rides it.
+					{
+						id: 2,
+						finding: "still open",
+						quote: "quote 2",
+						consequence: "small",
+					},
+				],
+				notes: [],
+				durationMs: 1,
+			},
+			{
+				at: 2,
+				model: null,
+				outcome: "pass",
+				blockers: [
+					{
+						id: 9,
+						finding: "middle small",
+						quote: "quote 9",
+						consequence: "small",
+					},
+				],
+				notes: [],
+				durationMs: 1,
+			},
+			{
+				at: 3,
+				model: null,
+				outcome: "blockers",
+				blockers: [
+					{
+						id: 5,
+						finding: "final small",
+						quote: "quote 5",
+						consequence: "small",
+					},
+					{
+						id: 6,
+						finding: "final serious",
+						quote: "quote 6",
+						consequence: "security",
+					},
+				],
+				notes: [],
+				durationMs: 1,
+			},
+		];
+		const restamped = markSmallRodeWorkBlockers(clearRodeWorkBlockers(log));
+		// The old ride is gone: its entry keeps its override, without the flag.
+		expect(restamped[0]?.blockers[0]).toEqual({
+			id: 1,
+			finding: "finding 1",
+			quote: "quote 1",
+			consequence: "small",
+			status: "overridden",
+			statusReason: WORK_CHECK_SMALL_RODE_REASON,
+		});
+		// Only the final and previous runs' current smalls carry rode.
+		expect(restamped[0]?.blockers[1]?.rode).toBe(true);
+		expect(restamped[1]?.blockers[0]?.rode).toBeUndefined();
+		expect(restamped[2]?.blockers[0]?.rode).toBe(true);
+		expect(restamped[2]?.blockers[1]?.rode).toBeUndefined();
+		expect(smallRodeWorkBlockers(restamped).map((b) => b.id)).toEqual([2, 5]);
+		// Copies only: the input keeps its old ride.
+		expect(log[0]?.blockers[0]?.rode).toBe(true);
 	});
 });
 
@@ -4590,6 +4808,7 @@ describe("work check helpers", () => {
 				verdict,
 				open,
 				requoted,
+				priorLog,
 			);
 			expect(kept).toEqual([5, 11]);
 			expect(out).toEqual({
@@ -4640,6 +4859,7 @@ describe("work check helpers", () => {
 				input,
 				seriousOpen,
 				retakes,
+				priorLog,
 			);
 			// The small entry quotes serious blocker 5, but the consequences conflict:
 			// the quote does not account for it, so the board keeps it open. The matching
@@ -4659,8 +4879,91 @@ describe("work check helpers", () => {
 				fixed: open.map((b) => ({ id: b.id, reason: "fixed" })),
 				stillOpen: [],
 			};
-			expect(keepUnaccountedOpen(complete, open, [])).toEqual({
+			expect(keepUnaccountedOpen(complete, open, [], priorLog)).toEqual({
 				verdict: complete,
+				kept: [],
+			});
+		});
+
+		test("one repeated re-quote cannot silence a same-quote twin: the fallback keeps the unclaimed twin (OTTR-1688 send-back 3)", () => {
+			const twins: WorkCheckBlocker[] = [
+				{ id: 3, finding: "first twin", quote: "twin quote" },
+				{ id: 7, finding: "second twin", quote: "twin quote" },
+			];
+			const requoted = [{ finding: "one entry", quote: "twin quote" }];
+			const input: WorkCheckVerdict = {
+				blockers: requoted,
+				notes: [],
+				fixed: [],
+				stillOpen: [],
+			};
+			// Accounting rejects the twin-quote verdict: the one entry claims the first
+			// twin only.
+			expect(workCheckAccountingError(input, twins, requoted, priorLog)).toBe(
+				"the work check did not account for earlier blocker 7",
+			);
+			const { verdict: out, kept } = keepUnaccountedOpen(
+				input,
+				twins,
+				requoted,
+				priorLog,
+			);
+			// The fallback reuses the claim predicate, so the unclaimed twin lands in
+			// kept: the old quote map silenced it and returned kept [].
+			expect(kept).toEqual([7]);
+			expect(out.stillOpen).toContainEqual({
+				id: 7,
+				quote: "twin quote",
+				reason: WORK_CHECK_KEPT_OPEN_REASON,
+			});
+			expect(
+				workCheckAccountingError(out, twins, requoted, priorLog),
+			).toBeNull();
+		});
+
+		test("a small re-quote of an unknown-consequence earlier keeps it; a compatible re-quote accounts (OTTR-1688 send-back 3)", () => {
+			const unknown: WorkCheckBlocker[] = [
+				{ id: 5, finding: "unknown five", quote: "quote 5" },
+			];
+			const smallRetakes: WorkCheckBlocker[] = [
+				{ finding: "small retake", quote: "quote 5", consequence: "small" },
+			];
+			const keptOut = keepUnaccountedOpen(
+				{ blockers: smallRetakes, notes: [], fixed: [], stillOpen: [] },
+				unknown,
+				smallRetakes,
+				priorLog,
+			);
+			// A "small" entry claims only an earlier "small": the unknown consequence
+			// conflicts, so the board keeps it open with its stored quote.
+			expect(keptOut.kept).toEqual([5]);
+			expect(keptOut.verdict.stillOpen).toContainEqual({
+				id: 5,
+				quote: "quote 5",
+				reason: WORK_CHECK_KEPT_OPEN_REASON,
+			});
+			// A compatible single re-quote still accounts: nothing stays kept.
+			const regression: WorkCheckBlocker[] = [
+				{
+					id: 5,
+					finding: "unknown five",
+					quote: "quote 5",
+					consequence: "regression",
+				},
+			];
+			const sameRetakes: WorkCheckBlocker[] = [
+				{ finding: "retake", quote: "quote 5", consequence: "regression" },
+			];
+			const input: WorkCheckVerdict = {
+				blockers: sameRetakes,
+				notes: [],
+				fixed: [],
+				stillOpen: [],
+			};
+			expect(
+				keepUnaccountedOpen(input, regression, sameRetakes, priorLog),
+			).toEqual({
+				verdict: input,
 				kept: [],
 			});
 		});
@@ -4710,6 +5013,7 @@ describe("work check helpers", () => {
 							input,
 							earlier,
 							blockers,
+							priorLog,
 						);
 						expect(
 							workCheckAccountingError(out, earlier, blockers, priorLog),

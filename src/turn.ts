@@ -229,6 +229,7 @@ import {
 	checkModelWarning,
 	checkRoleFor,
 	checkRoutingNote,
+	clearRodeWorkBlockers,
 	cycleResolversOf,
 	cyclicDepIds,
 	demoteUnquoted,
@@ -3465,10 +3466,12 @@ export function createTurnLoop(
 					? { pushSha: pushedTip }
 					: {}),
 			});
+			// OTTR-1688 send-back 3: a tip equal to the base proves no commit — a
+			// no-commit merge interrupted at restart files no follow-up.
 			await fileSmallFindingsFollowUp(
 				store,
 				t.id,
-				branchTip,
+				branchTip !== t.base ? branchTip : null,
 				async (line) => await appendLog(store, t.id, line),
 			);
 			return true;
@@ -14519,6 +14522,31 @@ Do not push: the server pushes with its stored credentials.`;
 	 * finish the turn row). Kept files ride a kept or release card; a plain done card keeps
 	 * none (its worktree goes away). A superseded close merged nothing, so it stamps no
 	 * commit count and no merge head — those anchor release attribution to the card's merge. */
+	/** OTTR-1688: the merged tip a done-write caller proves, or null. The tip must exist,
+	 * sit past the card's base, and be contained in the target; the approved update/fork
+	 * head backs the branch read up (a landed update whose branch ref is gone). Fail-safe:
+	 * every null proof files no follow-up. */
+	async function mergedTipProof(
+		mainPath: string,
+		branch: string | null,
+		base: string | null,
+		target: string | null,
+		approvedHead: string | null,
+	): Promise<string | null> {
+		if (target === null) return null;
+		const branchTip =
+			branch !== null
+				? await ops
+						.targetSha(mainPath, `refs/heads/${branch}`)
+						.catch(() => null)
+				: null;
+		const tip = branchTip ?? approvedHead;
+		if (tip === null || base === null || tip === base) return null;
+		return (await ops.targetContains(mainPath, tip, target).catch(() => false))
+			? tip
+			: null;
+	}
+
 	async function measureSettleGit(st: TurnSettle, next: Next): Promise<void> {
 		const landed =
 			next.stage === "done" && st.result.outcome?.status !== "superseded";
@@ -14536,12 +14564,18 @@ Do not push: the server pushes with its stored credentials.`;
 					: undefined;
 		// OTTR-1688: the card branch's tip — the merge proof the done-time follow-up
 		// filing needs. A special run holds no card branch; the null fails closed and
-		// the filing files nothing.
+		// the filing files nothing. The approved update/fork head backs the branch read
+		// up (a landed update whose branch ref is gone), and a tip equal to the base
+		// proves nothing (a no-commit merge).
 		st.branchTip =
 			landed && st.kind === "merge" && !st.idn.releaseCard && !st.loc.special
-				? await ops
-						.targetSha(st.e.path, `refs/heads/${st.loc.branch}`)
-						.catch(() => null)
+				? await mergedTipProof(
+						st.e.path,
+						st.loc.branch,
+						st.task.base,
+						st.header.target,
+						st.task.updateMergeHead ?? st.task.forkMergeHead,
+					)
 				: null;
 	}
 
@@ -16517,6 +16551,7 @@ Do not push: the server pushes with its stored credentials.`;
 				unaccounted.verdict,
 				open,
 				unaccounted.split.blockers,
+				priorLog,
 			);
 			const retries = `${formatRetries} format ${formatRetries === 1 ? "retry" : "retries"}`;
 			await st.log(
@@ -16866,7 +16901,11 @@ Do not push: the server pushes with its stored credentials.`;
 				// only serious blockers stop the merge; a small consequence rides to the merge.
 				const recheck = cur.workCheckHead !== null;
 				const stopping = recheck ? seriousWorkBlockers(active) : active;
-				const runs = [...priorLog];
+				// OTTR-1688 send-back 3: a new verdict invalidates every earlier ride — PR
+				// feedback can send a merged-in-queue card back to work, the new check
+				// re-judges, and only the ride the last check stamps may reach the
+				// follow-up card.
+				const runs = clearRodeWorkBlockers(priorLog);
 				const lastIdx = runs.findLastIndex((r) => r.outcome === "blockers");
 				const prev = lastIdx === -1 ? undefined : runs[lastIdx];
 				// The previous run's ids persist (a legacy run gets its positions), so later
@@ -18042,6 +18081,16 @@ Do not push: the server pushes with its stored credentials.`;
 			id,
 			`- finished kept worktree: ${plan.planned.moves.length} moved, ${plan.planned.ignores.length} ignored, ${plan.planned.deletes.length} deleted`,
 		);
+		// OTTR-1688 send-back 3: prove the merge BEFORE the removal — removeWorktree
+		// deletes the branch ref, so a proof read after it files nothing. The helper
+		// fails closed: a dispose without a merge proves null and files no follow-up.
+		const mergedTip = await mergedTipProof(
+			e.path,
+			task.branch,
+			task.base,
+			plan.target,
+			task.updateMergeHead ?? task.forkMergeHead,
+		);
 		try {
 			if (task.worktree !== null)
 				await ops.removeWorktree({
@@ -18057,23 +18106,6 @@ Do not push: the server pushes with its stored credentials.`;
 		const mergeHead = await ops
 			.targetSha(e.path, plan.target)
 			.catch(() => null);
-		// OTTR-1688: prove the merge before the transaction — the kept card's branch
-		// tip counts only when it is past the base and the target contains it. A
-		// dispose without a merge proves null and files no follow-up.
-		const keptTip =
-			task.branch !== null
-				? await ops
-						.targetSha(e.path, `refs/heads/${task.branch}`)
-						.catch(() => null)
-				: null;
-		const mergedTip =
-			keptTip !== null &&
-			keptTip !== task.base &&
-			(await ops
-				.targetContains(e.path, keptTip, plan.target)
-				.catch(() => false))
-				? keptTip
-				: null;
 		return await store.transaction<FinishKeptOutcome>(async () => {
 			const current = await store.getTask(id);
 			if (

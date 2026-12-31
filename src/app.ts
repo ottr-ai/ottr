@@ -15057,6 +15057,8 @@ export async function createApp(deps: AppDeps) {
 				mergeAnywayPatch(
 					task,
 					`Split into ${ids.map((id) => `#${id}`).join(", ")}, chosen in the work-check ask${note === "" ? "" : `. The user's note: ${note}`}`,
+					// The split's per-class children hold these findings; the merge-time finalizer must not file them a second time.
+					{ ride: false },
 				),
 			);
 		});
