@@ -8,19 +8,6 @@ export interface SQLiteChanges {
 
 const MAX_SAFE_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
 
-const WRITE_VERBS =
-	/\b(insert|update|delete|replace|vacuum|create|alter|drop|attach|detach|reindex)\b/i;
-
-/**
- * True when the statement text names a write verb: the bump signal for the drivers'
- * `dataRev` counters and with them the task-list cache (docs/specs/task-list-cache.md).
- * Every DML and DDL statement must name its verb, so a missed bump is impossible; a
- * verb inside a comment or a function name only costs one extra cache rebuild.
- */
-export function isWriteSql(text: string): boolean {
-	return WRITE_VERBS.test(text);
-}
-
 function exactInteger(value: number | bigint): number | bigint {
 	return typeof value === "bigint" &&
 		value >= -MAX_SAFE_INTEGER &&
@@ -39,9 +26,6 @@ export function sqliteNumber(value: number | bigint): number {
 
 /** One Bun.SQL SQLite connection. StoreQueue owns operation and transaction order. */
 export class SQLiteDatabase {
-	/** Bumped after every successful write-shaped run/exec; ProjectStore's task-list
-	 * cache compares it to detect writes (docs/specs/task-list-cache.md). */
-	dataRev = 0;
 	private readonly sql: SQL;
 
 	constructor(path: string) {
@@ -80,7 +64,6 @@ export class SQLiteDatabase {
 
 	async run(text: string, params: unknown[] = []): Promise<SQLiteChanges> {
 		const result = await this.sql.unsafe(text, params);
-		if (isWriteSql(text)) this.dataRev++;
 		const id = result.lastInsertRowid;
 		if (id !== null && typeof id !== "number" && typeof id !== "bigint")
 			throw new TypeError("SQLite returned an invalid lastInsertRowid");
@@ -92,16 +75,9 @@ export class SQLiteDatabase {
 
 	async exec(text: string): Promise<void> {
 		await this.sql.unsafe(text).simple();
-		if (isWriteSql(text)) this.dataRev++;
 	}
 
 	async rollback(): Promise<void> {
-		// A read inside a transaction can feed uncommitted rows to the task-list cache
-		// (it stamps the post-write counter), so every rollback must move the counter:
-		// bump first, so even a failing rollback (RAISE(ROLLBACK), SQLITE_FULL)
-		// invalidates. The swallowed no-op case costs one extra rebuild
-		// (OTTR-1438 send-back 1).
-		this.dataRev++;
 		try {
 			await this.exec("ROLLBACK");
 		} catch (error) {

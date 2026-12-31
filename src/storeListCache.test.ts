@@ -11,16 +11,46 @@ afterAll(() => {
 	rmSync(root, { recursive: true, force: true, maxRetries: 5 });
 });
 
-// The store keeps its driver private; the wrong-cache drill rewinds its write counter
-// to simulate a bump a write path missed (docs/specs/task-list-cache.md, acceptance 3).
-const writeCounterOf = (store: ProjectStore): { dataRev: number } =>
-	(store as unknown as { db: { dataRev: number } }).db;
+/** The store keeps its driver private; raw statements reach it here. */
+const driverOf = (store: ProjectStore) =>
+	(
+		store as unknown as {
+			db: {
+				exec: (text: string) => Promise<void>;
+				query: (text: string) => { all: () => Promise<{ id: string }[]> };
+			};
+		}
+	).db;
+
+/** The ids in the order of the database: an oracle that does not use the sort of the store. */
+const idsInOrder = async (store: ProjectStore): Promise<string[]> =>
+	(
+		await driverOf(store)
+			.query(
+				"SELECT id FROM tasks ORDER BY created_at DESC, insertion_ordinal DESC",
+			)
+			.all()
+	).map((row) => row.id);
+
+/** Raw writes that no store method makes. Each one must reach the cached list. */
+const RAW_WRITES = [
+	"UPDATE tasks SET starred = 1 - starred",
+	"UPDATE tasks SET title = title || 'x' WHERE insertion_ordinal % 2 = 0",
+	"UPDATE tasks SET created_at = 5",
+	"UPDATE tasks SET created_at = 9007199254740993 WHERE insertion_ordinal % 2 = 0",
+	"UPDATE tasks SET created_at = insertion_ordinal * 7 % 5",
+	"UPDATE tasks SET id = id || 'r' WHERE insertion_ordinal % 3 = 0",
+	"UPDATE tasks SET title = 'none' WHERE id = 'none'",
+	"DELETE FROM tasks WHERE insertion_ordinal % 4 = 0",
+	"DELETE FROM tasks WHERE id IN (SELECT id FROM tasks LIMIT 1); INSERT INTO events (at, kind) VALUES (1, 'state')",
+];
 
 type Op =
 	| { op: "create"; prompt: string }
 	| { op: "update"; index: number; patch: TaskPatch }
 	| { op: "transition"; index: number; stage: Stage; state: RunState }
-	| { op: "failed-transaction"; index: number; stage: Stage; state: RunState };
+	| { op: "failed-transaction"; index: number; stage: Stage; state: RunState }
+	| { op: "raw"; sql: string; inFailedTransaction: boolean };
 
 /** Field writes the store applies verbatim (the plain TASK_COLUMNS set); the property
  * compares the cached list against the uncached read after every one of them. */
@@ -74,17 +104,59 @@ const opArb: fc.Arbitrary<Op> = fc.oneof(
 		stage: fc.constantFrom(...TRANSITIONS.map((t) => t.stage)),
 		state: fc.constantFrom(...TRANSITIONS.map((t) => t.state)),
 	}),
+	fc.record({
+		op: fc.constant("raw" as const),
+		sql: fc.constantFrom(...RAW_WRITES),
+		inFailedTransaction: fc.boolean(),
+	}),
 );
+
+/** Records each list query of the store: "all rows", or "changed rows". */
+function recordListReads(store: ProjectStore): string[] {
+	const reads: string[] = [];
+	const driver = driverOf(store);
+	const query = driver.query.bind(driver);
+	driver.query = (text) => {
+		if (text.startsWith("SELECT id, created_at, updated_at, done_at"))
+			reads.push(text.includes("json_each") ? "changed rows" : "all rows");
+		return query(text);
+	};
+	return reads;
+}
+
+/** Runs `work` in a transaction that then fails on purpose. */
+async function rolledBack(
+	store: ProjectStore,
+	work: () => Promise<unknown>,
+): Promise<void> {
+	await expect(
+		store.transaction(async () => {
+			await work();
+			throw new Error("planned rollback");
+		}),
+	).rejects.toThrow("planned rollback");
+}
 
 describe("ProjectStore.listTasks cache (OTTR-1438)", () => {
 	test("cached list equals the uncached read over generated write sequences", async () => {
 		const store = await ProjectStore.init(join(root, "property"));
-		const ids: string[] = [];
 		const apply = async (op: Op): Promise<void> => {
 			if (op.op === "create") {
-				ids.push((await store.createTask(op.prompt)).id);
+				await store.createTask(op.prompt);
 				return;
 			}
+			if (op.op === "raw") {
+				const write = () => driverOf(store).exec(op.sql);
+				if (op.inFailedTransaction)
+					await rolledBack(store, async () => {
+						await write();
+						await store.listTasks();
+						await write();
+					});
+				else await write();
+				return;
+			}
+			const ids = (await store.listTasksUncached()).map((task) => task.id);
 			if (ids.length === 0) return;
 			const id = ids[op.index % ids.length]!;
 			if (op.op === "update") {
@@ -92,20 +164,14 @@ describe("ProjectStore.listTasks cache (OTTR-1438)", () => {
 				return;
 			}
 			if (op.op === "failed-transaction") {
-				// A planned throw is this op's contract: the transaction must roll back.
-				await store
-					.transaction(async () => {
-						await store.updateTask(id, {
-							stage: op.stage,
-							state: op.state,
-							starred: true,
-						});
-						await store.listTasks();
-						throw new Error("planned rollback");
-					})
-					.catch((error: unknown) => {
-						if ((error as Error).message !== "planned rollback") throw error;
+				await rolledBack(store, async () => {
+					await store.updateTask(id, {
+						stage: op.stage,
+						state: op.state,
+						starred: true,
 					});
+					await store.listTasks();
+				});
 				return;
 			}
 			await store.updateTask(id, { stage: op.stage, state: op.state });
@@ -114,8 +180,10 @@ describe("ProjectStore.listTasks cache (OTTR-1438)", () => {
 			fc.asyncProperty(fc.array(opArb, { maxLength: 30 }), async (ops) => {
 				for (const op of ops) {
 					await apply(op);
-					expect(await store.listTasks()).toEqual(
-						await store.listTasksUncached(),
+					const listed = await store.listTasks();
+					expect(listed).toEqual(await store.listTasksUncached());
+					expect(listed.map((task) => task.id)).toEqual(
+						await idsInOrder(store),
 					);
 				}
 				// Cache-hit equality too: two reads with no write in between.
@@ -156,25 +224,120 @@ describe("ProjectStore.listTasks cache (OTTR-1438)", () => {
 		await store.close();
 	});
 
-	test("a missed write bump makes the cached read stale and a real bump re-syncs", async () => {
+	test("a missed note makes the cached read stale, and the next change of the row repairs it", async () => {
 		const store = await ProjectStore.init(join(root, "wrong-cache"));
 		const task = await store.createTask("wrong-cache drill prompt");
-		expect(await store.listTasks()).toEqual(await store.listTasksUncached());
+		await store.listTasks();
 
-		const counter = writeCounterOf(store);
-		const before = counter.dataRev;
 		await store.updateTask(task.id, { title: "renamed by the drill" });
+		// The deliberately wrong cache: the write landed, but its note is lost.
+		await driverOf(store).exec("DELETE FROM temp.task_list_changes");
+		expect((await store.listTasks())[0]!.title).not.toBe(
+			"renamed by the drill",
+		);
 
-		// The deliberately wrong cache: the write landed but the counter did not move.
-		counter.dataRev = before;
-		const cached = await store.listTasks();
-		const reference = await store.listTasksUncached();
-		expect(cached).not.toEqual(reference);
-		expect(reference[0]!.title).toBe("renamed by the drill");
-		expect(cached[0]!.title).not.toBe("renamed by the drill");
+		await store.updateTask(task.id, { starred: true });
+		expect(await store.listTasks()).toEqual(await store.listTasksUncached());
+		await store.close();
+	});
 
-		counter.dataRev = before + 1;
-		expect(await store.listTasks()).toEqual(reference);
+	test("reads only the rows that changed, and nothing when no row changed", async () => {
+		const store = await ProjectStore.init(join(root, "reads"));
+		const first = await store.createTask("first prompt");
+		await store.createTask("second prompt");
+		const reads = recordListReads(store);
+		const readsAfter = async (work: () => Promise<unknown>) => {
+			await store.listTasks();
+			reads.length = 0;
+			await work();
+			const listed = await store.listTasks();
+			const seen = [...reads];
+			expect(listed).toEqual(await store.listTasksUncached());
+			return seen;
+		};
+		const sql = (text: string) => () => driverOf(store).exec(text);
+
+		expect(await readsAfter(async () => {})).toEqual([]);
+		expect(
+			await readsAfter(sql("UPDATE tasks SET title = 'x' WHERE id = 'none'")),
+		).toEqual([]);
+		expect(
+			await readsAfter(
+				sql("INSERT INTO events (at, kind) VALUES (1, 'state')"),
+			),
+		).toEqual([]);
+		expect(
+			await readsAfter(() => rolledBack(store, () => store.listTasks())),
+		).toEqual([]);
+		// The rollback takes back the note too, and no read saw the change.
+		expect(
+			await readsAfter(() =>
+				rolledBack(store, () => store.updateTask(first.id, { title: "x" })),
+			),
+		).toEqual([]);
+
+		expect(
+			await readsAfter(() => store.updateTask(first.id, { title: "x" })),
+		).toEqual(["changed rows"]);
+		expect(await readsAfter(() => store.createTask("third prompt"))).toEqual([
+			"changed rows",
+		]);
+		expect(
+			await readsAfter(
+				sql("UPDATE tasks SET id = 'renamed' WHERE insertion_ordinal = 2"),
+			),
+		).toEqual(["changed rows"]);
+		expect(
+			await readsAfter(sql("DELETE FROM tasks WHERE id = 'renamed'")),
+		).toEqual(["changed rows"]);
+
+		// A read inside the failed transaction cached a change that no longer exists.
+		expect(
+			await readsAfter(() =>
+				rolledBack(store, async () => {
+					await store.updateTask(first.id, { title: "y" });
+					await store.listTasks();
+				}),
+			),
+		).toEqual(["changed rows", "all rows"]);
+		await store.close();
+	});
+
+	test("many changed rows cause one read of the whole table", async () => {
+		const store = await ProjectStore.init(join(root, "many"));
+		await store.listTasks();
+		await driverOf(store).exec(`
+			WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600)
+			INSERT INTO tasks (id, title, prompt, stage, state, created_at, updated_at)
+			SELECT 'many-' || i, 'title ' || i, 'prompt', 'todo', 'idle', i % 7, i FROM n`);
+		const reads = recordListReads(store);
+		const listed = await store.listTasks();
+		expect(reads).toEqual(["all rows"]);
+		expect(listed).toHaveLength(600);
+		expect(listed).toEqual(await store.listTasksUncached());
+		// The newest first, and for the same time the later insert first.
+		expect(listed.slice(0, 2).map((task) => task.id)).toEqual([
+			"many-594",
+			"many-587",
+		]);
+		await store.close();
+	});
+
+	test("a failure while the notes are cleared makes the next call read everything", async () => {
+		const store = await ProjectStore.init(join(root, "clear-fails"));
+		const task = await store.createTask("clear fails prompt");
+		await store.listTasks();
+		await store.updateTask(task.id, { title: "after the failure" });
+		const driver = driverOf(store);
+		const exec = driver.exec.bind(driver);
+		driver.exec = async () => {
+			// The worst case: the notes are gone, and the read number did not move.
+			await exec("DELETE FROM temp.task_list_changes");
+			driver.exec = exec;
+			throw new Error("planned failure");
+		};
+		await expect(store.listTasks()).rejects.toThrow("planned failure");
+		expect((await store.listTasks())[0]!.title).toBe("after the failure");
 		await store.close();
 	});
 

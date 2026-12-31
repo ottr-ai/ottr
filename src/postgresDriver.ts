@@ -1,11 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type ReservedSQL, SQL } from "bun";
 import { databaseConfig, safeDatabaseError } from "./postgresConfig.ts";
-import {
-	isWriteSql,
-	type SQLiteChanges,
-	type SQLiteDatabase,
-} from "./sqliteDriver.ts";
+import type { SQLiteChanges, SQLiteDatabase } from "./sqliteDriver.ts";
 import { StoreQueue, type StoreQueueScope } from "./storeQueue.ts";
 
 export type StoreDatabase = SQLiteDatabase | PostgresDatabase;
@@ -14,6 +10,19 @@ export type StoreDatabase = SQLiteDatabase | PostgresDatabase;
 const LOCK_CLASS = 0x4f545452;
 const LOCK_OBJECT = 0x50474244;
 const MAX_SAFE_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
+const WRITE_VERBS =
+	/\b(insert|update|delete|replace|vacuum|create|alter|drop|attach|detach|reindex)\b/i;
+
+/**
+ * True when the statement text names a write verb: the bump signal for `dataRev` and with
+ * it the task-list cache of a PostgreSQL store (docs/specs/task-list-cache.md). Every DML
+ * and DDL statement must name its verb, so a missed bump is impossible; a verb inside a
+ * comment or a function name only costs one extra cache rebuild.
+ */
+export function isWriteSql(text: string): boolean {
+	return WRITE_VERBS.test(text);
+}
+
 const GENERATED_IDS: Record<string, true> = {
 	turns: true,
 	events: true,
@@ -702,9 +711,9 @@ export class PostgresDatabase {
 		if (isWriteSql(text)) this.dataRev++;
 	}
 	async rollback(): Promise<void> {
-		// Same invariant as the SQLite driver: the queue calls this hook on every
-		// failed transaction (including before the interrupted-attempt retry), so the
-		// counter must move here too. Bump first: a failing backend rollback is
+		// A list read inside the transaction can have cached uncommitted rows, and the queue
+		// calls this hook on every failed transaction (including before the interrupted-attempt
+		// retry), so the counter must move here. Bump first: a failing backend rollback is
 		// exactly the state the task-list cache must not survive.
 		this.dataRev++;
 		await this.serialize(() => this.owner.rollback());

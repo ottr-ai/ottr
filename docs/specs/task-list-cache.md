@@ -1,4 +1,4 @@
-# Task-list read cache (OTTR-1438)
+# Task-list read cache (OTTR-1438, OTTR-1694)
 
 ## Goal
 
@@ -17,24 +17,51 @@ state build. On the 2026-12-10 compose stack this read 577 MB/s with zero turns 
   so each list read walks their overflow pages. On the copy: list query 78 ms, `SELECT id FROM
   tasks` 0 ms.
 
-## Design: driver-seam write counter + raw-row cache
+Measured again on 2026-12-30 (OTTR-1694), with 8 to 10 running cards:
 
-1. Each driver class (`SQLiteDatabase`, `PostgresDatabase`) carries `dataRev: number`.
-   `run()` and `exec()` bump it when the statement text names a write verb (word-boundary match:
-   INSERT, UPDATE, DELETE, REPLACE, VACUUM, CREATE, ALTER, DROP, ATTACH, DETACH, REINDEX), and
-   `rollback()` bumps unconditionally. `query().get()` and `query().all()` never bump. A missed
-   bump is impossible for DML and DDL: their text must name the verb. A false positive (a verb
-   inside a comment or a function name) only costs one extra rebuild.
+- The event loop stalled 2 to 17 s in each minute. The server read the whole table `tasks` of the
+  ottr store (178 MB, 2942 rows) about one time in each second, although few rows changed.
+- The first cache used a counter that moved for each statement with a write verb. So each write to
+  `turns` or `events`, each update that matched no row, and each rollback caused a full read.
+- One full read took 403 ms. 78 MB of it went to a temp file, because SQLite sorts rows of this
+  width on the disk.
+
+## Design (SQLite): the database notes the changed rows
+
+1. `ProjectStore.open` makes two temp tables and three temp triggers after the migrations
+   (`TASK_LIST_JOURNAL`, src/store.ts). The triggers write the id of each inserted, updated or
+   deleted task row to `task_list_changes`. They fire for each write of this connection, whatever
+   its SQL text is, and only for rows that really change.
 2. `ProjectStore.listTasks()` keeps the raw list rows (the `TASK_LIST_COLUMNS` rows, before
-   `toListedTask`) in a per-instance cache with the `dataRev` value it was built at. On a call it
-   re-reads `this.db.dataRev`; an equal revision serves the cache, any other revision re-queries
-   and re-caches. `toListedTask` still runs per call, so every caller keeps today's fresh row
-   objects: no shared mutable rows, no changed array identity.
-3. `ProjectStore.listTasksUncached()` is the same query and mapping without the cache. It is the
+   `toListedTask`). Each call reads the notes with one small query:
+   - no note: it serves the cached rows;
+   - up to `TASK_LIST_MAX_CHANGES` notes: it reads only these rows by id and joins them to the
+     cached ones;
+   - more notes: it reads the whole table.
+   Then it deletes the notes and adds one to the read number in `task_list_reads`.
+3. The cache holds the read number that it was built with. A rollback takes back the notes and the
+   read number together with the task rows. So when a list read inside the failed transaction
+   cached uncommitted rows, the numbers differ, and the next call reads the whole table. A
+   transaction that did not cache anything new causes no read at all.
+4. The queries have no ORDER BY. The store sorts in memory: `created_at`, then
+   `insertion_ordinal`, both descending, as before.
+5. `toListedTask` still runs per call, so every caller keeps today's fresh row objects: no shared
+   mutable rows, no changed array identity.
+6. `ProjectStore.listTasksUncached()` is the same query and mapping without the cache. It is the
    property-test oracle and the benchmark baseline; product code does not call it.
 
-Every read and write runs through `StoreQueue` (src/storeQueue.ts), so the revision check and the
-rebuild of one `listTasks()` call cannot interleave with a write.
+The temp tables and triggers belong to the connection. They are not part of the schema, so there
+is no migration, and a backup does not hold them.
+
+## Design (PostgreSQL): the write counter
+
+`PostgresDatabase` keeps the counter of the first version. `run()` and `exec()` move `dataRev` when
+the statement text names a write verb (`isWriteSql`), and `rollback()` always moves it. A different
+value causes a full read. The query keeps its ORDER BY. No board runs on PostgreSQL yet. When one
+does, measure first.
+
+Every read and write runs through `StoreQueue` (src/storeQueue.ts), so the steps of one
+`listTasks()` call cannot interleave with a write.
 
 ## Invariants
 
@@ -42,9 +69,10 @@ rebuild of one `listTasks()` call cannot interleave with a write.
   the store's connection is the only connection. PostgreSQL serves one server per schema; that is
   the same single-dispatcher assumption the scheduler already makes — two servers on one schema
   would race dispatch today, cache or no cache.
-- Migrations and backfills write `tasks` only at open, before the first list read; the cache
-  starts empty. This covers the raw writes outside the store helpers too (auditLeads.ts:111),
-  because the counter sits at the driver seam, not at the method level.
+- Migrations rebuild `tasks` only at open, before the triggers exist; the cache starts empty.
+  Later raw writes outside the store helpers (auditLeads.ts:111) fire the triggers too.
+- No statement uses REPLACE on `tasks`. SQLite does not fire a delete trigger for a row that
+  REPLACE removes because of a conflict with a different id.
 
 ## Prompt stays on list rows
 
@@ -59,7 +87,10 @@ migration and parity burden. Rejected.
 
 - Per-write-method invalidation: hand-enumerated invalidation sets are the OTTR-1379 regression
   class, and `auditLeads.ts` already writes task rows through a raw `db.run` outside the store
-  helpers. The driver seam needs no enumeration and covers future writers.
+  helpers. The triggers need no enumeration and cover future writers.
+- A counter that moves only for statements that can change task rows (the first version of
+  OTTR-1694): it must judge SQL text, triggers and foreign keys. It grew to 880 lines with its own
+  SQL parser, and each review found one more form. SQLite knows the changed rows exactly.
 - Option B (move large columns to a side table): see "Prompt stays on list rows".
 
 ## Acceptance checks
@@ -73,14 +104,14 @@ migration and parity burden. Rejected.
 2. Property test (fast-check, fixed seed, 100 runs): after every op of a generated write sequence
    (create, update with varied patches, delete), cached `listTasks()` deep-equals
    `listTasksUncached()`. src/storeListCache.test.ts.
-3. Wrong-cache strengthening: after a write, rewinding `db.dataRev` (a simulated missed bump)
-   makes the stale cached read differ from the uncached read; the test asserts the difference and
-   that a real bump re-syncs. The property fails against this deliberately wrong cache.
-4. Focused driver test without a PG server: `dataRev` bumps on write-shaped `run`/`exec` and on
-   every `rollback()` (including a no-op rollback and a failing backend rollback), and not on
-   reads (src/postgresDriver.test.ts pattern), mirrored for SQLite (src/sqliteDriver.test.ts).
-   The store-level repro (a transaction that writes, reads the list inside itself, then throws)
-   and the property's `failed-transaction` op pin the send-back 1 defect.
+   The sequence also holds raw statements: an update of many rows, of no row, of the id and of
+   `created_at`, and a delete, each also inside a transaction that fails after a list read.
+3. Wrong-cache strengthening: after a write, deleting its note makes the cached read differ from
+   the uncached one, and the next change of the row repairs it.
+4. Read count: an update that matches no row, an insert into `events`, and a failed transaction
+   without a new cached row cause no list query. A changed, a new and a deleted task cause one
+   query for these rows. A rollback after a list read of the change causes one full read.
+5. `dataRev` of the PostgreSQL driver: src/postgresDriver.test.ts, without a server.
 
 ## Non-goals
 
@@ -92,9 +123,5 @@ migration and parity burden. Rejected.
 - Cache memory: the big store's cached raw list rows hold prompt (25.8 MB) and work_check_log
   (4.0 MB): roughly 30-35 MB RSS per large project. Accepted; the server re-reads the same bytes
   every tick today.
-- A list read inside a transaction rebuilds the cache from uncommitted rows and stamps the
-  post-write counter, so a rollback without a bump would leave it serving rows that were rolled
-  back. Both drivers bump in `rollback()` before the backend call, so a failing rollback
-  invalidates too; the queue's rollback hook (StoreQueue.transaction's only rollback path)
-  reaches the drivers on every failure, and the swallowed no-op rollback costs one extra
-  rebuild, never staleness.
+- Each task write also inserts one or two small rows into a temp table. The next list read deletes
+  them. A store that is never listed would collect them, but each open store is listed every 5 s.

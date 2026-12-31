@@ -510,7 +510,7 @@ interface TaskRow {
 type TaskListRow = Omit<
 	TaskRow,
 	"diff_text" | "details" | "report" | "diff_files"
->;
+> & { insertion_ordinal: number | bigint };
 
 /** One fork_branch row. */
 interface ForkBranchRow {
@@ -1470,8 +1470,40 @@ const TASK_LIST_COLUMNS = [
 	// revision is not in TASK_COLUMNS (never caller-settable), so the board still gets it
 	// on list rows and can send it back with guarded edits.
 	"revision",
+	"insertion_ordinal",
 	...Object.values(TASK_COLUMNS).filter((c) => !(c in LIST_WIDE_COLUMNS)),
 ].join(", ");
+
+/** SQLite notes the id of each changed task row itself, so no SQL text must be judged
+ * (docs/specs/task-list-cache.md). Everything is temporary: it belongs to this connection,
+ * and a rollback takes back the notes and the read number like every other write. */
+const TASK_LIST_JOURNAL = `
+	CREATE TEMP TABLE task_list_changes (id TEXT);
+	CREATE TEMP TABLE task_list_reads (n INTEGER NOT NULL);
+	INSERT INTO temp.task_list_reads VALUES (0);
+	CREATE TEMP TRIGGER task_list_insert AFTER INSERT ON main.tasks BEGIN
+		INSERT INTO task_list_changes VALUES (NEW.id);
+	END;
+	CREATE TEMP TRIGGER task_list_update AFTER UPDATE ON main.tasks BEGIN
+		INSERT INTO task_list_changes VALUES (OLD.id), (NEW.id);
+	END;
+	CREATE TEMP TRIGGER task_list_delete AFTER DELETE ON main.tasks BEGIN
+		INSERT INTO task_list_changes VALUES (OLD.id);
+	END;
+`;
+
+/** More changed rows than this: one read of the whole table is the simpler choice. */
+const TASK_LIST_MAX_CHANGES = 500;
+
+/** The order of the task list: the newest first, and for the same time the later insert.
+ * No subtraction: the driver returns an integer above 2^53 as a BigInt. */
+function newestFirst(a: TaskListRow, b: TaskListRow): number {
+	const [x, y] =
+		a.created_at === b.created_at
+			? [a.insertion_ordinal, b.insertion_ordinal]
+			: [a.created_at, b.created_at];
+	return x < y ? 1 : -1;
+}
 
 const TURN_COLUMNS: Record<keyof TurnPatch, string> = {
 	endedAt: "ended_at",
@@ -1864,13 +1896,11 @@ export class ProjectStore {
 	 * migrated database. */
 	backfill: Promise<void> = Promise.resolve();
 
-	/** Raw TASK_LIST_COLUMNS rows of the last list read, and the driver write counter
-	 * they were read at (docs/specs/task-list-cache.md): every write through this
-	 * store's connection bumps the counter at the driver seam, so an equal counter
-	 * means the rows are current. toListedTask still maps per call, so callers keep
-	 * today's fresh row objects and no mutable state is shared. */
-	private taskListCache: TaskListRow[] | null = null;
-	private taskListCacheRev = -1;
+	/** Raw TASK_LIST_COLUMNS rows of the last list read (docs/specs/task-list-cache.md),
+	 * and the number they are current for: the read number of the journal (SQLite) or the
+	 * write counter of the driver (PostgreSQL). toListedTask still maps per call, so
+	 * callers keep today's fresh row objects and no mutable state is shared. */
+	private taskListCache: { n: number; rows: TaskListRow[] } | null = null;
 
 	private constructor(projectPath: string, db: StoreDatabase) {
 		this.path = projectPath;
@@ -3419,6 +3449,8 @@ export class ProjectStore {
 					"blocking",
 					"ALTER TABLE pr_review_runs ADD COLUMN blocking INTEGER NOT NULL DEFAULT 1",
 				);
+				// Last: a migration above can rebuild tasks, and that drops its temp triggers.
+				await db.exec(TASK_LIST_JOURNAL);
 			});
 			return await store.finishOpen();
 		} catch (error) {
@@ -5641,33 +5673,81 @@ export class ProjectStore {
 	}
 
 	async listTasks(): Promise<ListedTask[]> {
-		return this.queue.run(async () => {
-			const rev = this.db.dataRev;
-			if (this.taskListCache === null || this.taskListCacheRev !== rev) {
-				this.taskListCache = await this.queryTaskListRows();
-				this.taskListCacheRev = rev;
-			}
-			return this.taskListCache.map((row) => toListedTask(this.name, row));
-		});
+		return this.queue.run(async () =>
+			(await this.currentTaskListRows()).map((row) =>
+				toListedTask(this.name, row),
+			),
+		);
 	}
 
 	/** The list read with no cache: the pre-OTTR-1438 path. The property-test oracle
 	 * and the benchmark baseline (scripts/bench-list-reads.ts); product code does
 	 * not call it. */
 	async listTasksUncached(): Promise<ListedTask[]> {
-		return this.queue.run(async () => {
-			return (await this.queryTaskListRows()).map((row) =>
+		return this.queue.run(async () =>
+			(await this.queryTaskListRows()).map((row) =>
 				toListedTask(this.name, row),
-			);
-		});
+			),
+		);
 	}
 
-	private async queryTaskListRows(): Promise<TaskListRow[]> {
-		return await this.db
-			.query<TaskListRow, []>(
-				`SELECT ${TASK_LIST_COLUMNS} FROM tasks ORDER BY created_at DESC, insertion_ordinal DESC`,
+	/** The cached list rows, after a new read of only those rows that changed. */
+	private async currentTaskListRows(): Promise<TaskListRow[]> {
+		const cache = this.taskListCache;
+		if (this.db instanceof PostgresDatabase) {
+			const n = this.db.dataRev;
+			if (cache?.n === n) return cache.rows;
+			const rows = await this.queryTaskListRows();
+			this.taskListCache = { n, rows };
+			return rows;
+		}
+		const notes = await this.db
+			.query<{ n: number; id: string | null }, []>(
+				"SELECT DISTINCT n, id FROM temp.task_list_reads LEFT JOIN temp.task_list_changes",
 			)
 			.all();
+		const n = notes[0]?.n ?? 0;
+		const ids = notes.flatMap(({ id }) => (id === null ? [] : [id]));
+		// A different read number: a rollback took back the changes that this cache read.
+		const usable = cache !== null && cache.n === n;
+		if (usable && ids.length === 0) return cache.rows;
+		const changed = new Set(ids);
+		const rows =
+			usable && ids.length <= TASK_LIST_MAX_CHANGES
+				? [
+						...cache.rows.filter((row) => !changed.has(row.id)),
+						...(await this.queryTaskListRows(ids)),
+					].sort(newestFirst)
+				: await this.queryTaskListRows();
+		// No cache while the notes change: a failure here makes the next call read everything.
+		this.taskListCache = null;
+		await this.db.exec(
+			"DELETE FROM temp.task_list_changes; UPDATE temp.task_list_reads SET n = n + 1",
+		);
+		this.taskListCache = { n: n + 1, rows };
+		return rows;
+	}
+
+	/** Every list row, or only the rows of `ids` (SQLite), the newest first. */
+	private async queryTaskListRows(ids?: string[]): Promise<TaskListRow[]> {
+		const read = `SELECT ${TASK_LIST_COLUMNS} FROM tasks`;
+		if (this.db instanceof PostgresDatabase)
+			return await this.db
+				.query<TaskListRow, []>(
+					`${read} ORDER BY created_at DESC, insertion_ordinal DESC`,
+				)
+				.all();
+		// No ORDER BY: SQLite writes these wide rows to a temp file to sort them, 78 MB for
+		// each read of the ottr store (2026-12-30).
+		const rows =
+			ids === undefined
+				? await this.db.query<TaskListRow, []>(read).all()
+				: await this.db
+						.query<TaskListRow, [string]>(
+							`${read} WHERE id IN (SELECT value FROM json_each(?))`,
+						)
+						.all(JSON.stringify(ids));
+		return rows.sort(newestFirst);
 	}
 
 	async claimTurn(
