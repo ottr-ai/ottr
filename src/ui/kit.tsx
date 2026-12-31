@@ -1353,8 +1353,8 @@ const ZOOM_TAP_PX = 20;
 
 /**
  * Anchor-preserving zoom: the image point under the cursor stays under it after the scale change.
- * rect is the image's untransformed layout box, not getBoundingClientRect()'s transformed one
- * (the committed layout cache converts).
+ * rect is the image's untransformed layout box, as layoutNow derives it from the
+ * transform-free wrapper box and the image's layout offset.
  */
 export function zoomAt(
 	z: ZoomState,
@@ -1416,8 +1416,16 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 		type: string;
 	} | null>(null);
 	useEffect(() => {
-		zoomRef.current = { scale: 1, x: 0, y: 0 };
-		setZoom({ scale: 1, x: 0, y: 0 });
+		// Reset from a micro task, not from this effect body: flushSync inside the
+		// commit phase cannot flush, and resetting from a micro task keeps the DOM
+		// and the applied zoom paired across the whole reset (the old state stays
+		// paired until the micro task, and the identity commits synchronously there).
+		queueMicrotask(() => {
+			zoomRef.current = { scale: 1, x: 0, y: 0 };
+			flushSync(() => {
+				setZoom({ scale: 1, x: 0, y: 0 });
+			});
+		});
 	}, [src]);
 
 	/** Applies next through clampPan and returns the applied state. The setZoom
@@ -1435,16 +1443,16 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 		return applied;
 	}, []);
 
-	/** The image's untransformed layout origin right now: the fresh visual box minus
-	 *  the applied translation. No origin is cached between events, so a viewport or
-	 *  dialog move cannot leave a stale one behind, and the synchronous commits keep
-	 *  the subtraction paired with the box. */
+	/** The image's untransformed layout origin right now, from geometry that never
+	 *  involves the zoom state: the wrapper box (the wrapper carries no transform)
+	 *  plus the image's layout offset inside it. Transform and layout state cannot
+	 *  desync this read, so no commit or reset timing can shift a zoom anchor. */
 	const layoutNow = useCallback((): { left: number; top: number } => {
 		const img = imgRef.current;
-		if (img === null) return { left: 0, top: 0 };
-		const r = img.getBoundingClientRect();
-		const z = zoomRef.current;
-		return { left: r.left - z.x, top: r.top - z.y };
+		const wrap = wrapRef.current;
+		if (img === null || wrap === null) return { left: 0, top: 0 };
+		const r = wrap.getBoundingClientRect();
+		return { left: r.left + img.offsetLeft, top: r.top + img.offsetTop };
 	}, []);
 
 	const zoomBy = useCallback(
@@ -1640,7 +1648,7 @@ export function ZoomableImage({ src, alt }: { src: string; alt: string }) {
 		<div
 			className="zoomable"
 			ref={wrapRef}
-			style={{ cursor }}
+			style={{ cursor, position: "relative" }}
 			onPointerDown={onPointerDown}
 			onPointerMove={onPointerMove}
 			onPointerUp={onPointerUp}

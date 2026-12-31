@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as fc from "fast-check";
 import { type Node as HappyNode, Window } from "happy-dom";
-import { act } from "react";
+import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
@@ -170,12 +170,15 @@ function transformOf(img: HTMLElement): {
 	return { x: Number(m[1]), y: Number(m[2]), s: Number(m[3]) };
 }
 
-/** happy-dom computes no layout: mirror the browser's transformed box for the
- *  800x600 stub image. The component uses transformOrigin "0 0", so the box sits
- *  at the viewport origin plus the translate; a test moves `viewport` between
- *  events to model a moved dialog, and the component reads the moved box. */
+/** happy-dom computes no layout: mirror the browser's geometry for the 800x600
+ *  stub image. The image's transformed box sits at the viewport origin plus the
+ *  translate (transformOrigin "0 0"); the wrapper carries no transform, so its
+ *  box is the image's layout box and moves only with `viewport`; offsetLeft and
+ *  offsetTop are layout values and stay 0. A test moves `viewport` between
+ *  events to model a moved dialog, and the component reads the moved geometry. */
 function movableStub(
 	img: HTMLElement,
+	wrap: HTMLElement,
 	viewport: { left: number; top: number },
 ): void {
 	Object.defineProperty(img, "offsetWidth", {
@@ -186,6 +189,26 @@ function movableStub(
 		value: 600,
 		configurable: true,
 	});
+	Object.defineProperty(img, "offsetLeft", {
+		value: 0,
+		configurable: true,
+	});
+	Object.defineProperty(img, "offsetTop", {
+		value: 0,
+		configurable: true,
+	});
+	wrap.getBoundingClientRect = () =>
+		({
+			left: viewport.left,
+			top: viewport.top,
+			right: viewport.left + 800,
+			bottom: viewport.top + 600,
+			width: 800,
+			height: 600,
+			x: viewport.left,
+			y: viewport.top,
+			toJSON: () => ({}),
+		}) as DOMRect;
 	img.getBoundingClientRect = () => {
 		const t = transformOf(img);
 		return {
@@ -276,7 +299,7 @@ describe("ZoomableImage", () => {
 		container.remove();
 	});
 
-	test("a new src resets the transform", () => {
+	test("a new src resets the transform", async () => {
 		// happy-dom's DOM classes do not structurally match lib.dom's; the test
 		// speaks lib types, so the boundary converts once here.
 		const container = window.document.createElement(
@@ -296,7 +319,9 @@ describe("ZoomableImage", () => {
 			);
 		});
 		expect(img.style.transform).not.toBe("translate(0px, 0px) scale(1)");
-		act(() => {
+		// The reset lands in the micro task the src effect schedules; the async act
+		// yields, so the reset has committed before the assertion.
+		await act(async () => {
 			root.render(<ZoomableImage src="/b.png" alt="Attachment, full size" />);
 		});
 		expect(img.style.transform).toBe("translate(0px, 0px) scale(1)");
@@ -310,7 +335,7 @@ describe("ZoomableImage", () => {
 		const img = container.querySelector("img") as HTMLElement;
 		const [zoomIn] = [...container.querySelectorAll("button")];
 		if (zoomIn === undefined) throw new Error("zoom button missing");
-		movableStub(img, { left: 0, top: 0 });
+		movableStub(img, wrap, { left: 0, top: 0 });
 		act(() => {
 			zoomIn.dispatchEvent(
 				new window.Event("click", { bubbles: true }) as unknown as Event,
@@ -340,8 +365,9 @@ describe("ZoomableImage", () => {
 
 	test("+ zoom keeps the anchored image center across clicks", () => {
 		const { container, root } = render();
+		const wrap = container.querySelector(".zoomable") as HTMLElement;
 		const img = container.querySelector("img") as HTMLElement;
-		movableStub(img, { left: 0, top: 0 });
+		movableStub(img, wrap, { left: 0, top: 0 });
 		const [zoomIn] = [...container.querySelectorAll("button")];
 		if (zoomIn === undefined) throw new Error("zoom button missing");
 		act(() => {
@@ -367,7 +393,7 @@ describe("ZoomableImage", () => {
 		const { container, root } = render();
 		const wrap = container.querySelector(".zoomable") as HTMLElement;
 		const img = container.querySelector("img") as HTMLElement;
-		movableStub(img, { left: 0, top: 0 });
+		movableStub(img, wrap, { left: 0, top: 0 });
 		act(() => {
 			img.dispatchEvent(pointerEvent("pointerdown", 1, 100, 300));
 		});
@@ -392,7 +418,7 @@ describe("ZoomableImage", () => {
 		const { container, root } = render();
 		const wrap = container.querySelector(".zoomable") as HTMLElement;
 		const img = container.querySelector("img") as HTMLElement;
-		movableStub(img, { left: 0, top: 0 });
+		movableStub(img, wrap, { left: 0, top: 0 });
 		act(() => {
 			img.dispatchEvent(pointerEvent("pointerdown", 1, 100, 300));
 		});
@@ -440,7 +466,7 @@ describe("ZoomableImage", () => {
 		const wrap = container.querySelector(".zoomable") as HTMLElement;
 		const img = container.querySelector("img") as HTMLElement;
 		const viewport = { left: 0, top: 0 };
-		movableStub(img, viewport);
+		movableStub(img, wrap, viewport);
 		const wheel = (dy: number, cx: number, cy: number): Event => {
 			const e = new window.Event("wheel", {
 				bubbles: true,
@@ -478,9 +504,10 @@ describe("ZoomableImage", () => {
 
 	test("double-tap zoom keeps the anchored point when the dialog moved between taps", () => {
 		const { container, root } = render();
+		const wrap = container.querySelector(".zoomable") as HTMLElement;
 		const img = container.querySelector("img") as HTMLElement;
 		const viewport = { left: 0, top: 0 };
-		movableStub(img, viewport);
+		movableStub(img, wrap, viewport);
 		act(() => {
 			img.dispatchEvent(pointerEvent("pointerdown", 1, 400, 300));
 		});
@@ -504,7 +531,7 @@ describe("ZoomableImage", () => {
 		const wrap = container.querySelector(".zoomable") as HTMLElement;
 		const img = container.querySelector("img") as HTMLElement;
 		const viewport = { left: 0, top: 0 };
-		movableStub(img, viewport);
+		movableStub(img, wrap, viewport);
 		act(() => {
 			img.dispatchEvent(pointerEvent("pointerdown", 1, 100, 300));
 		});
@@ -529,6 +556,70 @@ describe("ZoomableImage", () => {
 		const t = transformOf(img);
 		expect((125 - (100 + t.x)) / t.s).toBeCloseTo(150, 9);
 		expect((300 - (100 + t.y)) / t.s).toBeCloseTo(300, 9);
+		act(() => root.unmount());
+		container.remove();
+	});
+
+	test("wheel zoom right after a src change anchors at the true layout origin", async () => {
+		// The reset race: the src effect resets the applied zoom before React
+		// commits the reset transform. A wheel event in that interval once mixed
+		// the old translation into the layout origin and shifted the anchor.
+		const container = window.document.createElement(
+			"div",
+		) as unknown as HTMLDivElement;
+		window.document.body.append(container as unknown as HappyNode);
+		const root = createRoot(container);
+		const fireRef: { current: () => void } = { current: () => {} };
+		function Harness({ src }: { src: string }) {
+			// The parent's passive effect runs after the child's src effect in the
+			// same flush, so a wheel dispatched here sees the reset ref while the
+			// reset transform is not committed yet.
+			useEffect(() => {
+				fireRef.current();
+			}, [src]);
+			return <ZoomableImage src={src} alt="Attachment, full size" />;
+		}
+		act(() => {
+			root.render(<Harness src="/a.png" />);
+		});
+		const wrap = container.querySelector(".zoomable") as HTMLElement;
+		const img = container.querySelector("img") as HTMLElement;
+		movableStub(img, wrap, { left: 0, top: 0 });
+		const [zoomIn] = [...container.querySelectorAll("button")];
+		if (zoomIn === undefined) throw new Error("zoom button missing");
+		act(() => {
+			zoomIn.dispatchEvent(
+				new window.Event("click", { bubbles: true }) as unknown as Event,
+			);
+		});
+		expect(img.style.transform).toBe("translate(-100px, -75px) scale(1.25)");
+		const wheel = (dy: number, cx: number, cy: number): Event => {
+			const e = new window.Event("wheel", {
+				bubbles: true,
+			}) as unknown as Event;
+			Object.assign(e, {
+				deltaY: dy,
+				clientX: cx,
+				clientY: cy,
+				deltaMode: 0,
+			});
+			return e;
+		};
+		let fired = false;
+		await act(async () => {
+			root.render(<Harness src="/b.png" />);
+			fireRef.current = () => {
+				if (fired) return;
+				fired = true;
+				wrap.dispatchEvent(wheel(-240, 400, 300));
+			};
+		});
+		expect(fired).toBe(true);
+		// The wheel may zoom the old state while it is still paired with the DOM,
+		// but the src reset wins the race: the new screenshot starts unzoomed, so
+		// the stale-origin anchor the old code computed can never survive into the
+		// state the user sees.
+		expect(img.style.transform).toBe("translate(0px, 0px) scale(1)");
 		act(() => root.unmount());
 		container.remove();
 	});
