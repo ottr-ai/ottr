@@ -25,6 +25,33 @@ const otherLine =
 function realDockerfile(): string {
 	return readFileSync(join(root, "Dockerfile.worker"), "utf8");
 }
+/**
+ * A pin that no bump card will ever ship: the bump simulations replace the
+ * shipped pin with it, so a later real bump cannot collide with the
+ * literal.
+ */
+const SIMULATED_PIN = "9.9.9-simulated";
+
+/**
+ * The Dockerfile text with its ARG OMP_VERSION pin replaced, whatever pin
+ * it ships. Throws when the text holds no pin, or when the replacement
+ * changes nothing, so a bumped-pin test can never pass against an
+ * unmodified file.
+ */
+function bumpedDockerfile(file: string, to: string): string {
+	const shipped = file.match(/^ARG OMP_VERSION=(\S+)$/m)?.[1];
+	if (shipped === undefined) {
+		throw new Error("the Dockerfile holds no ARG OMP_VERSION pin");
+	}
+	const bumped = file.replace(
+		`ARG OMP_VERSION=${shipped}`,
+		`ARG OMP_VERSION=${to}`,
+	);
+	if (bumped === file) {
+		throw new Error(`the simulated bump to ${to} changed no pin`);
+	}
+	return bumped;
+}
 
 describe("grepGate", () => {
 	test("the real Dockerfile passes", () => {
@@ -35,12 +62,7 @@ describe("grepGate", () => {
 	});
 
 	test("a bumped OMP_VERSION alone still passes", () => {
-		const file = realDockerfile().replace(
-			"ARG OMP_VERSION=19.8.14",
-			"ARG OMP_VERSION=19.9.0",
-		);
-		expect(file).toContain("ARG OMP_VERSION=19.9.0");
-		const result = grepGate(file);
+		const result = grepGate(bumpedDockerfile(realDockerfile(), SIMULATED_PIN));
 		expect(result.ok).toBe(true);
 		expect(result.output).toContain("age-gate: ok");
 	});
@@ -48,16 +70,36 @@ describe("grepGate", () => {
 	test("the gate passes with the clock at 2027-01-02 and a bumped pin", () => {
 		try {
 			setSystemTime(new Date("2027-01-02T12:00:00Z"));
-			const file = realDockerfile().replace(
-				"ARG OMP_VERSION=19.8.14",
-				"ARG OMP_VERSION=19.9.0",
+			const result = grepGate(
+				bumpedDockerfile(realDockerfile(), SIMULATED_PIN),
 			);
-			const result = grepGate(file);
 			expect(result.ok).toBe(true);
 			expect(result.output).toContain("age-gate: ok");
 		} finally {
 			setSystemTime();
 		}
+	});
+
+	test("the bump simulation works for a pin no bump card will ship", () => {
+		const alternate = realDockerfile().replace(
+			/^ARG OMP_VERSION=\S+$/m,
+			"ARG OMP_VERSION=0.0.0-fake",
+		);
+		expect(alternate).toContain("ARG OMP_VERSION=0.0.0-fake");
+		const bumped = bumpedDockerfile(alternate, "9.9.9-simulated");
+		expect(bumped).toContain("ARG OMP_VERSION=9.9.9-simulated");
+		expect(bumped).not.toContain("ARG OMP_VERSION=0.0.0-fake");
+		expect(grepGate(bumped).ok).toBe(true);
+	});
+
+	test("the bump simulation refuses a bump that changes no pin", () => {
+		const already = realDockerfile().replace(
+			/^ARG OMP_VERSION=\S+$/m,
+			"ARG OMP_VERSION=9.9.9-simulated",
+		);
+		expect(() => bumpedDockerfile(already, "9.9.9-simulated")).toThrow(
+			/changed no pin/,
+		);
 	});
 
 	test("an unflagged install line fails with the count and the line", () => {
