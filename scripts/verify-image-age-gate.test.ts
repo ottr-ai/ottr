@@ -32,23 +32,32 @@ function realDockerfile(): string {
  */
 const SIMULATED_PIN = "9.9.9-simulated";
 
+/** The Dockerfile's ARG OMP_VERSION line, or undefined when it has none. */
+function pinnedLine(file: string): string | undefined {
+	return file.match(/^ARG OMP_VERSION=\S+$/m)?.[0];
+}
+
 /**
- * The Dockerfile text with its ARG OMP_VERSION pin replaced, whatever pin
- * it ships. Throws when the text holds no pin, or when the replacement
- * changes nothing, so a bumped-pin test can never pass against an
- * unmodified file.
+ * The Dockerfile text with its ARG OMP_VERSION line replaced, whatever pin
+ * it ships. The replacement runs on the same line-anchored match that
+ * pinnedLine reads, so pin text in a comment or another line never
+ * hijacks it, and the result is re-parsed with that anchor: the helper
+ * throws unless the text now carries exactly the target pin, so a
+ * bumped-pin test can never pass against an unmodified or half-changed
+ * file. It refuses a text that holds no pin line and a text whose pin is
+ * already the target.
  */
 function bumpedDockerfile(file: string, to: string): string {
-	const shipped = file.match(/^ARG OMP_VERSION=(\S+)$/m)?.[1];
-	if (shipped === undefined) {
+	const target = `ARG OMP_VERSION=${to}`;
+	if (pinnedLine(file) === undefined) {
 		throw new Error("the Dockerfile holds no ARG OMP_VERSION pin");
 	}
-	const bumped = file.replace(
-		`ARG OMP_VERSION=${shipped}`,
-		`ARG OMP_VERSION=${to}`,
-	);
-	if (bumped === file) {
-		throw new Error(`the simulated bump to ${to} changed no pin`);
+	if (pinnedLine(file) === target) {
+		throw new Error("the simulated bump changed no pin");
+	}
+	const bumped = file.replace(/^ARG OMP_VERSION=\S+$/m, target);
+	if (pinnedLine(bumped) !== target) {
+		throw new Error(`the simulated bump to ${to} left the pin line unchanged`);
 	}
 	return bumped;
 }
@@ -99,6 +108,24 @@ describe("grepGate", () => {
 		);
 		expect(() => bumpedDockerfile(already, "9.9.9-simulated")).toThrow(
 			/changed no pin/,
+		);
+	});
+
+	test("the bump simulation ignores pin text outside the ARG line", () => {
+		const quoted = [
+			"# The bump card sets: ARG OMP_VERSION=19.8.14",
+			"ARG OMP_VERSION=19.8.14",
+			gatedLine,
+		].join("\n");
+		const bumped = bumpedDockerfile(quoted, SIMULATED_PIN);
+		expect(bumped).toMatch(/^ARG OMP_VERSION=9\.9\.9-simulated$/m);
+		expect(bumped).toContain("# The bump card sets: ARG OMP_VERSION=19.8.14");
+		expect(grepGate(bumped).ok).toBe(true);
+	});
+
+	test("the bump simulation verifies the replaced pin by re-parsing", () => {
+		expect(() => bumpedDockerfile(realDockerfile(), "$&")).toThrow(
+			/left the pin line unchanged/,
 		);
 	});
 
