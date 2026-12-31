@@ -7867,14 +7867,17 @@ describe("server ref writes (OTTR-1553)", () => {
 					main,
 				);
 				run(main, "remote", "add", "origin", bare);
+				// `init -c` does not persist the identity into the new repo's config, and
+				// the suite scrubs the host's ident env (suiteEnv.ts), so every commit
+				// here carries its own `-c` identity, like the fixtures above.
 				writeFileSync(join(main, "a"), "a");
-				run(main, "add", ".");
-				run(main, "commit", "-qm", "base");
+				run(main, ...id, "add", ".");
+				run(main, ...id, "commit", "-qm", "base");
 				run(main, "push", "-q", "origin", "main");
 				run(main, "switch", "-q", "-c", "ott/card");
 				writeFileSync(join(main, "card.txt"), "c");
-				run(main, "add", ".");
-				run(main, "commit", "-qm", "card work");
+				run(main, ...id, "add", ".");
+				run(main, ...id, "commit", "-qm", "card work");
 				expect(run(main, "rev-parse", "--show-object-format").trim()).toBe(
 					"sha256",
 				);
