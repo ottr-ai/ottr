@@ -5179,6 +5179,7 @@ export function createTurnLoop(
 					branch,
 					base: r.commitSha,
 					copyExtra: settings.copyExtra,
+					originUrl: settings.originUrl,
 					log: async (l) => await log(`+ ${l}`),
 				});
 				await store.transaction(async () => {
@@ -7556,6 +7557,7 @@ export function createTurnLoop(
 			branch,
 			base: header.base,
 			copyExtra: header.settings.copyExtra,
+			originUrl: header.settings.originUrl,
 			log,
 		});
 		const cancelled = await store.transaction(async () => {
@@ -7735,6 +7737,7 @@ export function createTurnLoop(
 			branch,
 			base: branchHead,
 			copyExtra: header.settings.copyExtra,
+			originUrl: header.settings.originUrl,
 			log,
 		});
 		// A cancel that landed while the worktree was rebuilt owns the card; the
@@ -7764,6 +7767,7 @@ export function createTurnLoop(
 			branch,
 			base: header.base,
 			copyExtra: header.settings.copyExtra,
+			originUrl: header.settings.originUrl,
 			log,
 		});
 		const cancelled = await store.transaction(async () => {

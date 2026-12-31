@@ -2715,6 +2715,8 @@ export async function createWorktree(o: {
 	branch: string;
 	base: string;
 	copyExtra: string[];
+	/** The pinned origin: it has the LFS files that the project lacks (loadMissingLfs). */
+	originUrl?: string | null;
 	log: (line: string) => void | Promise<void>;
 }): Promise<void> {
 	for (const p of o.copyExtra) {
@@ -2729,13 +2731,25 @@ export async function createWorktree(o: {
 	// failing with "branch already exists".
 	let added = await addWorktree(o);
 	await o.log(`worktree ${o.worktreePath} on ${o.branch}`);
+	const firstCheckout = async (anchor: GitAnchor): Promise<void> => {
+		if (o.originUrl) {
+			try {
+				const loaded = await loadMissingLfs(
+					o.mainPath,
+					o.originUrl,
+					`refs/heads/${o.branch}`,
+				);
+				if (loaded > 0) await o.log(`loaded ${loaded} LFS file(s) from origin`);
+			} catch (e) {
+				// The checkout decides: it fails and names a file that it really needs.
+				await o.log(`! ${errmsg(e)}`);
+			}
+		}
+		await checkoutFresh(o.worktreePath, anchor);
+	};
 
 	try {
-		if (added.fresh)
-			await checkoutFresh(
-				o.worktreePath,
-				gitAnchor(o.mainPath, o.worktreePath),
-			);
+		if (added.fresh) await firstCheckout(gitAnchor(o.mainPath, o.worktreePath));
 		else {
 			const anchor = gitAnchor(o.mainPath, o.worktreePath);
 			// OTTR-1665: the reuse skipped checkoutFresh unconditionally, so a create
@@ -2755,7 +2769,7 @@ export async function createWorktree(o: {
 					log: o.log,
 				});
 				added = await addWorktree(o);
-				await checkoutFresh(o.worktreePath, anchor);
+				await firstCheckout(anchor);
 			}
 		}
 		const copied = await copyUntracked(o);
@@ -4185,9 +4199,18 @@ export async function lfsPointerOids(
 		)
 			small.push(oid);
 	}
-	if (small.length === 0) return [];
-	const buf = await catFileBatch(mainPath, small);
-	const oids = new Set<string>();
+	return [...(await readLfsPointers(mainPath, small)).keys()];
+}
+
+/** The LFS pointers among `shas`, as oid and pointer text. Every sha names a blob below
+ * LFS_POINTER_MAX_BYTES. */
+async function readLfsPointers(
+	mainPath: string,
+	shas: readonly string[],
+): Promise<Map<string, string>> {
+	const pointers = new Map<string, string>();
+	if (shas.length === 0) return pointers;
+	const buf = await catFileBatch(mainPath, shas);
 	let at = 0;
 	while (at < buf.length) {
 		const nl = buf.indexOf(10, at);
@@ -4200,12 +4223,13 @@ export async function lfsPointerOids(
 		const size = Number(m[2]);
 		if (at + size > buf.length) break;
 		// latin1: 1 byte = 1 char, so the ASCII pointer text matches at the exact offsets.
-		const oid = LFS_POINTER_RE.exec(buf.toString("latin1", at, at + size))?.[1];
-		if (oid !== undefined) oids.add(oid);
+		const text = buf.toString("latin1", at, at + size);
+		const oid = LFS_POINTER_RE.exec(text)?.[1];
+		if (oid !== undefined) pointers.set(oid, text);
 		at += size;
 		if (buf[at] === 10) at++; // --batch ends each object with a newline
 	}
-	return [...oids];
+	return pointers;
 }
 
 /**
@@ -4380,33 +4404,142 @@ export async function pushLfsObjects(
 	authEnv?: Record<string, string>,
 ): Promise<{ error: string; output?: string } | null> {
 	if ((await lfsPointerOids(mainPath, tip, base)).length === 0) return null;
-	if (/^https?:\/\//i.test(originUrl)) {
-		const r = await git(
-			[
-				...(await lfsEndpointPin(mainPath, originUrl)),
-				"lfs",
-				"push",
-				originUrl,
-				refName,
-			],
-			mainPath,
-			undefined,
-			authEnv,
-		);
-		if (r.code !== 0) return pushFailure(r);
-		return null;
-	}
+	const remote = await lfsRemote(mainPath, originUrl);
+	if (remote === null) return null;
+	const r = await git(
+		[...remote.pins, "lfs", "push", remote.url, refName],
+		mainPath,
+		undefined,
+		authEnv,
+	);
+	return r.code === 0 ? null : pushFailure(r);
+}
+
+/** What git-lfs gets for the pinned origin: its pins and its remote argument. null: no
+ * endpoint can be pinned (ssh), so no LFS step runs. */
+async function lfsRemote(
+	mainPath: string,
+	originUrl: string,
+): Promise<{ pins: readonly string[]; url: string } | null> {
+	if (/^https?:\/\//i.test(originUrl))
+		return { pins: await lfsEndpointPin(mainPath, originUrl), url: originUrl };
 	// A local path: the standalone file transfer (no endpoint config to plant).
-	if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(originUrl)) {
-		const r = await git(
-			["lfs", "push", `file://${originUrl}`, refName],
-			mainPath,
-			undefined,
-			authEnv,
-		);
-		if (r.code !== 0) return pushFailure(r);
+	return /^[a-z][a-z0-9+.-]*:\/\//i.test(originUrl)
+		? null
+		: { pins: [], url: `file://${originUrl}` };
+}
+
+/**
+ * Loads the LFS files of `commit` that the project's store lacks, and returns their number
+ * (OTTR-1685). The board's own checkout has no remote and no credentials, so one missing
+ * file stops a card start, for example after a push that did not go through the board.
+ *
+ * git-lfs runs in a private bare repository, so nothing that a turn planted in the project
+ * (config, attributes, hooks) reaches a process next to the credentials. The one commit
+ * there holds only the missing pointers, so git-lfs loads nothing else. It checks the hash
+ * of each file. The copy into the turn-owned store follows no symlink, and a file appears
+ * there only when it is complete. Files that arrived stay when a different one fails.
+ */
+export async function loadMissingLfs(
+	mainPath: string,
+	originUrl: string,
+	commit: string,
+): Promise<number> {
+	const tree = await git(
+		["ls-tree", "-r", "-l", "-z", "--full-tree", commit],
+		mainPath,
+	);
+	if (tree.code !== 0)
+		throw new Error(`git ls-tree failed: ${tree.stderr.trim()}`);
+	const small = new Set<string>();
+	for (const entry of tree.stdout.split("\0")) {
+		const m = /^100\d{3} blob ([0-9a-f]{40,64}) +(\d+)\t/.exec(entry);
+		if (m?.[1] !== undefined && Number(m[2]) < LFS_POINTER_MAX_BYTES)
+			small.add(m[1]);
 	}
-	return null;
+	const pointers = await readLfsPointers(mainPath, [...small]);
+	if (pointers.size === 0) return 0;
+	const common = await gitCommonDir(mainPath);
+	const fileOf = (gitDir: string, oid: string): string =>
+		path.join(gitDir, "lfs/objects", oid.slice(0, 2), oid.slice(2, 4), oid);
+	for (const [oid, text] of pointers) {
+		// git-lfs ignores empty space at the end; a longer text only shows a pointer.
+		const size = /^.*\n.*\nsize (\d+)[ \t\r\n]*$/.exec(text)?.[1];
+		const st = lstatSync(fileOf(common, oid), { throwIfNoEntry: false });
+		if (size === undefined || (st?.isFile() && st.size === Number(size)))
+			pointers.delete(oid);
+	}
+	const remote = await lfsRemote(mainPath, originUrl);
+	if (pointers.size === 0 || remote === null) return 0;
+	const refused = await checkPinnedRemote(mainPath, originUrl);
+	if (refused !== null) throw new Error(refused);
+	// With a wrong token, git-lfs 3.6.1 asks again without end. Plain git stops at once.
+	const reach = await git(["ls-remote", originUrl, "HEAD"], mainPath);
+	if (reach.code !== 0)
+		throw new Error(`LFS files did not load: ${pushFailure(reach).error}`);
+
+	const tmp = mkdtempSync(path.join(tmpdir(), "ottr-lfs-"));
+	try {
+		const files = [...pointers.values()].map(
+			(text, i) => `M 100644 inline ${i}\ndata ${text.length}\n${text}\n`,
+		);
+		await git(["init", "-q", "--bare"], tmp);
+		const made = await git(
+			["fast-import", "--quiet"],
+			tmp,
+			undefined,
+			undefined,
+			undefined,
+			`commit refs/heads/load\ncommitter ottr <ottr> 0 +0000\ndata 0\n${files.join("")}`,
+		);
+		if (made.code !== 0)
+			throw new Error(`git fast-import failed: ${made.stderr.trim()}`);
+		const args = [
+			...remote.pins,
+			"lfs",
+			"fetch",
+			remote.url,
+			"refs/heads/load",
+		];
+		// The credentials belong to the project, not to the private folder.
+		const auth =
+			hostedAuth === null
+				? networkGitAuth(mainPath)
+				: (await hostedAuth.network(mainPath, args)).env;
+		const fetched = await git(args, tmp, undefined, auth);
+		const anchor = trustedAnchor(mainPath);
+		let loaded = 0;
+		try {
+			for (const oid of pointers.keys()) {
+				const from = fileOf(tmp, oid);
+				if (!existsSync(from)) continue;
+				const to = fileOf(common, oid);
+				// The name is unique, so two card starts can load the same file.
+				const part = `${to}.${path.basename(tmp)}`;
+				try {
+					moveBelow({ anchor: tmp, file: from }, { anchor, file: part });
+					moveBelow({ anchor, file: part }, { anchor, file: to });
+				} finally {
+					removeBelow(anchor, part); // a full disk leaves a cut file
+				}
+				loaded++;
+				// shortcut: the copy of one file blocks the server, about 1 s for 1 GB; copy
+				// in the background when a project has files of several hundred MB.
+				await Bun.sleep(0);
+			}
+		} finally {
+			restoreLayoutOwners(mainPath);
+		}
+		if (loaded < pointers.size) {
+			const [reason] = redactUrlCredentials(fetched.stderr).trim().split("\n");
+			throw new Error(
+				`${pointers.size - loaded} of ${pointers.size} missing LFS file(s) did not load: ${reason || `git lfs exited ${fetched.code}`}`,
+			);
+		}
+		return loaded;
+	} finally {
+		rmSync(tmp, { recursive: true, force: true });
+	}
 }
 
 /**

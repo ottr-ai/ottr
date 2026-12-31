@@ -1848,6 +1848,20 @@ failure. The delete push (`deleteRemoteBranch`) carries no objects and runs no
 LFS step, and a worker VM's branch sync pushes into the board's own clone,
 never the origin.
 
+Git LFS before a card start (OTTR-1685): the checkout of a new card worktree runs
+without a remote and without credentials, so it finds only the LFS files that the
+project's own store holds. After a push that did not go through the board, some can
+be missing. Before the checkout, the server therefore lists the pointers of the
+card's commit with plain git. When the store lacks a file, or holds it with a wrong
+size, git-lfs loads it from the pinned origin, with the project's credentials and the
+same endpoint rule as the upload. It runs in a private folder with one commit that
+holds only the missing pointers, so it loads nothing else, and a config that a turn
+planted in the project has no effect. The server then moves each file into the store:
+it follows no symlink there, and a file appears only when it is complete. A failed
+load writes a line to the card log. The checkout then decides: it stops the card
+start and names the file, and a later start tries again. An ssh origin runs no load,
+because its endpoint cannot be pinned.
+
 The card of the dev-only **Check the board** button also runs in the server container.
 Only loopback there reaches the full board API. On the turns' host (`OTTR_BOARD_URL`), a
 worker's turn can only file cards. The board marks the check card in the project store when

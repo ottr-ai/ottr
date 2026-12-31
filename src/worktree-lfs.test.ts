@@ -1,20 +1,27 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	appendFileSync,
 	chmodSync,
+	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
+	renameSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
+	createWorktree,
 	lfsEndpointPin,
 	lfsPointerOids,
+	loadMissingLfs,
 	pushBranch,
 	pushLfsObjects,
 	serverMergePush,
@@ -88,7 +95,7 @@ function serveGitLfs(
 	const authHeaders: string[] = [];
 	const server = Bun.serve({
 		port: 0,
-		async fetch(req) {
+		async fetch(req): Promise<Response> {
 			const url = new URL(req.url);
 			const p = url.pathname;
 			if (req.method === "GET" && p.endsWith("/info/refs")) {
@@ -149,9 +156,29 @@ function serveGitLfs(
 					});
 				if (batchStatus !== 200)
 					return new Response("broken", { status: batchStatus });
-				const { objects } = (await req.json()) as {
+				const { objects, operation } = (await req.json()) as {
 					objects: { oid: string; size: number }[];
+					operation: string;
 				};
+				if (operation === "download")
+					return Response.json(
+						{
+							transfer: "basic",
+							objects: objects.map((o) => ({
+								...o,
+								...(existsSync(join(storeDir, o.oid))
+									? {
+											actions: {
+												download: {
+													href: `http://127.0.0.1:${server.port}/storage/${o.oid}`,
+												},
+											},
+										}
+									: { error: { code: 404, message: "Object does not exist" } }),
+							})),
+						},
+						{ headers: { "Content-Type": "application/vnd.git-lfs+json" } },
+					);
 				const out: {
 					transfer: string;
 					objects: {
@@ -178,6 +205,10 @@ function serveGitLfs(
 				return new Response(JSON.stringify(out), {
 					headers: { "Content-Type": "application/vnd.git-lfs+json" },
 				});
+			}
+			if (req.method === "GET" && p.startsWith("/storage/")) {
+				requests.push(`GET ${p}`);
+				return new Response(readFileSync(join(storeDir, basename(p))));
 			}
 			if (req.method === "PUT" && p.startsWith("/storage/")) {
 				const oid = p.slice("/storage/".length);
@@ -469,6 +500,19 @@ describe("serverMergePush with Git LFS", () => {
 	});
 });
 
+/** The env that the board's network git gets for one host (gitAuthEnv in gitHosts.ts). */
+const credentialEnv = (url: string, token: string): Record<string, string> => ({
+	GIT_TERMINAL_PROMPT: "0",
+	GIT_ASKPASS: "",
+	GIT_CONFIG_COUNT: "2",
+	GIT_CONFIG_KEY_0: "credential.helper",
+	GIT_CONFIG_VALUE_0: "",
+	GIT_CONFIG_KEY_1: `credential.http://${new URL(url).host}.helper`,
+	GIT_CONFIG_VALUE_1: `!f() { test "$1" = get || exit 0; printf 'username=%s\\npassword=%s\\n' "$OTTR_GIT_USER_0" "$OTTR_GIT_TOKEN_0"; }; f`,
+	OTTR_GIT_USER_0: "x-access-token",
+	OTTR_GIT_TOKEN_0: token,
+});
+
 describe("pushLfsObjects authentication", () => {
 	test("the upload authenticates exactly as the board's credential helper answers (OTTR-1109)", async () => {
 		// gitAuthEnv (gitHosts.ts) plants the per-host helper the board's pushes run
@@ -479,19 +523,8 @@ describe("pushLfsObjects authentication", () => {
 		// test pins against the same helper body.
 		const f = await fixture({ lfs: true, requireAuth: true });
 		try {
-			const host = new URL(f.url).host;
 			const token = "board-lfs-token-1234567890";
-			const authEnv: Record<string, string> = {
-				GIT_TERMINAL_PROMPT: "0",
-				GIT_ASKPASS: "",
-				GIT_CONFIG_COUNT: "2",
-				GIT_CONFIG_KEY_0: "credential.helper",
-				GIT_CONFIG_VALUE_0: "",
-				GIT_CONFIG_KEY_1: `credential.http://${host}.helper`,
-				GIT_CONFIG_VALUE_1: `!f() { test "$1" = get || exit 0; printf 'username=%s\\npassword=%s\\n' "$OTTR_GIT_USER_0" "$OTTR_GIT_TOKEN_0"; }; f`,
-				OTTR_GIT_USER_0: "x-access-token",
-				OTTR_GIT_TOKEN_0: token,
-			};
+			const authEnv = credentialEnv(f.url, token);
 			const base = await run(f.bare, "rev-parse", "main");
 			const tip = await run(f.main, "rev-parse", "refs/heads/main");
 			expect(
@@ -559,6 +592,15 @@ exit 1
 			expect(
 				await pushBranch(f.main, "main", f.url).then((r) => r.status),
 			).toBe("pushed");
+			await createWorktree({
+				mainPath: f.main,
+				worktreePath: join(f.dir, "card"),
+				branch: "ott/card",
+				base: local,
+				copyExtra: [],
+				originUrl: f.url,
+				log: () => {},
+			});
 			expect(existsSync(marker)).toBe(false);
 			expect(await run(f.bare, "rev-parse", "main")).toBe(local);
 		} finally {
@@ -1080,4 +1122,206 @@ describe("lfsEndpointPin (OTTR-1283, store nothing)", () => {
 			cleanup(f2dir, f2.close);
 		}
 	}, 20_000);
+});
+
+describe("a card start loads the LFS files that the project lacks (OTTR-1685)", () => {
+	const SPRITE = "assets/art/props/tree_oak/oak.png";
+	const BYTES = "sprite-bytes-for-the-fixture";
+	const objectOf = (gitDir: string, oid: string): string =>
+		join(gitDir, "lfs", "objects", oid.slice(0, 2), oid.slice(2, 4), oid);
+
+	/** A project after a push that did not go through the board: main names two LFS files,
+	 * the LFS server has both, and the project's own store lacks the sprite. */
+	const lacking = async (requireAuth = false) => {
+		const f = await fixture({ requireAuth });
+		writeFileSync(join(f.wt, "kept.png"), "the project has this file");
+		// Not an LFS file: a text that starts with a pointer.
+		writeFileSync(
+			join(f.wt, "sample.md"),
+			`version https://git-lfs.github.com/spec/v1\noid sha256:${"a".repeat(64)}\nsize 3\n\nThis is a pointer – é\n`,
+		);
+		await run(f.wt, "add", "kept.png", "sample.md");
+		await run(f.wt, ...id, "commit", "-q", "-m", "second file");
+		await run(f.main, "merge", "-q", "--ff-only", "ott/x");
+		const base = await run(f.main, "rev-parse", "main");
+		const gitDir = join(f.main, ".git");
+		for (const oid of [f.oid, await pointerOid(f.main, "kept.png")])
+			cpSync(objectOf(gitDir, oid), join(f.dir, "lfs-store", oid));
+		rmSync(objectOf(gitDir, f.oid));
+		const lines: string[] = [];
+		const start = (name: string, originUrl = f.url): Promise<void> =>
+			createWorktree({
+				mainPath: f.main,
+				worktreePath: join(f.dir, name),
+				branch: `ott/${name}`,
+				base,
+				copyExtra: [],
+				originUrl,
+				log: (line) => void lines.push(line),
+			});
+		const sprite = (name: string): string =>
+			readFileSync(join(f.dir, name, SPRITE), "utf8");
+		return { ...f, gitDir, lines, start, sprite };
+	};
+
+	test("only the missing file comes from origin, with the project's credentials, and it stays in the project", async () => {
+		const f = await lacking(true);
+		const asked: string[] = [];
+		setNetworkGitAuth((cwd) => {
+			asked.push(cwd);
+			return credentialEnv(f.url, "read-token");
+		});
+		try {
+			await f.start("first");
+			expect(f.sprite("first")).toBe(BYTES);
+			expect([...new Set(asked)]).toEqual([f.main]);
+			expect(f.authHeaders.at(-1)).toBe(
+				`Basic ${Buffer.from("x-access-token:read-token").toString("base64")}`,
+			);
+			expect(f.requests.filter((r) => r.startsWith("GET"))).toEqual([
+				`GET /storage/${f.oid}`,
+			]);
+			expect(readdirSync(dirname(objectOf(f.gitDir, f.oid)))).toEqual([f.oid]);
+			const sent = f.requests.length;
+			await f.start("second");
+			expect(f.sprite("second")).toBe(BYTES);
+			expect(f.requests.length).toBe(sent);
+			expect(f.lines.filter((l) => l.includes("LFS"))).toEqual([
+				"loaded 1 LFS file(s) from origin",
+			]);
+		} finally {
+			setNetworkGitAuth(() => ({}));
+			cleanup(f.dir, f.close);
+		}
+	}, 60_000);
+
+	test("no setting that a turn planted in the project reaches the load", async () => {
+		const f = await lacking();
+		const ran = join(f.dir, "planted-program-ran");
+		const evil = join(f.dir, "evil.sh");
+		writeFileSync(evil, `#!/bin/sh\ntouch "${ran}"\nexit 1\n`);
+		chmodSync(evil, 0o755);
+		await run(f.main, "config", "lfs.customtransfer.evil.path", evil);
+		await run(f.main, "config", "lfs.standalonetransferagent", "evil");
+		await run(f.main, "config", "lfs.fetchexclude", "*");
+		try {
+			await f.start("card");
+			expect(f.sprite("card")).toBe(BYTES);
+			expect(existsSync(ran)).toBe(false);
+		} finally {
+			cleanup(f.dir, f.close);
+		}
+	}, 60_000);
+
+	test("a planted link in the project's store gets no file", async () => {
+		const f = await lacking();
+		const shard = dirname(dirname(objectOf(f.gitDir, f.oid)));
+		const outside = join(f.dir, "outside");
+		mkdirSync(outside);
+		rmSync(shard, { recursive: true });
+		symlinkSync(outside, shard);
+		try {
+			await expect(f.start("card")).rejects.toThrow("oak.png");
+			// git-lfs itself makes an empty folder there during the checkout.
+			const files = readdirSync(outside, {
+				recursive: true,
+				withFileTypes: true,
+			}).filter((e) => !e.isDirectory());
+			expect(files).toEqual([]);
+			expect(f.lines.join("\n")).toContain("refusing");
+		} finally {
+			cleanup(f.dir, f.close);
+		}
+	}, 60_000);
+
+	test("a file that origin lacks stops the start and names it, and a later start works", async () => {
+		const f = await lacking();
+		const held = join(f.dir, "lfs-store", f.oid);
+		renameSync(held, `${held}.away`);
+		try {
+			await expect(f.start("card")).rejects.toThrow("oak.png");
+			expect(f.lines.join("\n")).toContain(
+				`1 of 1 missing LFS file(s) did not load: [${f.oid}] Object does not exist`,
+			);
+			expect(existsSync(join(f.dir, "card"))).toBe(false);
+			renameSync(`${held}.away`, held);
+			await f.start("card");
+			expect(f.sprite("card")).toBe(BYTES);
+		} finally {
+			cleanup(f.dir, f.close);
+		}
+	}, 60_000);
+
+	test("a pointer without its last line break loads too, as in git-lfs", async () => {
+		const f = await lacking();
+		const bytes = "written by a different tool";
+		const oid = createHash("sha256").update(bytes).digest("hex");
+		writeFileSync(join(f.dir, "lfs-store", oid), bytes);
+		const pointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize ${bytes.length}`;
+		writeFileSync(join(f.wt, "loose.png"), pointer);
+		// Past the clean filter, so git stores exactly this text.
+		const blob = await run(
+			f.wt,
+			"hash-object",
+			"-w",
+			"--no-filters",
+			"loose.png",
+		);
+		const entry = `100644,${blob},loose.png`;
+		await run(f.wt, "update-index", "--add", "--cacheinfo", entry);
+		await run(f.wt, ...id, "commit", "-q", "-m", "loose pointer");
+		// A commit can run the clean filter again, and that stores the sprite once more.
+		rmSync(objectOf(f.gitDir, f.oid), { force: true });
+		try {
+			expect(await run(f.wt, "cat-file", "-s", "HEAD:loose.png")).toBe(
+				String(pointer.length),
+			);
+			const tip = await run(f.wt, "rev-parse", "HEAD");
+			expect(await loadMissingLfs(f.main, f.url, tip)).toBe(2);
+			expect(readFileSync(objectOf(f.gitDir, oid), "utf8")).toBe(bytes);
+		} finally {
+			cleanup(f.dir, f.close);
+		}
+	}, 60_000);
+
+	test("a wrong sign-in ends the load after a few requests", async () => {
+		const f = await lacking();
+		let asked = 0;
+		const refusing = Bun.serve({
+			port: 0,
+			fetch: () => {
+				asked++;
+				return new Response("", {
+					status: 401,
+					headers: { "WWW-Authenticate": `Basic realm="git"` },
+				});
+			},
+		});
+		const url = `http://127.0.0.1:${refusing.port}/origin.git`;
+		setNetworkGitAuth(() => credentialEnv(url, "expired-token"));
+		try {
+			await expect(f.start("card", url)).rejects.toThrow("oak.png");
+			expect(f.lines.join("\n")).toContain("Authentication failed");
+			expect(asked).toBeLessThan(5);
+		} finally {
+			setNetworkGitAuth(() => ({}));
+			refusing.stop(true);
+			cleanup(f.dir, f.close);
+		}
+	}, 60_000);
+
+	test("a local origin replaces a file that was cut off in the project's store", async () => {
+		const f = await lacking();
+		const at = objectOf(f.bare, f.oid);
+		mkdirSync(dirname(at), { recursive: true });
+		cpSync(join(f.dir, "lfs-store", f.oid), at);
+		writeFileSync(objectOf(f.gitDir, f.oid), BYTES.slice(0, 7));
+		try {
+			await f.start("card", f.bare);
+			expect(f.sprite("card")).toBe(BYTES);
+			expect(f.requests).toEqual([]);
+		} finally {
+			cleanup(f.dir, f.close);
+		}
+	}, 60_000);
 });
