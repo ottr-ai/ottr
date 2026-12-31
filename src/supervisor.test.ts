@@ -4911,6 +4911,59 @@ describe("retroPass", () => {
 		expect(await kidsOf(store, t)).toHaveLength(1);
 		await store.close();
 	});
+
+	test("retro facts read the retro cards' details with one query", async () => {
+		const dir = join(root, "retro-facts-batched");
+		const store = await ProjectStore.open(dir);
+		const { t, doneAt } = await doneCard(store);
+		// Fifty settled retro cards with distinct stored lessons: their details feed the
+		// facts' lessons section, and each card used to cost a per-card getTask read.
+		// They settle below the tick's retroSince (retroSince = doneAt - 60s), so their
+		// own retro passes never run and the only reader of their rows is the facts'
+		// one retroDetails query.
+		const retroIds: string[] = [];
+		for (let i = 0; i < 50; i++) {
+			const r = await store.createTask(
+				`Retro of card ${i}\n...`,
+				null,
+				"retro",
+			);
+			await store.updateTask(r.id, {
+				stage: "done",
+				details: `## Report\n...\n\n## Lessons queued\n- lesson-${i}: batch the store reads`,
+			});
+			retroIds.push(r.id);
+		}
+		await store.db.run(
+			"UPDATE tasks SET done_at = ? WHERE kind = 'retro'",
+			[doneAt - 120_000],
+		);
+		// Spy on the store read: the details must come from the one retroDetails query,
+		// so no call may touch a retro child row.
+		const getTaskCalls: string[] = [];
+		const realGetTask = store.getTask.bind(store);
+		store.getTask = async (id: string) => {
+			getTaskCalls.push(id);
+			return realGetTask(id);
+		};
+		// The details ride one query per retroFacts run: exactly one call for the
+		// whole tick, no matter how many retro rows the facts map over.
+		let detailsQueries = 0;
+		const realRetroDetails = store.retroDetails.bind(store);
+		store.retroDetails = async () => {
+			detailsQueries += 1;
+			return realRetroDetails();
+		};
+		const ops = fakeOps();
+		await retroTick(store, ops, doneAt);
+		expect(getTaskCalls.some((id) => retroIds.includes(id))).toBe(false);
+		expect(detailsQueries).toBe(1);
+		// The filed retro's handoff carries the stored lessons, so the one query fed it.
+		const kids = await kidsOf(store, t);
+		expect(kids).toHaveLength(1);
+		expect(kids[0]!.prompt).toContain("lesson-0: batch the store reads");
+		await store.close();
+	});
 });
 
 // ---- Dependabot pass --------------------------------------------------------

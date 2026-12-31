@@ -132,7 +132,8 @@ try {
   await store.finishTurnState(turn.id, { endedAt: 4294967296125, exitCode: 0, error: 'synthetic failure' });
   assert.equal((await store.events()).filter(event => event.kind === 'error' && event.detail === 'synthetic failure').length, 1);
   assert.equal((await store.listTurns(first.id))[0].endedAt, 4294967296125);
-  assert.equal((await store.lastSettledTurn(first.id)).exitCode, 0);
+  // lastSettledTurn ships batched now: the newest settled turn rides boardCardFacts.
+  assert.equal((await store.boardCardFacts()).turns.get(first.id)?.settled?.exitCode, 0);
   const cost = 0.123456789012345;
   await store.transaction(() => db.run('UPDATE turns SET cost = ?, tokens_in = ? WHERE id = ?', [cost, 4294967296123, turn.id]));
   assert.equal((await store.perfFacts()).turns[0].cost, cost);

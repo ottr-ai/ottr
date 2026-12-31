@@ -605,10 +605,19 @@ describe("boardCardFacts", () => {
 			model: "a/live",
 		});
 		expect(facts.turns.get(running.id)!.lastWorkOutcome).toBeNull();
+		// An open turn alone is not settled yet.
+		expect(facts.turns.get(running.id)!.settled).toBeNull();
 		const answeredFacts = facts.turns.get(answered.id)!;
 		expect(answeredFacts.openTurn).toBeNull();
 		expect(answeredFacts.lastModel).toBe("a/two");
 		expect(answeredFacts.lastWorkOutcome).toBe("answered");
+		// The newest settled turn is lastSettledTurn's answer: the last ended turn in id order.
+		expect(answeredFacts.settled).toEqual({
+			id: a2.id,
+			error: null,
+			outcome: "answered",
+			exitCode: null,
+		});
 		const notAnsweredFacts = facts.turns.get(notAnswered.id)!;
 		expect(notAnsweredFacts.lastModel).toBe("a/three");
 		expect(notAnsweredFacts.lastWorkOutcome).toBe("ready");
@@ -616,6 +625,7 @@ describe("boardCardFacts", () => {
 			openTurn: null,
 			lastModel: null,
 			lastWorkOutcome: null,
+			settled: null,
 		});
 		// Titles ship raw; the stored value arrives for the named task only.
 		await store.nameTask(silent.id, "**Named by the tracker**");
@@ -645,6 +655,72 @@ describe("boardCardFacts", () => {
 				(await store.boardCardFacts()).titles.get(task.id) ?? null,
 			),
 		).toBe("Named once");
+		await store.close();
+	});
+
+	test("boardCardFacts carries each task's title_source beside its stored title", async () => {
+		const store = await open(join(root, "board-facts-title-sources"));
+		// The tracker's prepare-phase generation or a transcript title stores source "draft".
+		const draft = await store.createTask("draft-sourced card");
+		await store.nameTask(draft.id, "**Draft name**");
+		// A fixed turn name or the run agent's rename stores source "work", final.
+		const work = await store.createTask("work-sourced card");
+		await store.nameTask(work.id, "Work name", "work");
+		// No stored title anywhere: both maps read null.
+		const unnamed = await store.createTask("never named");
+		const facts = await store.boardCardFacts();
+		expect(facts.titles.get(draft.id)).toBe("**Draft name**");
+		expect(facts.titleSources.get(draft.id)).toBe("draft");
+		expect(facts.titles.get(work.id)).toBe("Work name");
+		expect(facts.titleSources.get(work.id)).toBe("work");
+		expect(facts.titles.get(unnamed.id)).toBeNull();
+		expect(facts.titleSources.get(unnamed.id)).toBeNull();
+		await store.close();
+	});
+});
+
+describe("researchReports and retroDetails", () => {
+	test("researchReports returns the stored reports for the asked ids only", async () => {
+		const store = await open(join(root, "research-reports"));
+		const a = await store.createTask("with report");
+		const b = await store.createTask("without report");
+		const c = await store.createTask("not asked");
+		await store.updateTask(a.id, { report: "report a" });
+		await store.updateTask(b.id, { report: null });
+		// A subset: c stays out, and an id without a row is absent, not null.
+		const reports = await store.researchReports([a.id, b.id, "missing-id"]);
+		expect(reports.size).toBe(2);
+		expect(reports.get(a.id)).toBe((await store.getTask(a.id))?.report ?? null);
+		expect(reports.get(b.id)).toBe((await store.getTask(b.id))?.report ?? null);
+		expect(reports.has(c.id)).toBe(false);
+		expect(reports.has("missing-id")).toBe(false);
+		// Empty ids run no query and answer an empty map.
+		expect(await store.researchReports([])).toEqual(new Map());
+		await store.close();
+	});
+
+	test("retroDetails returns the retro cards' details only", async () => {
+		const store = await open(join(root, "retro-details-map"));
+		const retro = await store.createTask("Retro of a card\n...", null, "retro");
+		await store.updateTask(retro.id, {
+			details: "## Report\n...\n\n## Lessons queued\n- one",
+		});
+		const other = await store.createTask(
+			"Retro of another card\n...",
+			null,
+			"retro",
+		);
+		const work = await store.createTask("work card");
+		await store.updateTask(work.id, { details: "not a retro" });
+		const details = await store.retroDetails();
+		expect(details.size).toBe(2);
+		expect(details.get(retro.id)).toBe(
+			(await store.getTask(retro.id))?.details ?? null,
+		);
+		expect(details.get(other.id)).toBe(
+			(await store.getTask(other.id))?.details ?? null,
+		);
+		expect(details.has(work.id)).toBe(false);
 		await store.close();
 	});
 });
@@ -6431,7 +6507,7 @@ describe("arch-review changed-line coverage", () => {
 			]);
 		});
 
-		test("turnDurations returns completed turns only, with null model kept and glitch rows dropped", async () => {
+		test("boardCardFacts durations return completed turns only, with null model kept and glitch rows dropped", async () => {
 			const dir = join(root, "turn-durations");
 			const store = await open(dir);
 			const t = await store.createTask("timed");
@@ -6444,7 +6520,7 @@ describe("arch-review changed-line coverage", () => {
 			const b = await store.startTurn(t.id, "merge", "p", null);
 			await store.finishTurn(b.id, { endedAt: b.startedAt + 3000 });
 			// A still-open turn is not a duration sample.
-			await store.startTurn(t.id, "work", "p", null);
+			const stillOpen = await store.startTurn(t.id, "work", "p", null);
 			// A stamp glitch (ended before it started) is filtered, not shipped.
 			const glitch = await store.startTurn(t.id, "work", "p", null);
 			const glitchEnd = glitch.startedAt + 500;
@@ -6456,13 +6532,27 @@ describe("arch-review changed-line coverage", () => {
 				[glitchEnd],
 			);
 			raw.close();
-			const rows = (await (await open(dir)).turnDurations()).sort(
-				(x, y) => x.ms - y.ms,
-			);
+			const reopened = await open(dir);
+			const facts = await reopened.boardCardFacts();
+			const rows = [...facts.durations].sort((x, y) => x.ms - y.ms);
 			expect(rows).toEqual([
 				{ kind: "work", model: "a/one", ms: 1000 },
 				{ kind: "merge", model: null, ms: 3000 },
 			]);
+			// The turn facts stay correct alongside: the open turn is the one without an
+			// end, the settled one the last with one (the glitch row still settles it).
+			expect(facts.turns.get(t.id)).toEqual({
+				openTurn: { startedAt: stillOpen.startedAt, kind: "work", model: null },
+				lastModel: "a/one",
+				lastWorkOutcome: null,
+				settled: {
+					id: glitch.id,
+					error: null,
+					outcome: null,
+					exitCode: null,
+				},
+			});
+			await reopened.close();
 		});
 	});
 

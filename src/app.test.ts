@@ -49,6 +49,8 @@ import {
 	behindMain,
 	boardWarnings,
 	type CompletionDigest,
+	completionInputOf,
+	completionSource,
 	dependabotHeadPrefix,
 	type Entry,
 	localTmpSpace,
@@ -60,6 +62,7 @@ import {
 	SAVED_FILES_MAX_DEPTH,
 	SAVED_FILES_MAX_ENTRIES,
 	SAVED_FILES_MAX_JSON_BYTES,
+	settledTurnError,
 	storedProjectPaths,
 	tmpFull,
 	tmpFullNotice,
@@ -23216,9 +23219,15 @@ describe("web push (R1-1, R2-3)", () => {
 						.sort(),
 				).toEqual(["error", "ops", "request"]);
 				expect(await digestOf(b.m.g)).toEqual(saved);
+				// OTTR-1701: the alert pass reads no store per card, so a per-card
+				// reader's outage surfaces only on the digest path's kept read (the
+				// digest log; the batch is retained). The frame build's own reads log
+				// per project when they fail.
 				expect(
-					log.mock.calls.some(
-						([message]) => message === `project ${failed.name}:`,
+					log.mock.calls.some(([message]) =>
+						reader === "getSettings" || reader === "closed"
+							? message === `project ${failed.name}:`
+							: String(message).includes("completion digest"),
 					),
 				).toBe(true);
 			} finally {
@@ -24641,6 +24650,391 @@ describe("web push (R1-1, R2-3)", () => {
 			const res = await b.m.call("/api/inbox/seen", body);
 			expect(res.status).toBe(400);
 		}
+	});
+
+	// OTTR-1701 acceptance line: "one publish reads no store per live complete alert".
+	// A publish's alert pass must read the same state build's batched facts (byProject)
+	// instead of one getTask plus one listTurns read per live complete alert outside
+	// the Done window.
+	test("one publish reads no store per live complete alert", async () => {
+		/** One board's measured count: build `count` live complete alerts, then count
+		 * the project-store calls of ONE publish through a counting proxy. */
+		const measure = async (name: string, count: number): Promise<number> => {
+			const b = await alertBoard(name);
+			// Without a subscriber the complete events never reach the digest, so no
+			// live alert ever exists to measure.
+			await b.subscribe(`https://push.example/${name}`);
+			const ids: string[] = [];
+			for (let i = 0; i < count; i++)
+				ids.push((await b.s.createTask(`card ${i} of ${name}`)).id);
+			await publishNow(b.m.app); // baseline frame with the open cards
+			for (const id of ids)
+				await b.s.updateTask(id, { stage: "done", state: "idle" });
+			await publishNow(b.m.app); // the done transitions file the complete events
+			const from = pushSends.length;
+			await b.finishDigest(); // the digest flush turns them into live complete alerts
+			// Non-vacuity: the flush really delivered the whole burst as one digest push.
+			expect(b.sentSince(from)).toHaveLength(1);
+			expect(b.sentSince(from)[0]!.payload).toMatchObject({
+				tag: "complete",
+				body: `${count} tasks finished`,
+			});
+			// Mark every finished card read, so the Done window alone decides visibility:
+			// read cards behind the window leave the frame and become the completion
+			// candidates this test measures (loadSeenFrom's seen_answers shape).
+			const keys: string[] = [];
+			for (const id of ids) {
+				const task = await b.s.getTask(id);
+				keys.push(doneReadKey({ id, doneAt: task!.doneAt! }));
+			}
+			await b.m.g.update<string[]>("seen_answers", (current) =>
+				[
+					...new Set([...(Array.isArray(current) ? current : []), ...keys]),
+				].sort(),
+			);
+			// Wrap the same store object the app resolves through its projects map, so
+			// every project-store call of the next publish counts. publishNow's second
+			// publishState early-paths: the count is one build plus one alert pass.
+			const perBoard = new Map<string, number>();
+			const counted = new Proxy(b.s, {
+				get(t, p) {
+					const v = Reflect.get(t, p, t);
+					if (typeof v !== "function") return v;
+					return (...a: unknown[]) => {
+						perBoard.set(String(p), (perBoard.get(String(p)) ?? 0) + 1);
+						return v.apply(t, a);
+					};
+				},
+			});
+			b.projects.set(b.s.name, {
+				...b.projects.get(b.s.name)!,
+				store: counted as ProjectStore,
+			});
+			await publishNow(b.m.app);
+			return [...perBoard.values()].reduce((total, n) => total + n, 0);
+		};
+		// Both boards run in this one test, so the comparison is exact: the 20-card
+		// board sits inside DONE_PAGE (20), so it has zero completion candidates; the
+		// 200-card board keeps 180 live complete alerts behind the window, and the old
+		// code read getTask + listTurns per hidden alert (~360 extra reads a publish).
+		const small = await measure("alerts-small-1", 20);
+		const large = await measure("alerts-large-1", 200);
+		expect(large).toBeLessThanOrEqual(small + 10);
+	});
+
+	// OTTR-1701 acceptance line: "alert inputs of the new path equal those of the old
+	// per-card reads". The batched builder must answer every generated card exactly
+	// like the digest path's per-card reads, and the batched error facts must equal
+	// the removed lastSettledTurn read's rule applied to the same turns.
+	test("completionInputOf and settledTurnError equal the per-card reads", async () => {
+		const dir = join(root, "completion-equivalence");
+		mkdirSync(dir, { recursive: true });
+		const store = await ProjectStore.open(dir);
+		testStores.add(store);
+		const entry: Entry = {
+			path: dir,
+			name: store.name,
+			store,
+			target: null,
+			gitless: false,
+			github: "https://github.com/example/repo",
+			protectedTarget: false,
+			remote: null,
+			dirty: false,
+			mainUnpushed: false,
+			mainBranch: null,
+			latestRelease: null,
+			latestImage: null,
+			archReview: null,
+		};
+		// The removed lastSettledTurn's answer, rebuilt from a fresh per-card turn
+		// list: the newest ended turn, failed by the runner's own rule (runner.ts
+		// classify) — a bad exit, unless the run reported a terminal outcome; a
+		// deliberate cancel is no failure.
+		const settledOracle = async (id: string) => {
+			let settled: {
+				id: number;
+				error: string | null;
+				outcome: string | null;
+				exitCode: number | null;
+			} | null = null;
+			for (const t of await store.listTurns(id))
+				if (t.endedAt !== null && (settled === null || t.id > settled.id))
+					settled = {
+						id: t.id,
+						error: t.error,
+						outcome: t.outcome,
+						exitCode: t.exitCode,
+					};
+			if (settled === null) return { errorTurn: null, errorText: null };
+			const failed =
+				settled.error !== null &&
+				settled.error !== "cancelled" &&
+				settled.exitCode !== 0 &&
+				(settled.outcome === null || settled.outcome === "needs_you");
+			return failed
+				? { errorTurn: String(settled.id), errorText: settled.error }
+				: { errorTurn: null, errorText: null };
+		};
+		const HISTORY = [
+			"none",
+			"open",
+			"answered",
+			"failed",
+			"failedNeedsYou",
+			"ended",
+			"cancelledTurn",
+			"mergeAfterWork",
+			"answeredThenFailed",
+		] as const;
+		/** Applies one generated turn history to a card. */
+		const history = async (id: string, shape: (typeof HISTORY)[number]) => {
+			const start = (kind: "work" | "merge") =>
+				store.startTurn(id, kind, `${kind} turn`, null);
+			switch (shape) {
+				case "none":
+					return;
+				case "open":
+					await start("work");
+					return;
+				case "answered": {
+					const turn = await start("work");
+					await store.finishTurn(turn.id, {
+						endedAt: Date.now(),
+						outcome: "answered",
+					});
+					return;
+				}
+				case "failed": {
+					const turn = await start("work");
+					await store.finishTurn(turn.id, {
+						endedAt: Date.now(),
+						error: "boom",
+						exitCode: 1,
+					});
+					return;
+				}
+				case "failedNeedsYou": {
+					const turn = await start("work");
+					await store.finishTurn(turn.id, {
+						endedAt: Date.now(),
+						error: "boom",
+						exitCode: 1,
+						outcome: "needs_you",
+					});
+					return;
+				}
+				case "ended": {
+					const turn = await start("work");
+					await store.finishTurn(turn.id, { endedAt: Date.now(), exitCode: 0 });
+					return;
+				}
+				case "cancelledTurn": {
+					const turn = await start("work");
+					await store.finishTurn(turn.id, {
+						endedAt: Date.now(),
+						error: "cancelled",
+					});
+					return;
+				}
+				case "mergeAfterWork": {
+					const work = await start("work");
+					await store.finishTurn(work.id, {
+						endedAt: Date.now(),
+						outcome: "answered",
+					});
+					const merge = await start("merge");
+					await store.finishTurn(merge.id, {
+						endedAt: Date.now(),
+						error: "boom",
+						exitCode: 1,
+					});
+					return;
+				}
+				case "answeredThenFailed": {
+					const first = await start("work");
+					await store.finishTurn(first.id, {
+						endedAt: Date.now(),
+						outcome: "answered",
+					});
+					const second = await start("work");
+					await store.finishTurn(second.id, {
+						endedAt: Date.now(),
+						error: "boom",
+						exitCode: 1,
+					});
+					return;
+				}
+			}
+		};
+		type Card = {
+			kind: "work" | "retro" | "pr_review";
+			research: boolean;
+			stage: "todo" | "in_progress" | "merging" | "done" | "backlog";
+			state: "idle" | "needs_you";
+			cancelled: boolean;
+			history: (typeof HISTORY)[number];
+			summary: boolean;
+			title: boolean;
+			prRow: boolean;
+			prPost: "none" | "current" | "superseded" | "userPosted" | "closed";
+			prComments: "none" | "unseen" | "seen";
+		};
+		const cardArb = fc.record<Card>({
+			kind: fc.constantFrom("work", "retro", "pr_review"),
+			research: fc.boolean(),
+			stage: fc.constantFrom(
+				"todo",
+				"in_progress",
+				"merging",
+				"done",
+				"backlog",
+			),
+			state: fc.constantFrom("idle", "needs_you"),
+			cancelled: fc.boolean(),
+			history: fc.constantFrom(...HISTORY),
+			summary: fc.boolean(),
+			title: fc.boolean(),
+			prRow: fc.boolean(),
+			prPost: fc.constantFrom(
+				"none",
+				"current",
+				"superseded",
+				"userPosted",
+				"closed",
+			),
+			prComments: fc.constantFrom("none", "unseen", "seen"),
+		});
+		/** Materializes one generated card in the shared store; answers its id. */
+		let prNumber = 4700;
+		const build = async (card: Card): Promise<string> => {
+			const task = await store.createTask(`${card.kind} card`, null, card.kind);
+			// A research card is a work card with the research flag; the report text
+			// gives the batched report read something to hold.
+			if (card.research)
+				await store.updateTask(task.id, {
+					research: true,
+					report: "# Findings\n\n## Recommended steps",
+				});
+			if (card.kind === "pr_review" && card.prRow) {
+				const head = "a".repeat(40);
+				await store.savePrReview({
+					number: prNumber,
+					taskId: task.id,
+					head,
+					firstSeenAt: 0,
+					reviewedHead: null,
+					postedHead: null,
+					postedUrl: null,
+					postedLogin: null,
+					postedEvent: null,
+					postedVia: null,
+					state: "open",
+					draft: false,
+					title: "Review",
+					postError: null,
+					fixedThreads: [],
+					commentsAt: null,
+					commentsUnseen: false,
+				});
+				await store.savePrDraft({
+					run: await store.startPrRun(prNumber, head, Date.now()),
+					number: prNumber,
+					head,
+					draft: "review draft",
+					prompt: "review",
+					blocking: false,
+				});
+				if (
+					card.prPost === "current" ||
+					card.prPost === "superseded" ||
+					card.prPost === "userPosted"
+				) {
+					await store.savePrReview({
+						...(await store.getPrReview(prNumber))!,
+						postedHead: head,
+					});
+					await store.setPrPostedUrl(
+						prNumber,
+						`https://github.com/example/repo/pull/${prNumber}#pullrequestreview-1`,
+						"ottr",
+						"COMMENT",
+						card.prPost === "userPosted" ? "user" : "auto",
+					);
+				}
+				// The board's own post stays while the PR's head moved on: the post is
+				// no longer current (BoardPrFact.current false), so neither form may
+				// build the PR URL.
+				if (card.prPost === "superseded")
+					await store.savePrReview({
+						...(await store.getPrReview(prNumber))!,
+						head: "b".repeat(40),
+					});
+				if (card.prPost === "closed")
+					await store.setPrState(prNumber, "closed");
+				if (card.prComments !== "none")
+					await store.setPrComments(
+						prNumber,
+						5_000,
+						card.prComments === "unseen",
+					);
+				prNumber += 1;
+			}
+			await store.updateTask(task.id, {
+				stage: card.stage,
+				state: card.state,
+				needsReason: card.state === "needs_you" ? "?" : null,
+			});
+			if (card.cancelled)
+				await store.updateTask(task.id, { cancelledAt: Date.now() });
+			await history(task.id, card.history);
+			if (card.summary)
+				await store.updateTask(task.id, { summary: `summary of ${task.id}` });
+			// A stored draft title must ride no read: both forms keep sessionTitle null.
+			if (card.title)
+				await store.nameTask(task.id, `title of ${task.id}`, "draft");
+			return task.id;
+		};
+		await fc.assert(
+			fc.asyncProperty(
+				fc.array(cardArb, { minLength: 1, maxLength: 3 }),
+				fc.boolean(),
+				async (cards, notify) => {
+					// The notify-off skip reads settings; set this run's flag before its
+					// pr rows exist and hold it for the whole comparison.
+					await store.setSettings({ prReviewNotify: notify });
+					const ids: string[] = [];
+					for (const card of cards) ids.push(await build(card));
+					const rows = await store.listTasks();
+					const facts = await store.boardCardFacts();
+					const settings = await store.getSettings();
+					for (const id of ids) {
+						const row = rows.find((r) => r.id === id)!;
+						const expected = await completionSource(entry, id);
+						const actual = completionInputOf(
+							row,
+							facts,
+							settings,
+							entry.github,
+						);
+						// The prReviewNotify-off skip is a null on both sides, and the
+						// caller records no doneAt for a skipped candidate either
+						// (includeCompletionSources continues before the map write).
+						if (expected === null) {
+							expect(actual).toBeNull();
+						} else {
+							expect(actual).toEqual(expected.input);
+							expect(row.doneAt).toBe(expected.doneAt);
+						}
+						// Change-2 equivalence: the batched settled-turn facts against
+						// the removed per-card lastSettledTurn read.
+						expect(settledTurnError(facts.turns.get(id))).toEqual(
+							await settledOracle(id),
+						);
+					}
+				},
+			),
+		);
 	});
 });
 

@@ -452,6 +452,7 @@ import {
 } from "./staleTurn.ts";
 import {
 	type AskDraft,
+	type BoardPrFact,
 	type BoardTurnFacts,
 	logStoreError,
 	ProjectStore,
@@ -2490,6 +2491,152 @@ async function loadSeenFrom(deps: AppDeps): Promise<string[]> {
 	].sort();
 }
 
+/** OTTR-1701: one state build's per-project card slice — the rows keyed by id plus the
+ * batched facts, settings and github URL the card build read, so the alert pass reads
+ * the same message's data and no store per card. */
+type BoardByProject = Map<
+	string,
+	{
+		rows: Map<string, ListedTask>;
+		facts: Awaited<ReturnType<ProjectStore["boardCardFacts"]>>;
+		settings: ProjectSettings;
+		github: string | null;
+	}
+>;
+
+/** The alert diff's error facts from the build's batched turn facts — no per-card read.
+ * The card's newest settled turn as Error facts: one indexed row per card and frame, so a
+ * turn that starts and fails between two frames is never missed. A turn failed by the
+ * runner's own rule (runner.ts classify): a bad exit, unless the run reported a terminal
+ * outcome (ready, answered, integrated) — a needs_you report followed by a crash still
+ * failed. A clean reported hold stores its reason in turns.error too (turn.ts finishTurn);
+ * that is a Request, not an Error. A deliberate cancel (error "cancelled", see
+ * ProjectStore.finishTurn) is no failure either. */
+export function settledTurnError(
+	f: BoardTurnFacts | undefined,
+): Pick<AlertCardInput, "errorTurn" | "errorText"> {
+	const t = f?.settled;
+	const failed =
+		t != null &&
+		t.error !== null &&
+		t.error !== "cancelled" &&
+		t.exitCode !== 0 &&
+		(t.outcome === null || t.outcome === "needs_you");
+	return failed
+		? { errorTurn: String(t.id), errorText: t.error }
+		: { errorTurn: null, errorText: null };
+}
+
+/** The batched form of completionSource for candidates outside the board frame: the PR
+ * stamps and the answered flag come from the same message's per-project facts, so no
+ * store read runs per alert. The digest path keeps the per-card reads (completionSource);
+ * a property test pins the two forms equal. The pr facts key pr_review rows only, so a
+ * non-pr row reads null stamps. */
+export function completionInputOf(
+	row: ListedTask,
+	facts: {
+		turns: ReadonlyMap<string, BoardTurnFacts>;
+		pr: ReadonlyMap<string, BoardPrFact>;
+	},
+	settings: Pick<ProjectSettings, "prReviewNotify">,
+	github: string | null,
+): AlertCardInput | null {
+	if (row.kind === "pr_review" && settings.prReviewNotify !== true) return null;
+	const f = facts.pr.get(row.id);
+	const prDraft = f?.draft ?? null;
+	const prComments = f?.comments ?? null;
+	let prPosted: string | null = null;
+	let prPostedHead: string | null = null;
+	// The board's own post is still the row's current head and the project has a
+	// GitHub remote: the URL rides, bound to the head the post was made on.
+	if (f?.posted && f.posted.current && github !== null) {
+		prPostedHead = f.posted.head;
+		prPosted = prUrl(ownerRepo(github) ?? github, f.posted.number);
+	}
+	const answered =
+		row.stage === "done" &&
+		!isRetro(row) &&
+		facts.turns.get(row.id)?.lastWorkOutcome === "answered";
+	return {
+		id: row.id,
+		project: row.project,
+		title: row.title,
+		sessionTitle: null,
+		state: row.state,
+		stage: row.stage,
+		kind: row.kind,
+		asked: row.asked,
+		answered,
+		needsReason: row.needsReason,
+		summary: row.summary,
+		errorTurn: null,
+		errorText: null,
+		prDraft,
+		prComments,
+		prPosted,
+		prPostedHead,
+		cancelled: row.cancelledAt !== null,
+	};
+}
+
+/** A real source read, also for cards outside the board's Done page. The caller
+ * resolves the project entry (e.name is the deps.projects key), so the digest caller
+ * skips unknown projects itself. Failures propagate. */
+export async function completionSource(
+	e: TurnProject,
+	id: string,
+): Promise<{ input: AlertCardInput; doneAt: number | null } | null> {
+	const task = await e.store.getTask(id);
+	if (task === null) return null;
+	let prDraft: number | null = null;
+	let prComments: number | null = null;
+	let prPosted: string | null = null;
+	let prPostedHead: string | null = null;
+	if (task.kind === "pr_review") {
+		if (!(await e.store.getSettings()).prReviewNotify) return null;
+		const row = await e.store.getPrReviewByTask(id);
+		if (row !== null) {
+			prDraft = await e.store.lastPrRun(row.number);
+			prComments = row.commentsUnseen ? row.commentsAt : null;
+			if (
+				row.postedVia === "auto" &&
+				row.postedHead !== null &&
+				row.postedHead === row.reviewedHead &&
+				row.postedHead === row.head &&
+				row.state === "open" &&
+				e.github !== null
+			) {
+				prPostedHead = row.postedHead;
+				prPosted = prUrl(ownerRepo(e.github) ?? e.github, row.number);
+			}
+		}
+	}
+	const input: AlertCardInput = {
+		id,
+		project: e.name,
+		title: task.title,
+		sessionTitle: null,
+		state: task.state,
+		stage: task.stage,
+		kind: task.kind,
+		asked: task.asked,
+		answered:
+			task.stage === "done" &&
+			!isRetro(task) &&
+			answeredCard(await e.store.listTurns(id)),
+		needsReason: task.needsReason,
+		summary: task.summary,
+		errorTurn: null,
+		errorText: null,
+		prDraft,
+		prComments,
+		prPosted,
+		prPostedHead,
+		cancelled: task.cancelledAt !== null,
+	};
+	return { input, doneAt: task.doneAt };
+}
+
 /** Dependency seams used by createApp, with their production defaults; one object so the
  * destructuring at createApp stays a single line. */
 function createAppNetworkDefaults(deps: AppDeps): {
@@ -3126,71 +3273,40 @@ export async function createApp(deps: AppDeps) {
 		return [...new Set(raw.filter((s): s is string => typeof s === "string"))];
 	}
 
-	/** The card's newest settled turn as Error facts: one indexed row per card and frame, so a
-	 * turn that starts and fails between two frames is never missed. A turn failed by the
-	 * runner's own rule (runner.ts classify): a bad exit, unless the run reported a terminal
-	 * outcome (ready, answered, integrated) — a needs_you report followed by a crash still
-	 * failed. A clean reported hold stores its reason in turns.error too (turn.ts finishTurn);
-	 * that is a Request, not an Error. A deliberate cancel (error "cancelled", see
-	 * ProjectStore.finishTurn) is no failure either. A sick store keeps `fallback`. */
-	async function latestTurnError(
-		project: string,
-		id: string,
-		fallback: Pick<AlertCardInput, "errorTurn" | "errorText"> | undefined,
-	): Promise<Pick<AlertCardInput, "errorTurn" | "errorText">> {
-		const none = { errorTurn: null, errorText: null };
-		const e = deps.projects.get(project);
-		if (e === undefined) return none;
-		try {
-			const turn = await e.store.lastSettledTurn(id);
-			const failed =
-				turn !== null &&
-				turn.error !== null &&
-				turn.error !== "cancelled" &&
-				turn.exitCode !== 0 &&
-				(turn.outcome === null || turn.outcome === "needs_you");
-			return failed
-				? { errorTurn: String(turn.id), errorText: turn.error }
-				: none;
-		} catch (err) {
-			logStoreError(e.store.name, err);
-			return fallback ?? none;
-		}
-	}
-
 	/** The event diff's view of the frame's cards. Summary left TaskCard (OTTR-965), so
-	 * the caller passes the frame's per-row summary bridge keyed by card id. */
-	async function alertInputs(
+	 * the caller passes the frame's per-row summary bridge keyed by card id. Error
+	 * facts come from the same message's batched turn facts (settledTurnError), so no
+	 * per-card store read runs here. */
+	function alertInputs(
 		tasks: readonly TaskCard[],
-		prev: readonly AlertCardInput[] | null,
 		summaries: ReadonlyMap<string, string | null>,
-	): Promise<AlertCardInput[]> {
-		const before = new Map((prev ?? []).map((p) => [p.id, p]));
-		return await Promise.all(
-			tasks.map(async (t) => {
-				const err = await latestTurnError(t.project, t.id, before.get(t.id));
-				return {
-					id: t.id,
-					project: t.project,
-					title: t.title,
-					sessionTitle: t.sessionTitle,
-					state: t.state,
-					stage: t.stage,
-					kind: t.kind,
-					asked: t.asked,
-					answered: t.answered,
-					needsReason: t.needsReason,
-					summary: summaries.get(t.id) ?? null,
-					errorTurn: err.errorTurn,
-					errorText: err.errorText,
-					prDraft: t.prOccurrence?.draft ?? null,
-					prComments: t.prOccurrence?.comments ?? null,
-					prPosted: t.prOccurrence?.posted?.url ?? null,
-					prPostedHead: t.prOccurrence?.posted?.head ?? null,
-					cancelled: t.cancelledAt !== null,
-				};
-			}),
-		);
+		byProject: BoardByProject,
+	): AlertCardInput[] {
+		return tasks.map((t) => {
+			const err = settledTurnError(
+				byProject.get(t.project)?.facts.turns.get(t.id),
+			);
+			return {
+				id: t.id,
+				project: t.project,
+				title: t.title,
+				sessionTitle: t.sessionTitle,
+				state: t.state,
+				stage: t.stage,
+				kind: t.kind,
+				asked: t.asked,
+				answered: t.answered,
+				needsReason: t.needsReason,
+				summary: summaries.get(t.id) ?? null,
+				errorTurn: err.errorTurn,
+				errorText: err.errorText,
+				prDraft: t.prOccurrence?.draft ?? null,
+				prComments: t.prOccurrence?.comments ?? null,
+				prPosted: t.prOccurrence?.posted?.url ?? null,
+				prPostedHead: t.prOccurrence?.posted?.head ?? null,
+				cancelled: t.cancelledAt !== null,
+			};
+		});
 	}
 
 	/** Drops task-derived seen keys whose occurrence is over: a `task:` key no card's current
@@ -3386,66 +3502,14 @@ export async function createApp(deps: AppDeps) {
 		});
 	}
 
-	/** A real source read, also for cards outside the board's Done page. Failures propagate. */
-	async function completionSource(project: string, id: string) {
-		const entry = deps.projects.get(project);
-		if (entry === undefined) return null;
-		const task = await entry.store.getTask(id);
-		if (task === null) return null;
-		let prDraft: number | null = null;
-		let prComments: number | null = null;
-		let prPosted: string | null = null;
-		let prPostedHead: string | null = null;
-		if (task.kind === "pr_review") {
-			if (!(await entry.store.getSettings()).prReviewNotify) return null;
-			const row = await entry.store.getPrReviewByTask(id);
-			if (row !== null) {
-				prDraft = await entry.store.lastPrRun(row.number);
-				prComments = row.commentsUnseen ? row.commentsAt : null;
-				if (
-					row.postedVia === "auto" &&
-					row.postedHead !== null &&
-					row.postedHead === row.reviewedHead &&
-					row.postedHead === row.head &&
-					row.state === "open" &&
-					entry.github !== null
-				) {
-					prPostedHead = row.postedHead;
-					prPosted = prUrl(ownerRepo(entry.github) ?? entry.github, row.number);
-				}
-			}
-		}
-		const input: AlertCardInput = {
-			id,
-			project,
-			title: task.title,
-			sessionTitle: null,
-			state: task.state,
-			stage: task.stage,
-			kind: task.kind,
-			asked: task.asked,
-			answered:
-				task.stage === "done" &&
-				!isRetro(task) &&
-				answeredCard(await entry.store.listTurns(id)),
-			needsReason: task.needsReason,
-			summary: task.summary,
-			errorTurn: null,
-			errorText: null,
-			prDraft,
-			prComments,
-			prPosted,
-			prPostedHead,
-			cancelled: task.cancelledAt !== null,
-		};
-		return { input, doneAt: task.doneAt };
-	}
-
-	/** Read completions omitted by the Done page, including a burst larger than that page. */
-	async function includeCompletionSources(
+	/** Read completions omitted by the Done page, including a burst larger than that page.
+	 * The rows and facts come from the same message's state build (byProject), so no
+	 * store read runs per alert. */
+	function includeCompletionSources(
 		inputs: AlertCardInput[],
 		doneAt: Map<string, number | null>,
-	): Promise<void> {
+		byProject: BoardByProject,
+	): void {
 		const known = new Set(inputs.map((input) => input.id));
 		const candidates = [
 			...liveAlerts.filter((alert) => alert.class === "complete"),
@@ -3460,17 +3524,14 @@ export async function createApp(deps: AppDeps) {
 				known.has(alert.taskId)
 			)
 				continue;
-			try {
-				const source = await completionSource(alert.project, alert.taskId);
-				if (source !== null) {
-					inputs.push(source.input);
-					doneAt.set(alert.taskId, source.doneAt);
-				}
-			} catch (err) {
-				// Match boardCards: omit this source, not the whole frame. Digest reads still throw.
-				logStoreError(alert.project, err);
-			}
 			known.add(alert.taskId);
+			const ctx = byProject.get(alert.project);
+			const row = ctx?.rows.get(alert.taskId);
+			if (ctx === undefined || row === undefined) continue;
+			const input = completionInputOf(row, ctx.facts, ctx.settings, ctx.github);
+			if (input === null) continue;
+			inputs.push(input);
+			doneAt.set(alert.taskId, row.doneAt);
 		}
 	}
 
@@ -3571,7 +3632,9 @@ export async function createApp(deps: AppDeps) {
 				const sources: AlertCardInput[] = [];
 				for (const pending of completionDigest.entries) {
 					const { event } = pending;
-					const source = await completionSource(event.project, event.taskId);
+					const entry = deps.projects.get(event.project);
+					if (entry === undefined) continue;
+					const source = await completionSource(entry, event.taskId);
 					if (source === null) continue;
 					if (
 						source.doneAt !== pending.doneAt ||
@@ -7007,6 +7070,7 @@ export async function createApp(deps: AppDeps) {
 			facts: {
 				turns: Map<string, BoardTurnFacts>;
 				titles: Map<string, string | null>;
+				titleSources: Map<string, string | null>;
 				pr: Map<
 					string,
 					{
@@ -7051,6 +7115,7 @@ export async function createApp(deps: AppDeps) {
 				t,
 				ctx.facts.titles.get(t.id) ?? null,
 				ctx.sessions,
+				ctx.facts.titleSources.get(t.id),
 			),
 			answered:
 				t.stage === "done" && !isRetro(t) && tf?.lastWorkOutcome === "answered",
@@ -7147,10 +7212,11 @@ export async function createApp(deps: AppDeps) {
 	 * so the two paths never duplicate the queries. */
 	async function projectCardCtx(e: Entry) {
 		const settings = await e.store.getSettings();
+		const facts = await e.store.boardCardFacts();
 		return {
 			settings,
-			facts: await e.store.boardCardFacts(),
-			medians: turnMedians(await e.store.turnDurations()),
+			facts,
+			medians: turnMedians(facts.durations),
 			trendingRepos: await trendingReposOf(e),
 			// One sessions-dir snapshot per project per build (OTTR-1379): the
 			// card loop resolves one transcript file per card against it, so the
@@ -7163,25 +7229,26 @@ export async function createApp(deps: AppDeps) {
 	 * card with something to read whose read mark is absent. The Done window keeps such
 	 * cards behind the cut, so an unread answer never hides from the board. Row form
 	 * (OTTR-1393, carried from OTTR-1379): read before the card build. Only a legacy
-	 * research row whose steps harvested `unknown` needs the wide read (viewSteps
-	 * resolves `unknown` against the stored report); every other input is a row or
-	 * batched-facts field. */
-	async function settledRowUnread(
-		e: Entry,
+	 * research row whose steps harvested `unknown` needs the wide report text (viewSteps
+	 * resolves `unknown` against the stored report), and the caller passes it batched —
+	 * one researchReports query per project instead of one getTask read per row. */
+	function settledRowUnread(
 		t: ListedTask,
-		facts: ReadonlyMap<string, BoardTurnFacts>,
+		turns: ReadonlyMap<string, BoardTurnFacts>,
 		seen: ReadonlySet<string>,
-	): Promise<boolean> {
+		reports: ReadonlyMap<string, string | null>,
+	): boolean {
 		if (t.cancelledAt !== null) return false;
-		const tf = facts.get(t.id);
+		const tf = turns.get(t.id);
 		const answered =
 			t.stage === "done" && !isRetro(t) && tf?.lastWorkOutcome === "answered";
 		let researchUnread = false;
 		if (t.research && t.stage === "done") {
+			// A legacy row's report text rides the caller's batched read; a row
+			// without one (deleted, or predating the report) stays quiet.
+			const report = reports.get(t.id) ?? null;
 			const steps =
-				t.steps !== "unknown"
-					? t.steps
-					: viewSteps((await e.store.getTask(t.id)) ?? t);
+				t.steps !== "unknown" ? t.steps : viewSteps({ steps: t.steps, report });
 			researchUnread = steps !== "unknown";
 		}
 		if (!(answered || t.kind === "pr_review" || researchUnread)) return false;
@@ -7280,6 +7347,9 @@ export async function createApp(deps: AppDeps) {
 		/** OTTR-965: summary left TaskCard, so the alert diff reads it here — one entry
 		 * per row the card loop touches, keyed by id (ids are board-unique). */
 		summaries: Map<string, string | null>;
+		/** OTTR-1701: each project's rows and batched facts from this same build, so
+		 * the alert pass reads no store. */
+		byProject: BoardByProject;
 		keptHeld: number;
 		keptStale: number;
 		keptCards: Array<{ id: string; project: string }>;
@@ -7290,6 +7360,7 @@ export async function createApp(deps: AppDeps) {
 		const tasks: TaskCard[] = [];
 		const allCards: CardRef[] = [];
 		const summaries = new Map<string, string | null>();
+		const byProject: BoardByProject = new Map();
 		let keptHeld = 0;
 		let keptStale = 0;
 		const keptCards: Array<{ id: string; project: string }> = [];
@@ -7300,6 +7371,14 @@ export async function createApp(deps: AppDeps) {
 				const ctx = await projectCardCtx(e);
 				const days = ctx.settings.keptWorktreeDays;
 				const rows = await e.store.listTasks();
+				// The alert pass (publishStateNow) reads this build's rows and facts,
+				// keyed by the project's name (OTTR-1701): no store read per alert.
+				byProject.set(e.name, {
+					rows: new Map(rows.map((t) => [t.id, t])),
+					facts: ctx.facts,
+					settings: ctx.settings,
+					github: e.github,
+				});
 				// The Done window cuts before the card build (OTTR-1393, carried from
 				// OTTR-1379): done and cancelled cards outside the window never reach
 				// taskCardOf, so one rebuild's per-card work stops growing with the
@@ -7320,12 +7399,22 @@ export async function createApp(deps: AppDeps) {
 					).push(t);
 				}
 				settledRows.sort((a, b) => newestLanded(a, b));
+				// One batched report read feeds the unread rule's legacy research
+				// rows (OTTR-1701): viewSteps resolves their `unknown` steps against
+				// the stored report, one query per project.
+				const reports = await e.store.researchReports(
+					rows
+						.filter(
+							(t) => t.research && t.stage === "done" && t.steps === "unknown",
+						)
+						.map((t) => t.id),
+				);
 				const visibleRows: ListedTask[] = [];
 				for (let i = 0; i < settledRows.length; i++) {
 					const t = settledRows[i]!;
 					if (
 						i < DONE_PAGE ||
-						(await settledRowUnread(e, t, ctx.facts.turns, seen)) ||
+						settledRowUnread(t, ctx.facts.turns, seen, reports) ||
 						(t.starred && t.cancelledAt === null)
 					)
 						visibleRows.push(t);
@@ -7396,6 +7485,7 @@ export async function createApp(deps: AppDeps) {
 			keptCards,
 			tasksBufs,
 			summaries,
+			byProject,
 		};
 	}
 
@@ -7434,6 +7524,7 @@ export async function createApp(deps: AppDeps) {
 								// The board's search rides the same per-build snapshot as the
 								// card build (OTTR-1379): one listing per pass, not one per row.
 								searchCtx.sessions,
+								searchCtx.facts.titleSources.get(t.id),
 							),
 							title: t.title,
 						},
@@ -7539,6 +7630,9 @@ export async function createApp(deps: AppDeps) {
 		allCardsBufs: Buffer[];
 		/** OTTR-965: per-row summaries for the alert diff (summary left TaskCard). */
 		summaries: Map<string, string | null>;
+		/** OTTR-1701: the same message's per-project rows and batched facts, so the
+		 * alert pass reads no store. */
+		byProject: BoardByProject;
 	}> {
 		const now = Date.now();
 		const cycle = await updateCycleView(now);
@@ -7550,6 +7644,7 @@ export async function createApp(deps: AppDeps) {
 			keptStale,
 			keptCards,
 			summaries,
+			byProject,
 		} = await boardCards(now);
 		// The index ships like the tasks array: card-by-card JSON in slices (one
 		// stringify over the whole array would be the build's biggest single block),
@@ -7710,7 +7805,7 @@ export async function createApp(deps: AppDeps) {
 			slotsUsed:
 				deps.slotsUsed === undefined ? undefined : await deps.slotsUsed(),
 		};
-		return { state, tasksBufs, allCardsBufs, summaries };
+		return { state, tasksBufs, allCardsBufs, summaries, byProject };
 	}
 
 	/** Applies a user card edit guarded by the revision the client loaded. */
@@ -9199,13 +9294,9 @@ export async function createApp(deps: AppDeps) {
 		// comes back with the same key must light the bell again, also on a board polled over
 		// /api/state with no socket and no push device (NODE_ENV=production disables /api/ws).
 		// The inputs come first: the seen prune reads them, and this frame must carry the pruned list.
-		const inputs = await alertInputs(
-			state.tasks,
-			lastAlertInputs,
-			entry.summaries,
-		);
+		const inputs = alertInputs(state.tasks, entry.summaries, entry.byProject);
 		const doneAt = new Map(state.tasks.map((task) => [task.id, task.doneAt]));
-		await includeCompletionSources(inputs, doneAt);
+		includeCompletionSources(inputs, doneAt, entry.byProject);
 		const ops = opsEvents(state);
 		const opsKeys = new Set(ops.map((event) => event.key));
 		const seenBefore = state.inboxSeen;
@@ -9324,6 +9415,9 @@ export async function createApp(deps: AppDeps) {
 		state: StateResponse;
 		/** OTTR-965: per-row summaries the alert diff reads (summary left TaskCard). */
 		summaries: ReadonlyMap<string, string | null>;
+		/** OTTR-1701: the same message's per-project rows and batched facts, so the
+		 * alert pass reads no store. */
+		byProject: BoardByProject;
 		/** The frame's exact bytes (OTTR-884): gzip and the buffer compare consume
 		 * these directly; big boards never hold the text form until asked. */
 		stateBuf: Buffer;
@@ -9380,7 +9474,7 @@ export async function createApp(deps: AppDeps) {
 			// Test seam: park every build at its start, so a test keeps it in flight
 			// across a guaranteed window (production never sets it).
 			if (deps.stateBuildGate !== undefined) await deps.stateBuildGate();
-			const { state, tasksBufs, allCardsBufs, summaries } =
+			const { state, tasksBufs, allCardsBufs, summaries, byProject } =
 				await stateResponse();
 			// Byte-identity by construction: every property except tasks and
 			// allCards is one JSON.stringify; only those two arrays are spliced
@@ -9425,6 +9519,7 @@ export async function createApp(deps: AppDeps) {
 				builtAt: Date.now(),
 				state,
 				summaries,
+				byProject,
 				stateBuf,
 				// Big boards keep the 30 MB text out of memory until a consumer asks
 				// for it; the threshold matches the gz one, so a board with a cached
@@ -10926,6 +11021,7 @@ export async function createApp(deps: AppDeps) {
 					t,
 					ctx.facts.titles.get(t.id) ?? null,
 					ctx.sessions,
+					ctx.facts.titleSources.get(t.id),
 				),
 				topic: t.topic,
 				landedAt: t.cancelledAt ?? t.doneAt ?? t.updatedAt,

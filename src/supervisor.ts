@@ -2838,22 +2838,19 @@ export function createSupervisor(
 		} catch {
 			/* no log: facts show CI unknown */
 		}
+		// List rows carry no details (OTTR-866); only the retro lessons section reads
+		// them, so the retro rows' details come from one query per run (still read fresh
+		// per retroFacts call, not memoized) and other rows carry null.
+		const retroDetails = await e.store.retroDetails();
 		const facts = collectRetroFacts({
 			turns: await e.store.listTurns(t.id),
 			log,
 			sessionText,
 			subagentTexts,
-			// List rows carry no details (OTTR-866); only the retro lessons section
-			// reads them, so retro rows read fresh and other rows carry null.
-			tasks: await Promise.all(
-				tasks.map(async (x) => ({
-					...x,
-					details:
-						x.kind === "retro"
-							? ((await e.store.getTask(x.id))?.details ?? null)
-							: null,
-				})),
-			),
+			tasks: tasks.map((x) => ({
+				...x,
+				details: x.kind === "retro" ? (retroDetails.get(x.id) ?? null) : null,
+			})),
 		});
 		if (settings.retroFilter && !frictionFilter(facts)) {
 			retroSkips.set(key, new Set(["friction-filter"]));

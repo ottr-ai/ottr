@@ -180,3 +180,44 @@ them; the sections above stay this card's (OTTR-1379's) record.
   next build (a card title may lag one rebuild). Pinned by the snapshot test.
 - The snapshot memoizes a missing dir per build: a project dir created mid-build is
   found on the next build.
+
+## OTTR-1701: one state message reads no store per card or alert
+
+Facts (measured 2026-12-31 at commit 0528d8c82; a copy of the live stores with
+11 projects and 6,398 cards, no agents, 50 small writes, 61 s, 13 state
+messages):
+
+| calls | store method | caller |
+|---|---|---|
+| 10,530 | getTask | completionSource (src/app.ts), through includeCompletionSources |
+| 10,543 | listTurns | completionSource |
+| 8,177 | lastSettledTurn | latestTurnError, one read per visible card |
+| 5,746 | titleState | resolveTitle, one read per visible card with a stored title |
+| 1,729 | getTask | settledRowUnread, legacy research rows |
+| 11,658 | getTask | retroFacts (src/supervisor.ts), for each retro card's details |
+
+The global key `notify_live_alerts` held 1,070 alerts of class "complete". Each
+alert whose card sits outside the Done window made every later message read the
+full card row and all turn rows. A second run (22 messages in 63 s) made 89,284
+queries and spent 28.8 s of main-thread time. On the live board the main thread
+stops 1 to 2 s in most minutes, and stops up to 28 s after a restart (the
+"event loop delay" line in the server log).
+
+Rule (this card): one state build reads the store once per project. It never
+reads once per card or once per alert.
+
+- The state build reads the rows of `listTasks` and the batched facts of
+  `boardCardFacts` once per project. `includeCompletionSources` resolves its
+  candidates against those rows and facts (`completionInputOf`). The digest
+  path keeps the per-card reads of `completionSource`.
+- The turns scan also carries the settled-turn facts and the durations. The
+  alert diff error rule and the medians read nothing extra.
+- `title_source` travels in the batched title facts. A stored title needs no
+  per-card read. Only a draft title still takes the rename scan.
+- `settledRowUnread` reads the reports of the legacy research rows with one
+  query per project (`researchReports`).
+- `retroFacts` reads the retro cards' details with one query (`retroDetails`).
+
+Non-goals: no new cache, no new trigger, no schema change, no new dependency,
+no change to the rule when an alert appears or goes away, no wording change in
+src/prompts.ts.

@@ -1727,6 +1727,26 @@ export interface BoardTurnFacts {
 	lastModel: string | null;
 	/** The last work-kind turn's outcome, what answeredCard scans; null when no work turn ran. */
 	lastWorkOutcome: OutcomeStatus | null;
+	/** The task's newest settled turn (lastSettledTurn's answer); null when no turn has ended. */
+	settled: {
+		id: number;
+		error: string | null;
+		outcome: string | null;
+		exitCode: number | null;
+	} | null;
+}
+
+/** Per pr_review card facts the board card build and the alert diff read, batched by
+ * boardCardFacts: one grouped query and one pr_review row scan per project. */
+export interface BoardPrFact {
+	/** The draft run stamp, or null when no run finished. */
+	draft: number | null;
+	/** The unseen comment stamp, or null when nothing waits. */
+	comments: number | null;
+	/** The board-posted PR number and head while the board's own post is still the
+	 * current one; null otherwise. The head keys the posted occurrence: the same PR
+	 * URL serves every head. `current` is false once a newer reviewed head lands. */
+	posted: { number: number; head: string; current: boolean } | null;
 }
 
 /** One append-only lifecycle record in the `events` table: task created, a stage or state transition, or an error. */
@@ -3738,22 +3758,37 @@ export class ProjectStore {
 	 * before the cleaning also display clean. A pending generation retry holds the
 	 * transcript title back. A stored draft title (OTTR-912) yields once to the run agent's
 	 * first valid rename, written with source `work`; a stored work title (a fixed turn name
-	 * or a consumed rename) is final. Done and cancelled cards never yield. */
+	 * or a consumed rename) is final. Done and cancelled cards never yield.
+	 *
+	 * `source` is the batched title_source from boardCardFacts (titleSources): passing it
+	 * skips the per-task titleState read. Leave it undefined outside the batched path —
+	 * undefined means "read titleState"; a stored non-draft source only skips the read. */
 	private async resolveTitle(
 		task: ListedTask,
 		storedTitle: string | null,
 		persist: boolean,
 		cache?: SessionDirCache,
+		source?: string | null,
 	): Promise<string | null> {
 		if (storedTitle) {
 			const cleaned = cleanTitle(storedTitle);
-			const state = await this.titleState(task.id);
-			if (
-				state !== null &&
-				state.source === "draft" &&
-				state.stage !== "done" &&
-				state.cancelledAt === null
-			) {
+			let draftYield: boolean;
+			if (source !== undefined) {
+				// The batched path: title_source arrives with the facts, stage and
+				// cancelledAt ride the ListedTask row, so no titleState read runs.
+				draftYield =
+					source === "draft" &&
+					task.stage !== "done" &&
+					task.cancelledAt === null;
+			} else {
+				const state = await this.titleState(task.id);
+				draftYield =
+					state !== null &&
+					state.source === "draft" &&
+					state.stage !== "done" &&
+					state.cancelledAt === null;
+			}
+			if (draftYield) {
 				const work = firstWorkTitle(
 					this.sessionsDir,
 					task.sessionId,
@@ -3826,17 +3861,19 @@ export class ProjectStore {
 		return await this.frozenTitleFrom(task, await this.storedTitle(task.id));
 	}
 
-	/** frozenTitle for a batched caller (the board card build): the stored title arrives
-	 * from boardCardFacts instead of a per-task SELECT, and the once-only persist runs
-	 * only when the title came from the transcript — a stored title needs no write.
+	/** frozenTitle for a batched caller (the board card build): the stored title and its
+	 * source arrive from boardCardFacts (titles, titleSources) instead of per-task SELECTs,
+	 * and the once-only persist runs only when the title came from the transcript — a
+	 * stored title needs no write, and a stored non-draft title needs no titleState read.
 	 * Same output as frozenTitle. */
 	async frozenTitleFrom(
 		task: ListedTask,
 		storedTitle: string | null,
 		cache?: SessionDirCache,
+		source?: string | null,
 	): Promise<string> {
 		return (
-			(await this.resolveTitle(task, storedTitle, true, cache)) ??
+			(await this.resolveTitle(task, storedTitle, true, cache, source)) ??
 			shortTitle(task.title)
 		);
 	}
@@ -6342,41 +6379,54 @@ export class ProjectStore {
 	}
 
 	/** Batched facts for the board card build, two queries per project: per-task turn
-	 * facts (first open turn, newest model, last work outcome) and each task's raw stored
-	 * session title. Replaces the two listTurns calls, the lastTurnModel query, the
-	 * sessionTitle SELECT, and the no-op nameTask UPDATE the build ran per card. */
+	 * facts (first open turn, newest model, last work outcome, newest settled turn),
+	 * each task's raw stored session title with its source, and the raw completed-turn
+	 * durations. Replaces the two listTurns calls, the lastTurnModel, lastSettledTurn,
+	 * and turnDurations queries, the sessionTitle and titleState SELECTs, and the no-op
+	 * nameTask UPDATE the build ran per card. */
 	async boardCardFacts(): Promise<{
 		turns: Map<string, BoardTurnFacts>;
 		/** Raw stored session_title per task id; frozenTitleFrom applies the cleaning. */
 		titles: Map<string, string | null>;
+		/** Raw stored title_source per task id; resolveTitle's batched source argument. */
+		titleSources: Map<string, string | null>;
+		/** Raw completed-turn durations, turnDurations' answer (perf.ts turnMedians). */
+		durations: Array<{ kind: TurnKind; model: string | null; ms: number }>;
 		/** Per pr_review card: the draft run stamp, the unseen comment stamp, and the
 		 * board-posted PR number and head while the board's own post is still the current
 		 * one. The head keys the posted occurrence: the same PR URL serves every head. */
-		pr: Map<
-			string,
-			{
-				draft: number | null;
-				comments: number | null;
-				posted: { number: number; head: string } | null;
-			}
-		>;
+		pr: Map<string, BoardPrFact>;
 	}> {
 		return this.queue.run(async () => {
-			const turns = await this.boardTurnFacts();
-			const titles = await this.boardTitleFacts(turns);
+			const { turns, durations } = await this.boardTurnFacts();
+			const { titles, titleSources } = await this.boardTitleFacts(turns);
 			const pr = await this.boardPrFacts();
-			return { turns, titles, pr };
+			return { turns, titles, titleSources, pr, durations };
 		});
 	}
 
-	/** Turn facts per task: first open turn, newest model, last work outcome. */
-	private async boardTurnFacts(): Promise<Map<string, BoardTurnFacts>> {
+	/** Turn facts per task: first open turn, newest model, last work outcome, newest
+	 * settled turn; plus the raw completed-turn durations (turnDurations' answer). */
+	private async boardTurnFacts(): Promise<{
+		turns: Map<string, BoardTurnFacts>;
+		durations: Array<{ kind: TurnKind; model: string | null; ms: number }>;
+	}> {
 		return this.queue.run(async () => {
 			const turns = new Map<string, BoardTurnFacts>();
+			const durations: Array<{
+				kind: TurnKind;
+				model: string | null;
+				ms: number;
+			}> = [];
 			const factsFor = (taskId: string): BoardTurnFacts => {
 				let f = turns.get(taskId);
 				if (f === undefined) {
-					f = { openTurn: null, lastModel: null, lastWorkOutcome: null };
+					f = {
+						openTurn: null,
+						lastModel: null,
+						lastWorkOutcome: null,
+						settled: null,
+					};
 					turns.set(taskId, f);
 				}
 				return f;
@@ -6384,16 +6434,19 @@ export class ProjectStore {
 			for (const r of await this.db
 				.query<
 					{
+						id: number;
 						task_id: string;
 						started_at: number;
 						ended_at: number | null;
 						kind: string;
 						model: string | null;
 						outcome: string | null;
+						error: string | null;
+						exit_code: number | null;
 					},
 					[]
 				>(
-					"SELECT task_id, started_at, ended_at, kind, model, outcome FROM turns ORDER BY id",
+					"SELECT id, task_id, started_at, ended_at, kind, model, outcome, error, exit_code FROM turns ORDER BY id",
 				)
 				.all()) {
 				const f = factsFor(r.task_id);
@@ -6408,57 +6461,66 @@ export class ProjectStore {
 				if (r.model !== null) f.lastModel = r.model;
 				if (r.kind === "work")
 					f.lastWorkOutcome = r.outcome as OutcomeStatus | null;
+				// Ascending id: the last write is the newest ended turn, lastSettledTurn's
+				// ORDER BY id DESC LIMIT 1 answer.
+				if (r.ended_at !== null)
+					f.settled = {
+						id: r.id,
+						error: r.error,
+						outcome: r.outcome,
+						exitCode: r.exit_code,
+					};
+				// `ended_at >= started_at` filters stamp glitches (perf.ts turnMedians).
+				if (r.ended_at !== null && r.ended_at >= r.started_at)
+					durations.push({
+						kind: r.kind as TurnKind,
+						model: r.model,
+						ms: r.ended_at - r.started_at,
+					});
 			}
-			return turns;
+			return { turns, durations };
 		});
 	}
 
-	/** Raw stored session_title per task; also seeds an all-null fact row per task,
-	 * so a turn-less task reads as all-null, not missing. */
-	private async boardTitleFacts(
-		turns: Map<string, BoardTurnFacts>,
-	): Promise<Map<string, string | null>> {
+	/** Raw stored session_title and title_source per task; also seeds an all-null fact
+	 * row per task, so a turn-less task reads as all-null, not missing. */
+	private async boardTitleFacts(turns: Map<string, BoardTurnFacts>): Promise<{
+		titles: Map<string, string | null>;
+		titleSources: Map<string, string | null>;
+	}> {
 		return this.queue.run(async () => {
 			const titles = new Map<string, string | null>();
+			const titleSources = new Map<string, string | null>();
 			for (const r of await this.db
-				.query<{ id: string; session_title: string | null }, []>(
-					"SELECT id, session_title FROM tasks",
-				)
+				.query<
+					{
+						id: string;
+						session_title: string | null;
+						title_source: string | null;
+					},
+					[]
+				>("SELECT id, session_title, title_source FROM tasks")
 				.all()) {
 				titles.set(r.id, r.session_title);
+				titleSources.set(r.id, r.title_source);
 				// Total over the task rows: a turn-less task reads as all-null, not missing.
 				if (!turns.has(r.id))
 					turns.set(r.id, {
 						openTurn: null,
 						lastModel: null,
 						lastWorkOutcome: null,
+						settled: null,
 					});
 			}
-			return titles;
+			return { titles, titleSources };
 		});
 	}
 
 	/** One grouped query and one row scan per project: the occurrence stamps the board
 	 * build and the alert diff read for pr_review cards. */
-	private async boardPrFacts(): Promise<
-		Map<
-			string,
-			{
-				draft: number | null;
-				comments: number | null;
-				posted: { number: number; head: string } | null;
-			}
-		>
-	> {
+	private async boardPrFacts(): Promise<Map<string, BoardPrFact>> {
 		return this.queue.run(async () => {
-			const pr = new Map<
-				string,
-				{
-					draft: number | null;
-					comments: number | null;
-					posted: { number: number; head: string } | null;
-				}
-			>();
+			const pr = new Map<string, BoardPrFact>();
 			const runs = new Map<number, number>();
 			for (const r of await this.db
 				.query<{ number: number; id: number }, []>(
@@ -6478,12 +6540,17 @@ export class ProjectStore {
 					// and the auto-post occurrence read it
 					// (docs/specs/pr-review-auto-post.md). The posted head keys the
 					// occurrence: the PR URL serves every head, the head does not.
+					// `current` says a newer reviewed head has not replaced the post yet.
 					posted:
 						row.postedVia === "auto" &&
 						row.postedHead !== null &&
 						row.postedHead === row.reviewedHead &&
 						row.state === "open"
-							? { number: row.number, head: row.postedHead }
+							? {
+									number: row.number,
+									head: row.postedHead,
+									current: row.postedHead === row.head,
+								}
 							: null,
 				});
 			}
@@ -6491,29 +6558,48 @@ export class ProjectStore {
 		});
 	}
 
-	/** The task's newest settled turn (id, error, reported outcome, exit code), or null; one
-	 * indexed row for the alert diff. */
-	async lastSettledTurn(taskId: string): Promise<{
-		id: number;
-		error: string | null;
-		outcome: string | null;
-		exitCode: number | null;
-	} | null> {
+	/** The batched wide read for legacy research rows whose steps harvested "unknown"
+	 * (viewSteps resolves them against the stored report): the task report per id,
+	 * absent for an id without a row. Empty ids run no query. */
+	async researchReports(
+		ids: readonly string[],
+	): Promise<Map<string, string | null>> {
 		return this.queue.run(async () => {
-			return (
-				(await this.db
-					.query<
-						{
-							id: number;
-							error: string | null;
-							outcome: string | null;
-							exitCode: number | null;
-						},
-						[string]
-					>(
-						'SELECT id, error, outcome, exit_code AS "exitCode" FROM turns WHERE task_id = ? AND ended_at IS NOT NULL ORDER BY id DESC LIMIT 1',
-					)
-					.get(taskId)) ?? null
+			const want = new Set(ids);
+			const out = new Map<string, string | null>();
+			if (want.size === 0) return out;
+			// json_each is SQLite-only; PostgreSQL reads the rows and filters here,
+			// like queryTaskListRows.
+			const rows =
+				this.db instanceof PostgresDatabase
+					? await this.db
+							.query<{ id: string; report: string | null }, []>(
+								"SELECT id, report FROM tasks",
+							)
+							.all()
+					: await this.db
+							.query<{ id: string; report: string | null }, [string]>(
+								"SELECT id, report FROM tasks WHERE id IN (SELECT value FROM json_each(?))",
+							)
+							.all(JSON.stringify([...want]));
+			for (const r of rows) if (want.has(r.id)) out.set(r.id, r.report);
+			return out;
+		});
+	}
+
+	/** The retro-lesson details of the project's retro cards, one query per retroFacts
+	 * run; list rows carry no details (OTTR-866), so the retro lessons section used to
+	 * read one getTask per retro card. */
+	async retroDetails(): Promise<Map<string, string | null>> {
+		return this.queue.run(async () => {
+			return new Map(
+				(
+					await this.db
+						.query<{ id: string; details: string | null }, []>(
+							"SELECT id, details FROM tasks WHERE kind = 'retro'",
+						)
+						.all()
+				).map((r): [string, string | null] => [r.id, r.details]),
 			);
 		});
 	}
@@ -6561,23 +6647,6 @@ export class ProjectStore {
 				to: r.to_value,
 				detail: r.detail,
 			}));
-		});
-	}
-
-	/**
-	 * Raw completed-turn durations for the ETA medians; shapes facts only —
-	 * the median and the history threshold live in perf.ts (turnMedians).
-	 * `ended_at >= started_at` filters stamp glitches.
-	 */
-	async turnDurations(): Promise<
-		Array<{ kind: TurnKind; model: string | null; ms: number }>
-	> {
-		return this.queue.run(async () => {
-			return await this.db
-				.query<{ kind: TurnKind; model: string | null; ms: number }, []>(
-					"SELECT kind, model, ended_at - started_at AS ms FROM turns WHERE ended_at IS NOT NULL AND ended_at >= started_at",
-				)
-				.all();
 		});
 	}
 
