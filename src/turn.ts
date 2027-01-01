@@ -15202,8 +15202,36 @@ Do not push: the server pushes with its stored credentials.`;
 	/** Stores the settle on the card row: the (deferred) stage/state, shots, the pending
 	 * prompt, the ask, text, the git facts, the report, and the hold columns. */
 	async function writeSettledCard(st: TurnSettle, next: Next): Promise<void> {
+		// OTTR-1622: a steer that landed between settleSteered's read and this final
+		// write would otherwise stay pending on the settled card — a done card never
+		// runs again, and a park holds text no turn delivers. This re-read and the
+		// write below run in the settle write's transaction, so the steer route cannot
+		// queue between them. The check flow defers its state write: its own paths (a
+		// send-back under the queued steer, the pass's queued card) deliver the steer.
+		const live =
+			st.checkWillRun || next.state === "queued"
+				? null
+				: await st.store.getTask(st.id);
+		const lateSteer =
+			live !== null &&
+			live.cancelledAt === null &&
+			live.pendingPrompt !== null &&
+			live.pendingBy !== "supervisor";
 		await st.store.updateTask(st.id, {
-			...settledCardState(st, next),
+			...(lateSteer
+				? {
+						// The steered queue, like settleSteered's: the steer runs as the
+						// next turn, so the park it passed on the way is spent (nulls, and
+						// the ask cleared below).
+						stage: st.kind === "work" ? "in_progress" : "merging",
+						state: "queued",
+						needsReason: null,
+						queuedAt: st.now,
+						holdAttempts: 0,
+						resumeAfter: null,
+						resumeWhenDone: null,
+					}
+				: settledCardState(st, next)),
 			// OTTR-1056: the CI idle divert re-pins the CI watch's head, so the watch
 			// stays on the PR head and a new run attempt can get a fresh reply.
 			...(st.ciIdleSha !== null ? { pushSha: st.ciIdleSha } : {}),
@@ -15214,7 +15242,9 @@ Do not push: the server pushes with its stored credentials.`;
 			...(next.pendingPrompt !== undefined
 				? { pendingBy: next.pendingBy ?? "supervisor" }
 				: {}),
-			asked: next.asked ?? null, // updateTask stringifies arrays; null clears — cleared whenever the turn did not end on a fresh ask
+			// updateTask stringifies arrays; null clears — cleared whenever the turn did
+			// not end on a fresh ask; a steered queue clears a park's ask with it.
+			asked: lateSteer ? null : (next.asked ?? null),
 			...settledCardText(st, next),
 			commits: st.commits,
 			mergeHead: st.mergeHead,
@@ -16388,18 +16418,28 @@ Do not push: the server pushes with its stored credentials.`;
 			return;
 		}
 		const small = blockers.filter((b) => !stopping.includes(b));
+		// OTTR-1622: the card is still running while the check judges, so a steer can
+		// land mid-check. It queues under the send-back text — the send-back keeps its
+		// opening line (the next check's reply filter reads it), and the queue keeps
+		// every word of the steer plus its images. The steer's authorship marks the
+		// queue, so the gate judges the turn that carries user text (OTTR-904). A
+		// picture-only steer queues "." — the marker must not become send-back text;
+		// its images ride pendingImages.
+		const steer = cur.pendingPrompt;
+		const steerQueued = steer !== null && steer !== ".";
+		const back = workCheckSendBack({
+			blockers: stopping,
+			small,
+			attempt: sendbacks + 1,
+			max: WORK_CHECK_MAX_SENDBACKS,
+			repeatedClasses: repeatedBugClasses(runs),
+		});
 		await st.store.updateTask(st.id, {
 			stage: "in_progress",
 			state: "queued",
 			queuedAt: Date.now(),
-			pendingPrompt: workCheckSendBack({
-				blockers: stopping,
-				small,
-				attempt: sendbacks + 1,
-				max: WORK_CHECK_MAX_SENDBACKS,
-				repeatedClasses: repeatedBugClasses(runs),
-			}),
-			pendingBy: "supervisor",
+			pendingPrompt: steerQueued ? `${back}\n\n${steer}` : back,
+			pendingBy: steer === null ? "supervisor" : (cur.pendingBy ?? "user"),
 			needsReason: null,
 			// The check ran past the limit: the probe count clears.
 			holdAttempts: 0,

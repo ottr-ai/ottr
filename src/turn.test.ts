@@ -5114,6 +5114,53 @@ describe("turn sessions, steering and images", () => {
 		expect(unsavedCalls).toBe(0);
 	});
 
+	// OTTR-1622 RV4: a steer that lands inside the settle's slow git reads (after
+	// settleSteered read the row) must not strand on the settled card: a done card
+	// never runs again, so the final settle write re-reads the queue and runs the
+	// steer as the next turn instead.
+	test("RV4: a steer landing during the final settle write queues instead of stranding on done", async () => {
+		const store = await freshStore();
+		const record = baseRecord();
+		let id = "";
+		let steered = false;
+		const loop = holdFollowUps(
+			new Map([[store.name, fakeProject(store)]]),
+			fakeOps(record, {
+				holdFollowUps: true,
+				commitsAhead: async () => 0,
+				// The steer lands inside the settle's late git read, after settleSteered
+				// gave up and before the final card write.
+				targetCommits: async () => {
+					// One steer, in turn 1's settle: turn 2's settle reads the same stub.
+					if (!steered) {
+						steered = true;
+						await store.updateTask(id, {
+							pendingPrompt: "also fix the docs",
+							pendingBy: "user",
+						});
+					}
+					return 3;
+				},
+			}),
+		);
+		const task = await store.createTask("work please");
+		id = task.id;
+		await loop.runTurn(store.name, task.id);
+
+		// The steer queues the next turn instead of staying pending on a done card.
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("queued");
+		expect(after.pendingPrompt).toBe("also fix the docs");
+		expect(after.pendingBy).toBe("user");
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs[1]!.prompt).toContain("also fix the docs");
+		const settled = (await store.getTask(task.id))!;
+		expect(settled.stage).toBe("done");
+		expect(settled.state).toBe("idle");
+		expect(settled.pendingPrompt).toBe(null);
+	});
+
 	test("the turn dispatch clears a feedback park's flag", async () => {
 		const store = await freshStore();
 		const record = baseRecord();
@@ -26663,6 +26710,90 @@ describe("work card check", () => {
 			);
 			// A first check stamps all of its blockers as merge-stopping.
 			expect(after.workCheckLog[0]!.stoppedMerge).toBe(1);
+		});
+
+		// OTTR-1622 RV5: the card stays running while its check models judge, so the
+		// steer route accepts. The send-back must queue under the steer (the steer's
+		// text and image ride the sent-back turn) and keep the user authorship that
+		// runs the gate on the queued text.
+		test("RV5: a steer queued during the check rides the send-back the check queues", async () => {
+			const store = await freshStore();
+			const record = baseRecord();
+			const head = { sha: "sha1" };
+			let id = "";
+			let steered = false;
+			// The round-2 verdict must account for the round-1 blocker: it names it fixed.
+			const inner = checkedRun(record, [
+				block("tests were weakened", "const x = 1;"),
+				pass([], [{ id: 1, reason: "the fix is in" }]),
+			]);
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					holdFollowUps: true,
+					commitsAhead: async () => 1,
+					targetSha: async (_p, ref) =>
+						ref === "refs/heads/main" ? "base-main" : head.sha,
+					diffText: async () => "const x = 1;\n",
+					diffTextFrom: async () => "const x = 1;\n",
+					workCheck: () => true,
+					startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+						const res = await inner(o);
+						// The card is still running while the check judges: the steer
+						// route queues the user's text and image mid-check. Once:
+						// the sent-back turn's own check must not re-steer.
+						if (o.prompt.startsWith("You are the second model") && !steered) {
+							steered = true;
+							await store.updateTask(id, {
+								pendingPrompt: "also keep the screenshot current",
+								pendingImages: ["shot.png"],
+								pendingBy: "user",
+							});
+						}
+						return res;
+					},
+				}),
+			);
+			const task = await store.createTask("work please");
+			id = task.id;
+			await setImage(store, task.id, "shot.png", "abc");
+			await loop.runTurn(store.name, task.id);
+
+			// The send-back keeps the steer: it queues under the send-back text,
+			// user-authored.
+			const after = (await store.getTask(task.id))!;
+			expect(after.stage).toBe("in_progress");
+			expect(after.state).toBe("queued");
+			expect(after.pendingBy).toBe("user");
+			expect(after.pendingPrompt).toContain("tests were weakened");
+			expect(after.pendingPrompt).toContain("also keep the screenshot current");
+			expect(
+				after.pendingPrompt?.startsWith("Your ready report was checked"),
+			).toBe(true);
+			expect(after.pendingImages).toEqual(["shot.png"]);
+			expect(await logText(store, task.id)).toContain(
+				"- work check: sent back to the work agent (1 of 3)",
+			);
+
+			// The sent-back turn (runs[2]: work run, check run, sent-back turn) carries
+			// the steer text and the attached image; its settle runs the passing check.
+			await loop.runTurn(store.name, task.id);
+			expect(record.runs).toHaveLength(4);
+			expect(record.runs[2]!.prompt).toContain("tests were weakened");
+			expect(record.runs[2]!.prompt).toContain(
+				"also keep the screenshot current",
+			);
+			expect(
+				(record.runs[2]!.images?.[0] as string | undefined)?.endsWith(
+					"shot.png",
+				),
+			).toBe(true);
+			// The turn consumed the queue; the passing check queues the merge.
+			const settled = (await store.getTask(task.id))!;
+			expect(settled.pendingPrompt).toBe(null);
+			expect(settled.pendingImages).toEqual([]);
+			expect(settled.stage).toBe("merging");
+			expect(settled.state).toBe("queued");
 		});
 
 		test("a second check with only small blockers goes to the merge, and the merge files one follow-up card", async () => {
