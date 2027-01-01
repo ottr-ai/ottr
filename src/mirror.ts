@@ -375,7 +375,10 @@ function safeReadTextAt(dirFd: number, name: string): string | null {
 			fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
 		);
 	} catch (err) {
-		if (isErrno(err, "ENOENT") || isErrno(err, "ELOOP")) return null;
+		// ENXIO: a Unix socket refuses every open. It is a foreign entry
+		// like a FIFO with a reader: read null, leave it alone.
+		if (isErrno(err, "ENOENT") || isErrno(err, "ELOOP") || isErrno(err, "ENXIO"))
+			return null;
 		throw err;
 	}
 	try {
@@ -387,9 +390,38 @@ function safeReadTextAt(dirFd: number, name: string): string | null {
 }
 
 /**
- * True when anything — file, directory, FIFO, dangling symlink — occupies
- * `name` below the pinned parent fd; only ENOENT answers false, so the
- * maven write never displaces an operator-provisioned entry.
+ * O_NOFOLLOW read by path; null on a missing file, a planted symlink on
+ * the last part, or anything but a regular file. O_NONBLOCK keeps a
+ * planted FIFO from blocking the daemon on the open (OTTR-1607). The CA
+ * file is board-owned (the one-off mirror run wrote it under the data
+ * dir), so the by-name read keeps main's trust: only the final component
+ * is refused, a symlinked data dir still resolves.
+ */
+function safeReadText(path: string): string | null {
+	let fd: number;
+	try {
+		fd = openSync(
+			path,
+			fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+		);
+	} catch (err) {
+		if (isErrno(err, "ENOENT") || isErrno(err, "ELOOP") || isErrno(err, "ENXIO"))
+			return null;
+		throw err;
+	}
+	try {
+		if (!fstatSync(fd).isFile()) return null;
+		return readFileSync(fd, "utf8");
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/**
+ * True when anything — file, directory, FIFO, dangling symlink, Unix
+ * socket — occupies `name` below the pinned parent fd; only ENOENT
+ * answers false, so the maven write never displaces an operator-
+ * provisioned entry.
  */
 function nameOccupied(dirFd: number, name: string): boolean {
 	let fd: number;
@@ -400,7 +432,9 @@ function nameOccupied(dirFd: number, name: string): boolean {
 		);
 	} catch (err) {
 		if (isErrno(err, "ENOENT")) return false;
-		if (isErrno(err, "ELOOP")) return true;
+		// ELOOP (planted symlink) and ENXIO (Unix socket) both answer
+		// "occupied": the maven write leaves the entry alone.
+		if (isErrno(err, "ELOOP") || isErrno(err, "ENXIO")) return true;
 		throw err;
 	}
 	closeSync(fd);
@@ -437,8 +471,15 @@ function pinChildDir(
 	try {
 		const fd = openSync(`${viaFd(parentFd)}/${name}`, PIN_DIR_FLAGS);
 		// O_PATH|O_NOFOLLOW can return a symlink's fd instead of failing:
-		// refuse it (and any non-directory) before the walk descends.
-		const st = fstatSync(fd);
+		// refuse it (and any non-directory) before the walk descends. A
+		// failed stat closes the fd it would have leaked.
+		let st;
+		try {
+			st = fstatSync(fd);
+		} catch (statErr) {
+			closeSync(fd);
+			throw statErr;
+		}
 		if (st.isSymbolicLink() || !st.isDirectory()) {
 			closeSync(fd);
 			return null;
@@ -473,7 +514,16 @@ function mkdirChildDir(
 	}
 	const pinned = pinChildDir(parentFd, name);
 	if (pinned === null || pinned === "missing") return null;
-	if (owner !== undefined) chownFd(pinned.fd, owner);
+	if (owner !== undefined) {
+		try {
+			chownFd(pinned.fd, owner);
+		} catch (chownErr) {
+			// A failed ownership handover closes the child fd it would
+			// have leaked; the caller never sees it.
+			closeSync(pinned.fd);
+			throw chownErr;
+		}
+	}
 	return pinned;
 }
 
@@ -493,8 +543,14 @@ function chownFd(fd: number, owner: { uid: number; gid: number }): void {
 			// O_PATH pins reject fchown (EBADF): chown through the fd's magic
 			// link, which resolves to the pinned inode itself, never to a
 			// name a concurrent swap can retarget (the soundness rule in
-			// src/turnUid.ts).
-			chownSync(viaFd(fd), owner.uid, owner.gid);
+			// src/turnUid.ts). The fallback ignores EPERM like the direct
+			// call above: a non-root daemon cannot chown, and the wiring is
+			// not broken by that.
+			try {
+				chownSync(viaFd(fd), owner.uid, owner.gid);
+			} catch (fallbackErr) {
+				if (!isErrno(fallbackErr, "EPERM")) throw fallbackErr;
+			}
 			return;
 		}
 		if (!isErrno(err, "EPERM")) throw err;
@@ -636,19 +692,11 @@ function wireNpm(
 		// bundle block so the public registry and the plain CAs answer again.
 		return refuse();
 	}
-	// The CA read anchors like every other walk: the `_mirror` dir chain is
-	// pinned per component and the file itself is read O_NOFOLLOW under the
-	// pinned dir, so a planted link under the data dir refuses the wire
-	// instead of feeding the pin.
-	const caName = caPath.slice(caPath.lastIndexOf("/") + 1);
-	const caFd = realDirChainFd(caPath.slice(0, caPath.lastIndexOf("/")));
-	if (caFd === null) return refuse();
-	let caText: string | null = null;
-	try {
-		caText = safeReadTextAt(caFd, caName);
-	} finally {
-		closeSync(caFd);
-	}
+	// The CA file belongs to the board (the one-off mirror run wrote it
+	// under the data dir), not to a turn: the by-name O_NOFOLLOW read is
+	// the same trust as main, and a relative or symlinked OTTR_DATA_DIR
+	// keeps wiring npm.
+	const caText = safeReadText(caPath);
 	if (caText === null || !caText.includes("BEGIN CERTIFICATE")) return refuse();
 	if (trustedCa !== undefined && caText !== trustedCa) {
 		// The write-point trust check: the caller's gate read the file before

@@ -2,6 +2,7 @@ import { afterAll, describe, expect, mock, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import * as nodeFs from "node:fs";
 import {
+	chmodSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
@@ -36,8 +37,12 @@ import {
 
 const dirs: string[] = [];
 const servers: Server[] = [];
+const socketListeners: Bun.Server[] = [];
 afterAll(() => {
 	for (const server of servers) server.close();
+	// stop(true) unlinks the socket file; it must run before the fixture
+	// dirs go away.
+	for (const listener of socketListeners) listener.stop(true);
 	for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -148,6 +153,20 @@ const fifoTest =
 	spawnSync("sh", ["-c", "command -v mkfifo"]).status === 0
 		? test
 		: test.skip;
+
+/** A real Unix socket file at `path`, held bound until the suite's end
+ * (stopping the listener unlinks the file, so it must stay open while the
+ * wiring runs against it). Every open(2) on the socket answers ENXIO.
+ * Bun's node:net listen(path) does not create socket files (Bun 1.4.5),
+ * so this uses Bun.listen's unix option directly. */
+function plantSocket(path: string): void {
+	socketListeners.push(
+		Bun.listen({
+			unix: path,
+			socket: { data() {} },
+		}),
+	);
+}
 
 describe("defaultProbe", () => {
 	test("resolves the address of a live listener", async () => {
@@ -899,6 +918,74 @@ describe("planted FIFO hardening", () => {
 	);
 });
 
+describe("planted unix sockets", () => {
+	test(
+		"a socket at the gradle script or settings.xml is skipped, mirror on and off",
+		async () => {
+			const home = freshDir("socket-home");
+			mkdirSync(join(home, ".gradle", "init.d"), { recursive: true });
+			mkdirSync(join(home, ".m2"), { recursive: true });
+			const gradleSocket = join(home, GRADLE_SCRIPT);
+			const mavenSocket = join(home, ".m2", "settings.xml");
+			await plantSocket(gradleSocket);
+			await plantSocket(mavenSocket);
+			// Both probes refuse: the wiring runs its delete paths, and they
+			// meet the sockets and must leave them alone, not open them
+			// (open answers ENXIO).
+			const downPort = await releasedPort();
+			const down = await wiring({
+				home,
+				hostsPath: join(freshDir("socket-down-hosts"), "etc-hosts"),
+				dataDir: freshDir("socket-down-data"),
+				npmPort: downPort,
+				mavenPort: downPort,
+			});
+			expect(down.wired).toEqual([]);
+
+			// Mirror on: the sockets are foreign entries; the wiring skips
+			// both names and never throws on the ENXIO opens.
+			const up = await wiring({
+				home,
+				hostsPath: join(freshDir("socket-up-hosts"), "etc-hosts"),
+				dataDir: freshDir("socket-up-data"),
+				npmPort: await listenOnEphemeralPort(),
+				mavenPort: await listenOnEphemeralPort(),
+			});
+			expect(up.wired).toEqual([]);
+
+			expect(lstatSync(gradleSocket).isSocket()).toBe(true);
+			expect(lstatSync(mavenSocket).isSocket()).toBe(true);
+		},
+		20_000,
+	);
+});
+
+describe("board ca read", () => {
+	test("a data dir behind a symlink still wires npm", async () => {
+		const home = freshDir("ca-symlink-home");
+		const realData = freshDir("ca-symlink-data-real");
+		writeCa(realData);
+		const dataLink = join(freshDir("ca-symlink-data"), "linked");
+		symlinkSync(realData, dataLink);
+		const npmPort = await listenOnEphemeralPort();
+		const mavenPort = await listenOnEphemeralPort();
+
+		const { wired, env } = await wiring({
+			home,
+			hostsPath: join(freshDir("ca-symlink-hosts"), "etc-hosts"),
+			dataDir: dataLink,
+			systemCaPath: writeBundle(freshDir("ca-symlink-bundle")),
+			npmPort,
+			mavenPort,
+		});
+
+		// The CA file is board-owned: the by-name read follows the data
+		// dir's symlink like main, and the npm pin lands.
+		expect(wired).toContain("npm");
+		expect(env.NODE_EXTRA_CA_CERTS).toContain(".ottr-mirror");
+	});
+});
+
 describe("ownership handover", () => {
 	afterAll(() => {
 		mock.module("node:fs", () => ({ ...realFs }));
@@ -971,22 +1058,32 @@ describe("ownership handover", () => {
  * reviewer repro's shape, no mocks) that keeps both managed names swapped to
  * a symlink pointing outside the home, with dwell periods so the wiring's
  * check-then-use windows are hit often. It renames a real dir aside, plants
- * the symlink, holds it, leaves the name absent, and repeats. The dwells are
- * the integration exception to the no-timers test rule: another process's
- * syscall timing cannot be driven by fake timers, and the test body itself
- * awaits real events only (the wiring promise, the child's exit). The
- * unref'd 60 s self-kill is crash containment, never a run delay.
+ * the symlink, holds it, leaves the name absent, and repeats. Every
+ * successful swap is counted into a file the test reads afterwards, so the
+ * race coverage is observed, not assumed. The dwells are the integration
+ * exception to the no-timers test rule: another process's syscall timing
+ * cannot be driven by fake timers, and the test body itself awaits real
+ * events only (the wiring promise, the child's exit). The child ends by
+ * itself after 60 s (a wall-clock check inside its synchronous loop).
  */
 const SWAPPER_SOURCE = `
-const { lstatSync, unlinkSync, renameSync, symlinkSync, rmSync } = require("node:fs");
-const [home, outsideGradle, outsideM2] = process.argv.slice(2);
+const { lstatSync, unlinkSync, renameSync, symlinkSync, rmSync, writeFileSync } = require("node:fs");
+const [home, outsideGradle, outsideM2, counterPath] = process.argv.slice(2);
 const targets = [
 	[home + "/.gradle", outsideGradle],
 	[home + "/.m2", outsideM2],
 ];
 const busy = (ms) => { const end = performance.now() + ms; while (performance.now() < end); };
-setTimeout(() => process.exit(0), 60000).unref();
-while (true) {
+// Self-deadline checked in the loop: the synchronous loop starves every
+// timer, so the child must read the clock itself. It ends by itself after
+// 60 s no matter what happens to the parent.
+const deadline = Date.now() + 60000;
+let swaps = 0;
+const bump = () => {
+	swaps += 1;
+	try { writeFileSync(counterPath, String(swaps)); } catch {}
+};
+while (Date.now() < deadline) {
 	for (const [name, outside] of targets) {
 		try { rmSync(name + ".swp", { recursive: true, force: true }); } catch {}
 		const st = lstatSync(name, { throwIfNoEntry: false });
@@ -994,7 +1091,7 @@ while (true) {
 			try { renameSync(name, name + ".swp"); } catch {}
 		}
 		try { unlinkSync(name); } catch {}
-		try { symlinkSync(outside, name); } catch {}
+		try { symlinkSync(outside, name); bump(); } catch {}
 	}
 	busy(0.4);
 	for (const [name] of targets) {
@@ -1036,13 +1133,24 @@ describe("parent-dir swap race", () => {
 		const home = freshDir("swap-race-home");
 		const outsideGradle = freshDir("swap-race-outside-gradle");
 		const outsideM2 = freshDir("swap-race-outside-m2");
+		// The Gradle target carries an init.d folder, so a swapped `.gradle`
+		// reaches the wiring's script write; the dirs hold modes a home dir
+		// does not use. Any escaped write or chown changes the recorded
+		// names, owner or mode below.
+		mkdirSync(join(outsideGradle, "init.d"));
+		chmodSync(outsideGradle, 0o755);
+		chmodSync(outsideM2, 0o700);
 		const gradleBefore = lstatSync(outsideGradle);
 		const m2Before = lstatSync(outsideM2);
+		const gradleNamesBefore = readdirSync(outsideGradle).sort();
+		const gradleInitNamesBefore = readdirSync(join(outsideGradle, "init.d")).sort();
+		const m2NamesBefore = readdirSync(outsideM2).sort();
+		const counterPath = join(freshDir("swap-race-counter"), "swaps");
 		const runnerPath = join(freshDir("swap-race-runner"), "swapper.cjs");
 		writeFileSync(runnerPath, SWAPPER_SOURCE);
 		const child = spawn(
 			process.execPath,
-			[runnerPath, home, outsideGradle, outsideM2],
+			[runnerPath, home, outsideGradle, outsideM2, counterPath],
 			{ stdio: ["ignore", "ignore", "pipe"] },
 		);
 		let runnerCrash = "";
@@ -1076,20 +1184,30 @@ describe("parent-dir swap race", () => {
 			child.kill("SIGKILL");
 			swapperSignal = await exited.promise;
 		}
-		// The swapper must have run until we killed it: a crashed swapper
-		// would make the empty-outside checks pass vacuously.
+		// The swapper must have run until we killed it, and it must have
+		// landed real swaps during the calls: a child that never swapped
+		// would make every check below pass vacuously.
 		expect(swapperSignal).toBe("SIGKILL");
 		expect(runnerCrash).toBe("");
 		expect(raceErrors).toEqual([]);
+		const swaps = Number(readFileSync(counterPath, "utf8"));
+		expect(swaps).toBeGreaterThanOrEqual(100);
 		// The race must not turn the wiring into a permanent refusal.
 		expect(wiredRuns).toBeGreaterThan(0);
-		expect(readdirSync(outsideGradle)).toEqual([]);
-		expect(readdirSync(outsideM2)).toEqual([]);
+		// The outside dirs hold exactly what they held before: no names,
+		// owner, or mode may change, and the swapped-in init.d stays empty.
 		const gradleAfter = lstatSync(outsideGradle);
 		expect(gradleAfter.uid).toBe(gradleBefore.uid);
 		expect(gradleAfter.gid).toBe(gradleBefore.gid);
+		expect(gradleAfter.mode & 0o7777).toBe(gradleBefore.mode & 0o7777);
+		expect(readdirSync(outsideGradle).sort()).toEqual(gradleNamesBefore);
+		expect(readdirSync(join(outsideGradle, "init.d")).sort()).toEqual(
+			gradleInitNamesBefore,
+		);
 		const m2After = lstatSync(outsideM2);
 		expect(m2After.uid).toBe(m2Before.uid);
 		expect(m2After.gid).toBe(m2Before.gid);
+		expect(m2After.mode & 0o7777).toBe(m2Before.mode & 0o7777);
+		expect(readdirSync(outsideM2).sort()).toEqual(m2NamesBefore);
 	}, 20_000);
 });
