@@ -507,8 +507,8 @@ import {
 	MERGE_HOLD_MISMATCH_REASON,
 	queuedReply,
 	replyPatch,
-	steerClosed,
 	type StopOutcome,
+	steerClosed,
 	type TurnProject,
 	UPDATE_HOLD_REASON,
 } from "./turn.ts";

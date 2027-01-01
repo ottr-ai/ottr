@@ -5250,7 +5250,10 @@ describe("turn sessions, steering and images", () => {
 						pid: 4242,
 						done: Promise.resolve(
 							runResult({
-								outcome: { status: "answered", summary: "did it" } satisfies Outcome,
+								outcome: {
+									status: "answered",
+									summary: "did it",
+								} satisfies Outcome,
 							}),
 						),
 						kill: async () => {},
