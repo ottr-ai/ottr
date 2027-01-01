@@ -1849,6 +1849,16 @@ const MAX_SHOT_CANDIDATES = 8;
 // bytes, and the vm-runner and guest guards check the same byte count, so a file
 // the dispatch reads never fails the 400 on a different measure.
 const CLONE_FILES_MAX_BYTES = 4_000_000;
+/** OTTR-1622: card keys ("project/id") whose turn is settling the steer window — from
+ * settleSteered's read of the queued steer to the settle's final card write. The steer
+ * route refuses these keys inside its store transaction (applySteer): in the window no
+ * turn can carry a new steer — settleSteered already read the queue, and the final write
+ * would strand new text on the settled card — so the board does not accept it; the 409
+ * tells the user to send the message again in a moment. After the final write the
+ * window reopens: a queued card takes steering again, and a card that runs its
+ * second-model check accepts a steer that the send-back queues under its text. */
+export const steerClosed = new Set<string>();
+
 /** The park reason of a stopped turn (the board's Esc). */
 const TURN_STOPPED_REASON =
 	"Turn stopped. Reply to continue the session, Resume to rerun it, or cancel the card.";
@@ -6189,6 +6199,8 @@ export function createTurnLoop(
 		if (mx.entry && running.get(key) === mx.entry) running.delete(key);
 		// A stop that raced a natural finish leaves no mark behind.
 		stopping.delete(key);
+		// OTTR-1622 belt: every path out of a turn reopens the steer window.
+		steerClosed.delete(key);
 		if (!mx.entry?.abandoned && !mx.checkTakenOver) {
 			preparing.delete(key);
 			creditStopped.delete(key);
@@ -9654,6 +9666,10 @@ export function createTurnLoop(
 				await st.store.setInboxSweep(st.id, st.sweepState);
 			return false;
 		});
+		// The steer window closes with the final write: from here a queued card takes
+		// steering again, and a card that runs its second-model check accepts a steer
+		// the send-back queues under its text (OTTR-1622 case 1).
+		steerClosed.delete(st.key);
 		await st.store.captureTurnData(st.dispatch.turn.id);
 		if (cancelled) return true;
 		st.plannedNext = planned;
@@ -13046,6 +13062,10 @@ Do not push: the server pushes with its stored credentials.`;
 		next: Next,
 		restoreRetry: boolean,
 	): Promise<Next> {
+		// The window opens before this read and closes with the final card write
+		// (releaseRunClaim holds the belt): inside it applySteer refuses, so this read
+		// and that write see one consistent queue.
+		steerClosed.add(st.key);
 		const steered =
 			((await st.store.getTask(st.id))?.pendingPrompt ?? null) !== null;
 		st.steered = steered;
@@ -15200,38 +15220,20 @@ Do not push: the server pushes with its stored credentials.`;
 	}
 
 	/** Stores the settle on the card row: the (deferred) stage/state, shots, the pending
-	 * prompt, the ask, text, the git facts, the report, and the hold columns. */
+	 * prompt, the ask, text, the git facts, the report, and the hold columns. The steer
+	 * route cannot queue between settleSteered's read and this write: settleSteered holds
+	 * the card's key in steerClosed until this write's transaction ends, and applySteer
+	 * refuses inside its own transaction (OTTR-1622), so the pending prompt this write
+	 * stores or keeps is exactly what settleSteered saw.
+	 * Known limits (OTTR-1622, accepted): a steer accepted during a check flow after this
+	 * write sits outside the window — a work check that passes into a deferred
+	 * merge-approval park leaves the accepted steer pending on the card, where it goes out
+	 * with the user's answer to that ask; a steer accepted during a review's findings
+	 * check stays pending through the post-check write and settleReviewCard, which can
+	 * leave it on a done review. */
 	async function writeSettledCard(st: TurnSettle, next: Next): Promise<void> {
-		// OTTR-1622: a steer that landed between settleSteered's read and this final
-		// write would otherwise stay pending on the settled card — a done card never
-		// runs again, and a park holds text no turn delivers. This re-read and the
-		// write below run in the settle write's transaction, so the steer route cannot
-		// queue between them. The check flow defers its state write: its own paths (a
-		// send-back under the queued steer, the pass's queued card) deliver the steer.
-		const live =
-			st.checkWillRun || next.state === "queued"
-				? null
-				: await st.store.getTask(st.id);
-		const lateSteer =
-			live !== null &&
-			live.cancelledAt === null &&
-			live.pendingPrompt !== null &&
-			live.pendingBy !== "supervisor";
 		await st.store.updateTask(st.id, {
-			...(lateSteer
-				? {
-						// The steered queue, like settleSteered's: the steer runs as the
-						// next turn, so the park it passed on the way is spent (nulls, and
-						// the ask cleared below).
-						stage: st.kind === "work" ? "in_progress" : "merging",
-						state: "queued",
-						needsReason: null,
-						queuedAt: st.now,
-						holdAttempts: 0,
-						resumeAfter: null,
-						resumeWhenDone: null,
-					}
-				: settledCardState(st, next)),
+			...settledCardState(st, next),
 			// OTTR-1056: the CI idle divert re-pins the CI watch's head, so the watch
 			// stays on the PR head and a new run attempt can get a fresh reply.
 			...(st.ciIdleSha !== null ? { pushSha: st.ciIdleSha } : {}),
@@ -15242,9 +15244,7 @@ Do not push: the server pushes with its stored credentials.`;
 			...(next.pendingPrompt !== undefined
 				? { pendingBy: next.pendingBy ?? "supervisor" }
 				: {}),
-			// updateTask stringifies arrays; null clears — cleared whenever the turn did
-			// not end on a fresh ask; a steered queue clears a park's ask with it.
-			asked: lateSteer ? null : (next.asked ?? null),
+			asked: next.asked ?? null, // updateTask stringifies arrays; null clears — cleared whenever the turn did not end on a fresh ask
 			...settledCardText(st, next),
 			commits: st.commits,
 			mergeHead: st.mergeHead,
@@ -16421,9 +16421,10 @@ Do not push: the server pushes with its stored credentials.`;
 		// OTTR-1622: the card is still running while the check judges, so a steer can
 		// land mid-check. It queues under the send-back text — the send-back keeps its
 		// opening line (the next check's reply filter reads it), and the queue keeps
-		// every word of the steer plus its images. The steer's authorship marks the
-		// queue, so the gate judges the turn that carries user text (OTTR-904). A
-		// picture-only steer queues "." — the marker must not become send-back text;
+		// every word of the steer plus its images. Only a steer with text makes the
+		// queue user text, so the gate judges the turn that carries it (OTTR-904). A
+		// picture-only steer queues "." — the marker must not become send-back text,
+		// and the queue then holds no user text, so it keeps the board's authorship;
 		// its images ride pendingImages.
 		const steer = cur.pendingPrompt;
 		const steerQueued = steer !== null && steer !== ".";
@@ -16439,7 +16440,7 @@ Do not push: the server pushes with its stored credentials.`;
 			state: "queued",
 			queuedAt: Date.now(),
 			pendingPrompt: steerQueued ? `${back}\n\n${steer}` : back,
-			pendingBy: steer === null ? "supervisor" : (cur.pendingBy ?? "user"),
+			pendingBy: steerQueued ? (cur.pendingBy ?? "user") : "supervisor",
 			needsReason: null,
 			// The check ran past the limit: the probe count clears.
 			holdAttempts: 0,

@@ -507,6 +507,7 @@ import {
 	MERGE_HOLD_MISMATCH_REASON,
 	queuedReply,
 	replyPatch,
+	steerClosed,
 	type StopOutcome,
 	type TurnProject,
 	UPDATE_HOLD_REASON,
@@ -14511,29 +14512,48 @@ export async function createApp(deps: AppDeps) {
 			return json({ error: `could not save images: ${errmsg(err)}` }, 500);
 		}
 	}
-	/** Queues the steering text and images; runTurn delivers them with the next turn. */
+	/** Queues the steering text and images; runTurn delivers them with the next turn.
+	 * Returns the 409 refusal when the card's turn is settling (the steerClosed window,
+	 * OTTR-1622): no turn can carry the message then, so the route accepts nothing and
+	 * the drawer keeps the draft. */
 	async function applySteer(
 		e: Entry,
 		task: Task,
 		prompt: string,
 		names: string[],
-	): Promise<void> {
-		await updateSnapshot(e, task, {
-			pendingPrompt:
-				task.pendingPrompt === null
-					? prompt
-					: `${task.pendingPrompt}\n\n${prompt}`,
-			// A steer is user text: the queue now holds user text, so the gate
-			// runs on it even when the queue carried supervisor text before
-			// (OTTR-904 send-back). The run-now signal below is unchanged: a
-			// user message on a held card clears the hold and runs it now.
-			pendingBy: "user",
-			pendingImages: [...task.pendingImages, ...names],
-			holdUntil: null,
-			// Steering text is user-written; a supervisor park's flag does not survive it.
-			pendingFeedback: false,
+	): Promise<Response | null> {
+		let refused: Response | null = null;
+		await withTask(e, task, async () => {
+			// Inside the store transaction, directly before the write: while the settle
+			// holds the card's key in steerClosed there is no gap — either this write
+			// lands first and settleSteered delivers the steer, or the settle was first
+			// and this refuses.
+			if (steerClosed.has(`${e.name}/${task.id}`)) {
+				refused = json(
+					{ error: "the turn is ending; send your message again in a moment" },
+					409,
+				);
+				return;
+			}
+			await e.store.updateTask(task.id, {
+				pendingPrompt:
+					task.pendingPrompt === null
+						? prompt
+						: `${task.pendingPrompt}\n\n${prompt}`,
+				// A steer is user text: the queue now holds user text, so the gate
+				// runs on it even when the queue carried supervisor text before
+				// (OTTR-904 send-back). The run-now signal below is unchanged: a
+				// user message on a held card clears the hold and runs it now.
+				pendingBy: "user",
+				pendingImages: [...task.pendingImages, ...names],
+				holdUntil: null,
+				// Steering text is user-written; a supervisor park's flag does not survive it.
+				pendingFeedback: false,
+			});
 		});
+		if (refused !== null) return refused;
 		await deps.schedule();
+		return null;
 	}
 	/** The steer text; a Response is the 400 for a non-string. */
 	function steerText(v: unknown): string | Response {
@@ -14580,7 +14600,8 @@ export async function createApp(deps: AppDeps) {
 		if (payload instanceof Response) return payload;
 		const names = await steerImages(e, task.id, payload.images);
 		if (names instanceof Response) return names;
-		await applySteer(e, task, payload.prompt, names);
+		const steerRefusal = await applySteer(e, task, payload.prompt, names);
+		if (steerRefusal !== null) return steerRefusal;
 		return await taskResponse(e, task.id);
 	}
 

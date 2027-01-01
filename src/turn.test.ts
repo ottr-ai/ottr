@@ -3250,6 +3250,69 @@ async function setImage(
 	writeFileSync(join(await store.imagesDir(id), name), body);
 }
 
+/** A real app over the given projects, so the steer-route tests drive applySteer against
+ * the loop's own store. close() stops the server, closes the app and the global store,
+ * and removes the temp dir. */
+async function steerFixture(projects: Map<string, TurnProject>) {
+	const dir = mkdtempSync(join(tmpdir(), "turn-test-"));
+	const gstore = await GlobalStore.open(join(dir, "g"));
+	const app = await createApp({
+		gstore,
+		defaultDir: dir,
+		projects,
+		cancel: async () => ({ removed: true }),
+		stopTurn: async () => ({ ok: true }),
+		finishKept: async () => ({ ok: true }),
+		claimedPids: () => new Set<number>(),
+		schedule: () => {},
+		serverVersion: "test",
+		port: 0,
+		publicHosts: [],
+		shared: {
+			maxTotalRuns: 3,
+			reviewCheck: true,
+			workCheck: true,
+			idleReviews: true,
+			trendingScan: true,
+			commitIdentity: null,
+			removedPaths: [],
+			envValues: {},
+			envPlain: {},
+			projectPaths: [],
+			projectOrder: [],
+		},
+		serverRef: { current: undefined },
+	});
+	const server = Bun.serve({ port: 0, ...app.serveOptions });
+	app.serverRef.current = server; // api() reads the connection's address through it
+	return {
+		close: async () => {
+			server.stop(true);
+			await app.close();
+			await gstore.close();
+			rmSync(dir, { recursive: true, force: true });
+		},
+		steer: async (
+			project: string,
+			id: string,
+			body: Record<string, unknown>,
+		): Promise<Response> =>
+			await fetch(
+				new URL(`/api/projects/${project}/tasks/${id}/steer`, server.url),
+				{
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						// deps.port is 0 in the test mount; api() matches Host and Origin on it.
+						Host: "127.0.0.1:0",
+						Origin: "http://127.0.0.1:0",
+					},
+					body: JSON.stringify(body),
+				},
+			),
+	};
+}
+
 // settleReviews is voided inside schedule(); no completion promise exists, so drain the
 // microtask/macrotask chain with setImmediate rounds — deterministic, no wall-clock duration.
 async function flushPromises() {
@@ -5114,30 +5177,35 @@ describe("turn sessions, steering and images", () => {
 		expect(unsavedCalls).toBe(0);
 	});
 
-	// OTTR-1622 RV4: a steer that lands inside the settle's slow git reads (after
-	// settleSteered read the row) must not strand on the settled card: a done card
-	// never runs again, so the final settle write re-reads the queue and runs the
-	// steer as the next turn instead.
-	test("RV4: a steer landing during the final settle write queues instead of stranding on done", async () => {
+	// OTTR-1622 RV4: a steer that lands inside the settle's closed window (settleSteered
+	// read the queue, the final card write has not run) has no turn that could carry it:
+	// the route refuses with 409, the store keeps no pending prompt, and the card ends
+	// as the settle planned.
+	test("RV4: a steer inside the settle window answers 409 and the card ends as planned", async () => {
 		const store = await freshStore();
 		const record = baseRecord();
 		let id = "";
-		let steered = false;
+		let attempted = false;
 		const loop = holdFollowUps(
 			new Map([[store.name, fakeProject(store)]]),
 			fakeOps(record, {
 				holdFollowUps: true,
 				commitsAhead: async () => 0,
-				// The steer lands inside the settle's late git read, after settleSteered
-				// gave up and before the final card write.
+				// The steer attempt lands inside the settle's late git read: the window
+				// is closed here (settleSteered ran, the final write has not).
 				targetCommits: async () => {
-					// One steer, in turn 1's settle: turn 2's settle reads the same stub.
-					if (!steered) {
-						steered = true;
-						await store.updateTask(id, {
-							pendingPrompt: "also fix the docs",
-							pendingBy: "user",
+					if (!attempted) {
+						attempted = true;
+						const res = await steer(store.name, id, {
+							text: "also fix the docs",
 						});
+						expect(res.status).toBe(409);
+						// The route's refusal body: the app's json() error shape.
+						const body = (await res.json()) as { error: string };
+						expect(body.error).toBe(
+							"the turn is ending; send your message again in a moment",
+						);
+						expect((await store.getTask(id))!.pendingPrompt).toBeNull();
 					}
 					return 3;
 				},
@@ -5145,20 +5213,78 @@ describe("turn sessions, steering and images", () => {
 		);
 		const task = await store.createTask("work please");
 		id = task.id;
-		await loop.runTurn(store.name, task.id);
-
-		// The steer queues the next turn instead of staying pending on a done card.
+		const { close, steer } = await steerFixture(
+			new Map([[store.name, fakeProject(store)]]),
+		);
+		try {
+			await loop.runTurn(store.name, task.id);
+		} finally {
+			await close();
+		}
 		const after = (await store.getTask(task.id))!;
-		expect(after.stage).toBe("in_progress");
-		expect(after.state).toBe("queued");
-		expect(after.pendingPrompt).toBe("also fix the docs");
-		expect(after.pendingBy).toBe("user");
-		await loop.runTurn(store.name, task.id);
-		expect(record.runs[1]!.prompt).toContain("also fix the docs");
-		const settled = (await store.getTask(task.id))!;
-		expect(settled.stage).toBe("done");
-		expect(settled.state).toBe("idle");
-		expect(settled.pendingPrompt).toBe(null);
+		expect(after.stage).toBe("done");
+		expect(after.state).toBe("idle");
+		expect(after.pendingPrompt).toBeNull();
+	});
+
+	// OTTR-1622: the route can also win the race — a steer the route accepts before the
+	// settle closes the window is what settleSteered reads, and it runs as the next turn.
+	test("RV4: a steer the route accepts before the settle closes runs as the next turn", async () => {
+		const store = await freshStore();
+		const record = baseRecord();
+		const hold = Promise.withResolvers<void>();
+		const loop = holdFollowUps(
+			new Map([[store.name, fakeProject(store)]]),
+			fakeOps(record, {
+				holdFollowUps: true,
+				commitsAhead: async () => 0,
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					// Hold the first run in flight: the window is not open yet.
+					if (record.runs.length === 1) await hold.promise;
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: { status: "answered", summary: "did it" } satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		const task = await store.createTask("work please");
+		const { close, steer } = await steerFixture(
+			new Map([[store.name, fakeProject(store)]]),
+		);
+		try {
+			const run = loop.runTurn(store.name, task.id);
+			await eventually(() => record.runs.length === 1);
+			const res = await steer(store.name, task.id, {
+				text: "also fix the docs",
+			});
+			expect(res.status).toBe(200);
+			const queued = (await store.getTask(task.id))!;
+			expect(queued.pendingPrompt).toBe("also fix the docs");
+			expect(queued.pendingBy).toBe("user");
+			hold.resolve();
+			await run;
+			// settleSteered read the steer and queues it as the next turn.
+			const after = (await store.getTask(task.id))!;
+			expect(after.stage).toBe("in_progress");
+			expect(after.state).toBe("queued");
+			expect(after.pendingPrompt).toBe("also fix the docs");
+			await loop.runTurn(store.name, task.id);
+			expect(record.runs[1]!.prompt).toContain("also fix the docs");
+			const settled = (await store.getTask(task.id))!;
+			expect(settled.stage).toBe("done");
+			expect(settled.state).toBe("idle");
+			expect(settled.pendingPrompt).toBeNull();
+		} finally {
+			await close();
+		}
 	});
 
 	test("the turn dispatch clears a feedback park's flag", async () => {
@@ -26789,6 +26915,74 @@ describe("work card check", () => {
 				),
 			).toBe(true);
 			// The turn consumed the queue; the passing check queues the merge.
+			const settled = (await store.getTask(task.id))!;
+			expect(settled.pendingPrompt).toBe(null);
+			expect(settled.pendingImages).toEqual([]);
+			expect(settled.stage).toBe("merging");
+			expect(settled.state).toBe("queued");
+		});
+
+		// Finding 13: a picture-only steer queues "." — no user text of its own — so the
+		// send-back keeps the board's supervisor authorship and the gate stays off it;
+		// the images still ride the sent-back turn.
+		test("RV5: a picture-only steer during the check rides the send-back as images only", async () => {
+			const store = await freshStore();
+			const record = baseRecord();
+			const head = { sha: "sha1" };
+			let id = "";
+			let steered = false;
+			const inner = checkedRun(record, [
+				block("tests were weakened", "const x = 1;"),
+				pass([], [{ id: 1, reason: "the fix is in" }]),
+			]);
+			const loop = holdFollowUps(
+				new Map([[store.name, fakeProject(store)]]),
+				fakeOps(record, {
+					holdFollowUps: true,
+					commitsAhead: async () => 1,
+					targetSha: async (_p, ref) =>
+						ref === "refs/heads/main" ? "base-main" : head.sha,
+					diffText: async () => "const x = 1;\n",
+					diffTextFrom: async () => "const x = 1;\n",
+					workCheck: () => true,
+					startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+						const res = await inner(o);
+						if (o.prompt.startsWith("You are the second model") && !steered) {
+							steered = true;
+							// The route's picture-only payload: the "." marker, no text.
+							await store.updateTask(id, {
+								pendingPrompt: ".",
+								pendingImages: ["shot.png"],
+								pendingBy: "user",
+							});
+						}
+						return res;
+					},
+				}),
+			);
+			const task = await store.createTask("work please");
+			id = task.id;
+			await setImage(store, task.id, "shot.png", "abc");
+			await loop.runTurn(store.name, task.id);
+
+			const after = (await store.getTask(task.id))!;
+			expect(after.stage).toBe("in_progress");
+			expect(after.state).toBe("queued");
+			// No user text in the queue: the send-back stays board-authored.
+			expect(after.pendingBy).toBe("supervisor");
+			expect(after.pendingPrompt).toContain("tests were weakened");
+			expect(after.pendingPrompt!.endsWith("\n\n.")).toBe(false);
+			expect(after.pendingImages).toEqual(["shot.png"]);
+
+			// The sent-back turn carries the send-back text and the attached image.
+			await loop.runTurn(store.name, task.id);
+			expect(record.runs).toHaveLength(4);
+			expect(record.runs[2]!.prompt).toContain("tests were weakened");
+			expect(
+				(record.runs[2]!.images?.[0] as string | undefined)?.endsWith(
+					"shot.png",
+				),
+			).toBe(true);
 			const settled = (await store.getTask(task.id))!;
 			expect(settled.pendingPrompt).toBe(null);
 			expect(settled.pendingImages).toEqual([]);
