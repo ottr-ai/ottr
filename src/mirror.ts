@@ -11,6 +11,7 @@ import {
 	openSync,
 	readdirSync,
 	readFileSync,
+	type Stats,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -377,7 +378,11 @@ function safeReadTextAt(dirFd: number, name: string): string | null {
 	} catch (err) {
 		// ENXIO: a Unix socket refuses every open. It is a foreign entry
 		// like a FIFO with a reader: read null, leave it alone.
-		if (isErrno(err, "ENOENT") || isErrno(err, "ELOOP") || isErrno(err, "ENXIO"))
+		if (
+			isErrno(err, "ENOENT") ||
+			isErrno(err, "ELOOP") ||
+			isErrno(err, "ENXIO")
+		)
 			return null;
 		throw err;
 	}
@@ -405,7 +410,11 @@ function safeReadText(path: string): string | null {
 			fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
 		);
 	} catch (err) {
-		if (isErrno(err, "ENOENT") || isErrno(err, "ELOOP") || isErrno(err, "ENXIO"))
+		if (
+			isErrno(err, "ENOENT") ||
+			isErrno(err, "ELOOP") ||
+			isErrno(err, "ENXIO")
+		)
 			return null;
 		throw err;
 	}
@@ -473,7 +482,7 @@ function pinChildDir(
 		// O_PATH|O_NOFOLLOW can return a symlink's fd instead of failing:
 		// refuse it (and any non-directory) before the walk descends. A
 		// failed stat closes the fd it would have leaked.
-		let st;
+		let st: Stats;
 		try {
 			st = fstatSync(fd);
 		} catch (statErr) {

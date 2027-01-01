@@ -37,7 +37,7 @@ import {
 
 const dirs: string[] = [];
 const servers: Server[] = [];
-const socketListeners: Bun.Server[] = [];
+const socketListeners: { stop(force: boolean): void }[] = [];
 afterAll(() => {
 	for (const server of servers) server.close();
 	// stop(true) unlinks the socket file; it must run before the fixture
@@ -919,45 +919,41 @@ describe("planted FIFO hardening", () => {
 });
 
 describe("planted unix sockets", () => {
-	test(
-		"a socket at the gradle script or settings.xml is skipped, mirror on and off",
-		async () => {
-			const home = freshDir("socket-home");
-			mkdirSync(join(home, ".gradle", "init.d"), { recursive: true });
-			mkdirSync(join(home, ".m2"), { recursive: true });
-			const gradleSocket = join(home, GRADLE_SCRIPT);
-			const mavenSocket = join(home, ".m2", "settings.xml");
-			await plantSocket(gradleSocket);
-			await plantSocket(mavenSocket);
-			// Both probes refuse: the wiring runs its delete paths, and they
-			// meet the sockets and must leave them alone, not open them
-			// (open answers ENXIO).
-			const downPort = await releasedPort();
-			const down = await wiring({
-				home,
-				hostsPath: join(freshDir("socket-down-hosts"), "etc-hosts"),
-				dataDir: freshDir("socket-down-data"),
-				npmPort: downPort,
-				mavenPort: downPort,
-			});
-			expect(down.wired).toEqual([]);
+	test("a socket at the gradle script or settings.xml is skipped, mirror on and off", async () => {
+		const home = freshDir("socket-home");
+		mkdirSync(join(home, ".gradle", "init.d"), { recursive: true });
+		mkdirSync(join(home, ".m2"), { recursive: true });
+		const gradleSocket = join(home, GRADLE_SCRIPT);
+		const mavenSocket = join(home, ".m2", "settings.xml");
+		await plantSocket(gradleSocket);
+		await plantSocket(mavenSocket);
+		// Both probes refuse: the wiring runs its delete paths, and they
+		// meet the sockets and must leave them alone, not open them
+		// (open answers ENXIO).
+		const downPort = await releasedPort();
+		const down = await wiring({
+			home,
+			hostsPath: join(freshDir("socket-down-hosts"), "etc-hosts"),
+			dataDir: freshDir("socket-down-data"),
+			npmPort: downPort,
+			mavenPort: downPort,
+		});
+		expect(down.wired).toEqual([]);
 
-			// Mirror on: the sockets are foreign entries; the wiring skips
-			// both names and never throws on the ENXIO opens.
-			const up = await wiring({
-				home,
-				hostsPath: join(freshDir("socket-up-hosts"), "etc-hosts"),
-				dataDir: freshDir("socket-up-data"),
-				npmPort: await listenOnEphemeralPort(),
-				mavenPort: await listenOnEphemeralPort(),
-			});
-			expect(up.wired).toEqual([]);
+		// Mirror on: the sockets are foreign entries; the wiring skips
+		// both names and never throws on the ENXIO opens.
+		const up = await wiring({
+			home,
+			hostsPath: join(freshDir("socket-up-hosts"), "etc-hosts"),
+			dataDir: freshDir("socket-up-data"),
+			npmPort: await listenOnEphemeralPort(),
+			mavenPort: await listenOnEphemeralPort(),
+		});
+		expect(up.wired).toEqual([]);
 
-			expect(lstatSync(gradleSocket).isSocket()).toBe(true);
-			expect(lstatSync(mavenSocket).isSocket()).toBe(true);
-		},
-		20_000,
-	);
+		expect(lstatSync(gradleSocket).isSocket()).toBe(true);
+		expect(lstatSync(mavenSocket).isSocket()).toBe(true);
+	}, 20_000);
 });
 
 describe("board ca read", () => {
@@ -1143,7 +1139,9 @@ describe("parent-dir swap race", () => {
 		const gradleBefore = lstatSync(outsideGradle);
 		const m2Before = lstatSync(outsideM2);
 		const gradleNamesBefore = readdirSync(outsideGradle).sort();
-		const gradleInitNamesBefore = readdirSync(join(outsideGradle, "init.d")).sort();
+		const gradleInitNamesBefore = readdirSync(
+			join(outsideGradle, "init.d"),
+		).sort();
 		const m2NamesBefore = readdirSync(outsideM2).sort();
 		const counterPath = join(freshDir("swap-race-counter"), "swaps");
 		const runnerPath = join(freshDir("swap-race-runner"), "swapper.cjs");
