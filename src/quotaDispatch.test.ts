@@ -48,10 +48,20 @@ describe("dispatchChain", () => {
 			chain: ["zai/glm-5.3-flash:max"],
 		});
 	});
-	test("turnChainKey: the card model, else default", () => {
+	test("turnChainKey: the card model, else the project's default model, else default", () => {
 		expect(turnChainKey(null)).toBe("default");
 		expect(turnChainKey("  ")).toBe("default");
 		expect(turnChainKey("anthropic/opus")).toBe("anthropic/opus");
+		// The project rung: a blank and an absent card model take the project default.
+		expect(turnChainKey(null, "zai/glm-5.3-flash")).toBe("zai/glm-5.3-flash");
+		expect(turnChainKey("  ", "zai/glm-5.3-flash")).toBe("zai/glm-5.3-flash");
+		// The card model still wins over the project default.
+		expect(turnChainKey("anthropic/opus", "zai/glm-5.3-flash")).toBe(
+			"anthropic/opus",
+		);
+		// Both absent, or a blank project default: the default role.
+		expect(turnChainKey(null, null)).toBe("default");
+		expect(turnChainKey(null, "  ")).toBe("default");
 	});
 });
 

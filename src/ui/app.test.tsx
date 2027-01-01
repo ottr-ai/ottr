@@ -1057,6 +1057,51 @@ describe("LaneCol backlog divider", () => {
 		expect(eff).toContain('title="Main loop model: zai/glm-5.3-flash:max"');
 	});
 
+	test("a model-less card's chip names the project's default model", () => {
+		const fresh = cardFixture({
+			id: "t1",
+			stage: "todo",
+			state: "queued",
+			model: null,
+		});
+		const html = renderToStaticMarkup(
+			<LaneCol
+				{...base}
+				stage="todo"
+				tasks={[fresh]}
+				projectDefault="anthropic/claude-opus-5-5:medium"
+			/>,
+		);
+		// The chip drops provider and level; the tooltip names the rung (OTTR-1734).
+		expect(html).toContain(">claude-opus-5-5</span>");
+		expect(html).toContain(
+			"Main loop model: anthropic/claude-opus-5-5:medium (project default)",
+		);
+		// A pinned model still wins over the project default.
+		const pinned = cardFixture({
+			id: "t2",
+			stage: "todo",
+			state: "queued",
+			model: "a/big",
+		});
+		const pin = renderToStaticMarkup(
+			<LaneCol
+				{...base}
+				stage="todo"
+				tasks={[pinned]}
+				projectDefault="anthropic/claude-opus-5-5:medium"
+			/>,
+		);
+		expect(pin).toContain(">big</span>");
+		expect(pin).toContain('title="Main loop model: a/big"');
+		// No setting: the literal default stays, like before the setting existed.
+		const bare = renderToStaticMarkup(
+			<LaneCol {...base} stage="todo" tasks={[fresh]} />,
+		);
+		expect(bare).toContain(">default</span>");
+		expect(bare).not.toContain("(project default)");
+	});
+
 	test("a lane with only backlog cards still renders", () => {
 		const parked = cardFixture({ id: "b1", stage: "backlog", state: "idle" });
 		const html = renderToStaticMarkup(
@@ -1344,6 +1389,76 @@ describe("LaneCol backlog divider", () => {
 		expect(html).toContain(
 			'<span class="sr">An open prompt edit holds the card.</span>',
 		);
+	});
+});
+
+// OTTR-1734: the chip resolves the project default's display name through the
+// shared catalog, so this describe mounts (static markup renders with a null
+// catalog and falls back to the bare selector).
+describe("Project default model chip display name", () => {
+	installBrowserGlobals([
+		"Event",
+		"HTMLElement",
+		"HTMLTextAreaElement",
+		"Node",
+		"getComputedStyle",
+		"requestAnimationFrame",
+		"cancelAnimationFrame",
+	]);
+
+	test("a model-less card's chip shows the project model's display name", async () => {
+		const { restore } = stubFetch(async (url) => {
+			if (String(url).endsWith("/api/models"))
+				return new Response(
+					JSON.stringify({
+						models: [
+							{
+								id: "anthropic/claude-opus-5-5",
+								selector: "anthropic/claude-opus-5-5",
+								name: "Opus 5.5",
+								contextWindow: null,
+							},
+							{
+								id: "zai/glm-5.3-flash",
+								selector: "zai/glm-5.3-flash",
+								name: "GLM 5.3 Flash",
+								contextWindow: null,
+							},
+						],
+						roles: {},
+					}),
+					{ status: 200 },
+				);
+			return new Response("{}", { status: 404 });
+		});
+		resetCatalogCache();
+		const fresh = cardFixture({
+			id: "t1",
+			stage: "todo",
+			state: "queued",
+			model: null,
+		});
+		const { container, unmount } = await mount(
+			<LaneCol
+				{...laneColBase}
+				stage="todo"
+				tasks={[fresh]}
+				projectDefault="anthropic/claude-opus-5-5:medium"
+			/>,
+		);
+		try {
+			// One act lets the catalog fetch land before the chip re-renders.
+			await act(async () => {});
+			const chip = container.querySelector(".card .model");
+			expect(chip?.textContent).toContain("Opus 5.5");
+			expect(chip?.getAttribute("title")).toBe(
+				"Main loop model: anthropic/claude-opus-5-5:medium (project default)",
+			);
+		} finally {
+			await unmount();
+			restore();
+			resetCatalogCache();
+		}
 	});
 });
 
@@ -8344,6 +8459,49 @@ describe("Drawer research report button", () => {
 		}
 	});
 
+	test("Implement steps reads the project's default model on an empty pick", async () => {
+		const row = cardFixture({
+			id: "R-1",
+			kind: "work",
+			research: true,
+			stage: "done",
+			state: "idle",
+			...rowFields,
+		});
+		const project = {
+			...listProject,
+			settings: {
+				...listProject.settings,
+				defaultModel: "anthropic/claude-opus-5-5:medium",
+			},
+		} as unknown as ProjectView;
+		const { container, unmount } = await mount(
+			<Drawer {...base} project={project} task={row} />,
+		);
+		try {
+			await act(async () => {});
+			const button = [...container.querySelectorAll("button")].find(
+				(b) => b.textContent === "Implement steps",
+			);
+			expect(button).toBeDefined();
+			await act(async () => {
+				button?.click();
+			});
+			const dialog = document.querySelector(
+				'dialog[aria-label="Implement steps"]',
+			);
+			expect(dialog).not.toBeNull();
+			// The empty pick names the project rung in the trigger's accessible name.
+			expect(
+				dialog
+					?.querySelector("button.model-trigger")
+					?.getAttribute("aria-label"),
+			).toBe("Default model: anthropic/claude-opus-5-5:medium");
+		} finally {
+			await unmount();
+		}
+	});
+
 	test("a done research card without a step section hides Implement steps", async () => {
 		detailBody.report = "## Short answer\n\nNothing to do.";
 		const { container, unmount } = await mountDoneRow();
@@ -12407,6 +12565,31 @@ describe("Drawer proposal decision panel", () => {
 		expect(html).not.toContain("<dt>Gain</dt>");
 		expect(html).not.toContain("<dt>Risk</dt>");
 		expect(html).not.toContain("<dt>Check</dt>");
+	});
+
+	test("the proposal's Model field names the project's default model on an empty pick", () => {
+		const project = {
+			...drawerProject,
+			settings: { defaultModel: "anthropic/claude-opus-5-5:medium" },
+		} as unknown as ProjectView;
+		const task = cardFixture({
+			...drawerFields,
+			stage: "todo",
+			state: "needs_you",
+			needsReason: reason,
+			proposalSummary: summary,
+		});
+		const html = renderToStaticMarkup(
+			<Drawer {...base} project={project} task={task} />,
+		);
+		expect(html).toContain(
+			'aria-label="Default model: anthropic/claude-opus-5-5:medium"',
+		);
+		// Without the setting the trigger stays on the board default label.
+		const plain = renderToStaticMarkup(<Drawer {...base} task={task} />);
+		expect(plain).not.toContain(
+			"Default model: anthropic/claude-opus-5-5:medium",
+		);
 	});
 
 	test("the panel carries Accept and Edit beside it, and the collapsed full prompt", () => {

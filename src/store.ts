@@ -182,6 +182,7 @@ export const DEFAULT_SETTINGS: ProjectSettings = {
 	taskIdPrefix: null,
 	jiraConnection: null,
 	jiraLastJql: null,
+	defaultModel: null,
 	nonProductPaths: [],
 };
 
@@ -1844,6 +1845,7 @@ const SETTINGS_SHAPES = {
 	taskIdPrefix: "string|null",
 	jiraConnection: "string|null",
 	jiraLastJql: "string|null",
+	defaultModel: "string|null",
 	nonProductPaths: "string[]",
 } as const satisfies Record<keyof ProjectSettings, string>;
 

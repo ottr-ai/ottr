@@ -2804,6 +2804,7 @@ describe("settings", () => {
 			codeScanAutoStart: false,
 			jiraConnection: null,
 			jiraLastJql: null,
+			defaultModel: null,
 			ompWatch: false,
 			dependabotWarn: true,
 			autoDeltaReview: true,
@@ -2858,6 +2859,7 @@ describe("settings", () => {
 			codeScanAutoStart: false,
 			jiraConnection: null,
 			jiraLastJql: null,
+			defaultModel: null,
 			ompWatch: false,
 			dependabotWarn: true,
 			autoDeltaReview: true,
@@ -6364,6 +6366,27 @@ describe("arch-review changed-line coverage", () => {
 			const store2 = await open(dir);
 			expect((await store2.getSettings()).maxParallel).toBeNull();
 			await store2.close();
+		});
+
+		test("defaultModel round-trips, null clears, and a stored number keeps the default", async () => {
+			const dir = join(root, "ar-default-model");
+			let store = await open(dir);
+			expect((await store.getSettings()).defaultModel).toBeNull();
+			await store.setSettings({ defaultModel: "zai/glm-5.3-flash" });
+			expect((await store.getSettings()).defaultModel).toBe(
+				"zai/glm-5.3-flash",
+			);
+			await store.setSettings({ defaultModel: null });
+			expect((await store.getSettings()).defaultModel).toBeNull();
+			// A number is the wrong shape: the row keeps the default, alone.
+			await store.setSettings({ defaultModel: "zai/glm-5.3-flash" });
+			await store.close();
+			const db = rawDb(dir);
+			db.run("UPDATE settings SET value = '5' WHERE key = 'defaultModel'");
+			db.close();
+			store = await open(dir);
+			expect((await store.getSettings()).defaultModel).toBeNull();
+			await store.close();
 		});
 
 		test("string[] values map entries through String()", async () => {

@@ -2123,6 +2123,28 @@ function parseTargetBranch(
 	return null;
 }
 
+function parseDefaultModel(
+	body: Record<string, unknown>,
+	patch: Partial<ProjectSettings>,
+): Response | null {
+	const dm = body.defaultModel;
+	if (dm === undefined) return null;
+	if (dm !== null && typeof dm !== "string")
+		return json({ error: "defaultModel must be a string or null" }, 400);
+	const model = typeof dm === "string" ? dm.trim() : "";
+	if (model.length > 200 || /[\p{Cc}]/u.test(model)) {
+		return json(
+			{
+				error:
+					"defaultModel must be one model selector of at most 200 characters",
+			},
+			400,
+		);
+	}
+	patch.defaultModel = model === "" ? null : model;
+	return null;
+}
+
 function parseArchReviewCap(
 	body: Record<string, unknown>,
 	patch: Partial<ProjectSettings>,
@@ -2339,6 +2361,7 @@ const settingParsers: FieldParser[] = [
 	parsePostReleaseLanding,
 	parsePostReleasePaths,
 	parseTargetBranch,
+	parseDefaultModel,
 	parseArchReviewCap,
 	parseMaxImages,
 	parseKeptWorktreeDays,
@@ -18004,6 +18027,11 @@ export async function createApp(deps: AppDeps) {
 		// so a 400 never leaves a half-applied settings save behind.
 		const patch = parseSettingsPatch(r.body);
 		if (patch instanceof Response) return patch;
+		// OTTR-1734: the default model runs this project's model-less cards, so a
+		// selector must pass the same card rule a card model switch passes. An
+		// absent key passes a null, and the rule skips it.
+		const badModel = await cardModelResponse(patch.defaultModel ?? null, e);
+		if (badModel !== null) return badModel;
 		const guard =
 			(await jira.settingsRefusal(patch.jiraConnection)) ??
 			(await checkSettingsGuards(e, patch));

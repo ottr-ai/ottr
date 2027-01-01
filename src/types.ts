@@ -400,6 +400,8 @@ export interface ProjectSettings {
 	jiraConnection: string | null;
 	/** The last JQL query that searched successfully, restored in the import dialog; null = none yet. */
 	jiraLastJql: string | null;
+	/** The model selector every card of this project runs when the card sets none; validated like a card model (src/app.ts cardModelResponse). null = the board's default-role ladder as before. */
+	defaultModel: string | null;
 }
 
 /** One task's touched file with its +/- line counts; null counts mark a binary file. */

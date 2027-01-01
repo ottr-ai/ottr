@@ -10452,6 +10452,36 @@ button.log-mode[aria-pressed="true"] {
 	width: 100%;
 	min-width: 0;
 }
+/* The Default model card's pick row: the model picker, its thinking select and Clear on
+   one line, like a Model roles row; the picker keeps its natural width. */
+.settings-sec .model-pick-row {
+	display: flex;
+	justify-content: flex-end;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 10px;
+}
+.settings-sec .model-pick-row .model-trigger,
+.settings-sec .model-pick-row select {
+	background: transparent;
+	border-color: var(--line-soft);
+}
+.settings-sec .model-pick-row .model-trigger {
+	/* .model-trigger is width:100%; a full-width pick would wrap the row and stretch
+	   the row's Save button with it. */
+	width: auto;
+	min-width: 220px;
+	max-width: 320px;
+}
+.settings-sec .model-pick-row select {
+	width: auto;
+	min-width: 110px;
+}
+.settings-sec
+	.alate-def-row[data-setting-key="defaultModel"]
+	> .alate-def-actions {
+	align-items: flex-start;
+}
 .role-row :is(.model-trigger, select) {
 	background: transparent;
 	border-color: var(--line-soft);

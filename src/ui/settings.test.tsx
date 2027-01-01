@@ -1058,6 +1058,228 @@ describe("ProjectSettingsForm target branch", () => {
 	});
 });
 
+describe("ProjectSettingsForm default model", () => {
+	/** The shared form mock with /api/models beside it: the Default model card's
+	 *  catalog. `postAnswer` replaces the settings POST's ok answer. */
+	const modelFormFetch = (
+		project: ProjectView,
+		onPost: (body: Record<string, unknown>) => void,
+		postAnswer?: (body: Record<string, unknown>) => Response,
+	): typeof fetch => {
+		const base = projectFormFetch(project, onPost);
+		return (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith("/api/models"))
+				return ok({
+					models: [
+						{
+							id: "anthropic/claude-opus-5-5",
+							selector: "anthropic/claude-opus-5-5",
+							name: "Claude Opus 5.5",
+							contextWindow: null,
+						},
+						{
+							id: "zai/glm-5.3-flash",
+							selector: "zai/glm-5.3-flash",
+							name: "GLM 5.3 Flash",
+							contextWindow: null,
+						},
+					],
+					roles: {},
+				});
+			if (
+				postAnswer !== undefined &&
+				url.endsWith("/api/projects/proj/settings") &&
+				init?.method === "POST"
+			)
+				return postAnswer(
+					JSON.parse(String(init.body)) as Record<string, unknown>,
+				);
+			return base(input, init);
+		}) as typeof fetch;
+	};
+
+	test("the Model group renders the Default model card and the TOC lists it", async () => {
+		resetCatalogCache();
+		const project = projectView();
+		const { container, unmount } = await mountForm(
+			project,
+			modelFormFetch(project, () => {}),
+		);
+		try {
+			await flushSection();
+			expect(
+				container.querySelector("#project-model-group-title")?.textContent,
+			).toBe("Model");
+			const card = container.querySelector("#project-model-section");
+			expect(card).not.toBeNull();
+			expect(card?.textContent).toContain("Default model");
+			// Nothing saved: the muted stand-in names the board default, and the
+			// picker's trigger (it would print "(not in the catalog)") is absent.
+			expect(card?.textContent).toContain("Board default");
+			expect(card?.querySelector("button.model-trigger")).toBeNull();
+			expect(
+				[...(card?.querySelectorAll("button") ?? [])].some(
+					(b) => b.getAttribute("aria-label") === "Pick model",
+				),
+			).toBe(true);
+			// The page TOC carries the group with its card.
+			const group = pageToc(false, false).find(
+				(g) => g.id === "project-model-group",
+			);
+			expect(group?.label).toBe("Model");
+			expect(group?.sections.map((s) => s.label)).toEqual(["Default model"]);
+		} finally {
+			await unmount();
+			resetCatalogCache();
+		}
+	});
+
+	test("picking a model and saving posts the selector", async () => {
+		resetCatalogCache();
+		const project = projectView();
+		let postBody: Record<string, unknown> | undefined;
+		const { container, unmount } = await mountForm(
+			project,
+			modelFormFetch(project, (body) => {
+				postBody = body;
+			}),
+		);
+		try {
+			await flushSection();
+			const card = container.querySelector("#project-model-section");
+			const pick = [...(card?.querySelectorAll("button") ?? [])].find(
+				(b) => b.getAttribute("aria-label") === "Pick model",
+			);
+			if (pick === undefined) throw new Error("pick button did not render");
+			await act(async () => {
+				pick.click();
+			});
+			// The draft seeds with the first catalog model and the picker row renders.
+			expect(
+				card?.querySelector('button.model-trigger[aria-label="Default model"]'),
+			).not.toBeNull();
+			const form = card?.querySelector("form");
+			if (form === null || form === undefined)
+				throw new Error("form did not render");
+			await act(async () => {
+				form.dispatchEvent(submitEvent());
+			});
+			await flushSection();
+			expect(postBody).toEqual({ defaultModel: "anthropic/claude-opus-5-5" });
+		} finally {
+			await unmount();
+			resetCatalogCache();
+		}
+	});
+
+	test("a stored selector renders the picker row, and Clear saves null", async () => {
+		resetCatalogCache();
+		const project = projectView({}, { defaultModel: "zai/glm-5.3-flash" });
+		let postBody: Record<string, unknown> | undefined;
+		const { container, unmount } = await mountForm(
+			project,
+			modelFormFetch(project, (body) => {
+				postBody = body;
+			}),
+		);
+		try {
+			await flushSection();
+			const card = container.querySelector("#project-model-section");
+			// The status chip and the picker both name the saved model.
+			expect(card?.textContent).toContain("GLM 5.3 Flash");
+			expect(
+				card?.querySelector<HTMLButtonElement>(
+					'button.model-trigger[aria-label="Default model"]',
+				)?.textContent,
+			).toContain("GLM 5.3 Flash");
+			expect(
+				card?.querySelector('select[aria-label="Default model thinking"]'),
+			).not.toBeNull();
+			const clear = [...(card?.querySelectorAll("button") ?? [])].find(
+				(b) => b.getAttribute("aria-label") === "Clear default model",
+			);
+			if (clear === undefined) throw new Error("clear button did not render");
+			await act(async () => {
+				clear.click();
+			});
+			// The draft is empty again: the board-default stand-in is back.
+			expect(card?.textContent).toContain("Board default");
+			const form = card?.querySelector("form");
+			if (form === null || form === undefined)
+				throw new Error("form did not render");
+			await act(async () => {
+				form.dispatchEvent(submitEvent());
+			});
+			await flushSection();
+			expect(postBody).toEqual({ defaultModel: null });
+		} finally {
+			await unmount();
+			resetCatalogCache();
+		}
+	});
+
+	test("a failed save shows the server's reason under the row", async () => {
+		resetCatalogCache();
+		const project = projectView();
+		const reason =
+			"model a/ghost: unknown model a. Omit model to use the board default, or pick provider/model from the New task model list";
+		const { restore: fetchRestore } = stubFetch(
+			modelFormFetch(
+				project,
+				() => {},
+				() =>
+					new Response(JSON.stringify({ error: reason }), {
+						status: 400,
+						headers: { "Content-Type": "application/json" },
+					}),
+			),
+		);
+		const { container, unmount } = await mount(
+			// The app act reports a thrown send through onError and answers false.
+			<ProjectSettingsForm
+				project={project}
+				tasks={[]}
+				cardIndex={buildCardIndex([])}
+				trendingScan={true}
+				act={async (fn, onError) => {
+					try {
+						await fn();
+						return true;
+					} catch (err) {
+						onError?.(err instanceof Error ? err.message : String(err));
+						return false;
+					}
+				}}
+				openTask={() => {}}
+			/>,
+		);
+		try {
+			await flushSection();
+			const card = container.querySelector("#project-model-section");
+			const pick = [...(card?.querySelectorAll("button") ?? [])].find(
+				(b) => b.getAttribute("aria-label") === "Pick model",
+			);
+			if (pick === undefined) throw new Error("pick button did not render");
+			await act(async () => {
+				pick.click();
+			});
+			const form = card?.querySelector("form");
+			if (form === null || form === undefined)
+				throw new Error("form did not render");
+			await act(async () => {
+				form.dispatchEvent(submitEvent());
+			});
+			await flushSection();
+			expect(card?.textContent).toContain(reason);
+		} finally {
+			await unmount();
+			fetchRestore();
+			resetCatalogCache();
+		}
+	});
+});
+
 describe("ProjectSettingsForm non-product paths", () => {
 	const project = projectView();
 

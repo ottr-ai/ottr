@@ -2255,6 +2255,7 @@ the board store; you authorize the provider one time. Complete it from any
 device: when the provider's browser page cannot reach the board, paste the
 failed `http://localhost:...` address (or the code) into the Settings field.
 Before each worker turn, the board resolves one model: the card's model, else
+the project's default model setting (**Settings → Default model**), else
 (on a resume) the saved session's model, else the `default` role of the
 board's `config.yml`. It passes that model to omp as `--model`, and it puts the
 short-lived access token of that model's provider into the turn env. Lending

@@ -80,6 +80,7 @@ import {
 	addRoleError,
 	checkRoutingDirty,
 	classifyRolesSave,
+	displayModel,
 	fallbacksDirty,
 	type ModelCatalog,
 	type ModelRow,
@@ -8632,6 +8633,11 @@ const PROJECT_TOC = [
 		],
 	},
 	{
+		id: "project-model-group",
+		label: "Model",
+		sections: [{ id: "project-model-section", label: "Default model" }],
+	},
+	{
 		id: "project-merging-group",
 		label: "Merging",
 		sections: [{ id: "project-merging-section", label: "Merging" }],
@@ -10423,6 +10429,118 @@ function ProjectSlotsSection({
 	);
 }
 
+/** The project's Default model card: the model every card of this project runs on when
+ *  the card sets none (OTTR-1734). Empty saves null, so the board's default role
+ *  applies again; a stored selector the catalog dropped keeps its text with the
+ *  picker's not-in-catalog note, like the roles editor's rule. */
+function ProjectModelCard({
+	st,
+	send,
+	act,
+}: {
+	/** The project view; the card reads only its settings today, and the group's
+	 *  other cards keep the same prop shape. */
+	project: ProjectView;
+	st: ProjectView["settings"];
+	send: (patch: Record<string, unknown>) => Promise<ProjectView>;
+	act: Act;
+}) {
+	const catalog = useModels();
+	const models = catalog?.models ?? [];
+	// The stored settings always carry the field; the ?? form keeps partial
+	// ProjectView fixtures (and a corrupt stored value) on the card default.
+	const saved = st.defaultModel ?? "";
+	const [draft, setDraft] = useState(saved);
+	const [base, level] = splitLevel(draft);
+	const errorId = useId();
+	return (
+		<SaveCard
+			id="project-model-section"
+			act={act}
+			dirty={draft !== saved}
+			save={() =>
+				send({ defaultModel: draft.trim() === "" ? null : draft.trim() })
+			}
+			title="Default model"
+			status={
+				saved === ""
+					? { label: "Default", tone: "off" }
+					: { label: displayModel(models, saved), tone: "ok" }
+			}
+			hint="The model every card of this project runs on when the card sets none — retro cards, board-filed cards and cards you left on Default. A card with its own model keeps it."
+		>
+			{(save, s) => (
+				<>
+					<DefRow
+						settingKey="defaultModel"
+						name="Default model"
+						action={save}
+						help="One model selector from the catalog, with an optional thinking level. Empty: the board's default role applies."
+						shape="model selector · empty = board default"
+					>
+						{draft === "" ? (
+							<div className="alate-field-stack">
+								{/* A select-look stand-in, not the picker: RoleModelPicker's trigger
+								    would print "(not in the catalog)" for the empty base. */}
+								<span className="model-trigger" aria-hidden="true">
+									<span className="model-level">Board default</span>
+								</span>
+								<span className="hint">
+									The board's default role runs this project's model-less cards.
+								</span>
+								<button
+									type="button"
+									className="ghost"
+									disabled={models.length === 0}
+									aria-label="Pick model"
+									onClick={() => setDraft(models[0]?.selector ?? "")}
+								>
+									Pick model
+								</button>
+							</div>
+						) : (
+							<div className="model-pick-row">
+								<RoleModelPicker
+									label="Default model"
+									base={base}
+									level={level}
+									models={models}
+									setValue={setDraft}
+									disabled={false}
+									invalid={s.failed}
+									describedBy={s.failed ? errorId : undefined}
+								/>
+								<ThinkingSelect
+									label="Default model thinking"
+									base={base}
+									level={level}
+									setValue={setDraft}
+									disabled={false}
+									invalid={s.failed}
+									describedBy={s.failed ? errorId : undefined}
+								/>
+								<button
+									type="button"
+									className="ghost"
+									aria-label="Clear default model"
+									onClick={() => setDraft("")}
+								>
+									Clear
+								</button>
+							</div>
+						)}
+					</DefRow>
+					{s.failed && (
+						<p className="auth-error" id={errorId} role="alert">
+							{s.reason ?? "Not saved"}
+						</p>
+					)}
+				</>
+			)}
+		</SaveCard>
+	);
+}
+
 /** Project settings "Jira": the board connection the Import from Jira dialog searches.
  *  A pick saves at once; None hides the board's Import from Jira button. */
 function ProjectJiraSection({
@@ -10930,6 +11048,17 @@ export function ProjectSettingsForm({
 				branchFieldId={branchFieldId}
 				hosted={hosted === true}
 			/>
+			<section
+				className="settings-group"
+				id="project-model-group"
+				aria-labelledby="project-model-group-title"
+				tabIndex={-1}
+			>
+				<h2 className="settings-group-title" id="project-model-group-title">
+					Model
+				</h2>
+				<ProjectModelCard project={project} st={st} send={send} act={act} />
+			</section>
 			{shownP("project-merging-section") && (
 				<section
 					className="settings-group"

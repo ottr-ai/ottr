@@ -161,6 +161,7 @@ import { auditProvisioned, rulesDirEntries } from "./provision.ts";
 import type { commentOnPullRequest, openPullRequest } from "./prs.ts";
 import { providerBlocked, providerOf, usageReset } from "./quota.ts";
 import {
+	cardOrProjectModel,
 	dispatchChain,
 	fallbackReason,
 	pickDispatchModel,
@@ -8326,6 +8327,7 @@ export function createTurnLoop(
 			input.live,
 			input.plan,
 			picked.worker,
+			header.settings.defaultModel,
 		);
 		// OTTR-1364: the early quota pick runs before the env lends a token, so a worker
 		// turn's fallback gets its own provider's token.
@@ -8336,6 +8338,7 @@ export function createTurnLoop(
 			input.live,
 			input.plan,
 			picked.worker,
+			header.settings.defaultModel,
 			resolved,
 			creditBlocked,
 			log,
@@ -8381,6 +8384,7 @@ export function createTurnLoop(
 			input.live,
 			input.plan,
 			picked.worker,
+			header.settings.defaultModel,
 			execModel,
 			quotaModel,
 			log,
@@ -8467,23 +8471,24 @@ export function createTurnLoop(
 
 	/** One rule for worker turns: the board lends a token for the model omp runs, and omp runs
 	 * that model through an explicit --model, also on a resume. The execution model is the
-	 * card's model; else, on a resume, the saved session's model; else the board's default
-	 * role. A local run (merge, retro, board check) uses the board store itself: no lending,
-	 * and the card's model as before. */
+	 * card's model; else the project's default model (a rung like a card model switch);
+	 * else, on a resume, the saved session's model; else the board's default role. A local
+	 * run (merge, retro, board check) uses the board store itself: no lending, and the
+	 * card's model as before. */
 	function resolveExecModel(
 		store: ProjectStore,
 		live: Task,
 		plan: TurnPlan,
 		worker: WorkerTarget | null,
+		projectDefault: string | null,
 	): string | null {
 		return worker === null
 			? null
-			: live.model?.trim() ||
+			: (cardOrProjectModel(live.model, projectDefault) ??
 					(plan.resumeId !== null
 						? sessionModel(store.sessionsDir, plan.resumeId)
-						: null) ||
-					(ops.modelRoles ?? modelRoles)().default?.trim() ||
-					null;
+						: null) ??
+					((ops.modelRoles ?? modelRoles)().default?.trim() || null));
 	}
 
 	/** Parks the card with the cause instead of starting omp; a cancel that landed in the
@@ -8597,7 +8602,7 @@ export function createTurnLoop(
 			await parkBeforeRun(
 				store,
 				id,
-				"Sign-in: no model for this worker turn. The card sets none, the saved session names none, and the board's config.yml has no default role. Pick a model on the card, or set modelRoles.default, then reply to retry.",
+				"Sign-in: no model for this worker turn. The card sets none, the project sets none, the saved session names none, and the board's config.yml has no default role. Pick a model on the card, set the project's default model, or set modelRoles.default, then reply to retry.",
 				log,
 			);
 			return null;
@@ -8670,14 +8675,16 @@ export function createTurnLoop(
 	 * provider has no sign-in on the board): an explicit --model skips that restore, so a
 	 * board turn on the default role reruns with the board's default role. The card's model
 	 * stays. The model that runs (and that the turn row records): a worker turn's execution
-	 * model, else the quota fallback (OTTR-1364), the restore fallback, or the card's model of
-	 * a local run. */
+	 * model, else the quota fallback (OTTR-1364), the restore fallback (the project's
+	 * default model, else the default role), or the card's model of a local run, else the
+	 * project's default model. */
 	async function resolveRunModel(
 		store: ProjectStore,
 		id: string,
 		live: Task,
 		plan: TurnPlan,
 		worker: WorkerTarget | null,
+		projectDefault: string | null,
 		execModel: string | null,
 		quotaModel: string | null,
 		log: (line: string) => void | Promise<void>,
@@ -8693,22 +8700,27 @@ export function createTurnLoop(
 				? execModel
 				: (quotaModel ??
 					(restoreFailed
-						? ((ops.modelRoles ?? modelRoles)().default ?? null)
-						: live.model));
+						? (projectDefault ??
+							(ops.modelRoles ?? modelRoles)().default ??
+							null)
+						: cardOrProjectModel(live.model, projectDefault)));
 		if (restoreFailed && quotaModel === null)
 			await log(
-				runModel === null
-					? "! the board has no default model role to replace the session's model"
-					: `- model ${runModel}: the board's default role replaces the session's model`,
+				projectDefault !== null
+					? `- model ${projectDefault}: the project's default model replaces the session's model`
+					: runModel === null
+						? "! the board has no default model role to replace the session's model"
+						: `- model ${runModel}: the board's default role replaces the session's model`,
 			);
 		return { restoreFailed, runModel };
 	}
 
 	/** OTTR-1364 turn start, early pick (before the env lends a token): the chain key (the
-	 * card model, else default), the primary (the model the run would use: a worker turn's
-	 * execution model; a local turn's card model, else on a resume the saved session model
-	 * omp restores — the default role when that restore failed last time — else the default
-	 * role), and the chain, picked on the quota report. A fallback is logged. A hold requeues
+	 * card model, else the project's default model, else default), the primary (the model
+	 * the run would use: a worker turn's execution model; a local turn's card model, else
+	 * the project's default model, else on a resume the saved session model omp restores —
+	 * the default role when that restore failed last time — else the default role), and the
+	 * chain, picked on the quota report. A fallback is logged. A hold requeues
 	 * the card held and gives null, unless a queued user message overrides it: then the
 	 * primary runs, and gateUsageStart logs the override. */
 	async function earlyQuotaPick(
@@ -8718,15 +8730,19 @@ export function createTurnLoop(
 		live: Task,
 		plan: TurnPlan,
 		worker: WorkerTarget | null,
+		projectDefault: string | null,
 		execModel: string | null,
 		creditBlocked: () => boolean | Promise<boolean>,
 		log: (line: string) => void | Promise<void>,
 	): Promise<TurnStartPick | null> {
-		const { key, chain } = chainFor(turnChainKey(live.model));
+		const { key, chain } = chainFor(turnChainKey(live.model, projectDefault));
 		const fallbackDefault = (ops.modelRoles ?? modelRoles)().default ?? null;
 		const last = (await store.listTurns(id)).at(-1);
 		const restored =
-			worker === null && !live.model?.trim() && plan.resumeId !== null
+			worker === null &&
+			!live.model?.trim() &&
+			!projectDefault?.trim() &&
+			plan.resumeId !== null
 				? last?.error?.startsWith(MODEL_RESTORE) === true
 					? null
 					: sessionModel(store.sessionsDir, plan.resumeId)
@@ -8734,7 +8750,9 @@ export function createTurnLoop(
 		const primary =
 			worker !== null
 				? execModel
-				: live.model?.trim() || restored || fallbackDefault;
+				: (cardOrProjectModel(live.model, projectDefault) ??
+					restored ??
+					fallbackDefault);
 		// OTTR-1371: the previous turn's settle queued the stop's one immediate fallback. The
 		// stop holds until its known reset, else the first probe wait after the stop ends.
 		const stopEnd =
@@ -12190,7 +12208,7 @@ export function createTurnLoop(
 			return next;
 		const now = Date.now();
 		const model = st.result.model ?? st.route.runModel ?? null;
-		const key = turnChainKey(st.task.model);
+		const key = turnChainKey(st.task.model, st.header.settings.defaultModel);
 		const { chain } = chainFor(key);
 		const limits = await knownQuotaLimits();
 		const prior = (await st.store.listTurns(st.id))

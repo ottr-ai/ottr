@@ -983,6 +983,40 @@ describe("turn loop", () => {
 		expect((await store.getTask(task.id))!.stage).toBe("done");
 	});
 
+	test("a retro card runs the project's default model when the card sets none", async () => {
+		const { store, record, loop } = await setup({
+			commitsAhead: async () => 0,
+			modelList: async () => [
+				{
+					id: "zai/glm-5.3-flash",
+					selector: "zai/glm-5.3-flash",
+					name: "zai/glm-5.3-flash",
+					contextWindow: null,
+				},
+			],
+		});
+		record.proposal = {
+			prompt: "Add a benchmark for the merge path",
+			model: "zai/glm",
+			summary: {
+				whatChanges: "Add a benchmark script for the merge path.",
+				why: "Merge turns re-run the same slow path on every retro.",
+				gain: "About 30 seconds per retro run.",
+				risk: "none found",
+				check: "bun test src/merge-bench.test.ts passes.",
+			},
+			project: null,
+		};
+		await store.setSettings({ defaultModel: "fake/default-model" });
+		const task = await store.createTask(
+			`${RETRO_MARKER}the weekly retro`,
+			null,
+			"retro",
+		);
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs[0]!.model).toBe("fake/default-model");
+	});
+
 	test("a trending scout runs on a worker, read-only in the main checkout with only its tools, and settles done", async () => {
 		const unsaved: string[] = [];
 		const { store, record, loop } = await setup({
@@ -16383,6 +16417,107 @@ describe("prepareTurn", () => {
 		]);
 	});
 
+	test("a model-less card runs the project's default model on a worker, with its token", async () => {
+		const dbPath = boardStore({
+			anthropic: "access-board",
+			zai: "zai-board",
+		});
+		const { store, record, loop } = await lendingSetup(dbPath, {
+			modelRoles: () => ({ default: "anthropic/claude-opus-5-5:high" }),
+		});
+		await store.setSettings({ defaultModel: "zai/glm-5.3-flash" });
+		// No card model, and an empty one: both resolve to the project's default model.
+		const none = await store.createTask("work please");
+		await loop.runTurn(store.name, none.id);
+		const blank = await store.createTask("work please", "  ");
+		await loop.runTurn(store.name, blank.id);
+		expect(record.runs.map((r) => [r.model, r.env])).toEqual([
+			["zai/glm-5.3-flash", { ZAI_API_KEY: "zai-board" }],
+			["zai/glm-5.3-flash", { ZAI_API_KEY: "zai-board" }],
+		]);
+	});
+
+	test("a card's own model beats the project's default model", async () => {
+		const dbPath = boardStore({
+			anthropic: "access-board",
+			zai: "zai-board",
+		});
+		const { store, record, loop } = await lendingSetup(dbPath, {
+			modelRoles: () => ({ default: "anthropic/claude-opus-5-5:high" }),
+		});
+		await store.setSettings({ defaultModel: "zai/glm-5.3-flash" });
+		const card = await store.createTask(
+			"work please",
+			"anthropic/claude-opus-5-5",
+		);
+		await loop.runTurn(store.name, card.id);
+		expect(record.runs[0]!.model).toBe("anthropic/claude-opus-5-5");
+		expect(record.runs[0]!.env).toEqual({
+			ANTHROPIC_OAUTH_TOKEN: "access-board",
+		});
+	});
+
+	test("a resume runs the project's default model over the saved session's model", async () => {
+		const dbPath = boardStore({
+			anthropic: "access-board",
+			zai: "zai-board",
+		});
+		const { store, record, loop } = await lendingSetup(dbPath, {
+			modelRoles: () => ({ default: "anthropic/claude-opus-5-5" }),
+		});
+		await store.setSettings({ defaultModel: "anthropic/claude-opus-5-5" });
+		/** A card whose saved session ran zai, with a pending reply. */
+		const resumable = async (sid: string) => {
+			const task = await store.createTask("work please", "zai/glm-5.3-flash");
+			const prime: SessionDirCache = {};
+			expect(firstSessionTitle(store.sessionsDir, `prime-${sid}`, prime)).toBe(
+				null,
+			);
+			mkdirSync(store.sessionsDir, { recursive: true });
+			writeFileSync(
+				join(store.sessionsDir, `1_${sid}.jsonl`),
+				`${JSON.stringify({ type: "model_change", model: "zai/glm-5.3-flash" })}\n`,
+			);
+			await store.updateTask(task.id, {
+				sessionId: sid,
+				pendingPrompt: "go on",
+			});
+			return task;
+		};
+		// The card's model is cleared: the project default outranks the session's zai.
+		const cleared = await resumable("s-project");
+		await store.updateTask(cleared.id, { model: null });
+		await loop.runTurn(store.name, cleared.id);
+		expect(record.runs.map((r) => [r.resumeId, r.model, r.env])).toEqual([
+			[
+				"s-project",
+				"anthropic/claude-opus-5-5",
+				{ ANTHROPIC_OAUTH_TOKEN: "access-board" },
+			],
+		]);
+	});
+
+	test("a local turn runs the project's default model as --model; the card model still wins", async () => {
+		const { store, record, loop } = await setup({ holdFollowUps: true });
+		await store.setSettings({ defaultModel: "fake/default-model" });
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs[0]!.model).toBe("fake/default-model");
+		const card = await store.createTask("work please", "zai/glm-5.3-flash");
+		await loop.runTurn(store.name, card.id);
+		expect(record.runs[1]!.model).toBe("zai/glm-5.3-flash");
+	});
+
+	test("a board-filed model-less card (the small-findings shape) runs the project's default model", async () => {
+		// fileSmallFindingsFollowUp files its follow-up with createTask(prompt) and no
+		// model, exactly this shape; the work-check harness adds nothing to the model rule.
+		const { store, record, loop } = await setup({ holdFollowUps: true });
+		await store.setSettings({ defaultModel: "fake/default-model" });
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs[0]!.model).toBe("fake/default-model");
+	});
+
 	test("a token the board refreshes mid-run is revoked: the turn retries once with the board's new token and goes on (OTTR-1490)", async () => {
 		const dbPath = boardStore({ anthropic: "access-old" });
 		// The fake provider: a refresh revokes the access token it replaced.
@@ -16459,7 +16594,7 @@ describe("prepareTurn", () => {
 		const after = (await store.getTask(task.id))!;
 		expect(after.state).toBe("needs_you");
 		expect(after.needsReason).toBe(
-			"Sign-in: no model for this worker turn. The card sets none, the saved session names none, and the board's config.yml has no default role. Pick a model on the card, or set modelRoles.default, then reply to retry.",
+			"Sign-in: no model for this worker turn. The card sets none, the project sets none, the saved session names none, and the board's config.yml has no default role. Pick a model on the card, set the project's default model, or set modelRoles.default, then reply to retry.",
 		);
 	});
 
@@ -21986,6 +22121,31 @@ describe("review findings check", () => {
 			expect(after.holdUntil).toBe(resetsAt);
 			expect(after.needsReason).toContain("The fake usage limit is reached");
 			expect(after.needsReason).toContain("starts the task again");
+			expect(await runnableIds(store)).not.toContain(task.id);
+			expect(await runnableIds(store, resetsAt + 1)).toContain(task.id);
+		});
+
+		test("the project's default model gates the start: its provider's limit holds before any run", async () => {
+			const resetsAt = Date.now() + 3_600_000;
+			const record = baseRecord();
+			// The default role runs on anthropic; the project default on fake. Only fake
+			// shows an exhausted window, so only the project rung can hold the start.
+			const { store, loop } = await setupWith(record, {
+				modelRoles: () => ({ default: "anthropic/claude-opus-5-5" }),
+				quota: fakeQuota("fake", 100, resetsAt),
+				startRun: dyingRun(record),
+			});
+			await store.setSettings({ defaultModel: "fake/default-model" });
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+
+			expect(record.runs).toHaveLength(0);
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("queued");
+			expect(after.holdUntil).toBe(resetsAt);
+			// The project default is the chain key, like a card model's.
+			expect(after.holdRole).toBe("fake/default-model");
+			expect(after.needsReason).toContain("The fake usage limit is reached");
 			expect(await runnableIds(store)).not.toContain(task.id);
 			expect(await runnableIds(store, resetsAt + 1)).toContain(task.id);
 		});

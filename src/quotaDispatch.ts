@@ -10,9 +10,17 @@ export interface DispatchChain {
 	chain: readonly string[];
 }
 
-/** The chain key of a work, merge, or retro turn: the card model, else the default role. */
-export const turnChainKey = (cardModel: string | null): string =>
-	cardModel?.trim() || "default";
+/** The model of a work, merge, or retro turn before the session and role fallbacks: the card's model, else the project's default model setting. */
+export const cardOrProjectModel = (
+	cardModel: string | null,
+	projectDefault: string | null | undefined,
+): string | null => cardModel?.trim() || projectDefault?.trim() || null;
+
+/** The chain key of a work, merge, or retro turn: the card model, else the project's default model, else the default role. */
+export const turnChainKey = (
+	cardModel: string | null,
+	projectDefault?: string | null,
+): string => cardOrProjectModel(cardModel, projectDefault) ?? "default";
 
 /** The candidates for `key`: the role's selector, else the key itself when it is a model
  * selector, else the default role; the chain is that primary, then

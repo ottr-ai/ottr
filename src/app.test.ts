@@ -18665,6 +18665,93 @@ describe("project settings validation", () => {
 		projects.delete("target-bad-proj");
 		await closeTestStore(e.store);
 	});
+
+	// OTTR-1734: the project's default model must pass the same card rule a card
+	// model switch passes, so a selector the catalog cannot resolve never lands.
+	test("defaultModel: a catalog selector trims, saves, and reads back in projectView", async () => {
+		const ok = await post("/api/projects/p1/settings", {
+			defaultModel: "  zai/glm-5.3-flash  ",
+		});
+		expect(ok.status).toBe(200);
+		expect((await store.getSettings()).defaultModel).toBe("zai/glm-5.3-flash");
+		// The save answers the fresh project view, so the settings page re-renders it.
+		const view = (await ok.json()) as {
+			settings: { defaultModel: string | null };
+		};
+		expect(view.settings.defaultModel).toBe("zai/glm-5.3-flash");
+	});
+
+	test("defaultModel: an unknown selector answers 400 and keeps the stored setting", async () => {
+		await post("/api/projects/p1/settings", {
+			defaultModel: "zai/glm-5.3-flash",
+		});
+		const bad = await post("/api/projects/p1/settings", {
+			defaultModel: "openai-codex/gpt-6.2-sol:max",
+		});
+		expect(bad.status).toBe(400);
+		expect(await errorOf(bad)).toBe(
+			"model openai-codex/gpt-6.2-sol:max: unknown model openai-codex/gpt-6.2-sol. Omit model to use the board default, or pick provider/model from the New task model list",
+		);
+		// A selector that names no provider gets the same refusal before the catalog.
+		const noProvider = await post("/api/projects/p1/settings", {
+			defaultModel: "plan",
+		});
+		expect(noProvider.status).toBe(400);
+		expect(await errorOf(noProvider)).toBe(
+			"plan is not a model; omit model to use the board default, or pass provider/model such as anthropic/claude-opus-5-5",
+		);
+		expect((await store.getSettings()).defaultModel).toBe("zai/glm-5.3-flash");
+	});
+
+	test("defaultModel: non-string, over-200 and control characters answer 400", async () => {
+		const wrongType = await post("/api/projects/p1/settings", {
+			defaultModel: 7,
+		});
+		expect(wrongType.status).toBe(400);
+		expect(await errorOf(wrongType)).toBe(
+			"defaultModel must be a string or null",
+		);
+		const tooLong = await post("/api/projects/p1/settings", {
+			defaultModel: "a".repeat(201),
+		});
+		expect(tooLong.status).toBe(400);
+		expect(await errorOf(tooLong)).toBe(
+			"defaultModel must be one model selector of at most 200 characters",
+		);
+		// Trim first, so only an inner control character refuses a padded value.
+		const control = await post("/api/projects/p1/settings", {
+			defaultModel: " a\u0007b ",
+		});
+		expect(control.status).toBe(400);
+		expect(await errorOf(control)).toBe(
+			"defaultModel must be one model selector of at most 200 characters",
+		);
+	});
+
+	test("defaultModel: an empty value stores null; an absent key leaves the stored selector", async () => {
+		const set = await post("/api/projects/p1/settings", {
+			defaultModel: "zai/glm-5.3-flash",
+		});
+		expect(set.status).toBe(200);
+		const empty = await post("/api/projects/p1/settings", {
+			defaultModel: "   ",
+		});
+		expect(empty.status).toBe(200);
+		expect((await store.getSettings()).defaultModel).toBeNull();
+		const again = await post("/api/projects/p1/settings", {
+			defaultModel: "zai/glm-5.3-flash",
+		});
+		expect(again.status).toBe(200);
+		// A save without the key never touches the stored selector.
+		const maxImagesBefore = (await store.getSettings()).maxImages;
+		const other = await post("/api/projects/p1/settings", { maxImages: 3 });
+		expect(other.status).toBe(200);
+		expect((await store.getSettings()).defaultModel).toBe("zai/glm-5.3-flash");
+		const restore = await post("/api/projects/p1/settings", {
+			maxImages: maxImagesBefore,
+		});
+		expect(restore.status).toBe(200);
+	});
 });
 
 describe("push-main route (OTTR-531)", () => {
