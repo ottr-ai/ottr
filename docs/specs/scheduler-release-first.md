@@ -11,18 +11,21 @@ cards of the same project. The operator cut the design to two rules.
 
 `chooseWorkerUrl` (src/workers.ts) picks the classic worker dispatch url:
 
-1. The url with the fewest running turns wins. Counts key by the full url, in a
-   Map, so two endpoints of one host count separately.
+1. The worker with the fewest running turns wins. The turn loop buckets its live
+   runs by `new URL(url).origin`, and the choice reads them through a Map.
 2. Equal counts go round-robin: the caller advances a seed per dispatch, and the
-   tied urls rotate by it.
-3. A retry after a failed /run (WorkerConnectError) takes the other url:
-   `runWorker` hands the failed url to the next choice, which leaves it out while
-   another url exists. One retry; a busy answer and a pinned url settle as
-   before.
+   tied urls rotate by it. URLs compare by `new URL(url).origin` on both sides —
+   the chooser's compare and the turn loop's run bucket — so a configured url
+   that spells the default port counts as the same worker as its short form.
+3. A worker whose last start failed (WorkerConnectError, recorded by the
+   runner's settle, keyed by url origin) comes last for five minutes
+   (WORKER_RUN_FAIL_MS).
 4. With one worker nothing changes. Without a choice (probe, VM paths) the
    round-robin rules, as before.
 
-No failure records, no recency window, no memory readings.
+There is no second try on another worker inside one dispatch: a failed start
+settles as a lost worker, and classify requeues or parks the card as on
+origin/main (operator decision 2027-01-01).
 
 ## Rule B — release first, inside one project only
 
@@ -36,30 +39,31 @@ release-readiness flag, no per-project turn count.
 
 ## Tests
 
-- The chooser: fewest turns wins; equal counts rotate by the seed; the failed
-  url sits out; one worker changes nothing. A real failed /run on the first
-  worker retries on the second (a live Bun server pair).
+- The chooser: fewest turns wins; equal counts rotate by the seed; a worker
+  whose last start failed comes last within the window and ranks normally after
+  it; URLs compare by origin; one worker changes nothing.
 - The queue: a live release's finding starts before an older ordinary card; a
   queued release merge beats an older qualified plain merge; without an open
-  release the order is queueOrder as today; a dependency read that throws for a
-  later card blocks nobody.
+  release the order is queueOrder as today.
 
-## Accepted limits (operator decision 2027-01-01)
+## Accepted limits (operator decisions 2027-01-01; decisions, no findings)
 
-- Finding 14: two projects with a release at the same time — the release-first
-  rule lives inside one project, so the projects keep the registry order
-  between themselves.
-- Finding 15: the open child of a cancelled finding — the closure follows links
-  over the queued cards, and a cancelled finding reads as done, so such a child
-  can wait one turn behind older ordinary work.
+- Findings 14, 15: two projects with a release at the same time keep the
+  registry order between themselves; the open child of a cancelled finding can
+  wait one turn behind older ordinary work.
+- Findings 25, 26: the merge slot and a queued grill card keep their own places
+  before the release cards.
+- Finding 27: a release finding that the microVM gate holds can keep the place
+  of an older card for one pass.
+- Findings 28, 29: when the dependency read of a release card throws, the pass
+  of this project ends there and runs again with the next tick; an older ready
+  card of the same project can wait one turn.
 
 Findings 16 and 17 (the false-release-readiness shapes) disappear with the
 removed order pass.
 
 ## Non-goals
 
-- No order between two cards of one release, and a kicked grill card still
-  starts before release work: accepted (a user waits for the grill's answers).
 - Scouts keep the lowest priority and the registry order in `pickScout`.
 - No change to merge holds, review holds, or OTTR-1250's merge/PR ordering
   questions.
@@ -69,7 +73,7 @@ removed order pass.
 
 ## Risks
 
-- The retry's skip covers one hop: if the second url fails too, the run settles
-  as a lost worker and classify requeues it once, as before.
 - The choice reads the loop's in-memory turn counts, which lag a worker takeover
   by one tick.
+- The five-minute failure memory sits in the server process: a restart forgets
+  it, and the next dispatch may pick the failed worker again once.

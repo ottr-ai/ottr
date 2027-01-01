@@ -4609,6 +4609,7 @@ export function createTurnLoop(
 	}
 
 	async function scheduleDispatch(): Promise<void> {
+		void sweepLostTurns(); // before the cap check: a vanished run must free its slot this tick
 		// Refresh every project first: a full cap must not skip the later projects' dirty and
 		// release flags (they gate the board and the merge queue). Coalesced (OTTR-866): a
 		// tick landing mid-cycle queues one follow-up instead of stacking a second fan-out.
@@ -4627,7 +4628,6 @@ export function createTurnLoop(
 		const active = slotsUsed;
 		// OTTR-708: the pickers resolve foreign dependsOn ids across the board's projects.
 		const depProjects = await turnDepProjects();
-		void sweepLostTurns(); // before the cap check: a vanished run must free its slot this tick
 		for (const e of projects.values()) {
 			if (await dispatchProject(e, drained, cap, active, depProjects)) return;
 		}
@@ -18840,6 +18840,9 @@ Do not push: the server pushes with its stored credentials.`;
 			else {
 				const parsed = new URL(entry.url);
 				workers[parsed.hostname] = (workers[parsed.hostname] ?? 0) + 1;
+				// OTTR-1677 rule A: the chooser's counts key by new URL(url).origin,
+				// the same compare it runs on the configured urls — a url that spells
+				// the default port counts as the same worker as its short form.
 				workersByUrl[parsed.origin] = (workersByUrl[parsed.origin] ?? 0) + 1;
 			}
 		}

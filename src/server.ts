@@ -1106,9 +1106,11 @@ const loop = createTurnLoop(projects, {
 			{
 				...o,
 				memoryTokens: vmTokens,
-				// OTTR-1677 rule A: the app's choice picks by running turns keyed by the
-				// full url; runWorker hands it the failed url on a retry.
-				pickWorkerUrl: (target, skipUrl) => app.pickWorkerUrl(target, skipUrl),
+				// OTTR-1677 rule A: the app's choice picks by running turns; the app
+				// also keeps each origin's latest failed start for the five-minute
+				// last place.
+				pickWorkerUrl: (target) => app.pickWorkerUrl(target),
+				noteWorkerRunFailure: (origin) => app.noteWorkerRunFailure(origin),
 			},
 			startRun,
 			llmGatewayReady,

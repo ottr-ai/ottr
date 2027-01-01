@@ -20216,8 +20216,10 @@ export async function createApp(deps: AppDeps) {
 		return best ?? pathname;
 	}
 
-	// OTTR-1677 rule A: the seed rotates the equal-count round-robin of the
-	// worker dispatch choice.
+	// OTTR-1677 rule A: the worker dispatch choice's memory — each origin's latest
+	// failed start (last for five minutes) — and the seed that rotates the
+	// equal-count round-robin.
+	const workerRunFailures = new Map<string, number>();
 	let workerDispatchTick = 0;
 	return {
 		close,
@@ -20396,22 +20398,25 @@ export async function createApp(deps: AppDeps) {
 		},
 		socketCount: () => sockets,
 		sampleStats,
-		// OTTR-1677 rule A: the choice picks by running turns, counted by the full
-		// url in a Map — a Map lookup cannot read an inherited key (a hostname like
-		// "constructor" found the Object constructor on the plain counts record).
-		pickWorkerUrl: (
-			target: WorkerTarget,
-			skipUrl?: string,
-		): string | undefined => {
+		// OTTR-1677 rule A: the choice picks by running turns; URLs compare by
+		// origin on both sides — the turn loop buckets the live runs by origin and
+		// this reads them through a Map, which cannot hit an inherited key (a
+		// hostname like "constructor" found the Object constructor on the plain
+		// counts record once).
+		pickWorkerUrl: (target: WorkerTarget): string | undefined => {
 			const counts = new Map(
 				Object.entries(deps.runnerTurns?.().workersByUrl ?? {}),
 			);
 			return chooseWorkerUrl({
 				urls: target.urls,
-				turnsOn: (url) => counts.get(url) ?? 0,
-				skipUrl,
+				turnsOn: (origin) => counts.get(origin) ?? 0,
+				runFailedAt: (origin) => workerRunFailures.get(origin) ?? null,
+				now: Date.now(),
 				tieSeed: workerDispatchTick++,
 			});
+		},
+		noteWorkerRunFailure: (origin: string): void => {
+			workerRunFailures.set(origin, Date.now());
 		},
 		checkServiceQuotas,
 		alateProvisionTick: () =>

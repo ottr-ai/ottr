@@ -48,6 +48,7 @@ import {
 	staleFix,
 	sweepWorker,
 	WORKER_DONE,
+	WORKER_RUN_FAIL_MS,
 	WorkerConnectError,
 	type WorkerRequest,
 	type WorkerTarget,
@@ -2544,45 +2545,116 @@ process.exit(0);`,
 });
 
 describe("chooseWorkerUrl", () => {
-	// docs/specs/scheduler-release-first.md, OTTR-1677 rule A: turns decide, keyed
-	// by the full url; ties rotate round-robin; a failed url sits out on the retry.
+	// docs/specs/scheduler-release-first.md, OTTR-1677 rule A: turns decide; URLs
+	// compare by origin; a worker whose last start failed comes last for five
+	// minutes. No second try inside one dispatch: a failed start settles and the
+	// card requeues or parks as on origin/main.
 	const a = "http://worker-a:8080";
 	const b = "http://worker-b:8080";
+	const now = 1000;
 
 	test("fewest running turns wins", () => {
 		expect(
 			chooseWorkerUrl({
 				urls: [a, b],
 				turnsOn: (u) => (u === a ? 3 : 0),
+				runFailedAt: () => null,
+				now,
 				tieSeed: 0,
 			}),
 		).toBe(b);
 	});
 
 	test("equal counts rotate by tieSeed", () => {
-		const o = { urls: [a, b], turnsOn: () => 2 };
+		const o = { urls: [a, b], turnsOn: () => 2, runFailedAt: () => null, now };
 		expect(chooseWorkerUrl({ ...o, tieSeed: 0 })).toBe(a);
 		expect(chooseWorkerUrl({ ...o, tieSeed: 1 })).toBe(b);
 		expect(chooseWorkerUrl({ ...o, tieSeed: 2 })).toBe(a);
 	});
 
-	test("the failed url sits out while another exists, whatever the turns", () => {
-		// worker-a holds five turns; worker-b sits idle but its /run just failed:
-		// the retry takes worker-a.
+	test("a worker whose last start failed comes last, whatever its turns", () => {
+		// worker-a holds five turns and is healthy; worker-b sits idle but its
+		// last start failed ten seconds ago: the next start takes worker-a.
 		expect(
 			chooseWorkerUrl({
 				urls: [a, b],
 				turnsOn: (u) => (u === a ? 5 : 0),
-				skipUrl: b,
+				runFailedAt: (u) => (u === b ? now - 10_000 : null),
+				now,
 				tieSeed: 0,
 			}),
 		).toBe(a);
 	});
 
-	test("with one worker nothing changes, not even a skip", () => {
+	test("a start failure older than the window ranks normally", () => {
 		expect(
-			chooseWorkerUrl({ urls: [a], turnsOn: () => 7, skipUrl: a, tieSeed: 3 }),
+			chooseWorkerUrl({
+				urls: [a, b],
+				turnsOn: (u) => (u === a ? 1 : 0),
+				runFailedAt: (u) => (u === a ? now - WORKER_RUN_FAIL_MS - 1 : null),
+				now,
+				tieSeed: 0,
+			}),
+		).toBe(b);
+		expect(
+			chooseWorkerUrl({
+				urls: [a, b],
+				turnsOn: (u) => (u === a ? 0 : 3),
+				runFailedAt: (u) => (u === a ? now - WORKER_RUN_FAIL_MS - 1 : null),
+				now,
+				tieSeed: 0,
+			}),
 		).toBe(a);
+	});
+
+	test("URLs compare by origin, so the default port spells the same worker", () => {
+		// The turn loop records http://worker-a:8080; the configured url spells
+		// the default port: the chooser reads two turns for it, not zero, so the
+		// idle worker-b wins.
+		expect(
+			chooseWorkerUrl({
+				urls: ["http://worker-a:8080/", "http://worker-b:8080"],
+				turnsOn: (u) => (u === "http://worker-a:8080" ? 2 : 0),
+				runFailedAt: () => null,
+				now,
+				tieSeed: 0,
+			}),
+		).toBe("http://worker-b:8080");
+	});
+
+	test("with one worker nothing changes", () => {
+		const o = {
+			urls: [a],
+			turnsOn: () => 7,
+			runFailedAt: () => now - 1000,
+			now,
+		};
+		expect(chooseWorkerUrl({ ...o, tieSeed: 0 })).toBe(a);
+		expect(chooseWorkerUrl({ ...o, tieSeed: 3 })).toBe(a);
+	});
+
+	test("a malformed url is skipped", () => {
+		expect(
+			chooseWorkerUrl({
+				urls: ["not a url", b],
+				turnsOn: () => 5,
+				runFailedAt: () => null,
+				now,
+				tieSeed: 0,
+			}),
+		).toBe(b);
+	});
+
+	test("every url malformed → undefined", () => {
+		expect(
+			chooseWorkerUrl({
+				urls: ["not a url"],
+				turnsOn: () => 0,
+				runFailedAt: () => null,
+				now,
+				tieSeed: 0,
+			}),
+		).toBeUndefined();
 	});
 });
 
@@ -2656,57 +2728,6 @@ describe("runWorker", () => {
 			{ examples: [[{}, {}, "request"]] },
 		);
 	}, 30_000);
-	test("a real failed /run retries on the other url (OTTR-1677 rule A)", async () => {
-		// worker-a's /run answers 500 (WorkerConnectError); worker-b answers the
-		// streaming payload. The run starts on worker-b, and worker-b alone saw
-		// the request.
-		const seen: string[] = [];
-		const payload = `${[
-			{ type: "session", id: "failover-session" },
-			{ [WORKER_DONE]: { exitCode: 0, stderrTail: "" } },
-		]
-			.map((event) => JSON.stringify(event))
-			.join("\n")}\n`;
-		const bad = Bun.serve({
-			port: 0,
-			fetch: () => {
-				seen.push("bad");
-				return new Response("boom", { status: 500 });
-			},
-		});
-		const good = Bun.serve({
-			port: 0,
-			fetch: () => {
-				seen.push("good");
-				return new Response(payload);
-			},
-		});
-		servers.push(bad, good);
-		const sink = createRunSink({
-			logPath: join(dir, "failover.log"),
-			dataRoot: dir,
-		});
-		const handle = runWorker(
-			{ id: "failover", argv: [], cwd: dir, stdin: "", env: {} },
-			{ urls: [bad.url.origin, good.url.origin] },
-			sink,
-			{
-				pickWorkerUrl: (t, skip) =>
-					chooseWorkerUrl({
-						urls: t.urls,
-						turnsOn: () => 0,
-						skipUrl: skip,
-						tieSeed: 0,
-					}),
-			},
-		);
-		const result = await handle.done;
-		expect(result.exitCode).toBe(0);
-		expect(result.sessionId).toBe("failover-session");
-		expect(handle.accepted).resolves.toBe(true);
-		expect(seen).toEqual(["bad", "good"]);
-	});
-
 	test.each(["sentinel", "lost", "killed"] as const)(
 		"%s completion waits for ordered session and finding persistence",
 		async (ending) => {

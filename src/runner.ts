@@ -2147,13 +2147,15 @@ interface StartOptions {
 	launcher?: RunLauncher;
 	/** Set: run the turn in a worker container, falling back to a local spawn on connect failure. */
 	worker?: WorkerTarget | null;
-	/** OTTR-1677 rule A: the worker dispatch choice, by running turns keyed by the
-	 * full url; `skipUrl` (a url whose /run just failed) sits out. undefined keeps
-	 * the round-robin. A microVM run ignores it. */
-	pickWorkerUrl?: (
-		target: WorkerTarget,
-		skipUrl?: string,
-	) => string | undefined;
+	/** OTTR-1677 rule A: the worker dispatch choice, by running turns; a worker
+	 * whose last start failed comes last for five minutes (the runner records the
+	 * failure through noteWorkerRunFailure). undefined keeps the round-robin. A
+	 * microVM run ignores it. */
+	pickWorkerUrl?: (target: WorkerTarget) => string | undefined;
+	/** OTTR-1677 rule A: records a classic worker dispatch's failed start, keyed by
+	 * url origin; for WORKER_RUN_FAIL_MS the choice sends new starts to another
+	 * worker first. */
+	noteWorkerRunFailure?: (origin: string) => void;
 	/** Merge agents stay local but drop to the project uid on a root Linux board. */
 	localMerge?: LocalMergeIdentity;
 	/** Top-level names of the project dir a main-checkout run opens to the turn
@@ -3037,8 +3039,8 @@ function startWorkerRun(s: RunStart, worker: WorkerTarget): RunHandle {
 		},
 		worker,
 		sink,
-		// OTTR-1677 rule A: the choice picks by running turns, and the retry after
-		// a failed /run leaves that url out.
+		// OTTR-1677 rule A: the choice picks by running turns; a failed start
+		// settles here and the next dispatch's choice avoids the worker.
 		{ pickWorkerUrl: s.o.pickWorkerUrl },
 	);
 	const dispatch = (): string =>
@@ -3065,6 +3067,15 @@ function startWorkerRun(s: RunStart, worker: WorkerTarget): RunHandle {
 				unregisterLayer();
 				releaseMemory();
 				if (!(err instanceof WorkerConnectError)) throw err;
+				// OTTR-1677 rule A: record the failed start by url origin, so the
+				// next dispatch's choice sends new starts to another worker first
+				// for WORKER_RUN_FAIL_MS. A fabricated handle url (empty urls)
+				// parses to nothing and records nothing.
+				try {
+					s.o.noteWorkerRunFailure?.(new URL(workerHandle.url).origin);
+				} catch {
+					// only a malformed workerHandle.url lands here; the settle below runs
+				}
 				// Fail closed: never run a worker turn in the server, which mounts server-only
 				// volumes (board config, tracker state, tokens, ssh keys). Settle as a lost worker:
 				// classify requeues it once for a worker, then parks it for a human.
