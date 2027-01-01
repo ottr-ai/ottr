@@ -1,31 +1,32 @@
 // OTTR-1725: the supervisor's once-a-day loose-object pack. Real-git tests:
 // the child is the exact command the board spawns (loosePackCommand), and the
-// ownership, drift and no-second-child checks read the repo it produced.
+// ownership, drift and no-second-child checks read the repo it produced. The
+// pass's run function is injectable, so the no-child tests count child starts.
 
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
 	mkdirSync,
 	readdirSync,
+	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import {
-	countLooseObjects,
 	estimateLooseObjects,
 	LOOSE_OBJECT_PACK_LIMIT,
 	type LoosePackEntry,
 	looseObjectsPass,
 	loosePackCommand,
+	runLoosePack,
 	settleLoosePacks,
 } from "./loosePack.ts";
-import { ProjectStore } from "./store.ts";
+import { uidFixtureDir } from "./test/uidFixture.ts";
 import {
 	chownTree,
 	isolationEnabled,
@@ -41,6 +42,9 @@ const rootTest = isRoot ? test : test.skip;
 const linuxTest = process.platform === "linux" ? test : test.skip;
 
 const dirs: string[] = [];
+afterAll(() => {
+	for (const d of dirs) rmSync(d, { recursive: true, force: true });
+});
 
 /** Fixture git as this process's uid: explicit cwd and identity, never the
  * code under test. Reports instead of throwing. */
@@ -90,6 +94,22 @@ function looseObject(main: string, seed: string, prefix?: string): string {
 	}
 }
 
+/** The loose-object files of the repo, counted by the test alone. */
+function looseFiles(main: string): number {
+	const objects = join(main, ".git", "objects");
+	let total = 0;
+	for (let i = 0; i < 256; i++) {
+		let entries: string[];
+		try {
+			entries = readdirSync(join(objects, i.toString(16).padStart(2, "0")));
+		} catch {
+			continue; // absent fan-out dir
+		}
+		total += entries.length;
+	}
+	return total;
+}
+
 /** All object ids of the repo, loose and packed, sorted. */
 function objectIds(main: string): string[] {
 	return fixtureGit(
@@ -118,9 +138,7 @@ function expectPackOwner(main: string, uid: number): void {
 }
 
 interface PackFixture {
-	dir: string;
 	main: string;
-	store: ProjectStore;
 	/** The project's turn uid; the child runs as it under root isolation. */
 	ids: TurnIdentity;
 	/** The object ids before any pack ran, sorted. */
@@ -128,30 +146,16 @@ interface PackFixture {
 	entry(): LoosePackEntry;
 }
 
-/** The uid the pass's child runs as on this host: the project's turn uid
- * under root isolation, else the calling process's own. One assertion core
- * for the ownership checks across hosts. */
-function expectPackRunOwner(f: PackFixture): void {
-	expectPackOwner(
-		f.main,
-		isolationEnabled() ? f.ids.uid : (process.getuid?.() ?? 0),
-	);
-}
-
 /** A real repo with `random` loose objects plus `forced` whose sha1 starts
  * with "17" (the estimate's sample fan-out), so the ≥8-entries trigger holds
- * deterministically; one initial commit so worktrees attach. The store lives
- * beside the repo, so the pack pass's settings read/write never touch it. */
-async function packFixture(
+ * deterministically; one initial commit so worktrees attach. The fixture dir
+ * is world-traversable, so a dropped uid reaches it on the root runner. */
+function packFixture(
 	name: string,
 	random: number,
 	forced: number,
-): Promise<PackFixture> {
-	const dir = join(
-		tmpdir(),
-		`ottr-loosepack-${name}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-	);
-	mkdirSync(dir);
+): PackFixture {
+	const dir = uidFixtureDir(`ottr-loosepack-${name}-`);
 	dirs.push(dir);
 	const main = join(dir, "repo");
 	mkdirSync(main);
@@ -168,166 +172,146 @@ async function packFixture(
 	// turn writes objects); without that the dropped child could not write
 	// its packs, and a guest-root gate run would fail every child pass.
 	if (isolationEnabled()) chownTree(join(main, ".git", "objects"), ids);
-	const store = await ProjectStore.open(join(dir, "store"));
 	return {
-		dir,
 		main,
-		store,
 		ids,
 		before: objectIds(main),
-		entry: () => ({ name: `loose-${name}`, path: main, store }),
+		entry: () => ({ name: `loose-${name}`, path: main }),
 	};
 }
 
 describe("loose-object pack", () => {
-	test("a repo below the limit starts no child and writes no stamp", async () => {
-		const f = await packFixture("small", 100, 0);
-		try {
-			// 100 objects spread over 256 fan-outs cannot reach the estimate's
-			// unit of 256 per sample entry beyond the limit.
-			expect(estimateLooseObjects(f.main)).toBeLessThan(
-				LOOSE_OBJECT_PACK_LIMIT,
-			);
-			const packsBefore = packFiles(f.main);
-			await looseObjectsPass(f.entry());
-			await settleLoosePacks();
-			expect(packFiles(f.main)).toBe(packsBefore);
-			// 100 written + the 3 loose objects of the initial commit.
-			expect(countLooseObjects(f.main)).toBe(103);
-			expect((await f.store.getSettings()).loosePackAt).toBeNull();
-		} finally {
-			await f.store.close();
-		}
+	test("a repo below the limit starts no child", () => {
+		const f = packFixture("small", 100, 0);
+		// 100 objects spread over 256 fan-outs cannot reach the estimate's
+		// unit of 256 per sample entry beyond the limit.
+		expect(estimateLooseObjects(f.main)).toBeLessThan(LOOSE_OBJECT_PACK_LIMIT);
+		let starts = 0;
+		looseObjectsPass(f.entry(), () => {
+			starts++;
+		});
+		expect(starts).toBe(0);
+		expect(packFiles(f.main)).toBe(0);
+		expect(looseFiles(f.main)).toBe(103);
 	});
 
 	test("a missing repo reads as no loose objects", () => {
-		const empty = join(
-			tmpdir(),
-			`ottr-loosepack-empty-${Math.random().toString(36).slice(2)}`,
-		);
-		mkdirSync(empty);
+		const empty = uidFixtureDir("ottr-loosepack-empty-");
 		dirs.push(empty);
 		expect(estimateLooseObjects(empty)).toBe(0);
-		expect(countLooseObjects(empty)).toBe(0);
 	});
 
 	linuxTest(
 		"a repo over the limit packs to zero loose objects, same object ids, fsck clean",
 		async () => {
-			const f = await packFixture("core", 2100, 600);
-			try {
-				expect(estimateLooseObjects(f.main)).toBeGreaterThanOrEqual(
-					LOOSE_OBJECT_PACK_LIMIT,
-				);
-				await looseObjectsPass(f.entry());
-				await settleLoosePacks();
-				expect(countLooseObjects(f.main)).toBe(0);
-				expect(packFiles(f.main)).toBeGreaterThan(0);
-				expect(objectIds(f.main)).toEqual(f.before);
-				const fsck = gitRun(f.main, "fsck");
-				expect(fsck.exitCode, fsck.stderr).toBe(0);
-				// Off root the board's own user runs the child; the same
-				// assertion core serves the root-gated ownership test below.
-				expectPackRunOwner(f);
-				expect((await f.store.getSettings()).loosePackAt).not.toBeNull();
-			} finally {
-				await f.store.close();
-			}
+			const f = packFixture("core", 2100, 600);
+			expect(estimateLooseObjects(f.main)).toBeGreaterThanOrEqual(
+				LOOSE_OBJECT_PACK_LIMIT,
+			);
+			looseObjectsPass(f.entry());
+			await settleLoosePacks();
+			expect(looseFiles(f.main)).toBe(0);
+			expect(packFiles(f.main)).toBeGreaterThan(0);
+			expect(objectIds(f.main)).toEqual(f.before);
+			const fsck = gitRun(f.main, "fsck");
+			expect(fsck.exitCode, fsck.stderr).toBe(0);
+			// Off root the board's own user runs the child; the same
+			// assertion core serves the root-gated ownership test below.
+			expectPackOwner(
+				f.main,
+				isolationEnabled() ? f.ids.uid : (process.getuid?.() ?? 0),
+			);
 		},
 	);
 
 	linuxTest("a second pass on the same day starts no child", async () => {
-		const f = await packFixture("daily", 2100, 600);
-		try {
-			await looseObjectsPass(f.entry());
-			await settleLoosePacks();
-			const at = (await f.store.getSettings()).loosePackAt;
-			expect(at).not.toBeNull();
-			expect(countLooseObjects(f.main)).toBe(0);
-			const packs = packFiles(f.main);
-			// Over the limit again, minutes later: the day gate holds.
-			for (let i = 0; i < 2100; i++)
-				looseObject(f.main, `again ${i} ${Math.random()}`);
-			for (let i = 0; i < 600; i++)
-				looseObject(f.main, `again17 ${i} ${Math.random()}`, "17");
-			expect(estimateLooseObjects(f.main)).toBeGreaterThanOrEqual(
-				LOOSE_OBJECT_PACK_LIMIT,
-			);
-			await looseObjectsPass(f.entry());
-			await settleLoosePacks();
-			expect(packFiles(f.main)).toBe(packs);
-			expect(countLooseObjects(f.main)).toBeGreaterThan(0);
-			expect((await f.store.getSettings()).loosePackAt).toBe(at);
-		} finally {
-			await f.store.close();
-		}
+		const f = packFixture("daily", 2100, 600);
+		let starts = 0;
+		const counting = (name: string, mainPath: string) => {
+			starts++;
+			return runLoosePack(name, mainPath);
+		};
+		looseObjectsPass(f.entry(), counting);
+		await settleLoosePacks();
+		expect(starts).toBe(1);
+		expect(looseFiles(f.main)).toBe(0);
+		const packs = packFiles(f.main);
+		// Over the limit again, minutes later: the day gate holds.
+		for (let i = 0; i < 2100; i++)
+			looseObject(f.main, `again ${i} ${Math.random()}`);
+		for (let i = 0; i < 600; i++)
+			looseObject(f.main, `again17 ${i} ${Math.random()}`, "17");
+		expect(estimateLooseObjects(f.main)).toBeGreaterThanOrEqual(
+			LOOSE_OBJECT_PACK_LIMIT,
+		);
+		looseObjectsPass(f.entry(), counting);
+		await settleLoosePacks();
+		expect(starts).toBe(1);
+		expect(packFiles(f.main)).toBe(packs);
+		expect(looseFiles(f.main)).toBeGreaterThan(0);
 	});
 
 	linuxTest(
 		"a git command that runs at the same time in a worktree does not fail",
 		async () => {
-			const f = await packFixture("conc", 2100, 600);
-			try {
-				const wt = join(f.main, ".worktrees", "c1");
-				fixtureGit(f.main, "worktree", "add", "-b", "ott/c1", wt);
-				const pass = looseObjectsPass(f.entry());
-				const failures: string[] = [];
-				for (let i = 0; i < 12; i++) {
-					writeFileSync(join(wt, `c${i}.txt`), `${i}\n`);
-					const add = gitRun(wt, "add", `c${i}.txt`);
-					const commit = gitRun(wt, "commit", "-m", `c${i}`, "--quiet");
-					if (add.exitCode !== 0) failures.push(`add ${i}: ${add.stderr}`);
-					if (commit.exitCode !== 0)
-						failures.push(`commit ${i}: ${commit.stderr}`);
-				}
-				await pass;
-				await settleLoosePacks();
-				expect(failures).toEqual([]);
-				const fsck = gitRun(f.main, "fsck");
-				expect(fsck.exitCode, fsck.stderr).toBe(0);
-			} finally {
-				await f.store.close();
+			const f = packFixture("conc", 2100, 600);
+			const wt = join(f.main, ".worktrees", "c1");
+			fixtureGit(f.main, "worktree", "add", "-b", "ott/c1", wt);
+			// The child starts in the pass call; the worktree commands run
+			// while its promise is still open.
+			const children: Promise<void>[] = [];
+			looseObjectsPass(f.entry(), (name, mainPath) => {
+				children.push(runLoosePack(name, mainPath));
+			});
+			const failures: string[] = [];
+			for (let i = 0; i < 12; i++) {
+				writeFileSync(join(wt, `c${i}.txt`), `${i}\n`);
+				const add = gitRun(wt, "add", `c${i}.txt`);
+				const commit = gitRun(wt, "commit", "-m", `c${i}`, "--quiet");
+				if (add.exitCode !== 0) failures.push(`add ${i}: ${add.stderr}`);
+				if (commit.exitCode !== 0)
+					failures.push(`commit ${i}: ${commit.stderr}`);
 			}
+			await Promise.all(children);
+			expect(failures).toEqual([]);
+			const fsck = gitRun(f.main, "fsck");
+			expect(fsck.exitCode, fsck.stderr).toBe(0);
 		},
 	);
 
 	linuxTest(
-		"a failed child logs exactly one line with its reason",
+		"a failed child logs exactly one physical line with its reason",
 		async () => {
-			const f = await packFixture("fail", 2100, 600);
+			const f = packFixture("fail", 2100, 600);
+			const stub = join(dirname(f.main), "stub-git");
+			writeFileSync(
+				stub,
+				"#!/bin/sh\necho 'simulated pack failure' >&2\necho 'second stderr line' >&2\nexit 3\n",
+			);
+			chmodSync(stub, 0o755);
+			const orig = console.error;
+			const lines: string[] = [];
+			console.error = (...a: unknown[]) => lines.push(a.join(" "));
 			try {
-				const stub = join(f.dir, "stub-git");
-				writeFileSync(
-					stub,
-					"#!/bin/sh\necho 'simulated pack failure' >&2\nexit 3\n",
-				);
-				chmodSync(stub, 0o755);
-				const orig = console.error;
-				const lines: string[] = [];
-				console.error = (...a: unknown[]) => lines.push(a.join(" "));
-				try {
-					setGitExeForTests(stub);
-					await looseObjectsPass(f.entry());
-					await settleLoosePacks();
-				} finally {
-					setGitExeForTests(null);
-					console.error = orig;
-				}
-				expect(lines).toHaveLength(1);
-				expect(lines[0]).toContain("loose-object pack failed");
-				expect(lines[0]).toContain("simulated pack failure");
-				// The failed child packed nothing and wrote no second child.
-				expect(packFiles(f.main)).toBe(0);
-				expect(countLooseObjects(f.main)).toBe(2703);
+				setGitExeForTests(stub);
+				looseObjectsPass(f.entry());
+				await settleLoosePacks();
 			} finally {
-				await f.store.close();
+				setGitExeForTests(null);
+				console.error = orig;
 			}
+			expect(lines).toHaveLength(1);
+			expect(lines[0]).toContain("simulated pack failure");
+			// One physical line: the logged reason holds no line break.
+			expect(lines[0]).not.toContain("\n");
+			// The failed child packed nothing and started no second child.
+			expect(packFiles(f.main)).toBe(0);
+			expect(looseFiles(f.main)).toBe(2703);
 		},
 	);
 
-	test("the command drops to the turn uid only under isolation", () => {
-		const tail = [
-			Bun.which("git") ?? "git",
+	test("the command carries the setpriv drop only under isolation", () => {
+		const pinsAndTask = [
 			...GIT_CONFIG_PINS,
 			"maintenance",
 			"run",
@@ -335,13 +319,20 @@ describe("loose-object pack", () => {
 		];
 		const ids = projectTurnUid("proj-a");
 		const root = loosePackCommand("proj-a", true);
-		expect(root.argv[0]).toBe("nice");
+		expect(root.argv.slice(-pinsAndTask.length)).toEqual(pinsAndTask);
+		// The setpriv part of the command, not its place.
 		expect(root.argv).toContain("setpriv");
+		expect(root.argv).toContain("--clear-groups");
 		expect(root.argv[root.argv.indexOf("--reuid") + 1]).toBe(String(ids.uid));
 		expect(root.argv[root.argv.indexOf("--regid") + 1]).toBe(String(ids.gid));
-		expect(root.argv.slice(root.argv.indexOf("--clear-groups") + 1)).toEqual(
-			tail,
-		);
+		if (process.platform !== "win32") {
+			expect(root.argv).toContain("nice");
+			expect(root.argv).toContain("19");
+		}
+		const plain = loosePackCommand("proj-a", false);
+		expect(plain.argv.slice(-pinsAndTask.length)).toEqual(pinsAndTask);
+		expect(plain.argv).not.toContain("setpriv");
+		if (process.platform !== "win32") expect(plain.argv).toContain("nice");
 		expect(root.env).toEqual({
 			PATH: process.env.PATH ?? "/usr/bin:/bin",
 			TMPDIR: "/tmp",
@@ -349,30 +340,22 @@ describe("loose-object pack", () => {
 			GIT_CONFIG_GLOBAL: "/dev/null",
 			GIT_CONFIG_NOSYSTEM: "1",
 		});
-		const plain = loosePackCommand("proj-a", false);
-		expect(plain.argv[0]).toBe("nice");
-		expect(plain.argv.join(" ")).not.toContain("setpriv");
-		expect(plain.argv.slice(3)).toEqual(tail);
 	});
 
 	rootTest(
 		"as root the pack files belong to the turn uid and the drift stays empty",
 		async () => {
-			const f = await packFixture("rootown", 2100, 600);
-			try {
-				const ids = f.ids;
-				protectMainCheckout(f.main, ids);
-				await looseObjectsPass(f.entry());
-				await settleLoosePacks();
-				expect(countLooseObjects(f.main)).toBe(0);
-				expectPackOwner(f.main, ids.uid);
-				expect(layoutOwnerDrift(f.main, ids)).toEqual([]);
-				expect(objectIds(f.main)).toEqual(f.before);
-				const fsck = gitRun(f.main, "fsck");
-				expect(fsck.exitCode, fsck.stderr).toBe(0);
-			} finally {
-				await f.store.close();
-			}
+			const f = packFixture("rootown", 2100, 600);
+			const ids = f.ids;
+			protectMainCheckout(f.main, ids);
+			looseObjectsPass(f.entry());
+			await settleLoosePacks();
+			expect(looseFiles(f.main)).toBe(0);
+			expectPackOwner(f.main, ids.uid);
+			expect(layoutOwnerDrift(f.main, ids)).toEqual([]);
+			expect(objectIds(f.main)).toEqual(f.before);
+			const fsck = gitRun(f.main, "fsck");
+			expect(fsck.exitCode, fsck.stderr).toBe(0);
 		},
 	);
 });

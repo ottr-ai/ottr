@@ -244,11 +244,11 @@ export interface SupervisorOps {
 	/** OTTR-1366 host-fault pass: the server's own /dev/null, hung sync and dangling
 	 * board-link checks. Absent op: the pass skips the server. */
 	serverHostChecks?(): ServerHostChecks | Promise<ServerHostChecks>;
-	/** OTTR-1725 loose-object pass: starts the project's once-a-day loose-object
-	 * pack child when its `.git/objects` holds enough loose objects. The pass
-	 * never waits for the child and never throws. Absent op skips the pass, so
-	 * existing fakes stay valid. */
-	looseObjects?(e: SupervisorEntry): void | Promise<void>;
+	/** OTTR-1725 loose-object pass: when the project has not been looked at for
+	 * a day, reads its `.git/objects` estimate and starts the loose-object pack
+	 * child when it holds enough. Synchronous; never waits for the child and
+	 * never throws. Absent op skips the pass, so existing fakes stay valid. */
+	looseObjects?(e: SupervisorEntry): void;
 }
 
 /** The reads and the safe repairs of the main checkout pass (OTTR-1365). */
@@ -5279,7 +5279,7 @@ export function createSupervisor(
 		await prPass(e, settings);
 		await ciBranchPass(e);
 		// OTTR-1725: the once-a-day loose-object pack, fire-and-forget.
-		if (ops.looseObjects !== undefined) await ops.looseObjects(e);
+		if (ops.looseObjects !== undefined) ops.looseObjects(e);
 	}
 
 	return {

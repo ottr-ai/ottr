@@ -7,13 +7,15 @@
 // that task only writes packs into `.git/objects/pack` — never gc, prune,
 // pack-refs, reflogs or config — so no worktree entry can be deleted through a
 // planted link. The child runs as the project's turn uid (never as root, so
-// the pack files stay the uid's own), at low priority, and the pass never
-// waits for it: a failure logs one line and the tick moves on.
+// the pack files stay the uid's own), at low priority — on Windows at normal
+// priority, an accepted limit, the child is short — and the pass never waits
+// for it: a failure logs one line and the tick moves on. The once-a-day gate
+// is one process-local Map of the last look per project; after a server start
+// each project is looked at one more time.
 
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { errmsg } from "./errmsg.ts";
-import type { ProjectStore } from "./store.ts";
 import { isolationEnabled, projectTurnUid } from "./turnUid.ts";
 import { GIT_CONFIG_PINS, gitExe, spawnPiped } from "./worktree.ts";
 
@@ -21,8 +23,8 @@ import { GIT_CONFIG_PINS, gitExe, spawnPiped } from "./worktree.ts";
  * "about 2,000"; the estimator's unit is 256). */
 export const LOOSE_OBJECT_PACK_LIMIT = 2000;
 
-/** At most one pack pass per project per day; the last-pack stamp survives a
- * restart in the project settings (`loosePackAt`). */
+/** At most one look per project per day; the look times live in one
+ * process-local Map, so they reset at a server start. */
 export const LOOSE_PACK_DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Ceiling for one pack child; agent-data's 33k-object backlog packed in 28 s. */
@@ -35,7 +37,6 @@ const LOOSE_SAMPLE_FANOUT = "17";
 export interface LoosePackEntry {
 	name: string;
 	path: string;
-	store: ProjectStore;
 }
 
 /**
@@ -53,29 +54,6 @@ export function estimateLooseObjects(mainPath: string): number {
 		return 0;
 	}
 	return entries.length * 256;
-}
-
-/**
- * The exact loose-object count: the entries of the 256 fan-out folders. Pack
- * folders (`objects/pack`) and `info/` carry other names and are not read.
- * Only the once-a-day pass reads this, after a pack child ran, so the walk
- * runs at most twice a day per project, over near-empty folders.
- */
-export function countLooseObjects(mainPath: string): number {
-	const objects = join(mainPath, ".git", "objects");
-	let total = 0;
-	for (let i = 0; i < 256; i++) {
-		const fanout = join(objects, i.toString(16).padStart(2, "0"));
-		let entries: string[];
-		try {
-			entries = readdirSync(fanout);
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
-			throw err;
-		}
-		total += entries.length;
-	}
-	return total;
 }
 
 /**
@@ -107,8 +85,8 @@ export function loosePackCommand(
 		GIT_CONFIG_GLOBAL: "/dev/null",
 		GIT_CONFIG_NOSYSTEM: "1",
 	};
-	// nice is coreutils (POSIX); the pack still runs without it on a host that
-	// lacks it (the prefix is best effort, never a gate).
+	// nice is coreutils (POSIX). On Windows the child runs at normal priority:
+	// an accepted limit, the child is short.
 	const lowPriority = process.platform === "win32" ? [] : ["nice", "-n", "19"];
 	if (!isolated) return { argv: [...lowPriority, ...gitArgv], env };
 	const ids = projectTurnUid(name);
@@ -129,6 +107,9 @@ export function loosePackCommand(
 
 /** One pack child in flight per project; the pass never waits for it. */
 const inflight = new Map<string, Promise<void>>();
+
+/** The epoch ms of each project's last look; the once-a-day gate reads it. */
+const lastLook = new Map<string, number>();
 
 /** Settles when every in-flight pack child finished (tests and shutdown). */
 export async function settleLoosePacks(): Promise<void> {
@@ -163,60 +144,42 @@ async function packRun(
 	}
 }
 
-/** Starts the child sequence for one project: the loose-objects task, then —
- * only when the exact recount still finds loose objects (a concurrent git
- * wrote some while the task ran; the operator's two passes converged a
- * 33k-object backlog to 146) — one more run. Never rejects. */
-function startPack(name: string, mainPath: string): void {
+/**
+ * The child sequence for one project: the loose-objects task two times. The
+ * first run packs the loose objects, the second one deletes the loose copies
+ * the first left in place. Git packs at most 50,000 loose objects per run, so
+ * a bigger backlog converges over the next days. Never rejects.
+ */
+export function runLoosePack(name: string, mainPath: string): Promise<void> {
 	const { argv, env } = loosePackCommand(name);
 	const run = (async () => {
-		try {
-			if (!(await packRun(name, argv, mainPath, env))) return;
-			let remaining: number;
-			try {
-				remaining = countLooseObjects(mainPath);
-			} catch (err) {
-				console.error(
-					`project ${name}: loose-object recount failed: ${oneLine(errmsg(err))}`,
-				);
-				return;
-			}
-			if (remaining > 0) await packRun(name, argv, mainPath, env);
-		} catch (err) {
-			console.error(
-				`project ${name}: loose-object pack failed: ${oneLine(errmsg(err))}`,
-			);
-		}
+		if (await packRun(name, argv, mainPath, env))
+			await packRun(name, argv, mainPath, env);
 	})();
 	inflight.set(name, run);
 	void run.finally(() => {
 		if (inflight.get(name) === run) inflight.delete(name);
 	});
+	return run;
 }
 
 /**
- * The supervisor's per-project pass (OTTR-1725): when the project's
- * `.git/objects` holds enough loose objects and no pack ran for this project
- * today, write the once-a-day stamp and start the pack child. The estimate is
- * one readdir, so a repo below the limit costs the tick nothing — no store
- * read, no child. Never throws into the tick; a broken store already logs
- * through the project's other passes.
+ * The supervisor's per-project pass (OTTR-1725): when this project has not
+ * been looked at for a day, read the one fan-out folder, and when it holds
+ * enough loose objects, start the pack child. The Map check comes first, so
+ * a same-day pass reads no filesystem at all. `run` is injectable for the
+ * tests' child-start counts; production uses runLoosePack. Never throws into
+ * the tick and never waits for the child.
  */
-export async function looseObjectsPass(e: LoosePackEntry): Promise<void> {
+export function looseObjectsPass(
+	e: LoosePackEntry,
+	run: (name: string, mainPath: string) => Promise<void> | void = runLoosePack,
+): void {
 	if (inflight.has(e.name)) return;
-	if (estimateLooseObjects(e.path) < LOOSE_OBJECT_PACK_LIMIT) return;
 	const now = Date.now();
-	let last: number | null;
-	try {
-		last = (await e.store.getSettings()).loosePackAt;
-	} catch {
-		return;
-	}
-	if (last !== null && now - last < LOOSE_PACK_DAY_MS) return;
-	try {
-		await e.store.setSettings({ loosePackAt: now });
-	} catch {
-		return;
-	}
-	startPack(e.name, e.path);
+	const last = lastLook.get(e.name);
+	if (last !== undefined && now - last < LOOSE_PACK_DAY_MS) return;
+	lastLook.set(e.name, now);
+	if (estimateLooseObjects(e.path) < LOOSE_OBJECT_PACK_LIMIT) return;
+	void run(e.name, e.path);
 }
