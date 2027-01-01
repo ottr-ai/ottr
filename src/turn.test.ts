@@ -29790,6 +29790,8 @@ describe("turn dep hold (report_outcome dependsOn)", () => {
 		);
 		const old = await store.createTask("an older blocker");
 		oldId = old.id;
+		// An open one would hold the card: its turn would never run.
+		await store.updateTask(old.id, { stage: "done", state: "idle" });
 		const dep = await store.createTask("the blocker");
 		depId = dep.id;
 		const task = await store.createTask("work please");
