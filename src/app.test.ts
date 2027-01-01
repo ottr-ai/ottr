@@ -18236,6 +18236,7 @@ describe("the Split sequence on a release review (OTTR-1440)", () => {
 			targetCommits: async () => 3,
 			targetSha: async () => null,
 			targetContains: async () => false,
+			patchesOnTarget: async () => false,
 			serverMergePush: async () => ({ status: "skipped" as const }),
 			githubAuthHint: async () => null,
 			fetchOriginBranch: async () => null,

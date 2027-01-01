@@ -373,6 +373,7 @@ import type {
 	MergePushOptions,
 	mergeHoldLanded,
 	mergeHoldMismatch,
+	patchesOnTarget,
 	pushBranch,
 	rebaseTargetBranch,
 	removeWorktree,
@@ -1353,6 +1354,8 @@ export interface TurnOps {
 	targetSha(mainPath: string, ref: string): Promise<string | null>;
 	/** AGEN-24: true when target already contains sha (the approved hold head landed). */
 	targetContains: typeof targetContains;
+	/** True when the target holds every commit of a head as the same patch. */
+	patchesOnTarget: typeof patchesOnTarget;
 	/** OTTR-506: true while the local target branch has commits origin lacks (the merge hold's git fact). */
 	branchUnpushed: typeof branchUnpushed;
 	/** OTTR-531: the main checkout's checked-out branch; null on detached HEAD or git failure. */
@@ -7522,6 +7525,8 @@ export function createTurnLoop(
 			)
 		)
 			return null;
+		if (await settleCarriedMerge(e, store, id, task, wt, branch, header, log))
+			return null;
 		// OTTR-1665: a board process killed during a sealed run leaves its index.lock in
 		// the card worktree's admin entry, and the turn's own git add then refuses until
 		// it goes. The usual turn start opens no anchored stub — settleStaleOps only
@@ -7739,15 +7744,13 @@ export function createTurnLoop(
 		);
 		// A cancel that landed while the git reads ran owns the card; never write over it.
 		if (facts === null) return true;
-		if (facts.landed)
-			return await settleLandedHusk(
-				e,
-				store,
-				id,
-				header.target,
-				facts.head,
-				log,
+		if (facts.landed) {
+			await log(
+				`- worktree is gone; head ${facts.head} is already on ${header.target}: the card settles done`,
 			);
+			await settleLanded(e, store, id, header.target, facts.head, log);
+			return true;
+		}
 		if (facts.branchHead !== null && facts.branchHead !== header.base)
 			return await rebuildHuskAtBranch(
 				e,
@@ -7796,29 +7799,78 @@ export function createTurnLoop(
 		return { head, landed, branchHead };
 	}
 
-	/** The husk's branch already landed on the target: settle the card done. The turn never
-	 * ran, so there is no row to finish and its queued reply is consumed unread. */
-	async function settleLandedHusk(
+	/** A merge with nothing left to merge: the merge turn of another card carried its commits,
+	 * so the target holds each one as the same patch. The card settles done without an agent
+	 * and without one more root test gate. An approved merge hold keeps its exact-head check,
+	 * a pull request its own way to done, and an unread message of a person its turn. */
+	async function settleCarriedMerge(
+		e: TurnProject,
+		store: ProjectStore,
+		id: string,
+		task: Task,
+		wt: string,
+		branch: string,
+		header: TurnHeader,
+		log: (line: string) => void | Promise<void>,
+	): Promise<boolean> {
+		if (
+			task.stage !== "merging" ||
+			isReview(task) ||
+			header.settings.prMode === true ||
+			task.prNumber !== null ||
+			(task.updateMergeHead ?? task.forkMergeHead) !== null ||
+			(task.pendingBy === "user" && task.pendingPrompt !== ".")
+		)
+			return false;
+		const head = await ops
+			.targetSha(e.path, `refs/heads/${branch}`)
+			.catch(() => null);
+		if (
+			head === null ||
+			head === header.base ||
+			!(await ops
+				.patchesOnTarget(e.path, head, header.target)
+				.catch(() => false)) ||
+			(await ops.unsavedWork(wt, header.target, { ignoreCommits: true })) !==
+				null
+		)
+			return false;
+		await log(
+			`- ${header.target} already holds every commit of ${branch}: the card settles done without a merge turn`,
+		);
+		const sent = task.pendingPrompt;
+		// A cancel or a new message came meanwhile: the turn goes on and judges it.
+		if (!(await settleLanded(e, store, id, header.target, head, log, sent)))
+			return false;
+		await ops
+			.removeWorktree({ mainPath: e.path, worktreePath: wt, branch, log })
+			.catch(async (err) => await log(`! removeWorktree: ${errmsg(err)}`));
+		return true;
+	}
+
+	/** The card's commits are on the target: settle it done. The turn never ran, so there is
+	 * no row to finish and its queued reply is consumed unread. False when the card left
+	 * `preparing` meanwhile (a cancel owns it), or its reply is no longer `sent`. */
+	async function settleLanded(
 		e: TurnProject,
 		store: ProjectStore,
 		id: string,
 		target: string,
 		head: string | null,
 		log: (line: string) => void | Promise<void>,
+		sent?: string | null,
 	): Promise<boolean> {
-		await log(
-			`- worktree is gone; head ${head} is already on ${target}: the card settles done`,
-		);
 		const commits = await ops.targetCommits(e.path, target).catch(() => 0);
 		const mergeHead = await ops.targetSha(e.path, target).catch(() => null);
-		await store.transaction(async () => {
+		return await store.transaction(async () => {
 			const current = await store.getTask(id);
 			if (
 				current === null ||
 				current.cancelledAt !== null ||
-				current.state !== "preparing"
+				current.state !== "preparing" ||
+				(sent !== undefined && current.pendingPrompt !== sent)
 			)
-				return;
+				return false;
 			await store.updateTask(id, {
 				stage: "done",
 				state: "idle",
@@ -7831,8 +7883,8 @@ export function createTurnLoop(
 				mergeHead,
 			});
 			await fileSmallFindingsFollowUp(store, id, head, log);
+			return true;
 		});
-		return true;
 	}
 
 	// OTTR-347: the branch holds commits the target never got; rebuild the

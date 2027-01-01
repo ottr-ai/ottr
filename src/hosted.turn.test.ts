@@ -190,6 +190,7 @@ function fakeOps(record: Recorded, overrides: FixtureOps = {}): TurnOps {
 		targetCommits: async () => 3,
 		targetSha: async () => null,
 		targetContains: async () => false,
+		patchesOnTarget: async () => false,
 		serverMergePush: async () => ({ status: "skipped" as const }),
 		githubAuthHint: async () => null,
 		fetchOriginBranch: async () => null,

@@ -6165,6 +6165,22 @@ export async function targetContains(
 	return r.code === 0;
 }
 
+/** True when `target` holds every commit of `sha`, a cherry-picked one as the same patch. A
+ * merge commit has no patch id, so a branch with one proves nothing. */
+export async function patchesOnTarget(
+	mainPath: string,
+	sha: string,
+	target: string,
+): Promise<boolean> {
+	const merges = await git(
+		["rev-list", "--count", "--merges", `${target}..${sha}`],
+		mainPath,
+	);
+	if (merges.code !== 0 || merges.stdout.trim() !== "0") return false;
+	const r = await git(["cherry", target, sha], mainPath);
+	return r.code === 0 && !/^\+/m.test(r.stdout);
+}
+
 /** OTTR-760: true when two commits hold identical trees — a cherry-picked PR head landed
  * unchanged, so the card branch carries exactly the source PR's content. */
 export async function treesEqual(

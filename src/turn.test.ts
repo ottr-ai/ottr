@@ -505,6 +505,7 @@ function fakeOps(record: Recorded, overrides: FixtureOps = {}): TurnOps {
 		targetSha: async () => null,
 		// Fails closed like the real git read: containment must be proven, never assumed.
 		targetContains: async () => false,
+		patchesOnTarget: async () => false,
 		serverMergePush: async () => ({ status: "skipped" as const }),
 		githubAuthHint: async () => null,
 		fetchOriginBranch: async () => null,
@@ -20160,6 +20161,105 @@ describe("turn update-card merge hold (U7)", () => {
 						`Moved to follow-up card #${kid.id} (small findings)`,
 			),
 		).toBe(true);
+	});
+
+	describe("a merge whose commits another merge turn carried", () => {
+		async function carried(
+			overrides: FixtureOps = {},
+			patch: Record<string, unknown> = {},
+			settings: { prMode?: boolean } = {},
+		) {
+			const f = await setup({
+				targetSha: async (_p: string, ref: string) =>
+					ref === "refs/heads/ott/carried" ? "sha-2" : "sha-9",
+				patchesOnTarget: async (_p: string, sha: string, target: string) =>
+					sha === "sha-2" && target === "origin/main",
+				unsavedWork: async () => null,
+				...overrides,
+			});
+			await f.store.setSettings(settings);
+			const task = await f.store.createTask("carried work");
+			await f.store.updateTask(task.id, {
+				stage: "merging",
+				state: "queued",
+				queuedAt: Date.now(),
+				worktree: "wt-carried",
+				branch: "ott/carried",
+				base: "sha-1",
+				...patch,
+			});
+			return { ...f, id: task.id };
+		}
+
+		test.each<[string, Record<string, unknown>]>([
+			["no message", {}],
+			["a plain resume", { pendingPrompt: ".", pendingBy: "user" }],
+			[
+				"a board message",
+				{ pendingPrompt: "Rebase.", pendingBy: "supervisor" },
+			],
+		])("settles done without an agent: %s", async (_name, patch) => {
+			const { store, record, loop, id } = await carried({}, patch);
+			await loop.runTurn(store.name, id);
+			const after = (await store.getTask(id))!;
+			expect([after.stage, after.state, after.pendingPrompt]).toEqual([
+				"done",
+				"idle",
+				null,
+			]);
+			expect(after.mergeHead).toBe("sha-9");
+			expect(record.runs).toHaveLength(0);
+			expect(record.removeWorktree).toMatchObject([
+				{ worktreePath: "wt-carried", branch: "ott/carried" },
+			]);
+			expect(await logText(store, id)).toContain(
+				"origin/main already holds every commit of ott/carried",
+			);
+		});
+
+		test.each<[string, FixtureOps, Record<string, unknown>]>([
+			["a commit is missing", { patchesOnTarget: async () => false }, {}],
+			["files are not committed", { unsavedWork: async () => "M f.ts" }, {}],
+			["the branch has no commit", {}, { base: "sha-2" }],
+			["a work turn", {}, { stage: "in_progress" }],
+			["a person wrote", {}, { pendingPrompt: "Also X.", pendingBy: "user" }],
+			["an approved merge hold", {}, { updateMergeHead: "sha-2" }],
+			["a release", {}, { releaseVersion: "v1.0.0" }],
+			["a pull request", {}, { prNumber: 7 }],
+		])("starts its turn as before: %s", async (_name, overrides, patch) => {
+			const { store, record, loop, id } = await carried(overrides, patch);
+			await loop.runTurn(store.name, id);
+			expect(record.runs).toHaveLength(1);
+			expect(await logText(store, id)).not.toContain("already holds every");
+		});
+
+		test("starts its turn as before: a project that merges by pull request", async () => {
+			const { store, record, loop, id } = await carried(
+				{},
+				{},
+				{ prMode: true },
+			);
+			await loop.runTurn(store.name, id);
+			expect(record.runs).toHaveLength(1);
+		});
+
+		test.each<[string, Record<string, unknown>, number]>([
+			["a cancel owns the card", { cancelledAt: 5 }, 0],
+			["a new message gets its turn", { pendingPrompt: "Also X." }, 1],
+		])("during the proof, %s", async (_name, write, runs) => {
+			let task = "";
+			const { store, record, loop, id } = await carried({
+				unsavedWork: async () => {
+					await store.updateTask(task, write);
+					return null;
+				},
+			});
+			task = id;
+			await loop.runTurn(store.name, id);
+			expect(record.runs).toHaveLength(runs);
+			if (runs === 0) expect(record.removeWorktree).toHaveLength(0);
+			else expect(record.runs[0]!.prompt).toContain("Also X.");
+		});
 	});
 
 	// OTTR-341: an approval whose worktree is already gone must not dispatch a turn into
@@ -53674,6 +53774,7 @@ describe("runnerTurns preparing (OTTR-1672)", () => {
 						ok: true as const,
 						totalMs: 1,
 						jobs: 0,
+						redOnce: [],
 					};
 				},
 			}),

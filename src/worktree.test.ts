@@ -92,6 +92,7 @@ import {
 	originRemoteUrl,
 	parseKeptChoices,
 	parseNumstat,
+	patchesOnTarget,
 	pinnedDefaultBranch,
 	planKeptFinish,
 	pushBranch,
@@ -5617,6 +5618,39 @@ describe("unlinked worktree guards", () => {
 		await must(dw, "add", ".");
 		await must(dw, "commit", "-q", "-m", "ahead");
 		expect(await branchMergedOrGone(main, "ott/diverged", "main")).toBe(false);
+	}, 60_000);
+
+	test("patchesOnTarget: only a target that holds each commit as the same patch counts", async () => {
+		const main = repo();
+		await must(main, "init", "-q", "-b", "main");
+		const commit = async (file: string) => {
+			writeFileSync(join(main, file), file);
+			await must(main, "add", ".");
+			await must(main, "commit", "-q", "-m", file);
+			return await must(main, "rev-parse", "HEAD");
+		};
+		await commit("a.txt");
+		await must(main, "checkout", "-q", "-b", "card");
+		const one = await commit("one.txt");
+		const two = await commit("two.txt");
+		await must(main, "checkout", "-q", "main");
+		await commit("other.txt");
+		const carried = () => patchesOnTarget(main, "card", "main");
+		expect(await carried()).toBe(false);
+		await must(main, "cherry-pick", one);
+		expect(await carried()).toBe(false);
+		await must(main, "cherry-pick", two);
+		expect(await carried()).toBe(true);
+		expect(await patchesOnTarget(main, one, "card")).toBe(true);
+		expect(await patchesOnTarget(main, "no-such-ref", "main")).toBe(false);
+		// A merge commit can hold a change of its own, which no patch id names.
+		await must(main, "checkout", "-q", "-b", "side", one);
+		const side = await commit("side.txt");
+		await must(main, "checkout", "-q", "main");
+		await must(main, "cherry-pick", side);
+		await must(main, "checkout", "-q", "card");
+		await must(main, "merge", "-q", "--no-edit", "side");
+		expect(await carried()).toBe(false);
 	}, 60_000);
 });
 

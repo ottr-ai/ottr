@@ -90,6 +90,7 @@ function burstOps(
 		targetCommits: async () => 0,
 		targetSha: async () => null,
 		targetContains: async () => false,
+		patchesOnTarget: async () => false,
 		serverMergePush: async () => ({ status: "skipped" as const }),
 		githubAuthHint: async () => null,
 		fetchOriginBranch: async () => null,
