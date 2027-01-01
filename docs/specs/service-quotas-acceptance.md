@@ -2,8 +2,8 @@
 
 ## Result and boundary
 
-Offline checks 1–13 passed after the server channel fix. Live approval remains separate.
-Live activation remains blocked. No real credential or authenticated PixelLab request was used.
+Offline checks 1–13 passed for the original implementation, but review found gaps in its container boundary.
+The isolated helper replaces the unsafe shared-container instructions. No real credential or authenticated PixelLab request was used.
 The production source list remains empty. This task adds no source-list setting, secret store, configuration UI, or live source.
 
 The [specification](service-quotas.md) defines the contract. The completed prerequisite reports record these commits:
@@ -16,7 +16,7 @@ Assumptions before edits: the existing contract remains authoritative, a new coo
 The first pass used a test-only environment resolver. The operator then approved a server process environment channel, not live activation.
 Tests generate harmless UUID credentials. This prevents real credentials from entering source, fixtures, or reports.
 The reserved name began as a gate-proposed assumption. The operator later approved `PIXELLAB_API_TOKEN` for one server-side read.
-Only the internal source list can authorize its private startup snapshot. The production list remains empty.
+The operator later approved an isolated helper container instead of shared-server provisioning. The production source list remains empty.
 
 ## Commands and observed results
 
@@ -150,7 +150,7 @@ Startup resolves the first value. An external change leaves the current reader b
 Rebind clears state and resolves the second value. Authentication failure pauses reads despite another environment change.
 A new coordinator clears the sample and pause, then reads with the third value.
 These P tests inject a resolver that rereads test environment values.
-The production channel instead consumes its environment at startup. Rebind resolves the private snapshot, and rotation requires restart.
+The capture helper consumes its environment at startup. Rebind resolves its private snapshot, but shared-server provisioning is not approved.
 
 C expands `<lifecycle> ignores late <outcome> even when the reader ignores abort` into nine tests.
 Lifecycles are `rebind`, `remove/add`, and `setSources`. Outcomes are `success`, `failure`, and `throw`.
@@ -242,7 +242,7 @@ The sign-in evidence comes from the passing behavioral tests, not that fixture.
 No visible UI source changed. The detector, blind-change check, and README screenshot refresh therefore did not apply.
 The README describes the internal, empty source list, the reserved server channel, and the separate live approval requirement.
 
-### 13. Redirects, logs, workers, state, and missing secrets — passed offline
+### 13. Redirects, logs, workers, state, and missing secrets — container proof pending
 
 P: `refuses redirects to a second origin without forwarding any credential` records zero requests at the destination listener.
 H: `never follows 301, 302, 307 or 308 redirects` checks all four statuses.
@@ -314,37 +314,42 @@ The production source list remains empty. No real credential reached a worker in
 
 ## Live approval prerequisite
 
-The operator approved one authenticated read through `PIXELLAB_API_TOKEN` after server setup.
-The operator selected the command below and will execute it personally. The agent does not receive the credential.
+The operator approved one authenticated read through `PIXELLAB_API_TOKEN` in an isolated helper container.
+The operator will execute it personally. The agent does not receive the credential.
 The fixed source is `pixellab-primary`, adapter `pixellab-v2`.
 The sole approved request is `GET https://api.pixellab.ai/v2/balance`.
 The permitted report contains HTTP outcome, schema validity, and metric kinds only, without balances, plan, status text, or secrets.
-Server provisioning and the actual live result remain pending. Offline tests do not count as a live account read.
+Private operator provisioning and the actual live result remain pending. Offline tests do not count as a live account read.
 No generation request, deployment, or recurring source activation forms part of this acceptance task.
 
 ## Operator command
 
 Prerequisites:
 
-1. Install the committed code through the normal server deployment process. This task does not deploy it.
-2. Provision `PIXELLAB_API_TOKEN` only in the server container's deployment environment through your private operator channel.
-   The capture helper does not inject a token. The current Compose file does not forward this variable automatically.
-   Do not put the token in source code, chat, Settings → Env, worker configuration, or command arguments.
-3. Keep the board's internal source list empty. Do not add a recurring source for this check.
-4. Use an operator terminal on the server host, in the deployment's Compose directory. Do not use an agent or worker terminal.
-5. Disable shell tracing. Use the command without debug flags or environment overrides.
+1. Build or select a trusted image that contains this commit. This task does not build or deploy an image.
+2. Provision `PIXELLAB_API_TOKEN` only in the private operator session on the Docker host.
+   Never put it in the shared server container, Compose `.env`, Settings → Env, worker configuration, or command arguments.
+3. Set `OTTR_QUOTA_IMAGE` to that image. Keep the board's internal source list empty.
+4. Run the offline container acceptance below before the approved live read.
+5. Disable shell tracing. Use an operator terminal, never an agent or worker terminal.
 
-Run once:
+Run once from the trusted checkout:
 
 ```sh
-docker compose exec -T --workdir /app server bun --no-env-file /app/src/serviceQuotaReadOnce.ts
+docker compose --progress quiet --env-file /dev/null --project-name ottr-quota-once -f docker-compose.quota.yml run --no-deps --pull never -T quota
 ```
 
-The command inherits only the server container's provisioned environment. It does not inspect another process or read a credential file.
-`--no-env-file` prevents Bun from loading local dotenv files.
-The command consumes the reserved value with the existing private capture helper, then calls the bounded PixelLab reader once.
-It starts no child process, server, scheduler, or worker. It writes no configuration or account state.
+Use this standalone file alone. Do not combine it with `docker-compose.yml` or use `exec server`.
+The helper receives only the named token from the operator environment, plus the trusted image's fixed environment.
+It has its own PID namespace, no shared mounts, no healthcheck, no init wrapper, and no published ports.
+It runs only Bun as a non-root user, with a read-only filesystem, no capabilities, and no privilege escalation.
+`--no-env-file` prevents Bun from loading dotenv files. The Compose flag disables its automatic dotenv input too.
+The helper consumes the reserved value, then calls the bounded PixelLab reader once.
 The ten-second deadline and 64-KiB body limit remain active. Redirects and retries remain disabled.
+It starts no board, scheduler, or worker. Recurring activation remains disabled.
+
+Docker administrators can inspect container metadata, including the token. Keep Docker access restricted to trusted operators.
+The stopped container retains that metadata. This task neither removes containers nor changes the shared server.
 
 A successful response prints this safe shape, not an account balance:
 
@@ -357,7 +362,7 @@ A missing or invalid token produces `configuration` with a `null` HTTP status an
 Task markers, hosted mode, or command arguments produce `refused` before credential lookup.
 Provider failures report only a fixed result code and the observed HTTP status, if available.
 Raw response bodies, error messages, credentials, labels, units, and amounts never form part of the summary.
-These guards do not prove the origin of an arbitrary host environment. The operator must use the server-only execution path above.
+Environment guards alone cannot prove isolation. The standalone container definition supplies the required execution boundary.
 
 Return only the JSON summary and exit code. Do not return environment output, raw HTTP output, or deployment configuration.
 A further authenticated attempt requires renewed approval. Do not put this command in a scheduled job.
@@ -386,4 +391,36 @@ Behavioral regressions include:
 
 The subprocess tests run the actual Bun command with an isolated synthetic environment and a test-only local transport.
 They check stdout, stderr, exit codes, and request counts. No real token or authenticated PixelLab call enters these tests.
-The Docker execution wrapper and the live account result require the operator's server. They remain unverified here.
+The original shared-server command was unsafe. Scrubbing the board process did not remove the token from Tini or later healthchecks.
+The isolated container replaces that command, without any shared-server configuration change.
+
+## Isolated container acceptance
+
+The local regression uses generated tokens and three real process levels.
+It proves that a clean task can still read a contaminated ancestor and independently launched healthcheck after board-process scrubbing.
+Its clean control provisions neither ancestor nor healthcheck and returns false for both reads.
+The daemon-inspection regressions reject shared PID namespaces, init wrappers, healthchecks, mounts, privilege, and incomplete execution.
+
+Run the local checks:
+
+```sh
+bun test scripts/service-quota-container-smoke.test.ts src/serviceQuotaReadOnce.test.ts
+```
+
+Docker is unavailable in the work container. The following Docker-host acceptance remains unverified here.
+The host script generates its own token and never uses the operator's real token.
+It checks the effective Docker configuration, not just the Compose text.
+An unsafe fixture proves both leaks. A clean sibling fixture proves their absence while the isolated helper retains a synthetic token.
+The helper then exercises the real reader through a local listener and asserts the approved summary.
+Every failed assertion or incomplete probe exits nonzero. The script reports no credential or account values.
+
+From the trusted checkout on a Docker host, build and run:
+
+```sh
+docker build -f Dockerfile.worker -t ottr-quota-acceptance:local .
+OTTR_QUOTA_IMAGE=ottr-quota-acceptance:local bun --no-env-file scripts/service-quota-container-smoke.ts
+```
+
+Restore: no shared-server setting or deployment changes, so no restore command is needed.
+Fixtures exit naturally. The script sends no termination signal and leaves stopped containers intact for operator inspection.
+The actual live account result remains a separate operator step. Do not treat the synthetic acceptance as a live read.

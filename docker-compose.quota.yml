@@ -1,0 +1,23 @@
+# Standalone operator command. Never merge this file with the server Compose file.
+services:
+  quota:
+    image: ${OTTR_QUOTA_IMAGE:?set OTTR_QUOTA_IMAGE to a trusted image with this commit}
+    entrypoint: [bun, --no-env-file]
+    command: [/app/src/serviceQuotaReadOnce.ts]
+    working_dir: /app
+    user: "65534:65534"
+    environment:
+      - PIXELLAB_API_TOKEN
+    init: false
+    healthcheck:
+      disable: true
+    network_mode: bridge
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 32
+    mem_limit: 256m
+    cpus: 1
+    restart: "no"
+    logging:
+      driver: none

@@ -114,11 +114,11 @@ For example, `firecracker` finds the microVM setting.
 The agent overview keeps model quotas separate from external service balances and usage windows.
 External service sources are internal server configuration, not a user setting.
 The default source list is empty.
-The server-only channel uses `PIXELLAB_API_TOKEN`, consumed at startup and excluded from child and worker environments.
-Only the internal source list can resolve it. An empty list retains no credential in the resolver.
-Do not put it in Settings → Env or a worker environment. Rotation requires a server restart.
-Live source activation and an authenticated read still require separate approval.
-An approved one-time read uses the [operator command](docs/specs/service-quotas-acceptance.md#operator-command), without recurring activation.
+An approved one-time read uses an [isolated operator container](docs/specs/service-quotas-acceptance.md#operator-command).
+Only that container receives `PIXELLAB_API_TOKEN`. Never provision it in the shared server or worker environment.
+The helper shares no mounts or PID namespace with the server and runs no healthcheck or task.
+The operator controls the trusted image and Docker host, including retained container metadata.
+Recurring source activation remains disabled and requires separate approval.
 See the [service quota specification](docs/specs/service-quotas.md) for the integration boundary.
 
 ## How it works

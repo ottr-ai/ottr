@@ -26,15 +26,20 @@ No supported secret name follows from the example `OTTR_PIXELLAB_API_KEY` in the
 
 ### Approved channel, inactive source
 
-The operator selected the server process environment as the secret channel during OTTR-1107.
-The operator approved `PIXELLAB_API_TOKEN` and one authenticated read after server setup.
-The server consumes this reserved variable before startup can spawn child processes.
-It removes the variable from `process.env` and scrubs the Linux startup environment through the existing `scrubProcEnviron` helper.
-If the scrub fails, startup fails without a secret value in the error.
-Only the internal source list can authorize resolution of this reference.
-An empty list retains no credential in the resolver and starts no request.
-The resolver retains an authorized startup value privately, outside published state and worker inputs.
-Rebind uses that startup snapshot. Rotation requires a server restart, not project Env or an ambient environment update.
+The operator approved an isolated helper container for one authenticated read through `PIXELLAB_API_TOKEN`.
+The token must never enter the shared server container, its Compose environment, or a worker environment.
+`docker-compose.quota.yml` is a standalone definition, never an override for the running stack.
+It uses a private PID namespace, no shared mounts, no healthcheck, and no init wrapper.
+It overrides the image entrypoint and runs only the one-shot Bun command as a non-root user.
+The filesystem is read-only, all capabilities are removed, and privilege escalation is disabled.
+Only the operator's token variable enters the helper. The image must be trusted and contain no baked credentials.
+Docker administrators remain trusted: container configuration retains the supplied environment after exit.
+The operator controls that retained metadata. This task neither removes containers nor changes shared-server provisioning.
+
+The capture helper removes the variable from its process environment and Linux startup environment.
+That cleanup is defense in depth, not the isolation boundary.
+It cannot erase ancestor environments or protect later container-created processes.
+The shared server source list remains empty. No recurring source may use this one-shot approval.
 
 The local child, classic worker, and microVM boundaries remove the reserved name from explicit environment inputs too.
 This includes secondary `githubReadEnv` inputs and worker-side environment merges.
@@ -44,7 +49,7 @@ The production source list remains empty until separate activation approval.
 
 Acceptance adds generated-secret checks for startup capture, unknown-reference refusal, empty configuration, restart, and inherited child environments.
 It also checks local launch, outgoing worker requests, classic worker execution, and microVM execution with explicit primary and secondary inputs.
-The Linux subprocess check inspects its own `/proc/<pid>/environ`, never another process.
+Container acceptance checks use synthetic tokens to inspect fixture ancestors and separate healthcheck processes.
 The fault drill must fail without the boundary filters and pass with them.
 The Bun default subprocess environment retains startup values after `process.env` changes.
 Server-side Bun subprocess calls must therefore supply an explicit environment from current state.
@@ -54,7 +59,7 @@ The existing child filters handle explicit worker inputs. Startup capture alone 
 
 The operator selected a reviewed command, not agent access to the server credential.
 `src/serviceQuotaReadOnce.ts` uses one internal source: `pixellab-primary`, adapter `pixellab-v2`, reference `PIXELLAB_API_TOKEN`.
-It consumes the provisioned server environment through `takeServiceQuotaCredential`.
+It consumes only the isolated helper environment through `takeServiceQuotaCredential`.
 It reuses the existing credential validator, PixelLab decoder, and bounded HTTP reader.
 It issues at most one `GET https://api.pixellab.ai/v2/balance`, without retries, redirects, or a request body.
 The existing ten-second deadline and 64-KiB response limit apply.
@@ -77,10 +82,14 @@ Errors never print raw exception messages, response bodies, or credentials.
 Acceptance covers real reader calls through a local listener, exact endpoint and bearer binding, safe output, and zero-request refusals.
 It covers malformed and oversized responses, redirects, 401, 403, 429, network errors, timeout, and secret-capture errors without retries.
 Generated-secret subprocess tests exercise the actual CLI output and exit status.
-The operator must install the committed command through the normal deployment process and provision the server-only variable before execution.
-The current Compose file does not forward this variable automatically. This task does not deploy or add secret provisioning.
-An operator command inside the server container inherits its provisioned environment, not the board process's consumed snapshot.
-No command inspects another process's environment.
+The operator must build or select a trusted image with the committed command before execution.
+The operator invokes only the standalone Compose file, with automatic dotenv input disabled.
+The shared server configuration remains unchanged. Do not use `docker compose exec server` for this read.
+A Docker-host acceptance script must prove ancestor and healthcheck exposure in an unsafe synthetic control.
+It must then prove their absence from an unprovisioned sibling container while the isolated helper holds its synthetic token.
+The script must exercise the actual reader with a local listener, without a real credential or PixelLab account request.
+Every failed assertion or incomplete probe exits nonzero. Fixtures exit naturally; the script sends no termination signals.
+When Docker is unavailable in the work container, the host script and its regression tests ship with explicit unverified status.
 
 The implementation assumes a trusted adapter registry and server-only credential resolution.
 All intervals and transport limits below are Ottr policy, not PixelLab guarantees.
