@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { connect as netConnect } from "node:net";
 import { isAbsolute, join } from "node:path";
+import { killProcessGroup } from "./installer.ts";
 import { platform } from "./platform/index.ts";
 import {
 	cwdUnderTarget,
@@ -1016,19 +1017,6 @@ export const realSpawn: JobSpawn = (argv, opts) => {
 		stdout: proc.stdout,
 		stderr: proc.stderr,
 	};
-};
-
-/**
- * Kills every process in the process group `pid` leads (the job's group). Never
- * throws: a group whose members are all gone is fine, and `pid <= 0` is a no-op.
- */
-export const killProcessGroup = (pid: number): void => {
-	if (pid <= 0) return;
-	try {
-		process.kill(-pid, "SIGKILL");
-	} catch {
-		// The group is already gone.
-	}
 };
 
 /**

@@ -24,6 +24,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { PROJECT } from "./apt.ts";
 import { childDatabaseEnv, installTimeoutMs } from "./childEnv.ts";
+import { runInstaller } from "./installer.ts";
 import { resolveAgentLayer } from "./layers.ts";
 
 // One line per package: a pinned name==version plus at least one sha256 hash. No options, no
@@ -153,56 +154,22 @@ export function pythonPathDir(project: string, home = homedir()): string {
 
 type Exec = (argv: string[], home: string) => Promise<string>;
 
-/** stdout; throws with the stderr tail on a non-zero exit. */
-async function exec(argv: string[], home: string): Promise<string> {
+/** stdout; throws with the stderr tail on a non-zero exit. The cap and the process group
+ *  live in runInstaller, which releases the install queue on a timeout (OTTR-1623). */
+function exec(argv: string[], home: string): Promise<string> {
 	// The server container mounts the worker-shared home volume at /root (docker-compose), so
 	// the inherited HOME is worker-writable and any .pth file planted there would execute at
 	// every interpreter startup. Pin HOME to the building home and keep the base interpreter
 	// isolated (-I implies -s: no user site, and -E: no PYTHON* env vars reach startup);
 	// PYTHONNOUSERSITE=1 covers the venv's pip run too, whose shebang interpreter takes no -I.
-	const env = { ...childDatabaseEnv(), HOME: home, PYTHONNOUSERSITE: "1" };
 	const isolated =
 		argv[0] === "python3" ? [argv[0], "-I", ...argv.slice(1)] : argv;
-	const p = Bun.spawn(isolated, {
-		env,
-		stdin: "ignore",
-		stdout: "pipe",
-		stderr: "pipe",
+	return runInstaller({
+		argv: isolated,
+		label: "pip",
+		env: { ...childDatabaseEnv(), HOME: home, PYTHONNOUSERSITE: "1" },
+		timeoutMs: installTimeoutMs(),
 	});
-	// The reads start now (a full pipe would block the child), but the timeout path
-	// never awaits them: a killed child's grandchild can hold a pipe open past EOF.
-	// The catch only marks them handled there; the normal path awaits them below.
-	const reads = Promise.all([
-		new Response(p.stdout).text(),
-		new Response(p.stderr).text(),
-	]);
-	reads.catch(() => {});
-	// A child that never exits must fail this install after the cap, which releases
-	// the queue for the next one (OTTR-1623). SIGKILL, because a hung child may
-	// ignore SIGTERM; an interrupted pip or dpkg run is the state the next install
-	// already repairs.
-	const timeoutMs = installTimeoutMs();
-	let timedOut = false;
-	const timer = setTimeout(() => {
-		timedOut = true;
-		p.kill("SIGKILL");
-	}, timeoutMs);
-	let code: number;
-	try {
-		code = await p.exited;
-	} finally {
-		clearTimeout(timer);
-	}
-	if (timedOut)
-		throw new Error(
-			`pip: ${argv.slice(0, 2).join(" ")} timed out after ${timeoutMs} ms`,
-		);
-	const [stdout, stderr] = await reads;
-	if (code !== 0)
-		throw new Error(
-			`pip: ${argv.slice(0, 2).join(" ")} failed (exit ${code}): ${stderr.trim().split("\n").slice(-3).join(" | ")}`,
-		);
-	return stdout;
 }
 
 let queue: Promise<unknown> = Promise.resolve();

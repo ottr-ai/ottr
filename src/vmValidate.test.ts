@@ -10,13 +10,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { killProcessGroup } from "./installer.ts";
 import {
 	buildJobEnv,
 	encodeResult,
 	type JobProcess,
 	type JobSpawn,
 	type JobSpawnOptions,
-	killProcessGroup,
 	LIMITS_PROBE_ARGV,
 	parseJobSpec,
 	parseLimitsReadback,
