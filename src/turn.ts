@@ -12662,12 +12662,19 @@ export function createTurnLoop(
 
 	/** The integration proof: VELV-89's hold probe (the fetched remote target holds the
 	 * approved merge; the stale worktree proof cannot see it), else the main-repo proof for
-	 * a lost worktree link, the PR-mode rebase proof, or the worktree's isIntegrated. */
+	 * a lost worktree link, the PR-mode rebase proof, or the worktree's isIntegrated.
+	 * OTTR-1724: when they say no for a merge turn whose report integrated without a push
+	 * error, the server fetches the pinned origin branch once and asks them again. A
+	 * parallel fetch of another card can write an older tip into the shared tracking ref
+	 * (the refspec is forced), so the first answer can read a landing that happened as a
+	 * missing one; the fetch restores the tip origin really holds, and every later reader
+	 * of the ref sees it. A fetch that fails keeps the first answer, so a real failure
+	 * parks as before. */
 	async function integrationProof(
 		st: TurnSettle,
 		prModeFacts: boolean,
 	): Promise<boolean> {
-		return (
+		const landingProof = async (): Promise<boolean> =>
 			st.remoteLanded ||
 			(st.fromMain
 				? await ops
@@ -12683,8 +12690,27 @@ export function createTurnLoop(
 							.catch(() => false)) ?? false)
 					: await ops
 							.isIntegrated(st.loc.wt, st.header.target)
-							.catch(() => false))
+							.catch(() => false));
+		if (await landingProof()) return true;
+		if (
+			st.kind !== "merge" ||
+			st.result.outcome?.status !== "integrated" ||
+			st.pushError !== null
+		)
+			return false;
+		const branch = localTargetBranch(st.header.target);
+		const originUrl = st.header.settings.originUrl;
+		if (branch === null || originUrl === null) return false;
+		const fetchError = await originFetchError(st, branch, originUrl).catch(
+			(err: unknown) => errmsg(err),
 		);
+		// A failed fetch says nothing about origin's tip: keep the first answer.
+		if (fetchError !== null) return false;
+		if (!(await landingProof())) return false;
+		await st.log(
+			`- landing proven after the origin fetch: a parallel fetch wrote an older tip into refs/remotes/origin/${branch}`,
+		);
+		return true;
 	}
 
 	/** A failed server push keeps the card at merging with git's reason: the worktree stays.

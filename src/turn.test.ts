@@ -217,6 +217,7 @@ import {
 	fetchOriginBranch as realFetchOriginBranch,
 	fetchPrHead as realFetchPrHead,
 	integrationSha as realIntegrationSha,
+	isIntegrated as realIsIntegrated,
 	mergeHoldMismatch as realMergeHoldMismatch,
 	prIntegrated as realPrIntegrated,
 	quarantineUntracked as realQuarantineUntracked,
@@ -50227,6 +50228,262 @@ describe("merge fast-forward refusal requeue (OTTR-1453)", () => {
 		);
 		expect(t.pendingPrompt).toBeNull();
 		expect(record.removeWorktree).toHaveLength(0);
+	});
+});
+
+// OTTR-1724 (the 2027-01-01 incident): a git fetch of another card writes an older
+// value into refs/remotes/origin/main between the settle's server push and the
+// classify's ancestor check. The tracking refspec is forced, so git accepts the step
+// back, and the settle parked a landing the server had already pushed. Real git
+// throughout: the push runs through the real serverMergePush against a bare origin,
+// the stomp is a real update-ref, and the classify reads the real refs.
+describe("merge settle re-asks the landing checks after an origin fetch (OTTR-1724)", () => {
+	/** Real git over a fixture checkout: a failing step throws. */
+	function gitRun(cwd: string): (args: string[]) => string {
+		return (args: string[]) => {
+			const r = Bun.spawnSync(["git", ...args], {
+				cwd,
+				stdout: "pipe",
+				stderr: "pipe",
+				env: fixtureGitEnv(),
+			});
+			if (r.exitCode !== 0)
+				throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
+			return r.stdout.toString().trim();
+		};
+	}
+
+	async function refTipOf(dir: string, ref: string): Promise<string | null> {
+		const r = Bun.spawnSync(
+			["git", "rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
+			{ cwd: dir, stdout: "pipe", stderr: "pipe", env: fixtureGitEnv() },
+		);
+		const out = r.stdout.toString().trim();
+		return r.exitCode === 0 && out !== "" ? out : null;
+	}
+
+	/** The fixture's shape, named for the setup's parameter (no ReturnType contract). */
+	interface ReceiptFixture {
+		store: ProjectStore;
+		dir: string;
+		git: (args: string[]) => string;
+		originPath: string;
+		seed: string;
+		verified: string;
+		wt: string;
+	}
+
+	/** A bare origin at the seed, the checkout on main at the seed, and the card
+	 * branch ott/m (one verified commit past the seed) checked out in a real
+	 * worktree: the merge the settle must land. */
+	async function receiptFixture(): Promise<ReceiptFixture> {
+		const store = await freshStore();
+		const dir = store.path;
+		const git = gitRun(dir);
+		git(["init", "-q", "-b", "main"]);
+		git(["config", "user.email", "t@t"]);
+		git(["config", "user.name", "t"]);
+		writeFileSync(join(dir, ".gitignore"), ".tasks/\n");
+		writeFileSync(join(dir, "base.txt"), "one\n");
+		git(["add", "."]);
+		git(["commit", "-q", "-m", "seed"]);
+		const seed = git(["rev-parse", "main"]);
+		const originDir = mkdtempSync(join(tmpdir(), "turn-test-origin-"));
+		dirs.push(originDir);
+		const originPath = join(originDir, "origin.git");
+		git(["init", "-q", "--bare", "-b", "main", originPath]);
+		git(["remote", "add", "origin", originPath]);
+		git(["push", "-q", "origin", "main"]);
+		git(["checkout", "-q", "-b", "ott/m"]);
+		writeFileSync(join(dir, "card.txt"), "card work\n");
+		git(["add", "."]);
+		git(["commit", "-q", "-m", "the card's work"]);
+		const verified = git(["rev-parse", "ott/m"]);
+		git(["checkout", "-q", "main"]);
+		const wt = join(dir, "wt-m");
+		git(["worktree", "add", "-q", wt, "ott/m"]);
+		return { store, dir, git, originPath, seed, verified, wt };
+	}
+
+	/** The merge loop over the fixture: the real isIntegrated (the classify reads
+	 * the shared tracking ref the way the server does), the real push against the
+	 * bare origin, and the other card's fetch in between — its stale write lands
+	 * after the push's own tracking write, exactly the incident's window. */
+	async function receiptMergeSetup(
+		fx: ReceiptFixture,
+		overrides: FixtureOps = {},
+	) {
+		const record = baseRecord();
+		const loop = holdFollowUps(
+			new Map([[fx.store.name, fakeProject(fx.store)]]),
+			fakeOps(record, {
+				holdFollowUps: true,
+				isIntegrated: realIsIntegrated,
+				isClean: async (p: string) => (p === fx.wt ? gitIsClean(p) : true),
+				serverMergePush: async (
+					...args: Parameters<typeof realServerMergePush>
+				) => {
+					const p = await realServerMergePush(...args);
+					if (p.status === "pushed")
+						// The fetch of another card: it read the remote before the push
+						// and writes the older value after it; the forced refspec
+						// accepts the step back.
+						fx.git(["update-ref", "refs/remotes/origin/main", fx.seed]);
+					return p;
+				},
+				fetchOriginBranch: realFetchOriginBranch,
+				targetSha: refTipOf,
+				targetContains: realTargetContains,
+				checkedOutBranch: realCheckedOutBranch,
+				pushRetryDelayMs: 0,
+				startRun: async (o: {
+					prompt: string;
+					onSession?: (sid: string) => void;
+				}) => {
+					record.runs.push(o as never);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "landed",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+				...overrides,
+			}),
+		);
+		await fx.store.setSettings({ originUrl: fx.originPath, maxParallel: 1 });
+		const task = await fx.store.createTask("merge please");
+		await fx.store.updateTask(task.id, {
+			stage: "merging",
+			worktree: fx.wt,
+			branch: "ott/m",
+		});
+		return { record, loop, task, ...fx };
+	}
+
+	test("a fetch that writes an older tracking ref after the push does not unland the card", async () => {
+		const { store, loop, task, git, verified, originPath, record } =
+			await receiptMergeSetup(await receiptFixture());
+		await loop.runTurn(store.name, task.id);
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("done");
+		expect(after.state).toBe("idle");
+		expect(after.needsReason).toBeNull();
+		// The landing is real: origin holds the card's head, and the settle read
+		// the stomp when its ancestor check first ran (the override proves the
+		// write: gitRun throws on a failed update-ref).
+		expect(await refTipOf(originPath, "main")).toBe(verified);
+		expect(git(["rev-parse", "main"])).toBe(verified);
+		const log = await logText(store, task.id);
+		expect(log).toContain("pushed origin/main from the server");
+		expect(log).toContain(
+			"a parallel fetch wrote an older tip into refs/remotes/origin/main",
+		);
+		// The second look fetched the pinned origin branch: the ref holds the
+		// pushed tip again, so the done-path readers (pushSha pin, release stamp)
+		// see the real landing, not the stale write.
+		expect(git(["rev-parse", "refs/remotes/origin/main"])).toBe(verified);
+		expect(after.pushSha).toBe(verified);
+		expect(after.mainBase).toBe(verified);
+		// The same close as any landed merge: the done worktree goes away.
+		expect(record.removeWorktree).toHaveLength(1);
+	});
+
+	test("a merge whose commit is not on origin parks after one fetch", async () => {
+		// The turn's own pre-run fetch aside, the second look fetches the pinned
+		// origin branch once and asks the same checks again: still nothing on
+		// origin proves the landing, so the park stands.
+		const record = baseRecord();
+		let runs = 0;
+		let lookFetches = 0;
+		const { store, loop } = await setupWith(record, {
+			holdFollowUps: true,
+			isIntegrated: async () => false,
+			fetchOriginBranch: async () => {
+				if (runs > 0) lookFetches += 1;
+				return null;
+			},
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				runs += 1;
+				return await integratedRun(record)(o);
+			},
+		});
+		await store.setSettings({ originUrl: "ssh://git.example.com/a/r.git" });
+		const task = await store.createTask("merge please");
+		await store.updateTask(task.id, {
+			stage: "merging",
+			worktree: "wt-m",
+			branch: "ott/m",
+		});
+		await loop.runTurn(store.name, task.id);
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe(
+			"Reported integrated, but HEAD is not on origin/main.",
+		);
+		expect(lookFetches).toBe(1);
+	});
+
+	test("a failed fetch keeps the first answer and parks", async () => {
+		const record = baseRecord();
+		let runs = 0;
+		let lookFetches = 0;
+		const { store, loop } = await setupWith(record, {
+			holdFollowUps: true,
+			isIntegrated: async () => false,
+			fetchOriginBranch: async () => {
+				// The pre-run fetch succeeds; only the second look's fetch fails.
+				if (runs > 0) {
+					lookFetches += 1;
+					return "fatal: could not read from remote repository";
+				}
+				return null;
+			},
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				runs += 1;
+				return await integratedRun(record)(o);
+			},
+		});
+		await store.setSettings({ originUrl: "ssh://git.example.com/a/r.git" });
+		const task = await store.createTask("merge please");
+		await store.updateTask(task.id, {
+			stage: "merging",
+			worktree: "wt-m",
+			branch: "ott/m",
+		});
+		await loop.runTurn(store.name, task.id);
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe(
+			"Reported integrated, but HEAD is not on origin/main.",
+		);
+		// One second-look fetch attempt, no retry after its failure.
+		expect(lookFetches).toBe(1);
+	});
+
+	test("a work turn starts no fetch", async () => {
+		const record = baseRecord();
+		const { store, loop } = await setupWith(record, {
+			holdFollowUps: true,
+			isIntegrated: async () => false,
+			fetchOriginBranch: async () => {
+				throw new Error("a work turn must not fetch origin");
+			},
+			startRun: integratedRun(record),
+		});
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe("Work turns do not merge; report ready.");
 	});
 });
 
