@@ -446,6 +446,9 @@ function fakeOps(record: Recorded, overrides: FixtureOps = {}): TurnOps {
 		maxTotalRuns: () => 10,
 		drained: () => false,
 		drainedRunner: () => false,
+		// The disk gates never hold unless a test sets the line (OTTR-754, OTTR-1676).
+		tmpFullLine: () => null,
+		dataFullLine: () => null,
 		// A neutral default role (no provider lends it) unless a test sets one: the real
 		// modelRoles reads this machine's config.yml, and a worker turn needs a model to run.
 		modelRoles: () => ({ default: "fake/default-model" }),
@@ -36937,6 +36940,86 @@ describe("/tmp free-space gates (OTTR-754)", () => {
 		expect(record.publishSoon).toBe(base + 2);
 		expect((await store.getTask(task.id))!.needsReason).toContain(
 			"The temp disk (/tmp) of local",
+		);
+	});
+});
+
+describe("data-volume hold (OTTR-1676)", () => {
+	const LINE =
+		"The data disk (/srv/data) is full (8 GiB free): new work turns wait";
+
+	test("a queued work card waits with the reason and a queued merge starts", async () => {
+		const { store, record, loop } = await setup({
+			isIntegrated: async () => true,
+			targetSha: async () => "sha-pushed",
+			dataFullLine: () => LINE,
+		});
+		const work = await store.createTask("queued work");
+		await loop.runTurn(store.name, work.id);
+		expect(record.runs).toHaveLength(0);
+		expect((await store.getTask(work.id))?.state).toBe("queued");
+		expect((await store.getTask(work.id))?.needsReason).toBe(LINE);
+
+		const merge = await store.createTask("merge please");
+		await store.updateTask(merge.id, {
+			stage: "merging",
+			worktree: "wt-m",
+			branch: "ott/m",
+		});
+		await loop.runTurn(store.name, merge.id);
+		// The merge went past the start gate into its own flow, while the work
+		// card keeps waiting with the hold line.
+		expect((await store.getTask(merge.id))?.state).not.toBe("queued");
+		expect((await store.getTask(work.id))?.needsReason).toBe(LINE);
+	});
+
+	test("the board check starts although the data disk holds", async () => {
+		const { store, record, loop } = await setup({
+			dataFullLine: () => LINE,
+		});
+		const check = await store.createTask(BOARD_CHECK_PROMPT);
+		await store.setBoardCheckId(check.id);
+		await loop.runTurn(store.name, check.id);
+		expect(record.runs).toHaveLength(1);
+	});
+
+	test("the hold lifts by itself: the run starts and the reason clears", async () => {
+		let held = true;
+		const { store, record, loop } = await setup({
+			dataFullLine: () => (held ? LINE : null),
+		});
+		const task = await store.createTask("queued work");
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs).toHaveLength(0);
+		expect((await store.getTask(task.id))?.needsReason).toBe(LINE);
+		// Space is back: the live read passes the gate, the run starts, and the
+		// claim clears the stale reason.
+		held = false;
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs).toHaveLength(1);
+		expect((await store.getTask(task.id))?.needsReason).toBeNull();
+	});
+
+	test("a full local /tmp holds a merge turn now that the wiring is proven", async () => {
+		const { store, record, loop } = await setup({
+			isIntegrated: async () => true,
+			targetSha: async () => "sha-pushed",
+			tmpFullLine: (r) =>
+				r === "local"
+					? "The temp disk (/tmp) of local is full (512 MiB free)"
+					: null,
+		});
+		const merge = await store.createTask("merge please");
+		await store.updateTask(merge.id, {
+			stage: "merging",
+			worktree: "wt-m",
+			branch: "ott/m",
+		});
+		await loop.runTurn(store.name, merge.id);
+		expect(record.runs).toHaveLength(0);
+		expect((await store.getTask(merge.id))?.state).toBe("queued");
+		expect((await store.getTask(merge.id))?.needsReason).toBe(
+			"The temp disk (/tmp) of local is full (512 MiB free)",
 		);
 	});
 });

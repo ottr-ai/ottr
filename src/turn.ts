@@ -1287,9 +1287,14 @@ export interface TurnOps {
 	/** OTTR-454: true while a per-runner hold covers this runner id (a worker hostname or "local"). */
 	drainedRunner(id: string): boolean;
 	/** OTTR-754: the /tmp free-space warning phrase for this runner (a worker hostname or
-	 *  "local"), null when space is fine or unknown. Absent in test fakes: the gate never
-	 *  blocks on it, matching an old board. */
-	tmpFullLine?: (runner: string) => string | null;
+	 *  "local"), null when space is fine or unknown. Required: the compiler proves every
+	 *  server wired it (the base server never passed it, so the hold stayed dead). */
+	tmpFullLine: (runner: string) => string | null;
+	/** OTTR-1676: the board data-volume hold line while the data disk sits below the hold
+	 *  bound (the smaller of 4 % and 10 GiB free), null when space is fine or unknown.
+	 *  The start gate refuses new work turns on it; merges, board checks and running
+	 *  turns go on. Required like tmpFullLine: the compiler proves the wiring. */
+	dataFullLine: () => string | null;
 	/** OTTR-754: the /tmp free-space line for this runner, always reported when the space
 	 *  is known (an apt disk failure must name the runner's free space even after the
 	 *  sweep recovered it); null when unknown. Absent in test fakes appends nothing. */
@@ -6724,6 +6729,11 @@ export function createTurnLoop(
 		preBoardCheck: boolean,
 		key: string,
 	): boolean {
+		// OTTR-1676: below the data-volume hold bound no new work turn starts, on any
+		// runner, a vm turn included (its copy-out lands on the same data volume).
+		// Merges and board checks go on; the live read lifts the hold by itself.
+		if (kind !== "merge" && !preBoardCheck && ops.dataFullLine() !== null)
+			return true;
 		if (vm) return vmStartGateHolds(key);
 		return poolStartGateHolds(kind, preRetro, preBoardCheck);
 	}
@@ -6799,9 +6809,9 @@ export function createTurnLoop(
 				? target.urls.every(
 						(u) =>
 							ops.drainedRunner(new URL(u).hostname) ||
-							ops.tmpFullLine?.(new URL(u).hostname) != null,
+							ops.tmpFullLine(new URL(u).hostname) != null,
 					)
-				: ops.drainedRunner("local") || ops.tmpFullLine?.("local") != null;
+				: ops.drainedRunner("local") || ops.tmpFullLine("local") != null;
 		return runnerDrained;
 	}
 
@@ -6817,6 +6827,12 @@ export function createTurnLoop(
 		preRetro: boolean,
 		preBoardCheck: boolean,
 	): string | null {
+		// OTTR-1676: the data hold names itself on every work card it holds, a vm turn
+		// included — the same bound startGatesHold refused the claim on, read live.
+		if (kind !== "merge" && !preBoardCheck) {
+			const disk = ops.dataFullLine();
+			if (disk !== null) return disk;
+		}
 		if (
 			microVmTurn({
 				microVm: settings.microVm === true,
@@ -6831,9 +6847,9 @@ export function createTurnLoop(
 		const toWorker =
 			kind !== "merge" && !preRetro && !preBoardCheck && target !== null;
 		const urls = toWorker && target !== null ? target.urls : null;
-		if (urls === null) return ops.tmpFullLine?.("local") ?? null;
+		if (urls === null) return ops.tmpFullLine("local");
 		const full = urls
-			.map((u) => ops.tmpFullLine?.(new URL(u).hostname) ?? null)
+			.map((u) => ops.tmpFullLine(new URL(u).hostname))
 			.filter((line) => line !== null);
 		return full.length === 0 ? null : full.join("; ");
 	}

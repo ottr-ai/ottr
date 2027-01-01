@@ -3326,6 +3326,9 @@ describe("resumeWaitPass (tracked resume waits)", () => {
 			maxTotalRuns: () => 10,
 			drained: () => false,
 			drainedRunner: () => false,
+			// The disk gates never hold in this fixture (OTTR-754, OTTR-1676).
+			tmpFullLine: () => null,
+			dataFullLine: () => null,
 			// OTTR-1665: the turn start's stale-lock clear, never wired to real git here.
 			clearStaleWorktreeLock: async () => null,
 			modelRoles: () => ({ default: "fake/default-model" }),

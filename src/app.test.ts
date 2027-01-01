@@ -28,6 +28,7 @@ import {
 	realpathSync,
 	renameSync,
 	rmSync,
+	statfsSync,
 	statSync,
 	symlinkSync,
 	utimesSync,
@@ -49,10 +50,18 @@ import {
 	type App,
 	applyInboxSweepRows,
 	behindMain,
+	boardDataDirOf,
 	boardWarnings,
 	type CompletionDigest,
 	completionInputOf,
 	completionSource,
+	DATA_HOLD_BYTES,
+	DATA_HOLD_RATIO,
+	DATA_WARN_BYTES,
+	DATA_WARN_RATIO,
+	dataFull,
+	dataLow,
+	dataVolumeWarnings,
 	dependabotHeadPrefix,
 	type Entry,
 	localTmpSpace,
@@ -188,7 +197,7 @@ import {
 	removeSshKeygenStub,
 } from "./test/sshKeygenStub.ts";
 import type { TmpDiskSpace } from "./tmpsweep.ts";
-import { formatBytes } from "./tmpsweep.ts";
+import { formatBytes, tmpDiskSpace } from "./tmpsweep.ts";
 import { parseTrending, TRENDING_PAGES } from "./trending.ts";
 import {
 	cancelKeptReason,
@@ -18218,6 +18227,9 @@ describe("the Split sequence on a release review (OTTR-1440)", () => {
 			maxTotalRuns: () => 10,
 			drained: () => false,
 			drainedRunner: () => false,
+			// The disk gates never hold in this fixture (OTTR-754, OTTR-1676).
+			tmpFullLine: () => null,
+			dataFullLine: () => null,
 			// OTTR-1665: the turn start's stale-lock clear, never wired to real git here.
 			clearStaleWorktreeLock: async () => null,
 			modelRoles: () => ({ default: "fake/default-model" }),
@@ -35733,6 +35745,78 @@ describe("worker /tmp full warnings (OTTR-754)", () => {
 		expect(localTmpSpace(undefined, probe)).toBe(full);
 		// A null probe under an absent seam warns nothing too.
 		expect(localTmpSpace(undefined, () => null)).toBeNull();
+	});
+
+	test("the data-volume limits and the recovery with an injected reader (OTTR-1676)", () => {
+		const GIB = 1024 ** 3;
+		const DIR = "/srv/ottr/data";
+		// On a 500 GiB volume the byte floors rule: warn below min(10 %, 25 GiB) = 25 GiB,
+		// hold below min(4 %, 10 GiB) = 10 GiB; a hold is also a warn.
+		const big = 500 * GIB;
+		expect(dataLow(25 * GIB, big)).toBe(false);
+		expect(dataLow(25 * GIB - 1, big)).toBe(true);
+		expect(dataFull(10 * GIB, big)).toBe(false);
+		expect(dataFull(10 * GIB - 1, big)).toBe(true);
+		expect(dataFull(5 * GIB, big)).toBe(true);
+		// On a 100 GiB volume the ratios rule: warn below 10 GiB, hold below 4 GiB.
+		const small = 100 * GIB;
+		expect(dataLow(10 * GIB, small)).toBe(false);
+		expect(dataLow(10 * GIB - 1, small)).toBe(true);
+		expect(dataFull(4 * GIB, small)).toBe(false);
+		expect(dataFull(4 * GIB - 1, small)).toBe(true);
+		// The injected reader's lines: ample warns nothing, the recovery returns to [].
+		expect(
+			dataVolumeWarnings({ freeBytes: 60 * GIB, totalBytes: big }, DIR),
+		).toEqual([]);
+		// formatBytes rounds to whole GiB, so one byte below the bound still reads 25.
+		expect(
+			dataVolumeWarnings({ freeBytes: 25 * GIB - 1, totalBytes: big }, DIR),
+		).toEqual([`The data disk (${DIR}) is low (25 GiB free)`]);
+		expect(
+			dataVolumeWarnings({ freeBytes: 10 * GIB - 1, totalBytes: big }, DIR),
+		).toEqual([
+			`The data disk (${DIR}) is full (10 GiB free): new work turns wait`,
+		]);
+		// Unknown space warns nothing, like the /tmp advisories.
+		expect(dataVolumeWarnings(null, DIR)).toEqual([]);
+		// The exported bounds stay the doc's numbers (docs/WORKERS.md).
+		expect([
+			DATA_WARN_RATIO,
+			DATA_WARN_BYTES,
+			DATA_HOLD_RATIO,
+			DATA_HOLD_BYTES,
+		]).toEqual([0.1, 25 * GIB, 0.04, 10 * GIB]);
+	});
+
+	test("the data probe reads the real statfs with bavail, not bfree", () => {
+		const s = statfsSync(tmpdir());
+		const space = tmpDiskSpace(tmpdir());
+		expect(space).not.toBeNull();
+		// Exact equality pins the reader to bavail: on ext4 bfree counts the
+		// root-only reserve, and the turns (project users) hit ENOSPC first.
+		expect(space!.freeBytes).toBe(s.bavail * s.frsize);
+		expect(space!.totalBytes).toBe(s.blocks * s.frsize);
+		expect(space!.freeBytes).toBeLessThanOrEqual(s.bfree * s.frsize);
+	});
+
+	test("boardDataDirOf names the volume the board writes on", () => {
+		const projects = new Map([
+			["p", { store: { serverDir: "/srv/ottr/data/ottr" } }],
+		]);
+		const saved = process.env.OTTR_SERVER_DATA_DIR;
+		try {
+			// The compose layout: the server's own data volume.
+			process.env.OTTR_SERVER_DATA_DIR = "/srv/ottr/data";
+			expect(boardDataDirOf(projects)).toBe(resolve("/srv/ottr/data"));
+			delete process.env.OTTR_SERVER_DATA_DIR;
+			// Native layout: the first open project's store server dir.
+			expect(boardDataDirOf(projects)).toBe("/srv/ottr/data/ottr");
+			// No open project: the checkout root.
+			expect(boardDataDirOf(new Map())).toBe(process.cwd());
+		} finally {
+			if (saved === undefined) delete process.env.OTTR_SERVER_DATA_DIR;
+			else process.env.OTTR_SERVER_DATA_DIR = saved;
+		}
 	});
 
 	test("a null local seam keeps the host probe out of the state warnings", async () => {

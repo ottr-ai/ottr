@@ -612,6 +612,9 @@ async function mountBoard(
 		extensionPath: resolve(import.meta.dir, "..", "extension", "tracker.ts"),
 		board,
 		maxTotalRuns: () => shared.maxTotalRuns,
+		// The disk gates never hold in this fixture (OTTR-754, OTTR-1676).
+		tmpFullLine: () => null,
+		dataFullLine: () => null,
 		// OTTR-1665: the turn start's stale-lock clear, never wired to real git here.
 		clearStaleWorktreeLock: async () => null,
 		reviewCheck: () => shared.reviewCheck,

@@ -986,6 +986,12 @@ const loop = createTurnLoop(projects, {
 	drained: () => shuttingDown || app.drained(),
 	stopping: () => shuttingDown,
 	drainedRunner: (id) => app.drainedRunner(id),
+	// OTTR-754: wired at last — the base server never passed this callback, so the
+	// shipped /tmp hold could not fire. A full local /tmp holds merges too: the
+	// merge runs on the server and its git writes need /tmp.
+	tmpFullLine: (runner) => app.tmpFullLine(runner),
+	// OTTR-1676: the data-volume hold line (src/app.ts dataFullLine).
+	dataFullLine: () => app.dataFullLine(),
 	runnerModelError: (model) => app.workerModelError(model),
 	publishSoon: () => app.publishSoon(),
 	notifyLog: (project, id) => app.notifyLog(project, id),

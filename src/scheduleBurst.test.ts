@@ -45,6 +45,8 @@ function burstOps(
 		loadMergeLfs: async () => {},
 		maxTotalRuns: () => 10,
 		drained: () => false,
+		// The data-volume gate never holds in this fixture (OTTR-1676).
+		dataFullLine: () => null,
 		// OTTR-1665: the turn start's stale-lock clear, never wired to real git here.
 		clearStaleWorktreeLock: async () => null,
 		...gate,
@@ -337,6 +339,7 @@ test("expectBounded finds a growing per-call cost and forgives single slow calls
 test("a drained runner: a burst of resumes costs each call bounded work", async () => {
 	const { times, claims } = await burst("drained", {
 		drainedRunner: (id) => id === "local",
+		tmpFullLine: () => null,
 	});
 	expectBounded(times);
 	// The held gate refuses every claim, so the dispatch tries none: 2+3+...+31 before.

@@ -794,6 +794,10 @@ interface AppDeps {
 	/** The local /tmp free-space probe (OTTR-754's local warning); defaults to the real
 	 * statfs probe of /tmp. Tests inject one, so warning assertions never read the host. */
 	tmpSpace?: () => TmpDiskSpace | null;
+	/** The board data-volume probe (OTTR-1676's warning and hold); defaults to the real
+	 * statfs probe of the board data dir. Tests inject one, so warning and hold
+	 * assertions never read the host. */
+	dataSpace?: () => TmpDiskSpace | null;
 	/** The memory backend's health probe (OTTR-763's warning); defaults to the real
 	 * checkMemoryHealth of the process env. Tests inject one, so exact warning
 	 * assertions never read the host's memory store. A null answer means no
@@ -1622,6 +1626,67 @@ export function tmpFullNotice(runner: string, freeBytes: number): string {
 /** The free-space line an apt disk-failure reason appends; same subject-first shape. */
 export function tmpSpaceNotice(runner: string, freeBytes: number): string {
 	return `The temp disk (/tmp) of ${runner} has ${formatBytes(freeBytes)} free`;
+}
+
+// OTTR-1676: the data-volume limits for the board's own data dir. A work turn writes the
+// store, the turn homes and the run caches on it, so below the warn bound the bell says
+// so, and below the hold bound the start gate refuses new work turns — merges, board
+// checks and running turns go on. Each bound is the smaller of the ratio and the byte
+// floor: a small volume warns on the ratio, a large one keeps a real floor.
+export const DATA_WARN_BYTES = 25 * 1024 ** 3;
+export const DATA_WARN_RATIO = 0.1;
+export const DATA_HOLD_BYTES = 10 * 1024 ** 3;
+export const DATA_HOLD_RATIO = 0.04;
+
+/** True when the data volume is below the warn bound: free under the smaller of
+ *  10 % and 25 GiB. */
+export function dataLow(freeBytes: number, totalBytes: number): boolean {
+	return freeBytes < Math.min(totalBytes * DATA_WARN_RATIO, DATA_WARN_BYTES);
+}
+
+/** True when the data volume is below the hold bound: free under the smaller of
+ *  4 % and 10 GiB. */
+export function dataFull(freeBytes: number, totalBytes: number): boolean {
+	return freeBytes < Math.min(totalBytes * DATA_HOLD_RATIO, DATA_HOLD_BYTES);
+}
+
+/** The bell's data-low advisory; the subject leads as words and the path rides in
+ *  brackets (OTTR-1097), like tmpFullNotice. */
+export function dataLowNotice(dir: string, freeBytes: number): string {
+	return `The data disk (${dir}) is low (${formatBytes(freeBytes)} free)`;
+}
+
+/** The start gate's hold line for a held card, and the bell's text under the hold
+ *  bound: the line says why the work waits. */
+export function dataFullNotice(dir: string, freeBytes: number): string {
+	return `The data disk (${dir}) is full (${formatBytes(freeBytes)} free): new work turns wait`;
+}
+
+/** One advisory line for the data volume: the hold text under the hold bound, the low
+ *  text under the warn bound alone, none for unknown or ample space. */
+export function dataVolumeWarnings(
+	space: TmpDiskSpace | null,
+	dir: string,
+): string[] {
+	if (space === null) return [];
+	if (dataFull(space.freeBytes, space.totalBytes))
+		return [dataFullNotice(dir, space.freeBytes)];
+	if (dataLow(space.freeBytes, space.totalBytes))
+		return [dataLowNotice(dir, space.freeBytes)];
+	return [];
+}
+
+/** The board's data dir: OTTR_SERVER_DATA_DIR's volume in the compose layout, else
+ *  the first open project's store server dir (its `.tasks`); the checkout root when
+ *  no project is open. One statfs on it answers for the volume the board's own
+ *  writes land on. */
+export function boardDataDirOf(
+	projects: ReadonlyMap<string, { store: { serverDir: string } }>,
+): string {
+	const configured = process.env.OTTR_SERVER_DATA_DIR;
+	if (configured) return resolve(configured);
+	const first = projects.values().next();
+	return first.done ? process.cwd() : first.value.store.serverDir;
 }
 
 /**
@@ -7842,6 +7907,14 @@ export async function createApp(deps: AppDeps) {
 				// never falls through to the real probe (OTTR-1295, OTTR-1306); only an
 				// absent seam reads the host statfs.
 				...workerTmpWarnings(workerSignInReports, localTmpSpace(deps.tmpSpace)),
+				// OTTR-1676: the data-volume line; recomputed per poll like the /tmp one,
+				// so it disappears when space returns. The seam rules: null warns nothing.
+				...dataVolumeWarnings(
+					localTmpSpace(deps.dataSpace, () =>
+						tmpDiskSpace(boardDataDirOf(deps.projects)),
+					),
+					boardDataDirOf(deps.projects),
+				),
 				// OTTR-763: the checkout guard's ambiguous-change notices; one per change,
 				// naming the commit and the running cards; bounded and expiring in the loop.
 				...(deps.checkoutNotices?.() ?? []),
@@ -20233,6 +20306,16 @@ export async function createApp(deps: AppDeps) {
 			if (space === null || !tmpFull(space.freeBytes, space.totalBytes))
 				return null;
 			return tmpFullNotice(runner, space.freeBytes);
+		},
+		// OTTR-1676: the data-volume hold line, or null while space is fine or unknown;
+		// the start gate refuses new work turns on it. One live statfs per call, no
+		// cache, no state: the hold lifts by itself once space is back.
+		dataFullLine: (): string | null => {
+			const dir = boardDataDirOf(deps.projects);
+			const space = localTmpSpace(deps.dataSpace, () => tmpDiskSpace(dir));
+			if (space === null || !dataFull(space.freeBytes, space.totalBytes))
+				return null;
+			return dataFullNotice(dir, space.freeBytes);
 		},
 		// OTTR-754: the free space itself, for an apt disk-failure reason; known space
 		// always reports, so a recovered sweep still explains the failure it caused.
