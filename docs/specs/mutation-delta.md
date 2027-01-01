@@ -52,7 +52,7 @@ The [mutation preflight](mutation-preflight.md) checks resources and the lock be
   ```
 
   The run uses the config's incremental cache (OTTR-1487; before it, every run had
-  `--force`). Stryker 10 reuses a cached verdict only under the proven rerun rules and the
+  `--force`). The shared run uses none. Stryker 10 reuses a cached verdict only under the proven rerun rules and the
   cache guard (docs/specs/mutation-cache.md, "Rerun rules" and "Cache guard"), and it keeps
   the cached mutants outside the `--mutate` ranges (`IncrementalDiffer`, "old mutants that
   didn't run this time around aren't forgotten"). So a release review measures only the
@@ -95,13 +95,15 @@ The [mutation preflight](mutation-preflight.md) checks resources and the lock be
 
   Operator check: a work turn runs no Stryker (AGENTS.md), so the tests prove the rules with
   a fake Stryker spawn. To check the real path, run `bun run test:mutation:delta <tag>` twice
-  on a review worktree: the second run logs Stryker's `Incremental report:` with reused
-  mutants and takes less time. Then, on a scratch branch, commit a change to a file under
+  on a review worktree: for each config that runs alone, the second run logs Stryker's
+  `Incremental report:` with reused mutants and takes less time. Then, on a scratch branch, commit a change to a file under
   `src/fixtures/` and run the gate again: it prints the removed line, and Stryker logs no
   `Incremental report:`, because no cache is left.
 
   `--mutate` is a single-valued CLI option with a comma `list` splitter (stryker-cli.js), so
-  repeated flags overwrite each other: the entries go into one comma-joined value. The JSON
+  repeated flags overwrite each other: the entries go into one comma-joined value. Linux
+  allows 131,072 characters for it, and the longest real range (v0.5.0 to v0.6.0) needs
+  40,312 in the shared run. The JSON
   report path has no CLI form (commander registers no `--jsonReporter` flags), so the script
   writes a wrapper config next to the real one, runs it, and removes it afterwards:
 
