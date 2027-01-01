@@ -103,6 +103,7 @@ import {
 	runReleaseCommand as realRunReleaseCommand,
 } from "./release.ts";
 import {
+	createRunSink,
 	hitUsageLimit,
 	MODEL_RESTORE,
 	OOM_KILL,
@@ -188,7 +189,14 @@ import type {
 import { doneReadKey } from "./types.ts";
 import { resetVmState, vmState } from "./vmState.ts";
 import { VmTokens } from "./vmTokens.ts";
-import type { DetachedRun, WorkerTarget } from "./workers.ts";
+import {
+	type DetachedRun,
+	detachedRuns,
+	killDetached,
+	runWorker,
+	serveWorker,
+	type WorkerTarget,
+} from "./workers.ts";
 import {
 	isClean as gitIsClean,
 	PUSH_LANDED_BEFORE_ATTEMPT,
@@ -35130,6 +35138,108 @@ describe("detached re-bind after the restart", () => {
 			restartResumePrompt({ sha: "abc123def", clean: true }),
 		);
 	});
+
+	test("an ended run of an earlier turn hides neither the running one nor the newest end", async () => {
+		const LIMIT_STOP = { exitCode: null, stderrTail: "", limitStop: "full" };
+		const old = { cwd: WT, pid: null, running: false, startedAt: 1 };
+		const stale = { ...old, id: "stale", result: LIMIT_STOP };
+		const live = { ...old, id: "live", running: true, startedAt: 2 };
+		const ended = { ...old, id: "ended", startedAt: 2 };
+		for (const [a, b, state] of [
+			[[stale, live], [], "running"],
+			[[stale], [live], "running"],
+			[[stale], [ended], "queued"],
+			[[ended, stale], [], "queued"],
+		] as const) {
+			const runs: Record<string, readonly DetachedRun[]> = {
+				"http://worker-a:8787": a,
+				"http://worker-b:8787": b,
+			};
+			const { store, loop } = await setup({
+				maxTotalRuns: () => 0,
+				workerTarget: { urls: Object.keys(runs), token: "tok" },
+				detachedRuns: async (url: string) => [...(runs[url] ?? [])],
+			});
+			const task = await seededWorkerRow(store);
+			await loop.recoverRestarted();
+			expect((await store.getTask(task.id))!.state).toBe(state);
+			if (state === "running")
+				expect(readFileSync(await store.logPath(task.id), "utf8")).toContain(
+					"re-bound detached run live on",
+				);
+		}
+	});
+
+	// The real routes on both sides: the old board's client, /detach, the end of the old
+	// board, and the boot recovery of the new one.
+	test("a real worker run stays the only agent of its card after a restart", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "ottr-rebind-"));
+		const omp = join(cwd, "omp.js");
+		writeFileSync(
+			omp,
+			`process.stdout.write('{"type":"tick"}\\n');
+setTimeout(() => process.exit(0), Number(process.argv[2]));`,
+		);
+		const worker = serveWorker({
+			port: 0,
+			token: "tok",
+			ompPath: process.execPath,
+		});
+		const url = `http://127.0.0.1:${worker.port}`;
+		const target = { urls: [url], token: "tok" };
+		const listed = (id: string) =>
+			detachedRuns(url, "tok").then((runs) => runs.find((r) => r.id === id));
+		const until = async (cond: () => Promise<boolean> | boolean) => {
+			while (!(await cond())) await Bun.sleep(20);
+		};
+		/** Starts a run through the board's client and detaches it after its first line. */
+		const detachedRun = async (id: string, lifeMs: number) => {
+			const lines: string[] = [];
+			const base = createRunSink({
+				logPath: join(cwd, `${id}.log`),
+				dataRoot: cwd,
+			});
+			const handle = runWorker(
+				{ id, argv: [omp, String(lifeMs)], cwd, stdin: "", env: {} },
+				target,
+				{ ...base, line: (l) => void lines.push(l) },
+			);
+			await until(() => lines.length > 0);
+			await fetch(`${url}/detach`, {
+				method: "POST",
+				headers: { "x-otwr-token": "tok" },
+			});
+			return handle;
+		};
+		try {
+			// An earlier turn of the card left an ended entry behind.
+			await (await detachedRun("earlier", 100)).done;
+			expect((await listed("earlier"))?.running).toBe(false);
+			const old = await detachedRun("current", 60_000);
+			old.kill(); // like the end of the old board: only its connection drops
+			await old.done;
+			const { store, record, loop } = await setup({
+				maxTotalRuns: () => 1,
+				workerTarget: target,
+				detachedRuns,
+			});
+			const task = await seededWorkerRow(store);
+			await store.updateTask(task.id, { worktree: cwd });
+			await loop.recoverRestarted();
+			await loop.schedule();
+			await flushPromises();
+			expect((await store.getTask(task.id))!.state).toBe("running");
+			expect((await store.listTurns(task.id)).map((t) => t.endedAt)).toEqual([
+				null,
+			]);
+			expect(record.runs).toHaveLength(0);
+			expect((await listed("current"))?.running).toBe(true);
+		} finally {
+			await killDetached(url, "tok", "current").catch(() => {});
+			await worker.stop(true);
+			rmSync(cwd, { recursive: true, force: true, maxRetries: 5 });
+		}
+	}, 30_000);
 
 	test("an unmatched row keeps the lost settle", async () => {
 		const { store, loop } = await rebindSetup(() => [

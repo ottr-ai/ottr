@@ -3206,8 +3206,10 @@ describe("detach protocol", () => {
 		id: string,
 		argv: string[],
 		cwd: string = dir,
+		signal?: AbortSignal,
 	): Promise<Response> {
 		return await fetch(`${url}/run`, {
+			signal,
 			method: "POST",
 			headers: {
 				"content-type": "application/json",
@@ -3238,7 +3240,7 @@ describe("detach protocol", () => {
 		return (await res.json()) as Entry[];
 	}
 
-	test("POST /detach closes the stream, keeps the child, and captures the result", async () => {
+	test("POST /detach keeps the child and its stream, and the end reaches both servers", async () => {
 		const url = start({ ompPath: process.execPath, runCgroups: cgroupsOn() });
 		const res = await run(url, "tok", "d1", [lingerPath]);
 		expect(res.status).toBe(200);
@@ -3252,8 +3254,6 @@ describe("detach protocol", () => {
 		});
 		expect(detach.status).toBe(200);
 		expect(await detach.json()).toEqual({ detached: 1 });
-		// The /run stream closed, with no sentinel on a released stream.
-		expect((await reader.read()).done).toBe(true);
 		// Listed while running, never killed, then finished with the child's own
 		// exit code and stderr tail.
 		let entry: Entry | undefined;
@@ -3266,11 +3266,14 @@ describe("detach protocol", () => {
 		expect(typeof entry?.pid).toBe("number");
 		expect(entry?.killed).toBeUndefined();
 		expect(entry?.result).toBeUndefined();
-		await pollUntil(
-			async () => (await detachedList(url))[0]?.running === false,
-			"child exit",
-		);
+		// The old server still reads the stream: it ends with the run and its sentinel.
+		let rest = "";
+		for (let r = await reader.read(); !r.done; r = await reader.read())
+			rest += new TextDecoder().decode(r.value);
+		expect(JSON.parse(rest)[WORKER_DONE]).toMatchObject({ exitCode: 7 });
+		// The next server finds the same end in the list.
 		entry = (await detachedList(url))[0];
+		expect(entry?.running).toBe(false);
 		expect(entry?.result).toEqual({ exitCode: 7, stderrTail: "detach tail\n" });
 		// An empty active set answers zero.
 		const again = await fetch(`${url}/detach`, {
@@ -3280,13 +3283,41 @@ describe("detach protocol", () => {
 		expect(await again.json()).toEqual({ detached: 0 });
 	}, 30_000);
 
+	test("the board's own client takes no detached run for a lost worker", async () => {
+		const url = start({ ompPath: process.execPath });
+		const sink = fakeSink();
+		const handle = runWorker(
+			{ id: "d9", argv: [lingerPath], cwd: dir, stdin: "", env: {} },
+			{ urls: [url], token: "tok" },
+			sink,
+		);
+		await pollUntil(
+			() => sink.lines.some((l) => l.includes('"tick"')),
+			"first line",
+		);
+		const detach = await fetch(`${url}/detach`, {
+			method: "POST",
+			headers: { "x-otwr-token": "tok" },
+		});
+		expect(await detach.json()).toEqual({ detached: 1 });
+		const result = await handle.done;
+		expect(result.workerLost).toBeUndefined();
+		expect(result.exitCode).toBe(7);
+	}, 30_000);
+
 	test("POST /detach/kill kills the child and marks the entry; unknown id is 404", async () => {
 		const url = start({ ompPath: process.execPath });
 		const beatPath = join(dir, "d2-beat");
-		const res = await run(url, "tok", "d2", [sleepPath, beatPath]);
+		const client = new AbortController();
+		const res = await run(
+			url,
+			"tok",
+			"d2",
+			[sleepPath, beatPath],
+			dir,
+			client.signal,
+		);
 		expect(res.status).toBe(200);
-		// No cancel before detach: a client abort would kill the child. The detach
-		// below closes the stream; drain it afterwards.
 		expect(
 			await (
 				await fetch(`${url}/detach`, {
@@ -3295,12 +3326,8 @@ describe("detach protocol", () => {
 				})
 			).json(),
 		).toEqual({ detached: 1 });
-		// The released stream carries what the child streamed live before the
-		// detach — its tick line — and nothing from the close: no partial tail and
-		// no sentinel, which /detached holds instead of the drained stream.
-		const drained = await res.text();
-		expect(drained.startsWith('{"type":"tick"}\n')).toBe(true);
-		expect(drained.includes(WORKER_DONE)).toBe(false);
+		// The old server ends: its connection drops, and the child lives on.
+		client.abort();
 		let entry: Entry | undefined;
 		await pollUntil(async () => {
 			entry = (await detachedList(url))[0];
@@ -3388,12 +3415,6 @@ describe("detach protocol", () => {
 					})
 				).json(),
 			).toEqual({ detached: 1 });
-			// The detach closed the silent stream: the head resolves now, status 200,
-			// and the drain carries nothing — the child never wrote stdout and the
-			// close added no sentinel.
-			const res = await resP;
-			expect(res.status).toBe(200);
-			expect((await res.text()).length).toBe(0);
 			// The keep-set must cover a detached run: only the fake neighbor is
 			// listed and signaled, and the exact kill log holds no real pid.
 			const sweep = await fetch(`${url}/sweep`, {
@@ -3424,6 +3445,8 @@ describe("detach protocol", () => {
 				body: JSON.stringify({ id: "d3" }),
 			});
 			await awaitBeatStall(beatPath, "kill landing");
+			// The silent child's stream ends with its run.
+			expect((await resP).status).toBe(200);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
@@ -3452,11 +3475,11 @@ describe("detach protocol", () => {
 			method: "POST",
 			headers: { "x-otwr-token": "tok" },
 		});
-		await res.text();
 		await pollUntil(
 			async () => (await detachedList(url)).length === 1,
 			"entry",
 		);
+		await res.text();
 		// Fake-timer-free: the ttl is a real worker feature against its own clock; the
 		// second poll names the expiry, not a guessed wait.
 		await pollUntil(
@@ -3478,7 +3501,6 @@ describe("detach protocol", () => {
 				})
 			).json(),
 		).toEqual({ detached: 1 });
-		await res.text();
 		await pollUntil(
 			async () => (await detachedList(url)).length === 1,
 			"entry",
@@ -3503,6 +3525,7 @@ describe("detach protocol", () => {
 		// The killed flag is set synchronously with the fire-and-forget killTree;
 		// the beat stalling proves the child received it.
 		await awaitBeatStall(beatPath, "kill landing");
+		await res.text();
 		// Finished and past the ttl: the next sweep reaps the entry and
 		// remembers the id for the ttl.
 		await pollUntil(async () => (await detachedList(url)).length === 0, "reap");
@@ -3537,7 +3560,6 @@ describe("detach protocol", () => {
 			method: "POST",
 			headers: { "x-otwr-token": "sekrit" },
 		});
-		await res.text();
 		let listed: Entry[] = [];
 		await pollUntil(async () => {
 			listed = await detachedList(url, "sekrit");
@@ -3548,6 +3570,7 @@ describe("detach protocol", () => {
 			async () => (await detachedList(url, "sekrit"))[0]?.killed === true,
 			"kill landing",
 		);
+		await res.text();
 		// Unknown id: the worker answers 404, which surfaces as WorkerConnectError.
 		await expect(killDetached(url, "sekrit", "nope")).rejects.toBeInstanceOf(
 			WorkerConnectError,
@@ -3745,9 +3768,9 @@ setTimeout(() => process.exit(0), 60000);`,
 		try {
 			const reader = await gateRun(url, "lease-d1", layer, release, readers);
 			expect(leasedIds(home)).toEqual([id]);
-			// The board stream settles: the detach closes it with the child still live.
+			// The board ends after the detach: its stream drops with the child still live.
 			await detachAll(url, 1);
-			expect((await reader.read()).done).toBe(true);
+			await reader.cancel();
 			expect(leasedIds(home)).toEqual([id]);
 			// Boot reconciliation with no open turn layers keeps the live worker holder.
 			rebuildLayerUse(home, []);
@@ -3797,8 +3820,8 @@ setTimeout(() => process.exit(0), 60000);`,
 			expect(leasedIds(home)).toEqual([id]);
 			// Worker B loses both streams; worker A stays attached.
 			await detachAll(urlB, 2);
-			expect((await readerB.read()).done).toBe(true);
-			expect((await readerC.read()).done).toBe(true);
+			await readerB.cancel();
+			await readerC.cancel();
 			expect(leasedIds(home)).toEqual([id]);
 			// B's first child closes: A and C still hold the layer, through a rebuild too.
 			writeFileSync(relB, "");

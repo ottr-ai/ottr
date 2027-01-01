@@ -3089,7 +3089,8 @@ export function createTurnLoop(
 	/** Asks every configured worker (and the microVM runner, whose VM turns detach the same way)
 	 * for its detached runs and returns the one whose cwd matches the card's worktree, or null:
 	 * no ops wiring, no worktree, no match anywhere, or a runner that cannot be reached (a probe
-	 * failure is swallowed per runner). */
+	 * failure is swallowed per runner). A runner lists an ended run for a day, so the running
+	 * one wins: behind a run of an earlier turn, a second agent would start (OTTR-1705). */
 	async function matchDetached(
 		worktree: string | null,
 	): Promise<{ run: DetachedRun; url: string } | null> {
@@ -3101,16 +3102,21 @@ export function createTurnLoop(
 		];
 		if (!ops.detachedRuns || urls.length === 0 || worktree === null)
 			return null;
+		let ended: { run: DetachedRun; url: string } | null = null;
 		for (const url of urls) {
 			// ponytail: token is string|undefined so ?? equals ||, and the catch's []
 			// contents carry no cwd — neither mutant can change which run matches.
 			const runs = await ops
 				.detachedRuns(url, runnerToken(url) ?? "")
 				.catch(() => []);
-			const run = runs.find((r) => r.cwd === worktree);
-			if (run) return { run, url };
+			for (const run of runs) {
+				if (run.cwd !== worktree) continue;
+				if (run.running) return { run, url };
+				if (ended === null || run.startedAt > ended.run.startedAt)
+					ended = { run, url };
+			}
 		}
-		return null;
+		return ended;
 	}
 
 	/** Settles a re-bound row whose detached run finished (at recovery or on a later sweep): the

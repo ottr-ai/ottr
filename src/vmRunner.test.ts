@@ -1355,10 +1355,6 @@ describe("vm-runner detach", () => {
 		const d = await post(r.url, "/detach", {});
 		const detachAnswer: { detached: number } = await d.json();
 		expect(detachAnswer.detached).toBe(1);
-		// The stream ends for the gone board; the VM keeps running.
-		while (!(await reader.read()).done) {
-			// drain
-		}
 		let entry = (await detachedList(r.url))[0];
 		expect(entry?.id).toBe(req.id);
 		expect(entry?.cwd).toBe(req.cwd);
@@ -1367,6 +1363,11 @@ describe("vm-runner detach", () => {
 		expect(entry?.result).toBeUndefined();
 		expect(r.recs[0]!.killed).toBe(false);
 		held.release();
+		// The old board still reads the stream: it ends with the run and its sentinel.
+		let rest = "";
+		for (let c = await reader.read(); !c.done; c = await reader.read())
+			rest += new TextDecoder().decode(c.value);
+		expect(rest).toContain(WORKER_DONE);
 		await until(
 			async () => (await detachedList(r.url))[0]?.running === false,
 			"detached run end",
@@ -1388,9 +1389,6 @@ describe("vm-runner detach", () => {
 		const reader = res.body!.getReader();
 		await reader.read();
 		await post(r.url, "/detach", {});
-		while (!(await reader.read()).done) {
-			// drain
-		}
 		expect((await post(r.url, "/detach/kill", { id: "nope" })).status).toBe(
 			404,
 		);
@@ -1402,6 +1400,9 @@ describe("vm-runner detach", () => {
 			() => r.execs.some((a) => a.join(" ") === "ip link del ovm0"),
 			"teardown",
 		);
+		while (!(await reader.read()).done) {
+			// the stream ends with the run
+		}
 		const entry = (await detachedList(r.url))[0];
 		expect(entry?.killed).toBe(true);
 		expect(entry?.running).toBe(false);
@@ -1422,9 +1423,6 @@ describe("vm-runner detach", () => {
 		const reader = res.body!.getReader();
 		await reader.read();
 		await post(r.url, "/detach", {});
-		while (!(await reader.read()).done) {
-			// drain
-		}
 		// Past the ttl the VM still runs: the sweep must keep the entry killable.
 		// The injected clock ages the entry deterministically.
 		clock.t += 31;

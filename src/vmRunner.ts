@@ -2026,7 +2026,7 @@ export function serveVmRunner(opts: VmRunnerOptions): Bun.Server<never> {
 			}
 		};
 
-		// No client listens any more: the result waits in /detached.
+		// The result waits in /detached for the next board's boot recovery.
 		const settleDetached = (done: GuestDone | null): void => {
 			if (done && !entry.killed)
 				entry.result = {
@@ -2059,10 +2059,7 @@ export function serveVmRunner(opts: VmRunnerOptions): Bun.Server<never> {
 			// Every finish path unregisters: a run that errored before its boot too.
 			liveVms.delete(entry.id);
 			entry.running = false;
-			if (entry.detached) {
-				settleDetached(done);
-				return;
-			}
+			if (entry.detached) settleDetached(done);
 			if (done && !stopper.signal.aborted) pushDone(push, done);
 			entry.closeStream();
 		};
@@ -2418,13 +2415,12 @@ export function serveVmRunner(opts: VmRunnerOptions): Bun.Server<never> {
 		}
 	}
 
-	/** Releases every active run's stream: the board restart drops them, but keeps the VMs. */
+	/** Lets every active VM outlive its /run stream. The streams stay open until the board
+	 * ends: a closed one reads as a dead worker (workers.ts /detach). */
 	const detachAll = (): Response => {
-		// The board restart drops every /run stream: release them all, keep the VMs.
 		let n = 0;
 		for (const [id, e] of active) {
 			e.detached = true;
-			e.closeStream();
 			detached.set(id, e);
 			active.delete(id);
 			n++;

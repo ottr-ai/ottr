@@ -333,8 +333,10 @@ omp. Two parts do the work:
      these are per-runner holds.
    - Every busy worker detaches its running turn: the script runs, inside that
      worker's own container, a `bun -e` snippet that calls its token-gated
-     `POST /detach`. The worker then releases the `/run` stream and keeps its
-     `omp` child running. An idle worker skips the detach call.
+     `POST /detach`. The worker then keeps its `omp` child running when the
+     `/run` stream drops. The stream stays open until the old server ends, so
+     that server never takes the turn for lost. An idle worker skips the
+     detach call.
    - A busy worker that cannot detach (an old worker image that has not rolled
      yet answers 404) blocks the restart: the script releases every hold, logs
      that the server step waits for a later run, and exits 0. No turn is
@@ -343,7 +345,8 @@ omp. Two parts do the work:
      when its image changed, or restarts it (`restart server`) when only the
      seed moved. The server's death drops only the detached streams; the
      workers' `omp` children keep running, and the new server's boot recovery
-     re-binds them to their open turns, so no turn is lost and nothing is
+     re-binds them to their open turns (a running run wins over an ended one of
+     the same worktree), so no turn is lost and nothing is
      requeued for the restart. The recreate or restart clears every in-memory
      hold, so no undrain is needed. When the server's image is unchanged and no
      seed waits, no server step runs.

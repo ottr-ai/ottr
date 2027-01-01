@@ -243,10 +243,8 @@ const workerAgentDb = (): string =>
  * the child when the stream drops, and gains `result` or `killed` when the child ends.
  */
 interface ActiveRun extends DetachedRun {
-	/** Set by /detach: the stream is gone, and nothing on the dead request kills the child. */
+	/** Set by /detach: nothing on the request kills the child any more. */
 	detached: boolean;
-	/** Ends the client stream without touching the child; the push helper guards closed. */
-	closeStream(): void;
 	/** The run's per-card scratch dir (OTTR-1295): the sweeps refresh this run's
 	 * liveness marker at it, so a sibling worker sharing the turn-homes volume
 	 * keeps the dir. */
@@ -581,13 +579,13 @@ export function serveWorker(opts: {
 		if (!tokenOk(request)) return new Response("unauthorized", { status: 401 });
 		const url = new URL(request.url);
 		if (request.method === "POST" && url.pathname === "/detach") {
-			// The restart drops every /run stream: release them all, keep the children.
-			// The abort and cancel handlers no longer kill; the close handler records
-			// the result into the detached entry instead of a gone stream.
+			// The server restarts next: its end drops the /run streams, and the abort and
+			// cancel handlers no longer kill. The streams stay open until then. A closed one
+			// reads as a dead worker: the old server queues the card again, and the new one
+			// starts a second agent in the folder of the first (OTTR-1705).
 			let n = 0;
 			for (const [id, e] of active) {
 				e.detached = true;
-				e.closeStream();
 				detached.set(id, e);
 				active.delete(id);
 				n++;
@@ -598,15 +596,9 @@ export function serveWorker(opts: {
 			pruneDetached();
 			return Response.json(
 				[...detached.values()].map(
-					// The internal detach flag, the stream closure, the run's scratch path
-					// (OTTR-1295, daemon-internal), and its run cgroup stay off the wire.
-					({
-						closeStream: _c,
-						detached: _d,
-						scratch: _s,
-						cgroup: _g,
-						...entry
-					}) => entry,
+					// The internal detach flag, the run's scratch path (OTTR-1295,
+					// daemon-internal), and its run cgroup stay off the wire.
+					({ detached: _d, scratch: _s, cgroup: _g, ...entry }) => entry,
 				),
 			);
 		}
@@ -1084,7 +1076,6 @@ export function serveWorker(opts: {
 			detached: false,
 			scratch,
 			cgroup,
-			closeStream: (): void => {},
 		};
 		active.set(entry.id, entry);
 		const forgetEntry = (): void => {
@@ -1701,8 +1692,8 @@ function runEndBlocker(run: EndedRun): string | null {
 	return null;
 }
 
-/** The run's end: forget the child, audit the shared home's drift, then either park the
- * result on the detached entry or flush the stdout tail and the done sentinel. */
+/** The run's end: forget the child, audit the shared home's drift, park the result on a
+ * detached entry, and flush the stdout tail and the done sentinel to a live client. */
 function finishRun(
 	args: RunStreamArgs,
 	code: number | null,
@@ -1737,8 +1728,8 @@ function finishRun(
 			oomField = { oomKilled: true, memoryLimitBytes: after.limitBytes };
 	}
 	if (entry.detached) {
-		// No client listens any more: the result waits in /detached for boot
-		// recovery instead of a sentinel on a gone stream.
+		// The result waits in /detached for the next server's boot recovery. The old
+		// server can still live: it gets the normal end below.
 		entry.running = false;
 		entry.result = {
 			exitCode: code ?? null,
@@ -1748,7 +1739,6 @@ function finishRun(
 			...limitField,
 			...notesField,
 		};
-		return;
 	}
 	if (state.partial.length > 0) push(`${state.partial}\n`);
 	push(
@@ -1758,22 +1748,12 @@ function finishRun(
 }
 
 /** The run's response stream: install notes, omp stdout lines, the stryker progress watch,
- * and the done sentinel — while the entry stays attached to a client. */
+ * and the done sentinel, as long as a client reads it. */
 function openRunStream(args: RunStreamArgs): ReadableStream<Uint8Array> {
-	const { entry, state } = args;
+	const { state } = args;
 	const enc = new TextEncoder();
 	return new ReadableStream({
 		start(controller) {
-			entry.closeStream = (): void => {
-				if (state.closed) return;
-				state.closed = true;
-				state.stopWatch();
-				try {
-					controller.close();
-				} catch {
-					// already gone
-				}
-			};
 			// Lines omp wrote before the kill still drain from the pipe after the client
 			// left; a push into the gone stream throws from an event handler, which crashes
 			// this daemon (no crash trap) and every turn it runs.
