@@ -121,6 +121,7 @@ import { mirrorFolderName } from "./ompStatsMirror.ts";
 import { OMP_PACKAGE_URL } from "./ompWatch.ts";
 import { summarizeCmd } from "./orphans.ts";
 import { PRODUCTION_CHECK_HINT } from "./productionCheck.ts";
+import * as projectHealthModule from "./projectHealth.ts";
 import {
 	gateCompareText,
 	gateFingerprint,
@@ -213,6 +214,7 @@ import type {
 	GateSlotFrame,
 	HostedCreditsView,
 	HostFault,
+	ProjectHealth,
 	QuotaLimit,
 	QuotaState,
 	RunResult,
@@ -20437,6 +20439,75 @@ describe("dependsOn edit and back to todo (OTTR-1318)", () => {
 			expect((await s.store.getTask(loser))?.dependsOn).toEqual([]);
 		} finally {
 			s.cleanup();
+		}
+	});
+
+	test("a dependsOn edit changes the project's health in the next frame, and a frame without a change computes nothing", async () => {
+		const s = await setup("p-health", "H");
+		const f = await setup("p-health-foreign", "F");
+		const compute = spyOn(projectHealthModule, "projectHealth");
+		try {
+			const m = await mount({
+				projects: new Map([...s.projects, ...f.projects]),
+			});
+			const health = async (): Promise<ProjectHealth | null | undefined> => {
+				const res = await m.call("/api/state");
+				const state = (await res.json()) as StateResponse;
+				return state.projects.find((p) => p.name === s.entry.name)?.health;
+			};
+			const a = await s.store.createTask("card a");
+			const b = await s.store.createTask("card b");
+			const backlog = await s.store.createTask("card c");
+			await s.store.updateTask(backlog.id, { stage: "backlog" });
+			const foreign = await f.store.createTask("foreign card");
+			await s.store.setSettings({ maxParallel: 2 });
+			expect(await health()).toBeNull();
+
+			const edit = await m.call(dependsOnRoute(s.entry.name, b.id), {
+				dependsOn: [a.id],
+			});
+			expect(edit.status).toBe(200);
+			compute.mockClear();
+			expect(await health()).toEqual({
+				chain: [a.id, b.id],
+				canStart: [a.id],
+				atOnce: 2,
+				// Two rounds of the default 6 hours; without the wait, one.
+				days: 0.5,
+				costly: { card: b.id, on: a.id, days: 0.25 },
+				withoutReason: 1,
+			});
+			expect(compute).toHaveBeenCalledTimes(1);
+			await s.store.updateTask(a.id, { starred: true });
+			expect((await health())?.chain).toEqual([a.id, b.id]);
+			expect(compute).toHaveBeenCalledTimes(1);
+
+			// A card of another project and a backlog card hold their followers too.
+			await s.store.updateTask(a.id, { dependsOn: [foreign.id] });
+			expect((await health())?.chain).toEqual([foreign.id, a.id, b.id]);
+			await s.store.updateTask(a.id, { dependsOn: [backlog.id] });
+			expect((await health())?.chain).toEqual([backlog.id, a.id, b.id]);
+			// The board's total limit (3) is smaller than this one.
+			await s.store.setSettings({ maxParallel: 7 });
+			expect((await health())?.atOnce).toBe(3);
+			// Five done cards of 12 hours each replace the default card time.
+			for (let i = 0; i < 5; i++) {
+				const t = await s.store.createTask(`done ${i}`);
+				const turn = await s.store.startTurn(t.id, "work", "p", null);
+				await s.store.finishTurn(turn.id, { endedAt: turn.startedAt });
+				await s.store.updateTask(t.id, { stage: "done", state: "idle" });
+			}
+			await (s.store as unknown as { db: Database }).db.run(
+				"UPDATE turns SET started_at = started_at - 43200000",
+			);
+			expect((await health())?.days).toBeCloseTo(1.5, 3);
+			// A done dependency is no open dependency.
+			await s.store.updateTask(a.id, { stage: "done", state: "idle" });
+			expect(await health()).toBeNull();
+		} finally {
+			compute.mockRestore();
+			s.cleanup();
+			f.cleanup();
 		}
 	});
 

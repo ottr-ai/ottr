@@ -3088,6 +3088,61 @@ a[data-card-link] {
 .project-meta a:hover {
 	text-decoration: underline;
 }
+/* The health line: a button that reads like the meta items above it. */
+.health-line {
+	anchor-name: --project-health;
+	gap: 5px;
+	max-width: 100%;
+	min-height: 24px;
+	padding: 0;
+	font-size: 12.5px;
+	text-align: start;
+	color: var(--dim);
+	background: none;
+	border: 0;
+}
+.health-line:hover {
+	color: var(--text);
+	background: none;
+	text-decoration: underline;
+}
+/* The position area ends at the viewport edge, so 100% is the free height beside the line. */
+@supports (position-area: bottom) {
+	.popover.health-pop {
+		position-anchor: --project-health;
+		position-area: bottom span-right;
+		position-try: most-height flip-block;
+		inset: auto;
+		margin-block: 6px 0;
+		max-height: calc(100% - 18px);
+	}
+	@media (max-width: 720px) {
+		.popover.health-pop {
+			position-area: bottom span-all;
+			justify-self: center;
+			width: calc(100vw - 24px);
+		}
+	}
+}
+.health-pop :is(ol, ul, .health-wait) {
+	margin: 6px 0 0;
+	font-size: 13px;
+	line-height: 24px;
+}
+.health-pop :is(ol, ul) {
+	padding-inline-start: 32px; /* room for a two-digit number */
+}
+.health-wait > span {
+	white-space: nowrap;
+}
+.health-pop a {
+	display: inline-block;
+	max-width: 100%;
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+	vertical-align: top;
+}
 /* Architecture-review-due badge: a nudge, not an error — grey like the live badge. */
 .project-meta .arch-due {
 	color: var(--dim);
@@ -9889,6 +9944,7 @@ button.log-mode[aria-pressed="true"] {
 	.meters,
 	.help-badge,
 	.notif-line button.icon,
+	.health-line,
 	.project-meta a {
 		min-height: 44px;
 		min-width: 44px;

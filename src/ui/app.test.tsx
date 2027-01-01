@@ -91,7 +91,11 @@ const boardProject = (doneTotal: number): ProjectView =>
 	}) as unknown as ProjectView;
 
 /** Mounts a ProjectBoard with the props every board test passes unchanged. */
-const mountProjectBoard = async (project: ProjectView, tasks: TaskCard[]) =>
+const mountProjectBoard = async (
+	project: ProjectView,
+	tasks: TaskCard[],
+	over: Partial<Parameters<typeof ProjectBoard>[0]> = {},
+) =>
 	await mount(
 		<ProjectBoard
 			project={project}
@@ -108,6 +112,7 @@ const mountProjectBoard = async (project: ProjectView, tasks: TaskCard[]) =>
 			}}
 			onNotice={() => {}}
 			draining={false}
+			{...over}
 		/>,
 	);
 
@@ -11047,6 +11052,147 @@ describe("ProjectBoard done lane time view", () => {
 					.querySelector("button.starred-head")
 					?.getAttribute("aria-expanded"),
 			).toBe("false");
+		} finally {
+			await unmount();
+		}
+	});
+});
+
+describe("ProjectBoard health line", () => {
+	const { window } = installBrowserGlobals([
+		"HTMLElement",
+		"HTMLInputElement",
+		"requestAnimationFrame",
+		"cancelAnimationFrame",
+	]);
+	// happy-dom implements no popover attribute yet; a card link closes the panel.
+	const proto = window.HTMLElement.prototype as unknown as Record<
+		string,
+		unknown
+	>;
+	const health: NonNullable<ProjectView["health"]> = {
+		chain: ["P-1", "P-2", "P-3"],
+		canStart: ["P-1"],
+		atOnce: 7,
+		days: 3.6,
+		costly: { card: "P-2", on: "P-1", days: 7 / 24 },
+		withoutReason: 0,
+	};
+	const tasks = ["One", "Two", "Three"].map((name, i) =>
+		cardFixture({ id: `P-${i + 1}`, title: "Raw", sessionTitle: name }),
+	);
+	const trigger = 'button[popovertarget="health-detail"]';
+	const withHealth = (over: Partial<typeof health>): ProjectView => ({
+		...boardProject(0),
+		health: { ...health, ...over },
+	});
+
+	test("a project without health shows no line and no panel", async () => {
+		const project = { ...boardProject(0), health: null };
+		const { container, unmount } = await mountProjectBoard(project, tasks);
+		try {
+			expect(container.querySelector(trigger)).toBeNull();
+			expect(container.querySelector("#health-detail")).toBeNull();
+		} finally {
+			await unmount();
+		}
+	});
+
+	test("the line opens the chain, the costly wait and the cards that can start", async () => {
+		const calls: unknown[] = [];
+		const realHide = proto.hidePopover;
+		proto.hidePopover = function (this: HTMLElement) {
+			calls.push(`hide ${this.id}`);
+		};
+		const { container, unmount } = await mountProjectBoard(
+			withHealth({}),
+			tasks,
+			{ open: (id, project) => calls.push([id, project]) },
+		);
+		try {
+			expect(container.querySelector(trigger)?.textContent).toBe(
+				"Chain of 3, 1 card can start, 7 at once",
+			);
+			const panel = container.querySelector("#health-detail")!;
+			const links = [...panel.querySelectorAll("ol a")];
+			expect(links.map((a) => [a.textContent, a.getAttribute("href")])).toEqual(
+				[
+					["P-1 One", taskPath("proj", "P-1")],
+					["P-2 Two", taskPath("proj", "P-2")],
+					["P-3 Three", taskPath("proj", "P-3")],
+				],
+			);
+			expect(panel.querySelector(".caption")?.textContent).toBe(
+				"Each card waits for the one above it. All open cards need about 3.6 days.",
+			);
+			expect(panel.querySelector(".health-wait")?.textContent).toBe(
+				"P-2 Two waits for P-1 One",
+			);
+			expect(panel.textContent).toContain(
+				"Without this dependency, the project is done about 7 hours sooner.",
+			);
+			expect(panel.querySelector("ul")?.textContent).toBe("P-1 One");
+			await act(async () => {
+				onClickOf(links[1]!)({
+					button: 0,
+					preventDefault: () => {},
+					currentTarget: { pathname: "" },
+				});
+			});
+			expect(calls).toEqual(["hide health-detail", ["P-2", "proj"]]);
+		} finally {
+			await unmount();
+			proto.hidePopover = realHide;
+		}
+	});
+
+	test.each<[Partial<typeof health>, string]>([
+		[{ canStart: ["P-1", "P-2"] }, "Chain of 3, 2 cards can start, 7 at once"],
+		[{ canStart: [] }, "Chain of 3, no card can start, 7 at once"],
+		[{ atOnce: null }, "Chain of 3, 1 card can start"],
+	])("the line words %j", async (over, text) => {
+		const { container, unmount } = await mountProjectBoard(
+			withHealth(over),
+			tasks,
+		);
+		try {
+			expect(container.querySelector(trigger)?.textContent).toBe(text);
+		} finally {
+			await unmount();
+		}
+	});
+
+	test("a card of another project links there, an unknown id is plain text", async () => {
+		const { container, unmount } = await mountProjectBoard(
+			withHealth({ chain: ["X-9", "GONE-1", "P-1"], costly: null }),
+			tasks,
+			{
+				foreignDeps: (id) =>
+					id === "X-9"
+						? {
+								id,
+								title: "Far",
+								stage: "todo",
+								cancelledAt: null,
+								project: "other",
+							}
+						: null,
+			},
+		);
+		try {
+			const rows = [...container.querySelectorAll("#health-detail li")];
+			expect(
+				rows
+					.slice(0, 2)
+					.map((li) => [
+						li.textContent,
+						li.querySelector("a")?.getAttribute("href") ?? null,
+					]),
+			).toEqual([
+				["X-9 Far", taskPath("other", "X-9")],
+				["GONE-1", null],
+			]);
+			expect(container.querySelector(".health-wait")).toBeNull();
 		} finally {
 			await unmount();
 		}

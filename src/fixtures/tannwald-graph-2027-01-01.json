@@ -1,0 +1,347 @@
+{
+	"at": "2027-01-01T16:20:00Z",
+	"hoursPerCard": 6.7,
+	"atOnce": 7,
+	"cards": [
+		{
+			"id": "TANN-12",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-35"
+			]
+		},
+		{
+			"id": "TANN-17",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-20",
+				"TANN-73"
+			]
+		},
+		{
+			"id": "TANN-18",
+			"stage": "in_progress",
+			"state": "running",
+			"dependsOn": []
+		},
+		{
+			"id": "TANN-19",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-12",
+				"TANN-42",
+				"TANN-65",
+				"TANN-61",
+				"TANN-62"
+			]
+		},
+		{
+			"id": "TANN-20",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-19"
+			]
+		},
+		{
+			"id": "TANN-21",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-28"
+			]
+		},
+		{
+			"id": "TANN-22",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-28"
+			]
+		},
+		{
+			"id": "TANN-23",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-21",
+				"TANN-22"
+			]
+		},
+		{
+			"id": "TANN-24",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-23"
+			]
+		},
+		{
+			"id": "TANN-25",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-28"
+			]
+		},
+		{
+			"id": "TANN-26",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-24"
+			]
+		},
+		{
+			"id": "TANN-28",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-20"
+			]
+		},
+		{
+			"id": "TANN-29",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-21",
+				"TANN-22"
+			]
+		},
+		{
+			"id": "TANN-30",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-28"
+			]
+		},
+		{
+			"id": "TANN-31",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-28"
+			]
+		},
+		{
+			"id": "TANN-32",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-28"
+			]
+		},
+		{
+			"id": "TANN-33",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-26"
+			]
+		},
+		{
+			"id": "TANN-34",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-12",
+				"TANN-28",
+				"TANN-31"
+			]
+		},
+		{
+			"id": "TANN-35",
+			"stage": "in_progress",
+			"state": "running",
+			"dependsOn": []
+		},
+		{
+			"id": "TANN-36",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-28",
+				"TANN-21"
+			]
+		},
+		{
+			"id": "TANN-37",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-24",
+				"TANN-29"
+			]
+		},
+		{
+			"id": "TANN-38",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-36",
+				"TANN-37",
+				"TANN-32"
+			]
+		},
+		{
+			"id": "TANN-39",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-34"
+			]
+		},
+		{
+			"id": "TANN-40",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-35",
+				"TANN-39"
+			]
+		},
+		{
+			"id": "TANN-41",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-40"
+			]
+		},
+		{
+			"id": "TANN-42",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-12",
+				"TANN-35",
+				"TANN-47"
+			]
+		},
+		{
+			"id": "TANN-45",
+			"stage": "in_progress",
+			"state": "running",
+			"dependsOn": []
+		},
+		{
+			"id": "TANN-47",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-12",
+				"TANN-35",
+				"TANN-60"
+			]
+		},
+		{
+			"id": "TANN-52",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-31",
+				"TANN-41",
+				"TANN-42"
+			]
+		},
+		{
+			"id": "TANN-53",
+			"stage": "in_progress",
+			"state": "running",
+			"dependsOn": []
+		},
+		{
+			"id": "TANN-55",
+			"stage": "in_progress",
+			"state": "running",
+			"dependsOn": []
+		},
+		{
+			"id": "TANN-56",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-19",
+				"TANN-20"
+			]
+		},
+		{
+			"id": "TANN-57",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-39",
+				"TANN-55"
+			]
+		},
+		{
+			"id": "TANN-60",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-35"
+			]
+		},
+		{
+			"id": "TANN-61",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-65"
+			]
+		},
+		{
+			"id": "TANN-62",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-61"
+			]
+		},
+		{
+			"id": "TANN-64",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-45"
+			]
+		},
+		{
+			"id": "TANN-65",
+			"stage": "merging",
+			"state": "queued",
+			"dependsOn": []
+		},
+		{
+			"id": "TANN-73",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-65",
+				"TANN-45"
+			]
+		},
+		{
+			"id": "TANN-74",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-45"
+			]
+		},
+		{
+			"id": "TANN-75",
+			"stage": "todo",
+			"state": "queued",
+			"dependsOn": [
+				"TANN-45",
+				"TANN-65"
+			]
+		}
+	]
+}

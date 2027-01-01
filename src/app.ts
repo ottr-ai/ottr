@@ -302,6 +302,12 @@ import {
 	PRODUCTION_CHECK_HINT,
 	parseProductionCheck,
 } from "./productionCheck.ts";
+import {
+	countsForHealth,
+	type HealthCard,
+	hoursPerCard,
+	projectHealth,
+} from "./projectHealth.ts";
 import { mergeProjectOrder, rankInOrder } from "./projectOrder.ts";
 import { PROJECT_TREE_COMMIT_HEADER, projectTreeRef } from "./projectTree.ts";
 import { archiveProjectTree } from "./projectTreeArchive.ts";
@@ -391,9 +397,12 @@ import {
 	archReviewDue,
 	cycleResolversOf,
 	cyclicDepIds,
+	type DepIndex,
+	type DepProject,
 	type DepResolution,
 	depProjectOf,
 	depProjectsOf,
+	findDep,
 	findingsSettledAt,
 	isLead,
 	isRetro,
@@ -435,6 +444,7 @@ import {
 	WORK_CHECK_ASK_NEW_APPROACH,
 	WORK_CHECK_ASK_SEND_BACK,
 	WORK_CHECK_ASK_SPLIT,
+	waitingOn,
 	withDepWriteLock,
 	workBlockerGroups,
 	workCheckBlockerCounts,
@@ -535,6 +545,7 @@ import {
 	PRIORITIES,
 	type Priority,
 	type ProductionCheck,
+	type ProjectHealth,
 	type ProjectSettings,
 	type ProjectView,
 	type ProvisioningResponse,
@@ -6895,6 +6906,55 @@ export async function createApp(deps: AppDeps) {
 		return await readJson(req, MAX_BODY_BYTES, true);
 	}
 
+	/** Each project's last health with the input it came from (OTTR-1775). */
+	const healths = new Map<
+		string,
+		{ key: string; health: ProjectHealth | null }
+	>();
+
+	/** Renews the health of every project whose input changed: the open cards with their
+	 * open dependencies, the limit, or the number of settled cards (the card time reads
+	 * those). Any other frame keeps the last result. */
+	function refreshHealth(byProject: BoardByProject): void {
+		const resolvers: DepProject[] = [...byProject].map(([name, p]) => ({
+			name,
+			prefix: p.settings.taskIdPrefix ?? derivedTaskPrefix(name),
+			getTask: (id) => p.rows.get(id) ?? null,
+		}));
+		for (const own of resolvers) {
+			const { rows, facts, settings } = byProject.get(own.name)!;
+			const foreign: DepIndex = (id) => findDep(id, resolvers, own);
+			const cards: HealthCard[] = [];
+			const done: ListedTask[] = [];
+			for (const t of rows.values()) {
+				if (t.cancelledAt !== null || !countsForHealth(t)) continue;
+				if (t.stage === "done") done.push(t);
+				else if (t.stage !== "backlog")
+					cards.push({
+						id: t.id,
+						queued: t.state === "queued",
+						dependsOn: waitingOn([], t, foreign).map((d) => d.id),
+					});
+			}
+			const atOnce = Math.min(
+				settings.maxParallel ?? Number.POSITIVE_INFINITY,
+				deps.shared.maxTotalRuns ?? Number.POSITIVE_INFINITY,
+			);
+			const key = JSON.stringify([atOnce, done.length, cards]);
+			if (healths.get(own.name)?.key === key) continue;
+			const times = done.flatMap((t) => {
+				const firstTurnAt = facts.turns.get(t.id)?.firstTurnAt ?? null;
+				return firstTurnAt === null || t.doneAt === null
+					? []
+					: [{ firstTurnAt, doneAt: t.doneAt }];
+			});
+			healths.set(own.name, {
+				key,
+				health: projectHealth(cards, atOnce, hoursPerCard(times)),
+			});
+		}
+	}
+
 	async function projectView(e: Entry): Promise<ProjectView> {
 		const file = iconFile(e.store.tasksDir);
 		const icon = file
@@ -6955,6 +7015,7 @@ export async function createApp(deps: AppDeps) {
 			settings,
 			taskPrefix: settings.taskIdPrefix ?? derivedTaskPrefix(e.name),
 			doneTotal,
+			health: healths.get(e.name)?.health ?? null,
 		};
 	}
 
@@ -7791,6 +7852,7 @@ export async function createApp(deps: AppDeps) {
 			summaries,
 			byProject,
 		} = await boardCards(now);
+		refreshHealth(byProject);
 		// The index ships like the tasks array: card-by-card JSON in slices (one
 		// stringify over the whole array would be the build's biggest single block),
 		// so the state build can splice the chunks in place of a whole-array

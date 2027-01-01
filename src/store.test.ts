@@ -622,6 +622,7 @@ describe("boardCardFacts", () => {
 		expect(notAnsweredFacts.lastModel).toBe("a/three");
 		expect(notAnsweredFacts.lastWorkOutcome).toBe("ready");
 		expect(facts.turns.get(silent.id)).toEqual({
+			firstTurnAt: null,
 			openTurn: null,
 			lastModel: null,
 			lastWorkOutcome: null,
@@ -6752,6 +6753,7 @@ describe("arch-review changed-line coverage", () => {
 			// The turn facts stay correct alongside: the open turn is the one without an
 			// end, the settled one the last with one (the glitch row still settles it).
 			expect(facts.turns.get(t.id)).toEqual({
+				firstTurnAt: a.startedAt,
 				openTurn: { startedAt: stillOpen.startedAt, kind: "work", model: null },
 				lastModel: "a/one",
 				lastWorkOutcome: null,

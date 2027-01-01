@@ -1436,6 +1436,23 @@ export interface ProjectHomepage {
 	domain: string;
 }
 
+/** How well a project can move (docs/specs/project-supervisor.md, part 1). */
+export interface ProjectHealth {
+	/** Ids of the longest chain of open dependencies, the card that runs first at the start. */
+	chain: string[];
+	/** Queued cards without an open dependency. */
+	canStart: string[];
+	/** The limit of cards at once; null without one. */
+	atOnce: number | null;
+	/** Simulated rest time of the open cards. */
+	days: number;
+	/** The dependency (`card` waits for `on`) whose removal saves the most days; null when
+	 * that is less than 4 hours. */
+	costly: { card: string; on: string; days: number } | null;
+	/** Open dependencies without a reason (part 2 of the spec). */
+	withoutReason: number;
+}
+
 export interface ProjectView {
 	name: string;
 	/** mtime in ms of the project's custom icon file, or null when none is set. */
@@ -1508,6 +1525,8 @@ export interface ProjectView {
 	 * null. The advisories strip shows it with the "Trust this tip" action, and a
 	 * queued merge denied by the latch reads it as its wait reason. */
 	mainHold: { tip: string; at: number; by?: string } | null;
+	/** OTTR-1775: the chain line of the header; null without an open dependency. */
+	health: ProjectHealth | null;
 }
 
 export interface TaskView extends Omit<Task, "diffText"> {

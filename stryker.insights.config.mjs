@@ -23,6 +23,7 @@ export default {
     "src/systemStats.ts",
     "src/systemSampleLog.ts",
     "src/perf*.ts",
+    "src/projectHealth.ts",
     "src/stryker.ts",
     "!**/*.test.ts",
   ],

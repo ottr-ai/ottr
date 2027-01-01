@@ -25,7 +25,7 @@ Tannwald on 2027-01-01, 17:20: 51 open cards, 67 open dependencies, a chain of 1
 
 ## Part 1: the health of a project (no model)
 
-`projectHealth` in `src/projectHealth.ts` is a pure function. Input: the open cards of one project outside the backlog, the limit of cards at once, and the median time from the first turn to done of the last 30 done cards (6 hours when there are fewer than 5). A supervisor, review or retro card does not count.
+`projectHealth` in `src/projectHealth.ts` is a pure function. Input: the open cards of one project outside the backlog, the limit of cards at once (the smaller one of the project's limit and the board's total limit), and the median time from the first turn to done of the last 30 done cards (6 hours when there are fewer than 5). A supervisor, review or retro card does not count.
 
 Output:
 
@@ -35,9 +35,9 @@ Output:
 - `costly`: the one dependency whose removal shortens `days` the most, with the saved time. Null when it saves less than 4 hours.
 - `withoutReason`: the number of open dependencies without a reason (part 2).
 
-A dependency on a card of another project counts as open until that card is done, with a chain length of 1.
+A dependency on a card of another project counts as open until that card is done, with a chain length of 1. The same rule holds for a dependency on a card of this project that does not count here, for example a backlog card. Such a card takes one card time and uses no place of this project.
 
-The board computes it when the graph of a project changed (ids, dependencies, stages), not for each state frame. 60 cards with 100 dependencies take less than 20 ms of processor time. The state frame carries the result. The project header shows one line, for example "Chain of 13, 1 card can start, 7 at once". A click shows the chain and the costly dependency, with links to the cards. A project without open dependencies shows nothing.
+The board computes it when the graph of a project changed (ids, dependencies, stages, queued or not) or when its limit changed, not for each state frame. 60 cards with 100 dependencies take less than 20 ms of processor time. The state frame carries the result. The project header shows one line, for example "Chain of 13, 1 card can start, 7 at once". A click shows the chain and the costly dependency, with links to the cards. A project without open dependencies shows nothing.
 
 ## Part 2: each dependency has a reason
 

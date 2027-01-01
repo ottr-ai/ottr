@@ -1758,6 +1758,8 @@ export { shortTitle };
 /** Per-task turn facts the board card build needs, batched by boardCardFacts: one scan
  * replaces the two listTurns calls and the lastTurnModel query the build ran per card. */
 export interface BoardTurnFacts {
+	/** Start of the task's first turn; null when none ran. */
+	firstTurnAt: number | null;
 	/** The task's first turn without an end, in id order (runStartedAt/etaMs); null when none is open. */
 	openTurn: { startedAt: number; kind: TurnKind; model: string | null } | null;
 	/** The newest recorded model: lastTurnModel's answer. */
@@ -6522,6 +6524,7 @@ export class ProjectStore {
 				let f = turns.get(taskId);
 				if (f === undefined) {
 					f = {
+						firstTurnAt: null,
 						openTurn: null,
 						lastModel: null,
 						lastWorkOutcome: null,
@@ -6550,6 +6553,7 @@ export class ProjectStore {
 				)
 				.all()) {
 				const f = factsFor(r.task_id);
+				f.firstTurnAt ??= r.started_at;
 				// The first open turn in id order is the one listTurns().find() reported.
 				if (r.ended_at === null && f.openTurn === null)
 					f.openTurn = {
@@ -6597,6 +6601,7 @@ export class ProjectStore {
 				// Total over the task rows: a turn-less task reads as all-null, not missing.
 				if (!turns.has(r.id))
 					turns.set(r.id, {
+						firstTurnAt: null,
 						openTurn: null,
 						lastModel: null,
 						lastWorkOutcome: null,

@@ -4773,6 +4773,92 @@ function ReviewStateChip(p: {
 	);
 }
 
+/** A rest time in words: days with one decimal, whole hours below one day. */
+function aboutTime(days: number): string {
+	const hours = Math.max(1, Math.round(days * 24));
+	if (hours < 24) return `about ${hours} ${hours === 1 ? "hour" : "hours"}`;
+	const text = days.toFixed(1);
+	return text === "1.0" ? "about 1 day" : `about ${text} days`;
+}
+
+/** Why few cards run (docs/specs/project-supervisor.md, part 1): one line, and a panel
+ * with the longest chain. An old server frame has no health, so the line stays out. */
+function ProjectHealthLine(p: {
+	project: ProjectView;
+	open: (id: string, project?: string) => void;
+	nameOf: (id: string) => { title: string; project: string } | null;
+}) {
+	const health = p.project.health;
+	if (health == null) return null;
+	const { chain, canStart, atOnce, costly } = health;
+	const ready = canStart.length;
+	const card = (id: string): ReactNode => {
+		const ref = p.nameOf(id);
+		if (ref === null) return id;
+		const name = `${id} ${ref.title}`;
+		return (
+			<a
+				href={taskPath(ref.project, id)}
+				title={name}
+				onClick={(e) =>
+					navClick(e, () => {
+						document.getElementById("health-detail")?.hidePopover();
+						p.open(id, ref.project);
+					})
+				}
+			>
+				{name}
+			</a>
+		);
+	};
+	return (
+		<>
+			<button
+				type="button"
+				className="health-line"
+				popoverTarget="health-detail"
+			>
+				{`Chain of ${chain.length}, ${ready === 0 ? "no" : ready} ${ready > 1 ? "cards" : "card"} can start${atOnce === null ? "" : `, ${atOnce} at once`}`}
+				<Icon name="chevron-down" size={13} />
+			</button>
+			<div id="health-detail" popover="auto" className="popover health-pop">
+				<section>
+					<h2>Longest chain</h2>
+					<p className="caption">
+						{`Each card waits for the one above it. All open cards need ${aboutTime(health.days)}.`}
+					</p>
+					<ol>
+						{chain.map((id) => (
+							<li key={id}>{card(id)}</li>
+						))}
+					</ol>
+				</section>
+				{costly !== null && (
+					<section>
+						<h2>Most expensive wait</h2>
+						<p className="health-wait">
+							{card(costly.card)} <span>waits for</span> {card(costly.on)}
+						</p>
+						<p className="caption">
+							{`Without this dependency, the project is done ${aboutTime(costly.days)} sooner.`}
+						</p>
+					</section>
+				)}
+				{ready > 0 && (
+					<section>
+						<h2>Can start now</h2>
+						<ul>
+							{canStart.map((id) => (
+								<li key={id}>{card(id)}</li>
+							))}
+						</ul>
+					</section>
+				)}
+			</div>
+		</>
+	);
+}
+
 /** The project head's meta line: latest release, latest image, review state, open PRs, repo link. */
 function ProjectMeta(p: { project: ProjectView; open: (id: string) => void }) {
 	const project = p.project;
@@ -5409,7 +5495,7 @@ export function ProjectBoard({
 	tick?: number;
 	/** OTTR-708: looks a dependsOn id up across every project's cards, so a hold names a
 	 * foreign card; absent before the first state frame or for an unknown project. */
-	foreignDeps?: DepIndex;
+	foreignDeps?: (id: string) => DepRow | TaskCard | null;
 	/** OTTR-1321: the dependency project's context per foreign id, so a foreign
 	 * dependency's hold reads its own project's reviews and resolver; absent keeps
 	 * the plain wording. */
@@ -5618,6 +5704,15 @@ export function ProjectBoard({
 		() => wideGraph(cardIndex, project.name, tasks),
 		[cardIndex, project.name, tasks],
 	);
+	const nameOf = (id: string): { title: string; project: string } | null => {
+		const own = lookupCardIn(cardIndex, id, project.name);
+		if (own !== null) return { title: own.sessionTitle, project: own.project };
+		const dep: (DepRow & { sessionTitle?: string }) | null =
+			foreignDeps?.(id) ?? null;
+		if (dep === null) return null;
+		// A loaded card keeps its display name in sessionTitle, an index row in title.
+		return { title: dep.sessionTitle ?? dep.title, project: dep.project };
+	};
 	// Per-project deltas (send-back 21): the previous done card is a same-project
 	// card, so foreign same-id rows must never answer this project's delta.
 	const deltas = useMemo(() => commitDeltas(graph), [graph]);
@@ -5774,6 +5869,7 @@ export function ProjectBoard({
 					<div className="project-id-text">
 						<h1 id="project-title">{projectLabel(project)}</h1>
 						<ProjectMeta project={project} open={open} />
+						<ProjectHealthLine project={project} open={open} nameOf={nameOf} />
 					</div>
 				</div>
 				<div className="project-actions">
