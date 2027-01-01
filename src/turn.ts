@@ -271,8 +271,11 @@ import {
 	resolveResumeTarget,
 	resumeWhenMissReason,
 	reviewFindings,
+	SMALL_FINDINGS_HEAD,
+	SMALL_FINDINGS_TITLE,
 	selectFindings,
 	seriousWorkBlockers,
+	smallFindingsPart,
 	smallRodeWorkBlockers,
 	staleCitationMessage,
 	staleCitedBlockers,
@@ -288,7 +291,6 @@ import {
 	workCheckLimit,
 	workCheckLimitAsk,
 	workCheckLimitReason,
-	workCheckSmallFindingsCardPrompt,
 	workCheckWindow,
 } from "./scheduler.ts";
 import {
@@ -1651,11 +1653,10 @@ export async function appendLog(
 	writeBelow(store.dataRoot, await store.logPath(id), `${line}\n`, "append");
 	notifyHook(store.name, id);
 }
-/** OTTR-1688: one follow-up card in Backlog for the small findings a card merged with
- * (docs/specs/work-check.md). Collects the rode-marked entries, files the child
- * (board-authored, followUpOf), and re-stamps the markers with the child id in the same
- * transaction as the caller's done write — a second settle and a restart file no second
- * card. No-op outside a done card, when nothing rode, and without a merge proof: `proof`
+/** OTTR-1688: puts the small findings a card merged with into the project's collecting card
+ * in Backlog (docs/specs/work-check.md), or files that card. It re-stamps the rode markers
+ * with the id of the collecting card in the same transaction as the caller's done write — a
+ * second settle and a restart add nothing. No-op outside a done card, when nothing rode, and without a merge proof: `proof`
  * is the merged branch tip the caller established with its own git evidence (the tip
  * sits on the target, past the base), or null — a done write that proves no merge files
  * nothing, so a dispose, an answered close, or a no-commit reclassify can never file a
@@ -1678,25 +1679,38 @@ export async function fileSmallFindingsFollowUp(
 			return;
 		const rode = smallRodeWorkBlockers(current.workCheckLog);
 		if (rode.length === 0) return;
-		const child = await store.createTask(
-			workCheckSmallFindingsCardPrompt({
-				parentId: id,
-				parentTitle: current.title,
-				blockers: rode,
-			}),
-		);
-		await store.updateTask(child.id, {
-			stage: "backlog",
-			state: "idle",
-			queuedAt: null,
-			promptAuthor: "board",
-			followUpOf: id,
+		const part = smallFindingsPart({
+			parentId: id,
+			parentTitle: current.title,
+			blockers: rode,
 		});
+		const open = (await store.listTasks()).find(
+			(t) =>
+				t.stage === "backlog" &&
+				t.state === "idle" &&
+				t.cancelledAt === null &&
+				t.prompt.startsWith(SMALL_FINDINGS_TITLE) &&
+				// The prompt limit of the edit route; a full card gets a successor.
+				t.prompt.length + part.length <= 20_000,
+		);
+		const card = open ?? (await store.createTask(SMALL_FINDINGS_HEAD + part));
+		// No followUpOf: the card belongs to several cards, and no release waits for it.
+		await store.updateTask(
+			card.id,
+			open !== undefined
+				? { prompt: open.prompt + part }
+				: {
+						stage: "backlog",
+						state: "idle",
+						queuedAt: null,
+						promptAuthor: "board",
+					},
+		);
 		await store.updateTask(id, {
-			workCheckLog: markSmallFindingsMoved(current.workCheckLog, child.id),
+			workCheckLog: markSmallFindingsMoved(current.workCheckLog, card.id),
 		});
 		await log(
-			`- merged with ${rode.length} small work-check finding(s) open; filed follow-up card #${child.id}`,
+			`- merged with ${rode.length} small work-check finding(s) open; follow-up card #${card.id} holds them`,
 		);
 	});
 }

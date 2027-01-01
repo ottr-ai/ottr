@@ -159,10 +159,14 @@ rule: every blocker stops the merge.
   many open findings are serious.
 - While a send-back lists serious blockers, it first asks the agent to remove the code
   the card did not ask for, and to prefer a smaller design over a new guard.
-- When a card merges, the board files one follow-up card in Backlog that holds every
-  rode-marked `small` finding of the card, deduped by blocker id, and re-stamps those
-  markers with a reason that names the follow-up card's id. The follow-up card points at
-  the merged card (`followUpOf`, board-authored). The filing runs in the same store
+- Each project has one collecting card in Backlog. When a card merges, the board adds every
+  rode-marked `small` finding of the card to it, deduped by blocker id, in a part that names
+  the merged card, and re-stamps those markers with a reason that names the collecting
+  card's id. The board files the collecting card when none is open: a card that left the
+  backlog, runs, is cancelled, or has no room left below 20,000 characters gets a
+  successor. It starts only when the user starts it, and no release waits for it (no
+  `followUpOf`). User decision of 2027-01-01: one card for each merge gave 69 cards in
+  three days. The filing runs in the same store
   transaction as the done write on every path that writes done after a merge: the turn
   settle, the PR supervisor's done write (`prPinDone`, skipped for a superseded close
   whose merge commit is null), the boot finisher of a push that landed before the

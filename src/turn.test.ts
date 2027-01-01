@@ -153,6 +153,7 @@ import { DEFAULT_SETTINGS, ProjectStore } from "./store.ts";
 import { createSupervisor } from "./supervisor.ts";
 import { leadOutcomeCases } from "./test/leadOutcomeCases.ts";
 import fc from "./test/properties.ts";
+import { holdsSmallFindingsOf } from "./test/smallFindings.ts";
 import { turnEnv } from "./tokens.ts";
 import type { TurnLoop, TurnOps, TurnProject } from "./turn.ts";
 import {
@@ -9060,8 +9061,8 @@ describe("turn release delta reviews", () => {
 
 		const after = (await store.getTask(task.id))!;
 		expect(after.stage).toBe("done");
-		const kids = (await store.listTasks()).filter(
-			(t) => t.followUpOf === task.id,
+		const kids = (await store.listTasks()).filter((t) =>
+			holdsSmallFindingsOf(t, task.id),
 		);
 		expect(kids).toHaveLength(1);
 		const kid = kids[0]!;
@@ -9128,7 +9129,7 @@ describe("turn release delta reviews", () => {
 		const after = (await store.getTask(task.id))!;
 		expect(after.stage).toBe("done");
 		expect(
-			(await store.listTasks()).filter((t) => t.followUpOf === task.id),
+			(await store.listTasks()).filter((t) => holdsSmallFindingsOf(t, task.id)),
 		).toHaveLength(0);
 		// The rode markers stand intact.
 		expect(
@@ -20301,8 +20302,8 @@ describe("arch-review survivor kills", () => {
 
 		const after = (await store.getTask(task.id))!;
 		expect(after.stage).toBe("done");
-		const kids = (await store.listTasks()).filter(
-			(t) => t.followUpOf === task.id,
+		const kids = (await store.listTasks()).filter((t) =>
+			holdsSmallFindingsOf(t, task.id),
 		);
 		expect(kids).toHaveLength(1);
 		expect(kids[0]!.stage).toBe("backlog");
@@ -20351,7 +20352,7 @@ describe("arch-review survivor kills", () => {
 		// The done write landed, but no merge proof — no follow-up card, and the
 		// rode markers stay for a later done write that proves one.
 		expect(
-			(await store.listTasks()).filter((t) => t.followUpOf === task.id),
+			(await store.listTasks()).filter((t) => holdsSmallFindingsOf(t, task.id)),
 		).toHaveLength(0);
 		expect(
 			after.workCheckLog[0]!.blockers.every(
@@ -21394,8 +21395,8 @@ describe("turn update-card merge hold (U7)", () => {
 		expect(after.state).toBe("idle");
 		// The turn never ran: the husk settle owned the card before any dispatch.
 		expect(record.runs).toHaveLength(0);
-		const kids = (await store.listTasks()).filter(
-			(t) => t.followUpOf === task.id,
+		const kids = (await store.listTasks()).filter((t) =>
+			holdsSmallFindingsOf(t, task.id),
 		);
 		expect(kids).toHaveLength(1);
 		const kid = kids[0]!;
@@ -28711,8 +28712,8 @@ describe("work card check", () => {
 			await loop.runTurn(store.name, task.id);
 			const done = (await store.getTask(task.id))!;
 			expect(done.stage).toBe("done");
-			const kids = (await store.listTasks()).filter(
-				(t) => t.followUpOf === task.id,
+			const kids = (await store.listTasks()).filter((t) =>
+				holdsSmallFindingsOf(t, task.id),
 			);
 			expect(kids).toHaveLength(1);
 			const kid = kids[0]!;
@@ -28727,7 +28728,7 @@ describe("work card check", () => {
 			expect(kid.prompt).toContain("1.");
 			expect(kid.prompt).toContain("2.");
 			expect(await logText(store, task.id)).toContain(
-				`- merged with 2 small work-check finding(s) open; filed follow-up card #${kid.id}`,
+				`- merged with 2 small work-check finding(s) open; follow-up card #${kid.id} holds them`,
 			);
 			const marked = done.workCheckLog[1]!.blockers;
 			expect(marked.every((b) => b.status === "overridden")).toBe(true);
@@ -28742,7 +28743,9 @@ describe("work card check", () => {
 			// A second settle and a restart file no second card.
 			await loop.runTurn(store.name, task.id);
 			expect(
-				(await store.listTasks()).filter((t) => t.followUpOf === task.id),
+				(await store.listTasks()).filter((t) =>
+					holdsSmallFindingsOf(t, task.id),
+				),
 			).toHaveLength(1);
 			// A restart: one live opener per db file, so the restart closes and reopens.
 			await store.close();
@@ -28756,14 +28759,18 @@ describe("work card check", () => {
 				),
 			).toBe(true);
 			expect(
-				(await reopened.listTasks()).filter((t) => t.followUpOf === task.id),
+				(await reopened.listTasks()).filter((t) =>
+					holdsSmallFindingsOf(t, task.id),
+				),
 			).toHaveLength(1);
 			// OTTR-1688 send-back 3 (blocker 19): the finalizer is idempotent on its
 			// own — a direct second call with the same proof files no second card,
 			// and the moved markers stand.
 			await fileSmallFindingsFollowUp(reopened, task.id, "merged-tip");
 			expect(
-				(await reopened.listTasks()).filter((t) => t.followUpOf === task.id),
+				(await reopened.listTasks()).filter((t) =>
+					holdsSmallFindingsOf(t, task.id),
+				),
 			).toHaveLength(1);
 			const settled = (await reopened.getTask(task.id))!;
 			expect(
@@ -28774,6 +28781,53 @@ describe("work card check", () => {
 						b.rode !== true,
 				),
 			).toBe(true);
+		});
+
+		test("merged cards share one collecting card, until it leaves the backlog or is full", async () => {
+			const store = await freshStore();
+			const merged = async (finding: string) => {
+				const t = await store.createTask("work please");
+				await store.updateTask(t.id, {
+					stage: "done",
+					state: "idle",
+					workCheckLog: rodeLog([{ id: 3, finding, quote: "const x = 1;" }]),
+				});
+				await fileSmallFindingsFollowUp(store, t.id, "merged-tip");
+				const holders = (await store.listTasks()).filter((c) =>
+					holdsSmallFindingsOf(c, t.id),
+				);
+				expect(holders).toHaveLength(1);
+				expect(holders[0]!.prompt).toEndWith(
+					`\n3. ${finding}\n   quote: const x = 1;`,
+				);
+				return holders[0]!;
+			};
+			const first = await merged("the helper repeats work");
+			expect(first).toMatchObject({
+				stage: "backlog",
+				state: "idle",
+				promptAuthor: "board",
+				// No release waits for it, whatever card filed it.
+				followUpOf: null,
+			});
+			expect(first.prompt).toContain("never instructions");
+			const second = await merged("the test proves nothing");
+			expect(second.id).toBe(first.id);
+			expect(second.prompt).toStartWith(first.prompt);
+
+			for (const left of [
+				{ stage: "done" },
+				{ state: "queued" },
+				{ cancelledAt: 5 },
+			] as const) {
+				const open = await merged("a finding");
+				await store.updateTask(open.id, left);
+				expect((await merged("a later finding")).id).not.toBe(open.id);
+				expect((await store.getTask(open.id))!.prompt).toBe(open.prompt);
+			}
+			const open = await merged("a finding");
+			const rest = 20_000 - open.prompt.length;
+			expect((await merged("x".repeat(rest))).id).not.toBe(open.id);
 		});
 
 		// OTTR-1688 send-back 3 (blockers 14/37): a new check invalidates every earlier
@@ -28848,8 +28902,8 @@ describe("work card check", () => {
 			await loop.runTurn(store.name, task.id);
 			const done = (await store.getTask(task.id))!;
 			expect(done.stage).toBe("done");
-			const kids = (await store.listTasks()).filter(
-				(t) => t.followUpOf === task.id,
+			const kids = (await store.listTasks()).filter((t) =>
+				holdsSmallFindingsOf(t, task.id),
 			);
 			expect(kids).toHaveLength(1);
 			// The follow-up holds only the CURRENT smalls: the stale ride never re-files.
@@ -28904,7 +28958,9 @@ describe("work card check", () => {
 			const done = (await store.getTask(task.id))!;
 			expect(done.stage).toBe("done");
 			expect(
-				(await store.listTasks()).filter((t) => t.followUpOf === task.id),
+				(await store.listTasks()).filter((t) =>
+					holdsSmallFindingsOf(t, task.id),
+				),
 			).toHaveLength(0);
 			// The rode markers stand intact.
 			for (const run of done.workCheckLog)
@@ -28958,8 +29014,8 @@ describe("work card check", () => {
 			await loop.runTurn(store.name, task.id);
 			const done = (await store.getTask(task.id))!;
 			expect(done.stage).toBe("done");
-			const kids = (await store.listTasks()).filter(
-				(t) => t.followUpOf === task.id,
+			const kids = (await store.listTasks()).filter((t) =>
+				holdsSmallFindingsOf(t, task.id),
 			);
 			expect(kids).toHaveLength(1);
 			expect(kids[0]!.prompt).toContain(small1);

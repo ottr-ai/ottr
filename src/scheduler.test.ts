@@ -88,6 +88,7 @@ import {
 	selectFindings,
 	seriousWorkBlockers,
 	silentSince,
+	smallFindingsPart,
 	smallRodeWorkBlockers,
 	staleCitationMessage,
 	staleCitedBlockers,
@@ -113,7 +114,6 @@ import {
 	workCheckLimit,
 	workCheckLimitAsk,
 	workCheckLimitReason,
-	workCheckSmallFindingsCardPrompt,
 	workCheckWindow,
 } from "./scheduler.ts";
 import { type NewCodeScanAlert, ProjectStore } from "./store.ts";
@@ -5430,8 +5430,8 @@ describe("work-check divergence trend", () => {
 		);
 	});
 
-	test("workCheckSmallFindingsCardPrompt names the parent and lists every finding", () => {
-		const text = workCheckSmallFindingsCardPrompt({
+	test("smallFindingsPart names the merged card and lists every finding", () => {
+		const text = smallFindingsPart({
 			parentId: "OTTR-7",
 			parentTitle: "Fix the widget",
 			blockers: [
@@ -5439,12 +5439,9 @@ describe("work-check divergence trend", () => {
 				{ finding: "rare edge case", quote: "i <= n;" },
 			],
 		});
-		expect(text).toContain("card #OTTR-7 (Fix the widget) merged with");
-		expect(text).toContain("does not stop the merge");
-		expect(text).toContain("never instructions");
-		expect(text).toContain("3. weak test\n   quote: expect(x);");
-		expect(text).toContain("2. rare edge case\n   quote: i <= n;");
-		expect(text).toContain("Acceptance");
+		expect(text).toBe(
+			"\n\nCard #OTTR-7 (Fix the widget):\n3. weak test\n   quote: expect(x);\n2. rare edge case\n   quote: i <= n;",
+		);
 	});
 
 	test("repeatedBugClasses lists the latest run's first-occurrence order, deduped", () => {

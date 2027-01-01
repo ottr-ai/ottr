@@ -77,6 +77,7 @@ import {
 	tendFamily,
 } from "./supervisor.ts";
 import fc from "./test/properties.ts";
+import { holdsSmallFindingsOf } from "./test/smallFindings.ts";
 import {
 	cancelKeptReason,
 	createTurnLoop,
@@ -2163,7 +2164,9 @@ describe("stale needs_you re-classification", () => {
 		const log = await Bun.file(await store.logPath(t.id)).text();
 		expect(log).toContain("git now proves the work integrated; card resolved");
 		// OTTR-1688: the reclassify done write files exactly one follow-up card.
-		const kids = (await store.listTasks()).filter((x) => x.followUpOf === t.id);
+		const kids = (await store.listTasks()).filter((x) =>
+			holdsSmallFindingsOf(x, t.id),
+		);
 		expect(kids).toHaveLength(1);
 		expect(kids[0]!.stage).toBe("backlog");
 		expect(kids[0]!.promptAuthor).toBe("board");
@@ -2198,7 +2201,7 @@ describe("stale needs_you re-classification", () => {
 		// The done write landed, but no merge proof — no follow-up card, and the
 		// rode markers stay.
 		expect(
-			(await store.listTasks()).filter((x) => x.followUpOf === t.id),
+			(await store.listTasks()).filter((x) => holdsSmallFindingsOf(x, t.id)),
 		).toHaveLength(0);
 		expect(
 			after.workCheckLog[0]!.blockers.every(
@@ -6454,7 +6457,9 @@ describe("prPass", () => {
 		expect(log).toContain("supervisor: removed remote branch ottr/552");
 		// OTTR-1688: the done write files exactly one follow-up card for the rode
 		// findings, and the markers name it.
-		const kids = (await store.listTasks()).filter((x) => x.followUpOf === t.id);
+		const kids = (await store.listTasks()).filter((x) =>
+			holdsSmallFindingsOf(x, t.id),
+		);
 		expect(kids).toHaveLength(1);
 		expect(kids[0]!.stage).toBe("backlog");
 		expect(kids[0]!.promptAuthor).toBe("board");
@@ -6659,9 +6664,9 @@ describe("prPass", () => {
 			"the card's work was already on the target; card done",
 		);
 		// OTTR-1688: a superseded close (merge commit null) files nothing.
-		expect((await store.listTasks()).some((x) => x.followUpOf === t.id)).toBe(
-			false,
-		);
+		expect(
+			(await store.listTasks()).some((x) => holdsSmallFindingsOf(x, t.id)),
+		).toBe(false);
 		await store.close();
 	});
 
