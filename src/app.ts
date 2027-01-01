@@ -15603,7 +15603,10 @@ export async function createApp(deps: AppDeps) {
 	 * lead with the answer as its reason; a started lead cancels through the
 	 * sanctioned cancel (it stops the run, disposes the worktree, deletes the
 	 * branch), never through the bare patch. Free text no question consumed appends
-	 * to the details of every open lead that got no per-question answer. A
+	 * to the details of every open lead that got no per-question answer. An answer
+	 * whose pick matches no accepted label ("Not sure", any free text) refuses the
+	 * whole reply with 400 before any write, so nothing records and the question
+	 * stays open (ALAT-252, OTTR-1234; docs/specs/waiting-cards.md §3). A
 	 * multi-question reply that matches no question is refused with 400 before any
 	 * write, and so is a plain-form line whose number names no question (both
 	 * OTTR-1130): a stale number from before a partial reply can not silently drop
@@ -15668,14 +15671,44 @@ export async function createApp(deps: AppDeps) {
 		const remaining = matches.values();
 		// An answer matches an option label case-insensitively, with one trailing
 		// period of the answer ignored (OTTR-1130). Only the exact option labels
-		// decide: the board cancels on "Does not apply" and queues on "Applies",
-		// and "Not sure" and any free text leave the lead open and unchanged
-		// (OTTR-1227). The labels the first question cards shipped with still
-		// match, so stored `asked` on open cards keeps working.
+		// decide: the board cancels on "Does not apply" and queues on "Applies".
+		// The labels the first question cards shipped with still match, so stored
+		// `asked` on open cards keeps working (OTTR-1227).
 		const appliesLabel = LEAD_APPLIES_OPTION.toLowerCase();
 		const notApplyLabel = LEAD_NOT_APPLY_OPTION.toLowerCase();
 		const legacyAppliesLabel = LEAD_APPLIES_OPTION_LEGACY.toLowerCase();
 		const legacyNotApplyLabel = LEAD_NOT_APPLY_OPTION_LEGACY.toLowerCase();
+		/** The route outcome for one answer's pick, or null when no accepted label
+		 * matches (one trailing period ignored, OTTR-1130). Pure. */
+		const leadAnswerVerdict = (
+			answer: string,
+		): "applies" | "not-apply" | null => {
+			const label = askAnswerParts(answer)
+				.pick.trim()
+				.replace(/\.$/, "")
+				.toLowerCase();
+			return label === appliesLabel || label === legacyAppliesLabel
+				? "applies"
+				: label === notApplyLabel || label === legacyNotApplyLabel
+					? "not-apply"
+					: null;
+		};
+		// Strict labels only (ALAT-252, OTTR-1234): an answer whose pick matches no
+		// accepted label refuses the whole reply with 400 before any write, so
+		// "Not sure" and free text can not land as a silent note while the question
+		// stays open. Every answer is validated first, so one bad answer in a
+		// multi-question reply records nothing.
+		for (const q of asked) {
+			const m = matches.find((mm) => mm.question === q.question);
+			if (m === undefined) continue;
+			if (leadAnswerVerdict(m.answer) === null)
+				return json(
+					{
+						error: `No accepted option matched for "${q.question}". Answer exactly "${LEAD_APPLIES_OPTION}" or "${LEAD_NOT_APPLY_OPTION}" (for "${q.question}": <label>). Your answer was not recorded.`,
+					},
+					400,
+				);
+		}
 		type LeadCancellation = { id: string; reason: string; answer: string };
 		let cancelled: (LeadCancellation & { outcome: CancelOutcome }) | null =
 			null;
@@ -15725,18 +15758,10 @@ export async function createApp(deps: AppDeps) {
 					const live = await e.store.getTask(lead.id);
 					if (live === null) continue;
 					// A note behind the pick (OTTR-1281) keeps the label match; the full
-					// answer, note included, still lands in the lead.
-					const answerLabel = askAnswerParts(m.answer)
-						.pick.trim()
-						.replace(/\.$/, "")
-						.toLowerCase();
-					const verdict =
-						answerLabel === appliesLabel || answerLabel === legacyAppliesLabel
-							? ("applies" as const)
-							: answerLabel === notApplyLabel ||
-									answerLabel === legacyNotApplyLabel
-								? ("not-apply" as const)
-								: null;
+					// answer, note included, still lands in the lead. The pre-write
+					// validation above already refused every pick that matches no
+					// accepted label.
+					const verdict = leadAnswerVerdict(m.answer);
 					if (verdict === "applies") {
 						if (
 							live.waitsValidation === true ||
@@ -15774,7 +15799,6 @@ export async function createApp(deps: AppDeps) {
 						});
 						continue;
 					}
-					await appendDetails(lead.id, m.answer);
 				}
 				if (free !== "")
 					for (const q of asked) {

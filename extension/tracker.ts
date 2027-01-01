@@ -72,6 +72,7 @@ interface ZodBuilder {
 }
 interface ReportParams {
 	status: string;
+	dependsOn?: unknown;
 	resumeAfter?: unknown;
 	resumeWhenDone?: unknown;
 }
@@ -903,6 +904,25 @@ async function resumeFieldsRefusal(
 		: null;
 }
 
+// docs/specs/waiting-cards.md section 6: a dependsOn that names the card itself
+// parks the card forever (OTTR-1540, 1595, 1633) — a card cannot wait on its own
+// report, and a child that waits on its filing parent deadlocks. Both tools refuse
+// the self id before anything records or files; the settle's badDep backstop stays.
+// The match is trim + case-insensitive (the shared id normalization); another
+// card's id passes. OTTR_TASK_ID is read per call like pinnedName: the env is fixed
+// for the run, but tests set it after load.
+function dependsOnSelfError(dependsOn: unknown): string | null {
+	const own = (process.env.OTTR_TASK_ID ?? "").trim();
+	// No own id (a run without board coordinates): nothing to refuse here.
+	if (own === "") return null;
+	const self = parseDependsOn({ dependsOn }).some(
+		(id) => id.toLowerCase() === own.toLowerCase(),
+	);
+	return self
+		? `Error: dependsOn names this card itself (#${own}). A card cannot wait on its own report; remove the self id and call the tool again.`
+		: null;
+}
+
 // A GitHub `owner/repo`: the trending scout's tools name repos this way.
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
@@ -1532,13 +1552,18 @@ export default function (pi: Pi) {
 				.optional()
 				.describe(
 					"needs_you only: id of a card in this or another project whose done state releases this park. The board queues this card with a fixed resume message when that card reaches done or is cancelled. A card already done or cancelled when the park lands queues at the next tick.",
-				),
+					),
 		}),
 		loadMode: "essential",
 		approval: "read",
 		async execute(toolCallId: string, params: ReportParams) {
 			const bridge = evalBridgeRefusal(toolCallId, "report_outcome");
 			if (bridge !== null) return textResult(bridge);
+			// The dependsOn self-refusal (docs/specs/waiting-cards.md section 6) before
+			// anything records: a thrown error is not recorded, so the agent fixes the
+			// ids and calls the tool again.
+			const selfDep = dependsOnSelfError(params.dependsOn);
+			if (selfDep !== null) throw new Error(selfDep);
 			const resumeRefusal = await resumeFieldsRefusal(params);
 			if (resumeRefusal !== null) throw new Error(resumeRefusal);
 			await ensureNamedSession(pi);
@@ -1734,6 +1759,10 @@ export default function (pi: Pi) {
 			const env = requireBoardEnv();
 			if ("error" in env) return textResult(env.error);
 			const { base, project, parent, token } = env;
+			// The dependsOn self-refusal (docs/specs/waiting-cards.md section 6) before
+			// anything files: a child that waits on its filing parent deadlocks.
+			const selfDep = dependsOnSelfError(params.dependsOn);
+			if (selfDep !== null) return textResult(selfDep);
 			const error = createTaskValidationError(params);
 			if (error !== null) return textResult(error);
 			const target = trimmed(params.project);

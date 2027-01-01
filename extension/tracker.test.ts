@@ -692,6 +692,87 @@ describe("report_outcome validates the needs_you resume fields in-turn", () => {
 	});
 });
 
+// docs/specs/waiting-cards.md section 6: a dependsOn that names the card itself
+// parks the card forever (OTTR-1540, 1595, 1633), so both tools refuse the self id
+// inside the turn, before anything records or files; the settle's badDep backstop
+// stays. The match is trim + case-insensitive; another card's id passes.
+describe("dependsOn refuses the card itself", () => {
+	beforeEach(() => {
+		setEnv({
+			OTTR_BOARD_URL: "http://127.0.0.1:4747",
+			OTTR_PROJECT: "ottr",
+			OTTR_TASK_ID: "OTTR-1",
+		});
+	});
+
+	test("report_outcome throws the exact error and records nothing", async () => {
+		const tools = await freshTools();
+		currentSessionName = "Self dependency";
+		await expect(
+			tools.report_outcome!.execute("t1", {
+				status: "needs_you",
+				summary: "parked",
+				dependsOn: [" ottr-1 "],
+			}),
+		).rejects.toThrow(
+			"Error: dependsOn names this card itself (#OTTR-1). A card cannot wait on its own report; remove the self id and call the tool again.",
+		);
+		// reported stays false: session_stop still blocks for the missing outcome.
+		const stop = stopHandlers[0]?.() as { decision?: string } | undefined;
+		expect(stop?.decision).toBe("block");
+	});
+
+	test("create_task refuses the filing before any HTTP call", async () => {
+		const tools = await freshTools();
+		let called = false;
+		globalThis.fetch = (async () => {
+			called = true;
+			return new Response(JSON.stringify({ id: "x" }), { status: 200 });
+		}) as unknown as typeof fetch;
+		const out = await tools.create_task!.execute("t1", {
+			prompt: `p${acceptance}`,
+			dependsOn: [" ottr-1 "],
+		});
+		expect(text(out)).toBe(
+			"Error: dependsOn names this card itself (#OTTR-1). A card cannot wait on its own report; remove the self id and call the tool again.",
+		);
+		expect(called).toBe(false);
+	});
+
+	test("another card's id passes both tools", async () => {
+		const tools = await freshTools();
+		currentSessionName = "Sibling hold";
+		expect(
+			text(
+				await tools.report_outcome!.execute("t1", {
+					status: "needs_you",
+					summary: "parked",
+					dependsOn: ["OTTR-2"],
+				}),
+			),
+		).toBe("Outcome recorded: needs_you");
+		let seen: { url: string; body: unknown } | null = null;
+		globalThis.fetch = (async (url: string | URL, init: RequestInit) => {
+			seen = { url: String(url), body: JSON.parse(String(init.body)) };
+			return new Response(JSON.stringify({ id: "child1" }), { status: 200 });
+		}) as unknown as typeof fetch;
+		expect(
+			text(
+				await tools.create_task!.execute("t1", {
+					prompt: `p${acceptance}`,
+					dependsOn: ["OTTR-2"],
+				}),
+			),
+		).toContain("child1");
+		expect(seen!.url).toBe("http://127.0.0.1:4747/api/projects/ottr/tasks");
+		expect(seen!.body).toEqual({
+			prompt: `p${acceptance}`,
+			followUpOf: "OTTR-1",
+			dependsOn: ["OTTR-2"],
+		});
+	});
+});
+
 describe("create_task tool", () => {
 	test("registers headless-safe like the other board tools", () => {
 		const tools = fakePi();

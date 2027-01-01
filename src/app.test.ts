@@ -2919,7 +2919,11 @@ describe("task routes", () => {
 		expect(await errorOf(again)).toBe("task is not waiting for you");
 	});
 
-	test("the three fixed options decide their leads; Not sure and free text only record (OTTR-1227)", async () => {
+	/** The strict-labels refusal body (docs/specs/waiting-cards.md §3). */
+	const refusedAnswer = (question: string) =>
+		`No accepted option matched for "${question}". Answer exactly "${LEAD_APPLIES_OPTION}" or "${LEAD_NOT_APPLY_OPTION}" (for "${question}": <label>). Your answer was not recorded.`;
+
+	test("the accepted labels decide their leads; the unanswered question stays open (OTTR-1227)", async () => {
 		const { lead1, lead2, lead3, ask } = await seedLeadAskThree();
 		const res = await post(`/api/projects/p1/tasks/${ask.id}/reply`, {
 			text: `${askAnswerLine(
@@ -2928,7 +2932,7 @@ describe("task routes", () => {
 			)}\n${askAnswerLine(
 				`Q two? (card #${lead2.id})`,
 				LEAD_NOT_APPLY_OPTION,
-			)}\n${askAnswerLine(`Q three? (card #${lead3.id})`, LEAD_UNSURE_OPTION)}`,
+			)}`,
 		});
 		expect(res.status).toBe(200);
 		// Applies queues the lead like a confirmed verdict.
@@ -2941,47 +2945,80 @@ describe("task routes", () => {
 		expect(two.needsReason).toBe(
 			`Cancelled by the user's answer to the review's question: ${LEAD_NOT_APPLY_OPTION}`,
 		);
-		// Not sure records a note and keeps the deployment question open.
+		// The question without an answer line keeps its lead waiting, untouched.
 		const three = (await store.getTask(lead3.id))!;
 		expect(three.stage).toBe("todo");
 		expect(three.state).toBe("queued");
 		expect(three.waitsValidation).toBe(true);
 		expect(three.cancelledAt).toBeNull();
-		expect(three.details).toBe(
-			`\n\nThe user answered the review's question: ${LEAD_UNSURE_OPTION}`,
-		);
+		expect(three.details).toBeNull();
 		const waiting = (await store.getTask(ask.id))!;
 		expect(waiting.stage).toBe("backlog");
 		expect(waiting.state).toBe("needs_you");
 		expect(waiting.asked?.map((q) => q.question)).toEqual([
 			`Q three? (card #${lead3.id})`,
 		]);
-		// A free-text answer to the same question records and leaves the lead open.
-		const free = await seedLeadAskOne();
-		const res2 = await post(`/api/projects/p1/tasks/${free.ask.id}/reply`, {
-			text: "only behind our staging proxy",
-		});
-		expect(res2.status).toBe(200);
-		const freeLead = (await store.getTask(free.lead1.id))!;
-		expect(freeLead.stage).toBe("todo");
-		expect(freeLead.state).toBe("queued");
-		expect(freeLead.waitsValidation).toBe(true);
-		expect(freeLead.cancelledAt).toBeNull();
-		expect(freeLead.details).toBe(
-			"\n\nThe user answered the review's question: only behind our staging proxy",
-		);
-		expect((await store.getTask(free.ask.id))!.state).toBe("needs_you");
-		expect((await store.getTask(free.ask.id))!.asked).toHaveLength(1);
 	});
 
-	test("mixed and partial deployment replies retain only unresolved questions in order (OTTR-1350)", async () => {
+	test("a Not sure answer refuses the reply and records nothing", async () => {
+		const { lead1, lead2, ask } = await seedLeadAsk();
+		const res = await post(`/api/projects/p1/tasks/${ask.id}/reply`, {
+			text: askAnswerLine(`Q one? (card #${lead1.id})`, LEAD_UNSURE_OPTION),
+		});
+		expect(res.status).toBe(400);
+		expect(await errorOf(res)).toBe(
+			refusedAnswer(`Q one? (card #${lead1.id})`),
+		);
+		// Nothing recorded: the lead keeps its state with no details segment.
+		const one = (await store.getTask(lead1.id))!;
+		expect(one.stage).toBe("todo");
+		expect(one.state).toBe("queued");
+		expect(one.waitsValidation).toBe(true);
+		expect(one.cancelledAt).toBeNull();
+		expect(one.details).toBeNull();
+		// The question without an answer line touches nothing.
+		const two = (await store.getTask(lead2.id))!;
+		expect(two.cancelledAt).toBeNull();
+		expect(two.details).toBeNull();
+		// The ask stays open exactly as before the refused reply.
+		const card = (await store.getTask(ask.id))!;
+		expect(card.state).toBe("needs_you");
+		expect(card.stage).toBe("backlog");
+		expect(card.doneAt).toBeNull();
+		expect(card.asked).toHaveLength(2);
+		expect(card.needsReason).toBe(
+			"Wants your answer: 2 questions about the review's needs-validation leads",
+		);
+	});
+
+	test("a multi-question reply with one bad answer records nothing anywhere", async () => {
+		const { lead1, lead2, ask } = await seedLeadAsk();
+		const res = await post(`/api/projects/p1/tasks/${ask.id}/reply`, {
+			text: `${askAnswerLine(`Q one? (card #${lead1.id})`, LEAD_APPLIES_OPTION)}\n${askAnswerLine(`Q two? (card #${lead2.id})`, "not my area")}`,
+		});
+		expect(res.status).toBe(400);
+		expect(await errorOf(res)).toBe(
+			refusedAnswer(`Q two? (card #${lead2.id})`),
+		);
+		// Atomic: the valid Applies answer did not land either.
+		const one = (await store.getTask(lead1.id))!;
+		expect(one.prompt).toBe("Needs validation: confirm the proxy allowlist");
+		expect(one.waitsValidation).toBe(true);
+		expect(one.details).toBeNull();
+		const two = (await store.getTask(lead2.id))!;
+		expect(two.cancelledAt).toBeNull();
+		expect(two.details).toBeNull();
+		const card = (await store.getTask(ask.id))!;
+		expect(card.state).toBe("needs_you");
+		expect(card.doneAt).toBeNull();
+		expect(card.asked).toHaveLength(2);
+	});
+
+	test("partial replies retain only unresolved questions in order (OTTR-1350)", async () => {
 		const { lead1, lead2, lead3, ask } = await seedLeadAskThree();
 		const questions = (await store.getTask(ask.id))!.asked!;
 		const first = await post(`/api/projects/p1/tasks/${ask.id}/reply`, {
-			text: [
-				askAnswerLine(questions[0]!.question, LEAD_UNSURE_OPTION),
-				askAnswerLine(questions[1]!.question, LEAD_APPLIES_OPTION),
-			].join("\n"),
+			text: askAnswerLine(questions[1]!.question, LEAD_APPLIES_OPTION),
 		});
 		expect(first.status).toBe(200);
 		expect((await store.getTask(ask.id))!.asked).toEqual([
@@ -2990,20 +3027,17 @@ describe("task routes", () => {
 		]);
 		const resolvedPrompt = (await store.getTask(lead2.id))!.prompt;
 		const second = await post(`/api/projects/p1/tasks/${ask.id}/reply`, {
-			text: askAnswerLine(questions[2]!.question, "The owner must check"),
-		});
-		expect(second.status).toBe(200);
-		expect((await store.getTask(ask.id))!.asked).toEqual([
-			questions[0]!,
-			questions[2]!,
-		]);
-		const third = await post(`/api/projects/p1/tasks/${ask.id}/reply`, {
 			text: askAnswerLine(questions[0]!.question, LEAD_NOT_APPLY_OPTION),
 		});
-		expect(third.status).toBe(200);
+		expect(second.status).toBe(200);
 		expect((await store.getTask(ask.id))!.asked).toEqual([questions[2]!]);
+		const third = await post(`/api/projects/p1/tasks/${ask.id}/reply`, {
+			text: askAnswerLine(questions[2]!.question, LEAD_APPLIES_OPTION),
+		});
+		expect(third.status).toBe(200);
+		expect((await store.getTask(ask.id))!.asked).toBeNull();
+		expect((await store.getTask(ask.id))!.stage).toBe("done");
 		expect((await store.getTask(lead1.id))!.cancelledAt).not.toBeNull();
-		expect((await store.getTask(lead3.id))!.waitsValidation).toBe(true);
 		expect((await store.getTask(lead2.id))!.prompt).toBe(resolvedPrompt);
 		expect((await store.getTask(lead2.id))!.details).toBeNull();
 	});
@@ -3031,7 +3065,7 @@ describe("task routes", () => {
 		expect(two.needsReason).toContain("fixed in v2");
 	});
 
-	test("a lead-question free-text answer records a note and keeps both questions open", async () => {
+	test("a lead-question free-text answer refuses the reply and keeps both questions open", async () => {
 		const { lead1, lead2, ask } = await seedLeadAsk();
 		const res = await post(`/api/projects/p1/tasks/${ask.id}/reply`, {
 			text: askAnswerLine(
@@ -3039,21 +3073,22 @@ describe("task routes", () => {
 				"only behind our staging proxy",
 			),
 		});
-		expect(res.status).toBe(200);
+		expect(res.status).toBe(400);
+		expect(await errorOf(res)).toBe(
+			refusedAnswer(`Q one? (card #${lead1.id})`),
+		);
 		const one = (await store.getTask(lead1.id))!;
 		expect(one.stage).toBe("todo");
 		expect(one.state).toBe("queued");
 		expect(one.cancelledAt).toBeNull();
-		expect(one.details).toBe(
-			"\n\nThe user answered the review's question: only behind our staging proxy",
-		);
+		expect(one.details).toBeNull();
 		// The question without an answer line touches nothing.
 		const two = (await store.getTask(lead2.id))!;
 		expect(two.stage).toBe("todo");
 		expect(two.state).toBe("queued");
 		expect(two.cancelledAt).toBeNull();
 		expect(two.details).toBeNull();
-		// Uncertain and unanswered questions both stay open.
+		// Both questions stay open exactly as before the refused reply.
 		const card = (await store.getTask(ask.id))!;
 		expect(card.state).toBe("needs_you");
 		expect(card.stage).toBe("backlog");
@@ -3063,7 +3098,7 @@ describe("task routes", () => {
 			expect.objectContaining({ question: `Q two? (card #${lead2.id})` }),
 		]);
 		expect(card.needsReason).toBe(
-			`Waiting for answers to 2 of 2 questions: Q1 "Q one? (card #${lead1.id})", Q2 "Q two? (card #${lead2.id})"`,
+			"Wants your answer: 2 questions about the review's needs-validation leads",
 		);
 	});
 
@@ -3129,34 +3164,37 @@ describe("task routes", () => {
 		expect(done.asked).toBeNull();
 	});
 
-	test("a one-question card keeps raw free text in the lead's details", async () => {
+	test("a one-question card refuses raw free text", async () => {
 		const { lead1, ask } = await seedLeadAskOne();
 		const res = await post(`/api/projects/p1/tasks/${ask.id}/reply`, {
 			text: "only behind our staging proxy",
 		});
-		expect(res.status).toBe(200);
+		expect(res.status).toBe(400);
+		expect(await errorOf(res)).toBe(
+			refusedAnswer(`Q one? (card #${lead1.id})`),
+		);
 		const one = (await store.getTask(lead1.id))!;
 		expect(one.stage).toBe("todo");
 		expect(one.state).toBe("queued");
 		expect(one.cancelledAt).toBeNull();
-		expect(one.details).toBe(
-			"\n\nThe user answered the review's question: only behind our staging proxy",
-		);
+		expect(one.details).toBeNull();
 		expect((await store.getTask(ask.id))?.state).toBe("needs_you");
+		expect((await store.getTask(ask.id))?.asked).toHaveLength(1);
 	});
 
-	test("the drawer's Approve text records on the lead instead of vanishing", async () => {
+	test("the drawer's Approve text is refused like any free-text answer", async () => {
 		const { lead1, ask } = await seedLeadAskOne();
 		const res = await post(`/api/projects/p1/tasks/${ask.id}/reply`, {
 			text: "Approve",
 		});
-		expect(res.status).toBe(200);
+		expect(res.status).toBe(400);
+		expect(await errorOf(res)).toBe(
+			refusedAnswer(`Q one? (card #${lead1.id})`),
+		);
 		const one = (await store.getTask(lead1.id))!;
 		expect(one.stage).toBe("todo");
 		expect(one.cancelledAt).toBeNull();
-		expect(one.details).toBe(
-			"\n\nThe user answered the review's question: Approve",
-		);
+		expect(one.details).toBeNull();
 		const waiting = (await store.getTask(ask.id))!;
 		expect(waiting.stage).toBe("backlog");
 		expect(waiting.state).toBe("needs_you");
@@ -15924,7 +15962,7 @@ describe("waiting lead validate route and guards (OTTR-1252)", () => {
 
 	for (const uncertain of [LEAD_UNSURE_OPTION, "I need the deployment owner"])
 		for (const definitive of [LEAD_APPLIES_OPTION, LEAD_NOT_APPLY_OPTION])
-			test(`${uncertain} keeps the real question available for ${definitive} (OTTR-1350)`, async () => {
+			test(`${uncertain} is refused and keeps the real question available for ${definitive} (OTTR-1350)`, async () => {
 				const { lead, ask } = await seedWaitingLeadAsk();
 				await store.updateTask(lead.id, {
 					prompt:
@@ -15935,11 +15973,12 @@ describe("waiting lead validate route and guards (OTTR-1252)", () => {
 					post(`/api/projects/p1/tasks/${ask.id}/reply`, {
 						text: askAnswerLine(question, answer),
 					});
-				expect((await reply(uncertain)).status).toBe(200);
+				// The uncertain answer records nothing; the question stays open.
+				expect((await reply(uncertain)).status).toBe(400);
 				const waiting = (await store.getTask(lead.id))!;
 				expect(waiting.waitsValidation).toBe(true);
 				expect(waiting.cancelledAt).toBeNull();
-				expect(waiting.details).toContain(uncertain);
+				expect(waiting.details).toBeNull();
 				const open = (await store.getTask(ask.id))!;
 				expect(open.state).toBe("needs_you");
 				expect(open.asked?.map((q) => q.question)).toEqual([question]);
