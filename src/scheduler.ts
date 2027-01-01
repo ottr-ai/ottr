@@ -979,6 +979,37 @@ export interface PickOptions {
 	crossDeps?: DepIndex;
 }
 
+/** The queue rules every picker shares: a drain's `only`, and the card's own holdUntil. */
+function mayStart(
+	t: Pick<Task, "id" | "holdUntil">,
+	o: PickOptions,
+	now: number,
+): boolean {
+	return (
+		(o.only === undefined || t.id === o.only) &&
+		(t.holdUntil === null || t.holdUntil <= now)
+	);
+}
+
+/** A merging card that no open review holds and whose dependencies are done. */
+function mergeReady(
+	live: ListedTask[],
+	t: ListedTask,
+	o: PickOptions,
+): boolean {
+	return (
+		t.stage === "merging" &&
+		mergeHold(live, t, {
+			// Same default as pickRunnable's holdUntil check: the cap runs on real
+			// time unless the caller pins a clock.
+			now: o.now ?? Date.now(),
+			mainUnpushed: o.mainUnpushed === true,
+			prMode: o.prMode === true,
+		}) === null &&
+		depHold(live, t, o.crossDeps) === null
+	);
+}
+
 /** The oldest queued merge that no open review holds and whose dependencies are done; null
  * when a merge turn already runs or nothing qualifies. A queued merge re-runs even while the
  * card carries an open PR (OTTR-799's re-ship); an idle PR card never qualifies because it
@@ -990,20 +1021,66 @@ function mergeSlot(
 	o: PickOptions,
 ): ListedTask | null {
 	if (running.some((t) => t.stage === "merging")) return null;
+	return queued.find((t) => mergeReady(live, t, o)) ?? null;
+}
+
+/** A merge turn with nothing special about it: no review or release, no pull request, no
+ * approved or parked hold, and no instruction of a person ("." only continues the turn).
+ * Only such a card leads a batch or rides in one (docs/specs/merge-batch.md). */
+export function plainMerge(
+	t: Pick<
+		Task,
+		| "cancelledAt"
+		| "stage"
+		| "kind"
+		| "releaseVersion"
+		| "prNumber"
+		| "updateMergeHead"
+		| "forkMergeHead"
+		| "holdHead"
+		| "pendingBy"
+		| "pendingPrompt"
+	>,
+): boolean {
 	return (
-		queued.find(
-			(t) =>
-				t.stage === "merging" &&
-				mergeHold(live, t, {
-					// Same default as pickRunnable's holdUntil check: the cap runs on real
-					// time unless the caller pins a clock.
-					now: o.now ?? Date.now(),
-					mainUnpushed: o.mainUnpushed === true,
-					prMode: o.prMode === true,
-				}) === null &&
-				depHold(live, t, o.crossDeps) === null,
-		) ?? null
+		t.stage === "merging" &&
+		t.cancelledAt === null &&
+		!isReview(t) &&
+		t.prNumber === null &&
+		t.updateMergeHead === null &&
+		t.forkMergeHead === null &&
+		t.holdHead === null &&
+		!(
+			t.pendingBy === "user" &&
+			t.pendingPrompt !== null &&
+			t.pendingPrompt !== "."
+		)
 	);
+}
+
+/** The queued merges the lead's merge turn may carry, in queue order. Pure. The lead's own
+ * running turn holds none of them: the one-merge-at-a-time rule does not apply here. */
+export function mergeCompanions(
+	tasks: ListedTask[],
+	leadId: string,
+	o: PickOptions & { mergeBatch: number },
+): ListedTask[] {
+	if (o.prMode === true || o.mergeBatch <= 1) return [];
+	const live = tasks.filter((t) => t.cancelledAt === null);
+	const now = o.now ?? Date.now();
+	return queueOrder(tasks)
+		.filter(
+			(t) =>
+				t.id !== leadId &&
+				mayStart(t, o, now) &&
+				plainMerge(t) &&
+				// A recovery (for example a red gate) needs its own turn first.
+				t.pushRetries === 0 &&
+				// A lead's branch already holds the commits of its own companions.
+				(t.mergeBatch ?? []).length === 0 &&
+				mergeReady(live, t, o),
+		)
+		.slice(0, o.mergeBatch - 1);
 }
 
 /** The queued grill card when no grill runs and a slot is free; null otherwise. A drain
@@ -1083,11 +1160,7 @@ export function pickRunnable(
 	if (free <= 0) return [];
 
 	const now = o.now ?? Date.now();
-	const ready = queueOrder(tasks).filter(
-		(t) =>
-			(o.only === undefined || t.id === o.only) &&
-			(t.holdUntil === null || t.holdUntil <= now),
-	);
+	const ready = queueOrder(tasks).filter((t) => mayStart(t, o, now));
 	// OTTR-1677 rule B (docs/specs/scheduler-release-first.md): a live release's
 	// card and its open findings go to the front of the queue list; the pickers
 	// then walk this one list lazily as before. Within the release's own cards,
@@ -1143,8 +1216,7 @@ export function pickLowPriority(
 		queueOrder(tasks).find(
 			(t) =>
 				t.kind === "trending" &&
-				(o.only === undefined || t.id === o.only) &&
-				(t.holdUntil === null || t.holdUntil <= now) &&
+				mayStart(t, o, now) &&
 				(t.stage === "todo" || t.stage === "in_progress") &&
 				depHold(live, t, o.crossDeps) === null,
 		) ?? null

@@ -267,6 +267,9 @@ export interface GithubFacts {
 export interface ProjectSettings {
 	/** Running omp processes per project (work + merge turns); null = no cap. */
 	maxParallel: number | null;
+	/** Finished cards one merge turn may carry, its own card included (1 to 10; 1 = each
+	 * card merges alone; docs/specs/merge-batch.md). */
+	mergeBatch: number;
 	/** Extra relative paths copied into each new worktree (besides untracked AGENTS.md and .omp/). */
 	copyExtra: string[];
 	/** Name the board shows instead of the folder name; null = folder name. The folder name stays the project's id. */
@@ -917,6 +920,10 @@ export interface Task {
 	 * id matches, so a granted run (suite ran, next class queued) is not a jam. Any
 	 * other value is a past turn's and stays inert. Store column gate_slot_grant_turn. */
 	gateSlotGrantTurn: number | null;
+	/** OTTR-1758: the finished cards this card's merge turn also carries
+	 * (docs/specs/merge-batch.md); null = not chosen yet, [] = chosen, none.
+	 * Store column merge_batch (JSON). */
+	mergeBatch: MergeCompanion[] | null;
 	/** Manual triage rank; null = unrated. Overview triage sorts P0 first, unrated last. */
 	priority: Priority | null;
 	/** Close-candidate nomination: the reason this card is a duplicate, superseded, or drifted; null = not nominated. */
@@ -974,6 +981,14 @@ export type ProductionCheck =
 	| { kind: "needsReason"; pattern: string }
 	| { kind: "log"; pattern: string }
 	| { kind: "notice"; notice: ProductionNoticeKind };
+
+/** One card that another card's merge turn carries (docs/specs/merge-batch.md): its branch
+ * head at the choice, and the merge base of that head and the target. */
+export interface MergeCompanion {
+	id: string;
+	base: string;
+	head: string;
+}
 
 /** OTTR-1367: the watch record of one production check. */
 export interface ProductionCheckState {

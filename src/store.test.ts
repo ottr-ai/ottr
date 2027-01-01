@@ -2770,6 +2770,7 @@ describe("settings", () => {
 		store = await open(dir);
 		expect(await store.getSettings()).toEqual({
 			maxParallel: 3,
+			mergeBatch: 1,
 			copyExtra: [],
 			displayName: "Ottr",
 			iconText: null,
@@ -2825,6 +2826,7 @@ describe("settings", () => {
 		});
 		expect(await store.getSettings()).toEqual({
 			maxParallel: 3,
+			mergeBatch: 1,
 			copyExtra: [],
 			displayName: null,
 			iconText: null,
@@ -3384,6 +3386,34 @@ describe("proposal summary column", () => {
 		const store = await open(dir);
 		const task = await store.getTask("abc12345");
 		expect(task?.proposalSummary).toBeNull();
+		await store.close();
+	});
+});
+
+describe("merge_batch column (OTTR-1758)", () => {
+	test("an older database converges, and the list round-trips after a reopen", async () => {
+		const dir = join(root, "merge-batch-legacy");
+		let store = await open(dir);
+		const { id } = await store.createTask("older card");
+		await store.close();
+		const db = new Database(join(dir, ".tasks", "tasks.db"));
+		db.exec("ALTER TABLE tasks DROP COLUMN merge_batch");
+		db.close();
+		store = await open(dir);
+		expect((await store.getTask(id))?.mergeBatch).toBeNull();
+		// An empty list is a choice ("none"), so it must not read back as null.
+		for (const mergeBatch of [
+			[{ id: "OTTR-2", base: "b1", head: "h1" }],
+			[],
+			null,
+		]) {
+			await store.updateTask(id, { mergeBatch });
+			await store.close();
+			store = await open(dir);
+			expect((await store.getTask(id))?.mergeBatch).toEqual(mergeBatch);
+			const listed = (await store.listTasks()).find((t) => t.id === id);
+			expect(listed?.mergeBatch).toEqual(mergeBatch);
+		}
 		await store.close();
 	});
 });

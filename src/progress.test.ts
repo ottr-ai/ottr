@@ -14,6 +14,7 @@ function done(id: string, project: string, commits: number | null): Task {
 		retroBatch: null,
 		checkRetries: null,
 		gateSlotGrantTurn: null,
+		mergeBatch: null,
 		stage: "done",
 		state: "idle",
 		needsReason: null,

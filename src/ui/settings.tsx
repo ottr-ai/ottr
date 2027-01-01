@@ -9498,45 +9498,74 @@ function ProjectMergingCard({
 	send: (patch: Record<string, unknown>) => Promise<ProjectView>;
 	act: Act;
 }) {
+	const [batch, setBatch] = useState(String(st.mergeBatch));
+	useEffect(() => setBatch(String(st.mergeBatch)), [st.mergeBatch]);
+	// Never clamped: the input's own limits and the server refuse a value out of range.
+	const mergeBatch = Number(batch);
 	return (
-		<SettingsCard
+		<SaveCard
 			id="project-merging-section"
+			act={act}
+			dirty={mergeBatch !== st.mergeBatch}
+			save={() => send({ mergeBatch })}
 			title="Merging"
 			status={onChip([st.prMode, st.holdUpdateMerges, st.forkMergeHold])}
 		>
-			<div className="alate-def-rows">
-				{/* U7: hold update-card merges at needs_you until a reply approves them. */}
-				<CheckRow
-					settingKey="holdUpdateMerges"
-					name={UPDATE_HOLD_NAME}
-					desc={UPDATE_HOLD_DESC}
-					checked={st.holdUpdateMerges}
-					save={(v) => send({ holdUpdateMerges: v })}
-					act={act}
-				/>
-				{/* OTTR-689: hold fork-born card merges at needs_you until a reply approves them. */}
-				<CheckRow
-					settingKey="forkMergeHold"
-					name={FORK_HOLD_NAME}
-					desc={`${FORK_HOLD_DESC}. Turning this off does not release cards that already wait`}
-					checked={st.forkMergeHold}
-					save={(v) => send({ forkMergeHold: v })}
-					act={act}
-				/>
-				{/* Legacy last: the default merge flow reads first. */}
-				<CheckRow
-					settingKey="prMode"
-					name="PR mode"
-					tag="Legacy"
-					tagTone="warn"
-					desc={`${PR_MODE_LEGACY}${project.github === null ? "Needs a GitHub remote. " : ""}${PR_MODE_DESC}`}
-					checked={st.prMode}
-					disabled={project.github === null && !st.prMode}
-					save={(v) => send({ prMode: v })}
-					act={act}
-				/>
-			</div>
-		</SettingsCard>
+			{(save) => (
+				<>
+					<DefRow
+						settingKey="mergeBatch"
+						name="Finished cards per merge turn"
+						action={save}
+						shape="1 = each card merges alone."
+					>
+						<label>
+							<input
+								type="number"
+								min={1}
+								max={10}
+								step={1}
+								required
+								disabled={st.prMode}
+								value={batch}
+								onChange={(e) => setBatch(e.target.value)}
+								aria-label="Finished cards per merge turn"
+							/>
+						</label>
+					</DefRow>
+					{/* U7: hold update-card merges at needs_you until a reply approves them. */}
+					<CheckRow
+						settingKey="holdUpdateMerges"
+						name={UPDATE_HOLD_NAME}
+						desc={UPDATE_HOLD_DESC}
+						checked={st.holdUpdateMerges}
+						save={(v) => send({ holdUpdateMerges: v })}
+						act={act}
+					/>
+					{/* OTTR-689: hold fork-born card merges at needs_you until a reply approves them. */}
+					<CheckRow
+						settingKey="forkMergeHold"
+						name={FORK_HOLD_NAME}
+						desc={`${FORK_HOLD_DESC}. Turning this off does not release cards that already wait`}
+						checked={st.forkMergeHold}
+						save={(v) => send({ forkMergeHold: v })}
+						act={act}
+					/>
+					{/* Legacy last: the default merge flow reads first. */}
+					<CheckRow
+						settingKey="prMode"
+						name="PR mode"
+						tag="Legacy"
+						tagTone="warn"
+						desc={`${PR_MODE_LEGACY}${project.github === null ? "Needs a GitHub remote. " : ""}${PR_MODE_DESC}`}
+						checked={st.prMode}
+						disabled={project.github === null && !st.prMode}
+						save={(v) => send({ prMode: v })}
+						act={act}
+					/>
+				</>
+			)}
+		</SaveCard>
 	);
 }
 

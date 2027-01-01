@@ -1,4 +1,4 @@
-import type { Stage, Task, Turn, TurnKind } from "./types.ts";
+import type { MergeCompanion, Stage, Task, Turn, TurnKind } from "./types.ts";
 
 const STAGE_LABEL: Record<Stage, string> = {
 	todo: "todo",
@@ -109,12 +109,24 @@ ${ONE_SHOT}`;
 
 export const RESEARCH_REPORT = "research-report.md";
 
+/** The merge prompt's block for the cards this turn carries; "" without any. Wording
+ * approved by the owner (OTTR-1758). */
+function batchBlock(batch: readonly MergeCompanion[]): string {
+	if (batch.length === 0) return "";
+	return `
+These finished cards wait behind you, and their checks have passed. Take them with you on top of your rebased branch, in this order:
+${batch.map((c) => `- ${c.id}: git cherry-pick ${c.base}..${c.head}`).join("\n")}
+Do not change their commits. When a cherry-pick conflicts, resolve it when both intents are clear; else run git cherry-pick --abort and leave that card out. Run the gates one time, on the result, with the tests of all these cards. When a failure belongs to one of them, remove its commits from your branch: that card then merges alone. Name the carried cards in the report.`;
+}
+
 export function mergePrompt(o: {
 	branch: string;
 	target: string;
 	pr?: boolean;
 	/** The agent-data project: the turn gets SYNC_GATE_RULE. */
 	syncGate?: boolean;
+	/** The finished cards this turn carries (docs/specs/merge-batch.md). */
+	batch?: readonly MergeCompanion[];
 }): string {
 	const targetBranch = o.target.startsWith("origin/")
 		? o.target.slice("origin/".length)
@@ -122,7 +134,7 @@ export function mergePrompt(o: {
 	const prMode = o.pr === true;
 	return `Your turn to integrate ${o.branch}: rebase onto ${o.target} (resolve conflicts keeping both intents), then re-run the project's verification.
 ${CHERRY_PICK_STATE_RULE}
-If the rebase pulled in commits that touch dependencies, install again in locked/frozen mode before re-running the gates.
+If the rebase pulled in commits that touch dependencies, install again in locked/frozen mode before re-running the gates.${batchBlock(o.batch ?? [])}
 Before you integrate, run the diff-security-review skill on the branch diff against the target (docs-only diffs skip it); a confirmed high or medium finding blocks the merge: fix it on the branch and re-run the gates, or call report_outcome with needs_you. If this runner lacks the skill, report needs_you: Alate provisioning installs it.
 ${
 	prMode

@@ -83,6 +83,7 @@ import type {
 	ForkHoldState,
 	GateAssumption,
 	ListedTask,
+	MergeCompanion,
 	OutcomeStatus,
 	ProductionCheck,
 	ProductionCheckState,
@@ -145,6 +146,7 @@ export interface GateSlotView {
 export const DEFAULT_SETTINGS: ProjectSettings = {
 	// No per-project cap: the board-wide runner cap is the one limit by default.
 	maxParallel: null,
+	mergeBatch: 1,
 	copyExtra: [],
 	displayName: null,
 	iconText: null,
@@ -233,7 +235,8 @@ const TASKS_DDL = `CREATE TABLE IF NOT EXISTS tasks (
   insertion_ordinal INTEGER,
   hold_kind TEXT,
   check_retries INTEGER,
-  gate_slot_grant_turn INTEGER
+  gate_slot_grant_turn INTEGER,
+  merge_batch TEXT
 )`;
 /** The pr_review_runs table DDL, kept separate so the shape migration below reuses the exact shape. */
 const PR_REVIEW_RUNS_DDL = `CREATE TABLE IF NOT EXISTS pr_review_runs (
@@ -507,6 +510,7 @@ interface TaskRow {
 	hold_kind: string | null;
 	check_retries: number | null;
 	gate_slot_grant_turn: number | null;
+	merge_batch: string | null;
 	proposal_summary: string | null;
 	production_check: string | null;
 	production_check_state: string | null;
@@ -897,6 +901,10 @@ function toListedTask(
 		holdKind: r.hold_kind,
 		checkRetries: r.check_retries,
 		gateSlotGrantTurn: r.gate_slot_grant_turn,
+		mergeBatch:
+			r.merge_batch === null
+				? null
+				: (JSON.parse(r.merge_batch) as MergeCompanion[]),
 		proposalSummary: parseProposalSummary(r.proposal_summary),
 		retroBatch: parseRetroBatch(r.retro_batch),
 		findingsCheckedAt: r.findings_checked_at,
@@ -1490,6 +1498,7 @@ const TASK_COLUMNS: Record<keyof TaskPatch, string> = {
 	holdKind: "hold_kind",
 	checkRetries: "check_retries",
 	gateSlotGrantTurn: "gate_slot_grant_turn",
+	mergeBatch: "merge_batch",
 	proposalSummary: "proposal_summary",
 	retroBatch: "retro_batch",
 	findingsCheckedAt: "findings_checked_at",
@@ -1813,6 +1822,7 @@ export interface StatEvent {
 // field must declare its shape here or stored values silently keep the default.
 const SETTINGS_SHAPES = {
 	maxParallel: "number|null",
+	mergeBatch: "number",
 	copyExtra: "string[]",
 	displayName: "string",
 	iconText: "string",
@@ -3109,6 +3119,15 @@ export class ProjectStore {
 					cols,
 					"gate_slot_grant_turn",
 					"ALTER TABLE tasks ADD COLUMN gate_slot_grant_turn INTEGER",
+				);
+				// OTTR-1758 (docs/specs/merge-batch.md): the cards this card's merge turn also
+				// carries, nullable JSON text; null = not chosen yet. In TASKS_DDL too, like
+				// gate_slot_grant_turn above.
+				await ProjectStore.addColumn(
+					db,
+					cols,
+					"merge_batch",
+					"ALTER TABLE tasks ADD COLUMN merge_batch TEXT",
 				);
 				await ProjectStore.addColumn(
 					db,

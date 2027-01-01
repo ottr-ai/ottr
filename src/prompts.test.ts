@@ -213,6 +213,33 @@ describe("mergePrompt PR variant", () => {
 	});
 });
 
+describe("mergePrompt batch block (OTTR-1758)", () => {
+	test("names each carried card in order, between the install and the security review", () => {
+		const o = { branch: "ott/x", target: "origin/main" };
+		const plain = mergePrompt(o);
+		expect(mergePrompt({ ...o, batch: [] })).toBe(plain);
+		const block = `These finished cards wait behind you, and their checks have passed. Take them with you on top of your rebased branch, in this order:
+- OTTR-12: git cherry-pick aaa..bbb
+- OTTR-9: git cherry-pick ccc..ddd
+Do not change their commits. When a cherry-pick conflicts, resolve it when both intents are clear; else run git cherry-pick --abort and leave that card out. Run the gates one time, on the result, with the tests of all these cards. When a failure belongs to one of them, remove its commits from your branch: that card then merges alone. Name the carried cards in the report.
+`;
+		const next = "Before you integrate, run the diff-security-review skill";
+		const at = plain.indexOf(next);
+		expect(plain.slice(0, at)).toEndWith(
+			"install again in locked/frozen mode before re-running the gates.\n",
+		);
+		expect(
+			mergePrompt({
+				...o,
+				batch: [
+					{ id: "OTTR-12", base: "aaa", head: "bbb" },
+					{ id: "OTTR-9", base: "ccc", head: "ddd" },
+				],
+			}),
+		).toBe(plain.slice(0, at) + block + plain.slice(at));
+	});
+});
+
 describe("summary requirement", () => {
 	test("work prompt's ready outcome names the one-line summary", () => {
 		expect(workPrompt({ text: "t", branch: "b", siblings: [] })).toContain(
@@ -1497,6 +1524,7 @@ describe("handoffMarkdown research report", () => {
 		productionCheckState: null,
 		checkRetries: null,
 		gateSlotGrantTurn: null,
+		mergeBatch: null,
 		revision: 1,
 		promptAuthor: "user" as const,
 		gate: null,

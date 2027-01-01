@@ -115,6 +115,7 @@ const appBlock = (): string => {
  *  `over` sets top-level fields, `settings` adds setting keys beside the shared base. */
 const baseSettings = {
 	maxParallel: 2,
+	mergeBatch: 1,
 	copyExtra: [],
 	displayName: null,
 	releaseCommand: null,
@@ -179,6 +180,7 @@ const watchBaseSettings = {
 	dependabotWarn: true,
 	microVm: false,
 	maxParallel: 2,
+	mergeBatch: 1,
 	copyExtra: [],
 	displayName: null,
 	releaseCommand: null,
@@ -893,6 +895,34 @@ describe("ProjectSettingsForm target branch", () => {
 			expect(postBody).not.toBeUndefined();
 			expect(postBody?.displayName).toBe("My Proj");
 			expect(postBody?.taskIdPrefix).toBe("chs");
+		} finally {
+			await unmount();
+		}
+	});
+
+	test("the Merging card shows the saved merge batch and saves a new one", async () => {
+		const posts: Record<string, unknown>[] = [];
+		const saved = projectView({}, { mergeBatch: 3 });
+		const { container, unmount } = await mountForm(
+			saved,
+			projectFormFetch(saved, (body) => posts.push(body)),
+		);
+		try {
+			const input = container.querySelector<HTMLInputElement>(
+				'#project-merging-section input[aria-label="Finished cards per merge turn"]',
+			);
+			if (input === null) throw new Error("merge batch input did not render");
+			expect(input.value).toBe("3");
+			await act(async () => {
+				typeInto(input, "5");
+				onChangeOf(input)({ target: input, currentTarget: input });
+			});
+			const form = container.querySelector("#project-merging-section form");
+			if (form === null) throw new Error("form did not render");
+			await act(async () => {
+				form.dispatchEvent(submitEvent());
+			});
+			expect(posts).toEqual([{ mergeBatch: 5 }]);
 		} finally {
 			await unmount();
 		}

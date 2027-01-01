@@ -50,6 +50,7 @@ function retroTask(p: Partial<Task> = {}): Task {
 		retroBatch: null,
 		checkRetries: null,
 		gateSlotGrantTurn: null,
+		mergeBatch: null,
 		project: "proj",
 		title: `task ${seq}`,
 		prompt: `prompt ${seq}`,

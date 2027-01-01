@@ -473,6 +473,12 @@ export const projectMigrations: readonly PostgresMigration[] = [
 	async (db) => {
 		await db.exec("ALTER TABLE tasks ADD COLUMN depends_why text");
 	},
+	// OTTR-1758 the merge companions (docs/specs/merge-batch.md): the finished cards
+	// this card's merge turn also carries, nullable JSON text. Same additive convergence
+	// as the SQLite ProjectStore.addColumn path; null reads as "not chosen yet".
+	async (db) => {
+		await db.exec("ALTER TABLE tasks ADD COLUMN merge_batch text");
+	},
 ];
 
 /** One legacy backlog lead row's convergence write (OTTR-1252): the waiting

@@ -93,6 +93,8 @@ function burstOps(
 		targetSha: async () => null,
 		targetContains: async () => false,
 		patchesOnTarget: async () => false,
+		mergeCompanionBase: async () => null,
+		batchCarried: async () => false,
 		serverMergePush: async () => ({ status: "skipped" as const }),
 		githubAuthHint: async () => null,
 		fetchOriginBranch: async () => null,

@@ -45,6 +45,7 @@ import {
 import {
 	anchoredGitDirs,
 	archReviewDelta,
+	batchCarried,
 	branchMergedOrGone,
 	branchUnpushed,
 	captureBootDefaultBranches,
@@ -86,6 +87,7 @@ import {
 	isScratchRow,
 	landFileOnTarget,
 	landFilesOnTarget,
+	mergeCompanionBase,
 	mergeHoldLanded,
 	mergeHoldMismatch,
 	openGitStub,
@@ -5651,6 +5653,58 @@ describe("unlinked worktree guards", () => {
 		await must(main, "checkout", "-q", "card");
 		await must(main, "merge", "-q", "--no-edit", "side");
 		expect(await carried()).toBe(false);
+	}, 60_000);
+
+	test("mergeCompanionBase and batchCarried: only work that the target lacks counts", async () => {
+		const main = repo();
+		await must(main, "init", "-q", "-b", "main");
+		const commit = async (file: string, text: string) => {
+			writeFileSync(join(main, file), text);
+			await must(main, "add", ".");
+			const author = `${text} <t@t>`;
+			await must(main, "commit", "-q", "-m", text, "--author", author);
+			return await must(main, "rev-parse", "HEAD");
+		};
+		const branch = (name: string, from: string) =>
+			must(main, "checkout", "-q", "-b", name, from);
+		const baseOf = (head: string) => mergeCompanionBase(main, head, "main");
+		const base = await commit("a.txt", "base");
+		await branch("card", "main");
+		expect(await baseOf("card")).toBeNull();
+		const head = await commit("a.txt", "card");
+		const carried = (lead: string) =>
+			batchCarried(main, { base, head }, lead, "main");
+		expect(await baseOf("card")).toBe(base);
+		expect(await baseOf("no-such-ref")).toBeNull();
+		// The branch that holds the commit itself carries it too.
+		expect(await carried("card")).toBe(true);
+		await expect(carried("no-such-ref")).rejects.toThrow("no-such-ref");
+
+		await branch("clean", "main");
+		await commit("lead.txt", "lead");
+		expect(await carried("clean")).toBe(false);
+		await must(main, "cherry-pick", head);
+		expect(await carried("clean")).toBe(true);
+		// The lead changed the same line, so the resolved pick has another patch.
+		await branch("conflict", "main");
+		await commit("a.txt", "lead");
+		expect(await carried("conflict")).toBe(false);
+		await must(main, "cherry-pick", "-X", "theirs", head);
+		await must(main, "commit", "-q", "--amend", "-m", "merge the card");
+		expect(await must(main, "cherry", "conflict", "card")).toContain("+ ");
+		expect(await carried("conflict")).toBe(true);
+		// A merge commit can hold a change that no cherry-pick of the others carries.
+		await branch("side", "main");
+		await commit("side.txt", "side");
+		await must(main, "merge", "-q", "--no-edit", "card");
+		expect(await baseOf("side")).toBeNull();
+
+		await must(main, "checkout", "-q", "main");
+		await commit("other.txt", "other");
+		await must(main, "cherry-pick", head);
+		expect(await baseOf("card")).toBeNull();
+		expect(await carried("clean")).toBe(false);
+		expect(await carried("conflict")).toBe(false);
 	}, 60_000);
 });
 

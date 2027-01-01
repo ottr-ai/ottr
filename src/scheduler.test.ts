@@ -60,6 +60,7 @@ import {
 	markSmallFindingsMoved,
 	markSmallRodeWorkBlockers,
 	mergeAnywayPatch,
+	mergeCompanions,
 	mergeHold,
 	nextWorkBlockerId,
 	openWorkBlockers,
@@ -812,6 +813,7 @@ function task(p: Partial<Task> = {}): Task {
 		retroBatch: null,
 		checkRetries: null,
 		gateSlotGrantTurn: null,
+		mergeBatch: null,
 		worktree: null,
 		sessionId: null,
 		summary: null,
@@ -2196,6 +2198,110 @@ describe("release-first order (OTTR-1677, docs/specs/scheduler-release-first.md)
 		expect(
 			pickRunnable([doneFinding, plain], { ...opts, maxParallel: 3, now }),
 		).toEqual([doneFinding, plain]);
+	});
+});
+
+describe("mergeCompanions (OTTR-1758)", () => {
+	const batch = { ...opts, now: 1_000, mergeBatch: 10 };
+	const merging = (p: Partial<Task> = {}) => task({ stage: "merging", ...p });
+
+	test("an open dependency, a future holdUntil and a drain keep a card out", () => {
+		const lead = merging({ state: "running" });
+		const dep = task({ stage: "in_progress", state: "running" });
+		const waits = merging({ dependsOn: [dep.id] });
+		const held = merging({ holdUntil: 1_001 });
+		const tasks = [lead, dep, waits, held];
+		expect(mergeCompanions(tasks, lead.id, batch)).toEqual([]);
+		const later = { ...batch, now: 1_001 };
+		expect(mergeCompanions(tasks, lead.id, later)).toEqual([held]);
+		expect(
+			mergeCompanions(tasks, lead.id, { ...later, only: lead.id }),
+		).toEqual([]);
+	});
+
+	test("property: the eligible cards in queue order, cut at the limit", async () => {
+		// Each field is rarely off, so most cards stay eligible. A review or a release can
+		// hold the whole board, so those two are rarer still.
+		const mostly = <T>(common: T, rare: readonly T[], weight = 24) =>
+			fc.oneof(
+				{ weight, arbitrary: fc.constant(common) },
+				{ weight: 1, arbitrary: fc.constantFrom(...rare) },
+			);
+		const row = fc.record({
+			stage: mostly<Task["stage"]>("merging", [
+				"backlog",
+				"todo",
+				"in_progress",
+				"done",
+			]),
+			state: mostly<Task["state"]>("queued", ["running", "needs_you", "idle"]),
+			queuedAt: fc.option(fc.nat(20), { nil: null }),
+			createdAt: fc.nat(20),
+			holdUntil: mostly<number | null>(null, [999, 1_000, 1_001]),
+			cancelledAt: mostly<number | null>(null, [5]),
+			prNumber: mostly<number | null>(null, [7]),
+			releaseVersion: mostly<string | null>(null, ["v1.0.0"], 80),
+			kind: mostly<Task["kind"]>("work", ["review"], 80),
+			updateMergeHead: mostly<string | null>(null, ["a"]),
+			forkMergeHead: mostly<string | null>(null, ["a"]),
+			holdHead: mostly<string | null>(null, ["a"]),
+			pushRetries: mostly(0, [1]),
+			pendingBy: fc.constantFrom<Task["pendingBy"]>(null, "user", "supervisor"),
+			pendingPrompt: fc.constantFrom<string | null>(null, null, ".", "do this"),
+			mergeBatch: mostly<Task["mergeBatch"]>(null, [
+				[],
+				[{ id: "other", base: "a", head: "b" }],
+			]),
+		});
+		await fc.assert(
+			fc.property(
+				fc.array(row, { maxLength: 12 }),
+				fc.nat(11),
+				fc.integer({ min: 1, max: 10 }),
+				mostly<boolean>(false, [true], 9),
+				(rows, leadIndex, mergeBatch, prMode) => {
+					const tasks = rows.map((r, i) => task({ ...r, id: `c${i}` }));
+					const leadId = `c${leadIndex}`;
+					const got = mergeCompanions(tasks, leadId, {
+						...opts,
+						now: 1_000,
+						mergeBatch,
+						prMode,
+					});
+					// An open release, or a review past the backlog, holds every other merge here:
+					// no generated card is a finding, and the clock is far below the cap.
+					const boardHeld = tasks.some(
+						(t) =>
+							t.cancelledAt === null &&
+							t.stage !== "done" &&
+							(t.releaseVersion !== null ||
+								(t.kind === "review" && t.stage !== "backlog")),
+					);
+					const blocked = (t: Task) =>
+						t.id === leadId ||
+						t.stage !== "merging" ||
+						t.state !== "queued" ||
+						[
+							t.cancelledAt,
+							t.prNumber,
+							t.releaseVersion,
+							t.updateMergeHead,
+							t.forkMergeHead,
+							t.holdHead,
+						].some((v) => v !== null) ||
+						t.kind === "review" ||
+						t.holdUntil === 1_001 ||
+						(t.pendingBy === "user" && t.pendingPrompt === "do this") ||
+						t.pushRetries === 1 ||
+						t.mergeBatch?.length === 1;
+					const eligible =
+						prMode || boardHeld
+							? []
+							: queueOrder(tasks).filter((t) => !blocked(t));
+					expect(got).toEqual(eligible.slice(0, mergeBatch - 1));
+				},
+			),
+		);
 	});
 });
 

@@ -158,6 +158,7 @@ import {
 } from "./workers.ts";
 import {
 	archReviewDelta,
+	batchCarried,
 	branchMergedOrGone,
 	branchUnpushed,
 	captureBootDefaultBranches,
@@ -187,6 +188,7 @@ import {
 	landFileOnTarget,
 	landFilesOnTarget,
 	loadMergeLfs,
+	mergeCompanionBase,
 	mergeHoldLanded,
 	mergeHoldMismatch,
 	originRemoteUrl,
@@ -1029,6 +1031,8 @@ const loop = createTurnLoop(projects, {
 	targetCommits,
 	targetSha,
 	patchesOnTarget,
+	mergeCompanionBase,
+	batchCarried,
 	targetContains,
 	treesEqual,
 	revListCount,

@@ -126,7 +126,7 @@ See the [service quota specification](docs/specs/service-quotas.md) for the inte
 | Stage | What happens |
 | --- | --- |
 | Work turn | Ottr creates `.worktrees/<id>` on branch `ott/<id>-<slug>` and runs `omp -p` in it. The agent finishes with the `report_outcome` tool. |
-| Merge turn | A second turn rebases, re-runs the project's checks, and integrates the work. One merge turn runs per project at a time. |
+| Merge turn | A second turn rebases, re-runs the project's checks, and integrates the work. One merge turn runs per project at a time. With **Finished cards per merge turn** above 1, it also carries the finished cards behind it. |
 | Review | A read-only card runs the full verification, mutation tests, a security audit and a UI/UX check, and files its findings as task cards. |
 | Release | **Create release** runs the review since the last tag, tags the reviewed commit and creates the GitHub release. |
 

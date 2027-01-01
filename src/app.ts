@@ -1937,6 +1937,19 @@ function parseMaxParallel(
 	return null;
 }
 
+function parseMergeBatch(
+	body: Record<string, unknown>,
+	patch: Partial<ProjectSettings>,
+): Response | null {
+	const mb = body.mergeBatch;
+	if (mb === undefined) return null;
+	if (typeof mb !== "number" || !Number.isInteger(mb) || mb < 1 || mb > 10) {
+		return json({ error: "mergeBatch must be an integer from 1 to 10" }, 400);
+	}
+	patch.mergeBatch = mb;
+	return null;
+}
+
 function parseCopyExtra(
 	body: Record<string, unknown>,
 	patch: Partial<ProjectSettings>,
@@ -2433,6 +2446,7 @@ function parseNonProductPaths(
 
 const settingParsers: FieldParser[] = [
 	parseMaxParallel,
+	parseMergeBatch,
 	parseCopyExtra,
 	parseDisplayName,
 	parseIconText,

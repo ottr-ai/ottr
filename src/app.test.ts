@@ -4723,6 +4723,23 @@ describe("settings routes", () => {
 		expect((await store.getSettings()).maxParallel).toBeNull();
 	});
 
+	test("mergeBatch: an integer from 1 to 10, default 1", async () => {
+		expect((await store.getSettings()).mergeBatch).toBe(1);
+		for (const mergeBatch of [1, 10]) {
+			const ok = await post("/api/projects/p1/settings", { mergeBatch });
+			expect(ok.status).toBe(200);
+			expect((await store.getSettings()).mergeBatch).toBe(mergeBatch);
+		}
+		for (const mergeBatch of [0, 11, 1.5, "2", null]) {
+			const bad = await post("/api/projects/p1/settings", { mergeBatch });
+			expect(bad.status).toBe(400);
+			expect(await errorOf(bad)).toBe(
+				"mergeBatch must be an integer from 1 to 10",
+			);
+		}
+		expect((await store.getSettings()).mergeBatch).toBe(10);
+	});
+
 	test("iconText: a string or null, at most 4 characters, empty becomes null", async () => {
 		const tooLong = await post("/api/projects/p1/settings", {
 			iconText: "TOOLONG",
@@ -18389,6 +18406,8 @@ describe("the Split sequence on a release review (OTTR-1440)", () => {
 			targetSha: async () => null,
 			targetContains: async () => false,
 			patchesOnTarget: async () => false,
+			mergeCompanionBase: async () => null,
+			batchCarried: async () => false,
 			serverMergePush: async () => ({ status: "skipped" as const }),
 			githubAuthHint: async () => null,
 			fetchOriginBranch: async () => null,

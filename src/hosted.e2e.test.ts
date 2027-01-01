@@ -41,6 +41,7 @@ import { SLOT_STAGES, slotUse } from "./ui/queue.ts";
 import { VmTokens } from "./vmTokens.ts";
 import {
 	archReviewDelta,
+	batchCarried,
 	branchMergedOrGone,
 	branchUnpushed,
 	changedFiles,
@@ -59,6 +60,7 @@ import {
 	isClean,
 	isIntegrated,
 	loadMergeLfs,
+	mergeCompanionBase,
 	mergeHoldLanded,
 	mergeHoldMismatch,
 	patchesOnTarget,
@@ -680,6 +682,8 @@ async function mountBoard(
 		targetCommits,
 		targetSha,
 		patchesOnTarget,
+		mergeCompanionBase,
+		batchCarried,
 		targetContains,
 		branchUnpushed,
 		checkedOutBranch,
