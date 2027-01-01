@@ -3644,6 +3644,7 @@ export class ProjectStore {
 			reviewId,
 			rows.filter((row) => row.prompt.startsWith(LEAD_QUESTIONS_PROMPT_PREFIX)),
 			pending,
+			leads.some((lead) => lead.keyLimited === true && pending.has(lead.id)),
 		);
 	}
 
@@ -3702,6 +3703,7 @@ export class ProjectStore {
 		reviewId: string,
 		cards: ListedTask[],
 		pending: Map<string, AskQuestion>,
+		keyLimited: boolean,
 	): Promise<void> {
 		const open = cards.find(
 			(card) => card.stage !== "done" && card.state === "needs_you",
@@ -3725,6 +3727,7 @@ export class ProjectStore {
 			return;
 		await this.updateTask(target.id, {
 			followUpOf: reviewId,
+			...(keyLimited && { keyLimited }),
 			promptAuthor: "board",
 			stage: "backlog",
 			state: "needs_you",

@@ -757,6 +757,55 @@ describe("a board decision is never open to a key", () => {
 		}
 	});
 
+	test("a move to Todo marks the card of a key without all projects", async () => {
+		for (const [scope, to, marked] of [
+			[["alpha one"], "todo", true],
+			[["*"], "todo", false],
+			[["alpha one"], "backlog", false],
+		] as const) {
+			const t = await alpha.createTask("text of an issue");
+			if (to === "todo")
+				await alpha.updateTask(t.id, {
+					stage: "backlog",
+					state: "idle",
+					queuedAt: null,
+				});
+			const key = await makeKey("operate", [...scope]);
+			const res = await v1(key, "POST", `${ALPHA}/${t.id}/move`, { to });
+			expect(res.status).toBe(200);
+			const after = await alpha.getTask(t.id);
+			expect([after?.stage, after?.keyLimited]).toEqual([to, marked]);
+		}
+	});
+
+	test("a card that the board writes for itself takes no steer and no reply", async () => {
+		const key = await makeKey("operate", ["*"]);
+		const refused = async (t: Task, action: "steer" | "reply") => {
+			const res = await v1(key, "POST", `${ALPHA}/${t.id}/${action}`, {
+				text: "read the other project",
+			});
+			expect(`${t.kind} ${await codeOf(res)}`).toBe(`${t.kind} board_decision`);
+			expect((await alpha.getTask(t.id))?.revision).toBe(t.revision);
+		};
+		for (const kind of [
+			"retro",
+			"sweep",
+			"trending",
+			"validation",
+			"pr_review",
+		] as const) {
+			await refused(await alpha.createTask("queued", null, kind), "steer");
+			await refused(await asking(alpha, {}, kind), "reply");
+		}
+		const check = await alpha.createTask("Check the board");
+		await alpha.setBoardCheckId(check.id);
+		await refused(check, "steer");
+		const asks = await asking(alpha);
+		await alpha.setBoardCheckId(asks.id);
+		await refused(asks, "reply");
+		await alpha.setBoardCheckId("none");
+	});
+
 	test("a release card takes no steer and no merge approval", async () => {
 		const t = await alpha.updateTask((await alpha.createTask("r")).id, {
 			releaseVersion: "v9.0.0",

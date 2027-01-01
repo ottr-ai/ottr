@@ -8,6 +8,7 @@ import {
 	KeyDirectory,
 	KeyLimiters,
 	keyLimited,
+	keyLimitedCards,
 	newApiKey,
 } from "./apiKeys.ts";
 import { type ApiKeyRow, GlobalStore } from "./globalStore.ts";
@@ -160,6 +161,15 @@ describe("limited API key directory", () => {
 								? null
 								: { followUpOf: null, followUpOfProject: null, ...card };
 						},
+						listTasks: async () =>
+							Object.entries(cards)
+								.filter(([at]) => at.startsWith(`${p}/`))
+								.map(([at, card]) => ({
+									id: at.slice(2),
+									followUpOf: null,
+									followUpOfProject: null,
+									...card,
+								})),
 					},
 				},
 			]),
@@ -170,6 +180,12 @@ describe("limited API key directory", () => {
 			if (await keyLimited(projects, project, id)) marked.push(at);
 		}
 		expect(marked).toEqual(["a/marked", "a/child", "b/grandchild"]);
+		expect([...(await keyLimitedCards(projects, "a"))]).toEqual([
+			"marked",
+			"child",
+		]);
+		expect([...(await keyLimitedCards(projects, "b"))]).toEqual(["grandchild"]);
+		expect((await keyLimitedCards(projects, "removed")).size).toBe(0);
 	});
 
 	test("an accepted name always stays one quoted line", () => {

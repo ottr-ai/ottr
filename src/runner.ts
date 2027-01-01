@@ -2228,6 +2228,9 @@ interface StartOptions {
 	maxTime?: string | null;
 	/** Memory overlay path; computed from the deployment env when omitted (null skips the overlay — check runs and tests). */
 	memoryConfigPath?: string | null;
+	/** The run gets no project memory: the overlay turns it off, and no memory token is issued
+	 * (docs/specs/api-keys.md "Turns"). */
+	memoryOff?: boolean;
 	/** Test seam: the home the plugin-skills overlay reads (docs/specs/turn-home-plugin-skills.md);
 	 * unset derives the run's pinned home (layerEnv.HOME, else the flat layer home). */
 	pluginSkillsHome?: string;
@@ -2309,11 +2312,14 @@ function resolveMemoryConfig(o: StartOptions): string | null {
 	if (o.vm)
 		// vm-runner copies in only paths under /data/<project>/ (the dir holding the
 		// sessions dir), so a VM turn's overlay lives there, not at the shared root.
-		return ensureMemoryOverlay({
-			...process.env,
-			OTTR_DATA_DIR: dirname(o.sessionDir),
-		});
-	return ensureMemoryOverlay();
+		return ensureMemoryOverlay(
+			{
+				...process.env,
+				OTTR_DATA_DIR: dirname(o.sessionDir),
+			},
+			o.memoryOff,
+		);
+	return ensureMemoryOverlay(process.env, o.memoryOff);
 }
 
 type RunLayerPin = Pick<
@@ -2810,7 +2816,9 @@ function startVmRun(
 		boardUrl: vm.boardUrl,
 		token,
 		hindsight:
-			vm.hindsight ?? memoryBackendFromEnv(process.env).backend === "hindsight",
+			o.memoryOff !== true &&
+			(vm.hindsight ??
+				memoryBackendFromEnv(process.env).backend === "hindsight"),
 		layerDir,
 		copyIn: [
 			...sessionPaths(o.sessionDir, o.resumeId),
@@ -3119,7 +3127,7 @@ function startWorkerRun(s: RunStart, worker: WorkerTarget): RunHandle {
 function resolveMemoryBinding(
 	o: StartOptions,
 ): { token: string; env: Record<string, string> } | { skipped: string } | null {
-	if (o.vm || !o.memoryTokens) return null;
+	if (o.vm || !o.memoryTokens || o.memoryOff === true) return null;
 	if (memoryBackendFromEnv(process.env).backend !== "hindsight") return null;
 	const project = o.project ?? o.board?.project;
 	if (!project) return { skipped: "the run has no project" };
@@ -3253,10 +3261,13 @@ async function startPinnedRun(
 		sink.logMark(`! hindsight memory off for this run: ${memory.skipped}\n`);
 	const memoryConfig =
 		localMerge !== null && o.memoryConfigPath === undefined
-			? ensureMemoryOverlay({
-					...process.env,
-					OTTR_DATA_DIR: localMerge.runtimeDir,
-				})
+			? ensureMemoryOverlay(
+					{
+						...process.env,
+						OTTR_DATA_DIR: localMerge.runtimeDir,
+					},
+					o.memoryOff,
+				)
 			: resolveMemoryConfig(o);
 	// Isolated merges keep their overlays outside the board's private state.
 	const pluginSkillsConfig =

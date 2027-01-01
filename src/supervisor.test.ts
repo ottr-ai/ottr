@@ -27,6 +27,7 @@ import { liveImageHolds } from "./productionProbe.ts";
 import {
 	ARCH_REVIEW_MARKER,
 	deltaReviewPrompt,
+	PROPOSED_REASON_PREFIX,
 	RULES_INTERVIEW_MARKER,
 	resumeAfterPrompt,
 	resumeCancelledPrompt,
@@ -3682,6 +3683,48 @@ describe("resumeWaitPass (tracked resume waits)", () => {
 		await store.close();
 	});
 
+	test.each([
+		["done", { stage: "done" }],
+		["cancelled", { cancelledAt: 1 }],
+	] as const)(
+		"a card that a limited API key wrote to gets no title of a %s card of another project",
+		async (how, end) => {
+			const store = await ProjectStore.open(join(root, `rw-key-${how}`));
+			const other = await ProjectStore.open(join(root, `rw-other-${how}`));
+			await other.setSettings({ taskIdPrefix: "ZZ" });
+			const foreign = await other.createTask("secret title");
+			const own = await store.createTask("own title");
+			await other.updateTask(foreign.id, end);
+			await store.updateTask(own.id, end);
+			const park = async (dep: Task, keyLimited: boolean) => {
+				const t = await store.createTask("w");
+				await store.updateTask(t.id, {
+					state: "needs_you",
+					needsReason: "Parked on a tracked wait.",
+					resumeWhenDone: dep.id,
+					keyLimited,
+				});
+				return async () => (await store.getTask(t.id))?.pendingPrompt;
+			};
+			const marked = await park(foreign, true);
+			const markedOwn = await park(own, true);
+			const plain = await park(foreign, false);
+			await tick(
+				new Map([
+					["proj", entry(store)],
+					["other", entry(other, { name: "other" })],
+				]),
+				fakeOps(),
+			);
+			expect(await marked()).toContain(`#${foreign.id} ${foreign.id}.`);
+			expect(await marked()).not.toContain("secret title");
+			expect(await markedOwn()).toContain("own title");
+			expect(await plain()).toContain("secret title");
+			await store.close();
+			await other.close();
+		},
+	);
+
 	test("a target already done at park time queues at the next tick", async () => {
 		const { store } = await parkedCard("rw-dep-done-park");
 		const dep = await store.createTask("dep work");
@@ -5062,6 +5105,37 @@ describe("retroPass", () => {
 		const kids = await kidsOf(store, t);
 		expect(kids).toHaveLength(1);
 		expect(kids[0]!.prompt).toContain("lesson-0: batch the store reads");
+		await store.close();
+	});
+
+	test("retro facts quote no card that a limited API key wrote to", async () => {
+		const store = await ProjectStore.open(join(root, "retro-facts-key"));
+		const { t, doneAt } = await doneCard(store);
+		for (const [name, keyLimited] of [
+			["plain", false],
+			["marked", true],
+		] as const) {
+			const source = await store.createTask("source");
+			await store.updateTask(source.id, { keyLimited });
+			const old = await store.createTask("Retro of x", null, "retro");
+			await store.updateTask(old.id, {
+				followUpOf: source.id,
+				stage: "done",
+				details: `## Report\n\n## Lessons queued\n- ${name} lesson`,
+			});
+			const proposal = await store.createTask(`${name} proposal`);
+			await store.updateTask(proposal.id, {
+				followUpOf: old.id,
+				state: "needs_you",
+				needsReason: `${PROPOSED_REASON_PREFIX}x`,
+			});
+		}
+		await retroTick(store, fakeOps(), doneAt);
+		const [kid] = await kidsOf(store, t);
+		for (const text of ["lesson", "proposal"]) {
+			expect(kid?.prompt).toContain(`plain ${text}`);
+			expect(kid?.prompt).not.toContain(`marked ${text}`);
+		}
 		await store.close();
 	});
 
@@ -10945,6 +11019,61 @@ describe("production check pass (OTTR-1367)", () => {
 		runGit(repo, ...gitId, "commit", "-q", "--allow-empty", "-m", msg);
 		return runGit(repo, "rev-parse", "HEAD");
 	}
+
+	test("the follow-up of a check counts a card that a limited API key wrote to, but does not quote it", async () => {
+		const f = await watchFixture("prod-key-quote", quota);
+		for (const [name, keyLimited] of [
+			["plain", false],
+			["marked", true],
+		] as const) {
+			const source = await f.store.createTask("source");
+			await f.store.updateTask(source.id, { keyLimited });
+			const t = await f.store.createTask("parked");
+			await f.store.updateTask(t.id, {
+				followUpOf: source.id,
+				state: "needs_you",
+				needsReason: `${name} text: disk quota exceeded`,
+			});
+		}
+		await tickProj(f.store, f.ops);
+		const [kid] = await f.children();
+		expect(kid?.prompt).toContain("Hits: 2");
+		expect(kid?.prompt).toContain("plain text");
+		expect(kid?.prompt).not.toContain("marked text");
+		await f.store.close();
+	});
+
+	test("the check of a card that a limited API key wrote to reads only its own project", async () => {
+		for (const check of [quota, guard])
+			for (const keyLimited of [false, true]) {
+				const name = `prod-key-${check.kind}-${keyLimited}`;
+				const f = await watchFixture(name, check);
+				await f.store.updateTask(f.fix.id, { keyLimited });
+				const other = await ProjectStore.open(join(root, `${name}-other`));
+				const parked = await other.createTask("secret");
+				await other.updateTask(parked.id, {
+					state: "needs_you",
+					needsReason: "secret: disk quota exceeded",
+				});
+				const ops = fakeOps({
+					...f.ops,
+					productionNotices: () => [{ at: f.base + 1, text: "secret notice" }],
+				});
+				await tick(
+					new Map([
+						["proj", entry(f.store)],
+						["other", entry(other, { name: "other", path: join(root, name) })],
+					]),
+					ops,
+				);
+				const kids = await f.children();
+				expect(kids.map((k) => k.prompt.includes("secret"))).toEqual(
+					keyLimited ? [] : [true],
+				);
+				await f.store.close();
+				await other.close();
+			}
+	});
 
 	test("OTTR-1369: a planted v1.0.0 tag in another project's repo opens no watch", async () => {
 		// The server's own repo: the fix commit, a release commit on top, tag v1.0.0.

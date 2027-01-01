@@ -29,6 +29,7 @@ export async function deploymentQuestionRecovery(path: string): Promise<void> {
 			state: "queued",
 			waitsValidation: true,
 			validatedAt: 10,
+			keyLimited: true,
 		});
 		const question = {
 			question: `Original exact question? (card #${first.id})`,
@@ -162,6 +163,8 @@ export async function deploymentQuestionRecovery(path: string): Promise<void> {
 		assert.equal((await store.getTask(first.id))?.waitsValidation, true);
 		const restored = await store.getTask(closed.id);
 		assert(restored?.asked);
+		// The card quotes a lead that a limited API key wrote to.
+		assert.equal(restored.keyLimited, true);
 		for (const [id, text] of expectedQuestions) {
 			assert.equal(await store.leadQuestionCardId(id, review.id), closed.id);
 			assert.equal(

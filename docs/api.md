@@ -80,8 +80,10 @@ Send the body as JSON with `Content-Type: application/json`. A field that is not
 
 - **File a card**: `parent` must be a card of the same project. The answer is 201 with `{ "id", "project" }`. Without `backlog`, the card starts when a slot is free.
 - **Reply**: works only when an agent asked the question. A question of the board answers `board_decision`.
-- **Steer**: works on a queued or running card. The agent gets the text with its next turn.
-- **The agent of your card**: when your key does not have all projects, the agent of a card that you file, answer or steer works only in the project of this card. It cannot read other projects or file cards there. The same holds for each card that follows it.
+- **Steer**: works on a queued or running card. The agent gets the text with its next turn. Cards that the board writes for itself answer `board_decision`, for example a release, a retro or a board check.
+- **The agent of your card**: when your key does not have all projects, the agent of a card that you file, answer, steer or move to Todo works only in the project of this card. It cannot read other projects or file cards there. The same holds for each card that follows it, and for each card that the board builds from its text.
+- **Trust**: a `write` key is a decision of trust for the whole project. Give it only to a program that may change the code of this project. All later agents of the project read the code that the agent of your card commits. They can also read the title of your card.
+- **No memory**: this agent works without the memory of the project.
 - **Cancel**: answers `conflict` when the card has unsaved files. Only the user can delete them.
 - **Approve**: merges a card although the work check found blockers.
 

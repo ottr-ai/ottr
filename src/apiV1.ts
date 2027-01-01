@@ -74,7 +74,14 @@ export interface ApiV1Deps {
 		text: string,
 		limited: boolean,
 	): Promise<Response>;
-	move(e: TurnProject, task: Task, to: "todo" | "backlog"): Promise<Response>;
+	/** `limited` as for `act`: the key starts the card, so the run gets no more rights than
+	 * the key, also when the text of the card comes from outside (an issue, a ticket). */
+	move(
+		e: TurnProject,
+		task: Task,
+		to: "todo" | "backlog",
+		limited: boolean,
+	): Promise<Response>;
 }
 
 /** Every refusal, with its fixed text. No text ever carries a value from the board. */
@@ -145,6 +152,18 @@ export function agentQuestion(
 		task.holdHead === null &&
 		last?.agentAsk != null &&
 		last.agentAsk === task.needsReason
+	);
+}
+
+/** True when the turns of this card take the text of a key. The board writes the prompts of
+ * the other kinds. Some of their runs, and the run of the board check card, work on the host
+ * of the board, where no token limits them to one project. */
+async function takesKeyText(e: TurnProject, task: Task): Promise<boolean> {
+	return (
+		AGENT_ASK_KINDS.includes(task.kind) &&
+		// The text of a release card's turn can ask for the publish step.
+		task.releaseVersion === null &&
+		(await e.store.boardCheckId()) !== task.id
 	);
 }
 
@@ -472,7 +491,8 @@ async function reply(c: Ctx): Promise<Response> {
 	const { e, task } = await cardOf(c);
 	if (task.state !== "needs_you") throw new Refusal("conflict");
 	const last = (await e.store.listTurns(task.id)).at(-1) ?? null;
-	if (!agentQuestion(task, last)) throw new Refusal("board_decision");
+	if (!agentQuestion(task, last) || !(await takesKeyText(e, task)))
+		throw new Refusal("board_decision");
 	const text = from(c, textField(c.body, "text"));
 	passed(await c.deps.reply(e, task, text, limited(c)));
 	return answer({ ok: true });
@@ -480,8 +500,7 @@ async function reply(c: Ctx): Promise<Response> {
 
 async function steer(c: Ctx): Promise<Response> {
 	const { e, task } = await cardOf(c);
-	// The text of a release card's turn can ask for the publish step.
-	if (task.releaseVersion !== null) throw new Refusal("board_decision");
+	if (!(await takesKeyText(e, task))) throw new Refusal("board_decision");
 	const text = from(c, textField(c.body, "text"));
 	passed(await c.deps.act("steer", e, task.id, { text }, limited(c)));
 	return answer({ ok: true });
@@ -519,7 +538,7 @@ const move = operate(async (c, e, t) => {
 	if (to !== "todo" && to !== "backlog")
 		throw new Refusal("invalid_request", 'to must be "todo" or "backlog"');
 	if (t.cancelledAt !== null) throw new Refusal("conflict");
-	return [await c.deps.move(e, t, to), `moved to ${to}`];
+	return [await c.deps.move(e, t, to, limited(c)), `moved to ${to}`];
 });
 
 const reorder = operate(async (c, e, t) => {

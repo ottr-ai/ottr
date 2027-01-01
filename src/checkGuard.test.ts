@@ -62,6 +62,20 @@ describe("checkGuardFolders", () => {
 		expect(folders.some((f) => f.endsWith("relative-server-dir"))).toBe(true);
 	});
 
+	test("the folders of other projects go into a file of their own", () => {
+		const base = mkdtempSync(join(tmpdir(), "ottr-guard-"));
+		const serverDir = join(base, "server", "proj");
+		mkdirSync(serverDir, { recursive: true });
+		const plain = ensureCheckGuardOverlay(serverDir);
+		const own = ensureCheckGuardOverlay(serverDir, process.env, [
+			join(base, "other"),
+		]);
+		expect(own).not.toBe(plain);
+		const line = `    - ${JSON.stringify(join(base, "other"))}`;
+		expect(readFileSync(own, "utf8")).toContain(line);
+		expect(readFileSync(plain, "utf8")).not.toContain(line);
+	});
+
 	test("the yaml quotes every folder and the overlay lands in the server dir", () => {
 		const base = mkdtempSync(join(tmpdir(), "ottr-guard-"));
 		const serverDir = join(base, "server", "proj");

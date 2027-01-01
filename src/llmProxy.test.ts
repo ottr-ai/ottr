@@ -52,6 +52,7 @@ let gateway: { url: string; token: string } | null = {
 	url: `http://127.0.0.1:${upstream.port}/`,
 	token: "gw-secret",
 };
+let closed = false;
 let hindsightUrl: string | undefined = `http://127.0.0.1:${upstream.port}/hs`;
 
 const board: Server<undefined> = Bun.serve({
@@ -64,6 +65,7 @@ const board: Server<undefined> = Bun.serve({
 			tokens,
 			url: hindsightUrl,
 			token: "hs-secret",
+			closed: async () => closed,
 		});
 	},
 });
@@ -257,6 +259,26 @@ describe("handleHindsight", () => {
 			expect(`${path} ${res.status}`).toBe(`${path} 403`);
 		}
 		// Nothing reached the upstream.
+		expect(seen).toEqual([]);
+	});
+
+	test("403 for each call of a run that gets no memory", async () => {
+		const headers = { authorization: `Bearer ${tokens.issue(grant)}` };
+		seen.length = 0;
+		closed = true;
+		try {
+			for (const method of ["GET", "POST"])
+				expect(
+					(
+						await fetch(at("/hindsight/v1/default/banks/ottr-alpha/memories"), {
+							method,
+							headers,
+						})
+					).status,
+				).toBe(403);
+		} finally {
+			closed = false;
+		}
 		expect(seen).toEqual([]);
 	});
 

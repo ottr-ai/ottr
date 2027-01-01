@@ -6,7 +6,7 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { acceptanceReachError, projectRootsFor } from "./acceptanceReach.ts";
-import { keyLimited } from "./apiKeys.ts";
+import { keyLimited, keyLimitedCards } from "./apiKeys.ts";
 import type { ensureProjectPackages } from "./apt.ts";
 import { leadFingerprint, leadTitleKey } from "./auditLeads.ts";
 import { ensureCheckGuardOverlay } from "./checkGuard.ts";
@@ -7140,6 +7140,7 @@ export function createTurnLoop(
 		// requirements. Supervisor text is not user scope, like in the prompt gate.
 		const pending = live.pendingBy === "supervisor" ? null : live.pendingPrompt;
 		const candidates: DupCandidate[] = [];
+		const marked = await keyLimitedCards(projects, store.name);
 		let verdict: DupVerdict;
 		try {
 			// getTask per candidate: the list rows lack the report a done research card
@@ -7201,7 +7202,13 @@ export function createTurnLoop(
 			return r.ok;
 		}
 		if (verdict.verdict === "partial") {
-			const note = dupOverlapNote(verdict, candidates);
+			// The note goes into the prompt of this card, which does not follow the candidates
+			// (docs/specs/api-keys.md "Turns").
+			const note = dupOverlapNote(
+				verdict,
+				candidates,
+				!candidates.some((c) => marked.has(c.id)),
+			);
 			await log(`+ duplicate gate: partial overlap: ${note}`);
 			return (await writeDupStamp(store, id, { verdict: "partial", note })).ok;
 		}
@@ -8671,17 +8678,34 @@ export function createTurnLoop(
 		// store; this runs once, on the dep-held restart only.
 		const depProjects = await turnDepProjects();
 		const ownDep = await depProjectOf(store);
+		// A card that a limited API key wrote to gets no title of another project
+		// (docs/specs/api-keys.md "Turns").
+		const limited = await keyLimited(projects, store.name, live.id);
 		return depResumePrompt({
 			deps: live.dependsOn.map((did) => {
-				const d =
-					all.find((t) => t.id === did) ?? findDep(did, depProjects, ownDep);
+				const own = all.find((t) => t.id === did);
+				const d = own ?? findDep(did, depProjects, ownDep);
 				return {
 					id: did,
-					title: d?.title ?? did,
+					title: limited && own === undefined ? did : (d?.title ?? did),
 					done: d === undefined || d === null || d.stage === "done",
 				};
 			}),
 		});
+	}
+
+	/** The read guard of a run on the host of the board. For a card that a limited API key wrote
+	 * to, it also closes the folders of all other projects (docs/specs/api-keys.md "Turns"). */
+	async function hostReadGuard(
+		store: ProjectStore,
+		id: string,
+	): Promise<string> {
+		const foreign = (await keyLimited(projects, store.name, id))
+			? projectRootsFor(projects.values())
+					.filter((p) => p.project !== store.name)
+					.flatMap((p) => p.roots)
+			: [];
+		return ensureCheckGuardOverlay(store.serverDir, process.env, foreign);
 	}
 
 	/** The run's own prompt: a reply into the session, the raw release/interview/retro/check
@@ -9500,9 +9524,8 @@ export function createTurnLoop(
 		// A card that a limited API key wrote to: its run holds its own token in the place of
 		// the shared one, so each request names the card and its project is the limit
 		// (docs/specs/api-keys.md "Turns").
-		const boardToken = (await keyLimited(projects, name, id))
-			? (runToken ?? "")
-			: ops.board.token;
+		const limited = await keyLimited(projects, name, id);
+		const boardToken = limited ? (runToken ?? "") : ops.board.token;
 		// Release-card delta reviews (docs/specs/release-delta-review.md): a delta turn
 		// grants the guest the reviewed head, fresh from the row — the host worktree's
 		// checkout cannot reach a microVM guest, which clones the card branch (stuck at
@@ -9596,9 +9619,13 @@ export function createTurnLoop(
 			},
 			stripBoard: idn.retroCard,
 			stripGithubToken: idn.scout || idn.sweep,
+			memoryOff: limited,
 			// OTTR-994: the identity key survives stripBoard on the worker request.
 			project: store.name,
 			...turnRunTools(idn),
+			// A retro works on the host of the board, and its prompt quotes its card.
+			...(limited &&
+				idn.retroCard && { guardConfig: await hostReadGuard(store, id) }),
 			dataRoot: store.dataRoot,
 			logPath: await store.logPath(id),
 			onLog: () => ops.notifyLog(name, id),
@@ -9813,7 +9840,7 @@ export function createTurnLoop(
 			idn.validation ||
 			idn.scout ||
 			idn.sweep
-				? await retroEnvMarks(idn, store)
+				? await retroEnvMarks(idn, store, id)
 				: {};
 
 		const options = await turnRunStartOptions(
@@ -10041,15 +10068,25 @@ export function createTurnLoop(
 	async function retroEnvMarks(
 		idn: TurnIdentity,
 		store: ProjectStore,
+		id: string,
 	): Promise<Record<string, string>> {
-		if (idn.retroCard)
+		if (idn.retroCard) {
+			// The retro of a card that a limited API key wrote to files only into its own
+			// project, so it gets only that name (docs/specs/api-keys.md "Turns").
+			const limited = await keyLimited(projects, store.name, id);
+			const targets = [...projects].filter(
+				([name]) => !limited || name === store.name,
+			);
 			return {
 				OTTR_RETRO: "1",
-				OTTR_PROJECTS: [...projects.keys()].join("\n"),
-				OTTR_PROJECT_ROOTS: JSON.stringify(projectRootsFor(projects.values())),
+				OTTR_PROJECTS: targets.map(([name]) => name).join("\n"),
+				OTTR_PROJECT_ROOTS: JSON.stringify(
+					projectRootsFor(targets.map(([, e]) => e)),
+				),
 				OTTR_RETRO_PROJECT: store.name,
 				...(await retroModelsEnv()),
 			};
+		}
 		if (idn.reviewCard)
 			return { OTTR_REVIEW: "1", ...(await retroModelsEnv()) };
 		// A validation run gets the review env: OTTR_REVIEW=1 makes the extension register
@@ -14198,6 +14235,9 @@ Do not push: the server pushes with its stored credentials.`;
 				needsReason: "The validation run recorded no per-lead results",
 			};
 		if (reviewId === null) return next;
+		// The evidence of a marked run goes into its leads and into the question card
+		// (docs/specs/api-keys.md "Turns").
+		const limited = await keyLimited(projects, st.store.name, st.id);
 		const now = Date.now();
 		const date = new Date(now).toISOString().slice(0, 10);
 		const deployment: string[] = [];
@@ -14238,6 +14278,7 @@ Do not push: the server pushes with its stored credentials.`;
 				);
 				continue;
 			}
+			if (limited) await st.store.updateTask(lead.id, { keyLimited: true });
 			// A started lead keeps its run state unless it waits for validation.
 			// A refuted result still cancels a started lead and preserves unsaved work.
 			const started =
@@ -14363,6 +14404,7 @@ Do not push: the server pushes with its stored credentials.`;
 				if (q !== null)
 					await st.store.updateTask(q.id, {
 						asked: [...(q.asked ?? []), ...asked],
+						...(limited && { keyLimited: true }),
 					});
 			} else {
 				const q = await st.store.createTask(
@@ -14370,6 +14412,7 @@ Do not push: the server pushes with its stored credentials.`;
 				);
 				await st.store.updateTask(q.id, {
 					followUpOf: reviewId,
+					...(limited && { keyLimited: true }),
 					promptAuthor: "board",
 					stage: "backlog",
 					state: "needs_you",
@@ -14717,6 +14760,11 @@ Do not push: the server pushes with its stored credentials.`;
 			);
 			await e.store.updateTask(card.id, {
 				followUpOf: review.id,
+				// The prompt holds the texts of the leads. The mark of the review itself
+				// comes through the link.
+				...(batch.some((lead) => lead.keyLimited === true) && {
+					keyLimited: true,
+				}),
 				promptAuthor: "board",
 				details: `Batch validation of ${batch.length} lead(s) of review ${review.id}.`,
 			});
@@ -14749,6 +14797,7 @@ Do not push: the server pushes with its stored credentials.`;
 		// Read the other database before the project transaction.
 		const seenSet = new Set([...(await ops.seenIds()), ...(seen ?? [])]);
 		const since = await ops.seenSince();
+		const marked = await keyLimitedCards(projects, e.name);
 		return await e.store.transaction(async () => {
 			const tasks = await e.store.listTasks();
 			// One open sweep per project: the manual route's 409 and the chain's
@@ -14778,6 +14827,7 @@ Do not push: the server pushes with its stored credentials.`;
 				return { error: "no pinned research cards", status: 409 };
 			const batch = candidates.slice(0, SWEEP_BATCH_SIZE);
 			const blocks: SweepCardBlock[] = [];
+			let limited = false;
 			for (const card of batch) {
 				const report = card.report ?? "";
 				const tokens = reportPathTokens(report);
@@ -14789,6 +14839,9 @@ Do not push: the server pushes with its stored credentials.`;
 					idTokens,
 					card.id,
 					async (id) => (await e.store.getTask(id))?.details ?? null,
+				);
+				limited ||= [card, ...descendants, ...related].some((t) =>
+					marked.has(t.id),
 				);
 				// The named paths' history since the card landed, in the project's main
 				// checkout, capped at 30 lines; a gitless project or a git failure
@@ -14837,6 +14890,8 @@ Do not push: the server pushes with its stored credentials.`;
 			);
 			await e.store.updateTask(run.id, {
 				promptAuthor: "board",
+				// No parent link leads to the cards of the prompt.
+				...(limited && { keyLimited: true }),
 				details: `Inbox sweep of ${batch.length} pinned research card(s).`,
 			});
 			await e.store.setInboxSweep(
@@ -16017,7 +16072,16 @@ Do not push: the server pushes with its stored credentials.`;
 			return;
 		const targetName = st.result.proposed.project;
 		let store = st.store;
+		const limited = await keyLimited(projects, st.store.name, st.id);
 		if (targetName !== null && targetName !== st.store.name) {
+			// Before the lookup: the log must not tell which projects exist
+			// (docs/specs/api-keys.md "Turns").
+			if (limited) {
+				await st.log(
+					"retro: proposal dropped: a limited API key wrote to this card, so it files only into its own project",
+				);
+				return;
+			}
 			const tp = projects.get(targetName);
 			if (tp === undefined) {
 				await st.log(
@@ -16068,7 +16132,14 @@ Do not push: the server pushes with its stored credentials.`;
 		// project is a rule proposal. An omitted project files on the retro's own store as
 		// a code proposal, also for a retro of an agent-data card.
 		if (targetName === SYNC_GATE_PROJECT)
-			return fileRetroBatchEntry(st, store, proposed, parent, writeHandoff);
+			return fileRetroBatchEntry(
+				st,
+				store,
+				proposed,
+				parent,
+				writeHandoff,
+				limited,
+			);
 		const child = await store.transaction(async () => {
 			// docs/specs/retro-auto-start.md: the filing project's setting decides; a
 			// decision always holds. A started card is no open proposal, so the cap skips it.
@@ -16152,6 +16223,7 @@ Do not push: the server pushes with its stored credentials.`;
 		proposed: NonNullable<RunResult["proposed"]>,
 		parent: Task | null,
 		writeHandoff: (path: string) => void,
+		limited: boolean,
 	): Promise<void> {
 		const project = st.store.name;
 		const week = isoWeek(Date.now());
@@ -16179,6 +16251,8 @@ Do not push: the server pushes with its stored credentials.`;
 				const block = entryBlock(n, handoffFor(open.id, n));
 				const card = await store.updateTask(open.id, {
 					prompt: `${open.prompt}\n\n${block}`,
+					// The card follows its first entry only.
+					...(limited && { keyLimited: true }),
 					retroBatch: {
 						...open.retroBatch,
 						entries: [...open.retroBatch.entries, entry],
@@ -16619,7 +16693,7 @@ Do not push: the server pushes with its stored credentials.`;
 			sessionDir: st.store.checkSessionsDir,
 			// The read guard (OTTR-985): a symlinked REVIEW.md naming server-only state is
 			// refused by the read tool instead of rendered into the transcript and the log.
-			guardConfig: ensureCheckGuardOverlay(st.store.serverDir),
+			guardConfig: await hostReadGuard(st.store, st.id),
 			extensionPath: null,
 			resumeId: null,
 			// The check reads worker-written text (REVIEW.md, the diff, the report) as

@@ -143,9 +143,16 @@ export function handleLlm(
  *  (docs/specs/hindsight-bank-binding.md): any path outside
  *  `/v1/default/banks/<memoryBankId(grant.project)>` answers 403, so one tenant-wide
  *  server key stays on the board while each turn reads and writes only its own bank. */
-export function handleHindsight(
+export async function handleHindsight(
 	req: Request,
-	o: { tokens: VmTokens; url: string | undefined; token: string | undefined },
+	o: {
+		tokens: VmTokens;
+		url: string | undefined;
+		token: string | undefined;
+		/** True for a card that a limited API key wrote to: all later agents of the project
+		 * read the bank, so its run gets none (docs/specs/api-keys.md "Turns"). */
+		closed: (grant: { project: string; taskId: string }) => Promise<boolean>;
+	},
 ): Promise<Response> {
 	const grant = o.tokens.check(vmTokenOf(req));
 	if (grant === null) return Promise.resolve(text("unauthorized", 401));
@@ -161,6 +168,8 @@ export function handleHindsight(
 		return Promise.resolve(
 			text("this token reaches only its own project's memory bank", 403),
 		);
+	if (await o.closed(grant))
+		return text("a limited API key wrote to this card: no memory", 403);
 	return proxyTo(req, {
 		upstream: o.url,
 		bearer: o.token ?? "",

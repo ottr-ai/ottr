@@ -781,11 +781,15 @@ describe("turn loop", () => {
 			string,
 			NonNullable<Parameters<TurnOps["startRun"]>[0]["board"]>
 		>();
+		const memoryOff = new Map<string, boolean | undefined>();
 		const { store, loop } = await setup({
 			runTokens: new RunTokens(),
 			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
 				await o.onSession?.("sess-1");
-				if (o.board) boards.set(o.board.taskId, o.board);
+				if (o.board) {
+					boards.set(o.board.taskId, o.board);
+					memoryOff.set(o.board.taskId, o.memoryOff);
+				}
 				return {
 					pid: 4242,
 					done: Promise.resolve(
@@ -805,6 +809,11 @@ describe("turn loop", () => {
 		for (const t of [plain, marked, child])
 			await loop.runTurn(store.name, t.id);
 		expect(boards.get(plain.id)?.token).toBe("boot-token");
+		expect([plain, marked, child].map((t) => memoryOff.get(t.id))).toEqual([
+			false,
+			true,
+			true,
+		]);
 		for (const { id } of [marked, child]) {
 			const board = boards.get(id);
 			expect(board?.runToken).toMatch(/^[0-9a-f]{64}$/);
@@ -1884,6 +1893,93 @@ describe("turn loop", () => {
 		expect(all).toHaveLength(1);
 		expect(all[0]!.retroBatch?.project).toBe(agent.name);
 		expect(all[0]!.prompt).toContain("Add a rule to projects/x/AGENTS.md");
+	});
+
+	test("the run of a retro that a limited API key reaches gets the name of its own project only", async () => {
+		const { store, agent } = await batchBoard();
+		const record = baseRecord();
+		const loop = holdFollowUps(
+			new Map([
+				[store.name, fakeProject(store)],
+				[agent.name, fakeProject(agent)],
+			]),
+			fakeOps(record, { commitsAhead: async () => 0 }),
+		);
+		for (const keyLimited of [false, true]) {
+			const retro = await store.createTask(`${RETRO_MARKER}r`, null, "retro");
+			await store.updateTask(retro.id, { keyLimited });
+			await loop.runTurn(store.name, retro.id);
+		}
+		// Its read guard closes the other project, and no other retro has a guard.
+		expect(record.runs[0]!.guardConfig).toBeUndefined();
+		const guard = readFileSync(record.runs[1]!.guardConfig ?? "", "utf8");
+		expect(guard).toContain(JSON.stringify(agent.path));
+		expect(guard).not.toContain(JSON.stringify(store.path));
+		const envs = record.runs.map((r) => r.env);
+		expect(envs.map((e) => e?.OTTR_PROJECTS)).toEqual([
+			`${store.name}\n${agent.name}`,
+			store.name,
+		]);
+		expect(
+			envs.map((e) => e?.OTTR_PROJECT_ROOTS?.includes(agent.name)),
+		).toEqual([true, false]);
+	});
+
+	test("a retro that a limited API key reaches files only into its own project, and marks the batch card that it joins", async () => {
+		const { store, agent, batches } = await batchBoard();
+		const record = baseRecord();
+		const loop = holdFollowUps(
+			new Map([
+				[store.name, fakeProject(store)],
+				[agent.name, fakeProject(agent)],
+			]),
+			fakeOps(record, { commitsAhead: async () => 0 }),
+		);
+		// The retro follows its card, like the supervisor files it.
+		const file = async (
+			on: ProjectStore,
+			project: string | null,
+			keyLimited: boolean,
+		) => {
+			record.proposal = {
+				prompt: "a proposal",
+				model: null,
+				summary: null,
+				decision: null,
+				project,
+			};
+			const source = await on.createTask("the card");
+			await on.updateTask(source.id, { keyLimited, state: "idle" });
+			const retro = await on.createTask(`${RETRO_MARKER}retro`, null, "retro");
+			await on.updateTask(retro.id, { followUpOf: source.id });
+			await loop.runTurn(on.name, retro.id);
+			return retro;
+		};
+		const kids = async (on: ProjectStore, id: string) =>
+			(await on.listTasks()).filter((t) => t.followUpOf === id);
+
+		await agent.setSettings({ retroAutoStart: true });
+		const agentCards = (await agent.listTasks()).length;
+		for (const project of [agent.name, "no-such-project"]) {
+			const retro = await file(store, project, true);
+			expect(await kids(store, retro.id)).toEqual([]);
+			const log = await logText(store, retro.id);
+			expect(log).toContain(
+				"retro: proposal dropped: a limited API key wrote to this card",
+			);
+			// The log does not tell which projects exist.
+			expect(log).not.toContain("known projects");
+		}
+		expect((await agent.listTasks()).length).toBe(agentCards);
+		const own = await file(store, null, true);
+		expect(await kids(store, own.id)).toHaveLength(1);
+
+		await file(agent, agent.name, false);
+		expect((await batches()).map((t) => t.keyLimited)).toEqual([false]);
+		await file(agent, agent.name, true);
+		const [batch] = await batches();
+		expect(batch?.retroBatch?.entries).toHaveLength(2);
+		expect(batch?.keyLimited).toBe(true);
 	});
 
 	test("an accepted batch card is closed: the next rule proposal opens a new batch", async () => {
@@ -22556,6 +22652,41 @@ describe("review findings check", () => {
 		security: "critical" | "high" | null = null,
 	): RecordedFinding => ({ prompt, model: null, rank, security });
 
+	test.each([false, true])(
+		"the check of a card that a limited API key wrote to reads no other project (%p)",
+		async (keyLimited) => {
+			const record = baseRecord();
+			const { store, projects, loop } = await setupWith(record, {
+				startRun: async (o) => {
+					record.runs.push(o);
+					await o.onSession?.(`sess-${record.runs.length}`);
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							record.runs.length === 1
+								? runResult({
+										outcome: { status: "answered", summary: "review done" },
+										recorded: [finding("Fix x")],
+									})
+								: runResult({
+										finalText: '[{"id":1,"keep":true,"reason":""}]',
+									}),
+						),
+						kill: async () => {},
+					};
+				},
+			});
+			const other = await freshStore();
+			projects.set(other.name, fakeProject(other));
+			const review = await reviewCard(store);
+			await store.updateTask(review.id, { keyLimited });
+			await loop.runTurn(store.name, review.id);
+			expect(record.runs).toHaveLength(2);
+			const guard = readFileSync(record.runs[1]!.guardConfig ?? "", "utf8");
+			expect(guard.includes(JSON.stringify(other.path))).toBe(keyLimited);
+		},
+	);
+
 	test("recorded findings park the review, run one check, and file the kept ones", async () => {
 		const record = baseRecord();
 		record.recorded = [finding("Bug A", 1), finding("Bug B", 2)];
@@ -30121,6 +30252,21 @@ describe("turn dep hold (report_outcome dependsOn)", () => {
 		expect(record.runs[0]!.prompt).not.toContain(
 			`#${foreignDep.id} ${foreignDep.id}: done`,
 		);
+
+		// A card that a limited API key wrote to gets the id, and the titles of its own project.
+		const ownDep = await store.createTask("the own blocker");
+		await store.updateTask(ownDep.id, { stage: "done", state: "idle" });
+		const marked = await replyCard(store, "work from a key");
+		await store.updateTask(marked.id, {
+			pendingPrompt: DEP_HELD_PROMPT,
+			dependsOn: [foreignDep.id, ownDep.id],
+			keyLimited: true,
+		});
+		await loop.runTurn(store.name, marked.id);
+		const prompt = record.runs[1]!.prompt;
+		expect(prompt).toContain(`#${foreignDep.id} ${foreignDep.id}: done`);
+		expect(prompt).toContain(`#${ownDep.id} the own blocker: done`);
+		expect(prompt).not.toContain("the foreign blocker");
 	});
 
 	test("a ready outcome with dependsOn records the ids but keeps the normal next state", async () => {
@@ -45353,6 +45499,57 @@ describe("stored review findings", () => {
 		}
 	});
 
+	test.each(["a new", "the open"])(
+		"the mark of a limited API key goes from one lead to its validation run, and from there to each lead and %s question card",
+		async (card) => {
+			const { store, projects, loop, batches } = await validationCase(
+				baseRecord(),
+			);
+			const review = await doneReview(store, "main");
+			const lead = (name: string) =>
+				leadCard(
+					store,
+					review.id,
+					`Needs validation: ${name}\nBlocker: sandbox run: ${name}`,
+				);
+			const marked = await lead("from a key");
+			await store.updateTask(marked.id, { keyLimited: true });
+			const confirmed = await lead("confirmed");
+			const deployment = await lead("deployment");
+			if (card === "the open") {
+				const open = await store.createTask(
+					`${LEAD_QUESTIONS_PROMPT_PREFIX}${review.id}`,
+				);
+				await store.updateTask(open.id, {
+					followUpOf: review.id,
+					stage: "backlog",
+					state: "needs_you",
+					asked: [],
+				});
+			}
+			const filed = await loop.filePendingValidationRun(
+				entryOf(projects, store),
+			);
+			if ("error" in filed) throw new Error(filed.error);
+			expect((await store.getTask(filed.id))?.keyLimited).toBe(true);
+			batches.push([
+				mkFinding(`Validation: #${confirmed.id} confirmed\nread project b`),
+				mkFinding(`Validation: #${deployment.id} deployment\nWhich proxy?`),
+			]);
+			await loop.runTurn(store.name, filed.id);
+			const questions = (await store.listTasks()).filter((t) =>
+				t.prompt.startsWith(LEAD_QUESTIONS_PROMPT_PREFIX),
+			);
+			expect(questions.map((t) => [t.asked?.length, t.keyLimited])).toEqual([
+				[1, true],
+			]);
+			const after = await store.getTask(confirmed.id);
+			expect(after?.prompt).toContain("read project b");
+			expect(after?.keyLimited).toBe(true);
+			expect((await store.getTask(review.id))?.keyLimited).toBe(false);
+		},
+	);
+
 	test("filing with park moves a queued todo lead into the batch atomically (OTTR-1247)", async () => {
 		const record = baseRecord();
 		const { store, projects, loop } = await validationCase(record);
@@ -47636,6 +47833,31 @@ describe("inbox sweep run (OTTR-1259)", () => {
 		expect(after.needsReason).toBe("The sweep recorded no per-card verdicts");
 	});
 
+	test("a sweep takes the mark of a limited API key from the cards in its prompt", async () => {
+		const { store, projects, loop } = await sweepCase(baseRecord());
+		const sweep = async () => {
+			const filed = await loop.filePendingSweepRun(entryOf(projects, store));
+			if (!("id" in filed)) throw new Error("no sweep filed");
+			const run = await store.getTask(filed.id);
+			await store.updateTask(filed.id, { cancelledAt: Date.now() });
+			return run?.keyLimited;
+		};
+		const source = await store.createTask("the source");
+		const card = await pinnedCard(
+			store,
+			"research",
+			"# R\n## Recommended steps\n- a",
+		);
+		await store.updateTask(card.id, { followUpOf: source.id });
+		// A marked card that the prompt does not name changes nothing.
+		const other = await store.createTask("another card");
+		await store.updateTask(other.id, { keyLimited: true });
+		expect(await sweep()).toBe(false);
+		// The mark reaches the research card through its parent link.
+		await store.updateTask(source.id, { keyLimited: true });
+		expect(await sweep()).toBe(true);
+	});
+
 	test("candidate selection reads the seen set and orders oldest first", async () => {
 		const record = baseRecord();
 		const seen: string[] = [];
@@ -49244,6 +49466,33 @@ describe("prompt gate", () => {
 		expect(after.gate?.parked).toBe(false);
 		expect(after.state).toBe("idle");
 	});
+
+	test.each([false, true])(
+		"the overlap note quotes the model only when no candidate took the text of a limited API key (%p)",
+		async (keyLimited) => {
+			const { store, record, loop } = await setup({
+				commitsAhead: async () => 0,
+				duplicateCheck: async () => ({
+					verdict: "partial",
+					matches: [{ kind: "code", ref: "src/parser.ts" }],
+					reason: "text of a candidate.",
+				}),
+			});
+			const source = await store.createTask("the source");
+			const candidate = await store.createTask("a parser");
+			await store.updateTask(source.id, { keyLimited });
+			await store.updateTask(candidate.id, {
+				followUpOf: source.id,
+				stage: "in_progress",
+				state: "idle",
+			});
+			const task = await store.createTask("add a parser and a CLI flag");
+			await loop.runTurn(store.name, task.id);
+			const prompt = record.runs[0]!.prompt;
+			expect(prompt).toContain("Matches: src/parser.ts");
+			expect(prompt.includes("text of a candidate.")).toBe(!keyLimited);
+		},
+	);
 
 	test("a lost session's fresh start still carries the duplicate-gate overlap note", async () => {
 		const { store, record, loop } = await setup({

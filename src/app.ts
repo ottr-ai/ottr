@@ -10846,6 +10846,7 @@ export async function createApp(deps: AppDeps) {
 		const found = await resolveTask(req.params.project, req.params.id);
 		if (found instanceof Response) return found;
 		const { e, task } = found;
+		const limited = await keyLimited(deps.projects, e.name, task.id);
 		const child = await withTask(e, task, async () => {
 			if (task.cancelledAt === null)
 				return json({ error: "only a cancelled card can be refiled" }, 409);
@@ -10864,6 +10865,8 @@ export async function createApp(deps: AppDeps) {
 			const child = await e.store.createTask(task.prompt);
 			await e.store.updateTask(child.id, {
 				promptAuthor: "board",
+				// The copy has no parent link (docs/specs/api-keys.md "Turns").
+				...(limited && { keyLimited: true }),
 				sourcePrNumber: task.sourcePrNumber,
 				sourcePrUrl: task.sourcePrUrl,
 				sourcePrHeadRef: task.sourcePrHeadRef,
@@ -13147,13 +13150,15 @@ export async function createApp(deps: AppDeps) {
 			}),
 		// Only the two lanes: the browser's way back from In progress can delete a
 		// worktree, so it stays out.
-		move: (e, task, to) =>
+		move: (e, task, to, limited) =>
 			keyAction(
 				e,
 				task.id,
 				{},
 				() =>
-					to === "todo" ? backlogToTodo(e, task, {}) : backlogToPark(e, task),
+					to === "todo"
+						? backlogToTodo(e, task, {}, limited)
+						: backlogToPark(e, task),
 				"move",
 			),
 	});
@@ -14196,6 +14201,7 @@ export async function createApp(deps: AppDeps) {
 		e: Entry,
 		task: Task,
 		body: Record<string, unknown>,
+		limited = false,
 	): Promise<Response> {
 		if (task.waitsValidation === true)
 			return json(
@@ -14231,6 +14237,7 @@ export async function createApp(deps: AppDeps) {
 			await updateSnapshot(e, task, {
 				...(refined !== null ? { prompt: refined } : {}),
 				...(model !== null ? { model } : {}),
+				...(limited && { keyLimited: true }),
 				stage: "todo",
 				state: "queued",
 				holdUntil: null,
@@ -16941,6 +16948,11 @@ export async function createApp(deps: AppDeps) {
 		if (!e) return json({ error: "unknown project" }, 404);
 		const v = validateTrendingVerdict(r.body);
 		if (v instanceof Response) return v;
+		// The proposal follows the scout card, so a run that holds its own token must be
+		// that scout: else its card takes the parent, and the key mark, of another card.
+		const grant = admittedGrants.get(req);
+		if (grant !== undefined && grant.taskId !== v.scoutId)
+			return json({ error: "this run is not that scout card's run" }, 403);
 		if (v.verdict !== "filed") return await judgeTrending(e, v);
 		const p = validateTrendingPrompt(r.body);
 		if (p instanceof Response) return p;
@@ -16994,6 +17006,18 @@ export async function createApp(deps: AppDeps) {
 			return json(
 				{
 					error: "sandbox_run runs only this run's own card in its own project",
+				},
+				403,
+			);
+		// The answer is the same for a project that does not exist.
+		if (
+			b.project !== grant.project &&
+			(await keyLimited(deps.projects, grant.project, grant.taskId))
+		)
+			return json(
+				{
+					error:
+						"a limited API key wrote to this card, so sandbox_run packs only its own project",
 				},
 				403,
 			);
@@ -17100,6 +17124,15 @@ export async function createApp(deps: AppDeps) {
 		// A canary turn (docs/specs/post-roll-canary.md) proves the route reaches the board
 		// with the run's credential; it runs no gate.
 		if (grant.canary === true) return json({ canary: true });
+		// Each gate reads or writes files of other projects and of the shared home.
+		if (await keyLimited(deps.projects, grant.project, grant.taskId))
+			return json(
+				{
+					error:
+						"a limited API key wrote to this card, so it cannot run sync_gate",
+				},
+				403,
+			);
 		const task = await e.store.getTask(grant.taskId);
 		if (task === null)
 			return json({ error: `unknown task ${grant.taskId}` }, 403);
@@ -17663,7 +17696,23 @@ export async function createApp(deps: AppDeps) {
 		// capacity beside the pinned two-field view, all from one atomic read.
 		const { view, holders, suiteSlots } =
 			await gateSlotOps.global.gateSlotFullState();
-		return json({ ...view, holders, suiteSlots });
+		const limited = await keyLimited(
+			deps.projects,
+			grant.project,
+			grant.taskId,
+		);
+		// A marked card sees that the slot is busy, not which card of another project has it
+		// (docs/specs/api-keys.md "Turns").
+		const shown = <T extends { project: string; task: string }>(row: T): T =>
+			limited && row.project !== grant.project
+				? { ...row, project: "(hidden)", task: "(hidden)" }
+				: row;
+		return json({
+			holder: view.holder === null ? null : shown(view.holder),
+			queue: view.queue.map(shown),
+			holders: holders.map(shown),
+			suiteSlots,
+		});
 	}
 
 	async function handlePOSTGateSlotRelease(
@@ -19300,6 +19349,8 @@ export async function createApp(deps: AppDeps) {
 					tokens,
 					url: process.env.HINDSIGHT_API_URL?.trim(),
 					token: process.env.HINDSIGHT_API_TOKEN,
+					closed: (grant) =>
+						keyLimited(deps.projects, grant.project, grant.taskId),
 				}),
 			),
 		// The Diagrams modal loads mermaid's prebuilt bundle (~2.7 MB raw, ~0.75 MB brotli) on

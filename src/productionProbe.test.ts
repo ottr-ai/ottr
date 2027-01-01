@@ -130,7 +130,7 @@ function ctx(
 	since: number,
 	exclude = new Set<string>(),
 ): ProbeContext {
-	return { projects, since, exclude, notices: () => [] };
+	return { projects, since, exclude, marked: new Set(), notices: () => [] };
 }
 
 describe("runProductionProbe: needsReason", () => {
@@ -234,6 +234,14 @@ describe("runProductionProbe: log", () => {
 			count: 1,
 			evidence: [`p1/${t.id} turn ${third.id}: warn: BOOM again`],
 		});
+		// The line of a card that a limited API key wrote to counts, but is not quoted.
+		const marked = await runProductionProbe(
+			{ kind: "log", pattern: "boom" },
+			{ ...ctx(projects, since), marked: new Set([`p1/${t.id}`]) },
+		);
+		expect(marked.count).toBe(1);
+		expect(marked.evidence[0]).toContain(`p1/${t.id} turn ${third.id}: `);
+		expect(marked.evidence[0]).not.toContain("BOOM");
 		// The lineage exclusion drops the card's turns.
 		const none = await runProductionProbe(
 			{ kind: "log", pattern: "boom" },
@@ -284,6 +292,7 @@ describe("runProductionProbe: notice", () => {
 				projects: [],
 				since: 100,
 				exclude: new Set(),
+				marked: new Set(),
 				notices: (kind) => {
 					asked.push(kind);
 					return entries;

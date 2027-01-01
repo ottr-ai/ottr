@@ -392,10 +392,12 @@ export function dupCloseReason(
 	return `${DUPLICATE_REASON}${dupOverlapNote(v, candidates)}`;
 }
 
-/** The overlap note a partial verdict stamps on the card. */
+/** The overlap note a partial verdict stamps on the card. Without `quote`, it leaves out
+ * the sentence of the model, which comes from the texts of the candidates. */
 export function dupOverlapNote(
 	v: DupVerdict,
 	candidates: DupCandidate[],
+	quote = true,
 ): string {
-	return `${v.reason} Matches: ${dupMatchText(v, candidates)}`;
+	return `${quote ? `${v.reason} ` : ""}Matches: ${dupMatchText(v, candidates)}`;
 }

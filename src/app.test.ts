@@ -10895,6 +10895,15 @@ describe("refile route (OTTR-781)", () => {
 			expect(again.status).toBe(409);
 			expect(await errorOf(again)).toContain(child.id);
 			expect((await store.listTasks()).length).toBe(before + 1);
+			// The copy has no parent link, so it takes the mark of a limited API key.
+			expect(child.keyLimited).toBe(false);
+			await store.updateTask(child.id, {
+				cancelledAt: Date.now(),
+				keyLimited: true,
+			});
+			const copy = await post(`/api/projects/p1/tasks/${child.id}/refile`, {});
+			const { id } = (await copy.json()) as { id: string };
+			expect((await store.getTask(id))?.keyLimited).toBe(true);
 		},
 	);
 
@@ -13498,6 +13507,29 @@ describe("turns' own host", () => {
 		await store.updateTask(scout.id, { cancelledAt: Date.now() });
 	});
 
+	test("a run that holds only its own token sends the verdicts of its own scout card only", async () => {
+		const scout = await store.createTask("scan trending", null, "trending");
+		const work = await store.createTask("from a key");
+		const send = (taskId: string) =>
+			post(
+				"/api/projects/p1/trending/verdicts",
+				{
+					scoutId: scout.id,
+					repo: "own/token",
+					verdict: "filed",
+					reason: "fits",
+					prompt: "read the other project",
+				},
+				asTurn(runTokens.issue({ project: "p1", taskId })),
+			);
+		const before = (await store.listTasks()).length;
+		expect((await send(work.id)).status).toBe(403);
+		expect((await store.listTasks()).length).toBe(before);
+		expect((await send(scout.id)).status).toBe(200);
+		for (const { id } of [scout, work])
+			await store.updateTask(id, { cancelledAt: Date.now() });
+	});
+
 	test("report_outcome's resume-target lookup passes with the boot token, and a VM token in its own project only (OTTR-1474)", async () => {
 		const target = await store.createTask("the card a park waits for", null);
 		const a = await store.createTask("the vm turn's own card", null);
@@ -13925,6 +13957,51 @@ describe("sandbox endpoint", () => {
 			restoreFetch();
 			restore();
 			dropGit2();
+		}
+	});
+
+	test("the run of a card that a limited API key wrote to packs only its own project", async () => {
+		const marked = await store.createTask("review run", null, "review");
+		await store.updateTask(marked.id, { keyLimited: true });
+		const child = await store.createTask("review run", null, "review");
+		await store.updateTask(child.id, { followUpOf: marked.id });
+		const { restore } = withRunnerEnv(true);
+		const { runnerCalls, restore: restoreFetch } = stubRunner();
+		const prevP2 = projects.get("p2");
+		projects.set("p2", { ...projects.get("p1")!, name: "p2" });
+		seedCommit();
+		try {
+			for (const card of [marked, child]) {
+				const run = asRun(
+					BOARD_TOKEN,
+					runTokens.issue({ project: "p1", taskId: card.id }),
+				);
+				const ask = (project: string) =>
+					post(
+						"/api/projects/p1/sandbox",
+						{ taskId: card.id, project, argv: ["sh", "-c", "true"] },
+						run,
+					);
+				const errors: string[] = [];
+				for (const project of ["p2", "p1-nope"]) {
+					const res = await ask(project);
+					expect(`${project} ${res.status}`).toBe(`${project} 403`);
+					errors.push(await errorOf(res));
+				}
+				// The same answer: it does not tell which project exists.
+				expect(errors[0]).toBe(errors[1]!);
+				expect(runnerCalls).toHaveLength(0);
+				expect((await ask("p1")).status).toBe(200);
+				expect(runnerCalls.splice(0)).toHaveLength(1);
+			}
+		} finally {
+			if (prevP2) projects.set("p2", prevP2);
+			else projects.delete("p2");
+			for (const { id } of [marked, child])
+				await store.updateTask(id, { cancelledAt: Date.now() });
+			restoreFetch();
+			restore();
+			dropGit();
 		}
 	});
 
@@ -14654,6 +14731,25 @@ describe("sync-gate endpoint", () => {
 		if (realHome === undefined) delete process.env.HOME;
 		else process.env.HOME = realHome;
 		rmSync(gateRoot, { recursive: true, force: true });
+	});
+
+	test("the run of a card that a limited API key wrote to gets no gate", async () => {
+		const { id, runToken } = await seedCard();
+		await agentStore!.updateTask(id, { keyLimited: true });
+		for (const body of [
+			{},
+			{ gate: "sync-projects", project: "ottr" },
+			{ gate: "agent-data-sync" },
+		]) {
+			const res = await post(
+				"/api/projects/agent-data/sync-gate",
+				body,
+				asRunHeaders(runToken),
+			);
+			expect(res.status).toBe(403);
+			expect(await errorOf(res)).toContain("limited API key");
+		}
+		expect((await agentStore!.getTask(id))?.syncGateLog ?? []).toEqual([]);
 	});
 
 	test("a work run asks for the gate and receives the real exit code and output", async () => {
@@ -41522,6 +41618,49 @@ describe("gate-slot endpoint", () => {
 		} finally {
 			await store.finishTurn(turn.id, { endedAt: Date.now() });
 			await post("/api/gate-slot/release", {}, asRun(token));
+		}
+	});
+
+	test("the status hides the cards of other projects from a card that a limited API key wrote to", async () => {
+		const card = await store.createTask("asks for the status");
+		const run = asRun(runTokens.issue({ project: "p1", taskId: card.id }));
+		const now = Date.now();
+		const slot = { task: "P2-77", turn: 1, class: "mutation", now } as const;
+		await gstore.gateSlotAcquire({ ...slot, project: "p2" });
+		await gstore.gateSlotAcquire({ ...slot, project: "p1", task: "P1-own" });
+		try {
+			const ask = async () =>
+				(await (await post("/api/gate-slot/status", {}, run)).json()) as {
+					holder: { project: string; task: string };
+					holders: { task: string }[];
+					queue: { task: string }[];
+				};
+			const names = (v: Awaited<ReturnType<typeof ask>>) => [
+				v.holder.project,
+				v.holder.task,
+				v.holders.map((h) => h.task),
+				v.queue.map((q) => q.task),
+			];
+			expect(names(await ask())).toEqual([
+				"p2",
+				"P2-77",
+				["P2-77"],
+				["P1-own"],
+			]);
+			await store.updateTask(card.id, { keyLimited: true });
+			expect(names(await ask())).toEqual([
+				"(hidden)",
+				"(hidden)",
+				["(hidden)"],
+				["P1-own"],
+			]);
+		} finally {
+			await gstore.gateSlotRelease("p2", "P2-77", 1, now);
+			await gstore.gateSlotLeaveQueue({
+				project: "p1",
+				task: "P1-own",
+				turn: 1,
+			});
 		}
 	});
 

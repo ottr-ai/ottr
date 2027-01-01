@@ -22,7 +22,9 @@ export function memoryBackendFromEnv(
 	return { backend: "mnemopi" };
 }
 
-export function memoryOverlayYaml(choice: MemoryChoice): string {
+export function memoryOverlayYaml(
+	choice: MemoryChoice | { backend: "off" },
+): string {
 	return `memory:\n  backend: ${choice.backend}\n`;
 }
 
@@ -60,19 +62,26 @@ export function overlayDirFor(env: Record<string, string | undefined>): string {
 
 export function overlayPathFor(
 	env: Record<string, string | undefined>,
+	off = false,
 ): string {
-	return join(overlayDirFor(env), "omp-memory.yml");
+	return join(
+		overlayDirFor(env),
+		off ? "omp-memory-off.yml" : "omp-memory.yml",
+	);
 }
 
 /** Writes the overlay only when its content differs: cheap to re-run per spawn, and a write failure fails the run loudly. */
 export function ensureMemoryOverlay(
 	env: Record<string, string | undefined> = process.env,
+	off = false,
 ): string {
 	const anchor = overlayDirFor(env);
 	// The tmp fallback dir is the board's own (0700); the data dir is a mount point.
 	if (!env.OTTR_DATA_DIR) mkdirSync(anchor, { recursive: true, mode: 0o700 });
-	const path = overlayPathFor(env);
-	const content = memoryOverlayYaml(memoryBackendFromEnv(env));
+	const path = overlayPathFor(env, off);
+	const content = memoryOverlayYaml(
+		off ? { backend: "off" } : memoryBackendFromEnv(env),
+	);
 	try {
 		const cur = readBelow(anchor, path, 4096);
 		if (cur !== null && cur.toString("utf8") === content) return path;

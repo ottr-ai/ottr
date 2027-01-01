@@ -1,5 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
+import { keyLimited, keyLimitedCards } from "./apiKeys.ts";
 import type { DanglingLink } from "./boardHomeLinks.ts";
 import {
 	readBoundedFile,
@@ -1891,12 +1892,19 @@ export function createSupervisor(
 		if (id === null) return;
 		const dep = await resumeDepTarget(e, id);
 		// A vanished target counts as satisfied (like waitingOn); the id stands in for
-		// the title the prompt would quote.
+		// the title the prompt would quote. It does so too for a card of another project when
+		// a limited API key wrote to this card (docs/specs/api-keys.md "Turns").
+		const title =
+			dep === null ||
+			((await keyLimited(projects, e.name, t.id)) &&
+				(await e.store.getTask(id)) === null)
+				? id
+				: dep.title;
 		if (dep === null || dep.stage === "done") {
 			await resumeWait(
 				e,
 				t,
-				resumeDonePrompt(id, dep?.title ?? id),
+				resumeDonePrompt(id, title),
 				`supervisor: resumed — awaited card #${id} done`,
 			);
 			return;
@@ -1905,7 +1913,7 @@ export function createSupervisor(
 			await resumeWait(
 				e,
 				t,
-				resumeCancelledPrompt(id, dep.title),
+				resumeCancelledPrompt(id, title),
 				`supervisor: resumed — awaited card #${id} was cancelled`,
 			);
 	}
@@ -2871,15 +2879,20 @@ export function createSupervisor(
 		// them, so the retro rows' details come from one query per tick (projectPasses)
 		// and other rows carry null.
 		const details = await retroDetails();
+		// The facts quote other cards, and the retro follows only its own card. So no card
+		// that a limited API key wrote to is quoted (docs/specs/api-keys.md "Turns").
+		const marked = await keyLimitedCards(projects, e.name);
 		const facts = collectRetroFacts({
 			turns: await e.store.listTurns(t.id),
 			log,
 			sessionText,
 			subagentTexts,
-			tasks: tasks.map((x) => ({
-				...x,
-				details: x.kind === "retro" ? (details.get(x.id) ?? null) : null,
-			})),
+			tasks: tasks
+				.filter((x) => !marked.has(x.id))
+				.map((x) => ({
+					...x,
+					details: x.kind === "retro" ? (details.get(x.id) ?? null) : null,
+				})),
 		});
 		if (settings.retroFilter && !frictionFilter(facts)) {
 			retroSkips.set(key, new Set(["friction-filter"]));
@@ -4818,13 +4831,18 @@ export function createSupervisor(
 		if (prev === null && (await holds(e.path, t.mergeHead)) !== true) return;
 		const since =
 			prev?.since ?? Math.max(ops.serverStartedAt ?? now, t.doneAt ?? now);
+		// The follow-up card quotes the hits: for a card that a limited API key wrote to, only
+		// those of its own project (docs/specs/api-keys.md "Turns").
+		const limited = await keyLimited(projects, e.name, t.id);
 		let hit: { count: number; evidence: string[] };
 		try {
 			hit = await runProductionProbe(check, {
-				projects: projects.values(),
+				projects: limited ? [e] : projects.values(),
 				since,
 				exclude: await productionLineage(e.name, t.id),
-				notices: (kind) => ops.productionNotices?.(kind) ?? [],
+				marked: limited ? new Set() : await markedKeys(),
+				notices: (kind) =>
+					limited ? [] : (ops.productionNotices?.(kind) ?? []),
 			});
 		} catch (err) {
 			await ops.appendLog(
@@ -4867,6 +4885,15 @@ export function createSupervisor(
 				t.id,
 				`supervisor: production check verified: no hit in 48 h (${runs} runs)`,
 			);
+	}
+
+	/** The `project/id` keys of all cards that a limited API key wrote to. */
+	async function markedKeys(): Promise<Set<string>> {
+		const keys = new Set<string>();
+		for (const p of projects.values())
+			for (const id of await keyLimitedCards(projects, p.name))
+				keys.add(`${p.name}/${id}`);
+		return keys;
 	}
 
 	/** The fix card's follow-up lineage across every board: those cards never count. */

@@ -6635,6 +6635,64 @@ describe("startRun agent layer pinning", () => {
 		}
 	}, 30_000);
 
+	test("a run with memoryOff gets the off overlay, no memory token and no HINDSIGHT env", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "ottr-memoff-"));
+		const saved = saveEnv();
+		const savedData = process.env.OTTR_DATA_DIR;
+		try {
+			process.env.HINDSIGHT_API_URL = "http://hindsight.local:8888";
+			process.env.HINDSIGHT_API_TOKEN = "tenant-secret";
+			process.env.OTTR_DATA_DIR = dir;
+			let issued = 0;
+			const tokens = new VmTokens({ file: null });
+			const issue = tokens.issue.bind(tokens);
+			tokens.issue = (grant) => {
+				issued++;
+				return issue(grant);
+			};
+			let argv: readonly string[] = [];
+			let env: NodeJS.ProcessEnv = {};
+			const handle = await startRun({
+				cwd: dir,
+				prompt: "do it",
+				sessionDir: join(dir, "sessions"),
+				extensionPath: null,
+				resumeId: null,
+				logPath: join(dir, "run.log"),
+				dataRoot: dir,
+				launcher: ((_c, args, options) => {
+					argv = args;
+					env = options.env ?? {};
+					const fake = new FakeOmp();
+					queueMicrotask(() => fake.emit("close", 0));
+					return fake as unknown as ChildProcess;
+				}) as RunLauncher,
+				memoryTokens: tokens,
+				memoryOff: true,
+				board: {
+					url: "http://ottr:8080",
+					token: "boot-token",
+					project: "velvarr",
+					taskId: "T-9",
+				},
+			});
+			await handle.done;
+			expect(issued).toBe(0);
+			expect(Object.keys(env).filter((k) => k.startsWith("HINDSIGHT"))).toEqual(
+				[],
+			);
+			const overlay = join(dir, "omp-memory-off.yml");
+			expect(argv).toContain(overlay);
+			expect(argv).not.toContain(join(dir, "omp-memory.yml"));
+			expect(readFileSync(overlay, "utf8")).toBe("memory:\n  backend: off\n");
+		} finally {
+			restoreEnv(saved);
+			if (savedData === undefined) delete process.env.OTTR_DATA_DIR;
+			else process.env.OTTR_DATA_DIR = savedData;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	test("a hindsight local run carries the same binding and revokes at settle", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "ottr-local-memtok-"));
 		const tokens = new VmTokens({ file: null });

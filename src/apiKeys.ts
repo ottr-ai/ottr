@@ -81,6 +81,35 @@ export async function keyLimited(
 	}
 }
 
+/** The ids of the marked cards of one project. For a card that the board builds from the
+ * texts of other cards and that has no parent link to them. Read it before a store
+ * transaction: a parent link can lead into the store of another project. */
+export async function keyLimitedCards(
+	projects: ReadonlyMap<
+		string,
+		{
+			store: {
+				getTask(id: string): Promise<Links | null>;
+				listTasks(): Promise<(Links & { id: string })[]>;
+			};
+		}
+	>,
+	project: string,
+): Promise<Set<string>> {
+	const rows = (await projects.get(project)?.store.listTasks()) ?? [];
+	const byId = new Map(rows.map((row) => [row.id, row]));
+	const listed = new Map<
+		string,
+		{ store: { getTask(id: string): Promise<Links | null> } }
+	>(projects).set(project, {
+		store: { getTask: async (id) => byId.get(id) ?? null },
+	});
+	const marked = new Set<string>();
+	for (const id of byId.keys())
+		if (await keyLimited(listed, project, id)) marked.add(id);
+	return marked;
+}
+
 export type KeyRefusal =
 	| "missing_key"
 	| "invalid_scheme"

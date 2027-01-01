@@ -23,6 +23,7 @@ import { boardOmpHome } from "./login.ts";
 export function checkGuardFolders(
 	env: Record<string, string | undefined>,
 	serverDir: string,
+	foreign: readonly string[] = [],
 ): string[] {
 	const stateDir = env.OTTR_STATE_DIR?.trim() || resolve(import.meta.dir, "..");
 	const candidates = [
@@ -34,6 +35,7 @@ export function checkGuardFolders(
 		// volume name OTTR_BACKUP_MOUNT, which never reaches the container env. Unset: the
 		// default dir sits under the state .tasks root pinned above.
 		env.OTTR_BACKUP_DIR,
+		...foreign,
 	];
 	const folders: string[] = [];
 	for (const candidate of candidates) {
@@ -59,13 +61,19 @@ ${folders.map((f) => `    - ${JSON.stringify(f)}`).join("\n")}
 }
 
 /** Writes `check-guard.yml` under the server-only dir when its content differs; returns the
- * path. A write failure throws, failing the check run loudly instead of spawning unguarded. */
+ * path. A write failure throws, failing the check run loudly instead of spawning unguarded.
+ * `foreign` adds the folders of other projects, in a file of its own: two runs of one project
+ * can start together, one with them and one without. */
 export function ensureCheckGuardOverlay(
 	serverDir: string,
 	env: Record<string, string | undefined> = process.env,
+	foreign: readonly string[] = [],
 ): string {
-	const path = join(serverDir, "check-guard.yml");
-	const content = checkGuardYaml(checkGuardFolders(env, serverDir));
+	const path = join(
+		serverDir,
+		foreign.length === 0 ? "check-guard.yml" : "check-guard-own.yml",
+	);
+	const content = checkGuardYaml(checkGuardFolders(env, serverDir, foreign));
 	try {
 		if (readIfExists(path) === content) return path;
 	} catch {

@@ -79,6 +79,9 @@ export interface ProbeContext {
 	projects: Iterable<{ name: string; store: ProjectStore }>;
 	since: number;
 	exclude: Set<string>;
+	/** The `project/id` keys of the cards that a limited API key wrote to: a hit counts, but
+	 * the follow-up card must not quote it (docs/specs/api-keys.md "Turns"). */
+	marked: ReadonlySet<string>;
 	notices: (kind: ProductionNoticeKind) => ProbeNotice[];
 }
 
@@ -138,7 +141,19 @@ async function needsReasonHits(
 			parkedAt.set(ev.taskId, ev.at);
 	for (const t of parked)
 		if ((parkedAt.get(t.id) ?? t.updatedAt) >= ctx.since)
-			add(`${p.name}/${t.id}: ${t.needsReason}`);
+			add(`${p.name}/${t.id}: ${shown(ctx, p.name, t.id, t.needsReason)}`);
+}
+
+/** The text of a hit, or a fixed note for a marked card. */
+function shown(
+	ctx: ProbeContext,
+	project: string,
+	id: string,
+	text: string | null,
+): string | null {
+	return ctx.marked.has(`${project}/${id}`)
+		? "(text left out: a limited API key wrote to this card)"
+		: text;
 }
 
 /** Turns started inside the window whose own card-log section holds the needle. */
@@ -161,7 +176,10 @@ async function logHits(
 			const start = turn.logOffset as number;
 			const text = readSection(path, start, sectionEnd(all, turn.id, start));
 			const line = text === null ? null : firstMatchingLine(text, needle);
-			if (line !== null) add(`${p.name}/${taskId} turn ${turn.id}: ${line}`);
+			if (line !== null)
+				add(
+					`${p.name}/${taskId} turn ${turn.id}: ${shown(ctx, p.name, taskId, line)}`,
+				);
 		}
 	}
 }
