@@ -258,13 +258,6 @@ export interface GateSlotOps {
 		  }
 		| undefined;
 	schedule: () => void;
-	/** The state-stream push the board runs after a store write (OTTR-1670):
-	 *  slot and queue writes never touch a project store, so without this the
-	 *  live frame omits the change until some other write publishes. The
-	 *  helpers call it where their writes end: sweep, queue pass and claim reap
-	 *  publish only when they changed rows, drop always (a cancel is a change),
-	 *  and a quiet pass publishes nothing. */
-	publish?: () => void;
 	now?: () => number;
 	log?: (line: string) => void;
 }
@@ -415,7 +408,6 @@ export async function sweepGateSlot(ops: GateSlotOps): Promise<void> {
 		const dead = await deadEntries(ops, entries);
 		if (dead.length === 0) return;
 		const out = await ops.global.gateSlotSweep(dead);
-		ops.publish?.();
 		ops.log?.(
 			`gate-slot swept ${out.droppedRows} dead row(s); holder ${out.freedHolder ? "freed" : "kept"}`,
 		);
@@ -491,11 +483,9 @@ export async function advanceGateSlotQueue(ops: GateSlotOps): Promise<void> {
 			);
 		if (staleRows.length > 0) {
 			await ops.global.gateSlotSweep(staleRows);
-			ops.publish?.();
 		}
 		if (dead.length > 0) {
 			await ops.global.gateSlotSweep(dead);
-			ops.publish?.();
 		}
 		const deadKeys = new Set([...dead, ...staleRows].map(entryKey));
 		const headRow = view.queue.find((row) => !deadKeys.has(entryKey(row)));
@@ -519,7 +509,6 @@ export async function advanceGateSlotQueue(ops: GateSlotOps): Promise<void> {
 			{ expectClass: headRow.class },
 		);
 		if (!claimed.claimed) return;
-		ops.publish?.();
 		const store = ops.storeFor(headRow.project);
 		if (store === undefined) {
 			// No store backs the head: the same "not live" rule sweeps its row.
@@ -531,7 +520,6 @@ export async function advanceGateSlotQueue(ops: GateSlotOps): Promise<void> {
 					mode: "queue",
 				},
 			]);
-			ops.publish?.();
 			return;
 		}
 		try {
@@ -557,7 +545,6 @@ export async function advanceGateSlotQueue(ops: GateSlotOps): Promise<void> {
 						mode: "queue",
 					},
 				]);
-				ops.publish?.();
 				return;
 			}
 			// The claim transaction is the authorization (OTTR-1552 send-back 3):
@@ -608,7 +595,6 @@ export async function releaseGateSlotForTask(
 		const holderRows = await ops.global.gateSlotHolderRows();
 		const out = await ops.global.gateSlotRelease(project, task, turn, now());
 		if (!out.freed) return { freed: false };
-		ops.publish?.();
 		// The freed holder is the row whose identity matches; its run time feeds
 		// the drain estimate (OTTR-1494).
 		const holder = holderRows.find(
@@ -638,7 +624,6 @@ export async function dropGateSlotForTask(
 	const now = ops.now ?? Date.now;
 	try {
 		await ops.global.gateSlotDropTask(project, task);
-		ops.publish?.();
 		const out = await ops.global.gateSlotReleaseHolderOfTask(
 			project,
 			task,
@@ -707,7 +692,6 @@ export async function reapGateSlotClaims(
 	const now = ops.now ?? Date.now;
 	try {
 		const expired = await ops.global.gateSlotClaimExpire(now(), maxAgeMs);
-		if (expired.length > 0) ops.publish?.();
 		for (const pair of expired)
 			ops.log?.(
 				`gate-slot claim expired for ${pair}; the stamp pass renews the hold`,
@@ -780,12 +764,8 @@ export async function acquireGateSlot(
 		// would repeat it, and the wait budget must not spend on an answer the
 		// caller must act on.
 		if (res.status !== "queued") {
-			if (res.status === "granted") ops.publish?.();
 			return res;
 		}
-		// The attempt wrote this caller's row (a grant or a queue place): the
-		// stream learns it here, not at some later project write (OTTR-1670).
-		ops.publish?.();
 		if (now() >= deadline) return res;
 		await pause(500);
 	}

@@ -90,7 +90,9 @@ export function slotRowName(row: GateSlotSlotRow): string {
 
 /** Glues a duration's number-unit pairs to one unwrappable chunk ("3h 0m"):
  *  the popover's narrow column otherwise strands the trailing pair on its own
- *  line. Render-time only; the view model's strings keep plain spaces. */
+ *  line. Call it on the time part only — a card title's numbers keep their
+ *  breakable spaces, so a long numeric title can still wrap (OTTR-1670
+ *  review round 3). */
 export function keepDurations(text: string): string {
 	return text.replace(/ (?=\d)/g, "\u00a0");
 }

@@ -929,3 +929,11 @@ ship `null`), and `title`. The title resolves from the frame's own card
 index, so a project the board no longer serves ships `title: null`, and the
 UI shows the id alone. The UI renders a list of slots (never one fixed
 slot), reads no new route, and updates through the existing state stream.
+
+The view rides the board's write tick, not a publish per slot write: no
+hook sits in the slot helpers. The tick fingerprints the watched WAL files
+— every project's `tasks.db-wal` and, since this card, the global
+`tracker.db-wal` that holds the slot tables — and publishes when one
+changed. Two limits follow. The view is at most one tick (5 s) behind a
+slot write. On PostgreSQL the global store has no WAL file, so the tick
+cannot see a slot write: the view there changes with the next other frame.

@@ -1544,9 +1544,7 @@ function gateSlotIndicator(
 									navClick(e, () => openTask(row.task, row.project))
 								}
 							>
-								{keepDurations(
-									`${slotRowName(row)} · ${row.project} · ${slotClassLabel(row.class)} · ${slotRowTime(row, now, "holder")}`,
-								)}
+								{`${slotRowName(row)} · ${row.project} · ${slotClassLabel(row.class)} · ${keepDurations(slotRowTime(row, now, "holder"))}`}
 							</a>
 						</p>
 					))}
@@ -1574,9 +1572,7 @@ function gateSlotIndicator(
 										navClick(e, () => openTask(row.task, row.project))
 									}
 								>
-									{keepDurations(
-										`${slotRowName(row)} · ${row.project} · ${slotClassLabel(row.class)} · ${time}`,
-									)}
+									{`${slotRowName(row)} · ${row.project} · ${slotClassLabel(row.class)} · ${keepDurations(time)}`}
 								</a>
 							</p>
 						);

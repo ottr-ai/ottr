@@ -2709,6 +2709,29 @@ export function fenced(text: string): string {
 	return `${fence}\n${text}\n${fence}`;
 }
 
+// One WAL fingerprint pass (OTTR-884): size and mtime per watched file,
+// "absent" allowed; true when any file changed against `seen`. The tick
+// watches every project's tasks.db-wal and, since OTTR-1670, the global
+// tracker.db-wal, so the caller owns the list, the map owns the baseline.
+export function walsChanged(
+	paths: readonly string[],
+	seen: Map<string, string>,
+): boolean {
+	let moved = false;
+	for (const wal of paths) {
+		let mark: string;
+		try {
+			const st = statSync(wal, { throwIfNoEntry: false });
+			mark = st === undefined ? "absent" : `${st.size}:${st.mtimeMs}`;
+		} catch {
+			mark = "absent";
+		}
+		const was = seen.get(wal);
+		if (was !== undefined && was !== mark) moved = true;
+		seen.set(wal, mark);
+	}
+	return moved;
+}
 export function createTurnLoop(
 	projects: Map<string, TurnProject>,
 	ops: TurnOps,
@@ -3987,8 +4010,6 @@ export function createTurnLoop(
 				global,
 				storeFor: (project) => projects.get(project)?.store,
 				schedule,
-				// OTTR-1670: a settle's release/drop must reach the stream at once.
-				publish: () => ops.publishSoon(),
 				now: ops.now,
 				// Their log lines are release/stamp failures and hand-offs: surface them.
 				log: (line) => console.error(line),
@@ -4452,25 +4473,22 @@ export function createTurnLoop(
 		await scheduleDispatch();
 	}
 
-	// WAL fingerprint per project store db: size and mtime of tasks.db-wal in
-	// the store's server dir (OTTR_SERVER_DATA_DIR moves it off the project).
 	const walSeen = new Map<string, string>();
 	function boardWritesLanded(): boolean {
-		let moved = false;
-		for (const e of projects.values()) {
-			const wal = join(e.store.serverDir, "tasks.db-wal");
-			let mark: string;
-			try {
-				const st = statSync(wal, { throwIfNoEntry: false });
-				mark = st === undefined ? "absent" : `${st.size}:${st.mtimeMs}`;
-			} catch {
-				mark = "absent";
-			}
-			const seen = walSeen.get(wal);
-			if (seen !== undefined && seen !== mark) moved = true;
-			walSeen.set(wal, mark);
-		}
-		return moved;
+		// The gate-slot tables live in the global database (OTTR-1670), so its
+		// WAL joins the watched project files: a slot write ships within one
+		// tick. Null on PostgreSQL and in fakes without the wiring — the view
+		// then changes with the next other frame.
+		const globalWal = ops.gateGlobal?.()?.walPath ?? undefined;
+		return walsChanged(
+			[
+				...[...projects.values()].map((e) =>
+					join(e.store.serverDir, "tasks.db-wal"),
+				),
+				...(globalWal === undefined ? [] : [globalWal]),
+			],
+			walSeen,
+		);
 	}
 
 	async function scheduleDispatch(): Promise<void> {

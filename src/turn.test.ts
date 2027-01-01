@@ -7035,6 +7035,61 @@ describe("turn settleReviews", () => {
 			else process.env.OTTR_SERVER_DATA_DIR = saved;
 		}
 	});
+
+	test("a slot write ships on the next tick through the global WAL (OTTR-1670)", async () => {
+		const root = mkdtempSync(join(tmpdir(), "turn-test-global-"));
+		dirs.push(root);
+		const global = await GlobalStore.open(root);
+		try {
+			const record = baseRecord();
+			const { store, loop } = await setupWith(record, {
+				gateGlobal: () => global,
+			});
+			// A real card on a real open turn: the tick's stamp pass reads it, so
+			// the holder row stays live instead of swept mid-test.
+			const card = await store.createTask("gate slot tick card");
+			await store.startTurn(card.id, "work", "gate", null);
+			// Settle the fingerprint baseline (the first refresh cycle's flag edge
+			// can publish late under load): tick until two consecutive quiet ticks.
+			let calm = 0;
+			while (calm < 2) {
+				const seen = record.publishSoon;
+				await loop.scheduleTick();
+				await flushPromises();
+				calm = record.publishSoon === seen ? calm + 1 : 0;
+			}
+			// A tick without a write publishes nothing.
+			const quiet = record.publishSoon;
+			await loop.scheduleTick();
+			await flushPromises();
+			expect(record.publishSoon).toBe(quiet);
+			// The slot tables live in the global database: the acquire writes its
+			// WAL, and the next tick publishes. The watch list must hold the
+			// global file, or this stays quiet and fails here.
+			expect(
+				await global.gateSlotAcquire({
+					project: store.name,
+					task: card.id,
+					turn: 1,
+					class: "suite",
+					now: Date.now(),
+				}),
+			).toEqual({ status: "granted" });
+			await loop.scheduleTick();
+			await flushPromises();
+			expect(record.publishSoon).toBe(quiet + 1);
+			// The release ships at the next tick too. One tick = one publish,
+			// whatever number of watched files moved.
+			expect(
+				await global.gateSlotRelease(store.name, card.id, 1, Date.now()),
+			).toEqual({ freed: true });
+			await loop.scheduleTick();
+			await flushPromises();
+			expect(record.publishSoon).toBe(quiet + 2);
+		} finally {
+			await global.close();
+		}
+	});
 });
 
 // ---- release delta reviews (docs/specs/release-delta-review.md) ---------------------

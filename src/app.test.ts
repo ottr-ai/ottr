@@ -86,15 +86,7 @@ import {
 } from "./eventLoop.ts";
 import type { SpawnFn } from "./forkAnalysis.ts";
 import type { GhFn } from "./forks.ts";
-import {
-	acquireGateSlot,
-	advanceGateSlotQueue,
-	dropGateSlotForTask,
-	GATE_DRAIN_FLOOR_MS,
-	reapGateSlotClaims,
-	releaseGateSlotForTask,
-	sweepGateSlot,
-} from "./gateSlot.ts";
+import { GATE_DRAIN_FLOOR_MS } from "./gateSlot.ts";
 import { defaultSshDir, GIT_URL_ERROR, type Keyscan } from "./gitHosts.ts";
 import { DEFAULT_COMMIT_EMAIL, DEFAULT_COMMIT_NAME } from "./gitIdentity.ts";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
@@ -202,6 +194,7 @@ import {
 	MERGE_HOLD_MISMATCH_REASON,
 	type TurnOps,
 	UPDATE_HOLD_REASON,
+	walsChanged,
 } from "./turn.ts";
 import type {
 	DoneTopicsResponse,
@@ -39753,11 +39746,29 @@ describe("gate-slot view in the state frame (OTTR-1670)", () => {
 			"x-board-token": BOARD_TOKEN,
 			"x-run-token": token,
 		};
+		// The mount runs no tick interval; the test drives the live board's
+		// tick decision after each write — one real WAL fingerprint pass over
+		// the global slot database, and the app publishes only when the pass
+		// reports a change. A quiet pass publishes nothing (no forced refresh).
+		const seen = new Map<string, string>();
+		const tick = () => {
+			if (
+				walsChanged(
+					[m.g.walPath ?? ""].filter((p) => p !== ""),
+					seen,
+				)
+			)
+				m.app.publishSoon();
+		};
+		tick(); // the baseline pass: marks the file, publishes nothing
 		const ws = socketState(m.server);
 		try {
 			// The subscribe frame carries no rows yet: the write below must be
-			// what pushes the next one (OTTR-1670 live frame; no forced refresh).
+			// what pushes the next one (OTTR-1670 live frame).
 			expect((await ws.state).gateSlots?.rows).toEqual([]);
+			// Both listeners exist before their requests: a listener created
+			// after the response can miss a push the server already sent.
+			const held = ws.nextState((s) => (s.gateSlots?.rows.length ?? 0) > 0);
 			const acquire = await m.call(
 				"/api/gate-slot/acquire",
 				{ class: "suite", waitMs: 0 },
@@ -39765,10 +39776,9 @@ describe("gate-slot view in the state frame (OTTR-1670)", () => {
 			);
 			expect(acquire.status).toBe(200);
 			expect(await acquire.json()).toEqual({ status: "granted" });
-			const held = await ws.nextState(
-				(s) => (s.gateSlots?.rows.length ?? 0) > 0,
-			);
-			expect(held.gateSlots?.rows).toEqual([
+			tick();
+			const heldFrame = await held;
+			expect(heldFrame.gateSlots?.rows).toEqual([
 				{
 					kind: "holder",
 					project: "slotframe-live",
@@ -39779,85 +39789,16 @@ describe("gate-slot view in the state frame (OTTR-1670)", () => {
 					title: expect.any(String),
 				},
 			]);
+			const freed = ws.nextState((s) => (s.gateSlots?.rows.length ?? 1) === 0);
 			const release = await m.call("/api/gate-slot/release", {}, wall);
 			expect(release.status).toBe(200);
-			const freed = await ws.nextState(
-				(s) => (s.gateSlots?.rows.length ?? 1) === 0,
-			);
-			expect(freed.gateSlots).toEqual({ slots: 1, rows: [] });
+			tick();
+			const freedFrame = await freed;
+			expect(freedFrame.gateSlots).toEqual({ slots: 1, rows: [] });
 		} finally {
 			ws.socket.close();
 			await st.finishTurn(turn.id, { endedAt: Date.now() });
 		}
-	});
-
-	test("each slot helper write publishes; a quiet pass does not", async () => {
-		const { st, projects } = await oneProject("slotframe-ops");
-		const holder = await st.createTask("gate slot ops holder");
-		const waiter = await st.createTask("gate slot ops waiter");
-		const m = await mount({ projects });
-		// Real open turns: the liveness resolver reads them, so the sweep must
-		// see live rows and stay quiet until a write really lands.
-		const holderTurn = await st.startTurn(holder.id, "work", "gate", null);
-		await st.startTurn(waiter.id, "work", "gate", null);
-		// The queue pass's claim survives only for a queued, uncancelled card.
-		await st.updateTask(waiter.id, { state: "queued" });
-		const writes: number[] = [];
-		const ops = {
-			global: m.g,
-			storeFor: (project: string) =>
-				projects.get(project)?.store === undefined
-					? undefined
-					: {
-							updateTask: st.updateTask.bind(st),
-							getTask: st.getTask.bind(st),
-							listTurns: st.listTurns.bind(st),
-						},
-			schedule: () => {},
-			publish: () => writes.push(writes.length),
-			now: Date.now,
-		};
-		await m.g.gateSlotSetSuiteSlots(2);
-		// Grant: the holder write publishes.
-		expect(
-			(
-				await acquireGateSlot(
-					ops,
-					{
-						project: "slotframe-ops",
-						task: holder.id,
-						turn: 1,
-						class: "suite",
-					},
-					0,
-				)
-			).status,
-		).toBe("granted");
-		expect(writes.length).toBe(1);
-		// Queue: the stamped waiter's own store write is silent (setup), but the
-		// queue pass's claim publishes, and the sweep over live rows stays quiet.
-		await m.g.gateSlotQueueStamp({
-			project: "slotframe-ops",
-			task: waiter.id,
-			turn: 1,
-			class: "suite",
-			now: Date.now() + 1,
-		});
-		await advanceGateSlotQueue(ops);
-		expect(writes.length).toBe(2);
-		await sweepGateSlot(ops);
-		expect(writes.length).toBe(2);
-		await reapGateSlotClaims(ops);
-		expect(writes.length).toBe(2);
-		// Release: the freed holder publishes.
-		expect(
-			(await releaseGateSlotForTask(ops, "slotframe-ops", holder.id, 1)).freed,
-		).toBe(true);
-		expect(writes.length).toBe(3);
-		// Drop: removing a card's gate presence publishes (a cancel or a park).
-		await dropGateSlotForTask(ops, "slotframe-ops", waiter.id);
-		expect(writes.length).toBe(4);
-		await st.finishTurn(holderTurn.id, { endedAt: Date.now() });
 	});
 
 	test("a project the board no longer serves ships no title", async () => {

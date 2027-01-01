@@ -18729,15 +18729,26 @@ describe("test slot indicator in the bar", () => {
 			taskPath("proj", "t3"),
 		]);
 		// A row leads with the id and then the title (OTTR-1670 review round 2);
-		// the duration pairs render with NBSP, so the expectation glues too.
+		// only the trailing duration glues, the title keeps its spaces.
 		expect(detail?.textContent).toContain(
-			keepDurations("t1 Task one · proj · full tests · holding 3m"),
+			`t1 Task one · proj · full tests · ${keepDurations("holding 3m")}`,
 		);
 		expect(detail?.textContent).toContain("Waiting");
 		expect(detail?.textContent).toContain("#1");
 		expect(detail?.textContent).toContain(
-			keepDurations("t2 Second · proj · full tests · waiting"),
+			`t2 Second · proj · full tests · ${keepDurations("waiting")}`,
 		);
+	});
+
+	test("a title with numbers keeps its breakable spaces (round 3)", () => {
+		const document = bar(
+			frame(1, [row({ title: "Plan 3 of 5 tasks in 2027", at: now - 60_000 })]),
+		);
+		const detail = document.querySelector("#gate-detail");
+		// keepDurations wraps only the time part: a long numeric title must
+		// still wrap (a glued title can force horizontal scroll on a phone).
+		expect(detail?.textContent).toContain("Plan 3 of 5 tasks in 2027");
+		expect(detail?.textContent).not.toContain("Plan\u00a03");
 	});
 
 	test("a queue without a holder is not idle: the chip keeps its numbers", () => {
