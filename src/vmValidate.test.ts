@@ -1059,7 +1059,8 @@ describe("runJob", () => {
 	test("the real spawn detaches the job into its own process group", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "vm-validate-group-"));
 		try {
-			const proc = realSpawn(["sh", "-c", "sleep 30"], {
+			// One process only: a shell's child would stay in the group until init reaps it.
+			const proc = realSpawn(["sleep", "30"], {
 				cwd: dir,
 				env: buildJobEnv(),
 			});
