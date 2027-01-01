@@ -87,6 +87,7 @@ function done(id: string, project: string, commits: number | null): Task {
 		mergeHead: null,
 		topic: null,
 		dependsOn: [],
+		dependsWhy: null,
 		updateIds: [],
 		updateMergeHead: null,
 		forkMergeHead: null,

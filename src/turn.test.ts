@@ -370,6 +370,8 @@ function extensionPropose(): { execute: ExtensionExecute } {
 			number: () => chain(),
 			boolean: () => chain(),
 			array: (element: unknown) => Object.assign(chain(), { element }),
+			record: (key: unknown, value: unknown) =>
+				Object.assign(chain(), { key, value }),
 		},
 		registerTool: (def: { name: string }) => {
 			tools[def.name] = def as unknown as { execute: ExtensionExecute };
@@ -28976,10 +28978,12 @@ describe("turn release line hold (dependabot gate park)", () => {
 // its current stage with DEP_HELD_PROMPT parked; the dispatcher swaps the marker for
 // depResumePrompt at restart.
 describe("turn dep hold (report_outcome dependsOn)", () => {
-	/** startRun override whose run reports needs_you holding on `depIds` (read late, after setup). */
+	/** startRun override whose run reports needs_you holding on `depIds`, with optional
+	 * `why` reasons (both read late, after setup). */
 	function holdingRun(
 		record: Recorded,
 		depIds: () => string[],
+		why?: () => Outcome["dependsWhy"],
 	): Partial<TurnOps> {
 		return {
 			commitsAhead: async () => 0,
@@ -28994,6 +28998,7 @@ describe("turn dep hold (report_outcome dependsOn)", () => {
 								status: "needs_you",
 								summary: "holding",
 								dependsOn: depIds(),
+								...(why !== undefined ? { dependsWhy: why() } : {}),
 							} satisfies Outcome,
 						}),
 					),
@@ -29005,14 +29010,17 @@ describe("turn dep hold (report_outcome dependsOn)", () => {
 		};
 	}
 
-	/** Like setup, but the holdingRun override reads dep ids lazily. */
-	async function depCase(depIds: () => string[]) {
+	/** Like setup, but the holdingRun override reads dep ids and reasons lazily. */
+	async function depCase(
+		depIds: () => string[],
+		why?: () => Outcome["dependsWhy"],
+	) {
 		const store = await freshStore();
 		const record = baseRecord();
 		const projects = new Map([[store.name, fakeProject(store)]]);
 		const loop = holdFollowUps(
 			projects,
-			fakeOps(record, holdingRun(record, depIds)),
+			fakeOps(record, holdingRun(record, depIds, why)),
 		);
 		return { store, record, loop };
 	}
@@ -29060,6 +29068,125 @@ describe("turn dep hold (report_outcome dependsOn)", () => {
 			`! report_outcome's dependsOn closed a cycle through this card; dropped ${cyclicBlocker.id}`,
 		);
 		expect(log).not.toContain(`dropped ${openBlocker.id}`);
+	});
+
+	test("an outcome with dependsOn and dependsWhy stores both on the card", async () => {
+		let depId = "";
+		const { store, loop } = await depCase(
+			() => [depId],
+			() => ({
+				[depId]: { kind: "result", text: "needs its merged output" },
+			}),
+		);
+		const dep = await store.createTask("the blocker");
+		depId = dep.id;
+		const task = await store.createTask("work please");
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.dependsOn).toContain(dep.id);
+		expect(after.dependsWhy).toEqual({
+			[dep.id]: { kind: "result", text: "needs its merged output" },
+		});
+		expect(after.state).toBe("queued");
+	});
+
+	test("a reason with a kind outside the four kinds drops alone, the valid one lands", async () => {
+		let depId = "";
+		const { store, loop } = await depCase(
+			() => [depId],
+			() =>
+				({
+					[depId]: { kind: "result", text: "needs its merged output" },
+					other: { kind: "why", text: "not one of the four kinds" },
+				}) as Outcome["dependsWhy"],
+		);
+		const dep = await store.createTask("the blocker");
+		depId = dep.id;
+		const task = await store.createTask("work please");
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.dependsWhy).toEqual({
+			[dep.id]: { kind: "result", text: "needs its merged output" },
+		});
+		const log = readFileSync(await store.logPath(task.id), "utf8");
+		expect(log).toContain("! report_outcome's dependsWhy dropped other");
+	});
+
+	test("a reason with text over 200 characters drops alone, the valid one lands", async () => {
+		let depId = "";
+		const { store, loop } = await depCase(
+			() => [depId],
+			() =>
+				({
+					[depId]: { kind: "result", text: "needs its merged output" },
+					other: { kind: "file", text: "x".repeat(201) },
+				}) as Outcome["dependsWhy"],
+		);
+		const dep = await store.createTask("the blocker");
+		depId = dep.id;
+		const task = await store.createTask("work please");
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.dependsWhy).toEqual({
+			[dep.id]: { kind: "result", text: "needs its merged output" },
+		});
+		const log = readFileSync(await store.logPath(task.id), "utf8");
+		expect(log).toContain("! report_outcome's dependsWhy dropped other");
+	});
+
+	test("a cyclic-dropped dep id gains no reason", async () => {
+		let reported = "";
+		let reportedWhy: Outcome["dependsWhy"];
+		const { store, loop } = await depCase(
+			() => reported.split(" "),
+			() => reportedWhy,
+		);
+		const task = await store.createTask("work please");
+		const cyclicBlocker = await store.createTask("the cyclic blocker");
+		const openBlocker = await store.createTask("the open blocker");
+		// Same shape as the cyclic drop above: recording the blocker would close
+		// task → cyclicBlocker → task.
+		await store.updateTask(cyclicBlocker.id, { dependsOn: [task.id] });
+		reported = `${cyclicBlocker.id} ${openBlocker.id}`;
+		reportedWhy = {
+			[cyclicBlocker.id]: { kind: "structure", text: "sits above this card" },
+			[openBlocker.id]: { kind: "file", text: "owns the failing spec" },
+		};
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.dependsOn).toEqual([openBlocker.id]);
+		expect(after.dependsWhy).toEqual({
+			[openBlocker.id]: { kind: "file", text: "owns the failing spec" },
+		});
+	});
+
+	test("an outcome with dependsOn but no dependsWhy keeps the stored reasons", async () => {
+		let depId = "";
+		const { store, loop } = await depCase(() => [depId]);
+		const dep = await store.createTask("the blocker");
+		depId = dep.id;
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			dependsOn: [dep.id],
+			dependsWhy: { [dep.id]: { kind: "file", text: "owns the failing spec" } },
+		});
+
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.dependsOn).toContain(dep.id);
+		expect(after.dependsWhy).toEqual({
+			[dep.id]: { kind: "file", text: "owns the failing spec" },
+		});
+		expect(after.state).toBe("queued");
 	});
 
 	test("a report whose every dependsOn id closes a cycle parks on the reason", async () => {

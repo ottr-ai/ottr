@@ -107,7 +107,13 @@ import type {
 	WorkCheckBlocker,
 	WorkCheckRun,
 } from "./types.ts";
-import { askQuestions, PR_REVIEW_POSTED, PR_REVIEW_WAITING } from "./types.ts";
+import {
+	askQuestions,
+	PR_REVIEW_POSTED,
+	PR_REVIEW_WAITING,
+	parseDependsWhy,
+	pruneDependsWhy,
+} from "./types.ts";
 
 // The heavy-gate slot's shared row types (OTTR-1387, docs/specs/full-suite-slot.md).
 // One slot per board host, global across projects; the slot lives in the global store
@@ -475,6 +481,7 @@ interface TaskRow {
 	follow_up_pr_url: string | null;
 	topic: string | null;
 	depends_on: string;
+	depends_why: string | null;
 	update_ids: string;
 	update_merge_head: string | null;
 	fork_merge_head: string | null;
@@ -861,6 +868,7 @@ function toListedTask(
 		followUpPrUrl: r.follow_up_pr_url,
 		topic: r.topic,
 		dependsOn: parseStringList(r.depends_on),
+		dependsWhy: parseDependsWhy(r.depends_why),
 		updateIds: parseStringList(r.update_ids),
 		updateMergeHead: r.update_merge_head,
 		forkMergeHead: r.fork_merge_head,
@@ -1456,6 +1464,7 @@ const TASK_COLUMNS: Record<keyof TaskPatch, string> = {
 	followUpPrUrl: "follow_up_pr_url",
 	topic: "topic",
 	dependsOn: "depends_on",
+	dependsWhy: "depends_why",
 	updateIds: "update_ids",
 	updateMergeHead: "update_merge_head",
 	forkMergeHead: "fork_merge_head",
@@ -2746,6 +2755,17 @@ export class ProjectStore {
 						col,
 						`ALTER TABLE tasks ADD COLUMN ${col} TEXT`,
 					);
+				// OTTR-1776 (docs/specs/project-supervisor.md part 2): each dependency carries
+				// its reason — a nullable JSON map of dependsOn id → { kind, text }. ALTER-only
+				// and placed after both CHECK rebuilds (like priority): the rebuilds copy named
+				// columns, so a column living in TASKS_DDL too would dupe here on the stale
+				// column list. Null reads as "no reasons", the state of every older row.
+				await ProjectStore.addColumn(
+					db,
+					cols,
+					"depends_why",
+					"ALTER TABLE tasks ADD COLUMN depends_why TEXT",
+				);
 				// Who authored pending_prompt ("user" | "supervisor"): ALTER-only after the
 				// rebuilds, same reason as priority above; null behaves as "user" on old rows.
 				await ProjectStore.addColumn(
@@ -6046,6 +6066,21 @@ export class ProjectStore {
 				patch.state !== undefined && patch.state !== "needs_you"
 					? { ...patch, resumeAfter: null, resumeWhenDone: null }
 					: patch;
+			// OTTR-1776 (docs/specs/project-supervisor.md part 2): a stored reason lives only
+			// while its id stays in dependsOn. One belt for every writer — the routes, the
+			// settle's reported deps, split children: a patch that moves dependsOn prunes the
+			// removed ids' reasons from the map the row will hold, and a dependsWhy patch is
+			// pruned to the row's patched dependsOn. The routes already refuse a dependsWhy id
+			// outside dependsOn with 400; this belt keeps the invariant for writers that
+			// cannot answer 400. Nothing is written when the pruned map equals the stored one.
+			if (patch.dependsOn !== undefined || patch.dependsWhy !== undefined) {
+				const prunedWhy = pruneDependsWhy(
+					patch.dependsWhy !== undefined ? patch.dependsWhy : before.dependsWhy,
+					patch.dependsOn ?? before.dependsOn,
+				);
+				if (JSON.stringify(prunedWhy) !== JSON.stringify(before.dependsWhy))
+					effective.dependsWhy = prunedWhy;
+			}
 			for (const key of Object.keys(TASK_COLUMNS) as (keyof TaskPatch)[]) {
 				const value = effective[key];
 				if (value !== undefined) {

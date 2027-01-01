@@ -90,7 +90,7 @@ function fakePi(
 		// ponytail: the extension only builds shapes; execute reads params directly
 		const s: Record<string, unknown> = {};
 		s.optional = () => s;
-		// Capture describe/enum/array payloads: the declared schema is the tool's contract.
+		// Capture describe/enum/array/record payloads: the declared schema is the tool's contract.
 		s.describe = (text: unknown) => {
 			s.description = text;
 			return s;
@@ -114,6 +114,8 @@ function fakePi(
 			number: () => chain(),
 			boolean: () => chain(),
 			array: (element: unknown) => Object.assign(chain(), { element }),
+			record: (key: unknown, value: unknown) =>
+				Object.assign(chain(), { key, value }),
 		},
 		registerTool: (def: object) => {
 			const tool = def as RegisteredTool; // omp's registerTool passes an untyped definition record
@@ -289,6 +291,23 @@ describe("report_outcome tool", () => {
 					status: "needs_you",
 					summary: "blocked on fix",
 					dependsOn: ["id1"],
+				}),
+			),
+		).toBe("Outcome recorded: needs_you");
+	});
+
+	test("records an outcome that carries dependsWhy", async () => {
+		const tools = await freshTools();
+		currentSessionName = "Hold for siblings";
+		expect(
+			text(
+				await tools.report_outcome!.execute("t1", {
+					status: "needs_you",
+					summary: "blocked on fix",
+					dependsOn: ["id1"],
+					dependsWhy: {
+						id1: { kind: "result", text: "needs its merged output" },
+					},
 				}),
 			),
 		).toBe("Outcome recorded: needs_you");
@@ -855,6 +874,56 @@ describe("create_task tool", () => {
 			prompt: `p${acceptance}`,
 			followUpOf: "t",
 			productionCheck,
+		});
+	});
+
+	test("sends a given dependsWhy in the POST body as the agent passed it", async () => {
+		setEnv({
+			OTTR_BOARD_URL: "http://localhost:4747",
+			OTTR_PROJECT: "p",
+			OTTR_TASK_ID: "t",
+		});
+		let seen: { url: string; init: RequestInit } | null = null;
+		globalThis.fetch = (async (url: string | URL, init: RequestInit) => {
+			seen = { url: String(url), init };
+			return new Response(JSON.stringify({ id: "x" }), { status: 200 });
+		}) as unknown as typeof fetch;
+		const dependsWhy = {
+			dep1: { kind: "result", text: "needs its merged output" },
+		};
+		await fakePi().create_task!.execute("t1", {
+			prompt: `p${acceptance}`,
+			dependsOn: ["dep1"],
+			dependsWhy,
+		});
+		expect(seen!.url).toBe("http://localhost:4747/api/projects/p/tasks");
+		expect(JSON.parse(String(seen!.init.body))).toEqual({
+			prompt: `p${acceptance}`,
+			followUpOf: "t",
+			dependsOn: ["dep1"],
+			dependsWhy,
+		});
+	});
+
+	test("omits the dependsWhy key when none given", async () => {
+		setEnv({
+			OTTR_BOARD_URL: "http://localhost:4747",
+			OTTR_PROJECT: "p",
+			OTTR_TASK_ID: "t",
+		});
+		let body: unknown = null;
+		globalThis.fetch = (async (_url: string | URL, init: RequestInit) => {
+			body = JSON.parse(String(init.body));
+			return new Response(JSON.stringify({ id: "x" }), { status: 200 });
+		}) as unknown as typeof fetch;
+		await fakePi().create_task!.execute("t1", {
+			prompt: `p${acceptance}`,
+			dependsOn: ["dep1"],
+		});
+		expect(body).toEqual({
+			prompt: `p${acceptance}`,
+			followUpOf: "t",
+			dependsOn: ["dep1"],
 		});
 	});
 
@@ -1885,6 +1954,7 @@ describe("arch-review changed-line coverage", () => {
 			"question",
 			"shots",
 			"dependsOn",
+			"dependsWhy",
 			"prBody",
 			"followUp",
 			"resumeAfter",
@@ -2022,13 +2092,14 @@ describe("arch-review changed-line coverage", () => {
 		expect(setSessionNameCalls).toEqual([]);
 	});
 
-	test("create_task declares exactly prompt, model, project, dependsOn and productionCheck", () => {
+	test("create_task declares exactly prompt, model, project, dependsOn, dependsWhy and productionCheck", () => {
 		const params = fakePi().create_task?.parameters ?? {};
 		expect(Object.keys(params)).toEqual([
 			"prompt",
 			"model",
 			"project",
 			"dependsOn",
+			"dependsWhy",
 			"productionCheck",
 		]);
 		// unchecked cast: the fake schema shape is built in this file's harness, not external input

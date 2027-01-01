@@ -141,6 +141,22 @@ try {
   assert.equal(update.ok, true);
   assert.equal(conflict.ok, false);
   assert.equal((await store.getTask(first.id)).state, 'running');
+  // OTTR-1776 (docs/specs/project-supervisor.md part 2): dependsWhy round trip and
+  // write belt on both engines. A row created without reasons reads as "no reasons"
+  // (null), the stored map survives, and the belt prunes reasons whose id left
+  // dependsOn — a patch's stray id, then the whole map when the list empties.
+  assert.equal((await store.getTask(second.id)).dependsWhy, null);
+  const why = { [second.id]: { kind: 'result', text: "Needs second's result." } };
+  await store.updateTask(first.id, { dependsOn: [second.id], dependsWhy: why });
+  assert.deepEqual((await store.getTask(first.id)).dependsWhy, why);
+  await store.updateTask(first.id, { dependsWhy: { stray: { kind: 'order', text: 'x' } } });
+  assert.equal((await store.getTask(first.id)).dependsWhy, null);
+  await store.updateTask(first.id, { dependsOn: [second.id], dependsWhy: why });
+  assert.deepEqual((await store.getTask(first.id)).dependsWhy, why);
+  await store.updateTask(first.id, { dependsOn: [second.id] });
+  assert.deepEqual((await store.getTask(first.id)).dependsWhy, why);
+  await store.updateTask(first.id, { dependsOn: [] });
+  assert.equal((await store.getTask(first.id)).dependsWhy, null);
   const events = await store.events();
   assert.equal(events.filter(event => event.kind === 'create').length, 2);
   assert.equal(events.filter(event => event.kind === 'state' && event.from === 'queued' && event.to === 'running').length, 1);

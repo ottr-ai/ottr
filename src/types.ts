@@ -242,6 +242,8 @@ export interface Outcome {
 	shots?: string[];
 	/** Cards this turn waits for (report_outcome dependsOn): the tracker restarts the card when each is done or cancelled. */
 	dependsOn?: string[];
+	/** Why each reported id waits (docs/specs/project-supervisor.md part 2): id → { kind, text }. */
+	dependsWhy?: DependsWhyMap;
 	/** PR mode only: the pull request body the merge turn wrote for the PR the server opens; missing or blank = the PR body falls back to the report text. */
 	prBody?: string;
 	/** Superseded merge turns only: the id of the follow-up card this turn filed with create_task for the gap main's flow left. A superseded report without a linked follow-up parks instead of closing. */
@@ -602,6 +604,105 @@ export interface PrReviewView {
 	willResolve?: FixedThread[];
 }
 
+/** Why one dependsOn id waits (docs/specs/project-supervisor.md part 2): the kind the
+ *  spec's table names, plus one sentence. */
+export const DEPENDS_WHY_KINDS = [
+	"result",
+	"file",
+	"structure",
+	"order",
+] as const;
+export type DependsWhyKind = (typeof DEPENDS_WHY_KINDS)[number];
+export interface DependsWhy {
+	kind: DependsWhyKind;
+	/** One sentence, at most DEPENDS_WHY_TEXT_MAX characters. */
+	text: string;
+}
+/** Task.dependsWhy: dependsOn id → reason. */
+export type DependsWhyMap = Record<string, DependsWhy>;
+export const DEPENDS_WHY_TEXT_MAX = 200;
+
+/** One parsed dependsWhy entry, or null when the entry is wrong-shaped (unknown kind,
+ *  blank or over-long text): it drops alone. */
+export function parseDependsWhyEntry(entry: unknown): DependsWhy | null {
+	if (typeof entry !== "object" || entry === null) return null;
+	const e = entry as Record<string, unknown>;
+	if (
+		typeof e.kind !== "string" ||
+		!(DEPENDS_WHY_KINDS as readonly string[]).includes(e.kind) ||
+		typeof e.text !== "string" ||
+		e.text.trim() === "" ||
+		e.text.length > DEPENDS_WHY_TEXT_MAX
+	)
+		return null;
+	return { kind: e.kind as DependsWhyKind, text: e.text };
+}
+
+/** Parses the stored depends_why column: null, corrupt or wrong-shaped JSON reads as
+ *  "no reasons" (the state of every pre-OTTR-1776 row); wrong-shaped entries drop alone. */
+export function parseDependsWhy(raw: string | null): DependsWhyMap | null {
+	if (raw === null) return null;
+	let value: unknown;
+	try {
+		value = JSON.parse(raw);
+	} catch {
+		return null;
+	}
+	if (typeof value !== "object" || value === null || Array.isArray(value))
+		return null;
+	const out: DependsWhyMap = {};
+	for (const [id, entry] of Object.entries(value)) {
+		const why = parseDependsWhyEntry(entry);
+		if (why !== null) out[id] = why;
+	}
+	return Object.keys(out).length > 0 ? out : null;
+}
+
+/** The write-path belt: a stored reason lives only while its id stays in dependsOn.
+ *  A map whose every entry lost its id prunes to null. */
+export function pruneDependsWhy(
+	why: DependsWhyMap | null,
+	dependsOn: readonly string[],
+): DependsWhyMap | null {
+	if (why === null) return null;
+	const kept = Object.fromEntries(
+		Object.entries(why).filter(([id]) => dependsOn.includes(id)),
+	);
+	return Object.keys(kept).length > 0 ? kept : null;
+}
+
+/** Route validation of a request's dependsWhy (docs/specs/project-supervisor.md part 2):
+ *  an object of dependsOn id → { kind, text }. An id outside dependsOn, an unknown kind,
+ *  or a blank or over-long text refuses with the reason. Absent reads as null (the caller
+ *  that posts it posts the full edited map). */
+export function validateDependsWhyParam(
+	value: unknown,
+	dependsOn: readonly string[],
+): { ok: true; why: DependsWhyMap | null } | { ok: false; error: string } {
+	if (value === undefined || value === null) return { ok: true, why: null };
+	if (typeof value !== "object" || Array.isArray(value))
+		return {
+			ok: false,
+			error: "dependsWhy must be an object of task id → { kind, text }",
+		};
+	const out: DependsWhyMap = {};
+	for (const [id, entry] of Object.entries(value as Record<string, unknown>)) {
+		if (!dependsOn.includes(id))
+			return {
+				ok: false,
+				error: `dependsWhy names ${id}, which is not in dependsOn`,
+			};
+		const why = parseDependsWhyEntry(entry);
+		if (why === null)
+			return {
+				ok: false,
+				error: `dependsWhy.${id} must be { kind: "result"|"file"|"structure"|"order", text: 1-${DEPENDS_WHY_TEXT_MAX} characters }`,
+			};
+		out[id] = why;
+	}
+	return { ok: true, why: Object.keys(out).length > 0 ? out : null };
+}
+
 export interface Task {
 	/** Trusted, server-set card kind set once by the route that created the card; never derived from prompt text. */
 	kind: TaskKind;
@@ -746,6 +847,10 @@ export interface Task {
 	topic: string | null;
 	/** Task ids this card waits for: the scheduler starts it only when each is stage done (cancelled counts as satisfied). */
 	dependsOn: string[];
+	/** Why each id in dependsOn waits (docs/specs/project-supervisor.md part 2): null = no
+	 *  reasons stored. The store's write path prunes every id that left dependsOn, so a
+	 *  stored map's keys are always dependsOn ids. */
+	dependsWhy: DependsWhyMap | null;
 	/** Update-card only: record ids (`<name>@<target>`) this card updates; [] for every other task. */
 	updateIds: string[];
 	/** Update card on a hold-update-merges project: the head the admin approved by a reply to the hold; the merge goes on only while HEAD equals it. */

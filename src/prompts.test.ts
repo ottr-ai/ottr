@@ -1464,6 +1464,7 @@ describe("handoffMarkdown research report", () => {
 		kind: "work" as const,
 		topic: null,
 		dependsOn: [],
+		dependsWhy: null,
 		updateIds: [],
 		updateMergeHead: null,
 		forkMergeHead: null,

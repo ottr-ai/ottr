@@ -465,6 +465,14 @@ export const projectMigrations: readonly PostgresMigration[] = [
 			"CREATE TABLE code_scan_card (task_id text PRIMARY KEY, rule text NOT NULL, filed_at bigint NOT NULL)",
 		);
 	},
+	// OTTR-1776 (docs/specs/project-supervisor.md part 2): each dependency carries its
+	// reason — a nullable JSON map of dependsOn id → { kind, text }. The same additive
+	// convergence the SQLite ProjectStore.addColumn path runs. Fresh databases get the
+	// column from this step too (every step runs on them); null reads as "no reasons",
+	// the state of every older row.
+	async (db) => {
+		await db.exec("ALTER TABLE tasks ADD COLUMN depends_why text");
+	},
 ];
 
 /** One legacy backlog lead row's convergence write (OTTR-1252): the waiting

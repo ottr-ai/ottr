@@ -126,6 +126,7 @@ function retroTask(p: Partial<Task> = {}): Task {
 		mergeHead: null,
 		topic: null,
 		dependsOn: [],
+		dependsWhy: null,
 		updateIds: [],
 		updateMergeHead: null,
 		forkMergeHead: null,

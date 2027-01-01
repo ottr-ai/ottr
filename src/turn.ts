@@ -315,6 +315,7 @@ import type {
 	ArchReview,
 	AskQuestion,
 	CheckRoutingSetting,
+	DependsWhyMap,
 	DiffFileStat,
 	DupGateStamp,
 	GitFacts,
@@ -343,6 +344,8 @@ import {
 	askQuestions,
 	FORK_HOLD_REASON,
 	MERGE_HOLD_MISMATCH_REASON,
+	parseDependsWhyEntry,
+	pruneDependsWhy,
 	recommendsSteps,
 	UPDATE_HOLD_REASON,
 } from "./types.ts";
@@ -13635,11 +13638,42 @@ Do not push: the server pushes with its stored credentials.`;
 						...reportedDeps.filter((id) => !cyclic.includes(id)),
 					]),
 				];
+				const patch: TaskPatch = {};
 				if (
 					merged.length !== current.dependsOn.length ||
 					merged.some((d, i) => current.dependsOn[i] !== d)
 				)
-					await st.store.updateTask(st.id, { dependsOn: merged });
+					patch.dependsOn = merged;
+				// OTTR-1776: reported reasons land in the same write as their deps. An
+				// entry with a wrong shape (unknown kind, blank or over-long text) drops
+				// alone and the card log names the drop; a cyclic-dropped id gains no
+				// reason. The store's write belt prunes again against the patched
+				// dependsOn, so an id outside merged cannot keep a reason here either.
+				const reportedWhy = outcome !== null ? outcome.dependsWhy : undefined;
+				if (reportedWhy !== undefined) {
+					const nextWhy: DependsWhyMap = { ...(current.dependsWhy ?? {}) };
+					const dropped: string[] = [];
+					for (const [id, entry] of Object.entries(reportedWhy)) {
+						if (cyclic.includes(id)) continue;
+						const why = parseDependsWhyEntry(entry);
+						if (why === null) {
+							dropped.push(id);
+							continue;
+						}
+						nextWhy[id] = why;
+					}
+					if (dropped.length > 0)
+						await appendLog(
+							st.store,
+							st.id,
+							`! report_outcome's dependsWhy dropped ${dropped.join(", ")}`,
+						);
+					const pruned = pruneDependsWhy(nextWhy, merged);
+					if (JSON.stringify(pruned) !== JSON.stringify(current.dependsWhy))
+						patch.dependsWhy = pruned;
+				}
+				if (patch.dependsOn !== undefined || patch.dependsWhy !== undefined)
+					await st.store.updateTask(st.id, patch);
 				return await queueDepHold(
 					st,
 					next,

@@ -17004,6 +17004,46 @@ describe("Drawer depends editor and Back to todo", () => {
 		return node;
 	};
 
+	// OTTR-1776: the row's reason controls — the kind select and the
+	// one-sentence text input, each labeled with the dependency id.
+	const whyKindOf = (
+		container: HTMLDivElement,
+		id: string,
+	): HTMLSelectElement => {
+		const node = container.querySelector<HTMLSelectElement>(
+			`select[aria-label="Why the card waits for ${id}"]`,
+		);
+		if (node === null) throw new Error(`no reason select for ${id}`);
+		return node;
+	};
+
+	const whyTextOf = (
+		container: HTMLDivElement,
+		id: string,
+	): HTMLInputElement => {
+		const node = container.querySelector<HTMLInputElement>(
+			`input[aria-label="Reason for waiting on ${id}"]`,
+		);
+		if (node === null) throw new Error(`no reason input for ${id}`);
+		return node;
+	};
+
+	const pickKind = (
+		container: HTMLDivElement,
+		id: string,
+		kind: string,
+	): void => {
+		const select = whyKindOf(container, id);
+		select.value = kind;
+		// happy-dom strips React's props key from rendered selects (the row's
+		// input keeps it), so the select drives through a native bubbling
+		// change event — the same path React's delegated listener serves in a
+		// real browser.
+		select.dispatchEvent(
+			new window.Event("change", { bubbles: true }) as unknown as Event,
+		);
+	};
+
 	const backToTodoButton = (container: HTMLDivElement): Element => {
 		for (const node of container.querySelectorAll(".drawer-actions button"))
 			if (node.textContent?.includes("Back to todo")) return node;
@@ -17141,6 +17181,131 @@ describe("Drawer depends editor and Back to todo", () => {
 				).toBe(true);
 				// The editor stays: the operator can fix the list and retry.
 				expect(saveButton(container)).not.toBeNull();
+			},
+		);
+	});
+
+	test("each dependency row shows its stored reason, or an empty one", async () => {
+		await withRoot(
+			waitingCard({
+				dependsWhy: {
+					"OTTR-2": { kind: "file", text: "Both change one binary model." },
+				},
+			}),
+			{},
+			async ({ container }) => {
+				// The stored row is prefilled with its kind and sentence; the row
+				// without a stored reason shows the kind default and no text.
+				expect(whyKindOf(container, "OTTR-2").value).toBe("file");
+				expect(whyTextOf(container, "OTTR-2").value).toBe(
+					"Both change one binary model.",
+				);
+				expect(whyTextOf(container, "OTTR-2").maxLength).toBe(200);
+				expect(whyKindOf(container, "OTTR-7").value).toBe("result");
+				expect(whyTextOf(container, "OTTR-7").value).toBe("");
+			},
+		);
+	});
+
+	test("editing a reason and saving posts the list and the edited map", async () => {
+		await withRoot(
+			waitingCard({}),
+			{
+				"/depends-on": {
+					status: 200,
+					body: { id: "t1", dependsOn: ["OTTR-2", "OTTR-7"] },
+				},
+			},
+			async ({ posts, container }) => {
+				// The first change on a row without a draft creates the draft entry:
+				// kind through the select, sentence through the text input.
+				await act(async () => {
+					pickKind(container, "OTTR-2", "order");
+				});
+				await act(async () => {
+					typeInto(whyTextOf(container, "OTTR-2"), "Runs first.");
+				});
+				await act(async () => {
+					onClickOf(saveButton(container))({});
+				});
+				await act(async () => {});
+				expect(posts).toHaveLength(1);
+				expect(posts[0]?.url.endsWith("/tasks/t1/depends-on")).toBe(true);
+				expect(posts[0]?.body).toEqual({
+					dependsOn: ["OTTR-2", "OTTR-7"],
+					dependsWhy: { "OTTR-2": { kind: "order", text: "Runs first." } },
+				});
+			},
+		);
+	});
+
+	test("removing a dependency drops its reason from the posted map", async () => {
+		await withRoot(
+			waitingCard({
+				dependsWhy: {
+					"OTTR-2": { kind: "file", text: "Both change one binary model." },
+					"OTTR-7": { kind: "order", text: "Runs after the release." },
+				},
+			}),
+			{
+				"/depends-on": {
+					status: 200,
+					body: { id: "t1", dependsOn: ["OTTR-7"] },
+				},
+			},
+			async ({ posts, container }) => {
+				await act(async () => {
+					onClickOf(removeButtonOf(container, "OTTR-2"))({});
+				});
+				// The row leaves the draft, so its reason cannot ride along.
+				expect(
+					container.querySelector(
+						`select[aria-label="Why the card waits for OTTR-2"]`,
+					),
+				).toBeNull();
+				await act(async () => {
+					onClickOf(saveButton(container))({});
+				});
+				await act(async () => {});
+				expect(posts).toHaveLength(1);
+				expect(posts[0]?.body).toEqual({
+					dependsOn: ["OTTR-7"],
+					dependsWhy: {
+						"OTTR-7": { kind: "order", text: "Runs after the release." },
+					},
+				});
+			},
+		);
+	});
+
+	test("clearing a reason's text and saving clears the kept ids' stored reasons", async () => {
+		await withRoot(
+			waitingCard({
+				dependsWhy: {
+					"OTTR-2": { kind: "result", text: "Needs the parent's result." },
+				},
+			}),
+			{
+				"/depends-on": {
+					status: 200,
+					body: { id: "t1", dependsOn: ["OTTR-2", "OTTR-7"] },
+				},
+			},
+			async ({ posts, container }) => {
+				await act(async () => {
+					typeInto(whyTextOf(container, "OTTR-2"), "   ");
+				});
+				await act(async () => {
+					onClickOf(saveButton(container))({});
+				});
+				await act(async () => {});
+				expect(posts).toHaveLength(1);
+				// The emptied editor posts an empty map: it must not resurrect the
+				// stored reason, so the server clears it.
+				expect(posts[0]?.body).toEqual({
+					dependsOn: ["OTTR-2", "OTTR-7"],
+					dependsWhy: {},
+				});
 			},
 		);
 	});

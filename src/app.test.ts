@@ -210,6 +210,7 @@ import {
 	walsChanged,
 } from "./turn.ts";
 import type {
+	DependsWhyMap,
 	DoneTopicsResponse,
 	GateSlotFrame,
 	HostedCreditsView,
@@ -233,6 +234,7 @@ import {
 	answeredCard,
 	askAnswerLine,
 	askAnswerWithNote,
+	DEPENDS_WHY_KINDS,
 	DONE_PAGE,
 	doneReadKey,
 	type ListedTask,
@@ -1206,6 +1208,90 @@ describe("task routes", () => {
 		});
 		expect(res.status).toBe(400);
 		expect(await errorOf(res)).toBe("dependsOn must be an array of task ids");
+	});
+
+	test("create stores dependsWhy and the detail route returns it", async () => {
+		const other = await store.createTask("first card");
+		const why: DependsWhyMap = {
+			[other.id]: { kind: "result", text: "needs the built file" },
+		};
+		const res = await post("/api/projects/p1/tasks", {
+			prompt: "second card",
+			dependsOn: [other.id],
+			dependsWhy: why,
+		});
+		expect(res.status).toBe(200);
+		const { id } = (await res.json()) as { id: string };
+		// The birth write stored the reason beside the ids.
+		expect((await store.getTask(id))?.dependsWhy).toEqual(why);
+		// The detail route reads the stored reasons back.
+		const detail = (await (
+			await get(`/api/projects/p1/tasks/${id}`)
+		).json()) as { dependsWhy?: unknown };
+		expect(detail.dependsWhy).toEqual(why);
+	});
+
+	test("create refuses a dependsWhy key outside dependsOn with 400", async () => {
+		const other = await store.createTask("dep");
+		const res = await post("/api/projects/p1/tasks", {
+			prompt: "bad why",
+			dependsOn: [other.id],
+			dependsWhy: { NOPE1: { kind: "result", text: "needs it" } },
+		});
+		expect(res.status).toBe(400);
+		expect(await errorOf(res)).toBe(
+			"dependsWhy names NOPE1, which is not in dependsOn",
+		);
+	});
+
+	test("create refuses an unknown dependsWhy kind with 400", async () => {
+		const other = await store.createTask("dep");
+		const res = await post("/api/projects/p1/tasks", {
+			prompt: "bad why",
+			dependsOn: [other.id],
+			dependsWhy: { [other.id]: { kind: "same file", text: "needs it" } },
+		});
+		expect(res.status).toBe(400);
+		expect(await errorOf(res)).toBe(
+			`dependsWhy.${other.id} must be { kind: "result"|"file"|"structure"|"order", text: 1-200 characters }`,
+		);
+	});
+
+	test("create refuses a dependsWhy text over 200 characters with 400", async () => {
+		const other = await store.createTask("dep");
+		const res = await post("/api/projects/p1/tasks", {
+			prompt: "bad why",
+			dependsOn: [other.id],
+			dependsWhy: { [other.id]: { kind: "result", text: "x".repeat(201) } },
+		});
+		expect(res.status).toBe(400);
+		expect(await errorOf(res)).toBe(
+			`dependsWhy.${other.id} must be { kind: "result"|"file"|"structure"|"order", text: 1-200 characters }`,
+		);
+	});
+
+	test("create refuses a blank dependsWhy text with 400", async () => {
+		const other = await store.createTask("dep");
+		const res = await post("/api/projects/p1/tasks", {
+			prompt: "bad why",
+			dependsOn: [other.id],
+			dependsWhy: { [other.id]: { kind: "order", text: "   " } },
+		});
+		expect(res.status).toBe(400);
+		expect(await errorOf(res)).toBe(
+			`dependsWhy.${other.id} must be { kind: "result"|"file"|"structure"|"order", text: 1-200 characters }`,
+		);
+	});
+
+	test("create refuses a non-object dependsWhy with 400", async () => {
+		const res = await post("/api/projects/p1/tasks", {
+			prompt: "bad why",
+			dependsWhy: "needs it",
+		});
+		expect(res.status).toBe(400);
+		expect(await errorOf(res)).toBe(
+			"dependsWhy must be an object of task id → { kind, text }",
+		);
 	});
 
 	test("create stores a valid productionCheck; the task read returns it", async () => {
@@ -14032,6 +14118,7 @@ describe("sandbox endpoint", () => {
 				"\t\tnumber: () => chain(),",
 				"\t\tboolean: () => chain(),",
 				"\t\tarray: (element) => Object.assign(chain(), { element }),",
+				"\t\trecord: (key, value) => Object.assign(chain(), { key, value }),",
 				"\t},",
 				"\tregisterTool: (def) => { tools[def.name] = def; },",
 				"\ton: () => {},",
@@ -14237,6 +14324,7 @@ describe("resume-target endpoint", () => {
 				"\t\tnumber: () => chain(),",
 				"\t\tboolean: () => chain(),",
 				"\t\tarray: (element) => Object.assign(chain(), { element }),",
+				"\t\trecord: (key, value) => Object.assign(chain(), { key, value }),",
 				"\t},",
 				"\tregisterTool: (def) => { tools[def.name] = def; },",
 				"\ton: () => {},",
@@ -19878,6 +19966,127 @@ describe("dependsOn edit and back to todo (OTTR-1318)", () => {
 				dependsOn: [],
 			});
 			expect(prep.status).toBe(409);
+		} finally {
+			s.cleanup();
+		}
+	});
+
+	test("the depends-on route accepts each dependsWhy kind beside the ids", async () => {
+		const s = await setup("p-dep1318-why-kinds");
+		try {
+			const m = await mount({ projects: s.projects });
+			const dep = await s.store.createTask("blocker");
+			for (const kind of DEPENDS_WHY_KINDS) {
+				const card = await s.store.createTask(`wants ${kind}`);
+				const res = await m.call(dependsOnRoute(s.entry.name, card.id), {
+					dependsOn: [dep.id],
+					dependsWhy: { [dep.id]: { kind, text: `the ${kind} reason` } },
+				});
+				expect(res.status).toBe(200);
+				expect((await s.store.getTask(card.id))?.dependsWhy).toEqual({
+					[dep.id]: { kind, text: `the ${kind} reason` },
+				});
+			}
+		} finally {
+			s.cleanup();
+		}
+	});
+
+	test("the depends-on route refuses a dependsWhy key outside dependsOn with 400", async () => {
+		const s = await setup("p-dep1318-why-key");
+		try {
+			const m = await mount({ projects: s.projects });
+			const a = await s.store.createTask("a");
+			const b = await s.store.createTask("b");
+			const res = await m.call(dependsOnRoute(s.entry.name, a.id), {
+				dependsOn: [b.id],
+				dependsWhy: { [a.id]: { kind: "order", text: "wants this order" } },
+			});
+			expect(res.status).toBe(400);
+			expect(await errorOf(res)).toBe(
+				`dependsWhy names ${a.id}, which is not in dependsOn`,
+			);
+			// The refused edit wrote nothing.
+			expect((await s.store.getTask(a.id))?.dependsOn).toEqual([]);
+			expect((await s.store.getTask(a.id))?.dependsWhy).toBeNull();
+		} finally {
+			s.cleanup();
+		}
+	});
+
+	test("the depends-on route refuses a dependsWhy text over 200 characters with 400", async () => {
+		const s = await setup("p-dep1318-why-long");
+		try {
+			const m = await mount({ projects: s.projects });
+			const dep = await s.store.createTask("blocker");
+			const card = await s.store.createTask("wants it");
+			const res = await m.call(dependsOnRoute(s.entry.name, card.id), {
+				dependsOn: [dep.id],
+				dependsWhy: { [dep.id]: { kind: "result", text: "x".repeat(201) } },
+			});
+			expect(res.status).toBe(400);
+			expect(await errorOf(res)).toBe(
+				`dependsWhy.${dep.id} must be { kind: "result"|"file"|"structure"|"order", text: 1-200 characters }`,
+			);
+			expect((await s.store.getTask(card.id))?.dependsOn).toEqual([]);
+		} finally {
+			s.cleanup();
+		}
+	});
+
+	test("posting fewer ids drops the removed id's reason and keeps the kept one", async () => {
+		const s = await setup("p-dep1318-why-prune");
+		try {
+			const m = await mount({ projects: s.projects });
+			const a = await s.store.createTask("a");
+			const b = await s.store.createTask("b");
+			const card = await s.store.createTask("waits for both");
+			await s.store.updateTask(card.id, {
+				dependsOn: [a.id, b.id],
+				dependsWhy: {
+					[a.id]: { kind: "result", text: "needs the built file" },
+					[b.id]: { kind: "order", text: "the user wants this order" },
+				},
+			});
+			// An absent dependsWhy keeps the stored reason of the kept id alone.
+			const res = await m.call(dependsOnRoute(s.entry.name, card.id), {
+				dependsOn: [a.id],
+			});
+			expect(res.status).toBe(200);
+			expect((await s.store.getTask(card.id))?.dependsWhy).toEqual({
+				[a.id]: { kind: "result", text: "needs the built file" },
+			});
+		} finally {
+			s.cleanup();
+		}
+	});
+
+	test("posting a full dependsWhy map replaces the stored map", async () => {
+		const s = await setup("p-dep1318-why-replace");
+		try {
+			const m = await mount({ projects: s.projects });
+			const a = await s.store.createTask("a");
+			const b = await s.store.createTask("b");
+			const card = await s.store.createTask("waits for both");
+			await s.store.updateTask(card.id, {
+				dependsOn: [a.id, b.id],
+				dependsWhy: {
+					[a.id]: { kind: "result", text: "old reason" },
+					[b.id]: { kind: "order", text: "old order" },
+				},
+			});
+			const res = await m.call(dependsOnRoute(s.entry.name, card.id), {
+				dependsOn: [a.id, b.id],
+				dependsWhy: {
+					[a.id]: { kind: "file", text: "both edit one binary model" },
+					[b.id]: { kind: "structure", text: "b reshapes the shared module" },
+				},
+			});
+			expect(res.status).toBe(200);
+			expect((await s.store.getTask(card.id))?.dependsWhy).toEqual({
+				[a.id]: { kind: "file", text: "both edit one binary model" },
+				[b.id]: { kind: "structure", text: "b reshapes the shared module" },
+			});
 		} finally {
 			s.cleanup();
 		}

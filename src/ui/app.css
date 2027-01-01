@@ -5150,11 +5150,37 @@ a.pr-link:hover {
 	min-width: 0;
 }
 .dep-item code {
-	flex: 1;
+	flex: 0 1 auto;
+	max-width: 38%;
 	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
+}
+/* OTTR-1776: each dependency row carries its reason — the kind select and the
+   one-sentence text input take the row's remaining width; both reuse the
+   global control face and its focus ring. */
+.dep-item .dep-why-kind {
+	flex: none;
+	min-width: 0;
+	padding: 3px 4px;
+}
+.dep-item .dep-why-text {
+	flex: 1;
+	min-width: 0;
+	padding: 3px 6px;
+	font-size: 12.5px;
+}
+/* On a phone the row wraps: the id and the kind stay on the first line, the
+   reason sentence takes the second one with the remove button beside it. */
+@media (max-width: 480px) {
+	.dep-item {
+		flex-wrap: wrap;
+	}
+	.dep-item .dep-why-text {
+		/* 46px: the phone remove square is a 40px touch target, plus the 6px gap. */
+		flex: 1 1 calc(100% - 46px);
+	}
 }
 .dep-item .dep-remove {
 	flex: none;

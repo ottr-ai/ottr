@@ -3651,6 +3651,77 @@ describe("keptFiles", () => {
 		expect((await reopened.getTask(child.id))?.dependsOn).toEqual([parent.id]);
 		await reopened.close();
 	});
+	test("updateTask stores dependsWhy, survives a reopen, and pruning follows dependsOn", async () => {
+		const store = await open(join(root, "depends-why-store"));
+		const parent = await store.createTask("parent");
+		const other = await store.createTask("other");
+		const child = await store.createTask("child");
+		expect(child.dependsWhy).toBe(null);
+		const why = {
+			[parent.id]: {
+				kind: "result" as const,
+				text: "Needs the parent's result.",
+			},
+			[other.id]: {
+				kind: "order" as const,
+				text: "The user wants this order.",
+			},
+		};
+		await store.updateTask(child.id, {
+			dependsOn: [parent.id, other.id],
+			dependsWhy: why,
+		});
+		expect((await store.getTask(child.id))?.dependsWhy).toEqual(why);
+		await store.close();
+		const reopened = await open(join(root, "depends-why-store"));
+		expect((await reopened.getTask(child.id))?.dependsWhy).toEqual(why);
+		// The belt: a patch that drops a dependency id drops that id's reason,
+		// and the kept id keeps its own.
+		const shrunk = await reopened.updateTask(child.id, {
+			dependsOn: [other.id],
+		});
+		expect(shrunk.dependsWhy).toEqual({
+			[other.id]: { kind: "order", text: "The user wants this order." },
+		});
+		// A dependsWhy patch is pruned to the row's dependsOn: an id outside it drops.
+		const stray = await reopened.updateTask(child.id, {
+			dependsWhy: {
+				"no-such-id": { kind: "file", text: "x" },
+				[other.id]: { kind: "file", text: "y" },
+			},
+		});
+		expect(stray.dependsWhy).toEqual({
+			[other.id]: { kind: "file", text: "y" },
+		});
+		// Removing the last reason's id prunes the whole map to null.
+		const last = await reopened.updateTask(child.id, { dependsOn: [] });
+		expect(last.dependsWhy).toBe(null);
+		await reopened.close();
+	});
+
+	test("a pre-OTTR-1776 row without the column reads as no dependsWhy", async () => {
+		const dir = join(root, "depends-why-old-row");
+		const store = await open(dir);
+		const parent = await store.createTask("parent");
+		const child = await store.createTask("child");
+		await store.updateTask(child.id, {
+			dependsOn: [parent.id],
+			dependsWhy: {
+				[parent.id]: { kind: "result", text: "Needs the parent's result." },
+			},
+		});
+		await store.close();
+		// Rewind the shape: the row keeps its data, the column is gone — the state of
+		// every database created before OTTR-1776.
+		const raw = new Database(join(dir, ".tasks", "tasks.db"));
+		raw.exec("ALTER TABLE tasks DROP COLUMN depends_why");
+		raw.close();
+		const reopened = await open(dir);
+		const read = await reopened.getTask(child.id);
+		expect(read?.dependsOn).toEqual([parent.id]);
+		expect(read?.dependsWhy).toBe(null);
+		await reopened.close();
+	});
 
 	test("updateTask stores pushSha and it survives a reopen", async () => {
 		const store = await open(join(root, "push-sha-link"));

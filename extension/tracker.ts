@@ -69,10 +69,18 @@ interface ZodBuilder {
 		optional(): { describe(hint: string): unknown };
 		describe(hint: string): unknown;
 	};
+	record(
+		key: unknown,
+		value: unknown,
+	): {
+		optional(): { describe(hint: string): unknown };
+		describe(hint: string): unknown;
+	};
 }
 interface ReportParams {
 	status: string;
 	dependsOn?: unknown;
+	dependsWhy?: unknown;
 	resumeAfter?: unknown;
 	resumeWhenDone?: unknown;
 }
@@ -86,6 +94,7 @@ interface CreateTaskParams {
 	prompt?: unknown;
 	model?: unknown;
 	dependsOn?: unknown;
+	dependsWhy?: unknown;
 	project?: unknown;
 	rank?: unknown;
 	security?: unknown;
@@ -206,9 +215,11 @@ async function fileCard(args: {
 	prompt: string;
 	model: string;
 	dependsOn: string[];
+	dependsWhy: unknown;
 	productionCheck: unknown;
 }): Promise<{ ok: true; id: string } | { ok: false; text: string }> {
 	const { base, project, parent, token, prompt, model, dependsOn } = args;
+	const dependsWhy = args.dependsWhy;
 	const productionCheck = args.productionCheck;
 	let res: Response;
 	try {
@@ -227,6 +238,7 @@ async function fileCard(args: {
 					followUpOf: parent,
 					...(model !== "" ? { model } : {}),
 					...(dependsOn.length > 0 ? { dependsOn } : {}),
+					...(dependsWhy !== undefined ? { dependsWhy } : {}),
 					...(productionCheck !== undefined ? { productionCheck } : {}),
 				}),
 			},
@@ -1606,6 +1618,18 @@ export default function (pi: Pi) {
 				.describe(
 					"Ids of cards that must be done (or cancelled) before this card's next turn starts: this project's task ids, or another project's PROJECT-N id (its task-id prefix). A needs_you outcome with dependsOn requeues the card in its current stage instead of parking at needs_you; the tracker restarts the turn when they finish. A turn that must wait for a card it filed with create_task passes that id here.",
 				),
+			dependsWhy: z
+				.record(
+					z.string(),
+					z.object({
+						kind: z.enum(["result", "file", "structure", "order"]),
+						text: z.string(),
+					}),
+				)
+				.optional()
+				.describe(
+					"For each id in dependsOn: result, file, structure or order, and one sentence why this card waits.",
+				),
 			// PR mode merge turns only: the server opens the PR with this body after the report.
 			prBody: z
 				.string()
@@ -1830,6 +1854,18 @@ export default function (pi: Pi) {
 				.describe(
 					"Task ids of cards that must be done before this card starts: this project's ids, or another project's PROJECT-N id (its task-id prefix); the scheduler holds the new card in the queue until then. File dependency cards first to learn their ids.",
 				),
+			dependsWhy: z
+				.record(
+					z.string(),
+					z.object({
+						kind: z.enum(["result", "file", "structure", "order"]),
+						text: z.string(),
+					}),
+				)
+				.optional()
+				.describe(
+					"For each id in dependsOn: result, file, structure or order, and one sentence why this card waits.",
+				),
 			productionCheck: productionCheckParam(z),
 		}),
 		loadMode: "essential",
@@ -1849,6 +1885,7 @@ export default function (pi: Pi) {
 				prompt: trimmed(params.prompt),
 				model: trimmed(params.model),
 				dependsOn: parseDependsOn(params),
+				dependsWhy: params.dependsWhy,
 				productionCheck: params.productionCheck,
 			});
 			if (!filed.ok) return textResult(filed.text);

@@ -535,6 +535,7 @@ import {
 	askAnswerParts,
 	type CardRef,
 	type CheckRoutingSetting,
+	type DependsWhyMap,
 	DONE_PAGE,
 	type DoneTopicsResponse,
 	doneReadKey,
@@ -569,6 +570,7 @@ import {
 	type UpdateRecord,
 	type UpdatesView,
 	VERSION_RE,
+	validateDependsWhyParam,
 	type WorkCheckBlocker,
 } from "./types.ts";
 import board from "./ui/index.html";
@@ -14314,6 +14316,10 @@ export async function createApp(deps: AppDeps) {
 			const body = (await ids.json()) as { error: string };
 			return json(body, 400);
 		}
+		// A reason names an id of the new list. An absent dependsWhy leaves the stored
+		// reasons of the kept ids alone: the store's write belt prunes the removed ones.
+		const why = validateDependsWhyParam(r.body.dependsWhy, ids);
+		if (!why.ok) return json({ error: why.error }, 400);
 		if (ids.includes(task.id))
 			return json({ error: "dependsOn cannot include the task itself" }, 400);
 		// The cycle walk and the write share the dependency writers' lock: two concurrent
@@ -14345,7 +14351,10 @@ export async function createApp(deps: AppDeps) {
 			);
 			if (cyclic.length > 0)
 				return json({ error: "dependsOn would form a cycle" }, 400);
-			await updateSnapshot(e, task, { dependsOn: ids });
+			await updateSnapshot(e, task, {
+				dependsOn: ids,
+				...(why.why !== null && { dependsWhy: why.why }),
+			});
 			return null;
 		});
 		if (refused !== null) return refused;
@@ -17641,6 +17650,7 @@ export async function createApp(deps: AppDeps) {
 				followUpOfProject: string | null;
 				updateIds: string[];
 				dependsOn: string[];
+				dependsWhy: DependsWhyMap | null;
 				model: string | null;
 				productionCheck: ProductionCheck | null;
 		  }
@@ -17691,6 +17701,10 @@ export async function createApp(deps: AppDeps) {
 			if (depIds instanceof Response) return depIds;
 			dependsOn = depIds;
 		}
+		// Each reason names an id of the birth list; an unknown kind, a blank or
+		// over-long text, or an id outside dependsOn refuses the create.
+		const why = validateDependsWhyParam(body.dependsWhy, dependsOn);
+		if (!why.ok) return json({ error: why.error }, 400);
 		const model = modelParam(body);
 		if (model instanceof Response) return model;
 		const badModel = await cardModelResponse(model, e);
@@ -17707,6 +17721,7 @@ export async function createApp(deps: AppDeps) {
 			followUpOfProject,
 			updateIds,
 			dependsOn,
+			dependsWhy: why.why,
 			model,
 			productionCheck,
 		};
@@ -17765,8 +17780,11 @@ export async function createApp(deps: AppDeps) {
 			// transaction would leave a window where the row exists with an empty list,
 			// and a concurrent edit could close the cycle the birth list closes
 			// (OTTR-1318, the dependency writers' one-writer rule).
-			if (prep.dependsOn.length > 0)
-				await e.store.updateTask(t.id, { dependsOn: prep.dependsOn });
+			if (prep.dependsOn.length > 0 || prep.dependsWhy !== null)
+				await e.store.updateTask(t.id, {
+					dependsOn: prep.dependsOn,
+					...(prep.dependsWhy !== null && { dependsWhy: prep.dependsWhy }),
+				});
 			if (prep.productionCheck !== null)
 				await e.store.updateTask(t.id, {
 					productionCheck: prep.productionCheck,
