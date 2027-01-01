@@ -198,13 +198,15 @@ async function operationFindings(
 
 /** The quarantine folders the layout walk and the stale-lock removal leave in the
  * closed `.git` (OTTR-1661): a linked main file above the copy budget was moved
- * into one and only logged. The scan enters a folder only when lstat says it is a
- * directory that belongs to root — root created every folder on the way, so
- * nobody can swap one under this read; a folder of the turn uid (a moved
- * staging tree) is one leaf with its own name and nothing below it is read.
- * Every entry is lstat'ed, never followed. A `.git` that is a file (a gitdir
- * pointer) or missing only means there is no quarantine here. */
+ * into one and only logged. The read stays at the first level: it lstat'ed the
+ * `.git` dir and each `ottr-quar-*` folder (a real directory of uid 0, else
+ * nothing here; a pointer or symlink is never followed) and names each folder's
+ * direct entries. No entry is lstat'ed, nothing below the first level is read:
+ * root made the folder in the closed `.git`, so nobody can swap it under this
+ * read, and the notice's first level is enough to find the files. */
 function quarantineFindings(mainPath: string): MainFinding[] {
+	const st = lstatOrNull(path.join(mainPath, ".git"));
+	if (st === null || !st.isDirectory() || st.uid !== 0) return [];
 	let entries: string[];
 	try {
 		entries = readdirSync(path.join(mainPath, ".git"));
@@ -214,21 +216,12 @@ function quarantineFindings(mainPath: string): MainFinding[] {
 		throw e;
 	}
 	const paths: string[] = [];
-	const leaves = (dir: string, rel: string): void => {
-		for (const entry of readdirSync(dir)) {
-			const child = path.join(dir, entry);
-			const st = lstatOrNull(child);
-			if (st !== null && st.isDirectory() && st.uid === 0)
-				leaves(child, `${rel}/${entry}`);
-			else paths.push(`${rel}/${entry}`);
-		}
-	};
 	for (const name of entries) {
 		if (!name.startsWith(MAIN_QUARANTINE_PREFIX)) continue;
 		const dir = path.join(mainPath, ".git", name);
-		const st = lstatOrNull(dir);
-		if (st === null || !st.isDirectory() || st.uid !== 0) continue;
-		leaves(dir, name);
+		const quar = lstatOrNull(dir);
+		if (quar === null || !quar.isDirectory() || quar.uid !== 0) continue;
+		for (const entry of readdirSync(dir)) paths.push(`${name}/${entry}`);
 	}
 	paths.sort();
 	if (paths.length === 0) return [];

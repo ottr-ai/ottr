@@ -3555,6 +3555,10 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			// The temp copy is the walk's real write: its largest size before
 			// the abort deletes it is the count of the bytes the copy wrote.
 			let tempBytes = 0;
+			// The source grows once, after the first chunk: the second chunk
+			// no longer fits what remains. A broken budget stop still reaches
+			// EOF at 512 KiB, so a regression cannot fill the disk here.
+			let grown = false;
 			const warnings: string[] = [];
 			const originalWarn = console.warn;
 			console.warn = (line: unknown) => {
@@ -3571,13 +3575,15 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 					budget,
 					"AGENTS.md",
 					() => {
-						writeSync(growFd, Buffer.alloc(256 * 1024, 1));
 						for (const name of readdirSync(f.main))
 							if (name.startsWith(".ott-repl-"))
 								tempBytes = Math.max(
 									tempBytes,
 									statSync(join(f.main, name)).size,
 								);
+						if (grown) return;
+						grown = true;
+						writeSync(growFd, Buffer.alloc(256 * 1024, 1));
 					},
 				);
 			} finally {
@@ -3700,26 +3706,23 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 		"a turn-owned folder inside the quarantine is one leaf",
 		async () => {
 			const f = layoutFixture("hardlink-quar-leaf");
-			// What the staging quarantine looks like: a root-owned quarantine
-			// folder holds a moved tree whose folders still belong to the turn
-			// uid. The scan names the moved folder itself and never reads
-			// below it, so a swapped or hostile folder cannot steer the
-			// privileged read.
+			// What a moved staging tree looks like: the quarantine folder holds
+			// a turn-owned folder. The scan stays at the first level: it names
+			// the folder and never reads or lstat'ed anything below it, so a
+			// swapped or hostile folder cannot steer the privileged read.
 			const gitDir = join(f.main, ".git");
 			const quar = join(gitDir, "ottr-quar-a");
-			mkdirSync(join(quar, "refs", "ottr", "fetch"), { recursive: true });
+			mkdirSync(join(quar, "moved", "refs"), { recursive: true });
 			writeFileSync(join(quar, "keep.bin"), "x\n");
-			writeFileSync(join(quar, "refs", "ottr", "fetch", "main"), "x\n");
-			// The moved tree's folder keeps the turn uid; its parent folder is
-			// root's, so only the turn-owned folder stops the scan.
-			chownSync(join(quar, "refs", "ottr"), f.ids.uid, f.ids.gid);
+			writeFileSync(join(quar, "moved", "refs", "main"), "x\n");
+			chownSync(join(quar, "moved"), f.ids.uid, f.ids.gid);
 
 			const found = await inspectMainCheckout(f.main, "main");
 			const finding = found.find((x) => x.kind === "quarantine");
 			expect(finding?.kind).toBe("quarantine");
 			expect(finding?.kind === "quarantine" && finding.files).toEqual([
 				"ottr-quar-a/keep.bin",
-				"ottr-quar-a/refs/ottr",
+				"ottr-quar-a/moved",
 			]);
 		},
 	);

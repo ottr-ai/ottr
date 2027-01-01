@@ -9,6 +9,7 @@ import {
 	readdirSync,
 	readFileSync,
 	readlinkSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	utimesSync,
@@ -454,7 +455,7 @@ describe("inspectMainCheckout and abortOperation", () => {
 	// the fixture folders are root-owned only under a root run.
 	const isRoot = process.geteuid?.() === 0;
 	(isRoot ? test : test.skip)(
-		"quarantine dirs are named with their leaf files",
+		"quarantine dirs name their first level",
 		async () => {
 			const dir = repo();
 			const gitDir = join(dir, ".git");
@@ -466,12 +467,14 @@ describe("inspectMainCheckout and abortOperation", () => {
 			// An entry that is not a dir and an unrelated name: neither is read.
 			writeFileSync(join(gitDir, "ottr-quar-c"), "x\n");
 			writeFileSync(join(gitDir, "other.txt"), "x\n");
+			// A folder entry is named, not entered: nothing below the first
+			// level is read, so deep.bin is never listed.
 			expect(await inspectMainCheckout(dir, "main")).toEqual([
 				{
 					kind: "quarantine",
 					files: [
 						"ottr-quar-a/AGENTS.md",
-						"ottr-quar-a/sub/deep.bin",
+						"ottr-quar-a/sub",
 						"ottr-quar-b/x.lock",
 					],
 					total: 3,
@@ -484,11 +487,22 @@ describe("inspectMainCheckout and abortOperation", () => {
 		const found = await inspectMainCheckout(tmp(), "main");
 		expect(found.some((f) => f.kind === "quarantine")).toBe(false);
 	});
-	test("a .git file (a gitdir pointer) gives no quarantine finding", async () => {
-		const dir = tmp();
-		writeFileSync(join(dir, ".git"), "gitdir: /elsewhere\n");
+	test("a .git pointer to a gitdir with a quarantine gives no quarantine finding", async () => {
+		// A gitdir pointer (a .git file) is never followed: the target's
+		// quarantine names are not listed here. The other reads still run,
+		// so the inspection reports the checkout's own dirty state.
+		const dir = repo();
+		const gitdir = tmp();
+		renameSync(join(dir, ".git"), join(gitdir, "git"));
+		writeFileSync(join(dir, ".git"), `gitdir: ${join(gitdir, "git")}\n`);
+		mkdirSync(join(gitdir, "git", "ottr-quar-z"));
+		writeFileSync(join(gitdir, "git", "ottr-quar-z", "leak.txt"), "x\n");
+		writeFileSync(join(dir, "new.txt"), "x\n");
 		const found = await inspectMainCheckout(dir, "main");
 		expect(found.some((f) => f.kind === "quarantine")).toBe(false);
+		const dirty = found.find((f) => f.kind === "dirty");
+		expect(dirty?.kind).toBe("dirty");
+		expect(dirty?.kind === "dirty" && dirty.files).toEqual(["new.txt"]);
 	});
 
 	test("an empty quarantine dir is no finding", async () => {

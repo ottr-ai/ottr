@@ -243,10 +243,12 @@ runs it only for its project. `inspectMainCheckout` in src/mainCheckout.ts reads
    owns, or a file in a turn-owned part (card gitdirs, objects, card refs) that another
    uid owns.
 5. **Quarantined files**: the `ottr-quar-*` folders in the closed `.git` (a budget
-   refusal moved hard-linked files there). The notice leads with the count and the
-   `.git` location, then names the first files up to the line length; a folder the
-   turn uid owns inside the quarantine is named as one entry, never read below. This
-   read runs first, so a broken git does not hide it; it repairs nothing.
+   refusal moved hard-linked files there). The read stays at the first level: it
+   lstat'ed the `.git` dir and each quarantine folder (a real directory of uid 0)
+   and names the direct entries, so the notice shows the first level only. The
+   notice leads with the count and the `.git` location, then the names up to the
+   line length. This read runs first, so a broken git does not hide it; it repairs
+   nothing.
 
 Repairs (safe cases):
 
