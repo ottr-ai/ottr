@@ -153,7 +153,8 @@ them; the sections above stay this card's (OTTR-1379's) record.
   the 2 s bound") fails before the change (2524 ms measured against the bound) and
   passes after: the fixture is the jam shape (100 open + 2300 done cards, ~7.5k
   session files, 20 transcripts growing 16 MiB), a rebuild runs after the transcripts
-  grew, and GET /api/state must answer under 2000 ms.
+  grew, and GET /api/state must answer with less than 2000 ms of processor time
+  (wall clock until 2027-01-01, docs/specs/full-suite-slot.md "Parallel-only red tests").
 - A snapshot test (src/session.test.ts, "a board build's snapshot does not see files
   created mid-build") fails before the change: against the base, a mid-build
   transcript resolves immediately; with the snapshot it stays invisible until the

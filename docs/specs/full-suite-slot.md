@@ -676,6 +676,14 @@ not isolation.
    with default 1; tracker card OTTR-1690 investigates the mechanism with
    request-level timings. A bound raise happens only through that card,
    with a proven mechanism and the user's approval.
+   Resolved (2027-01-01, OTTR-1690), two causes. First, the request also rebuilt
+   the 13 projects that earlier tests of the file leave behind: 1,396 ms of
+   processor time with them and 582 ms without (load 60), up to 2,327 ms in one
+   process with 17 other test files. Second, a busy host stretches the wall clock
+   (2,668 ms). So the test measures its own project alone, and, as the user decided
+   on that day, in processor time of the thread that runs the app. The bound stays
+   at 2 s. The code before the OTTR-1379 fix needs 3,169 to 3,544 ms, so the test
+   still finds that fault.
 2. `the half-done review checkout (OTTR-1664) > a half-done checkout mixed
    with a real edit still refuses` — pair B2's suite, 655.55 ms. The test
    lives in `src/worktree.test.ts` and is the exact test the open card

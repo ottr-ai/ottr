@@ -41564,10 +41564,18 @@ describe("OTTR-1379: GET /api/state stays bounded under uptime-grown session dat
 		// mtime move, so the per-file title scans must not re-read whole files).
 		const chunk = `{"type":"message","text":"${"u".repeat(4096)}"}\n`;
 		for (const f of growFiles) appendFileSync(f, chunk.repeat(256));
-		// The timed read: a full rebuild (the get publishes first) over grown files.
-		const t0 = performance.now();
+		// The timed read: a full rebuild (the get publishes first) over grown files, for this
+		// project alone. The 13 projects that earlier tests leave behind cost more than it
+		// does (1,396 ms with them, 582 ms without, load 60). Measured in processor time of
+		// this thread, which runs the app, because a busy host stretches the wall clock. The
+		// code before the OTTR-1379 fix costs 3,169 to 3,544 ms, so the bound still finds it.
+		const others = [...projects].filter(([name]) => name !== "jam");
+		for (const [name] of others) projects.delete(name);
+		const start = process.threadCpuUsage();
 		const res = await get("/api/state");
-		const ms = performance.now() - t0;
+		const used = process.threadCpuUsage(start);
+		for (const [name, entry] of others) projects.set(name, entry);
+		const ms = (used.user + used.system) / 1000;
 		expect(res.status).toBe(200);
 		// The 2 s board bound holds outside Stryker. A Stryker run's per-test
 		// coverage instrumentation inflates this same call (measured 2019 ms
