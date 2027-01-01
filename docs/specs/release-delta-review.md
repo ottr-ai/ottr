@@ -286,6 +286,7 @@ Accepted limits:
 - After a server restart between the answer and the publish, the card asks again. The publish itself stays idempotent (OTTR-1618).
 - A red gate of the review that needs a recorded decision is not part of OTTR-1675.
 - When a push lands on origin between the fetch and the read of the remote head, the new head is absent locally and the proof fails. Nothing is published, the card parks, and the next settle asks again.
+- When the last turn of the card asked the same question word by word, the answer goes to the agent and publishes nothing.
 
 ## Prompt wording (delta review turn)
 
