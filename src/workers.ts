@@ -1618,7 +1618,7 @@ interface RunStreamState {
 
 interface ReportTracker {
 	line(raw: string): void;
-	report(): RunReport;
+	report(): RunReport | undefined;
 }
 
 /** What openRunStream needs to wire one run's stream to its child and lifecycle helpers. */
@@ -1743,6 +1743,8 @@ function finishRun(
 	if (entry.detached) {
 		// The result waits in /detached for the next server's boot recovery. The old
 		// server can still live: it gets the normal end below.
+		if (state.partial.length > 0) args.tracker?.line(state.partial);
+		const report = args.tracker?.report();
 		entry.running = false;
 		entry.result = {
 			exitCode: code ?? null,
@@ -1751,7 +1753,7 @@ function finishRun(
 			...oomField,
 			...limitField,
 			...notesField,
-			...(args.tracker ? { report: args.tracker.report() } : {}),
+			...(report ? { report } : {}),
 		};
 	}
 	if (state.partial.length > 0) push(`${state.partial}\n`);

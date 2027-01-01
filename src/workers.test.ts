@@ -3316,7 +3316,8 @@ const t = setInterval(() => {
 	if (!require("node:fs").existsSync(process.argv[2])) return;
 	clearInterval(t);
 	ev({ type: "tool_execution_end", toolName: "report_outcome", toolCallId: "c1", isError: false, result: {} });
-	ev({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "Done." }] }] });
+	// The last line has no newline.
+	process.stdout.write(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "Done." }] }] }));
 }, 20);
 setTimeout(() => process.exit(9), 60000).unref();`,
 		);
@@ -3350,6 +3351,21 @@ setTimeout(() => process.exit(9), 60000).unref();`,
 			finalText: "Done.",
 		});
 	}, 30_000);
+
+	test("a run that ended on a provider error has no report", () => {
+		const tracker = trackReport();
+		const answer = (fields: object) =>
+			tracker.line(
+				JSON.stringify({
+					type: "message_end",
+					message: { role: "assistant", content: [], ...fields },
+				}),
+			);
+		answer({ stopReason: "error", errorMessage: "429 Rate limit reached" });
+		expect(tracker.report()).toBeUndefined();
+		answer({ stopReason: "stop" });
+		expect(tracker.report()).toBeDefined();
+	});
 
 	test("the board's own client takes no detached run for a lost worker", async () => {
 		const url = start({ ompPath: process.execPath });

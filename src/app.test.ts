@@ -40349,7 +40349,28 @@ describe("gate-slot endpoint", () => {
 			expect(filed.status).toBe(200);
 			const { id } = (await filed.json()) as { id: string };
 			expect((await store.getTask(id))?.promptAuthor).toBe("board");
-			now.revokeTurn("p1", card.id, turn.id);
+
+			// The run ends while its next request streams: the card stays an agent's.
+			const text = JSON.stringify({ prompt: "filed while the run ended" });
+			const late = fetch(
+				`http://127.0.0.1:${m.server.port}/api/projects/p1/tasks`,
+				{
+					method: "POST",
+					headers: { ...headers, "Content-Type": "application/json" },
+					body: new ReadableStream({
+						async start(body) {
+							body.enqueue(new TextEncoder().encode(text.slice(0, 9)));
+							// The server judges the headers meanwhile, and nothing shows that here.
+							await Bun.sleep(100);
+							now.revokeTurn("p1", card.id, turn.id);
+							body.enqueue(new TextEncoder().encode(text.slice(9)));
+							body.close();
+						},
+					}),
+				},
+			);
+			const lateCard = (await (await late).json()) as { id: string };
+			expect((await store.getTask(lateCard.id))?.promptAuthor).toBe("board");
 			expect(await status()).toBe(401);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });

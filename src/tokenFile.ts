@@ -54,7 +54,11 @@ export function writeTokenFile(
 		});
 		renameSync(tmp, file);
 	} catch (err) {
-		rmSync(tmp, { force: true });
 		console.warn(`! ${what} file write failed (${file}): ${String(err)}`);
+		try {
+			rmSync(tmp, { force: true });
+		} catch {
+			// The folder is closed too. The next write has a name of its own.
+		}
 	}
 }

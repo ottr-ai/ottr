@@ -286,10 +286,10 @@ asks every configured worker for detached runs and matches one to the row by
 cwd (the row's worktree path). A match that still runs keeps the row open: the
 sweep pass polls it. When the run finishes with a report, the card settles by it
 like after any other turn (OTTR-1729, `settleTakenOverRun`): no second turn, and
-the work check starts. Only the guards that compare the main checkouts with
-their state before the run stay off, because that state died with the old
-server. Without an outcome or a question (an older worker, a microVM run, a kill,
-a run limit) the row settles through the lost-and-resume path — the card resumes
+the work check starts. Only the guard over the checkouts of other projects stays
+off, because its snapshot died with the old server. Without an outcome or a
+question (an older worker, a microVM run, a kill, a run limit, a provider error)
+the row settles through the lost-and-resume path — the card resumes
 from the finished session, and the work the turn did is not thrown away. A run
 that finished during the restart settles in the same two ways. No match keeps
 today's behavior. A detached

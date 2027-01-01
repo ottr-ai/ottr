@@ -1390,10 +1390,11 @@ function reportOf(es: EventState): RunReport {
 
 /** Follows the event lines of one run where it runs (OTTR-1729): the worker daemon still has the
  * report when the server that read the stream is gone. The updates of a message or a tool make
- * up most of a stream and carry nothing of the report, so they are never parsed. */
+ * up most of a stream and carry nothing of the report, so they are never parsed. A run that
+ * ended on a provider error has none: the next server resumes its card, as after a death. */
 export function trackReport(): {
 	line(raw: string): void;
-	report(): RunReport;
+	report(): RunReport | undefined;
 } {
 	const es = newEventState();
 	return {
@@ -1405,7 +1406,7 @@ export function trackReport(): {
 				// A plain log line.
 			}
 		},
-		report: () => reportOf(es),
+		report: () => (es.providerError === null ? reportOf(es) : undefined),
 	};
 }
 

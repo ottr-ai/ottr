@@ -340,6 +340,11 @@ async function flushPromises() {
 	await new Promise((r) => setImmediate(r));
 }
 
+async function waitFor(cond: () => boolean | Promise<boolean>) {
+	for (let i = 0; i < 200 && !(await cond()); i++) await flushPromises();
+	expect(await cond()).toBe(true);
+}
+
 afterEach(async () => {
 	for (const s of stores.splice(0)) await s.close();
 	for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
@@ -664,6 +669,61 @@ describe("hosted metering at settle", () => {
 				usage: usage(3),
 			},
 		]);
+	});
+
+	test("the check after a taken-over run keeps off index 0, the run of the old server (OTTR-1729)", async () => {
+		const { hosted, reports } = fakeHosted();
+		const cwd = "/srv/wt-x";
+		const { store, loop } = await setup({
+			hosted,
+			maxTotalRuns: () => 0,
+			targetSha: async () => "sha1",
+			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
+			workCheck: () => true,
+			modelRoles: () => ({
+				default: "fake/default-model",
+				adversary: "zai/glm-5.3-flash",
+			}),
+			workerTarget: { urls: ["http://worker-a:8787"], token: "tok" },
+			detachedRuns: async () => [
+				{
+					id: "run-1",
+					cwd,
+					pid: null,
+					running: false,
+					startedAt: Date.now(),
+					result: {
+						exitCode: 0,
+						stderrTail: "",
+						report: ready("openai/gpt-6", usage(10)),
+					},
+				},
+			],
+			startRun: async () => ({
+				pid: 4242,
+				done: Promise.resolve(
+					runResult({
+						model: "zai/glm-5.3-flash",
+						usage: usage(3),
+						finalText: PASS,
+					}),
+				),
+				kill: async () => {},
+			}),
+		});
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			state: "running",
+			stage: "in_progress",
+			worktree: cwd,
+			branch: "ott/x",
+		});
+		await store.startTurn(task.id, "work", "old prompt", null);
+		await loop.recoverRestarted();
+		await loop.schedule();
+		await waitFor(() => reports.length > 0);
+		expect(reports.map((r) => [r.role, r.run])).toEqual([["adversary", 1]]);
 	});
 
 	test("a check retry is a new run: each run of the turn has its own run index", async () => {
@@ -1249,11 +1309,6 @@ describe("hosted credit stop", () => {
 			};
 		};
 		return { runs, checks, startRun };
-	}
-
-	async function waitFor(cond: () => boolean | Promise<boolean>) {
-		for (let i = 0; i < 200 && !(await cond()); i++) await flushPromises();
-		expect(await cond()).toBe(true);
 	}
 
 	const readyRun = runResult({

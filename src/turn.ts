@@ -1745,7 +1745,7 @@ function reportedResult(
 ): RunResult | null {
 	const end = run.result;
 	if (run.startedAt < turn.startedAt || run.killed) return null;
-	if (end?.report === undefined || end.limitStop) return null;
+	if (end?.report === undefined || end.limitStop || end.oomKilled) return null;
 	if (end.report.outcome === null && end.report.asked === null) return null;
 	return {
 		...end.report,
@@ -3472,7 +3472,9 @@ export function createTurnLoop(
 						runId: match.run.id,
 						turnId: turn.id,
 					});
-					ops.runTokens?.takeOver(e.name, t.id, turn.id);
+					// A microVM has a token of its own, and an ended run needs none.
+					if (match.run.running && !ops.vmTarget?.urls.includes(match.url))
+						ops.runTokens?.takeOver(e.name, t.id, turn.id);
 					await appendLog(
 						e.store,
 						t.id,
@@ -3778,6 +3780,8 @@ export function createTurnLoop(
 		const e = projects.get(key.slice(0, sep));
 		const t = await e?.store.getTask(key.slice(sep + 1));
 		const turn = t && e ? (await e.store.listTurns(t.id)).at(-1) : null;
+		// A stop, a cancel, or an overlapping sweep took the run during the reads.
+		if (detached.get(key) !== watch) return false;
 		// ponytail: the t && e lookup above turns a missing project or task into a null
 		// turn, so !e and !t are backstopped by !turn.
 		if (!e || !t || !turn || turn.endedAt !== null) {
@@ -5826,7 +5830,8 @@ export function createTurnLoop(
 		const metered: MeteredRun[] = [];
 		/** Interim metering of this turn's runs that have not settled; the finally closes them. */
 		const interims = new Set<InterimMeter>();
-		let runs = 0;
+		// Run 0 of a taken-over turn belongs to the old server.
+		let runs = takenOver === undefined ? 0 : 1;
 		/** Hosted metering of one agent run, opened right before its startRun: the run's index in
 		 * the turn, its interim records while it runs (startRun's onUsage), and settle(), which
 		 * ends the interim records and queues the final record. Null on a self-hosted board.
@@ -6139,8 +6144,8 @@ export function createTurnLoop(
 	}
 
 	/** OTTR-1729: the report of a taken-over run settles its card like that of any other run. This
-	 * rebuilds only what the settle reads of the start. The guards that compare the main
-	 * checkouts with their state before the run stay off: that state died with the old server. */
+	 * rebuilds only what the settle reads of the start. The guard over the checkouts of other
+	 * projects stays off: its snapshot died with the old server. */
 	async function settleTakenOverRun(
 		name: string,
 		e: TurnProject,
@@ -6154,6 +6159,10 @@ export function createTurnLoop(
 	): Promise<void> {
 		const { store } = e;
 		const { turn } = run;
+		mx.mainBefore = task.mainBase;
+		// The session can have started after the old server was gone.
+		if (run.result.sessionId !== null)
+			await dispatchSessionEntry(store, id, turn.kind, run.result.sessionId);
 		await settleTurnRun(
 			name,
 			e,
@@ -18091,10 +18100,18 @@ Do not push: the server pushes with its stored credentials.`;
 		const handle = running.get(`${store.name}/${id}`);
 		// OTTR-454: a re-bound detached run has no local handle, so Esc kills it on its worker
 		// and settles the row here — the same stopped park a live kill gets from runTurn.
-		const watch = detached.get(`${store.name}/${id}`);
+		const key = `${store.name}/${id}`;
+		const watch = detached.get(key);
 		if (!handle && !watch) return { error: "no turn is running", status: 409 };
-		if (watch !== undefined)
-			return await stopDetachedRun(store, id, reason, watch);
+		if (watch !== undefined) {
+			// The claim keeps the sweep from taking the card for lost while the worker answers.
+			preparing.add(key);
+			try {
+				return await stopDetachedRun(store, id, reason, watch);
+			} finally {
+				preparing.delete(key);
+			}
+		}
 		// A watcher row returned above, so handle is set here; the guard keeps TS exact.
 		if (!handle) return { error: "no turn is running", status: 409 };
 		stopping.set(`${store.name}/${id}`, reason);

@@ -36785,6 +36785,7 @@ describe("detached re-bind after the restart", () => {
 			[endedRun(undefined), "queued"],
 			[endedRun({ ...REPORT, outcome: null }), "queued"],
 			[{ ...ended, killed: true }, "queued"],
+			[{ ...ended, result: { ...ended.result!, oomKilled: true } }, "queued"],
 			[{ ...ended, result: { ...ended.result!, limitStop } }, "needs_you"],
 		];
 		for (const [end, state] of ends) {
@@ -36817,6 +36818,99 @@ describe("detached re-bind after the restart", () => {
 			error: RESTART_ERROR,
 		});
 		expect((await store.getTask(task.id))!.stage).toBe("in_progress");
+	});
+
+	test("overlapping sweeps settle a taken-over run once", async () => {
+		let running = true;
+		let settles = 0;
+		const asked: (() => void)[] = [];
+		const { store, loop } = await rebindSetup(() => [], [], {
+			detachedRuns: async () => {
+				if (running) return [{ ...endedRun(undefined), running }];
+				await new Promise<void>((answer) => asked.push(answer));
+				return [endedRun(REPORT)];
+			},
+			resolveTarget: async () => {
+				settles++;
+				return { target: "origin/main", sha: "sha0", warning: null };
+			},
+		});
+		const task = await seededWorkerRow(store);
+		await loop.recoverRestarted();
+		running = false;
+		settles = 0;
+		await loop.schedule();
+		await loop.schedule();
+		await eventually(() => asked.length === 2);
+
+		for (const answer of asked) answer();
+		await eventually(
+			async () => (await store.getTask(task.id))!.state !== "running",
+		);
+		await eventually(() => loop.slotsUsed() === 0);
+
+		expect(settles).toBe(1);
+	});
+
+	test("a stop that comes with the worker's answer keeps the card stopped", async () => {
+		let running = true;
+		const answer = Promise.withResolvers<void>();
+		const { store, projects, loop } = await rebindSetup(() => [], [], {
+			detachedRuns: async () => {
+				if (running) return [{ ...endedRun(undefined), running }];
+				await answer.promise;
+				return [endedRun(REPORT)];
+			},
+			// The stop has dropped the watch, and it has not closed the row yet.
+			killDetached: async () => {
+				answer.resolve();
+				await flushPromises();
+			},
+		});
+		const task = await seededWorkerRow(store);
+		await loop.recoverRestarted();
+		running = false;
+		await loop.schedule();
+		await loop.stopTurn(projects.get(store.name)!, task.id);
+		await eventually(() => loop.slotsUsed() === 0);
+
+		expect((await store.listTurns(task.id))[0]).toMatchObject({
+			outcome: null,
+			error: "stopped",
+		});
+		expect((await store.getTask(task.id))!.stage).toBe("in_progress");
+	});
+
+	test("a session that started after the old server was gone reaches the card", async () => {
+		const { store, loop } = await rebindSetup(() => [endedRun(REPORT)]);
+		const task = await seededWorkerRow(store);
+		await store.updateTask(task.id, {
+			state: "preparing",
+			stage: "todo",
+			sessionId: null,
+		});
+		await loop.recoverRestarted();
+
+		const { card } = await sweepAndSettle(loop, store, task.id);
+		expect([card.stage, card.state, card.sessionId]).toEqual([
+			"merging",
+			"queued",
+			"sess-9",
+		]);
+	});
+
+	test("a taken-over run that moved main parks its card, like any other run", async () => {
+		const { store, loop } = await rebindSetup(() => [endedRun(REPORT)], [], {
+			targetSha: async (_mainPath: string, ref: string) =>
+				ref === "refs/heads/main" ? "moved" : ref === "HEAD" ? "abc123" : null,
+		});
+		const task = await seededWorkerRow(store);
+		await store.updateTask(task.id, { mainBase: "before" });
+		await loop.recoverRestarted();
+
+		const { card } = await sweepAndSettle(loop, store, task.id);
+		expect([card.stage, card.state]).toEqual(["in_progress", "needs_you"]);
+		expect(await store.getMainHoldTip()).toBe("moved");
 	});
 
 	test("a message to a taken-over run rides the next turn", async () => {
@@ -36873,6 +36967,36 @@ describe("detached re-bind after the restart", () => {
 			"Tracker error: git is gone",
 		]);
 		expect(turns[0]!.endedAt).not.toBeNull();
+	});
+
+	test.each<[string, string, boolean, number]>([
+		["a worker run that goes on", "http://worker-a:8787", true, 1],
+		["a microVM run", "http://vm-runner:8787", true, 0],
+		["a run that ended before the boot", "http://worker-a:8787", false, 0],
+	])("credentials at the boot: %s", async (_name, at, running, takeOvers) => {
+		let seen = 0;
+		class CountedTokens extends RunTokens {
+			override takeOver() {
+				seen++;
+			}
+		}
+		const { store, loop } = await rebindSetup(() => [], [], {
+			vmTarget: { urls: ["http://vm-runner:8787"], token: "vm" },
+			detachedRuns: async (url: string) =>
+				url === at
+					? [
+							{
+								...endedRun(REPORT),
+								...(running ? { running, result: undefined } : {}),
+							},
+						]
+					: [],
+			runTokens: new CountedTokens(),
+		});
+		const task = await seededWorkerRow(store);
+		await loop.recoverRestarted();
+		expect((await store.getTask(task.id))!.state).toBe("running");
+		expect(seen).toBe(takeOvers);
 	});
 
 	test.each(["report", "resume", "stop", "cancel"])(

@@ -17543,6 +17543,8 @@ export async function createApp(deps: AppDeps) {
 	async function handlePOSTProjectsTasksByProject(
 		req: BunRequest<"/api/projects/:project/tasks">,
 	): Promise<Response> {
+		// Judged before the body streams: a run can end meanwhile, and its token with it.
+		const byAgent = agentCardRequest(req);
 		const r = await readJson(req, IMAGE_BODY_BYTES);
 		if ("error" in r) return r.error;
 		const e = deps.projects.get(req.params.project);
@@ -17562,8 +17564,7 @@ export async function createApp(deps: AppDeps) {
 			if ("error" in result) return json({ error: result.error }, 400);
 
 			const t = await e.store.createTask(prep.prompt, prep.model);
-			if (agentCardRequest(req))
-				await e.store.updateTask(t.id, { promptAuthor: "board" });
+			if (byAgent) await e.store.updateTask(t.id, { promptAuthor: "board" });
 			// The card is born with its dependencies: a second write after this
 			// transaction would leave a window where the row exists with an empty list,
 			// and a concurrent edit could close the cycle the birth list closes
