@@ -1803,8 +1803,10 @@ const sweepServerTmp = (): void => {
 	sweepTmpDirsLogged(tmpdir(), { liveTurnStarts: starts });
 	// OTTR-1693: a sandbox job's staged project copy (target.tar) goes when
 	// runSandboxJob ends the job; this pass deletes a copy an older server or a
-	// job on a crashed server left behind, a day after its mtime.
-	sweepValidateTargetTarsLogged(process.env.OTTR_DATA_DIR ?? "/data");
+	// job on a crashed server left behind, a day after its mtime. Windows keeps
+	// no /proc/self/fd, so the sweep could follow a planted link — skip it.
+	if (process.platform !== "win32")
+		sweepValidateTargetTarsLogged(process.env.OTTR_DATA_DIR ?? "/data");
 };
 runWork(() => sweepServerTmp());
 every(() => sweepServerTmp(), 3_600_000);
