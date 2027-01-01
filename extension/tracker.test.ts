@@ -32,6 +32,7 @@ import { VM_VALIDATE } from "../src/vmValidateShared.ts";
 import createTracker, {
 	hasAcceptanceSection,
 	localRefValidationError,
+	openJobParkRefusal,
 	sweepRecordValidationError,
 } from "./tracker.ts";
 
@@ -48,7 +49,15 @@ interface RegisteredTool {
 	approval?: string;
 	parameters?: Record<string, unknown>;
 	loadMode?: string;
-	execute(id: string, params: Record<string, unknown>): Promise<ToolResult>;
+	// omp's real call passes five arguments (toolCallId, params, signal,
+	// onUpdate, ctx); the extension reads the context on the gate-slot park.
+	execute(
+		id: string,
+		params: Record<string, unknown>,
+		signal?: unknown,
+		onUpdate?: unknown,
+		ctx?: unknown,
+	): Promise<ToolResult>;
 }
 interface ToolResult {
 	content: { type: string; text: string }[];
@@ -3083,6 +3092,175 @@ describe("gate_slot tool", () => {
 			progress.restore();
 		}
 	}, 15000);
+
+	// OTTR-1669: the park's open-job guard. omp hands the tool's execute a
+	// context whose getAsyncJobSnapshot answers the session's async-job
+	// snapshot; the tests fake it with this helper.
+	const snapshotWith = (
+		running: Array<{ id?: string; label?: string }>,
+		delivery?: { queued?: number; pendingJobIds?: string[] },
+	) => ({
+		getAsyncJobSnapshot: () => ({
+			running,
+			recent: [],
+			delivery: delivery ?? { queued: 0, pendingJobIds: [] },
+		}),
+	});
+
+	test("an open background job refuses the park: no stamp, no marker, no end-the-turn order", async () => {
+		setEnv(slotEnv);
+		const progress = captureProgress();
+		try {
+			const urls: string[] = [];
+			globalThis.fetch = (async (url: string | URL) => {
+				urls.push(String(url));
+				return new Response(JSON.stringify({ status: "queued", position: 3 }), {
+					status: 200,
+				});
+			}) as unknown as typeof fetch;
+			// The zero-wait probe spends nothing; the first queued 240 s step
+			// spends the 2 s budget, so the park decision runs with the job open.
+			const out = await fakePi().gate_slot!.execute(
+				"t1",
+				{ action: "acquire", class: "suite", budgetSeconds: 2 },
+				undefined,
+				undefined,
+				snapshotWith([{ id: "job-1", label: "security review subagent" }]),
+			);
+			const t = text(out);
+			// The turn is not told to end: no marker line, no queue stamp POST.
+			expect(t.startsWith("GATE_SLOT_WAIT")).toBe(false);
+			expect(urls).toEqual([
+				"http://ottr:8080/api/gate-slot/acquire",
+				"http://ottr:8080/api/gate-slot/acquire",
+			]);
+			// The refusal names the open job and the recovery path.
+			expect(t).toContain("security review subagent");
+			expect(t).toContain("Wait for the jobs in the foreground");
+			expect(t).toContain("gate_slot acquire again");
+			expect(progress.lines).toEqual(["gate slot queued, position 3\n"]);
+		} finally {
+			progress.restore();
+		}
+	});
+
+	test("an undrainable probe with an open job refuses the park at once", async () => {
+		setEnv(slotEnv);
+		const progress = captureProgress();
+		try {
+			const urls: string[] = [];
+			globalThis.fetch = (async (url: string | URL, init: RequestInit) => {
+				urls.push(String(url));
+				const body = JSON.parse(String(init.body)) as { waitMs?: number };
+				if ((body.waitMs ?? 0) > 0) return new Promise<Response>(() => {});
+				return new Response(
+					JSON.stringify({
+						status: "queued",
+						position: 11,
+						drainEstimateMs: 11 * 600_000,
+					}),
+					{ status: 200 },
+				);
+			}) as unknown as typeof fetch;
+			const out = await fakePi().gate_slot!.execute(
+				"t1",
+				{ action: "acquire", class: "suite" },
+				undefined,
+				undefined,
+				snapshotWith([{ id: "task-9", label: "" }]),
+			);
+			const t = text(out);
+			expect(t.startsWith("GATE_SLOT_WAIT")).toBe(false);
+			// The probe alone: no long poll, no queue stamp.
+			expect(urls).toEqual(["http://ottr:8080/api/gate-slot/acquire"]);
+			// A blank label falls back to the job id.
+			expect(t).toContain("task-9");
+			expect(progress.lines).toEqual([]);
+		} finally {
+			progress.restore();
+		}
+	}, 15000);
+
+	test("a finished job with an undelivered result refuses the park too", async () => {
+		setEnv(slotEnv);
+		const urls: string[] = [];
+		globalThis.fetch = (async (url: string | URL) => {
+			urls.push(String(url));
+			return new Response(JSON.stringify({ status: "queued", position: 1 }), {
+				status: 200,
+			});
+		}) as unknown as typeof fetch;
+		const out = await fakePi().gate_slot!.execute(
+			"t1",
+			{ action: "acquire", class: "suite", budgetSeconds: 2 },
+			undefined,
+			undefined,
+			snapshotWith([], { queued: 2, pendingJobIds: ["job-7"] }),
+		);
+		const t = text(out);
+		expect(t.startsWith("GATE_SLOT_WAIT")).toBe(false);
+		// One finished result per pending job id plus the queued count.
+		expect(t).toContain("3 finished but undelivered");
+		expect(urls).toEqual([
+			"http://ottr:8080/api/gate-slot/acquire",
+			"http://ottr:8080/api/gate-slot/acquire",
+		]);
+	});
+
+	test("a session with a snapshot and no open jobs parks as today", async () => {
+		setEnv(slotEnv);
+		const progress = captureProgress();
+		try {
+			const urls: string[] = [];
+			globalThis.fetch = (async (url: string | URL) => {
+				urls.push(String(url));
+				return new Response(JSON.stringify({ status: "queued", position: 3 }), {
+					status: 200,
+				});
+			}) as unknown as typeof fetch;
+			const out = await fakePi().gate_slot!.execute(
+				"t1",
+				{ action: "acquire", class: "mutation", budgetSeconds: 2 },
+				undefined,
+				undefined,
+				snapshotWith([]),
+			);
+			// The exact marker text; the classifier keys on its start.
+			expect(text(out).startsWith("GATE_SLOT_WAIT position=3")).toBe(true);
+			expect(urls).toEqual([
+				"http://ottr:8080/api/gate-slot/acquire",
+				"http://ottr:8080/api/gate-slot/acquire",
+				"http://ottr:8080/api/gate-slot/queue",
+			]);
+			expect(progress.lines).toEqual(["gate slot queued, position 3\n"]);
+		} finally {
+			progress.restore();
+		}
+	});
+
+	test("openJobParkRefusal edge cases", () => {
+		// No snapshot (older omp, no job manager): never blocks the park.
+		expect(openJobParkRefusal(null)).toBeNull();
+		expect(openJobParkRefusal(undefined)).toBeNull();
+		// An empty snapshot parks as before.
+		expect(
+			openJobParkRefusal({
+				running: [],
+				delivery: { queued: 0, pendingJobIds: [] },
+			}),
+		).toBeNull();
+		// Labels are preferred over ids; jobs past three collapse into one line.
+		const many = [
+			{ id: "a", label: "review" },
+			{ id: "b", label: "lint" },
+			{ id: "c" },
+			{ id: "d", label: "watch" },
+		];
+		const refusal = openJobParkRefusal({ running: many });
+		expect(refusal).toContain("4 running");
+		expect(refusal).toContain("review; lint; c; +1 more");
+		expect(refusal?.startsWith("GATE_SLOT_WAIT")).toBe(false);
+	});
 
 	test("a drainable queue keeps polling and takes the slot when the holder releases", async () => {
 		setEnv(slotEnv);

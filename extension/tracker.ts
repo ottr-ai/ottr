@@ -996,6 +996,57 @@ interface GateSlotQueueRow {
 	claimedAt: number | null;
 }
 
+// The park guard's view of omp's async-job snapshot (ExtensionContext's
+// getAsyncJobSnapshot answer); omp's real types are not installed, so the
+// shape stays structural.
+interface GateSlotJobSnapshot {
+	running?: Array<{ id?: string; label?: string }>;
+	delivery?: { queued?: number; pendingJobIds?: string[] };
+}
+interface GateSlotCtx {
+	getAsyncJobSnapshot?: () => GateSlotJobSnapshot | null;
+}
+
+// The acquire park's open-job guard (OTTR-1669): a queued park tells the turn
+// to end at once, and a one-shot run's exit kills its own background jobs and
+// subagents and loses their results. A running job, or a finished job whose
+// result is still undelivered, makes the park refuse instead: the hold stamp
+// and the marker stay unsent, the turn keeps running, and the agent waits for
+// the jobs in the foreground before it acquires again. Null parks as before —
+// a session without a snapshot cannot prove open jobs, and the board's
+// backgroundWaitRule stays the backstop for a turn that ends with open jobs
+// anyway.
+export function openJobParkRefusal(
+	snapshot: GateSlotJobSnapshot | null | undefined,
+): string | null {
+	const running = snapshot?.running ?? [];
+	const delivery = snapshot?.delivery;
+	const undelivered =
+		(typeof delivery?.queued === "number" ? delivery.queued : 0) +
+		(delivery?.pendingJobIds?.length ?? 0);
+	if (running.length === 0 && undelivered === 0) return null;
+	const counts = [
+		running.length > 0 ? `${running.length} running` : null,
+		undelivered > 0 ? `${undelivered} finished but undelivered` : null,
+	].filter((part): part is string => part !== null);
+	const names = running
+		.map((job) =>
+			typeof job?.label === "string" && job.label.trim() !== ""
+				? job.label.trim()
+				: typeof job?.id === "string" && job.id.trim() !== ""
+					? job.id
+					: "unnamed job",
+		)
+		.slice(0, 3);
+	if (running.length > names.length)
+		names.push(`+${running.length - names.length} more`);
+	const open =
+		names.length > 0
+			? `${counts.join(", ")}: ${names.join("; ")}`
+			: counts.join(", ");
+	return `Error: the host gate slot queue is busy, and this session still has open background jobs (${open}). A queued park ends this turn now, and a one-shot run exits. Its background jobs die with the run, and their results are lost. Wait for the jobs in the foreground (call the wait tool), then run gate_slot acquire again.`;
+}
+
 // One gate-slot request against the board. The routes wall on the run token
 // only (x-run-token, like sandbox_run and sync_gate): the server resolves the
 // project, card and turn from that token grant, never from client-named
@@ -1049,6 +1100,26 @@ async function gateSlotFetch(
 	return { ok: true, body: parsed };
 }
 
+// The park answer (OTTR-1449, OTTR-1570): stamps the board-queue hold unless
+// the open-job guard refuses, and returns the marker line the runner's
+// classifier keys on.
+async function gateSlotParkText(
+	env: BoardEnv,
+	gateClass: "suite" | "mutation",
+	position: number | null,
+	ctx?: GateSlotCtx,
+): Promise<string> {
+	// OTTR-1669: the guard runs before the hold stamp and the marker, so a turn
+	// with open background jobs is never told to end.
+	const refusal = openJobParkRefusal(ctx?.getAsyncJobSnapshot?.() ?? null);
+	if (refusal !== null) return refusal;
+	const stamp = await gateSlotFetch(env, "POST", "/api/gate-slot/queue", {
+		class: gateClass,
+	});
+	if (!stamp.ok) return stamp.text;
+	return `GATE_SLOT_WAIT position=${position ?? "?"} — this card is queued for the host gate slot. End the turn now: report needs_you — pass status "needs_you", a one-line summary, and details that start with this marker line, with no question; the board restarts the card when the slot frees.`;
+}
+
 // The acquire loop (docs/specs/full-suite-slot.md): the first request is a
 // zero-wait probe (OTTR-1499), so the board's drain estimate arrives before any
 // long poll; every later request long-polls at most stepMs server-side (the
@@ -1065,6 +1136,7 @@ async function gateSlotAcquire(
 	gateClass: "suite" | "mutation",
 	budgetMs: number,
 	stepMs: number,
+	ctx?: GateSlotCtx,
 ): Promise<string> {
 	let waitedMs = 0;
 	let waitMs = 0;
@@ -1092,11 +1164,7 @@ async function gateSlotAcquire(
 		const undrainable =
 			typeof drainMs === "number" && drainMs > budgetMs - waitedMs;
 		if (waitedMs >= budgetMs || undrainable) {
-			const stamp = await gateSlotFetch(env, "POST", "/api/gate-slot/queue", {
-				class: gateClass,
-			});
-			if (!stamp.ok) return stamp.text;
-			return `GATE_SLOT_WAIT position=${position ?? "?"} — this card is queued for the host gate slot. End the turn now: report needs_you — pass status "needs_you", a one-line summary, and details that start with this marker line, with no question; the board restarts the card when the slot frees.`;
+			return gateSlotParkText(env, gateClass, position, ctx);
 		}
 		// One progress line per loop on the run's stdout stream: the runner logs
 		// any non-event line verbatim (src/runner.ts handleEventLine), so a
@@ -1777,7 +1845,8 @@ export default function (pi: Pi) {
 			"Take, release, or inspect the board's per-host gate slot for heavy gates. " +
 			"Run action acquire with class 'suite' before a full bun test suite run, or class 'mutation' before any bun run test:mutation* run, and action release after the turn's last heavy gate. " +
 			"While the slot is busy, acquire waits in bounded steps and reports its queue position. " +
-			'If it returns a GATE_SLOT_WAIT marker, the board has queued this card: end the turn and report needs_you with status "needs_you", a one-line summary, and details that start with that marker line, without a question — the card restarts automatically when the slot frees.',
+			'If it returns a GATE_SLOT_WAIT marker, the board has queued this card: end the turn and report needs_you with status "needs_you", a one-line summary, and details that start with that marker line, without a question — the card restarts automatically when the slot frees. ' +
+			"When it refuses instead because the session still runs a background job or subagent (or holds a finished job's result undelivered), do not end the turn: wait for the jobs in the foreground (call the wait tool), then acquire again — a queued park would kill them.",
 		parameters: z.object({
 			action: z
 				.enum(["acquire", "release", "status"])
@@ -1805,7 +1874,13 @@ export default function (pi: Pi) {
 		}),
 		loadMode: "essential",
 		approval: "read",
-		async execute(_toolCallId: string, params: GateSlotParams) {
+		async execute(
+			_toolCallId: string,
+			params: GateSlotParams,
+			_signal: unknown,
+			_onUpdate: unknown,
+			ctx?: GateSlotCtx,
+		) {
 			const env = requireRunTokenEnv("gate_slot");
 			if ("error" in env) return textResult(env.error);
 			const action = params.action;
@@ -1818,7 +1893,13 @@ export default function (pi: Pi) {
 			const args = gateSlotAcquireArgs(params);
 			if (!args.ok) return textResult(args.text);
 			return textResult(
-				await gateSlotAcquire(env, args.gateClass, args.budgetMs, args.stepMs),
+				await gateSlotAcquire(
+					env,
+					args.gateClass,
+					args.budgetMs,
+					args.stepMs,
+					ctx,
+				),
 			);
 		},
 	});

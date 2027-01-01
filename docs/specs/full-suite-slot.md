@@ -108,6 +108,27 @@ gate_slot { action: "status" }
   `GATE_SLOT_WAIT` marker at once, so a deep queue parks in seconds, not
   after a 240 s step. When the estimate fits, the tool keeps the poll until
   it gets the slot or the budget ends.
+- Open-job park refusal (OTTR-1669): the park tells the turn to end at once,
+  and a one-shot run's exit kills its own background jobs and subagents and
+  loses their results. So at the park decision (the budget is spent, or the
+  queue is undrainable), the tool reads the session's async-job snapshot
+  (`ctx.getAsyncJobSnapshot` on omp's extension context) before it stamps the
+  hold. When the session still runs a job, or a finished job's result is
+  undelivered (`delivery.queued` or `delivery.pendingJobIds`), the tool refuses:
+  it returns an error text that names the open jobs, stamps nothing, and
+  returns no marker. The turn never ends; the agent waits for the jobs in the
+  foreground (the `wait` tool) and runs `acquire` again. A session without a
+  snapshot (older omp, no job manager) or with an empty snapshot parks as
+  before, and the board's `backgroundWaitRule` stays the backstop for a turn
+  that ends with open jobs anyway.
+
+  Options recorded: (1) this refusal, chosen — the extension can see the
+  session's jobs, so one guard closes the class with no board change.
+  (2) Keep the finished review result for the restarted turn — rejected: the
+  result lives in the one-shot run's memory and dies with the run, so the board
+  could only re-run the review after every park; the cost repeats and the
+  park/restart loop still repeats with it.
+>>>>>>> a65ae301 (fix: refuse the gate-slot park while the session runs background jobs)
 - Each loop returns one progress line, so a waiting turn never looks idle to
   the supervisor's stale pass (30-minute idle threshold; 240-second requests
   stay far below it). A normal turn has no wall-clock kill; the loop's own
