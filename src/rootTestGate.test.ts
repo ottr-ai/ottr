@@ -232,7 +232,11 @@ describe("root test gate dispatch", () => {
 		if (res.ok) throw new Error("two faults passed the gate");
 		expect(ended).toBe(started - 1);
 		expect(res.testsRed).toBeUndefined();
-		expect(res.reason).toBe("cut; the target tar held 1 refused name(s): a");
+		// The jobs reach the runner in any order, so the reasons have no fixed order.
+		expect(res.reason.split("; ").sort()).toEqual([
+			"cut",
+			"the target tar held 1 refused name(s): a",
+		]);
 		expect(res.output).toBe("(fail) x");
 	});
 
