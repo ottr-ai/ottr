@@ -33,9 +33,10 @@ at the top of its drawer. The card itself opens the drawer in the column view.
   unchanged.
 - A sixth optional field, `decision`, comes from `docs/specs/retro-auto-start.md`. The
   panel shows it first, as "Decision".
-- The runner captures the five fields from the first valid call: required non-empty
-  whatChanges/why/gain/check; risk defaults to "none found"; each field capped at
-  400 characters (truncated with "…"). A missing required field stores no summary.
+- The runner captures the five fields from the recorded proposal's call (the retro's
+  last valid call, OTTR-1713): required non-empty whatChanges/why/gain/check; risk
+  defaults to "none found"; each field capped at 400 characters (truncated with "…").
+  A missing required field stores no summary.
 - Storage: tasks.proposal_summary TEXT (JSON), additive ALTER TABLE migration in
   ProjectStore.open; Task.proposalSummary: ProposalSummary | null; invalid or
   wrong-shaped JSON reads as null.

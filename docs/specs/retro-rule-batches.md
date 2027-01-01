@@ -49,7 +49,7 @@ In one transaction on the data-repo store:
    - The prompt is the batch header plus the first entry block.
    - `state: "needs_you"`, `needsReason: proposedReason(<retro parent or retro>)`, as for a held proposal.
    - `followUpOf`: the first retro, `followUpOfProject` as for a single proposal, `promptAuthor: "board"`.
-   - `model`: the first proposal's model.
+   - `model`: the recorded proposal's model (the retro's last valid call).
    - `proposalSummary: null`. A batch has no single summary. Each entry keeps its proposal prompt, its decision and its handoff file. The five summary fields of an entry are not kept. The decision panel shows the first paragraph of the prompt.
    - The cap of 3 open proposals applies only here. When the cap is full, the proposal is dropped with today's log line.
 

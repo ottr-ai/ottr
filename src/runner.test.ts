@@ -3114,7 +3114,7 @@ describe("applyEvent", () => {
 			}),
 			proposeEnd("p2"),
 		);
-		// The first succeeded call stays the proposal; its summary stays null.
+		// The last succeeded call is the proposal; a blank why stores no summary.
 		expect(s.proposed?.summary).toBeNull();
 	});
 
@@ -3186,9 +3186,10 @@ describe("applyEvent", () => {
 			{ prompt: "First", model: null, rank: 1, security: "critical" },
 			{ prompt: "Second", model: null, rank: 2, security: null },
 		]);
-		// Retro semantics keep the first valid call as the proposal.
+		// Retro semantics keep the last valid call as the proposal (OTTR-1713);
+		// a review run's value stays unread — the settle files `recorded`.
 		expect(s.proposed).toEqual({
-			prompt: "First",
+			prompt: "Second",
 			model: null,
 			summary: null,
 			project: null,
