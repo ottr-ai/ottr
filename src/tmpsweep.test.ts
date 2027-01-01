@@ -82,6 +82,48 @@ describe("sweepTmpDirs", () => {
 		expect(existsSync(join(root, "fresh-dir"))).toBe(true);
 	});
 
+	test("a 7 h entry without a guard goes, a 5 h entry stays (OTTR-1710)", () => {
+		const gone = join(root, "aged-7h");
+		mkdirSync(gone);
+		writeFileSync(join(gone, "leftover"), "x");
+		const t7 = (Date.now() - 7 * 60 * 60 * 1000) / 1000;
+		utimesSync(gone, t7, t7);
+		utimesSync(join(gone, "leftover"), t7, t7);
+		const kept = join(root, "aged-5h");
+		mkdirSync(kept);
+		writeFileSync(join(kept, "leftover"), "x");
+		const t5 = (Date.now() - 5 * 60 * 60 * 1000) / 1000;
+		utimesSync(kept, t5, t5);
+		utimesSync(join(kept, "leftover"), t5, t5);
+		const removed = sweepTmpDirs(root, { procRoot }).map((e) => e.name);
+		expect(removed).toContain("aged-7h");
+		expect(existsSync(gone)).toBe(false);
+		expect(removed).not.toContain("aged-5h");
+		expect(existsSync(kept)).toBe(true);
+	});
+
+	test("a 7 h run scratch with a 2 h marker stays: the tick refreshes markers hourly", () => {
+		// The second AGE_MS use: the marker freshness window. Each pass
+		// refreshes a live run's marker first (src/worker.ts), so a live
+		// marker never reads older than about one hour — inside the 6 h
+		// window — and the 7 h quiet scratch under the 2 h marker stays.
+		const scratch = join(root, "run-aged7h-marker2h");
+		mkdirSync(scratch);
+		writeFileSync(join(scratch, "used"), "x");
+		const t7 = (Date.now() - 7 * 60 * 60 * 1000) / 1000;
+		utimesSync(scratch, t7, t7);
+		utimesSync(join(scratch, "used"), t7, t7);
+		const marker = runMarkerPath(scratch);
+		writeFileSync(marker, `${basename(scratch)}\n`);
+		const t2 = (Date.now() - 2 * 60 * 60 * 1000) / 1000;
+		utimesSync(marker, t2, t2);
+		const removed = sweepTmpDirs(root, { procRoot }).map((e) => e.name);
+		expect(removed).not.toContain("run-aged7h-marker2h");
+		expect(removed).not.toContain("run-aged7h-marker2h.live");
+		expect(existsSync(scratch)).toBe(true);
+		expect(existsSync(marker)).toBe(true);
+	});
+
 	test("newest-mtime rule: inner mtime decides, not the entry's own", () => {
 		// Old dir holding a fresh inner file: kept.
 		make("old-outer-fresh-inner", "fresh.txt", 0);

@@ -163,7 +163,8 @@ the default. `0` turns that one limit off.
   that names the cause. Without run cgroups there is no proof, so the
   worker never removes the scratch at run end: the result's workerNotes get
   one line that names the scratch and the reason. The pre-existing aged
-  sweep (`sweepTmpDirs`, the 24 h rule of OTTR-754) stays the second line
+  sweep (`sweepTmpDirs`, the 6 h rule of OTTR-754, OTTR-1710) stays the second
+  line
   for scratches that a run without cgroups leaves. The `/tmp` repair
   (below) removes a recorded scratch once its cgroup is empty.
 - **Process cap hit**: at run end, a `pids.events` `max` count above zero adds
@@ -446,8 +447,8 @@ the field (an older server) prints `unknown (the board sends no hostFaults)`.
   by itself. The result's workerNotes and the `limits-off` finding make this
   visible; the scratch cap stop still ends the run's own process at once.
 - Without run cgroups, every run's scratch stays until the aged sweep takes
-  it (the 24 h age rule of OTTR-754) or the operator removes it. A host
-  without writable cgroups therefore holds up to a day of scratch, and the
+  it (the 6 h age rule of OTTR-754, OTTR-1710) or the operator removes it. A
+  host without writable cgroups therefore holds up to 6 h of scratch, and the
   `limits-off` finding asks the operator to turn run cgroups on.
 - The run cgroup proves that no process of the run lives. It cannot prove
   anything about a process outside the run that found the scratch path (by
@@ -459,6 +460,6 @@ the field (an older server) prints `unknown (the board sends no hostFaults)`.
 - The `/tmp` repair frees only scratch that the daemon recorded. A `/tmp`
   filled by other files (or by a previous daemon's runs before a restart)
   stays full: the finding stays and asks the operator. The pre-existing
-  hourly sweep (24 h age rule, OTTR-754) still runs.
+  hourly sweep (6 h age rule, OTTR-754, OTTR-1710) still runs.
 - `cpu.max` throttles a `check` burst above the cap. The measured burst lasts
   seconds, so the cost is small.

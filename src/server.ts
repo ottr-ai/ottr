@@ -1790,12 +1790,13 @@ every(() => app.dependabotTick(), 3_600_000);
 runWork(() => app.tokenReminderTick());
 every(() => app.tokenReminderTick(), 86_400_000);
 
-// OTTR-1211: /tmp age sweep. The server's /tmp has no cap, so the workers' 24h rule
-// (src/tmpsweep.ts) bounds it here too, at boot and hourly: a top-level entry goes
-// when its newest inner mtime is a day old, no live process holds it (cwd, open fd,
-// argv, exe), and no live local run started at or before that mtime — a run's own
-// scratch (its per-run TMPDIR) survives a turn that outlasts a day. Worker-dispatched
-// and microVM runs hold no scratch on this host: their handles are excluded.
+// OTTR-1211: /tmp age sweep. The server's /tmp has no cap, so the workers' 6h rule
+// (src/tmpsweep.ts, OTTR-1710) bounds it here too, at boot and hourly: a top-level
+// entry goes when its newest inner mtime is 6 h old, no live process holds it (cwd,
+// open fd, argv, exe), and no live local run started at or before that mtime — a
+// run's own scratch (its per-run TMPDIR) survives a turn that outlasts 6 h.
+// Worker-dispatched and microVM runs hold no scratch on this host: their handles
+// are excluded.
 const sweepServerTmp = (): void => {
 	const starts = [...(loopRef?.running.values() ?? [])]
 		.filter(

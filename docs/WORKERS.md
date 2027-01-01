@@ -384,7 +384,8 @@ omp. Two parts do the work:
    old worker while the new server boots.
 
    OTTR-754: the worker sweep deletes every top-level `/tmp` entry whose newest
-   file time is older than 24 h, but keeps an entry that a live process holds
+   file time is older than 6 h (OTTR-1710), but keeps an entry that a live
+   process holds
    open and an entry whose newest write happened after a live turn started. Each
    worker self-reports its `/tmp` space on `GET /signins` (`tmp`); a runner below
    the free-space limit (1 GiB or 5%) gets no new turn, and the bell shows one
@@ -398,7 +399,7 @@ omp. Two parts do the work:
    `npm_config_cache`), and `<turnHomesRoot>/<project>/tmp` holding the run's
    own `TMPDIR` dir. All cards of one project share one cache, two projects
    never share one, and the scratch dies with the run — a normal end and a
-   cancel alike — instead of aging out in `/tmp` a day later. The run id names
+   cancel alike — instead of aging out in `/tmp` 6 h later. The run id names
    the scratch dir as one safe path segment. A worker-less server does the
    same for its local runs under `~/.cache/ottr-turns`. Cache setup is best
    effort: a failed prep keeps the default env.
@@ -410,7 +411,7 @@ omp. Two parts do the work:
    than 5 GiB. An entry a live process holds (cwd, open fd, argv, exe) is
    never removed, and each run logs the root and the freed size. The worker's
    daily tick also sweeps each project's per-card tmp dirs with the live-run
-   guard, so a scratch orphaned by a dead worker still goes. The hourly 24h
+   guard, so a scratch orphaned by a dead worker still goes. The hourly 6h
    `/tmp` sweep stays as the safety net for scratch a run wrote outside its
    dirs.
 
@@ -421,8 +422,8 @@ omp. Two parts do the work:
    it), refreshes its own live runs' markers at every sweep pass, and removes
    the marker with the scratch at close. A sweep skips a `run-*` scratch
    whose marker is fresh, so worker B never deletes worker A's live scratch;
-   a marker whose owner died stops refreshing, expires after 24 h like any
-   entry, and its scratch follows within a day.
+   a marker whose owner died stops refreshing, expires after 6 h like any
+   entry, and its scratch follows within 12 h.
 
    When the board is too old for the runner API (`GET /api/drain` answers
    nothing), the script keeps the old whole-board rule, with the old hold-first

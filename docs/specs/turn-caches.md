@@ -3,7 +3,7 @@
 A turn's caches and scratch must never be global and never live in the capped
 `/tmp` forever. The image's `BUN_INSTALL=/usr/local/bun` makes the default bun
 cache root-owned and unwritable for turn uids, so agents copied 520 to 640 MB
-bun caches into per-card `/tmp/bun-cache-<id>` dirs. The 24h aged `/tmp` sweep
+bun caches into per-card `/tmp/bun-cache-<id>` dirs. The 6h aged `/tmp` sweep
 (OTTR-754) stays as the safety net only.
 
 ## Layout
@@ -49,7 +49,7 @@ The keep-guards of the sweeps (live-run starts, `/proc` holds) are
 per-container. On the compose deployment several workers share the
 `turn-homes` volume and each runs the daily tick over every project's
 `tmp/`, so one worker can delete another worker's live run scratch whose
-temp files stayed quiet for 24h. The daemon therefore writes one liveness
+temp files stayed quiet for 6h. The daemon therefore writes one liveness
 marker per run beside the scratch:
 
 - Path: `<scratch>.live` (for example
@@ -66,19 +66,19 @@ marker per run beside the scratch:
 
 Sweep rule (`sweepTmpDirs`, so every sweep pass on every root obeys it): a
 top-level entry named `run-*` whose sibling `<entry>.live` marker exists and
-whose marker mtime is younger than the 24h age is never removed. Markers are
-ordinary entries otherwise: a stale marker (older than 24h — its owner died
+whose marker mtime is younger than the 6h age is never removed. Markers are
+ordinary entries otherwise: a stale marker (older than 6h — its owner died
 or stopped refreshing) is removed by the uniform age rule, and with the
 marker gone its scratch loses the guard and goes at the same pass when its
-own quiet age has also passed 24h.
+own quiet age has also passed 6h.
 
 Each daemon refreshes (`utimes`) the markers of its own live runs — active
 and detached, exposed next to `runStarts()` as `runScratches()` — at the
 start of every sweep tick, hourly on the worker and at boot. A live run's
-marker is therefore never more than roughly one hour old, and the 24h
+marker is therefore never more than roughly one hour old, and the 6h
 freshness window has ample slack against timer lag. A crashed worker's
-markers stop refreshing and expire within 24h, so its leftover scratches are
-swept at a later tick (bounded leak of at most about 48h after the last temp
+markers stop refreshing and expire within 6h, so its leftover scratches are
+swept at a later tick (bounded leak of at most about 12h after the last temp
 write); the refresh is per run and best effort.
 
 No OTTR-1179-style decision lock guards the marker: every daemon touches

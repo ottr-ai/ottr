@@ -15,8 +15,11 @@ import { basename, join } from "node:path";
 import { type Dir, openBelow, withDir } from "./confine.ts";
 import { removeTree } from "./projectTree.ts";
 
-/** OTTR-754: 24 h. A top-level entry older than this goes, live holds aside. */
-const AGE_MS = 24 * 60 * 60 * 1000;
+/** OTTR-754: 6 h (OTTR-1710). A top-level entry older than this goes, live
+ * holds aside. The same window is the liveness marker's freshness window: the
+ * hourly tick refreshes a live run's marker first (src/worker.ts), so a live
+ * marker never reads older than about one hour. */
+const AGE_MS = 6 * 60 * 60 * 1000;
 
 /** OTTR-1295: the scratch liveness marker rides beside its scratch, one `.live`
  * suffix on the scratch's basename. The daemon owns the marker; the sweep only
@@ -73,7 +76,7 @@ function freshRunMarker(entryPath: string, now: number): boolean {
  * of the very scratch the same run created a moment before — a quiet scratch
  * would then fail `start <= newest` and the daily tick would delete a live
  * run's TMPDIR. 5 s of slack only widens the keep side of the guard and stays
- * negligible against the 24 h TTL. */
+ * negligible against the 6 h TTL. */
 export const SWEEP_CLOCK_SKEW_MS = 5_000;
 
 export interface SweptTmpEntry {
