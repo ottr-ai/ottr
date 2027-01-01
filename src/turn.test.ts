@@ -35469,6 +35469,38 @@ describe("detached re-bind after the restart", () => {
 		expect((await store.getTask(task.id))!.state).toBe("running");
 	});
 
+	test("a run taken over after a restart holds its place until it ends", async () => {
+		let running = true;
+		const { store, record, loop } = await setup({
+			maxTotalRuns: () => 1,
+			workerTarget: { urls: ["http://worker-a:8787"], token: "tok" },
+			targetSha: async () => "abc123def",
+			isClean: async () => true,
+			detachedRuns: async () => [
+				{ id: "run-1", cwd: WT, pid: null, running, startedAt: 1 },
+			],
+		});
+		await seededWorkerRow(store);
+		await store.createTask("wait for a place");
+
+		await loop.recoverRestarted();
+		await loop.schedule();
+		await flushPromises();
+		expect(loop.slotsUsed()).toBe(1);
+		expect(loop.runnerTurns()).toEqual({
+			local: 0,
+			workers: { "worker-a": 1 },
+			preparing: 0,
+		});
+		expect(record.runs).toHaveLength(0);
+
+		running = false;
+		await eventually(async () => {
+			await loop.schedule();
+			return record.runs.length > 0;
+		});
+	});
+
 	test("a finished detached run settles at recovery through the resume route", async () => {
 		const { store, loop } = await rebindSetup(() => [
 			{

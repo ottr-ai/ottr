@@ -3042,9 +3042,9 @@ export function createTurnLoop(
 	/** The scheduler's own live slot count: the distinct run keys holding a slot. A live run
 	 *  sits in both `running` and `preparing`, so a sum would double-count; this is the exact
 	 *  number the claim gate compares against maxTotal, and the state frame ships it as
-	 *  slotsUsed (OTTR-1143). */
+	 *  slotsUsed (OTTR-1143). A worker run taken over after a restart sits only in `detached`. */
 	const slotsUsed = (): number =>
-		new Set([...running.keys(), ...preparing]).size;
+		new Set([...running.keys(), ...preparing, ...detached.keys()]).size;
 	/** Keys a stop-turn request marked, with the park reason: runTurn consumes the mark at
 	 * settle, so a kill from stopTurn settles the card as stopped instead of leaving it to
 	 * cancelTask. */
@@ -18225,7 +18225,8 @@ Do not push: the server pushes with its stored credentials.`;
 	}
 
 	/** OTTR-454: live runs per runner for GET /api/drain. A worker turn's entry carries the
-	 * dispatched worker's url; a local run (merge, retro, board check, local spawn) has none. */
+	 * dispatched worker's url, a run taken over after a restart too; a local run (merge,
+	 * retro, board check, local spawn) has none. */
 	function runnerTurns(): {
 		local: number;
 		workers: Record<string, number>;
@@ -18233,7 +18234,7 @@ Do not push: the server pushes with its stored credentials.`;
 	} {
 		const workers: Record<string, number> = {};
 		let local = 0;
-		for (const entry of running.values()) {
+		for (const entry of [...running.values(), ...detached.values()]) {
 			if (entry.url === undefined) local++;
 			else {
 				const host = new URL(entry.url).hostname;
