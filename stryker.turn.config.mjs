@@ -13,12 +13,17 @@ const base = makeBaseConfig(24);
 /** @type {import("@stryker-mutator/api/core").PartialStrykerOptions} */
 export default {
   ...base,
-  // The runner runs exactly src/turn.test.ts, and perTest coverage selects only the covering
-  // tests per mutant, bailing at the first failure: a surviving mutant still runs all its
-  // covering tests, a killed one stops at the first. base.bun's 2 GB maxChildRss keeps a
-  // runaway from OOMing the host; the runner's own temp dirs are removed when the run ends.
-  bun: { ...base.bun, timeout: 300_000, testFiles: ["src/turn.test.ts"] },
-  mutate: ["src/turn.ts"],
+  // The runner runs exactly src/turn.test.ts and src/workCheck.test.ts, and perTest coverage
+  // selects only the covering tests per mutant, bailing at the first failure: a surviving
+  // mutant still runs all its covering tests, a killed one stops at the first. base.bun's
+  // 2 GB maxChildRss keeps a runaway from OOMing the host; the runner's own temp dirs are
+  // removed when the run ends.
+  bun: {
+    ...base.bun,
+    timeout: 300_000,
+    testFiles: ["src/turn.test.ts", "src/workCheck.test.ts"],
+  },
+  mutate: ["src/turn.ts", "src/workCheck.ts"],
   // Own cache file: all fourteen configs share the base module (scripts/stryker-base.mjs).
   ...incrementalCache("turn", import.meta.url),
   // Budget per run = timeoutMS + timeoutFactor x dry-run net time: the store-heavy suite inflates

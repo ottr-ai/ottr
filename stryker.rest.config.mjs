@@ -21,6 +21,7 @@ export default {
     // Mutated by the module configs, not by an area.
     "!src/release.ts",
     "!src/turn.ts",
+    "!src/workCheck.ts",
     "!src/worktree.ts",
     // No unit seam or prose, excluded in the base config.
     "!src/app.ts",
