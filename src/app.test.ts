@@ -192,6 +192,7 @@ import { ProjectStore } from "./store.ts";
 import { prFeedbackReason } from "./supervisor.ts";
 import { sweepSeenOps } from "./sweepSeen.ts";
 import fc from "./test/properties.ts";
+import { holdsSmallFindingsOf } from "./test/smallFindings.ts";
 import {
 	installSshKeygenStub,
 	removeSshKeygenStub,
@@ -18482,8 +18483,8 @@ describe("the Split sequence on a release review (OTTR-1440)", () => {
 			// The release card's turn reports integrated (its merge settles done and
 			// parks on the findings hold); the split children's work turns report
 			// answered with the head already integrated, so each lands done in one
-			// turn. The fixed session name tells the two apart; the children's runs
-			// wait on the test's gate (a followUpOf parent means a split child).
+			// turn. The fixed session name tells the two apart; every run but the
+			// release review's waits on the test's gate.
 			startRun: async (o: {
 				sessionName?: string | null;
 				board?: { taskId: string } | null;
@@ -18511,17 +18512,12 @@ describe("the Split sequence on a release review (OTTR-1440)", () => {
 					killed: false,
 					stderrTail: "",
 				});
-				const isChild =
-					o.board !== null &&
-					o.board !== undefined &&
-					(await store.getTask(o.board.taskId))?.followUpOf !== null;
-				const status =
-					o.sessionName === "Release review" ? "integrated" : "answered";
 				return {
 					pid: 4242,
-					done: isChild
-						? childrenHold.promise.then(() => run(status))
-						: Promise.resolve(run(status)),
+					done:
+						o.sessionName === "Release review"
+							? Promise.resolve(run("integrated"))
+							: childrenHold.promise.then(() => run("answered")),
 					kill: async () => {},
 				};
 			},
@@ -18658,8 +18654,8 @@ describe("the Split sequence on a release review (OTTR-1440)", () => {
 			],
 		});
 		await fileSmallFindingsFollowUp(store, parent.id, "merged-tip");
-		const filed = (await store.listTasks()).filter(
-			(t) => t.followUpOf === parent.id,
+		const filed = (await store.listTasks()).filter((t) =>
+			holdsSmallFindingsOf(t, parent.id),
 		);
 		expect(filed).toHaveLength(1);
 		const card = filed[0]!;
