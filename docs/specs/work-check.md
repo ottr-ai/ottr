@@ -198,7 +198,9 @@ rule: every blocker stops the merge.
   still sees the earlier directions. Both check paths build the same list: the normal
   route and the requeued rerun of a provider-failed check. The rerun cuts at the last
   run whose outcome is not `error` (OTTR-1718): a provider-failed attempt appends its
-  own error run, and the rerun keeps the replies that the attempt saw. The normal
+  own error run, and the rerun keeps the replies that the attempt saw. After a
+  steer during a provider hold, the rerun can also hold an older message; it never
+  loses one. The normal
   route keeps its cut at the newest run. A plain click stores the
   board's own rethink text as direction; that is no human decision and stays out. A
   send-back text is supervisor-authored, so the since-the-last-check selection never
