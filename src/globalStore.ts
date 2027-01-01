@@ -126,7 +126,10 @@ export class GlobalStore {
 	 *  on PostgreSQL, which has no file to watch. */
 	readonly walPath: string | null;
 
-	private constructor(private db: StoreDatabase, walPath: string | null) {
+	private constructor(
+		private db: StoreDatabase,
+		walPath: string | null,
+	) {
 		this.walPath = walPath;
 		this.queue =
 			db instanceof PostgresDatabase
