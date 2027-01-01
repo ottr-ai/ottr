@@ -949,7 +949,10 @@ async function keepDaemonImages(d: Deps): Promise<number | null> {
 		d.log("the keep pass cannot list the containers: the prune skips this run");
 		return 1;
 	}
-	const used = new Set<string>();
+	// Finding 33: dedupe and tag by the full id, so two images that share a
+	// prefix each get their own tag. The container stays with its id, so a lost
+	// image can name it (finding 35's host case).
+	const used = new Map<string, string>();
 	for (const c of ps.out
 		.split("\n")
 		.map((s) => s.trim())
@@ -970,13 +973,20 @@ async function keepDaemonImages(d: Deps): Promise<number | null> {
 			);
 			return 1;
 		}
-		// Finding 33: dedupe and tag by the full id, so two images that share a
-		// prefix each get their own tag.
-		used.add(id);
+		used.set(id, c);
 	}
-	for (const id of used) {
+	for (const [id, container] of used) {
 		const t = await d.docker("image", "tag", `sha256:${id}`, `ottr-keep:${id}`);
 		if (t.code !== 0) {
+			// A container can run an image the daemon already lost: nothing can
+			// keep it any more, so name the container and go on — every other tag
+			// error still skips the prune.
+			if (/No such image/i.test(t.out)) {
+				d.log(
+					`the image of container ${container} is gone from the daemon: nothing can keep it, and the roll goes on`,
+				);
+				continue;
+			}
 			d.log(
 				`the keep tag for ${id.slice(0, 12)} failed: the prune skips this run`,
 			);
@@ -998,7 +1008,10 @@ async function keepDaemonImages(d: Deps): Promise<number | null> {
 		.split("\n")
 		.map((s) => s.trim())
 		.filter(Boolean)) {
-		const [id, tag] = line.split(/\s+/);
+		// --no-trunc prints the id with its sha256: prefix; strip it before the
+		// comparison with the used ids (the host's real line shape).
+		const [raw, tag] = line.split(/\s+/);
+		const id = raw === undefined ? undefined : raw.replace(/^sha256:/, "");
 		if (tag === undefined || id === undefined || used.has(id)) continue;
 		const rm = await d.docker("image", "rmi", tag);
 		if (rm.code !== 0)

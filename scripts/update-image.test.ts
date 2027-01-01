@@ -246,8 +246,12 @@ interface FakeOptions {
 	/** Runs after each poll wait: work that lands in the checkout mid-hold. */
 	onWait?: () => void;
 	/** The GET /api/drain body the ciRed gate's first read answers (scripts/
-	 *  update-image.ts ciRedGate). Unset = a body without the ciRed field. */
+	 *  update-image.ts ciRedGate). Unset = a body without the ciRed field. The
+	 *  literal "!fail" fails the read with exit 1. */
 	ciRedGet?: string;
+	/** Full image ids the daemon already lost: their keep tag fails with
+	 *  "No such image" and the roll goes on. */
+	lostImages?: string[];
 	/** The daemon's containers: container id -> the image id it runs (`docker ps
 	 *  -a` feeds the keep pass's inspects). Default: none. */
 	daemonContainers?: Record<string, string>;
@@ -817,10 +821,15 @@ function pollExec(
 	if (f.wt) return waitTurnsExec(o);
 	// The updater's first drain read is the ciRed gate (scripts/update-image.ts
 	// ciRedGate): it answers from its own knob and leaves the roll's gets sequence
-	// alone. Default: a board without the ciRed field.
+	// alone. Default: a board without the ciRed field. A scripted "!fail" and a
+	// fixture without a running server both answer nonzero, like the real compose
+	// exec (findings 40 and 41).
 	if (f.get && !n.ciRedDone) {
 		n.ciRedDone = true;
 		rec.ciRedReads.push(line);
+		if (o.ciRedGet === "!fail") return { code: 1, out: "HTTP 500\n" };
+		if (!(o.running ?? "server").includes("server"))
+			return { code: 1, out: "no such service\n" };
 		return { code: 0, out: `${o.ciRedGet ?? "{}"}\n` };
 	}
 	if (f.get) return getsExec(a, n);
@@ -1017,9 +1026,20 @@ function fakes(o: FakeOptions = {}): FakeRun {
 				line.includes(" ottr-keep:")
 			) {
 				calls.push(line);
-				rec.keepTags.push(line);
+				const id = line
+					.replace(/^image tag sha256:/, "")
+					.replace(/ ottr-keep:.*$/s, "");
+				// The host case: the daemon already lost the image; its keep tag
+				// fails with No such image and the roll goes on.
+				if (o.lostImages?.includes(id))
+					return {
+						code: 1,
+						out: `Error response from daemon: No such image: sha256:${id}`,
+					};
 				if (o.keepFail === "tag")
 					return { code: 1, out: "Error response from daemon: tag failed" };
+				// Only a successful tag counts as kept.
+				rec.keepTags.push(line);
 				return { code: 0, out: "" };
 			}
 			if (line.startsWith("images ottr-keep ")) {
@@ -2450,10 +2470,14 @@ describe("rolling restart", () => {
 		const { main, ci } = checkout();
 		bump(ci, "1.1.0");
 		// worker-a runs a turn at the check; the run skips it and rolls worker-b.
+		// The daemon lists the busy worker's container on its old image, and its
+		// keep tag is set before the prune.
+		const oldImage = "d".repeat(64);
 		const f = fakes({
 			newImage: true,
 			running: RUNNING3,
 			gets: [st(1, 0)],
+			daemonContainers: { "worker-a-c": oldImage },
 		});
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
 		// The busy runner is never held; the idle one is held only from its
@@ -2491,7 +2515,10 @@ describe("rolling restart", () => {
 			// The run still prunes, then the skipped runner's turn streams through
 			// the server, so the server step waits for a later run, and the run
 			// ends with the wait report; the clock starts after the 5 s canary poll.
-			...KEEP_PASS,
+			PS_DAEMON,
+			`inspect -f {{.Image}} worker-a-c`,
+			TAG_KEEP(oldImage),
+			LS_KEEP,
 			PRUNE,
 			CAT_WAIT,
 			WAIT_WRITE(Date.UTC(2026, 9, 16) + 5_000),
@@ -2501,6 +2528,7 @@ describe("rolling restart", () => {
 		]);
 		expect(f.calls).not.toContain(UP_SVC("worker-a"));
 		expect(f.calls).not.toContain(UP_SVC("server"));
+		expect(f.keepTags).toContain(TAG_KEEP(oldImage));
 		expect(f.logs.join("\n")).toContain(
 			"worker-a runs turns: the restart waits for an idle run",
 		);
@@ -8608,14 +8636,34 @@ describe("the CI gate and the daemon-wide keep tags", () => {
 		const { main } = checkout();
 		const f = fakes({
 			daemonContainers: { c1: A, c2: B },
-			keepListed: `${A} ottr-keep:${A}\n${C} ottr-keep:${C}`,
+			// --no-trunc prints the id with its sha256: prefix (the host's real line).
+			keepListed: `sha256:${A} ottr-keep:${A}\nsha256:${C} ottr-keep:${C}`,
 		});
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
 		// Both used images get their keep tag; the unused keep tag goes, so the
 		// next prune reclaims it.
 		expect(f.keepTags).toEqual([TAG_KEEP(A), TAG_KEEP(B)]);
 		expect(f.keepRmis).toEqual([RMI_KEEP(C)]);
+		// A used image's keep tag stays.
+		expect(f.keepRmis).not.toContain(RMI_KEEP(A));
+		expect(f.keepRmis).not.toContain(RMI_KEEP(B));
 		expect(f.calls).toContain(PRUNE);
+	}, 60_000);
+
+	test("a container whose image the daemon lost only logs, and the roll goes on", async () => {
+		const { main } = checkout();
+		const f = fakes({
+			daemonContainers: { c1: A, c2: B },
+			lostImages: [A],
+		});
+		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
+		// The lost image names its container and the prune still runs; the used
+		// image that still exists keeps its tag.
+		expect(f.keepTags).toEqual([TAG_KEEP(B)]);
+		expect(f.calls).toContain(PRUNE);
+		expect(f.logs.join("\n")).toContain(
+			"the image of container c1 is gone from the daemon: nothing can keep it, and the roll goes on",
+		);
 	}, 60_000);
 
 	test("two used images that share a 12-character prefix each get their tag", async () => {

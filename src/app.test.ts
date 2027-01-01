@@ -28284,6 +28284,8 @@ describe(
 					drainUntil: number | null;
 					drainCommits: string[] | null;
 					preparing: number;
+					// OTTR-1672: the updater's red-CI stop reads this field.
+					ciRed: string | null;
 					runners: {
 						id: string;
 						url: string | null;
@@ -28294,6 +28296,42 @@ describe(
 				expect(body.drainUntil).toBeNull();
 				expect(body.drainCommits).toBeNull();
 				expect(body.preparing).toBe(3);
+				// No ciRed dep is wired here, so the field answers null.
+				expect(body.ciRed).toBeNull();
+
+				// With the dep wired, the field carries the finding text (OTTR-1672).
+				const ciApp = await createTestApp({
+					gstore,
+					secretBox: testBox(gstore),
+					projects,
+					defaultDir: root,
+					cancel: async () => ({ removed: true }),
+					stopTurn: async () => ({ ok: true }),
+					finishKept: async () => ({ ok: true }),
+					claimedPids: () => new Set<number>(),
+					schedule: () => {},
+					serverVersion: "test",
+					port: 0,
+					publicHosts: [],
+					shared,
+					serverRef: { current: undefined },
+					runners: [{ id: "local", url: null }],
+					runnerTurns: () => ({ local: 0, workers: {}, preparing: 0 }),
+					ciRed: () => "ottr: the newest finished ci.yml run is red",
+				});
+				const ciServer = Bun.serve({ port: 0, ...ciApp.serveOptions });
+				ciApp.serverRef.current = ciServer;
+				try {
+					const ciRes = await fetch(new URL("/api/drain", ciServer.url), {
+						headers: { Host: "127.0.0.1:0", Origin: "http://127.0.0.1:0" },
+					});
+					const ciBody = (await ciRes.json()) as { ciRed: string | null };
+					expect(ciBody.ciRed).toBe(
+						"ottr: the newest finished ci.yml run is red",
+					);
+				} finally {
+					ciServer.stop(true);
+				}
 				expect(body.runners).toEqual([
 					{
 						id: "worker-a",
