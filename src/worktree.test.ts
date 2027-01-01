@@ -7712,10 +7712,13 @@ describe("server ref writes (OTTR-1553)", () => {
 				// matches the configured origin; through the alias it removed
 				// refs/heads/card (the red runs). The delete push runs in a throwaway
 				// gitdir, so the alias cannot redirect it: the remote branch goes, main
-				// and the local branch never move. The tracking cleanup refuses the
-				// chain best-effort; the delete's null contract stays the card-end fact.
+				// and the local branch never move. OTTR-1568: the tracking cleanup's
+				// refusal is the returned text — the callers log it, and the card-end
+				// fact (the remote branch is gone, main holds) already landed below.
 				const err = await deleteRemoteBranch(f.main, "card", f.bare);
-				expect(err).toBeNull();
+				expect(err).toBe(
+					`deleting refs/remotes/origin/card: refusing a planted entry (ENOTDIR) at "origin"`,
+				);
 				// The card-end fact landed: origin's branch is gone, the local branch
 				// and main are intact (a redirected cleanup would have deleted
 				// refs/heads/card through the alias — the red run's shape).
@@ -8790,11 +8793,16 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 					join(gitdir(f.main), "refs/remotes/origin/main.lock"),
 					"",
 				);
-				// kills: src/worktree.ts:2131-2137 [ConditionalExpression/StringLiteral] the EEXIST
-				// refusal names the ref and the leaf, and never rethrows EEXIST
+				// kills: src/worktree.ts:3251-3259 [ConditionalExpression/StringLiteral] the
+				// lock refusal names the ref and the leaf, never rethrows EEXIST, and comes
+				// only after the bounded retry window
+				const t0 = Date.now();
 				expect(writeServerRef(f.main, "refs/remotes/origin/main", tip)).toBe(
 					`cannot lock ref 'refs/remotes/origin/main': "main.lock" exists`,
 				);
+				// OTTR-1568: the refusal comes only after git's own lock retry window —
+				// a live concurrent holder gets those 100 ms before the write fails.
+				expect(Date.now() - t0).toBeGreaterThanOrEqual(80);
 				// The refusal is the error: the pre-existing lock is not the write's to remove.
 				expect(
 					existsSync(join(gitdir(f.main), "refs/remotes/origin/main.lock")),
@@ -8948,6 +8956,127 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 					`deleting refs/remotes/origin/main: refusing a planted entry (ENOTDIR) at "origin"`,
 				);
 				expect(fdsUnder(f.dir)).toEqual([]);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+		// OTTR-1568: gc's pack-refs --all --prune packs the tracking refs and prunes
+		// the loose leaves, so a guarded dev host can hold a tracking ref that lives
+		// only in packed-refs. A delete that unlinked only the loose leaf returned
+		// null and left the ref resolvable behind the stale packed value; that stale
+		// origin/<card> fed pushBranch's lease and a re-push failed with "stale info".
+		test("deleteServerRef ends a ref that pack-refs moved into packed-refs", () => {
+			const f = fixture();
+			try {
+				run(f.main, "pack-refs", "--all", "--prune");
+				expect(
+					existsSync(join(gitdir(f.main), "refs/remotes/origin/main")),
+				).toBe(false);
+				expect(sha(f.main, "refs/remotes/origin/main")).toBeString();
+				// kills: src/worktree.ts:3310 [CallExpression] the packed-refs half must
+				// run after the loose unlink; the mutant deletes loose only and the ref
+				// still resolves below
+				expect(deleteServerRef(f.main, "refs/remotes/origin/main")).toBeNull();
+				expect(() =>
+					run(
+						f.main,
+						"rev-parse",
+						"--verify",
+						"--quiet",
+						"refs/remotes/origin/main",
+					),
+				).toThrow();
+				expect(
+					readFileSync(join(gitdir(f.main), "packed-refs"), "utf8"),
+				).not.toContain("refs/remotes/origin/main");
+				expect(fdsUnder(f.dir)).toEqual([]);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("deleteServerRef drops only the packed entry, byte for byte, peel line intact", () => {
+			const f = fixture();
+			try {
+				// An annotated tag gives packed-refs a ^peeled line after its entry.
+				// The identity rides on the command: a GitHub runner's HOME holds none.
+				run(f.main, ...id, "tag", "-a", "t1", "-m", "t");
+				run(f.main, "pack-refs", "--all", "--prune");
+				// Re-create the loose tracking leaf alongside the packed entry: git's
+				// own delete removes both shapes, so must the hardened one. --prune
+				// also removes the now-empty origin dir, so it comes back first.
+				const tip = sha(f.main, "refs/remotes/origin/main");
+				mkdirSync(join(gitdir(f.main), "refs/remotes/origin"), {
+					recursive: true,
+				});
+				writeFileSync(
+					join(gitdir(f.main), "refs/remotes/origin/main"),
+					`${tip}\n`,
+				);
+				const before = readFileSync(
+					join(gitdir(f.main), "packed-refs"),
+					"utf8",
+				);
+				expect(deleteServerRef(f.main, "refs/remotes/origin/main")).toBeNull();
+				const after = readFileSync(join(gitdir(f.main), "packed-refs"), "utf8");
+				// Only the origin/main entry went: every other line, header included,
+				// survives byte for byte.
+				const expectAfter = before
+					.split("\n")
+					.filter((l) => !l.endsWith(" refs/remotes/origin/main"))
+					.join("\n");
+				expect(after).toBe(expectAfter);
+				// The tag entry and its ^peeled line stay.
+				expect(after).toContain(" refs/tags/t1\n^");
+				// The loose leaf went too.
+				expect(
+					existsSync(join(gitdir(f.main), "refs/remotes/origin/main")),
+				).toBe(false);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("deleteServerRef drops a packed annotated tag's ^peeled line with its entry", () => {
+			const f = fixture();
+			try {
+				// The identity rides on the command: a GitHub runner's HOME holds none.
+				run(f.main, ...id, "tag", "-a", "t1", "-m", "t");
+				run(f.main, "pack-refs", "--all", "--prune");
+				const before = readFileSync(
+					join(gitdir(f.main), "packed-refs"),
+					"utf8",
+				);
+				expect(before).toContain(" refs/tags/t1");
+				expect(before).toMatch(/^\^/m);
+				// kills: src/worktree.ts:3378-3382 [ConditionalExpression/StringLiteral] the
+				// ^peeled line belongs to the entry above it and goes with it; the mutant
+				// that keeps peel lines leaves a dangling ^ line behind the deleted entry
+				expect(deleteServerRef(f.main, "refs/tags/t1")).toBeNull();
+				const after = readFileSync(join(gitdir(f.main), "packed-refs"), "utf8");
+				expect(after).not.toContain("refs/tags/t1");
+				expect(after).not.toMatch(/^\^/m);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
+
+		test("deleteServerRef refuses while packed-refs.lock is held, after the lock window", () => {
+			const f = fixture();
+			try {
+				run(f.main, "pack-refs", "--all", "--prune");
+				writeFileSync(join(gitdir(f.main), "packed-refs.lock"), "");
+				const t0 = Date.now();
+				expect(deleteServerRef(f.main, "refs/remotes/origin/main")).toBe(
+					`deleting refs/remotes/origin/main: cannot lock packed-refs: "packed-refs.lock" exists`,
+				);
+				// kills: src/worktree.ts:3398-3399 [ConditionalExpression/StringLiteral] the
+				// held packed-refs.lock refuses the delete after the window and keeps the
+				// lock; the mutant that rethrows leaks into the outer catch instead
+				expect(Date.now() - t0).toBeGreaterThanOrEqual(80);
+				expect(existsSync(join(gitdir(f.main), "packed-refs.lock"))).toBe(true);
+				// The packed entry stands: the delete did not half-land silently.
+				expect(sha(f.main, "refs/remotes/origin/main")).toBeString();
 			} finally {
 				rmSync(f.dir, { recursive: true, force: true });
 			}
@@ -10487,6 +10616,30 @@ describe("deleteRemoteBranch (OTTR-800)", () => {
 			rmSync(f.dir, { recursive: true, force: true });
 		}
 	});
+	// OTTR-1568: gc can pack the tracking refs (pack-refs --all --prune); a delete
+	// that unlinked only the loose leaf left a stale origin/<card> behind it.
+	test("the tracking delete also ends a ref gc packed into packed-refs", async () => {
+		const f = fixture();
+		try {
+			pushCardBranch(f);
+			run(f.main, "fetch", "-q", "origin");
+			run(f.main, "pack-refs", "--all", "--prune");
+			expect(
+				existsSync(join(f.main, ".git", "refs/remotes/origin/ott/card")),
+			).toBe(false);
+			expect(await deleteRemoteBranch(f.main, "ott/card", f.bare)).toBeNull();
+			// Neither shape of the tracking ref survives: the packed entry is gone.
+			expect(() =>
+				run(f.main, "rev-parse", "refs/remotes/origin/ott/card"),
+			).toThrow();
+			expect(
+				readFileSync(join(f.main, ".git", "packed-refs"), "utf8"),
+			).not.toContain("refs/remotes/origin/ott/card");
+			expect(run(f.main, "ls-remote", f.bare, "refs/heads/ott/card")).toBe("");
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
 
 	test("a second delete of the same branch reports success", async () => {
 		const f = fixture();
