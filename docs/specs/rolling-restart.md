@@ -308,8 +308,9 @@ a turn whose run it re-binds, until that run ends or is stopped
 (`RunTokens.takeOver`, `revokeTurn`). The board token of an earlier boot opens
 only what the token of this boot opens.
 
-Limit: the card log has no lines from the restart to the end of the run. The
-session transcript has them.
+Limit: the card log holds no lines from the restart to the end of the run — the
+one re-bind line names the host, the turn goes on there, and the session file
+has its next steps.
 
 ### Mixed versions
 

@@ -3542,7 +3542,7 @@ export function createTurnLoop(
 					await appendLog(
 						e.store,
 						t.id,
-						`- re-bound detached run ${match.run.id} on ${new URL(match.url).host}; the card stays running`,
+						`- the board restarted; the turn goes on at ${new URL(match.url).host}. Its next steps are in the session file, not in this log`,
 					);
 					return true;
 				}

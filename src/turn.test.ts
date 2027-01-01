@@ -38700,7 +38700,8 @@ setTimeout(() => process.exit(9), 60000).unref();`,
 			expect((await store.getTask(task.id))!.state).toBe(state);
 			if (state === "running")
 				expect(readFileSync(await store.logPath(task.id), "utf8")).toContain(
-					"re-bound detached run live on",
+					// The run id is "live" in these cases; the host differs by case.
+					"Its next steps are in the session file, not in this log",
 				);
 		}
 	});
@@ -39202,7 +39203,7 @@ describe("detached re-bind survivor pins", () => {
 		expect((await store.listTurns(task.id))[0]!.endedAt).toBeNull();
 		expect((await store.getTask(task.id))!.state).toBe("running");
 		expect(await logText(store, task.id)).toContain(
-			"- re-bound detached run run-1 on worker-b:8787; the card stays running",
+			"- the board restarted; the turn goes on at worker-b:8787. Its next steps are in the session file, not in this log",
 		);
 	});
 
