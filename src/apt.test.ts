@@ -255,4 +255,25 @@ describe("exec keeps HOME off the shared home", () => {
 		expect(frontend).toBe("noninteractive");
 		expect(existsSync(join(spawnHome, ".dpkg.cfg"))).toBe(false);
 	});
+
+	// Real clock by design: the guard under test kills a real hung child after a real
+	// interval, and Bun's child exit events do not run on fake timers; the 400 ms cap
+	// keeps the added wall time under half a second (OTTR-1623).
+	test("a hung child fails after the cap even when check is off", async () => {
+		const fake = mkdtempSync(join(tmpdir(), "ottr-apt-hang-"));
+		writeFileSync(join(fake, "sleepy"), "#!/bin/sh\nsleep 5\n", {
+			mode: 0o755,
+		});
+		const cap = process.env.OTTR_INSTALL_TIMEOUT_MS;
+		process.env.OTTR_INSTALL_TIMEOUT_MS = "400";
+		try {
+			await expect(exec([join(fake, "sleepy")], false)).rejects.toThrow(
+				`apt: ${join(fake, "sleepy")} timed out after 400 ms`,
+			);
+		} finally {
+			if (cap === undefined) delete process.env.OTTR_INSTALL_TIMEOUT_MS;
+			else process.env.OTTR_INSTALL_TIMEOUT_MS = cap;
+		}
+		rmSync(fake, { recursive: true, force: true });
+	});
 });

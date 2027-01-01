@@ -9,7 +9,7 @@ import { readdir } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { childDatabaseEnv } from "./childEnv.ts";
+import { childDatabaseEnv, installTimeoutMs } from "./childEnv.ts";
 import { resolveAgentLayer } from "./layers.ts";
 
 // Debian package names (policy 5.6.1): a list entry can never turn into an apt-get option.
@@ -174,7 +174,8 @@ export async function install(
 // dpkg finds no user cfg there.
 const aptHome = join(tmpdir(), "ottr-apt-home");
 
-/** stdout; throws with the stderr tail on a non-zero exit when `check` is set. Runs the
+/** stdout; throws with the stderr tail on a non-zero exit when `check` is set, and a hung
+ *  child fails after installTimeoutMs even when `check` is off (OTTR-1623). Runs the
  *  commands with a HOME no worker can write (aptHome). Exported for tests, which assert the env. */
 export async function exec(argv: string[], check = true): Promise<string> {
 	mkdirSync(aptHome, { recursive: true, mode: 0o700 });
@@ -188,11 +189,33 @@ export async function exec(argv: string[], check = true): Promise<string> {
 		stdout: "pipe",
 		stderr: "pipe",
 	});
-	const [stdout, stderr, code] = await Promise.all([
+	// The reads start now (a full pipe would block the child), but the timeout path
+	// never awaits them: a killed child's grandchild can hold a pipe open past EOF.
+	// The catch only marks them handled there; the normal path awaits them below.
+	const reads = Promise.all([
 		new Response(p.stdout).text(),
 		new Response(p.stderr).text(),
-		p.exited,
 	]);
+	reads.catch(() => {});
+	// SIGKILL, because a hung child may ignore SIGTERM; an interrupted dpkg run is
+	// the state the next install's `dpkg --configure -a` already repairs.
+	const timeoutMs = installTimeoutMs();
+	let timedOut = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		p.kill("SIGKILL");
+	}, timeoutMs);
+	let code: number;
+	try {
+		code = await p.exited;
+	} finally {
+		clearTimeout(timer);
+	}
+	if (timedOut)
+		throw new Error(
+			`apt: ${argv.slice(0, 2).join(" ")} timed out after ${timeoutMs} ms`,
+		);
+	const [stdout, stderr] = await reads;
 	if (check && code !== 0)
 		throw new Error(
 			`apt: ${argv.slice(0, 2).join(" ")} failed (exit ${code}): ${stderr.trim().split("\n").slice(-3).join(" | ")}`,

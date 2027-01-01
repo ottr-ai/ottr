@@ -23,7 +23,7 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { PROJECT } from "./apt.ts";
-import { childDatabaseEnv } from "./childEnv.ts";
+import { childDatabaseEnv, installTimeoutMs } from "./childEnv.ts";
 import { resolveAgentLayer } from "./layers.ts";
 
 // One line per package: a pinned name==version plus at least one sha256 hash. No options, no
@@ -169,11 +169,35 @@ async function exec(argv: string[], home: string): Promise<string> {
 		stdout: "pipe",
 		stderr: "pipe",
 	});
-	const [stdout, stderr, code] = await Promise.all([
+	// The reads start now (a full pipe would block the child), but the timeout path
+	// never awaits them: a killed child's grandchild can hold a pipe open past EOF.
+	// The catch only marks them handled there; the normal path awaits them below.
+	const reads = Promise.all([
 		new Response(p.stdout).text(),
 		new Response(p.stderr).text(),
-		p.exited,
 	]);
+	reads.catch(() => {});
+	// A child that never exits must fail this install after the cap, which releases
+	// the queue for the next one (OTTR-1623). SIGKILL, because a hung child may
+	// ignore SIGTERM; an interrupted pip or dpkg run is the state the next install
+	// already repairs.
+	const timeoutMs = installTimeoutMs();
+	let timedOut = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		p.kill("SIGKILL");
+	}, timeoutMs);
+	let code: number;
+	try {
+		code = await p.exited;
+	} finally {
+		clearTimeout(timer);
+	}
+	if (timedOut)
+		throw new Error(
+			`pip: ${argv.slice(0, 2).join(" ")} timed out after ${timeoutMs} ms`,
+		);
+	const [stdout, stderr] = await reads;
 	if (code !== 0)
 		throw new Error(
 			`pip: ${argv.slice(0, 2).join(" ")} failed (exit ${code}): ${stderr.trim().split("\n").slice(-3).join(" | ")}`,

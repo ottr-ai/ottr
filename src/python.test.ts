@@ -307,6 +307,53 @@ describe("ensurePython", () => {
 		expect(err?.message).toContain("pip install");
 		expect(existsSync(canary)).toBe(false);
 	}, 60_000);
+
+	// The other stub-free case: a fake python3 first on PATH hangs forever, so the only
+	// way the second call can run is a timeout that fails the first install and
+	// releases the queue (OTTR-1623). Real clock by design: the guard under test kills
+	// a real child after a real interval, and Bun's child exit events do not run on
+	// fake timers; the 500 ms cap keeps the added wall time under a second.
+	test("a hung installer child times out and releases the queue", async () => {
+		const h = freshHome();
+		const fake = mkdtempSync(join(tmpdir(), "ottr-fake-py-"));
+		homes.push(fake);
+		const counter = join(fake, "calls");
+		// The first invocation sleeps past the cap; the second builds a stub venv, so
+		// the released queue completes the build and the call count proves both runs.
+		writeFileSync(
+			join(fake, "python3"),
+			`#!/bin/sh
+n=$(cat '${counter}' 2>/dev/null || echo 0)
+echo $((n + 1)) > '${counter}'
+if [ "$n" -eq 0 ]; then sleep 5; fi
+if [ "$2" = "-m" ] && [ "$3" = "venv" ]; then
+	mkdir -p "$4/bin"
+	printf '#!/bin/sh\\nexit 0\\n' > "$4/bin/pip"
+	chmod +x "$4/bin/pip"
+fi
+exit 0
+`,
+			{ mode: 0o755 },
+		);
+		const reqs = parseRequirements(`idna==3.10 --hash=sha256:${A64}\n`);
+		const path = process.env.PATH;
+		const cap = process.env.OTTR_INSTALL_TIMEOUT_MS;
+		process.env.PATH = `${fake}:${path}`;
+		process.env.OTTR_INSTALL_TIMEOUT_MS = "500";
+		try {
+			await expect(ensurePython(reqs, h)).rejects.toThrow(
+				"timed out after 500 ms",
+			);
+			const lines = await ensurePython(reqs, h);
+			expect(lines[0]).toMatch(/^pip: installed 1 package/);
+		} finally {
+			if (cap === undefined) delete process.env.OTTR_INSTALL_TIMEOUT_MS;
+			else process.env.OTTR_INSTALL_TIMEOUT_MS = cap;
+			if (path === undefined) delete process.env.PATH;
+			else process.env.PATH = path;
+		}
+		expect(readFileSync(counter, "utf8").trim()).toBe("2");
+	}, 20_000);
 });
 
 describe("pythonPathFor", () => {

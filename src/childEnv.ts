@@ -11,6 +11,22 @@ export function childDatabaseEnv(
 }
 
 /**
+ * The cap for one installer child (pip, dpkg/apt-get, tar/unzip), in ms. A child that never
+ * exits must fail its install and release the module's install queue, not hold every later
+ * install until the process restarts (OTTR-1623). The pinned download in tools.ts
+ * (pinnedBytes) uses the same budget. OTTR_INSTALL_TIMEOUT_MS overrides the cap; tests set
+ * a short value, and anything but a positive whole number falls back to the default.
+ */
+export function installTimeoutMs(): number {
+	const raw = process.env.OTTR_INSTALL_TIMEOUT_MS;
+	if (raw !== undefined) {
+		const ms = Number(raw);
+		if (Number.isInteger(ms) && ms > 0) return ms;
+	}
+	return 600_000;
+}
+
+/**
  * Deletes, in place, a NODE_EXTRA_CA_CERTS that names a path this host lacks.
  * omp 19.1.1 (pi-utils resolveExtraCa) exits at start with "NODE_EXTRA_CA_CERTS
  * path does not exist" for such a value, and the compose server sets the mirror

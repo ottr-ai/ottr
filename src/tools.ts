@@ -23,7 +23,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { PROJECT, workerProjectsAsync } from "./apt.ts";
-import { childDatabaseEnv } from "./childEnv.ts";
+import { childDatabaseEnv, installTimeoutMs } from "./childEnv.ts";
 import { resolveAgentLayer } from "./layers.ts";
 import { boardOmpHome, turnListHome } from "./login.ts";
 import { pluginSkillDirs } from "./pluginSkills.ts";
@@ -609,7 +609,8 @@ function guardPaths(name: string, dir: string): void {
 	}
 }
 
-/** stdout; throws with the stderr tail on a non-zero exit. */
+/** stdout; throws with the stderr tail on a non-zero exit, and a hung child fails after
+ *  installTimeoutMs, which releases the install queue for the next one (OTTR-1623). */
 async function exec(argv: string[]): Promise<string> {
 	const p = Bun.spawn(argv, {
 		env: childDatabaseEnv(),
@@ -617,11 +618,31 @@ async function exec(argv: string[]): Promise<string> {
 		stdout: "pipe",
 		stderr: "pipe",
 	});
-	const [stdout, stderr, code] = await Promise.all([
+	// The reads start now (a full pipe would block the child), but the timeout path
+	// never awaits them: a killed child's grandchild can hold a pipe open past EOF.
+	// The catch only marks them handled there; the normal path awaits them below.
+	const reads = Promise.all([
 		new Response(p.stdout).text(),
 		new Response(p.stderr).text(),
-		p.exited,
 	]);
+	reads.catch(() => {});
+	const timeoutMs = installTimeoutMs();
+	let timedOut = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		p.kill("SIGKILL");
+	}, timeoutMs);
+	let code: number;
+	try {
+		code = await p.exited;
+	} finally {
+		clearTimeout(timer);
+	}
+	if (timedOut)
+		throw new Error(
+			`tools: ${argv.slice(0, 2).join(" ")} timed out after ${timeoutMs} ms`,
+		);
+	const [stdout, stderr] = await reads;
 	if (code !== 0)
 		throw new Error(
 			`tools: ${argv.slice(0, 2).join(" ")} failed (exit ${code}): ${stderr.trim().split("\n").slice(-3).join(" | ")}`,

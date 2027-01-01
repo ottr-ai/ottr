@@ -623,6 +623,40 @@ describe("installTools", () => {
 			[],
 		);
 	});
+
+	// Real clock by design: the guard under test kills a real hung child after a real
+	// interval, and Bun's child exit events do not run on fake timers; the 400 ms cap
+	// keeps the added wall time under half a second (OTTR-1623).
+	test("a hung tar child fails the install after the cap and releases the queue", async () => {
+		const bytes = tarGz("hello", "#!/bin/sh\necho hi\n");
+		const h = mkdtempSync(join(home, "hang-"));
+		const fake = mkdtempSync(join(tmpdir(), "ottr-fake-tar-"));
+		writeFileSync(join(fake, "tar"), "#!/bin/sh\nsleep 5\n", { mode: 0o755 });
+		const pinned = entry({
+			url: serveFile(bytes),
+			sha256: sha256(bytes),
+			unpack: "tar.gz",
+		});
+		const path = process.env.PATH;
+		const cap = process.env.OTTR_INSTALL_TIMEOUT_MS;
+		process.env.PATH = `${fake}:${path}`;
+		process.env.OTTR_INSTALL_TIMEOUT_MS = "400";
+		try {
+			await expect(installTools([pinned], h)).rejects.toThrow(
+				"tools: tar -xzf timed out after 400 ms",
+			);
+			// The queue released: with the real tar back on PATH, the same install runs.
+			process.env.PATH = path;
+			expect(await installTools([pinned], h)).toEqual([
+				`tools: installed hello (${sha256(bytes).slice(0, 12)})`,
+			]);
+		} finally {
+			if (cap === undefined) delete process.env.OTTR_INSTALL_TIMEOUT_MS;
+			else process.env.OTTR_INSTALL_TIMEOUT_MS = cap;
+			process.env.PATH = path;
+		}
+		rmSync(fake, { recursive: true, force: true });
+	});
 });
 
 describe("buildToolsPath", () => {
