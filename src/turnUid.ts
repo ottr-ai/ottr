@@ -43,6 +43,7 @@ import {
 import { childDatabaseEnv } from "./childEnv.ts";
 import { errmsg } from "./errmsg.ts";
 import { type HeldLock, holdLock } from "./layerLeaseLock.ts";
+import { removeTree } from "./projectTree.ts";
 import { copyTurnHomeEntry, setupTurnHome } from "./turnHomeSetup.ts";
 
 /**
@@ -431,7 +432,7 @@ export async function copyAgentLayer(
 		const failed = await copyWithCp(layerDir, dest);
 		if (failed === null) return dest;
 		console.warn(`agent layer: Node copies it, because cp failed: ${failed}`);
-		rmSync(dest, { recursive: true });
+		removeTree(dest);
 		mkdirSync(dest, { mode: 0o700 });
 	}
 	await copy(layerDir, dest, {

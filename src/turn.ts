@@ -3062,6 +3062,9 @@ export function createTurnLoop(
 	 * in its prepare or settle awaits. The turn parks with the credit reason at its next model
 	 * dispatch point or check settle; the key's next claim clears the mark. */
 	const creditStopped = new Set<string>();
+	/** Hosted only: the credit hold or this turn's creditStop mark forbids a model run. */
+	const outOfCredit = (key: string): boolean =>
+		ops.hosted !== undefined && (creditHold || creditStopped.has(key));
 	/** Release cards whose irreversible publish has begun, from the fresh no-cancel check in
 	 * publishReleaseCard to the caller's final card write: cancel refuses these keys, so a
 	 * cancel can neither lose to the tag/push nor be overwritten by "Released". */
@@ -6617,8 +6620,7 @@ export function createTurnLoop(
 		log: (line: string) => void | Promise<void>,
 	): Promise<boolean> {
 		const hosted = ops.hosted;
-		if (hosted === undefined) return false;
-		if (!creditHold && !creditStopped.has(key)) return false;
+		if (hosted === undefined || !outOfCredit(key)) return false;
 		await log("- model run not started: the board is out of credit");
 		await store.transaction(async () => {
 			const cur = await store.getTask(id);
@@ -7407,14 +7409,8 @@ export function createTurnLoop(
 			// give up, so the run's own transcript title can name the card.
 			await store.releaseTitleHold(id);
 		} else {
-			await scheduleTitleRetry(
-				store,
-				id,
-				task.prompt,
-				log,
-				ops,
-				() =>
-					ops.hosted !== undefined && (creditHold || creditStopped.has(key)),
+			await scheduleTitleRetry(store, id, task.prompt, log, ops, () =>
+				outOfCredit(key),
 			);
 		}
 		return null;
@@ -9208,16 +9204,15 @@ export function createTurnLoop(
 		handle: TurnRunHandle,
 	): Promise<void> {
 		const cur = await store.getTask(id);
-		if (creditStopped.has(key))
+		const wanted =
+			cur?.cancelledAt === null &&
+			(cur.state === "preparing" || cur.state === "running");
+		if (wanted && !outOfCredit(key)) return;
+		if (wanted)
 			stopping.set(
 				key,
 				ops.hosted?.config.wording.creditReason ?? DEFAULT_CREDIT_REASON,
 			);
-		else if (
-			cur?.cancelledAt === null &&
-			(cur.state === "preparing" || cur.state === "running")
-		)
-			return;
 		await handle.kill();
 	}
 
@@ -15795,7 +15790,7 @@ Do not push: the server pushes with its stored credentials.`;
 			onLog: () => ops.notifyLog(st.name, st.id),
 		});
 		// A credit stop that came while startRun prepared the check found no handle to kill.
-		if (creditStopped.has(`${st.store.name}/${st.id}`)) await handle.kill();
+		if (outOfCredit(`${st.store.name}/${st.id}`)) await handle.kill();
 		return handle;
 	}
 

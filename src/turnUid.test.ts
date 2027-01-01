@@ -931,8 +931,9 @@ describe("copyAgentLayer", () => {
 		"Node makes the whole copy when cp fails or is missing",
 		async () => {
 			const warn = spyOn(console, "warn").mockImplementation(() => {});
-			// BusyBox has no --parents. This one also leaves a file behind.
-			const half = 'for dest; do :; done\necho x > "$dest/half"';
+			// BusyBox has no --parents. This one also leaves a read-only folder behind.
+			const half =
+				'for dest; do :; done\nmkdir -p "$dest/half/x"\nchmod 555 "$dest/half"';
 			const script = `${half}\necho 'unrecognized option' >&2\nexit 1`;
 			const check = async (name: string, reason: string) => {
 				const copy = await copyAgentLayer(layer, join(dir, name));

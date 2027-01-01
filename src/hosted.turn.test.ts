@@ -1260,6 +1260,24 @@ describe("hosted credit stop", () => {
 		outcome: { status: "ready", summary: "did it" } satisfies Outcome,
 	});
 
+	/** A creditStop whose scan waits for the store until end(): only the hold is set. */
+	function stopWithSlowScan(store: ProjectStore, loop: TurnLoop) {
+		const scan = Promise.withResolvers<void>();
+		const listTasks = store.listTasks.bind(store);
+		const slow = jest.spyOn(store, "listTasks").mockImplementation(async () => {
+			await scan.promise;
+			return await listTasks();
+		});
+		const stopped = loop.creditStop();
+		return {
+			end: async () => {
+				scan.resolve();
+				await stopped;
+				slow.mockRestore();
+			},
+		};
+	}
+
 	test("creditStop while startRun prepares a run ends the run at its start", async () => {
 		const { hosted } = fakeHosted();
 		const prepared = Promise.withResolvers<void>();
@@ -1285,9 +1303,10 @@ describe("hosted credit stop", () => {
 		const turn = loop.runTurn(store.name, task.id);
 		await waitFor(() => starting);
 
-		await expect(loop.creditStop()).resolves.toBe(1);
+		const stop = stopWithSlowScan(store, loop);
 		prepared.resolve();
 		await waitFor(() => killed);
+		await stop.end();
 		await turn;
 
 		const after = (await store.getTask(task.id))!;
@@ -1295,6 +1314,40 @@ describe("hosted credit stop", () => {
 		expect(after.needsReason).toBe(CREDIT_REASON);
 		expect(after.cancelledAt).toBeNull();
 		expect((await store.listTurns(task.id))[0]!.error).toBe("stopped");
+	});
+
+	test("a cancel during a start that keeps unsaved work owns the card, a creditStop after it too", async () => {
+		const { hosted } = fakeHosted();
+		const ended = Promise.withResolvers<RunResult>();
+		const { store, loop } = await setup({
+			hosted,
+			unsavedWork: async () => "uncommitted changes to foo.txt",
+			startRun: async () => {
+				const id = (await store.listTasks())[0]!.id;
+				await loop.cancel(fakeProject(store), id, false);
+				await loop.creditStop();
+				return {
+					pid: 4242,
+					done: ended.promise,
+					kill: async () =>
+						ended.resolve(runResult({ killed: true, sawTerminalEnd: false })),
+				};
+			},
+		});
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			worktree: "wt-p",
+			branch: "ott/p",
+			base: "abc",
+		});
+		await loop.runTurn(store.name, task.id);
+
+		// With the credit reason, a release would start the cancelled card again.
+		const after = (await store.getTask(task.id))!;
+		expect([after.state, after.needsReason]).toEqual([
+			"needs_you",
+			expect.stringContaining("Cancel kept the worktree: "),
+		]);
 	});
 
 	test("creditStop while startRun prepares a work check ends the check at its start", async () => {
@@ -1322,9 +1375,10 @@ describe("hosted credit stop", () => {
 		const turn = loop.runTurn(store.name, task.id);
 		await waitFor(() => h.checks.length > 0);
 
-		await expect(loop.creditStop()).resolves.toBe(1);
+		const stop = stopWithSlowScan(store, loop);
 		prepared.resolve();
 		await waitFor(() => h.checks[0]!.killed);
+		await stop.end();
 		await turn;
 
 		expect(h.checks).toEqual([{ killed: true }]);
@@ -1807,6 +1861,7 @@ describe("hosted credit stop", () => {
 
 	test("a self-hosted loop ignores the credit hold: work run and check run as before", async () => {
 		const h = hangingChecks(readyRun);
+		let kills = 0;
 		const passCheck = async (o: StartArgs) => {
 			if (o.config?.endsWith("check.yml") !== true) return h.startRun(o);
 			h.runs.push(o);
@@ -1817,7 +1872,9 @@ describe("hosted credit stop", () => {
 						finalText: JSON.stringify({ blockers: [], fixed: [], notes: [] }),
 					}),
 				),
-				kill: async () => {},
+				kill: async () => {
+					kills += 1;
+				},
 			};
 		};
 		const { store, loop } = await setup({
@@ -1835,6 +1892,7 @@ describe("hosted credit stop", () => {
 		await loop.runTurn(store.name, task.id);
 
 		expect(h.runs).toHaveLength(2);
+		expect(kills).toBe(0);
 		const after = (await store.getTask(task.id))!;
 		expect(after.stage).toBe("merging");
 		expect(after.needsReason).toBeNull();
