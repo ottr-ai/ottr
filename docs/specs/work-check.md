@@ -196,7 +196,10 @@ rule: every blocker stops the merge.
   `workCheckLog`, then the turn inputs since the last check, selected exactly as before
   the card. A decision holds until the card ends, so the check after a later send-back
   still sees the earlier directions. Both check paths build the same list: the normal
-  route and the requeued rerun of a provider-failed check. A plain click stores the
+  route and the requeued rerun of a provider-failed check. The rerun cuts at the last
+  run whose outcome is not `error` (OTTR-1718): a provider-failed attempt appends its
+  own error run, and the rerun keeps the replies that the attempt saw. The normal
+  route keeps its cut at the newest run. A plain click stores the
   board's own rethink text as direction; that is no human decision and stays out. A
   send-back text is supervisor-authored, so the since-the-last-check selection never
   holds one, and the check never reads a decision out of the sent-back text. The plain

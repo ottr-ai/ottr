@@ -26329,6 +26329,59 @@ describe("work card check", () => {
 		}
 	});
 
+	test("a requeued check rerun keeps the reply that the failed attempt saw", async () => {
+		const head = { sha: "sha1" };
+		const { store, record, loop } = await workCheckCase(
+			head,
+			[usageLimited, usageLimited, pass()],
+			{ modelRoles: () => ({ adversary: "openai-codex/gpt-5.5" }) },
+		);
+		const task = await store.createTask("work please");
+		// A reply queued before the first turn rides the work turn, so the first
+		// check attempt sees it in the since-the-last-check selection.
+		await store.updateTask(
+			task.id,
+			replyPatch((await store.getTask(task.id))!, "Ship the next fix"),
+		);
+		await loop.runTurn(store.name, task.id);
+
+		// Work run + the check attempt that hit the provider limit.
+		expect(record.runs).toHaveLength(2);
+		expect(record.runs[1]!.prompt).toContain("Ship the next fix");
+		const requeued = (await store.getTask(task.id))!;
+		expect(requeued.workCheckLog[0]!.outcome).toBe("error");
+		expect(requeued.checkRetries).toBe(1);
+		expect(await store.listTurns(task.id)).toHaveLength(1);
+
+		// The rerun after the backoff: the failed attempt's own "error" run must
+		// not cut the reply out of the rerun's input (OTTR-1718).
+		let hold = requeued.holdUntil ?? 0;
+		setSystemTime(new Date(hold + 1));
+		try {
+			await loop.runTurn(store.name, task.id);
+			expect(record.runs).toHaveLength(3);
+			expect(record.runs[2]!.prompt).toContain("Ship the next fix");
+			const again = (await store.getTask(task.id))!;
+			expect(again.workCheckLog[1]!.outcome).toBe("error");
+			expect(again.checkRetries).toBe(2);
+
+			// A second limit and its rerun: the reply still rides, and the pass
+			// proceeds to the merge queue.
+			hold = again.holdUntil ?? 0;
+			setSystemTime(new Date(hold + 1));
+			await loop.runTurn(store.name, task.id);
+			expect(record.runs).toHaveLength(4);
+			expect(record.runs[3]!.prompt).toContain("Ship the next fix");
+			const done = (await store.getTask(task.id))!;
+			expect(done.stage).toBe("merging");
+			expect(done.checkRetries).toBeNull();
+			expect(done.workCheckHead).toBe("sha1");
+			expect(done.workCheckLog[2]!.outcome).toBe("pass");
+		} finally {
+			setSystemTime();
+		}
+	});
+
 	test("the requeued check dispatch fetches the target only when the card lacks its worktree or branch", async () => {
 		// The fourth resolveTarget caller (runRequeuedCheck): prepareTurnHeader's fetch
 		// policy. A behavior pin, so it holds inside Stryker's instrumented sandbox too.

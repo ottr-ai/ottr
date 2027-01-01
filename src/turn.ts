@@ -6290,8 +6290,10 @@ export function createTurnLoop(
 			cur.workCheckLog,
 			openWorkBlockers(cur.workCheckLog),
 			// The same list the normal route builds (typed directions plus the inputs
-			// since the last check): a provider reset drops no human decision.
-			await workCheckReplies(st, cur),
+			// since the last check): a provider reset drops no human decision. The
+			// rerun cut ignores trailing error runs, so the replies the failed
+			// attempt saw ride in (OTTR-1718).
+			await workCheckReplies(st, cur, true),
 		);
 		// A taken-over check or a credit stop owns the card; nothing follows.
 		if (stopped) return;
@@ -16584,10 +16586,15 @@ Do not push: the server pushes with its stored credentials.`;
 	 * no human decision and stays out. A send-back text is supervisor-authored and
 	 * carries agent-controlled quotes, so the since-last-check selection never holds
 	 * one; a queued text can mix words of a person with words of the board, and no
-	 * stored field separates them, so the selection stays exactly the base rule. */
+	 * stored field separates them, so the selection stays exactly the base rule.
+	 * `rerun` (the requeued rerun of a provider-failed check, OTTR-1718) cuts at the
+	 * last run whose outcome is not "error": the failed attempt appends its own error
+	 * run, and a cut at it would drop the replies that attempt saw. The normal route
+	 * keeps its cut at the newest run. */
 	async function workCheckReplies(
 		st: { store: ProjectStore; id: string },
 		cur: Task,
+		rerun = false,
 	): Promise<string[]> {
 		const directions: string[] = [];
 		for (const run of cur.workCheckLog) {
@@ -16600,7 +16607,10 @@ Do not push: the server pushes with its stored credentials.`;
 		// send-back texts are not human input. ponytail: only the send-back prefix is
 		// filtered; a tracker prompt from another flow (rare here) would cost one
 		// extra check run, not a wrong verdict.
-		const lastRun = cur.workCheckLog[cur.workCheckLog.length - 1];
+		const lastRun =
+			rerun === true
+				? cur.workCheckLog.findLast((r) => r.outcome !== "error")
+				: cur.workCheckLog[cur.workCheckLog.length - 1];
 		const lastCheckAt = lastRun === undefined ? 0 : lastRun.at;
 		const since = (await st.store.listTurns(st.id))
 			.filter(
