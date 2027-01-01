@@ -1215,8 +1215,12 @@ describe("parent-dir swap race", () => {
 		// Every wiring error is collected and asserted below: a lost race
 		// mid-loop must surface, never vanish.
 		const raceErrors: string[] = [];
+		const swaps = () =>
+			existsSync(counterPath) ? readFileSync(counterPath, "utf8").length : 0;
+		// A fast host ends 1000 runs before the swapper has raced enough of them.
+		const giveUp = Date.now() + 15_000;
 		try {
-			for (let i = 0; i < 1000; i++) {
+			for (let i = 0; i < 1000 || (swaps() < 100 && Date.now() < giveUp); i++) {
 				resetSwapRaceHome(home);
 				try {
 					const { wired } = await applyMirrorWiring({
@@ -1241,8 +1245,7 @@ describe("parent-dir swap race", () => {
 		expect(swapperSignal).toBe("SIGKILL");
 		expect(runnerCrash).toBe("");
 		expect(raceErrors).toEqual([]);
-		const swaps = readFileSync(counterPath, "utf8").length;
-		expect(swaps).toBeGreaterThanOrEqual(100);
+		expect(swaps()).toBeGreaterThanOrEqual(100);
 		// The race must not turn the wiring into a permanent refusal.
 		expect(wiredRuns).toBeGreaterThan(0);
 		// The outside dirs hold exactly what they held before: no names,

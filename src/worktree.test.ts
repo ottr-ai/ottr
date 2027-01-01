@@ -12669,31 +12669,6 @@ describe("the half-done review checkout (OTTR-1664)", () => {
 	const lateContent = (i: number): string =>
 		`late-${i}\n${"L".repeat(48_000)}\n`;
 	const posixTest = test.skipIf(process.platform === "win32");
-	// The kill target is an OS child mid-rewrite; the waited condition is a worktree
-	// file's content flip, so the test polls for it. No promise or event exposes the
-	// child's progress across processes, so fake timers cannot drive this wait —
-	// real clock, bounded.
-	const untilFlip = async (p: string, want: string) => {
-		const deadline = Date.now() + 10_000;
-		for (;;) {
-			// git rewrites a file by unlinking it first, so a poll can land inside
-			// that window and the read throws ENOENT instead of old or new bytes.
-			// f000.txt pre-exists and nothing in these tests removes it, so a miss
-			// is mid-rewrite — the same retry case as a not-yet-flipped read.
-			let cur = "";
-			try {
-				cur = readFileSync(p, "utf8");
-			} catch (err) {
-				if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-			}
-			if (cur === want) return;
-			if (Date.now() > deadline)
-				throw new Error(`the checkout never reached ${p}`);
-			const { promise, resolve } = Promise.withResolvers<void>();
-			setTimeout(resolve, 5);
-			await promise;
-		}
-	};
 	/** Kills a plain `git checkout --detach <late>` child after it rewrote some
 	 * worktree files but before it installed the index: the killed board's state,
 	 * including the index.lock it leaves in the admin entry. The backdated lock mtime
@@ -12704,21 +12679,37 @@ describe("the half-done review checkout (OTTR-1664)", () => {
 		late: string;
 	}) => {
 		const indexBefore = readFileSync(join(o.admin, "index"));
+		// A filter on one file in the middle holds git at a fixed point, with the files
+		// before it rewritten and the index locked. It ends by itself after git's death.
+		const dir = mkdtempSync(join(tmpdir(), "ott-1664-hold-"));
+		repos.push(dir);
+		const held = join(dir, "held");
+		writeFileSync(join(dir, "attributes"), "f060.txt filter=hold\n");
 		const child = Bun.spawn(
 			[
 				gitExe(),
 				"-C",
 				o.wt,
+				"-c",
+				`core.attributesFile=${join(dir, "attributes")}`,
+				"-c",
+				`filter.hold.smudge=: > '${held}'; exec sleep 10`,
 				"checkout",
 				"--detach",
 				"--no-recurse-submodules",
 				o.late,
 			],
-			{ env: fixtureGitEnv(), stdout: "ignore", stderr: "pipe" },
+			{ env: fixtureGitEnv(), stdout: "ignore", stderr: "ignore" },
 		);
-		await untilFlip(join(o.wt, "f000.txt"), lateContent(0));
+		const deadline = Date.now() + 20_000;
+		while (!existsSync(held)) {
+			if (Date.now() > deadline)
+				throw new Error("git never reached the filter");
+			await Bun.sleep(5);
+		}
 		child.kill("SIGKILL");
 		await child.exited;
+		expect(readFileSync(join(o.wt, "f059.txt"), "utf8")).toBe(lateContent(59));
 		// The fault state is on disk: the child died holding the entry's index.lock,
 		// files are mid-rewrite, and the entry's index and HEAD never moved.
 		const lock = join(o.admin, "index.lock");
@@ -12730,45 +12721,6 @@ describe("the half-done review checkout (OTTR-1664)", () => {
 		const old = new Date(Date.now() - 60 * 60_000);
 		utimesSync(lock, old, old);
 	};
-
-	test("a poll that lands on a missing file retries until the content lands", async () => {
-		// The flake this family exists for (OTTR-1595): a kill wait's poll can
-		// land inside git's unlink-then-rewrite window and see ENOENT. This test
-		// proves the guard alone and starts no Git process: the path stays
-		// absent at the first poll, and a microtask writer lands the expected
-		// content after it, while the wait is still pending. An unguarded
-		// untilFlip fails at its first poll; a wait that returns on that ENOENT
-		// without retrying resolves before the writer runs and trips the
-		// resolvedAtWrite assertion; the guarded one retries and resolves.
-		const dir = mkdtempSync(join(tmpdir(), "ott-1664-flip-"));
-		repos.push(dir);
-		const p = join(dir, "f000.txt");
-		let resolvedBeforeWrite = false;
-		const pending = untilFlip(p, lateContent(0));
-		pending.then(
-			() => {
-				resolvedBeforeWrite = true;
-			},
-			() => {},
-		);
-		// untilFlip's first poll runs synchronously on the call, before any
-		// await, so this microtask runs while the wait is still parked on its
-		// poll timer and lands the content before the second read — no
-		// wall-clock wait, deterministic order.
-		const { promise: wrote, resolve } = Promise.withResolvers<void>();
-		let resolvedAtWrite = false;
-		queueMicrotask(() => {
-			resolvedAtWrite = resolvedBeforeWrite;
-			writeFileSync(p, lateContent(0));
-			resolve();
-		});
-		await pending;
-		await wrote;
-		// The write must have landed while the wait was still pending. A wait
-		// that returned on the first ENOENT — no retry, no second read —
-		// resolves before this microtask runs, and this assertion fails.
-		expect(resolvedAtWrite).toBe(false);
-	});
 
 	posixTest(
 		"a killed checkout's half-written worktree recovers on the next detached checkout",
