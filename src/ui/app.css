@@ -1165,6 +1165,11 @@ textarea {
 #system-detail {
 	width: 480px;
 }
+/* The test-slot popover lists holders and waiters one per line; the narrower
+   box keeps it beside its meters (OTTR-1670). */
+#gate-detail {
+	width: 420px;
+}
 @supports (position-anchor: --a) {
 	.meters {
 		anchor-name: --meters;
@@ -1174,6 +1179,26 @@ textarea {
 		top: calc(anchor(bottom) + 6px);
 		left: anchor(left);
 	}
+}
+/* The gate meters hang their own popover: a second anchor name, because the
+   generic .popover rule pins every popover to the agents meters (OTTR-1670). */
+@supports (position-anchor: --a) {
+	.gate-meters {
+		anchor-name: --gate-meters;
+	}
+	#gate-detail {
+		position-anchor: --gate-meters;
+		top: calc(anchor(bottom) + 6px);
+		left: anchor(left);
+	}
+}
+/* Warning takes the quota amber; the needs triangle in the mark carries the
+   shape, so color is never the only signal. */
+.gate-meters[data-level="warn"] {
+	color: var(--alarm);
+}
+.gate-meters[data-level="warn"] .sb-big {
+	color: var(--alarm);
 }
 /* Notification panels hang under the right-hand bar icons, not the meters. */
 .popover.notif-pop {
@@ -4025,6 +4050,21 @@ a.pr-link:hover {
 	text-transform: uppercase;
 	letter-spacing: 0.04em;
 	color: var(--text);
+	border: 1px solid var(--line);
+	border-radius: 3px;
+}
+/* A card holding the shared test slot: the proposal chip's shape, a neutral
+   grey fill — information, not an alarm (OTTR-1670). */
+.card .slot-chip {
+	flex-shrink: 0;
+	padding: 0 6px;
+	font-family: var(--mono);
+	font-size: 11.5px;
+	line-height: 18px;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	color: var(--text);
+	background: color-mix(in srgb, var(--normal-fill) 22%, transparent);
 	border: 1px solid var(--line);
 	border-radius: 3px;
 }

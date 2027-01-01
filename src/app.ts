@@ -116,6 +116,7 @@ import {
 	releaseGateSlotForTask,
 	withDrainEstimate,
 } from "./gateSlot.ts";
+import { buildGateSlotFrame } from "./gateSlotFrame.ts";
 import {
 	checkHostKey,
 	createHostedGitAuth,
@@ -7701,6 +7702,13 @@ export async function createApp(deps: AppDeps) {
 			if (i + 100 < allCards.length) allCardsBufs.push(COMMA_BUF);
 			await yieldLoop();
 		}
+		// OTTR-1670: the test-slot view rides every frame from one atomic global-store
+		// read (gateSlotFullState). Titles resolve from the frame's own card index, so
+		// a project the board no longer serves ships no title (see buildGateSlotFrame).
+		const gateSlots = buildGateSlotFrame(
+			await deps.gstore.gateSlotFullState(),
+			new Map(allCards.map((c) => [`${c.project}/${c.id}`, c.sessionTitle])),
+		);
 		const scan = await currentOrphanScan();
 		const hostFaults = deps.hostFaults?.() ?? [];
 		// OTTR-1573: the target branches' red-CI warning lines; a red that persists
@@ -7844,6 +7852,7 @@ export async function createApp(deps: AppDeps) {
 			// (OTTR-866), so a count taken early goes stale before the frame ships (OTTR-1143).
 			slotsUsed:
 				deps.slotsUsed === undefined ? undefined : await deps.slotsUsed(),
+			gateSlots,
 		};
 		return { state, tasksBufs, allCardsBufs, summaries, byProject };
 	}

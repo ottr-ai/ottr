@@ -197,6 +197,7 @@ import {
 } from "./turn.ts";
 import type {
 	DoneTopicsResponse,
+	GateSlotFrame,
 	HostedCreditsView,
 	HostFault,
 	QuotaLimit,
@@ -39651,6 +39652,224 @@ describe("hindsight memory binding (OTTR-1006)", () => {
 		);
 		expect(hs.status).toBe(200);
 	}, 30_000);
+});
+
+// The state frame's test-slot view (OTTR-1670): holders and the ordered queue
+// ride /api/state from one atomic read, so the top-bar indicator reads no extra
+// route and updates through the existing state stream.
+describe("gate-slot view in the state frame (OTTR-1670)", () => {
+	/** A private one-project board with its own store, like the allCards describe. */
+	const oneProject = async (dirName: string) => {
+		const dir = join(root, dirName);
+		mkdirSync(dir, { recursive: true });
+		const st = await ProjectStore.open(dir);
+		testStores.add(st);
+		const entry: Entry = {
+			path: dir,
+			name: dirName,
+			store: st,
+			target: null,
+			gitless: false,
+			github: null,
+			protectedTarget: false,
+			remote: null,
+			dirty: false,
+			mainUnpushed: false,
+			mainBranch: null,
+			latestRelease: null,
+			latestImage: null,
+			archReview: null,
+		};
+		return { st, projects: new Map([[dirName, entry]]) };
+	};
+	type FrameState = {
+		gateSlots?: GateSlotFrame;
+		allCards: Array<{ id: string; sessionTitle: string }>;
+	};
+	const readFrame = async (
+		call: (path: string) => Promise<Response>,
+	): Promise<FrameState> =>
+		JSON.parse(await (await call("/api/state")).text()) as FrameState;
+
+	test("the frame carries the slot view", async () => {
+		const { st, projects } = await oneProject("slotframe-view");
+		const card = await st.createTask("gate slot frame holder");
+		const m = await mount({ projects });
+		const now = Date.now();
+		// The store grants directly: the frame read below sweeps nothing, so the
+		// plain turn id stays a holder for the whole test.
+		expect(
+			await m.g.gateSlotAcquire({
+				project: "slotframe-view",
+				task: card.id,
+				turn: 1,
+				class: "suite",
+				now,
+			}),
+		).toEqual({ status: "granted" });
+		const b = await readFrame(m.call);
+		// The row's title is the frame's own card-index title for the same card.
+		const expectedTitle =
+			b.allCards.find((c) => c.id === card.id)?.sessionTitle ?? null;
+		expect(b.gateSlots).toEqual({
+			slots: 1,
+			rows: [
+				{
+					kind: "holder",
+					project: "slotframe-view",
+					task: card.id,
+					class: "suite",
+					at: now,
+					claimedAt: null,
+					title: expectedTitle,
+				},
+			],
+		});
+	});
+
+	test("the frame changes on queue, claim, grant and release", async () => {
+		const { st, projects } = await oneProject("slotframe-flow");
+		const holder = await st.createTask("gate slot frame holder");
+		const waiter = await st.createTask("gate slot frame waiter");
+		const m = await mount({ projects });
+		const t0 = Date.now();
+		// Two suite units: the holder keeps the first, the stamped waiter queues
+		// for the second, and the guarded claim still fits beside the holder.
+		await m.g.gateSlotSetSuiteSlots(2);
+		expect(
+			await m.g.gateSlotAcquire({
+				project: "slotframe-flow",
+				task: holder.id,
+				turn: 1,
+				class: "suite",
+				now: t0,
+			}),
+		).toEqual({ status: "granted" });
+		await m.g.gateSlotQueueStamp({
+			project: "slotframe-flow",
+			task: waiter.id,
+			turn: 1,
+			class: "suite",
+			now: t0 + 1,
+		});
+
+		// Holder first (oldest acquired), then the queue row (oldest requested).
+		let frame = (await readFrame(m.call)).gateSlots;
+		expect(frame).toEqual({
+			slots: 2,
+			rows: [
+				{
+					kind: "holder",
+					project: "slotframe-flow",
+					task: holder.id,
+					class: "suite",
+					at: t0,
+					claimedAt: null,
+					title: expect.any(String),
+				},
+				{
+					kind: "queued",
+					project: "slotframe-flow",
+					task: waiter.id,
+					class: "suite",
+					at: t0 + 1,
+					claimedAt: null,
+					title: expect.any(String),
+				},
+			],
+		});
+
+		// The scheduler's hand-off stamps the freed slot's claim on the head row.
+		expect(
+			await m.g.gateSlotClaimHead("slotframe-flow", waiter.id, t0 + 2, {
+				expectClass: "suite",
+			}),
+		).toEqual({ claimed: true });
+		frame = (await readFrame(m.call)).gateSlots;
+		expect(frame?.rows[1]).toEqual({
+			kind: "queued",
+			project: "slotframe-flow",
+			task: waiter.id,
+			class: "suite",
+			at: t0 + 1,
+			claimedAt: t0 + 2,
+			title: expect.any(String),
+		});
+
+		// The holder's release frees its row: only the queue row stays.
+		expect(
+			await m.g.gateSlotRelease("slotframe-flow", holder.id, 1, t0 + 3),
+		).toEqual({ freed: true });
+		frame = (await readFrame(m.call)).gateSlots;
+		expect(frame?.rows.map((r) => [r.kind, r.task])).toEqual([
+			["queued", waiter.id],
+		]);
+
+		// The stamped card's own acquire takes the freed slot and drops its queue
+		// row (the grant deletes the card's own waiter); its release empties the
+		// frame's rows.
+		expect(
+			await m.g.gateSlotAcquire({
+				project: "slotframe-flow",
+				task: waiter.id,
+				turn: 1,
+				class: "suite",
+				now: t0 + 4,
+			}),
+		).toEqual({ status: "granted" });
+		expect(
+			await m.g.gateSlotRelease("slotframe-flow", waiter.id, 1, t0 + 5),
+		).toEqual({ freed: true });
+		frame = (await readFrame(m.call)).gateSlots;
+		expect(frame).toEqual({ slots: 2, rows: [] });
+	});
+
+	test("a project the board no longer serves ships no title", async () => {
+		const { st, projects } = await oneProject("slotframe-gone");
+		const card = await st.createTask("gate slot frame survivor");
+		const m = await mount({ projects });
+		const t0 = Date.now();
+		// Hosted case: a removed project's store is gone from deps.projects, so
+		// its holder row cannot resolve a title and the UI shows the id alone.
+		await m.g.gateSlotAcquire({
+			project: "gone-project",
+			task: "GONE-1",
+			turn: 1,
+			class: "suite",
+			now: t0,
+		});
+		// Two units, so the served project's card holds beside the removed one.
+		await m.g.gateSlotSetSuiteSlots(2);
+		await m.g.gateSlotAcquire({
+			project: "slotframe-gone",
+			task: card.id,
+			turn: 1,
+			class: "suite",
+			now: t0 + 1,
+		});
+		const { gateSlots } = await readFrame(m.call);
+		expect(gateSlots?.slots).toBe(2);
+		expect(gateSlots?.rows).toEqual([
+			{
+				kind: "holder",
+				project: "gone-project",
+				task: "GONE-1",
+				class: "suite",
+				at: t0,
+				claimedAt: null,
+				title: null,
+			},
+			{
+				kind: "holder",
+				project: "slotframe-gone",
+				task: card.id,
+				class: "suite",
+				at: t0 + 1,
+				claimedAt: null,
+				title: expect.any(String),
+			},
+		]);
+	});
 });
 
 // The gate_slot tool's board leg (docs/specs/full-suite-slot.md): the run-token

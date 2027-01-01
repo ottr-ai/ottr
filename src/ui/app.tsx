@@ -71,6 +71,7 @@ import {
 	type DoneTopicRow,
 	type DoneTopicsResponse,
 	doneReadKey,
+	type GateSlotFrame,
 	type GhStatus,
 	type HostedCreditsView,
 	type KeptChoice,
@@ -135,6 +136,16 @@ import {
 import { groupDoneTopics } from "./doneTopics.ts";
 import type { CardPos } from "./flight.ts";
 import { freshTaskIds, listSlides, stageFlights } from "./flight.ts";
+import {
+	gateSlotChip,
+	gateSlotHolders,
+	gateSlotWaiters,
+	SLOT_RESERVED_WARN_MS,
+	slotClassLabel,
+	slotReservedText,
+	slotRowName,
+	slotRowTime,
+} from "./gateSlots.ts";
 import logo from "./icon-192.png";
 import {
 	JiraBoardImportButton,
@@ -1076,6 +1087,7 @@ const Card = memo(function Card({
 	github,
 	onOpen,
 	unread,
+	slotHeld,
 	delta,
 	fuOf,
 	drag,
@@ -1092,6 +1104,9 @@ const Card = memo(function Card({
 	/** Opens this card's drawer; stable across frames, so memoized cards keep it. */
 	onOpen: (id: string, project?: string) => void;
 	unread: boolean;
+	/** True while this card holds the shared test slot (OTTR-1670); the meta
+	 *  line then wears the slot chip. Undefined renders none. */
+	slotHeld?: boolean;
 	delta?: number;
 	fuOf?: string | null;
 	drag?: CardDrag;
@@ -1169,6 +1184,7 @@ const Card = memo(function Card({
 					</span>
 				)}
 				<span className="card-meta" title={cardMetaTitle(task)}>
+					{slotHeld && <span className="slot-chip">Test slot</span>}
 					{proposal && <span className="proposal-chip">Proposal</span>}
 					{cardMetaAge(task, sp, status)}{" "}
 					{proposal ? "· not started" : cardMetaStatus(task, status, sp, held)}
@@ -1455,12 +1471,126 @@ function systemQuotaSection(quota: QuotaState | null): ReactNode {
 	);
 }
 
+/** OTTR-1670: the test-slot indicator pair: the bar's second quiet line and
+ *  its popover. Rendered only while the state frame carries the slot view; an
+ *  older server's frame renders nothing. Plain words only: the UI never says
+ *  "gate slot". No live region: a queue change must not interrupt a screen
+ *  reader, the numbers live in the accessible name instead. */
+function gateSlotIndicator(
+	gateSlots: GateSlotFrame,
+	now: number,
+	navigate: (path: string) => void,
+): ReactNode {
+	const chip = gateSlotChip(gateSlots, now);
+	const holders = gateSlotHolders(gateSlots);
+	const waiters = gateSlotWaiters(gateSlots);
+	// The accessible name carries the numbers, the warn reason included: it is
+	// the only summary a screen reader gets, and it never announces itself.
+	const aria =
+		chip.used === 0
+			? `Test slot: idle, 0 of ${chip.total} test slots in use`
+			: `Test slot: ${chip.used} of ${chip.total} test slots in use` +
+				`, ${chip.waiting} waiting` +
+				(chip.reserved > 0
+					? `, ${chip.reserved} reserved but not started`
+					: "") +
+				(chip.level === "warn" && chip.reason !== null
+					? `. ${chip.reason}`
+					: "");
+	return (
+		<>
+			<button
+				type="button"
+				className="meters gate-meters"
+				popoverTarget="gate-detail"
+				data-level={chip.level}
+				aria-label={aria}
+				title={chip.reason ?? "Test slot details"}
+			>
+				<span className="sb-grp">
+					<Mark
+						kind={
+							chip.level === "warn"
+								? "needs"
+								: chip.used === 0
+									? "queued"
+									: "running"
+						}
+					/>
+					<span className="sb-big">
+						{chip.used}/{chip.total}
+					</span>
+					<span className="sb-lbl sb-hide-phone">
+						{chip.used === 0
+							? "Tests idle"
+							: chip.waiting > 0
+								? `${chip.waiting} waiting`
+								: "tests"}
+					</span>
+				</span>
+			</button>
+			<div id="gate-detail" popover="auto" className="popover gate-pop">
+				<section>
+					<h2>Test slot</h2>
+					<p className="caption">
+						{chip.used === 0
+							? "No test runs now. Cards that wait for the shared test slot appear here."
+							: `${chip.used} of ${chip.total} test slots in use.${chip.waiting > 0 ? ` ${chip.waiting} waiting.` : ""}`}
+					</p>
+					{holders.map((row) => (
+						<p key={`${row.project}/${row.task}`} className="gate-row">
+							<a
+								href={taskPath(row.project, row.task)}
+								onClick={(e) => navClick(e, navigate)}
+							>
+								{`${slotRowName(row)} · ${row.project} · ${slotClassLabel(row.class)} · ${slotRowTime(row, now, "holder")}`}
+							</a>
+						</p>
+					))}
+					{waiters.length > 0 && <h3>Waiting</h3>}
+					{waiters.map((row, i) => {
+						// A reserved row is no longer queue-waiting: the hand-off text
+						// takes the time slot, so the line never runs two facts into
+						// each other (OTTR-1670 blind-shot finding).
+						const reserved = slotReservedText(row, now);
+						const stale =
+							row.claimedAt !== null &&
+							now - row.claimedAt >= SLOT_RESERVED_WARN_MS;
+						const time = reserved ?? slotRowTime(row, now, "queued");
+						return (
+							<p
+								key={`${row.project}/${row.task}`}
+								className="gate-row"
+								data-level={stale ? "warn" : undefined}
+							>
+								{`#${i + 1} `}
+								<a
+									href={taskPath(row.project, row.task)}
+									onClick={(e) => navClick(e, navigate)}
+								>
+									{`${slotRowName(row)} · ${row.project} · ${slotClassLabel(row.class)} · ${time}`}
+								</a>
+							</p>
+						);
+					})}
+					{chip.reason !== null && (
+						<p className="gate-warn">
+							<Mark kind="needs" /> {chip.reason}
+						</p>
+					)}
+				</section>
+			</div>
+		</>
+	);
+}
+
 /** Overview indicators in the app bar; the button opens the detail popover (agents and quota).
  *  While any container warns, a warning link to the System view sits beside the button. */
 export function SystemBar({
 	tasks,
 	maxTotal,
 	slotsUsed,
+	gateSlots,
 	quota,
 	serviceQuotas,
 	navigate,
@@ -1470,6 +1600,10 @@ export function SystemBar({
 	maxTotal: number | null;
 	/** OTTR-1143: the scheduler's own slot count; absent on frames from an older server. */
 	slotsUsed?: number;
+	/** OTTR-1670: the shared test slot's holders and waiters for the bar's own
+	 *  indicator; absent on frames from an older server, and the bar then renders
+	 *  no indicator. */
+	gateSlots?: GateSlotFrame;
 	quota: QuotaState | null;
 	serviceQuotas?: StateResponse["serviceQuotas"];
 	/** Plain-click navigation to a view path (see navClick). */
@@ -1493,6 +1627,8 @@ export function SystemBar({
 	const quotaPct = tightest?.usedPct ?? null;
 	const quotaLevel = loadLevel(quotaPct);
 	const quotaGone = tightest === null ? null : windowGone(tightest, Date.now());
+	// One capture per render: the slot indicator's ages and warn levels read it.
+	const now = Date.now();
 	// One line per warning container, its first reason only: the System view lists them all.
 	const warned = (system?.containers ?? [])
 		.filter((c) => c.warnings.length > 0)
@@ -1530,6 +1666,9 @@ export function SystemBar({
 				{!hosted && systemQuotaSection(quota)}
 				{!hosted && <ServiceQuotas sources={serviceQuotas} now={Date.now()} />}
 			</div>
+			{/* OTTR-1670: the test-slot pair sits between the agents meters and the
+			    warning link; absent while the frame carries no slot view. */}
+			{gateSlots !== undefined && gateSlotIndicator(gateSlots, now, navigate)}
 			{/* Outside the meters button: a link cannot nest in a button. Rendered only while a
 			    container warns, so the bar stays grey at rest. */}
 			{warned !== "" && !hosted && (
@@ -5209,6 +5348,7 @@ export function ProjectBoard({
 	tick,
 	foreignDeps,
 	foreignHolds,
+	slotHeld,
 	userLayer,
 	navigate,
 }: {
@@ -5235,6 +5375,9 @@ export function ProjectBoard({
 	 * dependency's hold reads its own project's reviews and resolver; absent keeps
 	 * the plain wording. */
 	foreignHolds?: (id: string) => DepHoldContext | null;
+	/** OTTR-1670: the "project/id" keys of the cards that hold the shared test
+	 *  slot; the card's meta line then wears the slot chip. Absent renders none. */
+	slotHeld?: ReadonlySet<string>;
 	/** The provisioned user layer; absent before the first provisioning answer, and absent
 	 *  in hosted mode (the operator owns the workers' layer), so the markers stay out. */
 	userLayer?: ProvisioningResponse["userLayer"] | null;
@@ -5934,6 +6077,7 @@ export function ProjectBoard({
 								filtering={q !== ""}
 								draining={draining}
 								tick={tick}
+								slotHeld={slotHeld}
 							/>
 						</section>
 					);
@@ -7377,6 +7521,7 @@ export function LaneCol({
 	deltas,
 	open,
 	unread,
+	slotHeld,
 	onReorder,
 	filtering,
 	draining,
@@ -7443,6 +7588,9 @@ export function LaneCol({
 	deltas: Map<string, number>;
 	open: (id: string, project?: string) => void;
 	unread: (t: TaskCard) => boolean;
+	/** OTTR-1670: the "project/id" keys of the cards that hold the shared test
+	 *  slot; the card's meta line then wears the slot chip. Absent renders none. */
+	slotHeld?: ReadonlySet<string>;
 	onReorder: (dragId: string, beforeId: string | null) => Promise<boolean>;
 	filtering: boolean;
 	/** True while an update holds new turns (POST /api/drain): queued cards wait for the restart. */
@@ -7708,6 +7856,7 @@ export function LaneCol({
 			}
 			drag={drags.get(t.id)}
 			tick={tick}
+			slotHeld={slotHeld?.has(`${t.project}/${t.id}`)}
 		/>
 	);
 	// Done lane: unseen answers pin above a divider; read cards keep landing order (stable
@@ -19681,6 +19830,15 @@ function AppMainContent(p: {
 			onNotice={setNotice}
 			draining={draining}
 			tick={tick}
+			slotHeld={
+				state.gateSlots === undefined
+					? undefined
+					: new Set(
+							gateSlotHolders(state.gateSlots).map(
+								(row) => `${row.project}/${row.task}`,
+							),
+						)
+			}
 			userLayer={prov.data?.userLayer ?? null}
 		/>
 	);
@@ -21191,6 +21349,7 @@ export function App() {
 							tasks={tasks}
 							maxTotal={state.maxTotal}
 							slotsUsed={state.slotsUsed}
+							gateSlots={state.gateSlots}
 							quota={state.quota}
 							serviceQuotas={state.serviceQuotas}
 							navigate={navigate}

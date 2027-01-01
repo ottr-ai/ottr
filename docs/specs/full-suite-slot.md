@@ -918,3 +918,14 @@ same field by field; a holder that asks again is granted without a fetch; a
 turn that is not first in the queue does not fetch; after the rebase the
 same turn answers "granted"; a failed fetch grants and logs; the tool
 prints the stale text and stamps no board-queue hold.
+## State frame view (OTTR-1670)
+
+Every `/api/state` frame carries an optional `gateSlots` view. Older servers
+omit the field, and the UI then renders no indicator. The view holds the
+suite-slot capacity (`slots`) and one row per holder and waiter, holders
+first. Each row names `kind` (`"holder"` or `"queued"`), `project`, `task`,
+`class`, its time in `at`, the queue claim stamp in `claimedAt` (holder rows
+ship `null`), and `title`. The title resolves from the frame's own card
+index, so a project the board no longer serves ships `title: null`, and the
+UI shows the id alone. The UI renders a list of slots (never one fixed
+slot), reads no new route, and updates through the existing state stream.

@@ -9,6 +9,8 @@ import { parseUsage } from "../quota.ts";
 import { FINDINGS_HOLD, PUSH_HOLD } from "../scheduler.ts";
 import fc from "../test/properties.ts";
 import type {
+	GateSlotFrame,
+	GateSlotSlotRow,
 	PerfMetrics,
 	PerfStat,
 	ProjectView,
@@ -36,11 +38,15 @@ import {
 } from "../types.ts";
 // Static: cardIndex.ts and status.ts touch no browser global at load.
 import { buildCardIndex } from "./cardIndex.ts";
+// Static: gateSlots.ts is the pure slot view model; no browser global at load.
+import { gateSlotChip, SLOT_MUTATION_WARN_MS } from "./gateSlots.ts";
 import type { Act } from "./kit.tsx";
 // Static: models.ts touches no browser global at load, so hoisting is safe.
 import { resetCatalogCache } from "./models.ts";
 // Static: notify.ts reads localStorage only when called, never at load.
 import { loadAskDrafts, saveAskDraft } from "./notify.ts";
+// Static: route.ts builds path strings only; no browser global at load.
+import { taskPath } from "./route.ts";
 import { ServiceQuotas } from "./serviceQuotas.tsx";
 // Static: status.ts touches no browser global at load.
 import { bellAlarms, projectGraph, statusLine } from "./status.ts";
@@ -18604,6 +18610,206 @@ describe("service quotas in the overview", () => {
 				expect(document.body.textContent).not.toContain("%");
 			}),
 		);
+	});
+});
+
+describe("test slot indicator in the bar", () => {
+	// The component reads Date.now() per render, so the fixtures derive their
+	// stamps from the same clock; the offsets keep the elapsed words exact.
+	const now = Date.now();
+	const row = (over: Partial<GateSlotSlotRow>): GateSlotSlotRow => ({
+		kind: "holder",
+		project: "proj",
+		task: "t1",
+		class: "suite",
+		at: now - 180_000,
+		claimedAt: null,
+		title: "Task one",
+		...over,
+	});
+	const frame = (slots: number, rows: GateSlotSlotRow[]): GateSlotFrame => ({
+		slots,
+		rows,
+	});
+	const bar = (gateSlots?: GateSlotFrame) =>
+		parseMarkup(
+			renderToStaticMarkup(
+				<SystemBar
+					tasks={[]}
+					maxTotal={3}
+					quota={null}
+					gateSlots={gateSlots}
+					hosted={false}
+					navigate={() => {}}
+				/>,
+			),
+		);
+
+	test("an older server's frame renders no indicator", () => {
+		const document = bar();
+		expect(document.querySelector(".gate-meters")).toBeNull();
+		expect(document.querySelector("#gate-detail")).toBeNull();
+		expect(document.body.textContent).not.toContain("Test slot");
+	});
+
+	test("an idle slot reads idle with its capacity", () => {
+		const document = bar(frame(1, []));
+		const button = document.querySelector(".gate-meters");
+		expect(button?.getAttribute("data-level")).toBe("ok");
+		expect(button?.getAttribute("aria-label")).toBe(
+			"Test slot: idle, 0 of 1 test slots in use",
+		);
+		// The idle mark is the queued circle: no path, no alarm shape.
+		expect(button?.querySelector("svg path")).toBeNull();
+		expect(document.querySelector(".gate-meters .sb-big")?.textContent).toBe(
+			"0/1",
+		);
+		expect(document.querySelector(".gate-meters .sb-lbl")?.textContent).toBe(
+			"Tests idle",
+		);
+		expect(document.querySelector("#gate-detail")?.textContent).toContain(
+			"No test runs now",
+		);
+	});
+
+	test("a busy slot names its holder and numbers its waiters", () => {
+		const document = bar(
+			frame(1, [
+				row({}),
+				row({
+					kind: "queued",
+					task: "t2",
+					title: "Second",
+					at: now - 60_000,
+				}),
+				row({
+					kind: "queued",
+					task: "t3",
+					title: "Third",
+					at: now - 30_000,
+				}),
+			]),
+		);
+		const button = document.querySelector(".gate-meters");
+		expect(button?.getAttribute("aria-label")).toBe(
+			"Test slot: 1 of 1 test slots in use, 2 waiting",
+		);
+		expect(document.querySelector(".gate-meters .sb-big")?.textContent).toBe(
+			"1/1",
+		);
+		expect(document.querySelector(".gate-meters .sb-lbl")?.textContent).toBe(
+			"2 waiting",
+		);
+		const detail = document.querySelector("#gate-detail");
+		expect(detail?.textContent).toContain("1 of 1 test slots in use.");
+		expect(detail?.textContent).toContain("2 waiting.");
+		// Holders first, then the queue in order; every row links its card.
+		expect(
+			[...(detail?.querySelectorAll("a") ?? [])].map((a) =>
+				a.getAttribute("href"),
+			),
+		).toEqual([
+			taskPath("proj", "t1"),
+			taskPath("proj", "t2"),
+			taskPath("proj", "t3"),
+		]);
+		expect(detail?.textContent).toContain(
+			"Task one · proj · full tests · holding 3m",
+		);
+		expect(detail?.textContent).toContain("Waiting");
+		expect(detail?.textContent).toContain("#1");
+		expect(detail?.textContent).toContain(
+			"Second · proj · full tests · waiting",
+		);
+	});
+
+	test("two holders fill two slots", () => {
+		const document = bar(
+			frame(2, [
+				row({}),
+				row({ task: "t2", title: "Second", at: now - 60_000 }),
+			]),
+		);
+		expect(document.querySelector(".gate-meters .sb-big")?.textContent).toBe(
+			"2/2",
+		);
+		expect(
+			document.querySelector(".gate-meters")?.getAttribute("aria-label"),
+		).toBe("Test slot: 2 of 2 test slots in use, 0 waiting");
+	});
+
+	test("a claimed but unstarted card reads as reserved and goes stale past the limit", () => {
+		const document = bar(
+			frame(1, [
+				row({}),
+				row({
+					kind: "queued",
+					task: "APP-9",
+					title: null,
+					at: now - 700_000,
+					claimedAt: now - 700_000,
+				}),
+			]),
+		);
+		const detail = document.querySelector("#gate-detail");
+		// The holder row still leads with its title.
+		expect(detail?.querySelector("a")?.textContent).toContain("Task one");
+		expect(detail?.textContent).toContain(
+			"reserved for APP-9, not started for",
+		);
+		expect(detail?.querySelector('.gate-row[data-level="warn"]')).not.toBe(
+			null,
+		);
+		const fresh = bar(
+			frame(1, [
+				row({}),
+				row({
+					kind: "queued",
+					task: "APP-9",
+					title: null,
+					at: now - 60_000,
+					claimedAt: now - 60_000,
+				}),
+			]),
+		);
+		expect(fresh.querySelector('.gate-row[data-level="warn"]')).toBeNull();
+		expect(fresh.querySelector("#gate-detail")?.textContent).toContain(
+			"reserved for APP-9",
+		);
+	});
+
+	test("a long mutation hold warns the button with the reason", () => {
+		const stale = frame(1, [
+			row({ class: "mutation", at: now - SLOT_MUTATION_WARN_MS - 60_000 }),
+		]);
+		const document = bar(stale);
+		const button = document.querySelector(".gate-meters");
+		expect(button?.getAttribute("data-level")).toBe("warn");
+		// The needs triangle rides the button: shape, not color alone.
+		expect(button?.querySelector("svg path")).not.toBe(null);
+		const reason = gateSlotChip(stale, now).reason;
+		expect(reason).not.toBe(null);
+		expect(button?.getAttribute("aria-label")).toContain(reason ?? "");
+		expect(document.querySelector("#gate-detail")?.textContent).toContain(
+			reason ?? "",
+		);
+	});
+
+	test("a card holding the slot wears the slot chip; others do not", () => {
+		const task = cardFixture({ id: "t1", stage: "todo", state: "queued" });
+		const held = renderToStaticMarkup(
+			<LaneCol
+				{...laneColBase}
+				stage="todo"
+				tasks={[task]}
+				slotHeld={new Set(["proj/t1"])}
+			/>,
+		);
+		expect(held).toContain('class="slot-chip">Test slot<');
+		const plain = renderToStaticMarkup(
+			<LaneCol {...laneColBase} stage="todo" tasks={[task]} />,
+		);
+		expect(plain).not.toContain("slot-chip");
 	});
 });
 

@@ -1,5 +1,6 @@
 // Shared contract for omp-task-tracker. Every module imports its types from here.
 
+import type { GateSlotClass } from "./gateSlot.ts";
 import type { CommitIdentity } from "./gitIdentity.ts";
 import type { TokenUsage } from "./hosted.ts";
 import type { DeadSignIn } from "./login.ts";
@@ -1900,6 +1901,32 @@ export interface HostFault {
 	at: number;
 }
 
+/** OTTR-1670: one test-slot row of the state frame. Holders and waiters share
+ *  the shape; kind tells them apart. */
+export interface GateSlotSlotRow {
+	kind: "holder" | "queued";
+	project: string;
+	task: string;
+	class: GateSlotClass;
+	/** Holder: epoch ms when the slot was acquired. Queued: when the wait began. */
+	at: number;
+	/** Queued rows the scheduler handed a freed slot to: set once, until the
+	 *  card's first acquire grants (the OTTR-1456 jam). Holder rows are null. */
+	claimedAt: number | null;
+	/** The card's title resolved from the frame's own card index; null when the
+	 *  board cannot serve the project (removed while its card held the slot —
+	 *  hosted viewers cannot see removed projects). The UI then shows the id. */
+	title: string | null;
+}
+
+/** OTTR-1670: the state frame's test-slot view: every holder, the ordered
+ *  queue, and the suite-slot capacity (OTTR-1552). Absent on frames from an
+ *  older server; the UI then renders no indicator. */
+export interface GateSlotFrame {
+	slots: number;
+	rows: GateSlotSlotRow[];
+}
+
 export interface StateResponse {
 	projects: ProjectView[];
 	/** Every project's open cards plus its Done window (OTTR-965): the newest DONE_PAGE
@@ -1917,6 +1944,9 @@ export interface StateResponse {
 	 *  card list is not a snapshot across projects, so its own sum can exceed the cap.
 	 *  Absent on frames from an older server; the UI then counts the frame's own cards. */
 	slotsUsed?: number;
+	/** OTTR-1670: the shared test slot's holders and waiters for the top-bar
+	 *  indicator; absent on frames from an older server. */
+	gateSlots?: GateSlotFrame;
 	/** True when a review's findings are checked by a second model before they become cards. */
 	reviewCheck: boolean;
 	/** True when a finished work card is checked by a second model before it enters the merge queue. */
