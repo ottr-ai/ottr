@@ -1403,7 +1403,9 @@ describe("a merge turn's rebase loads the LFS files origin moved in (OTTR-1684)"
 		const f = await mergeFixture();
 		try {
 			const before = await run(f.wt, "rev-parse", "refs/heads/ott/x");
-			const r = await tryRun(f.wt, "rebase", "origin/main");
+			// The rebase writes the replayed commit, so it carries its own identity:
+			// a runner without one fails it with "unable to auto-detect email address".
+			const r = await tryRun(f.wt, ...id, "rebase", "origin/main");
 			expect(r.code).not.toBe(0);
 			// A turn's checkout holds no origin credentials, so the smudge cannot
 			// download the object: the filter fails and names itself.
@@ -1438,7 +1440,8 @@ describe("a merge turn's rebase loads the LFS files origin moved in (OTTR-1684)"
 				tip: await run(f.main, "rev-parse", "refs/remotes/origin/main"),
 				log: (line) => void lines.push(line),
 			});
-			const r = await tryRun(f.wt, "rebase", "origin/main");
+			// The rebase writes the replayed commit, so it carries its own identity.
+			const r = await tryRun(f.wt, ...id, "rebase", "origin/main");
 			expect(r.code).toBe(0);
 			expect(readFileSync(join(f.wt, ART), "utf8")).toBe(ART_BYTES);
 			expect(readFileSync(join(f.wt, SPRITE), "utf8")).toBe(BYTES);
@@ -1501,7 +1504,7 @@ describe("a merge turn's rebase loads the LFS files origin moved in (OTTR-1684)"
 				`! 1 of 1 missing LFS file(s) did not load: [${f.artOid}] Object does not exist: [404] Object does not exist`,
 			]);
 			// The checkout decides, as at a card start: the object is still missing.
-			await tryRun(f.wt, "rebase", "origin/main");
+			await tryRun(f.wt, ...id, "rebase", "origin/main");
 			const art = existsSync(join(f.wt, ART))
 				? readFileSync(join(f.wt, ART), "utf8")
 				: "";
