@@ -957,52 +957,48 @@ describe("planted unix sockets", () => {
 });
 
 describe("planted unreadable entries", () => {
-	test(
-		"a 000-mode dir and an unreadable managed file are skipped, mirror off and on",
-		async () => {
-			const home = freshDir("hostile-home");
-			mkdirSync(join(home, ".gradle", "init.d"), { recursive: true });
-			mkdirSync(join(home, ".m2"), { recursive: true });
-			// The shapes the look-before-you-open rule exists for: a
-			// directory of mode 000 at the script name, and a regular
-			// managed file this uid cannot read.
-			const hostileDir = join(home, GRADLE_SCRIPT);
-			mkdirSync(hostileDir);
-			chmodSync(hostileDir, 0o000);
-			const unreadable = join(home, ".m2", "settings.xml");
-			writeFileSync(unreadable, MANAGED_MARKER);
-			chmodSync(unreadable, 0o000);
-			const downPort = await releasedPort();
+	test("a 000-mode dir and an unreadable managed file are skipped, mirror off and on", async () => {
+		const home = freshDir("hostile-home");
+		mkdirSync(join(home, ".gradle", "init.d"), { recursive: true });
+		mkdirSync(join(home, ".m2"), { recursive: true });
+		// The shapes the look-before-you-open rule exists for: a
+		// directory of mode 000 at the script name, and a regular
+		// managed file this uid cannot read.
+		const hostileDir = join(home, GRADLE_SCRIPT);
+		mkdirSync(hostileDir);
+		chmodSync(hostileDir, 0o000);
+		const unreadable = join(home, ".m2", "settings.xml");
+		writeFileSync(unreadable, MANAGED_MARKER);
+		chmodSync(unreadable, 0o000);
+		const downPort = await releasedPort();
 
-			// Mirror off: the delete paths lstat first, see no regular
-			// readable file, and never open the hostile names.
-			const down = await wiring({
-				home,
-				hostsPath: join(freshDir("hostile-down-hosts"), "etc-hosts"),
-				dataDir: freshDir("hostile-down-data"),
-				npmPort: downPort,
-				mavenPort: downPort,
-			});
-			expect(down.wired).toEqual([]);
+		// Mirror off: the delete paths lstat first, see no regular
+		// readable file, and never open the hostile names.
+		const down = await wiring({
+			home,
+			hostsPath: join(freshDir("hostile-down-hosts"), "etc-hosts"),
+			dataDir: freshDir("hostile-down-data"),
+			npmPort: downPort,
+			mavenPort: downPort,
+		});
+		expect(down.wired).toEqual([]);
 
-			// Readable again (still foreign shapes), mirror on: the wiring
-			// checks the entries without opening them away.
-			chmodSync(hostileDir, 0o755);
-			chmodSync(unreadable, 0o644);
-			const up = await wiring({
-				home,
-				hostsPath: join(freshDir("hostile-up-hosts"), "etc-hosts"),
-				dataDir: freshDir("hostile-up-data"),
-				npmPort: await listenOnEphemeralPort(),
-				mavenPort: await listenOnEphemeralPort(),
-			});
-			expect(up.wired).toEqual([]);
+		// Readable again (still foreign shapes), mirror on: the wiring
+		// checks the entries without opening them away.
+		chmodSync(hostileDir, 0o755);
+		chmodSync(unreadable, 0o644);
+		const up = await wiring({
+			home,
+			hostsPath: join(freshDir("hostile-up-hosts"), "etc-hosts"),
+			dataDir: freshDir("hostile-up-data"),
+			npmPort: await listenOnEphemeralPort(),
+			mavenPort: await listenOnEphemeralPort(),
+		});
+		expect(up.wired).toEqual([]);
 
-			expect(lstatSync(hostileDir).isDirectory()).toBe(true);
-			expect(readFileSync(unreadable, "utf8")).toContain(MANAGED_MARKER);
-		},
-		20_000,
-	);
+		expect(lstatSync(hostileDir).isDirectory()).toBe(true);
+		expect(readFileSync(unreadable, "utf8")).toContain(MANAGED_MARKER);
+	}, 20_000);
 });
 
 describe("board ca read", () => {

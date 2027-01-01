@@ -437,7 +437,8 @@ function safeReadText(path: string): string | null {
  */
 function nameOccupied(dirFd: number, name: string): boolean {
 	return (
-		lstatSync(`${viaFd(dirFd)}/${name}`, { throwIfNoEntry: false }) !== undefined
+		lstatSync(`${viaFd(dirFd)}/${name}`, { throwIfNoEntry: false }) !==
+		undefined
 	);
 }
 
