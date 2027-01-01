@@ -16440,9 +16440,13 @@ Do not push: the server pushes with its stored credentials.`;
 		// the cause when the loop held nothing (a short rate limit, a missing check
 		// model); null on a pre-pick hold, where no run reached the provider.
 		let lastResult: RunResult | null = null;
-		// The last attempt's parsed verdict when the board rejected its account of the
-		// earlier blockers; null after any other failure.
+		// A parsed verdict the board could not apply yet, with the attempt it came
+		// from. Kept across attempts (operator decision 2027-01-01, OTTR-1571): a
+		// later failed attempt must not lose it, so the flow applies it after the
+		// loop when at least one blocker remains. Replaced only by a newer parsed
+		// verdict, never cleared by a bare failure.
 		let unaccounted: {
+			attempt: number;
 			verdict: WorkCheckVerdict;
 			split: WorkCheckSplit;
 		} | null = null;
@@ -16490,7 +16494,6 @@ Do not push: the server pushes with its stored credentials.`;
 			attempts = attempt;
 			lastResult = ran.result;
 			const out = workAttemptOutcome(ran.result);
-			unaccounted = null;
 			if (out.verdict !== null) {
 				// OTTR-1415 send-back 2: reduce the verdict to the entries accounting
 				// accepts before any set derivation, so the citation gate, accounting,
@@ -16528,21 +16531,13 @@ Do not push: the server pushes with its stored credentials.`;
 							stale: staleAll,
 							head: head ?? "HEAD",
 						});
-						if (citationRetries < WORK_CHECK_MAX_CITATION_RETRIES) {
-							citationRetries++;
-							feedback = message;
-							maxAttempts = Math.max(maxAttempts, attempt + 1);
-							await st.log(
-								`! work check attempt ${attempt} failed: ${message}`,
-							);
-							await st.log(
-								`- work check citation retry ${citationRetries}/${WORK_CHECK_MAX_CITATION_RETRIES}: ${staleCount} blocker(s) cite code head ${head} does not contain`,
-							);
-							continue;
-						}
-						// Retry spent: drop every stale entry. A stale re-quote that took an
-						// earlier id drops that id from the open list too (send-back 1), so
-						// accounting cannot restore the blocker from its stored quote.
+						// Drop the stale entries before the retry, not only once the retry
+						// budget spends (operator decision 2027-01-01, OTTR-1571): the
+						// survivors stay as this flow's held fallback, so a later failed
+						// attempt hands them back instead of losing them. A stale re-quote
+						// that took an earlier id drops that id from the open list too
+						// (send-back 1), so accounting cannot restore the blocker from its
+						// stored quote.
 						const dropIds = new Set(
 							staleAll.flatMap((s) => (s.id === undefined ? [] : [s.id])),
 						);
@@ -16583,6 +16578,20 @@ Do not push: the server pushes with its stored credentials.`;
 						await st.log(
 							`- work check: dropped ${staleCount} stale blocker(s) whose cited code head ${head} does not contain: ${why}`,
 						);
+						if (citationRetries < WORK_CHECK_MAX_CITATION_RETRIES) {
+							citationRetries++;
+							feedback = message;
+							maxAttempts = Math.max(maxAttempts, attempt + 1);
+							if (split.blockers.length > 0)
+								unaccounted = { attempt, verdict: verdictNow, split };
+							await st.log(
+								`! work check attempt ${attempt} failed: ${message}`,
+							);
+							await st.log(
+								`- work check citation retry ${citationRetries}/${WORK_CHECK_MAX_CITATION_RETRIES}: ${staleCount} blocker(s) cite code head ${head} does not contain`,
+							);
+							continue;
+						}
 					}
 				}
 				const accountingError = workCheckAccountingError(
@@ -16609,7 +16618,7 @@ Do not push: the server pushes with its stored credentials.`;
 					);
 					return false;
 				}
-				unaccounted = { verdict: verdictNow, split };
+				unaccounted = { attempt, verdict: verdictNow, split };
 				out.failed = accountingError;
 				out.formatError = accountingError;
 			}
@@ -16675,41 +16684,47 @@ Do not push: the server pushes with its stored credentials.`;
 			if (attempt < 2) continue;
 			break;
 		}
-		// An account still incomplete after the format retries parks nothing (OTTR-1363):
-		// the board keeps every unaccounted blocker open and applies the verdict as valid,
-		// so the card goes back with them. Parse, provider, and hold failures park below.
-		if (checkFailed !== null && hold === null && unaccounted !== null) {
+		// A held parsed verdict applies on any failure ending (operator decision
+		// 2027-01-01, OTTR-1571): a later attempt that failed — a provider error or a
+		// usage hold — must not lose an earlier attempt's parsed blockers, so the card
+		// goes back with them at once instead of requeueing or parking. At least one
+		// blocker must remain for the agent: a raise the board accepted, or a carried
+		// blocker the verdict kept open (OTTR-1363's send-back). Nothing remains keeps
+		// today's endings: requeue, hold, or park below, so a failed check never
+		// becomes a pass.
+		if (checkFailed !== null && unaccounted !== null) {
 			const keep = keepUnaccountedOpen(
 				unaccounted.verdict,
 				open,
 				unaccounted.split.blockers,
 				priorLog,
 			);
-			const retries = `${formatRetries} format ${formatRetries === 1 ? "retry" : "retries"}`;
-			await st.log(
-				keep.kept.length > 0
-					? `- work check: verdict still did not account for blocker ${keep.kept.join(", ")} after ${retries}; the board keeps them open`
-					: `- work check: verdict still held invalid fixed or stillOpen entries after ${retries}; the board dropped them`,
-			);
-			await applyWorkCheckVerdict(
-				st,
-				cur,
-				head,
-				checkModel,
-				fromRole,
-				open,
-				priorLog,
-				warn,
-				checkStart,
-				checkMs,
-				keep.verdict,
-				unaccounted.split,
-				// A blocker dropped as stale on an earlier attempt keeps its mark here too
-				// (OTTR-1415 send-back 1): the restored set was gated, and the drop must
-				// not lose its record when this fallback applies.
-				staleMark,
-			);
-			return false;
+			if (unaccounted.split.blockers.length > 0 || keep.kept.length > 0) {
+				await st.log(
+					keep.kept.length > 0
+						? `- work check: verdict still did not account for blocker ${keep.kept.join(", ")}; the board keeps attempt ${unaccounted.attempt}'s blockers open after the later failure: ${checkFailed}`
+						: `- work check: verdict still held invalid fixed or stillOpen entries; the board keeps attempt ${unaccounted.attempt}'s blockers open after the later failure: ${checkFailed}`,
+				);
+				await applyWorkCheckVerdict(
+					st,
+					cur,
+					head,
+					checkModel,
+					fromRole,
+					open,
+					priorLog,
+					warn,
+					checkStart,
+					checkMs,
+					keep.verdict,
+					unaccounted.split,
+					// A blocker dropped as stale on an earlier attempt keeps its mark here
+					// too (OTTR-1415 send-back 1): the restored set was gated, and the
+					// drop must not lose its record when this fallback applies.
+					staleMark,
+				);
+				return false;
+			}
 		}
 		if (checkFailed !== null) {
 			const format =

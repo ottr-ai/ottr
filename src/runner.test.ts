@@ -614,6 +614,7 @@ describe("buildOmpArgs", () => {
 		const overlay = Bun.YAML.parse(readFileSync(path, "utf8")) as {
 			bash?: { autoBackground?: { enabled?: unknown } };
 			async?: { printWake?: unknown };
+			retry?: { maxRetries?: unknown };
 		};
 		// omp 19.4.10 removed bash.autoBackground.*; the pinned 19.8.14 ignores the
 		// unknown overlay key (never rejected). The key stays because src/prompts.ts
@@ -626,6 +627,11 @@ describe("buildOmpArgs", () => {
 		// keep running after the reply to wake on job results. The explicit false is
 		// the load-bearing key on the pinned 19.8.14; on omp < 19.4.10 it is a no-op.
 		expect(overlay.async?.printWake).toBe(false);
+		// The pinned 19.8.14's retry.maxRetries defaults to 10; against a provider's
+		// parallel-request limit (z.ai 429, type 1302) it waits 30 s between retries,
+		// so 10 attempts gave up after about 8 minutes and ended turns mid-work
+		// (2027-01-01). The overlay raises the cap so a multi-minute limit rides out.
+		expect(overlay.retry?.maxRetries).toBe(40);
 	});
 
 	test("configOverlayPaths lists --config values in order, a dangling flag stays empty", () => {

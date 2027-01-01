@@ -207,6 +207,28 @@ rule: every blocker stops the merge.
 - A direction older than the 20 stored runs is gone.
 - The order of directions is the order of the runs.
 
+## Provider limits and held verdicts (operator decision, 2027-01-01)
+
+A provider's limit for parallel requests (z.ai 429, type 1302) stopped four cards on
+2027-01-01. Each stopped turn saw exactly 11 refusals in a row about 48 s apart: about
+18 s until the refusal, then omp's 30 s retry wait. That is omp's own cap: `retry.maxRetries`
+defaults to 10, so omp gives up after about 8 minutes. omp already waits correctly for
+this error; it only stops too early. The board's `extension/run.yml` overlay therefore
+sets `retry.maxRetries: 40`, and the operator caps parallel cards with the existing
+`maxTotal` setting. The two check roles are each other's fallback in the agent settings
+(AGEN-348), so a check model at its limit or refusal moves to the other model inside
+the run.
+
+A later failed check attempt must not lose an earlier attempt's parsed blockers
+(OTTR-1571). The flow keeps the last parsed verdict it could not apply — stale entries
+dropped at the citation retry, or a verdict an accounting rejection held — and after the
+attempt loop it applies it when the last attempt failed for any reason, a usage hold
+included, but only when at least one blocker remains for the agent: a raise the board
+accepted, or a carried blocker the verdict kept open (OTTR-1363's send-back). The card
+goes back to its agent at once, and the log names the attempt the blockers come from and
+the later failure. With no blocker left, the requeue, hold, or park stays as before, so a
+failed check never becomes a pass.
+
 ## Error cases
 
 - A provider-side check failure that names an environmental cause — a usage limit, a

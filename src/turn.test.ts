@@ -22998,7 +22998,7 @@ describe("work card check", () => {
 		expect(text).toContain(`work check attempt 3 failed: ${reason}`);
 		expect(text).toContain(`work check format retry 2/2: ${reason}`);
 		expect(text).toContain(
-			"- work check: verdict still did not account for blocker 1 after 2 format retries; the board keeps them open",
+			"- work check: verdict still did not account for blocker 1; the board keeps attempt 3's blockers open after the later failure: the work check did not account for earlier blocker 1",
 		);
 	});
 
@@ -23162,6 +23162,213 @@ describe("work card check", () => {
 		);
 		const text = await logText(store, task.id);
 		expect(text).toContain("dropped 1 stale blocker");
+	});
+
+	// Operator decision 2027-01-01 (OTTR-1571): a later failed check attempt must not
+	// lose an earlier attempt's parsed blockers. The held verdict applies after the
+	// loop on any failure ending when at least one blocker remains.
+	test("a citation retry that ends in a rate limit sends the card back with the surviving blocker", async () => {
+		const head = { sha: "sha1" };
+		const staleBlocker = {
+			finding: "src/turn.ts:2 checks a target without a fetch",
+			quote: "const target = resolveTarget(id, { fetch: false });",
+		};
+		const works = [
+			runResult({
+				outcome: {
+					status: "ready",
+					summary: "did it",
+					details: `checked dispatch\n${staleBlocker.quote}\n`,
+				} satisfies Outcome,
+			}),
+		];
+		const twoBlockers = runResult({
+			finalText: JSON.stringify({
+				blockers: [
+					{ finding: "tests were weakened", quote: "const x = 1;" },
+					staleBlocker,
+				],
+				fixed: [],
+				notes: [],
+			}),
+		});
+		const rate1302 = runResult({
+			exitCode: 1,
+			sawTerminalEnd: false,
+			stderrTail:
+				"omp exited with code 1 before finishing: 429 Rate limit reached for requests (type=1302)\n",
+		});
+		const { store, record, loop } = await workCheckCase(
+			head,
+			[twoBlockers, rate1302],
+			{
+				// The head's src/turn.ts no longer holds the stale quote.
+				showFile: async (_wt, _ref, path) =>
+					path === "src/turn.ts" ? "const a = 1;\nconst c = 3;\n" : null,
+			},
+			works,
+		);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		// Work + the two-blocker check + the citation retry that hit the limit.
+		expect(record.runs).toHaveLength(3);
+		// The card goes back to its agent at once: no park, no requeue hold.
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("queued");
+		expect(after.needsReason).toBeNull();
+		expect(after.holdUntil).toBeNull();
+		expect(after.workCheckSendbacks).toBe(1);
+		expect(after.pendingPrompt).toContain(
+			"1. tests were weakened\n   quote: const x = 1;",
+		);
+		expect(after.pendingPrompt).not.toContain(
+			"checks a target without a fetch",
+		);
+		expect(after.workCheckLog).toHaveLength(1);
+		expect(after.workCheckLog[0]!.outcome).toBe("blockers");
+		expect(after.workCheckLog[0]!.blockers).toEqual([
+			{ finding: "tests were weakened", quote: "const x = 1;", id: 1 },
+		]);
+		const text = await logText(store, task.id);
+		expect(text).toContain(
+			"- work check: dropped 1 stale blocker(s) whose cited code head sha1 does not contain",
+		);
+		expect(text).toContain(
+			"- work check: verdict still held invalid fixed or stillOpen entries; the board keeps attempt 1's blockers open after the later failure: ",
+		);
+		expect(text).toContain("429 Rate limit reached for requests (type=1302)");
+	});
+
+	test("a usage-limit hold after a citation retry sends the card back with the surviving blocker", async () => {
+		const head = { sha: "sha1" };
+		const staleBlocker = {
+			finding: "src/turn.ts:2 checks a target without a fetch",
+			quote: "const target = resolveTarget(id, { fetch: false });",
+		};
+		const works = [
+			runResult({
+				outcome: {
+					status: "ready",
+					summary: "did it",
+					details: `checked dispatch\n${staleBlocker.quote}\n`,
+				} satisfies Outcome,
+			}),
+		];
+		const twoBlockers = runResult({
+			finalText: JSON.stringify({
+				blockers: [
+					{ finding: "tests were weakened", quote: "const x = 1;" },
+					staleBlocker,
+				],
+				fixed: [],
+				notes: [],
+			}),
+		});
+		const usageLimited = runResult({
+			exitCode: 1,
+			sawTerminalEnd: false,
+			providerError:
+				"Codex error event: The usage limit has been reached (code=usage_limit_reached)",
+		});
+		const { store, loop } = await workCheckCase(
+			head,
+			[twoBlockers, usageLimited],
+			{
+				showFile: async (_wt, _ref, path) =>
+					path === "src/turn.ts" ? "const a = 1;\nconst c = 3;\n" : null,
+			},
+			works,
+		);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		// The hold path also applies the held verdict: no park, no hold on the card.
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("queued");
+		expect(after.needsReason).toBeNull();
+		expect(after.holdUntil).toBeNull();
+		expect(after.workCheckSendbacks).toBe(1);
+		expect(after.pendingPrompt).toContain(
+			"1. tests were weakened\n   quote: const x = 1;",
+		);
+		expect(after.workCheckLog).toHaveLength(1);
+		expect(after.workCheckLog[0]!.outcome).toBe("blockers");
+		expect(after.workCheckLog[0]!.blockers).toEqual([
+			{ finding: "tests were weakened", quote: "const x = 1;", id: 1 },
+		]);
+		const text = await logText(store, task.id);
+		expect(text).toContain(
+			"- work check: dropped 1 stale blocker(s) whose cited code head sha1 does not contain",
+		);
+		expect(text).toContain(
+			"; the board keeps attempt 1's blockers open after the later failure: ",
+		);
+		expect(text).toContain("usage limit");
+	});
+
+	test("a citation retry whose only blocker was stale requeues like today, and files no verdict", async () => {
+		const head = { sha: "sha1" };
+		const staleBlocker = {
+			finding: "src/turn.ts:2 checks a target without a fetch",
+			quote: "const target = resolveTarget(id, { fetch: false });",
+		};
+		const works = [
+			runResult({
+				outcome: {
+					status: "ready",
+					summary: "did it",
+					details: `checked dispatch\n${staleBlocker.quote}\n`,
+				} satisfies Outcome,
+			}),
+		];
+		const staleOnly = runResult({
+			finalText: JSON.stringify({
+				blockers: [staleBlocker],
+				fixed: [],
+				notes: [],
+			}),
+		});
+		const rate1302 = runResult({
+			exitCode: 1,
+			sawTerminalEnd: false,
+			stderrTail:
+				"omp exited with code 1 before finishing: 429 Rate limit reached for requests (type=1302)\n",
+		});
+		const { store, record, loop } = await workCheckCase(
+			head,
+			[staleOnly, rate1302],
+			{
+				showFile: async (_wt, _ref, path) =>
+					path === "src/turn.ts" ? "const a = 1;\nconst c = 3;\n" : null,
+			},
+			works,
+		);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		// Nothing valid remains: the environmental requeue stays, no pass, no park.
+		expect(record.runs).toHaveLength(3);
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("queued");
+		expect(after.needsReason).toContain("re-runs the check itself");
+		expect(after.holdUntil).not.toBeNull();
+		expect(after.workCheckSendbacks).toBe(0);
+		expect(after.workCheckLog).toHaveLength(1);
+		expect(after.workCheckLog[0]!.outcome).toBe("error");
+		const text = await logText(store, task.id);
+		// The drop still ran on the failed attempt (red before: the drop happened
+		// only once the retry budget spent).
+		expect(text).toContain(
+			"- work check: dropped 1 stale blocker(s) whose cited code head sha1 does not contain",
+		);
+		expect(text).toContain("429 Rate limit reached for requests (type=1302)");
+		expect(text).not.toContain(
+			"the board keeps attempt 1's blockers open after the later failure",
+		);
 	});
 
 	test("OTTR-1415: an echoed stored quote the head no longer holds is marked stale on its run, and the card proceeds", async () => {
@@ -24162,7 +24369,7 @@ describe("work card check", () => {
 			"3. new issue\n   quote: const z = 3;",
 		);
 		expect(await logText(store, task.id)).toContain(
-			"- work check: verdict still did not account for blocker 2 after 2 format retries; the board keeps them open",
+			"- work check: verdict still did not account for blocker 2; the board keeps attempt 3's blockers open after the later failure: the work check did not account for earlier blocker 2",
 		);
 	});
 
@@ -33929,7 +34136,7 @@ describe("turn survivor round 5 — work card to merging", () => {
 		expect(after.workCheckLog[2]!.outcome).toBe("blockers");
 		expect(after.workCheckLog[2]!.blockers).toEqual([{ ...open, id: 2 }]);
 		expect(await logText(store, task.id)).toContain(
-			"- work check: verdict still did not account for blocker 2 after 2 format retries; the board keeps them open",
+			"- work check: verdict still did not account for blocker 2; the board keeps attempt 3's blockers open after the later failure: the work check did not account for earlier blocker 2",
 		);
 	});
 

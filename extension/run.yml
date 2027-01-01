@@ -10,8 +10,13 @@
 # to true: print mode would keep running after the reply to wake on job results.
 # `async.printWake: false` is the load-bearing key on the pinned 19.8.14 and every later
 # version; it is a no-op on omp < 19.4.10, where the default is already false.
+# `retry.maxRetries: 40` outlives a provider's limit for parallel requests (z.ai 429,
+# type 1302): omp waits 30 s between its retries there, and its default of 10 gave up
+# after about 8 minutes, which ended turns mid-work (2027-01-01, four cards).
 bash:
   autoBackground:
     enabled: false
 async:
   printWake: false
+retry:
+  maxRetries: 40
