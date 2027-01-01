@@ -199,7 +199,13 @@ rule: every blocker stops the merge.
   route and the requeued rerun of a provider-failed check. A plain click stores the
   board's own rethink text as direction; that is no human decision and stays out. A
   send-back text is supervisor-authored, so the since-the-last-check selection never
-  holds one, and the check never reads a decision out of the sent-back text.
+  holds one, and the check never reads a decision out of the sent-back text. The plain
+  click's exclusion compares the complete board text (OTTR-1704), so a typed note that
+  starts with the same first words still rides as a decision.
+- The messages share one budget of 60,000 characters (OTTR-1704): the prompt fills it
+  from the newest message to the oldest one. A message that fits rides complete, and a
+  message that does not fit is cut after 2,000 characters with an ellipsis, as before
+  the budget. The order in the prompt stays oldest first.
 
 ## Accepted limits (operator decision, 2027-01-01)
 - A plain reply or steer reaches only the next check, as today.
@@ -301,5 +307,9 @@ moves to the other model inside the run.
 - A send-back text that quotes a false decision, and the rethink text of a plain click,
   are not in the list.
 - Two directions ride in the order of the runs, oldest first.
+- A 28,689-character message rides complete; past the 60,000-character budget the
+  newest messages ride complete and the older ones are cut after 2,000 characters.
+- A typed note that starts with the board rethink's first words rides as a decision;
+  only the complete board rethink text stays out.
 - The check prompt names the replies "Human messages to the work agent, oldest first"
   with the operator-approved wording of 2026-12-31, and `src/prompts.test.ts` expects it.

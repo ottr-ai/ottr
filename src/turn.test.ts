@@ -95,6 +95,7 @@ import {
 	WORK_CHECK_MAX_SENDBACKS,
 	WORK_CHECK_SENDBACK_OPENING,
 	workCheckOpenBlockers,
+	workCheckRethinkDirection,
 	workCheckSendBack,
 } from "./prompts.ts";
 import { openPullRequest } from "./prs.ts";
@@ -25401,11 +25402,13 @@ describe("work card check", () => {
 	test("the requeued check gets the card's directions too", async () => {
 		const head = { sha: "sha1" };
 		const resetsAt = Date.now() + 3_600_000;
-		const direction = "compare git rev-list output instead of parsing the diff";
+		const older = "compare git rev-list output instead of parsing the diff";
+		const newer = "rename the flag before you fix the list";
 		const { store, record, loop } = await workCheckCase(
 			head,
 			[
 				block("the approach missed the worktrees", "const x = 1;"),
+				block("still no list of worktrees", "const x = 1;"),
 				usageLimited,
 				pass(),
 			],
@@ -25418,7 +25421,10 @@ describe("work card check", () => {
 							label: "5 hours",
 							window: "5h",
 							plan: null,
-							usedPct: record.runs.length >= 2 ? 100 : 40,
+							// The limit hits only the third check attempt, after the two
+							// work runs and the first two checks; the rerun's limit is
+							// expired by the reset below.
+							usedPct: record.runs.length >= 5 ? 100 : 40,
 							resetsAt,
 						},
 					],
@@ -25431,28 +25437,49 @@ describe("work card check", () => {
 		await loop.runTurn(store.name, task.id);
 		// The first check blocks and sends back.
 		expect((await store.getTask(task.id))!.workCheckSendbacks).toBe(1);
-		// The fix lands; the second check hits the usage limit and requeues.
+
+		// The operator's typed direction stamps the round the first ask answered.
+		const afterFirst = (await store.getTask(task.id))!;
+		await store.updateTask(task.id, {
+			workCheckLog: afterFirst.workCheckLog.map((r) =>
+				r.outcome === "blockers" ? { ...r, direction: older } : r,
+			),
+		});
+
+		// The second check rides it, blocks again, and sends back; the second typed
+		// direction stamps the second round with blockers.
 		head.sha = "sha2";
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs[3]!.prompt).toContain(`1. ${older}`);
+		const afterSecond = (await store.getTask(task.id))!;
+		expect(afterSecond.workCheckSendbacks).toBe(2);
+		let seen = 0;
+		await store.updateTask(task.id, {
+			workCheckLog: afterSecond.workCheckLog.map((r) =>
+				r.outcome === "blockers"
+					? { ...r, direction: seen++ === 0 ? older : newer }
+					: r,
+			),
+		});
+
+		// The third check attempt hits the usage limit and requeues.
 		await loop.runTurn(store.name, task.id);
 		const limited = (await store.getTask(task.id))!;
 		expect(limited.checkRetries).toBe(1);
 
-		// The typed direction stamps the round the first ask answered (the only
-		// round with blockers); the requeued rerun judges with it, like every
-		// check (a provider reset drops no decision).
-		await store.updateTask(task.id, {
-			workCheckLog: limited.workCheckLog.map((r) =>
-				r.outcome === "blockers" ? { ...r, direction } : r,
-			),
-		});
 		setSystemTime(new Date(resetsAt + 1));
 		try {
 			await loop.runTurn(store.name, task.id);
-			// The rerun is a check-only dispatch and its input holds the direction.
-			expect(record.runs).toHaveLength(4);
-			const rerun = record.runs[3]!;
+			// The rerun is a check-only dispatch and its input holds both directions,
+			// oldest first: a provider reset drops no decision (OTTR-1704 finding 32).
+			expect(record.runs).toHaveLength(6);
+			const rerun = record.runs[5]!;
 			expect(rerun.prompt.startsWith("You are the second model")).toBe(true);
-			expect(rerun.prompt).toContain(direction);
+			expect(rerun.prompt).toContain(`1. ${older}`);
+			expect(rerun.prompt).toContain(`2. ${newer}`);
+			expect(rerun.prompt.indexOf(`1. ${older}`)).toBeLessThan(
+				rerun.prompt.indexOf(`2. ${newer}`),
+			);
 		} finally {
 			setSystemTime();
 		}
@@ -25481,10 +25508,17 @@ describe("work card check", () => {
 			workCheckLog: [
 				{
 					...base,
+					at: 1,
+					outcome: "blockers" as const,
+					// Both rethink forms the board stamps, built by the same builder
+					// the board stamps with (OTTR-1704 finding 31).
+					direction: workCheckRethinkDirection("cap", "1"),
+				},
+				{
+					...base,
 					at: 2,
 					outcome: "blockers" as const,
-					direction:
-						"The blocker count did not drop over the last send-backs (blockers per check: 1), so the fixes share a wrong premise. Before you fix one more instance: write down the premise that your fixes share, test the premise against the blockers above, and replace the approach when the premise is wrong.",
+					direction: workCheckRethinkDirection("flat", "1"),
 				},
 			] as Task["workCheckLog"],
 		});
@@ -25507,6 +25541,40 @@ describe("work card check", () => {
 		const checkPrompt = record.runs[1]!.prompt;
 		expect(checkPrompt).not.toContain("The user removes blocker 1");
 		expect(checkPrompt).not.toContain("share a wrong premise");
+		expect(checkPrompt).not.toContain(
+			"The check still finds open blockers after",
+		);
+	});
+
+	test("a typed note that starts like the rethink text is a decision and rides", async () => {
+		const head = { sha: "sha1" };
+		const { store, record, loop } = await workCheckCase(
+			head,
+			[block("a human must review this first", "const x = 1;"), pass()],
+			{ diffText: async () => "const x = 1;\n" },
+		);
+		const task = await store.createTask("work please");
+		// The operator's own note starts with the board rethink's exact first words
+		// but continues as a decision. Only the board's complete rethink text is no
+		// decision, so the note rides (OTTR-1704, findings 29 and 30).
+		const note =
+			"The check still finds open blockers after the second look, so here is the decision: merge after you rename the flag.";
+		const base = {
+			model: null,
+			role: "default",
+			blockers: [{ finding: "still open", quote: "q1" }],
+			notes: [],
+			durationMs: 1,
+		};
+		await store.updateTask(task.id, {
+			workCheckLog: [
+				{ ...base, at: 2, outcome: "blockers" as const, direction: note },
+			] as Task["workCheckLog"],
+		});
+		await loop.runTurn(store.name, task.id);
+
+		const checkPrompt = record.runs[1]!.prompt;
+		expect(checkPrompt).toContain(`1. ${note}`);
 	});
 
 	test("two directions ride in the order of the runs, oldest first", async () => {
@@ -25532,13 +25600,31 @@ describe("work card check", () => {
 				{ ...base, at: 2, outcome: "blockers" as const, direction: newer },
 			] as Task["workCheckLog"],
 		});
+		// A recent turn input rides behind the stored directions (OTTR-1704
+		// finding 33): it started after the last stored run.
+		await store.startTurn(
+			task.id,
+			"work",
+			"work prompt",
+			null,
+			"The user asked for the flag rename before the fix",
+			null,
+			"user",
+			null,
+			null,
+			500,
+		);
 		await loop.runTurn(store.name, task.id);
 
 		const checkPrompt = record.runs[1]!.prompt;
 		const olderAt = checkPrompt.indexOf(`1. ${older}`);
 		const newerAt = checkPrompt.indexOf(`2. ${newer}`);
+		const inputAt = checkPrompt.indexOf(
+			`3. The user asked for the flag rename before the fix`,
+		);
 		expect(olderAt).toBeGreaterThan(-1);
 		expect(newerAt).toBeGreaterThan(olderAt);
+		expect(inputAt).toBeGreaterThan(newerAt);
 	});
 
 	test("a marker line inside a send-back text gives the check no reply", async () => {

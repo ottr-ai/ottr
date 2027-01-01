@@ -326,8 +326,7 @@ import {
 	shortTitle,
 	sweepProposedReason,
 	WORK_CHECK_MAX_SENDBACKS,
-	WORK_CHECK_RETHINK_CAP_OPENING,
-	WORK_CHECK_RETHINK_FLAT_OPENING,
+	workCheckRethinkDirection,
 	workCheckSendBack,
 	workCheckSendBackDirection,
 	workCheckSplitPrompt,
@@ -15158,11 +15157,10 @@ export async function createApp(deps: AppDeps) {
 		const counts = workCheckBlockerCounts(
 			limitPark ? win : task.workCheckLog,
 		).join(", ");
-		const rethink = `${
-			limitPark && !workCheckCountsDiverged(win)
-				? `${WORK_CHECK_RETHINK_CAP_OPENING} ${WORK_CHECK_MAX_SENDBACKS} send-backs (blockers per check: ${counts}), so the fixes may share a wrong premise.`
-				: `${WORK_CHECK_RETHINK_FLAT_OPENING} (blockers per check: ${counts}), so the fixes share a wrong premise.`
-		} Before you fix one more instance: write down the premise that your fixes share, test the premise against the blockers above, and replace the approach when the premise is wrong.`;
+		const rethink = workCheckRethinkDirection(
+			limitPark && !workCheckCountsDiverged(win) ? "cap" : "flat",
+			counts,
+		);
 		const stamp =
 			direction !== null
 				? direction
