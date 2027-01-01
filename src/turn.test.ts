@@ -47820,9 +47820,278 @@ describe("prompt gate", () => {
 		expect(started.gate?.parked).toBe(false);
 	});
 
+	test("a restart-session card carries no old assumption into its fresh session", async () => {
+		let calls = 0;
+		const { store, record, loop } = await setup({
+			commitsAhead: async () => 0,
+			gateCheck: async () => {
+				calls += 1;
+				return {
+					builds: "a small service",
+					checks: "run the test suite",
+					points: DEEPEN_POINTS.map(() => ({
+						covered: true,
+						reason: "covered",
+					})),
+					questions: [
+						{
+							question: "Which database?",
+							default: "sqlite",
+							options: ["sqlite", "postgres"],
+						},
+					],
+				};
+			},
+			startRun: async (o) => {
+				record.runs.push(o);
+				await o.onSession?.("sess-1");
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome:
+								record.runs.length === 1
+									? {
+											status: "needs_you",
+											summary: "the agent asks before finishing",
+										}
+									: { status: "answered", summary: "did it" },
+						}),
+					),
+					kill: async () => {},
+				};
+			},
+		});
+		const task = await store.createTask("clear work");
+		await loop.runTurn(store.name, task.id);
+		expect(calls).toBe(1);
+		expect(record.runs[0]!.prompt).toContain("Gate assumptions");
+		// The restart-session route's precondition: the card parks needs_you mid-work.
+		// The restart-session route's write: the session id clears, while the gate
+		// state and the turn history stay. Freshness reads the turn rows, not the
+		// session id alone (OTTR-1735 blocker 1): no gate call, and the old
+		// assumption never rides the fresh session.
+		await store.updateTask(task.id, {
+			sessionId: null,
+			pendingImages: [],
+			asked: null,
+			pendingPrompt: LOST_SESSION,
+			pendingBy: "supervisor",
+			state: "queued",
+			holdUntil: null,
+			queuedAt: Date.now(),
+			needsReason: null,
+			pendingFeedback: false,
+		});
+		await loop.runTurn(store.name, task.id);
+		expect(calls).toBe(1);
+		expect(record.runs).toHaveLength(2);
+		expect(record.runs[1]!.prompt).toContain(LOST_SESSION);
+		expect(record.runs[1]!.prompt).not.toContain("Gate assumptions");
+	});
+
+	test("a back-to-todo card carries no old assumption into its rework turn", async () => {
+		let calls = 0;
+		const { store, record, loop } = await setup({
+			commitsAhead: async () => 0,
+			gateCheck: async () => {
+				calls += 1;
+				return {
+					builds: "a small service",
+					checks: "run the test suite",
+					points: DEEPEN_POINTS.map(() => ({
+						covered: true,
+						reason: "covered",
+					})),
+					questions: [
+						{
+							question: "Which database?",
+							default: "sqlite",
+							options: ["sqlite", "postgres"],
+						},
+					],
+				};
+			},
+			startRun: async (o) => {
+				record.runs.push(o);
+				await o.onSession?.("sess-1");
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome:
+								record.runs.length === 1
+									? {
+											status: "needs_you",
+											summary: "the agent asks before finishing",
+										}
+									: { status: "answered", summary: "did it" },
+						}),
+					),
+					kill: async () => {},
+				};
+			},
+		});
+		const task = await store.createTask("clear work");
+		await loop.runTurn(store.name, task.id);
+		expect(calls).toBe(1);
+		expect(record.runs[0]!.prompt).toContain("Gate assumptions");
+		// The back-to-todo route's write: stage, session id, worktree and branch
+		// reset, while the gate state and the turn history stay. Freshness reads the
+		// turn rows, not the session id alone (OTTR-1735 blocker 2): no gate call,
+		// and no old assumption on the rework turn.
+		await store.updateTask(task.id, {
+			stage: "todo",
+			state: "queued",
+			queuedAt: Date.now(),
+			sessionId: null,
+			worktree: null,
+			branch: null,
+			pendingPrompt: "Rework the report section.",
+			pendingBy: "user",
+		});
+		await loop.runTurn(store.name, task.id);
+		expect(calls).toBe(1);
+		expect(record.runs).toHaveLength(2);
+		expect(record.runs[1]!.prompt).toContain("Rework the report section.");
+		expect(record.runs[1]!.prompt).not.toContain("Gate assumptions");
+	});
+
+	test("a worked card's stale gate park clears when its turn starts", async () => {
+		let calls = 0;
+		const { store, record, loop } = await setup({
+			commitsAhead: async () => 0,
+			gateCheck: async () => {
+				calls += 1;
+				if (calls > 1) throw new Error("the gate must not judge a worked card");
+				return clearCheck();
+			},
+			startRun: async (o) => {
+				record.runs.push(o);
+				await o.onSession?.("sess-1");
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome:
+								record.runs.length === 1
+									? {
+											status: "needs_you",
+											summary: "the agent asks before finishing",
+										}
+									: { status: "answered", summary: "did it" },
+						}),
+					),
+					kill: async () => {},
+				};
+			},
+		});
+		const task = await store.createTask("clear work");
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs).toHaveLength(1);
+		// An older build parked this card after the agent had worked. The ordinary
+		// answer queues under the park; when the turn starts, the scope skip must
+		// clear the stale park (OTTR-1735 blocker 3), or the drawer keeps showing
+		// Start anyway and gateStartReply intercepts a reply meant for the agent.
+		await store.updateTask(task.id, {
+			state: "needs_you",
+			needsReason: "Prompt gate: the gate still has open questions",
+			asked: [
+				{
+					question: "Which store?",
+					options: [{ label: "SQLite" }],
+					multi: false,
+					recommended: null,
+					text: false,
+				},
+			],
+			gate: {
+				hash: null,
+				seen: null,
+				fails: 1,
+				sig: "Which store?",
+				parked: true,
+			},
+		});
+		const parked = (await store.getTask(task.id))!;
+		await store.updateTask(task.id, replyPatch(parked, "use SQLite"));
+		await loop.runTurn(store.name, task.id);
+		expect(calls).toBe(1);
+		expect(record.runs).toHaveLength(2);
+		expect(record.runs[1]!.prompt).toContain("use SQLite");
+		const after = (await store.getTask(task.id))!;
+		expect(after.gate?.parked).toBe(false);
+		expect(after.state).toBe("idle");
+	});
+
+	test("a lost session's fresh start still carries the duplicate-gate overlap note", async () => {
+		const { store, record, loop } = await setup({
+			commitsAhead: async () => 0,
+			gateCheck: async () => ({
+				builds: "a small service",
+				checks: "run the test suite",
+				points: DEEPEN_POINTS.map(() => ({ covered: true, reason: "covered" })),
+				questions: [
+					{
+						question: "Which database?",
+						default: "sqlite",
+						options: ["sqlite", "postgres"],
+					},
+				],
+			}),
+			duplicateCheck: async () => ({
+				verdict: "partial",
+				matches: [{ kind: "code", ref: "src/parser.ts" }],
+				reason: "The parser exists; the CLI flag does not.",
+			}),
+			startRun: async (o) => {
+				record.runs.push(o);
+				await o.onSession?.("sess-1");
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome:
+								record.runs.length === 1
+									? {
+											status: "needs_you",
+											summary: "the agent asks before finishing",
+										}
+									: { status: "answered", summary: "did it" },
+						}),
+					),
+					kill: async () => {},
+				};
+			},
+		});
+		const task = await store.createTask("add a parser and a CLI flag");
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs[0]!.prompt).toContain(
+			"The duplicate-work gate found a partial overlap with existing work: The parser exists; the CLI flag does not.",
+		);
+		// The session file is gone while the row keeps its id, so resumePlan starts a
+		// fresh session. The overlap note is not a gate assumption: it keeps its
+		// every-work-turn ride (OTTR-941; OTTR-1735 blocker 4), and only the
+		// assumptions and the adopted check stay on the first work turn.
+		await store.updateTask(task.id, {
+			state: "queued",
+			queuedAt: Date.now(),
+			pendingPrompt: "also add tests for the flag",
+			pendingBy: "user",
+		});
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs).toHaveLength(2);
+		expect(record.runs[1]!.prompt).toContain(
+			"The duplicate-work gate found a partial overlap with existing work: The parser exists; the CLI flag does not.",
+		);
+		// Only the note rides: the first turn's assumptions stay off the fresh session.
+		expect(record.runs[1]!.prompt).not.toContain("- Q: Which database?");
+	});
+
 	// The card's open work-check blockers ride verbatim to every work turn, never into
 	// the gate fingerprint. The gate itself no longer reads them: it never judges a
-	// card with a session (OTTR-1735), and only such a card can hold open blockers.
+	// card whose agent has worked (OTTR-1735), and only such a card can hold open
+	// blockers.
 	const openBlockers: WorkCheckRun["blockers"] = [
 		{
 			id: 4,
@@ -48568,7 +48837,8 @@ describe("prompt gate", () => {
 			"Send-back 1 of 4: fix and report ready again.\n\ntake theirs",
 		);
 		expect(mid.pendingBy).toBe("user");
-		// The retry start judges prompt plus steer: one more gate call than run 1's.
+		// The retry start skips the gate: run 1 recorded a turn row, so the card's
+		// agent has worked and the scope rule applies (OTTR-1735).
 		await loop.runTurn(store.name, task.id);
 		for (let i = 0; i < 200; i++) {
 			const done = (await store.getTask(task.id))!;
@@ -48577,7 +48847,7 @@ describe("prompt gate", () => {
 		// The retry consumes the queue; the steer was delivered with the raw text.
 		const after = (await store.getTask(task.id))!;
 		expect(after.pendingPrompt).toBeNull();
-		expect(calls).toBe(2);
+		expect(calls).toBe(1);
 	});
 });
 

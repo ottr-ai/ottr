@@ -63,9 +63,10 @@ below.
   block that lists each open blocker: id, bug class, finding, and quote, verbatim. A
   turn whose queued text already holds the send-back (`WORK_CHECK_SENDBACK_OPENING`)
   gets no second copy.
-- The gate input takes no blocker text: the gate judges only a card without a session
-  (docs/specs/prompt-gate.md, OTTR-1735), so a reply about a blocker goes to the agent
-  directly. The block stays out of the gate fingerprint.
+- The gate input takes no blocker text: the gate judges only a card whose agent has not
+  worked yet (no turn row, no saved session id; docs/specs/prompt-gate.md, OTTR-1735),
+  so a reply about a blocker goes to the agent directly. The block stays out of the
+  gate fingerprint.
 - The re-check gets the open blockers as before (`workCheckPrompt` `earlier`), now with
   stable ids.
 - The send-back text numbers the blockers by their stable ids.

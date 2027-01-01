@@ -6439,6 +6439,15 @@ export function createTurnLoop(
 		return !task.research && dupGateApplies(kind, flags, task);
 	}
 
+	/** OTTR-1735 freshness: true while no agent work has started on the card — no turn
+	 * row and no saved session id. A cleared session id alone is not freshness: restart
+	 * session and back to todo clear it while the turn history stays, and the first
+	 * turn's own worktree write precedes the prompt build, so the duplicate gate's
+	 * branch and worktree signals cannot serve here. */
+	function gateFreshStart(live: Task, turnCount: number): boolean {
+		return live.sessionId === null && turnCount === 0;
+	}
+
 	/** True when the duplicate-work gate runs on this turn (OTTR-941 scope): the prompt gate's
 	 * exclusions, but research cards stay in, because a research question can repeat a done
 	 * research card. The session and stamp checks need the live row, so the gate reads them. */
@@ -7161,9 +7170,16 @@ export function createTurnLoop(
 		// never judges it. The gate reads only the card's stored texts — the prompt,
 		// the seen text and the queue — never the session, the reports or the
 		// questions, so its judgment there reads decisions later turns replaced. A new
-		// card, and a card the gate parked before its first turn, has no session and
-		// keeps the flow below: the gate reads the answers to its own questions.
-		if (live.sessionId !== null) return true;
+		// card, and a card the gate parked before its first turn, has no turn row and
+		// no session and keeps the flow below: the gate reads the answers to its own
+		// questions. Restart session and back to todo clear the session id but keep
+		// the turn history, so freshness reads the turn rows too (gateFreshStart).
+		if (!gateFreshStart(live, (await store.listTurns(id)).length)) {
+			// A park an older build left on a worked card must not linger: its Start
+			// anyway action would intercept a reply meant for the agent.
+			if (live.gate?.parked === true) await clearStaleGatePark(store, id);
+			return true;
+		}
 		// OTTR-904 send-back: queued text with pendingBy "supervisor" (work-check
 		// send-backs, the screenshot resume, other board resumes) never runs the
 		// gate and never changes the fingerprint — the gate reads it as null. The
@@ -7466,6 +7482,23 @@ export function createTurnLoop(
 			log,
 		);
 		return false;
+	}
+
+	/** OTTR-1735: the agent has worked, so the gate never judges this card again; a park
+	 * an older build left behind must not linger — its Start anyway action would
+	 * intercept a reply meant for the agent. One transactional clear of the flag. */
+	async function clearStaleGatePark(
+		store: ProjectStore,
+		id: string,
+	): Promise<void> {
+		await store.transaction(async () => {
+			const current = await store.getTask(id);
+			if (current === null || current.cancelledAt !== null) return;
+			if (current.gate?.parked !== true) return;
+			await store.updateTask(id, {
+				gate: { ...current.gate, parked: false },
+			});
+		});
 	}
 
 	/** The one gate park write: needs_you with the reason, the ask questions and the gate state. */
@@ -8292,7 +8325,8 @@ export function createTurnLoop(
 		// A parked merge hold names its hold text as the turn error, so rejectedReport reads it
 		// as a rejected report (AGEN-24): agents read "reply to approve the merge" as an order
 		// and merged by themselves. A hold reason is never a rejection; the reply rides alone.
-		const rejected = rejectedReport((await store.listTurns(id)).at(-1));
+		const turns = await store.listTurns(id);
+		const rejected = rejectedReport(turns.at(-1));
 		const holdRejected =
 			rejected === UPDATE_HOLD_REASON ||
 			rejected === FORK_HOLD_REASON ||
@@ -8314,12 +8348,24 @@ export function createTurnLoop(
 		// prompts.ts stays untouched: the resume text on a reply into a session, else by kind.
 		const suffix = hostedWordingSuffix(pending, plan, kind);
 		// OTTR-904: the gate's assumptions and adopted check ride to the first work turn
-		// as one untrusted data block; the gate's raw seen text never reaches the omp
-		// session. OTTR-1735: a later turn does not carry an old assumption again —
-		// the agent's session already holds the work it did with them.
+		// (gateFreshStart: no turn row, no saved session id) as one untrusted data block;
+		// the gate's raw seen text never reaches the omp session. OTTR-1735: a later turn
+		// does not carry an old assumption again — restart session and back to todo clear
+		// the session id but keep the turn history, and the agent's session already holds
+		// the work it did with them. The duplicate-work gate's partial overlap note is not
+		// an assumption: it rides every work turn (OTTR-941), also on the fresh session a
+		// lost session file starts.
 		const gateBlock =
-			kind === "work" && live.sessionId === null
-				? gateAssumptionsBlock(live.gate)
+			kind === "work"
+				? gateAssumptionsBlock(
+						gateFreshStart(live, turns.length)
+							? live.gate
+							: live.gate && {
+									...live.gate,
+									assumptions: undefined,
+									check: undefined,
+								},
+					)
 				: "";
 		// OTTR-1363: every work turn on a card with open work-check blockers gets them
 		// verbatim as one data block; a queued send-back already carries them.
