@@ -1,4 +1,4 @@
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import {
 	CACHE_SWEEP_INTERVAL_MS,
 	projectCacheRoots,
@@ -11,6 +11,7 @@ import { bootRunCgroups, parseRunLimits } from "./runLimits.ts";
 import { trackReport } from "./runner.ts";
 import {
 	formatBytes,
+	sweepSystemTmp,
 	sweepTmpDirsLogged,
 	touchRunMarkers,
 } from "./tmpsweep.ts";
@@ -105,7 +106,7 @@ if (import.meta.main) {
 	// sibling worker sharing the turn-homes volume keeps a live foreign scratch.
 	const sweep = (): void => {
 		touchRunMarkers(server.runScratches());
-		sweepTmpDirsLogged(tmpdir(), { liveTurnStarts: server.runStarts() });
+		sweepSystemTmp(server.runStarts());
 	};
 	sweep();
 	setInterval(sweep, 60 * 60 * 1000);

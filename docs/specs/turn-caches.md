@@ -64,6 +64,12 @@ marker per run beside the scratch:
   marker leaves the run with exactly the pre-OTTR-1295 guards. The marker is
   removed in the same close path that removes the scratch.
 
+The pass over the system temp folder runs only in the image, as root
+(`sweepSystemTmp`, `OTTR_OWN_TMP`). Until 2027-01-01 each board did it, also on a
+normal computer: one start of a demo board on Windows deleted 901 entries (7.8 GB)
+of other programs. The scratch of a run on such a board still goes at the end of
+the run.
+
 Sweep rule (`sweepTmpDirs`, so every sweep pass on every root obeys it): a
 top-level entry named `run-*` whose sibling `<entry>.live` marker exists and
 whose marker mtime is younger than the 6h age is never removed. Markers are

@@ -10,7 +10,7 @@ import {
 	readSync,
 	statSync,
 } from "node:fs";
-import { constants, homedir, tmpdir } from "node:os";
+import { constants, homedir } from "node:os";
 import { basename, delimiter, join, resolve } from "node:path";
 import type { Server } from "bun";
 import {
@@ -126,10 +126,7 @@ import {
 } from "./store.ts";
 import { createSupervisor } from "./supervisor.ts";
 import { sweepSeenOps } from "./sweepSeen.ts";
-import {
-	sweepTmpDirsLogged,
-	sweepValidateTargetTarsLogged,
-} from "./tmpsweep.ts";
+import { sweepSystemTmp, sweepValidateTargetTarsLogged } from "./tmpsweep.ts";
 import { turnEnv } from "./tokens.ts";
 import { envValuesByKind, listedEnvNames } from "./tools.ts";
 import {
@@ -1813,7 +1810,7 @@ runWork(() => app.tokenReminderTick());
 every(() => app.tokenReminderTick(), 86_400_000);
 
 // OTTR-1211: /tmp age sweep. The server's /tmp has no cap, so the workers' 6h rule
-// (src/tmpsweep.ts, OTTR-1710) bounds it here too, at boot and hourly: a top-level
+// (src/tmpsweep.ts, OTTR-1710) bounds it in the image too, at boot and hourly: a top-level
 // entry goes when its newest inner mtime is 6 h old, no live process holds it (cwd,
 // open fd, argv, exe), and no live local run started at or before that mtime — a
 // run's own scratch (its per-run TMPDIR) survives a turn that outlasts 6 h.
@@ -1828,7 +1825,7 @@ const sweepServerTmp = (): void => {
 				typeof e.startedAt === "number",
 		)
 		.map((e) => e.startedAt as number);
-	sweepTmpDirsLogged(tmpdir(), { liveTurnStarts: starts });
+	sweepSystemTmp(starts);
 	// OTTR-1693: a sandbox job's staged project copy (target.tar) goes when
 	// runSandboxJob ends the job; this pass deletes a copy an older server or a
 	// job on a crashed server left behind, a day after its mtime. Windows keeps

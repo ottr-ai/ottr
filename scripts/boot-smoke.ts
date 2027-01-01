@@ -13,6 +13,7 @@ import {
 	readFileSync,
 	rmSync,
 	statSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import net from "node:net";
@@ -97,6 +98,14 @@ writeFileSync(
 	"modelRoles:\n  slow: zai/glm-5.3-flash\n  critic: openai-codex/gpt-99-luna\n",
 );
 
+// On a normal computer other programs keep files in the temp dir. The smoke's servers get one
+// of their own with such an old file, and the assert below proves that the boot leaves it.
+const smokeTmp = join(roots, "tmp");
+mkdirSync(smokeTmp);
+const foreignFile = join(smokeTmp, "other-program.txt");
+writeFileSync(foreignFile, "x");
+utimesSync(foreignFile, 1, 1);
+const tempEnv = { TMPDIR: smokeTmp, TEMP: smokeTmp, TMP: smokeTmp };
 // Boot from a copy holding only what the image ships, not the checkout: fd1c133's
 // static scripts/demo-data.ts import booted fine here (scripts/ exists in the
 // checkout) and crashed every deployed image at boot, because Dockerfile.worker
@@ -153,6 +162,7 @@ const spawnServer = () =>
 			OTTR_OMP_STATS_PORT: "0",
 			// The notice-check wiring assert below needs the pinned agent dir staged above.
 			PI_CODING_AGENT_DIR: smokeAgent,
+			...tempEnv,
 		}),
 		stdout: "ignore",
 		stderr: "pipe",
@@ -215,6 +225,7 @@ exec "${realGit}" "$@"
 			PORT: String(port),
 			OMP_TRACKER_ROOTS: roots,
 			OTTR_STATE_DIR: join(roots, "state"),
+			...tempEnv,
 			// Shim dir first: gitExe() resolves git through PATH on every spawn.
 			PATH: `${shimDir}:${process.env.PATH ?? ""}`,
 		}),
@@ -358,6 +369,10 @@ try {
 	if (!noticed)
 		throw new Error(
 			"the boot never posted a model-role notice — server.ts dropped serverBoot, or the notice check broke",
+		);
+	if (!existsSync(foreignFile))
+		throw new Error(
+			"the boot deleted an old file of another program in the temp dir",
 		);
 	console.log(`boot-smoke: / and /api/boot ok on :${port}`);
 	child.kill();

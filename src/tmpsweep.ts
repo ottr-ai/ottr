@@ -275,6 +275,18 @@ export function sweepTmpDirsLogged(
 	return swept;
 }
 
+/** The boot and hourly pass over the system temp dir. It runs only where Ottr alone uses that
+ * dir: in the image (OTTR_OWN_TMP, Dockerfile.worker), as the container's root. On a normal
+ * computer every program keeps files there, and a board that a turn starts in a worker is
+ * not root. */
+export function sweepSystemTmp(
+	liveTurnStarts: readonly number[],
+	uid = process.getuid?.(),
+): void {
+	if (process.env.OTTR_OWN_TMP === "1" && uid === 0)
+		sweepTmpDirsLogged(tmpdir(), { liveTurnStarts });
+}
+
 /** OTTR-1693: what one validate-jobs sweep pass removed: the tar's path, its
  *  project and job folder under the data root, and its size. */
 export interface SweptValidateTar {

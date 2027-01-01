@@ -387,7 +387,11 @@ omp. Two parts do the work:
    OTTR-754: the worker sweep deletes every top-level `/tmp` entry whose newest
    file time is older than 6 h (OTTR-1710), but keeps an entry that a live
    process holds
-   open and an entry whose newest write happened after a live turn started. Each
+   open and an entry whose newest write happened after a live turn started. The
+   server in the image does the same. Only the image sweeps the system temp
+   folder (`OTTR_OWN_TMP=1` in `Dockerfile.worker`), and only its root services:
+   on a normal computer (`bun start`, `bun src/dev.ts`) other programs keep files
+   there, so a board deletes nothing in it. Each
    worker self-reports its `/tmp` space on `GET /signins` (`tmp`); a runner below
    the free-space limit (1 GiB or 5%) gets no new turn, and the bell shows one
    `The temp disk (/tmp) of <runner> is full (<free> free)` notice until the

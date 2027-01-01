@@ -23,6 +23,7 @@ import {
 	formatBytes,
 	runMarkerPath,
 	SWEEP_CLOCK_SKEW_MS,
+	sweepSystemTmp,
 	sweepTmpDirs,
 	sweepTmpDirsLogged,
 	sweepValidateTargetTars,
@@ -297,6 +298,37 @@ describe("sweepTmpDirs", () => {
 	afterAll(() => {
 		for (const p of [root, procRoot])
 			rmSync(p, { recursive: true, force: true });
+	});
+});
+
+describe("sweepSystemTmp", () => {
+	const names = ["OTTR_OWN_TMP", "TMPDIR", "TMP", "TEMP"] as const;
+
+	// 2027-01-01: a demo board on a Windows PC deleted 901 old entries of other programs.
+	test.each<[string, string | undefined, number, boolean]>([
+		["a board on a normal computer deletes nothing", undefined, 0, true],
+		["a board that a turn starts in a worker deletes nothing", "1", 5000, true],
+		["the root service of the image sweeps", "1", 0, false],
+	])("%s", (_name, flag, uid, stays) => {
+		const dir = mkdtempSync(join(tmpdir(), "sweepsystem-"));
+		const file = join(dir, "other-program.txt");
+		writeFileSync(file, "x");
+		utimesSync(file, 1, 1);
+		const saved = names.map((n) => process.env[n]);
+		try {
+			for (const n of names) process.env[n] = dir;
+			if (flag === undefined) delete process.env.OTTR_OWN_TMP;
+			else process.env.OTTR_OWN_TMP = flag;
+			sweepSystemTmp([], uid);
+			expect(existsSync(file)).toBe(stays);
+		} finally {
+			for (const [i, n] of names.entries()) {
+				const value = saved[i];
+				if (value === undefined) delete process.env[n];
+				else process.env[n] = value;
+			}
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
 

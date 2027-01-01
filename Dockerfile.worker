@@ -281,6 +281,9 @@ RUN bun install --frozen-lockfile --production
 # build leaves it empty and a git checkout describes itself at runtime.
 ARG OTTR_VERSION=
 ENV OTTR_VERSION=${OTTR_VERSION}
+# In this image /tmp belongs to Ottr alone, so the server and the worker delete old files there
+# (src/tmpsweep.ts). On a normal computer other programs keep files in it.
+ENV OTTR_OWN_TMP=1
 # Every Node process preloads the Stryker tap (src/stryker-tap.cjs): a `stryker run` copies
 # its stdout to /tmp/ottr-stryker-<pid>.log, so the running card shows the progress even when
 # the agent's command pipes the output (rtk). Every other process returns at once; bun
