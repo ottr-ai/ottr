@@ -22,6 +22,7 @@ import {
 	type DeltaDeps,
 	type DeltaRange,
 	type DeltaReport,
+	gateRuns,
 	loadConfigs,
 	main,
 	owns,
@@ -135,11 +136,13 @@ const wide: StrykerConfig = {
 	path: "/cfg/stryker.fixturewide.config.mjs",
 	name: "stryker.fixturewide",
 	mutate: ["src/**/*.ts", "!**/*.test.ts"],
+	ownTests: false,
 };
 const scope: StrykerConfig = {
 	path: "/cfg/stryker.fixturescope.config.mjs",
 	name: "stryker.fixturescope",
 	mutate: ["src/turn.ts"],
+	ownTests: false,
 };
 
 /** The json report file a wrapper config points its json reporter at. */
@@ -463,6 +466,61 @@ describe("configsFor", () => {
 	});
 });
 
+describe("gateRuns", () => {
+	const group = (name: string, ownTests: boolean, file: string) => ({
+		config: { path: `/cfg/${name}.config.mjs`, name, mutate: [file], ownTests },
+		ranges: [{ file, start: 1, end: 2 }],
+	});
+	const store = group("stryker.store", false, "src/store.ts");
+	const turn = group("stryker.turn", true, "src/turn.ts");
+	const ui = group("stryker.ui", false, "src/ui/time.ts");
+
+	test("one run covers every config without test files of its own", () => {
+		expect(gateRuns("/repo", [store, turn, ui])).toEqual([
+			turn,
+			{
+				config: {
+					path: join("/repo", "stryker.config.mjs"),
+					name: "stryker.shared",
+					mutate: [],
+					ownTests: false,
+				},
+				ranges: [...store.ranges, ...ui.ranges],
+			},
+		]);
+	});
+
+	test("a single config keeps its own run and cache", () => {
+		expect(gateRuns("/repo", [store, turn])).toEqual([store, turn]);
+	});
+
+	test("the real configs that share a run equal the base config", async () => {
+		const options = async (path: string) => {
+			const { default: config } = (await import(path)) as {
+				default: Record<string, unknown>;
+			};
+			// What an area config may set: its files, cache, threshold and slots.
+			const {
+				mutate: _mutate,
+				thresholds: _thresholds,
+				incremental: _incremental,
+				incrementalFile: _file,
+				concurrency: _slots,
+				...rest
+			} = config;
+			return rest;
+		};
+		const shared = (await loadConfigs(repoRoot)).filter((c) => !c.ownTests);
+		expect(shared.length).toBeGreaterThan(1);
+		const base = await options(join(repoRoot, "stryker.config.mjs"));
+		for (const c of shared)
+			expect({ name: c.name, ...(await options(c.path)) }).toEqual({
+				name: c.name,
+				...base,
+			});
+	});
+});
+
 describe("verdict", () => {
 	test("counts tested mutants and picks survivors inside the ranges", () => {
 		const ranges: DeltaRange[] = [
@@ -625,7 +683,7 @@ describe("main", () => {
 			'src/foo.ts:3 [StringLiteral] "changed" (Survived)',
 		]);
 		expect(err).toEqual([
-			"mutation delta gate: 1 config(s) in 7s",
+			"mutation delta gate: 1 config(s) in 1 run(s), 7s",
 			"mutation delta gate: static mutants ignored: 0 (not run)",
 		]);
 		// Only the owning config runs; the run goes through the generated wrapper
@@ -654,6 +712,56 @@ describe("main", () => {
 				`export default { ...base, reporters: ["clear-text", "json", "progress"], ignoreStatic: true, jsonReporter: { fileName: ${JSON.stringify(reportFile)} } };\n`,
 		);
 		expect(existsSync(wrapper)).toBe(false);
+	});
+
+	test("starts Stryker one time for the shared configs and one time for a config with own tests", async () => {
+		const config = (name: string, file: string, ownTests: boolean) => ({
+			path: `/cfg/${name}.config.mjs`,
+			name,
+			mutate: [file],
+			ownTests,
+		});
+		const bodies: string[] = [];
+		const { deps, stryker } = fakeDeps(
+			codeRepo.dir,
+			[
+				config("stryker.one", "src/foo.ts", false),
+				config("stryker.own", "src/foo.ts", true),
+				config("stryker.two", "src/new.ts", false),
+			],
+			(cmd) => {
+				bodies.push(readFileSync(cmd[2] ?? "", "utf8"));
+				return writeReport(cmd, {
+					files: {
+						"src/foo.ts": {
+							mutants: [
+								{
+									status: bodies.length === 2 ? "Survived" : "Killed",
+									mutatorName: "StringLiteral",
+									replacement: '""',
+									location: { start: { line: 3 } },
+								},
+							],
+						},
+					},
+				});
+			},
+		);
+		const { code, out, err } = await captured(() =>
+			main([codeRepo.base, codeRepo.head], deps),
+		);
+		expect(stryker.map((s) => s.cmd[4])).toEqual([
+			"src/foo.ts:3-5",
+			"src/foo.ts:3-5,src/new.ts:1-2",
+		]);
+		// Only the shared run leaves the caches of the area configs alone.
+		expect(bodies.map((b) => b.includes("incremental: false"))).toEqual([
+			false,
+			true,
+		]);
+		expect(code).toBe(1);
+		expect(out[0]).toBe("mutation delta gate: FAILED (1 survivors)");
+		expect(err[0]).toBe("mutation delta gate: 3 config(s) in 2 run(s), 7s");
 	});
 
 	test("counts Timeout inside a range as detected", async () => {
@@ -727,7 +835,7 @@ describe("main", () => {
 			"mutation delta gate: passed (1 mutants tested in changed lines, 0 survivors)",
 		]);
 		expect(err).toEqual([
-			"mutation delta gate: 1 config(s) in 7s",
+			"mutation delta gate: 1 config(s) in 1 run(s), 7s",
 			"mutation delta gate: static mutants ignored: 1 (not run)",
 		]);
 	});
@@ -784,7 +892,7 @@ describe("main", () => {
 		expect(seen).toEqual([true, true]);
 		expect(stryker[0]?.cmd).not.toContain("--force");
 		expect(err).toEqual([
-			"mutation delta gate: 1 config(s) in 7s",
+			"mutation delta gate: 1 config(s) in 1 run(s), 7s",
 			"mutation delta gate: static mutants ignored: 0 (not run)",
 		]);
 		for (const name of [...CACHES, "mutation.json"])
@@ -1036,7 +1144,7 @@ describe("loadConfigs", () => {
 		);
 		writeFileSync(
 			join(dir, "stryker.turn.config.mjs"),
-			"export default { mutate: ['src/turn.ts'] };\n",
+			"export default { mutate: ['src/turn.ts'], bun: { testFiles: ['src/turn.test.ts'] } };\n",
 		);
 		// No stryker prefix: not a config, ignored.
 		writeFileSync(join(dir, "other.config.mjs"), "export default {};\n");
@@ -1045,11 +1153,13 @@ describe("loadConfigs", () => {
 				path: join(dir, "stryker.main.config.mjs"),
 				name: "stryker.main",
 				mutate: ["src/**/*.ts", "!**/*.test.ts"],
+				ownTests: false,
 			},
 			{
 				path: join(dir, "stryker.turn.config.mjs"),
 				name: "stryker.turn",
 				mutate: ["src/turn.ts"],
+				ownTests: true,
 			},
 		]);
 	});
@@ -1086,6 +1196,7 @@ describe("loadConfigs", () => {
 				path: join(dir, "stryker.store.config.mjs"),
 				name: "stryker.store",
 				mutate: ["src/store*.ts"],
+				ownTests: false,
 			},
 		]);
 	});

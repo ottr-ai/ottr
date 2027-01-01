@@ -32,7 +32,16 @@ The [mutation preflight](mutation-preflight.md) checks resources and the lock be
   mutate-pattern-constants.js: "src/app.js:1-11" mutates lines 1 through 11).
 - No entries at all: print `no ranges: no changed file is mutated by a Stryker config` and
   exit 0 without starting Stryker.
-- Run the owning configs one at a time, sequentially (the mutation lock in
+- One run for the configs without test files of their own (`bun.testFiles`), and one run
+  for each other config (OTTR-1679). The first ones equal `scripts/stryker-base.mjs` except
+  for their files, cache, threshold and slots, so they need only one dry run of the whole
+  suite. `scripts/mutation-delta.test.ts` fails when such a config gets another option of
+  its own. The shared run extends `stryker.config.mjs`, takes the ranges of all these
+  configs, and uses no incremental cache. With only one such config, that config runs as it
+  is, with its cache. Two limits: an own option that is not `bun.testFiles` needs a run of
+  its own only after this rule is extended, and the bun runner loads every mutated file
+  before the tests, so a shared run can count a few more mutants as static.
+- Run them one at a time, sequentially (the mutation lock in
   `scripts/stryker-load.mjs` serializes real Stryker runs; `scripts/stryker-base.mjs` takes it only
   under a Stryker-shaped argv (`isStrykerRun`), so this script's plain config import holds no
   lock and each Stryker child takes it itself — OTTR-366's deadlock fix):
@@ -168,7 +177,7 @@ when no tag exists). A survivor without a reason is a finding. Timed-out mutants
 detected, the same as the full run.
 
 Time bound: a release review's delta gate is planned against a 24 hour wall-clock
-expectation. The gate prints its duration (`mutation delta gate: <n> config(s) in <s>s`);
+expectation. The gate prints its duration (`mutation delta gate: <n> config(s) in <r> run(s), <s>s`);
 a run past the bound is investigated before its verdict is quoted, not blessed. The bound
 is an expectation, not a proven fact: the full gate has not completed on a v0.6.0-sized
 range yet.
@@ -181,11 +190,9 @@ start. Size: the range holds 41,662 in-range mutants over the fourteen run confi
 (instrumenter probe at the release commit, 2026-12-24), 11% of them static in the git
 config, so the wrapper's `ignoreStatic` skips them and the gate prints their count.
 
-Projection, not measured: the full gate over this range costs about 6 hours of dry runs
-(fourteen configs at the measured 25 minutes each) plus the mutant runs, about 8 to 9
-hours total at 6 slots. The release review that runs the same gate over the final range
-measures the real total; its measured time and slot count are recorded here in place of
-this projection.
+Until 2027-01-01 each owning config had a run of its own, and ten of the fourteen repeated
+the dry run of the whole suite. The release round of v0.6.0 took 4.3 hours that way
+(2026-12-25). Since OTTR-1679 these ten share one run.
 
 ## 4. Full reviews
 

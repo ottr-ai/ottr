@@ -25,6 +25,8 @@ export interface StrykerConfig {
 	/** Base file name without .config.mjs, e.g. "stryker.release". */
 	name: string;
 	mutate: string[];
+	/** True when the config names test files of its own, so its options fit only those. */
+	ownTests: boolean;
 }
 
 /** One mutant in the JSON report; only the fields the gate reads. */
@@ -121,11 +123,17 @@ export function owns(mutate: string[], file: string): boolean {
 	return owned === true;
 }
 
+/** One Stryker run: its config and the changed ranges it mutates. */
+interface DeltaRun {
+	config: StrykerConfig;
+	ranges: DeltaRange[];
+}
+
 /** The ranges each config runs; one changed file may feed several configs. */
 export function configsFor(
 	configs: StrykerConfig[],
 	ranges: DeltaRange[],
-): { config: StrykerConfig; ranges: DeltaRange[] }[] {
+): DeltaRun[] {
 	const perFile = new Map<string, DeltaRange[]>();
 	for (const r of ranges) {
 		const list = perFile.get(r.file) ?? [];
@@ -140,6 +148,31 @@ export function configsFor(
 		if (owned.length > 0) groups.push({ config, ranges: owned });
 	}
 	return groups;
+}
+
+const SHARED_RUN = "stryker.shared";
+
+/**
+ * The runs of a gate. Each run starts with a dry run of its tests, and for the whole suite
+ * that took 25 minutes (2026-12-24). A config with test files of its own runs alone. Every
+ * other config equals the base config except for its files, cache, threshold and concurrency
+ * (mutation-delta.test.ts holds the real configs to that), so one run covers them all.
+ */
+export function gateRuns(repoRoot: string, groups: DeltaRun[]): DeltaRun[] {
+	const shared = groups.filter((g) => !g.config.ownTests);
+	if (shared.length < 2) return groups;
+	return [
+		...groups.filter((g) => g.config.ownTests),
+		{
+			config: {
+				path: join(repoRoot, "stryker.config.mjs"),
+				name: SHARED_RUN,
+				mutate: [],
+				ownTests: false,
+			},
+			ranges: shared.flatMap((g) => g.ranges),
+		},
+	];
 }
 
 /** The mutant line, or null when the report has no usable location. */
@@ -222,7 +255,9 @@ export async function loadConfigs(repoRoot: string): Promise<StrykerConfig[]> {
 		const path = join(repoRoot, name);
 		// Dynamic import: the config files exist only after readdirSync, so a static
 		// import cannot name them at author time (runtime registry exception).
-		const mod = (await import(path)) as { default?: { mutate?: unknown } };
+		const mod = (await import(path)) as {
+			default?: { mutate?: unknown; bun?: { testFiles?: unknown } };
+		};
 		const mutate = mod.default?.mutate;
 		if (!Array.isArray(mutate))
 			throw new Error(`${name}: default export has no mutate array`);
@@ -230,6 +265,7 @@ export async function loadConfigs(repoRoot: string): Promise<StrykerConfig[]> {
 			path,
 			name: name.replace(/\.config\.mjs$/, ""),
 			mutate: mutate.map(String),
+			ownTests: mod.default?.bun?.testFiles !== undefined,
 		});
 	}
 	return configs;
@@ -320,7 +356,9 @@ function clearCaches(dir: string): number {
  * per mutant (measured 275 static mutants in the git config alone on 2026-12-23, about
  * 8 minutes each at 2 slots — roughly 18 hours for one config), so a release range that
  * changes bun.lock could never finish the gate. The gate reports the ignored static
- * count on stderr; the Review button's full run still tests static mutants. */
+ * count on stderr; the Review button's full run still tests static mutants.
+ *
+ * The shared run uses no incremental cache: each cache belongs to one area config. */
 function writeWrapperConfig(
 	repoRoot: string,
 	config: StrykerConfig,
@@ -330,7 +368,7 @@ function writeWrapperConfig(
 	writeFileSync(
 		wrapper,
 		`import base from ${JSON.stringify(pathToFileURL(config.path).href)};\n` +
-			`export default { ...base, reporters: ["clear-text", "json", "progress"], ignoreStatic: true, jsonReporter: { fileName: ${JSON.stringify(reportPath)} } };\n`,
+			`export default { ...base, reporters: ["clear-text", "json", "progress"], ignoreStatic: true, ${config.name === SHARED_RUN ? "incremental: false, " : ""}jsonReporter: { fileName: ${JSON.stringify(reportPath)} } };\n`,
 	);
 	return wrapper;
 }
@@ -502,7 +540,8 @@ export async function main(
 	const survivors: Survivor[] = [];
 	let tested = 0;
 	let ignoredStatic = 0;
-	for (const { config, ranges } of groups) {
+	const runs = gateRuns(repoRoot, groups);
+	for (const { config, ranges } of runs) {
 		const v = runConfig(repoRoot, config, ranges, deps);
 		if ("error" in v) {
 			console.error(`mutation delta gate: ${v.error}`);
@@ -514,7 +553,7 @@ export async function main(
 	}
 
 	console.error(
-		`mutation delta gate: ${groups.length} config(s) in ${Math.round((deps.now() - started) / 1000)}s`,
+		`mutation delta gate: ${groups.length} config(s) in ${runs.length} run(s), ${Math.round((deps.now() - started) / 1000)}s`,
 	);
 	// Always printed, also at 0: the reviewer must see that the wrapper skipped the
 	// static mutants and how many a changed line lost to the skip.
