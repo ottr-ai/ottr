@@ -995,7 +995,7 @@ describe("createOmpWatcher", () => {
 		expect(w.model.reviewed().slice(5)).toEqual(["18.15.6", "18.15.7"]);
 	});
 
-	test("an open bump card blocks a new one; a cancelled bump card for X files none for X, a higher target files one", async () => {
+	test("an open bump card blocks a new one; a finished bump card's higher target files a new card", async () => {
 		const w = await setup();
 		w.release("18.16.0", 10 * DAY);
 		await w.watcher.tick();
@@ -1015,7 +1015,7 @@ describe("createOmpWatcher", () => {
 		expect(w.scheduled()).toBe(2);
 	});
 
-	test("a cancelled bump card for X files no new card for X", async () => {
+	test("a finished bump card for X files no new card for X", async () => {
 		const w = await setup();
 		w.release("18.16.0", 10 * DAY);
 		await w.watcher.tick();
@@ -1024,6 +1024,143 @@ describe("createOmpWatcher", () => {
 		await w.watcher.tick();
 		await w.watcher.tick();
 		expect((await w.cards()).map((c) => c.id)).toEqual([first!.id]);
+	});
+
+	test("an open bump card holds a higher target back with one log line; a cancel with its stage not done clears it", async () => {
+		const w = await setup();
+		w.release("18.16.0", 10 * DAY);
+		await w.watcher.tick();
+		const [first] = await w.cards();
+		expect(first!.stage).toBe("todo");
+
+		// The open bump card holds the higher target back: one line names the card and the
+		// held target; the next tick with the same block stays silent.
+		w.release("18.17.0", 8 * DAY);
+		await w.watcher.tick();
+		expect((await w.cards()).map((c) => c.title)).toEqual([
+			"Bump omp to 18.16.0",
+		]);
+		const held = w.logs.filter(
+			(l) => l.includes(first!.id) && l.includes("is still open"),
+		);
+		expect(held).toHaveLength(1);
+		expect(held[0]).toContain("omp 18.17.0");
+		await w.watcher.tick();
+		expect(
+			w.logs.filter(
+				(l) => l.includes(first!.id) && l.includes("is still open"),
+			),
+		).toHaveLength(1);
+
+		// A cancel through the store keeps the stage; the block lifts all the same.
+		await w.store.updateTask(first!.id, { cancelledAt: Date.now() });
+		expect((await w.store.getTask(first!.id))!.stage).toBe("todo");
+		await w.watcher.tick();
+		const titles = (await w.cards()).map((c) => c.title).sort();
+		expect(titles).toEqual(["Bump omp to 18.16.0", "Bump omp to 18.17.0"]);
+	});
+
+	test("a fail card cancelled mid-walk clears its hold; its open block logs once", async () => {
+		const w = await setup();
+		w.release(
+			"18.16.0",
+			10 * DAY,
+			"## Breaking\n- renamed --mode json to --mode jsonl",
+		);
+		w.release("18.17.0", 8 * DAY);
+		w.model.reply("18.16.0", "FAIL\n- `--mode json` was renamed");
+		await w.watcher.tick();
+		const [failCard] = await w.cards();
+		expect(failCard!.title).toBe("omp 18.16.0: compatibility review failed");
+		expect(failCard!.stage).toBe("todo");
+		// The open fail card holds the passed 18.17.0: one line names the card and the
+		// held release; the next tick with the same block stays silent.
+		const held = w.logs.filter(
+			(l) => l.includes(failCard!.id) && l.includes("is still open"),
+		);
+		expect(held).toHaveLength(1);
+		expect(held[0]).toContain("holds omp 18.17.0 back");
+		await w.watcher.tick();
+		expect(
+			w.logs.filter(
+				(l) => l.includes(failCard!.id) && l.includes("is still open"),
+			),
+		).toHaveLength(1);
+		expect(await w.cards()).toHaveLength(1);
+
+		// A cancel through the store keeps the stage; the next tick files the bump card.
+		await w.store.updateTask(failCard!.id, { cancelledAt: Date.now() });
+		expect((await w.store.getTask(failCard!.id))!.stage).toBe("todo");
+		await w.watcher.tick();
+		const bump = (await w.cards()).filter((c) => c.id !== failCard!.id);
+		expect(bump.map((c) => c.title)).toEqual(["Bump omp to 18.17.0"]);
+	});
+
+	test("cancelled bump and fail cards together unblock the fast track: one P1 card names the model", async () => {
+		const w = await setup();
+		w.signedIn(["zai"]);
+		w.model.modelsOut(PIN, '{"models":[{"provider":"zai","id":"glm-5"}]}');
+		w.release("18.16.0", 10 * DAY);
+		await w.watcher.tick();
+		const [first] = await w.cards();
+		expect(first!.title).toBe("Bump omp to 18.16.0");
+
+		w.release("18.17.0", 8 * DAY, "## Breaking\n- renamed --mode json");
+		w.model.reply("18.17.0", "FAIL\n- renamed --mode json");
+		await w.watcher.tick();
+		const failCard = (await w.cards()).find((c) => c.id !== first!.id)!;
+		expect(failCard.title).toBe("omp 18.17.0: compatibility review failed");
+
+		// Cancel both cards through the store; neither stage is done.
+		await w.store.updateTask(first!.id, { cancelledAt: Date.now() });
+		await w.store.updateTask(failCard.id, { cancelledAt: Date.now() });
+
+		// 18.18.0 is young but adds a model for a signed-in provider: the fast track.
+		w.release("18.18.0", 1 * DAY);
+		w.model.modelsOut(
+			"18.18.0",
+			'{"models":[{"provider":"zai","id":"glm-6.2"},{"provider":"zai","id":"glm-5"}]}',
+		);
+		await w.watcher.tick();
+		const bump = (await w.cards()).filter(
+			(c) => c.title === "Bump omp to 18.18.0",
+		);
+		expect(bump).toHaveLength(1);
+		expect(bump[0]!.priority).toBe("P1");
+		expect(bump[0]!.prompt).toContain("zai/glm-6.2");
+		expect(bump[0]!.prompt).toContain(
+			"release-age wait was skipped for model access",
+		);
+		expect(w.state().bumpCard).toEqual({
+			id: bump[0]!.id,
+			version: "18.18.0",
+		});
+	});
+
+	test("an open bump card and an open fail card still block", async () => {
+		const w = await setup();
+		w.release("18.16.0", 10 * DAY);
+		await w.watcher.tick();
+		const [first] = await w.cards();
+
+		w.release("18.17.0", 8 * DAY, "## Breaking\n- renamed --mode json");
+		w.model.reply("18.17.0", "FAIL\n- renamed --mode json");
+		w.release("18.18.0", 8 * DAY);
+		await w.watcher.tick();
+		// The open bump card still blocks the 18.16.0 target; no new bump card files.
+		const bumps = (await w.cards()).filter((c) => c.title.startsWith("Bump"));
+		expect(bumps.map((c) => c.title)).toEqual(["Bump omp to 18.16.0"]);
+		// The open fail card still holds 18.18.0: the block log names it, once.
+		const failCard = (await w.cards()).find((c) => c.id !== first!.id)!;
+		const held = w.logs.filter(
+			(l) => l.includes(failCard.id) && l.includes("is still open"),
+		);
+		expect(held).toHaveLength(1);
+		expect(held[0]).toContain("holds omp 18.18.0 back");
+		await w.watcher.tick();
+		expect(
+			(await w.cards()).filter((c) => c.title.startsWith("Bump")),
+		).toHaveLength(1);
 	});
 
 	test("a passed young release that adds a signed-in model files a P1 bump card at once", async () => {

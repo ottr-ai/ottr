@@ -20,7 +20,8 @@ uses omp. Only the server moves the pin, and only to a release that passed the r
 - A release that adds model access files its bump card at once, at priority P1 (OTTR-1287;
   the user approved this second exception to the 7-day rule on 2026-11-25).
 - A failed version blocks itself and every later version until its card is cleared. A card
-  is cleared when its stage is `done` (finished or cancelled) or when the card no longer exists.
+  is cleared when its stage is `done`, when it is cancelled (a cancel sets `cancelledAt` and
+  keeps the stage), or when the card no longer exists.
 
 ## Switch
 
@@ -188,9 +189,13 @@ Walk the reviewed versions above the pin in ascending order:
   deprecated, still listed) still applies to it.
 - The target is the highest candidate before the stop.
 
-File the bump card when a target exists, no earlier bump card is still open (stage not `done`),
-and the target is higher than the version of the last bump card. A cancelled bump card is never
-filed again for the same version: only a higher target files a new one.
+File the bump card when a target exists, no earlier bump card is still open (not done and not
+cancelled), and the target is higher than the version of the last bump card. A cancelled bump
+card is never filed again for the same version: only a higher target files a new one.
+
+When an open card holds a reviewed target back, the watcher logs one line that names the card
+and the release it holds back. The same block on a later tick logs nothing; a new blocking card
+logs once.
 
 Bump card: `createTask(prompt, null, "work")`, title `Bump omp to <version>`, topic `omp`,
 queued. A fast-tracked card also gets priority `P1`; a normal card stays unrated. Prompt
@@ -245,6 +250,15 @@ bun (`bun install -g` then `omp --version`). It holds no deploy key and pushes n
 - No release notes: younger than one day, no verdict. Older, a fail with the "no release notes" reason.
 - At most 5 reviews in one tick.
 - A cancelled bump card for X files no new card for X. A higher target files one.
+- A bump card cancelled through the store with its stage not `done` no longer blocks: the next
+  tick files the bump card for a higher version (OTTR-1555).
+- A fail card cancelled through the store in the middle of the walk clears its hold: the next
+  tick files the bump card (OTTR-1555).
+- Cancelled bump and fail cards together unblock the model fast track: one P1 card that names
+  the added model (OTTR-1555).
+- An open bump card and an open fail card still block. An open card that holds a reviewed
+  target back logs one line that names the card; the next tick with the same block logs
+  nothing (OTTR-1555).
 - A passed release younger than 7 days that adds a model id for a signed-in provider files
   one P1 bump card at once (OTTR-1287). A second tick files no second card. With no
   transport wired, the same release files no card: no probe runs, no set is stored, and
