@@ -40604,6 +40604,71 @@ describe("gate-slot endpoint", () => {
 		expect(badQueueClass.status).toBe(400);
 	});
 
+	test("leave-queue drops the caller's own waiter row behind its run credential", async () => {
+		// OTTR-1669 send-back [abandoned-poll]: the park refusal's cleanup route.
+		// The caller's poll row goes; a second leave is a no-op; the wall and
+		// the live-turn edge match the acquire route's shapes.
+		const holderCard = await store.createTask("gate slot holder", null);
+		const holderTurn = await store.startTurn(
+			holderCard.id,
+			"work",
+			"hold",
+			null,
+		);
+		const holderToken = runTokens.issue({
+			project: "p1",
+			taskId: holderCard.id,
+		});
+		expect(runTokens.bindTurn(holderToken, holderTurn.id)).toBe(true);
+		const holder = await post(
+			"/api/gate-slot/acquire",
+			{ class: "suite" },
+			asRun(holderToken),
+		);
+		expect(await holder.json()).toEqual({ status: "granted" });
+		const card = await store.createTask("gate slot leaver", null);
+		const turn = await store.startTurn(card.id, "work", "leave", null);
+		const token = runTokens.issue({ project: "p1", taskId: card.id });
+		expect(runTokens.bindTurn(token, turn.id)).toBe(true);
+		try {
+			// The acquire probe's zero-wait request writes the caller's poll row
+			// behind the holder.
+			const probe = await post(
+				"/api/gate-slot/acquire",
+				{ class: "suite", waitMs: 0 },
+				asRun(token),
+			);
+			expect(probe.status).toBe(200);
+			expect(await probe.json()).toMatchObject({ status: "queued" });
+			// The holder settles; the slot frees and the abandoned row stays.
+			const rel = await post("/api/gate-slot/release", {}, asRun(holderToken));
+			expect(await rel.json()).toEqual({ freed: true });
+			const left = await post("/api/gate-slot/leave-queue", {}, asRun(token));
+			expect(left.status).toBe(200);
+			expect(await left.json()).toEqual({ left: true });
+			const again = await post("/api/gate-slot/leave-queue", {}, asRun(token));
+			expect(again.status).toBe(200);
+			expect(await again.json()).toEqual({ left: false });
+			// The wall: a boot token without the run's own credential is 403.
+			const noGrant = await post(
+				"/api/gate-slot/leave-queue",
+				{},
+				asTurn(BOARD_TOKEN),
+			);
+			expect(noGrant.status).toBe(403);
+			expect(await errorOf(noGrant)).toContain("OTTR_RUN_TOKEN");
+			// A predecessor token names a turn that is no longer the card's open
+			// one: 409, and it deletes nothing.
+			const next = await store.startTurn(card.id, "work", "replacement", null);
+			const stale = await post("/api/gate-slot/leave-queue", {}, asRun(token));
+			expect(stale.status).toBe(409);
+			await store.finishTurn(next.id, { endedAt: Date.now() });
+		} finally {
+			await store.finishTurn(turn.id, { endedAt: Date.now() });
+			await store.finishTurn(holderTurn.id, { endedAt: Date.now() });
+		}
+	});
+
 	test("a free slot grants at once and the GET view names the holder", async () => {
 		const card = await store.createTask("gate slot holder", null);
 		// The caller acquires inside its own live turn, as production does: the

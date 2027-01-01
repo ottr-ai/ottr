@@ -673,6 +673,29 @@ export class GlobalStore {
 	}
 
 	/** One transaction, over the global database only (no cross-store awaits —
+	 * see gateSlotRelease). Leaves the caller's own queue: deletes the waiter
+	 * row whose (project, task, turn) matches exactly, any mode — a refused
+	 * park abandons the acquire loop's poll row, a re-checked park the stamp's
+	 * queue row, and either would sit at the queue head and block other turns
+	 * from a free slot until this turn retries or ends (OTTR-1669 send-back).
+	 * A row naming a higher turn is the card's live replacement's (the
+	 * stale-turn guard) and survives; the holder row is not a waiter row and
+	 * stays. Frees only: it never promotes a waiter and never sweeps. */
+	async gateSlotLeaveQueue(g: {
+		project: string;
+		task: string;
+		turn: number;
+	}): Promise<{ left: boolean }> {
+		return this.transaction(async () => {
+			const res = await this.db.run(
+				"DELETE FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ? AND turn = ?",
+				[GATE_SLOT_ID, g.project, g.task, g.turn],
+			);
+			return { left: res.changes > 0 };
+		});
+	}
+
+	/** One transaction, over the global database only (no cross-store awaits —
 	 * see gateSlotRelease). Cancel-only release: frees the slot when the holder
 	 * matches project and task, any turn, because a cancelled card can never
 	 * have a live replacement turn to name. */

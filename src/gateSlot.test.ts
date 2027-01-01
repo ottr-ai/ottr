@@ -22,6 +22,7 @@ import {
 	type GateSlotQueueRow,
 	type GateSlotView,
 	gateDrainEstimateMs,
+	leaveGateSlotQueue,
 	liveGateWaitRow,
 	reapGateSlotClaims,
 	releaseGateSlotForTask,
@@ -98,6 +99,7 @@ const brokenGlobal = (): GateSlotGlobalStore => {
 		gateSlotSweep: boom,
 		gateSlotClaimExpire: boom,
 		gateSlotDropTask: boom,
+		gateSlotLeaveQueue: boom,
 	};
 };
 
@@ -197,6 +199,166 @@ describe("gate slot helpers", () => {
 		expect(scheduleCalls).toHaveLength(0);
 		expect(log).toHaveLength(0);
 		expect((await g.gateSlotView()).holder).toMatchObject({ task: a.id });
+	});
+
+	test("the queue leave drops the caller's poll row and frees the head for the next card", async () => {
+		// Blocker [abandoned-poll]: a refused park left its poll row in the
+		// queue; while the row sat at the head, another card could not grant
+		// into the free slot (the store waits behind any non-own head). The
+		// leave drops the row and the next card's acquire grants at once.
+		const g = await openGlobal();
+		const p = await openProject(`p-leave-${seq}`);
+		const h = await p.createTask("gate holder");
+		const a = await p.createTask("refused park");
+		const b = await p.createTask("next card");
+		const hTurn = await p.startTurn(h.id, "work", "holder turn", null);
+		const aTurn = await p.startTurn(a.id, "work", "refused turn", null);
+		const bTurn = await p.startTurn(b.id, "work", "next turn", null);
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: h.id,
+				turn: hTurn.id,
+				class: "suite",
+				now: 500,
+			}),
+		).toEqual({ status: "granted" });
+		// The refused turn's probe writes its poll row behind the holder.
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: a.id,
+				turn: aTurn.id,
+				class: "suite",
+				now: 1_000,
+			}),
+		).toEqual({ status: "queued", position: 2 });
+		// The holder settles; the slot frees and the abandoned row stays (its
+		// run is live, so no sweep takes it).
+		await releaseGateSlotForTask(
+			opsFor(g, { proj: p }),
+			"proj",
+			h.id,
+			hTurn.id,
+		);
+		expect((await g.gateSlotView()).holder).toBeNull();
+		// The next card cannot grant: the abandoned poll row is the head.
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: b.id,
+				turn: bTurn.id,
+				class: "suite",
+				now: 2_000,
+			}),
+		).toEqual({ status: "queued", position: 2 });
+		const log: string[] = [];
+		expect(
+			await leaveGateSlotQueue(
+				opsFor(g, { proj: p }, log),
+				"proj",
+				a.id,
+				aTurn.id,
+			),
+		).toEqual({ left: true });
+		expect(log.join("\n")).toContain(`queue left by proj/${a.id}`);
+		// The next card now grants into the free slot.
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: b.id,
+				turn: bTurn.id,
+				class: "suite",
+				now: 3_000,
+			}),
+		).toEqual({ status: "granted" });
+	});
+
+	test("the queue leave drops its stamped queue row but never a replacement's row", async () => {
+		// Blocker [park-race]'s cleanup shape: a park whose post-stamp re-check
+		// refused leaves the stamp's queue-mode row, and the leave drops it. A
+		// row naming a higher turn is the card's live replacement's (the
+		// stale-turn guard) and survives a predecessor's leave.
+		const g = await openGlobal();
+		const p = await openProject(`p-leave-turn-${seq}`);
+		const a = await p.createTask("refused park");
+		const aTurn1 = await p.startTurn(a.id, "work", "parked turn", null);
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: a.id,
+			turn: aTurn1.id,
+			class: "suite",
+			now: 1_000,
+		});
+		const log: string[] = [];
+		expect(
+			await leaveGateSlotQueue(
+				opsFor(g, { proj: p }, log),
+				"proj",
+				a.id,
+				aTurn1.id,
+			),
+		).toEqual({ left: true });
+		expect((await g.gateSlotView()).queue).toHaveLength(0);
+		// The replacement's row survives a predecessor's leave untouched.
+		const aTurn2 = await p.startTurn(a.id, "work", "replacement turn", null);
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: a.id,
+			turn: aTurn2.id,
+			class: "suite",
+			now: 2_000,
+		});
+		expect(
+			await leaveGateSlotQueue(
+				opsFor(g, { proj: p }, log),
+				"proj",
+				a.id,
+				aTurn1.id,
+			),
+		).toEqual({ left: false });
+		const queue = (await g.gateSlotView()).queue;
+		expect(queue).toHaveLength(1);
+		expect(queue[0]).toMatchObject({ task: a.id, turn: aTurn2.id });
+	});
+
+	test("the queue leave keeps the holder and never throws on a broken store", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-leave-holder-${seq}`);
+		const a = await p.createTask("gate holder");
+		const aTurn = await p.startTurn(a.id, "work", "holder turn", null);
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: a.id,
+			turn: aTurn.id,
+			class: "suite",
+			now: 1_000,
+		});
+		const log: string[] = [];
+		// No waiter row: the leave answers left:false and the holder stays.
+		expect(
+			await leaveGateSlotQueue(
+				opsFor(g, { proj: p }, log),
+				"proj",
+				a.id,
+				aTurn.id,
+			),
+		).toEqual({ left: false });
+		expect((await g.gateSlotView()).holder).toMatchObject({ task: a.id });
+		// A broken store logs and answers left:false, never throws.
+		const leave = await leaveGateSlotQueue(
+			{
+				global: brokenGlobal(),
+				storeFor: () => undefined,
+				schedule: () => {},
+				log: (l) => log.push(l),
+			},
+			"proj",
+			a.id,
+			aTurn.id,
+		);
+		expect(leave).toEqual({ left: false });
+		expect(log.join("\n")).toContain("queue leave failed");
 	});
 
 	test("the drain estimate floors each gate and then follows the class's released gate times", async () => {

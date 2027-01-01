@@ -113,6 +113,7 @@ import {
 	acquireGateSlot,
 	type GateSlotClass,
 	type GateSlotOps,
+	leaveGateSlotQueue,
 	releaseGateSlotForTask,
 	withDrainEstimate,
 } from "./gateSlot.ts";
@@ -6352,14 +6353,17 @@ export async function createApp(deps: AppDeps) {
 			/^\/api\/projects\/([^/]+)\/(tasks|trending\/verdicts|sandbox|sync-gate|resume-target)$/.exec(
 				path,
 			);
-		// The gate_slot tool's three POSTs ride the same turns' channel (the GET
+		// The gate_slot tool's POSTs ride the same turns' channel (the GET
 		// view stays on the standard admin wall): a classic worker turn passes
 		// with the boot token, and the route's run-token wall binds the call to
 		// the run's own card. A live VM token gets the sandbox refusal, since it
-		// holds no run-token grant to acquire the slot with.
+		// holds no run-token grant to acquire the slot with. leave-queue is the
+		// park refusal's cleanup, so it rides the same wall (OTTR-1669).
 		const gateSlot =
 			req.method === "POST"
-				? /^\/api\/gate-slot\/(acquire|queue|release|status)$/.exec(path)
+				? /^\/api\/gate-slot\/(acquire|queue|release|leave-queue|status)$/.exec(
+						path,
+					)
 				: null;
 		// read_project_tree (docs/specs/project-tree-snapshot.md): any turn may read
 		// any project's committed tree, so the route's own grant check is the wall.
@@ -16812,6 +16816,7 @@ export async function createApp(deps: AppDeps) {
 			| "/api/gate-slot/acquire"
 			| "/api/gate-slot/queue"
 			| "/api/gate-slot/release"
+			| "/api/gate-slot/leave-queue"
 			| "/api/gate-slot/status"
 		>,
 	): Promise<{ project: string; taskId: string; turn?: number } | null> {
@@ -17164,6 +17169,47 @@ export async function createApp(deps: AppDeps) {
 			now: now(),
 		});
 		return json({ ok: true });
+	}
+
+	/** The open-job park refusal's cleanup (OTTR-1669 send-back): the tool that
+	 * refuses its park asks the board to drop its own waiter row, so a turn that
+	 * keeps running cannot block the queue head (OTTR-1669 blocker
+	 * [abandoned-poll]). Same identity rule as the acquire route: the grant's
+	 * bound turn, and it must still be the card's open turn — a predecessor's
+	 * token deletes nothing. */
+	async function handlePOSTGateSlotLeaveQueue(
+		req: BunRequest<"/api/gate-slot/leave-queue">,
+	): Promise<Response> {
+		const grant = await gateSlotGrantOf(req);
+		if (grant === null)
+			return json(
+				{ error: "gate_slot needs this run's own credential (OTTR_RUN_TOKEN)" },
+				403,
+			);
+		if (grant.turn === undefined)
+			return json(
+				{
+					error:
+						"gate_slot needs a turn-bound credential: this token binds no turn (restart the run)",
+				},
+				403,
+			);
+		const e = deps.projects.get(grant.project);
+		if (!e) return json({ error: `unknown project ${grant.project}` }, 403);
+		const task = await e.store.getTask(grant.taskId);
+		if (task === null)
+			return json({ error: `unknown task ${grant.taskId}` }, 403);
+		const openTurn = await gateSlotOpenTurnOf(e, grant.taskId);
+		if (grant.turn !== openTurn)
+			return json({ error: "this run is no longer the card's live turn" }, 409);
+		return json(
+			await leaveGateSlotQueue(
+				gateSlotOps,
+				grant.project,
+				grant.taskId,
+				grant.turn,
+			),
+		);
 	}
 
 	async function handlePOSTGateSlotStatus(
@@ -19586,6 +19632,10 @@ export async function createApp(deps: AppDeps) {
 		"/api/gate-slot/release": {
 			POST: async (req) =>
 				await api(req, async () => await handlePOSTGateSlotRelease(req)),
+		},
+		"/api/gate-slot/leave-queue": {
+			POST: async (req) =>
+				await api(req, async () => await handlePOSTGateSlotLeaveQueue(req)),
 		},
 		"/api/gate-slot/status": {
 			// Blocker [unreachable-tool-route]: the tool's status action rides the

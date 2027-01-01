@@ -3133,6 +3133,9 @@ describe("gate_slot tool", () => {
 			expect(urls).toEqual([
 				"http://ottr:8080/api/gate-slot/acquire",
 				"http://ottr:8080/api/gate-slot/acquire",
+				// Blocker [abandoned-poll]: the refusal also drops the acquire
+				// loop's poll row, so the queue never blocks on this turn.
+				"http://ottr:8080/api/gate-slot/leave-queue",
 			]);
 			// The refusal names the open job and the recovery path.
 			expect(t).toContain("security review subagent");
@@ -3171,8 +3174,12 @@ describe("gate_slot tool", () => {
 			);
 			const t = text(out);
 			expect(t.startsWith("GATE_SLOT_WAIT")).toBe(false);
-			// The probe alone: no long poll, no queue stamp.
-			expect(urls).toEqual(["http://ottr:8080/api/gate-slot/acquire"]);
+			// The probe alone: no long poll, no queue stamp; the refusal then
+			// drops the probe's poll row (blocker [abandoned-poll]).
+			expect(urls).toEqual([
+				"http://ottr:8080/api/gate-slot/acquire",
+				"http://ottr:8080/api/gate-slot/leave-queue",
+			]);
 			// A blank label falls back to the job id.
 			expect(t).toContain("task-9");
 			expect(progress.lines).toEqual([]);
@@ -3199,12 +3206,187 @@ describe("gate_slot tool", () => {
 		);
 		const t = text(out);
 		expect(t.startsWith("GATE_SLOT_WAIT")).toBe(false);
-		// One finished result per pending job id plus the queued count.
-		expect(t).toContain("3 finished but undelivered");
+		// Blocker [delivery-double-count]: omp counts one undelivered result in
+		// both queued and pendingJobIds, so the ids are the count.
+		expect(t).toContain("1 finished but undelivered");
+		expect(t).not.toContain("2 finished but undelivered");
 		expect(urls).toEqual([
 			"http://ottr:8080/api/gate-slot/acquire",
 			"http://ottr:8080/api/gate-slot/acquire",
+			"http://ottr:8080/api/gate-slot/leave-queue",
 		]);
+	});
+
+	test("the refusal asks the board to drop the abandoned waiter row", async () => {
+		// Blocker [abandoned-poll]: the refusal returns while the acquire loop's
+		// poll row sits in the shared queue; at the head it blocks other turns
+		// from a free slot until this turn retries or ends. The refusal's
+		// cleanup POST names the run's own credential and carries no body.
+		setEnv(slotEnv);
+		const seen: Array<{ url: string; init: RequestInit }> = [];
+		globalThis.fetch = (async (url: string | URL, init: RequestInit) => {
+			seen.push({ url: String(url), init });
+			return new Response(JSON.stringify({ status: "queued", position: 3 }), {
+				status: 200,
+			});
+		}) as unknown as typeof fetch;
+		const out = await fakePi().gate_slot!.execute(
+			"t1",
+			{ action: "acquire", class: "suite", budgetSeconds: 2 },
+			undefined,
+			undefined,
+			snapshotWith([{ id: "job-1", label: "review" }]),
+		);
+		expect(text(out).startsWith("GATE_SLOT_WAIT")).toBe(false);
+		const leave = seen.find((c) =>
+			c.url.endsWith("/api/gate-slot/leave-queue"),
+		);
+		expect(leave).toBeDefined();
+		expect(leave!.init.method).toBe("POST");
+		expect(leave!.init.headers).toMatchObject({ "x-run-token": "run-token" });
+		expect(leave!.init.body).toBeUndefined();
+	});
+
+	test("a failed stamp also drops the acquire loop's poll row", async () => {
+		// The sibling of [abandoned-poll]: the stamp error returns with the turn
+		// alive, and the poll row would block the head the same way.
+		setEnv(slotEnv);
+		const urls: string[] = [];
+		globalThis.fetch = (async (url: string | URL) => {
+			urls.push(String(url));
+			if (String(url).endsWith("/api/gate-slot/queue"))
+				return new Response(JSON.stringify({ error: "stamp refused" }), {
+					status: 500,
+				});
+			return new Response(JSON.stringify({ status: "queued", position: 3 }), {
+				status: 200,
+			});
+		}) as unknown as typeof fetch;
+		const out = await fakePi().gate_slot!.execute(
+			"t1",
+			{ action: "acquire", class: "suite", budgetSeconds: 2 },
+			undefined,
+			undefined,
+			snapshotWith([]),
+		);
+		const t = text(out);
+		expect(t.startsWith("GATE_SLOT_WAIT")).toBe(false);
+		expect(t).toContain("stamp refused");
+		expect(urls).toEqual([
+			"http://ottr:8080/api/gate-slot/acquire",
+			"http://ottr:8080/api/gate-slot/acquire",
+			"http://ottr:8080/api/gate-slot/queue",
+			"http://ottr:8080/api/gate-slot/leave-queue",
+		]);
+	});
+
+	test("a job started during the queue stamp still refuses the park", async () => {
+		// Blocker [park-race]: omp runs tool calls in parallel, so a task in the
+		// same batch can start its job while the stamp request runs. The guard
+		// re-checks after the stamp and refuses with the row dropped.
+		setEnv(slotEnv);
+		const urls: string[] = [];
+		globalThis.fetch = (async (url: string | URL) => {
+			urls.push(String(url));
+			return new Response(JSON.stringify({ status: "queued", position: 3 }), {
+				status: 200,
+			});
+		}) as unknown as typeof fetch;
+		let reads = 0;
+		const ctx = {
+			getAsyncJobSnapshot: () => {
+				reads += 1;
+				// The first read (before the stamp) sees no jobs; the parallel
+				// task's job registers while the stamp request runs, and the
+				// second read (after the stamp) sees it.
+				return reads === 1
+					? {
+							running: [],
+							recent: [],
+							delivery: { queued: 0, pendingJobIds: [] },
+						}
+					: {
+							running: [{ id: "job-late", label: "late review subagent" }],
+							recent: [],
+							delivery: { queued: 0, pendingJobIds: [] },
+						};
+			},
+		};
+		const out = await fakePi().gate_slot!.execute(
+			"t1",
+			{ action: "acquire", class: "suite", budgetSeconds: 2 },
+			undefined,
+			undefined,
+			ctx,
+		);
+		const t = text(out);
+		expect(t.startsWith("GATE_SLOT_WAIT")).toBe(false);
+		expect(t).toContain("late review subagent");
+		// The stamp ran and its queue row was dropped again.
+		expect(urls).toEqual([
+			"http://ottr:8080/api/gate-slot/acquire",
+			"http://ottr:8080/api/gate-slot/acquire",
+			"http://ottr:8080/api/gate-slot/queue",
+			"http://ottr:8080/api/gate-slot/leave-queue",
+		]);
+	});
+
+	test("a live background job refuses the park and the turn still receives its result", async () => {
+		// Blocker [missing-live-job-test]: a real job the turn started, not a
+		// fake snapshot row. The child runs while the acquire parks-then-refuses,
+		// and the turn (this test) joins it and receives its result afterwards —
+		// exactly the result a queued park would have lost.
+		setEnv(slotEnv);
+		// The child blocks on stdin, so the job is still running when the
+		// acquire answers: the overlap is structural, no wall-clock timer.
+		const child = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				"await new Response(Bun.stdin.stream()).text(); console.log('review-done')",
+			],
+			{ stdin: "pipe", stdout: "pipe" },
+		);
+		try {
+			const urls: string[] = [];
+			globalThis.fetch = (async (url: string | URL) => {
+				urls.push(String(url));
+				return new Response(JSON.stringify({ status: "queued", position: 3 }), {
+					status: 200,
+				});
+			}) as unknown as typeof fetch;
+			// The snapshot names the live child: pid and label, the shape omp's
+			// getAsyncJobSnapshot answers for a running process job.
+			const ctx = {
+				getAsyncJobSnapshot: () => ({
+					running: [{ id: `pid-${child.pid}`, label: "live security review" }],
+					recent: [],
+					delivery: { queued: 0, pendingJobIds: [] },
+				}),
+			};
+			const out = await fakePi().gate_slot!.execute(
+				"t1",
+				{ action: "acquire", class: "suite", budgetSeconds: 2 },
+				undefined,
+				undefined,
+				ctx,
+			);
+			const t = text(out);
+			// The turn is not told to end, so the job keeps running.
+			expect(t.startsWith("GATE_SLOT_WAIT")).toBe(false);
+			expect(t).toContain("live security review");
+			// The refusal returned with the job still running; the turn goes on
+			// and receives the job's result. Ending the job's input is the real
+			// event its exit waits on, so the result arrives deterministically.
+			child.stdin.end();
+			const code = await child.exited;
+			const stdout = await new Response(child.stdout).text();
+			expect(stdout.trim()).toBe("review-done");
+			expect(code).toBe(0);
+		} finally {
+			child.stdin.end();
+			await child.exited;
+		}
 	});
 
 	test("a session with a snapshot and no open jobs parks as today", async () => {
@@ -3249,6 +3431,19 @@ describe("gate_slot tool", () => {
 				delivery: { queued: 0, pendingJobIds: [] },
 			}),
 		).toBeNull();
+		// Blocker [delivery-double-count]: omp counts one undelivered result in
+		// both fields (getDeliveryState maps the same deliveries twice), so the
+		// ids are the count and queued never adds to it.
+		expect(
+			openJobParkRefusal({
+				running: [],
+				delivery: { queued: 4, pendingJobIds: ["job-1", "job-2"] },
+			}),
+		).toContain("2 finished but undelivered");
+		// An older omp shape without the ids falls back to the queued count.
+		expect(
+			openJobParkRefusal({ running: [], delivery: { queued: 2 } }),
+		).toContain("2 finished but undelivered");
 		// Labels are preferred over ids; jobs past three collapse into one line.
 		const many = [
 			{ id: "a", label: "review" },

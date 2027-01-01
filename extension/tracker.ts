@@ -1021,9 +1021,12 @@ export function openJobParkRefusal(
 ): string | null {
 	const running = snapshot?.running ?? [];
 	const delivery = snapshot?.delivery;
+	// omp counts one undelivered result in both fields (job-manager.ts
+	// getDeliveryState: queued = the same deliveries pendingJobIds maps), so
+	// the ids are the count and queued only falls back when they are absent.
 	const undelivered =
-		(typeof delivery?.queued === "number" ? delivery.queued : 0) +
-		(delivery?.pendingJobIds?.length ?? 0);
+		delivery?.pendingJobIds?.length ??
+		(typeof delivery?.queued === "number" ? delivery.queued : 0);
 	if (running.length === 0 && undelivered === 0) return null;
 	const counts = [
 		running.length > 0 ? `${running.length} running` : null,
@@ -1100,23 +1103,44 @@ async function gateSlotFetch(
 	return { ok: true, body: parsed };
 }
 
+// The park's queue cleanup (OTTR-1669 send-back [abandoned-poll]): every
+// non-marker return first asks the board to drop this turn's waiter row. The
+// acquire loop's poll row, or the stamp's queue row, would otherwise sit at
+// the queue head and block other turns from a free slot until this turn
+// retries or ends. Best effort: a failed cleanup rides the text as a note,
+// and the turn-end sweep owns the row instead.
+async function leaveQueueThenText(
+	env: BoardEnv,
+	text: string,
+): Promise<string> {
+	// No body: the run token names the caller, like the release action.
+	const left = await gateSlotFetch(env, "POST", "/api/gate-slot/leave-queue");
+	return left.ok
+		? text
+		: `${text}\nNote: the waiter row could not be removed (${left.text}).`;
+}
+
 // The park answer (OTTR-1449, OTTR-1570): stamps the board-queue hold unless
 // the open-job guard refuses, and returns the marker line the runner's
-// classifier keys on.
+// classifier keys on. The guard runs at both dispatch points (send-back
+// [park-race]): before the stamp, and again after it, because omp runs tool
+// calls in parallel and a task in the same batch can start a job while the
+// stamp request runs.
 async function gateSlotParkText(
 	env: BoardEnv,
 	gateClass: "suite" | "mutation",
 	position: number | null,
 	ctx?: GateSlotCtx,
 ): Promise<string> {
-	// OTTR-1669: the guard runs before the hold stamp and the marker, so a turn
-	// with open background jobs is never told to end.
-	const refusal = openJobParkRefusal(ctx?.getAsyncJobSnapshot?.() ?? null);
-	if (refusal !== null) return refusal;
+	const pre = openJobParkRefusal(ctx?.getAsyncJobSnapshot?.() ?? null);
+	if (pre !== null) return leaveQueueThenText(env, pre);
 	const stamp = await gateSlotFetch(env, "POST", "/api/gate-slot/queue", {
 		class: gateClass,
 	});
-	if (!stamp.ok) return stamp.text;
+	// A failed stamp leaves the acquire loop's poll row behind the same way.
+	if (!stamp.ok) return leaveQueueThenText(env, stamp.text);
+	const late = openJobParkRefusal(ctx?.getAsyncJobSnapshot?.() ?? null);
+	if (late !== null) return leaveQueueThenText(env, late);
 	return `GATE_SLOT_WAIT position=${position ?? "?"} — this card is queued for the host gate slot. End the turn now: report needs_you — pass status "needs_you", a one-line summary, and details that start with this marker line, with no question; the board restarts the card when the slot frees.`;
 }
 

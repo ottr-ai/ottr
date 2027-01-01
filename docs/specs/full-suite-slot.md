@@ -112,15 +112,28 @@ gate_slot { action: "status" }
   and a one-shot run's exit kills its own background jobs and subagents and
   loses their results. So at the park decision (the budget is spent, or the
   queue is undrainable), the tool reads the session's async-job snapshot
-  (`ctx.getAsyncJobSnapshot` on omp's extension context) before it stamps the
-  hold. When the session still runs a job, or a finished job's result is
-  undelivered (`delivery.queued` or `delivery.pendingJobIds`), the tool refuses:
-  it returns an error text that names the open jobs, stamps nothing, and
-  returns no marker. The turn never ends; the agent waits for the jobs in the
-  foreground (the `wait` tool) and runs `acquire` again. A session without a
-  snapshot (older omp, no job manager) or with an empty snapshot parks as
-  before, and the board's `backgroundWaitRule` stays the backstop for a turn
-  that ends with open jobs anyway.
+  (`ctx.getAsyncJobSnapshot` on omp's extension context) at both dispatch
+  points: before the hold stamp, and again after the stamp's answer arrives,
+  because omp runs tool calls in parallel and a task in the same batch can
+  start a job while the stamp request runs. When the session still runs a job,
+  or a finished job's result is undelivered (`delivery.pendingJobIds`, which
+  omp counts in `delivery.queued` too, so the ids are the count), the tool
+  refuses: it returns an error text that names the open jobs and returns no
+  marker. The turn never ends; the agent waits for the jobs in the foreground
+  (the `wait` tool) and runs `acquire` again. A session without a snapshot
+  (older omp, no job manager) or with an empty snapshot parks as before, and
+  the board's `backgroundWaitRule` stays the backstop for a turn that ends
+  with open jobs anyway.
+
+  Every non-marker park answer first leaves the queue
+  (`POST /api/gate-slot/leave-queue`, best effort): the acquire loop's poll
+  row, or the stamp's queue row, would otherwise sit at the queue head and
+  block other turns from a free slot until this turn retries or ends. The
+  route walls on the run token, binds the grant's turn, and refuses a
+  predecessor (`409`) like the acquire route; the store delete is
+  turn-exact and any mode, so a replacement turn's row and the holder row
+  survive, and the queue advance runs when a row went away. A failed cleanup
+  rides the refusal text as a note, and the turn-end sweep owns the row.
 
   Options recorded: (1) this refusal, chosen — the extension can see the
   session's jobs, so one guard closes the class with no board change.
@@ -128,7 +141,6 @@ gate_slot { action: "status" }
   result lives in the one-shot run's memory and dies with the run, so the board
   could only re-run the review after every park; the cost repeats and the
   park/restart loop still repeats with it.
->>>>>>> a65ae301 (fix: refuse the gate-slot park while the session runs background jobs)
 - Each loop returns one progress line, so a waiting turn never looks idle to
   the supervisor's stale pass (30-minute idle threshold; 240-second requests
   stay far below it). A normal turn has no wall-clock kill; the loop's own
@@ -144,6 +156,9 @@ gate_slot { action: "status" }
   card, a granted slot, and an unreachable store all fall through to the
   normal diagnosis, so real stalls still ask (docs/specs/
   stale-turn-recovery.md "Detection").
+- `leave-queue`: `POST /api/gate-slot/leave-queue`. The park refusal's
+  cleanup (above): answers `{left:true}` when the caller's own waiter row
+  went, `{left:false}` when none matched.
 - `release`: idempotent `POST /api/gate-slot/release`. Returns the freed or
   not-holder state; the turn settle releases the slot anyway, so a skipped
   release cannot leak the slot.

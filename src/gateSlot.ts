@@ -219,6 +219,13 @@ export interface GateSlotGlobalStore {
 		turn: number,
 		now: number,
 	): Promise<{ freed: boolean }>;
+	/** Deletes the caller's own waiter row by its exact (project, task, turn),
+	 * any mode; a higher-turn replacement's row and the holder row stay. */
+	gateSlotLeaveQueue(g: {
+		project: string;
+		task: string;
+		turn: number;
+	}): Promise<{ left: boolean }>;
 	gateSlotReleaseHolderOfTask(
 		project: string,
 		task: string,
@@ -608,6 +615,34 @@ export async function releaseGateSlotForTask(
 	} catch (err) {
 		ops.log?.(`gate-slot release failed for ${project}/${task}: ${msgOf(err)}`);
 		return { freed: false };
+	}
+}
+
+/**
+ * Leaves the caller's gate-slot queue: drops the caller's own waiter row by its
+ * exact (project, task, turn) identity, any mode — the open-job park refusal
+ * abandons the acquire loop's poll row, and a re-checked park the stamp's
+ * queue row, and either would sit at the queue head and block other turns from
+ * a free slot until this turn retries or ends (OTTR-1669 send-back) — then
+ * advances the queue when a row went away, so a freed head hands the slot on.
+ * The holder row stays: a refusing turn never holds. Never throws.
+ */
+export async function leaveGateSlotQueue(
+	ops: GateSlotOps,
+	project: string,
+	task: string,
+	turn: number,
+): Promise<{ left: boolean }> {
+	try {
+		const out = await ops.global.gateSlotLeaveQueue({ project, task, turn });
+		if (out.left) await advanceGateSlotQueue(ops);
+		ops.log?.(`gate-slot queue left by ${project}/${task}`);
+		return out;
+	} catch (err) {
+		ops.log?.(
+			`gate-slot queue leave failed for ${project}/${task}: ${msgOf(err)}`,
+		);
+		return { left: false };
 	}
 }
 
