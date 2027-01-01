@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import * as fc from "fast-check";
 import {
 	ARCH_REVIEW_MARKER,
+	CHERRY_PICK_STATE_RULE,
 	deepenPrompt,
 	deepenSystem,
 	gatePrompt,
@@ -71,6 +72,24 @@ describe("no-destruction rule", () => {
 			expect(p).toContain("never kill or force-stop a process");
 			expect(p).toContain("Never remove or delete files or directories");
 		}
+	});
+});
+
+describe("cherry-pick state rule", () => {
+	const work = workPrompt({ text: "t", branch: "b", siblings: [] });
+	const merge = mergePrompt({ branch: "b", target: "origin/main" });
+	const mergePr = mergePrompt({ branch: "b", target: "main", pr: true });
+	test("the work prompt carries the sentence exactly once", () => {
+		expect(work.split(CHERRY_PICK_STATE_RULE).length - 1).toBe(1);
+	});
+	test("the merge prompt carries the sentence exactly once", () => {
+		expect(merge.split(CHERRY_PICK_STATE_RULE).length - 1).toBe(1);
+		expect(mergePr.split(CHERRY_PICK_STATE_RULE).length - 1).toBe(1);
+	});
+	test("the cleanup command is pinned", () => {
+		expect(CHERRY_PICK_STATE_RULE).toContain(
+			'rm -f "$(git rev-parse --git-path CHERRY_PICK_HEAD)"',
+		);
 	});
 });
 

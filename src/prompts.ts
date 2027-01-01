@@ -42,6 +42,12 @@ const RENAME =
 const NO_DESTRUCTION =
 	"Never remove or delete files or directories, and never kill or force-stop a process - not even ones you believe are your own leftovers or leaked test servers - except the integration cleanup that AGENTS.md names for the merge turn (git worktree remove and git branch -d after a successful ff-merge), which you run as prescribed. If something blocks you (a locked directory, a leftover server, a stuck process), leave it untouched, report it in your outcome details (or call ask with it), and finish; the tracker and the user clean up. A task may stop the child processes that its own commands started and delete the temporary files and directories that its own commands created; the rule forbids only processes and files that this turn did not create.";
 
+/** OTTR-1761: the main .git is closed for turns (docs/specs/main-checkout-guard.md), so git cannot
+ * create packed-refs.lock there during a worktree rebase or cherry-pick and leaves CHERRY_PICK_HEAD
+ * behind; the commit helper refuses until the state is gone. */
+export const CHERRY_PICK_STATE_RULE =
+	'After a rebase or a cherry-pick in your worktree, git can print that it cannot create packed-refs.lock. This is expected and harmless: the main .git is closed for you. When no rebase or cherry-pick is in progress, remove the left-over state with: rm -f "$(git rev-parse --git-path CHERRY_PICK_HEAD)"';
+
 /** Features move; READMEs rot. Work turns can edit, so they fix the README in place (the read-only release review files cards instead). */
 const README_RULE =
 	"Check the project's README against the task's result: if what it describes (features, setup, screenshots) is stale, update it in this task and commit it with the work. If the task changes what the board shows (src/ui layout, styles, or visible copy), also run `bun run readme-screenshot` and commit the new `.github/assets/screenshot.png`. Behaviour-only or off-screen UI changes need no new shot.";
@@ -75,6 +81,7 @@ export function workPrompt(o: {
 
 ---
 orchestrate this task following AGENTS.md: plan, implement, verify, and commit on branch ${o.branch}.
+${CHERRY_PICK_STATE_RULE}
 ${VAGUE_RULE}
 A task that writes a spec or implements code is not architecture work, even when it restructures core dispatch. Only the Review flow, release reviews, and architecture reviews run the mutation gates.
 In a fresh worktree, run the project's dependency install in locked/frozen mode before the gates (bun: \`bun install --frozen-lockfile\`).
@@ -114,6 +121,7 @@ export function mergePrompt(o: {
 		: o.target;
 	const prMode = o.pr === true;
 	return `Your turn to integrate ${o.branch}: rebase onto ${o.target} (resolve conflicts keeping both intents), then re-run the project's verification.
+${CHERRY_PICK_STATE_RULE}
 If the rebase pulled in commits that touch dependencies, install again in locked/frozen mode before re-running the gates.
 Before you integrate, run the diff-security-review skill on the branch diff against the target (docs-only diffs skip it); a confirmed high or medium finding blocks the merge: fix it on the branch and re-run the gates, or call report_outcome with needs_you. If this runner lacks the skill, report needs_you: Alate provisioning installs it.
 ${
