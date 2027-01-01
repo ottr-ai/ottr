@@ -45,7 +45,7 @@ const NO_DESTRUCTION =
 /** OTTR-1761: the main .git is closed for turns (docs/specs/main-checkout-guard.md), so git cannot
  * create packed-refs.lock there during a worktree rebase or cherry-pick and leaves CHERRY_PICK_HEAD
  * behind; the commit helper refuses until the state is gone. */
-export const CHERRY_PICK_STATE_RULE =
+const CHERRY_PICK_STATE_RULE =
 	'After a rebase or a cherry-pick in your worktree, git can print that it cannot create packed-refs.lock. This is expected and harmless: the main .git is closed for you. When no rebase or cherry-pick is in progress, remove the left-over state with: rm -f "$(git rev-parse --git-path CHERRY_PICK_HEAD)"';
 
 /** Features move; READMEs rot. Work turns can edit, so they fix the README in place (the read-only release review files cards instead). */

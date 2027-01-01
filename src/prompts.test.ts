@@ -3,7 +3,6 @@ import { readFileSync } from "node:fs";
 import * as fc from "fast-check";
 import {
 	ARCH_REVIEW_MARKER,
-	CHERRY_PICK_STATE_RULE,
 	deepenPrompt,
 	deepenSystem,
 	gatePrompt,
@@ -76,20 +75,18 @@ describe("no-destruction rule", () => {
 });
 
 describe("cherry-pick state rule", () => {
+	// The approved sentence, as a literal: a lost part of it fails here.
+	const RULE =
+		'After a rebase or a cherry-pick in your worktree, git can print that it cannot create packed-refs.lock. This is expected and harmless: the main .git is closed for you. When no rebase or cherry-pick is in progress, remove the left-over state with: rm -f "$(git rev-parse --git-path CHERRY_PICK_HEAD)"';
 	const work = workPrompt({ text: "t", branch: "b", siblings: [] });
 	const merge = mergePrompt({ branch: "b", target: "origin/main" });
 	const mergePr = mergePrompt({ branch: "b", target: "main", pr: true });
 	test("the work prompt carries the sentence exactly once", () => {
-		expect(work.split(CHERRY_PICK_STATE_RULE).length - 1).toBe(1);
+		expect(work.split(RULE)).toHaveLength(2);
 	});
 	test("the merge prompt carries the sentence exactly once", () => {
-		expect(merge.split(CHERRY_PICK_STATE_RULE).length - 1).toBe(1);
-		expect(mergePr.split(CHERRY_PICK_STATE_RULE).length - 1).toBe(1);
-	});
-	test("the cleanup command is pinned", () => {
-		expect(CHERRY_PICK_STATE_RULE).toContain(
-			'rm -f "$(git rev-parse --git-path CHERRY_PICK_HEAD)"',
-		);
+		expect(merge.split(RULE)).toHaveLength(2);
+		expect(mergePr.split(RULE)).toHaveLength(2);
 	});
 });
 
