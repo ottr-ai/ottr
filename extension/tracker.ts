@@ -1552,7 +1552,7 @@ export default function (pi: Pi) {
 				.optional()
 				.describe(
 					"needs_you only: id of a card in this or another project whose done state releases this park. The board queues this card with a fixed resume message when that card reaches done or is cancelled. A card already done or cancelled when the park lands queues at the next tick.",
-					),
+				),
 		}),
 		loadMode: "essential",
 		approval: "read",

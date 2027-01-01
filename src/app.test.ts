@@ -3015,7 +3015,7 @@ describe("task routes", () => {
 	});
 
 	test("partial replies retain only unresolved questions in order (OTTR-1350)", async () => {
-		const { lead1, lead2, lead3, ask } = await seedLeadAskThree();
+		const { lead1, lead2, ask } = await seedLeadAskThree();
 		const questions = (await store.getTask(ask.id))!.asked!;
 		const first = await post(`/api/projects/p1/tasks/${ask.id}/reply`, {
 			text: askAnswerLine(questions[1]!.question, LEAD_APPLIES_OPTION),
