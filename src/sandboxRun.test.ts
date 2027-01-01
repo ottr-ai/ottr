@@ -603,6 +603,32 @@ describe("runSandboxJob", () => {
 		expect(res.error).toBe("503: runner unhealthy: no /dev/kvm ([REDACTED])");
 	});
 
+	test("a busy runner is the error at once, unless the caller waits", async () => {
+		const run = async (busyWaitMs?: number) => {
+			let posts = 0;
+			const res = await runSandboxJob({
+				project: "ottr",
+				argv: ["true"],
+				busyWaitMs,
+				fetchImpl: (async () => {
+					posts += 1;
+					return new Response("all 1 microVMs are taken", {
+						status: 503,
+						headers: { "x-ottr-busy": "1" },
+					});
+				}) as unknown as typeof fetch,
+				spawnImpl: spawnOk,
+				env: jobEnv(),
+				dataRoot: tmpRoot(),
+			});
+			return { posts, error: res.ok ? null : res.error };
+		};
+		const error = "503: all 1 microVMs are taken";
+		expect(await run()).toEqual({ posts: 1, error });
+		// The wait ends at its limit: two more tries in 1.5 s.
+		expect(await run(1_500)).toEqual({ posts: 3, error });
+	});
+
 	test("a long non-200 body is cut at 500 characters", async () => {
 		const { fetchImpl } = fakeFetch(500, "x".repeat(600));
 		const res = await runSandboxJob({

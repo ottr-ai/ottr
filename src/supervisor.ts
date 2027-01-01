@@ -95,6 +95,7 @@ import type { ProjectStore, TaskPatch } from "./store.ts";
 import { formatBytes } from "./tmpsweep.ts";
 import {
 	dependabotHead,
+	fenceSafe,
 	fileSmallFindingsFollowUp,
 	isKeptReason,
 	parseReleaseVersion,
@@ -581,15 +582,6 @@ function tailLines(text: string, max: number): string {
 	const lines = text.split("\n");
 	if (lines.length <= max) return text;
 	return `(${lines.length - max} earlier lines cut)\n${lines.slice(-max).join("\n")}`;
-}
-
-/** Prefixes fence-opening lines with a space so log content cannot close the section's
- * fence early; the space is literal inside the fence. Pure. */
-function fenceSafe(log: string): string {
-	return log
-		.split("\n")
-		.map((l) => (l.startsWith("```") ? ` ${l}` : l))
-		.join("\n");
 }
 
 /** Full card prompt for an open Dependabot PR; the title comes from GitHub JSON, so it is

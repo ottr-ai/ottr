@@ -91,6 +91,9 @@ export interface SandboxJobOptions {
 	 *  archive per group per merge. The runner reads the tar only until its VM
 	 *  exits, which is before the answer. */
 	cleanupDir?: boolean;
+	/** How long the job waits while every microVM of the runner is taken (its busy answer);
+	 *  absent, the busy answer is the error. */
+	busyWaitMs?: number;
 }
 
 export type SandboxJobResult =
@@ -276,9 +279,8 @@ export async function runSandboxJob(
 		// No client-side timeout: the runner kills the job at VM_VALIDATE.timeoutSec
 		// and the VM at timeoutSec + lifetimeSlackSec, then answers.
 		const fetchImpl = o.fetchImpl ?? fetch;
-		let res: Response;
-		try {
-			res = await fetchImpl(`${base}/validate`, {
+		const post = () =>
+			fetchImpl(`${base}/validate`, {
 				method: "POST",
 				headers: {
 					// The token rides the wire only, like /run; it never enters the
@@ -288,6 +290,16 @@ export async function runSandboxJob(
 				},
 				body: JSON.stringify(request),
 			});
+		const busyUntil = Date.now() + (o.busyWaitMs ?? 0);
+		let res: Response;
+		try {
+			res = await post();
+			// The staged tar stays, so a wait costs one small request a second.
+			while (res.headers.get("x-ottr-busy") === "1" && Date.now() < busyUntil) {
+				await res.body?.cancel();
+				await Bun.sleep(1_000);
+				res = await post();
+			}
 		} catch (err) {
 			const why = err instanceof Error ? err.message : String(err);
 			return {

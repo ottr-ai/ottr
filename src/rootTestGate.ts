@@ -42,8 +42,8 @@ export const ROOT_GATE_FILES = [
 	"src/turnUid.test.ts",
 ] as const;
 
-/** The heavier fully-gated files, as a second job: the guest cap is 600 s per
- *  job, and one file here can spend minutes on the single guest vCPU. */
+/** The heavier fully-gated files, one job each: the guest cap is 600 s per job, and one
+ *  file here can spend minutes on the single guest vCPU. */
 export const ROOT_GATE_HEAVY_FILES = [
 	"src/release.test.ts",
 	"src/workers.test.ts",
@@ -243,22 +243,21 @@ async function gateSpawns(o: RootGateRequest): Promise<{
 	return { packSpawn, failed: null, closeStub: () => stub.close() };
 }
 
+/** How long a job waits for a free VM. In a pool of one, all jobs need about 5 minutes. */
+const BUSY_WAIT_MS = 30 * 60_000;
+
 /** One validation job over one group's argv, with every failure named. */
 async function runJob(
 	argv: string[],
 	o: RootGateRequest,
 	packSpawn: ProcSpawn,
-	startedAt: number,
-	jobs: number,
 ): Promise<
-	| { kind: "pass"; totalMs: number; jobs: number }
+	| { kind: "pass" }
 	| {
 			kind: "fail";
 			reason: string;
 			output?: string;
 			testsRed?: true;
-			totalMs: number;
-			jobs: number;
 	  }
 > {
 	const r = await runSandboxJob({
@@ -275,9 +274,9 @@ async function runJob(
 		idFactory: o.idFactory,
 		dataRoot: o.dataRoot,
 		cleanupDir: true,
+		busyWaitMs: BUSY_WAIT_MS,
 	});
-	const totalMs = Date.now() - startedAt;
-	if (!r.ok) return { kind: "fail", reason: r.error, totalMs, jobs };
+	if (!r.ok) return { kind: "fail", reason: r.error };
 	const v = r.result;
 	if (v.missingControl !== null || (v.selfCheck !== null && !v.selfCheck.ok))
 		return {
@@ -286,15 +285,11 @@ async function runJob(
 				v.missingControl !== null ? ` (${v.missingControl})` : ""
 			}`,
 			output: v.job?.stderrTail,
-			totalMs,
-			jobs: jobs + 1,
 		};
 	if (v.job === null)
 		return {
 			kind: "fail",
 			reason: "the guest never ran the job",
-			totalMs,
-			jobs: jobs + 1,
 		};
 	if (v.job.asRoot !== true)
 		return {
@@ -302,33 +297,31 @@ async function runJob(
 			reason:
 				"the runner or guest predates root jobs; the run is not uid-0 evidence",
 			output: v.job.stderrTail,
-			totalMs,
-			jobs: jobs + 1,
 		};
 	if (v.job.timedOut)
 		return {
 			kind: "fail",
 			reason: "the job timed out at the guest's 600 s cap",
 			output: v.job.stderrTail,
-			totalMs,
-			jobs: jobs + 1,
 		};
-	if (v.job.exitCode !== 0)
+	if (v.job.exitCode !== 0) {
+		const output = `${v.job.stdoutTail}\n${v.job.stderrTail}`.trim();
 		return {
 			kind: "fail",
 			reason: `bun test exited ${v.job.exitCode}`,
-			// A non-zero bun test exit is a red result, not a gate fault: the
-			// requeue decision reads this fact, never the reason text.
-			testsRed: true,
-			output: `${v.job.stdoutTail}${v.job.stderrTail}`.trim() || undefined,
-			totalMs,
-			jobs: jobs + 1,
+			// A failed test gets a fix turn; a setup that broke before bun is a gate
+			// fault. The requeue decision reads this fact, never the reason text.
+			testsRed: /^\(fail\) /m.test(output) ? true : undefined,
+			output: output || undefined,
 		};
-	return { kind: "pass", totalMs, jobs: jobs + 1 };
+	}
+	return { kind: "pass" };
 }
 
 /** Runs the gate: one guest-root VM job per group over the card worktree's
- *  committed HEAD, every failure named. */
+ *  committed HEAD, every failure named. The jobs run at the same time, because the
+ *  card holds the project's only merge place meanwhile; the runner's pool
+ *  (OTTR_VM_MAX) decides how many, and the others wait for a free VM. */
 export async function runRootTestGate(
 	o: RootGateRequest,
 ): Promise<RootGateResult> {
@@ -344,26 +337,28 @@ export async function runRootTestGate(
 	try {
 		const jobArgvs = [
 			gateArgv(ROOT_GATE_FILES),
-			gateArgv(ROOT_GATE_HEAVY_FILES),
+			...ROOT_GATE_HEAVY_FILES.map((file) => gateArgv([file])),
 			...ROOT_GATE_FILTERED.map((j) =>
 				gateArgv([j.file, "-t", JSON.stringify(j.filter)]),
 			),
 		];
-		let jobs = 0;
-		for (const argv of jobArgvs) {
-			const r = await runJob(argv, o, packSpawn, startedAt, jobs);
-			jobs = r.jobs;
-			if (r.kind === "fail")
-				return {
-					ok: false,
-					reason: r.reason,
-					output: r.output,
-					testsRed: r.testsRed,
-					totalMs: r.totalMs,
-					jobs,
-				};
-		}
-		return { ok: true, totalMs: Date.now() - startedAt, jobs };
+		const results = await Promise.all(
+			jobArgvs.map((argv) => runJob(argv, o, packSpawn)),
+		);
+		const totalMs = Date.now() - startedAt;
+		const jobs = jobArgvs.length;
+		const red = results.filter((r) => r.kind === "fail");
+		// A gate fault wins: the card gets a fix turn only when every failure is a red test.
+		const first = red.find((r) => r.testsRed !== true) ?? red[0];
+		if (first === undefined) return { ok: true, totalMs, jobs };
+		return {
+			ok: false,
+			reason: first.reason,
+			output: red.flatMap((r) => r.output ?? []).join("\n") || undefined,
+			testsRed: first.testsRed,
+			totalMs,
+			jobs,
+		};
 	} finally {
 		// The stub dies with the gate on every path (finding 35).
 		closeStub?.();

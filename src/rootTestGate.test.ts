@@ -2,7 +2,7 @@
 // (docs/specs/root-only-test-gate.md): the fail-closed paths (a gone worktree,
 // a missing runner, a pre-root-runner guest, a timeout), the no-fall-through
 // rule, the sealed archive (the stub pins and env reach the git spawn), the
-// three job groups, and the archive cleanup. Every runner call and every git
+// parallel jobs, and the archive cleanup. Every runner call and every git
 // spawn is injected, so these run as any uid.
 
 import { describe, expect, test } from "bun:test";
@@ -11,6 +11,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -23,10 +24,10 @@ import {
 	ROOT_GATE_HEAVY_FILES,
 	runRootTestGate,
 } from "./rootTestGate.ts";
-import { gitAnchor } from "./worktree.ts";
 import type { ProcSpawn } from "./sandboxRun.ts";
 import type { ValidateRequest, ValidateResponse } from "./vmValidateShared.ts";
 import { VM_VALIDATE } from "./vmValidateShared.ts";
+import { gitAnchor } from "./worktree.ts";
 
 const WT = "/tmp/ottr-gate-wt";
 let fetches: { url: string; body: ValidateRequest }[] = [];
@@ -91,6 +92,10 @@ const plainSpawn: ProcSpawn = async () => ({
 	stderr: "",
 });
 
+/** The jobs run at the same time, so each one needs its own id. */
+let lastId = 0;
+const nextId = () => `val-test-${++lastId}`;
+
 const gateEnv = {
 	OTTR_VM_RUNNER_URL: "http://vm-runner:8787",
 	OTTR_WORKER_TOKEN: "t",
@@ -104,12 +109,12 @@ const baseRequest = {
 	gitStubFactory: fakeStubFactory,
 	fetchImpl: fakeFetch(greenResponse),
 	env: gateEnv,
-	idFactory: () => "val-test-0001",
+	idFactory: nextId,
 	dataRoot: "/tmp/ottr-gate-data",
 };
 
 describe("root test gate dispatch", () => {
-	test("a red job fails the gate with its output, one job per group", async () => {
+	test("a red job fails the gate with its output, and every job runs", async () => {
 		fetches = [];
 		gitSpawns = [];
 		let red = false;
@@ -121,7 +126,7 @@ describe("root test gate dispatch", () => {
 				if (job !== null && !red) {
 					red = true;
 					job.exitCode = 1;
-					job.stdoutTail = "failures:\n  turnUid.test.ts > x";
+					job.stderrTail = "(fail) turnUid.test.ts > x";
 				}
 				return r;
 			}),
@@ -130,11 +135,96 @@ describe("root test gate dispatch", () => {
 		if (res.ok) throw new Error("a red job passed the gate");
 		expect(res.reason).toBe("bun test exited 1");
 		expect(res.output).toContain("turnUid.test.ts");
-		// The first group went red: one job, no later groups.
-		expect(res.jobs).toBe(1);
-		expect(fetches).toHaveLength(1);
+		expect(res.testsRed).toBe(true);
+		// One job for the first list, one for each heavy file and each filter.
+		const count = 1 + ROOT_GATE_HEAVY_FILES.length + ROOT_GATE_FILTERED.length;
+		expect(res.jobs).toBe(count);
+		const commands = fetches.map((f) => f.body.job.argv.join(" "));
+		expect(commands).toHaveLength(count);
+		for (const file of ROOT_GATE_HEAVY_FILES)
+			expect(commands.filter((c) => c.endsWith(file))).toHaveLength(1);
 		// Every dispatch is guest-root.
-		expect(fetches[0]?.body.job.asRoot).toBe(true);
+		expect(fetches.every((f) => f.body.job.asRoot === true)).toBe(true);
+	});
+
+	test("all jobs are at the runner at the same time", async () => {
+		const count = 1 + ROOT_GATE_HEAVY_FILES.length + ROOT_GATE_FILTERED.length;
+		const all = Promise.withResolvers<void>();
+		let waiting = 0;
+		const res = await runRootTestGate({
+			...baseRequest,
+			fetchImpl: (async (_url: string, init: RequestInit) => {
+				// No job ends before the last one has arrived.
+				if (++waiting === count) all.resolve();
+				await all.promise;
+				const { id } = JSON.parse(String(init.body)) as ValidateRequest;
+				return Response.json(greenResponse(id));
+			}) as unknown as typeof fetch,
+		});
+		expect(res).toMatchObject({ ok: true, jobs: count });
+	});
+
+	test("a full runner makes a job wait for a free microVM", async () => {
+		let busy = 1;
+		const res = await runRootTestGate({
+			...baseRequest,
+			fetchImpl: (async (_url: string, init: RequestInit) => {
+				if (busy-- > 0)
+					return new Response("all 1 microVMs are taken", {
+						status: 503,
+						headers: { "x-ottr-busy": "1" },
+					});
+				const { id } = JSON.parse(String(init.body)) as ValidateRequest;
+				return Response.json(greenResponse(id));
+			}) as unknown as typeof fetch,
+		});
+		expect(res.ok).toBe(true);
+	});
+
+	test("two red jobs give both outputs, and a gate fault beside them wins", async () => {
+		const run = (fault: boolean) => {
+			let n = 0;
+			return runRootTestGate({
+				...baseRequest,
+				fetchImpl: fakeFetch((id) => {
+					const r = greenResponse(id);
+					n += 1;
+					if (n <= 2)
+						r.job = { ...r.job!, exitCode: 1, stdoutTail: `(fail) red ${n}` };
+					if (fault && n === 3) r.job = { ...r.job!, timedOut: true };
+					return r;
+				}),
+			});
+		};
+		const red = await run(false);
+		expect(red).toMatchObject({ ok: false, testsRed: true });
+		if (red.ok) throw new Error("two red jobs passed the gate");
+		expect(red.output).toContain("(fail) red 1");
+		expect(red.output).toContain("(fail) red 2");
+
+		const fault = await run(true);
+		if (fault.ok) throw new Error("a timed-out job passed the gate");
+		expect(fault.testsRed).toBeUndefined();
+		expect(fault.reason).toContain("timed out");
+	});
+
+	test("a red exit without a failed test is a gate fault, not a fix turn", async () => {
+		const res = await runRootTestGate({
+			...baseRequest,
+			fetchImpl: fakeFetch((id) => ({
+				...greenResponse(id),
+				job: {
+					...greenResponse(id).job!,
+					exitCode: 127,
+					stdoutTail: "test.ts (fail) in a line",
+					stderrTail: "sh: bun: not found",
+				},
+			})),
+		});
+		if (res.ok) throw new Error("a broken guest passed the gate");
+		expect(res.testsRed).toBeUndefined();
+		expect(res.reason).toBe("bun test exited 127");
+		expect(res.output).toContain("bun: not found");
 	});
 
 	test("the sealed archive reaches the git spawn with the stub's pins", async () => {
@@ -143,11 +233,7 @@ describe("root test gate dispatch", () => {
 		const res = await runRootTestGate({ ...baseRequest });
 		expect(res.ok).toBe(true);
 		if (!res.ok) throw new Error(`the gate failed: ${res.reason}`);
-		// Four jobs: the light fixtures, the heavy files, and the two filtered
-		// root fixtures (turn.test.ts, runner.test.ts).
-		expect(res.jobs).toBe(4);
-		expect(fetches).toHaveLength(4);
-		expect(gitSpawns).toHaveLength(4);
+		expect(gitSpawns).toHaveLength(res.jobs);
 		for (const argv of gitSpawns) {
 			// The stub's pins carry the sealed gitdir, and the lazy-fetch
 			// prohibition is the runner-side env, asserted here via the pins'
@@ -156,21 +242,14 @@ describe("root test gate dispatch", () => {
 			expect(argv).toContain("--git-dir=/tmp/ottr-gate-stub");
 			expect(argv).toContain("archive");
 		}
-		// Each job pins its own file list: light, heavy, then the filtered files.
-		const first = fetches[0]?.body.job.argv[2] as string;
-		expect(first).toContain("src/turnUid.test.ts");
-		const second = fetches[1]?.body.job.argv[2] as string;
-		expect(second).toContain("src/workers.test.ts");
-		const third = fetches[2]?.body.job.argv[2] as string;
-		expect(third).toContain("src/turn.test.ts");
-		expect(third).toContain("-t");
-		expect(third).toContain("under a root runner");
-		const fourth = fetches[3]?.body.job.argv[2] as string;
-		expect(fourth).toContain("src/runner.test.ts");
-		expect(fourth).toContain("-t");
-		expect(fourth).toContain(
-			"a second-uid local run writes only its layer copy",
-		);
+		// Each job pins its own files: the light list, one heavy file, or one filter.
+		const commands = fetches.map((f) => f.body.job.argv[2] as string);
+		for (const part of [
+			ROOT_GATE_FILES.join(" "),
+			...ROOT_GATE_HEAVY_FILES,
+			...ROOT_GATE_FILTERED.map((j) => `${j.file} -t "${j.filter}"`),
+		])
+			expect(commands.filter((c) => c.endsWith(part))).toHaveLength(1);
 		// Every job runs from /target with the identity prelude.
 		for (const f of fetches) {
 			expect(f.body.job.cwd).toBe("/target");
@@ -250,14 +329,18 @@ describe("root test gate dispatch", () => {
 		gitSpawns = [];
 		const dataRoot = mkdtempSync(join(tmpdir(), "ottr-gate-data-"));
 		try {
-			mkdirSync(join(dataRoot, "ottr", "validate-jobs", "val-test-0001"), {
-				recursive: true,
+			const jobs = join(dataRoot, "ottr", "validate-jobs");
+			let staged = 0;
+			const res = await runRootTestGate({
+				...baseRequest,
+				dataRoot,
+				fetchImpl: fakeFetch((id) => {
+					if (existsSync(join(jobs, id, "target.tar"))) staged += 1;
+					return greenResponse(id);
+				}),
 			});
-			const runDir = join(dataRoot, "ottr", "validate-jobs", "val-test-0001");
-			expect(existsSync(runDir)).toBe(true);
-			const res = await runRootTestGate({ ...baseRequest, dataRoot });
-			expect(res.ok).toBe(true);
-			expect(existsSync(runDir)).toBe(false);
+			expect(res).toMatchObject({ ok: true, jobs: staged });
+			expect(readdirSync(jobs)).toEqual([]);
 		} finally {
 			rmSync(dataRoot, { recursive: true, force: true });
 		}
@@ -332,12 +415,12 @@ describe("root test gate dispatch", () => {
 				anchor: gitAnchor(main, wt),
 				spawnImpl: plainSpawn,
 				gitSpawn: fakeGitSpawn,
-				fetchImpl: (async (url: string | URL, init: RequestInit) => {
+				fetchImpl: (async () => {
 					runnerCalls++;
 					return new Response("{}", { status: 200 });
 				}) as unknown as typeof fetch,
 				env: gateEnv,
-				idFactory: () => "val-test-0001",
+				idFactory: nextId,
 				dataRoot: join(dir, "data"),
 			});
 			if (res.ok) throw new Error("the gate must refuse the foreign pointer");

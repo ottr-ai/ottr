@@ -36,9 +36,10 @@ everything around it fail-safe:
 
 - **Fail closed, everywhere.** A missing runner, a missing card worktree, a
   pack failure, a runner error, a failed guest control, a guest without the
-  root marker, a timeout, and a red exit all park the card at
-  merging/needs_you with the reason on the card log. Nothing is
-  fast-forwarded or pushed. There is no skip branch.
+  root marker, a timeout, and a non-zero exit without a failed test all park
+  the card at merging/needs_you with the reason on the card log. Nothing is
+  fast-forwarded or pushed. There is no skip branch. A failed test queues a
+  fix turn first ("The red result requeues" below).
 - **Produced, not promised.** The gate runs at the settle of an `integrated`
   merge report of this project (`ROOT_GATE_PROJECT = "ottr"` in
   `src/rootTestGate.ts`), before the fast-forward and push
@@ -47,6 +48,11 @@ everything around it fail-safe:
   deploys (the image update flow), and until then CI's root job and the host
   script remain the only uid-0 runners. A merge of a board that predates this
   code is ungated — named here as the deployment boundary, not hidden.
+- **All jobs at the same time.** The card holds the project's only merge place while
+  the gate runs, so the gate sends one job for the first file list, one for each heavy
+  file and one for each filter together. The runner's pool (`OTTR_VM_MAX`) decides how
+  many run; a job that gets the busy answer keeps its pack and asks again. The result
+  names the failures of every job. A gate fault beside a red test parks the card.
 - **Sealed pack.** `git archive` runs through `openGitStub`'s stub gitdir
   (no repo config, no info/attributes), like the sync gate's snapshot, so a
   planted filter driver in the worker-writable `.git/config` cannot execute
@@ -65,9 +71,9 @@ everything around it fail-safe:
   which are written after the cgroup kill.
 - **Scope.** Only this project's merges dispatch the gate: the file list and
   the guest bake belong to this repo. Another project's merge never runs it.
-- **Coverage.** The gate's three jobs cover the root-gated files: the
+- **Coverage.** The gate's jobs cover the root-gated files: the
   uid-fixture files, the heavier fully-gated files, and a name-filtered job
-  for `src/turn.test.ts`'s root fixture (`-t "under a root runner"`). The
+  for each single root fixture in a large file (`-t "under a root runner"`). The
   drift check (`scripts/check-root-test-list.ts`, in `bun run check`) walks
   `src/` and `scripts/` recursively and the repository root, and fails when a
   file carrying a root-gated test (the `[requires uid 0]` marker, an
@@ -92,12 +98,13 @@ uid-0 suite run.
 
 ## The red result requeues, a fault parks (OTTR-1574)
 
-A gate failure whose failing job was a red `bun test` exit carries the
-structured `testsRed` fact, and `recoverMergePush` queues the merge turn
-again through `queueRebaseTurn` on the `MERGE_PUSH_RETRIES` budget; the
-prompt names the tested commit, the `(fail)` lines and the output's last 60
-lines. Every other failure (no runner, a failed pack, a timeout, a missing
-control, the third red result) parks the card as before. The gate packs
+A gate failure whose failing jobs all name a failed test (a `(fail)` line)
+carries the structured `testsRed` fact, and `recoverMergePush` queues the
+merge turn again through `queueRebaseTurn` on the `MERGE_PUSH_RETRIES` budget;
+the prompt names the tested commit and holds the output of every red job (the
+guest keeps the last 4,000 characters of each stream) as untrusted data. Every
+other failure (no runner, a failed pack, a timeout, a missing control, an exit
+without a failed test, the third red result) parks the card as before. The gate packs
 through the worktree's derived Git anchor and closes its sealed stub on
 every path, so a planted `.git` pointer refuses the pack and no board
 descriptor leaks (OTTR-1574 findings 35 and 36).
@@ -120,16 +127,18 @@ descriptor leaks (OTTR-1574 findings 35 and 36).
 
 ## Acceptance checks
 
-- Sequence tests (`src/turn.test.ts`): a red gate parks the card and calls no
-  push, logging the failing output; a passing gate logs the produced-run line
+- Sequence tests (`src/turn.test.ts`): two red gates queue the merge turn, the
+  third parks the card, and none calls a push; a gate fault parks the card,
+  logging its output; a passing gate logs the produced-run line
   and the push goes out; a no-runner gate parks (fail closed); the gate
   carries the card worktree and runs only for this project — another
   project's merge with the gate wired never dispatches it.
 - Dispatch tests (`src/rootTestGate.test.ts`): the sealed archive reaches the
   git spawn with the stub's pins; a gone worktree fails closed with no runner
   call; the no-runner configuration fails closed; a guest without the root
-  marker fails closed; a timeout fails; the three job groups pin their file
-  lists; the staged archive is removed after the answer.
+  marker fails closed; a timeout fails; every list and filter gets its job,
+  and the jobs run at the same time; a busy runner makes a job wait; the staged archives
+  are removed after the answers.
 - Guest tests (`src/vmValidate.test.ts`): the root-job wrapper spawns
   `unshare -m` with the read-only cgroup mount; the self-check suite gains
   the root-job cgroup guard, proven through the same as-root wrapper; the
@@ -166,9 +175,9 @@ descriptor leaks (OTTR-1574 findings 35 and 36).
 
 ## Risks
 
-- The gate adds three validation jobs (the runner boots a VM per job) to
+- The gate adds its validation jobs (the runner boots a VM per job) to
   every merge of this project — minutes of wall time, bounded by the
-  runner's caps.
+  runner's caps and its pool.
 - The gate's file list is a curated subset: the guest's 600 s job cap cannot
   hold the whole suite. The drift check keeps every root-gated file in the
   subset or on the recorded exclusion list; the excluded root-sensitive file
