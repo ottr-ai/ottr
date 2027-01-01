@@ -44,5 +44,5 @@ When the setting is off, nothing changes: every retro proposal is held.
 
 ## Risks
 
-- Each started proposal runs a work turn with no person in the loop. A retro still files at most one proposal: the extension refuses a second `propose_task` call. One live retro per project runs at a time.
+- Each started proposal runs a work turn with no person in the loop. A retro still files at most one proposal: a second `propose_task` call replaces the recorded proposal, and the settle files only the last recorded proposal. One live retro per project runs at a time.
 - The agent decides when a decision is needed. A wrong call starts a task that you would have wanted to decide. Cancel still stops the card.

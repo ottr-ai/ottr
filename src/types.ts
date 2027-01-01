@@ -1135,7 +1135,7 @@ export interface RunResult {
 	outcome: Outcome | null;
 	/** The agent's outstanding `ask` call (last one seen), or null. */
 	asked: AskQuestion[] | null;
-	/** A retro run's first succeeded `propose_task` call (proposal held for approval), or null.
+	/** A retro run's last succeeded `propose_task` call (proposal held for approval), or null.
 	 * summary holds the five decision fields the call carried, or null when it sent none.
 	 * project names the board project the card files on; null files on the retro's own. */
 	proposed: {
@@ -1149,8 +1149,8 @@ export interface RunResult {
 		 * drops an invalid one. Absent when the call sent none. */
 		productionCheck?: unknown;
 	} | null;
-	/** Every valid `propose_task` call of the run, in order: a retro records at most one (the
-	 * extension refuses a second), a review records one per finding. */
+	/** Every valid `propose_task` call of the run, in order: a review records one per finding,
+	 * a retro its calls (the last one is the proposal). */
 	recorded: RecordedFinding[];
 	/** A tool call was refused because it needed approval and -p has no UI. */
 	approvalRefused: boolean;

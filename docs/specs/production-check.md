@@ -146,7 +146,7 @@ This text lives next to the code that files the card, like `dependabotPrompt` in
 - The agent tool `create_task` (`extension/tracker.ts`) accepts an optional
   `productionCheck` and sends it in the body.
 - The retro tool `propose_task` accepts an optional `productionCheck`. The tool refuses
-  an invalid check, and the refused call does not use the one proposal. The retro settle
+  an invalid check, and the refused call does not replace the recorded proposal. The retro settle
   (`fileRetroProposal`) stores a valid check on the proposal card. It drops an invalid
   stored check with one log line, and the card still files.
 - `POST /api/projects/:project/tasks/:id/triage` accepts `productionCheck` (an object, or

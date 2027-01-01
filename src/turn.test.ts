@@ -104,9 +104,11 @@ import {
 	runReleaseCommand as realRunReleaseCommand,
 } from "./release.ts";
 import {
+	applyEvent,
 	createRunSink,
 	hitUsageLimit,
 	MODEL_RESTORE,
+	newEventState,
 	OOM_KILL,
 	QUOTA_LIMIT,
 	RATE_LIMIT_PARK,
@@ -1019,6 +1021,156 @@ describe("turn loop", () => {
 		);
 		await loop.runTurn(store.name, task.id);
 		expect(record.runs[0]!.model).toBe("fake/default-model");
+	});
+
+	test("two propose_task calls file one card and it carries the second call's proposal", async () => {
+		// The replace contract end to end (OTTR-1713): the first call records
+		// proposal A, the second replaces it with B, and the retro end files
+		// exactly one card, B's. The fake startRun feeds both calls through the
+		// real event parser, so the proposal is the parser's own output.
+		const recorded =
+			"Recorded. Ottr files it as a held card when this retro ends.";
+		const events: unknown[] = [
+			{
+				type: "tool_execution_start",
+				toolName: "propose_task",
+				toolCallId: "p1",
+				args: { prompt: "First proposal text", model: "zai/model-a" },
+			},
+			{
+				type: "tool_execution_end",
+				toolName: "propose_task",
+				toolCallId: "p1",
+				isError: false,
+				result: { content: [{ type: "text", text: recorded }] },
+			},
+			{
+				type: "tool_execution_start",
+				toolName: "propose_task",
+				toolCallId: "p2",
+				args: { prompt: "Second proposal text", model: "zai/model-b" },
+			},
+			{
+				type: "tool_execution_end",
+				toolName: "propose_task",
+				toolCallId: "p2",
+				isError: false,
+				result: { content: [{ type: "text", text: recorded }] },
+			},
+		];
+		const { store, record, loop } = await setup({
+			commitsAhead: async () => 0,
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				record.runs.push(o);
+				await o.onSession?.("sess-1");
+				const st = newEventState();
+				for (const ev of events) applyEvent(st, ev);
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome: {
+								status: "answered",
+								summary: "did it",
+							} satisfies Outcome,
+							proposed: st.proposed,
+							recorded: st.recorded,
+						}),
+					),
+					kill: async () => {
+						record.killed = true;
+					},
+				};
+			},
+		});
+		const task = await store.createTask(
+			`${RETRO_MARKER}the weekly retro`,
+			null,
+			"retro",
+		);
+		await loop.runTurn(store.name, task.id);
+		const kids = (await store.listTasks()).filter(
+			(t) => t.followUpOf === task.id,
+		);
+		expect(kids).toHaveLength(1);
+		expect(kids[0]!.prompt).toContain("Second proposal text");
+		expect(kids[0]!.prompt).not.toContain("First proposal text");
+		expect(kids[0]!.model).toBe("zai/model-b");
+	});
+
+	test("a refused second propose_task call files the first proposal", async () => {
+		// A second call that fails validation records nothing: the extension
+		// answers it with the "Error: " text, so the retro end files proposal A,
+		// the last succeeded record.
+		const recorded =
+			"Recorded. Ottr files it as a held card when this retro ends.";
+		const refused =
+			'Error: the prompt needs an "Acceptance" section with at least one observable check (a command to run or a result to see). Add it and call propose_task again.';
+		const events: unknown[] = [
+			{
+				type: "tool_execution_start",
+				toolName: "propose_task",
+				toolCallId: "p1",
+				args: { prompt: "First proposal text", model: "zai/model-a" },
+			},
+			{
+				type: "tool_execution_end",
+				toolName: "propose_task",
+				toolCallId: "p1",
+				isError: false,
+				result: { content: [{ type: "text", text: recorded }] },
+			},
+			{
+				type: "tool_execution_start",
+				toolName: "propose_task",
+				toolCallId: "p2",
+				args: { prompt: "Second proposal text" },
+			},
+			{
+				type: "tool_execution_end",
+				toolName: "propose_task",
+				toolCallId: "p2",
+				isError: false,
+				result: { content: [{ type: "text", text: refused }] },
+			},
+		];
+		const { store, record, loop } = await setup({
+			commitsAhead: async () => 0,
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				record.runs.push(o);
+				await o.onSession?.("sess-1");
+				const st = newEventState();
+				for (const ev of events) applyEvent(st, ev);
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome: {
+								status: "answered",
+								summary: "did it",
+							} satisfies Outcome,
+							proposed: st.proposed,
+							recorded: st.recorded,
+						}),
+					),
+					kill: async () => {
+						record.killed = true;
+					},
+				};
+			},
+		});
+		const task = await store.createTask(
+			`${RETRO_MARKER}the weekly retro`,
+			null,
+			"retro",
+		);
+		await loop.runTurn(store.name, task.id);
+		const kids = (await store.listTasks()).filter(
+			(t) => t.followUpOf === task.id,
+		);
+		expect(kids).toHaveLength(1);
+		expect(kids[0]!.prompt).toContain("First proposal text");
+		expect(kids[0]!.model).toBe("zai/model-a");
 	});
 
 	test("a trending scout runs on a worker, read-only in the main checkout with only its tools, and settles done", async () => {

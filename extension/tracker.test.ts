@@ -1396,7 +1396,7 @@ describe("propose_task tool", () => {
 		}
 	});
 
-	test("accepts all five summary fields and resolves locally once, then refuses the second call; create_task untouched", async () => {
+	test("accepts all five summary fields and resolves the project locally; a second call replaces the record; create_task untouched", async () => {
 		process.env.OTTR_RETRO = "1";
 		// The board's project list this run proposes against; set here, not inherited
 		// from an earlier test's value (OTTR-1180: the suite env belt restores the env
@@ -1408,8 +1408,8 @@ describe("propose_task tool", () => {
 			return new Response("{}", { status: 200 });
 		}) as unknown as typeof fetch;
 		const tools = fakePi();
-		// An unknown name fails the call with the board's list and spends no
-		// proposal lock: the retry with a listed name records below.
+		// An unknown name fails the call with the board's list and records
+		// nothing: the retry with a listed name records below.
 		const unknown = await tools.propose_task!.execute("t1", {
 			prompt: `improve the thing${acceptance}`,
 			project: "no-such-project",
@@ -1430,9 +1430,45 @@ describe("propose_task tool", () => {
 			"Recorded. Ottr files it as a held card when this retro ends.",
 		);
 		expect(fetched).toBe(false);
-		const again = await tools.propose_task!.execute("t2", { prompt: "p" });
-		expect(text(again)).toContain("only one proposal is allowed");
+		// A second call replaces the recorded proposal instead of refusing
+		// (OTTR-1713): the retro end still files at most one card, the last
+		// recorded proposal.
+		const again = await tools.propose_task!.execute("t2", {
+			prompt: `improve the other thing${acceptance}`,
+			project: "ottr",
+		});
+		expect(text(again)).toBe(
+			"Recorded. Ottr files it as a held card when this retro ends.",
+		);
 		delete process.env.OTTR_PROJECTS;
+	});
+
+	test("a refused second call leaves the recorded proposal the retro end files", async () => {
+		// A second call that fails validation records nothing, so the recorded
+		// proposal stays the one the retro end files; a later valid call still
+		// replaces it.
+		process.env.OTTR_RETRO = "1";
+		const tools = await freshTools();
+		expect(
+			text(
+				await tools.propose_task!.execute("t1", {
+					prompt: `first proposal${acceptance}`,
+				}),
+			),
+		).toBe("Recorded. Ottr files it as a held card when this retro ends.");
+		const invalid = await tools.propose_task!.execute("t2", {
+			prompt: "no acceptance tail",
+		});
+		expect(text(invalid)).toBe(
+			'Error: the prompt needs an "Acceptance" section with at least one observable check (a command to run or a result to see). Add it and call propose_task again.',
+		);
+		expect(
+			text(
+				await tools.propose_task!.execute("t3", {
+					prompt: `third proposal${acceptance}`,
+				}),
+			),
+		).toBe("Recorded. Ottr files it as a held card when this retro ends.");
 	});
 
 	test("refuses a proposal without an Acceptance section and spends nothing", async () => {
@@ -2426,7 +2462,7 @@ describe("board tools called through the eval kernel", () => {
 				}),
 			),
 		).toContain("Call propose_task directly, not through eval");
-		// The refusal spent no proposal: the direct call records, a second direct one hits the cap.
+		// The refusal spent nothing: the direct call records, a second direct one replaces it.
 		expect(
 			text(
 				await tools.propose_task!.execute("t1", {
@@ -2440,7 +2476,7 @@ describe("board tools called through the eval kernel", () => {
 					prompt: `Second direct${acceptance}`,
 				}),
 			),
-		).toContain("only one proposal is allowed");
+		).toBe("Recorded. Ottr files it as a held card when this retro ends.");
 	});
 });
 

@@ -140,7 +140,6 @@ let reported = false;
 let refusedOnce = false;
 let blocks = 0;
 let asked = false;
-let proposed = false;
 
 // Build the standard single-text tool result both executes return.
 function textResult(text: string) {
@@ -576,18 +575,6 @@ function createTaskResultText(
 	return `Card ${id} filed and linked to this task.${linked}`;
 }
 
-// The propose_task refusals that precede validation: a nested eval-bridge call, or a
-// second proposal in one retro (retro mode allows one call). Returns the ready-to-show
-// text or null; `proposed` is module state and `retroMode` is the run's mode flag.
-function proposeRefusal(toolCallId: string, retroMode: boolean): string | null {
-	const bridge = evalBridgeRefusal(toolCallId, "propose_task");
-	if (bridge !== null) return bridge;
-	if (retroMode && proposed) {
-		return "Error: propose_task was already called in this retro; only one proposal is allowed.";
-	}
-	return null;
-}
-
 // The propose_task description per run mode. The texts must match src/prompts.ts
 // (PROPOSE_TOOL_DESCRIPTION / REVIEW_PROPOSE_TOOL_DESCRIPTION /
 // SWEEP_PROPOSE_TOOL_DESCRIPTION); the extension loads standalone, so they are
@@ -597,7 +584,7 @@ function proposeToolDescription(
 	sweepMode: boolean,
 ): string {
 	return retroMode
-		? "Propose ONE improvement task from this retro. Ottr files it as a card when the retro ends: it starts after the user accepts it, or at once when the project starts proposals without asking. prompt: the self-contained task text in this shape. Line 1: one plain sentence that says what changes and where, for example: Add 'summary is one line' to the ready and integrated prompts. No repo notes or meta text on line 1; this line becomes the card title. Then: Why: the evidence with card ids. Change: the exact edit; repo and path notes go here. Check: the acceptance test. Gain: the saving in concrete units. End the prompt with a section headed 'Acceptance' that holds at least one observable check (a command to run or a result to see); the tool refuses a prompt without one. model: optional model for the task. summary: five short strings the board shows next to the prompt, each the same fact as its prompt part: whatChanges: the file or setting and the edit, in one sentence; why: the cause and the evidence, with the card ids; gain: the saving in concrete units; risk: what can break, or \"none found\"; check: how the result is verified. decision: optional; the question the user must answer before this task can start, for example a choice between two designs or a scope call. Leave it out when the task needs no decision. A proposal with a decision always waits for the user."
+		? "Propose ONE improvement task from this retro. A second call replaces the first recorded proposal. Ottr files one card, the last recorded proposal, when the retro ends: it starts after the user accepts it, or at once when the project starts proposals without asking. prompt: the self-contained task text in this shape. Line 1: one plain sentence that says what changes and where, for example: Add 'summary is one line' to the ready and integrated prompts. No repo notes or meta text on line 1; this line becomes the card title. Then: Why: the evidence with card ids. Change: the exact edit; repo and path notes go here. Check: the acceptance test. Gain: the saving in concrete units. End the prompt with a section headed 'Acceptance' that holds at least one observable check (a command to run or a result to see); the tool refuses a prompt without one. model: optional model for the task. summary: five short strings the board shows next to the prompt, each the same fact as its prompt part: whatChanges: the file or setting and the edit, in one sentence; why: the cause and the evidence, with the card ids; gain: the saving in concrete units; risk: what can break, or \"none found\"; check: how the result is verified. decision: optional; the question the user must answer before this task can start, for example a choice between two designs or a scope call. Leave it out when the task needs no decision. A proposal with a decision always waits for the user."
 		: sweepMode
 			? 'Record ONE verdict for one pinned research card of the inbox sweep; call it once per card, as many times as you need. prompt: the verdict record. The first line must be exactly "Sweep: #<card id> <verdict>" with verdict one of done, partial, none, info. After it, the evidence, then one "--- card draft ---" block per open step when the verdict is partial or none.'
 			: 'Record ONE finding of this review; call it once per finding, as many times as you need. After the review ends, Ottr ranks the findings, checks the best ones with a second model, and files the ones that pass as cards (at most 10, plus confirmed high or critical security findings). prompt: the self-contained finding text (what is wrong, the evidence, the effect, the fix). rank: the finding\'s importance, 1 = most important. security: "critical" or "high" for a confirmed security finding of that severity, else leave it out. End the prompt with a section headed \'Acceptance\' that holds at least one observable check; the tool refuses a prompt without one.';
@@ -1855,11 +1842,12 @@ export default function (pi: Pi) {
 			loadMode: "essential",
 			approval: "read",
 			async execute(toolCallId: string, params: CreateTaskParams) {
-				const refusal = proposeRefusal(toolCallId, retroMode);
+				const refusal = evalBridgeRefusal(toolCallId, "propose_task");
 				if (refusal !== null) return textResult(refusal);
 				const error = proposeModeValidationError(params, sweepMode, reviewMode);
 				if (error !== null) return textResult(error);
-				if (retroMode) proposed = true;
+				// The runner keeps the last succeeded call as the retro's proposal;
+				// this tool holds no state, so every valid call just answers.
 				return textResult(proposeResultText(retroMode, sweepMode));
 			},
 		});

@@ -1340,8 +1340,8 @@ export interface EventState {
 	remembered: Map<string, unknown>;
 	/** The agent's last ask call, normalized; null while none. */
 	asked: AskQuestion[] | null;
-	/** First succeeded `propose_task` call of a retro run; null while none (the extension
-	 * refuses a second, and a refused call never records — the retry counts). */
+	/** Last succeeded `propose_task` call of a retro run; null while none. A second
+	 * call replaces the record (OTTR-1713), and a refused call never records. */
 	proposed: {
 		prompt: string;
 		model: string | null;
@@ -1361,7 +1361,8 @@ export interface EventState {
 		/** The call's raw productionCheck arg; the retro settle parses it. Absent when none. */
 		productionCheck?: unknown;
 	} | null;
-	/** Every succeeded `propose_task` call, in order: a retro records at most one, a review one per finding. */
+	/** Every succeeded `propose_task` call, in order: a review one per finding, a retro
+	 * its calls (the last one is the proposal). */
 	recorded: RecordedFinding[];
 	/** Token usage summed over the assistant message_end events; null until one carried usage. */
 	usage: TokenUsage | null;
@@ -1504,7 +1505,8 @@ function applyProposeStart(state: EventState, e: AnyRec): void {
 }
 
 /** The recorded facts of one succeeded propose_task call: the review finding, and —
- * retro semantics — the first succeeded call as the proposal. */
+ * retro semantics — the last succeeded call as the proposal (a second call replaces
+ * the recorded one; a refused call never records). */
 function recordProposal(state: EventState, args: AnyRec): void {
 	if (typeof args.prompt !== "string" || args.prompt === "") return;
 	const call: RecordedFinding = {
@@ -1522,24 +1524,23 @@ function recordProposal(state: EventState, args: AnyRec): void {
 				: null,
 	};
 	state.recorded.push(call);
-	// Retro semantics: the first succeeded call is the proposal (the extension
-	// refuses a second, and a refused call never records).
-	if (state.proposed === null) {
-		const decision = capped(args.decision);
-		state.proposed = {
-			prompt: call.prompt,
-			model: call.model,
-			summary: proposedSummary(args),
-			...(decision === null ? {} : { decision }),
-			project:
-				typeof args.project === "string" && args.project.trim() !== ""
-					? args.project.trim()
-					: null,
-			...(args.productionCheck === undefined
-				? {}
-				: { productionCheck: args.productionCheck }),
-		};
-	}
+	// Retro semantics: the last succeeded call is the proposal — a second call
+	// replaces the recorded one, and a refused call never records. The settle
+	// files the proposal only for a retro card, so a review run's value is unread.
+	const decision = capped(args.decision);
+	state.proposed = {
+		prompt: call.prompt,
+		model: call.model,
+		summary: proposedSummary(args),
+		...(decision === null ? {} : { decision }),
+		project:
+			typeof args.project === "string" && args.project.trim() !== ""
+				? args.project.trim()
+				: null,
+		...(args.productionCheck === undefined
+			? {}
+			: { productionCheck: args.productionCheck }),
+	};
 }
 
 /** The end of one propose_task call: record only a succeeded one. The extension's

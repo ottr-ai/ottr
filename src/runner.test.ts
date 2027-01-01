@@ -2802,7 +2802,7 @@ describe("applyEvent", () => {
 		result: { content: [{ type: "text", text }] },
 	});
 
-	test("a propose_task call is captured with its model when it ends; the first succeeded call wins", () => {
+	test("a propose_task call is captured with its model when it ends; the last succeeded call wins", () => {
 		const s = newEventState();
 		// A start alone records nothing: the end event decides the call.
 		feed(
@@ -2817,9 +2817,11 @@ describe("applyEvent", () => {
 			summary: null,
 			project: null,
 		});
+		// A second succeeded call replaces the recorded proposal (OTTR-1713): the
+		// retro end files one card, and it carries the last call's text.
 		feed(s, proposeStart("p2", { prompt: "Second proposal" }));
 		feed(s, proposeEnd("p2"));
-		expect(s.proposed?.prompt).toBe("Add tests for X");
+		expect(s.proposed?.prompt).toBe("Second proposal");
 	});
 
 	test("a refused propose_task call never records; the retry after an unknown project does", () => {
@@ -2852,6 +2854,17 @@ describe("applyEvent", () => {
 		feed(t, proposeStart("p1", { prompt: "Fix it" }), proposeEnd("p1", true));
 		expect(t.proposed).toBeNull();
 		expect(t.recorded).toHaveLength(0);
+		// A refused second call after a recorded proposal leaves the record: the
+		// invalid retry must not clobber the proposal the retro end files.
+		const u = newEventState();
+		feed(u, proposeStart("p1", { prompt: "First" }), proposeEnd("p1"));
+		feed(
+			u,
+			proposeStart("p2", { prompt: "Bad second" }),
+			proposeEnd("p2", false, "Error: the prompt needs an Acceptance section."),
+		);
+		expect(u.proposed?.prompt).toBe("First");
+		expect(u.recorded).toHaveLength(1);
 	});
 
 	// OTTR-863: omp emits only the outer `eval` tool events for an eval-kernel call;
