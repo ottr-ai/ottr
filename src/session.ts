@@ -13,6 +13,7 @@ import {
 	readSync,
 	statSync,
 } from "node:fs";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -263,10 +264,10 @@ function tailLines(file: string): string[] | null {
  * come off the descriptor's /proc path, so the listing cannot swap after the open.
  * Elsewhere the names come off the path, and the held open is the only check there.
  */
-function listSubagentDir(subDir: string): string[] {
+async function listSubagentDir(subDir: string): Promise<string[]> {
 	const fd = openSync(subDir, constants.O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
 	try {
-		return readdirSync(FD_LISTING ? `/proc/self/fd/${fd}` : subDir);
+		return await readdir(FD_LISTING ? `/proc/self/fd/${fd}` : subDir);
 	} finally {
 		closeSync(fd);
 	}
@@ -391,7 +392,7 @@ export async function readTranscript(
 	const subDir = file.slice(0, -".jsonl".length);
 	let names: string[];
 	try {
-		names = listSubagentDir(subDir).filter((n) => n.endsWith(".jsonl"));
+		names = (await listSubagentDir(subDir)).filter((n) => n.endsWith(".jsonl"));
 	} catch (err) {
 		// Only a folder that does not exist means "no subagents"; any other failure hides files.
 		const absent =
