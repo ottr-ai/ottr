@@ -1,6 +1,10 @@
 # 0019. Limited API keys have their own API
 
-Status: accepted (2027-01-01)
+Date: 2027-01-01
+
+## Status
+
+accepted
 
 ## Context
 
