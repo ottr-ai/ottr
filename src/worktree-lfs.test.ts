@@ -21,6 +21,7 @@ import {
 	createWorktree,
 	fetchOriginBranch,
 	lfsEndpointPin,
+	lfsFailureReason,
 	lfsPointerOids,
 	loadMergeLfs,
 	loadMissingLfs,
@@ -1243,7 +1244,7 @@ describe("a card start loads the LFS files that the project lacks (OTTR-1685)", 
 		try {
 			await expect(f.start("card")).rejects.toThrow("oak.png");
 			expect(f.lines.join("\n")).toContain(
-				`1 of 1 missing LFS file(s) did not load: [${f.oid}] Object does not exist`,
+				`1 of 1 missing LFS file(s) did not load (first missing file ${SPRITE}): [${f.oid}] Object does not exist`,
 			);
 			expect(existsSync(join(f.dir, "card"))).toBe(false);
 			renameSync(`${held}.away`, held);
@@ -1328,6 +1329,19 @@ describe("a card start loads the LFS files that the project lacks (OTTR-1685)", 
 	}, 60_000);
 });
 
+describe("the load's reason names the failure, not git-lfs's progress (OTTR-1684)", () => {
+	test("the load's reason skips git-lfs's progress line: both stderr shapes name the failure", () => {
+		const answer =
+			"[4cf2cdf] Object does not exist on the server: [404] Object does not exist";
+		// git-lfs 3.6.1 here: the answer is the first line.
+		expect(lfsFailureReason(`${answer}\n`)).toBe(answer);
+		// The GitHub runner's git-lfs writes its progress line first.
+		expect(
+			lfsFailureReason(`Fetching reference refs/heads/load\n${answer}\n`),
+		).toBe(answer);
+	});
+});
+
 describe("a merge turn's rebase loads the LFS files origin moved in (OTTR-1684)", () => {
 	const SPRITE = "assets/art/props/tree_oak/oak.png";
 	const BYTES = "sprite-bytes-for-the-fixture";
@@ -1395,13 +1409,48 @@ describe("a merge turn's rebase loads the LFS files origin moved in (OTTR-1684)"
 		);
 		await run(c2, ...id, "commit", "-q", "-m", "new art");
 		await run(c2, "push", "-q", "--no-verify", "origin", "main");
-		expect(await fetchOriginBranch(f.main, "main", f.url)).toBeNull();
+		// The board's own fetch does NOT run here: the merge turn start fetches, and
+		// the tests below call it themselves. The tracking ref stays on the old tip.
 		return { ...f, c2, artOid: oid };
+	};
+
+	/** Counts the git-lfs process starts of a body (a Bun.spawn wrapper, restored
+	 * afterwards): the no-pointer load must start none, the failing one exactly one. */
+	const withLfsSpawnSpy = async <T>(
+		body: () => Promise<T>,
+	): Promise<{ lfsStarts: number; result: T }> => {
+		let lfsStarts = 0;
+		// Bun.spawn's overloads do not express a generic forwarder, so the spy and the
+		// forwarded call re-type it; the restore keeps the original typed binding.
+		const realSpawn: typeof Bun.spawn = Bun.spawn;
+		const real = realSpawn as unknown as (
+			cmd: string | string[],
+			opts?: object,
+		) => unknown;
+		const counted = ((cmd: string | string[], opts?: object) => {
+			const args = typeof cmd === "string" ? cmd.split(" ") : cmd;
+			if (args.some((x) => x === "lfs")) lfsStarts++;
+			return real(cmd, opts);
+		}) as typeof Bun.spawn;
+		// The runtime spawn property is mutable; Bun's type has no setter, so the
+		// alias re-types the same object for the swap.
+		const bunHost = Bun as { spawn: typeof Bun.spawn };
+		bunHost.spawn = counted;
+		try {
+			// The count reads after the body: an object literal's properties evaluate
+			// in order, so a same-literal await would read the count too early.
+			const result = await body();
+			return { lfsStarts, result };
+		} finally {
+			bunHost.spawn = realSpawn;
+		}
 	};
 
 	test("without the load the rebase fails on the missing object (the incident's error)", async () => {
 		const f = await mergeFixture();
 		try {
+			// The fetched target moved to the user's commit; nothing loaded its object.
+			expect(await fetchOriginBranch(f.main, "main", f.url)).toBeNull();
 			const before = await run(f.wt, "rev-parse", "refs/heads/ott/x");
 			// The rebase writes the replayed commit, so it carries its own identity:
 			// a runner without one fails it with "unable to auto-detect email address".
@@ -1425,7 +1474,7 @@ describe("a merge turn's rebase loads the LFS files origin moved in (OTTR-1684)"
 		}
 	}, 60_000);
 
-	test("after the merge turn's load the rebase works and the file is real", async () => {
+	test("a merge turn start fetches the target and loads its LFS files before the rebase", async () => {
 		const f = await mergeFixture();
 		const asked: string[] = [];
 		setNetworkGitAuth((cwd) => {
@@ -1433,14 +1482,39 @@ describe("a merge turn's rebase loads the LFS files origin moved in (OTTR-1684)"
 			return credentialEnv(f.url, "merge-token");
 		});
 		try {
-			const lines: string[] = [];
+			// Without the turn's fetch the start's load stays on the old tip (the
+			// finding): the rebase onto the moved tip then has no object and fails on
+			// the smudge filter, and no download carried the bytes.
+			const staleTip = await run(
+				f.main,
+				"rev-parse",
+				"refs/remotes/origin/main",
+			);
 			await loadMergeLfs({
 				mainPath: f.main,
 				originUrl: f.url,
-				tip: await run(f.main, "rev-parse", "refs/remotes/origin/main"),
-				log: (line) => void lines.push(line),
+				tip: staleTip,
+				log: async () => {},
 			});
-			// The rebase writes the replayed commit, so it carries its own identity.
+			expect(f.requests.filter((q) => q.startsWith("GET"))).toEqual([]);
+			const moved = await run(f.c2, "rev-parse", "main");
+			const stale = await tryRun(f.wt, ...id, "rebase", moved);
+			expect(stale.code).not.toBe(0);
+			await tryRun(f.wt, "rebase", "--abort");
+			// The turn start (OTTR-1684): fetch the target branch, then load for the
+			// fetched tip — the checkout whose smudge needs the objects.
+			expect(await fetchOriginBranch(f.main, "main", f.url)).toBeNull();
+			const lines: string[] = [];
+			const { lfsStarts } = await withLfsSpawnSpy(async () =>
+				loadMergeLfs({
+					mainPath: f.main,
+					originUrl: f.url,
+					tip: await run(f.main, "rev-parse", "refs/remotes/origin/main"),
+					log: (line) => void lines.push(line),
+				}),
+			);
+			// Exactly one git-lfs start: the `git lfs fetch` of the pinned endpoint.
+			expect(lfsStarts).toBe(1);
 			const r = await tryRun(f.wt, ...id, "rebase", "origin/main");
 			expect(r.code).toBe(0);
 			expect(readFileSync(join(f.wt, ART), "utf8")).toBe(ART_BYTES);
@@ -1473,15 +1547,18 @@ describe("a merge turn's rebase loads the LFS files origin moved in (OTTR-1684)"
 		expect(await fetchOriginBranch(f.main, "main", f.url)).toBeNull();
 		const lines: string[] = [];
 		try {
-			await loadMergeLfs({
-				mainPath: f.main,
-				originUrl: f.url,
-				tip: await run(f.main, "rev-parse", "refs/remotes/origin/main"),
-				log: (line) => void lines.push(line),
-			});
-			// The pointer scan found nothing: no git-lfs spawn, no network, no log line.
+			// The pointer scan found nothing: no git-lfs start, no network, no log line.
+			const { lfsStarts } = await withLfsSpawnSpy(async () =>
+				loadMergeLfs({
+					mainPath: f.main,
+					originUrl: f.url,
+					tip: await run(f.main, "rev-parse", "refs/remotes/origin/main"),
+					log: (line) => void lines.push(line),
+				}),
+			);
 			expect(lines).toEqual([]);
 			expect(f.requests).toEqual([]);
+			expect(lfsStarts).toBe(0);
 		} finally {
 			cleanup(f.dir, f.close);
 		}
@@ -1494,6 +1571,8 @@ describe("a merge turn's rebase loads the LFS files origin moved in (OTTR-1684)"
 		const lines: string[] = [];
 		setNetworkGitAuth(() => credentialEnv(f.url, "merge-token"));
 		try {
+			// The fetched target carries the pointer whose object the endpoint lost.
+			expect(await fetchOriginBranch(f.main, "main", f.url)).toBeNull();
 			await loadMergeLfs({
 				mainPath: f.main,
 				originUrl: f.url,
@@ -1501,10 +1580,13 @@ describe("a merge turn's rebase loads the LFS files origin moved in (OTTR-1684)"
 				log: (line) => void lines.push(line),
 			});
 			expect(lines).toEqual([
-				`! 1 of 1 missing LFS file(s) did not load: [${f.artOid}] Object does not exist: [404] Object does not exist`,
+				`! 1 of 1 missing LFS file(s) did not load (first missing file ${ART}): [${f.artOid}] Object does not exist: [404] Object does not exist`,
 			]);
-			// The checkout decides, as at a card start: the object is still missing.
-			await tryRun(f.wt, ...id, "rebase", "origin/main");
+			// The checkout decides, as at a card start: the rebase fails and its own
+			// error names the file, not a bare oid.
+			const r = await tryRun(f.wt, ...id, "rebase", "origin/main");
+			expect(r.code).not.toBe(0);
+			expect(r.err).toContain(ART);
 			const art = existsSync(join(f.wt, ART))
 				? readFileSync(join(f.wt, ART), "utf8")
 				: "";

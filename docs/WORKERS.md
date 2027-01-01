@@ -1865,11 +1865,15 @@ load writes a line to the card log. The checkout then decides: it stops the card
 start and names the file, and a later start tries again. An ssh origin runs no load,
 because its endpoint cannot be pinned.
 
-A merge turn runs the same load before its agent starts (OTTR-1684): its rebase checks
-out the fetched target tip, so the missing objects of new pointers there must sit in
-the store first. The automatic rebase of the target branch runs the same load after
-its fetch, before its checkout. A failed load writes a line to the card log, and the
-rebase's own error then names the file.
+A merge turn runs the same load before its agent starts (OTTR-1684): the turn fetches
+the target branch from the pinned origin (an existing worktree's header keeps the old
+base), then loads the missing objects of the fetched tip, so its rebase checks out a
+tree whose pointers all have their objects. The automatic rebase of the target branch
+runs the same load after its fetch, before its checkout. A failed fetch writes one line
+to the card log and the turn goes on; a failed load writes a line to the card log, and
+the rebase's own error then names the file. A fetch that another turn lands while the
+load runs can still move the tip the rebase reads: that rebase fails visibly, and the
+next merge turn loads the file.
 
 The card of the dev-only **Check the board** button also runs in the server container.
 Only loopback there reaches the full board API. On the turns' host (`OTTR_BOARD_URL`), a

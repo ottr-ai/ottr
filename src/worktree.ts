@@ -4477,16 +4477,19 @@ export async function lfsPointerOids(
 		)
 			small.push(oid);
 	}
-	return [...(await readLfsPointers(mainPath, small)).keys()];
+	return [...(await readLfsPointers(mainPath, small)).values()].map(
+		(p) => p.oid,
+	);
 }
 
-/** The LFS pointers among `shas`, as oid and pointer text. Every sha names a blob below
- * LFS_POINTER_MAX_BYTES. */
+/** The LFS pointers among `shas`, keyed by the blob sha that holds each one: `oid` is
+ * the pointer's own LFS object id and `text` the pointer file. Every sha names a blob
+ * below LFS_POINTER_MAX_BYTES. */
 async function readLfsPointers(
 	mainPath: string,
 	shas: readonly string[],
-): Promise<Map<string, string>> {
-	const pointers = new Map<string, string>();
+): Promise<Map<string, { oid: string; text: string }>> {
+	const pointers = new Map<string, { oid: string; text: string }>();
 	if (shas.length === 0) return pointers;
 	const buf = await catFileBatch(mainPath, shas);
 	let at = 0;
@@ -4503,7 +4506,9 @@ async function readLfsPointers(
 		// latin1: 1 byte = 1 char, so the ASCII pointer text matches at the exact offsets.
 		const text = buf.toString("latin1", at, at + size);
 		const oid = LFS_POINTER_RE.exec(text)?.[1];
-		if (oid !== undefined) pointers.set(oid, text);
+		const sha = m[1];
+		if (sha !== undefined && oid !== undefined)
+			pointers.set(sha, { oid, text });
 		at += size;
 		if (buf[at] === 10) at++; // --batch ends each object with a newline
 	}
@@ -4708,6 +4713,17 @@ async function lfsRemote(
 }
 
 /**
+ * The first stderr line that carries the failure, not git-lfs's progress output: the
+ * GitHub runner's git-lfs 3.6.1 writes "Fetching reference refs/heads/load" before the
+ * answer (OTTR-1684). Empty stderr gives "".
+ */
+export function lfsFailureReason(stderr: string): string {
+	for (const line of redactUrlCredentials(stderr).trim().split("\n"))
+		if (!/^Fetching reference\b/.test(line)) return line;
+	return "";
+}
+
+/**
  * Loads the LFS files of `commit` that the project's store lacks, and returns their number
  * (OTTR-1685). The board's own checkout has no remote and no credentials, so one missing
  * file stops a card start, for example after a push that did not go through the board.
@@ -4730,12 +4746,29 @@ export async function loadMissingLfs(
 	if (tree.code !== 0)
 		throw new Error(`git ls-tree failed: ${tree.stderr.trim()}`);
 	const small = new Set<string>();
+	// The first path of each blob: the failed load's error names the file, because a
+	// bare "[<oid>] ..." line alone leaves the card without the file's name.
+	const treePathOf = new Map<string, string>();
 	for (const entry of tree.stdout.split("\0")) {
 		const m = /^100\d{3} blob ([0-9a-f]{40,64}) +(\d+)\t/.exec(entry);
-		if (m?.[1] !== undefined && Number(m[2]) < LFS_POINTER_MAX_BYTES)
+		if (m?.[1] !== undefined && Number(m[2]) < LFS_POINTER_MAX_BYTES) {
 			small.add(m[1]);
+			if (!treePathOf.has(m[1])) treePathOf.set(m[1], entry.slice(m[0].length));
+		}
 	}
-	const pointers = await readLfsPointers(mainPath, [...small]);
+	const blobPointers = await readLfsPointers(mainPath, [...small]);
+	// pointers keys by the pointer's own LFS object id (the store's layout), and
+	// pathOf carries each one's first path in the tree.
+	const pointers = new Map<string, string>();
+	const pathOf = new Map<string, string>();
+	for (const [sha, p] of blobPointers) {
+		pointers.set(p.oid, p.text);
+		const named = pathOf.get(p.oid);
+		if (named === undefined) {
+			const path = treePathOf.get(sha);
+			if (path !== undefined) pathOf.set(p.oid, path);
+		}
+	}
 	if (pointers.size === 0) return 0;
 	const common = await gitCommonDir(mainPath);
 	const fileOf = (gitDir: string, oid: string): string =>
@@ -4787,10 +4820,14 @@ export async function loadMissingLfs(
 		const fetched = await git(args, tmp, undefined, auth);
 		const anchor = trustedAnchor(mainPath);
 		let loaded = 0;
+		let firstMissingPath: string | null = null;
 		try {
 			for (const oid of pointers.keys()) {
 				const from = fileOf(tmp, oid);
-				if (!existsSync(from)) continue;
+				if (!existsSync(from)) {
+					firstMissingPath ??= pathOf.get(oid) ?? null;
+					continue;
+				}
 				const to = fileOf(common, oid);
 				// The name is unique, so two card starts can load the same file.
 				const part = `${to}.${path.basename(tmp)}`;
@@ -4809,9 +4846,13 @@ export async function loadMissingLfs(
 			restoreLayoutOwners(mainPath);
 		}
 		if (loaded < pointers.size) {
-			const [reason] = redactUrlCredentials(fetched.stderr).trim().split("\n");
+			const reason = lfsFailureReason(fetched.stderr);
+			const at =
+				firstMissingPath === null
+					? ""
+					: ` (first missing file ${firstMissingPath})`;
 			throw new Error(
-				`${pointers.size - loaded} of ${pointers.size} missing LFS file(s) did not load: ${reason || `git lfs exited ${fetched.code}`}`,
+				`${pointers.size - loaded} of ${pointers.size} missing LFS file(s) did not load${at}: ${reason || `git lfs exited ${fetched.code}`}`,
 			);
 		}
 		return loaded;

@@ -5766,15 +5766,34 @@ export function createTurnLoop(
 			// OTTR-1684: the merge agent's rebase checks out the fetched target's tree, so
 			// the objects of new LFS pointers there load before the agent starts — the
 			// same load a card start runs, with the project's credentials and never a
-			// turn token. A failed load logs and continues: the rebase's own error then
-			// names the file.
-			if (kind === "merge" && header.settings.originUrl !== null)
+			// turn token. An existing worktree's header keeps its base, so the turn
+			// fetches the target branch first and loads for the fetched tip; a failed
+			// fetch logs one line and the turn goes on. A failed load logs and continues:
+			// the rebase's own error then names the file.
+			if (kind === "merge" && header.settings.originUrl !== null) {
+				const branch = header.target.replace(/^origin\//, "");
+				// A thrown fetch fails the same closed way the settle's re-check does:
+				// one log line, the load falls back to the last fetched tip.
+				const fetchError = await ops
+					.fetchOriginBranch(e.path, branch, header.settings.originUrl)
+					.catch((err: unknown) => errmsg(err));
+				if (fetchError !== null)
+					await log(
+						`- origin fetch of ${branch} failed, the LFS load uses the last fetched tip: ${fetchError}`,
+					);
+				const tip =
+					fetchError === null
+						? await ops
+								.targetSha(e.path, `refs/remotes/origin/${branch}`)
+								.catch(() => null)
+						: header.sha;
 				await ops.loadMergeLfs({
 					mainPath: e.path,
 					originUrl: header.settings.originUrl,
-					tip: header.sha,
+					tip,
 					log,
 				});
+			}
 			const opBlock =
 				kind === "merge"
 					? await staleOpsAtMergeStart(wt, gitAnchor(e.path, wt), log)

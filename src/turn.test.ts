@@ -11187,8 +11187,10 @@ describe("turn ci watch pinning", () => {
 		expect(after.state).toBe("queued");
 		expect(after.needsReason).toBeNull();
 		expect(after.pushRetries).toBe(1);
-		// OTTR-510 re-fetch: the steer's queue fetches origin again before the turn goes out.
+		// The turn start fetched the target (OTTR-1684), the rejected push's recovery
+		// fetched, and the steer's queue fetched origin again before the turn went out.
 		expect(fetches).toEqual([
+			"main@ssh://git.example.com/a/r.git",
 			"main@ssh://git.example.com/a/r.git",
 			"main@ssh://git.example.com/a/r.git",
 		]);
@@ -11221,6 +11223,12 @@ describe("turn ci watch pinning", () => {
 		}[] = [];
 		const runPrompts: string[] = [];
 		const { store, loop, task } = await mergeDoneSetup({
+			fetchOriginBranch: async () => {
+				order.push("fetch");
+				return null;
+			},
+			targetSha: async (_mainPath: string, ref: string) =>
+				ref === "refs/remotes/origin/main" ? "sha-fetched" : null,
 			loadMergeLfs: async (o) => {
 				calls.push(o);
 				order.push("load");
@@ -11248,7 +11256,8 @@ describe("turn ci watch pinning", () => {
 		});
 		await store.setSettings({ originUrl: "ssh://git.example.com/a/r.git" });
 		await loop.runTurn(store.name, task.id);
-		// The load runs once, for the resolved target tip, and before the agent run.
+		// The turn fetches the target branch (an existing worktree's header keeps its
+		// base) and loads the fetched tip, before the agent run.
 		expect(
 			calls.map(({ mainPath, originUrl, tip }) => ({
 				mainPath,
@@ -11259,11 +11268,26 @@ describe("turn ci watch pinning", () => {
 			{
 				mainPath: store.path,
 				originUrl: "ssh://git.example.com/a/r.git",
-				tip: "sha0",
+				tip: "sha-fetched",
 			},
 		]);
-		expect(order).toEqual(["load", "run"]);
+		expect(order).toEqual(["fetch", "load", "run"]);
 		expect(runPrompts[0]).toContain("Your turn to integrate");
+	});
+
+	test("OTTR-1684: a failed origin fetch logs one line and the load uses the last fetched tip", async () => {
+		const { store, record, loop, task } = await mergeDoneSetup({
+			fetchOriginBranch: async () =>
+				"ssh: connect to host git.example.com port 22 failed",
+		});
+		await store.setSettings({ originUrl: "ssh://git.example.com/a/r.git" });
+		await loop.runTurn(store.name, task.id);
+		expect(
+			record.loadMergeLfs.map(({ originUrl, tip }) => ({ originUrl, tip })),
+		).toEqual([{ originUrl: "ssh://git.example.com/a/r.git", tip: "sha0" }]);
+		expect(await logText(store, task.id)).toContain(
+			"- origin fetch of main failed, the LFS load uses the last fetched tip: ssh: connect to host git.example.com port 22 failed",
+		);
 	});
 
 	test("OTTR-1684: a work turn and a project without a pinned origin run no LFS load", async () => {
@@ -11286,6 +11310,10 @@ describe("turn ci watch pinning", () => {
 				order.push("fetch");
 				return null;
 			},
+			loadMergeLfs: async (o) => {
+				order.push("load");
+				record.loadMergeLfs.push(o);
+			},
 			rebaseTargetBranch: async () => {
 				order.push("rebase");
 				return {
@@ -11304,16 +11332,24 @@ describe("turn ci watch pinning", () => {
 		});
 		await store.setSettings({ originUrl: "ssh://git.example.com/a/r.git" });
 		await loop.runTurn(store.name, task.id);
-		// The turn start, then the recovery: push rejected, fetch, rebase (its conflict
-		// queues the turn), and the queue's re-fetch of the moved tip.
-		expect(order).toEqual(["push", "fetch", "rebase", "fetch"]);
-		// Two loads: the turn start's (the resolved target tip) and the automatic
-		// rebase's (the fetched tip the recovery read after its fetch, before its
-		// rebaseTargetBranch call — the checkout whose smudge needs the objects).
+		// Turn start (fetch, load), settle (push rejected), recovery (fetch, load,
+		// rebase — its conflict queues the turn), and the queue's re-fetch.
+		expect(order).toEqual([
+			"fetch",
+			"load",
+			"push",
+			"fetch",
+			"load",
+			"rebase",
+			"fetch",
+		]);
+		// Two loads: the turn start's (the fetched tip) and the automatic rebase's (the
+		// fetched tip the recovery read after its fetch, before its rebaseTargetBranch
+		// call — the checkout whose smudge needs the objects).
 		expect(
 			record.loadMergeLfs.map(({ originUrl, tip }) => ({ originUrl, tip })),
 		).toEqual([
-			{ originUrl: "ssh://git.example.com/a/r.git", tip: "sha0" },
+			{ originUrl: "ssh://git.example.com/a/r.git", tip: "sha-origin" },
 			{ originUrl: "ssh://git.example.com/a/r.git", tip: "sha-origin" },
 		]);
 	});
@@ -11691,7 +11727,9 @@ describe("turn ci watch pinning", () => {
 		expect(after.state).toBe("queued");
 		expect(after.pushRetries).toBe(1);
 		expect(pushes).toBe(2);
-		expect(fetches).toHaveLength(2);
+		// The turn start's fetch (OTTR-1684), the rejected push's recovery fetch, and
+		// the requeue's fresh fetch.
+		expect(fetches).toHaveLength(3);
 		expect(await logText(store, task.id)).toContain(
 			"the retry push of origin/main rejected after the automatic rebase",
 		);
@@ -12022,7 +12060,11 @@ describe("turn ci watch pinning", () => {
 		// The rebase-retry budget stays untouched: this retry never queued a turn.
 		expect(t.pushRetries).toBe(0);
 		expect(pushes).toBe(2);
-		expect(fetches).toEqual(["main@https://github.com/Skare69/agent-data.git"]);
+		// The turn start's fetch (OTTR-1684) and the failed push's retry re-check.
+		expect(fetches).toEqual([
+			"main@https://github.com/Skare69/agent-data.git",
+			"main@https://github.com/Skare69/agent-data.git",
+		]);
 		const text = await logText(store, task.id);
 		expect(text).toContain(
 			"remote: Permission to Skare69/agent-data.git denied to ottr-board",
@@ -12222,14 +12264,18 @@ describe("turn ci watch pinning", () => {
 		const reached = Promise.withResolvers<void>();
 		const gate = Promise.withResolvers<void>();
 		let pushes = 0;
+		let fetchCalls = 0;
 		const { store, loop, task, projects } = await mergeDoneSetup({
 			serverMergePush: async () => {
 				pushes += 1;
 				return { status: "failed" as const, error: "fatal: unable to access" };
 			},
 			fetchOriginBranch: async () => {
-				reached.resolve();
-				await gate.promise;
+				// The turn start fetches too (OTTR-1684); only the retry's re-check gates.
+				if (fetchCalls++ > 0) {
+					reached.resolve();
+					await gate.promise;
+				}
 				return null;
 			},
 			targetSha: async (_mainPath: string, ref: string) =>
