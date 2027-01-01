@@ -16366,7 +16366,7 @@ Do not push: the server pushes with its stored credentials.`;
 		open: WorkCheckBlocker[],
 		priorLog: WorkCheckRun[],
 		roles: Awaited<ReturnType<typeof workCheckRoles>>,
-		built: { input: string; diff: string; transcriptText: string },
+		built: { input: string; ground: string; transcriptText: string },
 		reader: ((path: string) => Promise<string | null>) | null,
 	): Promise<boolean> {
 		// The role the check's model came from: the picked role, or "default" when
@@ -16453,7 +16453,7 @@ Do not push: the server pushes with its stored credentials.`;
 				const verdictValid = validVerdictEntries(out.verdict, open);
 				let split = demoteUnquoted(
 					verdictValid,
-					built.diff,
+					built.ground,
 					readyReportText(st.result.outcome, st.result.finalText),
 					built.transcriptText,
 				);
@@ -16731,7 +16731,8 @@ Do not push: the server pushes with its stored credentials.`;
 	 * the stored head is still an ancestor of HEAD and the merge-base with the target did
 	 * not move; after a rebase or a target merge, with a stored head git cannot resolve, or
 	 * on a failed since-read, the re-check uses the full branch diff with its label, and
-	 * the prompt's diff copy is capped while the full diff still grounds quotes. The run
+	 * the prompt's diff copy is capped while the full diff and the uncapped since-diff
+	 * still ground quotes. The run
 	 * transcript rides when it is on disk; without it the check works from the diff alone. */
 	async function workCheckInput(
 		st: WorkCheckSettle,
@@ -16739,7 +16740,7 @@ Do not push: the server pushes with its stored credentials.`;
 		head: string | null,
 		open: WorkCheckBlocker[],
 		replies: string[],
-	): Promise<{ input: string; diff: string; transcriptText: string } | null> {
+	): Promise<{ input: string; ground: string; transcriptText: string } | null> {
 		const checkBase = st.task.base ?? st.header.target ?? "HEAD";
 		// A re-check sees only the commits since the head the last completed
 		// check stamped — empty at an unchanged head, where only the report
@@ -16772,6 +16773,11 @@ Do not push: the server pushes with its stored credentials.`;
 		}
 		let checkDiff = diff;
 		let sincePreviousCheck = false;
+		// OTTR-1662: the since-diff the prompt shows, kept uncapped for quote
+		// grounding — a line the branch added before the last check and deleted
+		// after it appears only here (as "-line"), in neither side of the full
+		// merge-base diff, so a blocker quoting the deletion needs it to ground.
+		let sinceDiff = "";
 		if (sinceHead !== null) {
 			// OTTR-1637: the since-range is the card's own new commits only while the
 			// stored head is still on the branch line — an ancestor of HEAD, with the
@@ -16801,6 +16807,7 @@ Do not push: the server pushes with its stored credentials.`;
 				}
 			} else {
 				checkDiff = since;
+				sinceDiff = since;
 				sincePreviousCheck = true;
 			}
 		}
@@ -16829,7 +16836,8 @@ Do not push: the server pushes with its stored credentials.`;
 		const readyReport = readyReportText(st.result.outcome, st.result.finalText);
 		// OTTR-1637: the prompt's diff copy is capped so a vendored or generated file
 		// cannot send a multi-megabyte prompt — each reply-driven re-run resends it.
-		// The uncapped diff above still grounds every blocker quote (demoteUnquoted).
+		// The uncapped full diff and since-diff above still ground every blocker
+		// quote (demoteUnquoted), whatever the cap cut from the prompt copy.
 		const promptDiff =
 			checkDiff.length > WORK_CHECK_PROMPT_DIFF_MAX
 				? `${checkDiff.slice(0, WORK_CHECK_PROMPT_DIFF_MAX)}\n… diff truncated at 200 KB`
@@ -16855,7 +16863,10 @@ Do not push: the server pushes with its stored credentials.`;
 			})),
 			replies,
 		});
-		return { input, diff, transcriptText };
+		// The quote-grounding text: the full branch diff, plus the uncapped since-diff
+		// when the prompt showed one (OTTR-1662).
+		const ground = sinceDiff === "" ? diff : `${diff}\n${sinceDiff}`;
+		return { input, ground, transcriptText };
 	}
 
 	/** The card's check-warning object for the model pair: the two no-second-opinion

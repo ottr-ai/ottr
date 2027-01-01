@@ -49,10 +49,13 @@ Re-check (a completed check exists, `workCheckHead` is set):
   stamped it against. After a rebase, or a merge that pulled the moved target in, the
   range would hold other cards' commits, so the re-check runs on the full branch diff
   with its label. The full branch diff is still read once for quote grounding
-  (`demoteUnquoted`). A guard fault, or a since-read that fails while the full read
-  works, also falls back to the full branch diff; the check parks only when the full
-  branch diff fails. The prompt's diff copy (either range) is cut at 200,000 characters
-  with a visible truncation line; the full diff still grounds every blocker quote.
+  (`demoteUnquoted`), together with the uncapped since-diff (OTTR-1662): a line the
+  branch added before the last check and deleted after it shows only in the since-diff,
+  so a blocker quoting the deletion grounds there. A guard fault, or a since-read that
+  fails while the full read works, also falls back to the full branch diff; the check
+  parks only when the full branch diff fails. The prompt's diff copy (either range) is
+  cut at 200,000 characters with a visible truncation line; the grounding text (the
+  full branch diff plus the uncapped since-diff) still grounds every blocker quote.
 
 The check judges the card's current state. The prompt labels the original report as historical:
 a claim that the new report corrects or takes back is not a blocker.
@@ -61,7 +64,9 @@ a claim that the new report corrects or takes back is not a blocker.
 
 A blocker must quote a verbatim part of the ready report or of the diff. `demoteUnquoted`
 keeps only quotes that the diff, the ready report, or the transcript contains (the transcript
-still grounds a `fabricated-actions` quote); anything else demotes to a note. Severities
+still grounds a `fabricated-actions` quote; on a re-check that shows a since-diff, the diff
+text is the full branch diff plus the uncapped since-diff); anything else demotes to a note.
+Severities
 and classes are unchanged; the verdict JSON gains the blocker `consequence` field (below).
 
 ## Consequence of a blocker

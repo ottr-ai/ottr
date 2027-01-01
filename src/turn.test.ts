@@ -24346,6 +24346,60 @@ describe("work card check", () => {
 		expect(after.workCheckHead).toBe("sha2");
 	});
 
+	// A line the branch added before the last check and deleted after it shows only
+	// in the since-diff (as "-line"): it is in neither side of the full merge-base
+	// diff, so its quote must ground against the since-diff too, or the checker's
+	// blocker on the deleted test or guard demotes and the card merges (OTTR-1662).
+	test("a re-check blocker quoting a line deleted since the last check stays a blocker", async () => {
+		const head = { sha: "sha1" };
+		const deleted = '-const guard = "kept";';
+		const { store, loop } = await workCheckCase(
+			head,
+			[
+				block("tests were weakened", "const x = 1;"),
+				runResult({
+					finalText: JSON.stringify({
+						blockers: [{ finding: "deleted the test", quote: deleted }],
+						fixed: [{ id: 1, reason: "the guard is back" }],
+						notes: [],
+					}),
+				}),
+			],
+			{
+				// Full branch diff: the guard nets out against the merge-base, and the
+				// first blocker's quote stays (its check ran on this diff).
+				diffText: async () => "const x = 1;\nconst other = 2;\n",
+				diffTextFrom: async (_wt: unknown, from: string) =>
+					from === "sha1" ? `${deleted}\n` : "",
+			},
+		);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+		const first = (await store.getTask(task.id))!;
+		expect(first.workCheckHead).toBe("sha1");
+		expect(first.workCheckSendbacks).toBe(1);
+
+		head.sha = "sha2"; // the agent deletes the guard it had added
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		// The quote grounds through the since-diff: the card goes back with the
+		// blocker instead of merging on a demoted note.
+		expect(after.stage).toBe("in_progress");
+		expect(after.state).toBe("queued");
+		expect(after.workCheckSendbacks).toBe(2);
+		expect(after.workCheckHead).toBe("sha2");
+		expect(after.workCheckLog).toHaveLength(2);
+		expect(after.workCheckLog[0]!.blockers[0]!.status).toBe("fixed");
+		expect(after.workCheckLog[1]!.outcome).toBe("blockers");
+		expect(after.workCheckLog[1]!.blockers).toEqual([
+			{ finding: "deleted the test", quote: deleted, id: 2 },
+		]);
+		expect(after.pendingPrompt).toContain("deleted the test");
+		const text = await logText(store, task.id);
+		expect(text).not.toContain("quote matched nothing");
+	});
+
 	test("a later pass at a new head that names the blocker fixed resolves it and keeps the sendback count", async () => {
 		const head = { sha: "sha1" };
 		const { store, record, loop } = await workCheckCase(
