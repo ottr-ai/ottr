@@ -1506,7 +1506,7 @@ async function dryRunLine(
 /** Names the release command's env always keeps from the server env. The two PG names are the
  * safe database env every board child keeps (the test URL and the require-tests flag); the
  * production OTTR_DATABASE_URL never passes (childDatabaseEnv strips it after the merge). */
-export const RELEASE_ENV_BASE = [
+const RELEASE_ENV_BASE = [
 	"PATH",
 	"HOME",
 	"LANG",

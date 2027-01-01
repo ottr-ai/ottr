@@ -85,7 +85,7 @@ export type OmpVerdict = {
 /** One version's model set, read under one credential context: the sorted providers the
  * board had an active sign-in for when omp listed the catalog. omp lists only the models
  * its current credentials make available, so sets from different contexts never compare. */
-export type OmpModelSet = {
+type OmpModelSet = {
 	providers: string[];
 	pairs: string[];
 };

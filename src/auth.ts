@@ -154,10 +154,10 @@ export function secretsEqual(a: string, b: string): boolean {
  * is the control plane itself (credit stop); `tenant` signs this board's own calls out.
  */
 export const IDENTITY_HEADER = "x-ottr-identity";
-export const IDENTITY_ROLES = ["owner", "control", "tenant"] as const;
+const IDENTITY_ROLES = ["owner", "control", "tenant"] as const;
 export type IdentityRole = (typeof IDENTITY_ROLES)[number];
 /** Seconds a signed header stays valid on either side of the board's clock. */
-export const IDENTITY_WINDOW_S = 60;
+const IDENTITY_WINDOW_S = 60;
 const TENANT_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const NONCE_RE = /^[A-Za-z0-9_-]{16,128}$/;
 

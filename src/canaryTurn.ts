@@ -28,7 +28,7 @@ import { dirname, join } from "node:path";
 export const CANARY_SCRIPT: string = import.meta.path;
 
 /** The steps in run order; the script stops at the first failure. */
-export const CANARY_STEPS = [
+const CANARY_STEPS = [
 	"store",
 	"run",
 	"sessions",

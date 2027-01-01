@@ -42,7 +42,7 @@ import { GIT_CONFIG_PINS, NO_EXT_DIFF, openGitStub } from "./worktree.ts";
 export const SYNC_GATE_PROJECT = "agent-data";
 
 /** Hard cap on one gate run: a hung sync.mjs must not hold the route forever. */
-export const GATE_TIMEOUT_MS = 10 * 60 * 1000;
+const GATE_TIMEOUT_MS = 10 * 60 * 1000;
 
 /** Output cap per run; the tail beyond it is lost and `truncated` says so. */
 export const GATE_OUTPUT_CAP = 8192;
@@ -51,7 +51,7 @@ export const GATE_OUTPUT_CAP = 8192;
 export const SYNC_GATE_LOG_CAP = 20;
 
 /** Cap on the caller-requested extra hash set (sandbox_run's collect cap). */
-export const SYNC_GATE_FILES_CAP = 16;
+const SYNC_GATE_FILES_CAP = 16;
 
 /** The skip reason when the gate declines to install stale bytes (OTTR-1305):
  *  the branch never changed the path and the installed twin carries fresher
@@ -60,7 +60,7 @@ export const STALE_SOURCE_SKIP_REASON =
 	"stale source: unchanged in branch, twin differs";
 
 /** A `sync-projects` target name: one plain directory name below projects/. */
-export const SYNC_PROJECT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const SYNC_PROJECT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /** The gate home guard (OTTR-1466): a gate child runs with the server's own
  *  rights, so a home that resolves inside an agent layers tree would install
@@ -147,7 +147,7 @@ export type SyncGateRequest =
  *  below the home, and a root <name>.md rule into .omp/agent/rules). Null when
  *  the data repo's contract maps the path nowhere — the gate then never hashes
  *  it, because there is no installed location to compare against. */
-export function installedTwin(
+function installedTwin(
 	path: string,
 	workspaceRoot: string,
 	home: string,
@@ -243,7 +243,7 @@ export function appendSyncGateRun(
 }
 
 /** sha256 of a file's bytes; null when it is missing or unreadable. */
-export function sha256File(path: string): Promise<string | null> {
+function sha256File(path: string): Promise<string | null> {
 	return readFile(path)
 		.then((bytes) => createHash("sha256").update(bytes).digest("hex"))
 		.catch(() => null);

@@ -11,7 +11,7 @@
 /** Bun.Glob patterns for repository paths that are not the product: a landing page or
  * marketing site folder, root docs (README and the other root .md files), CI and issue
  * templates, CI script folders, release scripts, and agent or board configuration. */
-export const DEFAULT_NON_PRODUCT_PATHS = [
+const DEFAULT_NON_PRODUCT_PATHS = [
 	"*.md",
 	".github/**",
 	".agents/**",
@@ -77,7 +77,7 @@ export function keepSummaryCard(
 /** One C-quoted git display path (`"landing/\303\251.html"`) decoded to its real bytes:
  * octal escapes are UTF-8 bytes, the rest are single characters. An unquoted name
  * returns as itself. */
-export function unquoteGitPath(name: string): string {
+function unquoteGitPath(name: string): string {
 	if (!name.startsWith('"') || !name.endsWith('"') || name.length < 2)
 		return name;
 	const inner = name.slice(1, -1);
@@ -130,7 +130,7 @@ export function unquoteGitPath(name: string): string {
 
 /** One git display path expanded to the real paths it names: `dir/{old => new}/rest`
  * and `old => new` renames name two paths, everything else one. */
-export function expandDiffPath(name: string): string[] {
+function expandDiffPath(name: string): string[] {
 	const brace = /^([^{}]*)\{([^{}]*) => ([^{}]*)\}(.*)$/.exec(name);
 	if (brace !== null) {
 		const pre = brace[1] ?? "";

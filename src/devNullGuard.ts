@@ -24,7 +24,7 @@ import {
  */
 
 /** makedev(1, 3): the Linux /dev/null char device numbers. */
-export const DEV_NULL_PATH = "/dev/null";
+const DEV_NULL_PATH = "/dev/null";
 export const DEV_NULL_RDEV = (1 << 8) | 3;
 const DEV_NULL_MODE = 0o666;
 
@@ -58,7 +58,7 @@ export function minorOf(rdev: number): number {
 }
 
 /** What the probe found at the device path. */
-export interface DevNullProbe {
+interface DevNullProbe {
 	/** true when the path is not the expected character device. */
 	broken: boolean;
 	/** One-line human shape, e.g. "a regular file (259 bytes, starts \"...\")". */
@@ -172,7 +172,7 @@ function resolveOps(deps?: Partial<DevNullGuardOps>): DevNullGuardOps {
 }
 
 /** Probes the device path once; never throws. */
-export function probeDevNull(ops: DevNullGuardOps): DevNullProbe {
+function probeDevNull(ops: DevNullGuardOps): DevNullProbe {
 	const st = ops.stat(ops.path);
 	if (st === null) return { broken: true, describe: "missing", head: null };
 	if (st.isCharacterDevice() && st.rdev === ops.rdev)

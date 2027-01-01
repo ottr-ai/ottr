@@ -65,7 +65,7 @@ const text = (body: string, status: number) =>
  * ways (an SSE answer reaches the caller chunk by chunk). `bearer` replaces the caller's
  * credentials; "" sends none (an upstream without auth).
  */
-export async function proxyTo(
+async function proxyTo(
 	req: Request,
 	o: { upstream: string; bearer: string; prefix: string },
 ): Promise<Response> {

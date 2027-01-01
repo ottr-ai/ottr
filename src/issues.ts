@@ -135,7 +135,7 @@ export function cleanIssueText(raw: string): string {
 }
 
 /** `Issue #N: <title>`: the full title is redacted first, then cut to 120. */
-export function cardTitle(number: number, raw: string): string {
+function cardTitle(number: number, raw: string): string {
 	const text = cleanIssueText(raw).slice(0, 120).trim();
 	return text === "" ? `Issue #${number}` : `Issue #${number}: ${text}`;
 }

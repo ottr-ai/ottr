@@ -26,7 +26,7 @@ export const pinnedLookup =
 
 /** An https agent carrying pinnedLookup: web-push forwards the `agent` option to
  * https.request (web-push-lib.js), so a send connects to the checked address only. */
-export function pinnedAgent(pin: string): HttpsAgent {
+function pinnedAgent(pin: string): HttpsAgent {
 	return new HttpsAgent({ lookup: pinnedLookup(pin) });
 }
 

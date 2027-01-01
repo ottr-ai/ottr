@@ -340,7 +340,7 @@ export function modelMatches(m: ModelOption, query: string): boolean {
 
 /** omp's display name of a selector's model (e.g. "Opus 5.5" for "anthropic/claude-opus-5-5"),
     or null when the catalog does not list it. The thinking level is ignored. */
-export function modelName(
+function modelName(
 	models: readonly ModelOption[],
 	selector: string,
 ): string | null {

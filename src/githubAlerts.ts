@@ -249,17 +249,6 @@ const NOT_ENABLED_RE = [
 	/Secret scanning is disabled/i,
 ];
 
-/** True when a fetch reason means code scanning is not available for the repo: a
- * disabled feature, or the 403/404/Not Found a repo without Advanced Security answers. */
-export function codeScanningUnavailable(reason: string): boolean {
-	return (
-		NOT_ENABLED_RE.some((re) => re.test(reason)) ||
-		reason.includes("HTTP 403") ||
-		reason.includes("HTTP 404") ||
-		reason.includes("Not Found")
-	);
-}
-
 /** One category's failure line: "not enabled" for a disabled feature, the redacted reason otherwise. */
 function alertTypeLine(name: string, kind: AlertKind, reason: string): string {
 	const disabled =

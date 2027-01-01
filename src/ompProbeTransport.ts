@@ -59,7 +59,7 @@ export const CATALOG_ARTIFACT = `${VM_VALIDATE.envAllowlist.HOME.slice(1)}/catal
 
 /** The exact pin shape the argv guard needs: strict x.y.z only, so the
  * version can never inject shell metacharacters into the job argv. */
-export const VERSION_RE = /^\d+\.\d+\.\d+$/;
+const VERSION_RE = /^\d+\.\d+\.\d+$/;
 
 /** One year out from `now`, the placeholder shape for credential expiry
  * numbers: the candidate must read every credential as valid, so the real
@@ -476,8 +476,8 @@ function binRelError(binRel: string): string | null {
 
 /** The candidate npm package's name: everything the watch's own URLs build
  * on. It is the registry the packument fetches already target. */
-export const OMP_REGISTRY_ORIGIN = new URL(OMP_PACKAGE_URL).origin;
-export const PKG_NAME = "@oh-my-pi/pi-coding-agent";
+const OMP_REGISTRY_ORIGIN = new URL(OMP_PACKAGE_URL).origin;
+const PKG_NAME = "@oh-my-pi/pi-coding-agent";
 /** One payload tarball's byte cap: 2.5x the largest measured one (the
  * 18.19.0 linux-x64 native addon, 100 MiB); the guest's 1 GiB scratch
  * (VM_VALIDATE.diskBytes) bounds the unpacked tree. */

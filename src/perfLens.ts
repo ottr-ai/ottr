@@ -4,10 +4,10 @@
  * no store. */
 
 /** Changed-path globs that arm the lens: database/query and repository files. */
-export const PERF_LENS_GLOBS: readonly string[] = ["**/db/**", "**/*repo*"];
+const PERF_LENS_GLOBS: readonly string[] = ["**/db/**", "**/*repo*"];
 
 /** PR labels that arm the lens (exact match). */
-export const PERF_LENS_LABELS: readonly string[] = ["perf"];
+const PERF_LENS_LABELS: readonly string[] = ["perf"];
 
 /** One deterministic candidate: an unverified lead the review model must check against
  * the diff before it reports anything. */

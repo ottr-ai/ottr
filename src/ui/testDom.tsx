@@ -11,8 +11,6 @@ import { type Node as HappyNode, Window as HappyWindow } from "happy-dom";
 import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
-export type Post = { url: string; body: unknown };
-
 type Host = Record<string, unknown>;
 
 /**
@@ -76,9 +74,6 @@ export const onClickOf = (node: Element): ((e?: unknown) => void) =>
 
 export const onChangeOf = (node: Element): ((e?: unknown) => void) =>
 	reactPropOf(node, "onChange");
-
-export const onSubmitOf = (node: Element): ((e?: unknown) => void) =>
-	reactPropOf(node, "onSubmit");
 
 export const onKeyDownOf = (node: Element): ((e?: unknown) => void) =>
 	reactPropOf(node, "onKeyDown");

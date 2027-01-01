@@ -7,7 +7,7 @@ import type { Task, Turn } from "./types.ts";
  * output text: the target project, the proposal prompt's first plain-sentence line
  * (what propose_task requires on line 1) and the summary's whatChanges. The lead is
  * invisible-char stripped and cut at 200 chars. */
-export interface RetroProposalFact {
+interface RetroProposalFact {
 	id: string;
 	title: string;
 	/** The board the proposal card lives on. */

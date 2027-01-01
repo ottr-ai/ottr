@@ -2715,7 +2715,7 @@ export function SessionSection() {
 }
 
 /** Shared expiry line: whole UTC days left, or "No expiry" when the date is unknown. */
-export function expiryLine(expiresAt: string | null): string | null {
+function expiryLine(expiresAt: string | null): string | null {
 	if (expiresAt === null) return "No expiry";
 	const d = new Date(expiresAt);
 	if (Number.isNaN(d.getTime())) return null;
@@ -5869,7 +5869,7 @@ function ProvisionScriptLog({ r }: { r: ProvisionResult }) {
 
 /** The provision result list: one shared renderer for the Alate section and the
  *  model-roles save flow, so both blocks read the same. */
-export function ProvisionResults({ results }: { results: ProvisionResult[] }) {
+function ProvisionResults({ results }: { results: ProvisionResult[] }) {
 	return (
 		<>
 			{results.map((r) => (

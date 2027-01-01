@@ -74,7 +74,7 @@ const SCRATCH_ROOTS: Record<string, string> = {
 const DROPPED_TO_FIT = "dropped to fit the result drive";
 
 /** The file facts promotion and the medium check need; every lstat follows no symlink. */
-export interface ValidateStat {
+interface ValidateStat {
 	isFile(): boolean;
 	isSymbolicLink(): boolean;
 	/** Regular-file size in bytes. */
@@ -127,13 +127,13 @@ export interface JobProcess {
 
 export type JobSpawn = (argv: string[], opts: JobSpawnOptions) => JobProcess;
 
-export interface ProbeOptions {
+interface ProbeOptions {
 	/** Left out for the root probes; the job-user probes pass nobody. */
 	uid?: number;
 	gid?: number;
 }
 
-export interface ProbeResult {
+interface ProbeResult {
 	stdout: string;
 	stderr: string;
 	/** 0 on success; non-zero means the probe failed. */

@@ -3,7 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { mkdirBelow, readBelow, unlinkBelow, writeBelow } from "./confine.ts";
 
-export type MemoryBackendName = "hindsight" | "mnemopi";
+type MemoryBackendName = "hindsight" | "mnemopi";
 
 export type MemoryChoice =
 	{ backend: "hindsight"; url: string; token: string } | { backend: "mnemopi" };

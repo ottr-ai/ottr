@@ -68,7 +68,7 @@ export function sameCheckout(a: string, b: string): boolean {
 }
 
 /** One bell notice entry with its record time. */
-export interface ProbeNotice {
+interface ProbeNotice {
 	at: number;
 	text: string;
 }

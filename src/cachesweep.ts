@@ -20,7 +20,7 @@ import {
 export const CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 
 /** OTTR-1211: one project's cache root evicts oldest-first beyond this size. */
-export const CACHE_ROOT_MAX_BYTES = 5 * 1024 * 1024 * 1024;
+const CACHE_ROOT_MAX_BYTES = 5 * 1024 * 1024 * 1024;
 
 /** The server's per-project cache root for its own (worker-less) runs. Tests point
  * OTTR_TURN_CACHE_ROOT at a fixture dir, like OTTR_TURN_HOMES on the worker. */

@@ -465,7 +465,7 @@ export interface TrendingStatus {
 /** One project's PR watch poll facts, shipped in the project's view for the Settings
  * Watches card (OTTR-1071). In-memory only: a restart clears the times and the next
  * polls refill them. */
-export interface PrWatchStatus {
+interface PrWatchStatus {
 	/** Clock value when the project's last poll completed; null before the first. */
 	lastPollAt: number | null;
 	/** The last poll's failure reason; null when it completed clean or never ran. */
@@ -478,7 +478,7 @@ export interface PrWatchStatus {
 /** OTTR-1087: the code scanning watch's poll facts, shipped in the project's view for the
  * Settings Watches card. Mirrors PrWatchStatus; in-memory only: a restart clears the
  * times and the next polls refill them. */
-export interface CodeScanWatchStatus {
+interface CodeScanWatchStatus {
 	/** Clock value when the project's last poll completed; null before the first. */
 	lastPollAt: number | null;
 	/** The last poll's failure reason; null when it completed clean or never ran. */
@@ -1044,7 +1044,7 @@ export interface WorkCheckBlocker {
 
 /** One user-set vendor rule of the check routing: a work model whose vendor is `vendor`
  *  checks with the model of role `role`. */
-export interface CheckRoutingRule {
+interface CheckRoutingRule {
 	/** Lowercase vendor key (modelVendor's keys, or "unknown" for a model with no known vendor). */
 	vendor: string;
 	/** The model role the check uses; the role needs no configured model at save time. */
@@ -1541,7 +1541,7 @@ export interface LatestImage {
 
 /** One open-pull-request chip in the project header; GitHub data parsed as untrusted
  * (prs.ts's parsePullPage), so only the fields listed here exist. */
-export interface OpenPrSummary {
+interface OpenPrSummary {
 	number: number;
 	title: string;
 	draft: boolean;
@@ -2333,7 +2333,7 @@ export type ServiceQuotaMetric = {
 	  }
 );
 
-export interface ServiceQuotaConfigurationError {
+interface ServiceQuotaConfigurationError {
 	code: "configuration";
 }
 
@@ -2370,7 +2370,7 @@ export interface ServiceQuotaSourceConfig {
 	credentialEnv: string;
 }
 
-export interface ServiceQuotaSample {
+interface ServiceQuotaSample {
 	observedAt: number;
 	metrics: readonly ServiceQuotaMetric[];
 }

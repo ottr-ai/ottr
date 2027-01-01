@@ -198,7 +198,7 @@ export type PluginSkillsRun =
  * (the VM copy-in mounts only the project dir holding the session dir), so their
  * overlays must stay there; their plant window remains the accepted residual
  * (docs/specs/turn-home-plugin-skills.md). */
-export function pluginSkillsOverlayDirFor(
+function pluginSkillsOverlayDirFor(
 	env: Record<string, string | undefined>,
 	run: PluginSkillsRun,
 ): string {

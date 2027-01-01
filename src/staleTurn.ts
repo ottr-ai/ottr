@@ -372,11 +372,11 @@ export function lastToolCall(sessionText: string): LastTool | null {
 }
 
 /** First tail window for the session last-tool read (OTTR-1448). */
-export const STALE_TAIL_FIRST_BYTES = 64 * 1024;
+const STALE_TAIL_FIRST_BYTES = 64 * 1024;
 /** Tail-window cap: omp journals off-transcript model calls as `model_usage` session
  * entries (each side up to 4000 chars), and a burst of them can push the last tool
  * record past the first window — the missed pending-tool evidence of OTTR-1448. */
-export const STALE_TAIL_MAX_BYTES = 1024 * 1024;
+const STALE_TAIL_MAX_BYTES = 1024 * 1024;
 
 /** The last tool call in the session tail, read through `readTail(path, bytes)` with
  * a growing window: the first window keeps the common probe cheap, and when it holds

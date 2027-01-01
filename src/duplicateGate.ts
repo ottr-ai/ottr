@@ -25,8 +25,7 @@ export interface DupCandidate {
 	report: string | null;
 }
 
-export type DupMatch =
-	{ kind: "code"; ref: string } | { kind: "task"; ref: string };
+type DupMatch = { kind: "code"; ref: string } | { kind: "task"; ref: string };
 
 /** The validated verdict: every task ref is a candidate id, every code ref a hit path. */
 export interface DupVerdict {

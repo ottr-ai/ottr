@@ -30,11 +30,11 @@ export const LOCK_MAX_BYTES = 4 * 1024 * 1024;
  * scan fails closed, and the park stays. There is no body byte cap: real
  * packuments legitimately reach tens of MiB (vite measured 37.2 MiB), so the
  * body is streamed and only the selected fields are kept in memory. */
-export const MAX_PACKUMENT_VERSIONS = 20_000;
+const MAX_PACKUMENT_VERSIONS = 20_000;
 /** The board scan stops when the changed set exceeds this count or when
  * SCAN_MS passed since its start; both fail the scan closed (park stays). */
-export const MAX_CHANGED_PACKAGES = 500;
-export const SCAN_MS = 60_000;
+const MAX_CHANGED_PACKAGES = 500;
+const SCAN_MS = 60_000;
 /** "name@1.2.3" or "@scope/name@1.2.3-beta.1"; the last @ separates the version. */
 const REGISTRY_ENTRY = /^(@?[^@]+)@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/;
 /** Stable only: a prerelease pin never blocks and never gets checked. */
@@ -43,7 +43,7 @@ const STABLE = /^\d+\.\d+\.\d+$/;
 /** Parses bun.lock's JSONC by walking strings first, then skipping comments
  * and dropping trailing commas before JSON.parse. Never a blind "//" strip —
  * integrity hashes contain "//" (e.g. rw@1.3.3 in the real lock). */
-export function parseJsonc(text: string): unknown {
+function parseJsonc(text: string): unknown {
 	let out = "";
 	let i = 0;
 	let inString = false;
@@ -604,7 +604,7 @@ export async function fetchReleases(name: string): Promise<RegistryRelease[]> {
 
 /** One unsettled direct or transitive package: the rule's blocker names the
  * report line, waitUntilMs (OTTR-960) is the machine-readable clear time. */
-export type Unsettled = {
+type Unsettled = {
 	name: string;
 	version: string;
 	blocker: RegistryRelease;

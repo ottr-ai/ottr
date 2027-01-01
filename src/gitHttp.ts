@@ -101,7 +101,7 @@ const PINNED_CONFIG: [string, string][] = [
 ];
 
 /** transfer.hideRefs for a grant: everything hidden, then the card's branch and base ref unhidden. */
-export function refVisibility(grant: VmGrant): [string, string][] {
+function refVisibility(grant: VmGrant): [string, string][] {
 	const out: [string, string][] = [
 		["transfer.hideRefs", "refs/"],
 		["transfer.hideRefs", "HEAD"],
@@ -172,31 +172,6 @@ function parseCommandLine(raw: string, isFirst: boolean): ParsedCommand {
 	if (!SHA.test(old) || !SHA.test(neu) || ref === "" || extra.length > 0)
 		return { error: `unsupported push request line: ${line.slice(0, 80)}` };
 	return { command: { old, new: neu, ref } };
-}
-
-/**
- * The command section of a receive-pack request body: pkt-lines up to the first flush, plus
- * the offset where the packfile starts (past any push-options section). Shallow lines (a
- * shallow VM clone) are skipped; anything else that is not `<old> <new> <ref>` (a signed push
- * certificate, a garbled line) is an error, so no ref escapes the check.
- */
-export function parseReceiveCommands(
-	body: Uint8Array,
-): { commands: PushCommand[] } | { error: string } {
-	// Non-UTF-8 bytes decode to U+FFFD, which no ASCII branch name can equal.
-	const text = new TextDecoder();
-	const commands: PushCommand[] = [];
-	let at = 0;
-	for (;;) {
-		const pkt = readPktLine(body, at, text);
-		if (pkt.kind === "error" || pkt.kind === "partial")
-			return { error: pkt.error };
-		if (pkt.kind === "flush") return { commands };
-		at = pkt.at;
-		const parsed = parseCommandLine(pkt.line, commands.length === 0);
-		if ("error" in parsed) return { error: parsed.error };
-		if (parsed.command !== null) commands.push(parsed.command);
-	}
 }
 
 /** Where the packfile of a receive-pack body starts: the PACK signature after the command flush; body.length when none follows. */

@@ -22,11 +22,11 @@ import { errorText, mkdirs, repoUrl, statusReason } from "./cacheSeedRepo.ts";
 import { cacheSeedRoot } from "./cacheSeeds.ts";
 import { assertProjectSegment } from "./turnUid.ts";
 
-export const DEFAULT_REPOS = [
+const DEFAULT_REPOS = [
 	"https://maven-central.storage-download.googleapis.com/maven2",
 	"https://repo1.maven.org/maven2",
 ];
-export const DEFAULT_CHECKSUM_REPO = "https://repo1.maven.org/maven2";
+const DEFAULT_CHECKSUM_REPO = "https://repo1.maven.org/maven2";
 const REQUEST_TIMEOUT_MS = 600_000;
 const USAGE = [
 	"usage: bun src/cacheSeedFetch.ts maven --project <name> --dir <relative dir> [--root <dir>] [--repo <url>]... [--checksum-repo <url>] <group:artifact:version>...",

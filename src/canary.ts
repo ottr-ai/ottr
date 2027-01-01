@@ -47,9 +47,9 @@ export const CANARY_LAST_RECORD = "canary-last";
  *  hides a rollback the update ran for another reason. */
 export const CANARY_ROLLBACK_RECORD = "canary-rollback";
 /** A canary turn that runs longer than this is killed and fails at step `timeout`. */
-export const CANARY_TURN_LIMIT_MS = 5 * 60_000;
+const CANARY_TURN_LIMIT_MS = 5 * 60_000;
 
-export type CanarySource = CanaryReport["source"];
+type CanarySource = CanaryReport["source"];
 export type StartRun = typeof startRun;
 
 export interface CanaryProject {

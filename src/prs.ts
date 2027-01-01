@@ -438,7 +438,7 @@ export async function pullState(
 }
 
 /** One conversation or review comment on the PR under re-review. */
-export interface PrComment {
+interface PrComment {
 	author: string;
 	date: string;
 	body: string;

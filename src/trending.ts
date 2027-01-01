@@ -20,9 +20,9 @@ export const TRENDING_PAGES: readonly string[] = [
 /** Max proposal cards one scout files per project per scan (server-enforced by the verdict route). */
 export const TRENDING_CAP = 3;
 /** Repos the scout may clone or read deeply per scan. */
-export const DEEP_REPOS = 6;
+const DEEP_REPOS = 6;
 /** Files the scout may read per deeply inspected repo. */
-export const DEEP_FILES = 15;
+const DEEP_FILES = 15;
 
 const FETCH_TIMEOUT_MS = 20_000;
 const README_MAX = 6000;

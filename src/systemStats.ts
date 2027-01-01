@@ -31,11 +31,11 @@ const LOCK_MAX_BYTES = 4096;
 /** How far back history, counter growth and warnings look. */
 export const HOUR_MS = 60 * 60 * 1000;
 /** Points per history ring: one hour of 30 s ticks. */
-export const RING_CAP = 120;
+const RING_CAP = 120;
 /** Fraction of memory.max (and of the CPU share) at which a row warns. */
 const WARN_FRACTION = 0.9;
 /** Consecutive CPU samples at the share's edge that warn: 10 × 30 s = 5 min. */
-export const CPU_WARN_SAMPLES = 10;
+const CPU_WARN_SAMPLES = 10;
 /** The progress text of a run that waits for another run's mutation lock (src/stryker.ts). */
 const LOCK_WAIT_PREFIX = "Stryker waiting for the mutation lock";
 /** Every Stryker progress text starts with this (src/stryker.ts strykerStatus, runProgress). */
@@ -73,13 +73,13 @@ function keyedCounts(text: string): Map<string, number> {
 }
 
 /** cpu.stat's usage_usec. */
-export function parseCpuStat(text: string | null): number | null {
+function parseCpuStat(text: string | null): number | null {
 	if (text === null) return null;
 	return keyedCounts(text).get("usage_usec") ?? null;
 }
 
 /** cpu.max: `max 100000` → "max", `200000 100000` → quota and period. */
-export function parseCpuMax(text: string | null): CgroupReading["cpuMax"] {
+function parseCpuMax(text: string | null): CgroupReading["cpuMax"] {
 	if (text === null) return null;
 	const [quota, period, ...rest] = text.trim().split(/\s+/);
 	if (quota === undefined || period === undefined || rest.length > 0)
@@ -92,21 +92,19 @@ export function parseCpuMax(text: string | null): CgroupReading["cpuMax"] {
 }
 
 /** memory.current: one byte count. */
-export function parseMemoryCurrent(text: string | null): number | null {
+function parseMemoryCurrent(text: string | null): number | null {
 	return text === null ? null : parseCount(text.trim());
 }
 
 /** memory.max: a byte count, or "max" (no limit). */
-export function parseMemoryMax(text: string | null): number | "max" | null {
+function parseMemoryMax(text: string | null): number | "max" | null {
 	if (text === null) return null;
 	const t = text.trim();
 	return t === "max" ? "max" : parseCount(t);
 }
 
 /** memory.events max, oom and oom_kill; null unless all three are there. */
-export function parseMemoryEvents(
-	text: string | null,
-): CgroupReading["memoryEvents"] {
+function parseMemoryEvents(text: string | null): CgroupReading["memoryEvents"] {
 	if (text === null) return null;
 	const counts = keyedCounts(text);
 	const max = counts.get("max");
@@ -122,7 +120,7 @@ export function parseMemoryEvents(
  *  The path sits in a tmpdir turns share with the daemons, so the read is bounded and
  *  never follows a symlink or opens a FIFO planted there: a plain readFileSync would
  *  block that thread for good. */
-export function readLock(lockPath: string): CgroupReading["lock"] {
+function readLock(lockPath: string): CgroupReading["lock"] {
 	let text: string;
 	try {
 		text = readRegularNoFollow(lockPath, LOCK_MAX_BYTES).toString("utf8");
@@ -284,7 +282,7 @@ export interface VmReading {
 /** The aggregate `cpu ` line of /proc/stat: idle = idle + iowait, total = the sum of the first
  *  eight fields (user … steal). guest and guest_nice are left out: the kernel already counts
  *  them inside user and nice. */
-export function parseProcStat(text: string | null): VmReading["cpuTicks"] {
+function parseProcStat(text: string | null): VmReading["cpuTicks"] {
 	if (text === null) return null;
 	const line = text.split("\n").find((l) => l.startsWith("cpu "));
 	if (!line) return null;
@@ -301,7 +299,7 @@ export function parseProcStat(text: string | null): VmReading["cpuTicks"] {
 }
 
 /** The 1-minute load average: the first number of /proc/loadavg. */
-export function parseLoadavg(text: string | null): number | null {
+function parseLoadavg(text: string | null): number | null {
 	const first = text?.trim().split(/\s+/)[0];
 	if (!first || !/^\d+(\.\d+)?$/.test(first)) return null;
 	return Number(first);
@@ -666,7 +664,7 @@ export function rowWarnings(row: {
 }
 
 /** The lock part of a row: the holder pid from the reading, the cards from the board's runs. */
-export function rowLock(
+function rowLock(
 	lock: CgroupReading["lock"] | null,
 	runs: readonly LiveRun[],
 ): ContainerRow["lock"] {

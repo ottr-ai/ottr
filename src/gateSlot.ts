@@ -34,7 +34,7 @@ export interface GateSlotView {
 }
 
 /** One acquire/stamp request the routes build from the run-token grant. */
-export interface GateSlotRequest {
+interface GateSlotRequest {
 	project: string;
 	task: string;
 	turn: number;
@@ -66,7 +66,7 @@ export type GateSlotAcquireAnswer =
  * 12 min and a mutation run up to hours, so 600 s per gate is a safe floor,
  * and each mean covers the last GATE_DURATION_WINDOW releases of its class. */
 export const GATE_DRAIN_FLOOR_MS = 600_000;
-export const GATE_DURATION_WINDOW = 10;
+const GATE_DURATION_WINDOW = 10;
 
 /** Recent completed-gate durations per class, kept in memory per global store:
  * the app's routes and the turn settle build separate GateSlotOps over the same
@@ -185,7 +185,7 @@ export function liveGateWaitRow(input: {
  * its turn into the board queue), so it is live while its card is queued and
  * uncancelled — mode-blind turn liveness would delete a waiting card's
  * reservation (the board-queue-liveness blocker). */
-export interface GateSlotDead {
+interface GateSlotDead {
 	project: string;
 	task: string;
 	turn: number;

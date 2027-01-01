@@ -48,7 +48,7 @@ export interface OmpUsageTotals {
 }
 
 /** One model's totals in the report's byModel list. */
-export interface OmpModelUsage extends OmpUsageTotals {
+interface OmpModelUsage extends OmpUsageTotals {
 	model: string;
 }
 

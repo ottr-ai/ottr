@@ -31,7 +31,7 @@ import type {
 } from "./types.ts";
 
 /** GlobalStore key of the connection list; tokens inside are sealed by the SecretBox. */
-export const JIRA_CONNECTIONS_KEY = "jira-connections";
+const JIRA_CONNECTIONS_KEY = "jira-connections";
 
 interface StoredConnection {
 	name: string;

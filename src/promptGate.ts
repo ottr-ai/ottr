@@ -69,7 +69,7 @@ export const HANDOFF_CAP = 20_000;
 
 /** Cap for the steps section the gate carries past the head cap: a runaway list
  * stays bounded. */
-export const STEPS_CAP = 20_000;
+const STEPS_CAP = 20_000;
 
 /** The confined read cap for a handoff file: the head cap plus the steps section the
  * gate can carry past it — every byte the gate can use, and nothing more. A file
@@ -257,7 +257,7 @@ const SKILL_DESC_CAP = 200;
 
 /** Cap for the skill block's entry text: the gate input stays bounded even on a home
  * with hundreds of skills; entries past the cap collapse into the "…and N more" note. */
-export const SKILL_BLOCK_CAP = 4000;
+const SKILL_BLOCK_CAP = 4000;
 
 /** The gate's untrusted skills block: one "- name: description" line per skill the
  * workers can load, descriptions cut at SKILL_DESC_CAP, the entry text capped at
@@ -423,7 +423,7 @@ export function hasOpenQuestionsSection(text: string): boolean {
 }
 
 /** One question parsed from an "Open questions" section (OTTR-1160). */
-export interface OpenQuestion {
+interface OpenQuestion {
 	/** The question text: the list marker stripped, trimmed; keeps its "?" when the line had one. */
 	question: string;
 	/** The choices named inline ("A, B, or C?"), 2 to 5; empty when the text names none. */

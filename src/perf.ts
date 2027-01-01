@@ -74,7 +74,7 @@ function slice(facts: PerfFacts, w0: number, w1: number): Slice {
 }
 
 /** Median of the list; null only when empty (turnMedians never passes an empty list). */
-export function median(xs: number[]): number | null {
+function median(xs: number[]): number | null {
 	if (xs.length === 0) return null;
 	const s = [...xs].sort((a, b) => a - b);
 	const mid = s.length >> 1;
@@ -96,7 +96,7 @@ function nearestRank(xs: number[], p: number): number | null {
 }
 
 /** Minimum completed turns backing one ETA estimate; thinner history ships elapsed only. */
-export const ETA_MIN_HISTORY = 3;
+const ETA_MIN_HISTORY = 3;
 
 /** Group key of a turn's duration sample: kind plus model, where null model = the board default. */
 export function turnMedianKey(kind: string, model: string | null): string {

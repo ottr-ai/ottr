@@ -66,7 +66,7 @@ export function projectTreePath(
 /** Removes the write bits from every file and sets every directory to 0555,
  *  children first. Symlinks keep their target untouched: readdir's Dirent is
  *  lstat-based, so a link is never followed. */
-export function lockTree(dir: string): void {
+function lockTree(dir: string): void {
 	for (const ent of readdirSync(dir, { withFileTypes: true })) {
 		const p = join(dir, ent.name);
 		if (ent.isDirectory()) lockTree(p);

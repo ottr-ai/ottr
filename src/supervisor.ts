@@ -785,7 +785,7 @@ export interface PrFeedbackItem {
  * string submitted_at, string user.login and state CHANGES_REQUESTED; Date.parse must
  * succeed and be strictly after the cutoff. Bodies are copied as plain strings, never
  * interpreted. `newest` is the max accepted timestamp, null when nothing counted. Pure. */
-export function parseFeedback(
+function parseFeedback(
 	entries: unknown,
 	kind: "comment" | "review",
 	cutoff: number,
@@ -816,7 +816,7 @@ export function parseFeedback(
 
 /** One untrusted DATA block of the park prompt (OTTR-877): a label line, then the body
  * through clean() and capped at 4000 characters inside the <<<DATA fence. Pure. */
-export function prFeedbackBlock(item: PrFeedbackItem): string {
+function prFeedbackBlock(item: PrFeedbackItem): string {
 	const label =
 		item.kind === "comment" ? "REVIEW COMMENT" : "CHANGES REQUESTED";
 	let shown = hasCredentialShape(item.body)

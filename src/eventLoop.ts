@@ -12,9 +12,9 @@ export const LOOP_DELAY_WARN_MS = 1_000;
 /** Consecutive slow minutes before the board warning ships. */
 export const LOOP_SLOW_MINUTES = 5;
 /** Slow api routes older than this leave the window. */
-export const LOOP_ROUTE_WINDOW_MS = LOOP_SLOW_MINUTES * LOOP_WINDOW_MS;
+const LOOP_ROUTE_WINDOW_MS = LOOP_SLOW_MINUTES * LOOP_WINDOW_MS;
 
-export interface SlowRoute {
+interface SlowRoute {
 	pattern: string;
 	ms: number;
 	at: number;

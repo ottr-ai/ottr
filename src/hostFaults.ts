@@ -54,7 +54,7 @@ export interface HostFaultReport {
 }
 
 /** One bad entry of a live agent layer (OTTR-1466, docs/specs/turn-layer-integrity.md). */
-export interface LayerEntryFault {
+interface LayerEntryFault {
 	path: string;
 	uid: number;
 	mode: number;

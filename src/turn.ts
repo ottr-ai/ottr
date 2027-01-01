@@ -428,7 +428,7 @@ export const VM_BUSY_RETRY_MS = 10_000;
  * whose cwd is the card's own worktree: interview, grill (backlog) and trending turns run in
  * the main checkout, which no VM holds, so they keep the classic pool.
  */
-export function microVmTurn(o: {
+function microVmTurn(o: {
 	microVm: boolean;
 	kind: TurnKind;
 	retro: boolean;

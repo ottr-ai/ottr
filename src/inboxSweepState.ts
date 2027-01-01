@@ -3,7 +3,7 @@ import type { SweepRecord } from "./inboxSweep.ts";
 import type { ProjectStore } from "./store.ts";
 import { doneReadKey } from "./types.ts";
 
-export interface SweepApplication {
+interface SweepApplication {
 	card: string;
 	action: "clear" | "implement";
 	doneAt: number;

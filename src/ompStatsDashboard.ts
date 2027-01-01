@@ -18,7 +18,7 @@ import {
 export const OMP_STATS_IDLE_MS = 30 * 60_000;
 /** Not omp's own 3847: a board there would block the user's `omp stats`, and omp's
  *  port-conflict probe would then reach the board. */
-export const OMP_STATS_DEFAULT_PORT = 3848;
+const OMP_STATS_DEFAULT_PORT = 3848;
 
 /** The Settings link payload: the proxy port the browser opens, or why there is none. */
 export interface OmpStatsDashboardInfo {

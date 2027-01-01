@@ -12,16 +12,15 @@
   ],
   "ignoreBinaries": [
     "tailscale",
-    "ssh-keygen",
-    "mkfifo",
+    "omp",
     "openssl",
     "setsid",
     "script"
   ],
   "ignoreDependencies": [
     "@stryker-mutator/api",
-    "@hughescr/stryker-bun-runner",
-    "@stryker-mutator/bun-runner"
+    "@stryker-mutator/bun-runner",
+    "@hughescr/stryker-bun-runner"
   ],
   "ignoreUnresolved": ["src/server.ts"],
   "rules": {

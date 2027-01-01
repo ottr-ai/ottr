@@ -554,7 +554,7 @@ export async function configBlobAt(
 	};
 }
 /** The data repo's write branch: Alate's ref, else the repo's default branch. */
-export async function resolveDataBranch(
+async function resolveDataBranch(
 	gh: GhFn,
 	repo: { name: string; ref: string },
 ): Promise<AlateOut<{ branch: string }>> {

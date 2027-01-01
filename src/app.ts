@@ -1625,8 +1625,8 @@ export function workerSignInWarnings(
 // OTTR-754: the /tmp free-space rule in one place. A runner whose /tmp holds less than
 // 1 GiB or less than 5% of its size is too full for a new turn: apt, mktemp, and the
 // run scripts all write /tmp, and a disk-full failure names none of this.
-export const TMP_MIN_FREE_BYTES = 1024 ** 3;
-export const TMP_MIN_FREE_RATIO = 0.05;
+const TMP_MIN_FREE_BYTES = 1024 ** 3;
+const TMP_MIN_FREE_RATIO = 0.05;
 
 /** True when /tmp is below the free-space limit: under the byte floor OR under the ratio. */
 export function tmpFull(freeBytes: number, totalBytes: number): boolean {
@@ -2589,9 +2589,6 @@ export async function applyInboxSweepRows(o: {
 /** The serve options createApp hands to Bun.serve; the shape tests spread into their own servers. */
 export type App = Awaited<ReturnType<typeof createApp>>;
 export type AppServeOptions = App["serveOptions"];
-
-/** The app object createApp returns; the name tests and callers import for its contract. */
-export type BoardApp = ReturnType<typeof createApp>;
 
 /** OTTR-488: card-view steps — the stored value, except legacy 'unknown' rows resolve against the stored report at read time (no row rewrite). 'unknown' in a view means quiet. */
 function viewSteps(

@@ -10,7 +10,7 @@
 const READ_ONLY_SCOPE = /^(read:|user(:|$)|gist|notifications)/;
 
 /** What the board does with the token: serve it to turns, warn and wait, or hold it back. */
-export type TurnTokenVerdict = "ok" | "write" | "error";
+type TurnTokenVerdict = "ok" | "write" | "error";
 
 /** One check result: the verdict and its short human-readable reason. */
 export interface TurnTokenCheck {

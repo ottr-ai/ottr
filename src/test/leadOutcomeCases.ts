@@ -7,7 +7,7 @@
  * the lead — so the expected decision is `own`, the newest own run's first
  * result, and `waits` is whether that outcome keeps the lead waiting. */
 
-export type OutcomeRun = {
+type OutcomeRun = {
 	/** The run card's created_at; later entries in a case's list are newer. */
 	createdAt: number;
 	/** true when the run belongs to the foreign review F, not the lead's R. */
