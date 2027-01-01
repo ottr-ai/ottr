@@ -1070,8 +1070,8 @@ async function gateSlotAcquire(
 		if (!out.ok) return out.text;
 		if (out.body.status === "granted")
 			return `gate slot granted (class ${gateClass})`;
-		// OTTR-1671: the board refused the slot for an outdated merge head and
-		// undid the grant; the queue row kept its place. The turn is running:
+		// OTTR-1671: the board checks the merge head before it grants and
+		// undoes nothing; the queue row kept its place. The turn is running:
 		// it rebases at once and calls acquire again. No park, no second turn,
 		// no budget, no board-queue stamp.
 		if (out.body.status === "stale") {

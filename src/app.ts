@@ -16801,12 +16801,33 @@ export async function createApp(deps: AppDeps) {
 				// The turn rebases next, so it needs the fetched tip's LFS
 				// objects (the merge start's load, OTTR-1684). loadMergeLfs never
 				// throws: a failure logs its own line and the answer stays stale.
-				const tip = await git(
+				// A failed tip lookup logs its own line and still answers stale:
+				// the LFS load with a null tip loads nothing, and the rebase
+				// decides about the files with its own error.
+				const tipRead = await git(
 					["rev-parse", "--verify", `refs/remotes/origin/${target}^{commit}`],
 					e.path,
-				)
-					.then((r) => (r.code === 0 ? r.stdout.trim() : null))
-					.catch(() => null);
+				).catch((err: unknown) => err);
+				let tip: string | null = null;
+				let tipWhy: string | null = null;
+				if (
+					typeof tipRead === "object" &&
+					tipRead !== null &&
+					"code" in tipRead
+				) {
+					const r = tipRead as { code: number; stdout: string };
+					if (r.code === 0 && r.stdout.trim() !== "") {
+						tip = r.stdout.trim();
+					} else {
+						tipWhy = `git rev-parse exited ${r.code}`;
+					}
+				} else {
+					tipWhy = errmsg(tipRead);
+				}
+				if (tipWhy !== null)
+					gateSlotOps.log?.(
+						`gate-slot ${where}: ! LFS files of the new main were not loaded: ${tipWhy}`,
+					);
 				await loadMergeLfs({
 					mainPath: e.path,
 					originUrl: settings.originUrl,
@@ -16869,7 +16890,16 @@ export async function createApp(deps: AppDeps) {
 		// replacement's queue reservation (the stale-run-queue-overwrite
 		// blocker) nor hold the slot beside it. VM first-use grants bound in
 		// gateSlotGrantOf match by construction.
-		const openTurn = await gateSlotOpenTurnOf(e, grant.taskId);
+		// One read of the card's turns: the same answer proves the turn is live
+		// (the 409 below) and names its kind for the merge head check, so no
+		// second read can fail between liveness and the acquire.
+		let openTurn = 0;
+		let turnKind: string | undefined;
+		for (const t of await e.store.listTurns(grant.taskId))
+			if (t.endedAt === null) {
+				openTurn = t.id;
+				turnKind = t.kind;
+			}
 		if (grant.turn !== openTurn)
 			return json({ error: "this run is no longer the card's live turn" }, 409);
 		// OTTR-1671 (check-first order): the check runs before any store write,
@@ -16881,9 +16911,6 @@ export async function createApp(deps: AppDeps) {
 		// lose a race; then the turn gets the slot without a check, or one
 		// fetch was for nothing — both are accepted. A faulting pre-read logs
 		// one line and grants as today.
-		const turnKind = (await e.store.listTurns(grant.taskId)).find(
-			(t) => t.id === grant.turn,
-		)?.kind;
 		if (turnKind === "merge") {
 			const pre = await gateSlotOps.global
 				.gateSlotFullState()
