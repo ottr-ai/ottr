@@ -7700,35 +7700,41 @@ describe("server ref writes (OTTR-1553)", () => {
 			}
 		}, 60_000);
 
-		test("a planted tracking alias cannot redirect the remote delete (OTTR-1573 send-back)", async () => {
-			const f = fixture();
-			try {
-				run(f.main, "branch", "card");
-				run(f.main, "push", "-q", "origin", "card");
-				const local = sha(f.main, "refs/heads/card");
-				const localMain = sha(f.main, "refs/heads/main");
-				plantOriginAlias(f.main);
-				// git 2.51+ deletes the remote-tracking ref on a by-URL delete whose URL
-				// matches the configured origin; through the alias it removed
-				// refs/heads/card (the red runs). The delete push runs in a throwaway
-				// gitdir, so the alias cannot redirect it: the remote branch goes, main
-				// and the local branch never move. OTTR-1568: the tracking cleanup's
-				// refusal is the returned text — the callers log it, and the card-end
-				// fact (the remote branch is gone, main holds) already landed below.
-				const err = await deleteRemoteBranch(f.main, "card", f.bare);
-				expect(err).toBe(
-					`deleting refs/remotes/origin/card: refusing a planted entry (ENOTDIR) at "origin"`,
-				);
-				// The card-end fact landed: origin's branch is gone, the local branch
-				// and main are intact (a redirected cleanup would have deleted
-				// refs/heads/card through the alias — the red run's shape).
-				expect(run(f.main, "ls-remote", f.bare, "refs/heads/card")).toBe("");
-				expect(sha(f.main, "refs/heads/card")).toBe(local);
-				expect(sha(f.main, "refs/heads/main")).toBe(localMain);
-			} finally {
-				rmSync(f.dir, { recursive: true, force: true });
-			}
-		}, 60_000);
+		rootTest(
+			"a planted tracking alias cannot redirect the remote delete (OTTR-1573 send-back)",
+			async () => {
+				const f = fixture();
+				try {
+					run(f.main, "branch", "card");
+					run(f.main, "push", "-q", "origin", "card");
+					const local = sha(f.main, "refs/heads/card");
+					const localMain = sha(f.main, "refs/heads/main");
+					plantOriginAlias(f.main);
+					// git 2.51+ deletes the remote-tracking ref on a by-URL delete whose URL
+					// matches the configured origin; through the alias it removed
+					// refs/heads/card (the red runs). The delete push runs in a throwaway
+					// gitdir, so the alias cannot redirect it: the remote branch goes, main
+					// and the local branch never move. OTTR-1568: the hardened cleanup runs
+					// only on the root host (uid 0 — only there a turn cannot share the
+					// server's uid), and its refusal is the returned text; where the server
+					// is not root the delete keeps git's own path, and this plant is
+					// synthetic (no turn uid exists to plant one).
+					const err = await deleteRemoteBranch(f.main, "card", f.bare);
+					expect(err).toBe(
+						`deleting refs/remotes/origin/card: refusing a planted entry (ENOTDIR) at "origin"`,
+					);
+					// The card-end fact landed: origin's branch is gone, the local branch
+					// and main are intact (a redirected cleanup would have deleted
+					// refs/heads/card through the alias — the red run's shape).
+					expect(run(f.main, "ls-remote", f.bare, "refs/heads/card")).toBe("");
+					expect(sha(f.main, "refs/heads/card")).toBe(local);
+					expect(sha(f.main, "refs/heads/main")).toBe(localMain);
+				} finally {
+					rmSync(f.dir, { recursive: true, force: true });
+				}
+			},
+			60_000,
+		);
 
 		// OTTR-1573 send-back #9: git's loose-symref grammar is "ref:" plus any run of
 		// whitespace and the referent — no newline, no space required. The pre-send-back
@@ -8796,13 +8802,13 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 				// kills: src/worktree.ts:3251-3259 [ConditionalExpression/StringLiteral] the
 				// lock refusal names the ref and the leaf, never rethrows EEXIST, and comes
 				// only after the bounded retry window
-				const t0 = Date.now();
+				const t0 = performance.now();
 				expect(writeServerRef(f.main, "refs/remotes/origin/main", tip)).toBe(
 					`cannot lock ref 'refs/remotes/origin/main': "main.lock" exists`,
 				);
 				// OTTR-1568: the refusal comes only after git's own lock retry window —
 				// a live concurrent holder gets those 100 ms before the write fails.
-				expect(Date.now() - t0).toBeGreaterThanOrEqual(80);
+				expect(performance.now() - t0).toBeGreaterThanOrEqual(80);
 				// The refusal is the error: the pre-existing lock is not the write's to remove.
 				expect(
 					existsSync(join(gitdir(f.main), "refs/remotes/origin/main.lock")),
@@ -8960,123 +8966,37 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 				rmSync(f.dir, { recursive: true, force: true });
 			}
 		}, 60_000);
-		// OTTR-1568: gc's pack-refs --all --prune packs the tracking refs and prunes
-		// the loose leaves, so a guarded dev host can hold a tracking ref that lives
-		// only in packed-refs. A delete that unlinked only the loose leaf returned
-		// null and left the ref resolvable behind the stale packed value; that stale
-		// origin/<card> fed pushBranch's lease and a re-push failed with "stale info".
-		test("deleteServerRef ends a ref that pack-refs moved into packed-refs", () => {
+		// OTTR-1568 (operator note): the lock retry must be able to succeed — a lock
+		// that only ever refuses passes a mutant that drops the retry. A child
+		// process releases the lock ~30 ms in: a timer in this process could not
+		// fire while the synchronous retry loop blocks, a separate process can.
+		test("writeServerRef succeeds when the leaf lock releases inside the window", async () => {
 			const f = fixture();
 			try {
-				run(f.main, "pack-refs", "--all", "--prune");
+				const lockPath = join(gitdir(f.main), "refs/remotes/origin/main.lock");
+				writeFileSync(lockPath, "");
+				const child = Bun.spawn([
+					"sh",
+					"-c",
+					'sleep 0.03; rm "$1"',
+					"sh",
+					lockPath,
+				]);
+				const tip = sha(f.main, "refs/heads/main");
+				// kills: src/worktree.ts:3186-3204 [CallExpression/WhileStatement] the
+				// retry loop re-opens the lock create; a mutant that refuses on the
+				// first EEXIST fails here
 				expect(
-					existsSync(join(gitdir(f.main), "refs/remotes/origin/main")),
-				).toBe(false);
-				expect(sha(f.main, "refs/remotes/origin/main")).toBeString();
-				// kills: src/worktree.ts:3310 [CallExpression] the packed-refs half must
-				// run after the loose unlink; the mutant deletes loose only and the ref
-				// still resolves below
-				expect(deleteServerRef(f.main, "refs/remotes/origin/main")).toBeNull();
-				expect(() =>
-					run(
-						f.main,
-						"rev-parse",
-						"--verify",
-						"--quiet",
-						"refs/remotes/origin/main",
+					writeServerRef(f.main, "refs/remotes/origin/main", tip),
+				).toBeNull();
+				expect(
+					readFileSync(
+						join(gitdir(f.main), "refs/remotes/origin/main"),
+						"utf8",
 					),
-				).toThrow();
-				expect(
-					readFileSync(join(gitdir(f.main), "packed-refs"), "utf8"),
-				).not.toContain("refs/remotes/origin/main");
+				).toBe(`${tip}\n`);
+				expect(await child.exited).toBe(0);
 				expect(fdsUnder(f.dir)).toEqual([]);
-			} finally {
-				rmSync(f.dir, { recursive: true, force: true });
-			}
-		}, 60_000);
-
-		test("deleteServerRef drops only the packed entry, byte for byte, peel line intact", () => {
-			const f = fixture();
-			try {
-				// An annotated tag gives packed-refs a ^peeled line after its entry.
-				// The identity rides on the command: a GitHub runner's HOME holds none.
-				run(f.main, ...id, "tag", "-a", "t1", "-m", "t");
-				run(f.main, "pack-refs", "--all", "--prune");
-				// Re-create the loose tracking leaf alongside the packed entry: git's
-				// own delete removes both shapes, so must the hardened one. --prune
-				// also removes the now-empty origin dir, so it comes back first.
-				const tip = sha(f.main, "refs/remotes/origin/main");
-				mkdirSync(join(gitdir(f.main), "refs/remotes/origin"), {
-					recursive: true,
-				});
-				writeFileSync(
-					join(gitdir(f.main), "refs/remotes/origin/main"),
-					`${tip}\n`,
-				);
-				const before = readFileSync(
-					join(gitdir(f.main), "packed-refs"),
-					"utf8",
-				);
-				expect(deleteServerRef(f.main, "refs/remotes/origin/main")).toBeNull();
-				const after = readFileSync(join(gitdir(f.main), "packed-refs"), "utf8");
-				// Only the origin/main entry went: every other line, header included,
-				// survives byte for byte.
-				const expectAfter = before
-					.split("\n")
-					.filter((l) => !l.endsWith(" refs/remotes/origin/main"))
-					.join("\n");
-				expect(after).toBe(expectAfter);
-				// The tag entry and its ^peeled line stay.
-				expect(after).toContain(" refs/tags/t1\n^");
-				// The loose leaf went too.
-				expect(
-					existsSync(join(gitdir(f.main), "refs/remotes/origin/main")),
-				).toBe(false);
-			} finally {
-				rmSync(f.dir, { recursive: true, force: true });
-			}
-		}, 60_000);
-
-		test("deleteServerRef drops a packed annotated tag's ^peeled line with its entry", () => {
-			const f = fixture();
-			try {
-				// The identity rides on the command: a GitHub runner's HOME holds none.
-				run(f.main, ...id, "tag", "-a", "t1", "-m", "t");
-				run(f.main, "pack-refs", "--all", "--prune");
-				const before = readFileSync(
-					join(gitdir(f.main), "packed-refs"),
-					"utf8",
-				);
-				expect(before).toContain(" refs/tags/t1");
-				expect(before).toMatch(/^\^/m);
-				// kills: src/worktree.ts:3378-3382 [ConditionalExpression/StringLiteral] the
-				// ^peeled line belongs to the entry above it and goes with it; the mutant
-				// that keeps peel lines leaves a dangling ^ line behind the deleted entry
-				expect(deleteServerRef(f.main, "refs/tags/t1")).toBeNull();
-				const after = readFileSync(join(gitdir(f.main), "packed-refs"), "utf8");
-				expect(after).not.toContain("refs/tags/t1");
-				expect(after).not.toMatch(/^\^/m);
-			} finally {
-				rmSync(f.dir, { recursive: true, force: true });
-			}
-		}, 60_000);
-
-		test("deleteServerRef refuses while packed-refs.lock is held, after the lock window", () => {
-			const f = fixture();
-			try {
-				run(f.main, "pack-refs", "--all", "--prune");
-				writeFileSync(join(gitdir(f.main), "packed-refs.lock"), "");
-				const t0 = Date.now();
-				expect(deleteServerRef(f.main, "refs/remotes/origin/main")).toBe(
-					`deleting refs/remotes/origin/main: cannot lock packed-refs: "packed-refs.lock" exists`,
-				);
-				// kills: src/worktree.ts:3398-3399 [ConditionalExpression/StringLiteral] the
-				// held packed-refs.lock refuses the delete after the window and keeps the
-				// lock; the mutant that rethrows leaks into the outer catch instead
-				expect(Date.now() - t0).toBeGreaterThanOrEqual(80);
-				expect(existsSync(join(gitdir(f.main), "packed-refs.lock"))).toBe(true);
-				// The packed entry stands: the delete did not half-land silently.
-				expect(sha(f.main, "refs/remotes/origin/main")).toBeString();
 			} finally {
 				rmSync(f.dir, { recursive: true, force: true });
 			}
@@ -10616,30 +10536,102 @@ describe("deleteRemoteBranch (OTTR-800)", () => {
 			rmSync(f.dir, { recursive: true, force: true });
 		}
 	});
-	// OTTR-1568: gc can pack the tracking refs (pack-refs --all --prune); a delete
-	// that unlinked only the loose leaf left a stale origin/<card> behind it.
-	test("the tracking delete also ends a ref gc packed into packed-refs", async () => {
+	// OTTR-1568 (operator decision): where the server is not root the turn shares
+	// its uid, so the hardened walk protects nothing and git's own delete runs —
+	// it removes the loose and the packed shape under git's locks. gc's
+	// pack-refs --all --prune is the shape such a host can hold.
+	test.skipIf(isRoot)(
+		"the tracking delete ends a ref gc packed into packed-refs (git's own delete)",
+		async () => {
+			const f = fixture();
+			try {
+				pushCardBranch(f);
+				run(f.main, "fetch", "-q", "origin");
+				run(f.main, "pack-refs", "--all", "--prune");
+				expect(
+					existsSync(join(f.main, ".git", "refs/remotes/origin/ott/card")),
+				).toBe(false);
+				expect(await deleteRemoteBranch(f.main, "ott/card", f.bare)).toBeNull();
+				// Neither shape of the tracking ref survives: the packed entry is gone.
+				expect(() =>
+					run(f.main, "rev-parse", "refs/remotes/origin/ott/card"),
+				).toThrow();
+				expect(
+					readFileSync(join(f.main, ".git", "packed-refs"), "utf8"),
+				).not.toContain("refs/remotes/origin/ott/card");
+				expect(run(f.main, "ls-remote", f.bare, "refs/heads/ott/card")).toBe(
+					"",
+				);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		},
+		60_000,
+	);
+
+	// OTTR-1568 (operator note): the delete's lock wait must be able to succeed —
+	// a lock that only ever refuses passes a mutant that drops the wait. A child
+	// process releases git's leaf lock ~30 ms in; git's own core.filesRefLockTimeout
+	// retry then lands the delete (the root host's hardened delete takes no lock).
+	test("the tracking delete succeeds when the ref lock releases inside the window", async () => {
 		const f = fixture();
 		try {
 			pushCardBranch(f);
 			run(f.main, "fetch", "-q", "origin");
-			run(f.main, "pack-refs", "--all", "--prune");
-			expect(
-				existsSync(join(f.main, ".git", "refs/remotes/origin/ott/card")),
-			).toBe(false);
+			const lockPath = join(
+				f.main,
+				".git",
+				"refs/remotes/origin/ott/card.lock",
+			);
+			writeFileSync(lockPath, "");
+			const child = Bun.spawn([
+				"sh",
+				"-c",
+				'sleep 0.03; rm "$1"',
+				"sh",
+				lockPath,
+			]);
 			expect(await deleteRemoteBranch(f.main, "ott/card", f.bare)).toBeNull();
-			// Neither shape of the tracking ref survives: the packed entry is gone.
+			// The delete landed: the tracking ref is gone.
 			expect(() =>
 				run(f.main, "rev-parse", "refs/remotes/origin/ott/card"),
 			).toThrow();
-			expect(
-				readFileSync(join(f.main, ".git", "packed-refs"), "utf8"),
-			).not.toContain("refs/remotes/origin/ott/card");
-			expect(run(f.main, "ls-remote", f.bare, "refs/heads/ott/card")).toBe("");
+			expect(await child.exited).toBe(0);
 		} finally {
 			rmSync(f.dir, { recursive: true, force: true });
 		}
 	}, 60_000);
+
+	// OTTR-1568 (operator decision): the root host's protected layout holds no
+	// packed-refs file, and the supervisor's repair owns one that returns. The
+	// tracking delete only looks: a packed-refs file refuses the delete by name,
+	// and nothing is deleted. Requires uid 0: where the server is not root the
+	// delete takes git's own path (the test above).
+	rootTest(
+		"the root host's tracking delete refuses a returned packed-refs file by name",
+		async () => {
+			const f = fixture();
+			try {
+				pushCardBranch(f);
+				run(f.main, "fetch", "-q", "origin");
+				run(f.main, "pack-refs", "--all", "--prune");
+				const cardSha = run(
+					f.main,
+					"rev-parse",
+					"refs/remotes/origin/ott/card",
+				);
+				const err = await deleteRemoteBranch(f.main, "ott/card", f.bare);
+				expect(err).toContain("packed-refs");
+				// The refusal deleted nothing: the tracking ref still resolves.
+				expect(run(f.main, "rev-parse", "refs/remotes/origin/ott/card")).toBe(
+					cardSha,
+				);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		},
+		60_000,
+	);
 
 	test("a second delete of the same branch reports success", async () => {
 		const f = fixture();

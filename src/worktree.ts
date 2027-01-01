@@ -3199,7 +3199,9 @@ function sleepMs(ms: number): void {
  * or null when the window passed with the lock still held (the caller refuses with
  * git's wording). Any other open error rethrows into the caller's outer catch. */
 function acquireRefLock(lockPath: string): number | null {
-	const deadline = Date.now() + REF_LOCK_WINDOW_MS;
+	// The monotonic clock (performance.now()): a wall-clock step back while a lock
+	// stays held must not stretch the retry window past git's 100 ms.
+	const deadline = performance.now() + REF_LOCK_WINDOW_MS;
 	let step = 0;
 	for (;;) {
 		try {
@@ -3213,7 +3215,7 @@ function acquireRefLock(lockPath: string): number | null {
 			);
 		} catch (err) {
 			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-			const remaining = deadline - Date.now();
+			const remaining = deadline - performance.now();
 			if (remaining <= 0) return null;
 			sleepMs(Math.min(REF_LOCK_BACKOFF_MS[step] ?? 64, remaining));
 			if (step < REF_LOCK_BACKOFF_MS.length - 1) step++;
@@ -3315,39 +3317,46 @@ export function writeServerRef(
  * Deletes one server ref below the main checkout's gitdir without traversing a
  * planted component (see writeServerRef): the chain walk pins every intermediate
  * directory O_NOFOLLOW|O_DIRECTORY, then the leaf is unlinked through the pinned
- * parent — rename-class semantics, never a follow. A missing chain or leaf is no
- * error: the ref may still resolve from packed-refs, and the delete must end it
- * there too. A directory at the leaf (EISDIR, EPERM) fails closed. OTTR-1568: the
- * delete then drops the ref's entry from the gitdir's packed-refs file
- * (removePackedRefEntry) — git packs loose refs (gc's pack-refs --all --prune), and
- * a delete that unlinks only the loose leaf left the ref resolvable behind a stale
- * value (the old `update-ref --no-deref -d` removed both). Returns null on success,
- * else a one-line error text naming the ref.
+ * parent — rename-class semantics, never a follow. A missing chain or leaf is
+ * success (the ref is already gone); a directory at the leaf (EISDIR, EPERM) fails
+ * closed. OTTR-1568 (operator decision): on the root host the protected layout
+ * holds no packed-refs file, and the supervisor's repair owns one that returns, so
+ * the delete only looks — a packed-refs file there refuses the whole delete and
+ * names the file, and no older packed value can come back behind the loose unlink.
+ * A hand rewrite raced a concurrent pack (the board's second-model check), so none
+ * exists; where the server is not root the caller keeps git's own delete
+ * (deleteRemoteBranch), which removes both shapes under git's locks. Returns null
+ * on success, else a one-line error text naming the ref.
  */
 export function deleteServerRef(mainPath: string, ref: string): string | null {
 	const parts = refComponents(ref);
 	if (parts === null) return `deleting ${ref}: not a full ref name`;
-	const loose = unlinkLooseServerRef(mainPath, ref, parts);
-	if (loose !== null) return loose;
-	return removePackedRefEntry(mainPath, ref);
-}
-
-/** deleteServerRef's loose half: the pinned chain walk and the leaf unlink. A
- * missing chain or leaf is null (the packed-refs half decides whether the ref is
- * fully gone); a planted chain component or a directory at the leaf refuses. */
-function unlinkLooseServerRef(
-	mainPath: string,
-	ref: string,
-	parts: string[],
-): string | null {
 	const fdStack: number[] = [];
 	try {
+		if (isolationEnabled()) {
+			// The root host's look, before any unlink: the refusal deletes nothing.
+			const probeFd = pinGitDir(mainPath);
+			fdStack.push(probeFd);
+			let packed: number;
+			try {
+				packed = openSync(
+					`/proc/self/fd/${probeFd}/packed-refs`,
+					constants.O_RDONLY | constants.O_NOFOLLOW,
+				);
+			} catch (err) {
+				if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+				packed = -1;
+			}
+			if (packed !== -1) {
+				closeSync(packed);
+				return `deleting ${ref}: "packed-refs" exists (the protected layout holds none; the supervisor's repair owns one that returns)`;
+			}
+		}
 		fdStack.push(pinGitDir(mainPath));
 		let parentFd = fdStack[0]!;
 		for (const name of parts.slice(0, -1)) {
 			const pinned = pinServerChild(parentFd, name);
-			// No loose leaf can live below a missing dir; the packed-refs half still runs.
-			if ("absent" in pinned) return null;
+			if ("absent" in pinned) return null; // the ref cannot exist below a missing dir
 			if ("refused" in pinned)
 				return `deleting ${ref}: refusing a planted entry (${pinned.refused}) at "${name}"`;
 			fdStack.push(pinned.fd);
@@ -3367,88 +3376,6 @@ function unlinkLooseServerRef(
 		return `deleting ${ref} failed: ${errmsg(err)}`;
 	} finally {
 		for (const fd of fdStack) closeSync(fd);
-	}
-}
-
-/**
- * Drops `ref`'s entry from the gitdir's packed-refs file (OTTR-1568). git packs
- * loose refs into it (gc's pack-refs --all --prune), so a guarded host can hold a
- * packed-refs entry for a ref whose loose leaf is gone, and a delete that ends at
- * the loose unlink left the ref resolvable behind the stale packed value. The file
- * lives in the closed `.git`, so no turn can plant it; it is read and rewritten
- * through the pinned gitdir with git's own protocol: `packed-refs.lock`
- * (O_CREAT|O_EXCL|O_NOFOLLOW, the shared lock window) written and renamed onto
- * `packed-refs`. Entries are removed exactly — the `<sha> SP <ref>` line naming the
- * ref, plus the `^<peeled>` line that follows an annotated tag's entry — and every
- * other byte stays. No file, or no entry naming the ref: null, the file untouched.
- * Returns null on success, else a one-line error text naming the ref.
- */
-function removePackedRefEntry(mainPath: string, ref: string): string | null {
-	const gitdirFd = pinGitDir(mainPath);
-	try {
-		let text: string;
-		try {
-			const fd = openSync(
-				`/proc/self/fd/${gitdirFd}/packed-refs`,
-				constants.O_RDONLY | constants.O_NOFOLLOW,
-			);
-			try {
-				text = readFileSync(fd, "utf8");
-			} finally {
-				closeSync(fd);
-			}
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
-			throw err;
-		}
-		const lines = text.split("\n");
-		const kept: string[] = [];
-		let dropped = false;
-		let dropPeeled = false;
-		for (const line of lines) {
-			// A `^<peeled>` line belongs to the entry directly above it: it goes
-			// with the entry it peels, never alone.
-			if (dropPeeled && line.startsWith("^")) {
-				dropped = true;
-				continue;
-			}
-			dropPeeled = false;
-			const m = /^([0-9a-f]{40}|[0-9a-f]{64}) (.+)$/.exec(line);
-			if (m !== null && m[2] === ref) {
-				dropped = true;
-				dropPeeled = true;
-				continue;
-			}
-			kept.push(line);
-		}
-		if (!dropped) return null;
-		const lockPath = `/proc/self/fd/${gitdirFd}/packed-refs.lock`;
-		const lockFd = acquireRefLock(lockPath);
-		if (lockFd === null)
-			return `deleting ${ref}: cannot lock packed-refs: "packed-refs.lock" exists`;
-		try {
-			try {
-				writeSync(lockFd, kept.join("\n"));
-			} finally {
-				closeSync(lockFd);
-			}
-			renameSync(lockPath, `/proc/self/fd/${gitdirFd}/packed-refs`);
-		} catch (err) {
-			// Release the lock the create acquired on every failure exit (write,
-			// close, rename), the writeServerRef contract: a leftover packed-refs.lock
-			// blocks git's own packing and every gix ref transaction.
-			try {
-				unlinkSync(lockPath);
-			} catch {
-				// the lock is already gone
-			}
-			return `deleting ${ref} failed: ${errmsg(err)}`;
-		}
-		return null;
-	} catch (err) {
-		return `deleting ${ref} failed: ${errmsg(err)}`;
-	} finally {
-		closeSync(gitdirFd);
 	}
 }
 
@@ -5208,8 +5135,10 @@ export async function pushBranch(
  * and names exactly `refs/heads/<branch>`. `keep` lists branch names the card does not own
  * (the target branch, an OTTR-760 source PR head); a branch on that list is refused
  * without touching git. A missing remote ref (GitHub's auto-delete ran first, a second
- * delete) is success, and on success the stale remote-tracking ref goes too (best effort,
- * like pushBranch's write). Returns the redacted error text, else null; callers log it
+ * delete) is success, and on success the stale remote-tracking ref goes too: the root
+ * host through deleteServerRef, otherwise git's own --no-deref -d (OTTR-1568: both
+ * report their failure as the returned text, never a dropped one). Returns the
+ * redacted error text, else null; callers log it
  * and never treat a failed delete as a card-end failure.
  */
 export async function deleteRemoteBranch(
@@ -5237,20 +5166,25 @@ export async function deleteRemoteBranch(
 		`refs/heads/${branch}`,
 	]);
 	if (r.code === 0) {
-		// OTTR-1553: on a guarded host the hardened delete replaces update-ref
-		// --no-deref -d, which a planted refs/remotes/origin alias redirected into
-		// refs/heads/<branch> (it deleted a branch head). Unguarded hosts (no
-		// /proc/self/fd) keep the pre-OTTR-1553 best-effort delete. Either way the
-		// remote delete above is the card-end fact, and callers log the returned text
-		// without failing the card. OTTR-1568: the hardened delete's refusal text is
-		// the return value (the spec's "the tracking write reports its failure") —
-		// dropping it made a refused delete invisible.
-		if (refGuarded)
+		// OTTR-1553: on the guarded root host the hardened delete replaces
+		// update-ref --no-deref -d, which a planted refs/remotes/origin alias
+		// redirected into refs/heads/<branch> (it deleted a branch head). OTTR-1568
+		// (operator decision): a host where the server is not root shares its uid
+		// with the turn, so the hardened walk protects nothing there — git's own
+		// delete runs instead, removes the loose and the packed shape under git's
+		// locks, and its error text is the return value, never a dropped failure.
+		// Either way the remote delete above is the card-end fact, and callers log
+		// the returned text without failing the card.
+		if (refGuarded && isolationEnabled())
 			return deleteServerRef(mainPath, `refs/remotes/origin/${branch}`);
-		await git(
+		const stale = await git(
 			["update-ref", "--no-deref", "-d", `refs/remotes/origin/${branch}`],
 			mainPath,
 		);
+		if (stale.code !== 0)
+			return `tracking delete failed: ${
+				stale.stderr.trim() || `git update-ref exited ${stale.code}`
+			}`;
 		return null;
 	}
 	const out = `${r.stdout}${r.stderr}`;

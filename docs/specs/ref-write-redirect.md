@@ -102,13 +102,12 @@ The mechanisms:
    the ref (fail closed). The write creates `<leaf>.lock` with
    `O_CREAT|O_EXCL|O_NOFOLLOW`, writes one `<sha>\n` line, and renames it onto the
    leaf, which atomically replaces whatever shape sits there. A delete unlinks the
-   leaf and drops the ref's entry from the gitdir's `packed-refs` file (git packs
-   loose refs; gc runs `pack-refs --all --prune`). The packed rewrite reads the
-   file through the pinned gitdir and follows git's own `packed-refs.lock` lock
-   protocol; it removes only the ref's entry line and the `^<peeled>` line above
-   it. The file lives in the closed `.git`, so no turn can plant it (OTTR-1568: a
-   delete that unlinked only the loose leaf left the ref resolvable behind a stale
-   packed value). A lock at the leaf is retried through git's own default lock
+   leaf. On the root host the delete refuses when the gitdir holds a `packed-refs`
+   file: the protected layout has none, the supervisor's repair owns one that
+   returns, and the refusal names the file (OTTR-1568). Where the server is not
+   root the turn shares its uid and the hardened walk protects nothing, so
+   `deleteRemoteBranch` keeps git's own `update-ref --no-deref -d`, which removes
+   the loose and the packed shape behind git's own locks. A lock at the leaf is retried through git's own default lock
    window (`core.filesRefLockTimeout`, 100 ms), then refuses with git's own wording
    (`cannot lock ref …`), the same refusal git's own update produced. A live holder
    (a turn's concurrent fetch) releases inside the window; a leftover lock gets the
@@ -217,11 +216,12 @@ defense in depth; accept the residual race; no code change on this card.** Reaso
 - `recordLandedPush` returns the bookkeeping write's error text to its callers; they
   append it to the push output, so a landed push is never misreported as failed
   (today's `update-ref` failure vanished silently).
-- `deleteRemoteBranch`'s tracking delete stays best-effort, like today: the remote
-  branch delete is the card-end fact, and callers log the returned error text without
-  treating it as a card-end failure. On a guarded host the tracking delete's refusal
-  text (a planted chain, a lock held past the window) is that returned text
-  (OTTR-1568; the code no longer drops it and returns null).
+- `deleteRemoteBranch`'s tracking delete reports its failure (OTTR-1568): the root
+  host returns `deleteServerRef`'s refusal text (a planted chain, a returned
+  `packed-refs` file, a lock held past the window), and a host where the server is
+  not root returns git's own `update-ref --no-deref -d` error text. The remote
+  branch delete is still the card-end fact, and callers log the text without
+  treating it as a card-end failure.
 - Non-root hosts (development): `restoreLayoutOwners` and the layout are no-ops; the
   writers still refuse symlink components (the refusal is uid-independent).
 - FETCH_HEAD: the board's fetches still write `.git/FETCH_HEAD` (the `.git` dir is
@@ -265,12 +265,12 @@ defense in depth; accept the residual race; no code change on this card.** Reaso
    exits 0.
 7. docs/specs/main-checkout-guard.md names the new invariant instead of the narrower
    OTTR-1545 sentence.
-8. (OTTR-1568) In src/worktree.test.ts: `deleteRemoteBranch` on a planted tracking
-   alias returns the refusal text (the callers log it; the remote delete is still the
-   card-end fact), and `deleteServerRef` after `pack-refs --all --prune` leaves
-   `git rev-parse --verify refs/remotes/origin/main` failing. A held leaf lock or
-   packed-refs lock refuses only after git's default lock window
-   (`core.filesRefLockTimeout`, 100 ms).
+8. (OTTR-1568, operator decision) In src/worktree.test.ts: `deleteRemoteBranch`
+   after `pack-refs --all --prune` ends the tracking ref where the server is not
+   root (git's own delete; `git rev-parse --verify` fails) and refuses naming
+   `packed-refs` on the root host (requires uid 0). A child process holds the ref
+   lock and releases it after about 30 ms: the hardened write and the tracking
+   delete both succeed. The retry window measures with performance.now().
 
 ## Non-goals
 
@@ -291,9 +291,9 @@ defense in depth; accept the residual race; no code change on this card.** Reaso
 - The hardened writer re-implements one loose-ref write (`<sha>\n`). The board writes
   only card and tracking refs this way today; packed-refs is absent by the protected
   layout, and a returning packed-refs file does not change the loose write (a loose
-  ref wins over a packed one). The delete now ends the packed entry too, so a
-  returning packed-refs file cannot leave a stale tracking ref behind a delete
-  (OTTR-1568).
+  ref wins over a packed one). A delete refuses a returned packed-refs file instead
+  of rewriting it (OTTR-1568; a hand rewrite raced a concurrent pack, the board's
+  second-model check).
 - The quarantine rename moves a hostile directory atomically; its contents stay until
   an operator or a sweep removes them.
 
