@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, mock, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import * as nodeFs from "node:fs";
 import {
 	existsSync,
@@ -965,4 +965,135 @@ describe("ownership handover", () => {
 		expect(after.gid).toBe(before.gid);
 		expect(after.ctimeMs).toBe(before.ctimeMs);
 	});
+});
+/**
+ * The parent-dir swap race's second actor: a real separate process (the
+ * reviewer repro's shape, no mocks) that keeps both managed names swapped to
+ * a symlink pointing outside the home, with dwell periods so the wiring's
+ * check-then-use windows are hit often. It renames a real dir aside, plants
+ * the symlink, holds it, leaves the name absent, and repeats. The dwells are
+ * the integration exception to the no-timers test rule: another process's
+ * syscall timing cannot be driven by fake timers, and the test body itself
+ * awaits real events only (the wiring promise, the child's exit). The
+ * unref'd 60 s self-kill is crash containment, never a run delay.
+ */
+const SWAPPER_SOURCE = `
+const { lstatSync, unlinkSync, renameSync, symlinkSync, rmSync } = require("node:fs");
+const [home, outsideGradle, outsideM2] = process.argv.slice(2);
+const targets = [
+	[home + "/.gradle", outsideGradle],
+	[home + "/.m2", outsideM2],
+];
+const busy = (ms) => { const end = performance.now() + ms; while (performance.now() < end); };
+setTimeout(() => process.exit(0), 60000).unref();
+while (true) {
+	for (const [name, outside] of targets) {
+		try { rmSync(name + ".swp", { recursive: true, force: true }); } catch {}
+		const st = lstatSync(name, { throwIfNoEntry: false });
+		if (st !== undefined && !st.isSymbolicLink()) {
+			try { renameSync(name, name + ".swp"); } catch {}
+		}
+		try { unlinkSync(name); } catch {}
+		try { symlinkSync(outside, name); } catch {}
+	}
+	busy(0.4);
+	for (const [name] of targets) {
+		try { unlinkSync(name); } catch {}
+	}
+	busy(0.4);
+}
+`;
+
+/** Reset one race iteration's home to two real dirs. The swapper races this
+ * reset itself, so the removals tolerate a lost race and re-check, and the
+ * mkdirs tolerate only the swapper's EEXIST (any other error is real). */
+function resetSwapRaceHome(home: string): void {
+	for (const name of [".gradle", ".gradle.swp", ".m2", ".m2.swp"]) {
+		const path = join(home, name);
+		for (let attempt = 0; attempt < 10; attempt++) {
+			try {
+				rmSync(path, { recursive: true, force: true });
+			} catch {
+				// The swapper moved or removed the tree mid-rm; try again.
+				continue;
+			}
+			if (lstatSync(path, { throwIfNoEntry: false }) === undefined) break;
+		}
+	}
+	for (const name of [".gradle", ".m2"]) {
+		try {
+			mkdirSync(join(home, name));
+		} catch (err) {
+			// The swapper planted its symlink first (EEXIST): the wiring
+			// anchors or refuses either way.
+			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+		}
+	}
+}
+
+describe("parent-dir swap race", () => {
+	test(
+		"a concurrent .gradle/.m2 swap during the wiring never escapes the home",
+		async () => {
+			const home = freshDir("swap-race-home");
+			const outsideGradle = freshDir("swap-race-outside-gradle");
+			const outsideM2 = freshDir("swap-race-outside-m2");
+			const gradleBefore = lstatSync(outsideGradle);
+			const m2Before = lstatSync(outsideM2);
+			const runnerPath = join(freshDir("swap-race-runner"), "swapper.cjs");
+			writeFileSync(runnerPath, SWAPPER_SOURCE);
+			const child = spawn(
+				process.execPath,
+				[runnerPath, home, outsideGradle, outsideM2],
+				{ stdio: ["ignore", "ignore", "pipe"] },
+			);
+			let runnerCrash = "";
+			child.stderr?.on("data", (chunk: Buffer) => {
+				runnerCrash += chunk.toString();
+			});
+			const exited = Promise.withResolvers<string | null>();
+			child.once("exit", (_code, signal) => exited.resolve(signal ?? null));
+			let swapperSignal: string | null = null;
+			let wiredRuns = 0;
+			// Every wiring error is collected and asserted below: a lost race
+			// mid-loop must surface, never vanish.
+			const raceErrors: string[] = [];
+			try {
+				for (let i = 0; i < 1000; i++) {
+					resetSwapRaceHome(home);
+					try {
+						const { wired } = await applyMirrorWiring({
+							home,
+							env: {},
+							hostsPath: false,
+							probe: async () => "127.0.0.1",
+							probeTimeoutMs: 100,
+						});
+						if (wired.length > 0) wiredRuns += 1;
+					} catch (err) {
+						raceErrors.push(String(err));
+					}
+				}
+			} finally {
+				child.kill("SIGKILL");
+				swapperSignal = await exited.promise;
+			}
+			// The swapper must have run until we killed it: a crashed swapper
+			// would make the empty-outside checks pass vacuously.
+			expect(swapperSignal).toBe("SIGKILL");
+			expect(runnerCrash).toBe("");
+			expect(raceErrors).toEqual([]);
+			// The race must not turn the wiring into a permanent refusal.
+			expect(wiredRuns).toBeGreaterThan(0);
+			expect(readdirSync(outsideGradle)).toEqual([]);
+			expect(readdirSync(outsideM2)).toEqual([]);
+			const gradleAfter = lstatSync(outsideGradle);
+			expect(gradleAfter.uid).toBe(gradleBefore.uid);
+			expect(gradleAfter.gid).toBe(gradleBefore.gid);
+			const m2After = lstatSync(outsideM2);
+			expect(m2After.uid).toBe(m2Before.uid);
+			expect(m2After.gid).toBe(m2Before.gid);
+		},
+		20_000,
+	);
 });

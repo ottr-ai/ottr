@@ -308,10 +308,13 @@ ends are not reachable (no tokens exist on this host).
 Gradle and Maven have no lockfile that records repository URLs, so no URL can
 leak into tracked files on this path.
 
-Every write the wiring makes under a turn home is symlink-refusing
-(`O_NOFOLLOW` on the final component, and every parent component validated as
-a real directory), so a planted link can never point the root daemon's write
-or delete at another path. A foreign file occupying a managed name — including
+Every write the wiring makes under a turn home is symlink-refusing, and its
+walk is fd-anchored: each path component is pinned through the previous
+component's directory fd (`/proc/self/fd/<parent>/<name>`, `O_NOFOLLOW` on
+every open), so the wiring reads each name exactly once and a link swapped in
+mid-wiring cannot point the root daemon's write or delete at another path
+(OTTR-1640; a planted link still refuses the wiring). A foreign file
+occupying a managed name — including
 our filename without our marker — is never rewritten or deleted. The
 ownership handover to the turn uid runs on the held file descriptor
 (`fchown`), never on the path, so a link swapped in after the write cannot

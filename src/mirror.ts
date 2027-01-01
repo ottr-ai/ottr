@@ -3,6 +3,7 @@ import {
 	closeSync,
 	existsSync,
 	fchownSync,
+	chownSync,
 	constants as fsConstants,
 	fstatSync,
 	lstatSync,
@@ -291,54 +292,86 @@ function readBytesOrNull(path: string): Buffer | null {
 	}
 }
 
+/** bun-types (and Bun's runtime constants) omit Linux's O_PATH; the value is
+ * a stable Linux ABI constant (asm-generic/fcntl.h: O_PATH 010000000). The
+ * wiring pins intermediate dirs with it: an O_PATH open needs only search
+ * (x) permission, so a walk into a 0711 scratch root keeps working for a
+ * non-root development daemon, exactly like the lstat walk it replaces. A
+ * kernel without O_PATH fails the opens below and the wiring refuses. */
+const fsConstantsEx = fsConstants as typeof fsConstants & { O_PATH?: number };
+const oPath =
+	typeof fsConstantsEx.O_PATH === "number" ? fsConstantsEx.O_PATH : 0o10000000;
+
+/** The open set that pins one real directory inode: search-only (O_PATH),
+ * never following a link on the final name. A planted symlink can return a
+ * link's fd, so every pin re-checks the held inode (fstat) before use; a
+ * non-directory fails the walk instead of silently redirecting it. */
+const PIN_DIR_FLAGS = oPath | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW;
+
+/** The magic-link path of a pinned fd: the kernel resolves it to the exact
+ * inode the fd holds, so later path work never re-reads a name an attacker
+ * can swap between two syscalls (the soundness rule in src/turnUid.ts). */
+const viaFd = (fd: number): string => `/proc/self/fd/${fd}`;
+
 /**
- * Write that never follows a symlink on the final component: a planted
- * `settings.xml -> /etc/passwd` or an init-script link fails the write with
- * ELOOP instead of pointing root's write outside the home. Parent dirs are
- * validated before every write (safeMkdirDir), so a symlinked middle part
- * cannot redirect it either. O_NONBLOCK keeps a planted FIFO from blocking
- * the daemon on the open (ENXIO without a reader), and the held-fd check
- * fails anything but a regular file before the first byte. The ownership
- * handover runs on the held fd (chownFd), never on the path: a symlink
- * swapped in after the write cannot redirect the chown outside the home
- * (OTTR-1607).
+ * Write that never follows a symlink, anchored to a pinned parent fd: the
+ * open resolves only the final name below the pinned inode, so a symlink
+ * swapped into any home name between the walk and this write cannot point
+ * the root daemon's write outside the home (OTTR-1640). A planted
+ * `settings.xml -> /etc/passwd` still fails with ELOOP, O_NONBLOCK keeps a
+ * planted FIFO from blocking the open (ENXIO without a reader), and the
+ * held-fd check fails anything but a regular file before the first byte.
+ * The ownership handover runs on the held fd (chownFd), never on the path
+ * (OTTR-1607). Returns false when the pinned tree vanished mid-flight; the
+ * caller refuses its wire.
  */
-function safeWriteFile(
-	path: string,
+function safeWriteFileAt(
+	dirFd: number,
+	name: string,
 	data: string | Buffer,
 	mode: number,
 	owner?: { uid: number; gid: number },
-): void {
-	const fd = openSync(
-		path,
-		fsConstants.O_WRONLY |
-			fsConstants.O_CREAT |
-			fsConstants.O_TRUNC |
-			fsConstants.O_NOFOLLOW |
-			fsConstants.O_NONBLOCK,
-		mode,
-	);
+): boolean {
+	let fd: number;
+	try {
+		fd = openSync(
+			`${viaFd(dirFd)}/${name}`,
+			fsConstants.O_WRONLY |
+				fsConstants.O_CREAT |
+				fsConstants.O_TRUNC |
+				fsConstants.O_NOFOLLOW |
+				fsConstants.O_NONBLOCK,
+			mode,
+		);
+	} catch (err) {
+		// With O_CREAT below a live pinned parent, ENOENT has one cause: the
+		// pinned tree was removed mid-flight (a lost race). The wiring
+		// refuses instead of failing the turn.
+		if (isErrno(err, "ENOENT")) return false;
+		throw err;
+	}
 	try {
 		if (!fstatSync(fd).isFile())
-			throw new Error(`refusing ${path}: not a regular file`);
+			throw new Error(`refusing ${name}: not a regular file`);
 		writeFileSync(fd, data);
 		if (owner !== undefined) chownFd(fd, owner);
 	} finally {
 		closeSync(fd);
 	}
+	return true;
 }
 
 /**
- * O_NOFOLLOW read; null on a missing file, a planted symlink on the last
- * part, or anything but a regular file. O_NONBLOCK keeps a planted FIFO
- * from blocking the daemon on the open, and the held-fd check refuses one
- * that carries a reader (OTTR-1607).
+ * O_NOFOLLOW read below a pinned parent fd; null on a missing file, a
+ * planted symlink on the name, or anything but a regular file. O_NONBLOCK
+ * keeps a planted FIFO from blocking the daemon on the open, and the
+ * held-fd check refuses one that carries a reader (OTTR-1607).
  */
-function safeReadText(path: string): string | null {
+function safeReadTextAt(dirFd: number, name: string): string | null {
 	let fd: number;
 	try {
 		fd = openSync(
-			path,
+			`${viaFd(dirFd)}/${name}`,
 			fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
 		);
 	} catch (err) {
@@ -354,38 +387,94 @@ function safeReadText(path: string): string | null {
 }
 
 /**
- * Creates one directory level (never recursive: recursive mkdir follows
- * planted symlinks silently) and answers whether the path is a real
- * directory afterwards. The O_DIRECTORY|O_NOFOLLOW open pins the dir inode:
- * a symlink or file swapped in after the mkdir fails the open instead of
- * redirecting the ownership handover, which runs on the fd (chownFd), never
- * on the path (OTTR-1607). A pre-existing symlink or file fails the wiring.
+ * True when anything — file, directory, FIFO, dangling symlink — occupies
+ * `name` below the pinned parent fd; only ENOENT answers false, so the
+ * maven write never displaces an operator-provisioned entry.
  */
-function safeMkdirDir(
-	path: string,
-	owner: { uid: number; gid: number } | undefined,
-): boolean {
-	try {
-		mkdirSync(path, { mode: 0o755 });
-	} catch (err) {
-		if (!isErrno(err, "EEXIST")) throw err;
-	}
+function nameOccupied(dirFd: number, name: string): boolean {
 	let fd: number;
 	try {
 		fd = openSync(
-			path,
-			fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW,
+			`${viaFd(dirFd)}/${name}`,
+			fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
 		);
 	} catch (err) {
-		if (isErrno(err, "ELOOP") || isErrno(err, "ENOTDIR")) return false;
+		if (isErrno(err, "ENOENT")) return false;
+		if (isErrno(err, "ELOOP")) return true;
 		throw err;
 	}
-	try {
-		if (owner !== undefined) chownFd(fd, owner);
-	} finally {
-		closeSync(fd);
-	}
+	closeSync(fd);
 	return true;
+}
+
+/**
+ * Delete-path unlink below a pinned parent fd: the marker check runs on
+ * the anchored read, and the unlink lands inside the pinned inode, so a
+ * symlink swapped into any home name can never turn the delete against
+ * another path (OTTR-1640).
+ */
+function unlinkManagedFileAt(dirFd: number, name: string): void {
+	const content = safeReadTextAt(dirFd, name);
+	if (content === null || !content.includes(MANAGED_MARKER)) return;
+	try {
+		unlinkSync(`${viaFd(dirFd)}/${name}`);
+	} catch (err) {
+		// Already gone (a concurrent removal): the delete's goal is met.
+		if (!isErrno(err, "ENOENT")) throw err;
+	}
+}
+
+/**
+ * Anchored open of one child name below a pinned directory fd. "missing"
+ * is ENOENT; null is a planted symlink (ELOOP) or a non-directory
+ * (ENOTDIR): both refuse the walk instead of following. Every other error
+ * propagates.
+ */
+function pinChildDir(
+	parentFd: number,
+	name: string,
+): { fd: number } | "missing" | null {
+	try {
+		const fd = openSync(`${viaFd(parentFd)}/${name}`, PIN_DIR_FLAGS);
+		// O_PATH|O_NOFOLLOW can return a symlink's fd instead of failing:
+		// refuse it (and any non-directory) before the walk descends.
+		const st = fstatSync(fd);
+		if (st.isSymbolicLink() || !st.isDirectory()) {
+			closeSync(fd);
+			return null;
+		}
+		return { fd };
+	} catch (err) {
+		if (isErrno(err, "ENOENT")) return "missing";
+		if (isErrno(err, "ELOOP") || isErrno(err, "ENOTDIR")) return null;
+		throw err;
+	}
+}
+
+/**
+ * Creates one directory level inside a pinned parent (never recursive:
+ * recursive mkdir follows planted symlinks silently) and hands the new
+ * inode to the owner through its fd (chownFd). The mkdir lands inside the
+ * pinned parent no matter what happens to the names above it, and the
+ * follow-up open refuses a symlink swapped into the name (OTTR-1640).
+ */
+function mkdirChildDir(
+	parentFd: number,
+	name: string,
+	owner: { uid: number; gid: number } | undefined,
+): { fd: number } | null {
+	try {
+		mkdirSync(`${viaFd(parentFd)}/${name}`, { mode: 0o755 });
+	} catch (err) {
+		// ENOENT: the pinned parent itself was removed mid-flight — a lost
+		// race the walk refuses. EEXIST is fine (the pin below re-checks).
+		if (isErrno(err, "ENOENT")) return null;
+		if (!isErrno(err, "EEXIST")) throw err;
+	}
+	const pinned = pinChildDir(parentFd, name);
+	if (pinned === null || pinned === "missing") return null;
+	if (owner !== undefined) chownFd(pinned.fd, owner);
+	return pinned;
 }
 
 /**
@@ -400,58 +489,92 @@ function chownFd(fd: number, owner: { uid: number; gid: number }): void {
 	try {
 		fchownSync(fd, owner.uid, owner.gid);
 	} catch (err) {
+		if (isErrno(err, "EBADF")) {
+			// O_PATH pins reject fchown (EBADF): chown through the fd's magic
+			// link, which resolves to the pinned inode itself, never to a
+			// name a concurrent swap can retarget (the soundness rule in
+			// src/turnUid.ts).
+			chownSync(viaFd(fd), owner.uid, owner.gid);
+			return;
+		}
 		if (!isErrno(err, "EPERM")) throw err;
 	}
 }
 
 /**
- * Walks every path component from the root down: a planted symlink as a
- * MIDDLE component (`.gradle -> /somewhere`) would otherwise redirect the
- * root daemon's writes — and, on the delete paths, its unlinks — outside the
- * home. With `create`, missing components are made (one level at a time,
- * never recursive) and handed to the owner; the returned string is the path
- * to use for further work. A symlink or non-dir at any level fails the walk,
- * which makes every home-touching operation refuse rather than follow: paths
- * that legitimately live behind a daemon-made link (the merge preparation's
+ * Walks every path component from the filesystem root down, each anchored
+ * through the previous component's pinned fd: names are read exactly once,
+ * so a symlink swapped into `.gradle` or `.m2` between two syscalls can no
+ * longer redirect the root daemon's writes — or, on the delete paths, its
+ * unlinks — outside the home (OTTR-1640). With `create`, missing components
+ * are made inside their pinned parent (one level at a time, never
+ * recursive) and handed to the owner. The returned fd is the caller's to
+ * close. A symlink or non-dir at any level returns null, which makes every
+ * home-touching operation refuse rather than follow: paths that
+ * legitimately live behind a daemon-made link (the merge preparation's
  * gradle state dir) are passed in resolved form by their caller.
  */
-function resolveRealDir(
+function resolveRealDirFd(
 	path: string,
 	owner: { uid: number; gid: number } | undefined,
 	create: boolean,
-): string | null {
+): number | null {
 	if (!path.startsWith("/")) return null;
-	let current = "";
-	for (const part of path.split("/")) {
-		if (part === "") continue;
-		current += `/${part}`;
-		const st = lstatOf(current);
-		if (st === undefined) {
-			if (!create) return null;
-			if (!safeMkdirDir(current, owner)) return null;
-			continue;
-		}
-		if (st.isSymbolicLink() || !st.isDirectory()) return null;
+	let fd: number;
+	try {
+		fd = openSync("/", PIN_DIR_FLAGS);
+	} catch (err) {
+		if (
+			isErrno(err, "ENOENT") ||
+			isErrno(err, "ELOOP") ||
+			isErrno(err, "ENOTDIR")
+		)
+			return null;
+		throw err;
 	}
-	return current;
+	try {
+		const rootSt = fstatSync(fd);
+		if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+			closeSync(fd);
+			return null;
+		}
+		for (const part of path.split("/")) {
+			if (part === "") continue;
+			let pinned = pinChildDir(fd, part);
+			if (pinned === "missing" && create)
+				pinned = mkdirChildDir(fd, part, owner);
+			if (pinned === null || pinned === "missing") {
+				closeSync(fd);
+				return null;
+			}
+			closeSync(fd);
+			fd = pinned.fd;
+		}
+		return fd;
+	} catch (err) {
+		closeSync(fd);
+		throw err;
+	}
 }
 
-function ensureRealDir(
+/** Pinned fd of an existing real-dir chain; creation never runs here (the
+ * delete paths). */
+function realDirChainFd(path: string): number | null {
+	return resolveRealDirFd(path, undefined, false);
+}
+
+/** Pinned fd of the chain, created when missing. */
+function ensureRealDirFd(
 	path: string,
 	owner: { uid: number; gid: number } | undefined,
-): boolean {
-	return resolveRealDir(path, owner, true) !== null;
+): number | null {
+	return resolveRealDirFd(path, owner, true);
 }
 
-/** Validate-only walk for the delete paths: creation never runs here. */
-function realDirChain(path: string): boolean {
-	return resolveRealDir(path, undefined, false) !== null;
-}
-
-function gradleInitForeign(initD: string): boolean {
+function gradleInitForeignAt(initFd: number): boolean {
 	let entries: string[];
 	try {
-		entries = readdirSync(initD);
+		entries = readdirSync(viaFd(initFd));
 	} catch (err) {
 		if (isErrno(err, "ENOENT")) return false;
 		throw err;
@@ -461,7 +584,7 @@ function gradleInitForeign(initD: string): boolean {
 		if (entry !== GRADLE_INIT_SCRIPT_NAME) return true;
 		// Our filename with foreign content belongs to the operator: never
 		// rewritten on the up path, never deleted on the down path.
-		const content = safeReadText(join(initD, entry));
+		const content = safeReadTextAt(initFd, entry);
 		if (content === null || !content.includes(MANAGED_MARKER)) return true;
 	}
 	return false;
@@ -501,37 +624,44 @@ function wireNpm(
 			return false;
 		}
 	};
+	// Every refusal below degrades to today's behavior: drop our pin and our
+	// bundle block so nothing half-wired stays behind.
+	const refuse = (): false => {
+		if (hadBlock) writeHosts(hostsWithoutBlock);
+		stripSystemCaBlock(systemCaPath);
+		return false;
+	};
 	if (npmAddr === null || !existsSync(caPath)) {
 		// Mirror down (or the one-off has not run): drop our pin and our
 		// bundle block so the public registry and the plain CAs answer again.
-		if (hadBlock) writeHosts(hostsWithoutBlock);
-		stripSystemCaBlock(systemCaPath);
-		return false;
+		return refuse();
 	}
-	const caText = safeReadText(caPath);
-	if (caText === null || !caText.includes("BEGIN CERTIFICATE")) {
-		if (hadBlock) writeHosts(hostsWithoutBlock);
-		stripSystemCaBlock(systemCaPath);
-		return false;
+	// The CA read anchors like every other walk: the `_mirror` dir chain is
+	// pinned per component and the file itself is read O_NOFOLLOW under the
+	// pinned dir, so a planted link under the data dir refuses the wire
+	// instead of feeding the pin.
+	const caName = caPath.slice(caPath.lastIndexOf("/") + 1);
+	const caFd = realDirChainFd(caPath.slice(0, caPath.lastIndexOf("/")));
+	if (caFd === null) return refuse();
+	let caText: string | null = null;
+	try {
+		caText = safeReadTextAt(caFd, caName);
+	} finally {
+		closeSync(caFd);
 	}
+	if (caText === null || !caText.includes("BEGIN CERTIFICATE")) return refuse();
 	if (trustedCa !== undefined && caText !== trustedCa) {
 		// The write-point trust check: the caller's gate read the file before
 		// the npm probe awaited, and a rotation that landed in between must
 		// not reach the pin. Drop pin and bundle block so every consumer
 		// keeps the plain registries, exactly like a failed probe.
-		if (hadBlock) writeHosts(hostsWithoutBlock);
-		stripSystemCaBlock(systemCaPath);
-		return false;
+		return refuse();
 	}
 	// System bundle first: with the pin later in this function, a failure
 	// between the two leaves only extra trust and no interception.
 	writeSystemCaBlock(caText, systemCaPath);
 	const caEnvPath = installTurnCa(home, owner, caText, env.NODE_EXTRA_CA_CERTS);
-	if (caEnvPath === null) {
-		if (hadBlock) writeHosts(hostsWithoutBlock);
-		stripSystemCaBlock(systemCaPath);
-		return false;
-	}
+	if (caEnvPath === null) return refuse();
 	env.NODE_EXTRA_CA_CERTS = caEnvPath;
 	const pin = Buffer.from(
 		`${HOSTS_BEGIN}\n${npmAddr} ${MIRROR_NPM_HOSTNAME}\n${HOSTS_END}\n`,
@@ -622,15 +752,20 @@ function installTurnCa(
 	foreign: string | undefined,
 ): string | null {
 	const base = join(home, TURN_CA_DIRNAME);
-	if (!ensureRealDir(base, owner)) return null;
 	const file = join(base, "ca.pem");
-	if (foreign === undefined || foreign === "") {
-		safeWriteFile(file, caText, 0o644, owner);
-		return file;
+	let merged: Buffer | null = null;
+	if (foreign !== undefined && foreign !== "") {
+		merged = mergedCaBuffer(caText, foreign);
+		if (merged === null) return null;
 	}
-	const merged = mergedCaBuffer(caText, foreign);
-	if (merged === null) return null;
-	safeWriteFile(file, merged, 0o644, owner);
+	const baseFd = ensureRealDirFd(base, owner);
+	if (baseFd === null) return null;
+	try {
+		if (!safeWriteFileAt(baseFd, "ca.pem", merged ?? caText, 0o644, owner))
+			return null;
+	} finally {
+		closeSync(baseFd);
+	}
 	return file;
 }
 
@@ -694,23 +829,32 @@ function wireGradle(
 				? env.GRADLE_USER_HOME
 				: join(home, ".gradle");
 	const initD = join(gradleHome, "init.d");
-	const initScript = join(initD, GRADLE_INIT_SCRIPT_NAME);
 	if (!mavenUp) {
 		// The delete path resolves only real directories: a planted
 		// `.gradle -> /somewhere` never turns the unlink against another path.
-		if (!realDirChain(initD)) return false;
-		const st = lstatOf(initScript);
-		if (st !== undefined && st.isFile() && !st.isSymbolicLink()) {
-			const content = safeReadText(initScript);
-			if (content !== null && content.includes(MANAGED_MARKER))
-				unlinkSync(initScript);
+		const initFd = realDirChainFd(initD);
+		if (initFd === null) return false;
+		try {
+			unlinkManagedFileAt(initFd, GRADLE_INIT_SCRIPT_NAME);
+		} finally {
+			closeSync(initFd);
 		}
 		return false;
 	}
-	if (!ensureRealDir(initD, owner)) return false;
-	if (gradleInitForeign(initD)) return false;
-	safeWriteFile(initScript, GRADLE_INIT_SCRIPT, 0o644, owner);
-	return true;
+	const initFd = ensureRealDirFd(initD, owner);
+	if (initFd === null) return false;
+	try {
+		if (gradleInitForeignAt(initFd)) return false;
+		return safeWriteFileAt(
+			initFd,
+			GRADLE_INIT_SCRIPT_NAME,
+			GRADLE_INIT_SCRIPT,
+			0o644,
+			owner,
+		);
+	} finally {
+		closeSync(initFd);
+	}
 }
 
 /**
@@ -724,28 +868,27 @@ function wireMaven(
 	owner: { uid: number; gid: number } | undefined,
 	mavenUp: boolean,
 ): boolean {
-	const settingsXml = join(home, ".m2", "settings.xml");
-	const existing = lstatOf(settingsXml);
+	const m2Dir = join(home, ".m2");
 	if (!mavenUp) {
 		// Same parent-chain rule as the Gradle delete: a planted `.m2`
 		// symlink must not turn the unlink against another path.
-		if (!realDirChain(dirname(settingsXml))) return false;
-		if (
-			existing !== undefined &&
-			existing.isFile() &&
-			!existing.isSymbolicLink()
-		) {
-			const content = safeReadText(settingsXml);
-			if (content !== null && content.includes(MANAGED_MARKER))
-				unlinkSync(settingsXml);
+		const m2Fd = realDirChainFd(m2Dir);
+		if (m2Fd === null) return false;
+		try {
+			unlinkManagedFileAt(m2Fd, "settings.xml");
+		} finally {
+			closeSync(m2Fd);
 		}
 		return false;
 	}
-	if (existing !== undefined) return false;
-	const m2Dir = dirname(settingsXml);
-	if (!ensureRealDir(m2Dir, owner)) return false;
-	safeWriteFile(settingsXml, MAVEN_SETTINGS_XML, 0o644, owner);
-	return true;
+	const m2Fd = ensureRealDirFd(m2Dir, owner);
+	if (m2Fd === null) return false;
+	try {
+		if (nameOccupied(m2Fd, "settings.xml")) return false;
+		return safeWriteFileAt(m2Fd, "settings.xml", MAVEN_SETTINGS_XML, 0o644, owner);
+	} finally {
+		closeSync(m2Fd);
+	}
 }
 
 /**
@@ -753,9 +896,10 @@ function wireMaven(
  * only what answers. With the mirror profile off both probes fail and the
  * wiring is a byte-level no-op. Write failures propagate and fail the turn;
  * removal races (ENOENT) are tolerated. Everything the wiring writes under
- * the home goes through O_NOFOLLOW writes and marker checks, so a planted
- * symlink or a foreign file can never turn the root daemon's write or delete
- * against another path.
+ * the home goes through fd-anchored walks — every component pinned through
+ * the previous fd, writes and reads O_NOFOLLOW — so a planted symlink or a
+ * swap landing mid-wiring can never turn the root daemon's write or delete
+ * against another path (OTTR-1640).
  */
 export async function applyMirrorWiring(
 	opts: MirrorWiringOptions,
