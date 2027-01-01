@@ -137,10 +137,11 @@ open leads, and lands the question card Done (`stage: "done"`, `state: "idle"`,
   started lead cancels through the sanctioned `cancel()` (it stops the run,
   disposes the worktree, deletes the branch) and then carries the answer as its
   `needsReason`; a cancel that kept work records that fact in the details.
-- `Not sure`, or any other answer whose text matches no option label: refused
-  with 400 before any write, nothing records, and the question stays open
-  exactly as before the refused reply (docs/specs/waiting-cards.md §3). An
-  empty answer, or no answer line for a question: the lead keeps its state.
+- `Not sure`: the lead keeps its state, the answer appends to its details, and
+  the question stays open.
+- Any other answer, whose text matches no option label: refused with 400 before
+  any write. Nothing records, the question stays open, and the error text holds
+  an example line and the three labels (ALAT-252, OTTR-1234). An empty answer, or no answer line for a question: the lead keeps its state.
   Free text the reply carried but no question consumed appends to the details
   of every open lead that got no per-question answer.
 
@@ -744,8 +745,8 @@ before the run resolves.
    with its lead card's id.
 8. reply route: the answers "Applies" and "Does not apply" queue the first lead
    card with the answer in its prompt and cancel the second with the answer as
-   its reason; "Not sure" and any free-text answer are refused with 400 and
-   leave both leads open and unchanged with nothing recorded, and a partial
+   its reason; "Not sure" leaves a note and keeps
+   its question open; a free-text answer is refused with 400 and changes nothing, and a partial
    reply keeps the card waiting. The question card goes Done only on a reply that matched every
    question. The route matches only the exact option labels (the first cards'
    labels `Yes, the risk applies` and `No, it does not apply` still match); a

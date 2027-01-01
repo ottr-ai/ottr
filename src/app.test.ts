@@ -2919,9 +2919,11 @@ describe("task routes", () => {
 		expect(await errorOf(again)).toBe("task is not waiting for you");
 	});
 
-	/** The strict-labels refusal body (docs/specs/waiting-cards.md §3). */
+	/** What both refusal texts of a lead question end with. */
+	const LEAD_LABELS =
+		'(the answers are "Applies", "Does not apply" and "Not sure")';
 	const refusedAnswer = (question: string) =>
-		`No accepted option matched for "${question}". Answer exactly "${LEAD_APPLIES_OPTION}" or "${LEAD_NOT_APPLY_OPTION}" (for "${question}": <label>). Your answer was not recorded.`;
+		`No accepted option matched for "${question}". Your answer was not recorded. Answer with a line like: For "${question}": Applies ${LEAD_LABELS}`;
 
 	test("the accepted labels decide their leads; the unanswered question stays open (OTTR-1227)", async () => {
 		const { lead1, lead2, lead3, ask } = await seedLeadAskThree();
@@ -2960,35 +2962,39 @@ describe("task routes", () => {
 		]);
 	});
 
-	test("a Not sure answer refuses the reply and records nothing", async () => {
+	test("a Not sure answer records a note and keeps its question open", async () => {
 		const { lead1, lead2, ask } = await seedLeadAsk();
 		const res = await post(`/api/projects/p1/tasks/${ask.id}/reply`, {
 			text: askAnswerLine(`Q one? (card #${lead1.id})`, LEAD_UNSURE_OPTION),
 		});
-		expect(res.status).toBe(400);
-		expect(await errorOf(res)).toBe(
-			refusedAnswer(`Q one? (card #${lead1.id})`),
-		);
-		// Nothing recorded: the lead keeps its state with no details segment.
+		expect(res.status).toBe(200);
 		const one = (await store.getTask(lead1.id))!;
-		expect(one.stage).toBe("todo");
-		expect(one.state).toBe("queued");
+		expect([one.stage, one.state]).toEqual(["todo", "queued"]);
 		expect(one.waitsValidation).toBe(true);
 		expect(one.cancelledAt).toBeNull();
-		expect(one.details).toBeNull();
-		// The question without an answer line touches nothing.
-		const two = (await store.getTask(lead2.id))!;
-		expect(two.cancelledAt).toBeNull();
-		expect(two.details).toBeNull();
-		// The ask stays open exactly as before the refused reply.
-		const card = (await store.getTask(ask.id))!;
-		expect(card.state).toBe("needs_you");
-		expect(card.stage).toBe("backlog");
-		expect(card.doneAt).toBeNull();
-		expect(card.asked).toHaveLength(2);
-		expect(card.needsReason).toBe(
-			"Wants your answer: 2 questions about the review's needs-validation leads",
+		expect(one.details).toBe(
+			`\n\nThe user answered the review's question: ${LEAD_UNSURE_OPTION}`,
 		);
+		// The question without an answer line touches nothing.
+		expect((await store.getTask(lead2.id))!.details).toBeNull();
+		const card = (await store.getTask(ask.id))!;
+		expect([card.stage, card.state]).toEqual(["backlog", "needs_you"]);
+		expect(card.asked).toHaveLength(2);
+	});
+
+	test("the example line of a refusal is a valid answer", async () => {
+		const { lead1, ask } = await seedLeadAsk();
+		const reply = (text: string) =>
+			post(`/api/projects/p1/tasks/${ask.id}/reply`, { text });
+		const refused = await reply(
+			askAnswerLine(`Q one? (card #${lead1.id})`, "maybe"),
+		);
+		expect(refused.status).toBe(400);
+		const example = / like: (.+) \(the answers are /.exec(
+			await errorOf(refused),
+		)?.[1];
+		expect((await reply(example ?? "")).status).toBe(200);
+		expect((await store.getTask(lead1.id))!.waitsValidation).toBe(false);
 	});
 
 	test("a multi-question reply with one bad answer records nothing anywhere", async () => {
@@ -3209,7 +3215,7 @@ describe("task routes", () => {
 		});
 		expect(res.status).toBe(400);
 		expect(await errorOf(res)).toBe(
-			`no answer line matched any of the 2 questions. Answer with one line per question, as: ${askAnswerLine(`Q one? (card #${lead1.id})`, "<answer>")}`,
+			`no answer line matched any of the 2 questions. Answer with one line per question, as: ${askAnswerLine(`Q one? (card #${lead1.id})`, "<answer>")} ${LEAD_LABELS}`,
 		);
 		for (const id of [lead1.id, lead2.id]) {
 			const lead = (await store.getTask(id))!;
@@ -15960,9 +15966,12 @@ describe("waiting lead validate route and guards (OTTR-1252)", () => {
 		return { review, lead, ask };
 	};
 
-	for (const uncertain of [LEAD_UNSURE_OPTION, "I need the deployment owner"])
+	for (const [uncertain, status] of [
+		[LEAD_UNSURE_OPTION, 200],
+		["I need the deployment owner", 400],
+	] as const)
 		for (const definitive of [LEAD_APPLIES_OPTION, LEAD_NOT_APPLY_OPTION])
-			test(`${uncertain} is refused and keeps the real question available for ${definitive} (OTTR-1350)`, async () => {
+			test(`${uncertain} keeps the real question available for ${definitive} (OTTR-1350)`, async () => {
 				const { lead, ask } = await seedWaitingLeadAsk();
 				await store.updateTask(lead.id, {
 					prompt:
@@ -15973,12 +15982,14 @@ describe("waiting lead validate route and guards (OTTR-1252)", () => {
 					post(`/api/projects/p1/tasks/${ask.id}/reply`, {
 						text: askAnswerLine(question, answer),
 					});
-				// The uncertain answer records nothing; the question stays open.
-				expect((await reply(uncertain)).status).toBe(400);
+				// "Not sure" leaves a note, and free text nothing; the question stays open.
+				expect((await reply(uncertain)).status).toBe(status);
 				const waiting = (await store.getTask(lead.id))!;
 				expect(waiting.waitsValidation).toBe(true);
 				expect(waiting.cancelledAt).toBeNull();
-				expect(waiting.details).toBeNull();
+				expect(waiting.details?.includes(uncertain) ?? false).toBe(
+					status === 200,
+				);
 				const open = (await store.getTask(ask.id))!;
 				expect(open.state).toBe("needs_you");
 				expect(open.asked?.map((q) => q.question)).toEqual([question]);

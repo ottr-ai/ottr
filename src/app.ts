@@ -401,6 +401,7 @@ import {
 	LEAD_NOT_APPLY_OPTION,
 	LEAD_NOT_APPLY_OPTION_LEGACY,
 	LEAD_QUESTIONS_PROMPT_PREFIX,
+	LEAD_UNSURE_OPTION,
 	lastReviewBase,
 	leadBlocker,
 	leadValidationOutcome,
@@ -2953,6 +2954,9 @@ const savedDirFiles = (
 		truncated,
 	};
 };
+
+/** What an answer to a needs-validation lead can say; both refusal texts name it. */
+const LEAD_ANSWER_LABELS = `the answers are "${LEAD_APPLIES_OPTION}", "${LEAD_NOT_APPLY_OPTION}" and "${LEAD_UNSURE_OPTION}"`;
 
 export async function createApp(deps: AppDeps) {
 	const { gh, latestReleaseOf, githubAppFetch, rerunFetch } =
@@ -15602,9 +15606,9 @@ export async function createApp(deps: AppDeps) {
 	 * sanctioned cancel (it stops the run, disposes the worktree, deletes the
 	 * branch), never through the bare patch. Free text no question consumed appends
 	 * to the details of every open lead that got no per-question answer. An answer
-	 * whose pick matches no accepted label ("Not sure", any free text) refuses the
-	 * whole reply with 400 before any write, so nothing records and the question
-	 * stays open (ALAT-252, OTTR-1234; docs/specs/waiting-cards.md §3). A
+	 * whose pick is no label that the question offers refuses the whole reply with 400
+	 * before any write, so nothing records and the question stays open (ALAT-252,
+	 * OTTR-1234; docs/specs/review-findings-persistence.md). A
 	 * multi-question reply that matches no question is refused with 400 before any
 	 * write, and so is a plain-form line whose number names no question (both
 	 * OTTR-1130): a stale number from before a partial reply can not silently drop
@@ -15662,14 +15666,15 @@ export async function createApp(deps: AppDeps) {
 		if (asked.length > 1 && matches.length === 0)
 			return json(
 				{
-					error: `no answer line matched any of the ${asked.length} questions. Answer with one line per question, as: ${askAnswerLine(asked[0]!.question, "<answer>")}`,
+					error: `no answer line matched any of the ${asked.length} questions. Answer with one line per question, as: ${askAnswerLine(asked[0]!.question, "<answer>")} (${LEAD_ANSWER_LABELS})`,
 				},
 				400,
 			);
 		const remaining = matches.values();
 		// An answer matches an option label case-insensitively, with one trailing
 		// period of the answer ignored (OTTR-1130). Only the exact option labels
-		// decide: the board cancels on "Does not apply" and queues on "Applies".
+		// decide: the board cancels on "Does not apply", queues on "Applies", and keeps
+		// the question open on "Not sure".
 		// The labels the first question cards shipped with still match, so stored
 		// `asked` on open cards keeps working (OTTR-1227).
 		const appliesLabel = LEAD_APPLIES_OPTION.toLowerCase();
@@ -15680,29 +15685,28 @@ export async function createApp(deps: AppDeps) {
 		 * matches (one trailing period ignored, OTTR-1130). Pure. */
 		const leadAnswerVerdict = (
 			answer: string,
-		): "applies" | "not-apply" | null => {
+		): "applies" | "not-apply" | "unsure" | null => {
 			const label = askAnswerParts(answer)
 				.pick.trim()
 				.replace(/\.$/, "")
 				.toLowerCase();
-			return label === appliesLabel || label === legacyAppliesLabel
-				? "applies"
-				: label === notApplyLabel || label === legacyNotApplyLabel
-					? "not-apply"
-					: null;
+			if (label === appliesLabel || label === legacyAppliesLabel)
+				return "applies";
+			if (label === notApplyLabel || label === legacyNotApplyLabel)
+				return "not-apply";
+			return label === LEAD_UNSURE_OPTION.toLowerCase() ? "unsure" : null;
 		};
 		// Strict labels only (ALAT-252, OTTR-1234): an answer whose pick matches no
-		// accepted label refuses the whole reply with 400 before any write, so
-		// "Not sure" and free text can not land as a silent note while the question
-		// stays open. Every answer is validated first, so one bad answer in a
-		// multi-question reply records nothing.
+		// offered label refuses the whole reply with 400 before any write, so free text
+		// can not land as a silent note while the question stays open. Every answer is
+		// validated first, so one bad answer in a multi-question reply records nothing.
 		for (const q of asked) {
 			const m = matches.find((mm) => mm.question === q.question);
 			if (m === undefined) continue;
 			if (leadAnswerVerdict(m.answer) === null)
 				return json(
 					{
-						error: `No accepted option matched for "${q.question}". Answer exactly "${LEAD_APPLIES_OPTION}" or "${LEAD_NOT_APPLY_OPTION}" (for "${q.question}": <label>). Your answer was not recorded.`,
+						error: `No accepted option matched for "${q.question}". Your answer was not recorded. Answer with a line like: ${askAnswerLine(q.question, LEAD_APPLIES_OPTION)} (${LEAD_ANSWER_LABELS})`,
 					},
 					400,
 				);
@@ -15797,6 +15801,8 @@ export async function createApp(deps: AppDeps) {
 						});
 						continue;
 					}
+					// "Not sure": the lead keeps the note, and its question stays open.
+					await appendDetails(lead.id, m.answer);
 				}
 				if (free !== "")
 					for (const q of asked) {

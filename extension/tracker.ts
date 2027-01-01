@@ -904,10 +904,10 @@ async function resumeFieldsRefusal(
 		: null;
 }
 
-// docs/specs/waiting-cards.md section 6: a dependsOn that names the card itself
-// parks the card forever (OTTR-1540, 1595, 1633) — a card cannot wait on its own
-// report, and a child that waits on its filing parent deadlocks. Both tools refuse
-// the self id before anything records or files; the settle's badDep backstop stays.
+// A report whose dependsOn names the card itself parks the card forever (OTTR-1540,
+// 1595, 1633). report_outcome refuses the self id before anything records; the
+// settle's badDep backstop stays. create_task takes it: a follow-up card can wait for
+// the card that files it.
 // The match is trim + case-insensitive (the shared id normalization); another
 // card's id passes. OTTR_TASK_ID is read per call like pinnedName: the env is fixed
 // for the run, but tests set it after load.
@@ -1559,7 +1559,7 @@ export default function (pi: Pi) {
 		async execute(toolCallId: string, params: ReportParams) {
 			const bridge = evalBridgeRefusal(toolCallId, "report_outcome");
 			if (bridge !== null) return textResult(bridge);
-			// The dependsOn self-refusal (docs/specs/waiting-cards.md section 6) before
+			// The dependsOn self-refusal before
 			// anything records: a thrown error is not recorded, so the agent fixes the
 			// ids and calls the tool again.
 			const selfDep = dependsOnSelfError(params.dependsOn);
@@ -1759,10 +1759,6 @@ export default function (pi: Pi) {
 			const env = requireBoardEnv();
 			if ("error" in env) return textResult(env.error);
 			const { base, project, parent, token } = env;
-			// The dependsOn self-refusal (docs/specs/waiting-cards.md section 6) before
-			// anything files: a child that waits on its filing parent deadlocks.
-			const selfDep = dependsOnSelfError(params.dependsOn);
-			if (selfDep !== null) return textResult(selfDep);
 			const error = createTaskValidationError(params);
 			if (error !== null) return textResult(error);
 			const target = trimmed(params.project);

@@ -692,10 +692,9 @@ describe("report_outcome validates the needs_you resume fields in-turn", () => {
 	});
 });
 
-// docs/specs/waiting-cards.md section 6: a dependsOn that names the card itself
-// parks the card forever (OTTR-1540, 1595, 1633), so both tools refuse the self id
-// inside the turn, before anything records or files; the settle's badDep backstop
-// stays. The match is trim + case-insensitive; another card's id passes.
+// A report whose dependsOn names the card itself parks the card forever (OTTR-1540,
+// 1595, 1633), so report_outcome refuses the self id inside the turn, before anything
+// records; the settle's badDep backstop stays. The match is trim + case-insensitive; another card's id passes.
 describe("dependsOn refuses the card itself", () => {
 	beforeEach(() => {
 		setEnv({
@@ -722,21 +721,19 @@ describe("dependsOn refuses the card itself", () => {
 		expect(stop?.decision).toBe("block");
 	});
 
-	test("create_task refuses the filing before any HTTP call", async () => {
+	test("create_task files a follow-up that waits for its filing card", async () => {
 		const tools = await freshTools();
-		let called = false;
-		globalThis.fetch = (async () => {
-			called = true;
-			return new Response(JSON.stringify({ id: "x" }), { status: 200 });
+		let body: unknown = null;
+		globalThis.fetch = (async (_url: string | URL, init: RequestInit) => {
+			body = JSON.parse(String(init.body));
+			return new Response(JSON.stringify({ id: "child1" }), { status: 200 });
 		}) as unknown as typeof fetch;
 		const out = await tools.create_task!.execute("t1", {
 			prompt: `p${acceptance}`,
-			dependsOn: [" ottr-1 "],
+			dependsOn: ["OTTR-1"],
 		});
-		expect(text(out)).toBe(
-			"Error: dependsOn names this card itself (#OTTR-1). A card cannot wait on its own report; remove the self id and call the tool again.",
-		);
-		expect(called).toBe(false);
+		expect(text(out)).toContain("child1");
+		expect(body).toMatchObject({ followUpOf: "OTTR-1", dependsOn: ["OTTR-1"] });
 	});
 
 	test("another card's id passes both tools", async () => {
