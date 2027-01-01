@@ -12713,6 +12713,7 @@ describe("turn ci watch pinning", () => {
 						patchesOnTarget: realPatchesOnTarget,
 						unsavedWork: realUnsavedWork,
 						isIntegrated: realIsIntegrated,
+						isClean: gitIsClean,
 						integrationHead: realIntegrationSha,
 						fetchOriginBranch: realFetchOriginBranch,
 						removeWorktree: realRemoveWorktree,
@@ -12872,14 +12873,22 @@ describe("turn ci watch pinning", () => {
 			},
 		);
 
-		test.each(["an uncommitted file", "no git link", "no folder"])(
-			"a card with %s in its worktree stays out",
+		test.each(["an uncommitted file", "no git link", "no folder", "no branch"])(
+			"a card with %s stays out and is not locked",
 			async (by) => {
 				const f = await batchFixture();
 				if (by === "no folder") rmSync(f.b.wt, { recursive: true });
-				else writeFileSync(join(f.b.wt, "loose.txt"), "not committed\n");
+				else if (by === "no branch") {
+					run(f.b.wt, "checkout", "-q", "--detach");
+					run(f.dir, "branch", "-q", "-D", "ott/B");
+				} else writeFileSync(join(f.b.wt, "loose.txt"), "not committed\n");
 				if (by === "no git link") rmSync(join(f.b.wt, ".git"));
+				let during: unknown;
+				f.s.onRun = async () => {
+					during = f.locks();
+				};
 				await f.open().runTurn(f.s.store.name, f.a.id);
+				expect(during).toEqual([[`${f.s.store.name}/${f.c.id}`, f.a.id]]);
 				expect((await f.task(f.a)).mergeBatch).toEqual([f.listed[1]!]);
 				expect(f.landed()).toBe("A work A\nC work C");
 			},
@@ -12905,12 +12914,13 @@ describe("turn ci watch pinning", () => {
 			},
 		);
 
-		test("a detached lead: a card whose work its worktree head already holds stays out", async () => {
+		test("a lead whose folder left the head of its branch carries no card", async () => {
 			const f = await batchFixture();
 			run(f.a.wt, "checkout", "-q", "--detach");
 			run(f.a.wt, "cherry-pick", f.c.head);
 			await f.open().runTurn(f.s.store.name, f.a.id);
-			expect((await f.task(f.a)).mergeBatch).toEqual([f.listed[0]!]);
+			expect((await f.task(f.a)).mergeBatch).toEqual([]);
+			expect(f.record.runs[0]!.prompt).not.toContain("git cherry-pick");
 		});
 
 		test("a detached card whose branch lacks its last commit stays out and keeps its worktree", async () => {
@@ -13058,6 +13068,16 @@ describe("turn ci watch pinning", () => {
 				);
 			},
 		);
+
+		test("a push checks the head of the worktree that it ships, not the card branch", async () => {
+			const f = await parkedLead();
+			await f.loop.cancel(fakeProject(f.s.store), f.b.id, true);
+			f.s.obeys = false;
+			f.s.onRun = async () =>
+				run(f.a.wt, "checkout", "-q", "--detach", f.a.head);
+			await f.answer();
+			expect(f.landed()).toBe("A work A");
+		});
 
 		test("PR mode checks the branch it pushes, not a detached head of the worktree", async () => {
 			const f = await parkedLead();

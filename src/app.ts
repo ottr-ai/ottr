@@ -14825,6 +14825,8 @@ export async function createApp(deps: AppDeps) {
 		// Finding 19: the same refusal before the image save — while the turn is
 		// settling the route accepts nothing, not even the pictures.
 		if (steerClosed.has(`${e.name}/${task.id}`)) return steerEnding();
+		const carried = carriedRefusal(e.name, task.id);
+		if (carried !== null) return json({ error: carried }, 409);
 		const names = await steerImages(e, task.id, payload.images);
 		if (names instanceof Response) return names;
 		const steerRefusal = await applySteer(e, task, payload.prompt, names);

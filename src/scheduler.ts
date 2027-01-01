@@ -980,6 +980,17 @@ export interface PickOptions {
 	crossDeps?: DepIndex;
 }
 
+/** OTTR-1677 rule B (docs/specs/scheduler-release-first.md): a live release's card and its
+ * open findings go to the front of the queue list; the pickers then walk this one list
+ * lazily as before. Within the release's own cards, queueOrder decides. */
+function releaseFirst(live: ListedTask[], ready: ListedTask[]): ListedTask[] {
+	const held = releaseHeldIds(live);
+	return [
+		...ready.filter((t) => held.has(t.id)),
+		...ready.filter((t) => !held.has(t.id)),
+	];
+}
+
 /** The queue rules every picker shares: a drain's `only`, and the card's own holdUntil. */
 function mayStart(
 	t: Pick<Task, "id" | "holdUntil">,
@@ -1026,7 +1037,7 @@ function mergeSlot(
 }
 
 /** A merge turn with nothing special about it: no review or release, no pull request, no
- * approved or parked hold, and no instruction of a person ("." only continues the turn).
+ * approved or parked hold, and no text or picture of a person ("." only continues the turn).
  * Only such a card leads a batch or rides in one (docs/specs/merge-batch.md). */
 export function plainMerge(
 	t: Pick<
@@ -1042,6 +1053,7 @@ export function plainMerge(
 		| "holdHead"
 		| "pendingBy"
 		| "pendingPrompt"
+		| "pendingImages"
 	>,
 ): boolean {
 	return (
@@ -1053,6 +1065,7 @@ export function plainMerge(
 		t.updateMergeHead === null &&
 		t.forkMergeHead === null &&
 		t.holdHead === null &&
+		t.pendingImages.length === 0 &&
 		!(
 			t.pendingBy === "user" &&
 			t.pendingPrompt !== null &&
@@ -1061,9 +1074,9 @@ export function plainMerge(
 	);
 }
 
-/** The queued merges the lead's merge turn may carry, in queue order: of `listed` only, when
- * the lead already has its list. Pure. The lead's own
- * running turn holds none of them: the one-merge-at-a-time rule does not apply here. */
+/** The queued merges the lead's merge turn may carry, in the order of pickRunnable: of `listed`
+ * only, when the lead already has its list. Pure. The lead's own running turn holds none of
+ * them: the one-merge-at-a-time rule does not apply here. */
 export function mergeCompanions(
 	tasks: ListedTask[],
 	leadId: string,
@@ -1072,7 +1085,7 @@ export function mergeCompanions(
 	if (o.prMode === true || o.mergeBatch <= 1) return [];
 	const live = tasks.filter((t) => t.cancelledAt === null);
 	const now = o.now ?? Date.now();
-	return queueOrder(tasks)
+	return releaseFirst(live, queueOrder(tasks))
 		.filter(
 			(t) =>
 				t.id !== leadId &&
@@ -1165,16 +1178,10 @@ export function pickRunnable(
 	if (free <= 0) return [];
 
 	const now = o.now ?? Date.now();
-	const ready = queueOrder(tasks).filter((t) => mayStart(t, o, now));
-	// OTTR-1677 rule B (docs/specs/scheduler-release-first.md): a live release's
-	// card and its open findings go to the front of the queue list; the pickers
-	// then walk this one list lazily as before. Within the release's own cards,
-	// queueOrder decides.
-	const held = releaseHeldIds(live);
-	const queued = [
-		...ready.filter((t) => held.has(t.id)),
-		...ready.filter((t) => !held.has(t.id)),
-	];
+	const queued = releaseFirst(
+		live,
+		queueOrder(tasks).filter((t) => mayStart(t, o, now)),
+	);
 
 	const picked: ListedTask[] = [];
 

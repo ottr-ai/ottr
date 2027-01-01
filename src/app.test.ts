@@ -10707,6 +10707,13 @@ describe("a card that rides in a running merge (OTTR-1758)", () => {
 					},
 				]);
 			}
+			// The refusal comes before the save of the pictures: no file stays behind.
+			const picture = await send("steer", {
+				text: "see",
+				images: ["iVBORw0KGgo="],
+			});
+			expect(picture.status).toBe(409);
+			expect(existsSync(await store.imagesDir(t.id))).toBe(false);
 			expect(await store.getTask(t.id)).toEqual(before);
 		} finally {
 			carriedBy.delete(`p1/${t.id}`);

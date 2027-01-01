@@ -2219,6 +2219,27 @@ describe("mergeCompanions (OTTR-1758)", () => {
 		).toEqual([]);
 	});
 
+	test("an open finding of a live release rides before an older lead of it", () => {
+		const release = task({
+			releaseVersion: "v2.0.0",
+			stage: "merging",
+			queuedAt: 500,
+		});
+		const own = { followUpOf: release.id, createdAt: 300 };
+		const validated = merging({
+			...own,
+			queuedAt: 600,
+			prompt: "Needs validation: rate limiter bug",
+		});
+		const finding = merging({ ...own, queuedAt: 700 });
+		const lead = merging({ ...own, state: "running" });
+		const tasks = [release, validated, finding, lead];
+		expect(mergeCompanions(tasks, lead.id, batch)).toEqual([
+			finding,
+			validated,
+		]);
+	});
+
 	test("property: the eligible cards in queue order, cut at the limit", async () => {
 		// Each field is rarely off, so most cards stay eligible. A review or a release can
 		// hold the whole board, so those two are rarer still.
@@ -2249,6 +2270,7 @@ describe("mergeCompanions (OTTR-1758)", () => {
 			pushRetries: mostly(0, [1]),
 			pendingBy: fc.constantFrom<Task["pendingBy"]>(null, "user", "supervisor"),
 			pendingPrompt: fc.constantFrom<string | null>(null, null, ".", "do this"),
+			pendingImages: mostly<string[]>([], [["1.png"]]),
 			mergeBatch: mostly<Task["mergeBatch"]>(null, [
 				[],
 				[{ id: "other", base: "a", head: "b" }],
@@ -2299,6 +2321,7 @@ describe("mergeCompanions (OTTR-1758)", () => {
 						t.kind === "review" ||
 						t.holdUntil === 1_001 ||
 						(t.pendingBy === "user" && t.pendingPrompt === "do this") ||
+						t.pendingImages.length > 0 ||
 						t.pushRetries === 1 ||
 						t.mergeBatch?.length === 1;
 					const eligible =

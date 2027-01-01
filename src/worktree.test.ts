@@ -5667,8 +5667,7 @@ describe("unlinked worktree guards", () => {
 		};
 		const branch = (name: string, from: string) =>
 			must(main, "checkout", "-q", "-b", name, from);
-		const baseOf = (head: string, wt = main) =>
-			mergeCompanionBase(main, wt, head, "main");
+		const baseOf = (head: string) => mergeCompanionBase(main, head, "main");
 		const base = await commit("a.txt", "base");
 		await branch("card", "main");
 		expect(await baseOf("card")).toBeNull();
@@ -5677,17 +5676,6 @@ describe("unlinked worktree guards", () => {
 			batchCarried(main, { base, head }, lead, "main");
 		expect(await baseOf("card")).toBe(base);
 		expect(await baseOf("no-such-ref")).toBeNull();
-		// An ignored folder inside the checkout, as .worktrees is: its lost git link makes git
-		// answer for the main checkout.
-		const unlinked = join(main, "wt-card");
-		await expect(baseOf("card", unlinked)).rejects.toThrow("not a linked");
-		mkdirSync(unlinked);
-		writeFileSync(join(unlinked, ".gitignore"), "*\n");
-		writeFileSync(join(unlinked, "a.txt"), "not committed\n");
-		await expect(baseOf("card", unlinked)).rejects.toThrow("not a linked");
-		writeFileSync(join(main, "loose.txt"), "x\n");
-		expect(await baseOf("card")).toBeNull();
-		rmSync(join(main, "loose.txt"));
 		// The branch that holds the commit itself carries it too.
 		expect(await carried("card")).toBe(true);
 		await expect(carried("no-such-ref")).rejects.toThrow("no-such-ref");
