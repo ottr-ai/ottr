@@ -3337,20 +3337,12 @@ export function deleteServerRef(mainPath: string, ref: string): string | null {
 			// The root host's look, before any unlink: the refusal deletes nothing.
 			const probeFd = pinGitDir(mainPath);
 			fdStack.push(probeFd);
-			let packed: number;
-			try {
-				packed = openSync(
-					`/proc/self/fd/${probeFd}/packed-refs`,
-					constants.O_RDONLY | constants.O_NOFOLLOW,
-				);
-			} catch (err) {
-				if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-				packed = -1;
-			}
-			if (packed !== -1) {
-				closeSync(packed);
+			// A look, never an open: the open of a planted FIFO waits for a writer.
+			const packed = lstatSync(`/proc/self/fd/${probeFd}/packed-refs`, {
+				throwIfNoEntry: false,
+			});
+			if (packed !== undefined)
 				return `deleting ${ref}: "packed-refs" exists (the protected layout holds none; the supervisor's repair owns one that returns)`;
-			}
 		}
 		fdStack.push(pinGitDir(mainPath));
 		let parentFd = fdStack[0]!;

@@ -8973,6 +8973,7 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 		test("writeServerRef succeeds when the leaf lock releases inside the window", async () => {
 			const f = fixture();
 			try {
+				const tip = sha(f.main, "refs/heads/main");
 				const lockPath = join(gitdir(f.main), "refs/remotes/origin/main.lock");
 				writeFileSync(lockPath, "");
 				const child = Bun.spawn([
@@ -8982,7 +8983,6 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 					"sh",
 					lockPath,
 				]);
-				const tip = sha(f.main, "refs/heads/main");
 				// kills: src/worktree.ts:3186-3204 [CallExpression/WhileStatement] the
 				// retry loop re-opens the lock create; a mutant that refuses on the
 				// first EEXIST fails here
@@ -10573,34 +10573,38 @@ describe("deleteRemoteBranch (OTTR-800)", () => {
 	// a lock that only ever refuses passes a mutant that drops the wait. A child
 	// process releases git's leaf lock ~30 ms in; git's own core.filesRefLockTimeout
 	// retry then lands the delete (the root host's hardened delete takes no lock).
-	test("the tracking delete succeeds when the ref lock releases inside the window", async () => {
-		const f = fixture();
-		try {
-			pushCardBranch(f);
-			run(f.main, "fetch", "-q", "origin");
-			const lockPath = join(
-				f.main,
-				".git",
-				"refs/remotes/origin/ott/card.lock",
-			);
-			writeFileSync(lockPath, "");
-			const child = Bun.spawn([
-				"sh",
-				"-c",
-				'sleep 0.03; rm "$1"',
-				"sh",
-				lockPath,
-			]);
-			expect(await deleteRemoteBranch(f.main, "ott/card", f.bare)).toBeNull();
-			// The delete landed: the tracking ref is gone.
-			expect(() =>
-				run(f.main, "rev-parse", "refs/remotes/origin/ott/card"),
-			).toThrow();
-			expect(await child.exited).toBe(0);
-		} finally {
-			rmSync(f.dir, { recursive: true, force: true });
-		}
-	}, 60_000);
+	test.skipIf(process.platform === "win32")(
+		"the tracking delete succeeds when the ref lock releases inside the window",
+		async () => {
+			const f = fixture();
+			try {
+				pushCardBranch(f);
+				run(f.main, "fetch", "-q", "origin");
+				const lockPath = join(
+					f.main,
+					".git",
+					"refs/remotes/origin/ott/card.lock",
+				);
+				writeFileSync(lockPath, "");
+				const child = Bun.spawn([
+					"sh",
+					"-c",
+					'sleep 0.03; rm "$1"',
+					"sh",
+					lockPath,
+				]);
+				expect(await deleteRemoteBranch(f.main, "ott/card", f.bare)).toBeNull();
+				// The delete landed: the tracking ref is gone.
+				expect(() =>
+					run(f.main, "rev-parse", "refs/remotes/origin/ott/card"),
+				).toThrow();
+				expect(await child.exited).toBe(0);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		},
+		60_000,
+	);
 
 	// OTTR-1568 (operator decision): the root host's protected layout holds no
 	// packed-refs file, and the supervisor's repair owns one that returns. The
@@ -10615,17 +10619,26 @@ describe("deleteRemoteBranch (OTTR-800)", () => {
 				pushCardBranch(f);
 				run(f.main, "fetch", "-q", "origin");
 				run(f.main, "pack-refs", "--all", "--prune");
-				const cardSha = run(
-					f.main,
-					"rev-parse",
-					"refs/remotes/origin/ott/card",
-				);
+				const ref = "refs/remotes/origin/ott/card";
+				const packedTip = run(f.main, "rev-parse", ref);
+				const looseTip = run(f.main, "rev-parse", "refs/heads/main");
+				expect(looseTip).not.toBe(packedTip);
+				run(f.main, "update-ref", ref, looseTip);
+				const packedRefs = join(f.main, ".git", "packed-refs");
+
 				const err = await deleteRemoteBranch(f.main, "ott/card", f.bare);
-				expect(err).toContain("packed-refs");
-				// The refusal deleted nothing: the tracking ref still resolves.
-				expect(run(f.main, "rev-parse", "refs/remotes/origin/ott/card")).toBe(
-					cardSha,
+				expect(err).toContain('"packed-refs" exists');
+				// The refusal deleted neither shape.
+				expect(run(f.main, "rev-parse", ref)).toBe(looseTip);
+				expect(readFileSync(packedRefs, "utf8")).toContain(
+					`${packedTip} ${ref}`,
 				);
+
+				// Any entry at that name refuses, and nothing opens it.
+				rmSync(packedRefs);
+				symlinkSync("/nowhere", packedRefs);
+				expect(deleteServerRef(f.main, ref)).toContain('"packed-refs" exists');
+				expect(existsSync(join(f.main, ".git", ref))).toBe(true);
 			} finally {
 				rmSync(f.dir, { recursive: true, force: true });
 			}
