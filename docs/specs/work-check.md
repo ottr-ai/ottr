@@ -207,27 +207,37 @@ rule: every blocker stops the merge.
 - A direction older than the 20 stored runs is gone.
 - The order of directions is the order of the runs.
 
-## Provider limits and held verdicts (operator decision, 2027-01-01)
+## Provider limits and uncounted findings (operator decision, 2027-01-01)
 
 A provider's limit for parallel requests (z.ai 429, type 1302) stopped four cards on
-2027-01-01. Each stopped turn saw exactly 11 refusals in a row about 48 s apart: about
-18 s until the refusal, then omp's 30 s retry wait. That is omp's own cap: `retry.maxRetries`
-defaults to 10, so omp gives up after about 8 minutes. omp already waits correctly for
-this error; it only stops too early. The board's `extension/run.yml` overlay therefore
-sets `retry.maxRetries: 40`, and the operator caps parallel cards with the existing
-`maxTotal` setting. The two check roles are each other's fallback in the agent settings
-(AGEN-348), so a check model at its limit or refusal moves to the other model inside
-the run.
+2027-01-01. The measurements from the session files, 10-minute windows in UTC:
 
-A later failed check attempt must not lose an earlier attempt's parsed blockers
-(OTTR-1571). The flow keeps the last parsed verdict it could not apply — stale entries
-dropped at the citation retry, or a verdict an accounting rejection held — and after the
-attempt loop it applies it when the last attempt failed for any reason, a usage hold
-included, but only when at least one blocker remains for the agent: a raise the board
-accepted, or a carried blocker the verdict kept open (OTTR-1363's send-back). The card
-goes back to its agent at once, and the log names the attempt the blockers come from and
-the later failure. With no blocker left, the requeue, hold, or park stays as before, so a
-failed check never becomes a pass.
+| Window      | z.ai answers | of them 429 | useful |
+| ----------- | ------------ | ----------- | ------ |
+| 12-31 17:30 | 114          | 1           | 113    |
+| 12-31 16:50 | 153          | 25          | 128    |
+| 01-01 01:10 | 235          | 123         | 112    |
+| 01-01 01:20 | 186          | 90          | 96     |
+| 01-01 01:30 | 282          | 147         | 135    |
+| 01-01 01:40 | 232          | 114         | 118    |
+
+Each stopped turn saw exactly 11 refusals in a row about 48 s apart: about 18 s until
+the refusal, then omp's 30 s retry wait. That is omp's own cap: `retry.maxRetries`
+defaults to 10, so omp gives up after about 8 minutes. omp already waits correctly for
+this error; it only stops too early.
+
+The overlays `extension/run.yml` and `extension/check.yml` therefore set
+`retry.maxRetries: 40`; the work check and the review check load only
+`extension/check.yml`. The check's 30-minute limit still ends a longer row of refusals.
+The operator caps parallel cards with the existing `maxTotal` setting (16 since 04:00
+UTC: no refusals in the three hours after). The two check roles are each other's
+fallback in the agent settings (AGEN-348), so a check model at its limit or refusal
+moves to the other model inside the run.
+
+When a check run ends without a result and an earlier attempt of the same run had
+parsed findings, the failure ending writes each finding to the card log, one line each,
+with the words "not counted". Log only: no stored field, no verdict, no send-back. A
+check that runs again finds the same problems again.
 
 ## Error cases
 

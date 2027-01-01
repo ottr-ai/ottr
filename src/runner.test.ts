@@ -607,6 +607,33 @@ describe("buildOmpArgs", () => {
 		expect(existsSync(NO_DISCOVERY_CONFIG)).toBe(true);
 	});
 
+	// Proof the overlays load (Bun.YAML.parse pins only the file's content): the
+	// pinned omp itself must report the value. The operator ran it in the image:
+	// omp prints 10 without the file and 40 with it. An empty HOME keeps the
+	// machine's own agent config out of the read.
+	const ompBin = Bun.which("omp");
+	test.skipIf(!ompBin)(
+		"the pinned omp reads retry.maxRetries 40 from both overlays",
+		30_000,
+		() => {
+			if (ompBin === null) return; // skipped when omp is absent
+			for (const name of ["run.yml", "check.yml"]) {
+				const out = execFileSync(
+					ompBin,
+					[
+						"config",
+						"get",
+						"retry.maxRetries",
+						"--config",
+						join(dirname(NO_DISCOVERY_CONFIG), name),
+					],
+					{ env: { ...process.env, HOME: "" }, encoding: "utf8" },
+				).trim();
+				expect(out).toBe("40");
+			}
+		},
+	);
+
 	test("run.yml keeps print mode single-shot on the pinned omp 19.8.14", () => {
 		// A missing file makes every task run die at omp startup, so pin its presence too.
 		const path = join(dirname(NO_DISCOVERY_CONFIG), "run.yml");

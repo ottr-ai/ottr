@@ -5,3 +5,10 @@ memory:
   backend: off
 autolearn:
   enabled: false
+# `retry.maxRetries: 40` outlives a provider's limit for parallel requests (z.ai 429,
+# type 1302): omp waits 30 s between its retries there, and its default of 10 gave up
+# after about 8 minutes, which ended turns mid-work (2027-01-01, four cards). The work
+# check and the review check load only this file; the check's 30-minute limit still
+# ends a longer row of refusals.
+retry:
+  maxRetries: 40
