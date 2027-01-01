@@ -21,7 +21,7 @@ import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { readLayerUse, rebuildLayerUse } from "./layers.ts";
 import { signIns } from "./login.ts";
 import { bootedRunCgroups, type RunLimitsState } from "./runLimits.ts";
-import { createRunSink, type RunSink } from "./runner.ts";
+import { createRunSink, type RunSink, trackReport } from "./runner.ts";
 import type { KillExpect } from "./staleTurn.ts";
 import { describeWhen } from "./test/describeWhen.ts";
 import { uidFixtureDir } from "./test/uidFixture.ts";
@@ -3244,7 +3244,7 @@ describe("detach protocol", () => {
 		pid: number;
 		running: boolean;
 		startedAt: number;
-		result?: { exitCode: number | null; stderrTail: string };
+		result?: { exitCode: number | null; stderrTail: string; report?: object };
 		killed?: boolean;
 	}
 
@@ -3300,6 +3300,55 @@ describe("detach protocol", () => {
 			headers: { "x-otwr-token": "tok" },
 		});
 		expect(await again.json()).toEqual({ detached: 0 });
+	}, 30_000);
+
+	test("the end of a detached run carries its report, also what it said before the detach", async () => {
+		const reporter = join(dir, "reporter.js");
+		const go = join(dir, "reporter-go");
+		writeFileSync(
+			reporter,
+			`const ev = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+ev({ type: "session", id: "sess-1" });
+ev({ type: "message_start", message: { role: "assistant", provider: "zai", model: "glm" } });
+process.stdout.write("a plain line\\n");
+ev({ type: "tool_execution_start", toolName: "report_outcome", toolCallId: "c1", args: { status: "ready", summary: "did it" } });
+const t = setInterval(() => {
+	if (!require("node:fs").existsSync(process.argv[2])) return;
+	clearInterval(t);
+	ev({ type: "tool_execution_end", toolName: "report_outcome", toolCallId: "c1", isError: false, result: {} });
+	ev({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "Done." }] }] });
+}, 20);
+setTimeout(() => process.exit(9), 60000).unref();`,
+		);
+		const url = start({ ompPath: process.execPath, trackReport });
+		const res = await run(url, "tok", "r1", [reporter, go]);
+		const reader = res.body!.getReader();
+		let seen = "";
+		while (!seen.includes("report_outcome"))
+			seen += new TextDecoder().decode((await reader.read()).value);
+		await fetch(`${url}/detach`, {
+			method: "POST",
+			headers: { "x-otwr-token": "tok" },
+		});
+		await reader.cancel(); // the old server is gone
+		writeFileSync(go, "");
+		let entry: Entry | undefined;
+		await pollUntil(async () => {
+			entry = (await detachedList(url))[0];
+			return entry?.running === false;
+		}, "end");
+		expect(entry?.result?.exitCode).toBe(0);
+		expect(entry?.result?.report).toEqual({
+			sessionId: "sess-1",
+			model: "zai/glm",
+			outcome: { status: "ready", summary: "did it" },
+			asked: null,
+			proposed: null,
+			recorded: [],
+			approvalRefused: false,
+			sawTerminalEnd: true,
+			finalText: "Done.",
+		});
 	}, 30_000);
 
 	test("the board's own client takes no detached run for a lost worker", async () => {

@@ -918,9 +918,14 @@ const vmTokens = new VmTokens({
 		: null,
 });
 // OTTR-1197: one credential per classic run for the sandbox endpoint, issued at
-// dispatch and bound to the run's project and card. Memory only: a run's env
-// dies with the run, and a board restart rotates the boot token too.
-const runTokens = new RunTokens();
+// dispatch and bound to the run's project and card. The file lets a worker run that
+// goes on through a board restart keep its credentials (OTTR-1729).
+const runTokens = new RunTokens({
+	file: process.env.OTTR_SERVER_DATA_DIR
+		? join(resolve(process.env.OTTR_SERVER_DATA_DIR), "run-tokens.json")
+		: null,
+	boardToken: board.token,
+});
 /** The board's provider service; local merges await the same readiness as VM access. */
 let llmGateway: LlmGateway | null = null;
 const isolatedMergeHost = mergeTurnIsolationEnabled();

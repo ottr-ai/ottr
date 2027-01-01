@@ -262,7 +262,10 @@ protocol for its VM runs. Three token-authed routes (`x-otwr-token`, like
   child keeps running, and the abort handlers no longer kill it. The child's
   final result (exit code, stderr tail) is captured when it exits.
 - `GET /detached`: the detached runs as
-  `[{id, cwd, pid, running, startedAt, result?: {exitCode, stderrTail}}]`.
+  `[{id, cwd, pid, running, startedAt, result?: {exitCode, stderrTail, report?}}]`.
+  `report` is what the run's own events told (`RunReport`, src/types.ts): the
+  outcome, the question, the proposals, the model and the session. The worker
+  follows the events with the code of the server (`trackReport`, src/runner.ts).
   Entries live in memory and expire after 24 h. The expiry sweep deletes a
   finished entry after the 24 h and remembers the deleted id for the same 24 h.
   An entry whose child still runs past the 24 h stays listed: without it, the
@@ -281,15 +284,30 @@ The library exports `detachedRuns(url, token)` for the server and tests.
 `recoverRestarted`, before it settles an open worker turn (pid null) as lost,
 asks every configured worker for detached runs and matches one to the row by
 cwd (the row's worktree path). A match that still runs keeps the row open: the
-sweep pass polls it, and when the run finishes, the row settles through today's
-lost-and-resume path — the card resumes from the finished session and files the
-outcome, and the work the turn did is not thrown away. A match that already
-finished settles at once. No match keeps today's behavior. A detached
+sweep pass polls it. When the run finishes with a report, the card settles by it
+like after any other turn (OTTR-1729, `settleTakenOverRun`): no second turn, and
+the work check starts. Only the guards that compare the main checkouts with
+their state before the run stay off, because that state died with the old
+server. Without an outcome or a question (an older worker, a microVM run, a kill,
+a run limit) the row settles through the lost-and-resume path — the card resumes
+from the finished session, and the work the turn did is not thrown away. A run
+that finished during the restart settles in the same two ways. No match keeps
+today's behavior. A detached
 completion is never a worker failure: the resume it triggers does not count
 toward the lost-worker parking. Cancelling a re-bound row kills the detached
 run through `/detach/kill`. The server reaches the workers through the exported
 `detachedRuns(url, token)`; the loop takes it as an optional op, so tests inject
 it.
+
+The tools of a re-bound run keep working. `run-tokens.json` in the server-only
+state folder holds the sha256 digests of the run token and the board token of the
+newest turn of each card. A boot honors none of them by itself. It honors those of
+a turn whose run it re-binds, until that run ends or is stopped
+(`RunTokens.takeOver`, `revokeTurn`). The board token of an earlier boot opens
+only what the token of this boot opens.
+
+Limit: the card log has no lines from the restart to the end of the run. The
+session transcript has them.
 
 ### Mixed versions
 
@@ -348,7 +366,8 @@ fallback (a board without `GET /api/drain` keeps the legacy whole-board flow).
 6. `src/turn.test.ts` (or the app tests): boot recovery re-binds a detached run
    by cwd, keeps a running one open, settles a finished one without a worker
    loss, and leaves an unmatched row on today's lost path; a cancelled re-bound
-   row kills the detached run.
+   row kills the detached run. A real worker run that goes on through a restart
+   settles its card by its report, and its credentials end with it.
 
 ## Non-goals
 

@@ -1734,6 +1734,30 @@ function settleRunnerName(st: TurnSettle): string {
 	}
 }
 
+/** The result of this turn's ended worker run as the run's own events told it (OTTR-1729). Null
+ * when it holds neither an outcome nor a question (an older worker, a run limit, a death, a
+ * kill), and for a run older than the turn: a worker lists an ended run of an earlier turn of
+ * the same worktree for a day. */
+function reportedResult(
+	turn: Turn,
+	run: DetachedRun,
+	url: string,
+): RunResult | null {
+	const end = run.result;
+	if (run.startedAt < turn.startedAt || run.killed) return null;
+	if (end?.report === undefined || end.limitStop) return null;
+	if (end.report.outcome === null && end.report.asked === null) return null;
+	return {
+		...end.report,
+		exitCode: end.exitCode,
+		killed: false,
+		// The server that held this run's secrets is gone, so nothing could redact the tail.
+		stderrTail: "",
+		ranOn: `worker ${new URL(url).hostname}`,
+		...(end.provisionDrift ? { provisionDrift: end.provisionDrift } : {}),
+	};
+}
+
 /** Longest provider error a check failure message shows; a gateway can return a whole JSON body. */
 const PROVIDER_ERROR_MAX = 300;
 
@@ -2407,6 +2431,26 @@ type TurnDispatch = {
 	turn: Turn;
 };
 
+/** What the settle reads of the start of a run. A run that a restarted server took over has no
+ * more than this (OTTR-1729). */
+type SettleInput = Pick<
+	TurnInput,
+	"raw" | "pending" | "turnImages" | "imagePaths"
+> & { live: Pick<Task, "pendingBy"> };
+type SettleRoute = Pick<TurnRoute, "vmTurn" | "local" | "runModel">;
+type SettleDispatch = Omit<TurnDispatch, "handle"> & {
+	handle: Pick<TurnRunHandle, "done" | "url">;
+};
+
+/** A worker run that went on through a restart of the server, ended, and reported (OTTR-1729). */
+type TakenOverRun = {
+	turn: Turn;
+	result: RunResult;
+	url: string;
+	wt: string;
+	branch: string;
+};
+
 /** One turn's settle pass: the context the prepare and dispatch phases fixed, plus the
  * mutable state each settle helper reads and writes. Fields follow runTurn's original
  * locals; every helper keeps the statement order of its original block. */
@@ -2421,9 +2465,9 @@ type TurnSettle = {
 	header: TurnHeader;
 	idn: TurnIdentity;
 	loc: RunLocation;
-	input: TurnInput;
-	route: TurnRoute;
-	dispatch: TurnDispatch;
+	input: SettleInput;
+	route: SettleRoute;
+	dispatch: SettleDispatch;
 	mx: TurnRunShared;
 	openMeter: OpenRunMeter;
 	creditBlocked: () => boolean | Promise<boolean>;
@@ -3128,7 +3172,18 @@ export function createTurnLoop(
 	/** OTTR-454: worker runs re-bound after a restart, keyed "project/id". The sweep polls each
 	 * one and cancel kills it; nothing persists, so a server restart re-registers them from the
 	 * workers' answers in recoverRestarted. */
-	const detached = new Map<string, { url: string; runId: string }>();
+	const detached = new Map<
+		string,
+		{ url: string; runId: string; turnId: number }
+	>();
+	/** Ends the watch of a re-bound run that ended or gets killed, and its credentials with it. */
+	function dropDetached(project: string, id: string): void {
+		const key = `${project}/${id}`;
+		const watch = detached.get(key);
+		if (watch === undefined) return;
+		detached.delete(key);
+		ops.runTokens?.revokeTurn(project, id, watch.turnId);
+	}
 	/** Per card key, when the sweep last saw live proof (a run, check, or detached
 	 * entry). The phantom reconcile ages from this, not from the turn row's end: the
 	 * seconds between two check attempts hold no entry, and aging from endedAt would
@@ -3407,11 +3462,17 @@ export function createTurnLoop(
 		) {
 			const match = await matchDetached(t.worktree);
 			if (match) {
-				if (match.run.running) {
+				// A run that ended meanwhile settles by its report on the first sweep.
+				if (
+					match.run.running ||
+					reportedResult(turn, match.run, match.url) !== null
+				) {
 					detached.set(`${e.name}/${t.id}`, {
 						url: match.url,
 						runId: match.run.id,
+						turnId: turn.id,
 					});
+					ops.runTokens?.takeOver(e.name, t.id, turn.id);
 					await appendLog(
 						e.store,
 						t.id,
@@ -3720,12 +3781,14 @@ export function createTurnLoop(
 		// ponytail: the t && e lookup above turns a missing project or task into a null
 		// turn, so !e and !t are backstopped by !turn.
 		if (!e || !t || !turn || turn.endedAt !== null) {
-			detached.delete(key);
+			dropDetached(key.slice(0, sep), key.slice(sep + 1));
 			return false;
 		}
 		try {
+			if (run !== undefined && settleByReport(e, t, turn, run, watch.url))
+				return true;
 			await settleDetached(e, t, turn.id, run?.result?.limitStop);
-			detached.delete(key);
+			dropDetached(e.name, t.id);
 			// The settle wrote the card's frame (OTTR-884): report the edge so the
 			// sweep's publish covers it like a lost-row settle.
 			return true;
@@ -3736,6 +3799,31 @@ export function createTurnLoop(
 			logStoreError(e.store.name, err);
 		}
 		return false;
+	}
+
+	/** OTTR-1729: starts the normal settle of a taken-over run from its report. False when there
+	 * is none to settle by, and the caller resumes the card. */
+	function settleByReport(
+		e: TurnProject,
+		t: Task,
+		turn: Turn,
+		run: DetachedRun,
+		url: string,
+	): boolean {
+		const result = reportedResult(turn, run, url);
+		const { worktree: wt, branch } = t;
+		if (result === null || turn.kind !== "work" || !wt || !branch) return false;
+		const key = `${e.name}/${t.id}`;
+		// The claim keeps the card's place and its open row until the settle ends.
+		preparing.add(key);
+		dropDetached(e.name, t.id);
+		void runClaimedTurn(
+			e.name,
+			t.id,
+			{ e, store: e.store, task: t, key, kind: turn.kind, vm: false },
+			{ turn, result, url, wt, branch },
+		).catch((err: unknown) => logStoreError(e.name, err));
+		return true;
 	}
 
 	/** OTTR-454: poll every re-bound detached run first. Still running: leave its row to the
@@ -4839,7 +4927,7 @@ export function createTurnLoop(
 	 * round's queue overwrites the head, a settled round moves the base, so a mismatch
 	 * reads as stale and returns null (the rules keep today's behavior). Past
 	 * MAX_DELTA_RETRIES the verdict is "spent": auto-resumes park instead of requeueing. */
-	function deltaRoundRetry(task: Task, input: TurnInput): DeltaRetry | null {
+	function deltaRoundRetry(task: Task, input: SettleInput): DeltaRetry | null {
 		const text = input.pending;
 		if (
 			text === null ||
@@ -5719,6 +5807,7 @@ export function createTurnLoop(
 		name: string,
 		id: string,
 		claim: NonNullable<Awaited<ReturnType<typeof claimTurn>>>,
+		takenOver?: TakenOverRun,
 	): Promise<void> {
 		const { e, store, task, key, kind } = claim;
 		const log = async (line: string) => await appendLog(store, id, line);
@@ -5783,6 +5872,21 @@ export function createTurnLoop(
 		const creditBlocked = async () =>
 			await creditBlockedRun(store, id, key, log);
 		try {
+			if (takenOver !== undefined) {
+				mx.turn = takenOver.turn;
+				await settleTakenOverRun(
+					name,
+					e,
+					id,
+					task,
+					key,
+					takenOver,
+					mx,
+					openMeter,
+					creditBlocked,
+				);
+				return;
+			}
 			// OTTR-1463: a requeued work-check dispatch runs the check only: no agent
 			// run, no turn row, no steer. A queued user text overrides it — the normal
 			// turn below consumes the text, and the stale counter does not ride into
@@ -6013,6 +6117,76 @@ export function createTurnLoop(
 		ops.vmTokens?.revokeTask(name, id);
 	}
 
+	/** The header of a flow that goes on with a card without a new agent run: the requeued
+	 * check and the settle of a taken-over run. */
+	async function continuedHeader(
+		e: TurnProject,
+		id: string,
+		task: Task,
+	): Promise<Omit<TurnHeader, "turnLogOffset">> {
+		const settings = await e.store.getSettings();
+		const { target, sha, warning } = await ops.resolveTarget(
+			e.path,
+			// prepareTurnHeader's fetch policy: an existing worktree keeps its base.
+			!task.worktree || !task.branch,
+			settings.originUrl,
+			settings.targetBranch,
+			settings.originDefaultBranch,
+		);
+		if (warning) await appendLog(e.store, id, `! ${warning}`);
+		e.target = target;
+		return { settings, target, sha, base: task.base ?? sha };
+	}
+
+	/** OTTR-1729: the report of a taken-over run settles its card like that of any other run. This
+	 * rebuilds only what the settle reads of the start. The guards that compare the main
+	 * checkouts with their state before the run stay off: that state died with the old server. */
+	async function settleTakenOverRun(
+		name: string,
+		e: TurnProject,
+		id: string,
+		task: Task,
+		key: string,
+		run: TakenOverRun,
+		mx: TurnRunShared,
+		openMeter: OpenRunMeter,
+		creditBlocked: () => boolean | Promise<boolean>,
+	): Promise<void> {
+		const { store } = e;
+		const { turn } = run;
+		await settleTurnRun(
+			name,
+			e,
+			id,
+			task,
+			key,
+			turn.kind,
+			{
+				...(await continuedHeader(e, id, task)),
+				turnLogOffset: turn.logOffset ?? 0,
+			},
+			{ ...(await turnIdentityFlags(store, id, task)), sessionName: null },
+			{ special: false, wt: run.wt, branch: run.branch },
+			{
+				live: { pendingBy: turn.inputBy },
+				raw: turn.input,
+				pending: turn.input,
+				turnImages: [],
+				imagePaths: [],
+			},
+			{ vmTurn: false, local: false, runModel: turn.model },
+			{
+				handle: { done: Promise.resolve(run.result), url: run.url },
+				runMeter: null,
+				runStartedAt: turn.startedAt,
+				turn,
+			},
+			mx,
+			openMeter,
+			creditBlocked,
+		);
+	}
+
 	/** OTTR-1463: the check-only dispatch of a requeued work check: no agent run, no turn
 	 * row, no steer. Rebuilds the check context from the card's stored ready outcome
 	 * (workCheckReport) and runs the same attempt flow. A pass proceeds to the merge
@@ -6041,22 +6215,8 @@ export function createTurnLoop(
 		// Hosted credit stop: the dispatch point before the check run, like every
 		// dispatch point of the in-flow check.
 		if (await creditBlocked()) return;
-		const settings = await store.getSettings();
-		const { target, sha, warning } = await ops.resolveTarget(
-			e.path,
-			// prepareTurnHeader's fetch policy: an existing worktree keeps its base.
-			!task.worktree || !task.branch,
-			settings.originUrl,
-			settings.targetBranch,
-			settings.originDefaultBranch,
-		);
-		if (warning) await log(`! ${warning}`);
-		e.target = target;
 		const header: TurnHeader = {
-			settings,
-			target,
-			sha,
-			base: task.base ?? sha,
+			...(await continuedHeader(e, id, task)),
 			turnLogOffset:
 				statSync(await store.logPath(id), { throwIfNoEntry: false })?.size ?? 0,
 		};
@@ -9585,9 +9745,9 @@ export function createTurnLoop(
 		header: TurnHeader,
 		idn: TurnIdentity,
 		loc: RunLocation,
-		input: TurnInput,
-		route: TurnRoute,
-		dispatch: TurnDispatch,
+		input: SettleInput,
+		route: SettleRoute,
+		dispatch: SettleDispatch,
 		mx: TurnRunShared,
 		openMeter: OpenRunMeter,
 		creditBlocked: () => boolean | Promise<boolean>,
@@ -17873,7 +18033,7 @@ Do not push: the server pushes with its stored credentials.`;
 		reason: string,
 		watch: { url: string; runId: string },
 	): Promise<StopOutcome> {
-		detached.delete(`${store.name}/${id}`);
+		dropDetached(store.name, id);
 		try {
 			// ponytail: a watcher exists only because workerTarget answered at recovery,
 			// so the optional chain on the token cannot see null here.
@@ -18071,7 +18231,7 @@ Do not push: the server pushes with its stored credentials.`;
 	async function killDetachedWatch(e: TurnProject, id: string): Promise<void> {
 		const watch = detached.get(`${e.store.name}/${id}`);
 		if (watch === undefined) return;
-		detached.delete(`${e.store.name}/${id}`);
+		dropDetached(e.store.name, id);
 		try {
 			// ponytail: a watcher exists only because workerTarget answered at recovery,
 			// so the optional chain on the token cannot see null here.

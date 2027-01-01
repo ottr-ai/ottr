@@ -80,6 +80,7 @@ import type {
 	Next,
 	Outcome,
 	RecordedFinding,
+	RunReport,
 	RunResult,
 	Turn,
 	TurnKind,
@@ -1373,6 +1374,41 @@ export function newEventState(): EventState {
 	};
 }
 
+function reportOf(es: EventState): RunReport {
+	return {
+		sessionId: es.sessionId,
+		model: es.model,
+		outcome: es.outcome,
+		asked: es.asked,
+		proposed: es.proposed,
+		recorded: es.recorded,
+		approvalRefused: es.approvalRefused,
+		sawTerminalEnd: es.sawTerminalEnd,
+		finalText: es.finalText,
+	};
+}
+
+/** Follows the event lines of one run where it runs (OTTR-1729): the worker daemon still has the
+ * report when the server that read the stream is gone. The updates of a message or a tool make
+ * up most of a stream and carry nothing of the report, so they are never parsed. */
+export function trackReport(): {
+	line(raw: string): void;
+	report(): RunReport;
+} {
+	const es = newEventState();
+	return {
+		line: (raw) => {
+			if (/^\{"type":"(message|tool_execution)_update"/.test(raw)) return;
+			try {
+				applyEvent(es, JSON.parse(raw));
+			} catch {
+				// A plain log line.
+			}
+		},
+		report: () => reportOf(es),
+	};
+}
+
 function applyMessageStart(state: EventState, e: AnyRec): void {
 	const m = e.message;
 	if (
@@ -1920,15 +1956,7 @@ export function createRunSink(o: {
 			// Every path (local close, worker end, lost worker) settles here: release the held tail.
 			log.flush();
 			return {
-				sessionId: es.sessionId,
-				model: es.model,
-				outcome: es.outcome,
-				asked: es.asked,
-				proposed: es.proposed,
-				recorded: es.recorded,
-				approvalRefused: es.approvalRefused,
-				sawTerminalEnd: es.sawTerminalEnd,
-				finalText: es.finalText,
+				...reportOf(es),
 				// Patterns miss secrets with no known shape: also strip the values Ottr holds.
 				providerError:
 					es.providerError && redact(es.providerError, liveSecrets()),

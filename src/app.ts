@@ -6339,10 +6339,7 @@ export async function createApp(deps: AppDeps) {
 		bootToken: string | undefined = agent?.token,
 	): Response | null {
 		const token = req.headers.get("x-board-token");
-		const boot =
-			bootToken !== undefined &&
-			token !== null &&
-			secretsEqual(token, bootToken);
+		const boot = isBoardToken(token, bootToken);
 		const vm = boot ? null : (deps.vmTokens?.check(token) ?? null);
 		// OTTR-1006: a memory token is not an agent credential. A run that holds no boot
 		// token (a stripBoard retro run) still carries one, and it must file no cards,
@@ -6411,6 +6408,19 @@ export async function createApp(deps: AppDeps) {
 		return null;
 	}
 
+	/** True for this boot's token, and for the token of an earlier boot while a worker run of
+	 * that boot goes on under this server (OTTR-1729). */
+	function isBoardToken(
+		token: string | null,
+		bootToken: string | undefined,
+	): boolean {
+		if (token === null || bootToken === undefined) return false;
+		return (
+			secretsEqual(token, bootToken) ||
+			deps.runTokens?.isEarlierBoardToken(token) === true
+		);
+	}
+
 	/** OTTR-850: true when the request carries a live board or VM token, so the card it
 	 * files is agent-written (the extension's create_task), never the user's New task
 	 * form. The server reads the token itself; no client flag decides authorship.
@@ -6418,8 +6428,7 @@ export async function createApp(deps: AppDeps) {
 	function agentCardRequest(req: Request): boolean {
 		const token = req.headers.get("x-board-token");
 		if (token === null) return false;
-		if (deps.board !== undefined && secretsEqual(token, deps.board.token))
-			return true;
+		if (isBoardToken(token, deps.board?.token)) return true;
 		const vm = deps.vmTokens?.check(token) ?? null;
 		return vm !== null && vm.memoryOnly !== true;
 	}

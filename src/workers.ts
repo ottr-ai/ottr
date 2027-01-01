@@ -117,7 +117,7 @@ import {
 	turnHomesRoot,
 	uidCollisionNote,
 } from "./turnUid.ts";
-import type { RunResult } from "./types.ts";
+import type { RunReport, RunResult } from "./types.ts";
 import { stripGitAuthEnv, stripProxyCredentials } from "./worktree.ts";
 
 /**
@@ -284,6 +284,9 @@ export interface DetachedRun {
 		/** The daemon's own run-end notices (docs/specs/turn-resource-limits.md); they
 		 * never enter omp's stderr. */
 		workerNotes?: string[];
+		/** What the run reported, for the server that took it over (OTTR-1729); absent from a
+		 * daemon without trackReport. */
+		report?: RunReport;
 	};
 	killed?: boolean;
 }
@@ -326,6 +329,9 @@ export function serveWorker(opts: {
 	sweepKill?: typeof process.kill;
 	/** Only for tests: the expiry of /detached entries instead of 24 h. */
 	detachedTtlMs?: number;
+	/** Follows each run's event lines, so a detached run's end carries its report (OTTR-1729).
+	 * src/worker.ts injects the real one; tests omit it and the end carries none. */
+	trackReport?: () => ReportTracker;
 	/** Per-project turn identity (OTTR-994, docs/specs/worker-turn-uid-isolation.md): when set
 	 * (src/worker.ts, root daemons only), every turn with a project drops to its project's
 	 * uid, provisions into its turn home, and runs with a per-project HOME. Tests and
@@ -1204,6 +1210,7 @@ export function serveWorker(opts: {
 			rulesAtStart,
 			cgroupRoot: opts.cgroupRoot,
 			oomBefore,
+			tracker: opts.trackReport?.(),
 		});
 		request.signal.addEventListener("abort", killTree);
 		return new Response(stream, {
@@ -1609,6 +1616,11 @@ interface RunStreamState {
 	limitStop?: string;
 }
 
+interface ReportTracker {
+	line(raw: string): void;
+	report(): RunReport;
+}
+
 /** What openRunStream needs to wire one run's stream to its child and lifecycle helpers. */
 interface RunStreamArgs {
 	child: ChildProcess;
@@ -1634,6 +1646,7 @@ interface RunStreamArgs {
 	/** The OOM snapshot taken before the spawn; null when the container had no
 	 * readable memory.events at spawn time. */
 	oomBefore: OomSnapshot | null;
+	tracker: ReportTracker | undefined;
 }
 
 /** Feeds one omp stdout chunk through push a full line at a time; the tail stays in
@@ -1738,6 +1751,7 @@ function finishRun(
 			...oomField,
 			...limitField,
 			...notesField,
+			...(args.tracker ? { report: args.tracker.report() } : {}),
 		};
 	}
 	if (state.partial.length > 0) push(`${state.partial}\n`);
@@ -1772,7 +1786,10 @@ function openRunStream(args: RunStreamArgs): ReadableStream<Uint8Array> {
 			// Stryker progress rides the stream as one more event line (stryker.ts).
 			state.stopWatch = watchProgress(args.child.pid, push);
 			args.child.stdout?.on("data", (chunk: Buffer) =>
-				pushLines(state, chunk, push),
+				pushLines(state, chunk, (text) => {
+					args.tracker?.line(text);
+					push(text);
+				}),
 			);
 			// omp may die before reading stdin; a bare write would then crash us.
 			args.child.stdin?.on("error", () => {});

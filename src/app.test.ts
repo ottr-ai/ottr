@@ -40318,6 +40318,44 @@ describe("gate-slot endpoint", () => {
 		expect(await errorOf(gateGet)).toBe("this host only files cards");
 	});
 
+	test("a worker run of an earlier boot keeps its board access while it goes on (OTTR-1729)", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "ottr-earlier-boot-"));
+		try {
+			const card = await store.createTask("runs through a restart", null);
+			const turn = await store.startTurn(card.id, "work", "go", null);
+			const file = join(dir, "run-tokens.json");
+			const before = new RunTokens({ file, boardToken: "board-before" });
+			const runToken = before.issue({ project: "p1", taskId: card.id });
+			before.bindTurn(runToken, turn.id);
+
+			const now = new RunTokens({ file, boardToken: BOARD_TOKEN });
+			const m = await mount({
+				projects,
+				runTokens: now,
+				board: { url: "http://ottr:4852", token: BOARD_TOKEN },
+			});
+			const headers = { ...asRun(runToken), "x-board-token": "board-before" };
+			const status = async () =>
+				(await m.call("/api/gate-slot/status", {}, headers)).status;
+			expect(await status()).toBe(401);
+			now.takeOver("p1", card.id, turn.id);
+			expect(await status()).toBe(200);
+			// Its create_task still files an agent's card, never the user's.
+			const filed = await m.call(
+				"/api/projects/p1/tasks",
+				{ prompt: "found on the way" },
+				headers,
+			);
+			expect(filed.status).toBe(200);
+			const { id } = (await filed.json()) as { id: string };
+			expect((await store.getTask(id))?.promptAuthor).toBe("board");
+			now.revokeTurn("p1", card.id, turn.id);
+			expect(await status()).toBe(401);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	test("a wrong class or a negative waitMs refuse before the wall is consulted", async () => {
 		const token = runTokens.issue({ project: "p1", taskId: "P1-1" });
 		const badClass = await post(

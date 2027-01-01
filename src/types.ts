@@ -1110,6 +1110,21 @@ export interface RecordedFinding {
 	security: "critical" | "high" | null;
 }
 
+/** The part of a RunResult that the run's own events tell. A worker hands it over with the end
+ * of a run that outlived its server (OTTR-1729). */
+export type RunReport = Pick<
+	RunResult,
+	| "sessionId"
+	| "model"
+	| "outcome"
+	| "asked"
+	| "proposed"
+	| "recorded"
+	| "approvalRefused"
+	| "sawTerminalEnd"
+	| "finalText"
+>;
+
 /** What one omp process run produced. */
 export interface RunResult {
 	exitCode: number | null;

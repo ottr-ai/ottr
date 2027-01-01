@@ -113,6 +113,7 @@ import {
 	BACKGROUND_WAIT as RUNNER_BACKGROUND_WAIT,
 	startRun as realStartRun,
 	TOKEN_REVOKED,
+	trackReport,
 	WORKER_LOST,
 } from "./runner.ts";
 import { RunTokens } from "./runTokens.ts";
@@ -184,6 +185,7 @@ import type {
 	Outcome,
 	ProposalSummary,
 	RecordedFinding,
+	RunReport,
 	RunResult,
 	Task,
 	WorkCheckRun,
@@ -8697,8 +8699,8 @@ describe("turn release delta reviews", () => {
 			// unreviewed-publish finding five rounds running), so the invariant is pinned
 			// here: a future edit cannot reintroduce one silently. Four calls stand:
 			// the boot merge finisher, publishTargetHead (the publish and the delta gate
-			// share it), prepareTurnHeader, and the requeued check dispatch (OTTR-1463) —
-			// whose fetches are the one computed policy (an existing worktree keeps its
+			// share it), prepareTurnHeader, and continuedHeader (the requeued check dispatch of
+			// OTTR-1463 and the settle of a taken-over run) — whose fetches are the one computed policy (an existing worktree keeps its
 			// base, a fresh one fetches).
 			const source = turnSource;
 			// The needle is built in two parts so this test's own source never carries the
@@ -36693,6 +36695,7 @@ describe("detached re-bind after the restart", () => {
 	async function rebindSetup(
 		runs: () => DetachedRun[],
 		killed: { id: string; token: string | undefined }[] = [],
+		overrides: FixtureOps = {},
 	) {
 		return await setup({
 			// Cap 0: the sweep ticks settle but start no resumed run.
@@ -36705,8 +36708,288 @@ describe("detached re-bind after the restart", () => {
 			killDetached: async (_url: string, token, id) => {
 				killed.push({ id, token });
 			},
+			...overrides,
 		});
 	}
+
+	const REPORT: RunReport = {
+		sessionId: "sess-9",
+		model: "fake/default-model",
+		outcome: { status: "ready", summary: "did it" },
+		asked: null,
+		proposed: null,
+		recorded: [],
+		approvalRefused: false,
+		sawTerminalEnd: true,
+		finalText: "Done.",
+	};
+
+	/** The ended run of the open turn, as its worker lists it. */
+	function endedRun(
+		report: RunReport | undefined,
+		startedAt = Date.now(),
+	): DetachedRun {
+		const result = { exitCode: 0, stderrTail: "", ...(report && { report }) };
+		return {
+			id: "run-1",
+			cwd: WT,
+			pid: null,
+			running: false,
+			startedAt,
+			result,
+		};
+	}
+
+	/** One sweep, and then the whole settle that it started. */
+	async function sweepAndSettle(
+		loop: TurnLoop,
+		store: ProjectStore,
+		id: string,
+	) {
+		await loop.schedule();
+		await eventually(
+			async () => (await store.getTask(id))!.state !== "running",
+		);
+		await eventually(() => loop.slotsUsed() === 0);
+		const turns = await store.listTurns(id);
+		return { card: (await store.getTask(id))!, turns };
+	}
+
+	test("a run that ended before the boot settles its card by its report, without a second turn", async () => {
+		const { store, record, loop } = await rebindSetup(() => [endedRun(REPORT)]);
+		const task = await seededWorkerRow(store);
+
+		await loop.recoverRestarted();
+		expect((await store.getTask(task.id))!.state).toBe("running");
+
+		const { card, turns } = await sweepAndSettle(loop, store, task.id);
+		expect([card.stage, card.state, card.needsReason]).toEqual([
+			"merging",
+			"queued",
+			null,
+		]);
+		expect(turns).toHaveLength(1);
+		expect(turns[0]).toMatchObject({
+			outcome: "ready",
+			summary: "did it",
+			error: null,
+			ranOn: "worker worker-a",
+		});
+		expect(record.runs).toHaveLength(0);
+	});
+
+	test("an end without a usable report resumes or parks the card, as before", async () => {
+		const ended = endedRun(REPORT);
+		const limitStop = "scratch dir holds 9 GiB, above the 8 GiB cap";
+		const ends: [DetachedRun, "queued" | "needs_you"][] = [
+			[endedRun(undefined), "queued"],
+			[endedRun({ ...REPORT, outcome: null }), "queued"],
+			[{ ...ended, killed: true }, "queued"],
+			[{ ...ended, result: { ...ended.result!, limitStop } }, "needs_you"],
+		];
+		for (const [end, state] of ends) {
+			let running = true;
+			const { store, loop } = await rebindSetup(() => [
+				{ ...end, startedAt: Date.now(), running },
+			]);
+			const task = await seededWorkerRow(store);
+			await loop.recoverRestarted();
+			running = false;
+
+			const { card, turns } = await sweepAndSettle(loop, store, task.id);
+			expect([card.stage, card.state]).toEqual(["in_progress", state]);
+			expect(turns.map((t) => t.outcome)).toEqual([null]);
+		}
+	});
+
+	test("the report of an earlier turn's run never settles the open turn", async () => {
+		let startedAt = 0;
+		const { store, loop } = await rebindSetup(() => [
+			endedRun(REPORT, startedAt),
+		]);
+		const task = await seededWorkerRow(store);
+		startedAt = (await store.listTurns(task.id))[0]!.startedAt - 1;
+
+		await loop.recoverRestarted();
+
+		expect((await store.listTurns(task.id))[0]).toMatchObject({
+			outcome: null,
+			error: RESTART_ERROR,
+		});
+		expect((await store.getTask(task.id))!.stage).toBe("in_progress");
+	});
+
+	test("a message to a taken-over run rides the next turn", async () => {
+		const { store, loop } = await rebindSetup(() => [endedRun(REPORT)]);
+		const task = await seededWorkerRow(store);
+		await loop.recoverRestarted();
+		await store.updateTask(task.id, {
+			pendingPrompt: "also fix the docs",
+			pendingBy: "user",
+		});
+
+		const { card, turns } = await sweepAndSettle(loop, store, task.id);
+		expect([card.stage, card.state, card.pendingPrompt]).toEqual([
+			"in_progress",
+			"queued",
+			"also fix the docs",
+		]);
+		expect(turns[0]!.outcome).toBe("ready");
+	});
+
+	test("the question of a taken-over run parks its card with the question", async () => {
+		const asked = [
+			{
+				question: "Which color?",
+				options: [{ label: "Red" }, { label: "Blue" }],
+				multi: false,
+				recommended: null,
+				text: false,
+			},
+		];
+		const { store, loop } = await rebindSetup(() => [
+			endedRun({ ...REPORT, outcome: null, asked }),
+		]);
+		const task = await seededWorkerRow(store);
+		await loop.recoverRestarted();
+
+		const { card } = await sweepAndSettle(loop, store, task.id);
+		expect(card.state).toBe("needs_you");
+		expect(card.asked).toMatchObject(asked);
+	});
+
+	test("a taken-over run whose settle fails parks its card and closes its turn", async () => {
+		const { store, loop } = await rebindSetup(() => [endedRun(REPORT)], [], {
+			resolveTarget: async () => {
+				throw new Error("git is gone");
+			},
+		});
+		const task = await seededWorkerRow(store);
+		await loop.recoverRestarted();
+
+		const { card, turns } = await sweepAndSettle(loop, store, task.id);
+		expect([card.state, card.needsReason]).toEqual([
+			"needs_you",
+			"Tracker error: git is gone",
+		]);
+		expect(turns[0]!.endedAt).not.toBeNull();
+	});
+
+	test.each(["report", "resume", "stop", "cancel"])(
+		"the credentials of a taken-over run end with it: %s",
+		async (end) => {
+			const calls: unknown[][] = [];
+			class RecordedTokens extends RunTokens {
+				override takeOver(...turn: [string, string, number]) {
+					calls.push(["takeOver", ...turn]);
+				}
+				override revokeTurn(...turn: [string, string, number]) {
+					calls.push(["revokeTurn", ...turn]);
+				}
+			}
+			let running = true;
+			const { store, projects, loop } = await rebindSetup(
+				() => [
+					{
+						...endedRun(end === "report" ? REPORT : undefined),
+						...(running ? { running, result: undefined } : {}),
+					},
+				],
+				[],
+				{ runTokens: new RecordedTokens() },
+			);
+			const task = await seededWorkerRow(store);
+			const turn = [
+				store.name,
+				task.id,
+				(await store.listTurns(task.id))[0]!.id,
+			];
+			await loop.recoverRestarted();
+			await loop.schedule();
+			expect(calls).toEqual([["takeOver", ...turn]]);
+
+			running = false;
+			const e = projects.get(store.name)!;
+			if (end === "stop") await loop.stopTurn(e, task.id);
+			else if (end === "cancel") await loop.cancel(e, task.id, false);
+			else await sweepAndSettle(loop, store, task.id);
+			expect(calls).toEqual([
+				["takeOver", ...turn],
+				["revokeTurn", ...turn],
+			]);
+		},
+	);
+
+	test("a real worker run that goes on through a restart settles its card by its report", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "ottr-taken-over-"));
+		const omp = join(cwd, "omp.js");
+		const go = join(cwd, "go");
+		writeFileSync(
+			omp,
+			`const ev = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+ev({ type: "session", id: "sess-9" });
+const t = setInterval(() => {
+	if (!require("node:fs").existsSync(process.argv[2])) return;
+	clearInterval(t);
+	const call = { toolName: "report_outcome", toolCallId: "c1" };
+	ev({ type: "tool_execution_start", ...call, args: { status: "ready", summary: "did it" } });
+	ev({ type: "tool_execution_end", ...call, isError: false, result: {} });
+	ev({ type: "agent_end", messages: [] });
+}, 20);
+setTimeout(() => process.exit(9), 60000).unref();`,
+		);
+		const worker = serveWorker({
+			port: 0,
+			token: "tok",
+			ompPath: process.execPath,
+			trackReport,
+		});
+		const url = `http://127.0.0.1:${worker.port}`;
+		const target = { urls: [url], token: "tok" };
+		try {
+			const { store, record, loop } = await setup({
+				maxTotalRuns: () => 0,
+				workerTarget: target,
+				detachedRuns,
+			});
+			const task = await seededWorkerRow(store);
+			await store.updateTask(task.id, { worktree: cwd });
+			const lines: string[] = [];
+			const old = runWorker(
+				{ id: "run-1", argv: [omp, go], cwd, stdin: "", env: {} },
+				target,
+				{
+					...createRunSink({ logPath: join(cwd, "old.log"), dataRoot: cwd }),
+					line: (l) => void lines.push(l),
+				},
+			);
+			await eventually(() => lines.length > 0);
+			await fetch(`${url}/detach`, {
+				method: "POST",
+				headers: { "x-otwr-token": "tok" },
+			});
+			old.kill(); // like the end of the old board: only its connection drops
+			await old.done;
+
+			await loop.recoverRestarted();
+			await loop.schedule();
+			expect((await store.getTask(task.id))!.state).toBe("running");
+			writeFileSync(go, "");
+			await eventually(async () => {
+				await loop.schedule();
+				return (await store.getTask(task.id))!.stage === "merging";
+			});
+			const turns = await store.listTurns(task.id);
+			expect(turns.map((t) => [t.outcome, t.summary])).toEqual([
+				["ready", "did it"],
+			]);
+			expect(record.runs).toHaveLength(0);
+		} finally {
+			await killDetached(url, "tok", "run-1").catch(() => {});
+			await worker.stop(true);
+			rmSync(cwd, { recursive: true, force: true, maxRetries: 5 });
+		}
+	}, 30_000);
 
 	test("recoverRestarted re-binds a running detached run and leaves the card running", async () => {
 		const running = true;

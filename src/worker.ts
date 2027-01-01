@@ -8,6 +8,7 @@ import {
 import { limitGpuDevice } from "./gpuDevice.ts";
 import { auditProvisioned, rulesDirEntries } from "./provision.ts";
 import { bootRunCgroups, parseRunLimits } from "./runLimits.ts";
+import { trackReport } from "./runner.ts";
 import {
 	formatBytes,
 	sweepTmpDirsLogged,
@@ -85,6 +86,7 @@ if (import.meta.main) {
 		auditProvisioned: (sinceMs, rulesAtStart) =>
 			auditProvisioned(homedir(), sinceMs, rulesAtStart),
 		rulesAtStart: () => rulesDirEntries(homedir()),
+		trackReport,
 		// OTTR-994: root daemons give every turn its project's uid and turn home
 		// (docs/specs/worker-turn-uid-isolation.md).
 		turnUid: isolationEnabled()

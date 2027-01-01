@@ -352,7 +352,8 @@ omp. Two parts do the work:
      workers' `omp` children keep running, and the new server's boot recovery
      re-binds them to their open turns (a running run wins over an ended one of
      the same worktree), so no turn is lost and nothing is
-     requeued for the restart. The recreate or restart clears every in-memory
+     requeued for the restart. Such a turn keeps its board tools, and its report
+     settles its card (docs/specs/rolling-restart.md). The recreate or restart clears every in-memory
      hold, so no undrain is needed. When the server's image is unchanged and no
      seed waits, no server step runs.
    - When the server step defers (a local turn that runs at the idle check, a
@@ -1335,9 +1336,9 @@ listener still accepts a connection). It prints `PASS` or `FAIL` for each case, 
   network alias). No allowlist covers that host, so the board opens it to one
   request only: filing a card with the token it hands every task session
   (`OTTR_BOARD_TOKEN`, new on each board start). Without the token it answers
-  401, and every other route there answers 403, even with the token. A turn
-  that outlives a board restart holds a stale token: its card filing fails
-  with 401.
+  401, and every other route there answers 403, even with the token. A worker
+  turn that outlives a board restart keeps its access until its run ends
+  (docs/specs/rolling-restart.md).
 - Server: `OTTR_GITHUB_HOST` names the GitHub host of the board. The default
   is `github.com`, and an empty value keeps the default. You can also set it
   in Settings → GitHub → GitHub host; a saved value wins over the env

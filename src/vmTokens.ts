@@ -1,12 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import {
-	mkdirSync,
-	readFileSync,
-	renameSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs";
-import { dirname } from "node:path";
+import { readTokenFile, writeTokenFile } from "./tokenFile.ts";
 
 /** What one per-turn microVM token opens: the card's own branch, project and worktree. */
 export interface VmGrant {
@@ -167,48 +160,13 @@ export class VmTokens {
 	}
 
 	private load(file: string): void {
-		let text: string;
-		try {
-			text = readFileSync(file, "utf8");
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
-			console.warn(`! VM token file unreadable (${file}): ${String(err)}`);
-			return;
-		}
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(text);
-		} catch {
-			// A torn file cannot happen (atomic rename); a corrupt one starts empty: the VM turns
-			// it named fail their next push with 401 instead of the board failing to boot.
-			console.warn(`! VM token file is not JSON (${file}); starting empty`);
-			return;
-		}
-		if (typeof parsed !== "object" || parsed === null) return;
-		for (const [k, v] of Object.entries(parsed)) {
+		for (const [k, v] of readTokenFile(file, "VM token")) {
 			const g = parseGrant(v);
 			if (HEX64.test(k) && g !== null) this.grants.set(k, g);
 		}
 	}
 
-	/**
-	 * Best effort, never throws: memory is authoritative for this process, and a failed write
-	 * only costs the tokens a board restart would keep. A throw here would fail a turn's settle.
-	 * Temp file + rename, so a crash mid-write never leaves a torn file; mode 0600 from create.
-	 */
 	private save(): void {
-		const file = this.file;
-		if (file === null) return;
-		const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-		try {
-			mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-			writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.grants)), {
-				mode: 0o600,
-			});
-			renameSync(tmp, file);
-		} catch (err) {
-			rmSync(tmp, { force: true });
-			console.warn(`! VM token file write failed (${file}): ${String(err)}`);
-		}
+		if (this.file !== null) writeTokenFile(this.file, "VM token", this.grants);
 	}
 }
