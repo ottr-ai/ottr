@@ -37610,25 +37610,65 @@ describe("per-runner drain gates (OTTR-454)", () => {
 		expect(record.runs).toHaveLength(1);
 	});
 
-	test("a drain that lands while the turn prepares parks the card", async () => {
-		// Race path: the hold covers every worker only after the claim. Dispatching
-		// would be fail-open, so the prepared turn parks for a human instead.
+	test("a drain that lands while the turn prepares puts the card back into the queue", async () => {
+		// Race path: the hold covers every worker only after the claim. A dispatch would be
+		// fail-open, and the hold ends by itself, so nobody has to answer the card.
 		let drained = false;
+		let held = false;
 		const { store, record, loop } = await setup({
 			commitsAhead: async () => 0,
 			workerTarget: { urls: ["http://worker-a:8787"] },
 			drainedRunner: (id) => drained && id === "worker-a",
 			resolveTarget: async () => {
-				drained = true; // the update holds the runner mid-prepare
+				drained = !held; // the update holds the runner mid-prepare
+				held = true;
+				return { target: "origin/main", sha: "sha0", warning: null };
+			},
+		});
+		const task = await store.createTask("queued work");
+		await store.updateTask(task.id, {
+			pendingPrompt: "also fix the docs",
+			pendingBy: "user",
+		});
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs).toHaveLength(0);
+		expect(await store.getTask(task.id)).toMatchObject({
+			state: "queued",
+			needsReason: null,
+			pendingPrompt: "also fix the docs",
+		});
+		expect(await store.listTurns(task.id)).toHaveLength(0);
+		expect(await logText(store, task.id)).toContain(
+			"worker-a is drained for an image update: the card waits in the queue",
+		);
+
+		drained = false;
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs).toHaveLength(1);
+		expect((await store.listTurns(task.id))[0]!.input).toBe(
+			"also fix the docs",
+		);
+	});
+
+	test("a cancel during that hold keeps the card", async () => {
+		let drained = false;
+		const { store, record, loop } = await setup({
+			workerTarget: { urls: ["http://worker-a:8787"] },
+			drainedRunner: (id) => {
+				if (!drained || id !== "worker-a") return false;
+				// It lands after the turn's own cancel check, before the card goes back.
+				void store.updateTask(task.id, { cancelledAt: 1, state: "idle" });
+				return true;
+			},
+			resolveTarget: async () => {
+				drained = true;
 				return { target: "origin/main", sha: "sha0", warning: null };
 			},
 		});
 		const task = await store.createTask("queued work");
 		await loop.runTurn(store.name, task.id);
 		expect(record.runs).toHaveLength(0);
-		const card = await store.getTask(task.id);
-		expect(card?.state).toBe("needs_you");
-		expect(card?.needsReason).toContain("Every worker is unavailable");
+		expect((await store.getTask(task.id))!.state).toBe("idle");
 	});
 
 	test("a local drain defers a merge turn but a worker turn still starts", async () => {
@@ -37768,9 +37808,9 @@ describe("/tmp free-space gates (OTTR-754)", () => {
 		);
 	});
 
-	test("a /tmp hold that lands while the turn prepares parks with the runner's space", async () => {
+	test("a /tmp hold that lands while the turn prepares puts the card back, and the log names the space", async () => {
 		// Race path, mirror of the drain test: the hold covers the only worker after
-		// the claim, so the prepared turn parks and the reason names the runner's space.
+		// the claim. The start gate then holds the card and writes the same line on it.
 		let full = false;
 		const { store, record, loop } = await setup({
 			commitsAhead: async () => 0,
@@ -37787,11 +37827,18 @@ describe("/tmp free-space gates (OTTR-754)", () => {
 		const task = await store.createTask("queued work");
 		await loop.runTurn(store.name, task.id);
 		expect(record.runs).toHaveLength(0);
-		const card = await store.getTask(task.id);
-		expect(card?.state).toBe("needs_you");
-		expect(card?.needsReason).toContain(
-			"The temp disk (/tmp) of worker-a is full (512 MiB free)",
+		expect((await store.getTask(task.id))!.state).toBe("queued");
+		expect(await logText(store, task.id)).toContain(
+			"The temp disk (/tmp) of worker-a is full (512 MiB free): the card waits in the queue",
 		);
+
+		await loop.scheduleTick();
+		await flushPromises();
+		expect(record.runs).toHaveLength(0);
+		expect(await store.getTask(task.id)).toMatchObject({
+			state: "queued",
+			needsReason: "The temp disk (/tmp) of worker-a is full (512 MiB free)",
+		});
 	});
 
 	test("an apt disk-failure reason names the free /tmp of the runner it ran on", async () => {
@@ -42147,6 +42194,24 @@ describe("microVM dispatch (OTTR-532)", () => {
 		await loop.runTurn(store.name, task.id);
 		expect(calls).toHaveLength(0);
 		expect((await store.getTask(task.id))!.state).toBe("queued");
+	});
+
+	test("a hold on the runner that lands while the turn prepares puts the card back", async () => {
+		let drained = false;
+		const { store, loop, calls } = await vmSetup({
+			drainedRunner: (id) => drained && id === "vm-runner",
+			resolveTarget: async () => {
+				drained = true;
+				return { target: "origin/main", sha: "sha0", warning: null };
+			},
+		});
+		const task = await store.createTask("queued work");
+		await loop.runTurn(store.name, task.id);
+		expect(calls).toHaveLength(0);
+		expect(await store.getTask(task.id)).toMatchObject({
+			state: "queued",
+			needsReason: null,
+		});
 	});
 
 	test("busy requeues the card as it was, outside the lost streak; the next dispatch clears the mark", async () => {

@@ -8920,6 +8920,7 @@ export function createTurnLoop(
 		const start = await gateTurnStart(
 			store,
 			id,
+			task,
 			picked.vmTurn,
 			picked.worker,
 			execModel,
@@ -9098,49 +9099,53 @@ export function createTurnLoop(
 		);
 	}
 
-	/** The prepared turn's workers all dropped out (drained, or /tmp below the free-space
-	 * limit): park for a human instead of dispatching to a dead pool or falling back to the
-	 * server. A hold that lands after this point cannot strand the turn: the update script
-	 * counts every live run on the runner (the entry's url) before it recreates.
-	 * True when the card parked. */
-	async function parkUnavailableWorkers(
+	/** A dispatch that could not start leaves the card as it was before the claim: no turn
+	 * row, its reply still waits. A cancel or stop that landed meanwhile owns the card. */
+	async function backToQueue(
 		store: ProjectStore,
 		id: string,
-		vmTurn: boolean,
+		task: Pick<Task, "needsReason" | "asked">,
+	): Promise<void> {
+		await store.transaction(async () => {
+			const cur = await store.getTask(id);
+			if (cur && cur.cancelledAt === null && cur.state === "preparing")
+				await store.updateTask(id, {
+					state: "queued",
+					needsReason: task.needsReason,
+					asked: task.asked,
+				});
+		});
+		ops.publishSoon();
+	}
+
+	/** The prepared turn's workers all dropped out (drained, or /tmp below the free-space
+	 * limit): the card waits in the queue, where the start gate holds it until one is back.
+	 * Never a dispatch to a dead pool, and never the server instead. A hold that lands after
+	 * this point cannot strand the turn: the update script counts every live run on the
+	 * runner (the entry's url) before it recreates. True when the card went back. */
+	async function requeueWithoutWorker(
+		store: ProjectStore,
+		id: string,
+		task: Task,
 		worker: WorkerTarget | null,
 		log: (line: string) => void | Promise<void>,
 	): Promise<boolean> {
 		if (worker === null || worker.urls.some(workerUrlUsable)) return false;
-		if (vmTurn) {
-			await parkBeforeRun(
-				store,
-				id,
-				"The microVM runner is drained for an image update, so the turn did not start. The update undrains it when its roll ends; reply to retry.",
-				log,
-			);
-			return true;
-		}
-		// OTTR-754: the park names each runner's cause, so the card reports the
-		// space problem itself instead of a generic "unavailable".
-		const causes = unavailableWorkerCauses(worker);
-		const why =
-			causes.length > 0 ? causes.join("; ") : "no runner is available";
-		await parkBeforeRun(
-			store,
-			id,
-			`Every worker is unavailable, so the turn did not start: ${why}. The update undrains a drained worker when its roll ends, and the /tmp warning clears when space returns; reply to retry.`,
-			log,
+		await log(
+			`- ${unavailableWorkerCauses(worker).join("; ")}: the card waits in the queue`,
 		);
+		await backToQueue(store, id, task);
 		return true;
 	}
 
 	/** The worker target with drained runners dropped; fail closed on an empty list
-	 * (a drain landed while the turn prepared): park instead of dispatching to a drained
-	 * worker or falling back to the server. Null: the turn stopped. Null `liveWorker`:
+	 * (a drain landed while the turn prepared): the card goes back to the queue, never to a
+	 * drained worker or the server. Null: the turn stopped. Null `liveWorker`:
 	 * a local run, the turn goes on. */
 	async function gateTurnStart(
 		store: ProjectStore,
 		id: string,
+		task: Task,
 		vmTurn: boolean,
 		worker: WorkerTarget | null,
 		execModel: string | null,
@@ -9156,8 +9161,7 @@ export function createTurnLoop(
 			);
 			return null;
 		}
-		if (await parkUnavailableWorkers(store, id, vmTurn, worker, log))
-			return null;
+		if (await requeueWithoutWorker(store, id, task, worker, log)) return null;
 		const liveWorker =
 			worker === null
 				? null
@@ -9937,17 +9941,7 @@ export function createTurnLoop(
 		await log(
 			`- ${WORKER_BUSY}; the card waits in the queue for a free microVM`,
 		);
-		await store.transaction(async () => {
-			const cur = await store.getTask(id);
-			// A cancel or stop that landed meanwhile owns the card.
-			if (cur && cur.cancelledAt === null && cur.state === "preparing")
-				await store.updateTask(id, {
-					state: "queued",
-					needsReason: task.needsReason,
-					asked: task.asked,
-				});
-		});
-		ops.publishSoon();
+		await backToQueue(store, id, task);
 		return false;
 	}
 

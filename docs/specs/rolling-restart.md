@@ -150,7 +150,9 @@ login.
 - Work turns with a worker target: `startRun` gets the target's urls filtered
   by `drainedRunner(hostname)`; a drained worker never receives a dispatch.
   Before the synchronous claim, if every url is drained, the turn does not
-  start (the card stays queued; the next schedule tick retries).
+  start (the card stays queued; the next schedule tick retries). When the last
+  url gets its hold while the turn prepares, the card goes back to the queue as
+  it was before the claim, and the card log names the cause.
 - Local turns (merge, retro, board check, release publish, work turns with no
   worker target): before the synchronous claim, `drainedRunner("local")`
   defers the start. No board-check exception here: `local` drain is an
