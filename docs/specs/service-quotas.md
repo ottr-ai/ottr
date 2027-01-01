@@ -434,7 +434,7 @@ Accept: application/json
 
 The header describes a resolved secret, not a literal credential.
 The request has no body or query parameters.
-The OpenAPI server base is `/v2`, and the operation requires HTTP bearer authentication. [P2][pixellab-v2]
+The OpenAPI server base is `https://api.pixellab.ai/v2`, and the operation requires HTTP bearer authentication. [P2][pixellab-v2]
 Use v2 explicitly, without a fallback to v1.
 The v1 endpoint has a root `usd` value, not the v2 subscription envelope. [P3][pixellab-v1]
 Both published schemas label their version `dev`, not a stability guarantee.
@@ -875,7 +875,7 @@ const response = await fetch("https://api.pixellab.ai/v2/openapi.json", {
 assert.equal(response.status, 200);
 const api = await response.json();
 const op = api.paths["/balance"].get;
-assert.equal(api.servers[0].url, "/v2");
+assert.equal(new URL(api.servers[0].url, "https://api.pixellab.ai").href, "https://api.pixellab.ai/v2");
 assert.ok(op.security.some(s => "HTTPBearer" in s));
 assert.deepEqual(Object.keys(op.responses).sort(), ["200", "401"]);
 for (const [name, value] of [

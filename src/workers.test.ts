@@ -769,10 +769,14 @@ describe("serveWorker", () => {
 			const saved = process.env.PIXELLAB_API_TOKEN;
 			process.env.PIXELLAB_API_TOKEN = ambient;
 			try {
-				const url = start({ ompPath: process.execPath });
+				const workerToken = crypto.randomUUID();
+				const url = start({ ompPath: process.execPath, token: workerToken });
 				const res = await fetch(`${url}/run`, {
 					method: "POST",
-					headers: { "content-type": "application/json" },
+					headers: {
+						"content-type": "application/json",
+						"x-otwr-token": workerToken,
+					},
 					body: JSON.stringify({
 						id: `r-service-quota-${source}`,
 						argv: [envDumpPath],

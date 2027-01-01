@@ -739,7 +739,6 @@ export async function releaseLineBlocked(
 	}
 	// No base ref: fail closed — nothing to compare against.
 	const rev = Bun.spawnSync(["git", "rev-parse", "--verify", "origin/main"], {
-		env: process.env,
 		cwd: wt,
 		env: childDatabaseEnv(),
 		stdin: "ignore",
@@ -753,7 +752,6 @@ export async function releaseLineBlocked(
 	const listed = Bun.spawnSync(
 		["git", "ls-tree", "--name-only", "origin/main", "--", "bun.lock"],
 		{
-			env: process.env,
 			cwd: wt,
 			env: childDatabaseEnv(),
 			stdin: "ignore",
@@ -767,7 +765,6 @@ export async function releaseLineBlocked(
 		const shown = Bun.spawnSync(
 			["git", "cat-file", "blob", "origin/main:bun.lock"],
 			{
-				env: process.env,
 				cwd: wt,
 				env: childDatabaseEnv(),
 				stdin: "ignore",

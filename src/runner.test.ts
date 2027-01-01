@@ -288,9 +288,9 @@ describe("childEnv", () => {
 		}
 	});
 
-	test("service quota filtering preserves unrelated explicit environment entries", () => {
+	test("service quota filtering preserves unrelated explicit environment entries", async () => {
 		const example = crypto.randomUUID();
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.dictionary(
 					fc.stringMatching(/^QUOTA_TEST_[A-Z]{1,8}$/),

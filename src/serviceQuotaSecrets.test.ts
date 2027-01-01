@@ -139,8 +139,8 @@ describe("service quota startup credential", () => {
 		}
 	});
 
-	test("filter removes only the reserved name and is idempotent", () => {
-		fc.assert(
+	test("filter removes only the reserved name and is idempotent", async () => {
+		await fc.assert(
 			fc.property(
 				fc.dictionary(fc.string(), fc.option(fc.string(), { nil: undefined })),
 				fc.uuid(),
@@ -159,8 +159,8 @@ describe("service quota startup credential", () => {
 		);
 	});
 
-	test("capture grants only the exact authorized reference for arbitrary names", () => {
-		fc.assert(
+	test("capture grants only the exact authorized reference for arbitrary names", async () => {
+		await fc.assert(
 			fc.property(fc.string(), fc.uuid(), (reference, credential) => {
 				const env: Record<string, string | undefined> = {
 					[SERVICE_QUOTA_CREDENTIAL_ENV]: credential,

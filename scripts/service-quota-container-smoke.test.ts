@@ -83,8 +83,8 @@ describe("quota container isolation", () => {
 		});
 	});
 
-	test("arbitrary PID modes and healthcheck commands cannot relax isolation", () => {
-		fc.assert(
+	test("arbitrary PID modes and healthcheck commands cannot relax isolation", async () => {
+		await fc.assert(
 			fc.property(fc.string({ maxLength: 80 }), (mode) => {
 				const container = isolated();
 				container.HostConfig.PidMode = mode;
@@ -93,7 +93,7 @@ describe("quota container isolation", () => {
 			}),
 			{ examples: [[""], ["host"], ["container:server"]] },
 		);
-		fc.assert(
+		await fc.assert(
 			fc.property(
 				fc.array(fc.string({ maxLength: 40 }), { maxLength: 5 }),
 				(command) => {

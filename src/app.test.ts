@@ -39174,6 +39174,7 @@ describe("service quota runtime integration", () => {
 							quota: state.quota,
 							serviceQuotas: state.serviceQuotas,
 							navigate: () => {},
+							openTask: () => {},
 							hosted: false,
 						}),
 					);
@@ -39425,6 +39426,9 @@ describe("service quota runtime integration", () => {
 			github: "https://github.com/acme/sampler",
 		});
 		hold = true;
+		// The held statistics request is real; unrelated model usage stays local.
+		const savedUsage = process.env.OTTR_DEMO_USAGE;
+		process.env.OTTR_DEMO_USAGE = JSON.stringify({ reports: [] });
 		const sampling = m.app.sampleStats().then(() => {
 			finished = true;
 		});
@@ -39437,7 +39441,12 @@ describe("service quota runtime integration", () => {
 			expect(finished).toBe(false);
 		} finally {
 			release.resolve();
-			await sampling;
+			try {
+				await sampling;
+			} finally {
+				if (savedUsage === undefined) delete process.env.OTTR_DEMO_USAGE;
+				else process.env.OTTR_DEMO_USAGE = savedUsage;
+			}
 		}
 	});
 
