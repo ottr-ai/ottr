@@ -30208,6 +30208,99 @@ describe("turn survivor round 5 — sweep, schedule, release publish, reviews", 
 		expect((await store.getTask(task.id))!.stage).toBe("done");
 	});
 
+	test("a card write during the publish cannot drop the release settle (OTTR-1618)", async () => {
+		const record = baseRecord();
+		let taskId = "";
+		const { store, projects, loop } = await setupWith(record, {
+			runReleaseCommand: async (o: unknown) => {
+				record.runReleaseCommand.push(o);
+				// A board write lands while the publish runs (a star, an unmark):
+				// the tick snapshot's revision goes stale mid-publish.
+				await store.updateTask(taskId, {
+					summary: "board write mid-publish",
+				});
+				return "published v4.0.0";
+			},
+			runPostReleaseCommand: async (o: unknown) => {
+				record.runPostReleaseCommand.push(o);
+				await store.updateTask(taskId, {
+					summary: "board write post-release",
+				});
+				return {
+					releasedSha: "shaR",
+					baseSha: "shaR",
+					commitSha: "shaC",
+					files: ["shots/a.png"],
+				};
+			},
+		});
+		projects.get(store.name)!.target = "origin/main";
+		await store.setSettings({
+			releaseCommand: "bin release",
+			postReleaseCommand: "bun run shots",
+		});
+		const task = await parkedRelease(store);
+		taskId = task.id;
+
+		// One tick, no second schedule: the settle must land done in the tick that
+		// ran the publish, whatever wrote the card during it.
+		await loop.schedule();
+		await eventually(
+			async () => (await store.getTask(task.id))?.stage === "done",
+		);
+
+		expect(record.runReleaseCommand).toHaveLength(1);
+		expect(record.runPostReleaseCommand).toHaveLength(1);
+		const done = (await store.getTask(task.id))!;
+		expect(done.summary).toBe("Released v4.0.0");
+		expect(done.state).toBe("idle");
+		expect(done.needsReason).toBeNull();
+		// The post-release filing ran once: no duplicate card.
+		expect(
+			(await store.listTasks()).filter((t) => t.id !== task.id),
+		).toHaveLength(1);
+
+		// A later tick finds a done card and runs nothing again.
+		await loop.schedule();
+		await flushPromises();
+		expect(record.runReleaseCommand).toHaveLength(1);
+		expect(record.runPostReleaseCommand).toHaveLength(1);
+	});
+
+	test("a card write during a failed publish cannot drop the failure park (OTTR-1618)", async () => {
+		const record = baseRecord();
+		let taskId = "";
+		const { store, projects, loop } = await setupWith(record, {
+			runReleaseCommand: async (o: unknown) => {
+				record.runReleaseCommand.push(o);
+				// The stale-revision writer: the park must still land on this tick.
+				await store.updateTask(taskId, {
+					summary: "board write mid-publish",
+				});
+				throw new Error("git push refused");
+			},
+		});
+		projects.get(store.name)!.target = "origin/main";
+		await store.setSettings({ releaseCommand: "bin release" });
+		const task = await parkedRelease(store);
+		taskId = task.id;
+
+		await loop.schedule();
+		const after = await settled(store, task.id);
+
+		// One run, parked for the operator: the card says reply to retry, so the
+		// board must not run the command again on its own.
+		expect(record.runReleaseCommand).toHaveLength(1);
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain("Release failed:");
+		expect(after.needsReason).toContain("git push refused");
+
+		// A later tick finds the parked card and runs nothing again.
+		await loop.schedule();
+		await flushPromises();
+		expect(record.runReleaseCommand).toHaveLength(1);
+	});
+
 	// ---- settleReviews ------------------------------------------------------------------
 
 	test("a cancelled merge card still marked running does not hold the publish", async () => {

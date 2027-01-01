@@ -5292,6 +5292,25 @@ export function createTurnLoop(
 		});
 	}
 
+	/** The post-publish write of a release settle: the publish window may take board writes
+	 * (a star, an unmark, any route that edits the card), so the tick snapshot's revision no
+	 * longer matches and the strict `applyHeldReview` would silently drop the write — the
+	 * card would sit merging/idle with no log line, and the next tick would run the release
+	 * and the post-release command again without a reply. After `claimPublish`, the write
+	 * needs only: the card still exists, is not cancelled, and still sits in the held
+	 * merging/idle shape. The claim refuses a cancel, and a queued reply leaves the shape. */
+	async function applyPublishedReview(
+		e: TurnProject,
+		task: ListedTask,
+		patch: TaskPatch,
+	): Promise<Task | null> {
+		return await e.store.transaction(async () => {
+			const current = await e.store.getTask(task.id);
+			if (current === null || !heldReviewCard(current)) return null;
+			return await e.store.updateTask(task.id, patch);
+		});
+	}
+
 	/** A release card whose findings are done: publish, park on a failure, or land done with
 	 * the release summary. */
 	async function settleReleaseCard(
@@ -5360,7 +5379,7 @@ export function createTurnLoop(
 		);
 		if (await cancelled()) return;
 		if (err !== null) {
-			await applyHeldReview(e, t, {
+			await applyPublishedReview(e, t, {
 				stage: "in_progress",
 				state: "needs_you",
 				needsReason: err,
@@ -5375,7 +5394,7 @@ export function createTurnLoop(
 				? await ops.statusFiles(t.worktree)
 				: [];
 		if (await cancelled()) return;
-		await applyHeldReview(e, t, {
+		await applyPublishedReview(e, t, {
 			stage: "done",
 			state: "idle",
 			needsReason: null,
