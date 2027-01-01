@@ -8594,7 +8594,12 @@ export function createTurnLoop(
 		)
 			return { riding: [], left: "" };
 		let cards: ListedTask[] = [];
+		// A listed card shares no work with the lead or with another listed card, so its commits
+		// on the lead's branch can only come from this merge (leftCardsPark).
+		let others: string[] = [];
 		try {
+			if (listed === null)
+				others = await cardHeads(e.path, live.worktree, live.branch);
 			const depProjects = await turnDepProjects();
 			const ownDeps = await depProjectOf(store);
 			const only = ops.drained() ? await store.boardCheckId() : undefined;
@@ -8615,22 +8620,14 @@ export function createTurnLoop(
 				return able;
 			});
 		} catch (err) {
-			// A dependency of another card is unreadable, or the store did not commit: this card
-			// merges alone, and no lock of the failed transaction stays.
+			// A head or a dependency is unreadable, or the store did not commit: this card merges
+			// alone, and no lock of the failed transaction stays.
 			releaseCarried(e.name, live.id);
 			await log(`! this merge carries no other card: ${errmsg(err)}`);
 		}
 		const riding: MergeCompanion[] = [];
-		// A listed card shares no work with the lead or with another listed card, so its commits
-		// on the lead's branch can only come from this merge (leftCardsPark).
-		const others = [`refs/heads/${live.branch ?? ""}`];
 		for (const t of cards) {
-			const c = await readCompanion(
-				e,
-				t,
-				target,
-				listed === null ? others : [],
-			).catch(async (err) => {
+			const c = await readCompanion(e, t, target, others).catch(async (err) => {
 				await log(`! ${t.id} stays out of this merge: ${errmsg(err)}`);
 				return null;
 			});
@@ -8658,8 +8655,25 @@ export function createTurnLoop(
 		return { riding, left: left.join("\n") };
 	}
 
-	/** The commits a companion brings to the merge; null when it has none to cherry-pick, holds
-	 * uncommitted files, or shares work with one of the `others` heads. */
+	/** The heads of a card: of its worktree and of its named branch. One entry when both are the
+	 * same commit, two when the worktree is detached. Throws when neither is readable. */
+	async function cardHeads(
+		mainPath: string,
+		wt: string | null,
+		branch: string | null,
+	): Promise<string[]> {
+		const named = branch ?? "";
+		const heads = [
+			wt === null ? null : await ops.integrationHead?.(wt, named),
+			await ops.targetSha(mainPath, `refs/heads/${named}`),
+		].filter((h) => typeof h === "string");
+		if (heads.length === 0) throw new Error("the head is unreadable");
+		return [...new Set(heads)];
+	}
+
+	/** The commits a companion brings to the merge; null when it has none to cherry-pick, its
+	 * worktree is not clean at the head of its branch, or it shares work with one of the
+	 * `others` heads. */
 	async function readCompanion(
 		e: TurnProject,
 		t: ListedTask,
@@ -8667,8 +8681,8 @@ export function createTurnLoop(
 		others: string[],
 	): Promise<MergeCompanion | null> {
 		if (t.branch === null || t.worktree === null) return null;
-		const head = await ops.targetSha(e.path, `refs/heads/${t.branch}`);
-		if (head === null) return null;
+		const [head, detached] = await cardHeads(e.path, t.worktree, t.branch);
+		if (head === undefined || detached !== undefined) return null;
 		const base = await ops.mergeCompanionBase(e.path, t.worktree, head, target);
 		if (base === null) return null;
 		for (const other of others)
@@ -10841,24 +10855,16 @@ export function createTurnLoop(
 			(c) => carriedBy.get(`${st.name}/${c.id}`) !== st.id,
 		);
 		if (left.length === 0) return null;
-		const branch = st.task.branch ?? "";
 		let why: string;
 		try {
-			// The head that leaves the worktree: a pull request ships the branch by its name,
-			// the fast-forward takes the head of the worktree.
-			const head =
-				(st.header.settings.prMode === true
-					? null
-					: await ops.integrationHead?.(st.loc.wt, branch)) ??
-				(await ops.targetSha(st.e.path, `refs/heads/${branch}`));
-			if (head === null)
-				throw new Error("the head of this merge is unreadable");
-			const held: string[] = [];
+			const heads = await cardHeads(st.e.path, st.loc.wt, st.task.branch);
+			const held = new Set<string>();
 			for (const c of left)
-				if (await ops.batchCarried(st.e.path, c, head, st.header.target))
-					held.push(leftMergeText(c.id));
-			if (held.length === 0) return null;
-			why = held.join("\n");
+				for (const head of heads)
+					if (await ops.batchCarried(st.e.path, c, head, st.header.target))
+						held.add(leftMergeText(c.id));
+			if (held.size === 0) return null;
+			why = [...held].join("\n");
 		} catch (err) {
 			why = `The check of the cards that left this merge failed: ${errmsg(err)}`;
 		}

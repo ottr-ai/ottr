@@ -12905,6 +12905,37 @@ describe("turn ci watch pinning", () => {
 			},
 		);
 
+		test("a detached lead: a card whose work its worktree head already holds stays out", async () => {
+			const f = await batchFixture();
+			run(f.a.wt, "checkout", "-q", "--detach");
+			run(f.a.wt, "cherry-pick", f.c.head);
+			await f.open().runTurn(f.s.store.name, f.a.id);
+			expect((await f.task(f.a)).mergeBatch).toEqual([f.listed[0]!]);
+		});
+
+		test("a detached card whose branch lacks its last commit stays out and keeps its worktree", async () => {
+			const f = await batchFixture();
+			run(f.b.wt, "checkout", "-q", "--detach");
+			const last = f.commit("B", f.b.wt, "B2.txt");
+			const loop = f.open();
+			await loop.runTurn(f.s.store.name, f.a.id);
+			expect(f.landed()).toBe("A work A\nC work C");
+			expect(run(f.b.wt, "rev-parse", "HEAD")).toBe(last);
+			expect((await f.task(f.b)).stage).toBe("merging");
+		});
+
+		test("a commit on a carried branch during the run is not lost: it merges with its own turn", async () => {
+			const f = await batchFixture();
+			f.s.onRun = async () => f.commit("B", f.b.wt, "B2.txt");
+			const loop = f.open();
+			await loop.runTurn(f.s.store.name, f.a.id);
+			expect(f.landed()).toBe("A work A\nB work B\nC work C");
+			await loop.runTurn(f.s.store.name, f.b.id);
+			expect(f.show("B2.txt")).toBe("B");
+			expect((await f.task(f.b)).stage).toBe("done");
+			expect(f.record.runs).toHaveLength(2);
+		});
+
 		test("a failed store commit leaves no lock", async () => {
 			const f = await batchFixture();
 			const { store } = f.s;
