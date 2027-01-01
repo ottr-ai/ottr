@@ -5,6 +5,7 @@ import {
 	cpSync,
 	existsSync,
 	fstatSync,
+	futimesSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
@@ -18,6 +19,7 @@ import {
 	statSync,
 	symlinkSync,
 	unlinkSync,
+	utimesSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
@@ -959,7 +961,10 @@ const serverProcessStart = Date.now() - process.uptime() * 1000;
  * does not start with a git index v2-4 header whose declared entry count fits the
  * size: a planted sparse bomb is refused by stat or by its first 12 bytes, never read
  * whole. Undefined when the entry has no index yet (the fresh --no-checkout entry). */
-function readEntryIndex(held: Dir, cap: number): Buffer | undefined {
+function readEntryIndex(
+	held: Dir,
+	cap: number,
+): { bytes: Buffer; second: number } | undefined {
 	let fd: number;
 	try {
 		fd = openSync(
@@ -995,11 +1000,17 @@ function readEntryIndex(held: Dir, cap: number): Buffer | undefined {
 			throw new Error(
 				`its declared entry count ${entries} does not fit ${n} bytes`,
 			);
-		return bytes.subarray(0, n);
+		return { bytes: bytes.subarray(0, n), second: mtimeSecond(st) };
 	} finally {
 		closeSync(fd);
 	}
 }
+
+/** The second of an index write, which every copy of the index must keep. git compares
+ * the times of a file in whole seconds, so it finds an edit of equal size in the second
+ * of the last index write only by the time of the index. A later time hides the edit,
+ * and a checkout overwrites it. */
+const mtimeSecond = (st: Stats): number => Math.floor(st.mtimeMs / 1000);
 
 /**
  * Removes the admin entry's stale index.lock through the held descriptor (OTTR-1638) and
@@ -1221,12 +1232,21 @@ export async function openGitStub(
 		// its own change back through the held descriptor under git's own index.lock name,
 		// so the turn's plain git stays excluded during the install.
 		const stubIndex = path.join(stub, "index");
+		const copyIndexIn = (from: Dir): Buffer | undefined => {
+			const index = readEntryIndex(from, INDEX_COPY_CAP);
+			if (index === undefined) {
+				rmSync(stubIndex, { force: true });
+				return undefined;
+			}
+			writeFileSync(stubIndex, index.bytes);
+			utimesSync(stubIndex, index.second, index.second);
+			return index.bytes;
+		};
 		if (held !== null) {
 			// Validated before any read of the body (OTTR-1638): a planted sparse bomb
 			// fails closed here, before git runs and before any worktree file changes.
 			try {
-				const copied = readEntryIndex(held, INDEX_COPY_CAP);
-				if (copied !== undefined) writeFileSync(stubIndex, copied);
+				copyIndexIn(held);
 			} catch (e) {
 				return {
 					code: 128,
@@ -1273,6 +1293,8 @@ export async function openGitStub(
 							};
 						try {
 							writeAll(lockFd, after);
+							const second = mtimeSecond(statSync(stubIndex));
+							futimesSync(lockFd, second, second);
 							renameProven(held, "index.lock", "index", lockFd);
 						} catch (e) {
 							releaseIndexLock();
@@ -1365,10 +1387,7 @@ export async function openGitStub(
 					// that leaves the stub copy byte-identical installs nothing.
 					let before: Buffer | undefined;
 					try {
-						const copied = readEntryIndex(held, INDEX_COPY_CAP);
-						if (copied === undefined) rmSync(stubIndex, { force: true });
-						else writeFileSync(stubIndex, copied);
-						before = copied;
+						before = copyIndexIn(held);
 					} catch (e) {
 						return {
 							code: 128,

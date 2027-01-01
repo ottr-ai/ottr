@@ -110,6 +110,7 @@ import {
 	runMergeGates,
 	saveDoneFiles,
 	scratchOnlyFiles,
+	sealedGit,
 	serverMergePush,
 	setGitExeForTests,
 	setGitSecrets,
@@ -12038,6 +12039,60 @@ describe("anchored sealed writers (OTTR-1586)", () => {
 // thread. The lock is now taken through the held descriptor before git runs, the copy
 // is validated before it is read, a run installs only its own change, and one finally
 // started at the held open releases both.
+describe("the time of the index in the sealed stub", () => {
+	/** An edit of equal size in the second of the last index write. git compares the times
+	 * of a file in whole seconds, so it finds this edit only by the time of the index. */
+	const editInIndexSecond = async (wt: string, admin: string) => {
+		const p = join(wt, "a.txt");
+		const past = new Date(Date.now() - 60_000);
+		// No call can set a ctime, so repeat when the second turned between both writes.
+		for (;;) {
+			writeFileSync(p, "one\n");
+			utimesSync(p, past, past);
+			await must(wt, "add", "a.txt");
+			const added = Math.floor(statSync(p).ctimeMs / 1000);
+			writeFileSync(p, "1ne\n");
+			utimesSync(p, past, past);
+			if (Math.floor(statSync(p).ctimeMs / 1000) === added) break;
+		}
+		utimesSync(join(admin, "index"), past, past);
+	};
+
+	test("a sealed read sees an edit from the second of the last index write", async () => {
+		const { wt, admin, anchor } = await anchored();
+		await editInIndexSecond(wt, admin);
+
+		const r = await sealedGit(["status", "--porcelain"], wt, anchor);
+		expect(r.stdout, r.stderr).toBe(" M a.txt\n");
+	}, 60_000);
+
+	test("a sealed checkout never overwrites such an edit", async () => {
+		const { wt, admin, late, anchor } = await anchored();
+		await editInIndexSecond(wt, admin);
+
+		const r = await checkoutWorktreeDetached(wt, late, anchor);
+		expect(r.code).not.toBe(0);
+		expect(r.stderr).toContain("would be overwritten by checkout");
+		expect(readFileSync(join(wt, "a.txt"), "utf8")).toBe("1ne\n");
+	}, 60_000);
+
+	test("an installed index keeps the second in which git wrote it", async () => {
+		const { wt, admin, anchor } = await anchored();
+		writeFileSync(join(wt, "n.txt"), "new\n");
+		const stub = await openGitStub(wt, false, anchor);
+		if (!("run" in stub)) throw new Error(`no stub: ${stub.stderr}`);
+		try {
+			const r = await stub.run(["add", "n.txt"], { writesIndex: true });
+			expect(r.code, r.stderr).toBe(0);
+			expect(statSync(join(admin, "index")).mtimeMs).toBe(
+				Math.floor(statSync(stub.indexFile).mtimeMs / 1000) * 1000,
+			);
+		} finally {
+			stub.close();
+		}
+	}, 60_000);
+});
+
 describe("the sealed stub's index lock (OTTR-1638)", () => {
 	test("a stale index.lock fails the checkout before any worktree file changes; the retry after its removal returns 0", async () => {
 		const { wt, admin, late, anchor } = await anchored();
