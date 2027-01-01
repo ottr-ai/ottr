@@ -39,7 +39,11 @@ import {
 // Static: cardIndex.ts and status.ts touch no browser global at load.
 import { buildCardIndex } from "./cardIndex.ts";
 // Static: gateSlots.ts is the pure slot view model; no browser global at load.
-import { gateSlotChip, SLOT_MUTATION_WARN_MS } from "./gateSlots.ts";
+import {
+	gateSlotChip,
+	keepDurations,
+	SLOT_MUTATION_WARN_MS,
+} from "./gateSlots.ts";
 import type { Act } from "./kit.tsx";
 // Static: models.ts touches no browser global at load, so hoisting is safe.
 import { resetCatalogCache } from "./models.ts";
@@ -18221,6 +18225,7 @@ describe("service quotas in the overview", () => {
 					serviceQuotas={sources}
 					hosted={hosted}
 					navigate={() => {}}
+					openTask={() => {}}
 				/>,
 			),
 		);
@@ -18254,6 +18259,7 @@ describe("service quotas in the overview", () => {
 					quota={null}
 					hosted={false}
 					navigate={() => {}}
+					openTask={() => {}}
 				/>,
 			),
 		);
@@ -18631,6 +18637,12 @@ describe("test slot indicator in the bar", () => {
 		slots,
 		rows,
 	});
+	// React interaction needs browser globals (the same happy-dom swap the
+	// other client describes use); installed synchronously for this describe.
+	installBrowserGlobals(["HTMLElement"]);
+	const opened: string[] = [];
+	const openTask = (id: string, project?: string) =>
+		opened.push(`${project ?? "?"}/${id}`);
 	const bar = (gateSlots?: GateSlotFrame) =>
 		parseMarkup(
 			renderToStaticMarkup(
@@ -18641,6 +18653,7 @@ describe("test slot indicator in the bar", () => {
 					gateSlots={gateSlots}
 					hosted={false}
 					navigate={() => {}}
+					openTask={openTask}
 				/>,
 			),
 		);
@@ -18697,8 +18710,10 @@ describe("test slot indicator in the bar", () => {
 		expect(document.querySelector(".gate-meters .sb-big")?.textContent).toBe(
 			"1/1",
 		);
+		// The waiting count reads "· 2 waiting" at rest, "· 2" on a phone (the
+		// word rides a phone-hidden span).
 		expect(document.querySelector(".gate-meters .sb-lbl")?.textContent).toBe(
-			"2 waiting",
+			"· 2 waiting",
 		);
 		const detail = document.querySelector("#gate-detail");
 		expect(detail?.textContent).toContain("1 of 1 test slots in use.");
@@ -18713,14 +18728,103 @@ describe("test slot indicator in the bar", () => {
 			taskPath("proj", "t2"),
 			taskPath("proj", "t3"),
 		]);
+		// A row leads with the id and then the title (OTTR-1670 review round 2);
+		// the duration pairs render with NBSP, so the expectation glues too.
 		expect(detail?.textContent).toContain(
-			"Task one · proj · full tests · holding 3m",
+			keepDurations("t1 Task one · proj · full tests · holding 3m"),
 		);
 		expect(detail?.textContent).toContain("Waiting");
 		expect(detail?.textContent).toContain("#1");
 		expect(detail?.textContent).toContain(
-			"Second · proj · full tests · waiting",
+			keepDurations("t2 Second · proj · full tests · waiting"),
 		);
+	});
+
+	test("a queue without a holder is not idle: the chip keeps its numbers", () => {
+		const document = bar(
+			frame(1, [
+				row({
+					kind: "queued",
+					task: "APP-9",
+					title: null,
+					at: now - 60_000,
+				}),
+			]),
+		);
+		const button = document.querySelector(".gate-meters");
+		expect(button?.getAttribute("data-level")).toBe("ok");
+		// The accessible name carries the numbers, not the idle phrase.
+		expect(button?.getAttribute("aria-label")).toBe(
+			"Test slot: 0 of 1 test slots in use, 1 waiting",
+		);
+		expect(document.querySelector(".gate-meters .sb-big")?.textContent).toBe(
+			"0/1",
+		);
+		expect(document.querySelector(".gate-meters .sb-lbl")?.textContent).toBe(
+			"· 1 waiting",
+		);
+		expect(document.body.textContent).not.toContain("Tests idle");
+	});
+
+	test("a mutation holder counts as every slot it blocks", () => {
+		const document = bar(
+			frame(2, [row({ class: "mutation", at: now - 60_000 })]),
+		);
+		expect(document.querySelector(".gate-meters .sb-big")?.textContent).toBe(
+			"2/2",
+		);
+		expect(
+			document.querySelector(".gate-meters")?.getAttribute("aria-label"),
+		).toBe("Test slot: 2 of 2 test slots in use, 0 waiting");
+	});
+
+	test("a plain click on a popover link opens the card; a ctrl-click does not", async () => {
+		const { container, unmount } = await mount(
+			<SystemBar
+				tasks={[]}
+				maxTotal={3}
+				quota={null}
+				gateSlots={frame(1, [
+					row({}),
+					row({
+						kind: "queued",
+						task: "t2",
+						title: "Second",
+						at: now - 60_000,
+					}),
+				])}
+				hosted={false}
+				navigate={() => {}}
+				openTask={openTask}
+			/>,
+		);
+		try {
+			const link = container.querySelector("#gate-detail a");
+			const prevented: number[] = [];
+			await act(async () => {
+				onClickOf(link!)({
+					button: 0,
+					preventDefault: () => prevented.push(1),
+					currentTarget: { pathname: taskPath("proj", "t1") },
+				});
+			});
+			// The card opens like an inbox link: openTask, not a bare view change.
+			expect(opened).toEqual(["proj/t1"]);
+			expect(prevented).toEqual([1]);
+			await act(async () => {
+				onClickOf(container.querySelector("#gate-detail a")!)({
+					button: 0,
+					ctrlKey: true,
+					preventDefault: () => prevented.push(1),
+					currentTarget: { pathname: taskPath("proj", "t1") },
+				});
+			});
+			// The modifier click stays with the browser (new tab).
+			expect(opened).toEqual(["proj/t1"]);
+			expect(prevented).toEqual([1]);
+		} finally {
+			await unmount();
+		}
 	});
 
 	test("two holders fill two slots", () => {
@@ -18791,7 +18895,7 @@ describe("test slot indicator in the bar", () => {
 		expect(reason).not.toBe(null);
 		expect(button?.getAttribute("aria-label")).toContain(reason ?? "");
 		expect(document.querySelector("#gate-detail")?.textContent).toContain(
-			reason ?? "",
+			keepDurations(reason ?? ""),
 		);
 	});
 

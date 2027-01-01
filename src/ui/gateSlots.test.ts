@@ -131,7 +131,8 @@ describe("gateSlotChip", () => {
 			NOW,
 		);
 		expect(chip.level).toBe("warn");
-		expect(chip.reason).toBe("reserved for OTTR-1602 11m without starting");
+		// One minute past the limit, whatever the limit is.
+		expect(chip.reason).toBe("reserved for OTTR-1602 6m without starting");
 		// One minute below the limit the same frame stays quiet.
 		const young = gateSlotChip(
 			frame(1, [
@@ -187,7 +188,7 @@ describe("slotRowName and slotReservedText", () => {
 			"OTTR-1601",
 		);
 		expect(slotRowName(row({ task: "OTTR-1601" }))).toBe(
-			"Show who uses the shared test slot",
+			"OTTR-1601 Show who uses the shared test slot",
 		);
 		expect(
 			slotReservedText(row({ task: "OTTR-1601", title: null }), NOW),
@@ -201,6 +202,25 @@ describe("slotRowName and slotReservedText", () => {
 		expect(slotReservedText(reserved, NOW)).toBe(
 			"reserved for OTTR-1602, not started for 4m",
 		);
+	});
+});
+
+describe("review round 2 pins", () => {
+	test("the reserved limit sits below the board's 10-minute claim reap", () => {
+		// The reap clears the claim stamp at 10 minutes; a limit at or past it
+		// could never show (OTTR-1670 review round 2).
+		expect(SLOT_RESERVED_WARN_MS).toBeLessThan(10 * MIN);
+	});
+
+	test("a mutation holder counts as every slot it blocks", () => {
+		// A mutation run owns the whole gate: on a two-slot host nothing else
+		// can start beside it, so the chip reads 2/2 (OTTR-1670 review round 2).
+		const chip = gateSlotChip(
+			frame(2, [row({ task: "OTTR-1603", class: "mutation" })]),
+			NOW,
+		);
+		expect(chip.used).toBe(2);
+		expect(chip.total).toBe(2);
 	});
 });
 

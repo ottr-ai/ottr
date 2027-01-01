@@ -3987,6 +3987,8 @@ export function createTurnLoop(
 				global,
 				storeFor: (project) => projects.get(project)?.store,
 				schedule,
+				// OTTR-1670: a settle's release/drop must reach the stream at once.
+				publish: () => ops.publishSoon(),
 				now: ops.now,
 				// Their log lines are release/stamp failures and hand-offs: surface them.
 				log: (line) => console.error(line),

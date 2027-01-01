@@ -2964,6 +2964,9 @@ export async function createApp(deps: AppDeps) {
 		schedule: () => {
 			void deps.schedule();
 		},
+		// OTTR-1670: the slot writes' state-stream push — the routes skip the
+		// guarded() publish, so the helpers publish where their writes end.
+		publish: () => publishSoon(),
 		now,
 		log: (line) => console.log(`[gate-slot] ${line}`),
 	};
@@ -17065,6 +17068,9 @@ export async function createApp(deps: AppDeps) {
 			class: cls,
 			now: now(),
 		});
+		// OTTR-1670: the one write this handler makes is not a helper call, so
+		// the frame push happens here, where the write ends.
+		publishSoon();
 		return json({ ok: true });
 	}
 

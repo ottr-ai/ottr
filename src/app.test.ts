@@ -86,7 +86,15 @@ import {
 } from "./eventLoop.ts";
 import type { SpawnFn } from "./forkAnalysis.ts";
 import type { GhFn } from "./forks.ts";
-import { GATE_DRAIN_FLOOR_MS } from "./gateSlot.ts";
+import {
+	acquireGateSlot,
+	advanceGateSlotQueue,
+	dropGateSlotForTask,
+	GATE_DRAIN_FLOOR_MS,
+	reapGateSlotClaims,
+	releaseGateSlotForTask,
+	sweepGateSlot,
+} from "./gateSlot.ts";
 import { defaultSshDir, GIT_URL_ERROR, type Keyscan } from "./gitHosts.ts";
 import { DEFAULT_COMMIT_EMAIL, DEFAULT_COMMIT_NAME } from "./gitIdentity.ts";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
@@ -38577,6 +38585,53 @@ describe("app fixture shutdown", () => {
 	});
 });
 
+// A real WebSocket state client (OTTR-1670): subscribes to /api/ws, resolves
+// `state` on the first matching frame and `nextState(matches)` on a later
+// one, so a test waits for the push instead of forcing a refresh. The
+// deadline bounds real socket I/O, not a guessed completion wait.
+const socketState = (
+	server: Server<undefined>,
+	headers: Record<string, string> = {},
+) => {
+	const url = new URL("/api/ws", server.url);
+	url.protocol = "ws:";
+	const BunWebSocket = WebSocket as typeof WebSocket & {
+		new (url: string | URL, options: Bun.WebSocketOptions): WebSocket;
+	};
+	const socket = new BunWebSocket(url, {
+		headers: { Origin: server.url.origin, ...headers },
+	});
+	const nextState = (
+		matches: (state: StateResponse) => boolean = () => true,
+	) => {
+		const received = Promise.withResolvers<StateResponse>();
+		const message = (event: MessageEvent) => {
+			const frame = JSON.parse(String(event.data)) as {
+				type: string;
+				state?: StateResponse;
+			};
+			if (frame.type === "state" && frame.state && matches(frame.state))
+				received.resolve(frame.state);
+		};
+		const failed = () =>
+			received.reject(new Error("service state socket failed"));
+		socket.addEventListener("message", message);
+		socket.addEventListener("error", failed);
+		socket.addEventListener("close", failed);
+		const timer = setTimeout(
+			() => received.reject(new Error("service state socket timed out")),
+			5_000,
+		);
+		return received.promise.finally(() => {
+			clearTimeout(timer);
+			socket.removeEventListener("message", message);
+			socket.removeEventListener("error", failed);
+			socket.removeEventListener("close", failed);
+		});
+	};
+	return { socket, state: nextState(), nextState };
+};
+
 describe("service quota runtime integration", () => {
 	const interval = 300_000;
 	const metrics: readonly ServiceQuotaMetric[] = [
@@ -38624,49 +38679,6 @@ describe("service quota runtime integration", () => {
 		});
 		expect(response.status).toBe(200);
 		return (await response.json()) as StateResponse;
-	};
-	const socketState = (
-		server: Server<undefined>,
-		headers: Record<string, string> = {},
-	) => {
-		const url = new URL("/api/ws", server.url);
-		url.protocol = "ws:";
-		const BunWebSocket = WebSocket as typeof WebSocket & {
-			new (url: string | URL, options: Bun.WebSocketOptions): WebSocket;
-		};
-		const socket = new BunWebSocket(url, {
-			headers: { Origin: server.url.origin, ...headers },
-		});
-		const nextState = (
-			matches: (state: StateResponse) => boolean = () => true,
-		) => {
-			const received = Promise.withResolvers<StateResponse>();
-			const message = (event: MessageEvent) => {
-				const frame = JSON.parse(String(event.data)) as {
-					type: string;
-					state?: StateResponse;
-				};
-				if (frame.type === "state" && frame.state && matches(frame.state))
-					received.resolve(frame.state);
-			};
-			const failed = () =>
-				received.reject(new Error("service state socket failed"));
-			socket.addEventListener("message", message);
-			socket.addEventListener("error", failed);
-			socket.addEventListener("close", failed);
-			// This deadline bounds real socket I/O, not a guessed completion wait.
-			const timer = setTimeout(
-				() => received.reject(new Error("service state socket timed out")),
-				5_000,
-			);
-			return received.promise.finally(() => {
-				clearTimeout(timer);
-				socket.removeEventListener("message", message);
-				socket.removeEventListener("error", failed);
-				socket.removeEventListener("close", failed);
-			});
-		};
-		return { socket, state: nextState(), nextState };
 	};
 
 	test("state requests read only cache and a fast source publishes while a slow source stays active", async () => {
@@ -39727,101 +39739,125 @@ describe("gate-slot view in the state frame (OTTR-1670)", () => {
 		});
 	});
 
-	test("the frame changes on queue, claim, grant and release", async () => {
-		const { st, projects } = await oneProject("slotframe-flow");
-		const holder = await st.createTask("gate slot frame holder");
-		const waiter = await st.createTask("gate slot frame waiter");
+	test("a real client receives the frames the slot writes publish", async () => {
+		const { st, projects } = await oneProject("slotframe-live");
+		const card = await st.createTask("gate slot live holder");
+		const m = await mount({ projects, realPort: true, runTokens });
+		const turn = await st.startTurn(card.id, "work", "gate", null);
+		const token = runTokens.issue({
+			project: "slotframe-live",
+			taskId: card.id,
+		});
+		expect(runTokens.bindTurn(token, turn.id)).toBe(true);
+		const wall = {
+			"x-board-token": BOARD_TOKEN,
+			"x-run-token": token,
+		};
+		const ws = socketState(m.server);
+		try {
+			// The subscribe frame carries no rows yet: the write below must be
+			// what pushes the next one (OTTR-1670 live frame; no forced refresh).
+			expect((await ws.state).gateSlots?.rows).toEqual([]);
+			const acquire = await m.call(
+				"/api/gate-slot/acquire",
+				{ class: "suite", waitMs: 0 },
+				wall,
+			);
+			expect(acquire.status).toBe(200);
+			expect(await acquire.json()).toEqual({ status: "granted" });
+			const held = await ws.nextState(
+				(s) => (s.gateSlots?.rows.length ?? 0) > 0,
+			);
+			expect(held.gateSlots?.rows).toEqual([
+				{
+					kind: "holder",
+					project: "slotframe-live",
+					task: card.id,
+					class: "suite",
+					at: expect.any(Number),
+					claimedAt: null,
+					title: expect.any(String),
+				},
+			]);
+			const release = await m.call("/api/gate-slot/release", {}, wall);
+			expect(release.status).toBe(200);
+			const freed = await ws.nextState(
+				(s) => (s.gateSlots?.rows.length ?? 1) === 0,
+			);
+			expect(freed.gateSlots).toEqual({ slots: 1, rows: [] });
+		} finally {
+			ws.socket.close();
+			await st.finishTurn(turn.id, { endedAt: Date.now() });
+		}
+	});
+
+	test("each slot helper write publishes; a quiet pass does not", async () => {
+		const { st, projects } = await oneProject("slotframe-ops");
+		const holder = await st.createTask("gate slot ops holder");
+		const waiter = await st.createTask("gate slot ops waiter");
 		const m = await mount({ projects });
-		const t0 = Date.now();
-		// Two suite units: the holder keeps the first, the stamped waiter queues
-		// for the second, and the guarded claim still fits beside the holder.
+		// Real open turns: the liveness resolver reads them, so the sweep must
+		// see live rows and stay quiet until a write really lands.
+		const holderTurn = await st.startTurn(holder.id, "work", "gate", null);
+		await st.startTurn(waiter.id, "work", "gate", null);
+		// The queue pass's claim survives only for a queued, uncancelled card.
+		await st.updateTask(waiter.id, { state: "queued" });
+		const writes: number[] = [];
+		const ops = {
+			global: m.g,
+			storeFor: (project: string) =>
+				projects.get(project)?.store === undefined
+					? undefined
+					: {
+							updateTask: st.updateTask.bind(st),
+							getTask: st.getTask.bind(st),
+							listTurns: st.listTurns.bind(st),
+						},
+			schedule: () => {},
+			publish: () => writes.push(writes.length),
+			now: Date.now,
+		};
 		await m.g.gateSlotSetSuiteSlots(2);
+		// Grant: the holder write publishes.
 		expect(
-			await m.g.gateSlotAcquire({
-				project: "slotframe-flow",
-				task: holder.id,
-				turn: 1,
-				class: "suite",
-				now: t0,
-			}),
-		).toEqual({ status: "granted" });
+			(
+				await acquireGateSlot(
+					ops,
+					{
+						project: "slotframe-ops",
+						task: holder.id,
+						turn: 1,
+						class: "suite",
+					},
+					0,
+				)
+			).status,
+		).toBe("granted");
+		expect(writes.length).toBe(1);
+		// Queue: the stamped waiter's own store write is silent (setup), but the
+		// queue pass's claim publishes, and the sweep over live rows stays quiet.
 		await m.g.gateSlotQueueStamp({
-			project: "slotframe-flow",
+			project: "slotframe-ops",
 			task: waiter.id,
 			turn: 1,
 			class: "suite",
-			now: t0 + 1,
+			now: Date.now() + 1,
 		});
-
-		// Holder first (oldest acquired), then the queue row (oldest requested).
-		let frame = (await readFrame(m.call)).gateSlots;
-		expect(frame).toEqual({
-			slots: 2,
-			rows: [
-				{
-					kind: "holder",
-					project: "slotframe-flow",
-					task: holder.id,
-					class: "suite",
-					at: t0,
-					claimedAt: null,
-					title: expect.any(String),
-				},
-				{
-					kind: "queued",
-					project: "slotframe-flow",
-					task: waiter.id,
-					class: "suite",
-					at: t0 + 1,
-					claimedAt: null,
-					title: expect.any(String),
-				},
-			],
-		});
-
-		// The scheduler's hand-off stamps the freed slot's claim on the head row.
+		await advanceGateSlotQueue(ops);
+		expect(writes.length).toBe(2);
+		await sweepGateSlot(ops);
+		expect(writes.length).toBe(2);
+		await reapGateSlotClaims(ops);
+		expect(writes.length).toBe(2);
+		// Release: the freed holder publishes.
 		expect(
-			await m.g.gateSlotClaimHead("slotframe-flow", waiter.id, t0 + 2, {
-				expectClass: "suite",
-			}),
-		).toEqual({ claimed: true });
-		frame = (await readFrame(m.call)).gateSlots;
-		expect(frame?.rows[1]).toEqual({
-			kind: "queued",
-			project: "slotframe-flow",
-			task: waiter.id,
-			class: "suite",
-			at: t0 + 1,
-			claimedAt: t0 + 2,
-			title: expect.any(String),
-		});
-
-		// The holder's release frees its row: only the queue row stays.
-		expect(
-			await m.g.gateSlotRelease("slotframe-flow", holder.id, 1, t0 + 3),
-		).toEqual({ freed: true });
-		frame = (await readFrame(m.call)).gateSlots;
-		expect(frame?.rows.map((r) => [r.kind, r.task])).toEqual([
-			["queued", waiter.id],
-		]);
-
-		// The stamped card's own acquire takes the freed slot and drops its queue
-		// row (the grant deletes the card's own waiter); its release empties the
-		// frame's rows.
-		expect(
-			await m.g.gateSlotAcquire({
-				project: "slotframe-flow",
-				task: waiter.id,
-				turn: 1,
-				class: "suite",
-				now: t0 + 4,
-			}),
-		).toEqual({ status: "granted" });
-		expect(
-			await m.g.gateSlotRelease("slotframe-flow", waiter.id, 1, t0 + 5),
-		).toEqual({ freed: true });
-		frame = (await readFrame(m.call)).gateSlots;
-		expect(frame).toEqual({ slots: 2, rows: [] });
+			(await releaseGateSlotForTask(ops, "slotframe-ops", holder.id, 1)).freed,
+		).toBe(true);
+		expect(writes.length).toBe(3);
+		// Drop: removing a card's gate presence publishes (a cancel or a park).
+		await dropGateSlotForTask(ops, "slotframe-ops", waiter.id);
+		expect(writes.length).toBe(4);
+		await st.finishTurn(holderTurn.id, { endedAt: Date.now() });
 	});
 
 	test("a project the board no longer serves ships no title", async () => {
@@ -39868,6 +39904,65 @@ describe("gate-slot view in the state frame (OTTR-1670)", () => {
 				claimedAt: null,
 				title: expect.any(String),
 			},
+		]);
+	});
+
+	test("a hosted viewer sees no title for a project the board dropped", async () => {
+		const { st, projects } = await oneProject("slotframe-hosted");
+		const card = await st.createTask("gate slot hosted survivor");
+		const secret = crypto.randomUUID();
+		const m = await mount({
+			projects,
+			realPort: true,
+			hosted: {
+				config: {
+					tenant: "slotframe",
+					secret,
+					controlUrl: "http://127.0.0.1:9",
+					wording: {
+						workSuffix: "",
+						mergeSuffix: "",
+						resumeSuffix: "",
+						creditReason: "No credit.",
+					},
+				},
+				hooks: {
+					reportUsage: () => {},
+					creditOk: async () => true,
+					gitToken: async () => null,
+				},
+				creditBalance: { balance: null },
+			},
+		});
+		const t0 = Date.now();
+		// The slot rows outlive their project: a hosted viewer may not see a
+		// project the board no longer serves, so its row ships the id alone.
+		await m.g.gateSlotAcquire({
+			project: "gone-project",
+			task: "GONE-1",
+			turn: 1,
+			class: "suite",
+			now: t0,
+		});
+		await m.g.gateSlotSetSuiteSlots(2);
+		await m.g.gateSlotAcquire({
+			project: "slotframe-hosted",
+			task: card.id,
+			turn: 1,
+			class: "suite",
+			now: t0 + 1,
+		});
+		const response = await m.call("/api/state", undefined, {
+			"x-ottr-identity": signIdentity(secret, "slotframe", "owner"),
+		});
+		expect(response.status).toBe(200);
+		const { gateSlots } = (await response.json()) as {
+			gateSlots?: GateSlotFrame;
+		};
+		expect(gateSlots?.slots).toBe(2);
+		expect(gateSlots?.rows.map((r) => [r.project, r.title])).toEqual([
+			["gone-project", null],
+			["slotframe-hosted", expect.any(String)],
 		]);
 	});
 });

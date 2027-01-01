@@ -7,9 +7,10 @@
 import type { GateSlotFrame, GateSlotSlotRow } from "../types.ts";
 import { duration } from "./time.ts";
 
-/** A slot reserved for a card that has not started warns after this long (the
- *  OTTR-1456 jam). */
-export const SLOT_RESERVED_WARN_MS = 10 * 60_000;
+/** A slot reserved for a card that has not started warns after this long. The
+ *  board's claim reap clears the stamp at 10 minutes, so the limit must sit
+ *  below it or the warning could never show. */
+export const SLOT_RESERVED_WARN_MS = 5 * 60_000;
 /** A mutation run holding a slot warns after this long (mutation runs are the
  *  long gates; a full suite finishes in minutes). */
 export const SLOT_MUTATION_WARN_MS = 2 * 3_600_000;
@@ -48,8 +49,11 @@ export function gateSlotChip(frame: GateSlotFrame, now: number): GateSlotChip {
 			reason = `a mutation test has held a test slot for ${duration(now - lateMutation.at)}`;
 		}
 	}
+	// A mutation run blocks every slot of the gate, so it counts as all of
+	// them: on a two-slot host the chip reads 2/2 while the run holds.
+	const mutationHeld = holders.some((r) => r.class === "mutation");
 	return {
-		used: holders.length,
+		used: mutationHeld ? frame.slots : holders.length,
 		total: frame.slots,
 		waiting: waiters.length,
 		reserved: reserved.length,
@@ -77,10 +81,18 @@ export function slotClassLabel(cls: GateSlotSlotRow["class"]): string {
 	return cls === "suite" ? "full tests" : "mutation tests";
 }
 
-/** A row's link text: the title when present, else the id (OTTR-1670: a card
- *  outside the loaded window still shows its id and stays a link). */
+/** A row's link text: the id and the title together ("OTTR-1670 Show test
+ *  slot users"), the id alone when the board serves no title (a card outside
+ *  the loaded window stays named and linked). */
 export function slotRowName(row: GateSlotSlotRow): string {
-	return row.title ?? row.task;
+	return row.title === null ? row.task : `${row.task} ${row.title}`;
+}
+
+/** Glues a duration's number-unit pairs to one unwrappable chunk ("3h 0m"):
+ *  the popover's narrow column otherwise strands the trailing pair on its own
+ *  line. Render-time only; the view model's strings keep plain spaces. */
+export function keepDurations(text: string): string {
+	return text.replace(/ (?=\d)/g, "\u00a0");
 }
 
 /** Elapsed words for a row at `now`: "holding 3m" / "waiting 5m". The caller

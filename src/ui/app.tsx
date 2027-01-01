@@ -140,6 +140,7 @@ import {
 	gateSlotChip,
 	gateSlotHolders,
 	gateSlotWaiters,
+	keepDurations,
 	SLOT_RESERVED_WARN_MS,
 	slotClassLabel,
 	slotReservedText,
@@ -1479,24 +1480,22 @@ function systemQuotaSection(quota: QuotaState | null): ReactNode {
 function gateSlotIndicator(
 	gateSlots: GateSlotFrame,
 	now: number,
-	navigate: (path: string) => void,
+	openTask: (id: string, project?: string) => void,
 ): ReactNode {
 	const chip = gateSlotChip(gateSlots, now);
 	const holders = gateSlotHolders(gateSlots);
 	const waiters = gateSlotWaiters(gateSlots);
-	// The accessible name carries the numbers, the warn reason included: it is
-	// the only summary a screen reader gets, and it never announces itself.
-	const aria =
-		chip.used === 0
-			? `Test slot: idle, 0 of ${chip.total} test slots in use`
-			: `Test slot: ${chip.used} of ${chip.total} test slots in use` +
-				`, ${chip.waiting} waiting` +
-				(chip.reserved > 0
-					? `, ${chip.reserved} reserved but not started`
-					: "") +
-				(chip.level === "warn" && chip.reason !== null
-					? `. ${chip.reason}`
-					: "");
+	// Idle means nobody holds the slot and nobody waits: a queue without a
+	// holder still shows its numbers (OTTR-1670 review). The accessible name
+	// carries them, the warn reason included: it is the only summary a screen
+	// reader gets, and it never announces itself.
+	const idle = chip.used === 0 && chip.waiting === 0;
+	const aria = idle
+		? `Test slot: idle, 0 of ${chip.total} test slots in use`
+		: `Test slot: ${chip.used} of ${chip.total} test slots in use` +
+			`, ${chip.waiting} waiting` +
+			(chip.reserved > 0 ? `, ${chip.reserved} reserved but not started` : "") +
+			(chip.level === "warn" && chip.reason !== null ? `. ${chip.reason}` : "");
 	return (
 		<>
 			<button
@@ -1509,31 +1508,30 @@ function gateSlotIndicator(
 			>
 				<span className="sb-grp">
 					<Mark
-						kind={
-							chip.level === "warn"
-								? "needs"
-								: chip.used === 0
-									? "queued"
-									: "running"
-						}
+						kind={chip.level === "warn" ? "needs" : idle ? "queued" : "running"}
 					/>
 					<span className="sb-big">
 						{chip.used}/{chip.total}
 					</span>
-					<span className="sb-lbl sb-hide-phone">
-						{chip.used === 0
-							? "Tests idle"
-							: chip.waiting > 0
-								? `${chip.waiting} waiting`
-								: "tests"}
-					</span>
+					{idle ? (
+						<span className="sb-lbl sb-hide-phone">Tests idle</span>
+					) : chip.waiting > 0 ? (
+						// The waiting number survives the phone width; only the word
+						// hides (OTTR-1670 review: "1/1 · 2" on a phone).
+						<span className="sb-lbl">
+							{`· ${chip.waiting}`}
+							<span className="sb-hide-phone"> waiting</span>
+						</span>
+					) : (
+						<span className="sb-lbl sb-hide-phone">tests</span>
+					)}
 				</span>
 			</button>
 			<div id="gate-detail" popover="auto" className="popover gate-pop">
 				<section>
 					<h2>Test slot</h2>
 					<p className="caption">
-						{chip.used === 0
+						{idle
 							? "No test runs now. Cards that wait for the shared test slot appear here."
 							: `${chip.used} of ${chip.total} test slots in use.${chip.waiting > 0 ? ` ${chip.waiting} waiting.` : ""}`}
 					</p>
@@ -1541,9 +1539,14 @@ function gateSlotIndicator(
 						<p key={`${row.project}/${row.task}`} className="gate-row">
 							<a
 								href={taskPath(row.project, row.task)}
-								onClick={(e) => navClick(e, navigate)}
+								title={slotRowName(row)}
+								onClick={(e) =>
+									navClick(e, () => openTask(row.task, row.project))
+								}
 							>
-								{`${slotRowName(row)} · ${row.project} · ${slotClassLabel(row.class)} · ${slotRowTime(row, now, "holder")}`}
+								{keepDurations(
+									`${slotRowName(row)} · ${row.project} · ${slotClassLabel(row.class)} · ${slotRowTime(row, now, "holder")}`,
+								)}
 							</a>
 						</p>
 					))}
@@ -1566,16 +1569,21 @@ function gateSlotIndicator(
 								{`#${i + 1} `}
 								<a
 									href={taskPath(row.project, row.task)}
-									onClick={(e) => navClick(e, navigate)}
+									title={slotRowName(row)}
+									onClick={(e) =>
+										navClick(e, () => openTask(row.task, row.project))
+									}
 								>
-									{`${slotRowName(row)} · ${row.project} · ${slotClassLabel(row.class)} · ${time}`}
+									{keepDurations(
+										`${slotRowName(row)} · ${row.project} · ${slotClassLabel(row.class)} · ${time}`,
+									)}
 								</a>
 							</p>
 						);
 					})}
 					{chip.reason !== null && (
 						<p className="gate-warn">
-							<Mark kind="needs" /> {chip.reason}
+							<Mark kind="needs" /> {keepDurations(chip.reason)}
 						</p>
 					)}
 				</section>
@@ -1594,6 +1602,7 @@ export function SystemBar({
 	quota,
 	serviceQuotas,
 	navigate,
+	openTask,
 	hosted,
 }: {
 	tasks: TaskCard[];
@@ -1608,6 +1617,9 @@ export function SystemBar({
 	serviceQuotas?: StateResponse["serviceQuotas"];
 	/** Plain-click navigation to a view path (see navClick). */
 	navigate: (path: string) => void;
+	/** OTTR-1670: the popover's card links open the card like the inbox's
+	 *  links do (selection plus drawer), not a bare view change. */
+	openTask: (id: string, project?: string) => void;
 	/** Hosted mode has no System view, so no warning link. */
 	hosted: boolean;
 }) {
@@ -1668,7 +1680,7 @@ export function SystemBar({
 			</div>
 			{/* OTTR-1670: the test-slot pair sits between the agents meters and the
 			    warning link; absent while the frame carries no slot view. */}
-			{gateSlots !== undefined && gateSlotIndicator(gateSlots, now, navigate)}
+			{gateSlots !== undefined && gateSlotIndicator(gateSlots, now, openTask)}
 			{/* Outside the meters button: a link cannot nest in a button. Rendered only while a
 			    container warns, so the bar stays grey at rest. */}
 			{warned !== "" && !hosted && (
@@ -21353,6 +21365,7 @@ export function App() {
 							quota={state.quota}
 							serviceQuotas={state.serviceQuotas}
 							navigate={navigate}
+							openTask={openTask}
 							hosted={hosted}
 						/>
 					)}
