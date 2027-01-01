@@ -8850,35 +8850,27 @@ describe("hardened ref writer refusals (OTTR-1558)", () => {
 			}
 		}, 60_000);
 
-		// Skipped for uid 0: uid 0 ignores file modes, so the dropped write bit does
-		// not make the lock-open fail; no planted `.lock` shape reaches the
-		// non-EEXIST branch (every shape gives EEXIST, the swallowed branch).
-		test.skipIf(isRoot)(
-			"writeServerRef reports an unwritable chain dir as the lock-open failure",
-			() => {
-				const f = fixture();
-				const originDir = join(gitdir(f.main), "refs", "remotes", "origin");
-				try {
-					// The turn owns the chain dirs and can drop their write bit: the leaf lock
-					// create then fails with EACCES, and the non-EEXIST error must rethrow into
-					// the outer catch that names the write.
-					// kills: src/worktree.ts:2132 [ConditionalExpression] the mutant swallows the
-					// EACCES and returns git's cannot-lock text instead
-					chmodSync(originDir, 0o555);
-					expect(
-						writeServerRef(
-							f.main,
-							"refs/remotes/origin/main",
-							sha(f.main, "refs/heads/main"),
-						),
-					).toMatch(/^writing refs\/remotes\/origin\/main failed: EACCES/);
-				} finally {
-					chmodSync(originDir, 0o755);
-					rmSync(f.dir, { recursive: true, force: true });
-				}
-			},
-			60_000,
-		);
+		test("writeServerRef reports a NAME_MAX overflow as the lock-open failure", () => {
+			const f = fixture();
+			try {
+				// A 252-char leaf makes `<leaf>.lock` (257 chars) exceed NAME_MAX, so the
+				// lock create fails with ENAMETOOLONG for any uid: the uid-independent shape
+				// into the non-EEXIST rethrow that the outer catch names.
+				// kills: src/worktree.ts:2132 [ConditionalExpression] the mutant swallows the
+				// ENAMETOOLONG and returns git's cannot-lock text instead
+				expect(
+					writeServerRef(
+						f.main,
+						`refs/remotes/origin/${"x".repeat(252)}`,
+						sha(f.main, "refs/heads/main"),
+					),
+				).toMatch(
+					/^writing refs\/remotes\/origin\/x{252} failed: ENAMETOOLONG/,
+				);
+			} finally {
+				rmSync(f.dir, { recursive: true, force: true });
+			}
+		}, 60_000);
 
 		test("writeServerRef fails closed when the gitdir cannot be pinned", async () => {
 			const f = fixture();

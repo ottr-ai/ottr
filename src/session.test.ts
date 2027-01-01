@@ -5,6 +5,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
 	appendFileSync,
+	existsSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
@@ -996,6 +997,23 @@ describe("OTTR-1549 planted FIFO and symlink in the sessions dir", () => {
 			titleMs: number;
 		};
 	};
+	// OTTR-1578: the fd table is counted in a bare child process. bun:test opens and
+	// sheds its own descriptors around a test, so an in-process count flakes (observed
+	// 13 -> 11 with the leak code untouched); bare bun held 10 -> 10 exactly.
+	const FD_SCRIPT = `
+		const fs = await import("node:fs");
+		const { sessionContext, firstSessionTitle, sessionFile } = await import(process.env.SESSION_MOD);
+		const dir = process.env.SESSIONS_DIR;
+		const sid = process.env.SESSION_ID;
+		const before = fs.readdirSync("/proc/self/fd").length;
+		let ctx, title;
+		for (let i = 0; i < 50; i++) {
+			ctx = sessionContext(dir, sid);
+			title = firstSessionTitle(dir, sid);
+		}
+		const after = fs.readdirSync("/proc/self/fd").length;
+		console.log(JSON.stringify({ before, after, ctx, title, file: sessionFile(dir, sid) }));
+	`;
 
 	test.skipIf(!fifoOk)(
 		"a FIFO with a session-file name returns null within 1 second, never blocks",
@@ -1046,6 +1064,46 @@ describe("OTTR-1549 planted FIFO and symlink in the sessions dir", () => {
 		expect(firstSessionTitle(d, "abc")).toBeNull();
 	});
 
+	// OTTR-1578: a planted directory named like a session file opens fine, so the
+	// refusal catch's closeSync is the only guard between every read and one leaked
+	// descriptor. Both exported readers run on the board request path, so the emptied
+	// catch leaks two descriptors per request; the readers answer null either way and
+	// the fd table is the only observable.
+	test.skipIf(process.platform !== "linux" || !existsSync("/proc/self/fd"))(
+		"a planted directory leaks no descriptor across repeated reads",
+		() => {
+			const d = dir("ottr-1582-dir");
+			mkdirSync(join(d, "1_abc.jsonl"));
+			const p = Bun.spawnSync([process.execPath, "-e", FD_SCRIPT], {
+				stdout: "pipe",
+				stderr: "pipe",
+				env: {
+					...process.env,
+					SESSION_MOD: sessionMod,
+					SESSIONS_DIR: d,
+					SESSION_ID: "abc",
+				},
+				timeout: 5000,
+			});
+			expect(p.exitCode).toBe(0);
+			const r = JSON.parse(p.stdout.toString()) as {
+				before: number;
+				after: number;
+				ctx: unknown;
+				title: unknown;
+				file: string | null;
+			};
+			// The fixture must really resolve and refuse the planted directory, or the
+			// count below would hold vacuously.
+			expect(r.file?.endsWith("1_abc.jsonl")).toBe(true);
+			expect(r.ctx).toBeNull();
+			expect(r.title).toBeNull();
+			// kills: src/session.ts:228 [BlockStatement] emptied, the refusal catch skips
+			// its closeSync and each read leaks one descriptor: +100 fds across the loop.
+			expect(r.after).toBe(r.before);
+		},
+	);
+
 	// mutation reason: src/session.ts:219 [BlockStatement] — an emptied catch turns any
 	// open error into a later TypeError that the readers still catch, so both stay null.
 	// mutation reason: src/session.ts:220 [EqualityOperator] — flipped, the raw ELOOP
@@ -1056,8 +1114,6 @@ describe("OTTR-1549 planted FIFO and symlink in the sessions dir", () => {
 	// by the readers like the real one; both paths answer null.
 	// mutation reason: src/session.ts:226 [StringLiteral] — the emptied message is caught
 	// by the readers like the real one; both paths answer null.
-	// mutation reason: src/session.ts:228 [BlockStatement] — emptied, it only skips one
-	// closeSync on a refusal, which no cheap assertion can observe.
 	// mutation reason: src/session.ts:210-211 [LogicalOperator] — the `?? 0` fallbacks
 	// hold nonzero constants on every host, so `??` -> `||` cannot change behavior.
 });
