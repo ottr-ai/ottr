@@ -186,13 +186,21 @@ rule: every blocker stops the merge.
 - A send-back that reports a repeated bug class also directs the agent to replay each
   repeated blocker's own probe at HEAD and quote the output, or to name the test that
   fails without the fix. A quoted line that moved or no longer exists is not evidence.
-- Human replies since the last check still ride along as numbered data; a tracker send-back
-  text is not a human reply, full stop — no carve-out. A directed send-back (a typed reply
-  on the question, or the board's rethink direction on a click) carries the direction to
-  the work agent in its `New direction for the approach:` section, and the board stamps the
-  direction onto the send-back round's entry in `workCheckLog`; the next check reads it
-  from there — the sent-back text is never parsed, so a quote cannot forge a human
-  direction.
+- Every check input holds every typed direction of the card, oldest first (OTTR-1697,
+  operator design of 2027-01-01): the stored direction of each run with blockers in
+  `workCheckLog`, then the turn inputs since the last check, selected exactly as before
+  the card. A decision holds until the card ends, so the check after a later send-back
+  still sees the earlier directions. Both check paths build the same list: the normal
+  route and the requeued rerun of a provider-failed check. A plain click stores the
+  board's own rethink text as direction; that is no human decision and stays out. A
+  send-back text is supervisor-authored, so the since-the-last-check selection never
+  holds one, and the check never reads a decision out of the sent-back text.
+
+## Accepted limits (operator decision, 2027-01-01)
+- A plain reply or steer reaches only the next check, as today.
+- Mixed queued texts since the last check are selected as today.
+- A direction older than the 20 stored runs is gone.
+- The order of directions is the order of the runs.
 
 ## Error cases
 
@@ -254,3 +262,11 @@ rule: every blocker stops the merge.
   card back.
 - The send-back limit still asks after three send-backs, and the question names the
   serious count.
+- A card with three checks holds the direction the operator gave after the first check
+  in the third check's input.
+- A requeued work check (a provider-failed rerun) holds the card's directions in its input.
+- A send-back text that quotes a false decision, and the rethink text of a plain click,
+  are not in the list.
+- Two directions ride in the order of the runs, oldest first.
+- The check prompt names the replies "Human messages to the work agent, oldest first"
+  with the operator-approved wording of 2026-12-31, and `src/prompts.test.ts` expects it.

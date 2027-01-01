@@ -134,6 +134,7 @@ import {
 	handoffMarkdown,
 	inboxSweepPrompt,
 	isRetroProposalReason,
+	isWorkCheckRethinkDirection,
 	mergePrompt,
 	proposedReason,
 	RESEARCH_REPORT,
@@ -6002,9 +6003,9 @@ export function createTurnLoop(
 			head,
 			cur.workCheckLog,
 			openWorkBlockers(cur.workCheckLog),
-			// No reply rides a requeued rerun: it judges the same stored report at the
-			// same head. A later send-back carries its own direction in the log.
-			[],
+			// The same list the normal route builds (typed directions plus the inputs
+			// since the last check): a provider reset drops no human decision.
+			await workCheckReplies(st, cur),
 		);
 		// A taken-over check or a credit stop owns the card; nothing follows.
 		if (stopped) return;
@@ -16091,6 +16092,43 @@ Do not push: the server pushes with its stored credentials.`;
 		return await routeWorkCheck(st, cur, head);
 	}
 
+	/** The replies a check input carries as data (OTTR-1697): every typed direction of
+	 * the card, oldest first (the order of the runs), then the turn inputs since the
+	 * last check. A decision holds until the card ends, so the check after a later
+	 * send-back still sees the earlier directions; a direction older than the 20 stored
+	 * runs is gone. A plain click stores the board's rethink text as direction — that is
+	 * no human decision and stays out. A send-back text is supervisor-authored and
+	 * carries agent-controlled quotes, so the since-last-check selection never holds
+	 * one; a queued text can mix words of a person with words of the board, and no
+	 * stored field separates them, so the selection stays exactly the base rule. */
+	async function workCheckReplies(
+		st: { store: ProjectStore; id: string },
+		cur: Task,
+	): Promise<string[]> {
+		const directions: string[] = [];
+		for (const run of cur.workCheckLog) {
+			if (run.outcome !== "blockers" || run.direction === undefined) continue;
+			if (isWorkCheckRethinkDirection(run.direction)) continue;
+			directions.push(run.direction);
+		}
+		// Human messages since the last check started (a reply approving a hard stop,
+		// or steering): they re-open the check at an unchanged head. The tracker's own
+		// send-back texts are not human input. ponytail: only the send-back prefix is
+		// filtered; a tracker prompt from another flow (rare here) would cost one
+		// extra check run, not a wrong verdict.
+		const lastRun = cur.workCheckLog[cur.workCheckLog.length - 1];
+		const lastCheckAt = lastRun === undefined ? 0 : lastRun.at;
+		const since = (await st.store.listTurns(st.id))
+			.filter(
+				(t) =>
+					t.input !== null &&
+					t.startedAt > lastCheckAt &&
+					!t.input.startsWith(WORK_CHECK_SENDBACK_OPENING),
+			)
+			.map((t) => t.input as string);
+		return [...directions, ...since];
+	}
+
 	/** Routes a work card due for its check: every ready report after a send-back gets a
 	 * fresh check (new commits, a human word, or just a re-reported ready — the update may
 	 * be new evidence or a corrected claim, and only a fresh session judges it); a head
@@ -16103,31 +16141,7 @@ Do not push: the server pushes with its stored credentials.`;
 		const priorLog = cur.workCheckLog;
 		const open = openWorkBlockers(priorLog);
 		const seen = head !== null && cur.workCheckHead === head;
-		// Human messages since the last check started (a reply approving a hard stop,
-		// or steering): they re-open the check at an unchanged head. The tracker's own
-		// send-back texts are not human input. ponytail: only the send-back prefix is
-		// filtered; a tracker prompt from another flow (rare here) would cost one
-		// extra check run, not a wrong verdict.
-		const lastRun = priorLog[priorLog.length - 1];
-		const lastCheckAt = lastRun === undefined ? 0 : lastRun.at;
-		const replies = (await st.store.listTurns(st.id))
-			.filter(
-				(t) =>
-					t.input !== null &&
-					t.startedAt > lastCheckAt &&
-					!t.input.startsWith(WORK_CHECK_SENDBACK_OPENING),
-			)
-			.map((t) => t.input as string);
-		// A directed send-back (the user's typed direction, or the board's rethink on a
-		// counts-only park) rides in the log, out of band — never parsed from the sent-back
-		// text, which carries agent-controlled quotes. The last blockers run holds it until a
-		// newer run supersedes it, so it reaches exactly the checks that follow that send-back.
-		for (let i = priorLog.length - 1; i >= 0; i--) {
-			const run = priorLog[i];
-			if (run === undefined || run.outcome !== "blockers") continue;
-			if (run.direction !== undefined) replies.push(run.direction);
-			break;
-		}
+		const replies = await workCheckReplies(st, cur);
 		// Every ready report after a send-back gets a fresh check, even at an
 		// unchanged head with no new report text: the update may be new evidence
 		// (a run the transcript now shows) or a corrected claim, and only a fresh

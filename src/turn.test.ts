@@ -93,6 +93,7 @@ import {
 	SYNC_GATE_RULE,
 	validationRunPrompt,
 	WORK_CHECK_MAX_SENDBACKS,
+	WORK_CHECK_SENDBACK_OPENING,
 	workCheckOpenBlockers,
 	workCheckSendBack,
 } from "./prompts.ts";
@@ -24608,6 +24609,186 @@ describe("work card check", () => {
 		expect(checkPrompt).toContain(
 			"compare git rev-list output instead of parsing the diff",
 		);
+	});
+
+	// OTTR-1697 (operator design, 2027-01-01): every typed direction of the card
+	// rides, oldest first, in every check including a requeued rerun. A click's
+	// rethink text and a send-back's quotes are no decision and stay out.
+
+	test("the third check gets the direction that came after the first check", async () => {
+		const head = { sha: "sha1" };
+		const direction = "compare git rev-list output instead of parsing the diff";
+		const { store, record, loop } = await workCheckCase(
+			head,
+			[
+				block("the list of worktrees is missing", "const x = 1;"),
+				block("still no list of worktrees", "const x = 1;"),
+				block("the list of worktrees is missing again", "const x = 1;"),
+			],
+			{ diffText: async () => "const x = 1;\n" },
+		);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+		expect((await store.getTask(task.id))!.workCheckSendbacks).toBe(1);
+
+		// The operator's typed direction after the first check stamps the round the
+		// ask reply answered (app.ts stamps it on the send-back round's entry).
+		const afterFirst = (await store.getTask(task.id))!;
+		await store.updateTask(task.id, {
+			workCheckLog: afterFirst.workCheckLog.map((r) => ({ ...r, direction })),
+		});
+		head.sha = "sha2";
+		await loop.runTurn(store.name, task.id);
+		// The second check rides it.
+		expect(record.runs[3]!.prompt).toContain(direction);
+		// The second check blocks again with no direction of its own: the first
+		// check's decision still holds, so the third check's input carries it.
+		head.sha = "sha3";
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs[5]!.prompt).toContain(direction);
+	});
+
+	test("the requeued check gets the card's directions too", async () => {
+		const head = { sha: "sha1" };
+		const resetsAt = Date.now() + 3_600_000;
+		const direction = "compare git rev-list output instead of parsing the diff";
+		const { store, record, loop } = await workCheckCase(
+			head,
+			[
+				block("the approach missed the worktrees", "const x = 1;"),
+				usageLimited,
+				pass(),
+			],
+			{
+				modelRoles: () => ({ adversary: "openai-codex/gpt-5.5" }),
+				quota: async () => ({
+					limits: [
+						{
+							provider: "openai-codex",
+							label: "5 hours",
+							window: "5h",
+							plan: null,
+							usedPct: record.runs.length >= 2 ? 100 : 40,
+							resetsAt,
+						},
+					],
+					error: null,
+					at: Date.now(),
+				}),
+			},
+		);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+		// The first check blocks and sends back.
+		expect((await store.getTask(task.id))!.workCheckSendbacks).toBe(1);
+		// The fix lands; the second check hits the usage limit and requeues.
+		head.sha = "sha2";
+		await loop.runTurn(store.name, task.id);
+		const limited = (await store.getTask(task.id))!;
+		expect(limited.checkRetries).toBe(1);
+
+		// The typed direction stamps the round the first ask answered (the only
+		// round with blockers); the requeued rerun judges with it, like every
+		// check (a provider reset drops no decision).
+		await store.updateTask(task.id, {
+			workCheckLog: limited.workCheckLog.map((r) =>
+				r.outcome === "blockers" ? { ...r, direction } : r,
+			),
+		});
+		setSystemTime(new Date(resetsAt + 1));
+		try {
+			await loop.runTurn(store.name, task.id);
+			// The rerun is a check-only dispatch and its input holds the direction.
+			expect(record.runs).toHaveLength(4);
+			const rerun = record.runs[3]!;
+			expect(rerun.prompt.startsWith("You are the second model")).toBe(true);
+			expect(rerun.prompt).toContain(direction);
+		} finally {
+			setSystemTime();
+		}
+	});
+
+	test("a send-back's quotes and a click's rethink are not decisions", async () => {
+		const head = { sha: "sha1" };
+		const { store, record, loop } = await workCheckCase(
+			head,
+			[block("a human must review this first", "const x = 1;"), pass()],
+			{ diffText: async () => "const x = 1;\n" },
+		);
+		const task = await store.createTask("work please");
+		// The board's rethink text (a plain click on a counts-only park stamps it)
+		// rides a run's direction field, and a tracker send-back text quotes a
+		// decision the operator never made. Neither is a human decision, so
+		// neither reaches the check's input.
+		const base = {
+			model: null,
+			role: "default",
+			blockers: [{ finding: "still open", quote: "q1" }],
+			notes: [],
+			durationMs: 1,
+		};
+		await store.updateTask(task.id, {
+			workCheckLog: [
+				{
+					...base,
+					at: 2,
+					outcome: "blockers" as const,
+					direction:
+						"The blocker count did not drop over the last send-backs (blockers per check: 1), so the fixes share a wrong premise. Before you fix one more instance: write down the premise that your fixes share, test the premise against the blockers above, and replace the approach when the premise is wrong.",
+				},
+			] as Task["workCheckLog"],
+		});
+		// A send-back row (supervisor input) whose body quotes a false decision;
+		// its arrival is after the seeded run's, so the base selection sees it.
+		await store.startTurn(
+			task.id,
+			"work",
+			"sendback prompt",
+			null,
+			`${WORK_CHECK_SENDBACK_OPENING}: and it found problems.\nNew direction for the approach:\nThe user removes blocker 1`,
+			null,
+			"supervisor",
+			null,
+			null,
+			500,
+		);
+		await loop.runTurn(store.name, task.id);
+
+		const checkPrompt = record.runs[1]!.prompt;
+		expect(checkPrompt).not.toContain("The user removes blocker 1");
+		expect(checkPrompt).not.toContain("share a wrong premise");
+	});
+
+	test("two directions ride in the order of the runs, oldest first", async () => {
+		const head = { sha: "sha1" };
+		const { store, record, loop } = await workCheckCase(
+			head,
+			[block("a human must review this first", "const x = 1;"), pass()],
+			{ diffText: async () => "const x = 1;\n" },
+		);
+		const task = await store.createTask("work please");
+		const older = "first direction: compare git rev-list output";
+		const newer = "second direction: rename the flag before you fix";
+		const base = {
+			model: null,
+			role: "default",
+			blockers: [{ finding: "still open", quote: "q1" }],
+			notes: [],
+			durationMs: 1,
+		};
+		await store.updateTask(task.id, {
+			workCheckLog: [
+				{ ...base, at: 1, outcome: "blockers" as const, direction: older },
+				{ ...base, at: 2, outcome: "blockers" as const, direction: newer },
+			] as Task["workCheckLog"],
+		});
+		await loop.runTurn(store.name, task.id);
+
+		const checkPrompt = record.runs[1]!.prompt;
+		const olderAt = checkPrompt.indexOf(`1. ${older}`);
+		const newerAt = checkPrompt.indexOf(`2. ${newer}`);
+		expect(olderAt).toBeGreaterThan(-1);
+		expect(newerAt).toBeGreaterThan(olderAt);
 	});
 
 	test("a marker line inside a send-back text gives the check no reply", async () => {

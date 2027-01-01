@@ -291,13 +291,46 @@ async function burst(
 	return { times, claims, main };
 }
 
-/** The last call of the burst takes at most twice as long as the first one. */
-function expectBounded(times: number[]): void {
-	const first = times[0];
-	const last = times.at(-1);
-	if (first === undefined || last === undefined) throw new Error("no calls");
-	expect(last).toBeLessThanOrEqual(2 * first);
+/** The median of a number list: the mean of the two middle values of the sorted list. */
+function median(values: number[]): number {
+	const s = [...values].sort((a, b) => a - b);
+	const mid = s.length >> 1;
+	const lower = s[mid - 1] ?? 0;
+	const upper = s[mid] ?? lower;
+	return (lower + upper) / 2;
 }
+
+/** The burst stays even: the median of the last ten calls takes at most twice the
+ * median of the first ten. One slow moment of a busy computer cannot make it red;
+ * a per-call cost that grows through the burst still does. */
+function expectBounded(times: number[]): void {
+	expect(median(times.slice(-10))).toBeLessThanOrEqual(
+		2 * median(times.slice(0, 10)),
+	);
+}
+
+test("expectBounded finds a growing per-call cost and forgives single slow calls", () => {
+	// 30 calls whose time grows by one unit per call: the burst leaks per-call work.
+	expect(() =>
+		expectBounded(Array.from({ length: 30 }, (_, i) => 2 + i)),
+	).toThrow();
+	// The median of ten values is the mean of its two middle values: five slow calls
+	// in the last window lift it to 10.5, past the bound of 10.
+	expect(() =>
+		expectBounded([
+			...Array.from({ length: 25 }, () => 5),
+			...Array.from({ length: 5 }, () => 16),
+		]),
+	).toThrow();
+	// Equal calls with single slow moments, one early and one as the last call: a
+	// busy computer, no leak. The old first-versus-last rule failed here; the
+	// medians hold.
+	expect(() =>
+		expectBounded(
+			Array.from({ length: 30 }, (_, i) => (i === 5 || i === 29 ? 100 : 5)),
+		),
+	).not.toThrow();
+});
 
 test("a drained runner: a burst of resumes costs each call bounded work", async () => {
 	const { times, claims } = await burst("drained", {

@@ -108,8 +108,11 @@ the open blockers grouped by bug class, and offers four answers:
 
 - **Send back with a new approach**: one more send-back. A typed note is the user's
   direction. A click alone attaches the board's rethink direction. The direction is
-  stamped on the round's `workCheckLog` entry (as today). This send-back starts a new
-  window: `workCheckSendbacks` becomes 1.
+  stamped on the round's `workCheckLog` entry; every later check of the card reads
+  every stamped direction together with the card's human turn inputs, oldest first
+  (OTTR-1697) — a decision holds until the card ends, and a click's rethink text is
+  no decision, so the check never mistakes the board's text for one. This send-back
+  starts a new window: `workCheckSendbacks` becomes 1.
 - **Split**: the board files one child card per bug class of the open blockers (a
   blocker without a class gets its own card). Each child holds the blockers of its
   class verbatim, is a follow-up of the card, and depends on it (`dependsOn`), so it
