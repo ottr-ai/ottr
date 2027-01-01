@@ -127,6 +127,18 @@ export const globalMigrations: readonly PostgresMigration[] = [
 		await db.exec("DROP TABLE gate_slots");
 		await db.exec("ALTER TABLE gate_slots_v2 RENAME TO gate_slots");
 	},
+	// OTTR-1681 limited API keys (docs/specs/api-keys.md "Storage and migrations"):
+	// the keys live in the global store, one row per key, key_hash unique. The
+	// SQLite global open converges the same table through its missing-table
+	// existence check (the gate-slot pattern); fresh databases run this step.
+	// Storage keeps the sha256 hash only, never the raw key. tenant_id stays null
+	// on self-hosted; the column exists so hosted mode can enable keys later
+	// without a migration. Timestamps are bigint epoch ms.
+	async (db) => {
+		await db.exec(
+			"CREATE TABLE api_keys (id text PRIMARY KEY, name text NOT NULL, level text NOT NULL CHECK (level IN ('read','write','operate')), projects text NOT NULL, tenant_id text, key_hash text NOT NULL UNIQUE, key_prefix text NOT NULL, created_at bigint NOT NULL, expires_at bigint, last_used_at bigint, revoked_at bigint)",
+		);
+	},
 ];
 
 export async function initializeGlobalSchema(
@@ -478,6 +490,13 @@ export const projectMigrations: readonly PostgresMigration[] = [
 	// as the SQLite ProjectStore.addColumn path; null reads as "not chosen yet".
 	async (db) => {
 		await db.exec("ALTER TABLE tasks ADD COLUMN merge_batch text");
+	},
+	// OTTR-1681 (docs/specs/api-keys.md "Replies"): the park reason of a turn that ended
+	// on the agent's own question. Same additive convergence as the SQLite
+	// ProjectStore.addColumn path; outside projectStepOne for the duplicate_column
+	// reason above. Null reads as "not the agent's question", the state of every older row.
+	async (db) => {
+		await db.exec("ALTER TABLE turns ADD COLUMN agent_ask text");
 	},
 ];
 

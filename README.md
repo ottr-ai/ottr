@@ -162,6 +162,7 @@ files a follow-up card. See the [production check specification](docs/specs/prod
 
 - [Install and setup](docs/install.md): requirements, every install path, the first-start steps, and Alate provisioning.
 - [Configuration](docs/configuration.md): every setting with its default, remote access, and card edit conflicts.
+- [HTTP API for limited keys](docs/api.md): how an agent or a script reads, files and steers cards without the admin login.
 - [GitHub tokens](docs/github-tokens.md): the board token, the read-only token for turns, Enterprise hosts, and the GitHub App.
 - [Development](docs/development.md): the checks, the tests, CI, UI development, and the screenshot proofs.
 - [How Ottr works](docs/how-it-works.md): the architecture, the path of a task, and the task life cycle, with Mermaid diagrams.

@@ -50,6 +50,14 @@ import {
 	refreshAlateSnapshot,
 	saveConfigYml,
 } from "./alate.ts";
+import {
+	ALL_PROJECTS,
+	KEY_NAME_RE,
+	KeyDirectory,
+	KeyLimiters,
+	newApiKey,
+} from "./apiKeys.ts";
+import { createApiV1, type V1Action } from "./apiV1.ts";
 import { aptListPath, workerProjects } from "./apt.ts";
 import {
 	addSession,
@@ -3910,6 +3918,7 @@ export async function createApp(deps: AppDeps) {
 	// Costly routes (docs/specs/public-api-request-limit.md): public-host requests that
 	// start a model call, a git operation or card creation share one bucket per source.
 	const costlyLimiter = new RequestLimiter(10 * 60 * 1000, 60, 600);
+	const keys = new KeyDirectory(deps.gstore, await deps.gstore.apiKeys());
 	/** Hosted credit hold (docs/specs/hosted-mode.md section 5): the error the board's own
 	 * model-call routes answer while the hold is set. */
 	const CREDIT_HOLD_ERROR = "the board is out of credit; top up and try again";
@@ -6698,7 +6707,7 @@ export async function createApp(deps: AppDeps) {
 	 *  (url, key, health, provision), the model-roles editor and the provisioning view are the
 	 *  operator's, so no signed tenant identity reaches them. */
 	const HOSTED_OFF_ROUTE =
-		/^\/api\/(setup|login|logout|settings\/(api-key|session-secret|alate-key|sessions(\/[^/]*)?)|provider-login(\/.*)?|alate(\/(health|provision))?|model-roles|provisioning)$/;
+		/^\/api\/(setup|login|logout|settings\/(api-key|api-keys(\/[^/]*)?|session-secret|alate-key|sessions(\/[^/]*)?)|provider-login(\/.*)?|alate(\/(health|provision))?|model-roles|provisioning)$/;
 
 	/** Hosted mode's one nonce cache: a replayed X-Ottr-Identity header never passes twice. */
 	const identityNonces = new NonceCache();
@@ -11067,38 +11076,42 @@ export async function createApp(deps: AppDeps) {
 		if (rawFrom !== null && !/^\d+$/.test(rawFrom))
 			return json({ error: "from must be a non-negative integer" }, 400);
 		const from = rawFrom === null ? 0 : Number(rawFrom);
-		const file = await found.e.store.logPath(found.task.id);
+		const log = await readLogChunk(found.e, found.task.id, () => from);
+		if (log === null) return json({ error: "log unavailable" }, 404);
+		return new Response(log.buf, {
+			headers: {
+				"Content-Type": "text/plain; charset=utf-8",
+				"X-Log-Size": String(log.size),
+				Connection: "close",
+			},
+		});
+	}
+
+	/** One chunk of a card log from the offset that `from` picks for the log's size. A
+	 * missing log reads as empty; null when the path holds a symlink or no regular file. */
+	async function readLogChunk(
+		e: Entry,
+		id: string,
+		from: (size: number) => number,
+	): Promise<{ buf: Buffer<ArrayBuffer>; size: number; at: number } | null> {
 		let fd: number;
 		try {
 			// Anchored at the trusted data root: a worker-planted symlink at the log
 			// path or any component below it refuses, it is never followed.
-			fd = openRegularBelow(found.e.store.dataRoot, file);
+			fd = openRegularBelow(e.store.dataRoot, await e.store.logPath(id));
 		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-				// A missing log keeps the empty-log shape the drawer expects.
-				return new Response("", {
-					headers: {
-						"Content-Type": "text/plain; charset=utf-8",
-						"X-Log-Size": "0",
-						Connection: "close",
-					},
-				});
-			}
-			// refused: a symlink at any component or a non-regular entry
-			return json({ error: "log unavailable" }, 404);
+			return (err as NodeJS.ErrnoException).code === "ENOENT"
+				? { buf: Buffer.alloc(0), size: 0, at: 0 }
+				: null;
 		}
 		try {
 			const size = fstatSync(fd).size;
-			const len = Math.max(0, Math.min(LOG_CHUNK_BYTES, size - from));
-			const buf = Buffer.alloc(len);
-			if (len > 0) readSync(fd, buf, 0, len, from);
-			return new Response(buf, {
-				headers: {
-					"Content-Type": "text/plain; charset=utf-8",
-					"X-Log-Size": String(size),
-					Connection: "close",
-				},
-			});
+			const at = from(size);
+			const buf = Buffer.alloc(
+				Math.max(0, Math.min(LOG_CHUNK_BYTES, size - at)),
+			);
+			if (buf.length > 0) readSync(fd, buf, 0, buf.length, at);
+			return { buf, size, at };
 		} finally {
 			closeSync(fd);
 		}
@@ -12935,6 +12948,174 @@ export async function createApp(deps: AppDeps) {
 		await saveConfig();
 		return json(turnReadTokenView());
 	}
+
+	/** The listed keys, oldest first: never the hash, never the raw key. */
+	function apiKeyList() {
+		return keys.list().map((k) => ({
+			id: k.id,
+			name: k.name,
+			level: k.level,
+			projects: k.projects,
+			prefix: k.keyPrefix,
+			createdAt: k.createdAt,
+			expiresAt: k.expiresAt,
+			lastUsedAt: k.lastUsedAt,
+			revokedAt: k.revokedAt,
+		}));
+	}
+
+	/** Creates a limited key (docs/specs/api-keys.md); only this answer holds the raw key. */
+	async function handlePOSTSettingsApiKeys(req: Request): Promise<Response> {
+		const r = await readJson(req);
+		if ("error" in r) return r.error;
+		const { level, projects } = r.body;
+		const name = typeof r.body.name === "string" ? r.body.name.trim() : "";
+		if (!KEY_NAME_RE.test(name))
+			return json(
+				{ error: "name must be 1-80 characters on one line, without quotes" },
+				400,
+			);
+		if (level !== "read" && level !== "write" && level !== "operate")
+			return json({ error: "level must be one of read, write, operate" }, 400);
+		if (
+			!Array.isArray(projects) ||
+			projects.length === 0 ||
+			!(
+				(projects.length === 1 && projects[0] === ALL_PROJECTS) ||
+				projects.every((p) => typeof p === "string" && deps.projects.has(p))
+			)
+		)
+			return json(
+				{ error: 'projects must be ["*"] or a list of project names' },
+				400,
+			);
+		const expiresAt = r.body.expiresAt ?? null;
+		if (
+			expiresAt !== null &&
+			!(
+				typeof expiresAt === "number" &&
+				Number.isSafeInteger(expiresAt) &&
+				expiresAt > now()
+			)
+		)
+			return json({ error: "expiresAt must be a future epoch ms time" }, 400);
+		const { raw, ...minted } = newApiKey();
+		await keys.create({
+			...minted,
+			name,
+			level,
+			projects: [...new Set(projects as string[])],
+			expiresAt,
+			createdAt: now(),
+			lastUsedAt: null,
+			revokedAt: null,
+			tenantId: null,
+		});
+		return json({ apiKey: raw, id: minted.id });
+	}
+
+	/** Runs one board action for a limited key, with the card lock and the error handling
+	 * that api() gives the browser. The request is built here, so the handler never sees
+	 * the key, and no header of the caller reaches it. */
+	function keyAction(
+		e: Entry,
+		id: string | undefined,
+		body: Record<string, unknown>,
+		run: (req: never) => Promise<Response>,
+		reservation?: "move" | "cancel",
+	): Promise<Response> {
+		const req = Object.assign(
+			new Request("http://board/api/v1", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(body),
+			}),
+			{ params: { project: e.name, id } },
+		);
+		return guarded(req, () =>
+			// Each handler reads only the body and its own two path parameters.
+			withTaskMutation(
+				req as unknown as BunRequest,
+				() => run(req as never),
+				reservation,
+			),
+		);
+	}
+	const keyHandlers: Record<V1Action, (req: never) => Promise<Response>> = {
+		file: handlePOSTProjectsTasksByProject,
+		steer: handlePOSTProjectsTasksSteerByProjectAndId,
+		stop: handlePOSTProjectsTasksStopByProjectAndId,
+		reorder: handlePOSTProjectsQueueByProject,
+		dependsOn: handlePOSTProjectsTasksDependsOnByProjectAndId,
+		cancel: handlePOSTProjectsTasksCancelByProjectAndId,
+		approve: handlePOSTProjectsTasksMergeByProjectAndId,
+	};
+
+	/** The API for limited keys (docs/specs/api-keys.md); everything of it is in apiV1.ts. */
+	const apiV1 = createApiV1({
+		keys,
+		limiters: new KeyLimiters(),
+		now,
+		// Hosted mode offers no keys, and turns never receive one.
+		serves: (req) =>
+			deps.hosted === undefined &&
+			!viaAgentHost(req) &&
+			hostRefusal(req.headers.get("host"), deps.port, deps.publicHosts) ===
+				null,
+		source: (req) => requestSource(req, deps.serverRef.current),
+		projects: deps.projects,
+		readJson,
+		titles: async (e) => {
+			const { facts, sessions } = await projectCardCtx(e);
+			return (t) =>
+				e.store.frozenTitleFrom(
+					t,
+					facts.titles.get(t.id) ?? null,
+					sessions,
+					facts.titleSources.get(t.id),
+				);
+		},
+		logTail: async (e, id) => {
+			const log = await readLogChunk(e, id, (size) =>
+				Math.max(0, size - LOG_CHUNK_BYTES),
+			);
+			if (log === null) return null;
+			const text = log.buf.toString("utf8");
+			return log.at === 0 ? text : text.slice(text.indexOf("\n") + 1);
+		},
+		slots: async () => ({
+			used: (await deps.slotsUsed?.()) ?? 0,
+			max: deps.shared.maxTotalRuns,
+		}),
+		gateSlot: () => deps.gstore.gateSlotFullState(),
+		quota: () => (deps.quotaSnapshot ? deps.quotaSnapshot() : quota),
+		act: (action, e, id, body) =>
+			keyAction(
+				e,
+				id,
+				body,
+				keyHandlers[action],
+				action === "cancel" ? "cancel" : undefined,
+			),
+		reply: (e, task, text) =>
+			keyAction(e, task.id, {}, async () => {
+				await updateSnapshot(e, task, replyPatch(task, text));
+				await e.store.deleteAskDraft(task.id);
+				await deps.schedule();
+				return json({ ok: true });
+			}),
+		// Only the two lanes: the browser's way back from In progress can delete a
+		// worktree, so it stays out.
+		move: (e, task, to) =>
+			keyAction(
+				e,
+				task.id,
+				{},
+				() =>
+					to === "todo" ? backlogToTodo(e, task, {}) : backlogToPark(e, task),
+				"move",
+			),
+	});
 
 	async function handleDELETESettingsSessionsById(
 		req: BunRequest<"/api/settings/sessions/:id">,
@@ -19075,6 +19256,10 @@ export async function createApp(deps: AppDeps) {
 					},
 				}),
 		},
+		"/api/v1/*": (req) =>
+			closing
+				? json({ error: "app is closed" }, 503)
+				: trackWork("api v1 request", apiV1(req)),
 		"/api/ws": async (req, srv) => await wsUpgrade(req, srv),
 		"/api/boot": {
 			// Through api() like every other route (R2-11): the Host allowlist must cover it, so
@@ -19163,6 +19348,20 @@ export async function createApp(deps: AppDeps) {
 		"/api/settings/sessions/:id": {
 			DELETE: async (req) =>
 				await api(req, async () => await handleDELETESettingsSessionsById(req)),
+		},
+		"/api/settings/api-keys": {
+			GET: async (req) =>
+				await api(req, async () => json({ keys: apiKeyList() })),
+			POST: async (req) =>
+				await api(req, async () => await handlePOSTSettingsApiKeys(req)),
+		},
+		"/api/settings/api-keys/:id": {
+			DELETE: async (req) =>
+				await api(req, async () =>
+					(await keys.revoke(req.params.id, now()))
+						? json({ ok: true })
+						: json({ error: "not found" }, 404),
+				),
 		},
 		"/api/settings/github-token": {
 			GET: async (req) =>

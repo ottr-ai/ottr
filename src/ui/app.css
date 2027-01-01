@@ -9829,6 +9829,67 @@ button.log-mode[aria-pressed="true"] {
 	font-size: 12px;
 	color: var(--dim);
 }
+/* The one-time raw key in the create dialog: a bordered code chip, so the
+   secret reads as copyable material, not a stray line (OTTR-1681). */
+.api-key-reveal {
+	margin: 8px 0 0;
+	padding: 8px 10px;
+	background: var(--field);
+	border: 1px solid var(--line-soft);
+	border-radius: 4px;
+	font-size: 12px;
+	word-break: break-all;
+	white-space: pre-wrap;
+}
+/* The Level and Projects groups (OTTR-1681): the fieldset and legend stay for
+   screen readers, the browser's default frame goes, and the legend reads like
+   a definition-row name. Each option is a check row: the control in its own
+   column, the text beside it, so a long option wraps with a hanging indent. */
+.settings-sec fieldset.api-key-group {
+	border: 0;
+	margin: 0;
+	padding: 0;
+	min-width: 0;
+	display: grid;
+	gap: 6px;
+}
+.settings-sec fieldset.api-key-group > legend {
+	padding: 0;
+	font-size: 13px;
+	font-weight: 600;
+	color: var(--text-strong);
+}
+.settings-sec fieldset.api-key-group .alate-def-row {
+	grid-template-columns: auto minmax(0, 1fr);
+	gap: 10px;
+	padding: 2px 0;
+	border: none;
+	align-items: start;
+}
+.settings-sec fieldset.api-key-group .alate-def-name {
+	gap: 1px;
+}
+.settings-sec fieldset.api-key-group .alate-def-name span {
+	font-size: 12px;
+	color: var(--dim);
+}
+/* The soft row divider between and after the two groups: the group reset above
+   out-specifies the house rules, so the boundaries carry their own hairlines.
+   The Level and Projects groups are separated by a real hr element (a legend
+   or fieldset border does not render reliably), with the same 12 px gap each
+   side as the other row boundaries. */
+.settings-sec .api-key-group-divider {
+	border: none;
+	border-top: 1px solid var(--line-soft);
+	/* The row boundaries' visual gap is ~15 px (row padding + borders); the
+	   groups' own paddings supply ~16 px around a marginless hr, so the line
+	   lands mid-gap like the other boundaries. */
+	margin: 0;
+	width: 100%;
+}
+.settings-sec fieldset.api-key-group + .alate-def-row {
+	border-top: 1px solid var(--line-soft);
+}
 /* Auth page: standalone gate when a public host demands credentials. */
 .auth-page {
 	min-height: 100dvh;

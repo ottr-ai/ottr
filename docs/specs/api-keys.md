@@ -1,0 +1,82 @@
+# Limited API keys
+
+A limited API key lets one agent, script or remote client use the board without the admin login. The decision record is [ADR 0019](../adr/0019-limited-api-keys-deny-by-default.md). The guide for a client is [docs/api.md](../api.md).
+
+## Two separate worlds
+
+- A limited key works only below `/api/v1/`, as `Authorization: Bearer ottr_...`. All other routes ignore this header. They keep their session, loopback and admin key rules.
+- `/api/v1/` accepts only a limited key. A cookie, a loopback address or the admin key gives no right there.
+- `src/apiV1.ts` holds the complete API. Its table `V1_ROUTES` names the method, path, level and handler of each route. A request without a row gets 404.
+- The API has no streams. A client polls, so no connection stays open after a revoke.
+- The API answers 404 in hosted mode and on the host address of the turns. Turns and worker runs never receive a key.
+
+## Keys
+
+A key has a name, a level, projects (a list, or `["*"]` for all), and an optional expiry. The board also stores the create time, the last use and the revoke time.
+
+- The raw key is `ottr_` and 43 random characters, so a secret scanner can find it. The board shows it once and stores only its SHA-256 hash.
+- The name has 1 to 80 characters on one line, without quotes. Thus a name cannot forge a line of text on a card.
+- The table `api_keys` is in the global store. SQLite creates the table when it is absent. PostgreSQL has a numbered global step.
+- The board holds the keys in memory. A create or a revoke changes one entry in memory and in the store. Nothing loads the full list again after the start.
+
+## Levels
+
+| Level | Rights |
+|---|---|
+| `read` | The cards, turns, logs, queue, test slot and quota of the selected projects |
+| `write` | `read`, and also: file a card, reply to an agent, steer a card |
+| `operate` | `write`, and also: stop, move, reorder, set dependencies, cancel, approve a merge |
+
+No level gives access to settings, secrets, keys, users, sessions, project changes, project commands, env values, releases or host actions.
+
+## Requests
+
+1. The board reads the key one time and binds its rights to the request. A revoke, an expiry or a changed key applies from the next request. A request that already sends its body ends with the rights it had.
+2. A valid key can send 240 requests in one minute. One address can make 60 failed attempts in 15 minutes. The two limits are separate, and both are separate from the login limit. Thus failed attempts never block a valid key or the login.
+3. A body field that the route does not name is refused.
+
+## Visibility
+
+- Each answer is built from named fields. It never copies a card, a project or the board state.
+- One function decides if the key can see a card id. All ids in an answer and in a request pass it. An answer leaves out a hidden id and gives the number of hidden ids.
+- A hidden card or project answers exactly like one that does not exist: 404 `not_found`.
+- The board writes some texts itself, for example a reason to wait or a question. Such a text can name a card of another project. The API replaces the complete text when it does.
+- The API never passes on an error text of an inner function, because such a text can name another project.
+- A new dependency list keeps the dependencies that the key cannot see.
+
+The prompt, the summaries and the log are the card's own text. The API shows them as they are, also when an agent wrote the name of another project there.
+
+## Replies
+
+A key can answer only a question of the agent: its ask, or the `needs_you` of its report. `agentQuestion` is the positive list for this.
+
+The settle of a turn stores the park reason in `turns.agent_ask` when the park is the agent's own. The board already marks such a park for the resume waits, and a guard that replaces the park drops the mark. If the board parks the card later, the reason of the card changes, and the two texts are no longer equal.
+
+All other questions answer 403 `board_decision`, for each level: the work check, an approval, a lead, a stale turn, a release, a merge hold, the prompt gate. An accepted reply only queues its text. It never goes through the code that reads a reply as a decision. A release card accepts no steer and no merge approval.
+
+Cards that waited before this column existed have no mark. The user must answer these cards on the board.
+
+## Attribution
+
+The name of the key is part of the text, so no later step can lose it:
+
+- A filed card ends with the line `Filed by API key "<name>".`
+- A reply, a steer and the reason of a merge approval start with the line `From API key "<name>":`.
+- Each other action writes one line into the card log.
+
+## Settings page
+
+An admin can create, list and revoke keys on the settings page (`/api/settings/api-keys`). The page shows the level and the projects in plain words. It warns that an `operate` key can approve merges.
+
+## Limits of the protection
+
+A key limits a cooperative agent and a remote client. It does not stop a program on the host that can use Docker or read the data of the board.
+
+## Non-goals
+
+- Keys in hosted mode. The table has a `tenant_id` column for a later change.
+- Streams, images, pull request reviews and releases in `/api/v1/`.
+
+## Acceptance checks
+
+`src/apiV1.test.ts` has one case for each row of the table, for each level, and for a key of another project. It also searches each GET answer for a planted foreign id, title and secret. It tests each type of board question. It calls the routes outside `/api/v1/` and fails when one reads the `Authorization` header.

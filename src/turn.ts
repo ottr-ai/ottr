@@ -15779,6 +15779,14 @@ Do not push: the server pushes with its stored credentials.`;
 			// so the timeline keeps its alert styling unless the ask tool actually ran.
 			question: st.result.asked?.[0]?.question ?? null,
 			error: next.needsReason, // null on success; an automatic continue keeps its reason for the next classify
+			// Classify marks the two parks that speak for the agent itself; a guard that
+			// replaces such a park builds a new object without the mark.
+			agentAsk:
+				next.state === "needs_you" &&
+				next.resumeWaitOrigin === true &&
+				st.holdPark === null
+					? next.needsReason
+					: null,
 		});
 		return false;
 	}

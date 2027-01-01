@@ -1221,6 +1221,10 @@ export interface Turn {
 	 *  header line); null for rows recorded before the field or when the offset could not
 	 *  be captured. */
 	logOffset: number | null;
+	/** The needsReason of a turn that parked on the agent's own question: its ask, or the
+	 *  needs_you of its report. Null or absent for every other end, guard parks included.
+	 *  A limited API key may answer only such a question (docs/specs/api-keys.md). */
+	agentAsk?: string | null;
 }
 
 /** One finding a review recorded with propose_task. Ottr checks the best-ranked ones with a

@@ -282,8 +282,9 @@ try {
   const indexRows = backend === 'postgres'
     ? (await store.db.query(postgresIndexQuery).all(store.db.schema, 'code_scan_alert')).map(row => ({ name: row.indexname, sql: row.indexdef }))
     : await store.db.query("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'code_scan_alert' AND sql IS NOT NULL ORDER BY name").all();
-  // The global schema rides the same parity comparison: kv and the two OTTR-1387
-  // gate slot tables must expose identical table and column names on both engines.
+  // The global schema rides the same parity comparison: kv, the two OTTR-1387
+  // gate slot tables, and the OTTR-1681 api_keys table must expose identical
+  // table and column names on both engines.
   // SQLite holds tracker.db under its exclusive lock, so the snapshot goes through
   // the public backupTo (VACUUM INTO) and the copy is read unlocked.
   const globalSchemaRows = backend === 'postgres'
@@ -731,19 +732,22 @@ describe("shared real-driver store behavior", () => {
 					runScenarios("postgres", fixture),
 				]);
 				const expected = schemaMap(sqlite.schemaRows);
-				// OTTR-1387: the global schema rides the same name parity — kv plus the
-				// two gate slot tables on both engines (the comparator excludes the
-				// PostgreSQL-only registry and version tables).
+				// OTTR-1387: the global schema rides the same name parity — kv, the
+				// two gate slot tables and OTTR-1681's api_keys on both engines (the comparator
+				// excludes the PostgreSQL-only registry and version tables).
 				const expectedGlobal = schemaMap(sqlite.globalSchemaRows);
 				const actualGlobal = schemaMap(postgres.globalSchemaRows);
 				expect(
 					applicationSchemaDifferences(expectedGlobal, actualGlobal),
 				).toEqual([]);
 				expect([...expectedGlobal.keys()].sort()).toEqual([
+					"api_keys",
 					"gate_slot_queue",
 					"gate_slots",
 					"kv",
 				]);
+				// OTTR-1681 (docs/specs/api-keys.md): the loop below compares this column too.
+				expect(expected.get("turns")).toContain("agent_ask");
 				expect(postgres.legacySchemas.map(({ prefix }) => prefix)).toEqual([
 					1, 2, 3,
 				]);

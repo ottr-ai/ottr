@@ -416,6 +416,10 @@ describe("PostgreSQL migration surface", () => {
 		expect(db.executed).toContain(
 			"ALTER TABLE tasks ADD COLUMN hold_kind text",
 		);
+		// The OTTR-1681 step really ran its ALTER.
+		expect(db.executed).toContain(
+			"ALTER TABLE turns ADD COLUMN agent_ask text",
+		);
 		// Every step version carries its record; the count derives from the real
 		// step list, so a new store step never desyncs the pin. Numeric sort: the
 		// default sort orders 10 before 2.
@@ -639,17 +643,24 @@ describe("PostgreSQL migration surface", () => {
 		expect(copy).toBeGreaterThan(rebuild);
 		const drop = db.executed.indexOf("DROP TABLE gate_slots");
 		expect(drop).toBeGreaterThan(copy);
-		expect(
-			db.executed.indexOf("ALTER TABLE gate_slots_v2 RENAME TO gate_slots"),
-		).toBeGreaterThan(drop);
+		const rename = db.executed.indexOf(
+			"ALTER TABLE gate_slots_v2 RENAME TO gate_slots",
+		);
+		expect(rename).toBeGreaterThan(drop);
+		// Step 4 (OTTR-1681, docs/specs/api-keys.md) carries the api_keys table:
+		// hash-only key storage in the global store, after the slot tables.
+		const apiKeys = db.executed.indexOf(
+			"CREATE TABLE api_keys (id text PRIMARY KEY, name text NOT NULL, level text NOT NULL CHECK (level IN ('read','write','operate')), projects text NOT NULL, tenant_id text, key_hash text NOT NULL UNIQUE, key_prefix text NOT NULL, created_at bigint NOT NULL, expires_at bigint, last_used_at bigint, revoked_at bigint)",
+		);
+		expect(apiKeys).toBeGreaterThan(rename);
 		// Every step recorded its version; a re-run runs no step statement.
-		expect([...db.applied].sort((a, b) => a - b)).toEqual([1, 2, 3]);
+		expect([...db.applied].sort((a, b) => a - b)).toEqual([1, 2, 3, 4]);
 		db.executed.length = 0;
 		await applyPostgresMigrations(db.asDatabase(), globalMigrations);
 		// Only the migrations-table re-ensure runs; no step statement repeats.
 		expect(
 			db.executed.filter((statement) =>
-				statement.includes("CREATE TABLE gate_"),
+				/CREATE TABLE (gate_|api_keys)/.test(statement),
 			),
 		).toEqual([]);
 	});

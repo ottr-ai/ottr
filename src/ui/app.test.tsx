@@ -4103,7 +4103,7 @@ describe("settings TOC", () => {
 			["Checks", "Automation"],
 			["Env", "Alate", "Hindsight"],
 			["GitHub", "Other git hosts", "Git identity", "Jira connections"],
-			["API key", "Session", "omp usage"],
+			["API key", "API keys", "Session", "omp usage"],
 		]);
 	});
 	test("General page renders each id once, one h1, TOC in order, a GitHub card title", () => {

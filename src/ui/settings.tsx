@@ -106,7 +106,7 @@ import {
 } from "./route.ts";
 import { filterSettings } from "./settingsSearch.ts";
 import { refreshState } from "./socket.ts";
-import { age, stamp } from "./time.ts";
+import { age, stamp, until } from "./time.ts";
 
 /** Projects A to Z by the name the user reads. Settings lists sort this way; only the
  *  Project order card keeps the board's own order, because it edits that order. */
@@ -2727,6 +2727,386 @@ function expiryLine(expiresAt: string | null): string | null {
 		(utcMidnight(d.getTime()) - utcMidnight(Date.now())) / 86_400_000,
 	);
 	return `Expires on ${d.toISOString().slice(0, 10)} (in ${n} days)`;
+}
+
+/** The levels a limited API key can hold, each including the one before; this wording is
+ *  the create form's radio labels (docs/specs/api-keys.md, Levels). */
+const KEY_LEVELS = [
+	{
+		value: "read",
+		label: "Read",
+		desc: "see cards, turns, logs, queue and the test slot for the selected projects",
+	},
+	{ value: "write", label: "Write", desc: "also file cards, reply and steer" },
+	{
+		value: "operate",
+		label: "Operate",
+		desc: "also stop, move, reorder, set dependencies, cancel, and approve merges",
+	},
+] as const;
+
+type KeyLevel = (typeof KEY_LEVELS)[number]["value"];
+
+/** The key's project scope in plain words: every project, or the name list. */
+const keyProjectsWords = (projects: readonly string[]): string =>
+	projects.includes("*") ? "All projects" : projects.join(", ");
+
+/** The key's expiry in plain words. */
+const keyExpiryWords = (expiresAt: number | null): string => {
+	if (expiresAt === null) return "No expiry";
+	if (Date.now() >= expiresAt) return "Expired";
+	return `Expires in ${until(expiresAt)}`;
+};
+
+/** One listed limited API key, as GET /api/settings/api-keys returns it. Never the
+ *  hash, never the raw key. */
+type ApiKeyEntry = {
+	id: string;
+	name: string;
+	level: KeyLevel;
+	/** ["*"] scopes the key to every project; a list names the scoped projects. */
+	projects: string[];
+	/** `ottr_` plus 8 characters, for display only. */
+	prefix: string;
+	createdAt: number;
+	expiresAt: number | null;
+	lastUsedAt: number | null;
+	revokedAt: number | null;
+};
+
+/** Settings "API keys" card, "Access and usage" group (docs/specs/api-keys.md): create a
+ *  limited key — the raw key shows exactly once, in a dialog with a copy button — list
+ *  the keys with prefix, level and scope in plain words, and revoke per row. Hosted mode
+ *  hides the card with the other operator-owned cards. */
+export function ApiKeysSection({ projects }: { projects: ProjectView[] }) {
+	const uid = useId();
+	const [keys, setKeys] = useState<ApiKeyEntry[] | null>(null);
+	const [loadFailed, setLoadFailed] = useState(false);
+	const [name, setName] = useState("");
+	const [level, setLevel] = useState<KeyLevel>("read");
+	const [allProjects, setAllProjects] = useState(true);
+	const [picked, setPicked] = useState<string[]>([]);
+	// A datetime-local value; "" means no expiry.
+	const [expiry, setExpiry] = useState("");
+	// The last create's raw key; closing the dialog clears it, so it shows once.
+	const [created, setCreated] = useState<string | null>(null);
+	const [copied, flashCopied] = useFlash(1500);
+	const [error, setError] = useState<string | null>(null);
+	const busy = useBusy();
+	// Which row's revoke call is in flight, for that row's spinner.
+	const [revokingId, setRevokingId] = useState<string | null>(null);
+	const revokeBusy = useBusy();
+
+	const loadKeys = useCallback(async (): Promise<void> => {
+		const { keys: list } = await unwrap<{ keys: ApiKeyEntry[] }>(
+			await fetch("/api/settings/api-keys"),
+		);
+		setLoadFailed(false);
+		setKeys(list);
+	}, []);
+	useEffect(() => {
+		loadKeys().catch(() => setLoadFailed(true));
+	}, [loadKeys]);
+
+	const create = (): void => {
+		if (name.trim().length === 0) {
+			setError("Give the key a name.");
+			return;
+		}
+		if (!allProjects && picked.length === 0) {
+			setError("Pick at least one project, or tick All projects.");
+			return;
+		}
+		setError(null);
+		busy.start(async () => {
+			try {
+				const answer = await post<{ apiKey: string }>(
+					"/api/settings/api-keys",
+					{
+						name: name.trim(),
+						level,
+						projects: allProjects ? ["*"] : [...picked],
+						expiresAt: expiry === "" ? null : new Date(expiry).getTime(),
+					},
+				);
+				setCreated(answer.apiKey);
+				setName("");
+				setLevel("read");
+				setAllProjects(true);
+				setPicked([]);
+				setExpiry("");
+				await loadKeys();
+				return true;
+			} catch (err) {
+				setError(err instanceof Error ? err.message : String(err));
+				return false;
+			}
+		});
+	};
+
+	const revoke = async (entry: ApiKeyEntry): Promise<void> => {
+		if (
+			!(await confirmDialog(
+				`Revoke the key ${entry.name}? Clients using it stop working.`,
+				{ ok: "Revoke", danger: true },
+			))
+		)
+			return;
+		setRevokingId(entry.id);
+		revokeBusy.start(async () => {
+			try {
+				await unwrap(
+					await fetch(
+						`/api/settings/api-keys/${encodeURIComponent(entry.id)}`,
+						{ method: "DELETE" },
+					),
+				);
+				await loadKeys();
+				return true;
+			} catch (err) {
+				setError(err instanceof Error ? err.message : String(err));
+				return false;
+			} finally {
+				setRevokingId(null);
+			}
+		});
+	};
+
+	return (
+		<SettingsCard
+			id="api-keys-section"
+			title="API keys"
+			hint="Named keys for agents and remote clients: limited rights on the chosen projects. The raw key shows once."
+		>
+			{loadFailed ? (
+				<p className="session-failed">API keys could not be loaded.</p>
+			) : keys === null ? (
+				<Skeleton shape="list" rows={2} label="Loading the API keys" />
+			) : keys.length === 0 ? (
+				<p className="hint">No keys yet. Create one below.</p>
+			) : (
+				<div className="session-rows">
+					{keys.map((entry) => (
+						<div
+							key={entry.id}
+							className={`access-row session-row api-key-row${
+								entry.revokedAt !== null ? " revoked dim" : ""
+							}`}
+						>
+							<div className="session-info">
+								<div className="session-label">
+									{entry.name}
+									{entry.revokedAt !== null && (
+										<span className="state-chip">revoked</span>
+									)}
+								</div>
+								<div className="session-times">
+									<code>{`${entry.prefix}…`}</code>
+									{` · ${KEY_LEVELS.find((l) => l.value === entry.level)?.label ?? entry.level} · ${keyProjectsWords(entry.projects)} · Created ${age(entry.createdAt)} · ${entry.lastUsedAt === null ? "Never used" : `Last used ${age(entry.lastUsedAt)}`} · ${keyExpiryWords(entry.expiresAt)}`}
+								</div>
+								{entry.level === "operate" && (
+									<p className="hint">
+										<span className="jira-conn-warn">
+											<Mark kind="warn" />
+											This key can approve merges.
+										</span>
+									</p>
+								)}
+							</div>
+							{entry.revokedAt === null && (
+								<button
+									type="button"
+									className="icon danger"
+									aria-label={`Revoke ${entry.name}`}
+									title={`Revoke ${entry.name}`}
+									onClick={() => void revoke(entry)}
+									disabled={revokeBusy.busy}
+								>
+									{revokingId === entry.id ? (
+										<span className="spinner" aria-hidden="true" />
+									) : (
+										<Icon name="trash" />
+									)}
+								</button>
+							)}
+						</div>
+					))}
+				</div>
+			)}
+			<form
+				className="settings-form"
+				onSubmit={(e) => {
+					e.preventDefault();
+					create();
+				}}
+			>
+				<DefRow
+					settingKey="api-key-name"
+					name="Name"
+					help="Named in the prompts, replies and log lines that the key writes, and in the list above."
+					shape="1-80 characters"
+				>
+					<label>
+						<input
+							aria-label="Key name"
+							value={name}
+							onChange={(e) => setName(e.target.value)}
+							required
+							maxLength={80}
+							placeholder="ci agent"
+						/>
+					</label>
+				</DefRow>
+				<fieldset
+					className="sec-block api-key-group"
+					aria-labelledby={`${uid}-level`}
+				>
+					{/* The legend and fieldset stay for screen readers; the group
+						renders like the definition rows (no frame, row name style). */}
+					<legend id={`${uid}-level`}>Level</legend>
+					{KEY_LEVELS.map((l) => (
+						<label className="alate-def-row check-row" key={l.value}>
+							<input
+								type="radio"
+								name={`${uid}-level`}
+								value={l.value}
+								checked={level === l.value}
+								onChange={() => setLevel(l.value)}
+							/>
+							<span className="alate-def-name">
+								<b>{l.label}</b>
+								<span>{l.desc}</span>
+							</span>
+						</label>
+					))}
+					{level === "operate" && (
+						<p className="hint">
+							<span className="jira-conn-warn">
+								<Mark kind="warn" />
+								An Operate key can approve merges.
+							</span>
+						</p>
+					)}
+				</fieldset>
+				{/* The group divider is a real element: a legend or fieldset border
+					does not render reliably (the legend floats in the fieldset's
+					border area), and this hairline must sit in the gap. */}
+				<hr className="api-key-group-divider" />
+				<fieldset
+					className="sec-block api-key-group"
+					aria-labelledby={`${uid}-scope`}
+				>
+					<legend id={`${uid}-scope`}>Projects</legend>
+					<label className="alate-def-row check-row">
+						<input
+							type="checkbox"
+							checked={allProjects}
+							onChange={(e) => setAllProjects(e.target.checked)}
+						/>
+						<span className="alate-def-name">
+							<b>All projects</b>
+						</span>
+					</label>
+					{!allProjects && projects.length > 0 && (
+						<div className="api-key-projects">
+							{byLabel(projects).map((p) => (
+								<label className="alate-def-row check-row" key={p.name}>
+									<input
+										type="checkbox"
+										checked={picked.includes(p.name)}
+										onChange={(e) =>
+											setPicked((current) =>
+												e.target.checked
+													? [...current, p.name]
+													: current.filter((n) => n !== p.name),
+											)
+										}
+									/>
+									<span className="alate-def-name">
+										<b>{projectLabel(p)}</b>
+									</span>
+								</label>
+							))}
+						</div>
+					)}
+				</fieldset>
+				<DefRow
+					settingKey="api-key-expiry"
+					name="Expiry"
+					optional
+					shape="local date and time"
+				>
+					<label>
+						<input
+							aria-label="Expiry (optional)"
+							type="datetime-local"
+							value={expiry}
+							onChange={(e) => setExpiry(e.target.value)}
+						/>
+					</label>
+				</DefRow>
+				<button
+					type="submit"
+					disabled={busy.busy}
+					aria-busy={busy.busy || undefined}
+				>
+					{busy.busy ? (
+						<span className="spinner" aria-hidden="true" />
+					) : (
+						<Icon name="plus" />
+					)}
+					Create key
+				</button>
+			</form>
+			{error !== null && (
+				<p className="auth-error" role="alert">
+					{error}
+				</p>
+			)}
+			{created !== null && (
+				<Modal
+					open
+					onClose={() => setCreated(null)}
+					label="The new API key, shown once"
+					className="dialog"
+				>
+					<div className="dialog-body">
+						<div className="dialog-head">
+							<h2>Key created</h2>
+							<CloseButton />
+						</div>
+						<div aria-live="polite">
+							<p className="hint">
+								<span className="jira-conn-warn">
+									<Mark kind="warn" />
+									Copy it now — you will not see this key again.
+								</span>
+							</p>
+							<pre className="api-key-reveal">
+								<code>{created}</code>
+							</pre>
+						</div>
+						<div className="dialog-actions">
+							<button
+								type="button"
+								onClick={() => {
+									copyText(created).then(flashCopied, (err) =>
+										setError(err instanceof Error ? err.message : String(err)),
+									);
+								}}
+							>
+								<Icon name={copied ? "check" : "copy"} />
+								{copied ? "Copied" : "Copy key"}
+							</button>
+							<button type="button" onClick={() => setCreated(null)}>
+								Done
+							</button>
+						</div>
+					</div>
+				</Modal>
+			)}
+		</SettingsCard>
+	);
 }
 
 /** Warn note for a stored secret the server cannot decrypt; same wording as the Jira connections. */
@@ -8607,6 +8987,7 @@ export const SETTINGS_TOC = [
 		label: "Access and usage",
 		sections: [
 			{ id: "api-key-section", label: "API key" },
+			{ id: "api-keys-section", label: "API keys" },
 			{ id: "session-section", label: "Session" },
 			{ id: "omp-stats-section", label: "omp usage" },
 		],
@@ -8705,6 +9086,7 @@ const HOSTED_HIDDEN: ReadonlySet<string> = new Set([
 	"automation-section",
 	"projects-section",
 	"api-key-section",
+	"api-keys-section",
 	"session-section",
 	"omp-stats-section",
 	// Hosted git uses per-project control-plane tokens only (section 6), so no host token,
@@ -9048,6 +9430,7 @@ function GeneralSettingsContent({
 						Access and usage
 					</h2>
 					{shown("api-key-section") && <ApiKeySection />}
+					{shown("api-keys-section") && <ApiKeysSection projects={projects} />}
 					{shown("session-section") && <SessionSection />}
 					{shown("omp-stats-section") && <OmpStatsSection />}
 				</section>

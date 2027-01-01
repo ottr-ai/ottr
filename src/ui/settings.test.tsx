@@ -17,6 +17,7 @@ import { buildCardIndex } from "./cardIndex.ts";
 import { resetCatalogCache } from "./models.ts";
 import {
 	AlateSection,
+	ApiKeysSection,
 	AppCheckLines,
 	appChip,
 	asError,
@@ -1492,6 +1493,234 @@ describe("SessionSection", () => {
 		} finally {
 			await unmount();
 		}
+	});
+});
+
+/** The projects the API keys card offers for scoping. */
+const apiKeysProjects = [
+	projectView({ name: "proj" }),
+	projectView({ name: "alpha" }),
+	projectView({ name: "beta" }),
+];
+
+/** One listed limited API key, as GET /api/settings/api-keys returns it. */
+const apiKeyRow = (
+	over: Record<string, unknown> = {},
+): Record<string, unknown> => ({
+	id: "k".repeat(8),
+	name: "ci agent",
+	level: "read",
+	projects: ["*"],
+	prefix: "ottr_a1b2c3d4",
+	createdAt: Date.now() - 3 * 60_000,
+	expiresAt: null,
+	lastUsedAt: null,
+	revokedAt: null,
+	...over,
+});
+
+/** Mounts ApiKeysSection on a fake key store: `calls` records each request and its body. */
+const mountApiKeys = async (
+	rows: Record<string, unknown>[] | "fail",
+	rawKey = `ottr_${"Z".repeat(43)}`,
+) => {
+	const calls: { line: string; body?: Record<string, unknown> }[] = [];
+	const fetchMock = ((url: string, init?: RequestInit) => {
+		const line = `${init?.method ?? "GET"} ${url}`;
+		calls.push({
+			line,
+			...(init?.body ? { body: JSON.parse(String(init.body)) } : {}),
+		});
+		if (line === "POST /api/settings/api-keys") return ok({ apiKey: rawKey });
+		if (line.startsWith("DELETE ")) return ok({});
+		return rows === "fail"
+			? new Response(JSON.stringify({ error: "boom" }), { status: 500 })
+			: ok({ keys: rows });
+	}) as unknown as typeof fetch;
+	const mounted = await mountElement(
+		<ApiKeysSection projects={apiKeysProjects} />,
+		fetchMock,
+	);
+	const { container } = mounted;
+	const input = (selector: string): HTMLInputElement => {
+		const el = container.querySelector<HTMLInputElement>(selector);
+		if (el === null) throw new Error(`no ${selector}`);
+		return el;
+	};
+	const change = (el: HTMLInputElement): Promise<void> =>
+		act(async () => onChangeOf(el)({ target: el, currentTarget: el }));
+	const submit = async (): Promise<void> => {
+		await act(async () => {
+			container.querySelector("form")?.dispatchEvent(submitEvent());
+		});
+		await flushSection();
+	};
+	return { ...mounted, calls, rawKey, input, change, submit };
+};
+
+describe("ApiKeysSection", () => {
+	test("the list renders plain-word level, scope and times, and marks revoked keys", async () => {
+		const { container, unmount } = await mountApiKeys([
+			apiKeyRow({
+				id: "op".repeat(4),
+				name: "merge bot",
+				level: "operate",
+				lastUsedAt: Date.now() - 90_000,
+			}),
+			apiKeyRow({
+				id: "rv".repeat(4),
+				name: "old reader",
+				projects: ["alpha", "beta"],
+				revokedAt: Date.now() - 60_000,
+			}),
+		]);
+		try {
+			const text = container.textContent ?? "";
+			for (const part of [
+				"merge bot",
+				"ottr_a1b2c3d4…",
+				"Operate · All projects",
+				"Read · alpha, beta",
+				"Created 3m ago",
+				"Last used 1m ago",
+				"Never used",
+				"No expiry",
+				"revoked",
+				"This key can approve merges.",
+			])
+				expect(text).toContain(part);
+			// Revoked is text, never color alone; the row loses its button.
+			expect(container.querySelectorAll(".api-key-row")).toHaveLength(2);
+			expect(
+				container.querySelector(
+					'.api-key-row.revoked button[aria-label^="Revoke"]',
+				),
+			).toBeNull();
+		} finally {
+			await unmount();
+		}
+	});
+
+	test("an empty list and a failed load keep the form, and an empty name posts nothing", async () => {
+		const empty = await mountApiKeys([]);
+		try {
+			expect(empty.container.textContent).toContain("No keys yet.");
+			await empty.submit();
+			expect(empty.container.textContent).toContain("Give the key a name.");
+			expect(empty.calls.map((c) => c.line)).toEqual([
+				"GET /api/settings/api-keys",
+			]);
+		} finally {
+			await empty.unmount();
+		}
+		const failed = await mountApiKeys("fail");
+		try {
+			expect(failed.container.textContent).toContain(
+				"API keys could not be loaded.",
+			);
+			failed.input('input[aria-label="Key name"]');
+		} finally {
+			await failed.unmount();
+		}
+	});
+
+	test("creating an operate key warns, reveals the key once, and clears it on close", async () => {
+		const m = await mountApiKeys([]);
+		try {
+			const name = m.input('input[aria-label="Key name"]');
+			typeInto(name, "deploy bot");
+			await m.change(name);
+			expect(m.container.textContent).not.toContain("can approve merges");
+			await m.change(m.input('input[type="radio"][value="operate"]'));
+			expect(m.container.textContent).toContain("can approve merges");
+			await m.submit();
+			expect(m.calls.find((c) => c.body !== undefined)?.body).toEqual({
+				name: "deploy bot",
+				level: "operate",
+				projects: ["*"],
+				expiresAt: null,
+			});
+			expect(m.container.textContent?.split(m.rawKey)).toHaveLength(2);
+			expect(m.container.textContent).toContain(
+				"Copy it now — you will not see this key again.",
+			);
+			const done = [
+				...m.container.querySelectorAll<HTMLButtonElement>("dialog button"),
+			].find((b) => b.textContent?.trim() === "Done");
+			await act(async () => done?.click());
+			await flushSection();
+			expect(m.container.textContent).not.toContain(m.rawKey);
+		} finally {
+			await m.unmount();
+		}
+	});
+
+	test("the project pick and the expiry reach the create body", async () => {
+		const m = await mountApiKeys([]);
+		try {
+			expect(m.container.querySelector(".api-key-projects")).toBeNull();
+			const name = m.input('input[aria-label="Key name"]');
+			typeInto(name, "scoped");
+			await m.change(name);
+			const scope = m.input(
+				'fieldset[aria-labelledby$="-scope"] input[type="checkbox"]',
+			);
+			scope.checked = false;
+			await m.change(scope);
+			// The picks are sorted by name: alpha, beta, proj.
+			const beta = m.input(
+				'.api-key-projects label:nth-child(2) input[type="checkbox"]',
+			);
+			beta.checked = true;
+			await m.change(beta);
+			const expiry = m.input('input[aria-label="Expiry (optional)"]');
+			typeInto(expiry, "2027-06-01T10:00");
+			await m.change(expiry);
+			await m.submit();
+			expect(m.calls.find((c) => c.body !== undefined)?.body).toMatchObject({
+				projects: ["beta"],
+				expiresAt: new Date("2027-06-01T10:00").getTime(),
+			});
+		} finally {
+			await m.unmount();
+		}
+	});
+
+	test("revoke confirms, calls DELETE and refreshes the list", async () => {
+		const m = await mountApiKeys([apiKeyRow()]);
+		try {
+			await act(async () =>
+				m.container
+					.querySelector<HTMLButtonElement>(
+						'button[aria-label="Revoke ci agent"]',
+					)
+					?.click(),
+			);
+			expect(document.querySelector("dialog h2")?.textContent).toContain(
+				"Revoke the key ci agent?",
+			);
+			await act(async () =>
+				document
+					.querySelector<HTMLButtonElement>(
+						"dialog .dialog-actions button.danger",
+					)
+					?.click(),
+			);
+			await settleDialog();
+			await flushSection();
+			expect(m.calls.map((c) => c.line)).toEqual([
+				"GET /api/settings/api-keys",
+				`DELETE /api/settings/api-keys/${"k".repeat(8)}`,
+				"GET /api/settings/api-keys",
+			]);
+		} finally {
+			await m.unmount();
+		}
+	});
+
+	test("hosted mode hides the card with the other operator-owned cards", () => {
+		expect(hostedHidden(false, "api-keys-section")).toBe(false);
+		expect(hostedHidden(true, "api-keys-section")).toBe(true);
 	});
 });
 

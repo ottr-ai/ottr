@@ -33,12 +33,14 @@ const GATE_SLOT_ID = "host";
  * the only stuck signal the grant rule may use. */
 const GATE_STALE_CLAIM_MS = 60_000;
 
-/** The gate slot tables in the fresh global DDL. Timestamps are INTEGER epoch ms,
- * turns are INTEGER ids. CREATE TABLE IF NOT EXISTS never updates a live database,
- * so the ordered convergence check in open() re-creates each absent table (the
- * same missing-table pattern the project store runs). The global store keeps no
- * schema version; that mechanism stays untouched. */
-const GATE_SLOT_TABLES: readonly (readonly [string, string])[] = [
+/** The global tables in the fresh DDL that converge through the missing-table
+ * existence check in open(): the two gate slot tables (OTTR-1387) and the
+ * api_keys table (OTTR-1681, docs/specs/api-keys.md). Timestamps are INTEGER
+ * epoch ms, turns are INTEGER ids. CREATE TABLE IF NOT EXISTS never updates a
+ * live database, so the ordered convergence check re-creates each absent table
+ * (the same missing-table pattern the project store runs). The global store
+ * keeps no schema version; that mechanism stays untouched. */
+const GLOBAL_TABLES: readonly (readonly [string, string])[] = [
 	[
 		"gate_slots",
 		`CREATE TABLE IF NOT EXISTS gate_slots (
@@ -64,6 +66,22 @@ const GATE_SLOT_TABLES: readonly (readonly [string, string])[] = [
 			requested_at INTEGER NOT NULL,
 			claimed_at INTEGER,
 			PRIMARY KEY (slot_id, project, task_id)
+		)`,
+	],
+	[
+		"api_keys",
+		`CREATE TABLE IF NOT EXISTS api_keys (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			level TEXT NOT NULL CHECK (level IN ('read','write','operate')),
+			projects TEXT NOT NULL,
+			tenant_id TEXT,
+			key_hash TEXT NOT NULL UNIQUE,
+			key_prefix TEXT NOT NULL,
+			created_at INTEGER NOT NULL,
+			expires_at INTEGER,
+			last_used_at INTEGER,
+			revoked_at INTEGER
 		)`,
 	],
 ];
@@ -122,6 +140,61 @@ function toGateSlotQueueRow(row: GateSlotQueueDbRow): GateSlotQueueRow {
 	};
 }
 
+/** One stored api_keys row: the snake_case shape the SELECT returns. */
+interface ApiKeyDbRow {
+	id: string;
+	name: string;
+	level: string;
+	projects: string;
+	tenant_id: string | null;
+	key_hash: string;
+	key_prefix: string;
+	created_at: number;
+	expires_at: number | null;
+	last_used_at: number | null;
+	revoked_at: number | null;
+}
+
+/** A limited key's access level; each level includes the one before
+ * (docs/specs/api-keys.md "Levels"). */
+export type ApiKeyLevel = "read" | "write" | "operate";
+
+/** One limited API key (docs/specs/api-keys.md) as the callers read it: the
+ * api_keys row with camelCase fields. The raw key never reaches this store. */
+export interface ApiKeyRow {
+	id: string;
+	name: string;
+	level: ApiKeyLevel;
+	/** `["*"]` (all projects) or a list of project names; stored as JSON text. */
+	projects: string[];
+	/** Always null on self-hosted; the column exists so hosted mode can enable keys later without a migration. */
+	tenantId: string | null;
+	/** sha256 of the raw key, hex. */
+	keyHash: string;
+	/** `ottr_` + 8 chars, for display. */
+	keyPrefix: string;
+	createdAt: number;
+	expiresAt: number | null;
+	lastUsedAt: number | null;
+	revokedAt: number | null;
+}
+
+function toApiKey(row: ApiKeyDbRow): ApiKeyRow {
+	return {
+		id: row.id,
+		name: row.name,
+		level: row.level as ApiKeyLevel,
+		projects: JSON.parse(row.projects) as string[],
+		tenantId: row.tenant_id,
+		keyHash: row.key_hash,
+		keyPrefix: row.key_prefix,
+		createdAt: row.created_at,
+		expiresAt: row.expires_at,
+		lastUsedAt: row.last_used_at,
+		revokedAt: row.revoked_at,
+	};
+}
+
 export class GlobalStore {
 	private readonly queue: StoreQueue;
 
@@ -171,11 +244,12 @@ export class GlobalStore {
 			await db.exec(
 				"CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
 			);
-			// The gate slot tables (OTTR-1387): fresh databases get them with kv,
-			// older tracker.db files converge here — the ordered existence check
-			// creates each absent table (the project store's missing-table pattern;
-			// CREATE TABLE IF NOT EXISTS alone never updates a live database).
-			for (const [table, ddl] of GATE_SLOT_TABLES) {
+			// The gate slot tables (OTTR-1387) and api_keys (OTTR-1681): fresh
+			// databases get them with kv, older tracker.db files converge here —
+			// the ordered existence check creates each absent table (the project
+			// store's missing-table pattern; CREATE TABLE IF NOT EXISTS alone
+			// never updates a live database).
+			for (const [table, ddl] of GLOBAL_TABLES) {
 				const existing = await db
 					.query<{ name: string }, [string]>(
 						"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -864,6 +938,65 @@ export class GlobalStore {
 				"DELETE FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ?",
 				[GATE_SLOT_ID, project, task],
 			);
+		});
+	}
+
+	/** Every stored key, oldest first (created_at order). One queued read, like
+	 * every store method; the settings list reads these rows — never the hash
+	 * beyond this store (docs/specs/api-keys.md). */
+	async apiKeys(): Promise<ApiKeyRow[]> {
+		return this.queue.run(async () =>
+			(
+				await this.db
+					.query<ApiKeyDbRow, []>(
+						"SELECT id, name, level, projects, tenant_id, key_hash, key_prefix, created_at, expires_at, last_used_at, revoked_at FROM api_keys ORDER BY created_at, id",
+					)
+					.all()
+			).map(toApiKey),
+		);
+	}
+
+	/** Inserts one created key row. The caller owns the id, the sha256 hash and
+	 * the display prefix (docs/specs/api-keys.md "Keys"). One queued write; a
+	 * duplicate key_hash violates the UNIQUE constraint and throws. */
+	async createApiKey(key: ApiKeyRow): Promise<void> {
+		await this.queue.run(async () => {
+			await this.db.run(
+				"INSERT INTO api_keys (id, name, level, projects, tenant_id, key_hash, key_prefix, created_at, expires_at, last_used_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				[
+					key.id,
+					key.name,
+					key.level,
+					JSON.stringify(key.projects),
+					key.tenantId,
+					key.keyHash,
+					key.keyPrefix,
+					key.createdAt,
+					key.expiresAt,
+					key.lastUsedAt,
+					key.revokedAt,
+				],
+			);
+		});
+	}
+
+	/** Marks the key revoked; a revoked row keeps its first time. One queued write. */
+	async revokeApiKey(id: string, at: number): Promise<void> {
+		await this.queue.run(async () => {
+			await this.db.run(
+				"UPDATE api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+				[at, id],
+			);
+		});
+	}
+
+	/** Stamps the key's last use. One queued write. */
+	async touchApiKey(id: string, at: number): Promise<void> {
+		await this.queue.run(async () => {
+			await this.db.run("UPDATE api_keys SET last_used_at = ? WHERE id = ?", [
+				at,
+				id,
+			]);
 		});
 	}
 

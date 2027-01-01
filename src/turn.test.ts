@@ -30194,6 +30194,54 @@ describe("turn resume wait (report_outcome resumeAfter/resumeWhenDone)", () => {
 		expect(after.resumeWhenDone).toBeNull();
 	});
 
+	// docs/specs/api-keys.md "Replies": agentAsk is the board's own record that the open
+	// question came from the agent; a guard that takes over the park leaves it null.
+	test("the turn records the agent's own question, and never a guard's", async () => {
+		const asked = {
+			question: "Which color?",
+			options: [{ label: "Red" }],
+			multi: false,
+			recommended: null,
+			text: false,
+		};
+		const settled = async (result: Parameters<typeof runResult>[0]) => {
+			const { store, loop } = await resumeCase(
+				() => ({ status: "needs_you", summary: "unused" }),
+				{
+					startRun: async () => ({
+						pid: 4242,
+						done: Promise.resolve(runResult(result)),
+						kill: async () => {},
+					}),
+				},
+			);
+			const task = await store.createTask("work please");
+			await loop.runTurn(store.name, task.id);
+			const after = (await store.getTask(task.id))!;
+			expect(after.state).toBe("needs_you");
+			const turn = (await store.listTurns(task.id)).at(-1);
+			return { reason: after.needsReason, agentAsk: turn?.agentAsk };
+		};
+		const report = await settled({
+			outcome: { status: "needs_you", summary: "stuck", question: "Port 1?" },
+		});
+		expect(report).toEqual({ reason: "Port 1?", agentAsk: "Port 1?" });
+		const ask = await settled({ outcome: null, asked: [asked] });
+		expect(ask.agentAsk).toBe("Wants your answer: Which color?");
+		expect(ask.reason).toBe("Wants your answer: Which color?");
+		const guard = await settled({
+			outcome: {
+				status: "needs_you",
+				summary: "holding",
+				resumeWhenDone: "NOPE-5",
+			},
+		});
+		expect(guard.reason).toContain("#NOPE-5");
+		expect(guard.agentAsk).toBeNull();
+		const silent = await settled({ outcome: null });
+		expect(silent.agentAsk).toBeNull();
+	});
+
 	test("a needs_you outcome with resumeWhenDone stores the id", async () => {
 		let depId = "";
 		const { store, loop } = await resumeCase(() => ({

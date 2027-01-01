@@ -284,7 +284,9 @@ CREATE TABLE IF NOT EXISTS turns (
   cache_read INTEGER,
   cache_write INTEGER,
   cost REAL,
-  log_offset INTEGER
+  log_offset INTEGER,
+  -- The park reason of a turn that ended on the agent's own question (Turn.agentAsk).
+  agent_ask TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_turns_task_id ON turns (task_id);
 CREATE TABLE IF NOT EXISTS events (
@@ -779,6 +781,7 @@ interface TurnRow {
 	layer: string | null;
 	ran_on: string | null;
 	log_offset: number | null;
+	agent_ask: string | null;
 }
 
 /** Stores the value of a lazy column of toListedTask as a plain property, at its first read. */
@@ -1377,6 +1380,7 @@ function toTurn(r: TurnRow): Turn {
 		layer: r.layer,
 		ranOn: r.ran_on,
 		logOffset: r.log_offset,
+		agentAsk: r.agent_ask,
 	};
 }
 
@@ -1587,6 +1591,7 @@ const TURN_COLUMNS: Record<keyof TurnPatch, string> = {
 	layer: "layer",
 	ranOn: "ran_on",
 	logOffset: "log_offset",
+	agentAsk: "agent_ask",
 };
 
 /**
@@ -2971,6 +2976,12 @@ export class ProjectStore {
 					turnCols,
 					"log_offset",
 					"ALTER TABLE turns ADD COLUMN log_offset INTEGER",
+				);
+				await ProjectStore.addColumn(
+					db,
+					turnCols,
+					"agent_ask",
+					"ALTER TABLE turns ADD COLUMN agent_ask TEXT",
 				);
 				// Cost capture columns: nullable, so plain ADD COLUMN converges like the
 				// tasks columns above; the backfill below fills what the transcripts still allow.

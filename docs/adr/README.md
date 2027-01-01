@@ -75,3 +75,4 @@ existing number plus one.
 | 0016 | omp runs as a runtime layer behind a published verified list | proposed |
 | 0017 | PostgreSQL 19.0 is the tested major | accepted |
 | 0018 | Listed projects can use the graphics card of a Windows host | accepted |
+| 0019 | Limited API keys have their own API | accepted |

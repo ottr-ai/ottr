@@ -28514,6 +28514,17 @@ describe("update cycle control (OTTR-752)", () => {
 			expect(
 				(await m.call("/api/provisioning", undefined, owner())).status,
 			).toBe(404);
+			// Limited keys are off too: their settings routes and their own API.
+			expect(
+				(await m.call("/api/settings/api-keys", undefined, owner())).status,
+			).toBe(404);
+			expect(
+				(await m.call("/api/settings/api-keys/x", undefined, owner())).status,
+			).toBe(404);
+			expect(
+				(await m.call("/api/v1/key", undefined, { authorization: "Bearer x" }))
+					.status,
+			).toBe(404);
 			// A signed tenant never passes either: the off-route rule runs before the
 			// role split.
 			expect(
