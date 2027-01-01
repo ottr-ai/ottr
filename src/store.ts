@@ -369,6 +369,11 @@ CREATE TABLE IF NOT EXISTS code_scan_alert (
 );
 CREATE INDEX IF NOT EXISTS idx_code_scan_alert_task ON code_scan_alert (task_id);
 CREATE INDEX IF NOT EXISTS idx_code_scan_alert_card_filed ON code_scan_alert (card_filed_at);
+CREATE TABLE IF NOT EXISTS code_scan_card (
+  task_id TEXT PRIMARY KEY,
+  rule TEXT NOT NULL,
+  filed_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS review_findings (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   card_id TEXT NOT NULL,
@@ -5110,6 +5115,45 @@ export class ProjectStore {
 		);
 	}
 
+	/** One live card's rule-hold link, ascending by task id. A filed card holds
+	 * its rule against duplicate filing while it is not cancelled and its stage
+	 * is not done — the same alive predicate the watch's filing pass applies to
+	 * its card tasks — even when every alert row left the card on an earlier
+	 * tick (OTTR-1567). */
+	async codeScanCardLinks(): Promise<{ taskId: string; rule: string }[]> {
+		return this.queue.run(async () =>
+			(
+				await this.db
+					.query<{ task_id: string; rule: string }, []>(
+						`SELECT c.task_id, c.rule FROM code_scan_card c
+						 JOIN tasks t ON t.id = c.task_id
+						 WHERE t.cancelled_at IS NULL AND t.stage != 'done'
+						 ORDER BY c.task_id`,
+					)
+					.all()
+			).map((r) => ({ taskId: r.task_id, rule: r.rule })),
+		);
+	}
+
+	/** Converges the rule-hold links in one transaction: drops the links of
+	 * cards that landed (stage done), cancelled, or no longer exist, then seeds
+	 * a link for every card that owns open rows but no link yet (cards filed
+	 * before the table existed). */
+	async refreshCodeScanCardLinks(now: number): Promise<void> {
+		return this.queue.transaction(async () => {
+			await this.db.run(
+				`DELETE FROM code_scan_card WHERE task_id NOT IN
+				 (SELECT id FROM tasks WHERE cancelled_at IS NULL AND stage != 'done')`,
+			);
+			await this.db.run(
+				`INSERT INTO code_scan_card (task_id, rule, filed_at)
+				 SELECT DISTINCT task_id, rule, ? FROM code_scan_alert WHERE skipped = 0
+				 ON CONFLICT(task_id) DO NOTHING`,
+				[now],
+			);
+		});
+	}
+
 	/** Files one card per item and records its alert rows in one transaction; throws when an alert number already has a store row.
 	 * start: true files the card at the createTask defaults (stage todo, state queued, auto-start); the default backlog-ifies
 	 * (stage backlog, state idle, queuedAt null). */
@@ -5149,6 +5193,12 @@ export class ProjectStore {
 								queuedAt: null,
 							};
 				await this.updateTask(card.id, patch);
+				// The card holds its rule from birth: the link row outlives the
+				// alert rows' removal pass while the card keeps running.
+				await this.db.run(
+					"INSERT INTO code_scan_card (task_id, rule, filed_at) VALUES (?, ?, ?)",
+					[card.id, item.rule, o.now],
+				);
 				for (const a of item.alerts) {
 					await this.db.run(
 						"INSERT INTO code_scan_alert (number, rule, task_id, severity, path, line, url, message, skipped, filed_at, card_filed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",

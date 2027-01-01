@@ -28,7 +28,7 @@ Corrections come from card OTTR-1543:
 - After a failed release, you can plan a patch release that reuses the failed release's notes even without new user-facing changes.
 - After a worker image roll, each project runs a canary turn automatically, and a failed canary rolls the update back.
 - The worker image adds the Kiro provider, new OpenAI Codex models, and extra model-discovery and editing capabilities.
-- The board files code-scanning alerts one card per rule, with opt-in auto-start, and a running card holds its rule against duplicate cards.
+- The board files code-scanning alerts one card per rule, with opt-in auto-start, and a running card holds its rule against duplicate cards, including when its last alert closes on an earlier tick.
 - From a completed card you can draft a backlog card carrying its outcome and a link back; cancelled cards don't offer this.
 - Adding a task shows a placeholder card in Todo while it's created, and restores your draft with an error if creation fails.
 - Card lineage now shows descendants as a navigable tree with open counts and hold links.

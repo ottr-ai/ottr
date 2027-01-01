@@ -455,6 +455,16 @@ export const projectMigrations: readonly PostgresMigration[] = [
 	async (db) => {
 		await db.exec("ALTER TABLE tasks ADD COLUMN gate_slot_grant_turn bigint");
 	},
+	// OTTR-1567 the code scanning rule-hold link (docs/specs/code-scanning-watch.md
+	// "Appends and removal"): one row per live watcher card, so a started card
+	// holds its rule against duplicate filing even after its alert rows die on an
+	// earlier tick. The same table the SQLite fresh DDL creates; both engines
+	// converge because fresh databases run every step.
+	async (db) => {
+		await db.exec(
+			"CREATE TABLE code_scan_card (task_id text PRIMARY KEY, rule text NOT NULL, filed_at bigint NOT NULL)",
+		);
+	},
 ];
 
 /** One legacy backlog lead row's convergence write (OTTR-1252): the waiting

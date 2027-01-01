@@ -377,24 +377,37 @@ export function createCodeScanWatcher(deps: {
 			// pass drops the rows a complete fetch no longer lists. A cancelled
 			// card's rows are skipped, so they are not known here; the filing pass
 			// reads each number's own row to keep them from filing again.
+			// The rule-hold links converge before the row scan: the seed reads the
+			// open rows the removal pass may then delete, and the prune drops the
+			// links of cards that landed or cancelled.
+			await store.refreshCodeScanCardLinks(t);
 			const known = new Set<number>();
 			const ruleByTask = new Map<string, string>();
 			// One entry per card, not per row: a card's rows all carry its rule, so a
 			// per-row push would turn one card into a list of duplicates and make the
 			// convergence pass below re-merge a rule onto itself.
 			const tasksByRule = new Map<string, string[]>();
-			for (const taskId of await store.codeScanRowTaskIds()) {
-				const rows = await store.codeScanCardRows(taskId);
-				for (const row of rows) {
-					known.add(row.number);
-					ruleByTask.set(taskId, row.rule);
-				}
-				const rule = rows[0]?.rule;
-				if (rule === undefined) continue;
+			const held = new Set<string>();
+			const holdCard = (taskId: string, rule: string | undefined): void => {
+				if (rule === undefined) return;
+				ruleByTask.set(taskId, rule);
+				if (held.has(taskId)) return;
+				held.add(taskId);
 				const list = tasksByRule.get(rule);
 				if (list === undefined) tasksByRule.set(rule, [taskId]);
 				else list.push(taskId);
+			};
+			for (const taskId of await store.codeScanRowTaskIds()) {
+				const rows = await store.codeScanCardRows(taskId);
+				for (const row of rows) known.add(row.number);
+				holdCard(taskId, rows[0]?.rule);
 			}
+			// The link rows hold a card whose rows all died on an earlier tick while
+			// it keeps running (OTTR-1567): the rule-to-card mapping outlives the
+			// rows, so a later alert of the rule finds the card in flight and files
+			// no duplicate.
+			for (const link of await store.codeScanCardLinks())
+				holdCard(link.taskId, link.rule);
 			// Removal pass, complete fetches only: a fetch at the page cap may be
 			// truncated, and its absent numbers prove nothing.
 			if (fetch.alerts.length < CODE_SCAN_MAX_ALERTS) {
@@ -498,9 +511,10 @@ export function createCodeScanWatcher(deps: {
 				const open = byRule.get(rule);
 				// ruleOrder lists byRule's own keys, so the lookup always hits.
 				if (open === undefined) continue;
-				// The rule's card tasks come from this tick's row scan, taken before the
-				// removal pass: a card whose rows all died this tick still holds the
-				// rule's in-flight turn, so the tracking cannot key on surviving rows.
+				// The rule's card tasks come from this tick's row scan plus the rule
+				// link rows, both taken before the removal pass: a card whose rows all
+				// died on this or an earlier tick still holds the rule's in-flight
+				// turn, so the tracking cannot key on surviving rows.
 				const cardTasks = tasksByRule.get(rule) ?? [];
 				const cards = await store.codeScanRuleCards(rule);
 				if (cards.length === 0 && cardTasks.length === 0) {

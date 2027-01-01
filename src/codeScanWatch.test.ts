@@ -1,4 +1,5 @@
 // OTTR-1558: the `kills:` and `mutation reason:` line numbers name lines of d7c30d00 (the delta gate's range head), not of the current source.
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -723,6 +724,51 @@ describe("createCodeScanWatcher", () => {
 				now: Date.now(),
 			}).map((picked) => picked.id),
 		).toEqual([followUp.id]);
+	});
+
+	// The cross-tick case the same-tick hold above cannot cover: the card's last
+	// alert closes on one tick, and the rule's next alert opens on a LATER tick.
+	// The hold must live past the tick that saw the rows (OTTR-1567), so the
+	// later tick still finds the running card and files no duplicate.
+	test("a running card holds its rule across ticks when its alert closes first", async () => {
+		const s = await setup();
+		await s.store.setSettings({ codeScanAutoStart: true });
+		s.open([alert(1)]);
+		await s.watcher.tick();
+		const card = (await s.cards())[0]!;
+		await s.store.updateTask(card.id, {
+			stage: "in_progress",
+			state: "running",
+		});
+		// Tick 2: #1 closes; the removal pass deletes the card's rows while the
+		// card keeps running.
+		s.open([]);
+		s.advance(60_000);
+		await s.watcher.tick();
+		expect((await s.store.codeScanCardRows(card.id)).length).toBe(0);
+		expect((await s.store.getTask(card.id))!.stage).toBe("in_progress");
+		// Tick 3: a new alert of the same rule opens on a later tick. The card
+		// still holds the rule, so the tick files no second card.
+		s.open([alert(2)]);
+		s.advance(60_000);
+		await s.watcher.tick();
+		expect((await s.cards()).length).toBe(1);
+		const still = await s.store.getTask(card.id);
+		expect(still!.cancelledAt).toBeNull();
+		expect(still!.stage).toBe("in_progress");
+		expect(s.logs).toContain(
+			`code scanning: p: js/a waits for its open card ${card.id} to land (1 new alert(s))`,
+		);
+		// After the card lands, the rule releases and the waiting alert files
+		// its follow-up.
+		await s.store.updateTask(card.id, { stage: "done" });
+		s.advance(60_000);
+		await s.watcher.tick();
+		expect((await s.cards()).length).toBe(2);
+		const followUp = (await s.cards()).find((c) => c.id !== card.id)!;
+		expect(
+			(await s.store.codeScanCardRows(followUp.id)).map((r) => r.number),
+		).toEqual([2]);
 	});
 
 	test("a running card that loses its rows rebuilds its prompt with its own rule", async () => {
@@ -1471,5 +1517,57 @@ describe("code scan store helpers", () => {
 		expect((await s.store.codeScanCardRows(card!.id)).length).toBe(2);
 		expect((await s.store.getCodeScanAlert(1))!.skipped).toBe(false);
 		expect(await s.store.resetCodeScanSkipped("js/a")).toBe(0);
+	});
+
+	test("a filed card's rule link holds while it runs and releases on done or cancel", async () => {
+		const s = await setup();
+		const [card] = await s.store.fileCodeScanCards({
+			items: [row(1)],
+			now: T0,
+		});
+		// The filed card holds its rule from birth.
+		expect(
+			(await s.store.codeScanCardLinks()).map((l) => l.taskId).sort(),
+		).toEqual([card!.id]);
+		// A card that owns rows but no link yet (filed before the table existed)
+		// gains its link from the row seed, not on its own.
+		const seeded = await s.store.createTask("p", null, "work");
+		await s.store.appendCodeScanAlerts({
+			taskId: seeded.id,
+			alerts: [row(9).alerts[0]!],
+			now: T0,
+		});
+		expect(
+			(await s.store.codeScanCardLinks()).map((l) => l.taskId).sort(),
+		).toEqual([card!.id]);
+		await s.store.refreshCodeScanCardLinks(T0 + 1);
+		expect(
+			(await s.store.codeScanCardLinks()).map((l) => l.taskId).sort(),
+		).toEqual([card!.id, seeded.id].sort());
+		// A landed or cancelled card releases its rule.
+		await s.store.updateTask(seeded.id, { stage: "done" });
+		await s.store.cancelCodeScanCard(card!.id, T0 + 2);
+		await s.store.refreshCodeScanCardLinks(T0 + 3);
+		expect(await s.store.codeScanCardLinks()).toEqual([]);
+	});
+
+	test("a database without code_scan_card converges on open", async () => {
+		const dir = join(root, `p${++seq}-legacy`);
+		mkdirSync(dir, { recursive: true });
+		const first = await ProjectStore.init(dir);
+		await first.close();
+		// The pre-table database shape: the same schema minus the link table.
+		const db = new Database(join(dir, ".tasks", "tasks.db"));
+		db.exec("DROP TABLE code_scan_card");
+		db.close();
+		const reopened = await ProjectStore.init(dir);
+		stores.push(reopened);
+		const [card] = await reopened.fileCodeScanCards({
+			items: [row(1)],
+			now: T0,
+		});
+		expect((await reopened.codeScanCardLinks()).map((l) => l.taskId)).toEqual([
+			card!.id,
+		]);
 	});
 });

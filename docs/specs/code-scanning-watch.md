@@ -197,6 +197,12 @@ largest tier that fits, in order:
   (per-project store). Rows store the prompt fields, the owning card's task id,
   a `skipped` flag, `filed_at` (last update), and `card_filed_at` (when the
   owning card was created; appends and merges keep the owning card's value).
+- The store also keeps one `code_scan_card` row per live watcher card
+  (per-project store: `task_id`, `rule`, `filed_at`). `fileCodeScanCards`
+  writes the row when the card files. Each tick converges the table before its
+  row scan: it drops the links of cards that landed (stage done), cancelled, or
+  no longer exist, and it seeds a link for every card that owns open rows but
+  no link yet (cards filed before the table existed).
 - A new tick adds new alert numbers to the rule's open card and files no second
   card: the append target is the rule's single unstarted card (backlog/idle or
   todo/queued — convergence guarantees at most one). The appended card's prompt
@@ -205,7 +211,11 @@ largest tier that fits, in order:
   (open, not cancelled, stage other than done), the tick files nothing and logs
   one line naming the rule and the card it waits for; a follow-up card with all
   fresh alerts files on a later tick, after the started card lands (stage
-  done), on one daily-cap slot. A started card keeps its prompt.
+  done), on one daily-cap slot. A started card keeps its prompt. The hold keys
+  on the card's link row too, not only on its surviving alert rows: a started
+  card whose last alert row left on an earlier tick still holds its rule on the
+  later ticks (OTTR-1567), so a new alert of that rule files no duplicate card
+  while the card runs.
 - A closed, fixed, or dismissed alert (absent from a complete fetch) leaves the
   card: its row dies, and the card's prompt rebuilds from the remaining rows.
   The removal pass runs only when the fetch is complete (fewer than
