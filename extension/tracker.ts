@@ -1070,6 +1070,14 @@ async function gateSlotAcquire(
 		if (!out.ok) return out.text;
 		if (out.body.status === "granted")
 			return `gate slot granted (class ${gateClass})`;
+		// OTTR-1671: the board refused the slot for an outdated merge head and
+		// undid the grant; the queue row kept its place. The turn is running:
+		// it rebases at once and calls acquire again. No park, no second turn,
+		// no budget, no board-queue stamp.
+		if (out.body.status === "stale") {
+			const target = typeof out.body.target === "string" ? out.body.target : "";
+			return `origin/${target} has moved. Rebase your branch now, then call gate_slot acquire again. Your place in the queue is kept.`;
+		}
 		if (typeof out.body.position === "number") position = out.body.position;
 		waitedMs += waitMs;
 		waitMs = stepMs;

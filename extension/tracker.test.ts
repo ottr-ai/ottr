@@ -3305,6 +3305,34 @@ describe("gate_slot tool", () => {
 		expect(text(out)).toContain("HTTP 403");
 		expect(text(out)).toContain("gate slot needs a valid run token");
 	});
+
+	test("a stale answer returns the rebase text to the running turn and stamps no queue hold", async () => {
+		setEnv(slotEnv);
+		const progress = captureProgress();
+		const urls: string[] = [];
+		globalThis.fetch = (async (url: string | URL) => {
+			urls.push(String(url));
+			return new Response(JSON.stringify({ status: "stale", target: "main" }), {
+				status: 200,
+			});
+		}) as unknown as typeof fetch;
+		try {
+			const out = await fakePi().gate_slot!.execute("t1", {
+				action: "acquire",
+				class: "suite",
+			});
+			// The exact text (OTTR-1671): the running turn rebases at once and
+			// asks again — no park, no second turn, no budget.
+			expect(text(out)).toBe(
+				"origin/main has moved. Rebase your branch now, then call gate_slot acquire again. Your place in the queue is kept.",
+			);
+			// One call, the probe: no /queue stamp ride-along.
+			expect(urls).toEqual(["http://ottr:8080/api/gate-slot/acquire"]);
+			expect(progress.lines).toEqual([]);
+		} finally {
+			progress.restore();
+		}
+	});
 });
 
 // The read-only snapshot of another project's committed tree

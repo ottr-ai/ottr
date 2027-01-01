@@ -94,6 +94,7 @@ const brokenGlobal = (): GateSlotGlobalStore => {
 		gateSlotQueueStamp: boom,
 		gateSlotRelease: boom,
 		gateSlotReleaseHolderOfTask: boom,
+		gateSlotRequeueHolder: boom,
 		gateSlotClaimHead: boom,
 		gateSlotSweep: boom,
 		gateSlotClaimExpire: boom,
@@ -3304,5 +3305,70 @@ describe("suite slot capacity (OTTR-1552)", () => {
 		expect(view.holder).toMatchObject({ task: "OTTR-1" });
 		expect(view.queue).toHaveLength(1);
 		expect(view.queue[0]).toMatchObject({ task: "OTTR-2", mode: "queue" });
+	}, 30_000);
+});
+
+describe("gateSlotRequeueHolder (OTTR-1671)", () => {
+	test("undoes a holder row and restores the queue row with its original request time", async () => {
+		const g = await openGlobal();
+		// A fresh grant: the stamp is the head row, the acquire deletes it and
+		// holds the slot.
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: "OTTR-9",
+			turn: 3,
+			class: "suite",
+			now: 1_000,
+		});
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: "OTTR-9",
+				turn: 3,
+				class: "suite",
+				now: 1_100,
+			}),
+		).toEqual({ status: "granted" });
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: "OTTR-8",
+			turn: 2,
+			class: "suite",
+			now: 2_000,
+		});
+		expect(
+			await g.gateSlotRequeueHolder("proj", "OTTR-9", 3, "suite", 1_000),
+		).toEqual({ freed: true });
+		const view = await g.gateSlotView();
+		expect(view.holder).toBeNull();
+		// The undone holder's row is back at its original place, ahead of the
+		// earlier waiter's stamp; the row is an unclaimed poll row.
+		expect(view.queue).toHaveLength(2);
+		expect(view.queue[0]).toMatchObject({
+			task: "OTTR-9",
+			requestedAt: 1_000,
+			mode: "poll",
+			claimedAt: null,
+		});
+		// The other card's row is untouched.
+		expect(view.queue[1]).toMatchObject({ task: "OTTR-8", requestedAt: 2_000 });
+	}, 30_000);
+
+	test("a non-holder triple frees nothing and inserts nothing", async () => {
+		const g = await openGlobal();
+		await g.gateSlotQueueStamp({
+			project: "proj",
+			task: "OTTR-8",
+			turn: 2,
+			class: "suite",
+			now: 2_000,
+		});
+		expect(
+			await g.gateSlotRequeueHolder("proj", "OTTR-9", 3, "suite", 1_000),
+		).toEqual({ freed: false });
+		const view = await g.gateSlotView();
+		expect(view.holder).toBeNull();
+		expect(view.queue).toHaveLength(1);
+		expect(view.queue[0]).toMatchObject({ task: "OTTR-8" });
 	}, 30_000);
 });

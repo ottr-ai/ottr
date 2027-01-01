@@ -861,3 +861,46 @@ point.
   anybody; new grants wait until the count drops under the setting.
 - A queued card whose head class does not fit waits one extra tick per free
   unit. A claim can be repeated, so the delay is not always one tick.
+
+## The merge head check in the acquire route (OTTR-1671, rework 2027-01-01)
+
+One rule: a merge turn does not get the slot for an outdated head. Source:
+operator supervision 2026-12-24 to 2026-12-27 (OTTR-1540 lost runs to heads
+that went stale in the queue, then rebased and queued again behind main).
+
+- Where: the acquire route (src/app.ts). The exact-holder grant stands as
+  today: a turn that holds the slot is granted without any other step. A
+  queued answer never fetches; only a request that would be granted does.
+- The check: `resolveTarget` picks the target (the `targetBranch` setting,
+  else the captured origin default, else the old chain); a local-only target
+  grants. `fetchOriginBranch` fetches the pinned origin, its pointer guard
+  included. The head is the card worktree's HEAD through the anchored
+  pointer walk (`anchoredGitDirs` over `gitAnchor(mainPath, worktreePath)`).
+  The comparison is `git merge-base --is-ancestor
+  refs/remotes/origin/<target> <head>` with the board's own git: exit 0 is
+  fresh, exit 1 is stale. PR mode runs the same check.
+- The stale answer: the route undoes the grant in one store transaction
+  (`gateSlotRequeueHolder`: delete the holder row by its exact triple,
+  restore the queue row with its original `requested_at`), so the card keeps
+  its place, and answers `{ status: "stale", target }`. No grant record is
+  written.
+- The tool: on status "stale" it returns "origin/<target> has moved. Rebase
+  your branch now, then call gate_slot acquire again. Your place in the
+  queue is kept." The running turn rebases at once and calls acquire again.
+  No park, no second turn, no budget, no board-queue stamp.
+- Failure is fail-open: every fault (a fetch fault, a git fault, an anchor
+  refusal, an unreadable head, a failed undo) grants as today and logs one
+  line. A merge gate never stops for a network fault.
+- Dropped on purpose from the first design
+  (/data/ottr/handoffs/OTTR-1671-first-design.patch): holder time limits,
+  idle release, heartbeats, settings, a verdict cache, and a work-card
+  mutation rule (architecture work may run mutation gates; OTTR-1709 moves
+  suites off the slot). No schema change, no setting, no notice, and no
+  change of src/prompts.ts.
+
+Acceptance (sequence tests, real store, real git): an outdated merge head
+answers "stale" and keeps its request time; after the rebase the same turn
+answers "granted"; a holder answers "granted" again although main moved; a
+work turn answers "granted" with an outdated head; a failed fetch grants and
+logs; another card cannot take the slot in between without the normal order;
+the tool prints the stale text and stamps no board-queue hold.

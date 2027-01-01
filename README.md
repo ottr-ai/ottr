@@ -137,7 +137,11 @@ takes the whole gate; full-suite runs share the gate up to the suite-slot settin
 so one suite at a time; `POST /api/gate-slot/settings` sets it). While another gate holds the
 slot, the tool reports the queue position; when a turn's wait budget is spent, the card joins
 the board queue for the slot and restarts by itself when the slot frees — it never parks for
-the operator over host load. See the [gate slot specification](docs/specs/full-suite-slot.md).
+the operator over host load. A merge turn gets the slot only for a head that contains the
+current origin tip: the board fetches the pinned origin before it grants, answers a stale
+head with a rebase ask (the card keeps its queue place), and grants through a fetch or git
+fault so the gate never stops merges for a network problem. See the
+[gate slot specification](docs/specs/full-suite-slot.md).
 
 A card that must read another project's committed files calls the `read_project_tree` tool.
 The board archives that project at `main` or at a commit, and the tool extracts the files

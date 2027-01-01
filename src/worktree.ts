@@ -5128,6 +5128,52 @@ export function deleteFailureText(out: string, code: number): string {
 	);
 }
 
+/** The verdict the acquire route's merge head check reads: fresh grants, stale
+ * hands back with the queue place kept, fault grants as today (fail-open). */
+export async function mergeHeadBehindOrigin(
+	mainPath: string,
+	originUrl: string,
+	target: string,
+	head: string,
+): Promise<"fresh" | "stale" | "fault"> {
+	const fetchErr = await fetchOriginBranch(mainPath, target, originUrl);
+	if (fetchErr !== null) return "fault";
+	const r = await git(
+		["merge-base", "--is-ancestor", `refs/remotes/origin/${target}`, head],
+		mainPath,
+	).catch(() => null);
+	if (r === null) return "fault";
+	if (r.code === 0) return "fresh";
+	if (r.code === 1) return "stale";
+	return "fault";
+}
+
+/** The card worktree's HEAD through the board's anchored pointer walk
+ * (anchoredGitDirs): the .git pointer chain is checked byte for byte against
+ * the board-derived admin entry, and the rev-parse runs with GIT_DIR pinned
+ * to that derived entry, so no call re-follows a turn-writable pointer. A
+ * refusal, a spawn fault, or an unreadable HEAD answers null; the caller
+ * fails open. */
+export async function anchoredWorktreeHead(
+	mainPath: string,
+	worktreePath: string,
+): Promise<string | null> {
+	const checked = await anchoredGitDirs(
+		worktreePath,
+		gitAnchor(mainPath, worktreePath),
+	).catch(() => null);
+	if (checked === null || !("admin" in checked)) return null;
+	try {
+		const r = await git(
+			["--git-dir", checked.admin, "rev-parse", "--verify", "HEAD^{commit}"],
+			mainPath,
+		).catch(() => null);
+		return r !== null && r.code === 0 ? r.stdout.trim() : null;
+	} finally {
+		checked.held.close();
+	}
+}
+
 /**
  * OTTR-394: the server-side fetch that backs an automatic rebase retry. A rejected merge
  * push means origin moved while the merge ran; the queued rebase turn needs a current

@@ -40924,3 +40924,339 @@ describe("release fix-forward route (OTTR-1410)", () => {
 		}
 	});
 });
+
+describe("gate-slot merge head check (OTTR-1671)", () => {
+	// No Host/Origin headers here: the mount's own call() supplies the ones its
+	// origin wall accepts, and the wall reads only the token values from these.
+	const asRun = (runToken: string) => ({
+		"x-board-token": BOARD_TOKEN,
+		"x-run-token": runToken,
+	});
+	const run = (dir: string, cmd: string): string =>
+		execSync(cmd, { cwd: dir, stdio: "pipe", env: fixtureGitEnv() })
+			.toString()
+			.trim();
+
+	const setup = async (
+		name: string,
+		opts: { brokenOrigin?: boolean; advance?: boolean } = {},
+	) => {
+		const origin = join(root, `${name}-origin`);
+		const dir = join(root, name);
+		run(root, `git init -q --bare -b main ${origin}`);
+		run(root, `git init -q -b main ${dir}`);
+		run(dir, "git config user.email t@t && git config user.name t");
+		writeFileSync(join(dir, "seed.txt"), "x");
+		run(dir, "git add seed.txt && git commit -qm seed");
+		run(dir, `git remote add origin ${origin}`);
+		run(dir, "git push -q origin main");
+		// Another card's merge advances origin/main past the seed: every card
+		// branch below is born stale against it (the default fixture).
+		if (opts.advance !== false) {
+			run(dir, "git checkout -q -b ott/other");
+			writeFileSync(join(dir, "other.txt"), "y");
+			run(dir, "git add other.txt && git commit -qm other");
+			run(dir, "git push -q origin ott/other:main");
+			run(dir, "git checkout -q main");
+		}
+		// The card worktree: branch ott/m at the seed.
+		run(dir, "git worktree add -q wt-m -b ott/m");
+		const store = await ProjectStore.open(dir);
+		await store.setSettings({
+			originUrl:
+				opts.brokenOrigin === true ? join(root, `${name}-missing.git`) : origin,
+			originDefaultBranch: "main",
+		});
+		const entry: Entry = {
+			path: dir,
+			name,
+			store,
+			target: "origin/main",
+			gitless: false,
+			github: null,
+			protectedTarget: false,
+			remote: null,
+			dirty: false,
+			mainUnpushed: false,
+			mainBranch: "main",
+			latestRelease: null,
+			latestImage: null,
+			archReview: null,
+		};
+		const g = await GlobalStore.open(join(root, `${name}-g`));
+		const task = await store.createTask("merge card");
+		await store.updateTask(task.id, {
+			stage: "merging",
+			state: "queued",
+			branch: "ott/m",
+			worktree: join(dir, "wt-m"),
+		});
+		return {
+			dir,
+			store,
+			g,
+			entry,
+			name,
+			task,
+			projects: new Map([[name, entry]]),
+		};
+	};
+
+	/** The card's live turn, its queue-row stamp at 1_000, and the run token. */
+	const prepare = async (
+		s: Awaited<ReturnType<typeof setup>>,
+		kind: "merge" | "work" = "merge",
+	) => {
+		const turn = await s.store.startTurn(s.task.id, kind, "gate", null);
+		await s.g.gateSlotQueueStamp({
+			project: s.name,
+			task: s.task.id,
+			turn: turn.id,
+			class: "suite",
+			now: 1_000,
+		});
+		const token = runTokens.issue({ project: s.name, taskId: s.task.id });
+		expect(runTokens.bindTurn(token, turn.id)).toBe(true);
+		return { turn, token };
+	};
+
+	test("an outdated merge head answers stale and keeps its place", async () => {
+		const s = await setup("p-1671-stale");
+		try {
+			const m = await mount({
+				gstore: s.g,
+				projects: s.projects,
+				runTokens,
+			});
+			const { turn, token } = await prepare(s);
+			const res = await m.call(
+				"/api/gate-slot/acquire",
+				{ class: "suite" },
+				asRun(token),
+			);
+			expect(res.status).toBe(200);
+			expect(await res.json()).toEqual({ status: "stale", target: "main" });
+			// The grant was undone: no holder, the queue row back at its original
+			// request time as an unclaimed poll row.
+			const view = await s.g.gateSlotView();
+			expect(view.holder).toBeNull();
+			expect(view.queue).toHaveLength(1);
+			expect(view.queue[0]).toMatchObject({
+				task: s.task.id,
+				requestedAt: 1_000,
+				mode: "poll",
+				claimedAt: null,
+			});
+			// The slot was never held, so no grant record: the settle's restart
+			// bound must not count a refused acquire.
+			expect(
+				(await s.store.getTask(s.task.id))!.gateSlotGrantTurn ?? null,
+			).toBeNull();
+			await s.store.finishTurn(turn.id, { endedAt: Date.now() });
+		} finally {
+			await s.g.close();
+		}
+	});
+
+	test("after the rebase the same turn answers granted", async () => {
+		const s = await setup("p-1671-rebase");
+		try {
+			const m = await mount({
+				gstore: s.g,
+				projects: s.projects,
+				runTokens,
+			});
+			const { turn, token } = await prepare(s);
+			expect(
+				await (
+					await m.call(
+						"/api/gate-slot/acquire",
+						{ class: "suite" },
+						asRun(token),
+					)
+				).json(),
+			).toEqual({ status: "stale", target: "main" });
+			// The running turn rebases onto origin/main at once and asks again.
+			run(join(s.dir, "wt-m"), "git merge -q --no-edit origin/main");
+			const again = await m.call(
+				"/api/gate-slot/acquire",
+				{ class: "suite" },
+				asRun(token),
+			);
+			expect(await again.json()).toEqual({ status: "granted" });
+			expect((await s.g.gateSlotView()).holder).toMatchObject({
+				task: s.task.id,
+			});
+			expect((await s.store.getTask(s.task.id))!.gateSlotGrantTurn).toBe(
+				turn.id,
+			);
+			await s.g.gateSlotRelease(s.name, s.task.id, turn.id, 2_000);
+			await s.store.finishTurn(turn.id, { endedAt: Date.now() });
+		} finally {
+			await s.g.close();
+		}
+	});
+
+	test("a holder answers granted again although main moved", async () => {
+		const s = await setup("p-1671-holder", { advance: false });
+		try {
+			const m = await mount({
+				gstore: s.g,
+				projects: s.projects,
+				runTokens,
+			});
+			const { turn, token } = await prepare(s);
+			// The head is even with origin/main: the first grant passes the check.
+			expect(
+				await (
+					await m.call(
+						"/api/gate-slot/acquire",
+						{ class: "suite" },
+						asRun(token),
+					)
+				).json(),
+			).toEqual({ status: "granted" });
+			// Another card's merge advances origin/main while this turn holds.
+			run(s.dir, "git checkout -q -b ott/adv");
+			writeFileSync(join(s.dir, "adv.txt"), "y");
+			run(s.dir, "git add adv.txt && git commit -qm adv");
+			run(s.dir, "git push -q origin ott/adv:main");
+			run(s.dir, "git checkout -q main");
+			// The exact-holder grant stands: a turn holding the slot is never
+			// refused, whatever moved underneath it.
+			expect(
+				await (
+					await m.call(
+						"/api/gate-slot/acquire",
+						{ class: "suite" },
+						asRun(token),
+					)
+				).json(),
+			).toEqual({ status: "granted" });
+			await s.g.gateSlotRelease(s.name, s.task.id, turn.id, 2_000);
+			await s.store.finishTurn(turn.id, { endedAt: Date.now() });
+		} finally {
+			await s.g.close();
+		}
+	});
+
+	test("a work turn answers granted with an outdated head", async () => {
+		const s = await setup("p-1671-work");
+		try {
+			const m = await mount({
+				gstore: s.g,
+				projects: s.projects,
+				runTokens,
+			});
+			const { turn, token } = await prepare(s, "work");
+			const res = await m.call(
+				"/api/gate-slot/acquire",
+				{ class: "suite" },
+				asRun(token),
+			);
+			expect(await res.json()).toEqual({ status: "granted" });
+			await s.g.gateSlotRelease(s.name, s.task.id, turn.id, 2_000);
+			await s.store.finishTurn(turn.id, { endedAt: Date.now() });
+		} finally {
+			await s.g.close();
+		}
+	});
+
+	test("a failed fetch grants and logs one line", async () => {
+		const s = await setup("p-1671-fetchfault", { brokenOrigin: true });
+		const spy = spyOn(console, "log");
+		try {
+			const m = await mount({
+				gstore: s.g,
+				projects: s.projects,
+				runTokens,
+			});
+			const { turn, token } = await prepare(s);
+			const res = await m.call(
+				"/api/gate-slot/acquire",
+				{ class: "suite" },
+				asRun(token),
+			);
+			// Fail-open: the gate never stops merges for a network fault.
+			expect(await res.json()).toEqual({ status: "granted" });
+			expect((await s.g.gateSlotView()).holder).toMatchObject({
+				task: s.task.id,
+			});
+			expect(spy.mock.calls.flat().join("\n")).toContain(
+				"gate-slot merge head check failed",
+			);
+			await s.g.gateSlotRelease(s.name, s.task.id, turn.id, 2_000);
+			await s.store.finishTurn(turn.id, { endedAt: Date.now() });
+		} finally {
+			spy.mockRestore();
+			await s.g.close();
+		}
+	});
+
+	test("another card cannot take the slot in between without the normal order", async () => {
+		const s = await setup("p-1671-order");
+		try {
+			const m = await mount({
+				gstore: s.g,
+				projects: s.projects,
+				runTokens,
+			});
+			const { turn, token } = await prepare(s);
+			expect(
+				await (
+					await m.call(
+						"/api/gate-slot/acquire",
+						{ class: "suite" },
+						asRun(token),
+					)
+				).json(),
+			).toEqual({ status: "stale", target: "main" });
+			// A second card queues while the first holds its place: the normal
+			// order puts it behind the older request time.
+			const other = await s.store.createTask("other card");
+			const otherTurn = await s.store.startTurn(other.id, "work", "gate", null);
+			await s.g.gateSlotQueueStamp({
+				project: s.name,
+				task: other.id,
+				turn: otherTurn.id,
+				class: "suite",
+				now: 2_000,
+			});
+			const otherToken = runTokens.issue({
+				project: s.name,
+				taskId: other.id,
+			});
+			expect(runTokens.bindTurn(otherToken, otherTurn.id)).toBe(true);
+			const otherRes = await m.call(
+				"/api/gate-slot/acquire",
+				{ class: "suite", waitMs: 0 },
+				asRun(otherToken),
+			);
+			expect(await otherRes.json()).toMatchObject({
+				status: "queued",
+				position: 2,
+			});
+			// The first card rebases and asks again: the head rule grants it
+			// ahead of the later waiter.
+			run(join(s.dir, "wt-m"), "git merge -q --no-edit origin/main");
+			expect(
+				await (
+					await m.call(
+						"/api/gate-slot/acquire",
+						{ class: "suite" },
+						asRun(token),
+					)
+				).json(),
+			).toEqual({ status: "granted" });
+			const view = await s.g.gateSlotView();
+			expect(view.holder).toMatchObject({ task: s.task.id });
+			expect(view.queue).toHaveLength(1);
+			expect(view.queue[0]).toMatchObject({ task: other.id });
+			await s.g.gateSlotRelease(s.name, s.task.id, turn.id, 3_000);
+			await s.store.finishTurn(turn.id, { endedAt: Date.now() });
+			await s.store.finishTurn(otherTurn.id, { endedAt: Date.now() });
+		} finally {
+			await s.g.close();
+		}
+	});
+});

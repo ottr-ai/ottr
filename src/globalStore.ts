@@ -629,6 +629,34 @@ export class GlobalStore {
 		});
 	}
 
+	/** OTTR-1671: undoes a fresh grant whose merge head check answered stale.
+	 * One transaction, over the global database only (no cross-store awaits —
+	 * see gateSlotRelease): deletes the holder row by its exact triple and,
+	 * only when that delete removed a row, restores the card's queue row with
+	 * its original requested_at, so the card keeps its place. The row comes
+	 * back as an unclaimed poll row: the running turn re-acquires through the
+	 * head rule, and a dead row dies through the sweeps. */
+	async gateSlotRequeueHolder(
+		project: string,
+		task: string,
+		turn: number,
+		cls: GateSlotClass,
+		requestedAt: number,
+	): Promise<{ freed: boolean }> {
+		return this.transaction(async () => {
+			const res = await this.db.run(
+				"DELETE FROM gate_slots WHERE id = ? AND holder_project = ? AND holder_task = ? AND holder_turn = ?",
+				[GATE_SLOT_ID, project, task, turn],
+			);
+			if (res.changes === 0) return { freed: false };
+			await this.db.run(
+				"INSERT OR IGNORE INTO gate_slot_queue (slot_id, project, task_id, turn, class, mode, requested_at, claimed_at) VALUES (?, ?, ?, ?, ?, 'poll', ?, NULL)",
+				[GATE_SLOT_ID, project, task, turn, cls, requestedAt],
+			);
+			return { freed: true };
+		});
+	}
+
 	/** One transaction, over the global database only (no cross-store awaits —
 	 * see gateSlotRelease). Compare-and-set: claims the queue's current head row
 	 * (rank 1, mode "queue", unclaimed) by stamping claimed_at, so the tick's
