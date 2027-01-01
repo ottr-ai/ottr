@@ -4471,6 +4471,7 @@ export function createTurnLoop(
 					gate.kind,
 					gate.retro,
 					gate.boardCheck,
+					gate.checkRetry,
 				);
 				if (reason === null || reason === t.needsReason) continue;
 			}
@@ -6679,6 +6680,7 @@ export function createTurnLoop(
 								gate.kind,
 								gate.retro,
 								gate.boardCheck,
+								gate.checkRetry,
 							);
 							return {
 								allow: false,
@@ -6739,32 +6741,39 @@ export function createTurnLoop(
 		checkRetry: boolean,
 		key: string,
 	): boolean {
-		// OTTR-1676: below the data-volume hold bound no new work turn starts, on any
-		// runner, a vm turn included (its copy-out lands on the same data volume).
-		// Merges, board checks and requeued work-check retries go on; the live read
-		// lifts the hold by itself.
-		if (
-			kind !== "merge" &&
-			!preBoardCheck &&
-			!checkRetry &&
-			ops.dataFullLine() !== null
-		)
-			return true;
+		if (dataHoldLine(kind, preBoardCheck, checkRetry) !== null) return true;
 		if (vm) return vmStartGateHolds(key);
 		return poolStartGateHolds(kind, preRetro, preBoardCheck);
+	}
+
+	/** OTTR-1676: the line of the data-volume hold for a card that may not start below the
+	 * bound, on any runner, a vm turn included (its copy-out lands on the same volume).
+	 * Null for a merge, a board check and a requeued work check: they go on, so the disk
+	 * never holds them and is never their reason. The live read lifts the hold by itself. */
+	function dataHoldLine(
+		kind: TurnKind,
+		boardCheck: boolean,
+		checkRetry: boolean,
+	): string | null {
+		if (kind === "merge" || boardCheck || checkRetry) return null;
+		return ops.dataFullLine();
 	}
 
 	/** The claim's start-gate flags for one card, and whether the gate holds it. The
 	 * dispatch loop asks it before the claim too (OTTR-1354); the claim asks again. */
 	function cardStartGate(
 		settings: ProjectSettings,
-		task: Pick<Task, "id" | "kind" | "stage" | "checkRetries">,
+		task: Pick<
+			Task,
+			"id" | "kind" | "stage" | "checkRetries" | "pendingPrompt"
+		>,
 		boardCheckId: string | null,
 		key: string,
 	): {
 		kind: TurnKind;
 		retro: boolean;
 		boardCheck: boolean;
+		checkRetry: boolean;
 		vm: boolean;
 		holds: boolean;
 	} {
@@ -6778,12 +6787,12 @@ export function createTurnLoop(
 			boardCheck,
 			task,
 		});
-		// OTTR-1676: one condition — a requeued work-check retry is a check, not new
-		// work, so the data hold exempts it like the board check (OTTR-1463's
-		// check-only path); the /tmp drain gate keeps its own rules.
-		const checkRetry = task.checkRetries !== null;
+		// A requeued work check (OTTR-1463) is no new work. With a queued text it is: the
+		// next turn then runs the agent.
+		const checkRetry =
+			task.checkRetries !== null && task.pendingPrompt === null;
 		const holds = startGatesHold(vm, kind, retro, boardCheck, checkRetry, key);
-		return { kind, retro, boardCheck, vm, holds };
+		return { kind, retro, boardCheck, checkRetry, vm, holds };
 	}
 
 	/** The microVM start gate: a down or unconfigured runner, a drain, or a full pool
@@ -6846,13 +6855,10 @@ export function createTurnLoop(
 		kind: TurnKind,
 		preRetro: boolean,
 		preBoardCheck: boolean,
+		checkRetry: boolean,
 	): string | null {
-		// OTTR-1676: the data hold names itself on every work card it holds, a vm turn
-		// included — the same bound startGatesHold refused the claim on, read live.
-		if (kind !== "merge" && !preBoardCheck) {
-			const disk = ops.dataFullLine();
-			if (disk !== null) return disk;
-		}
+		const disk = dataHoldLine(kind, preBoardCheck, checkRetry);
+		if (disk !== null) return disk;
 		if (
 			microVmTurn({
 				microVm: settings.microVm === true,
@@ -7174,7 +7180,10 @@ export function createTurnLoop(
 		// no session and keeps the flow below: the gate reads the answers to its own
 		// questions. Restart session and back to todo clear the session id but keep
 		// the turn history, so freshness reads the turn rows too (gateFreshStart).
-		if (!gateFreshStart(live, (await store.listTurns(id)).length)) {
+		if (
+			live.sessionId !== null ||
+			!gateFreshStart(live, (await store.listTurns(id)).length)
+		) {
 			// A park an older build left on a worked card must not linger: its Start
 			// anyway action would intercept a reply meant for the agent.
 			if (live.gate?.parked === true) await clearStaleGatePark(store, id);

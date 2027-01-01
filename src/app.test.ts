@@ -649,6 +649,7 @@ const app = await createTestApp({
 	// The local /tmp probe is host state: stubbed, so exact warning assertions in the
 	// state payload never depend on the machine's free space (OTTR-754).
 	tmpSpace: () => null,
+	dataSpace: () => null,
 	// The memory probe is host state too: stubbed, so exact warning assertions in
 	// the state payload never depend on the machine's memory store (OTTR-1295).
 	memoryProbe: () => memoryProbeImpl?.() ?? Promise.resolve(null),
@@ -874,7 +875,7 @@ async function mount(
 		projects: input.projects ?? new Map(),
 		cancel: async () => ({ removed: true }),
 		stopTurn: async () => ({ ok: true }),
-		dataSpace: input.dataSpace,
+		dataSpace: input.dataSpace ?? (() => null),
 		creditStop: input.creditStop,
 		creditHoldActive: input.creditHoldActive,
 		deepen: input.deepen,
@@ -18400,6 +18401,7 @@ describe("the Split sequence on a release review (OTTR-1440)", () => {
 			slotsUsed: () => loop.slotsUsed(),
 			quotaSnapshot: () => null,
 			tmpSpace: () => null,
+			dataSpace: () => null,
 			memoryProbe: async () => null,
 			serverVersion: "test",
 			port: 0,
@@ -35060,6 +35062,7 @@ describe("worker sign-in warnings", () => {
 			// The local /tmp probe is host state: stubbed, so only the worker report's
 			// warning shows and exact warning assertions never read the machine (OTTR-754).
 			tmpSpace: () => null,
+			dataSpace: () => null,
 			shared: {
 				maxTotalRuns: 3,
 				reviewCheck: true,
@@ -35148,6 +35151,7 @@ describe("worker model catalogs", () => {
 			port: 0,
 			publicHosts: [],
 			tmpSpace: () => null,
+			dataSpace: () => null,
 			models: async () =>
 				[ONLY_A, BOTH].map((selector) => ({
 					id: selector,
@@ -35521,6 +35525,7 @@ describe("omp watch probe wiring", () => {
 				port: 0,
 				publicHosts: [],
 				tmpSpace: () => null,
+				dataSpace: () => null,
 				shared: {
 					maxTotalRuns: 3,
 					reviewCheck: true,
@@ -35635,6 +35640,7 @@ describe("omp watch probe wiring", () => {
 				port: 0,
 				publicHosts: [],
 				tmpSpace: () => null,
+				dataSpace: () => null,
 				shared: {
 					maxTotalRuns: 3,
 					reviewCheck: true,
@@ -35858,6 +35864,7 @@ describe("worker /tmp full warnings (OTTR-754)", () => {
 			port: 0,
 			publicHosts: [],
 			tmpSpace: () => null,
+			dataSpace: () => null,
 			shared: {
 				maxTotalRuns: 3,
 				reviewCheck: true,
@@ -35937,6 +35944,7 @@ describe("worker /tmp full warnings (OTTR-754)", () => {
 			// The local /tmp probe is host state: stubbed, so only the worker report's
 			// warning shows and exact warning assertions never read the machine (OTTR-754).
 			tmpSpace: () => null,
+			dataSpace: () => null,
 			// Same for the memory store (OTTR-1295): a real unwritable store would add
 			// its warning to the exact assertion below.
 			memoryProbe: () => Promise.resolve(null),

@@ -26603,6 +26603,32 @@ describe("work card check", () => {
 		}
 	});
 
+	test("a requeued check rerun starts although the disk holds new work (OTTR-1676)", async () => {
+		let full = false;
+		const { store, record, loop } = await workCheckCase(
+			{ sha: "sha1" },
+			[usageLimited, pass()],
+			{
+				modelRoles: () => ({ adversary: "openai-codex/gpt-5.5" }),
+				dataFullLine: () => (full ? "The data disk (/data) is full" : null),
+			},
+		);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+		const requeued = (await store.getTask(task.id))!;
+		expect(requeued.checkRetries).toBe(1);
+
+		full = true;
+		setSystemTime(new Date((requeued.holdUntil ?? 0) + 1));
+		try {
+			await loop.runTurn(store.name, task.id);
+		} finally {
+			setSystemTime();
+		}
+		expect(record.runs).toHaveLength(3);
+		expect((await store.getTask(task.id))!.stage).toBe("merging");
+	});
+
 	test("the requeued check dispatch fetches the target only when the card lacks its worktree or branch", async () => {
 		// The fourth resolveTarget caller (runRequeuedCheck): prepareTurnHeader's fetch
 		// policy. A behavior pin, so it holds inside Stryker's instrumented sandbox too.
@@ -37000,16 +37026,30 @@ describe("data-volume hold (OTTR-1676)", () => {
 		expect((await store.getTask(task.id))?.needsReason).toBeNull();
 	});
 
-	test("a requeued work-check retry starts although the data disk holds", async () => {
-		const { store, loop } = await setup({
+	test("a requeued check with a queued text is new work and waits for the disk", async () => {
+		const { store, record, loop } = await setup({ dataFullLine: () => LINE });
+		const task = await store.createTask("needs its check again");
+		await store.updateTask(task.id, {
+			state: "queued",
+			checkRetries: 1,
+			pendingPrompt: "also rename the flag",
+			pendingBy: "user",
+		});
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs).toHaveLength(0);
+		expect((await store.getTask(task.id))?.needsReason).toBe(LINE);
+	});
+
+	test("a requeued check that another gate holds never names the disk", async () => {
+		const { store, record, loop } = await setup({
 			dataFullLine: () => LINE,
+			drainedRunner: () => true,
 		});
 		const task = await store.createTask("needs its check again");
 		await store.updateTask(task.id, { state: "queued", checkRetries: 1 });
 		await loop.runTurn(store.name, task.id);
-		// The check-only retry ran its check (it consumed the retry mark): it is
-		// a check, not a new work turn, so the data hold exempts it.
-		expect((await store.getTask(task.id))?.checkRetries).toBeNull();
+		expect(record.runs).toHaveLength(0);
+		expect((await store.getTask(task.id))?.needsReason).toBeNull();
 	});
 
 	test("a full local /tmp holds a merge turn now that the wiring is proven", async () => {
@@ -47756,9 +47796,11 @@ describe("prompt gate", () => {
 		});
 		const task = await store.createTask("clear work");
 		await loop.runTurn(store.name, task.id);
-		expect((await store.getTask(task.id))!.gate?.hash).not.toBeNull();
+		const first = (await store.getTask(task.id))!;
+		expect(first.gate?.hash).not.toBeNull();
 		expect(calls).toBe(1);
 		expect(record.runs[0]!.prompt).toContain("Gate assumptions");
+		saveSession(store, first.sessionId!);
 		// The work check's send-back requeues the card with supervisor text: the next
 		// start must skip by hash, run no gate model call, and still deliver the text.
 		await store.updateTask(task.id, {
@@ -47786,25 +47828,26 @@ describe("prompt gate", () => {
 		await loop.runTurn(store.name, task.id);
 		expect(calls).toBe(1);
 		expect(record.runs).toHaveLength(3);
+		expect(record.runs[2]!.resumeId).toBe(first.sessionId);
 		const replyPrompt = record.runs[2]!.prompt;
 		expect(replyPrompt).toContain("Add the one line to the README");
 		expect(replyPrompt).not.toContain("Gate assumptions");
 	});
 
 	test("a gate-parked card starts after the answer with one more gate call", async () => {
-		let calls = 0;
+		const answers: (string | null)[] = [];
 		const { store, record, loop } = await setup({
 			commitsAhead: async () => 0,
-			gateCheck: async () => {
-				calls += 1;
-				return calls === 1 ? questionCheck() : clearCheck();
+			gateCheck: async (input) => {
+				answers.push(input.userMessages);
+				return answers.length === 1 ? questionCheck() : clearCheck();
 			},
 		});
 		const task = await store.createTask("blocked at the gate");
 		await loop.runTurn(store.name, task.id);
 		const parked = (await store.getTask(task.id))!;
 		expect(parked.state).toBe("needs_you");
-		expect(calls).toBe(1);
+		expect(answers).toHaveLength(1);
 		expect(record.runs).toHaveLength(0);
 		// The answer to the gate's own question: the parked card has no session, so
 		// the gate reads the answer and runs once more before the turn starts.
@@ -47813,7 +47856,8 @@ describe("prompt gate", () => {
 			replyPatch(parked, 'For "Which database?": sqlite'),
 		);
 		await loop.runTurn(store.name, task.id);
-		expect(calls).toBe(2);
+		expect(answers).toHaveLength(2);
+		expect(answers[1]).toContain('For "Which database?": sqlite');
 		expect(record.runs).toHaveLength(1);
 		const started = (await store.getTask(task.id))!;
 		expect(started.state).toBe("idle");
@@ -48764,7 +48808,7 @@ describe("prompt gate", () => {
 
 	test("a model-restore requeue with a mid-run steer titles the queue user", async () => {
 		let calls = 0;
-		let runs = 0;
+		const prompts: string[] = [];
 		const { store, loop } = await setup({
 			holdFollowUps: true, // each turn runs via a direct runTurn
 			commitsAhead: async () => 0,
@@ -48772,9 +48816,9 @@ describe("prompt gate", () => {
 				calls += 1;
 				return clearCheck();
 			},
-			startRun: async () => {
-				runs += 1;
-				if (runs === 1) {
+			startRun: async (o) => {
+				prompts.push(o.prompt);
+				if (prompts.length === 1) {
 					// A user steer lands mid-run, after this turn consumed its
 					// queue: applySteer writes just the steer, titled "user".
 					// Then the run dies with a model-restore failure, and the
@@ -48844,9 +48888,11 @@ describe("prompt gate", () => {
 			const done = (await store.getTask(task.id))!;
 			if (done.stage === "done") break;
 		}
-		// The retry consumes the queue; the steer was delivered with the raw text.
+		// The retry consumes the queue and sends the steer.
 		const after = (await store.getTask(task.id))!;
 		expect(after.pendingPrompt).toBeNull();
+		expect(prompts).toHaveLength(2);
+		expect(prompts[1]).toContain("take theirs");
 		expect(calls).toBe(1);
 	});
 });

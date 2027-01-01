@@ -31,3 +31,5 @@ space of its host.
 - Finding 11: the card drawer can show the old reason until the card starts.
 - Finding 18: the merge-start test pins `state !== "queued"`, not the run's
   launch.
+- Findings 20 and 22: the board reads the free space when it builds its state,
+  not in the supervisor's host checks, and the warning names no large folders.

@@ -416,6 +416,10 @@ the three days to 2027-01-01 (OTTR-1735): 742 work turns, the gate judged
 assumption, and 2 did not start. Each call costs time before the turn
 starts, and quota of the plan role.
 
+Accepted limit: a failed start writes a turn row too. When two starts in a row
+fail before an agent worked, the next start gets a reply without the defaults
+of the gate.
+
 ### Placement (`src/turn.ts` `runTurn`)
 
 After `resolveTurnIdentity` (the card is named when it parks) and before
