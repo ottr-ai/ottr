@@ -1694,7 +1694,16 @@ describe("updateImage", () => {
 		bump(ci, "1.1.0");
 		const f = fakes({ up: 1 });
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
-		expect(f.calls).toEqual([PS, BUILD, GET, CFGJSON, GET, ...COMPARE, COUNT, UP]);
+		expect(f.calls).toEqual([
+			PS,
+			BUILD,
+			GET,
+			CFGJSON,
+			GET,
+			...COMPARE,
+			COUNT,
+			UP,
+		]);
 		expect(f.logs.join("\n")).toContain("up --wait failed");
 		expect(f.logs.join("\n")).not.toContain("the stack runs main");
 	}, 60_000);
