@@ -57,13 +57,16 @@ function greenResponse(id: string): ValidateResponse {
 	};
 }
 
-function fakeFetch(response: (id: string) => ValidateResponse): typeof fetch {
+/** `command` tells the jobs apart: they reach the runner in any order. */
+function fakeFetch(
+	response: (id: string, command: string) => ValidateResponse,
+): typeof fetch {
 	// The preconnect member of Bun's fetch type is irrelevant to the gate; the
 	// cast mirrors sandboxRun.test.ts's fetch fake.
 	return (async (_url: string | URL, init: RequestInit) => {
 		const body = JSON.parse(String(init?.body)) as ValidateRequest;
 		fetches.push({ url: String(_url), body });
-		return new Response(JSON.stringify(response(body.id)), { status: 200 });
+		return Response.json(response(body.id, body.job.argv[2] as string));
 	}) as unknown as typeof fetch;
 }
 
@@ -92,6 +95,14 @@ const plainSpawn: ProcSpawn = async () => ({
 	stderr: "",
 });
 
+/** The answer of a job whose test failed. */
+function redResponse(id: string, stderrTail: string): ValidateResponse {
+	const r = greenResponse(id);
+	return { ...r, job: { ...r.job!, exitCode: 1, stderrTail } };
+}
+
+const [HEAVY_A, HEAVY_B] = ROOT_GATE_HEAVY_FILES;
+
 /** The jobs run at the same time, so each one needs its own id. */
 let lastId = 0;
 const nextId = () => `val-test-${++lastId}`;
@@ -114,22 +125,16 @@ const baseRequest = {
 };
 
 describe("root test gate dispatch", () => {
-	test("a red job fails the gate with its output, and every job runs", async () => {
+	test("a job that is red twice fails the gate with its output, and every job runs", async () => {
 		fetches = [];
 		gitSpawns = [];
-		let red = false;
 		const res = await runRootTestGate({
 			...baseRequest,
-			fetchImpl: fakeFetch((id) => {
-				const r = greenResponse(id);
-				const job = r.job;
-				if (job !== null && !red) {
-					red = true;
-					job.exitCode = 1;
-					job.stderrTail = "(fail) turnUid.test.ts > x";
-				}
-				return r;
-			}),
+			fetchImpl: fakeFetch((id, command) =>
+				command.endsWith(HEAVY_A)
+					? redResponse(id, "(fail) turnUid.test.ts > x")
+					: greenResponse(id),
+			),
 		});
 		expect(res.ok).toBe(false);
 		if (res.ok) throw new Error("a red job passed the gate");
@@ -140,11 +145,55 @@ describe("root test gate dispatch", () => {
 		const count = 1 + ROOT_GATE_HEAVY_FILES.length + ROOT_GATE_FILTERED.length;
 		expect(res.jobs).toBe(count);
 		const commands = fetches.map((f) => f.body.job.argv.join(" "));
-		expect(commands).toHaveLength(count);
+		expect(commands).toHaveLength(count + 1);
 		for (const file of ROOT_GATE_HEAVY_FILES)
-			expect(commands.filter((c) => c.endsWith(file))).toHaveLength(1);
+			expect(commands.filter((c) => c.endsWith(file))).toHaveLength(
+				file === HEAVY_A ? 2 : 1,
+			);
 		// Every dispatch is guest-root.
 		expect(fetches.every((f) => f.body.job.asRoot === true)).toBe(true);
+	});
+
+	test("a job that is green when it runs again passes the gate, and its red tests are named", async () => {
+		let runs = 0;
+		const res = await runRootTestGate({
+			...baseRequest,
+			fetchImpl: fakeFetch((id, command) =>
+				command.endsWith(HEAVY_A) && ++runs === 1
+					? redResponse(
+							id,
+							"error: slow\n(fail) a > b [9ms]\n(fail) a > b [9ms]",
+						)
+					: greenResponse(id),
+			),
+		});
+		expect(runs).toBe(2);
+		expect(res).toMatchObject({ ok: true, redOnce: ["(fail) a > b [9ms]"] });
+	});
+
+	test("a gate fault never runs again, also not after a red test", async () => {
+		let runs = 0;
+		const gate = (redFirst: boolean) => {
+			runs = 0;
+			return runRootTestGate({
+				...baseRequest,
+				fetchImpl: fakeFetch((id, command) => {
+					if (!command.endsWith(HEAVY_A)) return greenResponse(id);
+					runs += 1;
+					if (redFirst && runs === 1) return redResponse(id, "(fail) a > b");
+					return { ...greenResponse(id), error: "no microVM" };
+				}),
+			});
+		};
+		expect(await gate(false)).toMatchObject({
+			ok: false,
+			reason: "no microVM",
+		});
+		expect(runs).toBe(1);
+		const res = await gate(true);
+		expect(res).toMatchObject({ ok: false, reason: "no microVM" });
+		expect(res).not.toHaveProperty("testsRed", true);
+		expect(runs).toBe(2);
 	});
 
 	test("all jobs are at the runner at the same time", async () => {
@@ -182,20 +231,16 @@ describe("root test gate dispatch", () => {
 	});
 
 	test("two red jobs give both outputs, and a gate fault beside them wins", async () => {
-		const run = (fault: boolean) => {
-			let n = 0;
-			return runRootTestGate({
+		const run = (fault: boolean) =>
+			runRootTestGate({
 				...baseRequest,
-				fetchImpl: fakeFetch((id) => {
+				fetchImpl: fakeFetch((id, command) => {
+					if (command.endsWith(HEAVY_A)) return redResponse(id, "(fail) red 1");
+					if (command.endsWith(HEAVY_B)) return redResponse(id, "(fail) red 2");
 					const r = greenResponse(id);
-					n += 1;
-					if (n <= 2)
-						r.job = { ...r.job!, exitCode: 1, stdoutTail: `(fail) red ${n}` };
-					if (fault && n === 3) r.job = { ...r.job!, timedOut: true };
-					return r;
+					return fault ? { ...r, job: { ...r.job!, timedOut: true } } : r;
 				}),
 			});
-		};
 		const red = await run(false);
 		expect(red).toMatchObject({ ok: false, testsRed: true });
 		if (red.ok) throw new Error("two red jobs passed the gate");
@@ -214,18 +259,21 @@ describe("root test gate dispatch", () => {
 		const res = await runRootTestGate({
 			...baseRequest,
 			fetchImpl: (async (_url: string, init: RequestInit) => {
-				const n = ++started;
-				// The runner's connection drops in the middle of the first answer.
-				if (n === 1)
+				started += 1;
+				const { id, job } = JSON.parse(String(init.body)) as ValidateRequest;
+				const command = job.argv[2] as string;
+				// The runner's connection drops in the middle of one answer.
+				if (command.endsWith(ROOT_GATE_FILES.join(" ")))
 					return new Response(
 						new ReadableStream({ pull: (c) => c.error(new Error("cut")) }),
 					);
 				await Bun.sleep(30);
 				ended += 1;
-				const { id } = JSON.parse(String(init.body)) as ValidateRequest;
+				if (command.endsWith(HEAVY_A))
+					return Response.json(redResponse(id, "(fail) x"));
 				const r = greenResponse(id);
-				if (n === 2) r.job = { ...r.job!, exitCode: 1, stderrTail: "(fail) x" };
-				if (n === 3) r.error = "the target tar held 1 refused name(s): a";
+				if (command.endsWith(HEAVY_B))
+					r.error = "the target tar held 1 refused name(s): a";
 				return Response.json(r);
 			}) as unknown as typeof fetch,
 		});
@@ -241,19 +289,15 @@ describe("root test gate dispatch", () => {
 	});
 
 	test("the output keeps the failures and no long log of passed tests", async () => {
-		let n = 0;
 		const res = await runRootTestGate({
 			...baseRequest,
-			fetchImpl: fakeFetch((id) => {
-				const r = greenResponse(id);
-				if (++n === 1)
-					r.job = {
-						...r.job!,
-						exitCode: 1,
-						stdoutTail: "y".repeat(20_000),
-						stderrTail: "(pass) a\nerror: expected 1\n(fail) b\n(skip) c",
-					};
-				return r;
+			fetchImpl: fakeFetch((id, command) => {
+				if (!command.endsWith(HEAVY_A)) return greenResponse(id);
+				const r = redResponse(
+					id,
+					"(pass) a\nerror: expected 1\n(fail) b\n(skip) c",
+				);
+				return { ...r, job: { ...r.job!, stdoutTail: "y".repeat(20_000) } };
 			}),
 		});
 		if (res.ok) throw new Error("a red job passed the gate");

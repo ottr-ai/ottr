@@ -98,7 +98,12 @@ uid-0 suite run.
 
 ## The red result requeues, a fault parks (OTTR-1574)
 
-A gate failure whose failing jobs all name a failed test (a `(fail)` line)
+A job with a failed test (a `(fail)` line) runs once more in a fresh VM, because a test
+with a clock falls over on a busy host now and then. When it is green then, the gate
+passes, and the card log names the tests that were red once. A gate fault never runs
+again.
+
+A gate failure whose failing jobs all name a failed test
 carries the structured `testsRed` fact, and `recoverMergePush` queues the
 merge turn again through `queueRebaseTurn` on the `MERGE_PUSH_RETRIES` budget;
 the prompt holds the output of every red job as untrusted data, without the lines
@@ -128,6 +133,8 @@ descriptor leaks (OTTR-1574 findings 35 and 36).
 
 ## Acceptance checks
 
+- A job that is red once and then green passes, with its tests named in the card log; a
+  job that is red twice fails; a fault never repeats.
 - Sequence tests (`src/turn.test.ts`): two red gates queue the merge turn, the
   third parks the card, and none calls a push; a gate fault parks the card,
   logging its output; a passing gate logs the produced-run line

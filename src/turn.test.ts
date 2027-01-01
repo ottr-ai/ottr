@@ -2575,7 +2575,12 @@ describe("turn loop", () => {
 				},
 				runRootTestGate: async (o: unknown) => {
 					gates.push(o);
-					return { ok: true as const, totalMs: 120_000, jobs: 3 };
+					return {
+						ok: true as const,
+						totalMs: 120_000,
+						jobs: 3,
+						redOnce: ["(fail) git > a slow test"],
+					};
 				},
 			}),
 		);
@@ -2600,8 +2605,10 @@ describe("turn loop", () => {
 		});
 		expect(pushes).toHaveLength(1);
 		expect((await store.getTask(task.id))?.stage).toBe("done");
-		expect(await logText(store, task.id)).toContain(
-			"- root test gate passed in the microVM as uid 0",
+		const log = await logText(store, task.id);
+		expect(log).toContain("- root test gate passed in the microVM as uid 0");
+		expect(log).toContain(
+			"! root test gate: red once, green when it ran again: (fail) git > a slow test",
 		);
 	});
 
@@ -2642,7 +2649,7 @@ describe("turn loop", () => {
 				},
 				runRootTestGate: async (o: unknown) => {
 					gates.push(o);
-					return { ok: true as const, totalMs: 1, jobs: 0 };
+					return { ok: true as const, totalMs: 1, jobs: 0, redOnce: [] };
 				},
 			}),
 		);

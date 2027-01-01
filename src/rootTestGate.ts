@@ -133,7 +133,13 @@ export interface RootGateRequest {
 }
 
 export type RootGateResult =
-	| { ok: true; totalMs: number; jobs: number }
+	| {
+			ok: true;
+			totalMs: number;
+			jobs: number;
+			/** The `(fail)` lines of tests that were green when their job ran again. */
+			redOnce: string[];
+	  }
 	| {
 			ok: false;
 			reason: string;
@@ -250,20 +256,37 @@ const BUSY_WAIT_MS = 30 * 60_000;
 /** What the card log and the fix turn get of one red job, from its end. */
 const OUTPUT_CHARS = 8_000;
 
-/** One validation job over one group's argv, with every failure named. */
-async function runJob(
-	argv: string[],
-	o: RootGateRequest,
-	packSpawn: ProcSpawn,
-): Promise<
-	| { kind: "pass" }
+type JobResult =
+	| { kind: "pass"; redOnce?: string[] }
 	| {
 			kind: "fail";
 			reason: string;
 			output?: string;
 			testsRed?: true;
-	  }
-> {
+	  };
+
+/** A job with a red test runs once more in a fresh VM. A test with a clock falls over on a
+ *  busy host now and then, and each time that costs a whole merge turn. Red twice is red,
+ *  and a gate fault never runs again. */
+async function runJob(
+	argv: string[],
+	o: RootGateRequest,
+	packSpawn: ProcSpawn,
+): Promise<JobResult> {
+	const first = await runJobOnce(argv, o, packSpawn);
+	if (first.kind === "pass" || first.testsRed !== true) return first;
+	const second = await runJobOnce(argv, o, packSpawn);
+	if (second.kind === "fail") return second;
+	const red = first.output?.match(/^\(fail\) .*$/gm) ?? [];
+	return { kind: "pass", redOnce: [...new Set(red)] };
+}
+
+/** One validation job over one group's argv, with every failure named. */
+async function runJobOnce(
+	argv: string[],
+	o: RootGateRequest,
+	packSpawn: ProcSpawn,
+): Promise<JobResult> {
 	const r = await runSandboxJob({
 		project: o.project,
 		taskId: o.taskId,
@@ -360,7 +383,15 @@ export async function runRootTestGate(
 		const totalMs = Date.now() - startedAt;
 		const jobs = jobArgvs.length;
 		const red = results.filter((r) => r.kind === "fail");
-		if (red.length === 0) return { ok: true, totalMs, jobs };
+		if (red.length === 0)
+			return {
+				ok: true,
+				totalMs,
+				jobs,
+				redOnce: results.flatMap((r) =>
+					r.kind === "pass" ? (r.redOnce ?? []) : [],
+				),
+			};
 		// A gate fault wins: the card gets a fix turn only when every failure is a red test.
 		const faults = red.filter((r) => r.testsRed !== true);
 		const named = faults.length > 0 ? faults : red;

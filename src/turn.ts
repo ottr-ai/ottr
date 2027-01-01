@@ -10605,6 +10605,10 @@ export function createTurnLoop(
 						error: `root test gate failed before the push: ${gate.reason} (the card log holds the gate output)`,
 					};
 				}
+				for (const line of gate.redOnce)
+					await st.log(
+						`! root test gate: red once, green when it ran again: ${line}`,
+					);
 				await st.log(
 					`- root test gate passed in the microVM as uid 0 (${Math.round(gate.totalMs / 1000)}s, ${gate.jobs} job${gate.jobs === 1 ? "" : "s"})`,
 				);
