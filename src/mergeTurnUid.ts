@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
-import { chmodSync, chownSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { chmodSync, chownSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import {
 	cacheSeedRoot,
@@ -26,11 +26,10 @@ import { selectorError } from "./modelRoles.ts";
 import { modelList, parseModelOptions } from "./models.ts";
 import { formatBytes, runMarkerPath, touchRunMarker } from "./tmpsweep.ts";
 import {
-	closeProjectDir,
 	ensureProjectIdentity,
 	isolationEnabled,
 	type ProvisionPaths,
-	prepareRunWorkspace,
+	prepareLocalRunOwnership,
 	prepareTurnHome,
 	projectTurnUid,
 	type TurnIdentity,
@@ -310,7 +309,13 @@ export async function prepareLocalMerge(
 		}
 	};
 	try {
-		prepareRunWorkspace(cwd, ids, request.workspaceRoot, project);
+		await prepareLocalRunOwnership(
+			sessionDir,
+			request.workspaceRoot,
+			cwd,
+			ids,
+			project,
+		);
 		env.GIT_CONFIG_SYSTEM = "/etc/gitconfig";
 		env.XDG_CONFIG_HOME = join(sourceHome, ".config");
 		if (env.GIT_CONFIG_GLOBAL !== undefined)
@@ -322,8 +327,6 @@ export async function prepareLocalMerge(
 			);
 		await captureGitIdentity(cwd, env);
 		ensureProjectIdentity(project, ids, turnHome, request.provisionPaths);
-		mkdirSync(sessionDir, { recursive: true });
-		closeProjectDir(dirname(sessionDir), ids);
 		const cache = prepareTurnCache(homesRoot, project, ids);
 		if (cache === null)
 			throw new Error(
@@ -338,7 +341,7 @@ export async function prepareLocalMerge(
 		runtimeDir = mkdtempSync("/tmp/ottr-run-merge-config-");
 		chownSync(runtimeDir, process.geteuid?.() ?? 0, ids.gid);
 		chmodSync(runtimeDir, 0o750);
-		prepareMergeHome(
+		await prepareMergeHome(
 			boardHome,
 			sourceHome,
 			join(runtimeDir, "home"),

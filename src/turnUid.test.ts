@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import {
 	chmodSync,
 	chownSync,
@@ -40,6 +40,7 @@ import {
 	chownTree,
 	chownTreeFd,
 	closeProjectDir,
+	copyAgentLayer,
 	dataRoot,
 	ensureForkCapacity,
 	ensureLayerCopy,
@@ -54,6 +55,7 @@ import {
 	MAIN_PROTECTED_MARKER,
 	newLayerToken,
 	openPinned,
+	prepareLocalRunOwnership,
 	prepareRunOwnership,
 	prepareRunWorkspace,
 	prepareTurnHome,
@@ -77,6 +79,7 @@ import { gitAnchor, openGitStub } from "./worktree.ts";
 const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
 // chown and uid-drop need root; the pure property and env tests run everywhere.
 const rootTest = isRoot ? test : test.skip;
+const linuxTest = process.platform === "linux" ? test : test.skip;
 
 const dirs: string[] = [];
 const readOnlyRuntimeDirs: string[] = [];
@@ -818,6 +821,136 @@ function assertPrivateStartup(
 		name: "private-browser-cache",
 	});
 }
+
+describe("copyAgentLayer", () => {
+	const dir = mkdtempSync(join(tmpdir(), "ottr-agent-layer-"));
+	afterAll(() => rmSync(dir, { recursive: true, force: true }));
+	const layer = join(dir, "layer");
+	const files: [path: string, mode: number][] = [
+		[".agents/skills/s/SKILL.md", 0o644],
+		[".agents/skills/s/run.sh", 0o755],
+		[".omp/plugins/node_modules/p/cli.js", 0o755],
+		[".omp/agent/config.yml", 0o600],
+		[".omp/agent/skills/-x/SKILL.md", 0o644],
+	];
+	const generated = [
+		".omp/stats.db",
+		".omp/run/pid",
+		".omp/agent/history.db",
+		".omp/agent/sessions/s.jsonl",
+	];
+	const links: [path: string, target: string][] = [
+		[".cache", join(dir, "flat", ".cache")],
+		[".omp/logs", "../missing"],
+		[".omp/agent/blobs", join(dir, "flat", "blobs")],
+		[".omp/plugins/node_modules/cli", "p/cli.js"],
+	];
+	for (const path of [...files.map(([path]) => path), ...generated]) {
+		mkdirSync(dirname(join(layer, path)), { recursive: true });
+		writeFileSync(join(layer, path), path);
+	}
+	for (const [path, mode] of files) chmodSync(join(layer, path), mode);
+	for (const [path, target] of links) symlinkSync(target, join(layer, path));
+
+	async function withPath(path: string, use: () => Promise<void>) {
+		const real = process.env.PATH;
+		process.env.PATH = path;
+		try {
+			await use();
+		} finally {
+			process.env.PATH = real;
+		}
+	}
+
+	/** Runs `use` with a `cp` of this script first in PATH. */
+	async function withCp(script: string, use: () => Promise<void>) {
+		const bin = mkdtempSync(join(dir, "bin-"));
+		writeFileSync(join(bin, "cp"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+		await withPath(`${bin}:${process.env.PATH}`, use);
+	}
+
+	/** Runs `use` and expects that Node did not have to repair the work of cp. */
+	async function withoutNode(use: () => Promise<void>) {
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			await use();
+			expect(warn).not.toHaveBeenCalled();
+		} finally {
+			warn.mockRestore();
+		}
+	}
+
+	// Only Linux is sure to have GNU cp, so any other platform must not use it.
+	test.each([...(process.platform === "linux" ? ["linux"] : []), "darwin"])(
+		"a copy on %s holds each configuration entry, its mode and its links, and no generated state",
+		async (platform) => {
+			const real = process.platform;
+			const copy = join(dir, platform);
+			const make = async () => {
+				await copyAgentLayer(layer, copy);
+			};
+			Object.defineProperty(process, "platform", { value: platform });
+			try {
+				if (platform === "linux") await withoutNode(make);
+				// This cp copies nothing, so a platform that used it would miss every file.
+				else await withCp("exit 0", make);
+			} finally {
+				Object.defineProperty(process, "platform", { value: real });
+			}
+			for (const [path, mode] of files) {
+				expect(readFileSync(join(copy, path), "utf8")).toBe(path);
+				expect(statSync(join(copy, path)).mode & 0o777).toBe(mode);
+			}
+			for (const [path, target] of links)
+				expect(readlinkSync(join(copy, path))).toBe(target);
+			for (const path of generated)
+				expect(existsSync(join(copy, path))).toBe(false);
+			expect(statSync(copy).mode & 0o777).toBe(0o700);
+		},
+	);
+
+	linuxTest(
+		"the other work of the server runs while the copy is made",
+		async () => {
+			const go = join(dir, "go");
+			const copy = join(dir, "second");
+			// This cp waits up to 5 s for a file that only the other work writes.
+			const wait = `for i in $(seq 500); do [ -e '${go}' ] && exec /bin/cp "$@"; sleep 0.01; done`;
+			await withCp(`${wait}\nexit 1`, () =>
+				withoutNode(async () => {
+					setTimeout(() => writeFileSync(go, ""), 50);
+					await copyAgentLayer(layer, copy);
+				}),
+			);
+			expect(existsSync(go)).toBe(true);
+			expect(existsSync(join(copy, files[0]![0]))).toBe(true);
+		},
+	);
+
+	linuxTest(
+		"Node makes the whole copy when cp fails or is missing",
+		async () => {
+			const warn = spyOn(console, "warn").mockImplementation(() => {});
+			// BusyBox has no --parents. This one also leaves a file behind.
+			const half = 'for dest; do :; done\necho x > "$dest/half"';
+			const script = `${half}\necho 'unrecognized option' >&2\nexit 1`;
+			const check = async (name: string, reason: string) => {
+				const copy = await copyAgentLayer(layer, join(dir, name));
+				for (const [path] of files)
+					expect(readFileSync(join(copy, path), "utf8")).toBe(path);
+				expect(existsSync(join(copy, "half"))).toBe(false);
+				expect(warn.mock.calls.at(-1)?.[0]).toContain(reason);
+			};
+			try {
+				await withCp(script, () => check("third", "unrecognized option"));
+				await withPath(join(dir, "none"), () => check("fourth", "not found"));
+				expect(warn).toHaveBeenCalledTimes(2);
+			} finally {
+				warn.mockRestore();
+			}
+		},
+	);
+});
 
 describe("OTTR-1339: private omp startup paths", () => {
 	test("the setup uid persists its private session at child shutdown", () => {
@@ -4430,6 +4563,81 @@ try {
 	);
 });
 
+test("chownTree leaves an entry alone that has the right owner", async () => {
+	const tree = freshDir("right-owner");
+	mkdirSync(join(tree, "sub"));
+	writeFileSync(join(tree, "sub", "f.txt"), "x\n");
+	symlinkSync("f.txt", join(tree, "sub", "link"));
+	const ctimes = (): number[] =>
+		["sub", "sub/f.txt", "sub/link"].map(
+			(p) => lstatSync(join(tree, p)).ctimeMs,
+		);
+	const before = ctimes();
+	// The kernel stamps a ctime from its own clock, so a real delay must pass.
+	await Bun.sleep(15);
+	chownTree(tree, selfIds());
+	// A new ctime makes git read the whole file again.
+	expect(ctimes()).toEqual(before);
+});
+
+rootTest("chownTree corrects a wrong group and a wrong uid", () => {
+	const tree = freshDir("wrong-half");
+	const ids = projectTurnUid("half-proj");
+	const wrong: [name: string, uid: number, gid: number][] = [
+		["group", ids.uid, 0],
+		["uid", 0, ids.gid],
+	];
+	for (const [name, uid, gid] of wrong) {
+		writeFileSync(join(tree, name), "x\n");
+		chownSync(join(tree, name), uid, gid);
+	}
+	chownTree(tree, ids);
+	for (const [name] of wrong)
+		expect(statSync(join(tree, name))).toMatchObject(ids);
+});
+
+describe("prepareLocalRunOwnership", () => {
+	const ids = isRoot ? projectTurnUid("proj") : selfIds();
+	function run() {
+		const workspace = freshDir("local-ws", true);
+		const cwd = join(workspace, "proj", ".worktrees", "T1");
+		const data = join(freshDir("local-data", true), "proj");
+		for (const dir of [join(workspace, "proj", ".git"), cwd, data])
+			mkdirSync(dir, { recursive: true });
+		return { workspace, cwd, data, sessions: join(data, "sessions") };
+	}
+
+	test("hands over the data dir and the worktree while other work runs", async () => {
+		const { workspace, cwd, data, sessions } = run();
+		const files = [join(cwd, "f.txt"), join(data, "s.jsonl")];
+		for (const file of files) writeFileSync(file, "x\n");
+		let rounds = 0;
+		const work = setInterval(() => {
+			rounds += 1;
+		}, 1);
+		await prepareLocalRunOwnership(sessions, workspace, cwd, ids, "proj");
+		clearInterval(work);
+		// The start of the child alone takes longer than these rounds.
+		expect(rounds).toBeGreaterThan(5);
+		for (const dir of [cwd, data])
+			expect(statSync(dir).mode & 0o777).toBe(0o700);
+		for (const path of [...files, sessions])
+			expect(statSync(path)).toMatchObject(ids);
+	});
+
+	test("a refused worktree rejects with the reason and changes no data dir", async () => {
+		const { workspace, cwd, data, sessions } = run();
+		const mode = statSync(data).mode;
+		await expect(
+			prepareLocalRunOwnership(sessions, workspace, cwd, ids, "other"),
+		).rejects.toThrow(
+			new Error(`turn-uid: run cwd ${cwd} does not belong to project other`),
+		);
+		expect(statSync(data).mode).toBe(mode);
+		expect(existsSync(sessions)).toBe(false);
+	});
+});
+
 rootTest("chownTree leaves symlink targets untouched", () => {
 	const tree = freshDir("chown-tree");
 	const target = freshDir("chown-outside");
@@ -4494,20 +4702,15 @@ rootTest(
 	},
 );
 
-test("chownTreeFd continues chowning after a pinned directory is removed mid-walk", async () => {
+test("chownTreeFd continues chowning after a pinned directory is removed mid-walk", () => {
 	const ws = freshDir("removed-ws");
-	const ids = selfIds();
+	// Only root can give a file away; stayFd proves the walk for every other uid.
+	const ids = isRoot ? projectTurnUid("removed-proj") : selfIds();
 	const root = join(ws, "root");
 	mkdirSync(join(root, "gone"), { recursive: true });
 	mkdirSync(join(root, "stay"), { recursive: true });
 	const survivor = join(root, "stay", "s.txt");
 	writeFileSync(survivor, "x\n");
-	// The walk's chowns must land on a later clock tick than the fixture's
-	// creation, so the ctime comparison below proves the chown happened.
-	// Fake timers cannot order these stamps: the kernel writes inode ctimes
-	// from the platform clock, so crossing the tick needs a real delay.
-	await Bun.sleep(15);
-	const before = statSync(survivor).ctimeMs;
 	const goneIno = statSync(join(root, "gone")).ino;
 	const stayIno = statSync(join(root, "stay")).ino;
 
@@ -4534,7 +4737,7 @@ test("chownTreeFd continues chowning after a pinned directory is removed mid-wal
 			// The root's listing order decides the walk's LIFO order: 'gone'
 			// last makes its ENOENT fire before the surviving subtree's own
 			// listing pass, so a walk that stops at the failure leaves the
-			// survivor unchowned and fails the ctime assertions below.
+			// survivor unchowned and fails the assertions below.
 			return readdirSync(viaDir).sort((a, b) =>
 				a === "gone" ? 1 : b === "gone" ? -1 : 0,
 			);
@@ -4546,13 +4749,13 @@ test("chownTreeFd continues chowning after a pinned directory is removed mid-wal
 	try {
 		chownTreeFd(rootFd, ids, listDir);
 		// The ENOENT came first (goneFd recorded, stay listed after it) and
-		// the walk still chowned the surviving subtree afterwards (its ctime
-		// moved). Both walked fds are closed — the removed dir's own fd and
+		// the walk still chowned the surviving subtree afterwards. Both walked
+		// fds are closed — the removed dir's own fd and
 		// the survivor's — and the caller's root fd is still open.
 		expect(goneFd).toBeGreaterThan(0);
 		expect(stayFd).toBeGreaterThan(0);
-		expect(statSync(survivor).ctimeMs).toBeGreaterThan(before);
-		expect(statSync(join(root, "stay")).ctimeMs).toBeGreaterThan(before);
+		expect(statSync(survivor).uid).toBe(ids.uid);
+		expect(statSync(join(root, "stay")).uid).toBe(ids.uid);
 		expect(() => fstatSync(goneFd)).toThrow();
 		expect(() => fstatSync(stayFd)).toThrow();
 		expect(fstatSync(rootFd).isDirectory()).toBe(true);

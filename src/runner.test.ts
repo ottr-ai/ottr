@@ -8403,10 +8403,12 @@ describe("local runs pin a private layer copy", () => {
 				captured.push(
 					(options.env ?? {}) as Record<string, string | undefined>,
 				);
-				queueMicrotask(() => fake.emit("close", 0));
 				return fake as unknown as ChildProcess;
 			};
-			await startRun({ ...baseOpts(dir, join(dir, "run.log")), launcher });
+			const run = await startRun({
+				...baseOpts(dir, join(dir, "run.log")),
+				launcher,
+			});
 			const env = captured[0];
 			expect(env).toBeDefined();
 			// The live layer directory itself is never handed out.
@@ -8438,6 +8440,10 @@ describe("local runs pin a private layer copy", () => {
 			expect(existsSync(join(layer, ".agents", "skills", "planted"))).toBe(
 				false,
 			);
+			// The copy dies with the run.
+			fake.emit("close", 0);
+			await run.done;
+			expect(existsSync(env?.HOME ?? "")).toBe(false);
 		} finally {
 			if (saved === undefined) delete process.env.OTTR_BOARD_OMP_HOME;
 			else process.env.OTTR_BOARD_OMP_HOME = saved;
@@ -8476,7 +8482,7 @@ describe("local runs pin a private layer copy", () => {
 	// second uid and drops the child (the release tests' uid 65534 pattern).
 	rootTest(
 		"a second-uid local run writes only its layer copy [requires uid 0]",
-		() => {
+		async () => {
 			const uid = 65534;
 			const dir = mkdtempSync(join("/tmp", "ottr-layercopy-uid-"));
 			const board = join(dir, "board-home");
@@ -8489,7 +8495,7 @@ describe("local runs pin a private layer copy", () => {
 			try {
 				execFileSync("chown", ["-R", "root:root", board]);
 				const layer = layerFixture(board);
-				const home = localRunLayerHome(layer, scratch);
+				const home = await localRunLayerHome(layer, scratch);
 				expect(home).not.toBe(layer);
 				execFileSync("chown", ["-R", `${uid}:${uid}`, home!]);
 				// Every ancestor of the copy is traversable by the dropped uid.

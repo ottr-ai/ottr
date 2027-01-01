@@ -30,6 +30,7 @@ import {
 	writeFileSync,
 	writeSync,
 } from "node:fs";
+import { cp as copy } from "node:fs/promises";
 import {
 	basename,
 	dirname,
@@ -39,6 +40,8 @@ import {
 	resolve,
 	sep,
 } from "node:path";
+import { childDatabaseEnv } from "./childEnv.ts";
+import { errmsg } from "./errmsg.ts";
 import { type HeldLock, holdLock } from "./layerLeaseLock.ts";
 import { copyTurnHomeEntry, setupTurnHome } from "./turnHomeSetup.ts";
 
@@ -396,20 +399,69 @@ export function ensureLayerCopy(
 	return final;
 }
 
+/** The parts of a layer that a copy takes, relative to it. Only `.omp` and
+ * `.omp/agent` hold entries that it must not take. */
+function copiedLayerParts(layerDir: string, rel = ""): string[] {
+	return readdirSync(join(layerDir, rel)).flatMap((name) => {
+		const path = join(rel, name);
+		const source = join(layerDir, path);
+		if (!copyTurnHomeEntry(source, layerDir)) return [];
+		const split = path === ".omp" || path === join(".omp", "agent");
+		return split && lstatSync(source).isDirectory()
+			? copiedLayerParts(layerDir, path)
+			: [path];
+	});
+}
+
 /**
  * One private copy of a pinned layer for a local board-side run
  * (docs/specs/turn-layer-integrity.md): the same entry filter as the worker's
  * per-project copy, symlinks kept as links so the shared-state links keep
  * naming the flat home, and the copy closed to the daemon uid. The caller
- * removes the copy with the run's scratch.
+ * removes the copy with the run's scratch. Each check needs its own 25,000
+ * entries, and cpSync stopped the server for 3 to 13 s. So GNU cp copies in a
+ * child process, and Node, four times slower, on a host without it.
  */
-export function copyAgentLayer(layerDir: string, dest: string): string {
-	cpSync(layerDir, dest, {
+export async function copyAgentLayer(
+	layerDir: string,
+	dest: string,
+): Promise<string> {
+	mkdirSync(dest, { mode: 0o700 });
+	if (process.platform === "linux") {
+		const failed = await copyWithCp(layerDir, dest);
+		if (failed === null) return dest;
+		console.warn(`agent layer: Node copies it, because cp failed: ${failed}`);
+		rmSync(dest, { recursive: true });
+		mkdirSync(dest, { mode: 0o700 });
+	}
+	await copy(layerDir, dest, {
 		recursive: true,
+		verbatimSymlinks: true,
 		filter: (source) => copyTurnHomeEntry(source, layerDir),
 	});
-	chmodSync(dest, 0o700);
 	return dest;
+}
+
+/** Null after a complete copy, else the reason of the failure. */
+async function copyWithCp(
+	layerDir: string,
+	dest: string,
+): Promise<string | null> {
+	const parts = copiedLayerParts(layerDir);
+	try {
+		const cp = Bun.spawn(["cp", "-a", "--parents", "--", ...parts, dest], {
+			cwd: layerDir,
+			env: { PATH: process.env.PATH },
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "pipe",
+		});
+		const error = (await new Response(cp.stderr).text()).trim();
+		const code = await cp.exited;
+		return code === 0 ? null : error || `exit ${code}`;
+	} catch (err) {
+		return errmsg(err);
+	}
 }
 
 /**
@@ -613,12 +665,15 @@ export function chownTreeFd(
 			}
 			try {
 				const st = fstatSync(fd);
+				// A right owner stays as it is. Each chown sets a new ctime, and git
+				// then reads the whole file again: 42 s for a worktree of 2.7 GB.
+				const owned = st.uid === ids.uid && st.gid === ids.gid;
 				if (st.isSymbolicLink()) {
 					// O_PATH|O_NOFOLLOW can return the link's fd instead of failing:
 					// lchown it through the pinned parent (never the target) and do
 					// not descend.
 					closeSync(fd);
-					lchownSync(child, ids.uid, ids.gid);
+					if (!owned) lchownSync(child, ids.uid, ids.gid);
 					continue;
 				}
 				// A shared inode is never chowned in place: the chown would flip its
@@ -636,7 +691,7 @@ export function chownTreeFd(
 				}
 				// The magic link of a non-symlink fd resolves to the pinned inode:
 				// chown through it instead of any path a rename could move.
-				chownSync(`/proc/self/fd/${fd}`, ids.uid, ids.gid);
+				if (!owned) chownSync(`/proc/self/fd/${fd}`, ids.uid, ids.gid);
 				if (st.isDirectory()) dirs.push(fd);
 				else closeSync(fd);
 			} catch (err) {
@@ -782,6 +837,36 @@ export function prepareRunOwnership(
 ): void {
 	for (const root of roots) closeProjectDir(join(root, project), ids);
 	prepareRunWorkspace(cwd, ids, workspaceRoot, project, opts);
+}
+
+/**
+ * The handover for a run in the server itself, in a child bun: prepareRunWorkspace, then the session
+ * dir and the close of the data dir that holds it. The walks visit each entry of both dirs (63,000
+ * for ottr): on the main thread they stopped the board for up to 36 s.
+ */
+export async function prepareLocalRunOwnership(
+	sessionDir: string,
+	workspaceRoot: string,
+	cwd: string,
+	ids: TurnIdentity,
+	project: string,
+): Promise<void> {
+	const args = [sessionDir, workspaceRoot, cwd, project, ids.uid, ids.gid];
+	const child = Bun.spawn(
+		[process.execPath, import.meta.path, ...args.map(String)],
+		{
+			env: childDatabaseEnv(),
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "pipe",
+		},
+	);
+	const error = (await new Response(child.stderr).text()).trim();
+	const code = await child.exited;
+	if (code !== 0)
+		throw new Error(
+			error || `turn-uid: the ownership child ended with ${code}`,
+		);
 }
 
 /** Names a main-checkout run may open: one plain entry of the project dir,
@@ -2779,4 +2864,25 @@ export function ensureForkCapacity(
 		return `fork capacity: raise failed: ${String(cause)}`;
 	}
 	return `fork capacity: max processes soft ${soft} -> ${target}`;
+}
+
+// The child of prepareLocalRunOwnership.
+if (import.meta.main) {
+	const [
+		sessionDir = "",
+		workspaceRoot = "",
+		cwd = "",
+		project = "",
+		uid,
+		gid,
+	] = Bun.argv.slice(2);
+	const ids = { uid: Number(uid), gid: Number(gid) };
+	try {
+		prepareRunWorkspace(cwd, ids, workspaceRoot, project);
+		mkdirSync(sessionDir, { recursive: true });
+		closeProjectDir(dirname(sessionDir), ids);
+	} catch (err) {
+		console.error(errmsg(err));
+		process.exitCode = 1;
+	}
 }

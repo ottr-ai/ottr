@@ -18361,6 +18361,55 @@ describe("arch-review survivor kills", () => {
 		expect((await store.getTask(task.id))!.cancelledAt).not.toBeNull();
 	});
 
+	test.each([
+		["no cancel", null],
+		["a cancel that removes the worktree", ""],
+		["a cancel that keeps unsaved work", "uncommitted changes to foo.txt"],
+	])("%s while startRun prepares the run", async (_name, unsaved) => {
+		const ended = Promise.withResolvers<RunResult>();
+		let killed = false;
+		const { store, loop } = await setup({
+			unsavedWork: async () => unsaved || null,
+			startRun: async (o: { onSession?: (sid: string) => void }) => {
+				const id = (await store.listTasks())[0]!.id;
+				if (unsaved === null) {
+					// omp can name its session before startRun returns: the card reads running then.
+					await o.onSession?.("sess-1");
+					ended.resolve(runResult());
+				} else await loop.cancel(fakeProject(store), id, false);
+				return {
+					pid: 4242,
+					done: ended.promise,
+					kill: async () => {
+						killed = true;
+						ended.resolve(runResult({ killed: true, sawTerminalEnd: false }));
+					},
+				};
+			},
+		});
+		const task = await store.createTask("work please");
+		await store.updateTask(task.id, {
+			worktree: "wt-p",
+			branch: "ott/p",
+			base: "abc",
+		});
+		await loop.runTurn(store.name, task.id);
+
+		// The card keeps what the cancel wrote.
+		const after = (await store.getTask(task.id))!;
+		expect(killed).toBe(unsaved !== null);
+		expect(after.cancelledAt !== null).toBe(unsaved === "");
+		expect((await store.listTurns(task.id)).map((r) => r.error)).toEqual([
+			unsaved === null ? null : "cancelled",
+		]);
+		expect(loop.running.size).toBe(0);
+		if (unsaved)
+			expect([after.state, after.needsReason]).toEqual([
+				"needs_you",
+				expect.stringContaining("Cancel kept the worktree: "),
+			]);
+	});
+
 	test("a task deleted mid-prepare stops quietly instead of erroring", async () => {
 		const store = await freshStore();
 		let armed = false;

@@ -39,7 +39,7 @@ const startupFiles = [
 for (const sourceOutbox of [false, true]) {
 	linuxTest(
 		`protected merge home permits omp startup writes (source outbox: ${sourceOutbox})`,
-		() => {
+		async () => {
 			const uid = process.getuid?.();
 			const gid = process.getgid?.();
 			if (uid === undefined || gid === undefined)
@@ -70,7 +70,14 @@ for (const sourceOutbox of [false, true]) {
 					});
 					writeFileSync(sourceEntry, "source outbox", { mode: 0o600 });
 				}
-				prepareMergeHome(board, board, home, join(root, "state"), ids, {});
+				await prepareMergeHome(
+					board,
+					board,
+					home,
+					join(root, "state"),
+					ids,
+					{},
+				);
 				// A same-uid runner needs read-only parents to model daemon ownership.
 				for (const parent of parents) chmodSync(parent, 0o555);
 				const result = spawnSync(
@@ -170,14 +177,31 @@ function boardHome(): { root: string; board: string; agent: string } {
 	return { root, board, agent: layerAgent };
 }
 
-function prepare(root: string, board: string): string {
+async function prepare(root: string, board: string): Promise<string> {
 	const home = join(root, "run", "home");
-	prepareMergeHome(board, board, home, join(root, "state"), owner, {});
+	await prepareMergeHome(board, board, home, join(root, "state"), owner, {});
 	return home;
 }
 
 describe("prepareMergeHome configuration copy", () => {
-	test("skips a dangling state link and copies the rest", () => {
+	test("a long copy lets the other work of the server run", async () => {
+		const { root, board, agent } = boardHome();
+		for (let i = 0; i < 100; i++)
+			writeFileSync(join(agent, `${i}.json`), "{}\n", { mode: 0o644 });
+		let rounds = 0;
+		const work = (): void => {
+			rounds += 1;
+			next = setImmediate(work);
+		};
+		let next = setImmediate(work);
+		const home = await prepare(root, board);
+		clearImmediate(next);
+		// One round after every 20 entries, not only one at the start or the end.
+		expect(rounds).toBeGreaterThanOrEqual(5);
+		expect(existsSync(join(home, ".pi", "agent", "99.json"))).toBe(true);
+	});
+
+	test("skips a dangling state link and copies the rest", async () => {
 		const { root, board, agent } = boardHome();
 		// Alate links shared runtime state that the board has not created yet.
 		symlinkSync(
@@ -186,7 +210,7 @@ describe("prepareMergeHome configuration copy", () => {
 		);
 		const warn = spyOn(console, "warn").mockImplementation(() => {});
 		try {
-			const home = prepare(root, board);
+			const home = await prepare(root, board);
 			expect(
 				readFileSync(join(home, ".pi", "agent", "settings.json"), "utf8"),
 			).toBe("{}\n");
@@ -203,37 +227,37 @@ describe("prepareMergeHome configuration copy", () => {
 		}
 	});
 
-	test("rejects a link to an existing file outside the board home", () => {
+	test("rejects a link to an existing file outside the board home", async () => {
 		const { root, board, agent } = boardHome();
 		const outside = join(root, "outside.json");
 		writeFileSync(outside, "{}\n");
 		chmodSync(outside, 0o644);
 		symlinkSync(outside, join(agent, "optimizer.json"));
-		expect(() => prepare(root, board)).toThrow(
+		await expect(prepare(root, board)).rejects.toThrow(
 			"merge turn configuration source escapes the board home",
 		);
 	});
 
-	test("rejects a writable configuration file", () => {
+	test("rejects a writable configuration file", async () => {
 		const { root, board, agent } = boardHome();
 		chmodSync(join(agent, "settings.json"), 0o666);
-		expect(() => prepare(root, board)).toThrow(
+		await expect(prepare(root, board)).rejects.toThrow(
 			"merge turn configuration source is writable or not daemon-owned",
 		);
 	});
 
-	test("rejects a directory link cycle", () => {
+	test("rejects a directory link cycle", async () => {
 		const { root, board, agent } = boardHome();
 		symlinkSync(join(board, ".pi"), join(agent, "loop"));
-		expect(() => prepare(root, board)).toThrow(
+		await expect(prepare(root, board)).rejects.toThrow(
 			"merge turn configuration link cycle",
 		);
 	});
 
-	test("rejects a self link instead of skipping it", () => {
+	test("rejects a self link instead of skipping it", async () => {
 		const { root, board, agent } = boardHome();
 		symlinkSync(join(agent, "self.json"), join(agent, "self.json"));
-		expect(() => prepare(root, board)).toThrow("ELOOP");
+		await expect(prepare(root, board)).rejects.toThrow("ELOOP");
 	});
 });
 
@@ -324,7 +348,14 @@ describe("the merge home's model registry and preflight", () => {
 			writeFileSync(join(agent, "config.yml"), "{}\n", { mode: 0o644 });
 			sourceModelRegistry(agent);
 			const home = join(root, "home");
-			prepareMergeHome(board, board, home, join(root, "state"), owner, {});
+			await prepareMergeHome(
+				board,
+				board,
+				home,
+				join(root, "state"),
+				owner,
+				{},
+			);
 			const env = { HOME: home };
 			// The merge-turn preflight (OTTR-1470's acceptance) resolves the card's
 			// model, `:max` thinking suffix included.
@@ -366,7 +397,7 @@ describe("the merge home's model registry and preflight", () => {
 		writeFileSync(join(agent, "config.yml"), "{}\n", { mode: 0o644 });
 		sourceModelRegistry(agent);
 		const home = join(root, "home");
-		prepareMergeHome(board, board, home, join(root, "state"), owner, {});
+		await prepareMergeHome(board, board, home, join(root, "state"), owner, {});
 		await expect(
 			assertMergeHomeModel(
 				{ HOME: home },
@@ -392,7 +423,14 @@ describe("the merge home's model registry and preflight", () => {
 			writeFileSync(join(agent, "config.yml"), "{}\n", { mode: 0o644 });
 			sourceModelRegistry(agent);
 			const home = join(root, "home");
-			prepareMergeHome(board, board, home, join(root, "state"), owner, {});
+			await prepareMergeHome(
+				board,
+				board,
+				home,
+				join(root, "state"),
+				owner,
+				{},
+			);
 			// The home's catalog is non-empty but incomplete: the run's provider
 			// access rides the auth broker, whose providers need not appear in
 			// it (OTTR-1531). A model the board's own list shows must pass.
@@ -419,7 +457,14 @@ describe("the merge home's model registry and preflight", () => {
 			writeFileSync(join(agent, "config.yml"), "{}\n", { mode: 0o644 });
 			// No source models.db: prepareMergeHome creates an empty one.
 			const home = join(root, "home");
-			prepareMergeHome(board, board, home, join(root, "state"), owner, {});
+			await prepareMergeHome(
+				board,
+				board,
+				home,
+				join(root, "state"),
+				owner,
+				{},
+			);
 			await expect(
 				assertMergeHomeModel(
 					{ HOME: home },
@@ -442,7 +487,14 @@ describe("the merge home's model registry and preflight", () => {
 			mkdirSync(agent, { recursive: true, mode: 0o755 });
 			writeFileSync(join(agent, "config.yml"), "{}\n", { mode: 0o644 });
 			const home = join(root, "home");
-			prepareMergeHome(board, board, home, join(root, "state"), owner, {});
+			await prepareMergeHome(
+				board,
+				board,
+				home,
+				join(root, "state"),
+				owner,
+				{},
+			);
 			await expect(
 				assertMergeHomeModel(
 					{ HOME: home },

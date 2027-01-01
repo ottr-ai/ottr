@@ -2495,16 +2495,16 @@ export function appendGitPins(env: Record<string, string | undefined>): void {
  * run's scratch, so a run-side write into ~/.agents or a skill install never
  * changes the live layer. Null: no pin, the caller keeps the flat home.
  */
-export function localRunLayerHome(
+export async function localRunLayerHome(
 	layerDir: string | null,
 	scratch: string,
-): string | null {
+): Promise<string | null> {
 	if (layerDir === null) return null;
 	return copyAgentLayer(layerDir, join(scratch, "layer-home"));
 }
 
 /** The local dispatch: omp spawns on this host and streams its events into the sink. */
-function startLocalRun(s: RunStart): RunHandle {
+async function startLocalRun(s: RunStart): Promise<RunHandle> {
 	const {
 		o,
 		sink,
@@ -2554,7 +2554,7 @@ function startLocalRun(s: RunStart): RunHandle {
 	let runLayerHome: string | null = null;
 	if (s.localMerge === null && layerEnv !== null) {
 		try {
-			runLayerHome = localRunLayerHome(s.layerDir, scratch);
+			runLayerHome = await localRunLayerHome(s.layerDir, scratch);
 		} catch (err) {
 			removeTree(scratch);
 			throw err;

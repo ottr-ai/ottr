@@ -117,15 +117,20 @@ function danglingLink(path: string, error: unknown): boolean {
 	);
 }
 
-/** Copy links as data, never as links to code outside the private board source. */
-function copyConfig(
+let copiedEntries = 0;
+
+/** Copy links as data, never as links to code outside the private board source. Each of
+ *  the 25,000 entries of a merge home is checked, which takes up to 12 s in total, so
+ *  after every 20 entries the other work of the server gets its turn. */
+async function copyConfig(
 	boardHome: string,
 	source: string,
 	target: string,
 	skip: Set<string>,
 	active = new Set<string>(),
-): void {
+): Promise<void> {
 	if (skip.has(target)) return;
+	if (++copiedEntries % 20 === 0) await new Promise(setImmediate);
 	let real: string;
 	try {
 		real = trustedMergeSource(boardHome, source);
@@ -141,7 +146,13 @@ function copyConfig(
 		active.add(real);
 		configDirectory(target);
 		for (const name of readdirSync(real))
-			copyConfig(boardHome, join(real, name), join(target, name), skip, active);
+			await copyConfig(
+				boardHome,
+				join(real, name),
+				join(target, name),
+				skip,
+				active,
+			);
 		active.delete(real);
 	} else if (st.isFile()) {
 		copyFileSync(real, target);
@@ -203,14 +214,14 @@ export function mergeGradleHome(state: string): string {
 }
 
 /** Configuration stays daemon-owned. Only named, non-discovery state paths are writable. */
-export function prepareMergeHome(
+export async function prepareMergeHome(
 	boardHome: string,
 	sourceHome: string,
 	home: string,
 	state: string,
 	ids: TurnIdentity,
 	env: Record<string, string | undefined>,
-): void {
+): Promise<void> {
 	trustedMergeSource(boardHome, sourceHome);
 	configDirectory(home);
 	const agent = join(home, ".omp", "agent");
@@ -239,7 +250,7 @@ export function prepareMergeHome(
 		const source = join(sourceHome, name);
 		if (lstatSync(source, { throwIfNoEntry: false }) !== undefined) {
 			configDirectory(dirname(join(home, name)));
-			copyConfig(boardHome, source, join(home, name), skip);
+			await copyConfig(boardHome, source, join(home, name), skip);
 		}
 	}
 	configDirectory(agent);

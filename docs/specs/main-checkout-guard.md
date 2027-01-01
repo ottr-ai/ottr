@@ -37,7 +37,7 @@ board is root. The same layout applies to every board project, the data repo
 | Work-turn main guard reset | `resetBranchTo` | `refs/heads/<target>`, main working tree | server (0) |
 | Fetches | `fetchOriginBranch`, `fetchPrHead`, `deleteRemoteBranch` | `objects`, `refs/remotes`, PR refs | server (0) |
 | Interview plumbing commit (PR mode) | `commitFileOnBranch` | `objects`, a card ref | server (0) |
-| Per-run ownership | `prepareRunOwnership`: the `/data/<project>` close (`runDataRoots`), then `prepareRunWorkspace` (worker daemon, local merge prepare) | owner and mode of `/data/<project>`, the project dir, `.git`, the run's cwd | daemon (0) |
+| Per-run ownership | `prepareRunOwnership`: the `/data/<project>` close (`runDataRoots`), then `prepareRunWorkspace` (worker daemon). The local merge prepare runs both in a child (`prepareLocalRunOwnership`), because the walks stopped the server. An entry with the right owner stays as it is: a new ctime makes git read the file again | owner and mode of `/data/<project>`, the project dir, `.git`, the run's cwd | daemon (0) |
 | Work turn, merge turn | the agent's own git in its worktree | `objects`, its card ref, `.git/worktrees/<id>` | turn uid |
 | Interview turn, non-PR project | before 2026-11-30 the agent committed `AGENTS.md` on main; now the server lands it (`landFileOnTarget`) | main working tree, `refs/heads/<target>` | server (0) |
 | Push-retry rebase turn | before 2026-11-30 the agent rebased the local target in the main checkout; now the agent rebases its card branch in its worktree and the server moves main | `refs/heads/<target>` | server (0) |

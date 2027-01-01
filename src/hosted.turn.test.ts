@@ -1260,6 +1260,80 @@ describe("hosted credit stop", () => {
 		outcome: { status: "ready", summary: "did it" } satisfies Outcome,
 	});
 
+	test("creditStop while startRun prepares a run ends the run at its start", async () => {
+		const { hosted } = fakeHosted();
+		const prepared = Promise.withResolvers<void>();
+		const ended = Promise.withResolvers<RunResult>();
+		let starting = false;
+		let killed = false;
+		const { store, loop } = await setup({
+			hosted,
+			startRun: async () => {
+				starting = true;
+				await prepared.promise;
+				return {
+					pid: 4242,
+					done: ended.promise,
+					kill: async () => {
+						killed = true;
+						ended.resolve(runResult({ killed: true, sawTerminalEnd: false }));
+					},
+				};
+			},
+		});
+		const task = await store.createTask("work please");
+		const turn = loop.runTurn(store.name, task.id);
+		await waitFor(() => starting);
+
+		await expect(loop.creditStop()).resolves.toBe(1);
+		prepared.resolve();
+		await waitFor(() => killed);
+		await turn;
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe(CREDIT_REASON);
+		expect(after.cancelledAt).toBeNull();
+		expect((await store.listTurns(task.id))[0]!.error).toBe("stopped");
+	});
+
+	test("creditStop while startRun prepares a work check ends the check at its start", async () => {
+		const { hosted } = fakeHosted();
+		const h = hangingChecks(readyRun);
+		const prepared = Promise.withResolvers<void>();
+		const { store, loop } = await setup({
+			hosted,
+			holdFollowUps: true,
+			targetSha: async () => "sha1",
+			diffText: async () => "const x = 1;\n",
+			diffTextFrom: async () => "const x = 1;\n",
+			workCheck: () => true,
+			modelRoles: () => ({
+				default: "fake/default-model",
+				adversary: "zai/glm-5.3-flash",
+			}),
+			startRun: async (o) => {
+				const handle = await h.startRun(o);
+				if (h.checks.length > 0) await prepared.promise;
+				return handle;
+			},
+		});
+		const task = await store.createTask("work please");
+		const turn = loop.runTurn(store.name, task.id);
+		await waitFor(() => h.checks.length > 0);
+
+		await expect(loop.creditStop()).resolves.toBe(1);
+		prepared.resolve();
+		await waitFor(() => h.checks[0]!.killed);
+		await turn;
+
+		expect(h.checks).toEqual([{ killed: true }]);
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toBe(CREDIT_REASON);
+		expect(after.workCheckLog).toEqual([]);
+	});
+
 	test("creditStop kills a running work check: no second attempt, the card parks with the credit reason", async () => {
 		const { hosted } = fakeHosted();
 		const h = hangingChecks(readyRun);

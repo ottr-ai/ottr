@@ -47,13 +47,19 @@ fails closed. The fixes below close the class on all remaining paths.
 `startLocalRun` copies the pinned layer into the run's scratch dir before the
 spawn and points `HOME` and `PI_CODING_AGENT_DIR` at the copy:
 
-- New `copyAgentLayer(layerDir: string, dest: string): string` in
+- New `copyAgentLayer(layerDir: string, dest: string): Promise<string>` in
   src/turnUid.ts (where the worker's copy machinery and its entry filter
-  live). `cpSync` recursive, symlinks copied as links (the shared state
-  links keep naming the flat home), no ownership change (the copy is
-  the daemon's), destination mode 0700.
+  live). On Linux, a GNU `cp` child process copies, because a layer has about
+  25,000 entries and `cpSync` stopped the server for 3 to 13 s. Elsewhere, and
+  when `cp` fails, the async `cp` of Node copies. Symlinks stay as they are (the shared state
+  links keep naming the flat home, and a relative link stays inside the copy),
+  no ownership change (the copy is the daemon's), destination mode 0700.
+- The server works while a copy or a walk runs, so a cancel or a credit stop
+  can arrive before the run has a handle. The run then ends at its start and
+  settles like any killed run (`endUnwantedStart` in src/turn.ts, and the end of
+  `startCheckRun`).
 - New exported seam `localRunLayerHome(layerDir: string | null, scratch:
-  string): string | null` in src/runner.ts: a null layer returns null (flat
+  string): Promise<string | null>` in src/runner.ts: a null layer returns null (flat
   fallback unchanged); a layer returns `copyAgentLayer(layerDir,
   join(scratch, "layer-home"))`. `startLocalRun` calls it after the scratch
   exists and assigns the result to `base.HOME` and

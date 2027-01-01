@@ -9194,7 +9194,31 @@ export function createTurnLoop(
 				runStartedAt,
 			);
 		});
+		await endUnwantedStart(store, id, key, handle);
 		return { handle, runMeter, runStartedAt, turn };
+	}
+
+	/** startRun prepares for seconds: the copy of the agent layer, the handover of a merge. A
+	 * cancel or a credit stop that came meanwhile found no handle to kill, so the run ends here
+	 * and settles like any killed run. A cancel that keeps unsaved work has parked the card. */
+	async function endUnwantedStart(
+		store: ProjectStore,
+		id: string,
+		key: string,
+		handle: TurnRunHandle,
+	): Promise<void> {
+		const cur = await store.getTask(id);
+		if (creditStopped.has(key))
+			stopping.set(
+				key,
+				ops.hosted?.config.wording.creditReason ?? DEFAULT_CREDIT_REASON,
+			);
+		else if (
+			cur?.cancelledAt === null &&
+			(cur.state === "preparing" || cur.state === "running")
+		)
+			return;
+		await handle.kill();
 	}
 
 	/** Waits for vm-runner to take a microVM turn before anything records it: a busy answer
@@ -15731,7 +15755,7 @@ Do not push: the server pushes with its stored credentials.`;
 		selector: string | undefined,
 		checkMeter: ReturnType<OpenRunMeter>,
 	): Promise<TurnRunHandle> {
-		return await ops.startRun({
+		const handle = await ops.startRun({
 			meter: ops.hosted !== undefined,
 			auditProvisioned: (sinceMs, rulesAtStart) =>
 				auditProvisioned(
@@ -15770,6 +15794,9 @@ Do not push: the server pushes with its stored credentials.`;
 			logPath: await st.store.logPath(st.id),
 			onLog: () => ops.notifyLog(st.name, st.id),
 		});
+		// A credit stop that came while startRun prepared the check found no handle to kill.
+		if (creditStopped.has(`${st.store.name}/${st.id}`)) await handle.kill();
+		return handle;
 	}
 
 	/** Awaits one check run. The check holds a board slot like any run: it sits in the loop's
