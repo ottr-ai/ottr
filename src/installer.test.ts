@@ -58,6 +58,23 @@ describe("runInstaller", () => {
 		expect(await groupGone(Number(readFileSync(pidFile, "utf8")))).toBe(true);
 	});
 
+	// apt-get starts dpkg like this, and a kill of the group does not reach it.
+	test.skipIf(process.platform !== "linux")(
+		"a grandchild in a session of its own dies at the cap",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "ottr-installer-pid-"));
+			homes.push(dir);
+			const pidFile = join(dir, "pid");
+			const cmd = script(
+				`setsid sh -c 'echo $$ > "${pidFile}"; exec sleep 30' &\nwait\n`,
+			);
+			await expect(
+				runInstaller({ argv: [cmd], label: "installer", timeoutMs: 1000 }),
+			).rejects.toThrow("timed out after 1000 ms");
+			expect(await groupGone(Number(readFileSync(pidFile, "utf8")))).toBe(true);
+		},
+	);
+
 	test("returns stdout, and the failure text keeps its shape", async () => {
 		const ok = script("echo installer-ok\n");
 		await expect(

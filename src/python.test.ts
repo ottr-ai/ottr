@@ -342,7 +342,7 @@ exit 0
 		process.env.OTTR_INSTALL_TIMEOUT_MS = "500";
 		try {
 			await expect(ensurePython(reqs, h)).rejects.toThrow(
-				"timed out after 500 ms",
+				"pip: python3 -m timed out after 500 ms",
 			);
 			const lines = await ensurePython(reqs, h);
 			expect(lines[0]).toMatch(/^pip: installed 1 package/);

@@ -167,6 +167,7 @@ function exec(argv: string[], home: string): Promise<string> {
 	return runInstaller({
 		argv: isolated,
 		label: "pip",
+		name: argv.slice(0, 2).join(" "),
 		env: { ...childDatabaseEnv(), HOME: home, PYTHONNOUSERSITE: "1" },
 		timeoutMs: installTimeoutMs(),
 	});
