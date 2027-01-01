@@ -1060,7 +1060,7 @@ describe("createOmpWatcher", () => {
 		expect(titles).toEqual(["Bump omp to 18.16.0", "Bump omp to 18.17.0"]);
 	});
 
-	test("a fail card cancelled mid-walk clears its hold; its open block logs once", async () => {
+	test("an open fail card alone blocks the bump; a cancel mid-walk clears it", async () => {
 		const w = await setup();
 		w.release(
 			"18.16.0",
@@ -1073,19 +1073,8 @@ describe("createOmpWatcher", () => {
 		const [failCard] = await w.cards();
 		expect(failCard!.title).toBe("omp 18.16.0: compatibility review failed");
 		expect(failCard!.stage).toBe("todo");
-		// The open fail card holds the passed 18.17.0: one line names the card and the
-		// held release; the next tick with the same block stays silent.
-		const held = w.logs.filter(
-			(l) => l.includes(failCard!.id) && l.includes("is still open"),
-		);
-		expect(held).toHaveLength(1);
-		expect(held[0]).toContain("holds omp 18.17.0 back");
+		// Only the fail card is open: the passed 18.17.0 files no bump card yet.
 		await w.watcher.tick();
-		expect(
-			w.logs.filter(
-				(l) => l.includes(failCard!.id) && l.includes("is still open"),
-			),
-		).toHaveLength(1);
 		expect(await w.cards()).toHaveLength(1);
 
 		// A cancel through the store keeps the stage; the next tick files the bump card.
@@ -1135,32 +1124,6 @@ describe("createOmpWatcher", () => {
 			id: bump[0]!.id,
 			version: "18.18.0",
 		});
-	});
-
-	test("an open bump card and an open fail card still block", async () => {
-		const w = await setup();
-		w.release("18.16.0", 10 * DAY);
-		await w.watcher.tick();
-		const [first] = await w.cards();
-
-		w.release("18.17.0", 8 * DAY, "## Breaking\n- renamed --mode json");
-		w.model.reply("18.17.0", "FAIL\n- renamed --mode json");
-		w.release("18.18.0", 8 * DAY);
-		await w.watcher.tick();
-		// The open bump card still blocks the 18.16.0 target; no new bump card files.
-		const bumps = (await w.cards()).filter((c) => c.title.startsWith("Bump"));
-		expect(bumps.map((c) => c.title)).toEqual(["Bump omp to 18.16.0"]);
-		// The open fail card still holds 18.18.0: the block log names it, once.
-		const failCard = (await w.cards()).find((c) => c.id !== first!.id)!;
-		const held = w.logs.filter(
-			(l) => l.includes(failCard.id) && l.includes("is still open"),
-		);
-		expect(held).toHaveLength(1);
-		expect(held[0]).toContain("holds omp 18.18.0 back");
-		await w.watcher.tick();
-		expect(
-			(await w.cards()).filter((c) => c.title.startsWith("Bump")),
-		).toHaveLength(1);
 	});
 
 	test("a passed young release that adds a signed-in model files a P1 bump card at once", async () => {

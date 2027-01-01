@@ -401,42 +401,6 @@ export function parsePackument(
  * release list, so nothing above the walk — settled or cap-lifted — can bless a walked
  * release below it.
  */
-/** A counted release is a candidate when it fast-tracks (a passed release that adds model
- * access) or passes the age and settled-line rules; deprecated never counts. Shared by the
- * bump-target walk and the open-card block log. */
-function isCandidateRelease(
-	releases: OmpRelease[],
-	r: OmpRelease,
-	v: OmpVerdict,
-	now: number,
-	fastTracks?: (version: string) => boolean,
-): boolean {
-	if (r.deprecated === true) return false;
-	if (v.verdict === "pass" && (fastTracks?.(r.version) ?? false)) return true;
-	const ageMs = OMP_WATCH_GATES.ageDays * DAY_MS;
-	const capMs = OMP_WATCH_GATES.capDays * DAY_MS;
-	return (
-		now - r.publishedAt >= ageMs &&
-		releaseLineAccepts(releases, r.version, now, ageMs, capMs)
-	);
-}
-
-/** The open fail card that stops the walk (spec "Bump target"): the first fail whose card is
- * not cleared. A verdict the state cannot name a card for stops the walk but logs no block. */
-function walkStop(
-	releases: OmpRelease[],
-	verdicts: Record<string, OmpVerdict>,
-	cleared: (cardId: string) => boolean,
-): { version: string; cardId: string } | null {
-	for (const r of releases) {
-		const v = verdicts[r.version];
-		if (v === undefined) return null;
-		if (v.verdict === "fail" && v.cardId !== null && !cleared(v.cardId))
-			return { version: r.version, cardId: v.cardId };
-	}
-	return null;
-}
-
 export function bumpTarget(
 	releases: OmpRelease[],
 	verdicts: Record<string, OmpVerdict>,
@@ -444,13 +408,26 @@ export function bumpTarget(
 	now: number,
 	addsSignedInModels?: (version: string) => boolean,
 ): string | null {
+	const ageMs = OMP_WATCH_GATES.ageDays * DAY_MS;
+	const capMs = OMP_WATCH_GATES.capDays * DAY_MS;
+	// A counted release is a candidate when it fast-tracks (a passed release that adds
+	// model access) or passes the age and settled-line rules; deprecated never counts.
+	const isCandidate = (r: OmpRelease, v: OmpVerdict): boolean => {
+		if (r.deprecated === true) return false;
+		if (v.verdict === "pass" && (addsSignedInModels?.(r.version) ?? false))
+			return true;
+		return (
+			now - r.publishedAt >= ageMs &&
+			releaseLineAccepts(releases, r.version, now, ageMs, capMs)
+		);
+	};
 	let target: string | null = null;
 	for (const r of releases) {
 		const v = verdicts[r.version];
 		if (v === undefined) break;
 		if (v.verdict === "fail" && (v.cardId === null || !cleared(v.cardId)))
 			break;
-		if (!isCandidateRelease(releases, r, v, now, addsSignedInModels)) continue;
+		if (!isCandidate(r, v)) continue;
 		if (target === null || compareVersions(r.version, target) > 0)
 			target = r.version;
 	}
@@ -779,18 +756,14 @@ export function createOmpWatcher(deps: {
 	}
 
 	/**
-	 * One log line per open card that holds a reviewed target back (OTTR-1555): the bump
-	 * card when a still-open bump card keeps a higher target from filing, and the walk's
-	 * open fail card when a counted release above it can never become the target. A tick
-	 * that sees the same block again stays silent; a new blocking card logs once.
+	 * One log line when a still-open bump card keeps a higher target from filing
+	 * (OTTR-1555): a tick that sees the same block again stays silent.
 	 */
 	function logOpenCardBlocks(
 		tag: string,
 		state: OmpWatchState,
-		releases: OmpRelease[],
 		target: string | null,
 		cleared: ReadonlySet<string>,
-		fastTracks: (version: string) => boolean,
 	): void {
 		const blocks: { id: string; line: string }[] = [];
 		const bump = state.bumpCard;
@@ -804,26 +777,6 @@ export function createOmpWatcher(deps: {
 				id: bump.id,
 				line: `${tag}: bump card ${bump.id} (omp ${bump.version}) is still open; no card filed for omp ${target}`,
 			});
-		const stop = walkStop(releases, state.verdicts, (id) => cleared.has(id));
-		if (stop !== null) {
-			const held = releases.find(
-				(r) =>
-					compareVersions(r.version, stop.version) > 0 &&
-					state.verdicts[r.version] !== undefined &&
-					isCandidateRelease(
-						releases,
-						r,
-						state.verdicts[r.version]!,
-						now(),
-						fastTracks,
-					),
-			);
-			if (held !== undefined)
-				blocks.push({
-					id: stop.cardId,
-					line: `${tag}: fail card ${stop.cardId} (omp ${stop.version}) is still open; it holds omp ${held.version} back`,
-				});
-		}
 		const seen = loggedBlocks.get(tag) ?? new Set<string>();
 		for (const b of blocks)
 			if (!seen.has(b.id)) {
@@ -884,22 +837,14 @@ export function createOmpWatcher(deps: {
 			const result = await store.transaction(async () => {
 				if (!(await watching())) return null;
 				const cleared = await clearedCardIds(store, state);
-				const fastTracks = (version: string) => addedModels(version).length > 0;
 				const target = bumpTarget(
 					releases,
 					state.verdicts,
 					(id) => cleared.has(id),
 					now(),
-					fastTracks,
+					(version) => addedModels(version).length > 0,
 				);
-				logOpenCardBlocks(
-					project.name,
-					state,
-					releases,
-					target,
-					cleared,
-					fastTracks,
-				);
+				logOpenCardBlocks(project.name, state, target, cleared);
 				if (target === null || bumpCardBlocks(state, target, cleared))
 					return null;
 				attemptedTarget = target;

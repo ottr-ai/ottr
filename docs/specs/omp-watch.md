@@ -193,9 +193,8 @@ File the bump card when a target exists, no earlier bump card is still open (not
 cancelled), and the target is higher than the version of the last bump card. A cancelled bump
 card is never filed again for the same version: only a higher target files a new one.
 
-When an open card holds a reviewed target back, the watcher logs one line that names the card
-and the release it holds back. The same block on a later tick logs nothing; a new blocking card
-logs once.
+When a still-open bump card keeps a higher target from filing, the watcher logs one line that
+names the card. The same block on a later tick logs nothing.
 
 Bump card: `createTask(prompt, null, "work")`, title `Bump omp to <version>`, topic `omp`,
 queued. A fast-tracked card also gets priority `P1`; a normal card stays unrated. Prompt
@@ -256,9 +255,10 @@ bun (`bun install -g` then `omp --version`). It holds no deploy key and pushes n
   tick files the bump card (OTTR-1555).
 - Cancelled bump and fail cards together unblock the model fast track: one P1 card that names
   the added model (OTTR-1555).
-- An open bump card and an open fail card still block. An open card that holds a reviewed
-  target back logs one line that names the card; the next tick with the same block logs
-  nothing (OTTR-1555).
+- An open bump card alone still blocks: no new bump card files. An open fail card alone
+  still blocks the same way (OTTR-1555).
+- A still-open bump card that keeps a higher target from filing logs one line that names
+  the card; the next tick with the same block logs nothing (OTTR-1555).
 - A passed release younger than 7 days that adds a model id for a signed-in provider files
   one P1 bump card at once (OTTR-1287). A second tick files no second card. With no
   transport wired, the same release files no card: no probe runs, no set is stored, and
