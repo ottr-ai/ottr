@@ -967,9 +967,13 @@ describe("planted unreadable entries", () => {
 		const hostileDir = join(home, GRADLE_SCRIPT);
 		mkdirSync(hostileDir);
 		chmodSync(hostileDir, 0o000);
-		const unreadable = join(home, ".m2", "settings.xml");
-		writeFileSync(unreadable, MANAGED_MARKER);
-		chmodSync(unreadable, 0o000);
+		const foreignSettings = join(home, ".m2", "settings.xml");
+		// Foreign bytes without the managed marker: the cleanup must
+		// leave this file for every user — a root daemon can read mode
+		// 000 and still must not delete it, and the Maven setup must
+		// skip the occupied name for the same reason.
+		writeFileSync(foreignSettings, "<operator settings>\n");
+		chmodSync(foreignSettings, 0o000);
 		const downPort = await releasedPort();
 
 		// Mirror off: the delete paths lstat first, see no regular
@@ -983,10 +987,8 @@ describe("planted unreadable entries", () => {
 		});
 		expect(down.wired).toEqual([]);
 
-		// Readable again (still foreign shapes), mirror on: the wiring
-		// checks the entries without opening them away.
-		chmodSync(hostileDir, 0o755);
-		chmodSync(unreadable, 0o644);
+		// Mirror on: the occupied names are foreign entries; the wiring
+		// checks them without opening them away.
 		const up = await wiring({
 			home,
 			hostsPath: join(freshDir("hostile-up-hosts"), "etc-hosts"),
@@ -996,8 +998,14 @@ describe("planted unreadable entries", () => {
 		});
 		expect(up.wired).toEqual([]);
 
+		// Both entries held mode 000 through both runs; readable only
+		// now, for the readback.
+		chmodSync(hostileDir, 0o755);
+		chmodSync(foreignSettings, 0o644);
 		expect(lstatSync(hostileDir).isDirectory()).toBe(true);
-		expect(readFileSync(unreadable, "utf8")).toContain(MANAGED_MARKER);
+		const settings = readFileSync(foreignSettings, "utf8");
+		expect(settings).toContain("<operator settings>");
+		expect(settings).not.toContain(MANAGED_MARKER);
 	}, 20_000);
 });
 

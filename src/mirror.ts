@@ -650,8 +650,16 @@ function gradleInitForeignAt(initFd: number): boolean {
 	for (const entry of entries) {
 		if (!entry.endsWith(".gradle") && !entry.endsWith(".gradle.kts")) continue;
 		if (entry !== GRADLE_INIT_SCRIPT_NAME) return true;
-		// Our filename with foreign content belongs to the operator: never
+		// Look before the open: a directory, socket, FIFO or symlink at
+		// our filename is a foreign entry whatever its mode — never
 		// rewritten on the up path, never deleted on the down path.
+		const est = lstatSync(`${viaFd(initFd)}/${entry}`, {
+			throwIfNoEntry: false,
+		});
+		if (est === undefined) continue;
+		if (!est.isFile()) return true;
+		// Our filename with foreign content belongs to the operator: the
+		// same rule for a regular file the wiring cannot read.
 		const content = safeReadTextAt(initFd, entry);
 		if (content === null || !content.includes(MANAGED_MARKER)) return true;
 	}
@@ -813,20 +821,22 @@ function installTurnCa(
 ): string | null {
 	const base = join(home, TURN_CA_DIRNAME);
 	const file = join(base, "ca.pem");
-	let merged: Buffer | null = null;
-	if (foreign !== undefined && foreign !== "") {
-		merged = mergedCaBuffer(caText, foreign);
-		if (merged === null) return null;
-	}
 	const baseFd = ensureRealDirFd(base, owner);
 	if (baseFd === null) return null;
 	try {
-		if (!safeWriteFileAt(baseFd, "ca.pem", merged ?? caText, 0o644, owner))
-			return null;
+		let data = caText;
+		if (foreign !== undefined && foreign !== "") {
+			// The merge runs only after the CA dir is pinned; its refusal
+			// still closes the descriptor below.
+			const merged = mergedCaBuffer(caText, foreign);
+			if (merged === null) return null;
+			data = merged;
+		}
+		if (!safeWriteFileAt(baseFd, "ca.pem", data, 0o644, owner)) return null;
+		return file;
 	} finally {
 		closeSync(baseFd);
 	}
-	return file;
 }
 
 /**
