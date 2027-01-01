@@ -16615,6 +16615,51 @@ describe("turn ownership, cap and settle regressions", () => {
 		});
 	}
 
+	test("recoverRestarted leaves a held release card with PR mode on to its findings hold, and it publishes when the findings settle", async () => {
+		const record = baseRecord();
+		const { store, projects, loop } = await setupWith(record, {
+			publishRelease: publishingRelease(record),
+		});
+		projects.get(store.name)!.target = "origin/main";
+		// No originUrl: the delta gate's publish read must not hit a real remote.
+		await store.setSettings({ prMode: true });
+		const review = await store.createTask("release v2.0.0");
+		await store.updateTask(review.id, {
+			stage: "merging",
+			state: "idle",
+			needsReason: FINDINGS_HOLD,
+			releaseVersion: "v2.0.0",
+			base: "b",
+			worktree: "wt",
+			branch: "ott/r1",
+			prNumber: null,
+		});
+		const finding = await store.createTask("fix one finding");
+		await store.updateTask(finding.id, {
+			followUpOf: review.id,
+			stage: "in_progress",
+			state: "idle",
+		});
+
+		await loop.recoverRestarted();
+
+		const after = (await store.getTask(review.id))!;
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("idle");
+		expect(after.needsReason).toBe(FINDINGS_HOLD);
+		expect(after.prNumber).toBeNull();
+		expect(record.publishRelease).toHaveLength(0);
+
+		// The findings land: the next settle publishes the release.
+		await store.updateTask(finding.id, { stage: "done", state: "idle" });
+		await loop.schedule();
+		await flushPromises();
+		expect(record.publishRelease).toHaveLength(1);
+		const published = (await store.getTask(review.id))!;
+		expect(published.stage).toBe("done");
+		expect(published.needsReason).toBeNull();
+	});
+
 	for (const boundary of [
 		{
 			name: "a cancelled idle merge without a PR",

@@ -3512,8 +3512,13 @@ export function createTurnLoop(
 		e: TurnProject,
 		t: ListedTask,
 	): Promise<void> {
+		// A held review card (heldReviewCard: merging/idle on its findings hold) parks at
+		// the same shape this strand park matches, and a review never records a PR: the
+		// park below would strand every held review and release after a restart (their
+		// settles never run from needs_you), so reviews fall through untouched.
 		if (
 			t.cancelledAt === null &&
+			!isReview(t) &&
 			t.stage === "merging" &&
 			t.state === "idle" &&
 			t.prNumber === null &&
@@ -3527,6 +3532,7 @@ export function createTurnLoop(
 				if (
 					current?.revision === t.revision &&
 					current.cancelledAt === null &&
+					!isReview(current) &&
 					current.stage === "merging" &&
 					current.state === "idle" &&
 					current.prNumber === null &&
