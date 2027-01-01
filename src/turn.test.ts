@@ -35666,11 +35666,10 @@ describe("turn survivor round 5 — work card to merging", () => {
 		const tree = execSync("git mktree", {
 			cwd: wt,
 			env: fixtureGitEnv(),
-			input:
-				execSync(`git ls-tree ${seed}^{tree}`, {
-					cwd: wt,
-					env: fixtureGitEnv(),
-				}).toString() + `100644 blob ${blob}\tother.ts\n`,
+			input: `${execSync(`git ls-tree ${seed}^{tree}`, {
+				cwd: wt,
+				env: fixtureGitEnv(),
+			}).toString()}100644 blob ${blob}\tother.ts\n`,
 		})
 			.toString()
 			.trim();
@@ -36760,6 +36759,7 @@ describe("per-runner drain gates (OTTR-454)", () => {
 		expect(loop.runnerTurns()).toEqual({
 			local: 1,
 			workers: { "worker-a": 2 },
+			workersByUrl: { "http://worker-a:8787": 2 },
 			preparing: 0,
 		});
 	});
@@ -37562,6 +37562,7 @@ setTimeout(() => process.exit(9), 60000).unref();`,
 		expect(loop.runnerTurns()).toEqual({
 			local: 0,
 			workers: { "worker-a": 1 },
+			workersByUrl: { "http://worker-a:8787": 1 },
 			preparing: 0,
 		});
 		expect(record.runs).toHaveLength(0);

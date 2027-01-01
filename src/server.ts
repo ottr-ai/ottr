@@ -1103,7 +1103,13 @@ const loop = createTurnLoop(projects, {
 	// memory token bound to its own project's bank (docs/specs/hindsight-bank-binding.md).
 	startRun: (o) =>
 		startRunWithBroker(
-			{ ...o, memoryTokens: vmTokens },
+			{
+				...o,
+				memoryTokens: vmTokens,
+				// OTTR-1677 rule A: the app's choice picks by running turns keyed by the
+				// full url; runWorker hands it the failed url on a retry.
+				pickWorkerUrl: (target, skipUrl) => app.pickWorkerUrl(target, skipUrl),
+			},
 			startRun,
 			llmGatewayReady,
 			isolatedMergeHost,

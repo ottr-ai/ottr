@@ -2260,6 +2260,8 @@ export interface TurnLoop {
 	runnerTurns(): {
 		local: number;
 		workers: Record<string, number>;
+		/** The same runs bucketed by worker url origin (send-back 2). */
+		workersByUrl: Record<string, number>;
 		preparing: number;
 	};
 	/** OTTR-1143: the live slot count the claim gate caps (the running ∪ preparing keys). */
@@ -4607,7 +4609,6 @@ export function createTurnLoop(
 	}
 
 	async function scheduleDispatch(): Promise<void> {
-		void sweepLostTurns(); // before the cap check: a vanished run must free its slot this tick
 		// Refresh every project first: a full cap must not skip the later projects' dirty and
 		// release flags (they gate the board and the merge queue). Coalesced (OTTR-866): a
 		// tick landing mid-cycle queues one follow-up instead of stacking a second fan-out.
@@ -4626,6 +4627,7 @@ export function createTurnLoop(
 		const active = slotsUsed;
 		// OTTR-708: the pickers resolve foreign dependsOn ids across the board's projects.
 		const depProjects = await turnDepProjects();
+		void sweepLostTurns(); // before the cap check: a vanished run must free its slot this tick
 		for (const e of projects.values()) {
 			if (await dispatchProject(e, drained, cap, active, depProjects)) return;
 		}
@@ -18825,15 +18827,20 @@ Do not push: the server pushes with its stored credentials.`;
 	function runnerTurns(): {
 		local: number;
 		workers: Record<string, number>;
+		/** OTTR-1677 send-back 2: the same runs bucketed by worker url origin, so
+		 * the dispatch choice can tell two endpoints of one host apart. */
+		workersByUrl: Record<string, number>;
 		preparing: number;
 	} {
 		const workers: Record<string, number> = {};
+		const workersByUrl: Record<string, number> = {};
 		let local = 0;
 		for (const entry of [...running.values(), ...detached.values()]) {
 			if (entry.url === undefined) local++;
 			else {
-				const host = new URL(entry.url).hostname;
-				workers[host] = (workers[host] ?? 0) + 1;
+				const parsed = new URL(entry.url);
+				workers[parsed.hostname] = (workers[parsed.hostname] ?? 0) + 1;
+				workersByUrl[parsed.origin] = (workersByUrl[parsed.origin] ?? 0) + 1;
 			}
 		}
 		const claims = [...preparing].filter(
@@ -18842,7 +18849,7 @@ Do not push: the server pushes with its stored credentials.`;
 				!running.has(`${key}:check`) &&
 				!running.has(`${key}:workcheck`),
 		).length;
-		return { local, workers, preparing: claims };
+		return { local, workers, workersByUrl, preparing: claims };
 	}
 
 	return {

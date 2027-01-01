@@ -33,6 +33,7 @@ import {
 	type TurnIdentity,
 } from "./turnUid.ts";
 import {
+	chooseWorkerUrl,
 	detachedRuns,
 	feedCappedLines,
 	flushCappedLines,
@@ -2542,6 +2543,49 @@ process.exit(0);`,
 	}, 30_000);
 });
 
+describe("chooseWorkerUrl", () => {
+	// docs/specs/scheduler-release-first.md, OTTR-1677 rule A: turns decide, keyed
+	// by the full url; ties rotate round-robin; a failed url sits out on the retry.
+	const a = "http://worker-a:8080";
+	const b = "http://worker-b:8080";
+
+	test("fewest running turns wins", () => {
+		expect(
+			chooseWorkerUrl({
+				urls: [a, b],
+				turnsOn: (u) => (u === a ? 3 : 0),
+				tieSeed: 0,
+			}),
+		).toBe(b);
+	});
+
+	test("equal counts rotate by tieSeed", () => {
+		const o = { urls: [a, b], turnsOn: () => 2 };
+		expect(chooseWorkerUrl({ ...o, tieSeed: 0 })).toBe(a);
+		expect(chooseWorkerUrl({ ...o, tieSeed: 1 })).toBe(b);
+		expect(chooseWorkerUrl({ ...o, tieSeed: 2 })).toBe(a);
+	});
+
+	test("the failed url sits out while another exists, whatever the turns", () => {
+		// worker-a holds five turns; worker-b sits idle but its /run just failed:
+		// the retry takes worker-a.
+		expect(
+			chooseWorkerUrl({
+				urls: [a, b],
+				turnsOn: (u) => (u === a ? 5 : 0),
+				skipUrl: b,
+				tieSeed: 0,
+			}),
+		).toBe(a);
+	});
+
+	test("with one worker nothing changes, not even a skip", () => {
+		expect(
+			chooseWorkerUrl({ urls: [a], turnsOn: () => 7, skipUrl: a, tieSeed: 3 }),
+		).toBe(a);
+	});
+});
+
 describe("runWorker", () => {
 	test("service quota credential never enters direct worker dispatch and caller environments stay unchanged", async () => {
 		let received = "";
@@ -2612,6 +2656,56 @@ describe("runWorker", () => {
 			{ examples: [[{}, {}, "request"]] },
 		);
 	}, 30_000);
+	test("a real failed /run retries on the other url (OTTR-1677 rule A)", async () => {
+		// worker-a's /run answers 500 (WorkerConnectError); worker-b answers the
+		// streaming payload. The run starts on worker-b, and worker-b alone saw
+		// the request.
+		const seen: string[] = [];
+		const payload = `${[
+			{ type: "session", id: "failover-session" },
+			{ [WORKER_DONE]: { exitCode: 0, stderrTail: "" } },
+		]
+			.map((event) => JSON.stringify(event))
+			.join("\n")}\n`;
+		const bad = Bun.serve({
+			port: 0,
+			fetch: () => {
+				seen.push("bad");
+				return new Response("boom", { status: 500 });
+			},
+		});
+		const good = Bun.serve({
+			port: 0,
+			fetch: () => {
+				seen.push("good");
+				return new Response(payload);
+			},
+		});
+		servers.push(bad, good);
+		const sink = createRunSink({
+			logPath: join(dir, "failover.log"),
+			dataRoot: dir,
+		});
+		const handle = runWorker(
+			{ id: "failover", argv: [], cwd: dir, stdin: "", env: {} },
+			{ urls: [bad.url.origin, good.url.origin] },
+			sink,
+			{
+				pickWorkerUrl: (t, skip) =>
+					chooseWorkerUrl({
+						urls: t.urls,
+						turnsOn: () => 0,
+						skipUrl: skip,
+						tieSeed: 0,
+					}),
+			},
+		);
+		const result = await handle.done;
+		expect(result.exitCode).toBe(0);
+		expect(result.sessionId).toBe("failover-session");
+		expect(handle.accepted).resolves.toBe(true);
+		expect(seen).toEqual(["bad", "good"]);
+	});
 
 	test.each(["sentinel", "lost", "killed"] as const)(
 		"%s completion waits for ordered session and finding persistence",

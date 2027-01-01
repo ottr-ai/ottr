@@ -73,6 +73,7 @@ import {
 	queueOrder,
 	REVIEW_HOLD_MAX_MS,
 	type ReviewHoldDetail,
+	releaseHeldIds,
 	releaseHeldMerges,
 	repeatedBugClasses,
 	resolveDep,
@@ -2029,6 +2030,171 @@ describe("pickRunnable", () => {
 		expect(pickRunnable([done, reply], { ...opts, hasRules: false })).toEqual([
 			reply,
 		]);
+	});
+});
+
+describe("release-first order (OTTR-1677, docs/specs/scheduler-release-first.md)", () => {
+	const now = 1_000_000_000;
+	const fresh = now - 60_000;
+
+	test("a release card and its open finding beat older plain cards", () => {
+		const old1 = task({ queuedAt: fresh - 200 });
+		const old2 = task({ queuedAt: fresh - 100 });
+		const release = task({
+			releaseVersion: "v2.0.0",
+			stage: "in_progress",
+			queuedAt: fresh,
+		});
+		const finding = task({
+			followUpOf: release.id,
+			createdAt: fresh + 10,
+			queuedAt: fresh + 10,
+		});
+		expect(releaseHeldIds([old1, old2, release, finding])).toEqual(
+			new Set([release.id, finding.id]),
+		);
+		expect(
+			pickRunnable([old1, old2, release, finding], {
+				...opts,
+				maxParallel: 2,
+				now,
+			}),
+		).toEqual([release, finding]);
+	});
+
+	test("a live release's dependency card (a finding's dependsOn) is release-held too", () => {
+		const dep = task({ queuedAt: fresh - 300 });
+		const plain = task({ queuedAt: fresh - 200 });
+		const release = task({
+			releaseVersion: "v2.0.0",
+			stage: "in_progress",
+			queuedAt: fresh,
+		});
+		const finding = task({
+			followUpOf: release.id,
+			createdAt: fresh + 10,
+			queuedAt: fresh + 10,
+			dependsOn: [dep.id],
+		});
+		expect(releaseHeldIds([dep, plain, release, finding])).toEqual(
+			new Set([release.id, finding.id, dep.id]),
+		);
+		// The finding waits for its dependency (depHold); the dependency runs as
+		// release-held work ahead of the plain card, however much older plain is.
+		expect(
+			pickRunnable([dep, plain, release, finding], {
+				...opts,
+				maxParallel: 4,
+				now,
+			}),
+		).toEqual([dep, release, plain]);
+	});
+
+	test("without an open release the queue keeps queueOrder (OTTR-1677 rule B)", () => {
+		const older = task({ queuedAt: fresh });
+		const newer = task({ queuedAt: fresh + 10 });
+		expect(
+			pickRunnable([newer, older], { ...opts, maxParallel: 1, now }),
+		).toEqual([older]);
+	});
+
+	test("a dependency read that throws for a later card blocks nobody", () => {
+		// The picker walks the queue list lazily and stops at the free slots: a
+		// later card whose foreign dependency read throws (an unavailable store)
+		// never blocks an earlier eligible card (docs/specs/
+		// scheduler-release-first.md, OTTR-1677 send-back).
+		const plain = task({ queuedAt: fresh });
+		const boom = task({ queuedAt: fresh + 10, dependsOn: ["boom"] });
+		const picked = pickRunnable([plain, boom], {
+			...opts,
+			maxParallel: 1,
+			now,
+			crossDeps: (did: string) => {
+				if (did === "boom") throw new Error("the foreign store is unavailable");
+				return null;
+			},
+		});
+		expect(picked).toEqual([plain]);
+	});
+
+	test("a merge dependency read that throws for a later merge blocks nobody", () => {
+		const mergeA = task({ stage: "merging", queuedAt: fresh });
+		const mergeB = task({
+			stage: "merging",
+			queuedAt: fresh + 10,
+			dependsOn: ["boom"],
+		});
+		const picked = pickRunnable([mergeA, mergeB], {
+			...opts,
+			maxParallel: 1,
+			now,
+			crossDeps: (did: string) => {
+				if (did === "boom") throw new Error("the foreign store is unavailable");
+				return null;
+			},
+		});
+		expect(picked).toEqual([mergeA]);
+	});
+
+	test("the merge slot: a queued release card beats an older qualified plain merge", () => {
+		// The lead finding is qualified (its own release exempts it) but not
+		// release-held (a lead never counts as an open finding), so the release
+		// preference is the only reason the release card wins.
+		const release = task({
+			releaseVersion: "v2.0.0",
+			stage: "merging",
+			queuedAt: 700,
+		});
+		const lead = task({
+			followUpOf: release.id,
+			createdAt: 300,
+			stage: "merging",
+			queuedAt: 600,
+			prompt: "Needs validation: rate limiter bug",
+		});
+		expect(mergeHold([release, lead], lead)).toBeNull();
+		expect(releaseHeldIds([release, lead])).toEqual(new Set([release.id]));
+		expect(pickRunnable([release, lead], opts)).toEqual([release]);
+		// Without a release, the oldest qualified merge wins as today.
+		const m1 = task({ stage: "merging", queuedAt: 100 });
+		const m2 = task({ stage: "merging", queuedAt: 200 });
+		expect(pickRunnable([m1, m2], { ...opts, maxParallel: 8 })).toEqual([m1]);
+	});
+
+	test("a cancelled or done release makes nothing release-held", () => {
+		const done = task({
+			releaseVersion: "v0.9.0",
+			stage: "done",
+			state: "idle",
+			createdAt: 100,
+			doneAt: 500,
+		});
+		const doneFinding = task({
+			followUpOf: done.id,
+			createdAt: 300,
+			queuedAt: 300,
+		});
+		const cancelled = task({
+			releaseVersion: "v1.1.0",
+			stage: "in_progress",
+			createdAt: 200,
+			cancelledAt: 250,
+		});
+		const plain = task({ queuedAt: 400 });
+		expect(releaseHeldIds([done, doneFinding, cancelled, plain])).toEqual(
+			new Set(),
+		);
+		// The Review button's card (no releaseVersion) is not release-held either.
+		const review = task({
+			kind: "review",
+			stage: "in_progress",
+			state: "running",
+		});
+		expect(releaseHeldIds([review]).size).toBe(0);
+		// Their queued cards run in plain queue order.
+		expect(
+			pickRunnable([doneFinding, plain], { ...opts, maxParallel: 3, now }),
+		).toEqual([doneFinding, plain]);
 	});
 });
 

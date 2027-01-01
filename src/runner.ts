@@ -2147,6 +2147,13 @@ interface StartOptions {
 	launcher?: RunLauncher;
 	/** Set: run the turn in a worker container, falling back to a local spawn on connect failure. */
 	worker?: WorkerTarget | null;
+	/** OTTR-1677 rule A: the worker dispatch choice, by running turns keyed by the
+	 * full url; `skipUrl` (a url whose /run just failed) sits out. undefined keeps
+	 * the round-robin. A microVM run ignores it. */
+	pickWorkerUrl?: (
+		target: WorkerTarget,
+		skipUrl?: string,
+	) => string | undefined;
 	/** Merge agents stay local but drop to the project uid on a root Linux board. */
 	localMerge?: LocalMergeIdentity;
 	/** Top-level names of the project dir a main-checkout run opens to the turn
@@ -3030,6 +3037,9 @@ function startWorkerRun(s: RunStart, worker: WorkerTarget): RunHandle {
 		},
 		worker,
 		sink,
+		// OTTR-1677 rule A: the choice picks by running turns, and the retry after
+		// a failed /run leaves that url out.
+		{ pickWorkerUrl: s.o.pickWorkerUrl },
 	);
 	const dispatch = (): string =>
 		`worker ${workerHandle.url}, argv ${args.length}, cwd ${basename(o.cwd)}, ${Math.round((Date.now() - startedAt) / 1000)}s`;

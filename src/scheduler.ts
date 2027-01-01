@@ -932,6 +932,31 @@ export function cycleResolversOf<
 	};
 }
 
+/** The ids the release-first order prefers (docs/specs/scheduler-release-first.md,
+ * OTTR-1677): every live release card — isReview with a releaseVersion, not cancelled,
+ * not done — plus every open finding that holds one, over the same reviewFindings
+ * closure the findings hold walks (follow-ups, their children, and every card a finding
+ * depends on, so a finding's prerequisite starts with it). A cancelled or done release,
+ * and the Review button's card (no releaseVersion), holds nothing. Pure. */
+export function releaseHeldIds<T extends ReviewTask>(
+	tasks: readonly T[],
+): Set<string> {
+	const ids = new Set<string>();
+	for (const t of tasks) {
+		if (
+			!isReview(t) ||
+			t.releaseVersion === null ||
+			t.cancelledAt !== null ||
+			t.stage === "done"
+		)
+			continue;
+		ids.add(t.id);
+		for (const f of reviewOpenFindings(reviewFindings(tasks, t), t))
+			ids.add(f.id);
+	}
+	return ids;
+}
+
 /** Options of the per-project pickers (pickRunnable, pickLowPriority). */
 export interface PickOptions {
 	/** Null = no cap: as many runs as queued cards need. */
@@ -1043,7 +1068,9 @@ function pickWorkSlots(
 }
 
 /** Pick the tasks that may start an omp run right now. Pure; `tasks` is one project's tasks.
- * A trending scout card never takes a normal slot: pickLowPriority offers it afterwards. */
+ * A trending scout card never takes a normal slot: pickLowPriority offers it afterwards.
+ * A live release's card and its open findings sit at the front of the queue list
+ * (docs/specs/scheduler-release-first.md, OTTR-1677); every picker walks the list as before. */
 export function pickRunnable(
 	tasks: ListedTask[],
 	o: PickOptions,
@@ -1056,11 +1083,20 @@ export function pickRunnable(
 	if (free <= 0) return [];
 
 	const now = o.now ?? Date.now();
-	const queued = queueOrder(tasks).filter(
+	const ready = queueOrder(tasks).filter(
 		(t) =>
 			(o.only === undefined || t.id === o.only) &&
 			(t.holdUntil === null || t.holdUntil <= now),
 	);
+	// OTTR-1677 rule B (docs/specs/scheduler-release-first.md): a live release's
+	// card and its open findings go to the front of the queue list; the pickers
+	// then walk this one list lazily as before. Within the release's own cards,
+	// queueOrder decides.
+	const held = releaseHeldIds(live);
+	const queued = [
+		...ready.filter((t) => held.has(t.id)),
+		...ready.filter((t) => !held.has(t.id)),
+	];
 
 	const picked: ListedTask[] = [];
 

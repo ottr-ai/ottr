@@ -1932,6 +1932,33 @@ function vmOutcome(v: VmOutcome): VmOutcome {
 		: rest;
 }
 
+/** The worker dispatch choice (docs/specs/scheduler-release-first.md, OTTR-1677 rule A):
+ * the url with the fewest running turns; equal counts go round-robin, seeded by
+ * `tieSeed` (the caller advances it per dispatch). Counts key by the full url, so two
+ * endpoints of one host count separately. `skipUrl` (a url whose /run just failed)
+ * sits out while another url exists. Pure. */
+export function chooseWorkerUrl(o: {
+	urls: readonly string[];
+	turnsOn: (url: string) => number;
+	skipUrl?: string;
+	tieSeed: number;
+}): string | undefined {
+	const rest = o.urls.filter((u) => u !== o.skipUrl);
+	const pool = rest.length > 0 ? rest : o.urls;
+	let best: string[] = [];
+	let bestTurns = Infinity;
+	for (const url of pool) {
+		const turns = o.turnsOn(url);
+		if (turns < bestTurns) {
+			bestTurns = turns;
+			best = [url];
+		} else if (turns === bestTurns) {
+			best.push(url);
+		}
+	}
+	return best[o.tieSeed % best.length];
+}
+
 /** Round-robin over the target's urls; shared by runWorker and the dispatch log line. */
 let rr = 0;
 function nextUrl(target: WorkerTarget): string {
@@ -2098,6 +2125,16 @@ export function runWorker(
 	req: WorkerRequest | Promise<WorkerRequest>,
 	target: WorkerTarget,
 	sink: RunSink,
+	opts?: {
+		/** Pin one url (probe and VM paths). No choice, no retry. */
+		url?: string;
+		/** OTTR-1677 rule A: the dispatch choice. `skipUrl` is the url whose /run
+		 * just failed; it sits out while another url exists. */
+		pickWorkerUrl?: (
+			target: WorkerTarget,
+			skipUrl?: string,
+		) => string | undefined;
+	},
 ): {
 	url: string;
 	pid: null;
@@ -2107,7 +2144,11 @@ export function runWorker(
 	accepted: Promise<boolean>;
 	kill(): void;
 } {
-	const url = nextUrl(target);
+	// The caller pins the url (probe and VM paths); otherwise the choice picks by
+	// running turns, and a retry after a failed /run leaves that url out.
+	const pick = (skipUrl?: string): string =>
+		opts?.url ?? opts?.pickWorkerUrl?.(target, skipUrl) ?? nextUrl(target);
+	const url = pick();
 	sink.logMark(`worker: dispatching to ${url}\n`);
 	const controller = new AbortController();
 	let settled = false;
@@ -2132,23 +2173,50 @@ export function runWorker(
 	};
 
 	(async () => {
-		let res: Response;
-		try {
-			const request = await req;
-			if (controller.signal.aborted) return;
-			res = await dispatchRun(url, request, target, controller);
-		} catch (err) {
-			if (controller.signal.aborted) return; // kill() already settled
-			fail(
-				err instanceof WorkerConnectError || err instanceof WorkerBusyError
-					? err
-					: new WorkerConnectError(String(err)),
+		let attemptUrl = url;
+		for (let attempt = 0; ; attempt++) {
+			let res: Response;
+			try {
+				const request = await req;
+				if (controller.signal.aborted) return;
+				res = await dispatchRun(attemptUrl, request, target, controller);
+			} catch (err) {
+				if (controller.signal.aborted) return; // kill() already settled
+				// OTTR-1677 rule A: a retry after a failed /run takes the other url —
+				// the failed one sits out in the choice. One retry; a busy answer and a
+				// pinned url settle as before.
+				const retryUrl =
+					attempt === 0 &&
+					err instanceof WorkerConnectError &&
+					opts?.url === undefined
+						? pick(attemptUrl)
+						: undefined;
+				if (retryUrl !== undefined && retryUrl !== attemptUrl) {
+					sink.logMark(
+						`worker: ${attemptUrl} failed (${String(err).slice(0, 200)}); retrying on ${retryUrl}\n`,
+					);
+					attemptUrl = retryUrl;
+					continue;
+				}
+				fail(
+					err instanceof WorkerConnectError || err instanceof WorkerBusyError
+						? err
+						: new WorkerConnectError(String(err)),
+				);
+				return;
+			}
+			resolveAccepted(true);
+
+			await consumeRun(
+				attemptUrl,
+				res,
+				controller,
+				sink,
+				finish,
+				() => settled,
 			);
 			return;
 		}
-		resolveAccepted(true);
-
-		await consumeRun(url, res, controller, sink, finish, () => settled);
 	})().catch(fail);
 
 	return {

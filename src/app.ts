@@ -601,7 +601,7 @@ import {
 	sendAll,
 	updateSubs,
 } from "./webpush.ts";
-import type { WorkerTarget } from "./workers.ts";
+import { chooseWorkerUrl, type WorkerTarget } from "./workers.ts";
 import {
 	archReviewDelta,
 	branchMergedOrGone,
@@ -961,10 +961,14 @@ interface AppDeps {
 	killTree?: (pid: number) => void;
 	/** OTTR-454: every runner (worker hostnames from OTTR_WORKER_URLS, then local); absent = only local. */
 	runners?: { id: string; url: string | null }[];
-	/** OTTR-454: live runs per runner plus the preparing count, from the turn loop; absent counts zero. */
+	/** OTTR-454: live runs per runner plus the preparing count, from the turn loop; absent counts zero.
+	 *  OTTR-1677 send-back 2: the loop also buckets the same runs by worker url origin
+	 *  (workersByUrl), so the dispatch choice can tell two endpoints of one host apart;
+	 *  absent = no endpoint known. */
 	runnerTurns?: () => {
 		local: number;
 		workers: Record<string, number>;
+		workersByUrl?: Record<string, number>;
 		preparing: number;
 	};
 	/** OTTR-1143: the turn loop's live slot count — the running ∪ preparing keys the claim
@@ -20212,6 +20216,9 @@ export async function createApp(deps: AppDeps) {
 		return best ?? pathname;
 	}
 
+	// OTTR-1677 rule A: the seed rotates the equal-count round-robin of the
+	// worker dispatch choice.
+	let workerDispatchTick = 0;
 	return {
 		close,
 		serveOptions: {
@@ -20389,6 +20396,23 @@ export async function createApp(deps: AppDeps) {
 		},
 		socketCount: () => sockets,
 		sampleStats,
+		// OTTR-1677 rule A: the choice picks by running turns, counted by the full
+		// url in a Map — a Map lookup cannot read an inherited key (a hostname like
+		// "constructor" found the Object constructor on the plain counts record).
+		pickWorkerUrl: (
+			target: WorkerTarget,
+			skipUrl?: string,
+		): string | undefined => {
+			const counts = new Map(
+				Object.entries(deps.runnerTurns?.().workersByUrl ?? {}),
+			);
+			return chooseWorkerUrl({
+				urls: target.urls,
+				turnsOn: (url) => counts.get(url) ?? 0,
+				skipUrl,
+				tieSeed: workerDispatchTick++,
+			});
+		},
 		checkServiceQuotas,
 		alateProvisionTick: () =>
 			backgroundTick("alate provision", alateProvisionTick),
