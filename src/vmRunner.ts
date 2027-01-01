@@ -644,7 +644,10 @@ function shortRefusedName(name: string): string {
  * ends the extraction.
  * The parent dir is opened one component at a time from root's parent (the volume mount)
  * and held open (src/confine.ts), and files land through a temp file and rename inside
- * it, which replaces a link at the target instead of writing through it.
+ * it, which replaces a link at the target instead of writing through it. The extract
+ * turns the event loop after every 10th member: the walk still costs up to 4.75 ms
+ * for each member at the deepest allowed name, but other VMs, HTTP handlers and
+ * timeouts run in between.
  */
 export async function extractCopyOut(
 	stream: ReadableStream<Uint8Array>,
@@ -699,6 +702,8 @@ export async function extractCopyOut(
 			throw new Error(
 				`copy-out member budget exceeded (${budgets.maxMembers} members)`,
 			);
+		// A bodyless member never leaves the microtask queue, so 50 000 of them once held the runner's thread for ~240 s (OTTR-1583).
+		if (members % 10 === 0) await new Promise((r) => setImmediate(r));
 		if (m.type !== "0") return;
 		if (m.size > budgets.maxFileBytes) {
 			refuse(m.name);

@@ -2335,6 +2335,47 @@ describe("tar", () => {
 		},
 	);
 
+	// OTTR-1583: a bodyless member never leaves the microtask queue, so the extract
+	// has to hand the event loop a turn itself; 50 000 members once held the
+	// runner's thread for ~240 s. The counter chain below rises only while the
+	// loop turns: without the yield it stays below 2, with it past 10.
+	test.skipIf(!linux)(
+		"copy-out gives the event loop a turn between members",
+		async () => {
+			const dataRoot = mkdtempSync(join(root, "co-yield-"));
+			const proj = join(dataRoot, "proj");
+			mkdirSync(proj);
+			let turns = 0;
+			let stop = false;
+			const tick = (): void => {
+				turns++;
+				if (!stop) setImmediate(tick);
+			};
+			setImmediate(tick);
+			try {
+				const out = await extractCopyOut(
+					bodyOf(
+						rawTar(
+							Array.from({ length: 200 }, (_, i) => ({
+								name: `${proj.slice(1)}/y${i}.txt`,
+								content: "",
+							})),
+						),
+					),
+					proj,
+					proj,
+					new Set(),
+				);
+				expect(out.refused).toEqual([]);
+				expect(out.written).toHaveLength(200);
+			} finally {
+				stop = true;
+			}
+			// 200 members turn the loop at every 10th member: about 20 turns.
+			expect(turns).toBeGreaterThanOrEqual(10);
+		},
+	);
+
 	test("a corrupt header is an error, not a silent partial extract", async () => {
 		const bytes = rawTar([{ name: "data/p/a.txt", content: "a" }]);
 		bytes[0] = bytes[0]! ^ 0xff;
