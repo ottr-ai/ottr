@@ -1856,8 +1856,11 @@ const CLONE_FILES_MAX_BYTES = 4_000_000;
  * would strand new text on the settled card — so the board does not accept it; the 409
  * tells the user to send the message again in a moment. After the final write the
  * window reopens: a queued card takes steering again, and a card that runs its
- * second-model check accepts a steer that the send-back queues under its text. */
-export const steerClosed = new Set<string>();
+ * second-model check accepts a steer that the send-back queues under its text. The
+ * value is the settling run's own mx: the late cleanup of an abandoned run (its done
+ * resolves after the sweep took the card) or of a lost check deletes only its own
+ * entry, so it never opens a newer turn's closed window. */
+export const steerClosed = new Map<string, TurnRunShared>();
 
 /** The park reason of a stopped turn (the board's Esc). */
 const TURN_STOPPED_REASON =
@@ -6199,8 +6202,10 @@ export function createTurnLoop(
 		if (mx.entry && running.get(key) === mx.entry) running.delete(key);
 		// A stop that raced a natural finish leaves no mark behind.
 		stopping.delete(key);
-		// OTTR-1622 belt: every path out of a turn reopens the steer window.
-		steerClosed.delete(key);
+		// OTTR-1622 belt: every path out of a turn reopens the steer window — only this
+		// run's own entry: an abandoned run's late cleanup or a lost check's must not
+		// open a newer turn's closed window (findings 17/18).
+		if (steerClosed.get(key) === mx) steerClosed.delete(key);
 		if (!mx.entry?.abandoned && !mx.checkTakenOver) {
 			preparing.delete(key);
 			creditStopped.delete(key);
@@ -9668,8 +9673,9 @@ export function createTurnLoop(
 		});
 		// The steer window closes with the final write: from here a queued card takes
 		// steering again, and a card that runs its second-model check accepts a steer
-		// the send-back queues under its text (OTTR-1622 case 1).
-		steerClosed.delete(st.key);
+		// the send-back queues under its text (OTTR-1622 case 1). Only this run's own
+		// entry: a taken-over card's newer turn holds the key now.
+		if (steerClosed.get(st.key) === st.mx) steerClosed.delete(st.key);
 		await st.store.captureTurnData(st.dispatch.turn.id);
 		if (cancelled) return true;
 		st.plannedNext = planned;
@@ -13064,8 +13070,9 @@ Do not push: the server pushes with its stored credentials.`;
 	): Promise<Next> {
 		// The window opens before this read and closes with the final card write
 		// (releaseRunClaim holds the belt): inside it applySteer refuses, so this read
-		// and that write see one consistent queue.
-		steerClosed.add(st.key);
+		// and that write see one consistent queue. The entry carries this run's mx as
+		// its owner, so a slower run's late cleanup cannot delete it.
+		steerClosed.set(st.key, st.mx);
 		const steered =
 			((await st.store.getTask(st.id))?.pendingPrompt ?? null) !== null;
 		st.steered = steered;

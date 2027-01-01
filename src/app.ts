@@ -14529,10 +14529,7 @@ export async function createApp(deps: AppDeps) {
 			// lands first and settleSteered delivers the steer, or the settle was first
 			// and this refuses.
 			if (steerClosed.has(`${e.name}/${task.id}`)) {
-				refused = json(
-					{ error: "the turn is ending; send your message again in a moment" },
-					409,
-				);
+				refused = steerEnding();
 				return;
 			}
 			await e.store.updateTask(task.id, {
@@ -14554,6 +14551,13 @@ export async function createApp(deps: AppDeps) {
 		if (refused !== null) return refused;
 		await deps.schedule();
 		return null;
+	}
+	/** The 409 both steer checks answer while the card's turn is settling (OTTR-1622). */
+	function steerEnding(): Response {
+		return json(
+			{ error: "the turn is ending; send your message again in a moment" },
+			409,
+		);
 	}
 	/** The steer text; a Response is the 400 for a non-string. */
 	function steerText(v: unknown): string | Response {
@@ -14598,6 +14602,9 @@ export async function createApp(deps: AppDeps) {
 		if (gated !== null) return gated;
 		const payload = await steerPayload(e, r.body);
 		if (payload instanceof Response) return payload;
+		// Finding 19: the same refusal before the image save — while the turn is
+		// settling the route accepts nothing, not even the pictures.
+		if (steerClosed.has(`${e.name}/${task.id}`)) return steerEnding();
 		const names = await steerImages(e, task.id, payload.images);
 		if (names instanceof Response) return names;
 		const steerRefusal = await applySteer(e, task, payload.prompt, names);

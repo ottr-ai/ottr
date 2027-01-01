@@ -170,6 +170,7 @@ import {
 	parseTopicReport,
 	RULES_SIZE_WARNING,
 	replyPatch,
+	steerClosed,
 	tmpEnrichNeedsReason,
 	turnModel,
 	UI_SHOT_WARNING,
@@ -3250,6 +3251,9 @@ async function setImage(
 	writeFileSync(join(await store.imagesDir(id), name), body);
 }
 
+// The 8-byte PNG signature as base64: the smallest body decodeImages accepts as a PNG.
+const PNG_STEER_IMAGE = "iVBORw0KGgo=";
+
 /** A real app over the given projects, so the steer-route tests drive applySteer against
  * the loop's own store. close() stops the server, closes the app and the global store,
  * and removes the temp dir. */
@@ -5306,6 +5310,81 @@ describe("turn sessions, steering and images", () => {
 		} finally {
 			await close();
 		}
+	});
+
+	// OTTR-1622 findings 17/18: a steerClosed entry carries its owner run. An abandoned
+	// run's late cleanup — its done resolves after the sweep took the card — must not
+	// open a newer turn's closed window.
+	test("an abandoned run's late cleanup leaves a newer turn's steer window closed", async () => {
+		const store = await freshStore();
+		const record = baseRecord();
+		const started1 = Promise.withResolvers<void>();
+		const done1 = Promise.withResolvers<RunResult>();
+		const commitsGate = Promise.withResolvers<number>();
+		const loop = holdFollowUps(
+			new Map([[store.name, fakeProject(store)]]),
+			fakeOps(record, {
+				holdFollowUps: true, // keep the finally's schedule() from restarting the card
+				scheduledCap: 0, // keep the sweep's dispatch from starting turn 2
+				commitsAhead: async () => 0,
+				// Run 1's fake pid is dead, so the sweep abandons its entry; run 2's is alive.
+				pidAlive: (pid: number) => pid !== 4242,
+				// Turn 2's settle suspends here with the window open.
+				targetCommits: async () => commitsGate.promise,
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.(`sess-${record.runs.length}`);
+					if (record.runs.length === 1) {
+						started1.resolve();
+						return { pid: 4242, done: done1.promise, kill: async () => {} };
+					}
+					return {
+						pid: 4243,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "answered",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		const task = await store.createTask("work please");
+		const key = `${store.name}/${task.id}`;
+		const run1 = loop.runTurn(store.name, task.id);
+		await started1.promise;
+		// The sweep proves run 1's pid dead: it abandons the entry, settles the row, and
+		// requeues the card.
+		await loop.schedule();
+		await eventually(
+			async () =>
+				((await store.listTurns(task.id))[0]?.endedAt ?? null) !== null,
+		);
+
+		// Turn 2 runs and suspends inside its settle's final write: its window is open.
+		const run2 = loop.runTurn(store.name, task.id);
+		await eventually(() => steerClosed.has(key));
+		expect(steerClosed.get(key)).toBeDefined();
+
+		// Run 1's hung pipes finally close, after turn 2 closed the window: its cleanup
+		// must not open turn 2's window — the entry belongs to run 2's mx.
+		done1.resolve(
+			runResult({
+				outcome: { status: "answered", summary: "did it" } satisfies Outcome,
+			}),
+		);
+		await run1;
+		expect(steerClosed.has(key)).toBe(true);
+
+		// Turn 2 finishes: the window closes with its own final write.
+		commitsGate.resolve(3);
+		await run2;
+		expect(steerClosed.has(key)).toBe(false);
+		expect((await store.getTask(task.id))!.stage).toBe("done");
 	});
 
 	test("the turn dispatch clears a feedback park's flag", async () => {
@@ -26886,16 +26965,17 @@ describe("work card check", () => {
 					workCheck: () => true,
 					startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
 						const res = await inner(o);
-						// The card is still running while the check judges: the steer
-						// route queues the user's text and image mid-check. Once:
-						// the sent-back turn's own check must not re-steer.
+						// The card is still running while the check judges: the steer goes
+						// through the real /steer route (finding 20), which queues the
+						// user's text and image mid-check. Once: the sent-back turn's own
+						// check must not re-steer.
 						if (o.prompt.startsWith("You are the second model") && !steered) {
 							steered = true;
-							await store.updateTask(id, {
-								pendingPrompt: "also keep the screenshot current",
-								pendingImages: ["shot.png"],
-								pendingBy: "user",
+							const queued = await steer(store.name, id, {
+								text: "also keep the screenshot current",
+								images: [PNG_STEER_IMAGE],
 							});
+							expect(queued.status).toBe(200);
 						}
 						return res;
 					},
@@ -26903,44 +26983,52 @@ describe("work card check", () => {
 			);
 			const task = await store.createTask("work please");
 			id = task.id;
-			await setImage(store, task.id, "shot.png", "abc");
-			await loop.runTurn(store.name, task.id);
-
-			// The send-back keeps the steer: it queues under the send-back text,
-			// user-authored.
-			const after = (await store.getTask(task.id))!;
-			expect(after.stage).toBe("in_progress");
-			expect(after.state).toBe("queued");
-			expect(after.pendingBy).toBe("user");
-			expect(after.pendingPrompt).toContain("tests were weakened");
-			expect(after.pendingPrompt).toContain("also keep the screenshot current");
-			expect(
-				after.pendingPrompt?.startsWith("Your ready report was checked"),
-			).toBe(true);
-			expect(after.pendingImages).toEqual(["shot.png"]);
-			expect(await logText(store, task.id)).toContain(
-				"- work check: sent back to the work agent (1 of 3)",
+			const { close, steer } = await steerFixture(
+				new Map([[store.name, fakeProject(store)]]),
 			);
+			try {
+				await loop.runTurn(store.name, task.id);
 
-			// The sent-back turn (runs[2]: work run, check run, sent-back turn) carries
-			// the steer text and the attached image; its settle runs the passing check.
-			await loop.runTurn(store.name, task.id);
-			expect(record.runs).toHaveLength(4);
-			expect(record.runs[2]!.prompt).toContain("tests were weakened");
-			expect(record.runs[2]!.prompt).toContain(
-				"also keep the screenshot current",
-			);
-			expect(
-				(record.runs[2]!.images?.[0] as string | undefined)?.endsWith(
-					"shot.png",
-				),
-			).toBe(true);
-			// The turn consumed the queue; the passing check queues the merge.
-			const settled = (await store.getTask(task.id))!;
-			expect(settled.pendingPrompt).toBe(null);
-			expect(settled.pendingImages).toEqual([]);
-			expect(settled.stage).toBe("merging");
-			expect(settled.state).toBe("queued");
+				// The send-back keeps the steer: it queues under the send-back text,
+				// user-authored; the route saved the picture as 1.png.
+				const after = (await store.getTask(task.id))!;
+				expect(after.stage).toBe("in_progress");
+				expect(after.state).toBe("queued");
+				expect(after.pendingBy).toBe("user");
+				expect(after.pendingPrompt).toContain("tests were weakened");
+				expect(after.pendingPrompt).toContain(
+					"also keep the screenshot current",
+				);
+				expect(
+					after.pendingPrompt?.startsWith("Your ready report was checked"),
+				).toBe(true);
+				expect(after.pendingImages).toEqual(["1.png"]);
+				expect(await logText(store, task.id)).toContain(
+					"- work check: sent back to the work agent (1 of 3)",
+				);
+
+				// The sent-back turn (runs[2]: work run, check run, sent-back turn) carries
+				// the steer text and the attached image; its settle runs the passing check.
+				await loop.runTurn(store.name, task.id);
+				expect(record.runs).toHaveLength(4);
+				expect(record.runs[2]!.prompt).toContain("tests were weakened");
+				expect(record.runs[2]!.prompt).toContain(
+					"also keep the screenshot current",
+				);
+				expect(
+					(record.runs[2]!.images?.[0] as string | undefined)?.endsWith(
+						"1.png",
+					),
+				).toBe(true);
+				// The turn consumed the queue; the passing check queues the merge.
+				const settled = (await store.getTask(task.id))!;
+				expect(settled.pendingPrompt).toBe(null);
+				expect(settled.pendingImages).toEqual([]);
+				expect(settled.stage).toBe("merging");
+				expect(settled.state).toBe("queued");
+			} finally {
+				await close();
+			}
 		});
 
 		// Finding 13: a picture-only steer queues "." — no user text of its own — so the
