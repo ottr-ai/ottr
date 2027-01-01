@@ -3090,7 +3090,9 @@ export function createTurnLoop(
 	 * for its detached runs and returns the one whose cwd matches the card's worktree, or null:
 	 * no ops wiring, no worktree, no match anywhere, or a runner that cannot be reached (a probe
 	 * failure is swallowed per runner). A runner lists an ended run for a day, so the running
-	 * one wins: behind a run of an earlier turn, a second agent would start (OTTR-1705). */
+	 * one wins: behind a run of an earlier turn, a second agent would start (OTTR-1705).
+	 * A run entry records no end time, and one card never holds two runs at once once this
+	 * repair is live, so the latest start decides between ended entries. */
 	async function matchDetached(
 		worktree: string | null,
 	): Promise<{ run: DetachedRun; url: string } | null> {

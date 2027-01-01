@@ -35177,8 +35177,20 @@ describe("detached re-bind after the restart", () => {
 		const omp = join(cwd, "omp.js");
 		writeFileSync(
 			omp,
-			`process.stdout.write('{"type":"tick"}\\n');
-setTimeout(() => process.exit(0), Number(process.argv[2]));`,
+			`const fs = require("node:fs");
+process.stdout.write('{"type":"tick"}\\n');
+const arg = process.argv[2];
+if (arg === "wait") {
+	const t = setInterval(() => {
+		if (fs.existsSync(process.argv[3])) {
+			clearInterval(t);
+			process.exit(0);
+		}
+	}, 20);
+	setTimeout(() => process.exit(0), 60000);
+} else {
+	setTimeout(() => process.exit(0), Number(arg));
+}`,
 		);
 		const worker = serveWorker({
 			port: 0,
@@ -35189,22 +35201,31 @@ setTimeout(() => process.exit(0), Number(process.argv[2]));`,
 		const target = { urls: [url], token: "tok" };
 		const listed = (id: string) =>
 			detachedRuns(url, "tok").then((runs) => runs.find((r) => r.id === id));
-		const until = async (cond: () => Promise<boolean> | boolean) => {
-			while (!(await cond())) await Bun.sleep(20);
-		};
+		// The bounded poll of src/workers.test.ts: a lost line fails the test at a
+		// deadline instead of hanging past the test timeout.
+		async function pollUntil(
+			cond: () => Promise<boolean> | boolean,
+			what: string,
+		): Promise<void> {
+			const deadline = Date.now() + 20_000;
+			for (;;) {
+				if (await cond()) return;
+				if (Date.now() > deadline) throw new Error(`${what}: never happened`);
+				await Bun.sleep(50);
+			}
+		}
 		/** Starts a run through the board's client and detaches it after its first line. */
-		const detachedRun = async (id: string, lifeMs: number) => {
+		const detachedRun = async (id: string, argv: string[]) => {
 			const lines: string[] = [];
 			const base = createRunSink({
 				logPath: join(cwd, `${id}.log`),
 				dataRoot: cwd,
 			});
-			const handle = runWorker(
-				{ id, argv: [omp, String(lifeMs)], cwd, stdin: "", env: {} },
-				target,
-				{ ...base, line: (l) => void lines.push(l) },
-			);
-			await until(() => lines.length > 0);
+			const handle = runWorker({ id, argv, cwd, stdin: "", env: {} }, target, {
+				...base,
+				line: (l) => void lines.push(l),
+			});
+			await pollUntil(() => lines.length > 0, `${id} first line`);
 			await fetch(`${url}/detach`, {
 				method: "POST",
 				headers: { "x-otwr-token": "tok" },
@@ -35212,10 +35233,14 @@ setTimeout(() => process.exit(0), Number(process.argv[2]));`,
 			return handle;
 		};
 		try {
-			// An earlier turn of the card left an ended entry behind.
-			await (await detachedRun("earlier", 100)).done;
+			// An earlier turn of the card left an ended entry behind: the child lives
+			// until the worker confirms the detach, then the test's file ends it.
+			const earlierStop = join(cwd, "earlier-stop");
+			const earlier = await detachedRun("earlier", [omp, "wait", earlierStop]);
+			writeFileSync(earlierStop, "1");
+			await earlier.done;
 			expect((await listed("earlier"))?.running).toBe(false);
-			const old = await detachedRun("current", 60_000);
+			const old = await detachedRun("current", [omp, "60000"]);
 			old.kill(); // like the end of the old board: only its connection drops
 			await old.done;
 			const { store, record, loop } = await setup({

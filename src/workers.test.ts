@@ -137,6 +137,25 @@ process.stderr.write("detach tail\\n");
 setTimeout(() => process.exit(7), 2000);`,
 );
 
+// Release omp: emits the tick and the stderr tail, then lives until the test
+// writes the file at argv[2] — the child a test ends only after the worker
+// confirms the detach, so no stall races a child that exits by time. The cap
+// bounds a failure path. Exits 7, like the linger child it replaces.
+const releaseOmpPath = join(dir, "release-omp.js");
+writeFileSync(
+	releaseOmpPath,
+	`const fs = require("node:fs");
+process.stdout.write('{"type":"tick"}\\n');
+process.stderr.write("detach tail\\n");
+const t = setInterval(() => {
+	if (fs.existsSync(process.argv[2])) {
+		clearInterval(t);
+		process.exit(7);
+	}
+}, 20);
+setTimeout(() => process.exit(7), 60000);`,
+);
+
 // OOM grow + self-kill omp: rewrites the memory.events fixture it receives as argv[2]
 // to a grown oom_kill count, then kills itself with SIGKILL — the end shape a kernel
 // OOM kill gives the daemon (close with no exit code). A child the test created may
@@ -3286,8 +3305,15 @@ describe("detach protocol", () => {
 	test("the board's own client takes no detached run for a lost worker", async () => {
 		const url = start({ ompPath: process.execPath });
 		const sink = fakeSink();
+		const release = join(dir, "d9-release");
 		const handle = runWorker(
-			{ id: "d9", argv: [lingerPath], cwd: dir, stdin: "", env: {} },
+			{
+				id: "d9",
+				argv: [releaseOmpPath, release],
+				cwd: dir,
+				stdin: "",
+				env: {},
+			},
 			{ urls: [url], token: "tok" },
 			sink,
 		);
@@ -3300,6 +3326,9 @@ describe("detach protocol", () => {
 			headers: { "x-otwr-token": "tok" },
 		});
 		expect(await detach.json()).toEqual({ detached: 1 });
+		// The child lives until the worker confirms the detach: only the answer of
+		// POST /detach ends it, so a stalled test cannot race a timed exit.
+		writeFileSync(release, "1");
 		const result = await handle.done;
 		expect(result.workerLost).toBeUndefined();
 		expect(result.exitCode).toBe(7);
@@ -3445,8 +3474,11 @@ describe("detach protocol", () => {
 				body: JSON.stringify({ id: "d3" }),
 			});
 			await awaitBeatStall(beatPath, "kill landing");
-			// The silent child's stream ends with its run.
-			expect((await resP).status).toBe(200);
+			// The silent child's stream ends with its run: read it to the end and find
+			// the done sentinel — an early close from the detach would fail here.
+			const silent = await resP;
+			expect(silent.status).toBe(200);
+			expect((await silent.text()).includes(WORKER_DONE)).toBe(true);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
