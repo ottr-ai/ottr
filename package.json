@@ -8,7 +8,7 @@
     "readme-screenshot": "bun scripts/readme-screenshot.ts",
     "update": "git fetch origin && git merge --ff-only origin/main && bun install --frozen-lockfile",
     "check": "tsc --noEmit && biome check src scripts extension .agents/skills/check-ottr-board/scripts && bun scripts/boot-smoke.ts && bun scripts/licenses.ts && bun scripts/no-scratch-images.ts && bun scripts/check-markers.ts && bun scripts/check-mock-restores.ts && bun scripts/check-source-text-tests.ts && bun scripts/stryker-areas.ts && bun scripts/eval-bridge-contract.ts && bun scripts/agent-data-sync.ts && bun scripts/check-release-lines.ts && bun scripts/check-root-test-list.ts && bun scripts/check-suite-level-skips.ts && bun scripts/ui-shot-reminder.ts && bun run audit:quality",
-    "audit:quality": "jscpd src scripts extension --min-tokens 70 --reporters console --threshold 2.92 && knip",
+    "audit:quality": "bun node_modules/.bin/jscpd src scripts extension --min-tokens 70 --reporters console --threshold 2.92 && bun node_modules/.bin/knip",
     "test": "bun test",
     "test:e2e": "bun scripts/e2e-steer.js",
     "test:mutation": "bun scripts/mutation-preflight.ts && stryker run stryker.store.config.mjs && stryker run stryker.supervisor.config.mjs && stryker run stryker.workers.config.mjs && stryker run stryker.vm.config.mjs && stryker run stryker.git.config.mjs && stryker run stryker.ui.config.mjs && stryker run stryker.integrations.config.mjs && stryker run stryker.insights.config.mjs && stryker run stryker.ops.config.mjs && stryker run stryker.rest.config.mjs && stryker run stryker.release.config.mjs && stryker run stryker.turn.config.mjs && stryker run stryker.worktree.config.mjs && stryker run stryker.update-image.config.mjs",
