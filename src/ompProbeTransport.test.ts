@@ -1688,6 +1688,9 @@ describe("ompProbeTransport", () => {
 						PATH: process.env.PATH ?? "",
 						HOME: home,
 						PI_CODING_AGENT_DIR: dir,
+						// omp lists the Bedrock models on each EC2 host, and GitHub
+						// runs some of its jobs there.
+						AWS_EC2_METADATA_DISABLED: "true",
 					},
 					stdout: "pipe",
 					stderr: "pipe",
