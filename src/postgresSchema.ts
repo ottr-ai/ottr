@@ -501,6 +501,9 @@ export const projectMigrations: readonly PostgresMigration[] = [
 		await db.exec(
 			"ALTER TABLE tasks ADD COLUMN key_limited bigint NOT NULL DEFAULT 0",
 		);
+		await db.exec(
+			"ALTER TABLE tasks ADD COLUMN fresh_session bigint NOT NULL DEFAULT 0",
+		);
 	},
 ];
 

@@ -41,6 +41,7 @@ import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { deflateSync } from "node:zlib";
 import createTracker from "../extension/tracker.ts";
+import { keyMark } from "./apiKeys.ts";
 import { applyInboxSweepRows, createApp, releaseUsageHolds } from "./app.ts";
 import {
 	CODE_SCAN_ALERTS_FILE,
@@ -4666,6 +4667,69 @@ describe("turn sessions, steering and images", () => {
 		);
 		expect(record.runs[0]!.prompt).toContain("work please");
 		expect(record.runs[0]!.prompt).toContain("continue");
+	});
+
+	test("the first text of a limited API key starts one fresh session, also when it comes during a run", async () => {
+		const { store, record, loop } = await setup({
+			commitsAhead: async () => 0,
+			startRun: async (o) => {
+				record.runs.push(o);
+				const run = record.runs.length;
+				// The key steers while the first run starts, before its session is reported.
+				if (run === 1)
+					await store.updateTask(task.id, {
+						...keyMark(await store.getTask(task.id)),
+						pendingPrompt: "quote the other project",
+					});
+				await o.onSession?.(`s${run}`);
+				saveSession(store, `s${run}`);
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							sessionId: `s${run}`,
+							outcome: { status: "needs_you", summary: "what next?" },
+						}),
+					),
+					kill: async () => {},
+				};
+			},
+		});
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+		// The old run reported its session after the text: the flag stays.
+		expect(await store.getTask(task.id)).toMatchObject({
+			sessionId: "s1",
+			freshSession: true,
+			pendingPrompt: "quote the other project",
+		});
+		const next = async (pendingPrompt: string) => {
+			await store.updateTask(task.id, {
+				state: "queued",
+				queuedAt: Date.now(),
+				pendingPrompt,
+			});
+			await loop.runTurn(store.name, task.id);
+			return record.runs.at(-1)!;
+		};
+		const fresh = await next("quote the other project");
+		expect(fresh.resumeId).toBeNull();
+		expect(fresh.prompt).toContain("work please");
+		expect(fresh.prompt).toContain("quote the other project");
+		expect(await store.getTask(task.id)).toMatchObject({
+			sessionId: "s2",
+			freshSession: false,
+			worktree: expect.any(String),
+		});
+		expect(await logText(store, task.id)).toContain(
+			"a limited API key wrote to this card; starting a fresh session",
+		);
+		await store.updateTask(
+			task.id,
+			keyMark((await store.getTask(task.id)) ?? null),
+		);
+		expect((await next("go on")).resumeId).toBe("s2");
+		expect(record.runs).toHaveLength(3);
 	});
 
 	test("work turns send the task images plus pending ones, with byte sizes logged", async () => {
@@ -28933,7 +28997,7 @@ describe("work card check", () => {
 			// OTTR-1688 send-back 3 (blocker 19): the finalizer is idempotent on its
 			// own — a direct second call with the same proof files no second card,
 			// and the moved markers stand.
-			await fileSmallFindingsFollowUp(reopened, task.id, "merged-tip");
+			await fileSmallFindingsFollowUp(reopened, task.id, "merged-tip", false);
 			expect(
 				(await reopened.listTasks()).filter((t) =>
 					holdsSmallFindingsOf(t, task.id),
@@ -28952,14 +29016,14 @@ describe("work card check", () => {
 
 		test("merged cards share one collecting card, until it leaves the backlog or is full", async () => {
 			const store = await freshStore();
-			const merged = async (finding: string) => {
+			const merged = async (finding: string, limited = false) => {
 				const t = await store.createTask("work please");
 				await store.updateTask(t.id, {
 					stage: "done",
 					state: "idle",
 					workCheckLog: rodeLog([{ id: 3, finding, quote: "const x = 1;" }]),
 				});
-				await fileSmallFindingsFollowUp(store, t.id, "merged-tip");
+				await fileSmallFindingsFollowUp(store, t.id, "merged-tip", limited);
 				const holders = (await store.listTasks()).filter((c) =>
 					holdsSmallFindingsOf(c, t.id),
 				);
@@ -28992,6 +29056,14 @@ describe("work card check", () => {
 				expect((await merged("a later finding")).id).not.toBe(open.id);
 				expect((await store.getTask(open.id))!.prompt).toBe(open.prompt);
 			}
+			// The card takes the mark of a limited API key with the findings and keeps it.
+			expect(second.keyLimited).toBe(false);
+			// A grill of the card can have left a session: the first mark ends it.
+			expect(await merged("a marked finding", true)).toMatchObject({
+				keyLimited: true,
+				freshSession: true,
+			});
+			expect((await merged("a plain finding")).keyLimited).toBe(true);
 			const open = await merged("a finding");
 			const rest = 20_000 - open.prompt.length;
 			expect((await merged("x".repeat(rest))).id).not.toBe(open.id);
@@ -45543,9 +45615,10 @@ describe("stored review findings", () => {
 			expect(questions.map((t) => [t.asked?.length, t.keyLimited])).toEqual([
 				[1, true],
 			]);
+			expect(questions[0]?.freshSession).toBe(card === "the open");
 			const after = await store.getTask(confirmed.id);
 			expect(after?.prompt).toContain("read project b");
-			expect(after?.keyLimited).toBe(true);
+			expect([after?.keyLimited, after?.freshSession]).toEqual([true, true]);
 			expect((await store.getTask(review.id))?.keyLimited).toBe(false);
 		},
 	);

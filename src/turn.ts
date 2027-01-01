@@ -6,7 +6,7 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { acceptanceReachError, projectRootsFor } from "./acceptanceReach.ts";
-import { keyLimited, keyLimitedCards } from "./apiKeys.ts";
+import { keyLimited, keyLimitedCards, keyMark } from "./apiKeys.ts";
 import type { ensureProjectPackages } from "./apt.ts";
 import { leadFingerprint, leadTitleKey } from "./auditLeads.ts";
 import { ensureCheckGuardOverlay } from "./checkGuard.ts";
@@ -1630,11 +1630,13 @@ export async function appendLog(
  * is the merged branch tip the caller established with its own git evidence (the tip
  * sits on the target, past the base), or null — a done write that proves no merge files
  * nothing, so a dispose, an answered close, or a no-commit reclassify can never file a
- * merge follow-up. */
+ * merge follow-up. `limited` is `keyLimited` of the merged card, read before the
+ * transaction: the collecting card takes its mark (docs/specs/api-keys.md "Turns"). */
 export async function fileSmallFindingsFollowUp(
 	store: ProjectStore,
 	id: string,
 	proof: string | null,
+	limited: boolean,
 	log: (line: string) => void | Promise<void> = (line) =>
 		appendLog(store, id, line),
 ): Promise<void> {
@@ -1665,17 +1667,17 @@ export async function fileSmallFindingsFollowUp(
 		);
 		const card = open ?? (await store.createTask(SMALL_FINDINGS_HEAD + part));
 		// No followUpOf: the card belongs to several cards, and no release waits for it.
-		await store.updateTask(
-			card.id,
-			open !== undefined
+		await store.updateTask(card.id, {
+			...(open !== undefined
 				? { prompt: open.prompt + part }
 				: {
-						stage: "backlog",
-						state: "idle",
+						stage: "backlog" as const,
+						state: "idle" as const,
 						queuedAt: null,
-						promptAuthor: "board",
-					},
-		);
+						promptAuthor: "board" as const,
+					}),
+			...(limited && keyMark(card)),
+		});
 		await store.updateTask(id, {
 			workCheckLog: markSmallFindingsMoved(current.workCheckLog, card.id),
 		});
@@ -3585,6 +3587,7 @@ export function createTurnLoop(
 		const commits = await ops.targetCommits(e.path, target);
 		const mergeHead = await ops.targetSha(e.path, target).catch(() => null);
 		const uncommittedFiles = await ops.statusFiles(t.worktree).catch(() => []);
+		const limited = await keyLimited(projects, store.name, t.id);
 		const applied = await store.transaction(async () => {
 			const current = await store.getTask(t.id);
 			const currentSettings = await store.getSettings();
@@ -3623,6 +3626,7 @@ export function createTurnLoop(
 				store,
 				t.id,
 				branchTip !== t.base ? branchTip : null,
+				limited,
 				async (line) => await appendLog(store, t.id, line),
 			);
 			return true;
@@ -6293,7 +6297,13 @@ export function createTurnLoop(
 		mx.mainBefore = task.mainBase;
 		// The session can have started after the old server was gone.
 		if (run.result.sessionId !== null)
-			await dispatchSessionEntry(store, id, turn.kind, run.result.sessionId);
+			await dispatchSessionEntry(
+				store,
+				id,
+				turn.kind,
+				run.result.sessionId,
+				false,
+			);
 		await settleTurnRun(
 			name,
 			e,
@@ -8237,6 +8247,7 @@ export function createTurnLoop(
 	): Promise<boolean> {
 		const commits = await ops.targetCommits(e.path, target).catch(() => 0);
 		const mergeHead = await ops.targetSha(e.path, target).catch(() => null);
+		const limited = await keyLimited(projects, store.name, id);
 		return await store.transaction(async () => {
 			const current = await store.getTask(id);
 			if (
@@ -8257,7 +8268,7 @@ export function createTurnLoop(
 				commits,
 				mergeHead,
 			});
-			await fileSmallFindingsFollowUp(store, id, head, log);
+			await fileSmallFindingsFollowUp(store, id, head, limited, log);
 			return true;
 		});
 	}
@@ -8456,14 +8467,19 @@ export function createTurnLoop(
 		const live = (await store.getTask(id)) ?? task;
 		const raw = live.pendingPrompt;
 		const pending = await resumePendingPrompt(store, live, raw);
+		// The first text of a limited API key never reaches the old session
+		// (docs/specs/api-keys.md "Turns").
+		const fresh = live.freshSession === true;
 		const plan = resumePlan(
 			live.sessionId,
-			sessionFile(store.sessionsDir, live.sessionId) !== null,
+			!fresh && sessionFile(store.sessionsDir, live.sessionId) !== null,
 			pending,
 		);
 		if (plan.resumeId !== live.sessionId)
 			await log(
-				`! omp never saved session ${live.sessionId}; starting a fresh session`,
+				fresh
+					? "- a limited API key wrote to this card; starting a fresh session"
+					: `! omp never saved session ${live.sessionId}; starting a fresh session`,
 			);
 		// startTurn runs after startRun, so the last turn here is the one this reply answers.
 		// A parked merge hold names its hold text as the turn error, so rejectedReport reads it
@@ -9631,7 +9647,13 @@ export function createTurnLoop(
 			onLog: () => ops.notifyLog(name, id),
 			onProgress: (text) => dispatchProgressEntry(mx, ops, text),
 			onSession: async (sid) =>
-				await dispatchSessionEntry(store, id, kind, sid),
+				await dispatchSessionEntry(
+					store,
+					id,
+					kind,
+					sid,
+					input.live.freshSession === true,
+				),
 			// A review, validation or sweep run stores each finding the moment the
 			// runner parses it (the spec's arrival persistence; a validation card's
 			// findings are its per-lead results, a sweep card's are its per-card
@@ -9687,12 +9709,16 @@ export function createTurnLoop(
 		id: string,
 		kind: TurnKind,
 		sid: string,
+		/** The run began without the old session because of Task.freshSession. A run that began
+		 * before the text of the key leaves the flag for the next one. */
+		fresh: boolean,
 	): Promise<void> {
 		return await store.transaction(async () => {
 			const cur = await store.getTask(id);
 			if (cur?.state !== "preparing" || cur.cancelledAt !== null) return;
 			await store.updateTask(id, {
 				sessionId: sid,
+				...(fresh && { freshSession: false }),
 				state: "running",
 				...(kind === "work" && cur.stage === "todo"
 					? { stage: "in_progress" }
@@ -10290,6 +10316,7 @@ export function createTurnLoop(
 			await st.log(
 				`! model swap: dispatched ${swap} but the run served ${turnModel(st.result.model, st.route.runModel)}${st.result.providerError ? ` (${st.result.providerError})` : ""} — the card keeps ${swap} for its next turn`,
 			);
+		const limited = await keyLimited(projects, st.store.name, st.id);
 		const cancelled = await st.store.transaction(async () => {
 			if (await finishTurnRow(st, planned)) return true;
 			await planTurnChecks(st, planned);
@@ -10304,7 +10331,13 @@ export function createTurnLoop(
 				!st.idn.releaseCard &&
 				st.result.outcome?.status !== "superseded"
 			)
-				await fileSmallFindingsFollowUp(st.store, st.id, st.branchTip, st.log);
+				await fileSmallFindingsFollowUp(
+					st.store,
+					st.id,
+					st.branchTip,
+					limited,
+					st.log,
+				);
 			// OTTR-1387: after the card write (a plain queue clears the count), the marker
 			// end stamps its gate-slot hold, another end clears a spent one.
 			await stampGateSlotHold(st, planned);
@@ -14278,7 +14311,7 @@ Do not push: the server pushes with its stored credentials.`;
 				);
 				continue;
 			}
-			if (limited) await st.store.updateTask(lead.id, { keyLimited: true });
+			if (limited) await st.store.updateTask(lead.id, keyMark(full));
 			// A started lead keeps its run state unless it waits for validation.
 			// A refuted result still cancels a started lead and preserves unsaved work.
 			const started =
@@ -14404,7 +14437,7 @@ Do not push: the server pushes with its stored credentials.`;
 				if (q !== null)
 					await st.store.updateTask(q.id, {
 						asked: [...(q.asked ?? []), ...asked],
-						...(limited && { keyLimited: true }),
+						...(limited && keyMark(q)),
 					});
 			} else {
 				const q = await st.store.createTask(
@@ -18061,6 +18094,7 @@ Do not push: the server pushes with its stored credentials.`;
 		const mergeHead = await ops
 			.targetSha(e.path, plan.target)
 			.catch(() => null);
+		const limited = await keyLimited(projects, store.name, id);
 		return await store.transaction<FinishKeptOutcome>(async () => {
 			const current = await store.getTask(id);
 			if (
@@ -18088,6 +18122,7 @@ Do not push: the server pushes with its stored credentials.`;
 				store,
 				id,
 				mergedTip,
+				limited,
 				async (line) => await appendLog(store, id, line),
 			);
 			return { ok: true };

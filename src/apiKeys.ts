@@ -81,6 +81,17 @@ export async function keyLimited(
 	}
 }
 
+/** The patch that marks a card which gets a text of a limited key. The first mark also ends
+ * the session: it can hold files of other projects, and the key could ask for them. */
+export function keyMark(
+	card: Pick<Task, "keyLimited"> | null,
+): Pick<Task, "keyLimited" | "freshSession"> {
+	return {
+		keyLimited: true,
+		...(card?.keyLimited !== true && { freshSession: true }),
+	};
+}
+
 /** The ids of the marked cards of one project. For a card that the board builds from the
  * texts of other cards and that has no parent link to them. Read it before a store
  * transaction: a parent link can lead into the store of another project. */

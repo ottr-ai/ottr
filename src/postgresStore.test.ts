@@ -749,6 +749,7 @@ describe("shared real-driver store behavior", () => {
 				// OTTR-1681 (docs/specs/api-keys.md): the loop below compares these columns too.
 				expect(expected.get("turns")).toContain("agent_ask");
 				expect(expected.get("tasks")).toContain("key_limited");
+				expect(expected.get("tasks")).toContain("fresh_session");
 				expect(postgres.legacySchemas.map(({ prefix }) => prefix)).toEqual([
 					1, 2, 3,
 				]);

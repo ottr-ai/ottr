@@ -56,6 +56,7 @@ import {
 	KeyDirectory,
 	KeyLimiters,
 	keyLimited,
+	keyMark,
 	newApiKey,
 } from "./apiKeys.ts";
 import { createApiV1, type V1Action } from "./apiV1.ts";
@@ -13132,7 +13133,7 @@ export async function createApp(deps: AppDeps) {
 				async (req) => {
 					// The mark comes before the text, so no run starts on the text without it.
 					if (limited && id !== undefined)
-						await e.store.updateTask(id, { keyLimited: true });
+						await e.store.updateTask(id, keyMark(await e.store.getTask(id)));
 					else if (limited) keyLimitedRequests.add(req);
 					return await keyHandlers[action](req);
 				},
@@ -13142,7 +13143,7 @@ export async function createApp(deps: AppDeps) {
 			keyAction(e, task.id, {}, async () => {
 				await updateSnapshot(e, task, {
 					...replyPatch(task, text),
-					...(limited && { keyLimited: true }),
+					...(limited && keyMark(task)),
 				});
 				await e.store.deleteAskDraft(task.id);
 				await deps.schedule();
@@ -14237,7 +14238,7 @@ export async function createApp(deps: AppDeps) {
 			await updateSnapshot(e, task, {
 				...(refined !== null ? { prompt: refined } : {}),
 				...(model !== null ? { model } : {}),
-				...(limited && { keyLimited: true }),
+				...(limited && keyMark(task)),
 				stage: "todo",
 				state: "queued",
 				holdUntil: null,

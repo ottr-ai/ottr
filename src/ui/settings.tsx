@@ -2876,7 +2876,7 @@ export function ApiKeysSection({ projects }: { projects: ProjectView[] }) {
 		<SettingsCard
 			id="api-keys-section"
 			title="API keys"
-			hint="Named keys for agents and remote clients: limited rights on the chosen projects. The raw key shows once."
+			hint="Named keys for agents and remote clients: limited rights on the chosen projects. The raw key shows once. Until card OTTR-1793 is merged, create no key for a program that you do not trust."
 		>
 			{loadFailed ? (
 				<p className="session-failed">API keys could not be loaded.</p>

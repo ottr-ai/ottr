@@ -18749,7 +18749,7 @@ describe("the Split sequence on a release review (OTTR-1440)", () => {
 				},
 			],
 		});
-		await fileSmallFindingsFollowUp(store, parent.id, "merged-tip");
+		await fileSmallFindingsFollowUp(store, parent.id, "merged-tip", false);
 		const filed = (await store.listTasks()).filter((t) =>
 			holdsSmallFindingsOf(t, parent.id),
 		);

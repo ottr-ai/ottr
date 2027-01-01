@@ -1733,6 +1733,7 @@ export function createSupervisor(
 			// cleared scratch, and cleanupPass keeps the worktree (logged) if tracked changes remain.
 			// OTTR-1688: the done write and the follow-up filing share one transaction, so a
 			// crash between them files no half state and a rerun files no second card.
+			const limited = await keyLimited(projects, e.name, t.id);
 			const applied = await e.store.transaction(async () => {
 				if (
 					!(await applyTask(
@@ -1754,6 +1755,7 @@ export function createSupervisor(
 					e.store,
 					t.id,
 					mergedTip,
+					limited,
 					async (line) => await ops.appendLog(e.store, t.id, line),
 				);
 				return true;
@@ -3854,6 +3856,7 @@ export function createSupervisor(
 		const wt = t.worktree;
 		const uncommitted =
 			wt !== null && existsSync(wt) ? await ops.statusFiles(wt) : [];
+		const limited = await keyLimited(projects, e.name, t.id);
 		// Re-checked past the statusFiles await: a reply landing there must not lose its
 		// queued prompt to this write.
 		return e.store.transaction(async () => {
@@ -3887,6 +3890,7 @@ export function createSupervisor(
 					e.store,
 					t.id,
 					mergeCommit,
+					limited,
 					async (line) => await ops.appendLog(e.store, t.id, line),
 				);
 			// The filing bumps the card's revision (the marker re-stamp); the caller's

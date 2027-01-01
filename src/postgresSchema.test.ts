@@ -416,7 +416,10 @@ describe("PostgreSQL migration surface", () => {
 		expect(db.executed).toContain(
 			"ALTER TABLE tasks ADD COLUMN hold_kind text",
 		);
-		// The OTTR-1681 step really ran both ALTERs.
+		// The OTTR-1681 step really ran all its ALTERs.
+		expect(db.executed).toContain(
+			"ALTER TABLE tasks ADD COLUMN fresh_session bigint NOT NULL DEFAULT 0",
+		);
 		expect(db.executed).toContain(
 			"ALTER TABLE turns ADD COLUMN agent_ask text",
 		);

@@ -78,6 +78,7 @@ The agent of a card can read the committed files of each project (`read_project_
   - the validation card of a marked lead, and the card of a sweep over a marked research card
   - a lead that gets the evidence of a marked validation run, and the question card about a marked lead
   - a batch card of retro proposals that gets an entry of a marked retro
+  - the collecting card that gets the small findings of a marked card
   - the copy of a cancelled Dependabot card
 - Three board texts quote many cards and take no mark. They leave out the texts of marked cards: the facts of a retro, the note of the duplicate gate, and the follow-up card of a production check.
 - `read_project_tree` refuses each other project, also for a microVM turn. `sandbox_run` does the same. The answer does not tell if the other project exists.
@@ -88,6 +89,7 @@ The agent of a card can read the committed files of each project (`read_project_
 - The board tells such a card nothing about other projects. A finished dependency there shows its id, not its title. The production check reads only the own project. The status of the test slot hides the cards of other projects.
 - All agents of a project read one memory. The run of such a card, and its retro, works without memory: omp starts with memory off and gets no memory token. The board also refuses `/hindsight` for a microVM token of such a card.
 - A run that already works when the text arrives keeps its token. It does not get the text: the next turn gets it.
+- The first mark, from a key or from the board, ends the session of the card, because the session can hold files of other projects (`tasks.fresh_session`). The next run starts a new session. It keeps the worktree, and its prompt holds the text of the card, the note about the lost session and the text of the key. A reply also brings the open question with its options, as the key saw them. The flag stays until a run that began without the old session reports its new session. A card that a limited key filed loses nothing.
 
 The rule is the same for a key with two projects: the agent of a card works only in the project of the card.
 
@@ -101,6 +103,9 @@ A key limits a cooperative agent and a remote client. It does not stop a program
 
 ## Accepted limits
 
+- **Open until card OTTR-1793 is merged:** the read guard of the work check, the review check and the retro has a hole. omp compares the complete path with the closed folders. A list such as `README.md;/workspace/B/x.ts` passes, and omp reads each file. Create no key for a program that you do not trust until that card is merged.
+- A fresh session does not delete the old one. Its file stays in the data folder of the project, and the card keeps the texts that the old session wrote: its reports, its question, its log and its commits.
+- When a key steers a card that runs, and that run then ends with a question, the answer of the user on the board does not repeat the question for the fresh session.
 - The origin of a question is its exact text. An agent would have to ask in the exact words of a board message. The worst result is that a `write` key resumes the card. It never merges.
 - Two turns of one project have the same system user, and a turn on the host of the board reaches the board without a login. There, an agent that wants to can leave its limits. This is the cooperative agent of the section above.
 - No mark follows merged code. All later agents of project A read what an agent of A commits, also the agents of cards without the mark.

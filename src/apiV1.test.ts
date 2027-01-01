@@ -288,7 +288,9 @@ const CASES: Record<
 		body: { text: "Red" },
 		effect: async (t) => {
 			const after = await alpha.getTask(t.id);
-			expect(after?.pendingPrompt).toMatch(/^From API key "\w+ bot":\nRed$/);
+			expect(after?.pendingPrompt).toMatch(
+				/^From API key "\w+ bot":\nRed\n\nThis answers your open question:\nWhich color\?\n- Red: warm\n- Blue$/,
+			);
 			expect(after?.state).toBe("queued");
 			expect(after?.asked).toBeNull();
 		},
@@ -429,8 +431,49 @@ describe("the mark of a card that a limited key wrote to", () => {
 				);
 				expect(res.ok).toBe(true);
 				const { id = t.id } = (await res.json()) as { id?: string };
-				expect((await alpha.getTask(id))?.keyLimited).toBe(scope !== "*");
+				const after = await alpha.getTask(id);
+				expect(after?.keyLimited).toBe(scope !== "*");
+				// A card that the key files has no old session.
+				expect(after?.freshSession).toBe(scope !== "*" && route !== CARDS);
 			});
+
+	test("only the first text of a limited key ends the session and repeats the question", async () => {
+		const reply = async (scope: string, over: TaskPatch) => {
+			const t = await asking(alpha, over);
+			const key = await makeKey("write", [scope], null, "bot");
+			await v1(key, "POST", `${ALPHA}/${t.id}/reply`, { text: "Red" });
+			const after = await alpha.getTask(t.id);
+			return [after?.freshSession, after?.pendingPrompt?.split("\n\n")[1]];
+		};
+		const repeated = "This answers your open question:\n";
+		const asked = `${repeated}Which color?\n- Red: warm\n- Blue`;
+		expect(await reply("alpha one", {})).toEqual([true, asked]);
+		// The needs_you of a report has no options.
+		expect(await reply("alpha one", { asked: null })).toEqual([
+			true,
+			`${repeated}Which color?`,
+		]);
+		// The run that starts the new session did not start yet.
+		const waiting = { keyLimited: true, freshSession: true };
+		expect(await reply("*", waiting)).toEqual([true, asked]);
+		expect(await reply("alpha one", { keyLimited: true })).toEqual([
+			false,
+			undefined,
+		]);
+		expect(await reply("*", {})).toEqual([false, undefined]);
+	});
+
+	test("the repeated question hides the title of a hidden card, as for the key", async () => {
+		const foreign = await beta.createTask(FOREIGN_TITLE);
+		const t = await asking(alpha, {
+			asked: [{ ...ask, question: `Like #${foreign.id} ${FOREIGN_TITLE}?` }],
+		});
+		const key = await makeKey("write");
+		await v1(key, "POST", `${ALPHA}/${t.id}/reply`, { text: "Red" });
+		const queued = (await alpha.getTask(t.id))?.pendingPrompt;
+		expect(queued).toContain("(names a card or project outside this key)");
+		expect(queued).not.toContain(FOREIGN_TITLE);
+	});
 });
 
 describe("what a key for one project sees", () => {
@@ -774,7 +817,11 @@ describe("a board decision is never open to a key", () => {
 			const res = await v1(key, "POST", `${ALPHA}/${t.id}/move`, { to });
 			expect(res.status).toBe(200);
 			const after = await alpha.getTask(t.id);
-			expect([after?.stage, after?.keyLimited]).toEqual([to, marked]);
+			expect([after?.stage, after?.keyLimited, after?.freshSession]).toEqual([
+				to,
+				marked,
+				marked,
+			]);
 		}
 	});
 
@@ -831,8 +878,8 @@ describe("a board decision is never open to a key", () => {
 		expect(res.status).toBe(200);
 		const after = await alpha.getTask(t.id);
 		expect(after?.stage).toBe("in_progress");
-		expect(after?.pendingPrompt).toBe(
-			'From API key "write bot":\nMerge anyway',
+		expect(after?.pendingPrompt).toStartWith(
+			'From API key "write bot":\nMerge anyway\n\n',
 		);
 		// The question is answered: a second reply has nothing to answer.
 		const again = await v1(key, "POST", `${ALPHA}/${t.id}/reply`, {

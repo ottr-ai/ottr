@@ -298,6 +298,37 @@ async function listCards(c: Ctx): Promise<Response> {
 	return answer({ cards });
 }
 
+/** The open questions of a card, as the key may see them. */
+function questionsOf({ view }: Ctx, task: Task) {
+	return (task.asked ?? []).map((q) => ({
+		question: view.boardText(q.question),
+		multi: q.multi,
+		options: q.options.map((o) => ({
+			label: view.boardText(o.label),
+			description:
+				o.description === undefined ? null : view.boardText(o.description),
+		})),
+	}));
+}
+
+/** The open question for an agent that starts without its old session: the same texts that
+ * the key saw, because the answer can be only the label of an option. */
+function openQuestion(c: Ctx, task: Task): string {
+	const asked = questionsOf(c, task).map((q) =>
+		[
+			q.question,
+			...q.options.map((o) =>
+				o.description === null
+					? `- ${o.label}`
+					: `- ${o.label}: ${o.description}`,
+			),
+		].join("\n"),
+	);
+	return asked.length > 0
+		? asked.join("\n\n")
+		: c.view.boardText(task.needsReason ?? "");
+}
+
 async function getCard(c: Ctx): Promise<Response> {
 	const { e, task } = await cardOf(c);
 	const title = await c.deps.titles(e);
@@ -312,15 +343,7 @@ async function getCard(c: Ctx): Promise<Response> {
 		hiddenParent: task.followUpOf !== null && parent === null,
 		prompt: task.prompt,
 		summary: task.summary,
-		questions: (task.asked ?? []).map((q) => ({
-			question: c.view.boardText(q.question),
-			multi: q.multi,
-			options: q.options.map((o) => ({
-				label: c.view.boardText(o.label),
-				description:
-					o.description === undefined ? null : c.view.boardText(o.description),
-			})),
-		})),
+		questions: questionsOf(c, task),
 		turns: turns.map((t) => ({
 			kind: t.kind,
 			startedAt: t.startedAt,
@@ -494,7 +517,18 @@ async function reply(c: Ctx): Promise<Response> {
 	if (!agentQuestion(task, last) || !(await takesKeyText(e, task)))
 		throw new Refusal("board_decision");
 	const text = from(c, textField(c.body, "text"));
-	passed(await c.deps.reply(e, task, text, limited(c)));
+	const fresh =
+		task.freshSession === true || (limited(c) && task.keyLimited !== true);
+	passed(
+		await c.deps.reply(
+			e,
+			task,
+			fresh
+				? `${text}\n\nThis answers your open question:\n${openQuestion(c, task)}`
+				: text,
+			limited(c),
+		),
+	);
 	return answer({ ok: true });
 }
 

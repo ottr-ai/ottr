@@ -522,6 +522,7 @@ interface TaskRow {
 	lead_at_done: number | null;
 	waits_validation: number | null;
 	key_limited: number | null;
+	fresh_session: number | null;
 	kind: string;
 }
 
@@ -916,6 +917,7 @@ function toListedTask(
 		leadAtDone: r.lead_at_done === 1,
 		waitsValidation: r.waits_validation === 1,
 		keyLimited: r.key_limited === 1,
+		freshSession: r.fresh_session === 1,
 		productionCheck: parseStoredProductionCheck(r.production_check),
 		productionCheckState: parseProductionCheckState(r.production_check_state),
 	};
@@ -1511,6 +1513,7 @@ const TASK_COLUMNS: Record<keyof TaskPatch, string> = {
 	validatedAt: "validated_at",
 	waitsValidation: "waits_validation",
 	keyLimited: "key_limited",
+	freshSession: "fresh_session",
 	productionCheck: "production_check",
 	productionCheckState: "production_check_state",
 };
@@ -3284,6 +3287,12 @@ export class ProjectStore {
 					cols,
 					"key_limited",
 					"ALTER TABLE tasks ADD COLUMN key_limited INTEGER NOT NULL DEFAULT 0",
+				);
+				await ProjectStore.addColumn(
+					db,
+					cols,
+					"fresh_session",
+					"ALTER TABLE tasks ADD COLUMN fresh_session INTEGER NOT NULL DEFAULT 0",
 				);
 				// OTTR-1252: the pre-marker backlog leads converge to the waiting form
 				// (todo/queued, queued_at = updated_at, marker set) on every open, but

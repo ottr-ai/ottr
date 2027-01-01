@@ -956,6 +956,9 @@ export interface Task {
 	 *  cards that follow it, reach only their own project (docs/specs/api-keys.md "Turns").
 	 *  Nothing clears it, because the session keeps the text. Store column key_limited. */
 	keyLimited?: boolean;
+	/** True from the first text of a limited API key until a run has started a new session:
+	 *  the old session can hold files of other projects. Store column fresh_session. */
+	freshSession?: boolean;
 	/** OTTR-1367: the card's production check (docs/specs/production-check.md); null = none.
 	 * Store column production_check (JSON). Caller-settable until the watch starts. */
 	productionCheck: ProductionCheck | null;
