@@ -947,7 +947,9 @@ kept the claim. The operator rule for the store grant adds one case to
 class, the head row has mode `queue`, its `claimed_at` is more than 60
 seconds old (`GATE_STALE_CLAIM_MS`), and the requester is the first poll
 waiter in queue order (`requested_at, task_id`), the gate grants to the
-requester. The head row keeps its `requested_at`, its claim and its place;
+requester. A mutation in the queue before that waiter ends the rule, also as the
+head itself, because a mutation needs the whole gate. The waiter's row must name the
+turn that asks, so a late request of an ended turn takes nothing. The head row keeps its `requested_at`, its claim and its place;
 its own acquire still grants through the head rule, so the blocked card
 returns to normal order the moment its card can start.
 

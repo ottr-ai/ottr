@@ -770,24 +770,19 @@ describe("gate slot helpers", () => {
 		// The same instant: the first waiter's re-acquire takes the gate, the
 		// second queues behind the new holder. Exactly one grant.
 		const sameNow = 3_100 + 61_000;
-		expect(
-			await g.gateSlotAcquire({
+		const ask = (task: string, turn: number) =>
+			g.gateSlotAcquire({
 				project: "proj",
-				task: w1.id,
-				turn: w1Turn.id,
+				task,
+				turn,
 				class: "suite",
 				now: sameNow,
-			}),
-		).toEqual({ status: "granted" });
-		expect(
-			await g.gateSlotAcquire({
-				project: "proj",
-				task: w2.id,
-				turn: w2Turn.id,
-				class: "suite",
-				now: sameNow,
-			}),
-		).toMatchObject({ status: "queued" });
+			});
+		const answers = await Promise.all([
+			ask(w2.id, w2Turn.id),
+			ask(w1.id, w1Turn.id),
+		]);
+		expect(answers.map((a) => a.status)).toEqual(["queued", "granted"]);
 		const view = await g.gateSlotView();
 		expect(view.holder).toMatchObject({ task: w1.id });
 		expect(view.queue.map((r) => r.task)).toEqual([headCard.id, w2.id]);
@@ -820,6 +815,7 @@ describe("gate slot helpers", () => {
 				now: 4_200,
 			}),
 		).toEqual({ status: "queued", position: 2 });
+		const headRow = (await g.gateSlotView()).queue[0];
 		// The bypass must actually hand the gate to the waiter here, or the
 		// release below frees nothing and this test fails at its first step.
 		expect(
@@ -834,6 +830,7 @@ describe("gate slot helpers", () => {
 		expect(await g.gateSlotRelease("proj", w.id, wTurn.id, 0)).toEqual({
 			freed: true,
 		});
+		expect((await g.gateSlotView()).queue).toEqual([headRow!]);
 		// The head kept its place, so its own acquire grants when its card
 		// finally runs — no queue write, no reorder.
 		expect(
@@ -908,6 +905,18 @@ describe("gate slot helpers", () => {
 				now: 5_100 + 61_000,
 			}),
 		).toEqual({ status: "queued", position: 3 });
+		// Neither does a card of the other project with the id of the first waiter.
+		const twin = await q.createTask("the waiter's twin", null, "work", w.id);
+		const twinTurn = await q.startTurn(twin.id, "work", "twin turn", null);
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj2",
+				task: twin.id,
+				turn: twinTurn.id,
+				class: "suite",
+				now: 5_100 + 61_000,
+			}),
+		).toEqual({ status: "queued", position: 4 });
 		// The stale-head hand goes to the head project's first poll waiter.
 		expect(
 			await g.gateSlotAcquire({
@@ -923,7 +932,70 @@ describe("gate slot helpers", () => {
 		expect(view.queue.map((r) => [r.project, r.task])).toEqual([
 			["proj", headCard.id],
 			["proj2", other.id],
+			["proj2", twin.id],
 		]);
+	});
+
+	describe("what ends the bypass of a stale queue head (OTTR-1456)", () => {
+		const CLAIMED = 6_100;
+		const LATE = CLAIMED + 61_000;
+
+		/** A free gate behind a claimed head in queue mode, and one poll waiter. */
+		async function staleHead(headClass: "suite" | "mutation") {
+			const g = await openGlobal();
+			const p = await openProject(`p-end1456-${seq}`);
+			const card = async () => {
+				const { id } = await p.createTask("a card");
+				const turn = await p.startTurn(id, "work", "a turn", null);
+				return { project: "proj", task: id, turn: turn.id };
+			};
+			const head = await card();
+			await g.gateSlotQueueStamp({ ...head, class: headClass, now: 6_000 });
+			await g.gateSlotClaimHead("proj", head.task, CLAIMED);
+			return { g, p, card, waiter: await card() };
+		}
+
+		test("a mutation at the head keeps the gate from a later suite", async () => {
+			const { g, waiter } = await staleHead("mutation");
+			const suite = { ...waiter, class: "suite" as const };
+			await g.gateSlotAcquire({ ...suite, now: 6_200 });
+			expect((await g.gateSlotAcquire({ ...suite, now: LATE })).status).toBe(
+				"queued",
+			);
+			expect((await g.gateSlotView()).holder).toBeNull();
+		});
+
+		test("a mutation in the queue keeps the gate from a later suite", async () => {
+			const { g, card, waiter } = await staleHead("suite");
+			const suite = { ...waiter, class: "suite" as const };
+			await g.gateSlotQueueStamp({
+				...(await card()),
+				class: "mutation",
+				now: 6_150,
+			});
+			await g.gateSlotAcquire({ ...suite, now: 6_200 });
+			expect((await g.gateSlotAcquire({ ...suite, now: LATE })).status).toBe(
+				"queued",
+			);
+			expect((await g.gateSlotView()).holder).toBeNull();
+		});
+
+		test("a late request of an ended turn takes nothing from its replacement", async () => {
+			const { g, p, waiter } = await staleHead("suite");
+			const ended = { ...waiter, class: "suite" as const };
+			const next = await p.startTurn(waiter.task, "work", "next turn", null);
+			const live = { ...ended, turn: next.id };
+			await g.gateSlotAcquire({ ...live, now: 6_200 });
+			expect((await g.gateSlotAcquire({ ...ended, now: LATE })).status).toBe(
+				"queued",
+			);
+			const view = await g.gateSlotView();
+			expect(view.holder).toBeNull();
+			expect(view.queue.map((r) => r.turn)).toContain(next.id);
+			expect(await g.gateSlotAcquire({ ...live, now: LATE })).toEqual({
+				status: "granted",
+			});
+		});
 	});
 	test("the acquire loop stops once its caller's turn is no longer live", async () => {
 		const g = await openGlobal();

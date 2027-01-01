@@ -526,7 +526,8 @@ export class GlobalStore {
 			// claim is more than 60 seconds old and the row still queues, the
 			// hand-off went nowhere. The first poll waiter in queue order then
 			// takes the free unit, because a poll waiter needs no new scheduler
-			// pick. The head row keeps its requested_at, its claim and its place;
+			// pick. A waiting mutation ends the bypass, and only the waiter's own
+			// turn takes it. The head row keeps its requested_at, its claim and its place;
 			// its own acquire still grants through the head rule above. The
 			// scheduler's dispatch state (a card that runs, a project's parallel
 			// limit) lives in the project stores, so this rule cannot see it and
@@ -539,15 +540,16 @@ export class GlobalStore {
 				head.claimed_at !== null &&
 				g.now - head.claimed_at > GATE_STALE_CLAIM_MS
 			) {
-				const firstPoll = await this.db
-					.query<{ project: string; task_id: string }, [string]>(
-						"SELECT project, task_id FROM gate_slot_queue WHERE slot_id = ? AND mode = 'poll' ORDER BY requested_at, task_id LIMIT 1",
+				const first = await this.db
+					.query<{ project: string; task_id: string; turn: number }, [string]>(
+						"SELECT project, task_id, turn FROM gate_slot_queue WHERE slot_id = ? AND (mode = 'poll' OR class = 'mutation') ORDER BY requested_at, task_id LIMIT 1",
 					)
 					.get(GATE_SLOT_ID);
 				if (
-					firstPoll !== null &&
-					firstPoll.project === g.project &&
-					firstPoll.task_id === g.task
+					first !== null &&
+					first.project === g.project &&
+					first.task_id === g.task &&
+					first.turn === g.turn
 				) {
 					await this.db.run(
 						"DELETE FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ?",
