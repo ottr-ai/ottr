@@ -7,7 +7,8 @@
 // that task only writes packs into `.git/objects/pack` — never gc, prune,
 // pack-refs, reflogs or config — so no worktree entry can be deleted through a
 // planted link. The child runs as the project's turn uid (never as root, so
-// the pack files stay the uid's own), at low priority — on Windows at normal
+// the pack files stay the uid's own, and a link that a turn plants at the pack
+// folder leads only to where this uid can write), at low priority — on Windows at normal
 // priority, an accepted limit, the child is short — and the pass never waits
 // for it: a failure logs one line and the tick moves on. The once-a-day gate
 // is one process-local Map of the last look per project; after a server start
@@ -42,7 +43,7 @@ export interface LoosePackEntry {
 /**
  * The loose objects of the repo, counted without a walk over all of them: the
  * entries of one fan-out folder, multiplied by 256 — git gc's own estimate.
- * A missing or unreadable repo reads as 0, so the pass skips it quietly.
+ * A repo without this folder reads as 0; any other read error throws.
  */
 export function estimateLooseObjects(mainPath: string): number {
 	let entries: string[];
@@ -50,8 +51,9 @@ export function estimateLooseObjects(mainPath: string): number {
 		entries = readdirSync(
 			join(mainPath, ".git", "objects", LOOSE_SAMPLE_FANOUT),
 		);
-	} catch {
-		return 0;
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return 0;
+		throw err;
 	}
 	return entries.length * 256;
 }
@@ -84,6 +86,8 @@ export function loosePackCommand(
 		HOME: "/nonexistent",
 		GIT_CONFIG_GLOBAL: "/dev/null",
 		GIT_CONFIG_NOSYSTEM: "1",
+		// A missing object fails the run, never a fetch from a partial clone's remote.
+		GIT_NO_LAZY_FETCH: "1",
 	};
 	// nice is coreutils (POSIX). On Windows the child runs at normal priority:
 	// an accepted limit, the child is short.
@@ -116,9 +120,10 @@ export async function settleLoosePacks(): Promise<void> {
 	await Promise.allSettled([...inflight.values()]);
 }
 
-/** Free-form text as one bounded log line. */
-function oneLine(text: string): string {
-	return text.replace(/\s+/g, " ").trim().slice(0, 200);
+/** The one log line of a failure; a folder name can hold a line break too. */
+function logFailure(name: string, why: string): void {
+	const line = `project ${name}: loose-object pack failed: ${why}`;
+	console.error(line.replace(/\s+/g, " ").trim().slice(0, 300));
 }
 
 /** One child run; true on exit 0. A failure logs exactly one line. */
@@ -131,17 +136,11 @@ async function packRun(
 	try {
 		const r = await spawnPiped(argv, mainPath, LOOSE_PACK_TIMEOUT_MS, env);
 		if (r.code === 0) return true;
-		const why = oneLine(r.stderr);
-		console.error(
-			`project ${name}: loose-object pack failed: exit ${r.code}${why ? `: ${why}` : ""}`,
-		);
-		return false;
+		logFailure(name, `exit ${r.code}: ${r.stderr}`);
 	} catch (err) {
-		console.error(
-			`project ${name}: loose-object pack failed: ${oneLine(errmsg(err))}`,
-		);
-		return false;
+		logFailure(name, errmsg(err));
 	}
+	return false;
 }
 
 /**
@@ -180,6 +179,11 @@ export function looseObjectsPass(
 	const last = lastLook.get(e.name);
 	if (last !== undefined && now - last < LOOSE_PACK_DAY_MS) return;
 	lastLook.set(e.name, now);
-	if (estimateLooseObjects(e.path) < LOOSE_OBJECT_PACK_LIMIT) return;
+	try {
+		if (estimateLooseObjects(e.path) < LOOSE_OBJECT_PACK_LIMIT) return;
+	} catch (err) {
+		logFailure(e.name, errmsg(err));
+		return;
+	}
 	void run(e.name, e.path);
 }

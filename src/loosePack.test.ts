@@ -3,7 +3,7 @@
 // ownership, drift and no-second-child checks read the repo it produced. The
 // pass's run function is injectable, so the no-child tests count child starts.
 
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
 	chmodSync,
@@ -181,7 +181,7 @@ function packFixture(
 }
 
 describe("loose-object pack", () => {
-	test("a repo below the limit starts no child", () => {
+	linuxTest("a repo below the limit starts no child", () => {
 		const f = packFixture("small", 100, 0);
 		// 100 objects spread over 256 fan-outs cannot reach the estimate's
 		// unit of 256 per sample entry beyond the limit.
@@ -195,7 +195,7 @@ describe("loose-object pack", () => {
 		expect(looseFiles(f.main)).toBe(103);
 	});
 
-	test("a missing repo reads as no loose objects", () => {
+	linuxTest("a missing repo reads as no loose objects", () => {
 		const empty = uidFixtureDir("ottr-loosepack-empty-");
 		dirs.push(empty);
 		expect(estimateLooseObjects(empty)).toBe(0);
@@ -274,6 +274,8 @@ describe("loose-object pack", () => {
 			}
 			await Promise.all(children);
 			expect(failures).toEqual([]);
+			expect(children).toHaveLength(1);
+			expect(packFiles(f.main)).toBeGreaterThan(0);
 			const fsck = gitRun(f.main, "fsck");
 			expect(fsck.exitCode, fsck.stderr).toBe(0);
 		},
@@ -310,6 +312,31 @@ describe("loose-object pack", () => {
 		},
 	);
 
+	linuxTest(
+		"an unreadable object folder logs one line and starts no child",
+		() => {
+			const dir = uidFixtureDir("ottr-loosepack-broken-");
+			dirs.push(dir);
+			mkdirSync(join(dir, ".git", "objects"), { recursive: true });
+			writeFileSync(join(dir, ".git", "objects", "17"), "no folder");
+			const log = spyOn(console, "error").mockImplementation(() => {});
+			try {
+				looseObjectsPass({ name: "two\nlines", path: dir }, () => {
+					throw new Error("a child started");
+				});
+				expect(log.mock.calls).toEqual([
+					[
+						expect.stringMatching(
+							/^project two lines: loose-object pack failed: .*ENOTDIR.*$/,
+						),
+					],
+				]);
+			} finally {
+				log.mockRestore();
+			}
+		},
+	);
+
 	test("the command carries the setpriv drop only under isolation", () => {
 		const pinsAndTask = [
 			...GIT_CONFIG_PINS,
@@ -339,6 +366,7 @@ describe("loose-object pack", () => {
 			HOME: "/nonexistent",
 			GIT_CONFIG_GLOBAL: "/dev/null",
 			GIT_CONFIG_NOSYSTEM: "1",
+			GIT_NO_LAZY_FETCH: "1",
 		});
 	});
 
