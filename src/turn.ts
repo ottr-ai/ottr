@@ -16446,13 +16446,6 @@ Do not push: the server pushes with its stored credentials.`;
 			verdict: WorkCheckVerdict;
 			split: WorkCheckSplit;
 		} | null = null;
-		// OTTR-1673: the parsed findings of an earlier attempt of this run that the
-		// board never counted. Log-only: the failure endings name them, nothing is
-		// stored or applied (operator decision 2027-01-01).
-		let unappliedFindings: {
-			attempt: number;
-			blockers: WorkCheckBlocker[];
-		} | null = null;
 		// OTTR-1415: fresh-citation retries spent this flow, and the carried or restored
 		// blockers dropped as stale (the run record marks them when the verdict applies).
 		// Marks accumulate across attempts: pruning persists, so the mark of a blocker
@@ -16539,7 +16532,6 @@ Do not push: the server pushes with its stored credentials.`;
 							citationRetries++;
 							feedback = message;
 							maxAttempts = Math.max(maxAttempts, attempt + 1);
-							unappliedFindings = { attempt, blockers: split.blockers };
 							await st.log(
 								`! work check attempt ${attempt} failed: ${message}`,
 							);
@@ -16618,7 +16610,6 @@ Do not push: the server pushes with its stored credentials.`;
 					return false;
 				}
 				unaccounted = { verdict: verdictNow, split };
-				unappliedFindings = { attempt, blockers: split.blockers };
 				out.failed = accountingError;
 				out.formatError = accountingError;
 			}
@@ -16721,16 +16712,6 @@ Do not push: the server pushes with its stored credentials.`;
 			return false;
 		}
 		if (checkFailed !== null) {
-			// OTTR-1673: the flow ended without a result, so an earlier attempt's
-			// parsed findings stay uncounted. Name them in the card log so they are
-			// not lost; the rerun or the human decides again. Log only: no stored
-			// field, no verdict, no send-back (operator decision 2027-01-01).
-			const held = unappliedFindings;
-			if (held !== null)
-				for (const finding of held.blockers)
-					await st.log(
-						`- work check: attempt ${held.attempt}'s finding "${finding.finding}" was not counted`,
-					);
 			const format =
 				hold === null && lastFormat !== null
 					? { attempts, retries: formatRetries }

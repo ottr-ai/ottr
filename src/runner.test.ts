@@ -609,27 +609,40 @@ describe("buildOmpArgs", () => {
 
 	// Proof the overlays load (Bun.YAML.parse pins only the file's content): the
 	// pinned omp itself must report the value. The operator ran it in the image:
-	// omp prints 10 without the file and 40 with it. An empty HOME keeps the
-	// machine's own agent config out of the read.
+	// omp prints 10 without the file and 40 with it. HOME and PI_CODING_AGENT_DIR
+	// point at empty temp folders, so only the overlay can give the 40 (OTTR-1673
+	// finding 47): the machine's agent settings name no key of this read.
 	const ompBin = Bun.which("omp");
 	test.skipIf(!ompBin)(
 		"the pinned omp reads retry.maxRetries 40 from both overlays",
 		30_000,
 		() => {
 			if (ompBin === null) return; // skipped when omp is absent
-			for (const name of ["run.yml", "check.yml"]) {
-				const out = execFileSync(
-					ompBin,
-					[
-						"config",
-						"get",
-						"retry.maxRetries",
-						"--config",
-						join(dirname(NO_DISCOVERY_CONFIG), name),
-					],
-					{ env: { ...process.env, HOME: "" }, encoding: "utf8" },
-				).trim();
-				expect(out).toBe("40");
+			const emptyDir = mkdtempSync(join(tmpdir(), "ottr-empty-agent-"));
+			try {
+				for (const name of ["run.yml", "check.yml"]) {
+					const out = execFileSync(
+						ompBin,
+						[
+							"config",
+							"get",
+							"retry.maxRetries",
+							"--config",
+							join(dirname(NO_DISCOVERY_CONFIG), name),
+						],
+						{
+							env: {
+								...process.env,
+								HOME: emptyDir,
+								PI_CODING_AGENT_DIR: emptyDir,
+							},
+							encoding: "utf8",
+						},
+					).trim();
+					expect(out).toBe("40");
+				}
+			} finally {
+				rmSync(emptyDir, { recursive: true, force: true });
 			}
 		},
 	);

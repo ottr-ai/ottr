@@ -207,19 +207,20 @@ rule: every blocker stops the merge.
 - A direction older than the 20 stored runs is gone.
 - The order of directions is the order of the runs.
 
-## Provider limits and uncounted findings (operator decision, 2027-01-01)
+## Provider limits (operator decision, 2027-01-01)
 
 A provider's limit for parallel requests (z.ai 429, type 1302) stopped four cards on
 2027-01-01. The measurements from the session files, 10-minute windows in UTC:
 
-| Window      | z.ai answers | of them 429 | useful |
-| ----------- | ------------ | ----------- | ------ |
-| 12-31 17:30 | 114          | 1           | 113    |
-| 12-31 16:50 | 153          | 25          | 128    |
-| 01-01 01:10 | 235          | 123         | 112    |
-| 01-01 01:20 | 186          | 90          | 96     |
-| 01-01 01:30 | 282          | 147         | 135    |
-| 01-01 01:40 | 232          | 114         | 118    |
+| Window      | Sessions active | z.ai answers | of them 429 | useful |
+| ----------- | --------------- | ------------ | ----------- | ------ |
+| 12-31 21:30 | 10              | 154          | 0           | 154    |
+| 12-31 17:30 | 17              | 114          | 1           | 113    |
+| 12-31 16:50 | 22              | 153          | 25          | 128    |
+| 01-01 01:10 | 20              | 235          | 123         | 112    |
+| 01-01 01:20 | 19              | 186          | 90          | 96     |
+| 01-01 01:30 | 27              | 282          | 147         | 135    |
+| 01-01 01:40 | 27              | 232          | 114         | 118    |
 
 Each stopped turn saw exactly 11 refusals in a row about 48 s apart: about 18 s until
 the refusal, then omp's 30 s retry wait. That is omp's own cap: `retry.maxRetries`
@@ -233,11 +234,6 @@ The operator caps parallel cards with the existing `maxTotal` setting (16 since 
 UTC: no refusals in the three hours after). The two check roles are each other's
 fallback in the agent settings (AGEN-348), so a check model at its limit or refusal
 moves to the other model inside the run.
-
-When a check run ends without a result and an earlier attempt of the same run had
-parsed findings, the failure ending writes each finding to the card log, one line each,
-with the words "not counted". Log only: no stored field, no verdict, no send-back. A
-check that runs again finds the same problems again.
 
 ## Error cases
 
