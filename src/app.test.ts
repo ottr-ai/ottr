@@ -203,9 +203,10 @@ import type {
 	HostFault,
 	QuotaLimit,
 	QuotaState,
-	RunResult,
-	ServerMessage,
-	ServiceQuotaAdapterDefinition,
+		RunResult,
+		ServerMessage,
+		ServiceQuotaAdapterDefinition,
+		Turn,
 	ServiceQuotaMetric,
 	ServiceQuotaReadResult,
 	ServiceQuotaSourceConfig,
@@ -39737,6 +39738,9 @@ describe("gate-slot view in the state frame (OTTR-1670)", () => {
 		const card = await st.createTask("gate slot live holder");
 		const m = await mount({ projects, realPort: true, runTokens });
 		const turn = await st.startTurn(card.id, "work", "gate", null);
+		// The waiter card of the queue-row check below; null until its turn
+		// exists, so the finally can end only what started.
+		let turn2: Turn | null = null;
 		const token = runTokens.issue({
 			project: "slotframe-live",
 			taskId: card.id,
@@ -39789,15 +39793,103 @@ describe("gate-slot view in the state frame (OTTR-1670)", () => {
 					title: expect.any(String),
 				},
 			]);
-			const freed = ws.nextState((s) => (s.gateSlots?.rows.length ?? 1) === 0);
+			// The queue shows too (OTTR-1670): with the slot full, a second
+			// card's acquire waits and its row lands in the frame. Its place is
+			// the rendered order: holders first, then the queue (oldest first).
+			const card2 = await st.createTask("gate slot live waiter");
+			turn2 = await st.startTurn(card2.id, "work", "gate", null);
+			const token2 = runTokens.issue({
+				project: "slotframe-live",
+				taskId: card2.id,
+			});
+			expect(runTokens.bindTurn(token2, turn2.id)).toBe(true);
+			const wall2 = { "x-run-token": token2 };
+			const queued = ws.nextState((s) => (s.gateSlots?.rows.length ?? 0) > 1);
+			const queuedRes = await m.call(
+				"/api/gate-slot/acquire",
+				{ class: "suite", waitMs: 0 },
+				wall2,
+			);
+			expect(queuedRes.status).toBe(200);
+			// The holder counts as a place, so the waiter's position is 2.
+			expect(await queuedRes.json()).toMatchObject({
+				status: "queued",
+				position: 2,
+			});
+			tick();
+			const queuedFrame = await queued;
+			expect(queuedFrame.gateSlots?.rows).toHaveLength(2);
+			expect(queuedFrame.gateSlots?.rows[1]).toEqual({
+				kind: "queued",
+				project: "slotframe-live",
+				task: card2.id,
+				class: "suite",
+				at: expect.any(Number),
+				claimedAt: null,
+				title: expect.any(String),
+			});
+			// Releasing the holder frees the slot; the poll waiter keeps its
+			// place in the frame (mode poll is the tool's own retry path, no
+			// scheduler claim stamps it).
+			const freed1 = ws.nextState((s) => {
+				const rows = s.gateSlots?.rows ?? [];
+				return rows.length === 1 && rows[0]?.kind === "queued";
+			});
 			const release = await m.call("/api/gate-slot/release", {}, wall);
 			expect(release.status).toBe(200);
+			tick();
+			const freed1Frame = await freed1;
+			expect(freed1Frame.gateSlots).toEqual({
+				slots: 1,
+				rows: [
+					{
+						kind: "queued",
+						project: "slotframe-live",
+						task: card2.id,
+						class: "suite",
+						at: expect.any(Number),
+						claimedAt: null,
+						title: expect.any(String),
+					},
+				],
+			});
+			// The waiter's own retry grants through the head rule, and the
+			// frame moves the row to the holders.
+			const granted2 = ws.nextState(
+				(s) =>
+					(s.gateSlots?.rows[0]?.kind ?? "") === "holder" &&
+					s.gateSlots?.rows[0]?.task === card2.id,
+			);
+			const retry = await m.call(
+				"/api/gate-slot/acquire",
+				{ class: "suite", waitMs: 0 },
+				wall2,
+			);
+			expect(retry.status).toBe(200);
+			expect(await retry.json()).toEqual({ status: "granted" });
+			tick();
+			expect((await granted2).gateSlots?.rows).toEqual([
+				{
+					kind: "holder",
+					project: "slotframe-live",
+					task: card2.id,
+					class: "suite",
+					at: expect.any(Number),
+					claimedAt: null,
+					title: expect.any(String),
+				},
+			]);
+			const freed = ws.nextState((s) => (s.gateSlots?.rows.length ?? 1) === 0);
+			const release2 = await m.call("/api/gate-slot/release", {}, wall2);
+			expect(release2.status).toBe(200);
 			tick();
 			const freedFrame = await freed;
 			expect(freedFrame.gateSlots).toEqual({ slots: 1, rows: [] });
 		} finally {
 			ws.socket.close();
 			await st.finishTurn(turn.id, { endedAt: Date.now() });
+			if (turn2 !== null)
+				await st.finishTurn(turn2.id, { endedAt: Date.now() });
 		}
 	});
 
