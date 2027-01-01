@@ -425,11 +425,20 @@ function queuedHolds(c: Card, f: Facts): string[] {
 /** The queued branch: OK with the hold notes when a hold explains the wait, check
  * when none does. */
 function queuedVerdict(c: Card, f: Facts): Verdict {
-	if (c.waitsValidation === true)
+	if (c.waitsValidation === true) {
+		// A finished run that left the lead waiting is one decision: the card
+		// itself holds the causes (a question card, a cancelled review, a
+		// blocked or deployment answer), so the report names no separate one.
+		if (typeof c.validatedAt === "number")
+			return {
+				verdict: "decision",
+				note: `its validation run ended on ${new Date(c.validatedAt).toISOString().slice(0, 10)} and left it blocked: open the card and decide`,
+			};
 		return {
 			verdict: "waits",
 			note: `waits for validation (review #${c.followUpOf ?? "?"})`,
 		};
+	}
 	const holds = queuedHolds(c, f);
 	return holds.length > 0
 		? { verdict: "OK", note: holds.join("; ") }
@@ -956,6 +965,16 @@ export async function report(
 		out.push(
 			`| ${c.project}/${c.id} ${cell((c.title ?? "").slice(0, 50))} | ${c.stage}/${c.state} | ${v.verdict} | ${cell(v.note)} | ${cell(c.needsReason ?? "")} |`,
 		);
+	// A backlog card parked at needs_you can also ask: its questions land in
+	// the Questions section without a table row or an open-count change.
+	for (const c of s.tasks) {
+		if (c.stage !== "backlog" || c.state !== "needs_you") continue;
+		if ((c.asked?.length ?? 0) === 0) continue;
+		questions.push(
+			`### ${c.project}/${c.id}: ${(c.title ?? "").slice(0, 90)}`,
+			...(c.asked ?? []).map(askedLine),
+		);
+	}
 	if (holdByReview.size > 0) out.push(...openReviewsSection(holdByReview, now));
 	out.push("", "## Main checkouts");
 	for (const p of s.projects) out.push(checkoutLine(p));
@@ -976,6 +995,29 @@ async function main() {
 	const res = await fetch(`http://127.0.0.1:${port}/api/state`);
 	if (!res.ok) throw new Error(`GET /api/state answered ${res.status}`);
 	const s = (await res.json()) as BoardState;
+	// One detail read per waiting lead: the wire row carries no run answer.
+	// Only the complete answer (still waiting, not cancelled, validatedAt
+	// set) turns the row into the blocked decision; every other answer, and
+	// a failed read, keeps the wait row.
+	for (const t of s.tasks) {
+		if (t.waitsValidation !== true) continue;
+		try {
+			const d = await fetch(
+				`http://127.0.0.1:${port}/api/projects/${encodeURIComponent(t.project)}/tasks/${encodeURIComponent(t.id)}`,
+			);
+			if (!d.ok) throw new Error(`answered ${d.status}`);
+			const v = (await d.json()) as Partial<Card>;
+			const finished =
+				v.waitsValidation === true &&
+				v.cancelledAt == null &&
+				typeof v.validatedAt === "number";
+			t.validatedAt = finished ? (v.validatedAt as number) : null;
+		} catch (e) {
+			console.error(
+				`WARNING: the detail of lead ${t.project}/${t.id} is unreadable (${String(e).slice(0, 120)})`,
+			);
+		}
+	}
 	// One extra GET: the gate-slot view tells a live acquire loop's quiet wait
 	// from a stalled log. A failed or malformed read stays null; the verdicts
 	// then keep the stuck rule instead of an unbounded excuse.

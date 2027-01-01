@@ -1452,6 +1452,108 @@ describe("report", () => {
 	});
 });
 
+describe("report backlog questions", () => {
+	const tmp = mkdtempSync(join(tmpdir(), "board-report-backlog-"));
+	afterAll(() => {
+		rmSync(tmp, { recursive: true, force: true });
+	});
+
+	// A gitless project, shaped like the script's Project type: report()
+	// spawns nothing for it.
+	const projects = [
+		{ name: "lp", taskPrefix: "LP", path: tmp, gitless: true, target: null },
+	];
+
+	test("a backlog card parked at needs_you asks in the Questions section", async () => {
+		const tasks = [
+			card({
+				id: "Q-1",
+				project: "lp",
+				state: "needs_you",
+				asked: [
+					{
+						question: "Which base for the rebase?",
+						options: [{ label: "origin/main" }, { label: "local main" }],
+						multi: false,
+						recommended: 1,
+					},
+				],
+			}),
+			card({
+				id: "B-1",
+				project: "lp",
+				stage: "backlog",
+				state: "needs_you",
+				asked: [
+					{
+						question: "Which proxy terminates TLS?",
+						options: [{ label: "a" }, { label: "b" }],
+						multi: false,
+						recommended: 0,
+					},
+				],
+			}),
+		];
+		const s = {
+			tasks,
+			allCards: tasks.map((t) => ref(t)),
+			projects,
+			maxTotal: 3,
+			drainUntil: null,
+		};
+		const out = await report(s, F.now);
+		// The open count stays 1: the backlog card joins no table row and no count.
+		expect(out).toContain(
+			"Board at 2025-10-09T08:53:20.000Z: 1 open, 0 running, maxTotal 3, drain none.",
+		);
+		// The backlog card stays out of the table.
+		expect(out).not.toContain("| lp/B-1");
+		const q = out.indexOf("## Questions");
+		expect(q).toBeGreaterThan(-1);
+		expect(out.indexOf("### lp/B-1: T")).toBeGreaterThan(q);
+		// The star marks the recommended option (index 0 here).
+		expect(
+			out.indexOf("1. Which proxy terminates TLS? [*a | b]"),
+		).toBeGreaterThan(out.indexOf("### lp/B-1: T"));
+	});
+});
+
+describe("verdict waiting lead", () => {
+	test("a finished run names the decision and its date", () => {
+		expect(
+			verdict(
+				card({
+					state: "queued",
+					waitsValidation: true,
+					followUpOf: "R-1",
+					validatedAt: Date.UTC(2026, 11, 19),
+				}),
+				F,
+			),
+		).toEqual({
+			verdict: "decision",
+			note: "its validation run ended on 2026-12-19 and left it blocked: open the card and decide",
+		});
+	});
+
+	test("no result keeps the wait note", () => {
+		expect(
+			verdict(
+				card({
+					state: "queued",
+					waitsValidation: true,
+					followUpOf: "R-1",
+					validatedAt: null,
+				}),
+				F,
+			),
+		).toEqual({
+			verdict: "waits",
+			note: "waits for validation (review #R-1)",
+		});
+	});
+});
+
 describe("main against a stub board", () => {
 	const script = new URL(
 		"../.agents/skills/check-ottr-board/scripts/board-report.ts",
@@ -1466,8 +1568,14 @@ describe("main against a stub board", () => {
 	};
 
 	/** Runs the script as a child process against a stub board on a free local
-	 * port. The stub records every request line the child sends. */
-	async function runAgainstStub(gateAnswer: () => Response) {
+	 * port. The stub records every request line the child sends. The state
+	 * and the card-detail answer default to the empty board. */
+	async function runAgainstStub(
+		gateAnswer: () => Response,
+		state: BoardState = emptyState,
+		detail: (pathname: string) => Response = () =>
+			new Response("unexpected", { status: 404 }),
+	) {
 		const seen: string[] = [];
 		const server = Bun.serve({
 			hostname: "127.0.0.1",
@@ -1475,8 +1583,9 @@ describe("main against a stub board", () => {
 			fetch(req) {
 				seen.push(`${req.method} ${req.url}`);
 				const path = new URL(req.url).pathname;
-				if (path === "/api/state") return Response.json(emptyState);
+				if (path === "/api/state") return Response.json(state);
 				if (path === "/api/gate-slot") return gateAnswer();
+				if (path.startsWith("/api/projects/")) return detail(path);
 				return new Response("unexpected", { status: 404 });
 			},
 		});
@@ -1538,5 +1647,67 @@ describe("main against a stub board", () => {
 			expect(r.stderr).toContain(warning);
 			expect(r.stdout).toContain("0 open, 0 running");
 		}
+	});
+
+	test("a finished waiting lead reads decision from its card detail", async () => {
+		// One detail read per waiting lead. Only the complete answer (still
+		// waiting, not cancelled, validatedAt set) turns the row into the
+		// blocked decision; every other answer keeps the wait row.
+		const lead = (id: string): Card =>
+			card({
+				id,
+				project: "lp",
+				stage: "todo",
+				state: "queued",
+				waitsValidation: true,
+				followUpOf: "R-1",
+				validatedAt: null,
+			});
+		const state: BoardState = {
+			...emptyState,
+			projects: [
+				{ name: "lp", taskPrefix: "LP", path: tmpdir(), gitless: true },
+			],
+			tasks: [lead("L-1"), lead("L-2"), lead("L-3"), lead("L-4")],
+		};
+		const answers: Record<string, object | null> = {
+			"L-1": {
+				waitsValidation: true,
+				cancelledAt: null,
+				validatedAt: Date.UTC(2026, 11, 19),
+			},
+			"L-2": {
+				waitsValidation: true,
+				cancelledAt: null,
+				validatedAt: null,
+			},
+			"L-3": {
+				waitsValidation: false,
+				cancelledAt: null,
+				validatedAt: Date.UTC(2026, 11, 19),
+			},
+			"L-4": null,
+		};
+		const r = await runAgainstStub(
+			() => Response.json(gateView({})),
+			state,
+			(path) => {
+				const id = path.split("/").pop() ?? "";
+				const a = answers[id];
+				if (a !== undefined && a !== null) return Response.json(a);
+				return new Response("unexpected", { status: 404 });
+			},
+		);
+		expect(r.code).toBe(0);
+		// The detail URL is the card-detail route, once per waiting lead.
+		for (const id of ["L-1", "L-2", "L-3", "L-4"])
+			expect(r.seen).toContain(`GET ${r.base}/api/projects/lp/tasks/${id}`);
+		expect(r.stdout).toContain(
+			"| lp/L-1 T | todo/queued | decision | its validation run ended on 2026-12-19 and left it blocked: open the card and decide |  |",
+		);
+		for (const id of ["L-2", "L-3", "L-4"])
+			expect(r.stdout).toContain(
+				`| lp/${id} T | todo/queued | waits | waits for validation (review #R-1) |  |`,
+			);
 	});
 });
