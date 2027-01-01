@@ -33,7 +33,15 @@ merges into `develop`".
      form. The server captures it where it pins the origin URL (boot, project
      add, the git init endpoint) with `git ls-remote --symref <pinned origin
      URL> HEAD`, and captures again only while the setting is null — never
-     refreshed while the board runs, like the origin URL pin. The capture
+     refreshed while the board runs, like the origin URL pin. At boot the
+     captures of all projects run together under one shared 5-second limit
+     (OTTR-1581): a project whose origin does not answer stays without a
+     capture, and the next boot asks again. The captured name must be a
+     usable bare branch name: beside the refspec and `origin/` refusals, the
+     shape check refuses a rev-parse or reflog token (`@{…}`), a bare `@`,
+     and the board's own `ott/` namespace (OTTR-1581). A stored capture that
+     fails this check counts as not captured, and the resolver uses the
+     fallback rung below. The capture
      names the stored pin when one stands; the fresh `git remote get-url
      origin` read only fills the null-pin store leg, so a planted
      `remote.origin.url` rewrite (invisible to `checkPinnedRemote` against
@@ -75,9 +83,10 @@ merges into `develop`".
 - No change to `serverMergePush`, `mergeHoldMismatch`, the release flow or
   the supervisor: they already consume the resolved target string.
 - No refresh of a stale default-branch capture (or a stale `origin/HEAD` on
-  the fallback rung): a name that stops resolving fails loudly until the
-  `targetBranch` setting is set, the project is re-added (which re-captures),
-  or the clone is refreshed. No `git remote set-head` refresh.
+  the fallback rung): after a rename of the default branch on origin, the
+  board keeps the old name with a warning until the operator sets the target
+  branch in the project settings (OTTR-1581). No `git remote set-head`
+  refresh.
 - No operator path for the capture: `originDefaultBranch` is server-captured
   only, and the settings API accepts no patch for it.
 - No per-task target override.
@@ -89,15 +98,18 @@ merges into `develop`".
   when `origin/develop` is absent.
 - A default project (setting `null`) with a captured default branch resolves
   `origin/<default>` even when the main checkout sits on another branch or its
-  `refs/remotes/origin/HEAD` symref is planted at another origin branch
-  (`src/worktree.test.ts`); a clone without a capture keeps the old
-  `origin/HEAD` and upstream derivation, including the solo (no origin) case.
-  A capture that names a branch origin lacks fails loudly
-  (`cannot resolve origin/<branch>`).
+   `refs/remotes/origin/HEAD` symref is planted at another origin branch
+   (`src/worktree.test.ts`); a clone without a capture keeps the old
+   `origin/HEAD` and upstream derivation, including the solo (no origin) case.
+   A capture that names a branch the origin lacks keeps the old name with a
+   warning until the operator sets the target branch in the project settings
+   (OTTR-1581).
 - Boot, project add and the git init endpoint capture the default branch over
   the pinned origin URL while the setting is null; a refused pin or an
   unreachable origin keeps null (the fallback rung), and the next boot tries
-  again (`src/worktree.test.ts`).
+  again. At boot the captures run together under one shared 5-second limit,
+  and a stored name that fails the shape check counts as not captured
+  (`src/worktree.test.ts`).
 - The settings API rejects bad branch names with 400; empty string clears to
   `null`.
 - `bun run check` and `bun test` pass from the worktree root.

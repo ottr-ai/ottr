@@ -47,6 +47,7 @@ import {
 	archReviewDelta,
 	branchMergedOrGone,
 	branchUnpushed,
+	captureBootDefaultBranches,
 	changedFiles,
 	checkedOutBranch,
 	checkoutFresh,
@@ -2383,6 +2384,157 @@ describe("pinned origin URL (OTTR-348)", () => {
 			run(f.main, "config", `remote.${f.bare}.url`, `file://${f.evil}`);
 			expect(await pinnedDefaultBranch(f.main, f.bare)).toBeNull();
 		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	/** OTTR-1581: a fake protocol-v2 origin. git's own upload-pack never advertises a
+	 * `@{` name on any transport (probed, 2.47.3: a resolving loose ref or a v0 symref
+	 * capability is dropped server-side), so the hostile answer only reaches ls-remote
+	 * from a non-git server. The wire shape is the real upload-pack v2 ls-refs answer:
+	 * one pkt-line `<oid> HEAD symref-target:<target>\n` (captured from a real
+	 * `git upload-pack --stateless-rpc` run). */
+	const hostileOrigin = (target: string) => {
+		const sha = "376f3a7a55d6aa41d92bb32f639bff3dae40cb0c";
+		const pkt = (s: string) =>
+			Buffer.from(
+				`${(Buffer.byteLength(s) + 4).toString(16).padStart(4, "0")}${s}`,
+			);
+		const flush = Buffer.from("0000");
+		const advertisement = Buffer.concat([
+			pkt("version 2\n"),
+			pkt("agent=git/fake\n"),
+			pkt("ls-refs=unborn\n"),
+			pkt("fetch=shallow\n"),
+			pkt("server-option\n"),
+			pkt("object-format=sha1\n"),
+			flush,
+		]);
+		const lsRefs = Buffer.concat([
+			pkt(`${sha} HEAD symref-target:${target}`),
+			flush,
+		]);
+		return Bun.serve({
+			port: 0,
+			fetch: async (req) => {
+				const u = new URL(req.url);
+				if (u.pathname.endsWith("/info/refs"))
+					return new Response(advertisement, {
+						headers: {
+							"Content-Type": "application/x-git-upload-pack-advertisement",
+						},
+					});
+				if (u.pathname.endsWith("/git-upload-pack"))
+					return new Response(lsRefs, {
+						headers: {
+							"Content-Type": "application/x-git-upload-pack-result",
+						},
+					});
+				return new Response("nope", { status: 404 });
+			},
+		});
+	};
+
+	test("pinnedDefaultBranch refuses a hostile protocol-v2 symref answer, bare @, and ott/ (OTTR-1581)", async () => {
+		const f = fixture();
+		const fake = hostileOrigin("refs/heads/x@{1}");
+		try {
+			// The fake origin really sends `symref-target:refs/heads/x@{1}` on the
+			// wire: ls-remote prints `ref: refs/heads/x@{1}	HEAD` (the acceptance's
+			// x@{1} answer; removing the `@{` check makes this assertion fail).
+			expect(
+				await pinnedDefaultBranch(
+					f.main,
+					`http://127.0.0.1:${fake.port}/repo.git`,
+				),
+			).toBeNull();
+			// The turn-owned ott/ namespace rides a real file:// wire: the bare
+			// carries a real branch and its HEAD names it.
+			run(f.bare, "branch", "ott/x", "main");
+			writeFileSync(join(f.bare, "HEAD"), "ref: refs/heads/ott/x\n");
+			expect(await pinnedDefaultBranch(f.main, f.bare)).toBeNull();
+			// The bare @ answer rides the wire too: a loose refs/heads/@ file
+			// resolves, so upload-pack advertises the HEAD symref naming it.
+			writeFileSync(
+				join(f.bare, "refs", "heads", "@"),
+				`${run(f.bare, "rev-parse", "main")}\n`,
+			);
+			writeFileSync(join(f.bare, "HEAD"), "ref: refs/heads/@\n");
+			expect(await pinnedDefaultBranch(f.main, f.bare)).toBeNull();
+			// The loose @ file is this fixture's own file; remove it before the
+			// healthy check. The healthy capture returns once the answers are sane.
+			rmSync(join(f.bare, "refs", "heads", "@"));
+			writeFileSync(join(f.bare, "HEAD"), "ref: refs/heads/main\n");
+			expect(await pinnedDefaultBranch(f.main, f.bare)).toBe("main");
+		} finally {
+			fake.stop(true);
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("a stored capture that fails the hostile-name check counts as not captured (OTTR-1581)", async () => {
+		const f = fixture();
+		try {
+			// The plantable fallback rung must serve when the stored name is refused.
+			// Point the turn-writable origin/HEAD symref at a decoy so the target
+			// names where the fallback read landed, never origin/<hostile>.
+			run(f.main, "branch", "decoy", "main");
+			run(
+				f.main,
+				"update-ref",
+				"refs/remotes/origin/decoy",
+				run(f.main, "rev-parse", "main"),
+			);
+			run(
+				f.main,
+				"symbolic-ref",
+				"refs/remotes/origin/HEAD",
+				"refs/remotes/origin/decoy",
+			);
+			// A sane stored capture still wins over the planted symref.
+			expect(
+				(await resolveTarget(f.main, false, null, null, "main")).target,
+			).toBe("origin/main");
+			// The hostile stored names are not used as the target.
+			expect(
+				(await resolveTarget(f.main, false, null, null, "x@{1}")).target,
+			).toBe("origin/decoy");
+			expect(
+				(await resolveTarget(f.main, false, null, null, "ott/x")).target,
+			).toBe("origin/decoy");
+		} finally {
+			rmSync(f.dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("boot captures share one limit; two never-answering origins end together (OTTR-1581)", async () => {
+		const f = fixture();
+		const second = join(f.dir, "second");
+		run(f.dir, "clone", "-q", f.bare, second);
+		// Accepts TCP, never answers: each capture's ls-remote would hang until
+		// git's own 20 s cut. The shared limit below must end both together.
+		const stalled = Bun.serve({
+			port: 0,
+			fetch: () => new Promise<Response>(() => {}),
+		});
+		try {
+			const url = `http://127.0.0.1:${stalled.port}/repo.git`;
+			const t0 = Date.now();
+			const results = await captureBootDefaultBranches(
+				[
+					{ mainPath: f.main, originUrl: url },
+					{ mainPath: second, originUrl: url },
+				],
+				50,
+			);
+			const elapsed = Date.now() - t0;
+			expect(results).toEqual([null, null]);
+			// One limit, not one per project; the injected limit keeps this fast.
+			expect(elapsed).toBeLessThan(1000);
+		} finally {
+			// stop(true) resets the hung connections, so the abandoned git children
+			// this test's helper spawned end at once.
+			stalled.stop(true);
 			rmSync(f.dir, { recursive: true, force: true });
 		}
 	}, 60_000);

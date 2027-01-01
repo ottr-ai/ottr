@@ -153,6 +153,7 @@ import {
 	archReviewDelta,
 	branchMergedOrGone,
 	branchUnpushed,
+	captureBootDefaultBranches,
 	changedFiles,
 	checkedOutBranch,
 	checkoutState,
@@ -182,7 +183,6 @@ import {
 	mergeHoldLanded,
 	mergeHoldMismatch,
 	originRemoteUrl,
-	pinnedDefaultBranch,
 	prIntegrated,
 	pushBranch,
 	quarantineUntracked,
@@ -716,77 +716,19 @@ if (DATABASE.backend === "postgres") {
 /** Projects whose tasks.db did not open at boot: the backup records each as a failed database,
  * so retention keeps the last good copy (docs/specs/db-backup.md). */
 const unopenedProjects: { name: string; error: string }[] = [];
-for (const p of discoverProjects(
-	ROOTS,
-	shared.projectPaths,
-	shared.removedPaths,
-	registeredProjects,
-)) {
-	let store: ProjectStore;
-	try {
-		store = await ProjectStore.open(p);
-	} catch (err) {
-		if (err instanceof StoreLockedError || DATABASE.backend === "postgres") {
-			// A second server must refuse startup and release all stores it opened.
-			logError("refusing to start", err);
-			await shutdown(1);
-		}
-		// One unreadable project database must not keep the whole board from booting.
-		console.error(`skipping project ${p}:`, err);
-		unopenedProjects.push({ name: basename(p), error: errmsg(err) });
-		continue;
-	}
-	if (shuttingDown) {
-		await store.close();
-		break;
-	}
-	const e: Entry = {
-		store,
-		name: store.name,
-		path: p,
-		target: null,
-		gitless: true,
-		github: null,
-		protectedTarget: false,
-		remote: null,
-		dirty: false,
-		mainUnpushed: false,
-		mainBranch: null,
-		latestRelease: null,
-		latestImage: null,
-		archReview: null,
-		openPrs: null,
-	};
-	projects.set(store.name, e);
-	e.gitless = !(await isGitRepoWithCommit(p));
-
-	// R5-1 (docs/specs/pinned-origin-url.md): pin the origin URL before the loop starts and
-	// any turn can run — awaited, so a merge cannot dispatch against an unpinned origin.
-	// OTTR-1572: capture the origin's default branch over the pinned URL at the same
-	// moment; a turn can rewrite refs/remotes/origin/HEAD, so with no targetBranch the
-	// board resolves the default branch from this capture. A failed capture (an offline
-	// origin) keeps null and the plantable symref fallback for this boot; the next boot
-	// tries again. An existing capture stands — never refreshed while the board runs.
-	if (!e.gitless) {
-		// OTTR-1572 (security review): the capture names the stored pin when one stands.
-		// A fresh remote read would run the planted .git/config URL — checkPinnedRemote
-		// compares against the pin it is handed, so a rewritten remote.origin.url passes
-		// its own guard. The fresh read only fills the null-pin store leg, as before.
-		const stored = await store.getSettings();
-		const pin =
-			stored.originUrl ?? (await originRemoteUrl(p).catch(() => null));
-		const defBranch =
-			pin !== null && stored.originDefaultBranch === null
-				? await pinnedDefaultBranch(p, pin).catch(() => null)
-				: null;
-		await store.transaction(async () => {
-			if (pin !== null && (await store.getSettings()).originUrl === null)
-				await store.setSettings({ originUrl: pin });
-			if (defBranch !== null)
-				await store.setSettings({ originDefaultBranch: defBranch });
-		});
-	}
-
+// OTTR-1581: the default-branch captures gathered in this loop run together after it,
+// under one shared 5 s limit, before any target resolves — one black-holed origin used
+// to hold the whole boot for a full 20 s ls-remote before anything else ran.
+const bootCaptures: { p: string; store: ProjectStore; pin: string }[] = [];
+const booted: { e: Entry; p: string; store: ProjectStore }[] = [];
+/** The per-project tail of the boot loop: resolve the integration target, the GitHub
+ * identity and the remote URL, and stamp the release tags. Moved out of the loop for
+ * OTTR-1581, so every capture runs before any target resolves. */
+const bootProjectTarget = async (
+	e: Entry,
+	p: string,
+	store: ProjectStore,
+): Promise<void> => {
 	const bootSettings = await store.getSettings();
 	await resolveTarget(
 		p,
@@ -858,7 +800,92 @@ for (const p of discoverProjects(
 			}
 		});
 	}
+};
+
+for (const p of discoverProjects(
+	ROOTS,
+	shared.projectPaths,
+	shared.removedPaths,
+	registeredProjects,
+)) {
+	let store: ProjectStore;
+	try {
+		store = await ProjectStore.open(p);
+	} catch (err) {
+		if (err instanceof StoreLockedError || DATABASE.backend === "postgres") {
+			// A second server must refuse startup and release all stores it opened.
+			logError("refusing to start", err);
+			await shutdown(1);
+		}
+		// One unreadable project database must not keep the whole board from booting.
+		console.error(`skipping project ${p}:`, err);
+		unopenedProjects.push({ name: basename(p), error: errmsg(err) });
+		continue;
+	}
+	if (shuttingDown) {
+		await store.close();
+		break;
+	}
+	const e: Entry = {
+		store,
+		name: store.name,
+		path: p,
+		target: null,
+		gitless: true,
+		github: null,
+		protectedTarget: false,
+		remote: null,
+		dirty: false,
+		mainUnpushed: false,
+		mainBranch: null,
+		latestRelease: null,
+		latestImage: null,
+		archReview: null,
+		openPrs: null,
+	};
+	projects.set(store.name, e);
+	e.gitless = !(await isGitRepoWithCommit(p));
+
+	// R5-1 (docs/specs/pinned-origin-url.md): pin the origin URL before the loop starts and
+	// any turn can run — awaited, so a merge cannot dispatch against an unpinned origin.
+	// OTTR-1572: the origin's default-branch capture names the stored pin when one stands
+	// — a fresh remote read would run the planted .git/config URL, and checkPinnedRemote
+	// compares against the pin it is handed, so a rewritten remote.origin.url passes its
+	// own guard. OTTR-1581: the capture itself no longer waits inside this loop; every
+	// project's capture runs together after it, under one shared 5 s limit, before the
+	// targets, the recovery and Bun.serve. A project whose origin does not answer stays
+	// without a capture, as before, and the next boot asks again.
+	if (!e.gitless) {
+		const stored = await store.getSettings();
+		const pin =
+			stored.originUrl ?? (await originRemoteUrl(p).catch(() => null));
+		await store.transaction(async () => {
+			if (pin !== null && (await store.getSettings()).originUrl === null)
+				await store.setSettings({ originUrl: pin });
+		});
+		if (pin !== null && stored.originDefaultBranch === null)
+			bootCaptures.push({ p, store, pin });
+	}
+	booted.push({ e, p, store });
 }
+
+// OTTR-1581: one shared 5 s limit for every boot capture. The answers that arrive land
+// in the stores here, before any target reads the settings.
+const captured = await captureBootDefaultBranches(
+	bootCaptures.map(({ p, pin }) => ({ mainPath: p, originUrl: pin })),
+	5_000,
+);
+await Promise.all(
+	bootCaptures.map(async ({ store }, i) => {
+		const name = captured[i];
+		if (name === null) return;
+		await store.transaction(async () => {
+			if ((await store.getSettings()).originDefaultBranch === null)
+				await store.setSettings({ originDefaultBranch: name });
+		});
+	}),
+);
+for (const { e, p, store } of booted) await bootProjectTarget(e, p, store);
 
 // Task sessions' create_task tool talks to the tracker over loopback; an operator-provided
 // OTTR_BOARD_URL (compose worker -> server address) wins. Off loopback the board files a card

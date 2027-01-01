@@ -1854,8 +1854,10 @@ export async function resolveTarget(
 	// The repo's default branch, when the server captured it from the pinned origin
 	// (OTTR-1572): a turn can rewrite `refs/remotes/origin/HEAD` (a loose symref in the
 	// turn-owned `.git/refs/remotes`) to any other origin branch and so choose the merge
-	// target, so the plantable symref read only runs while no capture exists.
-	if (defaultBranch !== null) {
+	// target, so the plantable symref read only runs while no capture exists. A stored
+	// name that fails hostileCaptureName counts as not captured (OTTR-1581): the same
+	// check the capture pass ran on the answer guards the value the store already holds.
+	if (defaultBranch !== null && !hostileCaptureName(defaultBranch)) {
 		return resolveLadderTarget(mainPath, fetch, originUrl, {
 			target: `origin/${defaultBranch}`,
 			remote: "origin",
@@ -3620,6 +3622,17 @@ export async function checkPinnedRemote(
 	return null;
 }
 
+/** OTTR-1581: the capture-name forms a hostile answer or a hostile store value could
+ * abuse: a bare `@` (HEAD itself), a rev-parse/reflog token (`x@{1}` resolves an older
+ * reflog entry through `origin/x@{1}^{commit}`), and the `ott/` prefix (the board's
+ * turn-owned branch namespace: a planted `refs/heads/ott/x` symref would redirect the
+ * merge-time fast-forward). The same check runs in two places: on the pinned origin's
+ * ls-remote answer (pinnedDefaultBranch), and on the capture value the store already
+ * holds (resolveTarget) — a stored name that fails it counts as not captured. */
+function hostileCaptureName(name: string): boolean {
+	return name === "@" || name.includes("@{") || name.startsWith("ott/");
+}
+
 /**
  * OTTR-1572: the origin's default branch, read over the pinned origin URL — the one
  * default-branch source a work turn cannot write. The clone's `refs/remotes/origin/HEAD`
@@ -3652,6 +3665,8 @@ export async function pinnedDefaultBranch(
 		// The name shape mirrors parseTargetBranch's rule and adds git's ref-syntax
 		// characters: a hostile server's symref answer must never form a glob refspec,
 		// an odd rev-parse token, or the canonical origin/<branch> target shape.
+		// hostileCaptureName (OTTR-1581) adds the forms the base shape check misses:
+		// `@{`, the bare `@`, and the turn-owned `ott/` namespace.
 		return name.length > 0 &&
 			name.length <= 200 &&
 			!/[\p{Cc}\s]/u.test(name) &&
@@ -3661,11 +3676,38 @@ export async function pinnedDefaultBranch(
 			!name.endsWith(".lock") &&
 			!name.includes("..") &&
 			!name.startsWith("origin/") &&
+			!hostileCaptureName(name) &&
 			!/[[\]:?*~^\\]/.test(name)
 			? name
 			: null;
 	}
 	return null;
+}
+
+/** OTTR-1581: one shared deadline for every boot capture. Each job's answer is taken when
+ * it arrives before the deadline; past the deadline the answer is discarded, and the
+ * project stays without a capture exactly as with a failed capture — the next boot asks
+ * again. The abandoned git child ends at its own 20 s cut. server.ts runs this before the
+ * targets, the recovery and Bun.serve, with one 5 s limit for all projects together. */
+export async function captureBootDefaultBranches(
+	jobs: { mainPath: string; originUrl: string }[],
+	limitMs: number,
+): Promise<(string | null)[]> {
+	const deadline = Date.now() + limitMs;
+	return Promise.all(
+		jobs.map(async ({ mainPath, originUrl }) => {
+			const capture = pinnedDefaultBranch(mainPath, originUrl).catch(
+				() => null,
+			);
+			// A capture that lands first wins; the timer still fires at the deadline and
+			// resolves a promise nobody awaits.
+			const { promise: timer, resolve: fireTimer } =
+				Promise.withResolvers<"timeout">();
+			setTimeout(fireTimer, Math.max(0, deadline - Date.now()), "timeout");
+			const winner = await Promise.race([capture, timer]);
+			return winner === "timeout" ? null : winner;
+		}),
+	);
 }
 
 /**
