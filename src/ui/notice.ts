@@ -18,17 +18,23 @@ function isNoticeDetailToken(token: string): boolean {
 
 /** A notice line's collapsed copy: detail tokens gone, repeated spaces
  * collapsed, and a connector word popped with a removed token so the line does
- * not end on a dangling preposition ("in /opt/x" goes as a unit). A removed
- * token keeps its trailing punctuation so its sentence end survives and the
- * next sentence does not merge into it; that punctuation drops when no kept
- * word precedes it (a line of detail tokens alone strips empty). */
+ * not end on a dangling preposition ("in /opt/x" goes as a unit). The line's
+ * leading label token ("ottr:", "app-2:", "worker-1:") names who has the fault
+ * and stays even when its shape matches a container name (OTTR-1626); a first
+ * token that holds "/" is still a path and goes. A removed token keeps its
+ * trailing punctuation so its sentence end survives and the next sentence does
+ * not merge into it; that punctuation drops when no kept word precedes it (a
+ * line of detail tokens alone strips empty). */
 function stripNoticeTokens(line: string): string {
 	let out = "";
 	// An arrow between two paths only relates them, so it goes with them.
 	const prose = line.replace(/(\/\S*) -> (?=\S*\/)/g, "$1 ");
+	let first = true;
 	for (const token of prose.split(/\s+/)) {
 		if (token === "") continue;
-		if (isNoticeDetailToken(token)) {
+		const label = first && token.endsWith(":") && !token.includes("/");
+		first = false;
+		if (!label && isNoticeDetailToken(token)) {
 			const punct = /[.,;:!?]+$/.exec(token)?.[0] ?? "";
 			const head = out.slice(out.lastIndexOf(" ") + 1);
 			if (

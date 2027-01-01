@@ -69,6 +69,25 @@ describe("shortNoticeText server labels (OTTR-1590)", () => {
 				"worker-a: killed 2 processes of ended runs: 123 bun; the run cgroup outlived its run",
 			),
 		).toBe("worker-a: killed 2 processes of ended runs: 123 bun;");
+		// A label that ends in -<number> matches the container-name shape, but
+		// as the line's leading label it names who has the fault (OTTR-1626).
+		expect(
+			shortNoticeText(
+				describeFinding("app-2", {
+					kind: "dirty",
+					files: ["src/a.ts"],
+				}),
+			),
+		).toBe("app-2: main checkout has uncommitted files:");
+		expect(
+			shortNoticeText(
+				"worker-1: killed 2 processes of ended runs: 123 bun; the run cgroup outlived its run",
+			),
+		).toBe("worker-1: killed 2 processes of ended runs: 123 bun;");
+		// A leading label that holds "/" is a path, not a label, and still goes.
+		expect(shortNoticeText("/srv/ottr-2: stale pid file 1234")).toBe(
+			"stale pid file 1234",
+		);
 	});
 
 	test("a prose dash stays, and only an arrow between two paths goes", () => {
