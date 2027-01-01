@@ -25,8 +25,10 @@ import {
 	longWaitFetchInit,
 	newJobId,
 	type ProcSpawn,
+	removeStagedTar,
 	runSandboxJob,
 	runSandboxViaBoard,
+	type SandboxJobResult,
 	sandboxRequestError,
 } from "./sandboxRun.ts";
 import { readTar } from "./vmRunner.ts";
@@ -339,6 +341,72 @@ describe("runSandboxJob", () => {
 		if (res.ok) throw new Error("expected a refusal");
 		expect(res.error).toContain("unreachable");
 		expect(existsSync(join(jobDir, "target.tar"))).toBe(false);
+	});
+
+	test("a failed staged-tar removal costs one warning, never the runner's answer", async () => {
+		const root = tmpRoot();
+		const jobDir = join(root, "ottr", "validate-jobs", "val-1763000000-keep");
+		const warnings: string[] = [];
+		const originalWarn = console.warn;
+		console.warn = (...line: unknown[]) => {
+			warnings.push(line.join(" "));
+		};
+		let res: SandboxJobResult | undefined;
+		try {
+			res = await runSandboxJob({
+				project: "ottr",
+				argv: ["true"],
+				fetchImpl: fakeFetch(200, JSON.stringify(guestResponse)).fetchImpl,
+				spawnImpl: spawnOk,
+				env: jobEnv(),
+				dataRoot: root,
+				idFactory: () => "val-1763000000-keep",
+				// The volume went read-only under the answer: the removal fails.
+				unlinkTar: () => {
+					throw Object.assign(new Error("read-only file system"), {
+						code: "EROFS",
+					});
+				},
+			});
+		} finally {
+			console.warn = originalWarn;
+		}
+		// The runner's answer stands; the failed cleanup never replaces it.
+		expect(res).toBeDefined();
+		if (!res) throw new Error("runSandboxJob threw");
+		expect(res.ok).toBe(true);
+		if (res.ok) expect(res.result.resultSource).toBe("guest");
+		// The staged tar stays, and the one warning names the path and the cause.
+		expect(existsSync(join(jobDir, "target.tar"))).toBe(true);
+		expect(warnings.length).toBe(1);
+		expect(warnings[0]).toContain(join(jobDir, "target.tar"));
+		expect(warnings[0]).toContain("read-only file system");
+	});
+
+	test("removeStagedTar: a missing file stays silent; a real failure warns and never throws", () => {
+		const root = tmpRoot();
+		const tar = join(root, "ottr", "validate-jobs", "nojob", "target.tar");
+		const warnings: string[] = [];
+		const originalWarn = console.warn;
+		console.warn = (...line: unknown[]) => {
+			warnings.push(line.join(" "));
+		};
+		try {
+			// Missing parents and file: ENOENT is fine, nothing is logged.
+			expect(() => removeStagedTar(root, tar)).not.toThrow();
+			expect(warnings).toEqual([]);
+			// Any other failure: one warning with the path, still no throw.
+			expect(() =>
+				removeStagedTar(root, tar, () => {
+					throw Object.assign(new Error("disk gone"), { code: "EIO" });
+				}),
+			).not.toThrow();
+		} finally {
+			console.warn = originalWarn;
+		}
+		expect(warnings.length).toBe(1);
+		expect(warnings[0]).toContain(tar);
+		expect(warnings[0]).toContain("disk gone");
 	});
 
 	test("packs the checkout's installed node_modules after the tree (OTTR-1167)", async () => {

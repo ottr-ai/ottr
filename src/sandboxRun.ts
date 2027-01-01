@@ -18,6 +18,7 @@ import { lstatSync, rmSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { childDatabaseEnv } from "./childEnv.ts";
+import { unlinkBelow } from "./confine.ts";
 import { projectTrustedLists } from "./trustedLists.ts";
 import {
 	cwdUnderTarget,
@@ -94,6 +95,10 @@ export interface SandboxJobOptions {
 	/** How long the job waits while every microVM of the runner is taken (its busy answer);
 	 *  absent, the busy answer is the error. */
 	busyWaitMs?: number;
+	/** The unlink primitive below the data root; defaults to unlinkBelow
+	 *  (src/confine.ts). removeStagedTar wraps it, so an injected failure costs
+	 *  the same one warning as a real one, under every uid. */
+	unlinkTar?: (anchor: string, file: string) => void;
 }
 
 export type SandboxJobResult =
@@ -128,6 +133,31 @@ function collectError(collect: string[]): string | null {
 			return `job.collect names must be relative paths without empty, "." or ".." parts (got "${name}")`;
 	}
 	return null;
+}
+
+/**
+ * OTTR-1693: removes the staged tar below the data root without resolving its
+ * parents again (unlinkBelow, src/confine.ts): a parent that became a link
+ * cannot redirect the removal, and a link at the file itself is removed as a
+ * link, never followed. A missing file is fine; any other failure is one
+ * warning that names the path, and never throws — the runner's answer or the
+ * staging error must win. The `remove` seam drives a failing removal in tests,
+ * under every uid.
+ */
+export function removeStagedTar(
+	dataRoot: string,
+	targetTar: string,
+	remove: (anchor: string, file: string) => void = unlinkBelow,
+): void {
+	try {
+		remove(dataRoot, targetTar);
+	} catch (err) {
+		// ENOENT is the fine case: nothing staged, or already gone. A link
+		// refusal, a busy volume, anything else: warn once, never throw.
+		if (err instanceof Error && "code" in err && err.code === "ENOENT") return;
+		const why = err instanceof Error ? err.message : String(err);
+		console.warn(`cannot remove the staged tar ${targetTar}: ${why}`);
+	}
 }
 
 /**
@@ -173,14 +203,10 @@ export async function runSandboxJob(
 		};
 
 	const id = (o.idFactory ?? newJobId)();
-	const runDir = join(
-		// OTTR_DATA_DIR is the board’s data dir (the compose stack sets it to /data);
-		// honoring it here keeps the tar on the volume the runner reads, on any layout.
-		o.dataRoot ?? env.OTTR_DATA_DIR ?? "/data",
-		project,
-		"validate-jobs",
-		id,
-	);
+	// OTTR_DATA_DIR is the board’s data dir (the compose stack sets it to /data);
+	// honoring it here keeps the tar on the volume the runner reads, on any layout.
+	const dataRoot = o.dataRoot ?? env.OTTR_DATA_DIR ?? "/data";
+	const runDir = join(dataRoot, project, "validate-jobs", id);
 	const targetTar = join(runDir, "target.tar");
 
 	const spawn = o.spawnImpl ?? defaultSpawn;
@@ -214,12 +240,8 @@ export async function runSandboxJob(
 	} catch (err) {
 		// OTTR-1693: a failed or partial staging write must not leave the tar
 		// behind (the disk-full case is where this leak bites hardest). The
-		// cleanup failure keeps the real error.
-		try {
-			rmSync(targetTar, { force: true });
-		} catch {
-			// nothing more to clean
-		}
+		// removal can warn; it never replaces the staging error.
+		removeStagedTar(dataRoot, targetTar, o.unlinkTar);
 		const why = err instanceof Error ? err.message : String(err);
 		return { ok: false, error: `cannot write ${targetTar} (${why})` };
 	}
@@ -346,7 +368,10 @@ export async function runSandboxJob(
 		if (dirCreated) {
 			if (o.cleanupDir === true)
 				rmSync(runDir, { recursive: true, force: true });
-			else rmSync(targetTar, { force: true });
+			// Never by path: the remover anchors at the data root, so a parent
+			// that became a link cannot redirect the removal, and a removal
+			// failure costs one warning, never the runner's answer.
+			else removeStagedTar(dataRoot, targetTar, o.unlinkTar);
 		}
 	}
 }

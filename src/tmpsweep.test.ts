@@ -472,4 +472,43 @@ describe("sweepValidateTargetTars", () => {
 	test("a missing data root returns nothing instead of throwing", () => {
 		expect(sweepValidateTargetTars(join(root, "absent-root"))).toEqual([]);
 	});
+
+	test("a validate-jobs that is a link to a folder outside stays closed", () => {
+		const dataRoot = mkdtempSync(join(tmpdir(), "sweepval-link1-"));
+		const outside = mkdtempSync(join(tmpdir(), "sweepval-out1-"));
+		try {
+			const oldTar = join(outside, "oldjob", "target.tar");
+			mkdirSync(join(outside, "oldjob"), { recursive: true });
+			writeFileSync(oldTar, "OUT");
+			utimesSync(oldTar, old, old);
+			mkdirSync(join(dataRoot, "proj"), { recursive: true });
+			symlinkSync(outside, join(dataRoot, "proj", "validate-jobs"));
+			// The link is refused at the walk, so nothing is swept anywhere.
+			expect(sweepValidateTargetTars(dataRoot)).toEqual([]);
+			// The old copy outside the data root survives.
+			expect(existsSync(oldTar)).toBe(true);
+		} finally {
+			for (const p of [dataRoot, outside])
+				rmSync(p, { recursive: true, force: true, maxRetries: 5 });
+		}
+	});
+
+	test("a job folder that is a link to a folder outside stays closed", () => {
+		const dataRoot = mkdtempSync(join(tmpdir(), "sweepval-link2-"));
+		const outside = mkdtempSync(join(tmpdir(), "sweepval-out2-"));
+		try {
+			const oldTar = join(outside, "oldjob", "target.tar");
+			mkdirSync(join(outside, "oldjob"), { recursive: true });
+			writeFileSync(oldTar, "OUT");
+			utimesSync(oldTar, old, old);
+			mkdirSync(join(dataRoot, "proj", "validate-jobs"), { recursive: true });
+			symlinkSync(outside, join(dataRoot, "proj", "validate-jobs", "linkjob"));
+			// The linked job folder skips; nothing outside the data root is hit.
+			expect(sweepValidateTargetTars(dataRoot)).toEqual([]);
+			expect(existsSync(oldTar)).toBe(true);
+		} finally {
+			for (const p of [dataRoot, outside])
+				rmSync(p, { recursive: true, force: true, maxRetries: 5 });
+		}
+	});
 });

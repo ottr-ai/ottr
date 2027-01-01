@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { type Dir, openBelow, withDir } from "./confine.ts";
 import { removeTree } from "./projectTree.ts";
 
 /** OTTR-754: 24 h. A top-level entry older than this goes, live holds aside. */
@@ -282,11 +283,14 @@ export interface SweptValidateTar {
  * a copy from a server that died mid-job, or from before that rule, stays
  * until this pass. It removes only a regular file named exactly "target.tar"
  * directly in a job folder of <dataRoot>/<project>/validate-jobs, and only
- * when the file's own mtime is at least AGE_MS old. Links are never followed:
- * a symlink named target.tar, and everything it points to, stays. result.json
- * and every other name, folder kind (omp-probe-jobs and the rest), and depth
- * stays. One unreadable or vanished entry skips; the pass never throws, so a
- * failed item only waits for the next hourly tick.
+ * when the file's own mtime is at least AGE_MS old. The walk opens every
+ * folder below the data root without following a link (src/confine.ts): a
+ * link at any level throws there and the entry skips, so nothing is deleted
+ * through a link to a folder outside the data root; a symlink named
+ * target.tar, and everything it points to, stays. result.json and every other
+ * name, folder kind (omp-probe-jobs and the rest), and depth stays. One
+ * unreadable or vanished entry skips; the pass never throws, so a failed item
+ * only waits for the next hourly tick.
  */
 export function sweepValidateTargetTars(dataRoot: string): SweptValidateTar[] {
 	const now = Date.now();
@@ -299,44 +303,59 @@ export function sweepValidateTargetTars(dataRoot: string): SweptValidateTar[] {
 	}
 	for (const project of projects) {
 		if (!project.isDirectory()) continue;
-		let jobs: Dirent[];
+		// The confine walk opens every component below the data root and follows
+		// no link: a validate-jobs or a job folder that is a link throws there,
+		// and the entry skips — nothing is deleted through a link to a folder
+		// outside the data root.
 		try {
-			jobs = readdirSync(join(dataRoot, project.name, "validate-jobs"), {
-				withFileTypes: true,
-			});
-		} catch {
-			continue; // no validate-jobs dir, or it vanished mid-pass
-		}
-		for (const job of jobs) {
-			if (!job.isDirectory()) continue;
-			const tarPath = join(
+			withDir(
 				dataRoot,
-				project.name,
-				"validate-jobs",
-				job.name,
-				"target.tar",
+				join(dataRoot, project.name, "validate-jobs"),
+				{},
+				(jobsDir) => {
+					for (const job of jobsDir.list()) {
+						let jobDir: Dir | null = null;
+						try {
+							jobDir = openBelow(jobsDir, job);
+							// The record keeps the lexical path; lstat and unlink run
+							// through the opened job folder (at), so no parent resolves
+							// again, and a swap between the two calls can only ever
+							// touch the one name inside this folder.
+							const atTar = jobDir.at("target.tar");
+							let st: Stats;
+							try {
+								// lstat: a link named target.tar never counts as the copy.
+								st = lstatSync(atTar);
+							} catch {
+								continue; // no tar staged here, or it vanished mid-pass
+							}
+							if (!st.isFile() || now - st.mtimeMs < AGE_MS) continue;
+							const bytes = st.size;
+							try {
+								unlinkSync(atTar);
+							} catch {
+								continue; // busy or gone: the next sweep retries
+							}
+							swept.push({
+								project: project.name,
+								job,
+								path: join(
+									dataRoot,
+									project.name,
+									"validate-jobs",
+									job,
+									"target.tar",
+								),
+								bytes,
+							});
+						} catch {
+						} finally {
+							jobDir?.close();
+						}
+					}
+				},
 			);
-			let st: Stats;
-			try {
-				// lstat: a link named target.tar never counts as the copy.
-				st = lstatSync(tarPath);
-			} catch {
-				continue; // no tar staged here, or it vanished mid-pass
-			}
-			if (!st.isFile() || now - st.mtimeMs < AGE_MS) continue;
-			const bytes = st.size;
-			try {
-				unlinkSync(tarPath);
-			} catch {
-				continue; // busy or gone: the next sweep retries
-			}
-			swept.push({
-				project: project.name,
-				job: job.name,
-				path: tarPath,
-				bytes,
-			});
-		}
+		} catch {}
 	}
 	return swept;
 }
