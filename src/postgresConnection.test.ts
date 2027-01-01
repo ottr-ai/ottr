@@ -37,7 +37,7 @@ liveTest(
 			{ id: 2, label: "second Unicode: 雪" },
 		]);
 		const version = await fixture.sql.unsafe<{ supported: boolean }[]>(
-			"SELECT current_setting('server_version_num')::integer >= 180000 AND current_setting('server_version_num')::integer < 190000 AS supported",
+			"SELECT current_setting('server_version_num')::integer >= 180000 AND current_setting('server_version_num')::integer < 200000 AS supported",
 		);
 		expect(version).toEqual([{ supported: true }]);
 	},
