@@ -18374,8 +18374,14 @@ Do not push: the server pushes with its stored credentials.`;
 	}
 
 	/** OTTR-454: live runs per runner for GET /api/drain. A worker turn's entry carries the
-	 * dispatched worker's url, a run taken over after a restart too; a local run (merge,
-	 * retro, board check, local spawn) has none. */
+	 *  dispatched worker's url, a run taken over after a restart too; a local run (merge,
+	 *  retro, board check, local spawn) has none.
+	 *
+	 *  OTTR-1672: the preparing count carries only claims without a live run — the claim
+	 *  key, or its :check / :workcheck run. A dispatch still in progress and a settle
+	 *  awaiting its git (the root test gate among it) keep their claim, so an update's
+	 *  idle rule sees them; a run the live counters already carry does not block a second
+	 *  time through its claim. */
 	function runnerTurns(): {
 		local: number;
 		workers: Record<string, number>;
@@ -18390,7 +18396,13 @@ Do not push: the server pushes with its stored credentials.`;
 				workers[host] = (workers[host] ?? 0) + 1;
 			}
 		}
-		return { local, workers, preparing: preparing.size };
+		const claims = [...preparing].filter(
+			(key) =>
+				!running.has(key) &&
+				!running.has(`${key}:check`) &&
+				!running.has(`${key}:workcheck`),
+		).length;
+		return { local, workers, preparing: claims };
 	}
 
 	return {

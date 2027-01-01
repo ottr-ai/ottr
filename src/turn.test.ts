@@ -35589,10 +35589,11 @@ describe("per-runner drain gates (OTTR-454)", () => {
 		void loop.runTurn(store.name, second.id);
 		await flushPromises();
 		// Two live runs share worker-a's hostname, and the local check counts apart.
+		// OTTR-1672: all three claims have a live run, so none counts as preparing.
 		expect(loop.runnerTurns()).toEqual({
 			local: 1,
 			workers: { "worker-a": 2 },
-			preparing: 3,
+			preparing: 0,
 		});
 	});
 });
@@ -53021,5 +53022,130 @@ describe("mutation cache git snapshot (OTTR-1488)", () => {
 		expect(await logText(store, review.id)).toContain(
 			"! mutation cache snapshot failed: local main (abc1234) is not origin/main (def5678)",
 		);
+	});
+});
+
+describe("runnerTurns preparing (OTTR-1672)", () => {
+	test("a live run covers its card's claim: preparing stays 0", async () => {
+		const store = await freshStore();
+		const record = baseRecord();
+		const task = await store.createTask("work please");
+		const { promise: started, resolve: markStarted } =
+			Promise.withResolvers<void>();
+		const { promise: gate, resolve: releaseDone } =
+			Promise.withResolvers<RunResult>();
+		const loop = holdFollowUps(
+			new Map([[store.name, fakeProject(store)]]),
+			fakeOps(record, {
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					markStarted();
+					return {
+						pid: 4242,
+						done: gate,
+						kill: async () => {
+							record.killed = true;
+						},
+					};
+				},
+			}),
+		);
+		const run = loop.runTurn(store.name, task.id);
+		await started;
+		// One macrotask: runTurn's continuation registers the entry after startRun
+		// returned, so the claim and the entry live together now.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const key = `${store.name}/${task.id}`;
+		expect(loop.running.has(key)).toBe(true);
+		// The live counters carry the run, so its claim must not block a second
+		// time (red before OTTR-1672: preparing counted the claim again).
+		expect(loop.runnerTurns().preparing).toBe(0);
+		releaseDone(runResult({}));
+		await run;
+	});
+
+	test("a starting claim without its run handle yet counts as preparing", async () => {
+		const store = await freshStore();
+		const record = baseRecord();
+		const task = await store.createTask("work please");
+		const { promise: started, resolve: markStarted } =
+			Promise.withResolvers<void>();
+		const { promise: gate, resolve: releaseDone } =
+			Promise.withResolvers<RunResult>();
+		const loop = holdFollowUps(
+			new Map([[store.name, fakeProject(store)]]),
+			fakeOps(record, {
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					// The dispatch is in progress: the claim holds the card, no run
+					// entry exists yet, so an update's idle rule must see busy.
+					const key = `${store.name}/${task.id}`;
+					expect(loop.running.has(key)).toBe(false);
+					expect(loop.runnerTurns().preparing).toBe(1);
+					markStarted();
+					return {
+						pid: 4242,
+						done: gate,
+						kill: async () => {
+							record.killed = true;
+						},
+					};
+				},
+			}),
+		);
+		const run = loop.runTurn(store.name, task.id);
+		await started;
+		releaseDone(runResult({}));
+		await run;
+	});
+
+	test("a merge settle with its run done still counts as preparing", async () => {
+		const store = await freshStore();
+		const record = baseRecord();
+		const task = await store.createTask("merge please");
+		await store.updateTask(task.id, { stage: "merging" });
+		const loop = holdFollowUps(
+			new Map([[store.name, fakeProject(store)]]),
+			fakeOps(record, {
+				targetSha: async (_mainPath: string, ref: string) =>
+					ref === "origin/main" || ref === "refs/remotes/origin/main"
+						? "abc123"
+						: "branch-tip",
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {
+							record.killed = true;
+						},
+					};
+				},
+				runRootTestGate: async () => ({
+					ok: true as const,
+					totalMs: 1,
+					jobs: 0,
+				}),
+				serverMergePush: async () => {
+					// The run's `done` resolved and the settle owns the card; its
+					// claim must still hold every runner busy — the root gate runs
+					// inside this window (red before OTTR-1672 only for a rule that
+					// filters covered claims without this window in mind).
+					expect(loop.runnerTurns().preparing).toBe(1);
+					return { status: "pushed" as const, output: "" };
+				},
+			}),
+		);
+
+		await loop.runTurn(store.name, task.id);
+		expect((await store.getTask(task.id))?.stage).toBe("done");
 	});
 });

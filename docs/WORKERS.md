@@ -210,8 +210,12 @@ omp. Two parts do the work:
    A deployment that runs a published release image (`OTTR_IMAGE=ghcr.io/ottr-ai/ottr:<tag>`,
    [README, Docker Compose, latest release](../README.md#docker-compose-latest-release))
    updates by moving its image tag. Neither host script runs there.
-   The one-shot updater fast-forwards `main` and builds the image, then it
-   rolls the stack one runner at a time. Each build stamps the deployed
+   The one-shot updater fast-forwards `main` and builds the image, asks GitHub's
+   CI for the suite result of that commit (spec: `docs/specs/image-proof-roll.md`),
+   and only then rolls the stack one runner at a time. Before the run-end prune it
+   tags every image a container of the daemon uses, so a used image cannot
+   disappear, and the board's preparing count only carries claims without a live
+   run. Each build stamps the deployed
    commit's version into the image as `OTTR_VERSION`: the
    `git describe --tags --match "v[0-9]*"` output for that commit (`vX.Y.Z`,
    or `vX.Y.Z-N-g<sha>` past the tag), or the short commit sha when no

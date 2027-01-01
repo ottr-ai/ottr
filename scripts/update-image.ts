@@ -889,26 +889,176 @@ async function preflightAndRead(
 	return { head, omp, version, commits };
 }
 
-/** Builds the server image and deploys the sidecar checkouts; a number stops the run. */
-async function buildAndSidecars(
+/** Builds the server image; compose reads ${OTTR_VERSION} for the build arg from this
+ *  process env. Null when the build worked; else the run's exit code. */
+async function buildServerImage(
 	d: Deps,
 	compose: string[],
-	repo: string,
 	version: string,
-	running: string[],
 	stop: (why: string) => number,
 ): Promise<number | null> {
-	// compose reads ${OTTR_VERSION} for the build arg from this process env.
 	process.env.OTTR_VERSION = version;
 	const build = await d.docker("compose", ...compose, "build", "server");
 	if (build.code !== 0) {
 		d.log(build.out.trim().split("\n").slice(-10).join("\n"));
 		return stop("the image does not build; the stack keeps the old one");
 	}
-	// Services a host-only override builds from another local git checkout (the compose
-	// files in this repo name none) deploy on their own (deploySidecar).
-	for (const s of await sidecarCheckouts(d, compose, repo, running))
-		await deploySidecar(d, compose, s);
+	return null;
+}
+
+/** The CI gate's one gh answer: a run still queued or in progress is running, a completed
+ *  run is green only on success, and anything else (a shape gh does not send) is broken. */
+type CiAnswer = { state: "green" | "red" | "running" | "broken"; url: string };
+
+/** Parses gh run list's --json answer for the commit the build holds: at most one run. */
+const ciAnswer = (out: string): CiAnswer => {
+	const none = (state: CiAnswer["state"]): CiAnswer => ({ state, url: "" });
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(out);
+	} catch {
+		return none("broken");
+	}
+	if (!Array.isArray(parsed) || parsed.length > 1) return none("broken");
+	const run = parsed[0] as
+		| { status?: unknown; conclusion?: unknown; url?: unknown }
+		| null
+		| undefined;
+	if (run === undefined) return none("running"); // no run for the commit yet
+	if (run === null || typeof run.status !== "string") return none("broken");
+	if (run.status === "completed")
+		return {
+			state: run.conclusion === "success" ? "green" : "red",
+			url: typeof run.url === "string" ? run.url : "",
+		};
+	if (run.status === "queued" || run.status === "in_progress")
+		return none("running");
+	return none("broken");
+};
+
+const CI_GATE_POLL_MS = 60_000;
+const CI_GATE_LIMIT_MS = 25 * 60_000;
+
+/**
+ * The CI suite gate (docs/specs/image-proof-roll.md): gh in the server container asks
+ * ci.yml for the run of the commit the build holds, all jobs. GitHub already runs the
+ * suite in the image on every push, so the deploy reuses that result instead of running
+ * the suite again on the host. Green continues; red records the failed-update notice
+ * (the canary-rollback record) and keeps the old stack; a run still in progress is asked
+ * again every 60 s for at most 25 minutes, then the run ends and the next hourly run
+ * asks again; no answer keeps the old stack with the reason in the log. It covers the
+ * workers, the vm-runner, and the server, and runs before any container change. Null
+ * when the deploy may go on; else the run's exit code.
+ */
+async function ciGate(
+	d: Deps,
+	compose: string[],
+	commit: string,
+): Promise<number | null> {
+	const short = commit.slice(0, 12);
+	const deadline = d.now() + CI_GATE_LIMIT_MS;
+	for (;;) {
+		const r = await serverSh(
+			d,
+			compose,
+			`gh run list --workflow ci.yml --commit ${commit} --limit 1 --json conclusion,status,url`,
+		);
+		if (r.code !== 0) {
+			const why = r.out.trim().split("\n").find(Boolean) ?? "gh gave no answer";
+			d.log(
+				`stopped: the CI result is unavailable: ${why}; the stack keeps the old one`,
+			);
+			return 1;
+		}
+		const a = ciAnswer(r.out);
+		if (a.state === "green") return null;
+		if (a.state === "red") {
+			d.log(
+				`stopped: the CI suite of ${short} is red${a.url ? `: ${a.url}` : ""}; the stack keeps the old one`,
+			);
+			await rollbackRecord(
+				d,
+				compose,
+				"failed",
+				`the CI suite of the new image (${short}) is red`,
+				a.url,
+			);
+			return 1;
+		}
+		if (a.state === "broken") {
+			d.log(
+				"stopped: the CI result is unavailable: the answer does not parse; the stack keeps the old one",
+			);
+			return 1;
+		}
+		if (d.now() + CI_GATE_POLL_MS > deadline) {
+			d.log(
+				`stopped: the CI suite of ${short} is still running; the stack keeps the old one, the next run asks again`,
+			);
+			return 1;
+		}
+		await d.wait(CI_GATE_POLL_MS);
+	}
+}
+
+/**
+ * The keep pass before the run-end prune (docs/specs/image-proof-roll.md): every image
+ * any container of this daemon uses — stopped containers and other projects included —
+ * gets the tag ottr-keep:<first 12 id characters>, and keep tags no container uses go,
+ * so the next prune reclaims them. Under the containerd store an image that a container
+ * uses but that no tag names counts as dangling, and a prune deletes it — the
+ * 2026-12-26 rollback loss. Null when the prune may run; else the prune skips this run.
+ */
+async function keepDaemonImages(d: Deps): Promise<number | null> {
+	const ps = await d.docker("ps", "-a", "--format", "{{.ID}}");
+	if (ps.code !== 0) {
+		d.log("the keep pass cannot list the containers: the prune skips this run");
+		return 1;
+	}
+	const used = new Set<string>();
+	for (const c of ps.out
+		.split("\n")
+		.map((s) => s.trim())
+		.filter(Boolean)) {
+		const img = await d.docker("inspect", "-f", "{{.Image}}", c);
+		if (img.code !== 0) {
+			d.log(
+				`the keep pass cannot read the image of container ${c}: the prune skips this run`,
+			);
+			return 1;
+		}
+		const id = img.out.trim().replace(/^sha256:/, "");
+		if (/^[0-9a-f]{12,64}$/.test(id)) used.add(id.slice(0, 12));
+	}
+	for (const id of used) {
+		const t = await d.docker("image", "tag", `sha256:${id}`, `ottr-keep:${id}`);
+		if (t.code !== 0) {
+			d.log(`the keep tag for ${id} failed: the prune skips this run`);
+			return 1;
+		}
+	}
+	const ls = await d.docker(
+		"images",
+		"ottr-keep",
+		"--format",
+		"{{.ID}} {{.Repository}}:{{.Tag}}",
+	);
+	if (ls.code !== 0) {
+		d.log("the keep pass cannot list the keep tags: the prune skips this run");
+		return 1;
+	}
+	for (const line of ls.out
+		.split("\n")
+		.map((s) => s.trim())
+		.filter(Boolean)) {
+		const [id, tag] = line.split(/\s+/);
+		if (tag === undefined || id === undefined || used.has(id)) continue;
+		const rm = await d.docker("image", "rmi", tag);
+		if (rm.code !== 0)
+			d.log(
+				`the unused keep tag ${tag} cannot go: the next prune reclaims nothing for it`,
+			);
+	}
 	return null;
 }
 
@@ -3087,19 +3237,23 @@ async function deployMain(
 	const services = await runningServices(d, compose, stop);
 	if (typeof services === "number") return services;
 
-	const built = await buildAndSidecars(
-		d,
-		compose,
-		repo,
-		meta.version,
-		services,
-		stop,
-	);
+	const built = await buildServerImage(d, compose, meta.version, stop);
 	if (built !== null) return built;
 
 	const serverWasRunning = services.includes("server");
 	const vmBuilt = await buildVmRunner(d, compose, meta.version, services, stop);
 	if (vmBuilt !== null) return vmBuilt;
+
+	// The CI gate (docs/specs/image-proof-roll.md): GitHub already ran the suite in
+	// the image on this push. Before any container change — the sidecars below are
+	// the first — one answer covers the workers, the vm-runner, and the server.
+	const gate = await ciGate(d, compose, meta.head);
+	if (gate !== null) return gate;
+
+	// Services a host-only override builds from another local git checkout (the compose
+	// files in this repo name none) deploy on their own (deploySidecar).
+	for (const s of await sidecarCheckouts(d, compose, repo, services))
+		await deploySidecar(d, compose, s);
 
 	const seed = await seedBoard(d, compose, repo, env, serverWasRunning);
 
@@ -3136,13 +3290,17 @@ async function deployMain(
 		);
 		await recordDeployed(d, compose, meta.head);
 	}
-	await d.docker(
-		"image",
-		"prune",
-		"--force",
-		"--filter",
-		"label=ottr.image=worker",
-	);
+	// The keep tags first (docs/specs/image-proof-roll.md): the prune removes dangling
+	// images only, and under the containerd store an untagged image that a container
+	// uses is dangling. A failed pass skips the prune this run.
+	if ((await keepDaemonImages(d)) === null)
+		await d.docker(
+			"image",
+			"prune",
+			"--force",
+			"--filter",
+			"label=ottr.image=worker",
+		);
 	if (rolled.settled)
 		d.log(`the stack runs main at ${meta.head} with omp ${meta.omp}`);
 	else await reportRestartWait(d, compose, meta.head, meta.omp, repo);
