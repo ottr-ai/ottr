@@ -20760,6 +20760,12 @@ describe("dependsOn edit and back to todo (OTTR-1318)", () => {
 			await s.store.updateTask(a.id, { starred: true });
 			expect((await health())?.chain).toEqual([a.id, b.id]);
 			expect(compute).toHaveBeenCalledTimes(1);
+			const explained = await m.call(dependsOnRoute(s.entry.name, b.id), {
+				dependsOn: [a.id],
+				dependsWhy: { [a.id]: { kind: "result", text: "b reads a's table" } },
+			});
+			expect(explained.status).toBe(200);
+			expect((await health())?.withoutReason).toBe(0);
 
 			// A card of another project and a backlog card hold their followers too. The
 			// store reads a lower-case prefix as upper case, and so does the health.

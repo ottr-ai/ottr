@@ -10,6 +10,8 @@ export interface HealthCard {
 	id: string;
 	queued: boolean;
 	dependsOn: readonly string[];
+	/** How many of them carry no reason (Task.dependsWhy). */
+	unexplained: number;
 }
 
 /** The card time while fewer than MIN_DONE done cards carry one. */
@@ -158,7 +160,6 @@ export function projectHealth(
 						on: ids[costly[1]]!,
 						days: (saved * hours) / 24,
 					},
-		// Part 2 of the spec gives a dependency its reason; until then none has one.
-		withoutReason: edges.length,
+		withoutReason: cards.reduce((sum, c) => sum + c.unexplained, 0),
 	};
 }

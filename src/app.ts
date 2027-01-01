@@ -6966,12 +6966,17 @@ export async function createApp(deps: AppDeps) {
 			for (const t of rows.values()) {
 				if (t.cancelledAt !== null || !countsForHealth(t)) continue;
 				if (t.stage === "done") done.push(t);
-				else if (t.stage !== "backlog")
+				else if (t.stage !== "backlog") {
+					const dependsOn = waitingOn([], t, foreign).map((d) => d.id);
 					cards.push({
 						id: t.id,
 						queued: t.state === "queued",
-						dependsOn: waitingOn([], t, foreign).map((d) => d.id),
+						dependsOn,
+						unexplained: dependsOn.filter(
+							(id) => t.dependsWhy?.[id] === undefined,
+						).length,
 					});
+				}
 			}
 			const atOnce = Math.min(
 				settings.maxParallel ?? Number.POSITIVE_INFINITY,

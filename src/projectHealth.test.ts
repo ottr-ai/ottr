@@ -14,6 +14,7 @@ const card = (id: string, ...dependsOn: string[]): HealthCard => ({
 	id,
 	queued: true,
 	dependsOn,
+	unexplained: dependsOn.length,
 });
 
 const edgesOf = (cards: readonly HealthCard[]): Edge[] =>
@@ -81,16 +82,18 @@ const graph = fc
 		fc.record({
 			deps: fc.array(fc.nat(99), { maxLength: 3 }),
 			queued: fc.boolean(),
+			unexplained: fc.nat(3),
 			place: fc.nat(),
 		}),
 		{ minLength: 1, maxLength: 10 },
 	)
 	.map((rows) =>
 		rows
-			.map(({ deps, queued, place }, i) => ({
+			.map(({ deps, queued, unexplained, place }, i) => ({
 				place,
 				id: `C${i}`,
 				queued,
+				unexplained,
 				// Card 0 has no earlier card, so it can wait only for outside cards.
 				dependsOn: deps.flatMap((d) =>
 					d >= 85 ? [`X${d % 3}`] : i > 0 ? [`C${d % i}`] : [],
@@ -106,6 +109,7 @@ describe("projectHealth", () => {
 			id: c.id,
 			queued: c.state === "queued",
 			dependsOn: c.dependsOn,
+			unexplained: c.dependsOn.length,
 		}));
 		const health = projectHealth(cards, fixture.atOnce, fixture.hoursPerCard)!;
 		expect([fixture.atOnce, fixture.hoursPerCard]).toEqual([7, 6.7]);
@@ -145,7 +149,9 @@ describe("projectHealth", () => {
 							.map((c) => c.id),
 					);
 					expect(health.atOnce).toBe(atOnce);
-					expect(health.withoutReason).toBe(edges.length);
+					expect(health.withoutReason).toBe(
+						cards.reduce((sum, c) => sum + c.unexplained, 0),
+					);
 
 					const total = slowRounds(cards, atOnce);
 					const saving = (cut: Edge) => total - slowRounds(cards, atOnce, cut);
