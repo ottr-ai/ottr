@@ -3523,7 +3523,10 @@ const PNG_STEER_IMAGE = "iVBORw0KGgo=";
 /** A real app over the given projects, so the steer-route tests drive applySteer against
  * the loop's own store. close() stops the server, closes the app and the global store,
  * and removes the temp dir. */
-async function steerFixture(projects: Map<string, TurnProject>) {
+async function steerFixture(
+	projects: Map<string, TurnProject>,
+	deps: Partial<Parameters<typeof createApp>[0]> = {},
+) {
 	const dir = mkdtempSync(join(tmpdir(), "turn-test-"));
 	const gstore = await GlobalStore.open(join(dir, "g"));
 	const app = await createApp({
@@ -3552,23 +3555,19 @@ async function steerFixture(projects: Map<string, TurnProject>) {
 			projectOrder: [],
 		},
 		serverRef: { current: undefined },
+		...deps,
 	});
 	const server = Bun.serve({ port: 0, ...app.serveOptions });
 	app.serverRef.current = server; // api() reads the connection's address through it
-	return {
-		close: async () => {
-			server.stop(true);
-			await app.close();
-			await gstore.close();
-			rmSync(dir, { recursive: true, force: true });
-		},
-		steer: async (
+	const post =
+		(action: string) =>
+		async (
 			project: string,
 			id: string,
 			body: Record<string, unknown>,
 		): Promise<Response> =>
 			await fetch(
-				new URL(`/api/projects/${project}/tasks/${id}/steer`, server.url),
+				new URL(`/api/projects/${project}/tasks/${id}/${action}`, server.url),
 				{
 					method: "POST",
 					headers: {
@@ -3579,7 +3578,16 @@ async function steerFixture(projects: Map<string, TurnProject>) {
 					},
 					body: JSON.stringify(body),
 				},
-			),
+			);
+	return {
+		close: async () => {
+			server.stop(true);
+			await app.close();
+			await gstore.close();
+			rmSync(dir, { recursive: true, force: true });
+		},
+		steer: post("steer"),
+		reply: post("reply"),
 	};
 }
 
@@ -8257,6 +8265,184 @@ describe("turn release delta reviews", () => {
 		expect(after.state).toBe("queued");
 		expect(after.pendingBy).toBe("supervisor");
 		expect(after.pendingPrompt).toContain("Delta review of release v2.0.0");
+	});
+
+	const closers: (() => Promise<void>)[] = [];
+	afterEach(async () => {
+		for (const close of closers.splice(0)) await close();
+	});
+
+	/** A release at the round bound over a real pinned origin: main holds the reviewed
+	 * commit and one late commit. Every Git read, the publish, the store and the reply
+	 * route are real; only gh is a fake that keeps the notes it gets. */
+	async function movedRelease(
+		settings: Parameters<ProjectStore["setSettings"]>[0] = {},
+	) {
+		const record = baseRecord();
+		const notes: string[] = [];
+		const gh = async (args: string[]) => {
+			if (args[1] === "view") return { code: 1, stdout: "", stderr: "" };
+			notes.push(args[args.indexOf("--notes") + 1] ?? "");
+			return { code: 0, stdout: "", stderr: "" };
+		};
+		const github = "https://github.com/ottr-ai/lumen";
+		const ops = fakeOps(record, {
+			resolveTarget: realResolveTarget,
+			targetContains: realTargetContains,
+			lateCommits: realLateCommits,
+			publishRelease: (o: Parameters<TurnOps["publishRelease"]>[0]) =>
+				realPublishRelease({ ...o, github, gh }),
+		});
+		const store = await freshStore();
+		const git = (...args: string[]): string =>
+			execFileSync("git", args, {
+				cwd: store.path,
+				encoding: "utf8",
+				env: fixtureGitEnv(),
+			}).trim();
+		const [c1 = "", c2 = ""] = realRepo(store.path, [
+			"feat: seed",
+			"feat: late",
+		]);
+		const origin = mkdtempSync(join(tmpdir(), "turn-test-origin-"));
+		dirs.push(origin);
+		git("init", "-q", "--bare", "-b", "main", origin);
+		git("remote", "add", "origin", origin);
+		git("push", "-q", "origin", "main");
+		const wt = join(store.worktreesDir, "r1");
+		git("worktree", "add", "-q", wt, "-b", "ott/r1", c1);
+		const pin = { originUrl: origin, targetBranch: "main" };
+		await store.setSettings({ ...pin, ...settings });
+		const { id } = await heldRelease(store, { base: c1, wt, deltaReviews: 3 });
+		/** One server process: a turn loop and the routes over it. */
+		const boot = async (s: ProjectStore) => {
+			const e = { ...fakeProject(s), target: "origin/main" };
+			const projects = new Map([[s.name, e]]);
+			const loop = holdFollowUps(projects, ops);
+			const { approveReviewedPublish } = loop;
+			const app = await steerFixture(projects, { approveReviewedPublish });
+			closers.push(app.close);
+			/** The schedule tick, until the card parks or is done. */
+			const tick = async () => {
+				await loop.schedule();
+				await settled(s, id);
+				return (await s.getTask(id))!;
+			};
+			/** The reply through the real route, then the card it left. */
+			const reply = async (text: string) => {
+				expect((await app.reply(s.name, id, { text })).status).toBe(200);
+				return (await s.getTask(id))!;
+			};
+			return { loop, tick, reply };
+		};
+		// The commits that the annotated tags on origin name.
+		const tags = () => git("ls-remote", "--tags", origin, "refs/tags/*^{}");
+		const option = `Publish the reviewed commit ${c1.slice(0, 7)}`;
+		return { record, notes, store, git, c1, c2, id, boot, tags, option };
+	}
+
+	test("the answer to the bound's question publishes the reviewed commit without a turn (OTTR-1675)", async () => {
+		const f = await movedRelease();
+		const board = await f.boot(f.store);
+		const parked = await board.tick();
+		expect(parked.needsReason).toContain("Delta review bound:");
+		const question = `The target moved past the reviewed commit ${f.c1.slice(0, 7)}. Publish v2.0.0 from it?`;
+		const description = "The 1 newer commits come with the next release.";
+		expect(parked.asked).toHaveLength(1);
+		expect(parked.asked?.[0]).toMatchObject({
+			question,
+			options: [{ label: f.option, description }],
+		});
+
+		// The drawer's wire line for a question.
+		const held = await board.reply(`For "${question}": ${f.option}`);
+		expect(held).toMatchObject({
+			stage: "merging",
+			state: "idle",
+			asked: null,
+		});
+		expect((await board.tick()).stage).toBe("done");
+		expect(f.tags()).toBe(`${f.c1}\trefs/tags/v2.0.0^{}`);
+		expect(f.notes).toHaveLength(1);
+		expect(f.notes[0]).toContain("seeded note");
+		expect(f.notes[0]).not.toContain("late");
+		expect(f.record.runs).toHaveLength(0);
+	});
+
+	test("an approved commit that left the target publishes nothing (OTTR-1675)", async () => {
+		const f = await movedRelease();
+		const board = await f.boot(f.store);
+		await board.tick();
+		const orphan = f.git("commit-tree", `${f.c2}^{tree}`, "-m", "rewritten");
+		f.git("push", "-q", "-f", "origin", `${orphan}:refs/heads/main`);
+		await board.reply(f.option);
+		const parked = await board.tick();
+		expect(parked.state).toBe("needs_you");
+		expect(parked.needsReason).toContain(
+			`cannot prove that the target's head ${orphan.slice(0, 7)} contains the reviewed commit ${f.c1.slice(0, 7)}`,
+		);
+		expect(f.tags()).toBe("");
+		expect(f.git("tag", "-l")).toBe("");
+		// The failed attempt spent the approval: the next tick asks again.
+		await f.store.updateTask(f.id, { stage: "merging", state: "idle" });
+		expect((await board.tick()).asked?.[0]?.options[0]?.label).toBe(f.option);
+	});
+
+	test("an answer for an older base, or an agent's own question, approves nothing (OTTR-1675)", async () => {
+		const f = await movedRelease();
+		const board = await f.boot(f.store);
+		const { asked } = await board.tick();
+		// The base moved on after the question: the answer names the older commit.
+		await f.store.updateTask(f.id, { base: f.c2 });
+		expect((await board.reply(f.option)).state).toBe("queued");
+
+		// The same question from an agent's ask tool: the turn row holds it.
+		const ask = { state: "needs_you", pendingPrompt: null, asked } as const;
+		await f.store.updateTask(f.id, { ...ask, base: f.c1 });
+		const turn = await f.store.startTurn(f.id, "work", "review", null);
+		const question = asked?.[0]?.question ?? null;
+		await f.store.finishTurn(turn.id, { endedAt: Date.now(), question });
+		expect((await board.reply(f.option)).pendingPrompt).toBe(f.option);
+		// Its turn settles through the same gate: the board asks, and nothing ships.
+		await board.loop.runTurn(f.store.name, f.id);
+		await settled(f.store, f.id);
+		expect((await f.store.getTask(f.id))?.asked).toEqual(asked);
+		expect(f.tags()).toBe("");
+		// A delta review that the drawer starts instead clears the question.
+		await f.store.updateTask(f.id, { deltaReviews: 0 });
+		await board.loop.queueDeltaReview(f.store.name, f.id, f.c2, 1);
+		const queued = await f.store.getTask(f.id);
+		expect(queued).toMatchObject({ state: "queued", asked: null });
+	});
+
+	test("a project with a release command gets no question (OTTR-1675)", async () => {
+		const f = await movedRelease({ releaseCommand: "false" });
+		const parked = await (await f.boot(f.store)).tick();
+		expect(parked.needsReason).toContain("Delta review bound:");
+		expect(parked.asked).toBeNull();
+	});
+
+	test("a restart between the answer and the publish asks again, and one tag exists (OTTR-1675)", async () => {
+		const f = await movedRelease({ autoDeltaReview: false });
+		// The offer park asks the same question as the bound.
+		await f.store.updateTask(f.id, { deltaReviews: 0 });
+		const before = await f.boot(f.store);
+		expect((await before.tick()).needsReason).toContain("Delta review offer:");
+		expect((await before.reply(f.option)).state).toBe("idle");
+		await closers.pop()?.();
+		stores.splice(stores.indexOf(f.store), 1);
+		await f.store.close();
+
+		const reopened = await ProjectStore.open(f.store.path);
+		stores.push(reopened);
+		const after = await f.boot(reopened);
+		const again = await after.tick();
+		expect(again.state).toBe("needs_you");
+		expect(again.asked?.[0]?.options[0]?.label).toBe(f.option);
+		expect(f.tags()).toBe("");
+		await after.reply(f.option);
+		expect((await after.tick()).stage).toBe("done");
+		expect(f.tags()).toBe(`${f.c1}\trefs/tags/v2.0.0^{}`);
 	});
 
 	test("a queued-but-never-run round does not shrink the next delta's range", async () => {

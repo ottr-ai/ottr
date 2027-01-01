@@ -1218,8 +1218,10 @@ async function tagReleasePart(
 /** The base for the release tag's LFS scan (OTTR-1058): the target's tracking tip when
  * it is an ancestor of the tag — the release's normal state, the tag riding the target
  * tip the merge push already landed — so the scan covers only what the tag adds. A tag
- * on a commit origin does not hold, or a missing tracking ref, returns null (the whole
- * history; the pointer size pre-pass bounds the read). */
+ * on an older commit of the target returns itself: origin holds all of it, so nothing
+ * is left to scan (OTTR-1675). A tag on a commit origin does not hold, or a missing
+ * tracking ref, returns null (the whole history; the pointer size pre-pass bounds the
+ * read). */
 async function releaseLfsBase(
 	mainPath: string,
 	target: string | null,
@@ -1234,6 +1236,11 @@ async function releaseLfsBase(
 		mainPath,
 	);
 	if (tip.code !== 0) return null;
+	const held = await git(
+		["merge-base", "--is-ancestor", tagSha, tip.stdout.trim()],
+		mainPath,
+	);
+	if (held.code === 0) return tagSha;
 	const anc = await git(
 		["merge-base", "--is-ancestor", tip.stdout.trim(), tagSha],
 		mainPath,

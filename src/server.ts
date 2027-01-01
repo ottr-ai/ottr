@@ -1552,6 +1552,9 @@ const app = await createApp({
 	// compare-and-set (docs/specs/release-delta-review.md).
 	queueDeltaReview: (name, id, head, commits) =>
 		loop.queueDeltaReview(name, id, head, commits),
+	// OTTR-1675: the reply route gives a release card's reply to the loop first.
+	approveReviewedPublish: (name, id, text) =>
+		loop.approveReviewedPublish(name, id, text),
 	// OTTR-1451: the reply route's retry of an interrupted delta round resumes the
 	// round's record through the loop's compare-and-set (docs above, "The interrupted
 	// round").

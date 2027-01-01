@@ -61,15 +61,16 @@ the board starts the delta for every late range, because the operator started ev
 offered delta by hand (VELV-405, CLIP-237). The round bound still applies. A project
 that wants to sanction each direct push turns the setting off.
 
-Skip rule: none. The gate has no reply bypass — a user reply to any park (the offer,
-the bound, a release-command failure, an ask) runs the gate again on the reply's settle,
-because a reply approves nothing but the text it answers. The operator's escapes from a
-parked release are the drawer's delta-review action, or cancelling the release and
-starting a new one. `settleReleaseCard` has no turn, so it always gates. No other code
-path publishes a release: the boot pass that finishes pushed merge cards skips review
-and release cards (their branch tip is the reviewed base, which origin always holds, so
-the pushed-merge proof would pass vacuously and mark a held release done without its
-publish or its delta gate).
+Skip rule: one, the answer to the gate's own question (see "The question"). Every other
+user reply to any park (the offer, the bound, a release-command failure, an ask) runs the
+gate again on the reply's settle, because a reply approves nothing but the text it
+answers. The operator's escapes from a parked release are that question, the drawer's
+delta-review action, or cancelling the release and starting a new one.
+`settleReleaseCard` has no turn, so it always gates. No other code path publishes a
+release: the boot pass that finishes pushed merge cards skips review and release cards
+(their branch tip is the reviewed base, which origin always holds, so the pushed-merge
+proof would pass vacuously and mark a held release done without its publish or its delta
+gate).
 
 ### The delta review turn
 
@@ -263,6 +264,26 @@ The offer park (non-auto range) reads:
 > drawer, or reply to publish anyway: the tag ships the late commits, and a strict release
 > command will refuse.
 
+### The question
+
+The bound park and the offer park also set the card's `asked` field (OTTR-1675): "The
+target moved past the reviewed commit <sha7>. Publish <version> from it?", with the one
+option "Publish the reviewed commit <sha7>". A project with a release command gets no
+question, because the command decides what it publishes.
+
+The reply route gives the reply to `approveReviewedPublish` (src/turn.ts) first. When the
+answer is this option and the card still waits with the same base, one transaction clears
+the question and puts the card back to `merging/idle`. The approval of that base stays in
+memory. The next tick settles the release, and no agent turn runs. The gate uses the
+approval one time and returns the reviewed base. The publish proves that the head it just
+read contains the base, and tags the base. Without that proof the card parks, and nothing
+is published. The notes hold only the commits up to the base.
+
+Accepted limits:
+
+- After a server restart between the answer and the publish, the card asks again. The publish itself stays idempotent (OTTR-1618).
+- A red gate of the review that needs a recorded decision is not part of OTTR-1675.
+
 ## Prompt wording (delta review turn)
 
 The board queues this text as supervisor input; the turn dispatch delivers it as a reply
@@ -303,8 +324,9 @@ fresh databases. No CHECK constraint changes, so no table rebuild.
 ## Boundaries
 
 - Non-goals: changes to project release scripts; a tag on a commit no review covered (the
-  publish keeps tagging the head, and the delta shrinks the unreviewed set to empty when
-  it runs clean); new npm dependencies; changes to the merge order or review holds.
+  publish tags the head, and the delta shrinks the unreviewed set to empty when it runs
+  clean; an approved publish tags the reviewed base); new npm dependencies; changes to
+  the merge order or review holds.
 - The gate's head read is the tracking ref without a fetch; an outside push appears at the
   next fetch (any release action or board merge refreshes it) — the same bound the drawer
   list has.

@@ -2768,6 +2768,23 @@ exit 1
 			});
 			expect(out).toContain("tagged v2.1.0 at");
 			expect(out).toContain("pushed");
+			// OTTR-1675: the target moved on, and the tag names the older commit. Origin
+			// holds that commit too, so the scan must not walk the whole history.
+			process.env.PATH = path;
+			must(main, "commit", "-q", "--allow-empty", "-m", "feat: late");
+			must(main, "push", "-q", "origin", "main");
+			process.env.PATH = `${shim}:${path}`;
+			await publishRelease({
+				mainPath: main,
+				reviewed: sha,
+				sha,
+				version: "v2.1.1",
+				notes: "## New features\n\n- sprite",
+				github: null,
+				originUrl: origin,
+				target: "origin/main",
+			});
+			expect(must(origin, "rev-parse", "v2.1.1^{commit}")).toBe(sha);
 		} finally {
 			process.env.PATH = path;
 		}

@@ -521,6 +521,7 @@ import {
 	replyPatch,
 	type StopOutcome,
 	steerClosed,
+	type TurnLoop,
 	type TurnProject,
 	UPDATE_HOLD_REASON,
 } from "./turn.ts";
@@ -872,6 +873,8 @@ interface AppDeps {
 		head: string,
 		commits: number,
 	): Promise<boolean>;
+	/** Reads a release card's reply first (OTTR-1675). Optional like queueDeltaReview. */
+	approveReviewedPublish?: TurnLoop["approveReviewedPublish"];
 	/** OTTR-1451: retries an interrupted delta round through the turn loop's
 	 * compare-and-set (docs/specs/release-delta-review.md "The interrupted round");
 	 * the reply route calls it on a parked release card. Queues the round's
@@ -16182,6 +16185,15 @@ export async function createApp(deps: AppDeps) {
 		const payload = await replyRefusal(e, task, text, body.images);
 		if (payload instanceof Response) return payload;
 		const { trimmed, images } = payload;
+		// OTTR-1675: the release gate's own question. Its answer publishes without a turn.
+		if (
+			task.releaseVersion !== null &&
+			images.length === 0 &&
+			(await deps.approveReviewedPublish?.(e.store.name, task.id, trimmed))
+		) {
+			await deps.schedule();
+			return await taskResponse(e, task.id);
+		}
 		// A reply on a work-check ask (the limit park, or a legacy cap or diverging
 		// park): the chosen action or the user's direction, done here. Any other
 		// reply, or a picture, is a plain reply to the agent below.
