@@ -147,6 +147,9 @@ describe("operator service quota one-shot", () => {
 				" \t ",
 				`${crypto.randomUUID()}\n`,
 				`${crypto.randomUUID()}\x7f`,
+				`${crypto.randomUUID()}\u2013`,
+				`${crypto.randomUUID()}\u200b`,
+				`${crypto.randomUUID()}\ud800`,
 			]) {
 				expect(
 					await serviceQuotaReadOnce({

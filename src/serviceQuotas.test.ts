@@ -749,7 +749,7 @@ describe("service quota coordinator", () => {
 		expect(h.coordinator.getState()).toEqual([]);
 	});
 
-	test("credential acceptance rejects only ASCII control code units", async () => {
+	test("credential acceptance rejects controls and non-byte code units", async () => {
 		await fc.assert(
 			fc.property(fc.integer({ min: 0, max: 0xffff }), (code) => {
 				const credential = `${randomUUID()}${String.fromCharCode(code)}`;
@@ -770,14 +770,29 @@ describe("service quota coordinator", () => {
 					]),
 					resolveCredential: () => credential,
 				});
-				const accepted = code > 31 && code !== 127;
+				const accepted = code > 31 && code !== 127 && code <= 255;
 				expect(calls).toBe(accepted ? 1 : 0);
 				expect(fixture(coordinator.getState()[0]).status).toBe(
 					accepted ? "pending" : "unconfigured",
 				);
 				coordinator.dispose();
 			}),
-			{ examples: [[0], [31], [32], [126], [127], [128], [0xffff]] },
+			{
+				examples: [
+					[0],
+					[31],
+					[32],
+					[126],
+					[127],
+					[128],
+					[255],
+					[256],
+					[0x2013],
+					[0x200b],
+					[0xd800],
+					[0xffff],
+				],
+			},
 		);
 	});
 

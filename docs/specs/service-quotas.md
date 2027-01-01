@@ -776,7 +776,8 @@ An ignored abort cannot permit more than four outstanding reads or two outstandi
 Rebind clears public state before it calls the resolver or reader factory.
 The coordinator never reads ambient environment values itself.
 Resolver and reader-factory exceptions produce `unconfigured`, because no provider attempt completed.
-Missing adapters, blank credentials, and credentials with control characters also produce `unconfigured`.
+Missing adapters, blank credentials, and credentials with control characters produce `unconfigured`.
+Credential code units above U+00FF also produce `unconfigured`, because HTTP header values require byte characters.
 An invalid source label produces a configuration error and the fixed label `Invalid source label`.
 Source IDs and adapter IDs retain their identity.
 Publication callback failures produce a fixed diagnostic without exception details.

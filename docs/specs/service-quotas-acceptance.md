@@ -305,7 +305,8 @@ The caller census covers these paths:
 - `childEnv` strips it from local and classic launch environments, including explicit bases.
 - `resolveIdentityEnv` strips it before the Git identity probe.
 - `vmEnv` strips it after the microVM environment merge.
-- `withoutServerSecrets` filters both classic and microVM secondary `githubReadEnv` inputs.
+- `withoutServerSecrets` filters isolated local, classic, and microVM secondary `githubReadEnv` inputs.
+- Isolated local merge preparation strips the reserved name before the model preflight probe.
 - `dispatchRun` filters primary and secondary maps before serialization, including direct callers.
 - `runChildEnv` filters the final classic merge, including daemon environment and secondary inputs.
 - `serveVmRunner` filters the final guest merge after `githubReadEnv`.

@@ -166,7 +166,7 @@ export function validServiceQuotaCredential(value: unknown): value is string {
 	if (typeof value !== "string" || !value.trim()) return false;
 	for (let index = 0; index < value.length; index++) {
 		const code = value.charCodeAt(index);
-		if (code <= 0x1f || code === 0x7f) return false;
+		if (code <= 0x1f || code === 0x7f || code > 0xff) return false;
 	}
 	return true;
 }

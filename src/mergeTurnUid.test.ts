@@ -548,12 +548,20 @@ identityTest(
 	"the merge dispatch pins the explicit broker grant on the preflight probe env",
 	async () => {
 		const f = fixture();
+		const primary = crypto.randomUUID();
+		const secondary = crypto.randomUUID();
+		const githubReadEnv = Object.freeze({
+			GH_TOKEN: crypto.randomUUID(),
+			PIXELLAB_API_TOKEN: secondary,
+		});
 		const env: Record<string, string> = {
 			...f.options.env,
 			OMP_AUTH_BROKER_URL: "http://project.invalid",
 			OMP_AUTH_BROKER_TOKEN: "synthetic-project-poison",
+			PIXELLAB_API_TOKEN: primary,
 		};
 		delete env.HOME;
+		let launchEnv: Record<string, string | undefined> | undefined;
 		const probeEnvs: (Record<string, string | undefined> | null)[] = [];
 		setMergeModelProbeForTests(async (probeEnv) => {
 			probeEnvs.push({ ...probeEnv });
@@ -568,14 +576,23 @@ identityTest(
 					model: "openai-codex/gpt-6.2-sol:max",
 				},
 				env,
-				launcher: () => child,
+				githubReadEnv,
+				launcher: (_command, _args, options) => {
+					launchEnv = { ...options.env };
+					return child;
+				},
 			});
+			child.emit("close", 0);
+			await handle.done;
 			expect(probeEnvs).toHaveLength(1);
 			const probeEnv = probeEnvs[0] as Record<string, string | undefined>;
 			expect(probeEnv.OMP_AUTH_BROKER_URL).toBe(f.options.authBroker.url);
 			expect(probeEnv.OMP_AUTH_BROKER_TOKEN).toBe(f.options.authBroker.token);
-			child.emit("close", 0);
-			await handle.done;
+			expect(probeEnv).not.toHaveProperty("PIXELLAB_API_TOKEN");
+			expect(launchEnv).not.toHaveProperty("PIXELLAB_API_TOKEN");
+			expect(launchEnv?.GH_TOKEN).toBe(githubReadEnv.GH_TOKEN);
+			expect(env.PIXELLAB_API_TOKEN).toBe(primary);
+			expect(githubReadEnv.PIXELLAB_API_TOKEN).toBe(secondary);
 		} finally {
 			setMergeModelProbeForTests(null);
 			setMergeBoardModelListForTests(null);

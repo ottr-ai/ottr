@@ -2647,7 +2647,8 @@ async function startLocalRun(s: RunStart): Promise<RunHandle> {
 	// After every strip: the run's memory binding is the only HINDSIGHT_* env the child
 	// holds (docs/specs/hindsight-bank-binding.md). Null on a mnemopi deployment.
 	if (s.memoryEnv !== null) Object.assign(env, s.memoryEnv.env);
-	if (s.localMerge !== null) Object.assign(env, o.githubReadEnv);
+	if (s.localMerge !== null)
+		Object.assign(env, withoutServerSecrets(o.githubReadEnv));
 	if (s.localMerge !== null) {
 		env.OMP_AUTH_BROKER_URL = o.authBroker!.url;
 		env.OMP_AUTH_BROKER_TOKEN = o.authBroker!.token;
@@ -3151,19 +3152,21 @@ export async function startRun(o: StartOptions): Promise<RunHandle> {
 			const project = o.project ?? o.board?.project;
 			if (!project)
 				throw new Error("a local merge identity requires a project");
+			const mergeEnv = withoutGitAuth({
+				...process.env,
+				...o.env,
+				HOME: layerPin.layerEnv?.HOME ?? layerHome,
+				PI_CODING_AGENT_DIR:
+					layerPin.layerEnv?.PI_CODING_AGENT_DIR ??
+					join(layerHome, ".omp", "agent"),
+			});
+			stripServiceQuotaCredential(mergeEnv);
 			localMerge = await prepareLocalMerge(
 				o.localMerge,
 				project,
 				o.cwd,
 				o.sessionDir,
-				withoutGitAuth({
-					...process.env,
-					...o.env,
-					HOME: layerPin.layerEnv?.HOME ?? layerHome,
-					PI_CODING_AGENT_DIR:
-						layerPin.layerEnv?.PI_CODING_AGENT_DIR ??
-						join(layerHome, ".omp", "agent"),
-				}),
+				mergeEnv,
 				// OTTR-1532: the model preflight probes with the provider access
 				// the run itself gets — the broker env rides the run env only
 				// after this preparation returns. The parameter is required, so
