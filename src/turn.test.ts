@@ -523,6 +523,8 @@ function fakeOps(record: Recorded, overrides: FixtureOps = {}): TurnOps {
 		branchUnpushed: async () => false,
 		// The default main checkout sits on main, so no off-default finding fires.
 		checkedOutBranch: async () => null,
+		// Without it, each refresh cycle starts a real git, which ends whenever the host lets it.
+		targetTracksRules: async () => false,
 		// The default cannot converge (a conflict), so a rejected push still queues the
 		// recovery steer exactly as before OTTR-510; tests on the converged path override both.
 		rebaseTargetBranch: async () => ({
