@@ -16792,6 +16792,10 @@ export async function createApp(deps: AppDeps) {
 			},
 			waitMs,
 		);
+		// OTTR-1699 operator decision: the store refuses a suite holder's
+		// mutation re-request without any write; the 409 body's error text is
+		// what the tool already shows for failed acquire requests.
+		if (out.status === "refused") return json({ error: out.reason }, 409);
 		// OTTR-1492 (docs/specs/gate-slot-grant-reset.md): a granted acquire records the
 		// grant for the bound turn, so the settle's restart bound counts from 1 after a
 		// granted run instead of parking a card whose slot freed. The record is
@@ -16812,9 +16816,9 @@ export async function createApp(deps: AppDeps) {
 		// response, or a failed read answers 500 for a slot that is already
 		// held (OTTR-1552 send-back 2). The drain estimate is queued-only
 		// decoration, computed from one atomic full-state read. `ahead` carries
-		// the class counts of the work before the waiter — holders plus queue
-		// rows — so the additive model batches the suite work and counts every
-		// mutation ahead as one exclusive gate (OTTR-1552 send-back 3).
+		// the classes of the work before the waiter in their order — holders,
+		// then queue rows — and the estimate simulates them over the unit
+		// count (OTTR-1699 operator decision).
 		if (out.status !== "queued") return json(out);
 		// OTTR-1699: the queue place is already stored when the estimate's
 		// full-state read runs, so a failed read answers the stored place
@@ -16837,17 +16841,13 @@ export async function createApp(deps: AppDeps) {
 		);
 		const before =
 			myIndex === -1 ? state.view.queue : state.view.queue.slice(0, myIndex);
-		const ahead = {
-			suite:
-				state.holders.filter((h) => h.class === "suite").length +
-				before.filter((r) => r.class === "suite").length,
-			mutation:
-				state.holders.filter((h) => h.class === "mutation").length +
-				before.filter((r) => r.class === "mutation").length,
-		};
+		const ahead = [
+			...state.holders.map((h) => h.class),
+			...before.map((r) => r.class),
+		];
 		return json(
 			withDrainEstimate(gateSlotOps.global, cls, out, {
-				slots: state.suiteSlots,
+				units: state.suiteSlots,
 				ahead,
 			}),
 		);

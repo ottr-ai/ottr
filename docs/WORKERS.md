@@ -457,10 +457,15 @@ The updater never rolls the server back by itself. An operator who goes back
 by hand meets one one-way migration: the gate-slot holder table's primary key
 changed (OTTR-1552). An older server image opens the new table and cannot
 grant the slot; its log names the conflict (`ON CONFLICT clause does not match
-any PRIMARY KEY or UNIQUE constraint`). Before you start the older image, go
-back to the old row shape on the global store, with the server stopped. The
-global store is the `tracker.db` under `.tasks/` in the server's state
-directory (the `ottr-data` volume, `/data`):
+any PRIMARY KEY or UNIQUE constraint`). Drain the gate first, so the step
+keeps every live reservation:
+
+1. Set the suite capacity to 1: `POST /api/gate-slot/settings` with body
+   `{"suiteSlots": 1}`.
+2. Wait until `GET /api/gate-slot` shows no holder.
+3. Stop the server.
+4. Run this SQL on the live global store. In Compose it is
+   `/app/.tasks/tracker.db` on the volume `ottr-state`:
 
 ```sql
 BEGIN IMMEDIATE;
@@ -471,9 +476,9 @@ ALTER TABLE gate_slots_v1 RENAME TO gate_slots;
 COMMIT;
 ```
 
-The old shape carries one holder row; the `LIMIT 1` keeps the oldest. A newer
-server rebuilds the multi-holder shape from this shape at boot, so the step is
-safe to run again after a later update.
+With the gate drained, the table holds no holder rows, so the `LIMIT 1` keeps
+nothing back. A newer server rebuilds the multi-holder shape from this shape
+at boot, so the step is safe to run again after a later update.
 
 ### Persistent host control
 

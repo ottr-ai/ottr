@@ -39796,6 +39796,46 @@ describe("gate-slot endpoint", () => {
 		}
 	});
 
+	test("a suite holder's mutation acquire answers 409 with the refusal text", async () => {
+		// OTTR-1699 operator decision: the store refuses without a write; the
+		// route maps the refusal to 409 and the tool shows the text like every
+		// other acquire error.
+		const card = await store.createTask("gate slot refusal", null);
+		const turn = await store.startTurn(card.id, "work", "gate", null);
+		const token = runTokens.issue({ project: "p1", taskId: card.id });
+		expect(runTokens.bindTurn(token, turn.id)).toBe(true);
+		try {
+			const grant = await post(
+				"/api/gate-slot/acquire",
+				{ class: "suite" },
+				asRun(token),
+			);
+			expect(await grant.json()).toEqual({ status: "granted" });
+			const res = await post(
+				"/api/gate-slot/acquire",
+				{ class: "mutation" },
+				asRun(token),
+			);
+			expect(res.status).toBe(409);
+			expect(await res.json()).toEqual({
+				error:
+					"this turn holds a suite slot: call gate_slot release first, then acquire the class mutation",
+			});
+			// The refusal wrote nothing: the holder row keeps class suite and no
+			// waiter row appeared.
+			const view = (await (await get("/api/gate-slot")).json()) as {
+				holder: { class: string } | null;
+				queue: unknown[];
+			};
+			expect(view.holder).toMatchObject({ class: "suite" });
+			expect(view.queue).toEqual([]);
+		} finally {
+			const rel = await post("/api/gate-slot/release", {}, asRun(token));
+			expect(rel.status).toBe(200);
+			await store.finishTurn(turn.id, { endedAt: Date.now() });
+		}
+	});
+
 	test("a queued acquire answers its stored place when the state read fails", async () => {
 		// OTTR-1699: the estimate's full-state read is best-effort on the
 		// queued path too. The waiter row is already stored when the read runs,
@@ -39914,10 +39954,13 @@ describe("gate-slot endpoint", () => {
 			// The grant rides the caller's bound turn, the identity the settle
 			// matches against its own turn row id.
 			expect((await store.getTask(card.id))!.gateSlotGrantTurn).toBe(turn.id);
-			// A second granted acquire on the same run re-records the same turn id.
+			// A second granted acquire on the same run re-records the same turn
+			// id. (OTTR-1699 operator decision: the mutation class would now be
+			// refused while the suite row holds — the idempotent re-acquire of
+			// the held class re-records the same grant.)
 			const again = await post(
 				"/api/gate-slot/acquire",
-				{ class: "mutation" },
+				{ class: "suite" },
 				asRun(token),
 			);
 			expect(await again.json()).toEqual({ status: "granted" });
@@ -39945,7 +39988,9 @@ describe("gate-slot endpoint", () => {
 			expect(await queued.json()).toEqual({
 				status: "queued",
 				position: 2,
-				drainEstimateMs: 2 * GATE_DRAIN_FLOOR_MS,
+				// The simulation prices the one suite holder ahead: the waiter
+				// starts when that unit frees (OTTR-1699 operator decision).
+				drainEstimateMs: GATE_DRAIN_FLOOR_MS,
 			});
 			expect((await store.getTask(card.id))!.gateSlotGrantTurn).toBe(turn.id);
 		} finally {
@@ -40102,12 +40147,13 @@ describe("gate-slot endpoint", () => {
 				{ class: "mutation", waitMs: 0 },
 				asRun(sTok),
 			);
-			// No gate has finished yet, so the drain estimate prices each place at
-			// the floor (OTTR-1494).
+			// No gate has finished yet, so the floor stands in for each entry: the
+			// mutation holder and the queued mutation ahead put the waiter two
+			// mutation gates out (OTTR-1494, OTTR-1699 operator decision).
 			expect(await wait.json()).toEqual({
 				status: "queued",
 				position: 3,
-				drainEstimateMs: 3 * GATE_DRAIN_FLOOR_MS,
+				drainEstimateMs: 2 * GATE_DRAIN_FLOOR_MS,
 			});
 			// A non-holder's release answers the not-holder state and frees nothing.
 			const wrong = await post("/api/gate-slot/release", {}, asRun(sTok));

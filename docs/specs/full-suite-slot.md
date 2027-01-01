@@ -90,20 +90,24 @@ gate_slot { action: "status" }
   OTTR-1570: `report_outcome` has no `reason` field, so the contract names the
   fields that exist, all three of them).
 - Early park (OTTR-1494): a queued answer also carries `drainEstimateMs`, the
-  board's estimate of the wait until the slot drains: the queue position times
-  the mean duration of the class's last `GATE_DURATION_WINDOW` (10) released
-  gates, floored at `GATE_DRAIN_FLOOR_MS` (600 s) per gate. Each gate ahead is
-  priced at its own class's mean (OTTR-1699). The constants live in
-  `src/gateSlot.ts`. Only gates that ended with a release count; the holder's
-  in-progress time does not. The history is in memory, so after a board restart
-  the estimate uses the floor. A mixed queue ahead (suites and mutations both
-  before the waiter) carries no estimate, because their order decides the
-  wait (OTTR-1699); the tool then keeps the poll until the budget ends. After
-  the probe and after each step, when the
-  estimate is larger than the budget that is left, the tool stamps the
-  board-queue hold and returns the same `GATE_SLOT_WAIT` marker at once, so a
-  deep queue parks in seconds, not after a 240 s step. When the estimate fits,
-  the tool keeps the poll until it gets the slot or the budget ends.
+  board's estimate of the wait until the waiter can start. One small ordered
+  simulation produces it (OTTR-1699 operator decision): the input is the
+  classes of the holders and of the queue rows before the waiter, in their
+  order, the unit count, and each class's mean duration over its last
+  `GATE_DURATION_WINDOW` (10) released gates, floored at
+  `GATE_DRAIN_FLOOR_MS` (600 s) per gate. Every unit keeps one end time, all
+  starting at 0; a suite takes the unit that is free first and adds the suite
+  mean; a mutation starts when all units are free, and all units end together
+  after the mutation mean; a waiting suite reads the smallest end time, a
+  waiting mutation the largest. Every mix gets an estimate, at one unit too.
+  The constants live in `src/gateSlot.ts`. Only gates that ended with a
+  release count; the holder's in-progress time does not. The history is in
+  memory, so after a board restart the estimate uses the floor. After the
+  probe and after each step, when the estimate is larger than the budget that
+  is left, the tool stamps the board-queue hold and returns the same
+  `GATE_SLOT_WAIT` marker at once, so a deep queue parks in seconds, not
+  after a 240 s step. When the estimate fits, the tool keeps the poll until
+  it gets the slot or the budget ends.
 - Each loop returns one progress line, so a waiting turn never looks idle to
   the supervisor's stale pass (30-minute idle threshold; 240-second requests
   stay far below it). A normal turn has no wall-clock kill; the loop's own
@@ -134,10 +138,12 @@ turn does not ask a question.
 - `POST /api/gate-slot/acquire` — body `{class, waitMs}`; the run-token grant
   supplies project, task, and turn. Answers `{status:"granted"}` at once or
   after a wake; answers `{status:"queued", position, drainEstimateMs}` when `waitMs` elapsed
-  without a grant; `drainEstimateMs` is absent on a mixed queue ahead or when
-  the estimate's state read fails — the stored place still answers
-  (OTTR-1699). The waiter row is written before the wait, so a client that
-  dies mid-wait keeps its place.
+  without a grant — the estimate always rides, for every mix of classes ahead
+  (OTTR-1699 operator decision). When the estimate's state read fails, the
+  answer is the stored place without the estimate, never a 500. A turn that
+  holds a suite slot and asks for the class mutation answers 409 with the
+  refusal text, and the store writes nothing. The waiter row is written
+  before the wait, so a client that dies mid-wait keeps its place.
 - `POST /api/gate-slot/queue` — body `{class}`. Stamps the board-queue hold and
   upserts the waiter row. Idempotent.
 - `POST /api/gate-slot/release` — no body fields; the grant's turn is the
@@ -556,10 +562,10 @@ base had one behavior — a holder's re-acquire is granted with its row
 kept, the queue branch is byte-identical — and multi-holder capacity is
 added ONLY where the base had none (the eligibility arithmetic, the
 capacity setting and its claim-flight guard, the additive estimate
-extension). No new answer kinds, no new grant paths, no bypasses.
-  OTTR-1699 later adds one deliberate exception to the row-kept rule: the
-  suite holder's mutation re-request switches the row's class (the
-  Decision's grant rule names the exact shape).
+extension). No new answer kinds, no new grant paths, no bypasses. OTTR-1699's
+operator decision (2027-01-01) replaces the in-place class switch with a
+refusal — no write, a 409 route answer — which adds no grant path, and
+replaces the additive estimate with one ordered simulation.
 
 ### Send-back 2 (superseded premise, kept for the record)
 
@@ -746,16 +752,17 @@ the two-container run adds the per-container memory verdict.
   counts every holder exactly like the board stamp does. A holder row of
   the same card naming a higher turn (the live replacement) refuses the
   grant and answers queued WITHOUT upserting a row, exactly like the
-  stale-head guard refuses a newer queue row. There is NO displacement: a
-  holder's own re-acquire answers GRANTED with the row kept (any class —
-  the base contract), with one exception this card adds (OTTR-1699): a
-  suite holder that re-acquires as mutation queues while another holder
-  exists, and as the only holder changes its row's class to mutation and
-  keeps the grant (the switch also drops the card's own waiter row). One
-  turn still never holds two classes, a mutation holder's row never
-  downgrades, and every other switch still goes through a release and a
-  re-acquire. A replacement queues FIFO like any waiter and can never take
-  its predecessor's unit ahead of an older waiter.
+  stale-head guard refuses a newer queue row. There is NO displacement and
+  NO swap-on-acquire: a holder's own re-acquire answers GRANTED with the
+  held row untouched (any class — the base contract), with one refusal the
+  operator decision adds (OTTR-1699): a turn that holds a suite slot and
+  asks for the class mutation is refused — no write, no queue row — and the
+  route answers 409 with the text `this turn holds a suite slot: call
+  gate_slot release first, then acquire the class mutation`; the tool
+  releases and re-acquires to switch classes. One turn never holds two
+  classes, a mutation holder's row never downgrades, and no holder ever
+  queues behind itself. A replacement queues FIFO like any waiter and can
+  never take its predecessor's unit ahead of an older waiter.
 - The queue stays one FIFO list ordered by `(requested_at, task_id)`.
   Position numbers count every holder plus the rank.
 - The tick's queue pass hands one claimed queue-mode head per call when the
@@ -771,22 +778,18 @@ the two-container run adds the per-container memory verdict.
   SAME card again; the slot may sit idle across several ticks while a
   claimed head is slow to start. The reap's 10 minute bound is what makes
   the head claimable again after a dead claim; it selects no other card.
-- The drain estimate (the tool's early-park number) models parallel suites
-  additively (send-back 3), and each gate ahead is priced at its own
-  class's mean (OTTR-1699: the old shape priced every gate ahead with the
-  requester's suite mean). With `slots` above 1 and class suite, the
-  waiter crosses pure suite work ahead of it (holders plus queue rows) in
-  parallel eras: without a mutation ahead, the waiter starts beside the
-  tail unit of the last era, so its wait is
-  `max(0, ceil((suiteAhead + 1 - slots) / slots))` suite gates. Pure
-  mutation work ahead costs one exclusive mutation gate each. A mixed set
-  ahead carries no estimate: a suite after the last mutation shares its
-  era with the waiter, one before it does not, so the order decides the
-  wait and class counts cannot carry the order (OTTR-1699). The answer
-  then omits `drainEstimateMs`, and the tool polls its budget instead of
-  parking early on a number the order can disprove. With one slot, an
-  unknown capacity, or class mutation, the pre-1552 serial shape stands
-  byte for byte, priced at the requester's class mean.
+- The drain estimate (the tool's early-park number) is one small ordered
+  simulation (OTTR-1699 operator decision). The input is the classes of the
+  holders and of the queue rows before the waiter, in their order, the unit
+  count, and each class's mean. Every unit keeps one end time, all starting
+  at 0: a suite takes the unit that is free first and adds the suite mean; a
+  mutation starts when all units are free, and all units end together after
+  the mutation mean. A waiting suite reads the smallest end time, a waiting
+  mutation the largest, so every mix has an estimate, at one unit too. With
+  suite mean 13 and mutation mean 60: two units with holders [suite, suite]
+  read 13 for a waiting suite; two units with holder [suite] and queue rows
+  [mutation, suite] read 86 for a waiting mutation; one unit with holder
+  [mutation] reads 60 for a waiting suite.
 - Release, settle release, cancel release, sweep, and claim reap stay exact
   per-`(project, task, turn)` deletes: they touch only the caller's holder
   row and never another holder's slot. The settle's reservation check reads
@@ -829,10 +832,12 @@ the two-container run adds the per-container memory verdict.
   record; new admin settings routes (`GET`/`POST /api/gate-slot/settings`).
   The STATUS route and the admin GET add the holder list and the capacity
   to their payloads (both from `gateSlotFullState`); the acquire, queue,
-  and release answers keep their exact shapes, and the acquire answer's
-  drain estimate reads the capacity from the same full-state read. A
+  and release answers keep their exact shapes. The acquire answer's drain
+  estimate runs on the same full-state read: the ordered classes of the
+  holders and of the queue rows before the waiter feed the simulation. A
   failed estimate read answers the stored queued place without the
-  estimate, never a 500 (OTTR-1699).
+  estimate, never a 500, and a suite holder's mutation request answers 409
+  with the refusal text (OTTR-1699 operator decision).
 - `src/turn.ts`: settle release and cancel drop hooks, the tick pass,
   `gateSlotHoldsReservation`, the loop-bound park reason.
 - `extension/tracker.ts`: the `gate_slot` tool's status text (one line per

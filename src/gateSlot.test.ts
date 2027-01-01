@@ -14,6 +14,7 @@ import {
 	advanceGateSlotQueue,
 	dropGateSlotForTask,
 	GATE_DRAIN_FLOOR_MS,
+	GATE_SLOT_SUITE_HELD,
 	GATE_SLOT_WAIT,
 	GATE_WAIT_BOUND_MS,
 	type GateSlotGlobalStore,
@@ -204,14 +205,18 @@ describe("gate slot helpers", () => {
 		const a = await p.createTask("gate holder");
 		const aTurn = await p.startTurn(a.id, "work", "holder turn", null);
 		const queued = { status: "queued", position: 3 } as const;
-		// No released gate yet: the floor prices every place.
-		expect(withDrainEstimate(g, "suite", queued)).toEqual({
+		// No released gate yet: the floor prices every entry ahead.
+		expect(
+			withDrainEstimate(g, "suite", queued, {
+				units: 1,
+				ahead: ["suite", "suite"],
+			}),
+		).toEqual({
 			...queued,
-			drainEstimateMs: 3 * GATE_DRAIN_FLOOR_MS,
+			drainEstimateMs: 2 * GATE_DRAIN_FLOOR_MS,
 		});
-		expect(withDrainEstimate(g, "suite", { status: "granted" })).toEqual({
-			status: "granted",
-		});
+		// A granted result never reaches the estimate: the route answers it
+		// bare, and a refused one maps to a 409 before the estimate runs.
 		await g.gateSlotAcquire({
 			project: "proj",
 			task: a.id,
@@ -220,8 +225,13 @@ describe("gate slot helpers", () => {
 			now: 1_000,
 		});
 		// The holder's in-progress time never counts: only a released gate does.
-		expect(withDrainEstimate(g, "suite", queued).status).toBe("queued");
-		expect(gateDrainEstimateMs(g, "suite", 3)).toBe(3 * GATE_DRAIN_FLOOR_MS);
+		expect(
+			withDrainEstimate(g, "suite", queued, { units: 1, ahead: ["suite"] })
+				.status,
+		).toBe("queued");
+		expect(gateDrainEstimateMs(g, "suite", ["suite"], 1)).toBe(
+			GATE_DRAIN_FLOOR_MS,
+		);
 		const out = await releaseGateSlotForTask(
 			opsFor(g, { proj: p }, [], [], () => 1_000 + 1_800_000),
 			"proj",
@@ -229,28 +239,23 @@ describe("gate slot helpers", () => {
 			aTurn.id,
 		);
 		expect(out).toEqual({ freed: true });
-		expect(gateDrainEstimateMs(g, "suite", 3)).toBe(3 * 1_800_000);
-		// The other class keeps its own (empty) history and the floor.
-		expect(gateDrainEstimateMs(g, "mutation", 3)).toBe(3 * GATE_DRAIN_FLOOR_MS);
-		// Exclusive work ahead prices its gates at the mutation class's own
-		// (floor) history, never at the suite mean just recorded (OTTR-1699).
-		expect(
-			gateDrainEstimateMs(g, "suite", 3, 2, { suite: 0, mutation: 2 }),
-		).toBe(2 * GATE_DRAIN_FLOOR_MS);
-		// Mixed work ahead carries no estimate (OTTR-1699): the order of the
-		// entries decides the wait, and class counts cannot carry the order.
-		expect(
-			gateDrainEstimateMs(g, "suite", 3, 2, { suite: 1, mutation: 1 }),
-		).toBeNull();
-		expect(
-			withDrainEstimate(g, "suite", queued, {
-				slots: 2,
-				ahead: { suite: 1, mutation: 1 },
-			}),
-		).toEqual(queued);
+		// The released mean prices its class: one suite entry waits one suite
+		// mean, a second entry waits the first's before its own.
+		expect(gateDrainEstimateMs(g, "suite", ["suite"], 1)).toBe(1_800_000);
+		expect(gateDrainEstimateMs(g, "suite", ["suite", "suite"], 1)).toBe(
+			2 * 1_800_000,
+		);
+		// The other class keeps its own (empty) history and the floor: the
+		// simulation prices each entry at its own class's mean (OTTR-1699).
+		expect(gateDrainEstimateMs(g, "suite", ["mutation"], 1)).toBe(
+			GATE_DRAIN_FLOOR_MS,
+		);
+		expect(gateDrainEstimateMs(g, "mutation", ["mutation"], 2)).toBe(
+			GATE_DRAIN_FLOOR_MS,
+		);
 		// Another store's history is its own.
-		expect(gateDrainEstimateMs(await openGlobal(), "suite", 3)).toBe(
-			3 * GATE_DRAIN_FLOOR_MS,
+		expect(gateDrainEstimateMs(await openGlobal(), "suite", ["suite"], 1)).toBe(
+			GATE_DRAIN_FLOOR_MS,
 		);
 	});
 
@@ -2162,7 +2167,7 @@ describe("suite slot capacity (OTTR-1552)", () => {
 		expect(view.holder).toMatchObject({ task: cards[0]!.id });
 	}, 30_000);
 
-	test("a class switch answers granted and keeps the holder's own row", async () => {
+	test("a suite holder's mutation re-request is refused with no write", async () => {
 		const g = await openGlobal();
 		const p = await openProject(`p-switch-${seq}`);
 		const a = await p.createTask("switch a");
@@ -2176,8 +2181,9 @@ describe("suite slot capacity (OTTR-1552)", () => {
 			class: "suite",
 			now: 1_000,
 		});
-		// OTTR-1699: the sole holder's mutation re-request switches the row's
-		// class to mutation and keeps the grant.
+		// OTTR-1699 operator decision: the holder's mutation re-request is
+		// refused — no write: the row keeps class suite and no queue row
+		// appears, so no holder ever queues behind itself.
 		expect(
 			await g.gateSlotAcquire({
 				project: "proj",
@@ -2186,12 +2192,13 @@ describe("suite slot capacity (OTTR-1552)", () => {
 				class: "mutation",
 				now: 2_000,
 			}),
-		).toEqual({ status: "granted" });
+		).toEqual({ status: "refused", reason: GATE_SLOT_SUITE_HELD });
 		const rows = await g.gateSlotHolderRows();
 		expect(rows).toHaveLength(1);
-		expect(rows[0]).toMatchObject({ task: a.id, class: "mutation" });
-		// The row's new class rules the gate: a mutation run never shares it,
-		// so a new suite waits until the holder releases.
+		expect(rows[0]).toMatchObject({ task: a.id, class: "suite" });
+		expect((await g.gateSlotView()).queue).toHaveLength(0);
+		// The refusal holds beside a peer too, still with no write.
+		await g.gateSlotSetSuiteSlots(2);
 		expect(
 			await g.gateSlotAcquire({
 				project: "proj",
@@ -2200,19 +2207,33 @@ describe("suite slot capacity (OTTR-1552)", () => {
 				class: "suite",
 				now: 2_500,
 			}),
-		).toEqual({ status: "queued", position: 2 });
-		// The holder's own re-acquire stays granted idempotently.
+		).toEqual({ status: "granted" });
 		expect(
 			await g.gateSlotAcquire({
 				project: "proj",
 				task: a.id,
 				turn: aTurn.id,
 				class: "mutation",
-				now: 2_600,
+				now: 3_000,
 			}),
-		).toEqual({ status: "granted" });
-		// The exact-identity release still frees the kept row.
-		expect(await g.gateSlotRelease("proj", a.id, aTurn.id, 3_000)).toEqual({
+		).toEqual({ status: "refused", reason: GATE_SLOT_SUITE_HELD });
+		expect((await g.gateSlotView()).queue).toHaveLength(0);
+		// The tool's way: release, then acquire the mutation class — it queues
+		// like any waiter while the peer holds a unit.
+		expect(await g.gateSlotRelease("proj", a.id, aTurn.id, 3_500)).toEqual({
+			freed: true,
+		});
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: a.id,
+				turn: aTurn.id,
+				class: "mutation",
+				now: 4_000,
+			}),
+		).toEqual({ status: "queued", position: 2 });
+		// Cleanup: free the peer unit.
+		expect(await g.gateSlotRelease("proj", b.id, bTurn.id, 4_500)).toEqual({
 			freed: true,
 		});
 	}, 30_000);
@@ -2368,7 +2389,7 @@ describe("suite slot capacity (OTTR-1552)", () => {
 		expect(scheduleCalls).toHaveLength(2);
 	}, 30_000);
 
-	test("a different-class re-acquire is granted and keeps the holder", async () => {
+	test("a different-class re-acquire of a suite holder is refused", async () => {
 		const g = await openGlobal();
 		const p = await openProject(`p-keep-${seq}`);
 		const x = await p.createTask("keep x");
@@ -2390,10 +2411,9 @@ describe("suite slot capacity (OTTR-1552)", () => {
 			class: "suite",
 			now: 2_000,
 		});
-		// OTTR-1699: the sole suite holder's mutation re-request is GRANTED and
-		// switches the row's class to mutation — a queued answer would park a
-		// live, gate-holding turn, and the switched class keeps the "a mutation
-		// run runs alone" rule on the one-slot gate.
+		// OTTR-1699 operator decision: the mutation re-request is refused with
+		// no write — the held row keeps class suite and c's head row stays
+		// exactly as it was.
 		expect(
 			await g.gateSlotAcquire({
 				project: "proj",
@@ -2402,10 +2422,14 @@ describe("suite slot capacity (OTTR-1552)", () => {
 				class: "mutation",
 				now: 3_000,
 			}),
-		).toEqual({ status: "granted" });
+		).toEqual({ status: "refused", reason: GATE_SLOT_SUITE_HELD });
 		const rows = await g.gateSlotHolderRows();
 		expect(rows).toHaveLength(1);
-		expect(rows[0]).toMatchObject({ task: x.id, class: "mutation" });
+		expect(rows[0]).toMatchObject({ task: x.id, class: "suite" });
+		// The queued head is untouched.
+		const view = await g.gateSlotView();
+		expect(view.queue).toHaveLength(1);
+		expect(view.queue[0]).toMatchObject({ task: c.id, turn: cTurn.id });
 		// The held row still releases exactly, and c waits behind nothing new.
 		expect(await g.gateSlotRelease("proj", x.id, xTurn.id, 4_000)).toEqual({
 			freed: true,
@@ -2475,11 +2499,12 @@ describe("suite slot capacity (OTTR-1552)", () => {
 		).toEqual({ status: "granted" });
 	}, 30_000);
 
-	test("a suite holder's mutation switch queues beside a peer and grants when alone", async () => {
-		// OTTR-1699 acceptance: the own-row switch must never let a mutation
-		// run start beside another suite (the pre-1699 code granted in place
-		// with the suite row kept, so new suites could join the mutation run).
-		// This test fails on that code.
+	test("a suite holder's mutation re-request is refused beside a peer and queues after its release", async () => {
+		// OTTR-1699 operator decision: the refusal replaces the in-place
+		// switch, so a mutation run can never start beside a suite, a holder
+		// can never queue behind itself, and no class-changed row can race a
+		// claim (blockers stale-turn-queue-delete, queue-claim-race,
+		// stale-upgrade-waiter, upgrade-standoff).
 		const g = await openGlobal();
 		const p = await openProject(`p-switch2-${seq}`);
 		const a = await p.createTask("switch two a");
@@ -2489,7 +2514,7 @@ describe("suite slot capacity (OTTR-1552)", () => {
 		const c = await p.createTask("switch two c");
 		const cTurn = await p.startTurn(c.id, "work", "c turn", null);
 		await g.gateSlotSetSuiteSlots(2);
-		// Two suites hold both units.
+		// Two suites hold both units; A's mutation re-request is refused.
 		expect(
 			await g.gateSlotAcquire({
 				project: "proj",
@@ -2508,8 +2533,6 @@ describe("suite slot capacity (OTTR-1552)", () => {
 				now: 2_000,
 			}),
 		).toEqual({ status: "granted" });
-		// A asks for the mutation class beside B: queued, never granted in
-		// place while a peer holds.
 		expect(
 			await g.gateSlotAcquire({
 				project: "proj",
@@ -2518,9 +2541,14 @@ describe("suite slot capacity (OTTR-1552)", () => {
 				class: "mutation",
 				now: 3_000,
 			}),
-		).toEqual({ status: "queued", position: 3 });
-		// B releases; A's next poll is the only holder: the row's class
-		// changes to mutation and the grant stands.
+		).toEqual({ status: "refused", reason: GATE_SLOT_SUITE_HELD });
+		// No write happened: both rows keep class suite, the queue stays empty.
+		const rows = await g.gateSlotHolderRows();
+		expect(rows).toHaveLength(2);
+		expect(rows[0]).toMatchObject({ task: a.id, class: "suite" });
+		expect(rows[1]).toMatchObject({ task: b.id, class: "suite" });
+		expect((await g.gateSlotView()).queue).toHaveLength(0);
+		// B releases; A still holds its suite unit: refused again.
 		expect(await g.gateSlotRelease("proj", b.id, bTurn.id, 4_000)).toEqual({
 			freed: true,
 		});
@@ -2532,24 +2560,35 @@ describe("suite slot capacity (OTTR-1552)", () => {
 				class: "mutation",
 				now: 5_000,
 			}),
+		).toEqual({ status: "refused", reason: GATE_SLOT_SUITE_HELD });
+		// A releases and re-acquires the mutation class: the gate is empty, so
+		// the mutation grants, and a new suite queues behind it.
+		expect(await g.gateSlotRelease("proj", a.id, aTurn.id, 5_500)).toEqual({
+			freed: true,
+		});
+		expect(
+			await g.gateSlotAcquire({
+				project: "proj",
+				task: a.id,
+				turn: aTurn.id,
+				class: "mutation",
+				now: 6_000,
+			}),
 		).toEqual({ status: "granted" });
-		const rows = await g.gateSlotHolderRows();
-		expect(rows).toHaveLength(1);
-		expect(rows[0]).toMatchObject({
+		const after = await g.gateSlotHolderRows();
+		expect(after).toHaveLength(1);
+		expect(after[0]).toMatchObject({
 			task: a.id,
 			turn: aTurn.id,
 			class: "mutation",
 		});
-		// A mutation run never shares the gate: a new suite queues behind it,
-		// and the view holds exactly one waiter — the switch dropped A's own
-		// queued row with the grant.
 		expect(
 			await g.gateSlotAcquire({
 				project: "proj",
 				task: c.id,
 				turn: cTurn.id,
 				class: "suite",
-				now: 6_000,
+				now: 6_500,
 			}),
 		).toEqual({ status: "queued", position: 2 });
 		const view = await g.gateSlotView();
@@ -3117,38 +3156,73 @@ describe("suite slot capacity (OTTR-1552)", () => {
 		expect((await p.getTask(b.id))!.holdUntil).not.toBeNull();
 	}, 30_000);
 
-	test("the drain estimate crosses parallel holders in batches and keeps the serial shape at one slot", async () => {
+	test("the drain estimate simulates the ordered work ahead for every mix", async () => {
 		const g = await openGlobal();
-		// No recorded durations: the floor stands in for every gate.
-		// Serial: unknown capacity, one slot, and mutation runs keep the
-		// pre-1552 position-times-per-gate shape byte for byte.
-		expect(gateDrainEstimateMs(g, "suite", 3)).toBe(3 * GATE_DRAIN_FLOOR_MS);
-		expect(gateDrainEstimateMs(g, "suite", 3, 1)).toBe(3 * GATE_DRAIN_FLOOR_MS);
-		expect(gateDrainEstimateMs(g, "mutation", 3, 2)).toBe(
-			3 * GATE_DRAIN_FLOOR_MS,
+		// The operator decision's examples at minute scale: suite mean
+		// 780_000 (13 min), mutation mean 3_600_000 (60 min), recorded through
+		// two real released gates of the store.
+		const p = await openProject(`p-drain-sim-${seq}`);
+		const holder = await p.createTask("sim holder");
+		const holderTurn = await p.startTurn(
+			holder.id,
+			"work",
+			"holder turn",
+			null,
 		);
-		// Two slots: the first waiter (position 3: two holders plus itself)
-		// starts beside the tail unit of the first era, so it waits one era.
-		expect(gateDrainEstimateMs(g, "suite", 3, 2)).toBe(GATE_DRAIN_FLOOR_MS);
-		expect(gateDrainEstimateMs(g, "suite", 4, 2)).toBe(GATE_DRAIN_FLOOR_MS);
-		// Five in the system over two slots: two eras of parallel work.
-		expect(gateDrainEstimateMs(g, "suite", 5, 2)).toBe(2 * GATE_DRAIN_FLOOR_MS);
-		// Pure exclusive work ahead is additive, never a suite batch (OTTR-1552
-		// send-back 3), and prices each gate at the mutation mean (OTTR-1699):
-		// two mutations ahead of a suite read two exclusive mutation gates.
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: holder.id,
+			turn: holderTurn.id,
+			class: "suite",
+			now: 1_000,
+		});
+		await releaseGateSlotForTask(
+			opsFor(g, { proj: p }, [], [], () => 1_000 + 780_000),
+			"proj",
+			holder.id,
+			holderTurn.id,
+		);
+		await g.gateSlotAcquire({
+			project: "proj",
+			task: holder.id,
+			turn: holderTurn.id,
+			class: "mutation",
+			now: 2_000,
+		});
+		await releaseGateSlotForTask(
+			opsFor(g, { proj: p }, [], [], () => 2_000 + 3_600_000),
+			"proj",
+			holder.id,
+			holderTurn.id,
+		);
+		// Two units, holders [suite, suite], waiting suite: 13.
+		expect(gateDrainEstimateMs(g, "suite", ["suite", "suite"], 2)).toBe(
+			780_000,
+		);
+		// Two units, holder suite, queue before [mutation, suite], waiting
+		// mutation: 13 + 60 + 13 = 86.
 		expect(
-			gateDrainEstimateMs(g, "suite", 3, 2, { suite: 0, mutation: 2 }),
-		).toBe(2 * GATE_DRAIN_FLOOR_MS);
-		// Mixed work ahead (suites and mutations both ahead of the waiter)
-		// carries no estimate (OTTR-1699): the order of the entries decides
-		// the wait, and class counts cannot carry the order. The tool polls
-		// its budget instead of parking early on a number the order disproves.
+			gateDrainEstimateMs(g, "mutation", ["suite", "mutation", "suite"], 2),
+		).toBe(780_000 + 3_600_000 + 780_000);
+		// One unit, holder mutation, waiting suite: 60.
+		expect(gateDrainEstimateMs(g, "suite", ["mutation"], 1)).toBe(3_600_000);
+		// The same work read by a waiting suite: the first unit frees at 73.
 		expect(
-			gateDrainEstimateMs(g, "suite", 5, 2, { suite: 3, mutation: 1 }),
-		).toBeNull();
+			gateDrainEstimateMs(g, "suite", ["suite", "mutation", "suite"], 2),
+		).toBe(780_000 + 3_600_000);
+		// Both means are recorded in this store, and each entry prices at its
+		// own class: two mutation entries read two mutation means — the suite
+		// mean (780_000) never prices a mutation entry.
+		expect(gateDrainEstimateMs(g, "suite", ["mutation", "mutation"], 2)).toBe(
+			2 * 3_600_000,
+		);
+		// One unit serializes every class: two suites (13 each) then one
+		// mutation (60) — the waiting suite starts after all three.
 		expect(
-			gateDrainEstimateMs(g, "suite", 3, 2, { suite: 2, mutation: 1 }),
-		).toBeNull();
+			gateDrainEstimateMs(g, "suite", ["suite", "suite", "mutation"], 1),
+		).toBe(2 * 780_000 + 3_600_000);
+		// An empty ahead starts at once.
+		expect(gateDrainEstimateMs(g, "suite", [], 2)).toBe(0);
 	}, 30_000);
 
 	test("the hold stamp counts every holder in the position", async () => {

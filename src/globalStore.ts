@@ -4,6 +4,10 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { closeLocked, openLocked, vacuumInto } from "./dblock.ts";
+import {
+	GATE_SLOT_SUITE_HELD,
+	type GateSlotAcquireResult,
+} from "./gateSlot.ts";
 import { databaseConfig } from "./postgresConfig.ts";
 import {
 	getPostgresDatabase,
@@ -415,13 +419,13 @@ export class GlobalStore {
 		turn: number;
 		class: GateSlotClass;
 		now: number;
-	}): Promise<{ status: "granted" } | { status: "queued"; position: number }> {
+	}): Promise<GateSlotAcquireResult> {
 		return this.transaction(async () => {
 			// The base contract (OTTR-1552 send-back 3): the holder's own
 			// (project, task, turn) re-acquires idempotently, ANY class, and the
-			// held row stays exactly as it is — with one exception (OTTR-1699,
-			// below). Turn ids are per-project autoincrements, so the turn
-			// number alone never identifies the holder across projects.
+			// held row stays exactly as it is. Turn ids are per-project
+			// autoincrements, so the turn number alone never identifies the
+			// holder across projects.
 			const holders = await this.gateSlotHolderRowsRaw();
 			const heldCount = holders.length;
 			const own = holders.find(
@@ -429,28 +433,15 @@ export class GlobalStore {
 					h.project === g.project && h.task === g.task && h.turn === g.turn,
 			);
 			if (own !== undefined) {
-				// OTTR-1699: a suite holder that asks for the class mutation keeps
-				// the "a mutation run runs alone" rule. Beside another holder the
-				// switch queues like any waiter; as the only holder the row's
-				// class changes to mutation and the grant stands, so a later
-				// suite can no longer join beside the run (the old in-place grant
-				// kept class suite and let suites in). The switch also drops the
-				// card's own waiter row from the queued switch answer. Every
-				// other re-acquire keeps the row exactly as it is — a mutation
-				// holder's row never downgrades, and the tool releases and
-				// re-acquires for those switches.
-				if (own.class === "suite" && g.class === "mutation") {
-					if (heldCount > 1)
-						return await this.gateSlotQueueAndRank(g, heldCount);
-					await this.db.run(
-						"UPDATE gate_slots SET holder_class = ?, updated_at = ? WHERE id = ? AND holder_project = ? AND holder_task = ? AND holder_turn = ?",
-						[g.class, g.now, GATE_SLOT_ID, g.project, g.task, g.turn],
-					);
-					await this.db.run(
-						"DELETE FROM gate_slot_queue WHERE slot_id = ? AND project = ? AND task_id = ?",
-						[GATE_SLOT_ID, g.project, g.task],
-					);
-				}
+				// OTTR-1699 operator decision: a holder that asks for the class
+				// mutation while its row holds a suite unit is refused — no
+				// write, no queue row. The tool releases and re-acquires; the
+				// route maps the refusal to a 409 the tool shows like every
+				// other error. Every other re-acquire of a holder answers
+				// granted with the row exactly as it is (a mutation holder's row
+				// never downgrades), so no holder ever queues behind itself.
+				if (own.class === "suite" && g.class === "mutation")
+					return { status: "refused", reason: GATE_SLOT_SUITE_HELD };
 				return { status: "granted" };
 			}
 			// Stale-turn guard (OTTR-1414 guard class): a holder row of the same
