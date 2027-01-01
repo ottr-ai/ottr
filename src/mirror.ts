@@ -824,7 +824,7 @@ function installTurnCa(
 	const baseFd = ensureRealDirFd(base, owner);
 	if (baseFd === null) return null;
 	try {
-		let data = caText;
+		let data: string | Buffer = caText;
 		if (foreign !== undefined && foreign !== "") {
 			// The merge runs only after the CA dir is pinned; its refusal
 			// still closes the descriptor below.
