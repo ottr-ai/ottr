@@ -295,7 +295,10 @@ export async function runSandboxJob(
 		try {
 			res = await post();
 			// The staged tar stays, so a wait costs one small request a second.
-			while (res.headers.get("x-ottr-busy") === "1" && Date.now() < busyUntil) {
+			while (
+				res.headers.get("x-ottr-busy") === "1" &&
+				Date.now() + 1_000 <= busyUntil
+			) {
 				await res.body?.cancel();
 				await Bun.sleep(1_000);
 				res = await post();

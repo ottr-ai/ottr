@@ -625,8 +625,8 @@ describe("runSandboxJob", () => {
 		};
 		const error = "503: all 1 microVMs are taken";
 		expect(await run()).toEqual({ posts: 1, error });
-		// The wait ends at its limit: two more tries in 1.5 s.
-		expect(await run(1_500)).toEqual({ posts: 3, error });
+		// A try after the limit could still take a VM: one more fits into 1.5 s.
+		expect(await run(1_500)).toEqual({ posts: 2, error });
 	});
 
 	test("a long non-200 body is cut at 500 characters", async () => {

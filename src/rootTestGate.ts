@@ -19,6 +19,7 @@
 // (docs/specs/root-only-test-gate.md, cross-project scope).
 
 import { childDatabaseEnv } from "./childEnv.ts";
+import { errmsg } from "./errmsg.ts";
 import { type ProcSpawn, runSandboxJob } from "./sandboxRun.ts";
 import type { GitAnchor, GitStub } from "./worktree.ts";
 import { GIT_CONFIG_PINS, openGitStub } from "./worktree.ts";
@@ -246,6 +247,9 @@ async function gateSpawns(o: RootGateRequest): Promise<{
 /** How long a job waits for a free VM. In a pool of one, all jobs need about 5 minutes. */
 const BUSY_WAIT_MS = 30 * 60_000;
 
+/** What the card log and the fix turn get of one red job, from its end. */
+const OUTPUT_CHARS = 8_000;
+
 /** One validation job over one group's argv, with every failure named. */
 async function runJob(
 	argv: string[],
@@ -275,9 +279,11 @@ async function runJob(
 		dataRoot: o.dataRoot,
 		cleanupDir: true,
 		busyWaitMs: BUSY_WAIT_MS,
-	});
+		// The other jobs still run: a throw must not end the gate before them.
+	}).catch((err: unknown) => ({ ok: false as const, error: errmsg(err) }));
 	if (!r.ok) return { kind: "fail", reason: r.error };
 	const v = r.result;
+	if (v.error) return { kind: "fail", reason: v.error };
 	if (v.missingControl !== null || (v.selfCheck !== null && !v.selfCheck.ok))
 		return {
 			kind: "fail",
@@ -305,7 +311,13 @@ async function runJob(
 			output: v.job.stderrTail,
 		};
 	if (v.job.exitCode !== 0) {
-		const output = `${v.job.stdoutTail}\n${v.job.stderrTail}`.trim();
+		// Up to 64 KiB of each stream: a fix needs no lines of passed tests.
+		const output = `${v.job.stdoutTail}\n${v.job.stderrTail}`
+			.split("\n")
+			.filter((l) => !/^\((pass|skip)\) /.test(l))
+			.join("\n")
+			.trim()
+			.slice(-OUTPUT_CHARS);
 		return {
 			kind: "fail",
 			reason: `bun test exited ${v.job.exitCode}`,
@@ -348,14 +360,15 @@ export async function runRootTestGate(
 		const totalMs = Date.now() - startedAt;
 		const jobs = jobArgvs.length;
 		const red = results.filter((r) => r.kind === "fail");
+		if (red.length === 0) return { ok: true, totalMs, jobs };
 		// A gate fault wins: the card gets a fix turn only when every failure is a red test.
-		const first = red.find((r) => r.testsRed !== true) ?? red[0];
-		if (first === undefined) return { ok: true, totalMs, jobs };
+		const faults = red.filter((r) => r.testsRed !== true);
+		const named = faults.length > 0 ? faults : red;
 		return {
 			ok: false,
-			reason: first.reason,
+			reason: [...new Set(named.map((r) => r.reason))].join("; "),
 			output: red.flatMap((r) => r.output ?? []).join("\n") || undefined,
-			testsRed: first.testsRed,
+			testsRed: faults.length === 0 ? true : undefined,
 			totalMs,
 			jobs,
 		};

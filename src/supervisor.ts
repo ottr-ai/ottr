@@ -95,7 +95,7 @@ import type { ProjectStore, TaskPatch } from "./store.ts";
 import { formatBytes } from "./tmpsweep.ts";
 import {
 	dependabotHead,
-	fenceSafe,
+	fenced,
 	fileSmallFindingsFollowUp,
 	isKeptReason,
 	parseReleaseVersion,
@@ -2951,7 +2951,7 @@ export function createSupervisor(
 				continue;
 			}
 			sections.push(
-				`### ${r.name} — ${r.html_url}\n\n\`\`\`\`\n${fenceSafe(tailLines(out, CI_LOG_LINES))}\n\`\`\`\``,
+				`### ${r.name} — ${r.html_url}\n\n${fenced(tailLines(out, CI_LOG_LINES))}`,
 			);
 		}
 		if (sections.length === 0) return "";

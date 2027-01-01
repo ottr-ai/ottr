@@ -208,6 +208,55 @@ describe("root test gate dispatch", () => {
 		expect(fault.reason).toContain("timed out");
 	});
 
+	test("every fault is named, and a lost answer waits for the other jobs", async () => {
+		let started = 0;
+		let ended = 0;
+		const res = await runRootTestGate({
+			...baseRequest,
+			fetchImpl: (async (_url: string, init: RequestInit) => {
+				const n = ++started;
+				// The runner's connection drops in the middle of the first answer.
+				if (n === 1)
+					return new Response(
+						new ReadableStream({ pull: (c) => c.error(new Error("cut")) }),
+					);
+				await Bun.sleep(30);
+				ended += 1;
+				const { id } = JSON.parse(String(init.body)) as ValidateRequest;
+				const r = greenResponse(id);
+				if (n === 2) r.job = { ...r.job!, exitCode: 1, stderrTail: "(fail) x" };
+				if (n === 3) r.error = "the target tar held 1 refused name(s): a";
+				return Response.json(r);
+			}) as unknown as typeof fetch,
+		});
+		if (res.ok) throw new Error("two faults passed the gate");
+		expect(ended).toBe(started - 1);
+		expect(res.testsRed).toBeUndefined();
+		expect(res.reason).toBe("cut; the target tar held 1 refused name(s): a");
+		expect(res.output).toBe("(fail) x");
+	});
+
+	test("the output keeps the failures and no long log of passed tests", async () => {
+		let n = 0;
+		const res = await runRootTestGate({
+			...baseRequest,
+			fetchImpl: fakeFetch((id) => {
+				const r = greenResponse(id);
+				if (++n === 1)
+					r.job = {
+						...r.job!,
+						exitCode: 1,
+						stdoutTail: "y".repeat(20_000),
+						stderrTail: "(pass) a\nerror: expected 1\n(fail) b\n(skip) c",
+					};
+				return r;
+			}),
+		});
+		if (res.ok) throw new Error("a red job passed the gate");
+		expect(res.output).toHaveLength(8_000);
+		expect(res.output).toEndWith("y\nerror: expected 1\n(fail) b");
+	});
+
 	test("a red exit without a failed test is a gate fault, not a fix turn", async () => {
 		const res = await runRootTestGate({
 			...baseRequest,
@@ -407,7 +456,7 @@ describe("root test gate dispatch", () => {
 			execFileSync("git", ["init", "-q", "-b", "main", other]);
 			const wt = join(main, ".worktrees", "CARD-9");
 			mkdirSync(wt, { recursive: true });
-			writeFileSync(join(wt, ".git"), `gitdir: ${other}\n`);
+			writeFileSync(join(wt, ".git"), `gitdir: ${join(other, ".git")}\n`);
 			const res = await runRootTestGate({
 				project: "ottr",
 				taskId: "OTTR-1574",

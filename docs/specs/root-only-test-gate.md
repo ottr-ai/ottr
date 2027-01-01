@@ -101,10 +101,11 @@ uid-0 suite run.
 A gate failure whose failing jobs all name a failed test (a `(fail)` line)
 carries the structured `testsRed` fact, and `recoverMergePush` queues the
 merge turn again through `queueRebaseTurn` on the `MERGE_PUSH_RETRIES` budget;
-the prompt names the tested commit and holds the output of every red job (the
-guest keeps the last 4,000 characters of each stream) as untrusted data. Every
-other failure (no runner, a failed pack, a timeout, a missing control, an exit
-without a failed test, the third red result) parks the card as before. The gate packs
+the prompt holds the output of every red job as untrusted data, without the lines
+of passed tests and at most the last 8,000 characters. Every other failure (no
+runner, a runner fault, a failed pack, a timeout, a missing control, an exit
+without a failed test, the third red result) parks the card as before, and the
+reason names every fault. The gate packs
 through the worktree's derived Git anchor and closes its sealed stub on
 every path, so a planted `.git` pointer refuses the pack and no board
 descriptor leaks (OTTR-1574 findings 35 and 36).
