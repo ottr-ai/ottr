@@ -28,7 +28,6 @@ import {
 	realpathSync,
 	renameSync,
 	rmSync,
-	statfsSync,
 	statSync,
 	symlinkSync,
 	utimesSync,
@@ -197,7 +196,7 @@ import {
 	removeSshKeygenStub,
 } from "./test/sshKeygenStub.ts";
 import type { TmpDiskSpace } from "./tmpsweep.ts";
-import { formatBytes, tmpDiskSpace } from "./tmpsweep.ts";
+import { formatBytes } from "./tmpsweep.ts";
 import { parseTrending, TRENDING_PAGES } from "./trending.ts";
 import {
 	cancelKeptReason,
@@ -771,6 +770,8 @@ async function mount(
 		admin?: { name: string; password: string };
 		projects?: Map<string, Entry>;
 		defaultDir?: string;
+		/** OTTR-1676: the board data-volume probe seam; passed through to createApp. */
+		dataSpace?: Parameters<typeof createApp>[0]["dataSpace"];
 		gh?: GhFn;
 		githubAppFetch?: (url: string, init?: RequestInit) => Promise<Response>;
 		sshDir?: string;
@@ -873,6 +874,7 @@ async function mount(
 		projects: input.projects ?? new Map(),
 		cancel: async () => ({ removed: true }),
 		stopTurn: async () => ({ ok: true }),
+		dataSpace: input.dataSpace,
 		creditStop: input.creditStop,
 		creditHoldActive: input.creditHoldActive,
 		deepen: input.deepen,
@@ -35788,34 +35790,56 @@ describe("worker /tmp full warnings (OTTR-754)", () => {
 		]).toEqual([0.1, 25 * GIB, 0.04, 10 * GIB]);
 	});
 
-	test("the data probe reads the real statfs with bavail, not bfree", () => {
-		const s = statfsSync(tmpdir());
-		const space = tmpDiskSpace(tmpdir());
-		expect(space).not.toBeNull();
-		// Exact equality pins the reader to bavail: on ext4 bfree counts the
-		// root-only reserve, and the turns (project users) hit ENOSPC first.
-		expect(space!.freeBytes).toBe(s.bavail * s.frsize);
-		expect(space!.totalBytes).toBe(s.blocks * s.frsize);
-		expect(space!.freeBytes).toBeLessThanOrEqual(s.bfree * s.frsize);
+	test("low data space warns and holds; enough space ends both (OTTR-1676)", async () => {
+		const GIB = 1024 ** 3;
+		let space: TmpDiskSpace | null = {
+			freeBytes: 1 * GIB,
+			totalBytes: 500 * GIB,
+		};
+		const m = await mount({ dataSpace: () => space });
+		const stateText = async () =>
+			await (
+				await fetch(new URL("/api/state", m.server.url), {
+					headers: { Host: "127.0.0.1:0", Origin: "http://127.0.0.1:0" },
+				})
+			).text();
+		try {
+			// Low: the built state carries the hold line as the board's warning...
+			const state = JSON.parse(await stateText()) as { warnings: string[] };
+			expect(
+				state.warnings.some(
+					(w) => w.includes("The data disk (") && w.includes("is full"),
+				),
+			).toBe(true);
+			// ...and the same line is the hold the start gate reads.
+			expect(m.app.dataFullLine()).toContain("is full");
+			// Enough space again: the hold ends live, and the next state build
+			// (publishSoon bumps the version, the GET rebuilds on the mismatch)
+			// warns nothing.
+			space = { freeBytes: 60 * GIB, totalBytes: 500 * GIB };
+			expect(m.app.dataFullLine()).toBeNull();
+			m.app.publishSoon();
+			const state2 = JSON.parse(await stateText()) as { warnings: string[] };
+			expect(state2.warnings.some((w) => w.includes("The data disk ("))).toBe(
+				false,
+			);
+		} finally {
+			await closeTestApp(m.app);
+		}
 	});
 
-	test("boardDataDirOf names the volume the board writes on", () => {
-		const projects = new Map([
-			["p", { store: { serverDir: "/srv/ottr/data/ottr" } }],
-		]);
-		const saved = process.env.OTTR_SERVER_DATA_DIR;
+	test("boardDataDirOf is OTTR_DATA_DIR, default /data", () => {
+		const saved = process.env.OTTR_DATA_DIR;
 		try {
-			// The compose layout: the server's own data volume.
-			process.env.OTTR_SERVER_DATA_DIR = "/srv/ottr/data";
-			expect(boardDataDirOf(projects)).toBe(resolve("/srv/ottr/data"));
-			delete process.env.OTTR_SERVER_DATA_DIR;
-			// Native layout: the first open project's store server dir.
-			expect(boardDataDirOf(projects)).toBe("/srv/ottr/data/ottr");
-			// No open project: the checkout root.
-			expect(boardDataDirOf(new Map())).toBe(process.cwd());
+			// The default names the folder that holds the cards and the sessions.
+			delete process.env.OTTR_DATA_DIR;
+			expect(boardDataDirOf()).toBe("/data");
+			// The compose layout's volume choice wins over the default.
+			process.env.OTTR_DATA_DIR = "/srv/ottr/data";
+			expect(boardDataDirOf()).toBe(resolve("/srv/ottr/data"));
 		} finally {
-			if (saved === undefined) delete process.env.OTTR_SERVER_DATA_DIR;
-			else process.env.OTTR_SERVER_DATA_DIR = saved;
+			if (saved === undefined) delete process.env.OTTR_DATA_DIR;
+			else process.env.OTTR_DATA_DIR = saved;
 		}
 	});
 

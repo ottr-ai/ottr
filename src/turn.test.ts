@@ -37000,6 +37000,18 @@ describe("data-volume hold (OTTR-1676)", () => {
 		expect((await store.getTask(task.id))?.needsReason).toBeNull();
 	});
 
+	test("a requeued work-check retry starts although the data disk holds", async () => {
+		const { store, loop } = await setup({
+			dataFullLine: () => LINE,
+		});
+		const task = await store.createTask("needs its check again");
+		await store.updateTask(task.id, { state: "queued", checkRetries: 1 });
+		await loop.runTurn(store.name, task.id);
+		// The check-only retry ran its check (it consumed the retry mark): it is
+		// a check, not a new work turn, so the data hold exempts it.
+		expect((await store.getTask(task.id))?.checkRetries).toBeNull();
+	});
+
 	test("a full local /tmp holds a merge turn now that the wiring is proven", async () => {
 		const { store, record, loop } = await setup({
 			isIntegrated: async () => true,

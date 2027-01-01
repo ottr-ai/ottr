@@ -5,6 +5,7 @@ import {
 	readFileSync,
 	readlinkSync,
 	type Stats,
+	type StatsFs,
 	statfsSync,
 	unlinkSync,
 	utimesSync,
@@ -90,9 +91,12 @@ export interface TmpDiskSpace {
 }
 
 // OTTR-754: self-reported /tmp space for the board's disk gate. null when statfs fails.
-export function tmpDiskSpace(path: string = "/tmp"): TmpDiskSpace | null {
+export function tmpDiskSpace(
+	path: string = "/tmp",
+	statfs: (path: string) => StatsFs = statfsSync,
+): TmpDiskSpace | null {
 	try {
-		const s = statfsSync(path);
+		const s = statfs(path);
 		return { freeBytes: s.bavail * s.frsize, totalBytes: s.blocks * s.frsize };
 	} catch {
 		return null;

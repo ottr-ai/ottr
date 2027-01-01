@@ -1676,17 +1676,12 @@ export function dataVolumeWarnings(
 	return [];
 }
 
-/** The board's data dir: OTTR_SERVER_DATA_DIR's volume in the compose layout, else
- *  the first open project's store server dir (its `.tasks`); the checkout root when
- *  no project is open. One statfs on it answers for the volume the board's own
- *  writes land on. */
-export function boardDataDirOf(
-	projects: ReadonlyMap<string, { store: { serverDir: string } }>,
-): string {
-	const configured = process.env.OTTR_SERVER_DATA_DIR;
-	if (configured) return resolve(configured);
-	const first = projects.values().next();
-	return first.done ? process.cwd() : first.value.store.serverDir;
+/** The board's data volume: the folder that holds the cards and the sessions
+ *  (OTTR_DATA_DIR, default /data — the ottr-data compose volume the workers mount
+ *  read-write). OTTR_SERVER_DATA_DIR is a different volume (ottr-state): its free
+ *  space says nothing about the disk the turns fill. */
+export function boardDataDirOf(): string {
+	return resolve(process.env.OTTR_DATA_DIR ?? "/data");
 }
 
 /**
@@ -7910,10 +7905,8 @@ export async function createApp(deps: AppDeps) {
 				// OTTR-1676: the data-volume line; recomputed per poll like the /tmp one,
 				// so it disappears when space returns. The seam rules: null warns nothing.
 				...dataVolumeWarnings(
-					localTmpSpace(deps.dataSpace, () =>
-						tmpDiskSpace(boardDataDirOf(deps.projects)),
-					),
-					boardDataDirOf(deps.projects),
+					localTmpSpace(deps.dataSpace, () => tmpDiskSpace(boardDataDirOf())),
+					boardDataDirOf(),
 				),
 				// OTTR-763: the checkout guard's ambiguous-change notices; one per change,
 				// naming the commit and the running cards; bounded and expiring in the loop.
@@ -20309,13 +20302,13 @@ export async function createApp(deps: AppDeps) {
 		},
 		// OTTR-1676: the data-volume hold line, or null while space is fine or unknown;
 		// the start gate refuses new work turns on it. One live statfs per call, no
-		// cache, no state: the hold lifts by itself once space is back.
+		// cached space: the hold lifts by itself once space is back.
 		dataFullLine: (): string | null => {
-			const dir = boardDataDirOf(deps.projects);
+			const dir = boardDataDirOf();
 			const space = localTmpSpace(deps.dataSpace, () => tmpDiskSpace(dir));
-			if (space === null || !dataFull(space.freeBytes, space.totalBytes))
-				return null;
-			return dataFullNotice(dir, space.freeBytes);
+			return space === null || !dataFull(space.freeBytes, space.totalBytes)
+				? null
+				: dataFullNotice(dir, space.freeBytes);
 		},
 		// OTTR-754: the free space itself, for an apt disk-failure reason; known space
 		// always reports, so a recovered sweep still explains the failure it caused.

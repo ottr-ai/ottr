@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import type { StatsFs } from "node:fs";
 import {
 	chmodSync,
 	chownSync,
@@ -25,6 +26,7 @@ import {
 	sweepTmpDirs,
 	sweepTmpDirsLogged,
 	sweepValidateTargetTars,
+	tmpDiskSpace,
 	touchRunMarker,
 	touchRunMarkers,
 } from "./tmpsweep.ts";
@@ -552,5 +554,33 @@ describe("sweepValidateTargetTars", () => {
 			for (const p of [dataRoot, outside])
 				rmSync(p, { recursive: true, force: true, maxRetries: 5 });
 		}
+	});
+});
+
+describe("tmpDiskSpace (OTTR-1676 send-back 2)", () => {
+	test("reads bavail of the injected statfs result, never bfree", () => {
+		const GIB = 1024 ** 3;
+		// One fixture statfs result: bfree carries the root-only reserve, bavail
+		// is what the project users can spend (the turns hit ENOSPC first).
+		const result = {
+			frsize: 4096,
+			blocks: (500 * GIB) / 4096,
+			bfree: (200 * GIB) / 4096,
+			bavail: (100 * GIB) / 4096,
+		} as unknown as StatsFs;
+		const space = tmpDiskSpace("/data", () => result);
+		expect(space).not.toBeNull();
+		expect(space!.freeBytes).toBe(result.bavail * result.frsize);
+		expect(space!.totalBytes).toBe(result.blocks * result.frsize);
+		// The root reserve must not ride in: bfree is twice bavail here.
+		expect(space!.freeBytes).toBeLessThan(result.bfree * result.frsize);
+	});
+
+	test("a failing statfs answers null", () => {
+		expect(
+			tmpDiskSpace("/data", () => {
+				throw new Error("ENOSENT");
+			}),
+		).toBeNull();
 	});
 });

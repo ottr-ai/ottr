@@ -393,8 +393,10 @@ omp. Two parts do the work:
    `The temp disk (/tmp) of <runner> is full (<free> free)` notice until the
    space is back.
 
-   OTTR-1676: the board also watches its own data dir with statfs (`bavail`, the
-   space a normal user sees). Below the smaller of 10% and 25 GiB free the bell
+   OTTR-1676: the board also watches the data volume (`OTTR_DATA_DIR`, the
+   `ottr-data` volume the workers mount read-write, where the turn homes, caches
+   and copy-outs land) with statfs (`bavail`, the space a normal user sees).
+   Below the smaller of 10% and 25 GiB free the bell
    shows `The data disk (<dir>) is low (<free> free)`; below the smaller of 4%
    and 10 GiB free no new work turn starts until the space is back, while
    merges, board checks and running turns go on. An installation without a size

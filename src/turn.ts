@@ -6727,12 +6727,19 @@ export function createTurnLoop(
 		kind: TurnKind,
 		preRetro: boolean,
 		preBoardCheck: boolean,
+		checkRetry: boolean,
 		key: string,
 	): boolean {
 		// OTTR-1676: below the data-volume hold bound no new work turn starts, on any
 		// runner, a vm turn included (its copy-out lands on the same data volume).
-		// Merges and board checks go on; the live read lifts the hold by itself.
-		if (kind !== "merge" && !preBoardCheck && ops.dataFullLine() !== null)
+		// Merges, board checks and requeued work-check retries go on; the live read
+		// lifts the hold by itself.
+		if (
+			kind !== "merge" &&
+			!preBoardCheck &&
+			!checkRetry &&
+			ops.dataFullLine() !== null
+		)
 			return true;
 		if (vm) return vmStartGateHolds(key);
 		return poolStartGateHolds(kind, preRetro, preBoardCheck);
@@ -6742,7 +6749,7 @@ export function createTurnLoop(
 	 * dispatch loop asks it before the claim too (OTTR-1354); the claim asks again. */
 	function cardStartGate(
 		settings: ProjectSettings,
-		task: Pick<Task, "id" | "kind" | "stage">,
+		task: Pick<Task, "id" | "kind" | "stage" | "checkRetries">,
 		boardCheckId: string | null,
 		key: string,
 	): {
@@ -6762,7 +6769,11 @@ export function createTurnLoop(
 			boardCheck,
 			task,
 		});
-		const holds = startGatesHold(vm, kind, retro, boardCheck, key);
+		// OTTR-1676: one condition — a requeued work-check retry is a check, not new
+		// work, so the data hold exempts it like the board check (OTTR-1463's
+		// check-only path); the /tmp drain gate keeps its own rules.
+		const checkRetry = task.checkRetries !== null;
+		const holds = startGatesHold(vm, kind, retro, boardCheck, checkRetry, key);
 		return { kind, retro, boardCheck, vm, holds };
 	}
 
