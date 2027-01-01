@@ -67,6 +67,7 @@ import {
 	frictionFilter,
 	type RetroFacts,
 } from "./retro.ts";
+import { ROOT_GATE_PROJECT } from "./rootTestGate.ts";
 import { classify } from "./runner.ts";
 import {
 	depProjectOf,
@@ -1330,6 +1331,10 @@ export function createSupervisor(
 	/** OTTR-1573: one warning line per project whose target branch's newest finished
 	 * ci.yml run is red; a red that persists across runs warns through hostFaults. */
 	ciBranchWarnings(): string[];
+	/** OTTR-1672: the red-CI finding text of the root-gate project ("ottr"), persistent
+	 *  or not, or null without one — GET /api/drain carries it as ciRed and the image
+	 *  updater stops its roll on it. */
+	ciRed(): string | null;
 	/** OTTR-1573 send-back #30: bumped on every branch-watch state change. */
 	ciBranchVersion(): number;
 } {
@@ -5330,6 +5335,11 @@ export function createSupervisor(
 				if (st.finding !== null && !st.finding.persistent)
 					out.push(st.finding.text);
 			return out;
+		},
+		/** OTTR-1672: the root-gate project's red-CI finding text, persistent or not,
+		 *  or null without one. */
+		ciRed(): string | null {
+			return ciBranchState.get(ROOT_GATE_PROJECT)?.finding?.text ?? null;
 		},
 		/** OTTR-1573 send-back #30: bumped on every branch-watch state change, so the
 		 * server's publish gate rebuilds the state frame for an idle client when a

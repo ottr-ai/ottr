@@ -1585,6 +1585,9 @@ const app = await createApp({
 	hostFaults: () => supervisor.hostFaults(),
 	// OTTR-1573: the target branches' red-CI warning lines for the state frame.
 	ciBranchWarnings: () => supervisor.ciBranchWarnings(),
+	// OTTR-1672: the root-gate project's red-CI finding for GET /api/drain, so the
+	// image updater keeps the old stack while the newest CI run is red.
+	ciRed: () => supervisor.ciRed(),
 	// OTTR-1573 send-back #30: a watch state change rebuilds the state frame for
 	// idle clients, like a store write does.
 	ciBranchVersion: () => supervisor.ciBranchVersion(),

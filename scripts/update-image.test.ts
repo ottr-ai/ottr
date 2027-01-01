@@ -245,13 +245,9 @@ interface FakeOptions {
 	refuseRenew?: string;
 	/** Runs after each poll wait: work that lands in the checkout mid-hold. */
 	onWait?: () => void;
-	/** The CI gate's gh answers (gh run list's --json), in ask order, the last one
-	 *  repeating. Unset = one green run. */
-	ci?: string[];
-	/** Exit code of the gh ask; `ciError` rides as its output. Unset = 0. */
-	ciCode?: number;
-	/** The gh ask's output when `ciCode` fails. */
-	ciError?: string;
+	/** The GET /api/drain body the ciRed gate's first read answers (scripts/
+	 *  update-image.ts ciRedGate). Unset = a body without the ciRed field. */
+	ciRedGet?: string;
 	/** The daemon's containers: container id -> the image id it runs (`docker ps
 	 *  -a` feeds the keep pass's inspects). Default: none. */
 	daemonContainers?: Record<string, string>;
@@ -327,7 +323,7 @@ interface PollCounters {
 	detach: number;
 	dlist: number;
 	canaryGet: number;
-	ci: number;
+	ciRedDone: boolean;
 	/** The runners that got a hold POST already (a later POST for one is a renewal). */
 	held: Set<string>;
 	/** The recreates (`up --wait <service>`) so far, per service. */
@@ -370,8 +366,8 @@ interface FakeRecord {
 	keepTags: string[];
 	/** The unused keep tags' removals (`image rmi ottr-keep:<id>`), in order. */
 	keepRmis: string[];
-	/** The CI gate's gh asks (`sh -c gh run list ...`), in order. */
-	ciAsks: string[];
+	/** The ciRed gate's drain reads (bun -e GET /api/drain), in order. */
+	ciRedReads: string[];
 }
 
 /** The board-seed run: recorded, answered with the scripted exit. */
@@ -815,9 +811,18 @@ function pollExec(
 	a: PollAnswers,
 	o: FakeOptions,
 	n: PollCounters,
+	rec: FakeRecord,
 ): ExecResult | null {
 	if (f.health) return healthExec(a, n);
 	if (f.wt) return waitTurnsExec(o);
+	// The updater's first drain read is the ciRed gate (scripts/update-image.ts
+	// ciRedGate): it answers from its own knob and leaves the roll's gets sequence
+	// alone. Default: a board without the ciRed field.
+	if (f.get && !n.ciRedDone) {
+		n.ciRedDone = true;
+		rec.ciRedReads.push(line);
+		return { code: 0, out: `${o.ciRedGet ?? "{}"}\n` };
+	}
 	if (f.get) return getsExec(a, n);
 	if (f.free) return freesExec(a, n);
 	if (f.drain) return holdsExec(line, o, a, n);
@@ -869,7 +874,7 @@ function postExec(
 	if (built !== null) return built;
 	const query = queryExec(args, line, o, rec);
 	if (query !== null) return query;
-	const poll = pollExec(line, dockerFlags(line), a, o, n);
+	const poll = pollExec(line, dockerFlags(line), a, o, n, rec);
 	if (poll !== null) return poll;
 	if (args.includes("restart")) return restartExec(o);
 	if (args.includes("exec"))
@@ -932,7 +937,7 @@ function fakes(o: FakeOptions = {}): FakeRun {
 		prevTags,
 		keepTags: [],
 		keepRmis: [],
-		ciAsks: [],
+		ciRedReads: [],
 	};
 	const n: PollCounters = {
 		counted: 0,
@@ -943,7 +948,7 @@ function fakes(o: FakeOptions = {}): FakeRun {
 		detach: 0,
 		dlist: 0,
 		canaryGet: 0,
-		ci: 0,
+		ciRedDone: false,
 		held: new Set(),
 		ups: new Map(),
 	};
@@ -981,17 +986,6 @@ function fakes(o: FakeOptions = {}): FakeRun {
 				return psFilterExec(line, o, rec);
 			// The CI gate's gh ask: the scripted answers, in ask order (the last one
 			// repeats); a failing ask answers with `ciError`.
-			if (line.includes("gh run list")) {
-				rec.ciAsks.push(line);
-				calls.push(line);
-				if (o.ciCode !== undefined)
-					return { code: o.ciCode, out: o.ciError ?? "" };
-				const ciAnswers = o.ci ?? [CI_GREEN];
-				return {
-					code: 0,
-					out: ciAnswers[Math.min(n.ci++, ciAnswers.length - 1)]!,
-				};
-			}
 			// The daemon-wide keep pass before the prune.
 			if (line === PS_DAEMON) {
 				calls.push(line);
@@ -1075,7 +1069,7 @@ function fakes(o: FakeOptions = {}): FakeRun {
 		seedPartialState,
 		keepTags: rec.keepTags,
 		keepRmis: rec.keepRmis,
-		ciAsks: rec.ciAsks,
+		ciRedReads: rec.ciRedReads,
 	};
 }
 
@@ -1183,19 +1177,14 @@ const PRUNE = "image prune --force --filter label=ottr.image=worker";
 /** The daemon-wide keep pass before the prune (docs/specs/image-proof-roll.md):
  *  every container's image gets a keep tag, unused keep tags go, then the prune. */
 const PS_DAEMON = "ps -a --format {{.ID}}";
-const LS_KEEP = "images ottr-keep --format {{.ID}} {{.Repository}}:{{.Tag}}";
+const LS_KEEP =
+	"images ottr-keep --no-trunc --format {{.ID}} {{.Repository}}:{{.Tag}}";
 const KEEP_PASS = [PS_DAEMON, LS_KEEP];
 const TAG_KEEP = (id: string) => `image tag sha256:${id} ottr-keep:${id}`;
 const RMI_KEEP = (id: string) => `image rmi ottr-keep:${id}`;
-/** gh run list's answers: one run for the commit, its state fields as gh sends them. */
-const CI_URL = "https://github.com/ottr-ai/ottr/actions/runs/101";
-const CI_GREEN = `[{"conclusion":"success","status":"completed","url":"${CI_URL}"}]`;
-const CI_RED = `[{"conclusion":"failure","status":"completed","url":"${CI_URL}"}]`;
-const CI_RUNNING = `[{"conclusion":null,"status":"in_progress","url":"${CI_URL}"}]`;
-/** The CI gate's gh ask in the server container; the commit is the fixture's HEAD,
- *  which is also the commit the deploy records (`must(main, "log", "-1", ...)`). */
-const CI_GATE = (main: string) =>
-	`compose -f c.yml exec -T server sh -c gh run list --workflow ci.yml --commit ${must(main, "log", "-1", "--format=%h")} --limit 1 --json conclusion,status,url`;
+/** GET /api/drain bodies the ciRed gate's first read answers. */
+const CI_RED_BODY = (text: string) =>
+	JSON.stringify({ ciRed: text, preparing: 0, runners: [] });
 /** The deploy record a settled run writes before the prune: the server's commit, and the wait clock reset. */
 const DEPLOYED = (main: string) =>
 	`compose -f c.yml exec -T server sh -c printf %s '${must(main, "log", "-1", "--format=%h")}' > /etc/ottr/build-commit && rm -f /etc/ottr/restart-waiting-since /etc/ottr/restart-wait`;
@@ -1354,8 +1343,8 @@ interface FakeRun {
 	keepTags: string[];
 	/** The unused keep tags' removals (`image rmi ottr-keep:<id>`), in order. */
 	keepRmis: string[];
-	/** The CI gate's gh asks (`sh -c gh run list ...`), in order. */
-	ciAsks: string[];
+	/** The ciRed gate's drain reads (bun -e GET /api/drain), in order. */
+	ciRedReads: string[];
 }
 
 /** The JSON body of the first hold's POST, parsed out of the embedded bun -e code. */
@@ -1380,7 +1369,7 @@ describe("updateImage", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			...COMPARE,
@@ -1429,7 +1418,7 @@ describe("updateImage", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			...COMPARE,
@@ -1456,7 +1445,7 @@ describe("updateImage", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			SERVER,
@@ -1490,7 +1479,7 @@ describe("updateImage", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			SERVER,
@@ -1565,7 +1554,7 @@ describe("updateImage", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			...COMPARE,
@@ -1591,7 +1580,7 @@ describe("updateImage", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			...COMPARE,
@@ -1614,14 +1603,7 @@ describe("updateImage", () => {
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
 		// The runner probe runs first; no board answers it (404), so the legacy flow
 		// compares the server and stops before any hold or restart.
-		expect(f.calls).toEqual([
-			PS,
-			BUILD,
-			CI_GATE(main),
-			CFGJSON,
-			GET,
-			...COMPARE,
-		]);
+		expect(f.calls).toEqual([PS, BUILD, GET, CFGJSON, GET, ...COMPARE]);
 		expect(f.logs.join("\n")).toContain("cannot be compared with the build");
 	}, 60_000);
 
@@ -1661,15 +1643,7 @@ describe("updateImage", () => {
 		const { main } = checkout();
 		const f = fakes({ turns: "" });
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
-		expect(f.calls).toEqual([
-			PS,
-			BUILD,
-			CI_GATE(main),
-			CFGJSON,
-			GET,
-			...COMPARE,
-			COUNT,
-		]);
+		expect(f.calls).toEqual([PS, BUILD, GET, CFGJSON, GET, ...COMPARE, COUNT]);
 	}, 60_000);
 
 	test("a compose warning ahead of a two-digit count still holds the restart", async () => {
@@ -1683,7 +1657,7 @@ describe("updateImage", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			...COMPARE,
@@ -1705,7 +1679,7 @@ describe("updateImage", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			UP,
 			DEPLOYED(main),
@@ -1720,16 +1694,7 @@ describe("updateImage", () => {
 		bump(ci, "1.1.0");
 		const f = fakes({ up: 1 });
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
-		expect(f.calls).toEqual([
-			PS,
-			BUILD,
-			CI_GATE(main),
-			CFGJSON,
-			GET,
-			...COMPARE,
-			COUNT,
-			UP,
-		]);
+		expect(f.calls).toEqual([PS, BUILD, GET, CFGJSON, GET, ...COMPARE, COUNT, UP]);
 		expect(f.logs.join("\n")).toContain("up --wait failed");
 		expect(f.logs.join("\n")).not.toContain("the stack runs main");
 	}, 60_000);
@@ -1751,7 +1716,7 @@ describe("updateImage", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			...COMPARE,
@@ -1861,7 +1826,7 @@ describe("updateImage", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			SIDE_BUILD,
 			...SIDE_COMPARE,
@@ -1912,7 +1877,7 @@ describe("updateImage", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			SIDE_BUILD,
 			...SIDE_COMPARE,
@@ -1963,7 +1928,7 @@ describe("updateImage", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			SIDE_BUILD,
 			...SIDE_COMPARE,
@@ -2009,7 +1974,7 @@ describe("updateImage", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			SIDE_BUILD,
 			...SIDE_COMPARE,
@@ -2040,7 +2005,7 @@ describe("updateImage", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			...COMPARE,
@@ -2081,7 +2046,7 @@ describe("updateImage", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			...COMPARE,
@@ -2104,7 +2069,7 @@ describe("updateImage", () => {
 		expect(f1.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			...COMPARE,
@@ -2122,7 +2087,7 @@ describe("updateImage", () => {
 		expect(f2.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			...COMPARE,
@@ -2154,7 +2119,7 @@ describe("updateImage", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			SIDE_BUILD,
 			...SIDE_COMPARE,
@@ -2199,7 +2164,7 @@ describe("updateImage", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			SIDE_BUILD,
 			GET,
@@ -2248,7 +2213,7 @@ describe("updateImage", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			SIDE_BUILD,
 			...SIDE_COMPARE,
@@ -2320,12 +2285,11 @@ describe("rolling restart", () => {
 			waitSince: String(Date.UTC(2026, 9, 16) - 7 * 60 * 60_000),
 		});
 		const code = await updateImage(main, ["-f", "c.yml"], f.deps);
-		console.error("PROBE-CODE " + code + "\nPROBE-LOGS\n" + f.logs.join("\n"));
 		expect(code).toBe(0);
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			// The run reads the wait clock once, before the roll, to pick its phase.
@@ -2410,7 +2374,7 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			CAT_WAIT,
@@ -2493,7 +2457,7 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			CAT_WAIT,
@@ -2544,7 +2508,7 @@ describe("rolling restart", () => {
 		expect(f2.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			CAT_WAIT,
@@ -2644,7 +2608,7 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			CAT_WAIT,
@@ -2791,7 +2755,7 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			CAT_WAIT,
@@ -3064,7 +3028,7 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			CAT_WAIT,
@@ -3130,7 +3094,7 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			...COMPARE,
@@ -3167,7 +3131,7 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			CAT_WAIT,
@@ -3214,7 +3178,7 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			CAT_WAIT,
@@ -3251,7 +3215,7 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			`compose -f c.yml exec -T server sh -c cat /etc/ottr/seed-commit`,
 			"compose -f c.yml ps -q alate",
@@ -3308,7 +3272,7 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			`compose -f c.yml exec -T server sh -c cat /etc/ottr/seed-commit`,
 			"compose -f c.yml ps -q alate",
@@ -3373,7 +3337,7 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			CAT_WAIT,
@@ -3482,7 +3446,7 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			CAT_WAIT,
@@ -3551,7 +3515,7 @@ describe("rolling restart", () => {
 		const docker: Deps["docker"] = async (...a) => {
 			const line = a.join(" ");
 			if (line.includes("'/api/drain'") && !line.includes("method")) {
-				if (++gets === 2) return { code: 1, out: "HTTP 500\n" };
+				if (++gets === 3) return { code: 1, out: "HTTP 500\n" };
 			}
 			return f.deps.docker(...a);
 		};
@@ -3687,10 +3651,10 @@ describe("rolling restart", () => {
 
 	/** An idle-first roll of worker-a and worker-b up to the canary: each saves its
 	 *  image id, is held, recreates and answers its healthz. */
-	const IDLE_ROLL = (main: string) => [
+	const IDLE_ROLL = [
 		PS,
 		BUILD,
-		CI_GATE(main),
+		GET,
 		CFGJSON,
 		GET,
 		CAT_WAIT,
@@ -3734,7 +3698,7 @@ describe("rolling restart", () => {
 		});
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
 		expect(f.calls).toEqual([
-			...IDLE_ROLL(main),
+			...IDLE_ROLL,
 			CANARY,
 			HOLD,
 			HOLD,
@@ -3784,7 +3748,7 @@ describe("rolling restart", () => {
 		});
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
 		expect(f.calls).toEqual([
-			...IDLE_ROLL(main),
+			...IDLE_ROLL,
 			CANARY,
 			HOLD,
 			HOLD,
@@ -3824,7 +3788,7 @@ describe("rolling restart", () => {
 		});
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
 		expect(f.calls).toEqual([
-			...IDLE_ROLL(main),
+			...IDLE_ROLL,
 			CANARY,
 			// Each 5 s canary poll pause renews both rolled workers' holds.
 			HOLD,
@@ -3858,7 +3822,7 @@ describe("rolling restart", () => {
 		});
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
 		expect(f.calls).toEqual([
-			...IDLE_ROLL(main),
+			...IDLE_ROLL,
 			CANARY,
 			FREE,
 			FREE,
@@ -3915,7 +3879,7 @@ describe("rolling restart", () => {
 		});
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
 		expect(f.calls).toEqual([
-			...IDLE_ROLL(main),
+			...IDLE_ROLL,
 			CANARY,
 			HOLD,
 			HOLD,
@@ -3953,7 +3917,7 @@ describe("rolling restart", () => {
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
 		expect(f.calls).toEqual([
 			// IDLE_ROLL carries each worker's shield tag before its recreate.
-			...IDLE_ROLL(main),
+			...IDLE_ROLL,
 			CANARY,
 			HOLD,
 			HOLD,
@@ -4117,7 +4081,7 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			CAT_WAIT,
@@ -4187,7 +4151,7 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			CAT_WAIT,
@@ -4274,7 +4238,7 @@ describe("rolling restart", () => {
 		).toBe(1);
 		const text = `docker compose up --wait worker-a failed: its broken ${"x".repeat(600)}`;
 		expect(f.calls).toEqual([
-			...IDLE_ROLL(main),
+			...IDLE_ROLL,
 			CANARY,
 			HOLD,
 			HOLD,
@@ -4419,8 +4383,8 @@ describe("rolling restart", () => {
 			canaryRollbackRmCode: 1,
 		});
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
-		expect(f.calls.slice(0, IDLE_ROLL(main).length + 9)).toEqual([
-			...IDLE_ROLL(main),
+		expect(f.calls.slice(0, IDLE_ROLL.length + 9)).toEqual([
+			...IDLE_ROLL,
 			CANARY,
 			HOLD,
 			HOLD,
@@ -4462,7 +4426,7 @@ describe("rolling restart", () => {
 		const why =
 			"the roll stopped before the canary: docker compose up --wait worker-b failed: container worker-b is unhealthy";
 		expect(f.calls).toEqual([
-			...IDLE_ROLL(main).slice(0, -1),
+			...IDLE_ROLL.slice(0, -1),
 			ROLLBACK_RECORD(CLOCK0, "running", why),
 			// Each worker gets its own saved image id back: worker-a first, the
 			// stopped worker-b last.
@@ -4502,7 +4466,7 @@ describe("rolling restart", () => {
 		const why =
 			"the roll stopped before the canary: worker-b never answers http://worker-b:8787/healthz: HTTP 500";
 		expect(f.calls).toEqual([
-			...IDLE_ROLL(main).slice(0, -1),
+			...IDLE_ROLL.slice(0, -1),
 			// worker-b's 11 failed probes; each 30 s pause renews worker-a's hold.
 			...Array.from({ length: 10 }, () => [HEALTH, HOLD]).flat(),
 			HEALTH,
@@ -4538,7 +4502,7 @@ describe("rolling restart", () => {
 		const why =
 			"the roll stopped before the canary: the image worker-b runs cannot be read, so it has no rollback target: Error: No such object";
 		expect(f.calls).toEqual([
-			...IDLE_ROLL(main).slice(0, -4),
+			...IDLE_ROLL.slice(0, -4),
 			// worker-b never got its hold or its recreate: only worker-a rolls back.
 			ROLLBACK_RECORD(CLOCK0, "running", why),
 			...ROLLBACK_SVC("worker-a"),
@@ -4569,7 +4533,7 @@ describe("rolling restart", () => {
 		const stopLine = `the roll stopped before the canary: docker compose up --wait worker-b failed: its broken ${"x".repeat(600)}`;
 		const why = stopLine.slice(0, 500);
 		expect(f.calls).toEqual([
-			...IDLE_ROLL(main).slice(0, -1),
+			...IDLE_ROLL.slice(0, -1),
 			ROLLBACK_RECORD(CLOCK0, "running", why),
 			...ROLLBACK_SVC("worker-a").slice(0, 2),
 			// worker-a's tag fails: worker-b never rolls back, and the holds lapse.
@@ -4628,7 +4592,7 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			...COMPARE,
@@ -4653,7 +4617,7 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			...COMPARE,
@@ -4959,7 +4923,7 @@ describe("rolling restart", () => {
 			// The server build leaves the vm-runner image untouched: without its own
 			// build the compare below reads its old image and it never rolls.
 			VM_BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			CAT_WAIT,
@@ -5296,7 +5260,7 @@ describe("rolling restart", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			`compose -f c.yml exec -T server sh -c cat /etc/ottr/seed-commit`,
 			"compose -f c.yml ps -q alate",
@@ -5493,7 +5457,7 @@ describe("arch-review survivor kills", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			SERVER,
@@ -5553,7 +5517,7 @@ describe("board seed", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			DATA_READ,
 			ALATE_PS,
@@ -5599,7 +5563,7 @@ describe("board seed", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			DATA_READ,
 			GET,
@@ -5673,7 +5637,7 @@ describe("board seed", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			DATA_READ,
 			ALATE_PS,
@@ -5804,7 +5768,7 @@ describe("board seed", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			...COMPARE,
@@ -5835,7 +5799,7 @@ describe("board seed", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			DATA_READ,
 			GET,
@@ -5981,7 +5945,7 @@ describe("board seed", () => {
 			expect(f.calls).toEqual([
 				PS,
 				BUILD,
-				CI_GATE(main),
+				GET,
 				CFGJSON,
 				CAT_SEEDFAIL,
 				SEEDFAIL_WRITE({
@@ -7577,7 +7541,7 @@ describe("helpers survivor kills", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			...COMPARE,
@@ -7596,7 +7560,7 @@ describe("helpers survivor kills", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			...COMPARE,
@@ -7621,7 +7585,7 @@ describe("helpers survivor kills", () => {
 		expect(f.calls).toEqual([
 			PS,
 			BUILD,
-			CI_GATE(main),
+			GET,
 			CFGJSON,
 			GET,
 			...COMPARE.slice(2),
@@ -8096,7 +8060,7 @@ describe("sidecar and seed survivor kills", () => {
 	const NO_SIDECAR = (main: string) => [
 		PS,
 		BUILD,
-		CI_GATE(main),
+		GET,
 		CFGJSON,
 		GET,
 		...COMPARE,
@@ -8109,7 +8073,7 @@ describe("sidecar and seed survivor kills", () => {
 	const WITH_SIDECAR = (main: string) => [
 		PS,
 		BUILD,
-		CI_GATE(main),
+		GET,
 		CFGJSON,
 		SIDE_BUILD,
 		...SIDE_COMPARE,
@@ -8350,7 +8314,7 @@ describe("sidecar and seed survivor kills", () => {
 			expect(f.calls).toEqual([
 				PS,
 				BUILD,
-				CI_GATE(main),
+				GET,
 				CFGJSON,
 				CAT_SEEDFAIL,
 				SEEDFAIL_WRITE({
@@ -8389,7 +8353,7 @@ describe("sidecar and seed survivor kills", () => {
 			expect(f.calls).toEqual([
 				PS,
 				BUILD,
-				CI_GATE(main),
+				GET,
 				CFGJSON,
 				CAT_SEEDFAIL,
 				SEEDFAIL_WRITE({
@@ -8445,7 +8409,7 @@ describe("sidecar and seed survivor kills", () => {
 					calls: [
 						PS,
 						BUILD,
-						CI_GATE(main),
+						GET,
 						CFGJSON,
 						DATA_READ,
 						ALATE_PS,
@@ -8592,99 +8556,86 @@ describe("the real docker dep reads data only from stdout", () => {
 });
 
 describe("the CI gate and the daemon-wide keep tags", () => {
-	const SHORT = (main: string) => must(main, "log", "-1", "--format=%h");
+	const A = "a".repeat(64);
+	const B = "b".repeat(64);
+	const C = "c".repeat(64);
+	const SHORT_A = "aaaaaaaaaaaa";
+	const RED_TEXT =
+		"ottr: the target branch's newest finished ci.yml run is red";
 
-	test("a green CI run lets the roll go on, with one ask and no wait", async () => {
+	test("a red ciRed finding stops the run before any container change", async () => {
+		const { main } = checkout();
+		const f = fakes({ ciRedGet: CI_RED_BODY(RED_TEXT) });
+		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
+		// Nothing moved: the builds and the drain read, then the stop. No sidecar,
+		// no seed, no recreate, no prune — and no rollback record: the board shows
+		// the red CI itself as a warning.
+		expect(f.ciRedReads).toHaveLength(1);
+		expect(f.calls).toEqual([PS, BUILD, GET]);
+		expect(f.seedRuns).toEqual([]);
+		expect(f.calls).not.toContain(SIDE_BUILD);
+		expect(f.calls).not.toContain(PRUNE);
+		const line = f.logs.join("\n");
+		expect(line).toContain(RED_TEXT);
+		expect(line).toContain("the stack keeps the old version");
+	}, 60_000);
+
+	test("a board without the ciRed field changes nothing", async () => {
 		const { main } = checkout();
 		const f = fakes({});
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
-		expect(f.ciAsks).toEqual([CI_GATE(main)]);
-		expect(f.waits).toEqual([]);
-	}, 60_000);
-
-	test("a CI run still in progress is asked again until it goes green", async () => {
-		const { main } = checkout();
-		const f = fakes({ ci: [CI_RUNNING, CI_GREEN] });
-		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
-		expect(f.ciAsks).toHaveLength(2);
-		expect(f.waits).toEqual([60_000]);
+		expect(f.ciRedReads).toHaveLength(1);
 		expect(f.calls).toContain(DEPLOYED(main));
 	}, 60_000);
 
-	test("a CI run still in progress at 25 minutes ends the run for the next one", async () => {
+	test("a failed drain read changes nothing", async () => {
 		const { main } = checkout();
-		const f = fakes({ ci: [CI_RUNNING] });
-		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
-		expect(f.ciAsks).toHaveLength(26);
-		expect(f.waits).toEqual([...Array<number>(25).fill(60_000)]);
-		expect(f.logs.join("\n")).toContain(
-			`stopped: the CI suite of ${SHORT(main)} is still running; the stack keeps the old one, the next run asks again`,
-		);
-		expect(f.calls).not.toContain(PRUNE);
-	}, 60_000);
-
-	test("a red CI run keeps the old stack and records the failed-update notice", async () => {
-		const { main } = checkout();
-		const f = fakes({ ci: [CI_RED] });
-		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
-		// Nothing moved on the host: the ask, then the notice record, nothing else.
-		expect(f.calls).toEqual([
-			PS,
-			BUILD,
-			CI_GATE(main),
-			ROLLBACK_RECORD(
-				CLOCK0,
-				"failed",
-				`the CI suite of the new image (${SHORT(main)}) is red`,
-				CI_URL,
-			),
-		]);
-		expect(f.logs.join("\n")).toContain(
-			`stopped: the CI suite of ${SHORT(main)} is red: ${CI_URL}; the stack keeps the old one`,
-		);
-	}, 60_000);
-
-	test("a CI result that cannot be read keeps the old stack and names what is missing", async () => {
-		const { main } = checkout();
-		const f = fakes({ ciCode: 1, ciError: "gh: auth failed" });
-		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(1);
-		expect(f.calls).toEqual([PS, BUILD, CI_GATE(main)]);
-		expect(f.logs.join("\n")).toContain(
-			"stopped: the CI result is unavailable: gh: auth failed; the stack keeps the old one",
-		);
+		const f = fakes({ ciRedGet: "!fail" });
+		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
+		expect(f.calls).toContain(DEPLOYED(main));
 	}, 60_000);
 
 	test("the keep pass tags every image a container uses and drops unused keep tags", async () => {
 		const { main } = checkout();
 		const f = fakes({
-			daemonContainers: {
-				c1: "aaaaaaaaaaaa",
-				c2: "bbbbbbbbbbbb",
-			},
-			keepListed:
-				"aaaaaaaaaaaa ottr-keep:aaaaaaaaaaaa\ncccccccccccc ottr-keep:cccccccccccc",
+			daemonContainers: { c1: A, c2: B },
+			keepListed: `${A} ottr-keep:${A}\n${C} ottr-keep:${C}`,
 		});
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
 		// Both used images get their keep tag; the unused keep tag goes, so the
 		// next prune reclaims it.
-		expect(f.keepTags).toEqual([
-			TAG_KEEP("aaaaaaaaaaaa"),
-			TAG_KEEP("bbbbbbbbbbbb"),
-		]);
-		expect(f.keepRmis).toEqual([RMI_KEEP("cccccccccccc")]);
+		expect(f.keepTags).toEqual([TAG_KEEP(A), TAG_KEEP(B)]);
+		expect(f.keepRmis).toEqual([RMI_KEEP(C)]);
 		expect(f.calls).toContain(PRUNE);
+	}, 60_000);
+
+	test("two used images that share a 12-character prefix each get their tag", async () => {
+		const { main } = checkout();
+		const f = fakes({
+			daemonContainers: { c1: A, c2: `${A.slice(0, 12)}${B.slice(12)}` },
+		});
+		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
+		expect(f.keepTags).toHaveLength(2);
+		expect(new Set(f.keepTags).size).toBe(2);
+	}, 60_000);
+
+	test("an inspect without a full image id stops the pass, and the prune skips", async () => {
+		const { main } = checkout();
+		const f = fakes({ daemonContainers: { c1: SHORT_A } });
+		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
+		expect(f.calls).not.toContain(PRUNE);
+		expect(f.logs.join("\n")).toContain(
+			"the keep pass read no image id for container c1: the prune skips this run",
+		);
 	}, 60_000);
 
 	test("a failed keep tag skips the prune for this run", async () => {
 		const { main } = checkout();
-		const f = fakes({
-			daemonContainers: { c1: "aaaaaaaaaaaa" },
-			keepFail: "tag",
-		});
+		const f = fakes({ daemonContainers: { c1: A }, keepFail: "tag" });
 		expect(await updateImage(main, ["-f", "c.yml"], f.deps)).toBe(0);
 		expect(f.calls).not.toContain(PRUNE);
 		expect(f.logs.join("\n")).toContain(
-			"the keep tag for aaaaaaaaaaaa failed: the prune skips this run",
+			`the keep tag for ${SHORT_A} failed: the prune skips this run`,
 		);
 	}, 60_000);
 });

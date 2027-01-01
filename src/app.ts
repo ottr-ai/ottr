@@ -967,6 +967,9 @@ interface AppDeps {
 	hostFaults?: () => HostFault[];
 	/** OTTR-1573: the supervisor's red-CI warning lines for the state frame; absent = none. */
 	ciBranchWarnings?: () => string[];
+	/** OTTR-1672: the root-gate project's red-CI finding text, persistent or not,
+	 *  or null without one — the image updater stops its roll on it. */
+	ciRed?: () => string | null;
 	/** OTTR-1573 send-back #30: bumped on every branch-watch state change, so the
 	 * publish gate rebuilds the state frame for an idle client when a red lands or
 	 * clears; absent = never rebuilds for CI. */
@@ -11987,6 +11990,9 @@ export async function createApp(deps: AppDeps) {
 			drainUntil: drainUntil > now ? drainUntil : null,
 			drainCommits: drainUntil > now ? drainCommits : null,
 			preparing: turns.preparing,
+			// OTTR-1672: the root-gate project's red-CI finding, so the image
+			// updater can keep the old stack without asking GitHub itself.
+			ciRed: deps.ciRed?.() ?? null,
 			runners: (deps.runners ?? [{ id: "local", url: null }]).map((r) => {
 				const drained = runnerDrains.get(r.id) ?? 0;
 				return {

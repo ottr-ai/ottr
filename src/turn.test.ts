@@ -53100,10 +53100,17 @@ describe("runnerTurns preparing (OTTR-1672)", () => {
 	});
 
 	test("a merge settle with its run done still counts as preparing", async () => {
-		const store = await freshStore();
+		// The root gate runs only in the root-gate project, so the fixture names
+		// its store "ottr": the merge settle really calls the stub below.
+		const dir = join(mkdtempSync(join(tmpdir(), "turn-test-")), "ottr");
+		mkdirSync(dir, { recursive: true });
+		const store = await ProjectStore.open(dir);
+		stores.push(store);
+		dirs.push(dirname(dir));
 		const record = baseRecord();
 		const task = await store.createTask("merge please");
 		await store.updateTask(task.id, { stage: "merging" });
+		let gateRuns = 0;
 		const loop = holdFollowUps(
 			new Map([[store.name, fakeProject(store)]]),
 			fakeOps(record, {
@@ -53129,23 +53136,24 @@ describe("runnerTurns preparing (OTTR-1672)", () => {
 						},
 					};
 				},
-				runRootTestGate: async () => ({
-					ok: true as const,
-					totalMs: 1,
-					jobs: 0,
-				}),
-				serverMergePush: async () => {
-					// The run's `done` resolved and the settle owns the card; its
-					// claim must still hold every runner busy — the root gate runs
-					// inside this window (red before OTTR-1672 only for a rule that
-					// filters covered claims without this window in mind).
+				runRootTestGate: async () => {
+					gateRuns++;
+					// Inside the window: the run's `done` resolved and the settle
+					// owns the card, yet its claim still holds every runner busy
+					// while the root gate runs.
 					expect(loop.runnerTurns().preparing).toBe(1);
-					return { status: "pushed" as const, output: "" };
+					return {
+						ok: true as const,
+						totalMs: 1,
+						jobs: 0,
+					};
 				},
 			}),
 		);
-
 		await loop.runTurn(store.name, task.id);
+		// The stub really ran (the fixture is the root-gate project), and the
+		// count held inside it.
+		expect(gateRuns).toBe(1);
 		expect((await store.getTask(task.id))?.stage).toBe("done");
 	});
 });

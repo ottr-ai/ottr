@@ -1,46 +1,46 @@
 # The update's image gate: CI result, keep tags, idle rule
 
 The hourly deploy never moves a container until it knows the new images are good.
-GitHub already runs the complete suite in the built image on every push (the job
+GitHub runs the complete suite in the built image on every push (the job
 `Root suite (uid 0)` in `.github/workflows/ci.yml` builds `Dockerfile.worker`
-without a cache). The deploy reuses that result instead of running the suite a
-second time on the host. One answer covers the workers, the vm-runner, and the
-server, because all three build from the same commit.
+without a cache), and the board already watches that run: the supervisor's
+`ciBranchPass` reads the newest finished ci.yml run of the target branch with
+the board's own login. The deploy reuses the board's answer instead of asking
+GitHub again. One answer covers the workers, the vm-runner, and the server,
+because all three build from the same commit.
 
 ## The CI gate
 
 After the builds and before the first container change (the sidecar deploys),
-the updater asks `gh` in the server container for ci.yml's run of the commit the
-build holds, all jobs (`gh run list --workflow ci.yml --commit <sha> --limit 1
---json conclusion,status,url`). Four states:
+the updater reads GET /api/drain, which carries `ciRed`: the text of the
+red-CI finding for the root-gate project (`ROOT_GATE_PROJECT` in
+`src/rootTestGate.ts`), persistent or not, and null without one.
 
-1. **Green**: the deploy goes on as today.
-2. **Still running**: the updater asks again every 60 seconds, for at most 25
-   minutes. Then it ends the run with a log line; the next hourly run asks
-   again. Nothing moved on the host in the meantime.
-3. **Red**: the updater keeps the old stack, logs the run URL, and writes the
-   canary-rollback record (`state: "failed"`), which the board already shows as
-   its failed-update notice. A later green commit clears the record the normal
-   way: the next successful roll removes it.
-4. **No answer** (no `gh`, no login, no network, an answer that does not
-   parse): the updater keeps the old stack and logs what is missing.
+1. **A text**: the run stops with one log line — that text and "the stack
+   keeps the old version" — and exit 1, as for the other stops.
+2. **Null, a field the board lacks, or no board**: nothing changes, and the
+   update goes on as today.
 
 A stopped vm-runner waits behind the same answer, because the gate precedes
-every container change.
+every container change. The board shows the red CI itself as a warning, so the
+updater writes no notice of its own. The known limit: the run of the newest
+commit can still be in progress; its red result stops the next hourly update.
 
 ## Keep tags before the prune
 
 Before the run-end prune, the updater tags every image that any container of
 the Docker daemon uses — stopped containers and other projects included — with
-`ottr-keep:<first 12 characters of the image id>`, and removes the `ottr-keep`
-tags that no container uses any more, so the next prune reclaims them. Under
-the containerd image store an image that a container uses but that no tag names
-counts as dangling, and a prune deletes it — that is how the 2026-12-26 roll
-lost the rollback target. With the tags, a used image cannot disappear, so the
-rollback stop ("cannot be kept for the rollback") stays as it is; there is no
-fallback roll. A failed pass (a `ps`, `inspect`, `images`, or tag failure)
-skips the prune for that run: a kept-back prune is safe, a wrong prune is not.
-A failed removal of an unused keep tag only logs.
+`ottr-keep:<full 64-character image id>`, and removes the `ottr-keep` tags
+that no container uses any more, so the next prune reclaims them. Deduplication
+and comparison use the full id, so images that share a prefix each get their
+own tag, and an inspect that answers without a full id stops the pass. Under
+the containerd image store an image that a container uses but that no tag
+names counts as dangling, and a prune deletes it — that is how the 2026-12-26
+roll lost the rollback target. With the tags, a used image cannot disappear,
+so the rollback stop ("cannot be kept for the rollback") stays as it is; there
+is no fallback roll. A failed pass (a `ps`, `inspect`, `images`, or tag
+failure) skips the prune for that run: a kept-back prune is safe, a wrong
+prune is not. A failed removal of an unused keep tag only logs.
 
 ## The idle rule's preparing count
 
@@ -53,18 +53,5 @@ does not block a second time through its claim.
 
 ## Non-goals
 
-No suite run on the update host; no new GitHub workflow; no proof records; no
-fallback for a missing previous image.
-
-## Host-side checks only the operator can run
-
-```sh
-# The gate's ask, as the updater runs it in the server container:
-docker compose exec -T server sh -c \
-  'gh run list --workflow ci.yml --commit <sha> --limit 1 --json conclusion,status,url'
-# The keep tags on the daemon, and that every running container's image is kept:
-docker images ottr-keep --format '{{.ID}} {{.Repository}}:{{.Tag}}'
-for c in $(docker ps -aq); do docker inspect -f '{{.Image}}' "$c"; done
-# A dry run of what the prune would remove (never run without the keep pass):
-docker images -f dangling=true --filter label=ottr.image=worker -q
-```
+No suite run on the update host; no proof per image; no host commands for the
+gate; no new GitHub workflow; no fallback for a missing previous image.
