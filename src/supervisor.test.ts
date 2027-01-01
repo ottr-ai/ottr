@@ -58,6 +58,7 @@ import {
 import { ProjectStore, type TaskPatch } from "./store.ts";
 import {
 	churnTend,
+	ciExcerpt,
 	ciVerdict,
 	createSupervisor,
 	dependabotPrompt,
@@ -454,6 +455,72 @@ async function tick(
 }
 
 // ---- ciVerdict -------------------------------------------------------------
+
+describe("ciExcerpt", () => {
+	// The prefix and the failure of GitHub's run 53185379204 (2027-01-01, 13,694 lines).
+	const at =
+		"Check\tRun bun test --timeout 20000\t2027-01-01T19:15:18.7093993Z ";
+	const passed = (n: number) =>
+		Array.from({ length: n }, (_, k) => `${at}(pass) a test ${k} [0.10ms]`);
+	const failed =
+		"(fail) parent-dir swap race > a concurrent .gradle/.m2 swap [118.31ms]";
+
+	test("a failure far above the end keeps its cause", () => {
+		const log = [
+			...passed(3000),
+			`${at}(pass) parseVerdict > PASS and FAIL with bullet reasons [0.16ms]`,
+			...passed(3000),
+			`${at}1245 | \t\texpect(swaps).toBeGreaterThanOrEqual(100);`,
+			`${at}error: expect(received).toBeGreaterThanOrEqual(expected)`,
+			at,
+			`${at}Expected: >= 100`,
+			`${at}Received: 99`,
+			at,
+			`${at}      at <anonymous> (/home/runner/work/ottr/ottr/src/mirror.test.ts:1245:17)`,
+			at + failed,
+			...passed(3000),
+			`${at}1 tests failed:`,
+			at + failed,
+			`${at}##[error]Process completed with exit code 1.`,
+		];
+		const lines = ciExcerpt(log.join("\n"), 200).split("\n");
+		expect(lines).toContain(`${at}Received: 99`);
+		expect(lines.filter((l) => l === at + failed)).toHaveLength(2);
+		expect(lines.at(-1)).toBe(log.at(-1));
+		expect(lines.join("\n")).not.toContain("bullet reasons");
+		expect(lines.filter((l) => !l.endsWith("lines cut)"))).toHaveLength(200);
+	});
+
+	test("it keeps at most max lines in their order, and counts the others", async () => {
+		// Few failures, so that lines are cut in more than one place.
+		const line = fc.constantFrom(
+			"(fail) b",
+			"##[error]c",
+			...Array.from({ length: 60 }, (_, k) => `(pass) ${k}`),
+		);
+		await fc.assert(
+			fc.property(
+				fc.array(line, { maxLength: 200, size: "max" }),
+				fc.integer({ min: 1, max: 60 }),
+				(log, max) => {
+					let next = 0;
+					let kept = 0;
+					for (const l of ciExcerpt(log.join("\n"), max).split("\n")) {
+						const cut = /^\((\d+) earlier lines cut\)$/.exec(l);
+						if (cut !== null) next += Number(cut[1]);
+						else {
+							expect(l).toBe(log[next] ?? "");
+							next++;
+							kept++;
+						}
+					}
+					expect(next).toBe(Math.max(1, log.length));
+					expect(kept).toBe(Math.min(max, Math.max(1, log.length)));
+				},
+			),
+		);
+	});
+});
 
 describe("ciVerdict", () => {
 	const run = (status: string, conclusion: string | null) => ({
