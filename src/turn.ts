@@ -7156,11 +7156,19 @@ export function createTurnLoop(
 	): Promise<boolean> {
 		if (!gateApplies(kind, idn, task)) return true;
 		const live = (await store.getTask(id)) ?? task;
+		// OTTR-1735: a card whose agent has already worked keeps its own session, so a
+		// reply, a steer or an answer to it goes to that agent directly and the gate
+		// never judges it. The gate reads only the card's stored texts — the prompt,
+		// the seen text and the queue — never the session, the reports or the
+		// questions, so its judgment there reads decisions later turns replaced. A new
+		// card, and a card the gate parked before its first turn, has no session and
+		// keeps the flow below: the gate reads the answers to its own questions.
+		if (live.sessionId !== null) return true;
 		// OTTR-904 send-back: queued text with pendingBy "supervisor" (work-check
 		// send-backs, the screenshot resume, other board resumes) never runs the
 		// gate and never changes the fingerprint — the gate reads it as null. The
 		// omp session still receives the text; only the gate ignores it. User text
-		// (an edit, a reply, or a steer) keeps the gate.
+		// (an edit, a reply, or a steer) keeps the gate on a card without a session.
 		const pending =
 			live.pendingPrompt !== null &&
 			live.pendingPrompt !== "." &&
@@ -7182,14 +7190,6 @@ export function createTurnLoop(
 		for (const reason of handoff.reasons)
 			await log(`! prompt gate: handoff not judged: ${reason}`);
 		const judged = gateJudgedPrompt(live.prompt, handoff);
-		// OTTR-1363: the model also reads the card's open work-check blockers, so a reply
-		// such as "fix blocker 3 another way" is judged with the blocker text. The
-		// fingerprint and the stored gate state stay computed from judged alone.
-		const open = openWorkBlockers(live.workCheckLog);
-		const modelPrompt =
-			open.length === 0
-				? judged
-				: `${judged}\n\n${workCheckOpenBlockers(open)}`;
 		// Skip rule: the gate passed for exactly this compared text. A Start anyway
 		// reply that queued the user's note (OTTR-1281) already folded that queued text
 		// into seen, so the approval compares it once, not twice, until the run consumes it.
@@ -7237,7 +7237,7 @@ export function createTurnLoop(
 					return false;
 				try {
 					const check = await (ops.gateCheck ?? promptGateCheck)({
-						prompt: modelPrompt,
+						prompt: judged,
 						userMessages: null,
 						skills: null,
 						...(selector === null ? {} : { selector }),
@@ -7334,7 +7334,7 @@ export function createTurnLoop(
 				return false;
 			try {
 				check = await (ops.gateCheck ?? promptGateCheck)({
-					prompt: modelPrompt,
+					prompt: judged,
 					userMessages: gateUserText(pending, seen),
 					skills,
 					...(selector === null ? {} : { selector }),
@@ -8313,10 +8313,14 @@ export function createTurnLoop(
 		// Hosted wording (docs/specs/hosted-mode.md section 1) rides after the prompt, so
 		// prompts.ts stays untouched: the resume text on a reply into a session, else by kind.
 		const suffix = hostedWordingSuffix(pending, plan, kind);
-		// OTTR-904: the gate's assumptions and adopted check ride to every work turn
-		// whose gate state carries them, as one untrusted data block; the gate's raw
-		// seen text never reaches the omp session.
-		const gateBlock = kind === "work" ? gateAssumptionsBlock(live.gate) : "";
+		// OTTR-904: the gate's assumptions and adopted check ride to the first work turn
+		// as one untrusted data block; the gate's raw seen text never reaches the omp
+		// session. OTTR-1735: a later turn does not carry an old assumption again —
+		// the agent's session already holds the work it did with them.
+		const gateBlock =
+			kind === "work" && live.sessionId === null
+				? gateAssumptionsBlock(live.gate)
+				: "";
 		// OTTR-1363: every work turn on a card with open work-check blockers gets them
 		// verbatim as one data block; a queued send-back already carries them.
 		const open =

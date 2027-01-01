@@ -47575,6 +47575,40 @@ describe("prompt gate", () => {
 		);
 	});
 
+	test("the gate assumptions ride only the first work turn of a card (OTTR-1735)", async () => {
+		const { store, record, loop } = await setup({
+			commitsAhead: async () => 0,
+			gateCheck: async () => ({
+				builds: "a small service",
+				checks: "run the test suite",
+				points: DEEPEN_POINTS.map(() => ({ covered: true, reason: "covered" })),
+				questions: [
+					{
+						question: "Which database?",
+						default: "sqlite",
+						options: ["sqlite", "postgres"],
+					},
+				],
+			}),
+		});
+		const task = await store.createTask("assume once");
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs[0]!.prompt).toContain("Gate assumptions");
+		// A later turn (the board's send-back requeue) does not carry the old
+		// assumption again: the agent's session already holds the work it did with it.
+		await store.updateTask(task.id, {
+			stage: "in_progress",
+			state: "queued",
+			queuedAt: Date.now(),
+			pendingPrompt:
+				"The board's check run stopped at a blocker. Fix it and report ready again.",
+			pendingBy: "supervisor",
+		});
+		await loop.runTurn(store.name, task.id);
+		expect(record.runs).toHaveLength(2);
+		expect(record.runs[1]!.prompt).not.toContain("Gate assumptions");
+	});
+
 	test("a blocking question parks alone; a default-answer question never reaches the ask", async () => {
 		const { store, loop } = await setup({
 			commitsAhead: async () => 0,
@@ -47697,19 +47731,34 @@ describe("prompt gate", () => {
 		expect(after.gate?.parked).toBe(false);
 	});
 
-	test("a supervisor send-back never runs the gate; a user reply does", async () => {
+	test("a user reply on a card with a session starts without a gate call and carries no assumption (OTTR-1735)", async () => {
 		let calls = 0;
-		const { store, loop } = await setup({
+		const { store, record, loop } = await setup({
 			commitsAhead: async () => 0,
 			gateCheck: async () => {
 				calls += 1;
-				return clearCheck();
+				return {
+					builds: "a small service",
+					checks: "run the test suite",
+					points: DEEPEN_POINTS.map(() => ({
+						covered: true,
+						reason: "covered",
+					})),
+					questions: [
+						{
+							question: "Which database?",
+							default: "sqlite",
+							options: ["sqlite", "postgres"],
+						},
+					],
+				};
 			},
 		});
 		const task = await store.createTask("clear work");
 		await loop.runTurn(store.name, task.id);
 		expect((await store.getTask(task.id))!.gate?.hash).not.toBeNull();
 		expect(calls).toBe(1);
+		expect(record.runs[0]!.prompt).toContain("Gate assumptions");
 		// The work check's send-back requeues the card with supervisor text: the next
 		// start must skip by hash, run no gate model call, and still deliver the text.
 		await store.updateTask(task.id, {
@@ -47723,44 +47772,57 @@ describe("prompt gate", () => {
 		await loop.runTurn(store.name, task.id);
 		expect(calls).toBe(1);
 		const after = (await store.getTask(task.id))!;
-		const { pickRunnable } = await import("./scheduler.ts");
-		const tasks = await store.listTasks();
-		const mine = tasks.find((t) => t.id === task.id)!;
-		console.log(
-			"P1R",
-			JSON.stringify({
-				reason: after.needsReason,
-				state: after.state,
-				stage: mine.stage,
-				kind: mine.kind,
-				holdUntil: mine.holdUntil,
-				queuedAt: mine.queuedAt,
-				pick: pickRunnable(tasks, {
-					maxParallel: null,
-					hasRules: true,
-					only: undefined,
-					mainUnpushed: false,
-					prMode: false,
-					crossDeps: () => null,
-				}).map((t) => t.id),
-			}),
-		);
 		expect(after.state).toBe("idle");
 		expect(after.gate?.parked).toBe(false);
-		// A user reply keeps the gate: the model judges prompt plus reply.
+		// A user reply on a card the agent already worked goes to that agent: the gate
+		// never judges it (OTTR-1735), and no stale assumption rides the reply's turn.
 		await store.updateTask(task.id, {
 			stage: "in_progress",
 			state: "queued",
 			queuedAt: Date.now(),
-			pendingPrompt: "use Postgres",
+			pendingPrompt: "Add the one line to the README",
 			pendingBy: "user",
 		});
 		await loop.runTurn(store.name, task.id);
-		expect(calls).toBe(2);
+		expect(calls).toBe(1);
+		expect(record.runs).toHaveLength(3);
+		const replyPrompt = record.runs[2]!.prompt;
+		expect(replyPrompt).toContain("Add the one line to the README");
+		expect(replyPrompt).not.toContain("Gate assumptions");
 	});
 
-	// OTTR-1363: the card's open work-check blockers ride verbatim to every work turn and
-	// to the gate model, never into the gate fingerprint.
+	test("a gate-parked card starts after the answer with one more gate call", async () => {
+		let calls = 0;
+		const { store, record, loop } = await setup({
+			commitsAhead: async () => 0,
+			gateCheck: async () => {
+				calls += 1;
+				return calls === 1 ? questionCheck() : clearCheck();
+			},
+		});
+		const task = await store.createTask("blocked at the gate");
+		await loop.runTurn(store.name, task.id);
+		const parked = (await store.getTask(task.id))!;
+		expect(parked.state).toBe("needs_you");
+		expect(calls).toBe(1);
+		expect(record.runs).toHaveLength(0);
+		// The answer to the gate's own question: the parked card has no session, so
+		// the gate reads the answer and runs once more before the turn starts.
+		await store.updateTask(
+			task.id,
+			replyPatch(parked, 'For "Which database?": sqlite'),
+		);
+		await loop.runTurn(store.name, task.id);
+		expect(calls).toBe(2);
+		expect(record.runs).toHaveLength(1);
+		const started = (await store.getTask(task.id))!;
+		expect(started.state).toBe("idle");
+		expect(started.gate?.parked).toBe(false);
+	});
+
+	// The card's open work-check blockers ride verbatim to every work turn, never into
+	// the gate fingerprint. The gate itself no longer reads them: it never judges a
+	// card with a session (OTTR-1735), and only such a card can hold open blockers.
 	const openBlockers: WorkCheckRun["blockers"] = [
 		{
 			id: 4,
@@ -47880,44 +47942,11 @@ describe("prompt gate", () => {
 		expect(prompt.split(OPEN_BLOCK_7)).toHaveLength(2);
 	});
 
-	test("the gate model reads the open blockers on a user reply; the fingerprint leaves them out", async () => {
-		const inputs: { prompt: string; userMessages: string | null }[] = [];
-		const { store, loop } = await setup({
-			commitsAhead: async () => 0,
-			gateCheck: async (input) => {
-				inputs.push({ prompt: input.prompt, userMessages: input.userMessages });
-				return clearCheck();
-			},
-		});
-		const reply = "fix blocker 7 with a real 404 test";
-		const task = await blockerCard(
-			store,
-			[blockersRun([...openBlockers, ...resolvedBlockers])],
-			{ text: reply, by: "user" },
-		);
-		await loop.runTurn(store.name, task.id);
-
-		expect(inputs).toHaveLength(1);
-		expect(inputs[0]!.prompt).toBe(
-			`clear work\n\n${workCheckOpenBlockers(openBlockers)}`,
-		);
-		expect(inputs[0]!.prompt).toContain(OPEN_BLOCK_4);
-		expect(inputs[0]!.prompt).toContain(OPEN_BLOCK_7);
-		expect(inputs[0]!.userMessages).toBe(reply);
-		const after = (await store.getTask(task.id))!;
-		expect(after.gate?.hash).toBe(
-			gateFingerprint(gateCompareText("clear work", reply, null)),
-		);
-		expect(after.gate?.seen).toBe(reply);
-	});
-
-	test("a card without open work-check blockers gets no block in the work prompt or the gate input", async () => {
-		const prompts: string[] = [];
+	test("a card without open work-check blockers gets no block in its work prompt", async () => {
 		const { store, record, loop } = await setup({
 			commitsAhead: async () => 0,
-			gateCheck: async (input) => {
-				prompts.push(input.prompt);
-				return clearCheck();
+			gateCheck: async () => {
+				throw new Error("the gate must not run on a card with a session");
 			},
 		});
 		const empty = await blockerCard(store, [], {
@@ -47932,7 +47961,6 @@ describe("prompt gate", () => {
 		await loop.runTurn(store.name, resolved.id);
 
 		expect(record.runs).toHaveLength(2);
-		expect(prompts).toEqual(["clear work", "clear work"]);
 		for (const run of record.runs) {
 			expect(run.prompt).toContain("use Postgres");
 			expect(run.prompt).not.toContain(OPEN_BLOCK_HEAD);
@@ -47941,9 +47969,9 @@ describe("prompt gate", () => {
 		}
 	});
 
-	test("a user reply on a queued send-back runs the gate", async () => {
+	test("a user reply on a queued send-back still reaches the agent without a gate call", async () => {
 		let calls = 0;
-		const { store, loop } = await setup({
+		const { store, record, loop } = await setup({
 			commitsAhead: async () => 0,
 			gateCheck: async () => {
 				calls += 1;
@@ -47955,8 +47983,9 @@ describe("prompt gate", () => {
 		expect((await store.getTask(task.id))!.gate?.hash).not.toBeNull();
 		expect(calls).toBe(1);
 		// The send-back queues supervisor text, and the user answers it: the reply
-		// route queues through replyPatch, so the queue now holds user text and
-		// the gate must judge prompt plus queue.
+		// route queues through replyPatch, so the queue holds user text. The card
+		// has a session, so the queue rides to the agent and the gate never judges
+		// it (OTTR-1735).
 		await store.updateTask(task.id, {
 			stage: "in_progress",
 			state: "queued",
@@ -47971,10 +48000,11 @@ describe("prompt gate", () => {
 		await loop.runTurn(store.name, task.id);
 		// The merged write-driven settle tail fires schedule() after the first turn,
 		// so a background dispatch can claim this queued reply before the manual
-		// runTurn above (which then returns at the claim). Either racer runs the gate
-		// on the user text: await the observable call instead of the racer's order.
-		await eventually(() => calls === 2);
-		expect(calls).toBe(2);
+		// runTurn above (which then returns at the claim). Either racer runs the
+		// turn and both skip the gate: await the observable run, not the racer's order.
+		await eventually(() => record.runs.length >= 2);
+		expect(calls).toBe(1);
+		expect(record.runs.at(-1)!.prompt).toContain("fix the README first");
 	});
 
 	test("a pass folds the queued answer into seen and keeps earlier answers", async () => {
@@ -48202,7 +48232,7 @@ describe("prompt gate", () => {
 		});
 	});
 
-	test("a user prompt edit on a board-authored card runs the gate model again", async () => {
+	test("a prompt edit on a sessioned card runs no gate; an edit before the first turn still does", async () => {
 		let calls = 0;
 		const { store, record, loop } = await setup({
 			commitsAhead: async () => 0,
@@ -48216,21 +48246,35 @@ describe("prompt gate", () => {
 		await loop.runTurn(store.name, task.id);
 		expect(record.runs).toHaveLength(1);
 
-		// The user edits the prompt: the text is user-authored again, so the gate
-		// judges it on the next work turn.
+		// The user edits the prompt of a card the agent already worked: the text is
+		// user-authored again, but the turn goes to the agent's session and the gate
+		// never judges it (OTTR-1735).
 		await store.editTask(task.id, "a clearer brief");
 		await store.updateTask(task.id, { stage: "in_progress", state: "queued" });
 		await loop.runTurn(store.name, task.id);
 
 		const after = (await store.getTask(task.id))!;
-		expect(calls).toBe(1);
+		expect(calls).toBe(0);
 		expect(record.runs).toHaveLength(2);
 		expect(after.state).toBe("idle");
 		expect(after.needsReason).toBeNull();
 		expect(after.promptAuthor).toBe("user");
-		// The fingerprint stamps the edited text, not the board text.
-		expect(after.gate?.hash).toBe(gateFingerprint("a clearer brief"));
+		// The skip wrote nothing: the board prompt stamped no fingerprint and the
+		// session skip keeps it that way.
+		expect(after.gate?.hash).toBeNull();
 		expect(after.gate?.parked).toBe(false);
+
+		// Before the first turn the edit still re-arms the model call: the card has
+		// no session, so the gate judges the edited text (OTTR-850's rule).
+		const fresh = await store.createTask("build a thing");
+		await store.updateTask(fresh.id, { promptAuthor: "board" });
+		await store.editTask(fresh.id, "an edited brief");
+		await loop.runTurn(store.name, fresh.id);
+		expect(calls).toBe(1);
+		expect(record.runs).toHaveLength(3);
+		const edited = (await store.getTask(fresh.id))!;
+		expect(edited.gate?.hash).toBe(gateFingerprint("an edited brief"));
+		expect(edited.gate?.parked).toBe(false);
 	});
 
 	test("a board-authored prompt with an Open questions section parks on one options call, never the evaluation", async () => {

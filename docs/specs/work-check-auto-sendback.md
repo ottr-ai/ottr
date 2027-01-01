@@ -63,9 +63,9 @@ below.
   block that lists each open blocker: id, bug class, finding, and quote, verbatim. A
   turn whose queued text already holds the send-back (`WORK_CHECK_SENDBACK_OPENING`)
   gets no second copy.
-- The prompt gate's model input gets the same block, so a reply such as "fix blocker 3
-  in a different way" is judged with the blocker text. The block is not part of the
-  gate fingerprint.
+- The gate input takes no blocker text: the gate judges only a card without a session
+  (docs/specs/prompt-gate.md, OTTR-1735), so a reply about a blocker goes to the agent
+  directly. The block stays out of the gate fingerprint.
 - The re-check gets the open blockers as before (`workCheckPrompt` `earlier`), now with
   stable ids.
 - The send-back text numbers the blockers by their stable ids.
@@ -135,7 +135,7 @@ flat rule again. Records that predate the field mark the window by `direction`.
 The AGENTS.md hard stop applies to new or changed text in `src/prompts.ts`. The operator
 approved the texts below on 2026-11-30, as drafted.
 
-Open-blockers data block, appended to the work prompt and to the gate input
+Open-blockers data block, appended to the work prompt
 (`workCheckOpenBlockers` in `src/prompts.ts`):
 
 ```text
@@ -240,6 +240,5 @@ Card log lines (`src/turn.ts`):
   - the 4th blocking round asks the question with the four answers;
   - a flat count for 2 rounds asks the question.
 - The next turn's prompt holds every open blocker text.
-- The gate model input holds every open blocker text on a user reply.
 - Split files one child per class with the blocker text, `followUpOf` and `dependsOn`
   the card, and queues the card's merge with the blockers overridden.
