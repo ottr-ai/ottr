@@ -173,7 +173,52 @@ Do not print either URL, credentials, or nested driver errors.
 
 ### Store schema parity
 
-With `OTTR_TEST_PG_URL` set to the isolated service, run `OTTR_REQUIRE_PG_TESTS=1 bun test src/postgresSchema.test.ts src/postgresStore.test.ts` to cover numbered upgrades and compare PostgreSQL with the fully opened SQLite schema. A SQLite column addition also needs an appended PostgreSQL migration for existing project schemas; changing only the fresh schema or rewriting an applied migration leaves older databases behind.
+Use the isolated PostgreSQL test service for the required parity gate:
+
+```sh
+OTTR_REQUIRE_PG_TESTS=1 bun test --timeout=20000 src/postgres*.test.ts
+```
+
+Set `OTTR_TEST_PG_URL` for each test command to the isolated service URL for your environment.
+Keep credentials in the environment, not in source or logs.
+Do not add worker-specific environment configuration to the repository.
+The connection test accepts PostgreSQL 18 and 19 and refuses 20, as required by [ADR 0017](adr/0017-postgresql-tested-major-19.md).
+
+The gate checks these rules:
+
+- The offline comparison uses every application table and column from SQLite after `ProjectStore.open` completes.
+  The initial `SCHEMA` alone does not include all SQLite additions.
+  The comparison checks the complete executed PostgreSQL migration schema, not only `pr_review`.
+  `applicationSchemaDifferences` excludes only four exact table names.
+  `learnings` is a retired SQLite table.
+  `sqlite_sequence` holds SQLite engine metadata.
+  `project_registry` and `schema_migrations` hold PostgreSQL metadata.
+  Do not exclude tables or columns by prefix.
+- Real PostgreSQL queries compare the legacy schema after upgrade with the fresh PostgreSQL schema and the fully opened SQLite schema.
+  The comparisons check table names, column names, types, defaults, and nullability.
+- The legacy scenario starts before migration 4.
+  Issue, Jira, and plain tasks retain their prompts and receive `source_issue` values `7`, `C-1`, and null.
+  Repeat application preserves explicit provenance values.
+  GitHub provenance takes priority over Jira provenance when both reference one task.
+- Upgrade and repeat application leave exactly versions 1 through `projectMigrationCount`.
+  Each migration and its version record share one transaction.
+- Real PostgreSQL queries check `idx_code_scan_alert_task` on `code_scan_alert(task_id)`.
+  They also check `idx_code_scan_alert_card_filed` on `code_scan_alert(card_filed_at)`.
+  Storage checks insert a complete alert and read its fields through the real database driver.
+  An omitted `skipped` value defaults to numeric `0`.
+  `skipped=1` is valid.
+  `skipped=2` fails the existing CHECK constraint and leaves no invalid row.
+- A missing application table or column fails the comparison.
+  Fixed-seed properties check generated schema differences.
+
+Without PostgreSQL, an optional run can check the offline gate but cannot prove live parity.
+With `OTTR_REQUIRE_PG_TESTS=1`, an absent URL fails rather than skips.
+An invalid or unreachable URL also fails.
+
+Preserve all applied PostgreSQL migrations.
+If SQLite adds an application table or column, append the required PostgreSQL migration for existing project schemas.
+A fresh-schema edit alone does not upgrade an existing database.
+Do not rewrite an applied migration or add a duplicate step.
 
 ### Proof boundary
 
@@ -184,9 +229,7 @@ The fixture follows these rules:
 - If a test URL is present, the test must connect and execute a real query.
 - If a URL is invalid or unreachable, the test fails with a safe error.
 
-Card C's work-turn proof covers required-without-URL failure and optional-without-URL skip.
-The live service is unavailable until merge and stack recreation.
-Do not claim a live PostgreSQL pass from the work turn.
 The compose and CI shape tests check configuration only.
-Post-merge CI must prove the real connection and query test.
-Card D must prove that same live test as its first action, before backend work.
+They do not prove a live PostgreSQL connection or schema parity.
+Run the required gate above against the isolated service before acceptance.
+Claim live parity only after those tests pass.

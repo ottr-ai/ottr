@@ -249,8 +249,9 @@ try {
   const afterOrdinal = await store.db.query('SELECT insertion_ordinal FROM tasks WHERE id = ?').get(afterDelete.id);
   assert.ok(BigInt(afterOrdinal.insertion_ordinal) > BigInt(ordinal.insertion_ordinal));
   assert.deepEqual((await store.listTasks()).slice(0, 2).map(task => task.id), [afterDelete.id, tieA.id]);
+  const postgresSchemaQuery = 'SELECT table_name, column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = ? ORDER BY table_name, ordinal_position';
   const schemaRows = backend === 'postgres'
-    ? await store.db.query('SELECT table_name, column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = ? ORDER BY table_name, ordinal_position').all(store.db.schema)
+    ? await store.db.query(postgresSchemaQuery).all(store.db.schema)
     : await (async () => {
       const tables = await store.db.query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all();
       const rows = [];
@@ -261,8 +262,9 @@ try {
       }
       return rows;
     })();
+  const postgresIndexQuery = 'SELECT i.indexname, i.indexdef FROM pg_catalog.pg_indexes i JOIN pg_catalog.pg_class c ON c.relname = i.indexname JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace AND n.nspname = i.schemaname LEFT JOIN pg_catalog.pg_constraint con ON con.conindid = c.oid WHERE i.schemaname = ? AND i.tablename = ? AND con.oid IS NULL ORDER BY i.indexname';
   const indexRows = backend === 'postgres'
-    ? (await store.db.query('SELECT i.indexname, i.indexdef FROM pg_catalog.pg_indexes i JOIN pg_catalog.pg_class c ON c.relname = i.indexname JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace AND n.nspname = i.schemaname LEFT JOIN pg_catalog.pg_constraint con ON con.conindid = c.oid WHERE i.schemaname = ? AND i.tablename = ? AND con.oid IS NULL ORDER BY i.indexname').all(store.db.schema, 'code_scan_alert')).map(row => ({ name: row.indexname, sql: row.indexdef }))
+    ? (await store.db.query(postgresIndexQuery).all(store.db.schema, 'code_scan_alert')).map(row => ({ name: row.indexname, sql: row.indexdef }))
     : await store.db.query("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'code_scan_alert' AND sql IS NOT NULL ORDER BY name").all();
   // The global schema rides the same parity comparison: kv and the two OTTR-1387
   // gate slot tables must expose identical table and column names on both engines.
@@ -288,30 +290,61 @@ try {
         return rows;
       } finally { raw.close(); }
     })();
+  const legacySchemas = [];
   if (backend === 'postgres') {
-    const upgradeDb = await getPostgresDatabase(projectSchemaName('legacy migration upgrade'));
-    try {
-      await upgradeDb.exec('CREATE SCHEMA "' + upgradeDb.schema + '"');
-      await applyPostgresMigrations(upgradeDb, projectMigrations.slice(0, 3));
-      await upgradeDb.createQueue().transaction(async () => {
-        for (const id of ['legacy-issue', 'legacy-jira', 'legacy-plain'])
-          await upgradeDb.run("INSERT INTO tasks (id, prompt, stage, state, created_at, updated_at) VALUES (?, 'preserved prompt', 'todo', 'queued', 1, 1)", [id]);
-        await upgradeDb.run("INSERT INTO issue_watch (number, task_id, filed_at) VALUES (7, 'legacy-issue', 1)");
-        await upgradeDb.run("INSERT INTO jira_imports (site, issue_key, task_id, filed_at) VALUES ('jira.example.com', 'C-1', 'legacy-jira', 1)");
-        await upgradeDb.run("INSERT INTO jira_imports (site, issue_key, task_id, filed_at) VALUES ('jira.example.com', 'C-2', 'legacy-issue', 1)");
-      });
-      await applyPostgresMigrations(upgradeDb, projectMigrations);
-      assert.deepEqual(Array.from(await upgradeDb.query('SELECT id, prompt, source_issue FROM tasks ORDER BY id').all()), [
-        { id: 'legacy-issue', prompt: 'preserved prompt', source_issue: '7' },
-        { id: 'legacy-jira', prompt: 'preserved prompt', source_issue: 'C-1' },
-        { id: 'legacy-plain', prompt: 'preserved prompt', source_issue: null },
-      ]);
-      await upgradeDb.run("UPDATE tasks SET source_issue = 'explicit-source' WHERE id = 'legacy-issue'");
-      await applyPostgresMigrations(upgradeDb, projectMigrations);
-      assert.equal((await upgradeDb.query("SELECT source_issue FROM tasks WHERE id = 'legacy-issue'").get()).source_issue, 'explicit-source');
-      assert.deepEqual(Array.from(await upgradeDb.query('SELECT version FROM schema_migrations ORDER BY version').all()),
-        Array.from({ length: projectMigrationCount }, (_, index) => ({ version: index + 1 })));
-    } finally { await upgradeDb.close(); }
+    // Each prefix predates migration 4's provenance backfill.
+    for (const prefix of [1, 2, 3]) {
+      const upgradeDb = await getPostgresDatabase(projectSchemaName('legacy migration upgrade ' + prefix));
+      try {
+        await upgradeDb.exec('CREATE SCHEMA "' + upgradeDb.schema + '"');
+        await applyPostgresMigrations(upgradeDb, projectMigrations.slice(0, prefix));
+        await upgradeDb.createQueue().transaction(async () => {
+          for (const id of ['legacy-issue', 'legacy-jira', 'legacy-plain'])
+            await upgradeDb.run('INSERT INTO tasks (id, prompt, stage, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)', [id, 'preserved prompt', 'todo', 'queued', 1, 1]);
+          await upgradeDb.run('INSERT INTO issue_watch (number, task_id, filed_at) VALUES (?, ?, ?)', [7, 'legacy-issue', 1]);
+          await upgradeDb.run('INSERT INTO jira_imports (site, issue_key, task_id, filed_at) VALUES (?, ?, ?, ?)', ['jira.example.com', 'C-1', 'legacy-jira', 1]);
+          await upgradeDb.run('INSERT INTO jira_imports (site, issue_key, task_id, filed_at) VALUES (?, ?, ?, ?)', ['jira.example.com', 'C-2', 'legacy-issue', 1]);
+        });
+        await applyPostgresMigrations(upgradeDb, projectMigrations);
+        const expectedVersions = Array.from({ length: projectMigrationCount }, (_, index) => ({ version: index + 1 }));
+        assert.deepEqual(Array.from(await upgradeDb.query('SELECT version FROM schema_migrations ORDER BY version').all()), expectedVersions);
+        const legacyTasks = [
+          { id: 'legacy-issue', prompt: 'preserved prompt', source_issue: '7' },
+          { id: 'legacy-jira', prompt: 'preserved prompt', source_issue: 'C-1' },
+          { id: 'legacy-plain', prompt: 'preserved prompt', source_issue: null },
+        ];
+        const taskQuery = 'SELECT id, prompt, source_issue FROM tasks ORDER BY id';
+        assert.deepEqual(Array.from(await upgradeDb.query(taskQuery).all()), legacyTasks);
+        const alert = {
+          number: 17, rule: 'rule λ', task_id: 'legacy-issue', severity: 'high',
+          path: "src/O'Brien.ts", line: 4294967296123,
+          url: 'https://github.com/example/repo/security/code-scanning/17',
+          message: "O'Brien λ\nalert", filed_at: 4294967296124, card_filed_at: 4294967296125,
+        };
+        await upgradeDb.run(
+          'INSERT INTO code_scan_alert (number, rule, task_id, severity, path, line, url, message, filed_at, card_filed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [alert.number, alert.rule, alert.task_id, alert.severity, alert.path, alert.line, alert.url, alert.message, alert.filed_at, alert.card_filed_at],
+        );
+        const alertQuery = upgradeDb.query('SELECT * FROM code_scan_alert WHERE number = ?');
+        assert.deepEqual(await alertQuery.get(alert.number), { ...alert, skipped: 0 });
+        await upgradeDb.run('UPDATE code_scan_alert SET skipped = ? WHERE number = ?', [1, alert.number]);
+        assert.deepEqual(await alertQuery.get(alert.number), { ...alert, skipped: 1 });
+        for (const skipped of [-1, 2, null]) {
+          await assert.rejects(upgradeDb.run('UPDATE code_scan_alert SET skipped = ? WHERE number = ?', [skipped, alert.number]));
+          assert.deepEqual(await alertQuery.get(alert.number), { ...alert, skipped: 1 });
+        }
+        await upgradeDb.run('UPDATE tasks SET source_issue = ? WHERE id = ?', ['explicit-source', 'legacy-issue']);
+        await applyPostgresMigrations(upgradeDb, projectMigrations);
+        legacyTasks[0].source_issue = 'explicit-source';
+        assert.deepEqual(Array.from(await upgradeDb.query(taskQuery).all()), legacyTasks);
+        assert.deepEqual(Array.from(await upgradeDb.query('SELECT version FROM schema_migrations ORDER BY version').all()), expectedVersions);
+        legacySchemas.push({
+          prefix,
+          schemaRows: await upgradeDb.query(postgresSchemaQuery).all(upgradeDb.schema),
+          indexRows: (await upgradeDb.query(postgresIndexQuery).all(upgradeDb.schema, 'code_scan_alert')).map(row => ({ name: row.indexname, sql: row.indexdef })),
+        });
+      } finally { await upgradeDb.close(); }
+    }
     // OTTR-1252: the lead-wait step converges a pre-marker schema's undecided
     // backlog leads into the waiting form and leaves decided rows alone — a
     // confirmed result, a refuted lead, or the operator's applies answer
@@ -445,7 +478,7 @@ try {
   assert.equal(findingInsert.changes, 1);
   assert.ok(BigInt(findingInsert.lastInsertRowid) > 6001n);
   assert.equal((await importedDb.query("SELECT id FROM review_findings WHERE prompt = 'after imported finding'").get()).id, findingInsert.lastInsertRowid);
-  console.log(JSON.stringify({ schemaRows, indexRows, globalSchemaRows, tasks: (await store.listTasks()).length }));
+  console.log(JSON.stringify({ schemaRows, indexRows, globalSchemaRows, legacySchemas, tasks: (await store.listTasks()).length }));
 } finally {
   await store.close();
   await global.close();
@@ -464,6 +497,11 @@ interface ScenarioResult {
 	schemaRows: SchemaRow[];
 	indexRows: { name: string; sql: string }[];
 	globalSchemaRows: { table_name: string; column_name: string }[];
+	legacySchemas: {
+		prefix: number;
+		schemaRows: SchemaRow[];
+		indexRows: { name: string; sql: string }[];
+	}[];
 	tasks: number;
 }
 
@@ -677,8 +715,6 @@ describe("shared real-driver store behavior", () => {
 					runScenarios("postgres", fixture),
 				]);
 				const expected = schemaMap(sqlite.schemaRows);
-				const actual = schemaMap(postgres.schemaRows);
-				expect(applicationSchemaDifferences(expected, actual)).toEqual([]);
 				// OTTR-1387: the global schema rides the same name parity — kv plus the
 				// two gate slot tables on both engines (the comparator excludes the
 				// PostgreSQL-only registry and version tables).
@@ -692,36 +728,57 @@ describe("shared real-driver store behavior", () => {
 					"gate_slots",
 					"kv",
 				]);
-				for (const column of sqlite.schemaRows) {
-					if (
-						column.table_name === "learnings" ||
-						column.table_name === "sqlite_sequence"
-					)
-						continue;
-					const target = postgres.schemaRows.find(
-						(row) =>
-							row.table_name === column.table_name &&
-							row.column_name === column.column_name,
-					);
+				expect(postgres.legacySchemas.map(({ prefix }) => prefix)).toEqual([
+					1, 2, 3,
+				]);
+				for (const legacy of postgres.legacySchemas) {
 					expect(
-						target,
-						`${column.table_name}.${column.column_name}`,
-					).toBeDefined();
-					const mappedType: Record<string, string> = {
-						INTEGER: "bigint",
-						REAL: "double precision",
-						TEXT: "text",
-					};
-					const expectedType = mappedType[column.data_type];
-					if (expectedType === undefined)
-						throw new Error(
-							`Unexpected SQLite oracle type: ${column.data_type}`,
+						applicationSchemaDifferences(
+							schemaMap(postgres.schemaRows),
+							schemaMap(legacy.schemaRows),
+						),
+						`Upgrade from migration ${legacy.prefix}`,
+					).toEqual([]);
+					expect(legacy.schemaRows).toEqual(postgres.schemaRows);
+				}
+				for (const schemaRows of [
+					postgres.schemaRows,
+					...postgres.legacySchemas.map((legacy) => legacy.schemaRows),
+				]) {
+					expect(
+						applicationSchemaDifferences(expected, schemaMap(schemaRows)),
+					).toEqual([]);
+					for (const column of sqlite.schemaRows) {
+						if (
+							column.table_name === "learnings" ||
+							column.table_name === "sqlite_sequence"
+						)
+							continue;
+						const target = schemaRows.find(
+							(row) =>
+								row.table_name === column.table_name &&
+								row.column_name === column.column_name,
 						);
-					expect(target!.data_type).toBe(expectedType);
-					expect(target!.is_nullable).toBe(column.is_nullable);
-					expect(normalizedDefault(target!.column_default)).toBe(
-						normalizedDefault(column.column_default),
-					);
+						expect(
+							target,
+							`${column.table_name}.${column.column_name}`,
+						).toBeDefined();
+						const mappedType: Record<string, string> = {
+							INTEGER: "bigint",
+							REAL: "double precision",
+							TEXT: "text",
+						};
+						const expectedType = mappedType[column.data_type];
+						if (expectedType === undefined)
+							throw new Error(
+								`Unexpected SQLite oracle type: ${column.data_type}`,
+							);
+						expect(target!.data_type).toBe(expectedType);
+						expect(target!.is_nullable).toBe(column.is_nullable);
+						expect(normalizedDefault(target!.column_default)).toBe(
+							normalizedDefault(column.column_default),
+						);
+					}
 				}
 				// OTTR-1331: index definitions participate in the parity too; the
 				// card_filed index once landed on (task_id) on fresh PostgreSQL
@@ -732,20 +789,28 @@ describe("shared real-driver store behavior", () => {
 						indexColumns(row.sql),
 					]),
 				);
-				const postgresIndexes = new Map(
-					postgres.indexRows.map((row): [string, string[]] => [
-						row.name,
-						indexColumns(row.sql),
-					]),
-				);
 				expect([...sqliteIndexes.keys()].sort()).toEqual([
 					"idx_code_scan_alert_card_filed",
 					"idx_code_scan_alert_task",
 				]);
-				expect(postgresIndexes).toEqual(sqliteIndexes);
-				expect(postgresIndexes.get("idx_code_scan_alert_card_filed")).toEqual([
-					"card_filed_at",
-				]);
+				for (const indexRows of [
+					postgres.indexRows,
+					...postgres.legacySchemas.map((legacy) => legacy.indexRows),
+				]) {
+					const postgresIndexes = new Map(
+						indexRows.map((row): [string, string[]] => [
+							row.name,
+							indexColumns(row.sql),
+						]),
+					);
+					expect(postgresIndexes).toEqual(sqliteIndexes);
+					expect(postgresIndexes.get("idx_code_scan_alert_card_filed")).toEqual(
+						["card_filed_at"],
+					);
+					expect(postgresIndexes.get("idx_code_scan_alert_task")).toEqual([
+						"task_id",
+					]);
+				}
 				const schema = projectSchemaName("Mixed CASE λ project");
 				const catalogQuery =
 					"SELECT table_name, column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = $1 ORDER BY table_name, ordinal_position";

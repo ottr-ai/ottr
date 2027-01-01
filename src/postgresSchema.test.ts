@@ -2,11 +2,16 @@
 // SQLite must also land on the PostgreSQL migration surface, and the numbered steps
 // must actually execute. The PG parity test (src/postgresStore.test.ts) needs a real
 // server and skips without a fixture, so a SQLite-only column once passed every local
-// gate; this file reads the two schemas' DDL as data and runs the real
+// gate; this file reads a fully opened SQLite store and runs the real
 // applyPostgresMigrations over a recording database stub, in any container.
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { PostgresDatabase } from "./postgresDriver.ts";
 import {
+	type ApplicationSchema,
+	applicationSchemaDifferences,
 	applyPostgresMigrations,
 	CONVERGE_LEAD_WAIT_SQL,
 	globalMigrations,
@@ -18,6 +23,8 @@ import {
 } from "./postgresSchema.ts";
 import { SCHEMA } from "./store.ts";
 import { leadOutcomeCases } from "./test/leadOutcomeCases.ts";
+import fc from "./test/properties.ts";
+import { type StoreChildHandle, spawnStoreChild } from "./test/storeChild.ts";
 
 /** Column names of one CREATE TABLE body, in order: the first token of each
  *  depth-0 comma group, constraint groups dropped. */
@@ -38,7 +45,7 @@ function columnsOfDdl(ddl: string): string[] {
 	}
 	groups.push(current);
 	return groups
-		.map((group) => group.trim().split(/\s+/)[0]?.toLowerCase() ?? "")
+		.map((group) => group.trim().match(/^\w+/)?.[0]?.toLowerCase() ?? "")
 		.filter(
 			(name) =>
 				name !== "" &&
@@ -46,35 +53,87 @@ function columnsOfDdl(ddl: string): string[] {
 		);
 }
 
-function tableColumns(ddl: string, create: string): string[] {
-	const start = ddl.indexOf(create);
-	expect(start).toBeGreaterThanOrEqual(0);
-	const end = ddl.indexOf(");", start);
-	return columnsOfDdl(ddl.slice(start, end + 2));
+/** Read the actual executed table statements, including later additive steps.
+ * Unsupported table changes must fail rather than leave a stale schema snapshot. */
+function migratedSchema(statements: readonly string[]): Map<string, string[]> {
+	const schema = new Map<string, string[]>();
+	for (const statement of statements) {
+		const create = statement.match(
+			/^CREATE TABLE (?:IF NOT EXISTS )?([a-z_][a-z_0-9]*)\s*\(([\s\S]*)\)\s*$/i,
+		);
+		if (create !== null) {
+			const table = create[1]!.toLowerCase();
+			if (schema.has(table))
+				throw new Error(`Duplicate CREATE TABLE: ${table}`);
+			schema.set(table, columnsOfDdl(statement));
+			continue;
+		}
+		const add = statement.match(
+			/^ALTER TABLE ([a-z_][a-z_0-9]*) ADD COLUMN ([a-z_][a-z_0-9]*)\s+[\s\S]+$/i,
+		);
+		if (add !== null) {
+			const table = add[1]!.toLowerCase();
+			const columns = schema.get(table);
+			if (columns === undefined)
+				throw new Error(`ALTER before CREATE: ${table}`);
+			const column = add[2]!.toLowerCase();
+			if (columns.includes(column))
+				throw new Error(`Duplicate column: ${table}.${column}`);
+			columns.push(column);
+			continue;
+		}
+		if (
+			/^\s*(?:CREATE\s+(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE|ALTER\s+TABLE|DROP\s+TABLE)\b/i.test(
+				statement,
+			)
+		)
+			throw new Error(`Unsupported table statement: ${statement}`);
+	}
+	return schema;
 }
 
-/** The pr_review column surface of the numbered steps: the step 1 CREATE TABLE plus
- *  every ALTER TABLE pr_review ADD COLUMN of the later pure-SQL steps. A later step
- *  with only template SQL (schema-qualified functions) must extend this list or the
- *  convergence test below. */
-function migratedColumns(): Set<string> {
-	const columns = new Set<string>();
-	const create = projectStepOne.find((statement) =>
-		statement.startsWith("CREATE TABLE pr_review"),
-	);
-	expect(create).toBeDefined();
-	for (const column of columnsOfDdl(create!)) columns.add(column);
-	for (const statement of projectStepTwo) {
-		const match = statement.match(
-			/^ALTER TABLE pr_review ADD COLUMN (?:IF NOT EXISTS )?(\w+)/i,
-		);
-		if (match !== null) columns.add(match[1]!.toLowerCase());
+/** A child selects SQLite independently of the parent process's cached backend. */
+async function openedSqliteSchema(): Promise<ApplicationSchema> {
+	const root = mkdtempSync(join(tmpdir(), "postgres-schema-oracle-"));
+	let child: StoreChildHandle | undefined;
+	try {
+		child = spawnStoreChild({
+			script: `
+				import { ProjectStore } from ${JSON.stringify(new URL("./store.ts", import.meta.url).href)};
+				const store = await ProjectStore.open(${JSON.stringify(root)});
+				try {
+					const schema = [];
+					const tables = await store.db.query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all();
+					for (const { name } of tables) {
+						const columns = await store.db.query("SELECT name FROM pragma_table_info(?) ORDER BY cid").all(name);
+						schema.push([name, columns.map(column => column.name)]);
+					}
+					console.log(JSON.stringify(schema));
+				} finally {
+					await store.close();
+				}
+			`,
+			env: {
+				OTTR_DATABASE_URL: "",
+				OTTR_DATA_DIR: "",
+				OTTR_SERVER_DATA_DIR: "",
+			},
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(child.child.stdout as ReadableStream<Uint8Array>).text(),
+			new Response(child.child.stderr as ReadableStream<Uint8Array>).text(),
+			child.exited,
+		]);
+		expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+		return new Map(JSON.parse(stdout) as [string, string[]][]);
+	} finally {
+		if (child !== undefined) {
+			child.killGroup();
+			await Promise.all([child.exited, child.supervisorExited]);
+		}
+		rmSync(root, { recursive: true, force: true });
 	}
-	// The fixed_threads step's ALTER runs as a single inline exec (no
-	// statement list to scan); the step-execution test below proves it
-	// really runs.
-	columns.add("fixed_threads");
-	return columns;
 }
 
 /** Index definitions of code_scan_alert in a DDL corpus: index name → sorted
@@ -191,16 +250,87 @@ class MigrationProbeDb {
 }
 
 describe("PostgreSQL migration surface", () => {
-	test("every SQLite pr_review column converges on the PostgreSQL steps", () => {
-		const expected = tableColumns(
-			SCHEMA,
-			"CREATE TABLE IF NOT EXISTS pr_review",
+	test("every opened SQLite application table and column converges on the executed PostgreSQL steps", async () => {
+		const expected = await openedSqliteSchema();
+		const db = new MigrationProbeDb();
+		await applyPostgresMigrations(db.asDatabase(), projectMigrations);
+		const actual = migratedSchema(db.executed);
+		expect(expected.get("tasks")).toContain("source_issue");
+		expect(expected.get("code_scan_alert")).toContain("card_filed_at");
+		expect(expected.get("pr_review")).toContain("posted_via");
+		expect(expected.get("pr_review")).toContain("fixed_threads");
+		expect(applicationSchemaDifferences(expected, actual)).toEqual([]);
+
+		// The SQLite-only tables do not define application parity.
+		for (const [table, columns] of expected) {
+			if (table === "learnings" || table === "sqlite_sequence") continue;
+			const missingTable = new Map(actual);
+			missingTable.delete(table);
+			expect(applicationSchemaDifferences(expected, missingTable)).toContain(
+				`${table}: missing table`,
+			);
+			for (const column of columns) {
+				const missingColumn = new Map(actual);
+				missingColumn.set(
+					table,
+					columns.filter((name) => name !== column),
+				);
+				expect(applicationSchemaDifferences(expected, missingColumn)).toContain(
+					`${table}.${column}: missing column`,
+				);
+			}
+		}
+	});
+
+	test("new application names and additive columns cannot escape the parity gate", async () => {
+		const identifier = fc.stringMatching(/^[a-z][a-z0-9_]{0,16}$/);
+		await fc.assert(
+			fc.property(identifier, identifier, (tableSuffix, columnSuffix) => {
+				const table = `schema_migrations_${tableSuffix}`;
+				const column = `added_${columnSuffix}`;
+				const expected = new Map([[table, ["id", column]]]);
+				const create = `CREATE TABLE ${table} (id bigint PRIMARY KEY, CHECK (id IN (1,2)))`;
+				const initial = migratedSchema([create]);
+				expect(applicationSchemaDifferences(expected, initial)).toEqual([
+					`${table}.${column}: missing column`,
+				]);
+				expect(applicationSchemaDifferences(expected, new Map())).toEqual([
+					`${table}: missing table`,
+				]);
+				expect(
+					applicationSchemaDifferences(
+						expected,
+						migratedSchema([
+							create,
+							`ALTER TABLE ${table} ADD COLUMN ${column} text`,
+						]),
+					),
+				).toEqual([]);
+			}),
 		);
-		expect(expected).toContain("posted_via");
-		expect(expected).toContain("fixed_threads");
-		const actual = migratedColumns();
-		const missing = expected.filter((column) => !actual.has(column));
-		expect(missing).toEqual([]);
+	});
+
+	test("table constraints without a separating space do not become columns", () => {
+		expect(
+			migratedSchema([
+				"CREATE TABLE findings (card_id text, prompt text, UNIQUE(card_id,prompt))",
+			]),
+		).toEqual(new Map([["findings", ["card_id", "prompt"]]]));
+	});
+
+	test("unsupported table changes and invalid statement order fail visibly", () => {
+		for (const statement of [
+			"ALTER TABLE tasks DROP COLUMN title",
+			"ALTER TABLE tasks RENAME TO renamed",
+			"CREATE TABLE copied AS SELECT * FROM tasks",
+			"DROP TABLE tasks",
+		])
+			expect(() => migratedSchema([statement])).toThrow(
+				"Unsupported table statement",
+			);
+		expect(() =>
+			migratedSchema(["ALTER TABLE absent ADD COLUMN value text"]),
+		).toThrow("ALTER before CREATE");
 	});
 
 	test("code_scan_alert's SQLite indexes converge on the PostgreSQL steps", () => {
