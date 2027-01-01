@@ -5232,7 +5232,8 @@ describe("turn sessions, steering and images", () => {
 	test("RV4: a steer the route accepts before the settle closes runs as the next turn", async () => {
 		const store = await freshStore();
 		const record = baseRecord();
-		const hold = Promise.withResolvers<void>();
+		const hold1 = Promise.withResolvers<void>();
+		const hold2 = Promise.withResolvers<void>();
 		const loop = holdFollowUps(
 			new Map([[store.name, fakeProject(store)]]),
 			fakeOps(record, {
@@ -5241,8 +5242,10 @@ describe("turn sessions, steering and images", () => {
 				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
 					record.runs.push(o);
 					await o.onSession?.("sess-1");
-					// Hold the first run in flight: the window is not open yet.
-					if (record.runs.length === 1) await hold.promise;
+					// Hold each run in flight: turn 1's window is not open yet, and turn
+					// 2's run proves the window reopened after turn 1's final write.
+					if (record.runs.length === 1) await hold1.promise;
+					if (record.runs.length === 2) await hold2.promise;
 					return {
 						pid: 4242,
 						done: Promise.resolve(
@@ -5269,15 +5272,30 @@ describe("turn sessions, steering and images", () => {
 			const queued = (await store.getTask(task.id))!;
 			expect(queued.pendingPrompt).toBe("also fix the docs");
 			expect(queued.pendingBy).toBe("user");
-			hold.resolve();
+			hold1.resolve();
 			await run;
 			// settleSteered read the steer and queues it as the next turn.
 			const after = (await store.getTask(task.id))!;
 			expect(after.stage).toBe("in_progress");
 			expect(after.state).toBe("queued");
 			expect(after.pendingPrompt).toBe("also fix the docs");
-			await loop.runTurn(store.name, task.id);
+			// The next turn's run accepts a steer again: turn 1's final write closed
+			// turn 1's window.
+			const run2 = loop.runTurn(store.name, task.id);
+			await eventually(() => record.runs.length === 2);
+			const again = await steer(store.name, task.id, {
+				text: "and watch the logs",
+			});
+			expect(again.status).toBe(200);
+			hold2.resolve();
+			await run2;
 			expect(record.runs[1]!.prompt).toContain("also fix the docs");
+			// The second steer re-queues like any mid-run steer; a third turn delivers it.
+			const steered = (await store.getTask(task.id))!;
+			expect(steered.state).toBe("queued");
+			expect(steered.pendingPrompt).toBe("and watch the logs");
+			await loop.runTurn(store.name, task.id);
+			expect(record.runs[2]!.prompt).toContain("and watch the logs");
 			const settled = (await store.getTask(task.id))!;
 			expect(settled.stage).toBe("done");
 			expect(settled.state).toBe("idle");
