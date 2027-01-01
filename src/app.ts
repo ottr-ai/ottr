@@ -20415,8 +20415,11 @@ export async function createApp(deps: AppDeps) {
 				tieSeed: workerDispatchTick++,
 			});
 		},
-		noteWorkerRunFailure: (origin: string): void => {
-			workerRunFailures.set(origin, Date.now());
+		// OTTR-1677 send-back 3: a start the worker accepted clears the origin's
+		// failure time; a failed one records it for WORKER_RUN_FAIL_MS.
+		noteWorkerStart: (origin: string, accepted: boolean): void => {
+			if (accepted) workerRunFailures.delete(origin);
+			else workerRunFailures.set(origin, Date.now());
 		},
 		checkServiceQuotas,
 		alateProvisionTick: () =>

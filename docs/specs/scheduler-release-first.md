@@ -19,7 +19,8 @@ cards of the same project. The operator cut the design to two rules.
    that spells the default port counts as the same worker as its short form.
 3. A worker whose last start failed (WorkerConnectError, recorded by the
    runner's settle, keyed by url origin) comes last for five minutes
-   (WORKER_RUN_FAIL_MS).
+   (WORKER_RUN_FAIL_MS). A start the worker accepted clears the origin's record
+   again, so a worker that answers ranks by its turns (send-back 3).
 4. With one worker nothing changes. Without a choice (probe, VM paths) the
    round-robin rules, as before.
 
@@ -33,15 +34,18 @@ origin/main (operator decision 2027-01-01).
 built: a live release's card and its open findings (`releaseHeldIds`) go to the
 front, in queueOrder; the rest follows, also in queueOrder. The pickers
 (`mergeSlot`, `grillSlot`, `pickWorkSlots`) are origin/main's and walk that one
-list lazily, so a dependency read that throws for a later card blocks nobody.
-The order of the projects stays as on origin/main: no order pass, no
+list. The order of the projects stays as on origin/main: no order pass, no
 release-readiness flag, no per-project turn count.
 
 ## Tests
 
 - The chooser: fewest turns wins; equal counts rotate by the seed; a worker
   whose last start failed comes last within the window and ranks normally after
-  it; URLs compare by origin; one worker changes nothing.
+  it; an accepted start clears the record (send-back 3); URLs compare by origin
+  — the configured `http://worker-a:80/` and the loop's short `http://worker-a`
+  read as the same worker; one worker changes nothing.
+- The real runner: a closed port's failed start sends the later dispatches to
+  the live worker, recorded by the runner's settle, not by a hand-set time.
 - The queue: a live release's finding starts before an older ordinary card; a
   queued release merge beats an older qualified plain merge; without an open
   release the order is queueOrder as today.
@@ -53,8 +57,9 @@ release-readiness flag, no per-project turn count.
   wait one turn behind older ordinary work.
 - Findings 25, 26: the merge slot and a queued grill card keep their own places
   before the release cards.
-- Finding 27: a release finding that the microVM gate holds can keep the place
-  of an older card for one pass.
+- Findings 27, 34, 35: while the microVM pool is full, or while every worker is
+  on hold, a waiting release card keeps its project's free place. An older sweep
+  or board check of that project waits until then.
 - Findings 28, 29: when the dependency read of a release card throws, the pass
   of this project ends there and runs again with the next tick; an older ready
   card of the same project can wait one turn.

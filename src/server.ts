@@ -1110,7 +1110,8 @@ const loop = createTurnLoop(projects, {
 				// also keeps each origin's latest failed start for the five-minute
 				// last place.
 				pickWorkerUrl: (target) => app.pickWorkerUrl(target),
-				noteWorkerRunFailure: (origin) => app.noteWorkerRunFailure(origin),
+				noteWorkerStart: (origin, accepted) =>
+					app.noteWorkerStart(origin, accepted),
 			},
 			startRun,
 			llmGatewayReady,

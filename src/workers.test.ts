@@ -2608,13 +2608,14 @@ describe("chooseWorkerUrl", () => {
 	});
 
 	test("URLs compare by origin, so the default port spells the same worker", () => {
-		// The turn loop records http://worker-a:8080; the configured url spells
-		// the default port: the chooser reads two turns for it, not zero, so the
-		// idle worker-b wins.
+		// OTTR-1677 send-back 3, finding 37: the turn loop records the short form
+		// http://worker-a; the configured url spells the default port with a path
+		// — both origins are http://worker-a, so the chooser reads two turns for
+		// it, not zero, and the idle worker-b wins.
 		expect(
 			chooseWorkerUrl({
-				urls: ["http://worker-a:8080/", "http://worker-b:8080"],
-				turnsOn: (u) => (u === "http://worker-a:8080" ? 2 : 0),
+				urls: ["http://worker-a:80/", "http://worker-b:8080"],
+				turnsOn: (u) => (u === "http://worker-a" ? 2 : 0),
 				runFailedAt: () => null,
 				now,
 				tieSeed: 0,

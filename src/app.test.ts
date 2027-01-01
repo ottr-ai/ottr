@@ -42074,6 +42074,95 @@ describe("release fix-forward route (OTTR-1410)", () => {
 	});
 });
 
+describe("worker dispatch choice memory (OTTR-1677)", () => {
+	const sentinel = (): Response =>
+		new Response(
+			`${JSON.stringify({ [WORKER_DONE]: { exitCode: 0, stderrTail: "" } })}\n`,
+		);
+	/** One start through the real runner, with the app's own choice and failure
+	 * memory: no test sets a failure time by hand. */
+	const dispatch = async (dir: string, urls: string[]) =>
+		await (
+			await startRun({
+				cwd: dir,
+				prompt: "do it",
+				sessionDir: join(dir, "sessions"),
+				extensionPath: null,
+				resumeId: null,
+				logPath: join(dir, "run.log"),
+				dataRoot: dir,
+				worker: { urls },
+				launcher: (() => {
+					throw new Error("a worker turn must never spawn locally");
+				}) as unknown as RunLauncher,
+				pickWorkerUrl: (target) => app.pickWorkerUrl(target),
+				noteWorkerStart: (origin, accepted) =>
+					app.noteWorkerStart(origin, accepted),
+			})
+		).done;
+
+	test("a start the worker accepts clears its failed start (finding 33)", async () => {
+		let broken = true;
+		const flaky = Bun.serve({
+			port: 0,
+			fetch: () =>
+				broken ? new Response("boom", { status: 500 }) : sentinel(),
+		});
+		const flakyUrl = `http://127.0.0.1:${flaky.port}`;
+		const other = "http://worker-b:9032";
+		const dir = mkdtempSync(join(tmpdir(), "ottr-1677-accept-"));
+		try {
+			// A failed start: the choice leaves the worker out.
+			expect((await dispatch(dir, [flakyUrl])).workerLost).toBe(true);
+			expect(app.pickWorkerUrl({ urls: [flakyUrl, other] })).toBe(other);
+			// A start it accepts clears the record: both rank by turns again, and
+			// the rotating tie names each of the two once.
+			broken = false;
+			expect((await dispatch(dir, [flakyUrl])).exitCode).toBe(0);
+			const picks = [
+				app.pickWorkerUrl({ urls: [flakyUrl, other] }),
+				app.pickWorkerUrl({ urls: [flakyUrl, other] }),
+			];
+			expect(picks).toContain(flakyUrl);
+			expect(picks).toContain(other);
+		} finally {
+			flaky.stop(true);
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a refused start sends the later dispatches to the other worker (finding 36)", async () => {
+		const bodies: unknown[] = [];
+		const live = Bun.serve({
+			port: 0,
+			async fetch(req) {
+				bodies.push(await req.json());
+				return sentinel();
+			},
+		});
+		// A server that was stopped: the port refuses connections immediately.
+		const dead = Bun.serve({ port: 0, fetch: () => new Response("x") });
+		const deadUrl = `http://127.0.0.1:${dead.port}`;
+		dead.stop(true);
+		const dir = mkdtempSync(join(tmpdir(), "ottr-1677-choice-"));
+		try {
+			// The tie rotates with each dispatch, so one of the first two takes the
+			// closed port. Its refused start records the origin, and no later
+			// dispatch takes it again; the rotation alone would take it twice in
+			// four dispatches.
+			const urls = [deadUrl, `http://127.0.0.1:${live.port}`];
+			const results: { workerLost?: boolean; exitCode: number | null }[] = [];
+			for (let i = 0; i < 4; i++) results.push(await dispatch(dir, urls));
+			expect(results.filter((r) => r.workerLost === true)).toHaveLength(1);
+			expect(results.filter((r) => r.exitCode === 0)).toHaveLength(3);
+			expect(bodies).toHaveLength(3);
+		} finally {
+			live.stop(true);
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("gate-slot merge head check (OTTR-1671)", () => {
 	// No Host/Origin headers here: the mount's own call() supplies the ones its
 	// origin wall accepts, and the wall reads only the token values from these.

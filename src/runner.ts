@@ -2149,13 +2149,14 @@ interface StartOptions {
 	worker?: WorkerTarget | null;
 	/** OTTR-1677 rule A: the worker dispatch choice, by running turns; a worker
 	 * whose last start failed comes last for five minutes (the runner records the
-	 * failure through noteWorkerRunFailure). undefined keeps the round-robin. A
+	 * failure through noteWorkerStart). undefined keeps the round-robin. A
 	 * microVM run ignores it. */
 	pickWorkerUrl?: (target: WorkerTarget) => string | undefined;
 	/** OTTR-1677 rule A: records a classic worker dispatch's failed start, keyed by
 	 * url origin; for WORKER_RUN_FAIL_MS the choice sends new starts to another
-	 * worker first. */
-	noteWorkerRunFailure?: (origin: string) => void;
+	 * worker first. An accepted start clears the origin's record again
+	 * (OTTR-1677 send-back 3). */
+	noteWorkerStart?: (origin: string, accepted: boolean) => void;
 	/** Merge agents stay local but drop to the project uid on a root Linux board. */
 	localMerge?: LocalMergeIdentity;
 	/** Top-level names of the project dir a main-checkout run opens to the turn
@@ -3049,6 +3050,17 @@ function startWorkerRun(s: RunStart, worker: WorkerTarget): RunHandle {
 	const releaseMemory = (): void => {
 		if (s.memoryEnv !== null) s.o.memoryTokens?.revoke(s.memoryEnv.token);
 	};
+	// OTTR-1677 send-back 3: a start the worker accepted clears this origin's
+	// failure time, so a worker that answers again ranks by its turns, not by
+	// an old failure.
+	void workerHandle.accepted.then((started) => {
+		if (!started) return;
+		try {
+			s.o.noteWorkerStart?.(new URL(workerHandle.url).origin, true);
+		} catch {
+			// only a malformed workerHandle.url lands here
+		}
+	});
 	return {
 		// pid is null while omp lives in the worker container's namespace; sweepLostTurns
 		// treats an open pid-null row without a live entry as lost after a tracker restart.
@@ -3072,7 +3084,7 @@ function startWorkerRun(s: RunStart, worker: WorkerTarget): RunHandle {
 				// for WORKER_RUN_FAIL_MS. A fabricated handle url (empty urls)
 				// parses to nothing and records nothing.
 				try {
-					s.o.noteWorkerRunFailure?.(new URL(workerHandle.url).origin);
+					s.o.noteWorkerStart?.(new URL(workerHandle.url).origin, false);
 				} catch {
 					// only a malformed workerHandle.url lands here; the settle below runs
 				}
