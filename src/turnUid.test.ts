@@ -10,6 +10,7 @@ import {
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	readlinkSync,
@@ -23,6 +24,7 @@ import {
 	truncateSync,
 	utimesSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -50,9 +52,12 @@ import {
 	ensureWorktreesParent,
 	fixLayoutOwners,
 	isolationEnabled,
+	type LinkCopyBudget,
 	layoutOwnerDrift,
 	layoutRole,
 	MAIN_PROTECTED_MARKER,
+	MAIN_PROTECTED_MARKER_VERSION,
+	mainProtectedMarkerVersion,
 	newLayerToken,
 	openPinned,
 	prepareLocalRunOwnership,
@@ -62,6 +67,7 @@ import {
 	projectTurnUid,
 	protectMainCheckout,
 	releaseLayerCopyUse,
+	replaceLinkedEntry,
 	resolvePinnedLayer,
 	retargetCacheLinks,
 	runDaemonDir,
@@ -3403,6 +3409,172 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			expect(stable.ino).toBe(after.ino);
 			expect(stable.nlink).toBe(1);
 			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+		},
+	);
+
+	rootTest(
+		"an old build's empty marker causes one new full walk that repairs mode and gid",
+		() => {
+			const f = layoutFixture("hardlink-oldmark");
+			// What an upgraded board carries: a checkout the old walk already
+			// marked, with a hard-linked root-owned main file that stayed
+			// group and other writable. The old marker has no version, so the
+			// next run must walk the main tree once and replace the file.
+			const agents = join(f.main, "AGENTS.md");
+			const twin = join(f.ws, "cache", "hook");
+			mkdirSync(dirname(twin), { recursive: true });
+			writeFileSync(agents, "rules\n");
+			linkSync(agents, twin);
+			chmodSync(agents, 0o666);
+			chownSync(agents, 0, 0);
+			const marker = join(f.main, ".git", MAIN_PROTECTED_MARKER);
+			writeFileSync(marker, "");
+			const before = statSync(agents);
+			expect(before.uid).toBe(0);
+			expect(before.nlink).toBe(2);
+
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-oldmark");
+			const after = statSync(agents);
+			expect(after.uid).toBe(0);
+			expect(after.gid).toBe(f.ids.gid);
+			expect(after.mode & 0o7777).toBe(0o644);
+			expect(after.nlink).toBe(1);
+			expect(after.ino).not.toBe(before.ino);
+			expect(readFileSync(agents, "utf8")).toBe("rules\n");
+			const kept = statSync(twin);
+			expect(kept.ino).toBe(before.ino);
+			expect(kept.mode & 0o7777).toBe(0o666);
+			// The rewritten marker carries the version, so the next runs skip
+			// the walk and leave the repaired file alone.
+			expect(readFileSync(marker, "utf8")).toBe(
+				`layout=${MAIN_PROTECTED_MARKER_VERSION}\n`,
+			);
+			for (const run of [2, 3]) {
+				prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-oldmark");
+				const st = statSync(agents);
+				expect(st.nlink, `worktree run ${run}`).toBe(1);
+				expect(st.ino).toBe(after.ino);
+			}
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+		},
+	);
+
+	rootTest("a marker of a newer layout version skips the main walk", () => {
+		const f = layoutFixture("hardlink-newmark");
+		// A marker version above this build's own means a newer build's
+		// walk ran here; its walk is the superset, so this run adds no
+		// churn on top of it.
+		const agents = join(f.main, "AGENTS.md");
+		const twin = join(f.ws, "cache", "hook");
+		mkdirSync(dirname(twin), { recursive: true });
+		writeFileSync(agents, "rules\n");
+		linkSync(agents, twin);
+		chmodSync(agents, 0o666);
+		chownSync(agents, 0, 0);
+		const marker = join(f.main, ".git", MAIN_PROTECTED_MARKER);
+		writeFileSync(marker, "layout=99\n");
+		const before = statSync(agents);
+
+		prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-newmark");
+		const after = statSync(agents);
+		expect(after.ino).toBe(before.ino);
+		expect(after.nlink).toBe(2);
+		expect(after.mode & 0o7777).toBe(0o666);
+		expect(readFileSync(marker, "utf8")).toBe("layout=99\n");
+	});
+
+	test("property: only marker content this build writes skips the main walk", async () => {
+		// Fixed edges beside the property: an old build's empty marker, a
+		// missing or doubled newline, a negative version and a version with a
+		// leading zero that is not this build's format all read as 0 (one new
+		// full walk), and the exact written format round-trips.
+		expect(mainProtectedMarkerVersion("")).toBe(0);
+		expect(mainProtectedMarkerVersion("layout=1")).toBe(0);
+		expect(mainProtectedMarkerVersion("layout=1\n\n")).toBe(0);
+		expect(mainProtectedMarkerVersion("layout=-1\n")).toBe(0);
+		expect(mainProtectedMarkerVersion("layout=0\n")).toBe(0);
+		expect(mainProtectedMarkerVersion("layout=007\n")).toBe(7);
+		await fc.assert(
+			fc.property(fc.string({ size: "small" }), fc.nat(100_000), (noise, n) => {
+				const good = `layout=${n}\n`;
+				expect(mainProtectedMarkerVersion(good)).toBe(n);
+				// A prefixed noise string is never the exact format, so an
+				// embedded version must not leak through the parse.
+				expect(mainProtectedMarkerVersion(`${noise}x${good}`)).toBe(0);
+				expect(mainProtectedMarkerVersion(`${noise}x`)).toBe(0);
+			}),
+			{ seed: 1661, numRuns: 200 },
+		);
+	});
+
+	rootTest(
+		"a linked file that grows past the budget during the copy quarantines the entry",
+		() => {
+			const f = layoutFixture("hardlink-grow");
+			const agents = join(f.main, "AGENTS.md");
+			const twin = join(f.ws, "cache", "hook");
+			mkdirSync(dirname(twin), { recursive: true });
+			// The file fits the budget at the size check (one 256 KiB chunk),
+			// and the turn's twin name grows it while the copy streams: the
+			// streamed count going above the remaining budget must unlink the
+			// temp, quarantine the entry, and keep the written bytes within
+			// the budget. The seam grows the source after the first chunk, so
+			// the growth lands inside the copy every run.
+			writeFileSync(agents, Buffer.alloc(256 * 1024, 7));
+			chownSync(agents, f.ids.uid, f.ids.gid);
+			linkSync(agents, twin);
+			const before = statSync(agents);
+			expect(before.nlink).toBe(2);
+			const gitDir = join(f.main, ".git");
+			const budget: LinkCopyBudget = {
+				remaining: 256 * 1024,
+				gitAnchor: gitDir,
+				quarDir: null,
+			};
+			const fd = openSync(agents, "r");
+			const growFd = openSync(agents, "a");
+			const warnings: string[] = [];
+			const originalWarn = console.warn;
+			console.warn = (line: unknown) => {
+				warnings.push(String(line));
+			};
+			try {
+				replaceLinkedEntry(
+					f.main,
+					"AGENTS.md",
+					fd,
+					fstatSync(fd),
+					0,
+					f.ids,
+					budget,
+					"AGENTS.md",
+					() => writeSync(growFd, Buffer.alloc(256 * 1024, 1)),
+				);
+			} finally {
+				console.warn = originalWarn;
+				closeSync(fd);
+				closeSync(growFd);
+			}
+			// The bound held: the copy charged the budget and never went past
+			// it.
+			expect(budget.remaining).toBeGreaterThanOrEqual(0);
+			expect(budget.remaining).toBeLessThan(256 * 1024);
+			// The entry moved whole into the quarantine: the turn's twin keeps
+			// the inode, and no temp copy is left behind in the main tree.
+			expect(existsSync(agents)).toBe(false);
+			const quar = readdirSync(gitDir).filter((e) =>
+				e.startsWith("ottr-quar-"),
+			);
+			expect(quar).toHaveLength(1);
+			const kept = statSync(join(gitDir, quar[0] as string, "AGENTS.md"));
+			expect(kept.ino).toBe(before.ino);
+			expect(kept.nlink).toBe(2);
+			expect(statSync(twin).ino).toBe(before.ino);
+			expect(
+				readdirSync(f.main).filter((e) => e.startsWith(".ott-repl-")),
+			).toHaveLength(0);
+			expect(warnings.join("\n")).toContain("quarantined 1 main file(s)");
+			expect(warnings.join("\n")).toContain("AGENTS.md");
 		},
 	);
 

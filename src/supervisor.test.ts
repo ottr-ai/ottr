@@ -11091,6 +11091,26 @@ describe("main checkout pass", () => {
 		await store.close();
 	});
 
+	test("a quarantined linked file is named in a notice", async () => {
+		const main = fakeMain();
+		const { store, sv } = await mainProject("main-quarantine-notice", main);
+		main.findings = [
+			{
+				kind: "quarantine",
+				files: ["ottr-quar-x/AGENTS.md", "ottr-quar-x/sub/deep.bin"],
+				more: 0,
+			},
+		];
+		await sv.tick();
+		expect(sv.notices()).toHaveLength(1);
+		expect(sv.notices()[0]).toStartWith(
+			"proj: main checkout has quarantined files in .git:",
+		);
+		expect(sv.notices()[0]).toContain("ottr-quar-x/AGENTS.md");
+		expect(main.aborts).toEqual([]);
+		await store.close();
+	});
+
 	test("an operation younger than 2 minutes stays, with a notice", async () => {
 		const main = fakeMain();
 		const { store, ops, sv } = await mainProject("main-op-young", main);

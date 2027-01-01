@@ -134,8 +134,13 @@ Consequences for the turn uid:
   decision is recorded in the spec.
 
 The deep walk of the main working tree runs once. The daemon then writes the root-owned
-marker `.git/ottr-main-protected`. A turn cannot create a file in the root-owned working
-tree dirs, so later runs walk only `.git`. A run that opens a main file (below) removes the marker.
+marker `.git/ottr-main-protected` with the layout version it applied (`layout=<n>`).
+A turn cannot create a file in the root-owned working tree dirs, so later runs walk only
+`.git`. A marker older than the daemon's own layout version (every build before
+OTTR-1661 wrote an empty marker), an unparseable one, and an absent one each cause one
+new full walk, so a board upgraded from an old build gets the hard-link mode and gid
+repair and the bounded copy on its already marked checkouts too. A run that opens a
+main file (below) removes the marker.
 
 At worker boot, `closeRootProjectDirs` keeps a project dir with the root-owned marker at
 root:gid `0750`. A uid-owned project dir would let a turn rename `.git` before the next
@@ -195,15 +200,19 @@ replacement is also their normal hand-over.
 The turn uid can plant a sparse file of any size, or many links to one large file,
 through its opened main files and the sticky project dir. The walk counts the size of
 every multi-linked file that the project's turn uid owns and that it copies; each name
-counts again. The first file above the remaining budget does not copy and does not fail
-the run: the walk renames it into the quarantine folder in the closed `.git`
-(`ottr-quar-*`) and names the move in the log. The name leaves the main tree, so the turn
-uid keeps no writable main file. Files with another owner are not counted: a turn cannot
-create them. A link the walk quarantined keeps its owner while the turn's other name
-exists: a chown would flip that name too and a copy would spend the budget again, so the
-walk and the drift check skip the quarantined `ottr-quar-*` entries. The owner repair
-applies the same rule with its own counter of this shape, which also keeps its
-replacements from oscillating between two names.
+counts again. The copy loop counts the bytes it streams, not the size the walk stat'ed:
+a source that grows past the remaining budget while the copy runs (the turn still holds
+its second name) loses its temp copy and moves whole into the quarantine folder like the
+files above the budget, so one walk streams at most the budget. The first file above the
+remaining budget does not copy and does not fail the run: the walk renames it into the
+quarantine folder in the closed `.git` (`ottr-quar-*`) and names the move in the log.
+The name leaves the main tree, so the turn uid keeps no writable main file. Files with
+another owner are not counted: a turn cannot create them. A link the walk quarantined
+keeps its owner while the turn's other name exists: a chown would flip that name too and
+a copy would spend the budget again, so the walk and the drift check skip the quarantined
+`ottr-quar-*` entries. The owner repair applies the same rule with its own counter of
+this shape, which also keeps its replacements from oscillating between two names. The
+supervisor names the quarantined files of a project in a board notice (section 2).
 
 A run with `mainFiles` removes the marker, so the next worktree run walks the working tree
 back to uid 0. No run gives the turn uid other main files or `refs/heads/<target>`.
@@ -232,6 +241,9 @@ runs it only for its project. `inspectMainCheckout` in src/mainCheckout.ts reads
 4. **Wrong owner** (uid 0 server only): a file in the protected layout that the turn uid
    owns, or a file in a turn-owned part (card gitdirs, objects, card refs) that another
    uid owns.
+5. **Quarantined files**: the `ottr-quar-*` folders in the closed `.git` (a budget
+   refusal moved hard-linked files there), each moved file named in the notice. This
+   read runs first, so a broken git does not hide it; it repairs nothing.
 
 Repairs (safe cases):
 

@@ -449,6 +449,68 @@ describe("inspectMainCheckout and abortOperation", () => {
 			"not a git repository",
 		);
 	});
+
+	test("quarantine dirs are named with their leaf files", async () => {
+		const dir = repo();
+		const gitDir = join(dir, ".git");
+		mkdirSync(join(gitDir, "ottr-quar-a", "sub"), { recursive: true });
+		mkdirSync(join(gitDir, "ottr-quar-b"));
+		writeFileSync(join(gitDir, "ottr-quar-a", "AGENTS.md"), "x\n");
+		writeFileSync(join(gitDir, "ottr-quar-a", "sub", "deep.bin"), "x\n");
+		writeFileSync(join(gitDir, "ottr-quar-b", "x.lock"), "x\n");
+		// An entry that is not a dir and an unrelated name: neither is read.
+		writeFileSync(join(gitDir, "ottr-quar-c"), "x\n");
+		writeFileSync(join(gitDir, "other.txt"), "x\n");
+		expect(await inspectMainCheckout(dir, "main")).toEqual([
+			{
+				kind: "quarantine",
+				files: [
+					"ottr-quar-a/AGENTS.md",
+					"ottr-quar-a/sub/deep.bin",
+					"ottr-quar-b/x.lock",
+				],
+				more: 0,
+			},
+		]);
+	});
+
+	test("a missing .git dir gives no quarantine finding", async () => {
+		const found = await inspectMainCheckout(tmp(), "main");
+		expect(found.some((f) => f.kind === "quarantine")).toBe(false);
+	});
+
+	test("an empty quarantine dir is no finding", async () => {
+		const dir = repo();
+		mkdirSync(join(dir, ".git", "ottr-quar-empty"));
+		expect(await inspectMainCheckout(dir, "main")).toEqual([]);
+	});
+
+	test("quarantine files are capped at 20", async () => {
+		const dir = repo();
+		mkdirSync(join(dir, ".git", "ottr-quar-a"), { recursive: true });
+		for (let i = 0; i < 21; i++)
+			writeFileSync(join(dir, ".git", "ottr-quar-a", `f${i}.txt`), "x\n");
+		const [f] = await inspectMainCheckout(dir, "main");
+		expect(f?.kind === "quarantine" && f.files.length).toBe(20);
+		expect(f?.kind === "quarantine" && f.more).toBe(1);
+		const line = f?.kind === "quarantine" ? describeFinding("proj", f) : "";
+		// The count leads, so the line cap the 20 names alone would exceed
+		// cannot cut it off.
+		expect(line).toContain("has 21 quarantined files in .git, first:");
+		expect(line.length).toBeLessThanOrEqual(300);
+	});
+
+	test("a quarantine line names the files", () => {
+		const line = describeFinding("proj", {
+			kind: "quarantine",
+			files: ["ottr-quar-x/AGENTS.md"],
+			more: 0,
+		});
+		expect(line).toStartWith(
+			"proj: main checkout has quarantined files in .git:",
+		);
+		expect(line).toContain("ottr-quar-x/AGENTS.md");
+	});
 });
 
 describe("describeFinding", () => {

@@ -16,7 +16,11 @@ import {
 	unlinkSync,
 } from "node:fs";
 import path from "node:path";
-import { layoutOwnerDrift, projectTurnUid } from "./turnUid.ts";
+import {
+	layoutOwnerDrift,
+	MAIN_QUARANTINE_PREFIX,
+	projectTurnUid,
+} from "./turnUid.ts";
 import {
 	abortRealRebase,
 	type GitAnchor,
@@ -59,6 +63,7 @@ export type MainFinding =
 			ahead: number;
 			behind: number;
 	  }
+	| { kind: "quarantine"; files: string[]; more: number }
 	| { kind: "dirty"; files: string[] }
 	| { kind: "owner"; path: string; uid: number; want: number }
 	| { kind: "error"; error: string };
@@ -91,6 +96,7 @@ const BRANCH_STATE = [
 const REBASE_STATE = ["rebase-merge", "rebase-apply"];
 
 const DIRTY_CAP = 20;
+const QUARANTINE_CAP = 20;
 const LINE_CAP = 300;
 
 /**
@@ -190,6 +196,40 @@ async function operationFindings(
 	return out;
 }
 
+/** The quarantine folders the layout walk and the stale-lock removal leave in the
+ * closed `.git` (OTTR-1661): a linked main file above the copy budget was moved
+ * into one and only logged. The turn uid cannot create entries in the closed
+ * `.git`, so a quarantine dir's children are root server writes and are listed
+ * as-is; a top-level entry is lstat'ed, never followed. */
+function quarantineFindings(mainPath: string): MainFinding[] {
+	let entries: string[];
+	try {
+		entries = readdirSync(path.join(mainPath, ".git"));
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw e;
+	}
+	const paths: string[] = [];
+	const leaves = (dir: string, rel: string): void => {
+		for (const entry of readdirSync(dir)) {
+			const child = path.join(dir, entry);
+			// lstat, never stat: a symlink child is a leaf, never followed.
+			if (lstatOrNull(child)?.isDirectory()) leaves(child, `${rel}/${entry}`);
+			else paths.push(`${rel}/${entry}`);
+		}
+	};
+	for (const name of entries) {
+		if (!name.startsWith(MAIN_QUARANTINE_PREFIX)) continue;
+		const dir = path.join(mainPath, ".git", name);
+		if (!lstatOrNull(dir)?.isDirectory()) continue;
+		leaves(dir, name);
+	}
+	paths.sort();
+	if (paths.length === 0) return [];
+	const files = paths.slice(0, QUARANTINE_CAP);
+	return [{ kind: "quarantine", files, more: paths.length - files.length }];
+}
+
 async function refFindings(
 	mainPath: string,
 	branch: string,
@@ -272,6 +312,8 @@ export async function inspectMainCheckout(
 	const out: MainFinding[] = [];
 	try {
 		for (const read of [
+			// First, so a quarantine shows even when git itself is broken.
+			() => quarantineFindings(mainPath),
 			() => operationFindings(mainPath),
 			() => refFindings(mainPath, branch),
 			() => dirtyFindings(mainPath),
@@ -337,6 +379,14 @@ export function describeFinding(project: string, f: MainFinding): string {
 		case "dirty":
 			line = `${head} has uncommitted files: ${f.files.join("; ")}`;
 			break;
+		case "quarantine":
+			// A capped list leads with the count, so the total survives the
+			// line cap the 20 names alone would exceed.
+			line =
+				f.more > 0
+					? `${head} has ${f.files.length + f.more} quarantined files in .git, first: ${f.files.join("; ")}`
+					: `${head} has quarantined files in .git: ${f.files.join("; ")}`;
+			break;
 		case "owner":
 			line = `${head} file ${f.path} is owned by uid ${f.uid}, want ${f.want}`;
 			break;
@@ -381,7 +431,9 @@ export async function removeStaleLock(
 		const paths = await gitPaths(mainPath, [file]);
 		if (!Array.isArray(paths)) return paths.error;
 		const p = paths[0] as string;
-		const held = mkdtempSync(path.join(path.dirname(p), "ottr-quar-"));
+		const held = mkdtempSync(
+			path.join(path.dirname(p), MAIN_QUARANTINE_PREFIX),
+		);
 		const lockPath = path.join(held, "lock");
 		let kept = false;
 		try {

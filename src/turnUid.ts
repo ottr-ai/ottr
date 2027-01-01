@@ -686,7 +686,19 @@ export function chownTreeFd(
 				// already has the owner stays as it is.
 				if (st.isFile() && st.nlink > 1) {
 					if (st.uid !== ids.uid)
-						replaceLinkedEntry(viaDir, entry, fd, st, ids.uid, ids);
+						// No budget here: the copy is a turn-part repo object,
+						// which the quarantine must not swallow. The bounded
+						// copies are the main tree's and the owner repair's.
+						replaceLinkedEntry(
+							viaDir,
+							entry,
+							fd,
+							st,
+							ids.uid,
+							ids,
+							null,
+							entry,
+						);
 					closeSync(fd);
 					continue;
 				}
@@ -897,6 +909,19 @@ function assertMainFileName(name: unknown): void {
  * turn cannot create a root-owned file, so a uid-owned marker counts as absent. */
 export const MAIN_PROTECTED_MARKER = "ottr-main-protected";
 
+/** The layout version the marker records (`layout=<n>\n`). Version 1 is the
+ * first versioned marker (OTTR-1661): the builds before it wrote an empty
+ * marker, and their marked checkouts never got the hard-link mode and gid
+ * repair or the bounded copy, because the marker made every later run skip
+ * the main-tree walk. An absent, uid-owned, empty or unparseable marker
+ * reads as version 0 and causes one new full walk. */
+export const MAIN_PROTECTED_MARKER_VERSION = 1;
+
+/** The name prefix of the quarantine folders the layout walk and the owner
+ * repair create in the closed `.git` (mkdtemp), and that the walk, the
+ * drift check and the supervisor's quarantine scan skip or read. */
+export const MAIN_QUARANTINE_PREFIX = "ottr-quar-";
+
 /** One path whose owner differs from the one the current layout requires. */
 export type LayoutDrift = { path: string; uid: number; want: number };
 
@@ -1042,7 +1067,11 @@ function protectPinned(
 	try {
 		closeDirFd(gitFd, layoutRole(".git"), ids);
 		// Read before the `.git` walk: the walk makes any marker root-owned.
-		const marked = rootOwnedMarker(gitFd);
+		// A marker older than this build's layout version (the builds before
+		// OTTR-1661 wrote an empty one) makes this run walk the main tree
+		// again, so their marked checkouts get the mode and gid repair and
+		// the bounded copy too.
+		const marked = markerLayoutVersion(gitFd);
 		ensureTurnDirs(gitFd);
 		unpackPackedRefs(gitFd);
 		ensureNoAutoPackRefs(gitFd);
@@ -1056,10 +1085,13 @@ function protectPinned(
 				closeSync(worktreesFd);
 			}
 		}
-		if (!marked) {
+		if (marked < MAIN_PROTECTED_MARKER_VERSION) {
 			layoutTree(projectFd, "", ids, MAIN_TREE_SKIP, budget);
 			removeMarker(gitFd);
-			createExclusive(`/proc/self/fd/${gitFd}/${MAIN_PROTECTED_MARKER}`, "");
+			createExclusive(
+				`/proc/self/fd/${gitFd}/${MAIN_PROTECTED_MARKER}`,
+				`layout=${MAIN_PROTECTED_MARKER_VERSION}\n`,
+			);
 		}
 		if (mainFiles.length > 0) {
 			// The marker goes before any name opens: a run that fails midway
@@ -1166,7 +1198,20 @@ function closeDirFd(fd: number, role: LayoutRole, ids: TurnIdentity): void {
 	chmodSync(`/proc/self/fd/${fd}`, mode);
 }
 
-function rootOwnedMarker(gitFd: number): boolean {
+/** The layout version a marker's content records; 0 for anything this build
+ * did not write exactly (`layout=<n>\n`), so an old build's empty marker,
+ * garbage and a sneakily embedded version all read as 0 and cause one new
+ * full walk instead of skipping it. */
+export function mainProtectedMarkerVersion(text: string): number {
+	const m = /^layout=(\d+)\n$/.exec(text);
+	return m === null ? 0 : Number(m[1]);
+}
+
+/** The layout version the marker in the pinned git dir records: 0 when the
+ * marker is absent, a turn-created (uid-owned) file, or content this build
+ * did not write — every one of those makes the run walk the main tree
+ * again and write a fresh versioned marker. */
+function markerLayoutVersion(gitFd: number): number {
 	let fd: number;
 	try {
 		fd = openSync(
@@ -1175,12 +1220,13 @@ function rootOwnedMarker(gitFd: number): boolean {
 		);
 	} catch (err) {
 		const code = (err as NodeJS.ErrnoException).code;
-		if (code === "ENOENT" || code === "ELOOP") return false;
+		if (code === "ENOENT" || code === "ELOOP") return 0;
 		throw err;
 	}
 	try {
 		const st = fstatSync(fd);
-		return st.isFile() && st.uid === 0;
+		if (!st.isFile() || st.uid !== 0) return 0;
+		return mainProtectedMarkerVersion(readFileSync(fd, "utf8"));
 	} finally {
 		closeSync(fd);
 	}
@@ -1547,8 +1593,9 @@ export const MAIN_LINK_COPY_BUDGET = 1024 * 1024 * 1024;
  * the first file above it renames into the quarantine folder in the closed
  * `.git`, so the run neither fails nor fills the disk and the turn uid keeps
  * no writable main file. Files with another owner are not counted: a turn
- * cannot create them. */
-type LinkCopyBudget = {
+ * cannot create them, and a turn-part copy (a null budget) is a repo object
+ * the quarantine must not swallow. */
+export type LinkCopyBudget = {
 	remaining: number;
 	/** The pinned `.git` dir's magic link (walk) or the `.git` path (repair). */
 	gitAnchor: string;
@@ -1565,7 +1612,9 @@ function quarantineLinkCopy(
 	rel: string,
 ): void {
 	if (budget.quarDir === null)
-		budget.quarDir = mkdtempSync(`${budget.gitAnchor}/ottr-quar-`);
+		budget.quarDir = mkdtempSync(
+			`${budget.gitAnchor}/${MAIN_QUARANTINE_PREFIX}`,
+		);
 	const dirs = rel.split("/");
 	const name = dirs.pop();
 	if (name === undefined)
@@ -1582,7 +1631,11 @@ function quarantineLinkCopy(
  * other name exists: a chown would flip that name too, and a copy would spend the budget
  * again. The root-only quarantine folder already closes it. */
 function isQuarantinedLink(rel: string, st: Stats): boolean {
-	return rel.startsWith(".git/ottr-quar-") && st.isFile() && st.nlink > 1;
+	return (
+		rel.startsWith(`.git/${MAIN_QUARANTINE_PREFIX}`) &&
+		st.isFile() &&
+		st.nlink > 1
+	);
 }
 
 /** Replace a multi-linked regular file with a fresh single-linked copy in the
@@ -1593,14 +1646,22 @@ function isQuarantinedLink(rel: string, st: Stats): boolean {
  * copy goes to root. The copy streams between the pinned fds: a linked pack
  * can be gigabytes. A turn can neither reach nor rename the temp in a dir it
  * cannot write; in a turn part the temp and the target are both the turn's
- * already, so a mid-repair swap changes no privilege. */
-function replaceLinkedEntry(
+ * already, so a mid-repair swap changes no privilege. A budget bounds the
+ * streamed copy for the sources the turn uid owns (exported for the
+ * mid-copy growth test; a null budget copies a turn part unbounded). */
+export function replaceLinkedEntry(
 	viaDir: string,
 	entry: string,
 	fd: number,
 	st: Stats,
 	wantUid: number,
 	ids: TurnIdentity,
+	budget: LinkCopyBudget | null,
+	rel: string,
+	/** Test seam: runs after each chunk lands, so the mid-copy growth test
+	 * appends to the source and proves the budget counts the streamed
+	 * bytes, not the size the walk stat'ed. */
+	grow: () => void = () => {},
 ): void {
 	const mode = wantUid === 0 ? st.mode & 0o1755 : st.mode & 0o7777;
 	const src = openSync(`/proc/self/fd/${fd}`, fsConstants.O_RDONLY);
@@ -1626,11 +1687,31 @@ function replaceLinkedEntry(
 		if (temp === null || wfd < 0)
 			throw new Error(`turn-uid: no free temp name for ${entry}; refusing`);
 		const chunk = Buffer.allocUnsafe(256 * 1024);
+		let written = 0;
 		for (;;) {
 			const read = readSync(src, chunk, 0, chunk.length, null);
 			if (read === 0) break;
+			if (budget !== null && st.uid === ids.uid) {
+				// The turn uid still holds the inode's other name and can grow
+				// the source while the copy runs, so the budget counts the
+				// bytes the copy streams, not the size the walk stat'ed. The
+				// count going above the remaining budget unlinks the temp and
+				// moves the entry whole into the quarantine, like a file that
+				// was already above the budget at the size check.
+				if (written + read > budget.remaining) {
+					closeSync(wfd);
+					wfd = -1;
+					unlinkSync(temp);
+					temp = null;
+					quarantineLinkCopy(budget, viaDir, entry, rel);
+					return;
+				}
+				budget.remaining -= read;
+			}
 			let off = 0;
 			while (off < read) off += writeSync(wfd, chunk, off, read - off);
+			written += read;
+			grow();
 		}
 		fchmodSync(wfd, mode);
 		fchownSync(wfd, wantUid, ids.gid);
@@ -1704,7 +1785,10 @@ function layoutEntry(
 			// wrong-owner one is replaced, the right-owner one stays as it is.
 			if (st.isFile() && st.nlink > 1) {
 				if (st.uid !== ids.uid)
-					replaceLinkedEntry(viaDir, entry, fd, st, ids.uid, ids);
+					// No budget here: the copy is a turn-part repo object, which
+					// the quarantine must not swallow. The bounded copies are
+					// the main tree's and the owner repair's.
+					replaceLinkedEntry(viaDir, entry, fd, st, ids.uid, ids, null, rel);
 			} else if (st.uid !== ids.uid || st.gid !== ids.gid) {
 				// OTTR-1631: an entry that already carries the layout's owner
 				// keeps its ctime — a chown of a correct entry would dirty every
@@ -1726,12 +1810,12 @@ function layoutEntry(
 			// made, a package manager's big links, a root file that is still
 			// group or other writable) is replaced with a fresh root-owned copy,
 			// so the turn's link stops naming it and the file is not writable
-			// for the turn. The copy streams without a size cap: a refusal here
-			// fails every later run of the project and nothing repairs it, and
-			// the streamed copy heals the plant at this run's start. A multi-
-			// linked file that is already root's with the server's gid and a
-			// stripped mode stays as it is, and openMainFiles refuses a linked
-			// name at the hand-over.
+			// for the turn. The copy streams under the walk's copy budget: a
+			// refusal here fails every later run of the project and nothing
+			// repairs it, and the streamed copy heals the plant at this run's
+			// start. A multi-linked file that is already root's with the
+			// server's gid and a stripped mode stays as it is, and openMainFiles
+			// refuses a linked name at the hand-over.
 			if (isQuarantinedLink(rel, st)) return null;
 			if (st.isFile() && st.nlink > 1) {
 				if (
@@ -1740,19 +1824,19 @@ function layoutEntry(
 					(st.mode & 0o7777) !== (st.mode & 0o1755)
 				) {
 					// The turn uid is the only creator of a huge sparse plant, so
-					// only its files count against the budget. The first file
-					// above the remaining budget renames into the quarantine
-					// folder instead of copying: the run starts, and the name
+					// only its files count against the budget. A file whose size
+					// is already above the remaining budget renames into the
+					// quarantine folder instead of copying, and one that grows
+					// past the remaining budget during the copy does the same
+					// inside replaceLinkedEntry: the run starts, and the name
 					// leaves the main tree, so the turn keeps no writable main
-					// file. The root-owned files below the budget copy as before.
-					if (st.uid === ids.uid) {
-						if (st.size > budget.remaining) {
-							quarantineLinkCopy(budget, viaDir, entry, rel);
-							return null;
-						}
-						budget.remaining -= st.size;
+					// file. The root-owned files copy as before, outside the
+					// budget.
+					if (st.uid === ids.uid && st.size > budget.remaining) {
+						quarantineLinkCopy(budget, viaDir, entry, rel);
+						return null;
 					}
-					replaceLinkedEntry(viaDir, entry, fd, st, 0, ids);
+					replaceLinkedEntry(viaDir, entry, fd, st, 0, ids, budget, rel);
 				}
 				return null;
 			}
@@ -1894,7 +1978,9 @@ export function fixLayoutOwners(
 				(rel === ".git/refs/ottr" || rel.startsWith(".git/refs/ottr/"))
 			) {
 				if (quarDir === null)
-					quarDir = mkdtempSync(join(projectDir, ".git", "ottr-quar-"));
+					quarDir = mkdtempSync(
+						join(projectDir, ".git", MAIN_QUARANTINE_PREFIX),
+					);
 				const parentFd = pinUnder(projectFd, parts);
 				try {
 					// OTTR-1631: the target is the move's own path below the git dir,
@@ -1956,16 +2042,24 @@ function setOwnerAt(
 		if (st.isSymbolicLink()) lchownSync(child, want, ids.gid);
 		else if (st.isFile() && st.nlink > 1) {
 			// The same budget rule as the run walk: only a file the turn uid
-			// owns can be a huge plant, and a file above the remaining budget
-			// renames into the quarantine folder instead of copying.
-			if (st.uid === ids.uid && want === 0) {
-				if (st.size > budget.remaining) {
-					quarantineLinkCopy(budget, `/proc/self/fd/${parentFd}`, name, rel);
-					return true;
-				}
-				budget.remaining -= st.size;
+			// owns can be a huge plant, a file whose size is already above the
+			// remaining budget renames into the quarantine folder instead of
+			// copying, and one that grows past the budget during the copy does
+			// the same inside replaceLinkedEntry.
+			if (st.uid === ids.uid && want === 0 && st.size > budget.remaining) {
+				quarantineLinkCopy(budget, `/proc/self/fd/${parentFd}`, name, rel);
+				return true;
 			}
-			replaceLinkedEntry(`/proc/self/fd/${parentFd}`, name, fd, st, want, ids);
+			replaceLinkedEntry(
+				`/proc/self/fd/${parentFd}`,
+				name,
+				fd,
+				st,
+				want,
+				ids,
+				budget,
+				rel,
+			);
 		} else setOwnerFd(fd, want, ids);
 		return true;
 	} finally {
