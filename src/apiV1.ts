@@ -58,15 +58,22 @@ export interface ApiV1Deps {
 	}>;
 	quota(): QuotaState | null;
 	/** Runs one of the browser's handlers. Only the status of an answer is used, because
-	 * its text can name other projects. */
+	 * its text can name other projects. `limited` marks the card (Task.keyLimited): the
+	 * body holds a text of a key that does not have all projects. */
 	act(
 		action: V1Action,
 		e: TurnProject,
 		id: string | undefined,
 		body: Body,
+		limited?: boolean,
 	): Promise<Response>;
 	/** Queues a plain reply on exactly this snapshot of the card; never a board action. */
-	reply(e: TurnProject, task: Task, text: string): Promise<Response>;
+	reply(
+		e: TurnProject,
+		task: Task,
+		text: string,
+		limited: boolean,
+	): Promise<Response>;
 	move(e: TurnProject, task: Task, to: "todo" | "backlog"): Promise<Response>;
 }
 
@@ -427,6 +434,9 @@ function passed(res: Response): Response {
 const from = (c: Ctx, text: string): string =>
 	`From API key "${c.grant.name}":\n${text}`;
 
+/** True for a key that does not have all projects: the card that gets its text is marked. */
+const limited = (c: Ctx): boolean => !c.grant.projects.includes(ALL_PROJECTS);
+
 async function fileCard(c: Ctx): Promise<Response> {
 	const e = c.view.entry(c.params.project ?? "");
 	const prompt = textField(c.body, "prompt");
@@ -439,14 +449,20 @@ async function fileCard(c: Ctx): Promise<Response> {
 	if (parent !== undefined && parent.project !== e.name)
 		throw new Refusal("not_found", NO_CARD);
 	const res = passed(
-		await c.deps.act("file", e, undefined, {
-			prompt: `${prompt}\n\nFiled by API key "${c.grant.name}".`,
-			...(parent === undefined ? {} : { followUpOf: parent.id }),
-			...(c.body.dependsOn === undefined
-				? {}
-				: { dependsOn: visibleIds(c, e.name) }),
-			backlog: backlog === true,
-		}),
+		await c.deps.act(
+			"file",
+			e,
+			undefined,
+			{
+				prompt: `${prompt}\n\nFiled by API key "${c.grant.name}".`,
+				...(parent === undefined ? {} : { followUpOf: parent.id }),
+				...(c.body.dependsOn === undefined
+					? {}
+					: { dependsOn: visibleIds(c, e.name) }),
+				backlog: backlog === true,
+			},
+			limited(c),
+		),
 	);
 	const { id } = (await res.json()) as { id: string };
 	return answer({ id, project: e.name }, 201);
@@ -458,7 +474,7 @@ async function reply(c: Ctx): Promise<Response> {
 	const last = (await e.store.listTurns(task.id)).at(-1) ?? null;
 	if (!agentQuestion(task, last)) throw new Refusal("board_decision");
 	const text = from(c, textField(c.body, "text"));
-	passed(await c.deps.reply(e, task, text));
+	passed(await c.deps.reply(e, task, text, limited(c)));
 	return answer({ ok: true });
 }
 
@@ -467,7 +483,7 @@ async function steer(c: Ctx): Promise<Response> {
 	// The text of a release card's turn can ask for the publish step.
 	if (task.releaseVersion !== null) throw new Refusal("board_decision");
 	const text = from(c, textField(c.body, "text"));
-	passed(await c.deps.act("steer", e, task.id, { text }));
+	passed(await c.deps.act("steer", e, task.id, { text }, limited(c)));
 	return answer({ ok: true });
 }
 
@@ -547,7 +563,13 @@ const approve = operate(async (c, e, t) => {
 	if (t.releaseVersion !== null) throw new Refusal("board_decision");
 	const reason = textField(c.body, "reason", 1_800);
 	return [
-		await c.deps.act("approve", e, t.id, { reason: from(c, reason) }),
+		await c.deps.act(
+			"approve",
+			e,
+			t.id,
+			{ reason: from(c, reason) },
+			limited(c),
+		),
 		"approved the merge",
 	];
 });

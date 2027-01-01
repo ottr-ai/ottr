@@ -41964,6 +41964,80 @@ describe("project tree endpoint", () => {
 		expect(await errorOf(noProject)).toBe("unknown project no-such-project");
 	});
 
+	describe("a card that a limited API key wrote to (docs/specs/api-keys.md)", () => {
+		const OTHER = "treeother";
+		let marked: Task;
+		let child: Task;
+		let plain: Task;
+		beforeAll(async () => {
+			projects.set(OTHER, { ...p3Entry, path: repo, name: OTHER });
+			marked = await treeStore.createTask("from a key");
+			await treeStore.updateTask(marked.id, { keyLimited: true });
+			child = await treeStore.createTask("follows it");
+			await treeStore.updateTask(child.id, { followUpOf: marked.id });
+			plain = await treeStore.createTask("no key");
+		});
+		afterAll(() => {
+			projects.delete(OTHER);
+		});
+
+		test("its runs and the runs of its follow-ups read only their own project", async () => {
+			for (const [card, foreign] of [
+				[marked, 403],
+				[child, 403],
+				[plain, 200],
+			] as const) {
+				const run = asRun(
+					runTokens.issue({ project: "treesrc", taskId: card.id }),
+				);
+				expect((await tree({}, run)).status).toBe(200);
+				const res = await post(`/api/projects/${OTHER}/tree`, {}, run);
+				expect(`${card.title}: ${res.status}`).toBe(
+					`${card.title}: ${foreign}`,
+				);
+			}
+		});
+
+		test.each(["ottr:4852", "127.0.0.1:0"])(
+			"a run that holds only its own token stays in its own project, over %s",
+			async (host) => {
+				const token = runTokens.issue({
+					project: "treesrc",
+					taskId: marked.id,
+				});
+				const own = {
+					Host: host,
+					Origin: `http://${host}`,
+					"x-board-token": token,
+					"x-run-token": token,
+				};
+				const filed = await post(
+					"/api/projects/treesrc/tasks",
+					{ prompt: "more work" },
+					own,
+				);
+				expect(filed.status).toBe(200);
+				const { id } = (await filed.json()) as { id: string };
+				const made = await treeStore.getTask(id);
+				expect([made?.followUpOf, made?.promptAuthor]).toEqual([
+					marked.id,
+					"board",
+				]);
+				expect((await tree({}, own)).status).toBe(200);
+				for (const [path, body] of [
+					["treesrc/tasks", { prompt: "x", followUpOf: plain.id }],
+					[`${OTHER}/tasks`, { prompt: "x" }],
+					[`${OTHER}/tree`, {}],
+					[`${OTHER}/resume-target`, { id: plain.id }],
+					["treesrc/settings", { maxParallel: 9 }],
+				] as const) {
+					const res = await post(`/api/projects/${path}`, body, own);
+					expect(`${path} ${res.status}`).toBe(`${path} 403`);
+				}
+			},
+		);
+	});
+
 	test("a planted filter driver never runs on the sealed archive", async () => {
 		const cfg = join(repo, ".git", "config");
 		const orig = readFileSync(cfg, "utf8");

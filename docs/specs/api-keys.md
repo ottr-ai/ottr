@@ -66,6 +66,17 @@ The name of the key is part of the text, so no later step can lose it:
 - A reply, a steer and the reason of a merge approval start with the line `From API key "<name>":`.
 - Each other action writes one line into the card log.
 
+## Turns
+
+The agent of a card can read the committed files of each project (`read_project_tree`) and file cards in each project (`create_task`). A key for project A must not get data of project B through such an agent. Thus a text of a key that does not have all projects marks the card (`tasks.key_limited`). Such a text is a filed card, a reply, a steer or the reason of a merge approval.
+
+- The mark holds for the card and for each card that follows it, also in another project. `keyLimited` (`src/apiKeys.ts`) reads it along the parent links, so no code copies it. Nothing removes it, because the session keeps the text.
+- A run of such a card gets no shared board token. Its own run token takes that place, so each request names its card. `agentRefusal` (`src/app.ts`) then opens only the routes of its own project, and each card that the agent files follows its own card.
+- `read_project_tree` refuses each other project, also for a microVM turn.
+- A run that already works when the text arrives keeps its token. It does not get the text: the next turn gets it.
+
+The rule is the same for a key with two projects: the agent of a card works only in the project of the card.
+
 ## Settings page
 
 An admin can create, list and revoke keys on the settings page (`/api/settings/api-keys`). The page shows the level and the projects in plain words. It warns that an `operate` key can approve merges.
@@ -77,6 +88,8 @@ A key limits a cooperative agent and a remote client. It does not stop a program
 ## Accepted limits
 
 - The origin of a question is its exact text. An agent would have to ask in the exact words of a board message. The worst result is that a `write` key resumes the card. It never merges.
+- Two turns of one project have the same system user, and a turn on the host of the board reaches the board without a login. There, an agent that wants to can leave its limits. This is the cooperative agent of the section above.
+- The agent of a marked card can learn that a card id of another project exists, when it names this id as a dependency or as the card to wait for.
 - Stop and cancel need no body. The API does not read a body without a `Content-Type`.
 - The tests of this API use the real browser handlers, but stubs for the cancel and the stop of a turn. The browser handlers behind `act()` have their own tests.
 

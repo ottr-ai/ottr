@@ -4,6 +4,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { RequestLimiter } from "./auth.ts";
 import type { ApiKeyLevel, ApiKeyRow, GlobalStore } from "./globalStore.ts";
+import type { Task } from "./types.ts";
 
 /** The raw key's marker prefix; secret scanners find a leaked key by it. */
 const API_KEY_PREFIX = "ottr_";
@@ -52,6 +53,32 @@ export interface KeyGrant {
 	level: ApiKeyLevel;
 	/** `["*"]` for every project. */
 	projects: readonly string[];
+}
+
+type Links = Pick<Task, "keyLimited" | "followUpOf" | "followUpOfProject">;
+
+/** True when a limited key wrote to this card, or to a card that it follows: the runs of
+ * such a card reach only their own project (docs/specs/api-keys.md "Turns"). Every card
+ * that an agent or the board files from a card links to it, so no write copies the mark. */
+export async function keyLimited(
+	projects: ReadonlyMap<
+		string,
+		{ store: { getTask(id: string): Promise<Links | null> } }
+	>,
+	project: string,
+	id: string,
+): Promise<boolean> {
+	const seen = new Set<string>();
+	for (;;) {
+		const at = `${project}/${id}`;
+		if (seen.has(at)) return false;
+		seen.add(at);
+		const card = (await projects.get(project)?.store.getTask(id)) ?? null;
+		if (card?.keyLimited === true) return true;
+		if (card === null || card.followUpOf === null) return false;
+		project = card.followUpOfProject ?? project;
+		id = card.followUpOf;
+	}
 }
 
 export type KeyRefusal =

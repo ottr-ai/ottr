@@ -81,6 +81,7 @@ Send the body as JSON with `Content-Type: application/json`. A field that is not
 - **File a card**: `parent` must be a card of the same project. The answer is 201 with `{ "id", "project" }`. Without `backlog`, the card starts when a slot is free.
 - **Reply**: works only when an agent asked the question. A question of the board answers `board_decision`.
 - **Steer**: works on a queued or running card. The agent gets the text with its next turn.
+- **The agent of your card**: when your key does not have all projects, the agent of a card that you file, answer or steer works only in the project of this card. It cannot read other projects or file cards there. The same holds for each card that follows it.
 - **Cancel**: answers `conflict` when the card has unsaved files. Only the user can delete them.
 - **Approve**: merges a card although the work check found blockers.
 

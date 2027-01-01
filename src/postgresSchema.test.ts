@@ -416,9 +416,12 @@ describe("PostgreSQL migration surface", () => {
 		expect(db.executed).toContain(
 			"ALTER TABLE tasks ADD COLUMN hold_kind text",
 		);
-		// The OTTR-1681 step really ran its ALTER.
+		// The OTTR-1681 step really ran both ALTERs.
 		expect(db.executed).toContain(
 			"ALTER TABLE turns ADD COLUMN agent_ask text",
+		);
+		expect(db.executed).toContain(
+			"ALTER TABLE tasks ADD COLUMN key_limited bigint NOT NULL DEFAULT 0",
 		);
 		// Every step version carries its record; the count derives from the real
 		// step list, so a new store step never desyncs the pin. Numeric sort: the

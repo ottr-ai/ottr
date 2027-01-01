@@ -7,6 +7,7 @@ import {
 	KEY_NAME_RE,
 	KeyDirectory,
 	KeyLimiters,
+	keyLimited,
 	newApiKey,
 } from "./apiKeys.ts";
 import { type ApiKeyRow, GlobalStore } from "./globalStore.ts";
@@ -131,6 +132,44 @@ describe("limited API key directory", () => {
 			expect(limits.failure("ip", 1_000).ok).toBe(true);
 		expect(limits.failure("ip", 1_000).ok).toBe(false);
 		expect(limits.failure("ip2", 1_000).ok).toBe(true);
+	});
+
+	test("the mark of a card holds for each card that follows it, also in another project", async () => {
+		const cards: Record<
+			string,
+			{ keyLimited?: boolean; followUpOf?: string; followUpOfProject?: string }
+		> = {
+			"a/marked": { keyLimited: true },
+			"a/child": { followUpOf: "marked" },
+			"b/grandchild": { followUpOf: "child", followUpOfProject: "a" },
+			"b/marked": {},
+			"b/namesake": { followUpOf: "marked" },
+			"a/loop": { followUpOf: "pool" },
+			"a/pool": { followUpOf: "loop" },
+			"a/orphan": { followUpOf: "gone" },
+			"a/left": { followUpOf: "x", followUpOfProject: "removed" },
+		};
+		const projects = new Map(
+			["a", "b"].map((p) => [
+				p,
+				{
+					store: {
+						getTask: async (id: string) => {
+							const card = cards[`${p}/${id}`];
+							return card === undefined
+								? null
+								: { followUpOf: null, followUpOfProject: null, ...card };
+						},
+					},
+				},
+			]),
+		);
+		const marked: string[] = [];
+		for (const at of Object.keys(cards)) {
+			const [project = "", id = ""] = at.split("/");
+			if (await keyLimited(projects, project, id)) marked.push(at);
+		}
+		expect(marked).toEqual(["a/marked", "a/child", "b/grandchild"]);
 	});
 
 	test("an accepted name always stays one quoted line", () => {

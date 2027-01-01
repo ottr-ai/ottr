@@ -408,6 +408,31 @@ describe("the v1 route table", () => {
 	});
 });
 
+describe("the mark of a card that a limited key wrote to", () => {
+	const CARDS = "POST /projects/:project/cards";
+	const TEXTS = [
+		CARDS,
+		`${CARDS}/:id/reply`,
+		`${CARDS}/:id/steer`,
+		`${CARDS}/:id/approve`,
+	];
+	for (const scope of ["alpha one", "*"])
+		for (const route of TEXTS)
+			test(`${route} with a key for ${scope}`, async () => {
+				const { card, body } = CASES[route]!;
+				const t = await (card?.(alpha) ?? alpha.createTask("work"));
+				const res = await v1(
+					await makeKey("operate", [scope]),
+					"POST",
+					route.slice(CARDS.length).replace(/^/, ALPHA).replace(":id", t.id),
+					body,
+				);
+				expect(res.ok).toBe(true);
+				const { id = t.id } = (await res.json()) as { id?: string };
+				expect((await alpha.getTask(id))?.keyLimited).toBe(scope !== "*");
+			});
+});
+
 describe("what a key for one project sees", () => {
 	test("no answer carries a foreign id, title, project or a setting", async () => {
 		const foreign = await beta.createTask(FOREIGN_TITLE);

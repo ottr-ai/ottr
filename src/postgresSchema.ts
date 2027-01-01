@@ -491,12 +491,16 @@ export const projectMigrations: readonly PostgresMigration[] = [
 	async (db) => {
 		await db.exec("ALTER TABLE tasks ADD COLUMN merge_batch text");
 	},
-	// OTTR-1681 (docs/specs/api-keys.md "Replies"): the park reason of a turn that ended
-	// on the agent's own question. Same additive convergence as the SQLite
-	// ProjectStore.addColumn path; outside projectStepOne for the duplicate_column
-	// reason above. Null reads as "not the agent's question", the state of every older row.
+	// OTTR-1681 (docs/specs/api-keys.md "Replies" and "Turns"): the park reason of a turn
+	// that ended on the agent's own question, and the mark of a card that a limited key
+	// wrote to. Same additive convergence as the SQLite ProjectStore.addColumn path;
+	// outside projectStepOne for the duplicate_column reason above. Null and 0 read as
+	// "neither", the state of every older row.
 	async (db) => {
 		await db.exec("ALTER TABLE turns ADD COLUMN agent_ask text");
+		await db.exec(
+			"ALTER TABLE tasks ADD COLUMN key_limited bigint NOT NULL DEFAULT 0",
+		);
 	},
 ];
 

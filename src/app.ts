@@ -55,6 +55,7 @@ import {
 	KEY_NAME_RE,
 	KeyDirectory,
 	KeyLimiters,
+	keyLimited,
 	newApiKey,
 } from "./apiKeys.ts";
 import { createApiV1, type V1Action } from "./apiV1.ts";
@@ -6423,7 +6424,10 @@ export async function createApp(deps: AppDeps) {
 	 * window revokes its token (runner settle) — a re-check would fail open and file the
 	 * card without the grant's parent binding (OTTR-1009). No entry means the request
 	 * never met the agent-host wall (a session, or an API key). */
-	const admittedVmGrants = new WeakMap<Request, VmGrant>();
+	const admittedGrants = new WeakMap<
+		Request,
+		Pick<VmGrant, "project" | "taskId">
+	>();
 
 	/** True when the request arrived under the turns' own host (see agent). */
 	function viaAgentHost(req: Request): boolean {
@@ -6442,8 +6446,11 @@ export async function createApp(deps: AppDeps) {
 	 * VM token files cards in its own project only, as follow-ups of its own task
 	 * (OTTR-1009, validateTaskCreate), checks resume targets from its own project only,
 	 * reaches the gate-slot and project-tree POSTs, and
-	 * files no trending verdicts or sandbox runs. Hosted mode passes the boot token
-	 * itself: there the token, not the Host, routes a turn here (see hostedRefusal).
+	 * files no trending verdicts or sandbox runs. The run of a card that a limited API key
+	 * wrote to holds its own run token in the place of the boot token: the same rules, and
+	 * all tools of its own project (docs/specs/api-keys.md "Turns"). Hosted mode passes the
+	 * boot token itself: there the token, not the Host, routes a turn here (see
+	 * hostedRefusal).
 	 */
 	function agentRefusal(
 		req: Request,
@@ -6457,7 +6464,9 @@ export async function createApp(deps: AppDeps) {
 		// no trending verdicts and no sandbox runs with it.
 		if (vm !== null && vm.memoryOnly === true)
 			return json({ error: "unauthorized" }, 401);
-		if (!boot && vm === null) return json({ error: "unauthorized" }, 401);
+		const own = boot ? null : (deps.runTokens?.check(token) ?? null);
+		if (!boot && vm === null && own === null)
+			return json({ error: "unauthorized" }, 401);
 		const path = new URL(req.url).pathname;
 		const m =
 			/^\/api\/projects\/([^/]+)\/(tasks|trending\/verdicts|sandbox|sync-gate|resume-target)$/.exec(
@@ -6475,8 +6484,8 @@ export async function createApp(deps: AppDeps) {
 						path,
 					)
 				: null;
-		// read_project_tree (docs/specs/project-tree-snapshot.md): any turn may read
-		// any project's committed tree, so the route's own grant check is the wall.
+		// read_project_tree (docs/specs/project-tree-snapshot.md): the route's own grant
+		// check is the wall.
 		const tree =
 			req.method === "POST"
 				? /^\/api\/projects\/[^/]+\/tree$/.exec(path)
@@ -6484,7 +6493,8 @@ export async function createApp(deps: AppDeps) {
 		const grantRoute = gateSlot !== null || tree !== null;
 		if (req.method !== "POST" || (m === null && !grantRoute))
 			return json({ error: "this host only files cards" }, 403);
-		if (vm !== null) {
+		const grant = vm ?? own;
+		if (grant !== null) {
 			// A VM turn runs heavy gates too, so the gate-slot POSTs ride its own
 			// token: the vm grant binds project and task exactly like a run token,
 			// and the route's identity resolution reads it (gateSlotGrantOf).
@@ -6495,18 +6505,20 @@ export async function createApp(deps: AppDeps) {
 							403,
 						)
 					: m !== null
-						? vmCardRefusal(m, vm.project)
+						? ownProjectRefusal(m, grant.project, vm !== null)
 						: null;
 			if (refused !== null) return refused;
-			admittedVmGrants.set(req, vm);
+			admittedGrants.set(req, grant);
 		}
 		return null;
 	}
-	/** A live VM token files cards, and checks report_outcome's resume target (OTTR-1474),
-	 * in its own project only; null lets the request pass. */
-	function vmCardRefusal(
+	/** A token of one card opens the routes of its own project only, and a live VM token
+	 * only two of them: it files cards and checks report_outcome's resume target
+	 * (OTTR-1474). Null lets the request pass. */
+	function ownProjectRefusal(
 		m: RegExpExecArray,
-		vmProject: string,
+		own: string,
+		vm: boolean,
 	): Response | null {
 		let project: string | null = null;
 		try {
@@ -6514,7 +6526,7 @@ export async function createApp(deps: AppDeps) {
 		} catch {
 			// a malformed escape names no project
 		}
-		if ((m[2] !== "tasks" && m[2] !== "resume-target") || project !== vmProject)
+		if ((vm && m[2] !== "tasks" && m[2] !== "resume-target") || project !== own)
 			return json(
 				{ error: "this token files cards only in its own project" },
 				403,
@@ -6543,6 +6555,7 @@ export async function createApp(deps: AppDeps) {
 		const token = req.headers.get("x-board-token");
 		if (token === null) return false;
 		if (isBoardToken(token, deps.board?.token)) return true;
+		if ((deps.runTokens?.check(token) ?? null) !== null) return true;
 		const vm = deps.vmTokens?.check(token) ?? null;
 		return vm !== null && vm.memoryOnly !== true;
 	}
@@ -6590,6 +6603,11 @@ export async function createApp(deps: AppDeps) {
 			if (!open && !(await authorized(req)))
 				return json({ error: "unauthorized" }, 401);
 		}
+		// Loopback needs no login, but a run that holds only its own token keeps its limits.
+		if (
+			(deps.runTokens?.check(req.headers.get("x-board-token")) ?? null) !== null
+		)
+			return agentRefusal(req);
 		return null;
 	}
 
@@ -13053,6 +13071,8 @@ export async function createApp(deps: AppDeps) {
 			),
 		);
 	}
+	/** The create requests that hold a text of a limited key: their card is born marked. */
+	const keyLimitedRequests = new WeakSet<Request>();
 	const keyHandlers: Record<V1Action, (req: never) => Promise<Response>> = {
 		file: handlePOSTProjectsTasksByProject,
 		steer: handlePOSTProjectsTasksSteerByProjectAndId,
@@ -13101,17 +13121,26 @@ export async function createApp(deps: AppDeps) {
 		}),
 		gateSlot: () => deps.gstore.gateSlotFullState(),
 		quota: () => (deps.quotaSnapshot ? deps.quotaSnapshot() : quota),
-		act: (action, e, id, body) =>
+		act: (action, e, id, body, limited = false) =>
 			keyAction(
 				e,
 				id,
 				body,
-				keyHandlers[action],
+				async (req) => {
+					// The mark comes before the text, so no run starts on the text without it.
+					if (limited && id !== undefined)
+						await e.store.updateTask(id, { keyLimited: true });
+					else if (limited) keyLimitedRequests.add(req);
+					return await keyHandlers[action](req);
+				},
 				action === "cancel" ? "cancel" : undefined,
 			),
-		reply: (e, task, text) =>
+		reply: (e, task, text, limited) =>
 			keyAction(e, task.id, {}, async () => {
-				await updateSnapshot(e, task, replyPatch(task, text));
+				await updateSnapshot(e, task, {
+					...replyPatch(task, text),
+					...(limited && { keyLimited: true }),
+				});
 				await e.store.deleteAskDraft(task.id);
 				await deps.schedule();
 				return json({ ok: true });
@@ -17133,8 +17162,9 @@ export async function createApp(deps: AppDeps) {
 	// The read_project_tree tool's board leg (docs/specs/project-tree-snapshot.md):
 	// agentRefusal admits the boot token or a live VM token, and the handler binds the
 	// call to the run's own credential (a run token, else the VM grant). Any run may
-	// read any registered project: the route answers committed files only, from the
-	// sealed archive, and writes nothing.
+	// read any registered project, except the run of a card that a limited API key wrote
+	// to: it reads its own (docs/specs/api-keys.md "Turns"). The route answers committed
+	// files only, from the sealed archive, and writes nothing.
 	async function handlePOSTProjectsTreeByProject(
 		req: BunRequest<"/api/projects/:project/tree">,
 	): Promise<Response> {
@@ -17155,6 +17185,17 @@ export async function createApp(deps: AppDeps) {
 				403,
 			);
 		const name = req.params.project;
+		if (
+			name !== grant.project &&
+			(await keyLimited(deps.projects, grant.project, grant.taskId))
+		)
+			return json(
+				{
+					error:
+						"a limited API key wrote to this card, so it reads only its own project",
+				},
+				403,
+			);
 		const target = deps.projects.get(name);
 		if (!target) return json({ error: `unknown project ${name}` }, 404);
 		if (target.gitless)
@@ -17996,11 +18037,11 @@ export async function createApp(deps: AppDeps) {
 		const e = deps.projects.get(req.params.project);
 		if (!e) return json({ error: "unknown project" }, 404);
 		if (e.gitless) return json({ error: "init a git repository first" }, 409);
-		// The grant the wall admitted (see admittedVmGrants), never a fresh token check:
+		// The grant the wall admitted (see admittedGrants), never a fresh token check:
 		// the turn can end — and revoke its token — while the body streams, and the
 		// binding to the grant's task must survive that (OTTR-1009).
-		const vmGrant = admittedVmGrants.get(req) ?? null;
-		const prep = await validateTaskCreate(e, r.body, vmGrant?.taskId ?? null);
+		const grant = admittedGrants.get(req) ?? null;
+		const prep = await validateTaskCreate(e, r.body, grant?.taskId ?? null);
 		if (prep instanceof Response) return prep;
 		const made = await e.store.transaction(async () => {
 			const result = decodeImages(
@@ -18011,6 +18052,8 @@ export async function createApp(deps: AppDeps) {
 
 			const t = await e.store.createTask(prep.prompt, prep.model);
 			if (byAgent) await e.store.updateTask(t.id, { promptAuthor: "board" });
+			if (keyLimitedRequests.has(req))
+				await e.store.updateTask(t.id, { keyLimited: true });
 			// The card is born with its dependencies: a second write after this
 			// transaction would leave a window where the row exists with an empty list,
 			// and a concurrent edit could close the cycle the birth list closes

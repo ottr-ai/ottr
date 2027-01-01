@@ -776,6 +776,42 @@ describe("gate slot", () => {
 });
 
 describe("turn loop", () => {
+	test("the run of a card that a limited API key wrote to holds no shared board token, nor do the cards that follow it", async () => {
+		const boards = new Map<
+			string,
+			NonNullable<Parameters<TurnOps["startRun"]>[0]["board"]>
+		>();
+		const { store, loop } = await setup({
+			runTokens: new RunTokens(),
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				await o.onSession?.("sess-1");
+				if (o.board) boards.set(o.board.taskId, o.board);
+				return {
+					pid: 4242,
+					done: Promise.resolve(
+						runResult({
+							outcome: { status: "answered", summary: "did it" },
+						}),
+					),
+					kill: async () => {},
+				};
+			},
+		});
+		const plain = await store.createTask("no key");
+		const marked = await store.createTask("from a key");
+		await store.updateTask(marked.id, { keyLimited: true });
+		const child = await store.createTask("follows it");
+		await store.updateTask(child.id, { followUpOf: marked.id });
+		for (const t of [plain, marked, child])
+			await loop.runTurn(store.name, t.id);
+		expect(boards.get(plain.id)?.token).toBe("boot-token");
+		for (const { id } of [marked, child]) {
+			const board = boards.get(id);
+			expect(board?.runToken).toMatch(/^[0-9a-f]{64}$/);
+			expect(board?.token).toBe(board?.runToken ?? "");
+		}
+	});
+
 	test("a finished run records ranOn on the turn; a run without one leaves it null", async () => {
 		const { store, loop } = await setup({
 			startRun: async (o: {

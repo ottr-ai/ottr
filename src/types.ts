@@ -952,6 +952,10 @@ export interface Task {
 	 * Cleared by a confirmed result or the user's applies answer. Store column
 	 * waits_validation; caller-settable so update patches can set and clear it. */
 	waitsValidation: boolean;
+	/** True once a limited API key wrote a text to this card. Its runs, and the runs of the
+	 *  cards that follow it, reach only their own project (docs/specs/api-keys.md "Turns").
+	 *  Nothing clears it, because the session keeps the text. Store column key_limited. */
+	keyLimited?: boolean;
 	/** OTTR-1367: the card's production check (docs/specs/production-check.md); null = none.
 	 * Store column production_check (JSON). Caller-settable until the watch starts. */
 	productionCheck: ProductionCheck | null;

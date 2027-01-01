@@ -6,6 +6,7 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { acceptanceReachError, projectRootsFor } from "./acceptanceReach.ts";
+import { keyLimited } from "./apiKeys.ts";
 import type { ensureProjectPackages } from "./apt.ts";
 import { leadFingerprint, leadTitleKey } from "./auditLeads.ts";
 import { ensureCheckGuardOverlay } from "./checkGuard.ts";
@@ -9496,6 +9497,12 @@ export function createTurnLoop(
 				? null
 				: ops.runTokens.issue({ project: name, taskId: id });
 		if (runToken !== null) mx.runToken = runToken;
+		// A card that a limited API key wrote to: its run holds its own token in the place of
+		// the shared one, so each request names the card and its project is the limit
+		// (docs/specs/api-keys.md "Turns").
+		const boardToken = (await keyLimited(projects, name, id))
+			? (runToken ?? "")
+			: ops.board.token;
 		// Release-card delta reviews (docs/specs/release-delta-review.md): a delta turn
 		// grants the guest the reviewed head, fresh from the row — the host worktree's
 		// checkout cannot reach a microVM guest, which clones the card branch (stuck at
@@ -9536,6 +9543,7 @@ export function createTurnLoop(
 				? null
 				: {
 						...ops.board,
+						token: boardToken,
 						project: name,
 						taskId: id,
 						...(runToken !== null && { runToken }),
