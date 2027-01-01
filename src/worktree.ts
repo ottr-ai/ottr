@@ -611,9 +611,12 @@ export async function git(
 	// A status with --no-optional-locks (every sealedGit run) writes no index refresh. A
 	// symbolic-ref with one name and no -d/--delete only reads: restoring after it would
 	// hand a fresh worktree's admin entry to the turn before its checkout (OTTR-1559).
+	// `tag --list` only reads: the release chip runs it for each project every 5 s, and a
+	// restore looks at every file below `.git`.
 	const readOnly =
 		READ_ONLY_GIT[sub] === true ||
 		(sub === "status" && args.includes("--no-optional-locks")) ||
+		(sub === "tag" && args[at + 1] === "--list") ||
 		(sub === "symbolic-ref" &&
 			!args.includes("-d") &&
 			!args.includes("--delete") &&

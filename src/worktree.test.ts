@@ -11198,6 +11198,31 @@ describe("layout owner after the board's root git (OTTR-1485)", () => {
 		},
 		60_000,
 	);
+
+	rootTest(
+		"a tag list runs no owner restore, and a new tag does",
+		async () => {
+			const f = await fixture("lo-tags");
+			try {
+				const sha = await must(f.main, "rev-parse", "main");
+				await must(f.main, "update-ref", "refs/heads/ott/lo-5-card", sha);
+				const drift = layoutOwnerDrift(f.main, f.ids);
+				expect(drift.length).toBeGreaterThan(0);
+				const list = await git(
+					["tag", "--list", "v*", "--merged", "main"],
+					f.main,
+				);
+				expect(list.code).toBe(0);
+				expect(layoutOwnerDrift(f.main, f.ids)).toEqual(drift);
+				expect((await git(["tag", "v1.0.0", sha], f.main)).code).toBe(0);
+				expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+			} finally {
+				setLayoutOwnerProjects(() => []);
+				rmSync(f.ws, { recursive: true, force: true, maxRetries: 5 });
+			}
+		},
+		60_000,
+	);
 });
 
 // OTTR-1571: the board's root git ref writes refuse a turn-planted reflog

@@ -4989,6 +4989,30 @@ describe("retroPass", () => {
 		expect(kids[0]!.prompt).toContain("lesson-0: batch the store reads");
 		await store.close();
 	});
+
+	test("all due cards of one tick share one read of the retro details", async () => {
+		const store = await ProjectStore.open(join(root, "retro-details-tick"));
+		const cards = [await doneCard(store), await doneCard(store)];
+		const settled = await store.createTask("Retro of x", null, "retro");
+		await store.updateTask(settled.id, {
+			stage: "done",
+			details: "## Report\n\n## Lessons queued\n- shared lesson",
+		});
+		let reads = 0;
+		const retroDetails = store.retroDetails.bind(store);
+		store.retroDetails = async () => {
+			reads++;
+			return await retroDetails();
+		};
+		await retroTick(store, fakeOps(), cards[1]!.doneAt);
+		expect(reads).toBe(1);
+		const kids = (
+			await Promise.all(cards.map(({ t }) => kidsOf(store, t)))
+		).flat();
+		expect(kids).toHaveLength(1);
+		expect(kids[0]!.prompt).toContain("shared lesson");
+		await store.close();
+	});
 });
 
 // ---- Dependabot pass --------------------------------------------------------

@@ -510,7 +510,11 @@ interface TaskRow {
 type TaskListRow = Omit<
 	TaskRow,
 	"diff_text" | "details" | "report" | "diff_files"
-> & { insertion_ordinal: number | bigint };
+> & {
+	insertion_ordinal: number | bigint;
+	session_title: string | null;
+	title_source: string | null;
+};
 
 /** One fork_branch row. */
 interface ForkBranchRow {
@@ -760,6 +764,23 @@ interface TurnRow {
 	log_offset: number | null;
 }
 
+/** Stores the value of a lazy column of toListedTask as a plain property, at its first read. */
+function parsed<K extends "gate" | "workCheckLog" | "syncGateLog">(
+	row: ListedTask,
+	key: K,
+	value: ListedTask[K],
+): ListedTask[K] {
+	Object.defineProperty(row, key, {
+		value,
+		writable: true,
+		enumerable: true,
+		configurable: true,
+	});
+	return value;
+}
+
+/** One list row. The gate and the two logs are parsed at their first read: the board lists
+ * every card several times in each second, and only the code for one card reads them. */
 function toListedTask(
 	project: string,
 	r: Omit<TaskRow, "diff_text" | "details" | "report" | "diff_files">,
@@ -806,7 +827,9 @@ function toListedTask(
 		deltaReviewHead: r.delta_review_head,
 		deltaRetries: r.delta_retries,
 		asked: parseAsked(r.asked),
-		gate: parseGate(r.gate),
+		get gate(): PromptGateState | null {
+			return parsed(this, "gate", parseGate(r.gate));
+		},
 		promptAuthor: r.prompt_author === "board" ? "board" : "user",
 		model: r.model,
 		keptFiles: parseStringList(r.kept_files),
@@ -837,8 +860,12 @@ function toListedTask(
 		forkMergeHead: r.fork_merge_head,
 		holdHead: r.hold_head,
 		uncommittedFiles: parseStringList(r.uncommitted_files),
-		workCheckLog: parseWorkCheckLog(r.work_check_log),
-		syncGateLog: parseSyncGateLog(r.sync_gate_log),
+		get workCheckLog(): WorkCheckRun[] {
+			return parsed(this, "workCheckLog", parseWorkCheckLog(r.work_check_log));
+		},
+		get syncGateLog(): SyncGateRun[] {
+			return parsed(this, "syncGateLog", parseSyncGateLog(r.sync_gate_log));
+		},
 		workCheckSendbacks: r.work_check_sendbacks,
 		workCheckHead: r.work_check_head,
 		workCheckReport: r.work_check_report,
@@ -1116,6 +1143,7 @@ function parseDupStamp(raw: unknown): DupGateStamp | null {
 }
 
 function parseStringList(raw: string): string[] {
+	if (raw === "[]") return []; // almost every list of almost every card
 	try {
 		const value: unknown = JSON.parse(raw);
 		if (!Array.isArray(value)) return [];
@@ -1480,6 +1508,9 @@ const TASK_LIST_COLUMNS = [
 	// on list rows and can send it back with guarded edits.
 	"revision",
 	"insertion_ordinal",
+	// The board build takes the titles from the cached rows (boardTitleFacts).
+	"session_title",
+	"title_source",
 	...Object.values(TASK_COLUMNS).filter((c) => !(c in LIST_WIDE_COLUMNS)),
 ].join(", ");
 
@@ -6506,16 +6537,7 @@ export class ProjectStore {
 		return this.queue.run(async () => {
 			const titles = new Map<string, string | null>();
 			const titleSources = new Map<string, string | null>();
-			for (const r of await this.db
-				.query<
-					{
-						id: string;
-						session_title: string | null;
-						title_source: string | null;
-					},
-					[]
-				>("SELECT id, session_title, title_source FROM tasks")
-				.all()) {
+			for (const r of await this.currentTaskListRows()) {
 				titles.set(r.id, r.session_title);
 				titleSources.set(r.id, r.title_source);
 				// Total over the task rows: a turn-less task reads as all-null, not missing.
@@ -6605,8 +6627,8 @@ export class ProjectStore {
 		});
 	}
 
-	/** The retro-lesson details of the project's retro cards, one query per retroFacts
-	 * run; list rows carry no details (OTTR-866), so the retro lessons section used to
+	/** The retro-lesson details of the project's retro cards, one query per supervisor
+	 * tick; list rows carry no details (OTTR-866), so the retro lessons section used to
 	 * read one getTask per retro card. */
 	async retroDetails(): Promise<Map<string, string | null>> {
 		return this.queue.run(async () => {

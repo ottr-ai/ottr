@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -338,6 +338,55 @@ describe("ProjectStore.listTasks cache (OTTR-1438)", () => {
 		};
 		await expect(store.listTasks()).rejects.toThrow("planned failure");
 		expect((await store.listTasks())[0]!.title).toBe("after the failure");
+		await store.close();
+	});
+
+	test("a list row parses its gate and its logs at the first read, as its own copy", async () => {
+		const store = await ProjectStore.init(join(root, "lazy-columns"));
+		const columns: TaskPatch = {
+			gate: { hash: "h", seen: "s", fails: 1, sig: null, parked: true },
+			workCheckLog: [
+				{
+					at: 1,
+					model: null,
+					outcome: "blockers",
+					blockers: [{ finding: "lazy finding", quote: "q" }],
+					notes: [],
+					durationMs: 2,
+				},
+			],
+			syncGateLog: [
+				{
+					at: 3,
+					code: 0,
+					output: "lazy output",
+					truncated: false,
+					files: [],
+					durationMs: 4,
+				},
+			],
+		};
+		const task = await store.createTask("lazy columns prompt");
+		await store.updateTask(task.id, columns);
+		const parse = spyOn(JSON, "parse");
+		const parsedText = (text: string) =>
+			parse.mock.calls.filter(([raw]) => raw.includes(text)).length;
+		try {
+			const row = (await store.listTasks())[0]!;
+			const other = (await store.listTasks())[0]!;
+			expect([parsedText("lazy finding"), parsedText("lazy output")]).toEqual([
+				0, 0,
+			]);
+			// One parse for each row, and a caller that changes its copy changes no other.
+			row.workCheckLog.length = 0;
+			expect(row.workCheckLog).toEqual([]);
+			expect(parsedText("lazy finding")).toBe(1);
+			// A copy of a row holds the columns, before and after their first read.
+			expect({ ...other }).toMatchObject(columns);
+			expect({ ...other }).toMatchObject(columns);
+		} finally {
+			parse.mockRestore();
+		}
 		await store.close();
 	});
 

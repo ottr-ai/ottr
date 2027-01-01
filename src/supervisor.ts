@@ -2815,6 +2815,7 @@ export function createSupervisor(
 		settings: ProjectSettings,
 		tasks: readonly ListedTask[],
 		key: string,
+		retroDetails: () => ReturnType<SupervisorEntry["store"]["retroDetails"]>,
 	): Promise<RetroFacts | null> {
 		const memo = retroSkips.get(key);
 		if (memo !== undefined && memo.size > 0) return null;
@@ -2839,9 +2840,9 @@ export function createSupervisor(
 			/* no log: facts show CI unknown */
 		}
 		// List rows carry no details (OTTR-866); only the retro lessons section reads
-		// them, so the retro rows' details come from one query per run (still read fresh
-		// per retroFacts call, not memoized) and other rows carry null.
-		const retroDetails = await e.store.retroDetails();
+		// them, so the retro rows' details come from one query per tick (projectPasses)
+		// and other rows carry null.
+		const details = await retroDetails();
 		const facts = collectRetroFacts({
 			turns: await e.store.listTurns(t.id),
 			log,
@@ -2849,7 +2850,7 @@ export function createSupervisor(
 			subagentTexts,
 			tasks: tasks.map((x) => ({
 				...x,
-				details: x.kind === "retro" ? (retroDetails.get(x.id) ?? null) : null,
+				details: x.kind === "retro" ? (details.get(x.id) ?? null) : null,
 			})),
 		});
 		if (settings.retroFilter && !frictionFilter(facts)) {
@@ -2865,12 +2866,13 @@ export function createSupervisor(
 		t: ListedTask,
 		settings: ProjectSettings,
 		tasks: readonly ListedTask[],
+		retroDetails: () => ReturnType<SupervisorEntry["store"]["retroDetails"]>,
 	): Promise<void> {
 		if (!(await retroDue(e, t, settings))) return;
 		if (retroBlocked(t, tasks)) return;
 
 		const key = `${e.name}/${t.id}`;
-		const facts = await retroFacts(e, t, settings, tasks, key);
+		const facts = await retroFacts(e, t, settings, tasks, key, retroDetails);
 		if (facts === null) return;
 		// Fresh read: `tasks` is the tick's start snapshot, so two eligible Done cards in one
 		// tick would both pass the guard above and file two retros. One live retro per project
@@ -5254,6 +5256,10 @@ export function createSupervisor(
 			settings: await e.store.getSettings(),
 			tasks: await e.store.listTasks(),
 		}));
+		// One read for the whole tick, as old as `tasks`. After a start, hundreds of Done
+		// cards ask for it, and each read walks the wide rows of all retro cards.
+		let details: ReturnType<typeof e.store.retroDetails> | undefined;
+		const retroDetails = () => (details ??= e.store.retroDetails());
 		for (const t of tasks) {
 			await cleanupPass(e, t);
 			await reclassifyPass(e, t);
@@ -5261,7 +5267,7 @@ export function createSupervisor(
 			await hygienePass(e, t);
 			await staleTurnPass(e, t);
 			await ciPass(e, t);
-			await retroPass(e, t, settings, tasks);
+			await retroPass(e, t, settings, tasks, retroDetails);
 			await productionCheckPass(e, t);
 		}
 		await mainCheckoutPass(e);

@@ -46,9 +46,13 @@ Measured again on 2026-12-30 (OTTR-1694), with 8 to 10 running cards:
 4. The queries have no ORDER BY. The store sorts in memory: `created_at`, then
    `insertion_ordinal`, both descending, as before.
 5. `toListedTask` still runs per call, so every caller keeps today's fresh row objects: no shared
-   mutable rows, no changed array identity.
+   mutable rows, no changed array identity. It parses `gate`, `work_check_log` and `sync_gate_log`
+   at the first read of the property, because only the code for one card reads them. Measured on
+   2027-01-01 with 6,400 cards: the parsing for all rows took a quarter of the main thread.
 6. `ProjectStore.listTasksUncached()` is the same query and mapping without the cache. It is the
    property-test oracle and the benchmark baseline; product code does not call it.
+7. The board build takes `session_title` and `title_source` from the same cached rows
+   (`boardTitleFacts`), so it runs no query of its own for them.
 
 The temp tables and triggers belong to the connection. They are not part of the schema, so there
 is no migration, and a backup does not hold them.
