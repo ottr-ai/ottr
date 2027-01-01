@@ -6181,8 +6181,9 @@ export async function patchesOnTarget(
 	return r.code === 0 && !/^\+/m.test(r.stdout);
 }
 
-/** The merge base of a companion's head and `target` (docs/specs/merge-batch.md). Null when
- * the head holds a merge commit, when it has nothing the target lacks, or when git fails. */
+/** The parent of the first commit of a companion's `head` that `target` lacks
+ * (docs/specs/merge-batch.md). Null when the head holds a merge commit, when it has nothing
+ * the target lacks, or when git fails. */
 export async function mergeCompanionBase(
 	mainPath: string,
 	head: string,
@@ -6194,59 +6195,30 @@ export async function mergeCompanionBase(
 	);
 	if (merges.code !== 0 || merges.stdout.trim() !== "0") return null;
 	const cherry = await git(["cherry", target, head], mainPath);
-	if (cherry.code !== 0 || !/^\+/m.test(cherry.stdout)) return null;
-	const base = await git(["merge-base", target, head], mainPath);
+	// Oldest first.
+	const first = /^\+ (\S+)/m.exec(cherry.stdout)?.[1];
+	if (cherry.code !== 0 || first === undefined) return null;
+	const base = await git(["rev-parse", "--verify", `${first}^`], mainPath);
 	return base.code === 0 ? base.stdout.trim() : null;
 }
 
-/** True when `leadHead` holds a commit of the card that `target` lacks: the commit itself,
- * the same patch, or the same author and author time (a cherry-pick with a resolved
- * conflict has another patch). Throws when git fails, so the caller stops the push. */
+/** True when `leadHead` holds a commit of the card that `target` lacks: the commit itself or
+ * the same patch. Throws when git fails, so the caller stops the merge. */
 export async function batchCarried(
 	mainPath: string,
 	card: { base: string; head: string },
 	leadHead: string,
 	target: string,
 ): Promise<boolean> {
-	const lines = async (...args: string[]): Promise<string[]> => {
-		const r = await git(args, mainPath);
-		if (r.code !== 0)
-			throw new Error(r.stderr.trim() || `git ${args[0]} failed`);
-		return r.stdout.split("\n").filter((l) => l !== "");
-	};
 	// `git cherry` marks a commit "+" when the upstream lacks its patch, and omits a commit
 	// that the upstream contains.
-	const lacking = async (upstream: string): Promise<Set<string>> =>
-		new Set(
-			(await lines("cherry", upstream, card.head, card.base))
-				.filter((l) => l.startsWith("+ "))
-				.map((l) => l.slice(2)),
-		);
-	const open = await lacking(target);
+	const lacking = async (upstream: string): Promise<string[]> => {
+		const r = await git(["cherry", upstream, card.head, card.base], mainPath);
+		if (r.code !== 0) throw new Error(r.stderr.trim() || "git cherry failed");
+		return r.stdout.split("\n").filter((l) => l.startsWith("+ "));
+	};
 	const leadLacks = await lacking(leadHead);
-	if ([...open].some((sha) => !leadLacks.has(sha))) return true;
-	if (open.size === 0) return false;
-	const origin = "%an%x09%ae%x09%at";
-	const leadOrigins = new Set(
-		await lines(
-			"log",
-			"--cherry-pick",
-			"--right-only",
-			"--no-merges",
-			`--format=${origin}`,
-			`${target}...${leadHead}`,
-		),
-	);
-	const own = await lines(
-		"log",
-		"--no-merges",
-		`--format=%H%x09${origin}`,
-		`${card.base}..${card.head}`,
-	);
-	return own.some((l) => {
-		const tab = l.indexOf("\t");
-		return open.has(l.slice(0, tab)) && leadOrigins.has(l.slice(tab + 1));
-	});
+	return (await lacking(target)).some((l) => !leadLacks.includes(l));
 }
 
 /** OTTR-760: true when two commits hold identical trees — a cherry-picked PR head landed

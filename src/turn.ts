@@ -1373,7 +1373,7 @@ export interface TurnOps {
 	targetContains: typeof targetContains;
 	/** True when the target holds every commit of a head as the same patch. */
 	patchesOnTarget: typeof patchesOnTarget;
-	/** A companion's merge base with the target; null when its branch cannot join the merge. */
+	/** The parent of a companion's first commit to carry; null when its branch cannot join the merge. */
 	mergeCompanionBase: typeof mergeCompanionBase;
 	/** True when the lead's branch holds work of a companion that the target lacks. */
 	batchCarried: typeof batchCarried;
@@ -1909,6 +1909,25 @@ const CLONE_FILES_MAX_BYTES = 4_000_000;
  * resolves after the sweep took the card) or of a lost check deletes only its own
  * entry, so it never opens a newer turn's closed window. */
 export const steerClosed = new Map<string, TurnRunShared>();
+/** The cards that ride in a running merge turn: card key ("project/id") to the id of its lead
+ * (docs/specs/merge-batch.md). Such a card refuses a person's edit and a cancel, so its work
+ * cannot change under the merge. */
+export const carriedBy = new Map<string, string>();
+/** The refusal of a change to a card that rides in a running merge; null when none does. */
+export function carriedRefusal(project: string, id: string): string | null {
+	const lead = carriedBy.get(`${project}/${id}`);
+	return lead === undefined
+		? null
+		: `${id} merges together with ${lead} now. Stop ${lead} first.`;
+}
+/** Unlocks the cards that ride with `leadId`. */
+function releaseCarried(project: string, leadId: string): void {
+	for (const [key, lead] of carriedBy)
+		if (lead === leadId && key.startsWith(`${project}/`)) carriedBy.delete(key);
+}
+/** The line for a listed card that no longer rides. Wording approved by the owner. */
+const leftMergeText = (id: string): string =>
+	`${id} left this merge (cancelled, new instruction, or new commits). Remove its commits from your branch, run the gates again, and report integrated.`;
 
 /** The park reason of a stopped turn (the board's Esc). */
 const TURN_STOPPED_REASON =
@@ -2524,9 +2543,6 @@ type TurnSettle = {
 	rootGateTestsRed: boolean;
 	/** The red job's captured output, for the requeue prompt's fail lines and tail. */
 	rootGateOutput: string | null;
-	/** Names the carried cards that left this merge (docs/specs/merge-batch.md): nothing was
-	 *  pushed, and recoverMergePush queues the merge turn again with this text. */
-	batchLeft: string | null;
 	pushOutput: string | null;
 	/** OTTR-1453: the board's own fast-forward refused the integration head (the
 	 * ffRefused fact serverFastForward sets at its merge-base reads). The requeue
@@ -3924,12 +3940,14 @@ export function createTurnLoop(
 	/** Frees the cap slot of a run whose pid died with the row still open: a late `done` finds
 	 * the entry abandoned. The abandoned run's finally never runs while `done` hangs, so its
 	 * preparing claim would hold a cap slot forever; the resumed turn re-adds its own. */
-	function abandonDeadEntry(key: string, turn: Turn): void {
+	function abandonDeadEntry(project: string, id: string, turn: Turn): void {
+		const key = `${project}/${id}`;
 		const entry = running.get(key);
 		if (entry === undefined || entry.pid !== turn.pid) return;
 		running.delete(key);
 		entry.abandoned = true;
 		preparing.delete(key);
+		releaseCarried(project, id);
 	}
 
 	/** One card's open turn row: classify it lost (worker run with no live proof, or a dead
@@ -3967,7 +3985,7 @@ export function createTurnLoop(
 			return false;
 		}
 		if (ops.pidAlive(turn.pid)) return false;
-		abandonDeadEntry(key, turn);
+		abandonDeadEntry(e.name, t.id, turn);
 		lost.push({ e, id: t.id, turnId: turn.id, pid: turn.pid });
 		return true;
 	}
@@ -6530,6 +6548,7 @@ export function createTurnLoop(
 		// open a newer turn's closed window (findings 17/18).
 		if (steerClosed.get(key) === mx) steerClosed.delete(key);
 		if (!mx.entry?.abandoned && !mx.checkTakenOver) {
+			releaseCarried(name, id);
 			preparing.delete(key);
 			creditStopped.delete(key);
 		}
@@ -8476,16 +8495,21 @@ export function createTurnLoop(
 			rejected === FORK_HOLD_REASON ||
 			rejected === MERGE_HOLD_MISMATCH_REASON;
 		const replyRejected = holdRejected ? null : rejected;
-		const sendsMergePrompt =
+		const { riding, left } =
 			kind === "merge" &&
-			!(pending && plan.resumeId) &&
 			!loc.special &&
 			!idn.releaseCard &&
 			!idn.retroCard &&
-			!idn.boardCheck;
-		const batch = sendsMergePrompt
-			? await chooseMergeBatch(e, store, live, header, log)
-			: [];
+			!idn.boardCheck
+				? await chooseMergeBatch(
+						e,
+						store,
+						live,
+						header,
+						!(pending && plan.resumeId),
+						log,
+					)
+				: { riding: [], left: "" };
 		const ownPrompt = turnPrompt(
 			task,
 			kind,
@@ -8497,7 +8521,7 @@ export function createTurnLoop(
 			siblings,
 			replyRejected,
 			store.name === SYNC_GATE_PROJECT,
-			batch,
+			riding,
 		);
 		// Hosted wording (docs/specs/hosted-mode.md section 1) rides after the prompt, so
 		// prompts.ts stays untouched: the resume text on a reply into a session, else by kind.
@@ -8531,7 +8555,9 @@ export function createTurnLoop(
 		const blockersBlock = open.length === 0 ? "" : workCheckOpenBlockers(open);
 		const prompt = [
 			ownPrompt,
-			...[gateBlock, blockersBlock, opBlock, suffix].filter((b) => b !== ""),
+			...[left, gateBlock, blockersBlock, opBlock, suffix].filter(
+				(b) => b !== "",
+			),
 		].join("\n\n");
 		const turnImages = turnRunImages(kind, live, pending, plan);
 		const imagesDir = await store.imagesDir(id);
@@ -8540,86 +8566,94 @@ export function createTurnLoop(
 		return { live, raw, pending, plan, prompt, turnImages, imagePaths };
 	}
 
-	/** The finished cards this merge turn carries (docs/specs/merge-batch.md). The first merge
-	 * prompt stores the list, before the agent starts; a later prompt never adds a card and
-	 * names only the ones that can still merge. */
+	/** The finished cards that ride in this merge turn, and the lines for the listed cards that
+	 * no longer do (docs/specs/merge-batch.md). Locks each card that rides before the git
+	 * reads. Only a turn with the full merge prompt and no stored list chooses cards. */
 	async function chooseMergeBatch(
 		e: TurnProject,
 		store: ProjectStore,
 		live: Task,
 		header: TurnHeader,
+		fullPrompt: boolean,
 		log: (line: string) => void | Promise<void>,
-	): Promise<MergeCompanion[]> {
+	): Promise<{ riding: MergeCompanion[]; left: string }> {
 		const { settings, target } = header;
-		if (settings.prMode === true) return [];
-		if (live.mergeBatch !== null) {
-			const waiting: MergeCompanion[] = [];
-			for (const c of live.mergeBatch)
-				try {
-					if (await stillWaits(e, store, c)) waiting.push(c);
-				} catch (err) {
-					await log(`! ${c.id} stays out of this merge: ${errmsg(err)}`);
-				}
-			return waiting;
-		}
-		if (settings.mergeBatch <= 1 || !plainMerge(live)) return [];
-		let candidates: ListedTask[];
+		const listed = live.mergeBatch;
+		if (
+			listed === null
+				? !fullPrompt || settings.mergeBatch <= 1 || !plainMerge(live)
+				: listed.length === 0
+		)
+			return { riding: [], left: "" };
+		let cards: ListedTask[] = [];
 		try {
 			const depProjects = await turnDepProjects();
 			const ownDeps = await depProjectOf(store);
-			candidates = mergeCompanions(await store.listTasks(), live.id, {
-				maxParallel: settings.maxParallel,
-				hasRules: ops.hasRules(e.path, e.targetRules === true),
-				only: ops.drained() ? await store.boardCheckId() : undefined,
-				mainUnpushed: e.mainUnpushed === true,
-				prMode: false,
-				crossDeps: (did) => findDep(did, depProjects, ownDeps),
-				mergeBatch: settings.mergeBatch,
+			const only = ops.drained() ? await store.boardCheckId() : undefined;
+			cards = await store.transaction(async () => {
+				const tasks = await store.listTasks();
+				const able = mergeCompanions(tasks, live.id, {
+					maxParallel: settings.maxParallel,
+					hasRules: ops.hasRules(e.path, e.targetRules === true),
+					only,
+					// The unpushed commits of a recovery turn are this merge's own.
+					mainUnpushed: listed === null && e.mainUnpushed === true,
+					prMode: settings.prMode === true,
+					crossDeps: (did) => findDep(did, depProjects, ownDeps),
+					mergeBatch: listed === null ? settings.mergeBatch : tasks.length + 1,
+				}).filter((t) => listed?.some((c) => c.id === t.id) ?? true);
+				for (const t of able) carriedBy.set(`${e.name}/${t.id}`, live.id);
+				return able;
 			});
 		} catch (err) {
-			// A dependency of another card is unreadable: this card still merges alone.
+			// A dependency of another card is unreadable: this card merges alone.
 			await log(`! this merge carries no other card: ${errmsg(err)}`);
-			return [];
 		}
-		const list: MergeCompanion[] = [];
-		for (const t of candidates) {
-			if (t.branch === null || t.worktree === null) continue;
-			try {
-				const head = await ops.targetSha(e.path, `refs/heads/${t.branch}`);
-				if (head === null) continue;
-				const base = await ops.mergeCompanionBase(e.path, head, target);
-				if (base === null) continue;
-				const unsaved = await ops.unsavedWork(t.worktree, target, {
-					ignoreCommits: true,
-				});
-				if (unsaved === null) list.push({ id: t.id, base, head });
-			} catch (err) {
+		const riding: MergeCompanion[] = [];
+		for (const t of cards) {
+			const c = await readCompanion(e, t, target).catch(async (err) => {
 				await log(`! ${t.id} stays out of this merge: ${errmsg(err)}`);
-			}
+				return null;
+			});
+			if (
+				c !== null &&
+				(listed?.some((l) => l.id === c.id && l.head === c.head) ?? true)
+			)
+				riding.push(c);
+			else carriedBy.delete(`${e.name}/${t.id}`);
 		}
-		await store.updateTask(live.id, { mergeBatch: list });
-		if (list.length > 0)
+		if (listed === null)
+			await store.updateTask(live.id, { mergeBatch: riding });
+		if (riding.length > 0)
 			await log(
-				`- this merge turn also carries ${list.map((c) => c.id).join(", ")}`,
+				`- this merge turn also carries ${riding.map((c) => c.id).join(", ")}`,
 			);
-		return list;
+		const left: string[] = [];
+		for (const c of listed ?? [])
+			if (
+				!riding.some((r) => r.id === c.id) &&
+				!(await ops.patchesOnTarget(e.path, c.head, target).catch(() => false))
+			)
+				left.push(leftMergeText(c.id));
+		return { riding, left: left.join("\n") };
 	}
 
-	/** True while a listed companion can still merge as it was listed: queued in merging,
-	 * the same head, and no new instruction of a person. */
-	async function stillWaits(
+	/** The commits a companion brings to the merge; null when it has none to cherry-pick or
+	 * holds uncommitted files. */
+	async function readCompanion(
 		e: TurnProject,
-		store: ProjectStore,
-		c: MergeCompanion,
-	): Promise<boolean> {
-		const row = await store.getTask(c.id);
-		return (
-			row !== null &&
-			row.state === "queued" &&
-			plainMerge(row) &&
-			row.branch !== null &&
-			(await ops.targetSha(e.path, `refs/heads/${row.branch}`)) === c.head
-		);
+		t: ListedTask,
+		target: string,
+	): Promise<MergeCompanion | null> {
+		if (t.branch === null || t.worktree === null) return null;
+		const head = await ops.targetSha(e.path, `refs/heads/${t.branch}`);
+		if (head === null) return null;
+		const base = await ops.mergeCompanionBase(e.path, head, target);
+		if (base === null) return null;
+		const unsaved = await ops.unsavedWork(t.worktree, target, {
+			ignoreCommits: true,
+		});
+		return unsaved === null ? { id: t.id, base, head } : null;
 	}
 
 	/** A dep-held card parks the marker; the real reply names each dependency and its end
@@ -10126,7 +10160,6 @@ export function createTurnLoop(
 			pushFfRefused: false,
 			rootGateTestsRed: false,
 			rootGateOutput: null,
-			batchLeft: null,
 			recheckError: null,
 			holdHead: null,
 			holdMismatch: null,
@@ -10772,8 +10805,40 @@ export function createTurnLoop(
 		// server push of the target. The branch's commits are superseded, so the push
 		// state the turn left behind is judged by verifySupersededClose, never shipped.
 		if (st.result.outcome?.status === "superseded") return;
+		st.prNext = await leftCardsPark(st);
+		if (st.prNext !== null) return;
 		if (st.header.settings.prMode === true) await shipPrCard(st);
 		else await auditMergeHold(st);
+	}
+
+	/** The safety net of a merge batch (docs/specs/merge-batch.md): parks an integrated lead
+	 * whose branch still holds work of a listed card that no longer rides. Null lets the merge
+	 * go on. A failed read parks too. */
+	async function leftCardsPark(st: TurnSettle): Promise<Next | null> {
+		if (st.result.outcome?.status !== "integrated") return null;
+		const left = ((await st.store.getTask(st.id))?.mergeBatch ?? []).filter(
+			(c) => carriedBy.get(`${st.name}/${c.id}`) !== st.id,
+		);
+		if (left.length === 0) return null;
+		const branch = st.task.branch ?? "";
+		let why: string;
+		try {
+			const head =
+				(await ops.integrationHead?.(st.loc.wt, branch)) ??
+				(await ops.targetSha(st.e.path, `refs/heads/${branch}`));
+			if (head === null)
+				throw new Error("the head of this merge is unreadable");
+			const held: string[] = [];
+			for (const c of left)
+				if (await ops.batchCarried(st.e.path, c, head, st.header.target))
+					held.push(leftMergeText(c.id));
+			if (held.length === 0) return null;
+			why = held.join("\n");
+		} catch (err) {
+			why = `The check of the cards that left this merge failed: ${errmsg(err)}`;
+		}
+		await st.log(`! nothing was pushed: ${why}`);
+		return { stage: "merging", state: "needs_you", needsReason: why };
 	}
 
 	/** OTTR-1064: a rules interview on a project that ships through pull requests (PR mode
@@ -11063,48 +11128,6 @@ export function createTurnLoop(
 		return error === null ? null : await withAuthHint(originUrl, error);
 	}
 
-	/** The check before a push (docs/specs/merge-batch.md): a listed card whose work is on the
-	 * lead's branch must still wait for its merge. Returns the refusal, or null when the push
-	 * may go on. A failed read refuses too. */
-	async function batchRefusal(
-		st: TurnSettle,
-		pushHead: string | undefined,
-	): Promise<{ status: "failed"; error: string } | null> {
-		st.batchLeft = null;
-		try {
-			const listed = (await st.store.getTask(st.id))?.mergeBatch ?? [];
-			if (listed.length === 0) return null;
-			const branch = st.task.branch ?? "";
-			const head =
-				pushHead ??
-				(await ops.integrationHead?.(st.loc.wt, branch)) ??
-				(branch === ""
-					? null
-					: await ops.targetSha(st.e.path, `refs/heads/${branch}`));
-			if (head === null)
-				throw new Error("the head of this merge is unreadable");
-			const left: string[] = [];
-			for (const c of listed)
-				if (
-					!(await stillWaits(st.e, st.store, c)) &&
-					(await ops.batchCarried(st.e.path, c, head, st.header.target))
-				)
-					left.push(
-						`${c.id} left this merge (cancelled, new instruction, or new commits). Remove its commits from your branch, run the gates again, and report integrated.`,
-					);
-			if (left.length === 0) return null;
-			const error = left.join("\n");
-			st.batchLeft = error;
-			await st.log(`! nothing was pushed: ${error}`);
-			return { status: "failed", error };
-		} catch (err) {
-			return {
-				status: "failed",
-				error: `the check of the carried cards failed: ${errmsg(err)}`,
-			};
-		}
-	}
-
 	/** The merge push and the OTTR-510 automatic rebase retry push through the same helper.
 	 * `refused` stays null for every non-merge turn: only a merge settle pays for the hold-tip
 	 * read. `opts` reaches serverMergePush (OTTR-1353: the rebased head of a converged
@@ -11173,10 +11196,6 @@ export function createTurnLoop(
 				}
 			}
 		}
-		if (st.result.outcome?.status === "integrated") {
-			const refusal = await batchRefusal(st, opts.head);
-			if (refusal !== null) return refusal;
-		}
 		if (
 			st.result.outcome?.status === "integrated" &&
 			opts.head === undefined &&
@@ -11227,9 +11246,6 @@ export function createTurnLoop(
 				await st.log(
 					`- root test gate passed in the microVM as uid 0 (${Math.round(gate.totalMs / 1000)}s, ${gate.jobs} job${gate.jobs === 1 ? "" : "s"})`,
 				);
-				// The gate takes minutes, so a carried card can leave while it runs.
-				const refusal = await batchRefusal(st, opts.head);
-				if (refusal !== null) return refusal;
 			}
 		}
 		if (st.result.outcome?.status === "integrated")
@@ -12461,7 +12477,6 @@ export function createTurnLoop(
 	): Promise<boolean> {
 		if (
 			st.rootGateFailed ||
-			st.batchLeft !== null ||
 			st.pushRejected ||
 			// OTTR-1453: a refused fast-forward ran no push, so the "origin did not
 			// move" push retry cannot help; the origin-advance requeue decides below.
@@ -13045,13 +13060,6 @@ export function createTurnLoop(
 			retries < MERGE_PUSH_RETRIES
 		)
 			return await requeueFfRefused(st, branch, retries, ruleHint);
-		// A carried card left the merge: the agent takes its commits off the branch.
-		if (
-			st.batchLeft !== null &&
-			branch !== null &&
-			retries < MERGE_PUSH_RETRIES
-		)
-			return await queueRebaseTurn(st, branch, retries, ruleHint);
 		// OTTR-1574: the gate's failing job was a red bun test exit — the tests ran
 		// and failed, so the merge turn can fix them in its own worktree. Queue the
 		// bounded rebase turn on the same budget as the other recoveries; the third
@@ -13292,17 +13300,7 @@ Do not push: the server pushes with its stored credentials.`;
 		branch: string,
 		retries: number,
 		ruleHint: string,
-		recovery: {
-			failPrefix: string;
-			prompt: string;
-			queuedLine: string;
-		} | null = st.batchLeft === null
-			? null
-			: {
-					failPrefix: st.batchLeft,
-					prompt: st.batchLeft,
-					queuedLine: `merge turn queued again: a carried card left (retry ${retries + 1} of ${MERGE_PUSH_RETRIES})`,
-				},
+		recovery?: { failPrefix: string; prompt: string; queuedLine: string },
 	): Promise<Next> {
 		const failPrefix =
 			recovery?.failPrefix ?? `Server push to origin failed: ${st.pushError}`;
@@ -18915,7 +18913,10 @@ Do not push: the server pushes with its stored credentials.`;
 		// The tag and push cannot be taken back: a cancel must not claim a card it cannot stop.
 		const cancelledAt = Date.now();
 		const claimed = await store.transaction(async () => {
-			if (publishing.has(`${store.name}/${id}`)) return null;
+			if (publishing.has(`${store.name}/${id}`))
+				return "release already publishing";
+			const carried = carriedRefusal(store.name, id);
+			if (carried !== null) return carried;
 			// OTTR-1539: a cancel kills a tracked resume wait with it — the columns
 			// must not survive into the cancelled card or a later re-park, or the
 			// supervisor re-queues a card the user cancelled (docs/specs/resume-waits.md).
@@ -18925,7 +18926,7 @@ Do not push: the server pushes with its stored credentials.`;
 				resumeWhenDone: null,
 			});
 		});
-		if (!claimed) return { error: "release already publishing", status: 409 };
+		if (typeof claimed === "string") return { error: claimed, status: 409 };
 		// OTTR-1387: the cancel owns the card now — its gate-slot queue rows and its
 		// slot must go with it, whatever the later steps return.
 		await dropGateSlot(e.name, id);

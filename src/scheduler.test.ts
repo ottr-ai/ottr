@@ -2240,6 +2240,7 @@ describe("mergeCompanions (OTTR-1758)", () => {
 			holdUntil: mostly<number | null>(null, [999, 1_000, 1_001]),
 			cancelledAt: mostly<number | null>(null, [5]),
 			prNumber: mostly<number | null>(null, [7]),
+			sourcePrNumber: mostly<number | null>(null, [7]),
 			releaseVersion: mostly<string | null>(null, ["v1.0.0"], 80),
 			kind: mostly<Task["kind"]>("work", ["review"], 80),
 			updateMergeHead: mostly<string | null>(null, ["a"]),
@@ -2284,6 +2285,7 @@ describe("mergeCompanions (OTTR-1758)", () => {
 						[
 							t.cancelledAt,
 							t.prNumber,
+							t.sourcePrNumber,
 							t.releaseVersion,
 							t.updateMergeHead,
 							t.forkMergeHead,

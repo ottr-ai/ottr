@@ -1035,6 +1035,7 @@ export function plainMerge(
 		| "kind"
 		| "releaseVersion"
 		| "prNumber"
+		| "sourcePrNumber"
 		| "updateMergeHead"
 		| "forkMergeHead"
 		| "holdHead"
@@ -1047,6 +1048,7 @@ export function plainMerge(
 		t.cancelledAt === null &&
 		!isReview(t) &&
 		t.prNumber === null &&
+		t.sourcePrNumber === null &&
 		t.updateMergeHead === null &&
 		t.forkMergeHead === null &&
 		t.holdHead === null &&

@@ -5688,11 +5688,8 @@ describe("unlinked worktree guards", () => {
 		// The lead changed the same line, so the resolved pick has another patch.
 		await branch("conflict", "main");
 		await commit("a.txt", "lead");
-		expect(await carried("conflict")).toBe(false);
 		await must(main, "cherry-pick", "-X", "theirs", head);
-		await must(main, "commit", "-q", "--amend", "-m", "merge the card");
-		expect(await must(main, "cherry", "conflict", "card")).toContain("+ ");
-		expect(await carried("conflict")).toBe(true);
+		expect(await carried("conflict")).toBe(false);
 		// A merge commit can hold a change that no cherry-pick of the others carries.
 		await branch("side", "main");
 		await commit("side.txt", "side");
@@ -5704,7 +5701,10 @@ describe("unlinked worktree guards", () => {
 		await must(main, "cherry-pick", head);
 		expect(await baseOf("card")).toBeNull();
 		expect(await carried("clean")).toBe(false);
-		expect(await carried("conflict")).toBe(false);
+		// The range starts after the work that the target already holds.
+		await must(main, "checkout", "-q", "card");
+		await commit("b.txt", "more");
+		expect(await baseOf("card")).toBe(head);
 	}, 60_000);
 });
 

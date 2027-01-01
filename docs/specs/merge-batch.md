@@ -5,24 +5,27 @@ A project runs one merge turn at a time, and each turn needs 17 to 30 minutes. W
 ## Behavior
 
 1. **Setting.** `mergeBatch`, an integer from 1 to 10, default 1. With 1 there is no list, no prompt text and no extra Git read.
-2. **Choice.** `mergeCompanions` (`src/scheduler.ts`, pure) returns the queued merges that `mergeSlot` could start now, in queue order, without the lead, at most `mergeBatch - 1`. It leaves out a card that waits for a recovery turn (`pushRetries` above 0), a review, a release, a card with a pull request, with an approved or parked hold, with an instruction of a person, and a card that is itself a lead with companions. PR mode has no companions.
-3. **List.** When the server builds the merge prompt, it keeps the companions with a clean worktree, at least one commit that the target lacks, and no merge commit. It writes `tasks.merge_batch`, a JSON list of `{ id, base, head }`, in one write before the agent starts. `base` is the merge base of the head and the target. Null means "not chosen yet". A later turn of the lead keeps the list, also an empty one. A lead that is a review, a release, a pull request card, a held card, or a card with an instruction of a person takes no companions.
-4. **Prompt.** `mergePrompt` names each companion that can still merge, with its cherry-pick command.
-5. **Check.** After the report `integrated`, the server checks each listed card whose work is on the branch and not on the target. It checks before the gates, and again before each push. The card must still be queued in `merging`, with the same head, and without a new instruction of a person. If one is not, the server pushes nothing and queues the merge turn again (`queueRebaseTurn`, the budget of a rejected push). When the budget is used, or the project has no origin to fetch from, the lead parks with the same text.
-6. **End of a companion.** Nothing new: `settleCarriedMerge` ends it at the start of its merge turn.
+2. **Choice.** `mergeCompanions` (`src/scheduler.ts`, pure) returns the queued merges that `mergeSlot` could start now, in queue order, without the lead, at most `mergeBatch - 1`. It leaves out a card that waits for a recovery turn (`pushRetries` above 0), a review, a release, a card with a pull request of its own or a source pull request, with an approved or parked hold, with an instruction of a person, and a card that is itself a lead with companions. PR mode has no companions.
+3. **List.** The first merge prompt locks the chosen cards, and then reads Git. It keeps the cards without uncommitted files, with at least one commit that the target lacks, and with no merge commit. It writes them to `tasks.merge_batch`, a JSON list of `{ id, base, head }`, in one write before the agent starts. `base` is the parent of the first commit that the target lacks. Null means "not chosen yet". A stored list gets no new card, also when it is empty. A reply into a session chooses no card. A lead that is not itself a plain merge takes no companions.
+4. **Prompt.** `mergePrompt` names each companion that rides, with its cherry-pick command.
+5. **Lock.** `carriedBy` (`src/turn.ts`) maps each card that rides to its lead while the lead's turn runs. Each edit of a person (`withTask` in `src/app.ts`) and a cancel then answer 409: "<id> merges together with <lead> now. Stop <lead> first." So a card cannot change while its commits are in a running merge, and no push needs a check. Each exit of the turn removes the locks. Merge turns run on the server, so a restart ends the turn and the locks together.
+6. **Later turns of the lead.** Each later merge turn, also a reply into the session, compares the list with the cards. A card that can still ride, with the same head, gets its lock again. A card that cannot, and whose work is not on the target, gives this line in the prompt: "<id> left this merge ...". In PR mode, no card can ride.
+7. **Safety net.** After the report `integrated`, and before the root gate, the pull request or the fast-forward, the server reads the cards that left one time. When the branch still holds such a commit as the same patch, the lead parks with the line of point 6. A failed read parks too.
+8. **End of a companion.** Nothing new: `settleCarriedMerge` ends it at the start of its merge turn.
 
-A card is "on the branch" when the branch holds one of its commits as the same patch, or a commit with the same author and author time. The second proof finds a cherry-pick with a resolved conflict, which has a different patch.
+## Limits
 
-## Error cases
-
-- A failed Git read at the choice leaves that companion out. A failed Git read at the check stops the push.
-- A cherry-pick with a resolved conflict has a different patch, so that companion runs its own merge turn.
-- A server restart keeps the list, because it is a column of the card.
-- The refusal text does not name a rebase. After such a refusal another card can land first, and then the lead loses one more turn.
+- After a failed push, the carried commits stay on the local target, like the commits of the lead. A card that leaves after that can still reach origin.
+- The safety net does not find a cherry-pick with a resolved conflict, because its patch is different.
+- The safety net also counts a commit that the lead and the companion shared before the merge. When that companion leaves, the lead parks.
+- A companion whose conflict the lead resolved runs its own short merge turn.
+- A card without a worktree folder can ride, because it has no uncommitted work to lose.
+- The line of point 6 does not name a rebase. The lead can then lose one more turn when another card landed first.
+- A failed Git read at the choice leaves that card out.
 
 ## Acceptance
 
-- Sequence tests in `src/turn.test.ts`, with real Git: three cards with one push, a conflict that stays out, a cancel, a message of a person, and a server restart.
+- Sequence tests in `src/turn.test.ts`, with real Git: three cards with one push, a conflict that stays out, the locks and their release, a card that leaves between two turns, PR mode, and a server restart. `src/app.test.ts` proves the 409 of the edit routes.
 - A property test for `mergeCompanions`.
 - Both migration paths converge (`merge_batch`, nullable text).
 

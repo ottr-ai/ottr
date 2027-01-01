@@ -511,6 +511,7 @@ import {
 import {
 	appendLog,
 	type CancelOutcome,
+	carriedRefusal,
 	type FinishKeptOutcome,
 	FORK_HOLD_REASON,
 	isKeptReason,
@@ -2863,12 +2864,20 @@ async function someAsync<T>(
 class TaskConflict extends Error {
 	entry: Entry;
 	task: Task;
-	constructor(entry: Entry, task: Task) {
-		super("card changed since it was loaded");
+	constructor(
+		entry: Entry,
+		task: Task,
+		message = "card changed since it was loaded",
+	) {
+		super(message);
 		this.entry = entry;
 		this.task = task;
 	}
 }
+
+/** The card rides in a running merge (docs/specs/merge-batch.md). Its answer names the lead
+ * and carries no card: with one, the drawer shows its "card changed" flow instead. */
+class CarriedConflict extends TaskConflict {}
 
 /** The vendor keys and the role names the check routing accepts; the role rule is the
  *  same one modelRoles.ts's ROLE_NAME holds (the model-roles editor rule). Module scope,
@@ -6668,6 +6677,8 @@ export async function createApp(deps: AppDeps) {
 		return requestEnc.run({ enc: req.headers.get("accept-encoding") }, () =>
 			fn()
 				.catch(async (err) => {
+					if (err instanceof CarriedConflict)
+						return json({ error: err.message }, 409);
 					if (err instanceof TaskConflict)
 						return json(
 							{ error: err.message, task: await taskView(err.entry, err.task) },
@@ -8097,6 +8108,8 @@ export async function createApp(deps: AppDeps) {
 		return e.store.transaction(async () => {
 			const current = await e.store.getTask(task.id);
 			if (current === null) throw new Error(`unknown task: ${task.id}`);
+			const carried = carriedRefusal(e.name, task.id);
+			if (carried !== null) throw new CarriedConflict(e, current, carried);
 			if (
 				current.revision !== task.revision ||
 				current.state !== task.state ||

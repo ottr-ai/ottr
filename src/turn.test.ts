@@ -158,6 +158,7 @@ import type { TurnLoop, TurnOps, TurnProject } from "./turn.ts";
 import {
 	appendLog,
 	cancelKeptReason,
+	carriedBy,
 	checkRunError,
 	createTurnLoop,
 	dependabotHead,
@@ -12601,17 +12602,12 @@ describe("turn ci watch pinning", () => {
 			`${id} left this merge (cancelled, new instruction, or new commits). Remove its commits from your branch, run the gates again, and report integrated.`;
 
 		/** Cards A, B and C wait in merging, one commit each past the seed on origin/main.
-		 * `conflict`: A and B change the same file. `resolves`: the agent resolves a conflict
-		 * of a cherry-pick. `alone`: the default mergeBatch. `ottr`: the root gate's project. */
-		async function batchFixture(
-			o: { conflict?: true; resolves?: true; alone?: true; ottr?: true } = {},
-		) {
+		 * `conflict`: A and B change the same file. `alone`: the default mergeBatch. */
+		async function batchFixture(o: { conflict?: true; alone?: true } = {}) {
 			const origin = mkdtempSync(join(tmpdir(), "turn-test-origin-"));
 			const parent = mkdtempSync(join(tmpdir(), "turn-test-batch-"));
 			dirs.push(origin, parent);
-			const first = await ProjectStore.open(
-				o.ottr ? join(parent, "ottr") : parent,
-			);
+			const first = await ProjectStore.open(parent);
 			stores.push(first);
 			const dir = first.path;
 			run(origin, "init", "-q", "--bare", "-b", "main");
@@ -12631,14 +12627,16 @@ describe("turn ci watch pinning", () => {
 			const s = {
 				store: first,
 				pushes: 0,
-				gates: 0,
 				batchReads: 0,
+				/** What the agent reports. */
+				outcome: { status: "integrated", summary: "landed" } as Outcome,
+				/** False: the agent does not remove the commits of a card that left. */
+				obeys: true,
 				/** Runs once, in the next agent run after its git work. */
 				onRun: null as (() => Promise<unknown>) | null,
-				/** Runs once, in the next root test gate. */
-				onGate: null as (() => Promise<unknown>) | null,
 				/** Set: the next run never ends, and this resolves when the loop waits for it. */
 				lost: null as (() => void) | null,
+				kill: () => {},
 			};
 			const commit = (name: string, wt: string, file: string): string => {
 				writeFileSync(join(wt, file), `${name}\n`);
@@ -12679,9 +12677,10 @@ describe("turn ci watch pinning", () => {
 			/** What A's agent cherry-picked, by card id. */
 			const carried = new Map<string, string>();
 			const agentWork = (wt: string, prompt: string): void => {
-				const gone = /(\S+) left this merge/.exec(prompt)?.[1];
-				if (gone !== undefined) {
-					carried.delete(gone);
+				const gone = [...prompt.matchAll(/(\S+) left this merge/g)];
+				if (gone.length > 0) {
+					if (!s.obeys) return;
+					for (const [, id] of gone) carried.delete(id!);
 					run(wt, "reset", "-q", "--hard", "origin/main");
 					for (const range of [`${seed}..${a.head}`, ...carried.values()])
 						run(wt, "cherry-pick", range);
@@ -12692,7 +12691,6 @@ describe("turn ci watch pinning", () => {
 					/^- (\S+): git (cherry-pick \S+\.\.\S+)$/gm,
 				)) {
 					const args = command!.split(" ");
-					if (o.resolves) args.splice(1, 0, "-X", "theirs");
 					if (git(wt, ...args).exitCode === 0) carried.set(id!, args.at(-1)!);
 					else run(wt, "cherry-pick", "--abort");
 				}
@@ -12733,13 +12731,6 @@ describe("turn ci watch pinning", () => {
 							if (p.status === "pushed") s.pushes++;
 							return p;
 						},
-						runRootTestGate: async () => {
-							s.gates++;
-							const hook = s.onGate;
-							s.onGate = null;
-							await hook?.();
-							return { ok: true as const, totalMs: 1, jobs: 1, redOnce: [] };
-						},
 						startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
 							record.runs.push(o);
 							await o.onSession?.("sess-1");
@@ -12747,21 +12738,19 @@ describe("turn ci watch pinning", () => {
 							const hook = s.onRun;
 							s.onRun = null;
 							await hook?.();
-							const { lost } = s;
+							const { lost, outcome } = s;
 							s.lost = null;
-							const outcome: Outcome = {
-								status: "integrated",
-								summary: "landed",
-							};
+							const killed = Promise.withResolvers<RunResult>();
+							s.kill = () => killed.resolve(runResult({ killed: true }));
 							return {
 								pid: 4242,
 								get done(): Promise<RunResult> {
 									lost?.();
 									return lost === null
 										? Promise.resolve(runResult({ outcome }))
-										: new Promise(() => {});
+										: killed.promise;
 								},
-								kill: async () => {},
+								kill: async () => s.kill(),
 							};
 						},
 						...overrides,
@@ -12785,18 +12774,9 @@ describe("turn ci watch pinning", () => {
 					run(origin, "log", "--reverse", "--format=%an %s", `${seed}..main`),
 				show: (file: string) => run(origin, "show", `main:${file}`),
 				listed: [b, c].map(({ id, head }) => ({ id, base: seed, head })),
-				/** The first merge turn ended with a refusal of B: nothing moved. */
-				expectRefused: async () => {
-					expect(s.pushes).toBe(0);
-					expect(run(origin, "rev-parse", "main")).toBe(seed);
-					expect(run(dir, "rev-parse", "main")).toBe(seed);
-					expect(await task(a)).toMatchObject({
-						stage: "merging",
-						state: "queued",
-						pendingPrompt: leftText(b.id),
-						pushRetries: 1,
-					});
-				},
+				/** The locked cards of this project, each with its lead. */
+				locks: () =>
+					[...carriedBy].filter(([key]) => key.startsWith(`${s.store.name}/`)),
 			};
 		}
 
@@ -12806,6 +12786,7 @@ describe("turn ci watch pinning", () => {
 			const loop = f.open();
 			await loop.runTurn(store.name, f.a.id);
 			expect((await f.task(f.a)).mergeBatch).toEqual(f.listed);
+			expect(f.record.runs[0]!.prompt).not.toContain("left this merge");
 			expect(f.landed()).toBe("A work A\nB work B\nC work C");
 			for (const card of [f.b, f.c]) {
 				await loop.runTurn(store.name, card.id);
@@ -12841,39 +12822,161 @@ describe("turn ci watch pinning", () => {
 			expect(f.record.runs.map((r) => r.cwd)).toEqual([f.a.wt, f.b.wt]);
 		});
 
-		test.each<[string, Parameters<ProjectStore["updateTask"]>[1] | null]>([
-			["is cancelled", { cancelledAt: 1 }],
-			["gets a message", { pendingPrompt: "Also do X.", pendingBy: "user" }],
-			["gets a new commit", null],
-		])(
-			"a carried card that %s during the run stops the push",
-			async (_what, patch) => {
+		test.each(["integrated", "needs_you", "stop", "error", "lost"] as const)(
+			"a carried card refuses a cancel during the run; the exit %s unlocks it",
+			async (exit) => {
 				const f = await batchFixture();
 				const { store } = f.s;
-				const loop = f.open();
-				f.s.onRun = async () =>
-					patch === null
-						? f.commit("B", f.b.wt, "B2.txt")
-						: store.updateTask(f.b.id, patch);
-				await loop.runTurn(store.name, f.a.id);
-				await f.expectRefused();
-
-				await loop.runTurn(store.name, f.a.id);
-				const prompt = f.record.runs[1]!.prompt;
-				expect(prompt).toContain(`- ${f.c.id}: git cherry-pick `);
-				expect(prompt).not.toContain(`- ${f.b.id}: git cherry-pick `);
-				expect((await f.task(f.a)).stage).toBe("done");
-				expect(f.s.pushes).toBe(1);
-				expect(f.landed()).toBe("A work A\nC work C");
-				expect(await f.task(f.b)).toMatchObject({
-					stage: "merging",
-					state: "queued",
-					...patch,
+				// The sweep runs in a schedule tick; the drain keeps that tick from starting A again.
+				let drained = false;
+				const loop = f.open({
+					pidAlive: () => exit !== "lost",
+					drained: () => drained,
 				});
+				const e = fakeProject(store);
+				if (exit === "needs_you")
+					f.s.outcome = { status: "needs_you", summary: "?", question: "?" };
+				const waiting = Promise.withResolvers<void>();
+				if (exit === "stop" || exit === "lost") f.s.lost = waiting.resolve;
+				// The turn catches a throw of the agent, so the proof runs after it.
+				const during: unknown[] = [];
+				f.s.onRun = async () => {
+					during.push(f.locks(), await loop.cancel(e, f.b.id, true));
+					during.push((await f.task(f.b)).cancelledAt);
+					if (exit === "error") throw new Error("the spawn failed");
+				};
+				const turn = loop.runTurn(store.name, f.a.id);
+				if (exit === "stop" || exit === "lost") {
+					await waiting.promise;
+					await eventually(
+						async () => (await store.listTurns(f.a.id)).length === 1,
+					);
+				}
+				if (exit === "stop")
+					expect(await loop.stopTurn(e, f.a.id)).toEqual({ ok: true });
+				if (exit === "lost") {
+					drained = true;
+					await loop.schedule();
+					await eventually(() => f.locks().length === 0);
+				} else await turn;
+				expect(during).toEqual([
+					[f.b, f.c].map((c) => [`${store.name}/${c.id}`, f.a.id]),
+					{
+						error: `${f.b.id} merges together with ${f.a.id} now. Stop ${f.a.id} first.`,
+						status: 409,
+					},
+					null,
+				]);
+				expect(f.locks()).toEqual([]);
+				expect(await loop.cancel(e, f.b.id, true)).toEqual({ removed: true });
 			},
 		);
 
-		test("a restart keeps the list, adds no card, and still refuses a cancelled card", async () => {
+		test("a card with uncommitted files stays out and is not locked", async () => {
+			const f = await batchFixture();
+			writeFileSync(join(f.b.wt, "loose.txt"), "not committed\n");
+			f.s.onRun = async () =>
+				expect(f.locks()).toEqual([[`${f.s.store.name}/${f.c.id}`, f.a.id]]);
+			await f.open().runTurn(f.s.store.name, f.a.id);
+			expect(f.landed()).toBe("A work A\nC work C");
+		});
+
+		/** A's first merge turn cherry-picks B and C and parks with a question. */
+		const parkedLead = async () => {
+			const f = await batchFixture();
+			const { store } = f.s;
+			const loop = f.open();
+			saveSession(store, "sess-1");
+			f.s.outcome = { status: "needs_you", summary: "?", question: "?" };
+			await loop.runTurn(store.name, f.a.id);
+			expect(await f.task(f.a)).toMatchObject({
+				state: "needs_you",
+				mergeBatch: f.listed,
+			});
+			f.s.outcome = { status: "integrated", summary: "landed" };
+			return {
+				...f,
+				loop,
+				/** The answer goes into the session; returns the prompt of that turn. */
+				answer: async () => {
+					await store.updateTask(f.a.id, {
+						state: "queued",
+						pendingPrompt: "Go on.",
+						pendingBy: "user",
+					});
+					await loop.runTurn(store.name, f.a.id);
+					return f.record.runs.at(-1)!.prompt;
+				},
+			};
+		};
+
+		test.each(["a cancel", "a dependency", "a new commit"])(
+			"a card that left by %s between two turns is named in the answer's turn",
+			async (by) => {
+				const f = await parkedLead();
+				const { store } = f.s;
+				if (by === "a cancel")
+					expect(await f.loop.cancel(fakeProject(store), f.b.id, true)).toEqual(
+						{ removed: true },
+					);
+				else if (by === "a dependency") {
+					const dep = await store.createTask("open work");
+					await store.updateTask(f.b.id, { dependsOn: [dep.id] });
+				} else f.commit("B", f.b.wt, "B2.txt");
+				f.s.onRun = async () =>
+					expect(f.locks()).toEqual([[`${store.name}/${f.c.id}`, f.a.id]]);
+				const prompt = await f.answer();
+				expect(prompt).toContain("Go on.");
+				expect(prompt).toContain(leftText(f.b.id));
+				expect(prompt).not.toContain(leftText(f.c.id));
+				expect((await f.task(f.a)).stage).toBe("done");
+				expect(f.landed()).toBe("A work A\nC work C");
+			},
+		);
+
+		test("a lead that keeps the commits of a card that left parks; nothing is pushed", async () => {
+			const f = await parkedLead();
+			await f.loop.cancel(fakeProject(f.s.store), f.b.id, true);
+			f.s.obeys = false;
+			await f.answer();
+			expect(await f.task(f.a)).toMatchObject({
+				stage: "merging",
+				state: "needs_you",
+				needsReason: leftText(f.b.id),
+			});
+			expect(f.s.pushes).toBe(0);
+			expect(f.landed()).toBe("");
+			expect(run(f.dir, "log", "--format=%s", "main")).toBe("seed");
+			expect(f.locks()).toEqual([]);
+
+			f.s.obeys = true;
+			await f.answer();
+			expect(f.landed()).toBe("A work A\nC work C");
+		});
+
+		test("PR mode between two turns of the lead: no card rides, and no pull request holds their work", async () => {
+			const f = await parkedLead();
+			await f.s.store.setSettings({ prMode: true });
+			f.s.obeys = false;
+			f.s.onRun = async () => expect(f.locks()).toEqual([]);
+			const both = `${leftText(f.b.id)}\n${leftText(f.c.id)}`;
+			expect(await f.answer()).toContain(both);
+			expect(await f.task(f.a)).toMatchObject({
+				state: "needs_you",
+				needsReason: both,
+			});
+			f.s.obeys = true;
+			await f.answer();
+			expect((await f.task(f.a)).needsReason ?? "").not.toContain(
+				"left this merge",
+			);
+			expect(
+				run(f.dir, "log", "--format=%s", "origin/main..refs/heads/ott/A"),
+			).toBe("work A");
+			expect(f.landed()).toBe("");
+		});
+
+		test("a restart keeps the list, adds no card, and names a cancelled card", async () => {
 			const f = await batchFixture();
 			const waiting = Promise.withResolvers<void>();
 			f.s.lost = waiting.resolve;
@@ -12881,6 +12984,7 @@ describe("turn ci watch pinning", () => {
 			void f.open().runTurn(f.s.store.name, f.a.id);
 			await waiting.promise;
 			await f.s.store.close();
+			carriedBy.clear();
 			const store = await ProjectStore.open(f.dir);
 			stores.push(store);
 			f.s.store = store;
@@ -12891,18 +12995,19 @@ describe("turn ci watch pinning", () => {
 				mergeBatch: f.listed,
 			});
 			const d = await f.addCard("D");
-			// mergeBatch 3 has room for D when the cancelled B no longer counts.
-			await store.updateTask(f.b.id, { cancelledAt: 1 });
+			await loop.cancel(fakeProject(store), f.b.id, true);
 
-			// A's branch holds B's commit from before the restart.
+			// A's branch holds B's commit from before the restart, and the list has room for D.
 			await loop.runTurn(store.name, f.a.id);
 			expect(f.record.runs).toHaveLength(2);
-			expect(f.record.runs[1]!.prompt).not.toContain(`- ${d.id}: `);
-			await f.expectRefused();
-			expect((await f.task(f.a)).mergeBatch).toEqual(f.listed);
-
-			await loop.runTurn(store.name, f.a.id);
-			expect((await f.task(f.a)).stage).toBe("done");
+			const { prompt } = f.record.runs[1]!;
+			expect(prompt).toContain(leftText(f.b.id));
+			expect(prompt).toContain(`- ${f.c.id}: git cherry-pick `);
+			expect(prompt).not.toContain(`- ${d.id}: `);
+			expect(await f.task(f.a)).toMatchObject({
+				stage: "done",
+				mergeBatch: f.listed,
+			});
 			expect(f.landed()).toBe("A work A\nC work C");
 			expect((await f.task(d)).stage).toBe("merging");
 		});
@@ -12910,31 +13015,13 @@ describe("turn ci watch pinning", () => {
 		test("the default mergeBatch of 1 carries nothing and reads nothing", async () => {
 			const f = await batchFixture({ alone: true });
 			await f.open().runTurn(f.s.store.name, f.a.id);
-			expect(f.record.runs[0]!.prompt).not.toContain("cherry-pick");
+			expect(f.record.runs[0]!.prompt).not.toContain("git cherry-pick");
 			expect(await f.task(f.a)).toMatchObject({
 				stage: "done",
 				mergeBatch: null,
 			});
 			expect(f.s.batchReads).toBe(0);
 			expect(f.landed()).toBe("A work A");
-		});
-
-		test("a card cancelled during the root test gate is refused, also when its conflict was resolved", async () => {
-			const f = await batchFixture({
-				conflict: true,
-				resolves: true,
-				ottr: true,
-			});
-			const { store } = f.s;
-			f.s.onGate = async () => {
-				// The resolved cherry-pick is a different patch, so patch ids cannot find it.
-				expect(run(f.a.wt, "show", "HEAD~1:shared.txt")).toBe("B");
-				expect(run(f.a.wt, "cherry", "HEAD", f.b.head)).toStartWith("+");
-				await store.updateTask(f.b.id, { cancelledAt: 1 });
-			};
-			await f.open().runTurn(store.name, f.a.id);
-			expect(f.s.gates).toBe(1);
-			await f.expectRefused();
 		});
 	});
 

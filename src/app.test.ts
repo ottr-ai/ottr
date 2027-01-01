@@ -201,6 +201,7 @@ import { formatBytes } from "./tmpsweep.ts";
 import { parseTrending, TRENDING_PAGES } from "./trending.ts";
 import {
 	cancelKeptReason,
+	carriedBy,
 	createTurnLoop,
 	FORK_HOLD_REASON,
 	fileSmallFindingsFollowUp,
@@ -10674,6 +10675,49 @@ describe("model switch route", () => {
 			model: "x",
 		});
 		expect(gone.status).toBe(404);
+	});
+});
+
+describe("a card that rides in a running merge (OTTR-1758)", () => {
+	test("steer, triage, model and depends-on answer 409 with the lead, and work after the merge", async () => {
+		const t = await store.createTask("carried");
+		const dep = await store.createTask("other work");
+		await store.updateTask(t.id, { stage: "merging", state: "queued" });
+		const before = await store.getTask(t.id);
+		const edits: [string, object][] = [
+			["steer", { text: "also do X" }],
+			["triage", { priority: "P1" }],
+			["model", { model: "zai/glm-5.3-flash" }],
+			["depends-on", { dependsOn: [dep.id] }],
+		];
+		const send = (route: string, body: object) =>
+			post(`/api/projects/p1/tasks/${t.id}/${route}`, body);
+		carriedBy.set(`p1/${t.id}`, "LEAD-1");
+		try {
+			for (const [route, body] of [
+				...edits,
+				["edit", { prompt: "another text" }] as const,
+			]) {
+				const res = await send(route, body);
+				expect([route, res.status, await res.json()]).toEqual([
+					route,
+					409,
+					{
+						error: `${t.id} merges together with LEAD-1 now. Stop LEAD-1 first.`,
+					},
+				]);
+			}
+			expect(await store.getTask(t.id)).toEqual(before);
+		} finally {
+			carriedBy.delete(`p1/${t.id}`);
+		}
+		for (const [route, body] of edits)
+			expect([route, (await send(route, body)).status]).toEqual([route, 200]);
+		expect(await store.getTask(t.id)).toMatchObject({
+			pendingPrompt: "also do X",
+			priority: "P1",
+			dependsOn: [dep.id],
+		});
 	});
 });
 
