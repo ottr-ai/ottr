@@ -6,13 +6,13 @@ import type { Stats } from "node:fs";
 import {
 	closeSync,
 	constants,
+	existsSync,
 	fstatSync,
 	openSync,
 	readdirSync,
 	readSync,
 	statSync,
 } from "node:fs";
-import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -209,6 +209,10 @@ export function sessionContext(
 // readBoundedFile, in sync shape for the request-path readers below.
 const O_NOFOLLOW = constants.O_NOFOLLOW ?? 0;
 const O_NONBLOCK = constants.O_NONBLOCK ?? 0;
+const O_DIRECTORY = constants.O_DIRECTORY ?? 0;
+// A held directory descriptor lists through /proc/self/fd (Linux), so a listing of
+// an opened folder cannot swap after the open; without /proc there is no such path.
+const FD_LISTING = process.platform === "linux" && existsSync("/proc/self/fd");
 
 /** Opens one transcript file with those refusals. Throws "refusing <file>"; the readers
  *  below turn that into null. */
@@ -249,6 +253,22 @@ function tailLines(file: string): string[] | null {
 		}
 	} catch {
 		return null; // unreadable file -> no data
+	}
+}
+
+/**
+ * Lists one session's subagent folder from a held descriptor: the open refuses a
+ * symlink or a non-directory (O_DIRECTORY|O_NOFOLLOW), so a planted `<ts>_<id>` link
+ * to another project's folder is never listed (OTTR-1569), and on Linux the names
+ * come off the descriptor's /proc path, so the listing cannot swap after the open.
+ * Elsewhere the names come off the path, and the held open is the only check there.
+ */
+function listSubagentDir(subDir: string): string[] {
+	const fd = openSync(subDir, constants.O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	try {
+		return readdirSync(FD_LISTING ? `/proc/self/fd/${fd}` : subDir);
+	} finally {
+		closeSync(fd);
 	}
 }
 
@@ -336,7 +356,9 @@ export interface TranscriptTexts {
  * missing main file gives null, an absent subagent folder gives [], and any other
  * subagent read failure sets `complete` to false. Every read opens once with O_NOFOLLOW,
  * refuses non-regular and oversize files, and reads into a bounded buffer, so a symlink
- * or a file grown after the size check cannot get past the caps. An over-cap file, a
+ * or a file grown after the size check cannot get past the caps. The subagent folder
+ * itself opens once with O_DIRECTORY|O_NOFOLLOW, so a planted symlink named like the
+ * folder is never listed. An over-cap file, a
  * symlinked file, an over-cap subagent count, or a subagent set over its byte budget
  * sets `oversize` and keeps `complete` false. Async: whole transcripts are the largest
  * reads on the board, so they must never block the request path.
@@ -369,7 +391,7 @@ export async function readTranscript(
 	const subDir = file.slice(0, -".jsonl".length);
 	let names: string[];
 	try {
-		names = (await readdir(subDir)).filter((n) => n.endsWith(".jsonl"));
+		names = listSubagentDir(subDir).filter((n) => n.endsWith(".jsonl"));
 	} catch (err) {
 		// Only a folder that does not exist means "no subagents"; any other failure hides files.
 		const absent =

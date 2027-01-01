@@ -518,6 +518,28 @@ describe("readTranscript", () => {
 		},
 	);
 
+	// OTTR-1569: O_NOFOLLOW guards only each subagent file's last component, so a
+	// planted `<ts>_<id>` symlink to another project's folder would list and read
+	// that project's subagent transcripts into this session's usage totals.
+	test.skipIf(process.platform !== "linux")(
+		"a symlinked subagent folder is refused, not listed",
+		async () => {
+			const d = dir("transcript-symlink-subdir");
+			session(d, sid, ["Add Task Priority Flag"]);
+			// The planted target really holds a readable transcript: the refusal below
+			// is the guard, not a broken fixture.
+			const target = dir("transcript-symlink-subdir-target");
+			const planted = join(target, "b-agent.jsonl");
+			writeFileSync(planted, '{"secret":"project B subagent transcript"}\n');
+			symlinkSync(target, subDir(d));
+			const texts = await readTranscript(d, sid);
+			expect(texts.sessionText).toContain("Add Task Priority Flag");
+			expect(texts.subagentTexts).toEqual([]);
+			expect(texts.complete).toBe(false);
+			expect(texts.oversize).toBe(false);
+		},
+	);
+
 	test("the other whole-file readers refuse an over-cap transcript gracefully", () => {
 		const d = dir("transcript-overcap-readers");
 		session(d, sid, ["Add Task Priority Flag"]);
