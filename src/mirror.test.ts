@@ -1032,68 +1032,64 @@ function resetSwapRaceHome(home: string): void {
 }
 
 describe("parent-dir swap race", () => {
-	test(
-		"a concurrent .gradle/.m2 swap during the wiring never escapes the home",
-		async () => {
-			const home = freshDir("swap-race-home");
-			const outsideGradle = freshDir("swap-race-outside-gradle");
-			const outsideM2 = freshDir("swap-race-outside-m2");
-			const gradleBefore = lstatSync(outsideGradle);
-			const m2Before = lstatSync(outsideM2);
-			const runnerPath = join(freshDir("swap-race-runner"), "swapper.cjs");
-			writeFileSync(runnerPath, SWAPPER_SOURCE);
-			const child = spawn(
-				process.execPath,
-				[runnerPath, home, outsideGradle, outsideM2],
-				{ stdio: ["ignore", "ignore", "pipe"] },
-			);
-			let runnerCrash = "";
-			child.stderr?.on("data", (chunk: Buffer) => {
-				runnerCrash += chunk.toString();
-			});
-			const exited = Promise.withResolvers<string | null>();
-			child.once("exit", (_code, signal) => exited.resolve(signal ?? null));
-			let swapperSignal: string | null = null;
-			let wiredRuns = 0;
-			// Every wiring error is collected and asserted below: a lost race
-			// mid-loop must surface, never vanish.
-			const raceErrors: string[] = [];
-			try {
-				for (let i = 0; i < 1000; i++) {
-					resetSwapRaceHome(home);
-					try {
-						const { wired } = await applyMirrorWiring({
-							home,
-							env: {},
-							hostsPath: false,
-							probe: async () => "127.0.0.1",
-							probeTimeoutMs: 100,
-						});
-						if (wired.length > 0) wiredRuns += 1;
-					} catch (err) {
-						raceErrors.push(String(err));
-					}
+	test("a concurrent .gradle/.m2 swap during the wiring never escapes the home", async () => {
+		const home = freshDir("swap-race-home");
+		const outsideGradle = freshDir("swap-race-outside-gradle");
+		const outsideM2 = freshDir("swap-race-outside-m2");
+		const gradleBefore = lstatSync(outsideGradle);
+		const m2Before = lstatSync(outsideM2);
+		const runnerPath = join(freshDir("swap-race-runner"), "swapper.cjs");
+		writeFileSync(runnerPath, SWAPPER_SOURCE);
+		const child = spawn(
+			process.execPath,
+			[runnerPath, home, outsideGradle, outsideM2],
+			{ stdio: ["ignore", "ignore", "pipe"] },
+		);
+		let runnerCrash = "";
+		child.stderr?.on("data", (chunk: Buffer) => {
+			runnerCrash += chunk.toString();
+		});
+		const exited = Promise.withResolvers<string | null>();
+		child.once("exit", (_code, signal) => exited.resolve(signal ?? null));
+		let swapperSignal: string | null = null;
+		let wiredRuns = 0;
+		// Every wiring error is collected and asserted below: a lost race
+		// mid-loop must surface, never vanish.
+		const raceErrors: string[] = [];
+		try {
+			for (let i = 0; i < 1000; i++) {
+				resetSwapRaceHome(home);
+				try {
+					const { wired } = await applyMirrorWiring({
+						home,
+						env: {},
+						hostsPath: false,
+						probe: async () => "127.0.0.1",
+						probeTimeoutMs: 100,
+					});
+					if (wired.length > 0) wiredRuns += 1;
+				} catch (err) {
+					raceErrors.push(String(err));
 				}
-			} finally {
-				child.kill("SIGKILL");
-				swapperSignal = await exited.promise;
 			}
-			// The swapper must have run until we killed it: a crashed swapper
-			// would make the empty-outside checks pass vacuously.
-			expect(swapperSignal).toBe("SIGKILL");
-			expect(runnerCrash).toBe("");
-			expect(raceErrors).toEqual([]);
-			// The race must not turn the wiring into a permanent refusal.
-			expect(wiredRuns).toBeGreaterThan(0);
-			expect(readdirSync(outsideGradle)).toEqual([]);
-			expect(readdirSync(outsideM2)).toEqual([]);
-			const gradleAfter = lstatSync(outsideGradle);
-			expect(gradleAfter.uid).toBe(gradleBefore.uid);
-			expect(gradleAfter.gid).toBe(gradleBefore.gid);
-			const m2After = lstatSync(outsideM2);
-			expect(m2After.uid).toBe(m2Before.uid);
-			expect(m2After.gid).toBe(m2Before.gid);
-		},
-		20_000,
-	);
+		} finally {
+			child.kill("SIGKILL");
+			swapperSignal = await exited.promise;
+		}
+		// The swapper must have run until we killed it: a crashed swapper
+		// would make the empty-outside checks pass vacuously.
+		expect(swapperSignal).toBe("SIGKILL");
+		expect(runnerCrash).toBe("");
+		expect(raceErrors).toEqual([]);
+		// The race must not turn the wiring into a permanent refusal.
+		expect(wiredRuns).toBeGreaterThan(0);
+		expect(readdirSync(outsideGradle)).toEqual([]);
+		expect(readdirSync(outsideM2)).toEqual([]);
+		const gradleAfter = lstatSync(outsideGradle);
+		expect(gradleAfter.uid).toBe(gradleBefore.uid);
+		expect(gradleAfter.gid).toBe(gradleBefore.gid);
+		const m2After = lstatSync(outsideM2);
+		expect(m2After.uid).toBe(m2Before.uid);
+		expect(m2After.gid).toBe(m2Before.gid);
+	}, 20_000);
 });

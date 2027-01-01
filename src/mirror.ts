@@ -1,9 +1,9 @@
 import { promises as dnsPromises } from "node:dns";
 import {
+	chownSync,
 	closeSync,
 	existsSync,
 	fchownSync,
-	chownSync,
 	constants as fsConstants,
 	fstatSync,
 	lstatSync,
@@ -15,7 +15,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 
 /** Public npm hostname every client keeps; the hosts pin retargets only this name. */
 export const MIRROR_NPM_HOSTNAME = "registry.npmjs.org";
@@ -885,7 +885,13 @@ function wireMaven(
 	if (m2Fd === null) return false;
 	try {
 		if (nameOccupied(m2Fd, "settings.xml")) return false;
-		return safeWriteFileAt(m2Fd, "settings.xml", MAVEN_SETTINGS_XML, 0o644, owner);
+		return safeWriteFileAt(
+			m2Fd,
+			"settings.xml",
+			MAVEN_SETTINGS_XML,
+			0o644,
+			owner,
+		);
 	} finally {
 		closeSync(m2Fd);
 	}
