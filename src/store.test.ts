@@ -3726,6 +3726,10 @@ describe("keptFiles", () => {
 		// Removing the last reason's id prunes the whole map to null.
 		const last = await reopened.updateTask(child.id, { dependsOn: [] });
 		expect(last.dependsWhy).toBe(null);
+		const bare = await reopened.updateTask(child.id, {
+			dependsWhy: { "no-such-id": { kind: "file", text: "x" } },
+		});
+		expect(bare.dependsWhy).toBe(null);
 		await reopened.close();
 	});
 

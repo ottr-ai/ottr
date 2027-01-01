@@ -1317,17 +1317,11 @@ function isOutcome(v: unknown): v is Outcome {
 		(o.dependsOn === undefined ||
 			(Array.isArray(o.dependsOn) &&
 				o.dependsOn.every((d: unknown) => typeof d === "string"))) &&
+		// The settle judges each reason alone: one bad entry never costs the report.
 		(o.dependsWhy === undefined ||
 			(typeof o.dependsWhy === "object" &&
 				o.dependsWhy !== null &&
-				!Array.isArray(o.dependsWhy) &&
-				Object.values(o.dependsWhy).every(
-					(w: unknown) =>
-						typeof w === "object" &&
-						w !== null &&
-						typeof (w as AnyRec).kind === "string" &&
-						typeof (w as AnyRec).text === "string",
-				))) &&
+				!Array.isArray(o.dependsWhy))) &&
 		(o.prBody === undefined || typeof o.prBody === "string") &&
 		(o.followUp === undefined || typeof o.followUp === "string") &&
 		(o.resumeAfter === undefined || typeof o.resumeAfter === "string") &&

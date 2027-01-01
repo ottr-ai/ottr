@@ -16638,27 +16638,24 @@ export function Drawer({
 	};
 	// OTTR-1318: the dependsOn editor — a draft of the ids this card waits for,
 	// an add field and one save that posts the whole list. OTTR-1776: each id
-	// also drafts its reason (a kind and one sentence). Both drafts re-sync
-	// whenever the stored row changes (the save itself, another operator's
-	// save), so the drawer never edits from a stale view; typing in the add
-	// field survives the re-sync. A new card's drawer starts without the last
-	// card's drafts or error.
+	// also drafts its reason (a kind and one sentence). The list draft re-syncs
+	// whenever the stored list changes (the save itself, another operator's
+	// save), so the drawer never edits from a stale view. The reason draft holds
+	// only the rows this person edited: every other row shows the stored reason.
+	// A new card's drawer starts without the last card's drafts or error.
 	const depends = task.dependsOn;
 	const [depDraft, setDepDraft] = useState<string[]>(depends);
-	const [depWhyDraft, setDepWhyDraft] = useState<DependsWhyMap>(
-		task.dependsWhy ?? {},
-	);
+	const [depWhyDraft, setDepWhyDraft] = useState<DependsWhyMap>({});
 	const [depAdd, setDepAdd] = useState("");
 	const [dependsError, setDependsError] = useState<string | null>(null);
 	const dependsSave = useBusy();
 	const storedDepends = depends.join("\n");
-	const storedDependsWhy = JSON.stringify(task.dependsWhy ?? null);
 	useEffect(() => {
 		setDepDraft(depends);
-		setDepWhyDraft(task.dependsWhy ?? {});
-	}, [rerunTaskId, storedDepends, storedDependsWhy]);
+	}, [rerunTaskId, storedDepends]);
 	useEffect(() => {
 		setDepAdd("");
+		setDepWhyDraft({});
 		setDependsError(null);
 	}, [rerunTaskId]);
 	// One row's reason edit writes the whole entry, so a row with no draft
@@ -16699,19 +16696,14 @@ export function Drawer({
 			);
 			return;
 		}
-		// Blank sentences drop out of the posted map: a blank text means "no
-		// reason". The map posts when an edited reason has text, or when the
-		// stored row keeps a reason for an id still in the list — then an empty
-		// map clears those. With nothing to change, the key stays off and the
-		// server prunes the removed ids' reasons on its write path.
-		const why: DependsWhyMap = {};
+		// Only the edited rows post: a blank sentence clears the stored reason, and
+		// the server keeps the reason of every other row. It drops the reasons of
+		// the removed ids itself.
+		const why: Record<string, DependsWhy | null> = {};
 		for (const [id, entry] of Object.entries(depWhyDraft)) {
 			const text = entry.text.trim();
-			if (text !== "") why[id] = { kind: entry.kind, text };
+			why[id] = text === "" ? null : { kind: entry.kind, text };
 		}
-		const storedKeeps = Object.keys(task.dependsWhy ?? {}).some((id) =>
-			depDraft.includes(id),
-		);
 		dependsSave.start(() => {
 			setDependsError(null);
 			return act(async () => {
@@ -16719,11 +16711,10 @@ export function Drawer({
 					`/api/projects/${encodeURIComponent(task.project)}/tasks/${encodeURIComponent(task.id)}/depends-on`,
 					{
 						dependsOn: depDraft,
-						...(Object.keys(why).length > 0 || storedKeeps
-							? { dependsWhy: why }
-							: {}),
+						...(Object.keys(why).length > 0 ? { dependsWhy: why } : {}),
 					},
 				);
+				setDepWhyDraft({});
 			}, setDependsError);
 		});
 	};
@@ -17403,7 +17394,7 @@ export function Drawer({
 						task={task}
 						cancelled={cancelled}
 						draft={depDraft}
-						why={depWhyDraft}
+						why={{ ...task.dependsWhy, ...depWhyDraft }}
 						setWhy={setDepWhyEntry}
 						add={depAdd}
 						setAdd={setDepAdd}

@@ -50,7 +50,7 @@ The board computes it when the graph of a project changed (ids, dependencies, st
 | `structure` | The other card gives the same code a new structure |
 | `order` | The user wants this order |
 
-`text` is one sentence, at most 200 characters. The create route, the `depends-on` route and the limited API accept `dependsWhy`. An id that is not in `dependsOn` is refused. A change of `dependsOn` removes the reasons of removed ids. The drawer shows the reason beside each dependency and lets the user change it. Old dependencies stay valid without a reason.
+`text` is one sentence, at most 200 characters. The create route, the `depends-on` route and the limited API accept `dependsWhy`. An id that is not in `dependsOn` is refused. A request holds only the changed reasons, and `null` clears one, so an old drawer never overwrites a newer reason of another row. A change of `dependsOn` removes the reasons of removed ids. The drawer shows the reason beside each dependency and lets the user change it. Old dependencies stay valid without a reason.
 
 "Both change the same source file" is no kind, on purpose: TANN-58 and TANN-59 changed the same file and merged without a conflict.
 

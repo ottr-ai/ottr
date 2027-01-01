@@ -17239,7 +17239,7 @@ describe("Drawer depends editor and Back to todo", () => {
 		);
 	});
 
-	test("removing a dependency drops its reason from the posted map", async () => {
+	test("removing a dependency posts only the list: no kept reason changed", async () => {
 		await withRoot(
 			waitingCard({
 				dependsWhy: {
@@ -17257,7 +17257,6 @@ describe("Drawer depends editor and Back to todo", () => {
 				await act(async () => {
 					onClickOf(removeButtonOf(container, "OTTR-2"))({});
 				});
-				// The row leaves the draft, so its reason cannot ride along.
 				expect(
 					container.querySelector(
 						`select[aria-label="Why the card waits for OTTR-2"]`,
@@ -17268,17 +17267,53 @@ describe("Drawer depends editor and Back to todo", () => {
 				});
 				await act(async () => {});
 				expect(posts).toHaveLength(1);
+				expect(posts[0]?.body).toEqual({ dependsOn: ["OTTR-7"] });
+			},
+		);
+	});
+
+	test("another person's new reason shows, and keeps the unsaved edits of this drawer", async () => {
+		const card = waitingCard({
+			dependsWhy: { "OTTR-2": { kind: "result", text: "the old reason" } },
+		});
+		await withRoot(
+			card,
+			{ "/depends-on": { status: 200, body: { id: "t1" } } },
+			async ({ posts, container, root }) => {
+				await act(async () => {
+					typeInto(whyTextOf(container, "OTTR-7"), "my unsaved reason");
+				});
+				await act(async () => {
+					typeInto(addInput(container), "OTTR-9");
+				});
+				await act(async () => {
+					submitAdd(container);
+				});
+				Object.assign(card, {
+					revision: card.revision + 1,
+					dependsWhy: { "OTTR-2": { kind: "order", text: "the new reason" } },
+				});
+				await act(async () => {
+					root.render(<Drawer {...base} task={{ ...card }} />);
+				});
+				await act(async () => {});
+				expect(whyTextOf(container, "OTTR-2").value).toBe("the new reason");
+				expect(whyTextOf(container, "OTTR-7").value).toBe("my unsaved reason");
+				await act(async () => {
+					onClickOf(saveButton(container))({});
+				});
+				await act(async () => {});
 				expect(posts[0]?.body).toEqual({
-					dependsOn: ["OTTR-7"],
+					dependsOn: ["OTTR-2", "OTTR-7", "OTTR-9"],
 					dependsWhy: {
-						"OTTR-7": { kind: "order", text: "Runs after the release." },
+						"OTTR-7": { kind: "result", text: "my unsaved reason" },
 					},
 				});
 			},
 		);
 	});
 
-	test("clearing a reason's text and saving clears the kept ids' stored reasons", async () => {
+	test("clearing a reason's text and saving clears the stored reason", async () => {
 		await withRoot(
 			waitingCard({
 				dependsWhy: {
@@ -17300,11 +17335,9 @@ describe("Drawer depends editor and Back to todo", () => {
 				});
 				await act(async () => {});
 				expect(posts).toHaveLength(1);
-				// The emptied editor posts an empty map: it must not resurrect the
-				// stored reason, so the server clears it.
 				expect(posts[0]?.body).toEqual({
 					dependsOn: ["OTTR-2", "OTTR-7"],
-					dependsWhy: {},
+					dependsWhy: { "OTTR-2": null },
 				});
 			},
 		);

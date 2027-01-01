@@ -14348,9 +14348,13 @@ export async function createApp(deps: AppDeps) {
 			const body = (await ids.json()) as { error: string };
 			return json(body, 400);
 		}
-		// A reason names an id of the new list. An absent dependsWhy leaves the stored
-		// reasons of the kept ids alone: the store's write belt prunes the removed ones.
-		const why = validateDependsWhyParam(r.body.dependsWhy, ids);
+		// A reason names an id of the new list. The request holds only the changed reasons,
+		// so a stale drawer never overwrites a reason that another person saved meanwhile.
+		const why = validateDependsWhyParam(
+			r.body.dependsWhy,
+			ids,
+			task.dependsWhy,
+		);
 		if (!why.ok) return json({ error: why.error }, 400);
 		if (ids.includes(task.id))
 			return json({ error: "dependsOn cannot include the task itself" }, 400);
@@ -14383,10 +14387,7 @@ export async function createApp(deps: AppDeps) {
 			);
 			if (cyclic.length > 0)
 				return json({ error: "dependsOn would form a cycle" }, 400);
-			await updateSnapshot(e, task, {
-				dependsOn: ids,
-				...(why.why !== null && { dependsWhy: why.why }),
-			});
+			await updateSnapshot(e, task, { dependsOn: ids, dependsWhy: why.why });
 			return null;
 		});
 		if (refused !== null) return refused;

@@ -2802,6 +2802,22 @@ describe("applyEvent", () => {
 		result: { content: [{ type: "text", text }] },
 	});
 
+	test("a report with one wrong-shaped reason keeps its outcome and its dependencies", () => {
+		const s = newEventState();
+		const report = {
+			status: "needs_you",
+			summary: "holding",
+			dependsOn: ["OTTR-1"],
+		};
+		const dependsWhy = { "OTTR-1": { kind: "order", text: 5 } };
+		feed(
+			s,
+			reportStart("r1", { ...report, dependsWhy }),
+			reportEnd("r1", false, "ok"),
+		);
+		expect(s.outcome).toMatchObject(report);
+	});
+
 	test("a propose_task call is captured with its model when it ends; the last succeeded call wins", () => {
 		const s = newEventState();
 		// A start alone records nothing: the end event decides the call.

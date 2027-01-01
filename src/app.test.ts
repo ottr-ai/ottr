@@ -20131,6 +20131,34 @@ describe("dependsOn edit and back to todo (OTTR-1318)", () => {
 		}
 	});
 
+	test("a request changes only the reasons it names, and null clears one", async () => {
+		const s = await setup("p-dep1318-why-clear");
+		try {
+			const m = await mount({ projects: s.projects });
+			const a = await s.store.createTask("a");
+			const b = await s.store.createTask("b");
+			const card = await s.store.createTask("waits for both");
+			const why: DependsWhyMap = {
+				[a.id]: { kind: "result", text: "reads its table" },
+				[b.id]: { kind: "order", text: "the user wants it" },
+			};
+			const dependsOn = [a.id, b.id];
+			await s.store.updateTask(card.id, { dependsOn, dependsWhy: why });
+			const send = async (dependsWhy: object) => {
+				const res = await m.call(dependsOnRoute(s.entry.name, card.id), {
+					dependsOn,
+					dependsWhy,
+				});
+				expect(res.status).toBe(200);
+				return (await s.store.getTask(card.id))!.dependsWhy;
+			};
+			expect(await send({ [a.id]: null })).toEqual({ [b.id]: why[b.id]! });
+			expect(await send({ [b.id]: null })).toBeNull();
+		} finally {
+			s.cleanup();
+		}
+	});
+
 	test("posting a full dependsWhy map replaces the stored map", async () => {
 		const s = await setup("p-dep1318-why-replace");
 		try {

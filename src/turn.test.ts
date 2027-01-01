@@ -29780,6 +29780,34 @@ describe("turn dep hold (report_outcome dependsOn)", () => {
 		expect(log).toContain("! report_outcome's dependsWhy dropped other");
 	});
 
+	test("a report changes only the reasons of the ids it lists", async () => {
+		let depId = "";
+		let oldId = "";
+		const why = { kind: "result" as const, text: "needs its merged output" };
+		const { store, loop } = await depCase(
+			() => [depId],
+			() => ({ [depId]: why, [oldId]: { kind: "order", text: "another" } }),
+		);
+		const old = await store.createTask("an older blocker");
+		oldId = old.id;
+		const dep = await store.createTask("the blocker");
+		depId = dep.id;
+		const task = await store.createTask("work please");
+		const kept = { kind: "file" as const, text: "owns the failing spec" };
+		await store.updateTask(task.id, {
+			dependsOn: [old.id],
+			dependsWhy: { [old.id]: kept },
+		});
+		await loop.runTurn(store.name, task.id);
+		expect((await store.getTask(task.id))!.dependsWhy).toEqual({
+			[old.id]: kept,
+			[dep.id]: why,
+		});
+		expect(await logText(store, task.id)).toContain(
+			`! report_outcome's dependsWhy dropped ${old.id}`,
+		);
+	});
+
 	test("a cyclic-dropped dep id gains no reason", async () => {
 		let reported = "";
 		let reportedWhy: Outcome["dependsWhy"];

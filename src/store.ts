@@ -6081,7 +6081,7 @@ export class ProjectStore {
 			// that moves state away from needs_you drops both columns, whatever the
 			// caller passed, so no scattered leave-from-park writer can keep a stale
 			// wait active and re-arm an automatic resume on the card's next park.
-			const effective: TaskPatch =
+			let effective: TaskPatch =
 				patch.state !== undefined && patch.state !== "needs_you"
 					? { ...patch, resumeAfter: null, resumeWhenDone: null }
 					: patch;
@@ -6091,14 +6091,17 @@ export class ProjectStore {
 			// removed ids' reasons from the map the row will hold, and a dependsWhy patch is
 			// pruned to the row's patched dependsOn. The routes already refuse a dependsWhy id
 			// outside dependsOn with 400; this belt keeps the invariant for writers that
-			// cannot answer 400. Nothing is written when the pruned map equals the stored one.
+			// cannot answer 400.
 			if (patch.dependsOn !== undefined || patch.dependsWhy !== undefined) {
 				const prunedWhy = pruneDependsWhy(
 					patch.dependsWhy !== undefined ? patch.dependsWhy : before.dependsWhy,
 					patch.dependsOn ?? before.dependsOn,
 				);
-				if (JSON.stringify(prunedWhy) !== JSON.stringify(before.dependsWhy))
-					effective.dependsWhy = prunedWhy;
+				if (
+					patch.dependsWhy !== undefined ||
+					JSON.stringify(prunedWhy) !== JSON.stringify(before.dependsWhy)
+				)
+					effective = { ...effective, dependsWhy: prunedWhy };
 			}
 			for (const key of Object.keys(TASK_COLUMNS) as (keyof TaskPatch)[]) {
 				const value = effective[key];

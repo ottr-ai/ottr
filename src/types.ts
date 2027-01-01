@@ -675,26 +675,32 @@ export function pruneDependsWhy(
 }
 
 /** Route validation of a request's dependsWhy (docs/specs/project-supervisor.md part 2):
- *  an object of dependsOn id → { kind, text }. An id outside dependsOn, an unknown kind,
- *  or a blank or over-long text refuses with the reason. Absent reads as null (the caller
- *  that posts it posts the full edited map). */
+ *  the changes to the `stored` reasons, as an object of dependsOn id → { kind, text }, or
+ *  → null to clear that reason. An id outside dependsOn, an unknown kind, or a blank or
+ *  over-long text refuses with the reason. `why` is the whole map to store. */
 export function validateDependsWhyParam(
 	value: unknown,
 	dependsOn: readonly string[],
+	stored: DependsWhyMap | null = null,
 ): { ok: true; why: DependsWhyMap | null } | { ok: false; error: string } {
-	if (value === undefined || value === null) return { ok: true, why: null };
+	if (value === undefined || value === null)
+		return { ok: true, why: pruneDependsWhy(stored, dependsOn) };
 	if (typeof value !== "object" || Array.isArray(value))
 		return {
 			ok: false,
 			error: "dependsWhy must be an object of task id → { kind, text }",
 		};
-	const out: DependsWhyMap = {};
+	const out: DependsWhyMap = { ...stored };
 	for (const [id, entry] of Object.entries(value as Record<string, unknown>)) {
 		if (!dependsOn.includes(id))
 			return {
 				ok: false,
 				error: `dependsWhy names ${id}, which is not in dependsOn`,
 			};
+		if (entry === null) {
+			delete out[id];
+			continue;
+		}
 		const why = parseDependsWhyEntry(entry);
 		if (why === null)
 			return {
@@ -703,7 +709,7 @@ export function validateDependsWhyParam(
 			};
 		out[id] = why;
 	}
-	return { ok: true, why: Object.keys(out).length > 0 ? out : null };
+	return { ok: true, why: pruneDependsWhy(out, dependsOn) };
 }
 
 export interface Task {
