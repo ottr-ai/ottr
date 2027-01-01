@@ -434,20 +434,16 @@ Earlier blockers:
 ${o.earlier.map((b) => `${b.id}. ${b.finding}\n   consequence: ${b.consequence ?? "unknown"}\n   quote: ${b.quote}`).join("\n")}
 `;
 	// One budget across the messages (OTTR-1704): fill it from the newest message to
-	// the oldest one. A message that fits rides complete; an older one that does not
-	// fit is cut after 2,000 characters with "…", and its cut spends the 2,000
-	// characters plus the ellipsis from the budget. The prompt order stays oldest first.
+	// the oldest one. A message that fits rides complete, and so does each one of up to
+	// 2,000 characters; any other one is cut there with "…". Each message spends what it
+	// shows. The prompt order stays oldest first.
 	const shown = o.replies.map(() => "");
 	let left = WORK_CHECK_PROMPT_REPLIES_MAX;
 	for (let i = shown.length - 1; i >= 0; i--) {
 		const r = o.replies[i]!;
-		if (r.length <= left) {
-			shown[i] = r;
-			left -= r.length;
-		} else {
-			shown[i] = `${r.slice(0, 2000)}…`;
-			left -= 2001;
-		}
+		const text = r.length <= Math.max(left, 2000) ? r : `${r.slice(0, 2000)}…`;
+		shown[i] = text;
+		left -= text.length;
 	}
 	const replies =
 		o.replies.length === 0
@@ -554,6 +550,8 @@ export function isWorkCheckRethinkDirection(direction: string): boolean {
 	const end = direction.indexOf("), so the fixes ", at);
 	if (end < 0) return false;
 	const counts = direction.slice(at + " (blockers per check: ".length, end);
+	// The board writes numbers there; anything else is the note of a human.
+	if (!/^\d+(, \d+)*$/.test(counts)) return false;
 	return (
 		direction === workCheckRethinkDirection("cap", counts) ||
 		direction === workCheckRethinkDirection("flat", counts)

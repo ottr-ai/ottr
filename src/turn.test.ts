@@ -95,7 +95,6 @@ import {
 	WORK_CHECK_MAX_SENDBACKS,
 	WORK_CHECK_SENDBACK_OPENING,
 	workCheckOpenBlockers,
-	workCheckRethinkDirection,
 	workCheckSendBack,
 } from "./prompts.ts";
 import { openPullRequest } from "./prs.ts";
@@ -25510,15 +25509,17 @@ describe("work card check", () => {
 					...base,
 					at: 1,
 					outcome: "blockers" as const,
-					// Both rethink forms the board stamps, built by the same builder
-					// the board stamps with (OTTR-1704 finding 31).
-					direction: workCheckRethinkDirection("cap", "1"),
+					// Both rethink forms the board stamps, as literal text: a stored card
+					// keeps the old wording when the builder changes it (OTTR-1704).
+					direction:
+						"The check still finds open blockers after 3 send-backs (blockers per check: 4, 1), so the fixes may share a wrong premise. Before you fix one more instance: write down the premise that your fixes share, test the premise against the blockers above, and replace the approach when the premise is wrong.",
 				},
 				{
 					...base,
 					at: 2,
 					outcome: "blockers" as const,
-					direction: workCheckRethinkDirection("flat", "1"),
+					direction:
+						"The blocker count did not drop over the last send-backs (blockers per check: 1), so the fixes share a wrong premise. Before you fix one more instance: write down the premise that your fixes share, test the premise against the blockers above, and replace the approach when the premise is wrong.",
 				},
 			] as Task["workCheckLog"],
 		});

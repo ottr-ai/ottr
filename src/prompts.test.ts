@@ -12,6 +12,7 @@ import {
 	inboxSweepPrompt,
 	isProposalReason,
 	isRetroProposalReason,
+	isWorkCheckRethinkDirection,
 	mergePrompt,
 	PROPOSE_TOOL_DESCRIPTION,
 	PROPOSED_REASON_PREFIX,
@@ -38,6 +39,7 @@ import {
 	WORK_CHECK_MAX_SENDBACKS,
 	workCheckOpenBlockers,
 	workCheckPrompt,
+	workCheckRethinkDirection,
 	workCheckSendBack,
 	workCheckSplitPrompt,
 	workPrompt,
@@ -945,6 +947,23 @@ describe("workCheckPrompt", () => {
 		expect(prompt.indexOf(`3. ${fullThree}`)).toBeLessThan(
 			prompt.indexOf(`4. ${newest}`),
 		);
+	});
+
+	test("a short message past the budget rides complete, without a cut mark", () => {
+		const prompt = workCheckPrompt({
+			...input,
+			replies: ["rename the flag", "x".repeat(59_990)],
+		});
+		expect(prompt).toContain("\n1. rename the flag\n2. xxx");
+	});
+
+	test("only numbers in the count field make a text the board's own rethink", () => {
+		const text = workCheckRethinkDirection("cap", "18, 6");
+		expect(isWorkCheckRethinkDirection(text)).toBe(true);
+		for (const typed of ["none, I accept all of them", "18, 6 but merge it"])
+			expect(isWorkCheckRethinkDirection(text.replace("18, 6", typed))).toBe(
+				false,
+			);
 	});
 
 	test("short messages render exactly as before the budget", () => {
