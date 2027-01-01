@@ -212,6 +212,14 @@ export async function runSandboxJob(
 		await writeFile(targetTar, archive.stdout);
 		dirCreated = true;
 	} catch (err) {
+		// OTTR-1693: a failed or partial staging write must not leave the tar
+		// behind (the disk-full case is where this leak bites hardest). The
+		// cleanup failure keeps the real error.
+		try {
+			rmSync(targetTar, { force: true });
+		} catch {
+			// nothing more to clean
+		}
 		const why = err instanceof Error ? err.message : String(err);
 		return { ok: false, error: `cannot write ${targetTar} (${why})` };
 	}
@@ -330,9 +338,16 @@ export async function runSandboxJob(
 		return { ok: true, result };
 	} finally {
 		// The runner read the tar while its VM ran; the answer means the job is
-		// over, so the staged archive (node_modules included) can go.
-		if (o.cleanupDir === true && dirCreated)
-			rmSync(runDir, { recursive: true, force: true });
+		// over. OTTR-1693: every exit past the staging write deletes the staged
+		// archive (node_modules included) — a success, an error answer, an
+		// unreachable runner, a failed append — so a job leaves only its small
+		// result on the disk. cleanupDir (the root test gate) still removes the
+		// whole run dir.
+		if (dirCreated) {
+			if (o.cleanupDir === true)
+				rmSync(runDir, { recursive: true, force: true });
+			else rmSync(targetTar, { force: true });
+		}
 	}
 }
 

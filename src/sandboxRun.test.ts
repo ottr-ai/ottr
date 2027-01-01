@@ -119,6 +119,30 @@ function fakeFetch(
 	}) as unknown as typeof fetch;
 	return { fetchImpl, seen };
 }
+// The same fake, replaying the runner's read timeline: it reads the staged
+// tar's bytes while the "job" runs, before it answers. The real runner reads
+// the tar only until its VM exits, and the answer deletes the tar
+// (OTTR-1693), so a post-answer read would test a file that no longer exists.
+function fakeRunnerFetch(
+	status: number,
+	body: string,
+): {
+	fetchImpl: typeof fetch;
+	seen: FetchCapture[];
+	tarAtJobTime: Uint8Array[];
+} {
+	const inner = fakeFetch(status, body);
+	const tarAtJobTime: Uint8Array[] = [];
+	const fetchImpl = (async (url: string | URL, init: RequestInit) => {
+		const answer = await inner.fetchImpl(url, init);
+		// The staged tar's path rides the request body the caller built.
+		const body = JSON.parse(String(init.body)) as { targetTar?: string };
+		if (typeof body.targetTar === "string")
+			tarAtJobTime.push(new Uint8Array(readFileSync(body.targetTar)));
+		return answer;
+	}) as unknown as typeof fetch;
+	return { fetchImpl, seen: inner.seen, tarAtJobTime };
+}
 
 // Tmp data roots, each removed after its test even when an assertion fails.
 const tmpRoots: string[] = [];
@@ -174,7 +198,10 @@ afterAll(() => {
 describe("runSandboxJob", () => {
 	test("packs the checkout, posts the job, and returns the runner's answer", async () => {
 		const root = tmpRoot();
-		const { fetchImpl, seen } = fakeFetch(200, JSON.stringify(guestResponse));
+		const { fetchImpl, seen, tarAtJobTime } = fakeRunnerFetch(
+			200,
+			JSON.stringify(guestResponse),
+		);
 		const spawned: string[][] = [];
 		const spawnImpl: ProcSpawn = async (argv) => {
 			spawned.push(argv);
@@ -232,10 +259,86 @@ describe("runSandboxJob", () => {
 			cwd: "/target/src",
 			collect: ["tmp/poc.txt"],
 		});
-		// The packed tar reached the run dir byte for byte.
-		expect(new Uint8Array(readFileSync(body.targetTar))).toEqual(TAR);
+		// The packed tar reached the run dir byte for byte, and the fake runner
+		// read exactly those bytes while the job ran.
+		expect(tarAtJobTime[0]).toEqual(TAR);
 		if (!res.ok) throw new Error("expected the runner's answer");
 		expect(res.result.resultSource).toBe("guest");
+		// OTTR-1693: the answer ends the job. The staged copy goes; the run dir
+		// stays, keeping what the runner wrote beside the tar (result.json).
+		expect(existsSync(body.targetTar)).toBe(false);
+		expect(
+			existsSync(
+				join(root, "ottr", "validate-jobs", "val-1763000000-cafebabe"),
+			),
+		).toBe(true);
+	});
+
+	test("the answer deletes target.tar and keeps the runner's result.json", async () => {
+		const root = tmpRoot();
+		const jobDir = join(root, "ottr", "validate-jobs", "val-1763000000-result");
+		const fetchImpl = (async () => {
+			// The real runner writes result.json beside the staged tar while its
+			// VM runs, then answers; the fake replays that order.
+			writeFileSync(join(jobDir, "result.json"), '{"selfCheck":{"ok":true}}');
+			return new Response(JSON.stringify(guestResponse), { status: 200 });
+		}) as unknown as typeof fetch;
+		const res = await runSandboxJob({
+			project: "ottr",
+			argv: ["true"],
+			fetchImpl,
+			spawnImpl: spawnOk,
+			env: jobEnv(),
+			dataRoot: root,
+			idFactory: () => "val-1763000000-result",
+		});
+		expect(res.ok).toBe(true);
+		expect(existsSync(join(jobDir, "target.tar"))).toBe(false);
+		expect(readFileSync(join(jobDir, "result.json"), "utf8")).toBe(
+			'{"selfCheck":{"ok":true}}',
+		);
+	});
+
+	test("an error answer deletes target.tar too", async () => {
+		const root = tmpRoot();
+		const jobDir = join(root, "ottr", "validate-jobs", "val-1763000000-err");
+		const fetchImpl = (async () => {
+			writeFileSync(join(jobDir, "result.json"), '{"error":"job failed"}');
+			return new Response("500: internal", { status: 500 });
+		}) as unknown as typeof fetch;
+		const res = await runSandboxJob({
+			project: "ottr",
+			argv: ["true"],
+			fetchImpl,
+			spawnImpl: spawnOk,
+			env: jobEnv(),
+			dataRoot: root,
+			idFactory: () => "val-1763000000-err",
+		});
+		if (res.ok) throw new Error("expected a refusal");
+		expect(res.error).toContain("500");
+		expect(existsSync(join(jobDir, "target.tar"))).toBe(false);
+		expect(existsSync(join(jobDir, "result.json"))).toBe(true);
+	});
+
+	test("an unreachable runner deletes target.tar too", async () => {
+		const root = tmpRoot();
+		const jobDir = join(root, "ottr", "validate-jobs", "val-1763000000-dead");
+		const fetchImpl = (async () => {
+			throw new Error("connect ECONNREFUSED 10.0.0.1:8080");
+		}) as unknown as typeof fetch;
+		const res = await runSandboxJob({
+			project: "ottr",
+			argv: ["true"],
+			fetchImpl,
+			spawnImpl: spawnOk,
+			env: jobEnv(),
+			dataRoot: root,
+			idFactory: () => "val-1763000000-dead",
+		});
+		if (res.ok) throw new Error("expected a refusal");
+		expect(res.error).toContain("unreachable");
+		expect(existsSync(join(jobDir, "target.tar"))).toBe(false);
 	});
 
 	test("packs the checkout's installed node_modules after the tree (OTTR-1167)", async () => {
@@ -254,7 +357,18 @@ describe("runSandboxJob", () => {
 		writeFileSync(hardFirst, "AAA");
 		linkSync(hardFirst, join(checkout, "node_modules", "pkg", "b.bin"));
 
-		const { fetchImpl, seen } = fakeFetch(200, JSON.stringify(guestResponse));
+		const packed = join(
+			root,
+			"ottr",
+			"validate-jobs",
+			"val-1763000000-nmpack",
+			"target.tar",
+		);
+		const members = new Map<
+			string,
+			{ type: string; bytes?: Uint8Array; linkname?: string }
+		>();
+		const seen: FetchCapture[] = [];
 		const spawned: string[][] = [];
 		// The fake archive stands in for git; the real tar binary does the append,
 		// so the assertions below prove the packed bytes with the runner's own
@@ -268,6 +382,28 @@ describe("runSandboxJob", () => {
 			const stderr = await new Response(proc.stderr).text();
 			return { code: await proc.exited, stdout: new Uint8Array(), stderr };
 		};
+		// The runner unpacks the staged tar while its VM runs; the answer comes
+		// after, and the answer deletes the tar (OTTR-1693). The packed bytes are
+		// read here, on the runner's own timeline, with the runner's own reader.
+		const fetchImpl = (async (url: string | URL, init: RequestInit) => {
+			seen.push({ url: String(url), init });
+			await readTar(Bun.file(packed).stream(), async (m, data) => {
+				if (m.type === "0") {
+					const chunks: Uint8Array[] = [];
+					for await (const c of data) chunks.push(c);
+					const all = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+					let off = 0;
+					for (const c of chunks) {
+						all.set(c, off);
+						off += c.length;
+					}
+					members.set(m.name, { type: m.type, bytes: all });
+				} else {
+					members.set(m.name, { type: m.type, linkname: m.linkname });
+				}
+			});
+			return new Response(JSON.stringify(guestResponse), { status: 200 });
+		}) as unknown as typeof fetch;
 		const res = await runSandboxJob({
 			project: "ottr",
 			argv: ["true"],
@@ -301,32 +437,6 @@ describe("runSandboxJob", () => {
 				"node_modules",
 			],
 		]);
-		const packed = join(
-			root,
-			"ottr",
-			"validate-jobs",
-			"val-1763000000-nmpack",
-			"target.tar",
-		);
-		const members = new Map<
-			string,
-			{ type: string; bytes?: Uint8Array; linkname?: string }
-		>();
-		await readTar(Bun.file(packed).stream(), async (m, data) => {
-			if (m.type === "0") {
-				const chunks: Uint8Array[] = [];
-				for await (const c of data) chunks.push(c);
-				const all = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
-				let off = 0;
-				for (const c of chunks) {
-					all.set(c, off);
-					off += c.length;
-				}
-				members.set(m.name, { type: m.type, bytes: all });
-			} else {
-				members.set(m.name, { type: m.type, linkname: m.linkname });
-			}
-		});
 		// The tracked tree stays first, the dependency tree follows it.
 		expect(members.get("package.json")?.type).toBe("0");
 		const text = (name: string): string =>
@@ -344,6 +454,8 @@ describe("runSandboxJob", () => {
 			linkname: "pkg/native.node",
 		});
 		expect(seen.length).toBe(1);
+		// The answer deleted the staged copy (OTTR-1693).
+		expect(existsSync(packed)).toBe(false);
 	});
 
 	// VELV-421 (OTTR-1504): every per-project turn gid is above 2097151, the
@@ -367,7 +479,35 @@ describe("runSandboxJob", () => {
 				chownSync(p, 0, bigGid);
 			expect(statSync(join(pkg, "index.js")).gid).toBe(bigGid);
 			const archiveBytes = gitArchiveLike(checkout);
-			const { fetchImpl, seen } = fakeFetch(200, JSON.stringify(guestResponse));
+			const packed = join(
+				root,
+				"ottr",
+				"validate-jobs",
+				"val-1763000000-biggid",
+				"target.tar",
+			);
+			const out = join(root, "unpacked");
+			let list: string[] = [];
+			// The runner unpacks and inspects the staged tar while its VM runs;
+			// the answer deletes the tar (OTTR-1693), so the checks ride the
+			// runner's own timeline.
+			const fetchImpl = (async () => {
+				mkdirSync(out);
+				const unpack = Bun.spawnSync(["tar", "-xf", packed, "-C", out]);
+				expect(unpack.exitCode).toBe(0);
+				expect(readFileSync(join(out, "package.json"), "utf8")).toBe(
+					'{"name":"p"}\n',
+				);
+				expect(
+					readFileSync(join(out, "node_modules", "pkg", "index.js"), "utf8"),
+				).toBe("module.exports = 1;\n");
+				// Every appended member carries the owner a ustar header can store.
+				list = Bun.spawnSync(["tar", "-tv", "--numeric-owner", "-f", packed])
+					.stdout.toString()
+					.split("\n")
+					.filter((l) => l.includes("node_modules"));
+				return new Response(JSON.stringify(guestResponse), { status: 200 });
+			}) as unknown as typeof fetch;
 			const res = await runSandboxJob({
 				project: "ottr",
 				argv: ["true"],
@@ -385,37 +525,10 @@ describe("runSandboxJob", () => {
 				idFactory: () => "val-1763000000-biggid",
 			});
 			if (!res.ok) throw new Error(res.error);
-			expect(seen.length).toBe(1);
-			const packed = join(
-				root,
-				"ottr",
-				"validate-jobs",
-				"val-1763000000-biggid",
-				"target.tar",
-			);
-			const out = join(root, "unpacked");
-			mkdirSync(out);
-			const unpack = Bun.spawnSync(["tar", "-xf", packed, "-C", out]);
-			expect(unpack.exitCode).toBe(0);
-			expect(readFileSync(join(out, "package.json"), "utf8")).toBe(
-				'{"name":"p"}\n',
-			);
-			expect(
-				readFileSync(join(out, "node_modules", "pkg", "index.js"), "utf8"),
-			).toBe("module.exports = 1;\n");
-			// Every appended member carries the owner a ustar header can store.
-			const list = Bun.spawnSync([
-				"tar",
-				"-tv",
-				"--numeric-owner",
-				"-f",
-				packed,
-			])
-				.stdout.toString()
-				.split("\n")
-				.filter((l) => l.includes("node_modules"));
 			expect(list.length).toBe(3);
 			for (const line of list) expect(line).toContain(" 0/0 ");
+			// The answer deleted the staged copy (OTTR-1693).
+			expect(existsSync(packed)).toBe(false);
 		},
 	);
 
@@ -423,7 +536,10 @@ describe("runSandboxJob", () => {
 		const root = tmpRoot();
 		const checkout = join(root, "checkout");
 		mkdirSync(checkout, { recursive: true });
-		const { fetchImpl, seen } = fakeFetch(200, JSON.stringify(guestResponse));
+		const { fetchImpl, seen, tarAtJobTime } = fakeRunnerFetch(
+			200,
+			JSON.stringify(guestResponse),
+		);
 		const spawned: string[][] = [];
 		const archiveBytes = new Uint8Array([1, 2, 3, 4]);
 		const res = await runSandboxJob({
@@ -443,19 +559,19 @@ describe("runSandboxJob", () => {
 		expect(spawned).toEqual([["git", "-C", checkout, "archive", "--", "HEAD"]]);
 		// No runner call, and the packed tar is the archive alone, byte for byte.
 		expect(seen.length).toBe(1);
+		expect(tarAtJobTime[0]).toEqual(archiveBytes);
+		// The answer deleted the staged copy (OTTR-1693).
 		expect(
-			new Uint8Array(
-				readFileSync(
-					join(
-						root,
-						"ottr",
-						"validate-jobs",
-						"val-1763000000-nonm",
-						"target.tar",
-					),
+			existsSync(
+				join(
+					root,
+					"ottr",
+					"validate-jobs",
+					"val-1763000000-nonm",
+					"target.tar",
 				),
 			),
-		).toEqual(archiveBytes);
+		).toBe(false);
 	});
 
 	test("a failed tar append fails the job before any runner call", async () => {
@@ -485,6 +601,10 @@ describe("runSandboxJob", () => {
 		expect(res.error).toContain("Cannot open");
 		// A job whose dependencies could not pack must not run half-packed.
 		expect(seen.length).toBe(0);
+		// OTTR-1693: the half-packed staged tar goes with the failure.
+		const jobsDir = join(root, "ottr", "validate-jobs");
+		const job = readdirSync(jobsDir)[0]!;
+		expect(existsSync(join(jobsDir, job, "target.tar"))).toBe(false);
 	});
 
 	test("defaults cwd to /target and omits an empty collect", async () => {
@@ -782,7 +902,21 @@ test("a dashed ref cannot reach git as an option: the spawn puts -- before it", 
 test("OTTR_DATA_DIR moves the target tar out of /data", async () => {
 	const dataRoot = mkdtempSync(join(tmpdir(), "ottr-sbx-dataroot-"));
 	try {
-		const { fetchImpl } = fakeFetch(200, JSON.stringify(guestResponse));
+		const jobDir = join(
+			dataRoot,
+			"ottr",
+			"validate-jobs",
+			"val-1763000000-dataroot",
+		);
+		let stagedBytes = 0;
+		// The runner reads the staged tar while the job runs, before the answer;
+		// the read here proves the tar landed under OTTR_DATA_DIR.
+		const fetchImpl = (async (_url: string | URL, init: RequestInit) => {
+			const body = JSON.parse(String(init.body)) as { targetTar: string };
+			expect(body.targetTar).toBe(join(jobDir, "target.tar"));
+			stagedBytes = readFileSync(body.targetTar).length;
+			return new Response(JSON.stringify(guestResponse), { status: 200 });
+		}) as unknown as typeof fetch;
 		const res = await runSandboxJob({
 			project: "ottr",
 			argv: ["true"],
@@ -797,17 +931,9 @@ test("OTTR_DATA_DIR moves the target tar out of /data", async () => {
 			idFactory: () => "val-1763000000-dataroot",
 		});
 		expect(res.ok).toBe(true);
-		expect(
-			readFileSync(
-				join(
-					dataRoot,
-					"ottr",
-					"validate-jobs",
-					"val-1763000000-dataroot",
-					"target.tar",
-				),
-			).length,
-		).toBeGreaterThan(0);
+		expect(stagedBytes).toBeGreaterThan(0);
+		// The answer deleted the staged copy (OTTR-1693).
+		expect(existsSync(join(jobDir, "target.tar"))).toBe(false);
 	} finally {
 		rmSync(dataRoot, { recursive: true, force: true, maxRetries: 5 });
 	}

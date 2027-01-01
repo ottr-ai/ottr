@@ -4,6 +4,8 @@ import {
 	chmodSync,
 	chownSync,
 	existsSync,
+	lstatSync,
+	lutimesSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -22,6 +24,7 @@ import {
 	SWEEP_CLOCK_SKEW_MS,
 	sweepTmpDirs,
 	sweepTmpDirsLogged,
+	sweepValidateTargetTars,
 	touchRunMarker,
 	touchRunMarkers,
 } from "./tmpsweep.ts";
@@ -387,5 +390,86 @@ describe("scratch liveness markers (OTTR-1295)", () => {
 	afterAll(() => {
 		for (const p of [root, procRoot])
 			rmSync(p, { recursive: true, force: true });
+	});
+});
+
+// OTTR-1693: the hourly pass over the validate-jobs staging dirs. A job's
+// staged project copy (target.tar) goes a day after its mtime; everything
+// else in the tree — the runner's result.json, links, other names, other
+// folder kinds and depths — stays.
+describe("sweepValidateTargetTars", () => {
+	const root = mkdtempSync(join(tmpdir(), "sweepvaljobs-"));
+	const old = Date.now() / 1000 - 25 * 60 * 60;
+
+	const stage = (
+		project: string,
+		job: string,
+		name: string,
+		bytes: string,
+	): string => {
+		const dir = join(root, project, "validate-jobs", job);
+		mkdirSync(dir, { recursive: true });
+		const p = join(dir, name);
+		writeFileSync(p, bytes);
+		return p;
+	};
+
+	afterAll(() => {
+		rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+	});
+
+	test("a day-old target.tar goes; fresh copies, results, links and other folders stay", () => {
+		const goneTar = stage("proj", "oldjob", "target.tar", "TARBYTES");
+		utimesSync(goneTar, old, old);
+		// A copy from the last hour stays.
+		stage("proj", "freshjob", "target.tar", "FRESH");
+		// A result.json of the same age is never the sweep's target.
+		const oldResult = stage("proj", "withresult", "result.json", '{"ok":1}');
+		utimesSync(oldResult, old, old);
+		// A symlink named target.tar stays, and the file it points to with it.
+		const link = join(root, "proj", "validate-jobs", "linkjob", "target.tar");
+		mkdirSync(join(root, "proj", "validate-jobs", "linkjob"), {
+			recursive: true,
+		});
+		symlinkSync(oldResult, link);
+		lutimesSync(link, old, old);
+		// A tar in another job kind, a tar with no job folder, and a tar nested
+		// deeper than the job folder all stay; a non-directory root entry and a
+		// project without validate-jobs skip without an error.
+		const probeDir = join(root, "proj", "omp-probe-jobs", "oldjob");
+		mkdirSync(probeDir, { recursive: true });
+		const probeTar = join(probeDir, "target.tar");
+		writeFileSync(probeTar, "PROBE");
+		utimesSync(probeTar, old, old);
+		const flatTar = join(root, "proj", "validate-jobs", "target.tar");
+		writeFileSync(flatTar, "FLAT");
+		utimesSync(flatTar, old, old);
+		const deepDir = join(root, "proj", "validate-jobs", "deepjob", "sub");
+		mkdirSync(deepDir, { recursive: true });
+		const deepTar = join(deepDir, "target.tar");
+		writeFileSync(deepTar, "DEEP");
+		utimesSync(deepTar, old, old);
+		mkdirSync(join(root, "novjobs"));
+		writeFileSync(join(root, "stray"), "not a project dir");
+
+		const swept = sweepValidateTargetTars(root);
+
+		expect(swept.map((e) => e.path)).toEqual([goneTar]);
+		expect(existsSync(goneTar)).toBe(false);
+		expect(
+			existsSync(join(root, "proj", "validate-jobs", "freshjob", "target.tar")),
+		).toBe(true);
+		expect(existsSync(oldResult)).toBe(true);
+		expect(readFileSync(oldResult, "utf8")).toBe('{"ok":1}');
+		expect(lstatSync(link).isSymbolicLink()).toBe(true);
+		expect(existsSync(link)).toBe(true);
+		expect(readFileSync(link, "utf8")).toBe('{"ok":1}');
+		expect(existsSync(probeTar)).toBe(true);
+		expect(existsSync(flatTar)).toBe(true);
+		expect(existsSync(deepTar)).toBe(true);
+	});
+
+	test("a missing data root returns nothing instead of throwing", () => {
+		expect(sweepValidateTargetTars(join(root, "absent-root"))).toEqual([]);
 	});
 });

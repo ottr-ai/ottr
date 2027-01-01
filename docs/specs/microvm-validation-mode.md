@@ -323,6 +323,16 @@ through the board like `propose_task`:
   `/data/<project>/validate-jobs/<id>/target.tar`, then `POST /validate` with
   the server's own `OTTR_WORKER_TOKEN`. The runner request carries that token
   on the wire only, server-side to server-side.
+- The staged tar does not outlive the job (OTTR-1693). `runSandboxJob` deletes
+  `target.tar` on every exit path after the runner has answered — a success, an
+  error answer, an unreachable runner, a failed tar append — so the run dir
+  keeps the runner's `result.json` and nothing of the packed project. The root
+  test gate's `cleanupDir` still removes the whole run dir. The server's hourly
+  sweep (src/server.ts) deletes a `target.tar` older than 24 h under
+  `<data>/<project>/validate-jobs/<id>/`: a copy from a server that died
+  mid-job, or from before this rule. The sweep removes only a regular file
+  with that exact name directly in a job folder, and follows no link: a
+  symlink named `target.tar` stays.
 - The endpoint answers `200 {"ok":true,"result":<ValidateResponse>}`, or an
   error JSON whose `error` text is the exact blocker the audit records (the
   runner's health reason, an unreachable runner, a failed archive). The tool

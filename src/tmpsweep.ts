@@ -1,10 +1,12 @@
 import {
+	type Dirent,
 	lstatSync,
 	readdirSync,
 	readFileSync,
 	readlinkSync,
 	type Stats,
 	statfsSync,
+	unlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
@@ -262,6 +264,91 @@ export function sweepTmpDirsLogged(
 	const swept = sweepTmpDirs(root, opts);
 	for (const { name, bytes } of swept)
 		console.log(`sweep: removed ${name} (${formatBytes(bytes)})`);
+	return swept;
+}
+
+/** OTTR-1693: what one validate-jobs sweep pass removed: the tar's path, its
+ *  project and job folder under the data root, and its size. */
+export interface SweptValidateTar {
+	project: string;
+	job: string;
+	path: string;
+	bytes: number;
+}
+
+/**
+ * OTTR-1693: a sandbox job's staged project copy must not outlive the job.
+ * runSandboxJob deletes target.tar when the runner answers (src/sandboxRun.ts);
+ * a copy from a server that died mid-job, or from before that rule, stays
+ * until this pass. It removes only a regular file named exactly "target.tar"
+ * directly in a job folder of <dataRoot>/<project>/validate-jobs, and only
+ * when the file's own mtime is at least AGE_MS old. Links are never followed:
+ * a symlink named target.tar, and everything it points to, stays. result.json
+ * and every other name, folder kind (omp-probe-jobs and the rest), and depth
+ * stays. One unreadable or vanished entry skips; the pass never throws, so a
+ * failed item only waits for the next hourly tick.
+ */
+export function sweepValidateTargetTars(dataRoot: string): SweptValidateTar[] {
+	const now = Date.now();
+	const swept: SweptValidateTar[] = [];
+	let projects: Dirent[];
+	try {
+		projects = readdirSync(dataRoot, { withFileTypes: true });
+	} catch {
+		return swept;
+	}
+	for (const project of projects) {
+		if (!project.isDirectory()) continue;
+		let jobs: Dirent[];
+		try {
+			jobs = readdirSync(join(dataRoot, project.name, "validate-jobs"), {
+				withFileTypes: true,
+			});
+		} catch {
+			continue; // no validate-jobs dir, or it vanished mid-pass
+		}
+		for (const job of jobs) {
+			if (!job.isDirectory()) continue;
+			const tarPath = join(
+				dataRoot,
+				project.name,
+				"validate-jobs",
+				job.name,
+				"target.tar",
+			);
+			let st: Stats;
+			try {
+				// lstat: a link named target.tar never counts as the copy.
+				st = lstatSync(tarPath);
+			} catch {
+				continue; // no tar staged here, or it vanished mid-pass
+			}
+			if (!st.isFile() || now - st.mtimeMs < AGE_MS) continue;
+			const bytes = st.size;
+			try {
+				unlinkSync(tarPath);
+			} catch {
+				continue; // busy or gone: the next sweep retries
+			}
+			swept.push({
+				project: project.name,
+				job: job.name,
+				path: tarPath,
+				bytes,
+			});
+		}
+	}
+	return swept;
+}
+
+/** OTTR-1693: the logged validate-jobs pass — the server's boot and hourly tick
+ *  (src/server.ts), so a deleted copy's name and bytes stay on the console. */
+export function sweepValidateTargetTarsLogged(
+	dataRoot: string,
+): SweptValidateTar[] {
+	const swept = sweepValidateTargetTars(dataRoot);
+	for (const { path, bytes } of swept)
+		console.log(`sweep: removed ${path} (${formatBytes(bytes)})`);
 	return swept;
 }
 

@@ -125,7 +125,10 @@ import {
 } from "./store.ts";
 import { createSupervisor } from "./supervisor.ts";
 import { sweepSeenOps } from "./sweepSeen.ts";
-import { sweepTmpDirsLogged } from "./tmpsweep.ts";
+import {
+	sweepTmpDirsLogged,
+	sweepValidateTargetTarsLogged,
+} from "./tmpsweep.ts";
 import { turnEnv } from "./tokens.ts";
 import { envValuesByKind, listedEnvNames } from "./tools.ts";
 import {
@@ -1798,6 +1801,10 @@ const sweepServerTmp = (): void => {
 		)
 		.map((e) => e.startedAt as number);
 	sweepTmpDirsLogged(tmpdir(), { liveTurnStarts: starts });
+	// OTTR-1693: a sandbox job's staged project copy (target.tar) goes when
+	// runSandboxJob ends the job; this pass deletes a copy an older server or a
+	// job on a crashed server left behind, a day after its mtime.
+	sweepValidateTargetTarsLogged(process.env.OTTR_DATA_DIR ?? "/data");
 };
 runWork(() => sweepServerTmp());
 every(() => sweepServerTmp(), 3_600_000);
