@@ -224,15 +224,6 @@ export interface GateSlotGlobalStore {
 		task: string,
 		now: number,
 	): Promise<{ freed: boolean }>;
-	/** OTTR-1671: undoes a fresh grant for a stale merge head and restores the
-	 * queue row with its original requested_at. */
-	gateSlotRequeueHolder(
-		project: string,
-		task: string,
-		turn: number,
-		cls: GateSlotClass,
-		requestedAt: number,
-	): Promise<{ freed: boolean }>;
 	gateSlotClaimHead(
 		project: string,
 		task: string,

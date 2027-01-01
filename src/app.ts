@@ -588,17 +588,18 @@ import {
 } from "./webpush.ts";
 import type { WorkerTarget } from "./workers.ts";
 import {
-	anchoredWorktreeHead,
 	archReviewDelta,
 	branchMergedOrGone,
 	diffStat,
 	diffText,
 	git,
+	gitAnchor,
 	githubUrlFromPin,
 	hasRules,
 	hostedGitAuth,
 	httpsRemote,
 	isGitRepoWithCommit,
+	loadMergeLfs,
 	mergeHeadBehindOrigin,
 	originRemoteUrl,
 	pinnedDefaultBranch,
@@ -606,6 +607,7 @@ import {
 	remoteUrl,
 	removeWorktree,
 	resolveTarget,
+	sealedGit,
 	serverMergePush,
 	setHostedGitAuth,
 	setNetworkGitAuth,
@@ -16769,10 +16771,20 @@ export async function createApp(deps: AppDeps) {
 			// judge it, so grant.
 			if (!resolved.target.startsWith("origin/")) return { verdict: "fresh" };
 			const target = resolved.target.slice("origin/".length);
+			// The card worktree's HEAD through the board's sealed git reader:
+			// the .git pointer chain is checked against the board-derived anchor,
+			// like every other turn-side git read.
 			const head =
 				task.worktree === null
 					? null
-					: await anchoredWorktreeHead(e.path, task.worktree);
+					: await sealedGit(
+							["rev-parse", "--verify", "HEAD^{commit}"],
+							task.worktree,
+							gitAnchor(e.path, task.worktree),
+						).then(
+							(r) => (r.code === 0 ? r.stdout.trim() : null),
+							() => null,
+						);
 			if (head === null)
 				return {
 					verdict: "fault",
@@ -16785,7 +16797,24 @@ export async function createApp(deps: AppDeps) {
 				head,
 			);
 			if (state === "fresh") return { verdict: "fresh" };
-			if (state === "stale") return { verdict: "stale", target };
+			if (state === "stale") {
+				// The turn rebases next, so it needs the fetched tip's LFS
+				// objects (the merge start's load, OTTR-1684). loadMergeLfs never
+				// throws: a failure logs its own line and the answer stays stale.
+				const tip = await git(
+					["rev-parse", "--verify", `refs/remotes/origin/${target}^{commit}`],
+					e.path,
+				)
+					.then((r) => (r.code === 0 ? r.stdout.trim() : null))
+					.catch(() => null);
+				await loadMergeLfs({
+					mainPath: e.path,
+					originUrl: settings.originUrl,
+					tip,
+					log: (line) => gateSlotOps.log?.(`gate-slot ${where}: ${line}`),
+				});
+				return { verdict: "stale", target };
+			}
 			return {
 				verdict: "fault",
 				line: `gate-slot merge head check failed for ${where} against origin/${target}; granting`,
@@ -16843,30 +16872,51 @@ export async function createApp(deps: AppDeps) {
 		const openTurn = await gateSlotOpenTurnOf(e, grant.taskId);
 		if (grant.turn !== openTurn)
 			return json({ error: "this run is no longer the card's live turn" }, 409);
-		// OTTR-1671: the turn kind decides the work below. Only a merge turn
-		// runs the head check, and only it pays the atomic pre-read (whether
-		// this turn already holds the slot — the exact-holder grant skips the
-		// check — and the queue row's request time a stale undo must restore).
-		// A faulting pre-read is null: the stale refusal then cannot restore a
-		// place, so the grant stands (fail-open, like every check fault).
+		// OTTR-1671 (check-first order): the check runs before any store write,
+		// so a stale answer needs no undo — nothing was written. Only a merge
+		// turn can be refused for an outdated head, and only when the look
+		// ahead says the grant would happen now: this turn is no holder (the
+		// exact-holder grant stands untested), the class fits the capacity,
+		// and the queue is empty or this card leads it. The look ahead can
+		// lose a race; then the turn gets the slot without a check, or one
+		// fetch was for nothing — both are accepted. A faulting pre-read logs
+		// one line and grants as today.
 		const turnKind = (await e.store.listTurns(grant.taskId)).find(
 			(t) => t.id === grant.turn,
 		)?.kind;
-		const pre =
-			turnKind === "merge"
-				? await gateSlotOps.global.gateSlotFullState().catch(() => null)
-				: null;
-		const heldBefore =
-			pre?.holders.some(
-				(h) =>
-					h.project === grant.project &&
-					h.task === grant.taskId &&
-					h.turn === grant.turn,
-			) ?? false;
-		const requestedAt =
-			pre?.view.queue.find(
-				(r) => r.project === grant.project && r.task === grant.taskId,
-			)?.requestedAt ?? null;
+		if (turnKind === "merge") {
+			const pre = await gateSlotOps.global
+				.gateSlotFullState()
+				.catch((err: unknown) => {
+					gateSlotOps.log?.(
+						`gate-slot pre-read failed for ${grant.project}/${grant.taskId}: ${errmsg(err)}; granting`,
+					);
+					return null;
+				});
+			if (pre !== null) {
+				const held = pre.holders.some(
+					(h) =>
+						h.project === grant.project &&
+						h.task === grant.taskId &&
+						h.turn === grant.turn,
+				);
+				const mutationActive = pre.holders.some((h) => h.class === "mutation");
+				const fits =
+					cls === "mutation"
+						? pre.holders.length === 0
+						: !mutationActive && pre.holders.length < pre.suiteSlots;
+				const headRow = pre.view.queue[0];
+				const first =
+					headRow === undefined ||
+					(headRow.project === grant.project && headRow.task === grant.taskId);
+				if (!held && fits && first) {
+					const verdict = await mergeSlotHeadState(e, task);
+					if (verdict.verdict === "stale")
+						return json({ status: "stale", target: verdict.target });
+					if (verdict.verdict === "fault") gateSlotOps.log?.(verdict.line);
+				}
+			}
+		}
 		const out = await acquireGateSlot(
 			gateSlotOps,
 			{
@@ -16886,30 +16936,6 @@ export async function createApp(deps: AppDeps) {
 		// granted run instead of parking a card whose slot freed. The record is
 		// best-effort: the grant already took effect, so a failed write logs and the
 		// grant still answers — a 500 would make the agent skip or mishandle its gate.
-		// OTTR-1671: a merge turn does not get the slot for an outdated head.
-		// The exact-holder grant above stands (a turn holding the slot is never
-		// refused); only a fresh grant runs the check, and a queued answer
-		// never fetches. On stale the grant is undone in one store transaction
-		// (the queue row keeps its requested_at, so the card keeps its place)
-		// and no grant record is written: the running turn rebases at once and
-		// asks again. Every fault grants as today and logs one line.
-		if (out.status === "granted" && !heldBefore && turnKind === "merge") {
-			const verdict = await mergeSlotHeadState(e, task);
-			if (verdict.verdict === "stale" && requestedAt !== null) {
-				const undone = await gateSlotOps.global
-					.gateSlotRequeueHolder(
-						grant.project,
-						grant.taskId,
-						grant.turn,
-						cls,
-						requestedAt,
-					)
-					.catch(() => ({ freed: false }));
-				if (undone.freed)
-					return json({ status: "stale", target: verdict.target });
-			}
-			if (verdict.verdict === "fault") gateSlotOps.log?.(verdict.line);
-		}
 		if (out.status === "granted") {
 			try {
 				await e.store.updateTask(grant.taskId, {

@@ -862,45 +862,59 @@ point.
 - A queued card whose head class does not fit waits one extra tick per free
   unit. A claim can be repeated, so the delay is not always one tick.
 
-## The merge head check in the acquire route (OTTR-1671, rework 2027-01-01)
+## The merge head check in the acquire route (OTTR-1671, rework 2027-01-01,
+check-first)
 
 One rule: a merge turn does not get the slot for an outdated head. Source:
 operator supervision 2026-12-24 to 2026-12-27 (OTTR-1540 lost runs to heads
 that went stale in the queue, then rebased and queued again behind main).
+Order: check first, grant after it — nothing needs an undo.
 
-- Where: the acquire route (src/app.ts). The exact-holder grant stands as
-  today: a turn that holds the slot is granted without any other step. A
-  queued answer never fetches; only a request that would be granted does.
+- Where: the acquire route (src/app.ts), before `acquireGateSlot`, only for
+  a merge turn. The route reads the gate's full state once, then checks the
+  head only when the look ahead says the grant would happen now: this turn
+  is no holder, the class fits the capacity, and the queue is empty or this
+  card is its first row. Otherwise the route goes on to `acquireGateSlot`
+  unchanged — a holding turn is granted untested (the exact-holder grant
+  stands), a queued answer never fetches.
+- The stale answer writes nothing: the route answers
+  `{ status: "stale", target }` at once, and a queue row, if there is one,
+  stays exactly as it is — field for field, place and timestamps included.
+- The look ahead can be wrong in a race. Then the turn gets the slot
+  without a check, or one fetch was for nothing. Both are accepted.
 - The check: `resolveTarget` picks the target (the `targetBranch` setting,
   else the captured origin default, else the old chain); a local-only target
   grants. `fetchOriginBranch` fetches the pinned origin, its pointer guard
-  included. The head is the card worktree's HEAD through the anchored
-  pointer walk (`anchoredGitDirs` over `gitAnchor(mainPath, worktreePath)`).
-  The comparison is `git merge-base --is-ancestor
+  included. The head is the card worktree's HEAD through
+  `sealedGit(["rev-parse", "--verify", "HEAD^{commit}"], worktree,
+  gitAnchor(mainPath, worktree))`, like the other turn-side readers. The
+  comparison is `git merge-base --is-ancestor
   refs/remotes/origin/<target> <head>` with the board's own git: exit 0 is
-  fresh, exit 1 is stale. PR mode runs the same check.
-- The stale answer: the route undoes the grant in one store transaction
-  (`gateSlotRequeueHolder`: delete the holder row by its exact triple,
-  restore the queue row with its original `requested_at`), so the card keeps
-  its place, and answers `{ status: "stale", target }`. No grant record is
-  written.
+  fresh, exit 1 is stale. PR mode runs the same check. A turn that fakes
+  its tracking ref gets the slot as today and only wastes its own run —
+  accepted.
+- LFS: on stale, the route loads the fetched tip's missing LFS objects with
+  the merge start's load (`loadMergeLfs`, OTTR-1684), because the turn
+  rebases next. A failure logs one line and the answer stays stale.
 - The tool: on status "stale" it returns "origin/<target> has moved. Rebase
   your branch now, then call gate_slot acquire again. Your place in the
   queue is kept." The running turn rebases at once and calls acquire again.
   No park, no second turn, no budget, no board-queue stamp.
-- Failure is fail-open: every fault (a fetch fault, a git fault, an anchor
-  refusal, an unreadable head, a failed undo) grants as today and logs one
-  line. A merge gate never stops for a network fault.
+- Failure is fail-open: a failed state read or a failed git step (fetch,
+  comparison, head read) logs one line and the route goes on as today. A
+  merge gate never stops for a network fault.
 - Dropped on purpose from the first design
   (/data/ottr/handoffs/OTTR-1671-first-design.patch): holder time limits,
   idle release, heartbeats, settings, a verdict cache, and a work-card
   mutation rule (architecture work may run mutation gates; OTTR-1709 moves
-  suites off the slot). No schema change, no setting, no notice, and no
-  change of src/prompts.ts.
+  suites off the slot). The grant-then-undo order of the first rework is
+  gone with this section: no store write, no undo. No schema change, no
+  setting, no notice, and no change of src/prompts.ts.
 
-Acceptance (sequence tests, real store, real git): an outdated merge head
-answers "stale" and keeps its request time; after the rebase the same turn
-answers "granted"; a holder answers "granted" again although main moved; a
-work turn answers "granted" with an outdated head; a failed fetch grants and
-logs; another card cannot take the slot in between without the normal order;
-the tool prints the stale text and stamps no board-queue hold.
+Acceptance (sequence tests, real store, real git): an empty gate and an
+empty queue with a stale head answers "stale" with no holder and no row; a
+first queue row with a stale head answers "stale" and the row stays the
+same field by field; a holder that asks again is granted without a fetch; a
+turn that is not first in the queue does not fetch; after the rebase the
+same turn answers "granted"; a failed fetch grants and logs; the tool
+prints the stale text and stamps no board-queue hold.

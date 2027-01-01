@@ -5148,32 +5148,6 @@ export async function mergeHeadBehindOrigin(
 	return "fault";
 }
 
-/** The card worktree's HEAD through the board's anchored pointer walk
- * (anchoredGitDirs): the .git pointer chain is checked byte for byte against
- * the board-derived admin entry, and the rev-parse runs with GIT_DIR pinned
- * to that derived entry, so no call re-follows a turn-writable pointer. A
- * refusal, a spawn fault, or an unreadable HEAD answers null; the caller
- * fails open. */
-export async function anchoredWorktreeHead(
-	mainPath: string,
-	worktreePath: string,
-): Promise<string | null> {
-	const checked = await anchoredGitDirs(
-		worktreePath,
-		gitAnchor(mainPath, worktreePath),
-	).catch(() => null);
-	if (checked === null || !("admin" in checked)) return null;
-	try {
-		const r = await git(
-			["--git-dir", checked.admin, "rev-parse", "--verify", "HEAD^{commit}"],
-			mainPath,
-		).catch(() => null);
-		return r !== null && r.code === 0 ? r.stdout.trim() : null;
-	} finally {
-		checked.held.close();
-	}
-}
-
 /**
  * OTTR-394: the server-side fetch that backs an automatic rebase retry. A rejected merge
  * push means origin moved while the merge ran; the queued rebase turn needs a current
