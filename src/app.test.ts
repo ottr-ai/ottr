@@ -39796,6 +39796,49 @@ describe("gate-slot endpoint", () => {
 		}
 	});
 
+	test("a queued acquire answers its stored place when the state read fails", async () => {
+		// OTTR-1699: the estimate's full-state read is best-effort on the
+		// queued path too. The waiter row is already stored when the read runs,
+		// so a failed read answers the stored place without the estimate —
+		// never a 500 for a place the store holds.
+		const holder = await store.createTask("state fault holder", null);
+		const holderTurn = await store.startTurn(holder.id, "work", "gate", null);
+		const waiter = await store.createTask("state fault waiter", null);
+		const waiterTurn = await store.startTurn(waiter.id, "work", "gate", null);
+		const holderToken = runTokens.issue({
+			project: "p1",
+			taskId: holder.id,
+		});
+		const waiterToken = runTokens.issue({ project: "p1", taskId: waiter.id });
+		expect(runTokens.bindTurn(holderToken, holderTurn.id)).toBe(true);
+		expect(runTokens.bindTurn(waiterToken, waiterTurn.id)).toBe(true);
+		const real = gstore.gateSlotFullState.bind(gstore);
+		gstore.gateSlotFullState = async () => {
+			throw new Error("state read down");
+		};
+		try {
+			const hold = await post(
+				"/api/gate-slot/acquire",
+				{ class: "suite" },
+				asRun(holderToken),
+			);
+			expect(await hold.json()).toEqual({ status: "granted" });
+			const res = await post(
+				"/api/gate-slot/acquire",
+				{ class: "suite", waitMs: 0 },
+				asRun(waiterToken),
+			);
+			expect(res.status).toBe(200);
+			expect(await res.json()).toEqual({ status: "queued", position: 2 });
+		} finally {
+			gstore.gateSlotFullState = real;
+			await gstore.gateSlotRelease("p1", holder.id, holderTurn.id, Date.now());
+			await gstore.gateSlotRelease("p1", waiter.id, waiterTurn.id, Date.now());
+			await store.finishTurn(holderTurn.id, { endedAt: Date.now() });
+			await store.finishTurn(waiterTurn.id, { endedAt: Date.now() });
+		}
+	});
+
 	test("the settings change answers 409 while a queue claim is in flight", async () => {
 		// Send-back 3: the pass clears a claimed card's hold after its claim
 		// transaction, so a capacity write in that window could start a card

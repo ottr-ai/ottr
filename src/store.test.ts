@@ -1940,7 +1940,21 @@ describe("gate slot store (OTTR-1387)", () => {
 										) {
 											// The base contract (OTTR-1552 send-back 3): the
 											// holder's own re-acquire is idempotent, any class,
-											// row untouched — no swap, no queued answer.
+											// row untouched — no swap, no queued answer. The one
+											// exception (OTTR-1699): the sole suite holder's
+											// mutation re-request switches the row's class to
+											// mutation and drops the card's own waiter row; the
+											// grant stands.
+											if (
+												holder.class === "suite" &&
+												command.kind === "mutation"
+											) {
+												holder.class = "mutation";
+												queue = queue.filter(
+													(row) =>
+														!(row.project === project && row.task === task),
+												);
+											}
 											status = "granted";
 										} else if (
 											holder === null &&

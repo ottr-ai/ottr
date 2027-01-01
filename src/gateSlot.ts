@@ -46,10 +46,12 @@ export type GateSlotAcquireResult =
 	{ status: "granted" } | { status: "queued"; position: number };
 
 /** The acquire route's answer: a queued answer also carries the drain estimate
- * the tool's early park reads (OTTR-1494). */
+ * the tool's early park reads (OTTR-1494). A mixed queue ahead carries no
+ * estimate (OTTR-1699), so the field is optional and the tool polls its
+ * budget instead of parking early. */
 export type GateSlotAcquireAnswer =
 	| { status: "granted" }
-	| { status: "queued"; position: number; drainEstimateMs: number };
+	| { status: "queued"; position: number; drainEstimateMs?: number };
 
 /** The drain estimate's constants (OTTR-1494). The tool parks early when
  * `position × max(mean recent gate, floor)` exceeds its remaining budget: a
@@ -85,48 +87,57 @@ function recordGateDuration(
 
 /** The estimated wait until the slot drains for a waiter at `position`: the
  * position times the mean of the class's recent completed gates, floored per
- * gate. The holder's elapsed time never enters: only finished gates count. */
+ * gate. The holder's elapsed time never enters: only finished gates count.
+ * Each gate ahead is priced at its own class's mean (OTTR-1699: the old
+ * shape priced every gate ahead with the requester's suite mean). Returns
+ * null when the work ahead mixes classes: their order decides the wait and
+ * class counts cannot carry the order, so the answer carries no estimate. */
 export function gateDrainEstimateMs(
 	global: GateSlotGlobalStore,
 	cls: GateSlotClass,
 	position: number,
 	slots?: number,
 	ahead?: { suite: number; mutation: number },
-): number {
-	const list = recentGateMs.get(global)?.[cls] ?? [];
-	const mean =
-		list.length === 0 ? 0 : list.reduce((a, b) => a + b, 0) / list.length;
-	const perGate = Math.max(mean, GATE_DRAIN_FLOOR_MS);
+): number | null {
+	const perGate = (c: GateSlotClass): number => {
+		const list = recentGateMs.get(global)?.[c] ?? [];
+		const mean =
+			list.length === 0 ? 0 : list.reduce((a, b) => a + b, 0) / list.length;
+		return Math.max(mean, GATE_DRAIN_FLOOR_MS);
+	};
 	// One suite slot, or an unknown capacity, or a mutation run: the gate
 	// drains serially, so the estimate stays position gates (the pre-1552
-	// shape, byte for byte).
+	// shape, byte for byte) at the requester's class mean.
 	if (slots === undefined || slots <= 1 || cls !== "suite")
-		return position * perGate;
+		return position * perGate(cls);
 	// Additive drain model (OTTR-1552 send-back 3): suite work ahead drains in
 	// parallel eras of `slots` units; each exclusive mutation ahead drains the
-	// whole gate alone and adds one gate. `ahead` carries the class counts of
-	// the work before the waiter (holders plus queue rows); without it the
-	// work ahead is assumed all-suite (`position - 1`), which reproduces the
-	// round-one batch shape for pure suite queues. A mutation anywhere ahead
-	// makes the waiter cross it serially, so the tool joins the board queue at
-	// once instead of polling through its budget.
+	// whole gate alone. `ahead` carries the class counts of the work before
+	// the waiter (holders plus queue rows); without it the work ahead is
+	// assumed all-suite (`position - 1`), which reproduces the round-one batch
+	// shape for pure suite queues.
 	const suiteAhead =
 		ahead === undefined ? Math.max(0, position - 1) : ahead.suite;
 	const mutationAhead = ahead === undefined ? 0 : ahead.mutation;
-	// Without a mutation ahead the waiter starts beside the tail unit of the
-	// last suite era; with one ahead, the gate must empty before the mutation
-	// runs, so every suite era completes first and each mutation adds one
-	// exclusive gate.
-	const eras =
-		mutationAhead > 0
-			? Math.ceil(suiteAhead / slots) + mutationAhead
-			: Math.max(0, Math.ceil((suiteAhead + 1 - slots) / slots));
-	return eras * perGate;
+	// Mixed work ahead (OTTR-1699): a suite after the last mutation shares
+	// its era with the waiter, one before it does not, so the order decides
+	// the wait. The counts cannot carry the order; carry no estimate rather
+	// than a number the order can disprove.
+	if (suiteAhead > 0 && mutationAhead > 0) return null;
+	// Pure exclusive work ahead: each mutation drains the whole gate alone,
+	// at the mutation class's own mean.
+	if (mutationAhead > 0) return mutationAhead * perGate("mutation");
+	// Pure suite work ahead: the waiter starts beside the tail unit of the
+	// last suite era (the round-one batch shape, byte for byte).
+	return (
+		Math.max(0, Math.ceil((suiteAhead + 1 - slots) / slots)) * perGate("suite")
+	);
 }
 
 /** The route's answer for one acquire result: a queued result gains the drain
  * estimate of its class and position. `slots` widens the estimate's drain
- * model; without it the answer keeps the serial shape. */
+ * model; without it the answer keeps the serial shape. A mixed queue ahead
+ * (no estimate) answers without the field. */
 export function withDrainEstimate(
 	global: GateSlotGlobalStore,
 	cls: GateSlotClass,
@@ -134,16 +145,14 @@ export function withDrainEstimate(
 	opts?: { slots?: number; ahead?: { suite: number; mutation: number } },
 ): GateSlotAcquireAnswer {
 	if (res.status === "granted") return res;
-	return {
-		...res,
-		drainEstimateMs: gateDrainEstimateMs(
-			global,
-			cls,
-			res.position,
-			opts?.slots,
-			opts?.ahead,
-		),
-	};
+	const drainEstimateMs = gateDrainEstimateMs(
+		global,
+		cls,
+		res.position,
+		opts?.slots,
+		opts?.ahead,
+	);
+	return drainEstimateMs === null ? res : { ...res, drainEstimateMs };
 }
 
 /** The stale pass's live-wait bound (OTTR-1448): the tracker extension's default

@@ -16816,7 +16816,22 @@ export async function createApp(deps: AppDeps) {
 		// rows — so the additive model batches the suite work and counts every
 		// mutation ahead as one exclusive gate (OTTR-1552 send-back 3).
 		if (out.status !== "queued") return json(out);
-		const state = await gateSlotOps.global.gateSlotFullState();
+		// OTTR-1699: the queue place is already stored when the estimate's
+		// full-state read runs, so a failed read answers the stored place
+		// without the estimate — never a 500 for a place the store holds (the
+		// queued twin of the OTTR-1552 send-back 2 rule for granted answers).
+		const readFullState = async () => {
+			try {
+				return await gateSlotOps.global.gateSlotFullState();
+			} catch (err) {
+				gateSlotOps.log?.(
+					`gate-slot estimate read failed for ${grant.project}/${grant.taskId}: ${errmsg(err)}`,
+				);
+				return null;
+			}
+		};
+		const state = await readFullState();
+		if (state === null) return json(out);
 		const myIndex = state.view.queue.findIndex(
 			(row) => row.project === grant.project && row.task === grant.taskId,
 		);

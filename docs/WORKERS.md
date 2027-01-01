@@ -451,6 +451,30 @@ the env file sets `ALATE_DATA` or `ALATE_DATA_REPO`
 with one atomic rename. Only the restart that follows waits for running turns.
 The command passes its arguments to every `docker compose` call as separate arguments.
 
+### Go back to an older server image by hand
+
+The updater never rolls the server back by itself. An operator who goes back
+by hand meets one one-way migration: the gate-slot holder table's primary key
+changed (OTTR-1552). An older server image opens the new table and cannot
+grant the slot; its log names the conflict (`ON CONFLICT clause does not match
+any PRIMARY KEY or UNIQUE constraint`). Before you start the older image, go
+back to the old row shape on the global store, with the server stopped. The
+global store is the `tracker.db` under `.tasks/` in the server's state
+directory (the `ottr-data` volume, `/data`):
+
+```sql
+BEGIN IMMEDIATE;
+CREATE TABLE gate_slots_v1 (id TEXT PRIMARY KEY, holder_project TEXT, holder_task TEXT, holder_turn INTEGER, holder_class TEXT, acquired_at INTEGER, updated_at INTEGER NOT NULL);
+INSERT INTO gate_slots_v1 SELECT * FROM gate_slots ORDER BY acquired_at LIMIT 1;
+DROP TABLE gate_slots;
+ALTER TABLE gate_slots_v1 RENAME TO gate_slots;
+COMMIT;
+```
+
+The old shape carries one holder row; the `LIMIT 1` keeps the oldest. A newer
+server rebuilds the multi-holder shape from this shape at boot, so the step is
+safe to run again after a later update.
+
 ### Persistent host control
 
 The persistent host command owns an hourly schedule. Its first cycle starts one hour
