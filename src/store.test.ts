@@ -698,6 +698,34 @@ describe("researchReports and retroDetails", () => {
 		expect(await store.researchReports([])).toEqual(new Map());
 		await store.close();
 	});
+	// SQL-shape pin (send-back blocker 6): the report read must carry the id filter in
+	// the statement itself. The shipped PostgreSQL branch reads every row's report and
+	// filters after the query; this pin keeps the filter in the query on the SQLite
+	// leg, and the same scenario shape guards the PostgreSQL leg in
+	// src/postgresStore.test.ts.
+	test("researchReports filters the rows in the query", async () => {
+		const store = await open(join(root, "research-reports-filtered"));
+		const a = await store.createTask("report one");
+		const c = await store.createTask("report two");
+		await store.updateTask(a.id, { report: "report a" });
+		await store.updateTask(c.id, { report: "report b" });
+		let lastSql = "";
+		const dbHost = store as unknown as { db: unknown };
+		const rawDb = dbHost.db as { query: (t: string) => unknown };
+		dbHost.db = new Proxy(rawDb, {
+			get(target, prop) {
+				const v = Reflect.get(target, prop, target);
+				if (prop === "query")
+					return (text: string) => {
+						lastSql = text;
+						return (v as (t: string) => unknown).call(target, text);
+					};
+				return v;
+			},
+		});
+		await store.researchReports([a.id]);
+		expect(lastSql).toMatch(/WHERE/);
+	});
 
 	test("retroDetails returns the retro cards' details only", async () => {
 		const store = await open(join(root, "retro-details-map"));
@@ -2485,6 +2513,37 @@ describe("work title", () => {
 		await store.nameTask(task.id, "Draft stays");
 		writeSessionTitles(store, sid, ["Draft stays"]);
 		expect(await store.frozenTitle(task)).toBe("Draft stays");
+		await store.close();
+		expect(rawTitleSource(dir, task.id)).toBe("draft");
+	});
+	// Send-back blocker 3: the batched title resolve must re-check the row it resolves
+	// for. The shipped path trusts the stale row (still open), so a cancellation that
+	// lands between the reads and the resolution lets the transcript rename overwrite
+	// the draft of a cancelled card.
+	test("a cancellation between the facts and the resolution keeps the draft title", async () => {
+		const dir = join(root, "draft-cancel-between-reads");
+		const store = await open(dir);
+		const sid = "bbbb0000-0000-0000-0000-000000001701";
+		const task = await store.updateTask(
+			(await store.createTask("still untitled")).id,
+			{ sessionId: sid },
+		);
+		await store.nameTask(task.id, "Draft stays");
+		// The transcript holds a rename that would replace the draft.
+		writeSessionTitles(store, sid, ["Draft stays", "Valid rename lands"]);
+		// The build's stale row and batched facts, then the user cancels before the
+		// resolution runs.
+		const facts = await store.boardCardFacts();
+		const row = (await store.listTasks()).find((r) => r.id === task.id)!;
+		await store.updateTask(task.id, { cancelledAt: Date.now() });
+		expect(
+			await store.frozenTitleFrom(
+				row,
+				facts.titles.get(task.id) ?? null,
+				undefined,
+				facts.titleSources.get(task.id),
+			),
+		).toBe("Draft stays");
 		await store.close();
 		expect(rawTitleSource(dir, task.id)).toBe("draft");
 	});

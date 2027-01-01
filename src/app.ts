@@ -3504,12 +3504,13 @@ export async function createApp(deps: AppDeps) {
 
 	/** Read completions omitted by the Done page, including a burst larger than that page.
 	 * The rows and facts come from the same message's state build (byProject), so no
-	 * store read runs per alert. */
-	function includeCompletionSources(
+	 * store read runs per alert. A project whose frame build failed falls back to the
+	 * digest path's per-card read, which is why the pass stays async. */
+	async function includeCompletionSources(
 		inputs: AlertCardInput[],
 		doneAt: Map<string, number | null>,
 		byProject: BoardByProject,
-	): void {
+	): Promise<void> {
 		const known = new Set(inputs.map((input) => input.id));
 		const candidates = [
 			...liveAlerts.filter((alert) => alert.class === "complete"),
@@ -3526,8 +3527,30 @@ export async function createApp(deps: AppDeps) {
 				continue;
 			known.add(alert.taskId);
 			const ctx = byProject.get(alert.project);
-			const row = ctx?.rows.get(alert.taskId);
-			if (ctx === undefined || row === undefined) continue;
+			if (ctx === undefined) {
+				// The project's frame build failed (boardCards omitted it), but its
+				// live alerts must not retract over a frame the card build never
+				// saw: read the card like the digest path does. A read failure
+				// omits this source, not the whole frame.
+				try {
+					const entry = deps.projects.get(alert.project);
+					const source =
+						entry === undefined
+							? null
+							: await completionSource(entry, alert.taskId);
+					if (source !== null) {
+						inputs.push(source.input);
+						doneAt.set(alert.taskId, source.doneAt);
+					}
+				} catch (err) {
+					logStoreError(alert.project, err);
+				}
+				continue;
+			}
+			const row = ctx.rows.get(alert.taskId);
+			// A card the batch holds no row for is gone from the project: the
+			// per-card read answered null here too.
+			if (row === undefined) continue;
 			const input = completionInputOf(row, ctx.facts, ctx.settings, ctx.github);
 			if (input === null) continue;
 			inputs.push(input);
@@ -7042,6 +7065,7 @@ export async function createApp(deps: AppDeps) {
 		f: {
 			draft: number | null;
 			comments: number | null;
+			number: number;
 			posted: { number: number; head: string } | null;
 		},
 	): NonNullable<TaskCard["prOccurrence"]> {
@@ -7074,6 +7098,7 @@ export async function createApp(deps: AppDeps) {
 				pr: Map<
 					string,
 					{
+						number: number;
 						draft: number | null;
 						comments: number | null;
 						posted: { number: number; head: string } | null;
@@ -7145,9 +7170,13 @@ export async function createApp(deps: AppDeps) {
 			// and the composer's run status moves without a store write.
 			...(t.kind === "pr_review"
 				? {
-						prRun: await (async () => {
-							const pr = await e.store.getPrReviewByTask(t.id);
-							return pr === null ? null : prWatcher.prRun(e.name, pr.number);
+						// The batched pr fact carries the number (OTTR-1701 send-back):
+						// no per-card row read in the card build.
+						prRun: (() => {
+							const pr = ctx.facts.pr.get(t.id);
+							return pr === undefined
+								? null
+								: prWatcher.prRun(e.name, pr.number);
 						})(),
 					}
 				: {}),
@@ -7272,6 +7301,7 @@ export async function createApp(deps: AppDeps) {
 				pr: Map<
 					string,
 					{
+						number: number;
 						draft: number | null;
 						comments: number | null;
 						posted: { number: number; head: string } | null;
@@ -7368,9 +7398,13 @@ export async function createApp(deps: AppDeps) {
 		const seen = new Set(await loadSeen());
 		for (const e of deps.projects.values()) {
 			try {
+				// Rows before the facts: the frame's turn facts must be at least as
+				// fresh as its rows, so a turn that settles between the two reads
+				// never ships a request where the diff's own facts already see the
+				// error (OTTR-1701 send-back). The alert diff reads these facts.
+				const rows = await e.store.listTasks();
 				const ctx = await projectCardCtx(e);
 				const days = ctx.settings.keptWorktreeDays;
-				const rows = await e.store.listTasks();
 				// The alert pass (publishStateNow) reads this build's rows and facts,
 				// keyed by the project's name (OTTR-1701): no store read per alert.
 				byProject.set(e.name, {
@@ -9296,7 +9330,7 @@ export async function createApp(deps: AppDeps) {
 		// The inputs come first: the seen prune reads them, and this frame must carry the pruned list.
 		const inputs = alertInputs(state.tasks, entry.summaries, entry.byProject);
 		const doneAt = new Map(state.tasks.map((task) => [task.id, task.doneAt]));
-		includeCompletionSources(inputs, doneAt, entry.byProject);
+		await includeCompletionSources(inputs, doneAt, entry.byProject);
 		const ops = opsEvents(state);
 		const opsKeys = new Set(ops.map((event) => event.key));
 		const seenBefore = state.inboxSeen;
@@ -9336,9 +9370,14 @@ export async function createApp(deps: AppDeps) {
 			const quiet = new Set<string>();
 			for (const task of inputs) {
 				if (task.kind !== "pr_review") continue;
-				const settings = await deps.projects
-					.get(task.project)
-					?.store.getSettings();
+				// The build batch carries each project's settings; only a project
+				// whose frame build failed falls back to its store (OTTR-1701
+				// send-back: no settings read per pr input).
+				const ctx = entry.byProject.get(task.project);
+				const settings =
+					ctx !== undefined
+						? ctx.settings
+						: await deps.projects.get(task.project)?.store.getSettings();
 				if (settings?.prReviewNotify !== true) quiet.add(task.id);
 			}
 			await pushAlerts(

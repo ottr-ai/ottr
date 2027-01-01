@@ -24652,13 +24652,207 @@ describe("web push (R1-1, R2-3)", () => {
 		}
 	});
 
+	// ---- OTTR-1701 send-back regression tests ----
+
+	// Send-back blocker 1: the frame build must read the rows before the batched turn
+	// facts. A turn that settles while the build reads the project leaves the captured
+	// rows stale; the facts read after them must carry the settle, so the frame diffs
+	// the failed turn and ships an Error. The shipped order reads the facts first, so
+	// the stale facts miss the settle and the frame ships nothing instead.
+	test("a turn that settles between the row and the fact reads alerts as an error", async () => {
+		const b = await alertBoard("settle-between-reads");
+		await b.subscribe("https://push.example/settle-between-reads");
+		const t = await b.s.createTask("fails mid-build");
+		await publishNow(b.m.app);
+
+		// The settle runs inside the rows read: the captured rows predate it, and the
+		// facts read after them must carry it.
+		const real = b.s.listTasks.bind(b.s);
+		b.s.listTasks = async () => {
+			const rows = await real();
+			await b.s.updateTask(t.id, { state: "running" });
+			const turn = await b.s.startTurn(t.id, "work", ".", null);
+			await b.s.finishTurn(turn.id, {
+				endedAt: Date.now(),
+				exitCode: 1,
+				outcome: "needs_you",
+				error: "omp exited with code 1 before finishing.",
+			});
+			await b.s.updateTask(t.id, {
+				state: "needs_you",
+				needsReason: "omp exited with code 1 before finishing.",
+			});
+			return rows;
+		};
+		try {
+			// One build measures the race: publishNow's second build re-reads the rows
+			// and the facts after the settle, so either order converges there and the
+			// race is masked. The starred flip only moves the frame bytes past the
+			// unchanged-frame skip, so the alert pass really runs; no event reads it.
+			await b.s.updateTask(t.id, { starred: true });
+			const from = pushSends.length;
+			b.m.app.publishSoon();
+			await b.m.app.publishState();
+			expect(b.sentSince(from).map((x) => x.payload.tag)).toEqual(["error"]);
+		} finally {
+			b.s.listTasks = real;
+		}
+	});
+
+	// Send-back blocker 2: a failed frame build must not retract the project's live
+	// Complete alerts. The shipped alert pass drops every completion candidate whose
+	// project's build batch is absent, so a frame build that fails for the project
+	// (its catch omits the whole project) retracts alerts the cards still own. The
+	// fix falls back to the per-card completionSource read and keeps them.
+	test("a failed project frame build keeps its live complete alerts", async () => {
+		const b = await alertBoard("frame-failure-keeps-alerts");
+		const endpoint = "https://push.example/frame-failure";
+		await b.subscribe(endpoint);
+		const ids: string[] = [];
+		for (let i = 0; i < 25; i++)
+			ids.push((await b.s.createTask(`completion ${i}`)).id);
+		await publishNow(b.m.app);
+		for (const id of ids)
+			await b.s.updateTask(id, { stage: "done", state: "idle" });
+		// The done transition fires the complete events into the digest; the flush
+		// turns them into 25 live complete alerts.
+		await publishNow(b.m.app);
+		const from = pushSends.length;
+		await b.finishDigest();
+		expect(b.sentSince(from)).toHaveLength(1);
+		expect(b.sentSince(from)[0]!.payload).toMatchObject({
+			tag: "complete",
+			body: "25 tasks finished",
+		});
+		const live = (await (
+			await b.m.call(
+				`/api/notifications/live?endpoint=${encodeURIComponent(endpoint)}`,
+			)
+		).json()) as { complete?: { live: number } };
+		expect(live.complete?.live).toBe(25);
+		// The Done window shows the newest 20; 5 sit behind the cut.
+		expect(
+			((await (await b.m.call("/api/state")).json()) as StateResponse).tasks,
+		).toHaveLength(DONE_PAGE);
+
+		const real = b.s.listTrendingVerdicts.bind(b.s);
+		b.s.listTrendingVerdicts = async () => {
+			throw new Error("trending unavailable");
+		};
+		const log = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			// The broken frame build omits the project (its catch), so the batch lacks it.
+			await publishNow(b.m.app);
+			expect(
+				((await (await b.m.call("/api/state")).json()) as StateResponse).tasks,
+			).toHaveLength(0);
+			// The shipped pass retracts all 25 (live drops to 0); the fix keeps them.
+			const kept = (await (
+				await b.m.call(
+					`/api/notifications/live?endpoint=${encodeURIComponent(endpoint)}`,
+				)
+			).json()) as { complete?: { live: number } };
+			expect(kept.complete?.live).toBe(25);
+		} finally {
+			b.s.listTrendingVerdicts = real;
+			log.mockRestore();
+		}
+	});
+
+	// Send-back blocker 4: the card build must stamp prRun from the batched
+	// BoardPrFact, not from a per-card getPrReviewByTask read: one visible pr_review
+	// card used to cost one pr row read per frame.
+	test("a visible pr_review card reads no pr row during the card build", async () => {
+		const b = await alertBoard("pr-row-batched");
+		// A subscriber keeps the frames building: with no consumer a publish skips the
+		// build, and the count would say nothing.
+		await b.subscribe("https://push.example/pr-row-batched");
+		const task = await b.s.createTask("review card", null, "pr_review");
+		const head = "a".repeat(40);
+		await b.s.savePrReview({
+			number: 91,
+			taskId: task.id,
+			head,
+			firstSeenAt: 0,
+			reviewedHead: null,
+			postedHead: null,
+			postedUrl: null,
+			postedLogin: null,
+			postedEvent: null,
+			postedVia: null,
+			state: "open",
+			draft: false,
+			title: "Review",
+			postError: null,
+			fixedThreads: [],
+			commentsAt: null,
+			commentsUnseen: false,
+		});
+		await publishNow(b.m.app); // baseline frame with the card
+		const read = spyOn(b.s, "getPrReviewByTask");
+		try {
+			await publishNow(b.m.app);
+			expect(read).not.toHaveBeenCalled();
+		} finally {
+			read.mockRestore();
+		}
+	});
+
+	// Send-back blocker 5: the push quiet filter must read each project's settings from
+	// the build batch (byProject.get(project).settings), not once per pr_review input:
+	// the shipped loop added one getSettings read per pr input per publish.
+	test("the push quiet filter reads no settings per pr input", async () => {
+		const b = await alertBoard("quiet-batched-settings");
+		await b.subscribe("https://push.example/quiet-batched-settings");
+		const head = "a".repeat(40);
+		const ids: string[] = [];
+		for (const [i, number] of [101, 102, 103].entries()) {
+			const task = await b.s.createTask(`review card ${i}`, null, "pr_review");
+			await b.s.savePrReview({
+				number,
+				taskId: task.id,
+				head,
+				firstSeenAt: 0,
+				reviewedHead: null,
+				postedHead: null,
+				postedUrl: null,
+				postedLogin: null,
+				postedEvent: null,
+				postedVia: null,
+				state: "open",
+				draft: false,
+				title: "Review",
+				postError: null,
+				fixedThreads: [],
+				commentsAt: null,
+				commentsUnseen: false,
+			});
+			ids.push(task.id);
+		}
+		await publishNow(b.m.app); // baseline frame with the cards
+		// Move the frame bytes past the unchanged-frame skip, so the alert pass (the
+		// quiet filter's home) really runs; no event reads starred.
+		await b.s.updateTask(ids[0]!, { starred: true });
+		const read = spyOn(b.s, "getSettings");
+		try {
+			await publishNow(b.m.app);
+			// publishNow's second publishState early-paths, so this is one build. The
+			// build's own project reads stay: the card context, the vm-hold stamp and
+			// the project view (3). The shipped quiet loop adds one per pr input (6
+			// here), so any per-input read fails the bound.
+			expect(read.mock.calls.length).toBeLessThanOrEqual(3);
+		} finally {
+			read.mockRestore();
+		}
+	});
+
 	// OTTR-1701 acceptance line: "one publish reads no store per live complete alert".
 	// A publish's alert pass must read the same state build's batched facts (byProject)
 	// instead of one getTask plus one listTurns read per live complete alert outside
 	// the Done window.
 	test("one publish reads no store per live complete alert", async () => {
 		/** One board's measured count: build `count` live complete alerts, then count
-		 * the project-store calls of ONE publish through a counting proxy. */
+		 * the SQL statements of ONE publish at the db seam. */
 		const measure = async (name: string, count: number): Promise<number> => {
 			const b = await alertBoard(name);
 			// Without a subscriber the complete events never reach the digest, so no
@@ -24692,26 +24886,33 @@ describe("web push (R1-1, R2-3)", () => {
 					...new Set([...(Array.isArray(current) ? current : []), ...keys]),
 				].sort(),
 			);
-			// Wrap the same store object the app resolves through its projects map, so
-			// every project-store call of the next publish counts. publishNow's second
-			// publishState early-paths: the count is one build plus one alert pass.
-			const perBoard = new Map<string, number>();
-			const counted = new Proxy(b.s, {
-				get(t, p) {
-					const v = Reflect.get(t, p, t);
-					if (typeof v !== "function") return v;
-					return (...a: unknown[]) => {
-						perBoard.set(String(p), (perBoard.get(String(p)) ?? 0) + 1);
-						return v.apply(t, a);
-					};
+			// Count the publish's SQL statements at the db seam (send-back blocker 7):
+			// the count is db.query/exec/run calls, not store-method calls, so a
+			// batched method that silently issues per-card SQL still fails the bound,
+			// and a store method with no SQL (logPath) no longer inflates the count.
+			// publishNow's second publishState early-paths: the count is one build
+			// plus one alert pass.
+			const dbHost = b.s as unknown as { db: unknown };
+			const rawDb = dbHost.db as {
+				query: (text: string) => unknown;
+				exec: (text: string) => unknown;
+				run: (text: string, ...params: unknown[]) => unknown;
+			};
+			let queries = 0;
+			dbHost.db = new Proxy(rawDb, {
+				get(target, prop) {
+					const v = Reflect.get(target, prop, target);
+					if (prop === "query" || prop === "exec" || prop === "run")
+						return (...args: unknown[]) => {
+							queries += 1;
+							return (v as (...a: unknown[]) => unknown).apply(target, args);
+						};
+					return v;
 				},
 			});
-			b.projects.set(b.s.name, {
-				...b.projects.get(b.s.name)!,
-				store: counted as ProjectStore,
-			});
+			queries = 0;
 			await publishNow(b.m.app);
-			return [...perBoard.values()].reduce((total, n) => total + n, 0);
+			return queries;
 		};
 		// Both boards run in this one test, so the comparison is exact: the 20-card
 		// board sits inside DONE_PAGE (20), so it has zero completion candidates; the

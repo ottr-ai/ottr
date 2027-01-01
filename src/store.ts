@@ -1739,6 +1739,8 @@ export interface BoardTurnFacts {
 /** Per pr_review card facts the board card build and the alert diff read, batched by
  * boardCardFacts: one grouped query and one pr_review row scan per project. */
 export interface BoardPrFact {
+	/** The pr_review row's number; every fact comes from a row, so it is set. */
+	number: number;
 	/** The draft run stamp, or null when no run finished. */
 	draft: number | null;
 	/** The unseen comment stamp, or null when nothing waits. */
@@ -3787,6 +3789,19 @@ export class ProjectStore {
 					state.source === "draft" &&
 					state.stage !== "done" &&
 					state.cancelledAt === null;
+			}
+			if (draftYield && source !== undefined) {
+				// The row's stage and cancel stamp predate this resolution: a
+				// cancellation that lands while the build runs must not let the
+				// rename replace the draft (OTTR-1701 send-back). The fresh read
+				// gates only the write; every stored non-draft title still skips
+				// it.
+				const fresh = await this.titleState(task.id);
+				draftYield =
+					fresh !== null &&
+					fresh.source === "draft" &&
+					fresh.stage !== "done" &&
+					fresh.cancelledAt === null;
 			}
 			if (draftYield) {
 				const work = firstWorkTitle(
@@ -6531,6 +6546,9 @@ export class ProjectStore {
 			for (const row of await this.listPrReviews()) {
 				if (row.taskId === null) continue;
 				pr.set(row.taskId, {
+					// The row's number: the prRun stamp reads it without a per-card
+					// row read (OTTR-1701 send-back).
+					number: row.number,
 					draft: runs.get(row.number) ?? null,
 					comments:
 						row.commentsUnseen && row.commentsAt !== null
@@ -6573,10 +6591,10 @@ export class ProjectStore {
 			const rows =
 				this.db instanceof PostgresDatabase
 					? await this.db
-							.query<{ id: string; report: string | null }, []>(
-								"SELECT id, report FROM tasks",
+							.query<{ id: string; report: string | null }, [string[]]>(
+								"SELECT id, report FROM tasks WHERE id = ANY($1)",
 							)
-							.all()
+							.all([...want])
 					: await this.db
 							.query<{ id: string; report: string | null }, [string]>(
 								"SELECT id, report FROM tasks WHERE id IN (SELECT value FROM json_each(?))",

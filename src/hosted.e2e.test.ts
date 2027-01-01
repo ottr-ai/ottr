@@ -1203,15 +1203,19 @@ describe("hosted mode end to end", () => {
 			async () => (await storeB.getTask(b))!.state === "queued",
 		);
 
-		// Arm the swap on B's boardCardFacts — only the state build calls it, so this parks
-		// the build exactly between the A block and the B read.
-		const realFacts = storeB.boardCardFacts.bind(storeB);
+		// Arm the swap on A's boardCardFacts — only the state build calls it, so this parks
+		// the build exactly between the A block and project B's first read. The build reads
+		// a project's rows before its facts (OTTR-1701), so parking on B would leave B's
+		// rows pre-swap and its frame card queued; parking on A lets B's rows, facts and
+		// card all reflect the swap, while A's card stays the live read from before it —
+		// the incident's overlap.
+		const realFacts = storeA.boardCardFacts.bind(storeA);
 		const reachedB = Promise.withResolvers<void>();
 		const swapGo = Promise.withResolvers<void>();
 		let armed = true;
 		// Test seam: shadow the prototype method with an instance override of the same
 		// signature; no runtime check can express "assign a method", so the cast is the seam.
-		const factsPatch = storeB as unknown as {
+		const factsPatch = storeA as unknown as {
 			boardCardFacts: typeof realFacts;
 		};
 		factsPatch.boardCardFacts = async () => {
@@ -1251,7 +1255,8 @@ describe("hosted mode end to end", () => {
 		expect(frame.maxTotal).toBe(1);
 		expect(
 			["preparing", "running"].includes(
-				frame.tasks.find((t) => t.id === a)!.state,
+				// Both fresh stores mint the same first id, so the project pins the card.
+				frame.tasks.find((t) => t.project === storeA.name && t.id === a)!.state,
 			),
 		).toBe(true);
 		const used = SLOT_STAGES.reduce((n, s) => n + slotUse(frame.tasks)[s], 0);

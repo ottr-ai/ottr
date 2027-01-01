@@ -125,6 +125,22 @@ try {
   const events = await store.events();
   assert.equal(events.filter(event => event.kind === 'create').length, 2);
   assert.equal(events.filter(event => event.kind === 'state' && event.from === 'queued' && event.to === 'running').length, 1);
+  // OTTR-1701 send-back: researchReports filters the rows inside the query on
+  // both engines. The PostgreSQL branch once read every task's report
+  // unfiltered, so a state build on a large store transferred the whole
+  // history. The capture holds the last statement the method issued. It sits
+  // after the create-event count above: the card must not join that list.
+  const researchCard = await store.createTask('research a');
+  await store.updateTask(researchCard.id, { research: true, report: 'report a' });
+  let lastReportSql = '';
+  const rawStoreQuery = store.db.query.bind(store.db);
+  store.db.query = (text) => {
+    lastReportSql = String(text);
+    return rawStoreQuery(text);
+  };
+  assert.deepEqual((await store.researchReports([researchCard.id])).get(researchCard.id), 'report a');
+  assert.match(lastReportSql, /WHERE/);
+  store.db.query = rawStoreQuery;
   const turn = await store.startTurn(first.id, 'work', 'turn λ', null, null, null, null, null, null, 4294967296124);
   const nextTurn = await store.startTurn(first.id, 'merge', 'next turn', null);
   assert.ok(nextTurn.id > turn.id);

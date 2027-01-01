@@ -4915,6 +4915,13 @@ describe("retroPass", () => {
 	test("retro facts read the retro cards' details with one query", async () => {
 		const dir = join(root, "retro-facts-batched");
 		const store = await ProjectStore.open(dir);
+		// The store's db is private; the cast host serves the raw driver for the
+		// backdate below and the SQL counter later.
+		const rawDb = (store as unknown as { db: unknown }).db as {
+			run: (text: string, params: unknown[]) => Promise<unknown>;
+			query: (text: string) => unknown;
+			exec: (text: string) => unknown;
+		};
 		const { t, doneAt } = await doneCard(store);
 		// Fifty settled retro cards with distinct stored lessons: their details feed the
 		// facts' lessons section, and each card used to cost a per-card getTask read.
@@ -4934,10 +4941,9 @@ describe("retroPass", () => {
 			});
 			retroIds.push(r.id);
 		}
-		await store.db.run(
-			"UPDATE tasks SET done_at = ? WHERE kind = 'retro'",
-			[doneAt - 120_000],
-		);
+		await rawDb.run("UPDATE tasks SET done_at = ? WHERE kind = 'retro'", [
+			doneAt - 120_000,
+		]);
 		// Spy on the store read: the details must come from the one retroDetails query,
 		// so no call may touch a retro child row.
 		const getTaskCalls: string[] = [];
@@ -4947,17 +4953,36 @@ describe("retroPass", () => {
 			return realGetTask(id);
 		};
 		// The details ride one query per retroFacts run: exactly one call for the
-		// whole tick, no matter how many retro rows the facts map over.
-		let detailsQueries = 0;
+		// whole tick, no matter how many retro rows the facts map over. The delta is
+		// SQL statements inside the retroDetails window (send-back blocker 8), so 50
+		// separate queries fail the bound even with the method called once.
+		let sqlQueries = 0;
+		const dbHost = store as unknown as { db: unknown };
+		dbHost.db = new Proxy(rawDb, {
+			get(target, prop) {
+				const v = Reflect.get(target, prop, target);
+				if (prop === "query" || prop === "exec" || prop === "run")
+					return (...args: unknown[]) => {
+						sqlQueries += 1;
+						return (v as (...a: unknown[]) => unknown).apply(target, args);
+					};
+				return v;
+			},
+		});
+		let detailsSqlDelta = 0;
 		const realRetroDetails = store.retroDetails.bind(store);
 		store.retroDetails = async () => {
-			detailsQueries += 1;
-			return realRetroDetails();
+			const before = sqlQueries;
+			try {
+				return await realRetroDetails();
+			} finally {
+				detailsSqlDelta = sqlQueries - before;
+			}
 		};
 		const ops = fakeOps();
 		await retroTick(store, ops, doneAt);
 		expect(getTaskCalls.some((id) => retroIds.includes(id))).toBe(false);
-		expect(detailsQueries).toBe(1);
+		expect(detailsSqlDelta).toBe(1);
 		// The filed retro's handoff carries the stored lessons, so the one query fed it.
 		const kids = await kidsOf(store, t);
 		expect(kids).toHaveLength(1);
