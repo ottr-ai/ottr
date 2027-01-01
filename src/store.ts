@@ -5137,7 +5137,7 @@ export class ProjectStore {
 
 	/** Converges the rule-hold links in one transaction: drops the links of
 	 * cards that landed (stage done), cancelled, or no longer exist, then seeds
-	 * a link for every card that owns open rows but no link yet (cards filed
+	 * a link for every live card that owns open rows but no link yet (cards filed
 	 * before the table existed). */
 	async refreshCodeScanCardLinks(now: number): Promise<void> {
 		return this.queue.transaction(async () => {
@@ -5147,7 +5147,9 @@ export class ProjectStore {
 			);
 			await this.db.run(
 				`INSERT INTO code_scan_card (task_id, rule, filed_at)
-				 SELECT DISTINCT task_id, rule, ? FROM code_scan_alert WHERE skipped = 0
+				 SELECT DISTINCT a.task_id, a.rule, ? FROM code_scan_alert a
+				 JOIN tasks t ON t.id = a.task_id
+				 WHERE a.skipped = 0 AND t.cancelled_at IS NULL AND t.stage != 'done'
 				 ON CONFLICT(task_id) DO NOTHING`,
 				[now],
 			);

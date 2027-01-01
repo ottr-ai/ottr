@@ -1551,6 +1551,25 @@ describe("code scan store helpers", () => {
 		expect(await s.store.codeScanCardLinks()).toEqual([]);
 	});
 
+	test("the seed links no finished card whose alert is still open", async () => {
+		const dir = join(root, `p${++seq}-finished`);
+		mkdirSync(dir, { recursive: true });
+		const store = await ProjectStore.init(dir);
+		const [card] = await store.fileCodeScanCards({
+			items: [row(1)],
+			now: T0,
+		});
+		await store.updateTask(card!.id, { stage: "done" });
+		await store.refreshCodeScanCardLinks(T0 + 1);
+		await store.close();
+		const db = new Database(join(dir, ".tasks", "tasks.db"), {
+			readonly: true,
+		});
+		const links = db.query("SELECT task_id FROM code_scan_card").all();
+		db.close();
+		expect(links).toEqual([]);
+	});
+
 	test("a database without code_scan_card converges on open", async () => {
 		const dir = join(root, `p${++seq}-legacy`);
 		mkdirSync(dir, { recursive: true });
