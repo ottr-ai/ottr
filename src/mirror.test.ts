@@ -956,6 +956,55 @@ describe("planted unix sockets", () => {
 	}, 20_000);
 });
 
+describe("planted unreadable entries", () => {
+	test(
+		"a 000-mode dir and an unreadable managed file are skipped, mirror off and on",
+		async () => {
+			const home = freshDir("hostile-home");
+			mkdirSync(join(home, ".gradle", "init.d"), { recursive: true });
+			mkdirSync(join(home, ".m2"), { recursive: true });
+			// The shapes the look-before-you-open rule exists for: a
+			// directory of mode 000 at the script name, and a regular
+			// managed file this uid cannot read.
+			const hostileDir = join(home, GRADLE_SCRIPT);
+			mkdirSync(hostileDir);
+			chmodSync(hostileDir, 0o000);
+			const unreadable = join(home, ".m2", "settings.xml");
+			writeFileSync(unreadable, MANAGED_MARKER);
+			chmodSync(unreadable, 0o000);
+			const downPort = await releasedPort();
+
+			// Mirror off: the delete paths lstat first, see no regular
+			// readable file, and never open the hostile names.
+			const down = await wiring({
+				home,
+				hostsPath: join(freshDir("hostile-down-hosts"), "etc-hosts"),
+				dataDir: freshDir("hostile-down-data"),
+				npmPort: downPort,
+				mavenPort: downPort,
+			});
+			expect(down.wired).toEqual([]);
+
+			// Readable again (still foreign shapes), mirror on: the wiring
+			// checks the entries without opening them away.
+			chmodSync(hostileDir, 0o755);
+			chmodSync(unreadable, 0o644);
+			const up = await wiring({
+				home,
+				hostsPath: join(freshDir("hostile-up-hosts"), "etc-hosts"),
+				dataDir: freshDir("hostile-up-data"),
+				npmPort: await listenOnEphemeralPort(),
+				mavenPort: await listenOnEphemeralPort(),
+			});
+			expect(up.wired).toEqual([]);
+
+			expect(lstatSync(hostileDir).isDirectory()).toBe(true);
+			expect(readFileSync(unreadable, "utf8")).toContain(MANAGED_MARKER);
+		},
+		20_000,
+	);
+});
+
 describe("board ca read", () => {
 	test("a data dir behind a symlink still wires npm", async () => {
 		const home = freshDir("ca-symlink-home");
@@ -1063,31 +1112,31 @@ describe("ownership handover", () => {
  * itself after 60 s (a wall-clock check inside its synchronous loop).
  */
 const SWAPPER_SOURCE = `
-const { lstatSync, unlinkSync, renameSync, symlinkSync, rmSync, writeFileSync } = require("node:fs");
+const { lstatSync, unlinkSync, renameSync, symlinkSync, rmSync, appendFileSync } = require("node:fs");
 const [home, outsideGradle, outsideM2, counterPath] = process.argv.slice(2);
 const targets = [
-	[home + "/.gradle", outsideGradle],
-	[home + "/.m2", outsideM2],
+	[home + "/.gradle", outsideGradle, true],
+	[home + "/.m2", outsideM2, false],
 ];
 const busy = (ms) => { const end = performance.now() + ms; while (performance.now() < end); };
 // Self-deadline checked in the loop: the synchronous loop starves every
 // timer, so the child must read the clock itself. It ends by itself after
 // 60 s no matter what happens to the parent.
 const deadline = Date.now() + 60000;
-let swaps = 0;
-const bump = () => {
-	swaps += 1;
-	try { writeFileSync(counterPath, String(swaps)); } catch {}
-};
+// One appended byte per successful .gradle swap that replaced a real
+// folder: an append of one byte is never half done, so a SIGKILL between
+// swaps cannot truncate the count.
+const bump = () => { try { appendFileSync(counterPath, "x"); } catch {} };
 while (Date.now() < deadline) {
-	for (const [name, outside] of targets) {
+	for (const [name, outside, counts] of targets) {
 		try { rmSync(name + ".swp", { recursive: true, force: true }); } catch {}
 		const st = lstatSync(name, { throwIfNoEntry: false });
-		if (st !== undefined && !st.isSymbolicLink()) {
-			try { renameSync(name, name + ".swp"); } catch {}
+		let folderAside = false;
+		if (st !== undefined && st.isDirectory()) {
+			try { renameSync(name, name + ".swp"); folderAside = true; } catch {}
 		}
 		try { unlinkSync(name); } catch {}
-		try { symlinkSync(outside, name); bump(); } catch {}
+		try { symlinkSync(outside, name); if (counts && folderAside) bump(); } catch {}
 	}
 	busy(0.4);
 	for (const [name] of targets) {
@@ -1139,9 +1188,9 @@ describe("parent-dir swap race", () => {
 		const gradleBefore = lstatSync(outsideGradle);
 		const m2Before = lstatSync(outsideM2);
 		const gradleNamesBefore = readdirSync(outsideGradle).sort();
-		const gradleInitNamesBefore = readdirSync(
-			join(outsideGradle, "init.d"),
-		).sort();
+		const gradleInitPath = join(outsideGradle, "init.d");
+		const gradleInitStatBefore = lstatSync(gradleInitPath);
+		const gradleInitNamesBefore = readdirSync(gradleInitPath).sort();
 		const m2NamesBefore = readdirSync(outsideM2).sort();
 		const counterPath = join(freshDir("swap-race-counter"), "swaps");
 		const runnerPath = join(freshDir("swap-race-runner"), "swapper.cjs");
@@ -1188,20 +1237,25 @@ describe("parent-dir swap race", () => {
 		expect(swapperSignal).toBe("SIGKILL");
 		expect(runnerCrash).toBe("");
 		expect(raceErrors).toEqual([]);
-		const swaps = Number(readFileSync(counterPath, "utf8"));
+		const swaps = readFileSync(counterPath, "utf8").length;
 		expect(swaps).toBeGreaterThanOrEqual(100);
 		// The race must not turn the wiring into a permanent refusal.
 		expect(wiredRuns).toBeGreaterThan(0);
 		// The outside dirs hold exactly what they held before: no names,
-		// owner, or mode may change, and the swapped-in init.d stays empty.
+		// owner, or mode may change, and the swapped-in init.d stays empty
+		// and keeps its owner.
 		const gradleAfter = lstatSync(outsideGradle);
 		expect(gradleAfter.uid).toBe(gradleBefore.uid);
 		expect(gradleAfter.gid).toBe(gradleBefore.gid);
 		expect(gradleAfter.mode & 0o7777).toBe(gradleBefore.mode & 0o7777);
 		expect(readdirSync(outsideGradle).sort()).toEqual(gradleNamesBefore);
-		expect(readdirSync(join(outsideGradle, "init.d")).sort()).toEqual(
-			gradleInitNamesBefore,
+		const gradleInitAfter = lstatSync(gradleInitPath);
+		expect(gradleInitAfter.uid).toBe(gradleInitStatBefore.uid);
+		expect(gradleInitAfter.gid).toBe(gradleInitStatBefore.gid);
+		expect(gradleInitAfter.mode & 0o7777).toBe(
+			gradleInitStatBefore.mode & 0o7777,
 		);
+		expect(readdirSync(gradleInitPath).sort()).toEqual(gradleInitNamesBefore);
 		const m2After = lstatSync(outsideM2);
 		expect(m2After.uid).toBe(m2Before.uid);
 		expect(m2After.gid).toBe(m2Before.gid);

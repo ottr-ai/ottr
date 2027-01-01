@@ -428,36 +428,38 @@ function safeReadText(path: string): string | null {
 
 /**
  * True when anything — file, directory, FIFO, dangling symlink, Unix
- * socket — occupies `name` below the pinned parent fd; only ENOENT
- * answers false, so the maven write never displaces an operator-
- * provisioned entry.
+ * socket — occupies `name` below the pinned parent fd; only a missing
+ * entry answers false, so the maven write never displaces an operator-
+ * provisioned entry. The lstat looks before anyone opens: a socket, an
+ * unreadable file or a directory of any mode cannot fail the check
+ * (the parent stays pinned, so the lookup still lands inside the
+ * pinned inode).
  */
 function nameOccupied(dirFd: number, name: string): boolean {
-	let fd: number;
-	try {
-		fd = openSync(
-			`${viaFd(dirFd)}/${name}`,
-			fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
-		);
-	} catch (err) {
-		if (isErrno(err, "ENOENT")) return false;
-		// ELOOP (planted symlink) and ENXIO (Unix socket) both answer
-		// "occupied": the maven write leaves the entry alone.
-		if (isErrno(err, "ELOOP") || isErrno(err, "ENXIO")) return true;
-		throw err;
-	}
-	closeSync(fd);
-	return true;
+	return (
+		lstatSync(`${viaFd(dirFd)}/${name}`, { throwIfNoEntry: false }) !== undefined
+	);
 }
 
 /**
- * Delete-path unlink below a pinned parent fd: the marker check runs on
- * the anchored read, and the unlink lands inside the pinned inode, so a
- * symlink swapped into any home name can never turn the delete against
- * another path (OTTR-1640).
+ * Delete-path unlink below a pinned parent fd: the lstat runs before any
+ * open, so a missing entry, a directory of any mode, a symlink, a socket
+ * or a FIFO is skipped without opening it. Only a regular file is read
+ * (the marker check), and a read that answers EACCES counts as foreign:
+ * the entry stays. The unlink lands inside the pinned inode, so a symlink
+ * swapped into any home name can never turn the delete against another
+ * path (OTTR-1640).
  */
 function unlinkManagedFileAt(dirFd: number, name: string): void {
-	const content = safeReadTextAt(dirFd, name);
+	const st = lstatSync(`${viaFd(dirFd)}/${name}`, { throwIfNoEntry: false });
+	if (st === undefined || !st.isFile()) return;
+	let content: string | null;
+	try {
+		content = safeReadTextAt(dirFd, name);
+	} catch (err) {
+		if (isErrno(err, "EACCES")) return;
+		throw err;
+	}
 	if (content === null || !content.includes(MANAGED_MARKER)) return;
 	try {
 		unlinkSync(`${viaFd(dirFd)}/${name}`);
