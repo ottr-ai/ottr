@@ -18,6 +18,7 @@ A card is "on the branch" when the branch holds one of its commits as the same p
 - A failed Git read at the choice leaves that companion out. A failed Git read at the check stops the push.
 - A cherry-pick with a resolved conflict has a different patch, so that companion runs its own merge turn.
 - A server restart keeps the list, because it is a column of the card.
+- The refusal text does not name a rebase. After such a refusal another card can land first, and then the lead loses one more turn.
 
 ## Acceptance
 
