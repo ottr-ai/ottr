@@ -354,6 +354,7 @@ import {
 	dispatchChain,
 	pickDispatchModel,
 	quotaWarnings,
+	turnChainKey,
 } from "./quotaDispatch.ts";
 import {
 	cachedLatestGhRelease,
@@ -10724,8 +10725,11 @@ export async function createApp(deps: AppDeps) {
 		// quota report (the refresh loop's `quota`, same 300_000 ms window) is known and
 		// names a blocking window, refuse the pick and write nothing. Absent or stale
 		// counts as unknown and fails open, like the start gate when the report is silent.
+		// An empty pick runs the project's default model, so the check reads the turn
+		// start's own key (OTTR-1734); "default" names no provider and fails open.
 		if (resume) {
-			const provider = providerOf(model);
+			const { defaultModel } = await e.store.getSettings();
+			const provider = providerOf(turnChainKey(model, defaultModel));
 			if (provider !== null) {
 				const snapshot = deps.quotaSnapshot ? deps.quotaSnapshot() : quota;
 				if (snapshot !== null && Date.now() - snapshot.at <= 300_000) {

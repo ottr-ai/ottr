@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import { splitLevel } from "../levels.ts";
 import type { ModelOption } from "../models.ts";
 import type { CheckRoutingSetting } from "../types.ts";
@@ -581,8 +581,15 @@ export function loadCatalog(
 	return inflight;
 }
 
-/** One per tab: every New task dialog shows the same catalog; null until it lands. */
+/** The default model of the surrounding project (OTTR-1734); null outside of a project and
+    in a project that sets none. */
+export const ProjectModelContext = createContext<string | null>(null);
+
+/** One per tab: every New task dialog shows the same catalog; null until it lands. Inside a
+    project that sets a default model, that model is the catalog's default: `defaultModel`,
+    and the `default` role that labels the picker's Default row. */
 export function useModels(): ModelCatalog | null {
+	const projectModel = useContext(ProjectModelContext);
 	const [catalog, setCatalog] = useState<ModelCatalog | null>(modelsCache);
 	useEffect(() => {
 		if (modelsCache !== null) return;
@@ -596,5 +603,15 @@ export function useModels(): ModelCatalog | null {
 			alive = false;
 		};
 	}, []);
-	return catalog;
+	return useMemo(
+		() =>
+			catalog === null || projectModel === null
+				? catalog
+				: {
+						...catalog,
+						defaultModel: projectModel,
+						roles: { ...catalog.roles, default: projectModel },
+					},
+		[catalog, projectModel],
+	);
 }

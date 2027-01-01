@@ -191,6 +191,7 @@ import {
 	cancelKeptReason,
 	createTurnLoop,
 	FORK_HOLD_REASON,
+	fileSmallFindingsFollowUp,
 	MERGE_HOLD_MISMATCH_REASON,
 	type TurnOps,
 	UPDATE_HOLD_REASON,
@@ -10398,6 +10399,49 @@ describe("model switch route", () => {
 		expect(after.needsReason).toBe(before.needsReason);
 	});
 
+	test("resume with an empty pick checks the project's default model (OTTR-1734)", async () => {
+		const resetsAt = Date.now() + 3_600_000;
+		quotaSnapshotImpl = () => ({
+			limits: [
+				{
+					provider: "anthropic",
+					label: "Claude 5 Hour",
+					window: "5h",
+					plan: null,
+					usedPct: 100,
+					resetsAt,
+				},
+			],
+			error: null,
+			at: Date.now(),
+		});
+		const hold = {
+			holdUntil: resetsAt,
+			holdProvider: "openai-codex",
+			holdWindow: "7d",
+			holdSetAt: Date.now(),
+			needsReason: "The openai-codex usage limit is reached.",
+		};
+		const t = await store.createTask("held on the project default");
+		await store.updateTask(t.id, hold);
+		const resume = () =>
+			post(`/api/projects/p1/tasks/${t.id}/model`, { model: "", resume: true });
+		try {
+			await store.setSettings({ defaultModel: "anthropic/claude-sonnet-5-5" });
+			const refused = await resume();
+			expect(refused.status).toBe(409);
+			expect(await errorOf(refused)).toContain(
+				"anthropic is still out of quota",
+			);
+			expect((await store.getTask(t.id))!.holdUntil).toBe(resetsAt);
+			await store.setSettings({ defaultModel: "zai/glm-5.3-flash" });
+			expect((await resume()).status).toBe(200);
+			expect((await store.getTask(t.id))!.holdUntil).toBeNull();
+		} finally {
+			await store.setSettings({ defaultModel: null });
+		}
+	});
+
 	test("resume still clears the hold when the quota report is absent or stale", async () => {
 		const hold = {
 			holdUntil: Date.now() + 3_600_000,
@@ -18127,10 +18171,10 @@ describe("the Split sequence on a release review (OTTR-1440)", () => {
 			durationMs: 1,
 		},
 	];
-	const setup = async () => {
-		const dir = join(root, "proj");
+	const setup = async (name = "proj") => {
+		const dir = join(root, name);
 		mkdirSync(dir, { recursive: true });
-		const g = await GlobalStore.open(join(root, "global"));
+		const g = await GlobalStore.open(join(root, `global-${name}`));
 		const store = await ProjectStore.open(dir);
 		opened.push(g, store);
 		const projects = new Map<string, Entry>();
@@ -18406,6 +18450,54 @@ describe("the Split sequence on a release review (OTTR-1440)", () => {
 		});
 		return t;
 	};
+
+	test("the small-findings card runs the project's default model once it is promoted (OTTR-1734)", async () => {
+		const { store, post, childrenHold } = await setup("small");
+		await store.setSettings({ defaultModel: "zai/glm-5.3-flash" });
+		const parent = await store.createTask(
+			"merged with small findings",
+			"a/big",
+		);
+		await store.updateTask(parent.id, {
+			stage: "done",
+			state: "idle",
+			workCheckLog: [
+				{
+					...run()[0]!,
+					outcome: "pass",
+					blockers: [
+						{
+							id: 1,
+							finding: "the helper repeats work",
+							quote: "const x = 1;",
+							consequence: "small",
+							status: "overridden",
+							rode: true,
+						},
+					],
+				},
+			],
+		});
+		await fileSmallFindingsFollowUp(store, parent.id, "merged-tip");
+		const filed = (await store.listTasks()).filter(
+			(t) => t.followUpOf === parent.id,
+		);
+		expect(filed).toHaveLength(1);
+		const card = filed[0]!;
+		expect(card.stage).toBe("backlog");
+		const res = await post(
+			`/api/projects/${store.name}/tasks/${card.id}/backlog`,
+			{ to: "todo" },
+		);
+		expect(res.status).toBe(200);
+		await res.arrayBuffer();
+		await waitFor(async () => (await store.listTurns(card.id)).length === 1);
+		expect((await store.listTurns(card.id))[0]!.model).toBe(
+			"zai/glm-5.3-flash",
+		);
+		childrenHold.resolve();
+		await waitFor(async () => (await store.getTask(card.id))!.stage === "done");
+	});
 
 	test("the split child starts and the release publishes after it lands", async () => {
 		const { store, post, released, runs, childrenHold } = await setup();

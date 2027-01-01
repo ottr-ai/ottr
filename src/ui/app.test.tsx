@@ -46,7 +46,7 @@ import {
 } from "./gateSlots.ts";
 import type { Act } from "./kit.tsx";
 // Static: models.ts touches no browser global at load, so hoisting is safe.
-import { resetCatalogCache } from "./models.ts";
+import { ProjectModelContext, resetCatalogCache } from "./models.ts";
 // Static: notify.ts reads localStorage only when called, never at load.
 import { loadAskDrafts, saveAskDraft } from "./notify.ts";
 // Static: route.ts builds path strings only; no browser global at load.
@@ -1057,51 +1057,6 @@ describe("LaneCol backlog divider", () => {
 		expect(eff).toContain('title="Main loop model: zai/glm-5.3-flash:max"');
 	});
 
-	test("a model-less card's chip names the project's default model", () => {
-		const fresh = cardFixture({
-			id: "t1",
-			stage: "todo",
-			state: "queued",
-			model: null,
-		});
-		const html = renderToStaticMarkup(
-			<LaneCol
-				{...base}
-				stage="todo"
-				tasks={[fresh]}
-				projectDefault="anthropic/claude-opus-5-5:medium"
-			/>,
-		);
-		// The chip drops provider and level; the tooltip names the rung (OTTR-1734).
-		expect(html).toContain(">claude-opus-5-5</span>");
-		expect(html).toContain(
-			"Main loop model: anthropic/claude-opus-5-5:medium (project default)",
-		);
-		// A pinned model still wins over the project default.
-		const pinned = cardFixture({
-			id: "t2",
-			stage: "todo",
-			state: "queued",
-			model: "a/big",
-		});
-		const pin = renderToStaticMarkup(
-			<LaneCol
-				{...base}
-				stage="todo"
-				tasks={[pinned]}
-				projectDefault="anthropic/claude-opus-5-5:medium"
-			/>,
-		);
-		expect(pin).toContain(">big</span>");
-		expect(pin).toContain('title="Main loop model: a/big"');
-		// No setting: the literal default stays, like before the setting existed.
-		const bare = renderToStaticMarkup(
-			<LaneCol {...base} stage="todo" tasks={[fresh]} />,
-		);
-		expect(bare).toContain(">default</span>");
-		expect(bare).not.toContain("(project default)");
-	});
-
 	test("a lane with only backlog cards still renders", () => {
 		const parked = cardFixture({ id: "b1", stage: "backlog", state: "idle" });
 		const html = renderToStaticMarkup(
@@ -1392,73 +1347,263 @@ describe("LaneCol backlog divider", () => {
 	});
 });
 
-// OTTR-1734: the chip resolves the project default's display name through the
-// shared catalog, so this describe mounts (static markup renders with a null
-// catalog and falls back to the bare selector).
-describe("Project default model chip display name", () => {
-	installBrowserGlobals([
+// OTTR-1734: every surface inside a project reads its default model through useModels().
+// The project default and the board default differ in model, provider and level, so a
+// surface that still reads the board's shows the wrong one.
+describe("Project default model", () => {
+	const PROJECT_MODEL = "anthropic/claude-opus-5-5:medium";
+	const BOARD_MODEL = "zai/glm-5.3-flash:high";
+	const { window } = installBrowserGlobals([
 		"Event",
 		"HTMLElement",
+		"HTMLInputElement",
 		"HTMLTextAreaElement",
 		"Node",
 		"getComputedStyle",
 		"requestAnimationFrame",
 		"cancelAnimationFrame",
 	]);
-
-	test("a model-less card's chip shows the project model's display name", async () => {
-		const { restore } = stubFetch(async (url) => {
-			if (String(url).endsWith("/api/models"))
-				return new Response(
-					JSON.stringify({
-						models: [
-							{
-								id: "anthropic/claude-opus-5-5",
-								selector: "anthropic/claude-opus-5-5",
-								name: "Opus 5.5",
-								contextWindow: null,
-							},
-							{
-								id: "zai/glm-5.3-flash",
-								selector: "zai/glm-5.3-flash",
-								name: "GLM 5.3 Flash",
-								contextWindow: null,
-							},
-						],
-						roles: {},
-					}),
-					{ status: 200 },
-				);
-			return new Response("{}", { status: 404 });
-		});
+	// happy-dom implements no popover attribute yet; the pick closes its menus.
+	const proto = window.HTMLElement.prototype as unknown as Record<
+		string,
+		unknown
+	>;
+	proto.hidePopover ??= () => {};
+	const inProject = (name: string, defaultModel: string | null) =>
+		({
+			...listProject,
+			name,
+			gitless: false,
+			settings: { ...listProject.settings, defaultModel },
+		}) as unknown as ProjectView;
+	const option = (selector: string, name: string) => ({
+		id: selector.split("/")[1],
+		selector,
+		name,
+		contextWindow: null,
+	});
+	/** Serves the catalog and the card's detail; records every POST. */
+	const serve = (detail: unknown = {}) => {
+		const posts: { url: string; body: unknown }[] = [];
 		resetCatalogCache();
-		const fresh = cardFixture({
+		const { restore } = stubFetch(async (url, init) => {
+			if (init?.method === "POST")
+				posts.push({ url, body: JSON.parse(String(init.body)) });
+			const body = url.endsWith("/api/models")
+				? {
+						models: [
+							option("anthropic/claude-opus-5-5", "Opus 5.5"),
+							option("zai/glm-5.3-flash", "GLM 5.3 Flash"),
+						],
+						roles: { default: BOARD_MODEL },
+					}
+				: url.endsWith("/context")
+					? { context: null }
+					: detail;
+			return new Response(JSON.stringify(body), { status: 200 });
+		});
+		return {
+			posts,
+			restore: () => {
+				restore();
+				resetCatalogCache();
+			},
+		};
+	};
+	const card = (over: Partial<TaskCard>): TaskCard =>
+		cardFixture({
+			...drawerFields,
 			id: "t1",
+			project: "proj",
 			stage: "todo",
 			state: "queued",
-			model: null,
+			...over,
 		});
+	/** Mounts the card's drawer the way the app does, in a project with its own default. */
+	const withDrawer = async (
+		task: TaskCard,
+		turns: unknown[],
+		run: (c: HTMLElement, posts: { body: unknown }[]) => Promise<void>,
+	): Promise<void> => {
+		const { posts, restore } = serve({ ...task, prompt: "do it", turns });
+		const project = inProject("proj", PROJECT_MODEL);
 		const { container, unmount } = await mount(
-			<LaneCol
-				{...laneColBase}
-				stage="todo"
-				tasks={[fresh]}
-				projectDefault="anthropic/claude-opus-5-5:medium"
+			<AppDrawer
+				selected={task}
+				selectedProject={project}
+				sheet={null}
+				pendingDrawer={null}
+				retryPending={() => {}}
+				state={null}
+				projects={[project]}
+				tasks={[task]}
+				cardIndex={buildCardIndex([task])}
+				draining={false}
+				usedTotal={0}
+				seenAnswers={new Set()}
+				origin={{ current: null }}
+				act={async (fn) => {
+					await fn();
+					return true;
+				}}
+				openTask={() => {}}
+				markRead={() => {}}
+				markUnread={() => {}}
+				closeDrawer={() => {}}
+				seenDoneSince={0}
 			/>,
 		);
 		try {
-			// One act lets the catalog fetch land before the chip re-renders.
 			await act(async () => {});
-			const chip = container.querySelector(".card .model");
-			expect(chip?.textContent).toContain("Opus 5.5");
-			expect(chip?.getAttribute("title")).toBe(
-				"Main loop model: anthropic/claude-opus-5-5:medium (project default)",
-			);
+			await run(container as unknown as HTMLElement, posts);
 		} finally {
 			await unmount();
 			restore();
-			resetCatalogCache();
 		}
+	};
+	const held = (holdProvider: string): TaskCard =>
+		card({
+			holdUntil: Date.now() + 3_600_000,
+			holdProvider,
+			holdWindow: "7d",
+			holdSetAt: Date.now(),
+			needsReason: `The ${holdProvider} usage limit is reached.`,
+		});
+	const resume = (c: HTMLElement): HTMLButtonElement => {
+		const b = [...c.querySelectorAll("button")].find(
+			(x) => x.textContent === "Resume",
+		);
+		if (b === undefined) throw new Error("no Resume button");
+		return b;
+	};
+
+	test("the menu's Default entry names the project's model", async () => {
+		await withDrawer(held("zai"), [], async (c) => {
+			expect(
+				c.querySelector("button.model-trigger")?.getAttribute("aria-label"),
+			).toBe(`Default model: ${PROJECT_MODEL}`);
+			const entry = c.querySelector(".model-list .model-option");
+			expect(entry?.textContent).toContain("Opus 5.5");
+			expect(entry?.textContent).toContain("(default)");
+			expect(entry?.textContent).not.toContain("GLM");
+		});
+	});
+
+	test("a Thinking level on the default pick pins the project's model", async () => {
+		await withDrawer(held("zai"), [], async (c, posts) => {
+			const low = [...c.querySelectorAll(".level-pop .model-option")].find(
+				(b) => b.textContent === "low",
+			);
+			if (low === undefined) throw new Error("no low level");
+			await act(async () => onClickOf(low)({}));
+			expect(posts.map((p) => p.body)).toMatchObject([
+				{ model: "anthropic/claude-opus-5-5:low" },
+			]);
+		});
+	});
+
+	test("Resume compares the project's provider with the held one", async () => {
+		await withDrawer(held("zai"), [], async (c) => {
+			expect(resume(c).disabled).toBe(false);
+		});
+		await withDrawer(held("anthropic"), [], async (c) => {
+			expect(resume(c).disabled).toBe(true);
+		});
+	});
+
+	test("the turn list names the project's model on a live turn", async () => {
+		const live = {
+			id: 1,
+			taskId: "t1",
+			kind: "work",
+			input: null,
+			inputBy: null,
+			startedAt: Date.now() - 65_000,
+			endedAt: null,
+			pid: null,
+			exitCode: null,
+			outcome: null,
+			summary: null,
+			details: null,
+			question: null,
+			error: null,
+			model: null,
+		};
+		await withDrawer(
+			card({ stage: "in_progress", state: "running" }),
+			[live],
+			async (c) => {
+				const turn = c.querySelector("li.turn")?.textContent;
+				expect(turn).toContain(PROJECT_MODEL);
+				expect(turn).not.toContain(BOARD_MODEL);
+			},
+		);
+	});
+
+	test("the follow-up dialog reads the default of its target project", async () => {
+		const { restore } = serve();
+		const { container, unmount } = await mount(
+			<FollowUpDialog
+				task={
+					{
+						...cardFixture({ id: "D-1" }),
+						project: "proj",
+					} as unknown as TaskView
+				}
+				projects={[inProject("proj", PROJECT_MODEL), inProject("other", null)]}
+				open
+				onClose={() => {}}
+				act={async () => true}
+				onFollowed={() => {}}
+			/>,
+		);
+		try {
+			await act(async () => {});
+			const label = () =>
+				container
+					.querySelector("button.model-trigger")
+					?.getAttribute("aria-label");
+			expect(label()).toBe(`Default model: ${PROJECT_MODEL}`);
+			const select = container.querySelector(".followup-project select");
+			if (select === null) throw new Error("no project picker");
+			// happy-dom's select is a Proxy that hides own keys: the textarea of the same
+			// root names the React props key.
+			const key = Object.getOwnPropertyNames(
+				container.querySelector("textarea") ?? {},
+			).find((k) => k.startsWith("__reactProps$"));
+			if (key === undefined) throw new Error("no React props");
+			const props = Reflect.get(select, key) as {
+				onChange: (e: unknown) => void;
+			};
+			await act(async () => props.onChange({ target: { value: "other" } }));
+			expect(label()).toBe(`Default model: ${BOARD_MODEL}`);
+		} finally {
+			await unmount();
+			restore();
+		}
+	});
+
+	test("the card chip: a running card names its run, any other its next turn", () => {
+		const title = (over: Partial<TaskCard>, project: string | null) =>
+			renderToStaticMarkup(
+				<ProjectModelContext.Provider value={project}>
+					<LaneCol {...laneColBase} stage="todo" tasks={[card(over)]} />
+				</ProjectModelContext.Provider>,
+			).match(/title="Main loop model: ([^"]*)"/)?.[1];
+		const last = { lastModel: "zai/glm-5.3-flash" };
+		expect(title({ ...last, state: "running" }, PROJECT_MODEL)).toBe(
+			"zai/glm-5.3-flash (last run)",
+		);
+		for (const state of ["queued", "needs_you"] as const)
+			expect(title({ ...last, state }, PROJECT_MODEL)).toBe(
+				`${PROJECT_MODEL} (project default)`,
+			);
+		// The card's own model wins in both states.
+		for (const state of ["running", "queued"] as const)
+			expect(title({ model: "a/big", state }, PROJECT_MODEL)).toBe("a/big");
+		// Without the setting: the last run, else the literal default.
+		expect(title(last, null)).toBe("zai/glm-5.3-flash (last run)");
+		expect(title({}, null)).toBe("default");
 	});
 });
 
@@ -8459,49 +8604,6 @@ describe("Drawer research report button", () => {
 		}
 	});
 
-	test("Implement steps reads the project's default model on an empty pick", async () => {
-		const row = cardFixture({
-			id: "R-1",
-			kind: "work",
-			research: true,
-			stage: "done",
-			state: "idle",
-			...rowFields,
-		});
-		const project = {
-			...listProject,
-			settings: {
-				...listProject.settings,
-				defaultModel: "anthropic/claude-opus-5-5:medium",
-			},
-		} as unknown as ProjectView;
-		const { container, unmount } = await mount(
-			<Drawer {...base} project={project} task={row} />,
-		);
-		try {
-			await act(async () => {});
-			const button = [...container.querySelectorAll("button")].find(
-				(b) => b.textContent === "Implement steps",
-			);
-			expect(button).toBeDefined();
-			await act(async () => {
-				button?.click();
-			});
-			const dialog = document.querySelector(
-				'dialog[aria-label="Implement steps"]',
-			);
-			expect(dialog).not.toBeNull();
-			// The empty pick names the project rung in the trigger's accessible name.
-			expect(
-				dialog
-					?.querySelector("button.model-trigger")
-					?.getAttribute("aria-label"),
-			).toBe("Default model: anthropic/claude-opus-5-5:medium");
-		} finally {
-			await unmount();
-		}
-	});
-
 	test("a done research card without a step section hides Implement steps", async () => {
 		detailBody.report = "## Short answer\n\nNothing to do.";
 		const { container, unmount } = await mountDoneRow();
@@ -12565,31 +12667,6 @@ describe("Drawer proposal decision panel", () => {
 		expect(html).not.toContain("<dt>Gain</dt>");
 		expect(html).not.toContain("<dt>Risk</dt>");
 		expect(html).not.toContain("<dt>Check</dt>");
-	});
-
-	test("the proposal's Model field names the project's default model on an empty pick", () => {
-		const project = {
-			...drawerProject,
-			settings: { defaultModel: "anthropic/claude-opus-5-5:medium" },
-		} as unknown as ProjectView;
-		const task = cardFixture({
-			...drawerFields,
-			stage: "todo",
-			state: "needs_you",
-			needsReason: reason,
-			proposalSummary: summary,
-		});
-		const html = renderToStaticMarkup(
-			<Drawer {...base} project={project} task={task} />,
-		);
-		expect(html).toContain(
-			'aria-label="Default model: anthropic/claude-opus-5-5:medium"',
-		);
-		// Without the setting the trigger stays on the board default label.
-		const plain = renderToStaticMarkup(<Drawer {...base} task={task} />);
-		expect(plain).not.toContain(
-			"Default model: anthropic/claude-opus-5-5:medium",
-		);
 	});
 
 	test("the panel carries Accept and Edit beside it, and the collapsed full prompt", () => {

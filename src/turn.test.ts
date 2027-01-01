@@ -16508,16 +16508,6 @@ describe("prepareTurn", () => {
 		expect(record.runs[1]!.model).toBe("zai/glm-5.3-flash");
 	});
 
-	test("a board-filed model-less card (the small-findings shape) runs the project's default model", async () => {
-		// fileSmallFindingsFollowUp files its follow-up with createTask(prompt) and no
-		// model, exactly this shape; the work-check harness adds nothing to the model rule.
-		const { store, record, loop } = await setup({ holdFollowUps: true });
-		await store.setSettings({ defaultModel: "fake/default-model" });
-		const task = await store.createTask("work please");
-		await loop.runTurn(store.name, task.id);
-		expect(record.runs[0]!.model).toBe("fake/default-model");
-	});
-
 	test("a token the board refreshes mid-run is revoked: the turn retries once with the board's new token and goes on (OTTR-1490)", async () => {
 		const dbPath = boardStore({ anthropic: "access-old" });
 		// The fake provider: a refresh revokes the access token it replaced.

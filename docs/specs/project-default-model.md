@@ -45,11 +45,20 @@ needs a per-project setting.
      (default role).
    - `stampUsageHold` (settle, `src/turn.ts`):
      `turnChainKey(st.task.model, settings.defaultModel)`.
-4. A card without a model shows the project's model as its default: the
-   drawer's Model field (and the project's New task and follow-up pickers)
-   show `Default model: <selector>`, and the card list chip shows the
-   project model's display name instead of `default`. Display only: the
-   stored card model stays empty, so a later setting change applies.
+4. A card without a model shows the project's model as its default. One place
+   decides this: `ProjectModelContext` (`src/ui/models.ts`) holds the default
+   model of the surrounding project, and `useModels()` returns the catalog with
+   that model as `defaultModel` and as the `default` role (the picker's Default
+   row takes its label from that role). The trigger, the Default row and its
+   quota, the Thinking control, the Resume button and the turn list read the
+   catalog and know no project rule. The provider sits around the board, the
+   card drawer, the New task dialog and the follow-up dialog. The follow-up
+   dialog uses its target project. Display only: the stored card model stays
+   empty, so a later setting change applies.
+   The card chip: a running card names the model that runs (the card's model,
+   else `lastModel`, which holds the open turn's model). Any other card that is
+   not done names the model of its next turn: the card's model, else the
+   project default, else `lastModel`, else `default`.
 5. The worker-turn park message ("no model for this worker turn") names the
    project rung, so the message lists every rung it checked.
 
@@ -70,7 +79,12 @@ Every point that resolves or re-checks it:
    worker turn runs and lends a token for. Fixed here.
 6. The worker-turn start park (`gateTurnStart`): fires only when no rung
    resolves; its message text lists the rungs. Message text updated.
-7. The prompt gate and the checks keep their roles (non-goal): they read
+7. The Resume action of a held card (`POST /tasks/:id/model` with `resume`,
+   `src/app.ts`): refuses a provider that is still out of quota. It reads
+   `turnChainKey(pick, settings.defaultModel)`, so an empty pick checks the
+   project's model. Without a project default the key is `default`, which names
+   no provider: the check passes and the start gate decides, as before.
+8. The prompt gate and the checks keep their roles (non-goal): they read
    their own role keys and never this rule.
 
 ## Boundaries and error cases
@@ -83,6 +97,8 @@ Every point that resolves or re-checks it:
   card model does: primary = the selector, a quota hold names its provider.
 - A stored value of the wrong shape (not a string or null) keeps the default
   in `getSettings`, like every setting.
+- The settings page saves one field at a time. A patch that changes `microVm`
+  and `defaultModel` together validates the model against the stored flag.
 - The settings picker lists catalog models only; a stored selector the
   catalog dropped keeps its text with the `(not in the catalog)` note, the
   roles editor's rule.

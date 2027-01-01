@@ -208,6 +208,7 @@ import {
 	type ModelCatalog,
 	modelMatches,
 	modelRows,
+	ProjectModelContext,
 	reviewModel,
 	useModels,
 } from "./models.ts";
@@ -557,7 +558,6 @@ function ComposerActions({
 	setModelQuery,
 	onModelMenuOpen,
 	modelConflict,
-	projectDefault,
 	secondary,
 	primary,
 	attachIcon,
@@ -571,8 +571,6 @@ function ComposerActions({
 	/** Fires when the model menu opens (OTTR-795: the drawer captures the card revision there). */
 	onModelMenuOpen?: () => void;
 	modelConflict?: { current: string | null } | null;
-	/** The project's default model (OTTR-1734), shown while the pick stays empty. */
-	projectDefault?: string | null;
 	secondary?: ReactNode;
 	primary: ReactNode;
 	/** Glyph of the Add image button (the steer composer uses "plus"). */
@@ -588,7 +586,6 @@ function ComposerActions({
 				setModelQuery={setModelQuery}
 				onOpen={onModelMenuOpen}
 				conflict={modelConflict}
-				projectDefault={projectDefault}
 			/>
 			<div className="composer-bar">
 				<ImageBrowseButton onAdd={onAddImages} icon={attachIcon} />
@@ -784,7 +781,6 @@ function cardHead(
 	task: TaskCard,
 	unread: boolean,
 	catalog: ModelCatalog | null,
-	projectDefault?: string | null,
 ): ReactNode {
 	return (
 		<span className="card-head">
@@ -827,32 +823,38 @@ function cardHead(
 				</span>
 			)}
 			<RankBadges task={task} />
-			{cardModel(task, catalog, projectDefault)}
+			<CardModel task={task} catalog={catalog} />
 		</span>
 	);
 }
 
 /** The main-loop model chip; pinned to the head's top right without the provider or the
- *  thinking effort — the tooltip keeps the full id with its level. OTTR-1734: a card
- *  without a model names the project's default model when the project sets one. */
-function cardModel(
-	task: TaskCard,
-	catalog: ModelCatalog | null,
-	projectDefault?: string | null,
-): ReactNode {
+ *  thinking effort — the tooltip keeps the full id with its level. A running card names the
+ *  model that runs (`lastModel` holds the open turn's model); any other card names the model
+ *  of its next turn, so the project's default outranks the last run (OTTR-1734). */
+function CardModel({
+	task,
+	catalog,
+}: {
+	task: TaskCard;
+	catalog: ModelCatalog | null;
+}): ReactNode {
+	const projectModel = useContext(ProjectModelContext);
 	if (task.stage === "done") return null;
+	const ran = task.lastModel ?? null;
+	const showRun =
+		ran !== null && (task.state === "running" || projectModel === null);
 	const model =
-		task.model ??
-		task.lastModel ??
-		(projectDefault?.trim() ? projectDefault : "default");
-	const fromProject =
-		task.model == null &&
-		task.lastModel == null &&
-		(projectDefault?.trim() ?? "") !== "";
+		task.model ?? (showRun ? ran : null) ?? projectModel ?? "default";
+	const source = showRun
+		? " (last run)"
+		: projectModel !== null
+			? " (project default)"
+			: "";
 	return (
 		<span
 			className="model"
-			title={`Main loop model: ${model}${task.model === null && task.lastModel ? " (last run)" : ""}${fromProject ? " (project default)" : ""}`}
+			title={`Main loop model: ${model}${task.model === null ? source : ""}`}
 		>
 			{displayModel(catalog?.models ?? [], splitLevel(model)[0])}
 		</span>
@@ -1116,7 +1118,6 @@ const Card = memo(function Card({
 	onOpenTask,
 	reRelease,
 	onRerelease,
-	projectDefault,
 }: {
 	task: TaskCard;
 	github: string | null;
@@ -1146,8 +1147,6 @@ const Card = memo(function Card({
 	/** Cancels the release card this id names and opens Create release; set only while
 	 * reRelease is non-null. */
 	onRerelease?: (id: string) => void;
-	/** The project's default model (OTTR-1734): a model-less card's chip names it. */
-	projectDefault?: string | null;
 	/** Bumped every 30 s so the relative ages on unchanged cards keep ticking; a memoized
 	 * card skips pushed frames it is unchanged in, so the tick is its only time refresh. */
 	tick?: number;
@@ -1189,7 +1188,7 @@ const Card = memo(function Card({
 				}
 				onClick={(e) => navClick(e, () => onOpen(task.id, task.project))}
 			>
-				{cardHead(task, unread, catalog, projectDefault)}
+				{cardHead(task, unread, catalog)}
 				<span className="card-title">{task.sessionTitle ?? task.title}</span>
 				{/* A proposal is a suggestion, not a fault: its reason stays in the tooltip and the
 				    drawer's decision panel, never as the amber error line. */}
@@ -2800,7 +2799,6 @@ function ModelField({
 	setModelQuery,
 	onOpen,
 	conflict,
-	projectDefault,
 }: {
 	catalog: ModelCatalog | null;
 	model: string;
@@ -2809,9 +2807,6 @@ function ModelField({
 	setModelQuery: (q: string) => void;
 	onOpen?: () => void;
 	conflict?: { current: string | null } | null;
-	/** The project's default model (OTTR-1734): what runs when the pick stays empty.
-	 *  Display only — the stored pick stays empty, so a setting change still applies. */
-	projectDefault?: string | null;
 }) {
 	// One picker per dialog instance; several New task dialogs (one per project) stay mounted at once.
 	// The thinking level opens as a nested menu beside the model menu (like Claude's effort row).
@@ -2825,9 +2820,7 @@ function ModelField({
 	const models = allModels.filter((m) => modelMatches(m, modelQuery));
 	// Trigger: the model without its provider, then ":level" (the default model's own level when
 	// nothing is picked). The full selector stays in the tooltip and the accessible name.
-	// OTTR-1734: with no pick, the project's default model runs before the board default.
-	const runModel =
-		base !== "" ? model : projectDefault?.trim() || catalog?.defaultModel || "";
+	const runModel = base === "" ? (catalog?.defaultModel ?? "") : model;
 	const [runBase, runLevel] = splitLevel(runModel);
 	const fullLabel =
 		base === ""
@@ -2836,10 +2829,8 @@ function ModelField({
 				: `Default model: ${runModel}`
 			: `Model: ${model}`;
 	const quota = useQuota();
-	// The budget of the model that would actually run: the pick, else the project default,
-	// else the catalog default.
-	const runSelector =
-		base || projectDefault?.trim() || catalog?.defaultModel || null;
+	// The budget of the model that would actually run: the pick, else the catalog default.
+	const runSelector = base || catalog?.defaultModel || null;
 	const limits = forModel(quota?.limits ?? [], runSelector);
 	// The chip's color tracks the window that runs out first.
 	const worst = tightest(limits);
@@ -3241,8 +3232,6 @@ export function ComposeDialog({
 	deepen,
 	/** Show the model picker; the draft mask hides it because a draft runs no agent. */
 	showModel,
-	/** The project's default model (OTTR-1734), shown while the pick stays empty. */
-	projectDefault,
 	/** One extra control above the prompt card (the follow-up's project picker). */
 	field,
 	restore,
@@ -3282,8 +3271,6 @@ export function ComposeDialog({
 		checkError: string | null;
 	}>;
 	showModel?: boolean;
-	/** The project's default model (OTTR-1734), shown while the pick stays empty. */
-	projectDefault?: string | null;
 	field?: ReactNode;
 	/** The oldest failed optimistic send queued for this dialog: text, model, images and its
 	 * error line. It applies on an open whose cached draft is blank; a newer draft wins. */
@@ -3468,7 +3455,6 @@ export function ComposeDialog({
 								setModel={editModel}
 								modelQuery={modelQuery}
 								setModelQuery={setModelQuery}
-								projectDefault={projectDefault}
 							/>
 						)}
 						<button
@@ -3581,35 +3567,36 @@ function NewTaskDialog({
 }) {
 	const label = projectLabel(project);
 	return (
-		<ComposeDialog
-			open={open}
-			onClose={onClose}
-			act={act}
-			draftKey={`new:${project.name}`}
-			label={`New task for ${label}`}
-			heading="New task"
-			sub={<ProjectSub project={project} />}
-			inputLabel="Task"
-			placeholder="Fix the login redirect on Safari"
-			hint="Enter adds the task. Shift+Enter starts a new line. Images: paste, drop or browse."
-			icon="send"
-			submitLabel="Add task"
-			deepen={async (text, model) =>
-				post<{
-					deepened: string;
-					check: DeepenCheck | null;
-					checkError: string | null;
-				}>(`/api/projects/${encodeURIComponent(project.name)}/deepen`, {
-					prompt: text,
-					model: model || undefined,
-				})
-			}
-			restore={restore}
-			waiting={waiting}
-			onRestored={onRestored}
-			projectDefault={project.settings.defaultModel ?? null}
-			send={async (args) => onCreate(args)}
-		/>
+		<ProjectModelContext.Provider value={project.settings.defaultModel ?? null}>
+			<ComposeDialog
+				open={open}
+				onClose={onClose}
+				act={act}
+				draftKey={`new:${project.name}`}
+				label={`New task for ${label}`}
+				heading="New task"
+				sub={<ProjectSub project={project} />}
+				inputLabel="Task"
+				placeholder="Fix the login redirect on Safari"
+				hint="Enter adds the task. Shift+Enter starts a new line. Images: paste, drop or browse."
+				icon="send"
+				submitLabel="Add task"
+				deepen={async (text, model) =>
+					post<{
+						deepened: string;
+						check: DeepenCheck | null;
+						checkError: string | null;
+					}>(`/api/projects/${encodeURIComponent(project.name)}/deepen`, {
+						prompt: text,
+						model: model || undefined,
+					})
+				}
+				restore={restore}
+				waiting={waiting}
+				onRestored={onRestored}
+				send={async (args) => onCreate(args)}
+			/>
+		</ProjectModelContext.Provider>
 	);
 }
 
@@ -3662,7 +3649,6 @@ function BacklogModelDialog({
 	open,
 	onClose,
 	act,
-	projectDefault,
 }: {
 	project: string;
 	taskTitle: string;
@@ -3672,8 +3658,6 @@ function BacklogModelDialog({
 	open: boolean;
 	onClose: () => void;
 	act: Act;
-	/** The project's default model (OTTR-1734), shown while the pick stays empty. */
-	projectDefault?: string | null;
 }) {
 	const [model, setModel] = useState("");
 	const [modelQuery, setModelQuery] = useState("");
@@ -3713,7 +3697,6 @@ function BacklogModelDialog({
 					setModel={setModel}
 					modelQuery={modelQuery}
 					setModelQuery={setModelQuery}
-					projectDefault={projectDefault}
 				/>
 				<p className="hint">
 					A model pick lands on the card. Leave it empty to use the project's
@@ -3773,15 +3756,12 @@ function ImplementStepsDialog({
 	act,
 	onMarkSeen,
 	onFollowed,
-	projectDefault,
 }: {
 	task: TaskView;
 	onClose: () => void;
 	act: Act;
 	onMarkSeen: () => void;
 	onFollowed: (id: string, from: string) => void;
-	/** The project's default model (OTTR-1734), shown while the pick stays empty. */
-	projectDefault?: string | null;
 }) {
 	const [model, setModel] = useState("");
 	const [modelQuery, setModelQuery] = useState("");
@@ -3806,7 +3786,6 @@ function ImplementStepsDialog({
 					setModel={setModel}
 					modelQuery={modelQuery}
 					setModelQuery={setModelQuery}
-					projectDefault={projectDefault}
 				/>
 				<p className="hint">
 					Creates a follow-up task that implements the report's recommended
@@ -3878,74 +3857,80 @@ export function FollowUpDialog({
 	const eligible = projects.filter((p) => !p.gitless);
 	const name = task.sessionTitle ?? task.title;
 	return (
-		<ComposeDialog
-			open={open}
-			onClose={onClose}
-			act={act}
-			draftKey={`${backlog ? "followup-draft" : "followup"}:${task.id}`}
-			label={
-				backlog ? `Draft backlog card from ${name}` : `Follow up on ${name}`
-			}
-			heading={backlog ? "Draft backlog card" : "Follow up"}
-			sub={name}
-			inputLabel={backlog ? "Idea" : "Follow-up"}
-			placeholder={
-				backlog ? "Batch-release on Thursdays" : "Re-run the failed tests"
-			}
-			hint={
-				backlog
-					? "Enter parks the draft in the backlog with a handoff of this task. Shift+Enter starts a new line. Images: paste, drop or browse. No model pick: a draft runs no agent."
-					: "Enter sends the follow-up. Shift+Enter starts a new line. Images: paste, drop or browse."
-			}
-			icon="send"
-			submitLabel={backlog ? "Add draft" : "Follow up"}
-			showModel={!backlog}
-			// The follow-up files into `target`, so its picker reads that project's default.
-			projectDefault={
+		// The new card runs in the picked project, so its default model applies here.
+		<ProjectModelContext.Provider
+			value={
 				projects.find((p) => p.name === target)?.settings.defaultModel ?? null
 			}
-			field={
-				eligible.length >= 2 && (
-					<label className="triage-rank followup-project">
-						<span>Project</span>
-						<select value={target} onChange={(e) => setTarget(e.target.value)}>
-							{eligible.map((p) => (
-								<option key={p.name} value={p.name}>
-									{projectLabel(p)}
-								</option>
-							))}
-						</select>
-					</label>
-				)
-			}
-			deepen={
-				backlog
-					? undefined
-					: async (text, model) =>
-							post<{
-								deepened: string;
-								check: DeepenCheck | null;
-								checkError: string | null;
-							}>(`/api/projects/${encodeURIComponent(target)}/deepen`, {
-								prompt: text,
-								model: model || undefined,
-							})
-			}
-			send={async ({ text, images, model }) => {
-				const next = await post<TaskView>(
-					`/api/projects/${encodeURIComponent(task.project)}/tasks/${task.id}/follow-up`,
-					{
-						text,
-						images,
-						model: backlog ? undefined : model || undefined,
-						project: target === task.project ? undefined : target,
-						backlog: backlog || undefined,
-					},
-				);
-				// Close the drawer; the board flies the new card out of this one (another board's card finds no origin).
-				onFollowed(next.id, task.id);
-			}}
-		/>
+		>
+			<ComposeDialog
+				open={open}
+				onClose={onClose}
+				act={act}
+				draftKey={`${backlog ? "followup-draft" : "followup"}:${task.id}`}
+				label={
+					backlog ? `Draft backlog card from ${name}` : `Follow up on ${name}`
+				}
+				heading={backlog ? "Draft backlog card" : "Follow up"}
+				sub={name}
+				inputLabel={backlog ? "Idea" : "Follow-up"}
+				placeholder={
+					backlog ? "Batch-release on Thursdays" : "Re-run the failed tests"
+				}
+				hint={
+					backlog
+						? "Enter parks the draft in the backlog with a handoff of this task. Shift+Enter starts a new line. Images: paste, drop or browse. No model pick: a draft runs no agent."
+						: "Enter sends the follow-up. Shift+Enter starts a new line. Images: paste, drop or browse."
+				}
+				icon="send"
+				submitLabel={backlog ? "Add draft" : "Follow up"}
+				showModel={!backlog}
+				field={
+					eligible.length >= 2 && (
+						<label className="triage-rank followup-project">
+							<span>Project</span>
+							<select
+								value={target}
+								onChange={(e) => setTarget(e.target.value)}
+							>
+								{eligible.map((p) => (
+									<option key={p.name} value={p.name}>
+										{projectLabel(p)}
+									</option>
+								))}
+							</select>
+						</label>
+					)
+				}
+				deepen={
+					backlog
+						? undefined
+						: async (text, model) =>
+								post<{
+									deepened: string;
+									check: DeepenCheck | null;
+									checkError: string | null;
+								}>(`/api/projects/${encodeURIComponent(target)}/deepen`, {
+									prompt: text,
+									model: model || undefined,
+								})
+				}
+				send={async ({ text, images, model }) => {
+					const next = await post<TaskView>(
+						`/api/projects/${encodeURIComponent(task.project)}/tasks/${task.id}/follow-up`,
+						{
+							text,
+							images,
+							model: backlog ? undefined : model || undefined,
+							project: target === task.project ? undefined : target,
+							backlog: backlog || undefined,
+						},
+					);
+					// Close the drawer; the board flies the new card out of this one (another board's card finds no origin).
+					onFollowed(next.id, task.id);
+				}}
+			/>
+		</ProjectModelContext.Provider>
 	);
 }
 
@@ -4430,7 +4415,6 @@ export function ReleaseDialog({
 							setModel={setModel}
 							modelQuery={modelQuery}
 							setModelQuery={setModelQuery}
-							projectDefault={project.settings.defaultModel ?? null}
 						/>
 						<p className="model-notice" role="note">
 							{roleModel !== null
@@ -4517,7 +4501,6 @@ function ArchReviewDialog({
 					setModel={setModel}
 					modelQuery={modelQuery}
 					setModelQuery={setModelQuery}
-					projectDefault={project.settings.defaultModel ?? null}
 				/>
 				<p className="model-notice" role="note">
 					{roleModel !== null
@@ -6126,7 +6109,6 @@ export function ProjectBoard({
 								onRerelease={rerelease}
 								hasRules={project.hasRules}
 								github={project.github}
-								projectDefault={project.settings.defaultModel ?? null}
 								deltas={deltas}
 								open={open}
 								unread={unread}
@@ -7597,7 +7579,6 @@ export function LaneCol({
 	onSweepInbox,
 	tick,
 	pendingCards,
-	projectDefault,
 }: {
 	stage: Stage;
 	tasks: TaskCard[];
@@ -7626,8 +7607,6 @@ export function LaneCol({
 	onStarredToggle?: () => void;
 	/** Done lane only: starts the inbox sweep run (OTTR-1259); the button shows beside the Inbox label. */
 	onSweepInbox?: () => Promise<boolean>;
-	/** The project's default model (OTTR-1734): a model-less card's chip names it. */
-	projectDefault?: string | null;
 	/** Every lane's cards: a dependency hold must find a dependency that sits in another lane. */
 	projectTasks: TaskCard[];
 	/** The index-shaped whole-project list (OTTR-1255): the hold and release gates read
@@ -7898,7 +7877,6 @@ export function LaneCol({
 			key={t.id}
 			task={t}
 			github={github}
-			projectDefault={projectDefault}
 			delta={deltas.get(t.id)}
 			hold={facts.holds.get(t.id) ?? null}
 			status={facts.statuses.get(t.id)}
@@ -13399,17 +13377,13 @@ function turnModel(
 	t: TurnView,
 	task: TaskView,
 	catalog: ReturnType<typeof useModels>,
-	projectDefault?: string | null,
 ): string | null {
 	const sub =
 		s.kind === "retro" ? s.retroId : s.kind === "finding" ? s.finding.id : null;
 	return (
 		t.model ??
 		(t.endedAt === null && sub === null
-			? (task.model ??
-				(projectDefault?.trim() ? projectDefault : null) ??
-				catalog?.defaultModel ??
-				null)
+			? (task.model ?? catalog?.defaultModel ?? null)
 			: null)
 	);
 }
@@ -13456,7 +13430,7 @@ function TurnStep(p: {
 			: null;
 	// A running turn's model is only written to the DB when it ends; meanwhile show what it runs with.
 	// A retro or finding runs on its own card's model, which this drawer does not carry.
-	const model = turnModel(s, t, task, catalog, project.settings.defaultModel);
+	const model = turnModel(s, t, task, catalog);
 	return (
 		<li
 			key={stepKey}
@@ -14275,8 +14249,6 @@ function FollowUpCta(p: {
 /** The needs_you reply composer; a PR review posts and asks for drafts in its own section, not here. */
 function ReplyComposer(p: {
 	task: TaskView;
-	/** The project's default model (OTTR-1734), shown while the pick stays empty. */
-	projectDefault?: string | null;
 	proposal: boolean;
 	cancelled: boolean;
 	editOpen: boolean;
@@ -14305,7 +14277,6 @@ function ReplyComposer(p: {
 }) {
 	const {
 		task,
-		projectDefault,
 		proposal,
 		cancelled,
 		editOpen,
@@ -14403,7 +14374,6 @@ function ReplyComposer(p: {
 				setModelQuery={setModelQuery}
 				onModelMenuOpen={onModelMenuOpen}
 				modelConflict={modelConflict}
-				projectDefault={projectDefault}
 				secondary={
 					<>
 						{!proposal && (
@@ -14482,8 +14452,6 @@ function ReplyComposer(p: {
 /** The running/queued steer composer. */
 function SteerComposer(p: {
 	task: TaskView;
-	/** The project's default model (OTTR-1734), shown while the pick stays empty. */
-	projectDefault?: string | null;
 	steerSend: ReturnType<typeof useBusy>;
 	sendSteer: (text: string) => Promise<boolean>;
 	steer: string;
@@ -14507,7 +14475,6 @@ function SteerComposer(p: {
 }) {
 	const {
 		task,
-		projectDefault,
 		steerSend,
 		sendSteer,
 		steer,
@@ -14553,7 +14520,6 @@ function SteerComposer(p: {
 				setModelQuery={setModelQuery}
 				onModelMenuOpen={onModelMenuOpen}
 				modelConflict={modelConflict}
-				projectDefault={projectDefault}
 				secondary={
 					task.state === "running" ? (
 						<BusyButton
@@ -14701,8 +14667,6 @@ function DrawerComposer(p: {
 	followUp: boolean;
 	prReviewOpen: boolean;
 	task: TaskView;
-	/** The project's default model (OTTR-1734), shown while the pick stays empty. */
-	projectDefault?: string | null;
 	setFollowOpen: (v: FollowMode | null) => void;
 	setStepsOpen: (v: boolean) => void;
 	onMarkSeen: () => void;
@@ -14741,7 +14705,6 @@ function DrawerComposer(p: {
 		followUp,
 		prReviewOpen,
 		task,
-		projectDefault,
 		setFollowOpen,
 		setStepsOpen,
 		onMarkSeen,
@@ -14787,7 +14750,6 @@ function DrawerComposer(p: {
 				!(proposal && !cancelled) && (
 					<ReplyComposer
 						task={task}
-						projectDefault={projectDefault}
 						proposal={proposal}
 						cancelled={cancelled}
 						editOpen={editOpen}
@@ -14816,7 +14778,6 @@ function DrawerComposer(p: {
 				task.waitsValidation !== true && (
 					<SteerComposer
 						task={task}
-						projectDefault={projectDefault}
 						steerSend={steerSend}
 						sendSteer={sendSteer}
 						steer={steer}
@@ -15522,7 +15483,6 @@ function DrawerDialogs(p: {
 				open={pick !== null}
 				onClose={() => setPick(null)}
 				act={act}
-				projectDefault={project.settings.defaultModel ?? null}
 			/>
 			{/* Sibling, not child: a nested dialog's close event would propagate to the drawer's Modal and close both. */}
 			<Modal
@@ -15614,7 +15574,6 @@ function DrawerDialogs(p: {
 					act={act}
 					onMarkSeen={onMarkSeen}
 					onFollowed={onFollowed}
-					projectDefault={project.settings.defaultModel ?? null}
 				/>
 			)}
 		</>
@@ -15914,14 +15873,11 @@ function DrawerPickDialog({
 	setPick,
 	task,
 	act,
-	projectDefault,
 }: {
 	pick: "grill" | "todo" | null;
 	setPick: (v: "grill" | "todo" | null) => void;
 	task: TaskView;
 	act: Act;
-	/** The project's default model (OTTR-1734), shown while the pick stays empty. */
-	projectDefault?: string | null;
 }) {
 	return (
 		<BacklogModelDialog
@@ -15933,7 +15889,6 @@ function DrawerPickDialog({
 			open={pick !== null}
 			onClose={() => setPick(null)}
 			act={act}
-			projectDefault={projectDefault}
 		/>
 	);
 }
@@ -17113,7 +17068,6 @@ export function Drawer({
 										setModelQuery={setModelQuery}
 										onOpen={captureModelMenu}
 										conflict={modelConflict}
-										projectDefault={project.settings.defaultModel ?? null}
 									/>
 								}
 							/>
@@ -17303,7 +17257,6 @@ export function Drawer({
 						switchModel={switchModel}
 						onModelMenuOpen={captureModelMenu}
 						modelConflict={modelConflict}
-						projectDefault={project.settings.defaultModel ?? null}
 						decisionPrimary={decisionPrimary}
 						proposal={proposal}
 						cancelled={cancelled}
@@ -17370,13 +17323,7 @@ export function Drawer({
 				</div>
 			</Modal>
 			{/* Sibling, not child: a nested dialog's close event would propagate to the drawer's Modal and close both. */}
-			<DrawerPickDialog
-				pick={pick}
-				setPick={setPick}
-				task={task}
-				act={act}
-				projectDefault={project.settings.defaultModel ?? null}
-			/>
+			<DrawerPickDialog pick={pick} setPick={setPick} task={task} act={act} />
 			{/* Sibling, not child: a nested dialog's close event would propagate to the drawer's Modal and close both. */}
 			<DrawerLightbox viewing={viewing} setViewing={setViewing} />
 			<DrawerDialogs
@@ -19899,40 +19846,42 @@ function AppMainContent(p: {
 			navigate={navigate}
 		/>
 	) : (
-		<ProjectBoard
-			key={project.name}
-			project={project}
-			navigate={navigate}
-			tasks={tasks.filter((t) => t.project === project.name)}
-			cardIndex={cardIndex}
-			foreignDeps={depIndexOf(projects, cardIndex, project, tasks)}
-			foreignHolds={depHoldContexts(projects, cardIndex, tasks, project)}
-			open={openTask}
-			seenAnswers={seenAnswers}
-			seenDoneSince={seenDoneSince}
-			compose={() => {
-				if (project.gitless) return;
-				setComposeFor(project.name);
-			}}
-			composeDraft={() => {
-				if (project.gitless) return;
-				setDraftFor(project.name);
-			}}
-			act={act}
-			onNotice={setNotice}
-			draining={draining}
-			tick={tick}
-			slotHeld={
-				state.gateSlots === undefined
-					? undefined
-					: new Set(
-							gateSlotHolders(state.gateSlots).map(
-								(row) => `${row.project}/${row.task}`,
-							),
-						)
-			}
-			userLayer={prov.data?.userLayer ?? null}
-		/>
+		<ProjectModelContext.Provider value={project.settings.defaultModel ?? null}>
+			<ProjectBoard
+				key={project.name}
+				project={project}
+				navigate={navigate}
+				tasks={tasks.filter((t) => t.project === project.name)}
+				cardIndex={cardIndex}
+				foreignDeps={depIndexOf(projects, cardIndex, project, tasks)}
+				foreignHolds={depHoldContexts(projects, cardIndex, tasks, project)}
+				open={openTask}
+				seenAnswers={seenAnswers}
+				seenDoneSince={seenDoneSince}
+				compose={() => {
+					if (project.gitless) return;
+					setComposeFor(project.name);
+				}}
+				composeDraft={() => {
+					if (project.gitless) return;
+					setDraftFor(project.name);
+				}}
+				act={act}
+				onNotice={setNotice}
+				draining={draining}
+				tick={tick}
+				slotHeld={
+					state.gateSlots === undefined
+						? undefined
+						: new Set(
+								gateSlotHolders(state.gateSlots).map(
+									(row) => `${row.project}/${row.task}`,
+								),
+							)
+				}
+				userLayer={prov.data?.userLayer ?? null}
+			/>
+		</ProjectModelContext.Provider>
 	);
 }
 
@@ -20066,49 +20015,53 @@ export function AppDrawer(p: {
 	// this runs after the early returns above.
 	const deltas = commitDeltas(projectGraph(cardIndex, drawerTask.project));
 	return (
-		<Drawer
-			key={drawerTask.id}
-			open={selected !== null}
-			task={drawerTask}
-			project={drawerProject}
-			projects={projects}
-			delta={deltas.get(drawerTask.id)}
-			tasks={drawerTasks}
-			// The loaded board stays unfiltered: a foreign lineage card or dependency
-			// keeps its wide row (the project-scoped context drops it).
-			boardTasks={tasks}
-			cardIndex={cardIndex}
-			onOpenTask={openTask}
-			draining={draining}
-			usedTotal={usedTotal}
-			maxTotal={state?.maxTotal ?? null}
-			act={act}
-			// OTTR-827: `read` doubles as the reverse action's offer — a card the
-			// baseline reads has no removable marks, so the drawer hides the control.
-			read={
-				seenable(drawerTask) &&
-				!isUnread(drawerTask, seenAnswers, seenDoneSince) &&
-				canMarkUnread(drawerTask, seenDoneSince)
-			}
-			onMarkUnread={() => {
-				if (selected === null) return; // the deferred native close after an app-driven close
-				void markUnread(selected);
-				closeDrawer(); // close so the board shows the card unread; onClose would re-mark it read
-			}}
-			onMarkSeen={() => {
-				if (selected !== null) markRead(selected);
-			}}
-			onClose={() => {
-				if (selected === null) return; // same deferred close; do not re-mark it read
-				// An answer that landed while the drawer was open counts as read.
-				if (autoMarkOnOpen(selected)) markRead(selected);
-				closeDrawer();
-			}}
-			onFollowed={(id, from) => {
-				origin.current = { id, from };
-				closeDrawer(); // close the drawer so the board shows the follow-up fly in
-			}}
-		/>
+		<ProjectModelContext.Provider
+			value={drawerProject.settings.defaultModel ?? null}
+		>
+			<Drawer
+				key={drawerTask.id}
+				open={selected !== null}
+				task={drawerTask}
+				project={drawerProject}
+				projects={projects}
+				delta={deltas.get(drawerTask.id)}
+				tasks={drawerTasks}
+				// The loaded board stays unfiltered: a foreign lineage card or dependency
+				// keeps its wide row (the project-scoped context drops it).
+				boardTasks={tasks}
+				cardIndex={cardIndex}
+				onOpenTask={openTask}
+				draining={draining}
+				usedTotal={usedTotal}
+				maxTotal={state?.maxTotal ?? null}
+				act={act}
+				// OTTR-827: `read` doubles as the reverse action's offer — a card the
+				// baseline reads has no removable marks, so the drawer hides the control.
+				read={
+					seenable(drawerTask) &&
+					!isUnread(drawerTask, seenAnswers, seenDoneSince) &&
+					canMarkUnread(drawerTask, seenDoneSince)
+				}
+				onMarkUnread={() => {
+					if (selected === null) return; // the deferred native close after an app-driven close
+					void markUnread(selected);
+					closeDrawer(); // close so the board shows the card unread; onClose would re-mark it read
+				}}
+				onMarkSeen={() => {
+					if (selected !== null) markRead(selected);
+				}}
+				onClose={() => {
+					if (selected === null) return; // same deferred close; do not re-mark it read
+					// An answer that landed while the drawer was open counts as read.
+					if (autoMarkOnOpen(selected)) markRead(selected);
+					closeDrawer();
+				}}
+				onFollowed={(id, from) => {
+					origin.current = { id, from };
+					closeDrawer(); // close the drawer so the board shows the follow-up fly in
+				}}
+			/>
+		</ProjectModelContext.Provider>
 	);
 }
 
