@@ -8215,7 +8215,15 @@ export function createTurnLoop(
 		header: TurnHeader,
 		log: (line: string) => void | Promise<void>,
 	): Promise<boolean> {
-		if (header.settings.prMode === true || !plainMerge(task)) return false;
+		if (
+			task.stage !== "merging" ||
+			isReview(task) ||
+			header.settings.prMode === true ||
+			task.prNumber !== null ||
+			(task.updateMergeHead ?? task.forkMergeHead) !== null ||
+			(task.pendingBy === "user" && task.pendingPrompt !== ".")
+		)
+			return false;
 		const head = await ops
 			.targetSha(e.path, `refs/heads/${branch}`)
 			.catch(() => null);
@@ -8600,27 +8608,39 @@ export function createTurnLoop(
 					mainUnpushed: listed === null && e.mainUnpushed === true,
 					prMode: settings.prMode === true,
 					crossDeps: (did) => findDep(did, depProjects, ownDeps),
-					mergeBatch: listed === null ? settings.mergeBatch : tasks.length + 1,
-				}).filter((t) => listed?.some((c) => c.id === t.id) ?? true);
+					mergeBatch: settings.mergeBatch,
+					listed,
+				});
 				for (const t of able) carriedBy.set(`${e.name}/${t.id}`, live.id);
 				return able;
 			});
 		} catch (err) {
-			// A dependency of another card is unreadable: this card merges alone.
+			// A dependency of another card is unreadable, or the store did not commit: this card
+			// merges alone, and no lock of the failed transaction stays.
+			releaseCarried(e.name, live.id);
 			await log(`! this merge carries no other card: ${errmsg(err)}`);
 		}
 		const riding: MergeCompanion[] = [];
+		// A listed card shares no work with the lead or with another listed card, so its commits
+		// on the lead's branch can only come from this merge (leftCardsPark).
+		const others = [`refs/heads/${live.branch ?? ""}`];
 		for (const t of cards) {
-			const c = await readCompanion(e, t, target).catch(async (err) => {
+			const c = await readCompanion(
+				e,
+				t,
+				target,
+				listed === null ? others : [],
+			).catch(async (err) => {
 				await log(`! ${t.id} stays out of this merge: ${errmsg(err)}`);
 				return null;
 			});
 			if (
 				c !== null &&
 				(listed?.some((l) => l.id === c.id && l.head === c.head) ?? true)
-			)
+			) {
 				riding.push(c);
-			else carriedBy.delete(`${e.name}/${t.id}`);
+				others.push(c.head);
+			} else carriedBy.delete(`${e.name}/${t.id}`);
 		}
 		if (listed === null)
 			await store.updateTask(live.id, { mergeBatch: riding });
@@ -8638,22 +8658,23 @@ export function createTurnLoop(
 		return { riding, left: left.join("\n") };
 	}
 
-	/** The commits a companion brings to the merge; null when it has none to cherry-pick or
-	 * holds uncommitted files. */
+	/** The commits a companion brings to the merge; null when it has none to cherry-pick, holds
+	 * uncommitted files, or shares work with one of the `others` heads. */
 	async function readCompanion(
 		e: TurnProject,
 		t: ListedTask,
 		target: string,
+		others: string[],
 	): Promise<MergeCompanion | null> {
 		if (t.branch === null || t.worktree === null) return null;
 		const head = await ops.targetSha(e.path, `refs/heads/${t.branch}`);
 		if (head === null) return null;
-		const base = await ops.mergeCompanionBase(e.path, head, target);
+		const base = await ops.mergeCompanionBase(e.path, t.worktree, head, target);
 		if (base === null) return null;
-		const unsaved = await ops.unsavedWork(t.worktree, target, {
-			ignoreCommits: true,
-		});
-		return unsaved === null ? { id: t.id, base, head } : null;
+		for (const other of others)
+			if (await ops.batchCarried(e.path, { base, head }, other, target))
+				return null;
+		return { id: t.id, base, head };
 	}
 
 	/** A dep-held card parks the marker; the real reply names each dependency and its end
@@ -10823,8 +10844,12 @@ export function createTurnLoop(
 		const branch = st.task.branch ?? "";
 		let why: string;
 		try {
+			// The head that leaves the worktree: a pull request ships the branch by its name,
+			// the fast-forward takes the head of the worktree.
 			const head =
-				(await ops.integrationHead?.(st.loc.wt, branch)) ??
+				(st.header.settings.prMode === true
+					? null
+					: await ops.integrationHead?.(st.loc.wt, branch)) ??
 				(await ops.targetSha(st.e.path, `refs/heads/${branch}`));
 			if (head === null)
 				throw new Error("the head of this merge is unreadable");

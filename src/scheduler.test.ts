@@ -2202,7 +2202,7 @@ describe("release-first order (OTTR-1677, docs/specs/scheduler-release-first.md)
 });
 
 describe("mergeCompanions (OTTR-1758)", () => {
-	const batch = { ...opts, now: 1_000, mergeBatch: 10 };
+	const batch = { ...opts, now: 1_000, mergeBatch: 10, listed: null };
 	const merging = (p: Partial<Task> = {}) => task({ stage: "merging", ...p });
 
 	test("an open dependency, a future holdUntil and a drain keep a card out", () => {
@@ -2260,7 +2260,8 @@ describe("mergeCompanions (OTTR-1758)", () => {
 				fc.nat(11),
 				fc.integer({ min: 1, max: 10 }),
 				mostly<boolean>(false, [true], 9),
-				(rows, leadIndex, mergeBatch, prMode) => {
+				fc.option(fc.uniqueArray(fc.nat(11)), { nil: null }),
+				(rows, leadIndex, mergeBatch, prMode, listed) => {
 					const tasks = rows.map((r, i) => task({ ...r, id: `c${i}` }));
 					const leadId = `c${leadIndex}`;
 					const got = mergeCompanions(tasks, leadId, {
@@ -2268,6 +2269,9 @@ describe("mergeCompanions (OTTR-1758)", () => {
 						now: 1_000,
 						mergeBatch,
 						prMode,
+						listed:
+							listed?.map((i) => ({ id: `c${i}`, base: "a", head: "b" })) ??
+							null,
 					});
 					// An open release, or a review past the backlog, holds every other merge here:
 					// no generated card is a finding, and the clock is far below the cap.
@@ -2280,6 +2284,7 @@ describe("mergeCompanions (OTTR-1758)", () => {
 					);
 					const blocked = (t: Task) =>
 						t.id === leadId ||
+						listed?.every((i) => t.id !== `c${i}`) ||
 						t.stage !== "merging" ||
 						t.state !== "queued" ||
 						[

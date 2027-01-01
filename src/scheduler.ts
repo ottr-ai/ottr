@@ -8,6 +8,7 @@ import type {
 	AskQuestion,
 	CheckRoutingSetting,
 	ListedTask,
+	MergeCompanion,
 	RecordedFinding,
 	Task,
 	TaskKind,
@@ -1060,12 +1061,13 @@ export function plainMerge(
 	);
 }
 
-/** The queued merges the lead's merge turn may carry, in queue order. Pure. The lead's own
+/** The queued merges the lead's merge turn may carry, in queue order: of `listed` only, when
+ * the lead already has its list. Pure. The lead's own
  * running turn holds none of them: the one-merge-at-a-time rule does not apply here. */
 export function mergeCompanions(
 	tasks: ListedTask[],
 	leadId: string,
-	o: PickOptions & { mergeBatch: number },
+	o: PickOptions & { mergeBatch: number; listed: MergeCompanion[] | null },
 ): ListedTask[] {
 	if (o.prMode === true || o.mergeBatch <= 1) return [];
 	const live = tasks.filter((t) => t.cancelledAt === null);
@@ -1074,6 +1076,7 @@ export function mergeCompanions(
 		.filter(
 			(t) =>
 				t.id !== leadId &&
+				(o.listed === null || o.listed.some((c) => c.id === t.id)) &&
 				mayStart(t, o, now) &&
 				plainMerge(t) &&
 				// A recovery (for example a red gate) needs its own turn first.

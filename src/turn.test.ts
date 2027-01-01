@@ -12872,13 +12872,73 @@ describe("turn ci watch pinning", () => {
 			},
 		);
 
-		test("a card with uncommitted files stays out and is not locked", async () => {
+		test.each(["an uncommitted file", "no git link", "no folder"])(
+			"a card with %s in its worktree stays out",
+			async (by) => {
+				const f = await batchFixture();
+				if (by === "no folder") rmSync(f.b.wt, { recursive: true });
+				else writeFileSync(join(f.b.wt, "loose.txt"), "not committed\n");
+				if (by === "no git link") rmSync(join(f.b.wt, ".git"));
+				await f.open().runTurn(f.s.store.name, f.a.id);
+				expect((await f.task(f.a)).mergeBatch).toEqual([f.listed[1]!]);
+				expect(f.landed()).toBe("A work A\nC work C");
+			},
+		);
+
+		test.each(["A", "B"] as const)(
+			"a card that shares a commit with %s before the merge stays out, so it cannot park the lead",
+			async (owner) => {
+				const f = await batchFixture();
+				const { store } = f.s;
+				run(f.c.wt, "cherry-pick", (owner === "A" ? f.a : f.b).head);
+				const loop = f.open();
+				saveSession(store, "sess-1");
+				f.s.outcome = { status: "needs_you", summary: "?", question: "?" };
+				await loop.runTurn(store.name, f.a.id);
+				expect((await f.task(f.a)).mergeBatch).toEqual([f.listed[0]!]);
+				await loop.cancel(fakeProject(store), f.c.id, true);
+				f.s.outcome = { status: "integrated", summary: "landed" };
+				await store.updateTask(f.a.id, { state: "queued" });
+				await loop.runTurn(store.name, f.a.id);
+				expect((await f.task(f.a)).stage).toBe("done");
+				expect(f.landed()).toBe("A work A\nB work B");
+			},
+		);
+
+		test("a failed store commit leaves no lock", async () => {
 			const f = await batchFixture();
-			writeFileSync(join(f.b.wt, "loose.txt"), "not committed\n");
-			f.s.onRun = async () =>
-				expect(f.locks()).toEqual([[`${f.s.store.name}/${f.c.id}`, f.a.id]]);
-			await f.open().runTurn(f.s.store.name, f.a.id);
-			expect(f.landed()).toBe("A work A\nC work C");
+			const { store } = f.s;
+			const real = store.transaction.bind(store);
+			let failed = false;
+			store.transaction = ((fn: () => Promise<unknown>) =>
+				real(async () => {
+					const r = await fn();
+					if (!failed && f.locks().length > 0) {
+						failed = true;
+						throw new Error("commit failed");
+					}
+					return r;
+				})) as typeof store.transaction;
+			let during: unknown;
+			f.s.onRun = async () => {
+				during = f.locks();
+			};
+			await f.open().runTurn(store.name, f.a.id);
+			expect(failed).toBe(true);
+			expect(during).toEqual([]);
+			expect(f.landed()).toBe("A work A");
+		});
+
+		test("a card from a source pull request whose work is on the target ends without an agent", async () => {
+			const f = await batchFixture({ alone: true });
+			const { store } = f.s;
+			await store.updateTask(f.a.id, { sourcePrNumber: 7 });
+			run(f.b.wt, "cherry-pick", f.a.head);
+			run(f.dir, "push", "-q", "origin", "ott/B:main");
+			run(f.dir, "fetch", "-q", "origin");
+			await f.open().runTurn(store.name, f.a.id);
+			expect((await f.task(f.a)).stage).toBe("done");
+			expect(f.record.runs).toHaveLength(0);
 		});
 
 		/** A's first merge turn cherry-picks B and C and parks with a question. */
@@ -12952,6 +13012,33 @@ describe("turn ci watch pinning", () => {
 			f.s.obeys = true;
 			await f.answer();
 			expect(f.landed()).toBe("A work A\nC work C");
+		});
+
+		test.each([1, 2])(
+			"a limit lowered to %i between two turns: the cards past it leave",
+			async (mergeBatch) => {
+				const f = await parkedLead();
+				await f.s.store.setSettings({ mergeBatch });
+				const prompt = await f.answer();
+				expect(prompt.includes(leftText(f.b.id))).toBe(mergeBatch === 1);
+				expect(prompt).toContain(leftText(f.c.id));
+				expect(f.landed()).toBe(
+					mergeBatch === 1 ? "A work A" : "A work A\nB work B",
+				);
+			},
+		);
+
+		test("PR mode checks the branch it pushes, not a detached head of the worktree", async () => {
+			const f = await parkedLead();
+			await f.s.store.setSettings({ prMode: true });
+			f.s.obeys = false;
+			f.s.onRun = async () =>
+				run(f.a.wt, "checkout", "-q", "--detach", f.a.head);
+			await f.answer();
+			expect(await f.task(f.a)).toMatchObject({
+				state: "needs_you",
+				needsReason: `${leftText(f.b.id)}\n${leftText(f.c.id)}`,
+			});
 		});
 
 		test("PR mode between two turns of the lead: no card rides, and no pull request holds their work", async () => {

@@ -6182,13 +6182,16 @@ export async function patchesOnTarget(
 }
 
 /** The parent of the first commit of a companion's `head` that `target` lacks
- * (docs/specs/merge-batch.md). Null when the head holds a merge commit, when it has nothing
- * the target lacks, or when git fails. */
+ * (docs/specs/merge-batch.md). Null when its worktree holds uncommitted files, when the head
+ * holds a merge commit, when it has nothing the target lacks, or when git fails. Throws when
+ * the worktree is missing or has lost its git link: nothing proves it clean then. */
 export async function mergeCompanionBase(
 	mainPath: string,
+	worktreePath: string,
 	head: string,
 	target: string,
 ): Promise<string | null> {
+	if ((await statusRows(worktreePath)).length > 0) return null;
 	const merges = await git(
 		["rev-list", "--count", "--merges", `${target}..${head}`],
 		mainPath,
