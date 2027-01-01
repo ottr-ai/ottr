@@ -633,17 +633,14 @@ export async function leaveGateSlotQueue(
 	task: string,
 	turn: number,
 ): Promise<{ left: boolean }> {
-	try {
-		const out = await ops.global.gateSlotLeaveQueue({ project, task, turn });
-		if (out.left) await advanceGateSlotQueue(ops);
-		ops.log?.(`gate-slot queue left by ${project}/${task}`);
-		return out;
-	} catch (err) {
-		ops.log?.(
-			`gate-slot queue leave failed for ${project}/${task}: ${msgOf(err)}`,
-		);
-		return { left: false };
-	}
+	// Request-scoped (the park refusal's cleanup), so a store failure
+	// PROPAGATES: the route's api() wrapper answers an error, never the same
+	// body as an absent row (OTTR-1669 send-back [hidden-cleanup-failure]).
+	// The scheduled sweeps keep their own never-throw contracts.
+	const out = await ops.global.gateSlotLeaveQueue({ project, task, turn });
+	if (out.left) await advanceGateSlotQueue(ops);
+	ops.log?.(`gate-slot queue left by ${project}/${task}`);
+	return out;
 }
 
 /**

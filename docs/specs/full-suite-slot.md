@@ -122,8 +122,13 @@ gate_slot { action: "status" }
   marker. The turn never ends; the agent waits for the jobs in the foreground
   (the `wait` tool) and runs `acquire` again. A session without a snapshot
   (older omp, no job manager) or with an empty snapshot parks as before, and
-  the board's `backgroundWaitRule` stays the backstop for a turn that ends
-  with open jobs anyway.
+  the board's `backgroundWaitRule` stays the backstop for a turn
+  that ends with open jobs anyway.
+  Accepted limits (OTTR-1669 operator decision, 2027-01-01): a job that starts
+  in the same parallel tool call as the queue request is not seen by the
+  guard's reads, so the park can end the run with that job open; and the
+  acceptance tests read the session's job snapshot, not a live omp turn's real
+  job reporting.
 
   Every non-marker park answer first leaves the queue
   (`POST /api/gate-slot/leave-queue`, best effort): the acquire loop's poll

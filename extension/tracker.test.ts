@@ -3444,6 +3444,20 @@ describe("gate_slot tool", () => {
 		expect(
 			openJobParkRefusal({ running: [], delivery: { queued: 2 } }),
 		).toContain("2 finished but undelivered");
+		// Blocker [hidden-cleanup-failure]'s sentence: the refusal itself names
+		// that the abandoned queue row could stay, and who owns it then.
+		expect(
+			openJobParkRefusal({
+				running: [{ id: "job-1", label: "review" }],
+				delivery: { queued: 0, pendingJobIds: [] },
+			}),
+		).toContain("queue row could stay until this turn ends");
+		expect(
+			openJobParkRefusal({
+				running: [{ id: "job-1", label: "review" }],
+				delivery: { queued: 0, pendingJobIds: [] },
+			}),
+		).toContain("turn-end sweep owns it");
 		// Labels are preferred over ids; jobs past three collapse into one line.
 		const many = [
 			{ id: "a", label: "review" },

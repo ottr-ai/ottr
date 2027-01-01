@@ -322,7 +322,7 @@ describe("gate slot helpers", () => {
 		expect(queue[0]).toMatchObject({ task: a.id, turn: aTurn2.id });
 	});
 
-	test("the queue leave keeps the holder and never throws on a broken store", async () => {
+	test("the queue leave keeps the holder when no waiter row matches", async () => {
 		const g = await openGlobal();
 		const p = await openProject(`p-leave-holder-${seq}`);
 		const a = await p.createTask("gate holder");
@@ -345,20 +345,26 @@ describe("gate slot helpers", () => {
 			),
 		).toEqual({ left: false });
 		expect((await g.gateSlotView()).holder).toMatchObject({ task: a.id });
-		// A broken store logs and answers left:false, never throws.
-		const leave = await leaveGateSlotQueue(
-			{
-				global: brokenGlobal(),
-				storeFor: () => undefined,
-				schedule: () => {},
-				log: (l) => log.push(l),
-			},
-			"proj",
-			a.id,
-			aTurn.id,
-		);
-		expect(leave).toEqual({ left: false });
-		expect(log.join("\n")).toContain("queue leave failed");
+	});
+
+	test("the queue leave answers an error on a broken store, never the no-waiter body", async () => {
+		// Blocker [hidden-cleanup-failure]: a failed delete must not answer 200
+		// with the same {left:false} body as an absent row — the live row would
+		// keep blocking the queue head invisibly. The leave is request-scoped,
+		// so the store error propagates and the route answers an error.
+		await expect(
+			leaveGateSlotQueue(
+				{
+					global: brokenGlobal(),
+					storeFor: () => undefined,
+					schedule: () => {},
+					log: () => {},
+				},
+				"proj",
+				"P1-1",
+				1,
+			),
+		).rejects.toThrow("store down");
 	});
 
 	test("the drain estimate floors each gate and then follows the class's released gate times", async () => {

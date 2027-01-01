@@ -1047,7 +1047,7 @@ export function openJobParkRefusal(
 		names.length > 0
 			? `${counts.join(", ")}: ${names.join("; ")}`
 			: counts.join(", ");
-	return `Error: the host gate slot queue is busy, and this session still has open background jobs (${open}). A queued park ends this turn now, and a one-shot run exits. Its background jobs die with the run, and their results are lost. Wait for the jobs in the foreground (call the wait tool), then run gate_slot acquire again.`;
+	return `Error: the host gate slot queue is busy, and this session still has open background jobs (${open}). A queued park ends this turn now, and a one-shot run exits. Its background jobs die with the run, and their results are lost. Wait for the jobs in the foreground (call the wait tool), then run gate_slot acquire again. The abandoned queue row could stay until this turn ends; the board's turn-end sweep owns it then.`;
 }
 
 // One gate-slot request against the board. The routes wall on the run token
