@@ -6,7 +6,14 @@
 // spawn is injected, so these run as any uid.
 
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -16,6 +23,7 @@ import {
 	ROOT_GATE_HEAVY_FILES,
 	runRootTestGate,
 } from "./rootTestGate.ts";
+import { gitAnchor } from "./worktree.ts";
 import type { ProcSpawn } from "./sandboxRun.ts";
 import type { ValidateRequest, ValidateResponse } from "./vmValidateShared.ts";
 import { VM_VALIDATE } from "./vmValidateShared.ts";
@@ -252,6 +260,91 @@ describe("root test gate dispatch", () => {
 			expect(existsSync(runDir)).toBe(false);
 		} finally {
 			rmSync(dataRoot, { recursive: true, force: true });
+		}
+	});
+
+	// OTTR-1574 finding 35: the held admin-entry descriptor must not leak past
+	// the pack — the gate closes its sealed stub on every path.
+	test("the gate closes its sealed stub after a green run", async () => {
+		const closes = { n: 0 };
+		const res = await runRootTestGate({
+			...baseRequest,
+			gitStubFactory: async () => ({
+				pins: ["--git-dir=/tmp/ottr-gate-stub"],
+				dir: "/tmp/ottr-gate-stub",
+				objectsDir: "/tmp/ottr-gate-stub/objects",
+				indexFile: "/tmp/ottr-gate-stub/index",
+				run: async () => ({ code: 0, stdout: "", stderr: "" }),
+				close: () => {
+					closes.n++;
+				},
+			}),
+		});
+		expect(res.ok).toBe(true);
+		expect(closes.n).toBe(1);
+	});
+
+	test("the gate closes its sealed stub after a red run, too", async () => {
+		const closes = { n: 0 };
+		const res = await runRootTestGate({
+			...baseRequest,
+			gitStubFactory: async () => ({
+				pins: ["--git-dir=/tmp/ottr-gate-stub"],
+				dir: "/tmp/ottr-gate-stub",
+				objectsDir: "/tmp/ottr-gate-stub/objects",
+				indexFile: "/tmp/ottr-gate-stub/index",
+				run: async () => ({ code: 0, stdout: "", stderr: "" }),
+				close: () => {
+					closes.n++;
+				},
+			}),
+			fetchImpl: fakeFetch((id) => ({
+				...greenResponse(id),
+				job: {
+					...greenResponse(id).job!,
+					exitCode: 1,
+					stderrTail: "(fail) turnUid.test.ts > planted",
+				},
+			})),
+		});
+		expect(res.ok).toBe(false);
+		expect(closes.n).toBe(1);
+	});
+
+	// OTTR-1574 finding 36, over a real second repository: the anchor refusal
+	// fires before the pack, so the runner is never called and the foreign
+	// repository is never archived as root.
+	test("a .git pointer to another real repository refuses the pack without a runner call", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "ottr-gate-anchor-"));
+		let runnerCalls = 0;
+		try {
+			const main = join(dir, "project");
+			execFileSync("git", ["init", "-q", "-b", "main", main]);
+			const other = join(dir, "other");
+			execFileSync("git", ["init", "-q", "-b", "main", other]);
+			const wt = join(main, ".worktrees", "CARD-9");
+			mkdirSync(wt, { recursive: true });
+			writeFileSync(join(wt, ".git"), `gitdir: ${other}\n`);
+			const res = await runRootTestGate({
+				project: "ottr",
+				taskId: "OTTR-1574",
+				worktree: wt,
+				anchor: gitAnchor(main, wt),
+				spawnImpl: plainSpawn,
+				gitSpawn: fakeGitSpawn,
+				fetchImpl: (async (url: string | URL, init: RequestInit) => {
+					runnerCalls++;
+					return new Response("{}", { status: 200 });
+				}) as unknown as typeof fetch,
+				env: gateEnv,
+				idFactory: () => "val-test-0001",
+				dataRoot: join(dir, "data"),
+			});
+			if (res.ok) throw new Error("the gate must refuse the foreign pointer");
+			expect(res.reason).toContain("git pointer chain is unsafe");
+			expect(runnerCalls).toBe(0);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
 		}
 	});
 

@@ -20,7 +20,7 @@
 
 import { childDatabaseEnv } from "./childEnv.ts";
 import { type ProcSpawn, runSandboxJob } from "./sandboxRun.ts";
-import type { GitStub } from "./worktree.ts";
+import type { GitAnchor, GitStub } from "./worktree.ts";
 import { GIT_CONFIG_PINS, openGitStub } from "./worktree.ts";
 
 /** The only project whose merges run the gate: the repo the gate's file list
@@ -111,6 +111,11 @@ export interface RootGateRequest {
 	 *  dependencies provably match the archived code (the push itself stays
 	 *  worktree-optional; only the gate needs the tree). */
 	worktree: string;
+	/** The worktree's derived Git anchor (gitAnchor(project path, worktree)):
+	 *  the pack reads the repository through the anchor, so a planted .git
+	 *  pointer that names another repository refuses the pack instead of
+	 *  archiving that repository as root (OTTR-1574). */
+	anchor?: GitAnchor;
 	/** Test seams: the plain spawn the tar append uses, the sealed-git spawn,
 	 *  the stub factory, the runner fetch, the env, the id and data roots. */
 	spawnImpl?: ProcSpawn;
@@ -133,19 +138,32 @@ export type RootGateResult =
 			reason: string;
 			/** The failing job's captured test output (its tails). */
 			output?: string;
+			/** A red exit of bun test: the tests ran and failed, so the merge turn
+			 *  can fix them in its own worktree (the OTTR-1574 requeue). Every other
+			 *  false is a gate fault, which parks the card. */
+			testsRed?: true;
 			totalMs: number;
 			jobs: number;
 	  };
 
 /** Builds the gate's spawn pair: every `git archive` goes through the sealed
- *  stub gitdir, the tar append and everything else through the plain spawn. */
-async function gateSpawns(
-	o: RootGateRequest,
-): Promise<{ packSpawn: ProcSpawn; failed: string | null }> {
+ *  stub gitdir, the tar append and everything else through the plain spawn.
+ *  The returned close deletes the stub; the caller runs it on every path —
+ *  the held admin-entry descriptor must not leak past the pack (OTTR-1574
+ *  finding 35). */
+async function gateSpawns(o: RootGateRequest): Promise<{
+	packSpawn: ProcSpawn;
+	failed: string | null;
+	closeStub: (() => void) | null;
+}> {
 	let stub: GitStub | null = null;
 	let stubFailure: string | null = null;
 	try {
-		const opened = await (o.gitStubFactory ?? openGitStub)(o.worktree, false);
+		const opened = await (o.gitStubFactory ?? openGitStub)(
+			o.worktree,
+			false,
+			o.anchor,
+		);
 		if ("run" in opened) stub = opened;
 		else stubFailure = opened.stderr.trim();
 	} catch (err) {
@@ -161,6 +179,7 @@ async function gateSpawns(
 			failed:
 				stubFailure ??
 				"the sealed archive could not be prepared for an unknown reason",
+			closeStub: null,
 		};
 	const plainSpawn: ProcSpawn =
 		o.spawnImpl ??
@@ -221,7 +240,7 @@ async function gateSpawns(
 		}
 		return plainSpawn(argv);
 	};
-	return { packSpawn, failed: null };
+	return { packSpawn, failed: null, closeStub: () => stub.close() };
 }
 
 /** One validation job over one group's argv, with every failure named. */
@@ -237,6 +256,7 @@ async function runJob(
 			kind: "fail";
 			reason: string;
 			output?: string;
+			testsRed?: true;
 			totalMs: number;
 			jobs: number;
 	  }
@@ -297,6 +317,9 @@ async function runJob(
 		return {
 			kind: "fail",
 			reason: `bun test exited ${v.job.exitCode}`,
+			// A non-zero bun test exit is a red result, not a gate fault: the
+			// requeue decision reads this fact, never the reason text.
+			testsRed: true,
 			output: `${v.job.stdoutTail}${v.job.stderrTail}`.trim() || undefined,
 			totalMs,
 			jobs: jobs + 1,
@@ -310,7 +333,7 @@ export async function runRootTestGate(
 	o: RootGateRequest,
 ): Promise<RootGateResult> {
 	const startedAt = Date.now();
-	const { packSpawn, failed } = await gateSpawns(o);
+	const { packSpawn, failed, closeStub } = await gateSpawns(o);
 	if (failed !== null)
 		return {
 			ok: false,
@@ -318,25 +341,31 @@ export async function runRootTestGate(
 			totalMs: Date.now() - startedAt,
 			jobs: 0,
 		};
-	const jobArgvs = [
-		gateArgv(ROOT_GATE_FILES),
-		gateArgv(ROOT_GATE_HEAVY_FILES),
-		...ROOT_GATE_FILTERED.map((j) =>
-			gateArgv([j.file, "-t", JSON.stringify(j.filter)]),
-		),
-	];
-	let jobs = 0;
-	for (const argv of jobArgvs) {
-		const r = await runJob(argv, o, packSpawn, startedAt, jobs);
-		jobs = r.jobs;
-		if (r.kind === "fail")
-			return {
-				ok: false,
-				reason: r.reason,
-				output: r.output,
-				totalMs: r.totalMs,
-				jobs,
-			};
+	try {
+		const jobArgvs = [
+			gateArgv(ROOT_GATE_FILES),
+			gateArgv(ROOT_GATE_HEAVY_FILES),
+			...ROOT_GATE_FILTERED.map((j) =>
+				gateArgv([j.file, "-t", JSON.stringify(j.filter)]),
+			),
+		];
+		let jobs = 0;
+		for (const argv of jobArgvs) {
+			const r = await runJob(argv, o, packSpawn, startedAt, jobs);
+			jobs = r.jobs;
+			if (r.kind === "fail")
+				return {
+					ok: false,
+					reason: r.reason,
+					output: r.output,
+					testsRed: r.testsRed,
+					totalMs: r.totalMs,
+					jobs,
+				};
+		}
+		return { ok: true, totalMs: Date.now() - startedAt, jobs };
+	} finally {
+		// The stub dies with the gate on every path (finding 35).
+		closeStub?.();
 	}
-	return { ok: true, totalMs: Date.now() - startedAt, jobs };
 }

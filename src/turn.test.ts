@@ -2584,12 +2584,18 @@ describe("turn loop", () => {
 		await loop.runTurn(store.name, task.id);
 
 		// The gate ran once, for the ottr project, over the card worktree, before
-		// the push — and the push went out.
+		// the push — and the push went out. The pack reads through the derived
+		// anchor (OTTR-1574): a planted .git pointer refuses the pack instead of
+		// archiving another local checkout as root.
 		expect(gates).toHaveLength(1);
 		expect(gates[0]).toMatchObject({
 			project: "ottr",
 			taskId: task.id,
 			worktree: expect.any(String),
+			anchor: {
+				mainPath: expect.any(String),
+				worktreeName: expect.any(String),
+			},
 		});
 		expect(pushes).toHaveLength(1);
 		expect((await store.getTask(task.id))?.stage).toBe("done");
@@ -2711,6 +2717,120 @@ describe("turn loop", () => {
 			"! root test gate failed before the merge push: bun test exited 1",
 		);
 		expect(log).toContain("turnUid.test.ts > planted");
+	});
+
+	/** The shared shape of the red-gate fixtures: the gate answers one red job
+	 *  with `testsRed`, the push must never run, and the origin fetch (the
+	 *  recovery's re-fetch) succeeds. */
+	const redGateFixture = async (o: {
+		pushRetries?: number;
+	}) => {
+		const store = await freshOttrStore();
+		await store.setSettings({
+			originUrl: "https://example.com/ottr/ottr",
+			targetBranch: "main",
+		});
+		const record = baseRecord();
+		const pushes: unknown[][] = [];
+		const projects = new Map([[store.name, fakeProject(store)]]);
+		const loop = holdFollowUps(
+			projects,
+			fakeOps(record, {
+				targetSha: async (_mainPath: string, ref: string) =>
+					ref === "origin/main" || ref === "refs/remotes/origin/main"
+						? "abc123"
+						: "branch-tip",
+				fetchOriginBranch: async () => null,
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					return {
+						pid: 4242,
+						done: Promise.resolve(
+							runResult({
+								outcome: {
+									status: "integrated",
+									summary: "did it",
+								} satisfies Outcome,
+							}),
+						),
+						kill: async () => {
+							record.killed = true;
+						},
+					};
+				},
+				serverMergePush: async () => {
+					pushes.push([]);
+					return { status: "pushed" as const, output: "" };
+				},
+				runRootTestGate: async () => ({
+					ok: false as const,
+					reason: "bun test exited 1",
+					testsRed: true as const,
+					output:
+						"(fail) turnUid.test.ts > planted reflog link refuses the write\nat src/turnUid.test.ts:12\noutput tail line",
+					totalMs: 90_000,
+					jobs: 1,
+				}),
+			}),
+		);
+		const task = await store.createTask("merge please");
+		await store.updateTask(task.id, { stage: "merging" });
+		if (o.pushRetries !== undefined)
+			await store.updateTask(task.id, { pushRetries: o.pushRetries });
+		return { store, loop, task, pushes };
+	};
+
+	test("a red root test gate queues the merge turn with the failing names and pushes nothing", async () => {
+		const { store, loop, task, pushes } = await redGateFixture({});
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		// The recovery turn is queued on the rebase shape, not parked.
+		expect(after.state).toBe("queued");
+		expect(after.stage).toBe("merging");
+		expect(after.pushRetries).toBe(1);
+		const prompt = after.pendingPrompt ?? "";
+		expect(prompt).toContain("bun test exited non-zero");
+		expect(prompt).toContain("(fail) turnUid.test.ts > planted reflog link refuses the write");
+		expect(prompt).toContain("The gate output, last 60 lines:");
+		expect(prompt).toContain("fix them on your branch");
+		expect(prompt).toContain("report integrated again");
+		// Nothing was pushed past the red gate.
+		expect(pushes).toHaveLength(0);
+		const log = await logText(store, task.id);
+		expect(log).toContain(
+			"root test gate red: merge turn queued to fix the red tests (retry 1 of 2)",
+		);
+	});
+
+	test("the second red root gate result queues again on the same budget", async () => {
+		const { store, loop, task, pushes } = await redGateFixture({
+			pushRetries: 1,
+		});
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("queued");
+		expect(after.pushRetries).toBe(2);
+		expect(after.pendingPrompt ?? "").toContain(
+			"(automatic recovery 2 of 2)",
+		);
+		expect(pushes).toHaveLength(0);
+	});
+
+	test("the third red root gate result parks the card: the budget is spent", async () => {
+		const { store, loop, task, pushes } = await redGateFixture({
+			pushRetries: 2,
+		});
+		await loop.runTurn(store.name, task.id);
+
+		const after = (await store.getTask(task.id))!;
+		expect(after.state).toBe("needs_you");
+		expect(after.needsReason).toContain(
+			"root test gate failed before the push",
+		);
+		expect(pushes).toHaveLength(0);
 	});
 
 	test("a merge gate without a VM runner parks the card: no silent path", async () => {

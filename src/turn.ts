@@ -401,7 +401,6 @@ import {
 	ensureGitExclude,
 	type GitAnchor,
 	git,
-	gitAnchor,
 	PUSH_LANDED_BEFORE_ATTEMPT,
 	parseKeptChoices,
 	planKeptFinish,
@@ -409,6 +408,7 @@ import {
 	recordLandedReceipt,
 	redactUrlCredentials,
 	type saveDoneFiles,
+	gitAnchor,
 	slugify,
 	targetTracksRules,
 	worktreeAnchor,
@@ -2428,6 +2428,12 @@ type TurnSettle = {
 	/** The root test gate failed before the push (docs/specs/root-only-test-gate.md):
 	 *  the failure is deterministic, so the push retry loop skips its single retry. */
 	rootGateFailed?: boolean;
+	/** OTTR-1574: the gate's failing job was a red bun test exit — the tests ran
+	 *  and failed, so recoverMergePush may queue the fix turn. Every other gate
+	 *  failure is a fault and parks. */
+	rootGateTestsRed: boolean;
+	/** The red job's captured output, for the requeue prompt's fail lines and tail. */
+	rootGateOutput: string | null;
 	pushOutput: string | null;
 	/** OTTR-1453: the board's own fast-forward refused the integration head (the
 	 * ffRefused fact serverFastForward sets at its merge-base reads). The requeue
@@ -9503,6 +9509,8 @@ export function createTurnLoop(
 			pushRejected: false,
 			pushOutput: null,
 			pushFfRefused: false,
+			rootGateTestsRed: false,
+			rootGateOutput: null,
 			recheckError: null,
 			holdHead: null,
 			holdMismatch: null,
@@ -10513,11 +10521,16 @@ export function createTurnLoop(
 				// automated uid-0 run of the suite. The server dispatches it as a
 				// guest-root job in the disposable microVM runner, packing the
 				// card worktree's committed HEAD, before the fast-forward and
-				// push. Every failure parks the card: there is no silent path.
+				// push. A red result queues the fix turn (OTTR-1574); every gate
+				// fault parks the card: there is no silent path. The pack reads
+				// through the derived anchor, so a planted .git pointer refuses
+				// the pack instead of archiving another checkout as root, and the
+				// gate closes its sealed stub on every path (finding 35).
 				const gate = await runGate({
 					project: st.name,
 					taskId: st.id,
 					worktree: st.loc.wt,
+					anchor: gitAnchor(st.e.path, st.loc.wt),
 				}).catch(
 					(err: unknown): RootGateResult => ({
 						ok: false,
@@ -10528,6 +10541,8 @@ export function createTurnLoop(
 				);
 				if (!gate.ok) {
 					st.rootGateFailed = true;
+					st.rootGateTestsRed = gate.testsRed === true;
+					st.rootGateOutput = gate.output ?? null;
 					await st.log(
 						`! root test gate failed before the merge push: ${gate.reason}`,
 					);
@@ -12329,6 +12344,13 @@ export function createTurnLoop(
 			retries < MERGE_PUSH_RETRIES
 		)
 			return await requeueFfRefused(st, branch, retries, ruleHint);
+		// OTTR-1574: the gate's failing job was a red bun test exit — the tests ran
+		// and failed, so the merge turn can fix them in its own worktree. Queue the
+		// bounded rebase turn on the same budget as the other recoveries; the third
+		// red result (the budget spent) parks like every gate fault (a missing
+		// runner, a failed pack, a timeout, a missing control).
+		if (st.rootGateTestsRed && branch !== null && retries < MERGE_PUSH_RETRIES)
+			return await requeueRedGate(st, branch, retries, ruleHint);
 		return parkFailedPush(st, ruleHint);
 	}
 
@@ -12449,6 +12471,70 @@ Do not push: the server pushes with its stored credentials.`;
 			}),
 			queuedLine: `fast-forward refused after origin advanced: merge turn queued to rebase (retry ${retries + 1} of ${MERGE_PUSH_RETRIES})`,
 		});
+	}
+
+	/** The red-root-gate recovery (OTTR-1574): the gate's failing job was a red bun
+	 *  test exit over the card's committed head, so the queued merge turn fixes the
+	 *  red tests in its own worktree. The prompt names the tested commit, the (fail)
+	 *  lines and the output's last 60 lines; the budget is MERGE_PUSH_RETRIES. */
+	async function requeueRedGate(
+		st: TurnSettle,
+		branch: string,
+		retries: number,
+		ruleHint: string,
+	): Promise<Next> {
+		const cardBranch = st.task.branch ?? "";
+		const commit =
+			(await ops.integrationHead?.(st.loc.wt, cardBranch).catch(() => null)) ??
+			(cardBranch === ""
+				? null
+				: await ops
+						.targetSha(st.e.path, `refs/heads/${cardBranch}`)
+						.catch(() => null));
+		const output = st.rootGateOutput ?? "";
+		const lines = output.split("\n");
+		const failLines = lines.filter((l) => l.startsWith("(fail)")).slice(0, 20);
+		const outputTail = lines.slice(-60).join("\n");
+		await st.log(
+			`- root test gate red: merge turn queued to fix the red tests (retry ${retries + 1} of ${MERGE_PUSH_RETRIES})`,
+		);
+		return await queueRebaseTurn(st, branch, retries, ruleHint, {
+			failPrefix: `The root test gate failed before the push: ${st.pushError}`,
+			prompt: redGateRequeuePrompt({
+				branch,
+				cardBranch: cardBranch === "" ? "your card branch" : cardBranch,
+				attempt: retries + 1,
+				max: MERGE_PUSH_RETRIES,
+				commit:
+					commit === null ? "the card's verified head" : commit.slice(0, 7),
+				failLines,
+				outputTail:
+					outputTail === "" ? "(no gate output captured)" : outputTail,
+			}),
+			queuedLine: `root test gate red: merge turn queued to fix the red tests (retry ${retries + 1} of ${MERGE_PUSH_RETRIES})`,
+		});
+	}
+
+	/** The reply the server queues on a card whose root test gate ran red before the
+	 *  push (OTTR-1574): the tests ran and failed, so the recovery is a fix in the
+	 *  card's own worktree. It lives here, not in src/prompts.ts, whose wording is
+	 *  pinned (AGENTS.md hard stop 3). */
+	function redGateRequeuePrompt(o: {
+		branch: string;
+		cardBranch: string;
+		attempt: number;
+		max: number;
+		commit: string;
+		failLines: string[];
+		outputTail: string;
+	}): string {
+		return `The board's root test gate ran the test suite as uid 0 in the microVM on this card's verified head ${o.commit} before the push, and bun test exited non-zero (automatic recovery ${o.attempt} of ${o.max}).
+The failing tests:
+${o.failLines.length > 0 ? o.failLines.join("\n") : "(no (fail) lines in the captured output)"}
+The gate output, last 60 lines:
+${o.outputTail}
+In your worktree, fix them on your branch, run the gates (bun run check, then bun test --timeout=20000), and report integrated again. The server re-runs the root test gate before the push.
+Do not push: the server pushes with its stored credentials.`;
 	}
 
 	/** The OTTR-394/510 automatic recovery: fetch the moved tip, rebase the target branch

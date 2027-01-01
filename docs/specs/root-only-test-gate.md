@@ -90,6 +90,18 @@ is the union of the baseline run's failures and the planted run's failures
 without the plant itself. Without `--plant`, the script still requires a green
 uid-0 suite run.
 
+## The red result requeues, a fault parks (OTTR-1574)
+
+A gate failure whose failing job was a red `bun test` exit carries the
+structured `testsRed` fact, and `recoverMergePush` queues the merge turn
+again through `queueRebaseTurn` on the `MERGE_PUSH_RETRIES` budget; the
+prompt names the tested commit, the `(fail)` lines and the output's last 60
+lines. Every other failure (no runner, a failed pack, a timeout, a missing
+control, the third red result) parks the card as before. The gate packs
+through the worktree's derived Git anchor and closes its sealed stub on
+every path, so a planted `.git` pointer refuses the pack and no board
+descriptor leaks (OTTR-1574 findings 35 and 36).
+
 ## Boundaries and error cases
 
 - The gate child runs repository code as guest uid 0 inside Firecracker: no
