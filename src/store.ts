@@ -5224,8 +5224,10 @@ export class ProjectStore {
 					[o.keepTaskId, o.now, drop],
 				);
 				moved += r.changes;
+				// The reason line is card content: the bump keeps a stale editor's
+				// save from overwriting it (docs/specs/task-edit-revision.md).
 				await this.db.run(
-					"UPDATE tasks SET cancelled_at = ?, prompt = prompt || ? WHERE id = ? AND cancelled_at IS NULL",
+					"UPDATE tasks SET cancelled_at = ?, prompt = prompt || ?, revision = revision + 1 WHERE id = ? AND cancelled_at IS NULL",
 					[o.now, o.reason, drop],
 				);
 			}
@@ -5266,21 +5268,19 @@ export class ProjectStore {
 		});
 	}
 
-	/** Rewrites a rule card's prompt after its alert set changed (a fix or an append). */
+	/** Rewrites a rule card's prompt after its alert set changed (a fix or an append).
+	 * Runs through updateTask, so the content write moves the revision: an editor that
+	 * loaded the card before the rebuild conflicts instead of overwriting the new text. */
 	async rebuildCodeScanPrompt(taskId: string, prompt: string): Promise<void> {
-		return this.queue.transaction(async () => {
-			await this.db.run("UPDATE tasks SET prompt = ? WHERE id = ?", [
-				prompt,
-				taskId,
-			]);
-		});
+		await this.updateTask(taskId, { prompt });
 	}
 
-	/** Cancels a rule card when its last alert left; already-cancelled cards stay untouched, so the call is idempotent. */
+	/** Cancels a rule card when its last alert left; already-cancelled cards stay untouched, so the call is idempotent.
+	 * The cancel stamp is card content: the bump keeps a stale editor's save from overwriting it. */
 	async cancelCodeScanCard(taskId: string, now: number): Promise<void> {
 		return this.queue.transaction(async () => {
 			await this.db.run(
-				"UPDATE tasks SET cancelled_at = ? WHERE id = ? AND cancelled_at IS NULL",
+				"UPDATE tasks SET cancelled_at = ?, revision = revision + 1 WHERE id = ? AND cancelled_at IS NULL",
 				[now, taskId],
 			);
 		});

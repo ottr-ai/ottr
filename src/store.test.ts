@@ -948,6 +948,130 @@ describe("revision (optimistic locking)", () => {
 	});
 });
 
+describe("code-scan card writes move the revision", () => {
+	/** Files one rule card with one alert (the store's real filing path) and returns its stored row. */
+	const fileOneCard = async (store: ProjectStore): Promise<Task> => {
+		const [card] = await store.fileCodeScanCards({
+			items: [
+				{
+					rule: "js/a",
+					title: "Code scanning: js/a (1 alerts)",
+					prompt: "Code scanning: js/a\n\n#1 high src/a.ts:7 - msg 1",
+					alerts: [
+						{
+							number: 1,
+							rule: "js/a",
+							severity: "high",
+							path: "src/a.ts",
+							line: 7,
+							url: "https://example.com/alert/1",
+							message: "msg 1",
+						},
+					],
+				},
+			],
+			now: 1000,
+		});
+		return (await store.getTask(card!.id)) as Task;
+	};
+
+	test("after rebuildCodeScanPrompt, an editTask with the old revision gets the conflict", async () => {
+		const store = await open(join(root, "code-scan-rebuild-revision"));
+		const card = await fileOneCard(store);
+		await store.rebuildCodeScanPrompt(
+			card.id,
+			"Code scanning: js/a\n\n#1 high src/a.ts:7 - msg 1 (re-checked)",
+		);
+		// The editor loaded the card before the rebuild: its revision no longer matches.
+		const stale = await store.editTask(
+			card.id,
+			"stale editor text",
+			card.revision,
+		);
+		expect(stale.ok).toBe(false);
+		// The rebuild's text survives; the stale draft never lands.
+		expect(stale.task.prompt).toContain("(re-checked)");
+		expect(stale.task.prompt).not.toContain("stale editor text");
+		expect(((await store.getTask(card.id)) as Task).revision).toBe(
+			card.revision + 1,
+		);
+		await store.close();
+	});
+
+	test("cancelCodeScanCard bumps the revision once and stays idempotent", async () => {
+		const store = await open(join(root, "code-scan-cancel-revision"));
+		const card = await fileOneCard(store);
+		await store.cancelCodeScanCard(card.id, 2000);
+		// The second call matches an already-cancelled card: no write, no second bump.
+		await store.cancelCodeScanCard(card.id, 3000);
+		const row = (await store.getTask(card.id)) as Task;
+		expect(row.cancelledAt).toBe(2000);
+		expect(row.revision).toBe(card.revision + 1);
+		const stale = await store.editTask(
+			card.id,
+			"stale editor text",
+			card.revision,
+		);
+		expect(stale.ok).toBe(false);
+		await store.close();
+	});
+
+	test("mergeCodeScanCards bumps the drop card's revision", async () => {
+		const store = await open(join(root, "code-scan-merge-revision"));
+		const keep = await fileOneCard(store);
+		const [drop] = await store.fileCodeScanCards({
+			items: [
+				{
+					rule: "js/b",
+					title: "Code scanning: js/b (1 alerts)",
+					prompt: "Code scanning: js/b\n\n#2 high src/b.ts:9 - msg 2",
+					alerts: [
+						{
+							number: 2,
+							rule: "js/b",
+							severity: "high",
+							path: "src/b.ts",
+							line: 9,
+							url: "https://example.com/alert/2",
+							message: "msg 2",
+						},
+					],
+				},
+			],
+			now: 1000,
+		});
+		const dropBefore = (await store.getTask(drop!.id)) as Task;
+		const moved = await store.mergeCodeScanCards({
+			keepTaskId: keep.id,
+			dropTaskIds: [drop!.id],
+			reason: `\n\n(Merged into ${keep.id}.)`,
+			now: 2000,
+		});
+		expect(moved).toBe(1);
+		const dropRow = (await store.getTask(drop!.id)) as Task;
+		expect(dropRow.revision).toBe(dropBefore.revision + 1);
+		expect(dropRow.prompt.endsWith(`\n\n(Merged into ${keep.id}.)`)).toBe(true);
+		// An already-cancelled drop gains no second line and moves no revision.
+		const again = await store.mergeCodeScanCards({
+			keepTaskId: keep.id,
+			dropTaskIds: [drop!.id],
+			reason: "\n\n(Merged again.)",
+			now: 3000,
+		});
+		expect(again).toBe(0);
+		expect(((await store.getTask(drop!.id)) as Task).revision).toBe(
+			dropBefore.revision + 1,
+		);
+		const stale = await store.editTask(
+			drop!.id,
+			"stale editor text",
+			dropBefore.revision,
+		);
+		expect(stale.ok).toBe(false);
+		await store.close();
+	});
+});
+
 describe("leave-from-park clears the tracked resume wait (OTTR-1542)", () => {
 	/** Parks a fresh card with both tracked resume columns armed and returns the stored row. */
 	const parkOnWait = async (
