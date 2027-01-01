@@ -969,6 +969,7 @@ export async function report(
 	// the Questions section without a table row or an open-count change.
 	for (const c of s.tasks) {
 		if (c.stage !== "backlog" || c.state !== "needs_you") continue;
+		if (c.cancelledAt != null) continue;
 		if ((c.asked?.length ?? 0) === 0) continue;
 		questions.push(
 			`### ${c.project}/${c.id}: ${(c.title ?? "").slice(0, 90)}`,
@@ -995,12 +996,14 @@ async function main() {
 	const res = await fetch(`http://127.0.0.1:${port}/api/state`);
 	if (!res.ok) throw new Error(`GET /api/state answered ${res.status}`);
 	const s = (await res.json()) as BoardState;
-	// One detail read per waiting lead: the wire row carries no run answer.
-	// Only the complete answer (still waiting, not cancelled, validatedAt
-	// set) turns the row into the blocked decision; every other answer, and
-	// a failed read, keeps the wait row.
+	// One detail read per queued waiting lead: only those rows reach the lead
+	// verdict, and the wire row carries no run answer. Only a successful read
+	// of a finished run (still waiting, not cancelled, validatedAt set) gives
+	// the blocked decision. Every other answer, and a failed read, keeps the
+	// wait row, whatever time the wire carried.
 	for (const t of s.tasks) {
-		if (t.waitsValidation !== true) continue;
+		if (t.waitsValidation !== true || t.state !== "queued") continue;
+		t.validatedAt = null;
 		try {
 			const d = await fetch(
 				`http://127.0.0.1:${port}/api/projects/${encodeURIComponent(t.project)}/tasks/${encodeURIComponent(t.id)}`,

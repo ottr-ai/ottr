@@ -1516,6 +1516,38 @@ describe("report backlog questions", () => {
 			out.indexOf("1. Which proxy terminates TLS? [*a | b]"),
 		).toBeGreaterThan(out.indexOf("### lp/B-1: T"));
 	});
+
+	test("a cancelled backlog card asks nothing", async () => {
+		// Cancellation stamps cancelledAt first and the state later: a card
+		// in between must not present its questions as open.
+		const tasks = [
+			card({
+				id: "B-2",
+				project: "lp",
+				stage: "backlog",
+				state: "needs_you",
+				cancelledAt: F.now - 1000,
+				asked: [
+					{
+						question: "Which proxy for the pool?",
+						options: [{ label: "a" }, { label: "b" }],
+						multi: false,
+						recommended: 0,
+					},
+				],
+			}),
+		];
+		const s = {
+			tasks,
+			allCards: tasks.map((t) => ref(t)),
+			projects,
+			maxTotal: 3,
+			drainUntil: null,
+		};
+		const out = await report(s, F.now);
+		expect(out).not.toContain("Which proxy for the pool?");
+		expect(out).not.toContain("### lp/B-2:");
+	});
 });
 
 describe("verdict waiting lead", () => {
@@ -1649,27 +1681,31 @@ describe("main against a stub board", () => {
 		}
 	});
 
+	/** A queued todo lead that waits, in a gitless stub project. */
+	const lead = (id: string, extra: Partial<Card> = {}): Card =>
+		card({
+			id,
+			project: "lp",
+			stage: "todo",
+			state: "queued",
+			waitsValidation: true,
+			followUpOf: "R-1",
+			validatedAt: null,
+			...extra,
+		});
+	const leadState = (...tasks: Card[]): BoardState => ({
+		...emptyState,
+		projects: [{ name: "lp", taskPrefix: "LP", path: tmpdir(), gitless: true }],
+		tasks,
+	});
+	const waitRow = (id: string) =>
+		`| lp/${id} T | todo/queued | waits | waits for validation (review #R-1) |  |`;
+
 	test("a finished waiting lead reads decision from its card detail", async () => {
 		// One detail read per waiting lead. Only the complete answer (still
 		// waiting, not cancelled, validatedAt set) turns the row into the
 		// blocked decision; every other answer keeps the wait row.
-		const lead = (id: string): Card =>
-			card({
-				id,
-				project: "lp",
-				stage: "todo",
-				state: "queued",
-				waitsValidation: true,
-				followUpOf: "R-1",
-				validatedAt: null,
-			});
-		const state: BoardState = {
-			...emptyState,
-			projects: [
-				{ name: "lp", taskPrefix: "LP", path: tmpdir(), gitless: true },
-			],
-			tasks: [lead("L-1"), lead("L-2"), lead("L-3"), lead("L-4")],
-		};
+		const state = leadState(lead("L-1"), lead("L-2"), lead("L-3"), lead("L-4"));
 		const answers: Record<string, object | null> = {
 			"L-1": {
 				waitsValidation: true,
@@ -1706,8 +1742,38 @@ describe("main against a stub board", () => {
 			"| lp/L-1 T | todo/queued | decision | its validation run ended on 2026-12-19 and left it blocked: open the card and decide |  |",
 		);
 		for (const id of ["L-2", "L-3", "L-4"])
-			expect(r.stdout).toContain(
-				`| lp/${id} T | todo/queued | waits | waits for validation (review #R-1) |  |`,
-			);
+			expect(r.stdout).toContain(waitRow(id));
+	});
+
+	test("a failed detail read keeps the wait row over a time on the wire", async () => {
+		// GET /api/state can already carry a time: only a successful read of
+		// a finished run may decide.
+		const r = await runAgainstStub(
+			() => Response.json(gateView({})),
+			leadState(lead("L-5", { validatedAt: Date.UTC(2026, 11, 19) })),
+		);
+		expect(r.code).toBe(0);
+		expect(r.stderr).toContain(
+			"WARNING: the detail of lead lp/L-5 is unreadable (",
+		);
+		expect(r.stdout).toContain(waitRow("L-5"));
+	});
+
+	test("only a queued waiting lead gets a detail read", async () => {
+		// A lead at needs_you never reaches the lead verdict.
+		const r = await runAgainstStub(
+			() => Response.json(gateView({})),
+			leadState(lead("L-6", { state: "needs_you" }), lead("L-7")),
+			() =>
+				Response.json({
+					waitsValidation: true,
+					cancelledAt: null,
+					validatedAt: null,
+				}),
+		);
+		expect(r.code).toBe(0);
+		expect(r.seen.filter((s) => s.includes("/api/projects/"))).toEqual([
+			`GET ${r.base}/api/projects/lp/tasks/L-7`,
+		]);
 	});
 });
