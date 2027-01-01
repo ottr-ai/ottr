@@ -37,7 +37,7 @@ Output:
 
 A dependency on a card of another project counts as open until that card is done, with a chain length of 1. The same rule holds for a dependency on a card of this project that does not count here, for example a backlog card. Such a card takes one card time and uses no place of this project.
 
-The board computes it when the graph of a project changed (ids, dependencies, stages, queued or not) or when its limit changed, not for each state frame. 60 cards with 100 dependencies take less than 20 ms of processor time. The state frame carries the result. The project header shows one line, for example "Chain of 13, 1 card can start, 7 at once". A click shows the chain and the costly dependency, with links to the cards. A project without open dependencies shows nothing.
+The board computes it when the graph of a project changed (ids, dependencies, stages, queued or not), when its limit changed, or when its done cards changed (they give the card time), not for each state frame. 60 cards with 100 dependencies take less than 20 ms of processor time. The state frame carries the result. A board limit of zero starts no card. Only the demo board has it, and the line then shows the same estimate as without a limit. The project header shows one line, for example "Chain of 13, 1 card can start, 7 at once". A click shows the chain and the costly dependency, with links to the cards. A project without open dependencies shows nothing.
 
 ## Part 2: each dependency has a reason
 

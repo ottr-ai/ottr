@@ -20482,7 +20482,9 @@ describe("dependsOn edit and back to todo (OTTR-1318)", () => {
 			expect((await health())?.chain).toEqual([a.id, b.id]);
 			expect(compute).toHaveBeenCalledTimes(1);
 
-			// A card of another project and a backlog card hold their followers too.
+			// A card of another project and a backlog card hold their followers too. The
+			// store reads a lower-case prefix as upper case, and so does the health.
+			await f.store.setSettings({ taskIdPrefix: "f" });
 			await s.store.updateTask(a.id, { dependsOn: [foreign.id] });
 			expect((await health())?.chain).toEqual([foreign.id, a.id, b.id]);
 			await s.store.updateTask(a.id, { dependsOn: [backlog.id] });
@@ -20491,8 +20493,10 @@ describe("dependsOn edit and back to todo (OTTR-1318)", () => {
 			await s.store.setSettings({ maxParallel: 7 });
 			expect((await health())?.atOnce).toBe(3);
 			// Five done cards of 12 hours each replace the default card time.
+			let timed = "";
 			for (let i = 0; i < 5; i++) {
 				const t = await s.store.createTask(`done ${i}`);
+				timed = t.id;
 				const turn = await s.store.startTurn(t.id, "work", "p", null);
 				await s.store.finishTurn(turn.id, { endedAt: turn.startedAt });
 				await s.store.updateTask(t.id, { stage: "done", state: "idle" });
@@ -20501,6 +20505,12 @@ describe("dependsOn edit and back to todo (OTTR-1318)", () => {
 				"UPDATE turns SET started_at = started_at - 43200000",
 			);
 			expect((await health())?.days).toBeCloseTo(1.5, 3);
+			// One of them goes and a done card without a turn comes: still five done cards,
+			// but too few times, so the default card time is back.
+			await s.store.updateTask(timed, { cancelledAt: Date.now() });
+			const untimed = await s.store.createTask("done without a turn");
+			await s.store.updateTask(untimed.id, { stage: "done", state: "idle" });
+			expect((await health())?.days).toBeCloseTo(0.75, 3);
 			// A done dependency is no open dependency.
 			await s.store.updateTask(a.id, { stage: "done", state: "idle" });
 			expect(await health()).toBeNull();

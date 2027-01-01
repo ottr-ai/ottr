@@ -6913,12 +6913,15 @@ export async function createApp(deps: AppDeps) {
 	>();
 
 	/** Renews the health of every project whose input changed: the open cards with their
-	 * open dependencies, the limit, or the number of settled cards (the card time reads
-	 * those). Any other frame keeps the last result. */
+	 * open dependencies, the limit, or the settled cards (the card time reads those). Any
+	 * other frame keeps the last result. */
 	function refreshHealth(byProject: BoardByProject): void {
 		const resolvers: DepProject[] = [...byProject].map(([name, p]) => ({
 			name,
-			prefix: p.settings.taskIdPrefix ?? derivedTaskPrefix(name),
+			// Upper case like ProjectStore.taskPrefix, which the scheduler reads.
+			prefix: (
+				p.settings.taskIdPrefix ?? derivedTaskPrefix(name)
+			).toUpperCase(),
 			getTask: (id) => p.rows.get(id) ?? null,
 		}));
 		for (const own of resolvers) {
@@ -6940,7 +6943,10 @@ export async function createApp(deps: AppDeps) {
 				settings.maxParallel ?? Number.POSITIVE_INFINITY,
 				deps.shared.maxTotalRuns ?? Number.POSITIVE_INFINITY,
 			);
-			const key = JSON.stringify([atOnce, done.length, cards]);
+			// The sum of their times stands for the settled cards: one that leaves while
+			// another one lands keeps the count.
+			const doneSum = done.reduce((sum, t) => sum + (t.doneAt ?? 0), 0);
+			const key = JSON.stringify([atOnce, done.length, doneSum, cards]);
 			if (healths.get(own.name)?.key === key) continue;
 			const times = done.flatMap((t) => {
 				const firstTurnAt = facts.turns.get(t.id)?.firstTurnAt ?? null;
