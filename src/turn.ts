@@ -15796,8 +15796,27 @@ Do not push: the server pushes with its stored credentials.`;
 			checkMs += ran.checkMs;
 			const out = reviewAttemptOutcome(selected, ran.result);
 			if (out.split !== null) {
-				kept = out.split.kept;
-				dropped = out.split.dropped;
+				// OTTR-1674: a release review never loses a high or critical security
+				// finding, whatever the check answers (operator decision, 2027-01-01,
+				// replacing the free-text duplicate proof): the drop verdicts on them
+				// are overridden, and the card log names each one.
+				const forced =
+					st.task.releaseVersion !== null
+						? out.split.dropped.filter(
+								(d) =>
+									d.finding.security === "high" ||
+									d.finding.security === "critical",
+							)
+						: [];
+				for (const d of forced)
+					await st.log(
+						`- kept finding ${d.id} (${d.finding.security}): a release files it although the check said: ${d.reason}`,
+					);
+				kept =
+					forced.length > 0
+						? [...out.split.kept, ...forced].sort((a, b) => a.id - b.id)
+						: out.split.kept;
+				dropped = out.split.dropped.filter((d) => !forced.includes(d));
 				checkFailed = null; // the retry succeeded
 				break;
 			}

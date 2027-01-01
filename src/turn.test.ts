@@ -5959,7 +5959,11 @@ describe("turn release cards", () => {
 	 * check's "Findings:" input is served from `checks` in order. */
 	function releaseRuns(
 		record: Recorded,
-		findings: { prompt: string; rank: number | null }[],
+		findings: {
+			prompt: string;
+			rank: number | null;
+			security?: "critical" | "high" | null;
+		}[],
 		checks: CheckStep[],
 	) {
 		return async (o: StartOpts) => {
@@ -5979,7 +5983,7 @@ describe("turn release cards", () => {
 						prompt: f.prompt,
 						model: null,
 						rank: f.rank,
-						security: null,
+						security: f.security ?? null,
 					})),
 				});
 			return { pid: 4242, done: Promise.resolve(result), kill: async () => {} };
@@ -6212,6 +6216,88 @@ describe("turn release cards", () => {
 		await loop.runTurn(store.name, task.id);
 		expect(record.publishRelease).toHaveLength(0);
 		expect((await store.getTask(task.id))!.stage).toBe("merging");
+	});
+
+	test("a release never loses a high finding the check drops as a duplicate", async () => {
+		const record = baseRecord();
+		const { store, projects, loop } = await setupWith(record, {
+			isIntegrated: async () => true,
+			holdFollowUps: true,
+			startRun: releaseRuns(
+				record,
+				[
+					{
+						prompt: "Steal creds via the hook path",
+						rank: 1,
+						security: "high",
+					},
+				],
+				[
+					runResult({
+						finalText:
+							'[{"id":1,"keep":false,"reason":"duplicate of an open card"}]',
+					}),
+				],
+			),
+			publishRelease: publishingRelease(record),
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const task = await releaseTask(store);
+
+		await loop.runTurn(store.name, task.id);
+
+		// The finding has its card, and the card holds the release.
+		const kids = (await store.listTasks()).filter(
+			(t) => t.followUpOf === task.id,
+		);
+		expect(kids.map((k) => k.prompt)).toEqual([
+			"Steal creds via the hook path",
+		]);
+		expect(await logText(store, task.id)).toContain(
+			"- kept finding 1 (high): a release files it although the check said: duplicate of an open card",
+		);
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("merging");
+		expect(after.needsReason).toBe(
+			"waiting for the review's findings to be implemented",
+		);
+		expect(record.publishRelease).toHaveLength(0);
+	});
+
+	test("a release still drops a finding without a security level that the check drops", async () => {
+		const record = baseRecord();
+		const { store, projects, loop } = await setupWith(record, {
+			isIntegrated: async () => true,
+			holdFollowUps: true,
+			startRun: releaseRuns(
+				record,
+				[{ prompt: "Bug A", rank: 1 }],
+				[
+					runResult({
+						finalText: '[{"id":1,"keep":false,"reason":"already handled"}]',
+					}),
+				],
+			),
+			publishRelease: publishingRelease(record),
+		});
+		projects.get(store.name)!.target = "origin/main";
+		const task = await releaseTask(store);
+
+		await loop.runTurn(store.name, task.id);
+
+		// As today: the drop is honored, no card files, and the release publishes.
+		expect(
+			(await store.listTasks()).filter((t) => t.followUpOf === task.id),
+		).toEqual([]);
+		expect((await store.getTask(task.id))!.details).toContain(
+			"- dropped: Bug A — already handled",
+		);
+		// The turn itself never publishes: the settled drop leaves the card held,
+		// as today; settleReviews publishes it on a later tick.
+		const after = (await store.getTask(task.id))!;
+		expect(after.stage).toBe("merging");
+		expect(after.state).toBe("idle");
+		expect(record.publishRelease).toHaveLength(0);
 	});
 
 	test("an approved release publishes with the commits since the last review", async () => {
@@ -42149,6 +42235,29 @@ describe("stored review findings", () => {
 
 		expect(await kidsOf(store, review.id)).toHaveLength(0);
 		expect(checkRuns).toHaveLength(0);
+	});
+
+	test("an ordinary review still drops a high finding the check drops", async () => {
+		const record = baseRecord();
+		const { store, loop, checkRuns } = await storedReviewSetup(
+			record,
+			[mkFinding("Bug 1", 1, "high")],
+			runResult({
+				outcome: { status: "answered", summary: "review done" },
+			}),
+			// The review card has no releaseVersion: the drop stands as today.
+			[verdicts([1, false, "duplicate of an open card"])],
+			{ maxTotalRuns: () => null },
+		);
+		const review = await reviewCard(store);
+
+		await loop.runTurn(store.name, review.id);
+
+		expect(await kidsOf(store, review.id)).toEqual([]);
+		expect((await store.getTask(review.id))!.details).toContain(
+			"- dropped: Bug 1 — duplicate of an open card",
+		);
+		expect(checkRuns).toHaveLength(1);
 	});
 
 	test("findings persist through a never-settling run and a later answered turn checks and files them", async () => {
