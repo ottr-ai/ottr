@@ -30,6 +30,7 @@ export const ROOT_GATE_PROJECT = "ottr";
 /** The uid-fixture test files the gate runs in the VM's first job. */
 export const ROOT_GATE_FILES = [
 	"src/canaryTurn.test.ts",
+	"src/gpuDevice.test.ts",
 	"src/hostFaults.test.ts",
 	"src/mainCheckout.test.ts",
 	"src/mergeHome.test.ts",

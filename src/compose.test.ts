@@ -28,6 +28,21 @@ const ci = Bun.YAML.parse(
 const ciCheck = ci.jobs.check;
 const ciRootTests = ci.jobs["root-tests"];
 
+test("the graphics device reaches a worker only through the file that a host includes (OTTR-1696)", () => {
+	const gpuPath = new URL("../docker-compose.gpu.yml", import.meta.url);
+	expect(Bun.YAML.parse(readFileSync(gpuPath, "utf8"))).toEqual({
+		services: {
+			gpu: {
+				devices: ["/dev/dxg:/dev/dxg"],
+				volumes: ["/usr/lib/wsl:/usr/lib/wsl:ro"],
+				// biome-ignore lint/suspicious/noTemplateCurlyInString: a compose default
+				environment: { OTTR_GPU_PROJECTS: "${OTTR_GPU_PROJECTS:-}" },
+			},
+		},
+	});
+	expect(composeText).not.toMatch(/dxg|docker-compose\.gpu/);
+});
+
 test("the root suite's git trust names exactly the mounted checkout (OTTR-1573 send-back)", () => {
 	// The uid-0 docker run needs git to accept the runner-owned checkout mounted
 	// at /src, and it must trust nothing more: the suite's temp fixtures stay

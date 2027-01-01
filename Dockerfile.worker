@@ -93,7 +93,7 @@ RUN apt-get update \
       "openssh-client=${OPENSSH_CLIENT_VERSION}" \
       "openssl=${OPENSSL_VERSION}" \
       ca-certificates \
-      python3 python3-venv make g++ pkg-config unzip \
+      python3 python3-venv make g++ pkg-config unzip acl \
     && rm -rf /var/lib/apt/lists \
     && git --version \
     && git lfs install --system --skip-repo \
@@ -102,6 +102,7 @@ RUN apt-get update \
     && ps --version \
     && curl --version \
     && openssl version \
+    && setfacl --version \
     && ssh -V
 
 # ponytail: dpkg describes the target image, so Docker and Podman need no

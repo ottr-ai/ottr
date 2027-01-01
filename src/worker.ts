@@ -5,6 +5,7 @@ import {
 	projectSubDirs,
 	sweepCacheRootsLog,
 } from "./cachesweep.ts";
+import { limitGpuDevice } from "./gpuDevice.ts";
 import { auditProvisioned, rulesDirEntries } from "./provision.ts";
 import { bootRunCgroups, parseRunLimits } from "./runLimits.ts";
 import {
@@ -60,6 +61,7 @@ if (import.meta.main) {
 		const forkNote = ensureForkCapacity();
 		if (forkNote !== null) console.log(`turn-uid: ${forkNote}`);
 	}
+	for (const note of limitGpuDevice()) console.log(`gpu: ${note}`);
 	// OTTR-1366 (docs/specs/turn-resource-limits.md): each run gets its own cgroup with
 	// a CPU cap and a process cap when this container's cgroup is writable; the run
 	// tag and the scratch cap work either way.

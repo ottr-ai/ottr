@@ -1161,6 +1161,54 @@ The HOME-only TMPDIR rule applies to full suites, not this focused check.
 
 Spec: [docs/specs/worker-turn-uid-isolation.md](specs/worker-turn-uid-isolation.md).
 
+## The graphics card of a Windows host
+
+Docker Desktop on Windows can pass the graphics device `/dev/dxg` into a container. A
+project can then draw on the graphics card instead of the processor. By default, no
+project has access ([ADR 0018](adr/0018-listed-projects-can-use-the-windows-host-graphics-card.md)).
+
+To turn it on, include the service of `docker-compose.gpu.yml` in the override file of the
+host, and name the projects in its env file:
+
+```yaml
+services:
+  worker-a:
+    extends: { file: /path/to/ottr/docker-compose.gpu.yml, service: gpu }
+  worker-b:
+    extends: { file: /path/to/ottr/docker-compose.gpu.yml, service: gpu }
+```
+
+```sh
+OTTR_GPU_PROJECTS=my-game
+```
+
+Never add `docker-compose.gpu.yml` to a `-f` list. The update task, the start script and
+the README command each hold their own list. If one list differs, compose creates the
+workers again, and that ends their turns. A change of the override file does the same, so
+make it while no turn runs on the workers.
+
+Docker creates the device open for every user of the container. So at each start, before
+it accepts a turn, the worker closes it (mode 0600) and adds one access entry for the turn
+uid of each listed project (`src/gpuDevice.ts`). The worker log shows the result, for
+example `gpu: /dev/dxg: open for my-game`. An unknown name gets a log line and no access.
+After an error, the device stays closed for every project. A worker that cannot close the
+device, for example because it is not root, does not start.
+
+Limits:
+
+- The device is a path from a turn to the graphics driver of Windows. A fault in that
+  driver can let a turn of a listed project out of its container. This moves the boundary
+  of R5-1 ("The config boundary" below) for these projects.
+- Nothing limits the graphics memory or the graphics time of a turn, and the desktop of
+  the host uses the same card. A listed project must run only one graphics program at a
+  time, for example with a lock file in its turn home, which both workers share.
+- Merge turns run in the server container, and microVM turns run in a VM. Both have no
+  device, so a project always needs a way without the card.
+- The image holds no graphics driver. The project brings its own.
+
+`bun scripts/gpu-acceptance.ts` proves the access rule on the host, in a throwaway
+container.
+
 ## Run limits
 
 Each worker run gets its own limits, and the worker kills every process that
@@ -1262,6 +1310,8 @@ listener still accepts a connection). It prints `PASS` or `FAIL` for each case, 
   value from the host shell or the compose env file and passes it to the
   server only; workers never use it. Refer to the "GitHub host" row in
   [docs/configuration.md](configuration.md).
+- Worker: `OTTR_GPU_PROJECTS` (default empty) names the projects whose turns can open the
+  graphics device of a Windows host ("The graphics card of a Windows host" above).
 - Worker: `OTTR_TURN_HOMES` (default `/turn-homes`) is the root of the
   per-project turn homes ("Turn identity" above). Compose mounts the
   `turn-homes` volume there, so the per-project tool, venv and cache installs
