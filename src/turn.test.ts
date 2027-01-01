@@ -39,6 +39,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { deflateSync } from "node:zlib";
+import createTracker from "../extension/tracker.ts";
 import { applyInboxSweepRows, createApp, releaseUsageHolds } from "./app.ts";
 import {
 	CODE_SCAN_ALERTS_FILE,
@@ -329,6 +330,53 @@ function runResult(p: Partial<RunResult> = {}): RunResult {
 		stderrTail: "",
 		...p,
 	};
+}
+
+/** The propose_task execute of the real extension, for fixtures that feed its
+ * own answers into the fake run's events (send-back 1, OTTR-1713). */
+type ExtensionExecute = (
+	id: string,
+	params: Record<string, unknown>,
+) => Promise<{ content: { type: string; text: string }[] }>;
+
+/** The real extension's propose_task: the fake run's propose_task events carry
+ * the texts this execute returns, so a fixture cannot assert a flow the tool
+ * would refuse. */
+function extensionPropose(): { execute: ExtensionExecute } {
+	const tools: Record<string, { execute: ExtensionExecute }> = {};
+	const chain = (): Record<string, unknown> => {
+		const s: Record<string, unknown> = {};
+		s.optional = () => s;
+		s.describe = (text: unknown) => {
+			s.description = text;
+			return s;
+		};
+		return s;
+	};
+	// omp's zod builder and event hooks are absent in tests; the stub satisfies
+	// the registration path, whose only consumer here is propose_task.execute.
+	createTracker({
+		zod: {
+			object: (shape: Record<string, unknown>) =>
+				Object.assign(shape, {
+					optional: () => shape,
+					describe: (text: unknown) =>
+						Object.assign(shape, { description: text }),
+				}),
+			enum: (values: unknown[]) => Object.assign(chain(), { values }),
+			string: () => chain(),
+			number: () => chain(),
+			boolean: () => chain(),
+			array: (element: unknown) => Object.assign(chain(), { element }),
+		},
+		registerTool: (def: { name: string }) => {
+			tools[def.name] = def as unknown as { execute: ExtensionExecute };
+		},
+		on: () => {},
+		getSessionName: () => undefined,
+		setSessionName: () => {},
+	} as unknown as Parameters<typeof createTracker>[0]);
+	return tools.propose_task!;
 }
 
 type FixtureOps = Partial<TurnOps> & {
@@ -1026,36 +1074,45 @@ describe("turn loop", () => {
 	test("two propose_task calls file one card and it carries the second call's proposal", async () => {
 		// The replace contract end to end (OTTR-1713): the first call records
 		// proposal A, the second replaces it with B, and the retro end files
-		// exactly one card, B's. The fake startRun feeds both calls through the
-		// real event parser, so the proposal is the parser's own output.
-		const recorded =
-			"Recorded. Ottr files it as a held card when this retro ends.";
+		// exactly one card, B's. Both calls run the real extension tool and the
+		// events carry its own answers, so the fixture cannot assert a flow the
+		// tool would refuse.
+		process.env.OTTR_RETRO = "1";
+		const promptA =
+			"First proposal text\n\n## Acceptance\n- bun test src/first.test.ts passes";
+		const promptB =
+			"Second proposal text\n\n## Acceptance\n- bun test src/second.test.ts passes";
+		const propose = extensionPropose().execute;
+		const okA = await propose("p1", { prompt: promptA, model: "zai/model-a" });
+		const okB = await propose("p2", { prompt: promptB, model: "zai/model-b" });
+		expect(okA.content[0]!.text).not.toMatch(/^Error: /);
+		expect(okB.content[0]!.text).not.toMatch(/^Error: /);
 		const events: unknown[] = [
 			{
 				type: "tool_execution_start",
 				toolName: "propose_task",
 				toolCallId: "p1",
-				args: { prompt: "First proposal text", model: "zai/model-a" },
+				args: { prompt: promptA, model: "zai/model-a" },
 			},
 			{
 				type: "tool_execution_end",
 				toolName: "propose_task",
 				toolCallId: "p1",
 				isError: false,
-				result: { content: [{ type: "text", text: recorded }] },
+				result: { content: [{ type: "text", text: okA.content[0]!.text }] },
 			},
 			{
 				type: "tool_execution_start",
 				toolName: "propose_task",
 				toolCallId: "p2",
-				args: { prompt: "Second proposal text", model: "zai/model-b" },
+				args: { prompt: promptB, model: "zai/model-b" },
 			},
 			{
 				type: "tool_execution_end",
 				toolName: "propose_task",
 				toolCallId: "p2",
 				isError: false,
-				result: { content: [{ type: "text", text: recorded }] },
+				result: { content: [{ type: "text", text: okB.content[0]!.text }] },
 			},
 		];
 		const { store, record, loop } = await setup({
@@ -1093,32 +1150,36 @@ describe("turn loop", () => {
 			(t) => t.followUpOf === task.id,
 		);
 		expect(kids).toHaveLength(1);
-		expect(kids[0]!.prompt).toContain("Second proposal text");
-		expect(kids[0]!.prompt).not.toContain("First proposal text");
+		// The whole proposal text rides the card, apart from the handoff suffix.
+		expect(kids[0]!.prompt.split("\n\n---\n")[0]).toBe(promptB);
 		expect(kids[0]!.model).toBe("zai/model-b");
 	});
 
 	test("a refused second propose_task call files the first proposal", async () => {
-		// A second call that fails validation records nothing: the extension
-		// answers it with the "Error: " text, so the retro end files proposal A,
-		// the last succeeded record.
-		const recorded =
-			"Recorded. Ottr files it as a held card when this retro ends.";
-		const refused =
-			'Error: the prompt needs an "Acceptance" section with at least one observable check (a command to run or a result to see). Add it and call propose_task again.';
+		// The real tool accepts A, refuses B (B's prompt lacks the Acceptance
+		// section), and the retro end files A: the events carry the execute's own
+		// answers, and a refused call never records (OTTR-1713).
+		process.env.OTTR_RETRO = "1";
+		const promptA =
+			"First proposal text\n\n## Acceptance\n- bun test src/first.test.ts passes";
+		const propose = extensionPropose().execute;
+		const okA = await propose("p1", { prompt: promptA, model: "zai/model-a" });
+		expect(okA.content[0]!.text).not.toMatch(/^Error: /);
+		const refusedB = await propose("p2", { prompt: "Second proposal text" });
+		expect(refusedB.content[0]!.text).toMatch(/^Error: /);
 		const events: unknown[] = [
 			{
 				type: "tool_execution_start",
 				toolName: "propose_task",
 				toolCallId: "p1",
-				args: { prompt: "First proposal text", model: "zai/model-a" },
+				args: { prompt: promptA, model: "zai/model-a" },
 			},
 			{
 				type: "tool_execution_end",
 				toolName: "propose_task",
 				toolCallId: "p1",
 				isError: false,
-				result: { content: [{ type: "text", text: recorded }] },
+				result: { content: [{ type: "text", text: okA.content[0]!.text }] },
 			},
 			{
 				type: "tool_execution_start",
@@ -1131,7 +1192,9 @@ describe("turn loop", () => {
 				toolName: "propose_task",
 				toolCallId: "p2",
 				isError: false,
-				result: { content: [{ type: "text", text: refused }] },
+				result: {
+					content: [{ type: "text", text: refusedB.content[0]!.text }],
+				},
 			},
 		];
 		const { store, record, loop } = await setup({
@@ -1169,7 +1232,8 @@ describe("turn loop", () => {
 			(t) => t.followUpOf === task.id,
 		);
 		expect(kids).toHaveLength(1);
-		expect(kids[0]!.prompt).toContain("First proposal text");
+		// The whole proposal text rides the card, apart from the handoff suffix.
+		expect(kids[0]!.prompt.split("\n\n---\n")[0]).toBe(promptA);
 		expect(kids[0]!.model).toBe("zai/model-a");
 	});
 
