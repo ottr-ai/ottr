@@ -28,6 +28,7 @@ import {
 	readdirSync,
 	readFileSync,
 	readlinkSync,
+	renameSync,
 	rmSync,
 	statSync,
 	symlinkSync,
@@ -8290,6 +8291,7 @@ describe("turn release delta reviews", () => {
 			resolveTarget: realResolveTarget,
 			targetContains: realTargetContains,
 			lateCommits: realLateCommits,
+			targetSha: async (_path: string, ref: string) => git("rev-parse", ref),
 			publishRelease: (o: Parameters<TurnOps["publishRelease"]>[0]) =>
 				realPublishRelease({ ...o, github, gh }),
 		});
@@ -8338,7 +8340,19 @@ describe("turn release delta reviews", () => {
 		// The commits that the annotated tags on origin name.
 		const tags = () => git("ls-remote", "--tags", origin, "refs/tags/*^{}");
 		const option = `Publish the reviewed commit ${c1.slice(0, 7)}`;
-		return { record, notes, store, git, c1, c2, id, boot, tags, option };
+		return {
+			record,
+			notes,
+			store,
+			git,
+			origin,
+			c1,
+			c2,
+			id,
+			boot,
+			tags,
+			option,
+		};
 	}
 
 	test("the answer to the bound's question publishes the reviewed commit without a turn (OTTR-1675)", async () => {
@@ -8361,12 +8375,40 @@ describe("turn release delta reviews", () => {
 			state: "idle",
 			asked: null,
 		});
-		expect((await board.tick()).stage).toBe("done");
+		// The card records the tagged commit, not the newer tip of the target.
+		expect(f.git("rev-parse", "origin/main")).toBe(f.c2);
+		expect(await board.tick()).toMatchObject({
+			stage: "done",
+			mergeHead: f.c1,
+		});
 		expect(f.tags()).toBe(`${f.c1}\trefs/tags/v2.0.0^{}`);
 		expect(f.notes).toHaveLength(1);
 		expect(f.notes[0]).toContain("seeded note");
 		expect(f.notes[0]).not.toContain("late");
 		expect(f.record.runs).toHaveLength(0);
+	});
+
+	test("a failed read of the late range keeps the approval for the retry (OTTR-1675)", async () => {
+		const f = await movedRelease();
+		const board = await f.boot(f.store);
+		await board.tick();
+		await board.reply(f.option);
+		renameSync(f.origin, `${f.origin}-away`);
+		const parked = await board.tick();
+		renameSync(`${f.origin}-away`, f.origin);
+		expect(parked.needsReason).toContain("Delta review read failed:");
+		expect(parked.asked).toBeNull();
+		expect(f.tags()).toBe("");
+
+		await board.reply("retry");
+		await board.loop.runTurn(f.store.name, f.id);
+		await settled(f.store, f.id);
+		expect(await f.store.getTask(f.id)).toMatchObject({
+			stage: "done",
+			asked: null,
+			mergeHead: f.c1,
+		});
+		expect(f.tags()).toBe(`${f.c1}\trefs/tags/v2.0.0^{}`);
 	});
 
 	test("an approved commit that left the target publishes nothing (OTTR-1675)", async () => {

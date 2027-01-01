@@ -275,14 +275,17 @@ The reply route gives the reply to `approveReviewedPublish` (src/turn.ts) first.
 answer is this option and the card still waits with the same base, one transaction clears
 the question and puts the card back to `merging/idle`. The approval of that base stays in
 memory. The next tick settles the release, and no agent turn runs. The gate uses the
-approval one time and returns the reviewed base. The publish proves that the head it just
-read contains the base, and tags the base. Without that proof the card parks, and nothing
-is published. The notes hold only the commits up to the base.
+approval one time and returns the reviewed base. When the read of the late range fails,
+the approval stays for the retry. The publish proves that the head it just read contains
+the base, and tags the base. Without that proof the card parks, and nothing is published.
+The notes hold only the commits up to the base, and the done card records the base as its
+`mergeHead`.
 
 Accepted limits:
 
 - After a server restart between the answer and the publish, the card asks again. The publish itself stays idempotent (OTTR-1618).
 - A red gate of the review that needs a recorded decision is not part of OTTR-1675.
+- When a push lands on origin between the fetch and the read of the remote head, the new head is absent locally and the proof fails. Nothing is published, the card parks, and the next settle asks again.
 
 ## Prompt wording (delta review turn)
 

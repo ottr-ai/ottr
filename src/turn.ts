@@ -2547,6 +2547,8 @@ type TurnSettle = {
 	/** Commit accepted verdicts with the terminal card state, never before it. */
 	sweepState?: SweepState;
 	mergeHead: string | null | undefined;
+	/** The reviewed commit this settle tagged although the target moved on (OTTR-1675). */
+	approvedHead?: string;
 	keptFiles: string[] | undefined;
 	holdReason: string | null;
 	/** OTTR-766: a merge-hold park deferred until the work check passed (planMergeHolds). */
@@ -4839,15 +4841,16 @@ export function createTurnLoop(
 		if (current === null) return { kind: "publish", head: null };
 		const base = baseOverride ?? current.base;
 		if (base === null) return { kind: "publish", head: null };
-		// One gate run spends the approval, whatever it decides.
-		const key = `${e.store.name}/${task.id}`;
-		const approved = publishApprovals.get(key) === base;
-		publishApprovals.delete(key);
 		const info = await deltaLateInfo(e, current, base);
 		// Fail closed: coverage that cannot be proved must not publish. The park
 		// names the read error; a reply retries with the gate again.
 		if (!info.ok)
 			return { kind: "park", reason: deltaReadFailedReason(info.error) };
+		// One decision over a readable range spends the approval; a failed read above
+		// keeps it for the retry.
+		const key = `${e.store.name}/${task.id}`;
+		const approved = publishApprovals.get(key) === base;
+		publishApprovals.delete(key);
 		if (approved) return { kind: "publish", head: info.head, approved: base };
 		if (info.marked.length === 0) return { kind: "publish", head: info.head };
 		const settings = await e.store.getSettings();
@@ -5607,7 +5610,9 @@ export function createTurnLoop(
 			return;
 		}
 		const commits = await ops.targetCommits(e.path, target);
-		const mergeHead = await ops.targetSha(e.path, target).catch(() => null);
+		const mergeHead =
+			decision.approved ??
+			(await ops.targetSha(e.path, target).catch(() => null));
 		// Same capture rule as the plain review done above.
 		const uncommitted =
 			t.worktree !== null && existsSync(t.worktree)
@@ -5800,10 +5805,11 @@ export function createTurnLoop(
 				needsReason: FINDINGS_HOLD,
 				asked: null,
 			});
-			publishApprovals.set(`${e.store.name}/${id}`, current.base);
-			return { option, note };
+			return { option, note, base: current.base };
 		});
 		if (answer === null) return false;
+		// After the commit, so that a rollback leaves no approval.
+		publishApprovals.set(`${e.store.name}/${id}`, answer.base);
 		await appendLog(
 			e.store,
 			id,
@@ -13920,6 +13926,7 @@ Do not push: the server pushes with its stored credentials.`;
 					needsReason: err,
 					...outcomeFields,
 				};
+			st.approvedHead = decision.approved;
 			// A cancel before the publish step skips it and is caught by the settle recheck below;
 			// from the publish step to the final write, the `publishing` claim refuses a cancel.
 			return delta === null ? next : { ...next, ...outcomeFields };
@@ -15260,7 +15267,8 @@ Do not push: the server pushes with its stored credentials.`;
 			? await ops.targetCommits(st.e.path, st.header.target)
 			: undefined;
 		st.mergeHead = landed
-			? await ops.targetSha(st.e.path, st.header.target).catch(() => null)
+			? (st.approvedHead ??
+				(await ops.targetSha(st.e.path, st.header.target).catch(() => null)))
 			: undefined;
 		st.keptFiles =
 			!st.idn.releaseCard && next.stage === "done"
