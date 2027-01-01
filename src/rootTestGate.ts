@@ -46,6 +46,7 @@ export const ROOT_GATE_FILES = [
 /** The heavier fully-gated files, one job each: the guest cap is 600 s per job, and one
  *  file here can spend minutes on the single guest vCPU. */
 export const ROOT_GATE_HEAVY_FILES = [
+	"src/loosePack.test.ts",
 	"src/release.test.ts",
 	"src/workers.test.ts",
 	"src/worktree.test.ts",

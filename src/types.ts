@@ -402,6 +402,12 @@ export interface ProjectSettings {
 	jiraLastJql: string | null;
 	/** The model selector every card of this project runs when the card sets none; validated like a card model (src/app.ts cardModelResponse). null = the board's default-role ladder as before. */
 	defaultModel: string | null;
+	/**
+	 * Epoch ms the supervisor last started a loose-object pack for this project
+	 * (OTTR-1725); null = never. Internal state of the once-a-day limit, not
+	 * operator-settable.
+	 */
+	loosePackAt: number | null;
 }
 
 /** One task's touched file with its +/- line counts; null counts mark a binary file. */

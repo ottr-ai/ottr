@@ -11518,3 +11518,25 @@ describe("main checkout pass on real git", () => {
 		await store.close();
 	});
 });
+
+// ---- loose-object pass (OTTR-1725) -----------------------------------------
+
+describe("loose-object pass", () => {
+	test("runs per project once per tick and a throw stays contained", async () => {
+		const store = await ProjectStore.open(join(root, "loose-pass-wired"));
+		const seen: string[] = [];
+		const ops = fakeOps();
+		let calls = 0;
+		ops.looseObjects = (e) => {
+			calls++;
+			seen.push(e.name);
+			if (calls === 1) throw new Error("broken estimate");
+		};
+		await tickProj(store, ops as FakeOps);
+		expect(seen).toEqual(["proj"]);
+		// A throwing pass is one tick error, not a tick abort: the next tick runs.
+		await tickProj(store, ops as FakeOps);
+		expect(seen).toEqual(["proj", "proj"]);
+		await store.close();
+	});
+});

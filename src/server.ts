@@ -63,6 +63,7 @@ import {
 	startRunWithBroker,
 } from "./llmGateway.ts";
 import { agentDir, boardOmpEnv, boardOmpHome, turnListHome } from "./login.ts";
+import { looseObjectsPass } from "./loosePack.ts";
 import { mainCheckoutOps } from "./mainCheckoutOps.ts";
 import { mergeTurnIsolationEnabled } from "./mergeTurnUid.ts";
 import {
@@ -1446,6 +1447,9 @@ const supervisor = createSupervisor(
 				: devNullGuard.entries(),
 		// OTTR-1365: finds and repairs a blocked main checkout each tick.
 		mainCheckout: mainCheckoutOps(projects),
+		// OTTR-1725: the once-a-day loose-object pack (fire-and-forget child,
+		// the project's turn uid under isolation).
+		looseObjects: looseObjectsPass,
 		// OTTR-1366: the host-fault pass: each worker's POST /hostfaults, then the
 		// server's own /dev/null, hung sync and dangling board-link checks.
 		hostFaults: fetchHostFaults,

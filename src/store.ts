@@ -184,6 +184,7 @@ export const DEFAULT_SETTINGS: ProjectSettings = {
 	jiraLastJql: null,
 	defaultModel: null,
 	nonProductPaths: [],
+	loosePackAt: null,
 };
 
 /** The tasks table DDL, kept separate so the CHECK migration below reuses the exact shape. */
@@ -1849,6 +1850,7 @@ const SETTINGS_SHAPES = {
 	jiraLastJql: "string|null",
 	defaultModel: "string|null",
 	nonProductPaths: "string[]",
+	loosePackAt: "number|null",
 } as const satisfies Record<keyof ProjectSettings, string>;
 
 /** Validates one stored settings value; undefined when corrupt or of the wrong shape (keep default). */

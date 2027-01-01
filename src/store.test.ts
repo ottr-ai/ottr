@@ -2815,6 +2815,7 @@ describe("settings", () => {
 			originDefaultBranch: null,
 			taskIdPrefix: null,
 			nonProductPaths: [],
+			loosePackAt: null,
 		});
 		await store.setSettings({
 			displayName: null,
@@ -2870,6 +2871,7 @@ describe("settings", () => {
 			originDefaultBranch: null,
 			taskIdPrefix: null,
 			nonProductPaths: [],
+			loosePackAt: null,
 		});
 		await store.close();
 	});
