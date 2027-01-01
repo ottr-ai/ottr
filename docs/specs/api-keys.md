@@ -42,7 +42,9 @@ No level gives access to settings, secrets, keys, users, sessions, project chang
 - A hidden card or project answers exactly like one that does not exist: 404 `not_found`.
 - The board writes some texts itself, for example a reason to wait or a question. Such a text can name a card of another project. The API replaces the complete text when it does.
 - The API never passes on an error text of an inner function, because such a text can name another project.
-- A new dependency list keeps the dependencies that the key cannot see.
+- A parent must be a card of the same project.
+- A new dependency list keeps each dependency that the key cannot see, hidden or without a card. If the card changed after the read, the edit answers 409 `conflict`.
+- The board makes no key for `*` while a project has the name `*`.
 
 The prompt, the summaries and the log are the card's own text. The API shows them as they are, also when an agent wrote the name of another project there.
 
@@ -71,6 +73,12 @@ An admin can create, list and revoke keys on the settings page (`/api/settings/a
 ## Limits of the protection
 
 A key limits a cooperative agent and a remote client. It does not stop a program on the host that can use Docker or read the data of the board.
+
+## Accepted limits
+
+- The origin of a question is its exact text. An agent would have to ask in the exact words of a board message. The worst result is that a `write` key resumes the card. It never merges.
+- Stop and cancel need no body. The API does not read a body without a `Content-Type`.
+- The tests of this API use the real browser handlers, but stubs for the cancel and the stop of a turn. The browser handlers behind `act()` have their own tests.
 
 ## Non-goals
 

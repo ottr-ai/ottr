@@ -2,7 +2,6 @@ import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LEVEL_RANK } from "./apiKeys.ts";
 import { V1_ROUTES } from "./apiV1.ts";
 import { createApp, type Entry } from "./app.ts";
 import { hashPassword } from "./auth.ts";
@@ -28,6 +27,23 @@ import {
 // The API for limited keys on a real createApp with real stores (docs/specs/api-keys.md).
 type Level = "read" | "write" | "operate";
 const LEVELS: readonly Level[] = ["read", "write", "operate"];
+/** Written by hand from the spec, never read from V1_ROUTES: who may call each route. */
+const MAY: Record<string, readonly Level[]> = {
+	"GET /key": ["read", "write", "operate"],
+	"GET /cards": ["read", "write", "operate"],
+	"GET /queue": ["read", "write", "operate"],
+	"GET /projects/:project/cards/:id": ["read", "write", "operate"],
+	"GET /projects/:project/cards/:id/log": ["read", "write", "operate"],
+	"POST /projects/:project/cards": ["write", "operate"],
+	"POST /projects/:project/cards/:id/reply": ["write", "operate"],
+	"POST /projects/:project/cards/:id/steer": ["write", "operate"],
+	"POST /projects/:project/cards/:id/stop": ["operate"],
+	"POST /projects/:project/cards/:id/move": ["operate"],
+	"POST /projects/:project/cards/:id/reorder": ["operate"],
+	"POST /projects/:project/cards/:id/depends-on": ["operate"],
+	"POST /projects/:project/cards/:id/cancel": ["operate"],
+	"POST /projects/:project/cards/:id/approve": ["operate"],
+};
 const PUBLIC = "board.example";
 const SECRET = "release-secret-command";
 const FOREIGN_TITLE = "Zebra foreign title";
@@ -319,13 +335,14 @@ const CASES: Record<
 
 describe("the v1 route table", () => {
 	test("every row has a case here, and every case has a row", () => {
-		expect(V1_ROUTES.map((r) => `${r.method} ${r.path}`).sort()).toEqual(
-			Object.keys(CASES).sort(),
-		);
+		const rows = V1_ROUTES.map((r) => `${r.method} ${r.path}`).sort();
+		expect(rows).toEqual(Object.keys(CASES).sort());
+		expect(rows).toEqual(Object.keys(MAY).sort());
 	});
 
 	for (const route of V1_ROUTES) {
 		const c = CASES[`${route.method} ${route.path}`] ?? {};
+		const may = MAY[`${route.method} ${route.path}`] ?? [];
 		const card = c.card ?? ((s: ProjectStore) => s.createTask("A card"));
 		const at = (name: string, id: string): string =>
 			route.path
@@ -338,7 +355,7 @@ describe("the v1 route table", () => {
 				const t = await card(alpha);
 				const before = await alpha.getTask(t.id);
 				const res = await v1(key, route.method, at("alpha one", t.id), c.body);
-				if (LEVEL_RANK[level] < LEVEL_RANK[route.level]) {
+				if (!may.includes(level)) {
 					expect(res.status).toBe(403);
 					expect(await codeOf(res)).toBe("level_required");
 					expect(await alpha.getTask(t.id)).toEqual(before);
@@ -346,7 +363,7 @@ describe("the v1 route table", () => {
 				}
 				expect(res.status).toBe(c.status ?? 200);
 				await c.effect?.(t, await res.json());
-				if (route.level === "operate")
+				if (may.length === 1)
 					expect(await logOf(alpha, t.id)).toContain('API key "operate bot": ');
 			});
 
@@ -489,6 +506,20 @@ describe("what a key for one project sees", () => {
 		});
 	});
 
+	test("the log of a visible card is returned as it is, also a line that names a hidden card", async () => {
+		const foreign = await beta.createTask(FOREIGN_TITLE);
+		const t = await alpha.createTask("x");
+		const line = `see #${foreign.id} ${FOREIGN_TITLE}`;
+		await appendLog(alpha, t.id, line);
+		const key = await makeKey("read");
+		const res = await v1(key, "GET", `${ALPHA}/${t.id}/log`);
+		const { lines } = (await res.json()) as { lines: string[] };
+		expect(lines).toContain(line);
+		// The log of the hidden card itself stays closed.
+		const own = await v1(key, "GET", `${BETA}/${foreign.id}/log`);
+		expect(own.status).toBe(404);
+	});
+
 	test("an all-projects key sees both boards, and ?project= narrows the list", async () => {
 		const mine = await alpha.createTask("In alpha");
 		const other = await beta.createTask("In beta");
@@ -527,6 +558,37 @@ describe("what a key for one project sees", () => {
 		expect((await alpha.getTask(t.id))?.dependsOn).toEqual([]);
 	});
 
+	test("a parent in another project reads as absent, also for an all-projects key", async () => {
+		const other = await beta.createTask("parent in beta");
+		const count = (await alpha.listTasks()).length;
+		const key = await makeKey("write", ["*"]);
+		const file = (parent: string): Promise<Response> =>
+			v1(key, "POST", ALPHA, { prompt: "child", parent });
+		const res = await file(other.id);
+		expect(res.status).toBe(404);
+		expect(await res.text()).toBe(await (await file("QQ-999")).text());
+		expect((await alpha.listTasks()).length).toBe(count);
+	});
+
+	test("reorder puts the card directly above its anchor", async () => {
+		// Fixed queue times: two cards of the same millisecond have no order.
+		const queued = async (queuedAt: number): Promise<Task> =>
+			alpha.updateTask((await alpha.createTask("x")).id, { queuedAt });
+		const [a, b, c] = [await queued(10), await queued(20), await queued(30)];
+		const key = await makeKey("operate");
+		const res = await v1(key, "POST", `${ALPHA}/${c.id}/reorder`, {
+			before: b.id,
+		});
+		expect(res.status).toBe(200);
+		const queue = (await (await v1(key, "GET", "/queue")).json()) as {
+			queue: { cards: { id: string }[] };
+		};
+		const mine = [a.id, b.id, c.id];
+		expect(
+			queue.queue.cards.map((x) => x.id).filter((id) => mine.includes(id)),
+		).toEqual([a.id, c.id, b.id]);
+	});
+
 	test("an own parent and dependency link the new card", async () => {
 		const parent = await alpha.createTask("parent");
 		const dep = await alpha.createTask("dep");
@@ -558,6 +620,47 @@ describe("what a key for one project sees", () => {
 			dep.id,
 			foreign.id,
 		]);
+		// The log is open to keys that cannot see the dependency.
+		const log = await logOf(alpha, t.id);
+		expect(log).toContain('API key "operate bot": set the dependencies\n');
+		expect(log).not.toContain(dep.id);
+	});
+
+	test("a dependency that names no card now survives a new list", async () => {
+		const dep = await alpha.createTask("dep");
+		const t = await alpha.updateTask((await alpha.createTask("x")).id, {
+			dependsOn: ["GONE-7"],
+		});
+		const res = await v1(
+			await makeKey("operate"),
+			"POST",
+			`${ALPHA}/${t.id}/depends-on`,
+			{ dependsOn: [dep.id] },
+		);
+		expect(res.status).toBe(200);
+		expect((await alpha.getTask(t.id))?.dependsOn).toEqual([dep.id, "GONE-7"]);
+	});
+
+	test("a dependency that arrives after the read answers conflict and stays", async () => {
+		const foreign = await beta.createTask(FOREIGN_TITLE);
+		const t = await alpha.createTask("x");
+		const key = await makeKey("operate");
+		const real = alpha.getTask.bind(alpha);
+		// The first read of the card is the key's; the other writer lands right after it.
+		const read = spyOn(alpha, "getTask").mockImplementationOnce(async (id) => {
+			const seen = await real(id);
+			await alpha.updateTask(t.id, { dependsOn: [foreign.id] });
+			return seen;
+		});
+		try {
+			const res = await v1(key, "POST", `${ALPHA}/${t.id}/depends-on`, {
+				dependsOn: [],
+			});
+			expect(await codeOf(res)).toBe("conflict");
+		} finally {
+			read.mockRestore();
+		}
+		expect((await alpha.getTask(t.id))?.dependsOn).toEqual([foreign.id]);
 	});
 });
 
@@ -675,6 +778,9 @@ describe("a board decision is never open to a key", () => {
 			);
 			expect(res.status).toBe(409);
 			expect(await res.text()).not.toContain("left.txt");
+			expect(await logOf(alpha, t.id)).toContain(
+				'API key "operate bot": tried to cancel the card: it has unsaved files',
+			);
 		} finally {
 			kept = false;
 		}
@@ -817,6 +923,22 @@ describe("the key itself", () => {
 			expect(lines.join("\n")).toContain("disk gone");
 		} finally {
 			for (const s of [...spies, broken]) s.mockRestore();
+		}
+	});
+
+	test('no key can be made for "*" while a project has that name', async () => {
+		const entry = projects.get("betazone");
+		if (entry === undefined) throw new Error("fixture");
+		projects.set("*", entry);
+		try {
+			const res = await call("/api/settings/api-keys", {
+				body: { name: "a", level: "read", projects: ["*"] },
+				headers: { Origin: "http://127.0.0.1:0" },
+			});
+			expect(res.status).toBe(400);
+			expect(await res.text()).toContain("rename its folder");
+		} finally {
+			projects.delete("*");
 		}
 	});
 

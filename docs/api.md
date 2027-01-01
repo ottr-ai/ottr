@@ -40,7 +40,7 @@ A card in the list has these fields: `id`, `project`, `title`, `stage`, `state`,
 
 One card also has `parent` (`{ id, project }` or null), `hiddenParent`, `prompt`, `summary`, `questions` and `turns`. A question has `question`, `multi` and `options` (`label`, `description`). A turn has `kind`, `startedAt`, `endedAt`, `outcome` and `summary`.
 
-The log answer reads at most the last 256 KiB of the log.
+The log answer reads at most the last 256 KiB of the log. A log is free text of the agents. The API returns it as it is, so it can name cards that the key cannot see.
 
 The queue answer:
 
@@ -60,7 +60,7 @@ The queue answer:
 }
 ```
 
-The queue has the card that starts next at the top. `max` is null when the board has no limit. `quota` is null before the first check.
+The queue is sorted by the time of queueing. A hold or a waiting merge can change which card starts next. `max` is null when the board has no limit. `quota` is null before the first check.
 
 ## Write
 
@@ -78,7 +78,7 @@ Send the body as JSON with `Content-Type: application/json`. A field that is not
 | `operate` | `POST /api/v1/projects/:project/cards/:id/cancel` | none |
 | `operate` | `POST /api/v1/projects/:project/cards/:id/approve` | `reason` |
 
-- **File a card**: the answer is 201 with `{ "id", "project" }`. Without `backlog`, the card starts when a slot is free.
+- **File a card**: `parent` must be a card of the same project. The answer is 201 with `{ "id", "project" }`. Without `backlog`, the card starts when a slot is free.
 - **Reply**: works only when an agent asked the question. A question of the board answers `board_decision`.
 - **Steer**: works on a queued or running card. The agent gets the text with its next turn.
 - **Cancel**: answers `conflict` when the card has unsaved files. Only the user can delete them.

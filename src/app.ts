@@ -12970,6 +12970,18 @@ export async function createApp(deps: AppDeps) {
 		if ("error" in r) return r.error;
 		const { level, projects } = r.body;
 		const name = typeof r.body.name === "string" ? r.body.name.trim() : "";
+		if (
+			Array.isArray(projects) &&
+			projects.includes(ALL_PROJECTS) &&
+			deps.projects.has(ALL_PROJECTS)
+		)
+			return json(
+				{
+					error:
+						'a project has the name "*", which means all projects for a key: rename its folder first',
+				},
+				400,
+			);
 		if (!KEY_NAME_RE.test(name))
 			return json(
 				{ error: "name must be 1-80 characters on one line, without quotes" },
@@ -14509,6 +14521,8 @@ export async function createApp(deps: AppDeps) {
 		const found = await resolveTask(req.params.project, req.params.id);
 		if (found instanceof Response) return found;
 		const { e, task } = found;
+		const stale = await staleEditResponse(e, task, r.body);
+		if (stale !== null) return stale;
 		if (task.cancelledAt !== null)
 			return json({ error: "task is cancelled" }, 404);
 		if (task.stage === "done")
@@ -14520,7 +14534,13 @@ export async function createApp(deps: AppDeps) {
 				},
 				409,
 			);
-		const ids = await validateDependsOn(e, r.body.dependsOn);
+		// With a current revision the caller read the stored list, so it may keep an id of
+		// it that names no card now.
+		const ids = await validateDependsOn(
+			e,
+			r.body.dependsOn,
+			r.body.revision === undefined ? [] : task.dependsOn,
+		);
 		if (ids instanceof Response) {
 			// The edited card exists, so a bad dependency id is bad input (400), not a
 			// missing card: keep validateDependsOn's error text, downgrade its 404.
@@ -17762,6 +17782,7 @@ export async function createApp(deps: AppDeps) {
 	async function validateDependsOn(
 		e: Entry,
 		value: unknown,
+		stored: readonly string[] = [],
 	): Promise<string[] | Response> {
 		if (
 			!Array.isArray(value) ||
@@ -17774,7 +17795,7 @@ export async function createApp(deps: AppDeps) {
 		const depProjects = await depProjectsOf(deps.projects.values());
 		const ownDep = await depProjectOf(e.store);
 		for (const id of ids) {
-			if (ownDep.getTask(id) !== null) continue;
+			if (stored.includes(id) || ownDep.getTask(id) !== null) continue;
 			const bad = depResolveError(id, resolveDep(id, depProjects, ownDep));
 			if (bad !== null) return bad;
 		}

@@ -2943,7 +2943,7 @@ export function ApiKeysSection({ projects }: { projects: ProjectView[] }) {
 				<DefRow
 					settingKey="api-key-name"
 					name="Name"
-					help="Named in the prompts, replies and log lines that the key writes, and in the list above."
+					help="The name stands in the prompt of each card that the key files, in its replies and steers, and in the card log for its other actions."
 					shape="1-80 characters"
 				>
 					<label>

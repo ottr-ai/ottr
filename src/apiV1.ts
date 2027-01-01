@@ -190,14 +190,6 @@ class View {
 		return { ids: seen, hidden: ids.length - seen.length };
 	}
 
-	/** True when the id names a card that exists and that this key may not see. */
-	hides(id: string, from: string): boolean {
-		const own = this.all.find((p) => p.name === from);
-		if (own === undefined) return false;
-		const hit = resolveDep(id, this.all, own);
-		return "task" in hit && !this.allowed(hit.project);
-	}
-
 	/** A text that the board wrote (a park reason, a question). Such a text can quote the id
 	 * and title of another project's card, so one that names a hidden project goes whole. */
 	boardText(text: string): string {
@@ -415,13 +407,11 @@ function visibleIds(c: Ctx, project: string): string[] {
 	return (v as string[]).map((id) => visibleId(c, id, project).id);
 }
 
+const NO_CARD = "a card that the request names is not found";
+
 function visibleId(c: Ctx, id: unknown, project: string) {
 	const card = typeof id === "string" ? c.view.card(id, project) : null;
-	if (card === null)
-		throw new Refusal(
-			"not_found",
-			"a card that the request names is not found",
-		);
+	if (card === null) throw new Refusal("not_found", NO_CARD);
 	return card;
 }
 
@@ -440,15 +430,18 @@ const from = (c: Ctx, text: string): string =>
 async function fileCard(c: Ctx): Promise<Response> {
 	const e = c.view.entry(c.params.project ?? "");
 	const prompt = textField(c.body, "prompt");
-	const { parent, backlog } = c.body;
+	const { parent: parentId, backlog } = c.body;
 	if (backlog !== undefined && typeof backlog !== "boolean")
 		throw new Refusal("invalid_request", "backlog must be true or false");
+	const parent =
+		parentId === undefined ? undefined : visibleId(c, parentId, e.name);
+	// Only the own project: the create route then never resolves the id across projects.
+	if (parent !== undefined && parent.project !== e.name)
+		throw new Refusal("not_found", NO_CARD);
 	const res = passed(
 		await c.deps.act("file", e, undefined, {
 			prompt: `${prompt}\n\nFiled by API key "${c.grant.name}".`,
-			...(parent === undefined
-				? {}
-				: { followUpOf: visibleId(c, parent, e.name).id }),
+			...(parent === undefined ? {} : { followUpOf: parent.id }),
 			...(c.body.dependsOn === undefined
 				? {}
 				: { dependsOn: visibleIds(c, e.name) }),
@@ -487,13 +480,15 @@ function operate(
 		const [res, done] = await act(c, e, task);
 		passed(res);
 		// A cancel answers 200 with ok: false when it keeps a worktree with unsaved files.
-		const body = (await res.json()) as { ok?: unknown };
-		if (body.ok === false)
+		// It changed the card all the same, so the log names the key here too.
+		const kept = ((await res.json()) as { ok?: unknown }).ok === false;
+		const line = kept ? "tried to cancel the card: it has unsaved files" : done;
+		await appendLog(e.store, task.id, `API key "${c.grant.name}": ${line}`);
+		if (kept)
 			throw new Refusal(
 				"conflict",
 				"the card has unsaved files; the user must decide",
 			);
-		await appendLog(e.store, task.id, `API key "${c.grant.name}": ${done}`);
 		return answer({ ok: true });
 	};
 }
@@ -531,13 +526,15 @@ const reorder = operate(async (c, e, t) => {
 
 const setDependsOn = operate(async (c, e, t) => {
 	const ids = visibleIds(c, e.name);
-	// The key cannot see these, so its new list must not drop them without a word.
-	const kept = t.dependsOn.filter((id) => c.view.hides(id, e.name));
+	// The key cannot see these (hidden, or naming no card now), so its new list must not
+	// drop them. The revision refuses the edit when the card changed after this read.
+	const kept = t.dependsOn.filter((id) => c.view.card(id, e.name) === null);
 	return [
-		await c.deps.act("dependsOn", e, t.id, { dependsOn: [...ids, ...kept] }),
-		ids.length === 0
-			? "cleared the dependencies"
-			: `set the dependencies: ${ids.join(", ")}`,
+		await c.deps.act("dependsOn", e, t.id, {
+			dependsOn: [...ids, ...kept],
+			revision: t.revision,
+		}),
+		ids.length === 0 ? "cleared the dependencies" : "set the dependencies",
 	];
 });
 
