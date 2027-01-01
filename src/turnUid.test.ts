@@ -31,6 +31,7 @@ import { dirname, join } from "node:path";
 import * as fc from "fast-check";
 import { fixtureGitEnv } from "./gitRepoEnv.ts";
 import { holdLock } from "./layerLeaseLock.ts";
+import { describeFinding, inspectMainCheckout } from "./mainCheckout.ts";
 import { fdsUnder } from "./test/fdProbe.ts";
 import { uidFixtureDir } from "./test/uidFixture.ts";
 import {
@@ -3449,7 +3450,25 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			expect(readFileSync(marker, "utf8")).toBe(
 				`layout=${MAIN_PROTECTED_MARKER_VERSION}\n`,
 			);
-			for (const run of [2, 3]) {
+			// Run 2 starts and skips the walk: a second plant of the old shape
+			// stays as it is, because the versioned marker says the layout is
+			// current.
+			const late = join(f.main, "LATE.md");
+			const lateTwin = join(f.ws, "cache", "late");
+			writeFileSync(late, "late\n");
+			linkSync(late, lateTwin);
+			chmodSync(late, 0o666);
+			chownSync(late, 0, 0);
+			const lateBefore = statSync(late);
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-oldmark");
+			const lateAfter = statSync(late);
+			expect(lateAfter.ino).toBe(lateBefore.ino);
+			expect(lateAfter.nlink).toBe(2);
+			expect(lateAfter.mode & 0o7777).toBe(0o666);
+			expect(readFileSync(marker, "utf8")).toBe(
+				`layout=${MAIN_PROTECTED_MARKER_VERSION}\n`,
+			);
+			for (const run of [3, 4]) {
 				prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-oldmark");
 				const st = statSync(agents);
 				expect(st.nlink, `worktree run ${run}`).toBe(1);
@@ -3516,7 +3535,7 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			mkdirSync(dirname(twin), { recursive: true });
 			// The file fits the budget at the size check (one 256 KiB chunk),
 			// and the turn's twin name grows it while the copy streams: the
-			// streamed count going above the remaining budget must unlink the
+			// next chunk no longer fits what remains, which must unlink the
 			// temp, quarantine the entry, and keep the written bytes within
 			// the budget. The seam grows the source after the first chunk, so
 			// the growth lands inside the copy every run.
@@ -3533,6 +3552,9 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			};
 			const fd = openSync(agents, "r");
 			const growFd = openSync(agents, "a");
+			// The temp copy is the walk's real write: its largest size before
+			// the abort deletes it is the count of the bytes the copy wrote.
+			let tempBytes = 0;
 			const warnings: string[] = [];
 			const originalWarn = console.warn;
 			console.warn = (line: unknown) => {
@@ -3548,17 +3570,25 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 					f.ids,
 					budget,
 					"AGENTS.md",
-					() => writeSync(growFd, Buffer.alloc(256 * 1024, 1)),
+					() => {
+						writeSync(growFd, Buffer.alloc(256 * 1024, 1));
+						for (const name of readdirSync(f.main))
+							if (name.startsWith(".ott-repl-"))
+								tempBytes = Math.max(
+									tempBytes,
+									statSync(join(f.main, name)).size,
+								);
+					},
 				);
 			} finally {
 				console.warn = originalWarn;
 				closeSync(fd);
 				closeSync(growFd);
 			}
-			// The bound held: the copy charged the budget and never went past
-			// it.
-			expect(budget.remaining).toBeGreaterThanOrEqual(0);
-			expect(budget.remaining).toBeLessThan(256 * 1024);
+			// The bound held on the real bytes: the temp never grew past the
+			// budget, so the copy never wrote the chunk that exceeded it.
+			expect(tempBytes).toBeGreaterThan(0);
+			expect(tempBytes).toBeLessThanOrEqual(256 * 1024);
 			// The entry moved whole into the quarantine: the turn's twin keeps
 			// the inode, and no temp copy is left behind in the main tree.
 			expect(existsSync(agents)).toBe(false);
@@ -3575,6 +3605,122 @@ describe("main checkout guard layout (OTTR-1365)", () => {
 			).toHaveLength(0);
 			expect(warnings.join("\n")).toContain("quarantined 1 main file(s)");
 			expect(warnings.join("\n")).toContain("AGENTS.md");
+		},
+	);
+
+	rootTest(
+		"two linked files of 2 MiB copy within a 5 MiB budget",
+		() => {
+			const f = layoutFixture("hardlink-budget5");
+			// The budget is shared across the walk's copies: the second file is
+			// compared with what is still left when its copy begins, not with
+			// what the earlier copy spent twice.
+			mkdirSync(join(f.ws, "cache"), { recursive: true });
+			const names = ["a.md", "b.md"];
+			const before = new Map<string, number>();
+			for (const [i, base] of names.entries()) {
+				const name = join(f.main, base);
+				writeFileSync(name, Buffer.alloc(2 * 1024 * 1024, i + 1));
+				chownSync(name, f.ids.uid, f.ids.gid);
+				linkSync(name, join(f.ws, "cache", base));
+				before.set(base, statSync(name).ino);
+			}
+
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-budget5", {
+				linkCopyBudget: 5 * 1024 * 1024,
+			});
+			// Both names copied: fresh root-owned single-linked copies, content
+			// intact, and no quarantine folder.
+			for (const base of names) {
+				const st = statSync(join(f.main, base));
+				expect(st.uid, `${base} uid`).toBe(0);
+				expect(st.nlink, `${base} nlink`).toBe(1);
+				expect(st.ino, `${base} ino`).not.toBe(before.get(base));
+				expect(st.size, `${base} size`).toBe(2 * 1024 * 1024);
+			}
+			expect(readFileSync(join(f.main, "a.md"))[0]).toBe(1);
+			expect(readFileSync(join(f.main, "b.md"))[0]).toBe(2);
+			expect(
+				readdirSync(join(f.main, ".git")).filter((e) =>
+					e.startsWith("ottr-quar-"),
+				),
+			).toHaveLength(0);
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+		},
+		30_000,
+	);
+
+	rootTest(
+		"a real budget quarantine shows as the notice's finding",
+		async () => {
+			const f = layoutFixture("hardlink-quar-notice");
+			const agents = join(f.main, "AGENTS.md");
+			writeFileSync(agents, "rules\n");
+			// The first run protects the checkout, the interview opens the
+			// file, and the turn links it into its git parts and grows it
+			// sparse past this walk's small budget.
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-quar-notice", {
+				linkCopyBudget: 4 * 1024 * 1024,
+			});
+			prepareRunWorkspace(f.main, f.ids, f.ws, "hardlink-quar-notice", {
+				mainFiles: ["AGENTS.md"],
+			});
+			linkSync(agents, join(f.main, ".git", "objects", "keep"));
+			truncateSync(agents, 8 * 1024 * 1024);
+
+			// The walk quarantines the plant, and the quarantine scan of the
+			// same folder names it, the way the board notice does.
+			prepareRunWorkspace(f.wt, f.ids, f.ws, "hardlink-quar-notice", {
+				linkCopyBudget: 4 * 1024 * 1024,
+			});
+			expect(existsSync(agents)).toBe(false);
+			const found = await inspectMainCheckout(f.main, "main");
+			const quar = found.find((x) => x.kind === "quarantine");
+			expect(quar?.kind).toBe("quarantine");
+			expect(quar?.kind === "quarantine" && quar.total).toBe(1);
+			expect(quar?.kind === "quarantine" && quar.files).toHaveLength(1);
+			expect(
+				quar?.kind === "quarantine" &&
+					(quar.files[0] ?? "").startsWith("ottr-quar-"),
+			).toBe(true);
+			expect(
+				quar?.kind === "quarantine" &&
+					(quar.files[0] ?? "").endsWith("/AGENTS.md"),
+			).toBe(true);
+			const line =
+				quar?.kind === "quarantine" ? describeFinding("proj", quar) : "";
+			expect(line).toContain("has 1 quarantined file in .git:");
+			expect(line).toContain("AGENTS.md");
+			expect(layoutOwnerDrift(f.main, f.ids)).toEqual([]);
+		},
+		30_000,
+	);
+
+	rootTest(
+		"a turn-owned folder inside the quarantine is one leaf",
+		async () => {
+			const f = layoutFixture("hardlink-quar-leaf");
+			// What the staging quarantine looks like: a root-owned quarantine
+			// folder holds a moved tree whose folders still belong to the turn
+			// uid. The scan names the moved folder itself and never reads
+			// below it, so a swapped or hostile folder cannot steer the
+			// privileged read.
+			const gitDir = join(f.main, ".git");
+			const quar = join(gitDir, "ottr-quar-a");
+			mkdirSync(join(quar, "refs", "ottr", "fetch"), { recursive: true });
+			writeFileSync(join(quar, "keep.bin"), "x\n");
+			writeFileSync(join(quar, "refs", "ottr", "fetch", "main"), "x\n");
+			// The moved tree's folder keeps the turn uid; its parent folder is
+			// root's, so only the turn-owned folder stops the scan.
+			chownSync(join(quar, "refs", "ottr"), f.ids.uid, f.ids.gid);
+
+			const found = await inspectMainCheckout(f.main, "main");
+			const finding = found.find((x) => x.kind === "quarantine");
+			expect(finding?.kind).toBe("quarantine");
+			expect(finding?.kind === "quarantine" && finding.files).toEqual([
+				"ottr-quar-a/keep.bin",
+				"ottr-quar-a/refs/ottr",
+			]);
 		},
 	);
 

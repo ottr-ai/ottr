@@ -63,7 +63,7 @@ export type MainFinding =
 			ahead: number;
 			behind: number;
 	  }
-	| { kind: "quarantine"; files: string[]; more: number }
+	| { kind: "quarantine"; total: number; files: string[] }
 	| { kind: "dirty"; files: string[] }
 	| { kind: "owner"; path: string; uid: number; want: number }
 	| { kind: "error"; error: string };
@@ -198,36 +198,42 @@ async function operationFindings(
 
 /** The quarantine folders the layout walk and the stale-lock removal leave in the
  * closed `.git` (OTTR-1661): a linked main file above the copy budget was moved
- * into one and only logged. The turn uid cannot create entries in the closed
- * `.git`, so a quarantine dir's children are root server writes and are listed
- * as-is; a top-level entry is lstat'ed, never followed. */
+ * into one and only logged. The scan enters a folder only when lstat says it is a
+ * directory that belongs to root — root created every folder on the way, so
+ * nobody can swap one under this read; a folder of the turn uid (a moved
+ * staging tree) is one leaf with its own name and nothing below it is read.
+ * Every entry is lstat'ed, never followed. A `.git` that is a file (a gitdir
+ * pointer) or missing only means there is no quarantine here. */
 function quarantineFindings(mainPath: string): MainFinding[] {
 	let entries: string[];
 	try {
 		entries = readdirSync(path.join(mainPath, ".git"));
 	} catch (e) {
-		if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+		const code = (e as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return [];
 		throw e;
 	}
 	const paths: string[] = [];
 	const leaves = (dir: string, rel: string): void => {
 		for (const entry of readdirSync(dir)) {
 			const child = path.join(dir, entry);
-			// lstat, never stat: a symlink child is a leaf, never followed.
-			if (lstatOrNull(child)?.isDirectory()) leaves(child, `${rel}/${entry}`);
+			const st = lstatOrNull(child);
+			if (st !== null && st.isDirectory() && st.uid === 0)
+				leaves(child, `${rel}/${entry}`);
 			else paths.push(`${rel}/${entry}`);
 		}
 	};
 	for (const name of entries) {
 		if (!name.startsWith(MAIN_QUARANTINE_PREFIX)) continue;
 		const dir = path.join(mainPath, ".git", name);
-		if (!lstatOrNull(dir)?.isDirectory()) continue;
+		const st = lstatOrNull(dir);
+		if (st === null || !st.isDirectory() || st.uid !== 0) continue;
 		leaves(dir, name);
 	}
 	paths.sort();
 	if (paths.length === 0) return [];
 	const files = paths.slice(0, QUARANTINE_CAP);
-	return [{ kind: "quarantine", files, more: paths.length - files.length }];
+	return [{ kind: "quarantine", files, total: paths.length }];
 }
 
 async function refFindings(
@@ -380,12 +386,12 @@ export function describeFinding(project: string, f: MainFinding): string {
 			line = `${head} has uncommitted files: ${f.files.join("; ")}`;
 			break;
 		case "quarantine":
-			// A capped list leads with the count, so the total survives the
-			// line cap the 20 names alone would exceed.
-			line =
-				f.more > 0
-					? `${head} has ${f.files.length + f.more} quarantined files in .git, first: ${f.files.join("; ")}`
-					: `${head} has quarantined files in .git: ${f.files.join("; ")}`;
+			// The count and the .git location lead, so the line cap the long
+			// name list would exceed cannot hide them; the names follow up to
+			// the cap.
+			line = `${head} has ${f.total} quarantined file${
+				f.total === 1 ? "" : "s"
+			} in .git: ${f.files.join("; ")}`;
 			break;
 		case "owner":
 			line = `${head} file ${f.path} is owned by uid ${f.uid}, want ${f.want}`;

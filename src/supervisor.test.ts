@@ -11098,13 +11098,13 @@ describe("main checkout pass", () => {
 			{
 				kind: "quarantine",
 				files: ["ottr-quar-x/AGENTS.md", "ottr-quar-x/sub/deep.bin"],
-				more: 0,
+				total: 2,
 			},
 		];
 		await sv.tick();
 		expect(sv.notices()).toHaveLength(1);
 		expect(sv.notices()[0]).toStartWith(
-			"proj: main checkout has quarantined files in .git:",
+			"proj: main checkout has 2 quarantined files in .git:",
 		);
 		expect(sv.notices()[0]).toContain("ottr-quar-x/AGENTS.md");
 		expect(main.aborts).toEqual([]);

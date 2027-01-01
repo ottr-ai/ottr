@@ -580,6 +580,7 @@ const fsConstantsEx = fsConstants as typeof fsConstants & { O_PATH?: number };
 const oPath =
 	typeof fsConstantsEx.O_PATH === "number" ? fsConstantsEx.O_PATH : 0o10000000;
 const oNoFollow = fsConstants.O_NOFOLLOW;
+const oNonblock = fsConstants.O_NONBLOCK;
 
 /** Pin a path with O_PATH|O_NOFOLLOW (the walk's root open). Exposed for the
  * rename-race test seam; the returned fd must be closed by the caller. */
@@ -1214,9 +1215,13 @@ export function mainProtectedMarkerVersion(text: string): number {
 function markerLayoutVersion(gitFd: number): number {
 	let fd: number;
 	try {
+		// O_RDONLY so the content is readable (an O_PATH fd refuses reads),
+		// O_NONBLOCK so a FIFO at the name cannot hold the run start, and
+		// O_NOFOLLOW against a planted link. The .git dir is closed for the
+		// turn, so the name is root's to begin with.
 		fd = openSync(
 			`/proc/self/fd/${gitFd}/${MAIN_PROTECTED_MARKER}`,
-			oPath | oNoFollow,
+			fsConstants.O_RDONLY | oNoFollow | oNonblock,
 		);
 	} catch (err) {
 		const code = (err as NodeJS.ErrnoException).code;
@@ -1589,12 +1594,16 @@ function isGitLock(rel: string): boolean {
 export const MAIN_LINK_COPY_BUDGET = 1024 * 1024 * 1024;
 
 /** One walk's or repair's shared copy budget and its quarantine folder. The
- * walk streams the copy while the sizes it copies stay within the budget;
- * the first file above it renames into the quarantine folder in the closed
- * `.git`, so the run neither fails nor fills the disk and the turn uid keeps
- * no writable main file. Files with another owner are not counted: a turn
- * cannot create them, and a turn-part copy (a null budget) is a repo object
- * the quarantine must not swallow. */
+ * walk streams the copy while the bytes it streams stay within the budget:
+ * the size check refuses the files that are already above the remaining
+ * budget, and the copy loop compares every chunk with only what is still
+ * left and quarantines an entry whose source grows past it while the copy
+ * runs (OTTR-1661). Each refusal renames the entry into the quarantine
+ * folder in the closed `.git`, so the run neither fails nor fills the disk
+ * and the turn uid keeps no writable main file. Files the turn cannot grow
+ * (turnCanGrowLink) are not counted: a turn cannot change their bytes, and
+ * a turn-part copy (a null budget) is a repo object the quarantine must not
+ * swallow. */
 export type LinkCopyBudget = {
 	remaining: number;
 	/** The pinned `.git` dir's magic link (walk) or the `.git` path (repair). */
@@ -1636,6 +1645,14 @@ function isQuarantinedLink(rel: string, st: Stats): boolean {
 		st.isFile() &&
 		st.nlink > 1
 	);
+}
+/** Whether the holder of the linked inode's other name can grow the source
+ * while a copy of it runs: the turn uid owns it, or group or others may
+ * write it (a root-owned 0666 link, for example). Such a file counts
+ * against the copy budget; a file root owns without a writable bit for the
+ * turn does not, because the turn cannot change its bytes. */
+function turnCanGrowLink(st: Stats, ids: TurnIdentity): boolean {
+	return st.uid === ids.uid || (st.mode & 0o022) !== 0;
 }
 
 /** Replace a multi-linked regular file with a fresh single-linked copy in the
@@ -1687,18 +1704,17 @@ export function replaceLinkedEntry(
 		if (temp === null || wfd < 0)
 			throw new Error(`turn-uid: no free temp name for ${entry}; refusing`);
 		const chunk = Buffer.allocUnsafe(256 * 1024);
-		let written = 0;
 		for (;;) {
 			const read = readSync(src, chunk, 0, chunk.length, null);
 			if (read === 0) break;
-			if (budget !== null && st.uid === ids.uid) {
-				// The turn uid still holds the inode's other name and can grow
-				// the source while the copy runs, so the budget counts the
-				// bytes the copy streams, not the size the walk stat'ed. The
-				// count going above the remaining budget unlinks the temp and
-				// moves the entry whole into the quarantine, like a file that
-				// was already above the budget at the size check.
-				if (written + read > budget.remaining) {
+			if (budget !== null && turnCanGrowLink(st, ids)) {
+				// The holder of the inode's other name can grow the source
+				// while the copy runs, so the budget counts the bytes the
+				// copy streams, not the size the walk stat'ed. A chunk the
+				// remaining budget cannot take unlinks the temp and moves the
+				// entry whole into the quarantine, like a file that was
+				// already above the budget at the size check.
+				if (read > budget.remaining) {
 					closeSync(wfd);
 					wfd = -1;
 					unlinkSync(temp);
@@ -1710,7 +1726,6 @@ export function replaceLinkedEntry(
 			}
 			let off = 0;
 			while (off < read) off += writeSync(wfd, chunk, off, read - off);
-			written += read;
 			grow();
 		}
 		fchmodSync(wfd, mode);
@@ -1823,16 +1838,16 @@ function layoutEntry(
 					st.gid !== ids.gid ||
 					(st.mode & 0o7777) !== (st.mode & 0o1755)
 				) {
-					// The turn uid is the only creator of a huge sparse plant, so
-					// only its files count against the budget. A file whose size
-					// is already above the remaining budget renames into the
-					// quarantine folder instead of copying, and one that grows
-					// past the remaining budget during the copy does the same
-					// inside replaceLinkedEntry: the run starts, and the name
-					// leaves the main tree, so the turn keeps no writable main
-					// file. The root-owned files copy as before, outside the
-					// budget.
-					if (st.uid === ids.uid && st.size > budget.remaining) {
+					// Only a file the turn can grow counts against the budget: one
+					// it owns, or one that is group or other writable. A file
+					// whose size is already above the remaining budget renames
+					// into the quarantine folder instead of copying, and one
+					// that grows past the remaining budget during the copy does
+					// the same inside replaceLinkedEntry: the run starts, and
+					// the name leaves the main tree, so the turn keeps no
+					// writable main file. A root file without a writable bit for
+					// the turn copies as before, outside the budget.
+					if (turnCanGrowLink(st, ids) && st.size > budget.remaining) {
 						quarantineLinkCopy(budget, viaDir, entry, rel);
 						return null;
 					}
@@ -2041,12 +2056,16 @@ function setOwnerAt(
 		const st = fstatSync(fd);
 		if (st.isSymbolicLink()) lchownSync(child, want, ids.gid);
 		else if (st.isFile() && st.nlink > 1) {
-			// The same budget rule as the run walk: only a file the turn uid
-			// owns can be a huge plant, a file whose size is already above the
+			// The same budget rule as the run walk: only a file the turn can
+			// grow can be a huge plant, a file whose size is already above the
 			// remaining budget renames into the quarantine folder instead of
 			// copying, and one that grows past the budget during the copy does
 			// the same inside replaceLinkedEntry.
-			if (st.uid === ids.uid && want === 0 && st.size > budget.remaining) {
+			if (
+				turnCanGrowLink(st, ids) &&
+				want === 0 &&
+				st.size > budget.remaining
+			) {
 				quarantineLinkCopy(budget, `/proc/self/fd/${parentFd}`, name, rel);
 				return true;
 			}

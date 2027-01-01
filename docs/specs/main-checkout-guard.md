@@ -212,7 +212,8 @@ keeps its owner while the turn's other name exists: a chown would flip that name
 a copy would spend the budget again, so the walk and the drift check skip the quarantined
 `ottr-quar-*` entries. The owner repair applies the same rule with its own counter of
 this shape, which also keeps its replacements from oscillating between two names. The
-supervisor names the quarantined files of a project in a board notice (section 2).
+supervisor shows the quarantined files of a project in a board notice that leads with
+the count and names the first files (section 2).
 
 A run with `mainFiles` removes the marker, so the next worktree run walks the working tree
 back to uid 0. No run gives the turn uid other main files or `refs/heads/<target>`.
@@ -242,7 +243,9 @@ runs it only for its project. `inspectMainCheckout` in src/mainCheckout.ts reads
    owns, or a file in a turn-owned part (card gitdirs, objects, card refs) that another
    uid owns.
 5. **Quarantined files**: the `ottr-quar-*` folders in the closed `.git` (a budget
-   refusal moved hard-linked files there), each moved file named in the notice. This
+   refusal moved hard-linked files there). The notice leads with the count and the
+   `.git` location, then names the first files up to the line length; a folder the
+   turn uid owns inside the quarantine is named as one entry, never read below. This
    read runs first, so a broken git does not hide it; it repairs nothing.
 
 Repairs (safe cases):

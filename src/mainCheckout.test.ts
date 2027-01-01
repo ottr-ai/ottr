@@ -450,32 +450,44 @@ describe("inspectMainCheckout and abortOperation", () => {
 		);
 	});
 
-	test("quarantine dirs are named with their leaf files", async () => {
-		const dir = repo();
-		const gitDir = join(dir, ".git");
-		mkdirSync(join(gitDir, "ottr-quar-a", "sub"), { recursive: true });
-		mkdirSync(join(gitDir, "ottr-quar-b"));
-		writeFileSync(join(gitDir, "ottr-quar-a", "AGENTS.md"), "x\n");
-		writeFileSync(join(gitDir, "ottr-quar-a", "sub", "deep.bin"), "x\n");
-		writeFileSync(join(gitDir, "ottr-quar-b", "x.lock"), "x\n");
-		// An entry that is not a dir and an unrelated name: neither is read.
-		writeFileSync(join(gitDir, "ottr-quar-c"), "x\n");
-		writeFileSync(join(gitDir, "other.txt"), "x\n");
-		expect(await inspectMainCheckout(dir, "main")).toEqual([
-			{
-				kind: "quarantine",
-				files: [
-					"ottr-quar-a/AGENTS.md",
-					"ottr-quar-a/sub/deep.bin",
-					"ottr-quar-b/x.lock",
-				],
-				more: 0,
-			},
-		]);
-	});
+	// The scan enters a quarantine folder only when it belongs to root, so
+	// the fixture folders are root-owned only under a root run.
+	const isRoot = process.geteuid?.() === 0;
+	(isRoot ? test : test.skip)(
+		"quarantine dirs are named with their leaf files",
+		async () => {
+			const dir = repo();
+			const gitDir = join(dir, ".git");
+			mkdirSync(join(gitDir, "ottr-quar-a", "sub"), { recursive: true });
+			mkdirSync(join(gitDir, "ottr-quar-b"));
+			writeFileSync(join(gitDir, "ottr-quar-a", "AGENTS.md"), "x\n");
+			writeFileSync(join(gitDir, "ottr-quar-a", "sub", "deep.bin"), "x\n");
+			writeFileSync(join(gitDir, "ottr-quar-b", "x.lock"), "x\n");
+			// An entry that is not a dir and an unrelated name: neither is read.
+			writeFileSync(join(gitDir, "ottr-quar-c"), "x\n");
+			writeFileSync(join(gitDir, "other.txt"), "x\n");
+			expect(await inspectMainCheckout(dir, "main")).toEqual([
+				{
+					kind: "quarantine",
+					files: [
+						"ottr-quar-a/AGENTS.md",
+						"ottr-quar-a/sub/deep.bin",
+						"ottr-quar-b/x.lock",
+					],
+					total: 3,
+				},
+			]);
+		},
+	);
 
 	test("a missing .git dir gives no quarantine finding", async () => {
 		const found = await inspectMainCheckout(tmp(), "main");
+		expect(found.some((f) => f.kind === "quarantine")).toBe(false);
+	});
+	test("a .git file (a gitdir pointer) gives no quarantine finding", async () => {
+		const dir = tmp();
+		writeFileSync(join(dir, ".git"), "gitdir: /elsewhere\n");
+		const found = await inspectMainCheckout(dir, "main");
 		expect(found.some((f) => f.kind === "quarantine")).toBe(false);
 	});
 
@@ -485,18 +497,18 @@ describe("inspectMainCheckout and abortOperation", () => {
 		expect(await inspectMainCheckout(dir, "main")).toEqual([]);
 	});
 
-	test("quarantine files are capped at 20", async () => {
+	(isRoot ? test : test.skip)("quarantine files are capped at 20", async () => {
 		const dir = repo();
 		mkdirSync(join(dir, ".git", "ottr-quar-a"), { recursive: true });
 		for (let i = 0; i < 21; i++)
 			writeFileSync(join(dir, ".git", "ottr-quar-a", `f${i}.txt`), "x\n");
 		const [f] = await inspectMainCheckout(dir, "main");
 		expect(f?.kind === "quarantine" && f.files.length).toBe(20);
-		expect(f?.kind === "quarantine" && f.more).toBe(1);
+		expect(f?.kind === "quarantine" && f.total).toBe(21);
 		const line = f?.kind === "quarantine" ? describeFinding("proj", f) : "";
 		// The count leads, so the line cap the 20 names alone would exceed
 		// cannot cut it off.
-		expect(line).toContain("has 21 quarantined files in .git, first:");
+		expect(line).toContain("has 21 quarantined files in .git:");
 		expect(line.length).toBeLessThanOrEqual(300);
 	});
 
@@ -504,10 +516,10 @@ describe("inspectMainCheckout and abortOperation", () => {
 		const line = describeFinding("proj", {
 			kind: "quarantine",
 			files: ["ottr-quar-x/AGENTS.md"],
-			more: 0,
+			total: 1,
 		});
 		expect(line).toStartWith(
-			"proj: main checkout has quarantined files in .git:",
+			"proj: main checkout has 1 quarantined file in .git:",
 		);
 		expect(line).toContain("ottr-quar-x/AGENTS.md");
 	});
