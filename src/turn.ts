@@ -423,6 +423,9 @@ export {
  * busy settle's own schedule() call would otherwise re-dispatch in a tight loop. */
 export const VM_BUSY_RETRY_MS = 10_000;
 
+/** OTTR-1715: how long a card whose folder another agent still uses waits before it asks again. */
+export const STRAY_RETRY_MS = 60_000;
+
 /**
  * OTTR-532: true when the turn runs in a microVM. Only a project with microVM mode on, and
  * only a turn that would reach a worker by today's rules (no merge, retro or board check)
@@ -3213,6 +3216,8 @@ export function createTurnLoop(
 	 * size the pool gate replaces this back-off; it stays for a runner without the
 	 * /healthz pool headers. */
 	const vmBusyAt = new Map<string, number>();
+	/** OTTR-1715: when a card's start last found another agent at work in its folder. */
+	const strayAt = new Map<string, number>();
 
 	/** The worker token for a runner url: vm-runner's own target when the url is the microVM
 	 * runner's, else the worker pool's (compose shares one OTTR_WORKER_TOKEN, but a board with
@@ -6026,6 +6031,7 @@ export function createTurnLoop(
 				);
 				return;
 			}
+			if (await strayAgentWorks(store, id, task, key, log)) return;
 			// OTTR-1463: a requeued work-check dispatch runs the check only: no agent
 			// run, no turn row, no steer. A queued user text overrides it — the normal
 			// turn below consumes the text, and the stale counter does not ride into
@@ -6879,6 +6885,7 @@ export function createTurnLoop(
 		key: string,
 	): boolean {
 		if (dataHoldLine(kind, preBoardCheck, checkRetry) !== null) return true;
+		if (Date.now() - (strayAt.get(key) ?? 0) < STRAY_RETRY_MS) return true;
 		if (vm) return vmStartGateHolds(key);
 		return poolStartGateHolds(kind, preRetro, preBoardCheck);
 	}
@@ -9139,6 +9146,29 @@ export function createTurnLoop(
 		if (worker === null || worker.urls.some(workerUrlUsable)) return false;
 		await log(
 			`- ${unavailableWorkerCauses(worker).join("; ")}: the card waits in the queue`,
+		);
+		await backToQueue(store, id, task);
+		return true;
+	}
+
+	/** OTTR-1715: one agent for each card folder. An interrupted update can leave an agent at
+	 * work while its card is queued again. That agent goes on, and the card waits in the queue
+	 * for its end (docs/specs/rolling-restart.md). True when the card went back. */
+	async function strayAgentWorks(
+		store: ProjectStore,
+		id: string,
+		task: Task,
+		key: string,
+		log: (line: string) => void | Promise<void>,
+	): Promise<boolean> {
+		const stray = await matchDetached(task.worktree);
+		if (stray?.run.running !== true) {
+			strayAt.delete(key);
+			return false;
+		}
+		strayAt.set(key, Date.now());
+		await log(
+			`- run ${stray.run.id} on ${new URL(stray.url).host} still works in this folder: the card waits in the queue for its end`,
 		);
 		await backToQueue(store, id, task);
 		return true;

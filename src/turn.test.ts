@@ -178,6 +178,7 @@ import {
 	parseTopicReport,
 	RULES_SIZE_WARNING,
 	replyPatch,
+	STRAY_RETRY_MS,
 	steerClosed,
 	tmpEnrichNeedsReason,
 	turnModel,
@@ -38825,7 +38826,9 @@ describe("detached re-bind after the restart", () => {
 		},
 	);
 
-	test("a real worker run that goes on through a restart settles its card by its report", async () => {
+	/** A real worker. `start()` starts a run in `cwd` that goes on although its board is gone,
+	 * `end()` lets it report and exit, and `close()` removes everything. */
+	async function orphanWorker() {
 		const cwd = mkdtempSync(join(tmpdir(), "ottr-taken-over-"));
 		const omp = join(cwd, "omp.js");
 		const go = join(cwd, "go");
@@ -38851,35 +38854,53 @@ setTimeout(() => process.exit(9), 60000).unref();`,
 		});
 		const url = `http://127.0.0.1:${worker.port}`;
 		const target = { urls: [url], token: "tok" };
+		return {
+			cwd,
+			target,
+			url,
+			start: async () => {
+				const lines: string[] = [];
+				const old = runWorker(
+					{ id: "run-1", argv: [omp, go], cwd, stdin: "", env: {} },
+					target,
+					{
+						...createRunSink({ logPath: join(cwd, "old.log"), dataRoot: cwd }),
+						line: (l) => void lines.push(l),
+					},
+				);
+				await eventually(() => lines.length > 0);
+				await fetch(`${url}/detach`, {
+					method: "POST",
+					headers: { "x-otwr-token": "tok" },
+				});
+				old.kill(); // like the end of the old board: only its connection drops
+				await old.done;
+			},
+			end: () => writeFileSync(go, ""),
+			close: async () => {
+				await killDetached(url, "tok", "run-1").catch(() => {});
+				await worker.stop(true);
+				rmSync(cwd, { recursive: true, force: true, maxRetries: 5 });
+			},
+		};
+	}
+
+	test("a real worker run that goes on through a restart settles its card by its report", async () => {
+		const orphan = await orphanWorker();
 		try {
 			const { store, record, loop } = await setup({
 				maxTotalRuns: () => 0,
-				workerTarget: target,
+				workerTarget: orphan.target,
 				detachedRuns,
 			});
 			const task = await seededWorkerRow(store);
-			await store.updateTask(task.id, { worktree: cwd });
-			const lines: string[] = [];
-			const old = runWorker(
-				{ id: "run-1", argv: [omp, go], cwd, stdin: "", env: {} },
-				target,
-				{
-					...createRunSink({ logPath: join(cwd, "old.log"), dataRoot: cwd }),
-					line: (l) => void lines.push(l),
-				},
-			);
-			await eventually(() => lines.length > 0);
-			await fetch(`${url}/detach`, {
-				method: "POST",
-				headers: { "x-otwr-token": "tok" },
-			});
-			old.kill(); // like the end of the old board: only its connection drops
-			await old.done;
+			await store.updateTask(task.id, { worktree: orphan.cwd });
+			await orphan.start();
 
 			await loop.recoverRestarted();
 			await loop.schedule();
 			expect((await store.getTask(task.id))!.state).toBe("running");
-			writeFileSync(go, "");
+			orphan.end();
 			await eventually(async () => {
 				await loop.schedule();
 				return (await store.getTask(task.id))!.stage === "merging";
@@ -38890,11 +38911,165 @@ setTimeout(() => process.exit(9), 60000).unref();`,
 			]);
 			expect(record.runs).toHaveLength(0);
 		} finally {
-			await killDetached(url, "tok", "run-1").catch(() => {});
-			await worker.stop(true);
-			rmSync(cwd, { recursive: true, force: true, maxRetries: 5 });
+			await orphan.close();
 		}
 	}, 30_000);
+
+	describe("one agent for each card folder (OTTR-1715)", () => {
+		const live: DetachedRun = {
+			id: "run-1",
+			cwd: WT,
+			pid: null,
+			running: true,
+			startedAt: 1,
+		};
+
+		/** A card that was queued again, with a message that waits for its next turn. */
+		async function queuedAgain(store: ProjectStore, worktree = WT) {
+			saveSession(store, "sess-9");
+			const task = await store.createTask("work please");
+			await store.updateTask(task.id, {
+				stage: "in_progress",
+				sessionId: "sess-9",
+				worktree,
+				branch: "ott/x",
+				pendingPrompt: "also fix the docs",
+				pendingBy: "user",
+			});
+			return task;
+		}
+
+		/** The next start after the wait of a held card. */
+		async function startAfterWait(
+			loop: TurnLoop,
+			store: ProjectStore,
+			id: string,
+		) {
+			setSystemTime(new Date(Date.now() + STRAY_RETRY_MS + 1));
+			try {
+				await loop.runTurn(store.name, id);
+			} finally {
+				setSystemTime();
+			}
+		}
+
+		test.each([
+			"http://worker-a:8787",
+			"http://worker-b:8787",
+			"http://vm:8787",
+		])(
+			"a run that still works on %s keeps its card in the queue",
+			async (at) => {
+				let running = true;
+				const asked: string[] = [];
+				const killed: { id: string; token: string | undefined }[] = [];
+				const { store, record, loop } = await rebindSetup(() => [], killed, {
+					maxTotalRuns: () => 10,
+					workerTarget: {
+						urls: ["http://worker-a:8787", "http://worker-b:8787"],
+						token: "tok",
+					},
+					vmTarget: { urls: ["http://vm:8787"], token: "vm" },
+					detachedRuns: async (url: string) => {
+						asked.push(url);
+						return url === at
+							? [{ ...live, running }]
+							: [{ ...live, id: "run-2", cwd: "/srv/wt-other" }];
+					},
+				});
+				const task = await queuedAgain(store);
+
+				await loop.runTurn(store.name, task.id);
+				expect(record.runs).toHaveLength(0);
+				expect(killed).toEqual([]);
+				expect(await store.listTurns(task.id)).toHaveLength(0);
+				expect(await store.getTask(task.id)).toMatchObject({
+					stage: "in_progress",
+					state: "queued",
+					pendingPrompt: "also fix the docs",
+					pendingBy: "user",
+				});
+				expect(await logText(store, task.id)).toContain(
+					`- run run-1 on ${new URL(at).host} still works in this folder: the card waits in the queue for its end`,
+				);
+
+				running = false;
+				const before = asked.length;
+				await loop.runTurn(store.name, task.id);
+				expect(asked).toHaveLength(before);
+				expect(record.runs).toHaveLength(0);
+
+				await startAfterWait(loop, store, task.id);
+				expect(record.runs).toHaveLength(1);
+				expect(record.runs[0]!.resumeId).toBe("sess-9");
+				expect(record.runs[0]!.prompt).toContain("also fix the docs");
+			},
+		);
+
+		test("a requeued check waits for the agent too", async () => {
+			const { store, record, loop } = await rebindSetup(() => [live], [], {
+				maxTotalRuns: () => 10,
+				workCheck: () => true,
+			});
+			const task = await queuedAgain(store);
+			await store.updateTask(task.id, {
+				checkRetries: 1,
+				pendingPrompt: null,
+				pendingBy: null,
+			});
+
+			await loop.runTurn(store.name, task.id);
+			expect(record.runs).toHaveLength(0);
+			expect(await store.getTask(task.id)).toMatchObject({
+				state: "queued",
+				checkRetries: 1,
+			});
+		});
+
+		test("an ended run and a runner that does not answer hold nothing", async () => {
+			const { store, record, loop } = await rebindSetup(() => [], [], {
+				maxTotalRuns: () => 10,
+				workerTarget: {
+					urls: ["http://worker-a:8787", "http://worker-b:8787"],
+					token: "tok",
+				},
+				detachedRuns: async (url: string) => {
+					if (url.includes("worker-b")) throw new Error("no answer");
+					return [{ ...live, running: false }];
+				},
+			});
+			const task = await queuedAgain(store);
+
+			await loop.runTurn(store.name, task.id);
+			expect(record.runs).toHaveLength(1);
+			expect(await logText(store, task.id)).not.toContain("still works");
+		});
+
+		test("a real worker run holds the start until it ends", async () => {
+			const orphan = await orphanWorker();
+			try {
+				const { store, record, loop } = await setup({
+					workerTarget: orphan.target,
+					detachedRuns,
+				});
+				const task = await queuedAgain(store, orphan.cwd);
+				await orphan.start();
+
+				await loop.runTurn(store.name, task.id);
+				expect(record.runs).toHaveLength(0);
+				expect((await store.getTask(task.id))!.state).toBe("queued");
+
+				orphan.end();
+				await eventually(async () =>
+					(await detachedRuns(orphan.url, "tok")).every((r) => !r.running),
+				);
+				await startAfterWait(loop, store, task.id);
+				expect(record.runs).toHaveLength(1);
+			} finally {
+				await orphan.close();
+			}
+		}, 30_000);
+	});
 
 	test("recoverRestarted re-binds a running detached run and leaves the card running", async () => {
 		const running = true;

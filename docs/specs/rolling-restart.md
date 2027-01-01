@@ -312,6 +312,26 @@ Limit: the card log holds no lines from the restart to the end of the run — th
 one re-bind line names the host, the turn goes on there, and the session file
 has its next steps.
 
+### One agent for each card folder (src/turn.ts, OTTR-1715)
+
+An interrupted update can leave an agent at work while its card is queued again:
+a stream that drops between the detach and the end of the old server, or an
+update that stops after the detach. So each start of a work turn, a merge turn or
+a requeued check first asks every configured runner for a detached run that still
+works in the card's folder. When there is one, nothing starts and nothing is
+stopped. The card log names the run, the card goes back into the queue with its
+text, and it asks again after 60 seconds. After the end of that run, the next turn
+resumes the saved session.
+
+Limits:
+
+- A runner that does not answer never holds a start.
+- Only detached runs are listed. An attached run belongs to a live server, which
+  owns its card.
+- A run that was told to stop no longer counts, although its process can need some
+  seconds to end, as after every stop.
+- A run that never ends holds its card until the operator restarts that worker.
+
 ### Mixed versions
 
 Workers roll first, the server last. The only mixed pairs are:

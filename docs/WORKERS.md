@@ -353,7 +353,8 @@ omp. Two parts do the work:
      re-binds them to their open turns (a running run wins over an ended one of
      the same worktree), so no turn is lost and nothing is
      requeued for the restart. Such a turn keeps its board tools, and its report
-     settles its card (docs/specs/rolling-restart.md). The recreate or restart clears every in-memory
+     settles its card (docs/specs/rolling-restart.md). A card that was queued again
+     although its agent still works waits for the end of that run. The recreate or restart clears every in-memory
      hold, so no undrain is needed. When the server's image is unchanged and no
      seed waits, no server step runs.
    - When the server step defers (a local turn that runs at the idle check, a
