@@ -1676,20 +1676,8 @@ export default function (host: Pi) {
 					"Worktree-relative paths of the screenshots that prove a visible UI change (save them under shots/); the board shows them on the card",
 				),
 			videos: z
-				.array(
-					z.object({
-						path: z.string().describe("Worktree-relative file path"),
-						description: z
-							.string()
-							.describe(
-								"Plain-text alternative that describes what changes during playback",
-							),
-					}),
-				)
-				.optional()
-				.describe(
-					"Optional short, silent MP4 or WebM clips (5–15 seconds). Save up to two files under shots/. Each file has a 6 MiB limit. Clips do not replace required screenshots.",
-				),
+				.array(z.object({ path: z.string(), description: z.string() }))
+				.optional(),
 			dependsOn: z
 				.array(z.string())
 				.optional()

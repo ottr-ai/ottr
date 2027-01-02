@@ -268,6 +268,19 @@ describe("report_outcome tool", () => {
 		expect(Object.keys(schema.element)).toEqual(["path", "description"]);
 	});
 
+	test.each([
+		["videos", null],
+		["videos[].description", "description"],
+		["videos[].path", "path"],
+	] as const)("declares %s without tool help", (_field, key) => {
+		const schema = fakePi().report_outcome?.parameters?.videos as {
+			element: Record<"description" | "path", object>;
+		};
+		const field = key === null ? schema : schema.element[key];
+		expect(field).toBeDefined();
+		expect(field).not.toHaveProperty("description");
+	});
+
 	test("records an outcome with screenshots and videos", async () => {
 		const tools = await freshTools();
 		currentSessionName = "Show the camera turn";
