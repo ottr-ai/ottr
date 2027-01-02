@@ -209,6 +209,7 @@ import type { RootGateResult, runRootTestGate } from "./rootTestGate.ts";
 import { ROOT_GATE_PROJECT } from "./rootTestGate.ts";
 import type { startRun, WorkerTarget } from "./runner.ts";
 import {
+	CHECK_RATE_LIMIT,
 	classify,
 	deathLine,
 	findHttp400Rejection,
@@ -2924,7 +2925,7 @@ export function createTurnLoop(
 			.replace("T", " ");
 		return {
 			holdUntil: untilMs,
-			needsReason: `The check hit the provider's rate limit. The board runs it again after the wait ends at ${until} UTC. Send a message to run it now, or cancel the card.`,
+			needsReason: `${CHECK_RATE_LIMIT} The board runs it again after the wait ends at ${until} UTC. Send a message to run it now, or cancel the card.`,
 			pendingPrompt: `The board's check run stopped at the provider's rate limit, and the wait has passed. Report the same outcome again so the board runs the check again. A review records each finding again with propose_task first.`,
 			provider: null,
 			window: null,

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
 	fetchQuota,
 	forModel,
+	limitRenewed,
 	parseResetCredits,
 	parseUsage,
 	providerBlocked,
@@ -316,6 +317,63 @@ test("usageReset waits for the latest reset of the model's full windows", () => 
 	).toBeNull();
 	expect(usageReset(rows, "openai-codex/gpt-5", 1_000)).toBeNull();
 	expect(usageReset(rows, "gpt-5", 100)).toBeNull();
+});
+
+const week = (usedPct: number): QuotaLimit => ({
+	provider: "anthropic",
+	label: "Claude 7 Day",
+	window: "7d",
+	plan: null,
+	usedPct,
+	resetsAt: null,
+});
+const hours = (usedPct: number): QuotaLimit => ({
+	...week(usedPct),
+	label: "Claude 5 Hour",
+	window: "5h",
+});
+const other = (usedPct: number): QuotaLimit => ({
+	...week(usedPct),
+	provider: "zai",
+});
+
+test.each<[string, QuotaLimit[], QuotaLimit[], boolean]>([
+	["the week falls from 99 to 2", [week(99)], [week(2)], true],
+	[
+		"the other window is in use",
+		[week(90), hours(60)],
+		[week(49), hours(89)],
+		true,
+	],
+	["a rolling window falls slowly", [week(92)], [week(50)], false],
+	["the week was not used up", [week(89)], [week(0)], false],
+	[
+		"the other window is used up",
+		[week(99), hours(95)],
+		[week(2), hours(90)],
+		false,
+	],
+	[
+		"only the 5 hours ended",
+		[week(99), hours(99)],
+		[week(99), hours(0)],
+		false,
+	],
+	[
+		"the used-up window has no row now",
+		[week(99), hours(5)],
+		[hours(5)],
+		false,
+	],
+	["the report has no rows", [week(99)], [], false],
+	[
+		"another provider renewed its limit",
+		[week(99), other(99)],
+		[week(99), other(2)],
+		false,
+	],
+])("limitRenewed: %s", (_name, before, after, renewed) => {
+	expect(limitRenewed(before, after, "anthropic")).toBe(renewed);
 });
 
 test("providerBlocked names the binding exhausted window; free or past-reset is null", () => {

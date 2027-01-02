@@ -42,7 +42,12 @@ import { PassThrough } from "node:stream";
 import { deflateSync } from "node:zlib";
 import createTracker from "../extension/tracker.ts";
 import { keyMark } from "./apiKeys.ts";
-import { applyInboxSweepRows, createApp, releaseUsageHolds } from "./app.ts";
+import {
+	applyInboxSweepRows,
+	createApp,
+	endRenewedWaits,
+	releaseUsageHolds,
+} from "./app.ts";
 import {
 	CODE_SCAN_ALERTS_FILE,
 	CODE_SCAN_FALLBACK_MARKER,
@@ -194,6 +199,7 @@ import { prepareRunWorkspace, projectTurnUid } from "./turnUid.ts";
 import type {
 	Outcome,
 	ProposalSummary,
+	QuotaLimit,
 	RecordedFinding,
 	RunReport,
 	RunResult,
@@ -3866,6 +3872,16 @@ async function eventually(
 		await Bun.sleep(2);
 	}
 }
+
+/** The weekly window of a usage report. */
+const weekUsed = (provider: string, usedPct: number): QuotaLimit => ({
+	provider,
+	label: "7 Day",
+	window: "7d",
+	plan: null,
+	usedPct,
+	resetsAt: null,
+});
 
 /** Settled read of one card: done/idle, or needs_you with its reason. */
 async function settled(
@@ -23588,6 +23604,15 @@ describe("review findings check", () => {
 		expect(
 			(await store.listTasks()).filter((t) => t.followUpOf === review.id),
 		).toEqual([]);
+		expect(
+			await endRenewedWaits(
+				[weekUsed("anthropic", 99)],
+				[weekUsed("anthropic", 2)],
+				[{ store }],
+				Date.now(),
+			),
+		).toBe(1);
+		expect((await store.getTask(review.id))!.holdUntil).toBeNull();
 	});
 
 	test("a cancel that keeps the worktree during the quota await is not resumed by the hold", async () => {
@@ -28461,6 +28486,35 @@ describe("work card check", () => {
 		expect(await ids(heldUntil + 1)).toContain(task.id);
 	});
 
+	test("a renewed limit runs the held check again at once", async () => {
+		const { store, record, loop } = await workCheckCase({ sha: "sha1" }, [
+			rateLimited("82357000"),
+			pass(),
+		]);
+		const task = await store.createTask("work please");
+		await loop.runTurn(store.name, task.id);
+		expect((await store.getTask(task.id))!.holdUntil).toBeGreaterThan(
+			Date.now() + 82_000_000,
+		);
+		await loop.schedule();
+		expect(record.runs).toHaveLength(2);
+
+		expect(
+			await endRenewedWaits(
+				[weekUsed("anthropic", 99)],
+				[weekUsed("anthropic", 2)],
+				[{ store }],
+				Date.now(),
+			),
+		).toBe(1);
+		await loop.schedule();
+		await eventually(
+			async () => (await store.getTask(task.id))!.stage === "merging",
+		);
+		// The work run, the held check, the check again: no second work run.
+		expect(record.runs).toHaveLength(3);
+	});
+
 	test("a 429 with no retry-after requeues on the probe backoff", async () => {
 		const noWait = runResult({
 			exitCode: 1,
@@ -31647,6 +31701,39 @@ describe("turn rate-limit resume park (OTTR-1452)", () => {
 			after.needsReason,
 		);
 		await store.close();
+	});
+
+	test("a renewed limit ends the wait of a parked turn, also for a merge", async () => {
+		for (const stage of ["in_progress", "merging"] as const) {
+			const { store, loop, task } = await rateLimitCase({
+				model: "anthropic/claude-sonnet-4",
+			});
+			await store.updateTask(task.id, { stage });
+			await loop.runTurn(store.name, task.id);
+			const parked = (await store.getTask(task.id))!;
+			expect(parked.resumeAfter).toBeGreaterThan(Date.now());
+			const at = Date.now();
+			const end = async (provider: string, used: number) =>
+				await endRenewedWaits(
+					[weekUsed(provider, 99)],
+					[weekUsed(provider, used)],
+					[{ store }],
+					at,
+				);
+			expect(await end("zai", 2)).toBe(0);
+			expect(await end("anthropic", 99)).toBe(0);
+			expect((await store.getTask(task.id))!.resumeAfter).toBe(
+				parked.resumeAfter,
+			);
+			expect(await end("anthropic", 2)).toBe(1);
+			// resumeWaitPass queues a parked card whose time is over.
+			expect(await store.getTask(task.id)).toMatchObject({
+				stage,
+				state: "needs_you",
+				resumeAfter: at,
+			});
+			await store.close();
+		}
 	});
 
 	test("a merge turn parks at merging on the same tracked wait", async () => {

@@ -370,6 +370,7 @@ import { requirementsListPath } from "./python.ts";
 import {
 	fetchQuota,
 	forProvider,
+	limitRenewed,
 	providerBlocked,
 	providerOf,
 } from "./quota.ts";
@@ -403,6 +404,7 @@ import {
 	upgradeRefusal,
 } from "./requestGuards.ts";
 import { givenResumeField } from "./resumeWait.ts";
+import { CHECK_RATE_LIMIT, RATE_LIMIT_PARK } from "./runner.ts";
 import type { RunTokens } from "./runTokens.ts";
 import {
 	type ProcSpawn,
@@ -577,6 +579,7 @@ import {
 	type ProjectView,
 	type ProvisioningResponse,
 	type PrReviewRow,
+	type QuotaLimit,
 	type QuotaState,
 	REVIEW_BODY_MAX,
 	REVIEW_FOOTER,
@@ -825,6 +828,54 @@ export async function releaseUsageHolds(
 			`[quota] released ${count} cards held for ${provider}: a chain model has quota`,
 		);
 	return released;
+}
+
+/** A 429 names a delay until the end of the used-up window: 23 hours for a week. When the
+ * provider renews that limit early, the cards that wait for it go on: a parked turn resumes
+ * at the next supervisor tick, and a held check runs again (docs/specs/rate-limit-resume.md
+ * "A renewed limit"). `before` holds the last known rows. Returns the card count. */
+export async function endRenewedWaits(
+	before: QuotaLimit[],
+	after: QuotaLimit[],
+	projects: Iterable<{ store: ProjectStore }>,
+	now: number,
+): Promise<number> {
+	if (!before.some((l) => limitRenewed(before, after, l.provider))) return 0;
+	let count = 0;
+	for (const { store } of projects)
+		await store.transaction(async () => {
+			for (const t of await store.listTasks()) {
+				if (t.cancelledAt !== null) continue;
+				if (t.state === "queued") {
+					// The hold of a check names no provider. Each renewal lets it try again.
+					if (
+						(t.holdUntil ?? 0) <= now ||
+						!t.needsReason?.startsWith(CHECK_RATE_LIMIT)
+					)
+						continue;
+					await store.updateTask(t.id, { holdUntil: null, holdSetAt: null });
+				} else {
+					if (t.state !== "needs_you" || (t.resumeAfter ?? 0) <= now) continue;
+					// The board wrote the error of a turn without an outcome. An agent can
+					// write the reason of the card.
+					const last = (await store.listTurns(t.id)).at(-1);
+					if (
+						last === undefined ||
+						last.outcome !== null ||
+						!last.error?.startsWith(RATE_LIMIT_PARK)
+					)
+						continue;
+					const served = /\(last served: ([^)]+)\)/.exec(last.error)?.[1];
+					if (served !== undefined && !limitRenewed(before, after, served))
+						continue;
+					await store.updateTask(t.id, { resumeAfter: now });
+				}
+				count++;
+			}
+		});
+	if (count > 0)
+		console.log(`[quota] ${count} cards go on: their limit was renewed`);
+	return count;
 }
 
 interface AppDeps {
@@ -9488,6 +9539,9 @@ export async function createApp(deps: AppDeps) {
 		publish(message);
 	}
 	let quota: QuotaState | null = null;
+	// The last rows of each provider: a failed report between two good ones must not hide
+	// that a limit was renewed.
+	let knownLimits: QuotaLimit[] = [];
 	/** OTTR-1364: the reset first seen per provider window, for the 80% bell notice. */
 	const quotaSeen = new Map<string, number>();
 	let refreshingQuota = false;
@@ -10077,7 +10131,20 @@ export async function createApp(deps: AppDeps) {
 						// Early release needs a previous blocked sighting after the hold began.
 						const prev = quota;
 						quota = q;
+						const before = knownLimits;
+						knownLimits = [
+							...q.limits,
+							...before.filter(
+								(l) => forProvider(q.limits, l.provider).length === 0,
+							),
+						];
 						try {
+							const renewed = await endRenewedWaits(
+								before,
+								q.limits,
+								deps.projects.values(),
+								Date.now(),
+							);
 							if (
 								(await releaseUsageHolds(
 									q,
@@ -10086,7 +10153,8 @@ export async function createApp(deps: AppDeps) {
 									prev,
 									// OTTR-1364: a hold with a chain key also clears when a fallback has quota.
 									{ roles: modelRoles(), fallbacks: modelFallbacks() },
-								)) > 0
+								)) > 0 ||
+								renewed > 0
 							) {
 								await deps.schedule();
 							}

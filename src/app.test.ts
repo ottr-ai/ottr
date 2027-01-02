@@ -151,7 +151,13 @@ import {
 } from "./prs.ts";
 import { forModel, tightestFor, usageReset } from "./quota.ts";
 import { MAX_DELTA_ROUNDS } from "./release.ts";
-import { createRunSink, type RunLauncher, startRun } from "./runner.ts";
+import {
+	CHECK_RATE_LIMIT,
+	createRunSink,
+	RATE_LIMIT_PARK,
+	type RunLauncher,
+	startRun,
+} from "./runner.ts";
 import { RunTokens } from "./runTokens.ts";
 import type { ProcSpawn } from "./sandboxRun.ts";
 import {
@@ -188,7 +194,7 @@ import {
 	STALE_FIX_PENDING_STEER,
 	STALE_OPTIONS,
 } from "./staleTurn.ts";
-import { ProjectStore } from "./store.ts";
+import { ProjectStore, type TaskPatch } from "./store.ts";
 import { prFeedbackReason } from "./supervisor.ts";
 import { sweepSeenOps } from "./sweepSeen.ts";
 import {
@@ -38863,6 +38869,106 @@ describe("releaseUsageHolds (OTTR-688)", () => {
 		expect(await releaseUsageHolds(next, [a], NOW, full, chains)).toBe(1);
 		expect(await runnable()).toContain(t.id);
 		await closeTestStore(a.store);
+	});
+});
+
+describe("a renewed limit (docs/specs/rate-limit-resume.md)", () => {
+	const usage = (used: number | null) =>
+		JSON.stringify({
+			reports:
+				used === null
+					? []
+					: [
+							{
+								provider: "anthropic",
+								limits: [
+									{
+										label: "Claude 7 Day",
+										window: { id: "7d", label: "7 Day" },
+										amount: { usedFraction: used / 100 },
+									},
+								],
+							},
+						],
+		});
+
+	test("the quota refresh lets the waiting cards go on, also after a report without rows", async () => {
+		const store = await ProjectStore.open(join(root, "quota-renewed"));
+		const start = Date.now();
+		const far = start + 23 * 3_600_000;
+		const parked = async (
+			outcome: "needs_you" | null,
+			reason: string,
+			patch: TaskPatch = {},
+		) => {
+			const t = await store.createTask("stopped card");
+			const turn = await store.startTurn(t.id, "work", "p", null);
+			await store.finishTurn(turn.id, {
+				endedAt: start,
+				outcome,
+				error: reason,
+			});
+			await store.updateTask(t.id, {
+				stage: "in_progress",
+				state: "needs_you",
+				needsReason: reason,
+				resumeAfter: far,
+				...patch,
+			});
+			return t.id;
+		};
+		const held = async (needsReason: string) => {
+			const t = await store.createTask("held card");
+			await store.updateTask(t.id, { needsReason, holdUntil: far });
+			return t.id;
+		};
+		const served = (p: string) =>
+			`${RATE_LIMIT_PARK} (last served: ${p}): wait`;
+		const stopped = await parked(null, served("anthropic"));
+		const unnamed = await parked(null, `${RATE_LIMIT_PARK}: wait`);
+		const check = await held(`${CHECK_RATE_LIMIT} The board re-runs it.`);
+		const stay = [
+			await parked(null, served("zai")),
+			// The agent's own wait: its report quotes the text of the board.
+			await parked("needs_you", served("anthropic")),
+			await parked(null, "The worker ran out of memory"),
+			await parked(null, served("anthropic"), { cancelledAt: start }),
+			await held("Waits for the release line"),
+		];
+		let schedules = 0;
+		const m = await mount({
+			projects: new Map([
+				["renewed", { ...projects.get("p1")!, name: "renewed", store }],
+			]),
+			schedule: () => {
+				schedules++;
+			},
+		});
+		const waits = async (id: string) => {
+			const t = (await store.getTask(id))!;
+			return t.resumeAfter ?? t.holdUntil;
+		};
+		const savedUsage = process.env.OTTR_DEMO_USAGE;
+		try {
+			for (const [i, used] of [99, null, 2].entries()) {
+				for (const id of [stopped, unnamed, check])
+					expect(await waits(id)).toBe(far);
+				expect(schedules).toBe(0);
+				setSystemTime(new Date(start + i * 301_000));
+				process.env.OTTR_DEMO_USAGE = usage(used);
+				await m.app.sampleStats();
+			}
+		} finally {
+			setSystemTime();
+			if (savedUsage === undefined) delete process.env.OTTR_DEMO_USAGE;
+			else process.env.OTTR_DEMO_USAGE = savedUsage;
+		}
+		for (const id of [stopped, unnamed])
+			expect(await waits(id)).toBeLessThan(start + 700_000);
+		expect(await waits(check)).toBeNull();
+		expect(schedules).toBeGreaterThan(0);
+		for (const id of stay) expect(await waits(id)).toBe(far);
+		await closeTestStore(store);
 	});
 });
 

@@ -12,7 +12,11 @@ import {
 	workCheckSendBack,
 } from "./prompts.ts";
 import { providerOf } from "./quota.ts";
-import { environmentalCheckFailure, rateLimitWaitMs } from "./runner.ts";
+import {
+	CHECK_RATE_LIMIT,
+	environmentalCheckFailure,
+	rateLimitWaitMs,
+} from "./runner.ts";
 import {
 	checkModelWarning,
 	checkRoleFor,
@@ -1216,7 +1220,7 @@ function checkRetryNeedsReason(
 		.slice(0, 16)
 		.replace("T", " ");
 	const rerun = `The board re-runs the check itself (retry ${retries} of ${CHECK_RETRY_BOUND}) at ${at} UTC. Send a message to run it now, or cancel the card.`;
-	if (backoff.rate) return `The check hit the provider's rate limit. ${rerun}`;
+	if (backoff.rate) return `${CHECK_RATE_LIMIT} ${rerun}`;
 	if (backoff.provider !== null)
 		return `The check hit the ${backoff.provider} usage limit. ${rerun}`;
 	return `The check run failed on its model: ${checkFailed} ${rerun}`;

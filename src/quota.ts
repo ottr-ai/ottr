@@ -204,6 +204,31 @@ export function providerBlocked(
 	return best?.limit ?? null;
 }
 
+/** True when `provider` renewed its limit between two reports: a window that was nearly used
+ * up fell below half, and no window is nearly used up now. A rolling window falls slowly,
+ * so it never counts. */
+export function limitRenewed(
+	before: QuotaLimit[],
+	after: QuotaLimit[],
+	provider: string,
+): boolean {
+	const now = forProvider(after, provider);
+	return (
+		now.every((l) => l.usedPct < 90) &&
+		forProvider(before, provider).some(
+			(b) =>
+				b.usedPct >= 90 &&
+				now.some(
+					(l) =>
+						l.provider === b.provider &&
+						l.label === b.label &&
+						l.window === b.window &&
+						l.usedPct < 50,
+				),
+		)
+	);
+}
+
 /** Runs `omp usage --json` with `env` (the board's own omp env, login.ts boardOmpEnv: this
  * module stays free of server imports, the UI bundles it); a failure is a value (error set,
  * no limits), never a throw. */

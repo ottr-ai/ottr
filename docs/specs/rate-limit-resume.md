@@ -111,6 +111,7 @@ stayed parked for 8 h 49 min until a person replied.
 | Steer in the run, or a guard that replaces the park | The wait is spent. |
 | Release-line hold of a Dependabot card | The hold replaces the park, as for rule 1. |
 | `releaseUsageHolds`, quota pick, `earliestReset` | No effect. They do not read `resumeAfter`. |
+| `endRenewedWaits` | The resume time of a named delay (rule 1) becomes now. The retry of a 429 without a delay keeps its time. |
 | Usage-limit wording | `usageLimitRule` runs first. |
 | Earlier usage-limit stop | The resume picks the model as a reply does. The park carries no recorded reset. |
 | Server restart | `resumeAfter` is stored, so the card resumes. |
@@ -123,11 +124,35 @@ stayed parked for 8 h 49 min until a person replied.
 - The counter also counts a retry that a review check prevented. The next wait is then 15 minutes, not 5.
 - When the capture of the turn data fails after the timed park is stored, the counter misses that retry. A fourth 429 can then queue the card once more.
 
+## A renewed limit (2027-01-02)
+
+A 429 at the end of a used-up week names a delay until the end of that week. On
+2027-01-02 it was 23 hours. The user renewed the limit after 90 minutes and had to
+continue more than 20 cards by hand. Two held checks did not go on at all.
+
+1. `limitRenewed` (src/quota.ts) compares two usage reports. A provider renewed its
+   limit when a window with a use of 90 % or more falls below 50 %, and no window of
+   the provider has 90 % or more now. A rolling window falls slowly, so it does not
+   count.
+2. The quota refresh runs every 5 minutes. It keeps the last rows of each provider, so
+   a failed report does not hide a renewal.
+3. `endRenewedWaits` (src/app.ts) then ends two kinds of waits:
+   - A card that rule 1 parked, when its last turn names this provider or none:
+     `resumeAfter` becomes now, and `resumeWaitPass` queues the card.
+   - A check that waits out a 429 (`CHECK_RATE_LIMIT`): `holdUntil` becomes null. This
+     hold names no provider, so each renewal lets it try again.
+4. The board reads the error of the last turn without an outcome, and not the reason of
+   the card, because an agent can write that reason.
+
+Limit: after a server start, the board knows no earlier report. When the limit is
+renewed in that time, each card goes on at its stored time.
+
 ## Unchanged
 
 - Quota holds: usage-limit wording wins in `deathRule` before this rule;
   `stampUsageHold`, `usageHold`, and the check-turn rate-limit holds
-  (`RATE_LIMIT_HOLD_MIN_MS`/`MAX_MS`) keep their paths.
+  (`RATE_LIMIT_HOLD_MIN_MS`/`MAX_MS`) keep their paths. Only a renewed limit ends
+  such a check hold early.
 - Check retries: the rule reads primary runs only (it sits inside
   `deathRule`).
 - The resume-wait columns, the supervisor pass, the drawer hint, and the

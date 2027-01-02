@@ -508,6 +508,9 @@ export const TOKEN_REVOKED = "The provider revoked the run's access token";
 /** Opens the timed rate-limit park reason (OTTR-1452, docs/specs/rate-limit-resume.md);
  * classify matches it in the previous turn's error to keep one timed resume per streak. */
 export const RATE_LIMIT_PARK = "The run stopped at the provider's rate limit";
+/** Opens the reason of a held check whose provider named a long retry delay; a renewed
+ * limit ends such a hold (endRenewedWaits). */
+export const CHECK_RATE_LIMIT = "The check hit the provider's rate limit.";
 
 /** Opens the automatic retry park of a run that a provider rate limit with no named wait
  * ended (OTTR-1801, docs/specs/rate-limit-resume.md "A 429 that names no wait");
