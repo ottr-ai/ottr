@@ -978,6 +978,8 @@ export interface PickOptions {
 	/** OTTR-708: looks a dependsOn id up across every project's store (findDep); null
 	 * counts the dependency as satisfied, like one missing from the own list. */
 	crossDeps?: DepIndex;
+	/** OTTR-1715: the card waits for another agent that still works in its folder. */
+	waits?: (id: string) => boolean;
 }
 
 /** OTTR-1677 rule B (docs/specs/scheduler-release-first.md): a live release's card and its
@@ -991,7 +993,8 @@ function releaseFirst(live: ListedTask[], ready: ListedTask[]): ListedTask[] {
 	];
 }
 
-/** The queue rules every picker shares: a drain's `only`, and the card's own holdUntil. */
+/** The queue rules every picker shares: a drain's `only`, the card's own holdUntil, and
+ * `waits`. */
 function mayStart(
 	t: Pick<Task, "id" | "holdUntil">,
 	o: PickOptions,
@@ -999,7 +1002,8 @@ function mayStart(
 ): boolean {
 	return (
 		(o.only === undefined || t.id === o.only) &&
-		(t.holdUntil === null || t.holdUntil <= now)
+		(t.holdUntil === null || t.holdUntil <= now) &&
+		o.waits?.(t.id) !== true
 	);
 }
 

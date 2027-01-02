@@ -3218,6 +3218,10 @@ export function createTurnLoop(
 	const vmBusyAt = new Map<string, number>();
 	/** OTTR-1715: when a card's start last found another agent at work in its folder. */
 	const strayAt = new Map<string, number>();
+	/** OTTR-1715: the card still waits for that agent. Every picker skips it, so the next
+	 * card takes its place, and its start gate holds it. */
+	const waitsForStray = (key: string): boolean =>
+		Date.now() - (strayAt.get(key) ?? 0) < STRAY_RETRY_MS;
 
 	/** The worker token for a runner url: vm-runner's own target when the url is the microVM
 	 * runner's, else the worker pool's (compose shares one OTTR_WORKER_TOKEN, but a board with
@@ -4469,6 +4473,7 @@ export function createTurnLoop(
 			mainUnpushed: e.mainUnpushed === true,
 			prMode: settings.prMode === true,
 			crossDeps: (did) => findDep(did, depProjects, ownDeps),
+			waits: (id) => waitsForStray(`${e.store.name}/${id}`),
 		});
 		// Read after the task snapshot, and only when a card can start: an extra await
 		// before listTasks would move which writes this pass sees.
@@ -6809,6 +6814,7 @@ export function createTurnLoop(
 							mainUnpushed: e.mainUnpushed === true,
 							prMode: settings.prMode === true,
 							crossDeps: (did: string) => findDep(did, depProjects, ownDeps),
+							waits: (other: string) => waitsForStray(`${name}/${other}`),
 						};
 						const candidate =
 							current.kind === "trending"
@@ -6885,7 +6891,7 @@ export function createTurnLoop(
 		key: string,
 	): boolean {
 		if (dataHoldLine(kind, preBoardCheck, checkRetry) !== null) return true;
-		if (Date.now() - (strayAt.get(key) ?? 0) < STRAY_RETRY_MS) return true;
+		if (waitsForStray(key)) return true;
 		if (vm) return vmStartGateHolds(key);
 		return poolStartGateHolds(kind, preRetro, preBoardCheck);
 	}
@@ -8610,6 +8616,7 @@ export function createTurnLoop(
 					crossDeps: (did) => findDep(did, depProjects, ownDeps),
 					mergeBatch: settings.mergeBatch,
 					listed,
+					waits: (id) => waitsForStray(`${e.name}/${id}`),
 				});
 				for (const t of able) carriedBy.set(`${e.name}/${t.id}`, live.id);
 				return able;

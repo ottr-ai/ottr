@@ -12979,6 +12979,33 @@ describe("turn ci watch pinning", () => {
 			};
 		}
 
+		test("a merge card that waits for an agent in its folder lets the newer merge start", async () => {
+			const f = await batchFixture();
+			const loop = f.open({
+				holdFollowUps: false,
+				workerTarget: { urls: ["http://worker-a:8787"], token: "tok" },
+				detachedRuns: async () => [
+					{ id: "run-1", cwd: f.a.wt, pid: null, running: true, startedAt: 1 },
+				],
+			});
+
+			await eventually(async () => {
+				await loop.schedule();
+				return (
+					(await f.task(f.b)).stage === "done" &&
+					(await f.task(f.c)).stage === "done"
+				);
+			});
+			// B started and carried C, but not A: an agent still works on A.
+			expect(f.record.runs.map((r) => r.cwd)).toEqual([f.b.wt]);
+			expect((await f.task(f.b)).mergeBatch).toEqual([f.listed[1]!]);
+			expect(f.landed()).toBe("B work B\nC work C");
+			expect(await f.task(f.a)).toMatchObject({
+				stage: "merging",
+				state: "queued",
+			});
+		});
+
 		test("three waiting cards land with one agent run and one push", async () => {
 			const f = await batchFixture();
 			const { store } = f.s;
@@ -39005,6 +39032,26 @@ setTimeout(() => process.exit(9), 60000).unref();`,
 				expect(record.runs[0]!.prompt).toContain("also fix the docs");
 			},
 		);
+
+		test("with one work place, a card that waits lets the next card start", async () => {
+			const { store, record, loop } = await rebindSetup(() => [live], [], {
+				maxTotalRuns: () => 10,
+			});
+			await store.setSettings({ maxParallel: 1 });
+			const older = await queuedAgain(store);
+			const newer = await queuedAgain(store, "/srv/wt-b");
+			await store.updateTask(newer.id, { queuedAt: Date.now() + 3_600_000 });
+
+			await eventually(async () => {
+				await loop.schedule();
+				return record.runs.length > 0;
+			});
+			expect(record.runs.map((r) => r.cwd)).toEqual(["/srv/wt-b"]);
+			expect(await store.getTask(older.id)).toMatchObject({
+				state: "queued",
+				pendingPrompt: "also fix the docs",
+			});
+		});
 
 		test("a requeued check waits for the agent too", async () => {
 			const { store, record, loop } = await rebindSetup(() => [live], [], {

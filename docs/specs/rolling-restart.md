@@ -320,11 +320,13 @@ update that stops after the detach. So each start of a work turn, a merge turn o
 a requeued check first asks every configured runner for a detached run that still
 works in the card's folder. When there is one, nothing starts and nothing is
 stopped. The card log names the run, the card goes back into the queue with its
-text, and it asks again after 60 seconds. After the end of that run, the next turn
-resumes the saved session.
+text, and it asks again after 60 seconds. Until then the pickers skip the card,
+so the next card takes its place. After the end of that run, the next turn
+resumes the saved session, or starts a fresh one when the worker had not saved it.
 
 Limits:
 
+- A retry of a check does not ask again. A check only reads the folder.
 - A runner that does not answer never holds a start.
 - Only detached runs are listed. An attached run belongs to a live server, which
   owns its card.
