@@ -165,6 +165,7 @@ const envKeys = [
 	"OTTR_REVIEW",
 	"OTTR_SWEEP",
 	"OTTR_TRENDING",
+	"OTTR_SUPERVISOR",
 	"OTTR_MODELS",
 	"OTTR_VM_RUNNER_URL",
 	"OTTR_CARD_ENV_NOTE",
@@ -1363,6 +1364,87 @@ describe("trending scout tools", () => {
 		} finally {
 			listener.stop(true);
 		}
+	});
+});
+
+describe("supervisor tools", () => {
+	const supervisorEnv = {
+		OTTR_BOARD_URL: "http://127.0.0.1:4747",
+		OTTR_BOARD_TOKEN: "boot-token",
+		OTTR_RUN_TOKEN: "run-token",
+		OTTR_PROJECT: "ottr",
+		OTTR_TASK_ID: "sup1",
+		OTTR_SUPERVISOR: "1",
+	};
+
+	test("absent without OTTR_SUPERVISOR so other runs never see them", () => {
+		const tools = fakePi();
+		expect(tools.card_read).toBeUndefined();
+		expect(tools.write_decision).toBeUndefined();
+	});
+
+	test("with OTTR_SUPERVISOR they and report_outcome are the only tools", () => {
+		setEnv(supervisorEnv);
+		const tools = fakePi();
+		expect(Object.keys(tools).sort()).toEqual([
+			"card_read",
+			"report_outcome",
+			"write_decision",
+		]);
+		for (const name of ["card_read", "write_decision"]) {
+			expect(tools[name]?.approval).toBe("read");
+			expect(tools[name]?.loadMode).toBe("essential");
+		}
+	});
+
+	test("each call posts its fields with both tokens and shows the board's text", async () => {
+		setEnv(supervisorEnv);
+		const tools = fakePi();
+		const decision = { card: "OTTR-7", action: "wait", reason: "OTTR-6 first" };
+		for (const [name, params] of [
+			["card_read", { card: "OTTR-7", file: "src/app.ts" }],
+			["write_decision", decision],
+		] as const) {
+			let seen: { url: string; init: RequestInit } | null = null;
+			globalThis.fetch = (async (url: string | URL, init: RequestInit) => {
+				seen = { url: String(url), init };
+				return new Response(JSON.stringify({ text: `${name} answer` }));
+			}) as unknown as typeof fetch;
+			const out = await tools[name]!.execute("t1", params);
+			expect(text(out)).toBe(`${name} answer`);
+			expect(seen!.url).toBe(
+				"http://127.0.0.1:4747/api/projects/ottr/supervisor",
+			);
+			expect(seen!.init.method).toBe("POST");
+			expect(seen!.init.headers).toEqual({
+				"content-type": "application/json",
+				origin: "http://127.0.0.1:4747",
+				"x-board-token": "boot-token",
+				"x-run-token": "run-token",
+			});
+			expect(JSON.parse(String(seen!.init.body))).toEqual({
+				tool: name,
+				...params,
+			});
+		}
+	});
+
+	test("the board's refusal and an unreachable board come back as Error text, never a throw", async () => {
+		setEnv(supervisorEnv);
+		const tools = fakePi();
+		globalThis.fetch = (async () =>
+			new Response(JSON.stringify({ error: "supervisor is off" }), {
+				status: 409,
+			})) as unknown as typeof fetch;
+		expect(
+			text(await tools.write_decision!.execute("t1", { card: "OTTR-7" })),
+		).toBe("Error: write_decision failed (HTTP 409 - supervisor is off).");
+		globalThis.fetch = (async () => {
+			throw new Error("connection refused");
+		}) as unknown as typeof fetch;
+		expect(text(await tools.card_read!.execute("t1", { card: "OTTR-7" }))).toBe(
+			"Error: the board at http://127.0.0.1:4747 is unreachable (connection refused).",
+		);
 	});
 });
 

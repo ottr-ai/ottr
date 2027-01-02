@@ -319,7 +319,11 @@ import {
 	projectHealth,
 } from "./projectHealth.ts";
 import { mergeProjectOrder, rankInOrder } from "./projectOrder.ts";
-import { createProjectSupervisor } from "./projectSupervisor.ts";
+import {
+	cardText,
+	createProjectSupervisor,
+	SUPERVISOR_STEPS,
+} from "./projectSupervisor.ts";
 import { PROJECT_TREE_COMMIT_HEADER, projectTreeRef } from "./projectTree.ts";
 import { archiveProjectTree } from "./projectTreeArchive.ts";
 import {
@@ -6512,7 +6516,7 @@ export async function createApp(deps: AppDeps) {
 			return json({ error: "unauthorized" }, 401);
 		const path = new URL(req.url).pathname;
 		const m =
-			/^\/api\/projects\/([^/]+)\/(tasks|trending\/verdicts|sandbox|sync-gate|resume-target)$/.exec(
+			/^\/api\/projects\/([^/]+)\/(tasks|trending\/verdicts|sandbox|sync-gate|resume-target|supervisor)$/.exec(
 				path,
 			);
 		// The gate_slot tool's POSTs ride the same turns' channel (the GET
@@ -6533,6 +6537,9 @@ export async function createApp(deps: AppDeps) {
 			req.method === "POST"
 				? /^\/api\/projects\/[^/]+\/tree$/.exec(path)
 				: null;
+		// A text that the supervisor reads can try to steer it, so its token files no card.
+		if (own?.supervisor === true && m?.[2] !== "supervisor")
+			return json({ error: "the supervisor has only its own tools" }, 403);
 		const grantRoute = gateSlot !== null || tree !== null;
 		if (req.method !== "POST" || (m === null && !grantRoute))
 			return json({ error: "this host only files cards" }, 403);
@@ -17046,6 +17053,62 @@ export async function createApp(deps: AppDeps) {
 		return await fileTrending(e, v, p);
 	}
 
+	// The project supervisor's tools (docs/specs/project-supervisor.md, part 3). The run
+	// token names the project and the card, so the body can name only cards of this project.
+	async function handlePOSTProjectsSupervisorByProject(
+		req: BunRequest<"/api/projects/:project/supervisor">,
+	): Promise<Response> {
+		const grant = deps.runTokens?.check(req.headers.get("x-run-token")) ?? null;
+		const r = await readJson(req);
+		if ("error" in r) return r.error;
+		const e = deps.projects.get(req.params.project);
+		const own =
+			e !== undefined && grant?.project === e.name
+				? await e.store.getTask(grant.taskId)
+				: null;
+		if (e === undefined || own?.kind !== "supervisor")
+			return json({ error: "only the supervisor of this project" }, 403);
+		if (
+			own.cancelledAt !== null ||
+			(await e.store.getSettings()).projectSupervisor === "off"
+		)
+			return json({ error: "the project supervisor is off" }, 409);
+		const { tool, card: id, file, action, reason } = r.body;
+		const card = typeof id === "string" ? await e.store.getTask(id) : null;
+		if (card === null)
+			return json({ error: "no card with this id in this project" }, 404);
+		if (tool === "card_read") {
+			if (file !== undefined && typeof file !== "string")
+				return json({ error: "file must be a path" }, 400);
+			return json({
+				text: cardText({
+					task: card,
+					turns: await e.store.listTurns(card.id),
+					log: await logTail(e, card.id),
+					...(file && { diff: { file, text: await cardDiff(e, card) } }),
+				}),
+			});
+		}
+		if (tool !== "write_decision") return json({ error: "unknown tool" }, 400);
+		const step = SUPERVISOR_STEPS.find((s) => s === action);
+		if (step === undefined)
+			return json(
+				{ error: `action must be one of ${SUPERVISOR_STEPS.join(", ")}` },
+				400,
+			);
+		// One row for one decision: a line break must not write a second one.
+		const why =
+			typeof reason === "string" ? reason.replace(/\s+/g, " ").trim() : "";
+		if (why === "" || why.length > 500)
+			return json({ error: "reason must be a text of 1-500 characters" }, 400);
+		await appendLog(
+			e.store,
+			own.id,
+			`= decision (written down only): ${step} ${card.id}: ${why}`,
+		);
+		return json({ text: "Written down. No card changed." });
+	}
+
 	// The sandbox_run tool's board leg (docs/specs/microvm-validation-mode.md, "Board
 	// endpoint and tool"): agentRefusal already checked the run's boot token, and the
 	// handler binds the request to the calling run's own credential (OTTR_RUN_TOKEN,
@@ -20164,6 +20227,14 @@ export async function createApp(deps: AppDeps) {
 					{
 						costly: true,
 					},
+				),
+		},
+		"/api/projects/:project/supervisor": {
+			POST: async (req) =>
+				await api(
+					req,
+					async () => await handlePOSTProjectsSupervisorByProject(req),
+					{ costly: true },
 				),
 		},
 		// The sandbox_run tool's board leg (docs/specs/microvm-validation-mode.md, "Board endpoint and
