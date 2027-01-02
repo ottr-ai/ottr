@@ -643,8 +643,6 @@ describe("buildOmpArgs", () => {
 	});
 
 	test("the read-guard extension rides beside the overlay (OTTR-1793)", () => {
-		// --extension is repeatable: a retro run loads tracker and guard, a check run
-		// (null extensionPath) loads only the guard.
 		expect(
 			buildOmpArgs({
 				sessionDir: "S",
@@ -667,9 +665,23 @@ describe("buildOmpArgs", () => {
 			"ext/check.yml",
 			"--config",
 			"server/proj/check-guard.yml",
-			"--extension",
+			"--trusted-extension",
 			"ext/read-guard.ts",
 		]);
+	});
+
+	test("a guarded retro loads the tracker as trusted too (OTTR-1793)", () => {
+		// omp refuses `--extension` next to `--trusted-extension`.
+		const args = buildOmpArgs({
+			sessionDir: "S",
+			extensionPath: "ext/tracker.ts",
+			resumeId: null,
+			guardExtension: "ext/read-guard.ts",
+		});
+		expect(args).not.toContain("--extension");
+		expect(
+			args.filter((_, i) => args[i - 1] === "--trusted-extension"),
+		).toEqual(["ext/tracker.ts", "ext/read-guard.ts"]);
 	});
 
 	test("the no-discovery overlay ships next to the extension", () => {

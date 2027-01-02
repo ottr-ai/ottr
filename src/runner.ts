@@ -229,7 +229,7 @@ export function buildOmpArgs(o: {
 	config?: string | null;
 	/** Server-only read guard overlay (src/checkGuard.ts, OTTR-985); null/omitted omits the pair (tests pin exact argv without it). Board-side check runs always carry it. */
 	guardConfig?: string | null;
-	/** Server-only read guard extension path (extension/read-guard.ts, OTTR-1793); null/omitted omits `--extension`. Check runs and retro runs carry it: it checks each part of a read path list and tree-reaches searches against the overlay's folders, which omp's approval gate keys per whole path. */
+	/** Server-only read guard extension (extension/read-guard.ts, OTTR-1793) of the check and retro runs. Set: each extension of the run loads as `--trusted-extension`, so omp exits when one fails to load instead of running unguarded. */
 	guardExtension?: string | null;
 	skills?: string | null;
 	/** Non-empty caps the run's duration (`--max-time`); a hung check run must not hold a board slot forever. */
@@ -239,6 +239,12 @@ export function buildOmpArgs(o: {
 	/** Plugin-skills overlay path (docs/specs/turn-home-plugin-skills.md); null omits the pair (tests pin exact argv without it). Production runs always carry it: the home's plugin skill dirs plus the project-level skill enables pinned off. */
 	pluginSkillsConfig?: string | null;
 }): string[] {
+	// omp only warns when an `--extension` fails to load, then runs without it. A guarded
+	// run takes `--trusted-extension` (a load failure ends omp), which cannot be mixed
+	// with `--extension`.
+	const extensionFlag = o.guardExtension
+		? "--trusted-extension"
+		: "--extension";
 	return [
 		"-p",
 		"--mode",
@@ -250,7 +256,7 @@ export function buildOmpArgs(o: {
 		// passes retro.yml after it (a later --config overlay wins per key).
 		...(o.extensionPath
 			? [
-					"--extension",
+					extensionFlag,
 					o.extensionPath,
 					"--config",
 					join(dirname(o.extensionPath), "run.yml"),
@@ -263,10 +269,9 @@ export function buildOmpArgs(o: {
 		// The server-only read guard (OTTR-985) rides right after the run's own overlay; the
 		// later no-discovery/memory overlays touch other keys, so this cannot be overridden.
 		...(o.guardConfig ? ["--config", o.guardConfig] : []),
-		// The read-guard extension (OTTR-1793) pairs with the overlay: the overlay asks omp's
-		// approval gate, the extension closes the list and search shapes that gate keys per
-		// whole path. --extension is repeatable, so a retro run loads tracker + guard.
-		...(o.guardExtension ? ["--extension", o.guardExtension] : []),
+		// The read-guard extension (OTTR-1793) checks every path a call can open against
+		// the overlay's folders: omp's own gate compares each path argument as a whole.
+		...(o.guardExtension ? [extensionFlag, o.guardExtension] : []),
 		...(o.skills ? ["--skills", o.skills] : []),
 		...(o.maxTime ? ["--max-time", o.maxTime] : []),
 		// Every run's cwd is a worker-writable worktree, so nothing in that tree may steer
@@ -2228,7 +2233,7 @@ interface StartOptions {
 	config?: string | null;
 	/** Server-only read guard overlay path (src/checkGuard.ts); the check runs pass it, other runs leave it unset. */
 	guardConfig?: string | null;
-	/** Server-only read guard extension path (extension/read-guard.ts, OTTR-1793); passed to buildOmpArgs by the check runs and the retro runs. */
+	/** Server-only read guard extension (extension/read-guard.ts, OTTR-1793) of the check and retro runs (buildOmpArgs). */
 	guardExtension?: string | null;
 	skills?: string | null;
 	/** Non-empty caps the run's duration (`--max-time`); a review check run sets it so a hung
