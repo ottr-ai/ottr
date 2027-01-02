@@ -1,10 +1,12 @@
 // omp extension for board-side runs (work check, review check, retro; OTTR-1793):
-// refuses the read, grep and glob calls that reach a restricted folder and that
-// omp's own tools.restrictedFolders gate lets through (delimited read lists,
-// archive and database members behind a link, suffix-matched paths, wildcard
-// glob folders). The folders come from omp's setting. This guard takes no input
-// from the environment: the run cwd is worker-written and omp loads its `.env`.
-// It fails closed: omp blocks a call whose `tool_call` handler throws.
+// blocks each call of a tool that the run's `--tools` list does not name
+// (OTTR-1807), and refuses the read, grep and glob calls that reach a restricted
+// folder and that omp's own tools.restrictedFolders gate lets through (delimited
+// read lists, archive and database members behind a link, suffix-matched paths,
+// wildcard glob folders). The tool list comes from the board's argv, the folders
+// from omp's setting. This guard takes no input from the environment: the run
+// cwd is worker-written and omp loads its `.env`. It fails closed: omp blocks a
+// call whose `tool_call` handler throws.
 
 import { existsSync } from "node:fs";
 import { resolve, sep } from "node:path";
@@ -204,7 +206,16 @@ export default function (pi: {
 }): void {
 	// A failed load stays rejected, so every later call is blocked too.
 	let host: Promise<Host> | undefined;
+	// omp offers extension tools and `report_issue` besides `--tools`. Without a
+	// list, every call is blocked.
+	const at = process.argv.indexOf("--tools");
+	const listed = new Set(at < 0 ? [] : process.argv[at + 1]?.split(","));
 	pi.on("tool_call", async ({ toolName, input }, { cwd }) => {
+		if (!listed.has(toolName))
+			return {
+				block: true,
+				reason: `Read guard: ${toolName} is not a tool of this run`,
+			};
 		if (toolName !== "read" && toolName !== "grep" && toolName !== "glob")
 			return undefined;
 		host ??= loadHost((m) => OMP_MODULES[m]!());

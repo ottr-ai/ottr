@@ -3,8 +3,14 @@
 ## Behavior
 
 The work check, the review check and each retro run on the host of the board.
+They run only the tools in their tool list.
 Their read tools must not open the server-only folders.
 
+- `--tools` does not filter the MCP tools, the extension tools or `report_issue`.
+- Each run with a tool list (check, review check, retro, trending scout, sweep) also gets
+  `--only-mcp` with a name that no server has. Thus omp starts no MCP server.
+- `extension/read-guard.ts` blocks each call of a tool that the `--tools` list of the run
+  does not name. The trending scout and the sweep do not load this guard.
 - `checkGuardFolders` (`src/checkGuard.ts`) is the one list of closed folders.
 - The overlay `check-guard.yml` gives the list to omp as `tools.restrictedFolders`.
 - omp compares each path argument as a whole with that list.
@@ -18,6 +24,7 @@ Their read tools must not open the server-only folders.
 
 ## Errors
 
+- A tool is not in the tool list of the run: the guard blocks the call.
 - The setting holds no folder: the guard refuses the call.
 - A path has more than 24 list parts: omp blocks the call.
 - An error in the guard: omp blocks the call.
@@ -71,3 +78,5 @@ To close these forms, a plain path must have no `\` and no quotes.
   - a guard that does not load stops omp.
 - `extension/read-guard.test.ts` holds the property tests for lists.
 - `src/turn.test.ts` shows that each of the three run kinds starts with the guard.
+- `src/hostLaunch.test.ts` runs the real omp with a user-level MCP server. A check and a retro
+  get no MCP tool, the server does not start, and a call outside the tool list does not run.

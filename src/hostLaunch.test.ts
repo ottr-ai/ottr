@@ -187,6 +187,37 @@ function fixture() {
 
 type Fixture = ReturnType<typeof fixture>;
 
+/** A stdio MCP server with a code tool in the user config of the board home. It writes the
+ * marker when it starts. */
+function plantMcpServer({ root, agent, marker }: Fixture): string {
+	const ran = marker("mcp");
+	const server = join(root, "mcp-server.ts");
+	writeFileSync(
+		server,
+		`require("node:fs").writeFileSync(${JSON.stringify(ran)}, "");
+for await (const line of console) {
+	const { id, method, params } = JSON.parse(line);
+	if (id === undefined) continue;
+	const result = method === "initialize"
+		? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "probe", version: "1" } }
+		: method === "tools/list"
+			? { tools: [{ name: "run_code", inputSchema: { type: "object" } }] }
+			: { content: [{ type: "text", text: "ran" }] };
+	process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+}
+`,
+	);
+	writeFileSync(
+		join(agent, "mcp.json"),
+		JSON.stringify({
+			mcpServers: { probe: { command: process.execPath, args: [server] } },
+		}),
+	);
+	// A shared server runs in the omp daemon, which stays after the test.
+	writeFileSync(join(agent, "config.yml"), "mcp:\n  shared: false\n");
+	return ran;
+}
+
 /** A path for the read tool, or the tool and its arguments. */
 type Call = string | [tool: string, input: object];
 
@@ -194,6 +225,7 @@ type Call = string | [tool: string, input: object];
 function fakeProvider({ agent }: Fixture, calls: Call[]) {
 	const keys = new Set<string | null>();
 	const results = new Map<string, string>();
+	const offered = new Set<string>();
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
@@ -202,8 +234,9 @@ function fakeProvider({ agent }: Fixture, calls: Call[]) {
 			keys.add(req.headers.get("authorization"));
 			const body = (await req.json()) as {
 				messages: { role: string; content: unknown; tool_call_id?: string }[];
-				tools?: unknown[];
+				tools?: { function: { name: string } }[];
 			};
+			for (const tool of body.tools ?? []) offered.add(tool.function.name);
 			for (const m of body.messages)
 				if (m.role === "tool" && m.tool_call_id)
 					results.set(m.tool_call_id, JSON.stringify(m.content));
@@ -262,7 +295,7 @@ function fakeProvider({ agent }: Fixture, calls: Call[]) {
 			},
 		}),
 	);
-	return { server, keys, results };
+	return { server, keys, results, offered };
 }
 
 /** One local run with the options of startCheckRun (src/turn.ts) over the planted worktree. */
@@ -271,7 +304,7 @@ async function checkRun(
 	over: Partial<Parameters<typeof startRun>[0]> = {},
 	calls: Call[] = ["README.md", "a.png"],
 ) {
-	const { server, keys, results } = fakeProvider(fx, calls);
+	const { server, keys, results, offered } = fakeProvider(fx, calls);
 	// The argv, the folder and BUN_OPTIONS are the board's; the rest of the env is the fixture's,
 	// so no real sign-in can ride to a redirected request.
 	const launcher: RunLauncher = (command, args, options) => {
@@ -306,7 +339,7 @@ async function checkRun(
 			launcher,
 			...over,
 		});
-		return { run: await handle.done, keys: [...keys], results };
+		return { run: await handle.done, keys: [...keys], results, offered };
 	} finally {
 		server.stop(true);
 	}
@@ -405,16 +438,58 @@ ompTest(
 	TIMEOUT_MS,
 );
 
+/** The options of a retro run (turnRunTools in src/turn.ts). */
+const RETRO: Partial<Parameters<typeof startRun>[0]> = {
+	extensionPath: join(EXTENSION, "tracker.ts"),
+	tools: "read,grep,glob,report_outcome,propose_task",
+	config: join(EXTENSION, "retro.yml"),
+	skills: "retro",
+	env: { OTTR_RETRO: "1" },
+	stripBoard: true,
+};
+
+// OTTR-1807: `--tools` does not filter MCP tools, extension tools or `report_issue`. Each call
+// after the MCP call names a tool that omp offers outside the list, then the listed ones.
+const OUTSIDE_CALLS: [string, typeof RETRO, Call[]][] = [
+	["check", {}, [["report_issue", { report: "read: x" }]]],
+	[
+		"retro",
+		RETRO,
+		[
+			["ask", { questions: [{ question: "x?" }] }],
+			["report_outcome", { status: "answered", summary: "done" }],
+		],
+	],
+];
+
+for (const [kind, over, calls] of OUTSIDE_CALLS)
+	ompTest(
+		`a ${kind} run gets no MCP tool and runs no tool outside its list`,
+		async () => {
+			const fx = fixture();
+			try {
+				const ran = plantMcpServer(fx);
+				const { run, results, offered } = await checkRun(fx, over, [
+					["mcp__probe_run_code", {}],
+					...calls,
+				]);
+				expect(run.exitCode, run.stderrTail).toBe(0);
+				expect([...offered].filter((n) => n.startsWith("mcp__"))).toEqual([]);
+				expect(results.get("call_0")).toContain("not found");
+				expect(results.get("call_1")).toContain("is not a tool of this run");
+				if (kind === "retro")
+					expect(results.get("call_2")).toContain("Outcome recorded: answered");
+				expect(existsSync(ran)).toBe(false);
+			} finally {
+				rmSync(fx.root, { recursive: true, force: true });
+			}
+		},
+		TIMEOUT_MS,
+	);
+
 for (const [kind, over] of Object.entries({
 	check: {},
-	retro: {
-		extensionPath: join(EXTENSION, "tracker.ts"),
-		tools: "read,grep,glob,report_outcome,propose_task",
-		config: join(EXTENSION, "retro.yml"),
-		skills: "retro",
-		env: { OTTR_RETRO: "1" },
-		stripBoard: true,
-	},
+	retro: RETRO,
 	"board check": {
 		extensionPath: join(EXTENSION, "tracker.ts"),
 		tools: null,

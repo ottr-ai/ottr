@@ -225,6 +225,10 @@ const FILE_URLS_EXTENSION = resolve(
 	"file-urls-only.ts",
 );
 
+/** The `--only-mcp` name of a run with a pinned tool list: no server has it, so omp starts
+ * no MCP server. `--tools` does not filter MCP tools (OTTR-1807). */
+const NO_MCP_SERVER = "ottr-no-mcp";
+
 /** `images` are absolute paths; omp attaches each `@<path>` to the user message of the stdin prompt. */
 export function buildOmpArgs(o: {
 	sessionDir: string;
@@ -233,7 +237,7 @@ export function buildOmpArgs(o: {
 	resumeId: string | null;
 	images?: string[];
 	model?: string | null;
-	/** Non-empty: pinned tool list (`--tools`), extension config (`--config`) or skill (`--skills`). */
+	/** Non-empty: pinned tool list (`--tools`, and no MCP server), extension config (`--config`) or skill (`--skills`). */
 	tools?: string | null;
 	config?: string | null;
 	/** Server-only read guard overlay (src/checkGuard.ts, OTTR-985); null/omitted omits the pair (tests pin exact argv without it). Board-side check runs always carry it. */
@@ -273,7 +277,7 @@ export function buildOmpArgs(o: {
 			: []),
 		...(o.resumeId ? ["--resume", o.resumeId] : []),
 		...(o.model ? ["--model", o.model] : []),
-		...(o.tools ? ["--tools", o.tools] : []),
+		...(o.tools ? ["--tools", o.tools, "--only-mcp", NO_MCP_SERVER] : []),
 		...(o.config ? ["--config", o.config] : []),
 		// The server-only read guard (OTTR-985) rides right after the run's own overlay; the
 		// later no-discovery/memory overlays touch other keys, so this cannot be overridden.
