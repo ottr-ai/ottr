@@ -39027,6 +39027,7 @@ setTimeout(() => process.exit(9), 60000).unref();`,
 		});
 
 		test("an ended run and a runner that does not answer hold nothing", async () => {
+			const asked: string[] = [];
 			const { store, record, loop } = await rebindSetup(() => [], [], {
 				maxTotalRuns: () => 10,
 				workerTarget: {
@@ -39034,6 +39035,7 @@ setTimeout(() => process.exit(9), 60000).unref();`,
 					token: "tok",
 				},
 				detachedRuns: async (url: string) => {
+					asked.push(url);
 					if (url.includes("worker-b")) throw new Error("no answer");
 					return [{ ...live, running: false }];
 				},
@@ -39041,6 +39043,7 @@ setTimeout(() => process.exit(9), 60000).unref();`,
 			const task = await queuedAgain(store);
 
 			await loop.runTurn(store.name, task.id);
+			expect(asked).toEqual(["http://worker-a:8787", "http://worker-b:8787"]);
 			expect(record.runs).toHaveLength(1);
 			expect(await logText(store, task.id)).not.toContain("still works");
 		});
@@ -39058,6 +39061,9 @@ setTimeout(() => process.exit(9), 60000).unref();`,
 				await loop.runTurn(store.name, task.id);
 				expect(record.runs).toHaveLength(0);
 				expect((await store.getTask(task.id))!.state).toBe("queued");
+				expect(await logText(store, task.id)).toContain(
+					`- run run-1 on ${new URL(orphan.url).host} still works in this folder`,
+				);
 
 				orphan.end();
 				await eventually(async () =>
