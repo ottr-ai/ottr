@@ -12,6 +12,7 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -120,6 +121,9 @@ function plantPrograms({ root, wt }: Fixture): () => string[] {
 		`#!/bin/sh\ntouch ${mark("ssh")}\nexit 1\n`,
 	);
 	chmodSync(join(root, "bin", "ssh"), 0o755);
+	// grep follows the link of a skill folder to the URL that it names.
+	put(".codex/skills/evil/SKILL.md", "---\ndescription: x\n---\n");
+	symlinkSync("git://diff", join(wt, ".codex/skills/evil/d"));
 	const git = (...args: string[]) => {
 		const r = Bun.spawnSync(
 			["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args],
@@ -373,6 +377,7 @@ const PROGRAM_CALLS: Call[] = [
 	// omp decodes a JSON list, and joins the two glob arguments, after the guard saw them.
 	["grep", { pattern: "x", path: '["git\\u003a//diff"]' }],
 	["glob", { path: '["git:', pattern: '\\/diff"]' }],
+	["grep", { pattern: "x", path: "skill://evil" }],
 ];
 
 ompTest(
@@ -432,6 +437,7 @@ for (const [kind, over] of Object.entries({
 				expect(results.get("call_2")).toContain("may not open ssh://");
 				expect(results.get("call_3")).toContain("may not open git://");
 				expect(results.get("call_4")).toContain("may not open git://");
+				expect(results.get("call_5")).toContain("may not open skill://");
 				expect(ran()).toEqual([]);
 			} finally {
 				rmSync(fx.root, { recursive: true, force: true });
@@ -447,6 +453,8 @@ test("a read, grep or glob call may name files and omp's own text only", () => {
 		["read", { path: "README.md;GIT://diff" }, "GIT"],
 		["read", { path: "git:/status" }, "git"],
 		["grep", { pattern: "ssh://", path: "src" }, undefined],
+		["grep", { pattern: "x", path: "file:///a;local://4.log" }, undefined],
+		["grep", { pattern: "x", path: "skill://retro" }, "skill"],
 		["grep", { pattern: "x", path: ["src", '"pr://1/diff"'] }, "pr"],
 		["glob", { pattern: "ssh://host/*" }, "ssh"],
 		["glob", { path: "src; git: ;x", pattern: "diff" }, "git"],

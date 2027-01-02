@@ -7,8 +7,13 @@ const ALLOWED = new Set(
 	"file local skill rule memory agent history attachment help omp".split(" "),
 );
 
+// grep follows a link inside a URL folder to any URL, and a worktree can hold a skill folder
+// (`.codex/skills`) with a link to git://diff. read and glob do not follow such a link.
+const GREP_ALLOWED = new Set(["file", "local"]);
+
 /** The first scheme of a read, grep or glob call that is not allowed, or undefined. */
 export function refusedScheme(toolName: string, input: object) {
+	const allowed = toolName === "grep" ? GREP_ALLOWED : ALLOWED;
 	for (const [key, value] of Object.entries(input)) {
 		// grep's pattern is a regex to search for, never a place to open.
 		if (toolName === "grep" && key === "pattern") continue;
@@ -21,7 +26,7 @@ export function refusedScheme(toolName: string, input: object) {
 					String.fromCharCode(Number.parseInt(hex, 16)),
 				)
 				.matchAll(/([a-z][a-z0-9+.-]+):\s*(?:[\\/;]|$)/gi))
-				if (!ALLOWED.has(scheme!.toLowerCase())) return scheme;
+				if (!allowed.has(scheme!.toLowerCase())) return scheme;
 	}
 	return undefined;
 }
@@ -40,6 +45,9 @@ export default function (pi: {
 		const scheme = refusedScheme(toolName, input ?? {});
 		return scheme === undefined
 			? undefined
-			: { block: true, reason: `This run may not open ${scheme}:// URLs.` };
+			: {
+					block: true,
+					reason: `In this run ${toolName} may not open ${scheme}:// URLs.`,
+				};
 	});
 }
