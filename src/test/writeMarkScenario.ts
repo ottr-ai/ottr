@@ -8,11 +8,13 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { createApp } from "../app.ts";
 import { GlobalStore } from "../globalStore.ts";
+import { ALL_CLASSES_ON } from "../notifications.ts";
 import { type DatabaseConfig, databaseConfig } from "../postgresConfig.ts";
 import { closePostgresBackend } from "../postgresDriver.ts";
 import { ProjectStore } from "../store.ts";
 import { createTurnLoop, type TurnOps, type TurnProject } from "../turn.ts";
 import type { StateResponse } from "../types.ts";
+import { saveSubs } from "../webpush.ts";
 
 export async function writeMarkScenario(
 	root: string,
@@ -172,6 +174,28 @@ export async function writeMarkScenario(
 		assert.equal(await tick(), 0, "a write that changed no row stays quiet");
 		await global.set("note", 1);
 		assert.equal(await tick(), 1, "a global store write reaches the tick");
+
+		// A publish that changes nothing writes nothing, so an idle board stays quiet.
+		// The push device makes each publish run the seen prune, like an open page.
+		await saveSubs(global, [
+			{
+				endpoint: "https://push.example/idle",
+				keys: { p256dh: "k", auth: "a" },
+				addedAt: 1,
+				classes: ALL_CLASSES_ON,
+			},
+		]);
+		await global.set("inbox_seen", ["notice:x"]);
+		const publish = async (): Promise<void> => {
+			app.publishSoon();
+			await app.publishState();
+		};
+		const mark = global.writeMark;
+		const built = app.stateBuilds();
+		await publish();
+		await publish();
+		assert.ok(app.stateBuilds() >= built + 2, "each publish built the state");
+		assert.equal(global.writeMark, mark, "an unchanged publish writes nothing");
 	} finally {
 		server.stop(true);
 		await app.close();

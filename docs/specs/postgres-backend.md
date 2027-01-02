@@ -188,6 +188,8 @@ Each database connection of a store keeps a write mark, a number that starts at 
 - `exec()` moves the mark when the statement names a write verb and no temporary table.
 - A statement that changed no row does not move the mark. A transaction control statement does not move it.
 
+A write of the same value changes a row, so it moves the mark. Thus `GlobalStore.update` writes a value only when it changes. Without this rule, the seen prune of each publish keeps an idle board at work.
+
 `ProjectStore.writeMark` and `GlobalStore.writeMark` show the mark. The mark replaces the stat of the SQLite WAL file, which PostgreSQL does not have. It moves at the statement, not at the commit. All reads go through the store queue, so a read that follows a mark move sees the committed rows.
 
 The `/api/state` cache takes the mark before the build reads the stores. Thus a write during a build makes the next read build a new frame. A new data write path must use `run()` or `exec()`.

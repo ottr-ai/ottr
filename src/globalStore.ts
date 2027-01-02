@@ -341,10 +341,15 @@ export class GlobalStore {
 		});
 	}
 
+	/** Writes only a changed value. An unchanged write would move writeMark, and the
+	 * seen prune of each publish would then keep an idle board rebuilding (OTTR-1584). */
 	async update<T>(key: string, modify: (current: T | null) => T): Promise<T> {
 		return this.transaction(async () => {
-			const next = modify(await this.get<T>(key));
-			await this.set(key, next);
+			const current = await this.get<T>(key);
+			// Serialized before modify, which can change `current` in place.
+			const before = JSON.stringify(current);
+			const next = modify(current);
+			if (JSON.stringify(next) !== before) await this.set(key, next);
 			return next;
 		});
 	}
