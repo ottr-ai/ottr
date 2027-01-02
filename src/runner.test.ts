@@ -2818,6 +2818,37 @@ describe("classify rate limit retry (OTTR-1801)", () => {
 		).toEqual(generic("socket hang up"));
 	});
 
+	test("a different failure at the end of stderr wins over an earlier provider 429", () => {
+		const drained =
+			"omp: `omp launch` ended before completing: the event loop drained while it was still pending (rerun with PI_DEBUG_STARTUP=1 to see the last phase reached)";
+		for (const [line, cause] of [
+			["error: socket hang up", "socket hang up"],
+			[drained, drained],
+		] as const) {
+			expect(run({ ...died(`${line}\n`), providerError: ERROR })).toEqual(
+				generic(cause),
+			);
+		}
+	});
+
+	test("omp's notice lines on stderr do not hide the provider 429", () => {
+		const notices = [
+			'Warning: MCP server "chrome-devtools" failed to connect: MCP subprocess closed stdout; its tools are unavailable for this run.',
+			"Note: plan.defaultOnStartup is ignored in print mode.",
+			"Still starting after 10s — phase: readPipedInput",
+			"  logs: /root/.omp/logs/omp.log · re-run with PI_DEBUG_STARTUP=1 for streaming phase markers",
+			"Reading prompt from piped stdin (waiting for EOF; Ctrl+C to abort)…",
+		];
+		expect(
+			run({ ...died(`${notices.join("\n")}\n`), providerError: ERROR }),
+		).toEqual({
+			stage: "in_progress",
+			state: "needs_you",
+			needsReason: reason("5 minutes", 1),
+			rateLimitResumeMs: 300_000,
+		});
+	});
+
 	test("a needs_you report keeps the generic park", () => {
 		expect(
 			run({ ...died(), outcome: outcome({ status: "needs_you" }) }),

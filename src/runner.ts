@@ -513,6 +513,11 @@ export const RATE_LIMIT_RETRY = "The provider rate limit ended the run";
 /** The provider text (ZAI, type=1302) of a temporary rate limit that names no wait. */
 const RATE_LIMIT_REACHED = "429 Rate limit reached";
 
+/** stderr lines of omp that name no failure: warnings, notes and the slow-start notices. A
+ * run can have them next to the provider error that ended it. */
+const STDERR_NOTICE =
+	/^\s*(?:Warning: |Note: |Still starting after |Reading prompt from piped stdin|logs: .*PI_DEBUG_STARTUP)/;
+
 /** The delays of the automatic retries after such a run; their count is the cap. */
 const RATE_LIMIT_RETRY_WAITS_MS = [5 * 60_000, 15 * 60_000, 45 * 60_000];
 
@@ -994,9 +999,9 @@ const rateLimitParkRule: ClassifyRule = (o, stage) => {
 /** OTTR-1801 (docs/specs/rate-limit-resume.md "A 429 that names no wait"): a run with no
  * report ended at a provider 429 that names no retry delay. The card parks with the timed
  * resume after 5, 15 and then 45 minutes; after the third retry it takes the generic
- * death park. A named delay stays on rateLimitParkRule. The text is read only from the
- * line that ended the run and the provider error: omp can recover from an earlier 429 in
- * stderr and then fail for another cause. */
+ * death park. A named delay stays on rateLimitParkRule. The last error of the run decides:
+ * a failure that stderr names wins over the provider error, because omp can recover from a
+ * 429 and then fail for another cause. A json run names the 429 only in the provider error. */
 const rateLimitRetryRule: ClassifyRule = (o, stage) => {
 	const { result, rateLimitRetries: tried } = o;
 	if (
@@ -1007,10 +1012,12 @@ const rateLimitRetryRule: ClassifyRule = (o, stage) => {
 	)
 		return null;
 	const wait = RATE_LIMIT_RETRY_WAITS_MS[tried];
-	const cause = [deathContext(o), result.providerError].find((text) =>
-		text?.includes(RATE_LIMIT_REACHED),
-	);
-	if (wait === undefined || !cause) return null;
+	const failures = result.stderrTail
+		.split("\n")
+		.filter((line) => !STDERR_NOTICE.test(line))
+		.join("\n");
+	const cause = deathLine(failures) ?? result.providerError;
+	if (wait === undefined || !cause?.includes(RATE_LIMIT_REACHED)) return null;
 	const provider = providerOf(result.model);
 	return {
 		stage,

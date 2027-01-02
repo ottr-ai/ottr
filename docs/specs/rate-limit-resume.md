@@ -75,10 +75,14 @@ stayed parked for 8 h 49 min until a person replied.
    - The agent has no open ask.
    - `rateLimitWaitMs(result)` reads no delay. A named delay keeps rule 1, also
      when the delay is over the cap.
-   - The death line or the provider error contains `429 Rate limit reached`.
-     The death line is the line that `deathLine` selects from `stderrTail`.
-     Other lines of `stderrTail` do not count, because omp can recover from an
-     earlier 429 and then fail for a different cause.
+   - The last error of the run contains `429 Rate limit reached`. The last
+     error is the line that `deathLine` selects from `stderrTail` without the
+     notice lines of omp: `Warning:`, `Note:`, `Still starting after`, `logs:`,
+     and `Reading prompt from piped stdin`. When `stderrTail` holds no other
+     line, the provider error is the last error.
+   - A different failure at the end of `stderrTail` starts no retry, also after
+     an earlier provider 429. omp can recover from a 429 and then fail for a
+     different cause.
    - The card has fewer than three automatic retries since its last report.
 2. The park is `needs_you` at the current stage. The delay is 5, then 15, then
    45 minutes. The settle stores `resumeAfter` as the run end plus the delay.
@@ -110,6 +114,14 @@ stayed parked for 8 h 49 min until a person replied.
 | Usage-limit wording | `usageLimitRule` runs first. |
 | Earlier usage-limit stop | The resume picks the model as a reply does. The park carries no recorded reset. |
 | Server restart | `resumeAfter` is stored, so the card resumes. |
+
+### Limits
+
+- A 429 of a fallback hides the earlier quota stop, so the next turn can start that provider too soon.
+- A quota stop after a retry does not see the earlier stop, so the board can use a third provider.
+- After a model restore, a 429 of the default model asks for a sign-in and starts no retry.
+- When a check replaces the retry park of a review turn, the count still includes that retry.
+- When the settle fails after the park, the card resumes, but the count does not include that retry.
 
 ## Unchanged
 
@@ -169,6 +181,8 @@ stayed parked for 8 h 49 min until a person replied.
 17. A turn with a different error keeps the generic death park.
 18. A steer in the run stores no wait, and an interrupted delta round parks
     with its record intact.
+19. A provider 429 and then a different failure at the end of `stderrTail` keep
+    the generic death park. Notice lines of omp on `stderrTail` keep the retry.
 
 ## Non-goals
 
