@@ -6198,12 +6198,13 @@ export async function createApp(deps: AppDeps) {
 	let buildsStarted = 0;
 	let stateTimer: Timer | null = null;
 	let stateCache: StateCacheEntry | null = null;
-	/** The one in-flight build and the version it captured at its start. A caller
-	 * joins it only while that version is still current (OTTR-866 send-back): a GET
-	 * that arrives after a completed write must never serve the pre-write frame the
-	 * older build is about to return. */
+	/** The one in-flight build and the version and write mark it captured at its
+	 * start. A caller joins it only while both are still current (OTTR-866 send-back,
+	 * OTTR-1584): a GET that arrives after a completed write must never serve the
+	 * pre-write frame the older build is about to return. */
 	let stateBuilding: {
 		version: number;
+		writeMark: string;
 		promise: Promise<StateCacheEntry>;
 	} | null = null;
 	// OTTR-884: the cache also invalidates when a project store took a write since
@@ -9781,17 +9782,21 @@ export async function createApp(deps: AppDeps) {
 
 	/** Builds one state frame: the card loop yields between slices, the tasks text is
 	 * spliced card by card, and gzip runs async (never gzipSync on this path). Concurrent
-	 * callers share the one in-flight build, but only while its captured start version is
-	 * still current: a caller whose version is newer chains behind the build instead of
-	 * joining a frame that predates a completed write, and the follow-up starts at the
-	 * newest version — at most one build runs at any instant. The newest build owns the
-	 * slot; a superseded build still resolves the callers that joined it, but installs
-	 * nothing. A failure clears the slot and leaves the cache untouched, so the next
-	 * caller rebuilds. */
+	 * callers share the one in-flight build, but only while its captured start version
+	 * and write mark are still current: a caller with a newer version or a newer store
+	 * write chains behind the build instead of joining a frame that predates a completed
+	 * write, and the follow-up starts at the newest of both — at most one build runs at
+	 * any instant. The newest build owns the slot; a superseded build still resolves the
+	 * callers that joined it, but installs nothing. A failure clears the slot and leaves
+	 * the cache untouched, so the next caller rebuilds. */
 	function stateBuild(): Promise<StateCacheEntry> {
 		if (stateBuilding !== null) {
-			if (stateBuilding.version === stateVersion) return stateBuilding.promise;
-			// A newer version is waiting: chain, and never let the superseded build's
+			if (
+				stateBuilding.version === stateVersion &&
+				stateBuilding.writeMark === storeWriteMark()
+			)
+				return stateBuilding.promise;
+			// A newer version or write is waiting: chain, and never let the superseded build's
 			// failure fail a caller that asked for a newer frame — both branches retry.
 			return stateBuilding.promise.then(
 				() => stateBuild(),
@@ -9877,7 +9882,7 @@ export async function createApp(deps: AppDeps) {
 		// Counted at start, not at install: superseded builds never install, and the
 		// share-one-follow-up tests assert on starts (send-back).
 		buildsStarted++;
-		stateBuilding = { version, promise: built };
+		stateBuilding = { version, writeMark, promise: built };
 		const settled = (): void => {
 			if (stateBuilding !== null && stateBuilding.promise === built)
 				stateBuilding = null;

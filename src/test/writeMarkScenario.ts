@@ -104,6 +104,36 @@ export async function writeMarkScenario(
 			"a write that lands during a build reaches the next read",
 		);
 
+		// A GET that arrives while a build is held after it read the cards.
+		const parked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		duringBuild = () => {
+			parked.resolve();
+			return release.promise;
+		};
+		await store.createTask("starts the held build");
+		const held = titles();
+		await parked.promise;
+		await store.createTask("written while a build is held");
+		// The next GET reads the write mark before it joins or starts a build. Release
+		// the held build only after that read, so the GET surely meets it.
+		const checked = Promise.withResolvers<void>();
+		Object.defineProperty(store, "writeMark", {
+			configurable: true,
+			get: () => {
+				checked.resolve();
+				return Reflect.get(ProjectStore.prototype, "writeMark", store);
+			},
+		});
+		const next = titles();
+		await checked.promise;
+		release.resolve();
+		assert.ok(
+			(await next).includes("written while a build is held"),
+			"a read does not join a build that started before a write",
+		);
+		await held;
+
 		let published = 0;
 		// Only the members an idle tick with no cards calls.
 		const ops: Partial<TurnOps> = {
