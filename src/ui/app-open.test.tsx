@@ -3084,6 +3084,41 @@ test("a newer unsent draft wins over a failed create, which waits for the next o
 	});
 });
 
+test("the phone FAB's chevron opens the project menu, and its Add draft opens the draft dialog", async () => {
+	const draftOpen = (): boolean =>
+		document.querySelector<HTMLDialogElement>(
+			'dialog[aria-label="Add draft for Alpha"]',
+		)?.open === true;
+	try {
+		await mountAt("/projects/alpha");
+		const chevron = document.querySelector(".fab > button[popovertarget]");
+		expect(chevron?.getAttribute("aria-label")).toBe("More project actions");
+		const menu = document.getElementById(
+			chevron?.getAttribute("popovertarget") ?? "",
+		);
+		const addDraft = Array.from(menu?.querySelectorAll("button") ?? []).find(
+			(b) => b.textContent?.startsWith("Add draft"),
+		);
+		expect(addDraft).toBeDefined();
+		expect(draftOpen()).toBe(false);
+		await click(addDraft!);
+		await waitFor(draftOpen);
+		expect(newTaskOpen()).toBe(false);
+
+		// A gitless project files no tasks, so it has no FAB.
+		await unmountApp();
+		setFrame({
+			...state,
+			projects: [{ ...projects[0]!, gitless: true }, projects[1]!],
+		} as StateResponse);
+		await mountAt("/projects/alpha");
+		expect(document.querySelector(".fab")).toBeNull();
+	} finally {
+		await unmountApp();
+		setFrame(null);
+	}
+});
+
 test("New task on the Overview shows a +1 adding chip in the project's Todo cell until the card lands", async () => {
 	const rowButton = 'button[aria-label="New task for Alpha"]';
 	const chips = (): Element[] =>

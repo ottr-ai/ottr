@@ -174,7 +174,7 @@ components:
   fab:
     backgroundColor: "{colors.accent}"
     textColor: "{colors.accent-ink}"
-    width: "56px"
+    width: "104px"
     height: "56px"
 ---
 
@@ -244,7 +244,7 @@ Flat by default. Panels, cards, and the active area are separated by 1px lines (
 
 ## Shapes
 
-Small radii, technical not friendly: 3px for chips and micro-badges, 4px for buttons, inputs, cards, and area rows, 6px for large containers (stages, overview table, dialogs, popover). State marks are exact: filled dot (running, preparing), ring (queued), check (done), triangle (needs-you), square (critical) — all 16px viewBox, 12–14px rendered, with dark "!" ink strokes; on the red square the ink flips to near-white. The single exception: the phone-only New task FAB is a 56px full circle — a floating action only reads as a primary target when it is a circle.
+Small radii, technical not friendly: 3px for chips and micro-badges, 4px for buttons, inputs, cards, and area rows, 6px for large containers (stages, overview table, dialogs, popover). State marks are exact: filled dot (running, preparing), ring (queued), check (done), triangle (needs-you), square (critical) — all 16px viewBox, 12–14px rendered, with dark "!" ink strokes; on the red square the ink flips to near-white. The single exception: the phone-only New task FAB is a 56px high pill with full round ends — a floating action only reads as a primary target when its ends are fully round.
 
 A rounded child inside a rounded parent never has a radius ≥ the parent's; with ≤ 6px of padding between them, outer = inner + padding. Tight panels follow it exactly: the account menu is 10px around its 4px rows (6px padding), the project menu 8px around its 4px buttons (4px padding), and an image inside the project tag sits 1px under the plate (it lives inside the plate's 1px border). With more padding the child only steps down, never up: dialog blocks are 4px inside the 6px dialog. Off-scale radii are listed, never silently added: the menu panels' 10px and 8px exist only by that rule, and the state chip keeps a 999px pill — a full pill is the deliberate shape of a status chip, not a radius step.
 
@@ -257,7 +257,7 @@ Everything uses one easing, `cubic-bezier(0.2, 0.7, 0.3, 1)`. Durations: 120ms c
 ## Components
 
 - **Buttons** — 32px min-height, 4px radius, card-grey stock with a 1px line. Variants: primary (steel fill, dark ink, weight 600), danger (red line, transparent fill, red text that gains a red wash on hover), ghost and icon (transparent until hover). Disabled is 50% opacity, never reflowed. A pressed control compresses to 0.97 over 120ms on the shared easing; hit areas that cover a whole card or row stay still, because scaling them shifts the whole surface. **One primary per surface:** when a screen stacks sections that each carry a steel button — the task drawer above all — at most one may render `primary`. Priority when several could: the card's decision (hold approve, proposal accept, ask send) first, then a done PR-review card's Post review, then the composer submit (Reply/Steer). Follow up is a full-width next-step row (steel icon and title, no fill), so it never competes. Edit-form Saves (prompt, steering, release notes) and every other candidate render stock grey.
-- **New task FAB** — phones only (≤720px viewport): 56px full circle fixed bottom-right 16px inside the safe area, steel fill, dark ink plus icon, 1px line edge, no shadow — an in-page control, not an overlay. It replaces the header New task button in that tier, keeping one steel-filled control on screen (One-Edge); 160ms rise on the shared easing, collapsed under reduced motion.
+- **New task FAB** — phones only (≤720px viewport): a split pill fixed bottom-right 16px inside the safe area, 56px high, steel fill, dark ink icons, 1px line edge, no shadow — an in-page control, not an overlay. The 56px plus half opens New task. The 48px chevron half opens the project menu above the pill, with the same items as the header's split button. It replaces the header's split button in that tier, keeping one steel-filled control on screen (One-Edge); 160ms rise on the shared easing, collapsed under reduced motion.
 - **Inputs** — recessed `--well` fill, 1px line, 4px radius; hover lightens the line, focus-visible turns it steel.
 - **Choice controls** — five or fewer fixed options show all at once as a segmented control or radios, never as a `<select>`. A list that can grow past about 15 entries (models, projects) uses the filtered menu of `model-menu.tsx`. Inputs carry the matching `type`, `inputMode` and `autoComplete`. A Git remote field is `inputMode="url"` with `spellCheck={false}`, because `git@host:path` is not a valid `type="url"` value.
 - **Segmented controls** — a strip of peer choices (overview tabs, Add-project source tabs, performance range pills, Turn/Full log, phone stage tabs) gives every segment the same width, never content-width: flex strips set `flex: 1 1 0` on the buttons, and the range pills — which hug the section head's right edge — are a grid of equal `1fr` columns, because a shrink-to-fit flex row would just hug each label. A strip too narrow for all equal segments keeps every label whole and scrolls instead of shrinking or cutting one.

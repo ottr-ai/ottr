@@ -6225,18 +6225,30 @@ export function ProjectBoard({
 					);
 				})}
 			</div>
-			{/* Phone-only New task FAB: the 720px tier swaps the header New task button for
-			    this, so the board's only primary action stays thumb-reachable while reading
-			    Done cards (the header button scrolls far off screen there). */}
+			{/* Phone-only New task FAB: the 720px tier swaps the header's split button for
+			    this one, so New task and the project menu stay thumb-reachable while reading
+			    Done cards (the header button scrolls far off screen there). The chevron
+			    opens the header's own menu (ProjectMenu), which CSS anchors here. */}
 			{!project.gitless && (
-				<button
-					type="button"
-					className="fab"
-					aria-label="New task"
-					onClick={compose}
-				>
-					<Icon name="plus" size={22} />
-				</button>
+				<div className="fab">
+					<button
+						type="button"
+						className="primary"
+						aria-label="New task"
+						onClick={compose}
+					>
+						<Icon name="plus" size={22} />
+					</button>
+					<button
+						type="button"
+						className="primary fab-more"
+						popoverTarget="project-more"
+						aria-label="More project actions"
+						title="More project actions"
+					>
+						<Icon name="chevron-up" size={18} />
+					</button>
+				</div>
 			)}
 		</section>
 	);

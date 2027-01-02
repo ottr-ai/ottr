@@ -3188,7 +3188,7 @@ a[data-card-link] {
 	border-end-start-radius: 0;
 }
 /* The seam between the halves: a short ink line, so the two targets read apart. */
-.new-split > .project-more::before {
+:is(.new-split > .project-more, .fab-more)::before {
 	content: "";
 	position: absolute;
 	inset-block: 6px;
@@ -9672,7 +9672,7 @@ button.log-mode[aria-pressed="true"] {
 	}
 	/* The FAB replaces the header New task button: the board's only primary action stays
 	   thumb-reachable while reading Done cards. One steel-filled control on screen (One-Edge). */
-	.project-actions .primary {
+	.project-actions .new-split {
 		display: none;
 	}
 	/* The scroll that brings a new placeholder into view clears the fixed FAB. */
@@ -9687,18 +9687,37 @@ button.log-mode[aria-pressed="true"] {
 		/* Keep the FAB above the lane layers (.card-tags, .starred-head).
 		   Native dialogs stay on top through the top layer, not z-index. */
 		z-index: 3;
+		/* The project menu hangs here: the header's own trigger is hidden in this tier. */
+		anchor-name: --project-more;
+		animation: fab-rise 160ms var(--ease) backwards;
+	}
+	.fab > button {
 		width: 56px;
 		height: 56px;
 		padding: 0;
-		border-radius: 50%;
-		background: var(--accent);
-		color: var(--accent-ink);
-		font-weight: 600;
-		animation: fab-rise 160ms var(--ease) backwards;
+		border-color: var(--line);
+		border-radius: 28px 0 0 28px;
+		border-inline-end-width: 0;
 	}
-	.fab:hover,
-	.fab:active {
+	/* One edge around both halves, whichever half is lit. */
+	.fab > button:hover {
+		border-color: var(--line);
+	}
+	.fab > .fab-more {
+		position: relative;
+		width: 48px;
+		border-radius: 0 28px 28px 0;
+		border-inline-width: 0 1px;
+	}
+	.project:has(.project-menu:popover-open) .fab-more {
 		background: var(--accent-hover);
+	}
+	.fab > .fab-more::before {
+		inset-block: 14px;
+		inset-inline-start: 0;
+	}
+	.fab .icon-svg {
+		margin-top: 0;
 	}
 	.ov th,
 	.ov td {
@@ -10056,6 +10075,7 @@ button.log-mode[aria-pressed="true"] {
 	.help-badge,
 	.notif-line button.icon,
 	.health-line,
+	.project-menu a,
 	.project-meta a {
 		min-height: 44px;
 		min-width: 44px;
