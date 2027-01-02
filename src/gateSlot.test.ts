@@ -1340,6 +1340,46 @@ describe("gate slot helpers", () => {
 		expect(skipped?.needsReason).toBeNull();
 	});
 
+	test("a message of a person ends the wait, and a lone dot keeps it", async () => {
+		const g = await openGlobal();
+		const p = await openProject(`p-message-${seq}`);
+		const waiting = async (pendingPrompt: string): Promise<string> => {
+			const t = await p.createTask("gate waiter");
+			const turn = await p.startTurn(t.id, "merge", "waiting turn", null);
+			await g.gateSlotQueueStamp({
+				project: "proj",
+				task: t.id,
+				turn: turn.id,
+				class: "suite",
+				now: 1_000,
+			});
+			await p.updateTask(t.id, {
+				holdKind: "gate-slot",
+				holdUntil: 9_000,
+				pendingPrompt,
+				pendingBy: "user",
+			});
+			return t.id;
+		};
+		const told = await waiting("Do not wait for the slot.");
+		const dot = await waiting(".");
+		await stampGateSlotHolds(opsFor(g, { proj: p }, [], [], () => 5_000));
+		expect(await p.getTask(told)).toMatchObject({
+			state: "queued",
+			holdKind: null,
+			holdUntil: null,
+			pendingPrompt: "Do not wait for the slot.",
+		});
+		expect(await p.getTask(dot)).toMatchObject({
+			holdKind: "gate-slot",
+			holdUntil: 15_000,
+		});
+		// Without its row, the finished card never waits for a slot that it did not ask for.
+		expect((await g.gateSlotView()).queue.map((row) => row.task)).toEqual([
+			dot,
+		]);
+	});
+
 	test("an intentional board-queue wait survives its turn's end", async () => {
 		// Blocker [board-queue-liveness]: a queue-mode row is an INTENTIONAL wait
 		// without a live turn (the card ended its turn into the board queue), so
@@ -1638,6 +1678,9 @@ describe("gate slot helpers", () => {
 						id: "b",
 						state: "queued",
 						cancelledAt: null,
+						pendingBy: null,
+						pendingPrompt: null,
+						pendingImages: [],
 					}),
 					updateTask: async () => {
 						throw new Error("disk full");

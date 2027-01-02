@@ -259,6 +259,9 @@ Release runs one transaction, then wakes:
   `hold_kind` is `'gate-slot'`.
 - When the slot frees, the release clears the head held card's hold; the next
   scheduler tick starts it; its first acquire grants.
+- A message of a person ends the wait (2027-01-02). The tick drops the queue row
+  and the hold, so the next turn starts and reads the message. It asks again when
+  it still needs the slot. A message of only "." keeps the wait.
 
 ### Identity, liveness, and sweeps (design v2, operator direction 2026-12-01)
 

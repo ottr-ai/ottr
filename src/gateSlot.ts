@@ -5,6 +5,9 @@
 // store. The routes live in src/app.ts, the settle callers in src/turn.ts, the
 // store methods in GlobalStore (src/globalStore.ts).
 
+import { personMessage } from "./scheduler.ts";
+import type { Task } from "./types.ts";
+
 export const GATE_SLOT_WAIT = "GATE_SLOT_WAIT";
 
 export type GateSlotClass = "suite" | "mutation";
@@ -254,11 +257,17 @@ export interface GateSlotOps {
 					id: string,
 					patch: Record<string, unknown>,
 				): Promise<unknown>;
-				getTask(id: string): Promise<{
-					id: string;
-					state: string;
-					cancelledAt: number | null;
-				} | null>;
+				getTask(
+					id: string,
+				): Promise<Pick<
+					Task,
+					| "id"
+					| "state"
+					| "cancelledAt"
+					| "pendingBy"
+					| "pendingPrompt"
+					| "pendingImages"
+				> | null>;
 				listTurns(
 					taskId: string,
 				): Promise<{ id: number; endedAt: number | null }[]>;
@@ -696,6 +705,24 @@ export async function stampGateSlotHolds(ops: GateSlotOps): Promise<void> {
 			try {
 				const held = await store.getTask(row.task);
 				if (held === null || !isQueued(held)) continue;
+				// A message of a person ends the wait, for example "do not wait for the slot":
+				// the agent reads it now, and asks again when it still needs the slot.
+				if (personMessage(held)) {
+					await ops.global.gateSlotSweep([
+						{
+							project: row.project,
+							task: row.task,
+							turn: row.turn,
+							mode: "queue",
+						},
+					]);
+					await store.updateTask(held.id, {
+						holdKind: null,
+						holdUntil: null,
+						holdSetAt: null,
+					});
+					continue;
+				}
 				await store.updateTask(held.id, {
 					holdKind: "gate-slot",
 					holdUntil,
