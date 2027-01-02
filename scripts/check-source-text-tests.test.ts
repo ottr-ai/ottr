@@ -87,13 +87,14 @@ describe("mutatePatterns", () => {
 		);
 	});
 
-	test("the real turn config mutates src/turn.ts", () => {
+	test("the real turn config mutates src/turn.ts and src/workCheck.ts", () => {
 		const text = readFileSync(
 			join(import.meta.dir, "..", "stryker.turn.config.mjs"),
 			"utf8",
 		);
 		expect(mutatePatterns(text, "stryker.turn.config.mjs")).toEqual([
 			"src/turn.ts",
+			"src/workCheck.ts",
 		]);
 	});
 
