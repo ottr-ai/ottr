@@ -70,6 +70,7 @@ import {
 	flushCappedLines,
 	type LineCapState,
 	lineDropNotice,
+	MAX_STREAM_LINE_CHARS,
 	type ProvisionLists,
 	type VmOutcome,
 	type VmSpec,
@@ -1449,16 +1450,18 @@ function parseGuestDone(line: string): GuestDone | null {
 async function relayLines(
 	body: ReadableStream<Uint8Array>,
 	push: (line: string) => void,
+	vmResult = false,
 ): Promise<GuestDone | null> {
 	const d = new TextDecoder();
-	const cap: LineCapState = { partial: "", dropping: false };
+	const cap: LineCapState = { partial: "", dropping: false, vmResult };
 	let done: GuestDone | null = null;
+	const onDrop = (): void => push(`${lineDropNotice()}\n`);
 	const line = (l: string): void => {
 		const s = parseGuestDone(l);
 		if (s) done = s;
+		else if (l.length > MAX_STREAM_LINE_CHARS) onDrop();
 		else push(`${l}\n`);
 	};
-	const onDrop = (): void => push(`${lineDropNotice()}\n`);
 	for await (const chunk of body) {
 		feedCappedLines(cap, d.decode(chunk, { stream: true }), line, onDrop);
 	}
@@ -1966,7 +1969,7 @@ export function serveVmRunner(opts: VmRunnerOptions): Bun.Server<never> {
 				);
 			// A VM that dies mid-run ends without a sentinel: the board settles
 			// the turn as lost, as for a dead worker.
-			const done = await relayLines(r.body, push).catch(() => null);
+			const done = await relayLines(r.body, push, true).catch(() => null);
 			if (!done || stopper.signal.aborted) return null;
 			await copyOutDirs(push, vm, token, runStart, signal, copiedIn);
 			return done;

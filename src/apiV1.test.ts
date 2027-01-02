@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { V1_ROUTES } from "./apiV1.ts";
@@ -1106,6 +1106,37 @@ describe("the browser routes and the key stay apart", () => {
 		}
 	});
 
+	test("a project-scoped key cannot read a video or its metadata", async () => {
+		const key = await makeKey("read");
+		const t = await alpha.createTask("card with a video");
+		const name = `${"a".repeat(64)}.webm`;
+		await alpha.updateTask(t.id, {
+			videos: [{ name, description: "The camera moves." }],
+		});
+		const dir = await alpha.imagesDir(t.id);
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, name), "clip bytes");
+
+		const videoPath = `/projects/alpha%20one/tasks/${t.id}/videos/${name}`;
+		for (const method of ["GET", "HEAD"]) {
+			const denied = await call(`/api${videoPath}`, {
+				method,
+				headers: { Host: PUBLIC, Authorization: `Bearer ${key.raw}` },
+			});
+			expect(denied.status).toBe(401);
+			const absent = await v1(key, method, `${ALPHA}/${t.id}/videos/${name}`);
+			expect(absent.status).toBe(404);
+		}
+		const allowed = await call(`/api${videoPath}`, {
+			headers: { Host: PUBLIC, "X-API-Key": "admin-key-value" },
+		});
+		expect(allowed.status).toBe(200);
+		expect(await allowed.text()).toBe("clip bytes");
+		const detail = await v1(key, "GET", `${ALPHA}/${t.id}`);
+		expect(detail.status).toBe(200);
+		expect(await detail.text()).not.toContain(name);
+	});
+
 	test("a session and the admin key work next to any Authorization header", async () => {
 		const login = await call("/api/login", {
 			body: { name: "root", password: "api-v1-pass" },
@@ -1161,7 +1192,7 @@ describe("the browser routes and the key stay apart", () => {
 					"content-type": "application/json",
 					Authorization: "Bearer ottr_x",
 				},
-				...(method === "GET" ? {} : { body: "{}" }),
+				...(method === "GET" || method === "HEAD" ? {} : { body: "{}" }),
 			});
 			for (const name of ["get", "has"] as const) {
 				const real = req.headers[name].bind(req.headers);

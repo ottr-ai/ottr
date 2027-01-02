@@ -11,11 +11,21 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+	dirname,
+	extname,
+	isAbsolute,
+	join,
+	relative,
+	resolve,
+	sep,
+} from "node:path";
 import { aptListPath, ensureProjectPackages, parseAptTxt } from "./apt.ts";
 import { childDatabaseEnv } from "./childEnv.ts";
+import { type Dir, openBelow, openDir, readBelow } from "./confine.ts";
 import { memoryTurnEnv } from "./memory.ts";
 import { platform } from "./platform/index.ts";
+import { MAX_PROOF_VIDEO_BYTES } from "./proofVideo.ts";
 import {
 	ensureProjectPython,
 	parseRequirements,
@@ -23,6 +33,7 @@ import {
 } from "./python.ts";
 import { ensureProjectTools, parseToolsJson, toolsListPath } from "./tools.ts";
 import {
+	BOARD_FILES_MAX_BYTES,
 	feedCappedLines,
 	flushCappedLines,
 	type LineCapState,
@@ -722,16 +733,17 @@ export function serveGuest(opts: GuestOptions): Bun.Server<never> {
 		// cap is named, not sent.
 		const settle = async (
 			push: (text: string) => void,
+			root: Dir,
 			exitCode: number | null,
 			stderrTail: string,
 		): Promise<void> => {
 			outcome.dirty = await status();
-			const left = collectBoardFiles(cwd);
+			const left = collectBoardFiles(root);
 			if (left.files.length > 0) outcome.files = left.files;
 			let sent = stderrTail;
 			if (left.skipped.length > 0)
 				sent = tail(
-					`${stderrTail}board files over ${BOARD_FILES_MAX_BYTES} bytes, not sent: ${left.skipped.join(", ")}\n`,
+					`${stderrTail}board files refused or over size limit, not sent: ${left.skipped.map((path) => JSON.stringify(path)).join(", ")}\n`,
 				);
 			finish(push, exitCode, sent);
 		};
@@ -753,9 +765,15 @@ export function serveGuest(opts: GuestOptions): Bun.Server<never> {
 						vm.token,
 					),
 				);
-			const { exitCode, stderrTail } = await runOmp(push, env, cloneHead);
-			await pushIfMoved(cloneHead);
-			await settle(push, exitCode, stderrTail);
+			// Hold the trusted clone before omp can replace its path.
+			const root = openDir(cwd, cwd, {});
+			try {
+				const { exitCode, stderrTail } = await runOmp(push, env, cloneHead);
+				await pushIfMoved(cloneHead);
+				await settle(push, root, exitCode, stderrTail);
+			} finally {
+				root.close();
+			}
 		};
 
 		return ndjson(
@@ -1038,54 +1056,62 @@ if (import.meta.main) {
 	serveGuest({ token });
 }
 
-/** Total raw bytes of the uncommitted files a turn hands back on the done sentinel. */
-export const BOARD_FILES_MAX_BYTES = 16 * 1024 * 1024;
-
 /**
- * The uncommitted files the board reads after a turn: `research-report.md` and every regular
- * file under `shots/` (no symlink followed), worktree-relative with base64 bytes. Files that
- * would push the total past BOARD_FILES_MAX_BYTES are skipped and named in `skipped`.
+ * Return the report and regular files under `shots/` with their relative paths.
+ * Give other files priority over clips within the aggregate cap.
  */
-export function collectBoardFiles(cwd: string): {
+function collectBoardFiles(root: Dir): {
 	files: { path: string; b64: string }[];
 	skipped: string[];
 } {
-	const found: string[] = [];
-	try {
-		if (lstatSync(join(cwd, "research-report.md")).isFile())
-			found.push("research-report.md");
-	} catch {
-		// no report
-	}
-	const walk = (rel: string): void => {
-		let st: Stats;
-		try {
-			st = lstatSync(join(cwd, rel));
-		} catch {
-			return;
-		}
-		if (st.isFile()) found.push(rel);
-		else if (st.isDirectory())
-			for (const name of readdirSync(join(cwd, rel)).sort())
-				walk(`${rel}/${name}`);
-	};
-	walk("shots");
+	const anchor = dirname(root.at("shots"));
 	const files: { path: string; b64: string }[] = [];
 	const skipped: string[] = [];
+	const clips: { path: string; size: number }[] = [];
 	let total = 0;
-	for (const path of found) {
-		let data: Buffer;
-		try {
-			data = readFileSync(join(cwd, path));
-		} catch {
-			continue;
+	const send = (path: string, size: number, limit: number): void => {
+		const max = Math.min(BOARD_FILES_MAX_BYTES - total, limit);
+		let data: Buffer | null = null;
+		if (size <= max) {
+			try {
+				data = readBelow(anchor, join(anchor, path), max);
+			} catch {
+				// The descriptor check can refuse a file that changed after lstat.
+			}
 		}
-		if (total + data.length > BOARD_FILES_MAX_BYTES) {
+		if (data === null) {
 			skipped.push(path);
-			continue;
+			return;
 		}
 		total += data.length;
 		files.push({ path, b64: data.toString("base64") });
-	}
+	};
+	const walk = (parent: Dir, name: string, path: string): void => {
+		try {
+			const st = lstatSync(parent.at(name), { throwIfNoEntry: false });
+			if (!st) return;
+			if (st.isDirectory() && path !== "research-report.md") {
+				const dir = openBelow(parent, name);
+				try {
+					for (const child of dir.list().sort())
+						walk(dir, child, `${path}/${child}`);
+				} finally {
+					dir.close();
+				}
+			} else if (st.isFile()) {
+				const ext = extname(name).toLowerCase();
+				if (ext === ".mp4" || ext === ".webm")
+					clips.push({ path, size: st.size });
+				else send(path, st.size, BOARD_FILES_MAX_BYTES);
+			} else {
+				skipped.push(path);
+			}
+		} catch {
+			skipped.push(path);
+		}
+	};
+	walk(root, "research-report.md", "research-report.md");
+	walk(root, "shots", "shots");
+	for (const clip of clips) send(clip.path, clip.size, MAX_PROOF_VIDEO_BYTES);
 	return { files, skipped };
 }

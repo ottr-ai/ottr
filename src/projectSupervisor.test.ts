@@ -619,6 +619,7 @@ describe("project supervisor", () => {
 				resumeAfter: null,
 				resumeWhenDone: null,
 				shots: [],
+				videos: [],
 				summary: lock,
 				details: "d",
 			});

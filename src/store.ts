@@ -46,6 +46,7 @@ import {
 	RULES_INTERVIEW_MARKER,
 	shortTitle,
 } from "./prompts.ts";
+import { isVideoProof, MAX_PROOF_VIDEOS_PER_CARD } from "./proofVideo.ts";
 import { sumUsageIn, type UsageSum } from "./retro.ts";
 import {
 	isLead,
@@ -106,6 +107,7 @@ import type {
 	TrendingVerdictKind,
 	Turn,
 	TurnKind,
+	VideoProof,
 	WorkCheckBlocker,
 	WorkCheckRun,
 } from "./types.ts";
@@ -457,6 +459,7 @@ interface TaskRow {
 	images: string;
 	pending_images: string;
 	shots: string;
+	videos: string;
 	release_version: string | null;
 	release_notes: string | null;
 	delta_reviews: number;
@@ -846,6 +849,7 @@ function toListedTask(
 		images: parseStringList(r.images),
 		pendingImages: parseStringList(r.pending_images),
 		shots: parseStringList(r.shots),
+		videos: parseVideos(r.videos),
 		releaseVersion: r.release_version,
 		releaseNotes: r.release_notes,
 		deltaReviews: r.delta_reviews,
@@ -1185,6 +1189,23 @@ function parseStringList(raw: string): string[] {
 	}
 }
 
+function parseVideos(raw: string): VideoProof[] {
+	if (raw === "[]") return [];
+	try {
+		const value: unknown = JSON.parse(raw);
+		if (!Array.isArray(value)) return [];
+		const videos: VideoProof[] = [];
+		for (const entry of value) {
+			if (!isVideoProof(entry)) continue;
+			videos.push(entry);
+			if (videos.length === MAX_PROOF_VIDEOS_PER_CARD) break;
+		}
+		return videos;
+	} catch {
+		return [];
+	}
+}
+
 /** One parsed blocker, or null when the entry is wrong-shaped (it drops alone). */
 function parseWorkCheckBlocker(b: unknown): WorkCheckBlocker | null {
 	if (typeof b !== "object" || b === null) return null;
@@ -1451,6 +1472,7 @@ const TASK_COLUMNS: Record<keyof TaskPatch, string> = {
 	images: "images",
 	pendingImages: "pending_images",
 	shots: "shots",
+	videos: "videos",
 	releaseVersion: "release_version",
 	releaseNotes: "release_notes",
 	deltaReviews: "delta_reviews",
@@ -1962,8 +1984,7 @@ function rowToTrendingVerdict(r: TrendingVerdictRow): TrendingVerdict {
 function bindTaskValue(
 	value: string | number | boolean | object | null,
 ): string | number | null {
-	// ponytail: Array.isArray covers exactly the JSON array columns (images, pendingImages, shots, asked, keptFiles); more need a column->serializer map
-	// A plain object (proposalSummary) serializes too; null and the scalars pass through.
+	// Serialize JSON arrays and records; null and the scalars pass through.
 	return Array.isArray(value)
 		? JSON.stringify(value)
 		: typeof value === "boolean"
@@ -3406,6 +3427,13 @@ export class ProjectStore {
 					cols,
 					"sync_gate_log",
 					"ALTER TABLE tasks ADD COLUMN sync_gate_log TEXT NOT NULL DEFAULT '[]'",
+				);
+				// Add videos after both CHECK rebuilds, whose named copies omit it.
+				await ProjectStore.addColumn(
+					db,
+					cols,
+					"videos",
+					"ALTER TABLE tasks ADD COLUMN videos TEXT NOT NULL DEFAULT '[]'",
 				);
 				await ProjectStore.convergeSourceIssues(db, store.queue);
 				await ProjectStore.convergeProposalReasons(db, store.queue);

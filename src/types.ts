@@ -237,6 +237,9 @@ function askOptionOf(entry: unknown): AskOption | null {
 	return typeof description === "string" ? { label, description } : { label };
 }
 
+export type ReportedVideoProof = { path: string; description: string };
+export type VideoProof = { name: string; description: string };
+
 /** Arguments of the agent's successful `report_outcome` tool call. */
 export interface Outcome {
 	status: OutcomeStatus;
@@ -245,6 +248,8 @@ export interface Outcome {
 	question?: string;
 	/** Paths of UI screenshots the agent saved in the worktree. */
 	shots?: string[];
+	/** Video paths and text descriptions from the turn's report. */
+	videos?: ReportedVideoProof[];
 	/** Cards this turn waits for (report_outcome dependsOn): the tracker restarts the card when each is done or cancelled. */
 	dependsOn?: string[];
 	/** Why each reported id waits (docs/specs/project-supervisor.md part 2): id → { kind, text }. */
@@ -771,6 +776,8 @@ export interface Task {
 	pendingImages: string[];
 	/** UI screenshot file names (in the task's images folder) copied from the worktree at settle. */
 	shots: string[];
+	/** Video file names and text descriptions for this card. */
+	videos: VideoProof[];
 	branch: string | null;
 	/** Commit sha the worktree branched from. */
 	base: string | null;
@@ -1838,6 +1845,7 @@ export type TaskCard = Omit<
 	| "syncGateLog"
 	| "workCheckReport"
 	| "gate"
+	| "videos"
 > & {
 	/** Card title: the first session title, else the short prompt line — frozenTitle never returns null. */
 	sessionTitle: string;

@@ -65,6 +65,7 @@ import { platform } from "./platform/index.ts";
 import { ensurePluginSkillsOverlay } from "./pluginSkills.ts";
 import { removeTree } from "./projectTree.ts";
 import { LOST_SESSION } from "./prompts.ts";
+import { isReportedVideos } from "./proofVideo.ts";
 import { requirementsListPath } from "./python.ts";
 import { providerOf } from "./quota.ts";
 import type { DeltaRetry } from "./release.ts";
@@ -1408,6 +1409,7 @@ function isOutcome(v: unknown): v is Outcome {
 		(o.shots === undefined ||
 			(Array.isArray(o.shots) &&
 				o.shots.every((s: unknown) => typeof s === "string"))) &&
+		(o.videos === undefined || isReportedVideos(o.videos)) &&
 		(o.dependsOn === undefined ||
 			(Array.isArray(o.dependsOn) &&
 				o.dependsOn.every((d: unknown) => typeof d === "string"))) &&

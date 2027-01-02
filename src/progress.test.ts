@@ -42,6 +42,7 @@ function done(id: string, project: string, commits: number | null): Task {
 		images: [],
 		pendingImages: [],
 		shots: [],
+		videos: [],
 		branch: null,
 		base: null,
 		worktree: null,

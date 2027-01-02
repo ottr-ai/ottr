@@ -30,6 +30,7 @@ import {
 	rmSync,
 	statSync,
 	symlinkSync,
+	truncateSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
@@ -144,6 +145,7 @@ import {
 	WORK_CHECK_MAX_SENDBACKS,
 	WORK_CHECK_SENDBACK_OPENING,
 } from "./prompts.ts";
+import { MAX_PROOF_VIDEO_BYTES } from "./proofVideo.ts";
 import {
 	PR_GATES,
 	RESOLVE_THREAD_MUTATION,
@@ -1627,6 +1629,159 @@ describe("task routes", () => {
 		expect(ok.status).toBe(200);
 		expect(ok.headers.get("Content-Type")).toBe("image/x-icon");
 		expect(new Uint8Array(await ok.arrayBuffer())).toEqual(ico);
+	});
+
+	describe("the card video route", () => {
+		const bytes = Buffer.from("0123456789".repeat(13_109));
+		const video = {
+			name: `${createHash("sha256").update(bytes).digest("hex")}.mp4`,
+			description: "The camera moves across the room.",
+		};
+
+		async function videoCard() {
+			const task = await store.createTask("card with a video");
+			const dir = await store.imagesDir(task.id);
+			mkdirSync(dir, { recursive: true });
+			writeFileSync(join(dir, video.name), bytes);
+			await store.updateTask(task.id, { videos: [video] });
+			const detail = `/api/projects/p1/tasks/${task.id}`;
+			return { task, detail, path: `${detail}/videos/${video.name}` };
+		}
+
+		function requestVideo(
+			path: string,
+			method: "GET" | "HEAD",
+			range?: string,
+		) {
+			return fetch(new URL(path, server.url), {
+				method,
+				headers: {
+					Host: "127.0.0.1:0",
+					...(range === undefined ? {} : { Range: range }),
+				},
+			});
+		}
+
+		function expectVideoFraming(res: Response, size: number) {
+			const length = res.headers.get("content-length");
+			const transfer = res.headers.get("transfer-encoding");
+			// Bun can use chunked framing for a stream. The body check proves its size.
+			if (length === null) {
+				expect(transfer).toBe("chunked");
+			} else {
+				expect(length).toBe(String(size));
+				expect(transfer).toBeNull();
+			}
+		}
+
+		test("serves full GET and HEAD and keeps metadata in the drawer", async () => {
+			const { task, detail, path } = await videoCard();
+			const full = await requestVideo(path, "GET");
+			const head = await requestVideo(path, "HEAD", "bytes=0-1");
+			for (const res of [full, head]) {
+				expect(res.status).toBe(200);
+				expect(res.headers.get("content-type")).toBe("video/mp4");
+				expect(res.headers.get("content-range")).toBeNull();
+				expect(res.headers.get("accept-ranges")).toBe("bytes");
+				expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+				expect(res.headers.get("cache-control")).toBe("private, no-store");
+			}
+			expectVideoFraming(full, bytes.length);
+			expect(Buffer.from(await full.arrayBuffer()).equals(bytes)).toBe(true);
+			expect(head.headers.get("content-length")).toBe(String(bytes.length));
+			expect(await head.text()).toBe("");
+
+			const drawer = await get(detail);
+			expect(drawer.status).toBe(200);
+			expect(await drawer.json()).toHaveProperty("videos", [video]);
+			app.publishSoon();
+			const state = (await (await get("/api/state")).json()) as StateResponse;
+			const row = state.tasks.find(({ id }) => id === task.id);
+			expect(row).toBeDefined();
+			expect(row).not.toHaveProperty("videos");
+		});
+
+		test("serves only the requested bytes or answers 416", async () => {
+			const { path } = await videoCard();
+			for (const [range, start, end] of [
+				["bytes=65532-131088", 65_532, 131_088],
+				[`bytes=${bytes.length - 2}-`, bytes.length - 2, bytes.length - 1],
+				["bytes=-3", bytes.length - 3, bytes.length - 1],
+				[
+					`Bytes=${bytes.length - 2}-${"9".repeat(320)}`,
+					bytes.length - 2,
+					bytes.length - 1,
+				],
+			] as const) {
+				const res = await requestVideo(path, "GET", range);
+				expect(res.status).toBe(206);
+				expect(res.headers.get("content-range")).toBe(
+					`bytes ${start}-${end}/${bytes.length}`,
+				);
+				expectVideoFraming(res, end - start + 1);
+				const actual = Buffer.from(await res.arrayBuffer());
+				expect(actual.equals(bytes.subarray(start, end + 1))).toBe(true);
+			}
+			for (const range of [
+				`bytes=${bytes.length}-`,
+				"bytes=5-3",
+				"bytes=0-1,4-5",
+				"bytes=-0",
+				"bytes=oops",
+			]) {
+				const res = await requestVideo(path, "GET", range);
+				expect(res.status).toBe(416);
+				expect(res.headers.get("content-range")).toBe(
+					`bytes */${bytes.length}`,
+				);
+				expect(await res.text()).toBe("");
+			}
+			const ignored = await requestVideo(path, "GET", "items=0-1");
+			expect(ignored.status).toBe(200);
+			expect(Buffer.from(await ignored.arrayBuffer()).equals(bytes)).toBe(true);
+		});
+
+		test("requires card membership even when the file exists", async () => {
+			const { detail } = await videoCard();
+			const other = await store.createTask("a different card");
+			const dir = await store.imagesDir(other.id);
+			mkdirSync(dir, { recursive: true });
+			writeFileSync(join(dir, video.name), bytes);
+			const path = `/api/projects/p1/tasks/${other.id}/videos/${video.name}`;
+			const res = await requestVideo(path, "GET");
+			expect(res.status).toBe(404);
+			expect(await errorOf(res)).toBe("unknown video");
+			expect((await requestVideo(path, "HEAD")).status).toBe(404);
+			const invalid = await get(`${detail}/videos/${video.name.toUpperCase()}`);
+			expect(invalid.status).toBe(404);
+		});
+
+		test("refuses a missing, oversized, linked, or non-regular clip", async () => {
+			const task = await store.createTask("unavailable video");
+			const dir = await store.imagesDir(task.id);
+			mkdirSync(dir, { recursive: true });
+			const missing = `${"a".repeat(64)}.webm`;
+			const oversized = `${"b".repeat(64)}.webm`;
+			const link = `${"c".repeat(64)}.webm`;
+			const notFile = `${"d".repeat(64)}.webm`;
+			const names = [missing, oversized, link, notFile];
+			writeFileSync(join(dir, oversized), "");
+			truncateSync(join(dir, oversized), MAX_PROOF_VIDEO_BYTES + 1);
+			const target = join(root, "unrelated-video.webm");
+			writeFileSync(target, "unrelated clip");
+			symlinkSync(target, join(dir, link));
+			mkdirSync(join(dir, notFile));
+			await store.updateTask(task.id, {
+				videos: names.map((name) => ({ name, description: "Unavailable." })),
+			});
+			for (const name of names) {
+				const res = await get(
+					`/api/projects/p1/tasks/${task.id}/videos/${name}`,
+				);
+				expect(res.status).toBe(404);
+				expect(await errorOf(res)).toBe("unknown video");
+			}
+		});
 	});
 
 	test("drawer detail lists saved files and serves them safely", async () => {

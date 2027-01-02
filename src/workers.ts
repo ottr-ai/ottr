@@ -1494,7 +1494,10 @@ function runChildEnv(
 	return env;
 }
 
-/** Memory bound for one accumulated stream line (worker daemon stdout, the board's
+/** Total raw bytes of the uncommitted files the guest sends on the done sentinel. */
+export const BOARD_FILES_MAX_BYTES = 16 * 1024 * 1024;
+
+/** Memory bound for one ordinary stream line (worker daemon stdout, the board's
  * worker stream reader, the VM relay). Counted in UTF-16 characters of the decoded
  * text (within 2x of the wire bytes for any input), far above any real event line.
  * A newline-free line over this size is dropped with a notice line instead of
@@ -1503,18 +1506,27 @@ function runChildEnv(
  * search (OTTR-1035). */
 export const MAX_STREAM_LINE_CHARS = 4 * 1024 * 1024;
 
+const WORKER_DONE_PREFIX = `{"${WORKER_DONE}":`;
+// The base64 files plus JSON, paths and other result fields.
+const MAX_VM_DONE_LINE_CHARS =
+	4 * Math.ceil(BOARD_FILES_MAX_BYTES / 3) + 1024 * 1024;
+
 /** The plain-text loss notice feedCappedLines emits once per dropped oversized
  * line. Not JSON: every sink logs it verbatim into the run log. */
 export const lineDropNotice = (): string =>
 	`[ottr] dropped a stream line over ${MAX_STREAM_LINE_CHARS} characters; the rest of the line is skipped`;
 
-/** Line-splitting state of one stream: the unterminated tail, bounded by
- * MAX_STREAM_LINE_CHARS, and whether the reader is inside a dropped oversized line.
- * `ending` holds the last characters of that line while it can be omp's closing event. */
+/** Line-splitting state of one stream: the bounded tail and whether the reader
+ * is inside a dropped oversized line. `ending` holds the last characters of
+ * that line while it can be omp's closing event. */
 export interface LineCapState {
 	partial: string;
 	dropping: boolean;
 	ending?: string;
+	/** Only a microVM turn result stream can carry the larger done sentinel. */
+	vmResult?: boolean;
+	/** Prefix match cached for a partial line so later chunks need no rescan. */
+	vmDoneLine?: boolean;
 }
 
 const CLOSING_EVENT = '{"type":"agent_end",';
@@ -1522,8 +1534,31 @@ const CLOSING_EVENT = '{"type":"agent_end",';
 /** Enough characters for all flags behind the messages of a closing event. */
 const ENDING_CHARS = 256;
 
-const lastChars = (a: string, b: string): string =>
-	(a.slice(-ENDING_CHARS) + b.slice(-ENDING_CHARS)).slice(-ENDING_CHARS);
+const lastChars = (a: string, b: string, start: number, end: number): string =>
+	(
+		a.slice(-ENDING_CHARS) + b.slice(Math.max(start, end - ENDING_CHARS), end)
+	).slice(-ENDING_CHARS);
+
+/** Checks a prefix across the tail and the new segment without joining them. */
+function startsLineWith(
+	partial: string,
+	chunk: string,
+	start: number,
+	end: number,
+	prefix: string,
+): boolean {
+	if (partial.length === 0)
+		return end - start >= prefix.length && chunk.startsWith(prefix, start);
+	if (partial.length >= prefix.length) return partial.startsWith(prefix);
+	if (
+		end - start < prefix.length - partial.length ||
+		!prefix.startsWith(partial)
+	)
+		return false;
+	for (let i = partial.length; i < prefix.length; i++, start++)
+		if (chunk.charCodeAt(start) !== prefix.charCodeAt(i)) return false;
+	return true;
+}
 
 /** omp's closing event without its messages, or null when `ending` shows no end mark. That
  * event repeats the whole conversation, so a run that read many pictures ends with an
@@ -1538,8 +1573,8 @@ function closingEvent(ending: string): string | null {
 
 /** Feeds one decoded chunk through `line` a full line at a time, with a per-line cap.
  * The newline search runs over the new chunk only, never a rescan of the accumulated
- * tail. A line whose accumulation would pass MAX_STREAM_LINE_CHARS is dropped: the
- * tail is discarded, `dropped` fires once, the rest of that line is skipped up to its
+ * tail. A line whose accumulation would exceed its cap is dropped: the tail is
+ * discarded, `dropped` fires once, the rest of that line is skipped up to its
  * newline (in this chunk or a later one), and following lines are kept. Of an oversized
  * closing event, `line` gets the short form (closingEvent). Every stdout
  * and event stream reader feeds through this, so one oversized line can neither grow
@@ -1551,42 +1586,53 @@ export function feedCappedLines(
 	dropped: () => void,
 ): void {
 	/** Takes the next part of an oversized line; its first part starts the drop. */
-	const skip = (text: string): void => {
+	const skip = (start: number, end: number, vmDone: boolean): void => {
 		if (cap.dropping) {
-			if (cap.ending !== undefined) cap.ending = lastChars(cap.ending, text);
+			if (cap.ending !== undefined)
+				cap.ending = lastChars(cap.ending, chunk, start, end);
 			return;
 		}
-		const n = CLOSING_EVENT.length;
-		if ((cap.partial.slice(0, n) + text.slice(0, n)).startsWith(CLOSING_EVENT))
-			cap.ending = lastChars(cap.partial, text);
+		if (
+			!vmDone &&
+			startsLineWith(cap.partial, chunk, start, end, CLOSING_EVENT)
+		)
+			cap.ending = lastChars(cap.partial, chunk, start, end);
 		cap.partial = "";
 		cap.dropping = true;
 		dropped();
 	};
-	const oversized = (text: string): boolean =>
-		cap.dropping || cap.partial.length + text.length > MAX_STREAM_LINE_CHARS;
-	let start = 0;
-	for (;;) {
-		const end = chunk.indexOf("\n", start);
-		if (end === -1) break;
-		const seg = chunk.slice(start, end);
-		if (oversized(seg)) {
-			skip(seg);
+	for (let start = 0; start < chunk.length; ) {
+		const newline = chunk.indexOf("\n", start);
+		const end = newline === -1 ? chunk.length : newline;
+		const vmDone =
+			cap.vmResult === true &&
+			!cap.dropping &&
+			(cap.partial.length >= WORKER_DONE_PREFIX.length
+				? cap.vmDoneLine === true
+				: startsLineWith(cap.partial, chunk, start, end, WORKER_DONE_PREFIX));
+		const limit = vmDone ? MAX_VM_DONE_LINE_CHARS : MAX_STREAM_LINE_CHARS;
+		if (cap.dropping || cap.partial.length + end - start > limit) {
+			skip(start, end, vmDone);
+			if (newline === -1) return;
 			cap.dropping = false; // the dropped line ends here; keep the next
 			const closing =
 				cap.ending === undefined ? null : closingEvent(cap.ending);
 			cap.ending = undefined;
 			if (closing !== null) line(closing);
 		} else {
-			line(cap.partial ? cap.partial + seg : seg);
+			const seg =
+				start === 0 && newline === -1 ? chunk : chunk.slice(start, end);
+			const text = cap.partial ? cap.partial + seg : seg;
+			if (newline === -1) {
+				cap.partial = text;
+				if (cap.vmResult) cap.vmDoneLine = vmDone;
+				return;
+			}
+			line(text);
 			cap.partial = "";
 		}
 		start = end + 1;
 	}
-	const rest = start === 0 ? chunk : chunk.slice(start);
-	if (!rest) return;
-	if (oversized(rest)) skip(rest);
-	else cap.partial += rest;
 }
 
 /** End-of-stream flush for feedCappedLines: emits the bounded unterminated tail as
@@ -2088,12 +2134,13 @@ async function consumeRun(
 	sink: RunSink,
 	finish: (r: RunResult) => void,
 	settled: () => boolean,
+	vmResult: boolean,
 ): Promise<void> {
 	const body = res.body;
 	if (body === null) throw new Error(`worker ${url} answered 200 with no body`);
 	const reader = body.getReader();
 	const dec = new TextDecoder();
-	const cap: LineCapState = { partial: "", dropping: false };
+	const cap: LineCapState = { partial: "", dropping: false, vmResult };
 	// A line after the sentinel in the same chunk is dropped, as the inline scan did:
 	// settleSentinel ends the run, so nothing may reach the sink behind it.
 	let sent = false;
@@ -2105,7 +2152,7 @@ async function consumeRun(
 			settleSentinel(sentinel, sink, url, finish);
 			return;
 		}
-		sink.line(raw);
+		sink.line(raw.length > MAX_STREAM_LINE_CHARS ? lineDropNotice() : raw);
 	};
 	let lost: string | undefined;
 	try {
@@ -2185,9 +2232,11 @@ export function runWorker(
 
 	(async () => {
 		let res: Response;
+		let vmResult: boolean;
 		try {
 			const request = await req;
 			if (controller.signal.aborted) return;
+			vmResult = request.vm !== undefined;
 			res = await dispatchRun(url, request, target, controller);
 		} catch (err) {
 			if (controller.signal.aborted) return; // kill() already settled
@@ -2200,7 +2249,15 @@ export function runWorker(
 		}
 		resolveAccepted(true);
 
-		await consumeRun(url, res, controller, sink, finish, () => settled);
+		await consumeRun(
+			url,
+			res,
+			controller,
+			sink,
+			finish,
+			() => settled,
+			vmResult,
+		);
 	})().catch(fail);
 
 	return {

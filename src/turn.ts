@@ -163,6 +163,7 @@ import {
 	workCheckOpenBlockers,
 	workPrompt,
 } from "./prompts.ts";
+import { collectProofVideos } from "./proofVideo.ts";
 import { auditProvisioned, rulesDirEntries } from "./provision.ts";
 import type { commentOnPullRequest, openPullRequest } from "./prs.ts";
 import { providerBlocked, providerOf, usageReset } from "./quota.ts";
@@ -330,6 +331,7 @@ import type {
 	Task,
 	Turn,
 	TurnKind,
+	VideoProof,
 } from "./types.ts";
 import {
 	askAnswerLine,
@@ -2539,6 +2541,7 @@ export type TurnSettle = {
 	fromMain: boolean;
 	finishedCleanly: boolean;
 	shots: string[] | undefined;
+	videos: VideoProof[] | undefined;
 	// merge ship state
 	pushError: string | null;
 	pushRejected: boolean;
@@ -10313,6 +10316,7 @@ export function createTurnLoop(
 			fromMain: false,
 			finishedCleanly: false,
 			shots: undefined,
+			videos: undefined,
 			pushError: null,
 			pushRejected: false,
 			pushOutput: null,
@@ -10366,6 +10370,7 @@ export function createTurnLoop(
 		if (await settleKilledRun(st)) return true;
 		await analyzeTurnTree(st);
 		await adoptTurnShots(st);
+		await adoptTurnVideos(st);
 		// OTTR-1444: a review or release turn's Stryker caches outlive the worktree —
 		// copy the newer reports/stryker-incremental*.json files back BEFORE the
 		// untracked sweep below moves them into quarantine: on the project's first
@@ -10780,6 +10785,27 @@ export function createTurnLoop(
 		}
 	}
 
+	async function adoptTurnVideos(st: TurnSettle): Promise<void> {
+		const reported = st.result.outcome?.videos;
+		if (!reported?.length) return;
+		let dir: string;
+		try {
+			dir = await st.store.imagesDir(st.id);
+		} catch {
+			await st.log("! videos: could not locate the task media directory");
+			return;
+		}
+		st.videos = await collectProofVideos({
+			worktree: st.loc.wt,
+			anchor: worktreeAnchor(st.e.path, st.loc.wt),
+			dataRoot: st.store.dataRoot,
+			dir,
+			existing: st.task.videos,
+			reported,
+			log: st.log,
+		});
+	}
+
 	/** Seeds the dedup state with what the card already stores; pruned or absent shots
 	 * contribute nothing. */
 	async function seedStoredShots(
@@ -10822,7 +10848,12 @@ export function createTurnLoop(
 		) {
 			const tracked = new Set(await ops.trackedFiles(st.loc.wt, "shots"));
 			return readdirSync(join(st.loc.wt, "shots"), { withFileTypes: true })
-				.filter((d) => d.isFile() && !tracked.has(`shots/${d.name}`))
+				.filter(
+					(d) =>
+						d.isFile() &&
+						!/\.(mp4|webm)$/i.test(d.name) &&
+						!tracked.has(`shots/${d.name}`),
+				)
 				.map((d) => [`shots/${d.name}`, join(st.loc.wt, "shots", d.name)]);
 		}
 		return [];
@@ -16197,6 +16228,7 @@ Do not push: the server pushes with its stored credentials.`;
 			// stays on the PR head and a new run attempt can get a fresh reply.
 			...(st.ciIdleSha !== null ? { pushSha: st.ciIdleSha } : {}),
 			shots: st.shots,
+			videos: st.videos,
 			pendingPrompt: next.pendingPrompt, // undefined keeps the column: only classify's automatic continue sets it
 			// Authorship rides only when the prompt is actually written; classify's
 			// automatic continue is the board's own voice.

@@ -16,6 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { aptListPath } from "./apt.ts";
+import { MAX_PROOF_VIDEO_BYTES } from "./proofVideo.ts";
 import { requirementsListPath } from "./python.ts";
 import fc from "./test/properties.ts";
 import { buildToolsPath, parseToolsJson, toolsListPath } from "./tools.ts";
@@ -77,14 +78,19 @@ writeFileSync(
 process.stdout.write('{"type":"wrote"}\\n');`,
 );
 
-// Fake omp: leaves a research report, a screenshot, and an unrelated untracked file.
+// Fake omp: leaves a report, a screenshot, a nested clip, and an unrelated file.
 const boardFilesPath = join(dir, "board-files-omp.js");
+const boardClipHex = "00000018667479706d703432000000006d70343269736f6d";
 writeFileSync(
 	boardFilesPath,
 	`const fs = require("node:fs");
 fs.writeFileSync("research-report.md", "# Findings\\n");
-fs.mkdirSync("shots");
+fs.mkdirSync("shots/0-clips", { recursive: true });
 fs.writeFileSync("shots/a.png", Buffer.from([137, 80, 78, 71]));
+fs.writeFileSync("shots/0-clips/proof.mp4", Buffer.from("${boardClipHex}", "hex"));
+if (process.argv[2] === "oversized") {
+	fs.truncateSync("shots/0-clips/proof.mp4", ${MAX_PROOF_VIDEO_BYTES + 1});
+}
 fs.writeFileSync("notes.txt", "scratch\\n");`,
 );
 
@@ -349,7 +355,7 @@ describe("POST /run", () => {
 		expect(existsSync(join(agentDir, "models.yml"))).toBe(false);
 	}, 30_000);
 
-	test("research-report.md and shots/ ride vm.files; other untracked files do not", async () => {
+	test("the report, screenshot, and nested clip ride vm.files in that order", async () => {
 		const branch = "ott/t-files";
 		const bare = makeRemote(branch);
 		const url = start();
@@ -368,7 +374,31 @@ describe("POST /run", () => {
 				path: "shots/a.png",
 				b64: Buffer.from([137, 80, 78, 71]).toString("base64"),
 			},
+			{
+				path: "shots/0-clips/proof.mp4",
+				b64: Buffer.from(boardClipHex, "hex").toString("base64"),
+			},
 		]);
+	}, 30_000);
+
+	test("an oversized clip is named and does not displace the screenshot", async () => {
+		const branch = "ott/t-big-clip";
+		const bare = makeRemote(branch);
+		const url = start();
+		const { done } = await runTurn(url, {
+			gitUrl: bare,
+			branch,
+			argv: [boardFilesPath, "oversized"],
+		});
+		expect(done.exitCode).toBe(0);
+		expect(done.vm.files?.map((file) => file.path)).toEqual([
+			"research-report.md",
+			"shots/a.png",
+		]);
+		expect(done.vm.files?.[1]?.b64).toBe(
+			Buffer.from([137, 80, 78, 71]).toString("base64"),
+		);
+		expect(done.stderrTail).toContain('"shots/0-clips/proof.mp4"');
 	}, 30_000);
 
 	test("a missing branch ends with exit 1, the git error, and no omp", async () => {

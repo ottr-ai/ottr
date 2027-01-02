@@ -124,7 +124,10 @@ try {
   assert.equal(first.id, 'z-first');
   assert.equal(first.prompt, "O'Brien λ\nprompt");
   assert.equal(first.revision, 1);
+  assert.deepEqual(first.videos, []);
+  const videos = [{ name: 'a'.repeat(64) + '.mp4', description: "O'Brien's camera turns λ." }];
   await store.updateTask(first.id, {
+    videos,
     images: ['λ.png', "O'Brien.png"], research: true, starred: true,
     queuedAt: null, report: 'committed',
   });
@@ -259,6 +262,7 @@ try {
   await store.close();
   store = await ProjectStore.open(project);
   assert.equal(await store.getTaskReport(first.id), 'committed');
+  assert.deepEqual((await store.getTask(first.id)).videos, videos);
   assert.equal((await store.listTurns(first.id))[0].id, turn.id);
   const afterDelete = await store.createTask('after deleted maximum', null, 'work', 'b-tie-third');
   await store.transaction(() => store.db.run('UPDATE tasks SET created_at = ? WHERE id = ?', [9000000000000, afterDelete.id]));
@@ -326,11 +330,11 @@ try {
         const expectedVersions = Array.from({ length: projectMigrationCount }, (_, index) => ({ version: index + 1 }));
         assert.deepEqual(Array.from(await upgradeDb.query('SELECT version FROM schema_migrations ORDER BY version').all()), expectedVersions);
         const legacyTasks = [
-          { id: 'legacy-issue', prompt: 'preserved prompt', source_issue: '7' },
-          { id: 'legacy-jira', prompt: 'preserved prompt', source_issue: 'C-1' },
-          { id: 'legacy-plain', prompt: 'preserved prompt', source_issue: null },
+          { id: 'legacy-issue', prompt: 'preserved prompt', source_issue: '7', videos: '[]' },
+          { id: 'legacy-jira', prompt: 'preserved prompt', source_issue: 'C-1', videos: '[]' },
+          { id: 'legacy-plain', prompt: 'preserved prompt', source_issue: null, videos: '[]' },
         ];
-        const taskQuery = 'SELECT id, prompt, source_issue FROM tasks ORDER BY id';
+        const taskQuery = 'SELECT id, prompt, source_issue, videos FROM tasks ORDER BY id';
         assert.deepEqual(Array.from(await upgradeDb.query(taskQuery).all()), legacyTasks);
         const alert = {
           number: 17, rule: 'rule λ', task_id: 'legacy-issue', severity: 'high',

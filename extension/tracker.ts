@@ -26,6 +26,7 @@ import {
 	projectTreeRef,
 	removeTree,
 } from "../src/projectTree.ts";
+import { isReportedVideos } from "../src/proofVideo.ts";
 // report_outcome's resume fields: a leaf module (no imports), shared with the board's
 // settle, so the turn refuses exactly what the board would park on (OTTR-1474).
 import {
@@ -79,6 +80,7 @@ interface ZodBuilder {
 }
 interface ReportParams {
 	status: string;
+	videos?: unknown;
 	dependsOn?: unknown;
 	dependsWhy?: unknown;
 	resumeAfter?: unknown;
@@ -1673,6 +1675,21 @@ export default function (host: Pi) {
 				.describe(
 					"Worktree-relative paths of the screenshots that prove a visible UI change (save them under shots/); the board shows them on the card",
 				),
+			videos: z
+				.array(
+					z.object({
+						path: z.string().describe("Worktree-relative file path"),
+						description: z
+							.string()
+							.describe(
+								"Plain-text alternative that describes what changes during playback",
+							),
+					}),
+				)
+				.optional()
+				.describe(
+					"Optional short, silent MP4 or WebM clips (5–15 seconds). Save up to two files under shots/. Each file has a 6 MiB limit. Clips do not replace required screenshots.",
+				),
 			dependsOn: z
 				.array(z.string())
 				.optional()
@@ -1723,6 +1740,10 @@ export default function (host: Pi) {
 		async execute(toolCallId: string, params: ReportParams) {
 			const bridge = evalBridgeRefusal(toolCallId, "report_outcome");
 			if (bridge !== null) return textResult(bridge);
+			if (params.videos !== undefined && !isReportedVideos(params.videos))
+				throw new Error(
+					"Pass videos as an array of up to two {path, description} entries. Use a nonblank path of at most 512 characters and a nonblank description of at most 300 characters.",
+				);
 			// The dependsOn self-refusal before
 			// anything records: a thrown error is not recorded, so the agent fixes the
 			// ids and calls the tool again.

@@ -64,7 +64,10 @@ import {
 	VM_VALIDATE,
 } from "./vmValidateShared.ts";
 import {
+	lineDropNotice,
+	MAX_STREAM_LINE_CHARS,
 	type ProvisionLists,
+	type VmOutcome,
 	type VmSpec,
 	WORKER_DONE,
 	type WorkerRequest,
@@ -613,6 +616,41 @@ describe("vm-runner /run", () => {
 				readdirSync(join(r.stateDir, "runs")).length === 0,
 			"run dir cleanup",
 		);
+	});
+
+	test("relays a large terminal file but drops oversized ordinary guest output", async () => {
+		const file = {
+			path: "shots/proof.mp4",
+			b64: "AAEC".repeat(MAX_STREAM_LINE_CHARS / 4 + 1),
+		};
+		const done = {
+			...DONE_OK,
+			vm: { ...DONE_OK.vm, files: [file] },
+		};
+		const r = startRunner({
+			script: {
+				run: () =>
+					ndjson(
+						"x".repeat(MAX_STREAM_LINE_CHARS + 1),
+						JSON.stringify({ [WORKER_DONE]: { b64: file.b64 } }),
+						'{"type":"tick"}',
+						JSON.stringify({ [WORKER_DONE]: done }),
+					),
+			},
+		});
+		const res = await post(r.url, "/run", request());
+		expect(res.status).toBe(200);
+		const text = await res.text();
+		const notices = `${lineDropNotice()}\n`.repeat(2);
+		expect(
+			text.startsWith(`${notices}{"type":"tick"}\n{"${WORKER_DONE}":`),
+		).toBe(true);
+		const result = sentinelOf(text);
+		expect(result?.exitCode).toBe(0);
+		const relayed = (result?.vm as VmOutcome | undefined)?.files?.[0];
+		expect(relayed?.path).toBe(file.path);
+		expect(relayed?.b64 === file.b64).toBe(true);
+		await until(() => r.recs[0]?.killed === true, "vm kill");
 	});
 
 	test("the delivered githubReadEnv reaches the guest env after the strip; ambient names do not", async () => {

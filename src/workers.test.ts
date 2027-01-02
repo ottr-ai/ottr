@@ -33,6 +33,7 @@ import {
 	type TurnIdentity,
 } from "./turnUid.ts";
 import {
+	BOARD_FILES_MAX_BYTES,
 	chooseWorkerUrl,
 	detachedRuns,
 	feedCappedLines,
@@ -6196,6 +6197,48 @@ describe("feedCappedLines", () => {
 		expect(cap.dropping).toBe(false);
 	});
 
+	test("only an exact VM done prefix permits a fragmented oversized line", () => {
+		const prefix = `{"${WORKER_DONE}":`;
+		const filler = "x".repeat(MAX_STREAM_LINE_CHARS + 1);
+		return fc.assert(
+			fc.property(
+				fc.integer({ min: 0, max: prefix.length }),
+				fc.integer({ min: 0, max: prefix.length - 1 }),
+				(cut, changed) => {
+					const near = `${prefix.slice(0, changed)}?${prefix.slice(changed + 1)}`;
+					const cap = { partial: "", dropping: false, vmResult: true };
+					const out: string[] = [];
+					const drop = () => out.push("<dropped>");
+					for (const text of [
+						near.slice(0, cut),
+						near.slice(cut),
+						filler,
+						"\nok\n",
+					])
+						feedCappedLines(cap, text, emit(out), drop);
+					expect(out).toEqual(["<dropped>", "ok"]);
+				},
+			),
+		);
+	});
+
+	test("drops a VM done line one character over its cap even with a split prefix", () => {
+		const prefix = `{"${WORKER_DONE}":`;
+		const chunk = "A".repeat(1024 * 1024);
+		const limit = 4 * Math.ceil(BOARD_FILES_MAX_BYTES / 3) + chunk.length;
+		const cap = { partial: "", dropping: false, vmResult: true };
+		const out: string[] = [];
+		const feed = (text: string) =>
+			feedCappedLines(cap, text, emit(out), () => out.push("<dropped>"));
+		feed(prefix.slice(0, -1));
+		feed(prefix.slice(-1));
+		for (let left = limit - prefix.length; left > 0; left -= chunk.length)
+			feed(chunk.slice(0, left));
+		expect(cap.partial.length).toBe(limit);
+		feed("A\nok\n");
+		expect(out).toEqual(["<dropped>", "ok"]);
+	});
+
 	test("an oversized closing event keeps its end mark, wherever the chunks are cut", () => {
 		const picture = "x".repeat(MAX_STREAM_LINE_CHARS);
 		// The form that omp 19.8 writes (toWireEvent): the flags stand behind the messages.
@@ -6367,6 +6410,88 @@ describe("stream line cap", () => {
 		const growth = rssPeak - rssBefore;
 		expect(growth).toBeLessThan(MAX_STREAM_LINE_CHARS + 24 * 1024 * 1024);
 	}, 60_000);
+
+	test.each(["vm", "classic"] as const)(
+		"the board keeps a large file on the done record only for a VM request (%s)",
+		async (mode) => {
+			const b64 = "AAEC".repeat(MAX_STREAM_LINE_CHARS / 4 + 1);
+			const path = "shots/proof.mp4";
+			const terminal = JSON.stringify({
+				[WORKER_DONE]: {
+					exitCode: 0,
+					stderrTail: "",
+					vm: {
+						head: null,
+						dirty: [],
+						pushError: null,
+						files: [{ path, b64 }],
+					},
+				},
+			});
+			const parts = [
+				"x".repeat(MAX_STREAM_LINE_CHARS + 1),
+				"\n",
+				`${JSON.stringify({ [WORKER_DONE]: { b64 } })}\n`,
+				'{"type":"after-flood"}\n',
+				terminal.slice(0, 7),
+				terminal.slice(7),
+				"\n",
+			];
+			const enc = new TextEncoder();
+			const server = Bun.serve({
+				port: 0,
+				fetch: () =>
+					new Response(
+						new ReadableStream<Uint8Array>({
+							pull(c) {
+								const part = parts.shift();
+								if (part === undefined) c.close();
+								else c.enqueue(enc.encode(part));
+							},
+						}),
+					),
+			});
+			servers.push(server);
+			const req: WorkerRequest = {
+				id: "large-done",
+				argv: [],
+				cwd: dir,
+				stdin: "",
+				env: {},
+			};
+			if (mode === "vm")
+				req.vm = {
+					project: "proj",
+					taskId: "P-1",
+					branch: "ott/p-1",
+					base: "main",
+					boardUrl: "http://board.test",
+					token: "",
+					providers: [],
+					hindsight: false,
+					layerDir: null,
+					copyIn: [],
+					copyOut: [],
+				};
+			const sink = fakeSink();
+			const result = await runWorker(
+				Promise.resolve(req),
+				{ urls: [server.url.origin] },
+				sink,
+			).done;
+			const vm = mode === "vm";
+			expect(result.exitCode).toBe(vm ? 0 : null);
+			expect(result.workerLost === true).toBe(!vm);
+			expect(result.vm?.files?.[0]?.path).toBe(vm ? path : undefined);
+			expect(result.vm?.files?.[0]?.b64 === b64).toBe(vm);
+			expect(sink.lines.slice(1)).toEqual([
+				`${lineDropNotice()}\n`,
+				`${lineDropNotice()}\n`,
+				'{"type":"after-flood"}\n',
+				...(vm ? [] : [`${lineDropNotice()}\n`]),
+			]);
+		},
+	);
 
 	test("a normal event line after a dropped oversized line still reaches sink.line", async () => {
 		const server = floodServer(MAX_STREAM_LINE_CHARS + 1024 * 1024);

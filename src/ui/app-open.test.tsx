@@ -292,6 +292,7 @@ const fetchMock = (async (input: RequestInfo | URL) => {
 				diffFiles: null,
 				worktreeFiles: [],
 				shots: [],
+				videos: [],
 				workCheckLog: [],
 				images: [],
 				pendingImages: [],
@@ -395,6 +396,7 @@ const oldTaskView = {
 	gate: null,
 	worktreeFiles: [],
 	shots: [],
+	videos: [],
 	images: [],
 	pendingImages: [],
 	keptFiles: [],
@@ -503,6 +505,55 @@ async function expectOldTaskRetryAfter(
 // --- old Done task details --------------------------------------------------
 
 // --- tests ------------------------------------------------------------------
+
+test("the drawer shows both proof types and opens the screenshot", async () => {
+	const shot = "drawer.png";
+	const name = `${"a".repeat(64)}.webm`;
+	const description = "The <panel> expands to reveal two rows.";
+	await withOldTaskFixture(
+		async () =>
+			jsonResponse({
+				...oldTaskView,
+				shots: [shot],
+				videos: [{ name, description }],
+			}),
+		async () => {
+			await mountAt(oldTaskPath, oldTaskDrawerLoaded);
+			const screenshot = drawer()?.querySelector<HTMLButtonElement>(
+				"#drawer-shots button",
+			);
+			const video = drawer()?.querySelector<HTMLVideoElement>(
+				"#drawer-videos video",
+			);
+			expect(screenshot).not.toBeNull();
+			expect(video).not.toBeNull();
+			expect(video?.getAttribute("src")).toBe(
+				`${oldTaskDetailUrl}/videos/${name}`,
+			);
+			expect(video?.hasAttribute("controls")).toBe(true);
+			expect(video?.hasAttribute("autoplay")).toBe(false);
+			expect(video?.getAttribute("preload")).toBe("none");
+			const caption = document.getElementById(
+				video?.getAttribute("aria-describedby") ?? "",
+			);
+			expect(caption?.textContent).toBe(description);
+
+			await act(async () => {
+				video?.dispatchEvent(new window.Event("error") as unknown as Event);
+			});
+			expect(
+				drawer()?.querySelector("#drawer-videos [role=status]")?.textContent,
+			).toContain("This video cannot play.");
+
+			await click(screenshot!);
+			expect(
+				document
+					.querySelector("dialog.lightbox[open] img")
+					?.getAttribute("src"),
+			).toBe(`${oldTaskDetailUrl}/images/${shot}`);
+		},
+	);
+});
 
 test("the bell opens another project's card and the board follows it", async () => {
 	await mountAt("/projects/alpha");

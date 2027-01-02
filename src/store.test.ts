@@ -3394,6 +3394,36 @@ describe("proposal summary column", () => {
 	});
 });
 
+describe("video proof column", () => {
+	test("reads only the first four valid clips in stored order", async () => {
+		const store = await open(join(root, "video-proof-validation"));
+		try {
+			const { id } = await store.createTask("video proof");
+			for (const videos of ["not JSON", {}]) {
+				await store.updateTask(id, { videos: videos as never });
+				expect((await store.getTask(id))?.videos).toEqual([]);
+			}
+			await fc.assert(
+				fc.asyncProperty(
+					fc.array(fc.boolean(), { maxLength: 10 }),
+					async (validity) => {
+						const clips = validity.map((valid, index) => ({
+							name: `${index.toString(16).padStart(64, "0")}.mp4`,
+							description: valid ? `The camera turns in clip ${index}.` : "",
+						}));
+						await store.updateTask(id, { videos: clips });
+						expect((await store.getTask(id))?.videos).toEqual(
+							clips.filter((_, index) => validity[index]).slice(0, 4),
+						);
+					},
+				),
+			);
+		} finally {
+			await store.close();
+		}
+	});
+});
+
 describe("merge_batch column (OTTR-1758)", () => {
 	test("an older database converges, and the list round-trips after a reopen", async () => {
 		const dir = join(root, "merge-batch-legacy");
@@ -5510,6 +5540,9 @@ describe("preparing migration", () => {
 		findingsCheckedAt: 123,
 		gate: { hash: null, seen: null, fails: 2, sig: null, parked: true },
 		uncommittedFiles: ["src/retained.ts"],
+		videos: [
+			{ name: `${"a".repeat(64)}.webm`, description: "The camera turns left." },
+		],
 	};
 	const laterSettings = {
 		displayName: "Migrated board",
@@ -5627,6 +5660,7 @@ describe("preparing migration", () => {
 		const store = await open(dir);
 		expect((await store.getTask("seed1"))?.title).toBe("seeded");
 		expect((await store.getTask("seed1"))?.state).toBe("running");
+		expect((await store.getTask("seed1"))?.videos).toEqual([]);
 		// The old CHECK rejected exactly this write — the crash from the screenshot.
 		await store.updateTask("seed1", { state: "preparing" });
 		expect((await store.getTask("seed1"))?.state).toBe("preparing");
@@ -5667,6 +5701,7 @@ describe("preparing migration", () => {
 				"stage IN ('todo','in_progress','merging','done')",
 			),
 		);
+		db.exec("ALTER TABLE tasks DROP COLUMN videos");
 		db.exec(
 			`INSERT INTO tasks (id, title, stage, state, created_at, updated_at, topic, work_check_log, queued_at)
 				VALUES ('seed1', 'parked idea', 'todo', 'queued', 1, 1, 'auth', '[]', 5)`,
@@ -5678,6 +5713,7 @@ describe("preparing migration", () => {
 		expect((await store.getTask("seed1"))?.topic).toBe("auth");
 		expect((await store.getTask("seed1"))?.queuedAt).toBe(5);
 		expect((await store.getTask("seed1"))?.workCheckLog).toEqual([]);
+		expect((await store.getTask("seed1"))?.videos).toEqual([]);
 		// The old CHECK rejected exactly this write.
 		await store.updateTask("seed1", { stage: "backlog", state: "idle" });
 		expect((await store.getTask("seed1"))?.stage).toBe("backlog");

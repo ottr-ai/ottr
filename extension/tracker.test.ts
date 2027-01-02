@@ -259,6 +259,56 @@ describe("report_outcome tool", () => {
 		);
 	});
 
+	const clip = { path: "shots/clip.webm", description: "The camera turns." };
+
+	test("declares video entries with a path and a description", () => {
+		const schema = fakePi().report_outcome?.parameters?.videos as {
+			element: Record<string, unknown>;
+		};
+		expect(Object.keys(schema.element)).toEqual(["path", "description"]);
+	});
+
+	test("records an outcome with screenshots and videos", async () => {
+		const tools = await freshTools();
+		currentSessionName = "Show the camera turn";
+		expect(
+			text(
+				await tools.report_outcome!.execute("t1", {
+					status: "ready",
+					summary: "done",
+					shots: ["shots/frame.png"],
+					videos: [clip],
+				}),
+			),
+		).toBe("Outcome recorded: ready");
+	});
+
+	test.each([
+		{ label: "null", videos: null },
+		{ label: "not an array", videos: clip },
+		{ label: "not an object entry", videos: [clip.path] },
+		{ label: "too many entries", videos: [clip, clip, clip] },
+		{ label: "blank path", videos: [{ ...clip, path: " " }] },
+		{ label: "long path", videos: [{ ...clip, path: "a".repeat(513) }] },
+		{ label: "missing description", videos: [{ path: clip.path }] },
+		{
+			label: "long description",
+			videos: [{ ...clip, description: "a".repeat(301) }],
+		},
+	])("does not record an outcome with videos: $label", async ({ videos }) => {
+		const tools = await freshTools();
+		currentSessionName = "Show the camera turn";
+		await expect(
+			tools.report_outcome!.execute("t1", {
+				status: "ready",
+				summary: "done",
+				videos,
+			}),
+		).rejects.toThrow("Pass videos as an array");
+		const stop = stopHandlers[0]?.() as { decision?: string } | undefined;
+		expect(stop?.decision).toBe("block");
+	});
+
 	test("declares dependsOn with a hint naming the hold behavior", () => {
 		const tools = fakePi().report_outcome;
 		const params = tools?.parameters ?? {};
@@ -2046,6 +2096,7 @@ describe("arch-review changed-line coverage", () => {
 			"details",
 			"question",
 			"shots",
+			"videos",
 			"dependsOn",
 			"dependsWhy",
 			"prBody",

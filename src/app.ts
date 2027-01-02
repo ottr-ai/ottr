@@ -354,6 +354,8 @@ import {
 	workCheckSendBackDirection,
 	workCheckSplitPrompt,
 } from "./prompts.ts";
+import { videoProofMime } from "./proofVideo.ts";
+import { proofVideoResponse } from "./proofVideoResponse.ts";
 import {
 	asRecord,
 	createPrWatcher,
@@ -6704,6 +6706,9 @@ export async function createApp(deps: AppDeps) {
 		return null;
 	}
 
+	const isApiRead = (req: Request): boolean =>
+		req.method === "GET" || req.method === "HEAD";
+
 	/** Guards every /api request (host allowlist + auth wall); wraps handlers so unexpected errors become 500. */
 	function api(
 		req: BunRequest,
@@ -6748,8 +6753,8 @@ export async function createApp(deps: AppDeps) {
 			const refused = hostedRefusal(deps.hosted, req);
 			if (refused !== null) return refused;
 		} else {
-			// Wrong-origin requests must fail before the auth or reservation checks.
-			if (req.method !== "GET") {
+			// Wrong-origin mutations must fail before the auth or reservation checks.
+			if (!isApiRead(req)) {
 				const originRefused = originWall(req);
 				if (originRefused !== null) return originRefused;
 			}
@@ -6791,7 +6796,8 @@ export async function createApp(deps: AppDeps) {
 	): Promise<Response> {
 		// Every mutation that reaches a handler counts as input for the idle clock
 		// (docs/specs/mutation-delta.md §7): the walls passed, so the request is real.
-		if (req.method !== "GET") lastInputAt = now();
+		const mutation = !isApiRead(req);
+		if (mutation) lastInputAt = now();
 		return requestEnc.run({ enc: req.headers.get("accept-encoding") }, () =>
 			fn()
 				.catch(async (err) => {
@@ -6807,7 +6813,7 @@ export async function createApp(deps: AppDeps) {
 				})
 				// Mutations (POST/PUT/DELETE) may change the board: push a state diff after the response.
 				.finally(() => {
-					if (req.method !== "GET") publishSoon();
+					if (mutation) publishSoon();
 				}),
 		);
 	}
@@ -6942,7 +6948,7 @@ export async function createApp(deps: AppDeps) {
 	/**
 	 * The CSRF wall for mutations (R1-2): a cross-site `fetch(u, {method:"POST", mode:"no-cors"})`
 	 * is a simple request that ships no preflight, and loopback has no auth to stop it, so the
-	 * Origin allowlist is the only defense. api() checks it once for every non-GET /api request,
+	 * Origin allowlist is the only defense. api() checks it once for every /api mutation,
 	 * so a future POST without a body cannot forget it. The turns' own host answers its own
 	 * origin: there the boot token, not the Origin, authenticates.
 	 */
@@ -7466,6 +7472,7 @@ export async function createApp(deps: AppDeps) {
 			workCheckLog: _workCheckLog,
 			workCheckReport: _workCheckReport,
 			gate: _gate,
+			videos: _videos,
 			...row
 		} = t;
 		return {
@@ -11914,6 +11921,32 @@ export async function createApp(deps: AppDeps) {
 		});
 	}
 
+	async function handleProofVideo(
+		req: BunRequest<"/api/projects/:project/tasks/:id/videos/:name">,
+	): Promise<Response> {
+		const found = await resolveTask(req.params.project, req.params.id);
+		if (found instanceof Response) return found;
+		const { e, task } = found;
+		const name = req.params.name;
+		const mime = videoProofMime(name);
+		function unavailable(): Response {
+			return json({ error: "unknown video" }, 404, {
+				"Cache-Control": "private, no-store",
+			});
+		}
+		if (mime === null || !task.videos.some((video) => video.name === name))
+			return unavailable();
+
+		const file = join(await e.store.imagesDir(task.id), name);
+		let fd: number;
+		try {
+			fd = openRegularBelow(e.store.dataRoot, file);
+		} catch {
+			return unavailable();
+		}
+		return proofVideoResponse(req, fd, mime) ?? unavailable();
+	}
+
 	async function handlePOSTProjectsBoardByProject(
 		req: BunRequest<"/api/projects/:project/board-check">,
 	): Promise<Response> {
@@ -14484,7 +14517,7 @@ export async function createApp(deps: AppDeps) {
 		reservation: "move" | "cancel" | undefined,
 	): Promise<Response> {
 		const { project, id } = req.params;
-		if (req.method === "GET" || project === undefined || id === undefined)
+		if (isApiRead(req) || project === undefined || id === undefined)
 			return await work();
 		const e = deps.projects.get(project);
 		if (e === undefined) return await work();
@@ -20544,6 +20577,10 @@ export async function createApp(deps: AppDeps) {
 					async () =>
 						await handleGETProjectsTasksImagesByProjectAndIdAndName(req),
 				),
+		},
+		"/api/projects/:project/tasks/:id/videos/:name": {
+			GET: (req) => api(req, () => handleProofVideo(req)),
+			HEAD: (req) => api(req, () => handleProofVideo(req)),
 		},
 		"/api/projects/:project/tasks/:id/edit": {
 			POST: async (req) =>

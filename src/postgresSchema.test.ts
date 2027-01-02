@@ -256,6 +256,7 @@ describe("PostgreSQL migration surface", () => {
 		await applyPostgresMigrations(db.asDatabase(), projectMigrations);
 		const actual = migratedSchema(db.executed);
 		expect(expected.get("tasks")).toContain("source_issue");
+		expect(expected.get("tasks")).toContain("videos");
 		expect(expected.get("code_scan_alert")).toContain("card_filed_at");
 		expect(expected.get("pr_review")).toContain("posted_via");
 		expect(expected.get("pr_review")).toContain("fixed_threads");
@@ -425,6 +426,9 @@ describe("PostgreSQL migration surface", () => {
 		);
 		expect(db.executed).toContain(
 			"ALTER TABLE tasks ADD COLUMN key_limited bigint NOT NULL DEFAULT 0",
+		);
+		expect(db.executed).toContain(
+			"ALTER TABLE tasks ADD COLUMN videos text NOT NULL DEFAULT '[]'",
 		);
 		// Every step version carries its record; the count derives from the real
 		// step list, so a new store step never desyncs the pin. Numeric sort: the

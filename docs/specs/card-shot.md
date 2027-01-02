@@ -15,6 +15,8 @@ shots were already written).
 ## Scope
 
 - One command: `bun scripts/card-shot.ts --pr <number> [--view <name>]...`.
+- The optional `--video <path>` requires `--view done` and a valid `--pr` number.
+  It does not accept other views.
 - Plant-then-boot: the script plants fixture rows into a fresh state dir with
   direct sqlite before any board boots on it. No write ever hits a live
   board's database, and the worktree `.dev` pool stays untouched.
@@ -56,15 +58,24 @@ shots were already written).
     deterministically and the card renders its no-memory warning line; the
     run refuses when the line is missing. No network dependency.
   `--view` may repeat; the default view is `card`.
+- Video mode copies the supplied local clip into a temporary `shots/` directory.
+  The shared video collector stores it. The script adds its reference and the
+  checked-in README screenshot to the done card only, before boot.
+- Video mode reloads the done drawer. It requires a decoded frame, a finite
+  duration, playback progress, and a completed seek. Enter opens the screenshot
+  lightbox. Escape closes it.
+- Video mode writes `shots/video-proof.png` (1440×900, dark) and
+  `shots/video-proof-phone.png` (390×844, light) instead of `shots/done.png`.
+  The entire video player must fit within the phone viewport.
+  It uses the real drawer and does not change the default captures.
 - Prints the planted card ids before the board boots.
 - Bounds every wait: an overall 90 s watchdog plus a deadline on each CDP
   call, the Chrome endpoint line, the readiness poll, and each page load.
 - Gives Chrome its own writable HOME: its caches and crash database die on a
   read-only one before any endpoint line. The sandbox stays on: only a root
   run drops it, and a boot that dies before the endpoint line fails the run.
-- Verifies every PNG (signature `89 50 4e 47 0d 0a 1a 0a` and the 1440x900
-  IHDR size) after the children are stopped, then calls `process.exit` so the
-  script cannot hang after success.
+- Verifies every PNG signature (`89 50 4e 47 0d 0a 1a 0a`) and expected IHDR
+  size. It calls `process.exit` after child cleanup.
 - Stops only the children it spawned (Chrome and the board): SIGTERM, then
   SIGKILL after 5 s. Failures exit non-zero.
 
@@ -74,6 +85,12 @@ shots were already written).
   exits 0 twice in a row inside the cap. Both runs write a valid-PNG
   `shots/card.png`, print the planted card id, and leave no process listening
   on the script's port afterwards.
+- `bun scripts/card-shot.ts --view done --pr 53 --video "/path/to/clip.webm"`
+  exits 0 only after playback and seek succeed after reload, the screenshot
+  loads in the lightbox, and both PNG files pass verification.
+  Replace `53` with any valid PR number.
+- Use the actual Tannwald capture to assess its motion blur. A fixture verifies
+  only the Ottr path. See the [host procedure](../development.md#video-proof).
 - `bun run check` and `bun test` stay green.
 
 ## Non-goals

@@ -5337,6 +5337,103 @@ describe("turn sessions, steering and images", () => {
 		expect(await logText(store, task.id)).toContain(UI_SHOT_WARNING);
 	});
 
+	test("video proof persists without satisfying the screenshot guard", async () => {
+		const webm = Buffer.from([0x1a, 0x45, 0xdf, 0xa3]);
+		const mp4 = Buffer.from("\0\0\0\x10ftypisom\0\0\0\0");
+		const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		let first = true;
+		const { store, loop } = await setup({
+			holdFollowUps: true,
+			changedFiles: async () => ["src/ui/app.tsx"],
+			startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+				await o.onSession?.("sess-1");
+				await writeVmFiles(
+					o.cwd,
+					[
+						{ path: "shots/motion.webm", b64: webm.toString("base64") },
+						{
+							path: "shots/not-a-screenshot.webm",
+							b64: png.toString("base64"),
+						},
+					],
+					(line) => {
+						throw new Error(line);
+					},
+				);
+				writeFileSync(join(o.cwd, "shots", "motion.mp4"), mp4);
+				if (!first) writeFileSync(join(o.cwd, "shots", "ui.png"), png);
+				const outcome: Outcome = {
+					status: "ready",
+					summary: "did it",
+					videos: first
+						? [
+								{ path: "shots/missing.mp4", description: "Missing clip" },
+								{ path: "shots/motion.webm", description: "Camera turns" },
+							]
+						: [
+								{
+									path: "shots/motion.webm",
+									description: "Keep the first description",
+								},
+								{ path: "shots/motion.mp4", description: "Camera stops" },
+							],
+					...(first ? {} : { shots: ["shots/ui.png"] }),
+				};
+				first = false;
+				return {
+					pid: 4242,
+					done: Promise.resolve(runResult({ outcome })),
+					kill: async () => {},
+				};
+			},
+		});
+		const task = await store.createTask("work please");
+		const wt = join(store.worktreesDir, task.id);
+		await loop.runTurn(store.name, task.id);
+		const afterFirst = (await store.getTask(task.id))!;
+		expect(afterFirst.shots).toEqual([]);
+		expect(afterFirst.pendingPrompt).toContain("shots field");
+		expect(afterFirst.videos).toEqual([
+			{
+				name: expect.stringMatching(/^[a-f0-9]{64}\.webm$/),
+				description: "Camera turns",
+			},
+		]);
+		const firstVideo = afterFirst.videos[0];
+		if (firstVideo === undefined) throw new Error("Missing first-turn video");
+		const firstLog = await logText(store, task.id);
+		expect(firstLog).toContain(UI_SHOT_WARNING);
+		expect(firstLog).toContain("! video missing.mp4: no such file");
+		expect(firstLog).not.toContain("! shot shots/motion.webm");
+
+		await loop.runTurn(store.name, task.id);
+		const afterSecond = (await store.getTask(task.id))!;
+		expect(afterSecond.shots).toHaveLength(1);
+		expect(afterSecond.videos).toEqual([
+			firstVideo,
+			{
+				name: expect.stringMatching(/^[a-f0-9]{64}\.mp4$/),
+				description: "Camera stops",
+			},
+		]);
+		const media = await store.imagesDir(task.id);
+		for (const [index, bytes] of [webm, mp4].entries()) {
+			expect(
+				readFileSync(join(media, afterSecond.videos[index]!.name)),
+			).toEqual(bytes);
+			expect(
+				readFileSync(
+					join(wt, "shots", index === 0 ? "motion.webm" : "motion.mp4"),
+				),
+			).toEqual(bytes);
+		}
+		expect(readFileSync(join(media, afterSecond.shots[0]!))).toEqual(png);
+		expect(readFileSync(join(wt, "shots", "ui.png"))).toEqual(png);
+		expect(await logText(store, task.id)).toContain(
+			"duplicate of an existing video",
+		);
+	});
+
 	test("a second ui-shot miss parks the card at needs_you instead of settling on", async () => {
 		const { store, loop } = await setup({
 			holdFollowUps: true,

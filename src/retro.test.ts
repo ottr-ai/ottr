@@ -63,6 +63,7 @@ function retroTask(p: Partial<Task> = {}): Task {
 		images: [],
 		pendingImages: [],
 		shots: [],
+		videos: [],
 		branch: null,
 		base: null,
 		worktree: null,

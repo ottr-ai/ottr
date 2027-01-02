@@ -1442,6 +1442,7 @@ describe("handoffMarkdown research report", () => {
 		images: [],
 		pendingImages: [],
 		shots: [],
+		videos: [],
 		branch: "ott/x" as const,
 		base: null,
 		worktree: null,

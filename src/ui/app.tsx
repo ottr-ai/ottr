@@ -13224,6 +13224,89 @@ function DrawerShots(p: {
 	);
 }
 
+function DrawerVideo({
+	src,
+	description,
+	index,
+}: {
+	src: string;
+	description: string;
+	index: number;
+}) {
+	const descriptionId = useId();
+	const [failed, setFailed] = useState(false);
+	return (
+		<figure className="proof-video" style={{ margin: 0 }}>
+			<video
+				src={src}
+				aria-label={`Video ${index + 1}`}
+				aria-describedby={descriptionId}
+				controls
+				playsInline
+				muted
+				width={640}
+				height={360}
+				preload="none"
+				onError={() => setFailed(true)}
+				style={{
+					display: "block",
+					width: "100%",
+					height: "auto",
+					aspectRatio: "16 / 9",
+					objectFit: "contain",
+					background: "var(--well)",
+					borderRadius: 4,
+				}}
+			/>
+			<figcaption
+				id={descriptionId}
+				style={{ marginTop: 8, color: "var(--text)", overflowWrap: "anywhere" }}
+			>
+				{description}
+			</figcaption>
+			<p
+				className="proof-video-error"
+				role="status"
+				style={{ margin: failed ? "4px 0 0" : 0, color: "var(--crit-text)" }}
+			>
+				{failed
+					? "This video cannot play. Reload the page to try again."
+					: null}
+			</p>
+		</figure>
+	);
+}
+
+function DrawerVideos({ task }: { task: TaskView }) {
+	const { videos } = task;
+	if (!videos?.length) return null;
+	const base = `/api/projects/${encodeURIComponent(task.project)}/tasks/${encodeURIComponent(task.id)}/videos`;
+	return (
+		<DrawerSec id="drawer-videos" label="Videos">
+			<div
+				className="proof-videos"
+				style={{
+					display: "grid",
+					gridTemplateColumns: "minmax(0, 1fr)",
+					gap: 14,
+				}}
+			>
+				{videos.map(({ name, description }, index) => {
+					const src = `${base}/${encodeURIComponent(name)}`;
+					return (
+						<DrawerVideo
+							key={src}
+							src={src}
+							description={description}
+							index={index}
+						/>
+					);
+				})}
+			</div>
+		</DrawerSec>
+	);
+}
+
 /** Drawer Research section: extracted verbatim from the drawer body. */
 function DrawerResearch(p: {
 	task: TaskView;
@@ -16420,6 +16503,7 @@ export function Drawer({
 	// the detail fetch lands; the prompt section holds its space with a loading line.
 	const task: TaskView = detail ?? {
 		...row,
+		videos: [],
 		prompt: "",
 		summary: null,
 		turns: [],
@@ -17426,6 +17510,7 @@ export function Drawer({
 						setViewing={setViewing}
 						imgUrl={imgUrl}
 					/>
+					<DrawerVideos task={task} />
 					<DrawerResearch task={task} mdRef={mdRef} />
 					<DrawerSteps
 						ctx={ctx}

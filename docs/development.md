@@ -90,6 +90,34 @@ This prevents the missing-token startup error. The retry handles only readiness 
 
 Card views have a one-command path too: `bun scripts/card-shot.ts --view card --pr 53`. The script plants a parked PR-mode card (`stage` merging, PR #53 open, never "done") and a normal done card into a fresh demo pool. It boots its own board on a free port and writes the requested views to `shots/`. The views are `card` (the PR card's drawer), `done` (the contrast card), and `board` (the Lumen project face); `--view` can repeat. The script writes its fixture rows with direct sqlite before the board boots, so no write touches a live board's database. It bounds every wait with a watchdog, verifies each PNG signature, and stops only the children it started. It calls `process.exit` once the artifacts verify, so it cannot hang after success. Use it instead of a throwaway shot script. Spec: `docs/specs/card-shot.md`.
 
+### Video proof
+
+Record a silent MP4 or WebM with your project's tools. Aim for 5–15 seconds.
+Save the clip under `shots/`. The limit is 6 MiB per clip.
+Pass up to two entries as `videos: [{path, description}]` in `report_outcome`.
+Use a worktree-relative path and describe what changes during playback.
+Include required screenshots in `shots` as usual. A video does not replace them.
+
+If the worker cannot record the Tannwald motion-blur scene, record it on a host with the renderer.
+From an Ottr worktree on the host, run this command with the path to your clip:
+
+```sh
+bun scripts/card-shot.ts --view done --pr 53 --video "/path/to/clip.webm"
+```
+
+Use any valid `--pr` number with `--view done` and no other view.
+The script requires Bun, a local Chrome binary, and a clip that Chrome can decode.
+It uses a temporary demo board and a separate Chrome profile. It does not use a live board.
+After reload, the script checks video playback and seek.
+It also checks that Enter opens the screenshot at full size and Escape closes it.
+It writes `shots/video-proof.png` in dark mode and `shots/video-proof-phone.png` in light mode.
+The entire video player must fit within the phone viewport.
+Use the actual Tannwald recording to check for blur during movement. A fixture checks only Ottr's playback path.
+
+The script stops its board and Chrome children. It prints the two temporary directories for manual cleanup.
+After the script exits, remove only those printed directories when you no longer need them.
+Keep the original clip and any PNG files that you need for the report. Do not commit the files in `shots/`.
+
 ## PostgreSQL test infrastructure
 
 Card C adds PostgreSQL test infrastructure only.

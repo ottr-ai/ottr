@@ -505,6 +505,12 @@ export const projectMigrations: readonly PostgresMigration[] = [
 			"ALTER TABLE tasks ADD COLUMN fresh_session bigint NOT NULL DEFAULT 0",
 		);
 	},
+	// OTTR-1817: older rows have no video proof.
+	async (db) => {
+		await db.exec(
+			"ALTER TABLE tasks ADD COLUMN videos text NOT NULL DEFAULT '[]'",
+		);
+	},
 ];
 
 /** One legacy backlog lead row's convergence write (OTTR-1252): the waiting

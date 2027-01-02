@@ -8152,6 +8152,7 @@ describe("Drawer research report button", () => {
 		images: [],
 		pendingImages: [],
 		shots: [],
+		videos: [],
 		keptFiles: [],
 	} as unknown as TaskView;
 	const drawerExtras = {
@@ -8171,6 +8172,7 @@ describe("Drawer research report button", () => {
 		images: [],
 		pendingImages: [],
 		shots: [],
+		videos: [],
 		keptFiles: [],
 	};
 	// The editable card's loaded task: the Edit task button renders from it.
@@ -8892,6 +8894,7 @@ describe("Drawer of a cancelled card opens read-only", () => {
 		const view: TaskView = {
 			...card,
 			turns: [],
+			videos: [],
 			details: draft,
 			report: null,
 			diffFiles: null,
@@ -9191,6 +9194,7 @@ describe("PR review draft-run status on a mounted ask composer", () => {
 	const view = (cardRow: TaskCard): TaskView => ({
 		...cardRow,
 		turns: [],
+		videos: [],
 		details: draft,
 		report: null,
 		diffFiles: null,

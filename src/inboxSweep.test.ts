@@ -40,6 +40,7 @@ const row = (over: Partial<ListedTask> & Pick<ListedTask, "id">): ListedTask =>
 		images: [],
 		pendingImages: [],
 		shots: [],
+		videos: [],
 		branch: null,
 		base: null,
 		worktree: null,

@@ -5,9 +5,21 @@
 // exits once the shots verify. Reuses the readme-screenshot machinery via shot-lib.ts;
 // adds no npm dependency. Spec: docs/specs/card-shot.md.
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import {
+	copyFileSync,
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { extname, join, resolve } from "node:path";
+import {
+	collectProofVideos,
+	MAX_PROOF_VIDEO_BYTES,
+} from "../src/proofVideo.ts";
+import { ProjectStore } from "../src/store.ts";
 import {
 	insertEvent,
 	insertTaskRow,
@@ -29,8 +41,8 @@ import {
 
 const REPO = resolve(import.meta.dir, "..");
 const SHOTS_DIR = resolve(REPO, "shots");
-const WIDTH = 1440;
-const HEIGHT = 900;
+const DESKTOP = { width: 1440, height: 900 };
+const PHONE = { width: 390, height: 844 };
 const LOCALE = "en-US";
 const SETTLE_MS = 2500;
 const WATCHDOG_MS = 90_000;
@@ -220,21 +232,37 @@ function parseView(raw: string | undefined, usage: string, views: string[]) {
 	if (!views.includes(raw)) views.push(raw);
 }
 
-function parseArgs(argv: string[]): { pr: number | null; views: string[] } {
+function parsePr(raw: string | undefined, usage: string): number {
+	const value = Number(raw);
+	if (!Number.isInteger(value) || value <= 0) fail("card-shot", usage);
+	return value;
+}
+
+function parseVideoPath(raw: string | undefined, usage: string): string {
+	if (!raw?.trim() || raw.startsWith("--")) fail("card-shot", usage);
+	return raw;
+}
+
+function parseArgs(argv: string[]) {
 	const usage =
-		"usage: bun scripts/card-shot.ts --pr <number> [--view card|done|ask|board|settings-hindsight|delta]...";
+		"usage: bun scripts/card-shot.ts --pr <number> [--view card|done|ask|board|settings-hindsight|delta]... [--video <path>]";
 	let pr: number | null = null;
+	let video: string | undefined;
 	const views: string[] = [];
 	for (let i = 0; i < argv.length; i++) {
-		const arg = argv[i];
-		if (arg === "--pr") {
-			const value = Number(argv[++i]);
-			if (!Number.isInteger(value) || value <= 0) fail("card-shot", usage);
-			pr = value;
-		} else if (arg === "--view") {
-			parseView(argv[++i], usage, views);
-		} else {
-			fail("card-shot", usage);
+		switch (argv[i]) {
+			case "--pr":
+				pr = parsePr(argv[++i], usage);
+				break;
+			case "--view":
+				parseView(argv[++i], usage, views);
+				break;
+			case "--video":
+				if (video !== undefined) fail("card-shot", usage);
+				video = parseVideoPath(argv[++i], usage);
+				break;
+			default:
+				fail("card-shot", usage);
 		}
 	}
 	if (views.length === 0) views.push("card");
@@ -243,7 +271,9 @@ function parseArgs(argv: string[]): { pr: number | null; views: string[] } {
 		(views.includes("card") || views.includes("done") || views.includes("ask"))
 	)
 		fail("card-shot", "the card, done and ask views need --pr");
-	return { pr, views };
+	if (video !== undefined && (views.length !== 1 || views[0] !== "done"))
+		fail("card-shot", "--video requires --view done without other views");
+	return { pr, views, video };
 }
 
 /** Plant the fixture cards into the project database while no board holds it. */
@@ -330,6 +360,55 @@ function plantCards(root: string, pr: number): Planted {
 	}
 }
 
+async function plantVideoProof(
+	root: string,
+	id: string,
+	source: string,
+): Promise<void> {
+	const ext = extname(source).toLowerCase();
+	const clip = statSync(source);
+	if (
+		(ext !== ".mp4" && ext !== ".webm") ||
+		!clip.isFile() ||
+		clip.size > MAX_PROOF_VIDEO_BYTES
+	) {
+		throw new Error(
+			"--video needs a local MP4 or WebM file no larger than 6 MiB",
+		);
+	}
+
+	const project = join(root, PROJECT);
+	const worktree = join(project, ".worktrees", id);
+	const path = `shots/proof${ext}`;
+	mkdirSync(join(worktree, "shots"), { recursive: true });
+	copyFileSync(source, join(worktree, path));
+
+	const store = await ProjectStore.open(project);
+	try {
+		const dir = await store.imagesDir(id);
+		const videos = await collectProofVideos({
+			worktree,
+			anchor: project,
+			dataRoot: store.dataRoot,
+			dir,
+			existing: [],
+			reported: [
+				{ path, description: "Local clip supplied for the playback check." },
+			],
+			log: (message) => console.error(`card-shot: ${message}`),
+		});
+		if (videos?.length !== 1)
+			throw new Error("the video collector did not attach the clip");
+		copyFileSync(
+			join(REPO, ".github", "assets", "screenshot.png"),
+			join(dir, "1.png"),
+		);
+		await store.updateTask(id, { shots: ["1.png"], videos });
+	} finally {
+		await store.close();
+	}
+}
+
 /** The board URL path each view name shoots; card and done open the card's drawer. */
 function viewPath(
 	name: string,
@@ -353,19 +432,15 @@ function viewPath(
 	return `/projects/${PROJECT}/tasks/${id}`;
 }
 
-function verifyPng(png: Buffer, file: string): void {
+function verifyPng(png: Buffer, file: string, size: typeof DESKTOP): void {
 	if (png.subarray(0, 8).toString("hex") !== PNG_SIGNATURE) {
-		fail(
-			"card-shot",
-			`${file} is not a PNG (first bytes ${png.subarray(0, 8).toString("hex")})`,
-		);
+		throw new Error(`${file} is not a PNG`);
 	}
 	const width = png.readUInt32BE(16);
 	const height = png.readUInt32BE(20);
-	if (width !== WIDTH || height !== HEIGHT) {
-		fail(
-			"card-shot",
-			`${file} has the wrong size ${width}x${height}, expected ${WIDTH}x${HEIGHT}`,
+	if (width !== size.width || height !== size.height) {
+		throw new Error(
+			`${file} has the wrong size ${width}x${height}, expected ${size.width}x${size.height}`,
 		);
 	}
 	console.log(
@@ -373,18 +448,26 @@ function verifyPng(png: Buffer, file: string): void {
 	);
 }
 
-const { pr, views } = parseArgs(process.argv.slice(2));
+const { pr, views, video } = parseArgs(process.argv.slice(2));
+if (video !== undefined) {
+	delete process.env.OTTR_BOARD_URL;
+	delete process.env.OTTR_DATABASE_URL;
+	delete process.env.OTTR_DATA_DIR;
+	delete process.env.OTTR_SERVER_DATA_DIR;
+}
 const chromePath = findChrome("card-shot");
 const port = await freePort();
 
 // Everything lives under a fresh temp root: the worktree .dev pool stays untouched, no
 // leftover board can hold the state this run plants into, and the plant happens while
 // no board boots on it.
-const root = mkdtempSync(join(tmpdir(), "ottr-card-shot-"));
+const root = realpathSync(mkdtempSync(join(tmpdir(), "ottr-card-shot-")));
+if (video !== undefined) console.log(`card-shot: temporary demo root: ${root}`);
 const stateDir = join(root, "state");
 await seedDemo(root, false, stateDir);
 const planted: Planted | null = pr !== null ? plantCards(root, pr) : null;
 if (planted !== null) {
+	if (video !== undefined) await plantVideoProof(root, planted.doneId, video);
 	console.log(
 		`card-shot: planted ${planted.prId} (PR #${pr} open, parked at merging) and ${planted.doneId} (done) in ${PROJECT}`,
 	);
@@ -416,21 +499,32 @@ if (views.includes("settings-hindsight")) {
 
 // Demo board only, production asset mode: the dev-mode HMR server stalls the first
 // request while it bundles the app. OTTR_DEMO blocks every agent run.
-const board = Bun.spawn(["bun", "src/server.ts"], {
-	cwd: REPO,
-	env: {
-		...hostEnv,
-		PORT: String(port),
-		NODE_ENV: "production",
-		OTTR_DEMO: "1",
-		OMP_TRACKER_ROOTS: root,
-		OTTR_STATE_DIR: stateDir,
-		OTTR_WORKERS_HOME: join(root, "workers-home"),
-		OMP_TRACKER_MAX_TOTAL: "none",
+const board = Bun.spawn(
+	video === undefined
+		? ["bun", "src/server.ts"]
+		: ["bun", "--no-env-file", "src/server.ts"],
+	{
+		cwd: REPO,
+		env: {
+			...hostEnv,
+			PORT: String(port),
+			NODE_ENV: "production",
+			OTTR_DEMO: "1",
+			OMP_TRACKER_ROOTS: root,
+			OTTR_STATE_DIR: stateDir,
+			OTTR_WORKERS_HOME: join(root, "workers-home"),
+			OMP_TRACKER_MAX_TOTAL: "none",
+			...(video !== undefined && {
+				OMP_TRACKER_HOST: "127.0.0.1",
+				TMPDIR: root,
+				// Keep the native demo layout and stop the boot sweep from using /data.
+				OTTR_DATA_DIR: "",
+			}),
+		},
+		stdout: "ignore",
+		stderr: "pipe",
 	},
-	stdout: "ignore",
-	stderr: "pipe",
-});
+);
 
 // Chrome writes its caches, its crash database, and the process-singleton socket
 // under HOME/TMPDIR; a read-only HOME kills the boot before any endpoint line, and a
@@ -438,6 +532,8 @@ const board = Bun.spawn(["bun", "src/server.ts"], {
 // 108-byte limit, which is the same death. All three live short at /tmp for those two
 // reasons, and the user-data dir rides inside the scratch root.
 const chromeHome = mkdtempSync("/tmp/ottr-ch-");
+if (video !== undefined)
+	console.log(`card-shot: temporary Chrome root: ${chromeHome}`);
 const userDir = join(chromeHome, "cd");
 mkdirSync(userDir, { recursive: true });
 const uid = typeof process.getuid === "function" ? process.getuid() : null;
@@ -451,15 +547,10 @@ const chromeEnv = {
 	env: { ...process.env, HOME: chromeHome, TMPDIR: chromeHome },
 } as const;
 let chrome = Bun.spawn(
-	chromeLaunchArgs(
-		chromePath,
-		userDir,
-		{ width: WIDTH, height: HEIGHT },
-		{
-			uid,
-			sandboxFallback: false,
-		},
-	),
+	chromeLaunchArgs(chromePath, userDir, DESKTOP, {
+		uid,
+		sandboxFallback: false,
+	}),
 	chromeEnv,
 );
 
@@ -536,7 +627,7 @@ async function attachPage(client: Cdp): Promise<string> {
 async function configurePage(client: Cdp, sessionId: string): Promise<void> {
 	await client.send(
 		"Emulation.setDeviceMetricsOverride",
-		{ width: WIDTH, height: HEIGHT, deviceScaleFactor: 1, mobile: false },
+		{ ...DESKTOP, deviceScaleFactor: 1, mobile: false },
 		sessionId,
 	);
 	await client.send(
@@ -598,6 +689,7 @@ async function writeShot(
 	client: Cdp,
 	sessionId: string,
 	name: string,
+	size = DESKTOP,
 ): Promise<void> {
 	const shot = await withTimeout(
 		client.send("Page.captureScreenshot", { format: "png" }, sessionId),
@@ -609,7 +701,223 @@ async function writeShot(
 	const png = Buffer.from(shot.data, "base64");
 	const file = join(SHOTS_DIR, `${name}.png`);
 	await Bun.write(file, png);
-	verifyPng(png, file);
+	verifyPng(png, file, size);
+}
+
+async function pressProofKey(
+	client: Cdp,
+	sessionId: string,
+	key: "Enter" | "Escape",
+): Promise<void> {
+	const enter = key === "Enter";
+	const params = { key, code: key, windowsVirtualKeyCode: enter ? 13 : 27 };
+	await withTimeout(
+		client.send(
+			"Input.dispatchKeyEvent",
+			{
+				...params,
+				type: enter ? "keyDown" : "rawKeyDown",
+				text: enter ? "\r" : undefined,
+			},
+			sessionId,
+		),
+		10_000,
+		`press ${key}`,
+	);
+	await withTimeout(
+		client.send(
+			"Input.dispatchKeyEvent",
+			{ ...params, type: "keyUp" },
+			sessionId,
+		),
+		10_000,
+		`release ${key}`,
+	);
+}
+
+async function captureVideoProof(
+	client: Cdp,
+	sessionId: string,
+): Promise<void> {
+	async function probe(label: string, body: string): Promise<unknown> {
+		const reply = await withTimeout(
+			client.send(
+				"Runtime.evaluate",
+				{
+					awaitPromise: true,
+					returnByValue: true,
+					userGesture: true,
+					expression: `(async () => {
+						const media = document.querySelector('#drawer-videos video');
+						const thumb = document.querySelector('#drawer-shots button.shot');
+						const lightboxSelector = 'dialog.lightbox[aria-label="Attached image"][open]';
+						const lightbox = document.querySelector(lightboxSelector);
+						const visible = (el) => {
+							const rect = el.getBoundingClientRect();
+							const drawer = el.closest('dialog.drawer').getBoundingClientRect();
+							return el.checkVisibility() && rect.width > 0 && rect.height > 0 &&
+								rect.bottom > Math.max(0, drawer.top) &&
+								rect.top < Math.min(innerHeight, drawer.bottom);
+						};
+						${body}
+					})()`,
+				},
+				sessionId,
+			),
+			10_000,
+			label,
+		);
+		if (reply.exceptionDetails) {
+			const result = reply.result;
+			const detail =
+				result && typeof result === "object" && "description" in result
+					? result.description
+					: "browser action failed";
+			throw new Error(`${label}: ${String(detail)}`);
+		}
+		return resultValue(reply.result);
+	}
+
+	async function waitFor(
+		label: string,
+		body: string,
+		diagnostic?: string,
+	): Promise<void> {
+		const deadline = Date.now() + 8_000;
+		do {
+			if ((await probe(label, body)) === true) return;
+			await Bun.sleep(100);
+		} while (Date.now() < deadline);
+		const detail = diagnostic
+			? ` (${String(await probe(label, diagnostic))})`
+			: "";
+		throw new Error(`${label}: condition did not become true${detail}`);
+	}
+
+	const load = client.waitEvent("Page.loadEventFired", sessionId);
+	await withTimeout(
+		client.send("Page.reload", { ignoreCache: true }, sessionId),
+		10_000,
+		"reload the video proof drawer",
+	);
+	await withTimeout(load, 15_000, "the video proof reload");
+	await waitFor(
+		"the reloaded proof controls",
+		"return !!(media?.controls && thumb);",
+	);
+	await Bun.sleep(SETTLE_MS);
+	await probe(
+		"play the clip",
+		`media.scrollIntoView({ block: 'center' });
+		await media.play();`,
+	);
+	await waitFor(
+		"visible video playback",
+		`return visible(media) && !media.paused && media.videoWidth > 0 &&
+			media.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+			Number.isFinite(media.duration) && media.duration > 0 &&
+			media.currentTime >= Math.min(0.25, media.duration / 4);`,
+	);
+	const sought = await probe(
+		"seek in the clip",
+		`media.pause();
+		const target = media.currentTime < media.duration / 2
+			? media.duration * 0.75
+			: media.duration * 0.25;
+		const { promise, resolve } = Promise.withResolvers();
+		media.addEventListener('seeked', resolve, { once: true });
+		media.currentTime = target;
+		await promise;
+		return !media.seeking && Math.abs(media.currentTime - target) < 0.1 &&
+			media.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;`,
+	);
+	if (sought !== true)
+		throw new Error("the clip did not seek to the requested frame");
+
+	const thumbnailUrl = await probe(
+		"focus the screenshot thumbnail",
+		"thumb.focus(); return thumb.querySelector('img')?.src;",
+	);
+	if (typeof thumbnailUrl !== "string" || thumbnailUrl === "")
+		throw new Error("the screenshot thumbnail has no image URL");
+	const lightboxDiagnostic = `return 'open screenshot dialogs: ' +
+		document.querySelectorAll(lightboxSelector).length;`;
+	await pressProofKey(client, sessionId, "Enter");
+	await waitFor(
+		"the screenshot lightbox",
+		`const image = lightbox?.querySelector('img');
+		return !!(image?.complete && image.naturalWidth > 0 &&
+			image.checkVisibility() && image.currentSrc === ${JSON.stringify(thumbnailUrl)});`,
+		lightboxDiagnostic,
+	);
+	await pressProofKey(client, sessionId, "Escape");
+	await waitFor(
+		"the screenshot lightbox to close after Escape",
+		"return lightbox === null;",
+		lightboxDiagnostic,
+	);
+
+	async function captureMedia(
+		name: string,
+		size: typeof DESKTOP,
+	): Promise<void> {
+		const proofLayout = `const drawer = thumb.closest('dialog.drawer');
+			const header = drawer.querySelector('.drawer-top');
+			const heading = thumb.closest('section').querySelector('h3');
+			const headerBottom = header.getBoundingClientRect().bottom;`;
+		await probe(
+			"scroll to the proof sections",
+			`${proofLayout}
+			await drawer.scrollBy({
+				top: heading.getBoundingClientRect().top - headerBottom - 8,
+				behavior: 'instant',
+			});`,
+		);
+		await waitFor(
+			"the unobstructed proof sections",
+			`${proofLayout}
+			const bounds = drawer.getBoundingClientRect();
+			const fits = (el) => {
+				const { left, top, right, bottom, width, height } = el.getBoundingClientRect();
+				return el.checkVisibility() && width > 0 && height > 0 &&
+					top >= headerBottom && bottom <= Math.min(innerHeight, bounds.bottom) &&
+					left >= Math.max(0, bounds.left) && right <= Math.min(innerWidth, bounds.right);
+			};
+			return !lightbox && fits(heading) && fits(thumb) && fits(media) &&
+				!!thumb.querySelector('img')?.naturalWidth;`,
+		);
+		await writeShot(client, sessionId, name, size);
+	}
+
+	await captureMedia("video-proof", DESKTOP);
+	await withTimeout(
+		client.send(
+			"Emulation.setDeviceMetricsOverride",
+			{ ...PHONE, deviceScaleFactor: 1, mobile: true },
+			sessionId,
+		),
+		10_000,
+		"set the phone viewport",
+	);
+	await withTimeout(
+		client.send(
+			"Emulation.setEmulatedMedia",
+			{ features: [{ name: "prefers-color-scheme", value: "light" }] },
+			sessionId,
+		),
+		10_000,
+		"set the phone color scheme",
+	);
+	await waitFor(
+		"the phone theme and viewport",
+		`return document.documentElement.dataset.theme === 'light' &&
+			innerWidth === ${PHONE.width} && innerHeight === ${PHONE.height};`,
+	);
+	await Bun.sleep(SETTLE_MS);
+	await captureMedia("video-proof-phone", PHONE);
+	console.log(
+		"card-shot: visible video playback and seek passed after reload; screenshot lightbox passed",
+	);
 }
 
 /** Navigates one view, waits for its load, settles animations, and writes it. */
@@ -633,6 +941,10 @@ async function captureView(
 		"Page.navigate",
 	);
 	await withTimeout(load, 30_000, `the ${name} view load`);
+	if (video !== undefined) {
+		await captureVideoProof(client, sessionId);
+		return;
+	}
 	// Card entrance animations run about 2 s; let them finish before the shot.
 	await Bun.sleep(SETTLE_MS);
 	if (name === "settings-hindsight") await verifyHindsight(client, sessionId);
@@ -681,15 +993,10 @@ async function capture(): Promise<void> {
 		// user namespaces this is the signature: one retry with --no-sandbox.
 		await stopChildren(chrome);
 		chrome = Bun.spawn(
-			chromeLaunchArgs(
-				chromePath,
-				userDir,
-				{ width: WIDTH, height: HEIGHT },
-				{
-					uid,
-					sandboxFallback: true,
-				},
-			),
+			chromeLaunchArgs(chromePath, userDir, DESKTOP, {
+				uid,
+				sandboxFallback: true,
+			}),
 			chromeEnv,
 		);
 		endpoint = await waitEndpoint(chrome, 15_000);
@@ -734,5 +1041,6 @@ try {
 run.catch(() => {});
 if (failure) fail("card-shot", failure.message);
 // Every artifact verified: leave now, so no pending read can hang the process.
-console.log(`card-shot: ${views.join(", ")} written under ${SHOTS_DIR}`);
+if (video === undefined)
+	console.log(`card-shot: ${views.join(", ")} written under ${SHOTS_DIR}`);
 process.exit(0);

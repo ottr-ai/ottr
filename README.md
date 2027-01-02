@@ -97,6 +97,9 @@ Open <http://127.0.0.1:4747>.
 
 [How a task moves](docs/how-it-works.md#how-a-task-moves) covers the full column list, research cards, backlog drafts, the second-model check, and the review and release workflows.
 
+A card can show short video clips next to its screenshots. A video does not replace a required screenshot.
+See [Video proof](docs/development.md#video-proof) for report fields, limits, and the host playback check.
+
 The Done lane's Inbox keeps research reports that need a decision.
 Use **Sweep inbox** to review proposed actions in one batch.
 **Apply selected** clears approved reports and files editable proposal cards for open steps.

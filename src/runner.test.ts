@@ -3706,6 +3706,32 @@ describe("applyEvent", () => {
 		expect(s.outcome).toEqual({ status: "ready", summary: "done" });
 	});
 
+	test("direct report_outcome preserves screenshots and videos", () => {
+		const s = newEventState();
+		const args: Outcome = {
+			status: "ready",
+			summary: "done",
+			shots: ["shots/frame.png"],
+			videos: [{ path: "shots/clip.webm", description: "The camera turns." }],
+		};
+		feed(s, reportStart("r1", args), reportEnd("r1", false, "ok"));
+		expect(s.outcome).toEqual(args);
+	});
+
+	test("direct report_outcome ignores malformed videos on a successful end event", () => {
+		const s = newEventState();
+		feed(
+			s,
+			reportStart("r1", {
+				status: "ready",
+				summary: "done",
+				videos: [{ path: "shots/clip.webm", description: "" }],
+			}),
+			reportEnd("r1", false, "ok"),
+		);
+		expect(s.outcome).toBeNull();
+	});
+
 	test("c. errored report_outcome end leaves outcome null", () => {
 		const s = newEventState();
 		feed(
@@ -3880,11 +3906,13 @@ describe("applyEvent", () => {
 			feed(s, start, ev);
 			return s.outcome;
 		};
-		expect(
-			outcomeAfter(
-				end(false, "report_outcome", { status: "ready", summary: "done" }),
-			),
-		).toEqual({ status: "ready", summary: "done" });
+		const args: Outcome = {
+			status: "ready",
+			summary: "done",
+			shots: ["shots/frame.png"],
+			videos: [{ path: "shots/clip.mp4", description: "The camera turns." }],
+		};
+		expect(outcomeAfter(end(false, "report_outcome", args))).toEqual(args);
 		expect(
 			outcomeAfter(
 				end(true, "report_outcome", { status: "ready", summary: "done" }),
