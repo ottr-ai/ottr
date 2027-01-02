@@ -505,6 +505,33 @@ export const TOKEN_REVOKED = "The provider revoked the run's access token";
  * classify matches it in the previous turn's error to keep one timed resume per streak. */
 export const RATE_LIMIT_PARK = "The run stopped at the provider's rate limit";
 
+/** Opens the automatic retry park of a run that a provider rate limit with no named wait
+ * ended (OTTR-1801, docs/specs/rate-limit-resume.md "A 429 that names no wait");
+ * rateLimitRetries counts the turn rows that open with it. */
+export const RATE_LIMIT_RETRY = "The provider rate limit ended the run";
+
+/** The provider text (ZAI, type=1302) of a temporary rate limit that names no wait. */
+const RATE_LIMIT_REACHED = "429 Rate limit reached";
+
+/** The delays of the automatic retries after such a run; their count is the cap. */
+const RATE_LIMIT_RETRY_WAITS_MS = [5 * 60_000, 15 * 60_000, 45 * 60_000];
+
+/** The card's automatic rate-limit retries since its last turn that reported an
+ * outcome. `turns` are the card's rows as listTurns returns them: the settling turn is
+ * last and does not count. Only rows with no outcome count, so a report whose text
+ * quotes the marker cannot forge a retry. */
+export function rateLimitRetries(
+	turns: readonly Pick<Turn, "outcome" | "error">[],
+): number {
+	let retries = 0;
+	for (let i = turns.length - 2; i >= 0; i--) {
+		const turn = turns[i];
+		if (turn === undefined || turn.outcome !== null) break;
+		if (turn.error?.startsWith(RATE_LIMIT_RETRY)) retries++;
+	}
+	return retries;
+}
+
 /** Opens the immediate-fallback notice of a usage-limit stop (OTTR-1371); the next turn start
  * and the next stop's settle match it in the previous turn row's error. */
 export const QUOTA_FALLBACK = `${QUOTA_LIMIT} - the board continues the task now on the fallback model`;
@@ -675,6 +702,10 @@ interface ClassifyInput {
 	target: string | null;
 	/** Error of the task's previous turn, null for none. */
 	previousError: string | null;
+	/** OTTR-1801: the card's automatic rate-limit retries since its last report
+	 * (rateLimitRetries). Only the turn settle gives it: absent (the supervisor's
+	 * reclassify) never starts a retry. */
+	rateLimitRetries?: number;
 	/** OTTR-1524: the human name of the runner that ran the turn: `worker <hostname>`,
 	 * `the microVM runner`, or `the board server`. Undefined reads as "this runner". */
 	runner?: string;
@@ -960,6 +991,35 @@ const rateLimitParkRule: ClassifyRule = (o, stage) => {
 	};
 };
 
+/** OTTR-1801 (docs/specs/rate-limit-resume.md "A 429 that names no wait"): a run with no
+ * report ended at a provider 429 that names no retry delay. The card parks with the timed
+ * resume after 5, 15 and then 45 minutes; after the third retry it takes the generic
+ * death park. A named delay stays on rateLimitParkRule. The text is read only from the
+ * line that ended the run and the provider error: omp can recover from an earlier 429 in
+ * stderr and then fail for another cause. */
+const rateLimitRetryRule: ClassifyRule = (o, stage) => {
+	const { result, rateLimitRetries: tried } = o;
+	if (
+		tried === undefined ||
+		result.outcome !== null ||
+		result.asked !== null ||
+		rateLimitWaitMs(result) !== null
+	)
+		return null;
+	const wait = RATE_LIMIT_RETRY_WAITS_MS[tried];
+	const cause = [deathContext(o), result.providerError].find((text) =>
+		text?.includes(RATE_LIMIT_REACHED),
+	);
+	if (wait === undefined || !cause) return null;
+	const provider = providerOf(result.model);
+	return {
+		stage,
+		state: "needs_you",
+		needsReason: `${RATE_LIMIT_RETRY}${provider === null ? "" : ` (last served: ${provider})`}: ${cause.replace(/\.$/, "")}. The board runs it again in ${rateLimitWaitText(wait)} (automatic retry ${tried + 1} of ${RATE_LIMIT_RETRY_WAITS_MS.length}). Reply to run it now, or cancel the card.`,
+		rateLimitResumeMs: wait,
+	};
+};
+
 /** The worker container's memory limit killed the run (kernel OOM): the run ended with no
  * exit code while the cgroup's oom_kill count grew. Same one-auto-continue-per-streak
  * pattern as the usage-limit rule; the settle log names the worker. */
@@ -1052,7 +1112,7 @@ function deathRule(o: ClassifyInput, stage: Next["stage"]): Next | null {
 	if (revoked !== null) return revoked;
 	const usage = usageLimitRule(o, stage);
 	if (usage !== null) return usage;
-	const rateLimit = rateLimitParkRule(o, stage);
+	const rateLimit = rateLimitParkRule(o, stage) ?? rateLimitRetryRule(o, stage);
 	if (rateLimit !== null) return rateLimit;
 	// Prefer stderr, then the provider's structured error, then dispatch context.
 	const last = deathContext(o);

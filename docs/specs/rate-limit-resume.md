@@ -20,9 +20,9 @@ stated delay and queues it itself once the delay ends.
    - `rateLimitWaitMs(result)` reads a finite delay from the run's own
      `stderrTail` and `providerError` only. A delay the agent quotes in a
      report or ask derives nothing;
-   - the delay is at most `RESUME_AFTER_CAP_MS` (14 days). A missing delay,
-     an unparseable one, or one over the cap parks as today (generic death
-     park, no wait);
+   - the delay is at most `RESUME_AFTER_CAP_MS` (14 days). A delay over the
+     cap parks as today (generic death park, no wait). A missing or
+     unparseable delay goes to the section "A 429 that names no wait" below;
    - the previous turn's error does not open with the rate-limit park
      marker. A consecutive rate-limit death after a timed resume parks
      without a wait: one auto-resume per streak, so a repeated failure
@@ -59,6 +59,58 @@ stated delay and queues it itself once the delay ends.
    the card with the bound reason instead of resuming. Every other parked
    card keeps the generic prompt.
 
+## A 429 that names no wait (OTTR-1801)
+
+Turn 1 of OTTR-1582 ended after ten retries. Its last error was
+`Retry budget exhausted after 10 retries: 429 Rate limit reached for requests
+(type=1302)`. The error names no retry delay, so rule 1 did not apply. The card
+stayed parked for 8 h 49 min until a person replied.
+
+### Behavior
+
+1. `rateLimitRetryRule` (src/runner.ts) runs inside `deathRule`, after
+   `rateLimitParkRule`. It applies when all of these are true:
+   - The run ended in the death shape, and the outcome is null. A run that
+     reported `needs_you` keeps the paths above.
+   - The agent has no open ask.
+   - `rateLimitWaitMs(result)` reads no delay. A named delay keeps rule 1, also
+     when the delay is over the cap.
+   - The death line or the provider error contains `429 Rate limit reached`.
+     The death line is the line that `deathLine` selects from `stderrTail`.
+     Other lines of `stderrTail` do not count, because omp can recover from an
+     earlier 429 and then fail for a different cause.
+   - The card has fewer than three automatic retries since its last report.
+2. The park is `needs_you` at the current stage. The delay is 5, then 15, then
+   45 minutes. The settle stores `resumeAfter` as the run end plus the delay.
+   It uses the same object identity as rule 1.
+3. The reason opens with `RATE_LIMIT_RETRY`. It names the last served provider,
+   the error line, the delay, and the retry number.
+4. `rateLimitRetries` counts the retries from the turn rows. It counts the rows
+   whose error opens with `RATE_LIMIT_RETRY`, back to the last row with an
+   outcome. A turn that reports an outcome sets the count to zero. A reply of
+   the user or a different error does not set the count to zero.
+5. After the third retry, the run parks with the generic death reason, and both
+   resume columns are null.
+6. The `resumeWaitPass` of the supervisor queues the card, as for rule 1. There
+   is no schema change and no new prompt text.
+
+### Cells of the wait
+
+| Path | Effect on the wait |
+|---|---|
+| Turn settle (`classifyTurnEnd`) of a primary turn | Starts the retry park. |
+| Supervisor reclassify (`applyReclassify`) | Gives no count, so it never starts a retry. |
+| `resumeWaitPass` at the time | Queues the card one time and clears the wait. |
+| `resumeWaitPass` on an interrupted delta round | Queues the frozen input, as for rule 1. |
+| Reply of the user | Runs the card now and clears the wait. |
+| Cancel, or a kept park | The card never resumes. |
+| Steer in the run, or a guard that replaces the park | The wait is spent. |
+| Release-line hold of a Dependabot card | The hold replaces the park, as for rule 1. |
+| `releaseUsageHolds`, quota pick, `earliestReset` | No effect. They do not read `resumeAfter`. |
+| Usage-limit wording | `usageLimitRule` runs first. |
+| Earlier usage-limit stop | The resume picks the model as a reply does. The park carries no recorded reset. |
+| Server restart | `resumeAfter` is stored, so the card resumes. |
+
 ## Unchanged
 
 - Quota holds: usage-limit wording wins in `deathRule` before this rule;
@@ -85,8 +137,8 @@ stated delay and queues it itself once the delay ends.
 4. A delay of `0` (the window ended before the settle stamped it) stores a
    past `resumeAfter`, and the supervisor pass queues the card at the next
    tick.
-5. A 429 without a retry delay parks the generic death park with both
-   resume columns null.
+5. A 429 without a retry delay and without the text `429 Rate limit reached`
+   parks the generic death park with both resume columns null.
 6. A delay over the 14-day cap parks the generic death park with both
    columns null.
 7. A usage-limit wording with a retry-after still queues the quota hold
@@ -106,6 +158,17 @@ stated delay and queues it itself once the delay ends.
     round advances the base to the reviewed head and publishes it.
 13. A round past `MAX_DELTA_RETRIES` parks with the bound reason at the
     resume tick instead of resuming; the resume columns clear.
+14. A real-store turn with no outcome and the error `Retry budget exhausted
+    after 10 retries: 429 Rate limit reached for requests (type=1302)` parks
+    with `resumeAfter` at the run end plus 5 minutes. A supervisor tick after
+    that time queues it without a reply.
+15. Four such failures in a row give delays of 5, 15, and 45 minutes. The
+    fourth parks with the generic death reason and no wait.
+16. A report between two failures sets the count to zero. A different error
+    or a reply does not set the count to zero.
+17. A turn with a different error keeps the generic death park.
+18. A steer in the run stores no wait, and an interrupted delta round parks
+    with its record intact.
 
 ## Non-goals
 
@@ -114,7 +177,9 @@ stated delay and queues it itself once the delay ends.
 - No `holdUntil`/`holdKind` state for this class: the quota hold machinery
   stays out (the resume-wait columns carry the wait).
 - No delay parse from agent text, card reasons, or session logs.
-- No auto-resume loop: one timed resume per streak.
+- No auto-resume loop: a named delay resumes one time in a row, and a 429
+  with no delay resumes a maximum of three times until a report.
+- No change to the rate-limit holds of check turns.
 
 ## Alternatives considered
 
@@ -127,6 +192,11 @@ stated delay and queues it itself once the delay ends.
 - Clamp an over-cap delay to the cap instead of refusing it: rejected; a
   429 that asks for weeks is not a wait the board should ride unattended —
   the operator decides.
+- A retry counter column on `tasks` (OTTR-1801): rejected. It needs two
+  migrations, and the turn rows already hold the facts.
+- A count from the previous turn only (OTTR-1801): rejected. A different
+  failure between two rate limits sets the count to zero, and the card could
+  retry without end.
 
 ## Risks
 
@@ -135,3 +205,9 @@ stated delay and queues it itself once the delay ends.
   board resumes a few seconds late, never early.
 - A card whose rate-limit park is replaced by a guard parks for a human as
   today; the operator's reply is the documented path for that case.
+- A provider that is down for more than 65 minutes uses all three retries
+  (OTTR-1801). Then the card parks for a person.
+- The match uses the message text of the provider (OTTR-1801). A provider with
+  a different text keeps the generic park.
+- Each retry park is `needs_you`, so the board can notify the user for each
+  one, as for rule 1.

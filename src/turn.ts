@@ -211,6 +211,7 @@ import {
 	OOM_KILL,
 	QUOTA_FALLBACK,
 	QUOTA_LIMIT,
+	rateLimitRetries,
 	rateLimitWaitMs,
 	rejectedReport,
 	resumePlan,
@@ -2596,10 +2597,11 @@ export type TurnSettle = {
 	 * overrides any agent wait: the deferral park replaces it. */
 	mainGuardWait: string | null;
 	mainGuardPark: Next | null;
-	/** OTTR-1452: the timed rate-limit park classify built
-	 * (docs/specs/rate-limit-resume.md) — the exact Next object whose rateLimitResumeMs
-	 * the settle turns into the board-authored resumeAfter. Null when this settle did
-	 * not classify one; a guard replacement (identity) spends the wait. */
+	/** OTTR-1452: the timed rate-limit park classify built (a provider-named delay, or the
+	 * OTTR-1801 retry; docs/specs/rate-limit-resume.md) — the exact Next object whose
+	 * rateLimitResumeMs the settle turns into the board-authored resumeAfter. Null when
+	 * this settle did not classify one; a guard replacement (identity) spends the
+	 * wait. */
 	rateLimitResumePark: Next | null;
 	/** OTTR-1375 send-back 3 security review: true when mainTip's provenance is a
 	 * shared tracking ref the worker can rewrite (the OTTR-1365 rebase
@@ -12694,11 +12696,11 @@ export function createTurnLoop(
 		// research mark. Clear the flag and classify like any other work turn — the ready
 		// outcome was held unrewritten, so classify's ready branch sends it to merging.
 		const demoted = st.demoteCandidate && facts.commitsAhead > 0 && facts.clean;
-		const previousError = await st.store.transaction(async () => {
+		const turns = await st.store.transaction(async () => {
 			const current = await st.store.getTask(st.id);
 			if (demoted && current !== null && current.cancelledAt === null)
 				await st.store.updateTask(st.id, { research: false });
-			return (await st.store.listTurns(st.id)).at(-2)?.error ?? null;
+			return await st.store.listTurns(st.id);
 		});
 		st.research = st.wasResearch && !demoted;
 		// OTTR-1451: the interrupted delta round's resume verdict (docs/specs/
@@ -12715,7 +12717,8 @@ export function createTurnLoop(
 			hasReport: st.reportText !== null,
 			grill: st.idn.grill,
 			target: st.header.target,
-			previousError,
+			previousError: turns.at(-2)?.error ?? null,
+			rateLimitRetries: rateLimitRetries(turns),
 			deltaRetry,
 			gateSlotQueued: await gateSlotQueuedFor(st),
 			...(st.vmOut !== null ? { vmDirty: st.vmOut.dirty } : {}),
@@ -15343,7 +15346,7 @@ Do not push: the server pushes with its stored credentials.`;
 		if (st.mainGuardWait !== null && final === st.mainGuardPark)
 			st.resumeWait = { resumeAfter: null, resumeWhenDone: st.mainGuardWait };
 		// OTTR-1452 (docs/specs/rate-limit-resume.md): the timed rate-limit park carries
-		// its board-authored resumeAfter — the provider's retry delay counted from the
+		// its board-authored resumeAfter — the park's delay counted from the
 		// run's end. A past time is valid and resumes at the next tick (the window may
 		// end during a slow settle). The identity check keeps the stamp off any park a
 		// guard replaced, and a deferred merge-hold park (holdPark set) spends it too.

@@ -88,6 +88,7 @@ import {
 	RULES_INTERVIEW_MARKER,
 	replyPrompt,
 	restartResumePrompt,
+	resumeAfterPrompt,
 	resumeCancelledPrompt,
 	resumeDonePrompt,
 	retroBatchPrompt,
@@ -115,6 +116,7 @@ import {
 	OOM_KILL,
 	QUOTA_LIMIT,
 	RATE_LIMIT_PARK,
+	RATE_LIMIT_RETRY,
 	BACKGROUND_WAIT as RUNNER_BACKGROUND_WAIT,
 	startRun as realStartRun,
 	TOKEN_REVOKED,
@@ -696,6 +698,36 @@ function fakeProject(store: ProjectStore): TurnProject {
 		latestImage: null,
 		archReview: null,
 	};
+}
+
+/** The real supervisor over `projects` with inert host ops; `now` drives its clock. */
+function idleSupervisor(
+	projects: Parameters<typeof createSupervisor>[0],
+	now: () => number,
+) {
+	return createSupervisor(projects, {
+		appendLog: async () => {},
+		schedule: () => {},
+		now,
+		sweepWorker: async () => [],
+		removeWorktree: async () => {},
+		deleteRemoteBranch: async () => null,
+		unsavedWork: async () => null,
+		statusRows: async () => [],
+		statusFiles: async () => [],
+		commitsAhead: async () => 0,
+		isClean: async () => true,
+		isIntegrated: async () => false,
+		worktreeHusk: async () => false,
+		worktreeLinked: async () => true,
+		branchMergedOrGone: async () => false,
+		quarantineUntracked: async () => ({ moved: [], refused: [] }),
+		targetSha: async () => "sha1",
+		fetchOriginBranch: async () => null,
+		fetchPrHead: async () => null,
+		targetCommits: async () => 0,
+		gh: async () => ({ code: 0, stdout: "[]", stderr: "" }),
+	});
 }
 
 // ---- tests -----------------------------------------------------------------
@@ -9669,6 +9701,45 @@ describe("turn release delta reviews", () => {
 		expect(parked.deltaReviewHead).toBe(f.head);
 		expect(parked.deltaRetries).toBe(0);
 		expect(parked.base).toBe(f.base);
+		await f.store.close();
+	});
+
+	test("a rate-limit death without a delay of an interrupted delta round parks with the record intact", async () => {
+		const record = baseRecord();
+		const f = await interruptedRoundFixture(record, async () => ({
+			pid: 4242,
+			done: Promise.resolve(
+				runResult({
+					exitCode: 1,
+					sawTerminalEnd: false,
+					model: "zai/glm-5.3-flash",
+					stderrTail:
+						"error: Retry budget exhausted after 10 retries: 429 Rate limit reached for requests (type=1302)\n",
+				}),
+			),
+			kill: async () => {},
+		}));
+		await f.loop.runTurn(f.store.name, f.task.id);
+
+		const parked = (await f.store.getTask(f.task.id))!;
+		expect(parked.state).toBe("needs_you");
+		expect(parked.needsReason!.startsWith(RATE_LIMIT_RETRY)).toBe(true);
+		expect(typeof parked.resumeAfter).toBe("number");
+		expect(parked.deltaReviews).toBe(1);
+		expect(parked.deltaReviewHead).toBe(f.head);
+		expect(parked.deltaRetries).toBe(0);
+		expect(parked.base).toBe(f.base);
+
+		let now = Date.now();
+		const supervisor = idleSupervisor(f.projects, () => now);
+		now = parked.resumeAfter! + 1;
+		await supervisor.tick();
+		const resumed = (await f.store.getTask(f.task.id))!;
+		expect(resumed.state).toBe("queued");
+		expect(resumed.pendingPrompt).toBe(f.queued!.pendingPrompt);
+		expect(resumed.pendingBy).toBe("supervisor");
+		expect(resumed.deltaRetries).toBe(1);
+		expect(resumed.resumeAfter).toBeNull();
 		await f.store.close();
 	});
 
@@ -31480,6 +31551,209 @@ describe("turn rate-limit resume park (OTTR-1452)", () => {
 		expect(after.resumeAfter).toBeNull();
 		expect(after.resumeWhenDone).toBeNull();
 		await store.close();
+	});
+});
+// OTTR-1801 (docs/specs/rate-limit-resume.md): a primary turn's death at a provider rate
+// limit that names no retry delay parks with a timed resume after 5, 15 and 45 minutes,
+// at most 3 times until a turn reports an outcome.
+describe("turn rate-limit automatic retry (OTTR-1801)", () => {
+	const STDERR =
+		"error: Retry budget exhausted after 10 retries: 429 Rate limit reached for requests (type=1302)\n";
+	const MINUTE = 60_000;
+
+	const rateDeath = () =>
+		runResult({
+			exitCode: 1,
+			sawTerminalEnd: false,
+			model: "zai/glm-5.3-flash",
+			stderrTail: STDERR,
+		});
+
+	/** One card; run n resolves with script[n] (the last entry repeats). Turns settle
+	 * through the real loop and the parked card resumes through the real supervisor. */
+	async function retryCase(
+		script: (() => RunResult)[] = [rateDeath],
+		midRun?: (store: ProjectStore, taskId: string) => Promise<void>,
+	) {
+		const store = await freshStore();
+		const record = baseRecord();
+		const task = await store.createTask("work please");
+		const projects = new Map([[store.name, fakeProject(store)]]);
+		const loop = holdFollowUps(
+			projects,
+			fakeOps(record, {
+				commitsAhead: async () => 0,
+				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
+					record.runs.push(o);
+					await o.onSession?.("sess-1");
+					if (midRun) await midRun(store, task.id);
+					const result =
+						script[Math.min(record.runs.length, script.length) - 1]!;
+					return {
+						pid: 4242,
+						done: Promise.resolve(result()),
+						kill: async () => {},
+					};
+				},
+			}),
+		);
+		let now = Date.now();
+		const supervisor = idleSupervisor(projects, () => now);
+		const card = async () => (await store.getTask(task.id))!;
+		const run = () => loop.runTurn(store.name, task.id);
+		const tickAt = async (at: number) => {
+			now = at;
+			await supervisor.tick();
+		};
+		/** Runs one turn and checks that it parked on a wait of about `wait`. */
+		const runToWait = async (wait: number) => {
+			const t0 = Date.now();
+			await run();
+			const parked = await card();
+			expect(parked.state).toBe("needs_you");
+			expect(parked.needsReason!.startsWith(RATE_LIMIT_RETRY)).toBe(true);
+			expect(parked.resumeAfter! - t0).toBeGreaterThanOrEqual(wait - 2_000);
+			expect(parked.resumeAfter! - t0).toBeLessThanOrEqual(wait + 120_000);
+			return parked;
+		};
+		const reply = async () => {
+			await store.updateTask(task.id, {
+				state: "queued",
+				pendingPrompt: "go on",
+			});
+		};
+		return { store, task, card, run, tickAt, runToWait, reply };
+	}
+
+	test("a 429 without a delay waits, then the board queues the card again", async () => {
+		const c = await retryCase();
+		const parked = await c.runToWait(5 * MINUTE);
+		expect(parked.stage).toBe("in_progress");
+		expect(parked.resumeWhenDone).toBeNull();
+		expect((await c.store.listTurns(c.task.id)).at(-1)!.error).toBe(
+			parked.needsReason,
+		);
+
+		// A provider quota report frees usage holds only; the timed wait stays.
+		const report = {
+			limits: [
+				{
+					provider: "zai",
+					label: "5 hours",
+					window: "5h",
+					plan: null,
+					usedPct: 0,
+					resetsAt: Date.now() + 3_600_000,
+				},
+			],
+			error: null,
+			at: Date.now(),
+		};
+		expect(
+			await releaseUsageHolds(report, [{ store: c.store }], Date.now(), report),
+		).toBe(0);
+		const held = await c.card();
+		expect(held.state).toBe("needs_you");
+		expect(held.resumeAfter).toBe(parked.resumeAfter);
+
+		const due = parked.resumeAfter!;
+		await c.tickAt(due - 1);
+		expect((await c.card()).state).toBe("needs_you");
+
+		await c.tickAt(due + 1);
+		const resumed = await c.card();
+		expect(resumed.state).toBe("queued");
+		expect(resumed.pendingPrompt).toBe(
+			resumeAfterPrompt(new Date(due).toISOString()),
+		);
+		expect(resumed.pendingBy).toBe("supervisor");
+		expect(resumed.resumeAfter).toBeNull();
+		expect(resumed.needsReason).toBeNull();
+		await c.store.close();
+	});
+
+	test("the waits grow over three retries and the fourth death parks for the user", async () => {
+		const c = await retryCase();
+		for (const wait of [5, 15, 45]) {
+			const parked = await c.runToWait(wait * MINUTE);
+			await c.tickAt(parked.resumeAfter! + 1);
+			expect((await c.card()).state).toBe("queued");
+		}
+		await c.run();
+
+		const spent = await c.card();
+		expect(spent.state).toBe("needs_you");
+		expect(
+			spent.needsReason!.startsWith("omp exited with code 1 before finishing:"),
+		).toBe(true);
+		expect(spent.resumeAfter).toBeNull();
+		expect(spent.resumeWhenDone).toBeNull();
+		await c.tickAt(Date.now() + 30 * 86_400_000);
+		expect((await c.card()).state).toBe("needs_you");
+		await c.store.close();
+	});
+
+	test("an outcome resets the retry count; another death does not", async () => {
+		const hangUp = () =>
+			runResult({
+				exitCode: 1,
+				sawTerminalEnd: false,
+				stderrTail: "error: socket hang up\n",
+			});
+		const question = () =>
+			runResult({
+				outcome: { status: "needs_you", summary: "which key?" },
+			});
+		const c = await retryCase([
+			rateDeath,
+			hangUp,
+			rateDeath,
+			question,
+			rateDeath,
+		]);
+		const first = await c.runToWait(5 * MINUTE);
+		await c.tickAt(first.resumeAfter! + 1);
+
+		await c.run();
+		const generic = await c.card();
+		expect(generic.state).toBe("needs_you");
+		expect(generic.resumeAfter).toBeNull();
+		expect(generic.resumeWhenDone).toBeNull();
+		await c.reply();
+
+		const second = await c.runToWait(15 * MINUTE);
+		expect(second.needsReason).toContain("(automatic retry 2 of 3)");
+		await c.tickAt(second.resumeAfter! + 1);
+
+		await c.run();
+		expect((await c.card()).state).toBe("needs_you");
+		await c.reply();
+
+		const fresh = await c.runToWait(5 * MINUTE);
+		expect(fresh.needsReason).toContain("(automatic retry 1 of 3)");
+		await c.store.close();
+	});
+
+	test("a merge turn parks at merging with the wait", async () => {
+		const c = await retryCase();
+		await c.store.updateTask(c.task.id, { stage: "merging" });
+		const parked = await c.runToWait(5 * MINUTE);
+		expect(parked.stage).toBe("merging");
+		await c.store.close();
+	});
+
+	test("a steer that landed mid-run requeues instead of parking; no wait", async () => {
+		const c = await retryCase([rateDeath], async (store, id) => {
+			await store.updateTask(id, { pendingPrompt: "steer mid-run" });
+		});
+		await c.run();
+
+		const after = await c.card();
+		expect(after.state).toBe("queued");
+		expect(after.pendingPrompt).toBe("steer mid-run");
+		expect(after.resumeAfter).toBeNull();
+		expect(after.resumeWhenDone).toBeNull();
+		await c.store.close();
 	});
 });
 describe("card state while a second-model check runs", () => {

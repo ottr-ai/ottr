@@ -47,6 +47,8 @@ import {
 	PACKED_LOCK_NOTE,
 	QUOTA_LIMIT,
 	RATE_LIMIT_PARK,
+	RATE_LIMIT_RETRY,
+	rateLimitRetries,
 	rateLimitWaitMs,
 	rejectedReport,
 	renderEvent,
@@ -2728,6 +2730,181 @@ describe("classify rate limit park (OTTR-1452)", () => {
 		expect(next.state).toBe("needs_you");
 		expect(next.rateLimitResumeMs).toBeUndefined();
 		expect(next.needsReason).toContain("omp exited with code 1");
+	});
+});
+
+describe("classify rate limit retry (OTTR-1801)", () => {
+	const ERROR =
+		"Retry budget exhausted after 10 retries: 429 Rate limit reached for requests (type=1302)";
+
+	const run = (
+		over: Partial<RunResult> = {},
+		retries = 0,
+		kind: TurnKind = "work",
+	) =>
+		classify({
+			kind,
+			result: result(over),
+			git: git(),
+			target: "origin/main",
+			previousError: null,
+			rateLimitRetries: retries,
+		});
+
+	const died = (stderrTail = `error: ${ERROR}\n`): Partial<RunResult> => ({
+		exitCode: 1,
+		sawTerminalEnd: false,
+		model: "zai/glm-5.3-flash",
+		stderrTail,
+	});
+
+	const reason = (wait: string, n: number) =>
+		`${RATE_LIMIT_RETRY} (last served: zai): ${ERROR}. The board runs it again in ${wait} (automatic retry ${n} of 3). Reply to run it now, or cancel the card.`;
+
+	const generic = (cause: string) => ({
+		stage: "in_progress" as const,
+		state: "needs_you" as const,
+		needsReason: `omp exited with code 1 before finishing: ${cause}.`,
+	});
+
+	test("a rate-limit death with no named delay parks with a growing timed retry", () => {
+		for (const [retries, ms, wait] of [
+			[0, 300_000, "5 minutes"],
+			[1, 900_000, "15 minutes"],
+			[2, 2_700_000, "45 minutes"],
+		] as const) {
+			expect(run(died(), retries)).toEqual({
+				stage: "in_progress",
+				state: "needs_you",
+				needsReason: reason(wait, retries + 1),
+				rateLimitResumeMs: ms,
+			});
+		}
+	});
+
+	test("a merge turn keeps the merging stage", () => {
+		expect(run(died(), 0, "merge")).toEqual({
+			stage: "merging",
+			state: "needs_you",
+			needsReason: reason("5 minutes", 1),
+			rateLimitResumeMs: 300_000,
+		});
+	});
+
+	test("after 3 retries the generic death park returns", () => {
+		expect(run(died(), 3)).toEqual(generic(ERROR));
+	});
+
+	test("the provider error alone starts a retry, without a served provider", () => {
+		expect(
+			run({
+				exitCode: 1,
+				sawTerminalEnd: false,
+				model: null,
+				stderrTail: "",
+				providerError: "429 Rate limit reached for requests (type=1302)",
+			}),
+		).toEqual({
+			stage: "in_progress",
+			state: "needs_you",
+			needsReason: `${RATE_LIMIT_RETRY}: 429 Rate limit reached for requests (type=1302). The board runs it again in 5 minutes (automatic retry 1 of 3). Reply to run it now, or cancel the card.`,
+			rateLimitResumeMs: 300_000,
+		});
+	});
+
+	test("another death line keeps the generic park, even after an earlier 429 line", () => {
+		expect(
+			run(died("429 Rate limit reached\nerror: socket hang up\n")),
+		).toEqual(generic("socket hang up"));
+	});
+
+	test("a needs_you report keeps the generic park", () => {
+		expect(
+			run({ ...died(), outcome: outcome({ status: "needs_you" }) }),
+		).toEqual(generic(ERROR));
+	});
+
+	test("an outstanding ask keeps the generic park", () => {
+		expect(
+			run({
+				...died(),
+				asked: [
+					{
+						question: "Which key rotates?",
+						options: [],
+						multi: false,
+						recommended: null,
+						text: true,
+					},
+				],
+			}),
+		).toEqual(generic(ERROR));
+	});
+
+	test("an absent retry count never starts a retry", () => {
+		expect(
+			classify({
+				kind: "work",
+				result: result(died()),
+				git: git(),
+				target: "origin/main",
+				previousError: null,
+			}),
+		).toEqual(generic(ERROR));
+	});
+
+	test("a named delay over the 14-day cap keeps the generic park", () => {
+		const cause = `${ERROR} retry-after-ms=1300000000000`;
+		expect(run(died(`error: ${cause}\n`))).toEqual(generic(cause));
+	});
+
+	test("a named delay stays on the rate-limit park path", () => {
+		const next = run(died(`error: ${ERROR} retry-after-ms=60000\n`));
+		expect(next.needsReason?.startsWith(RATE_LIMIT_PARK)).toBe(true);
+		expect(next.rateLimitResumeMs).toBe(60_000);
+	});
+
+	test("a usage-limit wording still queues the quota hold", () => {
+		const next = run({
+			exitCode: 1,
+			sawTerminalEnd: false,
+			model: "zai/glm-5.3-flash",
+			providerError: "429 Rate limit reached: quota exhausted",
+		});
+		expect(next.state).toBe("queued");
+		expect(next.rateLimitResumeMs).toBeUndefined();
+	});
+
+	test("rateLimitRetries ignores the settling turn", () => {
+		const retry = { outcome: null, error: `${RATE_LIMIT_RETRY}: x` };
+		expect(rateLimitRetries([retry])).toBe(0);
+		expect(rateLimitRetries([retry, retry, retry])).toBe(2);
+		expect(rateLimitRetries([retry, { outcome: "ready", error: null }])).toBe(
+			1,
+		);
+	});
+
+	test("rateLimitRetries counts the retry parks since the last reported outcome", async () => {
+		const row = fc.record({
+			outcome: fc.constantFrom(null, "needs_you" as const, "ready" as const),
+			error: fc.constantFrom(
+				null,
+				`${RATE_LIMIT_RETRY}: x`,
+				"omp exited with code 1 before finishing: 429 Rate limit reached.",
+				`x ${RATE_LIMIT_RETRY}`,
+				"cancelled",
+			),
+		});
+		await fc.assert(
+			fc.property(fc.array(row), (turns) => {
+				const earlier = turns.slice(0, -1);
+				const reported = earlier.findLastIndex((t) => t.outcome !== null);
+				const expected = earlier
+					.slice(reported + 1)
+					.filter((t) => t.error?.startsWith(RATE_LIMIT_RETRY)).length;
+				expect(rateLimitRetries(turns)).toBe(expected);
+			}),
+		);
 	});
 });
 
