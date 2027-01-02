@@ -3084,35 +3084,94 @@ test("a newer unsent draft wins over a failed create, which waits for the next o
 	});
 });
 
-test("the phone FAB's chevron opens the project menu, and its Add draft opens the draft dialog", async () => {
-	const draftOpen = (): boolean =>
-		document.querySelector<HTMLDialogElement>(
-			'dialog[aria-label="Add draft for Alpha"]',
-		)?.open === true;
+/** Runs `run` with the browser's popover activation, which happy-dom lacks: an unprevented
+ * click on an enabled `button[popovertarget]` toggles the element it names, when that
+ * element is a popover. `isOpen` reads the state the real `:popover-open` would show. */
+async function withPopovers(
+	run: (isOpen: (el: Element | null) => boolean) => Promise<void>,
+): Promise<void> {
+	const open = new Set<Element>();
+	const proto = window.HTMLElement.prototype as unknown as Record<
+		string,
+		unknown
+	>;
+	const realHide = proto.hidePopover;
+	proto.hidePopover = function (this: Element) {
+		open.delete(this);
+	};
+	const activate = (e: Event): void => {
+		const trigger = (e.target as Element).closest<HTMLButtonElement>(
+			"button[popovertarget]",
+		);
+		if (trigger === null || trigger.disabled || e.defaultPrevented) return;
+		const target = document.getElementById(
+			trigger.getAttribute("popovertarget")!,
+		);
+		if (!target?.hasAttribute("popover")) return;
+		if (!open.delete(target)) open.add(target);
+	};
+	// On window, so every handler of the app ran before the default action.
+	window.addEventListener("click", activate as never);
 	try {
-		await mountAt("/projects/alpha");
-		const chevron = document.querySelector(".fab > button[popovertarget]");
-		expect(chevron?.getAttribute("aria-label")).toBe("More project actions");
-		const menu = document.getElementById(
-			chevron?.getAttribute("popovertarget") ?? "",
-		);
-		const addDraft = Array.from(menu?.querySelectorAll("button") ?? []).find(
-			(b) => b.textContent?.startsWith("Add draft"),
-		);
-		expect(addDraft).toBeDefined();
-		expect(draftOpen()).toBe(false);
-		await click(addDraft!);
-		await waitFor(draftOpen);
-		expect(newTaskOpen()).toBe(false);
+		await run((el) => el !== null && open.has(el));
+	} finally {
+		window.removeEventListener("click", activate as never);
+		proto.hidePopover = realHide;
+	}
+}
 
-		// A gitless project files no tasks, so it has no FAB.
-		await unmountApp();
+const projectMenu = (): Element | null =>
+	document.querySelector("#project-more");
+
+test.each([
+	["the phone FAB's chevron", ".fab > .fab-more"],
+	["the header's chevron", ".new-split > .project-more"],
+])(
+	"%s opens the project menu, and its Add draft opens the draft dialog",
+	async (_name, trigger) => {
+		const draftOpen = (): boolean =>
+			document.querySelector<HTMLDialogElement>(
+				'dialog[aria-label="Add draft for Alpha"]',
+			)?.open === true;
+		try {
+			await withPopovers(async (isOpen) => {
+				await mountAt("/projects/alpha");
+				const chevron = document.querySelector(trigger)!;
+				expect(chevron.getAttribute("aria-label")).toBe("More project actions");
+				expect(isOpen(projectMenu())).toBe(false);
+				await click(chevron);
+				expect(isOpen(projectMenu())).toBe(true);
+				await click(chevron);
+				expect(isOpen(projectMenu())).toBe(false);
+
+				await click(chevron);
+				const addDraft = Array.from(
+					projectMenu()!.querySelectorAll("button"),
+				).find((b) => b.textContent?.startsWith("Add draft"));
+				expect(draftOpen()).toBe(false);
+				await click(addDraft!);
+				await waitFor(draftOpen);
+				expect(isOpen(projectMenu())).toBe(false);
+				expect(newTaskOpen()).toBe(false);
+			});
+		} finally {
+			await unmountApp();
+		}
+	},
+);
+
+test("a gitless project has no FAB, and its square trigger opens the project menu", async () => {
+	try {
 		setFrame({
 			...state,
 			projects: [{ ...projects[0]!, gitless: true }, projects[1]!],
 		} as StateResponse);
-		await mountAt("/projects/alpha");
-		expect(document.querySelector(".fab")).toBeNull();
+		await withPopovers(async (isOpen) => {
+			await mountAt("/projects/alpha");
+			expect(document.querySelector(".fab")).toBeNull();
+			await click(document.querySelector(".project-more")!);
+			expect(isOpen(projectMenu())).toBe(true);
+		});
 	} finally {
 		await unmountApp();
 		setFrame(null);
