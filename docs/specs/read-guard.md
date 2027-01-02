@@ -7,10 +7,12 @@ They run only the tools in their tool list.
 Their read tools must not open the server-only folders.
 
 - `--tools` does not filter the MCP tools, the extension tools or `report_issue`.
-- Each run with a tool list (check, review check, retro, trending scout, sweep) also gets
-  `--only-mcp` with a name that no server has. Thus omp starts no MCP server.
+- Each run with a tool list (check, review check, retro, trending scout, sweep, project
+  supervisor) also gets `--only-mcp` with a name that no server has. Thus omp starts no
+  MCP server.
 - `extension/read-guard.ts` blocks each call of a tool that the `--tools` list of the run
-  does not name. The trending scout and the sweep do not load this guard.
+  does not name. The trending scout, the sweep and the project supervisor do not load this
+  guard.
 - `checkGuardFolders` (`src/checkGuard.ts`) is the one list of closed folders.
 - The overlay `check-guard.yml` gives the list to omp as `tools.restrictedFolders`.
 - omp compares each path argument as a whole with that list.
