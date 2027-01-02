@@ -71,6 +71,21 @@ export function queueOrder<
 		);
 }
 
+/** queueOrder with the new cards (todo) last. A started card holds its folder and its session,
+ * and others wait for its result, so it takes a free slot before a card that never ran. */
+export function startOrder<
+	T extends Pick<
+		Task,
+		"cancelledAt" | "state" | "queuedAt" | "createdAt" | "stage"
+	>,
+>(tasks: readonly T[]): T[] {
+	const queue = queueOrder(tasks);
+	return [
+		...queue.filter((t) => t.stage !== "todo"),
+		...queue.filter((t) => t.stage === "todo"),
+	];
+}
+
 /** The non-cancelled task of `kind` that has not reached done, or null: the one card of the
  * kind the one-live-card-per-kind rule keeps (rules interview, retro). kind is a trusted,
  * server-set field, so this is the single place that derives "a card of this kind is live"
@@ -984,12 +999,13 @@ export interface PickOptions {
 
 /** OTTR-1677 rule B (docs/specs/scheduler-release-first.md): a live release's card and its
  * open findings go to the front of the queue list; the pickers then walk this one list
- * lazily as before. Within the release's own cards, queueOrder decides. */
+ * lazily as before. Within the release's own cards, queueOrder decides. The others follow
+ * in startOrder (rule C). */
 function releaseFirst(live: ListedTask[], ready: ListedTask[]): ListedTask[] {
 	const held = releaseHeldIds(live);
 	return [
 		...ready.filter((t) => held.has(t.id)),
-		...ready.filter((t) => !held.has(t.id)),
+		...startOrder(ready.filter((t) => !held.has(t.id))),
 	];
 }
 

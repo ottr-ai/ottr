@@ -7,10 +7,10 @@ import {
 	leadValidationHold,
 	mergeHold,
 	PUSH_HOLD,
-	queueOrder,
 	type ReviewTask,
 	resolveDep,
 	reviewFindings,
+	startOrder,
 	waitingOn,
 } from "../scheduler.ts";
 import type { CardRef, ProjectView, Task, TaskCard } from "../types.ts";
@@ -111,14 +111,14 @@ export function reviewProgress(
 	return `${done} of ${n} findings done`;
 }
 
-/** "#2 in queue" for a queued card: its position in queueOrder, the order the tracker and
- * the column render. null when t is not queued or not in the list — the plain words stay. */
+/** "#2 in queue" for a queued card: its position in startOrder, the order in which the
+ * tracker starts the cards. null when t is not queued or not in the list — the plain words stay. */
 export function queuePosition(
 	tasks: readonly (ReviewTask & Pick<Task, "title" | "state" | "queuedAt">)[],
 	t: Pick<Task, "id" | "state" | "cancelledAt">,
 ): string | null {
 	if (t.state !== "queued" || t.cancelledAt !== null) return null;
-	const n = queueOrder(tasks).findIndex((q) => q.id === t.id) + 1;
+	const n = startOrder(tasks).findIndex((q) => q.id === t.id) + 1;
 	return n > 0 ? `#${n} in queue` : null;
 }
 

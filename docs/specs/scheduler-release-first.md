@@ -34,8 +34,20 @@ origin/main (operator decision 2027-01-01).
 built: a live release's card and its open findings (`releaseHeldIds`) go to the
 front, in queueOrder; the rest follows, also in queueOrder. The pickers
 (`mergeSlot`, `grillSlot`, `pickWorkSlots`) are origin/main's and walk that one
-list. The order of the projects stays as on origin/main: no order pass, no
-release-readiness flag, no per-project turn count.
+list. There is no release-readiness flag and no per-project turn count.
+
+## Rule C — finish before you start (operator, 2027-01-02)
+
+1. A started card beats a new one. `startOrder` puts the `todo` cards behind the
+   others. Rule B still comes first and keeps its own order. On 2027-01-01 three cards of one project
+   waited over three hours for their last short turn, behind ten new long ones. On
+   2027-01-02 a crash cut 16 turns, and five new cards took the slots of cut ones.
+2. A ready merge beats the new work of each project. With a total limit, the loop
+   over the projects runs two times: first only the merges, then all cards. The
+   projects keep their fixed order, so before, the merges of a later project got no
+   slot while an earlier project had new work.
+
+"#2 in queue" on a card counts in `startOrder`.
 
 ## Tests
 

@@ -860,6 +860,23 @@ test("holdLeft names the provider the board's usage-limit reason carries", () =>
 	expect(holdLeft(now + 90 * 60_000, now, null)).toBe("held · 1h 30m left");
 });
 
+test("queuePosition counts a started card before an older new one", () => {
+	const fresh = card({
+		id: "q1",
+		state: "queued",
+		stage: "todo",
+		queuedAt: 10,
+	});
+	const started = card({
+		id: "q2",
+		state: "queued",
+		stage: "in_progress",
+		queuedAt: 20,
+	});
+	expect(queuePosition([fresh, started], started)).toBe("#1 in queue");
+	expect(queuePosition([fresh, started], fresh)).toBe("#2 in queue");
+});
+
 test("queuePosition reads the card's queueOrder slot", () => {
 	// Earlier queuedAt runs first, so q2 is #1.
 	const q1 = card({ id: "q1", state: "queued", queuedAt: 20 });

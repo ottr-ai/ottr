@@ -2065,6 +2065,29 @@ describe("release-first order (OTTR-1677, docs/specs/scheduler-release-first.md)
 		).toEqual([release, finding]);
 	});
 
+	test("a started card beats an older new card, and a release's finding beats both", () => {
+		const fresh1 = task({ queuedAt: fresh - 300 });
+		const started = task({ stage: "in_progress", queuedAt: fresh });
+		const one = { ...opts, maxParallel: 1, now };
+		expect(pickRunnable([fresh1, started], one)).toEqual([started]);
+		const release = task({
+			releaseVersion: "v2.0.0",
+			stage: "in_progress",
+			queuedAt: fresh + 5,
+		});
+		const finding = task({
+			followUpOf: release.id,
+			createdAt: fresh + 10,
+			queuedAt: fresh + 10,
+		});
+		expect(
+			pickRunnable([fresh1, started, release, finding], {
+				...one,
+				maxParallel: 4,
+			}),
+		).toEqual([release, finding, started, fresh1]);
+	});
+
 	test("a live release's dependency card (a finding's dependsOn) is release-held too", () => {
 		const dep = task({ queuedAt: fresh - 300 });
 		const plain = task({ queuedAt: fresh - 200 });
