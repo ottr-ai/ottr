@@ -1639,6 +1639,26 @@ describe("done lane star section", () => {
 		expect(bare).not.toContain("mark-star");
 	});
 
+	test("a star never hides the state of an unfinished card", () => {
+		const html = renderToStaticMarkup(
+			<LaneCol
+				{...base}
+				stage="in_progress"
+				tasks={[
+					cardFixture({
+						id: "w1",
+						stage: "in_progress",
+						state: "needs_you",
+						needsReason: "pick one",
+						starred: true,
+					}),
+				]}
+			/>,
+		);
+		expect(html).toContain("mark-needs");
+		expect(html).not.toContain("mark-star");
+	});
+
 	// The Starred-section fixtures: one fresh answered card, one starred
 	// research card, one plain done card.
 	const starredTrio = () => ({
@@ -15783,6 +15803,33 @@ describe("Optimistic taps (client)", () => {
 			g.resolve(200);
 			await act(async () => {});
 			expect(starButton().getAttribute("aria-pressed")).toBe("true");
+		});
+	});
+
+	test.each<[string, Partial<TaskCard>, boolean]>([
+		["a starred card in work", { stage: "in_progress", starred: true }, true],
+		["a starred finished work card", { stage: "done", starred: true }, true],
+		["a finished report", { stage: "done", research: true }, true],
+		["a plain finished work card", { stage: "done" }, false],
+		["a plain card in work", { stage: "in_progress" }, false],
+		[
+			"a starred cancelled card",
+			{ stage: "done", starred: true, cancelledAt: 5 },
+			false,
+		],
+	])("the drawer's star switch: %s", async (_name, over, shown) => {
+		const task = cardFixture({
+			...drawerFields,
+			state: "idle",
+			starred: false,
+			...over,
+		});
+		await withDrawer(task, [], async () => {
+			expect(starButton() !== null).toBe(shown);
+			if (shown)
+				expect(starButton().getAttribute("aria-pressed")).toBe(
+					String(over.starred === true),
+				);
 		});
 	});
 

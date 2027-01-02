@@ -789,9 +789,9 @@ function cardHead(
 ): ReactNode {
 	return (
 		<span className="card-head">
-			{task.starred && task.cancelledAt === null ? (
-				// A starred report: the star stands in for the done check; the drawer's
-				// icon button toggles it, the card carries only the state.
+			{task.starred && task.stage === "done" && task.cancelledAt === null ? (
+				// The star stands in for the done check only: an unfinished card keeps its
+				// state. The drawer's icon button toggles it, the card carries only the state.
 				<Mark kind="star" />
 			) : (
 				<Mark kind={cardMark(task)} />
@@ -11530,7 +11530,7 @@ export function StarToggle({
 			aria-label={star.value ? "Starred" : "Star"}
 			title={
 				star.value
-					? "Removes this report from the Starred section"
+					? "Removes the star"
 					: "Pins this report in the Starred section of the done lane"
 			}
 			disabled={star.busy}
@@ -11592,11 +11592,12 @@ function DrawerHead(p: {
 			<div className="drawer-head">
 				<h2>{task.sessionTitle ?? task.title}</h2>
 				<div className="drawer-head-actions">
-					{task.stage === "done" && task.research && !cancelled && (
-						// Optimistic tap: the star flips at once, the POST follows, a
-						// failure rolls it back (The Optimistic-Tap Rule).
-						<StarToggle act={act} task={task} />
-					)}
+					{!cancelled &&
+						(task.starred || (task.stage === "done" && task.research)) && (
+							// Only a finished report can get a star here, but a script can star any
+							// card through the route: every star has the switch that removes it.
+							<StarToggle act={act} task={task} />
+						)}
 					<button
 						type="button"
 						className="icon"
