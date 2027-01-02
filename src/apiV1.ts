@@ -140,7 +140,7 @@ const AGENT_ASK_KINDS: readonly TaskKind[] = ["work", "interview", "review"];
 /** True only when the open question is the agent's own: its ask, or the needs_you of its
  * report. The settle records that on the turn (`agentAsk`); any later park by the board
  * changes needsReason, so the two no longer match. Everything else is a board decision. */
-export function agentQuestion(
+function agentQuestion(
 	task: Task,
 	last: Pick<Turn, "agentAsk"> | null,
 ): boolean {
