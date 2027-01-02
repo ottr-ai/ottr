@@ -98,7 +98,9 @@ Pass up to two entries as `videos: [{path, description}]` in `report_outcome`.
 Use a worktree-relative path and describe what changes during playback.
 Include required screenshots in `shots` as usual. A video does not replace them.
 
-If the worker cannot record the Tannwald motion-blur scene, record it on a host with the renderer.
+For the Tannwald example (TANN-53), record a dodge with **Motion blur** on.
+Check that the player blurs during the dodge and that a camera turn alone stays sharp.
+If the worker cannot record the scene, use a host with the Tannwald renderer.
 From an Ottr worktree on the host, run this command with the path to your clip:
 
 ```sh

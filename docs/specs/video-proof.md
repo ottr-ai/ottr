@@ -28,7 +28,7 @@ The card drawer shows **Videos** next to **Screenshots** when a card has clips. 
 2. Report a duplicate, a missing file, a file with the wrong header, an oversized file, and a path outside `shots/`. Check the stored clips and the turn log. A video alone does not satisfy the screenshot rule.
 3. Check an existing task on the upgraded store, a valid full and partial response, and an unavailable clip. Check that the route refuses a file that the card does not own and a symlink.
 4. Pass a clip through the guest, the VM relay, and the board reader. Use a record that exceeds the ordinary line limit. Check that an ordinary oversized line still does not pass.
-5. Record a clip during the Tannwald motion-blur task when that project and its renderer are available. Pass the file to the isolated browser check in the development guide. Confirm that the blur is visible during movement. A generated motion clip can verify Ottr's playback path, but it does not verify Tannwald.
+5. Use TANN-53 as the Tannwald example. Record the dodge and camera turn in the [host procedure](../development.md#video-proof). Check both motions during playback after reload. A generated clip can verify Ottr playback, but it does not verify Tannwald.
 
 ## Non-goals
 
