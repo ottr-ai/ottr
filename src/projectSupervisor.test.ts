@@ -416,7 +416,11 @@ describe("project supervisor", () => {
 		expect(run.prompt.startsWith(PROJECT_SUPERVISOR_PROMPT)).toBe(true);
 		expect(run.prompt).toContain("Since your last turn:");
 		expect(run.tools).toBe("report_outcome,card_read,write_decision");
-		expect(run.env).toEqual({ OTTR_SUPERVISOR: "1" });
+		// The "0" replaces a value that the run would inherit.
+		expect(run.env).toEqual({
+			OTTR_SUPERVISOR: "1",
+			OTTR_SUPERVISOR_ACTS: "0",
+		});
 		expect(run.stripGithubToken).toBe(true);
 		expect(run.memoryOff).toBe(true);
 		// Not the token of the board, which opens the routes of each project.
@@ -767,6 +771,21 @@ describe("project supervisor", () => {
 	});
 });
 
+const CHANGED = "the card changed after this step";
+
+/** Runs `change` after the reads of the next step and just before its transaction. */
+function beforeCommit(change: () => Promise<unknown>): void {
+	const real = b.store.transaction;
+	b.store.transaction = async (work) => {
+		// The turn loop also opens transactions, at any time.
+		if (!new Error().stack?.includes("supervisorActions"))
+			return real.call(b.store, work) as never;
+		b.store.transaction = real;
+		await change();
+		return b.store.transaction(work);
+	};
+}
+
 describe("project supervisor in the mode act", () => {
 	test("card_wait sets the waits with their reasons, and Undo brings the exact old ones back", async () => {
 		const [a, c, d] = [
@@ -831,7 +850,7 @@ describe("project supervisor in the mode act", () => {
 		const now = await waitsOf(a.id);
 		expect(await undo()).toEqual({
 			status: 409,
-			error: `${a.id} got other waits after this step`,
+			error: CHANGED,
 		});
 		expect(await waitsOf(a.id)).toEqual(now);
 	});
@@ -885,7 +904,7 @@ describe("project supervisor in the mode act", () => {
 		expect(await waitsOf(a.id)).toEqual(before);
 	});
 
-	test("Undo of waits refuses when the card had a turn after the step", async () => {
+	test("Undo of waits refuses when they changed and came back", async () => {
 		const a = await b.store.createTask("a");
 		const c = await b.store.createTask("c");
 		await acting(async (call) => {
@@ -895,13 +914,11 @@ describe("project supervisor in the mode act", () => {
 				reason: "r",
 			});
 		});
-		await b.store.startTurn(a.id, "work", "p", null);
-		await b.store.updateTask(a.id, { state: "needs_you" });
-		expect(await undo()).toEqual({
-			status: 409,
-			error: `${a.id} started after this step`,
-		});
-		expect((await waitsOf(a.id)).dependsOn).toEqual([c.id]);
+		const set = await waitsOf(a.id);
+		await b.store.updateTask(a.id, { dependsOn: [], dependsWhy: null });
+		await b.store.updateTask(a.id, set);
+		expect(await undo()).toEqual({ status: 409, error: CHANGED });
+		expect(await waitsOf(a.id)).toEqual(set);
 	});
 
 	test("card_wait refuses the same card two times, also when one reason is missing", async () => {
@@ -931,9 +948,11 @@ describe("project supervisor in the mode act", () => {
 		}
 		return ids as [string, string, string];
 	}
-	const first = (card: string, answer = `${card} is first in the queue.`) =>
+	const first = (card: string) =>
 		acting(async (call) => {
-			expect(await call("card_order", { card, reason: "r" })).toBe(answer);
+			expect(await call("card_order", { card, reason: "r" })).toBe(
+				`${card} now goes before the other waiting cards of its stage. Merges and started cards still go first.`,
+			);
 		});
 
 	test("card_order puts a card first, and Undo gives it its old place", async () => {
@@ -974,13 +993,61 @@ describe("project supervisor in the mode act", () => {
 		});
 	});
 
-	test("card_order names the real place behind started cards", async () => {
+	test("card_order decides on the queue and the stage at its commit", async () => {
 		const [a, c, d] = await threeQueued();
-		await b.store.updateTask(a, { stage: "in_progress" });
-		await first(d, `${d} is number 2: 1 started card goes first.`);
-		await b.store.updateTask(c, { stage: "in_progress" });
-		await first(d, `${d} is number 3: 2 started cards go first.`);
-		await first(c);
+		await acting(async (call) => {
+			beforeCommit(() => b.store.updateTask(d, { queuedAt: 500 }));
+			await call("card_order", { card: c, reason: "r" });
+			expect((await queueNow())[0]).toBe(c);
+			beforeCommit(() => b.store.updateTask(a, { stage: "backlog" }));
+			expect(await call("card_order", { card: a, reason: "r" })).toContain(
+				"HTTP 403 - only the user starts a card of the backlog",
+			);
+			expect((await queueNow())[0]).toBe(c);
+		});
+	});
+
+	test("two Undo clicks on one step undo it once", async () => {
+		const [, , d] = await threeQueued();
+		await first(d);
+		// The second step moves nothing, so the queue alone cannot refuse the second click.
+		await first(d);
+		const click = async () => {
+			const res = await b.post("/api/projects/game/supervisor/undo", { id: 2 });
+			return [res.status, await res.json()];
+		};
+		beforeCommit(async () =>
+			expect(await click()).toEqual([200, { ok: true }]),
+		);
+		expect(await click()).toEqual([409, { error: "this step is undone" }]);
+		expect((await logOf(d)).split("the user undid this step").length).toBe(2);
+	});
+
+	test("a log that cannot be written stops no step, no Undo and no dispatch", async () => {
+		const [a, c] = await threeQueued();
+		mkdirSync(await b.store.logPath(a), { recursive: true });
+		let dispatches = 0;
+		const count = async () => {
+			dispatches++;
+		};
+		const wait = {
+			card: a,
+			waits: [{ card: c, kind: "order", text: "t" }],
+			reason: "r",
+		};
+		await acting(async (call) => {
+			b.whenScheduled(count);
+			expect(await call("card_wait", wait)).toBe(`${a} waits for ${c}.`);
+			b.whenScheduled(async () => {});
+		});
+		b.whenScheduled(count);
+		expect((await undo()).status).toBe(200);
+		expect(dispatches).toBe(2);
+		b.whenScheduled(async () => {});
+		await first(a);
+		b.whenScheduled(count);
+		expect((await undo()).status).toBe(200);
+		expect(dispatches).toBe(3);
 	});
 
 	test("Undo of the order refuses each later change of the queue and names it", async () => {
@@ -1001,9 +1068,6 @@ describe("project supervisor in the mode act", () => {
 		await b.store.updateTask(a, { queuedAt });
 		await b.store.updateTask(c, { state: "running" });
 		await refused(`${c} left the queue after this step`);
-		await b.store.updateTask(c, { state: "queued" });
-		await b.store.startTurn(d, "work", "p", null);
-		await refused(`${d} started after this step`);
 	});
 
 	test("a step or an Undo that cannot store its row changes nothing", async () => {

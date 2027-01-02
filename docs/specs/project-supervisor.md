@@ -77,7 +77,7 @@ The events are the difference between the cards now and the cards of the last di
 |---|---|---|
 | `card_read` | The text, the reports, the findings with quotes, the end of the log, the diff of a file | Cards of other projects |
 | `card_wait` | Sets the dependencies of a card, each with its reason (part 2). A dependency on a card of another project stays | A cycle, a missing reason |
-| `card_order` | Puts one queued card first. Started cards and the cards of a release still go before it, and the answer names the real place | A card of the backlog |
+| `card_order` | Puts one queued card first. Merges, started cards and the cards of a release still go before it | A card of the backlog |
 | `card_direct` | Sends one direction to a card | A fourth direction to the same card without a word of the user |
 | `card_accept` | Queues the merge of a card although findings are open, with a reason for each finding | A finding with the consequence security, data loss or regression; a diff that touches `AGENTS.md`, `CLAUDE.md` or a path of the setting `protectedPaths` |
 | `card_split` | Files the parts that it cut as new cards, and replaces the text of a card that has no turn yet | A change of a text that the user wrote, without naming the cut parts |
@@ -90,7 +90,7 @@ The events are the difference between the cards now and the cards of the last di
 
 **Limits.** At most 30 acting calls in an hour. A card that did not move after 3 directions goes to the user. The setting stops everything at once: a running turn ends, and its tools refuse.
 
-**Log and undo.** Each action writes one line into the log of the card that it concerns, with the reason, and one row into the supervisor's card. A row about dependencies or about the order has an Undo button. Undo also writes the fact into the notebook, so that the supervisor does not repeat the step. Undo brings back the exact earlier waits or places. It refuses and says what changed when the card had a turn after the step. It does the same when the waits changed, or when the queue changed in any place. The change, its row with the Undo data, and the mark "undone" are in one transaction. The log lines and the dispatch come after it. The place that `card_order` names is the place among all queued cards in the start order. It does not say when the card starts: the scheduler passes over a card that waits or is held. The drawer shows the last 50 steps, and the log of the card keeps all. No run token opens Undo.
+**Log and undo.** Each action writes one line into the log of the card that it concerns, with the reason, and one row into the supervisor's card. A row about dependencies or about the order has an Undo button. Undo also writes the fact into the notebook, so that the supervisor does not repeat the step. Undo brings back the exact earlier waits or places. Undo of waits refuses when the card changed in any way after the step. Undo of an order refuses when the queue changed in any place, and says where. The change, its row with the Undo data, and the mark "undone" are in one transaction. The log lines and the dispatch come after it. A log line that fails is logged on the server and changes nothing else. The drawer shows the last 50 steps, and the log of the card keeps all. No run token opens Undo.
 
 **Notebook.** The standing rules of the user, accepted limits, and why things are as they are. Only the supervisor and the user write to it. A rule of the user enters it only with his words and the date. The Tannwald session writes the first version.
 
@@ -138,6 +138,7 @@ The operator accepted these limits on 2027-01-02:
 - A worker loads the custom tools of the project (`.omp/tools` on main), as for the scout. The tool `report_issue` of omp also stays offered.
 - "Off" while a turn is prepared: the run can still start, and the board then stops it. A tool call that passed its check just before "Off" still answers.
 - After a restart of the board server, "Off" marks the card idle, and the run of that moment ends by itself.
+- Undo of an order does not see that the user moved the card away and back, or that a release changed what goes first.
 - The board picks the supervisor before a ready merge or release, for one short turn.
 - The change from "Off" to a different mode starts one turn, also in an empty project. A new card in the backlog is no event.
 - The wake for free places needs open dependencies, and it counts only the cards of the health line.

@@ -1001,10 +1001,7 @@ export interface PickOptions {
  * open findings go to the front of the queue list; the pickers then walk this one list
  * lazily as before. Within the release's own cards, queueOrder decides. The others follow
  * in startOrder (rule C). */
-export function releaseFirst(
-	live: ListedTask[],
-	ready: ListedTask[],
-): ListedTask[] {
+function releaseFirst(live: ListedTask[], ready: ListedTask[]): ListedTask[] {
 	const held = releaseHeldIds(live);
 	return [
 		...ready.filter((t) => held.has(t.id)),

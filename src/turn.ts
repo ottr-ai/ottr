@@ -10204,7 +10204,7 @@ export function createTurnLoop(
 		if (idn.supervisor)
 			return {
 				OTTR_SUPERVISOR: "1",
-				...(idn.supervisorActs && { OTTR_SUPERVISOR_ACTS: "1" }),
+				OTTR_SUPERVISOR_ACTS: idn.supervisorActs ? "1" : "0",
 			};
 		if (idn.scout) return { OTTR_TRENDING: "1" };
 		return {};

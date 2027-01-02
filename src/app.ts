@@ -11333,7 +11333,7 @@ export async function createApp(deps: AppDeps) {
 	const supervisorWrites = new WeakMap<Request, WriteWithin>();
 	const writeWithin = (
 		req: Request,
-		write: () => Promise<boolean>,
+		write: (before?: string | null) => Promise<boolean>,
 	): Promise<boolean> => supervisorWrites.get(req)?.(write) ?? write();
 
 	async function handlePOSTProjectsQueueByProject(
@@ -11353,8 +11353,10 @@ export async function createApp(deps: AppDeps) {
 			!(before === null || typeof before === "string")
 		)
 			return json({ error: "body must be { id, before: string | null }" }, 400);
-		if (!(await writeWithin(req, () => e.store.moveInQueue(id, before))))
-			return json({ error: "card is not queued" }, 409);
+		const moved = await writeWithin(req, (above = before) =>
+			e.store.moveInQueue(id, above),
+		);
+		if (!moved) return json({ error: "card is not queued" }, 409);
 		await deps.schedule();
 		return json({ ok: true });
 	}

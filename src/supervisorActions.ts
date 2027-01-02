@@ -3,20 +3,16 @@
 // to steer it, so each limit is here on the board and never in the prompt. The rules of a
 // card itself stay in the handlers behind the board's buttons (ActionDeps).
 import type { V1Action } from "./apiV1.ts";
+import { errmsg } from "./errmsg.ts";
 import {
 	loadState,
 	patchState,
 	reasonLine,
 	type SupervisedProject,
 } from "./projectSupervisor.ts";
-import { queueOrder, releaseFirst } from "./scheduler.ts";
+import { queueOrder } from "./scheduler.ts";
 import { appendLog } from "./turn.ts";
-import type {
-	DependsWhyMap,
-	ListedTask,
-	SupervisorView,
-	Task,
-} from "./types.ts";
+import type { DependsWhyMap, SupervisorView, Task } from "./types.ts";
 
 type Body = Record<string, unknown>;
 type Store = SupervisedProject["store"];
@@ -24,11 +20,10 @@ interface Waits {
 	dependsOn: string[];
 	dependsWhy: DependsWhyMap | null;
 }
-/** What Undo needs: the state before the step, and the state after it, which must still be there. */
+/** What Undo needs: the state before the step, and what must still be there after it. */
 interface UndoData {
-	/** The last turn of the card at the step: a later one means that the card started. */
-	turn: number | null;
-	waits?: [Waits, Waits];
+	/** The waits before the step, and the revision of the card after it. */
+	waits?: { was: Waits; revision: number };
 	/** The old place (queuedAt) of each card that moved, and the complete queue after the step. */
 	order?: { was: Record<string, number | null>; queue: Place[] };
 }
@@ -41,11 +36,6 @@ export interface ActionRow {
 	undo: UndoData;
 	undone?: true;
 }
-interface Step {
-	text: string;
-	undo: Omit<UndoData, "turn">;
-}
-
 /** The rows that the drawer shows. The log of the card keeps all. */
 const ROWS_MAX = 50;
 
@@ -58,8 +48,10 @@ class ToolRefusal extends Error {
 	}
 }
 
-/** Runs the one write of a handler inside a transaction; false when it changed nothing. */
-export type WriteWithin = (write: () => Promise<boolean>) => Promise<boolean>;
+/** The one write of a handler; `before` replaces the card that a queue move goes above. */
+type Write = (before?: string | null) => Promise<boolean>;
+/** Runs that write inside a transaction; false when it changed nothing. */
+export type WriteWithin = (write: Write) => Promise<boolean>;
 
 export interface ActionDeps<E> {
 	/** Runs the handler of one of the board's buttons, as for a limited API key. The handler
@@ -83,40 +75,16 @@ interface Call<E> {
 	why: string;
 }
 
-async function accepted(res: Response): Promise<void> {
-	if (res.ok) return;
-	const { error } = (await res.json()) as { error?: unknown };
-	throw new ToolRefusal(res.status, String(error));
-}
-
 const waitsOf = (t: Task): Waits => ({
 	dependsOn: t.dependsOn,
 	dependsWhy: t.dependsWhy,
 });
 
-const lastTurn = async (store: Store, id: string): Promise<number | null> =>
-	(await store.listTurns(id)).at(-1)?.id ?? null;
-
-/** The queued cards without the supervisor's own one, which takes no place of the project. */
-const queueOf = (tasks: readonly ListedTask[]): ListedTask[] =>
-	queueOrder(tasks).filter((t) => t.kind !== "supervisor");
-
+/** The queue without the supervisor's own card, which takes no place of the project. */
 const placesOf = async (store: Store): Promise<Place[]> =>
-	queueOf(await store.listTasks()).map((t) => [t.id, t.queuedAt, t.stage]);
-
-/** The place where the scheduler really starts the card. */
-function placeText(tasks: readonly ListedTask[], id: string): string {
-	const live = tasks.filter((t) => t.cancelledAt === null);
-	const order = releaseFirst(live, queueOf(tasks));
-	const ahead = order.slice(
-		0,
-		order.findIndex((t) => t.id === id),
-	);
-	const n = ahead.length;
-	if (n === 0) return `${id} is first in the queue`;
-	const started = ahead.every((t) => t.stage !== "todo") ? "started " : "";
-	return `${id} is number ${n + 1}: ${n} ${started}${n === 1 ? "card goes" : "cards go"} first`;
-}
+	queueOrder(await store.listTasks())
+		.filter((t) => t.kind !== "supervisor")
+		.map((t) => [t.id, t.queuedAt, t.stage]);
 
 /** What changed in the queue since a step; null when nothing did. */
 function queueChange(then: Place[], now: Place[]): string | null {
@@ -165,43 +133,66 @@ export function createSupervisorActions<E extends SupervisedProject>(
 		await e.store.updateTask(own, {});
 	}
 
-	/** The change, its row and its Undo data in one transaction, then the log lines.
-	 * `plan` reads the state before the change, and what it returns reads the one after. */
-	function recorded(
+	/** The step is stored when this runs, so a log that fails must not look like a refusal. */
+	async function logLine(store: Store, id: string, line: string) {
+		try {
+			await appendLog(store, id, line);
+		} catch (err) {
+			console.error(`[${id}] no log line "${line}": ${errmsg(err)}`);
+		}
+	}
+
+	/** Runs `work` around the write of a handler in one transaction, then logs the line that it
+	 * returns on both cards. `work` reads all that it decides on, and its refusal undoes all. */
+	async function commit(
+		e: E,
+		own: string,
+		card: string,
+		act: (within: WriteWithin) => Promise<Response>,
+		work: (write: Write) => Promise<{ own: string; card: string } | null>,
+	): Promise<void> {
+		let refusal: ToolRefusal | null = null;
+		const res = await act(async (write) => {
+			try {
+				const lines = await e.store.transaction(() => work(write));
+				if (lines === null) return false;
+				await logLine(e.store, own, `= ${lines.own}`);
+				await logLine(e.store, card, `+ ${lines.card}`);
+				return true;
+			} catch (err) {
+				// The handler would answer 500 for it.
+				if (!(err instanceof ToolRefusal)) throw err;
+				refusal = err;
+				return false;
+			}
+		});
+		if (refusal !== null) throw refusal;
+		if (res.ok) return;
+		const { error } = (await res.json()) as { error?: unknown };
+		throw new ToolRefusal(res.status, String(error));
+	}
+
+	/** One step with its row. `work` does the write and returns the Undo data. */
+	async function step(
 		c: Call<E>,
 		card: string,
-		plan: () => Promise<() => Promise<Step>>,
-	): { within: WriteWithin; text(): string } {
-		let text = "";
-		const { store } = c.e;
-		const within: WriteWithin = async (write) => {
-			const wrote = await store.transaction(async () => {
-				const after = await plan();
-				if (!(await write())) return false;
-				const step = await after();
-				text = step.text;
-				const undo = { ...step.undo, turn: await lastTurn(store, card) };
-				await saveRows(c.e, c.own, (rows) =>
-					[
-						...rows,
-						{
-							id: (rows.at(-1)?.id ?? 0) + 1,
-							at: deps.now(),
-							card,
-							text: `${text}. ${c.why}`,
-							undo,
-						},
-					].slice(-ROWS_MAX),
-				);
-				return true;
-			});
-			if (wrote) {
-				await appendLog(store, c.own, `= action: ${text}. ${c.why}`);
-				await appendLog(store, card, `+ project supervisor: ${text}. ${c.why}`);
-			}
-			return wrote;
-		};
-		return { within, text: () => `${text}.` };
+		said: string,
+		act: (within: WriteWithin) => Promise<Response>,
+		work: (write: Write) => Promise<UndoData | null>,
+	): Promise<string> {
+		await commit(c.e, c.own, card, act, async (write) => {
+			const undo = await work(write);
+			if (undo === null) return null;
+			const text = `${said} ${c.why}`;
+			await saveRows(c.e, c.own, (rows) =>
+				[
+					...rows,
+					{ id: (rows.at(-1)?.id ?? 0) + 1, at: deps.now(), card, text, undo },
+				].slice(-ROWS_MAX),
+			);
+			return { own: `action: ${text}`, card: `project supervisor: ${text}` };
+		});
+		return said;
 	}
 
 	/** A card of this project that the supervisor can change: not its own one. */
@@ -232,64 +223,52 @@ export function createSupervisorActions<E extends SupervisedProject>(
 		for (const id of card.dependsOn)
 			if ((await e.store.getTask(id)) === null) kept.push(id);
 		const ids = Object.keys(why);
-		const text =
-			ids.length === 0
-				? `${card.id} waits for no card of this project`
-				: `${card.id} waits for ${ids.join(", ")}`;
-		const step = recorded(c, card.id, async () => {
-			const before = waitsOf(await cardOf(e, card.id));
-			return async () => ({
-				text,
-				undo: { waits: [before, waitsOf(await cardOf(e, card.id))] },
-			});
-		});
-		await accepted(
-			await deps.act(
-				"dependsOn",
-				e,
-				card.id,
-				{
-					dependsOn: [...ids, ...kept],
-					dependsWhy: why,
-					revision: card.revision,
-				},
-				step.within,
-			),
+		const list = {
+			dependsOn: [...ids, ...kept],
+			dependsWhy: why,
+			// The write refuses a card that changed since the read above.
+			revision: card.revision,
+		};
+		return step(
+			c,
+			card.id,
+			`${card.id} waits for ${ids.join(", ") || "no card of this project"}.`,
+			(within) => deps.act("dependsOn", e, card.id, list, within),
+			async (write) => {
+				await write();
+				const { revision } = await cardOf(e, card.id);
+				return { waits: { was: waitsOf(card), revision } };
+			},
 		);
-		return step.text();
 	}
 
 	async function order(c: Call<E>): Promise<string> {
-		const { store } = c.e;
-		const card = await cardOf(c.e, c.body.card);
-		if (card.stage === "backlog")
-			throw new ToolRefusal(403, "only the user starts a card of the backlog");
-		const step = recorded(c, card.id, async () => {
-			const old = new Map((await placesOf(store)).map(([id, at]) => [id, at]));
-			return async () => {
-				const queue = await placesOf(store);
-				const was: Record<string, number | null> = {};
-				for (const [id, at] of queue)
-					if (old.get(id) !== at) was[id] = old.get(id) ?? null;
-				return {
-					text: placeText(await store.listTasks(), card.id),
-					undo: { order: { was, queue } },
-				};
-			};
-		});
-		// Above all queued cards is also above all that the scheduler ranks with this one.
-		const before =
-			(await placesOf(store)).find(([id]) => id !== card.id)?.[0] ?? null;
-		await accepted(
-			await deps.act(
-				"reorder",
-				c.e,
-				undefined,
-				{ id: card.id, before },
-				step.within,
-			),
+		const { e } = c;
+		const { id } = await cardOf(e, c.body.card);
+		return step(
+			c,
+			id,
+			`${id} now goes before the other waiting cards of its stage. Merges and started cards still go first.`,
+			(within) =>
+				deps.act("reorder", e, undefined, { id, before: null }, within),
+			async (write) => {
+				if ((await cardOf(e, id)).stage === "backlog")
+					throw new ToolRefusal(
+						403,
+						"only the user starts a card of the backlog",
+					);
+				const old = await placesOf(e.store);
+				if (!(await write(old.find(([other]) => other !== id)?.[0] ?? null)))
+					return null;
+				const queue = await placesOf(e.store);
+				const at = new Map(queue.map(([card, place]) => [card, place]));
+				const moved = old.filter(([card, place]) => at.get(card) !== place);
+				const was = Object.fromEntries(
+					moved.map(([card, place]) => [card, place]),
+				);
+				return { order: { was, queue } };
+			},
 		);
-		return step.text();
 	}
 
 	const tools: Record<string, (c: Call<E>) => Promise<string>> = {
@@ -297,62 +276,46 @@ export function createSupervisorActions<E extends SupervisedProject>(
 		card_order: order,
 	};
 
-	/** Brings back the state before a step, or refuses and says what changed since then. The
-	 * mark "undone" is in the transaction of the change. */
+	/** Brings back the state before a step, or refuses and says what changed since then. */
 	async function undoStep(e: E, own: string, row: ActionRow): Promise<void> {
 		const { store } = e;
-		const { waits, order, turn } = row.undo;
+		const { waits, order } = row.undo;
 		const card = await cardOf(e, row.card);
-		if ((await lastTurn(store, card.id)) !== turn)
-			throw new ToolRefusal(409, `${card.id} started after this step`);
-		const within: WriteWithin = async (write) => {
-			const wrote = await store.transaction(async () => {
-				if (!(await write())) return false;
-				await saveRows(e, own, (rows) =>
-					rows.map((a) => (a.id === row.id ? { ...a, undone: true } : a)),
-				);
-				return true;
-			});
-			if (wrote) {
-				const line = `the user undid this step: ${row.text}`;
-				await appendLog(store, own, `= ${line}`);
-				await appendLog(store, card.id, `+ ${line}`);
+		const back = async (within: WriteWithin): Promise<Response> => {
+			if (waits !== undefined) {
+				const { dependsOn, dependsWhy } = waits.was;
+				const body = {
+					dependsOn,
+					dependsWhy: Object.fromEntries(
+						dependsOn.map((d) => [d, dependsWhy?.[d] ?? null]),
+					),
+					revision: card.revision,
+				};
+				return deps.act("dependsOn", e, card.id, body, within);
 			}
-			return wrote;
-		};
-		if (waits !== undefined) {
-			const [before, after] = waits;
-			if (!Bun.deepEquals(waitsOf(card), after))
-				throw new ToolRefusal(
-					409,
-					`${card.id} got other waits after this step`,
-				);
-			// The revision refuses the edit when the card changed after the checks above.
-			await accepted(
-				await deps.act(
-					"dependsOn",
-					e,
-					card.id,
-					{
-						dependsOn: before.dependsOn,
-						dependsWhy: Object.fromEntries(
-							before.dependsOn.map((d) => [d, before.dependsWhy?.[d] ?? null]),
-						),
-						revision: card.revision,
-					},
-					within,
-				),
-			);
-		} else if (order !== undefined) {
-			await within(async () => {
-				const change = queueChange(order.queue, await placesOf(store));
-				if (change !== null) throw new ToolRefusal(409, change);
-				for (const [id, queuedAt] of Object.entries(order.was))
+			const moved = await within(async () => {
+				for (const [id, queuedAt] of Object.entries(order?.was ?? {}))
 					await store.updateTask(id, { queuedAt });
 				return true;
 			});
-			await deps.schedule();
-		}
+			if (moved) await deps.schedule();
+			return Response.json({});
+		};
+		await commit(e, own, card.id, back, async (write) => {
+			const { actions = [] } = await loadState(store);
+			if (actions.some((a) => a.id === row.id && a.undone))
+				throw new ToolRefusal(409, "this step is undone");
+			if (waits !== undefined && card.revision !== waits.revision)
+				throw new ToolRefusal(409, "the card changed after this step");
+			const change = order && queueChange(order.queue, await placesOf(store));
+			if (change) throw new ToolRefusal(409, change);
+			await write();
+			await saveRows(e, own, (rows) =>
+				rows.map((a) => (a.id === row.id ? { ...a, undone: true } : a)),
+			);
+			const line = `the user undid this step: ${row.text}`;
+			return { own: line, card: line };
+		});
 	}
 
 	async function answered(work: () => Promise<object>): Promise<Response> {
@@ -388,7 +351,6 @@ export function createSupervisorActions<E extends SupervisedProject>(
 					(a) => a.id === id,
 				);
 				if (row === undefined) throw new ToolRefusal(404, "no such step");
-				if (row.undone) throw new ToolRefusal(409, "this step is undone");
 				await undoStep(e, own, row);
 				return { ok: true };
 			}),
