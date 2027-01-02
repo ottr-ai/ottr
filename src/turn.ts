@@ -4464,7 +4464,7 @@ export function createTurnLoop(
 		cap: number | null,
 		active: () => number,
 		depProjects: DepProject[],
-		mergesOnly: boolean,
+		first: ((t: ListedTask) => boolean) | null,
 	): Promise<boolean> {
 		const settings = await getSettingsLogged(e);
 		const ownDeps = await depProjectOf(e.store);
@@ -4476,7 +4476,7 @@ export function createTurnLoop(
 			prMode: settings.prMode === true,
 			crossDeps: (did) => findDep(did, depProjects, ownDeps),
 			waits: (id) => waitsForStray(`${e.store.name}/${id}`),
-		}).filter((t) => !mergesOnly || t.stage === "merging");
+		}).filter((t) => first === null || first(t));
 		// Read after the task snapshot, and only when a card can start: an extra await
 		// before listTasks would move which writes this pass sees.
 		const boardCheckId =
@@ -4510,28 +4510,26 @@ export function createTurnLoop(
 	}
 
 	/** One project of the dispatch loop: start its runnable turns, then settle review cards
-	 * unless an update drain holds the board. `mergesOnly` starts its ready merge and does
-	 * nothing else. True when the tick must stop (the cap bit). */
+	 * unless an update drain holds the board. `first` starts only the cards that it names and
+	 * does nothing else. True when the tick must stop (the cap bit). */
 	async function dispatchProject(
 		e: TurnProject,
 		drained: boolean,
 		cap: number | null,
 		active: () => number,
 		depProjects: DepProject[],
-		mergesOnly = false,
+		first: ((t: ListedTask) => boolean) | null = null,
 	): Promise<boolean> {
 		try {
 			// OTTR-1128: a started lead goes to its review's batch validation, never a work
 			// turn. The dev board's fabricated cards get no writes, like the lost-turn sweep.
-			if (!demoBoard() && !mergesOnly)
+			if (!demoBoard() && first === null)
 				await routeStartedLeads(e).catch((err) =>
 					logStoreError(e.store.name, err),
 				);
-			if (
-				await dispatchRunnable(e, drained, cap, active, depProjects, mergesOnly)
-			)
+			if (await dispatchRunnable(e, drained, cap, active, depProjects, first))
 				return true;
-			if (!drained && !mergesOnly) void settleReviews(e.store.name);
+			if (!drained && first === null) void settleReviews(e.store.name);
 			return false;
 		} catch (err) {
 			// One sick store (locked file, missing table) must not stop the other projects'
@@ -4653,14 +4651,18 @@ export function createTurnLoop(
 		const active = slotsUsed;
 		// OTTR-708: the pickers resolve foreign dependsOn ids across the board's projects.
 		const depProjects = await turnDepProjects();
-		// The loop below keeps the order of the projects, so the new work of an earlier project
-		// took each free slot, and the finished cards of a later one waited for their merge.
-		if (cap !== null && active() < cap)
+		// The projects keep their order, so the new work of an earlier project took each free
+		// slot. Each pass starts one kind of card in all projects: a ready merge, a started
+		// card, then the rest (startOrder is the same rule inside one project).
+		for (const first of [
+			(t: ListedTask) => t.stage === "merging",
+			(t: ListedTask) => t.stage !== "todo",
+			null,
+		]) {
+			if (first !== null && (cap === null || active() >= cap)) continue;
 			for (const e of projects.values())
-				if (await dispatchProject(e, drained, cap, active, depProjects, true))
+				if (await dispatchProject(e, drained, cap, active, depProjects, first))
 					return;
-		for (const e of projects.values()) {
-			if (await dispatchProject(e, drained, cap, active, depProjects)) return;
 		}
 		const scouted = await pickScout(drained, cap, active, depProjects);
 		if (scouted !== null && !("stop" in scouted)) {

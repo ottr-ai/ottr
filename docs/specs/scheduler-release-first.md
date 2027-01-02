@@ -42,10 +42,10 @@ list. There is no release-readiness flag and no per-project turn count.
    others. Rule B still comes first and keeps its own order. On 2027-01-01 three cards of one project
    waited over three hours for their last short turn, behind ten new long ones. On
    2027-01-02 a crash cut 16 turns, and five new cards took the slots of cut ones.
-2. A ready merge beats the new work of each project. With a total limit, the loop
-   over the projects runs two times: first only the merges, then all cards. The
-   projects keep their fixed order, so before, the merges of a later project got no
-   slot while an earlier project had new work.
+2. The same order holds over all projects. With a total limit, the loop over the
+   projects runs three times: first only the merges, then only the started cards, then
+   all cards. The projects keep their fixed order, so before, the merges and the
+   started cards of a later project got no slot while an earlier project had new work.
 
 "#2 in queue" on a card counts in `startOrder`.
 

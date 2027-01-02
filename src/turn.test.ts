@@ -18473,17 +18473,18 @@ describe("turn ownership, cap and settle regressions", () => {
 	});
 
 	test.each([
-		["the ready merge of the later project takes the only free slot", 1],
-		["with room for both, the new work of the first project starts too", 2],
-	])("%s", async (_name, cap) => {
-		const first = await freshStore();
-		const later = await freshStore();
+		[1, ["merge"]],
+		[2, ["started", "merge"]],
+		[3, ["new", "started", "merge"]],
+	])("%i free slots over three projects start %j", async (cap, want) => {
+		const stores = {
+			new: await freshStore(),
+			started: await freshStore(),
+			merge: await freshStore(),
+		};
 		const record = baseRecord();
 		const loop = holdFollowUps(
-			new Map([
-				[first.name, fakeProject(first)],
-				[later.name, fakeProject(later)],
-			]),
+			new Map(Object.values(stores).map((s) => [s.name, fakeProject(s)])),
 			fakeOps(record, {
 				maxTotalRuns: () => cap,
 				startRun: async (o: Parameters<TurnOps["startRun"]>[0]) => {
@@ -18497,19 +18498,27 @@ describe("turn ownership, cap and settle regressions", () => {
 				},
 			}),
 		);
-		const work = await first.createTask("new work");
-		const merge = await later.createTask("finished work");
-		await later.updateTask(merge.id, {
+		await stores.new.createTask("new work");
+		const started = await stores.started.createTask("started work");
+		await stores.started.updateTask(started.id, {
+			stage: "in_progress",
+			worktree: "wt-s",
+			branch: "ott/s",
+			sessionId: "sess-s",
+			pendingPrompt: "go on",
+		});
+		const merge = await stores.merge.createTask("finished work");
+		await stores.merge.updateTask(merge.id, {
 			stage: "merging",
 			worktree: "wt-m",
 			branch: "ott/m",
 		});
 		await loop.schedule();
 		await flushPromises();
-		expect((await later.getTask(merge.id))!.state).toBe("running");
-		expect((await first.getTask(work.id))!.state).toBe(
-			cap === 1 ? "queued" : "running",
-		);
+		const running: string[] = [];
+		for (const [name, store] of Object.entries(stores))
+			if ((await store.listTasks())[0]!.state === "running") running.push(name);
+		expect(running).toEqual(want);
 		expect(record.runs).toHaveLength(cap);
 	});
 
