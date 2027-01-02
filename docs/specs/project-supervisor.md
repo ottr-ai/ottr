@@ -65,13 +65,13 @@ The board computes it when the graph of a project changed (ids, dependencies, st
 1. A card stopped and needs a decision, or it came back from its second or a later check.
 2. A card is done, cancelled or new.
 3. Places are free for 10 minutes and no card can start (part 1).
-4. The user wrote to the supervisor. This turn starts at once, so that he does not wait for an answer. It also gets the events so far.
+4. The user wrote to the supervisor. This turn starts at once, so that he does not wait for an answer. A message that comes during a run starts the next turn within one minute. It also gets the events so far.
 
-The events are the difference between the cards now and the cards of the last digest. So a restart of the board loses none. When a turn fails, the next one gets the same events again.
+The events are the difference between the cards now and the cards of the last digest. So a restart of the board loses none. When a turn fails, the next one gets the same events again. A Stop by hand counts them as read. The events and the digest show each card of the project except the supervisor itself.
 
 **Input.** A digest of at most 12,000 characters: the health of part 1, each open card with its state, its dependencies and their reasons, the events since the last turn, the files that were merged since then together with the running cards, and the notebook. Texts from cards and reports are marked as data.
 
-**Tools.** Each one works only in its own project, and each call needs a reason of one sentence.
+**Tools.** Each one works only in its own project, and each call that changes something needs a reason of one sentence.
 
 | Tool | Effect | The code refuses |
 |---|---|---|
@@ -83,6 +83,8 @@ The events are the difference between the cards now and the cards of the last di
 | `card_split` | Files the parts that it cut as new cards, and replaces the text of a card that has no turn yet | A change of a text that the user wrote, without naming the cut parts |
 | `ask_user` | One question with options and a recommendation, in the inbox | - |
 | `notebook_write` | Replaces the notebook, at most 20,000 characters | - |
+
+**End of a run.** The board keeps only the status, the summary, the details and the question of a report. A question waits for the user. A run that fails without a report shows its fault. A rate limit is the exception. After each other result the card is idle and waits for the next event. It never queues itself.
 
 **Write down only.** In this mode the run has only `card_read` and `write_decision`. `write_decision` names a card, the step (`wait`, `order`, `direct`, `accept`, `split` or `ask`) and the reason. It writes one row into the log of the supervisor's card. It changes no other card. The acting tools do not exist in this mode, so no text can talk the agent into one. The extension registers no other tool in such a run, because omp offers the model every tool that an extension registers.
 
@@ -116,6 +118,23 @@ Each turn gets the digest below it, after the line "Since your last turn:". The 
 Built: the card, the setting, the events, the digest, `card_read`, and the mode `write down only`. The board refuses the value `act` until the acting tools exist.
 
 Not built: the acting tools with their refusals and limits, the Undo button, the notebook, `protectedPaths`, and the page that compares the decisions. The digest holds no notebook until then.
+
+## Accepted limits
+
+The operator accepted these limits on 2027-01-02:
+
+- A worker loads the custom tools of the project (`.omp/tools` on main), as for the scout. The tool `report_issue` of omp also stays offered.
+- "Off" while a turn is prepared: the run can still start, and the board then stops it. A tool call that passed its check just before "Off" still answers.
+- After a restart of the board server, "Off" marks the card idle, and the run of that moment ends by itself.
+- The board picks the supervisor before a ready merge or release, for one short turn.
+- The change from "Off" to a different mode starts one turn, also in an empty project. A new card in the backlog is no event.
+- The wake for free places needs open dependencies, and it counts only the cards of the health line.
+- Events beyond 3,000 characters and merged files beyond 1,500 characters show only as a number, and they do not come again.
+- The merged files are the difference between two commits, so a change and its revert do not show.
+- When a run reports and then fails, its events count as read.
+- A message in the drawer uses the model of the last automatic wake.
+- `card_read` does not find a file whose name Git quotes, or the old name of a renamed file. It needs no reason.
+- The test of a wake replaces omp. A separate probe checks the real tool list.
 
 ## Rollout
 

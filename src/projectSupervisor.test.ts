@@ -18,7 +18,12 @@ import { FREE_MS, WAKE_EVERY_MS } from "./projectSupervisor.ts";
 import { PROJECT_SUPERVISOR_PROMPT } from "./prompts.ts";
 import { RunTokens } from "./runTokens.ts";
 import { ProjectStore } from "./store.ts";
-import { createTurnLoop, type TurnOps, type TurnProject } from "./turn.ts";
+import {
+	appendLog,
+	createTurnLoop,
+	type TurnOps,
+	type TurnProject,
+} from "./turn.ts";
 import type { RunResult, Task } from "./types.ts";
 
 type Run = Parameters<TurnOps["startRun"]>[0];
@@ -194,6 +199,7 @@ async function board() {
 		serverVersion: "test",
 		port: 0,
 		publicHosts: [],
+		models: async () => [{ selector: "fake/model" }],
 		runTokens,
 		board: { url: "http://ottr:4747", token: BOOT },
 		shared: {
@@ -534,6 +540,162 @@ describe("project supervisor", () => {
 		await b.store.updateTask(card.id, { state: "queued" });
 		await b.turn(card.id);
 		expect(b.runs).toHaveLength(1);
+	});
+
+	test("the card keeps only status and texts of a report, and never queues itself", async () => {
+		const work = await b.store.createTask("work");
+		await b.mode({ projectSupervisor: "write" });
+		const lock = "Git lock error: Could not lock packed refs";
+		const fields = {
+			summary: lock,
+			details: "d",
+			shots: ["shots/a.png"],
+			dependsOn: [work.id],
+			dependsWhy: { [work.id]: { kind: "order" as const, text: "t" } },
+			resumeAfter: new Date(Date.now() + 3_600_000).toISOString(),
+			resumeWhenDone: work.id,
+			prBody: "p",
+			followUp: work.id,
+		};
+		for (const status of [
+			"answered",
+			"ready",
+			"integrated",
+			"superseded",
+		] as const) {
+			b.plays(async () => ({ ...ok, outcome: { ...fields, status } }));
+			await b.store.createTask("an event");
+			expect(await b.tick()).toBe(true);
+			expect(await b.supervisor()).toMatchObject({
+				stage: "in_progress",
+				state: "idle",
+				needsReason: null,
+				pendingPrompt: null,
+				dependsOn: [],
+				resumeAfter: null,
+				resumeWhenDone: null,
+				shots: [],
+				summary: lock,
+				details: "d",
+			});
+			// The report arrived, so its events are read.
+			expect(await b.tick()).toBe(false);
+		}
+		b.plays(async () => ({
+			...ok,
+			outcome: { ...fields, status: "needs_you", question: "Blue or red?" },
+		}));
+		await b.store.createTask("an event");
+		await b.tick();
+		expect(await b.supervisor()).toMatchObject({
+			state: "needs_you",
+			needsReason: expect.stringContaining("Blue or red?"),
+			dependsOn: [],
+			resumeAfter: null,
+			resumeWhenDone: null,
+		});
+	});
+
+	test("a rate limit leaves the card idle, and its events come again", async () => {
+		await b.mode({ projectSupervisor: "write" });
+		b.plays(async () => ({
+			...ok,
+			exitCode: 1,
+			outcome: null,
+			sawTerminalEnd: false,
+			stderrTail: "429 Rate limit reached",
+			providerError: "429 Rate limit reached",
+		}));
+		await b.tick();
+		expect(await b.supervisor()).toMatchObject({
+			state: "idle",
+			needsReason: null,
+			resumeAfter: null,
+		});
+		expect(await b.tick()).toBe(true);
+	});
+
+	test("a message that comes during a run starts the next one without the 5 minutes", async () => {
+		await b.mode({ projectSupervisor: "write" });
+		b.plays(async () => {
+			await b.store.updateTask((await b.supervisor())!.id, {
+				pendingPrompt: "And now?",
+				pendingBy: "user",
+			});
+			return ok;
+		});
+		await b.tick();
+		expect((await b.supervisor())!.state).toBe("idle");
+		b.plays(async () => ok);
+		expect(await b.tick(1)).toBe(true);
+		expect(b.runs[1]!.prompt).toStartWith("The user wrote:\nAnd now?");
+	});
+
+	test("a text of the board is not shown as a text of the user", async () => {
+		await b.mode({ projectSupervisor: "write" });
+		await b.tick();
+		const { id } = (await b.supervisor())!;
+		await b.store.updateTask(id, {
+			state: "queued",
+			pendingPrompt: "The board restarted.",
+			pendingBy: "supervisor",
+		});
+		await b.turn(id);
+		expect(b.runs[1]!.prompt).toStartWith("The board restarted.");
+	});
+
+	test("Stop by hand counts the events of the digest as read", async () => {
+		await b.mode({ projectSupervisor: "write" });
+		const started = Promise.withResolvers<void>();
+		b.plays(async (_call, killed) => {
+			started.resolve();
+			await killed;
+			return { ...ok, killed: true, outcome: null };
+		});
+		const turn = b.tick();
+		await started.promise;
+		const { id } = (await b.supervisor())!;
+		await b.post(`/api/projects/game/tasks/${id}/stop`, {});
+		await turn;
+		expect((await b.supervisor())!.state).toBe("idle");
+		b.plays(async () => ok);
+		expect(await b.tick()).toBe(false);
+		await b.store.createTask("an event");
+		expect(await b.tick()).toBe(true);
+	});
+
+	test("a review card is in the events and in the digest", async () => {
+		await b.mode({ projectSupervisor: "write" });
+		await b.tick();
+		const review = await b.store.createTask("look", null, "review");
+		expect(await b.tick()).toBe(true);
+		const { prompt } = b.runs[1]!;
+		expect(prompt).toContain(`${review.id} is new.`);
+		expect(prompt).toContain(`\n${review.id} todo/`);
+		expect(prompt).not.toContain((await b.supervisor())!.id);
+	});
+
+	test("the settings route checks a model only when it changes", async () => {
+		await b.store.setSettings({ supervisorModel: "gone/model" });
+		const body = { projectSupervisor: "write", supervisorModel: "gone/model" };
+		expect((await b.mode(body)).status).toBe(200);
+		const other = await b.mode({ ...body, supervisorModel: "gone/other" });
+		expect(other.status).toBe(400);
+	});
+
+	test("card_read with a file gives the log too, and names a diff that Git cannot read", async () => {
+		const card = await b.store.createTask("work");
+		await b.store.updateTask(card.id, { worktree: join(b.path, "missing") });
+		await appendLog(b.store, card.id, "last line of the log");
+		await b.mode({ projectSupervisor: "write" });
+		let read = "";
+		b.plays(async (call) => {
+			read = await call("card_read", { card: card.id, file: "a.ts" });
+			return ok;
+		});
+		await b.tick();
+		expect(read).toContain("last line of the log");
+		expect(read).toContain("The board could not read the diff of a.ts.");
 	});
 
 	test("act and an unknown mode are refused", async () => {

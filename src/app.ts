@@ -11202,17 +11202,19 @@ export async function createApp(deps: AppDeps) {
 	 * live branch diff for open ones. Git output only — no path reaches the fs. A
 	 * merge-hold mismatch park also serves the captured text: it holds the exact push-side
 	 * delta the gate flagged, which the live worktree diff cannot show once the branch is
-	 * integrated. */
+	 * integrated. Null = not readable; a card without a worktree has changed nothing. */
 	async function cardDiff(e: Entry, task: Task): Promise<string | null> {
 		return task.stage === "done" ||
 			task.cancelledAt !== null ||
 			task.needsReason === MERGE_HOLD_MISMATCH_REASON
 			? task.diffText
-			: task.worktree === null || e.target === null
-				? null
-				: await diffText(task.worktree, task.base ?? "HEAD", e.target).catch(
-						() => null,
-					);
+			: task.worktree === null
+				? ""
+				: e.target === null
+					? null
+					: await diffText(task.worktree, task.base ?? "HEAD", e.target).catch(
+							() => null,
+						);
 	}
 
 	async function handleGETProjectsTasksDiffByProjectAndId(
@@ -18734,8 +18736,11 @@ export async function createApp(deps: AppDeps) {
 		// OTTR-1734: the default model runs this project's model-less cards, so a
 		// selector must pass the same card rule a card model switch passes. An
 		// absent key passes a null, and the rule skips it.
-		for (const model of [patch.defaultModel, patch.supervisorModel]) {
-			const bad = await cardModelResponse(model ?? null, e);
+		// An unchanged value passes: the form sends it with each save.
+		const saved = await e.store.getSettings();
+		for (const key of ["defaultModel", "supervisorModel"] as const) {
+			if (patch[key] === saved[key]) continue;
+			const bad = await cardModelResponse(patch[key] ?? null, e);
 			if (bad !== null) return bad;
 		}
 		const guard =

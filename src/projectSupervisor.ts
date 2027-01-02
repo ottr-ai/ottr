@@ -3,7 +3,14 @@
 import { countsForHealth } from "./projectHealth.ts";
 import { PROJECT_SUPERVISOR_PROMPT } from "./prompts.ts";
 import type { ProjectStore } from "./store.ts";
-import type { ListedTask, ProjectHealth, Task, Turn } from "./types.ts";
+import type {
+	ListedTask,
+	Next,
+	ProjectHealth,
+	RunResult,
+	Task,
+	Turn,
+} from "./types.ts";
 
 /** At most one wake by events in this time. */
 export const WAKE_EVERY_MS = 5 * 60_000;
@@ -82,6 +89,51 @@ async function patchState(
 /** The turn ended well, so its events are told. After a failed turn they come again. */
 export async function finishWake(store: ProjectStore): Promise<void> {
 	await patchState(store, (s) => ({ seen: s.sent ?? s.seen, sent: null }));
+}
+
+/** The outcome of a run with the only fields that the supervisor may set. A text that it
+ * reads must not make its card wait for a card, resume at a time, or carry files. */
+export function supervisorResult(run: RunResult): RunResult {
+	if (run.outcome === null) return run;
+	const { status, summary, details, question } = run.outcome;
+	return { ...run, outcome: { status, summary, details, question } };
+}
+
+/** What a run leaves on the card: a question waits for the user, and a run without a report
+ * can show its fault. All else is idle and waits for the next event, never queued. */
+export function supervisorEnd(run: RunResult, next: Next, steered: boolean) {
+	const { outcome, asked } = run;
+	const base = { stage: "in_progress", state: "needs_you" } as const;
+	// A message that came during the run answers a question: the next tick sends it.
+	if (!steered && (asked !== null || outcome?.status === "needs_you"))
+		return next.state === "needs_you"
+			? { ...next, ...base }
+			: { ...base, needsReason: outcome?.question ?? outcome?.summary ?? null };
+	// A rate limit ends by itself: the unread events wake the card again.
+	if (
+		!steered &&
+		outcome === null &&
+		next.state === "needs_you" &&
+		next.rateLimitResumeMs === undefined
+	)
+		return { ...next, ...base };
+	return {
+		stage: "in_progress",
+		state: "idle",
+		needsReason: null,
+		// A run that never got the user's message: it stays on the card.
+		...(next.pendingBy === "user" && {
+			pendingPrompt: next.pendingPrompt,
+			pendingBy: next.pendingBy,
+		}),
+	} as const;
+}
+
+/** The words of a reply into the session. The approved text is there already, and "." only
+ * continues the card. Only a text of the user gets his name. */
+export function supervisorReply(text: string, by: Task["pendingBy"]): string {
+	if (text === ".") return "";
+	return by === "user" ? `The user wrote:\n${text}` : text;
 }
 
 /** One line of text from a card: quoted, so that it cannot look like a line of the board. */
@@ -190,7 +242,7 @@ export function cardText(o: {
 	task: Task;
 	turns: readonly Turn[];
 	log: string | null;
-	/** The diff of the card, when a file is asked for. */
+	/** The diff of the card, when a file is asked for; null text = not readable. */
 	diff?: { file: string; text: string | null };
 }): string {
 	const { task, turns, diff } = o;
@@ -214,11 +266,12 @@ export function cardText(o: {
 				12_000,
 			).join("\n")}`,
 		);
-	if (diff === undefined)
-		parts.push(`End of the log:\n${o.log?.slice(-4_000) ?? "not readable"}`);
-	else {
+	parts.push(`End of the log:\n${o.log?.slice(-4_000) ?? "not readable"}`);
+	if (diff?.text === null)
+		parts.push(`The board could not read the diff of ${diff.file}.`);
+	else if (diff !== undefined) {
 		// Each line of a file starts with a space, + or -, so only git writes this header.
-		const own = (diff.text ?? "")
+		const own = diff.text
 			.split(/^(?=diff --git )/m)
 			.find((p) => p.split("\n", 1)[0]?.endsWith(` b/${diff.file}`));
 		parts.push(
@@ -265,11 +318,14 @@ export function createProjectSupervisor<E extends SupervisedProject>(
 		const at = deps.now();
 		const main = await deps.mainSha(e);
 		const health = await deps.health(e);
-		const tasks = (await e.store.listTasks()).filter(countsForHealth);
+		const tasks = (await e.store.listTasks()).filter(
+			(t) => t.kind !== "supervisor",
+		);
 		const free =
 			health !== null &&
 			health.canStart.length === 0 &&
-			tasks.filter(isRunning).length < (health.atOnce ?? Infinity);
+			tasks.filter((t) => countsForHealth(t) && isRunning(t)).length <
+				(health.atOnce ?? Infinity);
 		const state = await load(e.store);
 		const freeSince = free ? (state.freeSince ?? at) : null;
 		const told =
@@ -291,7 +347,10 @@ export function createProjectSupervisor<E extends SupervisedProject>(
 		const card = await ensureCard(e);
 		if (card.state !== "idle") return;
 		const { events, now, state } = await observe(e);
-		const due = events.length > 0 && now.at - state.wokeAt >= WAKE_EVERY_MS;
+		// A message that no run got yet does not wait for the 5 minutes.
+		const message = card.pendingPrompt !== null && card.pendingBy === "user";
+		const due =
+			message || (events.length > 0 && now.at - state.wokeAt >= WAKE_EVERY_MS);
 		const woken = await e.store.transaction(async () => {
 			await patchState(e.store, () => ({
 				freeSince: state.freeSince,
@@ -311,8 +370,7 @@ export function createProjectSupervisor<E extends SupervisedProject>(
 				state: "queued",
 				queuedAt: now.at,
 				// "." only continues the card. The turn itself reads the digest.
-				pendingPrompt: ".",
-				pendingBy: "supervisor",
+				...(!message && { pendingPrompt: ".", pendingBy: "supervisor" }),
 				model: supervisorModel,
 			});
 			return true;

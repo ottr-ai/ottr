@@ -108,7 +108,12 @@ import {
 	snapshotMessage,
 } from "./mutationCache.ts";
 import { parseProductionCheck } from "./productionCheck.ts";
-import { finishWake } from "./projectSupervisor.ts";
+import {
+	finishWake,
+	supervisorEnd,
+	supervisorReply,
+	supervisorResult,
+} from "./projectSupervisor.ts";
 import type { GateCheck } from "./promptGate.ts";
 import {
 	GATE_REASON,
@@ -8550,19 +8555,22 @@ export function createTurnLoop(
 						log,
 					)
 				: { riding: [], left: "" };
-		const ownPrompt = turnPrompt(
-			task,
-			kind,
-			header,
-			idn,
-			loc,
-			pending,
-			plan,
-			siblings,
-			replyRejected,
-			store.name === SYNC_GATE_PROJECT,
-			riding,
-		);
+		const ownPrompt =
+			idn.supervisor && pending && plan.resumeId
+				? supervisorReply(pending, live.pendingBy)
+				: turnPrompt(
+						task,
+						kind,
+						header,
+						idn,
+						loc,
+						pending,
+						plan,
+						siblings,
+						replyRejected,
+						store.name === SYNC_GATE_PROJECT,
+						riding,
+					);
 		// Hosted wording (docs/specs/hosted-mode.md section 1) rides after the prompt, so
 		// prompts.ts stays untouched: the resume text on a reply into a session, else by kind.
 		const suffix = hostedWordingSuffix(pending, plan, kind);
@@ -8816,9 +8824,6 @@ export function createTurnLoop(
 		pending: string,
 		replyRejected: string | null,
 	): string {
-		// The approved text is in the session already, and "." only continues the card.
-		if (idn.supervisor)
-			return pending === "." ? "" : `The user wrote:\n${pending}`;
 		return idn.retroCard
 			? retroReplyPrompt({
 					text: pending,
@@ -10286,7 +10291,8 @@ export function createTurnLoop(
 		creditBlocked: () => boolean | Promise<boolean>,
 	): Promise<boolean> {
 		// RunEntry.done is Promise<unknown> for test fakes; the real handle resolves a RunResult.
-		const result0 = (await dispatch.handle.done) as RunResult;
+		const run = (await dispatch.handle.done) as RunResult;
+		const result0 = idn.supervisor ? supervisorResult(run) : run;
 		const st: TurnSettle = {
 			name,
 			id,
@@ -10675,6 +10681,9 @@ export function createTurnLoop(
 			// or idle state after the kill, so only mark the card when no cancel ran.
 			const cur = await st.store.getTask(st.id);
 			if (stopReason !== undefined && cur && cur.cancelledAt === null) {
+				// Stop by hand: the same events must not start the supervisor again.
+				if (st.idn.supervisor && stopReason === TURN_STOPPED_REASON)
+					await finishWake(st.store);
 				// OTTR-1412: a deferral ask rides the stop park with its tracked
 				// wait, so the board re-checks the tip when the open merge settles.
 				await st.store.updateTask(st.id, {
@@ -14172,10 +14181,7 @@ Do not push: the server pushes with its stored credentials.`;
 	async function parkCardKind(st: TurnSettle, next: Next): Promise<Next> {
 		if (st.idn.supervisor) {
 			if (st.result.outcome !== null) await finishWake(st.store);
-			// The card never ends: it waits for the next event.
-			return next.stage === "done" || next.stage === "merging"
-				? { stage: "in_progress", state: "idle", needsReason: null }
-				: next;
+			return supervisorEnd(st.result, next, st.steered);
 		}
 		if (st.idn.reviewCard && next.stage === "merging")
 			return {
@@ -17610,8 +17616,17 @@ Do not push: the server pushes with its stored credentials.`;
 				current !== null &&
 				current.cancelledAt === null &&
 				(current.state === "running" || current.state === "preparing")
-			)
-				await store.updateTask(id, { state: "needs_you", needsReason: reason });
+			) {
+				const supervisor = current.kind === "supervisor";
+				if (supervisor && reason === TURN_STOPPED_REASON)
+					await finishWake(store);
+				await store.updateTask(
+					id,
+					supervisor
+						? { state: "idle", needsReason: null }
+						: { state: "needs_you", needsReason: reason },
+				);
+			}
 		});
 		// OTTR-1387: the detached stop frees the slot when this turn held it, by the
 		// exact row id; with no open row (null) it skips. The release rides AFTER the
