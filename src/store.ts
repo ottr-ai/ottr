@@ -3048,6 +3048,15 @@ export class ProjectStore {
 					"layer",
 					"ALTER TABLE turns ADD COLUMN layer TEXT",
 				);
+				// Each frame reads nine small columns of every turn, and each tick the open pids.
+				// Beside the prompts and reports of the rows, one such read took 93 MB from the disk
+				// cache for the ottr store (docs/specs/server-main-thread-jam.md, 2027-01-02).
+				// PostgreSQL keeps long values outside of the row, so it needs no such index.
+				await db.exec(`
+					CREATE INDEX IF NOT EXISTS idx_turns_board ON turns
+						(id, task_id, started_at, ended_at, kind, model, outcome, error, exit_code);
+					CREATE INDEX IF NOT EXISTS idx_turns_open_pid ON turns (pid) WHERE ended_at IS NULL;
+				`);
 				// kind: trusted, server-set card kind. ALTER-only and placed after both
 				// table-rebuild blocks on purpose (like topic/fork_merge_approved): those copy rows by
 				// an explicit name list and would reset kind to 'work'. The one-time backfill maps

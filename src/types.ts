@@ -1829,9 +1829,10 @@ export interface LateCommit {
 /** A turn as shipped over the API: everything but the prompt text. */
 export type TurnView = Omit<Turn, "prompt">;
 
-/** A task as shipped in /api/state: the lane facts only (OTTR-965). The wide text fields —
- * prompt, summary, work check log and report, gate, details, report, diff text and files —
- * stay in the store; the drawer fetches them per task from /api/projects/<p>/tasks/<id>.
+/** A task as shipped in /api/state: the lane facts only (OTTR-965). The wide fields —
+ * prompt, summary, work check log and report, sync gate log, gate, details, report, diff text
+ * and files, uncommitted files — stay in the store; the drawer fetches them per task from
+ * /api/projects/<p>/tasks/<id>.
  * needsReason and asked stay: the lanes and the ask drafts read them. */
 export type TaskCard = Omit<
 	Task,
@@ -1843,6 +1844,7 @@ export type TaskCard = Omit<
 	| "diffText"
 	| "workCheckLog"
 	| "syncGateLog"
+	| "uncommittedFiles"
 	| "workCheckReport"
 	| "gate"
 	| "videos"

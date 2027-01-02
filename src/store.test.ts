@@ -5,6 +5,7 @@ import {
 	describe,
 	expect,
 	setSystemTime,
+	spyOn,
 	test,
 } from "bun:test";
 import {
@@ -3005,6 +3006,35 @@ describe("settings", () => {
 		// Off again: the row resets to null instead of being deleted.
 		await store.setSettings({ retroSince: null });
 		expect((await store.getSettings()).retroSince).toBeNull();
+		await store.close();
+	});
+
+	test("the board's reads of all turns need no wide row, also in a store from before", async () => {
+		const dir = join(root, "turn-indexes");
+		const old = await open(dir);
+		const dbOf = (s: ProjectStore) =>
+			(s as unknown as { db: SQLiteDatabase }).db;
+		await dbOf(old).exec(
+			"DROP INDEX idx_turns_board; DROP INDEX idx_turns_open_pid",
+		);
+		await old.close();
+		const store = await open(dir);
+		const query = spyOn(dbOf(store), "query");
+		await store.boardCardFacts();
+		await store.runningPids();
+		const reads = query.mock.calls
+			.map(([sql]) => sql)
+			.filter((sql) => sql.includes("FROM turns"));
+		query.mockRestore();
+		expect(reads).toHaveLength(2);
+		for (const sql of reads) {
+			const plan = await dbOf(store)
+				.query<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${sql}`)
+				.all();
+			expect(plan.map((step) => step.detail).join()).toMatch(
+				/COVERING INDEX idx_turns_board|INDEX idx_turns_open_pid/,
+			);
+		}
 		await store.close();
 	});
 

@@ -56,6 +56,7 @@ export interface KeyGrant {
 }
 
 type Links = Pick<Task, "keyLimited" | "followUpOf" | "followUpOfProject">;
+type Row = Links & { id: string };
 
 /** True when a limited key wrote to this card, or to a card that it follows: the runs of
  * such a card reach only their own project (docs/specs/api-keys.md "Turns"). Every card
@@ -96,27 +97,33 @@ export function keyMark(
  * texts of other cards and that has no parent link to them. Read it before a store
  * transaction: a parent link can lead into the store of another project. */
 export async function keyLimitedCards(
-	projects: ReadonlyMap<
-		string,
-		{
-			store: {
-				getTask(id: string): Promise<Links | null>;
-				listTasks(): Promise<(Links & { id: string })[]>;
-			};
-		}
-	>,
+	projects: ReadonlyMap<string, { store: { listTasks(): Promise<Row[]> } }>,
 	project: string,
 ): Promise<Set<string>> {
-	const rows = (await projects.get(project)?.store.listTasks()) ?? [];
-	const byId = new Map(rows.map((row) => [row.id, row]));
-	const listed = new Map<
-		string,
-		{ store: { getTask(id: string): Promise<Links | null> } }
-	>(projects).set(project, {
-		store: { getTask: async (id) => byId.get(id) ?? null },
-	});
+	// One list for each project that a link reaches: single reads took 300 ms on the real board.
+	const lists = new Map<string, Promise<Map<string, Links>>>();
+	const list = (name: string, store: { listTasks(): Promise<Row[]> }) => {
+		const known =
+			lists.get(name) ??
+			store.listTasks().then((rows) => new Map(rows.map((r) => [r.id, r])));
+		lists.set(name, known);
+		return known;
+	};
+	const listed = new Map(
+		[...projects].map(([name, { store }]) => [
+			name,
+			{
+				store: {
+					getTask: async (id: string) =>
+						(await list(name, store)).get(id) ?? null,
+				},
+			},
+		]),
+	);
+	const own = projects.get(project);
 	const marked = new Set<string>();
-	for (const id of byId.keys())
+	if (own === undefined) return marked;
+	for (const id of (await list(project, own.store)).keys())
 		if (await keyLimited(listed, project, id)) marked.add(id);
 	return marked;
 }

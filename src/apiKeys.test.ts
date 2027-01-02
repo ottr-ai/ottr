@@ -150,26 +150,30 @@ describe("limited API key directory", () => {
 			"a/orphan": { followUpOf: "gone" },
 			"a/left": { followUpOf: "x", followUpOfProject: "removed" },
 		};
+		const reads: string[] = [];
 		const projects = new Map(
 			["a", "b"].map((p) => [
 				p,
 				{
 					store: {
 						getTask: async (id: string) => {
+							reads.push(`${p}/${id}`);
 							const card = cards[`${p}/${id}`];
 							return card === undefined
 								? null
 								: { followUpOf: null, followUpOfProject: null, ...card };
 						},
-						listTasks: async () =>
-							Object.entries(cards)
+						listTasks: async () => {
+							reads.push(`list ${p}`);
+							return Object.entries(cards)
 								.filter(([at]) => at.startsWith(`${p}/`))
 								.map(([at, card]) => ({
 									id: at.slice(2),
 									followUpOf: null,
 									followUpOfProject: null,
 									...card,
-								})),
+								}));
+						},
 					},
 				},
 			]),
@@ -180,12 +184,15 @@ describe("limited API key directory", () => {
 			if (await keyLimited(projects, project, id)) marked.push(at);
 		}
 		expect(marked).toEqual(["a/marked", "a/child", "b/grandchild"]);
+		reads.length = 0;
 		expect([...(await keyLimitedCards(projects, "a"))]).toEqual([
 			"marked",
 			"child",
 		]);
 		expect([...(await keyLimitedCards(projects, "b"))]).toEqual(["grandchild"]);
 		expect((await keyLimitedCards(projects, "removed")).size).toBe(0);
+		// One list for each project that a link reaches, and never a read for each card.
+		expect(reads).toEqual(["list a", "list b", "list a"]);
 	});
 
 	test("an accepted name always stays one quoted line", () => {

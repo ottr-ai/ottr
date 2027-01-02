@@ -7124,7 +7124,11 @@ export async function createApp(deps: AppDeps) {
 		}
 	}
 
-	async function projectView(e: Entry): Promise<ProjectView> {
+	/** `rows`: the cards that a frame has read already, so that it lists each store once. */
+	async function projectView(
+		e: Entry,
+		rows?: Iterable<ListedTask>,
+	): Promise<ProjectView> {
 		const file = iconFile(e.store.tasksDir);
 		const icon = file
 			? lstatSync(file, { throwIfNoEntry: false })?.mtimeMs
@@ -7135,7 +7139,7 @@ export async function createApp(deps: AppDeps) {
 		const csPoll = codeScanWatcher.pollStatus(e.name);
 		// OTTR-965: the Done lane's first "Show more" needs the settled count before any
 		// fetch. One list read counting rows, no card build.
-		const doneTotal = (await e.store.listTasks()).filter(
+		const doneTotal = [...(rows ?? (await e.store.listTasks()))].filter(
 			(t) => t.stage === "done" || t.cancelledAt !== null,
 		).length;
 		return {
@@ -7251,9 +7255,6 @@ export async function createApp(deps: AppDeps) {
 		error: string | null;
 	}> {
 		const claimedPids = await deps.claimedPids();
-		const cards = new Map<string, Set<string>>();
-		for (const [name, e] of deps.projects)
-			cards.set(name, new Set((await e.store.listTasks()).map((t) => t.id)));
 		const scan = orphanSnapshot(
 			() => (deps.listProcesses ?? (() => platform.listProcesses()))(),
 			() => {
@@ -7268,6 +7269,11 @@ export async function createApp(deps: AppDeps) {
 			path: e.path,
 			sessionsDir: e.store.sessionsDir,
 		}));
+		// Mostly there is no such process, and then no store is listed.
+		const cards = new Map<string, Set<string>>();
+		if (scan.orphans.length > 0)
+			for (const [name, e] of deps.projects)
+				cards.set(name, new Set((await e.store.listTasks()).map((t) => t.id)));
 		return {
 			orphans: scan.orphans.map((p) =>
 				orphanView(
@@ -7463,7 +7469,7 @@ export async function createApp(deps: AppDeps) {
 			progress?.at,
 		);
 		const tf = ctx.facts.turns.get(t.id);
-		// OTTR-965: the nine wide fields stay in the store — the card ships lane facts
+		// OTTR-965: the wide fields stay in the store — the card ships lane facts
 		// only, and the drawer fetches the wide text per task. The rest pattern keeps
 		// every small field, present and future, riding automatically.
 		const {
@@ -7471,6 +7477,8 @@ export async function createApp(deps: AppDeps) {
 			summary: _summary,
 			workCheckLog: _workCheckLog,
 			workCheckReport: _workCheckReport,
+			syncGateLog: _syncGateLog,
+			uncommittedFiles: _uncommittedFiles,
 			gate: _gate,
 			videos: _videos,
 			...row
@@ -7739,12 +7747,14 @@ export async function createApp(deps: AppDeps) {
 		// One read per build: each project's Done window checks these marks below.
 		const seen = new Set(await loadSeen());
 		for (const e of deps.projects.values()) {
+			// Outside of the catch: a store that cannot list its cards fails the build. A
+			// frame without them would show the project as empty.
+			// Rows before the facts: the frame's turn facts must be at least as
+			// fresh as its rows, so a turn that settles between the two reads
+			// never ships a request where the diff's own facts already see the
+			// error (OTTR-1701 send-back). The alert diff reads these facts.
+			const rows = await e.store.listTasks();
 			try {
-				// Rows before the facts: the frame's turn facts must be at least as
-				// fresh as its rows, so a turn that settles between the two reads
-				// never ships a request where the diff's own facts already see the
-				// error (OTTR-1701 send-back). The alert diff reads these facts.
-				const rows = await e.store.listTasks();
 				const ctx = await projectCardCtx(e);
 				const days = ctx.settings.keptWorktreeDays;
 				// The alert pass (publishStateNow) reads this build's rows and facts,
@@ -8069,7 +8079,7 @@ export async function createApp(deps: AppDeps) {
 			await Promise.all(
 				[...deps.projects.values()].map(async (e) => {
 					try {
-						return [await projectView(e)];
+						return [await projectView(e, byProject.get(e.name)?.rows.values())];
 					} catch (err) {
 						logStoreError(e.store.name, err);
 						return [];
@@ -8094,7 +8104,7 @@ export async function createApp(deps: AppDeps) {
 			trendingScan: deps.shared.trendingScan,
 			commitIdentity: deps.shared.commitIdentity,
 			trendingStatus: {
-				...(await trendingScanner.status()),
+				...(await trendingScanner.status(tasks)),
 				tokenPresent: upstreamGithubToken() !== undefined,
 			},
 			serverVersion: deps.serverVersion,

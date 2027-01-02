@@ -277,7 +277,7 @@ describe("scanNow", () => {
 		expect(apiCall?.headers["user-agent"]).toBe("ottr");
 		const pageCall = h.fake.calls.find((c) => c.url === ALL_URL);
 		expect(pageCall?.headers.authorization).toBeUndefined();
-		expect(await h.scanner.status()).toMatchObject({
+		expect(await h.scanner.status(await a.store.listTasks())).toMatchObject({
 			lastError: null,
 			running: true,
 		});
@@ -337,7 +337,7 @@ describe("scanNow", () => {
 				status: 502,
 				error: `trending page ${TS_URL} listed no repos (markup changed?)`,
 			});
-			expect((await h.scanner.status()).lastError?.reason).toContain(
+			expect((await h.scanner.status([])).lastError?.reason).toContain(
 				"markup changed",
 			);
 			expect(await scouts(a)).toHaveLength(0);
@@ -392,7 +392,7 @@ describe("scanNow", () => {
 			const clock = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 			const error = `GitHub API /repos/${UNION[0]}: rate limited, resets at ${clock} (in 12 min)`;
 			expect(r).toEqual({ ok: false, status: 502, error });
-			expect(await h.scanner.status()).toMatchObject({
+			expect(await h.scanner.status([])).toMatchObject({
 				lastError: { reason: error },
 			});
 			expect(await scouts(a)).toHaveLength(0);
@@ -480,7 +480,7 @@ describe("scanNow", () => {
 				expect(r.status).toBe(502);
 				expect(r.error).toContain("reading the body failed: timed out");
 			}
-			expect((await h.scanner.status()).lastError?.reason).toContain(
+			expect((await h.scanner.status([])).lastError?.reason).toContain(
 				"reading the body failed: timed out",
 			);
 			expect(await scouts(a)).toHaveLength(0);
@@ -504,7 +504,8 @@ describe("scanNow", () => {
 			error: `a trending scout card is still open: ${id}`,
 		});
 		await closeScouts(a);
-		expect((await h.scanner.status()).running).toBe(false);
+		const cards = await a.store.listTasks();
+		expect((await h.scanner.status(cards)).running).toBe(false);
 	});
 
 	test("no opted-in project answers 409", async () => {

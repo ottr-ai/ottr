@@ -26543,6 +26543,38 @@ describe("slim state and done pages (OTTR-965)", () => {
 		// ceilings (OTTR-1306). 120 s still bounds a broken seed path.
 	}, 120_000);
 
+	test("one frame lists each store one time", async () => {
+		const { st, projects } = await slimBoard("slim-one-list");
+		await seedDone(st, "done card", Date.now() - 1_000);
+		const m = await mount({ projects });
+		await (await m.call("/api/state")).arrayBuffer();
+		// A write, so that the next request builds a new frame.
+		await st.createTask("open card");
+		const list = spyOn(st, "listTasks");
+		const b = (await (await m.call("/api/state")).json()) as StateResponse;
+		const lists = list.mock.calls.length;
+		list.mockRestore();
+		expect(b.tasks.map((t) => t.title).sort()).toEqual([
+			"done card",
+			"open card",
+		]);
+		expect(b.projects[0]?.doneTotal).toBe(1);
+		expect(lists).toBe(1);
+	});
+
+	test("the log of the sync gate and the list of left-over files stay out of the frame", async () => {
+		const { st, projects } = await slimBoard("slim-lists");
+		const id = await seedDone(st, "done with lists", Date.now() - 1_000, {
+			uncommittedFiles: ["left-over.txt"],
+		});
+		const m = await mount({ projects });
+		const b = (await (await m.call("/api/state")).json()) as StateResponse;
+		const card = b.tasks.find((t) => t.id === id);
+		expect(card?.title).toBe("done with lists");
+		expect(Object.keys(card ?? {})).not.toContain("uncommittedFiles");
+		expect(Object.keys(card ?? {})).not.toContain("syncGateLog");
+	});
+
 	test("the Done window keeps the cut plus pinned cards and drops the rest", async () => {
 		const { st, projects } = await slimBoard("slim-window");
 		const m = await mount({ projects });
@@ -28329,7 +28361,7 @@ describe("update cycle control (OTTR-752)", () => {
 			throw new Error("The task store is unreadable.");
 		});
 		try {
-			// The trending status reads this store too, so the state read must fail.
+			// The frame lists this store too, so the state read must fail.
 			const state = await m.call("/api/state");
 			expect(state.status).toBe(500);
 			expect(await state.json()).toEqual({ error: "internal error" });
@@ -40852,10 +40884,9 @@ describe("allCards in the state frame (docs/specs/card-lookup-scope.md)", () => 
 	test("a store that fails to list tasks fails the state build like before the index", async () => {
 		const { st, projects } = await slimBoard("allcards-sick");
 		await seedDone(st, "sick done", Date.now() - 1_000);
-		// The boundary is unchanged by the index: currentOrphanScan reads the same
-		// store's listTasks unprotected (pre-existing), so a fully sick store fails
-		// the whole build — the frame answers an error, not a partial state. The
-		// boardCards catch only ever covered stores that fail elsewhere.
+		// boardCards lists each store outside of its catch, so a fully sick store
+		// fails the whole build — the frame answers an error, not a partial state.
+		// The catch only covers stores that fail elsewhere.
 		const sick = new Proxy(st, {
 			get(target, prop) {
 				if (prop === "listTasks")

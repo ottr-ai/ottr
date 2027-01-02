@@ -16522,6 +16522,7 @@ export function Drawer({
 		details: null,
 		report: null,
 		diffFiles: null,
+		uncommittedFiles: [],
 		workCheckLog: [],
 		syncGateLog: [],
 		workCheckReport: null,

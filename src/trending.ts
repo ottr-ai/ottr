@@ -150,14 +150,14 @@ function errText(e: unknown): string {
 	return String(e);
 }
 
+type ScoutFacts = Pick<ListedTask, "kind" | "cancelledAt" | "stage">;
+
 /** A live scout card blocks another scan for its project: not cancelled and not done. */
+const isLiveScout = (t: ScoutFacts): boolean =>
+	t.kind === "trending" && t.cancelledAt === null && t.stage !== "done";
+
 async function liveScout(store: ProjectStore): Promise<ListedTask | null> {
-	return (
-		(await store.listTasks()).find(
-			(t) =>
-				t.kind === "trending" && t.cancelledAt === null && t.stage !== "done",
-		) ?? null
-	);
+	return (await store.listTasks()).find(isLiveScout) ?? null;
 }
 
 /** Runs `fn` over `items` with at most `limit` in flight; the first rejection stops new starts and rethrows. */
@@ -209,7 +209,9 @@ export function createTrendingScanner(deps: {
 		| { ok: true; filed: string[] }
 		| { ok: false; status: 409 | 502; error: string }
 	>;
-	status(): Promise<Omit<TrendingStatus, "tokenPresent">>;
+	status(
+		cards: readonly ScoutFacts[],
+	): Promise<Omit<TrendingStatus, "tokenPresent">>;
 } {
 	const doFetch = withGithubRetry(deps.fetch ?? fetch);
 	const now = deps.now ?? Date.now;
@@ -737,15 +739,12 @@ export function createTrendingScanner(deps: {
 		}
 	}
 
-	async function status(): Promise<Omit<TrendingStatus, "tokenPresent">> {
+	/** `cards`: every open card of the board, as the frame has read them already. */
+	async function status(
+		cards: readonly ScoutFacts[],
+	): Promise<Omit<TrendingStatus, "tokenPresent">> {
 		const s = await deps.load();
-		let running = inFlight;
-		if (!running)
-			for (const p of deps.projects())
-				if (await liveScout(p.store)) {
-					running = true;
-					break;
-				}
+		const running = inFlight || cards.some(isLiveScout);
 		return { lastRunAt: s.lastRunAt, lastError: s.lastError, running };
 	}
 

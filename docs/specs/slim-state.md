@@ -12,7 +12,7 @@ next. Web push still worked because it rides the browser push service.
 
 - The state's tasks array carries per card only the fields the lanes, counts,
   badges, rail, search, and holds read: `TaskCard` drops `prompt`, `summary`,
-  `details`, `report`, `diffText`, `diffFiles`, `workCheckLog`,
+  `details`, `report`, `diffText`, `diffFiles`, `uncommittedFiles`, `syncGateLog`, `workCheckLog`,
   `workCheckReport`, and `gate` on top of the four the type already omitted.
   `needsReason` and `asked` stay. `taskCardOf` builds the card by stripping the
   nine fields from the row instead of spreading the row, so a small field added
