@@ -411,6 +411,14 @@ Steering itself is metadata-only. [`steerStateRefusal` and `applySteer`, `app.ts
 
 A merge turn that reports `integrated` reads the queue before it pushes (`holdForMessage`). When a message of a person waits (`personMessage`), the board pushes nothing, and the card goes to merging/queued with that message. The last read before the fast-forward (in PR mode, before the branch push) closes the card for new messages (`steerClosed`) in one store transaction. The integration proof of classify needs the push, so the push comes before `settleSteered`.
 
+Accepted limits of this hold:
+
+- When a push failed after it moved the local main, the supervisor can push that tip before the next merge turn reads a new message.
+- The same holds for a batch: a companion with an unread message leaves the next batch, but an earlier failed push can still hold its commits on the local main.
+- A merge turn without a saved session does not get a message that holds only a picture (`turnRunImages` in `src/turn.ts`). The merge can land without it.
+- When a note of the board waits and a person sends only `.`, the whole queue counts as a message of a person. The merge then takes one more turn.
+- In PR mode the card closes for messages before the board checks the pull request branch. A message in that moment gets a 409, also when no push follows.
+
 ## Cancellation, stop, and kept worktrees
 
 The cancellation latch is independent of stage/state. Cancellation is not universally terminal in the writer layer.

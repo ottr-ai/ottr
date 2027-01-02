@@ -3063,14 +3063,17 @@ describe("turn loop", () => {
 	});
 
 	test.each([
-		["the agent run", 0],
-		["the root test gate", 1],
+		["the agent run", "wait", 0, 0],
+		["the root test gate", "wait", 1, 0],
+		// "." lines only continue the turn: two of them hold nothing.
+		["the agent run", ".\n\n.", 1, 1],
+		["the agent run", ".\n\ndo X", 0, 0],
 	])(
-		"OTTR-1811: a message during %s holds the ottr merge, after %i gate runs",
-		async (when, gateRuns) => {
+		"OTTR-1811: a message during %s (%j) on the ottr merge: %i gate runs, %i pushes",
+		async (when, text, gateRuns, pushCount) => {
 			const store = await freshOttrStore();
 			const record = baseRecord();
-			const message = { pendingPrompt: "wait", pendingBy: "user" as const };
+			const message = { pendingPrompt: text, pendingBy: "user" as const };
 			let id = "";
 			let gates = 0;
 			let pushes = 0;
@@ -3109,7 +3112,7 @@ describe("turn loop", () => {
 
 			await loop.runTurn(store.name, id);
 
-			expect([gates, pushes]).toEqual([gateRuns, 0]);
+			expect([gates, pushes]).toEqual([gateRuns, pushCount]);
 			expect(await store.getTask(id)).toMatchObject({
 				stage: "merging",
 				state: "queued",

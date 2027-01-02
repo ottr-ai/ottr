@@ -1057,7 +1057,8 @@ function mergeSlot(
 }
 
 /** A message of a person that the card's next turn must read: pictures, or queued text of
- * the user other than "." (that only continues the turn). */
+ * the user with a line other than "." (that only continues the turn). The steer route
+ * joins two messages with a blank line, so a blank line does not count. */
 export function personMessage(
 	t: Pick<Task, "pendingBy" | "pendingPrompt" | "pendingImages">,
 ): boolean {
@@ -1065,7 +1066,7 @@ export function personMessage(
 		t.pendingImages.length > 0 ||
 		(t.pendingBy === "user" &&
 			t.pendingPrompt !== null &&
-			t.pendingPrompt !== ".")
+			t.pendingPrompt.split("\n").some((line) => line !== "" && line !== "."))
 	);
 }
 
