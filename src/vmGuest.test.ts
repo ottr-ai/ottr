@@ -385,7 +385,7 @@ describe("POST /run", () => {
 		const branch = "ott/t-big-clip";
 		const bare = makeRemote(branch);
 		const url = start();
-		const { done } = await runTurn(url, {
+		const { lines, done } = await runTurn(url, {
 			gitUrl: bare,
 			branch,
 			argv: [boardFilesPath, "oversized"],
@@ -398,7 +398,10 @@ describe("POST /run", () => {
 		expect(done.vm.files?.[1]?.b64).toBe(
 			Buffer.from([137, 80, 78, 71]).toString("base64"),
 		);
-		expect(done.stderrTail).toContain('"shots/0-clips/proof.mp4"');
+		expect(done.stderrTail).toBe("");
+		expect(lines).toContain(
+			'board files refused or over size limit, not sent: "shots/0-clips/proof.mp4"',
+		);
 	}, 30_000);
 
 	test("a missing branch ends with exit 1, the git error, and no omp", async () => {

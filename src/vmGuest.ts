@@ -740,12 +740,16 @@ export function serveGuest(opts: GuestOptions): Bun.Server<never> {
 			outcome.dirty = await status();
 			const left = collectBoardFiles(root);
 			if (left.files.length > 0) outcome.files = left.files;
-			let sent = stderrTail;
-			if (left.skipped.length > 0)
-				sent = tail(
-					`${stderrTail}board files refused or over size limit, not sent: ${left.skipped.map((path) => JSON.stringify(path)).join(", ")}\n`,
+			// A file notice must not replace the error from omp.
+			if (left.skipped.length > 0) {
+				const names = left.skipped
+					.map((path) => JSON.stringify(path))
+					.join(", ");
+				push(
+					`board files refused or over size limit, not sent: ${tail(names)}\n`,
 				);
-			finish(push, exitCode, sent);
+			}
+			finish(push, exitCode, stderrTail);
 		};
 		const pump = async (push: (text: string) => void): Promise<void> => {
 			const cloneHead = await cloneTurn(push);
