@@ -15,7 +15,9 @@
     "omp",
     "openssl",
     "setsid",
-    "script"
+    "script",
+    "setpriv",
+    "setfacl"
   ],
   "ignoreDependencies": [
     "@stryker-mutator/api",

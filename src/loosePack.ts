@@ -26,10 +26,10 @@ export const LOOSE_OBJECT_PACK_LIMIT = 2000;
 
 /** At most one look per project per day; the look times live in one
  * process-local Map, so they reset at a server start. */
-export const LOOSE_PACK_DAY_MS = 24 * 60 * 60 * 1000;
+const LOOSE_PACK_DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Ceiling for one pack child; agent-data's 33k-object backlog packed in 28 s. */
-export const LOOSE_PACK_TIMEOUT_MS = 30 * 60 * 1000;
+const LOOSE_PACK_TIMEOUT_MS = 30 * 60 * 1000;
 
 /** git's own fan-out sample for this estimate (gc.c too_many_loose_objects). */
 const LOOSE_SAMPLE_FANOUT = "17";

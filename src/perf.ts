@@ -74,7 +74,9 @@ function slice(facts: PerfFacts, w0: number, w1: number): Slice {
 }
 
 /** Median of the list; null only when empty (turnMedians never passes an empty list). */
-function median(xs: number[]): number | null {
+/** OTTR-1759 merge: restored for projectHealth.ts, which imports it — the unexport
+ * sweep's "used only in its own file" premise no longer holds for this symbol. */
+export function median(xs: number[]): number | null {
 	if (xs.length === 0) return null;
 	const s = [...xs].sort((a, b) => a - b);
 	const mid = s.length >> 1;

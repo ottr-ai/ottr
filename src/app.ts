@@ -1672,14 +1672,15 @@ export function dataFull(freeBytes: number, totalBytes: number): boolean {
 }
 
 /** The bell's data-low advisory; the subject leads as words and the path rides in
- *  brackets (OTTR-1097), like tmpFullNotice. */
-export function dataLowNotice(dir: string, freeBytes: number): string {
+ *  brackets (OTTR-1097), like tmpFullNotice. OTTR-1759 merge: file-local only, so
+ *  the unexport sweep's gate stays green on this tree. */
+function dataLowNotice(dir: string, freeBytes: number): string {
 	return `The data disk (${dir}) is low (${formatBytes(freeBytes)} free)`;
 }
 
 /** The start gate's hold line for a held card, and the bell's text under the hold
  *  bound: the line says why the work waits. */
-export function dataFullNotice(dir: string, freeBytes: number): string {
+function dataFullNotice(dir: string, freeBytes: number): string {
 	return `The data disk (${dir}) is full (${formatBytes(freeBytes)} free): new work turns wait`;
 }
 
