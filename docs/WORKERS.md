@@ -2391,6 +2391,19 @@ next local run restores such a leftover before it parks again. Worker and VM tur
 loading project custom tools: they run inside the worker sandbox, where this code
 execution is the point.
 
+The read guard of the work check, the review check and each retro
+([read-guard.md](specs/read-guard.md)) closes the server-only folders only in part. At least
+these five forms get through it:
+
+- a part that starts with `www.`: the guard takes it for a URL,
+- a part that starts with `http:/` or `https://`: the guard takes it for a URL,
+- a part of the form `xx:rest`: the guard skips its wildcard and member checks for it,
+- a path list in a JSON string array: the guard does not decode it,
+- a quoted part with `\` in a list: `grep` and `glob` change `\` to `/` after the check.
+
+A `read` of a parent folder also lists two levels, so it shows the file names in a closed
+folder. Card OTTR-1804 allows only plain paths. A plain path must have no `\` and no quotes.
+
 ### The data boundary
 
 The spec is `docs/specs/server-only-project-state.md`.
