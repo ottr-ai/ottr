@@ -990,6 +990,7 @@ const loop = createTurnLoop(projects, {
 	// shipped /tmp hold could not fire. A full local /tmp holds merges too: the
 	// merge runs on the server and its git writes need /tmp.
 	tmpFullLine: (runner) => app.tmpFullLine(runner),
+	supervisorDigest: (e) => app.supervisorDigest(e),
 	// OTTR-1676: the data-volume hold line (src/app.ts dataFullLine).
 	dataFullLine: () => app.dataFullLine(),
 	runnerModelError: (model) => app.workerModelError(model),
@@ -1722,6 +1723,10 @@ every(() => app.idleReviewTick(), 5 * 60_000);
 // was down at the slot catch up; the 5-min tick finds the slot.
 runWork(() => app.trendingTick());
 every(() => app.trendingTick(), 5 * 60_000);
+
+// The project supervisors (docs/specs/project-supervisor.md, part 3): reads the cards, and
+// starts a turn only when something happened.
+every(() => app.supervisorTick(), 60_000);
 
 // Memory health: boot + interval, never per turn (docs/specs/memory-backend.md).
 every(() => app.memoryHealthTick(), 60_000);

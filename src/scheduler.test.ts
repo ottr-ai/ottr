@@ -1155,6 +1155,16 @@ describe("pickRunnable", () => {
 		expect(pickRunnable([interview, todo], opts)).toEqual([interview, todo]);
 	});
 
+	test("the project supervisor takes no place of the project's limit", () => {
+		const one = { ...opts, maxParallel: 1 };
+		const supervisor = task({ kind: "supervisor", stage: "in_progress" });
+		const todo = task();
+		const busy = task({ state: "running" });
+		expect(pickRunnable([busy, supervisor, todo], one)).toEqual([supervisor]);
+		const awake = task({ ...supervisor, state: "running" });
+		expect(pickRunnable([awake, todo], one)).toEqual([todo]);
+	});
+
 	test("a queued trending scout never takes a normal slot, however old", () => {
 		const scout = task({ kind: "trending", queuedAt: 1 });
 		const todo = task({ queuedAt: 200 });

@@ -13,6 +13,8 @@ export interface RunGrant {
 	 * gate-slot routes take the caller's turn from here, never from the card's
 	 * current open turn. */
 	turn?: number;
+	/** A project supervisor's run: the token opens the route of its tools and no other. */
+	supervisor?: true;
 }
 
 /** A grant with the digest of the board token (OTTR_BOARD_TOKEN) its run carries beside it. */
@@ -42,7 +44,10 @@ function isTurnOf(
 /** One entry of the file: a grant with its turn; null for any other shape. */
 function parseIssued(v: unknown): Issued | null {
 	if (typeof v !== "object" || v === null) return null;
-	const { project, taskId, turn, board } = v as Record<string, unknown>;
+	const { project, taskId, turn, board, supervisor } = v as Record<
+		string,
+		unknown
+	>;
 	if (
 		typeof project !== "string" ||
 		typeof taskId !== "string" ||
@@ -50,7 +55,15 @@ function parseIssued(v: unknown): Issued | null {
 		typeof board !== "string"
 	)
 		return null;
-	return { grant: Object.freeze({ project, taskId, turn }), board };
+	return {
+		grant: Object.freeze({
+			project,
+			taskId,
+			turn,
+			...(supervisor === true && { supervisor }),
+		}),
+		board,
+	};
 }
 
 /**

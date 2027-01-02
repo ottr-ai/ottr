@@ -1192,18 +1192,20 @@ export function pickRunnable(
 ): ListedTask[] {
 	const live = tasks.filter((t) => t.cancelledAt === null);
 	const running = live.filter(
-		(t) => t.state === "running" || t.state === "preparing",
+		(t) =>
+			t.kind !== "supervisor" &&
+			(t.state === "running" || t.state === "preparing"),
 	);
 	let free = (o.maxParallel ?? Infinity) - running.length;
-	if (free <= 0) return [];
-
 	const now = o.now ?? Date.now();
+	const ready = queueOrder(tasks).filter((t) => mayStart(t, o, now));
+	// The project supervisor takes no place of the project's limit, only one of the board's.
+	const picked = ready.filter((t) => t.kind === "supervisor");
+	if (free <= 0) return picked;
 	const queued = releaseFirst(
 		live,
-		queueOrder(tasks).filter((t) => mayStart(t, o, now)),
+		ready.filter((t) => t.kind !== "supervisor"),
 	);
-
-	const picked: ListedTask[] = [];
 
 	// The merge slot: only if no merge turn is already running, take the oldest queued merge that no
 	// open review holds. An open release holds every merge but its findings', so no merge can race
@@ -1240,7 +1242,9 @@ export function pickLowPriority(
 ): ListedTask | null {
 	const live = tasks.filter((t) => t.cancelledAt === null);
 	const running = live.filter(
-		(t) => t.state === "running" || t.state === "preparing",
+		(t) =>
+			t.kind !== "supervisor" &&
+			(t.state === "running" || t.state === "preparing"),
 	);
 	if ((o.maxParallel ?? Infinity) - running.length <= 0) return null;
 	const now = o.now ?? Date.now();

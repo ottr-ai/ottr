@@ -108,6 +108,7 @@ import {
 	snapshotMessage,
 } from "./mutationCache.ts";
 import { parseProductionCheck } from "./productionCheck.ts";
+import { finishWake } from "./projectSupervisor.ts";
 import type { GateCheck } from "./promptGate.ts";
 import {
 	GATE_REASON,
@@ -450,6 +451,7 @@ function microVmTurn(o: {
 		!o.boardCheck &&
 		o.task.kind !== "interview" &&
 		o.task.kind !== "trending" &&
+		o.task.kind !== "supervisor" &&
 		// OTTR-1259: an inbox sweep runs worktree-less in the main checkout, which
 		// no VM holds — the claim gate must not count it against the VM pool.
 		o.task.kind !== "sweep" &&
@@ -1391,6 +1393,8 @@ export interface TurnOps {
 	 * process holds the server environment. Optional: absent runs the real
 	 * releaseLineBlocked. */
 	releaseLineBlocked?: typeof releaseLineBlocked;
+	/** The digest of a project supervisor's turn (src/projectSupervisor.ts). */
+	supervisorDigest?: (e: TurnProject) => Promise<string>;
 	/** OTTR-465: the credential kinds the server's git can use for a push to a URL (a card-log line, never a value); null for a non-URL pin. */
 	pushAuthKind?: (url: string) => string | null;
 	/** PR mode: pushes the card branch to the pinned origin from the main checkout (same plumbing as serverMergePush). */
@@ -2329,6 +2333,8 @@ type TurnIdentityFlags = {
 	/** OTTR-1259: the inbox sweep batch run — read-only in the main checkout, one
 	 * propose_task verdict per pinned research card. */
 	sweep: boolean;
+	/** The project supervisor's card: `scout` is true too, for the same read-only run. */
+	supervisor: boolean;
 };
 
 /** The flags plus the session name resolveTurnIdentity fixed before the run. */
@@ -6832,6 +6838,11 @@ export function createTurnLoop(
 							crossDeps: (did: string) => findDep(did, depProjects, ownDeps),
 							waits: (other: string) => waitsForStray(`${name}/${other}`),
 						};
+						if (
+							current.kind === "supervisor" &&
+							settings.projectSupervisor === "off"
+						)
+							return { allow: false };
 						const candidate =
 							current.kind === "trending"
 								? !otherScout && pickLowPriority(tasks, options)?.id === id
@@ -7130,7 +7141,8 @@ export function createTurnLoop(
 			// and its two verdict tools (propose_repo, judge_repo) on the board env. It reads
 			// third-party text, so it runs on a worker when one exists (D6) and never holds the
 			// board's GitHub token, also on a local run.
-			scout: task.kind === "trending",
+			scout: task.kind === "trending" || task.kind === "supervisor",
+			supervisor: task.kind === "supervisor",
 			// OTTR-1047: the batch validation run of a done review's "Needs validation" leads.
 			// Not a review: no review hold, no review check, no reviewBlocked delay; isWorkCard
 			// excludes it, so no work check runs either.
@@ -7822,7 +7834,9 @@ export function createTurnLoop(
 				? "Review"
 				: flags.boardCheck
 					? "Board check"
-					: null;
+					: flags.supervisor
+						? "Project supervisor"
+						: null;
 	}
 
 	/** The stored session title, else one generated title attempt. A stored title wins so a
@@ -8579,12 +8593,20 @@ export function createTurnLoop(
 				? openWorkBlockers(live.workCheckLog)
 				: [];
 		const blockersBlock = open.length === 0 ? "" : workCheckOpenBlockers(open);
+		const digest = idn.supervisor
+			? ((await ops.supervisorDigest?.(e)) ?? "")
+			: "";
 		const prompt = [
 			ownPrompt,
-			...[left, gateBlock, blockersBlock, opBlock, suffix].filter(
-				(b) => b !== "",
-			),
-		].join("\n\n");
+			left,
+			gateBlock,
+			blockersBlock,
+			opBlock,
+			suffix,
+			digest,
+		]
+			.filter((b) => b !== "")
+			.join("\n\n");
 		const turnImages = turnRunImages(kind, live, pending, plan);
 		const imagesDir = await store.imagesDir(id);
 		const imagePaths = turnImages.map((n) => join(imagesDir, n));
@@ -8794,6 +8816,9 @@ export function createTurnLoop(
 		pending: string,
 		replyRejected: string | null,
 	): string {
+		// The approved text is in the session already, and "." only continues the card.
+		if (idn.supervisor)
+			return pending === "." ? "" : `The user wrote:\n${pending}`;
 		return idn.retroCard
 			? retroReplyPrompt({
 					text: pending,
@@ -9588,12 +9613,17 @@ export function createTurnLoop(
 		const runToken =
 			idn.retroCard || ops.runTokens === undefined
 				? null
-				: ops.runTokens.issue({ project: name, taskId: id });
+				: ops.runTokens.issue({
+						project: name,
+						taskId: id,
+						...(idn.supervisor && { supervisor: true }),
+					});
 		if (runToken !== null) mx.runToken = runToken;
 		// A card that a limited API key wrote to: its run holds its own token in the place of
 		// the shared one, so each request names the card and its project is the limit
 		// (docs/specs/api-keys.md "Turns").
-		const limited = await keyLimited(projects, name, id);
+		// The project supervisor reads the texts of other agents, so the same limit holds.
+		const limited = idn.supervisor || (await keyLimited(projects, name, id));
 		const boardToken = limited ? (runToken ?? "") : ops.board.token;
 		// Release-card delta reviews (docs/specs/release-delta-review.md): a delta turn
 		// grants the guest the reviewed head, fresh from the row — the host worktree's
@@ -10183,6 +10213,7 @@ export function createTurnLoop(
 		// nothing files at record time, and the run carries no GitHub token (the
 		// scout's strip below).
 		if (idn.sweep) return { OTTR_SWEEP: "1" };
+		if (idn.supervisor) return { OTTR_SUPERVISOR: "1" };
 		if (idn.scout) return { OTTR_TRENDING: "1" };
 		return {};
 	}
@@ -10211,6 +10242,12 @@ export function createTurnLoop(
 				tools: "read,grep,glob,report_outcome,propose_task",
 				config: join(dirname(ops.extensionPath), "retro.yml"),
 				skills: "retro",
+			};
+		// No file tool: the folder of the project can hold a planted instruction or a secret.
+		if (idn.supervisor)
+			return {
+				tools: "report_outcome,card_read,write_decision",
+				config: join(dirname(ops.extensionPath), "retro.yml"),
 			};
 		if (idn.scout)
 			return {
@@ -10641,8 +10678,9 @@ export function createTurnLoop(
 				// OTTR-1412: a deferral ask rides the stop park with its tracked
 				// wait, so the board re-checks the tip when the open merge settles.
 				await st.store.updateTask(st.id, {
-					state: "needs_you",
-					needsReason: mainAsk ?? stopReason,
+					...(st.idn.supervisor
+						? { state: "idle", needsReason: null }
+						: { state: "needs_you", needsReason: mainAsk ?? stopReason }),
 					...(st.mainGuardWait !== null &&
 					mainAsk === st.mainGuardPark?.needsReason
 						? { resumeAfter: null, resumeWhenDone: st.mainGuardWait }
@@ -14132,6 +14170,13 @@ Do not push: the server pushes with its stored credentials.`;
 	 * through the board, so nothing of it may ever reach a merge turn. A review card
 	 * classified done parks at merging on its findings (see parkReviewDone). */
 	async function parkCardKind(st: TurnSettle, next: Next): Promise<Next> {
+		if (st.idn.supervisor) {
+			if (st.result.outcome !== null) await finishWake(st.store);
+			// The card never ends: it waits for the next event.
+			return next.stage === "done" || next.stage === "merging"
+				? { stage: "in_progress", state: "idle", needsReason: null }
+				: next;
+		}
 		if (st.idn.reviewCard && next.stage === "merging")
 			return {
 				stage: "in_progress",

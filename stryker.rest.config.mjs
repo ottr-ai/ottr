@@ -100,6 +100,7 @@ export default {
     "!src/systemSampleLog.ts",
     "!src/perf*.ts",
     "!src/projectHealth.ts",
+    "!src/projectSupervisor.ts",
     "!src/stryker.ts",
     // ops area
     "!src/releaseLine*.ts",

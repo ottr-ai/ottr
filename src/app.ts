@@ -319,6 +319,7 @@ import {
 	projectHealth,
 } from "./projectHealth.ts";
 import { mergeProjectOrder, rankInOrder } from "./projectOrder.ts";
+import { createProjectSupervisor } from "./projectSupervisor.ts";
 import { PROJECT_TREE_COMMIT_HEADER, projectTreeRef } from "./projectTree.ts";
 import { archiveProjectTree } from "./projectTreeArchive.ts";
 import {
@@ -573,12 +574,13 @@ import {
 	type SeedPartialView,
 	type ServerMessage,
 	type StateResponse,
+	SUPERVISOR_MODES,
 	type SweepView,
 	type SystemHolds,
+	supervisorWaits,
 	type Task,
 	type TaskCard,
 	type TaskView,
-	SUPERVISOR_MODES,
 	type UpdateRecord,
 	type UpdatesView,
 	VERSION_RE,
@@ -2253,12 +2255,6 @@ function parseDefaultModel(
 	return null;
 }
 
-function parseArchReviewCap(
-	body: Record<string, unknown>,
-	patch: Partial<ProjectSettings>,
-): Response | null {
-	const cap = body.archReviewCap;
-	if (cap === undefined) return null;
 function parseProjectSupervisor(
 	body: Record<string, unknown>,
 	patch: Partial<ProjectSettings>,
@@ -2297,6 +2293,12 @@ function parseProjectSupervisor(
 	return null;
 }
 
+function parseArchReviewCap(
+	body: Record<string, unknown>,
+	patch: Partial<ProjectSettings>,
+): Response | null {
+	const cap = body.archReviewCap;
+	if (cap === undefined) return null;
 	if (
 		typeof cap !== "number" ||
 		!Number.isInteger(cap) ||
@@ -2509,13 +2511,13 @@ const settingParsers: FieldParser[] = [
 	parsePostReleasePaths,
 	parseTargetBranch,
 	parseDefaultModel,
+	parseProjectSupervisor,
 	parseArchReviewCap,
 	parseMaxImages,
 	parseKeptWorktreeDays,
 	parseBooleanSettings,
 	parseAutoTendLimit,
 	parseTendChurnGlobs,
-	parseProjectSupervisor,
 	parseNonProductPaths,
 	parseJiraSettings,
 ];
@@ -11179,27 +11181,40 @@ export async function createApp(deps: AppDeps) {
 		}
 	}
 
+	/** The end of a card log from a line start; null when the log is not readable. */
+	async function logTail(e: Entry, id: string): Promise<string | null> {
+		const log = await readLogChunk(e, id, (size) =>
+			Math.max(0, size - LOG_CHUNK_BYTES),
+		);
+		if (log === null) return null;
+		const text = log.buf.toString("utf8");
+		return log.at === 0 ? text : text.slice(text.indexOf("\n") + 1);
+	}
+
+	/** Same source rule as the drawer's diffFiles: captured text for finished cards, the
+	 * live branch diff for open ones. Git output only — no path reaches the fs. A
+	 * merge-hold mismatch park also serves the captured text: it holds the exact push-side
+	 * delta the gate flagged, which the live worktree diff cannot show once the branch is
+	 * integrated. */
+	async function cardDiff(e: Entry, task: Task): Promise<string | null> {
+		return task.stage === "done" ||
+			task.cancelledAt !== null ||
+			task.needsReason === MERGE_HOLD_MISMATCH_REASON
+			? task.diffText
+			: task.worktree === null || e.target === null
+				? null
+				: await diffText(task.worktree, task.base ?? "HEAD", e.target).catch(
+						() => null,
+					);
+	}
+
 	async function handleGETProjectsTasksDiffByProjectAndId(
 		req: BunRequest<"/api/projects/:project/tasks/:id/diff">,
 	): Promise<Response> {
 		const found = await resolveTask(req.params.project, req.params.id);
 		if (found instanceof Response) return found;
 		const { e, task } = found;
-		// Same source rule as the drawer's diffFiles: captured text for finished cards,
-		// the live branch diff for open ones. Git output only — no path reaches the fs.
-		// A merge-hold mismatch park also serves the captured text: it holds the exact
-		// push-side delta the gate flagged, which the live worktree diff cannot show
-		// once the branch is integrated.
-		const text =
-			task.stage === "done" ||
-			task.cancelledAt !== null ||
-			task.needsReason === MERGE_HOLD_MISMATCH_REASON
-				? task.diffText
-				: task.worktree === null || e.target === null
-					? null
-					: await diffText(task.worktree, task.base ?? "HEAD", e.target).catch(
-							() => null,
-						);
+		const text = await cardDiff(e, task);
 		if (text === null || text === "") return json({ error: "no diff" }, 404);
 		return new Response(text, {
 			headers: {
@@ -13127,6 +13142,38 @@ export async function createApp(deps: AppDeps) {
 		approve: handlePOSTProjectsTasksMergeByProjectAndId,
 	};
 
+	const projectSupervisor = createProjectSupervisor<Entry>({
+		projects: () => deps.projects.values(),
+		health: async (e) => {
+			refreshHealth((await boardCards(Date.now())).byProject);
+			return healths.get(e.name)?.health ?? null;
+		},
+		openDeps: async (e) => {
+			const all = await depProjectsOf(deps.projects.values());
+			const own = await depProjectOf(e.store);
+			return (t) =>
+				waitingOn([], t, (id) => findDep(id, all, own)).map((d) => d.id);
+		},
+		mainSha: async (e) => {
+			if (e.target === null) return null;
+			const r = await git(
+				["rev-parse", "--verify", `${e.target}^{commit}`],
+				e.path,
+			);
+			return r.code === 0 ? r.stdout.trim() : null;
+		},
+		filesBetween: async (e, from, to) => {
+			const r = await git(["diff", "--name-only", from, to, "--"], e.path);
+			return r.code === 0
+				? r.stdout.split("\n").filter(Boolean)
+				: ["not readable"];
+		},
+		stopTurn: (e, id) =>
+			deps.stopTurn(e, id, "The project supervisor was switched off."),
+		schedule: () => deps.schedule(),
+		now,
+	});
+
 	/** The API for limited keys (docs/specs/api-keys.md); everything of it is in apiV1.ts. */
 	const apiV1 = createApiV1({
 		keys,
@@ -13151,14 +13198,7 @@ export async function createApp(deps: AppDeps) {
 					facts.titleSources.get(t.id),
 				);
 		},
-		logTail: async (e, id) => {
-			const log = await readLogChunk(e, id, (size) =>
-				Math.max(0, size - LOG_CHUNK_BYTES),
-			);
-			if (log === null) return null;
-			const text = log.buf.toString("utf8");
-			return log.at === 0 ? text : text.slice(text.indexOf("\n") + 1);
-		},
+		logTail,
 		slots: async () => ({
 			used: (await deps.slotsUsed?.()) ?? 0,
 			max: deps.shared.maxTotalRuns,
@@ -16450,8 +16490,13 @@ export async function createApp(deps: AppDeps) {
 		text: string,
 		rawImages: unknown,
 	): Promise<{ trimmed: string; images: DecodedImage[] } | Response> {
-		if (task.state !== "needs_you")
+		if (task.state !== "needs_you" && !supervisorWaits(task))
 			return json({ error: "task is not waiting for you" }, 409);
+		if (
+			task.kind === "supervisor" &&
+			(await e.store.getSettings()).projectSupervisor === "off"
+		)
+			return json({ error: "the project supervisor is off" }, 409);
 		const images = await steerDecoded(e, rawImages);
 		if (images instanceof Response) return images;
 		// Same rule as steer/follow-up (R1-9): an empty reply would re-send the whole
@@ -18652,6 +18697,7 @@ export async function createApp(deps: AppDeps) {
 			return null;
 		});
 		if (applied !== null) return applied;
+		if (patch.projectSupervisor === "off") await projectSupervisor.stop(e);
 		// A fresh probe answers this response's dependabotOff with the repo's real state
 		// when the save turned the warning on; boot and the hourly tick cover the rest.
 		if (patch.dependabotWarn === true) await probeDependabot(e, true);
@@ -20860,6 +20906,9 @@ export async function createApp(deps: AppDeps) {
 		idleReviewTick: () => backgroundTick("idle review", idleReviewTick),
 		trendingTick: () =>
 			backgroundTick("trending scan", () => trendingScanner.tick()),
+		supervisorTick: () =>
+			backgroundTick("project supervisor", () => projectSupervisor.tick()),
+		supervisorDigest: (e: Entry) => projectSupervisor.digest(e),
 		memoryHealthTick: () => backgroundTick("memory health", memoryHealthTick),
 		workerSignInTick: () => backgroundTick("worker sign-ins", workerSignInTick),
 		// OTTR-1088: boot warmup of the transcript usage scan. Fire-and-forget: a request
