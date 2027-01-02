@@ -441,6 +441,15 @@ test("statusLine non-queued states", () => {
 	expect(statusLine(t({ state: "idle" }), false)).toBe("done");
 });
 
+test("statusLine: an idle supervisor waits for the next event", () => {
+	expect(
+		statusLine(
+			t({ kind: "supervisor", stage: "in_progress", state: "idle" }),
+			true,
+		),
+	).toBe("waits for the next event");
+});
+
 test("statusLine parked PR-mode card names its open pull request, never done", () => {
 	// The settle park (turn.ts): stage merging, state idle, no reason, PR open.
 	expect(

@@ -22,11 +22,16 @@ const LAST_DONE = 30;
 const MIN_SAVED_HOURS = 4;
 const HOUR_MS = 3_600_000;
 
-/** True for the cards that count: no review, release or retro card. */
+/** True for the cards that count: no supervisor, review, release or retro card. */
 export function countsForHealth(
 	t: Pick<Task, "kind" | "releaseVersion">,
 ): boolean {
-	return !isReview(t) && t.kind !== "pr_review" && !isRetro(t);
+	return (
+		t.kind !== "supervisor" &&
+		!isReview(t) &&
+		t.kind !== "pr_review" &&
+		!isRetro(t)
+	);
 }
 
 /** The median hours from the first turn to done of the last 30 done cards. */

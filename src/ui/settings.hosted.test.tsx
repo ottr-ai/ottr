@@ -218,7 +218,10 @@ describe("hosted settings TOC", () => {
 					"project-messages-section",
 				],
 			},
-			{ group: "project-model-group", cards: ["project-model-section"] },
+			{
+				group: "project-model-group",
+				cards: ["project-model-section", "project-supervisor-section"],
+			},
 			{ group: "project-merging-group", cards: ["project-merging-section"] },
 			{
 				group: "project-reviews-group",

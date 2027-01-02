@@ -224,7 +224,10 @@ export function matchesQuery(t: SearchRow, query: string): boolean {
 }
 
 /** The board's search filter plus per-stage counts: the shown list for the lanes, counts for tab strip and lane heads.
- * Cards off the board (see onBoard) are in neither the shown list nor any count. */
+ * Cards off the board (see onBoard) are in neither the shown list nor any count.
+ * The project supervisor's card never ends, so it is not an open card: the shown list has it,
+ * the per-stage shown and total do not. Its needs_you still counts in waiting and alarm,
+ * because a question must not hide. */
 export function laneCounts<T extends LaneTask>(
 	tasks: readonly T[],
 	query: string,
@@ -236,13 +239,17 @@ export function laneCounts<T extends LaneTask>(
 	const shown = board.filter((t) => matchesQuery(t, query));
 	const counts = {} as Record<Stage, LaneCount>;
 	for (const stage of STAGES) {
-		const visible = shown.filter((t) => laneStage(t) === stage);
+		const visible = shown.filter(
+			(t) => laneStage(t) === stage && t.kind !== "supervisor",
+		);
 		const waiting = board.filter(
 			(t) => laneStage(t) === stage && t.state === "needs_you",
 		);
 		counts[stage] = {
 			shown: visible.length,
-			total: board.filter((t) => laneStage(t) === stage).length,
+			total: board.filter(
+				(t) => laneStage(t) === stage && t.kind !== "supervisor",
+			).length,
 			fresh:
 				stage === "done"
 					? visible.filter((t) => isUnread(t, seen, since)).length

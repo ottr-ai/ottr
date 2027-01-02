@@ -9016,7 +9016,10 @@ const PROJECT_TOC = [
 	{
 		id: "project-model-group",
 		label: "Model",
-		sections: [{ id: "project-model-section", label: "Default model" }],
+		sections: [
+			{ id: "project-model-section", label: "Default model" },
+			{ id: "project-supervisor-section", label: "Project supervisor" },
+		],
 	},
 	{
 		id: "project-merging-group",
@@ -10841,10 +10844,109 @@ function ProjectSlotsSection({
 	);
 }
 
+/** One optional model setting: a stand-in with Pick model while it is empty, else the
+ *  picker row with Clear, and the save's failure below. A stored selector the catalog
+ *  dropped keeps its text with the picker's not-in-catalog note, like the roles
+ *  editor's rule. */
+function ModelSettingRow({
+	settingKey,
+	label,
+	help,
+	shape,
+	emptyLabel,
+	emptyHint,
+	models,
+	draft,
+	setDraft,
+	save,
+	s,
+}: {
+	settingKey: string;
+	label: string;
+	help: string;
+	shape: string;
+	emptyLabel: string;
+	emptyHint: string;
+	models: readonly ModelOption[];
+	draft: string;
+	setDraft: (value: string) => void;
+	save: ReactNode;
+	s: InstantSave;
+}) {
+	const [base, level] = splitLevel(draft);
+	const errorId = useId();
+	const describedBy = s.failed ? errorId : undefined;
+	return (
+		<>
+			<DefRow
+				settingKey={settingKey}
+				name={label}
+				action={save}
+				help={help}
+				shape={shape}
+			>
+				{draft === "" ? (
+					<div className="alate-field-stack">
+						{/* A select-look stand-in, not the picker: RoleModelPicker's trigger
+						    would print "(not in the catalog)" for the empty base. */}
+						<span className="model-trigger" aria-hidden="true">
+							<span className="model-level">{emptyLabel}</span>
+						</span>
+						<span className="hint">{emptyHint}</span>
+						<button
+							type="button"
+							className="ghost"
+							disabled={models.length === 0}
+							aria-label="Pick model"
+							onClick={() => setDraft(models[0]?.selector ?? "")}
+						>
+							Pick model
+						</button>
+					</div>
+				) : (
+					<div className="model-pick-row">
+						<RoleModelPicker
+							label={label}
+							base={base}
+							level={level}
+							models={models}
+							setValue={setDraft}
+							disabled={false}
+							invalid={s.failed}
+							describedBy={describedBy}
+						/>
+						<ThinkingSelect
+							label={`${label} thinking`}
+							base={base}
+							level={level}
+							setValue={setDraft}
+							disabled={false}
+							invalid={s.failed}
+							describedBy={describedBy}
+						/>
+						<button
+							type="button"
+							className="ghost"
+							aria-label={`Clear ${label.toLowerCase()}`}
+							onClick={() => setDraft("")}
+						>
+							Clear
+						</button>
+					</div>
+				)}
+			</DefRow>
+			{s.failed && (
+				<p className="auth-error" id={errorId} role="alert">
+					{s.reason ?? "Not saved"}
+				</p>
+			)}
+		</>
+	);
+}
+
 /** The project's Default model card: the model every card of this project runs on when
  *  the card sets none (OTTR-1734). Empty saves null, so the board's default role
- *  applies again; a stored selector the catalog dropped keeps its text with the
- *  picker's not-in-catalog note, like the roles editor's rule. */
+ *  applies again. */
 function ProjectModelCard({
 	st,
 	send,
@@ -10863,8 +10965,6 @@ function ProjectModelCard({
 	// ProjectView fixtures (and a corrupt stored value) on the card default.
 	const saved = st.defaultModel ?? "";
 	const [draft, setDraft] = useState(saved);
-	const [base, level] = splitLevel(draft);
-	const errorId = useId();
 	return (
 		<SaveCard
 			id="project-model-section"
@@ -10882,71 +10982,96 @@ function ProjectModelCard({
 			hint="The model every card of this project runs on when the card sets none — retro cards, board-filed cards and cards you left on Default. A card with its own model keeps it."
 		>
 			{(save, s) => (
+				<ModelSettingRow
+					settingKey="defaultModel"
+					label="Default model"
+					help="One model selector from the catalog, with an optional thinking level. Empty: the board's default role applies."
+					shape="model selector · empty = board default"
+					emptyLabel="Board default"
+					emptyHint="The board's default role runs this project's model-less cards."
+					models={models}
+					draft={draft}
+					setDraft={setDraft}
+					save={save}
+					s={s}
+				/>
+			)}
+		</SaveCard>
+	);
+}
+
+/** The project's supervisor card: its mode and its model
+ *  (docs/specs/project-supervisor.md, part 3). */
+function ProjectSupervisorCard({
+	st,
+	send,
+	act,
+}: {
+	st: ProjectView["settings"];
+	send: (patch: Record<string, unknown>) => Promise<ProjectView>;
+	act: Act;
+}) {
+	const models = useModels()?.models ?? [];
+	// The ?? forms keep partial ProjectView fixtures on the defaults, as above.
+	const savedMode = st.projectSupervisor ?? "off";
+	const savedModel = st.supervisorModel ?? "";
+	const [mode, setMode] = useState(savedMode);
+	const [model, setModel] = useState(savedModel);
+	return (
+		<SaveCard
+			id="project-supervisor-section"
+			act={act}
+			dirty={mode !== savedMode || model !== savedModel}
+			save={() =>
+				send({
+					projectSupervisor: mode,
+					supervisorModel: model.trim() === "" ? null : model.trim(),
+				})
+			}
+			title="Project supervisor"
+			status={
+				savedMode === "off"
+					? { label: "Off", tone: "off" }
+					: { label: "Write down only", tone: "ok" }
+			}
+		>
+			{(save, s) => (
 				<>
 					<DefRow
-						settingKey="defaultModel"
-						name="Default model"
+						settingKey="projectSupervisor"
+						name="Project supervisor"
 						action={save}
-						help="One model selector from the catalog, with an optional thinking level. Empty: the board's default role applies."
-						shape="model selector · empty = board default"
+						help="An agent that watches the cards of this project. It wakes when a card stops, is done or is new. In Write down only it writes each decision with its reason into its own card and changes no other card."
 					>
-						{draft === "" ? (
-							<div className="alate-field-stack">
-								{/* A select-look stand-in, not the picker: RoleModelPicker's trigger
-								    would print "(not in the catalog)" for the empty base. */}
-								<span className="model-trigger" aria-hidden="true">
-									<span className="model-level">Board default</span>
-								</span>
-								<span className="hint">
-									The board's default role runs this project's model-less cards.
-								</span>
-								<button
-									type="button"
-									className="ghost"
-									disabled={models.length === 0}
-									aria-label="Pick model"
-									onClick={() => setDraft(models[0]?.selector ?? "")}
-								>
-									Pick model
-								</button>
-							</div>
-						) : (
-							<div className="model-pick-row">
-								<RoleModelPicker
-									label="Default model"
-									base={base}
-									level={level}
-									models={models}
-									setValue={setDraft}
-									disabled={false}
-									invalid={s.failed}
-									describedBy={s.failed ? errorId : undefined}
-								/>
-								<ThinkingSelect
-									label="Default model thinking"
-									base={base}
-									level={level}
-									setValue={setDraft}
-									disabled={false}
-									invalid={s.failed}
-									describedBy={s.failed ? errorId : undefined}
-								/>
-								<button
-									type="button"
-									className="ghost"
-									aria-label="Clear default model"
-									onClick={() => setDraft("")}
-								>
-									Clear
-								</button>
-							</div>
-						)}
+						<label>
+							<select
+								value={mode}
+								onChange={(e) =>
+									setMode(e.target.value === "write" ? "write" : "off")
+								}
+								aria-label="Project supervisor"
+							>
+								<option value="off">Off</option>
+								<option value="write">Write down only</option>
+								<option value="act" disabled>
+									Act (not available yet)
+								</option>
+							</select>
+						</label>
 					</DefRow>
-					{s.failed && (
-						<p className="auth-error" id={errorId} role="alert">
-							{s.reason ?? "Not saved"}
-						</p>
-					)}
+					<ModelSettingRow
+						settingKey="supervisorModel"
+						label="Supervisor model"
+						help="One model selector from the catalog, with an optional thinking level. Empty: the project's default model applies."
+						shape="model selector · empty = project default"
+						emptyLabel="Project default"
+						emptyHint="The project's default model runs the supervisor."
+						models={models}
+						draft={model}
+						setDraft={setModel}
+						save={save}
+						s={s}
+					/>
 				</>
 			)}
 		</SaveCard>
@@ -11470,6 +11595,7 @@ export function ProjectSettingsForm({
 					Model
 				</h2>
 				<ProjectModelCard project={project} st={st} send={send} act={act} />
+				<ProjectSupervisorCard st={st} send={send} act={act} />
 			</section>
 			{shownP("project-merging-section") && (
 				<section

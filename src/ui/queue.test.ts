@@ -504,6 +504,24 @@ test("laneCounts counts shown, total, fresh and waiting per stage", () => {
 	});
 });
 
+test("laneCounts lists the supervisor's card but counts only its question", () => {
+	const over = { kind: "supervisor" } as const;
+	const work = card("w1", "in_progress", "running");
+	const idle = card("s1", "in_progress", "idle", over);
+	const quiet = laneCounts([work, idle], "", new Set());
+	expect(quiet.shown.map((t) => t.id)).toEqual(["w1", "s1"]);
+	expect(quiet.counts.in_progress).toMatchObject({
+		shown: 1,
+		total: 1,
+		waiting: 0,
+		alarm: null,
+	});
+	const asking = card("s1", "in_progress", "needs_you", over);
+	expect(
+		laneCounts([work, asking], "", new Set()).counts.in_progress,
+	).toMatchObject({ shown: 1, total: 1, waiting: 1, alarm: "needs" });
+});
+
 test("a PR review card counts as unread until opened, like an answered card", () => {
 	const tasks = [card("p1", "done", "idle", { kind: "pr_review", doneAt: 1 })];
 	expect(laneCounts(tasks, "", new Set()).counts.done.fresh).toBe(1);

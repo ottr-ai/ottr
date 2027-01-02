@@ -578,6 +578,7 @@ import {
 	type Task,
 	type TaskCard,
 	type TaskView,
+	SUPERVISOR_MODES,
 	type UpdateRecord,
 	type UpdatesView,
 	VERSION_RE,
@@ -2258,6 +2259,44 @@ function parseArchReviewCap(
 ): Response | null {
 	const cap = body.archReviewCap;
 	if (cap === undefined) return null;
+function parseProjectSupervisor(
+	body: Record<string, unknown>,
+	patch: Partial<ProjectSettings>,
+): Response | null {
+	const mode = SUPERVISOR_MODES.find((m) => m === body.projectSupervisor);
+	if (body.projectSupervisor !== undefined) {
+		if (mode === undefined)
+			return json(
+				{
+					error: `projectSupervisor must be one of ${SUPERVISOR_MODES.join(", ")}`,
+				},
+				400,
+			);
+		if (mode === "act")
+			return json(
+				{
+					error:
+						"the project supervisor cannot act yet: its acting tools are not built",
+				},
+				400,
+			);
+		patch.projectSupervisor = mode;
+	}
+	// The same rule as for the default model.
+	if (body.supervisorModel === undefined) return null;
+	const model: Partial<ProjectSettings> = {};
+	if (parseDefaultModel({ defaultModel: body.supervisorModel }, model) !== null)
+		return json(
+			{
+				error:
+					"supervisorModel must be null or one model selector of at most 200 characters",
+			},
+			400,
+		);
+	patch.supervisorModel = model.defaultModel;
+	return null;
+}
+
 	if (
 		typeof cap !== "number" ||
 		!Number.isInteger(cap) ||
@@ -2476,6 +2515,7 @@ const settingParsers: FieldParser[] = [
 	parseBooleanSettings,
 	parseAutoTendLimit,
 	parseTendChurnGlobs,
+	parseProjectSupervisor,
 	parseNonProductPaths,
 	parseJiraSettings,
 ];
@@ -18586,8 +18626,10 @@ export async function createApp(deps: AppDeps) {
 		// OTTR-1734: the default model runs this project's model-less cards, so a
 		// selector must pass the same card rule a card model switch passes. An
 		// absent key passes a null, and the rule skips it.
-		const badModel = await cardModelResponse(patch.defaultModel ?? null, e);
-		if (badModel !== null) return badModel;
+		for (const model of [patch.defaultModel, patch.supervisorModel]) {
+			const bad = await cardModelResponse(model ?? null, e);
+			if (bad !== null) return bad;
+		}
 		const guard =
 			(await jira.settingsRefusal(patch.jiraConnection)) ??
 			(await checkSettingsGuards(e, patch));

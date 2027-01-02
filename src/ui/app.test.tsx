@@ -17412,6 +17412,14 @@ describe("Drawer depends editor and Back to todo", () => {
 		}
 	});
 
+	test("the idle supervisor takes a reply and no Back to todo", async () => {
+		const idle = waitingCard({ kind: "supervisor", state: "idle" });
+		await withRoot(idle, {}, async ({ container }) => {
+			expect(container.querySelector("#drawer-reply")).not.toBeNull();
+			expect(container.textContent).not.toContain("Back to todo");
+		});
+	});
+
 	test("Back to todo POSTs the backlog route with to todo", async () => {
 		await withRoot(
 			waitingCard({}),

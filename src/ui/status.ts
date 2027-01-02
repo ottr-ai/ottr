@@ -320,10 +320,11 @@ function queuedLine(
 }
 
 /** The statusLine words for an idle card: the backlog, the merge wait (never "done" —
- *  fix list #35), or the tracker's reason. */
+ *  fix list #35), the supervisor's wait, or the tracker's reason. */
 function idleLine(
-	t: Pick<TaskCard, "stage" | "needsReason" | "prNumber" | "pushSha">,
+	t: Pick<TaskCard, "kind" | "stage" | "needsReason" | "prNumber" | "pushSha">,
 ): string {
+	if (t.kind === "supervisor") return "waits for the next event";
 	if (t.stage === "backlog") return "in backlog";
 	// PR mode parks the card here while its pull request waits for review and merge
 	// (fix list #35): never "done". pushSha is the CI watch's pin on the PR head, so a

@@ -169,6 +169,8 @@ export const DEFAULT_SETTINGS: ProjectSettings = {
 	retroAutoStart: false,
 	forkResearch: false,
 	trendingScout: false,
+	projectSupervisor: "off",
+	supervisorModel: null,
 	prReviews: false,
 	prReviewNotify: true,
 	prReviewApprove: false,
@@ -1856,6 +1858,8 @@ const SETTINGS_SHAPES = {
 	retroAutoStart: "boolean",
 	forkResearch: "boolean",
 	trendingScout: "boolean",
+	projectSupervisor: "string",
+	supervisorModel: "string|null",
 	prReviews: "boolean",
 	prReviewNotify: "boolean",
 	prReviewApprove: "boolean",
@@ -4098,6 +4102,27 @@ export class ProjectStore {
 			await this.db.run(
 				"INSERT INTO settings (key, value) VALUES ('board-check', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 				[JSON.stringify(id)],
+			);
+		});
+	}
+
+	/** What the project supervisor saw last (src/projectSupervisor.ts), beside board-check. */
+	async supervisorState(): Promise<unknown> {
+		return this.queue.run(async () => {
+			const row = await this.db
+				.query<{ value: string }, []>(
+					"SELECT value FROM settings WHERE key = 'supervisor-state'",
+				)
+				.get();
+			return row === null ? null : JSON.parse(row.value);
+		});
+	}
+
+	async setSupervisorState(state: object): Promise<void> {
+		return this.queue.run(async () => {
+			await this.db.run(
+				"INSERT INTO settings (key, value) VALUES ('supervisor-state', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+				[JSON.stringify(state)],
 			);
 		});
 	}

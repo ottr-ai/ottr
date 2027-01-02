@@ -10621,9 +10621,23 @@ button.log-mode[aria-pressed="true"] {
 	min-width: 110px;
 }
 .settings-sec
-	.alate-def-row[data-setting-key="defaultModel"]
+	.alate-def-row:is(
+		[data-setting-key="defaultModel"],
+		[data-setting-key="supervisorModel"]
+	)
 	> .alate-def-actions {
 	align-items: flex-start;
+}
+/* The mode's longest option is wider than a phone: the select takes the free width
+   instead of its text's, and ends beside its Save button like the fields below. */
+.settings-sec
+	.alate-def-row[data-setting-key="projectSupervisor"]
+	> .alate-def-actions
+	> label
+	> select {
+	flex: 1;
+	width: 100%;
+	min-width: 0;
 }
 .role-row :is(.model-trigger, select) {
 	background: transparent;

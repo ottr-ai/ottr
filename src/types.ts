@@ -361,6 +361,10 @@ export interface ProjectSettings {
 	microVm: boolean;
 	/** Weekly trending scout: file a read-only scout card for this project at each GitHub trending scan (off by default). */
 	trendingScout: boolean;
+	/** The agent that supervises the cards of this project (docs/specs/project-supervisor.md, part 3). */
+	projectSupervisor: SupervisorMode;
+	/** Its model selector; null uses the project's default model. */
+	supervisorModel: string | null;
 	/** Hourly issue watch: file each new open GitHub issue as a backlog card and label it ottr-tracked (off by default). */
 	issueWatch: boolean;
 	/** Hourly code scanning watch: file each open CodeQL alert rule as a backlog card, grouped by rule (off by default; docs/specs/code-scanning-watch.md). */
@@ -416,6 +420,19 @@ export interface DiffFileStat {
 	minus: number | null;
 }
 
+/** "write" lets the agent write its decisions down; it changes no card. */
+export const SUPERVISOR_MODES = ["off", "write", "act"] as const;
+type SupervisorMode = (typeof SUPERVISOR_MODES)[number];
+
+/** True while the supervisor's card waits for an event. The user can write to it then. */
+export function supervisorWaits(
+	t: Pick<Task, "kind" | "state" | "cancelledAt">,
+): boolean {
+	return (
+		t.kind === "supervisor" && t.state === "idle" && t.cancelledAt === null
+	);
+}
+
 export type TaskKind =
 	| "work"
 	| "retro"
@@ -424,7 +441,8 @@ export type TaskKind =
 	| "pr_review"
 	| "trending"
 	| "validation"
-	| "sweep";
+	| "sweep"
+	| "supervisor";
 
 /** A trending scout's judgement of one repo for one project: filed and no_fit are final; deferred is offered again next scan. */
 export type TrendingVerdictKind = "filed" | "no_fit" | "deferred";

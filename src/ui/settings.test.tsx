@@ -1159,7 +1159,10 @@ describe("ProjectSettingsForm default model", () => {
 				(g) => g.id === "project-model-group",
 			);
 			expect(group?.label).toBe("Model");
-			expect(group?.sections.map((s) => s.label)).toEqual(["Default model"]);
+			expect(group?.sections.map((s) => s.label)).toEqual([
+				"Default model",
+				"Project supervisor",
+			]);
 		} finally {
 			await unmount();
 			resetCatalogCache();
@@ -1244,6 +1247,48 @@ describe("ProjectSettingsForm default model", () => {
 			});
 			await flushSection();
 			expect(postBody).toEqual({ defaultModel: null });
+		} finally {
+			await unmount();
+			resetCatalogCache();
+		}
+	});
+
+	test("the supervisor card saves the picked mode, and an empty model as null", async () => {
+		const project = projectView();
+		let postBody: Record<string, unknown> | undefined;
+		const { container, unmount } = await mountForm(
+			project,
+			modelFormFetch(project, (body) => {
+				postBody = body;
+			}),
+		);
+		try {
+			await flushSection();
+			const card = container.querySelector("#project-supervisor-section");
+			const select = card?.querySelector<HTMLSelectElement>(
+				'select[aria-label="Project supervisor"]',
+			);
+			const form = card?.querySelector("form");
+			if (!select || !form) throw new Error("supervisor card did not render");
+			expect(select.value).toBe("off");
+			expect(
+				select.querySelector<HTMLOptionElement>('option[value="act"]')
+					?.disabled,
+			).toBe(true);
+			select.value = "write";
+			await act(async () => {
+				select.dispatchEvent(
+					new window.Event("change", { bubbles: true }) as unknown as Event,
+				);
+			});
+			await act(async () => {
+				form.dispatchEvent(submitEvent());
+			});
+			await flushSection();
+			expect(postBody).toEqual({
+				projectSupervisor: "write",
+				supervisorModel: null,
+			});
 		} finally {
 			await unmount();
 			resetCatalogCache();

@@ -108,6 +108,7 @@ import {
 	type SystemPoint,
 	type SystemSnapshot,
 	type SystemVm,
+	supervisorWaits,
 	type TaskCard,
 	type TaskView,
 	type TurnUsage,
@@ -6143,8 +6144,8 @@ export function ProjectBoard({
 														// window's matches and marks the total unknown.
 														`${fmtNum(shownDoneCount)}/—`
 										: q === ""
-											? fmtNum(col.length)
-											: `${fmtNum(col.length)}/${fmtNum(count.total)}`}
+											? fmtNum(count.shown)
+											: `${fmtNum(count.shown)}/${fmtNum(count.total)}`}
 								</span>
 							</h2>
 							<LaneCol
@@ -6573,7 +6574,10 @@ export function Overview({
 									{COLUMNS.map((c) => {
 										// Count what the board lanes show: laneStage sends a cancelled
 										// card to Done, however old its stage column still reads.
-										const inStage = own.filter((t) => laneStage(t) === c.key);
+										// The supervisor's card is not an open card (see laneCounts).
+										const inStage = own.filter(
+											(t) => laneStage(t) === c.key && t.kind !== "supervisor",
+										);
 										const running = splitAlarms(inStage).running.length;
 										const adding =
 											c.key === "todo"
@@ -14392,7 +14396,7 @@ function FollowUpCta(p: {
 	);
 }
 
-/** The needs_you reply composer; a PR review posts and asks for drafts in its own section, not here. */
+/** The reply composer of a needs_you card and of the waiting supervisor; a PR review posts and asks for drafts in its own section, not here. */
 function ReplyComposer(p: {
 	task: TaskView;
 	proposal: boolean;
@@ -14522,7 +14526,8 @@ function ReplyComposer(p: {
 				modelConflict={modelConflict}
 				secondary={
 					<>
-						{!proposal && (
+						{/* Both act on a stopped turn; the waiting supervisor has none. */}
+						{!proposal && task.state === "needs_you" && (
 							<BusyButton
 								title="Start a fresh omp session in the same worktree; the broken one is abandoned (its files stay in .tasks/sessions)"
 								run={async () =>
@@ -14547,7 +14552,7 @@ function ReplyComposer(p: {
 										    needs_you, not cancelled); the composer keeps the button only
 										    when the panel is hidden, so a proposal never offers Accept
 										    twice. */}
-						{(!proposal || cancelled) && (
+						{(!proposal || cancelled) && task.state === "needs_you" && (
 							<BusyButton
 								title={
 									editOpen
@@ -14890,7 +14895,7 @@ function DrawerComposer(p: {
 					onMarkSeen={onMarkSeen}
 				/>
 			) : (
-				task.state === "needs_you" &&
+				(task.state === "needs_you" || supervisorWaits(task)) &&
 				!prReviewOpen &&
 				// An open proposal decides in the Decide panel: nothing to reply to before Accept.
 				!(proposal && !cancelled) && (
@@ -15155,6 +15160,7 @@ function DrawerActions(p: {
 						    kept across the move. */}
 				{task.stage === "in_progress" &&
 					(task.state === "needs_you" || task.state === "idle") &&
+					task.kind !== "supervisor" &&
 					!cancelled && (
 						<BusyButton
 							title="Moves the parked card back to the todo lane; it succeeds only while the card holds no work — a clean worktree with no commits past its base — and keeps the prompt and turn history"
