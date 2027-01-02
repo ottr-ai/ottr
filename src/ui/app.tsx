@@ -12964,21 +12964,19 @@ function DrawerSweep(p: {
 
 /** The supervisor's last steps, each with its reason. A step about waits or about the order
  * has Undo (docs/specs/project-supervisor.md, "Log and undo"). */
-function DrawerSupervisor(p: {
-	task: TaskView;
-	act: Act;
-	setDetail: React.Dispatch<React.SetStateAction<TaskView | null>>;
-}) {
-	const { task, act, setDetail } = p;
+function DrawerSupervisor(p: { task: TaskView; act: Act }) {
+	const { task, act } = p;
 	const [error, setError] = useState<string | null>(null);
 	const { supervisor } = task;
 	if (supervisor === undefined || supervisor.actions.length === 0) return null;
-	const base = `/api/projects/${encodeURIComponent(task.project)}`;
+	// Each step and each Undo changes the card's row, and that makes the drawer read it again.
 	const undo = (id: number) =>
 		act(async () => {
 			setError(null);
-			await post(`${base}/supervisor/undo`, { id });
-			setDetail(await readDetail(`${base}/tasks/${task.id}`));
+			await post(
+				`/api/projects/${encodeURIComponent(task.project)}/supervisor/undo`,
+				{ id },
+			);
 		}, setError);
 	return (
 		<DrawerSec id="drawer-supervisor" label="Steps of the supervisor">
@@ -12989,8 +12987,9 @@ function DrawerSupervisor(p: {
 							<time dateTime={new Date(a.at).toISOString()}>{stamp(a.at)}</time>
 							<p className={a.undone ? "undone" : undefined}>{a.text}</p>
 						</div>
-						{a.undone && <span className="sweep-applied-tag">Undone</span>}
-						{a.undo && (
+						{a.undone ? (
+							<span className="sweep-applied-tag">Undone</span>
+						) : (
 							<BusyButton ariaLabel={`Undo: ${a.text}`} run={() => undo(a.id)}>
 								Undo
 							</BusyButton>
@@ -17410,7 +17409,6 @@ export function Drawer({
 						key={`supervisor ${task.id}`}
 						task={task}
 						act={act}
-						setDetail={setDetail}
 					/>
 					<DrawerWorkCheck task={task} catalog={catalog} />
 					<DrawerMergeModal

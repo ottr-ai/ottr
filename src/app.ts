@@ -495,6 +495,7 @@ import { prFeedbackReason } from "./supervisor.ts";
 import {
 	createSupervisorActions,
 	supervisorView,
+	type WriteWithin,
 } from "./supervisorActions.ts";
 import {
 	assertFlatGateHome,
@@ -11327,6 +11328,14 @@ export async function createApp(deps: AppDeps) {
 		});
 	}
 
+	/** The transaction of the project supervisor around the write of a handler that it runs:
+	 * its row and its Undo data commit together with the change. */
+	const supervisorWrites = new WeakMap<Request, WriteWithin>();
+	const writeWithin = (
+		req: Request,
+		write: () => Promise<boolean>,
+	): Promise<boolean> => supervisorWrites.get(req)?.(write) ?? write();
+
 	async function handlePOSTProjectsQueueByProject(
 		req: BunRequest<"/api/projects/:project/queue">,
 	): Promise<Response> {
@@ -11344,7 +11353,7 @@ export async function createApp(deps: AppDeps) {
 			!(before === null || typeof before === "string")
 		)
 			return json({ error: "body must be { id, before: string | null }" }, 400);
-		if (!(await e.store.moveInQueue(id, before)))
+		if (!(await writeWithin(req, () => e.store.moveInQueue(id, before))))
 			return json({ error: "card is not queued" }, 409);
 		await deps.schedule();
 		return json({ ok: true });
@@ -13194,7 +13203,11 @@ export async function createApp(deps: AppDeps) {
 	});
 
 	const supervisorActions = createSupervisorActions<Entry>({
-		act: (action, e, id, body) => keyAction(e, id, body, keyHandlers[action]),
+		act: (action, e, id, body, within) =>
+			keyAction(e, id, body, (req) => {
+				supervisorWrites.set(req, within);
+				return keyHandlers[action](req);
+			}),
 		schedule: () => deps.schedule(),
 		now,
 	});
@@ -14728,7 +14741,10 @@ export async function createApp(deps: AppDeps) {
 			);
 			if (cyclic.length > 0)
 				return json({ error: "dependsOn would form a cycle" }, 400);
-			await updateSnapshot(e, task, { dependsOn: ids, dependsWhy: why.why });
+			await writeWithin(req, async () => {
+				await updateSnapshot(e, task, { dependsOn: ids, dependsWhy: why.why });
+				return true;
+			});
 			return null;
 		});
 		if (refused !== null) return refused;

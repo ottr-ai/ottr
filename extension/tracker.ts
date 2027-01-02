@@ -2231,8 +2231,9 @@ export default function (host: Pi) {
 			step(
 				"card_wait",
 				"Set waits",
-				"Set the cards that one card waits for. The list replaces the old one: " +
-					"name each card that it must still wait for. An empty list ends all waits.",
+				"Set the cards of this project that one card waits for. The list replaces the old one: " +
+					"name each card of this project that it must still wait for. " +
+					"Waits on cards of other projects stay.",
 				{
 					card,
 					waits: z
@@ -2254,14 +2255,13 @@ export default function (host: Pi) {
 									),
 							}),
 						)
-						.describe("All cards that it waits for"),
+						.describe("All cards of this project that it waits for"),
 				},
 			);
 			step(
 				"card_order",
 				"Put first",
-				"Put one queued card first in the queue. " +
-					"It starts at the next free place when it waits for no other card. " +
+				"Put one queued card first. Started cards still go before new ones. " +
 					"A card of the backlog is refused: only the user starts it.",
 				{ card },
 			);

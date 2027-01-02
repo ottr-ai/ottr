@@ -801,7 +801,7 @@ describe("project supervisor in the mode act", () => {
 				[foreign.id]: { kind: "order", text: "the user said so" },
 			},
 		});
-		const row = `${a.id} waits for ${c.id}: The model comes first.`;
+		const row = `${a.id} waits for ${c.id}. The model comes first.`;
 		expect(await logOf(a.id)).toContain(`+ project supervisor: ${row}\n`);
 		expect(await logOf((await b.supervisor())!.id)).toContain(
 			`= action: ${row}\n`,
@@ -831,7 +831,7 @@ describe("project supervisor in the mode act", () => {
 		const now = await waitsOf(a.id);
 		expect(await undo()).toEqual({
 			status: 409,
-			error: `${a.id} got other waits after this step, so Undo would drop them`,
+			error: `${a.id} got other waits after this step`,
 		});
 		expect(await waitsOf(a.id)).toEqual(now);
 	});
@@ -885,34 +885,168 @@ describe("project supervisor in the mode act", () => {
 		expect(await waitsOf(a.id)).toEqual(before);
 	});
 
-	test("card_order puts a card first, and Undo gives it its old place", async () => {
-		const ids: string[] = [];
-		for (const name of ["a", "c", "d"])
-			ids.push((await b.store.createTask(name)).id);
-		// Equal places force a move that renumbers the whole queue.
-		for (const id of ids) await b.store.updateTask(id, { queuedAt: 1000 });
-		const first = async (card: string) =>
-			await acting(async (call) => {
-				expect(await call("card_order", { card, reason: "r" })).toBe(
-					`${card} is first in the queue.`,
-				);
+	test("Undo of waits refuses when the card had a turn after the step", async () => {
+		const a = await b.store.createTask("a");
+		const c = await b.store.createTask("c");
+		await acting(async (call) => {
+			await call("card_wait", {
+				card: a.id,
+				waits: [{ card: c.id, kind: "order", text: "t" }],
+				reason: "r",
 			});
-		await first(ids[2]!);
-		const before = await queueNow();
-		expect(before.slice(0, 3)).toEqual([ids[2]!, ids[0]!, ids[1]!]);
-		await first(ids[1]!);
-		expect((await queueNow())[0]).toBe(ids[1]!);
-		expect((await undo()).status).toBe(200);
-		expect((await queueNow()).slice(0, 3)).toEqual(before.slice(0, 3));
-
-		await first(ids[1]!);
-		await b.store.updateTask(ids[1]!, { state: "running" });
-		const now = await queueNow();
+		});
+		await b.store.startTurn(a.id, "work", "p", null);
+		await b.store.updateTask(a.id, { state: "needs_you" });
 		expect(await undo()).toEqual({
 			status: 409,
-			error: `${ids[1]} started or got another place after this step`,
+			error: `${a.id} started after this step`,
 		});
-		expect(await queueNow()).toEqual(now);
+		expect((await waitsOf(a.id)).dependsOn).toEqual([c.id]);
+	});
+
+	test("card_wait refuses the same card two times, also when one reason is missing", async () => {
+		const a = await b.store.createTask("a");
+		const c = await b.store.createTask("c");
+		await acting(async (call) => {
+			expect(
+				await call("card_wait", {
+					card: a.id,
+					waits: [{ card: c.id }, { card: c.id, kind: "order", text: "valid" }],
+					reason: "r",
+				}),
+			).toContain(`HTTP 400 - waits names ${c.id} two times`);
+		});
+		expect((await waitsOf(a.id)).dependsOn).toEqual([]);
+	});
+
+	/** Three queued cards with equal places, so that a move renumbers the whole queue. */
+	async function threeQueued(): Promise<[string, string, string]> {
+		const ids: string[] = [];
+		for (const name of ["a", "c", "d"]) {
+			const { id, createdAt } = await b.store.createTask(name);
+			await b.store.updateTask(id, { queuedAt: 1000 });
+			ids.push(id);
+			// The creation time decides between equal places, so no two can be the same.
+			while (Date.now() <= createdAt) await Bun.sleep(1);
+		}
+		return ids as [string, string, string];
+	}
+	const first = (card: string, answer = `${card} is first in the queue.`) =>
+		acting(async (call) => {
+			expect(await call("card_order", { card, reason: "r" })).toBe(answer);
+		});
+
+	test("card_order puts a card first, and Undo gives it its old place", async () => {
+		const [a, c, d] = await threeQueued();
+		let rows = 0;
+		let dispatches = 0;
+		await acting(async (call) => {
+			b.whenScheduled(async () => {
+				dispatches++;
+				// The dispatch comes after the commit and the log line.
+				rows = (await logOf(d)).split("+ project supervisor:").length - 1;
+			});
+			await call("card_order", { card: d, reason: "r" });
+			expect([dispatches, rows]).toEqual([1, 1]);
+			b.whenScheduled(async () => {});
+		});
+		const before = await queueNow();
+		expect(before.slice(0, 3)).toEqual([d, a, c]);
+		await first(c);
+		expect((await queueNow())[0]).toBe(c);
+		const own = (await b.supervisor())!;
+		b.whenScheduled(async () => {
+			dispatches++;
+		});
+		expect((await undo()).status).toBe(200);
+		expect(dispatches).toBe(2);
+		expect((await queueNow()).slice(0, 3)).toEqual(before.slice(0, 3));
+		// An open drawer reads the card again only when its row changes.
+		expect((await b.supervisor())!.revision).toBeGreaterThan(own.revision);
+	});
+
+	test("a step changes the row of the supervisor's card before its run ends", async () => {
+		const [a] = await threeQueued();
+		await acting(async (call) => {
+			const { revision } = (await b.supervisor())!;
+			await call("card_order", { card: a, reason: "r" });
+			expect((await b.supervisor())!.revision).toBeGreaterThan(revision);
+		});
+	});
+
+	test("card_order names the real place behind started cards", async () => {
+		const [a, c, d] = await threeQueued();
+		await b.store.updateTask(a, { stage: "in_progress" });
+		await first(d, `${d} is number 2: 1 started card goes first.`);
+		await b.store.updateTask(c, { stage: "in_progress" });
+		await first(d, `${d} is number 3: 2 started cards go first.`);
+		await first(c);
+	});
+
+	test("Undo of the order refuses each later change of the queue and names it", async () => {
+		const [a, c, d] = await threeQueued();
+		await first(d);
+		const refused = async (error: string) => {
+			const now = await queueNow();
+			expect(await undo()).toEqual({ status: 409, error });
+			expect(await queueNow()).toEqual(now);
+		};
+		// The user moves a card that the step did not move itself.
+		const late = await b.store.createTask("late");
+		await refused(`${late.id} came into the queue after this step`);
+		await b.store.updateTask(late.id, { state: "idle" });
+		const { queuedAt } = (await b.store.getTask(a))!;
+		await b.store.moveInQueue(a, null);
+		await refused(`${a} got another place after this step`);
+		await b.store.updateTask(a, { queuedAt });
+		await b.store.updateTask(c, { state: "running" });
+		await refused(`${c} left the queue after this step`);
+		await b.store.updateTask(c, { state: "queued" });
+		await b.store.startTurn(d, "work", "p", null);
+		await refused(`${d} started after this step`);
+	});
+
+	test("a step or an Undo that cannot store its row changes nothing", async () => {
+		const [a, c, d] = await threeQueued();
+		const save = b.store.setSupervisorState.bind(b.store);
+		const broken = async (work: () => Promise<unknown>) => {
+			const state = async () => [
+				await waitsOf(a),
+				await queueNow(),
+				await b.store.supervisorState(),
+			];
+			const before = await state();
+			b.store.setSupervisorState = async () => {
+				throw new Error("disk full");
+			};
+			try {
+				await work();
+			} finally {
+				b.store.setSupervisorState = save;
+			}
+			expect(await state()).toEqual(before);
+		};
+		const wait = {
+			card: a,
+			waits: [{ card: c, kind: "order", text: "t" }],
+			reason: "r",
+		};
+		const move = { card: d, reason: "r" };
+		await acting(async (call) => {
+			await broken(() => call("card_wait", wait));
+			await broken(() => call("card_order", move));
+			expect(await logOf(a).catch(() => "")).not.toContain(
+				"project supervisor",
+			);
+			await call("card_wait", wait);
+		});
+		await broken(async () => expect((await undo()).status).toBe(500));
+		expect((await undo()).status).toBe(200);
+		await acting(async (call) => {
+			await call("card_order", move);
+		});
+		await broken(async () => expect((await undo()).status).toBe(500));
+		expect((await undo()).status).toBe(200);
 	});
 
 	test("card_order refuses a card of the backlog, also while its grill is queued", async () => {
@@ -928,7 +1062,7 @@ describe("project supervisor in the mode act", () => {
 				).toContain("HTTP 403 - only the user starts a card of the backlog");
 				expect(
 					await call("card_order", { card: done.id, reason: "r" }),
-				).toContain("HTTP 409 - the card is not queued");
+				).toContain("HTTP 409 - card is not queued");
 			});
 			expect(await b.store.getTask(idea.id)).toEqual(before);
 		}

@@ -1746,8 +1746,6 @@ export interface SupervisorView {
 		id: number;
 		at: number;
 		text: string;
-		/** True when the Undo button shows. */
-		undo: boolean;
 		undone: boolean;
 	}[];
 }
