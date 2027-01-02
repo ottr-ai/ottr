@@ -11,8 +11,10 @@ Their read tools must not open the server-only folders.
   supervisor) also gets `--only-mcp` with a name that no server has. Thus omp starts no
   MCP server.
 - `extension/read-guard.ts` blocks each call of a tool that the `--tools` list of the run
-  does not name. The trending scout, the sweep and the project supervisor do not load this
-  guard.
+  does not name. The memory tools of omp (`recall`, `retain`, `reflect`) run besides the
+  list. A check run has its memory off, so it gets none. The trending scout, the sweep and
+  the project supervisor do not load this guard.
+- Limit: the board owner owns the MCP file, so only he can give a server the name `ottr-no-mcp`.
 - `checkGuardFolders` (`src/checkGuard.ts`) is the one list of closed folders.
 - The overlay `check-guard.yml` gives the list to omp as `tools.restrictedFolders`.
 - omp compares each path argument as a whole with that list.

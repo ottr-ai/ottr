@@ -10,7 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import * as fc from "fast-check";
-import { type Host, loadHost, refusal } from "./read-guard.ts";
+import readGuard, { type Host, loadHost, refusal } from "./read-guard.ts";
 
 // The guard runs against the installed omp's own path code.
 const omp = Bun.which("omp");
@@ -40,6 +40,29 @@ async function host(
 }
 
 const read = (h: Host, path: string) => refusal(h, "read", { path }, own);
+
+// A retro stores and reads its lessons with the memory tools of omp. A check run has its memory
+// off (check.yml), so omp gives it none.
+test("the memory tools of omp run besides the tool list (OTTR-1807)", async () => {
+	let call: Parameters<Parameters<typeof readGuard>[0]["on"]>[1] | undefined;
+	const argv = process.argv;
+	process.argv = ["bun", "omp", "--tools", "read,report_outcome"];
+	try {
+		readGuard({
+			on: (_event, handler) => {
+				call = handler;
+			},
+		});
+	} finally {
+		process.argv = argv;
+	}
+	const blocked = async (toolName: string) =>
+		(await call!({ toolName, input: {} }, { cwd: own }))?.block === true;
+	for (const name of ["recall", "retain", "reflect", "report_outcome"])
+		expect([name, await blocked(name)]).toEqual([name, false]);
+	for (const name of ["memory_edit", "learn", "ask", "report_issue"])
+		expect([name, await blocked(name)]).toEqual([name, true]);
+});
 
 const inTree = fc
 	.tuple(
