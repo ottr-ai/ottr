@@ -27,7 +27,7 @@
     "web-push": "4.0.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.11",
+    "@biomejs/biome": "2.6.12",
     "@hughescr/stryker-bun-runner": "^1.9.0",
     "@stryker-mutator/core": "^10.2.0",
     "@types/bun": "^1.5.0",
@@ -36,7 +36,7 @@
     "fast-check": "^5.0.1",
     "happy-dom": "^21.0.4",
     "jscpd": "5.4.4",
-    "knip": "6.57.0",
+    "knip": "6.58.0",
     "typescript": "^7.1.2"
   }
 }
