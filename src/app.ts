@@ -559,6 +559,7 @@ import {
 	doneReadKey,
 	type HostFault,
 	type ListedTask,
+	leadPick,
 	newestLanded,
 	type OrphanProcess,
 	type PerfRange,
@@ -3141,10 +3142,6 @@ const savedDirFiles = (
 
 /** What an answer to a needs-validation lead can say; both refusal texts name it. */
 const LEAD_ANSWER_LABELS = `the answers are "${LEAD_APPLIES_OPTION}", "${LEAD_NOT_APPLY_OPTION}" and "${LEAD_UNSURE_OPTION}"`;
-/** A lead answer's pick, ready to match an option label: case and one trailing
- * period are ignored (OTTR-1130). Pure. */
-const leadPick = (answer: string): string =>
-	askAnswerParts(answer).pick.trim().replace(/\.$/, "").toLowerCase();
 const LEAD_WAITS_FOR_ANSWER = "this lead waits for your answer to its question";
 
 export async function createApp(deps: AppDeps) {

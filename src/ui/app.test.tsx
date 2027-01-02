@@ -5749,7 +5749,7 @@ describe("Waiting lead drawer actions", () => {
 	// Cancel task and Validate now, the hint with the review link, and no
 	// affordance that would start it. The mounted drawer fetches the detail, so
 	// the hint's last-result line and the open-run id ride that response.
-	installBrowserGlobals([
+	const { window } = installBrowserGlobals([
 		"Event",
 		"HTMLElement",
 		"HTMLTextAreaElement",
@@ -5896,6 +5896,65 @@ describe("Waiting lead drawer actions", () => {
 			expect(actions?.hidden).toBe(true);
 		} finally {
 			await close();
+		}
+	});
+
+	test("free text on a lead's own question frees its choices again (OTTR-1797)", async () => {
+		const options = ["Applies", "Does not apply", "Validate again"].map(
+			(label) => ({ label }),
+		);
+		const card = leadCard({
+			state: "needs_you",
+			asked: [{ question: "Is it public?", options, text: false }],
+		});
+		const { restore } = stubFetch(async (url) => {
+			if (url.endsWith("/tasks/L-1/reply")) return new Response("{}");
+			return url.endsWith("/tasks/L-1")
+				? new Response(JSON.stringify({ ...card, turns: [] }))
+				: new Response("{}", { status: 404 });
+		});
+		const { container, unmount } = await mount(
+			<Drawer
+				{...base}
+				task={card}
+				act={async (fn: () => Promise<void>) => {
+					await fn();
+					return true;
+				}}
+			/>,
+		);
+		const answer = async (text: string) => {
+			const input = container.querySelector(
+				".ask-custom label input",
+			) as HTMLInputElement;
+			await act(async () => {
+				typeIntoFor(window)(input, text);
+				onChangeOf(input)({ target: input, currentTarget: input });
+			});
+			await act(async () => {
+				container.querySelector("form.ask-custom")?.dispatchEvent(
+					new window.Event("submit", {
+						bubbles: true,
+						cancelable: true,
+					}) as unknown as Event,
+				);
+				await Bun.sleep(0);
+			});
+		};
+		const disabled = () =>
+			[
+				...container.querySelectorAll<HTMLInputElement>(".ask-options input"),
+			].map((i) => i.disabled);
+		try {
+			await act(async () => {});
+			await answer("ask the vendor first");
+			expect(disabled()).toEqual([false, false, false]);
+			// The server reads this as "Applies", so the panel locks like a click.
+			await answer("applies.");
+			expect(disabled()).toEqual([true, true, true]);
+		} finally {
+			restore();
+			await unmount();
 		}
 	});
 

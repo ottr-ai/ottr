@@ -214,10 +214,17 @@ No reset takes a lead whose prompt holds the user's answer.
 A lead without the wait marker records the result only.
 The deployment question flow does not change.
 
+Limits:
+
+- An answer that arrives late, after "Validate again" and a second blocked result, counts for the new question.
+- A second answer after "Does not apply" gets 404, not 409, because the card is closed then.
+- The reply box offers a picture, but this question takes text only and says so.
+
 ## UI (src/ui/app.tsx)
 
 A lead with its own question shows the ask panel and the reply box.
 It shows no "Validate now", no run hint, no "Approve", no "Resume" and no "New session".
+After free text in the panel, the question stays and its three choices work again.
 For each other waiting lead the drawer renders:
 
 - a sandbox-blocker lead: exactly two actions, "Cancel task" (existing) and

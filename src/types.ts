@@ -172,6 +172,11 @@ export function askAnswerParts(answer: string): { pick: string; note: string } {
 			};
 }
 
+/** A lead answer's pick, ready to match an option label: case and one trailing
+ * period are ignored (OTTR-1130). The server and the drawer share this rule. Pure. */
+export const leadPick = (answer: string): string =>
+	askAnswerParts(answer).pick.trim().replace(/\.$/, "").toLowerCase();
+
 /** One normalized ask question, or null when its question text is unusable; unusable or
  * missing options degrade to a text question instead of null. */
 function askQuestionOf(item: unknown): AskQuestion | null {

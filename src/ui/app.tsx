@@ -80,6 +80,7 @@ import {
 	type GhStatus,
 	type HostedCreditsView,
 	type KeptChoice,
+	leadPick,
 	MERGE_HOLD_MISMATCH_REASON,
 	newestLanded,
 	type OrphanProcess,
@@ -10364,11 +10365,12 @@ function AskPanel({
 	changed,
 	onOpenDiff,
 	onSend,
-	approve,
+	leadQuestion,
 }: {
 	asked: AskQuestion[];
-	/** False on a lead's own question: "Approve" is none of its answers. */
-	approve: boolean;
+	/** A lead's own question (OTTR-1797): "Approve" is none of its answers, and free
+	 * text keeps it open. */
+	leadQuestion: boolean;
 	/** The task's project: the server draft lives under its task routes. */
 	project: string;
 	/** Draft key: unsent answers survive closing the drawer, a page reload and a device change. */
@@ -10503,7 +10505,12 @@ function AskPanel({
 					onAnswer={(t) => {
 						if (asked.length === 1) {
 							dropPendingSave();
-							setSent(true);
+							// A lead's question closes on one of its options only; `busy`
+							// locks the panel while the request runs.
+							setSent(
+								!leadQuestion ||
+									q.options.some((o) => leadPick(o.label) === leadPick(t)),
+							);
 							onSend(t);
 						} else {
 							keepDraft({ ...answers, [qi]: t });
@@ -10519,7 +10526,7 @@ function AskPanel({
 					}}
 				/>
 			))}
-			<div className="ask-actions" hidden={!approve && asked.length === 1}>
+			<div className="ask-actions" hidden={leadQuestion && asked.length === 1}>
 				<button
 					type="button"
 					className="ask-send"
@@ -12142,7 +12149,7 @@ function DrawerAskPanel(p: {
 					    action item, so it sits right below the lineage, before the file lists. */}
 			{task.asked !== null && task.state === "needs_you" && (
 				<AskPanel
-					approve={task.waitsValidation !== true}
+					leadQuestion={task.waitsValidation === true}
 					asked={task.asked}
 					project={task.project}
 					taskId={task.id}
