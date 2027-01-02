@@ -10196,8 +10196,10 @@ export function createTurnLoop(
 	}
 
 	/** The pinned per-kind run config: the retro skill and yml, the scout's two verdict
-	 * tools and yml, else the run keeps the default tools and no config. */
+	 * tools and yml, the board check's mark, else the run keeps the default tools and no
+	 * config. */
 	function turnRunTools(idn: TurnIdentity): {
+		boardCheck?: boolean;
 		tools?: string;
 		config?: string;
 		skills?: string;
@@ -10220,6 +10222,7 @@ export function createTurnLoop(
 				tools: "read,grep,glob,report_outcome,propose_task",
 				config: join(dirname(ops.extensionPath), "retro.yml"),
 			};
+		if (idn.boardCheck) return { boardCheck: true };
 		return {};
 	}
 

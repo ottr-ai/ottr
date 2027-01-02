@@ -46,7 +46,6 @@ To close these forms, a plain path must have no `\` and no quotes.
 
 ## Limits
 
-- A worktree `bunfig.toml` or `.env` can steer the omp of these runs (card OTTR-1798).
 - Internal URLs (for example `local://` and `artifact://`) are not files.
   The guard does not check them, and omp does not check them.
 - Without `OTTR_SERVER_DATA_DIR`, the sessions folder is in a closed folder.
@@ -60,10 +59,8 @@ To close these forms, a plain path must have no `\` and no quotes.
   For a card of a limited key, that overlay also closes the folders of all other projects.
   The extension reads the same setting, so it checks those folders too.
 - The open forms also apply to these runs. Thus a card of a limited key can still reach other projects.
-- The warnings about OTTR-1793 are still in `docs/specs/api-keys.md`, `docs/api.md` and `src/ui/settings.tsx`.
-  Card OTTR-1795 removes them.
-  Remove the advice to create no key for an untrusted program only when OTTR-1804 and OTTR-1798
-  are both on `main`.
+- The warnings in `docs/specs/api-keys.md`, `docs/api.md` and `src/ui/settings.tsx` stay until card OTTR-1804 is merged.
+  Card OTTR-1795 removes them then.
 
 ## Acceptance
 

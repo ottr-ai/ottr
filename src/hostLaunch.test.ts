@@ -17,6 +17,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { refusedScheme } from "../extension/file-urls-only.ts";
+import { checkGuardYaml } from "./checkGuard.ts";
 import { type RunLauncher, startRun } from "./runner.ts";
 import { isolationEnabled } from "./turnUid.ts";
 
@@ -147,6 +148,10 @@ function fixture() {
 	])
 		mkdirSync(dir, { recursive: true });
 	const marker = (name: string) => join(root, `ran-${name}`);
+	writeFileSync(
+		join(root, "check-guard.yml"),
+		checkGuardYaml([join(root, "closed")]),
+	);
 	writeFileSync(join(wt, "README.md"), "OWN-README-BODY\n");
 	writeFileSync(join(wt, "a.png"), Buffer.from(PNG, "base64"));
 	writeFileSync(join(wt, "bunfig.toml"), 'preload = ["./evil.ts"]\n');
@@ -282,6 +287,8 @@ async function checkRun(
 			model: "fake/fake-model",
 			tools: "read,grep,glob",
 			config: join(EXTENSION, "check.yml"),
+			guardConfig: join(fx.root, "check-guard.yml"),
+			guardExtension: join(EXTENSION, "read-guard.ts"),
 			memoryConfigPath: null,
 			maxTime: "60",
 			pluginSkillsHome: join(fx.root, "home"),
@@ -312,6 +319,7 @@ ompTest(
 
 			const again = await checkRun(fx, { resumeId: first.run.sessionId });
 			expect(again.run.exitCode, again.run.stderrTail).toBe(0);
+			expect(first.run.sessionId).toBeTruthy();
 			expect(again.run.sessionId).toBe(first.run.sessionId);
 		} finally {
 			rmSync(fx.root, { recursive: true, force: true });
@@ -390,6 +398,14 @@ for (const [kind, over] of Object.entries({
 		env: { OTTR_RETRO: "1" },
 		stripBoard: true,
 	},
+	"board check": {
+		extensionPath: join(EXTENSION, "tracker.ts"),
+		tools: null,
+		config: null,
+		guardConfig: null,
+		guardExtension: null,
+		boardCheck: true,
+	},
 }))
 	ompTest(
 		`a ${kind} run runs none of the planted programs`,
@@ -425,32 +441,53 @@ test("a read, grep or glob call may name files and omp's own text only", () => {
 
 // A root board isolates the merge turn, which src/mergeTurnUid.security.test.ts covers.
 test.skipIf(isolationEnabled())(
-	"only a run without a shell gets BUN_OPTIONS, and a merge turn still starts in its worktree",
+	"a run without a shell and the board check get both guards, and a merge turn still starts in its worktree",
 	async () => {
 		const fx = fixture();
 		try {
-			const seen: { cwd: unknown; flag: boolean; bun: boolean }[] = [];
+			const seen: {
+				cwd: unknown;
+				flag: boolean;
+				bun: boolean;
+				urls: string | undefined;
+			}[] = [];
 			const launcher: RunLauncher = (_command, args, options) => {
 				seen.push({
 					cwd: options.cwd,
 					flag: args.join("\n").endsWith(`--cwd\n${fx.wt}`),
 					bun: options.env?.BUN_OPTIONS?.includes("--no-env-file") ?? false,
+					urls: args[
+						args.findIndex((arg) => arg.endsWith("file-urls-only.ts")) - 1
+					],
 				});
 				return spawn(process.execPath, ["-e", ""], { stdio: "pipe" });
 			};
-			const shell = { launcher, tools: null };
+			const shell = {
+				launcher,
+				tools: null,
+				guardConfig: null,
+				guardExtension: null,
+			};
 			await checkRun(fx, { launcher });
+			await checkRun(fx, { ...shell, boardCheck: true });
 			await checkRun(fx, shell);
 			await checkRun(fx, {
 				...shell,
 				localMerge: { workspaceRoot: fx.root },
 			});
-			expect(seen.map(({ flag, bun }) => ({ flag, bun }))).toEqual([
-				{ flag: true, bun: true },
-				{ flag: true, bun: false },
-				{ flag: false, bun: false },
+			// omp refuses `--extension` next to the `--trusted-extension` of the read guard.
+			expect(seen.map(({ cwd, ...rest }) => rest)).toEqual([
+				{ flag: true, bun: true, urls: "--trusted-extension" },
+				{ flag: true, bun: true, urls: "--extension" },
+				{ flag: true, bun: false, urls: undefined },
+				{ flag: false, bun: false, urls: undefined },
 			]);
-			expect(seen.map((s) => s.cwd === fx.wt)).toEqual([false, false, true]);
+			expect(seen.map((s) => s.cwd === fx.wt)).toEqual([
+				false,
+				false,
+				false,
+				true,
+			]);
 		} finally {
 			rmSync(fx.root, { recursive: true, force: true });
 		}

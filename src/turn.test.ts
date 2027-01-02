@@ -272,6 +272,7 @@ interface Recorded {
 		sessionDir?: string;
 		guardConfig?: string | null;
 		guardExtension?: string | null;
+		boardCheck?: boolean;
 		skills?: string | null;
 		extensionPath?: string | null;
 		model?: string | null;
@@ -995,6 +996,7 @@ describe("turn loop", () => {
 		expect(run.worker).toBeNull();
 		expect(run.prompt).toBe(BOARD_CHECK_PROMPT);
 		expect(run.sessionName).toBe("Board check");
+		expect(run.boardCheck).toBe(true);
 		expect(run.board).toEqual({
 			url: "http://127.0.0.1:4747",
 			token: "boot-token",
@@ -1007,6 +1009,7 @@ describe("turn loop", () => {
 		await loop.runTurn(store.name, copy.id);
 		expect(record.runs[1]!.worker).toEqual({ urls: ["http://worker-a:8787"] });
 		expect(record.runs[1]!.sessionName).toBeNull();
+		expect(record.runs[1]!.boardCheck).toBeUndefined();
 	});
 
 	test("retro card runs raw prompt with the retro flags and no board, and files its proposal as a held card", async () => {

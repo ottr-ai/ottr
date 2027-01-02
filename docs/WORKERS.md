@@ -77,14 +77,17 @@ read of a loopback `/api` URL must not pass the auth wall.
 A worker writes the worktree, so the board does not start its own runs in that folder (OTTR-1798).
 Bun and omp load `bunfig.toml` and the dotenv files of the start folder. `startLocalRun`
 (`src/runner.ts`) starts omp in the private scratch folder of the run and gives it the worktree
-with `--cwd`. A run without a shell (checks, retro, scout, sweep) also gets `BUN_OPTIONS`, so that
-a Bun child of omp in the worktree loads none of these files. A run with a shell does not get it,
-because the commands of the project need their own `bunfig.toml`. Merge turns start in the worktree
+with `--cwd`. A run without a shell (checks, retro, scout, sweep) and the board check also get
+`BUN_OPTIONS`, so that a Bun child of omp in the worktree loads none of these files. Another run with
+a shell does not get it, because the commands of the project need their own `bunfig.toml`. Merge turns start in the worktree
 (docs/specs/merge-turn-uid.md). `extension/no-fetch.yml` sets `images.urls.enabled` to false,
 because the `.omp/config.yml` of a worktree can name an upload command that omp runs.
-A run without a shell also loads `extension/file-urls-only.ts`, which refuses `git://`, `ssh://` and
-each other URL that can start a program. Without it, a `git://diff` read runs the filter commands of
-the repository that the `.git` file of the worktree names.
+The same runs load `extension/file-urls-only.ts`, which refuses `git://`, `ssh://` and each other URL
+that can start a program. Without it, a `git://diff` read runs the filter commands of the repository
+that the `.git` file of the worktree names.
+
+Two limits stay. omp still reads the other settings in `.omp/config.yml` of the worktree (card
+OTTR-1803). And the agent of a board check has a shell, so it can start `git` or `ssh` by itself.
 
 Each container keeps at most 30 MB of logs: the `local` log driver keeps 3 files of 10 MB.
 Each container also has a RAM limit. The default is `8g` for the server and for each

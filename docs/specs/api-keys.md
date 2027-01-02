@@ -103,7 +103,7 @@ A key limits a cooperative agent and a remote client. It does not stop a program
 
 ## Accepted limits
 
-- **Open until card OTTR-1793 is merged:** the read guard of the work check, the review check and the retro has a hole. omp compares the complete path with the closed folders. A list such as `README.md;/workspace/B/x.ts` passes, and omp reads each file. Create no key for a program that you do not trust until that card is merged.
+- **Open until card OTTR-1804 is merged:** the read guard of the work check, the review check and the retro still lets some unusual forms of a path pass (docs/specs/read-guard.md "Limits"). Create no key for a program that you do not trust until that card is merged.
 - A fresh session does not delete the old one. Its file stays in the data folder of the project, and the card keeps the texts that the old session wrote: its reports, its question, its log and its commits.
 - When a key steers a card that runs, and that run then ends with a question, the answer of the user on the board does not repeat the question for the fresh session.
 - The origin of a question is its exact text. An agent would have to ask in the exact words of a board message. The worst result is that a `write` key resumes the card. It never merges.

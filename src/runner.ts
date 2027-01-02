@@ -2244,6 +2244,9 @@ interface StartOptions {
 	guardConfig?: string | null;
 	/** Server-only read guard extension (extension/read-guard.ts, OTTR-1793) of the check and retro runs (buildOmpArgs). */
 	guardExtension?: string | null;
+	/** The board check: it has a shell, but runs only the board's own commands, so startLocalRun
+	 * gives it the guards of a run without a shell (OTTR-1798). */
+	boardCheck?: boolean;
 	skills?: string | null;
 	/** Non-empty caps the run's duration (`--max-time`); a review check run sets it so a hung
 	 * check cannot hold a board slot forever. */
@@ -2610,9 +2613,15 @@ async function startLocalRun(s: RunStart): Promise<RunHandle> {
 	// and a worker writes o.cwd. Only a merge turn, which runs the branch's own gates,
 	// launches there (docs/specs/merge-turn-uid.md); omp enters it by --cwd otherwise.
 	const neutral = o.localMerge === undefined;
-	// A pinned tool list has no shell, so no project command needs the project's own config.
-	const pinned = neutral && Boolean(o.tools);
-	if (pinned) args.push("--extension", FILE_URLS_EXTENSION);
+	// A pinned tool list has no shell, and a board check runs only the board's commands, so
+	// no command needs the project's own config.
+	const pinned = neutral && (Boolean(o.tools) || o.boardCheck === true);
+	// omp refuses `--extension` next to `--trusted-extension` (buildOmpArgs).
+	if (pinned)
+		args.push(
+			o.guardExtension ? "--trusted-extension" : "--extension",
+			FILE_URLS_EXTENSION,
+		);
 	if (neutral) args.push("--cwd", o.cwd);
 	// Every local child gets an explicit env so worker credentials never reach a turn (R3-6/D6).
 	const launch: RunLauncher = o.launcher ?? spawn;
