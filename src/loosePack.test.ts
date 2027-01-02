@@ -47,7 +47,9 @@ afterAll(() => {
 });
 
 /** Fixture git as this process's uid: explicit cwd and identity, never the
- * code under test. Reports instead of throwing. */
+ * code under test. Like the git of every turn, it starts no gc: git reads the
+ * forced objects/17 as an overfull repo, so each commit would start one in the
+ * background, and its deletes race the fsck of a test. Reports instead of throwing. */
 function gitRun(cwd: string, ...argv: string[]) {
 	const r = Bun.spawnSync(
 		[
@@ -56,6 +58,10 @@ function gitRun(cwd: string, ...argv: string[]) {
 			"user.name=fixture",
 			"-c",
 			"user.email=fixture@localhost",
+			"-c",
+			"gc.auto=0",
+			"-c",
+			"maintenance.auto=false",
 			...argv,
 		],
 		{ cwd, stdout: "pipe", stderr: "pipe", env: fixtureGitEnv() },
